@@ -1,77 +1,82 @@
-import { chromium, type Browser } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import {
-  canRunPlaywrightChromium,
+  defaultControlUiFeatureMethods,
   installMockGateway,
-  resolvePlaywrightChromiumExecutablePath,
-  startControlUiE2eServer,
-  type ControlUiE2eServer,
 } from "../test-helpers/control-ui-e2e.ts";
+import { createControlUiE2eSuite } from "./control-ui-e2e-suite.test-support.ts";
+import { nativeAuth, terminalSession } from "./workspace-terminal.test-support.ts";
 
-const chromiumExecutablePath = resolvePlaywrightChromiumExecutablePath(chromium.executablePath());
-const chromiumAvailable = canRunPlaywrightChromium(chromiumExecutablePath);
-const allowMissingChromium = process.env.OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM === "1";
-const describeControlUiE2e = chromiumAvailable || !allowMissingChromium ? describe : describe.skip;
+const suite = createControlUiE2eSuite({
+  name: "embedded terminal document",
+  startServerBeforeBrowser: true,
+});
 
-let browser: Browser;
-let server: ControlUiE2eServer;
+suite.define(() => {
+  it("returns from an unavailable focused terminal", async () => {
+    await suite.withPage({ serviceWorkers: "block" }, async ({ page }) => {
+      await installMockGateway(page);
+      await page.goto(`${suite.server.baseUrl}dashboards`);
+      await page.locator("openclaw-app-shell").waitFor();
+      await page.goto(`${suite.server.baseUrl}?view=terminal`);
 
-describeControlUiE2e("embedded terminal document", () => {
-  beforeAll(async () => {
-    if (!chromiumAvailable) {
-      throw new Error(
-        `Playwright Chromium is not installed or cannot start at ${chromiumExecutablePath}. Run \`pnpm --dir ui exec playwright install --with-deps chromium\`, or set OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM=1 only when intentionally skipping this lane.`,
+      await page.waitForURL(`${suite.server.baseUrl}focus/terminal`);
+      expect(await page.locator("openclaw-app-shell").count()).toBe(0);
+      expect(await page.evaluate(() => document.fullscreenElement)).toBeNull();
+
+      await page.getByText("The terminal is unavailable.", { exact: true }).waitFor();
+      const back = page.getByRole("button", { name: "Back", exact: true });
+      await back.waitFor();
+      await back.click();
+      await page.waitForURL(`${suite.server.baseUrl}dashboards`);
+    });
+  });
+
+  it("fences an SW-less stale build before it can restore an ownerless terminal", async () => {
+    await suite.withPage({ serviceWorkers: "block" }, async ({ page }) => {
+      const gatewayUrl = suite.server.baseUrl.replace(/^http/u, "ws");
+      await nativeAuth(page, "native-build-identity-token", gatewayUrl);
+      const gateway = await installMockGateway(page, {
+        featureMethods: [...defaultControlUiFeatureMethods, "terminal.open"],
+        serverBuildId: "replacement-build",
+        awaitInitialRoster: false,
+        terminalEnabled: true,
+      });
+
+      expect((await page.goto(`${suite.server.baseUrl}chat`))?.status()).toBe(200);
+      const firstConnect = await gateway.waitForRequest("connect");
+      expect(firstConnect.params).toMatchObject({ client: { buildId: "e2e" } });
+      await page.waitForFunction(
+        () =>
+          JSON.parse(sessionStorage.getItem("openclaw.controlUi.staleChunkReloadBuildId") ?? "null")
+            ?.buildId === "replacement-build",
       );
-    }
-    server = await startControlUiE2eServer();
-    browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-  });
+      await page.getByText("OpenClaw was updated", { exact: true }).waitFor();
 
-  afterAll(async () => {
-    await browser?.close();
-    await server?.close();
-  });
-
-  it("renders only the terminal while native authentication connects", async () => {
-    const context = await browser.newContext({ serviceWorkers: "block" });
-    const page = await context.newPage();
-    await page.addInitScript(() => {
-      (
-        window as Window & {
-          ["__OPENCLAW_NATIVE_CONTROL_AUTH__"]?: {
-            gatewayUrl: string;
-            token: string;
-          };
-        }
-      )["__OPENCLAW_NATIVE_CONTROL_AUTH__"] = {
-        gatewayUrl: "ws://gateway.example.test",
-        token: "native-terminal-token",
-      };
+      expect(await gateway.getRequests("terminal.open")).toHaveLength(0);
+      expect(await page.locator("openclaw-terminal-panel").count()).toBe(0);
     });
-    const gateway = await installMockGateway(page, {
-      deferredMethods: ["connect"],
-      featureMethods: ["terminal.open"],
-      methodResponses: {
-        "terminal.list": { sessions: [] },
-        "terminal.open": {
-          agentId: "main",
-          confined: false,
-          cwd: "/workspace",
-          sessionId: "terminal-e2e",
-          shell: "/bin/bash",
+  });
+
+  it("renders only the terminal with a tab-attached close control while native auth connects", async () => {
+    await suite.withPage({ serviceWorkers: "block" }, async ({ page }) => {
+      await nativeAuth(page, "native-terminal-token");
+      const gateway = await installMockGateway(page, {
+        deferredMethods: ["connect"],
+        featureMethods: [...defaultControlUiFeatureMethods, "terminal.open"],
+        methodResponses: {
+          "terminal.list": { sessions: [] },
+          "terminal.open": terminalSession("terminal-e2e"),
         },
-      },
-      terminalEnabled: true,
-    });
+        terminalEnabled: true,
+      });
 
-    try {
-      const response = await page.goto(`${server.baseUrl}?view=terminal`);
+      const response = await page.goto(`${suite.server.baseUrl}focus/terminal`);
       expect(response?.status()).toBe(200);
       const connect = await gateway.waitForRequest("connect");
 
       expect(connect.params).toMatchObject({ auth: { token: "native-terminal-token" } });
       expect(await page.locator("openclaw-login-gate").count()).toBe(0);
-      expect(await page.locator("openclaw-terminal-panel").count()).toBe(1);
+      await page.locator("openclaw-terminal-panel").waitFor({ state: "attached" });
 
       await gateway.resolveDeferred("connect");
       const terminalOpen = await gateway.waitForRequest("terminal.open");
@@ -79,10 +84,41 @@ describeControlUiE2e("embedded terminal document", () => {
         cols: expect.any(Number),
         rows: expect.any(Number),
       });
-      expect(await page.locator("openclaw-login-gate").count()).toBe(0);
-      expect(await page.locator("openclaw-terminal-panel").count()).toBe(1);
-    } finally {
-      await context.close();
-    }
+      const closeControlMetrics = await page
+        .locator("openclaw-terminal-panel")
+        .locator(".tabstrip-tab__close")
+        .evaluate((close) => {
+          const header = close.closest<HTMLElement>(".tp-header");
+          const tab = close.previousElementSibling;
+          if (!header) {
+            throw new Error("Terminal close control must stay inside the tab header");
+          }
+          if (!(tab instanceof HTMLElement) || !tab.matches('[role="tab"]')) {
+            throw new Error("Terminal close control must follow a rendered tab surface");
+          }
+          const headerBounds = header.getBoundingClientRect();
+          const closeBounds = close.getBoundingClientRect();
+          const tabBounds = tab.getBoundingClientRect();
+          return {
+            centerOffset: Math.abs(
+              closeBounds.top +
+                closeBounds.height / 2 -
+                (headerBounds.top + headerBounds.height / 2),
+            ),
+            closeInset: tabBounds.right - closeBounds.right,
+            height: closeBounds.height,
+            width: closeBounds.width,
+          };
+        });
+      expect(closeControlMetrics.closeInset).toBeGreaterThanOrEqual(-0.5);
+      expect(closeControlMetrics.width).toBe(28);
+      expect(closeControlMetrics.height).toBe(28);
+      expect(closeControlMetrics.centerOffset).toBeLessThanOrEqual(0.5);
+      const closeControl = page.locator("openclaw-terminal-panel").locator(".tabstrip-tab__close");
+      expect(await closeControl.getAttribute("aria-label")).toBe("Close terminal session: bash");
+      await closeControl.click();
+      const terminalClose = await gateway.waitForRequest("terminal.close");
+      expect(terminalClose.params).toEqual({ sessionId: "terminal-e2e" });
+    });
   });
 });

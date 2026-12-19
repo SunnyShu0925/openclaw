@@ -1,9 +1,42 @@
-// Discord tests cover dm command auth plugin behavior.
+import { installDiscordIngressTestRuntime } from "../test-support/ingress-runtime.js";
+
+installDiscordIngressTestRuntime();
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   resolveDiscordDmCommandAccess,
   resolveDiscordTextCommandAccess,
 } from "./dm-command-auth.js";
+
+const participantResolutions = vi.hoisted(
+  () =>
+    [] as Array<
+      ReturnType<
+        NonNullable<
+          import("openclaw/plugin-sdk/channel-ingress-runtime").ChannelIngressIdentityDescriptor["resolveParticipant"]
+        >
+      >
+    >,
+);
+vi.mock("openclaw/plugin-sdk/channel-ingress-runtime", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("openclaw/plugin-sdk/channel-ingress-runtime")>();
+  return {
+    ...actual,
+    defineStableChannelIngressIdentity: (
+      params: Parameters<typeof actual.defineStableChannelIngressIdentity>[0],
+    ) => {
+      const identity = actual.defineStableChannelIngressIdentity(params);
+      return {
+        ...identity,
+        resolveParticipant: (subject) => {
+          const participant = identity.resolveParticipant?.(subject);
+          participantResolutions.push(participant);
+          return participant;
+        },
+      } satisfies typeof identity;
+    },
+  };
+});
 
 const canViewDiscordGuildChannelMock = vi.hoisted(() => vi.fn());
 type DiscordDmIngressAccess = Awaited<ReturnType<typeof resolveDiscordDmCommandAccess>>;
@@ -26,10 +59,29 @@ describe("resolveDiscordTextCommandAccess", () => {
     name: "alice",
     tag: "alice#0001",
   };
+  const guildChannel = { accountId: "default", conversationId: "c1", isGroupDm: false };
+
+  it.each([
+    { memberAccessConfigured: false, isPluralKit: false, admission: "dispatch" },
+    { memberAccessConfigured: true, isPluralKit: false, admission: "drop" },
+    { memberAccessConfigured: false, isPluralKit: true, admission: "drop" },
+  ])("gates guild chat (restricted=$memberAccessConfigured, proxy=$isPluralKit)", async (row) => {
+    const result = await resolveDiscordTextCommandAccess({
+      ...guildChannel,
+      sender: { ...sender, isPluralKit: row.isPluralKit },
+      memberAccessConfigured: row.memberAccessConfigured,
+      memberAllowed: false,
+      allowNameMatching: false,
+      allowTextCommands: true,
+      hasControlCommand: false,
+    });
+    expect(result.ingress.admission).toBe(row.admission);
+    expect(result.commandAccess.authorized).toBe(false);
+  });
 
   it("authorizes guild text commands from owner allowlists", async () => {
     const result = await resolveDiscordTextCommandAccess({
-      accountId: "default",
+      ...guildChannel,
       sender,
       ownerAllowFrom: ["discord:123"],
       memberAccessConfigured: false,
@@ -38,13 +90,13 @@ describe("resolveDiscordTextCommandAccess", () => {
       allowTextCommands: true,
       hasControlCommand: true,
     });
-    expect(result.authorized).toBe(true);
-    expect(result.shouldBlockControlCommand).toBe(false);
+    expect(result.commandAccess.authorized).toBe(true);
+    expect(result.commandAccess.shouldBlockControlCommand).toBe(false);
   });
 
   it("authorizes guild text commands from member access facts", async () => {
     const result = await resolveDiscordTextCommandAccess({
-      accountId: "default",
+      ...guildChannel,
       sender,
       ownerAllowFrom: [],
       memberAccessConfigured: true,
@@ -53,13 +105,13 @@ describe("resolveDiscordTextCommandAccess", () => {
       allowTextCommands: true,
       hasControlCommand: true,
     });
-    expect(result.authorized).toBe(true);
-    expect(result.shouldBlockControlCommand).toBe(false);
+    expect(result.commandAccess.authorized).toBe(true);
+    expect(result.commandAccess.shouldBlockControlCommand).toBe(false);
   });
 
   it("blocks unauthorized guild text control commands", async () => {
     const result = await resolveDiscordTextCommandAccess({
-      accountId: "default",
+      ...guildChannel,
       sender,
       ownerAllowFrom: ["discord:999"],
       memberAccessConfigured: true,
@@ -68,24 +120,37 @@ describe("resolveDiscordTextCommandAccess", () => {
       allowTextCommands: true,
       hasControlCommand: true,
     });
-    expect(result.authorized).toBe(false);
-    expect(result.shouldBlockControlCommand).toBe(true);
+    expect(result.commandAccess.authorized).toBe(false);
+    expect(result.commandAccess.shouldBlockControlCommand).toBe(true);
   });
 
-  it("preserves configured mode when access groups are disabled", async () => {
-    const result = await resolveDiscordTextCommandAccess({
-      accountId: "default",
+  it("applies the PluralKit provenance downgrade to strict group commands", async () => {
+    const ordinary = await resolveDiscordTextCommandAccess({
+      ...guildChannel,
       sender,
-      ownerAllowFrom: [],
+      ownerAllowFrom: ["discord:123"],
       memberAccessConfigured: false,
       memberAllowed: false,
       allowNameMatching: false,
-      cfg: { commands: { useAccessGroups: false } },
       allowTextCommands: true,
       hasControlCommand: true,
+      minIdentifierAuthentication: "verified",
     });
-    expect(result.authorized).toBe(true);
-    expect(result.shouldBlockControlCommand).toBe(false);
+    const pluralKit = await resolveDiscordTextCommandAccess({
+      ...guildChannel,
+      sender: { id: "pk-member-1", name: "Echo", isPluralKit: true },
+      ownerAllowFrom: ["pk:pk-member-1"],
+      memberAccessConfigured: false,
+      memberAllowed: false,
+      allowNameMatching: false,
+      allowTextCommands: true,
+      hasControlCommand: true,
+      minIdentifierAuthentication: "verified",
+    });
+
+    expect(ordinary.commandAccess.authorized).toBe(true);
+    expect(pluralKit.commandAccess.authorized).toBe(false);
+    expect(pluralKit.commandAccess.shouldBlockControlCommand).toBe(true);
   });
 });
 
@@ -96,43 +161,53 @@ describe("resolveDiscordDmCommandAccess", () => {
     tag: "alice#0001",
   };
 
+  function resolveDmAccess(
+    overrides: Partial<Parameters<typeof resolveDiscordDmCommandAccess>[0]>,
+  ) {
+    return resolveDiscordDmCommandAccess({
+      accountId: "default",
+      dmPolicy: "open",
+      configuredAllowFrom: [],
+      sender,
+      allowNameMatching: false,
+      readStoreAllowFrom: async () => [],
+      ...overrides,
+    });
+  }
+
   beforeEach(() => {
     canViewDiscordGuildChannelMock.mockReset();
   });
 
-  async function resolveOpenDmAccess(configuredAllowFrom: string[]) {
-    return await resolveDiscordDmCommandAccess({
-      accountId: "default",
-      dmPolicy: "open",
-      configuredAllowFrom,
-      sender,
-      allowNameMatching: false,
-      readStoreAllowFrom: async () => [],
-    });
-  }
-
   it("blocks open DMs without allowlist wildcard entries", async () => {
-    const result = await resolveOpenDmAccess([]);
+    const result = await resolveDmAccess({ configuredAllowFrom: [] });
 
     expect(result.senderAccess.decision).toBe("block");
     expect(dmCommandAuthorized(result)).toBe(false);
   });
 
   it("marks command auth true when sender is allowlisted", async () => {
-    const result = await resolveOpenDmAccess(["discord:123"]);
+    const result = await resolveDmAccess({ configuredAllowFrom: ["discord:123"] });
 
     expect(result.senderAccess.decision).toBe("allow");
     expect(dmCommandAuthorized(result)).toBe(true);
   });
 
+  it("authorizes a matching Discord tag when name matching is enabled", async () => {
+    const result = await resolveDmAccess({
+      dmPolicy: "allowlist",
+      configuredAllowFrom: ["alice#0001"],
+      sender: { id: "999", name: "alice", tag: "alice#0001" },
+      allowNameMatching: true,
+    });
+
+    expect(result.senderAccess.allowed).toBe(true);
+  });
+
   it("blocks open DMs when configured allowlist does not match", async () => {
-    const result = await resolveDiscordDmCommandAccess({
-      accountId: "default",
+    const result = await resolveDmAccess({
       dmPolicy: "open",
       configuredAllowFrom: ["discord:999"],
-      sender,
-      allowNameMatching: false,
-      readStoreAllowFrom: async () => [],
     });
 
     expect(result.senderAccess.decision).toBe("block");
@@ -141,13 +216,9 @@ describe("resolveDiscordDmCommandAccess", () => {
   });
 
   it("returns pairing decision and unauthorized command auth for unknown senders", async () => {
-    const result = await resolveDiscordDmCommandAccess({
-      accountId: "default",
+    const result = await resolveDmAccess({
       dmPolicy: "pairing",
       configuredAllowFrom: ["discord:456"],
-      sender,
-      allowNameMatching: false,
-      readStoreAllowFrom: async () => [],
     });
 
     expect(result.senderAccess.decision).toBe("pairing");
@@ -155,12 +226,9 @@ describe("resolveDiscordDmCommandAccess", () => {
   });
 
   it("authorizes sender from pairing-store allowlist entries", async () => {
-    const result = await resolveDiscordDmCommandAccess({
-      accountId: "default",
+    const result = await resolveDmAccess({
       dmPolicy: "pairing",
       configuredAllowFrom: [],
-      sender,
-      allowNameMatching: false,
       readStoreAllowFrom: async () => ["discord:123"],
     });
 
@@ -169,16 +237,15 @@ describe("resolveDiscordDmCommandAccess", () => {
   });
 
   it("authorizes PluralKit senders from prefixed pairing-store allowlist entries", async () => {
-    const result = await resolveDiscordDmCommandAccess({
-      accountId: "default",
+    const result = await resolveDmAccess({
       dmPolicy: "pairing",
       configuredAllowFrom: [],
       sender: {
         id: "pk-member-1",
         name: "Echo",
         tag: "Echo",
+        isPluralKit: true,
       },
-      allowNameMatching: false,
       readStoreAllowFrom: async () => ["pk:pk-member-1"],
     });
 
@@ -186,15 +253,35 @@ describe("resolveDiscordDmCommandAccess", () => {
     expect(dmCommandAuthorized(result)).toBe(true);
   });
 
+  it("distinguishes Gateway-bound Discord ids from asserted PluralKit member ids", async () => {
+    const ordinary = await resolveDmAccess({
+      dmPolicy: "allowlist",
+      configuredAllowFrom: ["discord:123"],
+      minIdentifierAuthentication: "verified",
+    });
+    const pluralKit = await resolveDmAccess({
+      dmPolicy: "allowlist",
+      configuredAllowFrom: ["pk:pk-member-1"],
+      sender: { id: "pk-member-1", name: "Echo", isPluralKit: true },
+      minIdentifierAuthentication: "verified",
+    });
+    const compatiblePluralKitDefault = await resolveDmAccess({
+      dmPolicy: "allowlist",
+      configuredAllowFrom: ["pk:pk-member-1"],
+      sender: { id: "pk-member-1", name: "Echo", isPluralKit: true },
+    });
+
+    expect(ordinary.senderAccess.decision).toBe("allow");
+    expect(pluralKit.senderAccess.decision).toBe("block");
+    expect(compatiblePluralKitDefault.senderAccess.decision).toBe("allow");
+  });
+
   it("authorizes allowlist DMs from a Discord channel audience access group", async () => {
     canViewDiscordGuildChannelMock.mockResolvedValueOnce(true);
 
-    const result = await resolveDiscordDmCommandAccess({
-      accountId: "default",
+    const result = await resolveDmAccess({
       dmPolicy: "allowlist",
       configuredAllowFrom: ["accessGroup:maintainers"],
-      sender,
-      allowNameMatching: false,
       cfg: {
         accessGroups: {
           maintainers: {
@@ -205,7 +292,6 @@ describe("resolveDiscordDmCommandAccess", () => {
         },
       },
       token: "token",
-      readStoreAllowFrom: async () => [],
     });
 
     expect(canViewDiscordGuildChannelMock).toHaveBeenCalledWith("guild-1", "channel-1", "123", {
@@ -226,12 +312,9 @@ describe("resolveDiscordDmCommandAccess", () => {
   });
 
   it("authorizes allowlist DMs from a generic message sender access group", async () => {
-    const result = await resolveDiscordDmCommandAccess({
-      accountId: "default",
+    const result = await resolveDmAccess({
       dmPolicy: "allowlist",
       configuredAllowFrom: ["accessGroup:owners"],
-      sender,
-      allowNameMatching: false,
       cfg: {
         accessGroups: {
           owners: {
@@ -243,7 +326,6 @@ describe("resolveDiscordDmCommandAccess", () => {
           },
         },
       },
-      readStoreAllowFrom: async () => [],
     });
 
     expect(canViewDiscordGuildChannelMock).not.toHaveBeenCalled();
@@ -254,12 +336,9 @@ describe("resolveDiscordDmCommandAccess", () => {
   it("fails closed when a Discord channel audience access group lookup rejects", async () => {
     canViewDiscordGuildChannelMock.mockRejectedValueOnce(new Error("missing intent"));
 
-    const result = await resolveDiscordDmCommandAccess({
-      accountId: "default",
+    const result = await resolveDmAccess({
       dmPolicy: "allowlist",
       configuredAllowFrom: ["accessGroup:maintainers"],
-      sender,
-      allowNameMatching: false,
       cfg: {
         accessGroups: {
           maintainers: {
@@ -269,25 +348,38 @@ describe("resolveDiscordDmCommandAccess", () => {
           },
         },
       },
-      readStoreAllowFrom: async () => [],
-    });
-
-    expect(result.senderAccess.decision).toBe("block");
-    expect(dmCommandAuthorized(result)).toBe(false);
-  });
-
-  it("keeps open DM blocked without wildcard even when access groups are disabled", async () => {
-    const result = await resolveDiscordDmCommandAccess({
-      accountId: "default",
-      dmPolicy: "open",
-      configuredAllowFrom: [],
-      sender,
-      allowNameMatching: false,
-      cfg: { commands: { useAccessGroups: false } },
-      readStoreAllowFrom: async () => [],
     });
 
     expect(result.senderAccess.decision).toBe("block");
     expect(dmCommandAuthorized(result)).toBe(false);
   });
 });
+
+it.each(["user", "bot", "pluralkit-member", undefined] as const)(
+  "keeps Discord participant kind %s separate without guessing",
+  async (participantKind) => {
+    participantResolutions.length = 0;
+    await resolveDiscordDmCommandAccess({
+      accountId: "default",
+      dmPolicy: "open",
+      configuredAllowFrom: ["*"],
+      sender: {
+        id: "123",
+        ...(participantKind === "pluralkit-member"
+          ? { isPluralKit: true }
+          : { authorKind: participantKind }),
+      },
+      allowNameMatching: false,
+      readStoreAllowFrom: async () => [],
+    });
+    expect(participantResolutions).toEqual([
+      participantKind
+        ? {
+            domain: participantKind === "pluralkit-member" ? "pluralkit" : "discord",
+            idKind: participantKind,
+            id: "123",
+          }
+        : undefined,
+    ]);
+  },
+);

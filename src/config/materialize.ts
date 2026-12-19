@@ -1,50 +1,22 @@
-// Materializes normalized config into runtime-ready settings.
 import type { PluginManifestRegistry } from "../plugins/manifest-registry.js";
+import { isPlainObject, resolveUserPath } from "../utils.js";
+import { attachAgentListProjection } from "./agent-list-projection.js";
 import {
-  applyCompactionDefaults,
   applyContextPruningDefaults,
   applyAgentDefaults,
-  applyCronDefaults,
-  applyLoggingDefaults,
   applyMessageDefaults,
   applyModelDefaults,
   applySessionDefaults,
-  applyTalkConfigNormalization,
 } from "./defaults.js";
 import { normalizeExecSafeBinProfilesInConfig } from "./normalize-exec-safe-bin.js";
-import { normalizeConfigPaths } from "./normalize-paths.js";
+import { captureConfigResolutionFactsThroughRewrite } from "./resolution-facts.js";
+import { projectSkillWorkshopPluginPolicy } from "./skill-workshop-plugin-migration.js";
+import { normalizeTalkConfig } from "./talk.js";
 import type { OpenClawConfig, ResolvedSourceConfig, RuntimeConfig } from "./types.js";
 
-type ConfigMaterializationMode = "load" | "missing" | "snapshot";
-
-/** Defaults profile selected for config load, missing-file, or snapshot materialization. */
-type MaterializationProfile = {
-  includeCompactionDefaults: boolean;
-  includeContextPruningDefaults: boolean;
-  includeLoggingDefaults: boolean;
-  normalizePaths: boolean;
-};
-
-const MATERIALIZATION_PROFILES: Record<ConfigMaterializationMode, MaterializationProfile> = {
-  load: {
-    includeCompactionDefaults: true,
-    includeContextPruningDefaults: true,
-    includeLoggingDefaults: true,
-    normalizePaths: true,
-  },
-  missing: {
-    includeCompactionDefaults: true,
-    includeContextPruningDefaults: true,
-    includeLoggingDefaults: false,
-    normalizePaths: false,
-  },
-  snapshot: {
-    includeCompactionDefaults: false,
-    includeContextPruningDefaults: false,
-    includeLoggingDefaults: true,
-    normalizePaths: true,
-  },
-};
+const PATH_VALUE_RE = /^~(?=$|[\\/])/;
+const PATH_KEY_RE = /(dir|path|paths|file|root|workspace)$/i;
+const PATH_LIST_KEYS = new Set(["paths", "pathPrepend"]);
 
 export function asResolvedSourceConfig(config: OpenClawConfig): ResolvedSourceConfig {
   return config as ResolvedSourceConfig;
@@ -56,34 +28,50 @@ export function asRuntimeConfig(config: OpenClawConfig): RuntimeConfig {
 
 export function materializeRuntimeConfig(
   config: OpenClawConfig,
-  mode: ConfigMaterializationMode,
   options: {
+    env?: NodeJS.ProcessEnv;
+    homedir?: () => string;
     manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
     loadManifestRegistry?: () => Pick<PluginManifestRegistry, "plugins"> | undefined;
   } = {},
 ): RuntimeConfig {
-  const profile = MATERIALIZATION_PROFILES[mode];
+  const carryResolutionFacts = captureConfigResolutionFactsThroughRewrite(config);
   let next = applyMessageDefaults(config);
-  if (profile.includeLoggingDefaults) {
-    next = applyLoggingDefaults(next);
-  }
   next = applySessionDefaults(next);
   next = applyAgentDefaults(next);
-  next = applyCronDefaults(next);
-  if (profile.includeContextPruningDefaults) {
-    next = applyContextPruningDefaults(next, { manifestRegistry: options.manifestRegistry });
-  }
-  if (profile.includeCompactionDefaults) {
-    next = applyCompactionDefaults(next);
-  }
+  next = applyContextPruningDefaults(next, options);
   next = applyModelDefaults(next, {
     manifestRegistry: options.manifestRegistry,
     loadManifestRegistry: options.loadManifestRegistry,
   });
-  next = applyTalkConfigNormalization(next);
-  if (profile.normalizePaths) {
-    normalizeConfigPaths(next);
+  next = normalizeTalkConfig(next);
+  next = projectSkillWorkshopPluginPolicy(next).config;
+  function normalizeAny(key: string | undefined, value: unknown): unknown {
+    if (typeof value === "string") {
+      return key &&
+        PATH_VALUE_RE.test(value.trim()) &&
+        (PATH_KEY_RE.test(key) || PATH_LIST_KEYS.has(key))
+        ? resolveUserPath(value, options.env, options.homedir)
+        : value;
+    }
+    if (Array.isArray(value)) {
+      const normalizeChildren = Boolean(key && PATH_LIST_KEYS.has(key));
+      return value.map((entry) =>
+        normalizeAny(typeof entry === "string" && normalizeChildren ? key : undefined, entry),
+      );
+    }
+    if (isPlainObject(value)) {
+      for (const [childKey, childValue] of Object.entries(value)) {
+        const normalized = normalizeAny(childKey, childValue);
+        if (normalized !== childValue) {
+          value[childKey] = normalized;
+        }
+      }
+    }
+    return value;
   }
+  normalizeAny(undefined, next);
   normalizeExecSafeBinProfilesInConfig(next);
-  return asRuntimeConfig(next);
+  carryResolutionFacts(next);
+  return asRuntimeConfig(next.agents?.entries ? attachAgentListProjection(next) : next);
 }

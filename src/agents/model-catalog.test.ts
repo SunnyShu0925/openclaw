@@ -1,2068 +1,990 @@
-// Covers model catalog loading, plugin manifests, normalization, and suppression.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../config/config.js";
-import { resetLogger, setLoggerOverride } from "../logging/logger.js";
-import { PLUGIN_MODEL_CATALOG_GENERATED_BY } from "./plugin-model-catalog.js";
+import { normalizeModelCatalogProviderRows } from "@openclaw/model-catalog-core/model-catalog-normalize";
+import type {
+  ModelCatalog,
+  ModelCatalogModel,
+} from "@openclaw/model-catalog-core/model-catalog-types";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ModelDefinitionConfig, ModelProviderConfig } from "../config/types.models.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { validateConfigObjectRaw } from "../config/validation-core.js";
+import { planEffectiveModelCatalogRows } from "../model-catalog/index.js";
+import { resolveRemoteCatalogUrl } from "../model-catalog/remote-config.js";
+import { withRemoteModelCatalogSnapshot } from "../model-catalog/remote-overlay.js";
+import {
+  buildOpenAICompatibleLiveProviderCatalog,
+  clearLiveCatalogCacheForTests,
+} from "../plugin-sdk/provider-catalog-live-runtime.js";
+import * as pluginMetadata from "../plugins/plugin-metadata-snapshot.js";
+import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
+import {
+  createPluginManifestRecordFixture,
+  createPluginMetadataSnapshotFixture,
+} from "../plugins/plugin-metadata.test-support.js";
+import { copyProviderCatalogOutcomes } from "../plugins/provider-catalog-result.js";
+import * as providerModelRoutes from "../plugins/provider-model-routes.js";
+import {
+  PREPARED_THINKING_POLICY,
+  type ThinkingCatalogPolicyCarrier,
+} from "../plugins/provider-thinking-catalog.js";
+import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
+import { collectForRetentionCheck } from "../test-utils/retention.js";
+import { createEmptyPreparedModelRuntimeFixture } from "./embedded-agent-runner/model.fixture.test-support.js";
+import {
+  createEmptyAgentDiscoveryStores,
+  resolveModelAsync,
+} from "./embedded-agent-runner/model.js";
+import { resolveOAuthApiKeyMarker } from "./model-auth-markers.js";
+import { modelDefinition as configuredModel } from "./model-auth.fixtures.test-support.js";
+import { enrichHarnessRows, modelCatalogRowToEntry } from "./model-catalog-entry.js";
+import { row } from "./model-catalog-fixtures.test-support.js";
+import { findModelCatalogEntry } from "./model-catalog-lookup.js";
+import { overlayCatalogMetadata } from "./model-catalog-metadata.js";
+import {
+  resolveLogicalVisibleModelCatalog,
+  resolveLogicalModelCatalogEntryState,
+} from "./model-catalog-visibility.js";
+import {
+  buildPreparedModelCatalogSnapshot,
+  type BuildPreparedModelCatalogParams,
+  loadManifestModelCatalog,
+  overlayConfiguredModelCatalog,
+} from "./model-catalog.js";
+import type { ModelCatalogEntry, ModelCatalogSnapshot } from "./model-catalog.types.js";
+import { createModelVisibilityPolicy } from "./model-visibility-policy.js";
+import { AuthStorage } from "./sessions/auth-storage.js";
+import { ModelRegistry } from "./sessions/model-registry.js";
 
-type AgentModelDiscoveryModule = typeof import("./agent-model-discovery.js");
+type AugmentModelCatalogWithProviderPlugins =
+  typeof import("../plugins/provider-runtime.runtime.js").augmentModelCatalogWithProviderPlugins;
 
-let setModelCatalogImportForTest: typeof import("./model-catalog.js").setModelCatalogImportForTest;
-let findModelCatalogEntry: typeof import("./model-catalog.js").findModelCatalogEntry;
-let findModelInCatalog: typeof import("./model-catalog.js").findModelInCatalog;
-let loadManifestModelCatalog: typeof import("./model-catalog.js").loadManifestModelCatalog;
-let loadModelCatalog: typeof import("./model-catalog.js").loadModelCatalog;
-let modelSupportsInput: typeof import("./model-catalog.js").modelSupportsInput;
-let resetModelCatalogCache: typeof import("./model-catalog.js").resetModelCatalogCache;
-let resetModelCatalogCacheForTest: typeof import("./model-catalog.js").resetModelCatalogCacheForTest;
-let augmentCatalogMock: ReturnType<typeof vi.fn>;
-let prepareOpenClawModelsJsonSourceMock: ReturnType<typeof vi.fn>;
-let currentPluginMetadataSnapshotMock: ReturnType<typeof vi.fn<(...args: unknown[]) => unknown>>;
-let loadPluginMetadataSnapshotMock: ReturnType<typeof vi.fn<(...args: unknown[]) => unknown>>;
-let readFileMock: ReturnType<typeof vi.fn<(pathname: string) => Promise<string>>>;
-let buildAgentModelCatalogCacheKeyMock: ReturnType<typeof vi.fn>;
-let buildModelsJsonSourceFingerprintMock: ReturnType<typeof vi.fn>;
-let readCachedAgentModelCatalogMock: ReturnType<typeof vi.fn>;
-let writeCachedAgentModelCatalogMock: ReturnType<typeof vi.fn>;
-
-vi.mock("./model-suppression.runtime.js", () => ({
-  shouldSuppressBuiltInModel: (params: { provider?: string; id?: string; baseUrl?: string }) =>
-    isSuppressedModel(params.provider, params.id, params.baseUrl),
-  buildShouldSuppressBuiltInModel:
-    () => (params: { provider?: string; id?: string; baseUrl?: string }) =>
-      isSuppressedModel(params.provider, params.id, params.baseUrl),
+const mocks = vi.hoisted(() => ({
+  augmentModelCatalogWithProviderPlugins: vi.fn<AugmentModelCatalogWithProviderPlugins>(
+    async () => [],
+  ),
 }));
 
-function isDirectOpenAiBaseUrl(baseUrl?: string): boolean {
-  const trimmed = baseUrl?.trim();
-  if (!trimmed) {
-    return true;
-  }
+// mock-isolation: catalog tests supply provider metadata without loading provider runtimes.
+vi.mock("../plugins/provider-runtime.runtime.js", () => mocks);
+vi.mock("../model-catalog/index.js", { spy: true });
+vi.mock("@openclaw/model-catalog-core/model-catalog-normalize", { spy: true });
+
+const metadataSnapshot = createPluginMetadataSnapshotFixture();
+
+function createManifestSnapshot(provider: string, modelCatalog: ModelCatalog) {
+  return createPluginMetadataSnapshotFixture({
+    plugins: [{ id: provider, origin: "bundled", providers: [provider], modelCatalog }],
+  });
+}
+
+function providerManifestSnapshot(
+  provider: string,
+  discovery: "static" | "refreshable" | "runtime",
+  modelIds: string[],
+  aliases: string[] = [],
+): PluginMetadataSnapshot {
+  const models = modelIds.map((id) => ({ id, name: id }));
+  return createManifestSnapshot(provider, {
+    aliases: Object.fromEntries(aliases.map((alias) => [alias, { provider }])),
+    providers: { [provider]: { api: "openai-responses", models } },
+    discovery: { [provider]: discovery },
+  });
+}
+
+function providerConfig(provider: string, entry: ModelProviderConfig): OpenClawConfig {
+  return { plugins: { enabled: false }, models: { providers: { [provider]: entry } } };
+}
+
+const fableWindows = () => [
+  { id: "200k", label: "200K", contextWindow: 200_000 },
+  { id: "1m", label: "1M", contextWindow: 1_000_000 },
+];
+function fableManifest(extra: Partial<ModelCatalogModel> = {}) {
+  const model: ModelCatalogModel = {
+    id: "claude-fable-5",
+    contextWindow: 1_000_000,
+    contextWindows: fableWindows(),
+    contextWindowDefault: "1m",
+    ...extra,
+  };
+  return createManifestSnapshot("anthropic", {
+    discovery: { anthropic: "refreshable" },
+    providers: { anthropic: { models: [model] } },
+  });
+}
+
+const fableEntry = {
+  id: "claude-fable-5",
+  name: "Claude Fable 5",
+  provider: "anthropic",
+  api: "anthropic-messages",
+  baseUrl: "https://api.anthropic.com",
+} satisfies ModelCatalogEntry;
+
+async function build(
+  params: Partial<BuildPreparedModelCatalogParams> & { entries?: ModelCatalogEntry[] },
+) {
+  return await buildPreparedModelCatalogSnapshot({
+    agentDir: "/tmp/model-catalog-test",
+    authCredentials: params.authCredentials ?? {},
+    config: params.config ?? { plugins: { enabled: false } },
+    metadataSnapshot: params.metadataSnapshot ?? metadataSnapshot,
+    models: params.entries ?? [],
+    readOnly: params.readOnly ?? true,
+    providerOutcomes: params.providerOutcomes,
+    includeProviderPluginAugmentation: params.includeProviderPluginAugmentation,
+  });
+}
+
+const customRoute = {
+  provider: "custom",
+  api: "openai-responses",
+  baseUrl: "https://route-a.example.test/v1",
+} as const;
+
+beforeEach(() => {
+  mocks.augmentModelCatalogWithProviderPlugins.mockReset();
+  mocks.augmentModelCatalogWithProviderPlugins.mockResolvedValue([]);
+  clearLiveCatalogCacheForTests();
+});
+
+it("resolves provider policies once per registry and manifest merge", async () => {
+  const provider = "catalog-policy-fixture";
+  const manifest = providerManifestSnapshot(provider, "static", ["first", "second"]);
+  const lookup = vi.spyOn(providerModelRoutes, "resolveProviderModelPolicySurface");
   try {
-    return new URL(trimmed).hostname.toLowerCase().replace(/\.+$/, "") === "api.openai.com";
-  } catch {
-    return false;
-  }
-}
-
-function isSuppressedModel(provider?: string, id?: string, baseUrl?: string): boolean {
-  const modelId = id?.trim().toLowerCase();
-  if (!modelId) {
-    return false;
-  }
-  if (modelId !== "gpt-5.3-codex-spark") {
-    return false;
-  }
-  if (provider === "azure-openai-responses") {
-    return true;
-  }
-  return provider === "openai" && isDirectOpenAiBaseUrl(baseUrl);
-}
-
-function mockCatalogImportFailThenRecover() {
-  // Simulates a transient discovery import failure so cache/error handling can
-  // prove the catalog loader recovers on the next attempt.
-  let call = 0;
-  setModelCatalogImportForTest(async () => {
-    call += 1;
-    if (call === 1) {
-      throw new Error("boom");
+    for (const buildNumber of [1, 2]) {
+      const snapshot = await build({
+        metadataSnapshot: manifest,
+        entries: [{ provider, id: "first", name: "First" }],
+      });
+      expect(snapshot.entries.map((entry) => entry.id)).toEqual(["first", "second"]);
+      expect(lookup.mock.calls.filter(([id]) => id === provider)).toHaveLength(buildNumber);
     }
-    return {
-      discoverAuthStorage: () => ({}),
-      AuthStorage: function AuthStorage() {},
-      discoverModels: () => ({
-        getAll() {
-          return [{ id: "gpt-4.1", name: "GPT-4.1", provider: "openai" }];
-        },
-      }),
-      ModelRegistry: class {
-        getAll() {
-          return [{ id: "gpt-4.1", name: "GPT-4.1", provider: "openai" }];
-        }
-      },
-    } as unknown as AgentModelDiscoveryModule;
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
+const syntheticBaseUrl = "https://synthetic.invalid/v1";
+async function discoverSyntheticModels(data: { id: string; modalities?: unknown }[]) {
+  const discovered = await buildOpenAICompatibleLiveProviderCatalog({
+    providerId: "synthetic",
+    providerConfig: { baseUrl: syntheticBaseUrl, api: "openai-completions", models: [] },
+    discoveryMode: "strict",
+    fetchGuard: async () => ({
+      response: Response.json({ data }),
+      finalUrl: `${syntheticBaseUrl}/models`,
+      release: async () => {},
+    }),
   });
-  return () => call;
+  if (!discovered || !("provider" in discovered)) {
+    throw new Error("Expected provider discovery");
+  }
+  return discovered;
 }
 
-function mockAgentDiscoveryModels(models: unknown[]) {
-  setModelCatalogImportForTest(
-    async () =>
-      ({
-        discoverAuthStorage: () => ({}),
-        AuthStorage: function AuthStorage() {},
-        discoverModels: () => ({
-          getAll() {
-            return models;
-          },
-        }),
-        ModelRegistry: class {
-          getAll() {
-            return models;
-          }
-        },
-      }) as unknown as AgentModelDiscoveryModule,
+async function listedSyntheticIds(
+  cfg: OpenClawConfig,
+  snapshot: ModelCatalogSnapshot,
+  view: "default" | "all",
+  defaultModel?: string,
+) {
+  const visible = await resolveLogicalVisibleModelCatalog({
+    cfg,
+    catalog: snapshot.entries,
+    routeVariants: snapshot.routeVariants,
+    defaultProvider: "synthetic",
+    ...(defaultModel && {
+      defaultModel,
+      retainedModel: { provider: "synthetic", model: defaultModel },
+    }),
+    view,
+    metadataSnapshot,
+    evaluateEntry: async () =>
+      resolveLogicalModelCatalogEntryState({
+        evaluation: { availability: true, routeResolution: null },
+      }),
+  });
+  return visible.map(({ id }) => id);
+}
+
+function resolveSyntheticModel(
+  config: OpenClawConfig,
+  modelCatalog: ModelCatalogSnapshot,
+  agentDir: string,
+  id: string,
+) {
+  const preparedModelRuntime = {
+    ...createEmptyPreparedModelRuntimeFixture({
+      config,
+      agentDir,
+      metadataSnapshot,
+      createStores: createEmptyAgentDiscoveryStores,
+    }),
+    modelCatalog,
+  };
+  return resolveModelAsync("synthetic", id, preparedModelRuntime.agentDir, config, {
+    preparedModelRuntime,
+    skipAgentDiscovery: true,
+  });
+}
+
+it("publishes a listed row without capability metadata as unknown, not excluded", async () => {
+  const discovered = await discoverSyntheticModels([{ id: "voice-v2" }]);
+  expect(discovered.provider.models).toEqual([
+    expect.not.objectContaining({ inference: expect.anything() }),
+  ]);
+});
+
+it("keeps an unlikely-chat bare row out of the default view but runs a typed ref", async () => {
+  const config: OpenClawConfig = { plugins: { enabled: false } };
+  const discovered = await discoverSyntheticModels([{ id: "voice-tts-2" }, { id: "chat-v2" }]);
+  const snapshot = await build({
+    config,
+    entries: discovered.provider.models.map((model) => ({ ...model, provider: "synthetic" })),
+    providerOutcomes: copyProviderCatalogOutcomes(discovered),
+  });
+  const listed = (view: "default" | "all") => listedSyntheticIds(config, snapshot, view);
+  expect(await listed("default")).toEqual(["chat-v2"]);
+  expect((await listed("all")).toSorted()).toEqual(["chat-v2", "voice-tts-2"]);
+  const resolution = await resolveSyntheticModel(
+    config,
+    snapshot,
+    "unused:unlikely-chat",
+    "voice-tts-2",
   );
-}
+  expect(resolution.error).toMatch(/^Unknown model: synthetic\/voice-tts-2\./);
+});
 
-function mockSingleOpenAiCatalogModel() {
-  mockAgentDiscoveryModels([{ id: "gpt-4.1", provider: "openai", name: "GPT-4.1" }]);
-}
-
-function emptyPluginMetadataSnapshot() {
-  return {
-    policyHash: "test-policy",
-    configFingerprint: "test-config",
-    index: {
-      policyHash: "test-policy",
-      plugins: [],
-    },
-    owners: {
-      channels: new Map(),
-      channelConfigs: new Map(),
-      providers: new Map(),
-      modelCatalogProviders: new Map(),
-      cliBackends: new Map(),
-      setupProviders: new Map(),
-      commandAliases: new Map(),
-      contracts: new Map(),
-    },
-    plugins: [],
-  };
-}
-
-function modelIdNormalizationSnapshot() {
-  return {
-    ...emptyPluginMetadataSnapshot(),
-    configFingerprint: "model-id-normalizers",
-    plugins: [
-      {
-        id: "external-normalizer",
-        modelIdNormalization: {
-          providers: {
-            custom: {
-              aliases: {
-                latest: "modern-model",
-              },
-              stripPrefixes: ["legacy/"],
-              prefixWhenBare: "vendor",
-            },
-          },
-        },
-      },
-    ],
-  };
-}
-
-function manifestModelCatalogSnapshot(model: {
-  id: string;
-  name?: string;
-  input?: Array<"text" | "image">;
-  reasoning?: boolean;
-  contextWindow?: number;
-}) {
-  // Minimal plugin metadata snapshot containing a manifest-owned external
-  // provider model catalog.
-  return {
-    policyHash: "policy",
-    index: {
-      policyHash: "policy",
-      plugins: [
-        {
-          pluginId: "external-provider",
-          enabled: true,
-          origin: "global",
-        },
-      ],
-    },
-    plugins: [
-      {
-        id: "external-provider",
-        origin: "global",
-        modelCatalog: {
-          providers: {
-            external: {
-              models: [
-                {
-                  name: model.id,
-                  ...model,
-                },
-              ],
-            },
-          },
-        },
-      },
-    ],
-  };
-}
-
-function configuredModel(id: string) {
-  return {
-    id,
-    name: id,
-    reasoning: false,
-    input: ["text"] as Array<"text">,
-    cost: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-    },
-    contextWindow: 128_000,
-    maxTokens: 8192,
-  };
-}
-
-type ModelCatalogEntry = Awaited<
-  ReturnType<typeof import("./model-catalog.js").loadModelCatalog>
->[number];
-
-function findCatalogEntry(
-  entries: readonly ModelCatalogEntry[],
-  provider: string,
-  id: string,
-): ModelCatalogEntry | undefined {
-  return entries.find((entry) => entry.provider === provider && entry.id === id);
-}
-
-function requireCatalogEntry(
-  entries: readonly ModelCatalogEntry[],
-  provider: string,
-  id: string,
-): ModelCatalogEntry {
-  // Most catalog tests need a narrowed entry before checking capabilities or
-  // normalized ids; fail loudly when the fixture model disappears.
-  const entry = findCatalogEntry(entries, provider, id);
-  if (!entry) {
-    throw new Error(`expected catalog entry ${provider}/${id}`);
-  }
-  return entry;
-}
-
-function expectNoCatalogEntry(entries: readonly ModelCatalogEntry[], provider: string, id: string) {
-  expect(findCatalogEntry(entries, provider, id)).toBeUndefined();
-}
-
-function requireMockCallParam(
-  mock: ReturnType<typeof vi.fn>,
-  label: string,
-): Record<string, unknown> {
-  const first = mock.mock.calls[0]?.[0];
-  if (!first || typeof first !== "object" || Array.isArray(first)) {
-    throw new Error(`expected ${label}`);
-  }
-  return first as Record<string, unknown>;
-}
-
-describe("loadModelCatalog", () => {
-  beforeAll(async () => {
-    vi.resetModules();
-    readFileMock = vi.fn<(pathname: string) => Promise<string>>();
-    vi.doMock("node:fs/promises", async (importOriginal) => ({
-      ...(await importOriginal<typeof import("node:fs/promises")>()),
-      readFile: readFileMock,
-    }));
-    prepareOpenClawModelsJsonSourceMock = vi.fn().mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "source-fingerprint",
-      workspaceDir: "/tmp/openclaw-workspace",
-      wrote: false,
-    });
-    buildModelsJsonSourceFingerprintMock = vi.fn().mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "source-fingerprint",
-      workspaceDir: "/tmp/openclaw-workspace",
-    });
-    vi.doMock("./models-config.js", () => ({
-      buildModelsJsonSourceFingerprint: buildModelsJsonSourceFingerprintMock,
-      prepareOpenClawModelsJsonSource: prepareOpenClawModelsJsonSourceMock,
-    }));
-    buildAgentModelCatalogCacheKeyMock = vi.fn(
-      (input: { cacheScope?: { sourceFingerprint?: string } }) =>
-        `test-cache-key:${input.cacheScope?.sourceFingerprint ?? "none"}`,
-    );
-    readCachedAgentModelCatalogMock = vi.fn(() => undefined);
-    writeCachedAgentModelCatalogMock = vi.fn();
-    vi.doMock("./model-catalog-state-cache.js", () => ({
-      buildAgentModelCatalogCacheKey: buildAgentModelCatalogCacheKeyMock,
-      readCachedAgentModelCatalog: readCachedAgentModelCatalogMock,
-      writeCachedAgentModelCatalog: writeCachedAgentModelCatalogMock,
-    }));
-    vi.doMock("./agent-scope.js", () => ({
-      resolveAgentWorkspaceDir: (cfg: OpenClawConfig, agentId: string) => {
-        const entry = cfg.agents?.list?.find((entryEntry) => entryEntry.id === agentId);
-        return entry?.workspace ?? cfg.agents?.defaults?.workspace ?? "/tmp/openclaw-workspace";
-      },
-      resolveDefaultAgentDir: () => "/tmp/openclaw",
-      resolveDefaultAgentId: (cfg: OpenClawConfig) =>
-        cfg.agents?.list?.find((entry) => entry.default)?.id ?? cfg.agents?.list?.[0]?.id ?? "main",
-    }));
-    vi.doMock("../plugins/provider-runtime.runtime.js", () => ({
-      augmentModelCatalogWithProviderPlugins: vi.fn().mockResolvedValue([]),
-    }));
-    currentPluginMetadataSnapshotMock = vi.fn(() => emptyPluginMetadataSnapshot());
-    loadPluginMetadataSnapshotMock = vi.fn(() => emptyPluginMetadataSnapshot());
-    vi.doMock("../plugins/current-plugin-metadata-snapshot.js", () => ({
-      getCurrentPluginMetadataSnapshot: currentPluginMetadataSnapshotMock,
-    }));
-    vi.doMock("../plugins/plugin-metadata-snapshot.js", () => ({
-      loadPluginMetadataSnapshot: loadPluginMetadataSnapshotMock,
-      resolvePluginMetadataSnapshot: (...args: unknown[]) =>
-        currentPluginMetadataSnapshotMock(...args) ?? loadPluginMetadataSnapshotMock(...args),
-    }));
-    vi.doMock("../plugins/manifest-contract-eligibility.js", () => ({
-      isManifestPluginAvailableForControlPlane: ({
-        plugin,
-        snapshot,
-      }: {
-        plugin: { id: string; origin?: string };
-        snapshot: {
-          index?: { plugins?: Array<{ pluginId?: string; id?: string; enabled?: boolean }> };
-        };
-      }) =>
-        plugin.origin === "bundled" ||
-        Boolean(
-          snapshot.index?.plugins?.some(
-            (entry) => (entry.pluginId ?? entry.id) === plugin.id && entry.enabled !== false,
-          ),
-        ),
-      loadManifestMetadataSnapshot: (...args: unknown[]) =>
-        currentPluginMetadataSnapshotMock(...args) ?? loadPluginMetadataSnapshotMock(...args),
-    }));
-
-    ({
-      setModelCatalogImportForTest,
-      findModelCatalogEntry,
-      findModelInCatalog,
-      loadManifestModelCatalog,
-      loadModelCatalog,
-      modelSupportsInput,
-      resetModelCatalogCache,
-      resetModelCatalogCacheForTest,
-    } = await import("./model-catalog.js"));
-    const providerRuntime = await import("../plugins/provider-runtime.runtime.js");
-    augmentCatalogMock = vi.mocked(providerRuntime.augmentModelCatalogWithProviderPlugins);
-  });
-
-  beforeEach(() => {
-    resetModelCatalogCacheForTest();
-    readFileMock.mockReset();
-    readFileMock.mockRejectedValue(
-      Object.assign(new Error("models.json missing"), { code: "ENOENT" }),
-    );
-    prepareOpenClawModelsJsonSourceMock.mockReset();
-    prepareOpenClawModelsJsonSourceMock.mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "source-fingerprint",
-      workspaceDir: "/tmp/openclaw-workspace",
-      wrote: false,
-    });
-    augmentCatalogMock.mockClear();
-    currentPluginMetadataSnapshotMock.mockReset();
-    currentPluginMetadataSnapshotMock.mockReturnValue(undefined);
-    loadPluginMetadataSnapshotMock.mockReset();
-    loadPluginMetadataSnapshotMock.mockReturnValue(emptyPluginMetadataSnapshot());
-    buildModelsJsonSourceFingerprintMock.mockClear();
-    buildModelsJsonSourceFingerprintMock.mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "source-fingerprint",
-      workspaceDir: "/tmp/openclaw-workspace",
-    });
-    buildAgentModelCatalogCacheKeyMock.mockClear();
-    readCachedAgentModelCatalogMock.mockReset();
-    readCachedAgentModelCatalogMock.mockReturnValue(undefined);
-    writeCachedAgentModelCatalogMock.mockClear();
-  });
-
-  afterEach(() => {
-    setModelCatalogImportForTest();
-    resetModelCatalogCacheForTest();
-    vi.restoreAllMocks();
-  });
-
-  afterAll(() => {
-    vi.doUnmock("node:fs/promises");
-    vi.doUnmock("./models-config.js");
-    vi.doUnmock("./model-catalog-state-cache.js");
-    vi.doUnmock("./agent-scope.js");
-    vi.doUnmock("../plugins/provider-runtime.runtime.js");
-    vi.doUnmock("../plugins/current-plugin-metadata-snapshot.js");
-    vi.doUnmock("../plugins/plugin-metadata-snapshot.js");
-    vi.doUnmock("../plugins/manifest-contract-eligibility.js");
-  });
-
-  it("retries after import failure without poisoning the cache", async () => {
-    setLoggerOverride({ level: "silent", consoleLevel: "warn" });
-    try {
-      const getCallCount = mockCatalogImportFailThenRecover();
-
-      const cfg = {} as OpenClawConfig;
-      const first = await loadModelCatalog({ config: cfg });
-      expect(first).toStrictEqual([]);
-
-      const second = await loadModelCatalog({ config: cfg });
-      expect(second).toEqual([{ id: "gpt-4.1", name: "GPT-4.1", provider: "openai" }]);
-      expect(getCallCount()).toBe(2);
-    } finally {
-      setLoggerOverride(null);
-      resetLogger();
-    }
-  });
-
-  it("uses the resolved default agent workspace for registry discovery", async () => {
-    const discoverModels = vi.fn(() => ({
-      getAll() {
-        return [];
-      },
-    }));
-    setModelCatalogImportForTest(
-      async () =>
-        ({
-          discoverAuthStorage: () => ({}),
-          AuthStorage: function AuthStorage() {},
-          discoverModels,
-          ModelRegistry: class {
-            getAll() {
-              return [];
-            }
-          },
-        }) as unknown as AgentModelDiscoveryModule,
-    );
-    const config = {
+it.each([{ input: ["text"], output: ["audio"] }])(
+  "keeps an excluded pin with metadata %j and rejects it before execution",
+  async (modalities) => {
+    const config: OpenClawConfig = {
+      plugins: { enabled: false },
       agents: {
-        list: [{ id: "workspace-agent", default: true, workspace: "/tmp/workspace-agent" }],
+        defaults: {
+          model: { primary: "synthetic/voice-v2" },
+          models: { "synthetic/voice-v2": {} },
+        },
       },
-    } as OpenClawConfig;
-
-    await loadModelCatalog({ config });
-
-    expect(discoverModels).toHaveBeenCalledWith(
-      expect.anything(),
-      "/tmp/openclaw",
-      expect.objectContaining({ workspaceDir: "/tmp/workspace-agent" }),
-    );
-  });
-
-  it("uses the state cached catalog before runtime discovery", async () => {
-    const cached = [{ id: "cached-fast", name: "Cached Fast", provider: "openai" }];
-    readCachedAgentModelCatalogMock.mockReturnValueOnce(cached);
-    const importAgentDiscoveryModule = vi.fn(async () => {
-      throw new Error("provider discovery should not load");
-    });
-    setModelCatalogImportForTest(
-      importAgentDiscoveryModule as unknown as () => Promise<AgentModelDiscoveryModule>,
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    expect(result).toEqual(cached);
-    expect(readCachedAgentModelCatalogMock).toHaveBeenCalledWith({
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:source-fingerprint",
-    });
-    expect(prepareOpenClawModelsJsonSourceMock).not.toHaveBeenCalled();
-    expect(importAgentDiscoveryModule).not.toHaveBeenCalled();
-    expect(writeCachedAgentModelCatalogMock).not.toHaveBeenCalled();
-  });
-
-  it("includes injected metadata snapshots in the state cache key", async () => {
-    const cached = [{ id: "cached-fast", name: "Cached Fast", provider: "openai" }];
-    const metadataSnapshot = emptyPluginMetadataSnapshot();
-    readCachedAgentModelCatalogMock.mockReturnValueOnce(cached);
-
-    const result = await loadModelCatalog({
-      config: {} as OpenClawConfig,
-      metadataSnapshot: metadataSnapshot as never,
-    });
-
-    expect(result).toEqual(cached);
-    expect(buildAgentModelCatalogCacheKeyMock).toHaveBeenCalledWith(
-      expect.objectContaining({ metadataSnapshot }),
-    );
-    expect(prepareOpenClawModelsJsonSourceMock).not.toHaveBeenCalled();
-    expect(writeCachedAgentModelCatalogMock).not.toHaveBeenCalled();
-  });
-
-  it("bypasses the state cached catalog when a refresh is requested", async () => {
-    readCachedAgentModelCatalogMock.mockReturnValue([
-      { id: "cached-stale", name: "Cached Stale", provider: "openai" },
-    ]);
-    mockAgentDiscoveryModels([{ id: "fresh-fast", name: "Fresh Fast", provider: "openai" }]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, useCache: false });
-
-    expect(result).toEqual([{ id: "fresh-fast", name: "Fresh Fast", provider: "openai" }]);
-    expect(readCachedAgentModelCatalogMock).not.toHaveBeenCalled();
-    expect(writeCachedAgentModelCatalogMock).toHaveBeenCalledWith({
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:source-fingerprint",
-      entries: result,
-    });
-  });
-
-  it("writes runtime discovery results to the state catalog cache", async () => {
-    mockAgentDiscoveryModels([{ id: "runtime-fast", name: "Runtime Fast", provider: "openai" }]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    expect(result).toEqual([{ id: "runtime-fast", name: "Runtime Fast", provider: "openai" }]);
-    expect(writeCachedAgentModelCatalogMock).toHaveBeenCalledWith({
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:source-fingerprint",
-      entries: result,
-    });
-  });
-
-  it("exposes only a fully loaded process catalog snapshot", async () => {
-    mockAgentDiscoveryModels([
-      { id: "runtime-reasoner", name: "Runtime Reasoner", provider: "ollama", reasoning: true },
-    ]);
-    await expect(loadModelCatalog({ cacheOnly: true })).resolves.toEqual([]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    await expect(loadModelCatalog({ cacheOnly: true })).resolves.toBe(result);
-    resetModelCatalogCache();
-    await expect(loadModelCatalog({ cacheOnly: true })).resolves.toEqual([]);
-    resetModelCatalogCacheForTest();
-    await expect(loadModelCatalog({ cacheOnly: true })).resolves.toEqual([]);
-  });
-
-  it("does not publish a catalog load from an invalidated generation", async () => {
-    let releaseStaleFingerprint:
-      | ((value: { agentDir: string; fingerprint: string; workspaceDir: string }) => void)
-      | undefined;
-    const staleFingerprint = new Promise<{
-      agentDir: string;
-      fingerprint: string;
-      workspaceDir: string;
-    }>((resolve) => {
-      releaseStaleFingerprint = resolve;
-    });
-    buildModelsJsonSourceFingerprintMock.mockReturnValueOnce(staleFingerprint).mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "fresh-fingerprint",
-      workspaceDir: "/tmp/openclaw-workspace",
-    });
-    const freshCatalog = [{ id: "fresh", name: "Fresh", provider: "ollama", reasoning: true }];
-    const staleCatalog = [{ id: "stale", name: "Stale", provider: "ollama", reasoning: false }];
-    readCachedAgentModelCatalogMock
-      .mockReturnValueOnce(freshCatalog)
-      .mockReturnValueOnce(staleCatalog);
-
-    const staleLoad = loadModelCatalog({ config: {} as OpenClawConfig });
-    resetModelCatalogCache();
-    await expect(loadModelCatalog({ config: {} as OpenClawConfig })).resolves.toBe(freshCatalog);
-    await expect(loadModelCatalog({ cacheOnly: true })).resolves.toBe(freshCatalog);
-
-    releaseStaleFingerprint?.({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "stale-fingerprint",
-      workspaceDir: "/tmp/openclaw-workspace",
-    });
-    await expect(staleLoad).resolves.toBe(staleCatalog);
-    await expect(loadModelCatalog({ cacheOnly: true })).resolves.toBe(freshCatalog);
-  });
-
-  it("preserves runtime model params in the internal catalog", async () => {
-    mockAgentDiscoveryModels([
-      {
-        id: "company-fable",
-        name: "Company Fable",
-        provider: "amazon-bedrock",
-        params: { canonicalModelId: "claude-fable-5" },
-      },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    expect(result).toEqual([
-      {
-        id: "company-fable",
-        name: "Company Fable",
-        provider: "amazon-bedrock",
-        params: { canonicalModelId: "claude-fable-5" },
-      },
-    ]);
-  });
-
-  it("writes runtime discovery results under the refreshed models.json fingerprint", async () => {
-    buildModelsJsonSourceFingerprintMock.mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "pre-refresh-source",
-      workspaceDir: "/tmp/openclaw-workspace",
-    });
-    prepareOpenClawModelsJsonSourceMock.mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "post-refresh-source",
-      workspaceDir: "/tmp/openclaw-workspace",
-      wrote: true,
-    });
-    mockAgentDiscoveryModels([{ id: "runtime-fast", name: "Runtime Fast", provider: "openai" }]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    expect(result).toEqual([{ id: "runtime-fast", name: "Runtime Fast", provider: "openai" }]);
-    expect(readCachedAgentModelCatalogMock).toHaveBeenNthCalledWith(1, {
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:pre-refresh-source",
-    });
-    expect(readCachedAgentModelCatalogMock).toHaveBeenNthCalledWith(2, {
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:post-refresh-source",
-    });
-    expect(writeCachedAgentModelCatalogMock).toHaveBeenCalledWith({
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:post-refresh-source",
-      entries: result,
-    });
-  });
-
-  it("uses a refreshed state cached catalog before runtime discovery", async () => {
-    const cached = [{ id: "cached-fast", name: "Cached Fast", provider: "openai" }];
-    buildModelsJsonSourceFingerprintMock.mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "pre-refresh-source",
-      workspaceDir: "/tmp/openclaw-workspace",
-    });
-    prepareOpenClawModelsJsonSourceMock.mockResolvedValue({
-      agentDir: "/tmp/openclaw",
-      fingerprint: "post-refresh-source",
-      workspaceDir: "/tmp/openclaw-workspace",
-      wrote: true,
-    });
-    readCachedAgentModelCatalogMock.mockImplementation(({ catalogKey }: { catalogKey: string }) =>
-      catalogKey.endsWith("post-refresh-source") ? cached : undefined,
-    );
-    const importAgentDiscoveryModule = vi.fn(async () => {
-      throw new Error("provider discovery should not load");
-    });
-    setModelCatalogImportForTest(
-      importAgentDiscoveryModule as unknown as () => Promise<AgentModelDiscoveryModule>,
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    expect(result).toEqual(cached);
-    expect(readCachedAgentModelCatalogMock).toHaveBeenNthCalledWith(1, {
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:pre-refresh-source",
-    });
-    expect(readCachedAgentModelCatalogMock).toHaveBeenNthCalledWith(2, {
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:post-refresh-source",
-    });
-    expect(importAgentDiscoveryModule).not.toHaveBeenCalled();
-    expect(writeCachedAgentModelCatalogMock).not.toHaveBeenCalled();
-  });
-
-  it("misses the state cached catalog when source freshness changes", async () => {
-    buildModelsJsonSourceFingerprintMock
-      .mockResolvedValueOnce({
-        agentDir: "/tmp/openclaw",
-        fingerprint: "old-source",
-        workspaceDir: "/tmp/openclaw-workspace",
-      })
-      .mockResolvedValueOnce({
-        agentDir: "/tmp/openclaw",
-        fingerprint: "new-source",
-        workspaceDir: "/tmp/openclaw-workspace",
-      });
-    readCachedAgentModelCatalogMock.mockImplementation(({ catalogKey }: { catalogKey: string }) =>
-      catalogKey.endsWith("old-source")
-        ? [{ id: "cached-stale", name: "Cached Stale", provider: "openai" }]
-        : undefined,
-    );
-    mockAgentDiscoveryModels([{ id: "fresh-fast", name: "Fresh Fast", provider: "openai" }]);
-
-    await expect(loadModelCatalog({ config: {} as OpenClawConfig })).resolves.toEqual([
-      { id: "cached-stale", name: "Cached Stale", provider: "openai" },
-    ]);
-    resetModelCatalogCacheForTest();
-    mockAgentDiscoveryModels([{ id: "fresh-fast", name: "Fresh Fast", provider: "openai" }]);
-    await expect(loadModelCatalog({ config: {} as OpenClawConfig })).resolves.toEqual([
-      { id: "fresh-fast", name: "Fresh Fast", provider: "openai" },
-    ]);
-
-    expect(readCachedAgentModelCatalogMock).toHaveBeenNthCalledWith(1, {
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:old-source",
-    });
-    expect(readCachedAgentModelCatalogMock).toHaveBeenNthCalledWith(2, {
-      agentDir: "/tmp/openclaw",
-      catalogKey: "test-cache-key:new-source",
-    });
-  });
-
-  it("reloads dynamic registry entries after clearing the cache", async () => {
-    const models = [{ id: "existing", name: "Existing", provider: "ollama" }];
-    mockAgentDiscoveryModels(models);
-
-    const first = await loadModelCatalog({ config: {} as OpenClawConfig });
-    expect(first).toStrictEqual([
-      {
-        id: "existing",
-        name: "Existing",
-        provider: "ollama",
-        contextWindow: undefined,
-        reasoning: undefined,
-        input: undefined,
-        compat: undefined,
-      },
-    ]);
-
-    models.push({ id: "glm-5.1:cloud", name: "GLM 5.1 Cloud", provider: "ollama" });
-    resetModelCatalogCacheForTest();
-    mockAgentDiscoveryModels(models);
-
-    const second = await loadModelCatalog({ config: {} as OpenClawConfig });
-    expect(second).toStrictEqual([
-      {
-        id: "existing",
-        name: "Existing",
-        provider: "ollama",
-        contextWindow: undefined,
-        reasoning: undefined,
-        input: undefined,
-        compat: undefined,
-      },
-      {
-        id: "glm-5.1:cloud",
-        name: "GLM 5.1 Cloud",
-        provider: "ollama",
-        contextWindow: undefined,
-        reasoning: undefined,
-        input: undefined,
-        compat: undefined,
-      },
-    ]);
-  });
-
-  it("returns partial results on discovery errors", async () => {
-    setLoggerOverride({ level: "silent", consoleLevel: "warn" });
-    try {
-      setModelCatalogImportForTest(
-        async () =>
-          ({
-            discoverAuthStorage: () => ({}),
-            AuthStorage: function AuthStorage() {},
-            discoverModels: () => ({
-              getAll() {
-                return [
-                  { id: "gpt-4.1", name: "GPT-4.1", provider: "openai" },
-                  {
-                    get id() {
-                      throw new Error("boom");
-                    },
-                    provider: "openai",
-                    name: "bad",
-                  },
-                ];
-              },
-            }),
-            ModelRegistry: class {
-              getAll() {
-                return [
-                  { id: "gpt-4.1", name: "GPT-4.1", provider: "openai" },
-                  {
-                    get id() {
-                      throw new Error("boom");
-                    },
-                    provider: "openai",
-                    name: "bad",
-                  },
-                ];
-              }
-            },
-          }) as unknown as AgentModelDiscoveryModule,
-      );
-
-      const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-      expect(result).toEqual([{ id: "gpt-4.1", name: "GPT-4.1", provider: "openai" }]);
-      await expect(loadModelCatalog({ cacheOnly: true })).resolves.toEqual([]);
-    } finally {
-      setLoggerOverride(null);
-      resetLogger();
-    }
-  });
-
-  it("does not prepare models.json or import provider discovery when loading fallback catalog in read-only mode", async () => {
-    const importAgentDiscoveryModule = vi.fn(async () => {
-      throw new Error("provider discovery should not load");
-    });
-    setModelCatalogImportForTest(
-      importAgentDiscoveryModule as unknown as () => Promise<AgentModelDiscoveryModule>,
-    );
-    currentPluginMetadataSnapshotMock.mockReturnValueOnce(undefined);
-    loadPluginMetadataSnapshotMock.mockImplementationOnce(() => {
-      throw new Error("metadata scan should not run");
-    });
-
-    const result = await loadModelCatalog({
-      config: {
-        models: {
-          providers: {
-            openai: {
-              baseUrl: "https://openai.example.com/v1",
-              models: [
-                {
-                  id: "gpt-test",
-                  name: "GPT Test",
-                  reasoning: false,
-                  input: ["text"],
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                  contextWindow: 200_000,
-                  maxTokens: 8192,
-                },
-              ],
-            },
-          },
-        },
-      } as OpenClawConfig,
-      readOnly: true,
-    });
-
-    const entry = requireCatalogEntry(result, "openai", "gpt-test");
-    expect(entry.name).toBe("GPT Test");
-    expect(readCachedAgentModelCatalogMock).not.toHaveBeenCalled();
-    expect(prepareOpenClawModelsJsonSourceMock).not.toHaveBeenCalled();
-    expect(importAgentDiscoveryModule).not.toHaveBeenCalled();
-    expect(loadPluginMetadataSnapshotMock).not.toHaveBeenCalled();
-  });
-
-  it("filters suppressed built-ins from persisted read-only catalog rows", async () => {
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          openai: {
-            models: [
-              {
-                id: "gpt-5.3-codex-spark",
-                name: "GPT-5.3 Codex Spark",
-                reasoning: true,
-                contextWindow: 128000,
-                input: ["text"],
-              },
-              {
-                id: "gpt-5.4",
-                name: "GPT-5.4",
-                reasoning: true,
-                contextWindow: 272000,
-                input: ["text", "image"],
-              },
-            ],
-          },
-        },
-      }),
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, readOnly: true });
-
-    expect(result).toEqual([
-      {
-        provider: "openai",
-        id: "gpt-5.4",
-        name: "GPT-5.4",
-        reasoning: true,
-        contextWindow: 272000,
-        input: ["text", "image"],
-        compat: undefined,
-      },
-    ]);
-    expect(prepareOpenClawModelsJsonSourceMock).not.toHaveBeenCalled();
-    expect(augmentCatalogMock).not.toHaveBeenCalled();
-  });
-
-  it("loads generated plugin catalog rows in read-only mode", async () => {
-    const catalogPath = "/tmp/openclaw/plugins/read-only-shard/catalog.json";
-    mkdirSync("/tmp/openclaw/plugins/read-only-shard", { recursive: true });
-    writeFileSync(catalogPath, "{}");
-    try {
-      readFileMock.mockImplementation(async (pathname: string) => {
-        if (pathname.endsWith("models.json")) {
-          return JSON.stringify({ providers: {} });
-        }
-        if (pathname === catalogPath) {
-          return JSON.stringify({
-            generatedBy: PLUGIN_MODEL_CATALOG_GENERATED_BY,
-            providers: {
-              zai: {
-                models: [
-                  {
-                    id: "glm-5.1",
-                    name: "GLM 5.1",
-                    reasoning: true,
-                    contextWindow: 131072,
-                    input: ["text"],
-                  },
-                ],
-              },
-            },
-          });
-        }
-        throw Object.assign(new Error("not found"), { code: "ENOENT" });
-      });
-      loadPluginMetadataSnapshotMock.mockReturnValueOnce({
-        ...emptyPluginMetadataSnapshot(),
-        index: {
-          policyHash: "test-policy",
-          plugins: [{ pluginId: "read-only-shard", enabled: true }],
-        },
-        normalizePluginId: (id: string) => id,
-        owners: {
-          providers: new Map([["zai", ["read-only-shard"]]]),
-          modelCatalogProviders: new Map([["zai", ["read-only-shard"]]]),
-          setupProviders: new Map(),
-        },
-      });
-
-      const result = await loadModelCatalog({
-        config: {
-          agents: {
-            list: [{ id: "workspace-agent", default: true, workspace: "/tmp/read-only-workspace" }],
-          },
-        } as OpenClawConfig,
-        readOnly: true,
-      });
-
-      expect(requireCatalogEntry(result, "zai", "glm-5.1")).toMatchObject({
-        provider: "zai",
-        id: "glm-5.1",
-        name: "GLM 5.1",
-        reasoning: true,
-        contextWindow: 131072,
-      });
-      expect(
-        loadPluginMetadataSnapshotMock.mock.calls.some(([call]) => {
-          return (
-            typeof call === "object" &&
-            call !== null &&
-            (call as { workspaceDir?: string }).workspaceDir === "/tmp/read-only-workspace"
-          );
-        }),
-      ).toBe(true);
-    } finally {
-      rmSync("/tmp/openclaw/plugins/read-only-shard", { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to manifest catalog rows when persisted read-only catalog has no model rows", async () => {
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          openai: {
-            modelOverrides: {
-              "gpt-4.1": {
-                contextWindow: 128000,
-              },
-            },
-          },
-        },
-      }),
-    );
-    currentPluginMetadataSnapshotMock.mockReturnValueOnce({
-      policyHash: "policy",
-      index: {
-        policyHash: "policy",
-        plugins: [
-          {
-            pluginId: "external-provider",
-            enabled: true,
-            origin: "global",
-          },
-        ],
-      },
-      plugins: [
-        {
-          id: "external-provider",
-          origin: "global",
-          modelCatalog: {
-            providers: {
-              external: {
-                models: [{ id: "external-fast", name: "External Fast" }],
-              },
-            },
-          },
-        },
-      ],
-    });
-    const importAgentDiscoveryModule = vi.fn(async () => {
-      throw new Error("provider discovery should not load");
-    });
-    setModelCatalogImportForTest(
-      importAgentDiscoveryModule as unknown as () => Promise<AgentModelDiscoveryModule>,
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, readOnly: true });
-
-    expect(result).toEqual([
-      {
-        provider: "external",
-        id: "external-fast",
-        name: "External Fast",
-        input: ["text"],
-        reasoning: false,
-      },
-    ]);
-    expect(prepareOpenClawModelsJsonSourceMock).not.toHaveBeenCalled();
-    expect(importAgentDiscoveryModule).not.toHaveBeenCalled();
-  });
-
-  it("preserves registry defaults for minimal persisted read-only catalog rows", async () => {
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          custom: {
-            models: [{ id: "local-tiny" }],
-          },
-        },
-      }),
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, readOnly: true });
-
-    expect(result).toEqual([
-      {
-        provider: "custom",
-        id: "local-tiny",
-        name: "local-tiny",
-        reasoning: false,
-        contextWindow: 128000,
-        input: ["text"],
-        compat: undefined,
-      },
-    ]);
-    expect(prepareOpenClawModelsJsonSourceMock).not.toHaveBeenCalled();
-    expect(augmentCatalogMock).not.toHaveBeenCalled();
-  });
-
-  it("inherits provider API and canonical Fable reasoning in persisted rows", async () => {
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          "microsoft-foundry": {
-            api: "anthropic-messages",
-            models: [
-              {
-                id: "company-fable",
-                reasoning: false,
-                params: { canonicalModelId: "claude-fable-5" },
-              },
-            ],
-          },
-        },
-      }),
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, readOnly: true });
-    const entry = requireCatalogEntry(result, "microsoft-foundry", "company-fable");
-
-    expect(entry.api).toBe("anthropic-messages");
-    expect(entry.reasoning).toBe(true);
-  });
-
-  it("refreshes stale persisted read-only rows with manifest catalog metadata", async () => {
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          xai: {
-            models: [
-              {
-                id: "grok-4.3",
-                name: "Grok 4.3",
-                reasoning: false,
-                contextWindow: 200_000,
-                input: ["text"],
-              },
-            ],
-          },
-        },
-      }),
-    );
-    currentPluginMetadataSnapshotMock.mockReturnValue({
-      ...emptyPluginMetadataSnapshot(),
-      plugins: [
-        {
-          id: "xai",
-          origin: "bundled",
-          providers: ["xai"],
-          modelCatalog: {
-            providers: {
-              xai: {
-                models: [
-                  {
-                    id: "grok-4.3",
-                    name: "Grok 4.3",
-                    reasoning: true,
-                    contextWindow: 1_000_000,
-                    input: ["text", "image"],
-                  },
-                ],
-              },
-            },
-          },
-        },
-      ],
-    });
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, readOnly: true });
-
-    const entry = requireCatalogEntry(result, "xai", "grok-4.3");
-    expect(result.filter((entryValue) => entryValue.provider === "xai")).toHaveLength(1);
-    expect(entry.contextWindow).toBe(1_000_000);
-    expect(entry.input).toEqual(["text", "image"]);
-    expect(entry.reasoning).toBe(true);
-    expect(prepareOpenClawModelsJsonSourceMock).not.toHaveBeenCalled();
-    expect(augmentCatalogMock).not.toHaveBeenCalled();
-  });
-
-  it("normalizes persisted read-only catalog rows with manifest model id policies", async () => {
-    currentPluginMetadataSnapshotMock.mockReturnValue(modelIdNormalizationSnapshot());
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          custom: {
-            models: [
-              { id: "latest", name: "Latest Alias" },
-              { id: "legacy/trimmed" },
-              { id: "vendor/already-prefixed" },
-            ],
-          },
-        },
-      }),
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, readOnly: true });
-
-    expect(requireCatalogEntry(result, "custom", "vendor/modern-model").name).toBe("Latest Alias");
-    expect(requireCatalogEntry(result, "custom", "vendor/trimmed").name).toBe("vendor/trimmed");
-    expect(requireCatalogEntry(result, "custom", "vendor/already-prefixed").name).toBe(
-      "vendor/already-prefixed",
-    );
-    expect(loadPluginMetadataSnapshotMock).not.toHaveBeenCalled();
-  });
-
-  it("reuses injected metadata for persisted read-only catalog normalization", async () => {
-    currentPluginMetadataSnapshotMock.mockReturnValue(undefined);
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          custom: {
-            models: [{ id: "latest", name: "Latest Alias" }],
-          },
-        },
-      }),
-    );
-
-    const result = await loadModelCatalog({
-      config: {} as OpenClawConfig,
-      readOnly: true,
-      metadataSnapshot: modelIdNormalizationSnapshot() as unknown as NonNullable<
-        Parameters<typeof loadModelCatalog>[0]
-      >["metadataSnapshot"],
-    });
-
-    expect(requireCatalogEntry(result, "custom", "vendor/modern-model").name).toBe("Latest Alias");
-    expect(loadPluginMetadataSnapshotMock).not.toHaveBeenCalled();
-  });
-
-  it("reuses injected metadata when read-only catalog falls back to manifest rows", async () => {
-    currentPluginMetadataSnapshotMock.mockReturnValue(undefined);
-    const metadataSnapshot = {
-      ...emptyPluginMetadataSnapshot(),
-      index: {
-        policyHash: "policy",
-        plugins: [
-          {
-            pluginId: "external-provider",
-            enabled: true,
-            origin: "global",
-          },
-        ],
-      },
-      plugins: [
-        {
-          id: "external-provider",
-          origin: "global",
-          modelCatalog: {
-            providers: {
-              external: {
-                models: [{ id: "external-fast", name: "External Fast" }],
-              },
-            },
-          },
-        },
-      ],
     };
-
-    const result = await loadModelCatalog({
-      config: {} as OpenClawConfig,
-      readOnly: true,
-      metadataSnapshot: metadataSnapshot as unknown as NonNullable<
-        Parameters<typeof loadModelCatalog>[0]
-      >["metadataSnapshot"],
+    const originalConfig = JSON.stringify(config);
+    const discovered = await discoverSyntheticModels([
+      { id: "voice-v2", modalities },
+      { id: "chat-v2", modalities: { input: ["text"], output: ["text"] } },
+    ]);
+    const snapshot = await build({
+      config,
+      entries: discovered.provider.models.map((model) => ({
+        ...model,
+        provider: "synthetic",
+        baseUrl: syntheticBaseUrl,
+      })),
+      providerOutcomes: copyProviderCatalogOutcomes(discovered),
     });
-
-    expect(result).toEqual([
-      {
-        provider: "external",
-        id: "external-fast",
-        name: "External Fast",
-        input: ["text"],
-        reasoning: false,
-      },
-    ]);
-    expect(loadPluginMetadataSnapshotMock).not.toHaveBeenCalled();
-  });
-
-  it("loads manifest model id policies once for persisted read-only catalog rows", async () => {
-    currentPluginMetadataSnapshotMock.mockReturnValue(undefined);
-    loadPluginMetadataSnapshotMock.mockReturnValue(modelIdNormalizationSnapshot());
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          custom: {
-            models: [{ id: "model-a" }, { id: "model-b" }, { id: "model-c" }, { id: "model-d" }],
-          },
-        },
-      }),
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, readOnly: true });
-
-    expect(requireCatalogEntry(result, "custom", "vendor/model-a").id).toBe("vendor/model-a");
-    expect(requireCatalogEntry(result, "custom", "vendor/model-d").id).toBe("vendor/model-d");
-    expect(loadPluginMetadataSnapshotMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("loads manifest model id policies once for configured read-only catalog rows", async () => {
-    currentPluginMetadataSnapshotMock.mockReturnValue(undefined);
-    loadPluginMetadataSnapshotMock.mockReturnValue(modelIdNormalizationSnapshot());
-
-    const result = await loadModelCatalog({
-      readOnly: true,
-      config: {
-        models: {
-          providers: {
-            custom: {
-              api: "openai-completions",
-              baseUrl: "https://custom.example/v1",
-              models: [
-                configuredModel("model-a"),
-                configuredModel("model-b"),
-                configuredModel("model-c"),
-                configuredModel("model-d"),
-              ],
-            },
-          },
-        },
-      } as OpenClawConfig,
+    expect(await listedSyntheticIds(config, snapshot, "all", "voice-v2")).toEqual(["chat-v2"]);
+    await expect(
+      resolveSyntheticModel(config, snapshot, "unused:non-chat", "voice-v2"),
+    ).rejects.toMatchObject({
+      reason: "format",
+      code: "model_chat_unsupported",
+      message: "This model doesn't support chat; pick another model.",
     });
+    expect(JSON.stringify(config)).toBe(originalConfig);
+  },
+);
 
-    expect(requireCatalogEntry(result, "custom", "vendor/model-a").id).toBe("vendor/model-a");
-    expect(requireCatalogEntry(result, "custom", "vendor/model-d").id).toBe("vendor/model-d");
-    expect(loadPluginMetadataSnapshotMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("loads manifest model id policies once for discovered catalog rows", async () => {
-    currentPluginMetadataSnapshotMock.mockReturnValue(undefined);
-    loadPluginMetadataSnapshotMock.mockReturnValue(modelIdNormalizationSnapshot());
-    mockAgentDiscoveryModels([
-      { provider: "custom", id: "model-a", name: "Model A" },
-      { provider: "custom", id: "model-b", name: "Model B" },
-      { provider: "custom", id: "model-c", name: "Model C" },
-      { provider: "custom", id: "model-d", name: "Model D" },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, useCache: false });
-
-    expect(requireCatalogEntry(result, "custom", "vendor/model-a").name).toBe("Model A");
-    expect(requireCatalogEntry(result, "custom", "vendor/model-d").name).toBe("Model D");
-    expect(loadPluginMetadataSnapshotMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("preserves provider context defaults for persisted read-only catalog rows", async () => {
-    readFileMock.mockResolvedValueOnce(
-      JSON.stringify({
-        providers: {
-          custom: {
-            contextWindow: 262144,
-            models: [
-              { id: "inherits-provider-context" },
-              { id: "overrides-context", contextWindow: 65536 },
-            ],
-          },
-        },
-      }),
-    );
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig, readOnly: true });
-
-    expect(result).toEqual([
-      {
-        provider: "custom",
-        id: "inherits-provider-context",
-        name: "inherits-provider-context",
-        reasoning: false,
-        contextWindow: 262144,
-        input: ["text"],
-        compat: undefined,
-      },
-      {
-        provider: "custom",
-        id: "overrides-context",
-        name: "overrides-context",
-        reasoning: false,
-        contextWindow: 65536,
-        input: ["text"],
-        compat: undefined,
-      },
-    ]);
-    expect(prepareOpenClawModelsJsonSourceMock).not.toHaveBeenCalled();
-    expect(augmentCatalogMock).not.toHaveBeenCalled();
-  });
-
-  it("does not synthesize stale openai/gpt-5.3-codex-spark entries from gpt-5.4", async () => {
-    mockAgentDiscoveryModels([
-      {
-        id: "gpt-5.4",
-        provider: "openai",
-        name: "GPT-5.3 Codex",
-        reasoning: true,
-        contextWindow: 200000,
-        input: ["text"],
-      },
-      {
-        id: "gpt-5.2-codex",
-        provider: "openai",
-        name: "GPT-5.2 Codex",
-      },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-    expectNoCatalogEntry(result, "openai", "gpt-5.3-codex-spark");
-    const entry = requireCatalogEntry(result, "openai", "gpt-5.4");
-    expect(entry.name).toBe("GPT-5.3 Codex");
-  });
-
-  it("filters stale gpt-5.3-codex-spark built-ins from the catalog", async () => {
-    mockAgentDiscoveryModels([
-      {
-        id: "gpt-5.3-codex-spark",
-        provider: "openai",
-        name: "GPT-5.3 Codex Spark",
-        reasoning: true,
-        contextWindow: 128000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5.3-codex-spark",
-        provider: "azure-openai-responses",
-        name: "GPT-5.3 Codex Spark",
-        reasoning: true,
-        contextWindow: 128000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5.3-codex-spark",
-        provider: "openai",
-        name: "GPT-5.3 Codex Spark",
-        reasoning: true,
-        contextWindow: 128000,
-        input: ["text"],
-      },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-    expectNoCatalogEntry(result, "openai", "gpt-5.3-codex-spark");
-    expectNoCatalogEntry(result, "azure-openai-responses", "gpt-5.3-codex-spark");
-    expectNoCatalogEntry(result, "openai", "gpt-5.3-codex-spark");
-  });
-
-  it("keeps custom endpoint gpt-5.3-codex-spark rows in the catalog", async () => {
-    mockAgentDiscoveryModels([
-      {
-        id: "gpt-5.3-codex-spark",
-        provider: "openai",
-        baseUrl: "https://api.openai.com/v1",
-        name: "GPT-5.3 Codex Spark",
-        contextWindow: 128000,
-        input: ["text"],
-      },
-      {
-        id: "gpt-5.3-codex-spark",
-        provider: "openai",
-        baseUrl: "https://proxy.example.com/v1",
-        name: "GPT-5.3 Codex Spark Proxy",
-        contextWindow: 128000,
-        input: ["text"],
-      },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-    const entry = requireCatalogEntry(result, "openai", "gpt-5.3-codex-spark");
-    expect(entry.name).toBe("GPT-5.3 Codex Spark Proxy");
-  });
-
-  it("keeps available openai 5.1/5.2/5.3 built-ins in the catalog", async () => {
-    mockAgentDiscoveryModels([
-      {
-        id: "gpt-5.1-codex-mini",
-        provider: "openai",
-        name: "GPT-5.1 Codex Mini",
-        reasoning: true,
-        contextWindow: 400000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5.2-codex",
-        provider: "openai",
-        name: "GPT-5.2 Codex",
-        reasoning: true,
-        contextWindow: 400000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5.3-codex",
-        provider: "openai",
-        name: "GPT-5.3 Codex",
-        reasoning: true,
-        contextWindow: 400000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5.5",
-        provider: "openai",
-        name: "GPT-5.5",
-        reasoning: true,
-        contextWindow: 400000,
-        input: ["text", "image"],
-      },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-    expect(requireCatalogEntry(result, "openai", "gpt-5.1-codex-mini").name).toBe(
-      "GPT-5.1 Codex Mini",
-    );
-    expect(requireCatalogEntry(result, "openai", "gpt-5.2-codex").name).toBe("GPT-5.2 Codex");
-    expect(requireCatalogEntry(result, "openai", "gpt-5.3-codex").name).toBe("GPT-5.3 Codex");
-    expect(requireCatalogEntry(result, "openai", "gpt-5.5").name).toBe("GPT-5.5");
-  });
-
-  it("keeps OpenAI forward-compat entries on the unified provider", async () => {
-    mockAgentDiscoveryModels([
-      {
-        id: "gpt-5.2",
-        provider: "openai",
-        name: "GPT-5.2",
-        reasoning: true,
-        contextWindow: 1_050_000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5.2-pro",
-        provider: "openai",
-        name: "GPT-5.2 Pro",
-        reasoning: true,
-        contextWindow: 1_050_000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5-mini",
-        provider: "openai",
-        name: "GPT-5 mini",
-        reasoning: true,
-        contextWindow: 400_000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5-nano",
-        provider: "openai",
-        name: "GPT-5 nano",
-        reasoning: true,
-        contextWindow: 400_000,
-        input: ["text", "image"],
-      },
-      {
-        id: "gpt-5.4",
-        provider: "openai",
-        name: "GPT-5.3 Codex",
-        reasoning: true,
-        contextWindow: 272000,
-        input: ["text", "image"],
-      },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    const entry = requireCatalogEntry(result, "openai", "gpt-5.4");
-    expect(entry.name).toBe("GPT-5.3 Codex");
-    expect(
-      result.some(
-        (entryResult) => entryResult.provider === "openai" && entryResult.id === "gpt-5.4-mini",
-      ),
-    ).toBe(false);
-  });
-
-  it("merges provider-owned supplemental catalog entries", async () => {
-    mockSingleOpenAiCatalogModel();
-    augmentCatalogMock.mockResolvedValueOnce([
-      {
-        provider: "kilocode",
-        id: "google/gemini-3-pro-preview",
-        name: "Gemini 3 Pro Preview",
-        input: ["text", "image"],
-        reasoning: true,
-        contextWindow: 1048576,
-      },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    const entry = requireCatalogEntry(result, "kilocode", "google/gemini-3.1-pro-preview");
-    expect(entry.name).toBe("Gemini 3 Pro Preview");
-  });
-
-  it("loads manifest catalog rows from the current metadata snapshot without provider runtime", () => {
-    const snapshot = manifestModelCatalogSnapshot({
-      id: "external-fast",
-      name: "External Fast",
-      input: ["text", "image"],
-      reasoning: true,
-      contextWindow: 32000,
-    });
-    currentPluginMetadataSnapshotMock.mockReturnValue(snapshot);
-
-    const result = loadManifestModelCatalog({ config: {} as OpenClawConfig });
-
-    expect(loadPluginMetadataSnapshotMock).not.toHaveBeenCalled();
-    expect(augmentCatalogMock).not.toHaveBeenCalled();
-    expect(result).toEqual([
-      {
-        provider: "external",
-        id: "external-fast",
-        name: "External Fast",
-        input: ["text", "image"],
-        reasoning: true,
-        contextWindow: 32000,
-      },
-    ]);
-  });
-
-  it("reuses planned manifest catalog rows for the same config and metadata snapshot", () => {
-    const config = {} as OpenClawConfig;
-    const snapshot = manifestModelCatalogSnapshot({ id: "external-fast" });
-    currentPluginMetadataSnapshotMock.mockReturnValue(snapshot);
-
-    const first = loadManifestModelCatalog({ config });
-    const second = loadManifestModelCatalog({ config });
-
-    expect(second).toBe(first);
-    expect(first).toEqual([
-      {
-        provider: "external",
-        id: "external-fast",
-        name: "external-fast",
-        input: ["text"],
-        reasoning: false,
-      },
-    ]);
-    expect(loadPluginMetadataSnapshotMock).not.toHaveBeenCalled();
-  });
-
-  it("refreshes manifest catalog rows when the metadata snapshot changes", () => {
-    const config = {} as OpenClawConfig;
-    currentPluginMetadataSnapshotMock
-      .mockReturnValueOnce(manifestModelCatalogSnapshot({ id: "external-fast" }))
-      .mockReturnValue(manifestModelCatalogSnapshot({ id: "external-slow" }));
-
-    const first = loadManifestModelCatalog({ config });
-    const second = loadManifestModelCatalog({ config });
-
-    expect(second).not.toBe(first);
-    expect(first[0]?.id).toBe("external-fast");
-    expect(second[0]?.id).toBe("external-slow");
-  });
-
-  it("lets read-only manifest catalog reuse the current workspace-scoped snapshot", () => {
+it("keeps replace publication closed to a warm refreshable inventory", async () => {
+  mocks.augmentModelCatalogWithProviderPlugins.mockResolvedValue([
+    row("manifest-provider", "augmented-only", { name: "Augmented" }),
+  ]);
+  const config: OpenClawConfig = { models: { catalogRefresh: { enabled: false } } };
+  const manifest = providerManifestSnapshot("manifest-provider", "refreshable", ["manifest-only"]);
+  expect(loadManifestModelCatalog({ config, metadataSnapshot: manifest })).toHaveLength(1);
+  config.models = { ...config.models, mode: "replace", providers: {} };
+  expect(
     loadManifestModelCatalog({
-      config: {} as OpenClawConfig,
-      fallbackToMetadataScan: false,
-    });
-
-    const call = requireMockCallParam(currentPluginMetadataSnapshotMock, "current snapshot params");
-    expect(call.allowWorkspaceScopedSnapshot).toBe(true);
-    expect(loadPluginMetadataSnapshotMock).not.toHaveBeenCalled();
-  });
-
-  it("passes explicit env when checking current manifest catalog snapshot compatibility", () => {
-    const env = { HOME: "/tmp/openclaw-model-catalog-env" } as NodeJS.ProcessEnv;
-
-    loadManifestModelCatalog({
-      config: {} as OpenClawConfig,
-      env,
-      fallbackToMetadataScan: false,
-    });
-
-    const call = requireMockCallParam(currentPluginMetadataSnapshotMock, "current snapshot params");
-    expect(call.env).toBe(env);
-    expect(call.allowWorkspaceScopedSnapshot).toBe(true);
-    expect(loadPluginMetadataSnapshotMock).not.toHaveBeenCalled();
-  });
-
-  it("dedupes supplemental models against registry entries", async () => {
-    mockSingleOpenAiCatalogModel();
-    augmentCatalogMock.mockResolvedValueOnce([
-      {
-        provider: "ollama",
-        id: "llama3.2",
-        name: "Llama 3.2",
-        reasoning: true,
-        input: ["text"],
-        contextWindow: 1048576,
+      config,
+      get metadataSnapshot(): never {
+        throw new Error("replace must not resolve manifest metadata");
       },
-      {
-        provider: "openai",
-        id: "gpt-4.1",
-        name: "Duplicate GPT-4.1",
-      },
-    ]);
+    }),
+  ).toEqual([]);
+  const snapshot = await build({
+    config,
+    metadataSnapshot: manifest,
+    readOnly: false,
+    includeProviderPluginAugmentation: true,
+  });
+  expect([snapshot.entries, snapshot.routeVariants]).toEqual([[], []]);
+  expect(mocks.augmentModelCatalogWithProviderPlugins).not.toHaveBeenCalled();
+});
 
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    expect(requireCatalogEntry(result, "ollama", "llama3.2").name).toBe("Llama 3.2");
-    expect(
-      result.filter((entry) => entry.provider === "openai" && entry.id === "gpt-4.1"),
-    ).toHaveLength(1);
+it("uses captured suppression rules without resolving ambient plugin metadata", async () => {
+  const supplied = createManifestSnapshot("demo", {
+    suppressions: [{ provider: "demo", model: "hidden" }],
+  });
+  using ambient = vi
+    .spyOn(pluginMetadata, "resolvePluginMetadataSnapshot")
+    .mockReturnValue(metadataSnapshot);
+  const snapshot = await build({
+    metadataSnapshot: supplied,
+    entries: [row("demo", "hidden"), row("demo", "visible")],
   });
 
-  it("refreshes discovered rows with provider supplemental catalog metadata", async () => {
-    mockAgentDiscoveryModels([
+  expect(snapshot.entries.map(({ id }) => id)).toEqual(["visible"]);
+  expect(snapshot.routeVariants.map(({ id }) => id)).toEqual(["visible"]);
+  expect(ambient).not.toHaveBeenCalled();
+});
+
+it("preserves ready provider membership without replenishing it from metadata", async () => {
+  const entries: ModelCatalogEntry[] = [];
+  mocks.augmentModelCatalogWithProviderPlugins.mockResolvedValue([
+    row("demo", "augmentation", { name: "Augmentation" }),
+  ]);
+  const snapshot = await build({
+    metadataSnapshot: providerManifestSnapshot("demo", "refreshable", ["manifest-only"]),
+    entries,
+    providerOutcomes: [{ provider: "demo", status: "ready" }],
+    readOnly: false,
+  });
+  expect(snapshot).toMatchObject({ entries, routeVariants: entries, authoritative: true });
+});
+
+it.each(["unowned", "disabled"] as const)(
+  "ignores %s provider-alias declarations",
+  async (kind) => {
+    const plugin = createPluginManifestRecordFixture({
+      id: "alias-owner",
+      origin: "bundled",
+      providers: kind === "unowned" ? ["unrelated"] : ["target"],
+      modelCatalog: { aliases: { source: { provider: "target" } } },
+    });
+    const snapshot = await build({
+      config: { plugins: { entries: { "alias-owner": { enabled: kind !== "disabled" } } } },
+      metadataSnapshot: createPluginMetadataSnapshotFixture({ plugins: [plugin] }),
+      entries: [row("source", "model", { name: "Model" })],
+    });
+    expect(snapshot.entries).toMatchObject([{ provider: "source", id: "model" }]);
+  },
+);
+
+const discoveredRow = (id: string) => ({
+  id,
+  name: id,
+  reasoning: false,
+  input: ["text" as const],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 200_000,
+  maxTokens: 8192,
+});
+
+it("publishes the family a discovered row or its manifest declares, and none otherwise", async () => {
+  const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+  registry.registerProvider("router", {
+    api: "openai-responses",
+    baseUrl: "https://router.example/v1",
+    models: [
+      { ...discoveredRow("anthropic/claude-model"), family: "anthropic" },
+      discoveredRow("acme/claude-model"),
+    ],
+  });
+  const snapshot = await buildPreparedModelCatalogSnapshot({
+    agentDir: "/tmp/model-catalog-test",
+    authCredentials: {},
+    config: { plugins: { enabled: false } },
+    readOnly: true,
+    models: registry.getAll(),
+    metadataSnapshot: createManifestSnapshot("native", {
+      providers: {
+        native: {
+          api: "anthropic-messages",
+          baseUrl: "https://native.example",
+          family: "anthropic",
+          models: [{ id: "native-model", name: "Native" }],
+        },
+      },
+      discovery: { native: "static" },
+    }),
+  });
+  const families = Object.fromEntries(
+    snapshot.entries.map((entry) => [`${entry.provider}/${entry.id}`, entry.family]),
+  );
+  expect(families).toEqual({
+    "native/native-model": "anthropic",
+    "router/anthropic/claude-model": "anthropic",
+    "router/acme/claude-model": undefined,
+  });
+  expect(snapshot.routeVariants.find(({ id }) => id === "anthropic/claude-model")?.family).toBe(
+    "anthropic",
+  );
+});
+
+it("carries manifest capability metadata into the prepared catalog", async () => {
+  const snapshot = fableManifest({
+    thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
+    input: ["text", "image"],
+    mediaInput: { image: { maxBytes: 4096, tokenMode: "tile" } },
+  });
+
+  const entries = loadManifestModelCatalog({ config: {}, metadataSnapshot: snapshot });
+  expect(entries.find((entry) => entry.id === "claude-fable-5")).toMatchObject({
+    contextWindows: fableWindows(),
+    contextWindowDefault: "1m",
+    thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
+    input: ["text", "image"],
+    mediaInput: { image: { maxBytes: 4096, tokenMode: "tile" } },
+  });
+});
+
+it.each([false, true])(
+  "drops stale context choices after discovery (configured: %s)",
+  async (configured) => {
+    mocks.augmentModelCatalogWithProviderPlugins.mockResolvedValueOnce([
       {
-        provider: "github-copilot",
-        id: "claude-opus-4.8",
-        name: "Claude Opus 4.8",
-        reasoning: false,
-        input: ["text"],
+        ...fableEntry,
         contextWindow: 200_000,
+        contextWindows: [{ id: "200k", label: "200K", contextWindow: 200_000 }],
       },
     ]);
-    augmentCatalogMock.mockResolvedValueOnce([
-      {
-        provider: "github-copilot",
-        id: "claude-opus-4.8",
-        name: "Claude Opus 4.8 Live",
-        reasoning: true,
-        input: ["text", "image"],
-        contextWindow: 1_000_000,
-      },
-    ]);
+    const snapshot = await build({
+      config: configured
+        ? providerConfig("anthropic", {
+            api: "anthropic-messages",
+            baseUrl: "https://api.anthropic.com",
+            models: [configuredModel("claude-fable-5", { name: "Claude Fable 5" })],
+          })
+        : undefined,
+      metadataSnapshot: fableManifest(),
+      entries: [
+        {
+          ...fableEntry,
+          contextWindows: fableWindows(),
+          contextWindowDefault: "1m",
+        },
+      ],
+      readOnly: false,
+    });
 
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
+    const merged = findModelCatalogEntry(snapshot.entries, {
+      provider: "anthropic",
+      modelId: "claude-fable-5",
+    });
+    expect(merged?.contextWindows).toEqual([{ id: "200k", label: "200K", contextWindow: 200_000 }]);
+    expect(merged?.contextWindowDefault).toBeUndefined();
+    const route = snapshot.routeVariants.find(
+      (entry) => entry.provider === "anthropic" && entry.api === "anthropic-messages",
+    );
+    expect(route?.contextWindows).toEqual(merged?.contextWindows);
+    expect(route?.contextWindowDefault).toBeUndefined();
+  },
+);
 
-    const entry = requireCatalogEntry(result, "github-copilot", "claude-opus-4.8");
-    expect(result.filter((entryValue) => entryValue.provider === "github-copilot")).toHaveLength(1);
-    expect(entry.name).toBe("Claude Opus 4.8");
-    expect(entry.contextWindow).toBe(1_000_000);
-    expect(entry.input).toEqual(["text", "image"]);
-    expect(entry.reasoning).toBe(true);
+it("canonicalizes manifest-owned provider aliases in registry rows", async () => {
+  const snapshot = await build({
+    entries: [
+      row("moonshotai", "kimi-k3", { name: "Kimi K3" }),
+      row("moonshot-ai", "kimi-k2.7-code", { name: "Kimi K2.7 Code" }),
+    ],
+    metadataSnapshot: providerManifestSnapshot(
+      "moonshot",
+      "static",
+      ["kimi-k3", "kimi-k2.7-code"],
+      ["moonshotai", "moonshot-ai"],
+    ),
   });
 
-  it("passes configured provider rows to provider catalog augment hooks", async () => {
-    mockAgentDiscoveryModels([]);
-    augmentCatalogMock.mockResolvedValueOnce([
-      {
-        provider: "ollama",
-        id: "minimax-m3:cloud",
-        name: "Minimax M3 Live",
+  expect(snapshot.entries.map((entry) => `${entry.provider}/${entry.id}`)).toEqual([
+    "moonshot/kimi-k3",
+    "moonshot/kimi-k2.7-code",
+  ]);
+});
+
+it("uses an explicitly ready live catalog order across entries and route variants", async () => {
+  const manifestSnapshot = providerManifestSnapshot("demo", "runtime", ["first", "second"]);
+  const entries = ["second", "first", "new"].map((id) =>
+    row("demo", id, { api: "openai-responses" }),
+  );
+  const modelOrder = ["second", "second", "new", "first", "absent"];
+  const traversals = vi.spyOn(modelOrder, Symbol.iterator);
+  const snapshot = await build({
+    entries,
+    metadataSnapshot: manifestSnapshot,
+    providerOutcomes: [
+      { provider: "demo", status: "ready", modelOrder: ["first"] },
+      { provider: " DEMO ", status: "ready", modelOrder },
+    ],
+  });
+
+  expect(traversals).toHaveBeenCalledTimes(1);
+  expect(snapshot.entries.map(({ id }) => id)).toEqual(["second", "new", "first"]);
+  expect(snapshot.routeVariants.map(({ id }) => id)).toEqual(["second", "new", "first"]);
+  expect(snapshot.entries.map(({ providerOrder }) => providerOrder)).toEqual([0, 1, 2]);
+  expect(snapshot.entries[0]).not.toBe(snapshot.routeVariants[0]);
+  expect(snapshot.entries).toHaveLength(entries.length);
+
+  const withoutOptIn = await build({ entries, metadataSnapshot: manifestSnapshot });
+  expect(withoutOptIn.entries.map(({ id }) => id)).toEqual(["first", "second", "new"]);
+});
+
+it("keeps manifest rank for configured runtime models absent from the registry", async () => {
+  mocks.augmentModelCatalogWithProviderPlugins.mockResolvedValueOnce([
+    row("openai", "gpt-5.4", { name: "GPT-5.4" }),
+    row("openai", "gpt-5.6-sol", { name: "GPT-5.6 Sol" }),
+  ]);
+
+  const snapshot = await build({
+    config: providerConfig("openai", {
+      api: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+      models: [configuredModel("gpt-5.6-sol")],
+    }),
+    entries: [row("openai", "gpt-5.4", { name: "GPT-5.4" })],
+    metadataSnapshot: providerManifestSnapshot("openai", "runtime", ["gpt-5.6-sol", "gpt-5.4"]),
+    readOnly: false,
+  });
+
+  expect(snapshot.entries.map((entry) => entry.id)).toEqual(["gpt-5.6-sol", "gpt-5.4"]);
+});
+
+it("overlays exact configured metadata when discovery and config have opposite model order", async () => {
+  const models = ["Reader", "reader"].map((id, index) =>
+    configuredModel(id, {
+      name: `Configured ${id}`,
+      contextWindow: 32_000 * (index + 1),
+      maxTokens: 4_096,
+      reasoning: index === 0,
+      thinkingLevelMap: { off: null, xhigh: "xhigh" },
+      input: index === 0 ? ["text", "image"] : ["text"],
+    }),
+  );
+  const snapshot = await build({
+    config: providerConfig("custom", {
+      baseUrl: "https://example.test/v1",
+      api: "openai-completions",
+      models: models.toReversed(),
+    }),
+    entries: models.map(({ id }) =>
+      row("custom", id, { name: `Discovered ${id}`, input: ["text"] }),
+    ),
+  });
+
+  expect(snapshot.entries).toHaveLength(models.length);
+  for (const model of models) {
+    const expected = {
+      id: model.id,
+      api: "openai-completions",
+      contextWindow: model.contextWindow,
+      reasoning: model.reasoning,
+      configuredReasoning: model.reasoning,
+      thinkingLevelMap: model.thinkingLevelMap,
+      input: model.input,
+    };
+    expect(
+      findModelCatalogEntry(snapshot.entries, { provider: "custom", modelId: model.id }),
+    ).toMatchObject({
+      ...expected,
+      name: `Discovered ${model.id}`,
+    });
+    expect(snapshot.routeVariants).toContainEqual(
+      expect.objectContaining({ ...expected, name: model.name }),
+    );
+  }
+  expect(snapshot.routeVariants).toHaveLength(4);
+});
+
+it("applies model-pinned routes to captured catalog entries", async () => {
+  const defaults = {
+    api: "openai-completions",
+    baseUrl: "https://provider.example.test/v1",
+  } as const;
+  const captured = {
+    api: "openai-responses",
+    baseUrl: "https://account.example.test/v1",
+  } as const;
+  const configured = configuredModel("demo", {
+    name: "Configured Demo",
+    contextWindow: 32_000,
+    input: ["text", "image"],
+    ...defaults,
+  });
+  const config = providerConfig("custom", { ...defaults, models: [configured] });
+  const snapshot = await build({
+    config,
+    entries: [{ provider: "custom", id: "demo", name: "Captured Demo", ...captured }],
+  });
+  const policy = createModelVisibilityPolicy({
+    cfg: config,
+    catalog: snapshot.entries,
+    defaultProvider: "custom",
+    manifestPlugins: metadataSnapshot,
+  });
+
+  for (const catalog of [snapshot.entries, policy.configuredCatalog]) {
+    expect(catalog).toEqual([
+      expect.objectContaining({
+        provider: "custom",
+        id: "demo",
+        ...defaults,
+        contextWindow: 32_000,
         reasoning: true,
         input: ["text", "image"],
-        contextWindow: 1_048_576,
+      }),
+    ]);
+  }
+  expect(snapshot.routeVariants).toContainEqual(expect.objectContaining(defaults));
+  expect(snapshot.routeVariants).toHaveLength(2);
+});
+
+it("keeps the first matching catalog route after borrowed-row retargeting", async () => {
+  mocks.augmentModelCatalogWithProviderPlugins.mockImplementationOnce(async ({ context }) => {
+    const first = context.entries[0];
+    if (first) {
+      first.id = "demo";
+    }
+    return [
+      {
+        ...customRoute,
+        id: "demo",
+        name: "Route B",
+        api: "openai-completions",
+        baseUrl: "https://route-b.example.test/v1",
+        thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+        compat: { supportsTools: false },
+      },
+    ];
+  });
+  const snapshot = await build({
+    config: providerConfig("custom", {
+      api: customRoute.api,
+      baseUrl: customRoute.baseUrl,
+      models: [configuredModel("demo")],
+    }),
+    entries: [
+      {
+        ...customRoute,
+        id: "spare",
+        name: "Earlier Route A",
+        thinkingLevelMap: { xhigh: "high", max: "max" },
+        compat: { supportsTools: false },
+      },
+      {
+        ...customRoute,
+        id: "demo",
+        name: "Route A",
+        thinkingLevelMap: { xhigh: null, max: null },
         compat: { supportsTools: true },
       },
-    ]);
-
-    const result = await loadModelCatalog({
-      config: {
-        models: {
-          providers: {
-            ollama: {
-              baseUrl: "http://127.0.0.1:11434",
-              api: "ollama",
-              models: [
-                {
-                  id: "minimax-m3:cloud",
-                  name: "Minimax M3 Configured",
-                  reasoning: false,
-                  input: ["text"],
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                  contextWindow: 128_000,
-                  maxTokens: 8192,
-                  compat: { supportsTools: false },
-                },
-              ],
-            },
-          },
-        },
-      } as OpenClawConfig,
-    });
-
-    const entry = requireCatalogEntry(result, "ollama", "minimax-m3:cloud");
-    expect(entry.name).toBe("Minimax M3 Live");
-    expect(entry.contextWindow).toBe(128_000);
-    expect(entry.input).toEqual(["text"]);
-    expect(entry.reasoning).toBe(false);
-    expect(entry.compat).toEqual({ supportsTools: false });
-    expect(augmentCatalogMock.mock.calls[0]?.[0]?.context.entries).toContainEqual(
-      expect.objectContaining({
-        provider: "ollama",
-        id: "minimax-m3:cloud",
-        name: "Minimax M3 Configured",
-        contextWindow: 128_000,
-      }),
-    );
+    ],
+    readOnly: false,
   });
 
-  it("includes configured provider models missing from discovery", async () => {
-    mockSingleOpenAiCatalogModel();
+  const selectedRoute = {
+    name: "Earlier Route A",
+    api: "openai-responses",
+    baseUrl: "https://route-a.example.test/v1",
+    thinkingLevelMap: { xhigh: "high", max: "max" },
+    compat: { supportsTools: false },
+  };
+  expect(
+    snapshot.entries.filter((entry) => entry.provider === "custom" && entry.id === "demo"),
+  ).toEqual(Array.from({ length: 2 }, () => expect.objectContaining(selectedRoute)));
+  expect(
+    snapshot.routeVariants.filter(
+      (entry) => entry.id === "demo" && entry.api === "openai-responses",
+    ),
+  ).toHaveLength(2);
+});
 
-    const result = await loadModelCatalog({
-      config: {
-        models: {
-          providers: {
-            modelscope: {
-              baseUrl: "https://api-inference.modelscope.cn/v1",
-              models: [
-                {
-                  id: "Qwen/Qwen3.5-35B-A3B",
-                  name: "Qwen3.5 35B",
-                  input: ["text", "image"],
-                  reasoning: true,
-                  contextWindow: 128_000,
-                  maxTokens: 8192,
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                },
-              ],
-            },
-          },
-        },
-      } as OpenClawConfig,
-    });
-
-    const entry = requireCatalogEntry(result, "modelscope", "Qwen/Qwen3.5-35B-A3B");
-    expect(entry.name).toBe("Qwen3.5 35B");
-    expect(entry.input).toEqual(["text", "image"]);
-    expect(entry.reasoning).toBe(true);
-    expect(entry.contextWindow).toBe(128_000);
+it("uses the lifecycle auth snapshot for provider catalog augmentation", async () => {
+  let resolvedKey: string | undefined;
+  let resolvedOAuth: string | undefined;
+  mocks.augmentModelCatalogWithProviderPlugins.mockImplementationOnce(async ({ context }) => {
+    if (!context.resolveProviderApiKey) {
+      throw new Error("expected lifecycle auth resolver");
+    }
+    resolvedKey = context.resolveProviderApiKey("inherited").apiKey;
+    resolvedOAuth = context.resolveProviderApiKey("subscription").apiKey;
+    return [];
   });
 
-  it("overlays configured model compat onto discovered catalog rows", async () => {
-    mockAgentDiscoveryModels([
-      {
-        id: "Qwen/Qwen3-8B",
-        name: "Qwen3 8B",
-        provider: "vllm",
-        reasoning: false,
-        compat: { supportsStrictMode: false },
+  await build({
+    authCredentials: {
+      inherited: { type: "api_key", key: "test-api-key" },
+      subscription: {
+        type: "oauth",
+        access: "test-access",
+        refresh: "test-refresh",
+        expires: Date.now() + 60_000,
       },
+    },
+    readOnly: false,
+  });
+
+  expect(resolvedKey).toBe("test-api-key");
+  expect(resolvedOAuth).toBe(resolveOAuthApiKeyMarker("subscription"));
+  expect(mocks.augmentModelCatalogWithProviderPlugins).toHaveBeenCalledWith(
+    expect.objectContaining({ metadataSnapshot }),
+  );
+});
+
+describe("model catalog metadata projection", () => {
+  it("retains runtime capabilities without exporting request credentials", () => {
+    const capabilities = row("custom", "configured-model", {
+      name: "Configured model",
+      api: "openai-responses",
+      baseUrl: "https://example.test/v1",
+      reasoning: true,
+      input: ["text", "image"],
+      contextWindow: 96_000,
+      contextTokens: 48_000,
+      parameterCount: 4_000_000_000,
+      contextWindows: [{ id: "large", label: "Large", contextWindow: 96_000 }],
+      contextWindowDefault: "large",
+      thinkingLevelMap: { off: null, high: "high" },
+      params: { platformOnly: true },
+      compat: { supportsTools: false },
+    });
+    const model = {
+      ...capabilities,
+      headers: { Authorization: "synthetic-unused" },
+      authHeader: true,
+      requestTimeoutMs: 12_000,
+    };
+    const entry = modelCatalogRowToEntry(model);
+    expect(entry).toMatchObject(capabilities);
+    expect(entry).not.toHaveProperty("headers");
+    expect(entry).not.toHaveProperty("authHeader");
+    expect(entry).not.toHaveProperty("requestTimeoutMs");
+  });
+  it("uses the provider label for an unnamed native model without borrowing capabilities", () => {
+    const native = row("meta", "muse-spark-1.3", { nativeRuntime: "muse" });
+    const entries = [
+      { ...native, nativeRuntime: undefined, name: "Muse Spark 1.3", contextWindow: 128000 },
+    ];
+    expect(enrichHarnessRows([native], { entries, routeVariants: [] })).toEqual([
+      { ...native, name: "Muse Spark 1.3" },
     ]);
-
-    const result = await loadModelCatalog({
-      config: {
-        models: {
-          providers: {
-            vllm: {
-              baseUrl: "http://localhost:9000/v1",
-              api: "openai-completions",
-              models: [
-                {
-                  id: "vllm/Qwen/Qwen3-8B",
-                  name: "Configured Qwen3 8B",
-                  compat: { thinkingFormat: "qwen-chat-template" },
-                },
-              ],
-            },
-          },
-        },
-      } as unknown as OpenClawConfig,
-    });
-
-    const entry = requireCatalogEntry(result, "vllm", "Qwen/Qwen3-8B");
-    expect(result.filter((entryValue) => entryValue.provider === "vllm")).toHaveLength(1);
-    expect(entry.name).toBe("Qwen3 8B");
-    expect(entry.reasoning).toBe(true);
-    expect(entry.compat).toEqual(
-      expect.objectContaining({
-        supportsStrictMode: false,
-        thinkingFormat: "qwen-chat-template",
-      }),
-    );
   });
-
-  it("overlays configured model compat onto persisted read-only catalog rows", async () => {
-    readFileMock.mockResolvedValue(
-      JSON.stringify({
-        providers: {
-          vllm: {
-            models: [
-              {
-                id: "Qwen/Qwen3-8B",
-                name: "Qwen3 8B",
-                reasoning: false,
-                compat: { supportsStrictMode: false },
-              },
-            ],
-          },
-        },
-      }),
-    );
-
-    const result = await loadModelCatalog({
-      config: {
-        models: {
-          providers: {
-            vllm: {
-              baseUrl: "http://localhost:9000/v1",
-              api: "openai-completions",
-              models: [
-                {
-                  id: "vllm/Qwen/Qwen3-8B",
-                  name: "Configured Qwen3 8B",
-                  compat: { thinkingFormat: "qwen-chat-template" },
-                },
-              ],
-            },
-          },
-        },
-      } as unknown as OpenClawConfig,
-      readOnly: true,
-    });
-
-    const entry = requireCatalogEntry(result, "vllm", "Qwen/Qwen3-8B");
-    expect(result.filter((entryLocal) => entryLocal.provider === "vllm")).toHaveLength(1);
-    expect(entry.name).toBe("Qwen3 8B");
-    expect(entry.reasoning).toBe(true);
-    expect(entry.compat).toEqual(
-      expect.objectContaining({
-        supportsStrictMode: false,
-        thinkingFormat: "qwen-chat-template",
-      }),
-    );
-  });
-
-  it("merges manifest model catalog rows on the normal catalog path", async () => {
-    mockSingleOpenAiCatalogModel();
-    currentPluginMetadataSnapshotMock.mockReturnValue({
-      ...emptyPluginMetadataSnapshot(),
-      plugins: [
-        {
-          id: "byteplus",
-          origin: "bundled",
-          providers: ["byteplus"],
-          modelCatalog: {
-            providers: {
-              byteplus: {
-                baseUrl: "https://ark.ap-southeast.bytepluses.com/api/v3",
-                api: "openai-completions",
-                models: [
-                  {
-                    id: "seed-1-8-251228",
-                    name: "Doubao Seed 1.8",
-                    input: ["text", "image"],
-                    contextWindow: 256_000,
-                  },
-                ],
-              },
-            },
-          },
-        },
-      ],
-    });
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    const entry = requireCatalogEntry(result, "byteplus", "seed-1-8-251228");
-    expect(entry.name).toBe("Doubao Seed 1.8");
-    expect(entry.input).toEqual(["text", "image"]);
-    expect(entry.contextWindow).toBe(256_000);
-  });
-
-  it("refreshes discovered rows with manifest catalog metadata", async () => {
-    mockAgentDiscoveryModels([
-      {
-        provider: "xai",
-        id: "grok-4.3",
-        name: "Grok 4.3",
-        api: "openai-completions",
-        reasoning: false,
-        input: ["text"],
-        contextWindow: 200_000,
-      },
-    ]);
-    currentPluginMetadataSnapshotMock.mockReturnValue({
-      ...emptyPluginMetadataSnapshot(),
-      plugins: [
-        {
-          id: "xai",
-          origin: "bundled",
-          providers: ["xai"],
-          modelCatalog: {
-            providers: {
-              xai: {
-                api: "openai-responses",
-                models: [
-                  {
-                    id: "grok-4.3",
-                    name: "Grok 4.3",
-                    reasoning: true,
-                    input: ["text", "image"],
-                    contextWindow: 1_000_000,
-                  },
-                ],
-              },
-            },
-          },
-        },
-      ],
-    });
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    const entry = requireCatalogEntry(result, "xai", "grok-4.3");
-    expect(result.filter((entryValue) => entryValue.provider === "xai")).toHaveLength(1);
-    expect(entry.api).toBe("openai-responses");
-    expect(entry.contextWindow).toBe(1_000_000);
-    expect(entry.input).toEqual(["text", "image"]);
-    expect(entry.reasoning).toBe(true);
-  });
-
-  it("keeps configured LM Studio models visible without runtime catalog augmentation", async () => {
-    mockSingleOpenAiCatalogModel();
-    augmentCatalogMock.mockResolvedValueOnce([]);
-
-    const result = await loadModelCatalog({
-      config: {
-        models: {
-          providers: {
-            lmstudio: {
-              baseUrl: "http://127.0.0.1:1234/v1",
-              models: [
-                {
-                  id: "qwen3.6-27b@iq3_xxs",
-                  name: "Qwen 3.6 27B",
-                  input: ["text"],
-                  reasoning: false,
-                  contextWindow: 128_000,
-                  maxTokens: 8192,
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                },
-              ],
-            },
-          },
-        },
-      } as OpenClawConfig,
-    });
-
-    const entry = requireCatalogEntry(result, "lmstudio", "qwen3.6-27b@iq3_xxs");
-    expect(entry.name).toBe("Qwen 3.6 27B");
-    expect(entry.contextWindow).toBe(128_000);
-  });
-
-  it("dedupes configured models without rewriting provider ids", async () => {
-    mockAgentDiscoveryModels([{ id: "glm-5", provider: "z.ai", name: "GLM-5" }]);
-
-    const result = await loadModelCatalog({
-      config: {
-        models: {
-          providers: {
-            "z-ai": {
-              baseUrl: "https://api.z.ai/v1",
-              models: [
-                {
-                  id: "glm-5",
-                  name: "Configured GLM-5",
-                  input: ["text", "image"],
-                  reasoning: false,
-                  contextWindow: 128_000,
-                  maxTokens: 8192,
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                },
-              ],
-            },
-          },
-        },
-      } as OpenClawConfig,
-    });
-
-    const matches = result.filter((entry) => findModelInCatalog([entry], "z-ai", "glm-5"));
-    expect(matches).toHaveLength(1);
-    const match = matches[0];
-    expect(match?.provider).toBe("z-ai");
-    expect(match?.id).toBe("glm-5");
-    expect(match?.name).toBe("Configured GLM-5");
-  });
-
-  it("does not add unrelated models when provider plugins return nothing", async () => {
-    mockSingleOpenAiCatalogModel();
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
+  it("keeps synthetic provenance bound to the context metadata and route that supplied it", () => {
+    const identity = row("fixture", "m", { name: "M" });
+    const base = {
+      ...identity,
+      api: "openai-responses" as const,
+      baseUrl: "https://first.example/v1",
+      contextWindow: 128_000,
+      contextWindowSource: "synthetic" as const,
+      parameterCount: 4_000_000_000,
+    };
+    const overlay = (fields: Partial<ModelCatalogEntry>) =>
+      overlayCatalogMetadata(base, { ...identity, ...fields });
     expect(
-      result.some((entry) => entry.provider === "qianfan" && entry.id === "deepseek-v3.2"),
-    ).toBe(false);
-  });
-
-  it("does not duplicate provider-owned supplemental models already present in ModelRegistry", async () => {
-    mockAgentDiscoveryModels([
-      {
-        id: "kilo/auto",
-        provider: "kilocode",
-        name: "Kilo Auto",
-      },
-    ]);
-    augmentCatalogMock.mockResolvedValueOnce([
-      {
-        provider: "kilocode",
-        id: "kilo/auto",
-        name: "Configured Kilo Auto",
-        reasoning: true,
-        input: ["text", "image"],
-        contextWindow: 1000000,
-      },
-    ]);
-
-    const result = await loadModelCatalog({ config: {} as OpenClawConfig });
-
-    const matches = result.filter(
-      (entry) => entry.provider === "kilocode" && entry.id === "kilo/auto",
-    );
-    expect(matches).toHaveLength(1);
-    expect(matches[0]?.name).toBe("Kilo Auto");
-  });
-
-  it("does not match models across provider id variants", () => {
-    expect(
-      findModelInCatalog([{ provider: "z.ai", id: "glm-5", name: "GLM-5" }], "z-ai", "glm-5"),
+      overlay({ ...base, contextWindow: 64_000, contextWindowSource: undefined })
+        .contextWindowSource,
     ).toBeUndefined();
+    const moved = overlay({ baseUrl: "https://second.example/v1" });
+    expect(moved.contextWindowSource).toBeUndefined();
+    expect(moved.parameterCount).toBeUndefined();
+    expect(overlay({ reasoning: true }).contextWindowSource).toBe("synthetic");
   });
+});
 
-  it("resolves catalog entries with explicit providers and unique providerless matches", () => {
-    const catalog = [
-      { provider: "first", id: "shared", name: "First", input: ["text"] },
-      { provider: "second", id: "shared", name: "Second", input: ["text", "image"] },
-      { provider: "modelscope", id: "qwen/qwen3.5-35b-a3b", name: "Qwen", input: ["text"] },
-    ] satisfies Awaited<ReturnType<typeof loadModelCatalog>>;
+describe("configured catalog metadata", () => {
+  const identity = row("custom", "plain", { name: "Captured model" });
+  const capturedMetadata = {
+    ...identity,
+    api: "openai-responses",
+    reasoning: true,
+    thinkingLevelMap: { high: "high" },
+    contextWindows: [{ id: "large", label: "Large", contextWindow: 32_000 }],
+    contextWindowDefault: "large",
+    params: { captured: true },
+    compat: { supportsTools: false },
+  } satisfies ModelCatalogEntry;
+  const defaults: Pick<ModelProviderConfig, "api" | "baseUrl"> = {
+    api: "openai-completions",
+    baseUrl: "https://configured.example.test/v1",
+  };
+  function config<T extends Partial<ModelDefinitionConfig>>(model: T, route = defaults) {
+    return {
+      plugins: { enabled: false },
+      models: { providers: { custom: { ...route, models: [model] } } },
+    };
+  }
 
-    expect(findModelCatalogEntry(catalog, { provider: "second", modelId: "SHARED" })).toEqual(
-      catalog[1],
+  it("clears captured capabilities when applying a previously missing base URL", () => {
+    const route = { ...defaults, api: "openai-responses" } as const;
+    const source = validateConfigObjectRaw(
+      config({ id: "plain", name: "Configured model", ...route }, route),
     );
-    expect(
-      findModelCatalogEntry(catalog, { provider: "modelscope", modelId: "Qwen/Qwen3.5-35B-A3B" }),
-    ).toEqual(catalog[2]);
-    expect(findModelCatalogEntry(catalog, { modelId: "shared" })).toBeUndefined();
-    expect(findModelCatalogEntry(catalog, { modelId: "Qwen/Qwen3.5-35B-A3B" })).toEqual(catalog[2]);
-    expect(modelSupportsInput(catalog[1], "image")).toBe(true);
-    expect(modelSupportsInput(catalog[2], "image")).toBe(false);
+    if (!source.ok) {
+      throw new Error(JSON.stringify(source.issues));
+    }
+    const captured: ModelCatalogEntry & ThinkingCatalogPolicyCarrier = {
+      ...capturedMetadata,
+      thinkingPolicyProvider: "captured-policy",
+      [PREPARED_THINKING_POLICY]: {
+        resolve: () => ({ levels: [{ id: "high" }], defaultLevel: "high" }),
+      },
+      contextWindow: 32_000,
+      contextTokens: 16_000,
+      input: ["text", "image"],
+      mediaInput: { image: { maxBytes: 4_096 } },
+    };
+    const catalog = Object.freeze([Object.freeze(captured)]);
+    const [entry] = overlayConfiguredModelCatalog({ catalog, config: source.config });
+    expect(entry).toEqual({ ...identity, ...route, compat: undefined });
+    expect(catalog).toEqual([captured]);
+    expect(captured.thinkingLevelMap).toEqual({ high: "high" });
+  });
+  it("keeps capabilities with their captured route when provider defaults differ", () => {
+    const captured: ModelCatalogEntry = Object.freeze({
+      ...capturedMetadata,
+      baseUrl: "https://captured.example.test/v1",
+    });
+    const catalog = Object.freeze([captured]);
+    const [entry] = overlayConfiguredModelCatalog({
+      catalog,
+      config: config({
+        id: "plain",
+        name: "Configured model",
+        reasoning: false,
+        thinkingLevelMap: { high: null },
+        contextWindow: 8192,
+        maxTokens: 2048,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        compat: { supportsTools: true },
+      }),
+    });
+    expect(entry).toMatchObject({
+      api: captured.api,
+      baseUrl: captured.baseUrl,
+      reasoning: false,
+      configuredReasoning: false,
+      thinkingLevelMap: { high: null },
+      compat: { supportsTools: false },
+      contextWindows: captured.contextWindows,
+      contextWindowDefault: "large",
+      params: captured.params,
+    });
+    expect(catalog).toEqual([captured]);
+    expect(captured).toMatchObject({ reasoning: true, thinkingLevelMap: { high: "high" } });
+  });
+});
+
+describe("catalog declaration planning", () => {
+  const plan = vi.mocked(planEffectiveModelCatalogRows);
+  const normalize = vi.mocked(normalizeModelCatalogProviderRows);
+  let config: OpenClawConfig;
+  function catalog(discovery: "static" | "runtime", ...modelIds: string[]) {
+    const planningMetadata = pluginMetadata.finalizePluginMetadataSnapshot(
+      providerManifestSnapshot("catalog-fixture", discovery, modelIds),
+    );
+    const params = { config, metadataSnapshot: planningMetadata };
+    return {
+      load: () => loadManifestModelCatalog(params),
+      build: () =>
+        buildPreparedModelCatalogSnapshot({
+          ...params,
+          agentDir: "/tmp/model-catalog-planning-test",
+          authCredentials: {},
+          readOnly: true,
+          models: [],
+        }),
+      scope: (run: () => Promise<void>) => withPluginRuntimeGenerationScope(params, run),
+    };
+  }
+  beforeEach(() => {
+    config = { plugins: { enabled: false } };
+    plan.mockReset();
+    normalize.mockReset();
+  });
+  afterEach(() => {
+    plan.mockReset();
+    normalize.mockReset();
+  });
+  it("plans manifest rows once without expanding entitlement", async () => {
+    const runtime = catalog("runtime", "allowed", "denied");
+    config.models = { catalogRefresh: { enabled: false } };
+    await runtime.scope(async () => {
+      plan.mockClear();
+      normalize.mockClear();
+      const snapshot = await runtime.build();
+      expect([snapshot.entries, snapshot.routeVariants]).toEqual([[], []]);
+      const firstRead = runtime.load();
+      expect(firstRead.map((entry) => entry.id)).toEqual(["allowed", "denied"]);
+      expect(runtime.load()).toBe(firstRead);
+      expect(mocks.augmentModelCatalogWithProviderPlugins).not.toHaveBeenCalled();
+      expect(plan).toHaveBeenCalledTimes(1);
+      expect(
+        normalize.mock.results.map(({ type, value }) => (type === "return" ? value.length : type)),
+      ).toEqual([2]);
+    });
+  });
+  function hostedPublication() {
+    return {
+      sourceUrl: resolveRemoteCatalogUrl(config),
+      generatedAt: 1,
+      revision: "fixture",
+      providers: {},
+      recommendations: {},
+      pricing: {},
+      upstreamPricing: {},
+    };
+  }
+  it("reuses declaration rows only for the current hosted publication or its absence", () => {
+    const { load } = catalog("static", "manifest-model");
+    const hosted = hostedPublication();
+    const absent = withRemoteModelCatalogSnapshot(null, load);
+    const published = withRemoteModelCatalogSnapshot(hosted, load);
+    expect(published).not.toBe(absent);
+    expect(withRemoteModelCatalogSnapshot(hosted, load)).toBe(published);
+
+    const replacement = withRemoteModelCatalogSnapshot({ ...hosted }, load);
+    expect(replacement).not.toBe(published);
+    const withdrawn = withRemoteModelCatalogSnapshot(null, load);
+    expect(withdrawn).not.toBe(replacement);
+    expect(withRemoteModelCatalogSnapshot(null, load)).toBe(withdrawn);
+  });
+  it("releases generated declaration rows when their hosted publication expires", async () => {
+    const { load } = catalog("static", "manifest-model");
+    function observe(source: ReturnType<typeof hostedPublication>) {
+      const rows = withRemoteModelCatalogSnapshot(source, load);
+      expect(rows.map((entry) => entry.id)).toEqual(["manifest-model"]);
+      return { source: new WeakRef(source), rows: new WeakRef(rows), row: new WeakRef(rows[0]!) };
+    }
+
+    const expired = observe(hostedPublication());
+    await collectForRetentionCheck("expired manifest declaration rows");
+    expect(expired.source.deref()).toBeUndefined();
+    expect([Boolean(expired.rows.deref()), Boolean(expired.row.deref())]).toEqual([false, false]);
+
+    const hosted = hostedPublication();
+    const live = observe(hosted);
+    await collectForRetentionCheck("live manifest declaration rows");
+    const current = withRemoteModelCatalogSnapshot(hosted, load);
+    expect(live.rows.deref()).toBe(current);
+    expect(live.row.deref()).toBe(current[0]);
+  });
+  it("keeps the old declaration cache when replacement planning fails", async () => {
+    const initial = catalog("static", "initial");
+    const replacement = catalog("static", "replacement");
+    const planningError = new Error("catalog planning failed");
+    const originalRows = initial.load();
+    await replacement.scope(async () => {
+      plan.mockImplementationOnce(() => {
+        throw planningError;
+      });
+      await expect(replacement.build()).rejects.toBe(planningError);
+      expect(initial.load()).toBe(originalRows);
+      const snapshot = await replacement.build();
+      expect(snapshot.entries.map((entry) => entry.id)).toEqual(["replacement"]);
+      const replacementRows = replacement.load();
+      expect(replacementRows.map((entry) => entry.id)).toEqual(["replacement"]);
+      expect(replacementRows).not.toBe(originalRows);
+      expect(replacement.load()).toBe(replacementRows);
+      expect(originalRows.map((entry) => entry.id)).toEqual(["initial"]);
+    });
   });
 });

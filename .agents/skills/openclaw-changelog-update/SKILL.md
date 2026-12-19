@@ -1,198 +1,110 @@
 ---
 name: openclaw-changelog-update
-description: Regenerate OpenClaw release changelog sections from git history before beta or stable releases.
+description: Regenerate OpenClaw release changelog sections from git history before beta, stable, or extended-stable releases.
 ---
 
 # OpenClaw Changelog Update
 
-Use this for release changelog rewrites and GitHub release-note source text.
-This is mandatory before every beta, beta rerun, stable release, or stable
-rerun. Use it with `release-openclaw-maintainer`; this skill owns changelog
-content, ordering, grouping, and attribution discipline.
+Use this for changelog rewrites and GitHub release-note source text. For beta,
+stable, and extended-stable, prepare notes that cover the candidate before
+publish-purpose qualification. If a recovery backport replaces the Code SHA,
+review the new range and refresh any stale audit before dispatching replacement
+qualification ([timing](../release-openclaw-maintainer/references/preparation.md#changelog-and-release-notes)).
+Do not rerun it for tooling-only retries with unchanged candidate source,
+resumed publication, or promotion.
+Use it with `release-openclaw-maintainer`; this skill owns changelog content,
+ordering, grouping, and attribution discipline.
 
 ## Goal
 
-Rebuild the target `CHANGELOG.md` version section from a complete, generated
+Rebuild the target `CHANGELOG/<version>.md` release section from a complete, generated
 history manifest, not stale draft notes. Produce grouped user-facing release
 notes sorted by user interest while preserving every relevant issue/PR ref and
-every human `Thanks @...` attribution.
+every verified human `Thanks @...` attribution.
+
+`CHANGELOG.md` is the generated release index. The shared owner
+`scripts/lib/release-changelog.mjs` resolves release sections and contribution
+records from a working tree or a pinned Git ref, including historical refs
+that still contain a monolith. Use `node scripts/release-changelog.mjs read
+--version <version> [--ref <sha-or-tag>]` for a section, or add `--record` for
+its contribution record. A missing split artifact must not fall back to the
+root index. Historical releases without records gain no invented provenance.
+Generated `CHANGELOG/**` files retain exact migrated or mirrored bytes and are
+excluded from generic formatting, like the root changelog. Validate them through
+their owner with `pnpm changelog:check`.
+
+Current writes use the split layout. To save a complete initial section, use
+`node scripts/release-changelog.mjs write --version <version> --file <section.md>`;
+it updates the release entry, matching `CHANGELOG/records/<version>.md` when
+present, and index together. Initial generation retains the section format in
+[generation and verification](references/generation.md). Published docs mirrors follow the separate
+[post-release route](#post-release-docs-mirrors); initial generation must never overwrite them.
 
 ## Inputs
 
-- Target base version: `YYYY.M.PATCH`, without beta suffix.
-- Base tag: last reachable shipped release tag, usually the previous stable or
-  the previous beta train requested by the operator.
-- Target ref: exact branch/SHA being released.
+- Target version: exact `YYYY.M.PATCH-beta.N` for a beta delta; `YYYY.M.PATCH`
+  for cumulative stable notes. Beta entries and records are separate frozen
+  artifacts, never copies of the stable-base section.
+- Beta base tag: capture the version currently selected by public npm
+  `openclaw@beta` before publication, not the last GitHub prerelease or the
+  highest beta-suffixed version. The selector may name a stable version also
+  selected by `latest`. Omit `--base` (or use `--base npm-beta`) with an exact
+  beta version to resolve it once; preserve the resolved tag from the generated
+  manifest and reuse that explicit `--base` for edits, verification and recovery.
+  If npm already selects the candidate or a newer version, generation refuses
+  to guess historical selector state; supply the previously captured tag. When
+  that tag is not an ancestor (for example a stable closeout forward-port), the
+  verifier inventories the full target history absent from that shipped tag and
+  subtracts its recorded PRs through `--shipped-ref` semantics. The manifest and
+  record retain both boundaries; replay with the captured tag to resolve the
+  same range, never select an older GitHub beta instead.
+- Stable base tag: the previous **published regular stable release**, even when
+  its branch diverges from the target. Omit the base (or use npm-stable) to capture
+  public npm's current openclaw@latest before publication. As with beta, a selector
+  already at or beyond the candidate requires the previously captured explicit
+  tag; local tag ordering is not proof of publication. Extended-stable requires
+  an explicit previous published tag on its maintenance line (the selected
+  regular-stable cut for that line's first release), never the current regular
+  latest. A main-closeout SHA is not a shipped boundary. Using it as the base
+  can omit unreleased beta development that landed before closeout. Explicit ancestral SHAs remain
+  readable for historical replay with a diagnostic, not recommended for new notes.
+- Divergent histories: keep the selected tag as base in the manifest and public
+  contribution provenance; mergeBase is separate traversal information. Inventory
+  every commit in base..target, including merged side branches, canonicalize PRs,
+  handle reverts, then subtract proven shipped contributions. Never replace the
+  selected release with its merge base or the nearest reachable older release.
+- Target ref: the exact product-complete history being documented. Its
+  contribution-record target must be an ancestor of the final release target;
+  it need not name a not-yet-created changelog commit. Account for later product
+  fixes before qualifying the updated Code SHA. Editorial-only changes may
+  follow as a CHANGELOG-only descendant of a green Code SHA under the existing
+  product-evidence reuse policy.
+- Canonical main ref: current `origin/main`, fetched before verification. Release
+  notes cite the original merged main PR when the same work is carried by a
+  backport. A release-branch PR is used only while no forward-port exists on
+  current main. The manifest and generated record freeze the canonical main SHA;
+  replay with that exact --main-ref to keep historical alias resolution stable.
+  Candidate validation reads that pin, never a moving main branch.
 
 ## Workflow
 
-1. Start on `main` before branching when possible:
-   - `git fetch --tags origin`
-   - `git pull --ff-only`
-   - confirm clean `git status -sb`
-2. Audit history, including direct commits:
-   - `git log --first-parent --date=iso-strict --pretty=format:'%h%x09%ad%x09%s' <base-tag>..<target-ref>`
-   - `git log --first-parent --grep='(#' --date=short --pretty=format:'%h%x09%ad%x09%s' <base-tag>..<target-ref>`
-   - also inspect `--since='24 hours ago'` when main moved during the release.
-3. Generate the complete contribution record and editorial manifest before
-   writing grouped prose:
+For initial beta, stable, or extended-stable notes, read [generation and verification](references/generation.md) in full before collecting history or rewriting notes. It owns manifest generation, historical accounting, editorial structure, attribution, validation, and release-page parity.
 
-   ```bash
-   node .agents/skills/openclaw-changelog-update/scripts/verify-release-notes.mjs \
-     --base <base-tag> \
-     --target <target-ref> \
-     --version <YYYY.M.PATCH> \
-     --manifest /tmp/openclaw-release-<YYYY.M.PATCH>.json \
-     --write-ledger
-   ```
+## Post-release docs mirrors
 
-   - the manifest is the required input to the rewrite, not an after-the-fact
-     audit; it contains every referenced PR, eligible contributor credit,
-     inline issue context, every direct commit, and an editorial-eligibility
-     classification for PRs and direct commits
-   - for a historical backfill, add `--seed-ref <pre-backfill-ref>` once so
-     contribution records from the prior changelog are retained even when an
-     older merged commit omitted its PR number; the verifier excludes records
-     for work reverted after the base tag, including beta work reverted before
-     the stable release
-   - source PR discovery combines merged GitHub commit associations with merged
-     PR references explicitly present in active commit subjects/bodies so
-     cherry-picks and squash commits remain accounted for. Resolve every
-     association page and exclude PRs merged after the target release commit
-   - read the manifest before editing `### Highlights`, `### Changes`, or
-     `### Fixes`; do not carry old grouped prose forward without re-auditing it
-   - inspect linked PRs/issues or diffs for ambiguous commits. Direct commits
-     are editorial input, not public ledger rows; infer material user outcomes
-     from subject, body, touched files, tests, and nearby commits
+After explicit approval of docs publication, read [post-release docs mirrors](references/docs-mirrors.md) in full. This separate route owns the approved source PR, flattened mirror, docs deployment, and later GitHub Release body update. Do not run an editorial rewrite automatically during release preparation or publication.
 
-4. Rewrite one stable-base section only:
-   - use `## YYYY.M.PATCH`
-   - do not create beta-specific headings
-   - do not leave a stale `## Unreleased` section above the target release
-   - if `Unreleased` contains release-bound notes, fold them into the target
-     section instead of deleting them
-5. Section shape:
-   - `### Highlights`: 5-8 bullets, broad user wins first
-     - include only a clear user-visible capability or workflow unlock, a
-       material reliability/safety fix, a broad cross-surface improvement, or
-       a release-defining integration/compatibility milestone
-     - every highlight must say what changed for a user in one sentence; use
-       one user story per bullet and group its supporting PRs
-     - exclude tests, CI, refactors, docs, catalog churn, and implementation
-       detail unless the outcome is a material install/update, data-safety, or
-       widely visible user improvement
-   - `### Changes`: new capabilities and behavior changes
-   - `### Fixes`: user-facing fixes first, grouped by impact and surface
-   - group related changes/fixes by surface and user impact; avoid one bullet
-     per tiny commit when several commits tell one user-facing story
-   - `### Complete contribution record`: generated PR-first record after the
-     grouped prose; it is the exhaustive accounting surface, not a second
-     release summary
-6. Preserve attribution:
-   - keep `#issue`, `(#PR)`, `Fixes #...`, and `Thanks @...`
-   - every human-authored merged PR represented by a user-facing entry needs
-     its PR ref and `Thanks @author`, even when the PR had no linked issue
-   - every human issue reporter for a `Fixes #...` or referenced bug issue
-     represented by a user-facing entry needs `Thanks @reporter` unless the
-     same handle is already thanked in that bullet
-   - every human `Co-authored-by` contributor on represented user-facing work
-     needs `Thanks @handle` when a GitHub handle is known
-   - when grouping multiple PRs/issues in one bullet, include every relevant
-     PR/issue ref and every human contributor handle in that same bullet
-   - multiple `Thanks @...` handles in one bullet are expected; do not drop or
-     collapse contributor credit just because the note is grouped
-   - if one grouped bullet covers both direct commits and PRs, keep all PR refs
-     and thanks, plus any issue refs and human credit from the direct work
-   - issues remain normal inline `#NNN` references. Do not add a separate
-     linked-issues inventory. The generated PR record keeps source issues
-     inline as `Related #NNN` on the PR that shipped them
-   - when backfilling an older linked-issues inventory, preserve reporter
-     credit inline for every GitHub-confirmed closing PR relationship. Do not
-     infer a PR relationship from a generic cross-reference event, invent an
-     unrelated PR link for a standalone report, or recreate the retired
-     inventory
-   - the complete contribution record lists every merged source PR exactly once
-     as `**PR #NNN**`; source PRs include GitHub commit associations and merged
-     PR references explicitly present in active commit subjects/bodies. It
-     preserves author/co-author credit and any issue references in the original
-     title
-   - direct commits remain in the manifest with GitHub-resolved author,
-     co-author, issue, and editorial-eligibility data. They inform grouped
-     prose but are never rendered as a public `#### Direct commits` dump. Add
-     direct-commit credit to a grouped bullet only when it shares an explicit
-     closing issue reference or at least two distinctive subject terms
-   - the verifier rejects `docs`, `test`, `refactor`, `ci`, `build`, `chore`,
-     and `style` PRs in Highlights, Changes, or Fixes. Keep those internal
-     contributions in the complete PR record, but do not give them editorial
-     release-note space
-   - classify internal-only work from conventional prefixes and clear title
-     signals such as `QA`, `test`, `docs`, `refactor`, `lint`, or `CI`; an
-     untyped title is not automatically editorial
-   - do not add GHSA references, advisory IDs, or security advisory slugs to
-     changelog entries or GitHub release-note text unless explicitly requested
-   - never thank bots, `@claude`, `@openclaw`, `@clawsweeper`, or `@steipete`
-   - do not use GitHub's release contributor count as the source of truth; the
-     changelog must carry the complete human credit set itself
-7. Sorting preference:
-   - security/data-loss and content-boundary fixes
-   - transcript/replay/reply delivery correctness
-   - channels and mobile integrations
-   - providers/Codex/local model reliability
-   - install/update/release path reliability
-   - performance and observability
-   - docs and contributor-only/internal details last or omitted
-8. Keep bullets single-line unless existing file style forces otherwise. Avoid
-   internal release-process noise unless it changes user install/update safety.
-9. Check release-note side conditions:
-   - inspect `src/plugins/compat/registry.ts`
-   - inspect `src/commands/doctor/shared/deprecation-compat.ts`
-   - if any compatibility `removeAfter` is on/before release date, resolve it
-     or explicitly record the blocker before shipping
-10. Validate and ship:
+## Extended-Stable Variant
 
-- after the manifest-driven rewrite, regenerate and verify the complete
-  contribution record before committing:
-  ```bash
-  node .agents/skills/openclaw-changelog-update/scripts/verify-release-notes.mjs \
-    --base <base-tag> \
-    --target <target-ref> \
-    --version <YYYY.M.PATCH> \
-    --manifest /tmp/openclaw-release-<YYYY.M.PATCH>.json \
-    --write-ledger
-  ```
-- the command fails when any `#NNN` reference in release history or the
-  rendered release section cannot resolve, when reverted work is presented
-  as shipped, when a source PR is absent from the contribution record, when
-  direct commits are rendered as a public record dump, when non-editorial
-  PRs appear in grouped prose, or when an eligible PR author or known
-  co-author is missing from that PR's `Thanks @...` credit
-- when grouped prose names a PR, that same bullet must retain every
-  contributor and linked-reporter credit from its generated PR record
-- unqualified `#NNN` references resolve against `openclaw/openclaw`;
-  cross-repository references such as `openclaw/imsg#141` remain literal
-  text and must not be rewritten as local issue links
-- after the GitHub release or prerelease is published, verify every matching
-  release page against the same source section:
-  ```bash
-  node .agents/skills/openclaw-changelog-update/scripts/verify-release-notes.mjs \
-    --base <base-tag> \
-    --target <target-ref> \
-    --version <YYYY.M.PATCH> \
-    --release-tag v<YYYY.M.PATCH> \
-    --check-github
-  ```
-- add one `--release-tag` for every beta and stable page in the train; a
-  `### Release verification` tail is permitted, but any other body drift
-  fails the check; the GitHub body must begin with the complete
-  `## YYYY.M.PATCH` changelog section, including its heading
-- GitHub release bodies are limited to 125,000 characters. If the complete
-  source section plus an existing verification tail exceeds that limit, keep
-  the source section intact and omit the tail; never truncate the
-  contribution record
-- `git diff --check`
-- for docs/changelog-only changes, no broad tests are required
-- commit with `scripts/committer "docs(changelog): refresh YYYY.M.PATCH notes" CHANGELOG.md`
-- push, pull/rebase if needed, then branch/rebase release from latest `main`
+Extended-stable has one release commit and one canonical GitHub Release body.
+After version prep and approved backports, regenerate `CHANGELOG/YYYY.M.P.md`
+with the regular manifest and original-main-PR provenance rules. Commit it directly
+to the canonical release branch, then validate the final branch tip before tagging.
+Do not open a staging/backport PR for release preparation. The release closeout
+renders that tag-owned section into the shared draft before the parent pipeline publishes
+the non-Latest release page. Re-audit after a product
+backport; a tooling-only repair needs no changelog entry. Never rewrite a
+published tag or changelog.
 
 ## Quota / API Outage Rule
 

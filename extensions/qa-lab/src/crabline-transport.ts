@@ -1,370 +1,111 @@
-// Qa Lab plugin module implements Crabline local-provider transport behavior.
 import fs from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import {
-  OPENCLAW_CRABLINE_MANIFEST_PATH,
+  createOpenClawCrablineChannelReportNotes,
+  runOpenClawCrablineProviderReadiness,
   startOpenClawCrablineAdapter,
   type OpenClawCrablineChannelDriverSelection,
-  type OpenClawCrablineInbound,
-  type StartedOpenClawCrablineAdapter,
 } from "@openclaw/crabline";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import {
+  buildQaTarget as buildQaConversationTarget,
+  parseQaTarget,
+  type QaBusInboundMessageInput,
+  type QaBusMessage,
+} from "openclaw/plugin-sdk/qa-channel-protocol";
 import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
 import {
   isRecord,
   normalizeStringifiedOptionalString,
   readStringValue,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { resolvePreferredOpenClawTmpDir } from "openclaw/plugin-sdk/temp-path";
 import { createQaBusState, type QaBusState } from "./bus-state.js";
-import { QaSuiteInfraError } from "./errors.js";
+import { startCrablineDiscordReplies } from "./crabline-discord-replies.js";
 import {
-  QaStateBackedTransportAdapter,
+  createCrablineProviderCorrelation,
+  createCrablineProviderDelivery,
+  createCrablineProviderInboundInput,
+  resolveCrablineStateConversation,
+  resolveDiscordQaId,
+} from "./crabline-provider-targets.js";
+import { cleanupCrablineResources } from "./crabline-resource-cleanup.js";
+import { createCrablineSlackIngress } from "./crabline-slack-ingress.js";
+import { readQaJsonResponse } from "./ignored-response-body.js";
+import {
+  createQaTransportStateMethods,
+  sendQaTransportNativeCommand,
+  type QaTransportAdapter,
+  type QaTransportGatewayConfig,
+  type QaTransportOutboundEvent,
+  type QaTransportPolicy,
+  waitForQaTransportAccountReady,
   waitForQaTransportOutboundSequence,
 } from "./qa-transport.js";
-import type {
-  QaTransportActionName,
-  QaTransportGatewayClient,
-  QaTransportGatewayConfig,
-  QaTransportNativeCommandInput,
-  QaTransportOutboundEvent,
-  QaTransportOutboundSequenceMatch,
-  QaTransportReportParams,
-  QaTransportState,
-} from "./qa-transport.js";
-import type {
-  QaBusInboundMessageInput,
-  QaBusMessage,
-  QaBusOutboundMessageInput,
-} from "./runtime-api.js";
 
-const CRABLINE_TRANSPORT_ID = "crabline";
+type QaCrablineTarget = Pick<QaBusInboundMessageInput, "conversation" | "threadId">;
 
-type QaCrablineTransportState = QaTransportState & {
-  cleanup: () => Promise<void>;
-  getOutboundEvents: () => Promise<readonly QaTransportOutboundEvent[]>;
-  observeEvent: (event: unknown) => void;
-  rememberProviderTarget: (providerTargetKey: string, qaTarget: string) => void;
-};
+function qaTargetForInput(input: QaBusInboundMessageInput): QaCrablineTarget {
+  return {
+    conversation: { ...input.conversation },
+    ...(input.threadId ? { threadId: input.threadId } : {}),
+  };
+}
+
+function normalizeCrablineSignalGatewayConfig(config: OpenClawConfig): OpenClawConfig {
+  const signal = config.channels?.signal as unknown;
+  if (!isRecord(signal)) {
+    return config;
+  }
+  const httpUrl = readStringValue(signal.httpUrl);
+  if (!httpUrl) {
+    return config;
+  }
+
+  const canonicalSignal = { ...signal };
+  delete canonicalSignal.apiMode;
+  delete canonicalSignal.autoStart;
+  delete canonicalSignal.httpUrl;
+  return {
+    ...config,
+    channels: {
+      ...config.channels,
+      signal: {
+        ...canonicalSignal,
+        transport: {
+          kind: "external-native",
+          url: httpUrl,
+        },
+      },
+    },
+  } as OpenClawConfig;
+}
 
 const TELEGRAM_LIFECYCLE_METHOD_RE = /\/(sendMessage|editMessageText|deleteMessage)$/u;
 
-function readTelegramLifecycleEvent(params: {
-  cursor: number;
-  event: unknown;
-  messageByProviderId: Map<string, QaBusMessage>;
-  pendingByChat: Map<string, QaBusMessage[]>;
-}): QaTransportOutboundEvent | null {
-  if (!isRecord(params.event) || params.event.type !== "api") {
-    return null;
-  }
-  const pathValue = readStringValue(params.event.path);
-  const method = pathValue ? TELEGRAM_LIFECYCLE_METHOD_RE.exec(pathValue)?.[1] : undefined;
-  if (!method || !isRecord(params.event.body)) {
-    return null;
-  }
-  const chatId = normalizeStringifiedOptionalString(params.event.body.chat_id);
-  if (!chatId) {
-    return null;
-  }
-  const providerMessageId = normalizeStringifiedOptionalString(params.event.body.message_id);
-  const providerKey = providerMessageId ? `${chatId}:${providerMessageId}` : null;
-  let previous = providerKey ? params.messageByProviderId.get(providerKey) : undefined;
-  if (!previous && providerKey && providerMessageId) {
-    const pending = params.pendingByChat.get(chatId) ?? [];
-    if (pending.length === 1) {
-      previous = pending[0];
-      previous.id = providerMessageId;
-      params.messageByProviderId.set(providerKey, previous);
-      params.pendingByChat.delete(chatId);
-    }
-  }
-  const text = readStringValue(params.event.body.text) ?? previous?.text ?? "";
-  if (!text && method !== "deleteMessage") {
-    return null;
-  }
-  const threadId =
-    normalizeStringifiedOptionalString(params.event.body.message_thread_id) ?? previous?.threadId;
-  const message: QaBusMessage = {
-    id: providerMessageId ?? previous?.id ?? `crabline-${params.cursor}`,
-    accountId: "default",
-    direction: "outbound",
-    conversation: {
-      id: chatId,
-      kind: chatId.startsWith("-") ? "group" : "direct",
-    },
-    senderId: "openclaw",
-    senderName: "OpenClaw QA",
-    text,
-    timestamp: Date.now(),
-    ...(threadId ? { threadId } : {}),
-    ...(method === "deleteMessage" ? { deleted: true } : {}),
-    ...(method === "editMessageText" ? { editedAt: Date.now() } : {}),
-    reactions: [],
-  };
-  if (method === "sendMessage") {
-    const pending = params.pendingByChat.get(chatId) ?? [];
-    pending.push(message);
-    params.pendingByChat.set(chatId, pending);
-  } else if (providerKey) {
-    params.messageByProviderId.set(providerKey, message);
-  }
-  return {
-    cursor: params.cursor,
-    kind: method === "sendMessage" ? "sent" : method === "editMessageText" ? "edited" : "deleted",
-    message,
-  };
-}
-
-async function waitForCrablineReady(params: {
-  accountId: string;
-  channel: string;
-  gateway: QaTransportGatewayClient;
-  timeoutMs?: number;
-  pollIntervalMs?: number;
-}) {
-  const timeoutMs = params.timeoutMs ?? 45_000;
-  const pollIntervalMs = params.pollIntervalMs ?? 500;
-  const startedAt = Date.now();
-  let lastAccountStatus = `no ${params.channel} accounts reported`;
-  let lastProbeError: string | null = null;
-
-  while (Date.now() - startedAt < timeoutMs) {
-    try {
-      const payload = (await params.gateway.call(
-        "channels.status",
-        { probe: false, timeoutMs: 2_000 },
-        { timeoutMs: 5_000 },
-      )) as {
-        channelAccounts?: Record<
-          string,
-          Array<{
-            accountId?: string;
-            running?: boolean;
-            restartPending?: boolean;
-          }>
-        >;
-      };
-      const accounts = payload.channelAccounts?.[params.channel] ?? [];
-      const account = accounts.find((entry) => entry.accountId === params.accountId) ?? accounts[0];
-      lastProbeError = null;
-      lastAccountStatus = account
-        ? JSON.stringify({
-            accountId: account.accountId ?? null,
-            running: account.running ?? null,
-            restartPending: account.restartPending ?? null,
-          })
-        : `no ${params.channel} accounts reported`;
-      if (account?.running && account.restartPending !== true) {
-        return;
-      }
-    } catch (error) {
-      lastProbeError = formatErrorMessage(error);
-    }
-    await sleep(pollIntervalMs);
-  }
-
-  throw new QaSuiteInfraError(
-    "transport_ready_timeout",
-    [
-      `timed out after ${timeoutMs}ms waiting for ${params.channel} ready`,
-      `last status: ${lastAccountStatus}`,
-      ...(lastProbeError ? [`last probe error: ${lastProbeError}`] : []),
-    ].join("; "),
-  );
-}
-
-async function postCrablineInbound(params: {
-  adapter: StartedOpenClawCrablineAdapter;
-  providerInbound: OpenClawCrablineInbound;
-}) {
-  const { response, release } = await fetchWithSsrFGuard({
-    url: params.adapter.manifest.endpoints.adminInboundUrl,
-    init: {
-      body: JSON.stringify(params.providerInbound.providerBody),
-      headers: {
-        "content-type": "application/json",
-        "x-crabline-admin-token": params.adapter.manifest.adminToken,
-      },
-      method: "POST",
-    },
-    policy: { allowPrivateNetwork: true },
-    auditContext: `qa-lab-crabline-${params.adapter.channel}-inbound`,
-  });
-  try {
-    if (!response.ok) {
-      throw new Error(
-        `Crabline ${params.adapter.channel} inbound injection failed with HTTP ${response.status}.`,
-      );
-    }
-  } finally {
-    await release();
-  }
-}
-
-function createCrablineState(params: {
-  adapter: StartedOpenClawCrablineAdapter;
-  state: QaBusState;
-}): QaCrablineTransportState {
-  const baseState = params.state;
-  const targetByProviderTarget = new Map<string, string>();
-  const telegramMessageByProviderId = new Map<string, QaBusMessage>();
-  const pendingTelegramMessagesByChat = new Map<string, QaBusMessage[]>();
-  const outboundEvents: QaTransportOutboundEvent[] = [];
-
-  return {
-    reset() {
-      baseState.reset();
-      targetByProviderTarget.clear();
-      telegramMessageByProviderId.clear();
-      pendingTelegramMessagesByChat.clear();
-      outboundEvents.length = 0;
-    },
-    getSnapshot: baseState.getSnapshot.bind(baseState),
-    async getOutboundEvents() {
-      return outboundEvents;
-    },
-    observeEvent(event) {
-      if (params.adapter.channel === "telegram") {
-        const lifecycle = readTelegramLifecycleEvent({
-          cursor: outboundEvents.length + 1,
-          event,
-          messageByProviderId: telegramMessageByProviderId,
-          pendingByChat: pendingTelegramMessagesByChat,
-        });
-        if (lifecycle) {
-          outboundEvents.push(lifecycle);
-        }
-      }
-      const outbound = params.adapter.createOutboundFromRecorderEvent({
-        event,
-        targetByProviderTarget,
-      }) as QaBusOutboundMessageInput | null;
-      if (outbound) {
-        baseState.addOutboundMessage(outbound);
-      }
-    },
-    async addInboundMessage(input: QaBusInboundMessageInput) {
-      const providerInbound = params.adapter.createInbound({ input });
-      targetByProviderTarget.set(providerInbound.providerTargetKey, providerInbound.qaTarget);
-      const message = baseState.addInboundMessage({
-        ...input,
-        conversation: providerInbound.stateConversation,
-        ...(providerInbound.threadId ? { threadId: providerInbound.threadId } : {}),
-      });
-      await postCrablineInbound({
-        adapter: params.adapter,
-        providerInbound,
-      });
-      return message;
-    },
-    rememberProviderTarget(providerTargetKey, qaTarget) {
-      targetByProviderTarget.set(providerTargetKey, qaTarget);
-    },
-    addOutboundMessage: baseState.addOutboundMessage.bind(baseState),
-    readMessage: baseState.readMessage.bind(baseState),
-    searchMessages: baseState.searchMessages.bind(baseState),
-    waitFor: baseState.waitFor.bind(baseState),
-    async cleanup() {
-      await params.adapter.close();
-    },
-  };
-}
-
-class QaCrablineTransport extends QaStateBackedTransportAdapter {
-  readonly #adapter: StartedOpenClawCrablineAdapter;
-  readonly #selection: OpenClawCrablineChannelDriverSelection;
-  readonly #state: QaCrablineTransportState;
-  readonly sendNativeCommand?: (input: QaTransportNativeCommandInput) => Promise<void>;
-  readonly waitForOutboundSequence?: (input: QaTransportOutboundSequenceMatch) => Promise<{
-    events: QaTransportOutboundEvent[];
-    final: QaBusMessage;
-  }>;
-
-  constructor(params: {
-    adapter: StartedOpenClawCrablineAdapter;
-    selection: OpenClawCrablineChannelDriverSelection;
-    state: QaCrablineTransportState;
-  }) {
-    super({
-      id: CRABLINE_TRANSPORT_ID,
-      label: `crabline local ${params.selection.channel}`,
-      accountId: params.adapter.accountId,
-      requiredPluginIds: params.adapter.requiredPluginIds,
-      state: params.state,
-    });
-    this.#adapter = params.adapter;
-    this.#selection = params.selection;
-    this.#state = params.state;
-    if (params.selection.channel === "telegram") {
-      this.sendNativeCommand = async (input) => {
-        const { command, ...message } = input;
-        await this.sendInbound({
-          ...message,
-          text: `/${command}`,
-          nativeCommand: { name: command },
-        });
-      };
-      this.waitForOutboundSequence = async (input) =>
-        await waitForQaTransportOutboundSequence({
-          input,
-          readEvents: () => this.#state.getOutboundEvents(),
-        });
-    }
-  }
-
-  createGatewayConfig = (params: { baseUrl: string }): QaTransportGatewayConfig =>
-    this.#adapter.createGatewayConfig(params) as QaTransportGatewayConfig;
-
-  waitReady = (params: {
-    gateway: QaTransportGatewayClient;
-    timeoutMs?: number;
-    pollIntervalMs?: number;
-  }) =>
-    waitForCrablineReady({
-      ...params,
-      accountId: this.#adapter.accountId,
-      channel: this.#adapter.channel,
-    });
-
-  buildAgentDelivery = ({ target }: { target: string }) => {
-    const delivery = this.#adapter.createAgentDelivery({ target });
-    this.#state.rememberProviderTarget(delivery.to ?? delivery.replyTo, target);
-    return delivery;
-  };
-
-  createRuntimeEnvPatch = () => this.#adapter.createChannelDriverSmokeEnv({});
-
-  handleAction = async (_params: {
-    action: QaTransportActionName;
-    args: Record<string, unknown>;
-    cfg: OpenClawConfig;
-    accountId?: string | null;
-  }) => {
-    throw new Error(`Crabline local-provider transport does not support ${_params.action} yet.`);
-  };
-
-  createReportNotes = (_params: QaTransportReportParams) => [
-    `Runs OpenClaw's ${this.#selection.channel} channel plugin against a Crabline local provider server.`,
-    "No live channel service or external credential lease is required.",
-  ];
-
-  async cleanup() {
-    await this.#state.cleanup();
-  }
-}
-
 export async function createQaCrablineTransportAdapter(params: {
   outputDir: string;
+  transportPolicy?: QaTransportPolicy;
   selection: OpenClawCrablineChannelDriverSelection;
   state?: QaBusState;
 }) {
+  const requiresGroupPolicy =
+    params.transportPolicy?.requireGroupMention === true ||
+    params.transportPolicy?.senderAllowlist !== undefined;
+  if (
+    params.selection.channel !== "telegram" &&
+    params.selection.channel !== "discord" &&
+    requiresGroupPolicy
+  ) {
+    throw new Error(
+      `Crabline ${params.selection.channel} does not support the requested group transport policy; use the Crabline Telegram or Discord bridge, or a live channel adapter`,
+    );
+  }
   const recorderPath = path.join(
     params.outputDir,
     "artifacts",
     "crabline",
-    `${params.selection.channel}-fake-provider.jsonl`,
+    `${params.selection.channel}-provider-server.jsonl`,
   );
   await fs.mkdir(path.dirname(recorderPath), { recursive: true });
   let observeEvent = (_event: unknown) => {};
@@ -374,16 +115,584 @@ export async function createQaCrablineTransportAdapter(params: {
     openclawConfig: {},
     recorderPath,
   });
-  await fs.writeFile(
-    path.join(params.outputDir, OPENCLAW_CRABLINE_MANIFEST_PATH),
-    `${JSON.stringify(adapter.manifest, null, 2)}\n`,
-    "utf8",
-  );
+  let whatsappAuthDir: string | undefined;
+  try {
+    const readiness = await runOpenClawCrablineProviderReadiness({
+      adapter,
+      outputDir: params.outputDir,
+      selection: params.selection,
+    });
+    if (adapter.manifest.provider === "whatsapp") {
+      const { createWhatsAppQaAuthState } = await import("@openclaw/whatsapp/api.js");
+      whatsappAuthDir = await createWhatsAppQaAuthState({
+        parentDir: resolvePreferredOpenClawTmpDir(),
+        selfJid: adapter.manifest.selfJid,
+        name: "OpenClaw QA",
+      });
+    }
+    const baseState = params.state ?? createQaBusState();
+    const slackIngress =
+      adapter.manifest.provider === "slack"
+        ? createCrablineSlackIngress(adapter.manifest.signingSecret)
+        : undefined;
+    const targetByProviderTarget = new Map<string, QaCrablineTarget>();
+    const telegramMessageByProviderId = new Map<string, QaBusMessage>();
+    const pendingTelegramMessagesByChat = new Map<string, QaBusMessage[]>();
+    const telegramSnapshotMessages = new WeakMap<QaBusMessage, { id: string; deleted?: true }>();
+    const outboundEvents: QaTransportOutboundEvent[] = [];
+    const discordTargets = new Map<string, QaCrablineTarget>();
+    const discordReplies = await startCrablineDiscordReplies({
+      adapter,
+      state: baseState,
+      targets: discordTargets,
+    });
+    function readTelegramLifecycleEvent(
+      event: unknown,
+      cursor: number,
+    ): QaTransportOutboundEvent | null {
+      if (!isRecord(event) || event.type !== "api") {
+        return null;
+      }
+      if (event.accepted !== true) {
+        return null;
+      }
+      const pathValue = readStringValue(event.path);
+      const method = pathValue ? TELEGRAM_LIFECYCLE_METHOD_RE.exec(pathValue)?.[1] : undefined;
+      if (!method || !isRecord(event.body)) {
+        return null;
+      }
+      const chatId = normalizeStringifiedOptionalString(event.body.chat_id);
+      if (!chatId) {
+        return null;
+      }
+      const providerMessageId = normalizeStringifiedOptionalString(event.body.message_id);
+      const providerKey = providerMessageId ? `${chatId}:${providerMessageId}` : null;
+      let previous = providerKey ? telegramMessageByProviderId.get(providerKey) : undefined;
+      if (!previous && providerKey && providerMessageId) {
+        const pending = pendingTelegramMessagesByChat.get(chatId) ?? [];
+        const pendingMessage = pending.length === 1 ? pending[0] : undefined;
+        if (pendingMessage) {
+          previous = pendingMessage;
+          pendingMessage.id = providerMessageId;
+          telegramMessageByProviderId.set(providerKey, pendingMessage);
+          pendingTelegramMessagesByChat.delete(chatId);
+        }
+      }
+      const text = readStringValue(event.body.text) ?? previous?.text ?? "";
+      if (!text && method !== "deleteMessage") {
+        return null;
+      }
+      const threadId =
+        normalizeStringifiedOptionalString(event.body.message_thread_id) ?? previous?.threadId;
+      const message: QaBusMessage = {
+        id: providerMessageId ?? previous?.id ?? `crabline-${cursor}`,
+        accountId: "default",
+        direction: "outbound",
+        conversation: {
+          id: chatId,
+          kind: chatId.startsWith("-") ? "group" : "direct",
+        },
+        senderId: "openclaw",
+        senderName: "OpenClaw QA",
+        text,
+        timestamp: Date.now(),
+        ...(threadId ? { threadId } : {}),
+        ...(method === "deleteMessage" ? { deleted: true } : {}),
+        ...(method === "editMessageText" ? { editedAt: Date.now() } : {}),
+        reactions: [],
+      };
+      const snapshotMessage = previous ? telegramSnapshotMessages.get(previous) : undefined;
+      if (snapshotMessage) {
+        telegramSnapshotMessages.set(message, snapshotMessage);
+      }
+      if (method === "sendMessage") {
+        const pending = pendingTelegramMessagesByChat.get(chatId) ?? [];
+        pending.push(message);
+        pendingTelegramMessagesByChat.set(chatId, pending);
+      } else if (providerKey) {
+        telegramMessageByProviderId.set(providerKey, message);
+      }
+      return {
+        cursor,
+        kind:
+          method === "sendMessage" ? "sent" : method === "editMessageText" ? "edited" : "deleted",
+        message,
+      };
+    }
 
-  const state = createCrablineState({
-    adapter,
-    state: params.state ?? createQaBusState(),
-  });
-  observeEvent = state.observeEvent;
-  return new QaCrablineTransport({ adapter, selection: params.selection, state });
+    const resetTransport = () => {
+      targetByProviderTarget.clear();
+      telegramMessageByProviderId.clear();
+      pendingTelegramMessagesByChat.clear();
+      outboundEvents.length = 0;
+      discordTargets.clear();
+      discordReplies?.reset();
+    };
+
+    const state = {
+      ...(slackIngress ? { slackIngress } : {}),
+      ...(discordReplies ? { discordReplies } : {}),
+      reset() {
+        resetTransport();
+        baseState.reset();
+      },
+      resetTransport,
+      getSnapshot: baseState.getSnapshot.bind(baseState),
+      async getOutboundEvents() {
+        return outboundEvents;
+      },
+      observeEvent(this: void, event: unknown) {
+        let telegramLifecycle: QaTransportOutboundEvent | null = null;
+        if (adapter.channel === "telegram") {
+          telegramLifecycle = readTelegramLifecycleEvent(event, outboundEvents.length + 1);
+          if (telegramLifecycle) {
+            outboundEvents.push(telegramLifecycle);
+            const snapshotMessage = telegramSnapshotMessages.get(telegramLifecycle.message);
+            if (snapshotMessage && !snapshotMessage.deleted) {
+              const input = { accountId: adapter.accountId, messageId: snapshotMessage.id };
+              if (telegramLifecycle.kind === "edited") {
+                baseState.editMessage({ ...input, text: telegramLifecycle.message.text });
+              } else if (telegramLifecycle.kind === "deleted") {
+                baseState.deleteMessage(input);
+                snapshotMessage.deleted = true;
+              }
+            }
+          }
+        }
+        let normalizedEvent = event;
+        if (adapter.channel === "telegram" && isRecord(event) && isRecord(event.body)) {
+          const chatId = normalizeStringifiedOptionalString(event.body.chat_id);
+          if (chatId) {
+            normalizedEvent = { ...event, body: { ...event.body, chat_id: chatId } };
+          }
+        }
+        const observation = adapter.createOutboundObservation({ event: normalizedEvent });
+        if (!observation) {
+          return;
+        }
+        const target = observation.providerTargetKeys
+          .map((key) => targetByProviderTarget.get(key))
+          .find((candidate) => candidate !== undefined);
+        const destination = target
+          ? {
+              to: buildQaConversationTarget({
+                chatType: target.conversation.kind,
+                conversationId: target.conversation.id,
+              }),
+              threadId: target.threadId,
+            }
+          : observation.fallbackTarget
+            ? { to: observation.fallbackTarget }
+            : undefined;
+        if (destination) {
+          const replyToId =
+            adapter.channel === "discord" &&
+            isRecord(event) &&
+            isRecord(event.body) &&
+            isRecord(event.body.message_reference)
+              ? readStringValue(event.body.message_reference.message_id)
+              : undefined;
+          if (adapter.channel === "discord" && isRecord(event)) {
+            const channelId = readStringValue(event.path)?.match(
+              /^\/api\/v10\/channels\/(\d+)\/messages$/u,
+            )?.[1];
+            if (channelId) {
+              const parsed = parseQaTarget(destination.to);
+              discordTargets.set(
+                channelId,
+                target ?? {
+                  conversation: { id: parsed.conversationId, kind: parsed.chatType },
+                  ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+                },
+              );
+            }
+          }
+          const message = baseState.addOutboundMessage({
+            accountId: observation.accountId,
+            senderId: observation.senderId,
+            senderName: observation.senderName,
+            text: observation.text,
+            ...(replyToId ? { replyToId } : {}),
+            ...destination,
+          });
+          if (telegramLifecycle?.kind === "sent") {
+            telegramSnapshotMessages.set(telegramLifecycle.message, { id: message.id });
+          }
+        }
+      },
+      async addInboundMessage(input: QaBusInboundMessageInput) {
+        const providerInbound = adapter.createInbound({
+          input: createCrablineProviderInboundInput(adapter, input),
+        });
+        const receive = async (signal?: AbortSignal) => {
+          const { response, release } = await fetchWithSsrFGuard({
+            url: adapter.manifest.endpoints.adminInboundUrl,
+            init: {
+              body: JSON.stringify(providerInbound.providerBody),
+              headers: {
+                "content-type": "application/json",
+                "x-crabline-admin-token": adapter.manifest.adminToken,
+              },
+              method: "POST",
+            },
+            policy: { allowPrivateNetwork: true },
+            ...(signal ? { signal, timeoutMs: 15_000 } : {}),
+            auditContext: `qa-lab-crabline-${adapter.channel}-inbound`,
+          });
+          const label = `Crabline ${adapter.channel} inbound injection failed`;
+          const result = await readQaJsonResponse<unknown>(response, release, label);
+          let providerMessageId: string | undefined;
+          if (adapter.channel === "matrix" && isRecord(result) && isRecord(result.event)) {
+            providerMessageId = readStringValue(result.event.event_id);
+          } else if (adapter.channel === "slack" && isRecord(result) && isRecord(result.message)) {
+            providerMessageId = readStringValue(result.message.ts);
+          } else if (
+            adapter.channel === "discord" &&
+            isRecord(result) &&
+            isRecord(result.message)
+          ) {
+            providerMessageId = readStringValue(result.message.id);
+          } else if (
+            adapter.channel === "telegram" &&
+            isRecord(result) &&
+            isRecord(result.update) &&
+            isRecord(result.update.message)
+          ) {
+            providerMessageId = normalizeStringifiedOptionalString(
+              result.update.message.message_id,
+            );
+          }
+          const ingress = { providerMessageId, response: result };
+          targetByProviderTarget.set(
+            adapter.resolveInboundProviderTargetKey({
+              inbound: providerInbound,
+              response: ingress.response,
+            }),
+            qaTargetForInput(input),
+          );
+          return ingress;
+        };
+        const ingress = slackIngress
+          ? await slackIngress.forward(async (signal) => {
+              const value = await receive(signal);
+              return { event: isRecord(value.response) ? value.response.event : undefined, value };
+            })
+          : await receive();
+        return baseState.addInboundMessage(
+          {
+            ...input,
+            conversation: resolveCrablineStateConversation({
+              adapter,
+              input,
+              providerInbound,
+            }),
+          },
+          ingress.providerMessageId,
+        );
+      },
+      rememberProviderTarget(providerTargetKey: string, target: QaCrablineTarget) {
+        targetByProviderTarget.set(providerTargetKey, target);
+      },
+      addOutboundMessage: baseState.addOutboundMessage.bind(baseState),
+      readMessage: baseState.readMessage.bind(baseState),
+      searchMessages: baseState.searchMessages.bind(baseState),
+      waitFor: baseState.waitFor.bind(baseState),
+      async cleanup() {
+        await slackIngress?.cleanup();
+        await discordReplies?.cleanup();
+        await adapter.close();
+      },
+    };
+    observeEvent = state.observeEvent;
+    const { selection, transportPolicy } = params;
+    const stateMethods = createQaTransportStateMethods({ state, accountId: adapter.accountId });
+    const hooks: Pick<
+      QaTransportAdapter,
+      | "prepareFlow"
+      | "cleanup"
+      | "sendNativeCommand"
+      | "waitForOutboundSequence"
+      | "waitForCompletedReply"
+    > = {};
+    let releaseDiscordQaApiBase: (() => void) | undefined;
+    if (state.slackIngress) {
+      hooks.prepareFlow = state.slackIngress.prepareFlow;
+      hooks.cleanup = state.slackIngress.cleanup;
+    }
+    if (state.discordReplies && adapter.manifest.provider === "discord") {
+      const { apiBaseUrl, waitForCompletedReply } = state.discordReplies;
+      hooks.waitForCompletedReply = waitForCompletedReply;
+      const manifest = adapter.manifest;
+      let prepared:
+        | Promise<
+            ReturnType<
+              typeof import("./live-transports/discord/scenario-environment.js").createDiscordQaScenarioEnvironment
+            >
+          >
+        | undefined;
+      const prepareEnvironment = () => {
+        prepared ??= (async () => {
+          const scenarioRuntime = await import("./live-transports/discord/discord-live.runtime.js");
+          releaseDiscordQaApiBase = scenarioRuntime.registerDiscordQaApiBase({
+            apiBaseUrl,
+            tokens: [manifest.botToken, manifest.driverBotToken],
+          });
+          const [sutIdentity, driverIdentity] = await Promise.all([
+            scenarioRuntime.getCurrentDiscordUser(manifest.botToken),
+            scenarioRuntime.getCurrentDiscordUser(manifest.driverBotToken),
+          ]);
+          const { createDiscordQaScenarioEnvironment } =
+            await import("./live-transports/discord/scenario-environment.js");
+          return createDiscordQaScenarioEnvironment({
+            accountId: adapter.accountId,
+            driverIdentity,
+            runtimeEnv: {
+              channelId: manifest.fixture.channelId,
+              driverBotToken: manifest.driverBotToken,
+              guildId: manifest.fixture.guildId,
+              sutApplicationId: manifest.applicationId,
+              sutBotToken: manifest.botToken,
+              voiceChannelId: manifest.fixture.voiceChannelId,
+            },
+            sutIdentity,
+          });
+        })();
+        return prepared;
+      };
+      hooks.prepareFlow = async (input) => (await prepareEnvironment()).prepareFlow(input);
+    }
+    if (selection.channel === "telegram") {
+      hooks.sendNativeCommand = (input) => sendQaTransportNativeCommand(stateMethods, input);
+      hooks.waitForOutboundSequence = async (input) =>
+        await waitForQaTransportOutboundSequence({
+          accountId: adapter.accountId,
+          input,
+          readEvents: () => state.getOutboundEvents(),
+        });
+    }
+    return {
+      ...stateMethods,
+      ...hooks,
+      id: "crabline",
+      label: `crabline local ${selection.channel}`,
+      accountId: adapter.accountId,
+      requiredPluginIds: adapter.requiredPluginIds,
+      supportedActions: [],
+      resetTransport: state.resetTransport,
+
+      createGatewayConfig: (input: { baseUrl: string }): QaTransportGatewayConfig => {
+        const rawConfig = adapter.createGatewayConfig(input) as OpenClawConfig;
+        const config =
+          selection.channel === "signal"
+            ? normalizeCrablineSignalGatewayConfig(rawConfig)
+            : rawConfig;
+        if (whatsappAuthDir) {
+          const whatsapp = config.channels?.whatsapp;
+          const accounts = { ...whatsapp?.accounts };
+          accounts[adapter.accountId] = {
+            ...accounts[adapter.accountId],
+            authDir: whatsappAuthDir,
+          };
+          return {
+            ...config,
+            channels: {
+              ...config.channels,
+              whatsapp: { ...whatsapp, accounts },
+            },
+          };
+        }
+        let channels: OpenClawConfig["channels"];
+        if (selection.channel === "discord") {
+          const discord = config.channels?.discord;
+          const senderAllowlist = transportPolicy?.senderAllowlist?.map(resolveDiscordQaId);
+          const dmAllowlist = senderAllowlist ?? discord?.allowFrom ?? ["*"];
+          const wildcardGuild = discord?.guilds?.["*"];
+          const wildcardChannel = wildcardGuild?.channels?.["*"];
+          channels = {
+            discord: {
+              ...discord,
+              ...(transportPolicy?.topLevelReplies ? { replyToMode: "off" as const } : {}),
+              allowFrom: [...dmAllowlist],
+              ...(dmAllowlist.includes("*") ? {} : { dmPolicy: "allowlist" as const }),
+              ...(senderAllowlist ? { groupPolicy: "allowlist" as const } : {}),
+              guilds: {
+                ...discord?.guilds,
+                "*": {
+                  ...wildcardGuild,
+                  ...(senderAllowlist ? { users: [...senderAllowlist] } : {}),
+                  channels: {
+                    ...wildcardGuild?.channels,
+                    "*": {
+                      ...wildcardChannel,
+                      ...(transportPolicy?.requireGroupMention ? { requireMention: true } : {}),
+                    },
+                  },
+                },
+              },
+            },
+          };
+        } else {
+          if (selection.channel !== "telegram") {
+            return config as QaTransportGatewayConfig;
+          }
+          const senderAllowlist = transportPolicy?.senderAllowlist?.map(
+            (senderId) =>
+              adapter.createAgentDelivery({ target: `dm:${senderId}` }).providerTargetKey,
+          );
+          if (
+            !transportPolicy?.requireGroupMention &&
+            !senderAllowlist &&
+            !transportPolicy?.topLevelReplies
+          ) {
+            return config as QaTransportGatewayConfig;
+          }
+          channels = {
+            telegram: {
+              ...config.channels?.telegram,
+              ...(transportPolicy?.topLevelReplies ? { replyToMode: "off" as const } : {}),
+              ...(senderAllowlist
+                ? {
+                    allowFrom: [...senderAllowlist],
+                    groupAllowFrom: [...senderAllowlist],
+                    groupPolicy: "allowlist" as const,
+                  }
+                : {}),
+              groups: {
+                ...config.channels?.telegram?.groups,
+                "*": {
+                  ...config.channels?.telegram?.groups?.["*"],
+                  ...(transportPolicy?.requireGroupMention ? { requireMention: true } : {}),
+                },
+              },
+            },
+          };
+        }
+        return { ...config, channels: { ...config.channels, ...channels } };
+      },
+
+      waitReady: (input: Parameters<QaTransportAdapter["waitReady"]>[0]) =>
+        waitForQaTransportAccountReady({
+          ...input,
+          accountId: adapter.accountId,
+          channel: adapter.channel,
+        }),
+
+      buildAgentDelivery: ({ target, threadId }: { target: string; threadId?: string }) => {
+        const parsed = parseQaTarget(target);
+        if (parsed.threadId && threadId && parsed.threadId !== threadId) {
+          throw new Error("Crabline delivery received conflicting thread targets");
+        }
+        const logicalTarget = {
+          conversation: { id: parsed.conversationId, kind: parsed.chatType },
+          threadId: threadId ?? parsed.threadId,
+        };
+        const providerThreadId =
+          selection.channel === "matrix" || selection.channel === "mattermost"
+            ? undefined
+            : logicalTarget.threadId;
+        const { delivery, providerTargetKey } = createCrablineProviderDelivery(
+          adapter,
+          target,
+          providerThreadId,
+        );
+        let deliveryThreadId = logicalTarget.threadId;
+        if (providerThreadId === undefined && logicalTarget.threadId) {
+          const providerCorrelation = createCrablineProviderCorrelation(adapter, logicalTarget);
+          state.rememberProviderTarget(providerTargetKey, {
+            conversation: logicalTarget.conversation,
+          });
+          state.rememberProviderTarget(providerCorrelation.providerTargetKey, logicalTarget);
+          if (selection.channel === "mattermost") {
+            if (!providerCorrelation.threadId) {
+              throw new Error(
+                "Crabline Mattermost correlation did not resolve a native thread root",
+              );
+            }
+            deliveryThreadId = providerCorrelation.threadId;
+          }
+        } else {
+          state.rememberProviderTarget(providerTargetKey, logicalTarget);
+        }
+        return {
+          ...delivery,
+          ...(deliveryThreadId
+            ? {
+                threadId:
+                  selection.channel === "discord"
+                    ? resolveDiscordQaId(deliveryThreadId)
+                    : deliveryThreadId,
+              }
+            : {}),
+        };
+      },
+
+      createRuntimeEnvPatch: () =>
+        state.discordReplies
+          ? {
+              DISCORD_API_URL: state.discordReplies.apiBaseUrl,
+            }
+          : adapter.createProviderReadinessEnv({}),
+
+      handleAction: async (_params: Parameters<QaTransportAdapter["handleAction"]>[0]) => {
+        throw new Error(
+          `Crabline channel-driver transport does not support ${_params.action} yet.`,
+        );
+      },
+
+      createReportNotes: (_params) => [
+        `Runs OpenClaw's ${selection.channel} channel plugin against a Crabline local provider server.`,
+        "No live channel service or external credential lease is required.",
+      ],
+
+      captureArtifacts: async ({ outputDir }: { outputDir: string }) => {
+        await adapter.probe();
+        return {
+          artifacts: [
+            {
+              kind: "channel-capability-matrix" as const,
+              path: readiness.capabilityMatrixPath,
+            },
+            {
+              kind: "channel-driver-smoke" as const,
+              path: readiness.providerReadinessArtifactPath,
+            },
+          ],
+          reportNotes: [
+            ...createOpenClawCrablineChannelReportNotes(selection),
+            "Provider readiness records the strict startup check before Gateway traffic; the same provider instance passed its final health check.",
+            `Full unmodified runtime transcript: ${path.relative(outputDir, adapter.manifest.recorderPath)}.`,
+          ],
+        };
+      },
+
+      async cleanupAfterGatewayStop() {
+        releaseDiscordQaApiBase?.();
+        await cleanupCrablineResources(() => state.cleanup(), whatsappAuthDir);
+      },
+    } satisfies QaTransportAdapter & { resetTransport: () => void };
+  } catch (error) {
+    try {
+      await cleanupCrablineResources(() => adapter.close(), whatsappAuthDir);
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "Crabline startup and cleanup failed", {
+        cause: cleanupError,
+      });
+    }
+    throw error;
+  }
+}
+
+export async function createQaCrablineTransportDefinition(
+  params: Parameters<typeof createQaCrablineTransportAdapter>[0],
+) {
+  const transport = await createQaCrablineTransportAdapter(params);
+  const {
+    state: _state,
+    reset: _reset,
+    waitForCondition: _waitForCondition,
+    waitForNoOutbound: _waitForNoOutbound,
+    waitForOutbound: _waitForOutbound,
+    ...definition
+  } = transport;
+  return definition;
 }

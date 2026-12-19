@@ -1,618 +1,437 @@
 import {
   GATEWAY_EVENT_UPDATE_AVAILABLE,
+  GATEWAY_EVENT_UPDATE_RUN_CHANGED,
   type GatewayUpdateAvailableEventPayload,
 } from "../../../src/gateway/events.js";
-import type { GatewayEventFrame, GatewayHelloOk } from "../api/gateway.ts";
-import type { UpdateAvailable } from "../api/types.ts";
+import { registerListener } from "../../../src/shared/listeners.js";
+import type { NodeListNode } from "../../../src/shared/node-list-types.js";
+import { t } from "../i18n/index.ts";
+import { formatUiError } from "../lib/format-error.ts";
+import { showToast } from "../lib/toast.ts";
 import {
-  closeDevicePairSetup as closeDevicePairSetupState,
-  openDevicePairSetup as openDevicePairSetupState,
-  refreshDevicePairSetup as refreshDevicePairSetupState,
-  type DevicePairSetup,
-  type DevicePairSetupState,
-} from "../lib/device-pair-setup.ts";
-import {
+  canDecideApproval,
+  clearExecApprovalTimers,
   clearResolvedExecApprovalPrompt,
-  dismissExecApprovalPrompt,
   enqueueExecApprovalPrompt,
   isStaleApprovalResolutionError,
-  parseExecApprovalRequested,
-  parseExecApprovalResolved,
-  parsePluginApprovalRequested,
-  refreshPendingApprovalQueue,
-  type ExecApprovalDecision,
+  parseApprovalRequestedEvent,
+  parseApprovalResolvedEvent,
+  resolveApprovalRequest,
   type ExecApprovalPromptState,
-  type ExecApprovalRequest,
 } from "./exec-approval.ts";
+import { gatewayPresentationScope } from "./gateway-presentation-scope.ts";
 import type { ApplicationGateway } from "./gateway.ts";
+import { hasOperatorReadAccess, readGatewayOperatorAccess } from "./operator-access.ts";
+import {
+  createOverlayApprovalRefresher,
+  readOverlayOperatorAccessTransition,
+} from "./overlays-access.ts";
+import type { ApplicationOverlays, ApplicationOverlaySnapshot } from "./overlays-types.ts";
+import {
+  createApplicationUpdateOverlays,
+  type ApplicationUpdateOverlayHooks,
+} from "./overlays-updates.ts";
+import { retryControlUiImport } from "./stale-chunk-reload.ts";
 
-export type ApplicationStatusBanner = {
-  tone: "danger" | "warn" | "info";
-  text: string;
-};
-
-export type ApplicationOverlaySnapshot = {
-  updateAvailable: UpdateAvailable | null;
-  updateRunning: boolean;
-  updateStatusBanner: ApplicationStatusBanner | null;
-  approvalQueue: readonly ExecApprovalRequest[];
-  approvalBusy: boolean;
-  approvalError: string | null;
-  devicePairSetupOpen: boolean;
-  devicePairSetupLoading: boolean;
-  devicePairSetupError: string | null;
-  devicePairSetup: DevicePairSetup | null;
-  devicePairPendingCount: number;
-};
-
-export type ApplicationOverlays = {
-  readonly snapshot: ApplicationOverlaySnapshot;
-  subscribe: (listener: (snapshot: ApplicationOverlaySnapshot) => void) => () => void;
-  runUpdate: () => Promise<void>;
-  dismissUpdate: () => void;
-  decideApproval: (decision: ExecApprovalDecision) => Promise<void>;
-  openDevicePairSetup: () => Promise<void>;
-  refreshDevicePairSetup: () => Promise<void>;
-  closeDevicePairSetup: () => void;
-  dispose: () => void;
-};
-
-const UPDATE_HANDOFF_STARTED_REASON = "managed-service-handoff-started";
-const UPDATE_RESTART_HEALTH_PENDING_REASON = "restart-health-pending";
-const UPDATE_RESTART_VERIFICATION_POLL_MS = 250;
-const UPDATE_RESTART_VERIFICATION_TIMEOUT_MS = 10_000;
-const UPDATE_HANDOFF_POLL_MS = 1_000;
-const UPDATE_HANDOFF_TIMEOUT_MS = 35 * 60_000;
-const PENDING_UPDATE_HANDOFF_REASONS = new Set([
-  UPDATE_HANDOFF_STARTED_REASON,
-  UPDATE_RESTART_HEALTH_PENDING_REASON,
-]);
-
-type UpdateRestartStatusResponse = {
-  sentinel?: {
-    kind?: string;
-    status?: string;
-    stats?: {
-      reason?: string | null;
-      after?: { version?: string | null } | null;
-    } | null;
-  } | null;
-};
-
-function readUpdateAvailable(hello: GatewayHelloOk | null): UpdateAvailable | null {
-  const snapshot = hello?.snapshot;
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
-    return null;
-  }
-  const update = (snapshot as { updateAvailable?: unknown }).updateAvailable;
-  if (!update || typeof update !== "object" || Array.isArray(update)) {
-    return null;
-  }
-  const value = update as Partial<UpdateAvailable>;
-  return typeof value.currentVersion === "string" &&
-    typeof value.latestVersion === "string" &&
-    typeof value.channel === "string"
-    ? {
-        currentVersion: value.currentVersion,
-        latestVersion: value.latestVersion,
-        channel: value.channel,
-      }
-    : null;
-}
-
-function resolveUpdateStatusBanner(params: {
-  status?: string;
-  reason?: string;
-}): ApplicationStatusBanner {
-  const status = (params.status ?? "error").trim() || "error";
-  const reason = (params.reason ?? "unexpected-error").trim() || "unexpected-error";
-  const guidance =
-    {
-      dirty: "Commit or stash changes, then retry.",
-      "no-upstream": "Set an upstream branch, then retry.",
-      "not-git-install":
-        "Not a git checkout. Run `openclaw update` from the CLI for a global reinstall.",
-      "not-openclaw-root":
-        "Run the update from an OpenClaw checkout or use the CLI global reinstall path.",
-      "deps-install-failed": "Dependency install failed. Fix the install error and retry.",
-      "build-failed": "Build failed. Fix the build error and retry.",
-      "ui-build-failed": "The control UI rebuild failed. Fix the UI build error and retry.",
-      "global-install-failed":
-        "The global package install did not verify on disk. Retry or reinstall from the CLI.",
-      "restart-disabled":
-        "The update was not applied because gateway restarts are disabled. Enable restarts in config, then retry.",
-      "restart-unavailable":
-        "This global install cannot be safely replaced while restarts are disabled and no supervisor is present.",
-      "restart-unhealthy":
-        "The replacement process never became healthy. The previous process stayed up so you can recover.",
-      "doctor-failed": "Doctor repair failed. Run `openclaw doctor --non-interactive` and retry.",
-    }[reason] ?? "See the gateway logs for the exact failure and retry once the cause is fixed.";
-  return {
-    tone: status === "skipped" ? "warn" : "danger",
-    text: `Update ${status}: ${reason}. ${guidance}`,
-  };
-}
-
-function resolveUpdateVerificationBanner(params: {
-  expectedVersion: string;
-  actualVersion: string | null;
-}): ApplicationStatusBanner {
-  const actualSuffix = params.actualVersion
-    ? ` Expected v${params.expectedVersion}, running v${params.actualVersion}.`
-    : "";
-  return {
-    tone: "danger",
-    text: `Update installed but running version did not change — restart may have been blocked.${actualSuffix}`,
-  };
-}
-
-function resolvePostRestartUpdateBanner(
-  reason: string | null | undefined,
-): ApplicationStatusBanner {
-  const normalizedReason = reason?.trim() || "restart-unhealthy";
-  const guidance =
-    normalizedReason === "restart-unhealthy"
-      ? "The replacement process never became healthy and the previous process stayed up."
-      : "Check the gateway logs for the replacement failure.";
-  return {
-    tone: "danger",
-    text: `Update error: ${normalizedReason}. ${guidance}`,
-  };
-}
-
-function resolvePendingUpdateHandoffTimeoutBanner(): ApplicationStatusBanner {
-  return {
-    tone: "danger",
-    text: "Update handoff started, but completion was not reported after reconnect. Run `openclaw update status` for the final result.",
-  };
-}
-
-function isPendingUpdateHandoffSentinel(
-  sentinel: UpdateRestartStatusResponse["sentinel"],
-): boolean {
-  const reason = sentinel?.stats?.reason;
-  return (
-    sentinel?.kind === "update" &&
-    sentinel.status === "skipped" &&
-    typeof reason === "string" &&
-    PENDING_UPDATE_HANDOFF_REASONS.has(reason)
-  );
-}
-
-function isGatewayEvent(value: unknown): value is GatewayEventFrame {
-  return Boolean(value && typeof value === "object" && "event" in value);
-}
-
-type UpdateRunResponse = {
-  ok?: boolean;
-  result?: {
-    status?: string;
-    reason?: string;
-    after?: { version?: string | null } | null;
-  };
-  handoff?: { status?: string };
-  restart?: { coalesced?: boolean } | null;
-};
-
-export function createApplicationOverlays(gateway: ApplicationGateway): ApplicationOverlays {
+export function createApplicationOverlays(
+  gateway: ApplicationGateway,
+  hooks: ApplicationUpdateOverlayHooks = {},
+): ApplicationOverlays {
+  const updates = createApplicationUpdateOverlays(gateway, publish, hooks);
+  const runConnectionBootstrap = (key: string, task: () => Promise<unknown>) =>
+    hooks.connectionBootstrap?.run(key, task) ?? task();
   let snapshot: ApplicationOverlaySnapshot = {
-    updateAvailable: null,
-    updateRunning: false,
-    updateStatusBanner: null,
+    ...updates.snapshot,
     approvalQueue: [],
     approvalBusy: false,
-    approvalError: null,
+    approvalCanGrant: false,
+    approvalErrors: new Map(),
     devicePairSetupOpen: false,
-    devicePairSetupLoading: false,
-    devicePairSetupError: null,
-    devicePairSetup: null,
+    devicePairSetupLifecycle: { phase: "selection", access: "full" },
     devicePairPendingCount: 0,
   };
   const listeners = new Set<(next: ApplicationOverlaySnapshot) => void>();
   let disposed = false;
   let activeClient = gateway.snapshot.client;
-  let pendingUpdateExpectedVersion: string | null = null;
-  let pendingUpdateHandoff = false;
-  let updateRunGeneration = 0;
-  let updateVerificationGeneration = 0;
-  let updateVerificationTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  let devicePairPendingCountGeneration = 0;
-  let approvalDecision: { client: NonNullable<typeof activeClient>; id: string } | null = null;
-  const devicePairSetupState: DevicePairSetupState & { pendingCount: number } = {
-    client: gateway.snapshot.client,
-    connected: gateway.snapshot.connected,
-    devicePairSetupOpen: false,
-    devicePairSetupLoading: false,
-    devicePairSetupError: null,
-    devicePairSetup: null,
-    pendingCount: 0,
-  };
+  let presentationScopeKey = gatewayPresentationScope(gateway).key;
+  let connectedSource: NonNullable<typeof activeClient> | null = null;
+  let connectedEpoch = 0;
+  let operatorAccess = readGatewayOperatorAccess(gateway.snapshot);
+  const approvalNodeNames = new Map<string, string>();
+  const attemptedNodeIds = new Set<string>();
+  let nodeNameRequest: object | null = null;
+  const nodeAccessKey = (state: ApplicationGateway["snapshot"]) =>
+    JSON.stringify([
+      state.hello?.auth?.role,
+      state.hello?.auth?.scopes,
+      state.hello?.auth?.sessionCap,
+    ]);
+  let nodeNamesAccess = nodeAccessKey(gateway.snapshot);
+  let approvalAccessGeneration = 0;
+  let approvalGrantGeneration = 0;
+  let approvalDecision: {
+    client: NonNullable<typeof activeClient>;
+    epoch: number;
+    accessGeneration: number;
+    grantGeneration: number;
+    id: string;
+  } | null = null;
+  type PairingModule = typeof import("./overlays-pairing.ts");
+  let pairing: ReturnType<PairingModule["createOverlayPairing"]> | null = null;
   const promptState: ExecApprovalPromptState = {
     client: activeClient,
     execApprovalQueue: [],
     execApprovalBusy: false,
-    execApprovalError: null,
+    execApprovalErrors: new Map(),
     execApprovalExpiryTimers: new Map(),
   };
 
-  const publish = () => {
+  function publish() {
+    refreshApprovalNodeNames();
     snapshot = {
-      updateAvailable: snapshot.updateAvailable,
-      updateRunning: snapshot.updateRunning,
-      updateStatusBanner: snapshot.updateStatusBanner,
+      ...snapshot,
+      ...updates.snapshot,
       approvalQueue: promptState.execApprovalQueue,
       approvalBusy: promptState.execApprovalBusy,
-      approvalError: promptState.execApprovalError,
-      devicePairSetupOpen: devicePairSetupState.devicePairSetupOpen,
-      devicePairSetupLoading: devicePairSetupState.devicePairSetupLoading,
-      devicePairSetupError: devicePairSetupState.devicePairSetupError,
-      devicePairSetup: devicePairSetupState.devicePairSetup,
-      devicePairPendingCount: devicePairSetupState.pendingCount,
+      approvalCanGrant:
+        gateway.snapshot.phase === "connected" &&
+        readGatewayOperatorAccess(gateway.snapshot).canGrantApprovals,
+      approvalErrors: new Map(promptState.execApprovalErrors),
+      approvalNodeNames: new Map(approvalNodeNames),
+      ...(pairing ? pairing.runtime.readDevicePairSetupSnapshot(pairing.state) : {}),
     };
     for (const listener of listeners) {
       listener(snapshot);
     }
+  }
+  promptState.execApprovalChanged = publish;
+  const publishDevicePairSetupOperation = async (operation: Promise<void>) => {
+    publish();
+    await operation;
+    if (!disposed && pairing) {
+      pairing.runtime.syncDevicePairSetupCountdown(pairing.state, publish);
+      publish();
+    }
   };
-  promptState.execApprovalExpired = publish;
-
   const isCurrentClient = (client: NonNullable<typeof activeClient>) =>
     !disposed &&
     activeClient === client &&
     gateway.snapshot.client === client &&
-    gateway.snapshot.connected;
+    gateway.snapshot.phase === "connected";
 
-  const refreshDevicePairPendingCount = async () => {
-    const client = gateway.snapshot.client;
+  function refreshApprovalNodeNames() {
+    const nodeIds = new Set(
+      promptState.execApprovalQueue.flatMap(({ request }) =>
+        request.host === "node" && request.nodeId ? [request.nodeId] : [],
+      ),
+    );
+    for (const id of attemptedNodeIds) {
+      if (!nodeIds.has(id)) {
+        attemptedNodeIds.delete(id);
+      }
+    }
+    for (const id of approvalNodeNames.keys()) {
+      if (!nodeIds.has(id)) {
+        approvalNodeNames.delete(id);
+      }
+    }
+    const client = activeClient;
     if (
+      nodeNameRequest ||
       !client ||
-      !gateway.snapshot.connected ||
-      disposed ||
-      !devicePairSetupState.devicePairSetupOpen
+      !isCurrentClient(client) ||
+      !operatorAccess.canReviewApprovals ||
+      !hasOperatorReadAccess(gateway.snapshot.hello?.auth ?? null) ||
+      !Array.from(nodeIds).some((id) => !attemptedNodeIds.has(id))
     ) {
       return;
     }
-    const generation = ++devicePairPendingCountGeneration;
-    let result: { pending?: unknown };
-    try {
-      result = await client.request<{ pending?: unknown }>("device.pair.list", {});
-    } catch {
-      return;
+    for (const id of nodeIds) {
+      attemptedNodeIds.add(id);
     }
-    if (
-      disposed ||
-      generation !== devicePairPendingCountGeneration ||
-      gateway.snapshot.client !== client ||
-      !gateway.snapshot.connected ||
-      !devicePairSetupState.devicePairSetupOpen
-    ) {
-      return;
-    }
-    devicePairSetupState.pendingCount = Array.isArray(result.pending) ? result.pending.length : 0;
-    publish();
-  };
-
-  const refreshApprovals = async (client: NonNullable<typeof activeClient>) => {
-    const applied = await refreshPendingApprovalQueue(promptState, {
-      isCurrentClient: (requestClient) => requestClient === client && isCurrentClient(client),
-    });
-    if (applied && !disposed) {
-      publish();
-    }
-  };
-
-  const publishUpdateBanner = (updateStatusBanner: ApplicationStatusBanner | null) => {
-    snapshot = { ...snapshot, updateStatusBanner };
-    publish();
-  };
-
-  const cancelUpdateVerification = () => {
-    updateVerificationGeneration += 1;
-    if (updateVerificationTimer !== null) {
-      globalThis.clearTimeout(updateVerificationTimer);
-      updateVerificationTimer = null;
-    }
-  };
-
-  const waitForUpdateVerification = (delayMs: number, generation: number) =>
-    new Promise<boolean>((resolve) => {
-      const timer = globalThis.setTimeout(() => {
-        if (updateVerificationTimer === timer) {
-          updateVerificationTimer = null;
-        }
-        resolve(generation === updateVerificationGeneration && !disposed);
-      }, delayMs);
-      updateVerificationTimer = timer;
-    });
-
-  const verifyPendingUpdateVersion = async (client: NonNullable<typeof activeClient>) => {
-    const generation = updateVerificationGeneration;
-    const expectedVersion = pendingUpdateExpectedVersion?.trim() || null;
-    const pendingHandoff = pendingUpdateHandoff;
-    if (!expectedVersion && !pendingHandoff) {
-      return;
-    }
-    const isCurrentVerification = () =>
-      generation === updateVerificationGeneration &&
-      !disposed &&
-      activeClient === client &&
-      gateway.snapshot.client === client &&
-      gateway.snapshot.connected;
-    const deadline =
-      Date.now() +
-      (pendingHandoff ? UPDATE_HANDOFF_TIMEOUT_MS : UPDATE_RESTART_VERIFICATION_TIMEOUT_MS);
-    const pollMs = pendingHandoff ? UPDATE_HANDOFF_POLL_MS : UPDATE_RESTART_VERIFICATION_POLL_MS;
-    while (isCurrentVerification() && Date.now() < deadline) {
-      let response: UpdateRestartStatusResponse | null;
-      try {
-        response = await client.request<UpdateRestartStatusResponse>("update.status", {});
-      } catch {
-        response = null;
-      }
-      if (!isCurrentVerification()) {
-        return;
-      }
-      const sentinel = response?.sentinel;
-      if (isPendingUpdateHandoffSentinel(sentinel)) {
-        if (!(await waitForUpdateVerification(pollMs, generation))) {
+    const operation = {};
+    nodeNameRequest = operation;
+    void client
+      .request<{ nodes: NodeListNode[] }>("node.list", {})
+      .then((result) => {
+        if (nodeNameRequest !== operation || !isCurrentClient(client)) {
           return;
         }
-        continue;
-      }
-      if (sentinel?.kind === "update" && sentinel.status && sentinel.status !== "ok") {
-        pendingUpdateExpectedVersion = null;
-        pendingUpdateHandoff = false;
-        publishUpdateBanner(resolvePostRestartUpdateBanner(sentinel.stats?.reason));
-        return;
-      }
-      const actualVersion = sentinel?.stats?.after?.version?.trim() || null;
-      if (
-        sentinel?.kind === "update" &&
-        sentinel.status === "ok" &&
-        !actualVersion &&
-        !expectedVersion
-      ) {
-        pendingUpdateExpectedVersion = null;
-        pendingUpdateHandoff = false;
-        publish();
-        return;
-      }
-      if (sentinel?.kind === "update" && actualVersion) {
-        pendingUpdateExpectedVersion = null;
-        pendingUpdateHandoff = false;
-        publishUpdateBanner(
-          expectedVersion && actualVersion !== expectedVersion
-            ? resolveUpdateVerificationBanner({ expectedVersion, actualVersion })
-            : null,
-        );
-        return;
-      }
-      if (!(await waitForUpdateVerification(pollMs, generation))) {
-        return;
-      }
-    }
-    if (!isCurrentVerification()) {
-      return;
-    }
-    const currentVersion = gateway.snapshot.hello?.server?.version?.trim() || null;
-    pendingUpdateExpectedVersion = null;
-    pendingUpdateHandoff = false;
-    publishUpdateBanner(
-      expectedVersion && currentVersion !== expectedVersion
-        ? resolveUpdateVerificationBanner({ expectedVersion, actualVersion: currentVersion })
-        : pendingHandoff
-          ? resolvePendingUpdateHandoffTimeoutBanner()
-          : null,
-    );
-  };
+        for (const node of result.nodes) {
+          const name = node.displayName?.trim();
+          if (nodeIds.has(node.nodeId) && name) {
+            approvalNodeNames.set(node.nodeId, name);
+          }
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (nodeNameRequest === operation) {
+          nodeNameRequest = null;
+          publish();
+        }
+      });
+  }
 
-  const stopGateway = gateway.subscribe((next) => {
-    updateRunGeneration += 1;
-    cancelUpdateVerification();
-    const previousClient = activeClient;
-    activeClient = next.client;
-    promptState.client = next.client;
-    devicePairSetupState.client = next.client;
-    devicePairSetupState.connected = next.connected;
-    if (previousClient !== next.client || !next.connected) {
-      approvalDecision = null;
-      devicePairPendingCountGeneration += 1;
-      closeDevicePairSetupState(devicePairSetupState);
-      devicePairSetupState.pendingCount = 0;
-    }
-    if (!next.connected || !next.client) {
-      promptState.execApprovalQueue = [];
-      promptState.execApprovalBusy = false;
-      promptState.execApprovalError = null;
-      snapshot = { ...snapshot, updateAvailable: null, updateRunning: false };
-      for (const timer of promptState.execApprovalExpiryTimers?.values() ?? []) {
-        globalThis.clearTimeout(timer);
-      }
-      promptState.execApprovalExpiryTimers?.clear();
-      publish();
-      return;
-    }
-    snapshot = { ...snapshot, updateAvailable: readUpdateAvailable(next.hello) };
-    if (previousClient !== next.client) {
-      void refreshApprovals(next.client);
-      if (next.client) {
-        void verifyPendingUpdateVersion(next.client);
-      }
-    } else {
-      publish();
-    }
+  const refreshApprovals = createOverlayApprovalRefresher({
+    gateway,
+    state: promptState,
+    getConnectedEpoch: () => connectedEpoch,
+    getReviewGeneration: () => approvalAccessGeneration,
+    canReview: () => operatorAccess.canReviewApprovals,
+    isCurrentClient,
+    isDisposed: () => disposed,
+    publish,
   });
 
-  const stopEvents = gateway.subscribeEvents((event) => {
-    if (disposed || !isGatewayEvent(event)) {
+  const synchronizeGateway = (next: ApplicationGateway["snapshot"]) => {
+    const previousClient = activeClient;
+    const nextScopeKey = gatewayPresentationScope(gateway).key;
+    const identityChanged = previousClient !== next.client || presentationScopeKey !== nextScopeKey;
+    presentationScopeKey = nextScopeKey;
+    const connected = next.phase === "connected";
+    const nextConnectedSource = connected ? next.client : null;
+    const connectedSourceChanged = connectedSource !== nextConnectedSource || identityChanged;
+    const accessTransition = readOverlayOperatorAccessTransition(operatorAccess, next);
+    const nextNodeNamesAccess = nodeAccessKey(next);
+    const nodeAccessChanged = nodeNamesAccess !== nextNodeNamesAccess;
+    if (connectedSourceChanged || nodeAccessChanged) {
+      nodeNameRequest = null;
+      approvalNodeNames.clear();
+      attemptedNodeIds.clear();
+    }
+    nodeNamesAccess = nextNodeNamesAccess;
+    if (connectedSourceChanged || accessTransition.reviewChanged) {
+      refreshApprovals.cancel();
+    }
+    operatorAccess = accessTransition.access;
+    if (accessTransition.reviewChanged) {
+      approvalAccessGeneration += 1;
+    }
+    if (accessTransition.grantChanged) {
+      approvalGrantGeneration += 1;
+    }
+    if (accessTransition.grantRevoked) {
+      const revokedDecision = approvalDecision;
+      if (
+        revokedDecision &&
+        promptState.execApprovalQueue.some((entry) => entry.id === revokedDecision.id)
+      ) {
+        promptState.execApprovalErrors.set(revokedDecision.id, t("execApproval.reviewOnly"));
+      }
+      approvalDecision = null;
+      promptState.execApprovalBusy = false;
+    }
+    if (accessTransition.pairingChanged) {
+      pairing?.pendingCount.invalidate({
+        clear: !operatorAccess.canAdmin,
+      });
+    }
+    activeClient = next.client;
+    connectedSource = nextConnectedSource;
+    promptState.client = next.client;
+    if (pairing) {
+      pairing.state.client = next.client;
+      pairing.state.connected = connected;
+    }
+    const reconnectingDraft =
+      next.phase === "reconnecting" &&
+      pairing?.state.devicePairSetupLifecycle.phase === "selection";
+    if (accessTransition.adminRevoked || identityChanged || (!connected && !reconnectingDraft)) {
+      pairing?.close();
+    }
+    if (identityChanged || !next.client) {
+      promptState.execApprovalQueue = [];
+      promptState.execApprovalErrors.clear();
+      clearExecApprovalTimers(promptState);
+    } else if (!operatorAccess.canReviewApprovals) {
+      for (const approval of promptState.execApprovalQueue) {
+        if (approval.canDecide !== true) {
+          clearResolvedExecApprovalPrompt(promptState, approval.id);
+        }
+      }
+    }
+    if (!connected || identityChanged || accessTransition.reviewChanged) {
+      approvalDecision = null;
+      promptState.execApprovalBusy = false;
+    }
+    if (!connected || !next.client) {
+      if (next.phase !== "reload-required" && !next.client) {
+        connectedEpoch = 0;
+      }
+      updates.synchronizeGateway(next);
+      publish();
       return;
     }
-    if (event.event === "device.pair.requested" || event.event === "device.pair.resolved") {
-      void refreshDevicePairPendingCount();
+    const connectedClient = next.client;
+    updates.synchronizeGateway(next);
+    if (
+      accessTransition.pairingChanged &&
+      pairing?.state.devicePairSetupOpen &&
+      operatorAccess.canAdmin
+    ) {
+      void runConnectionBootstrap("pairing-pending-count", async () =>
+        pairing?.pendingCount.refresh(),
+      ).catch(() => undefined);
+    }
+    if (connectedSourceChanged) {
+      connectedEpoch += 1;
+    }
+    if (
+      (connectedSourceChanged || accessTransition.reviewChanged) &&
+      operatorAccess.canReviewApprovals
+    ) {
+      void runConnectionBootstrap("approvals", () =>
+        refreshApprovals.refresh(connectedClient, connectedEpoch, approvalAccessGeneration),
+      ).catch(() => undefined);
+    }
+    if (connectedSourceChanged || nodeAccessChanged) {
+      publish();
+    }
+  };
+  const stopGateway = gateway.subscribe(synchronizeGateway);
+
+  const stopEvents = gateway.subscribeEvents((event) => {
+    if (disposed) {
+      return;
+    }
+    if (pairing?.handleEvent(event)) {
       return;
     }
     if (event.event === GATEWAY_EVENT_UPDATE_AVAILABLE) {
-      const payload = event.payload as GatewayUpdateAvailableEventPayload | undefined;
-      snapshot = { ...snapshot, updateAvailable: payload?.updateAvailable ?? null };
+      updates.handleUpdateAvailable(
+        event.payload as GatewayUpdateAvailableEventPayload | undefined,
+      );
+      return;
+    }
+    if (event.event === GATEWAY_EVENT_UPDATE_RUN_CHANGED) {
+      updates.handleUpdateRunChanged(event.payload);
+      return;
+    }
+    const requestedApproval = parseApprovalRequestedEvent(event.event, event.payload);
+    const resolvedApproval = requestedApproval
+      ? null
+      : parseApprovalResolvedEvent(event.event, event.payload);
+    if (!requestedApproval && !resolvedApproval) {
+      return;
+    }
+    const canReview =
+      operatorAccess.canReviewApprovals &&
+      readGatewayOperatorAccess(gateway.snapshot).canReviewApprovals;
+    if (requestedApproval) {
+      if (!canReview && requestedApproval.canDecide !== true) {
+        return;
+      }
+      enqueueExecApprovalPrompt(promptState, requestedApproval);
       publish();
       return;
     }
-    if (event.event === "exec.approval.requested") {
-      const entry = parseExecApprovalRequested(event.payload);
-      if (entry) {
-        enqueueExecApprovalPrompt(promptState, entry);
-        publish();
+    if (resolvedApproval) {
+      if (
+        !canReview &&
+        !promptState.execApprovalQueue.some(
+          (entry) => entry.id === resolvedApproval.id && entry.canDecide === true,
+        )
+      ) {
+        return;
       }
-      return;
-    }
-    if (event.event === "plugin.approval.requested") {
-      const entry = parsePluginApprovalRequested(event.payload);
-      if (entry) {
-        enqueueExecApprovalPrompt(promptState, entry);
-        publish();
-      }
-      return;
-    }
-    if (event.event === "exec.approval.resolved" || event.event === "plugin.approval.resolved") {
-      const resolved = parseExecApprovalResolved(event.payload);
-      if (resolved) {
-        clearResolvedExecApprovalPrompt(promptState, resolved.id);
-        publish();
-      }
+      clearResolvedExecApprovalPrompt(promptState, resolvedApproval.id);
+      publish();
     }
   });
+  synchronizeGateway(gateway.snapshot);
 
   return {
     get snapshot() {
       return snapshot;
     },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    async runUpdate() {
-      const client = gateway.snapshot.client;
-      if (!client || !gateway.snapshot.connected || disposed || snapshot.updateRunning) {
+    subscribe: (listener) => registerListener(listeners, listener),
+    refreshUpdateStatus: updates.refreshUpdateStatus,
+    acknowledgeUpdateRun: updates.acknowledgeUpdateRun,
+    captureUpdateTarget: updates.captureUpdateTarget,
+    runUpdate: updates.runUpdate,
+    holdUpdate: updates.holdUpdate,
+    diagnoseUpdateFailure: updates.diagnoseUpdateFailure,
+    reportUpdateFailure: updates.reportUpdateFailure,
+    reconcileApprovalTerminals(client, events) {
+      if (!isCurrentClient(client)) {
         return;
       }
-      const generation = ++updateRunGeneration;
-      snapshot = { ...snapshot, updateRunning: true, updateStatusBanner: null };
-      publish();
-      try {
-        const response = await client.request<UpdateRunResponse>("update.run", {});
-        if (
-          disposed ||
-          generation !== updateRunGeneration ||
-          activeClient !== client ||
-          gateway.snapshot.client !== client
-        ) {
-          return;
-        }
-        const status = response.result?.status ?? (response.ok === true ? "ok" : "error");
-        const expectedVersion = response.result?.after?.version?.trim() || null;
-        if (
-          response.ok === true &&
-          status === "skipped" &&
-          response.result?.reason === UPDATE_HANDOFF_STARTED_REASON &&
-          response.handoff?.status === "started"
-        ) {
-          pendingUpdateExpectedVersion = expectedVersion;
-          pendingUpdateHandoff = true;
-          return;
-        }
-        if (response.ok === true && status === "ok") {
-          pendingUpdateExpectedVersion = expectedVersion;
-          pendingUpdateHandoff = false;
-          if (response.restart?.coalesced === true) {
-            snapshot = {
-              ...snapshot,
-              updateStatusBanner: {
-                tone: "info",
-                text: "Update installed. A gateway restart is already in progress; status will refresh after it reconnects.",
-              },
-            };
-          }
-          return;
-        }
-        pendingUpdateExpectedVersion = null;
-        pendingUpdateHandoff = false;
-        if (response.ok !== true || status !== "ok") {
-          snapshot = {
-            ...snapshot,
-            updateStatusBanner: resolveUpdateStatusBanner({
-              status,
-              reason: response.result?.reason,
-            }),
-          };
-        }
-      } catch (error) {
-        if (
-          disposed ||
-          generation !== updateRunGeneration ||
-          activeClient !== client ||
-          gateway.snapshot.client !== client
-        ) {
-          return;
-        }
-        snapshot = {
-          ...snapshot,
-          updateStatusBanner: {
-            tone: "danger",
-            text: `Update error: ${error instanceof Error ? error.message : String(error)}`,
-          },
-        };
-      } finally {
-        if (
-          !disposed &&
-          generation === updateRunGeneration &&
-          activeClient === client &&
-          gateway.snapshot.client === client
-        ) {
-          snapshot = { ...snapshot, updateRunning: false };
-          publish();
-        }
+      const previousCount = promptState.execApprovalQueue.length;
+      for (const event of events) {
+        clearResolvedExecApprovalPrompt(promptState, event.approval.id);
+      }
+      if (promptState.execApprovalQueue.length !== previousCount) {
+        publish();
       }
     },
-    dismissUpdate() {
-      snapshot = { ...snapshot, updateAvailable: null };
-      publish();
-    },
-    async decideApproval(decision) {
-      const active = promptState.execApprovalQueue[0];
+    async decideApproval(decision, approvalId, projectedApproval, note) {
+      const active = approvalId
+        ? (promptState.execApprovalQueue.find((entry) => entry.id === approvalId) ??
+          (projectedApproval?.id === approvalId ? projectedApproval : undefined))
+        : promptState.execApprovalQueue[0];
       const client = gateway.snapshot.client;
-      if (!active || !client || promptState.execApprovalBusy || disposed) {
+      if (!active || promptState.execApprovalBusy || disposed) {
+        return;
+      }
+      const isProjectedApproval = active === projectedApproval;
+      if (!client || gateway.snapshot.phase !== "connected") {
+        promptState.execApprovalErrors.set(active.id, t("sessionsView.actionRequiresConnection"));
+        publish();
+        return;
+      }
+      if (
+        !canDecideApproval(active, readGatewayOperatorAccess(gateway.snapshot).canGrantApprovals)
+      ) {
+        promptState.execApprovalErrors.set(active.id, t("execApproval.reviewOnly"));
+        publish();
         return;
       }
       promptState.execApprovalBusy = true;
-      promptState.execApprovalError = null;
-      const operation = { client, id: active.id };
+      promptState.execApprovalErrors.delete(active.id);
+      const operation = {
+        client,
+        epoch: connectedEpoch,
+        accessGeneration: approvalAccessGeneration,
+        grantGeneration: approvalGrantGeneration,
+        id: active.id,
+      };
       approvalDecision = operation;
+      const isCurrentOperation = () =>
+        approvalDecision === operation &&
+        operation.epoch === connectedEpoch &&
+        operation.accessGeneration === approvalAccessGeneration &&
+        operation.grantGeneration === approvalGrantGeneration &&
+        canDecideApproval(active, readGatewayOperatorAccess(gateway.snapshot).canGrantApprovals) &&
+        isCurrentClient(operation.client);
       publish();
       try {
-        const method =
-          active.kind === "plugin" ? "plugin.approval.resolve" : "exec.approval.resolve";
-        await client.request(method, { id: active.id, decision });
-        if (!isCurrentClient(client)) {
+        await resolveApprovalRequest(client, active, decision, note);
+        if (!isCurrentOperation()) {
           return;
         }
-        dismissExecApprovalPrompt(promptState, active.id);
+        clearResolvedExecApprovalPrompt(promptState, active.id);
       } catch (error) {
         if (isStaleApprovalResolutionError(error)) {
-          if (!isCurrentClient(client)) {
+          if (!isCurrentOperation()) {
             return;
           }
-          dismissExecApprovalPrompt(promptState, active.id);
+          clearResolvedExecApprovalPrompt(promptState, active.id);
           const currentClient = activeClient;
-          if (currentClient && isCurrentClient(currentClient)) {
-            await refreshApprovals(currentClient);
+          const epoch = connectedEpoch;
+          if (currentClient && isCurrentOperation()) {
+            await refreshApprovals.refresh(currentClient, epoch);
           }
           return;
         }
-        if (isCurrentClient(client) && promptState.execApprovalQueue[0]?.id === active.id) {
-          promptState.execApprovalError = `Approval failed: ${error instanceof Error ? error.message : String(error)}`;
+        if (
+          isCurrentOperation() &&
+          (isProjectedApproval ||
+            promptState.execApprovalQueue.some((entry) => entry.id === active.id))
+        ) {
+          promptState.execApprovalErrors.set(active.id, `Approval failed: ${formatUiError(error)}`);
         }
       } finally {
-        // Reconnect can admit a new decision while this request is still settling.
-        // Only the operation that owns the busy state may release it.
         if (approvalDecision === operation) {
           approvalDecision = null;
           promptState.execApprovalBusy = false;
@@ -621,48 +440,73 @@ export function createApplicationOverlays(gateway: ApplicationGateway): Applicat
       }
     },
     async openDevicePairSetup() {
-      if (disposed) {
-        return;
+      const client = gateway.snapshot.client;
+      const epoch = connectedEpoch;
+      const canOpen = () =>
+        !disposed &&
+        gateway.snapshot.phase === "connected" &&
+        gateway.snapshot.client === client &&
+        connectedEpoch === epoch &&
+        readGatewayOperatorAccess(gateway.snapshot).canAdmin;
+      if (!canOpen()) {
+        return false;
       }
-      devicePairSetupState.pendingCount = 0;
-      const setupOperation = openDevicePairSetupState(devicePairSetupState);
-      // Pairing-list latency must not keep a ready setup code behind the loading state.
-      void refreshDevicePairPendingCount();
-      publish();
-      await setupOperation;
-      if (!disposed) {
-        publish();
+      if (!pairing) {
+        let feature: PairingModule;
+        try {
+          feature = await retryControlUiImport(() => import("./overlays-pairing.ts"));
+        } catch (error) {
+          if (canOpen()) {
+            showToast({ severity: "error", message: formatUiError(error) });
+          }
+          return false;
+        }
+        if (!canOpen()) {
+          return false;
+        }
+        pairing ??= feature.createOverlayPairing({
+          gateway,
+          isDisposed: () => disposed,
+          publish,
+        });
       }
+      pairing.state.pendingCount = 0;
+      const setupOperation = pairing.runtime.openDevicePairSetup(pairing.state);
+      void pairing.pendingCount.refresh();
+      await publishDevicePairSetupOperation(setupOperation);
+      return pairing.state.devicePairSetupOpen;
     },
     async refreshDevicePairSetup() {
-      if (disposed) {
+      if (!pairing || disposed || !readGatewayOperatorAccess(gateway.snapshot).canAdmin) {
         return;
       }
-      const operation = refreshDevicePairSetupState(devicePairSetupState);
-      publish();
-      await operation;
-      if (!disposed) {
-        publish();
+      await publishDevicePairSetupOperation(pairing.runtime.refreshDevicePairSetup(pairing.state));
+    },
+    async setDevicePairSetupAccess(access) {
+      if (!pairing || disposed || !readGatewayOperatorAccess(gateway.snapshot).canAdmin) {
+        return;
       }
+      await publishDevicePairSetupOperation(
+        pairing.runtime.setDevicePairSetupAccess(pairing.state, access),
+      );
     },
     closeDevicePairSetup() {
-      devicePairPendingCountGeneration += 1;
-      closeDevicePairSetupState(devicePairSetupState);
-      devicePairSetupState.pendingCount = 0;
+      pairing?.close();
       publish();
     },
     dispose() {
       disposed = true;
-      updateRunGeneration += 1;
-      devicePairPendingCountGeneration += 1;
-      cancelUpdateVerification();
-      closeDevicePairSetupState(devicePairSetupState);
+      nodeNameRequest = null;
+      approvalNodeNames.clear();
+      attemptedNodeIds.clear();
+      approvalDecision = null;
+      refreshApprovals.cancel();
+      updates.dispose();
+      pairing?.close(false);
       stopGateway();
       stopEvents();
-      for (const timer of promptState.execApprovalExpiryTimers?.values() ?? []) {
-        globalThis.clearTimeout(timer);
-      }
-      promptState.execApprovalExpiryTimers?.clear();
+      clearExecApprovalTimers(promptState);
+      promptState.execApprovalErrors.clear();
       listeners.clear();
     },
   };

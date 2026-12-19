@@ -1,10 +1,18 @@
-// Session command test helpers create temporary homes, session stores, and runtime fixtures.
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { vi } from "vitest";
-import type { RuntimeEnv } from "../runtime.js";
+import { captureRuntimeConfigWithSource } from "../config/runtime-config-capture-state.js";
+import { drainSessionDiskBudgetWorkers } from "../config/sessions/disk-budget-runtime.js";
+import { replaceSessionEntry } from "../config/sessions/session-accessor.js";
+import { resolveSqliteTargetFromSessionStorePath } from "../config/sessions/session-sqlite-target.js";
+import type { SessionEntry } from "../config/sessions/types.js";
+import {
+  closeOpenClawAgentDatabaseByPathAsync,
+  openOpenClawAgentDatabase,
+} from "../state/openclaw-agent-db.js";
+import { resolveTestTempRoot } from "../test-utils/env.js";
+import type { sessionsCommand } from "./sessions.js";
+import { createCapturingTestRuntime } from "./test-runtime-config-helpers.js";
 
 const sessionsConfigState = vi.hoisted<{ loadConfig: () => Record<string, unknown> }>(() => ({
   loadConfig: () => ({
@@ -20,28 +28,17 @@ const sessionsConfigState = vi.hoisted<{ loadConfig: () => Record<string, unknow
 
 const defaultSessionsConfigLoader = sessionsConfigState.loadConfig;
 
+// mock-isolation: Session CLI fixtures select their own stores instead of the host session config.
 vi.mock("../config/config.js", () => ({
   getRuntimeConfig: () => sessionsConfigState.loadConfig(),
   loadConfig: () => sessionsConfigState.loadConfig(),
+  captureRuntimeConfigAsyncReader: (options?: { capture?: boolean }) => async () => {
+    const config = sessionsConfigState.loadConfig();
+    return options?.capture
+      ? { config: captureRuntimeConfigWithSource(config, config), env: {} }
+      : config;
+  },
 }));
-
-vi.mock("../infra/state-migrations.js", async () => ({
-  ...(await vi.importActual<typeof import("../infra/state-migrations.js")>(
-    "../infra/state-migrations.js",
-  )),
-  autoMigrateLegacyState: vi.fn(async () => ({
-    migrated: false,
-    skipped: true,
-    changes: [],
-    warnings: [],
-  })),
-}));
-
-export function mockSessionsConfig() {
-  // The shared config mock is hoisted above so tests can keep their
-  // existing setup call without paying `importActual` cost or nested-mock
-  // warnings before importing `sessions.ts`.
-}
 
 export function setMockSessionsConfig(loader: () => Record<string, unknown>) {
   sessionsConfigState.loadConfig = loader;
@@ -51,63 +48,49 @@ export function resetMockSessionsConfig() {
   sessionsConfigState.loadConfig = defaultSessionsConfigLoader;
 }
 
-export function makeRuntime(params?: { throwOnError?: boolean }): {
-  runtime: RuntimeEnv;
-  logs: string[];
-  errors: string[];
-} {
-  const logs: string[] = [];
-  const errors: string[] = [];
-  const throwOnError = params?.throwOnError ?? false;
-  return {
-    runtime: {
-      log: (msg: unknown) => logs.push(String(msg)),
-      error: (msg: unknown) => {
-        errors.push(String(msg));
-        if (throwOnError) {
-          throw new Error(String(msg));
-        }
-      },
-      exit: (code: number) => {
-        throw new Error(`exit ${code}`);
-      },
-    },
-    logs,
-    errors,
+export function makeRuntime() {
+  const captured = createCapturingTestRuntime();
+  captured.runtime.exit = (code) => {
+    throw new Error(`exit ${code}`);
   };
+  return captured;
 }
 
-export function writeStore(data: unknown, prefix = "sessions"): string {
-  const fileName = `${[prefix, Date.now(), randomUUID()].join("-")}.json`;
-  const file = path.join(os.tmpdir(), fileName);
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
-  return file;
+export async function writeStore(
+  data: Record<string, SessionEntry>,
+  prefix = "sessions",
+  options: { agentId?: string } = {},
+): Promise<string> {
+  const storeDir = fs.mkdtempSync(path.join(resolveTestTempRoot(), `${prefix}-`));
+  const storePath = path.join(storeDir, "sessions.json");
+  const agentId = options.agentId ?? "main";
+  const databasePath = resolveSqliteTargetFromSessionStorePath(storePath, { agentId }).path;
+  openOpenClawAgentDatabase({ agentId, path: databasePath });
+  for (const [sessionKey, entry] of Object.entries(data)) {
+    await replaceSessionEntry({ agentId, sessionKey, storePath }, entry);
+  }
+  await drainSessionDiskBudgetWorkers();
+  await closeOpenClawAgentDatabaseByPathAsync(databasePath);
+  return databasePath;
+}
+
+export function cleanupStore(store: string): void {
+  fs.rmSync(path.dirname(store), { recursive: true, force: true });
 }
 
 export async function runSessionsJson<T>(
-  run: (
-    opts: { json?: boolean; store?: string; active?: string; limit?: string | number },
-    runtime: RuntimeEnv,
-  ) => Promise<void>,
+  run: typeof sessionsCommand,
   store: string,
-  options?: {
-    active?: string;
-    limit?: string | number;
-  },
+  options?: Pick<Parameters<typeof sessionsCommand>[0], "active" | "limit">,
 ): Promise<T> {
   const { runtime, logs } = makeRuntime();
   try {
-    await run(
-      {
-        store,
-        json: true,
-        active: options?.active,
-        limit: options?.limit,
-      },
-      runtime,
-    );
+    await run({ store, json: true, active: options?.active, limit: options?.limit }, runtime);
   } finally {
-    fs.rmSync(store, { force: true });
+    await closeOpenClawAgentDatabaseByPathAsync(
+      resolveSqliteTargetFromSessionStorePath(store).path,
+    );
+    cleanupStore(store);
   }
   return JSON.parse(logs[0] ?? "{}") as T;
 }

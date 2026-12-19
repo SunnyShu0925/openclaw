@@ -1,292 +1,255 @@
-/**
- * Gateway post-attach startup task tests.
- */
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import "./server-worker-free.test-support.js";
+import "./server-startup-module-mocks.test-support.js";
+import { performance } from "node:perf_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { writeRestartSentinel } from "../infra/restart-sentinel.js";
-import type {
-  PluginHookGatewayContext,
-  PluginHookGatewayStartEvent,
-} from "../plugins/hook-types.js";
+import {
+  createInfoErrorLogger,
+  createInfoWarnErrorLogger,
+} from "../../test/helpers/mock-logger.js";
+import {
+  awaitGateBeforeSettlement,
+  createDeferred,
+  withinTest,
+  nextEventLoopTurn,
+} from "../../test/helpers/promise.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { PluginHookGatewayContext } from "../plugins/hook-gateway.types.js";
+import type { PluginHookHandlerMap } from "../plugins/hook-types.js";
+import { createMockPluginRegistry } from "../plugins/hooks.test-fixtures.js";
+import { registerPluginHttpRoute } from "../plugins/http-registry.js";
+import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
+import { setActivePluginRegistry } from "../plugins/runtime.js";
+import {
+  getGatewayContextLifetime,
+  getPluginRuntimeGatewayRequestScope,
+} from "../plugins/runtime/gateway-request-scope.js";
 import type { PluginServicesHandle } from "../plugins/services.js";
+import {
+  createServiceRegistration,
+  createServiceCronHost as createCronHost,
+} from "../plugins/services.test-support.js";
+import { createPluginRecord } from "../plugins/status.test-helpers.js";
+import {
+  getActiveGatewayRootWorkCount,
+  markGatewayRestartDraining,
+  resetGatewayWorkAdmission,
+  tryBeginGatewaySuspendAdmission,
+} from "../process/gateway-work-admission.js";
+import { AsyncWorkScope, getAsyncWorkSignal } from "../shared/async-work-scope.js";
+import { createDeferredWorkTracker } from "../shared/async-work-scope.test-support.js";
 import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
-import { withEnvAsync } from "../test-utils/env.js";
+import { createTestGatewayScheduler } from "../test-utils/gateway-scheduler-clock.js";
+import {
+  createOpenClawTestState,
+  type OpenClawTestState,
+} from "../test-utils/openclaw-test-state.js";
+import { GatewayConnectionWork } from "./server-connection-work.js";
+import { createGatewayPluginRuntimeGeneration } from "./server-plugin-runtime-generation.js";
+import { registerGatewayStartupAdmissionTests } from "./server-startup-admission.test-support.js";
+import { restartSentinelMocks } from "./server-startup-background.test-support.js";
+import type { GatewayStartupModuleMocks } from "./server-startup-module-mocks.test-support.js";
+import "./server-startup-outcomes.test-support.js";
+import {
+  createStartupMethodUnlocker,
+  registerGatewayStartupReadinessTests,
+} from "./server-startup-readiness.test-support.js";
+import { createStartupTraceRecorder } from "./server-startup-trace.test-support.js";
+import { transcriptSidecarMocks } from "./server-startup-transcripts.test-support.js";
+import { createPreparedReadinessFixture } from "./server/readiness.test-support.js";
 
-const hoisted = vi.hoisted(() => {
-  const startPluginServices = vi.fn<() => Promise<PluginServicesHandle | null>>(async () => null);
-  const startGmailWatcherWithLogs = vi.fn(async () => {});
-  const loadInternalHooks = vi.fn(async () => 0);
-  const setInternalHooksEnabled = vi.fn();
-  const hasInternalHookListeners = vi.fn(() => false);
-  const startupHookEvent = { type: "gateway", action: "startup", sessionKey: "gateway:startup" };
-  const createInternalHookEvent = vi.fn(() => startupHookEvent);
-  const triggerInternalHook = vi.fn(async () => {});
-  const startGatewayMemoryBackend = vi.fn(async () => {});
-  const scheduleGatewayUpdateCheck = vi.fn(() => () => {});
-  const startGatewayTailscaleExposure = vi.fn(async () => null);
-  const logGatewayStartup = vi.fn();
-  const scheduleSubagentOrphanRecovery = vi.fn();
-  const markRestartAbortedMainSessionsFromLocks = vi.fn(async () => {});
-  const markStartupOrphanedMainSessionsForRecovery = vi.fn(async () => ({
-    marked: 0,
-    skipped: 0,
-  }));
-  const recoverStartupOrphanedMainSessions = vi.fn(async () => ({
-    marked: 0,
-    recovered: 0,
-    failed: 0,
-    skipped: 0,
-  }));
-  const scheduleRestartAbortedMainSessionRecovery = vi.fn();
-  const scheduleRestartSentinelWake = vi.fn();
-  const refreshLatestUpdateRestartSentinel = vi.fn<
-    typeof import("./server-restart-sentinel.js").refreshLatestUpdateRestartSentinel
-  >(async () => null);
-  const getAcpRuntimeBackend = vi.fn<(id?: string) => unknown>(() => null);
-  const reconcilePendingSessionIdentities = vi.fn(async () => ({
-    checked: 0,
-    resolved: 0,
-    failed: 0,
-  }));
-  const isCliProvider = vi.fn(() => false);
-  const resolveConfiguredModelRef = vi.fn(() => ({
-    provider: "openai",
-    model: "gpt-5.4",
-  }));
-  const resolveHooksGmailModel = vi.fn<() => string | null>(() => null);
-  const loadModelCatalog = vi.fn(async () => ({}));
-  const getModelRefStatus = vi.fn(() => ({
-    key: "openai/gpt-5.4",
-    allowed: true,
-    inCatalog: true,
-  }));
-  const ensureOpenClawModelsJson = vi.fn(async () => {});
-  const ensureRuntimePluginsLoaded = vi.fn();
-  const clearCurrentProviderAuthState = vi.fn();
-  const warmCurrentProviderAuthStateOffMainThread = vi.fn(
-    async (_cfg?: unknown, _options?: unknown) => {},
-  );
-  const setAuthProfileFailureHook = vi.fn();
-  const transcriptsAutoStartService = {
-    start: vi.fn(),
-    stop: vi.fn(async () => {}),
+const { postAttachMocks: hoisted } = await vi.hoisted(
+  () => import("./server-startup-post-attach.mocks.test-support.js"),
+);
+
+const { installGatewayStartupModuleMocks, installGatewayHookModuleLoad } =
+  await import("./server-startup-module-mocks.test-support.js");
+
+type PluginHookGatewayStartEvent = Parameters<PluginHookHandlerMap["gateway_start"]>[0];
+
+const { startGatewayPostAttachRuntime: startGatewayPostAttachRuntimeImpl } =
+  await import("./server-startup-post-attach.js");
+const { startGatewaySidecars: startGatewaySidecarsImpl } =
+  await import("./server-startup-sidecars.js");
+const { STARTUP_UNAVAILABLE_GATEWAY_METHODS } = await import("./methods/core-method-policy.js");
+
+type PostAttachParams = Parameters<typeof startGatewayPostAttachRuntimeImpl>[0];
+type SidecarPublisher = NonNullable<PostAttachParams["onGatewayLifetimeSidecars"]>;
+type SidecarHandle = Parameters<SidecarPublisher>[number];
+type GatewaySidecarsParams = Parameters<typeof startGatewaySidecarsImpl>[0];
+
+const publishedConnectionDependentSidecars = new Set<SidecarHandle>();
+const publishedGatewayLifetimeSidecars = new Set<SidecarHandle>();
+const publishedPostReadySidecars = new Set<SidecarHandle>();
+const transferredSidecars = new Set<SidecarHandle>();
+const startupModuleRestorers: Array<() => void> = [];
+let testState: OpenClawTestState;
+let fixtureStartupWork: AsyncWorkScope;
+
+function adoptSidecars(target: Set<SidecarHandle>, sidecars: ReadonlyArray<SidecarHandle>): void {
+  for (const sidecar of sidecars) {
+    if (!transferredSidecars.has(sidecar)) {
+      target.add(sidecar);
+    }
+  }
+}
+
+function composeTrackedPublisher(
+  publishedSidecars: Set<SidecarHandle>,
+  publisher: SidecarPublisher | undefined,
+): SidecarPublisher {
+  return (...sidecars) => {
+    adoptSidecars(publishedSidecars, sidecars);
+    return publisher?.(...sidecars);
   };
-  const createTranscriptsAutoStartService = vi.fn(() => transcriptsAutoStartService);
+}
+
+function sidecarInputs(params: PostAttachParams) {
   return {
-    startPluginServices,
-    startGmailWatcherWithLogs,
-    loadInternalHooks,
-    setInternalHooksEnabled,
-    hasInternalHookListeners,
-    startupHookEvent,
-    createInternalHookEvent,
-    triggerInternalHook,
-    startGatewayMemoryBackend,
-    scheduleGatewayUpdateCheck,
-    startGatewayTailscaleExposure,
-    logGatewayStartup,
-    scheduleSubagentOrphanRecovery,
-    markRestartAbortedMainSessionsFromLocks,
-    markStartupOrphanedMainSessionsForRecovery,
-    recoverStartupOrphanedMainSessions,
-    scheduleRestartAbortedMainSessionRecovery,
-    scheduleRestartSentinelWake,
-    refreshLatestUpdateRestartSentinel,
-    getAcpRuntimeBackend,
-    reconcilePendingSessionIdentities,
-    isCliProvider,
-    resolveConfiguredModelRef,
-    resolveHooksGmailModel,
-    loadModelCatalog,
-    getModelRefStatus,
-    ensureOpenClawModelsJson,
-    ensureRuntimePluginsLoaded,
-    clearCurrentProviderAuthState,
-    warmCurrentProviderAuthStateOffMainThread,
-    setAuthProfileFailureHook,
-    transcriptsAutoStartService,
-    createTranscriptsAutoStartService,
+    pluginRegistry: params.pluginRegistry,
+    defaultWorkspaceDir: params.defaultWorkspaceDir,
+    deps: params.deps,
+    log: params.log,
+    logHooks: params.logHooks,
+    logChannels: params.logChannels,
   };
-});
+}
 
-vi.mock("../agents/session-dirs.js", () => ({
-  resolveAgentSessionDirs: vi.fn(async () => []),
-}));
-
-vi.mock("../agents/session-write-lock.js", () => ({
-  cleanStaleLockFiles: vi.fn(async () => {}),
-}));
-
-vi.mock("../agents/subagent-registry.js", () => ({
-  scheduleSubagentOrphanRecovery: hoisted.scheduleSubagentOrphanRecovery,
-}));
-
-vi.mock("../agents/main-session-restart-recovery.js", () => ({
-  markRestartAbortedMainSessionsFromLocks: hoisted.markRestartAbortedMainSessionsFromLocks,
-  markStartupOrphanedMainSessionsForRecovery: hoisted.markStartupOrphanedMainSessionsForRecovery,
-  recoverStartupOrphanedMainSessions: hoisted.recoverStartupOrphanedMainSessions,
-  scheduleRestartAbortedMainSessionRecovery: hoisted.scheduleRestartAbortedMainSessionRecovery,
-}));
-
-vi.mock("../config/paths.js", async () => {
-  const actual = await vi.importActual<typeof import("../config/paths.js")>("../config/paths.js");
+function createSidecarParams(
+  overrides: Partial<GatewaySidecarsParams> = {},
+): GatewaySidecarsParams {
+  const params = createPostAttachParams();
   return {
-    ...actual,
-    STATE_DIR: "/tmp/openclaw-state",
-    resolveConfigPath: vi.fn(() => "/tmp/openclaw-state/openclaw.json"),
-    resolveGatewayPort: vi.fn(() => 18789),
-    resolveStateDir: vi.fn((env: NodeJS.ProcessEnv = process.env) =>
-      env.OPENCLAW_STATE_DIR?.trim() ? actual.resolveStateDir(env) : "/tmp/openclaw-state",
+    ...sidecarInputs(params),
+    scheduler: params.scheduler,
+    cfg: params.gatewayPluginConfigAtStart,
+    startChannels: params.startChannels,
+    trackStartupWork: params.trackStartupWork,
+    ...overrides,
+    onPostReadySidecars: composeTrackedPublisher(
+      publishedPostReadySidecars,
+      overrides.onPostReadySidecars,
     ),
   };
-});
+}
 
-vi.mock("../hooks/gmail-watcher-lifecycle.js", () => ({
-  startGmailWatcherWithLogs: hoisted.startGmailWatcherWithLogs,
-}));
+function startGatewaySidecars(overrides: Partial<GatewaySidecarsParams> = {}) {
+  return startGatewaySidecarsImpl(createSidecarParams(overrides));
+}
 
-vi.mock("../hooks/internal-hooks.js", () => ({
-  createInternalHookEvent: hoisted.createInternalHookEvent,
-  hasInternalHookListeners: hoisted.hasInternalHookListeners,
-  setInternalHooksEnabled: hoisted.setInternalHooksEnabled,
-  triggerInternalHook: hoisted.triggerInternalHook,
-}));
+function transferBeforeStop(sidecar: SidecarHandle): void {
+  publishedConnectionDependentSidecars.delete(sidecar);
+  publishedGatewayLifetimeSidecars.delete(sidecar);
+  publishedPostReadySidecars.delete(sidecar);
+  transferredSidecars.add(sidecar);
+}
 
-vi.mock("../hooks/loader.js", () => ({
-  loadInternalHooks: hoisted.loadInternalHooks,
-}));
+async function stopTrackedSidecar(sidecar: SidecarHandle): Promise<void> {
+  transferBeforeStop(sidecar);
+  await sidecar.stop();
+}
 
-vi.mock("../plugins/hook-runner-global.js", () => ({
-  getGlobalHookRunner: vi.fn(() => null),
-}));
-
-vi.mock("../plugins/services.js", () => ({
-  startPluginServices: hoisted.startPluginServices,
-}));
-
-vi.mock("../acp/control-plane/manager.js", () => ({
-  getAcpSessionManager: vi.fn(() => ({
-    reconcilePendingSessionIdentities: hoisted.reconcilePendingSessionIdentities,
-  })),
-}));
-
-vi.mock("../acp/runtime/registry.js", () => ({
-  getAcpRuntimeBackend: hoisted.getAcpRuntimeBackend,
-}));
-
-vi.mock("./server-restart-sentinel.js", () => ({
-  refreshLatestUpdateRestartSentinel: hoisted.refreshLatestUpdateRestartSentinel,
-  scheduleRestartSentinelWake: hoisted.scheduleRestartSentinelWake,
-}));
-
-vi.mock("./server-startup-memory.js", () => ({
-  startGatewayMemoryBackend: hoisted.startGatewayMemoryBackend,
-}));
-
-vi.mock("./server-startup-log.js", () => ({
-  logGatewayStartup: hoisted.logGatewayStartup,
-}));
-
-vi.mock("../infra/update-startup.js", () => ({
-  scheduleGatewayUpdateCheck: hoisted.scheduleGatewayUpdateCheck,
-}));
-
-vi.mock("../agents/model-catalog.js", () => ({
-  loadModelCatalog: hoisted.loadModelCatalog,
-}));
-
-vi.mock("../agents/model-selection.js", () => ({
-  getModelRefStatus: hoisted.getModelRefStatus,
-  isCliProvider: hoisted.isCliProvider,
-  resolveConfiguredModelRef: hoisted.resolveConfiguredModelRef,
-  resolveHooksGmailModel: hoisted.resolveHooksGmailModel,
-}));
-
-vi.mock("../agents/models-config.js", () => ({
-  ensureOpenClawModelsJson: hoisted.ensureOpenClawModelsJson,
-}));
-
-vi.mock("../agents/runtime-plugins.js", () => ({
-  ensureRuntimePluginsLoaded: hoisted.ensureRuntimePluginsLoaded,
-}));
-
-vi.mock("../agents/model-provider-auth.js", () => ({
-  warmCurrentProviderAuthStateOffMainThread: hoisted.warmCurrentProviderAuthStateOffMainThread,
-}));
-
-vi.mock("../agents/model-provider-auth-state.js", () => ({
-  clearCurrentProviderAuthState: hoisted.clearCurrentProviderAuthState,
-}));
-
-vi.mock("../agents/auth-profiles/failure-hook.js", () => ({
-  setAuthProfileFailureHook: hoisted.setAuthProfileFailureHook,
-}));
-
-vi.mock("../agents/auth-profiles.js", async () => {
-  const actual = await vi.importActual<typeof import("../agents/auth-profiles.js")>(
-    "../agents/auth-profiles.js",
+async function stopTrackedSidecars(sidecars: Set<SidecarHandle>): Promise<void> {
+  const stopping = [...sidecars];
+  const results = await Promise.allSettled(stopping.map(async (sidecar) => await sidecar.stop()));
+  results.forEach((result, index) => {
+    const sidecar = stopping[index];
+    if (sidecar && result.status === "fulfilled") {
+      transferBeforeStop(sidecar);
+    }
+  });
+  const failure = results.find(
+    (result): result is PromiseRejectedResult => result.status === "rejected",
   );
-  return {
-    ...actual,
-    setAuthProfileFailureHook: hoisted.setAuthProfileFailureHook,
-  };
-});
-
-vi.mock("../agents/tools/transcripts-tool.js", () => ({
-  createTranscriptsAutoStartService: hoisted.createTranscriptsAutoStartService,
-}));
-
-vi.mock("./server-tailscale.js", () => ({
-  startGatewayTailscaleExposure: hoisted.startGatewayTailscaleExposure,
-}));
-
-const { startGatewayPostAttachRuntime, startGatewaySidecars, testing } =
-  await import("./server-startup-post-attach.js");
-const { STARTUP_UNAVAILABLE_GATEWAY_METHODS } = await import("./methods/core-descriptors.js");
-const { createGatewayCloseHandler } = await import("./server-close.js");
-const { createChatRunState } = await import("./server-chat-state.js");
-
-type PostAttachParams = Parameters<typeof startGatewayPostAttachRuntime>[0];
-type PostAttachRuntimeDeps = NonNullable<Parameters<typeof startGatewayPostAttachRuntime>[1]>;
-
-function mockCallArg(mock: { mock: { calls: unknown[][] } }, index = 0, argIndex = 0): unknown {
-  const call = mock.mock.calls.at(index);
-  if (!call) {
-    throw new Error(`expected mock call ${index}`);
+  if (failure) {
+    throw failure.reason;
   }
-  return call[argIndex];
 }
 
-function firstStartupLog(): { loadedPluginIds?: string[] } {
-  return mockCallArg(hoisted.logGatewayStartup) as { loadedPluginIds?: string[] };
-}
-
-function createStartupTraceRecorder() {
-  const details: Array<{
-    name: string;
-    metrics: ReadonlyArray<readonly [string, number | string]>;
-  }> = [];
-  const marks: string[] = [];
-  const measures: string[] = [];
-  return {
-    details,
-    marks,
-    measures,
-    startupTrace: {
-      detail: (name: string, metrics: ReadonlyArray<readonly [string, number | string]>) => {
-        details.push({ name, metrics });
-      },
-      mark: (name: string) => {
-        marks.push(name);
-      },
-      measure: async <T>(name: string, run: () => T | Promise<T>) => {
-        measures.push(name);
-        return await run();
-      },
-    },
+async function cleanupGatewayTestState(): Promise<void> {
+  fixtureStartupWork?.beginClose();
+  let firstError: Error | undefined;
+  const cleanup = async (run: () => void | Promise<void>) => {
+    try {
+      await run();
+    } catch (error) {
+      firstError ??= error instanceof Error ? error : new Error(String(error));
+    }
   };
+
+  const sidecars = new Set([
+    ...publishedConnectionDependentSidecars,
+    ...publishedGatewayLifetimeSidecars,
+    ...publishedPostReadySidecars,
+  ]);
+  for (const sidecar of sidecars) {
+    transferBeforeStop(sidecar);
+    await cleanup(() => sidecar.stop());
+  }
+
+  publishedConnectionDependentSidecars.clear();
+  publishedGatewayLifetimeSidecars.clear();
+  publishedPostReadySidecars.clear();
+  transferredSidecars.clear();
+  await cleanup(() => fixtureStartupWork?.drain());
+  await cleanup(() => resetGatewayWorkAdmission());
+  await cleanup(() => closeOpenClawStateDatabaseForTest());
+  await cleanup(() => {
+    vi.useRealTimers();
+  });
+  await cleanup(() => {
+    vi.unstubAllEnvs();
+  });
+  await cleanup(() => testState?.cleanup());
+
+  if (firstError !== undefined) {
+    throw firstError;
+  }
+}
+
+function startGatewayPostAttachRuntime(
+  params: PostAttachParams,
+  runtimeDeps?: GatewayStartupModuleMocks,
+) {
+  if (runtimeDeps) {
+    const refresh = runtimeDeps.refreshLatestUpdateRestartSentinel;
+    if (refresh !== restartSentinelMocks.prepareLatestUpdateRestartSentinel) {
+      restartSentinelMocks.prepareLatestUpdateRestartSentinel.mockImplementation(refresh);
+    }
+    installGatewayStartupModuleMocks(runtimeDeps, startupModuleRestorers);
+  }
+  const startupWork = fixtureStartupWork;
+  return startGatewayPostAttachRuntimeImpl({
+    ...params,
+    trackStartupWork: (run) =>
+      startupWork.track(() =>
+        params.trackStartupWork((signal) => run(AbortSignal.any([signal, startupWork.signal]))),
+      ),
+    onGatewayLifetimeSidecars: composeTrackedPublisher(
+      publishedGatewayLifetimeSidecars,
+      params.onGatewayLifetimeSidecars,
+    ),
+    onPostReadySidecars: composeTrackedPublisher(
+      publishedPostReadySidecars,
+      params.onPostReadySidecars,
+    ),
+  });
+}
+
+function startWithMockedRuntime(
+  overrides: Partial<PostAttachParams>,
+  deps: Partial<GatewayStartupModuleMocks> = {},
+) {
+  return startGatewayPostAttachRuntime(
+    createPostAttachParams(overrides),
+    createPostAttachRuntimeDeps(deps),
+  );
+}
+
+async function waitForGatewayTestState<T>(
+  assertion: () => T | Promise<T>,
+  options: { timeout?: number; interval?: number } = {},
+): Promise<T> {
+  return await vi.waitFor(assertion, { ...options, interval: 1 });
 }
 
 function firstGatewayStartCall(
@@ -300,40 +263,29 @@ function firstGatewayStartCall(
 }
 
 describe("startGatewayPostAttachRuntime", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    resetGatewayWorkAdmission();
+    fixtureStartupWork = new AsyncWorkScope();
     closeOpenClawStateDatabaseForTest();
+    testState = await createOpenClawTestState({ label: "gateway-post-attach" });
     vi.stubEnv("OPENCLAW_SKIP_CHANNELS", "0");
     vi.stubEnv("OPENCLAW_SKIP_PROVIDERS", "0");
-    hoisted.startPluginServices.mockClear();
+    hoisted.startPluginServices.mockReset();
     hoisted.startGmailWatcherWithLogs.mockClear();
-    hoisted.loadInternalHooks.mockClear();
-    hoisted.setInternalHooksEnabled.mockClear();
+    hoisted.prepareInternalHooks.mockClear();
+    hoisted.commitInternalHooks.mockClear();
     hoisted.hasInternalHookListeners.mockReset();
     hoisted.hasInternalHookListeners.mockReturnValue(false);
     hoisted.createInternalHookEvent.mockClear();
     hoisted.triggerInternalHook.mockClear();
-    hoisted.startGatewayMemoryBackend.mockClear();
-    hoisted.scheduleGatewayUpdateCheck.mockClear();
-    hoisted.startGatewayTailscaleExposure.mockClear();
+    hoisted.createGatewayUpdateCheck.mockClear();
+    hoisted.updateCheck.initialize.mockClear();
+    hoisted.updateCheck.start.mockClear();
+    hoisted.updateCheck.stop.mockClear();
     hoisted.logGatewayStartup.mockClear();
-    hoisted.scheduleSubagentOrphanRecovery.mockClear();
-    hoisted.markRestartAbortedMainSessionsFromLocks.mockClear();
-    hoisted.markStartupOrphanedMainSessionsForRecovery.mockReset();
-    hoisted.markStartupOrphanedMainSessionsForRecovery.mockResolvedValue({
-      marked: 0,
-      skipped: 0,
-    });
-    hoisted.recoverStartupOrphanedMainSessions.mockReset();
-    hoisted.recoverStartupOrphanedMainSessions.mockResolvedValue({
-      marked: 0,
-      recovered: 0,
-      failed: 0,
-      skipped: 0,
-    });
-    hoisted.scheduleRestartAbortedMainSessionRecovery.mockClear();
-    hoisted.scheduleRestartSentinelWake.mockClear();
-    hoisted.refreshLatestUpdateRestartSentinel.mockReset();
-    hoisted.refreshLatestUpdateRestartSentinel.mockResolvedValue(null);
+    hoisted.activateSubagentRegistry.mockReset().mockResolvedValue(undefined);
+    hoisted.resetResume();
     hoisted.getAcpRuntimeBackend.mockReset();
     hoisted.getAcpRuntimeBackend.mockReturnValue(null);
     hoisted.reconcilePendingSessionIdentities.mockClear();
@@ -342,850 +294,478 @@ describe("startGatewayPostAttachRuntime", () => {
     hoisted.resolveConfiguredModelRef.mockClear();
     hoisted.resolveHooksGmailModel.mockReset();
     hoisted.resolveHooksGmailModel.mockReturnValue(null);
-    hoisted.loadModelCatalog.mockReset();
-    hoisted.loadModelCatalog.mockResolvedValue({});
-    hoisted.getModelRefStatus.mockReset();
-    hoisted.getModelRefStatus.mockReturnValue({
+    hoisted.loadFullModelCatalog.mockClear();
+    hoisted.loadModelCatalog.mockReset().mockResolvedValue({});
+    hoisted.getModelRefStatus.mockReset().mockReturnValue({
       key: "openai/gpt-5.4",
       allowed: true,
       inCatalog: true,
     });
-    hoisted.ensureOpenClawModelsJson.mockReset();
-    hoisted.ensureOpenClawModelsJson.mockResolvedValue(undefined);
-    hoisted.ensureRuntimePluginsLoaded.mockReset();
-    hoisted.clearCurrentProviderAuthState.mockClear();
-    hoisted.warmCurrentProviderAuthStateOffMainThread.mockReset();
-    hoisted.warmCurrentProviderAuthStateOffMainThread.mockResolvedValue(undefined);
-    hoisted.setAuthProfileFailureHook.mockClear();
-    hoisted.transcriptsAutoStartService.start.mockClear();
-    hoisted.transcriptsAutoStartService.stop.mockClear();
-    hoisted.transcriptsAutoStartService.stop.mockResolvedValue(undefined);
-    hoisted.createTranscriptsAutoStartService.mockClear();
+    hoisted.prepareModelRuntimeSnapshot.mockReset().mockResolvedValue({});
+    hoisted.refreshPreparedModelRuntimeSnapshots.mockReset().mockResolvedValue(undefined);
+    hoisted.loadEmbeddedAgentRuntime.mockReset().mockResolvedValue(undefined);
+    hoisted.loadSessionUpdatesRuntime.mockReset().mockResolvedValue(undefined);
+    hoisted.scheduleGatewayHandlerPrewarm.mockClear();
   });
 
-  afterEach(() => {
-    closeOpenClawStateDatabaseForTest();
-    vi.useRealTimers();
-    vi.unstubAllEnvs();
+  afterEach(async () => {
+    try {
+      await cleanupGatewayTestState();
+    } finally {
+      for (const restore of startupModuleRestorers.splice(0).toReversed()) {
+        restore();
+      }
+    }
   });
 
-  it("re-enables startup-gated methods after post-attach sidecars start", async () => {
-    const unavailableGatewayMethods = new Set<string>(["chat.history", "models.list"]);
-    const onSidecarsReady = vi.fn();
-    const log = { info: vi.fn(), warn: vi.fn() };
+  registerGatewayStartupReadinessTests({
+    startSidecars: startGatewaySidecars,
+    waitForState: waitForGatewayTestState,
+    acpMocks: hoisted,
+    start: startGatewayPostAttachRuntime,
+    createParams: createPostAttachParams,
+    createRuntimeDeps: createPostAttachRuntimeDeps,
+    path: (...parts) => testState.path(...parts),
+    expectAutonomousSidecarsNotStarted: () => {
+      expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+      expect(hoisted.refreshPreparedModelRuntimeSnapshots).not.toHaveBeenCalled();
+    },
+  });
+
+  it("reports internal hook load failures without copying the error into the summary", async () => {
+    const log = { info: vi.fn<(message: string) => void>(), warn: vi.fn() };
+    const logHooks = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    hoisted.prepareInternalHooks.mockRejectedValueOnce(new Error("private hook path"));
 
     await startGatewayPostAttachRuntime({
       ...createPostAttachParams(),
       log,
-      unavailableGatewayMethods,
-      onSidecarsReady,
+      logHooks,
+      gatewayPluginConfigAtStart: { hooks: { internal: { enabled: true } } } as never,
     });
 
-    await vi.waitFor(() => {
-      expect(onSidecarsReady).toHaveBeenCalledTimes(1);
+    expect(logHooks.error).toHaveBeenCalledWith("failed to load hooks: Error: private hook path");
+    const outcomeMessage = log.info.mock.calls
+      .map(([message]) => message)
+      .find((message) => message.startsWith("gateway startup outcomes:"));
+    expect(outcomeMessage).toContain("internal-hooks=failed (see earlier log)");
+    expect(outcomeMessage).not.toContain("private hook path");
+  });
+
+  it("prepares requests alongside hooks and refuses hook publication after close", async ({
+    signal,
+  }) => {
+    const loading = createDeferred<{
+      loadedCount: number;
+      commit: typeof hoisted.commitInternalHooks;
+    }>();
+    let closing = false;
+    const hooksStarted = createDeferred();
+    const requestsPrepared = createDeferred();
+    hoisted.refreshPreparedModelRuntimeSnapshots.mockImplementationOnce(async () => {
+      requestsPrepared.resolve();
     });
-    expect([...unavailableGatewayMethods]).toStrictEqual([]);
-    expect(hoisted.startPluginServices).toHaveBeenCalledTimes(1);
-    expect(hoisted.loadInternalHooks).not.toHaveBeenCalled();
-    expect(hoisted.setInternalHooksEnabled).not.toHaveBeenCalled();
-    expect(hoisted.logGatewayStartup).toHaveBeenCalledTimes(1);
-    expect(firstStartupLog().loadedPluginIds).toEqual(["beta", "alpha"]);
-    expect(hoisted.logGatewayStartup).toHaveBeenCalledWith(
-      expect.objectContaining({
-        activationSourceConfig: { hooks: { internal: { enabled: false } } },
-      }),
-    );
-    expect(log.info).toHaveBeenCalledWith("gateway ready");
-    expect(hoisted.scheduleRestartAbortedMainSessionRecovery).toHaveBeenCalledWith({
-      cfg: { hooks: { internal: { enabled: false } } },
+    hoisted.prepareInternalHooks.mockImplementationOnce(() => {
+      hooksStarted.resolve();
+      return loading.promise;
     });
-    expect(hoisted.startGatewayMemoryBackend).not.toHaveBeenCalled();
+    const params = createPostAttachParams();
+    const starting = startGatewaySidecars({
+      ...sidecarInputs(params),
+      cfg: { hooks: { internal: { enabled: true } } },
+      startChannels: params.startChannels,
+      shouldStartChannels: () => !closing,
+      shouldCreatePostReadySidecars: () => !closing,
+      shouldStartPluginServices: () => !closing,
+    });
+    try {
+      await withinTest(
+        awaitGateBeforeSettlement(
+          Promise.all([hooksStarted.promise, requestsPrepared.promise]),
+          starting,
+          "independent preparation did not start",
+        ),
+        signal,
+      );
+    } finally {
+      closing = true;
+      loading.resolve({ loadedCount: 1, commit: hoisted.commitInternalHooks });
+      await starting;
+    }
+    expect(hoisted.commitInternalHooks).not.toHaveBeenCalled();
+    expect(params.startChannels).not.toHaveBeenCalled();
   });
 
   it("refreshes the restart sentinel after sidecars without blocking post-attach", async () => {
     const events: string[] = [];
+    const refreshStarted = createDeferred();
     const refreshLatestUpdateRestartSentinel = vi.fn(async () => {
       events.push("sentinel");
+      refreshStarted.resolve();
       return null;
     });
-    const startGatewaySidecarsInner = vi.fn(async () => {
+    const refreshChatMetadata = vi.fn(async () => {
       events.push("sidecars");
-      return { pluginServices: null, postReadySidecars: [] };
+      vi.stubEnv("OPENCLAW_STATE_DIR", `${testState.stateDir}-moved`);
     });
 
-    await startGatewayPostAttachRuntime(
-      createPostAttachParams(),
-      createPostAttachRuntimeDeps({
-        refreshLatestUpdateRestartSentinel,
-        startGatewaySidecars: startGatewaySidecarsInner,
-      }),
-    );
+    await startWithMockedRuntime({ refreshChatMetadata }, { refreshLatestUpdateRestartSentinel });
 
     events.push("returned");
     expect(refreshLatestUpdateRestartSentinel).not.toHaveBeenCalled();
 
-    await vi.waitFor(() => {
-      expect(refreshLatestUpdateRestartSentinel).toHaveBeenCalledTimes(1);
-    });
+    await refreshStarted.promise;
+    expect(refreshLatestUpdateRestartSentinel).toHaveBeenCalledTimes(1);
+    expect(refreshLatestUpdateRestartSentinel).toHaveBeenCalledWith(
+      expect.objectContaining({ OPENCLAW_STATE_DIR: testState.stateDir }),
+    );
     expect(events).toEqual(["sidecars", "returned", "sentinel"]);
   });
 
-  it("starts sidecars while startup logging is still pending", async () => {
-    const events: string[] = [];
-    let finishStartupLog: (() => void) | undefined;
-    const logGatewayStartup = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          events.push("startup-log-start");
-          finishStartupLog = () => {
-            events.push("startup-log-end");
-            resolve();
-          };
-        }),
-    );
-    const startGatewaySidecarsScoped = vi.fn(async () => {
-      events.push("sidecars");
-      return { pluginServices: null, postReadySidecars: [] };
+  it.each(["logging", "sidecars"] as const)(
+    "rejects deferred startup when %s fails but joins its pending peer",
+    async (failedOwner) => {
+      const startupError = new Error(`startup ${failedOwner} failed`);
+      const logging = createDeferred();
+      const sidecars = createDeferred();
+      const loggingStarted = createDeferred();
+      const sidecarsStarted = createDeferred();
+      const completed: string[] = [];
+      const logged = logging.promise.then(() => {
+        completed.push("logging");
+      });
+      const sidecarsCompleted = sidecars.promise.then((result) => {
+        completed.push("sidecars");
+        return result;
+      });
+      const logGatewayStartup = vi.fn(() => {
+        expect(getAsyncWorkSignal()).toBeUndefined();
+        loggingStarted.resolve();
+        return logged;
+      });
+      const refreshChatMetadata = vi.fn(() => {
+        expect(getAsyncWorkSignal()).toBeUndefined();
+        sidecarsStarted.resolve();
+        return sidecarsCompleted;
+      });
+      const lifetime = new AsyncWorkScope();
+      const trackStartupWork = createDeferredWorkTracker(lifetime);
+      const release = () => {
+        logging.resolve();
+        sidecars.resolve();
+      };
+      const runtime = await trackStartupWork(() =>
+        startWithMockedRuntime(
+          {
+            sidecarStartup: "defer",
+            trackStartupWork,
+            refreshChatMetadata,
+          },
+          { logGatewayStartup },
+        ),
+      );
+
+      try {
+        await Promise.all([loggingStarted.promise, sidecarsStarted.promise]);
+        if (failedOwner === "logging") {
+          logging.reject(startupError);
+        } else {
+          sidecars.reject(startupError);
+        }
+
+        await expect(runtime.startupSettled).rejects.toBe(startupError);
+        expect(completed).toEqual([]);
+        const closed = vi.fn();
+        const closing = lifetime.drain().then(closed);
+        await nextEventLoopTurn();
+        expect(closed).not.toHaveBeenCalled();
+        release();
+        await closing;
+        expect(completed).toEqual([failedOwner === "logging" ? "sidecars" : "logging"]);
+        expect(closed).toHaveBeenCalledOnce();
+      } finally {
+        release();
+        await Promise.allSettled([logged, sidecarsCompleted]);
+        await lifetime.drain();
+      }
+    },
+  );
+
+  it("uses the current runtime config for deferred model publication", async () => {
+    const startupConfig = { hooks: { internal: { enabled: false } } } as never;
+    const currentConfig = {
+      hooks: { internal: { enabled: false } },
+      ui: { theme: "dark" },
+    } as never;
+    const publishedConfigs: OpenClawConfig[] = [];
+    hoisted.refreshPreparedModelRuntimeSnapshots.mockImplementationOnce(async (getConfig) => {
+      publishedConfigs.push(typeof getConfig === "function" ? await getConfig() : getConfig);
+    });
+    const runtime = await startWithMockedRuntime({
+      sidecarStartup: "defer",
+      gatewayPluginConfigAtStart: startupConfig,
+      getConfig: () => currentConfig,
     });
 
-    const runtimePromise = startGatewayPostAttachRuntime(
-      createPostAttachParams(),
-      createPostAttachRuntimeDeps({
-        logGatewayStartup,
-        refreshLatestUpdateRestartSentinel: vi.fn(async () => null),
-        startGatewaySidecars: startGatewaySidecarsScoped,
-      }),
-    );
+    await runtime.startupSettled;
 
-    await vi.waitFor(() => {
-      expect(logGatewayStartup).toHaveBeenCalledTimes(1);
-      expect(startGatewaySidecarsScoped).toHaveBeenCalledTimes(1);
-    });
-    expect(events).toEqual(["startup-log-start", "sidecars"]);
-
-    if (!finishStartupLog) {
-      throw new Error("Expected startup log release callback to be initialized");
-    }
-    finishStartupLog();
-    await runtimePromise;
-
-    expect(events).toEqual(["startup-log-start", "sidecars", "startup-log-end"]);
+    expect(hoisted.refreshPreparedModelRuntimeSnapshots).toHaveBeenCalledOnce();
+    expect(publishedConfigs).toEqual([currentConfig]);
   });
 
-  it("starts the gateway update check after post-attach returns", async () => {
+  it("starts update checks after the post-ready barrier without eager install discovery", async () => {
     const events: string[] = [];
-    const stopUpdateCheck = vi.fn();
-    const scheduleGatewayUpdateCheck = vi.fn(async () => {
-      events.push("update-check");
-      return stopUpdateCheck;
-    });
-    const startGatewaySidecarsItem = vi.fn(async () => {
+    const postReadyWork = createDeferred();
+    const started = createDeferred();
+    const updateCheck = {
+      initialize: vi.fn(async () => {
+        events.push("install-identity");
+        return await hoisted.updateCheck.initialize();
+      }),
+      start: vi.fn(() => {
+        events.push("update-check");
+        started.resolve();
+      }),
+      stop: vi.fn(async () => {}),
+    };
+    const refreshChatMetadata = vi.fn(async () => {
       events.push("sidecars");
-      return { pluginServices: null, postReadySidecars: [] };
     });
 
     const result = await startGatewayPostAttachRuntime(
-      createPostAttachParams(),
+      createPostAttachParams({
+        waitForPostReadyWork: () => postReadyWork.promise,
+        refreshChatMetadata,
+      }),
       createPostAttachRuntimeDeps({
+        createGatewayUpdateCheck: () => updateCheck,
         refreshLatestUpdateRestartSentinel: vi.fn(async () => null),
-        scheduleGatewayUpdateCheck,
-        startGatewaySidecars: startGatewaySidecarsItem,
       }),
     );
     events.push("returned");
 
-    expect(scheduleGatewayUpdateCheck).not.toHaveBeenCalled();
-    expect(events).toEqual(["sidecars", "returned"]);
-
-    await vi.waitFor(() => {
-      expect(scheduleGatewayUpdateCheck).toHaveBeenCalledTimes(1);
-    });
-    expect(events).toEqual(["sidecars", "returned", "update-check"]);
-
-    result.stopGatewayUpdateCheck();
-    expect(stopUpdateCheck).toHaveBeenCalledTimes(1);
-  });
-
-  it("stops the gateway update check if close wins the deferred startup race", async () => {
-    let finishUpdateCheckSchedule: (() => void) | undefined;
-    const stopUpdateCheck = vi.fn();
-    const scheduleGatewayUpdateCheck = vi.fn(
-      async () =>
-        await new Promise<() => void>((resolve) => {
-          finishUpdateCheckSchedule = () => resolve(stopUpdateCheck);
-        }),
-    );
-
-    const result = await startGatewayPostAttachRuntime(
-      createPostAttachParams(),
-      createPostAttachRuntimeDeps({
-        refreshLatestUpdateRestartSentinel: vi.fn(async () => null),
-        scheduleGatewayUpdateCheck,
-      }),
-    );
-
-    await vi.waitFor(() => {
-      expect(scheduleGatewayUpdateCheck).toHaveBeenCalledTimes(1);
-    });
-    result.stopGatewayUpdateCheck();
-    expect(stopUpdateCheck).not.toHaveBeenCalled();
-
-    if (!finishUpdateCheckSchedule) {
-      throw new Error("Expected update check schedule release callback to be initialized");
-    }
-    finishUpdateCheckSchedule();
-
-    await vi.waitFor(() => {
-      expect(stopUpdateCheck).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  it("logs deferred gateway update check startup failures without failing ready", async () => {
-    const log = { info: vi.fn(), warn: vi.fn() };
-    const scheduleGatewayUpdateCheck = vi.fn(async () => {
-      throw new Error("boom");
-    });
-
-    await expect(
-      startGatewayPostAttachRuntime(
-        {
-          ...createPostAttachParams(),
-          log,
-        },
-        createPostAttachRuntimeDeps({
-          refreshLatestUpdateRestartSentinel: vi.fn(async () => null),
-          scheduleGatewayUpdateCheck,
-        }),
-      ),
-    ).resolves.toEqual(
-      expect.objectContaining({
-        stopGatewayUpdateCheck: expect.any(Function),
-      }),
-    );
-
-    await vi.waitFor(() => {
-      expect(log.warn).toHaveBeenCalledWith("gateway update check failed to start: Error: boom");
-    });
-  });
-
-  it("skips heavy restart sentinel refresh when no sentinel file exists", async () => {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-no-sentinel-"));
     try {
-      await withEnvAsync({ OPENCLAW_STATE_DIR: stateDir }, async () => {
-        hoisted.refreshLatestUpdateRestartSentinel.mockClear();
+      await nextEventLoopTurn();
+      expect(updateCheck.initialize).not.toHaveBeenCalled();
+      expect(updateCheck.start).not.toHaveBeenCalled();
+      expect(events).toEqual(["sidecars", "returned"]);
 
-        const result = await testing.refreshLatestUpdateRestartSentinelIfPresent();
-
-        expect(result).toBeNull();
-        expect(hoisted.refreshLatestUpdateRestartSentinel).not.toHaveBeenCalled();
-      });
+      postReadyWork.resolve();
+      await started.promise;
+      expect(updateCheck.start).toHaveBeenCalledTimes(1);
+      expect(updateCheck.initialize).not.toHaveBeenCalled();
+      expect(events).toEqual(["sidecars", "returned", "update-check"]);
     } finally {
-      closeOpenClawStateDatabaseForTest();
-      fs.rmSync(stateDir, { recursive: true, force: true });
+      postReadyWork.resolve();
+      await result.stopGatewayUpdateCheck();
     }
+    expect(updateCheck.stop).toHaveBeenCalledTimes(1);
   });
 
-  it("refreshes the restart sentinel when the sentinel row exists", async () => {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-sentinel-"));
-    try {
-      await writeRestartSentinel(
+  it.each(["stop", "close-prelude"] as const)(
+    "drains update discovery without waiting for post-ready work that never starts (%s)",
+    async (outcome) => {
+      const postReadyWork = createDeferred();
+      let closing = false;
+      const updateCheck = {
+        initialize: vi.fn(hoisted.updateCheck.initialize),
+        start: vi.fn(),
+        stop: vi.fn(async () => {}),
+      };
+      const createGatewayUpdateCheck = vi.fn(() => updateCheck);
+      const result = await startWithMockedRuntime(
         {
-          kind: "update",
-          status: "ok",
-          ts: 1,
+          waitForPostReadyWork: () => postReadyWork.promise,
+          isClosing: () => closing,
         },
-        { OPENCLAW_STATE_DIR: stateDir } as NodeJS.ProcessEnv,
+        { createGatewayUpdateCheck },
       );
-      await withEnvAsync({ OPENCLAW_STATE_DIR: stateDir }, async () => {
-        const sentinel = { kind: "update", status: "ok", ts: 1 } as const;
-        hoisted.refreshLatestUpdateRestartSentinel.mockClear();
-        hoisted.refreshLatestUpdateRestartSentinel.mockResolvedValue(sentinel);
-
-        const result = await testing.refreshLatestUpdateRestartSentinelIfPresent();
-
-        expect(result).toBe(sentinel);
-        expect(hoisted.refreshLatestUpdateRestartSentinel).toHaveBeenCalledOnce();
-      });
-    } finally {
-      closeOpenClawStateDatabaseForTest();
-      fs.rmSync(stateDir, { recursive: true, force: true });
-    }
-  });
-
-  it("detects restart sentinel rows in explicit state directories", async () => {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-sentinel-state-"));
-    try {
-      await writeRestartSentinel(
-        {
-          kind: "update",
-          status: "ok",
-          ts: 1,
-        },
-        { OPENCLAW_STATE_DIR: stateDir } as NodeJS.ProcessEnv,
-      );
-
-      expect(
-        await testing.hasRestartSentinelFast({
-          OPENCLAW_STATE_DIR: stateDir,
-        } as NodeJS.ProcessEnv),
-      ).toBe(true);
-    } finally {
-      closeOpenClawStateDatabaseForTest();
-      fs.rmSync(stateDir, { recursive: true, force: true });
-    }
-  });
-
-  it("avoids sync filesystem probes while checking restart sentinel presence", async () => {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-async-sentinel-"));
-    try {
-      await writeRestartSentinel(
-        {
-          kind: "update",
-          status: "ok",
-          ts: 1,
-        },
-        { OPENCLAW_STATE_DIR: stateDir } as NodeJS.ProcessEnv,
-      );
-      const actualExistsSync = fs.existsSync;
-      const existsSync = vi.spyOn(fs, "existsSync").mockImplementation((candidate) => {
-        if (String(candidate).startsWith(stateDir)) {
-          throw new Error("sync restart sentinel probe");
-        }
-        return actualExistsSync(candidate);
+      if (outcome === "close-prelude") {
+        closing = true;
+        postReadyWork.resolve();
+        await nextEventLoopTurn();
+        await nextEventLoopTurn();
+      }
+      let stopped = false;
+      const stopping = result.stopGatewayUpdateCheck().then(() => {
+        stopped = true;
       });
       try {
-        await expect(
-          testing.hasRestartSentinelFast({
-            OPENCLAW_STATE_DIR: stateDir,
-          } as NodeJS.ProcessEnv),
-        ).resolves.toBe(true);
-        expect(
-          existsSync.mock.calls.filter((call) => String(call[0]).startsWith(stateDir)),
-        ).toHaveLength(0);
+        await waitForGatewayTestState(() => expect(stopped).toBe(true));
+        expect(createGatewayUpdateCheck).not.toHaveBeenCalled();
       } finally {
-        existsSync.mockRestore();
+        postReadyWork.resolve();
+        await stopping;
       }
-    } finally {
-      closeOpenClawStateDatabaseForTest();
-      fs.rmSync(stateDir, { recursive: true, force: true });
-    }
-  });
+      await nextEventLoopTurn();
+      expect(createGatewayUpdateCheck).not.toHaveBeenCalled();
+      expect(updateCheck.initialize).not.toHaveBeenCalled();
+      expect(updateCheck.start).not.toHaveBeenCalled();
+    },
+  );
 
-  it("loads deferred startup plugins before channel sidecars", async () => {
-    const events: string[] = [];
-    const trace = createStartupTraceRecorder();
-    const loadedPluginRegistry = {
-      plugins: [{ id: "acpx", status: "loaded" }],
-      typedHooks: [],
-    } as never;
-    const loadStartupPlugins = vi.fn(async () => {
-      events.push("load-startup-plugins");
-      return {
-        pluginRegistry: loadedPluginRegistry,
-        gatewayMethods: ["ping", "acp.spawn"],
-      };
-    });
-    const onStartupPluginsLoading = vi.fn(() => {
-      events.push("startup-loading");
-    });
-    const onStartupPluginsLoaded = vi.fn(() => {
-      events.push("startup-loaded");
-    });
-    const startGatewaySidecarsCandidate = vi.fn(async (params) => {
-      events.push("sidecars");
-      expect(params.pluginRegistry).toBe(loadedPluginRegistry);
-      return { pluginServices: null, postReadySidecars: [] };
-    });
-
-    await startGatewayPostAttachRuntime(
+  it("publishes update-check cleanup ownership before deferred startup can fail", async () => {
+    const sidecarsReady = createDeferred();
+    const cleanup = createDeferred();
+    const startupError = new Error("sidecar startup failed");
+    const updateCheck = { ...hoisted.updateCheck, stop: vi.fn(() => cleanup.promise) };
+    const onGatewayLifetimeSidecars = vi.fn<SidecarPublisher>();
+    const result = await startWithMockedRuntime(
       {
-        ...createPostAttachParams({
-          pluginRegistry: {
-            plugins: [],
-            typedHooks: [],
-          } as never,
-          loadStartupPlugins,
-          onStartupPluginsLoading,
-          onStartupPluginsLoaded,
-          startupTrace: trace.startupTrace,
-        }),
-      },
-      createPostAttachRuntimeDeps({ startGatewaySidecars: startGatewaySidecarsCandidate }),
-    );
-
-    expect(events).toEqual([
-      "startup-loading",
-      "load-startup-plugins",
-      "startup-loaded",
-      "sidecars",
-    ]);
-    expect(loadStartupPlugins).toHaveBeenCalledTimes(1);
-    expect(onStartupPluginsLoaded).toHaveBeenCalledWith({
-      pluginRegistry: loadedPluginRegistry,
-      gatewayMethods: ["ping", "acp.spawn"],
-    });
-    expect(hoisted.logGatewayStartup).toHaveBeenCalledTimes(1);
-    expect(firstStartupLog().loadedPluginIds).toEqual(["acpx"]);
-    expect(trace.measures).toContain("plugins.runtime-post-bind");
-    expect(trace.details).toContainEqual({
-      name: "plugins.runtime-post-bind",
-      metrics: [
-        ["loadedPluginCount", 1],
-        ["gatewayMethodCount", 2],
-      ],
-    });
-  });
-
-  it("waits for deferred startup plugin attachment before channel sidecars", async () => {
-    const events: string[] = [];
-    let finishAttachment: (() => void) | undefined;
-    const attachmentFinished = new Promise<void>((resolve) => {
-      finishAttachment = () => {
-        events.push("startup-loaded-end");
-        resolve();
-      };
-    });
-    const loadedPluginRegistry = {
-      plugins: [{ id: "acpx", status: "loaded" }],
-      typedHooks: [],
-    } as never;
-    const loadStartupPlugins = vi.fn(async () => ({
-      pluginRegistry: loadedPluginRegistry,
-      gatewayMethods: ["ping", "acp.spawn"],
-    }));
-    const onStartupPluginsLoaded = vi.fn(() => {
-      events.push("startup-loaded-start");
-      return attachmentFinished;
-    });
-    const startGatewaySidecarsEntry = vi.fn(async () => {
-      events.push("sidecars");
-      return { pluginServices: null, postReadySidecars: [] };
-    });
-
-    const runtimePromise = startGatewayPostAttachRuntime(
-      {
-        ...createPostAttachParams({
-          pluginRegistry: {
-            plugins: [],
-            typedHooks: [],
-          } as never,
-          loadStartupPlugins,
-          onStartupPluginsLoaded,
-        }),
-      },
-      createPostAttachRuntimeDeps({ startGatewaySidecars: startGatewaySidecarsEntry }),
-    );
-
-    await vi.waitFor(() => {
-      expect(events).toEqual(["startup-loaded-start"]);
-    });
-    expect(startGatewaySidecarsEntry).not.toHaveBeenCalled();
-
-    if (!finishAttachment) {
-      throw new Error("Expected startup plugin attachment release callback to be initialized");
-    }
-    finishAttachment();
-    await runtimePromise;
-
-    expect(events).toEqual(["startup-loaded-start", "startup-loaded-end", "sidecars"]);
-  });
-
-  it("keeps the qmd memory backend lazy by default", async () => {
-    await startGatewayPostAttachRuntime({
-      ...createPostAttachParams(),
-      gatewayPluginConfigAtStart: {
-        hooks: { internal: { enabled: false } },
-        memory: { backend: "qmd" },
-      } as never,
-    });
-
-    expect(hoisted.startGatewayMemoryBackend).not.toHaveBeenCalled();
-    expect(
-      testing.resolveGatewayMemoryStartupPolicy({ memory: { backend: "qmd" } } as never),
-    ).toEqual({ mode: "off" });
-    expect(
-      testing.resolveGatewayMemoryStartupPolicy({
-        memory: { backend: "qmd", qmd: { update: { startup: "immediate", onBoot: false } } },
-      } as never),
-    ).toEqual({ mode: "immediate" });
-  });
-
-  it("allows qmd startup initialization when manager-start boot sync is disabled", async () => {
-    await startGatewayPostAttachRuntime({
-      ...createPostAttachParams(),
-      gatewayPluginConfigAtStart: {
-        hooks: { internal: { enabled: false } },
-        memory: { backend: "qmd", qmd: { update: { startup: "immediate", onBoot: false } } },
-      } as never,
-    });
-
-    await vi.waitFor(() => {
-      expect(hoisted.startGatewayMemoryBackend).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  it("starts the qmd memory backend when startup refresh is immediate", async () => {
-    await startGatewayPostAttachRuntime({
-      ...createPostAttachParams(),
-      gatewayPluginConfigAtStart: {
-        hooks: { internal: { enabled: false } },
-        memory: { backend: "qmd", qmd: { update: { startup: "immediate" } } },
-      } as never,
-    });
-
-    await vi.waitFor(() => {
-      expect(hoisted.startGatewayMemoryBackend).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  it("defers qmd memory backend startup refresh until the idle delay elapses", async () => {
-    vi.useFakeTimers();
-    try {
-      await startGatewaySidecars({
-        cfg: {
-          hooks: { internal: { enabled: false } },
-          memory: { backend: "qmd", qmd: { update: { startup: "idle", startupDelayMs: 25 } } },
-        } as never,
-        pluginRegistry: createPostAttachParams().pluginRegistry,
-        defaultWorkspaceDir: "/tmp/openclaw-workspace",
-        deps: {} as never,
-        startChannels: vi.fn(async () => {}),
-        log: { warn: vi.fn() },
-        logHooks: {
-          info: vi.fn(),
-          warn: vi.fn(),
-          error: vi.fn(),
+        sidecarStartup: "defer",
+        onGatewayLifetimeSidecars,
+        refreshChatMetadata: async () => {
+          await sidecarsReady.promise;
+          throw startupError;
         },
-        logChannels: {
-          info: vi.fn(),
-          error: vi.fn(),
-        },
-      });
-
-      expect(hoisted.startGatewayMemoryBackend).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(24);
-      expect(hoisted.startGatewayMemoryBackend).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1);
-
-      await vi.waitFor(() => {
-        expect(hoisted.startGatewayMemoryBackend).toHaveBeenCalledTimes(1);
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("cleans startup session locks with bounded concurrency", async () => {
-    let active = 0;
-    let maxActive = 0;
-    const cleanedLock = {
-      lockPath: "/tmp/openclaw-state/agents/main/sessions/a.jsonl.lock",
-      pid: null,
-      pidAlive: false,
-      createdAt: null,
-      ageMs: null,
-      stale: true,
-      staleReasons: ["missing-pid"],
-      removed: true,
-    };
-    const releaseQueue: Array<() => void> = [];
-    const cleanStaleLockFiles = vi.fn(
-      async ({ sessionsDir }: { sessionsDir: string }) =>
-        await new Promise<{ locks: []; cleaned: (typeof cleanedLock)[] }>((resolve) => {
-          active += 1;
-          maxActive = Math.max(maxActive, active);
-          releaseQueue.push(() => {
-            active -= 1;
-            resolve({
-              locks: [],
-              cleaned: sessionsDir.endsWith("/b") ? [cleanedLock] : [],
-            });
-          });
-        }),
+      },
+      { createGatewayUpdateCheck: () => updateCheck },
     );
-    const markRestartAbortedMainSessionsFromLocks = vi.fn(async () => {});
-    const cleanupPromise = testing.cleanupStaleSessionLocks({
-      sessionDirs: ["/sessions/a", "/sessions/b", "/sessions/c", "/sessions/d"],
-      cfg: {} as never,
-      log: { warn: vi.fn() },
-      isStopped: () => false,
-      cleanStaleLockFiles: cleanStaleLockFiles as never,
-      markRestartAbortedMainSessionsFromLocks: markRestartAbortedMainSessionsFromLocks as never,
-      concurrency: 2,
-    });
-
-    await vi.waitFor(() => {
-      expect(cleanStaleLockFiles).toHaveBeenCalledTimes(2);
-    });
-    expect(maxActive).toBe(2);
-
-    releaseQueue.shift()?.();
-    releaseQueue.shift()?.();
-    await vi.waitFor(() => {
-      expect(cleanStaleLockFiles).toHaveBeenCalledTimes(4);
-    });
-    releaseQueue.shift()?.();
-    releaseQueue.shift()?.();
-    await cleanupPromise;
-
-    expect(cleanStaleLockFiles).toHaveBeenCalledTimes(4);
-    expect(maxActive).toBe(2);
-    expect(markRestartAbortedMainSessionsFromLocks).toHaveBeenCalledWith({
-      sessionsDir: "/sessions/b",
-      cleanedLocks: [cleanedLock],
-    });
-  });
-
-  it("marks cleaned startup session locks even when cleanup is stopped after removal", async () => {
     let stopped = false;
-    const cleanedLock = {
-      lockPath: "/tmp/openclaw-state/agents/main/sessions/a.jsonl.lock",
-      pid: null,
-      pidAlive: false,
-      createdAt: null,
-      ageMs: null,
-      stale: true,
-      staleReasons: ["missing-pid"],
-      removed: true,
-    };
-    const cleanStaleLockFiles = vi.fn(async () => {
-      stopped = true;
-      return {
-        locks: [],
-        cleaned: [cleanedLock],
-      };
-    });
-    const markRestartAbortedMainSessionsFromLocks = vi.fn(async () => {});
-
-    await testing.cleanupStaleSessionLocks({
-      sessionDirs: ["/sessions/a"],
-      cfg: {} as never,
-      log: { warn: vi.fn() },
-      isStopped: () => stopped,
-      cleanStaleLockFiles: cleanStaleLockFiles as never,
-      markRestartAbortedMainSessionsFromLocks: markRestartAbortedMainSessionsFromLocks as never,
-    });
-
-    expect(markRestartAbortedMainSessionsFromLocks).toHaveBeenCalledWith({
-      sessionsDir: "/sessions/a",
-      cleanedLocks: [cleanedLock],
-    });
+    let stopping: Promise<void> | undefined;
+    try {
+      const updateCheckOwner = onGatewayLifetimeSidecars.mock.calls
+        .flat()
+        .find((sidecar) => sidecar.stop === result.stopGatewayUpdateCheck);
+      if (!updateCheckOwner) {
+        throw new Error("update-check cleanup owner was not published");
+      }
+      stopping = stopTrackedSidecar(updateCheckOwner).then(() => {
+        stopped = true;
+      });
+      sidecarsReady.resolve();
+      await expect(result.startupSettled).rejects.toBe(startupError);
+      expect(updateCheck.stop).toHaveBeenCalledOnce();
+      expect(stopped).toBe(false);
+    } finally {
+      sidecarsReady.resolve();
+      cleanup.resolve();
+      await (stopping ?? result.stopGatewayUpdateCheck());
+      await result.startupSettled.catch(() => {});
+    }
   });
 
-  it("waits for sidecars by default before returning", async () => {
-    let resumeSidecars: (() => void) | undefined;
-    const sidecarsReady = new Promise<{ pluginServices: null; postReadySidecars: [] }>(
-      (resolve) => {
-        resumeSidecars = () => resolve({ pluginServices: null, postReadySidecars: [] });
-      },
+  it("publishes Control UI cleanup before pending plugin startup", async () => {
+    const { promise: pluginStartup, resolve: finishPluginStartup } = createDeferred();
+    const buildController = new AbortController();
+    const buildSignal = buildController.signal;
+    const startControlUiBuild = vi.fn(
+      async () =>
+        await new Promise<void>((resolve) => {
+          buildSignal.addEventListener("abort", () => resolve(), { once: true });
+        }),
     );
-    const startGatewaySidecarsResult = vi.fn(async () => {
-      return await sidecarsReady;
+    const stopControlUiBuild = vi.fn(async () => buildController.abort());
+    const onGatewayLifetimeSidecars = vi.fn<SidecarPublisher>();
+    const baseParams = createPostAttachParams();
+    const loadStartupPlugins = vi.fn(async () => {
+      await pluginStartup;
+      return { pluginRegistry: baseParams.pluginRegistry, gatewayMethods: [] };
     });
-    let returned = false;
 
     const runtimePromise = startGatewayPostAttachRuntime(
-      createPostAttachParams(),
-      createPostAttachRuntimeDeps({ startGatewaySidecars: startGatewaySidecarsResult }),
-    ).then(() => {
-      returned = true;
-    });
-
-    await vi.waitFor(() => {
-      expect(startGatewaySidecarsResult).toHaveBeenCalledTimes(1);
-    });
-    await Promise.resolve();
-    expect(returned).toBe(false);
-
-    if (!resumeSidecars) {
-      throw new Error("Expected gateway sidecar resume callback to be initialized");
-    }
-    resumeSidecars();
-    await runtimePromise;
-    expect(returned).toBe(true);
-  });
-
-  it("delays provider auth prewarm so post-ready gateway work can run first", async () => {
-    vi.useFakeTimers();
-    const postReadyRequestTurn = vi.fn();
-    const onPostReadySidecars = vi.fn();
-    const onGatewayLifetimeSidecars = vi.fn();
-    const log = { info: vi.fn(), warn: vi.fn() };
-
-    try {
-      await startGatewayPostAttachRuntime({
-        ...createPostAttachParams(),
-        log,
-        sidecarStartup: "defer",
-        providerAuthPrewarm: { enabled: true, delayMs: 1_000 },
-        onPostReadySidecars,
+      {
+        ...baseParams,
+        loadStartupPlugins,
         onGatewayLifetimeSidecars,
-        onSidecarsReady: () => {
-          setImmediate(() => {
-            postReadyRequestTurn();
-          });
+        controlUiRootLifecycle: {
+          state: { kind: "preparing" },
+          setEnabled: vi.fn(),
+          start: startControlUiBuild,
+          stop: stopControlUiBuild,
         },
-      });
-
-      await vi.advanceTimersToNextTimerAsync();
-      await vi.advanceTimersToNextTimerAsync();
-      expect(postReadyRequestTurn).toHaveBeenCalledTimes(1);
-      expect(onPostReadySidecars.mock.calls[0]?.[0]).toHaveLength(0);
-      expect(onGatewayLifetimeSidecars.mock.calls[0]?.[0]).toHaveLength(2);
-      await vi.dynamicImportSettled();
-      await vi.waitFor(() => {
-        expect(hoisted.setAuthProfileFailureHook).toHaveBeenCalledTimes(1);
-      });
-      expect(hoisted.warmCurrentProviderAuthStateOffMainThread).not.toHaveBeenCalled();
-
-      await vi.advanceTimersByTimeAsync(1_000);
-      await vi.waitFor(() => {
-        expect(hoisted.warmCurrentProviderAuthStateOffMainThread).toHaveBeenCalledTimes(1);
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps provider auth failure rewarm without default startup prewarm", async () => {
-    vi.useFakeTimers();
-    const onGatewayLifetimeSidecars = vi.fn();
-
-    try {
-      await startGatewayPostAttachRuntime({
-        ...createPostAttachParams(),
-        sidecarStartup: "defer",
-        providerAuthPrewarm: {},
-        onGatewayLifetimeSidecars,
-      });
-
-      await vi.dynamicImportSettled();
-      await vi.waitFor(() => {
-        expect(hoisted.setAuthProfileFailureHook).toHaveBeenCalledTimes(1);
-      });
-      expect(onGatewayLifetimeSidecars.mock.calls[0]?.[0]).toHaveLength(2);
-
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(hoisted.warmCurrentProviderAuthStateOffMainThread).not.toHaveBeenCalled();
-
-      const hook = hoisted.setAuthProfileFailureHook.mock.calls[0]?.[0] as (() => void) | undefined;
-      hook?.();
-      expect(hoisted.clearCurrentProviderAuthState).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1_000);
-      await vi.waitFor(() => {
-        expect(hoisted.warmCurrentProviderAuthStateOffMainThread).toHaveBeenCalledTimes(1);
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("uses current config when agent runtime plugin prewarm runs", async () => {
-    const startupConfig = { marker: "startup" } as never;
-    const currentConfig = { marker: "current" } as never;
-
-    await startGatewayPostAttachRuntime({
-      ...createPostAttachParams({
-        gatewayPluginConfigAtStart: startupConfig,
-      }),
-      providerAuthPrewarm: { enabled: false },
-      agentRuntimePluginPrewarm: {
-        enabled: true,
-        delayMs: 0,
-        getConfig: () => currentConfig,
       },
-    });
-
-    await vi.waitFor(() => {
-      expect(hoisted.ensureRuntimePluginsLoaded).toHaveBeenCalledWith({
-        config: currentConfig,
-        workspaceDir: "/tmp/openclaw-workspace",
-        allowGatewaySubagentBinding: true,
-      });
-    });
-    expect(hoisted.ensureRuntimePluginsLoaded).not.toHaveBeenCalledWith(
-      expect.objectContaining({ config: startupConfig }),
+      createPostAttachRuntimeDeps(),
     );
+
+    const earlySidecar = onGatewayLifetimeSidecars.mock.calls
+      .flat()
+      .find((sidecar) => sidecar.name === "sidecars.control-ui-assets");
+    expect(earlySidecar).toBeDefined();
+
+    await waitForGatewayTestState(() => {
+      expect(loadStartupPlugins).toHaveBeenCalledOnce();
+      expect(startControlUiBuild).toHaveBeenCalledOnce();
+    });
+    expect(baseParams.startChannels).not.toHaveBeenCalled();
+    expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+    expect(buildSignal?.aborted).toBe(false);
+
+    await stopTrackedSidecar(earlySidecar!);
+    expect(buildSignal?.aborted).toBe(true);
+    expect(stopControlUiBuild).toHaveBeenCalledOnce();
+
+    finishPluginStartup?.();
+    await runtimePromise;
+
+    expect(
+      onGatewayLifetimeSidecars.mock.calls.flat().filter((sidecar) => sidecar === earlySidecar),
+    ).toHaveLength(1);
+    expect(startControlUiBuild).toHaveBeenCalledOnce();
+    expect(publishedGatewayLifetimeSidecars).not.toContain(earlySidecar);
+    await cleanupGatewayTestState();
+    expect(stopControlUiBuild).toHaveBeenCalledOnce();
+    expect(publishedGatewayLifetimeSidecars).not.toContain(earlySidecar);
   });
 
-  it("keeps provider auth prewarm alive when Gmail post-ready sidecars stop", async () => {
-    vi.useFakeTimers();
-    const onPostReadySidecars = vi.fn();
-    const onGatewayLifetimeSidecars = vi.fn();
-    const log = { info: vi.fn(), warn: vi.fn() };
-
-    try {
-      await startGatewayPostAttachRuntime({
-        ...createPostAttachParams({
-          cfgAtStart: {
-            hooks: {
-              enabled: true,
-              internal: { enabled: false },
-              gmail: { account: "me" },
-            },
-          } as never,
-          gatewayPluginConfigAtStart: {
-            hooks: {
-              enabled: true,
-              internal: { enabled: false },
-              gmail: { account: "me" },
-            },
-          } as never,
-        }),
-        log,
-        sidecarStartup: "defer",
-        providerAuthPrewarm: { enabled: true, delayMs: 1_000 },
-        onPostReadySidecars,
-        onGatewayLifetimeSidecars,
-      });
-
-      await vi.advanceTimersToNextTimerAsync();
-      await vi.waitFor(() => {
-        expect(onPostReadySidecars).toHaveBeenCalledTimes(1);
-        expect(onGatewayLifetimeSidecars).toHaveBeenCalledTimes(1);
-      });
-      const gmailSidecars = onPostReadySidecars.mock.calls[0]?.[0] as
-        | { stop: () => void }[]
-        | undefined;
-      const lifetimeSidecars = onGatewayLifetimeSidecars.mock.calls[0]?.[0] as
-        | { stop: () => void }[]
-        | undefined;
-      expect(gmailSidecars).toHaveLength(1);
-      expect(lifetimeSidecars).toHaveLength(2);
-
-      for (const sidecar of gmailSidecars ?? []) {
-        sidecar.stop();
+  it("waits for startup plugin attachment before channel sidecars", async () => {
+    const attachment = createDeferred<boolean>();
+    const trace = createStartupTraceRecorder();
+    const loadedPluginRegistry = createEmptyPluginRegistry();
+    loadedPluginRegistry.plugins.push(createPluginRecord({ id: "acpx", status: "loaded" }));
+    const loaded = { pluginRegistry: loadedPluginRegistry, gatewayMethods: ["ping", "acp.spawn"] };
+    const onStartupPluginsLoading = vi.fn();
+    const broadcast = vi.fn();
+    const onStartupPluginsLoaded = vi.fn(async () => {
+      const published = await attachment.promise;
+      if (published) {
+        setActivePluginRegistry(loadedPluginRegistry);
       }
-      await vi.dynamicImportSettled();
-      await vi.waitFor(() => {
-        expect(hoisted.setAuthProfileFailureHook).toHaveBeenCalledTimes(1);
-      });
-
-      await vi.advanceTimersByTimeAsync(1_000);
-      await vi.waitFor(() => {
-        expect(hoisted.warmCurrentProviderAuthStateOffMainThread).toHaveBeenCalledTimes(1);
-      });
-
-      const hook = hoisted.setAuthProfileFailureHook.mock.calls[0]?.[0] as (() => void) | undefined;
-      hook?.();
-      await vi.waitFor(() => {
-        expect(hoisted.clearCurrentProviderAuthState).toHaveBeenCalledTimes(1);
-      });
-      expect(hoisted.warmCurrentProviderAuthStateOffMainThread).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1_000);
-      await vi.waitFor(() => {
-        expect(hoisted.warmCurrentProviderAuthStateOffMainThread).toHaveBeenCalledTimes(2);
-      });
+      return published;
+    });
+    const startChannels = vi.fn(async () => {});
+    const runtime = startWithMockedRuntime({
+      pluginRegistry: createEmptyPluginRegistry(),
+      startChannels,
+      loadStartupPlugins: async () => {
+        expect(onStartupPluginsLoading).toHaveBeenCalledOnce();
+        return loaded;
+      },
+      broadcast,
+      onStartupPluginsLoading,
+      onStartupPluginsLoaded,
+      startupTrace: trace.startupTrace,
+    });
+    try {
+      await waitForGatewayTestState(() =>
+        expect(onStartupPluginsLoaded).toHaveBeenCalledWith(loaded),
+      );
+      expect(startChannels).not.toHaveBeenCalled();
+      expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+      expect(broadcast).not.toHaveBeenCalled();
+      attachment.resolve(true);
+      await runtime;
+      expect(startChannels).toHaveBeenCalledOnce();
+      expect(hoisted.startPluginServices).toHaveBeenCalledWith(
+        expect.objectContaining({ registry: loadedPluginRegistry }),
+      );
+      expect(broadcast).toHaveBeenCalledWith(
+        "plugins.changed",
+        { generation: expect.any(Number) },
+        { dropIfSlow: true },
+      );
     } finally {
-      vi.useRealTimers();
+      attachment.resolve(true);
+      await runtime;
     }
   });
 
   it("keeps transcripts auto-start alive when Gmail post-ready sidecars stop", async () => {
-    const onPostReadySidecars = vi.fn();
-    const onGatewayLifetimeSidecars = vi.fn();
+    const onPostReadySidecars = vi.fn<SidecarPublisher>();
+    const started = createDeferred();
+    transcriptSidecarMocks.transcriptsAutoStartService.start.mockImplementationOnce(() =>
+      started.resolve(),
+    );
     const config = {
       hooks: {
         enabled: true,
@@ -1197,535 +777,602 @@ describe("startGatewayPostAttachRuntime", () => {
       },
     };
 
-    await startGatewayPostAttachRuntime({
+    const params = {
       ...createPostAttachParams({
         cfgAtStart: config as never,
         gatewayPluginConfigAtStart: config as never,
       }),
-      providerAuthPrewarm: { enabled: false },
       onPostReadySidecars,
-      onGatewayLifetimeSidecars,
-    });
+      onGatewayLifetimeSidecars: vi.fn<SidecarPublisher>(),
+    };
+    await startGatewayPostAttachRuntime(params);
 
-    const gmailSidecars = onPostReadySidecars.mock.calls[0]?.[0] as
-      | Array<{ stop: () => Promise<void> | void }>
-      | undefined;
-    const lifetimeSidecars = onGatewayLifetimeSidecars.mock.calls[0]?.[0] as
-      | Array<{ stop: () => Promise<void> | void }>
-      | undefined;
-    expect(gmailSidecars).toHaveLength(1);
-    expect(lifetimeSidecars).toHaveLength(2);
+    const gmailSidecars = onPostReadySidecars.mock.calls[0];
+    const lifetimeSidecars = [...publishedGatewayLifetimeSidecars];
+    expect(gmailSidecars).toHaveLength(3);
 
-    await vi.waitFor(() => {
-      expect(hoisted.transcriptsAutoStartService.start).toHaveBeenCalledTimes(1);
-    });
+    await started.promise;
 
     for (const sidecar of gmailSidecars ?? []) {
-      await sidecar.stop();
+      await stopTrackedSidecar(sidecar);
     }
-    expect(hoisted.transcriptsAutoStartService.stop).not.toHaveBeenCalled();
+    expect(transcriptSidecarMocks.transcriptsAutoStartService.stop).not.toHaveBeenCalled();
+    expect(transcriptSidecarMocks.transcriptCapturePolicy.drain).not.toHaveBeenCalled();
 
-    for (const sidecar of lifetimeSidecars ?? []) {
-      await sidecar.stop();
+    for (const sidecar of lifetimeSidecars) {
+      await stopTrackedSidecar(sidecar);
     }
-    expect(hoisted.transcriptsAutoStartService.stop).toHaveBeenCalledTimes(1);
+    expect(transcriptSidecarMocks.transcriptsAutoStartService.stop).toHaveBeenCalledTimes(1);
+    expect(transcriptSidecarMocks.transcriptCapturePolicy.drain).toHaveBeenCalledTimes(1);
+    getGatewayContextLifetime(createPostAttachParams().resolveGatewayContext).abort();
+    expect(transcriptSidecarMocks.transcriptCapturePolicy.resume).not.toHaveBeenCalled();
+    getGatewayContextLifetime(params.resolveGatewayContext).abort();
+    expect(transcriptSidecarMocks.transcriptCapturePolicy.resume).toHaveBeenCalledTimes(1);
   });
 
-  it("cancels delayed provider auth prewarm when the sidecar stops before the timer fires", async () => {
-    vi.useFakeTimers();
-    const log = { info: vi.fn(), warn: vi.fn() };
+  it("starts independent sidecars while channels prepare and retains their shutdown custody", async () => {
+    const channels = createDeferred();
+    const channelsStarted = createDeferred();
+    const accountStartsReleased = createDeferred();
+    const recoveryStarted = createDeferred();
+    const events: string[] = [];
+    const lifetime = new AsyncWorkScope();
+    const trackStartupWork = createDeferredWorkTracker(lifetime);
+    const pluginServices: PluginServicesHandle = {
+      reload: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+    };
+    const onPluginServices = vi.fn();
+    const onSidecarsReady = vi.fn();
+    hoisted.startPluginServices.mockImplementationOnce(async (params) => {
+      events.push("plugin-services");
+      params.onHandle?.(pluginServices);
+      return pluginServices;
+    });
+    hoisted.activateSubagentRegistry.mockImplementationOnce(async () => {
+      recoveryStarted.resolve();
+    });
+    const runtime = await startGatewayPostAttachRuntime(
+      createPostAttachParams({
+        sidecarStartup: "defer",
+        trackStartupWork,
+        startChannels: async () => {
+          events.push("channels-start");
+          channelsStarted.resolve();
+          await channels.promise;
+          events.push("channels-end");
+        },
+        onChannelsStarted: () => {
+          events.push("channels-started");
+          accountStartsReleased.resolve();
+        },
+        onPluginServices,
+        onSidecarsReady,
+      }),
+    );
 
     try {
-      const sidecar = testing.scheduleProviderAuthStatePrewarm({
-        getConfig: () => ({ marker: "current" }) as never,
-        log,
-        delayMs: 1_000,
-        startupWarmEnabled: true,
-      });
-      await vi.dynamicImportSettled();
-      await vi.waitFor(() => {
-        expect(hoisted.setAuthProfileFailureHook).toHaveBeenCalledTimes(1);
-      });
+      await channelsStarted.promise;
+      await waitForGatewayTestState(() => expect(onSidecarsReady).toHaveBeenCalledOnce());
+      await runtime.startupSettled;
+      await recoveryStarted.promise;
+      await accountStartsReleased.promise;
+      expect(events).toEqual(["channels-start", "plugin-services", "channels-started"]);
+      expect(onPluginServices).toHaveBeenCalledOnce();
+      expect(onPluginServices).toHaveBeenLastCalledWith(pluginServices);
 
-      await sidecar.stop();
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(hoisted.warmCurrentProviderAuthStateOffMainThread).not.toHaveBeenCalled();
-
-      const hook = hoisted.setAuthProfileFailureHook.mock.calls[0]?.[0] as (() => void) | undefined;
-      hook?.();
-      await vi.dynamicImportSettled();
-      expect(hoisted.clearCurrentProviderAuthState).not.toHaveBeenCalled();
-      expect(hoisted.warmCurrentProviderAuthStateOffMainThread).not.toHaveBeenCalled();
+      const closed = vi.fn();
+      const closing = lifetime.drain().then(closed);
+      await nextEventLoopTurn();
+      expect(closed).not.toHaveBeenCalled();
+      channels.resolve();
+      await closing;
+      expect(closed).toHaveBeenCalledOnce();
+      expect(events.at(-1)).toBe("channels-end");
     } finally {
-      vi.useRealTimers();
+      channels.resolve();
+      await runtime.startupSettled;
+      await lifetime.drain();
     }
   });
 
-  it("delays explicit provider auth prewarm beyond the early post-ready window", async () => {
-    expect(testing.providerAuthPrewarmStartDelayMs).toBe(5_000);
+  it("does not start plugin services when close begins while scheduling channels", async () => {
+    const channels = createDeferred();
+    let closing = false;
+    const onPluginServices = vi.fn();
+    const onSidecarsReady = vi.fn();
+    const onPostReadySidecars = vi.fn<SidecarPublisher>();
+    const cfg = {
+      hooks: { enabled: true, internal: { enabled: false }, gmail: { account: "me" } },
+    };
+    const startChannels = vi.fn(() => {
+      closing = true;
+      return channels.promise;
+    });
+    const runtime = await startGatewayPostAttachRuntime(
+      createPostAttachParams({
+        sidecarStartup: "defer",
+        cfgAtStart: cfg,
+        gatewayPluginConfigAtStart: cfg,
+        getConfig: () => cfg,
+        onPostReadySidecars,
+        onPluginServices,
+        onSidecarsReady,
+        startChannels,
+        isClosing: () => closing,
+      }),
+    );
+    try {
+      await waitForGatewayTestState(() => expect(startChannels).toHaveBeenCalledOnce());
+      channels.resolve();
+      await runtime.startupSettled;
+      expect(onSidecarsReady).not.toHaveBeenCalled();
+      expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+      expect(onPluginServices).not.toHaveBeenCalled();
+      expect(publishedPostReadySidecars.size).toBe(0);
+      expect(onPostReadySidecars).not.toHaveBeenCalled();
+      expect(hoisted.startGmailWatcherWithLogs).not.toHaveBeenCalled();
+    } finally {
+      channels.resolve();
+      await runtime.startupSettled;
+    }
   });
 
-  it("uses the current provider auth config when the delayed prewarm fires", async () => {
+  it("keeps published service lifetime with its owner during Gateway close", async () => {
+    const actualServices =
+      await vi.importActual<typeof import("../plugins/services.js")>("../plugins/services.js");
+    hoisted.startPluginServices.mockImplementationOnce(actualServices.startPluginServices);
+    const registry = createEmptyPluginRegistry();
+    const siblingStarted = createDeferred();
+    const releaseSibling = createDeferred();
+    const serviceStop = vi.fn();
+    const broadcastPluginEvent = vi.fn();
+    let emit: (() => void) | undefined;
+    registry.services.push(
+      createServiceRegistration(
+        {
+          id: "published-startup-service",
+          start: (context) => {
+            emit = () => context.gatewayEvents?.emit("ready", {}, { scope: "operator.read" });
+            registerPluginHttpRoute({
+              path: "/published-startup-service",
+              auth: "plugin",
+              handler: vi.fn(),
+            });
+          },
+          stop: serviceStop,
+        },
+        { pluginId: "published-startup" },
+      ),
+      createServiceRegistration(
+        {
+          id: "blocked-startup-service",
+          start: () => {
+            siblingStarted.resolve();
+            return releaseSibling.promise;
+          },
+        },
+        { pluginId: "blocked-startup" },
+      ),
+    );
+    let services: PluginServicesHandle | null = null;
+    const generation = createGatewayPluginRuntimeGeneration({
+      getServices: () => services,
+      setServices: (next) => {
+        services = next;
+      },
+    });
+    const onPluginServices = vi.fn((handle: PluginServicesHandle | null) => {
+      generation.setServices(handle);
+    });
+    let closing = false;
+    const base = createPostAttachParams();
+    const sidecarsPromise = startGatewaySidecars({
+      ...sidecarInputs(base),
+      cfg: base.cfgAtStart,
+      pluginRegistry: registry,
+      shouldStartPluginServices: () => !closing,
+      shouldCreatePostReadySidecars: () => false,
+      onPluginServices,
+      broadcastPluginEvent,
+    });
+    try {
+      await siblingStarted.promise;
+      const owner = generation.currentServices();
+      if (!owner) {
+        throw new Error("plugin service owner was not published before startup yielded");
+      }
+      expect(registry.httpRoutes.map((route) => route.path)).toEqual([
+        "/published-startup-service",
+      ]);
+      emit?.();
+      expect(broadcastPluginEvent).toHaveBeenCalledOnce();
+
+      closing = true;
+      releaseSibling.resolve();
+      await sidecarsPromise;
+
+      expect(generation.currentServices()).toBe(owner);
+      expect(onPluginServices).toHaveBeenLastCalledWith(owner);
+      expect(serviceStop).not.toHaveBeenCalled();
+      expect(registry.httpRoutes.map((route) => route.path)).toEqual([
+        "/published-startup-service",
+      ]);
+      emit?.();
+      expect(broadcastPluginEvent).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseSibling.resolve();
+      await sidecarsPromise;
+      await generation.currentServices()?.stop();
+    }
+  });
+
+  it("releases tracked startup after strict timeout while retaining service cleanup", async () => {
     vi.useFakeTimers();
-    const startupCfg = { marker: "startup" } as never;
-    const reloadedCfg = { marker: "reloaded" } as never;
-    const afterFailureCfg = { marker: "after-failure" } as never;
-    let currentCfg = startupCfg;
-    const log = { info: vi.fn(), warn: vi.fn() };
+    const actualServices =
+      await vi.importActual<typeof import("../plugins/services.js")>("../plugins/services.js");
+    hoisted.startPluginServices.mockImplementationOnce(actualServices.startPluginServices);
+    const startupEntered = createDeferred();
+    const startup = createDeferred();
+    const cleanup = createDeferred();
+    const serviceStop = vi.fn(() => cleanup.promise);
+    const registry = createEmptyPluginRegistry();
+    registry.services.push(
+      createServiceRegistration(
+        {
+          id: "retained-startup-cleanup",
+          start: () => {
+            startupEntered.resolve();
+            return startup.promise;
+          },
+          stop: serviceStop,
+        },
+        { pluginId: "retained-startup-cleanup" },
+      ),
+    );
+    const publishedOwner: { current: PluginServicesHandle | null } = { current: null };
+    const generation = createGatewayPluginRuntimeGeneration({
+      getServices: () => publishedOwner.current,
+      setServices: (handle) => {
+        publishedOwner.current = handle;
+      },
+    });
+    const connectionWork = new GatewayConnectionWork();
+    const base = createPostAttachParams();
+    const operation = Promise.resolve().then(() =>
+      startGatewaySidecars({
+        ...sidecarInputs(base),
+        cfg: base.cfgAtStart,
+        pluginRegistry: registry,
+        shouldCreatePostReadySidecars: () => false,
+        onPluginServices: (handle) => {
+          generation.setServices(handle);
+        },
+      }),
+    );
+    const starting = connectionWork.track(() => operation);
+    let replacing: Promise<unknown> | undefined;
+    let draining: Promise<void> | undefined;
+    let finalCleanup: Promise<void> | undefined;
 
     try {
-      testing.scheduleProviderAuthStatePrewarm({
-        getConfig: () => currentCfg,
-        log,
-        delayMs: 0,
-        startupWarmEnabled: true,
-      });
-      currentCfg = reloadedCfg;
-      await vi.dynamicImportSettled();
-      await vi.waitFor(() => {
-        expect(hoisted.setAuthProfileFailureHook).toHaveBeenCalledTimes(1);
+      await startupEntered.promise;
+      const owner = generation.currentServices();
+      if (!owner) {
+        throw new Error("plugin service owner was not published before startup yielded");
+      }
+      replacing = owner
+        .stop({
+          strict: true,
+          deadlineAtMs: Date.now() + actualServices.PLUGIN_SERVICE_REPLACEMENT_STOP_TIMEOUT_MS,
+        })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(actualServices.PLUGIN_SERVICE_REPLACEMENT_STOP_TIMEOUT_MS);
+      expect(await replacing).toBeInstanceOf(AggregateError);
+      expect(serviceStop).not.toHaveBeenCalled();
+      startup.resolve();
+
+      let drained = false;
+      draining = connectionWork.drain().then(() => {
+        drained = true;
       });
       await vi.advanceTimersByTimeAsync(0);
-      await vi.waitFor(() => {
-        expect(hoisted.warmCurrentProviderAuthStateOffMainThread).toHaveBeenCalledTimes(1);
+      expect(drained).toBe(true);
+      expect(serviceStop).toHaveBeenCalledOnce();
+      expect(generation.currentServices()).toBe(owner);
+
+      let cleanupSettled = false;
+      finalCleanup = owner.stop().then(() => {
+        cleanupSettled = true;
       });
-
-      const hook = hoisted.setAuthProfileFailureHook.mock.calls[0]?.[0] as (() => void) | undefined;
-      if (!hook) {
-        throw new Error("Expected provider auth failure hook to be registered");
-      }
-
-      hook();
-      currentCfg = afterFailureCfg;
-      hook();
-      expect(hoisted.warmCurrentProviderAuthStateOffMainThread).toHaveBeenCalledTimes(1);
-      expect(hoisted.clearCurrentProviderAuthState).toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(1_000);
-      await vi.waitFor(() => {
-        expect(hoisted.warmCurrentProviderAuthStateOffMainThread).toHaveBeenCalledTimes(2);
-      });
-      expect(hoisted.warmCurrentProviderAuthStateOffMainThread.mock.calls[0]?.[0]).toBe(
-        reloadedCfg,
-      );
-      expect(hoisted.warmCurrentProviderAuthStateOffMainThread.mock.calls[1]?.[0]).toBe(
-        afterFailureCfg,
-      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cleanupSettled).toBe(false);
+      expect(serviceStop).toHaveBeenCalledOnce();
+      cleanup.resolve();
+      await finalCleanup;
+      expect(cleanupSettled).toBe(true);
+      expect(serviceStop).toHaveBeenCalledOnce();
     } finally {
-      vi.useRealTimers();
+      startup.resolve();
+      cleanup.resolve();
+      await Promise.allSettled([starting, replacing, draining, finalCleanup]);
+      await generation.currentServices()?.stop();
     }
   });
 
-  it("starts channels when channel startup is enabled", async () => {
-    await withEnvAsync(
-      {
-        OPENCLAW_SKIP_CHANNELS: undefined,
-        OPENCLAW_SKIP_PROVIDERS: undefined,
-      },
-      async () => {
-        const startChannels = vi.fn(async () => {});
-
-        await startGatewaySidecars({
-          cfg: {
-            hooks: { internal: { enabled: false } },
-            agents: { defaults: { model: "openai/gpt-5.4" } },
-          } as never,
-          pluginRegistry: createPostAttachParams().pluginRegistry,
-          defaultWorkspaceDir: "/tmp/openclaw-workspace",
-          deps: {} as never,
-          startChannels,
-          log: { warn: vi.fn() },
-          logHooks: {
-            info: vi.fn(),
-            warn: vi.fn(),
-            error: vi.fn(),
-          },
-          logChannels: {
-            info: vi.fn(),
-            error: vi.fn(),
-          },
-        });
-
-        expect(startChannels).toHaveBeenCalledTimes(1);
-      },
+  it("publishes the actual plugin cleanup owner before service startup", async () => {
+    const actualServices =
+      await vi.importActual<typeof import("../plugins/services.js")>("../plugins/services.js");
+    const registry = createEmptyPluginRegistry();
+    const start = vi.fn();
+    registry.services.push(
+      createServiceRegistration(
+        { id: "close-before-start", start },
+        { pluginId: "close-before-start" },
+      ),
     );
-  });
-
-  it("starts and reports plugin services after channel startup completes", async () => {
-    await withEnvAsync(
-      { OPENCLAW_SKIP_CHANNELS: undefined, OPENCLAW_SKIP_PROVIDERS: undefined },
-      async () => {
-        let releaseChannels: (() => void) | undefined;
-        const events: string[] = [];
-        const pluginServices: PluginServicesHandle = { stop: vi.fn(async () => {}) };
-        const onPluginServices = vi.fn();
-        const onSidecarsReady = vi.fn();
-        const startChannels = vi.fn(
-          () =>
-            new Promise<void>((resolve) => {
-              events.push("channels-start");
-              releaseChannels = () => {
-                events.push("channels-end");
-                resolve();
-              };
-            }),
-        );
-        hoisted.startPluginServices.mockImplementationOnce(async () => {
-          events.push("plugin-services");
-          return pluginServices;
-        });
-
-        await startGatewayPostAttachRuntime({
-          ...createPostAttachParams({
-            sidecarStartup: "defer",
-            onChannelsStarted: async () => {
-              events.push("channels-started");
-            },
-            onPluginServices,
-            onSidecarsReady,
-          }),
-          startChannels,
-        });
-
-        await vi.waitFor(() => {
-          expect(startChannels).toHaveBeenCalledTimes(1);
-        });
-        expect(hoisted.startPluginServices).not.toHaveBeenCalled();
-        expect(onPluginServices).not.toHaveBeenCalled();
-        expect(onSidecarsReady).not.toHaveBeenCalled();
-
-        if (!releaseChannels) {
-          throw new Error("Expected channel startup release callback to be initialized");
-        }
-        releaseChannels();
-        await vi.waitFor(() => {
-          expect(hoisted.startPluginServices).toHaveBeenCalledTimes(1);
-          expect(onPluginServices).toHaveBeenCalledWith(pluginServices);
-          expect(onSidecarsReady).toHaveBeenCalledTimes(1);
-        });
-        expect(events).toEqual([
-          "channels-start",
-          "channels-end",
-          "channels-started",
-          "plugin-services",
-        ]);
-        expect(onPluginServices).toHaveBeenCalledTimes(1);
-      },
+    let actualOwner: PluginServicesHandle | undefined;
+    hoisted.startPluginServices.mockImplementationOnce((params) =>
+      actualServices.startPluginServices({
+        ...params,
+        onHandle: (handle) => {
+          actualOwner = handle;
+          params.onHandle?.(handle);
+        },
+      }),
     );
-  });
-
-  it("does not start plugin services after deferred close starts during channel startup", async () => {
-    await withEnvAsync(
-      { OPENCLAW_SKIP_CHANNELS: undefined, OPENCLAW_SKIP_PROVIDERS: undefined },
-      async () => {
-        let closing = false;
-        let releaseChannels: (() => void) | undefined;
-        const onPluginServices = vi.fn();
-        const onSidecarsReady = vi.fn();
-        const startChannels = vi.fn(
-          () =>
-            new Promise<void>((resolve) => {
-              releaseChannels = resolve;
-            }),
-        );
-
-        await startGatewayPostAttachRuntime({
-          ...createPostAttachParams({
-            sidecarStartup: "defer",
-            onPluginServices,
-            onSidecarsReady,
-          }),
-          startChannels,
-          isClosing: () => closing,
-        });
-
-        await vi.waitFor(() => {
-          expect(startChannels).toHaveBeenCalledTimes(1);
-        });
+    let closing = false;
+    let stopping: ReturnType<PluginServicesHandle["stop"]> | undefined;
+    const onPluginServices = vi.fn((handle: PluginServicesHandle | null) => {
+      if (handle && handle === actualOwner) {
         closing = true;
-
-        if (!releaseChannels) {
-          throw new Error("Expected channel startup release callback to be initialized");
-        }
-        releaseChannels();
-
-        await vi.waitFor(() => {
-          expect(onSidecarsReady).toHaveBeenCalledTimes(1);
-        });
-        expect(hoisted.startPluginServices).not.toHaveBeenCalled();
-        expect(onPluginServices).toHaveBeenCalledWith(null);
-      },
-    );
-  });
-
-  it("stops plugin services that finish starting after deferred close begins", async () => {
-    await withEnvAsync(
-      { OPENCLAW_SKIP_CHANNELS: undefined, OPENCLAW_SKIP_PROVIDERS: undefined },
-      async () => {
-        let shouldStartPluginServices = true;
-        let releasePluginServices: (() => void) | undefined;
-        const pluginServices: PluginServicesHandle = { stop: vi.fn(async () => {}) };
-        const onPluginServices = vi.fn();
-        hoisted.startPluginServices.mockImplementationOnce(
-          async () =>
-            (await new Promise<typeof pluginServices>((resolve) => {
-              releasePluginServices = () => resolve(pluginServices);
-            })) as never,
-        );
-
-        const sidecarsPromise = startGatewaySidecars({
-          cfg: { hooks: { internal: { enabled: false } } } as never,
-          pluginRegistry: createPostAttachParams().pluginRegistry,
-          defaultWorkspaceDir: "/tmp/openclaw-workspace",
-          deps: {} as never,
-          startChannels: vi.fn(async () => {}),
-          shouldStartPluginServices: () => shouldStartPluginServices,
-          onPluginServices,
-          log: { warn: vi.fn() },
-          logHooks: {
-            info: vi.fn(),
-            warn: vi.fn(),
-            error: vi.fn(),
-          },
-          logChannels: {
-            info: vi.fn(),
-            error: vi.fn(),
-          },
-        });
-
-        await vi.waitFor(() => {
-          expect(hoisted.startPluginServices).toHaveBeenCalledTimes(1);
-        });
-        shouldStartPluginServices = false;
-
-        if (!releasePluginServices) {
-          throw new Error("Expected plugin service release callback to be initialized");
-        }
-        releasePluginServices();
-        await expect(sidecarsPromise).resolves.toMatchObject({ pluginServices: null });
-
-        expect(pluginServices.stop).toHaveBeenCalledTimes(1);
-        expect(onPluginServices).toHaveBeenCalledWith(null);
-      },
-    );
-  });
-
-  it("returns plugin services already reported by deferred sidecars", async () => {
-    await withEnvAsync(
-      { OPENCLAW_SKIP_CHANNELS: undefined, OPENCLAW_SKIP_PROVIDERS: undefined },
-      async () => {
-        let releaseStartupLog: (() => void) | undefined;
-        let releaseChannels: (() => void) | undefined;
-        const pluginServices = { stop: vi.fn(async () => {}) } as never;
-        const onPluginServices = vi.fn();
-        const onSidecarsReady = vi.fn();
-        const logGatewayStartup = vi.fn(
-          () =>
-            new Promise<void>((resolve) => {
-              releaseStartupLog = resolve;
-            }),
-        );
-        const startChannels = vi.fn(
-          () =>
-            new Promise<void>((resolve) => {
-              releaseChannels = resolve;
-            }),
-        );
-        hoisted.startPluginServices.mockResolvedValueOnce(pluginServices);
-
-        const runtimePromise = startGatewayPostAttachRuntime(
-          {
-            ...createPostAttachParams({
-              sidecarStartup: "defer",
-              onPluginServices,
-              onSidecarsReady,
-            }),
-            startChannels,
-          },
-          createPostAttachRuntimeDeps({
-            logGatewayStartup,
-            startGatewaySidecars,
-          }),
-        );
-
-        await vi.waitFor(() => {
-          expect(startChannels).toHaveBeenCalledTimes(1);
-        });
-
-        if (!releaseChannels) {
-          throw new Error("Expected channel startup release callback to be initialized");
-        }
-        releaseChannels();
-        await vi.waitFor(() => {
-          expect(onPluginServices).toHaveBeenCalledWith(pluginServices);
-        });
-
-        if (!releaseStartupLog) {
-          throw new Error("Expected startup log release callback to be initialized");
-        }
-        releaseStartupLog();
-        await expect(runtimePromise).resolves.toMatchObject({ pluginServices });
-        await vi.waitFor(() => {
-          expect(onSidecarsReady).toHaveBeenCalledTimes(1);
-        });
-      },
-    );
-  });
-
-  it("emits a startup trace span when channel startup is skipped", async () => {
-    const trace = createStartupTraceRecorder();
-    const logChannels = { info: vi.fn(), error: vi.fn() };
-
-    await withEnvAsync(
-      { OPENCLAW_SKIP_CHANNELS: "1", OPENCLAW_SKIP_PROVIDERS: undefined },
-      async () => {
-        await startGatewaySidecars({
-          cfg: { hooks: { internal: { enabled: false } } } as never,
-          pluginRegistry: createPostAttachParams().pluginRegistry,
-          defaultWorkspaceDir: "/tmp/openclaw-workspace",
-          deps: {} as never,
-          startChannels: vi.fn(async () => {}),
-          log: { warn: vi.fn() },
-          logHooks: {
-            info: vi.fn(),
-            warn: vi.fn(),
-            error: vi.fn(),
-          },
-          logChannels,
-          startupTrace: trace.startupTrace,
-        });
-      },
-    );
-
-    expect(trace.measures).toContain("sidecars.channels");
-    expect(trace.measures).toContain("sidecars.channel-skip");
-    expect(logChannels.info).toHaveBeenCalledWith(
-      "skipping channel start (OPENCLAW_SKIP_CHANNELS=1 or OPENCLAW_SKIP_PROVIDERS=1)",
-    );
-  });
-
-  it("marks startup main-session orphans before channel startup", async () => {
-    const events: string[] = [];
-    let releaseMarking: (() => void) | undefined;
-    const startChannels = vi.fn(async () => {
-      events.push("channels");
+        stopping = handle.stop();
+      }
     });
-    hoisted.markStartupOrphanedMainSessionsForRecovery.mockImplementationOnce(
-      async () =>
-        await new Promise<{ marked: number; skipped: number }>((resolve) => {
-          events.push("main-session-mark:start");
-          releaseMarking = () => {
-            events.push("main-session-mark:done");
-            resolve({ marked: 1, skipped: 0 });
-          };
-        }),
-    );
-
-    const sidecars = startGatewaySidecars({
-      cfg: { hooks: { internal: { enabled: false } } } as never,
-      pluginRegistry: createPostAttachParams().pluginRegistry,
-      defaultWorkspaceDir: "/tmp/openclaw-workspace",
-      deps: {} as never,
-      startChannels,
-      log: { warn: vi.fn() },
-      logHooks: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-      },
-      logChannels: {
-        info: vi.fn(),
-        error: vi.fn(),
-      },
-    });
-
-    await vi.waitFor(() => {
-      expect(events).toEqual(["main-session-mark:start"]);
-    });
-    expect(startChannels).not.toHaveBeenCalled();
-
-    if (!releaseMarking) {
-      throw new Error("Expected marker release callback to be initialized");
-    }
-    releaseMarking();
-    await sidecars;
-
-    expect(events).toEqual(["main-session-mark:start", "main-session-mark:done", "channels"]);
-    expect(startChannels).toHaveBeenCalledTimes(1);
-    expect(hoisted.scheduleRestartAbortedMainSessionRecovery).not.toHaveBeenCalled();
-  });
-
-  it("logs startup main-session marker failures and still starts channels", async () => {
-    const log = { warn: vi.fn() };
-    const startChannels = vi.fn(async () => {});
-    hoisted.markStartupOrphanedMainSessionsForRecovery.mockRejectedValueOnce(
-      new Error("store unreadable"),
-    );
 
     await startGatewaySidecars({
-      cfg: { hooks: { internal: { enabled: false } } } as never,
-      pluginRegistry: createPostAttachParams().pluginRegistry,
-      defaultWorkspaceDir: "/tmp/openclaw-workspace",
-      deps: {} as never,
-      startChannels,
-      log,
-      logHooks: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-      },
-      logChannels: {
-        info: vi.fn(),
-        error: vi.fn(),
-      },
+      cfg: {},
+      pluginRegistry: registry,
+      shouldStartPluginServices: () => !closing,
+      shouldCreatePostReadySidecars: () => !closing,
+      onPluginServices,
     });
 
-    expect(log.warn).toHaveBeenCalledWith(
-      "main-session startup orphan marking failed before channel startup: Error: store unreadable",
-    );
-    expect(hoisted.scheduleRestartAbortedMainSessionRecovery).not.toHaveBeenCalled();
-    expect(startChannels).toHaveBeenCalledTimes(1);
+    await stopping;
+    expect(hoisted.startPluginServices).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+    expect(onPluginServices).toHaveBeenCalledOnce();
   });
 
-  it("emits a sidecar readiness summary in startup trace details", async () => {
+  it.each(["close", "reload"] as const)(
+    "does not start services when %s begins during lazy loading",
+    async (action) => {
+      const actualServices =
+        await vi.importActual<typeof import("../plugins/services.js")>("../plugins/services.js");
+      const registry = createEmptyPluginRegistry();
+      const service = { id: "admission", start: vi.fn(), stop: vi.fn() };
+      registry.services.push(createServiceRegistration(service, { pluginId: "admission" }));
+      const scheduler = createTestGatewayScheduler(vi.isFakeTimers() ? "fake-timers" : undefined);
+      hoisted.startPluginServices.mockImplementationOnce(actualServices.startPluginServices);
+      let closing = false;
+      const generation = createGatewayPluginRuntimeGeneration({
+        getServices: () => null,
+        setServices: () => {},
+      });
+      const onPluginServices = vi.fn<(handle: PluginServicesHandle | null) => void>();
+      const trace = createStartupTraceRecorder();
+      const runtime = await startWithMockedRuntime({
+        scheduler,
+        sidecarStartup: "defer",
+        pluginRegistry: registry,
+        onPluginServices,
+        isClosing: () => closing,
+        shouldStartPluginServices: () => generation.getReloadStatus() === undefined,
+        startupTrace: {
+          ...trace.startupTrace,
+          measure: async <T>(name: string, run: () => T | Promise<T>) => {
+            const operation = run();
+            if (name === "sidecars.plugin-services") {
+              if (action === "close") {
+                closing = true;
+              } else {
+                generation.setReloadStatus({ phase: "reloading", pluginIds: ["admission"] });
+              }
+            }
+            return await operation;
+          },
+        },
+      });
+      try {
+        await runtime.startupSettled;
+        expect(service.start).not.toHaveBeenCalled();
+        expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+        expect(onPluginServices).not.toHaveBeenCalled();
+      } finally {
+        await runtime.startupSettled;
+        for (const [handle] of onPluginServices.mock.calls) {
+          await handle?.stop();
+        }
+      }
+    },
+  );
+
+  it("reaches readiness without loading request-owned agent runtimes", async () => {
+    const onSidecarsReady = vi.fn();
+    await startGatewayPostAttachRuntime({ ...createPostAttachParams(), onSidecarsReady });
+
+    expect(onSidecarsReady).toHaveBeenCalledOnce();
+    expect(hoisted.loadEmbeddedAgentRuntime).not.toHaveBeenCalled();
+    expect(hoisted.loadSessionUpdatesRuntime).not.toHaveBeenCalled();
+  });
+
+  it("prepares the model runtime with the active Gateway plugin registry", async () => {
+    const pluginRegistry = createPostAttachParams().pluginRegistry;
+    hoisted.refreshPreparedModelRuntimeSnapshots.mockImplementationOnce(async () => {
+      expect(getPluginRuntimeGatewayRequestScope()?.pluginRegistry).toBe(pluginRegistry);
+    });
+
+    await startGatewaySidecars({
+      pluginRegistry,
+    });
+
+    expect(hoisted.refreshPreparedModelRuntimeSnapshots).toHaveBeenCalledOnce();
+    expect(getPluginRuntimeGatewayRequestScope()).toBeUndefined();
+  });
+
+  it.each(["model", "connection"] as const)(
+    "prepares request runtimes concurrently and keeps readiness blocked on %s",
+    async (lastRuntime) => {
+      const gates = {
+        model: createDeferred(),
+        connection: createDeferred(),
+      };
+      const started = {
+        model: createDeferred(),
+        connection: createDeferred(),
+      };
+      const completed = {
+        model: createDeferred(),
+        connection: createDeferred(),
+      };
+      const prepare = async (name: keyof typeof gates) => {
+        started[name].resolve();
+        await gates[name].promise;
+        completed[name].resolve();
+      };
+      hoisted.refreshPreparedModelRuntimeSnapshots.mockImplementationOnce(() => prepare("model"));
+      const trace = createStartupTraceRecorder();
+      const startChannels = vi.fn(async () => {});
+      const onSidecarsReady = vi.fn();
+      const startup = startGatewayPostAttachRuntime({
+        ...createPostAttachParams(),
+        startChannels,
+        onSidecarsReady,
+        startupTrace: {
+          ...trace.startupTrace,
+          measure: async (name, run) => {
+            if (name === "sidecars.connection-runtime") {
+              await prepare("connection");
+            }
+            return trace.startupTrace.measure(name, run);
+          },
+        },
+      });
+
+      try {
+        await awaitGateBeforeSettlement(
+          Promise.all(Object.values(started).map((gate) => gate.promise)),
+          startup,
+          "startup settled before all request runtimes started",
+        );
+        expect(startChannels).not.toHaveBeenCalled();
+        expect(onSidecarsReady).not.toHaveBeenCalled();
+        for (const name of ["model", "connection"] as const) {
+          if (name !== lastRuntime) {
+            gates[name].resolve();
+            await completed[name].promise;
+          }
+        }
+        await vi.dynamicImportSettled();
+        expect(startChannels).not.toHaveBeenCalled();
+        expect(onSidecarsReady).not.toHaveBeenCalled();
+
+        gates[lastRuntime].resolve();
+        await startup;
+        await vi.dynamicImportSettled();
+        expect(startChannels).toHaveBeenCalledOnce();
+        expect(onSidecarsReady).toHaveBeenCalledOnce();
+        expect(trace.measures).toContain("sidecars.connection-runtime");
+      } finally {
+        for (const gate of Object.values(gates)) {
+          gate.resolve();
+        }
+        await Promise.allSettled([startup]);
+      }
+    },
+  );
+
+  it("joins pending request imports after preparation fails and preserves the model failure", async () => {
+    const model = createDeferred();
+    const connection = createDeferred();
+    const modelStarted = createDeferred();
+    const connectionStarted = createDeferred();
+    const modelFailure = new Error("model preparation failed");
+    hoisted.refreshPreparedModelRuntimeSnapshots.mockImplementationOnce(() => {
+      modelStarted.resolve();
+      return model.promise;
+    });
     const trace = createStartupTraceRecorder();
-
-    await startGatewayPostAttachRuntime({
-      ...createPostAttachParams({
-        startupTrace: trace.startupTrace,
-      }),
+    const startChannels = vi.fn(async () => {});
+    const onSidecarsReady = vi.fn();
+    let settled = false;
+    const startup = startGatewayPostAttachRuntime({
+      ...createPostAttachParams(),
+      startChannels,
+      onSidecarsReady,
+      startupTrace: {
+        ...trace.startupTrace,
+        measure: async (name, run) => {
+          if (name === "sidecars.connection-runtime") {
+            connectionStarted.resolve();
+            await connection.promise;
+          }
+          return trace.startupTrace.measure(name, run);
+        },
+      },
     });
+    const outcome = startup.then(
+      () => {
+        settled = true;
+        return undefined;
+      },
+      (error: unknown) => {
+        settled = true;
+        return error;
+      },
+    );
 
-    expect(trace.marks).toContain("sidecars.ready");
-    expect(trace.details).toContainEqual({
-      name: "sidecars.ready",
-      metrics: [
-        ["loadedPluginCount", 2],
-        ["postReadySidecarCount", 1],
-      ],
-    });
+    try {
+      await awaitGateBeforeSettlement(
+        Promise.all([modelStarted.promise, connectionStarted.promise]),
+        startup,
+        "startup settled before all request runtimes started",
+      );
+      model.reject(modelFailure);
+      await vi.dynamicImportSettled();
+      expect(settled).toBe(false);
+      connection.resolve();
+      expect(await outcome).toBe(modelFailure);
+      expect(startChannels).not.toHaveBeenCalled();
+      expect(onSidecarsReady).not.toHaveBeenCalled();
+    } finally {
+      model.resolve();
+      connection.resolve();
+      await outcome;
+    }
   });
 
-  it("stops post-ready sidecars registered after close started", () => {
-    const postReadySidecar = { stop: vi.fn() };
-
-    testing.stopPostReadySidecarsAfterCloseStarted({
-      postReadySidecars: [postReadySidecar],
-      closeStarted: true,
-    });
-
-    expect(postReadySidecar.stop).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps post-ready sidecars running when close has not started", () => {
-    const postReadySidecar = { stop: vi.fn() };
-
-    testing.stopPostReadySidecarsAfterCloseStarted({
-      postReadySidecars: [postReadySidecar],
-      closeStarted: false,
-    });
-
-    expect(postReadySidecar.stop).not.toHaveBeenCalled();
+  it("does not start channels when close begins during deferred sidecar preparation", async () => {
+    const modelRuntime = createDeferred();
+    let closing = false;
+    hoisted.refreshPreparedModelRuntimeSnapshots.mockReturnValueOnce(modelRuntime.promise);
+    const params = createPostAttachParams({ sidecarStartup: "defer", isClosing: () => closing });
+    const onChannelsStarted = vi.fn();
+    const runtime = await startGatewayPostAttachRuntime({ ...params, onChannelsStarted });
+    try {
+      await waitForGatewayTestState(() =>
+        expect(hoisted.refreshPreparedModelRuntimeSnapshots).toHaveBeenCalledOnce(),
+      );
+      closing = true;
+      modelRuntime.resolve();
+      await expect(runtime.startupSettled).resolves.toBeUndefined();
+      expect(params.startChannels).not.toHaveBeenCalled();
+      expect(onChannelsStarted).not.toHaveBeenCalled();
+      expect(params.unlockStartupMethods).not.toHaveBeenCalled();
+    } finally {
+      modelRuntime.resolve();
+      await runtime.startupSettled;
+    }
   });
 
   it("runs Gmail watcher after sidecars are ready", async () => {
@@ -1739,35 +1386,28 @@ describe("startGatewayPostAttachRuntime", () => {
           resolveWatcher = resolve;
         }),
     );
-    const onPostReadySidecars = vi.fn();
+    let sidecarStartReturned = false;
+    const onPostReadySidecars = vi.fn<SidecarPublisher>();
     const log = { warn: vi.fn() };
 
     const result = await startGatewaySidecars({
       cfg: {
         hooks: { enabled: true, internal: { enabled: false }, gmail: { account: "me" } },
       } as never,
-      pluginRegistry: createPostAttachParams().pluginRegistry,
-      defaultWorkspaceDir: "/tmp/openclaw-workspace",
-      deps: {} as never,
-      startChannels: vi.fn(async () => {}),
+      onPostReadySidecars: (...sidecars) => {
+        expect(sidecarStartReturned).toBe(false);
+        onPostReadySidecars(...sidecars);
+      },
       log,
-      logHooks: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-      },
-      logChannels: {
-        info: vi.fn(),
-        error: vi.fn(),
-      },
     });
+    sidecarStartReturned = true;
 
-    expect(result.postReadySidecars).toHaveLength(1);
+    expect(result).toBe(3);
+    expect(publishedPostReadySidecars.size).toBe(3);
     expect(hoisted.startGmailWatcherWithLogs).not.toHaveBeenCalled();
-    onPostReadySidecars(result.postReadySidecars);
-    expect(onPostReadySidecars).toHaveBeenCalledWith(result.postReadySidecars);
+    expect(onPostReadySidecars).toHaveBeenCalledWith(...publishedPostReadySidecars);
 
-    await vi.waitFor(() => {
+    await waitForGatewayTestState(() => {
       expect(hoisted.startGmailWatcherWithLogs).toHaveBeenCalledTimes(1);
     });
     expect(watcherSignal?.aborted).toBe(false);
@@ -1776,41 +1416,163 @@ describe("startGatewayPostAttachRuntime", () => {
     if (!resolveWatcher) {
       throw new Error("Expected gmail watcher resolver to be initialized");
     }
-    await result.postReadySidecars[0]?.stop();
+    const postReadySidecars = [...publishedPostReadySidecars];
+    for (const sidecar of postReadySidecars) {
+      await stopTrackedSidecar(sidecar);
+    }
     expect(watcherSignal?.aborted).toBe(true);
     resolveWatcher();
   });
 
-  it("logs post-ready Gmail watcher failures without delaying sidecar readiness", async () => {
-    const log = { warn: vi.fn() };
-    hoisted.startGmailWatcherWithLogs.mockRejectedValueOnce(new Error("boom"));
-
-    const result = await startGatewaySidecars({
-      cfg: {
-        hooks: { enabled: true, internal: { enabled: false }, gmail: { account: "me" } },
-      } as never,
-      pluginRegistry: createPostAttachParams().pluginRegistry,
-      defaultWorkspaceDir: "/tmp/openclaw-workspace",
-      deps: {} as never,
-      startChannels: vi.fn(async () => {}),
-      log,
-      logHooks: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
+  it("retires queued producers before received work permits sidecar cleanup", async () => {
+    vi.useFakeTimers();
+    const postReadyWork = createDeferred();
+    const received = createDeferred();
+    const connectionWork = new GatewayConnectionWork();
+    const events: string[] = [];
+    const cleanupOwner = {
+      stop: vi.fn(() => {
+        events.push("cleanup");
+      }),
+    };
+    const config: OpenClawConfig = {
+      hooks: {
+        enabled: true,
+        internal: { enabled: false },
+        gmail: { account: "fixture@example.test", model: "openai/gpt-5.4" },
       },
-      logChannels: {
-        info: vi.fn(),
-        error: vi.fn(),
+      transcripts: {
+        autoStart: [{ providerId: "discord-voice", guildId: "g", channelId: "c" }],
+      },
+    };
+    hoisted.hasInternalHookListeners.mockReturnValueOnce(true);
+    hoisted.resolveHooksGmailModel.mockReturnValueOnce({ provider: "openai", model: "gpt-5.4" });
+    const trackStartupWork = createDeferredWorkTracker(connectionWork);
+    const params = createPostAttachParams({
+      cfgAtStart: config,
+      gatewayPluginConfigAtStart: config,
+      sidecarStartup: "defer",
+      isClosing: () => connectionWork.isClosing,
+      waitForPostReadyWork: () => postReadyWork.promise,
+      trackStartupWork,
+    });
+    const runtime = await startGatewayPostAttachRuntime(params, createPostAttachRuntimeDeps());
+    let closing: Promise<void> | undefined;
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      await runtime.startupSettled;
+      adoptSidecars(publishedGatewayLifetimeSidecars, [cleanupOwner]);
+      void connectionWork.track(async () => {
+        events.push("received");
+        await received.promise;
+        events.push("received-completed");
+      });
+      connectionWork.beginClose();
+      await runtime.stopGatewayUpdateCheck();
+      closing = connectionWork.drain().then(async () => {
+        events.push("drained");
+        await stopTrackedSidecars(publishedGatewayLifetimeSidecars);
+        await stopTrackedSidecars(publishedPostReadySidecars);
+      });
+      postReadyWork.resolve();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.dynamicImportSettled();
+
+      expect.soft(hoisted.startGmailWatcherWithLogs).not.toHaveBeenCalled();
+      expect.soft(hoisted.loadModelCatalog).not.toHaveBeenCalled();
+      expect.soft(transcriptSidecarMocks.transcriptsAutoStartService.start).not.toHaveBeenCalled();
+      expect.soft(hoisted.triggerInternalHook).not.toHaveBeenCalled();
+      expect.soft(params.log.warn).not.toHaveBeenCalled();
+      expect.soft(params.logHooks.warn).not.toHaveBeenCalled();
+      expect(events).toEqual(["received"]);
+      expect(cleanupOwner.stop).not.toHaveBeenCalled();
+
+      received.resolve();
+      await closing;
+      expect(events).toEqual(["received", "received-completed", "drained", "cleanup"]);
+      expect(getActiveGatewayRootWorkCount()).toBe(0);
+    } finally {
+      postReadyWork.resolve();
+      received.resolve();
+      await runtime.startupSettled;
+      await closing;
+      await runtime.stopGatewayUpdateCheck();
+      await stopTrackedSidecars(publishedGatewayLifetimeSidecars);
+      await stopTrackedSidecars(publishedPostReadySidecars);
+      await connectionWork.drain();
+    }
+  });
+
+  it("rechecks a queued Control UI producer after suspension admission resumes", async () => {
+    vi.useFakeTimers();
+    const suspension = tryBeginGatewaySuspendAdmission(() => {});
+    expect(suspension?.commit()).toBe(true);
+    const postReadyWork = createDeferred();
+    let closing = false;
+    const startAssets = vi.fn(async () => {});
+    const stopAssets = vi.fn(async () => {});
+    const runtime = await startWithMockedRuntime({
+      sidecarStartup: "defer",
+      isClosing: () => closing,
+      waitForPostReadyWork: () => postReadyWork.promise,
+      controlUiRootLifecycle: {
+        state: { kind: "preparing" },
+        setEnabled: vi.fn(),
+        start: startAssets,
+        stop: stopAssets,
       },
     });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(startAssets).not.toHaveBeenCalled();
+      closing = true;
+      suspension?.release();
+      await vi.advanceTimersByTimeAsync(100);
+      await runtime.startupSettled;
+      expect(startAssets).not.toHaveBeenCalled();
+      expect(stopAssets).not.toHaveBeenCalled();
+    } finally {
+      suspension?.release();
+      postReadyWork.resolve();
+      await vi.advanceTimersByTimeAsync(100);
+      await runtime.startupSettled;
+      await runtime.stopGatewayUpdateCheck();
+      await stopTrackedSidecars(publishedGatewayLifetimeSidecars);
+    }
+    expect(stopAssets).toHaveBeenCalledOnce();
+  });
 
-    expect(result.postReadySidecars).toHaveLength(1);
-    await vi.waitFor(() => {
-      expect(log.warn).toHaveBeenCalledWith(
-        "sidecars.gmail-watch failed after gateway ready: Error: boom",
+  it("reports an admitted startup hook failure during close before its sidecar stops", async () => {
+    vi.useFakeTimers();
+    const hook = createDeferred();
+    const failure = new Error("admitted startup hook failed");
+    let closing = false;
+    hoisted.hasInternalHookListeners.mockReturnValueOnce(true);
+    hoisted.triggerInternalHook.mockReturnValueOnce(hook.promise);
+    const params = createPostAttachParams();
+    await startGatewaySidecars({
+      ...sidecarInputs(params),
+      cfg: params.cfgAtStart,
+      startChannels: params.startChannels,
+      shouldCreatePostReadySidecars: () => !closing,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(250);
+      expect(hoisted.triggerInternalHook).toHaveBeenCalledOnce();
+      closing = true;
+      hook.reject(failure);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(params.logHooks.warn).toHaveBeenCalledExactlyOnceWith(
+        `gateway startup hook failed: ${String(failure)}`,
       );
-    });
+    } finally {
+      hook.resolve();
+      await Promise.allSettled([hook.promise]);
+      const postReadySidecars = [...publishedPostReadySidecars];
+      for (const sidecar of postReadySidecars) {
+        await stopTrackedSidecar(sidecar);
+      }
+    }
   });
 
   it("cancels a post-ready Gmail watcher before the immediate starts", async () => {
@@ -1818,472 +1580,754 @@ describe("startGatewayPostAttachRuntime", () => {
       cfg: {
         hooks: { enabled: true, internal: { enabled: false }, gmail: { account: "me" } },
       } as never,
-      pluginRegistry: createPostAttachParams().pluginRegistry,
-      defaultWorkspaceDir: "/tmp/openclaw-workspace",
-      deps: {} as never,
-      startChannels: vi.fn(async () => {}),
-      log: { warn: vi.fn() },
-      logHooks: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-      },
-      logChannels: {
-        info: vi.fn(),
-        error: vi.fn(),
-      },
     });
 
-    expect(result.postReadySidecars).toHaveLength(1);
-    await result.postReadySidecars[0]?.stop();
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
+    expect(result).toBe(3);
+    expect(publishedPostReadySidecars.size).toBe(3);
+    const postReadySidecars = [...publishedPostReadySidecars];
+    for (const sidecar of postReadySidecars) {
+      await stopTrackedSidecar(sidecar);
+    }
+    await nextEventLoopTurn();
 
     expect(hoisted.startGmailWatcherWithLogs).not.toHaveBeenCalled();
   });
 
-  it("cancels a post-ready Gmail watcher after the immediate enters", async () => {
-    let releaseImport: (() => void) | undefined;
-    vi.doMock("../hooks/gmail-watcher-lifecycle.js", async () => {
-      await new Promise<void>((resolve) => {
-        releaseImport = resolve;
+  it.each(["sidecar stop", "close prelude"] as const)(
+    "cancels a post-ready Gmail watcher after the immediate enters through %s",
+    async (boundary) => {
+      let releaseImport: (() => void) | undefined;
+      let closing = false;
+      vi.doMock("../hooks/gmail-watcher-lifecycle.js", async () => {
+        await new Promise<void>((resolve) => {
+          releaseImport = resolve;
+        });
+        return {
+          startGmailWatcherWithLogs: hoisted.startGmailWatcherWithLogs,
+        };
       });
-      return {
-        startGmailWatcherWithLogs: hoisted.startGmailWatcherWithLogs,
-      };
-    });
-    vi.resetModules();
-    try {
-      const { startGatewaySidecars: startGatewaySidecarsWithDelayedImport } =
-        await import("./server-startup-post-attach.js");
-
-      const result = await startGatewaySidecarsWithDelayedImport({
-        cfg: {
-          hooks: { enabled: true, internal: { enabled: false }, gmail: { account: "me" } },
-        } as never,
-        pluginRegistry: createPostAttachParams().pluginRegistry,
-        defaultWorkspaceDir: "/tmp/openclaw-workspace",
-        deps: {} as never,
-        startChannels: vi.fn(async () => {}),
-        log: { warn: vi.fn() },
-        logHooks: {
-          info: vi.fn(),
-          warn: vi.fn(),
-          error: vi.fn(),
-        },
-        logChannels: {
-          info: vi.fn(),
-          error: vi.fn(),
-        },
-      });
-
-      await vi.waitFor(() => {
-        expect(releaseImport).toBeDefined();
-      });
-      await result.postReadySidecars[0]?.stop();
-      releaseImport?.();
-      await new Promise<void>((resolve) => {
-        setImmediate(resolve);
-      });
-
-      expect(hoisted.startGmailWatcherWithLogs).not.toHaveBeenCalled();
-    } finally {
-      vi.doUnmock("../hooks/gmail-watcher-lifecycle.js");
       vi.resetModules();
-    }
-  });
+      try {
+        const { startGatewaySidecars: startGatewaySidecarsWithDelayedImport } =
+          await import("./server-startup-sidecars.js");
 
-  it("stops already-started Gmail watcher cleanup on close", async () => {
-    const postReadySidecars = [{ stop: vi.fn() }];
-    const stopChannel = vi.fn(async () => {});
-    const pluginServices = { stop: vi.fn(async () => {}) };
-    const close = createGatewayCloseHandler({
-      bonjourStop: null,
-      tailscaleCleanup: null,
-      channelIds: [],
-      stopChannel,
-      pluginServices,
-      postReadySidecars,
-      cron: { stop: vi.fn() },
-      heartbeatRunner: { stop: vi.fn(), updateConfig: vi.fn() },
-      nodePresenceTimers: new Map(),
-      broadcast: vi.fn(),
-      tickInterval: setInterval(() => {}, 1 << 30),
-      healthInterval: setInterval(() => {}, 1 << 30),
-      dedupeCleanup: setInterval(() => {}, 1 << 30),
-      mediaCleanup: null,
-      worktreeCleanup: null,
-      agentUnsub: null,
-      heartbeatUnsub: null,
-      transcriptUnsub: null,
-      lifecycleUnsub: null,
-      chatRunState: createChatRunState(),
-      chatAbortControllers: new Map(),
-      chatQueuedTurns: new Map(),
-      removeChatRun: vi.fn(),
-      agentRunSeq: new Map(),
-      nodeSendToSession: vi.fn(),
-      clients: new Set(),
-      configReloader: { stop: vi.fn(async () => {}) },
-      wss: { close: vi.fn((callback: () => void) => callback()) } as never,
-      httpServer: { close: vi.fn((callback: () => void) => callback()) } as never,
-    });
+        await startGatewaySidecarsWithDelayedImport(
+          createSidecarParams({
+            scheduler: createTestGatewayScheduler(),
+            cfg: {
+              hooks: { enabled: true, internal: { enabled: false }, gmail: { account: "me" } },
+            } as never,
+            shouldCreatePostReadySidecars: () => !closing,
+            onPostReadySidecars: composeTrackedPublisher(publishedPostReadySidecars, undefined),
+          }),
+        );
 
-    await close();
+        await waitForGatewayTestState(() => {
+          expect(releaseImport).toBeDefined();
+        });
+        if (boundary === "sidecar stop") {
+          const postReadySidecars = [...publishedPostReadySidecars];
+          for (const sidecar of postReadySidecars) {
+            await stopTrackedSidecar(sidecar);
+          }
+        } else {
+          closing = true;
+        }
+        releaseImport?.();
+        await nextEventLoopTurn();
 
-    expect(postReadySidecars[0]?.stop).toHaveBeenCalledTimes(1);
-    expect(pluginServices.stop).toHaveBeenCalledTimes(1);
-  });
+        expect(hoisted.startGmailWatcherWithLogs).not.toHaveBeenCalled();
+      } finally {
+        releaseImport?.();
+        await vi.dynamicImportSettled();
+        vi.doUnmock("../hooks/gmail-watcher-lifecycle.js");
+        vi.resetModules();
+      }
+    },
+  );
 
   it("runs Gmail model validation after sidecars are ready", async () => {
-    hoisted.resolveHooksGmailModel.mockReturnValueOnce("openai/gpt-5.4");
+    hoisted.resolveHooksGmailModel.mockReturnValueOnce({
+      provider: "openai",
+      model: "gpt-5.4",
+    });
+    hoisted.loadModelCatalog.mockImplementationOnce(async (options: unknown) => {
+      const scoped = options as {
+        readOnly?: boolean;
+        providerDiscoveryProviderIds?: string[];
+        scopedLiveProviderDiscovery?: boolean;
+      };
+      if (
+        scoped.readOnly !== true ||
+        scoped.scopedLiveProviderDiscovery !== undefined ||
+        scoped.providerDiscoveryProviderIds !== undefined
+      ) {
+        return await hoisted.loadFullModelCatalog();
+      }
+      return [];
+    });
 
     const result = await startGatewaySidecars({
       cfg: {
         hooks: { internal: { enabled: false }, gmail: { model: "openai/gpt-5.4" } },
       } as never,
-      pluginRegistry: createPostAttachParams().pluginRegistry,
-      defaultWorkspaceDir: "/tmp/openclaw-workspace",
-      deps: {} as never,
-      startChannels: vi.fn(async () => {}),
-      log: { warn: vi.fn() },
-      logHooks: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-      },
-      logChannels: {
-        info: vi.fn(),
-        error: vi.fn(),
-      },
     });
 
-    expect(result.postReadySidecars).toHaveLength(1);
+    expect(result).toBe(3);
+    expect(publishedPostReadySidecars.size).toBe(3);
     expect(hoisted.loadModelCatalog).not.toHaveBeenCalled();
 
-    await vi.waitFor(() => {
+    await waitForGatewayTestState(() => {
       expect(hoisted.loadModelCatalog).toHaveBeenCalledTimes(1);
     });
+    expect(hoisted.loadFullModelCatalog).not.toHaveBeenCalled();
+    expect(hoisted.loadModelCatalog).toHaveBeenCalledWith({
+      config: expect.any(Object),
+      readOnly: true,
+    });
     expect(hoisted.getModelRefStatus).toHaveBeenCalledWith(
-      expect.objectContaining({ ref: "openai/gpt-5.4" }),
+      expect.objectContaining({ ref: { provider: "openai", model: "gpt-5.4" } }),
     );
   });
 
-  it("keeps startup-gated methods unavailable while sidecars are still resuming", async () => {
-    let resumeSidecars: (() => void) | undefined;
-    const sidecarsReady = new Promise<{ pluginServices: null; postReadySidecars: [] }>(
-      (resolve) => {
-        resumeSidecars = () => resolve({ pluginServices: null, postReadySidecars: [] });
-      },
-    );
-    const startGatewaySidecarsValue = vi.fn(async () => {
-      return await sidecarsReady;
+  it("warms the CA cache before worker placement and sidecar startup", async () => {
+    const { promise: warmupReady, resolve: finishWarmup } = createDeferred();
+    const { promise: reconcileReady, resolve: finishReconcile } = createDeferred();
+    const startupOrder: string[] = [];
+    const warmSystemCa = vi.fn(async () => {
+      startupOrder.push("ca-warmup");
+      await warmupReady;
+      startupOrder.push("ca-ready");
+    });
+    const workerSidecar = { stop: vi.fn() };
+    const onGatewayLifetimeSidecars = vi.fn<SidecarPublisher>();
+    const startWorkerEnvironmentRuntime = vi.fn(async () => {
+      startupOrder.push("worker-reconcile");
+      adoptSidecars(publishedConnectionDependentSidecars, [workerSidecar]);
+      await reconcileReady;
+      startupOrder.push("worker-ready");
+      return workerSidecar;
+    });
+    const refreshChatMetadata = vi.fn(async () => {
+      startupOrder.push("gateway-sidecars");
     });
     const unavailableGatewayMethods = new Set<string>(STARTUP_UNAVAILABLE_GATEWAY_METHODS);
 
-    await startGatewayPostAttachRuntime(
+    const runtimePromise = startGatewayPostAttachRuntime(
       {
         ...createPostAttachParams(),
-        unavailableGatewayMethods,
+        unlockStartupMethods: createStartupMethodUnlocker(unavailableGatewayMethods),
         sidecarStartup: "defer",
+        startWorkerEnvironmentRuntime,
+        refreshChatMetadata,
+        onGatewayLifetimeSidecars,
       },
-      createPostAttachRuntimeDeps({ startGatewaySidecars: startGatewaySidecarsValue }),
+      createPostAttachRuntimeDeps({
+        warmSystemCa,
+      }),
     );
 
-    await vi.waitFor(
-      () => {
-        expect(startGatewaySidecarsValue).toHaveBeenCalledTimes(1);
-      },
-      { timeout: 10_000 },
-    );
-
-    expect([...unavailableGatewayMethods]).toEqual([...STARTUP_UNAVAILABLE_GATEWAY_METHODS]);
-    expect(hoisted.startPluginServices).not.toHaveBeenCalled();
-
-    if (!resumeSidecars) {
-      throw new Error("Expected gateway sidecar resume callback to be initialized");
-    }
-    resumeSidecars();
-    await vi.waitFor(() => {
-      expect([...unavailableGatewayMethods]).toStrictEqual([]);
+    await waitForGatewayTestState(() => {
+      expect(warmSystemCa).toHaveBeenCalledTimes(1);
     });
-    expect([...unavailableGatewayMethods]).toStrictEqual([]);
-    expect(startGatewaySidecarsValue).toHaveBeenCalledTimes(1);
+    expect(startWorkerEnvironmentRuntime).not.toHaveBeenCalled();
+    expect(refreshChatMetadata).not.toHaveBeenCalled();
+    expect(startupOrder).toEqual(["ca-warmup"]);
+
+    finishWarmup?.();
+    await runtimePromise;
+    await waitForGatewayTestState(() => {
+      expect(startWorkerEnvironmentRuntime).toHaveBeenCalledTimes(1);
+    });
+    expect(refreshChatMetadata).not.toHaveBeenCalled();
+    expect(startupOrder).toEqual(["ca-warmup", "ca-ready", "worker-reconcile"]);
+    expect([...unavailableGatewayMethods]).toEqual([...STARTUP_UNAVAILABLE_GATEWAY_METHODS]);
+
+    finishReconcile?.();
+    await waitForGatewayTestState(() => {
+      expect(refreshChatMetadata).toHaveBeenCalledTimes(1);
+    });
+    expect(startupOrder).toEqual([
+      "ca-warmup",
+      "ca-ready",
+      "worker-reconcile",
+      "worker-ready",
+      "gateway-sidecars",
+    ]);
+    await waitForGatewayTestState(() =>
+      expect([...unavailableGatewayMethods].filter((method) => method !== "chat.send")).toEqual([]),
+    );
+    expect(publishedConnectionDependentSidecars.has(workerSidecar)).toBe(true);
+    expect(onGatewayLifetimeSidecars).not.toHaveBeenCalledWith(workerSidecar);
   });
 
-  it("loads lazy startup plugins before returning with deferred sidecars", async () => {
-    const pluginRegistry = {
-      plugins: [{ id: "lazy", status: "loaded" }],
-      typedHooks: [],
-    } as never;
-    const loaded = { pluginRegistry, gatewayMethods: ["core.ping"] };
-    const loadStartupPlugins = vi.fn(async () => loaded);
-    const onStartupPluginsLoaded = vi.fn();
-    const startGatewaySidecarsLocal = vi.fn(async () => ({
-      pluginServices: null,
-      postReadySidecars: [],
-    }));
+  it("stops worker placement runtime when channel and sidecar startup fails", async () => {
+    const cleanupError = new Error("worker cleanup failed");
+    const workerSidecar = {
+      stop: vi.fn().mockRejectedValueOnce(cleanupError).mockResolvedValue(undefined),
+    };
+    const startupError = new Error("sidecar startup failed");
+    const onGatewayLifetimeSidecars = vi.fn<SidecarPublisher>();
+    const unregisterConnectionDependentSidecar = vi.fn();
+    const params = createPostAttachParams({
+      onGatewayLifetimeSidecars,
+      unregisterConnectionDependentSidecar,
+      refreshChatMetadata: async () => {
+        throw startupError;
+      },
+    });
 
-    await startGatewayPostAttachRuntime(
+    await expect(
+      startGatewayPostAttachRuntime(
+        {
+          ...params,
+          startWorkerEnvironmentRuntime: vi.fn(() => {
+            adoptSidecars(publishedConnectionDependentSidecars, [workerSidecar]);
+            return workerSidecar;
+          }),
+        },
+        createPostAttachRuntimeDeps(),
+      ),
+    ).rejects.toBe(startupError);
+
+    expect(workerSidecar.stop).toHaveBeenCalledTimes(1);
+    expect(publishedConnectionDependentSidecars.has(workerSidecar)).toBe(true);
+    expect(onGatewayLifetimeSidecars).not.toHaveBeenCalledWith(workerSidecar);
+    expect(unregisterConnectionDependentSidecar).not.toHaveBeenCalled();
+    expect(params.log.warn).toHaveBeenCalledWith(
+      `worker environment cleanup after sidecar startup failure failed: ${String(cleanupError)}`,
+    );
+
+    await stopTrackedSidecars(publishedConnectionDependentSidecars);
+    expect(workerSidecar.stop).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops worker placement once when close begins while it starts", async () => {
+    let closeStarted = false;
+    const { promise: workerStartBlocked, resolve: releaseWorkerStart } = createDeferred();
+    const { promise: workerStartReached, resolve: markWorkerStart } = createDeferred();
+    const workerSidecar = { stop: vi.fn(async () => {}) };
+    const runtimePromise = startGatewayPostAttachRuntime(
       {
-        ...createPostAttachParams({
-          sidecarStartup: "defer",
-          loadStartupPlugins,
-          onStartupPluginsLoaded,
+        ...createPostAttachParams(),
+        isClosing: () => closeStarted,
+        startWorkerEnvironmentRuntime: vi.fn(async () => {
+          markWorkerStart?.();
+          await workerStartBlocked;
+          await workerSidecar.stop();
+          return null;
         }),
       },
-      createPostAttachRuntimeDeps({ startGatewaySidecars: startGatewaySidecarsLocal }),
+      createPostAttachRuntimeDeps(),
     );
 
-    expect(loadStartupPlugins).toHaveBeenCalledTimes(1);
-    expect(onStartupPluginsLoaded).toHaveBeenCalledWith(loaded);
-    expect(startGatewaySidecarsLocal).not.toHaveBeenCalled();
+    await workerStartReached;
+    closeStarted = true;
+    releaseWorkerStart?.();
+    await runtimePromise;
 
-    await vi.waitFor(() => {
-      expect(startGatewaySidecarsLocal).toHaveBeenCalledTimes(1);
-    });
+    expect(workerSidecar.stop).toHaveBeenCalledOnce();
+    expect(hoisted.prepareInternalHooks).not.toHaveBeenCalled();
+    expect(hoisted.startPluginServices).not.toHaveBeenCalled();
   });
 
-  it("dispatches registered gateway startup internal hooks without configured hook packs", async () => {
-    vi.useFakeTimers();
-    hoisted.hasInternalHookListeners.mockReturnValue(true);
-    const cfg = {} as never;
-    const deps = {} as never;
+  it("keeps ignored deferred sidecar failure handled for direct callers", async () => {
+    const startupError = new Error("deferred sidecar startup failed");
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
 
     try {
-      await startGatewaySidecars({
-        cfg,
-        pluginRegistry: createPostAttachParams().pluginRegistry,
-        defaultWorkspaceDir: "/tmp/openclaw-workspace",
-        deps,
-        startChannels: vi.fn(async () => {}),
-        log: { warn: vi.fn() },
-        logHooks: {
-          info: vi.fn(),
-          warn: vi.fn(),
-          error: vi.fn(),
-        },
-        logChannels: {
-          info: vi.fn(),
-          error: vi.fn(),
+      const params = createPostAttachParams({
+        sidecarStartup: "defer",
+        refreshChatMetadata: async () => {
+          throw startupError;
         },
       });
+      const runtime = await startGatewayPostAttachRuntime(params, createPostAttachRuntimeDeps());
 
-      expect(hoisted.loadInternalHooks).not.toHaveBeenCalled();
-      expect(hoisted.hasInternalHookListeners).toHaveBeenCalledWith("gateway", "startup");
-
-      await vi.advanceTimersByTimeAsync(250);
-
-      expect(hoisted.createInternalHookEvent).toHaveBeenCalledWith(
-        "gateway",
-        "startup",
-        "gateway:startup",
-        {
-          cfg,
-          deps,
-          workspaceDir: "/tmp/openclaw-workspace",
-        },
-      );
-      expect(hoisted.triggerInternalHook).toHaveBeenCalledWith(hoisted.startupHookEvent);
+      await waitForGatewayTestState(() => {
+        expect(params.log.warn).toHaveBeenCalledWith(
+          `gateway sidecars failed to start: ${String(startupError)}`,
+        );
+      });
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      expect(unhandledRejections).toStrictEqual([]);
+      await expect(runtime.startupSettled).rejects.toBe(startupError);
     } finally {
-      vi.useRealTimers();
+      process.off("unhandledRejection", onUnhandledRejection);
     }
   });
 
-  it("waits for a healthy ACP runtime backend before startup identity reconcile", async () => {
+  it("retires unadopted startup plugins when close begins during deferred loading", async () => {
+    let closeStarted = false;
+    const pluginLoadStarted = createDeferred();
+    const pluginLoadReady = createDeferred();
+    const retireGatewayRuntimeBindings = vi.fn();
+    const onStartupPluginsLoaded = vi.fn(() => true);
+    const runtime = await startWithMockedRuntime({
+      sidecarStartup: "defer",
+      isClosing: () => closeStarted,
+      loadStartupPlugins: async () => {
+        pluginLoadStarted.resolve();
+        await pluginLoadReady.promise;
+        return {
+          pluginRegistry: createPostAttachParams().pluginRegistry,
+          gatewayMethods: [],
+          retireGatewayRuntimeBindings,
+        };
+      },
+      onStartupPluginsLoaded,
+    });
+
+    await pluginLoadStarted.promise;
+    closeStarted = true;
+    pluginLoadReady.resolve();
+    await expect(runtime.startupSettled).resolves.toBeUndefined();
+
+    expect(retireGatewayRuntimeBindings).toHaveBeenCalledOnce();
+    expect(onStartupPluginsLoaded).not.toHaveBeenCalled();
+    expect(hoisted.prepareInternalHooks).not.toHaveBeenCalled();
+    expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+  });
+
+  it("does not start the worker environment sidecar after close begins", async () => {
+    const startWorkerEnvironmentRuntime = vi.fn(() => ({ stop: vi.fn() }));
+
+    const runtime = await startGatewayPostAttachRuntime(
+      {
+        ...createPostAttachParams(),
+        sidecarStartup: "defer",
+        startWorkerEnvironmentRuntime,
+        isClosing: () => true,
+      },
+      createPostAttachRuntimeDeps(),
+    );
+
+    await runtime.startupSettled;
+    expect(hoisted.prepareInternalHooks).not.toHaveBeenCalled();
+    expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+    expect(startWorkerEnvironmentRuntime).not.toHaveBeenCalled();
+  });
+
+  it("cancels registered gateway startup hooks when close starts", async () => {
+    vi.useFakeTimers();
+    hoisted.hasInternalHookListeners.mockReturnValue(true);
     const trace = createStartupTraceRecorder();
-    let healthy = false;
-    hoisted.getAcpRuntimeBackend.mockImplementation((id?: string) => ({
-      id: id ?? "acpx",
-      runtime: {},
-      healthy: () => healthy,
-    }));
+    const { promise: postReadyWork, resolve: releasePostReadyWork } = createDeferred();
 
-    await startGatewaySidecars({
-      cfg: {
-        hooks: { internal: { enabled: false } },
-        acp: { enabled: true, backend: "acpx" },
-      } as never,
-      pluginRegistry: createPostAttachParams().pluginRegistry,
-      defaultWorkspaceDir: "/tmp/openclaw-workspace",
-      deps: {} as never,
-      startChannels: vi.fn(async () => {}),
-      log: { warn: vi.fn() },
-      logHooks: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-      },
-      logChannels: {
-        info: vi.fn(),
-        error: vi.fn(),
-      },
+    const result = await startGatewaySidecars({
+      cfg: {} as never,
       startupTrace: trace.startupTrace,
+      waitForPostReadyWork: () => postReadyWork,
     });
 
-    await vi.waitFor(() => {
-      expect(hoisted.getAcpRuntimeBackend).toHaveBeenCalledWith("acpx");
-    });
-    expect(hoisted.reconcilePendingSessionIdentities).not.toHaveBeenCalled();
+    expect(result).toBe(3);
+    expect(publishedPostReadySidecars.size).toBe(3);
+    const postReadySidecars = [...publishedPostReadySidecars];
+    for (const sidecar of postReadySidecars) {
+      await stopTrackedSidecar(sidecar);
+    }
+    releasePostReadyWork();
+    await vi.advanceTimersByTimeAsync(1_000);
 
-    healthy = true;
-    await vi.waitFor(() => {
-      expect(hoisted.reconcilePendingSessionIdentities).toHaveBeenCalledTimes(1);
-    });
-    expect(trace.measures).toContain("sidecars.acp.runtime-ready");
-    expect(trace.measures).toContain("sidecars.acp.identity-reconcile");
-    expect(trace.details).toContainEqual({
-      name: "sidecars.acp.runtime-ready",
-      metrics: [
-        ["readyCount", 1],
-        ["backend", "acpx"],
-      ],
-    });
+    expect(hoisted.createInternalHookEvent).not.toHaveBeenCalled();
+    expect(hoisted.triggerInternalHook).not.toHaveBeenCalled();
+    expect(trace.measures).not.toContain("sidecars.restart-sentinel");
   });
 
-  it("passes typed gateway_start context with config, workspace dir, and a live cron getter", async () => {
-    const runGatewayStart = vi.fn<
-      (event: PluginHookGatewayStartEvent, ctx: PluginHookGatewayContext) => Promise<void>
-    >(async () => {});
-    const hookRunner = {
-      hasHooks: vi.fn((hookName: string) => hookName === "gateway_start"),
-      runGatewayStart,
-    };
-    const initialCron = { list: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn() };
-    const params = createPostAttachParams({
-      gatewayPluginConfigAtStart: {
-        hooks: { internal: { enabled: false } },
-        plugins: { entries: { demo: { enabled: true } } },
-      } as never,
-      pluginRegistry: {
-        ...createPostAttachParams().pluginRegistry,
-        typedHooks: [{ hookName: "gateway_start" }],
-      } as never,
-      deps: { cron: initialCron } as never,
-    });
+  it.each([
+    { direction: "forward", shiftedWallClockMs: 10_000, monotonicMs: 50, timedOut: false },
+    { direction: "backward", shiftedWallClockMs: -10_000, monotonicMs: 5_000, timedOut: true },
+  ])(
+    "waits for a healthy ACP runtime backend before startup identity reconcile after a $direction wall-clock shift",
+    async ({ shiftedWallClockMs, monotonicMs, timedOut }) => {
+      const trace = createStartupTraceRecorder();
+      let healthy = false;
+      let wallClockMs = 10_000;
+      const wallClockNow = vi.spyOn(Date, "now").mockImplementation(() => wallClockMs);
+      const monotonicNow = vi.spyOn(performance, "now").mockReturnValue(0);
+      const probeHealth = vi.fn(() => healthy);
+      hoisted.getAcpRuntimeBackend.mockImplementation((id?: string) => ({
+        id: id ?? "acpx",
+        runtime: {},
+        healthy: probeHealth,
+      }));
 
-    await startGatewayPostAttachRuntime(
-      params,
-      createPostAttachRuntimeDeps({
-        getGlobalHookRunner: vi.fn(async () => hookRunner as never),
+      try {
+        await startGatewaySidecars({
+          cfg: {
+            hooks: { internal: { enabled: false } },
+            acp: { enabled: true, backend: "acpx" },
+          } as never,
+          startupTrace: trace.startupTrace,
+        });
+
+        await waitForGatewayTestState(() => {
+          expect(hoisted.getAcpRuntimeBackend).toHaveBeenCalledWith("acpx");
+        });
+        expect(hoisted.reconcilePendingSessionIdentities).not.toHaveBeenCalled();
+
+        wallClockMs += shiftedWallClockMs;
+        monotonicNow.mockReturnValue(monotonicMs);
+        if (!timedOut) {
+          await waitForGatewayTestState(() => {
+            expect(probeHealth.mock.calls.length).toBeGreaterThan(1);
+          });
+          expect(hoisted.reconcilePendingSessionIdentities).not.toHaveBeenCalled();
+          healthy = true;
+        }
+        await waitForGatewayTestState(() => {
+          expect(hoisted.reconcilePendingSessionIdentities).toHaveBeenCalledTimes(1);
+        });
+        expect(trace.measures).toContain("sidecars.acp.runtime-ready");
+        expect(trace.measures).toContain("sidecars.acp.identity-reconcile");
+        expect(trace.details).toContainEqual({
+          name: "sidecars.acp.runtime-ready",
+          metrics: [
+            ["readyCount", timedOut ? 0 : 1],
+            ["backend", "acpx"],
+          ],
+        });
+      } finally {
+        healthy = true;
+        wallClockNow.mockRestore();
+        monotonicNow.mockRestore();
+        await waitForGatewayTestState(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
+      }
+    },
+  );
+
+  it.each(["suspension", "backend readiness", "manager import", "reconciliation"] as const)(
+    "retires unstarted ACP reconciliation when close wins during %s",
+    async (boundary) => {
+      const managerModule = await import("../acp/control-plane/manager.js");
+      const importEntered = createDeferred();
+      const releaseImport = createDeferred();
+      const scan = createDeferred<{ checked: number; resolved: number; failed: number }>();
+      let closing = false;
+      let healthy = boundary !== "backend readiness";
+      const suspension =
+        boundary === "suspension" ? tryBeginGatewaySuspendAdmission(() => {}) : undefined;
+      if (suspension) {
+        expect(suspension.commit()).toBe(true);
+      }
+      hoisted.getAcpRuntimeBackend.mockImplementation((id?: string) => ({
+        id: id ?? "acpx",
+        runtime: {},
+        healthy: () => healthy,
+      }));
+      if (boundary === "reconciliation") {
+        hoisted.reconcilePendingSessionIdentities.mockReturnValueOnce(scan.promise);
+      }
+      if (boundary !== "manager import") {
+        releaseImport.resolve();
+      }
+      const params = createPostAttachParams();
+      vi.resetModules();
+      try {
+        const { startGatewaySidecars: startFreshGatewaySidecars } =
+          await import("./server-startup-sidecars.js");
+        vi.doMock("../acp/control-plane/manager.js", async () => {
+          importEntered.resolve();
+          await releaseImport.promise;
+          return managerModule;
+        });
+        await startFreshGatewaySidecars(
+          createSidecarParams({
+            ...sidecarInputs(params),
+            scheduler: params.scheduler,
+            cfg: { ...params.cfgAtStart, acp: { enabled: true, backend: "acpx" } },
+            startChannels: params.startChannels,
+            shouldCreatePostReadySidecars: () => !closing,
+            onPostReadySidecars: composeTrackedPublisher(publishedPostReadySidecars, undefined),
+          }),
+        );
+        if (boundary === "backend readiness") {
+          await waitForGatewayTestState(() =>
+            expect(hoisted.getAcpRuntimeBackend).toHaveBeenCalledWith("acpx"),
+          );
+        } else if (boundary === "manager import") {
+          await importEntered.promise;
+        } else if (boundary === "reconciliation") {
+          await waitForGatewayTestState(() =>
+            expect(hoisted.reconcilePendingSessionIdentities).toHaveBeenCalledOnce(),
+          );
+        }
+        closing = true;
+        suspension?.release();
+        healthy = true;
+        releaseImport.resolve();
+        if (boundary === "reconciliation") {
+          expect(getActiveGatewayRootWorkCount()).toBe(1);
+        }
+        scan.resolve({ checked: 0, resolved: 0, failed: 0 });
+        await vi.dynamicImportSettled();
+        await waitForGatewayTestState(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
+        if (boundary === "reconciliation") {
+          expect(hoisted.reconcilePendingSessionIdentities).toHaveBeenCalledOnce();
+        } else {
+          expect(hoisted.reconcilePendingSessionIdentities).not.toHaveBeenCalled();
+        }
+        expect(params.log.warn).not.toHaveBeenCalled();
+      } finally {
+        closing = true;
+        healthy = true;
+        suspension?.release();
+        releaseImport.resolve();
+        scan.resolve({ checked: 0, resolved: 0, failed: 0 });
+        await vi.dynamicImportSettled();
+        await waitForGatewayTestState(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
+        await stopTrackedSidecars(publishedPostReadySidecars);
+        vi.doMock("../acp/control-plane/manager.js", () => managerModule);
+        vi.resetModules();
+      }
+    },
+  );
+
+  it.each([
+    { label: "before restart-sentinel refresh starts", closeAfterRefreshStarts: false },
+    { label: "during restart-sentinel refresh", closeAfterRefreshStarts: true },
+  ])("retains the startup tail when close begins $label", async ({ closeAfterRefreshStarts }) => {
+    const refreshStarted = createDeferred();
+    const releaseRefresh = createDeferred();
+    const connectionWork = new GatewayConnectionWork();
+    const events: string[] = [];
+    const refreshLatestUpdateRestartSentinel = vi.fn(async () => {
+      events.push("refresh-started");
+      refreshStarted.resolve();
+      await releaseRefresh.promise;
+      events.push("refresh-completed");
+      return null;
+    });
+    const trackStartupWork = createDeferredWorkTracker(connectionWork);
+    const runtime = await trackStartupWork(() =>
+      startWithMockedRuntime(
+        {
+          isClosing: () => connectionWork.isClosing,
+          trackStartupWork,
+        },
+        { refreshLatestUpdateRestartSentinel },
+      ),
+    );
+
+    try {
+      if (closeAfterRefreshStarts) {
+        await refreshStarted.promise;
+      }
+      connectionWork.beginClose();
+      const closing = connectionWork.drain().then(() => {
+        events.push("metadata-retired");
+      });
+      await nextEventLoopTurn();
+      if (closeAfterRefreshStarts) {
+        expect.soft(events).toEqual(["refresh-started"]);
+      } else {
+        expect.soft(refreshLatestUpdateRestartSentinel).not.toHaveBeenCalled();
+      }
+      releaseRefresh.resolve();
+      await runtime.startupSettled;
+      await closing;
+      await nextEventLoopTurn();
+      expect(events).toEqual(
+        closeAfterRefreshStarts
+          ? ["refresh-started", "refresh-completed", "metadata-retired"]
+          : ["metadata-retired"],
+      );
+    } finally {
+      releaseRefresh.resolve();
+      await connectionWork.drain();
+      await nextEventLoopTurn();
+    }
+  });
+
+  registerGatewayStartupAdmissionTests({
+    start: startGatewayPostAttachRuntime,
+    createParams: createPostAttachParams,
+    createRuntimeDeps: createPostAttachRuntimeDeps,
+    startupModuleRestorers,
+    stopSidecar: stopTrackedSidecar,
+  });
+
+  it("retains gateway_start loading until close can retire plugin metadata", async () => {
+    const gatewayStart = vi.fn<PluginHookHandlerMap["gateway_start"]>(async () => {});
+    const pluginRegistry = createEmptyPluginRegistry();
+    pluginRegistry.typedHooks.push({
+      pluginId: "startup-lifetime-test",
+      hookName: "gateway_start",
+      handler: gatewayStart,
+      source: "startup-lifetime-test",
+    });
+    const hookLoadStarted = createDeferred();
+    const releaseHookLoad = createDeferred();
+    const connectionWork = new GatewayConnectionWork();
+    const retirePluginMetadata = vi.fn();
+    await installGatewayHookModuleLoad(async () => {
+      hookLoadStarted.resolve();
+      await releaseHookLoad.promise;
+    }, startupModuleRestorers);
+    const trackStartupWork = createDeferredWorkTracker(connectionWork);
+    const runtime = await trackStartupWork(() =>
+      startWithMockedRuntime({
+        sidecarStartup: "defer",
+        pluginRegistry,
+        isClosing: () => connectionWork.isClosing,
+        trackStartupWork,
       }),
     );
 
-    await vi.waitFor(() => {
-      expect(runGatewayStart).toHaveBeenCalledTimes(1);
-    });
-
-    const [event, ctx] = firstGatewayStartCall(runGatewayStart);
-    expect(event).toEqual({ port: 18789 });
-    expect(ctx.port).toBe(18789);
-    expect(ctx.config).toBe(params.gatewayPluginConfigAtStart);
-    expect(ctx.workspaceDir).toBe("/tmp/openclaw-workspace");
-    const getCron = ctx.getCron;
-    if (!getCron) {
-      throw new Error("gateway_start context did not expose getCron");
+    try {
+      await hookLoadStarted.promise;
+      connectionWork.beginClose();
+      const closing = connectionWork.drain().then(retirePluginMetadata);
+      await nextEventLoopTurn();
+      expect.soft(retirePluginMetadata).not.toHaveBeenCalled();
+      releaseHookLoad.resolve();
+      await runtime.startupSettled;
+      await closing;
+      await nextEventLoopTurn();
+      expect(gatewayStart).not.toHaveBeenCalled();
+      expect(retirePluginMetadata).toHaveBeenCalledOnce();
+    } finally {
+      releaseHookLoad.resolve();
+      await connectionWork.drain();
+      await nextEventLoopTurn();
     }
-    expect(getCron()).toBe(initialCron);
-
-    const reloadedCron = { list: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn() };
-    params.deps.cron = reloadedCron as never;
-    expect(getCron()).toBe(reloadedCron);
   });
 
-  it("does not resolve the global hook runner when no gateway_start hooks are registered", async () => {
-    const getGlobalHookRunner = vi.fn(async () => {
-      throw new Error("should not load hook runner");
+  it("runs gateway_start only for the registry whose startup completed", async () => {
+    const ownedStart = vi.fn();
+    const otherStart = vi.fn();
+    const owned = createMockPluginRegistry([
+      { hookName: "gateway_start", pluginId: "owned", handler: ownedStart },
+    ]);
+    const other = createMockPluginRegistry([
+      { hookName: "gateway_start", pluginId: "other-gateway", handler: otherStart },
+    ]);
+
+    const hooks = await import("../plugins/hooks.js");
+    const selectHooks = (
+      registry = other,
+      options?: Parameters<typeof hooks.createHookRunner>[1],
+    ) => hooks.createHookRunner(registry, options);
+    // mock-isolation: Retain the captured hook owner and supply a decoy default registry.
+    vi.doMock("../plugins/hooks.js", () => ({ ...hooks, createHookRunner: selectHooks }));
+    startupModuleRestorers.push(() => {
+      // mock-isolation: Restore the captured hook namespace without replacing its owner.
+      vi.doMock("../plugins/hooks.js", () => hooks);
     });
+    await startWithMockedRuntime({ pluginRegistry: owned });
 
-    await startGatewayPostAttachRuntime(
-      createPostAttachParams(),
-      createPostAttachRuntimeDeps({ getGlobalHookRunner }),
-    );
-
-    expect(getGlobalHookRunner).not.toHaveBeenCalled();
+    await waitForGatewayTestState(() => {
+      expect(ownedStart.mock.calls.length + otherStart.mock.calls.length).toBeGreaterThan(0);
+    });
+    expect(ownedStart).toHaveBeenCalledOnce();
+    expect(otherStart).not.toHaveBeenCalled();
   });
 
-  it("resolves gateway_start cron from the live runtime getter before deps fallback", async () => {
-    const runGatewayStart = vi.fn<
-      (event: PluginHookGatewayStartEvent, ctx: PluginHookGatewayContext) => Promise<void>
-    >(async () => {});
-    const hookRunner = {
-      hasHooks: vi.fn((hookName: string) => hookName === "gateway_start"),
-      runGatewayStart,
-    };
-    const depsCron = { list: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn() };
-    const liveCron = { list: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn() };
-    const reloadedCron = { list: vi.fn(), add: vi.fn(), update: vi.fn(), remove: vi.fn() };
-    let currentLiveCron = liveCron;
-    const params = createPostAttachParams({
-      deps: { cron: depsCron } as never,
-      getCronService: () => currentLiveCron,
-      pluginRegistry: {
-        ...createPostAttachParams().pluginRegistry,
-        typedHooks: [{ hookName: "gateway_start" }],
-      } as never,
-    });
+  it.each(["close", "restart"] as const)(
+    "passes Gateway lifetime and live cron context through gateway_start (%s)",
+    async (closing) => {
+      const lifetime = new AbortController();
+      const startupWork: Promise<unknown>[] = [];
+      const runGatewayStart = vi.fn<
+        (event: PluginHookGatewayStartEvent, ctx: PluginHookGatewayContext) => Promise<void>
+      >(async () => {});
+      const pluginRegistry = createEmptyPluginRegistry();
+      pluginRegistry.typedHooks.push({
+        hookName: "gateway_start",
+        pluginId: "lifetime-context",
+        handler: runGatewayStart,
+        source: "lifetime-context",
+      });
+      const initialCron = createCronHost();
+      const depsCron = closing === "close" ? initialCron : createCronHost();
+      let currentCron = initialCron;
+      const params = createPostAttachParams({
+        trackStartupWork: (run) => {
+          const operation = run(lifetime.signal);
+          startupWork.push(operation);
+          return operation;
+        },
+        gatewayPluginConfigAtStart: {
+          hooks: { internal: { enabled: false } },
+          plugins: { entries: { demo: { enabled: true } } },
+        } as never,
+        pluginRegistry,
+        deps: { cron: depsCron } as never,
+        getCronService: closing === "restart" ? () => currentCron : undefined,
+      });
 
-    await startGatewayPostAttachRuntime(
-      params,
-      createPostAttachRuntimeDeps({
-        getGlobalHookRunner: vi.fn(async () => hookRunner as never),
-      }),
-    );
+      const runtimeDeps = createPostAttachRuntimeDeps();
+      await startGatewayPostAttachRuntime(params, runtimeDeps);
 
-    await vi.waitFor(() => {
+      await Promise.all(startupWork);
       expect(runGatewayStart).toHaveBeenCalledTimes(1);
-    });
 
-    const [, ctx] = firstGatewayStartCall(runGatewayStart);
-    if (!ctx?.getCron) {
-      throw new Error("gateway_start context did not expose getCron");
-    }
-    expect(ctx.getCron()).toBe(liveCron);
+      const [event, ctx] = firstGatewayStartCall(runGatewayStart);
+      expect(event).toEqual({ port: 18789 });
+      expect(ctx.port).toBe(18789);
+      expect(ctx.config).toBe(params.gatewayPluginConfigAtStart);
+      expect(ctx.workspaceDir).toBe(testState.workspaceDir);
+      const getCron = ctx.getCron;
+      if (!getCron) {
+        throw new Error("gateway_start context did not expose getCron");
+      }
+      expect(getCron()).toBe(initialCron);
+      const serviceGetter = hoisted.startPluginServices.mock.calls[0]?.[0].getCronService;
+      expect(serviceGetter?.()).toBe(closing === "restart" ? initialCron : undefined);
 
-    params.deps.cron = depsCron as never;
-    currentLiveCron = reloadedCron;
-    expect(ctx.getCron()).toBe(reloadedCron);
-  });
+      const reloadedCron = createCronHost();
+      currentCron = reloadedCron;
+      params.deps.cron = (closing === "close" ? reloadedCron : depsCron) as never;
+      expect(getCron()).toBe(reloadedCron);
+      expect(serviceGetter?.()).toBe(closing === "restart" ? reloadedCron : undefined);
+      expect(ctx.abortSignal?.aborted).toBe(false);
+      if (closing === "close") {
+        lifetime.abort();
+      } else {
+        markGatewayRestartDraining();
+      }
+      expect(ctx.abortSignal?.aborted).toBe(true);
+    },
+  );
 });
 
 function createPostAttachRuntimeDeps(
-  overrides: Partial<PostAttachRuntimeDeps> = {},
-): PostAttachRuntimeDeps {
+  overrides: Partial<GatewayStartupModuleMocks> = {},
+): GatewayStartupModuleMocks {
   return {
-    getGlobalHookRunner: vi.fn(() => null),
     logGatewayStartup: hoisted.logGatewayStartup,
-    refreshLatestUpdateRestartSentinel: hoisted.refreshLatestUpdateRestartSentinel,
-    scheduleGatewayUpdateCheck: hoisted.scheduleGatewayUpdateCheck,
-    startGatewaySidecars: vi.fn(async () => ({ pluginServices: null, postReadySidecars: [] })),
-    startGatewayTailscaleExposure: hoisted.startGatewayTailscaleExposure,
+    refreshLatestUpdateRestartSentinel: restartSentinelMocks.prepareLatestUpdateRestartSentinel,
+    createGatewayUpdateCheck: hoisted.createGatewayUpdateCheck,
+    warmSystemCa: vi.fn(async () => {}),
     ...overrides,
   };
 }
 
 function createPostAttachParams(overrides: Partial<PostAttachParams> = {}): PostAttachParams {
+  const startupWork = fixtureStartupWork;
+  const cfg = { hooks: { internal: { enabled: false } } };
   return {
+    scheduler: createTestGatewayScheduler(vi.isFakeTimers() ? "fake-timers" : undefined),
     minimalTestGateway: false,
-    cfgAtStart: { hooks: { internal: { enabled: false } } } as never,
-    bindHost: "127.0.0.1",
-    bindHosts: ["127.0.0.1"],
+    cfgAtStart: cfg,
+    getConfig: () => cfg,
+    getReadiness: createPreparedReadinessFixture(),
     port: 18789,
-    tlsEnabled: false,
     log: { info: vi.fn(), warn: vi.fn() },
     isNixMode: false,
-    broadcast: vi.fn(),
-    tailscaleMode: "off",
-    resetOnExit: false,
-    preserveFunnel: false,
-    controlUiBasePath: "/",
-    logTailscale: {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-    },
-    gatewayPluginConfigAtStart: { hooks: { internal: { enabled: false } } } as never,
-    activationSourceConfig: { hooks: { internal: { enabled: false } } } as never,
+    broadcastToConnIds: vi.fn(),
+    getClientConnIds: () => new Set(),
+    gatewayPluginConfigAtStart: cfg,
+    activationSourceConfig: cfg,
+    pluginManifestRecords: [],
     pluginRegistry: {
+      ...createEmptyPluginRegistry(),
       plugins: [
         { id: "beta", status: "loaded" },
         { id: "alpha", status: "loaded" },
@@ -2292,20 +2336,17 @@ function createPostAttachParams(overrides: Partial<PostAttachParams> = {}): Post
       ],
       typedHooks: [],
     } as never,
-    defaultWorkspaceDir: "/tmp/openclaw-workspace",
+    defaultWorkspaceDir: testState.workspaceDir,
     deps: {} as never,
     startChannels: vi.fn(async () => {}),
-    logHooks: {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-    },
-    logChannels: {
-      info: vi.fn(),
-      error: vi.fn(),
-    },
-    unavailableGatewayMethods: new Set<string>(),
-    providerAuthPrewarm: { enabled: false },
+    resolveGatewayContext: vi.fn(() => ({}) as never),
+    logHooks: createInfoWarnErrorLogger(),
+    logChannels: createInfoErrorLogger(),
+    unlockStartupMethods: vi.fn(),
+    onPostReadySidecars: composeTrackedPublisher(publishedPostReadySidecars, undefined),
+    onGatewayLifetimeSidecars: composeTrackedPublisher(publishedGatewayLifetimeSidecars, undefined),
+    unregisterConnectionDependentSidecar: vi.fn(),
+    trackStartupWork: (run) => run(startupWork.signal),
     ...overrides,
   };
 }

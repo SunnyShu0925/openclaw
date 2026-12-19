@@ -1,6 +1,10 @@
-// Whatsapp plugin module implements channel react action behavior.
 import { readBooleanParam } from "openclaw/plugin-sdk/boolean-param";
 import { jsonResult } from "openclaw/plugin-sdk/channel-actions";
+import {
+  canonicalizeBase64,
+  estimateBase64DecodedBytes,
+  type OutboundMediaAccess,
+} from "openclaw/plugin-sdk/media-runtime";
 import {
   isWhatsAppGroupJid,
   resolveAuthorizedWhatsAppOutboundTarget,
@@ -9,7 +13,6 @@ import {
   resolveReactionMessageId,
   handleWhatsAppAction,
   normalizeWhatsAppTarget,
-  readStringOrNumberParam,
   readStringParam,
   sendMessageWhatsApp,
   type OpenClawConfig,
@@ -23,10 +26,7 @@ type WhatsAppMessageActionParams = {
   cfg: OpenClawConfig;
   accountId?: string | null;
   requesterSenderId?: string | null;
-  mediaAccess?: {
-    localRoots?: readonly string[];
-    readFile?: (filePath: string) => Promise<Buffer>;
-  };
+  mediaAccess?: OutboundMediaAccess;
   mediaLocalRoots?: readonly string[];
   mediaReadFile?: (filePath: string) => Promise<Buffer>;
   toolContext?: {
@@ -55,10 +55,6 @@ function readUploadFileCaptionText(args: Record<string, unknown>): string {
   );
 }
 
-function hasUploadFileBufferPayload(args: Record<string, unknown>): boolean {
-  return readStringParam(args, "buffer", { trim: false }) !== undefined;
-}
-
 function readWhatsAppActionChatJid(params: WhatsAppMessageActionParams): string | undefined {
   const explicit =
     readStringParam(params.params, "chatJid") ?? readStringParam(params.params, "to");
@@ -74,60 +70,14 @@ function readWhatsAppActionChatJid(params: WhatsAppMessageActionParams): string 
   return normalizeWhatsAppTarget(params.toolContext.currentChannelId) ?? undefined;
 }
 
-function extractBase64Payload(encoded: string): string {
-  const match = /^data:[^;]+;base64,(.*)$/i.exec(encoded.trim());
-  return match ? match[1] : encoded;
-}
-
-function estimateBase64DecodedBytes(encoded: string): number {
-  const compact = extractBase64Payload(encoded).replace(/\s/g, "");
-  if (!compact) {
-    return 0;
-  }
-  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((compact.length * 3) / 4) - padding);
-}
-
-function decodeUploadFileMediaPayload(params: {
-  args: Record<string, unknown>;
-  encoded: string;
-  maxBytes?: number;
-}):
-  | {
-      buffer: Buffer;
-      contentType?: string;
-      fileName?: string;
-    }
-  | undefined {
-  if (params.maxBytes !== undefined) {
-    const estimatedBytes = estimateBase64DecodedBytes(params.encoded);
-    if (estimatedBytes > params.maxBytes) {
-      throw new Error(
-        `WhatsApp upload-file buffer exceeds configured media limit (${estimatedBytes} bytes > ${params.maxBytes} bytes).`,
-      );
-    }
-  }
-  const contentType =
-    readStringParam(params.args, "contentType") ?? readStringParam(params.args, "mimeType");
-  const fileName =
-    readStringParam(params.args, "filename") ?? readStringParam(params.args, "fileName");
-  const buffer = Buffer.from(extractBase64Payload(params.encoded), "base64");
-  if (params.maxBytes !== undefined && buffer.byteLength > params.maxBytes) {
-    throw new Error(
-      `WhatsApp upload-file buffer exceeds configured media limit (${buffer.byteLength} bytes > ${params.maxBytes} bytes).`,
-    );
-  }
-  return {
-    buffer,
-    ...(contentType ? { contentType } : {}),
-    ...(fileName ? { fileName } : {}),
-  };
-}
-
 async function handleWhatsAppUploadFileAction(params: WhatsAppMessageActionParams) {
   const mediaUrl = readUploadFileMediaSource(params.params);
   const encodedPayload = readStringParam(params.params, "buffer", { trim: false });
-  if (!mediaUrl && !hasUploadFileBufferPayload(params.params)) {
+  const contentType =
+    readStringParam(params.params, "contentType") ?? readStringParam(params.params, "mimeType");
+  const fileName =
+    readStringParam(params.params, "filename") ?? readStringParam(params.params, "fileName");
+  if (!mediaUrl && encodedPayload === undefined) {
     throw new Error(
       "WhatsApp upload-file requires media, mediaUrl, filePath, path, fileUrl, or buffer.",
     );
@@ -144,18 +94,36 @@ async function handleWhatsAppUploadFileAction(params: WhatsAppMessageActionParam
     cfg: params.cfg,
     accountId: resolved.accountId,
   });
-  const mediaPayload = encodedPayload
-    ? decodeUploadFileMediaPayload({
-        args: params.params,
-        encoded: encodedPayload,
-        maxBytes: resolveWhatsAppMediaMaxBytes(account),
-      })
-    : undefined;
+  let mediaPayload: { buffer: Buffer; contentType?: string; fileName?: string } | undefined;
+  if (encodedPayload) {
+    const maxBytes = resolveWhatsAppMediaMaxBytes(account);
+    const dataUrl = /^data:([^;]+);base64,(.*)$/is.exec(encodedPayload.trim());
+    const payload = dataUrl?.[2] ?? encodedPayload;
+    const estimatedBytes = estimateBase64DecodedBytes(payload);
+    if (estimatedBytes > maxBytes) {
+      throw new Error(
+        `WhatsApp upload-file buffer exceeds configured media limit (${estimatedBytes} bytes > ${maxBytes} bytes).`,
+      );
+    }
+    const mediaContentType = contentType ?? dataUrl?.[1];
+    const canonicalPayload = canonicalizeBase64(payload);
+    if (!canonicalPayload) {
+      throw new Error("WhatsApp upload-file buffer must be valid base64 or a base64 data URL.");
+    }
+    const buffer = Buffer.from(canonicalPayload, "base64");
+    mediaPayload = {
+      buffer,
+      ...(mediaContentType ? { contentType: mediaContentType } : {}),
+      ...(fileName ? { fileName } : {}),
+    };
+  }
   const result = await sendMessageWhatsApp(resolved.to, readUploadFileCaptionText(params.params), {
     verbose: false,
     cfg: params.cfg,
     ...(mediaUrl && !mediaPayload ? { mediaUrl } : {}),
     ...(mediaPayload ? { mediaPayload } : {}),
+    ...(mediaUrl && !mediaPayload && fileName ? { fileName } : {}),
+    ...(mediaUrl && !mediaPayload && contentType ? { contentType } : {}),
     mediaAccess: params.mediaAccess,
     mediaLocalRoots: params.mediaLocalRoots,
     mediaReadFile: params.mediaReadFile,
@@ -212,15 +180,13 @@ export async function handleWhatsAppMessageAction(params: WhatsAppMessageActionP
     readStringParam(params.params, "messageId", { required: true });
   }
   const messageId = String(messageIdRaw);
-  const explicitMessageId = readStringOrNumberParam(params.params, "messageId");
+  const targetsCurrentMessage =
+    scopedContext?.currentMessageId != null && messageId === String(scopedContext.currentMessageId);
   const emoji = readStringParam(params.params, "emoji", { allowEmpty: true });
-  const remove = typeof params.params.remove === "boolean" ? params.params.remove : undefined;
   const explicitParticipant = readStringParam(params.params, "participant");
   const inferredParticipant =
     explicitParticipant ||
-    explicitMessageId != null ||
-    !isWhatsAppSource ||
-    isCrossChat ||
+    !targetsCurrentMessage ||
     !isWhatsAppGroupJid(explicitTarget ?? params.toolContext?.currentChannelId ?? "")
       ? undefined
       : typeof params.requesterSenderId === "string" && params.requesterSenderId.trim().length > 0
@@ -234,10 +200,10 @@ export async function handleWhatsAppMessageAction(params: WhatsAppMessageActionP
         readStringParam(params.params, "to", { required: true }),
       messageId,
       emoji,
-      remove,
+      remove: params.params.remove,
       participant: explicitParticipant ?? inferredParticipant,
       accountId: params.accountId ?? undefined,
-      fromMe: typeof params.params.fromMe === "boolean" ? params.params.fromMe : undefined,
+      fromMe: params.params.fromMe,
     },
     params.cfg,
   );

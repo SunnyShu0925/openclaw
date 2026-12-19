@@ -1,193 +1,145 @@
-/**
- * Tests control-plane rate limiting for gateway method dispatch.
- */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isRetryableGatewayStartupUnavailableError } from "../../packages/gateway-protocol/src/startup-unavailable.js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createOperationalRunInstanceRef } from "../agents/operational-run-instance.js";
+import { withGatewayToolCallerIdentity } from "../agents/tools/gateway-caller-context.js";
 import {
-  testing as controlPlaneRateLimitTesting,
-  resolveControlPlaneRateLimitKey,
-} from "./control-plane-rate-limit.js";
-import { STARTUP_UNAVAILABLE_GATEWAY_METHODS } from "./methods/core-descriptors.js";
-import { handleGatewayRequest } from "./server-methods.js";
+  resetGatewayWorkAdmission,
+  tryBeginGatewaySuspendAdmission,
+} from "../process/gateway-work-admission.js";
+import { CONTROL_PLANE_RATE_LIMIT_MAX_REQUESTS } from "./control-plane-rate-limit.js";
+import { STARTUP_UNAVAILABLE_GATEWAY_METHODS } from "./methods/core-method-policy.js";
+import { sendAuthorizationRequest } from "./server-methods.authorization.test-support.js";
 import type { GatewayRequestHandler } from "./server-methods/types.js";
 
-const noWebchat = () => false;
+let clientSequence = 0;
 
-describe("gateway control-plane write rate limit", () => {
-  beforeEach(() => {
-    controlPlaneRateLimitTesting.resetControlPlaneRateLimitState();
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-19T00:00:00.000Z"));
+beforeEach(() => {
+  clientSequence += 1;
+  resetGatewayWorkAdmission();
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-02-19T00:00:00.000Z"));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  resetGatewayWorkAdmission();
+});
+
+function setup() {
+  const context = {
+    unavailableGatewayMethods: new Set<string>(),
+  };
+  const handler = vi.fn<GatewayRequestHandler>(({ respond }) => {
+    respond(true, undefined, undefined);
   });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    controlPlaneRateLimitTesting.resetControlPlaneRateLimitState();
-  });
-
-  function buildContext(logWarn = vi.fn()) {
-    return {
-      logGateway: {
-        warn: logWarn,
-      },
-    } as unknown as Parameters<typeof handleGatewayRequest>[0]["context"];
-  }
-
-  function buildConnect(): NonNullable<
-    Parameters<typeof handleGatewayRequest>[0]["client"]
-  >["connect"] {
-    return {
-      role: "operator",
+  const request = (method: string, params?: unknown) =>
+    sendAuthorizationRequest(method, params, {
+      connId: `conn-${clientSequence}`,
       scopes: ["operator.admin"],
-      client: {
-        id: "openclaw-control-ui",
-        version: "1.0.0",
-        platform: "macos",
-        mode: "ui",
-      },
-      minProtocol: 1,
-      maxProtocol: 1,
-    };
-  }
-
-  function buildClient() {
-    return {
-      connect: buildConnect(),
-      connId: "conn-1",
-      clientIp: "10.0.0.5",
-    } as Parameters<typeof handleGatewayRequest>[0]["client"];
-  }
-
-  async function runRequest(params: {
-    method: string;
-    context: Parameters<typeof handleGatewayRequest>[0]["context"];
-    client: Parameters<typeof handleGatewayRequest>[0]["client"];
-    handler: GatewayRequestHandler;
-  }) {
-    const respond = vi.fn();
-    await handleGatewayRequest({
-      req: {
-        type: "req",
-        id: crypto.randomUUID(),
-        method: params.method,
-      },
-      respond,
-      client: params.client,
-      isWebchatConnect: noWebchat,
-      context: params.context,
-      extraHandlers: {
-        [params.method]: params.handler,
-      },
+      context,
+      extraHandlers: { [method]: handler },
     });
-    return respond;
-  }
-
-  function respondCall(respond: ReturnType<typeof vi.fn>) {
-    const call = respond.mock.calls.at(0);
-    if (!call) {
-      throw new Error("Expected response call");
+  async function exhaust(method: string) {
+    for (let attempt = 0; attempt < CONTROL_PLANE_RATE_LIMIT_MAX_REQUESTS; attempt += 1) {
+      await request(method);
     }
-    return call as [
-      boolean,
-      unknown,
-      { code?: string; details?: unknown; retryAfterMs?: number; retryable?: boolean }?,
-    ];
+    return request(method);
   }
+  return { context, handler, request, exhaust };
+}
 
-  it("allows 3 control-plane writes and blocks the 4th in the same minute", async () => {
-    const handlerCalls = vi.fn();
-    const handler: GatewayRequestHandler = (opts) => {
-      handlerCalls(opts);
-      opts.respond(true, undefined, undefined);
-    };
-    const logWarn = vi.fn();
-    const context = buildContext(logWarn);
-    const client = buildClient();
+function expectBudgetResult(respond: ReturnType<typeof vi.fn>, allowed = false) {
+  expect(respond.mock.calls[0]).toEqual([
+    allowed,
+    undefined,
+    allowed ? undefined : expect.objectContaining({ code: "UNAVAILABLE", retryable: true }),
+  ]);
+}
 
-    await runRequest({ method: "config.patch", context, client, handler });
-    await runRequest({ method: "config.patch", context, client, handler });
-    await runRequest({ method: "config.patch", context, client, handler });
-    const blocked = await runRequest({ method: "config.patch", context, client, handler });
+it.each([
+  ["config.patch", false],
+  ["cron.add", false],
+  ["openclaw.setup.activate", true],
+] as const)("applies the control-plane budget to %s (exempt=%s)", async (method, exempt) => {
+  const { handler, exhaust } = setup();
+  expectBudgetResult(await exhaust(method), exempt);
+  expect(handler).toHaveBeenCalledTimes(CONTROL_PLANE_RATE_LIMIT_MAX_REQUESTS + Number(exempt));
+});
 
-    expect(handlerCalls).toHaveBeenCalledTimes(3);
-    const blockedCall = respondCall(blocked);
-    const error = blockedCall[2];
-    expect(blockedCall[0]).toBe(false);
-    expect(blockedCall[1]).toBeUndefined();
-    expect(error?.code).toBe("UNAVAILABLE");
-    expect(error?.retryable).toBe(true);
-    expect(logWarn).toHaveBeenCalledTimes(1);
-  });
+it("keeps reset status and impact readable without consuming the start and cancel budget", async () => {
+  const { request } = setup();
+  const reset = (action: string) => request("openclawId.reset", { action });
+  for (let i = 0; i < CONTROL_PLANE_RATE_LIMIT_MAX_REQUESTS; i++) {
+    expectBudgetResult(await reset("status"), true);
+    expectBudgetResult(await reset(i % 2 ? "start" : "cancel"), true);
+  }
+  expectBudgetResult(await reset("start"));
+  expectBudgetResult(await reset("cancel"));
+  expectBudgetResult(await reset("preview"), true);
+  expectBudgetResult(await reset("status"), true);
+});
 
-  it("resets the control-plane write budget after 60 seconds", async () => {
-    const handlerCalls = vi.fn();
-    const handler: GatewayRequestHandler = (opts) => {
-      handlerCalls(opts);
-      opts.respond(true, undefined, undefined);
-    };
-    const context = buildContext();
-    const client = buildClient();
+it("does not consume the write budget for requests refused during suspension", async () => {
+  const { handler, request } = setup();
+  const suspension = tryBeginGatewaySuspendAdmission(() => {});
+  expect(suspension?.commit()).toBe(true);
 
-    await runRequest({ method: "update.run", context, client, handler });
-    await runRequest({ method: "update.run", context, client, handler });
-    await runRequest({ method: "update.run", context, client, handler });
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const refused = await request("config.patch");
+    expect(refused.mock.calls[0]?.[2]).toMatchObject({
+      code: "UNAVAILABLE",
+      details: { reason: "gateway-suspending" },
+    });
+  }
+  expect(suspension?.release()).toBe(true);
 
-    const blocked = await runRequest({ method: "update.run", context, client, handler });
-    const blockedCall = respondCall(blocked);
-    expect(blockedCall[0]).toBe(false);
-    expect(blockedCall[1]).toBeUndefined();
-    expect(blockedCall[2]?.code).toBe("UNAVAILABLE");
+  expect(await request("config.patch")).toHaveBeenCalledWith(true, undefined, undefined);
+  expect(handler).toHaveBeenCalledOnce();
+});
 
-    vi.advanceTimersByTime(60_001);
+it("keeps suspension preparation rate-limited while admission is closed", async () => {
+  const { handler, exhaust } = setup();
+  const suspension = tryBeginGatewaySuspendAdmission(() => {});
+  expect(suspension?.commit()).toBe(true);
 
-    const allowed = await runRequest({ method: "update.run", context, client, handler });
-    expect(allowed).toHaveBeenCalledWith(true, undefined, undefined);
-    expect(handlerCalls).toHaveBeenCalledTimes(4);
-  });
+  expectBudgetResult(await exhaust("gateway.suspend.prepare"));
+  expect(handler).toHaveBeenCalledTimes(CONTROL_PLANE_RATE_LIMIT_MAX_REQUESTS);
+  expect(suspension?.release()).toBe(true);
+});
 
-  it.each(STARTUP_UNAVAILABLE_GATEWAY_METHODS)(
-    "blocks startup-gated method %s before dispatch with a retryable startup error",
-    async (method) => {
-      const handlerCalls = vi.fn();
-      const handler: GatewayRequestHandler = (opts) => {
-        handlerCalls(opts);
-        opts.respond(true, undefined, undefined);
-      };
-      const context = {
-        ...buildContext(),
-        unavailableGatewayMethods: new Set(STARTUP_UNAVAILABLE_GATEWAY_METHODS),
-      } as Parameters<typeof handleGatewayRequest>[0]["context"];
-      const client = buildClient();
+it.each(["chat.send", "web.login.start", "web.login.wait"])(
+  "blocks %s before dispatch during startup with a retryable error",
+  async (method) => {
+    const { context, handler, request } = setup();
+    context.unavailableGatewayMethods = new Set(STARTUP_UNAVAILABLE_GATEWAY_METHODS);
+    const blocked = await request(method);
+    expect(handler).not.toHaveBeenCalled();
+    expect(blocked.mock.calls[0]).toEqual([
+      false,
+      undefined,
+      expect.objectContaining({
+        code: "UNAVAILABLE",
+        retryable: true,
+        retryAfterMs: 500,
+        details: { reason: "startup-sidecars", method },
+      }),
+    ]);
+  },
+);
 
-      const blocked = await runRequest({ method, context, client, handler });
-
-      expect(handlerCalls).not.toHaveBeenCalled();
-      const blockedCall = respondCall(blocked);
-      const error = blockedCall[2];
-      expect(blockedCall[0]).toBe(false);
-      expect(blockedCall[1]).toBeUndefined();
-      expect(error?.code).toBe("UNAVAILABLE");
-      expect(error?.retryable).toBe(true);
-      expect(error?.retryAfterMs).toBe(500);
-      expect(error?.details).toEqual({ reason: "startup-sidecars", method });
-      expect(isRetryableGatewayStartupUnavailableError(error)).toBe(true);
+it("admits current run tools during startup", async () => {
+  const method = "sessions.list";
+  const { context, handler, request } = setup();
+  context.unavailableGatewayMethods = new Set(STARTUP_UNAVAILABLE_GATEWAY_METHODS);
+  await withGatewayToolCallerIdentity(
+    {
+      agentId: "main",
+      sessionKey: "agent:main:startup-tools",
+      operationalRunInstance: createOperationalRunInstanceRef("startup-tools"),
+      receiptAuthority: () => true,
+    },
+    async () => {
+      expect(await request(method)).toHaveBeenCalledWith(true, undefined, undefined);
+      expect(handler).toHaveBeenCalledOnce();
     },
   );
-
-  it("uses connId fallback when both device and client IP are unknown", () => {
-    const key = resolveControlPlaneRateLimitKey({
-      connect: buildConnect(),
-      connId: "conn-fallback",
-    });
-    expect(key).toBe("unknown-device|unknown-ip|conn=conn-fallback");
-  });
-
-  it("keeps device/IP-based key when identity is present", () => {
-    const key = resolveControlPlaneRateLimitKey({
-      connect: buildConnect(),
-      connId: "conn-fallback",
-      clientIp: "10.0.0.10",
-    });
-    expect(key).toBe("unknown-device|10.0.0.10");
-  });
 });

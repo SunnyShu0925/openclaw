@@ -1,167 +1,57 @@
-// Control UI chat module implements chat avatar behavior.
-import { html } from "lit";
-import type { GatewayHelloOk } from "../../api/gateway.ts";
-import { normalizeBasePath } from "../../app-route-paths.ts";
-import { resolveControlUiAuthHeader } from "../../app/control-ui-auth.ts";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import type { GatewayBrowserClient, GatewayHelloOk } from "../../api/gateway.ts";
+import type { AgentsListResult } from "../../api/types.ts";
+import { fetchAssistantIdentity } from "../../app/assistant-identity.ts";
+import type { ApplicationContext } from "../../app/context.ts";
+import { hasSameOriginGatewayTransport } from "../../dev-gateway.ts";
 import {
-  resolveLocalUserAvatarText,
-  resolveLocalUserAvatarUrl,
-  resolveLocalUserName,
-} from "../../app/user-identity.ts";
-import {
-  assistantAvatarFallbackUrl,
-  resolveAssistantTextAvatar,
-} from "../../lib/agents/display.ts";
-import type { AssistantIdentity } from "../../lib/assistant-identity.ts";
+  normalizeAssistantIdentity,
+  type AssistantIdentity,
+} from "../../lib/assistant-identity.ts";
 import { isRenderableControlUiAvatarUrl } from "../../lib/avatar.ts";
-import { normalizeRoleForGrouping } from "../../lib/chat/message-normalizer.ts";
+import { readMessageSenderSession, resolveMessageRole } from "../../lib/chat/message-normalizer.ts";
+import { resolveAvatarImageUrl, retainAvatarImageUrl } from "../../lib/identity-avatar-loader.ts";
 import {
   DEFAULT_AGENT_ID,
   isUiGlobalSessionKey,
   parseAgentSessionKey,
+  readSessionDefaults,
   resolveUiSelectedGlobalAgentId,
 } from "../../lib/sessions/session-key.ts";
+import { captureChatConnectionOwner } from "./chat-connection-owner.ts";
 
-export function renderChatAvatar(
-  role: string,
-  assistant?: Pick<AssistantIdentity, "name" | "avatar">,
-  user?: { name?: string | null; avatar?: string | null },
-  basePath?: string,
-  authToken?: string | null,
-) {
-  const normalized = normalizeRoleForGrouping(role);
-  const assistantName = assistant?.name?.trim() || "Assistant";
-  const assistantAvatar = assistant?.avatar?.trim() || "";
-  const assistantAvatarText = resolveAssistantTextAvatar(assistantAvatar);
-  const assistantFallbackAvatar = assistantAvatarFallbackUrl(basePath ?? "");
-  const userName = resolveLocalUserName(user);
-  const userAvatarUrl = resolveLocalUserAvatarUrl(user);
-  const userAvatarText = resolveLocalUserAvatarText(user);
-  const initial =
-    normalized === "user"
-      ? html`
-          <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18">
-            <circle cx="12" cy="8" r="4" />
-            <path d="M20 21a8 8 0 1 0-16 0" />
-          </svg>
-        `
-      : normalized === "assistant"
-        ? html`
-            <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18">
-              <path d="M12 2l2.4 7.2H22l-6 4.8 2.4 7.2L12 16l-6.4 5.2L8 14 2 9.2h7.6z" />
-            </svg>
-          `
-        : normalized === "tool"
-          ? html`
-              <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18">
-                <path
-                  d="M12 15.5A3.5 3.5 0 0 1 8.5 12 3.5 3.5 0 0 1 12 8.5a3.5 3.5 0 0 1 3.5 3.5 3.5 3.5 0 0 1-3.5 3.5m7.43-2.53a7.76 7.76 0 0 0 .07-1 7.76 7.76 0 0 0-.07-.97l2.11-1.63a.5.5 0 0 0 .12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1a7.15 7.15 0 0 0-1.69-.98l-.38-2.65A.49.49 0 0 0 14 2h-4a.49.49 0 0 0-.49.42l-.38 2.65a7.15 7.15 0 0 0-1.69.98l-2.49-1a.5.5 0 0 0-.61.22l-2 3.46a.49.49 0 0 0 .12.64L4.57 11a7.9 7.9 0 0 0 0 1.94l-2.11 1.69a.49.49 0 0 0-.12.64l2 3.46a.5.5 0 0 0 .61.22l2.49-1c.52.4 1.08.72 1.69.98l.38 2.65c.05.24.26.42.49.42h4c.23 0 .44-.18.49-.42l.38-2.65a7.15 7.15 0 0 0 1.69-.98l2.49 1a.5.5 0 0 0 .61-.22l2-3.46a.49.49 0 0 0-.12-.64z"
-                />
-              </svg>
-            `
-          : html`
-              <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18">
-                <circle cx="12" cy="12" r="10" />
-                <text
-                  x="12"
-                  y="16.5"
-                  text-anchor="middle"
-                  font-size="14"
-                  font-weight="600"
-                  fill="var(--bg, #fff)"
-                >
-                  ?
-                </text>
-              </svg>
-            `;
-  const className =
-    normalized === "user"
-      ? "user"
-      : normalized === "assistant"
-        ? "assistant"
-        : normalized === "tool"
-          ? "tool"
-          : "other";
+export { ChatAvatar, ForwardedAvatar } from "./chat-avatar-view.tsx";
 
-  if (normalized === "user" && userAvatarUrl) {
-    return html`<img class="chat-avatar ${className}" src="${userAvatarUrl}" alt="${userName}" />`;
-  }
-
-  if (normalized === "user" && userAvatarText) {
-    return html`<div class="chat-avatar ${className}" aria-label="${userName}">
-      ${userAvatarText}
-    </div>`;
-  }
-
-  if (assistantAvatar && normalized === "assistant") {
-    if (isAvatarUrl(assistantAvatar)) {
-      if (authToken?.trim() && assistantAvatar.startsWith("/")) {
-        return html`<img
-          class="chat-avatar ${className} chat-avatar--logo"
-          src="${assistantFallbackAvatar}"
-          alt="${assistantName}"
-        />`;
-      }
-      return html`<img
-        class="chat-avatar ${className}"
-        src="${assistantAvatar}"
-        alt="${assistantName}"
-      />`;
-    }
-    if (assistantAvatarText) {
-      return html`<div class="chat-avatar ${className}" aria-label="${assistantName}">
-        ${assistantAvatarText}
-      </div>`;
-    }
-    return html`<img
-      class="chat-avatar ${className} chat-avatar--logo"
-      src="${assistantFallbackAvatar}"
-      alt="${assistantName}"
-    />`;
-  }
-
-  if (normalized === "assistant") {
-    return html`<img
-      class="chat-avatar ${className} chat-avatar--logo"
-      src="${assistantFallbackAvatar}"
-      alt="${assistantName}"
-    />`;
-  }
-
-  return html`<div class="chat-avatar ${className}">${initial}</div>`;
-}
-
-function isAvatarUrl(value: string): boolean {
-  const trimmed = value.trim();
-  return trimmed.startsWith("blob:") || isRenderableControlUiAvatarUrl(trimmed);
-}
-
-export type ChatAvatarHost = {
+type ChatAvatarHost = {
   assistantAgentId?: string | null;
-  agentsList?: { defaultId?: string | null } | null;
-  basePath: string;
+  agentsList?: { defaultId?: string | null; agents?: AgentsListResult["agents"] } | null;
   chatAvatarReason?: string | null;
-  chatAvatarSource?: string | null;
   chatAvatarStatus?: "none" | "local" | "remote" | "data" | null;
   chatAvatarUrl: string | null;
+  senderAgentAvatars?: ReadonlyMap<string, string | null>;
+  client?: GatewayBrowserClient | null;
   connected: boolean;
+  connectionEpoch?: number;
   hello: GatewayHelloOk | null;
-  password?: string | null;
   sessionKey: string;
-  settings?: { token?: string | null } | null;
+  cacheChatAvatarSource?: (agentId: string, source: string | null) => void;
 };
 
 const chatAvatarRequestVersions = new WeakMap<object, number>();
-const chatAvatarObjectUrls = new WeakMap<object, string>();
+const chatAvatarDisplayedAgents = new WeakMap<object, string>();
+const senderAvatarRequests = new WeakMap<object, object>();
+const senderAvatarInputs = new WeakMap<object, unknown[]>();
 
-function readHelloDefaultAgentId(host: Pick<ChatAvatarHost, "hello">): string | undefined {
-  const snapshot = host.hello?.snapshot as
-    | { sessionDefaults?: { defaultAgentId?: string } }
-    | undefined;
-  return snapshot?.sessionDefaults?.defaultAgentId?.trim() || undefined;
-}
+const CHAT_AVATAR_CACHE_LIMIT = 24;
+const currentAvatarReference = Symbol("current-chat-avatar");
+const chatAvatarReferences = new WeakMap<
+  object,
+  Map<string | typeof currentAvatarReference, () => void>
+>();
 
-export function resolveAgentIdForSession(host: ChatAvatarHost): string | null {
+export function resolveAgentIdForSession(
+  host: Pick<ChatAvatarHost, "sessionKey" | "assistantAgentId" | "agentsList" | "hello">,
+): string {
   const parsed = parseAgentSessionKey(host.sessionKey);
   if (parsed?.agentId) {
     return parsed.agentId;
@@ -169,164 +59,222 @@ export function resolveAgentIdForSession(host: ChatAvatarHost): string | null {
   if (isUiGlobalSessionKey(host.sessionKey)) {
     return resolveUiSelectedGlobalAgentId(host) || DEFAULT_AGENT_ID;
   }
-  return readHelloDefaultAgentId(host) || DEFAULT_AGENT_ID;
+  return readSessionDefaults(host)?.defaultAgentId?.trim() || DEFAULT_AGENT_ID;
+}
+
+export function cachedChatAssistantIdentity(
+  state: Pick<ChatAvatarHost, "sessionKey" | "assistantAgentId" | "agentsList" | "hello">,
+  context?: Pick<ApplicationContext, "agentIdentity" | "config" | "gateway">,
+): AssistantIdentity {
+  const agentId = resolveAgentIdForSession(state);
+  const bootstrap = context?.config.current.assistantIdentity;
+  if (
+    context &&
+    bootstrap?.agentId === agentId &&
+    hasSameOriginGatewayTransport(context.gateway.connection.gatewayUrl)
+  ) {
+    return bootstrap;
+  }
+  const cached = context?.agentIdentity.get(agentId);
+  if (cached) {
+    return normalizeAssistantIdentity({ ...cached, avatar: cached.avatar || cached.emoji });
+  }
+  return { name: bootstrap && !bootstrap.agentId ? bootstrap.name : "", avatar: null };
 }
 
 function beginChatAvatarRequest(host: ChatAvatarHost): number {
-  const key = host as object;
-  const nextVersion = (chatAvatarRequestVersions.get(key) ?? 0) + 1;
-  chatAvatarRequestVersions.set(key, nextVersion);
+  const nextVersion = (chatAvatarRequestVersions.get(host) ?? 0) + 1;
+  chatAvatarRequestVersions.set(host, nextVersion);
   return nextVersion;
 }
 
-function shouldApplyChatAvatarResult(
-  host: ChatAvatarHost,
-  version: number,
-  sessionKey: string,
-  agentId: string | null,
-): boolean {
-  return (
-    chatAvatarRequestVersions.get(host as object) === version &&
-    host.sessionKey === sessionKey &&
-    resolveAgentIdForSession(host) === agentId
-  );
-}
-
-function buildAvatarMetaUrl(basePath: string, agentId: string): string {
-  const base = normalizeBasePath(basePath);
-  const encoded = encodeURIComponent(agentId);
-  return base ? `${base}/avatar/${encoded}?meta=1` : `/avatar/${encoded}?meta=1`;
-}
-
-function clearChatAvatarUrl(host: ChatAvatarHost) {
-  const key = host as object;
-  const previousBlobUrl = chatAvatarObjectUrls.get(key);
-  if (previousBlobUrl) {
-    URL.revokeObjectURL(previousBlobUrl);
-    chatAvatarObjectUrls.delete(key);
-  }
-  host.chatAvatarUrl = null;
-}
-
 function clearChatAvatarState(host: ChatAvatarHost) {
-  clearChatAvatarUrl(host);
-  host.chatAvatarSource = null;
+  const references = chatAvatarReferences.get(host);
+  references?.get(currentAvatarReference)?.();
+  references?.delete(currentAvatarReference);
+  host.chatAvatarUrl = null;
   host.chatAvatarStatus = null;
   host.chatAvatarReason = null;
 }
 
-function setChatAvatarUrl(host: ChatAvatarHost, nextUrl: string | null) {
-  const key = host as object;
-  const previousBlobUrl = chatAvatarObjectUrls.get(key);
-  if (previousBlobUrl && previousBlobUrl !== nextUrl) {
-    URL.revokeObjectURL(previousBlobUrl);
-    chatAvatarObjectUrls.delete(key);
-  }
-  if (nextUrl?.startsWith("blob:")) {
-    chatAvatarObjectUrls.set(key, nextUrl);
-  }
-  host.chatAvatarUrl = nextUrl;
-}
-
-function setChatAvatarMeta(
+function rememberChatAvatarReference(
   host: ChatAvatarHost,
-  data: {
-    avatarSource?: unknown;
-    avatarStatus?: unknown;
-    avatarReason?: unknown;
-  },
+  key: string | typeof currentAvatarReference,
+  release: () => void,
 ) {
-  const status =
-    data.avatarStatus === "none" ||
-    data.avatarStatus === "local" ||
-    data.avatarStatus === "remote" ||
-    data.avatarStatus === "data"
-      ? data.avatarStatus
-      : null;
-  host.chatAvatarSource =
-    typeof data.avatarSource === "string" && data.avatarSource.trim()
-      ? data.avatarSource.trim()
-      : null;
-  host.chatAvatarStatus = status;
-  host.chatAvatarReason =
-    typeof data.avatarReason === "string" && data.avatarReason.trim()
-      ? data.avatarReason.trim()
-      : null;
+  let references = chatAvatarReferences.get(host);
+  if (!references) {
+    references = new Map();
+    chatAvatarReferences.set(host, references);
+  }
+  references.get(key)?.();
+  references.set(key, release);
 }
 
-function buildControlUiAuthHeaders(authHeader: string | null): Record<string, string> | undefined {
-  return authHeader ? { Authorization: authHeader } : undefined;
+export function invalidateChatAvatarCache(host: ChatAvatarHost): void {
+  beginChatAvatarRequest(host);
+  for (const release of chatAvatarReferences.get(host)?.values() ?? []) {
+    release();
+  }
+  chatAvatarReferences.delete(host);
+  chatAvatarDisplayedAgents.delete(host);
+  senderAvatarRequests.delete(host);
+  senderAvatarInputs.delete(host);
+  host.senderAgentAvatars = undefined;
+  clearChatAvatarState(host);
 }
 
-function isLocalControlUiAvatarUrl(avatarUrl: string): boolean {
-  return avatarUrl.startsWith("/");
+async function loadChatAvatarSnapshot(host: ChatAvatarHost, agentId: string) {
+  const client = host.client;
+  const connectionIsCurrent = captureChatConnectionOwner(host);
+  const sessionAgentId = resolveAgentIdForSession(host);
+  if (!client || !host.connected) {
+    return null;
+  }
+  let release: () => void = () => undefined;
+  try {
+    const identity = await fetchAssistantIdentity(client, agentId);
+    if (!identity || !connectionIsCurrent() || resolveAgentIdForSession(host) !== sessionAgentId) {
+      return null;
+    }
+    const avatar = identity.avatar?.trim() ?? "";
+    const managed = avatar.startsWith("/");
+    const hasImage = managed || isRenderableControlUiAvatarUrl(avatar);
+    const imageUrl = managed ? resolveAvatarImageUrl(avatar) : hasImage ? avatar : null;
+    release = retainAvatarImageUrl(imageUrl);
+    const url = await imageUrl;
+    if (hasImage && url === null) {
+      release();
+      return null;
+    }
+    return {
+      release,
+      source: hasImage ? avatar : null,
+      status: identity.avatarStatus ?? null,
+      reason: identity.avatarReason ?? null,
+      url,
+    };
+  } catch {
+    release();
+    return null;
+  }
+}
+
+export async function refreshSenderAgentAvatars(
+  host: (ChatAvatarHost & { chatMessages: unknown[] }) | undefined,
+): Promise<void> {
+  if (!host) {
+    return;
+  }
+  const inputs = [
+    host.chatMessages,
+    host.agentsList,
+    host.sessionKey,
+    host.assistantAgentId,
+    host.connected,
+    host.client,
+    host.connectionEpoch,
+  ];
+  const previous = senderAvatarInputs.get(host);
+  if (previous && inputs.every((input, index) => input === previous[index])) {
+    return;
+  }
+  senderAvatarInputs.set(host, inputs);
+  const request = {};
+  senderAvatarRequests.set(host, request);
+  const sessionKey = host.sessionKey;
+  const agentId = resolveAgentIdForSession(host);
+  const connectionIsCurrent = captureChatConnectionOwner(host);
+  const agents = host.agentsList?.agents;
+  const remainingIds = new Set(agents?.map((agent) => agent.id));
+  const ids: string[] = [];
+  if (host.connected) {
+    for (const message of host.chatMessages) {
+      if (resolveMessageRole(message) !== "assistant") {
+        continue;
+      }
+      const id = readMessageSenderSession(asOptionalRecord(message)?.senderSession)?.agentId;
+      if (id && id !== agentId && remainingIds.delete(id)) {
+        ids.push(id);
+        if (ids.length === CHAT_AVATAR_CACHE_LIMIT - 1) {
+          break;
+        }
+      }
+    }
+  }
+  const previousAvatars = host.senderAgentAvatars;
+  const snapshots = ids.length
+    ? await Promise.all(ids.map((id) => loadChatAvatarSnapshot(host, id)))
+    : [];
+  if (
+    ids.length &&
+    (!connectionIsCurrent() ||
+      host.agentsList?.agents !== agents ||
+      host.sessionKey !== sessionKey ||
+      resolveAgentIdForSession(host) !== agentId ||
+      senderAvatarRequests.get(host) !== request)
+  ) {
+    for (const snapshot of snapshots) {
+      snapshot?.release();
+    }
+    return;
+  }
+  const references = chatAvatarReferences.get(host);
+  for (const [key, release] of references ?? []) {
+    if (key !== currentAvatarReference && !ids.includes(key)) {
+      release();
+      references?.delete(key);
+    }
+  }
+  const avatars = new Map(
+    ids.map((id, index) => {
+      const snapshot = snapshots[index];
+      if (snapshot) {
+        rememberChatAvatarReference(host, id, snapshot.release);
+        host.cacheChatAvatarSource?.(id, snapshot.source);
+      }
+      return [id, snapshot ? snapshot.url : (previousAvatars?.get(id) ?? null)];
+    }),
+  );
+  if (
+    avatars.size !== (previousAvatars?.size ?? 0) ||
+    [...avatars].some(([id, url]) => previousAvatars?.get(id) !== url)
+  ) {
+    host.senderAgentAvatars = avatars;
+  }
 }
 
 export async function refreshChatAvatar(host: ChatAvatarHost) {
   if (!host.connected) {
-    clearChatAvatarState(host);
+    invalidateChatAvatarCache(host);
     return;
   }
   const sessionKey = host.sessionKey;
+  const connectionIsCurrent = captureChatConnectionOwner(host);
   const requestVersion = beginChatAvatarRequest(host);
   const agentId = resolveAgentIdForSession(host);
-  if (!agentId) {
-    if (shouldApplyChatAvatarResult(host, requestVersion, sessionKey, agentId)) {
-      clearChatAvatarState(host);
-    }
+  const showingSameAgent = chatAvatarDisplayedAgents.get(host) === agentId;
+  if (!showingSameAgent) {
+    clearChatAvatarState(host);
+  }
+  const snapshot = await loadChatAvatarSnapshot(host, agentId);
+  if (
+    !connectionIsCurrent() ||
+    chatAvatarRequestVersions.get(host) !== requestVersion ||
+    host.sessionKey !== sessionKey ||
+    resolveAgentIdForSession(host) !== agentId
+  ) {
+    snapshot?.release();
     return;
   }
-  clearChatAvatarState(host);
-  const authHeader = resolveControlUiAuthHeader(host);
-  const headers = buildControlUiAuthHeaders(authHeader);
-  const url = buildAvatarMetaUrl(host.basePath, agentId);
-  try {
-    const res = await fetch(url, { method: "GET", ...(headers ? { headers } : {}) });
-    if (!shouldApplyChatAvatarResult(host, requestVersion, sessionKey, agentId)) {
-      return;
-    }
-    if (!res.ok) {
-      clearChatAvatarState(host);
-      return;
-    }
-    const data = (await res.json()) as {
-      avatarUrl?: unknown;
-      avatarSource?: unknown;
-      avatarStatus?: unknown;
-      avatarReason?: unknown;
-    };
-    if (!shouldApplyChatAvatarResult(host, requestVersion, sessionKey, agentId)) {
-      return;
-    }
-    setChatAvatarMeta(host, data);
-    const avatarUrl = typeof data.avatarUrl === "string" ? data.avatarUrl.trim() : "";
-    if (!avatarUrl || !isRenderableControlUiAvatarUrl(avatarUrl)) {
-      clearChatAvatarUrl(host);
-      return;
-    }
-    if (!isLocalControlUiAvatarUrl(avatarUrl)) {
-      setChatAvatarUrl(host, avatarUrl);
-      return;
-    }
-    const avatarRes = await fetch(avatarUrl, {
-      method: "GET",
-      ...(headers ? { headers } : {}),
-    });
-    if (!avatarRes.ok) {
-      if (shouldApplyChatAvatarResult(host, requestVersion, sessionKey, agentId)) {
-        clearChatAvatarUrl(host);
-      }
-      return;
-    }
-    const blobUrl = URL.createObjectURL(await avatarRes.blob());
-    if (!shouldApplyChatAvatarResult(host, requestVersion, sessionKey, agentId)) {
-      URL.revokeObjectURL(blobUrl);
-      return;
-    }
-    setChatAvatarUrl(host, blobUrl);
-  } catch {
-    if (shouldApplyChatAvatarResult(host, requestVersion, sessionKey, agentId)) {
-      clearChatAvatarState(host);
-    }
+  if (snapshot) {
+    rememberChatAvatarReference(host, currentAvatarReference, snapshot.release);
+    host.chatAvatarStatus = snapshot.status;
+    host.chatAvatarReason = snapshot.reason;
+    host.chatAvatarUrl = snapshot.url;
+    chatAvatarDisplayedAgents.set(host, agentId);
+    host.cacheChatAvatarSource?.(agentId, snapshot.source);
+  } else if (!showingSameAgent) {
+    clearChatAvatarState(host);
   }
 }

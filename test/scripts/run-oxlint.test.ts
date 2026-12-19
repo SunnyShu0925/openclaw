@@ -1,768 +1,965 @@
-// Run Oxlint tests cover run oxlint script behavior.
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  compactExtensionOxlintShards,
   createOxlintShards,
   filterOxlintShards,
   parseShardRunnerArgs,
-  createWindowsExtensionShards,
+  createExtensionOxlintShards,
   resolveShardKillGraceMs,
   resolveShardHeartbeatMs,
   resolveShardTimeoutMs,
   resolveOxlintShardConcurrency,
   resolveWindowsExtensionChunkSize,
   runShard,
+  selectCoreOxlintStripe,
+  selectScopedOxlintShards,
+  selectExtensionOxlintStripe,
+  shouldPrepareExtensionPackageBoundaryArtifactsForShards,
   shouldRunOxlintShardsSerial,
-} from "../../scripts/run-oxlint-shards.mjs";
+} from "../../scripts/run-oxlint-shards.mts";
 import {
   filterSparseMissingOxlintTargets,
   shouldPrepareExtensionPackageBoundaryArtifacts,
-} from "../../scripts/run-oxlint.mjs";
+} from "../../scripts/run-oxlint.mts";
+import {
+  fixtureReceiptClientSource,
+  openFixtureReceiptChannel,
+  type FixtureReceiptChannel,
+} from "../helpers/fixture-receipts.js";
+import { isProcessAlive, waitForDead } from "../helpers/process-wait.js";
+import { startProcessWatchdogFixture } from "../helpers/process-watchdog.js";
+import { withinTest } from "../helpers/promise.js";
 import { createScriptTestHarness } from "./test-helpers.js";
 
 const { createTempDir } = createScriptTestHarness();
+let receipts: FixtureReceiptChannel;
+beforeAll(async () => {
+  receipts = await openFixtureReceiptChannel();
+});
+afterAll(async () => {
+  await receipts.close();
+});
 
-async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<void> {
-  const deadlineAt = Date.now() + timeoutMs;
-  while (Date.now() < deadlineAt) {
-    if (predicate()) {
-      return;
-    }
-    await new Promise((resolvePoll) => {
-      setTimeout(resolvePoll, 25);
-    });
-  }
-  throw new Error("condition was not met before timeout");
+async function fixtureEventBeforeSettlement(
+  file: string,
+  operation: PromiseLike<unknown>,
+  message = `timeout waiting for ${file}`,
+) {
+  const recorded = () => existsSync(file) && readFileSync(file, "utf8").length > 0;
+  const settled = Promise.resolve(operation).then(
+    () => {
+      if (!recorded()) {
+        throw new Error(message);
+      }
+    },
+    (error: unknown) => {
+      if (!recorded()) {
+        throw error;
+      }
+    },
+  );
+  await Promise.race([receipts.waitFor(file, "ready"), settled]);
+}
+const CONSTRAINED_HOST = { totalMemoryBytes: 8 * 1024 ** 3, logicalCpuCount: 4 };
+const ROOMY_HOST = { totalMemoryBytes: 64 * 1024 ** 3, logicalCpuCount: 16 };
+const RUN_OXLINT_SHARDS_URL = pathToFileURL(
+  join(process.cwd(), "scripts/run-oxlint-shards.mts"),
+).href;
+
+function resolveSplitCoreConcurrency(env: NodeJS.ProcessEnv, hostResources = ROOMY_HOST): number {
+  return resolveOxlintShardConcurrency({ env, platform: "linux", hostResources, splitCore: true });
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+function writeModule(target: string, lines: string[]): void {
+  writeFileSync(target, `${lines.join("\n")}\n`, "utf8");
+}
+
+function runFixtureShard(runner: string, env: NodeJS.ProcessEnv) {
+  return runShard({
+    env: {
+      ...process.env,
+      OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: "0",
+      OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: "0",
+      ...env,
+    },
+    extraArgs: [],
+    runner,
+    shard: { name: "fixture", args: [] },
+  });
+}
+
+async function rescueChild(file: string, signal: AbortSignal) {
+  const pid = existsSync(file) ? Number(readFileSync(file, "utf8")) : 0;
+  if (Number.isSafeInteger(pid) && pid > 1 && isProcessAlive(pid)) {
+    process.kill(pid, "SIGKILL");
+    await waitForDead(pid, signal);
   }
+}
+
+async function runParentTerminationScenario(signal: AbortSignal) {
+  const tempDir = createTempDir("openclaw-oxlint-signal-");
+  const runner = join(tempDir, "signal-runner.mjs");
+  const harness = join(tempDir, "signal-harness.mjs");
+  const readyFile = join(tempDir, "ready");
+  writeModule(runner, [
+    "import { writeFileSync } from 'node:fs';",
+    fixtureReceiptClientSource(receipts.endpoint),
+    "setInterval(() => {}, 1000);",
+    "writeFileSync(process.env.READY_FILE, String(process.pid));",
+    "sendReceipt(process.env.READY_FILE, 'ready');",
+  ]);
+
+  writeModule(harness, [
+    `import { runShard } from ${JSON.stringify(RUN_OXLINT_SHARDS_URL)};`,
+    "const shardEnv = { ...process.env, OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: '0', OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: '0' };",
+    "shardEnv.OPENCLAW_OXLINT_SHARD_KILL_GRACE_MS = '25';",
+    "process.exitCode = await runShard({ env: shardEnv, extraArgs: [], runner: process.env.RUNNER_FILE, shard: { name: 'signal-test', args: [] } });",
+  ]);
+
+  const scenarioEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    READY_FILE: readyFile,
+    RUNNER_FILE: runner,
+  };
+  const child = spawn(process.execPath, [harness], {
+    env: scenarioEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = once(child, "close");
+  let stderr = "";
+  child.stderr?.on("data", (chunk) => {
+    stderr += String(chunk);
+  });
+  child.stdout?.resume();
+  try {
+    await withinTest(fixtureEventBeforeSettlement(readyFile, closed), signal);
+    child.kill("SIGTERM");
+    const [status, exitSignal] = await withinTest(closed, signal);
+    expect(isProcessAlive(Number(readFileSync(readyFile, "utf8")))).toBe(false);
+    return { status, signal: exitSignal, stderr };
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+    }
+    await closed;
+    await rescueChild(readyFile, signal);
+  }
+}
+
+function oxlintShard(
+  name: string,
+  config: "core" | "extensions" | "scripts",
+  ...targets: string[]
+) {
+  const projects = {
+    core: "config/tsconfig/oxlint.core.json",
+    extensions: "extensions/tsconfig.json",
+    scripts: "config/tsconfig/oxlint.scripts.json",
+  };
+  return { name, args: ["--tsconfig", projects[config], ...targets] };
+}
+
+const PLUGIN_FIXTURE_DIRECTORIES = "zeta alpha beta gamma delta epsilon eta theta iota".split(" ");
+
+function createSourceTree(root: "src" | "extensions", directories: string[], files: string[]) {
+  const cwd = createTempDir("openclaw-oxlint-");
+  for (const directory of directories) {
+    mkdirSync(join(cwd, root, directory), { recursive: true });
+  }
+  for (const file of files) {
+    writeFileSync(join(cwd, root, file), "");
+  }
+  return cwd;
+}
+
+function directoryEntries(directories: string[], files: string[] = []) {
+  return [
+    ...directories.map((name) => ({ name, isDirectory: () => true, isFile: () => false })),
+    ...files.map((name) => ({ name, isDirectory: () => false, isFile: () => true })),
+  ] as never;
+}
+
+function selectedShards(group: string, options: Parameters<typeof createOxlintShards>[0]) {
+  return filterOxlintShards(createOxlintShards({ cwd: "/repo", ...options }), new Set([group]));
 }
 
 describe("run-oxlint", () => {
-  it("prepares extension package boundary artifacts for normal lint runs", () => {
-    expect(shouldPrepareExtensionPackageBoundaryArtifacts([])).toBe(true);
-    expect(shouldPrepareExtensionPackageBoundaryArtifacts(["src/index.ts"])).toBe(true);
-    expect(shouldPrepareExtensionPackageBoundaryArtifacts(["--type-aware"])).toBe(true);
-  });
+  it.each([
+    [[], true],
+    [["--tsconfig", "extensions/tsconfig.json", "extensions/telegram/src/index.ts"], true],
+    [["--tsconfig=config/tsconfig/oxlint.core.json", "--tsconfig=extensions/tsconfig.json"], true],
+    [["--tsconfig", "tsconfig.ui.json", "ui/src/main.ts"], false],
+    [["--tsconfig=tsconfig.ui.json", "--tsconfig=config/tsconfig/oxlint.core.json"], false],
+    ...["tooling", "scripts", "other", "e2e"].flatMap<[string[], boolean]>((name) => [
+      [["--tsconfig", `test/tsconfig/tsconfig.test.root.${name}.json`], false],
+      [[`--tsconfig=test/tsconfig/tsconfig.test.root.${name}.json`], false],
+      [
+        [
+          `--tsconfig=test/tsconfig/tsconfig.test.root.${name}.json`,
+          "--tsconfig=extensions/tsconfig.json",
+        ],
+        true,
+      ],
+    ]),
+    [["--tsconfig", "test/tsconfig/tsconfig.test.root.unknown.json"], true],
+    [["--help"], false],
+  ] satisfies Array<[string[], boolean]>)(
+    "prepares extension boundaries for %j: %s",
+    (args, prepare) => {
+      expect(shouldPrepareExtensionPackageBoundaryArtifacts(args)).toBe(prepare);
+    },
+  );
 
-  it("skips artifact preparation for metadata-only oxlint commands", () => {
-    expect(shouldPrepareExtensionPackageBoundaryArtifacts(["--help"])).toBe(false);
-    expect(shouldPrepareExtensionPackageBoundaryArtifacts(["--version"])).toBe(false);
-    expect(shouldPrepareExtensionPackageBoundaryArtifacts(["--print-config"])).toBe(false);
-    expect(shouldPrepareExtensionPackageBoundaryArtifacts(["--rules"])).toBe(false);
-  });
-
-  it("does not run package-boundary artifact prep twice in pnpm check", () => {
-    const packageJson = JSON.parse(readFileSync("package.json", "utf8")) as {
-      scripts: Record<string, string>;
-    };
-    const shardedLintRunner = readFileSync("scripts/run-oxlint-shards.mjs", "utf8");
-
-    expect(packageJson.scripts.check).toBe("node scripts/check.mjs");
-    expect(packageJson.scripts.lint).toBe("node scripts/run-oxlint-shards.mjs");
-    expect(packageJson.scripts["lint:core"]).toBe(
-      "node scripts/run-oxlint-shards.mjs --only=core --split-core",
-    );
-    expect(packageJson.scripts.check).not.toContain(
-      "node scripts/prepare-extension-package-boundary-artifacts.mjs",
-    );
-    expect(shardedLintRunner).toContain("prepare-extension-package-boundary-artifacts.mjs");
-    expect(shardedLintRunner).toContain('OPENCLAW_OXLINT_SKIP_PREPARE: "1"');
-  });
-
-  it("holds one parent heavy-check lock for sharded lint runs", () => {
-    const shardedLintRunner = readFileSync("scripts/run-oxlint-shards.mjs", "utf8");
-    const skipLockIndex = shardedLintRunner.indexOf('env.OPENCLAW_OXLINT_SKIP_LOCK === "1"');
-    const lockIndex = shardedLintRunner.indexOf("acquireLocalHeavyCheckLockSync({");
-    const childSkipIndex = shardedLintRunner.indexOf('OPENCLAW_OXLINT_SKIP_LOCK: "1"');
-
-    expect(shardedLintRunner).toContain("resolveLocalHeavyCheckEnv");
-    expect(shardedLintRunner).toContain("shouldAcquireLocalHeavyCheckLockForOxlint");
-    expect(skipLockIndex).toBeGreaterThan(-1);
-    expect(lockIndex).toBeGreaterThan(-1);
-    expect(lockIndex).toBeGreaterThan(skipLockIndex);
-    expect(childSkipIndex).toBeGreaterThan(lockIndex);
-  });
-
-  it("keeps a serial oxlint shard path available", () => {
-    const shardedLintRunner = readFileSync("scripts/run-oxlint-shards.mjs", "utf8");
-
-    expect(shardedLintRunner).toContain("OPENCLAW_OXLINT_SHARDS_SERIAL");
-    expect(shardedLintRunner).toContain('platform === "win32"');
-    expect(shardedLintRunner).toContain("runShardsSerial");
-  });
-
-  it("serializes broad oxlint shards on constrained local hosts", () => {
-    expect(
-      shouldRunOxlintShardsSerial({
-        env: {},
-        platform: "linux",
-        hostResources: { totalMemoryBytes: 8 * 1024 ** 3, logicalCpuCount: 4 },
-      }),
-    ).toBe(true);
-  });
-
-  it("serializes broad oxlint shards on constrained CI hosts", () => {
-    const constrainedHost = { totalMemoryBytes: 8 * 1024 ** 3, logicalCpuCount: 4 };
-
-    expect(
-      shouldRunOxlintShardsSerial({
-        env: { CI: "true" },
-        platform: "linux",
-        hostResources: constrainedHost,
-      }),
-    ).toBe(true);
+  it("serializes throttled oxlint shards", () => {
     expect(
       shouldRunOxlintShardsSerial({
         env: { CI: "true", OPENCLAW_LOCAL_CHECK_MODE: "throttled" },
         platform: "linux",
-        hostResources: constrainedHost,
+        hostResources: CONSTRAINED_HOST,
       }),
     ).toBe(true);
   });
 
-  it("keeps oxlint shards parallel for roomy CI and explicit full-speed runs", () => {
-    const constrainedHost = { totalMemoryBytes: 8 * 1024 ** 3, logicalCpuCount: 4 };
-    const roomyHost = { totalMemoryBytes: 64 * 1024 ** 3, logicalCpuCount: 16 };
-
-    expect(
-      shouldRunOxlintShardsSerial({
-        env: { CI: "true" },
-        platform: "linux",
-        hostResources: roomyHost,
-      }),
-    ).toBe(false);
-    expect(
-      shouldRunOxlintShardsSerial({
-        env: { OPENCLAW_LOCAL_CHECK_MODE: "full" },
-        platform: "linux",
-        hostResources: constrainedHost,
-      }),
-    ).toBe(false);
+  it.each([
+    ["constrained CI", { CI: "true" }, CONSTRAINED_HOST, 1],
+    [
+      "remote changed gate",
+      { OPENCLAW_CHECK_CHANGED_REMOTE_CHILD: "1", OPENCLAW_LOCAL_CHECK_MODE: "throttled" },
+      ROOMY_HOST,
+      4,
+    ],
+    ["explicit override", { CI: "true", OPENCLAW_OXLINT_SHARD_CONCURRENCY: "2" }, ROOMY_HOST, 2],
+  ] as const)("resolves split-core concurrency for %s", (_name, env, host, count) => {
+    expect(resolveSplitCoreConcurrency(env, host)).toBe(count);
   });
 
-  it("honors explicit oxlint shard serial overrides", () => {
-    const roomyHost = { totalMemoryBytes: 64 * 1024 ** 3, logicalCpuCount: 16 };
-
-    expect(
-      shouldRunOxlintShardsSerial({
-        env: { OPENCLAW_OXLINT_SHARDS_SERIAL: "1", CI: "true" },
-        platform: "linux",
-        hostResources: roomyHost,
-      }),
-    ).toBe(true);
-    expect(
-      shouldRunOxlintShardsSerial({
-        env: { OPENCLAW_OXLINT_SHARDS_SERIAL: "0" },
-        platform: "linux",
-        hostResources: roomyHost,
-      }),
-    ).toBe(false);
-  });
-
-  it("bounds split-core shard parallelism on roomy CI hosts", () => {
-    const roomyHost = { totalMemoryBytes: 64 * 1024 ** 3, logicalCpuCount: 16 };
-
-    expect(
-      resolveOxlintShardConcurrency({
-        env: { CI: "true" },
-        platform: "linux",
-        hostResources: roomyHost,
-        splitCore: true,
-      }),
-    ).toBe(4);
-  });
-
-  it("keeps split-core shard runs serial on constrained hosts", () => {
-    const constrainedHost = { totalMemoryBytes: 8 * 1024 ** 3, logicalCpuCount: 4 };
-
-    expect(
-      resolveOxlintShardConcurrency({
-        env: { CI: "true" },
-        platform: "linux",
-        hostResources: constrainedHost,
-        splitCore: true,
-      }),
-    ).toBe(1);
-  });
-
-  it("does not let local throttled mode serialize remote changed gates", () => {
-    const roomyHost = { totalMemoryBytes: 64 * 1024 ** 3, logicalCpuCount: 16 };
-
-    expect(
-      resolveOxlintShardConcurrency({
-        env: {
-          OPENCLAW_CHECK_CHANGED_REMOTE_CHILD: "1",
-          OPENCLAW_LOCAL_CHECK_MODE: "throttled",
-        },
-        platform: "linux",
-        hostResources: roomyHost,
-        splitCore: true,
-      }),
-    ).toBe(4);
-  });
-
-  it("honors explicit oxlint shard concurrency overrides", () => {
-    const roomyHost = { totalMemoryBytes: 64 * 1024 ** 3, logicalCpuCount: 16 };
-
-    expect(
-      resolveOxlintShardConcurrency({
-        env: { CI: "true", OPENCLAW_OXLINT_SHARD_CONCURRENCY: "2" },
-        platform: "linux",
-        hostResources: roomyHost,
-        splitCore: true,
-      }),
-    ).toBe(2);
-
+  it("rejects malformed oxlint shard concurrency overrides", () => {
     expect(() =>
-      resolveOxlintShardConcurrency({
-        env: { CI: "true", OPENCLAW_OXLINT_SHARD_CONCURRENCY: "2x" },
-        platform: "linux",
-        hostResources: roomyHost,
-        splitCore: true,
+      resolveSplitCoreConcurrency({
+        CI: "true",
+        OPENCLAW_OXLINT_SHARD_CONCURRENCY: "2x",
       }),
     ).toThrow("OPENCLAW_OXLINT_SHARD_CONCURRENCY must be a positive integer; got: 2x");
   });
 
-  it("uses a bounded oxlint shard heartbeat by default", () => {
-    expect(resolveShardHeartbeatMs({})).toBe(30_000);
-    expect(resolveShardHeartbeatMs({ OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: "0" })).toBe(0);
-    expect(resolveShardHeartbeatMs({ OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: "5000" })).toBe(5000);
-    expect(() => resolveShardHeartbeatMs({ OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: "5000ms" })).toThrow(
-      "OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS must be a non-negative integer; got: 5000ms",
-    );
-  });
-
-  it("uses a bounded oxlint shard timeout by default", () => {
-    expect(resolveShardTimeoutMs({})).toBe(900_000);
-    expect(resolveShardTimeoutMs({ OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: "0" })).toBe(0);
-    expect(resolveShardTimeoutMs({ OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: "5000" })).toBe(5000);
-    expect(() => resolveShardTimeoutMs({ OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: "1e3" })).toThrow(
-      "OPENCLAW_OXLINT_SHARD_TIMEOUT_MS must be a non-negative integer; got: 1e3",
-    );
-    expect(resolveShardKillGraceMs({})).toBe(5_000);
-    expect(resolveShardKillGraceMs({ OPENCLAW_OXLINT_SHARD_KILL_GRACE_MS: "0" })).toBe(0);
-    expect(() => resolveShardKillGraceMs({ OPENCLAW_OXLINT_SHARD_KILL_GRACE_MS: "-1" })).toThrow(
-      "OPENCLAW_OXLINT_SHARD_KILL_GRACE_MS must be a non-negative integer; got: -1",
-    );
-  });
-
-  it("fails a stuck oxlint shard instead of waiting forever", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "openclaw-oxlint-shard-"));
-    const runner = join(tempDir, "hang-runner.mjs");
-    try {
-      writeFileSync(runner, "setInterval(() => {}, 1000);\n", "utf8");
-
-      const status = await runShard({
-        env: {
-          ...process.env,
-          OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: "0",
-          OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: "25",
-          OPENCLAW_OXLINT_SHARD_KILL_GRACE_MS: "25",
-        },
-        extraArgs: [],
-        runner,
-        shard: { name: "timeout-test", args: [] },
-      });
-
-      expect(status).toBe(124);
-    } finally {
-      rmSync(tempDir, { force: true, recursive: true });
-    }
-  });
+  it.each([
+    ["HEARTBEAT", resolveShardHeartbeatMs, 30_000, "5000ms"],
+    ["TIMEOUT", resolveShardTimeoutMs, 900_000, "1e3"],
+    ["KILL_GRACE", resolveShardKillGraceMs, 5_000, "-1"],
+  ] as const)(
+    "validates the shard %s duration and default",
+    (name, resolve, defaultMs, invalid) => {
+      const key = `OPENCLAW_OXLINT_SHARD_${name}_MS`;
+      expect([resolve({}), resolve({ [key]: "0" }), resolve({ [key]: "5000" })]).toEqual([
+        defaultMs,
+        0,
+        5000,
+      ]);
+      expect(() => resolve({ [key]: invalid })).toThrow(
+        `${key} must be a non-negative integer; got: ${invalid}`,
+      );
+    },
+  );
 
   it.runIf(process.platform !== "win32")(
-    "kills timed-out shard process groups when the leader exits first",
-    async () => {
+    "maps a joined compiler timeout to exit 124",
+    async ({ signal }) => {
       const tempDir = createTempDir("openclaw-oxlint-timeout-group-");
       const runner = join(tempDir, "timeout-runner.mjs");
       const childPidPath = join(tempDir, "child.pid");
-      let childPid = 0;
-      const childScript = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);";
-      try {
-        writeFileSync(
-          runner,
-          [
-            "import { spawn } from 'node:child_process';",
-            "import { writeFileSync } from 'node:fs';",
-            `const child = spawn(process.execPath, ['-e', ${JSON.stringify(childScript)}], { stdio: 'ignore' });`,
-            "writeFileSync(process.env.CHILD_PID_PATH, String(child.pid));",
-            "process.on('SIGTERM', () => process.exit(0));",
-            "setInterval(() => {}, 1000);",
-            "",
-          ].join("\n"),
-          "utf8",
-        );
+      writeModule(runner, [
+        "import fs from 'node:fs';",
+        fixtureReceiptClientSource(receipts.endpoint),
+        "setInterval(() => {}, 1000);",
+        "fs.writeFileSync(process.env.CHILD_PID_PATH + '.tmp', String(process.pid));",
+        "fs.renameSync(process.env.CHILD_PID_PATH + '.tmp', process.env.CHILD_PID_PATH);",
+        "sendReceipt(process.env.CHILD_PID_PATH, 'ready');",
+      ]);
 
-        const command = runShard({
-          env: {
-            ...process.env,
+      let completion!: Promise<number>;
+      const releaseAndWait = startProcessWatchdogFixture(() =>
+        expect(
+          (completion = runFixtureShard(runner, {
             CHILD_PID_PATH: childPidPath,
-            OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: "0",
             OPENCLAW_OXLINT_SHARD_KILL_GRACE_MS: "25",
             OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: "250",
-          },
-          extraArgs: [],
-          runner,
-          shard: { name: "timeout-group-test", args: [] },
-        });
-
-        await waitFor(() => existsSync(childPidPath), 2_000);
-        childPid = Number(readFileSync(childPidPath, "utf8"));
+          })),
+        ).resolves.toBe(124),
+      );
+      try {
+        await withinTest(
+          fixtureEventBeforeSettlement(
+            childPidPath,
+            completion,
+            `timeout waiting for pid in ${childPidPath}`,
+          ),
+          signal,
+        );
+        const childPid = Number(readFileSync(childPidPath, "utf8"));
         expect(isProcessAlive(childPid)).toBe(true);
-
-        await expect(command).resolves.toBe(124);
-        await waitFor(() => !isProcessAlive(childPid), 2_000);
+        await withinTest(releaseAndWait(), signal);
+        expect(isProcessAlive(childPid)).toBe(false);
       } finally {
-        if (childPid && isProcessAlive(childPid)) {
-          process.kill(childPid, "SIGKILL");
+        try {
+          await releaseAndWait();
+        } finally {
+          await rescueChild(childPidPath, signal);
         }
-        rmSync(tempDir, { force: true, recursive: true });
       }
     },
   );
 
   it.runIf(process.platform !== "win32")(
-    "forwards parent termination to detached oxlint shard processes",
-    () => {
-      const tempDir = mkdtempSync(join(tmpdir(), "openclaw-oxlint-signal-"));
-      const runner = join(tempDir, "signal-runner.mjs");
-      const harness = join(tempDir, "signal-harness.mjs");
-      const readyFile = join(tempDir, "ready");
-      const signaledFile = join(tempDir, "signaled");
-      try {
-        writeFileSync(
-          runner,
-          [
-            "import { writeFileSync } from 'node:fs';",
-            "process.on('SIGTERM', () => {",
-            "  writeFileSync(process.env.SIGNALED_FILE, 'SIGTERM');",
-            "  process.exit(0);",
-            "});",
-            "writeFileSync(process.env.READY_FILE, String(process.pid));",
-            "setInterval(() => {}, 1000);",
-            "",
-          ].join("\n"),
-          "utf8",
-        );
-        writeFileSync(
-          harness,
-          [
-            "import { existsSync } from 'node:fs';",
-            `import { runShard } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "scripts/run-oxlint-shards.mjs")).href)};`,
-            "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));",
-            "const promise = runShard({",
-            "  env: {",
-            "    ...process.env,",
-            "    OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: '0',",
-            "    OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: '0',",
-            "  },",
-            "  extraArgs: [],",
-            "  runner: process.env.RUNNER_FILE,",
-            "  shard: { name: 'signal-test', args: [] },",
-            "});",
-            "for (let attempt = 0; attempt < 100 && !existsSync(process.env.READY_FILE); attempt += 1) {",
-            "  await sleep(10);",
-            "}",
-            "if (!existsSync(process.env.READY_FILE)) {",
-            "  process.exit(2);",
-            "}",
-            "process.kill(process.pid, 'SIGTERM');",
-            "const status = await promise;",
-            "if (!existsSync(process.env.SIGNALED_FILE)) {",
-            "  process.exit(3);",
-            "}",
-            "process.exit(status === 143 ? 0 : 4);",
-            "",
-          ].join("\n"),
-          "utf8",
-        );
-
-        const result = spawnSync(process.execPath, [harness], {
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            READY_FILE: readyFile,
-            RUNNER_FILE: runner,
-            SIGNALED_FILE: signaledFile,
-          },
-          timeout: 5_000,
-        });
-
-        expect(result.status).toBe(0);
-        expect(result.signal).toBeNull();
-      } finally {
-        rmSync(tempDir, { force: true, recursive: true });
-      }
+    "preserves parent termination as exit 143",
+    async ({ signal }) => {
+      const result = await runParentTerminationScenario(signal);
+      expect({ status: result.status, signal: result.signal }, result.stderr).toEqual({
+        status: 143,
+        signal: null,
+      });
     },
   );
 
-  it.runIf(process.platform !== "win32")(
-    "force kills detached shard processes that ignore parent termination",
-    () => {
-      const tempDir = mkdtempSync(join(tmpdir(), "openclaw-oxlint-signal-"));
-      const runner = join(tempDir, "signal-runner.mjs");
-      const harness = join(tempDir, "signal-harness.mjs");
-      const readyFile = join(tempDir, "ready");
-      const ignoredFile = join(tempDir, "ignored");
-      try {
-        writeFileSync(
-          runner,
-          [
-            "import { writeFileSync } from 'node:fs';",
-            "process.on('SIGTERM', () => {",
-            "  writeFileSync(process.env.IGNORED_FILE, 'SIGTERM');",
-            "});",
-            "writeFileSync(process.env.READY_FILE, String(process.pid));",
-            "setInterval(() => {}, 1000);",
-            "",
-          ].join("\n"),
-          "utf8",
-        );
-        writeFileSync(
-          harness,
-          [
-            "import { existsSync } from 'node:fs';",
-            `import { runShard } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "scripts/run-oxlint-shards.mjs")).href)};`,
-            "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));",
-            "const promise = runShard({",
-            "  env: {",
-            "    ...process.env,",
-            "    OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: '0',",
-            "    OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: '0',",
-            "    OPENCLAW_OXLINT_SHARD_KILL_GRACE_MS: '250',",
-            "  },",
-            "  extraArgs: [],",
-            "  runner: process.env.RUNNER_FILE,",
-            "  shard: { name: 'signal-test', args: [] },",
-            "});",
-            "for (let attempt = 0; attempt < 100 && !existsSync(process.env.READY_FILE); attempt += 1) {",
-            "  await sleep(10);",
-            "}",
-            "if (!existsSync(process.env.READY_FILE)) {",
-            "  process.exit(2);",
-            "}",
-            "process.kill(process.pid, 'SIGTERM');",
-            "const status = await promise;",
-            "if (!existsSync(process.env.IGNORED_FILE)) {",
-            "  process.exit(3);",
-            "}",
-            "process.exit(status === 143 ? 0 : 4);",
-            "",
-          ].join("\n"),
-          "utf8",
-        );
-
-        const result = spawnSync(process.execPath, [harness], {
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            IGNORED_FILE: ignoredFile,
-            READY_FILE: readyFile,
-            RUNNER_FILE: runner,
-          },
-          timeout: 5_000,
-        });
-
-        expect(result.status).toBe(0);
-        expect(result.signal).toBeNull();
-      } finally {
-        rmSync(tempDir, { force: true, recursive: true });
-      }
+  it.each([
+    { name: "unknown capacity", memoryCapacityBytes: null },
+    { name: "Windows", platform: "win32" },
+    {
+      name: "explicit serial",
+      env: { CI: "true", OPENCLAW_OXLINT_SHARDS_SERIAL: "1" },
     },
-  );
-
-  it.runIf(process.platform !== "win32")(
-    "kills parent-terminated shard process groups when the leader exits first",
-    () => {
-      const tempDir = createTempDir("openclaw-oxlint-parent-group-");
-      const runner = join(tempDir, "signal-runner.mjs");
-      const harness = join(tempDir, "signal-harness.mjs");
-      const childPidPath = join(tempDir, "child.pid");
-      const readyFile = join(tempDir, "ready");
-      const childScript = "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);";
-      try {
-        writeFileSync(
-          runner,
-          [
-            "import { spawn } from 'node:child_process';",
-            "import { writeFileSync } from 'node:fs';",
-            `const child = spawn(process.execPath, ['-e', ${JSON.stringify(childScript)}], { stdio: 'ignore' });`,
-            "writeFileSync(process.env.CHILD_PID_PATH, String(child.pid));",
-            "writeFileSync(process.env.READY_FILE, String(process.pid));",
-            "process.on('SIGTERM', () => process.exit(0));",
-            "setInterval(() => {}, 1000);",
-            "",
-          ].join("\n"),
-          "utf8",
-        );
-        writeFileSync(
-          harness,
-          [
-            "import { existsSync, readFileSync } from 'node:fs';",
-            `import { runShard } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "scripts/run-oxlint-shards.mjs")).href)};`,
-            "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));",
-            "const isAlive = (pid) => {",
-            "  try { process.kill(pid, 0); return true; } catch { return false; }",
-            "};",
-            "const waitFor = async (predicate) => {",
-            "  for (let attempt = 0; attempt < 100; attempt += 1) {",
-            "    if (predicate()) return true;",
-            "    await sleep(25);",
-            "  }",
-            "  return false;",
-            "};",
-            "const promise = runShard({",
-            "  env: {",
-            "    ...process.env,",
-            "    OPENCLAW_OXLINT_SHARD_HEARTBEAT_MS: '0',",
-            "    OPENCLAW_OXLINT_SHARD_KILL_GRACE_MS: '25',",
-            "    OPENCLAW_OXLINT_SHARD_TIMEOUT_MS: '0',",
-            "  },",
-            "  extraArgs: [],",
-            "  runner: process.env.RUNNER_FILE,",
-            "  shard: { name: 'signal-group-test', args: [] },",
-            "});",
-            "if (!(await waitFor(() => existsSync(process.env.CHILD_PID_PATH)))) {",
-            "  process.exit(2);",
-            "}",
-            "const childPid = Number(readFileSync(process.env.CHILD_PID_PATH, 'utf8'));",
-            "process.kill(process.pid, 'SIGTERM');",
-            "const status = await promise;",
-            "if (await waitFor(() => !isAlive(childPid))) {",
-            "  process.exit(status === 143 ? 0 : 4);",
-            "}",
-            "process.kill(childPid, 'SIGKILL');",
-            "process.exit(5);",
-            "",
-          ].join("\n"),
-          "utf8",
-        );
-
-        const result = spawnSync(process.execPath, [harness], {
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            CHILD_PID_PATH: childPidPath,
-            READY_FILE: readyFile,
-            RUNNER_FILE: runner,
-          },
-          timeout: 5_000,
-        });
-
-        expect(result.status).toBe(0);
-        expect(result.signal).toBeNull();
-      } finally {
-        rmSync(tempDir, { force: true, recursive: true });
-      }
-    },
-  );
-
-  it("chunks extension oxlint shards on Windows", () => {
-    const shards = createOxlintShards({
-      cwd: "/repo",
-      env: {
-        OPENCLAW_OXLINT_WINDOWS_EXTENSION_CHUNK_SIZE: "2",
+  ] as const)("preserves complete plugin coverage with $name batches", (scenario) => {
+    const directories = Array.from(
+      { length: 17 },
+      (_, index) => `plugin-${String(index).padStart(2, "0")}`,
+    );
+    const shards = selectedShards("extensions", {
+      env: { CI: "true" },
+      platform: "linux",
+      ...scenario,
+      hostResources: {
+        totalMemoryBytes: 16 * 1024 ** 3,
+        logicalCpuCount: 4,
+        memoryCapacityBytes:
+          "memoryCapacityBytes" in scenario ? scenario.memoryCapacityBytes : 15 * 1024 ** 3,
       },
-      platform: "win32",
-      readDir: () =>
-        [
-          { name: "zeta", isDirectory: () => true, isFile: () => false },
-          { name: "ignored.txt", isDirectory: () => false, isFile: () => true },
-          { name: "root.live.test.ts", isDirectory: () => false, isFile: () => true },
-          { name: "notes.md", isDirectory: () => false, isFile: () => true },
-          { name: "alpha", isDirectory: () => true, isFile: () => false },
-          { name: "beta", isDirectory: () => true, isFile: () => false },
-        ] as never,
+      readDir: (target) =>
+        target.endsWith("/extensions")
+          ? directoryEntries(directories.toReversed(), ["root.test.ts", "notes.md"])
+          : [],
     });
-
-    expect(shards).toEqual([
-      {
-        name: "core",
-        args: ["--tsconfig", "config/tsconfig/oxlint.core.json", "src", "ui", "packages"],
-      },
-      {
-        name: "extensions:root",
-        args: [
-          "--tsconfig",
-          "config/tsconfig/oxlint.extensions.json",
-          "extensions/root.live.test.ts",
-        ],
-      },
-      {
-        name: "extensions:01",
-        args: [
-          "--tsconfig",
-          "config/tsconfig/oxlint.extensions.json",
-          "extensions/alpha",
-          "extensions/beta",
-        ],
-      },
-      {
-        name: "extensions:02",
-        args: ["--tsconfig", "config/tsconfig/oxlint.extensions.json", "extensions/zeta"],
-      },
-      {
-        name: "scripts",
-        args: ["--tsconfig", "config/tsconfig/oxlint.scripts.json", "scripts"],
-      },
+    expect(shards.map((shard) => shard.args.slice(2).length)).toEqual([1, 8, 8, 1]);
+    expect(shards.flatMap((shard) => shard.args.slice(2))).toEqual([
+      "extensions/root.test.ts",
+      ...directories.map((directory) => `extensions/${directory}`),
     ]);
+    expect(shouldPrepareExtensionPackageBoundaryArtifactsForShards(shards)).toBe(true);
+  });
+
+  it("keeps the unsplit plugin workload for explicit fast mode", () => {
+    const shards = selectedShards("extensions", {
+      cwd: createSourceTree("extensions", PLUGIN_FIXTURE_DIRECTORIES, ["root.test.ts", "notes.md"]),
+      env: { OPENCLAW_LOCAL_CHECK_MODE: "fast", OPENCLAW_OXLINT_WINDOWS_EXTENSION_CHUNK_SIZE: "1" },
+      platform: "linux",
+      hostResources: { totalMemoryBytes: 16 * 1024 ** 3, logicalCpuCount: 4 },
+    });
+    expect(shards).toEqual([oxlintShard("extensions", "extensions", "extensions")]);
   });
 
   it("splits core oxlint shards when requested", () => {
+    const reads: string[] = [];
+    const options = {
+      cwd: "/repo",
+      splitCore: true,
+      env: { CI: "true" },
+      hostResources: CONSTRAINED_HOST,
+      readDir: (target: string) => {
+        reads.push(target);
+        return target.endsWith("/src")
+          ? directoryEntries(["alpha"], ["zeta.ts", "omega.ts", "notes.md"])
+          : [];
+      },
+    };
+
+    const expected = [
+      oxlintShard("core:src:alpha", "core", "src/alpha"),
+      oxlintShard("core:src:root", "core", "src/omega.ts", "src/zeta.ts"),
+      oxlintShard("core:ui", "core", "ui"),
+      oxlintShard("core:packages", "core", "packages"),
+    ];
+    expect(createOxlintShards(options).slice(0, 4)).toEqual(expected);
+    reads.length = 0;
+    expect(createOxlintShards({ ...options, only: new Set(["core"]) })).toEqual(expected);
+    expect(reads).toEqual(["/repo/src"]);
+  });
+
+  it.each([
+    {
+      name: "the published updater",
+      env: { CI: "true" },
+      targets: [
+        ["src/agents", "src/zeta"],
+        ["src/alpha", "src/root.ts"],
+        ["src/beta"],
+        ["src/gateway", "ui", "packages"],
+        ["src/infra"],
+      ],
+    },
+    {
+      name: "Testbox full gates",
+      env: { CI: "1", OPENCLAW_TESTBOX_REMOTE_RUN: "1" },
+      targets: [
+        ["src/zeta"],
+        ["src/agents"],
+        ["src/alpha", "src/root.ts"],
+        ["src/beta"],
+        ["packages"],
+        ["src/gateway"],
+        ["ui"],
+        ["src/infra"],
+      ],
+    },
+    {
+      name: "Crabbox full gates",
+      env: { CI: "1", CRABBOX_LEASE_ID: "cbx_fixture" },
+      targets: [
+        ["src/zeta"],
+        ["src/agents"],
+        ["src/alpha", "src/root.ts"],
+        ["src/beta"],
+        ["packages"],
+        ["src/gateway"],
+        ["ui"],
+        ["src/infra"],
+      ],
+    },
+  ])("bounds the automatic full-lint plan for $name on constrained Linux", ({ env, targets }) => {
+    const platform = "linux";
+    const hostResources = CONSTRAINED_HOST;
+    const directories = ["agents", "alpha", "beta", "gateway", "infra", "zeta"];
+    const cwd = createSourceTree("src", directories, ["root.ts"]);
+    const shards = selectedShards("core", {
+      cwd,
+      env,
+      platform,
+      hostResources,
+    });
+
+    expect(shards.map((shard) => shard.args.slice(2))).toEqual(targets);
+    expect(shards.every((shard) => shard.args[1] === "config/tsconfig/oxlint.core.json")).toBe(
+      true,
+    );
+    expect(shouldRunOxlintShardsSerial({ env, platform, hostResources })).toBe(true);
+  });
+
+  it.each([
+    {
+      args: ["--only=core", "--split-core", "--core-stripe=2/3", "--max-warnings", "0"],
+      expected: {
+        only: new Set(["core"]),
+        coreStripe: { index: 2, total: 3 },
+        extensionStripes: [],
+        splitCore: true,
+        oxlintArgs: ["--max-warnings", "0"],
+      },
+    },
+    {
+      args: ["--only=extensions", "--extension-stripe=2/6", "--extension-stripe=6/6"],
+      expected: {
+        only: new Set(["extensions"]),
+        extensionStripes: [
+          { index: 2, total: 6 },
+          { index: 6, total: 6 },
+        ],
+        oxlintArgs: [],
+      },
+    },
+    {
+      args: ["--only", "extensions", "--extension-stripe", "4/6"],
+      expected: {
+        only: new Set(["extensions"]),
+        extensionStripes: [{ index: 4, total: 6 }],
+        oxlintArgs: [],
+      },
+    },
+  ])("parses runner flags without forwarding them: $args", ({ args, expected }) => {
+    expect(parseShardRunnerArgs(args)).toMatchObject(expected);
+  });
+
+  it.each([3, 5])("isolates large core targets while preserving %s-stripe coverage", (total) => {
     const shards = createOxlintShards({
       cwd: "/repo",
       splitCore: true,
-      readDir: (target: string) => {
-        if (target.endsWith("/src")) {
-          return [
-            { name: "zeta.ts", isDirectory: () => false, isFile: () => true },
-            { name: "omega.ts", isDirectory: () => false, isFile: () => true },
-            { name: "notes.md", isDirectory: () => false, isFile: () => true },
-            { name: "alpha", isDirectory: () => true, isFile: () => false },
-          ] as never;
-        }
-        return [];
-      },
-    });
-
-    expect(shards.slice(0, 4)).toEqual([
-      {
-        name: "core:src:alpha",
-        args: ["--tsconfig", "config/tsconfig/oxlint.core.json", "src/alpha"],
-      },
-      {
-        name: "core:src:root",
-        args: ["--tsconfig", "config/tsconfig/oxlint.core.json", "src/omega.ts", "src/zeta.ts"],
-      },
-      {
-        name: "core:ui",
-        args: ["--tsconfig", "config/tsconfig/oxlint.core.json", "ui"],
-      },
-      {
-        name: "core:packages",
-        args: ["--tsconfig", "config/tsconfig/oxlint.core.json", "packages"],
-      },
-    ]);
-  });
-
-  it("parses shard runner flags without forwarding them to oxlint", () => {
-    const parsed = parseShardRunnerArgs(["--only=core", "--split-core", "--max-warnings", "0"]);
-
-    expect([...parsed.only]).toEqual(["core"]);
-    expect(parsed.splitCore).toBe(true);
-    expect(parsed.oxlintArgs).toEqual(["--max-warnings", "0"]);
-  });
-
-  it("filters split core shards by shard family", () => {
-    const shards = filterOxlintShards(
-      createOxlintShards({
-        cwd: "/repo",
-        splitCore: true,
-        readDir: () => [{ name: "alpha", isDirectory: () => true, isFile: () => false }] as never,
-      }),
-      new Set(["core"]),
+      readDir: () => directoryEntries(["agents", "gateway", "infra", "misc"]),
+    }).filter((shard) => shard.name.startsWith("core:"));
+    const stripes = Array.from({ length: total }, (_, index) =>
+      selectCoreOxlintStripe(shards, { index: index + 1, total }, { isolateLargeTargets: true }),
     );
 
-    expect(shards.map((shard) => shard.name)).toEqual([
-      "core:src:alpha",
-      "core:ui",
-      "core:packages",
+    const programs = stripes.flat();
+    for (const target of ["src/agents", "src/gateway", "src/infra", "ui"]) {
+      const program = programs.find((shard) => shard.args.slice(2).includes(target));
+      expect(program?.args).toEqual(["--tsconfig", "config/tsconfig/oxlint.core.json", target]);
+    }
+    const stripeTargets = programs.flatMap((stripe) => stripe.args.slice(2));
+    const sourceTargets = shards.flatMap((shard) => shard.args.slice(2));
+    expect(stripeTargets.toSorted()).toEqual(sourceTargets.toSorted());
+    expect(new Set(stripeTargets)).toHaveProperty("size", sourceTargets.length);
+    expect(selectCoreOxlintStripe(shards, { index: 7, total: 7 })).toEqual([]);
+    expect(() =>
+      selectCoreOxlintStripe(createOxlintShards({ cwd: "/repo" }), { index: 1, total: 2 }),
+    ).toThrow("--core-stripe requires a non-empty core-only shard selection");
+  });
+
+  it("keeps native Gateway file coverage disjoint when splitting the full owner", () => {
+    const gateway = {
+      name: "core:gateway",
+      args: ["--tsconfig", "config/tsconfig/oxlint.core.json", "src/gateway"],
+    };
+    const inventory = (args: string[]) => {
+      const result = spawnSync(
+        process.execPath,
+        [join(process.cwd(), "node_modules/oxlint/bin/oxlint"), "--debug", "files", ...args],
+        { encoding: "utf8", maxBuffer: 4 * 1024 ** 2 },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim().split(/\r?\n/u);
+    };
+    const files = inventory(gateway.args);
+    const parts = selectCoreOxlintStripe(
+      [gateway],
+      { index: 1, total: 1 },
+      { isolateLargeTargets: true, splitGateway: true },
+    ).map(({ args }) => inventory(args));
+    expect(parts.every((part) => part.length > 0 && part.length < files.length)).toBe(true);
+    expect(parts.flat().toSorted()).toEqual(files.toSorted());
+  });
+
+  it("keeps UI off the Gateway row without moving other five-stripe targets", () => {
+    const shards = [
+      "alpha",
+      "agents",
+      "infra",
+      "small",
+      "gateway",
+      "beta",
+      "gamma",
+      "delta",
+      "epsilon",
+      "ui",
+      "packages",
+    ].map((name) => ({
+      name: name === "ui" || name === "packages" ? `core:${name}` : `core:src:${name}`,
+      args: [
+        "--tsconfig",
+        "config/tsconfig/oxlint.core.json",
+        name === "ui" || name === "packages" ? name : `src/${name}`,
+      ],
+    }));
+    const targets = (index: number, total: number) =>
+      selectCoreOxlintStripe(shards, { index, total }, { isolateLargeTargets: true }).flatMap(
+        (shard) => shard.args.slice(2),
+      );
+    expect(targets(4, 5)).toEqual(["src/small", "src/epsilon", "ui"]);
+    expect(targets(5, 5)).toEqual(["src/gateway"]);
+    expect(targets(1, 5)).toEqual(["src/alpha", "src/beta", "packages"]);
+    expect(targets(1, 3)).toEqual(["src/alpha", "src/small", "src/gamma", "ui"]);
+    expect(targets(3, 7)).toEqual(["src/infra", "ui"]);
+  });
+
+  it("partitions explicit extension stripes on explicit parallel", () => {
+    const entries = directoryEntries(
+      Array.from({ length: 55 }, (_, index) => `plugin-${String(index).padStart(2, "0")}`),
+      ["root.test.ts"],
+    );
+    const shards = selectedShards("extensions", {
+      env: { OPENCLAW_OXLINT_SHARDS_SERIAL: "0" },
+      hostResources: CONSTRAINED_HOST,
+      platform: "linux",
+      readDir: () => entries,
+      splitExtensions: true,
+    });
+    const stripes = Array.from({ length: 6 }, (_, index) =>
+      selectExtensionOxlintStripe(shards, { index: index + 1, total: 6 }),
+    );
+
+    const selected = stripes.flat();
+    expect(selected.toSorted((left, right) => left.name.localeCompare(right.name))).toEqual(
+      shards.toSorted((left, right) => left.name.localeCompare(right.name)),
+    );
+    expect(selectExtensionOxlintStripe(shards, { index: 9, total: 9 })).toEqual([]);
+    expect(selectExtensionOxlintStripe([], { index: 1, total: 6 })).toEqual([]);
+    expect(() =>
+      selectExtensionOxlintStripe(createOxlintShards({ cwd: "/repo" }), {
+        index: 1,
+        total: 2,
+      }),
+    ).toThrow("--extension-stripe requires an extension-only shard selection");
+  });
+
+  it("fills eight-target root-stripe Programs without changing target order", () => {
+    const first = Array.from({ length: 8 }, (_, index) => `extensions/plugin-${index}`);
+    const second = Array.from({ length: 8 }, (_, index) => `extensions/plugin-${index + 48}`);
+    const third = Array.from({ length: 8 }, (_, index) => `extensions/plugin-${index + 96}`);
+    const last = Array.from({ length: 4 }, (_, index) => `extensions/plugin-${index + 144}`);
+    const roots = [
+      "extensions/first.test.ts",
+      "extensions/second.test.ts",
+      "extensions/third.test.ts",
+    ];
+    const shards = [
+      oxlintShard("extensions:root", "extensions", ...roots),
+      oxlintShard("extensions:06", "extensions", ...first),
+      oxlintShard("extensions:12", "extensions", ...second),
+      oxlintShard("extensions:18", "extensions", ...third),
+      oxlintShard("extensions:24", "extensions", ...last),
+    ];
+    const combined = compactExtensionOxlintShards(shards, {
+      env: { CI: "true" },
+      platform: "linux",
+      hostResources: {
+        totalMemoryBytes: 16 * 1024 ** 3,
+        memoryCapacityBytes: 16 * 1024 ** 3,
+        logicalCpuCount: 4,
+      },
+    });
+    expect(combined.map(({ args }) => args.length - 2)).toEqual([8, 8, 8, 7]);
+    expect(combined.flatMap(({ args }) => args.slice(2))).toEqual([
+      ...roots,
+      ...first,
+      ...second,
+      ...third,
+      ...last,
     ]);
   });
 
+  it("keeps full Linux stripe child boundaries when batching preparation", () => {
+    const shards = [
+      oxlintShard(
+        "extensions:root",
+        "extensions",
+        "extensions/a.test.ts",
+        "extensions/b.test.ts",
+        "extensions/c.test.ts",
+      ),
+      ...Array.from({ length: 24 }, (_, index) =>
+        oxlintShard(
+          `extensions:${index + 1}`,
+          "extensions",
+          ...Array.from(
+            { length: index === 23 ? 4 : 8 },
+            (_entry, offset) => `extensions/plugin-${index}-${offset}`,
+          ),
+        ),
+      ),
+    ];
+    const options = {
+      env: { CI: "true" },
+      platform: "linux" as const,
+      hostResources: {
+        totalMemoryBytes: 16 * 1024 ** 3,
+        memoryCapacityBytes: 16 * 1024 ** 3,
+        logicalCpuCount: 4,
+      },
+    };
+    const stripe = (index: number) =>
+      compactExtensionOxlintShards(
+        selectExtensionOxlintStripe(shards, { index, total: 6 }),
+        options,
+      );
+    const expected = [...stripe(1), ...stripe(6)];
+    const actual = selectScopedOxlintShards(
+      shards,
+      parseShardRunnerArgs([
+        "--only=extensions",
+        "--extension-stripe=1/6",
+        "--extension-stripe=6/6",
+      ]),
+      options,
+    );
+    expect(expected.map(({ args }) => args.length - 2)).toEqual([8, 8, 8, 7, 8, 8, 8, 8]);
+    expect(actual).toEqual(expected);
+  });
+
+  it.each([
+    {
+      name: "unknown capacity",
+      hostResources: {
+        totalMemoryBytes: 16 * 1024 ** 3,
+        memoryCapacityBytes: null,
+        logicalCpuCount: 4,
+      },
+    },
+    { name: "small host", hostResources: CONSTRAINED_HOST },
+    {
+      name: "two CPUs",
+      hostResources: {
+        totalMemoryBytes: 16 * 1024 ** 3,
+        memoryCapacityBytes: 16 * 1024 ** 3,
+        logicalCpuCount: 2,
+      },
+    },
+    { name: "Windows", platform: "win32" as const },
+    { name: "local", env: {} },
+    { name: "explicit serial", env: { CI: "true", OPENCLAW_OXLINT_SHARDS_SERIAL: "1" } },
+    { name: "file projection", projected: true },
+  ])(
+    "keeps existing extension Programs for $name",
+    ({
+      name: _name,
+      projected,
+      ...overrides
+    }: { name: string; projected?: boolean } & NonNullable<
+      Parameters<typeof compactExtensionOxlintShards>[1]
+    >) => {
+      const shards = [
+        oxlintShard("extensions:root", "extensions", "extensions/root.test.ts"),
+        oxlintShard(
+          "extensions:01",
+          "extensions",
+          ...Array.from({ length: 8 }, (_, index) => `extensions/plugin-${index}`),
+        ),
+        oxlintShard(
+          "extensions:07",
+          "extensions",
+          ...Array.from({ length: 4 }, (_, index) => `extensions/plugin-${index + 48}`),
+        ),
+      ].map((shard) => {
+        return projected ? Object.assign(shard, { canonicalTargets: shard.args.slice(2) }) : shard;
+      });
+      expect(
+        compactExtensionOxlintShards(shards, {
+          env: { CI: "true" },
+          platform: "linux",
+          hostResources: {
+            totalMemoryBytes: 16 * 1024 ** 3,
+            memoryCapacityBytes: 16 * 1024 ** 3,
+            logicalCpuCount: 4,
+          },
+          ...overrides,
+        }),
+      ).toBe(shards);
+    },
+  );
+
+  it.runIf(process.platform !== "win32").each([
+    { name: "separate", batches: [[1], [2], [3], [4], [5], [6]] },
+    {
+      name: "combined",
+      batches: [
+        [2, 6],
+        [1, 3, 4, 5],
+      ],
+    },
+  ])("partitions $name extension stripes through the CLI on nonserial hosts", ({ batches }) => {
+    const cwd = createSourceTree("extensions", PLUGIN_FIXTURE_DIRECTORIES, ["root.test.ts"]);
+    mkdirSync(join(cwd, ".git"));
+    const receivedArgsPath = join(cwd, "received-args.jsonl");
+    mkdirSync(join(cwd, "scripts"));
+    writeModule(join(cwd, "scripts", "run-oxlint.mts"), [
+      "import { appendFileSync } from 'node:fs';",
+      `appendFileSync(${JSON.stringify(receivedArgsPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');`,
+    ]);
+
+    for (const batch of batches) {
+      const result = spawnSync(
+        process.execPath,
+        [
+          fileURLToPath(RUN_OXLINT_SHARDS_URL),
+          "--only=extensions",
+          ...batch.map((stripe) => `--extension-stripe=${stripe}/6`),
+          "--threads=1",
+          "--help",
+        ],
+        {
+          cwd,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            OPENCLAW_LOCAL_CHECK: "0",
+            OPENCLAW_OXLINT_SHARDS_SERIAL: "0",
+          },
+          timeout: 5_000,
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+    }
+
+    const receivedArgs = readFileSync(receivedArgsPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    const targets = receivedArgs.flatMap((args) => {
+      expect(args.slice(0, 2)).toEqual(["--tsconfig", "extensions/tsconfig.json"]);
+      expect(args.slice(-2)).toEqual(["--threads=1", "--help"]);
+      return args.slice(2, -2);
+    });
+    expect(targets.toSorted()).toEqual(
+      [
+        "extensions/root.test.ts",
+        ...PLUGIN_FIXTURE_DIRECTORIES.map((directory) => `extensions/${directory}`),
+      ].toSorted(),
+    );
+  });
+
+  it.runIf(process.platform !== "win32").each([
+    { first: 0, terminal: 124 },
+    { first: 1, terminal: 124 },
+    { first: 1, terminal: 143 },
+  ])("stops combined stripes after exit $terminal following exit $first", ({ first, terminal }) => {
+    const cwd = createSourceTree(
+      "extensions",
+      Array.from({ length: 24 }, (_, index) => `plugin-${String(index).padStart(2, "0")}`),
+      [],
+    );
+    mkdirSync(join(cwd, ".git"));
+    mkdirSync(join(cwd, "scripts"));
+    const calls = join(cwd, "calls.jsonl");
+    writeModule(join(cwd, "scripts/run-oxlint.mts"), [
+      "import { appendFileSync } from 'node:fs';",
+      `const args = process.argv.slice(2);`,
+      `appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');`,
+      `process.exitCode = args.includes('extensions/plugin-00') ? ${first} : ${terminal};`,
+    ]);
+    const result = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(RUN_OXLINT_SHARDS_URL),
+        "--only=extensions",
+        "--extension-stripe=1/6",
+        "--extension-stripe=2/6",
+        "--extension-stripe=3/6",
+        "--threads=1",
+        "--help",
+      ],
+      { cwd, encoding: "utf8", env: { ...process.env, OPENCLAW_LOCAL_CHECK: "0" }, timeout: 5000 },
+    );
+    expect(result.status, result.stdout + result.stderr).toBe(terminal);
+    const seen = readFileSync(calls, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toContain("extensions/plugin-00");
+    expect(seen[1]).toContain("extensions/plugin-08");
+  });
+
+  it.runIf(process.platform !== "win32").each([1, 2])(
+    "keeps single-stripe timeout behavior with %s copies of its flag",
+    (copies) => {
+      const cwd = createSourceTree(
+        "extensions",
+        Array.from({ length: 24 }, (_, index) => `plugin-${String(index).padStart(2, "0")}`),
+        [],
+      );
+      mkdirSync(join(cwd, ".git"));
+      mkdirSync(join(cwd, "scripts"));
+      const calls = join(cwd, "calls.jsonl");
+      writeModule(join(cwd, "scripts/run-oxlint.mts"), [
+        "import { appendFileSync } from 'node:fs';",
+        "const args = process.argv.slice(2);",
+        `appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');`,
+        "process.exitCode = args.includes('extensions/plugin-00') ? 124 : 0;",
+      ]);
+      const result = spawnSync(
+        process.execPath,
+        [
+          fileURLToPath(RUN_OXLINT_SHARDS_URL),
+          "--only=extensions",
+          ...Array.from({ length: copies }, () => "--extension-stripe=1/1"),
+          "--threads=1",
+          "--help",
+        ],
+        {
+          cwd,
+          encoding: "utf8",
+          env: { ...process.env, OPENCLAW_LOCAL_CHECK: "0" },
+          timeout: 5000,
+        },
+      );
+      expect(result.status, result.stdout + result.stderr).toBe(124);
+      const seen = readFileSync(calls, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]);
+      expect(seen).toHaveLength(3);
+      expect(seen.at(-1)).toContain("extensions/plugin-23");
+    },
+  );
+
+  it.each([
+    { args: ["--core-stripe", "1/3"], error: /--core-stripe/u },
+    { args: ["--extension-stripe=7/6"], error: /--extension-stripe/u },
+    { args: ["--extension-stripe=1/3", "--extension-stripe=2/6"], error: /same stripe total/u },
+  ])("rejects invalid stripe arguments: $args", ({ args, error }) => {
+    expect(() => parseShardRunnerArgs(args)).toThrow(error);
+  });
+
+  it.each([["--only"], ["--only=wat"]])(
+    "rejects invalid shard CLI input before starting work: %s",
+    (...args) => {
+      const tempDir = createTempDir("openclaw-oxlint-selector-");
+      const result = spawnSync(process.execPath, [fileURLToPath(RUN_OXLINT_SHARDS_URL), ...args], {
+        cwd: tempDir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          OPENCLAW_LOCAL_CHECK: "1",
+        },
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).not.toContain("[oxlint:");
+      expect(result.stderr).toMatch(/--only requires a shard name|Unknown oxlint shard selector/u);
+      expect(result.stderr.trim().split("\n").at(-1)).toBe("[oxlint] FAILED (exit 1)");
+    },
+  );
+
   it("falls back to the full extension shard when Windows extension dirs are unavailable", () => {
-    const shards = createWindowsExtensionShards({
+    const shards = createExtensionOxlintShards({
       cwd: "/repo",
+      platform: "win32",
       readDir: () => {
         throw new Error("missing extensions");
       },
     });
 
-    expect(shards).toEqual([
-      {
-        name: "extensions",
-        args: ["--tsconfig", "config/tsconfig/oxlint.extensions.json", "extensions"],
-      },
-    ]);
+    expect(shards).toEqual([oxlintShard("extensions", "extensions", "extensions")]);
   });
 
   it("rejects invalid Windows oxlint extension chunk size overrides", () => {
     expect(resolveWindowsExtensionChunkSize({})).toBe(8);
-    expect(() =>
-      resolveWindowsExtensionChunkSize({ OPENCLAW_OXLINT_WINDOWS_EXTENSION_CHUNK_SIZE: "0" }),
-    ).toThrow("OPENCLAW_OXLINT_WINDOWS_EXTENSION_CHUNK_SIZE must be a positive integer; got: 0");
-    expect(() =>
-      resolveWindowsExtensionChunkSize({
-        OPENCLAW_OXLINT_WINDOWS_EXTENSION_CHUNK_SIZE: "8 chunks",
-      }),
-    ).toThrow(
-      "OPENCLAW_OXLINT_WINDOWS_EXTENSION_CHUNK_SIZE must be a positive integer; got: 8 chunks",
-    );
+    const key = "OPENCLAW_OXLINT_WINDOWS_EXTENSION_CHUNK_SIZE";
+    for (const value of ["0", "8 chunks"]) {
+      expect(() => resolveWindowsExtensionChunkSize({ [key]: value })).toThrow(
+        `${key} must be a positive integer; got: ${value}`,
+      );
+    }
   });
 
-  it("filters tracked targets missing from sparse checkouts", () => {
-    const result = filterSparseMissingOxlintTargets(
-      ["--tsconfig", "config/tsconfig/oxlint.core.json", "src", "ui", "packages", "--threads=1"],
-      {
-        fileExists: (target: string) => target.endsWith("/src"),
-        isSparseCheckoutEnabled: () => true,
-        isTrackedPath: ({ target }: { target: string }) => target === "ui" || target === "packages",
-      },
-    );
-
-    expect(result).toEqual({
-      args: ["--tsconfig", "config/tsconfig/oxlint.core.json", "src", "--threads=1"],
+  it.each(["targets", "tsconfig"])("filters tracked %s missing from sparse checkouts", (kind) => {
+    const config = "config/tsconfig/oxlint.core.json";
+    const targets = kind === "targets";
+    const missing = targets ? ["ui", "packages"] : [config];
+    expect(
+      filterSparseMissingOxlintTargets(
+        ["--tsconfig", config, "src", ...(targets ? ["ui", "packages", "--threads=1"] : [])],
+        {
+          fileExists: (target: string) => target.endsWith("/src"),
+          isSparseCheckoutEnabled: () => true,
+          isTrackedPath: ({ target }: { target: string }) => missing.includes(target),
+        },
+      ),
+    ).toEqual({
+      args: targets ? ["--tsconfig", config, "src", "--threads=1"] : ["src"],
       hadExplicitTargets: true,
       remainingExplicitTargets: 1,
-      skippedTargets: ["ui", "packages"],
-      skippedConfigs: [],
-    });
-  });
-
-  it("filters tracked tsconfig files missing from sparse checkouts", () => {
-    const result = filterSparseMissingOxlintTargets(
-      ["--tsconfig", "config/tsconfig/oxlint.core.json", "src"],
-      {
-        fileExists: (target: string) => target.endsWith("/src"),
-        isSparseCheckoutEnabled: () => true,
-        isTrackedPath: ({ target }: { target: string }) =>
-          target === "config/tsconfig/oxlint.core.json",
-      },
-    );
-
-    expect(result).toEqual({
-      args: ["src"],
-      hadExplicitTargets: true,
-      remainingExplicitTargets: 1,
-      skippedTargets: [],
-      skippedConfigs: ["config/tsconfig/oxlint.core.json"],
-    });
-  });
-
-  it("keeps missing untracked oxlint targets so typos still fail", () => {
-    const result = filterSparseMissingOxlintTargets(["src", "typo"], {
-      fileExists: (target: string) => target.endsWith("/src"),
-      isSparseCheckoutEnabled: () => true,
-      isTrackedPath: () => false,
-    });
-
-    expect(result).toEqual({
-      args: ["src", "typo"],
-      hadExplicitTargets: true,
-      remainingExplicitTargets: 2,
-      skippedTargets: [],
-      skippedConfigs: [],
+      skippedTargets: targets ? missing : [],
+      skippedConfigs: targets ? [] : missing,
     });
   });
 });

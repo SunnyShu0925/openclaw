@@ -1,11 +1,19 @@
 {
   "name": "@openclaw/openai-provider",
-  "version": "2026.6.11",
+  "version": "2026.12.15",
   "private": true,
   "description": "OpenClaw OpenAI provider plugins",
   "type": "module",
+  "bundleDependencies": [
+    "@shinyoshiaki/binary-data"
+  ],
   "dependencies": {
-    "ws": "8.21.0"
+    "@shinyoshiaki/binary-data": "0.6.1",
+    "jose": "6.2.18",
+    "libopus-wasm": "0.5.1",
+    "werift": "0.25.2",
+    "ws": "8.23.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@openclaw/plugin-sdk": "workspace:*"
@@ -13,6 +21,12 @@
   "openclaw": {
     "extensions": [
       "./index.ts"
-    ]
+    ],
+    "build": {
+      "workerEntries": [
+        "./realtime-quicksilver-audio.worker.ts",
+        "./realtime-quicksilver-socket.worker.ts"
+      ]
+    }
   }
 }

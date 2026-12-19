@@ -1,180 +1,341 @@
-// Transcript tests cover session transcript persistence and formatting.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { beforeAll, describe, expect, it, vi } from "vitest";
-import { repairToolUseResultPairing } from "../../agents/session-transcript-repair.js";
-import * as transcriptEvents from "../../sessions/transcript-events.js";
-import type { SessionTranscriptUpdate } from "../../sessions/transcript-events.js";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  OPENCLAW_DELIVERY_MIRROR_MODEL,
+  awaitGateBeforeSettlement,
+  createDeferred,
+  nextEventLoopTurn,
+  withinTest,
+} from "../../../test/helpers/promise.js";
+import { repairToolUseResultPairing } from "../../agents/session-transcript-repair.js";
+import { normalizeLegacySessionEntryDelivery } from "../../infra/state-migrations.legacy-session-store.js";
+import { recordDeliveredCommandExchange } from "../../plugin-sdk/session-transcript-runtime.js";
+import * as transcriptEvents from "../../sessions/transcript-events.js";
+import {
+  CRON_DIRECT_DELIVERY_CONTEXT_KIND,
   OPENCLAW_TRANSCRIPT_ARTIFACT_API,
-  OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER,
+  isTranscriptOnlyOpenClawAssistantMessage,
 } from "../../shared/transcript-only-openclaw-assistant.js";
-import { deleteTestEnvValue, setTestEnvValue } from "../../test-utils/env.js";
-import { resolveSessionTranscriptPathInDir } from "./paths.js";
-import { updateSessionStoreEntry } from "./store.js";
+import { captureEnv, setTestEnvValue } from "../../test-utils/env.js";
+import { useSessionStoreTempDirs } from "../../test-utils/session-state-cleanup.js";
+import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../runtime-snapshot.js";
+import { recordCommittedCommandExchange } from "./command-transcript.js";
+import { resolveSessionFilePathCore } from "./paths.js";
+import {
+  loadTranscriptEvents,
+  appendTranscriptEvent,
+  loadSessionEntry,
+  persistSessionTranscriptTurn,
+  readLatestTranscriptAssistantText,
+  replaceSessionEntry,
+  updateSessionEntry,
+} from "./session-accessor.js";
+import * as activeTranscriptEvents from "./session-accessor.sqlite-active-events.js";
+import { replaceSessionEntrySync } from "./session-accessor.sqlite-entry.js";
+import { replaceTranscriptEvents } from "./session-accessor.sqlite-transcript-write.test-support.js";
+import { resolveSqliteTargetFromSessionStorePath } from "./session-sqlite-target.js";
+import { waitForSessionTranscriptIndexReconcile } from "./session-transcript-reconcile.js";
 import { useTempSessionsFixture } from "./test-helpers.js";
 import {
-  appendSessionTranscriptEvent,
-  appendSessionTranscriptMessage,
-} from "./transcript-append.js";
-import { selectSessionTranscriptLeafControlledPath } from "./transcript-tree.js";
-import {
-  bindOwnedSessionTranscriptWrites,
-  withOwnedSessionTranscriptWrites,
-} from "./transcript-write-context.js";
+  createExactAssistantMessage,
+  timedMessageEvent,
+  messageEvent,
+} from "./transcript-message.test-support.js";
+import { registerRecentTranscriptTextSnapshotTests } from "./transcript-recent-text.test-support.js";
 import {
   appendAssistantMessageToSessionTranscript,
   appendExactAssistantMessageToSessionTranscript,
   readLatestAssistantTextFromSessionTranscript,
   readRecentUserAssistantTextForSession,
-  readRecentUserAssistantTextFromSessionTranscript,
-  readTailAssistantTextFromSessionTranscript,
 } from "./transcript.js";
+import type { InternalSessionEntry, SessionEntry } from "./types.js";
+
+function assertOk<T extends { ok: boolean }>(result: T): asserts result is T & { ok: true } {
+  expect(result.ok).toBe(true);
+}
+
+function textMessage(role: string, text: string) {
+  return expect.objectContaining({ role, content: [{ type: "text", text }] });
+}
+
+type SessionEntryFixture = Partial<InternalSessionEntry> & { channel?: string };
+
+const sessionDirs = useSessionStoreTempDirs(
+  (cleanup) =>
+    afterAll(async () => {
+      await cleanup();
+      clearRuntimeConfigSnapshot();
+    }),
+  "transcript-test-",
+);
 
 describe("appendAssistantMessageToSessionTranscript", () => {
   beforeAll(async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "transcript-warm-"));
-    try {
-      const sessionsDir = path.join(tempDir, "agents", "main", "sessions");
-      fs.mkdirSync(sessionsDir, { recursive: true });
-      const storePath = path.join(sessionsDir, "sessions.json");
-      fs.writeFileSync(
-        storePath,
-        JSON.stringify({ warm: { sessionId: "warm-session", chatType: "direct" } }),
-        "utf-8",
-      );
-      await appendAssistantMessageToSessionTranscript({
-        sessionKey: "warm",
-        text: "warm",
-        storePath,
-      });
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    const tempDir = sessionDirs.make();
+    setRuntimeConfigSnapshot({});
+    const sessionsDir = path.join(tempDir, "agents", "main", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const storePath = path.join(sessionsDir, "sessions.json");
+    await replaceSessionEntry(
+      { sessionKey: "agent:main:warm", storePath },
+      { sessionId: "warm-session", chatType: "direct", updatedAt: 1 },
+    );
+    await appendAssistantMessageToSessionTranscript({
+      agentId: "main",
+      sessionKey: "agent:main:warm",
+      text: "warm",
+      storePath,
+    });
   });
 
   const fixture = useTempSessionsFixture("transcript-test-");
+  beforeEach(() => setRuntimeConfigSnapshot({}));
   const sessionId = "test-session-id";
-  const sessionKey = "test-session";
-  type ExactAssistantMessage = Parameters<
-    typeof appendExactAssistantMessageToSessionTranscript
-  >[0]["message"];
+  const sessionKey = "agent:main:test-session";
+  const transcriptFile = (id = sessionId) =>
+    resolveSessionFilePathCore(id, undefined, { sessionsDir: fixture.sessionsDir() });
+  function transcriptScope() {
+    return { agentId: "main", sessionId, sessionKey, storePath: fixture.storePath() };
+  }
+  type FixtureAppend<P> = Omit<P, "sessionKey" | "storePath">;
+  function appendMirror(
+    text: string,
+    params: Omit<
+      FixtureAppend<Parameters<typeof appendAssistantMessageToSessionTranscript>[0]>,
+      "text"
+    > = {},
+  ) {
+    return appendAssistantMessageToSessionTranscript({
+      text,
+      sessionKey,
+      storePath: fixture.storePath(),
+      ...params,
+    });
+  }
+  function appendExact(
+    params: FixtureAppend<Parameters<typeof appendExactAssistantMessageToSessionTranscript>[0]>,
+  ) {
+    return appendExactAssistantMessageToSessionTranscript({
+      sessionKey,
+      storePath: fixture.storePath(),
+      ...params,
+    });
+  }
+  function persistMessages(
+    messages: Parameters<typeof persistSessionTranscriptTurn>[1]["messages"],
+  ) {
+    return persistSessionTranscriptTurn(transcriptScope(), { updateMode: "none", messages });
+  }
+  function recentText(
+    params: Partial<Parameters<typeof readRecentUserAssistantTextForSession>[0]> = {},
+  ) {
+    return readRecentUserAssistantTextForSession({
+      agentId: "main",
+      sessionKey,
+      storePath: fixture.storePath(),
+      ...params,
+    });
+  }
+  function appendText(
+    text: string,
+    params: Omit<Parameters<typeof appendExact>[0], "message"> = {},
+  ) {
+    return appendExact({ ...params, message: createExactAssistantMessage({ text }) });
+  }
+  async function recordCommand(
+    params: Omit<Parameters<typeof recordDeliveredCommandExchange>[0], "sessionKey" | "storePath">,
+  ) {
+    return recordDeliveredCommandExchange({
+      sessionKey,
+      storePath: fixture.storePath(),
+      ...params,
+    });
+  }
+  function startEntryChange(patch: Partial<InternalSessionEntry>) {
+    const gate = createDeferred();
+    const started = createDeferred();
+    const change = updateSessionEntry(transcriptScope(), async () => {
+      started.resolve();
+      await gate.promise;
+      return patch;
+    });
+    return {
+      started: awaitGateBeforeSettlement(
+        started.promise,
+        change,
+        "session entry change settled before its updater started",
+      ),
+      finish: () => {
+        gate.resolve();
+        return change;
+      },
+    };
+  }
   type BeforeMessageWriteParams = Parameters<
     NonNullable<
       Parameters<typeof appendExactAssistantMessageToSessionTranscript>[0]["beforeMessageWrite"]
     >
   >[0];
   type TranscriptRepairMessage = Parameters<typeof repairToolUseResultPairing>[0][number];
-  type TranscriptUpdateEmitterSpy = {
-    mock: {
-      calls: [string | SessionTranscriptUpdate][];
-    };
-  };
 
-  function writeTranscriptStore() {
+  function writeLegacyTranscriptFixture(params: {
+    transcriptPath: string;
+    message: { role: "user"; content: string; timestamp: number };
+  }) {
+    const entries = [
+      {
+        type: "session",
+        version: 4,
+        id: sessionId,
+        timestamp: new Date(0).toISOString(),
+        cwd: fixture.sessionsDir(),
+      },
+      timedMessageEvent(
+        "legacy-message",
+        null,
+        new Date(params.message.timestamp).toISOString(),
+        params.message,
+      ),
+    ];
     fs.writeFileSync(
-      fixture.storePath(),
-      JSON.stringify({
-        [sessionKey]: {
-          sessionId,
-          chatType: "direct",
-          channel: "discord",
-        },
-      }),
-      "utf-8",
+      params.transcriptPath,
+      `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`,
     );
   }
 
-  function createExactAssistantMessage(params: {
-    text?: string;
-    content?: ExactAssistantMessage["content"];
-    provider?: string;
-    model?: string;
-  }): ExactAssistantMessage {
-    return {
-      role: "assistant",
-      content: params.content ?? [{ type: "text", text: params.text ?? "" }],
-      api: "openai-responses",
-      provider: params.provider ?? "codex",
-      model: params.model ?? "gpt-5.4",
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "stop",
-      timestamp: Date.now(),
+  async function writeTranscriptStore(entry: SessionEntryFixture = {}) {
+    await replaceSessionEntry(
+      { agentId: "main", sessionKey, storePath: fixture.storePath() },
+      normalizeLegacySessionEntryDelivery({
+        sessionId,
+        chatType: "direct",
+        updatedAt: 1,
+        channel: "discord",
+        ...entry,
+      } as SessionEntry),
+    );
+  }
+
+  async function loadFixtureMessages(): Promise<Array<{ message?: unknown }>> {
+    return (await loadTranscriptEvents(transcriptScope())) as Array<{ message?: unknown }>;
+  }
+  async function storedMessages() {
+    return (await loadFixtureMessages()).flatMap(({ message }) => (message ? [message] : []));
+  }
+  const latestText = () => readLatestAssistantTextFromSessionTranscript(transcriptScope());
+
+  it("appends replayable, redacted committed and delivered command exchanges once without changing prior rows", async () => {
+    await writeTranscriptStore();
+    await appendMirror("Earlier reply");
+    const before = await loadFixtureMessages();
+    const params = {
+      sessionKey,
+      storePath: fixture.storePath(),
+      commandText: "/login openai",
+      commandId: "login-message",
+      replyText: "Sign in at https://example.test/device?state=secret-state\nCode: EXAMPLE-CODE",
+      replyId: "device-code",
     };
-  }
-
-  function requireTranscriptUpdateCall(spy: TranscriptUpdateEmitterSpy): SessionTranscriptUpdate {
-    const call = spy.mock.calls[0];
-    if (!call) {
-      throw new Error("expected transcript update event");
-    }
-    const event = call[0];
-    if (typeof event === "string") {
-      throw new Error("expected structured transcript update event");
-    }
-    return event;
-  }
-
-  it("uses configured session.store when storePath is omitted", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "transcript-config-store-"));
-    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
-    try {
-      setTestEnvValue("OPENCLAW_STATE_DIR", path.join(tempDir, "default-state"));
-      const sessionsDir = path.join(tempDir, "configured", "sessions");
-      fs.mkdirSync(sessionsDir, { recursive: true });
-      const storePath = path.join(sessionsDir, "sessions.json");
-      const configuredSessionKey = "agent:main:configured-store";
-      fs.writeFileSync(
-        storePath,
-        JSON.stringify({
-          [configuredSessionKey]: {
-            sessionId: "configured-session-id",
-            chatType: "direct",
-          },
-        }),
-        "utf-8",
-      );
-
-      const result = await appendAssistantMessageToSessionTranscript({
-        agentId: "main",
-        sessionKey: configuredSessionKey,
-        text: "mirrored configured store reply",
-        config: { session: { store: storePath } },
-      });
-
-      expect(result.ok).toBe(true);
-      if (!result.ok) {
-        throw new Error(result.reason);
-      }
-      expect(path.basename(result.sessionFile)).toBe("configured-session-id.jsonl");
-      expect(fs.realpathSync.native(path.dirname(result.sessionFile))).toBe(
-        fs.realpathSync.native(sessionsDir),
-      );
-      await expect(fs.promises.readFile(result.sessionFile, "utf-8")).resolves.toContain(
-        "mirrored configured store reply",
-      );
-    } finally {
-      if (previousStateDir === undefined) {
-        deleteTestEnvValue("OPENCLAW_STATE_DIR");
-      } else {
-        setTestEnvValue("OPENCLAW_STATE_DIR", previousStateDir);
-      }
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    assertOk(await recordCommittedCommandExchange(params));
+    expect((await recordDeliveredCommandExchange(params)).ok).toBe(true);
+    assertOk(
+      await recordDeliveredCommandExchange({
+        ...params,
+        replyId: "complete",
+        replyText: "Login complete.",
+      }),
+    );
+    const after = await loadFixtureMessages();
+    expect(after.slice(0, before.length)).toEqual(before);
+    const messages = after.slice(before.length).map((event) => event.message);
+    expect(messages).toEqual([
+      textMessage("user", "/login openai"),
+      textMessage("assistant", "Sign in at [login URL redacted]\nCode: [login code redacted]"),
+      textMessage("assistant", "Login complete."),
+    ]);
+    expect(messages.some(isTranscriptOnlyOpenClawAssistantMessage)).toBe(false);
+    expect(JSON.stringify(after)).not.toContain("EXAMPLE-CODE");
+    expect(JSON.stringify(after)).not.toContain("secret-state");
   });
 
+  it.each([
+    {
+      commandText: "/pair",
+      replyText: Buffer.from(
+        JSON.stringify({ url: "wss://example.test", bootstrapToken: "secret-pairing-token" }),
+      ).toString("base64url"),
+      expected: "[pairing code redacted]",
+    },
+    {
+      commandText: "/status",
+      replyText:
+        "Verify: https://example.test/auth?state=secret-state\nHelp: https://example.test/help",
+      expected: "Verify: [login URL redacted]\nHelp: https://example.test/help",
+    },
+  ])("redacts credential-bearing $commandText replies before storage", async (testCase) => {
+    await writeTranscriptStore();
+    assertOk(await recordCommand({ ...testCase, commandId: "secret-command", replyId: "reply" }));
+    const events = await loadFixtureMessages();
+    expect(events.at(-1)?.message).toEqual(textMessage("assistant", testCase.expected));
+    expect(JSON.stringify(events)).not.toContain(testCase.replyText);
+  });
+
+  it.each([
+    [
+      '/debug set gateway.auth.token="synthetic-private-token"',
+      '/debug set gateway.auth.token="__OPENCLAW_REDACTED__"',
+    ],
+    [
+      '/config set gateway.auth={"mode":"token","token":"synthetic-private-token"}',
+      '/config set gateway.auth={"mode":"token","token":"__OPENCLAW_REDACTED__"}',
+    ],
+    [
+      "/debug set channels.telegram.botToken=synthetic-private-token",
+      '/debug set channels.telegram.botToken="__OPENCLAW_REDACTED__"',
+    ],
+    [
+      '/debug: set models.providers.local.headers.X-Service-Access="q7m2n9v4p6r8x5"',
+      '/debug set models.providers.local.headers.X-Service-Access="__OPENCLAW_REDACTED__"',
+    ],
+    [
+      '/config@OpenClawBot: set models.providers.local.headers.X-Service-Access="q7m2n9v4p6r8x5"',
+      '/config set models.providers.local.headers.X-Service-Access="__OPENCLAW_REDACTED__"',
+    ],
+    ['/debug set logging.level="debug"', '/debug set logging.level="debug"'],
+  ])("redacts configuration input %s before recording", async (commandText, expected) => {
+    await writeTranscriptStore();
+    const result = await recordCommand({
+      commandText,
+      replyText: "Configuration updated.",
+      commandId: "config-command",
+      replyId: "reply",
+    });
+    assertOk(result);
+    const events = await loadFixtureMessages();
+    expect(events.at(-2)?.message).toEqual(textMessage("user", expected));
+    expect(JSON.stringify(events)).not.toContain("synthetic-private-token");
+    expect(JSON.stringify(events)).not.toContain("q7m2n9v4p6r8x5");
+  });
+
+  it.each(["/btw hello", "/side hello", "/btw: hello", "/side@OpenClawBot: hello"])(
+    "keeps %s ephemeral",
+    async (commandText) => {
+      await writeTranscriptStore();
+      const before = await loadFixtureMessages();
+      await recordCommand({
+        commandText,
+        replyText: "Side answer",
+        commandId: "side-command",
+        replyId: "reply",
+      });
+      expect(await loadFixtureMessages()).toEqual(before);
+    },
+  );
+
   it("uses the session key agent for configured session.store templates", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "transcript-agent-store-"));
-    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    const tempDir = sessionDirs.make();
+    const environment = captureEnv(["OPENCLAW_STATE_DIR"]);
     const emitSpy = vi.spyOn(transcriptEvents, "emitSessionTranscriptUpdate");
     try {
       setTestEnvValue("OPENCLAW_STATE_DIR", path.join(tempDir, "default-state"));
@@ -182,17 +343,19 @@ describe("appendAssistantMessageToSessionTranscript", () => {
       const sessionsDir = path.join(tempDir, "agents", "worker", "sessions");
       fs.mkdirSync(sessionsDir, { recursive: true });
       const storePath = path.join(sessionsDir, "sessions.json");
+      setRuntimeConfigSnapshot({ session: { store: storeTemplate } });
       const configuredSessionKey = "agent:worker:configured-store";
-      fs.writeFileSync(
+      const target = {
+        agentId: "worker",
+        sessionId: "worker-session-id",
+        sessionKey: configuredSessionKey,
         storePath,
-        JSON.stringify({
-          [configuredSessionKey]: {
-            sessionId: "worker-session-id",
-            chatType: "direct",
-          },
-        }),
-        "utf-8",
-      );
+      };
+      await replaceSessionEntry(target, {
+        sessionId: target.sessionId,
+        chatType: "direct",
+        updatedAt: 1,
+      });
       const beforeMessageWrite = vi.fn(({ message }: BeforeMessageWriteParams) => message);
 
       const result = await appendAssistantMessageToSessionTranscript({
@@ -202,16 +365,12 @@ describe("appendAssistantMessageToSessionTranscript", () => {
         beforeMessageWrite,
       });
 
-      expect(result.ok).toBe(true);
-      if (!result.ok) {
-        throw new Error(result.reason);
-      }
-      expect(path.basename(result.sessionFile)).toBe("worker-session-id.jsonl");
-      expect(fs.realpathSync.native(path.dirname(result.sessionFile))).toBe(
-        fs.realpathSync.native(sessionsDir),
-      );
-      await expect(fs.promises.readFile(result.sessionFile, "utf-8")).resolves.toContain(
-        "mirrored worker store reply",
+      assertOk(result);
+      expect(result.target).toEqual(target);
+      await expect(loadTranscriptEvents(target)).resolves.toContainEqual(
+        expect.objectContaining({
+          message: textMessage("assistant", "mirrored worker store reply"),
+        }),
       );
       expect(beforeMessageWrite).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -219,86 +378,13 @@ describe("appendAssistantMessageToSessionTranscript", () => {
           sessionKey: configuredSessionKey,
         }),
       );
-      const event = requireTranscriptUpdateCall(emitSpy);
-      expect(event.agentId).toBe("worker");
-      expect(event.sessionKey).toBe(configuredSessionKey);
+      expect(emitSpy.mock.calls[0]?.[0]).toMatchObject({
+        agentId: "worker",
+        sessionKey: configuredSessionKey,
+      });
     } finally {
       emitSpy.mockRestore();
-      if (previousStateDir === undefined) {
-        deleteTestEnvValue("OPENCLAW_STATE_DIR");
-      } else {
-        setTestEnvValue("OPENCLAW_STATE_DIR", previousStateDir);
-      }
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("creates transcript file and appends message for valid session", async () => {
-    writeTranscriptStore();
-
-    const result = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Hello from delivery mirror!",
-      storePath: fixture.storePath(),
-    });
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(fs.existsSync(result.sessionFile)).toBe(true);
-      const sessionFileMode = fs.statSync(result.sessionFile).mode & 0o777;
-      if (process.platform !== "win32") {
-        expect(sessionFileMode).toBe(0o600);
-      }
-
-      const lines = fs.readFileSync(result.sessionFile, "utf-8").trim().split("\n");
-      expect(lines.length).toBe(2);
-
-      const header = JSON.parse(lines[0]);
-      expect(header.type).toBe("session");
-      expect(header.id).toBe(sessionId);
-
-      const messageLine = JSON.parse(lines[1]);
-      expect(messageLine.type).toBe("message");
-      expect(messageLine.message.role).toBe("assistant");
-      expect(messageLine.message.content[0].type).toBe("text");
-      expect(messageLine.message.content[0].text).toBe("Hello from delivery mirror!");
-    }
-  });
-
-  it("advances the session registry marker after managed transcript appends", async () => {
-    const updatedAt = Date.parse("2026-05-18T09:00:00.000Z");
-    const appendedAt = Date.parse("2026-05-18T09:05:00.000Z");
-    const sessionFile = "managed-marker.jsonl";
-    fs.writeFileSync(
-      fixture.storePath(),
-      JSON.stringify({
-        [sessionKey]: {
-          sessionId,
-          sessionFile,
-          updatedAt,
-          status: "done",
-        },
-      }),
-      "utf-8",
-    );
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(appendedAt);
-    try {
-      const result = await appendAssistantMessageToSessionTranscript({
-        sessionKey,
-        text: "Hello with registry marker",
-        storePath: fixture.storePath(),
-      });
-
-      expect(result.ok).toBe(true);
-      const store = JSON.parse(fs.readFileSync(fixture.storePath(), "utf-8")) as Record<
-        string,
-        { updatedAt?: number; status?: string }
-      >;
-      expect(store[sessionKey]?.updatedAt).toBe(appendedAt);
-      expect(store[sessionKey]?.status).toBe("done");
-    } finally {
-      vi.useRealTimers();
+      environment.restore();
     }
   });
 
@@ -307,44 +393,24 @@ describe("appendAssistantMessageToSessionTranscript", () => {
     const firstAppendAt = Date.parse("2026-05-18T10:05:00.000Z");
     const duplicateReplayAt = Date.parse("2026-05-18T10:10:00.000Z");
     const sessionFile = "duplicate-marker.jsonl";
-    fs.writeFileSync(
-      fixture.storePath(),
-      JSON.stringify({
-        [sessionKey]: {
-          sessionId,
-          sessionFile,
-          updatedAt,
-          status: "done",
-        },
-      }),
-      "utf-8",
-    );
+    await writeTranscriptStore({ sessionFile, updatedAt, status: "done" });
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.setSystemTime(firstAppendAt);
-      const first = await appendAssistantMessageToSessionTranscript({
-        sessionKey,
-        text: "Replay-safe marker",
-        storePath: fixture.storePath(),
-      });
-      expect(first.ok).toBe(true);
+      const first = await appendMirror("Replay-safe marker");
+      assertOk(first);
 
       vi.setSystemTime(duplicateReplayAt);
-      const duplicate = await appendAssistantMessageToSessionTranscript({
+      const duplicate = await appendMirror("Replay-safe marker");
+      assertOk(duplicate);
+
+      const saved = loadSessionEntry({
+        agentId: "main",
         sessionKey,
-        text: "Replay-safe marker",
         storePath: fixture.storePath(),
       });
-      expect(duplicate.ok).toBe(true);
-
-      const store = JSON.parse(fs.readFileSync(fixture.storePath(), "utf-8")) as Record<
-        string,
-        { updatedAt?: number }
-      >;
-      expect(store[sessionKey]?.updatedAt).toBe(firstAppendAt);
-      if (first.ok && duplicate.ok) {
-        expect(duplicate.messageId).toBe(first.messageId);
-      }
+      expect(saved?.updatedAt).toBe(firstAppendAt);
+      expect(duplicate.messageId).toBe(first.messageId);
     } finally {
       vi.useRealTimers();
     }
@@ -353,573 +419,204 @@ describe("appendAssistantMessageToSessionTranscript", () => {
   it("uses spawned cwd when creating a missing transcript header", async () => {
     const taskCwd = path.join(fixture.sessionsDir(), "task-repo");
     fs.mkdirSync(taskCwd, { recursive: true });
-    fs.writeFileSync(
-      fixture.storePath(),
-      JSON.stringify({
-        [sessionKey]: {
-          sessionId,
-          chatType: "direct",
-          channel: "discord",
-          spawnedCwd: taskCwd,
-        },
+    await writeTranscriptStore({ spawnedCwd: taskCwd });
+    const result = await appendMirror("Hello from task cwd!");
+    assertOk(result);
+    const events = await loadFixtureMessages();
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        cwd: taskCwd,
+        type: "session",
       }),
-      "utf-8",
     );
-
-    const result = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Hello from task cwd!",
-      storePath: fixture.storePath(),
-    });
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      const [headerLine] = fs.readFileSync(result.sessionFile, "utf-8").trim().split("\n");
-      const header = JSON.parse(headerLine ?? "{}") as { cwd?: string };
-      expect(header.cwd).toBe(taskCwd);
-    }
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        message: textMessage("assistant", "Hello from task cwd!"),
+      }),
+    );
   });
 
-  it("runs matching owned transcript appends through the active session write lock", async () => {
-    writeTranscriptStore();
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    const events: string[] = [];
-
-    const result = await withOwnedSessionTranscriptWrites(
+  it("dedupes delivery mirrors against the active SQLite branch tail", async () => {
+    await writeTranscriptStore();
+    const written = await persistMessages([
+      { message: createExactAssistantMessage({ text: "Active branch reply" }) },
+      { message: createExactAssistantMessage({ text: "Inactive branch reply" }) },
+    ]);
+    const [active, inactive] = written.messages;
+    if (!active || !inactive) {
+      throw new Error("expected assistant events");
+    }
+    await appendTranscriptEvent(
+      { agentId: "main", sessionId, sessionKey, storePath: fixture.storePath() },
       {
-        sessionFile,
-        sessionKey,
-        withSessionWriteLock: async (run) => {
-          events.push("lock");
-          return await run();
-        },
+        type: "leaf",
+        id: "active-leaf",
+        parentId: inactive.messageId,
+        targetId: active.messageId,
       },
-      async () =>
-        await appendAssistantMessageToSessionTranscript({
-          sessionKey,
-          text: "Hello under lock",
-          storePath: fixture.storePath(),
-        }),
     );
-
-    expect(result.ok).toBe(true);
-    expect(events).toEqual(["lock"]);
-  });
-
-  it("keeps matching owned transcript appends locked from bound callbacks", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    const events: string[] = [];
-    const callback = bindOwnedSessionTranscriptWrites(
-      {
-        sessionFile,
-        sessionKey,
-        withSessionWriteLock: async (run) => {
-          events.push("lock");
-          return await run();
-        },
-      },
-      async () =>
-        await appendSessionTranscriptMessage({
-          transcriptPath: sessionFile,
-          message: {
-            role: "assistant",
-            content: "Hello from bound delivery",
-            timestamp: Date.now(),
-            stopReason: "stop",
-          },
-        }),
-    );
-
-    const result = await callback();
-
-    expect(result.messageId).toBeTruthy();
-    expect(events).toEqual(["lock"]);
-  });
-
-  it("appends to legacy lowercase Signal group session entries", async () => {
-    const mixedGroupId = "VWATodkf2hc8zdOS76q9Tb0+5Bi522E03qLdaQ/9ypg=";
-    const signalSessionKey = `agent:main:signal:group:${mixedGroupId}`;
-    const legacySignalSessionKey = signalSessionKey.toLowerCase();
-    fs.writeFileSync(
-      fixture.storePath(),
-      JSON.stringify({
-        [legacySignalSessionKey]: {
-          sessionId,
-          chatType: "group",
-          channel: "signal",
-        },
-      }),
-      "utf-8",
-    );
-
-    const result = await appendAssistantMessageToSessionTranscript({
-      sessionKey: signalSessionKey,
-      text: "Hello Signal group",
-      storePath: fixture.storePath(),
-    });
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      const lines = fs.readFileSync(result.sessionFile, "utf-8").trim().split("\n");
-      expect(lines).toHaveLength(2);
-      const messageLine = JSON.parse(lines[1]);
-      expect(messageLine.message.content[0].text).toBe("Hello Signal group");
+    const hostRead = vi
+      .spyOn(activeTranscriptEvents, "readLatestSessionTranscriptMessageEvent")
+      .mockImplementation(() => {
+        throw new Error("Delivery mirror must read the active tail in its worker");
+      });
+    let mirrorResult;
+    try {
+      mirrorResult = await appendMirror("Active branch reply");
+      expect(hostRead).not.toHaveBeenCalled();
+    } finally {
+      hostRead.mockRestore();
     }
-  });
-
-  it("falls back to the canonical transcript path for malformed persisted sessionFile metadata", async () => {
-    fs.writeFileSync(
-      fixture.storePath(),
-      JSON.stringify({
-        [sessionKey]: {
-          sessionId,
-          sessionFile: { path: "../../escaped.jsonl" },
-          updatedAt: Date.now(),
-        },
-      }),
-      "utf-8",
-    );
-
-    const result = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Hello from a repaired metadata boundary",
-      storePath: fixture.storePath(),
-    });
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.sessionFile).toBe(
-        resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir()),
-      );
-      expect(fs.existsSync(result.sessionFile)).toBe(true);
-    }
-  });
-
-  it("emits transcript update events for delivery mirrors", async () => {
-    const store = {
-      [sessionKey]: {
-        sessionId,
-        chatType: "direct",
-        channel: "discord",
-      },
-    };
-    fs.writeFileSync(fixture.storePath(), JSON.stringify(store), "utf-8");
-    const emitSpy = vi.spyOn(transcriptEvents, "emitSessionTranscriptUpdate");
-
-    await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Hello from delivery mirror!",
-      storePath: fixture.storePath(),
-    });
-
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    expect(emitSpy).toHaveBeenCalledTimes(1);
-    const event = requireTranscriptUpdateCall(emitSpy);
-    const message = event.message as
-      | {
-          role?: string;
-          api?: string;
-          provider?: string;
-          model?: string;
-          content?: unknown;
-        }
-      | undefined;
-    expect(event?.sessionFile).toBe(sessionFile);
-    expect(event?.sessionKey).toBe(sessionKey);
-    expect(event?.messageId).toBeTypeOf("string");
-    expect(message?.role).toBe("assistant");
-    expect(message?.api).toBe(OPENCLAW_TRANSCRIPT_ARTIFACT_API);
-    expect(message?.provider).toBe("openclaw");
-    expect(message?.model).toBe("delivery-mirror");
-    expect(message?.content).toEqual([{ type: "text", text: "Hello from delivery mirror!" }]);
-    emitSpy.mockRestore();
-  });
-
-  it("does not append a duplicate delivery mirror for the same idempotency key", async () => {
-    writeTranscriptStore();
-
-    await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Hello from delivery mirror!",
-      idempotencyKey: "mirror:test-source-message",
-      storePath: fixture.storePath(),
-    });
-    await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Hello from delivery mirror!",
-      idempotencyKey: "mirror:test-source-message",
-      storePath: fixture.storePath(),
-    });
-
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    const lines = fs.readFileSync(sessionFile, "utf-8").trim().split("\n");
-    expect(lines.length).toBe(2);
-
-    const messageLine = JSON.parse(lines[1]);
-    expect(messageLine.message.idempotencyKey).toBe("mirror:test-source-message");
-    expect(messageLine.message.content[0].text).toBe("Hello from delivery mirror!");
-  });
-
-  it("does not append a duplicate delivery mirror when the latest assistant message already matches", async () => {
-    writeTranscriptStore();
-
-    const exactResult = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({ text: "Hello from Codex!" }),
-    });
-
-    expect(exactResult.ok).toBe(true);
-
-    const mirrorResult = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Hello from Codex!",
-      storePath: fixture.storePath(),
-    });
-
-    expect(mirrorResult.ok).toBe(true);
-    if (exactResult.ok && mirrorResult.ok) {
-      expect(mirrorResult.messageId).toBe(exactResult.messageId);
-      const lines = fs.readFileSync(mirrorResult.sessionFile, "utf-8").trim().split("\n");
-      expect(lines.length).toBe(2);
-
-      const messageLine = JSON.parse(lines[1]);
-      expect(messageLine.message.provider).toBe("codex");
-      expect(messageLine.message.model).toBe("gpt-5.4");
-      expect(messageLine.message.content[0].text).toBe("Hello from Codex!");
-    }
+    assertOk(mirrorResult);
+    expect(mirrorResult.messageId).toBe(active.messageId);
   });
 
   it("idempotently appends identified channel finals while preserving repeated replies", async () => {
-    writeTranscriptStore();
-
-    const first = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Repeated command reply",
-      storePath: fixture.storePath(),
-      idempotencyKey: "channel-final:message-1:0",
-      deliveryMirror: { kind: "channel-final", sourceMessageId: "message-1" },
-    });
-    const replay = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Repeated command reply",
-      storePath: fixture.storePath(),
-      idempotencyKey: "channel-final:message-1:0",
-      deliveryMirror: { kind: "channel-final", sourceMessageId: "message-1" },
-    });
-    const nextTurn = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Repeated command reply",
-      storePath: fixture.storePath(),
-      idempotencyKey: "channel-final:message-2:0",
-      deliveryMirror: { kind: "channel-final", sourceMessageId: "message-2" },
-    });
-
-    expect(first.ok).toBe(true);
-    expect(replay.ok).toBe(true);
-    expect(nextTurn.ok).toBe(true);
-    if (first.ok && replay.ok && nextTurn.ok) {
-      expect(replay.messageId).toBe(first.messageId);
-      expect(nextTurn.messageId).not.toBe(first.messageId);
-      const lines = fs.readFileSync(first.sessionFile, "utf-8").trim().split("\n");
-      expect(lines).toHaveLength(3);
-      expect(JSON.parse(lines[1]).message.openclawDeliveryMirror).toEqual({
-        kind: "channel-final",
-        sourceMessageId: "message-1",
+    await writeTranscriptStore();
+    const appendFinal = (sourceMessageId: string) =>
+      appendMirror("Repeated command reply", {
+        idempotencyKey: `channel-final:${sourceMessageId}:0`,
+        deliveryMirror: { kind: "channel-final", sourceMessageId },
       });
-    }
+    const first = await appendFinal("message-1");
+    const replay = await appendFinal("message-1");
+    const nextTurn = await appendFinal("message-2");
+    assertOk(first);
+    assertOk(replay);
+    assertOk(nextTurn);
+    expect(replay.messageId).toBe(first.messageId);
+    expect(nextTurn.messageId).not.toBe(first.messageId);
+    const messages = (await storedMessages()) as Array<{ openclawDeliveryMirror?: unknown }>;
+    expect(messages).toHaveLength(2);
+    expect(messages[0]?.openclawDeliveryMirror).toEqual({
+      kind: "channel-final",
+      sourceMessageId: "message-1",
+    });
   });
 
-  it("idempotently appends suppressed channel finals by key while preserving source ids", async () => {
-    writeTranscriptStore();
-
-    const text = "Channel final suppressed before delivery: stale foreground";
-    const first = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text,
-      storePath: fixture.storePath(),
-      idempotencyKey: "channel-final-suppressed:message-1:0",
-      deliveryMirror: {
-        kind: "channel-final-suppressed",
-        reason: "stale-foreground",
-        sourceMessageId: "message-1",
-      },
-    });
-    const replay = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text,
-      storePath: fixture.storePath(),
-      idempotencyKey: "channel-final-suppressed:message-1:0",
-      deliveryMirror: {
-        kind: "channel-final-suppressed",
-        reason: "stale-foreground",
-        sourceMessageId: "message-1",
-      },
-    });
-    const nextTurn = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text,
-      storePath: fixture.storePath(),
-      idempotencyKey: "channel-final-suppressed:message-2:0",
-      deliveryMirror: {
-        kind: "channel-final-suppressed",
-        reason: "stale-foreground",
-        sourceMessageId: "message-2",
-      },
-    });
-
-    expect(first.ok).toBe(true);
-    expect(replay.ok).toBe(true);
-    expect(nextTurn.ok).toBe(true);
-    if (first.ok && replay.ok && nextTurn.ok) {
-      expect(replay.messageId).toBe(first.messageId);
-      expect(nextTurn.messageId).not.toBe(first.messageId);
-      const lines = fs.readFileSync(first.sessionFile, "utf-8").trim().split("\n");
-      expect(lines).toHaveLength(3);
-      const firstMirror = JSON.parse(lines[1]).message;
-      const secondMirror = JSON.parse(lines[2]).message;
-      expect(firstMirror).toMatchObject({
-        api: OPENCLAW_TRANSCRIPT_ARTIFACT_API,
-        provider: OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER,
-        model: OPENCLAW_DELIVERY_MIRROR_MODEL,
-        openclawDeliveryMirror: {
-          kind: "channel-final-suppressed",
-          reason: "stale-foreground",
-          sourceMessageId: "message-1",
-        },
-      });
-      expect(secondMirror.openclawDeliveryMirror).toEqual({
-        kind: "channel-final-suppressed",
-        reason: "stale-foreground",
-        sourceMessageId: "message-2",
-      });
-      await appendSessionTranscriptMessage({
-        transcriptPath: first.sessionFile,
-        message: {
-          role: "user",
-          content: "next user turn",
-          timestamp: Date.now(),
-        },
-      });
-      await expect(
-        readRecentUserAssistantTextFromSessionTranscript(first.sessionFile, { limit: 10 }),
-      ).resolves.toEqual([
-        {
-          id: expect.any(String),
-          role: "user",
-          text: "next user turn",
-          timestamp: expect.any(Number),
-        },
-      ]);
-    }
-  });
-
-  it("dedupes against the latest assistant even when a large user entry follows it", async () => {
-    writeTranscriptStore();
-
-    const exactResult = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({ text: "Hello before the large user entry" }),
-    });
-
-    expect(exactResult.ok).toBe(true);
-    if (!exactResult.ok) {
-      return;
-    }
-
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "user", content: "x".repeat(128 * 1024) },
-    });
-
-    const latestAssistantText = await readLatestAssistantTextFromSessionTranscript(sessionFile);
-    if (!latestAssistantText) {
-      throw new Error("expected latest assistant text");
-    }
-    expect(latestAssistantText.id).toBe(exactResult.messageId);
-    expect(latestAssistantText.text).toBe("Hello before the large user entry");
-
-    const mirrorResult = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
+  it("does not dedupe delivery mirrors against an older assistant after a user turn", async () => {
+    await writeTranscriptStore();
+    const exactResult = await appendText("Hello before the large user entry");
+    assertOk(exactResult);
+    await persistMessages([{ message: { role: "user", content: "x".repeat(128 * 1024) } }]);
+    const latestAssistantText = await latestText();
+    expect(latestAssistantText).toMatchObject({
+      id: exactResult.messageId,
       text: "Hello before the large user entry",
-      storePath: fixture.storePath(),
     });
-
-    expect(mirrorResult.ok).toBe(true);
-    if (mirrorResult.ok) {
-      expect(mirrorResult.messageId).toBe(exactResult.messageId);
-      const records = fs
-        .readFileSync(sessionFile, "utf-8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type?: string; message?: { role?: string } });
-      expect(records.filter((record) => record.type === "message")).toHaveLength(2);
-    }
+    const mirrorResult = await appendMirror("Hello before the large user entry");
+    assertOk(mirrorResult);
+    expect(mirrorResult.messageId).not.toBe(exactResult.messageId);
+    const messages = (await storedMessages()) as Array<{
+      model?: string;
+      content?: Array<{ text?: string }>;
+    }>;
+    expect(messages).toHaveLength(3);
+    expect(messages[2]).toMatchObject({
+      model: "delivery-mirror",
+      content: [{ text: "Hello before the large user entry" }],
+    });
   });
 
-  it("reads bounded recent user and assistant text before the current turn", async () => {
-    writeTranscriptStore();
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        role: "user",
-        content: "Analyze this chart",
-        timestamp: 1_000,
-        provenance: { kind: "external_user", sourceChannel: "gateway" },
-      },
+  it("admits only marked Cron delivery context when explicitly requested", async () => {
+    await writeTranscriptStore();
+    await persistMessages([
+      { eventId: "user", message: { role: "user", content: "ordinary user" } },
+      { eventId: "assistant", message: { role: "assistant", content: "ordinary assistant" } },
+    ]);
+    await appendMirror("scheduled result", {
+      idempotencyKey: "cron-delivery",
+      deliveryMirror: { kind: CRON_DIRECT_DELIVERY_CONTEXT_KIND },
     });
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        ...createExactAssistantMessage({ text: "The chart is range-bound; want an alert?" }),
-        timestamp: 2_000,
-      },
+    await appendMirror("ordinary delivery mirror", {
+      idempotencyKey: "channel-delivery",
+      deliveryMirror: { kind: "channel-final" },
     });
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        role: "user",
-        content: "no need, I closed it",
-        timestamp: 3_000,
-        provenance: { kind: "external_user", sourceChannel: "telegram" },
-      },
-    });
-
-    const recent = await readRecentUserAssistantTextFromSessionTranscript(sessionFile, {
-      beforeTimestampMs: 3_000,
-      limit: 10,
-    });
-
-    expect(recent).toEqual([
-      {
-        id: expect.any(String),
-        role: "user",
-        text: "Analyze this chart",
-        timestamp: 1_000,
-        sourceChannel: "gateway",
-      },
-      {
-        id: expect.any(String),
-        role: "assistant",
-        text: "The chart is range-bound; want an alert?",
-        timestamp: 2_000,
-      },
+    await expect(recentText({ limit: 10 })).resolves.toEqual([
+      expect.objectContaining({ role: "user", text: "ordinary user" }),
+      expect.objectContaining({ role: "assistant", text: "ordinary assistant" }),
+    ]);
+    await expect(
+      recentText({ limit: 10, includeCronDirectDeliveryContext: true }),
+    ).resolves.toEqual([
+      expect.objectContaining({ role: "user", text: "ordinary user" }),
+      expect.objectContaining({ role: "assistant", text: "ordinary assistant" }),
+      expect.objectContaining({ role: "assistant", text: "scheduled result" }),
     ]);
   });
 
-  it("skips transcript-only OpenClaw assistant entries when reading recent prompt context", async () => {
-    writeTranscriptStore();
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "user", content: "approved from gateway", timestamp: 1_000 },
-    });
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        ...createExactAssistantMessage({
-          text: "Transcript delivery bookkeeping",
-          provider: "openclaw",
-          model: "gateway-injected",
-        }),
-        timestamp: 2_000,
-      },
-    });
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        ...createExactAssistantMessage({ text: "Visible assistant reply" }),
-        timestamp: 3_000,
-      },
-    });
-
-    await expect(
-      readRecentUserAssistantTextFromSessionTranscript(sessionFile, {
-        beforeTimestampMs: 4_000,
-        limit: 10,
-      }),
-    ).resolves.toEqual([
-      {
-        id: expect.any(String),
-        role: "user",
-        text: "approved from gateway",
-        timestamp: 1_000,
-      },
-      {
-        id: expect.any(String),
-        role: "assistant",
-        text: "Visible assistant reply",
-        timestamp: 3_000,
-      },
-    ]);
+  registerRecentTranscriptTextSnapshotTests({
+    fixture,
+    sessionId,
+    sessionKey,
+    createFixtureTranscriptScope: transcriptScope,
+    writeTranscriptStore,
   });
 
-  it("resolves recent transcript context from session identity", async () => {
-    writeTranscriptStore();
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "user", content: "from shared session", timestamp: 4_000 },
+  it("rejects a session key scoped to a different agent", async () => {
+    await expect(recentText({ sessionKey: "agent:worker:main" })).rejects.toMatchObject({
+      code: "SESSION_TRANSCRIPT_AGENT_SCOPE_MISMATCH",
+      name: "SessionTranscriptAgentScopeMismatchError",
     });
+  });
 
-    await expect(
-      readRecentUserAssistantTextForSession({
-        sessionKey,
-        storePath: fixture.storePath(),
-        beforeTimestampMs: 5_000,
-      }),
-    ).resolves.toEqual([
+  it("resolves an unscoped main alias with the configured agent owner", async () => {
+    const mainSessionKey = "agent:main:main";
+    await replaceSessionEntry(
+      { agentId: "main", sessionKey: mainSessionKey, storePath: fixture.storePath() },
+      normalizeLegacySessionEntryDelivery({ sessionId, updatedAt: 1 }),
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId, sessionKey: mainSessionKey, storePath: fixture.storePath() },
+      {
+        updateMode: "none",
+        messages: [{ message: { role: "user", content: "from main alias", timestamp: 4_000 } }],
+      },
+    );
+    await expect(recentText({ sessionKey: "main", beforeTimestampMs: 5_000 })).resolves.toEqual([
       {
         id: expect.any(String),
         role: "user",
-        text: "from shared session",
+        text: "from main alias",
         timestamp: 4_000,
       },
     ]);
+  });
+
+  it("does not fall back to stale JSONL when SQLite has no transcript rows", async () => {
+    await writeTranscriptStore({
+      sessionFile: `sqlite:main:${sessionId}:${fixture.storePath()}`,
+    });
+    writeLegacyTranscriptFixture({
+      transcriptPath: transcriptFile(),
+      message: { role: "user", content: "stale jsonl context", timestamp: 1_000 },
+    });
+    await expect(recentText({ beforeTimestampMs: 5_000 })).resolves.toEqual([]);
   });
 
   it("ignores stored session files outside the sessions directory for recent context", async () => {
     const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "transcript-outside-"));
     try {
       const outsideFile = path.join(outsideDir, "outside.jsonl");
-      fs.writeFileSync(
-        fixture.storePath(),
-        JSON.stringify({
-          [sessionKey]: {
-            sessionId,
-            chatType: "direct",
-            sessionFile: outsideFile,
-          },
-        }),
-        "utf-8",
-      );
-      await appendSessionTranscriptMessage({
+      await writeTranscriptStore({ sessionFile: outsideFile });
+      writeLegacyTranscriptFixture({
         transcriptPath: outsideFile,
         message: { role: "user", content: "outside text", timestamp: 1_000 },
       });
-      const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-      await appendSessionTranscriptMessage({
-        transcriptPath: sessionFile,
+      writeLegacyTranscriptFixture({
+        transcriptPath: transcriptFile(),
         message: { role: "user", content: "contained text", timestamp: 2_000 },
       });
+      await persistMessages([
+        { message: { role: "user", content: "sqlite text", timestamp: 2_500 } },
+      ]);
 
-      await expect(
-        readRecentUserAssistantTextForSession({
-          sessionKey,
-          storePath: fixture.storePath(),
-          beforeTimestampMs: 3_000,
-        }),
-      ).resolves.toEqual([
+      await expect(recentText({ beforeTimestampMs: 3_000 })).resolves.toEqual([
         {
           id: expect.any(String),
           role: "user",
-          text: "contained text",
-          timestamp: 2_000,
+          text: "sqlite text",
+          timestamp: 2_500,
         },
       ]);
     } finally {
@@ -927,214 +624,139 @@ describe("appendAssistantMessageToSessionTranscript", () => {
     }
   });
 
-  it("skips transcript-only OpenClaw assistant entries when reading latest assistant text", async () => {
-    writeTranscriptStore();
-
-    const finalResult = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({ text: "Complete final answer" }),
-    });
-    expect(finalResult.ok).toBe(true);
-    if (!finalResult.ok) {
-      return;
-    }
-
-    await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Earlier retained preview",
-      storePath: fixture.storePath(),
-    });
-    await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
+  it("skips hidden and transcript-only assistant entries when reading latest assistant text", async () => {
+    await writeTranscriptStore();
+    const finalResult = await appendText("Complete final answer");
+    assertOk(finalResult);
+    await appendMirror("Earlier retained preview");
+    await appendExact({
       message: createExactAssistantMessage({
         text: "Injected transcript text",
         provider: "openclaw",
         model: "gateway-injected",
       }),
     });
-
-    const latestAssistantText = await readLatestAssistantTextFromSessionTranscript(
-      finalResult.sessionFile,
-    );
-    expect(latestAssistantText?.id).toBe(finalResult.messageId);
-    expect(latestAssistantText?.text).toBe("Complete final answer");
+    const hiddenAssistant = {
+      ...createExactAssistantMessage({ text: "Hidden internal completion" }),
+      display: false,
+    };
+    await appendExact({ message: hiddenAssistant });
+    const latestAssistantText = await latestText();
+    expect(latestAssistantText).toMatchObject({
+      id: finalResult.messageId,
+      text: "Complete final answer",
+    });
   });
 
   it("does not report transcript-only OpenClaw assistant entries as latest assistant text", async () => {
-    writeTranscriptStore();
-
-    const mirrorResult = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Only delivery mirror",
-      storePath: fixture.storePath(),
-    });
-    expect(mirrorResult.ok).toBe(true);
-    if (!mirrorResult.ok) {
-      return;
-    }
-
-    const latestAssistantText = await readLatestAssistantTextFromSessionTranscript(
-      mirrorResult.sessionFile,
-    );
+    await writeTranscriptStore();
+    const mirrorResult = await appendMirror("Only delivery mirror");
+    assertOk(mirrorResult);
+    const latestAssistantText = await latestText();
     expect(latestAssistantText).toBeUndefined();
   });
 
-  it("keeps transcript-only OpenClaw assistant entries available to the tail reader", async () => {
-    writeTranscriptStore();
-
-    const mirrorResult = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Tail delivery mirror",
-      storePath: fixture.storePath(),
-    });
-    expect(mirrorResult.ok).toBe(true);
-    if (!mirrorResult.ok) {
-      return;
-    }
-
-    const tailAssistantText = await readTailAssistantTextFromSessionTranscript(
-      mirrorResult.sessionFile,
-    );
-    expect(tailAssistantText?.id).toBe(mirrorResult.messageId);
-    expect(tailAssistantText?.text).toBe("Tail delivery mirror");
-  });
-
-  it("scans past trailing non-assistant entries (e.g. openclaw.cache-ttl) to find the latest assistant text", async () => {
-    // Regression for openclaw/openclaw#83427: the cache-ttl custom entry was
-    // emitted after the canonical assistant turn, and the tail reader returned
-    // undefined on the first non-assistant line, so the gap-fill check in
-    // persistTextTurnTranscript wrote a duplicate `api: "cli"` assistant
-    // message — poisoning the model's own context with verbatim duplicates.
-    writeTranscriptStore();
-
-    const assistantResult = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({
-        text: "Canonical answer",
-        provider: "anthropic",
-        model: "claude-haiku-4-5-20251001",
-      }),
-    });
-    expect(assistantResult.ok).toBe(true);
-    if (!assistantResult.ok) {
-      return;
-    }
-
-    const cacheTtlEntry = `${JSON.stringify({
-      type: "custom",
-      customType: "openclaw.cache-ttl",
-      timestamp: new Date().toISOString(),
-      data: {
-        provider: "anthropic",
-        modelId: "claude-haiku-4-5-20251001",
-      },
-    })}\n`;
-    fs.appendFileSync(assistantResult.sessionFile, cacheTtlEntry, "utf-8");
-
-    const tailAssistantText = await readTailAssistantTextFromSessionTranscript(
-      assistantResult.sessionFile,
-    );
-    expect(tailAssistantText?.id).toBe(assistantResult.messageId);
-    expect(tailAssistantText?.text).toBe("Canonical answer");
-  });
-
-  it("does not reuse an older matching assistant message across turns", async () => {
-    writeTranscriptStore();
-
-    const olderResult = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({ text: "Repeated answer" }),
-    });
-
-    const latestResult = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({ text: "Different latest answer" }),
-    });
-
-    const mirrorResult = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Repeated answer",
-      storePath: fixture.storePath(),
-    });
-
-    expect(olderResult.ok).toBe(true);
-    expect(latestResult.ok).toBe(true);
-    expect(mirrorResult.ok).toBe(true);
-    if (olderResult.ok && latestResult.ok && mirrorResult.ok) {
-      expect(mirrorResult.messageId).not.toBe(olderResult.messageId);
-      expect(mirrorResult.messageId).not.toBe(latestResult.messageId);
-
-      const lines = fs.readFileSync(mirrorResult.sessionFile, "utf-8").trim().split("\n");
-      expect(lines.length).toBe(4);
-
-      const messageLine = JSON.parse(lines[3]);
-      expect(messageLine.message.api).toBe(OPENCLAW_TRANSCRIPT_ARTIFACT_API);
-      expect(messageLine.message.provider).toBe("openclaw");
-      expect(messageLine.message.model).toBe("delivery-mirror");
-      expect(messageLine.message.content[0].text).toBe("Repeated answer");
-    }
-  });
-
-  it("keeps delivery mirrors in transcripts while repair preserves real tool results", async () => {
-    writeTranscriptStore();
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    const toolCallId = "call_maniple_list";
-
-    const toolCallResult = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
+  it("scans past trailing assistant entries without visible text", async () => {
+    await writeTranscriptStore();
+    const assistantResult = await appendText("Visible answer before tool call");
+    assertOk(assistantResult);
+    const toolOnlyResult = await appendExact({
       message: {
-        role: "assistant",
-        content: [
-          {
-            type: "toolCall",
-            id: toolCallId,
-            name: "maniple__list_workers",
-            arguments: {},
-          },
-        ],
+        ...createExactAssistantMessage({
+          content: [
+            {
+              type: "toolCall",
+              id: "call_latest_no_visible_text",
+              name: "maniple__list_workers",
+              arguments: {},
+            },
+          ],
+        }),
         stopReason: "toolUse",
       },
     });
-
-    const mirrorResult = await appendAssistantMessageToSessionTranscript({
+    assertOk(toolOnlyResult);
+    const latestAssistantText = readLatestTranscriptAssistantText({
+      sessionId,
       sessionKey,
-      text: "Maniple List Workers",
       storePath: fixture.storePath(),
     });
-
-    expect(mirrorResult.ok).toBe(true);
-    if (!mirrorResult.ok) {
-      return;
-    }
-    expect(mirrorResult.messageId).not.toBe(toolCallResult.messageId);
-    const linesAfterMirror = fs.readFileSync(sessionFile, "utf-8").trim().split("\n");
-    expect(linesAfterMirror).toHaveLength(3);
-    const mirrorLine = JSON.parse(linesAfterMirror[2]);
-    expect(mirrorLine.message.api).toBe(OPENCLAW_TRANSCRIPT_ARTIFACT_API);
-    expect(mirrorLine.message.model).toBe("delivery-mirror");
-
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        role: "toolResult",
-        toolCallId,
-        toolName: "maniple__list_workers",
-        content: [{ type: "text", text: "workers listed" }],
-        isError: false,
-      },
+    expect(latestAssistantText).toMatchObject({
+      id: assistantResult.messageId,
+      text: "Visible answer before tool call",
     });
+  });
 
-    const messages = fs
-      .readFileSync(sessionFile, "utf-8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { message?: TranscriptRepairMessage })
-      .flatMap((entry) => (entry.message ? [entry.message] : []));
+  it("does not reuse an older matching assistant message across turns", async () => {
+    await writeTranscriptStore();
+
+    const olderResult = await appendText("Repeated answer");
+    const latestResult = await appendText("Different latest answer");
+    const mirrorResult = await appendMirror("Repeated answer");
+
+    assertOk(olderResult);
+    assertOk(latestResult);
+    assertOk(mirrorResult);
+    expect(mirrorResult.messageId).not.toBe(olderResult.messageId);
+    expect(mirrorResult.messageId).not.toBe(latestResult.messageId);
+
+    const messages = (await loadFixtureMessages()).flatMap((entry) =>
+      entry.message ? [entry.message] : [],
+    ) as Array<{
+      api?: string;
+      provider?: string;
+      model?: string;
+      content?: Array<{ text?: string }>;
+    }>;
+    expect(messages).toHaveLength(3);
+    expect(messages[2]?.api).toBe(OPENCLAW_TRANSCRIPT_ARTIFACT_API);
+    expect(messages[2]?.provider).toBe("openclaw");
+    expect(messages[2]?.model).toBe("delivery-mirror");
+    expect(messages[2]?.content?.[0]?.text).toBe("Repeated answer");
+  });
+
+  it("keeps delivery mirrors in transcripts while repair preserves real tool results", async () => {
+    await writeTranscriptStore();
+    const toolCallId = "call_maniple_list";
+    const toolCallTurn = await persistMessages([
+      {
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: toolCallId,
+              name: "maniple__list_workers",
+              arguments: {},
+            },
+          ],
+          stopReason: "toolUse",
+        },
+      },
+    ]);
+    const toolCallResult = toolCallTurn.messages[0];
+    expect(toolCallResult?.messageId).toBeTypeOf("string");
+    const mirrorResult = await appendMirror("Maniple List Workers");
+    assertOk(mirrorResult);
+    expect(mirrorResult.messageId).not.toBe(toolCallResult?.messageId);
+    const messagesAfterMirror = (await storedMessages()) as Array<{ api?: string; model?: string }>;
+    expect(messagesAfterMirror).toHaveLength(2);
+    expect(messagesAfterMirror[1]).toMatchObject({
+      api: OPENCLAW_TRANSCRIPT_ARTIFACT_API,
+      model: "delivery-mirror",
+    });
+    await persistMessages([
+      {
+        message: {
+          role: "toolResult",
+          toolCallId,
+          toolName: "maniple__list_workers",
+          content: [{ type: "text", text: "workers listed" }],
+          isError: false,
+        },
+      },
+    ]);
+    const messages = (await storedMessages()) as TranscriptRepairMessage[];
     expect(messages.map((message) => message.role)).toEqual([
       "assistant",
       "assistant",
@@ -1143,7 +765,6 @@ describe("appendAssistantMessageToSessionTranscript", () => {
     const repair = repairToolUseResultPairing(messages, {
       missingToolResultText: "aborted",
     });
-
     expect(repair.added).toHaveLength(0);
     expect(repair.messages.map((message) => message.role)).toEqual([
       "assistant",
@@ -1153,360 +774,205 @@ describe("appendAssistantMessageToSessionTranscript", () => {
     expect((repair.messages[2] as { model?: string }).model).toBe("delivery-mirror");
   });
 
-  it("finds session entry using normalized (lowercased) key", async () => {
-    const storeKey = "agent:main:imessage:direct:+15551234567";
-    const store = {
-      [storeKey]: {
-        sessionId: "test-session-normalized",
-        chatType: "direct",
-        channel: "imessage",
-      },
-    };
-    fs.writeFileSync(fixture.storePath(), JSON.stringify(store), "utf-8");
-
-    const result = await appendAssistantMessageToSessionTranscript({
-      sessionKey: "agent:main:iMessage:direct:+15551234567",
-      text: "Hello normalized!",
-      storePath: fixture.storePath(),
-    });
-
-    expect(result.ok).toBe(true);
+  it.each([true, false])("dedupes hook-rewritten replies (keyed=%s)", async (keyed) => {
+    await writeTranscriptStore();
+    const beforeMessageWrite = vi.fn(({ message }: BeforeMessageWriteParams) => ({
+      ...message,
+      content: [{ type: "text" as const, text: "[redacted by hook]" }],
+    }));
+    const idempotencyKey = "cli-assistant:redacted";
+    const append = () =>
+      keyed
+        ? appendText("secret output", { idempotencyKey, beforeMessageWrite })
+        : appendMirror("secret output", { beforeMessageWrite });
+    assertOk(await append());
+    assertOk(await append());
+    expect(beforeMessageWrite).toHaveBeenCalledTimes(keyed ? 1 : 2);
+    const messages = await storedMessages();
+    expect(messages).toEqual([
+      expect.objectContaining({
+        role: "assistant",
+        content: [{ type: "text", text: "[redacted by hook]" }],
+        ...(keyed ? { idempotencyKey } : {}),
+      }),
+    ]);
   });
 
-  it("finds Slack session entry using normalized (lowercased) key", async () => {
-    const storeKey = "agent:main:slack:direct:u12345abc";
-    const store = {
-      [storeKey]: {
-        sessionId: "test-slack-session",
-        chatType: "direct",
-        channel: "slack",
-      },
-    };
-    fs.writeFileSync(fixture.storePath(), JSON.stringify(store), "utf-8");
-
-    const result = await appendAssistantMessageToSessionTranscript({
-      sessionKey: "agent:main:slack:direct:U12345ABC",
-      text: "Hello Slack user!",
-      storePath: fixture.storePath(),
-    });
-
-    expect(result.ok).toBe(true);
-  });
-
-  it("ignores malformed transcript lines when checking mirror idempotency", async () => {
-    writeTranscriptStore();
-
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    fs.writeFileSync(
-      sessionFile,
-      [
-        JSON.stringify({
-          type: "session",
-          version: 1,
-          id: sessionId,
-          timestamp: new Date().toISOString(),
-          cwd: process.cwd(),
-        }),
-        "{not-json",
-        JSON.stringify({
-          type: "message",
-          message: {
-            role: "assistant",
-            idempotencyKey: "mirror:test-source-message",
-            content: [{ type: "text", text: "Hello from delivery mirror!" }],
-          },
-        }),
-      ].join("\n") + "\n",
-      "utf-8",
+  it("dedupes a delivery mirror without parsing historical message bodies", async () => {
+    await writeTranscriptStore();
+    const scope = transcriptScope();
+    const history = Array.from({ length: 500 }, (_, index) =>
+      messageEvent(`history-${index}`, index === 0 ? null : `history-${index - 1}`, {
+        role: "user",
+        content: `archived-mirror-body-${index} ${"x".repeat(2_000)}`,
+      }),
     );
-
-    const result = await appendAssistantMessageToSessionTranscript({
-      sessionKey,
-      text: "Hello from delivery mirror!",
-      idempotencyKey: "mirror:test-source-message",
-      storePath: fixture.storePath(),
-    });
-
-    expect(result.ok).toBe(true);
-    const lines = fs.readFileSync(sessionFile, "utf-8").trim().split("\n");
-    expect(lines.length).toBe(3);
-  });
-
-  it("appends exact assistant transcript messages without rewriting phased content", async () => {
-    writeTranscriptStore();
-
-    const result = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({
-        content: [
-          {
-            type: "text",
-            text: "internal reasoning",
-            textSignature: JSON.stringify({ v: 1, id: "item_commentary", phase: "commentary" }),
-          },
-          {
-            type: "text",
-            text: "Done.",
-            textSignature: JSON.stringify({ v: 1, id: "item_final", phase: "final_answer" }),
-          },
-        ],
-        provider: "openclaw",
-        model: "delivery-mirror",
-      }),
-    });
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      const lines = fs.readFileSync(result.sessionFile, "utf-8").trim().split("\n");
-      const messageLine = JSON.parse(lines[1]);
-      expect(messageLine.message.content).toEqual([
-        {
-          type: "text",
-          text: "internal reasoning",
-          textSignature: JSON.stringify({ v: 1, id: "item_commentary", phase: "commentary" }),
-        },
-        {
-          type: "text",
-          text: "Done.",
-          textSignature: JSON.stringify({ v: 1, id: "item_final", phase: "final_answer" }),
-        },
-      ]);
-    }
-  });
-
-  it("applies before_message_write after idempotency checks and preserves the key", async () => {
-    writeTranscriptStore();
-    const beforeMessageWrite = vi.fn(({ message }: BeforeMessageWriteParams) => ({
-      ...message,
-      content: [{ type: "text" as const, text: "[redacted by hook]" }],
-    }));
-    const append = () =>
-      appendExactAssistantMessageToSessionTranscript({
-        sessionKey,
-        storePath: fixture.storePath(),
-        idempotencyKey: "cli-assistant:redacted",
-        beforeMessageWrite,
-        message: createExactAssistantMessage({ text: "secret output" }),
-      });
-
-    const first = await append();
-    const replay = await append();
-
-    expect(first.ok).toBe(true);
-    expect(replay.ok).toBe(true);
-    expect(beforeMessageWrite).toHaveBeenCalledOnce();
-    if (!first.ok) {
-      throw new Error("expected assistant append to succeed");
-    }
-    const messages = fs
-      .readFileSync(first.sessionFile, "utf-8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { message?: ExactAssistantMessage })
-      .flatMap((entry) => (entry.message ? [entry.message] : []));
-    expect(messages).toEqual([
-      expect.objectContaining({
-        role: "assistant",
-        content: [{ type: "text", text: "[redacted by hook]" }],
-        idempotencyKey: "cli-assistant:redacted",
-      }),
+    await replaceTranscriptEvents(scope, [
+      ...history,
+      messageEvent(
+        "latest-reply",
+        "history-499",
+        createExactAssistantMessage({ text: "The current reply" }),
+      ),
     ]);
-  });
-
-  it("dedupes unkeyed delivery mirrors after before_message_write rewrites", async () => {
-    writeTranscriptStore();
-    const beforeMessageWrite = vi.fn(({ message }: BeforeMessageWriteParams) => ({
-      ...message,
-      content: [{ type: "text" as const, text: "[redacted by hook]" }],
-    }));
-    const append = () =>
-      appendAssistantMessageToSessionTranscript({
-        sessionKey,
-        storePath: fixture.storePath(),
-        text: "secret output",
-        beforeMessageWrite,
-      });
-
-    const first = await append();
-    const replay = await append();
-
-    expect(first.ok).toBe(true);
-    expect(replay.ok).toBe(true);
-    expect(beforeMessageWrite).toHaveBeenCalledTimes(2);
-    if (!first.ok) {
-      throw new Error("expected delivery mirror append to succeed");
+    await waitForSessionTranscriptIndexReconcile({
+      agentId: "main",
+      path: resolveSqliteTargetFromSessionStorePath(fixture.storePath(), { agentId: "main" }).path,
+    });
+    const parse = JSON.parse;
+    let parsedHistoricalBodies = 0;
+    const parseSpy = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+      if (typeof text === "string" && text.includes("archived-mirror-body-")) {
+        parsedHistoricalBodies += 1;
+      }
+      return parse(text, reviver);
+    });
+    try {
+      const result = await appendMirror("The current reply");
+      expect(result).toMatchObject({ ok: true, messageId: "latest-reply" });
+      expect(parsedHistoricalBodies).toBe(0);
+    } finally {
+      parseSpy.mockRestore();
     }
-    const messages = fs
-      .readFileSync(first.sessionFile, "utf-8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { message?: ExactAssistantMessage })
-      .flatMap((entry) => (entry.message ? [entry.message] : []));
-    expect(messages).toEqual([
-      expect.objectContaining({
-        role: "assistant",
-        content: [{ type: "text", text: "[redacted by hook]" }],
-      }),
-    ]);
+    expect(await loadFixtureMessages()).toHaveLength(history.length + 1);
   });
 
   it("reports assistant messages blocked by before_message_write", async () => {
-    writeTranscriptStore();
-
-    const result = await appendExactAssistantMessageToSessionTranscript({
+    await writeTranscriptStore();
+    const result = await appendText("secret output", {
       agentId: "main",
-      sessionKey,
-      storePath: fixture.storePath(),
       idempotencyKey: "cli-assistant:blocked",
       beforeMessageWrite: vi.fn(() => null),
-      message: createExactAssistantMessage({ text: "secret output" }),
     });
-
-    expect(result).toMatchObject({
-      ok: false,
-      code: "blocked",
-    });
+    expect(result).toMatchObject({ ok: false, code: "blocked" });
   });
 
-  it("rejects assistant output after the session key is rebound", async () => {
-    fs.writeFileSync(
-      fixture.storePath(),
-      JSON.stringify({
-        [sessionKey]: {
-          sessionId: "replacement-session",
-          chatType: "direct",
-        },
-      }),
-      "utf-8",
-    );
-
-    const result = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      expectedSessionId: sessionId,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({ text: "late output" }),
+  describe("entry-change lifecycle", () => {
+    let retire: (() => Promise<void>) | undefined;
+    afterEach(async () => {
+      const finish = retire;
+      retire = undefined;
+      await finish?.();
     });
-
-    expect(result).toMatchObject({
-      ok: false,
-      code: "session-rebound",
-    });
-    expect(
-      fs.existsSync(
-        resolveSessionTranscriptPathInDir("replacement-session", fixture.sessionsDir()),
-      ),
-    ).toBe(false);
-  });
-
-  it("rejects a concurrent session rebind before the assistant append", async () => {
-    writeTranscriptStore();
-    let releaseReset = () => {};
-    const resetGate = new Promise<void>((resolve) => {
-      releaseReset = resolve;
-    });
-    let markResetStarted = () => {};
-    const resetStarted = new Promise<void>((resolve) => {
-      markResetStarted = resolve;
-    });
-    const replacementSessionFile = resolveSessionTranscriptPathInDir(
-      "replacement-session",
-      fixture.sessionsDir(),
-    );
-    const reset = updateSessionStoreEntry({
-      storePath: fixture.storePath(),
-      sessionKey,
-      update: async () => {
-        markResetStarted();
-        await resetGate;
-        return {
-          sessionId: "replacement-session",
-          sessionFile: replacementSessionFile,
+    it.for(["session", "lifecycle", "writer"] as const)(
+      "rejects concurrent %s replacement",
+      (kind, { signal }) => {
+        let change: ReturnType<typeof startEntryChange> | undefined;
+        let retirement: Promise<void> | undefined;
+        const appends: Promise<PromiseSettledResult<unknown>[]>[] = [];
+        retire = () => {
+          retirement ??= (async () => {
+            void change?.finish();
+            const [primary] = await Promise.allSettled([scenario]);
+            const outcomes = [
+              ...(await Promise.allSettled([change?.finish()])),
+              ...(await Promise.all(appends)).flat(),
+            ];
+            const failures = outcomes.flatMap((outcome) =>
+              outcome.status === "rejected" &&
+              !(primary?.status === "rejected" && outcome.reason === primary.reason)
+                ? [outcome.reason]
+                : [],
+            );
+            if (failures.length) {
+              throw new AggregateError(
+                [
+                  ...new Set([
+                    ...(primary?.status === "rejected" ? [primary.reason] : []),
+                    ...failures,
+                  ]),
+                ],
+                "transcript entry-change cleanup failed",
+              );
+            }
+          })();
+          return retirement;
         };
+        const scenario = (async () => {
+          try {
+            const replacementSessionFile = transcriptFile("replacement-session");
+            const lifecycleRevision = kind === "writer" ? "owned-revision" : "original-revision";
+            await writeTranscriptStore(
+              kind === "session"
+                ? {}
+                : {
+                    lifecycleRevision,
+                    ...(kind === "writer" ? { activeWriterRunId: "run-a" } : {}),
+                  },
+            );
+            const patch =
+              kind === "session"
+                ? { sessionId: "replacement-session", sessionFile: replacementSessionFile }
+                : kind === "lifecycle"
+                  ? { lifecycleRevision: "replacement-revision" }
+                  : { activeWriterRunId: "run-b" };
+            change = startEntryChange(patch);
+            await withinTest(change.started, signal);
+            const admission = {
+              expectedSessionId: sessionId,
+              ...(kind !== "session" ? { expectedLifecycleRevision: lifecycleRevision } : {}),
+              ...(kind === "writer" ? { expectedWriterRunId: "run-a" } : {}),
+            };
+            const append = appendText("late output", admission);
+            appends.push(Promise.allSettled([append]));
+            await withinTest(nextEventLoopTurn(), signal);
+            await withinTest(change.finish(), signal);
+            expect(await withinTest(append, signal)).toMatchObject({
+              ok: false,
+              code: "session-rebound",
+            });
+            if (kind === "session") {
+              expect(fs.existsSync(replacementSessionFile)).toBe(false);
+            }
+            if (kind === "writer") {
+              const currentAppend = appendText("current output", {
+                ...admission,
+                expectedWriterRunId: "run-b",
+              });
+              appends.push(Promise.allSettled([currentAppend]));
+              expect(await withinTest(currentAppend, signal)).toMatchObject({ ok: true });
+            }
+          } finally {
+            void change?.finish();
+          }
+        })();
+        return scenario;
       },
-    });
-    await resetStarted;
-
-    const append = appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      expectedSessionId: sessionId,
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({ text: "late output" }),
-    });
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    releaseReset();
-
-    await reset;
-    const result = await append;
-    expect(result).toMatchObject({
-      ok: false,
-      code: "session-rebound",
-    });
-    expect(fs.existsSync(replacementSessionFile)).toBe(false);
+    );
   });
 
-  it("rejects a concurrent lifecycle owner change without a session id rotation", async () => {
-    fs.writeFileSync(
-      fixture.storePath(),
-      JSON.stringify({
-        [sessionKey]: {
-          sessionId,
-          lifecycleRevision: "original-revision",
-          chatType: "direct",
-          channel: "discord",
-        },
-      }),
-      "utf-8",
-    );
-    let releaseOwnerChange = () => {};
-    const ownerChangeGate = new Promise<void>((resolve) => {
-      releaseOwnerChange = resolve;
-    });
-    let markOwnerChangeStarted = () => {};
-    const ownerChangeStarted = new Promise<void>((resolve) => {
-      markOwnerChangeStarted = resolve;
-    });
-    const ownerChange = updateSessionStoreEntry({
-      storePath: fixture.storePath(),
-      sessionKey,
-      update: async () => {
-        markOwnerChangeStarted();
-        await ownerChangeGate;
-        return { lifecycleRevision: "replacement-revision" };
+  it("rejects revision materialization between the initial check and SQLite append", async () => {
+    await writeTranscriptStore({ lifecycleRevision: undefined });
+    const scope = transcriptScope();
+    const entry = loadSessionEntry(scope);
+    if (!entry) {
+      throw new Error("expected session entry");
+    }
+    let revisionMaterialized = false;
+    const result = await appendText("late output", {
+      expectedLifecycleRevision: null,
+      expectedSessionId: sessionId,
+      beforeMessageWrite: ({ message }) => {
+        replaceSessionEntrySync(scope, {
+          ...entry,
+          lifecycleRevision: "replacement-revision",
+          updatedAt: 2,
+        });
+        revisionMaterialized = true;
+        return message;
       },
     });
-    await ownerChangeStarted;
-
-    const append = appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      expectedSessionId: sessionId,
-      expectedLifecycleRevision: "original-revision",
-      storePath: fixture.storePath(),
-      message: createExactAssistantMessage({ text: "late output" }),
-    });
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    releaseOwnerChange();
-
-    await ownerChange;
-    await expect(append).resolves.toMatchObject({
-      ok: false,
-      code: "session-rebound",
-    });
+    expect(revisionMaterialized).toBe(true);
+    expect(result).toMatchObject({ ok: false, code: "session-rebound" });
+    expect(await loadFixtureMessages()).toEqual([]);
   });
 
   it("dedupes concurrent exact assistant appends by idempotency key", async () => {
-    writeTranscriptStore();
+    await writeTranscriptStore();
     const idempotencyKey = "mirror:concurrent-assistant";
-
     const results = await Promise.all(
       Array.from({ length: 8 }, () =>
-        appendExactAssistantMessageToSessionTranscript({
-          sessionKey,
-          storePath: fixture.storePath(),
+        appendExact({
           idempotencyKey,
           updateMode: "none",
           message: createExactAssistantMessage({
@@ -1517,34 +983,24 @@ describe("appendAssistantMessageToSessionTranscript", () => {
         }),
       ),
     );
-
     expect(results.every((result) => result.ok)).toBe(true);
     const messageIds = results.map((result) => (result.ok ? result.messageId : ""));
     expect(new Set(messageIds).size).toBe(1);
-
     const firstOk = results.find((result) => result.ok);
     if (!firstOk?.ok) {
       throw new Error("expected exact assistant append to succeed");
     }
-    const records = fs
-      .readFileSync(firstOk.sessionFile, "utf-8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { message?: { role?: string; idempotencyKey?: string } })
-      .filter(
-        (record) =>
-          record.message?.role === "assistant" && record.message.idempotencyKey === idempotencyKey,
-      );
+    const records = (await loadFixtureMessages()).filter((record) => {
+      const message = record.message as { role?: string; idempotencyKey?: string } | undefined;
+      return message?.role === "assistant" && message.idempotencyKey === idempotencyKey;
+    });
     expect(records).toHaveLength(1);
   });
 
   it("can emit file-only transcript refresh events for exact assistant appends", async () => {
-    writeTranscriptStore();
+    await writeTranscriptStore();
     const emitSpy = vi.spyOn(transcriptEvents, "emitSessionTranscriptUpdate");
-
-    const result = await appendExactAssistantMessageToSessionTranscript({
-      sessionKey,
-      storePath: fixture.storePath(),
+    const result = await appendExact({
       updateMode: "file-only",
       message: createExactAssistantMessage({
         text: "Done.",
@@ -1552,812 +1008,17 @@ describe("appendAssistantMessageToSessionTranscript", () => {
         model: "delivery-mirror",
       }),
     });
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(emitSpy).toHaveBeenCalledWith({
-        sessionFile: result.sessionFile,
+    assertOk(result);
+    expect(emitSpy).toHaveBeenCalledWith({
+      agentId: "main",
+      sessionKey,
+      target: {
+        agentId: "main",
+        sessionId,
         sessionKey,
-      });
-    }
+        storePath: fixture.storePath(),
+      },
+    });
     emitSpy.mockRestore();
-  });
-
-  it("serializes concurrent parent-linked transcript appends", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "concurrent-tree-session",
-      fixture.sessionsDir(),
-    );
-    fs.writeFileSync(
-      sessionFile,
-      [
-        JSON.stringify({
-          type: "session",
-          version: 1,
-          id: "concurrent-tree-session",
-          timestamp: new Date().toISOString(),
-          cwd: process.cwd(),
-        }),
-        JSON.stringify({
-          type: "message",
-          id: "root-message",
-          parentId: null,
-          timestamp: new Date().toISOString(),
-          message: { role: "user", content: "root" },
-        }),
-      ].join("\n") + "\n",
-      "utf-8",
-    );
-
-    await Promise.all(
-      Array.from({ length: 8 }, (_, index) =>
-        appendSessionTranscriptMessage({
-          transcriptPath: sessionFile,
-          message: { role: "assistant", content: `reply ${index}` },
-        }),
-      ),
-    );
-
-    const records = fs
-      .readFileSync(sessionFile, "utf-8")
-      .trim()
-      .split("\n")
-      .map(
-        (line) =>
-          JSON.parse(line) as {
-            type?: string;
-            id?: string;
-            parentId?: string | null;
-            message?: { content?: string };
-          },
-      )
-      .filter((record) => record.type === "message");
-
-    expect(records).toHaveLength(9);
-    for (let index = 1; index < records.length; index += 1) {
-      expect(records[index]?.parentId).toBe(records[index - 1]?.id);
-    }
-  });
-
-  it("uses a reverse tail scan for modern parent-linked appends", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "tail-scan-session",
-      fixture.sessionsDir(),
-    );
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "user", content: "root" },
-    });
-
-    const createReadStreamSpy = vi.spyOn(fs, "createReadStream");
-    try {
-      await appendSessionTranscriptMessage({
-        transcriptPath: sessionFile,
-        message: { role: "assistant", content: "reply" },
-      });
-      expect(createReadStreamSpy).not.toHaveBeenCalled();
-    } finally {
-      createReadStreamSpy.mockRestore();
-    }
-  });
-
-  it("separates message and event appends from an unterminated transcript entry", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
-    fs.writeFileSync(
-      sessionFile,
-      [
-        JSON.stringify({
-          type: "session",
-          version: 3,
-          id: sessionId,
-          timestamp: "2026-06-15T00:00:00.000Z",
-          cwd: fixture.sessionsDir(),
-        }),
-        JSON.stringify({
-          type: "message",
-          id: "existing",
-          parentId: null,
-          timestamp: "2026-06-15T00:00:01.000Z",
-          message: { role: "user", content: "existing" },
-        }),
-      ].join("\n"),
-      "utf8",
-    );
-
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "assistant", content: "appended message" },
-    });
-    fs.writeFileSync(sessionFile, fs.readFileSync(sessionFile, "utf8").trimEnd(), "utf8");
-    await appendSessionTranscriptEvent({
-      transcriptPath: sessionFile,
-      event: { type: "custom", id: "event", parentId: null },
-    });
-
-    const entries = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string });
-    expect(entries.map((entry) => entry.type)).toEqual(["session", "message", "message", "custom"]);
-  });
-
-  it("serializes transcript events before inspecting the append separator", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(sessionId, fixture.sessionsDir());
-    fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
-    const replacementHeader = JSON.stringify({
-      type: "session",
-      version: 3,
-      id: sessionId,
-      timestamp: "2026-06-15T00:00:00.000Z",
-      cwd: fixture.sessionsDir(),
-    });
-    fs.writeFileSync(sessionFile, `${replacementHeader}\n`, "utf8");
-
-    await appendSessionTranscriptEvent({
-      transcriptPath: sessionFile,
-      event: {
-        type: "custom",
-        toJSON() {
-          fs.writeFileSync(sessionFile, replacementHeader, "utf8");
-          return { type: "custom", id: "serialized-first", parentId: null };
-        },
-      },
-    });
-
-    const entries = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string; id?: string });
-    expect(entries).toEqual([
-      expect.objectContaining({ type: "session", id: sessionId }),
-      { type: "custom", id: "serialized-first", parentId: null },
-    ]);
-  });
-
-  it("requires explicit idempotency scanning for direct transcript appends", async () => {
-    const uncheckedSessionFile = resolveSessionTranscriptPathInDir(
-      "unchecked-idempotency-session",
-      fixture.sessionsDir(),
-    );
-    const checkedSessionFile = resolveSessionTranscriptPathInDir(
-      "checked-idempotency-session",
-      fixture.sessionsDir(),
-    );
-    const message = {
-      role: "assistant",
-      content: "fresh keyed append",
-      idempotencyKey: "fresh-key",
-    };
-
-    await appendSessionTranscriptMessage({
-      transcriptPath: uncheckedSessionFile,
-      message,
-    });
-    const uncheckedSecondAppend = await appendSessionTranscriptMessage({
-      transcriptPath: uncheckedSessionFile,
-      message,
-    });
-
-    const checkedFirstAppend = await appendSessionTranscriptMessage({
-      transcriptPath: checkedSessionFile,
-      message,
-      idempotencyLookup: "scan",
-    });
-    const checkedSecondAppend = await appendSessionTranscriptMessage({
-      transcriptPath: checkedSessionFile,
-      message,
-      idempotencyLookup: "scan",
-    });
-
-    const countMessages = (sessionFile: string) =>
-      fs
-        .readFileSync(sessionFile, "utf-8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type?: string })
-        .filter((record) => record.type === "message").length;
-
-    expect(uncheckedSecondAppend.appended).toBe(true);
-    expect(countMessages(uncheckedSessionFile)).toBe(2);
-    expect(checkedSecondAppend.appended).toBe(false);
-    expect(checkedSecondAppend.messageId).toBe(checkedFirstAppend.messageId);
-    expect(countMessages(checkedSessionFile)).toBe(1);
-  });
-
-  it("falls back instead of throwing for out-of-range append timestamps", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "invalid-now-transcript-session",
-      fixture.sessionsDir(),
-    );
-    const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-05-30T12:00:00Z"));
-
-    try {
-      await appendSessionTranscriptMessage({
-        transcriptPath: sessionFile,
-        message: { role: "user", content: "bad clock append" },
-        now: 8_640_000_000_000_001,
-      });
-    } finally {
-      dateNowSpy.mockRestore();
-    }
-
-    const message = fs
-      .readFileSync(sessionFile, "utf-8")
-      .trim()
-      .split("\n")
-      .map(
-        (line) =>
-          JSON.parse(line) as {
-            type?: string;
-            timestamp?: string;
-          },
-      )
-      .find((record) => record.type === "message");
-
-    expect(message?.timestamp).toBe("2026-05-30T12:00:00.000Z");
-  });
-
-  it("appends after the target selected by a leaf control record", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "leaf-target-transcript-session",
-      fixture.sessionsDir(),
-    );
-    const rootEntry = {
-      type: "message",
-      id: "root-user",
-      parentId: null,
-      timestamp: "2026-05-30T12:00:00.000Z",
-      message: { role: "user", content: "root question" },
-    };
-    const abandonedEntry = {
-      type: "message",
-      id: "abandoned-assistant",
-      parentId: rootEntry.id,
-      timestamp: "2026-05-30T12:00:01.000Z",
-      message: { role: "assistant", content: "abandoned answer" },
-    };
-    const leafEntry = {
-      type: "leaf",
-      id: "leaf-1",
-      parentId: abandonedEntry.id,
-      timestamp: "2026-05-30T12:00:02.000Z",
-      targetId: rootEntry.id,
-    };
-    fs.writeFileSync(
-      sessionFile,
-      [
-        {
-          type: "session",
-          version: 3,
-          id: "leaf-target-transcript-session",
-          timestamp: "2026-05-30T12:00:00.000Z",
-          cwd: fixture.sessionsDir(),
-        },
-        rootEntry,
-        abandonedEntry,
-        leafEntry,
-      ]
-        .map((entry) => JSON.stringify(entry))
-        .join("\n") + "\n",
-    );
-
-    const appended = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "assistant", content: "replacement answer" },
-    });
-
-    const appendedEntry = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { id?: string; parentId?: string | null })
-      .find((entry) => entry.id === appended.messageId);
-    expect(appendedEntry?.parentId).toBe(rootEntry.id);
-  });
-
-  it("appends after an explicit opaque append parent on a leaf control", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "leaf-append-parent-transcript-session",
-      fixture.sessionsDir(),
-    );
-    const rootEntry = {
-      type: "message",
-      id: "root-user",
-      parentId: null,
-      timestamp: "2026-05-30T12:00:00.000Z",
-      message: { role: "user", content: "root question" },
-    };
-    const metadata = {
-      type: "metadata",
-      id: "plugin-metadata",
-      parentId: rootEntry.id,
-    };
-    fs.writeFileSync(
-      sessionFile,
-      [
-        {
-          type: "session",
-          version: 3,
-          id: "leaf-append-parent-transcript-session",
-          timestamp: "2026-05-30T12:00:00.000Z",
-          cwd: fixture.sessionsDir(),
-        },
-        rootEntry,
-        metadata,
-        {
-          type: "leaf",
-          id: "leaf-1",
-          parentId: metadata.id,
-          timestamp: "2026-05-30T12:00:02.000Z",
-          targetId: rootEntry.id,
-          appendParentId: metadata.id,
-        },
-      ]
-        .map((entry) => JSON.stringify(entry))
-        .join("\n") + "\n",
-    );
-
-    const appended = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "assistant", content: "replacement answer" },
-    });
-
-    const appendedEntry = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { id?: string; parentId?: string | null })
-      .find((entry) => entry.id === appended.messageId);
-    expect(appendedEntry?.parentId).toBe(metadata.id);
-  });
-
-  it("marks transcript-only messages that consume a side append cursor", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "side-append-mode-transcript-session",
-      fixture.sessionsDir(),
-    );
-    const activeEntry = {
-      type: "message",
-      id: "active-entry",
-      parentId: null,
-      timestamp: "2026-05-30T12:00:00.000Z",
-      message: { role: "user", content: "active question" },
-    };
-    const sideEntry = {
-      type: "message",
-      id: "side-entry",
-      parentId: activeEntry.id,
-      timestamp: "2026-05-30T12:00:01.000Z",
-      message: { role: "assistant", content: "first side delivery" },
-    };
-    fs.writeFileSync(
-      sessionFile,
-      [
-        {
-          type: "session",
-          version: 3,
-          id: "side-append-mode-transcript-session",
-          timestamp: "2026-05-30T12:00:00.000Z",
-          cwd: fixture.sessionsDir(),
-        },
-        activeEntry,
-        sideEntry,
-        {
-          type: "leaf",
-          id: "side-leaf",
-          parentId: sideEntry.id,
-          timestamp: "2026-05-30T12:00:02.000Z",
-          targetId: activeEntry.id,
-          appendParentId: sideEntry.id,
-          appendMode: "side",
-        },
-      ]
-        .map((entry) => JSON.stringify(entry))
-        .join("\n") + "\n",
-    );
-
-    const appended = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        role: "assistant",
-        provider: "openclaw",
-        model: "delivery-mirror",
-        content: "second side delivery",
-      },
-    });
-
-    const appendedEntry = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map(
-        (line) =>
-          JSON.parse(line) as {
-            id?: string;
-            parentId?: string | null;
-            appendMode?: string;
-          },
-      )
-      .find((entry) => entry.id === appended.messageId);
-    expect(appendedEntry).toMatchObject({
-      parentId: sideEntry.id,
-      appendMode: "side",
-    });
-
-    const nextUser = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "user", content: "next question" },
-    });
-    const finalRecords = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    expect(finalRecords.find((entry) => entry.id === nextUser.messageId)).toMatchObject({
-      parentId: appended.messageId,
-    });
-    expect(finalRecords.find((entry) => entry.id === nextUser.messageId)).not.toHaveProperty(
-      "appendMode",
-    );
-    expect(
-      selectSessionTranscriptLeafControlledPath(finalRecords)?.map((entry) => entry.id),
-    ).toEqual([activeEntry.id, nextUser.messageId]);
-  });
-
-  it("preserves a side append cursor when metadata follows its leaf control", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "side-append-mode-with-trailing-metadata-transcript-session",
-      fixture.sessionsDir(),
-    );
-    const activeEntry = {
-      type: "message",
-      id: "active-entry",
-      parentId: null,
-      timestamp: "2026-05-30T12:00:00.000Z",
-      message: { role: "user", content: "active question" },
-    };
-    const sideEntry = {
-      type: "message",
-      id: "side-entry",
-      parentId: activeEntry.id,
-      timestamp: "2026-05-30T12:00:01.000Z",
-      message: { role: "assistant", content: "first side delivery" },
-    };
-    const sideLeaf = {
-      type: "leaf",
-      id: "side-leaf",
-      parentId: sideEntry.id,
-      timestamp: "2026-05-30T12:00:02.000Z",
-      targetId: activeEntry.id,
-      appendParentId: sideEntry.id,
-      appendMode: "side",
-    };
-    const metadata = {
-      type: "metadata",
-      id: "post-leaf-metadata",
-      parentId: sideLeaf.id,
-    };
-    fs.writeFileSync(
-      sessionFile,
-      [
-        {
-          type: "session",
-          version: 3,
-          id: "side-append-mode-with-trailing-metadata-transcript-session",
-          timestamp: "2026-05-30T12:00:00.000Z",
-          cwd: fixture.sessionsDir(),
-        },
-        activeEntry,
-        sideEntry,
-        sideLeaf,
-        metadata,
-      ]
-        .map((entry) => JSON.stringify(entry))
-        .join("\n") + "\n",
-    );
-
-    const appended = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        role: "assistant",
-        provider: "openclaw",
-        model: "delivery-mirror",
-        content: "second side delivery",
-      },
-    });
-
-    const appendedEntry = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map(
-        (line) =>
-          JSON.parse(line) as {
-            id?: string;
-            parentId?: string | null;
-            appendMode?: string;
-          },
-      )
-      .find((entry) => entry.id === appended.messageId);
-    expect(appendedEntry).toMatchObject({
-      parentId: metadata.id,
-      appendMode: "side",
-    });
-  });
-
-  it("ignores dangling leaf references when choosing the direct append parent", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "invalid-leaf-append-parent-transcript-session",
-      fixture.sessionsDir(),
-    );
-    const rootEntry = {
-      type: "message",
-      id: "root-user",
-      parentId: null,
-      timestamp: "2026-05-30T12:00:00.000Z",
-      message: { role: "user", content: "root question" },
-    };
-    const metadata = {
-      type: "metadata",
-      id: "plugin-metadata",
-      parentId: rootEntry.id,
-    };
-    fs.writeFileSync(
-      sessionFile,
-      [
-        {
-          type: "session",
-          version: 3,
-          id: "invalid-leaf-append-parent-transcript-session",
-          timestamp: "2026-05-30T12:00:00.000Z",
-          cwd: fixture.sessionsDir(),
-        },
-        rootEntry,
-        metadata,
-        {
-          type: "leaf",
-          id: "missing-target",
-          parentId: metadata.id,
-          timestamp: "2026-05-30T12:00:01.000Z",
-          targetId: "missing",
-        },
-        {
-          type: "leaf",
-          id: "missing-append",
-          parentId: "missing-target",
-          timestamp: "2026-05-30T12:00:02.000Z",
-          targetId: rootEntry.id,
-          appendParentId: "missing",
-        },
-      ]
-        .map((entry) => JSON.stringify(entry))
-        .join("\n") + "\n",
-    );
-
-    const appended = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "assistant", content: "replacement answer" },
-    });
-
-    const appendedEntry = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { id?: string; parentId?: string | null })
-      .find((entry) => entry.id === appended.messageId);
-    expect(appendedEntry?.parentId).toBe(metadata.id);
-  });
-
-  it("rejects append targets that reference an earlier invalid leaf control", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "nested-invalid-leaf-append-parent-transcript-session",
-      fixture.sessionsDir(),
-    );
-    const rootEntry = {
-      type: "message",
-      id: "root-user",
-      parentId: null,
-      timestamp: "2026-05-30T12:00:00.000Z",
-      message: { role: "user", content: "root question" },
-    };
-    fs.writeFileSync(
-      sessionFile,
-      [
-        {
-          type: "session",
-          version: 3,
-          id: "nested-invalid-leaf-append-parent-transcript-session",
-          timestamp: "2026-05-30T12:00:00.000Z",
-          cwd: fixture.sessionsDir(),
-        },
-        rootEntry,
-        {
-          type: "leaf",
-          id: "invalid-leaf",
-          parentId: rootEntry.id,
-          timestamp: "2026-05-30T12:00:01.000Z",
-          targetId: "missing",
-        },
-        {
-          type: "leaf",
-          id: "nested-invalid-leaf",
-          parentId: "invalid-leaf",
-          timestamp: "2026-05-30T12:00:02.000Z",
-          targetId: "invalid-leaf",
-        },
-      ]
-        .map((entry) => JSON.stringify(entry))
-        .join("\n") + "\n",
-    );
-
-    const appended = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "assistant", content: "replacement answer" },
-    });
-
-    const appendedEntry = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { id?: string; parentId?: string | null })
-      .find((entry) => entry.id === appended.messageId);
-    expect(appendedEntry?.parentId).toBe(rootEntry.id);
-  });
-
-  it("recognizes parentless canonical rows selected by a later leaf control", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "parentless-leaf-target-transcript-session",
-      fixture.sessionsDir(),
-    );
-    const activeEntry = {
-      type: "message",
-      id: "active-entry",
-      timestamp: "2026-05-30T12:00:00.000Z",
-      message: { role: "user", content: "active question" },
-    };
-    const sideEntry = {
-      type: "message",
-      id: "side-entry",
-      parentId: activeEntry.id,
-      timestamp: "2026-05-30T12:00:01.000Z",
-      message: { role: "assistant", content: "side delivery" },
-    };
-    fs.writeFileSync(
-      sessionFile,
-      [
-        {
-          type: "session",
-          version: 3,
-          id: "parentless-leaf-target-transcript-session",
-          timestamp: "2026-05-30T12:00:00.000Z",
-          cwd: fixture.sessionsDir(),
-        },
-        activeEntry,
-        sideEntry,
-        {
-          type: "leaf",
-          id: "active-leaf",
-          parentId: sideEntry.id,
-          timestamp: "2026-05-30T12:00:02.000Z",
-          targetId: activeEntry.id,
-        },
-      ]
-        .map((entry) => JSON.stringify(entry))
-        .join("\n") + "\n",
-    );
-
-    const appended = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "assistant", content: "active replacement" },
-    });
-
-    const appendedEntry = fs
-      .readFileSync(sessionFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { id?: string; parentId?: string | null })
-      .find((entry) => entry.id === appended.messageId);
-    expect(appendedEntry?.parentId).toBe(activeEntry.id);
-  });
-
-  it("redacts structured message content before transcript persistence", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "redacted-transcript-session",
-      fixture.sessionsDir(),
-    );
-
-    await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: {
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text: "standalone app password abcd-efgh-ijkl-mnop",
-          },
-          {
-            type: "text",
-            text: "tokens ya29.fake-access-token-with-enough-length",
-          },
-        ],
-        toolInput: {
-          apiKey: "AIzaSyD-very-real-looking-google-api-key-123",
-          refresh: "1//0fake-refresh-token-with-enough-length",
-        },
-      },
-    });
-
-    const raw = fs.readFileSync(sessionFile, "utf-8");
-    expect(raw).not.toContain("ya29.fake-access-token");
-    expect(raw).not.toContain("abcd-efgh-ijkl-mnop");
-    expect(raw).not.toContain("AIzaSyD-very-real-looking");
-    expect(raw).not.toContain("1//0fake-refresh-token");
-  });
-
-  it("migrates small linear transcripts before appending", async () => {
-    const sessionFile = resolveSessionTranscriptPathInDir(
-      "small-linear-session",
-      fixture.sessionsDir(),
-    );
-    fs.writeFileSync(
-      sessionFile,
-      [
-        JSON.stringify({
-          type: "session",
-          version: 3,
-          id: "small-linear-session",
-          timestamp: new Date().toISOString(),
-          cwd: process.cwd(),
-        }),
-        JSON.stringify({
-          type: "message",
-          id: "legacy-first",
-          timestamp: new Date().toISOString(),
-          message: { role: "user", content: "legacy first" },
-        }),
-        JSON.stringify({
-          type: "message",
-          id: "legacy-second",
-          timestamp: new Date().toISOString(),
-          message: { role: "assistant", content: "legacy second" },
-        }),
-      ].join("\n") + "\n",
-      "utf-8",
-    );
-
-    const appended = await appendSessionTranscriptMessage({
-      transcriptPath: sessionFile,
-      message: { role: "assistant", content: "new reply" },
-    });
-
-    const records = fs
-      .readFileSync(sessionFile, "utf-8")
-      .trim()
-      .split("\n")
-      .map(
-        (line) =>
-          JSON.parse(line) as {
-            type?: string;
-            id?: string;
-            parentId?: string | null;
-            message?: { content?: string };
-          },
-      );
-    const messages = records.filter((record) => record.type === "message");
-
-    expect(messages.map((record) => record.message?.content)).toEqual([
-      "legacy first",
-      "legacy second",
-      "new reply",
-    ]);
-    expect(messages[0]?.id).toBe("legacy-first");
-    expect(messages[0]?.parentId).toBeNull();
-    expect(messages[1]?.id).toBe("legacy-second");
-    expect(messages[1]?.parentId).toBe("legacy-first");
-    expect(messages[2]?.id).toBe(appended.messageId);
-    expect(messages[2]?.parentId).toBe("legacy-second");
   });
 });

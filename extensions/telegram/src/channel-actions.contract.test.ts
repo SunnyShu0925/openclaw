@@ -1,157 +1,206 @@
-// Telegram tests cover channel actions.contract plugin behavior.
-import { installChannelActionsContractSuite } from "openclaw/plugin-sdk/channel-test-helpers";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { describe, expect, it } from "vitest";
 import { telegramPlugin } from "../api.js";
 
+const telegramConfig = (
+  telegram: NonNullable<NonNullable<OpenClawConfig["channels"]>["telegram"]>,
+): OpenClawConfig => ({ channels: { telegram } });
+type PreparedSend = Parameters<
+  NonNullable<NonNullable<typeof telegramPlugin.actions>["prepareSendPayload"]>
+>[0];
+function prepareSend(
+  params: PreparedSend["ctx"]["params"],
+  payload: PreparedSend["payload"],
+  to = "123456",
+) {
+  return telegramPlugin.actions?.prepareSendPayload?.({
+    ctx: { channel: "telegram", action: "send", cfg: {}, params },
+    to,
+    payload,
+  });
+}
+const presentation = { blocks: [{ type: "text" as const, text: "Quoted chart" }] };
+const effectId = "5104841245755180586";
+const presented = { text: "Chart", presentation };
+const nonPrivateTargets = ["-1001", "-1001:topic:42", "@somechannel"];
+const { actions: pluginActions, agentPrompt } = telegramPlugin;
+function describeActions(cfg: OpenClawConfig, accountId?: string) {
+  return pluginActions?.describeMessageTool?.({ cfg, accountId });
+}
+function expectActions(
+  cfg: OpenClawConfig,
+  accountId: string | undefined,
+  included: string[],
+  excluded: string[],
+) {
+  const actions = describeActions(cfg, accountId)?.actions;
+  expect(actions).toEqual(expect.arrayContaining(included));
+  for (const action of excluded) {
+    expect(actions).not.toContain(action);
+  }
+}
+
 describe("telegram actions contract", () => {
-  installChannelActionsContractSuite({
-    plugin: telegramPlugin,
-    cases: [
-      {
-        name: "exposes configured Telegram actions and capabilities",
-        cfg: {
-          channels: {
-            telegram: {
-              botToken: "123:telegram-test-token",
-            },
-          },
-        } as OpenClawConfig,
-        expectedActions: ["send", "poll", "react", "delete", "edit", "topic-create", "topic-edit"],
-        expectedCapabilities: ["delivery-pin", "presentation"],
+  it("requires send and poll permission on the same discoverable account", () => {
+    const cfg = telegramConfig({
+      defaultAccount: "senderOnly",
+      actions: { sendMessage: false, poll: false },
+      accounts: {
+        senderOnly: { botToken: "tok-send", actions: { sendMessage: true, poll: false } },
+        pollOnly: { botToken: "tok-poll", actions: { sendMessage: false, poll: true } },
       },
-    ],
-  });
-
-  it.each([
-    { richMessages: undefined, expected: false },
-    { richMessages: false, expected: false },
-    { richMessages: true, expected: true },
-  ])("advertises Telegram rich text only when enabled", ({ richMessages, expected }) => {
-    const capabilities = telegramPlugin.agentPrompt?.messageToolCapabilities?.({
-      cfg: {
-        channels: {
-          telegram: {
-            botToken: "123:telegram-test-token",
-            richMessages,
-          },
-        },
-      } as OpenClawConfig,
     });
-
-    expect(capabilities).toContain("inlineButtons");
-    expect(capabilities?.includes("richText")).toBe(expected);
+    for (const [accountId, sends] of [
+      [undefined, true],
+      ["senderOnly", true],
+      ["pollOnly", false],
+    ] as const) {
+      const actions = describeActions(cfg, accountId)?.actions;
+      expect(actions?.includes("send")).toBe(sends);
+      expect(actions).not.toContain("poll");
+    }
   });
 
-  it("advertises inline buttons when legacy Telegram capabilities are empty", () => {
-    const capabilities = telegramPlugin.agentPrompt?.messageToolCapabilities?.({
-      cfg: {
-        channels: {
-          telegram: {
-            botToken: "123:telegram-test-token",
-            capabilities: [],
-          },
+  it("keeps root and selected-account action gates distinct", () => {
+    const cfg = telegramConfig({
+      botToken: "tok-default",
+      actions: { reactions: false, poll: true },
+      accounts: {
+        work: {
+          botToken: "tok-work",
+          actions: { sendMessage: false, reactions: true, poll: false, sticker: true },
         },
-      } as OpenClawConfig,
+      },
     });
-
-    expect(capabilities).toContain("inlineButtons");
+    expectActions(cfg, "default", ["send", "poll"], ["react", "emoji-list", "sticker"]);
+    const workActions = ["react", "emoji-list", "sticker", "sticker-search"];
+    expectActions(cfg, "work", workActions, ["send", "poll"]);
+    const schema = describeActions(cfg, "default")?.schema;
+    const contributions = Array.isArray(schema) ? schema : schema ? [schema] : [];
+    expect(contributions.some((entry) => Object.hasOwn(entry.properties, "emoji"))).toBe(false);
+    const sendFields = contributions.find((entry) => Object.hasOwn(entry.properties, "location"));
+    expect(sendFields).toMatchObject({
+      visibility: "all-configured",
+      properties: { effectId: { type: "string" }, effect: { type: "string" }, quoteText: {} },
+    });
+    const workSchema = describeActions(cfg, "work")?.schema;
+    const workContributions = Array.isArray(workSchema)
+      ? workSchema
+      : workSchema
+        ? [workSchema]
+        : [];
+    expect(workContributions.some((entry) => Object.hasOwn(entry.properties, "effectId"))).toBe(
+      false,
+    );
   });
 
-  it("does not advertise inline buttons for non-empty legacy Telegram capabilities without inlineButtons", () => {
-    const capabilities = telegramPlugin.agentPrompt?.messageToolCapabilities?.({
-      cfg: {
-        channels: {
-          telegram: {
-            botToken: "123:telegram-test-token",
-            capabilities: ["vision"],
-          },
+  it("discovers SecretRef actions and account-scoped reaction guidance without hiding healthy siblings", () => {
+    const cfg = telegramConfig({
+      defaultAccount: "carey-notifications",
+      reactionLevel: "minimal",
+      accounts: {
+        "Carey Notifications": {
+          botToken: { source: "exec", provider: "default", id: "telegram-carey" },
+          reactionLevel: "extensive",
+          actions: { reactions: false, poll: false },
         },
-      } as OpenClawConfig,
-    });
-
-    expect(capabilities).not.toContain("inlineButtons");
-  });
-
-  it("uses the selected Telegram account's rich text setting", () => {
-    const capabilities = telegramPlugin.agentPrompt?.messageToolCapabilities?.({
-      cfg: {
-        channels: {
-          telegram: {
-            botToken: "123:telegram-test-token",
-            richMessages: true,
-            accounts: {
-              ops: {
-                richMessages: false,
-              },
-            },
-          },
+        default: {
+          botToken: "tok-healthy",
+          actions: { reactions: true, poll: true },
         },
-      } as OpenClawConfig,
-      accountId: "ops",
+      },
     });
-
-    expect(capabilities).not.toContain("richText");
+    expectActions(cfg, "carey-notifications", ["send"], ["react", "poll"]);
+    expectActions(cfg, undefined, ["send", "react", "poll"], []);
+    for (const accountId of ["carey-notifications", undefined]) {
+      expect(agentPrompt?.reactionGuidance?.({ cfg, accountId })?.level).toBe("extensive");
+    }
   });
 
-  it("does not resolve Telegram credentials while checking prompt capabilities", () => {
-    expect(() =>
-      telegramPlugin.agentPrompt?.messageToolCapabilities?.({
-        cfg: {
-          channels: {
-            telegram: {
-              tokenFile: "/definitely/missing/telegram-token",
-              richMessages: true,
-            },
-          },
-        } as OpenClawConfig,
-      }),
-    ).not.toThrow();
-  });
+  it.each(["disabled", "tokenless", "unknown"] as const)(
+    "hides actions and capabilities for a %s scoped account",
+    (accountId) => {
+      const accounts = {
+        healthy: { botToken: "tok-healthy" },
+        disabled: { enabled: false, botToken: "tok-disabled" },
+        tokenless: {},
+      };
+      const rootToken = accountId === "tokenless" ? {} : { botToken: "tok-root" };
+      const cfg = telegramConfig({ ...rootToken, accounts });
+      expect(describeActions(cfg, accountId)).toEqual({
+        actions: [],
+        capabilities: [],
+        schema: null,
+      });
+    },
+  );
 
-  it("uses the configured default Telegram account for prompt capabilities", () => {
-    const capabilities = telegramPlugin.agentPrompt?.messageToolCapabilities?.({
-      cfg: {
-        channels: {
-          telegram: {
-            defaultAccount: "ops",
-            accounts: {
-              default: {
-                botToken: "123:default-token",
-                richMessages: false,
-              },
-              ops: {
-                botToken: "123:ops-token",
-                richMessages: true,
-              },
-            },
-          },
-        },
-      } as OpenClawConfig,
+  it("owns one formatting contract, chosen by the delivering account's richMessages", () => {
+    const cfg = telegramConfig({
+      accounts: {
+        rich: { botToken: "tok-rich", richMessages: true },
+        plain: { botToken: "tok-plain" },
+      },
     });
+    const rich = agentPrompt?.inboundFormattingHints?.({ cfg, accountId: "rich" });
+    const plain = agentPrompt?.inboundFormattingHints?.({ cfg, accountId: "plain" });
 
-    expect(capabilities).toContain("richText");
+    expect(rich?.text_markup).toBe("markdown_telegram_rich");
+    expect(rich?.rules.join("\n")).toContain("<details>");
+    expect(rich?.rules.join("\n")).toContain("Lists, checklists, and inline formatting: Markdown");
+    expect(rich?.rules.join("\n")).not.toContain("<ul>");
+    expect(plain?.text_markup).toBe("markdown");
+    expect(plain?.rules[0]).toMatch(/^Telegram rich OFF\./);
+    for (const accountId of ["rich", "plain"]) {
+      const capabilities = agentPrompt?.messageToolCapabilities?.({ cfg, accountId });
+      expect(capabilities).not.toContain("markdownDetails");
+    }
   });
 
   it("exposes Telegram thread create CLI remapping through the exported plugin", () => {
-    const request = telegramPlugin.actions?.resolveCliActionRequest?.({
+    const args = { channel: "telegram", target: "-1003894873578", message: "hello" };
+    const request = pluginActions?.resolveCliActionRequest?.({
       action: "thread-create",
-      args: {
-        channel: "telegram",
-        target: "-1003894873578",
-        threadName: "Build Updates",
-        message: "hello",
-      },
+      args: { ...args, threadName: "Build Updates" },
     });
 
     expect(request).toEqual({
       action: "topic-create",
-      args: {
-        channel: "telegram",
-        target: "-1003894873578",
-        name: "Build Updates",
-        message: "hello",
-      },
+      args: { ...args, name: "Build Updates" },
     });
+  });
+
+  it.each([
+    { key: "quoteText", quote: "  original message\n  ", telegram: { parseMode: "MarkdownV2" } },
+    { key: "quote_text", quote: " \nsnake case quote  ", telegram: {} },
+  ])("preserves $key on durable presentation delivery", async ({ key, quote, telegram }) => {
+    const payload = {
+      ...presented,
+      ...(key === "quoteText" ? { channelData: { telegram } } : {}),
+    };
+    expect(await prepareSend({ [key]: quote, effectId }, payload)).toEqual({
+      ...payload,
+      channelData: { telegram: { ...telegram, quoteText: quote, messageEffectId: effectId } },
+    });
+  });
+
+  it.each(nonPrivateTargets)("omits prepared effects without blocking %s", async (to) => {
+    const sending = prepareSend({ effectId }, presented, to);
+    await expect(sending).resolves.toEqual(presented);
+  });
+
+  it("omits non-numeric effect names without blocking delivery", async () => {
+    await expect(prepareSend({ effect: "confetti" }, presented)).resolves.toEqual(presented);
+  });
+
+  it("leaves legacy delivery to the legacy owner", async () => {
+    const legacy = prepareSend({ quoteText: "original", effectId }, { text: "legacy send" });
+    await expect(legacy).resolves.toBeNull();
+  });
+
+  it("rejects retired native buttons before prepared presentation delivery", async () => {
+    const native = { buttons: '[[{"text":"Yes","callback_data":"yes"}]]' };
+    const error = /native "buttons" is unsupported.*Use presentation/;
+    await expect(prepareSend(native, presented)).rejects.toThrow(error);
   });
 });

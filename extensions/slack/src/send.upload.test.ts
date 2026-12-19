@@ -1,5 +1,12 @@
-// Slack tests cover send.upload plugin behavior.
 import type { WebClient } from "@slack/web-api";
+import {
+  formatErrorMessage,
+  PlatformMessageNotDispatchedError,
+} from "openclaw/plugin-sdk/error-runtime";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import type { LookupFn } from "openclaw/plugin-sdk/ssrf-runtime";
+import { withServer } from "openclaw/plugin-sdk/test-env";
+import type { WebMediaResult } from "openclaw/plugin-sdk/web-media";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "./blocks.test-helpers.js";
 import {
@@ -7,435 +14,482 @@ import {
   hasSlackThreadParticipation,
 } from "./sent-thread-cache.js";
 
-// --- Module mocks (must precede dynamic import) ---
 const loadOutboundMediaFromUrlMock = vi.hoisted(() =>
-  vi.fn(async (_mediaUrl: string, _options?: unknown) => ({
+  vi.fn(async (_mediaUrl: string, _options?: unknown): Promise<WebMediaResult> => ({
     buffer: Buffer.from("fake-image"),
     contentType: "image/png",
     kind: "image",
     fileName: "screenshot.png",
   })),
 );
+const cleanupUploadTimeout = vi.hoisted(() => vi.fn());
+const uploadTimeout = vi.hoisted(() => ({ controller: new AbortController() }));
+const buildTimeoutAbortSignal = vi.hoisted(() =>
+  vi.fn(() => {
+    uploadTimeout.controller = new AbortController();
+    return {
+      signal: uploadTimeout.controller.signal,
+      cleanup: cleanupUploadTimeout,
+      refresh: () => {},
+    };
+  }),
+);
 const fetchWithSsrFGuard = vi.fn(
-  async (params: { url: string; init?: RequestInit }) =>
-    ({
-      response: await fetch(params.url, params.init),
-      finalUrl: params.url,
-      release: async () => {},
-    }) as const,
+  async (
+    params: Parameters<typeof import("openclaw/plugin-sdk/ssrf-runtime").fetchWithSsrFGuard>[0],
+  ) => ({
+    response: await fetch(params.url, { ...params.init, signal: params.signal }),
+    finalUrl: params.url,
+    release: async () => {},
+  }),
 );
 
-vi.mock("openclaw/plugin-sdk/ssrf-runtime", () => ({
-  fetchWithSsrFGuard: (...args: unknown[]) =>
-    fetchWithSsrFGuard(...(args as [params: { url: string; init?: RequestInit }])),
+vi.mock("openclaw/plugin-sdk/ssrf-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/ssrf-runtime")>()),
+  fetchWithSsrFGuard: (...args: Parameters<typeof fetchWithSsrFGuard>) =>
+    fetchWithSsrFGuard(...args),
+}));
+vi.mock("openclaw/plugin-sdk/extension-shared", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/extension-shared")>()),
+  buildTimeoutAbortSignal,
+}));
+vi.mock("openclaw/plugin-sdk/fetch-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/fetch-runtime")>()),
+  withTrustedEnvProxyGuardedFetchMode: (params: Record<string, unknown>) => ({
+    ...params,
+    mode: "trusted_env_proxy",
+  }),
+}));
+vi.mock("openclaw/plugin-sdk/outbound-media", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/outbound-media")>()),
+  loadOutboundMediaFromUrl: loadOutboundMediaFromUrlMock,
 }));
 
-vi.mock("openclaw/plugin-sdk/fetch-runtime", async () => {
-  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/fetch-runtime")>(
-    "openclaw/plugin-sdk/fetch-runtime",
-  );
-  return {
-    ...actual,
-    withTrustedEnvProxyGuardedFetchMode: (params: Record<string, unknown>) => ({
-      ...params,
-      mode: "trusted_env_proxy",
-    }),
-  };
-});
-
-vi.mock("./runtime-api.js", async () => {
-  const actual = await vi.importActual<typeof import("./runtime-api.js")>("./runtime-api.js");
-  const mockedLoadOutboundMediaFromUrl =
-    loadOutboundMediaFromUrlMock as unknown as typeof actual.loadOutboundMediaFromUrl;
-  return {
-    ...actual,
-    loadOutboundMediaFromUrl: (...args: Parameters<typeof actual.loadOutboundMediaFromUrl>) =>
-      mockedLoadOutboundMediaFromUrl(...args),
-  };
-});
-
-const { sendMessageSlack, clearSlackDmChannelCache } = await import("./send.js");
+const { sendMessageSlack } = await import("./send.js");
 const SLACK_TEST_CFG = { channels: { slack: { botToken: "xoxb-test" } } };
-
-type UploadTestClient = WebClient & {
-  conversations: { open: ReturnType<typeof vi.fn<(...args: unknown[]) => Promise<unknown>>> };
-  chat: { postMessage: ReturnType<typeof vi.fn<(...args: unknown[]) => Promise<unknown>>> };
-  files: {
-    getUploadURLExternal: ReturnType<typeof vi.fn<(...args: unknown[]) => Promise<unknown>>>;
-    completeUploadExternal: ReturnType<typeof vi.fn<(...args: unknown[]) => Promise<unknown>>>;
-  };
-};
-
-type MockCalls = {
-  mock: { calls: unknown[][] };
-};
-
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  const isObjectRecord = typeof value === "object" && value !== null && !Array.isArray(value);
-  expect(isObjectRecord, `${label} should be an object`).toBe(true);
-  if (!isObjectRecord) {
-    throw new Error(`${label} should be an object`);
-  }
-  return value as Record<string, unknown>;
+function expectCall(mock: { mock: { calls: unknown[][] } }, ...args: unknown[]) {
+  expect(mock.mock.calls).toMatchObject([args]);
 }
 
-function requireArray(value: unknown, label: string): unknown[] {
-  const values = Array.isArray(value) ? value : null;
-  expect(values, `${label} should be an array`).not.toBeNull();
-  if (!values) {
-    throw new Error(`${label} should be an array`);
-  }
-  return values;
-}
+type Api = (...args: unknown[]) => Promise<unknown>;
+const uploadLocation = (upload_url = "https://files.slack.com/upload") => ({
+  ok: true,
+  upload_url,
+  file_id: "F001",
+});
 
-function expectFields(record: Record<string, unknown>, expected: Record<string, unknown>) {
-  expect(record).toMatchObject(expected);
-}
-
-function expectCallFirstArg(
-  mock: MockCalls,
-  callNumber: number,
-  expected: Record<string, unknown>,
-  label = "mock first argument",
-): Record<string, unknown> {
-  expect(mock.mock.calls.length).toBeGreaterThanOrEqual(callNumber);
-  const [firstArg] = mock.mock.calls[callNumber - 1] ?? [];
-  const record = requireRecord(firstArg, label);
-  expectFields(record, expected);
-  return record;
-}
-
-function expectOnlyCallFirstArg(
-  mock: MockCalls,
-  expected: Record<string, unknown>,
-  label?: string,
-): Record<string, unknown> {
-  expect(mock.mock.calls).toHaveLength(1);
-  return expectCallFirstArg(mock, 1, expected, label);
-}
-
-function expectCompletedUpload(params: {
-  client: UploadTestClient;
-  expected: Record<string, unknown>;
-  file?: Record<string, unknown>;
-}) {
-  const payload = expectOnlyCallFirstArg(
-    params.client.files.completeUploadExternal,
-    params.expected,
-    "complete upload payload",
-  );
-  if (params.file) {
-    const [file] = requireArray(payload.files, "complete upload files");
-    expectFields(requireRecord(file, "complete upload file"), params.file);
-  }
-  return payload;
-}
-
-function createUploadTestClient(): UploadTestClient {
-  return {
+function createUploadTestClient(slackApiUrl = "https://slack.com/api/") {
+  const stub = {
+    slackApiUrl,
     conversations: {
-      open: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
-        channel: { id: "D99RESOLVED" },
-      })),
+      open: vi.fn(async () => ({ channel: { id: "D99RESOLVED" } })),
     },
     chat: {
-      postMessage: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
-        ts: "171234.567",
-      })),
+      postMessage: vi.fn<Api>(async () => ({ ts: "171234.567" })),
     },
     files: {
-      getUploadURLExternal: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
-        ok: true,
-        upload_url: "https://uploads.slack.test/upload",
-        file_id: "F001",
-      })),
-      completeUploadExternal: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
-        ok: true,
-      })),
+      getUploadURLExternal: vi.fn(async () => uploadLocation()),
+      completeUploadExternal: vi.fn<Api>(async () => ({ ok: true })),
     },
-  } as unknown as UploadTestClient;
+  };
+  return stub as typeof stub & WebClient;
+}
+type UploadTestClient = ReturnType<typeof createUploadTestClient>;
+
+function slackPlatformError(code: string): Error {
+  return Object.assign(new Error(`An API error occurred: ${code}`), {
+    code: "slack_webapi_platform_error",
+    data: { ok: false, error: code },
+  });
+}
+
+type UploadOverrides = Omit<Partial<Parameters<typeof sendMessageSlack>[2]>, "cfg" | "client">;
+type UploadParams = UploadOverrides & { target?: string; message?: string };
+
+function sendUpload(client: UploadTestClient, params: UploadParams = {}) {
+  const { target = "channel:C123CHAN", message = "caption", ...options } = params;
+  return sendMessageSlack(target, message, {
+    token: "xoxb-test",
+    cfg: SLACK_TEST_CFG,
+    client,
+    mediaUrl: "/tmp/upload.png",
+    ...options,
+  });
+}
+
+function mockUploadDestination(client: UploadTestClient, uploadUrl: string) {
+  client.files.getUploadURLExternal.mockResolvedValueOnce(uploadLocation(uploadUrl));
+}
+
+async function useRealUploadGuard(networkFetch: typeof fetch, lookupAddress?: string) {
+  for (const key of [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+  ]) {
+    vi.stubEnv(key, undefined);
+  }
+  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/ssrf-runtime")>(
+    "openclaw/plugin-sdk/ssrf-runtime",
+  );
+  const lookupFn = lookupAddress
+    ? ((async () => [{ address: lookupAddress, family: 4 }]) as unknown as LookupFn)
+    : undefined;
+  fetchWithSsrFGuard.mockImplementationOnce(async (params) =>
+    actual.fetchWithSsrFGuard({
+      ...params,
+      fetchImpl: networkFetch,
+      ...(lookupFn ? { lookupFn } : {}),
+    }),
+  );
 }
 
 describe("sendMessageSlack file upload with user IDs", () => {
   const originalFetch = globalThis.fetch;
+  let client: UploadTestClient;
+  async function captureFailure(params: UploadParams = {}) {
+    const onPlatformSendDispatch = vi.fn();
+    const error = await sendUpload(client, { ...params, onPlatformSendDispatch }).catch(
+      (cause: unknown) => cause,
+    );
+    return { error, onPlatformSendDispatch };
+  }
+  async function expectTransferFailure(cause: Record<string, unknown>) {
+    const { error, onPlatformSendDispatch } = await captureFailure();
+    expect(error).toBeInstanceOf(PlatformMessageNotDispatchedError);
+    expect(error).toMatchObject({ cause });
+    expectNoCompletion(onPlatformSendDispatch);
+    return error;
+  }
+  function expectNoCompletion(onPlatformSendDispatch: ReturnType<typeof vi.fn>) {
+    expect(onPlatformSendDispatch).not.toHaveBeenCalled();
+    expect(client.files.completeUploadExternal).not.toHaveBeenCalled();
+  }
 
   beforeEach(() => {
-    globalThis.fetch = vi.fn(
-      async () => new Response("ok", { status: 200 }),
-    ) as unknown as typeof fetch;
+    client = createUploadTestClient();
+    globalThis.fetch = vi.fn(async () => new Response("ok", { status: 200 }));
     fetchWithSsrFGuard.mockClear();
+    buildTimeoutAbortSignal.mockClear();
+    cleanupUploadTimeout.mockClear();
     loadOutboundMediaFromUrlMock.mockClear();
-    clearSlackDmChannelCache();
     clearSlackThreadParticipationCache();
   });
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
-  it("resolves bare user ID to DM channel before completing upload", async () => {
-    const client = createUploadTestClient();
+  it("records an accepted batched upload when its remaining caption post fails", async () => {
+    const { handleSlackAction, slackActionRuntime } = await import("./action-runtime.js");
+    const { sendSlackMessage: sendSlackMessageThroughPublicOwner } = await import("./actions.js");
+    const hasRepliedRef = { value: false };
+    client.chat.postMessage.mockRejectedValueOnce(new Error("Remaining Slack caption failed"));
+    vi.spyOn(slackActionRuntime, "sendSlackMessage").mockImplementation(
+      async (target, content, options) =>
+        await sendSlackMessageThroughPublicOwner(target, content, { ...options, client }),
+    );
+    await expect(
+      handleSlackAction(
+        {
+          action: "uploadFile",
+          to: "channel:C123CHAN",
+          filePath: "/tmp/report.txt",
+          initialComment: "a".repeat(8500),
+        },
+        SLACK_TEST_CFG,
+        {
+          currentChannelId: "C123CHAN",
+          currentThreadTs: "1111111111.111111",
+          replyToMode: "batched",
+          hasRepliedRef,
+        },
+      ),
+    ).rejects.toThrow("Remaining Slack caption failed");
 
-    // Bare user ID — parseSlackTarget classifies this as kind="channel"
-    await sendMessageSlack("U2ZH3MFSR", "screenshot", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-      mediaUrl: "/tmp/screenshot.png",
-    });
-
-    // Should call conversations.open to resolve user ID → DM channel
-    expect(client.conversations.open).toHaveBeenCalledWith({
-      users: "U2ZH3MFSR",
-    });
-
-    expectCompletedUpload({
-      client,
-      expected: { channel_id: "D99RESOLVED" },
-      file: { id: "F001", title: "screenshot.png" },
-    });
+    expect(client.files.completeUploadExternal).toHaveBeenCalledOnce();
+    expect(client.chat.postMessage).toHaveBeenCalledOnce();
+    expect(hasRepliedRef.value).toBe(true);
   });
 
-  it("resolves prefixed user ID to DM channel before completing upload", async () => {
-    const client = createUploadTestClient();
-
-    await sendMessageSlack("user:UABC123", "image", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-      mediaUrl: "/tmp/photo.png",
-    });
-
-    expect(client.conversations.open).toHaveBeenCalledWith({
-      users: "UABC123",
-    });
-    expectCompletedUpload({ client, expected: { channel_id: "D99RESOLVED" } });
+  it("marks account_inactive from files.getUploadURLExternal as a permanent non-dispatch", async () => {
+    const rejection = slackPlatformError("account_inactive");
+    client.files.getUploadURLExternal.mockRejectedValueOnce(rejection);
+    const { error, onPlatformSendDispatch } = await captureFailure();
+    expect(error).toBeInstanceOf(PlatformMessageNotDispatchedError);
+    expect(error).toMatchObject({ retryable: false, cause: rejection });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expectNoCompletion(onPlatformSendDispatch);
   });
 
-  it("posts text-only user-target DMs directly without conversations.open", async () => {
-    const client = createUploadTestClient();
-    client.conversations.open.mockRejectedValueOnce(new Error("missing_scope"));
-
-    await sendMessageSlack("user:UABC123", "first", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-    });
-    await sendMessageSlack("user:UABC123", "second", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-    });
-
-    expect(client.conversations.open).not.toHaveBeenCalled();
-    expect(client.chat.postMessage).toHaveBeenCalledTimes(2);
-    expectCallFirstArg(client.chat.postMessage, 2, {
-      channel: "UABC123",
-      text: "second",
-    });
-  });
-
-  it("serializes concurrent sends to the same Slack target", async () => {
-    const client = createUploadTestClient();
-    let resolveFirst: (() => void) | undefined;
-    client.chat.postMessage.mockImplementation(async (payload: unknown) => {
-      const text =
-        typeof payload === "object" && payload !== null && "text" in payload
-          ? payload.text
-          : undefined;
-      if (text === "first") {
-        await new Promise<void>((resolve) => {
-          resolveFirst = resolve;
-        });
-        return { ts: "1.000" };
-      }
-      return { ts: "2.000" };
-    });
-
-    const first = sendMessageSlack("channel:C123CHAN", "first", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-    });
-    await vi.waitFor(() => expect(client.chat.postMessage).toHaveBeenCalledTimes(1));
-
-    const second = sendMessageSlack("channel:C123CHAN", "second", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-    });
-    await Promise.resolve();
-
-    expect(client.chat.postMessage).toHaveBeenCalledTimes(1);
-    if (!resolveFirst) {
-      throw new Error("Expected first Slack send release callback to be initialized");
-    }
-    resolveFirst();
-
-    const firstResult = await first;
-    expectFields(requireRecord(firstResult, "first send result"), {
-      channelId: "C123CHAN",
-      messageId: "1.000",
-    });
-    expectFields(requireRecord(firstResult.receipt, "first receipt"), {
-      primaryPlatformMessageId: "1.000",
-      platformMessageIds: ["1.000"],
-    });
-    const secondResult = await second;
-    expectFields(requireRecord(secondResult, "second send result"), {
-      channelId: "C123CHAN",
-      messageId: "2.000",
-    });
-    expectFields(requireRecord(secondResult.receipt, "second receipt"), {
-      primaryPlatformMessageId: "2.000",
-      platformMessageIds: ["2.000"],
-    });
-    expectCallFirstArg(client.chat.postMessage, 2, { text: "second" });
+  it("keeps a definitive completeUploadExternal rejection ambiguous", async () => {
+    const rejection = slackPlatformError("messages_tab_disabled");
+    client.files.completeUploadExternal.mockRejectedValueOnce(rejection);
+    const { error, onPlatformSendDispatch } = await captureFailure();
+    expect(onPlatformSendDispatch).toHaveBeenCalledOnce();
+    expect(error).toBe(rejection);
+    expect(error).not.toBeInstanceOf(PlatformMessageNotDispatchedError);
   });
 
   it("scopes DM channel resolution cache by token identity", async () => {
-    const client = createUploadTestClient();
-
-    await sendMessageSlack("user:UABC123", "first", {
-      token: "xoxb-test-a",
-      cfg: SLACK_TEST_CFG,
-      client,
-      mediaUrl: "/tmp/first.png",
-    });
-    await sendMessageSlack("user:UABC123", "second", {
-      token: "xoxb-test-b",
-      cfg: SLACK_TEST_CFG,
-      client,
-      mediaUrl: "/tmp/second.png",
-    });
-
-    expect(client.conversations.open).toHaveBeenCalledTimes(2);
+    await sendUpload(client, { target: "UABC123", token: "xoxb-test-a" });
+    await sendUpload(client, { target: "user:UABC123", token: "xoxb-test-b" });
+    expect(client.conversations.open.mock.calls).toEqual([
+      [{ users: "UABC123" }],
+      [{ users: "UABC123" }],
+    ]);
+    expect(client.files.completeUploadExternal.mock.calls).toMatchObject(
+      Array.from({ length: 2 }, () => [
+        { channel_id: "D99RESOLVED", files: [{ id: "F001", title: "screenshot.png" }] },
+      ]),
+    );
   });
 
-  it("sends file directly to channel without conversations.open", async () => {
-    const client = createUploadTestClient();
-
-    const result = await sendMessageSlack("channel:C123CHAN", "chart", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-      mediaUrl: "/tmp/chart.png",
+  it("uploads the named original file, disposes transfer resources, then completes the threaded send", async () => {
+    const events: string[] = [];
+    const uploadResponse = new Response("ok", { status: 200 });
+    const cancelUploadBody = vi.spyOn(uploadResponse.body!, "cancel");
+    cancelUploadBody.mockRejectedValueOnce(new Error("response body cleanup failed"));
+    globalThis.fetch = vi.fn(async () => {
+      events.push("byte-upload");
+      return uploadResponse;
+    });
+    const completionStarted = createDeferred<void>();
+    const completionResult = createDeferred<{ ok: true }>();
+    client.files.completeUploadExternal.mockImplementationOnce(() => {
+      events.push("completion");
+      completionStarted.resolve();
+      return completionResult.promise;
+    });
+    const dispatchStarted = createDeferred<void>();
+    const dispatchFinished = createDeferred<void>();
+    const onPlatformSendDispatch = vi.fn(async () => {
+      events.push("dispatch-start");
+      dispatchStarted.resolve();
+      await dispatchFinished.promise;
+      events.push("dispatch-end");
     });
 
-    expect(client.conversations.open).not.toHaveBeenCalled();
-    expectCompletedUpload({ client, expected: { channel_id: "C123CHAN" } });
-    expectFields(requireRecord(result.receipt, "receipt"), {
-      primaryPlatformMessageId: "F001",
-      platformMessageIds: ["F001"],
-    });
-    const [part] = requireArray(result.receipt.parts, "receipt parts");
-    const partRecord = requireRecord(part, "receipt part");
-    expectFields(partRecord, {
-      platformMessageId: "F001",
-      kind: "media",
-    });
-    expectFields(requireRecord(partRecord.raw, "receipt raw"), {
-      channel: "slack",
-      channelId: "C123CHAN",
-    });
-  });
-
-  it("resolves mention-style user ID before file upload", async () => {
-    const client = createUploadTestClient();
-
-    await sendMessageSlack("<@U777TEST>", "report", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-      mediaUrl: "/tmp/report.png",
-    });
-
-    expect(client.conversations.open).toHaveBeenCalledWith({
-      users: "U777TEST",
-    });
-    expectCompletedUpload({ client, expected: { channel_id: "D99RESOLVED" } });
-  });
-
-  it("uploads bytes to the presigned URL and completes with thread+caption", async () => {
-    const client = createUploadTestClient();
-
-    const result = await sendMessageSlack("channel:C123CHAN", "caption", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
+    const sendPromise = sendUpload(client, {
       mediaUrl: "/tmp/threaded.png",
       threadTs: "171.222",
-    });
-
-    expect(client.files.getUploadURLExternal).toHaveBeenCalledWith({
-      filename: "screenshot.png",
-      length: Buffer.from("fake-image").length,
-    });
-    const fetchCalls = (globalThis.fetch as unknown as MockCalls).mock.calls;
-    expect(fetchCalls).toHaveLength(1);
-    const [fetchUrl, fetchInit] = fetchCalls[0] ?? [];
-    expect(fetchUrl).toBe("https://uploads.slack.test/upload");
-    expectFields(requireRecord(fetchInit, "fetch init"), { method: "POST" });
-    expectOnlyCallFirstArg(fetchWithSsrFGuard, {
-      url: "https://uploads.slack.test/upload",
-      mode: "trusted_env_proxy",
-      auditContext: "slack-upload-file",
-    });
-    expectCompletedUpload({
-      client,
-      expected: {
-        channel_id: "C123CHAN",
-        initial_comment: "caption",
-        thread_ts: "171.222",
-      },
-    });
-    expect(hasSlackThreadParticipation("default", "C123CHAN", "171.222")).toBe(true);
-    expect(result.receipt.threadId).toBe("171.222");
-  });
-
-  it("uses explicit upload filename and title overrides when provided", async () => {
-    const client = createUploadTestClient();
-
-    await sendMessageSlack("channel:C123CHAN", "caption", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-      mediaUrl: "/tmp/threaded.png",
+      forceDocument: true,
       uploadFileName: "custom-name.bin",
       uploadTitle: "Custom Title",
+      onPlatformSendDispatch,
     });
+    await dispatchStarted.promise;
+    expect(client.files.completeUploadExternal).not.toHaveBeenCalled();
+    dispatchFinished.resolve();
+    await completionStarted.promise;
+    expect(cancelUploadBody).toHaveBeenCalledOnce();
+    expect(cleanupUploadTimeout).toHaveBeenCalledOnce();
+    await expect(Promise.race([sendPromise, Promise.resolve("pending")])).resolves.toBe("pending");
+    completionResult.resolve({ ok: true });
+    const result = await sendPromise;
 
+    expectCall(loadOutboundMediaFromUrlMock, "/tmp/threaded.png", { optimizeImages: false });
     expect(client.files.getUploadURLExternal).toHaveBeenCalledWith({
       filename: "custom-name.bin",
       length: Buffer.from("fake-image").length,
     });
-    expectCompletedUpload({
-      client,
-      expected: {},
-      file: { id: "F001", title: "Custom Title" },
+    expectCall(vi.mocked(globalThis.fetch), "https://files.slack.com/upload", { method: "POST" });
+    expectCall(buildTimeoutAbortSignal, { timeoutMs: 120_000, url: "https://files.slack.com" });
+    expectCall(fetchWithSsrFGuard, {
+      timeoutMs: 120_000,
+      signal: expect.any(AbortSignal),
+      capture: false,
     });
+    expect(onPlatformSendDispatch).toHaveBeenCalledOnce();
+    expect(events).toEqual(["byte-upload", "dispatch-start", "dispatch-end", "completion"]);
+    expectCall(client.files.completeUploadExternal, {
+      channel_id: "C123CHAN",
+      initial_comment: "caption",
+      thread_ts: "171.222",
+      files: [{ id: "F001", title: "Custom Title" }],
+    });
+    expect(hasSlackThreadParticipation("default", "C123CHAN", "171.222")).toBe(true);
+    expect(result).toMatchObject({ messageId: "F001", receipt: { threadId: "171.222" } });
   });
 
-  it("uses uploadFileName as the title fallback when uploadTitle is omitted", async () => {
-    const client = createUploadTestClient();
+  it("preserves HTTP upload URLs on an alternate Slack API origin", async () => {
+    await withServer(
+      (req, res) => {
+        expect(req).toMatchObject({ method: "POST", url: "/upload/v1/capability" });
+        req.resume();
+        res.end("ok");
+      },
+      async (baseUrl) => {
+        const alternateClient = createUploadTestClient(`${baseUrl}/api/`);
+        const onDeliveryResult = vi.fn();
+        mockUploadDestination(alternateClient, `${baseUrl}/upload/v1/capability`);
+        globalThis.fetch = originalFetch;
+        await useRealUploadGuard(originalFetch);
 
-    await sendMessageSlack("channel:C123CHAN", "caption", {
-      token: "xoxb-test",
-      cfg: SLACK_TEST_CFG,
-      client,
-      mediaUrl: "/tmp/threaded.png",
-      uploadFileName: "custom-name.bin",
+        const result = await sendUpload(alternateClient, {
+          mediaUrl: "/tmp/alternate-root.png",
+          message: "a".repeat(8_500),
+          threadTs: "171.222",
+          onDeliveryResult,
+        });
+
+        expect(
+          onDeliveryResult.mock.calls.map(([delivery]) => delivery.receipt.parts[0]?.kind),
+        ).toEqual(["media", "text"]);
+        expect(result.receipt).toMatchObject({
+          threadId: "171.222",
+          parts: [
+            { platformMessageId: "F001", kind: "media", index: 0, threadId: "171.222" },
+            { platformMessageId: "171234.567", kind: "text", index: 1, threadId: "171.222" },
+          ],
+        });
+      },
+    );
+  });
+
+  it.each<
+    [
+      string | undefined,
+      string | undefined,
+      string | undefined,
+      "private" | "Error" | "host" | "origin" | undefined,
+    ]
+  >([
+    ["https://slack-relay.example", undefined, "93.184.216.34", undefined],
+    ["https://slack-gov.com", "https://files.slack-gov.com", undefined, undefined],
+    [undefined, undefined, "198.18.0.10", undefined],
+    [undefined, undefined, "10.0.0.1", "private"],
+    [undefined, "http://files.slack.com", undefined, "Error"],
+    ["https://slack.com.", "https://files.slack-gov.com", undefined, "host"],
+    [undefined, "https://future-upload.slack.com", undefined, "host"],
+    ["http://api.example", "http://other.example", undefined, "origin"],
+  ])(
+    "enforces destination policy (API %s, upload %s, DNS %s): %s",
+    async (api, upload, lookup, failure) => {
+      const caseClient = createUploadTestClient(api);
+      if (upload) {
+        mockUploadDestination(caseClient, upload);
+      }
+      const networkFetch = vi.fn(async () => new Response("ok"));
+      if (failure === "private") {
+        vi.stubEnv("https_proxy", "http://proxy.example:8080");
+        vi.stubEnv("no_proxy", "");
+      }
+      if (failure !== "origin") {
+        await useRealUploadGuard(networkFetch, lookup);
+      }
+      const result = sendUpload(caseClient);
+      if (!failure) {
+        await result;
+        expect(networkFetch).toHaveBeenCalledOnce();
+        expect(caseClient.files.completeUploadExternal).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ channel_id: "C123CHAN" }),
+        );
+        return;
+      }
+      if (failure === "origin") {
+        await expect(result).rejects.toThrow("must match the configured Slack API origin");
+        expect(fetchWithSsrFGuard).not.toHaveBeenCalled();
+      } else {
+        const error = await result.catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(PlatformMessageNotDispatchedError);
+        expect(error).toMatchObject({
+          cause: {
+            name: failure === "host" || failure === "private" ? "SsrFBlockedError" : failure,
+          },
+        });
+      }
+      expect(networkFetch).not.toHaveBeenCalled();
+      expect(caseClient.files.completeUploadExternal).not.toHaveBeenCalled();
+    },
+  );
+
+  it("delegates upload DNS to an explicitly configured trusted environment proxy", async () => {
+    const networkFetch = vi.fn(async () => new Response("ok"));
+    await useRealUploadGuard(networkFetch, "10.0.0.1");
+    vi.stubEnv("HTTPS_PROXY", "http://proxy.example:8080");
+
+    await expect(sendUpload(client)).resolves.toMatchObject({ messageId: "F001" });
+    expect(networkFetch).toHaveBeenCalledOnce();
+    expect(client.files.completeUploadExternal).toHaveBeenCalledOnce();
+  });
+
+  it("times out a hanging presigned URL upload", async () => {
+    const closedResponse = createDeferred<void>();
+
+    await withServer(
+      (req, res) => {
+        req.resume();
+        expect(req).toMatchObject({ method: "POST", url: "/upload" });
+        res.once("close", closedResponse.resolve);
+        uploadTimeout.controller.abort(
+          Object.assign(new Error("request timed out"), { name: "TimeoutError" }),
+        );
+      },
+      async (baseUrl) => {
+        globalThis.fetch = originalFetch;
+        mockUploadDestination(client, `${baseUrl}/upload`);
+
+        await expectTransferFailure({ name: "TimeoutError" });
+
+        await closedResponse.promise;
+        expect(cleanupUploadTimeout).toHaveBeenCalledOnce();
+      },
+    );
+  });
+
+  it("rejects a non-200 byte-upload response", async () => {
+    globalThis.fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    await expectTransferFailure({ code: "HTTP_204" });
+  });
+
+  it("marks a non-timeout byte-upload transport failure as not dispatched", async () => {
+    const transportError = Object.assign(
+      new Error("https://files.slack.com/upload/v1/CAPABILITY_SENTINEL?token=QUERY_SENTINEL"),
+      { code: "ECONNRESET" },
+    );
+    globalThis.fetch = vi.fn(async () => {
+      throw transportError;
+    });
+
+    const error = await expectTransferFailure({ code: "ECONNRESET" });
+    expect(formatErrorMessage(error)).not.toContain("CAPABILITY_SENTINEL");
+    expect(formatErrorMessage(error)).not.toContain("QUERY_SENTINEL");
+    expect(cleanupUploadTimeout).toHaveBeenCalledOnce();
+  });
+
+  it("keeps completion error responses ambiguous", async () => {
+    client.files.completeUploadExternal.mockResolvedValueOnce({
+      ok: false,
+      error: "completion_failed",
+    });
+    const { error, onPlatformSendDispatch } = await captureFailure();
+    expect(error).toMatchObject({ message: "Failed to complete upload: completion_failed" });
+    expect(error).not.toBeInstanceOf(PlatformMessageNotDispatchedError);
+    expect(onPlatformSendDispatch).toHaveBeenCalledOnce();
+  });
+
+  it("uses a generic filename for a document without MIME or a name", async () => {
+    loadOutboundMediaFromUrlMock.mockResolvedValueOnce({
+      buffer: Buffer.from("fake-image"),
+      kind: "document",
+    });
+
+    await sendUpload(client, {
+      mediaUrl: "https://example.com/?attachment=artifact",
     });
 
     expect(client.files.getUploadURLExternal).toHaveBeenCalledWith({
-      filename: "custom-name.bin",
+      filename: "upload",
       length: Buffer.from("fake-image").length,
     });
-    expectCompletedUpload({
-      client,
-      expected: {},
-      file: { id: "F001", title: "custom-name.bin" },
-    });
+    expect(client.files.completeUploadExternal).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ files: [{ id: "F001", title: "upload" }] }),
+    );
   });
 });

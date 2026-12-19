@@ -1,10 +1,10 @@
-// Npm Onboard Channel Agent Assertions tests cover npm onboard channel agent assertions script behavior.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { withTempDirSync } from "../../src/test-helpers/temp-dir.js";
 
 const assertionsPath = path.resolve("scripts/e2e/lib/npm-onboard-channel-agent/assertions.mjs");
 const disableExperimentalWarning = "--disable-warning=ExperimentalWarning";
@@ -22,6 +22,36 @@ function writeConfig(home: string, channels: Record<string, unknown>): void {
   fs.writeFileSync(path.join(configDir, "openclaw.json"), JSON.stringify({ channels }));
 }
 
+function storeRef(fill: string) {
+  return { source: "store", provider: "default", id: `CHANNEL_SETUP_${fill.repeat(32)}` };
+}
+
+function writeTeamSecrets(home: string, values: Record<string, string>): void {
+  const stateDir = path.join(home, ".openclaw", "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const db = new DatabaseSync(path.join(stateDir, "openclaw.sqlite"));
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS secret_store_entries (
+        scope_kind TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        value TEXT NOT NULL,
+        deleted_at_ms INTEGER,
+        PRIMARY KEY (scope_kind, scope_id, name)
+      ) STRICT;
+    `);
+    const insert = db.prepare(
+      "INSERT OR REPLACE INTO secret_store_entries (scope_kind, scope_id, name, value) VALUES ('team', '', ?, ?)",
+    );
+    for (const [fill, value] of Object.entries(values)) {
+      insert.run(storeRef(fill).id, value);
+    }
+  } finally {
+    db.close();
+  }
+}
+
 function writeOnboardConfig(home: string): void {
   const configDir = path.join(home, ".openclaw");
   fs.mkdirSync(configDir, { recursive: true });
@@ -37,22 +67,44 @@ function writeOnboardConfig(home: string): void {
   );
 }
 
-function writeAuthProfileStoreSqlite(agentDir: string, store: unknown): void {
-  fs.mkdirSync(agentDir, { recursive: true });
-  const db = new DatabaseSync(path.join(agentDir, "openclaw-agent.sqlite"));
+function writeSharedAuthProfileStoreSqlite(home: string, store: unknown): void {
+  const stateDir = path.join(home, ".openclaw", "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const db = new DatabaseSync(path.join(stateDir, "openclaw.sqlite"));
   try {
     db.exec(`
-      CREATE TABLE IF NOT EXISTS auth_profile_store (
-        store_key TEXT NOT NULL PRIMARY KEY,
-        store_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
+      PRAGMA user_version = 13;
+      CREATE TABLE IF NOT EXISTS config_machine_state (
+        state_key TEXT NOT NULL PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
       );
     `);
     db.prepare(
       `
-        INSERT INTO auth_profile_store (store_key, store_json, updated_at)
+        INSERT INTO config_machine_state (state_key, value_json, updated_at_ms)
         VALUES (?, ?, ?)
       `,
+    ).run("authProfiles.store", JSON.stringify(store), Date.now());
+  } finally {
+    db.close();
+  }
+}
+
+function writeLegacyPrimaryAuthProfileStoreSqlite(home: string, store: unknown): void {
+  const agentDir = path.join(home, ".openclaw", "agents", "main", "agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  const db = new DatabaseSync(path.join(agentDir, "openclaw-agent.sqlite"));
+  try {
+    db.exec(`
+      CREATE TABLE auth_profile_store (
+        store_key TEXT NOT NULL PRIMARY KEY,
+        store_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+    `);
+    db.prepare(
+      "INSERT INTO auth_profile_store (store_key, store_json, updated_at) VALUES (?, ?, ?)",
     ).run("primary", JSON.stringify(store), Date.now());
   } finally {
     db.close();
@@ -101,8 +153,7 @@ function runStatusAssert(
   statusText: string,
   env: NodeJS.ProcessEnv = {},
 ) {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-status-assertions-"));
-  try {
+  return withTempDirSync({ prefix: "openclaw-status-assertions-" }, (tempDir) => {
     const channelsStatusPath = path.join(tempDir, "channels-status.json");
     const statusTextPath = path.join(tempDir, "status.txt");
     fs.writeFileSync(channelsStatusPath, JSON.stringify(channelsStatus));
@@ -115,16 +166,12 @@ function runStatusAssert(
         env: { ...process.env, ...env },
       },
     );
-  } finally {
-    fs.rmSync(tempDir, { force: true, recursive: true });
-  }
+  });
 }
 
 describe("npm onboard channel agent assertions", () => {
   it("rejects loose mock OpenAI port args", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-onboard-assertions-"));
-
-    try {
+    withTempDirSync({ prefix: "openclaw-onboard-assertions-" }, (tempDir) => {
       for (const command of ["configure-mock-model", "assert-mock-model-config"]) {
         const result = runMockModelAssert(tempDir, command, "1e3");
 
@@ -132,18 +179,94 @@ describe("npm onboard channel agent assertions", () => {
         expect(result.stderr).toContain("mock OpenAI port must be a TCP port from 1 to 65535");
         expect(result.stderr).toContain('"1e3"');
       }
+    });
+  });
+
+  it("configures and validates the canonical main agent's mock model", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-onboard-mock-agent-"));
+    const configPath = path.join(home, ".openclaw", "openclaw.json");
+
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          agents: {
+            defaults: { models: {} },
+            entries: { main: { model: "openai/gpt-5.6" } },
+          },
+          models: { providers: {} },
+        }),
+      );
+
+      expect(runMockModelAssert(home, "configure-mock-model", "18181").status).toBe(0);
+      expect(runMockModelAssert(home, "assert-mock-model-config", "18181").status).toBe(0);
+
+      const cfg = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
+        agents: {
+          entries: Record<
+            string,
+            {
+              model?: { primary?: string };
+              models?: Record<string, { agentRuntime?: { id?: string } }>;
+            }
+          >;
+        };
+      };
+      expect(cfg.agents.entries.main).toMatchObject({
+        model: { primary: "openai/gpt-5.6-luna" },
+        models: {
+          "openai/gpt-5.6-luna": { agentRuntime: { id: "openclaw" } },
+        },
+      });
     } finally {
-      fs.rmSync(tempDir, { force: true, recursive: true });
+      fs.rmSync(home, { force: true, recursive: true });
     }
   });
 
-  it("validates OpenAI env refs from the SQLite auth profile store", () => {
+  it("rejects a canonical main agent that does not use the configured mock model", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-onboard-mock-agent-"));
+    const configPath = path.join(home, ".openclaw", "openclaw.json");
+
+    try {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          agents: {
+            defaults: { models: {} },
+            entries: { main: { model: "openai/gpt-5.6" } },
+          },
+          models: { providers: {} },
+        }),
+      );
+      expect(runMockModelAssert(home, "configure-mock-model", "18181").status).toBe(0);
+
+      const cfg = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
+        agents: { entries: Record<string, { model?: { primary?: string } }> };
+      };
+      const mainAgent = cfg.agents.entries.main;
+      if (!mainAgent) {
+        throw new Error("mock configuration did not contain the main agent");
+      }
+      mainAgent.model = { primary: "openai/gpt-5.6" };
+      fs.writeFileSync(configPath, JSON.stringify(cfg));
+
+      const result = runMockModelAssert(home, "assert-mock-model-config", "18181");
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("mock agent model was not preserved");
+    } finally {
+      fs.rmSync(home, { force: true, recursive: true });
+    }
+  });
+
+  it("validates OpenAI env refs from the shared SQLite auth profile store", () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-onboard-assertions-"));
     const agentDir = path.join(tempDir, ".openclaw", "agents", "main", "agent");
 
     try {
       writeOnboardConfig(tempDir);
-      writeAuthProfileStoreSqlite(agentDir, {
+      writeSharedAuthProfileStoreSqlite(tempDir, {
         version: 1,
         profiles: {
           "openai:api-key": {
@@ -158,10 +281,31 @@ describe("npm onboard channel agent assertions", () => {
 
       expect(result.status).toBe(0);
       expect(result.stderr).toBe("");
-      expect(fs.existsSync(path.join(agentDir, "auth-profiles.json"))).toBe(false);
+      expect(fs.existsSync(agentDir)).toBe(false);
     } finally {
       fs.rmSync(tempDir, { force: true, recursive: true });
     }
+  });
+
+  it("validates OpenAI env refs from a frozen release's primary agent store", () => {
+    withTempDirSync({ prefix: "openclaw-onboard-assertions-" }, (tempDir) => {
+      writeOnboardConfig(tempDir);
+      writeLegacyPrimaryAuthProfileStoreSqlite(tempDir, {
+        version: 1,
+        profiles: {
+          "openai:api-key": {
+            type: "api_key",
+            provider: "openai",
+            keyRef: { source: "env", provider: "default", id: "OPENAI_API_KEY" },
+          },
+        },
+      });
+
+      const result = runOnboardAssert(tempDir);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
+    });
   });
 
   it("rejects auth profile stores without a usable OpenAI env ref", () => {
@@ -176,30 +320,22 @@ describe("npm onboard channel agent assertions", () => {
     ];
 
     for (const store of cases) {
-      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-onboard-assertions-"));
-      const agentDir = path.join(tempDir, ".openclaw", "agents", "main", "agent");
-
-      try {
+      withTempDirSync({ prefix: "openclaw-onboard-assertions-" }, (tempDir) => {
         writeOnboardConfig(tempDir);
-        writeAuthProfileStoreSqlite(agentDir, store);
+        writeSharedAuthProfileStoreSqlite(tempDir, store);
 
         const result = runOnboardAssert(tempDir);
 
         expect(result.status).not.toBe(0);
         expect(result.stderr).toContain("auth profile did not persist OPENAI_API_KEY env ref");
-      } finally {
-        fs.rmSync(tempDir, { force: true, recursive: true });
-      }
+      });
     }
   });
 
   it("rejects inline OpenAI keys in the SQLite auth profile store", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-onboard-assertions-"));
-    const agentDir = path.join(tempDir, ".openclaw", "agents", "main", "agent");
-
-    try {
+    withTempDirSync({ prefix: "openclaw-onboard-assertions-" }, (tempDir) => {
       writeOnboardConfig(tempDir);
-      writeAuthProfileStoreSqlite(agentDir, {
+      writeSharedAuthProfileStoreSqlite(tempDir, {
         version: 1,
         profiles: {
           "openai:api-key": {
@@ -214,42 +350,92 @@ describe("npm onboard channel agent assertions", () => {
 
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain("auth profile persisted the raw OpenAI test key");
+    });
+  });
+
+  it("permits an unrelated main-agent database", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-onboard-assertions-"));
+    const legacyAgentDir = path.join(tempDir, ".openclaw", "agents", "main", "agent");
+
+    try {
+      writeOnboardConfig(tempDir);
+      writeSharedAuthProfileStoreSqlite(tempDir, {
+        version: 1,
+        profiles: {
+          "openai:api-key": {
+            type: "api_key",
+            provider: "openai",
+            keyRef: { source: "env", provider: "default", id: "OPENAI_API_KEY" },
+          },
+        },
+      });
+      fs.mkdirSync(legacyAgentDir, { recursive: true });
+      new DatabaseSync(path.join(legacyAgentDir, "openclaw-agent.sqlite")).close();
+
+      const result = runOnboardAssert(tempDir);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
     } finally {
       fs.rmSync(tempDir, { force: true, recursive: true });
     }
   });
 
   it("validates channel tokens in their canonical config fields", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-channel-assertions-"));
-    try {
+    withTempDirSync({ prefix: "openclaw-channel-assertions-" }, (tempDir) => {
       writeConfig(tempDir, {
-        discord: { enabled: true, token: "discord-token" },
-        slack: { enabled: true, appToken: "xapp-token", botToken: "xoxb-token" },
-        telegram: { enabled: true, botToken: "telegram-token" },
+        discord: { enabled: true, token: storeRef("A") },
+        slack: { enabled: true, appToken: storeRef("B"), botToken: storeRef("C") },
+        telegram: { enabled: true, botToken: storeRef("D") },
+      });
+      writeTeamSecrets(tempDir, {
+        A: "discord-token",
+        B: "xapp-token",
+        C: "xoxb-token",
+        D: "telegram-token",
       });
 
       expect(runAssert(tempDir, "telegram", "telegram-token").status).toBe(0);
       expect(runAssert(tempDir, "discord", "discord-token").status).toBe(0);
       expect(runAssert(tempDir, "slack", "xoxb-token", "xapp-token").status).toBe(0);
-    } finally {
-      fs.rmSync(tempDir, { force: true, recursive: true });
-    }
+      expect(runAssert(tempDir, "discord", "wrong-discord-token").stderr).toContain(
+        `discord token SecretRef ${storeRef("A").id} did not store the expected token`,
+      );
+      expect(runAssert(tempDir, "slack", "xapp-token", "xoxb-token").stderr).toContain(
+        "did not store the expected token",
+      );
+    });
   });
 
   it("rejects tokens persisted on the wrong channel config field", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-channel-assertions-"));
-    try {
+    withTempDirSync({ prefix: "openclaw-channel-assertions-" }, (tempDir) => {
       writeConfig(tempDir, {
-        telegram: { enabled: true, token: "telegram-token" },
+        telegram: { enabled: true, token: storeRef("A") },
       });
 
       const result = runAssert(tempDir, "telegram", "telegram-token");
 
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain("telegram config did not persist botToken");
-    } finally {
-      fs.rmSync(tempDir, { force: true, recursive: true });
-    }
+    });
+  });
+
+  it("rejects plaintext channel tokens in config", () => {
+    withTempDirSync({ prefix: "openclaw-channel-assertions-" }, (tempDir) => {
+      writeConfig(tempDir, {
+        telegram: { enabled: true, botToken: "telegram-token" },
+      });
+      const result = runAssert(tempDir, "telegram", "telegram-token");
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("did not persist botToken as a store SecretRef");
+
+      writeConfig(tempDir, {
+        telegram: { enabled: true, botToken: storeRef("A"), note: "telegram-token" },
+      });
+      const leaked = runAssert(tempDir, "telegram", "telegram-token");
+      expect(leaked.status).not.toBe(0);
+      expect(leaked.stderr).toContain("telegram config persisted the plaintext botToken");
+    });
   });
 
   it("validates configured channels in the plain status Channels section", () => {

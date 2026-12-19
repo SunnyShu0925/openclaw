@@ -1,12 +1,43 @@
-// Message receipt tests cover receipt state and acknowledgement metadata for channel messages.
 import { describe, expect, it } from "vitest";
 import {
   createMessageReceiptFromOutboundResults,
   listMessageReceiptPlatformIds,
   resolveMessageReceiptPrimaryId,
+  resolveReceiptSourceId,
 } from "./receipt.js";
+import type { MessageReceipt } from "./types.js";
+
+function nestedReceipt(id: string, threadId: string, sentAt: number) {
+  return {
+    receipt: {
+      platformMessageIds: [id],
+      parts: [{ platformMessageId: id, kind: "text" as const, index: 0 }],
+      threadId,
+      sentAt,
+    },
+  };
+}
 
 describe("createMessageReceiptFromOutboundResults", () => {
+  it("excludes explicit no-send results from identity and aggregate receipt evidence", () => {
+    const notSent = {
+      outcome: "not_sent" as const,
+      messageId: "not-a-delivery",
+      receipt: createMessageReceiptFromOutboundResults({
+        results: [{ messageId: "stale-id" }],
+        threadId: "stale-thread",
+      }),
+    };
+    const receipt = createMessageReceiptFromOutboundResults({
+      results: [notSent, { messageId: "accepted" }],
+    });
+    expect(resolveReceiptSourceId(notSent)).toBeUndefined();
+    expect(receipt.platformMessageIds).toEqual(["accepted"]);
+    expect(receipt.parts.map((part) => part.platformMessageId)).toEqual(["accepted"]);
+    expect(receipt.threadId).toBeUndefined();
+    expect(receipt.raw?.[0]).toBe(notSent);
+  });
+
   it("builds a multi-part receipt from outbound delivery results", () => {
     const receipt = createMessageReceiptFromOutboundResults({
       results: [
@@ -18,72 +49,129 @@ describe("createMessageReceiptFromOutboundResults", () => {
       replyToId: "reply-1",
       sentAt: 123,
     });
+    expect(receipt).toMatchObject({
+      primaryPlatformMessageId: "m1",
+      platformMessageIds: ["m1", "m2"],
+      threadId: "topic-1",
+      replyToId: "reply-1",
+      sentAt: 123,
+      parts: [
+        { platformMessageId: "m1", kind: "text", index: 0 },
+        { platformMessageId: "m2", kind: "text", index: 1 },
+      ],
+    });
+  });
 
-    expect(receipt.primaryPlatformMessageId).toBe("m1");
-    expect(receipt.platformMessageIds).toEqual(["m1", "m2"]);
-    expect(receipt.threadId).toBe("topic-1");
-    expect(receipt.replyToId).toBe("reply-1");
-    expect(receipt.sentAt).toBe(123);
-    expect(
-      receipt.parts.map(({ platformMessageId, kind, index }) => ({
+  it("keeps routing metadata without a message id out of platform identity", () => {
+    const result = {
+      channel: "demo",
+      chatId: "route-only",
+      channelId: "route-only",
+      roomId: "route-only",
+      conversationId: "route-only",
+      toJid: "route-only",
+      target: { kind: "channel" as const, id: "route-only" },
+    };
+    const receipt = createMessageReceiptFromOutboundResults({ results: [result], sentAt: 123 });
+
+    expect(receipt.primaryPlatformMessageId).toBeUndefined();
+    expect(receipt.platformMessageIds).toEqual([]);
+    expect(receipt.parts).toEqual([]);
+    expect(receipt.raw).toEqual([result]);
+  });
+
+  it("keeps observed non-replies through serialization and inherits the route for unknown parts", () => {
+    const observed: MessageReceipt = {
+      platformMessageIds: ["a", "b"],
+      parts: ["a", "b"].map((platformMessageId, index) => ({
         platformMessageId,
-        kind,
         index,
+        kind: "text",
+        nativeReplyAbsent: true,
       })),
-    ).toEqual([
-      { platformMessageId: "m1", kind: "text", index: 0 },
-      { platformMessageId: "m2", kind: "text", index: 1 },
+      sentAt: 123,
+    };
+    const aggregate = createMessageReceiptFromOutboundResults({ results: [{ receipt: observed }] });
+    const serialized = JSON.stringify(aggregate);
+    const restored: MessageReceipt = JSON.parse(serialized);
+    expect(restored.parts.map((part) => [part.platformMessageId, part.nativeReplyAbsent])).toEqual([
+      ["a", true],
+      ["b", true],
+    ]);
+    const legacy = createMessageReceiptFromOutboundResults({
+      results: ["c", "d"].map((messageId) => ({ channel: "zalouser", messageId })),
+    });
+    const receipt = createMessageReceiptFromOutboundResults({
+      results: [{ receipt: restored }, { receipt: legacy }],
+      replyToId: "431",
+    });
+    expect(receipt.replyToId).toBe("431");
+    expect(receipt.parts.map((part) => [part.platformMessageId, part.replyToId])).toEqual([
+      ["a", undefined],
+      ["b", undefined],
+      ["c", "431"],
+      ["d", "431"],
     ]);
   });
 
-  it("uses alternate platform ids when messageId is unavailable", () => {
+  it("does not fabricate platform ids from iMessage bridge placeholders", () => {
+    const result = { channel: "imessage", messageId: "ok" };
+    const receiptMetadata = { replyToId: "source-1" };
+    const adapterReceipt = {
+      platformMessageIds: [],
+      parts: [],
+      sentAt: 123,
+      ...receiptMetadata,
+    };
     const receipt = createMessageReceiptFromOutboundResults({
-      results: [{ channel: "whatsapp", messageId: "", toJid: "jid-1" }],
+      results: [{ ...result, receipt: adapterReceipt }],
+    });
+    expect(receipt).toMatchObject({
+      ...receiptMetadata,
+      platformMessageIds: [],
+      parts: [],
       sentAt: 123,
     });
-
-    expect(receipt.primaryPlatformMessageId).toBe("jid-1");
-    expect(receipt.platformMessageIds).toEqual(["jid-1"]);
+    expect(receipt.primaryPlatformMessageId).toBeUndefined();
   });
 
-  it("preserves nested platform receipts before falling back to delivery ids", () => {
+  it("keeps conflicting provider threads on parts and omits the aggregate thread", () => {
+    const receipt = createMessageReceiptFromOutboundResults({
+      results: [
+        nestedReceipt("m1", "canonical-thread-1", 123),
+        nestedReceipt("m2", "canonical-thread-2", 124),
+      ],
+      threadId: "requested-thread",
+    });
+    expect(receipt.threadId).toBeUndefined();
+    expect(receipt.parts.map((part) => part.threadId)).toEqual([
+      "canonical-thread-1",
+      "canonical-thread-2",
+    ]);
+  });
+
+  it("preserves mixed nested reply metadata when the route has a reply target", () => {
     const receipt = createMessageReceiptFromOutboundResults({
       results: [
         {
-          channel: "telegram",
-          messageId: "top-level-ignored",
+          channel: "discord",
+          messageId: "m2",
           receipt: {
-            primaryPlatformMessageId: "platform-1",
-            platformMessageIds: ["platform-1", "platform-2"],
+            primaryPlatformMessageId: "m1",
+            platformMessageIds: ["m1", "m2"],
             parts: [
-              { platformMessageId: "platform-1", kind: "text", index: 0 },
-              { platformMessageId: "platform-2", kind: "media", index: 1 },
+              { platformMessageId: "m1", kind: "text", index: 0, replyToId: "reply-1" },
+              { platformMessageId: "m2", kind: "text", index: 1 },
             ],
-            threadId: "native-thread",
+            replyToId: "reply-1",
             sentAt: 123,
           },
         },
-        { channel: "telegram", messageId: "fallback-1" },
       ],
-      kind: "text",
-      sentAt: 456,
+      replyToId: "reply-1",
     });
-
-    expect(receipt.primaryPlatformMessageId).toBe("platform-1");
-    expect(receipt.platformMessageIds).toEqual(["platform-1", "platform-2", "fallback-1"]);
-    expect(
-      receipt.parts.map(({ platformMessageId, kind, index }) => ({
-        platformMessageId,
-        kind,
-        index,
-      })),
-    ).toEqual([
-      { platformMessageId: "platform-1", kind: "text", index: 0 },
-      { platformMessageId: "platform-2", kind: "media", index: 1 },
-      { platformMessageId: "fallback-1", kind: "text", index: 1 },
-    ]);
-    expect(receipt.threadId).toBe("native-thread");
-    expect(receipt.sentAt).toBe(456);
+    expect(receipt.replyToId).toBe("reply-1");
+    expect(receipt.parts.map((part) => part.replyToId)).toEqual(["reply-1", undefined]);
   });
 
   it("normalizes receipt ids for compatibility edges", () => {
@@ -93,7 +181,6 @@ describe("createMessageReceiptFromOutboundResults", () => {
       parts: [],
       sentAt: 123,
     };
-
     expect(listMessageReceiptPlatformIds(receipt)).toEqual(["m1", "m2"]);
     expect(resolveMessageReceiptPrimaryId(receipt)).toBe("m1");
   });

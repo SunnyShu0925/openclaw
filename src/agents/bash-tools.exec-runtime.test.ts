@@ -1,746 +1,643 @@
-/**
- * Exec runtime tests.
- * Covers target resolution, cursor mode tracking, exit outcome classification,
- * system events, and process lifecycle behavior.
- */
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_SAFE_TIMEOUT_DELAY_MS } from "../utils/timer-delay.js";
+import fs from "node:fs/promises";
+import { expectDefined } from "@openclaw/normalization-core";
+import { Type } from "typebox";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../test/helpers/promise.js";
+import {
+  onInternalDiagnosticEvent,
+  resetDiagnosticEventsForTest,
+  type DiagnosticEventMetadata,
+  type DiagnosticEventPayload,
+} from "../infra/diagnostic-events.js";
+import { captureExecRequestOwners, withExecRequestTurn } from "../infra/exec-request-context.js";
+import {
+  prepareGatewaySuspend,
+  resetGatewaySuspendCoordinatorForLifecycleRestart,
+  resumeGatewaySuspend,
+} from "../infra/gateway-suspend-coordinator.js";
+import { inspectors } from "../infra/gateway-suspend-coordinator.test-support.js";
+import { sanitizeHostExecEnv, setGatewayCredentialEnvKeys } from "../infra/host-env-security.js";
+import type { RunExit, SpawnInput } from "../process/supervisor/types.js";
+import { createCodingToolsGatewayCaller } from "./agent-tools.caller.js";
+import {
+  getActiveBackgroundExecSessionCount,
+  getFinishedSession,
+  markBackgrounded,
+} from "./bash-process-registry.js";
+import { resetProcessRegistryForTests } from "./bash-process-registry.test-support.js";
+import { runExecFixture as runTestExecProcess } from "./bash-tools.exec-fixture.test-support.js";
+import { createRunExit, runtimeManagedRun } from "./bash-tools.exec-runtime.test-support.js";
+import type { BashSandboxConfig } from "./bash-tools.shared.js";
+import { resolveConversationCapabilityProfile } from "./conversation-capability-profile.js";
+import {
+  getGatewayToolCallerIdentity,
+  withGatewayToolCallerIdentity,
+} from "./tools/gateway-caller-context.js";
 
-const requestHeartbeatMock = vi.hoisted(() => vi.fn());
-const enqueueSystemEventMock = vi.hoisted(() => vi.fn());
-const supervisorMock = vi.hoisted(() => ({
-  spawn: vi.fn(),
+// mock-isolation: Process lifecycle tests use synthetic destinations; durable notification behavior has its own owner suite.
+vi.mock("../config/sessions/session-accessor.sqlite-entry.js", () => ({
+  patchSessionEntryCore: async () => null,
 }));
-
-vi.mock("../infra/heartbeat-wake.js", () => ({
-  requestHeartbeat: requestHeartbeatMock,
+const enqueueSessionEventMock = vi.hoisted(() => vi.fn());
+const enqueueSystemEventWithReceiptMock = vi.hoisted(() => vi.fn());
+const supervisorMock = vi.hoisted(() => ({ spawn: vi.fn() }));
+let unsubscribeDiagnostics: (() => void) | undefined;
+// mock-isolation: Control completion receipts without starting session turns in process tests.
+vi.mock("../auto-reply/reply/session-event-handoff.js", () => ({
+  captureSessionEventTargetForHost: async (agentId: string, sessionKey: string) => ({
+    agentId,
+    sessionKey,
+    sessionId: sessionKey,
+    storePath: "/synthetic/sessions.json",
+    generation: "test",
+  }),
+}));
+// mock-isolation: Process tests own receipt cancellation, not session-turn batching.
+vi.mock("../auto-reply/reply/session-event-batch.js", () => ({
+  enqueueBatchedSessionEventForHost: enqueueSessionEventMock,
+}));
+// mock-isolation: Owed-result storage has its own owner suite; these destinations have no store.
+vi.mock("../sessions/owed.js", () => ({
+  owe: async () => {},
+  readPendingOwed: async () => undefined,
+  withhold: async () => {},
 }));
 
 vi.mock("../infra/system-events.js", () => ({
-  enqueueSystemEvent: enqueueSystemEventMock,
+  enqueueSystemEventWithReceipt: enqueueSystemEventWithReceiptMock,
 }));
 
-vi.mock("../process/supervisor/index.js", () => ({
-  getProcessSupervisor: () => ({
-    spawn: supervisorMock.spawn,
-  }),
-}));
-
-let markBackgrounded: typeof import("./bash-process-registry.js").markBackgrounded;
-let buildExecExitOutcome: typeof import("./bash-tools.exec-runtime.js").buildExecExitOutcome;
-let detectCursorKeyMode: typeof import("./bash-tools.exec-runtime.js").detectCursorKeyMode;
-let formatExecFailureReason: typeof import("./bash-tools.exec-runtime.js").formatExecFailureReason;
-let renderExecUpdateText: typeof import("./bash-tools.exec-runtime.js").renderExecUpdateText;
-let resolveExecTarget: typeof import("./bash-tools.exec-runtime.js").resolveExecTarget;
-let runExecProcess: typeof import("./bash-tools.exec-runtime.js").runExecProcess;
-
-beforeAll(async () => {
-  ({ markBackgrounded } = await import("./bash-process-registry.js"));
-  ({
-    buildExecExitOutcome,
-    detectCursorKeyMode,
-    formatExecFailureReason,
-    renderExecUpdateText,
-    resolveExecTarget,
-    runExecProcess,
-  } = await import("./bash-tools.exec-runtime.js"));
-});
+// mock-isolation: Control child-process settlement without spawning real processes.
+vi.mock("../process/supervisor/index.js", () => ({ getProcessSupervisor: () => supervisorMock }));
 
 beforeEach(() => {
-  requestHeartbeatMock.mockClear();
-  enqueueSystemEventMock.mockClear();
+  resetGatewaySuspendCoordinatorForLifecycleRestart();
+  resetProcessRegistryForTests();
+  enqueueSessionEventMock.mockReset().mockReturnValue({
+    id: "exec-event",
+    cancel: vi.fn(() => true),
+    settled: Promise.resolve({ status: "completed", executionStarted: true, delivered: false }),
+  });
+  enqueueSystemEventWithReceiptMock.mockReset().mockReturnValue(vi.fn(() => true));
   supervisorMock.spawn.mockReset();
 });
 
-function expectExecTarget(
-  actual: ReturnType<typeof resolveExecTarget>,
-  expected: {
-    configuredTarget: string;
-    requestedTarget: string | null;
-    selectedTarget: string;
-    effectiveHost: string;
-  },
+afterEach(() => {
+  resetProcessRegistryForTests();
+  unsubscribeDiagnostics?.();
+  unsubscribeDiagnostics = undefined;
+});
+
+const sandboxDirectories = {
+  containerName: "sandbox",
+  workspaceDir: "/workspace",
+  containerWorkdir: "/workspace",
+};
+const nextImmediate = () =>
+  new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+const sandboxSpec = (finalizeToken?: string) => ({
+  argv: ["sandbox-command"],
+  env: {},
+  stdinMode: "pipe-closed" as const,
+  ...(finalizeToken ? { finalizeToken } : {}),
+});
+
+function managedExit(
+  input: SpawnInput,
+  exit: () => Promise<RunExit>,
+  stdout = "",
+  runId = "run-1",
 ) {
-  expect(actual.configuredTarget).toBe(expected.configuredTarget);
-  expect(actual.requestedTarget).toBe(expected.requestedTarget);
-  expect(actual.selectedTarget).toBe(expected.selectedTarget);
-  expect(actual.effectiveHost).toBe(expected.effectiveHost);
+  if (stdout) {
+    input.onStdout?.(stdout);
+  }
+  const activity = { resultSettled: false, lastOutputAtMs: Date.now() };
+  return {
+    activity,
+    runId,
+    pid: 123,
+    startedAtMs: Date.now(),
+    cancel: vi.fn(),
+    wait: async () => {
+      try {
+        return await exit();
+      } finally {
+        activity.resultSettled = true;
+      }
+    },
+  };
+}
+
+function captureCompletions(sessionKey?: string) {
+  const events: Extract<DiagnosticEventPayload, { type: "exec.process.completed" }>[] = [];
+  const metadata = new Map<DiagnosticEventPayload, DiagnosticEventMetadata>();
+  unsubscribeDiagnostics = onInternalDiagnosticEvent((event, meta) => {
+    if (
+      event.type === "exec.process.completed" &&
+      (!sessionKey || event.sessionKey === sessionKey)
+    ) {
+      events.push(event);
+      metadata.set(event, meta);
+    }
+  });
+  return { events, metadata };
+}
+
+function prepareSuspension(requestId: string) {
+  const inspect = inspectors({ getBackgroundExecSessions: getActiveBackgroundExecSessionCount });
+  return prepareGatewaySuspend({
+    requestId,
+    pauseScheduling: vi.fn(),
+    resumeScheduling: vi.fn(),
+    inspect,
+  });
 }
 
 function requireSystemEventCall(): [string, Record<string, unknown>] {
-  const call = enqueueSystemEventMock.mock.calls[0];
-  if (!call) {
-    throw new Error("expected system event call");
-  }
-  return call as [string, Record<string, unknown>];
+  return expectDefined(enqueueSessionEventMock.mock.calls[0], "expected system event call") as [
+    string,
+    Record<string, unknown>,
+  ];
 }
 
-function requireHeartbeatCall(): Record<string, unknown> {
-  const call = requestHeartbeatMock.mock.calls[0];
-  if (!call) {
-    throw new Error("expected heartbeat call");
-  }
-  return call[0] as Record<string, unknown>;
-}
-
-describe("detectCursorKeyMode", () => {
-  it("returns null when no toggle found", () => {
-    expect(detectCursorKeyMode("hello world")).toBe(null);
-    expect(detectCursorKeyMode("")).toBe(null);
-  });
-
-  it("detects smkx (application mode)", () => {
-    expect(detectCursorKeyMode("\x1b[?1h")).toBe("application");
-    expect(detectCursorKeyMode("\x1b[?1h\x1b=")).toBe("application");
-    expect(detectCursorKeyMode("before \x1b[?1h after")).toBe("application");
-  });
-
-  it("detects rmkx (normal mode)", () => {
-    expect(detectCursorKeyMode("\x1b[?1l")).toBe("normal");
-    expect(detectCursorKeyMode("\x1b[?1l\x1b>")).toBe("normal");
-    expect(detectCursorKeyMode("before \x1b[?1l after")).toBe("normal");
-  });
-
-  it("last toggle wins when both present", () => {
-    // smkx first, then rmkx - should be normal
-    expect(detectCursorKeyMode("\x1b[?1h\x1b[?1l")).toBe("normal");
-    // rmkx first, then smkx - should be application
-    expect(detectCursorKeyMode("\x1b[?1l\x1b[?1h")).toBe("application");
-    // Multiple toggles - last one wins
-    expect(detectCursorKeyMode("\x1b[?1h\x1b[?1l\x1b[?1h")).toBe("application");
-  });
-});
-
-describe("resolveExecTarget", () => {
-  it("keeps implicit auto on sandbox when a sandbox runtime is available", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "auto",
-        elevatedRequested: false,
-        sandboxAvailable: true,
-      }),
-      {
-        configuredTarget: "auto",
-        requestedTarget: null,
-        selectedTarget: "auto",
-        effectiveHost: "sandbox",
-      },
-    );
-  });
-
-  it("keeps implicit auto on gateway when no sandbox runtime is available", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "auto",
-        elevatedRequested: false,
-        sandboxAvailable: false,
-      }),
-      {
-        configuredTarget: "auto",
-        requestedTarget: null,
-        selectedTarget: "auto",
-        effectiveHost: "gateway",
-      },
-    );
-  });
-
-  it("allows per-call host=node override when configured host is auto", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "auto",
-        requestedTarget: "node",
-        elevatedRequested: false,
-        sandboxAvailable: false,
-      }),
-      {
-        configuredTarget: "auto",
-        requestedTarget: "node",
-        selectedTarget: "node",
-        effectiveHost: "node",
-      },
-    );
-  });
-
-  it("allows per-call host=gateway override when configured host is auto and no sandbox", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "auto",
-        requestedTarget: "gateway",
-        elevatedRequested: false,
-        sandboxAvailable: false,
-      }),
-      {
-        configuredTarget: "auto",
-        requestedTarget: "gateway",
-        selectedTarget: "gateway",
-        effectiveHost: "gateway",
-      },
-    );
-  });
-
-  it("rejects per-call host=gateway override from auto when sandbox is available", () => {
-    expect(() =>
-      resolveExecTarget({
-        configuredTarget: "auto",
-        requestedTarget: "gateway",
-        elevatedRequested: false,
-        sandboxAvailable: true,
-      }),
-    ).toThrow(
-      "exec host not allowed (requested gateway; configured host is auto; set tools.exec.host=gateway to allow this override).",
-    );
-  });
-
-  it("rejects per-call host=node override from auto when sandbox is available", () => {
-    expect(() =>
-      resolveExecTarget({
-        configuredTarget: "auto",
-        requestedTarget: "node",
-        elevatedRequested: false,
-        sandboxAvailable: true,
-      }),
-    ).toThrow(
-      "exec host not allowed (requested node; configured host is auto; set tools.exec.host=node to allow this override).",
-    );
-  });
-
-  it("allows per-call host=sandbox override when configured host is auto", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "auto",
-        requestedTarget: "sandbox",
-        elevatedRequested: false,
-        sandboxAvailable: true,
-      }),
-      {
-        configuredTarget: "auto",
-        requestedTarget: "sandbox",
-        selectedTarget: "sandbox",
-        effectiveHost: "sandbox",
-      },
-    );
-  });
-
-  it("rejects cross-host override when configured target is a concrete host", () => {
-    expect(() =>
-      resolveExecTarget({
-        configuredTarget: "node",
-        requestedTarget: "gateway",
-        elevatedRequested: false,
-        sandboxAvailable: false,
-      }),
-    ).toThrow(
-      "exec host not allowed (requested gateway; configured host is node; set tools.exec.host=gateway or auto to allow this override).",
-    );
-  });
-
-  it("allows explicit auto request when configured host is auto", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "auto",
-        requestedTarget: "auto",
-        elevatedRequested: false,
-        sandboxAvailable: true,
-      }),
-      {
-        configuredTarget: "auto",
-        requestedTarget: "auto",
-        selectedTarget: "auto",
-        effectiveHost: "sandbox",
-      },
-    );
-  });
-
-  it("requires an exact match for non-auto configured targets", () => {
-    expect(() =>
-      resolveExecTarget({
-        configuredTarget: "gateway",
-        requestedTarget: "auto",
-        elevatedRequested: false,
-        sandboxAvailable: true,
-      }),
-    ).toThrow(
-      "exec host not allowed (requested auto; configured host is gateway; set tools.exec.host=auto to allow this override).",
-    );
-  });
-
-  it("allows exact node matches", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "node",
-        requestedTarget: "node",
-        elevatedRequested: false,
-        sandboxAvailable: true,
-      }),
-      {
-        configuredTarget: "node",
-        requestedTarget: "node",
-        selectedTarget: "node",
-        effectiveHost: "node",
-      },
-    );
-  });
-
-  it("forces elevated requests onto the gateway host when configured target is auto", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "auto",
-        requestedTarget: "sandbox",
-        elevatedRequested: true,
-        sandboxAvailable: true,
-      }),
-      {
-        configuredTarget: "auto",
-        requestedTarget: "sandbox",
-        selectedTarget: "gateway",
-        effectiveHost: "gateway",
-      },
-    );
-  });
-
-  it("keeps explicit node override under elevated requests when configured target is auto", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "auto",
-        requestedTarget: "node",
-        elevatedRequested: true,
-        sandboxAvailable: false,
-      }),
-      {
-        configuredTarget: "auto",
-        requestedTarget: "node",
-        selectedTarget: "node",
-        effectiveHost: "node",
-      },
-    );
-  });
-
-  it("honours node target for elevated requests when configured target is node", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "node",
-        requestedTarget: "node",
-        elevatedRequested: true,
-        sandboxAvailable: false,
-      }),
-      {
-        configuredTarget: "node",
-        requestedTarget: "node",
-        selectedTarget: "node",
-        effectiveHost: "node",
-      },
-    );
-  });
-
-  it("routes to node for elevated when configured=node and no per-call override", () => {
-    expectExecTarget(
-      resolveExecTarget({
-        configuredTarget: "node",
-        elevatedRequested: true,
-        sandboxAvailable: false,
-      }),
-      {
-        configuredTarget: "node",
-        requestedTarget: null,
-        selectedTarget: "node",
-        effectiveHost: "node",
-      },
-    );
-  });
-
-  it("rejects mismatched requestedTarget under elevated+node", () => {
-    expect(() =>
-      resolveExecTarget({
-        configuredTarget: "node",
-        requestedTarget: "gateway",
-        elevatedRequested: true,
-        sandboxAvailable: false,
-      }),
-    ).toThrow(
-      "exec host not allowed (requested gateway; configured host is node; set tools.exec.host=gateway or auto to allow this override).",
-    );
-  });
-});
-
-describe("renderExecUpdateText", () => {
-  it("uses a non-empty placeholder when an exec update has no output", () => {
-    expect(renderExecUpdateText({ tailText: "", warnings: [] })).toBe("(no output)");
-  });
-
-  it("preserves non-empty exec output", () => {
-    expect(renderExecUpdateText({ tailText: "hello", warnings: [] })).toBe("hello");
-  });
-
-  it("keeps warnings while still avoiding empty output text", () => {
-    expect(renderExecUpdateText({ tailText: "", warnings: ["Warning: retrying"] })).toBe(
-      "Warning: retrying\n\n(no output)",
-    );
-  });
-
-  it("combines warnings with non-empty output", () => {
-    expect(renderExecUpdateText({ tailText: "hello", warnings: ["Warning: retrying"] })).toBe(
-      "Warning: retrying\n\nhello",
-    );
-  });
-});
-
-describe("exec notifyOnExit suppression", () => {
-  async function runBackgroundedExit(params: {
-    reason: "manual-cancel" | "overall-timeout";
-    stdout?: string;
-  }) {
-    supervisorMock.spawn.mockImplementationOnce(
-      async (input: { onStdout?: (chunk: string) => void }) => {
-        if (params.stdout) {
-          input.onStdout?.(params.stdout);
-        }
-        return {
-          runId: "run-1",
-          startedAtMs: Date.now(),
-          pid: 123,
-          wait: async () => {
-            await new Promise((resolve) => {
-              setImmediate(resolve);
-            });
-            return {
-              reason: params.reason,
-              exitCode: null,
-              exitSignal: "SIGKILL",
-              durationMs: 10,
-              stdout: "",
-              stderr: "",
-              timedOut: params.reason === "overall-timeout",
-              noOutputTimedOut: false,
-            };
-          },
-          cancel: vi.fn(),
-        };
-      },
-    );
-
-    const run = await runExecProcess({
-      command: "sleep 999",
-      workdir: "/tmp",
-      env: {},
-      usePty: false,
-      warnings: [],
-      maxOutput: 1000,
-      pendingMaxOutput: 1000,
-      notifyOnExit: true,
-      notifyOnExitEmptySuccess: false,
-      sessionKey: "agent:main:main",
-      timeoutSec: null,
+describe("sandbox exec preparation failures", () => {
+  it("does not start PTY fallback after cancellation during final admission", async () => {
+    const controller = new AbortController();
+    let checks = 0;
+    supervisorMock.spawn.mockImplementation(async (input: SpawnInput) => {
+      if (input.mode === "pty") {
+        throw new Error("PTY unavailable");
+      }
+      return runtimeManagedRun(input);
     });
-    markBackgrounded(run.session);
-    return await run.promise;
+
+    await expect(
+      runTestExecProcess({
+        usePty: true,
+        startupSignal: controller.signal,
+        beforeSpawn: async () => {
+          if (++checks === 2) {
+            controller.abort(new Error("cancelled during admission"));
+          }
+          return undefined;
+        },
+      }),
+    ).rejects.toThrow("cancelled during admission");
+
+    expect(supervisorMock.spawn).toHaveBeenCalledOnce();
+    expect(checks).toBe(2);
+  });
+
+  it("executes a prepared settle tool through process spawn", async () => {
+    const sessionKey = "agent:main:settle-exec";
+    const sourceSessionKey = "agent:main:subagent:child";
+    const profile = resolveConversationCapabilityProfile({ sessionKey, agentId: "main" });
+    const wrap = createCodingToolsGatewayCaller({
+      agentId: "main",
+      sessionKey,
+      capabilityProfile: {
+        ...profile,
+        policy: { ...profile.policy, requesterPolicySource: "completion-handoff" },
+      },
+      options: {
+        trustedInternalHandoff: {
+          kind: "subagent-completion",
+          sourceSessionKey,
+          targetSessionKey: sessionKey,
+          targetSessionId: "settle-parent",
+          provider: "openai",
+          model: "test-model",
+          settleBatch: {
+            sourceSessionKeys: [sourceSessionKey],
+            isCurrent: () => true,
+          },
+        },
+      },
+    });
+    const effect = vi.fn();
+    supervisorMock.spawn.mockImplementationOnce(async (input: SpawnInput) => {
+      await Promise.resolve();
+      input.assertCurrent?.();
+      effect();
+      return runtimeManagedRun(input);
+    });
+    const tool = wrap({
+      name: "exec",
+      label: "Exec",
+      description: "Synthetic exec using the production process boundary",
+      parameters: Type.Object({}),
+      execute: async () => {
+        const process = await runTestExecProcess();
+        return { content: [], details: await process.promise };
+      },
+    });
+    const pending = withGatewayToolCallerIdentity(
+      { agentId: "main", sessionKey, receiptAuthority: () => true },
+      () =>
+        expectDefined(tool.execute, "Expected the prepared settle exec tool")("settle-exec", {}),
+    );
+    await expect(pending).resolves.toMatchObject({ details: { status: "completed" } });
+    expect(effect).toHaveBeenCalledOnce();
+    expect(supervisorMock.spawn).toHaveBeenCalledOnce();
+  });
+
+  it("keeps turn authority out of process lifetime while preserving foreground updates", async () => {
+    const exit = createDeferred<RunExit>();
+    const identity = {
+      agentId: "main",
+      sessionKey: "agent:main:exec-lifetime",
+      signedAgentRuntimeIdentityToken: "synthetic-turn-identity",
+    };
+    const spawnIdentity = vi.fn();
+    const updateIdentity = vi.fn();
+    const settledIdentity = vi.fn();
+    const beforeSpawn = vi.fn(async () => {
+      expect(getGatewayToolCallerIdentity()).toMatchObject(identity);
+      return undefined;
+    });
+    let stdout: SpawnInput["onStdout"];
+    supervisorMock.spawn.mockImplementationOnce(async (input: SpawnInput) => {
+      spawnIdentity(getGatewayToolCallerIdentity());
+      stdout = input.onStdout;
+      stdout?.("foreground output\n");
+      return { ...runtimeManagedRun(input), wait: () => exit.promise };
+    });
+
+    const run = await withGatewayToolCallerIdentity(identity, () =>
+      runTestExecProcess({
+        beforeSpawn,
+        onUpdate: () => updateIdentity(getGatewayToolCallerIdentity()),
+        onSettledBeforeNotify: () => settledIdentity(getGatewayToolCallerIdentity()),
+      }),
+    );
+    run.disableUpdates();
+    stdout?.("background output\n");
+    exit.resolve(createRunExit());
+    const outcome = await run.promise;
+
+    expect(beforeSpawn).toHaveBeenCalledOnce();
+    expect(updateIdentity).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(identity));
+    expect(outcome.aggregated).toBe("foreground output\nbackground output");
+    expect(spawnIdentity).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(settledIdentity).toHaveBeenCalledExactlyOnceWith(undefined);
+  });
+
+  it("rejects a sandbox without a backend-owned exec specification", async () => {
+    await expect(runTestExecProcess({ sandbox: sandboxDirectories })).rejects.toThrow(
+      "sandbox backend does not provide buildExecSpec",
+    );
+
+    expect(supervisorMock.spawn).not.toHaveBeenCalled();
+  });
+
+  it("settles the registered session once when sandbox authorization fails before spawn", async () => {
+    const registry = await import("./bash-process-registry.js");
+    const sessionIds = await import("./bash-process-id.js");
+    const sessionId = "sandbox-preparation-failure";
+    using _ = vi.spyOn(sessionIds, "createProcessSessionId").mockReturnValue(sessionId);
+    const preparation = createDeferred<ReturnType<typeof sandboxSpec>>();
+    const finalizeExec = vi.fn<NonNullable<BashSandboxConfig["finalizeExec"]>>(async () => {});
+    const onSettledBeforeNotify = vi.fn();
+    const { events } = captureCompletions("agent:main:sandbox-preparation");
+    const failure = new Error("approval directory changed");
+    const beforeSpawn = vi.fn(async () => {
+      throw failure;
+    });
+
+    const pending = runTestExecProcess({
+      sandbox: {
+        ...sandboxDirectories,
+        buildExecSpec: async () => await preparation.promise,
+        finalizeExec,
+      },
+      sessionKey: "agent:main:sandbox-preparation",
+      onSettledBeforeNotify,
+      beforeSpawn,
+    });
+
+    expect(registry.getSession(sessionId)).toMatchObject({ exited: false });
+    expect(beforeSpawn).not.toHaveBeenCalled();
+    preparation.resolve(sandboxSpec());
+    await expect(pending).rejects.toBe(failure);
+    await nextImmediate();
+
+    expect(finalizeExec).toHaveBeenCalledOnce();
+    expect(beforeSpawn).toHaveBeenCalledOnce();
+    expect(supervisorMock.spawn).not.toHaveBeenCalled();
+    expect(registry.getSession(sessionId)).toBeUndefined();
+    expect(onSettledBeforeNotify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ status: "failed", failureKind: "runtime-error" }),
+    );
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: "exec.process.completed",
+        target: "sandbox",
+        mode: "child",
+        outcome: "failed",
+        failureKind: "runtime-error",
+        timedOut: false,
+        sessionKey: "agent:main:sandbox-preparation",
+      }),
+    ]);
+  });
+});
+
+it("keeps suspension busy until failed cleanup settles after a process timeout", async () => {
+  const exit = createDeferred<RunExit>();
+  const finalization = createDeferred();
+  const finalizeExec = vi.fn<NonNullable<BashSandboxConfig["finalizeExec"]>>(
+    async () => await finalization.promise,
+  );
+  let producer: SpawnInput | undefined;
+  supervisorMock.spawn.mockImplementationOnce(async (input: SpawnInput) => {
+    producer = input;
+    return managedExit(input, () => exit.promise, "sandbox output\n", "sandbox-run");
+  });
+
+  const run = await runTestExecProcess({
+    sandbox: {
+      ...sandboxDirectories,
+      buildExecSpec: async () => sandboxSpec("sandbox-token"),
+      finalizeExec,
+    },
+    notifyOnExit: true,
+    sessionKey: "agent:main:main",
+  });
+  markBackgrounded(run.session);
+  expect(getActiveBackgroundExecSessionCount()).toBe(1);
+
+  exit.resolve(
+    createRunExit({
+      reason: "overall-timeout",
+      exitCode: null,
+      exitSignal: "SIGKILL",
+      timedOut: true,
+    }),
+  );
+  await vi.waitFor(() => expect(finalizeExec).toHaveBeenCalledOnce());
+  expect(run.session.finalizing).toBe(true);
+  producer?.onStderr?.("during cleanup\n");
+  expect(getFinishedSession(run.session.id)).toBeUndefined();
+
+  const busy = prepareSuspension("before-finalize-overall-timeout");
+  expect(busy).toMatchObject({
+    status: "busy",
+    blockers: expect.arrayContaining([
+      expect.objectContaining({ kind: "background-exec", count: 1 }),
+    ]),
+  });
+  expect(getActiveBackgroundExecSessionCount()).toBe(1);
+
+  finalization.reject(new Error("sandbox finalize failed"));
+  const outcome = await run.promise;
+
+  expect(outcome).toMatchObject({
+    status: "failed",
+    failureKind: "overall-timeout",
+    reason: expect.stringContaining("timed out"),
+  });
+  expect(finalizeExec).toHaveBeenCalledOnce();
+  expect(getActiveBackgroundExecSessionCount()).toBe(0);
+  expect(run.session.finalizing).toBe(false);
+  expect(enqueueSessionEventMock).toHaveBeenCalledTimes(1);
+  expect(requireSystemEventCall()[0]).toContain("Exec failed");
+  expect(requireSystemEventCall()[0]).toContain("during cleanup");
+  const retained = getFinishedSession(run.session.id);
+  const outputBeforeLateCallback = {
+    aggregated: retained?.aggregated,
+    tail: retained?.tail,
+    totalOutputChars: retained?.totalOutputChars,
+    truncated: retained?.truncated,
+  };
+  expect(outputBeforeLateCallback.aggregated).toContain("sandbox output\nduring cleanup\n");
+  producer?.onStdout?.("late output".repeat(1_000));
+  expect(getFinishedSession(run.session.id)).toMatchObject(outputBeforeLateCallback);
+
+  const ready = prepareSuspension("after-finalize-overall-timeout");
+  expect(ready.status).toBe("ready");
+  if (ready.status === "ready") {
+    expect(resumeGatewaySuspend(ready.suspensionId)).toMatchObject({ ok: true });
+  }
+});
+
+describe("runExecProcess PTY fallback", () => {
+  afterEach(() => {
+    resetDiagnosticEventsForTest();
+  });
+
+  it.each([false, true])(
+    "releases launch custody and only falls back before target initiation (initiated=%s)",
+    async (initiated) => {
+      let held = false;
+      const heldAfterHandoff: boolean[] = [];
+      const heldBeforePreparation: boolean[] = [];
+      const nativeLaunch = vi.fn();
+      supervisorMock.spawn.mockImplementation(async (input: SpawnInput) => {
+        if (input.mode === "pty" && !initiated) {
+          throw new Error("PTY unavailable before launch");
+        }
+        const launch = () => {
+          expect(held).toBe(true);
+          nativeLaunch();
+        };
+        if (input.initiateSpawn) {
+          input.initiateSpawn(launch);
+        } else {
+          launch();
+        }
+        heldAfterHandoff.push(held);
+        if (input.mode === "pty") {
+          throw new Error("PTY readiness failed after launch");
+        }
+        return runtimeManagedRun(input, "ok");
+      });
+      const starting = runTestExecProcess({
+        usePty: true,
+        beforeSpawn: async () => {
+          heldBeforePreparation.push(held);
+          held = true;
+          return undefined;
+        },
+        initiateSpawn: (launch) => launch(),
+        releaseSpawn: () => {
+          held = false;
+        },
+      });
+      if (initiated) {
+        await expect(starting).rejects.toThrow("PTY readiness failed after launch");
+      } else {
+        expect((await (await starting).promise).status).toBe("completed");
+      }
+      expect(nativeLaunch).toHaveBeenCalledOnce();
+      expect(supervisorMock.spawn).toHaveBeenCalledTimes(initiated ? 1 : 2);
+      expect(heldAfterHandoff).toEqual([false]);
+      expect(heldBeforePreparation).toEqual(initiated ? [false] : [false, false]);
+      expect(held).toBe(false);
+    },
+  );
+
+  it("emits bounded process diagnostics without command text", async () => {
+    supervisorMock.spawn.mockImplementationOnce(async (input: SpawnInput) =>
+      runtimeManagedRun(input, "ok"),
+    );
+    const { events, metadata } = captureCompletions();
+    const command = "printf super-secret-value";
+    const handle = await runTestExecProcess({
+      command,
+      workdir: process.cwd(),
+      maxOutput: 20_000,
+      pendingMaxOutput: 20_000,
+      sessionKey: "session-1",
+      timeoutSec: 5,
+    });
+
+    await handle.promise;
+    await nextImmediate();
+
+    const event = expectDefined(events[0], "Expected exec process completed event");
+    expect(metadata.get(event)).toMatchObject({ trusted: false, trustedTraceContext: true });
+    expect(event).toMatchObject({
+      type: "exec.process.completed",
+      target: "host",
+      mode: "child",
+      outcome: "completed",
+      commandLength: command.length,
+      exitCode: 0,
+      sessionKey: "session-1",
+    });
+    expect(typeof event.durationMs).toBe("number");
+    const serialized = JSON.stringify(event);
+    expect(serialized).not.toContain("printf");
+    expect(serialized).not.toContain("super-secret-value");
+    expect(serialized).not.toContain(process.cwd());
+  });
+});
+
+describe("runExecProcess Gateway credential withholding", () => {
+  afterEach(() => {
+    setGatewayCredentialEnvKeys("hooks.token", []);
+    vi.unstubAllEnvs();
+  });
+
+  async function launchAfterReload(requestedNewValue?: string) {
+    vi.stubEnv("OLD_HOOK_TOKEN", "synthetic-old-hook-token");
+    vi.stubEnv("NEW_HOOK_TOKEN", "synthetic-new-hook-token");
+    setGatewayCredentialEnvKeys("hooks.token", ["OLD_HOOK_TOKEN"]);
+    const prepared = sanitizeHostExecEnv({
+      overrides: requestedNewValue ? { NEW_HOOK_TOKEN: requestedNewValue } : undefined,
+    });
+    expect(prepared).not.toHaveProperty("OLD_HOOK_TOKEN");
+    expect(prepared).toHaveProperty("NEW_HOOK_TOKEN");
+    const launchedEnvs: Array<SpawnInput["env"]> = [];
+    supervisorMock.spawn.mockImplementationOnce(async (input: SpawnInput) => {
+      launchedEnvs.push(input.env);
+      return runtimeManagedRun(input, "ok");
+    });
+    const handle = await runTestExecProcess({
+      env: prepared,
+      workdir: process.cwd(),
+      beforeSpawn: async () => {
+        setGatewayCredentialEnvKeys("hooks.token", ["NEW_HOOK_TOKEN"]);
+        return undefined;
+      },
+    });
+    expect((await handle.promise).status).toBe("completed");
+    expect(launchedEnvs).toHaveLength(1);
+    return launchedEnvs[0];
   }
 
-  it("keeps manual-cancelled no-output background execs silent", async () => {
-    const outcome = await runBackgroundedExit({ reason: "manual-cancel" });
-
-    expect(outcome.status).toBe("failed");
-    expect(enqueueSystemEventMock).not.toHaveBeenCalled();
-    expect(requestHeartbeatMock).not.toHaveBeenCalled();
+  it("withholds a hook token source activated after the env was prepared", async () => {
+    const launched = await launchAfterReload();
+    expect(launched).not.toHaveProperty("NEW_HOOK_TOKEN");
+    expect(launched).not.toHaveProperty("OLD_HOOK_TOKEN");
+    expect(launched).toHaveProperty("PATH");
   });
 
-  it("notifies for manual-cancelled background execs with output", async () => {
-    await runBackgroundedExit({ reason: "manual-cancel", stdout: "partial output\n" });
-
-    const [message, options] = requireSystemEventCall();
-    expect(message).toContain("partial output");
-    expect(options.sessionKey).toBe("agent:main:main");
-    expect(requestHeartbeatMock).toHaveBeenCalledTimes(1);
-    const heartbeat = requireHeartbeatCall();
-    expect(heartbeat.coalesceMs).toBe(0);
-    expect(heartbeat.reason).toBe("exec-event");
-    expect(heartbeat.sessionKey).toBe("agent:main:main");
+  it("keeps a value the request supplied for the newly active name", async () => {
+    const launched = await launchAfterReload("requested-value");
+    expect(launched?.NEW_HOOK_TOKEN).toBe("requested-value");
   });
+});
 
-  it("still notifies for no-output background exec timeouts", async () => {
-    await runBackgroundedExit({ reason: "overall-timeout" });
+it.each([
+  ["empty timeout", undefined, undefined],
+  ["UTF-16 tail boundary", `${"a".repeat(101)}🎉${"b".repeat(999)}`, "b".repeat(999)],
+] as const)("preserves timeout notification policy for %s", async (_name, stdout, head) => {
+  supervisorMock.spawn.mockImplementationOnce(async (input: SpawnInput) =>
+    managedExit(
+      input,
+      async () => {
+        await nextImmediate();
+        return createRunExit({
+          reason: "overall-timeout",
+          exitCode: null,
+          exitSignal: "SIGKILL",
+          durationMs: 10,
+          timedOut: true,
+        });
+      },
+      stdout,
+    ),
+  );
 
-    const [message, options] = requireSystemEventCall();
-    expect(message).toContain("Exec failed");
-    expect(options.sessionKey).toBe("agent:main:main");
-    expect(requestHeartbeatMock).toHaveBeenCalledTimes(1);
-    const heartbeat = requireHeartbeatCall();
-    expect(heartbeat.coalesceMs).toBe(0);
-    expect(heartbeat.reason).toBe("exec-event");
-    expect(heartbeat.sessionKey).toBe("agent:main:main");
+  const run = await runTestExecProcess({
+    command: "sleep 999",
+    notifyOnExit: true,
+    notifyOnExitEmptySuccess: false,
+    sessionKey: "agent:main:main",
   });
-
-  it("keeps background exec exit-notification snippets on a UTF-16 boundary", async () => {
-    // A backgrounded command whose tail output overflows the 180-char snippet
-    // cap with an emoji straddling the cut must not deliver a lone surrogate to
-    // the user's channel. The emoji's high surrogate lands at index 178, so a
-    // raw slice(0, 179) would keep the dangling half.
-    const head = "a".repeat(178);
-    const overflowingOutput = `${head}🎉${"b".repeat(30)}`;
-    await runBackgroundedExit({ reason: "manual-cancel", stdout: overflowingOutput });
-
-    const [message] = requireSystemEventCall();
-    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
-    expect(message).not.toMatch(loneSurrogate);
-    // The snippet stays truncated (ellipsis) while keeping the readable head.
-    expect(message).toContain("…");
-    expect(message).toContain(head);
+  markBackgrounded(run.session);
+  const outcome = await run.promise;
+  expect(outcome.status).toBe("failed");
+  const [message, options] = requireSystemEventCall();
+  expect(message).toContain("Exec failed");
+  expect(message).toContain("external side effects may already have completed");
+  expect(message).toContain("Verify the resulting state before retrying");
+  expect(message).toContain("Do not automatically rerun commands unless repeating them is safe");
+  expect(enqueueSessionEventMock).toHaveBeenCalledTimes(1);
+  expect(options).toMatchObject({
+    sessionKey: "agent:main:main",
+    source: "exec",
+    expectedTarget: expect.objectContaining({ sessionKey: "agent:main:main" }),
   });
-
-  it("keeps the notify tail source on a UTF-16 boundary", async () => {
-    // The notify path first takes a 400-char tail, then compacts that tail to a
-    // 180-char snippet. If the 400-char tail starts inside an emoji, the final
-    // compacted snippet must not preserve the dangling low surrogate.
-    const prefix = "a".repeat(101);
-    const tailHead = "b".repeat(179);
-    const overflowingOutput = `${prefix}🎉${tailHead}${"c".repeat(220)}`;
-    await runBackgroundedExit({ reason: "manual-cancel", stdout: overflowingOutput });
-
-    const [message] = requireSystemEventCall();
+  if (head) {
     const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
     expect(message).not.toMatch(loneSurrogate);
     expect(message).not.toContain("�");
-    expect(message).toContain(tailHead);
-  });
+    expect(message).toContain(head);
+    const [, file] = /\nFull output: (\S+) \(1104 bytes\)\n/.exec(message) ?? [];
+    expect(await fs.readFile(file!, "utf8")).toBe(stdout);
+  }
 });
 
-describe("formatExecFailureReason", () => {
-  it("formats timeout guidance with the configured timeout", () => {
-    expect(
-      formatExecFailureReason({
-        failureKind: "overall-timeout",
-        exitSignal: "SIGKILL",
-        timeoutSec: 45,
-      }),
-    ).toContain("45 seconds");
+it("preserves independent stdout and stderr parser state", async () => {
+  const chunks = [
+    ["onStdout", "out\u001B["],
+    ["onStderr", "err\u001B["],
+    ["onStdout", "32mOUT"],
+    ["onStderr", "31mERR"],
+  ] as const;
+  supervisorMock.spawn.mockImplementationOnce(async (input: SpawnInput) => {
+    for (const [stream, chunk] of chunks) {
+      input[stream]?.(chunk);
+    }
+    return runtimeManagedRun(input);
   });
-
-  it("points long-running work to registered exec backgrounding", () => {
-    const reason = formatExecFailureReason({
-      failureKind: "overall-timeout",
-      exitSignal: "SIGKILL",
-      timeoutSec: 45,
-    });
-
-    expect(reason).toContain("background=true");
-    expect(reason).toContain("yieldMs");
-    expect(reason).toContain("Do not rely on shell backgrounding");
-  });
-
-  it("formats shell failures without timeout-specific guidance", () => {
-    expect(
-      formatExecFailureReason({
-        failureKind: "shell-command-not-found",
-        exitSignal: null,
-        timeoutSec: 45,
-      }),
-    ).toBe("Command not found");
-  });
-});
-
-describe("buildExecExitOutcome", () => {
-  it("keeps non-zero normal exits in the completed path", () => {
-    const outcome = buildExecExitOutcome({
-      exit: {
-        reason: "exit",
-        exitCode: 1,
-        exitSignal: null,
-        durationMs: 123,
-        stdout: "",
-        stderr: "",
-        timedOut: false,
-        noOutputTimedOut: false,
+  const identity = { runId: "output-owner", sessionId: "output-session" };
+  const updates: string[] = [];
+  const outcome = await withExecRequestTurn({ identity }, async () => {
+    const run = await runTestExecProcess({
+      requestOwners: captureExecRequestOwners(identity),
+      onUpdate: (update) => {
+        if (update.details?.status === "running") {
+          updates.push(update.details.tail ?? "");
+        }
       },
-      aggregated: "done",
-      durationMs: 123,
-      timeoutSec: 30,
     });
-    expect(outcome.status).toBe("completed");
-    if (outcome.status !== "completed") {
-      throw new Error(`Expected completed outcome, got ${outcome.status}`);
-    }
-    expect(outcome.exitCode).toBe(1);
-    expect(outcome.aggregated).toBe("done\n\n(Command exited with code 1)");
+    return run.promise;
   });
-
-  it("classifies timed out exits as failures with a reason", () => {
-    const outcome = buildExecExitOutcome({
-      exit: {
-        reason: "overall-timeout",
-        exitCode: null,
-        exitSignal: "SIGKILL",
-        durationMs: 123,
-        stdout: "",
-        stderr: "",
-        timedOut: true,
-        noOutputTimedOut: false,
-      },
-      aggregated: "",
-      durationMs: 123,
-      timeoutSec: 30,
-    });
-    expect(outcome.status).toBe("failed");
-    if (outcome.status !== "failed") {
-      throw new Error(`Expected timeout to fail, got ${outcome.status}`);
-    }
-    expect(outcome.failureKind).toBe("overall-timeout");
-    expect(outcome.timedOut).toBe(true);
-    expect(outcome.reason).toContain("30 seconds");
-  });
-
-  it("keeps timed out shell-backgrounded commands on the failed path", () => {
-    const outcome = buildExecExitOutcome({
-      exit: {
-        reason: "overall-timeout",
-        exitCode: null,
-        exitSignal: "SIGKILL",
-        durationMs: 123,
-        stdout: "",
-        stderr: "",
-        timedOut: true,
-        noOutputTimedOut: false,
-      },
-      aggregated: "started worker",
-      durationMs: 123,
-      timeoutSec: 30,
-    });
-
-    if (outcome.status !== "failed") {
-      throw new Error(`Expected timeout to fail, got ${outcome.status}`);
-    }
-    expect(outcome.failureKind).toBe("overall-timeout");
-    expect(outcome.timedOut).toBe(true);
-    expect(outcome.reason).toContain("background=true");
-    expect(outcome.reason).toContain("Do not rely on shell backgrounding");
-  });
-});
-
-describe("runExecProcess POSIX command wrapper", () => {
-  it("normalizes non-finite and oversized exec timeouts before spawning", async () => {
-    supervisorMock.spawn.mockResolvedValue({
-      runId: "mock-run",
-      startedAtMs: Date.now(),
-      wait: async () => ({
-        reason: "exit",
-        exitCode: 0,
-        exitSignal: null,
-        durationMs: 0,
-        stdout: "",
-        stderr: "",
-        timedOut: false,
-        noOutputTimedOut: false,
-      }),
-      cancel: vi.fn(),
-    });
-
-    const baseParams = {
-      command: "echo test",
-      workdir: "/tmp",
-      env: { PATH: "/usr/bin" },
-      pathPrepend: [],
-      usePty: false,
-      warnings: [],
-      maxOutput: 1000,
-      pendingMaxOutput: 1000,
-      notifyOnExit: false,
-    };
-
-    await runExecProcess({
-      ...baseParams,
-      timeoutSec: Number.POSITIVE_INFINITY,
-    });
-    await runExecProcess({
-      ...baseParams,
-      timeoutSec: 3_000_000,
-    });
-
-    expect(supervisorMock.spawn.mock.calls[0]?.[0].timeoutMs).toBeUndefined();
-    expect(supervisorMock.spawn.mock.calls[1]?.[0].timeoutMs).toBe(MAX_SAFE_TIMEOUT_DELAY_MS);
-  });
-
-  it("wraps command with PATH export if OPENCLAW_PREPEND_PATH is present", async () => {
-    if (process.platform === "win32") {
-      return;
-    }
-
-    supervisorMock.spawn.mockResolvedValueOnce({
-      runId: "mock-run",
-      startedAtMs: Date.now(),
-      wait: async () => ({
-        reason: "exit",
-        exitCode: 0,
-        exitSignal: null,
-        durationMs: 0,
-        stdout: "",
-        stderr: "",
-        timedOut: false,
-        noOutputTimedOut: false,
-      }),
-      cancel: vi.fn(),
-    });
-
-    const ignoredRun = await runExecProcess({
-      command: "echo test",
-      workdir: "/tmp",
-      env: { PATH: "/usr/bin" },
-      pathPrepend: ["/custom/bin", "/opt/bin"],
-      usePty: false,
-      warnings: [],
-      maxOutput: 1000,
-      pendingMaxOutput: 1000,
-      notifyOnExit: false,
-      timeoutSec: null,
-    });
-    void ignoredRun;
-
-    expect(supervisorMock.spawn).toHaveBeenCalledTimes(1);
-    const spawnCall = supervisorMock.spawn.mock.calls[0][0];
-
-    const commandStr = spawnCall.argv.join(" ");
-    expect(commandStr).toContain(
-      'export PATH="${OPENCLAW_PREPEND_PATH}${PATH:+:$PATH}"; unset OPENCLAW_PREPEND_PATH; echo test',
-    );
-  });
-
-  it("does not wrap command on Windows", async () => {
-    if (process.platform !== "win32") {
-      return;
-    }
-
-    supervisorMock.spawn.mockResolvedValueOnce({
-      runId: "mock-run",
-      startedAtMs: Date.now(),
-      wait: async () => ({
-        reason: "exit",
-        exitCode: 0,
-        exitSignal: null,
-        durationMs: 0,
-        stdout: "",
-        stderr: "",
-        timedOut: false,
-        noOutputTimedOut: false,
-      }),
-      cancel: vi.fn(),
-    });
-
-    const ignoredRun = await runExecProcess({
-      command: "echo test",
-      workdir: "C:\\tmp",
-      env: { Path: "C:\\Windows\\System32" },
-      pathPrepend: ["C:\\custom\\bin"],
-      usePty: false,
-      warnings: [],
-      maxOutput: 1000,
-      pendingMaxOutput: 1000,
-      notifyOnExit: false,
-      timeoutSec: null,
-    });
-    void ignoredRun;
-
-    expect(supervisorMock.spawn).toHaveBeenCalledTimes(1);
-    const spawnCall = supervisorMock.spawn.mock.calls[0][0];
-
-    const commandStr = spawnCall.argv.join(" ");
-    expect(commandStr).not.toContain("export PATH=");
-    expect(commandStr).toContain("echo test");
-  });
+  expect(outcome.aggregated).toBe("outerrOUTERR");
+  expect(updates.at(-1)).toBe("outerrOUTERR");
 });

@@ -1,253 +1,705 @@
-// Gateway exec approval manager.
-// Tracks pending operator decisions and short-lived resolved approval records.
-import { randomUUID } from "node:crypto";
-import { resolveExpiresAtMsFromDurationMs } from "@openclaw/normalization-core/number-coercion";
-import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { publishApprovalDecision } from "../infra/approval-decision-events.js";
+import { prepareExecApprovalPresentation } from "../infra/approval-presentation.js";
+import type { ExecApprovalDecision, ExecApprovalRequestPayload } from "../infra/exec-approvals.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
+import {
+  ApprovalMutationRefusedError,
+  createExecApprovalMutationGuard,
+  isExecApprovalMutationRefused,
+} from "./exec-approval-authority.js";
+import { prepareExecApprovalConsumption } from "./exec-approval-consumption.js";
+import { ExecApprovalExpiry } from "./exec-approval-expiry.js";
 import type {
-  ExecApprovalDecision,
-  ExecApprovalRequestPayload as InfraExecApprovalRequestPayload,
-} from "../infra/exec-approvals.js";
-import { resolveTimerTimeoutMs } from "../shared/number-coercion.js";
+  ExecApprovalDurableLookup,
+  ExecApprovalForceDenyResult,
+  ExecApprovalManagerOptions,
+  ExecApprovalRecord,
+  ExecApprovalReadAuthority,
+  ExecApprovalResolutionSource,
+  ExecApprovalResolveResult,
+  ExecApprovalResolveOptions,
+} from "./exec-approval-manager.types.js";
+import { PARTICIPATION_APPROVAL_DETAIL_REDACTED } from "./exec-approval-participation-detail.js";
+import {
+  assertExecApprovalMutationPersistenceCurrent,
+  assertUncertainExecApprovalPersistenceCurrent,
+  captureExecApprovalMutationPersistence,
+  readUncertainExecApprovalVerdict,
+  runWithExecApprovalMutationPersistence,
+  type ExecApprovalMutationPersistence,
+} from "./exec-approval-recovery.js";
+import {
+  createExecApprovalRecord,
+  prepareExecApprovalRegistration,
+} from "./exec-approval-registration.js";
+import { assertExecApprovalStandingGrantCurrent } from "./exec-approval-resolution-authority.js";
+import {
+  prepareExecApprovalStandingGrant,
+  projectRepairedApprovalResolution,
+} from "./exec-approval-results.js";
+import {
+  consumeOperatorApprovalAllowOnce,
+  forceDenyOperatorApproval,
+  getOperatorApprovalDetailed,
+  insertOperatorApproval,
+  isOperatorApprovalStoreOutcomeUnknown,
+  resolveOperatorApproval,
+  type ForceDenyOperatorApprovalResult,
+  type OperatorApprovalKind,
+  type OperatorApprovalRecord,
+  type OperatorApprovalResolver,
+  type OperatorApprovalTerminalReason,
+  type ResolveOperatorApprovalResult,
+} from "./operator-approval-store.js";
+import type {
+  ExecApprovalPreparedConsumption,
+  OperatorApprovalStoreGuard,
+} from "./operator-approval-store.types.js";
 
-// Grace period to keep resolved entries for late awaitDecision calls
-const RESOLVED_ENTRY_GRACE_MS = 15_000;
+export type {
+  ExecApprovalRecord,
+  OperatorApprovalLifecycleEvent,
+  OperatorStandingGrantMintSpec,
+} from "./exec-approval-manager.types.js";
 
-function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
-  const unref = (timer as { unref?: () => void }).unref;
-  if (typeof unref === "function") {
-    unref.call(timer);
+export class ExecApprovalManager<
+  TPayload = ExecApprovalRequestPayload,
+> extends ExecApprovalExpiry<TPayload> {
+  constructor(protected readonly options: ExecApprovalManagerOptions<TPayload>) {
+    super(options.scheduler);
   }
-}
 
-function scheduleResolvedEntryCleanup(cleanup: () => void): void {
-  // Resolved approvals stay visible briefly so node.invoke sanitizers can
-  // consume a just-approved id after the UI decision races the command retry.
-  const timer = setTimeout(cleanup, RESOLVED_ENTRY_GRACE_MS);
-  unrefTimer(timer);
-}
+  override get approvalKind(): OperatorApprovalKind {
+    return this.options.approvalKind ?? "exec";
+  }
 
-function resolveApprovalTimeoutMs(timeoutMs: number): number {
-  return resolveTimerTimeoutMs(timeoutMs, 1);
-}
-
-type ExecApprovalRequestPayload = InfraExecApprovalRequestPayload;
-
-export type ExecApprovalRecord<TPayload = ExecApprovalRequestPayload> = {
-  id: string;
-  request: TPayload;
-  createdAtMs: number;
-  expiresAtMs: number;
-  // Caller metadata (best-effort). Used to prevent other clients from replaying an approval id.
-  requestedByConnId?: string | null;
-  requestedByDeviceId?: string | null;
-  requestedByClientId?: string | null;
-  requestedByDeviceTokenAuth?: boolean;
-  approvalReviewerDeviceIds?: string[];
-  resolvedAtMs?: number;
-  decision?: ExecApprovalDecision;
-  consumedDecision?: ExecApprovalDecision;
-  resolvedBy?: string | null;
-};
-
-type PendingEntry<TPayload = ExecApprovalRequestPayload> = {
-  record: ExecApprovalRecord<TPayload>;
-  resolve: (decision: ExecApprovalDecision | null) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-  promise: Promise<ExecApprovalDecision | null>;
-};
-
-export type ExecApprovalIdLookupResult =
-  | { kind: "exact" | "prefix"; id: string }
-  | { kind: "ambiguous"; ids: string[] }
-  | { kind: "none" };
-
-export class ExecApprovalManager<TPayload = ExecApprovalRequestPayload> {
-  private pending = new Map<string, PendingEntry<TPayload>>();
+  override get runtimeEpoch(): string {
+    return this.options.persistence.runtimeEpoch;
+  }
 
   create(request: TPayload, timeoutMs: number, id?: string | null): ExecApprovalRecord<TPayload> {
-    const now = Date.now();
-    const resolvedTimeoutMs = resolveApprovalTimeoutMs(timeoutMs);
-    const expiresAtMs = resolveExpiresAtMsFromDurationMs(resolvedTimeoutMs, { nowMs: now });
-    if (expiresAtMs === undefined) {
-      throw new Error("approval expiry is unavailable");
-    }
-    const resolvedId = id && id.trim().length > 0 ? id.trim() : randomUUID();
-    const record: ExecApprovalRecord<TPayload> = {
-      id: resolvedId,
-      request,
-      createdAtMs: now,
-      expiresAtMs,
-    };
-    return record;
+    this.assertNotRetired();
+    return createExecApprovalRecord(request, timeoutMs, id);
   }
 
-  /**
-   * Register an approval record and return a promise that resolves when the decision is made.
-   * This separates registration (synchronous) from waiting (async), allowing callers to
-   * confirm registration before the decision is made.
-   */
-  register(
+  async register(
     record: ExecApprovalRecord<TPayload>,
-    timeoutMs: number,
-  ): Promise<ExecApprovalDecision | null> {
-    const existing = this.pending.get(record.id);
-    if (existing) {
-      // Idempotent: return existing promise if still pending
-      if (existing.record.resolvedAtMs === undefined) {
-        return existing.promise;
+    _timeoutMs: number,
+  ): Promise<{ decision: Promise<ExecApprovalDecision | null> }> {
+    this.assertNotRetired();
+    return this.trackMutation(async () => {
+      const requestSignal = getAsyncWorkSignal();
+      const assertCurrent = () => {
+        requestSignal?.throwIfAborted();
+        this.assertNotRetired();
+      };
+      assertCurrent();
+      const persistence = this.options.persistence;
+      const prepared = prepareExecApprovalPresentation(
+        this.approvalKind,
+        record.request,
+        this.options.resolveAllowedDecisions?.(record.request),
+      );
+      const presentation =
+        prepared.kind === "plugin" && record.participantSessionGrant
+          ? {
+              ...prepared,
+              scope: {
+                kind: "participant-session-grant" as const,
+                ...record.participantSessionGrant,
+              },
+            }
+          : prepared;
+      const existing = this.pending.get(record.id);
+      if (existing) {
+        if (existing.record.resolvedAtMs === undefined) {
+          return { decision: existing.promise };
+        }
+        throw new Error(`approval id '${record.id}' already resolved`);
       }
-      // Already resolved - don't allow re-registration
-      throw new Error(`approval id '${record.id}' already resolved`);
-    }
-    let resolvePromise: (decision: ExecApprovalDecision | null) => void;
-    let rejectPromise: (err: Error) => void;
-    const promise = new Promise<ExecApprovalDecision | null>((resolve, reject) => {
-      resolvePromise = resolve;
-      rejectPromise = reject;
+
+      const approval = await prepareExecApprovalRegistration({
+        record,
+        kind: this.approvalKind,
+        presentation:
+          record.participation?.creatorOnly && presentation.kind === "plugin" && presentation.detail
+            ? { ...presentation, detail: PARTICIPATION_APPROVAL_DETAIL_REDACTED }
+            : presentation,
+        runtimeEpoch: persistence.runtimeEpoch,
+        resolveAudienceSessionKeys: this.options.resolveAudienceSessionKeys,
+      });
+      assertCurrent();
+      const inserted = await insertOperatorApproval({
+        approval,
+        databaseOptions: persistence.databaseOptions,
+        assertCurrent,
+      });
+      if (inserted.outcome === "conflict") {
+        throw new Error(`approval id '${record.id}' conflicts with persisted state`);
+      }
+      this.assertNotRetired();
+      const raced = this.pending.get(record.id);
+      if (raced) {
+        if (raced.record.resolvedAtMs === undefined) {
+          return { decision: raced.promise };
+        }
+        throw new Error(`approval id '${record.id}' already resolved`);
+      }
+      const promise = this.registerEntry(record);
+      for (const signal of record.approvalSignals ?? []) {
+        if (signal.aborted) {
+          this.scheduleSignalClosure(record.id);
+          continue;
+        }
+        signal.addEventListener(
+          "abort",
+          () => {
+            this.scheduleSignalClosure(record.id);
+          },
+          { once: true },
+        );
+      }
+      if (inserted.outcome === "inserted") {
+        this.emitLifecycle({ phase: "pending", record: inserted.record });
+      }
+      return { decision: promise };
     });
-    // Create entry first so we can capture it in the closure (not re-fetch from map)
-    const entry: PendingEntry<TPayload> = {
-      record,
-      resolve: resolvePromise!,
-      reject: rejectPromise!,
-      timer: null as unknown as ReturnType<typeof setTimeout>,
-      promise,
-    };
-    const timerDelayMs = resolveApprovalTimeoutMs(timeoutMs);
-    entry.timer = setTimeout(() => {
-      this.expire(record.id);
-    }, timerDelayMs);
-    this.pending.set(record.id, entry);
-    return promise;
   }
 
-  resolve(recordId: string, decision: ExecApprovalDecision, resolvedBy?: string | null): boolean {
-    const pending = this.pending.get(recordId);
-    if (!pending) {
-      return false;
-    }
-    // Prevent double-resolve (e.g., if called after timeout already resolved)
-    if (pending.record.resolvedAtMs !== undefined) {
-      return false;
-    }
-    clearTimeout(pending.timer);
-    pending.record.resolvedAtMs = Date.now();
-    pending.record.decision = decision;
-    pending.record.resolvedBy = resolvedBy ?? null;
-    // Resolve the promise first, then delete after a grace period.
-    // This allows in-flight awaitDecision calls to find the resolved entry.
-    pending.resolve(decision);
-    scheduleResolvedEntryCleanup(() => {
-      // Only delete if the entry hasn't been replaced
-      if (this.pending.get(recordId) === pending) {
-        this.pending.delete(recordId);
-      }
-    });
-    return true;
+  private scheduleSignalClosure(recordId: string): void {
+    void this.forceDenyDetailed(recordId, "run-aborted", { kind: "system", id: null }, "cancelled")
+      .then((closed) => {
+        if (closed?.outcome === "denied" && closed.liveRecord) {
+          this.options.onExpired?.(closed.record, closed.liveRecord);
+        }
+      })
+      .catch((error: unknown) => {
+        this.reportError(error, { approvalId: recordId, operation: "expire" });
+      });
   }
 
-  expire(recordId: string, resolvedBy?: string | null): boolean {
-    const pending = this.pending.get(recordId);
-    if (!pending) {
-      return false;
+  async resolveDetailed(
+    recordId: string,
+    decision: ExecApprovalDecision,
+    resolver: OperatorApprovalResolver,
+    localResolvedBy: string | null = null,
+    localResolutionSource: ExecApprovalResolutionSource = "operator",
+    options: ExecApprovalResolveOptions = {},
+  ): Promise<ExecApprovalResolveResult<TPayload>> {
+    if (this.retired) {
+      return { outcome: "not-found" };
     }
-    if (pending.record.resolvedAtMs !== undefined) {
-      return false;
-    }
-    clearTimeout(pending.timer);
-    pending.record.resolvedAtMs = Date.now();
-    pending.record.decision = undefined;
-    pending.record.resolvedBy = resolvedBy ?? null;
-    pending.resolve(null);
-    scheduleResolvedEntryCleanup(() => {
-      if (this.pending.get(recordId) === pending) {
-        this.pending.delete(recordId);
+    options.guard?.assertCurrent();
+    options.assertCurrent?.();
+    const capturedEntry = this.pending.get(recordId);
+    const retainedPersistence = capturedEntry?.expiryPersistence;
+    this.assertPendingPersistenceCurrent(capturedEntry);
+    return this.trackMutation(async () => {
+      if (this.retired) {
+        return { outcome: "not-found" };
       }
-    });
-    return true;
+      const nowMs = Date.now();
+      const localEntry = capturedEntry;
+      let persistence: ExecApprovalMutationPersistence = this.options.persistence;
+      if (localEntry?.record.terminalReason === "storage-corrupt") {
+        const repaired = await this.persistStorageCorruptDeny(recordId, options.guard);
+        return projectRepairedApprovalResolution(repaired, decision);
+      }
+      if (decision !== "deny" && !localEntry) {
+        return { outcome: "not-found" };
+      }
+      if (
+        decision === "allow-always" &&
+        localEntry?.record.persistAllowAlways &&
+        localEntry.record.resolvedAtMs === undefined
+      ) {
+        await localEntry.record.persistAllowAlways({
+          assertCurrent: () => {
+            this.assertNotRetired();
+            options.guard?.assertCurrent();
+            options.assertCurrent?.();
+            if (
+              localEntry.record.resolvedAtMs !== undefined ||
+              this.pending.get(recordId) !== localEntry ||
+              localEntry.record.expiresAtMs <= Date.now()
+            ) {
+              throw new ApprovalMutationRefusedError(
+                "This approval is no longer available. Start a new turn to request approval again.",
+              );
+            }
+          },
+        });
+      }
+
+      const { standingGrantSpec, standingGrant } = prepareExecApprovalStandingGrant({
+        decision,
+        record: localEntry?.record,
+        options: this.options,
+        grantExpiresAtMs: options.grantExpiresAtMs,
+      });
+      let result: ResolveOperatorApprovalResult;
+      let committedResolutionKey: string | undefined;
+      try {
+        persistence = retainedPersistence ?? captureExecApprovalMutationPersistence(persistence);
+        const guard = createExecApprovalMutationGuard(
+          () => this.assertNotRetired(),
+          () => {
+            if (retainedPersistence) {
+              assertExecApprovalMutationPersistenceCurrent(retainedPersistence);
+            }
+            this.assertPendingPersistenceCurrent(localEntry);
+            if (
+              this.pending.get(recordId) !== localEntry ||
+              (localEntry &&
+                localEntry.record.expiresAtMs > nowMs &&
+                localEntry.record.expiresAtMs <= Date.now())
+            ) {
+              throw new ApprovalMutationRefusedError(
+                "This approval is no longer available. Start a new turn to request approval again.",
+              );
+            }
+            assertExecApprovalStandingGrantCurrent(
+              this.options,
+              localEntry?.record,
+              standingGrantSpec,
+            );
+          },
+          options,
+        );
+        if (retainedPersistence) {
+          guard.assertCurrent();
+        }
+        result = await runWithExecApprovalMutationPersistence(persistence, () =>
+          resolveOperatorApproval({
+            id: recordId,
+            nowMs,
+            decision,
+            resolver,
+            expectedKind: this.approvalKind,
+            runtimeEpoch: persistence.runtimeEpoch,
+            databaseOptions: persistence.databaseOptions,
+            onCommitted: (key) => {
+              committedResolutionKey = key;
+            },
+            guard,
+            ...(standingGrant?.kind === "cron" ? { standingGrant } : {}),
+            ...(standingGrant?.kind === "mcp-tool" ? { mcpToolGrant: standingGrant } : {}),
+          }),
+        );
+      } catch (error) {
+        const uncertain = await this.recoverUnknownVerdict(
+          error,
+          localEntry?.record,
+          persistence,
+          localResolutionSource,
+          committedResolutionKey,
+        );
+        if (
+          !uncertain &&
+          !isExecApprovalMutationRefused(error) &&
+          !this.retired &&
+          this.pending.get(recordId) === localEntry &&
+          (!localEntry || localEntry.record.expiresAtMs > Date.now())
+        ) {
+          this.settleLocalStorageFailure(recordId);
+        }
+        throw error;
+      }
+
+      if (this.pending.get(recordId) !== localEntry) {
+        return result;
+      }
+      this.assertPendingPersistenceCurrent(localEntry);
+      if (result.outcome === "resolved" && standingGrant?.kind === "placement" && localEntry) {
+        const retain =
+          this.options.retainPlacementStandingGrantAsync ??
+          this.options.retainPlacementStandingGrant;
+        await retain?.({
+          ...standingGrant,
+          approvalId: recordId,
+          nowMs: result.record.resolvedAtMs ?? Date.now(),
+        });
+        this.assertPendingPersistenceCurrent(localEntry);
+      }
+      if (
+        result.outcome === "resolved" &&
+        localEntry &&
+        options.operatorReview &&
+        localResolutionSource === "operator"
+      ) {
+        if (options.operatorReview.note) {
+          localEntry.record.decisionNote = options.operatorReview.note;
+        }
+        publishApprovalDecision(
+          localEntry.record,
+          decision,
+          result.record.resolvedAtMs ?? nowMs,
+          options.operatorReview.reviewerId,
+        );
+      }
+      if (
+        result.outcome === "resolved" ||
+        result.outcome === "expired" ||
+        result.outcome === "already-resolved"
+      ) {
+        this.settleLocalFromStore(
+          result.record,
+          undefined,
+          localResolvedBy,
+          result.outcome === "resolved" ? localResolutionSource : undefined,
+        );
+      } else if (result.outcome === "not-found" || result.outcome === "corrupt") {
+        this.settleLocalStorageFailure(recordId);
+      }
+      return "record" in result && localEntry
+        ? { ...result, liveRecord: localEntry.record }
+        : result;
+    }, recordId);
   }
 
-  getSnapshot(recordId: string): ExecApprovalRecord<TPayload> | null {
+  async forceDenyDetailed(
+    recordId: string,
+    reason: OperatorApprovalTerminalReason,
+    resolver: OperatorApprovalResolver,
+    status: "denied" | "expired" | "cancelled" = "denied",
+    localDecision?: ExecApprovalDecision | null,
+    requireDue = false,
+    localResolvedBy: string | null = null,
+    assertResolverCurrent?: () => void,
+    callerGuard?: OperatorApprovalStoreGuard,
+  ): Promise<ExecApprovalForceDenyResult<TPayload>> {
+    if (this.retired) {
+      return { outcome: "not-found" };
+    }
+    callerGuard?.assertCurrent();
+    assertResolverCurrent?.();
+    const capturedEntry = this.pending.get(recordId);
+    const retainedPersistence = capturedEntry?.expiryPersistence;
+    const capturedRecord = capturedEntry?.record;
+    if (!this.retired && status === "cancelled" && capturedRecord) {
+      capturedRecord.approvalAuthority = () => false;
+    }
+    this.assertPendingPersistenceCurrent(capturedEntry);
+    return this.trackMutation(async () => {
+      if (this.retired) {
+        return { outcome: "not-found" };
+      }
+      let persistence: ExecApprovalMutationPersistence = this.options.persistence;
+      const localRecord = capturedRecord;
+      if (localRecord?.terminalReason === "storage-corrupt") {
+        return this.persistStorageCorruptDeny(recordId, callerGuard);
+      }
+
+      let result: ForceDenyOperatorApprovalResult;
+      try {
+        persistence = retainedPersistence ?? captureExecApprovalMutationPersistence(persistence);
+        const guard = createExecApprovalMutationGuard(
+          () => this.assertNotRetired(),
+          () => {
+            if (retainedPersistence) {
+              assertExecApprovalMutationPersistenceCurrent(retainedPersistence);
+            }
+            this.assertPendingPersistenceCurrent(capturedEntry);
+            if (this.pending.get(recordId) !== capturedEntry) {
+              throw new Error("approval binding changed before cancellation");
+            }
+          },
+          { guard: callerGuard },
+        );
+        if (retainedPersistence) {
+          guard.assertCurrent();
+        }
+        const deny = () =>
+          forceDenyOperatorApproval({
+            id: recordId,
+            status,
+            requireDue,
+            reason,
+            resolver,
+            expectedKind: this.approvalKind,
+            runtimeEpoch: persistence.runtimeEpoch,
+            databaseOptions: persistence.databaseOptions,
+            guard,
+          });
+        result = await runWithExecApprovalMutationPersistence(persistence, deny);
+      } catch (error) {
+        const uncertain = await this.recoverUnknownVerdict(error, localRecord, persistence);
+        if (
+          !uncertain &&
+          !isExecApprovalMutationRefused(error) &&
+          !this.retired &&
+          this.pending.get(recordId)?.record === localRecord
+        ) {
+          this.settleLocalStorageFailure(recordId);
+        }
+        throw error;
+      }
+      if (this.pending.get(recordId)?.record !== localRecord) {
+        return result;
+      }
+      this.assertPendingPersistenceCurrent(capturedEntry);
+      if (result.outcome === "denied") {
+        this.settleLocalFromStore(result.record, localDecision, localResolvedBy);
+      } else if (result.outcome === "expired" || result.outcome === "already-terminal") {
+        this.settleLocalFromStore(result.record, undefined, localResolvedBy);
+      } else if (result.outcome === "not-found" || result.outcome === "corrupt") {
+        this.settleLocalStorageFailure(recordId);
+      }
+      return "record" in result && localRecord ? { ...result, liveRecord: localRecord } : result;
+    }, recordId);
+  }
+
+  private async recoverUnknownVerdict(
+    error: unknown,
+    localRecord: ExecApprovalRecord<TPayload> | undefined,
+    persistence: ExecApprovalMutationPersistence,
+    source: ExecApprovalResolutionSource = "operator",
+    committedResolutionKey?: string,
+  ): Promise<boolean> {
+    if (isOperatorApprovalStoreOutcomeUnknown(error)) {
+      this.retainUncertainVerdict(localRecord, {
+        assertCurrent: () => assertExecApprovalMutationPersistenceCurrent(persistence),
+        ...(source === "auto-review" ? { autoReview: { committedResolutionKey } } : {}),
+      });
+    }
+    const record = await readUncertainExecApprovalVerdict(
+      error,
+      localRecord && this.pending.get(localRecord.id)?.record === localRecord
+        ? localRecord
+        : undefined,
+      this.approvalKind,
+      persistence,
+    );
+    if (record && this.pending.get(record.id)?.record === localRecord) {
+      assertUncertainExecApprovalPersistenceCurrent(error, persistence);
+      if (record.status === "pending" && localRecord) {
+        this.clearUncommittedVerdict(localRecord);
+      } else {
+        this.settleLocalFromStore(record, undefined, record.resolver?.id ?? null);
+      }
+    }
+    return record !== undefined;
+  }
+
+  async reconcileDurableLookup(
+    initialLookup: ExecApprovalDurableLookup,
+    localResolvedBy: string | null = null,
+    authority?: ExecApprovalReadAuthority,
+  ): Promise<OperatorApprovalRecord | null> {
+    if (this.retired) {
+      return null;
+    }
+    let lookup = initialLookup;
+    const recordId = lookup.outcome === "found" ? lookup.record.id : lookup.id;
+    authority?.assertCurrent();
+    const waited = await this.waitForMutations(recordId);
+    authority?.guard.assertCurrent();
+    if (waited) {
+      const refreshed = await getOperatorApprovalDetailed({
+        id: recordId,
+        nowMs: Date.now(),
+        databaseOptions: this.options.persistence.databaseOptions,
+        guard: authority?.guard,
+      });
+      authority?.guard.assertCurrent();
+      lookup =
+        refreshed.outcome === "found"
+          ? refreshed
+          : {
+              outcome: refreshed.outcome === "corrupt" ? "corrupt" : "missing",
+              id: recordId,
+            };
+    }
+    if (this.retired) {
+      return null;
+    }
     const entry = this.pending.get(recordId);
-    return entry?.record ?? null;
+    if (lookup.outcome !== "found") {
+      if (entry) {
+        this.settleLocalStorageFailure(recordId);
+      }
+      return null;
+    }
+    if (
+      !entry ||
+      lookup.record.kind !== this.approvalKind ||
+      lookup.record.runtimeEpoch !== this.options.persistence.runtimeEpoch
+    ) {
+      return lookup.record;
+    }
+    if (lookup.record.status === "pending" && entry.record.terminalReason === "storage-corrupt") {
+      const repaired = await this.trackMutation(() => {
+        authority?.guard.assertCurrent();
+        return this.persistStorageCorruptDeny(recordId, authority?.guard);
+      }, recordId);
+      return "record" in repaired ? repaired.record : null;
+    }
+    if (lookup.record.status !== "pending") {
+      this.settleLocalFromStore(lookup.record, undefined, localResolvedBy);
+    }
+    return lookup.record;
   }
 
-  listPendingRecords(): ExecApprovalRecord<TPayload>[] {
-    return Array.from(this.pending.values())
-      .map((entry) => entry.record)
-      .filter((record) => record.resolvedAtMs === undefined);
+  private async persistStorageCorruptDeny(
+    recordId: string,
+    callerGuard?: OperatorApprovalStoreGuard,
+  ): Promise<ExecApprovalForceDenyResult<TPayload>> {
+    callerGuard?.assertCurrent();
+    const localEntry = this.pending.get(recordId);
+    if (!localEntry) {
+      return { outcome: "not-found" };
+    }
+    const result = await forceDenyOperatorApproval({
+      id: recordId,
+      status: "denied",
+      reason: "storage-corrupt",
+      resolver: { kind: "system", id: "storage-error" },
+      expectedKind: this.approvalKind,
+      runtimeEpoch: this.runtimeEpoch,
+      databaseOptions: this.options.persistence.databaseOptions,
+      guard: createExecApprovalMutationGuard(
+        () => this.assertNotRetired(),
+        () => {
+          if (this.pending.get(recordId) !== localEntry) {
+            throw new Error("approval binding changed before repair");
+          }
+        },
+        { guard: callerGuard },
+      ),
+    });
+    if (result.outcome === "denied" || result.outcome === "expired") {
+      this.emitLifecycle({ phase: "terminal", record: result.record });
+    }
+    return "record" in result ? { ...result, liveRecord: localEntry.record } : result;
   }
 
-  consumeAllowOnce(recordId: string): boolean {
+  async resolve(
+    recordId: string,
+    decision: ExecApprovalDecision,
+    resolvedBy?: string | null,
+    options: ExecApprovalResolveOptions = {},
+  ): Promise<boolean> {
+    const result = await this.resolveDetailed(
+      recordId,
+      decision,
+      { kind: "runtime", id: resolvedBy ?? null },
+      resolvedBy ?? null,
+      "operator",
+      options,
+    );
+    return result.outcome === "resolved";
+  }
+
+  async resolveAutoReview(
+    recordId: string,
+    resolvedBy?: string | null,
+    assertCurrent?: () => void,
+    guard?: OperatorApprovalStoreGuard,
+  ): Promise<boolean> {
+    const result = await this.resolveDetailed(
+      recordId,
+      "allow-once",
+      { kind: "runtime", id: resolvedBy ?? null },
+      resolvedBy ?? null,
+      "auto-review",
+      { assertCurrent, guard },
+    );
+    return result.outcome === "resolved";
+  }
+
+  async expire(recordId: string, resolvedBy?: string | null): Promise<boolean> {
+    const noRoute = resolvedBy === "no-approval-route";
+    const result = await this.forceDenyDetailed(
+      recordId,
+      noRoute ? "no-route" : "timeout",
+      { kind: "system", id: resolvedBy ?? null },
+      noRoute ? "denied" : "expired",
+      noRoute ? null : undefined,
+      false,
+      resolvedBy ?? null,
+    );
+    return result.outcome === "denied";
+  }
+
+  prepareConsumeAllowOnce(
+    recordId: string,
+    consumerId = recordId,
+  ): ExecApprovalPreparedConsumption | null {
     const entry = this.pending.get(recordId);
     if (!entry) {
-      return false;
+      return null;
     }
-    const record = entry.record;
-    if (record.decision !== "allow-once") {
-      return false;
-    }
-    // One-time approvals must be consumed atomically so the same runId
-    // cannot be replayed during the resolved-entry grace window.
-    record.consumedDecision = record.decision;
-    record.decision = undefined;
-    return true;
+    return prepareExecApprovalConsumption({
+      id: recordId,
+      record: entry.record,
+      consumerId,
+      kind: this.approvalKind,
+      persistence: this.options.persistence,
+      isBindingCurrent: () => this.canUseRetainedBinding() && this.pending.get(recordId) === entry,
+      resolvedGraceAnchorMs: (nowMs) => this.resolvedGraceAnchorMs(entry, nowMs),
+    });
   }
 
-  /**
-   * Wait for decision on an already-registered approval.
-   * Returns the decision promise if the ID is pending, null otherwise.
-   */
-  awaitDecision(recordId: string): Promise<ExecApprovalDecision | null> | null {
+  async consumeAllowOnce(recordId: string, consumerId = recordId): Promise<boolean> {
     const entry = this.pending.get(recordId);
-    return entry?.promise ?? null;
+    if (!this.canUseRetainedBinding() || !entry) {
+      return false;
+    }
+    return this.trackMutation(async () => {
+      const prepared = this.prepareConsumeAllowOnce(recordId, consumerId);
+      if (!prepared) {
+        return false;
+      }
+      const result = await consumeOperatorApprovalAllowOnce({
+        ...prepared.input,
+        databaseOptions: this.options.persistence.databaseOptions,
+        assertCurrent: prepared.assertCurrent,
+      }).catch((error: unknown) => {
+        if (error instanceof ApprovalMutationRefusedError) {
+          return null;
+        }
+        throw error;
+      });
+      if (!result || result.outcome !== "consumed" || this.pending.get(recordId) !== entry) {
+        return false;
+      }
+      prepared.markCommitted(result.record);
+      return true;
+    }, recordId);
   }
 
-  lookupApprovalId(
-    input: string,
-    opts: {
-      includeResolved?: boolean;
-      filter?: (record: ExecApprovalRecord<TPayload>) => boolean;
-    } = {},
-  ): ExecApprovalIdLookupResult {
-    const normalized = input.trim();
-    if (!normalized) {
-      return { kind: "none" };
-    }
-
-    const exact = this.pending.get(normalized);
-    if (exact) {
-      return (opts.includeResolved || exact.record.resolvedAtMs === undefined) &&
-        (opts.filter?.(exact.record) ?? true)
-        ? { kind: "exact", id: normalized }
-        : { kind: "none" };
-    }
-
-    const lowerPrefix = normalizeLowercaseStringOrEmpty(normalized);
-    const matches: string[] = [];
-    for (const [id, entry] of this.pending.entries()) {
-      if (!opts.includeResolved && entry.record.resolvedAtMs !== undefined) {
-        continue;
-      }
-      if (opts.filter && !opts.filter(entry.record)) {
-        continue;
-      }
-      if (normalizeLowercaseStringOrEmpty(id).startsWith(lowerPrefix)) {
-        matches.push(id);
-      }
-    }
-
-    if (matches.length === 1) {
-      return { kind: "prefix", id: matches[0] };
-    }
-    if (matches.length > 1) {
-      return { kind: "ambiguous", ids: matches };
-    }
-    return { kind: "none" };
+  isPending(record: ExecApprovalRecord<TPayload>): boolean {
+    const entry = this.pending.get(record.id);
+    return (
+      !this.retired &&
+      entry !== undefined &&
+      entry.record === record &&
+      !entry.uncertainVerdict &&
+      record.resolvedAtMs === undefined &&
+      record.expiresAtMs > Date.now()
+    );
   }
 
-  lookupPendingId(input: string): ExecApprovalIdLookupResult {
-    return this.lookupApprovalId(input);
+  isPendingDeliveryCurrent(record: ExecApprovalRecord<TPayload>): boolean {
+    return (
+      !this.retired &&
+      this.pending.get(record.id)?.record === record &&
+      record.resolvedAtMs === undefined &&
+      record.expiresAtMs > Date.now()
+    );
+  }
+
+  projectDecisionIfActive(
+    recordId: string,
+    decision: ExecApprovalDecision | null,
+  ): ExecApprovalDecision | null {
+    if (decision !== "allow-once" && decision !== "allow-always") {
+      return decision;
+    }
+    const record = this.pending.get(recordId)?.record;
+    if (!this.canUseRetainedBinding() || !record) {
+      return null;
+    }
+    return decision;
   }
 }

@@ -1,33 +1,35 @@
-/**
- * Builds stable Codex plugin/app inventory cache keys from app-server startup,
- * auth, account, and version inputs without storing secret material.
- */
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { OPENCLAW_VERSION } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { OPENCLAW_VERSION } from "openclaw/plugin-sdk/agent-harness-registration";
 import { readPluginPackageVersion } from "openclaw/plugin-sdk/extension-shared";
+import { sha256Hex } from "openclaw/plugin-sdk/node-crypto-runtime";
 import {
   buildCodexAppInventoryCacheKey,
   type CodexAppInventoryCacheKeyInput,
 } from "./app-inventory-cache.js";
-import { resolveCodexAppServerHomeDir } from "./auth-bridge.js";
+import {
+  resolveCodexAppServerHomeDir,
+  resolveCodexAppServerLocalHomeDir,
+  resolveCodexAppServerUserHomeDir,
+} from "./auth-start-options.js";
 import type { CodexAppServerRuntimeIdentity } from "./client.js";
-import type { CodexAppServerRuntimeOptions, CodexAppServerStartOptions } from "./config.js";
+import type {
+  CodexAppServerRuntimeOptions,
+  CodexAppServerStartOptions,
+} from "./config-contracts.js";
 
 const require = createRequire(import.meta.url);
 const CODEX_PLUGIN_VERSION = readPluginPackageVersion({ require });
 
-/** Inputs that identify the Codex app inventory cache scope for one runtime. */
-export type CodexPluginAppCacheKeyParams = Omit<
+type CodexPluginAppCacheKeyParams = Omit<
   CodexAppInventoryCacheKeyInput,
   "codexHome" | "endpoint"
 > & {
   appServer: Pick<CodexAppServerRuntimeOptions, "start">;
   agentDir?: string;
   runtimeIdentity?: CodexAppServerRuntimeIdentity;
+  desktopGenerationFingerprint?: string;
 };
 
-/** Builds the full app inventory cache key for Codex plugin/app discovery. */
 export function buildCodexPluginAppCacheKey(params: CodexPluginAppCacheKeyParams): string {
   return buildCodexAppInventoryCacheKey(
     {
@@ -39,19 +41,25 @@ export function buildCodexPluginAppCacheKey(params: CodexPluginAppCacheKeyParams
       accountId: params.accountId,
       envApiKeyFingerprint: params.envApiKeyFingerprint,
       appServerVersion: params.appServerVersion ?? params.runtimeIdentity?.serverVersion,
-      runtimeIdentity: params.runtimeIdentity,
+      runtimeIdentity: params.desktopGenerationFingerprint
+        ? {
+            ...params.runtimeIdentity,
+            desktopGeneration: params.desktopGenerationFingerprint,
+          }
+        : params.runtimeIdentity,
     },
     OPENCLAW_VERSION,
     CODEX_PLUGIN_VERSION,
   );
 }
 
-/** Builds a durable thread-binding fingerprint for one initialized app-server runtime. */
+type CodexConnectionFingerprintOptions = Pick<
+  CodexAppServerRuntimeOptions,
+  "start" | "connectionClass" | "remoteWorkspaceRoot"
+>;
+
 export function buildCodexAppServerRuntimeFingerprint(params: {
-  appServer: Pick<
-    CodexAppServerRuntimeOptions,
-    "start" | "connectionClass" | "remoteWorkspaceRoot"
-  >;
+  appServer: CodexConnectionFingerprintOptions;
   appServerVersion?: string;
   runtimeIdentity?: CodexAppServerRuntimeIdentity;
 }): string {
@@ -64,8 +72,41 @@ export function buildCodexAppServerRuntimeFingerprint(params: {
   });
 }
 
-/** Serializes app-server endpoint identity, including credential fingerprints. */
-export function resolveCodexPluginAppCacheEndpoint(
+export function buildCodexAppServerConnectionFingerprint(
+  appServer: CodexConnectionFingerprintOptions,
+  agentDir?: string,
+): string {
+  return JSON.stringify({
+    endpoint: resolveCodexPluginAppCacheEndpoint(appServer),
+    connectionClass: appServer.connectionClass,
+    remoteWorkspaceRoot: appServer.remoteWorkspaceRoot ?? null,
+    homeScope: appServer.start.homeScope ?? null,
+    codexHome: resolveCodexAppServerConnectionHome(appServer.start, agentDir),
+    cwd: appServer.start.cwd ?? null,
+  });
+}
+
+function resolveCodexAppServerConnectionHome(
+  start: CodexAppServerStartOptions,
+  agentDir?: string,
+): string | null {
+  const configured = start.codexHome ?? start.env?.CODEX_HOME?.trim();
+  if (configured) {
+    return configured;
+  }
+  if (start.transport === "unix" && (!start.url || start.url === "unix://")) {
+    return resolveCodexAppServerUserHomeDir(start.env ?? process.env);
+  }
+  if (start.transport !== "stdio") {
+    return null;
+  }
+  if (start.homeScope === "user") {
+    return resolveCodexAppServerUserHomeDir(process.env);
+  }
+  return agentDir ? resolveCodexAppServerLocalHomeDir(start, agentDir) : null;
+}
+
+function resolveCodexPluginAppCacheEndpoint(
   appServer: Pick<CodexAppServerRuntimeOptions, "start">,
 ): string {
   return JSON.stringify({
@@ -77,12 +118,11 @@ export function resolveCodexPluginAppCacheEndpoint(
   });
 }
 
-/** Resolves the CODEX_HOME value that scopes local app-server inventory. */
-export function resolveCodexPluginAppCacheCodexHome(
+function resolveCodexPluginAppCacheCodexHome(
   appServer: Pick<CodexAppServerRuntimeOptions, "start">,
   agentDir?: string,
 ): string | undefined {
-  const configuredCodexHome = appServer.start.env?.CODEX_HOME?.trim();
+  const configuredCodexHome = appServer.start.codexHome ?? appServer.start.env?.CODEX_HOME?.trim();
   if (configuredCodexHome) {
     return configuredCodexHome;
   }
@@ -101,15 +141,7 @@ function fingerprintCodexPluginAppCacheCredentials(
   if (!authToken && headers.length === 0) {
     return null;
   }
-  const hash = createHash("sha256");
-  hash.update("openclaw:codex:plugin-app-cache-credentials:v1");
-  hash.update("\0");
-  hash.update(authToken);
-  for (const [key, value] of headers) {
-    hash.update("\0");
-    hash.update(key);
-    hash.update("\0");
-    hash.update(value);
-  }
-  return `sha256:${hash.digest("hex")}`;
+  return `sha256:${sha256Hex(
+    ["openclaw:codex:plugin-app-cache-credentials:v1", authToken, ...headers.flat()].join("\0"),
+  )}`;
 }

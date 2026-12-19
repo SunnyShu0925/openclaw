@@ -53,6 +53,31 @@ class ChatCommandControlsTest {
   }
 
   @Test
+  fun slashCommandSuggestionsStopAtArgumentWhitespace() {
+    val command =
+      ChatCommandEntry(
+        name = "loop",
+        description = "Repeat a prompt",
+        textAliases = listOf("/loop"),
+        acceptsArgs = true,
+      )
+    val commands = listOf(command)
+    for (input in listOf("/loop ", "/loop 5m check the build", "/loop\tstatus", "/loop\nstatus")) {
+      assertEquals(
+        "Argument draft must close name suggestions: $input",
+        false,
+        shouldShowSlashCommandMenu(input),
+      )
+      assertEquals(emptyList<ChatCommandEntry>(), matchingSlashCommands(input, commands))
+    }
+    for (input in listOf("/", "/lo", "  /LO")) {
+      assertEquals(true, shouldShowSlashCommandMenu(input))
+      assertEquals(commands, matchingSlashCommands(input, commands))
+    }
+    assertEquals(false, shouldShowSlashCommandMenu("check the build"))
+  }
+
+  @Test
   fun matchingSlashCommandsKeepsGatewayAdvertisedAliases() {
     val commands =
       listOf(
@@ -121,56 +146,6 @@ class ChatCommandControlsTest {
     assertEquals(
       listOf("/new", "/model"),
       matchingSlashCommands(input = "/", commands = commands).map(::slashCommandText),
-    )
-  }
-
-  @Test
-  fun sheetSelectedNewSlashCommandCompletesGatewayCommandText() {
-    val newCommand =
-      ChatCommandEntry(
-        name = "new",
-        description = "Start fresh",
-        textAliases = listOf("/new"),
-      )
-    val modelCommand =
-      ChatCommandEntry(
-        name = "model",
-        description = "Switch model",
-        textAliases = listOf("/model"),
-        acceptsArgs = true,
-      )
-
-    assertEquals(
-      SheetSlashCommandSelection(input = "/new"),
-      resolveSheetSlashCommandSelection(newCommand),
-    )
-    assertEquals(
-      SheetSlashCommandSelection(input = "/model "),
-      resolveSheetSlashCommandSelection(modelCommand),
-    )
-  }
-
-  @Test
-  fun sheetTypedNewSlashCommandSendsThroughGateway() {
-    assertEquals(
-      SheetComposerSendAction(sendMessage = true),
-      resolveSheetComposerSendAction("/new"),
-    )
-    assertEquals(
-      SheetComposerSendAction(sendMessage = true),
-      resolveSheetComposerSendAction("  /new"),
-    )
-    assertEquals(
-      SheetComposerSendAction(sendMessage = true),
-      resolveSheetComposerSendAction("/new gpt-5.5 continue"),
-    )
-    assertEquals(
-      SheetComposerSendAction(sendMessage = true),
-      resolveSheetComposerSendAction("hello"),
-    )
-    assertEquals(
-      SheetComposerSendAction(sendMessage = false),
-      resolveSheetComposerSendAction("   "),
     )
   }
 

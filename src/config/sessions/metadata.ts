@@ -1,4 +1,3 @@
-// Session metadata derives stable origin, group, and display fields from message context.
 import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
@@ -7,169 +6,79 @@ import type { MsgContext } from "../../auto-reply/templating.js";
 import { normalizeChatType } from "../../channels/chat-type.js";
 import { resolveConversationLabel } from "../../channels/conversation-label.js";
 import { getLoadedChannelPlugin, normalizeChannelId } from "../../channels/plugins/index.js";
+import { deriveGoalSessionTitle } from "../../gateway/derive-goal-session-title.js";
+import { sanitizeChatDisplayText } from "../../shared/text/chat-display.js";
 import {
   INTERNAL_MESSAGE_CHANNEL,
   isInternalNonDeliveryChannel,
-  normalizeMessageChannel,
-} from "../../utils/message-channel.js";
-import { buildGroupDisplayName, resolveGroupSessionKey } from "./group.js";
+} from "../../utils/message-channel-constants.js";
+import { normalizeMessageChannel } from "../../utils/message-channel-core.js";
+import { WEBCHAT_PROMPT_REACTIONS_CAPABILITY } from "./client-capabilities.js";
+import { resolveGroupSessionKey } from "./group.js";
+import {
+  mergeSessionOrigin,
+  projectSessionMetaPatch,
+  type PreparedSessionMetaPatch,
+} from "./metadata-projection.js";
 import type { GroupKeyResolution, SessionEntry, SessionOrigin } from "./types.js";
 
-function isSystemEventProvider(provider?: string): boolean {
-  return provider === "heartbeat" || provider === "cron-event" || provider === "exec-event";
-}
-
-// Origin updates merge sparse channel metadata without deleting previously known fields.
-const mergeOrigin = (
-  existing: SessionOrigin | undefined,
-  next: SessionOrigin | undefined,
-): SessionOrigin | undefined => {
-  if (!existing && !next) {
-    return undefined;
-  }
-  const merged: SessionOrigin = existing ? { ...existing } : {};
-  // A provider/surface/account change is a fresh channel identity (e.g. a dmScope:"main" session
-  // moving Slack -> Telegram, or between Slack accounts). Channel-keyed fields belong to the prior
-  // channel; drop them so an inbound that omits them does not keep reactions, native threading, and
-  // status reads pointed at the previous channel.
-  const nextProvider = next?.provider;
-  const nextIsDeliverableChannel =
-    nextProvider != null &&
-    nextProvider !== INTERNAL_MESSAGE_CHANNEL &&
-    !isInternalNonDeliveryChannel(nextProvider) &&
-    !isSystemEventProvider(nextProvider);
-  const channelChanged =
-    existing != null &&
-    nextIsDeliverableChannel &&
-    ((existing.provider != null && nextProvider !== existing.provider) ||
-      (existing.surface != null && next?.surface != null && next.surface !== existing.surface) ||
-      (existing.accountId != null &&
-        next?.accountId != null &&
-        next.accountId !== existing.accountId));
-  if (channelChanged) {
-    delete merged.nativeChannelId;
-    delete merged.nativeDirectUserId;
-    delete merged.accountId;
-    delete merged.threadId;
-  }
-  if (next?.label) {
-    merged.label = next.label;
-  }
-  if (next?.provider) {
-    merged.provider = next.provider;
-  }
-  if (next?.surface) {
-    merged.surface = next.surface;
-  }
-  if (next?.chatType) {
-    merged.chatType = next.chatType;
-  }
-  if (next?.from) {
-    merged.from = next.from;
-  }
-  if (next?.to) {
-    merged.to = next.to;
-  }
-  if (next?.nativeChannelId) {
-    merged.nativeChannelId = next.nativeChannelId;
-  }
-  if (next?.nativeDirectUserId) {
-    merged.nativeDirectUserId = next.nativeDirectUserId;
-  }
-  if (next?.accountId) {
-    merged.accountId = next.accountId;
-  }
-  if (next?.threadId != null && next.threadId !== "") {
-    merged.threadId = next.threadId;
-  }
-  return Object.keys(merged).length > 0 ? merged : undefined;
-};
-
-/** Derives session origin metadata from an inbound message context. */
 export function deriveSessionOrigin(
   ctx: MsgContext,
   opts?: { skipSystemEventOrigin?: boolean },
 ): SessionOrigin | undefined {
-  if (opts?.skipSystemEventOrigin && isSystemEventProvider(ctx.Provider)) {
+  if (opts?.skipSystemEventOrigin && ctx.InternalTurnSource !== undefined) {
     return undefined;
   }
-  const label = normalizeOptionalString(resolveConversationLabel(ctx));
   const providerRaw =
     (typeof ctx.OriginatingChannel === "string" && ctx.OriginatingChannel) ||
     ctx.Surface ||
     ctx.Provider;
-  const provider = normalizeMessageChannel(providerRaw);
-  const surface = normalizeOptionalLowercaseString(ctx.Surface);
-  const chatType = normalizeChatType(ctx.ChatType) ?? undefined;
-  const from = normalizeOptionalString(ctx.From);
-  const to = normalizeOptionalString(
-    typeof ctx.OriginatingTo === "string" ? ctx.OriginatingTo : ctx.To,
-  );
-  const nativeChannelId = normalizeOptionalString(ctx.NativeChannelId);
-  const nativeDirectUserId = normalizeOptionalString(ctx.NativeDirectUserId);
-  const accountId = normalizeOptionalString(ctx.AccountId);
-  const threadId = ctx.MessageThreadId ?? undefined;
-
-  const origin: SessionOrigin = {};
-  if (label) {
-    origin.label = label;
-  }
-  if (provider) {
-    origin.provider = provider;
-  }
-  if (surface) {
-    origin.surface = surface;
-  }
-  if (chatType) {
-    origin.chatType = chatType;
-  }
-  if (from) {
-    origin.from = from;
-  }
-  if (to) {
-    origin.to = to;
-  }
-  if (nativeChannelId) {
-    origin.nativeChannelId = nativeChannelId;
-  }
-  if (nativeDirectUserId) {
-    origin.nativeDirectUserId = nativeDirectUserId;
-  }
-  if (accountId) {
-    origin.accountId = accountId;
-  }
-  if (threadId != null && threadId !== "") {
-    origin.threadId = threadId;
-  }
-
-  return Object.keys(origin).length > 0 ? origin : undefined;
+  return mergeSessionOrigin(undefined, {
+    label: normalizeOptionalString(resolveConversationLabel(ctx)),
+    provider: normalizeMessageChannel(providerRaw),
+    surface: normalizeOptionalLowercaseString(ctx.Surface),
+    chatType: normalizeChatType(ctx.ChatType),
+    from: normalizeOptionalString(ctx.From),
+    to: normalizeOptionalString(typeof ctx.OriginatingTo === "string" ? ctx.OriginatingTo : ctx.To),
+    nativeChannelId: normalizeOptionalString(ctx.NativeChannelId),
+    nativeDirectUserId: normalizeOptionalString(ctx.NativeDirectUserId),
+    avatar: normalizeOptionalString(ctx.ConversationAvatar),
+    accountId: normalizeOptionalString(ctx.AccountId),
+    threadId: ctx.MessageThreadId,
+  });
 }
 
-export function snapshotSessionOrigin(entry?: SessionEntry): SessionOrigin | undefined {
-  if (!entry?.origin) {
+function xOpeningTitle(ctx: MsgContext): string | undefined {
+  if (ctx.InboundEventKind !== "user_request" || !ctx.RawBody) {
     return undefined;
   }
-  return { ...entry.origin };
+  const body = ctx.RawBody.trim();
+  const prefix = /^(?:@[A-Za-z0-9_]{1,15}(?:[,:]\s*|\s+|$))+/u.exec(body)?.[0];
+  if (prefix === body) {
+    return undefined;
+  }
+  const recipient = normalizeOptionalLowercaseString(ctx.ChannelContext?.chat?.botUsername);
+  const handles = prefix?.toLowerCase().match(/@[a-z0-9_]+/gu);
+  return deriveGoalSessionTitle(
+    prefix && recipient && handles?.includes(`@${recipient}`) ? body.slice(prefix.length) : body,
+  );
 }
 
-export function deriveGroupSessionPatch(params: {
+function prepareGroupSessionPatch(params: {
   ctx: MsgContext;
-  sessionKey: string;
-  existing?: SessionEntry;
   groupResolution?: GroupKeyResolution | null;
-}): Partial<SessionEntry> | null {
+}) {
   const resolution = params.groupResolution ?? resolveGroupSessionKey(params.ctx);
   if (!resolution?.channel) {
     return null;
   }
 
   const channel = resolution.channel;
-  const subject = params.ctx.GroupSubject?.trim();
+  const subject = normalizeOptionalString(params.ctx.GroupSubject);
+  const topicName = normalizeOptionalString(params.ctx.TopicName);
   const space = params.ctx.GroupSpace?.trim();
   const explicitChannel = params.ctx.GroupChannel?.trim();
   const subjectLooksChannel = Boolean(subject?.startsWith("#"));
-  // Channel-looking subjects become `groupChannel` only for channel-capable providers; ordinary
-  // group chats keep the subject as human-readable metadata.
   const normalizedChannel =
     subjectLooksChannel && resolution.chatType !== "channel" ? normalizeChannelId(channel) : null;
   const isChannelProvider = Boolean(
@@ -182,35 +91,16 @@ export function deriveGroupSessionPatch(params: {
       ? subject
       : undefined);
   const nextSubject = nextGroupChannel ? undefined : subject;
+  const title = channel === "x" ? xOpeningTitle(params.ctx) : undefined;
 
-  const patch: Partial<SessionEntry> = {
-    chatType: resolution.chatType ?? "group",
-    channel,
-    groupId: resolution.id,
+  return {
+    resolution,
+    nextSubject,
+    nextGroupChannel,
+    topicName,
+    space,
+    ...(title && { openingTitle: sanitizeChatDisplayText(title) }),
   };
-  if (nextSubject) {
-    patch.subject = nextSubject;
-  }
-  if (nextGroupChannel) {
-    patch.groupChannel = nextGroupChannel;
-  }
-  if (space) {
-    patch.space = space;
-  }
-
-  const displayName = buildGroupDisplayName({
-    provider: channel,
-    subject: nextSubject ?? params.existing?.subject,
-    groupChannel: nextGroupChannel ?? params.existing?.groupChannel,
-    space: space ?? params.existing?.space,
-    id: resolution.id,
-    key: params.sessionKey,
-  });
-  if (displayName) {
-    patch.displayName = displayName;
-  }
-
-  return patch;
 }
 
 export function deriveSessionMetaPatch(params: {
@@ -219,20 +109,60 @@ export function deriveSessionMetaPatch(params: {
   existing?: SessionEntry;
   groupResolution?: GroupKeyResolution | null;
   skipSystemEventOrigin?: boolean;
+  keepDeliveryRoute?: boolean;
 }): Partial<SessionEntry> | null {
-  const groupPatch = deriveGroupSessionPatch(params);
-  const origin = deriveSessionOrigin(params.ctx, {
-    skipSystemEventOrigin: params.skipSystemEventOrigin,
+  return projectSessionMetaPatch({
+    ...params,
+    prepared: prepareSessionMetaPatch(params),
   });
-  if (!groupPatch && !origin) {
-    return null;
-  }
+}
 
-  const patch: Partial<SessionEntry> = groupPatch ? { ...groupPatch } : {};
-  const mergedOrigin = mergeOrigin(params.existing?.origin, origin);
-  if (mergedOrigin) {
-    patch.origin = mergedOrigin;
-  }
-
-  return Object.keys(patch).length > 0 ? patch : null;
+export function prepareSessionMetaPatch(params: {
+  ctx: MsgContext;
+  groupResolution?: GroupKeyResolution | null;
+  skipSystemEventOrigin?: boolean;
+  keepDeliveryRoute?: boolean;
+}): PreparedSessionMetaPatch {
+  const sourceChannel = normalizeMessageChannel(
+    params.ctx.Provider ?? params.ctx.Surface ?? params.ctx.OriginatingChannel,
+  );
+  const clientChannel = normalizeMessageChannel(
+    params.ctx.OriginatingChannel ?? params.ctx.Surface ?? params.ctx.Provider,
+  );
+  const caps = params.ctx.GatewayClientCaps;
+  return {
+    clientCapabilities:
+      caps !== undefined &&
+      params.ctx.InternalTurnSource === undefined &&
+      (params.ctx.InputProvenance === undefined ||
+        params.ctx.InputProvenance.kind === "external_user") &&
+      clientChannel !== undefined &&
+      !isInternalNonDeliveryChannel(clientChannel)
+        ? [
+            ...new Set([
+              ...caps.filter((cap) => cap !== WEBCHAT_PROMPT_REACTIONS_CAPABILITY),
+              ...(sourceChannel === INTERNAL_MESSAGE_CHANNEL
+                ? [WEBCHAT_PROMPT_REACTIONS_CAPABILITY]
+                : []),
+            ]),
+          ].toSorted()
+        : undefined,
+    group: prepareGroupSessionPatch(params),
+    privateTelegramTopicName:
+      params.ctx.ChatType === "direct" &&
+      params.ctx.MessageThreadId != null &&
+      sourceChannel === "telegram"
+        ? normalizeOptionalString(params.ctx.ThreadLabel)
+        : undefined,
+    clearAvatar: params.ctx.ConversationAvatar === "",
+    origin: params.keepDeliveryRoute
+      ? undefined
+      : deriveSessionOrigin(params.ctx, {
+          skipSystemEventOrigin: params.skipSystemEventOrigin,
+        }),
+    internalTurn:
+      params.ctx.InternalTurnSource !== undefined ||
+      sourceChannel === INTERNAL_MESSAGE_CHANNEL ||
+      (sourceChannel != null && isInternalNonDeliveryChannel(sourceChannel)),
+  };
 }

@@ -1,42 +1,71 @@
-// Application-owned approval parsing and queue state.
-import { normalizeOptionalString } from "../lib/string-coerce.ts";
+import { isRecord, isStringArray } from "@openclaw/normalization-core/record-coerce";
+import {
+  normalizeOptionalString,
+  readNonBlankString,
+  readStringValue,
+} from "@openclaw/normalization-core/string-coerce";
+import type {
+  PluginApprovalPresentationScope,
+  StreamApprovalProposal,
+} from "../../../packages/gateway-protocol/src/schema/approvals.js";
+import type { ExecApprovalCommandSpan } from "../../../src/infra/exec-approvals-core.ts";
 
 export type ExecApprovalRequestPayload = {
   command: string;
+  acceptsNote?: boolean;
+  turnActor?: ApprovalTurnActor;
+  warningText?: string | null;
+  streamProposal?: StreamApprovalProposal;
+  scope?: PluginApprovalPresentationScope | null;
   cwd?: string | null;
+  envKeys?: readonly string[];
   host?: string | null;
+  nodeId?: string | null;
   security?: string | null;
   ask?: string | null;
   agentId?: string | null;
   resolvedPath?: string | null;
   sessionKey?: string | null;
-  commandSpans?: readonly {
-    startIndex: number;
-    endIndex: number;
-  }[];
+  runId?: string | null;
+  commandSpans?: readonly ExecApprovalCommandSpan[];
   allowedDecisions?: readonly ExecApprovalDecision[];
 };
 
 export type ExecApprovalDecision = "allow-once" | "allow-always" | "deny";
 
+export type ApprovalTurnActor = { id: string; label: string };
+
+function parseApprovalTurnActor(value: unknown): ApprovalTurnActor | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const id = normalizeOptionalString(value.id);
+  const label = normalizeOptionalString(value.label);
+  return id && label ? { id, label } : undefined;
+}
+
 export type ExecApprovalRequest = {
   id: string;
-  kind: "exec" | "plugin";
+  urlPath?: string;
+  kind: "exec" | "plugin" | "system-agent";
+  canDecide?: boolean;
   request: ExecApprovalRequestPayload;
   pluginTitle?: string;
   pluginDescription?: string | null;
+  pluginDetail?: string | null;
+  pluginHasReviewEvidence?: boolean;
   pluginSeverity?: string | null;
   pluginId?: string | null;
+  pluginActions?: unknown;
+  proposalHash?: string | null;
+  sourceSessionKey?: string | null;
   createdAtMs: number;
   expiresAtMs: number;
 };
 
-export type ExecApprovalResolved = {
-  id: string;
-  decision?: string | null;
-  resolvedBy?: string | null;
-  ts?: number | null;
-};
+export function canDecideApproval(approval: ExecApprovalRequest, canGrantApprovals: boolean) {
+  return approval.canDecide ?? canGrantApprovals;
+}
 
 export type ExecApprovalPromptState = {
   client: {
@@ -44,38 +73,24 @@ export type ExecApprovalPromptState = {
   } | null;
   execApprovalQueue: ExecApprovalRequest[];
   execApprovalBusy: boolean;
-  execApprovalError: string | null;
+  execApprovalErrors: Map<string, string>;
   execApprovalRefreshes?: Set<{ removedIds: Set<string> }>;
   execApprovalExpiryTimers?: Map<string, ReturnType<typeof globalThis.setTimeout>>;
-  execApprovalExpired?: () => void;
+  execApprovalChanged?: () => void;
 };
 
 const APPROVAL_ALREADY_RESOLVED = "APPROVAL_ALREADY_RESOLVED";
 const APPROVAL_NOT_FOUND = "APPROVAL_NOT_FOUND";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
 function parseCommandSpans(
   value: unknown,
   commandLength: number,
-):
-  | {
-      startIndex: number;
-      endIndex: number;
-    }[]
-  | undefined {
+): ExecApprovalRequestPayload["commandSpans"] {
   if (!Array.isArray(value)) {
     return undefined;
   }
   const spans = value.filter(
-    (
-      item,
-    ): item is {
-      startIndex: number;
-      endIndex: number;
-    } => {
+    (item): item is NonNullable<ExecApprovalRequestPayload["commandSpans"]>[number] => {
       if (!isRecord(item)) {
         return false;
       }
@@ -105,198 +120,258 @@ function parseAllowedDecisions(value: unknown): ExecApprovalDecision[] | undefin
   return decisions.length > 0 ? decisions : undefined;
 }
 
-export function parseExecApprovalRequested(payload: unknown): ExecApprovalRequest | null {
-  if (!isRecord(payload)) {
+function parseApprovalScope(value: unknown): PluginApprovalPresentationScope | null {
+  if (!isRecord(value)) {
     return null;
   }
-  const id = normalizeOptionalString(payload.id) ?? "";
+  switch (value.kind) {
+    case "participant-session-grant":
+      return typeof value.participant === "string" && typeof value.tool === "string"
+        ? { kind: "participant-session-grant", participant: value.participant, tool: value.tool }
+        : null;
+    case "standing-grant":
+      return typeof value.automation === "string" && typeof value.command === "string"
+        ? {
+            kind: "standing-grant",
+            automation: value.automation,
+            command: value.command,
+            ...(typeof value.expiresInDays === "number"
+              ? { expiresInDays: value.expiresInDays }
+              : {}),
+          }
+        : null;
+    case "message-send":
+      return typeof value.target === "string" && typeof value.recipientCount === "number"
+        ? {
+            kind: "message-send",
+            target: value.target,
+            recipientCount: value.recipientCount,
+            ...(isStringArray(value.recipients) ? { recipients: value.recipients } : {}),
+            ...(value.audience === "internal" || value.audience === "external"
+              ? { audience: value.audience }
+              : {}),
+          }
+        : null;
+    case "payment":
+      return typeof value.amount === "string" &&
+        typeof value.currency === "string" &&
+        typeof value.target === "string"
+        ? { kind: "payment", amount: value.amount, currency: value.currency, target: value.target }
+        : null;
+    case "external-post":
+      return typeof value.target === "string" &&
+        (value.visibility === "public" || value.visibility === "restricted")
+        ? { kind: "external-post", target: value.target, visibility: value.visibility }
+        : null;
+    default:
+      return null;
+  }
+}
+
+function parseStreamProposal(value: unknown): ExecApprovalRequestPayload["streamProposal"] {
+  return isRecord(value) &&
+    typeof value.jobId === "string" &&
+    typeof value.name === "string" &&
+    (value.operation === "add" || value.operation === "update")
+    ? { jobId: value.jobId, name: value.name, operation: value.operation }
+    : undefined;
+}
+
+function parseApprovalRequested(
+  kind: ExecApprovalRequest["kind"],
+  payload: unknown,
+): ExecApprovalRequest | null {
+  if (!isRecord(payload) || !isRecord(payload.request)) {
+    return null;
+  }
+  const id = normalizeOptionalString(payload.id);
   const request = payload.request;
-  if (!id || !isRecord(request)) {
-    return null;
-  }
-  const command = typeof request.command === "string" ? request.command : "";
-  if (command.trim().length === 0) {
-    return null;
-  }
   const createdAtMs = typeof payload.createdAtMs === "number" ? payload.createdAtMs : 0;
   const expiresAtMs = typeof payload.expiresAtMs === "number" ? payload.expiresAtMs : 0;
-  if (!createdAtMs || !expiresAtMs) {
+  if (!id || !createdAtMs || !expiresAtMs) {
     return null;
   }
-  return {
+  const base = {
     id,
-    kind: "exec",
-    request: {
-      command,
-      cwd: typeof request.cwd === "string" ? request.cwd : null,
-      host: typeof request.host === "string" ? request.host : null,
-      security: typeof request.security === "string" ? request.security : null,
-      ask: typeof request.ask === "string" ? request.ask : null,
-      agentId: typeof request.agentId === "string" ? request.agentId : null,
-      resolvedPath: typeof request.resolvedPath === "string" ? request.resolvedPath : null,
-      sessionKey: typeof request.sessionKey === "string" ? request.sessionKey : null,
-      commandSpans: parseCommandSpans(request.commandSpans, command.length),
-      allowedDecisions: parseAllowedDecisions(request.allowedDecisions),
-    },
+    kind,
     createdAtMs,
     expiresAtMs,
+    ...(typeof payload.canDecide === "boolean" ? { canDecide: payload.canDecide } : {}),
   };
-}
-
-export function parseExecApprovalResolved(payload: unknown): ExecApprovalResolved | null {
-  if (!isRecord(payload)) {
-    return null;
-  }
-  const id = normalizeOptionalString(payload.id) ?? "";
-  if (!id) {
-    return null;
-  }
-  return {
-    id,
-    decision: typeof payload.decision === "string" ? payload.decision : null,
-    resolvedBy: typeof payload.resolvedBy === "string" ? payload.resolvedBy : null,
-    ts: typeof payload.ts === "number" ? payload.ts : null,
+  const turnActor = parseApprovalTurnActor(request.turnActor);
+  const source = {
+    agentId: readStringValue(request.agentId) ?? null,
+    sessionKey: readStringValue(request.sessionKey) ?? null,
+    ...(turnActor ? { turnActor } : {}),
   };
-}
-
-export function parsePluginApprovalRequested(payload: unknown): ExecApprovalRequest | null {
-  if (!isRecord(payload)) {
-    return null;
+  if (kind === "exec") {
+    const command = readNonBlankString(request.command);
+    return command
+      ? {
+          ...base,
+          request: {
+            ...source,
+            command,
+            ...(request.acceptsNote === true ? { acceptsNote: true } : {}),
+            warningText: readStringValue(request.warningText) ?? null,
+            streamProposal: parseStreamProposal(request.streamProposal),
+            cwd: readStringValue(request.cwd) ?? null,
+            envKeys: isStringArray(request.envKeys) ? request.envKeys : undefined,
+            host: readStringValue(request.host) ?? null,
+            nodeId: readStringValue(request.nodeId) ?? null,
+            security: readStringValue(request.security) ?? null,
+            ask: readStringValue(request.ask) ?? null,
+            resolvedPath: readStringValue(request.resolvedPath) ?? null,
+            runId: readStringValue(request.runId) ?? null,
+            commandSpans: parseCommandSpans(request.commandSpans, command.length),
+            allowedDecisions: parseAllowedDecisions(request.allowedDecisions),
+            scope: parseApprovalScope(request.scope),
+          },
+        }
+      : null;
   }
-  const id = normalizeOptionalString(payload.id) ?? "";
-  if (!id) {
-    return null;
-  }
-  const createdAtMs = typeof payload.createdAtMs === "number" ? payload.createdAtMs : 0;
-  const expiresAtMs = typeof payload.expiresAtMs === "number" ? payload.expiresAtMs : 0;
-  if (!createdAtMs || !expiresAtMs) {
-    return null;
-  }
-  // title, description, severity, pluginId, agentId, sessionKey live inside payload.request
-  const request = isRecord(payload.request) ? payload.request : {};
-  const title = normalizeOptionalString(request.title) ?? "";
+  const title = normalizeOptionalString(request.title);
   if (!title) {
     return null;
   }
-  const description = typeof request.description === "string" ? request.description : null;
-  const severity = typeof request.severity === "string" ? request.severity : null;
-  const pluginId = typeof request.pluginId === "string" ? request.pluginId : null;
-
+  if (kind === "plugin") {
+    return {
+      ...base,
+      request: {
+        ...source,
+        command: title,
+        allowedDecisions: parseAllowedDecisions(request.allowedDecisions),
+        scope: parseApprovalScope(request.scope),
+      },
+      pluginTitle: title,
+      pluginDescription: readStringValue(request.description) ?? null,
+      pluginDetail: readStringValue(request.detail) ?? null,
+      pluginHasReviewEvidence: request.hasReviewEvidence === true,
+      pluginSeverity: readStringValue(request.severity) ?? null,
+      pluginId: readStringValue(request.pluginId) ?? null,
+      pluginActions: request.actions,
+    };
+  }
+  const description = readNonBlankString(request.description);
+  const command = normalizeOptionalString(request.command);
+  const proposalHash = normalizeOptionalString(request.proposalHash);
+  if (!description || !command || !proposalHash) {
+    return null;
+  }
   return {
-    id,
-    kind: "plugin",
-    request: {
-      command: title,
-      agentId: typeof request.agentId === "string" ? request.agentId : null,
-      sessionKey: typeof request.sessionKey === "string" ? request.sessionKey : null,
-      allowedDecisions: parseAllowedDecisions(request.allowedDecisions),
-    },
+    ...base,
+    request: { ...source, command, allowedDecisions: ["allow-once", "deny"] },
     pluginTitle: title,
     pluginDescription: description,
-    pluginSeverity: severity,
-    pluginId,
-    createdAtMs,
-    expiresAtMs,
+    proposalHash,
   };
 }
 
-export function pruneExecApprovalQueue(queue: ExecApprovalRequest[]): ExecApprovalRequest[] {
+export function parseApprovalResolvedEvent(event: string, payload: unknown): { id: string } | null {
+  if (
+    (event !== "exec.approval.resolved" &&
+      event !== "plugin.approval.resolved" &&
+      event !== "openclaw.approval.resolved") ||
+    !isRecord(payload)
+  ) {
+    return null;
+  }
+  const id = normalizeOptionalString(payload.id);
+  return id ? { id } : null;
+}
+
+export function parseApprovalRequestedEvent(
+  event: string,
+  payload: unknown,
+): ExecApprovalRequest | null {
+  const kind =
+    event === "exec.approval.requested"
+      ? "exec"
+      : event === "plugin.approval.requested"
+        ? "plugin"
+        : event === "openclaw.approval.requested"
+          ? "system-agent"
+          : undefined;
+  return kind ? parseApprovalRequested(kind, payload) : null;
+}
+
+export async function resolveApprovalRequest(
+  client: NonNullable<ExecApprovalPromptState["client"]>,
+  approval: ExecApprovalRequest,
+  decision: ExecApprovalDecision,
+  note?: string,
+): Promise<void> {
+  await client.request("approval.resolve", {
+    id: approval.id,
+    kind: approval.kind,
+    decision,
+    ...(note ? { note } : {}),
+  });
+}
+
+export async function loadSystemAgentApprovalEvidence(
+  client: NonNullable<ExecApprovalPromptState["client"]>,
+  id: string,
+  proposalHash: string,
+): Promise<string | null> {
+  const pending = await client.request("openclaw.approval.list", {});
+  if (!Array.isArray(pending)) {
+    return null;
+  }
+  for (const value of pending) {
+    if (
+      !isRecord(value) ||
+      (value.approvalKind !== undefined && value.approvalKind !== "system-agent")
+    ) {
+      continue;
+    }
+    const approval = parseApprovalRequested("system-agent", value);
+    if (approval?.id === id && approval.proposalHash === proposalHash) {
+      return approval.pluginDescription ?? null;
+    }
+  }
+  return null;
+}
+
+function pruneExecApprovalQueue(queue: ExecApprovalRequest[]): ExecApprovalRequest[] {
   const now = Date.now();
   return queue.filter((entry) => entry.expiresAtMs > now);
-}
-
-export function addExecApproval(
-  queue: ExecApprovalRequest[],
-  entry: ExecApprovalRequest,
-): ExecApprovalRequest[] {
-  const next = pruneExecApprovalQueue(queue).filter((item) => item.id !== entry.id);
-  next.unshift(entry);
-  return next;
-}
-
-export function removeExecApproval(
-  queue: ExecApprovalRequest[],
-  id: string,
-): ExecApprovalRequest[] {
-  return pruneExecApprovalQueue(queue).filter((entry) => entry.id !== id);
-}
-
-function readGatewayErrorCode(err: unknown): string | null {
-  if (!isRecord(err)) {
-    return null;
-  }
-  return normalizeOptionalString(err.gatewayCode) ?? null;
-}
-
-function readGatewayErrorReason(err: unknown): string | null {
-  if (!isRecord(err)) {
-    return null;
-  }
-  const { details } = err;
-  if (!isRecord(details)) {
-    return null;
-  }
-  return normalizeOptionalString(details.reason) ?? null;
 }
 
 export function isStaleApprovalResolutionError(err: unknown): boolean {
   if (!(err instanceof Error)) {
     return false;
   }
-  const gatewayCode = readGatewayErrorCode(err);
-  const reason = readGatewayErrorReason(err);
-  if (reason === APPROVAL_ALREADY_RESOLVED || reason === APPROVAL_NOT_FOUND) {
-    return true;
-  }
-  if (gatewayCode === APPROVAL_NOT_FOUND) {
-    return true;
-  }
-  return /unknown or expired approval id/i.test(err.message);
+  const record = isRecord(err) ? err : null;
+  const reason = isRecord(record?.details)
+    ? normalizeOptionalString(record.details.reason)
+    : undefined;
+  return (
+    reason === APPROVAL_ALREADY_RESOLVED ||
+    reason === APPROVAL_NOT_FOUND ||
+    normalizeOptionalString(record?.gatewayCode) === APPROVAL_NOT_FOUND ||
+    /unknown or expired approval id/i.test(err.message)
+  );
 }
 
-function parseApprovalList(
-  payload: unknown,
-  parseEntry: (entry: unknown) => ExecApprovalRequest | null,
-): ExecApprovalRequest[] | null {
-  if (!Array.isArray(payload)) {
-    return null;
-  }
-  return payload.flatMap((entry) => {
-    const parsed = parseEntry(entry);
-    return parsed ? [parsed] : [];
-  });
-}
-
-function sortApprovalsNewestFirst(queue: ExecApprovalRequest[]): ExecApprovalRequest[] {
-  return queue.toSorted((a, b) => b.createdAtMs - a.createdAtMs);
-}
-
-function currentApprovalsForKind(
-  queue: ExecApprovalRequest[],
+function readRefreshedApprovals(
+  result: PromiseSettledResult<unknown>,
   kind: ExecApprovalRequest["kind"],
+  queue: ExecApprovalRequest[],
 ): ExecApprovalRequest[] {
-  return pruneExecApprovalQueue(queue).filter((entry) => entry.kind === kind);
+  if (result.status === "rejected") {
+    return pruneExecApprovalQueue(queue).filter((entry) => entry.kind === kind);
+  }
+  return Array.isArray(result.value)
+    ? result.value.flatMap((entry) => {
+        const parsed = parseApprovalRequested(kind, entry);
+        return parsed ? [parsed] : [];
+      })
+    : [];
 }
 
-function mergeRefreshedApprovalQueue(
-  refreshed: ExecApprovalRequest[],
-  refreshStartedWith: ExecApprovalRequest[],
-  currentQueue: ExecApprovalRequest[],
-  removedDuringRefresh: ReadonlySet<string>,
-): ExecApprovalRequest[] {
-  const refreshStartIds = new Set(refreshStartedWith.map((entry) => entry.id));
-  const prunedCurrentQueue = pruneExecApprovalQueue(currentQueue);
-  const currentQueueIds = new Set(prunedCurrentQueue.map((entry) => entry.id));
-  const currentRefreshed = pruneExecApprovalQueue(refreshed).filter(
-    (entry) =>
-      !removedDuringRefresh.has(entry.id) &&
-      (!refreshStartIds.has(entry.id) || currentQueueIds.has(entry.id)),
-  );
-  const refreshedIds = new Set(currentRefreshed.map((entry) => entry.id));
-  const arrivedDuringRefresh = prunedCurrentQueue.filter(
-    (entry) => !refreshStartIds.has(entry.id) && !refreshedIds.has(entry.id),
-  );
-  return sortApprovalsNewestFirst([...currentRefreshed, ...arrivedDuringRefresh]);
+function sortApprovalsOldestFirst(queue: ExecApprovalRequest[]): ExecApprovalRequest[] {
+  return queue.toSorted((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
 }
 
 function clearApprovalExpiryTimer(state: ExecApprovalPromptState, id: string): void {
@@ -323,7 +398,7 @@ function scheduleApprovalExpiryPrune(
       const hadEntry = state.execApprovalQueue.some((item) => item.id === entry.id);
       removeExecApprovalFromState(state, entry.id);
       if (hadEntry) {
-        state.execApprovalExpired?.();
+        state.execApprovalChanged?.();
       }
     },
     Math.max(0, entry.expiresAtMs - Date.now() + 500),
@@ -333,19 +408,26 @@ function scheduleApprovalExpiryPrune(
 
 function removeExecApprovalFromState(state: ExecApprovalPromptState, id: string): void {
   clearApprovalExpiryTimer(state, id);
-  const activeId = state.execApprovalQueue[0]?.id ?? null;
-  state.execApprovalQueue = removeExecApproval(state.execApprovalQueue, id);
-  if (activeId !== (state.execApprovalQueue[0]?.id ?? null)) {
-    state.execApprovalError = null;
-  }
+  state.execApprovalQueue = pruneExecApprovalQueue(state.execApprovalQueue).filter(
+    (entry) => entry.id !== id,
+  );
+  state.execApprovalErrors.delete(id);
+}
+
+export function clearExecApprovalTimers(state: ExecApprovalPromptState): void {
+  state.execApprovalExpiryTimers?.forEach((timer) => globalThis.clearTimeout(timer));
+  state.execApprovalExpiryTimers?.clear();
 }
 
 export function enqueueExecApprovalPrompt(
   state: ExecApprovalPromptState,
   entry: ExecApprovalRequest,
 ): void {
-  state.execApprovalQueue = addExecApproval(state.execApprovalQueue, entry);
-  state.execApprovalError = null;
+  const next = pruneExecApprovalQueue(state.execApprovalQueue).filter(
+    (item) => item.id !== entry.id,
+  );
+  next.push(entry);
+  state.execApprovalQueue = sortApprovalsOldestFirst(next);
   scheduleApprovalExpiryPrune(state, entry);
 }
 
@@ -367,29 +449,41 @@ export async function refreshPendingApprovalQueue(
   refreshes.add(refresh);
   const refreshStartedWith = pruneExecApprovalQueue(state.execApprovalQueue);
   try {
-    const [execResult, pluginResult] = await Promise.allSettled([
+    const [execResult, pluginResult, systemAgentResult] = await Promise.allSettled([
       client.request("exec.approval.list", {}),
       client.request("plugin.approval.list", {}),
+      client.request("openclaw.approval.list", {}),
     ]);
-    const execApprovals =
-      execResult.status === "fulfilled"
-        ? (parseApprovalList(execResult.value, parseExecApprovalRequested) ?? [])
-        : currentApprovalsForKind(state.execApprovalQueue, "exec");
-    const pluginApprovals =
-      pluginResult.status === "fulfilled"
-        ? (parseApprovalList(pluginResult.value, parsePluginApprovalRequested) ?? [])
-        : currentApprovalsForKind(state.execApprovalQueue, "plugin");
-    const refreshed = mergeRefreshedApprovalQueue(
-      sortApprovalsNewestFirst([...execApprovals, ...pluginApprovals]),
-      refreshStartedWith,
-      state.execApprovalQueue,
-      refresh.removedIds,
+    const refreshedApprovals = [
+      ...readRefreshedApprovals(execResult, "exec", state.execApprovalQueue),
+      ...readRefreshedApprovals(pluginResult, "plugin", state.execApprovalQueue),
+      ...readRefreshedApprovals(systemAgentResult, "system-agent", state.execApprovalQueue),
+    ];
+    const currentQueue = state.execApprovalQueue;
+    const removedDuringRefresh = refresh.removedIds;
+    const refreshStartIds = new Set(refreshStartedWith.map((entry) => entry.id));
+    const prunedCurrentQueue = pruneExecApprovalQueue(currentQueue);
+    const currentQueueIds = new Set(prunedCurrentQueue.map((entry) => entry.id));
+    const currentRefreshed = pruneExecApprovalQueue(refreshedApprovals).filter(
+      (entry) =>
+        !removedDuringRefresh.has(entry.id) &&
+        (!refreshStartIds.has(entry.id) || currentQueueIds.has(entry.id)),
     );
+    const incomingIds = new Set(currentRefreshed.map((entry) => entry.id));
+    const arrivedDuringRefresh = prunedCurrentQueue.filter(
+      (entry) => !refreshStartIds.has(entry.id) && !incomingIds.has(entry.id),
+    );
+    const refreshed = sortApprovalsOldestFirst([...currentRefreshed, ...arrivedDuringRefresh]);
     if (options?.isCurrentClient && !options.isCurrentClient(client)) {
       return false;
     }
     state.execApprovalQueue = refreshed;
     const refreshedIds = new Set(refreshed.map((entry) => entry.id));
+    for (const id of state.execApprovalErrors.keys()) {
+      if (!refreshedIds.has(id)) {
+        state.execApprovalErrors.delete(id);
+      }
+    }
     for (const id of state.execApprovalExpiryTimers?.keys() ?? []) {
       if (!refreshedIds.has(id)) {
         clearApprovalExpiryTimer(state, id);
@@ -398,21 +492,15 @@ export async function refreshPendingApprovalQueue(
     for (const entry of refreshed) {
       scheduleApprovalExpiryPrune(state, entry);
     }
-    return true;
+    return [execResult, pluginResult, systemAgentResult].every(
+      (result) => result.status === "fulfilled",
+    );
   } finally {
     refreshes.delete(refresh);
     if (refreshes.size === 0) {
       state.execApprovalRefreshes = undefined;
     }
   }
-}
-
-export function dismissExecApprovalPrompt(state: ExecApprovalPromptState, id: string): void {
-  removeExecApprovalFromState(state, id);
-  for (const refresh of state.execApprovalRefreshes ?? []) {
-    refresh.removedIds.add(id);
-  }
-  state.execApprovalError = null;
 }
 
 export function clearResolvedExecApprovalPrompt(state: ExecApprovalPromptState, id: string): void {

@@ -1,307 +1,493 @@
-// Browser tests cover pw tools core ssrf guard plugin behavior.
+import { runInNewContext } from "node:vm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { BrowserObservedDialogBlockedError } from "./pw-session-contracts.js";
+import { heldAction, type NavigationGuardCall } from "./pw-tools-core.guard-test-support.js";
 
 const pageState = vi.hoisted(() => ({
   page: null as Record<string, unknown> | null,
   locator: null as Record<string, unknown> | null,
 }));
 
-const sessionMocks = vi.hoisted(() => ({
-  assertPageNavigationCompletedSafely: vi.fn(async () => {}),
-  closeBlockedNavigationTarget: vi.fn(async () => {}),
-  ensurePageState: vi.fn(() => ({})),
-  forceDisconnectPlaywrightForTarget: vi.fn(async () => {}),
-  getPageForTargetId: vi.fn(async () => {
-    if (!pageState.page) {
-      throw new Error("missing page");
+const session = await vi.hoisted(async () => {
+  const { createGuardSession } = await import("./pw-tools-core.guard-test-support.js");
+  const required = (key: keyof typeof pageState) => () => {
+    const value = pageState[key];
+    if (!value) {
+      throw new Error(`missing ${key}`);
     }
-    return pageState.page;
-  }),
-  gotoPageWithNavigationGuard: vi.fn(async () => null),
-  isBrowserObservedDialogBlockedError: vi.fn(() => false),
-  isPolicyDenyNavigationError: vi.fn(() => false),
-  markObservedDialogsHandledRemotelyForPage: vi.fn(() => ({})),
-  refLocator: vi.fn(() => {
-    if (!pageState.locator) {
-      throw new Error("missing locator");
+    return value;
+  };
+  return {
+    ...createGuardSession(required("page"), required("locator")),
+    closeBlockedNavigationTarget: vi.fn(async () => {}),
+    gotoPageWithNavigationGuard: vi.fn(async () => null),
+    storeRoleRefsForTarget: vi.fn(() => {}),
+  };
+});
+
+vi.mock("./pw-session.js", () => session);
+
+const pw = await import("./pw-tools-core.interactions.actions.js");
+const { waitForViaPlaywright } = await import("./pw-tools-core.interactions.content.js");
+
+const target = { cdpPolicy: {}, cdpUrl: "http://127.0.0.1:18792", targetId: "tab-1" };
+const strict = { ...target, ssrfPolicy: { allowPrivateNetwork: false } };
+const proxied = { ...strict, browserProxyMode: "explicit-browser-proxy" } as const;
+
+function trackSettlement(task: Promise<unknown>) {
+  const settled = vi.fn();
+  void task.finally(settled).catch(() => {});
+  return settled;
+}
+
+function pendingHover(url = "about:blank") {
+  const ctrl = new AbortController();
+  const hover = heldAction();
+  install({ url: () => url }, { hover: hover.run });
+  return { ctrl, hover };
+}
+
+function startHover(ctrl?: AbortController) {
+  return pw.hoverViaPlaywright({ ...strict, ref: "1", signal: ctrl?.signal });
+}
+
+function install(
+  page: Record<string, unknown> = { url: () => "https://example.com" },
+  locator: Record<string, unknown> = {},
+): void {
+  const mainFrame = {};
+  page.mainFrame ??= vi.fn(() => mainFrame);
+  page.on ??= vi.fn();
+  page.off ??= vi.fn();
+  pageState.page = page;
+  pageState.locator = locator;
+}
+
+function guardOnce(implementation: (args: NavigationGuardCall) => Promise<unknown>): void {
+  session.withPageNavigationRequestGuard.mockImplementationOnce(implementation);
+}
+function denyAfterAction(blocked: Error) {
+  guardOnce(async ({ action, page }) => {
+    await action(page.url());
+    throw blocked;
+  });
+}
+
+function trackGuardSettlement() {
+  const settled = vi.fn();
+  guardOnce(async ({ action, page }) => {
+    try {
+      return await action(page.url());
+    } finally {
+      settled();
     }
-    return pageState.locator;
-  }),
-  restoreRoleRefsForTarget: vi.fn(() => {}),
-  storeRoleRefsForTarget: vi.fn(() => {}),
-}));
+  });
+  return settled;
+}
 
-const pageCdpMocks = vi.hoisted(() => ({
-  markBackendDomRefsOnPage: vi.fn(async () => new Set<string>()),
-  withPageScopedCdpClient: vi.fn(
-    async ({ fn }: { fn: (send: () => Promise<unknown>) => unknown }) =>
-      await fn(async () => ({ nodes: [] })),
-  ),
-}));
+function policyFailure(message = "browser navigation blocked by policy") {
+  return Object.assign(new Error(message), { name: "SsrFBlockedError" });
+}
 
-vi.mock("./pw-session.js", () => sessionMocks);
-vi.mock("./pw-session.page-cdp.js", () => pageCdpMocks);
+function expectQuarantined() {
+  expect(session.quarantineBlockedNavigationTarget).toHaveBeenCalledWith({
+    cdpUrl: target.cdpUrl,
+    targetId: target.targetId,
+    page: pageState.page,
+  });
+}
 
-const interactions = await import("./pw-tools-core.interactions.js");
-const snapshots = await import("./pw-tools-core.snapshot.js");
+function documentPage<T>(
+  waitForFunction: T,
+  options: { url?: () => string; waitForTimeout?: () => Promise<void> } = {},
+) {
+  const documentHandle = { dispose: vi.fn(async () => {}) };
+  const page = {
+    url: () => "https://example.com",
+    evaluateHandle: vi.fn(async () => documentHandle),
+    waitForFunction,
+    ...options,
+  };
+  install(page);
+  return { page, documentHandle };
+}
+type WaitState = { document: unknown; source: string };
+type WaitPredicate = (state: WaitState) => boolean;
+function preservePolicyDenial(blocked: Error) {
+  session.isPolicyDenyNavigationError.mockImplementation((err: unknown) => err === blocked);
+  session.wasBrowserNavigationSourcePreservedAfterPolicyDenial.mockImplementation(
+    (err: unknown) => err === blocked,
+  );
+}
+function wait(signal?: AbortSignal, fn = "() => true") {
+  return waitForViaPlaywright({ ...strict, fn, signal });
+}
 
 describe("pw-tools-core browser SSRF guards", () => {
   beforeEach(() => {
     pageState.page = null;
     pageState.locator = null;
-    for (const fn of Object.values(sessionMocks)) {
-      fn.mockClear();
-    }
-    for (const fn of Object.values(pageCdpMocks)) {
+    session.isBrowserObservedDialogBlockedError.mockReturnValue(false);
+    session.isPolicyDenyNavigationError.mockReturnValue(false);
+    session.wasBrowserNavigationSourcePreservedAfterPolicyDenial.mockReturnValue(false);
+    for (const fn of Object.values(session)) {
       fn.mockClear();
     }
   });
 
-  it("re-checks click-triggered navigations with the session safety helper", async () => {
-    let currentUrl = "https://example.com";
-    pageState.page = { url: vi.fn(() => currentUrl) };
-    pageState.locator = {
-      click: vi.fn(async () => {
-        currentUrl = "https://target.example";
+  it.each(["() => true", "async () => true"])(
+    "guards serialized %s wait predicates without host compilation",
+    async (fn) => {
+      let currentUrl = "https://example.com";
+      const order: string[] = [];
+      guardOnce(async ({ action, page }) => {
+        order.push("guard");
+        return await action(page.url());
+      });
+      const waitForFunction = vi.fn(async (predicate: WaitPredicate, state: WaitState) => {
+        order.push("predicate");
+        const browserState = { ...state, document: {} };
+        const browser = { state: browserState, document: browserState.document };
+        const poll = () => runInNewContext(`(${predicate.toString()})(state)`, browser);
+        expect(poll()).toBe(!fn.startsWith("async"));
+        if (fn.startsWith("async")) {
+          await Promise.resolve();
+          expect(poll()).toBe(true);
+        }
+        currentUrl = "https://93.184.216.34/target";
+        return { dispose: async () => {} };
+      });
+      const { documentHandle } = documentPage(waitForFunction, {
+        url: () => currentUrl,
+        waitForTimeout: vi.fn(async () => {
+          order.push("passive");
+        }),
+      });
+      const hostFunction = vi.spyOn(globalThis, "Function").mockImplementation(() => {
+        throw new EvalError("Host code generation is disabled");
+      });
+      try {
+        await waitForViaPlaywright({ ...proxied, timeMs: 1, fn });
+      } finally {
+        hostFunction.mockRestore();
+      }
+      expect(waitForFunction).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Function),
+        { document: documentHandle, source: fn },
+        { timeout: expect.any(Number) },
+      );
+      expect(order).toEqual(["guard", "passive", "predicate"]);
+      expect(session.withPageNavigationRequestGuard).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ssrfPolicy: { allowPrivateNetwork: false },
+          browserProxyMode: "explicit-browser-proxy",
+        }),
+      );
+      expect(session.closeBlockedNavigationTarget).not.toHaveBeenCalled();
+      expect(documentHandle.dispose).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("rejects invalid wait syntax before starting passive waits", async () => {
+    const waitForTimeout = vi.fn(async () => {});
+    install({ url: () => "https://example.com", waitForTimeout });
+    await expect(waitForViaPlaywright({ ...strict, timeMs: 1, fn: "return (" })).rejects.toThrow(
+      SyntaxError,
+    );
+    expect(waitForTimeout).not.toHaveBeenCalled();
+  });
+
+  it("does not recreate a wait predicate in a replacement document", async () => {
+    const { documentHandle } = documentPage(
+      vi.fn(async (predicate: WaitPredicate, state: WaitState) =>
+        predicate({ ...state, document: {} }),
+      ),
+      { url: () => "https://example.com/next" },
+    );
+
+    await expect(wait(undefined, "() => document.cookie")).rejects.toThrow(
+      "Wait predicate document changed",
+    );
+
+    expect(documentHandle.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("does not start a predicate after aborting an earlier wait condition", async () => {
+    const ctrl = new AbortController();
+    const dialogError = new BrowserObservedDialogBlockedError({
+      dialogs: { pending: [], recent: [] },
+    });
+    session.isBrowserObservedDialogBlockedError.mockReturnValueOnce(true);
+    session.isBrowserObservedDialogBlockedError.mockReturnValueOnce(true);
+    const waitForFunction = vi.fn(async () => {});
+    install({
+      url: vi.fn(() => "https://example.com"),
+      waitForTimeout: vi.fn(async () => {
+        ctrl.abort(dialogError);
       }),
-    };
-
-    await interactions.clickViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      ref: "1",
-      ssrfPolicy: { allowPrivateNetwork: false },
+      waitForFunction,
     });
 
-    expect(sessionMocks.assertPageNavigationCompletedSafely).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      page: pageState.page,
-      response: null,
-      ssrfPolicy: { allowPrivateNetwork: false },
-      targetId: "tab-1",
+    await expect(
+      waitForViaPlaywright({
+        ...strict,
+        timeMs: 1,
+        fn: "() => true",
+        signal: ctrl.signal,
+      }),
+    ).rejects.toBe(dialogError);
+    await Promise.resolve();
+    expect(waitForFunction).not.toHaveBeenCalled();
+    expect(session.markObservedDialogsHandledRemotelyForPage).toHaveBeenCalledWith(
+      pageState.page,
+      dialogError.browserState.dialogs.pending,
+    );
+  });
+
+  it("does not start a predicate when document capture finishes after abort", async () => {
+    const ctrl = new AbortController();
+    const waitForFunction = vi.fn(async () => {});
+    const { page, documentHandle } = documentPage(waitForFunction);
+    page.evaluateHandle.mockImplementation(async () => {
+      ctrl.abort(new Error("aborted during document capture"));
+      return documentHandle;
     });
+
+    await expect(wait(ctrl.signal)).rejects.toThrow("aborted during document capture");
+
+    expect(waitForFunction).not.toHaveBeenCalled();
+    expect(documentHandle.dispose).toHaveBeenCalledOnce();
+  });
+
+  it.each(["observed denial", "pending denial", "pending allow"])(
+    "joins %s before returning cancellation",
+    async (mode) => {
+      const observed = mode === "observed denial";
+      const denied = mode !== "pending allow";
+      const { ctrl, hover } = pendingHover();
+      const policy = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const blocked = policyFailure();
+      let guardSettled = false;
+      if (denied) {
+        preservePolicyDenial(blocked);
+      }
+      guardOnce(async ({ action, onPolicyCheckStarted, onPolicyDenied, page }) => {
+        const actionTask = action(page.url());
+        if (observed) {
+          onPolicyDenied?.({ state: "detected", error: blocked });
+        } else {
+          onPolicyCheckStarted?.(policy.promise);
+        }
+        started.resolve();
+        try {
+          await policy.promise;
+          if (observed) {
+            onPolicyDenied?.({ state: "handled", error: blocked, sourcePreserved: true });
+          }
+        } catch (err) {
+          onPolicyDenied?.({ state: "detected", error: err });
+          onPolicyDenied?.({ state: "handled", error: err, sourcePreserved: true });
+        }
+        try {
+          const result = await actionTask;
+          if (denied) {
+            throw blocked;
+          }
+          return result;
+        } finally {
+          guardSettled = true;
+        }
+      });
+      const task = startHover(ctrl);
+      await started.promise;
+      ctrl.abort(new Error("aborted while policy pending"));
+      const settled = trackSettlement(task);
+      await Promise.resolve();
+      expect(settled).not.toHaveBeenCalled();
+      if (denied && !observed) {
+        policy.reject(blocked);
+      } else {
+        policy.resolve();
+      }
+      await Promise.resolve();
+      expect(settled).not.toHaveBeenCalled();
+      expect(guardSettled).toBe(false);
+      hover.resolve();
+      if (denied) {
+        await expect(task).rejects.toBe(blocked);
+      } else {
+        await expect(task).rejects.toThrow("aborted while policy pending");
+      }
+      await vi.waitFor(() => expect(guardSettled).toBe(true));
+    },
+  );
+
+  it("quarantines immediately when a preserved denied source later becomes unsafe", async () => {
+    const { ctrl, hover } = pendingHover();
+    const unsafeReported = Promise.withResolvers<void>();
+    const detected = Promise.withResolvers<void>();
+    const blocked = policyFailure();
+    preservePolicyDenial(blocked);
+    guardOnce(async ({ action, onPolicyDenied, page }) => {
+      const actionTask = action(page.url());
+      onPolicyDenied?.({ state: "detected", error: blocked });
+      detected.resolve();
+      onPolicyDenied?.({ state: "handled", error: blocked, sourcePreserved: true });
+      await unsafeReported.promise;
+      onPolicyDenied?.({ state: "handled", error: blocked, sourcePreserved: false });
+      await actionTask;
+      throw blocked;
+    });
+
+    const task = startHover(ctrl);
+    await detected.promise;
+    ctrl.abort(new Error("aborted after policy denial"));
+    unsafeReported.resolve();
+
+    await vi.waitFor(expectQuarantined);
+    hover.resolve();
+    await expect(task).rejects.toBe(blocked);
+  });
+
+  it("quarantines a late unpreserved policy failure before returning cancellation", async () => {
+    const { ctrl, hover } = pendingHover("https://example.com");
+    const blocked = policyFailure("late browser navigation blocked by policy");
+    session.isPolicyDenyNavigationError.mockImplementationOnce(
+      (err: unknown) => err instanceof Error && err.name === "SsrFBlockedError",
+    );
+    denyAfterAction(blocked);
+
+    const task = startHover(ctrl);
+    await hover.started;
+    ctrl.abort(new Error("aborted by test"));
+    hover.resolve();
+    await expect(task).rejects.toBe(blocked);
+    await vi.waitFor(expectQuarantined);
   });
 
   it("preserves SSRF policy when aborting a pending click", async () => {
     const ctrl = new AbortController();
-    let clickStarted: () => void = () => {};
-    const clickStartedPromise = new Promise<void>((resolve) => {
-      clickStarted = resolve;
-    });
-    pageState.page = { url: vi.fn(() => "https://example.com") };
-    pageState.locator = {
-      click: vi.fn(() => {
-        clickStarted();
-        return new Promise(() => {});
+    const click = heldAction();
+    let nativeSignal: AbortSignal | undefined;
+    install(undefined, {
+      click: vi.fn((options: { signal?: AbortSignal }) => {
+        nativeSignal = options.signal;
+        return click.run();
       }),
-    };
+    });
 
-    const task = interactions.clickViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
+    const task = pw.clickViaPlaywright({
+      ...target,
       ref: "1",
       ssrfPolicy: { dangerouslyAllowPrivateNetwork: false },
       signal: ctrl.signal,
     });
 
-    await clickStartedPromise;
+    await click.started;
     ctrl.abort(new Error("aborted by test"));
+    expect(nativeSignal?.aborted).toBe(true);
+    click.reject(
+      Object.assign(new Error("cancelled", { cause: nativeSignal?.reason }), {
+        name: "AbortError",
+      }),
+    );
 
     await expect(task).rejects.toThrow("aborted by test");
-    expect(sessionMocks.forceDisconnectPlaywrightForTarget).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      ssrfPolicy: { dangerouslyAllowPrivateNetwork: false },
-      reason: "click aborted",
-    });
+    expect(session.forceDisconnectPlaywrightForTarget).not.toHaveBeenCalled();
+    expect(session.withPageNavigationRequestGuard).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ssrfPolicy: { dangerouslyAllowPrivateNetwork: false },
+      }),
+    );
   });
 
-  it("re-checks select-triggered navigations with the session safety helper", async () => {
-    let currentUrl = "https://example.com";
-    pageState.page = { url: vi.fn(() => currentUrl) };
-    pageState.locator = {
-      selectOption: vi.fn(async () => {
-        currentUrl = "https://target.example";
-      }),
-    };
+  it.each([false, true])("stops multi-step typing after abort (slowly=%s)", async (slowly) => {
+    const ctrl = new AbortController();
+    const firstStep = heldAction();
+    const click = vi.fn(async () => {});
+    const fill = vi.fn(async () => {});
+    const type = vi.fn(async () => {});
+    const press = vi.fn(async () => {});
+    const locator = { click, fill, type, press };
+    locator[slowly ? "click" : "fill"].mockImplementation(firstStep.run);
+    install(undefined, locator);
+    const settled = trackGuardSettlement();
 
-    await interactions.selectOptionViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
+    const task = pw.typeViaPlaywright({
+      ...strict,
       ref: "1",
-      values: ["go"],
-      ssrfPolicy: { allowPrivateNetwork: false },
+      text: "value",
+      submit: true,
+      slowly,
+      signal: ctrl.signal,
     });
 
-    expect(sessionMocks.assertPageNavigationCompletedSafely).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      page: pageState.page,
-      response: null,
-      ssrfPolicy: { allowPrivateNetwork: false },
-      targetId: "tab-1",
-    });
+    await firstStep.started;
+    ctrl.abort(new Error("aborted by test"));
+    expect(settled).not.toHaveBeenCalled();
+    firstStep.resolve();
+    await expect(task).rejects.toThrow("aborted by test");
+    expect(settled).toHaveBeenCalledOnce();
+    expect(type).not.toHaveBeenCalled();
+    expect(press).not.toHaveBeenCalled();
   });
 
-  it("re-checks form fill-triggered navigations with the session safety helper", async () => {
-    let currentUrl = "https://example.com";
-    pageState.page = { url: vi.fn(() => currentUrl) };
-    pageState.locator = {
-      fill: vi.fn(async () => {
-        currentUrl = "https://target.example";
+  it("stops form filling when the first field's request guard denies navigation", async () => {
+    const fill = vi.fn(async () => {});
+    const blocked = policyFailure("blocked field navigation");
+    install(undefined, { fill });
+    denyAfterAction(blocked);
+
+    await expect(
+      pw.fillFormViaPlaywright({
+        ...strict,
+        fields: [
+          { ref: "1", type: "text", value: "first" },
+          { ref: "2", type: "text", value: "second" },
+        ],
       }),
-    };
+    ).rejects.toThrow("blocked field navigation");
 
-    await interactions.fillFormViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      fields: [{ ref: "1", type: "text", value: "go" }],
-      ssrfPolicy: { allowPrivateNetwork: false },
-    });
-
-    expect(sessionMocks.assertPageNavigationCompletedSafely).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      page: pageState.page,
-      response: null,
-      ssrfPolicy: { allowPrivateNetwork: false },
-      targetId: "tab-1",
-    });
+    expect(fill).toHaveBeenCalledOnce();
   });
-
-  it("re-checks the current page before evaluating page content", async () => {
-    const evaluate = vi.fn(async () => "ok");
-    pageState.page = {
-      evaluate,
-      url: vi.fn(() => "https://example.com"),
-    };
-
-    await interactions.evaluateViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      fn: "() => document.body.innerText",
-      ssrfPolicy: { allowPrivateNetwork: false },
+  it.each([false, true])("settles evaluation interruption (dialog=%s)", async (dialog) => {
+    const ctrl = new AbortController();
+    const evaluation = heldAction<boolean>();
+    install({ url: () => "https://example.com/current", evaluate: evaluation.run });
+    const task = pw.evaluateViaPlaywright({
+      ...(dialog ? target : strict),
+      fn: dialog ? "() => alert('x')" : "() => 1",
+      signal: ctrl.signal,
     });
-
-    expect(sessionMocks.assertPageNavigationCompletedSafely).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      page: pageState.page,
-      response: null,
-      ssrfPolicy: { allowPrivateNetwork: false },
-      targetId: "tab-1",
-    });
-    expect(
-      sessionMocks.assertPageNavigationCompletedSafely.mock.invocationCallOrder[0],
-    ).toBeLessThan(evaluate.mock.invocationCallOrder[0]);
-  });
-
-  it("preserves helper compatibility when no ssrfPolicy is provided", async () => {
-    pageState.page = { url: vi.fn(() => "https://example.com") };
-    pageState.locator = { click: vi.fn(async () => {}) };
-
-    await interactions.clickViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      ref: "1",
-      // no ssrfPolicy: direct helper callers keep previous compatibility semantics
-    });
-
-    expect(sessionMocks.assertPageNavigationCompletedSafely).not.toHaveBeenCalled();
-  });
-
-  it("re-checks batched click-triggered navigations with the session safety helper", async () => {
-    let currentUrl = "https://example.com";
-    pageState.page = { url: vi.fn(() => currentUrl) };
-    pageState.locator = {
-      click: vi.fn(async () => {
-        currentUrl = "https://target.example";
-      }),
-    };
-
-    await interactions.batchViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      actions: [{ kind: "click", ref: "1" }],
-      ssrfPolicy: { allowPrivateNetwork: false },
-    });
-
-    expect(sessionMocks.assertPageNavigationCompletedSafely).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      page: pageState.page,
-      response: null,
-      ssrfPolicy: { allowPrivateNetwork: false },
-      targetId: "tab-1",
-    });
-  });
-
-  it("re-checks current page URL before snapshotting AI content", async () => {
-    const ariaSnapshot = vi.fn(async () => 'button "Save"');
-    pageState.page = {
-      ariaSnapshot,
-      url: vi.fn(() => "https://example.com"),
-    };
-
-    await snapshots.snapshotAiViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      ssrfPolicy: { allowPrivateNetwork: false },
-    });
-
-    expect(sessionMocks.assertPageNavigationCompletedSafely).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      page: pageState.page,
-      response: null,
-      ssrfPolicy: { allowPrivateNetwork: false },
-      targetId: "tab-1",
-    });
-    expect(
-      sessionMocks.assertPageNavigationCompletedSafely.mock.invocationCallOrder[0],
-    ).toBeLessThan(ariaSnapshot.mock.invocationCallOrder[0]);
-  });
-
-  it("re-checks current page URL before role snapshots", async () => {
-    const ariaSnapshot = vi.fn(async () => "");
-    pageState.page = {
-      locator: vi.fn(() => ({ ariaSnapshot })),
-      url: vi.fn(() => "https://example.com"),
-    };
-
-    await snapshots.snapshotRoleViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      ssrfPolicy: { allowPrivateNetwork: false },
-    });
-
-    expect(sessionMocks.assertPageNavigationCompletedSafely).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      page: pageState.page,
-      response: null,
-      ssrfPolicy: { allowPrivateNetwork: false },
-      targetId: "tab-1",
-    });
-    expect(
-      sessionMocks.assertPageNavigationCompletedSafely.mock.invocationCallOrder[0],
-    ).toBeLessThan(ariaSnapshot.mock.invocationCallOrder[0]);
-  });
-
-  it("re-checks current page URL before aria snapshots", async () => {
-    pageState.page = {
-      url: vi.fn(() => "https://example.com"),
-    };
-
-    await snapshots.snapshotAriaViaPlaywright({
-      cdpUrl: "http://127.0.0.1:18792",
-      targetId: "tab-1",
-      ssrfPolicy: { allowPrivateNetwork: false },
-    });
-
-    expect(sessionMocks.assertPageNavigationCompletedSafely).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:18792",
-      page: pageState.page,
-      response: null,
-      ssrfPolicy: { allowPrivateNetwork: false },
-      targetId: "tab-1",
-    });
-    expect(
-      sessionMocks.assertPageNavigationCompletedSafely.mock.invocationCallOrder[0],
-    ).toBeLessThan(pageCdpMocks.withPageScopedCdpClient.mock.invocationCallOrder[0]);
+    await evaluation.started;
+    const error = dialog
+      ? new BrowserObservedDialogBlockedError({
+          dialogs: {
+            pending: [{ id: "d1", type: "alert", message: "x", openedAt: "2026-09-08T00:00:00Z" }],
+            recent: [],
+          },
+        })
+      : new Error("aborted by test");
+    session.isBrowserObservedDialogBlockedError.mockImplementation(
+      (err) => err instanceof BrowserObservedDialogBlockedError,
+    );
+    ctrl.abort(error);
+    await expect(task).rejects.toBe(error);
+    if (error instanceof BrowserObservedDialogBlockedError) {
+      expect(session.forceDisconnectPlaywrightForTarget).not.toHaveBeenCalled();
+      evaluation.resolve(true);
+      await vi.waitFor(() =>
+        expect(session.markObservedDialogsHandledRemotelyForPage).toHaveBeenCalledWith(
+          pageState.page,
+          error.browserState.dialogs.pending,
+        ),
+      );
+    } else {
+      expect(session.forceDisconnectPlaywrightForTarget).toHaveBeenCalledWith({
+        ...target,
+        page: pageState.page,
+      });
+    }
   });
 });

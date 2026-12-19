@@ -1,6 +1,21 @@
-// Gateway chat run state registries.
-// Tracks active runs, delta buffers, tool recipients, and session subscribers.
-import type { AgentEventPayload } from "../infra/agent-events.js";
+import type { AgentPlanStep } from "../channels/streaming.js";
+import type { captureSessionEntryView } from "../config/sessions/session-entry-view.js";
+import type { AgentEventPayload, AgentAssistantSourceReceipt } from "../infra/agent-events.js";
+import type { ChatRef } from "../sessions/chat-ref.js";
+import type { ChatCanvasBlock } from "./chat-display-projection.canvas.js";
+import {
+  createLiveAssistantTextProjection,
+  normalizeLiveAssistantBufferedText,
+  projectLiveAssistantBufferedText,
+} from "./live-chat-projector.js";
+import * as assistantText from "./server-chat-buffer.js";
+import type { ChatRunProgressSnapshot } from "./server-chat-progress-snapshot.js";
+import { updateChatRunProgressSnapshot } from "./server-chat-progress-snapshot.js";
+import {
+  createToolEventRecipientRegistry,
+  type ChatRunToolRecipientState,
+} from "./server-chat-tool-recipients.js";
+import type { DedupeEntry } from "./server-shared.js";
 
 export type ChatRunTiming = {
   ackedAtMs: number;
@@ -15,247 +30,478 @@ export type ChatRunRegistration = {
   agentId?: string;
   clientRunId: string;
   chatSendTiming?: ChatRunTiming;
+  chatSend?: true;
+  senderConnId?: string;
 };
 
 export type ChatRunEntry = ChatRunRegistration & {
-  registeredAtMs: number;
   registeredSequence: number;
 };
 
-export type ChatAbortMarker = number | { abortedAtMs: number; sequence: number };
+export type ChatAbortMarker = {
+  abortedAtMs: number;
+  sequence: number;
+  pendingInputCancellation?: { chat: ChatRef; endCause: "user-stop" };
+  unadmitted?: {
+    attemptId: string;
+    chat: ChatRef;
+    view: ReturnType<typeof captureSessionEntryView>;
+    response: DedupeEntry;
+  };
+};
 
 let chatRunOrderingSequence = 0;
 
-function nextChatRunOrderingSequence(): number {
-  chatRunOrderingSequence += 1;
-  return chatRunOrderingSequence;
-}
-
-/** Stamp a chat run registration with the process-local ordering metadata used for abort freshness checks. */
-export function createChatRunEntry(entry: ChatRunRegistration): ChatRunEntry {
-  return {
-    ...entry,
-    registeredAtMs: Date.now(),
-    registeredSequence: nextChatRunOrderingSequence(),
-  };
-}
-
-/** Create an abort marker ordered against chat run registrations, using a shared monotonic sequence. */
 export function createChatAbortMarker(now = Date.now()): ChatAbortMarker {
-  return { abortedAtMs: now, sequence: nextChatRunOrderingSequence() };
+  return { abortedAtMs: now, sequence: ++chatRunOrderingSequence };
 }
 
-/** Return the wall-clock timestamp used by maintenance TTL pruning for both legacy and structured markers. */
 export function chatAbortMarkerTimestampMs(marker: ChatAbortMarker): number {
-  return typeof marker === "number" ? marker : marker.abortedAtMs;
+  return marker.abortedAtMs;
 }
 
-/**
- * Return whether an abort marker should suppress events for the given chat run registration.
- * Structured markers compare the monotonic sequence first so same-millisecond aborts stay ordered;
- * legacy numeric markers fall back to timestamp comparison, and a missing entry preserves old suppress-on-presence behavior.
- */
+export function chatAbortPendingInputEndCause(
+  marker: ChatAbortMarker | undefined,
+  chat: Pick<ChatRef, "agentId" | "storePath" | "sessionKey">,
+): "user-stop" | undefined {
+  const cancellation = marker?.pendingInputCancellation;
+  if (
+    cancellation?.chat.agentId === chat.agentId &&
+    cancellation.chat.storePath === chat.storePath &&
+    cancellation.chat.sessionKey === chat.sessionKey
+  ) {
+    return cancellation.endCause;
+  }
+  return undefined;
+}
+
 export function isChatAbortMarkerCurrent(
   marker: ChatAbortMarker | undefined,
-  entry?: Pick<ChatRunEntry, "registeredAtMs" | "registeredSequence">,
+  entry?: Pick<ChatRunEntry, "registeredSequence">,
 ): boolean {
   if (marker === undefined) {
     return false;
   }
-  if (!entry) {
-    return true;
-  }
-  if (typeof marker !== "number" && typeof entry.registeredSequence === "number") {
-    return marker.sequence >= entry.registeredSequence;
-  }
-  if (typeof entry.registeredAtMs !== "number") {
-    return true;
-  }
-  const abortedAtMs = typeof marker === "number" ? marker : marker.abortedAtMs;
-  return abortedAtMs >= entry.registeredAtMs;
+  return !entry || marker.sequence >= entry.registeredSequence;
 }
 
 export type BufferedAgentEvent = {
   sessionKey?: string;
   agentId?: string;
+  controlUiVisible?: boolean;
+  isCurrent?: () => boolean;
   payload: AgentEventPayload & { spawnedBy?: string };
 };
 
-export type ChatRunRegistry = {
+export type ChatRunPlanSnapshot = {
+  steps: AgentPlanStep[];
+  explanation?: string;
+};
+
+type ChatRunAgentTextState = {
+  lastSentAt?: number;
+  bufferedEvent?: BufferedAgentEvent;
+  snapshot?: { text: string; itemId?: string };
+};
+
+type PendingLiveTextFlush = {
+  timer: NodeJS.Timeout;
+  flush: () => void;
+};
+
+type LiveDisplayState = NonNullable<assistantText.ChatRunBufferState["display"]>;
+
+type ChatRunRecord = assistantText.ChatRunBufferState & {
+  lastActivityAt: number;
+  registrations?: ChatRunEntry[];
+  buffer?: string;
+  bufferIsCurrent?: () => boolean;
+  releaseBufferAuthority?: () => void;
+  liveTextGroup?: AbortController;
+  liveTextEpoch?: { transcriptHandoff?: true };
+  planSnapshot?: ChatRunPlanSnapshot;
+  progressSnapshot?: ChatRunProgressSnapshot;
+  canvasBlocks?: ChatCanvasBlock[];
+  deltaSentAt?: number;
+  agentText?: Partial<
+    Record<"assistant" | "thinking" | "preamble" | "answer_candidate", ChatRunAgentTextState>
+  >;
+  abortMarker?: ChatAbortMarker;
+  toolRecipient?: ChatRunToolRecipientState;
+  pendingTextFlushes?: Partial<Record<"chat" | "agent", PendingLiveTextFlush>>;
+};
+
+type ChatRunRecordStore = ReturnType<typeof createChatRunRecordStore>;
+
+function createChatRunRecordStore() {
+  const runs = new Map<string, ChatRunRecord>();
+  const getOrCreate = (runId: string) => {
+    const existing = runs.get(runId);
+    if (existing) {
+      existing.lastActivityAt = Date.now();
+      return existing;
+    }
+    const record: ChatRunRecord = { lastActivityAt: Date.now() };
+    runs.set(runId, record);
+    return record;
+  };
+  const releaseIfEmpty = (runId: string) => {
+    const record = runs.get(runId);
+    if (!record || Object.keys(record).length > 1) {
+      return;
+    }
+    runs.delete(runId);
+  };
+  return { runs, getOrCreate, releaseIfEmpty };
+}
+
+function clearPendingLiveTextFlushes(record: ChatRunRecord): void {
+  for (const pending of Object.values(record.pendingTextFlushes ?? {})) {
+    clearTimeout(pending.timer);
+  }
+  delete record.pendingTextFlushes;
+}
+
+type ChatRunRegistry = {
   add: (sessionId: string, entry: ChatRunRegistration) => void;
   peek: (sessionId: string) => ChatRunEntry | undefined;
   shift: (sessionId: string) => ChatRunEntry | undefined;
   remove: (sessionId: string, clientRunId: string, sessionKey?: string) => ChatRunEntry | undefined;
-  clear: () => void;
 };
 
-/** Create the FIFO registry that maps session IDs to active chat runs. */
-export function createChatRunRegistry(): ChatRunRegistry {
-  const chatRunSessions = new Map<string, ChatRunEntry[]>();
-
+function createChatRunRegistryForStore(store: ChatRunRecordStore): ChatRunRegistry {
   const add = (sessionId: string, entry: ChatRunRegistration) => {
-    const registeredEntry = createChatRunEntry(entry);
-    const queue = chatRunSessions.get(sessionId);
-    if (queue) {
-      queue.push(registeredEntry);
-    } else {
-      chatRunSessions.set(sessionId, [registeredEntry]);
-    }
+    const registeredEntry = { ...entry, registeredSequence: ++chatRunOrderingSequence };
+    const record = store.getOrCreate(sessionId);
+    (record.registrations ??= []).push(registeredEntry);
   };
 
-  const peek = (sessionId: string) => chatRunSessions.get(sessionId)?.[0];
+  const peek = (sessionId: string) => store.runs.get(sessionId)?.registrations?.[0];
 
-  const shift = (sessionId: string) => {
-    const queue = chatRunSessions.get(sessionId);
+  const takeRegistration = (sessionId: string, clientRunId?: string, sessionKey?: string) => {
+    const record = store.runs.get(sessionId);
+    if (!record) {
+      return undefined;
+    }
+    const queue = record.registrations;
     if (!queue || queue.length === 0) {
       return undefined;
     }
-    const entry = queue.shift();
-    if (!queue.length) {
-      chatRunSessions.delete(sessionId);
-    }
-    return entry;
-  };
-
-  const remove = (sessionId: string, clientRunId: string, sessionKey?: string) => {
-    const queue = chatRunSessions.get(sessionId);
-    if (!queue || queue.length === 0) {
-      return undefined;
-    }
-    const idx = queue.findIndex(
-      (entry) =>
-        entry.clientRunId === clientRunId && (sessionKey ? entry.sessionKey === sessionKey : true),
-    );
+    const idx =
+      clientRunId === undefined
+        ? 0
+        : queue.findIndex(
+            (entry) =>
+              entry.clientRunId === clientRunId && (!sessionKey || entry.sessionKey === sessionKey),
+          );
     if (idx < 0) {
       return undefined;
     }
     const [entry] = queue.splice(idx, 1);
     if (!queue.length) {
-      chatRunSessions.delete(sessionId);
+      delete record.registrations;
+      store.releaseIfEmpty(sessionId);
     }
     return entry;
   };
 
-  const clear = () => {
-    chatRunSessions.clear();
-  };
-
-  return { add, peek, shift, remove, clear };
+  return { add, peek, shift: (sessionId) => takeRegistration(sessionId), remove: takeRegistration };
 }
 
-export type ChatRunState = {
-  registry: ChatRunRegistry;
-  rawBuffers: Map<string, string>;
-  buffers: Map<string, string>;
-  /** Last time any buffered assistant text changed, including suppressed raw buffers. */
-  bufferUpdatedAt: Map<string, number>;
-  deltaSentAt: Map<string, number>;
-  /** Length of text at the time of the last broadcast, used to avoid duplicate flushes. */
-  deltaLastBroadcastLen: Map<string, number>;
-  deltaLastBroadcastText: Map<string, string>;
-  agentDeltaSentAt: Map<string, number>;
-  bufferedAgentEvents: Map<string, BufferedAgentEvent>;
-  abortedRuns: Map<string, ChatAbortMarker>;
-  clearRun: (runId: string) => void;
-  clear: () => void;
-};
+export type ChatRunState = ReturnType<typeof createChatRunState>;
 
-/** Create all mutable chat-run maps used by Gateway runtime state. */
-export function createChatRunState(): ChatRunState {
-  const registry = createChatRunRegistry();
-  const rawBuffers = new Map<string, string>();
-  const buffers = new Map<string, string>();
-  const bufferUpdatedAt = new Map<string, number>();
-  const deltaSentAt = new Map<string, number>();
-  const deltaLastBroadcastLen = new Map<string, number>();
-  const deltaLastBroadcastText = new Map<string, string>();
-  const agentDeltaSentAt = new Map<string, number>();
-  const bufferedAgentEvents = new Map<string, BufferedAgentEvent>();
-  const abortedRuns = new Map<string, ChatAbortMarker>();
+export function createChatRunState(isConnectionActive?: (connId: string) => boolean) {
+  const store = createChatRunRecordStore();
+  const registry = createChatRunRegistryForStore(store);
+  const toolEventRecipients = createToolEventRecipientRegistry(store, isConnectionActive);
 
-  const clearRun = (runId: string) => {
-    rawBuffers.delete(runId);
-    buffers.delete(runId);
-    bufferUpdatedAt.delete(runId);
-    deltaSentAt.delete(runId);
-    deltaLastBroadcastLen.delete(runId);
-    deltaLastBroadcastText.delete(runId);
-    for (const key of [runId, `${runId}:assistant`, `${runId}:thinking`]) {
-      agentDeltaSentAt.delete(key);
-      bufferedAgentEvents.delete(key);
+  const recordProgressEvent = (
+    runId: string,
+    event: AgentEventPayload,
+    mode?: "full" | "summary",
+  ) => {
+    const progressSnapshot = updateChatRunProgressSnapshot(
+      store.runs.get(runId)?.progressSnapshot,
+      event,
+      mode,
+    );
+    if (progressSnapshot) {
+      store.getOrCreate(runId).progressSnapshot = progressSnapshot;
     }
   };
 
+  const clearRun = (runId: string) => {
+    const record = store.runs.get(runId);
+    if (!record) {
+      return;
+    }
+    delete record.rawBuffer;
+    delete record.rawOffset;
+    delete record.assistantItems;
+    delete record.buffer;
+    delete record.bufferIsCurrent;
+    record.releaseBufferAuthority?.();
+    delete record.releaseBufferAuthority;
+    record.liveTextGroup?.abort();
+    delete record.liveTextGroup;
+    delete record.liveTextEpoch;
+    delete record.display;
+    delete record.planSnapshot;
+    delete record.progressSnapshot;
+    delete record.canvasBlocks;
+    delete record.deltaSentAt;
+    delete record.assistantScope;
+    delete record.assistantScopeOffset;
+    delete record.assistantSnapshot;
+    delete record.assistantOccurrenceId;
+    delete record.managedMediaUrls;
+    clearPendingLiveTextFlushes(record);
+    delete record.agentText;
+    store.releaseIfEmpty(runId);
+  };
+
   const clear = () => {
-    registry.clear();
-    rawBuffers.clear();
-    buffers.clear();
-    bufferUpdatedAt.clear();
-    deltaSentAt.clear();
-    deltaLastBroadcastLen.clear();
-    deltaLastBroadcastText.clear();
-    agentDeltaSentAt.clear();
-    bufferedAgentEvents.clear();
-    abortedRuns.clear();
+    for (const record of store.runs.values()) {
+      clearPendingLiveTextFlushes(record);
+      record.releaseBufferAuthority?.();
+      record.liveTextGroup?.abort();
+    }
+    store.runs.clear();
+  };
+
+  const projectBuffer = (
+    record: ChatRunRecord | undefined,
+    options?: { final?: boolean },
+  ): ReturnType<typeof projectLiveAssistantBufferedText> & { displayText?: string } => {
+    if (!record) {
+      return projectLiveAssistantBufferedText("");
+    }
+    const source = record.rawBuffer;
+    if (source === undefined) {
+      return projectLiveAssistantBufferedText(record.buffer ?? "");
+    }
+    const projectionOptions = {
+      ...options,
+      managedMediaUrls: record.managedMediaUrls ? [...record.managedMediaUrls] : undefined,
+    };
+    const createProjector = () => createLiveAssistantTextProjection(projectionOptions);
+    const rawText = source;
+    const tail = assistantText.bufferVisibleText(record);
+    const contextEvicted = (record.rawOffset ?? 0) > 0;
+    const projectTail = (full: LiveDisplayState["current"]) => {
+      if (tail === source && !contextEvicted) {
+        return full;
+      }
+      const suppressed = !contextEvicted && full.suppress;
+      const text = suppressed
+        ? ""
+        : contextEvicted
+          ? tail
+          : normalizeLiveAssistantBufferedText(tail, projectionOptions);
+      return {
+        ...full,
+        text,
+        suppress: suppressed || !text,
+      };
+    };
+    if (options?.final) {
+      const complete = createProjector().replace(source);
+      return {
+        ...complete,
+        ...(tail !== source || contextEvicted ? { displayText: projectTail(complete).text } : {}),
+      };
+    }
+    let display = record.display;
+    if (!display) {
+      const projector = createProjector();
+      display = record.display = {
+        projector,
+        current: projectTail(projector.replace(rawText)),
+        textScope: record.assistantScope,
+        toolTextAfterSeq: record.progressSnapshot?.lastSeq ?? 0,
+        unsentDelta: null,
+      };
+    } else if (display.reset || display.pendingRawDelta !== undefined) {
+      const { projector, pendingRawDelta, reset } = display;
+      if (reset) {
+        display.projector = createProjector();
+      }
+      const delta = reset
+        ? null
+        : pendingRawDelta === null
+          ? rawText.startsWith(projector.source)
+            ? rawText.slice(projector.source.length)
+            : null
+          : pendingRawDelta;
+      const next = projectTail(
+        delta == null
+          ? display.projector.replace(rawText)
+          : display.projector.append(delta, rawText),
+      );
+      const previous = display.current.suppress ? "" : display.current.text;
+      const visible = next.suppress ? "" : next.text;
+      next.delta =
+        next.delta !== null &&
+        visible.length === previous.length + next.delta.length &&
+        visible.startsWith(previous)
+          ? next.delta
+          : null;
+      if (next.delta === null || display.textScope !== record.assistantScope) {
+        display.toolTextAfterSeq = record.progressSnapshot?.lastSeq ?? 0;
+        display.textScope = record.assistantScope;
+      }
+      display.current = next;
+      display.unsentDelta =
+        display.unsentDelta !== null && display.current.delta !== null
+          ? display.unsentDelta + display.current.delta
+          : null;
+      delete display.pendingRawDelta;
+      delete display.reset;
+    }
+    record.buffer = display.current.text;
+    return display.current;
+  };
+
+  const resolveBuffer = (runId: string, options?: { final?: boolean }) => {
+    const record = store.runs.get(runId);
+    return projectBuffer(record?.bufferIsCurrent?.() === false ? undefined : record, options);
+  };
+
+  const takeBufferDelta = (runId: string, text: string) => {
+    const projected = resolveBuffer(runId);
+    const record = store.getOrCreate(runId);
+    const display = (record.display ??= {
+      projector: createLiveAssistantTextProjection(),
+      current: { ...projectLiveAssistantBufferedText(record.buffer ?? ""), delta: null },
+      unsentDelta: null,
+    });
+    const visible = projected.suppress ? "" : projected.text;
+    const previous = display.sentText;
+    const append =
+      previous === undefined
+        ? text
+        : display.unsentDelta === null
+          ? null
+          : text === visible
+            ? display.unsentDelta
+            : text.startsWith(previous)
+              ? text.slice(previous.length)
+              : null;
+    display.sentText = text;
+    display.unsentDelta = visible.startsWith(text) ? visible.slice(text.length) : null;
+    return append === null && (text !== "" || previous !== "")
+      ? { deltaText: text, replace: true as const }
+      : append
+        ? { deltaText: append }
+        : undefined;
   };
 
   return {
+    runs: store.runs,
     registry,
-    rawBuffers,
-    buffers,
-    bufferUpdatedAt,
-    deltaSentAt,
-    deltaLastBroadcastLen,
-    deltaLastBroadcastText,
-    agentDeltaSentAt,
-    bufferedAgentEvents,
-    abortedRuns,
+    toolEventRecipients,
+    getOrCreate: store.getOrCreate,
+    resolveBuffer,
+    captureFinalBuffer: (runId: string) => {
+      const record = store.runs.get(runId);
+      const snapshot = record?.bufferIsCurrent?.() === false ? undefined : record && { ...record };
+      return () => projectBuffer(snapshot, { final: true });
+    },
+    updateBuffer: (
+      runId: string,
+      input: Parameters<typeof assistantText.updateBuffer>[1],
+      source?: AgentAssistantSourceReceipt,
+      appendBase?: string,
+    ) => assistantText.updateBuffer(store.getOrCreate(runId), input, source, appendBase),
+    retireBuffer: (runId: string, itemIds: readonly string[]) =>
+      assistantText.retireBuffer(store.getOrCreate(runId), itemIds),
+    retireSource: (runId: string, source: AgentAssistantSourceReceipt) =>
+      assistantText.retireSource(store.runs.get(runId), source),
+    takeBufferDelta,
+    flushPendingText: (runId: string) => {
+      const record = store.runs.get(runId);
+      if (!record) {
+        return;
+      }
+      const pending = Object.values(record.pendingTextFlushes ?? {});
+      clearPendingLiveTextFlushes(record);
+      for (const flush of pending) {
+        flush.flush();
+      }
+    },
+    hasAbortMarker: (runId: string) => store.runs.get(runId)?.abortMarker !== undefined,
+    deleteAbortMarker: (runId: string) => {
+      const record = store.runs.get(runId);
+      if (!record) {
+        return;
+      }
+      delete record.abortMarker;
+      store.releaseIfEmpty(runId);
+    },
+    recordProgressEvent,
     clearRun,
     clear,
   };
 }
 
-export type ToolEventRecipientRegistry = {
-  add: (runId: string, connId: string) => void;
-  get: (runId: string) => ReadonlySet<string> | undefined;
-  markFinal: (runId: string) => void;
-};
-
 export type SessionEventSubscriberRegistry = {
   subscribe: (connId: string) => void;
   unsubscribe: (connId: string) => void;
   getAll: () => ReadonlySet<string>;
-  clear: () => void;
 };
 
 export type SessionMessageSubscriberRegistry = {
-  subscribe: (connId: string, sessionKey: string) => void;
-  unsubscribe: (connId: string, sessionKey: string) => void;
+  subscribe: (
+    connId: string,
+    sessionKey: string,
+    opts?: {
+      includeApprovals?: boolean;
+      includeLiveToolOutput?: boolean;
+      provisional?: boolean;
+      mode?: "narration";
+      subscriptionId?: string;
+    },
+  ) => SessionMessageSubscription | undefined;
+  unsubscribe: (connId: string, sessionKey: string, subscriptionId?: string) => void;
   unsubscribeAll: (connId: string) => void;
   get: (sessionKey: string) => ReadonlySet<string>;
-  clear: () => void;
+  getApprovals: (sessionKey: string) => ReadonlySet<string>;
+  getLiveToolOutput: (sessionKey: string) => ReadonlySet<string>;
+  getNarration: (sessionKey: string) => ReadonlySet<string>;
+  onChange: (
+    listener: (sessionKey: string, connId: string, baselineOnly?: true) => void,
+  ) => () => void;
 };
 
-type ToolRecipientEntry = {
-  connIds: Set<string>;
-  updatedAt: number;
-  finalizedAt?: number;
+type SessionMessageSubscription = (() => void) & { commit: () => void };
+
+type SessionMessageSubscriptionMode = {
+  includeApprovals: boolean;
+  includeLiveToolOutput: boolean;
+  mode?: "narration";
 };
 
-const TOOL_EVENT_RECIPIENT_TTL_MS = 10 * 60 * 1000;
-const TOOL_EVENT_RECIPIENT_FINAL_GRACE_MS = 30 * 1000;
+type ProvisionalSubscriptionState = {
+  committed?: { sequence: number; mode: SessionMessageSubscriptionMode };
+  inflight: Map<number, SessionMessageSubscriptionMode>;
+};
 
-/** Create the broad sessions.changed subscriber registry. */
-export function createSessionEventSubscriberRegistry(): SessionEventSubscriberRegistry {
+type SessionMessageSubscriptionOwners = Map<string | undefined, ProvisionalSubscriptionState>;
+
+export function createSessionEventSubscriberRegistry(
+  isConnectionActive?: (connId: string) => boolean,
+  onSubscriptionChange?: (connId: string) => void,
+): SessionEventSubscriberRegistry {
   const connIds = new Set<string>();
   const empty = new Set<string>();
 
   return {
     subscribe: (connId: string) => {
       const normalized = connId.trim();
-      if (!normalized) {
+      if (!normalized || isConnectionActive?.(normalized) === false) {
         return;
       }
+      onSubscriptionChange?.(normalized);
       connIds.add(normalized);
     },
     unsubscribe: (connId: string) => {
@@ -263,149 +509,209 @@ export function createSessionEventSubscriberRegistry(): SessionEventSubscriberRe
       if (!normalized) {
         return;
       }
+      onSubscriptionChange?.(normalized);
       connIds.delete(normalized);
     },
     getAll: () => (connIds.size > 0 ? connIds : empty),
-    clear: () => {
-      connIds.clear();
-    },
   };
 }
 
-/** Create the per-session message subscriber registry. */
-export function createSessionMessageSubscriberRegistry(): SessionMessageSubscriberRegistry {
+export function createSessionMessageSubscriberRegistry(
+  isConnectionActive?: (connId: string) => boolean,
+  onSubscriptionChange?: (connId: string) => void,
+): SessionMessageSubscriberRegistry {
   const sessionToConnIds = new Map<string, Set<string>>();
-  const connToSessionKeys = new Map<string, Set<string>>();
+  const connections = new Map<string, Map<string, SessionMessageSubscriptionOwners>>();
+  const approvalSessionToConnIds = new Map<string, Set<string>>();
+  const liveToolOutputSessionToConnIds = new Map<string, Set<string>>();
+  const narrationSessionToConnIds = new Map<string, Set<string>>();
+  const changeListeners = new Set<Parameters<SessionMessageSubscriberRegistry["onChange"]>[0]>();
   const empty = new Set<string>();
+  let subscriptionSequence = 0;
 
-  const normalize = (value: string): string => value.trim();
-
-  return {
-    subscribe: (connId: string, sessionKey: string) => {
-      const normalizedConnId = normalize(connId);
-      const normalizedSessionKey = normalize(sessionKey);
-      if (!normalizedConnId || !normalizedSessionKey) {
-        return;
+  const setMembership = (
+    index: Map<string, Set<string>>,
+    connId: string,
+    sessionKey: string,
+    subscribed: boolean,
+  ) => {
+    const connIds = index.get(sessionKey);
+    if (subscribed) {
+      const nextConnIds = connIds ?? new Set<string>();
+      nextConnIds.add(connId);
+      index.set(sessionKey, nextConnIds);
+      return;
+    }
+    connIds?.delete(connId);
+    if (connIds?.size === 0) {
+      index.delete(sessionKey);
+    }
+  };
+  const setSubscription = (
+    connId: string,
+    sessionKey: string,
+    mode?: SessionMessageSubscriptionMode,
+  ) => {
+    const subscribed = mode !== undefined;
+    const narration = mode?.mode === "narration";
+    const changed =
+      (sessionToConnIds.get(sessionKey)?.has(connId) === true) !== subscribed ||
+      (narrationSessionToConnIds.get(sessionKey)?.has(connId) === true) !== narration;
+    setMembership(sessionToConnIds, connId, sessionKey, subscribed);
+    setMembership(approvalSessionToConnIds, connId, sessionKey, mode?.includeApprovals === true);
+    setMembership(
+      liveToolOutputSessionToConnIds,
+      connId,
+      sessionKey,
+      mode?.includeLiveToolOutput === true,
+    );
+    setMembership(narrationSessionToConnIds, connId, sessionKey, narration);
+    if (changed) {
+      changeListeners.forEach((listener) => listener(sessionKey, connId));
+    }
+    return changed;
+  };
+  const updateSubscription = (
+    connId: string,
+    sessionKey: string,
+    owners?: SessionMessageSubscriptionOwners,
+  ) => {
+    let mode: SessionMessageSubscriptionMode | undefined;
+    const include = (interest: SessionMessageSubscriptionMode) => {
+      if (!mode) {
+        mode = { ...interest };
+      } else {
+        mode.includeApprovals ||= interest.includeApprovals;
+        mode.includeLiveToolOutput ||= interest.includeLiveToolOutput;
+        if (interest.mode !== "narration") {
+          mode.mode = undefined;
+        }
       }
-      const connIds = sessionToConnIds.get(normalizedSessionKey) ?? new Set<string>();
-      connIds.add(normalizedConnId);
-      sessionToConnIds.set(normalizedSessionKey, connIds);
+    };
+    for (const owner of owners?.values() ?? []) {
+      if (owner.committed) {
+        include(owner.committed.mode);
+      }
+      for (const interest of owner.inflight.values()) {
+        include(interest);
+      }
+    }
+    return setSubscription(connId, sessionKey, mode);
+  };
 
-      const sessionKeys = connToSessionKeys.get(normalizedConnId) ?? new Set<string>();
-      sessionKeys.add(normalizedSessionKey);
-      connToSessionKeys.set(normalizedConnId, sessionKeys);
+  const registry: SessionMessageSubscriberRegistry = {
+    subscribe: (connId: string, sessionKey: string, opts) => {
+      const normalizedConnId = connId.trim();
+      const normalizedSessionKey = sessionKey.trim();
+      if (
+        !normalizedConnId ||
+        !normalizedSessionKey ||
+        isConnectionActive?.(normalizedConnId) === false
+      ) {
+        return undefined;
+      }
+      onSubscriptionChange?.(normalizedConnId);
+      const states =
+        connections.get(normalizedConnId) ?? new Map<string, SessionMessageSubscriptionOwners>();
+      const owners: SessionMessageSubscriptionOwners =
+        states.get(normalizedSessionKey) ?? new Map();
+      const subscriptionId = opts?.subscriptionId;
+      const state: ProvisionalSubscriptionState = owners.get(subscriptionId) ?? {
+        inflight: new Map(),
+      };
+      owners.set(subscriptionId, state);
+      states.set(normalizedSessionKey, owners);
+      connections.set(normalizedConnId, states);
+      subscriptionSequence += 1;
+      const provisionalRecency = subscriptionSequence;
+      const mode: SessionMessageSubscriptionMode = {
+        includeApprovals: opts?.includeApprovals === true,
+        includeLiveToolOutput: opts?.includeLiveToolOutput === true,
+        mode: opts?.mode,
+      };
+      state.inflight.set(provisionalRecency, mode);
+      updateSubscription(normalizedConnId, normalizedSessionKey, owners);
+      const settle = (succeeded: boolean) => {
+        if (
+          !state.inflight.has(provisionalRecency) ||
+          connections.get(normalizedConnId)?.get(normalizedSessionKey)?.get(subscriptionId) !==
+            state
+        ) {
+          return;
+        }
+        if (succeeded && provisionalRecency >= (state.committed?.sequence ?? -Infinity)) {
+          state.committed = {
+            sequence: provisionalRecency,
+            mode,
+          };
+        }
+        state.inflight.delete(provisionalRecency);
+        if (!state.committed && state.inflight.size === 0) {
+          onSubscriptionChange?.(normalizedConnId);
+          owners.delete(subscriptionId);
+        }
+        if (owners.size === 0) {
+          states.delete(normalizedSessionKey);
+        }
+        updateSubscription(normalizedConnId, normalizedSessionKey, owners);
+        if (states.size === 0) {
+          connections.delete(normalizedConnId);
+        }
+      };
+      const rollback = (() => settle(false)) as SessionMessageSubscription;
+      rollback.commit = () => settle(true);
+      if (!opts?.provisional) {
+        rollback.commit();
+        return undefined;
+      }
+      return rollback;
     },
-    unsubscribe: (connId: string, sessionKey: string) => {
-      const normalizedConnId = normalize(connId);
-      const normalizedSessionKey = normalize(sessionKey);
+    unsubscribe: (connId: string, sessionKey: string, subscriptionId?: string) => {
+      const normalizedConnId = connId.trim();
+      const normalizedSessionKey = sessionKey.trim();
       if (!normalizedConnId || !normalizedSessionKey) {
         return;
       }
-      const connIds = sessionToConnIds.get(normalizedSessionKey);
-      if (connIds) {
-        connIds.delete(normalizedConnId);
-        if (connIds.size === 0) {
-          sessionToConnIds.delete(normalizedSessionKey);
-        }
+      onSubscriptionChange?.(normalizedConnId);
+      const states = connections.get(normalizedConnId);
+      const owners = states?.get(normalizedSessionKey);
+      owners?.delete(subscriptionId);
+      if (owners?.size === 0) {
+        states?.delete(normalizedSessionKey);
       }
-      const sessionKeys = connToSessionKeys.get(normalizedConnId);
-      if (sessionKeys) {
-        sessionKeys.delete(normalizedSessionKey);
-        if (sessionKeys.size === 0) {
-          connToSessionKeys.delete(normalizedConnId);
-        }
+      if (states?.size === 0) {
+        connections.delete(normalizedConnId);
+      }
+      if (!updateSubscription(normalizedConnId, normalizedSessionKey, owners)) {
+        changeListeners.forEach((listener) =>
+          listener(normalizedSessionKey, normalizedConnId, true),
+        );
       }
     },
     unsubscribeAll: (connId: string) => {
-      const normalizedConnId = normalize(connId);
+      const normalizedConnId = connId.trim();
       if (!normalizedConnId) {
         return;
       }
-      const sessionKeys = connToSessionKeys.get(normalizedConnId);
-      if (!sessionKeys) {
+      onSubscriptionChange?.(normalizedConnId);
+      const states = connections.get(normalizedConnId);
+      if (!states) {
         return;
       }
-      for (const sessionKey of sessionKeys) {
-        const connIds = sessionToConnIds.get(sessionKey);
-        if (!connIds) {
-          continue;
-        }
-        connIds.delete(normalizedConnId);
-        if (connIds.size === 0) {
-          sessionToConnIds.delete(sessionKey);
-        }
+      connections.delete(normalizedConnId);
+      for (const sessionKey of states.keys()) {
+        setSubscription(normalizedConnId, sessionKey);
       }
-      connToSessionKeys.delete(normalizedConnId);
     },
-    get: (sessionKey: string) => {
-      const normalizedSessionKey = normalize(sessionKey);
-      if (!normalizedSessionKey) {
-        return empty;
-      }
-      return sessionToConnIds.get(normalizedSessionKey) ?? empty;
-    },
-    clear: () => {
-      sessionToConnIds.clear();
-      connToSessionKeys.clear();
+    get: (sessionKey) => sessionToConnIds.get(sessionKey.trim()) ?? empty,
+    getApprovals: (sessionKey) => approvalSessionToConnIds.get(sessionKey.trim()) ?? empty,
+    getLiveToolOutput: (sessionKey) =>
+      liveToolOutputSessionToConnIds.get(sessionKey.trim()) ?? empty,
+    getNarration: (sessionKey) => narrationSessionToConnIds.get(sessionKey.trim()) ?? empty,
+    onChange: (listener) => {
+      changeListeners.add(listener);
+      return () => changeListeners.delete(listener);
     },
   };
-}
-
-/** Create the run-id recipient registry used for streaming tool events. */
-export function createToolEventRecipientRegistry(): ToolEventRecipientRegistry {
-  const recipients = new Map<string, ToolRecipientEntry>();
-
-  const prune = () => {
-    if (recipients.size === 0) {
-      return;
-    }
-    const now = Date.now();
-    for (const [runId, entry] of recipients) {
-      const cutoff = entry.finalizedAt
-        ? entry.finalizedAt + TOOL_EVENT_RECIPIENT_FINAL_GRACE_MS
-        : entry.updatedAt + TOOL_EVENT_RECIPIENT_TTL_MS;
-      if (now >= cutoff) {
-        recipients.delete(runId);
-      }
-    }
-  };
-
-  const add = (runId: string, connId: string) => {
-    if (!runId || !connId) {
-      return;
-    }
-    const now = Date.now();
-    const existing = recipients.get(runId);
-    if (existing) {
-      existing.connIds.add(connId);
-      existing.updatedAt = now;
-    } else {
-      recipients.set(runId, {
-        connIds: new Set([connId]),
-        updatedAt: now,
-      });
-    }
-    prune();
-  };
-
-  const get = (runId: string) => {
-    const entry = recipients.get(runId);
-    if (!entry) {
-      return undefined;
-    }
-    entry.updatedAt = Date.now();
-    prune();
-    return entry.connIds;
-  };
-
-  const markFinal = (runId: string) => {
-    const entry = recipients.get(runId);
-    if (!entry) {
-      return;
-    }
-    entry.finalizedAt = Date.now();
-    prune();
-  };
-
-  return { add, get, markFinal };
+  return registry;
 }

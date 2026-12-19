@@ -1,9 +1,10 @@
-// Microsoft Foundry plugin module implements cli behavior.
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { runUtf8CommandWithTimeout, runExec } from "openclaw/plugin-sdk/process-runtime";
 import {
   normalizeOptionalString,
   normalizeStringifiedOptionalString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import type { AzAccessToken, AzAccount } from "./shared.js";
 import { COGNITIVE_SERVICES_RESOURCE } from "./shared.js";
 
@@ -34,7 +35,7 @@ function summarizeAzErrorMessage(raw: string): string {
   if (/aadsts\d+/i.test(normalized)) {
     return "Azure login failed for the selected tenant. Re-run `az login --use-device-code` and confirm the tenant is correct.";
   }
-  return normalized.slice(0, 300);
+  return truncateUtf16Safe(normalized, 300);
 }
 
 function buildAzCommandError(error: Error, stderr: string, stdout: string): Error {
@@ -49,30 +50,25 @@ export function execAz(args: string[]): string {
         encoding: "utf-8",
         timeout: 30_000,
         shell: process.platform === "win32",
+        killSignal: "SIGKILL",
       }),
     ) ?? ""
   );
 }
 
 async function execAzAsync(args: string[]): Promise<string> {
-  return await new Promise<string>((resolve, reject) => {
-    execFile(
-      "az",
-      args,
-      {
-        encoding: "utf-8",
-        timeout: 30_000,
-        shell: process.platform === "win32",
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(buildAzCommandError(error, stderr ?? "", stdout ?? ""));
-          return;
-        }
-        resolve(normalizeStringifiedOptionalString(stdout) ?? "");
-      },
+  try {
+    const { stdout } = await runExec("az", args, { logOutput: false, timeoutMs: 30_000 });
+    return normalizeStringifiedOptionalString(stdout) ?? "";
+  } catch (error) {
+    const commandError = error instanceof Error ? error : new Error(String(error));
+    const output = error as { stderr?: unknown; stdout?: unknown };
+    throw buildAzCommandError(
+      commandError,
+      typeof output.stderr === "string" ? output.stderr : "",
+      typeof output.stdout === "string" ? output.stdout : "",
     );
-  });
+  }
 }
 
 export function isAzCliInstalled(): boolean {
@@ -147,66 +143,38 @@ export async function getAccessTokenResultAsync(
   ) as AzAccessToken;
 }
 
-export async function azLoginDeviceCode(): Promise<void> {
-  return azLoginDeviceCodeWithOptions({});
-}
+const AZ_LOGIN_TIMEOUT_MS = 20 * 60 * 1000;
 
 export async function azLoginDeviceCodeWithOptions(params: {
   tenantId?: string;
   allowNoSubscriptions?: boolean;
 }): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const maxCapturedLoginOutputChars = 8_000;
-    const args = [
-      "login",
-      "--use-device-code",
-      ...(params.tenantId ? ["--tenant", params.tenantId] : []),
-      ...(params.allowNoSubscriptions ? ["--allow-no-subscriptions"] : []),
-    ];
-    const child = spawn("az", args, {
-      stdio: ["inherit", "pipe", "pipe"],
-      shell: process.platform === "win32",
-    });
-    const stdoutChunks: string[] = [];
-    const stderrChunks: string[] = [];
-    let stdoutLen = 0;
-    let stderrLen = 0;
-    const appendBoundedChunk = (chunks: string[], text: string, len: number): number => {
-      if (!text) {
-        return len;
-      }
-      chunks.push(text);
-      let total = len + text.length;
-      while (total > maxCapturedLoginOutputChars && chunks.length > 0) {
-        const removed = chunks.shift();
-        total -= removed?.length ?? 0;
-      }
-      return total;
-    };
-    child.stdout?.on("data", (chunk) => {
-      const text = String(chunk);
-      stdoutLen = appendBoundedChunk(stdoutChunks, text, stdoutLen);
-      process.stdout.write(text);
-    });
-    child.stderr?.on("data", (chunk) => {
-      const text = String(chunk);
-      stderrLen = appendBoundedChunk(stderrChunks, text, stderrLen);
-      process.stderr.write(text);
-    });
-    child.on("close", (code) => {
-      if (code === 0) {
-        resolve();
-        return;
-      }
-      const output = normalizeOptionalString([...stderrChunks, ...stdoutChunks].join("")) ?? "";
-      reject(
-        new Error(
-          output
-            ? `az login exited with code ${code}: ${output}`
-            : `az login exited with code ${code}`,
-        ),
-      );
-    });
-    child.on("error", reject);
+  const args = [
+    "login",
+    "--use-device-code",
+    ...(params.tenantId ? ["--tenant", params.tenantId] : []),
+    ...(params.allowNoSubscriptions ? ["--allow-no-subscriptions"] : []),
+  ];
+  const result = await runUtf8CommandWithTimeout(["az", ...args], {
+    timeoutMs: AZ_LOGIN_TIMEOUT_MS,
+    killProcessTree: true,
+    outputCapture: "tail",
+    maxOutputBytes: 8_000,
+    onOutputChunk: (chunk, stream) => {
+      process[stream].write(chunk);
+    },
   });
+
+  if (result.termination === "timeout") {
+    throw new Error("az login timed out after 20 minutes");
+  }
+  if (result.code === 0) {
+    return;
+  }
+  const output = normalizeOptionalString(`${result.stderr}${result.stdout}`) ?? "";
+  throw new Error(
+    output
+      ? `az login exited with code ${result.code}: ${output}`
+      : `az login exited with code ${result.code}`,
+  );
 }

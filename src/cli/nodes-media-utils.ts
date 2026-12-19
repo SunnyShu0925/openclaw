@@ -1,20 +1,26 @@
-// Media utility adapters for node CLI commands and temporary media outputs.
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { extnameFromAnyPath } from "@openclaw/media-core/file-name";
 import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
-export { asFiniteNumber as asNumber } from "../../packages/normalization-core/src/number-coercion.js";
-import { readStringValue } from "../../packages/normalization-core/src/string-coerce.js";
-export { asRecord } from "../../packages/normalization-core/src/record-coerce.js";
-export { asBoolean } from "../utils/boolean.js";
 
-export const asString = readStringValue;
+function normalizeMediaExtension(value: string): string | undefined {
+  const raw = (value.startsWith(".") ? value.slice(1) : value).toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,15}$/u.test(raw)) {
+    return undefined;
+  }
+  return raw === "jpeg" ? ".jpg" : `.${raw}`;
+}
 
-export function resolveTempPathParts(opts: { ext: string; tmpDir?: string; id?: string }): {
-  ext: string;
-  tmpDir: string;
-  id: string;
-} {
-  // Restrict extensions before writing temp media paths derived from CLI/user input.
+export function mediaPathMatchesFormat(filePath: string, format: string): boolean {
+  const current = extnameFromAnyPath(filePath);
+  if (!current) {
+    return true;
+  }
+  const desired = normalizeMediaExtension(format);
+  return !desired || normalizeMediaExtension(current) === desired;
+}
+
+export function resolveTempPathParts(opts: { ext: string; tmpDir?: string; id?: string }) {
   const tmpDir = opts.tmpDir ?? resolvePreferredOpenClawTmpDir();
   const rawExt = opts.ext.startsWith(".") ? opts.ext : `.${opts.ext}`;
   if (!/^\.[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/u.test(rawExt)) {

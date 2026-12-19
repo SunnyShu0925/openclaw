@@ -1,9 +1,15 @@
-// Opencode Go plugin entrypoint registers its OpenClaw integration.
-import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import { createProviderApiKeyAuthMethod } from "openclaw/plugin-sdk/provider-auth-api-key";
-import { PASSTHROUGH_GEMINI_REPLAY_HOOKS } from "openclaw/plugin-sdk/provider-model-shared";
-import { applyOpencodeGoConfig, OPENCODE_GO_DEFAULT_MODEL_REF } from "./api.js";
-import { opencodeGoMediaUnderstandingProvider } from "./media-understanding-provider.js";
+import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+import type { ProviderAuthContext } from "openclaw/plugin-sdk/plugin-entry";
+import {
+  buildOauthProviderAuthResult,
+  resolveOAuthApiKeyMarker,
+} from "openclaw/plugin-sdk/provider-auth";
+import { runLiveProviderCatalog } from "openclaw/plugin-sdk/provider-catalog-live-runtime";
+import { resolveFirstProviderCatalogAuth } from "openclaw/plugin-sdk/provider-catalog-shared";
+import { defineSingleProviderPluginEntry } from "openclaw/plugin-sdk/provider-entry";
+import { buildProviderReplayFamilyHooks } from "openclaw/plugin-sdk/provider-model-shared";
+import { OPENCODE_GO_DEFAULT_MODEL_REF } from "./onboard.js";
+import manifest from "./openclaw.plugin.json" with { type: "json" };
 import {
   buildOpencodeGoLiveProviderConfig,
   buildStaticOpencodeGoProviderConfig,
@@ -11,134 +17,178 @@ import {
   normalizeOpencodeGoBaseUrl,
   normalizeOpencodeGoResolvedModel,
   resolveOpencodeGoModel,
+  resolveOpencodeGoStarterModel,
 } from "./provider-catalog.js";
-import { createOpencodeGoWrapper } from "./stream.js";
+import { resolveThinkingProfile } from "./provider-policy-api.js";
+import { createOpencodeGoWireWrapper, createOpencodeGoWrapper } from "./stream.js";
 
 const PROVIDER_ID = "opencode-go";
-const OPENCODE_SHARED_PROFILE_IDS = ["opencode:default", "opencode-go:default"] as const;
-const OPENCODE_SHARED_HINT = "Shared API key for Zen + Go catalogs";
-const OPENCODE_SHARED_WIZARD_GROUP = {
-  groupId: "opencode",
-  groupLabel: "OpenCode",
-  groupHint: OPENCODE_SHARED_HINT,
-} as const;
+const loadConsoleOAuth = createLazyRuntimeModule(() => import("./console-oauth.js"));
 
-type OpencodeGoCatalogAuth = {
-  apiKey?: string;
-  discoveryApiKey?: string;
-};
-
-function hasCatalogAuth(auth: OpencodeGoCatalogAuth): boolean {
-  return Boolean(auth.apiKey || auth.discoveryApiKey);
-}
-
-function resolveOpencodeGoCatalogAuth(
-  resolveProviderApiKey: (providerId: string) => OpencodeGoCatalogAuth,
-): OpencodeGoCatalogAuth | undefined {
-  const opencodeGoAuth = resolveProviderApiKey(PROVIDER_ID);
-  if (hasCatalogAuth(opencodeGoAuth)) {
-    return opencodeGoAuth;
+async function signInWithOpencodeConsole(ctx: ProviderAuthContext) {
+  const credentials = await (await loadConsoleOAuth()).loginOpencodeConsole(ctx);
+  const notes = [
+    "OpenClaw is signed in to the OpenCode Console workspace you picked for Go. Tokens refresh automatically.",
+  ];
+  ctx.assertCurrent?.();
+  const credentialOnly = {
+    profiles: [
+      {
+        profileId: `${PROVIDER_ID}:default`,
+        credential: { type: "oauth" as const, provider: PROVIDER_ID, ...credentials },
+      },
+    ],
+    notes,
+  };
+  if (ctx.credentialOnly) {
+    return credentialOnly;
   }
-  const sharedOpencodeAuth = resolveProviderApiKey("opencode");
-  return hasCatalogAuth(sharedOpencodeAuth) ? sharedOpencodeAuth : undefined;
+  const defaultModel = await resolveOpencodeGoStarterModel({
+    apiKey: credentials.access,
+    preferredModelRef: OPENCODE_GO_DEFAULT_MODEL_REF,
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+  });
+  ctx.assertCurrent?.();
+  if (!defaultModel) {
+    return credentialOnly;
+  }
+  return buildOauthProviderAuthResult({
+    providerId: PROVIDER_ID,
+    defaultModel,
+    access: credentials.access,
+    refresh: credentials.refresh,
+    expires: credentials.expires,
+    profileName: "default",
+    notes,
+  });
 }
 
-export default definePluginEntry({
+function normalizeGoBaseUrl<T extends { api?: string | null; baseUrl?: string }>(value: T) {
+  const baseUrl = normalizeOpencodeGoBaseUrl(value);
+  return baseUrl && baseUrl !== value.baseUrl ? { ...value, baseUrl } : undefined;
+}
+
+export default defineSingleProviderPluginEntry({
   id: PROVIDER_ID,
   name: "OpenCode Go Provider",
-  description: "Bundled OpenCode Go provider plugin",
-  register(api) {
-    api.registerProvider({
-      id: PROVIDER_ID,
-      label: "OpenCode Go",
-      docsPath: "/providers/models",
-      envVars: ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"],
-      auth: [
-        createProviderApiKeyAuthMethod({
-          providerId: PROVIDER_ID,
-          methodId: "api-key",
-          label: "OpenCode Go catalog",
-          hint: OPENCODE_SHARED_HINT,
-          optionKey: "opencodeGoApiKey",
-          flagName: "--opencode-go-api-key",
-          envVar: "OPENCODE_API_KEY",
-          promptMessage: "Enter OpenCode API key",
-          profileIds: [...OPENCODE_SHARED_PROFILE_IDS],
-          defaultModel: OPENCODE_GO_DEFAULT_MODEL_REF,
-          applyConfig: (cfg) => applyOpencodeGoConfig(cfg),
-          expectedProviders: ["opencode", "opencode-go"],
-          noteMessage: [
-            "OpenCode uses one API key across the Zen and Go catalogs.",
-            "Go focuses on Kimi, GLM, and MiniMax coding models.",
-            "Get your API key at: https://opencode.ai/auth",
-          ].join("\n"),
-          noteTitle: "OpenCode",
-          wizard: {
-            choiceId: "opencode-go",
-            choiceLabel: "OpenCode Go catalog",
-            ...OPENCODE_SHARED_WIZARD_GROUP,
-          },
+  description: "Official OpenCode Go provider plugin",
+  manifest,
+  provider: {
+    label: "OpenCode Go",
+    docsPath: "/providers/models",
+    envVars: ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"],
+    manifestAuth: {
+      hint: "Shared API key infrastructure for Zen + Go",
+      promptMessage: "Enter OpenCode API key",
+      profileIds: ["opencode:default", "opencode-go:default"],
+      defaultModel: OPENCODE_GO_DEFAULT_MODEL_REF,
+      resolveDefaultModel: async ({ apiKey, signal }) =>
+        await resolveOpencodeGoStarterModel({
+          apiKey,
+          preferredModelRef: OPENCODE_GO_DEFAULT_MODEL_REF,
+          ...(signal ? { signal } : {}),
         }),
-      ],
-      normalizeConfig: ({ providerConfig }) => {
-        const normalizedBaseUrl = normalizeOpencodeGoBaseUrl({
-          api: providerConfig.api,
-          baseUrl: providerConfig.baseUrl,
-        });
-        return normalizedBaseUrl && normalizedBaseUrl !== providerConfig.baseUrl
-          ? { ...providerConfig, baseUrl: normalizedBaseUrl }
-          : undefined;
+      expectedProviders: ["opencode", "opencode-go"],
+      noteMessage: [
+        "OpenCode Go is a separate paid subscription that uses the shared OpenCode API key.",
+        "Go includes DeepSeek, Kimi, GLM, Qwen, MiniMax, and other coding models.",
+        "Get your API key at: https://opencode.ai/auth",
+      ].join("\n"),
+      noteTitle: "OpenCode",
+    },
+    extraAuth: [
+      {
+        id: "oauth",
+        label: "OpenCode Console browser sign-in (Go)",
+        hint: "Sign in with your browser and pick a Console workspace with Go",
+        kind: "device_code",
+        wizard: {
+          choiceId: "opencode-go-console",
+          choiceLabel: "OpenCode Go (browser sign-in)",
+          choiceHint: "Sign in in your browser and pick a Console workspace with Go",
+          groupId: "opencode",
+          groupLabel: "OpenCode Go",
+          groupHint: "Browser sign-in or shared Zen + Go API key",
+        },
+        run: signInWithOpencodeConsole,
       },
-      normalizeResolvedModel: ({ model }) => {
-        const normalizedBaseUrl = normalizeOpencodeGoBaseUrl({
-          api: model.api,
-          baseUrl: model.baseUrl,
-        });
-        const baseUrlNormalized =
-          normalizedBaseUrl && normalizedBaseUrl !== model.baseUrl
-            ? { ...model, baseUrl: normalizedBaseUrl }
-            : model;
-        const modelNormalized = normalizeOpencodeGoResolvedModel(baseUrlNormalized);
-        if (modelNormalized) {
-          return modelNormalized;
+    ],
+    refreshOAuth: async (credential) =>
+      (await loadConsoleOAuth()).refreshOpencodeConsoleCredential(credential),
+    normalizeConfig: ({ providerConfig }) => normalizeGoBaseUrl(providerConfig),
+    normalizeResolvedModel: ({ model }) => {
+      const baseUrlNormalized = normalizeGoBaseUrl(model);
+      return normalizeOpencodeGoResolvedModel(baseUrlNormalized ?? model) ?? baseUrlNormalized;
+    },
+    normalizeTransport: ({ api, baseUrl }) => normalizeGoBaseUrl({ api, baseUrl }),
+    resolveDynamicModel: ({ modelId }) => resolveOpencodeGoModel(modelId),
+    catalog: {
+      order: "simple",
+      run: async (ctx) => {
+        if (ctx.providerIds !== undefined && !ctx.providerIds.includes(PROVIDER_ID)) {
+          return null;
         }
-        return baseUrlNormalized !== model ? baseUrlNormalized : undefined;
-      },
-      normalizeTransport: ({ api: apiLocal, baseUrl }) => {
-        const normalizedBaseUrl = normalizeOpencodeGoBaseUrl({ api: apiLocal, baseUrl });
-        return normalizedBaseUrl && normalizedBaseUrl !== baseUrl
-          ? {
-              api: apiLocal,
-              baseUrl: normalizedBaseUrl,
-            }
-          : undefined;
-      },
-      resolveDynamicModel: ({ modelId }) => resolveOpencodeGoModel(modelId),
-      catalog: {
-        order: "simple",
-        run: async (ctx) => {
-          const auth = resolveOpencodeGoCatalogAuth(ctx.resolveProviderApiKey);
-          if (!auth) {
-            return null;
-          }
-          if (!auth.discoveryApiKey) {
-            return {
-              provider: buildStaticOpencodeGoProviderConfig(auth.apiKey),
-            };
-          }
+        const oauth = ctx.resolveProviderAuth(PROVIDER_ID, {
+          oauthMarker: resolveOAuthApiKeyMarker(PROVIDER_ID),
+        });
+        const auth =
+          oauth.mode === "oauth" && oauth.discoveryApiKey
+            ? oauth
+            : resolveFirstProviderCatalogAuth(ctx.resolveProviderApiKey, [PROVIDER_ID, "opencode"]);
+        if (!auth) {
+          return null;
+        }
+        if (!auth.discoveryApiKey) {
           return {
+            provider: buildStaticOpencodeGoProviderConfig(auth.apiKey),
+          };
+        }
+        return await runLiveProviderCatalog({
+          providerId: PROVIDER_ID,
+          profileId: auth.profileId,
+          run: async () => ({
             provider: await buildOpencodeGoLiveProviderConfig({
               apiKey: auth.apiKey ?? auth.discoveryApiKey,
               discoveryApiKey: auth.discoveryApiKey,
             }),
-          };
-        },
+          }),
+        });
       },
-      augmentModelCatalog: () => listOpencodeGoModelCatalogEntries(),
-      ...PASSTHROUGH_GEMINI_REPLAY_HOOKS,
-      wrapStreamFn: (ctx) => createOpencodeGoWrapper(ctx.streamFn, ctx.thinkingLevel),
-      isModernModelRef: () => true,
+    },
+    augmentModelCatalog: () => listOpencodeGoModelCatalogEntries(),
+    ...buildProviderReplayFamilyHooks({ family: "passthrough-gemini" }),
+    resolveThinkingProfile,
+    classifyFailoverReason: ({ status, errorMessage }) =>
+      status === 403 && /\bUpstream request failed:\s*Endpoint is unavailable\./i.test(errorMessage)
+        ? "server_error"
+        : undefined,
+    resolveTransportTurnState: (ctx) => {
+      if (!normalizeOpencodeGoBaseUrl({ api: ctx.model?.api, baseUrl: ctx.model?.baseUrl })) {
+        return undefined;
+      }
+      if (
+        Object.keys(ctx.model?.headers ?? {}).some(
+          (name) => name.toLowerCase() === "x-opencode-session",
+        )
+      ) {
+        return undefined;
+      }
+      const sessionId = ctx.sessionId?.trim() || ctx.turnId.trim();
+      return sessionId ? { headers: { "x-opencode-session": sessionId } } : undefined;
+    },
+    wrapStreamFn: createOpencodeGoWrapper,
+    wrapSimpleCompletionStreamFn: createOpencodeGoWireWrapper,
+    isModernModelRef: () => true,
+  },
+  register(api) {
+    api.registerMediaUnderstandingProvider({
+      id: "opencode-go",
+      capabilities: ["image"],
+      defaultModels: {
+        image: "kimi-k2.7-code",
+      },
+      describeImage: undefined,
+      describeImages: undefined,
     });
-    api.registerMediaUnderstandingProvider(opencodeGoMediaUnderstandingProvider);
   },
 });

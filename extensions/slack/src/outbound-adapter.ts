@@ -1,66 +1,105 @@
-// Slack plugin module implements outbound adapter behavior.
-import type { OutboundIdentity } from "openclaw/plugin-sdk/channel-outbound";
-import { resolveOutboundSendDep } from "openclaw/plugin-sdk/channel-outbound";
+import { createHmac, randomBytes } from "node:crypto";
+import type { ChannelOutboundContext } from "openclaw/plugin-sdk/channel-contract";
+import {
+  resolveOutboundSendDep,
+  type OutboundIdentity,
+} from "openclaw/plugin-sdk/channel-outbound";
 import {
   attachChannelToResult,
   type ChannelOutboundAdapter,
-  createAttachedChannelResultAdapter,
 } from "openclaw/plugin-sdk/channel-send-result";
 import {
-  resolveInteractiveTextFallback,
-  renderMessagePresentationFallbackText,
-  type InteractiveReply,
-  type MessagePresentation,
+  normalizeMessagePresentation,
+  resolveLegacyInteractiveTextFallback,
 } from "openclaw/plugin-sdk/interactive-runtime";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+import { questionGatewayRuntime } from "openclaw/plugin-sdk/question-gateway-runtime";
 import {
   resolvePayloadMediaUrls,
   sendPayloadMediaSequenceAndFinalize,
   sendTextMediaPayload,
 } from "openclaw/plugin-sdk/reply-payload";
 import type { ReplyPayload } from "openclaw/plugin-sdk/reply-runtime";
+import { safeEqualSecret } from "openclaw/plugin-sdk/security-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { parseSlackBlocksInput, SLACK_MAX_BLOCKS } from "./blocks-input.js";
 import {
-  buildSlackInteractiveBlocks,
-  buildSlackPresentationBlocks,
-  canRenderSlackPresentation,
-  resolveSlackInteractiveBlockOffsets,
-  type SlackBlock,
-} from "./blocks-render.js";
-import { markdownToSlackMrkdwnChunks } from "./format.js";
+  resolveSlackAccount,
+  resolveSlackMarkdownOptions,
+  resolveSlackOperationToken,
+} from "./accounts.js";
 import {
-  compileSlackInteractiveReplies,
-  isSlackInteractiveRepliesEnabled,
-} from "./interactive-replies.js";
+  resolveSlackAuthoredTextPlacement,
+  type SlackAuthoredTextPlacement,
+} from "./authored-text.js";
+import { assertSlackDetachedTargetAllowed } from "./detached-target-admission.js";
 import { SLACK_TEXT_LIMIT } from "./limits.js";
-import { SLACK_PRESENTATION_CAPABILITIES, SLACK_SECTION_TEXT_MAX } from "./presentation.js";
+import { SLACK_PRESENTATION_CAPABILITIES } from "./presentation.js";
+import { registerSlackQuestionDelivery } from "./question-delivery.js";
+import { resolveSlackQuestionActionIds } from "./reply-action-ids.js";
+import {
+  normalizeSlackReplyPayload,
+  resolveSlackReplyBlockResolution,
+  resolveSlackReplyDeliveryMessages,
+  type SlackReplyBlockResolution,
+  type SlackReplyBlockSegment,
+} from "./reply-blocks.js";
+import { mergeSlackSendResults, type SlackSendResult } from "./send-results.js";
 import type { SlackSendIdentity } from "./send.js";
+import { parseSlackTarget } from "./target-parsing.js";
 import { resolveSlackThreadTsValue } from "./thread-ts.js";
 
-type SlackSendFn = typeof import("./send.runtime.js").sendMessageSlack;
+type SlackSendFn = typeof import("./send.js").sendMessageSlack;
+
+function toSlackOutboundResult<T extends { channelId?: string }>(result: T) {
+  const { channelId, ...delivery } = result;
+  return attachChannelToResult(
+    "slack",
+    channelId === undefined
+      ? delivery
+      : { ...delivery, target: { kind: "channel" as const, id: channelId } },
+  );
+}
 
 type SlackOutboundChannelData = Record<string, unknown> & {
+  authoredPresentationText?: string;
+  literalText?: boolean;
+  authoredTextPlacement?: SlackAuthoredTextPlacement;
   blocks?: unknown;
-  presentationBlocks?: SlackBlock[];
-  presentationFallbackText?: string;
+  renderedPresentationProvenance?: unknown;
+  renderedPresentationSegments?: SlackReplyBlockSegment[];
 };
 
-const loadSlackSendRuntime = createLazyRuntimeModule(() => import("./send.runtime.js"));
+const SLACK_RENDERED_PRESENTATION_PROVENANCE_KEY = randomBytes(32);
 
-function resolveRenderedInteractiveBlocks(
-  interactive?: InteractiveReply,
-  previousBlocks?: readonly SlackBlock[],
-): SlackBlock[] | undefined {
-  if (!interactive) {
+function createSlackRenderedPresentationProvenance(resolution: SlackReplyBlockResolution): string {
+  return createHmac("sha256", SLACK_RENDERED_PRESENTATION_PROVENANCE_KEY)
+    .update(JSON.stringify([resolution.authoredTextPlacement, resolution.segments]))
+    .digest("base64url");
+}
+
+function readSlackRenderedPresentation(
+  slackData: SlackOutboundChannelData | undefined,
+): SlackReplyBlockResolution | undefined {
+  const provenance = slackData?.renderedPresentationProvenance;
+  if (typeof provenance !== "string") {
     return undefined;
   }
-  const blocks = buildSlackInteractiveBlocks(
-    interactive,
-    resolveSlackInteractiveBlockOffsets(previousBlocks),
-  );
-  return blocks.length > 0 ? blocks : undefined;
+  try {
+    const segments = slackData?.renderedPresentationSegments;
+    const authoredTextPlacement = slackData?.authoredTextPlacement;
+    if (!segments || !authoredTextPlacement) {
+      return undefined;
+    }
+    const resolution = { authoredTextPlacement, segments };
+    return safeEqualSecret(provenance, createSlackRenderedPresentationProvenance(resolution))
+      ? resolution
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
+
+const loadSlackSendRuntime = createLazyRuntimeModule(() => import("./send.js"));
 
 function resolveSlackSendIdentity(identity?: OutboundIdentity): SlackSendIdentity | undefined {
   if (!identity) {
@@ -69,8 +108,6 @@ function resolveSlackSendIdentity(identity?: OutboundIdentity): SlackSendIdentit
   const username = normalizeOptionalString(identity.name);
   const iconUrl = normalizeOptionalString(identity.avatarUrl);
   const rawEmoji = normalizeOptionalString(identity.emoji);
-  // Live Slack accepts Unicode custom icons even though its docs show shortcode form.
-  // send.ts downgrades once per send when a workspace rejects the configured icon.
   const iconEmoji = !iconUrl ? rawEmoji : undefined;
   if (!username && !iconUrl && !iconEmoji) {
     return undefined;
@@ -78,403 +115,257 @@ function resolveSlackSendIdentity(identity?: OutboundIdentity): SlackSendIdentit
   return { username, iconUrl, iconEmoji };
 }
 
-function buildSlackTextSectionBlocks(text: string): SlackBlock[] {
-  return markdownToSlackMrkdwnChunks(text.trim(), SLACK_SECTION_TEXT_MAX).map(
-    (chunk): SlackBlock => ({
-      type: "section",
-      text: { type: "mrkdwn", text: chunk },
-    }),
+function resolveSlackOutboundBlockResolution(
+  payload: ReplyPayload,
+  options: ReturnType<typeof resolveSlackMarkdownOptions>,
+): SlackReplyBlockResolution {
+  const slackData = payload.channelData?.slack as SlackOutboundChannelData | undefined;
+  const presentation = normalizeMessagePresentation(payload.presentation);
+  const hasStructuredContent = Boolean(
+    slackData?.blocks !== undefined || presentation || payload.interactive?.blocks.length,
   );
-}
-
-function normalizeComparableSlackText(text: string): string {
-  return text.trim().replace(/\s+/g, " ");
-}
-
-function isPayloadTextRepresentedInInteractive(
-  text: string,
-  interactive?: InteractiveReply,
-): boolean {
-  const target = normalizeComparableSlackText(text);
-  const fragments =
-    interactive?.blocks.flatMap((block) =>
-      block.type === "text" ? [normalizeComparableSlackText(block.text)] : [],
-    ) ?? [];
-  // Legacy inline controls split surrounding text into multiple interactive text blocks.
-  for (let start = 0; start < fragments.length; start += 1) {
-    let combined = "";
-    for (let end = start; end < fragments.length; end += 1) {
-      combined = normalizeComparableSlackText(`${combined} ${fragments[end]}`);
-      if (combined === target) {
-        return true;
-      }
-      if (combined.length > target.length) {
-        break;
-      }
-    }
+  if (!hasStructuredContent) {
+    return {
+      authoredTextPlacement: resolveSlackAuthoredTextPlacement(payload),
+      segments: [],
+    };
   }
-  return false;
+
+  return resolveSlackReplyBlockResolution(payload, { ...options, materializeAuthoredText: true });
 }
 
-function buildSlackVisiblePayloadTextBlocks(payload: ReplyPayload): SlackBlock[] {
-  const text = normalizeOptionalString(payload.text);
-  if (!text || isPayloadTextRepresentedInInteractive(text, payload.interactive)) {
-    return [];
-  }
-  return buildSlackTextSectionBlocks(text);
-}
-
-function buildSlackPresentationFallback(presentation: MessagePresentation): {
-  blocks: SlackBlock[];
-  text: string;
-} {
-  const text = renderMessagePresentationFallbackText({ presentation }).trim();
-  return { blocks: buildSlackTextSectionBlocks(text), text };
-}
-
-function withSlackPresentationData(
+function withSlackRenderedPresentation(
   payload: ReplyPayload,
   slackData: SlackOutboundChannelData | undefined,
-  presentationData: Pick<
-    SlackOutboundChannelData,
-    "presentationBlocks" | "presentationFallbackText"
-  >,
+  resolution: SlackReplyBlockResolution,
 ): ReplyPayload {
   const {
-    presentationBlocks: _presentationBlocks,
-    presentationFallbackText: _presentationFallbackText,
-    ...rest
+    authoredPresentationText: _authoredPresentationText,
+    authoredTextPlacement: _authoredTextPlacement,
+    blocks: _blocks,
+    renderedPresentationProvenance: _renderedPresentationProvenance,
+    renderedPresentationSegments: _renderedPresentationSegments,
+    ...preservedSlackData
   } = slackData ?? {};
   return {
     ...payload,
     channelData: {
       ...payload.channelData,
-      slack: { ...rest, ...presentationData },
+      slack: {
+        ...preservedSlackData,
+        authoredTextPlacement: resolution.authoredTextPlacement,
+        renderedPresentationProvenance: createSlackRenderedPresentationProvenance(resolution),
+        renderedPresentationSegments: resolution.segments,
+      },
     },
   };
 }
 
-async function sendSlackOutboundMessage(params: {
-  cfg: NonNullable<NonNullable<Parameters<SlackSendFn>[2]>["cfg"]>;
-  to: string;
-  text: string;
-  mediaUrl?: string;
-  mediaAccess?: {
-    localRoots?: readonly string[];
-    readFile?: (filePath: string) => Promise<Buffer>;
-  };
-  mediaLocalRoots?: readonly string[];
-  mediaReadFile?: (filePath: string) => Promise<Buffer>;
-  blocks?: NonNullable<Parameters<SlackSendFn>[2]>["blocks"];
-  accountId?: string | null;
-  deps?: { [channelId: string]: unknown } | null;
-  replyToId?: string | null;
-  threadId?: string | number | null;
-  identity?: OutboundIdentity;
-  deliveryQueueId?: Parameters<
-    NonNullable<ChannelOutboundAdapter["sendText"]>
-  >[0]["deliveryQueueId"];
-  onPlatformSendDispatch?: Parameters<
-    NonNullable<ChannelOutboundAdapter["sendText"]>
-  >[0]["onPlatformSendDispatch"];
-  onDeliveryResult?: Parameters<
-    NonNullable<ChannelOutboundAdapter["sendText"]>
-  >[0]["onDeliveryResult"];
-}) {
-  const send =
-    resolveOutboundSendDep<SlackSendFn>(params.deps, "slack") ??
-    (await loadSlackSendRuntime()).sendMessageSlack;
-  const slackIdentity = resolveSlackSendIdentity(params.identity);
-  const threadTs = resolveSlackThreadTsValue({
-    replyToId: params.replyToId,
-    threadId: params.threadId,
-  });
-  const result = await send(params.to, params.text, {
-    cfg: params.cfg,
-    threadTs,
-    accountId: params.accountId ?? undefined,
-    ...(params.mediaUrl
-      ? {
-          mediaUrl: params.mediaUrl,
-          mediaAccess: params.mediaAccess,
-          mediaLocalRoots: params.mediaLocalRoots,
-          mediaReadFile: params.mediaReadFile,
-        }
-      : {}),
-    ...(params.blocks ? { blocks: params.blocks } : {}),
-    ...(slackIdentity ? { identity: slackIdentity } : {}),
-    deliveryQueueId: params.deliveryQueueId,
-    onPlatformSendDispatch: params.onPlatformSendDispatch,
-    onDeliveryResult: params.onDeliveryResult
-      ? async (progress) => {
-          await params.onDeliveryResult?.(attachChannelToResult("slack", progress));
-        }
-      : undefined,
-  });
-  return result;
-}
+type SlackOutboundSendParams = ChannelOutboundContext &
+  Pick<
+    Parameters<SlackSendFn>[2],
+    | "blocks"
+    | "authoredTextPlacement"
+    | "nativeDataFallbackBaseText"
+    | "textIsSlackPlainText"
+    | "literalText"
+  >;
 
-function resolveSlackBlocks(payload: {
-  channelData?: Record<string, unknown>;
-  interactive?: InteractiveReply;
-  presentation?: MessagePresentation;
-  text?: string;
-}) {
-  const slackData = payload.channelData?.slack as SlackOutboundChannelData | undefined;
-  const nativeBlocks = parseSlackBlocksInput(slackData?.blocks) as SlackBlock[] | undefined;
-  const renderedPresentation =
-    slackData?.presentationBlocks ??
-    (payload.presentation
-      ? [
-          ...buildSlackVisiblePayloadTextBlocks(payload),
-          ...buildSlackPresentationBlocks(
-            payload.presentation,
-            resolveSlackInteractiveBlockOffsets(nativeBlocks),
-          ),
-        ]
-      : []);
-  const previousBlocks = [...(nativeBlocks ?? []), ...renderedPresentation];
-  const renderedInteractive = resolveRenderedInteractiveBlocks(payload.interactive, previousBlocks);
-  const mergedBlocks = [...previousBlocks, ...(renderedInteractive ?? [])];
-  if (mergedBlocks.length === 0) {
-    return undefined;
-  }
-  if (mergedBlocks.length > SLACK_MAX_BLOCKS) {
-    throw new Error(
-      `Slack blocks cannot exceed ${SLACK_MAX_BLOCKS} items after interactive render`,
-    );
-  }
-  return mergedBlocks;
+async function prepareSlackOutboundSend(ctx: ChannelOutboundContext) {
+  const account = resolveSlackAccount({ cfg: ctx.cfg, accountId: ctx.accountId });
+  const target = parseSlackTarget(ctx.to, { defaultKind: "channel" });
+  assertSlackDetachedTargetAllowed(account.accountId, target?.teamId);
+  const send =
+    resolveOutboundSendDep<SlackSendFn>(ctx.deps, "slack") ??
+    (await loadSlackSendRuntime()).sendMessageSlack;
+  const token = resolveSlackOperationToken(account, "write");
+  const botToken = account.botToken?.trim();
+  const tokenOverride = token && token !== botToken ? token : undefined;
+  return async (params: SlackOutboundSendParams) => {
+    const slackIdentity = resolveSlackSendIdentity(params.identity);
+    const threadTs = resolveSlackThreadTsValue(params);
+    const sendOptions: Parameters<SlackSendFn>[2] = {
+      cfg: params.cfg,
+      ...(tokenOverride ? { token: tokenOverride } : {}),
+      threadTs,
+      accountId: params.accountId ?? undefined,
+      ...(params.mediaUrl
+        ? {
+            mediaUrl: params.mediaUrl,
+            mediaAccess: params.mediaAccess,
+            mediaLocalRoots: params.mediaLocalRoots,
+            mediaReadFile: params.mediaReadFile,
+            ...(params.forceDocument ? { forceDocument: true } : {}),
+          }
+        : {}),
+      ...(params.blocks ? { blocks: params.blocks } : {}),
+      ...(params.authoredTextPlacement
+        ? { authoredTextPlacement: params.authoredTextPlacement }
+        : {}),
+      ...(Object.hasOwn(params, "nativeDataFallbackBaseText")
+        ? { nativeDataFallbackBaseText: params.nativeDataFallbackBaseText }
+        : {}),
+      ...(params.textIsSlackPlainText ? { textIsSlackPlainText: true } : {}),
+      ...(params.literalText ? { literalText: true } : {}),
+      ...(slackIdentity ? { identity: slackIdentity } : {}),
+      ...(params.deliveryQueueId ? { deliveryQueueId: params.deliveryQueueId } : {}),
+      ...(params.onPlatformSendDispatch
+        ? { onPlatformSendDispatch: params.onPlatformSendDispatch }
+        : {}),
+      ...(params.assertDirectAdapterHandoff
+        ? { assertDirectAdapterHandoff: params.assertDirectAdapterHandoff }
+        : {}),
+      ...(params.onDeliveryResult
+        ? {
+            onDeliveryResult: async (progress) => {
+              await params.onDeliveryResult?.(toSlackOutboundResult(progress));
+            },
+          }
+        : {}),
+    };
+    return await send(params.to, params.text, sendOptions);
+  };
 }
 
 export const slackOutbound: ChannelOutboundAdapter = {
   deliveryMode: "direct",
   chunker: null,
   textChunkLimit: SLACK_TEXT_LIMIT,
-  normalizePayload: ({ payload, cfg, accountId }) =>
-    isSlackInteractiveRepliesEnabled({ cfg, accountId })
-      ? compileSlackInteractiveReplies(payload)
-      : payload,
   presentationCapabilities: SLACK_PRESENTATION_CAPABILITIES,
-  renderPresentation: ({ payload, presentation, ctx }) => {
-    const payloadForBudget = isSlackInteractiveRepliesEnabled({
-      cfg: ctx.cfg,
-      accountId: ctx.accountId,
-    })
-      ? compileSlackInteractiveReplies(payload)
-      : payload;
+  normalizePayload: ({ payload }) => normalizeSlackReplyPayload(payload),
+  renderPresentation: ({ payload, ctx }) => {
     const slackData = payload.channelData?.slack as SlackOutboundChannelData | undefined;
-    const nativeBlocks = parseSlackBlocksInput(slackData?.blocks) as SlackBlock[] | undefined;
-    const payloadTextBlocks = buildSlackVisiblePayloadTextBlocks(payloadForBudget);
-    if (canRenderSlackPresentation(presentation)) {
-      const presentationBlocks = [
-        ...payloadTextBlocks,
-        ...buildSlackPresentationBlocks(
-          presentation,
-          resolveSlackInteractiveBlockOffsets(nativeBlocks),
-        ),
-      ];
-      const previousBlocks = [...(nativeBlocks ?? []), ...presentationBlocks];
-      const interactiveBlocks = resolveRenderedInteractiveBlocks(
-        payloadForBudget.interactive,
-        previousBlocks,
-      );
-      if (
-        presentationBlocks.length > 0 &&
-        previousBlocks.length + (interactiveBlocks?.length ?? 0) <= SLACK_MAX_BLOCKS
-      ) {
-        return withSlackPresentationData(payloadForBudget, slackData, { presentationBlocks });
-      }
-    }
-
-    const baseInteractiveBlocks = resolveRenderedInteractiveBlocks(
-      payloadForBudget.interactive,
-      nativeBlocks,
+    const renderPayload =
+      payload.presentationTextMode === "fallback"
+        ? { ...payload, text: payload.text ?? slackData?.authoredPresentationText }
+        : payload;
+    const resolution = resolveSlackOutboundBlockResolution(
+      renderPayload,
+      resolveSlackMarkdownOptions(ctx),
     );
-    if ((nativeBlocks?.length ?? 0) + (baseInteractiveBlocks?.length ?? 0) === 0) {
-      return null;
-    }
-    const fallback = buildSlackPresentationFallback(presentation);
-    const fallbackBlocks = [...payloadTextBlocks, ...fallback.blocks];
-    if (fallbackBlocks.length === 0) {
-      return null;
-    }
-    const fallbackPayload = {
-      ...payloadForBudget,
-      text: renderMessagePresentationFallbackText({
-        text: payloadForBudget.text,
-        presentation,
-      }),
-    };
-    const fallbackPreviousBlocks = [...(nativeBlocks ?? []), ...fallbackBlocks];
-    const fallbackInteractiveBlocks = resolveRenderedInteractiveBlocks(
-      payloadForBudget.interactive,
-      fallbackPreviousBlocks,
-    );
-    if (
-      fallbackPreviousBlocks.length + (fallbackInteractiveBlocks?.length ?? 0) <=
-      SLACK_MAX_BLOCKS
-    ) {
-      return withSlackPresentationData(fallbackPayload, slackData, {
-        presentationBlocks: fallbackBlocks,
-      });
-    }
-
-    const separateFallbackText = renderMessagePresentationFallbackText({
-      text: payloadTextBlocks.length > 0 ? payloadForBudget.text : undefined,
-      presentation,
-    });
-    const separateFallbackPayload =
-      payloadTextBlocks.length > 0 ? { ...payloadForBudget, text: undefined } : payloadForBudget;
-    return withSlackPresentationData(separateFallbackPayload, slackData, {
-      presentationFallbackText: separateFallbackText,
-    });
+    return resolution.segments.length > 0
+      ? withSlackRenderedPresentation(renderPayload, slackData, resolution)
+      : null;
   },
   sendPayload: async (ctx) => {
+    const send = await prepareSlackOutboundSend(ctx);
+    const { mediaUrl: _mediaUrl, ...commonCtx } = ctx;
+    const preparedCtx = {
+      ...commonCtx,
+      replyToId: resolveSlackThreadTsValue(ctx),
+      threadId: null,
+      deliveryQueueId: undefined,
+    };
     const payload = {
-      ...ctx.payload,
+      ...preparedCtx.payload,
       text:
-        resolveInteractiveTextFallback({
-          text: ctx.payload.text,
-          interactive: ctx.payload.interactive,
+        resolveLegacyInteractiveTextFallback({
+          text: preparedCtx.payload.text,
+          interactive: preparedCtx.payload.interactive,
         }) ?? "",
     };
     const slackData = payload.channelData?.slack as SlackOutboundChannelData | undefined;
-    const presentationFallbackText = normalizeOptionalString(slackData?.presentationFallbackText);
-    const blocks = resolveSlackBlocks(payload);
-    if (!blocks) {
+    const renderedResolution = readSlackRenderedPresentation(slackData);
+    const resolution =
+      renderedResolution ??
+      resolveSlackOutboundBlockResolution(payload, resolveSlackMarkdownOptions(ctx));
+    if (resolution.segments.length === 0) {
+      const sendPart = async (part: ChannelOutboundContext) =>
+        toSlackOutboundResult(
+          await send({ ...part, literalText: slackData?.literalText === true }),
+        );
       return await sendTextMediaPayload({
         channel: "slack",
-        ctx: {
-          ...ctx,
-          payload: presentationFallbackText
-            ? {
-                ...payload,
-                text: [normalizeOptionalString(payload.text), presentationFallbackText]
-                  .filter((part): part is string => Boolean(part))
-                  .join("\n\n"),
-              }
-            : payload,
-        },
-        adapter: slackOutbound,
+        ctx: { ...preparedCtx, payload },
+        adapter: { sendText: sendPart, sendMedia: sendPart },
       });
     }
     const mediaUrls = resolvePayloadMediaUrls(payload);
-    return attachChannelToResult(
-      "slack",
+    const deliveryMessages = resolveSlackReplyDeliveryMessages({
+      authoredTextPlacement: resolution.authoredTextPlacement,
+      segments: resolution.segments,
+      text: payload.text,
+    });
+    const sentResults: Awaited<ReturnType<SlackSendFn>>[] = [];
+    return toSlackOutboundResult(
       await sendPayloadMediaSequenceAndFinalize({
         text: "",
         mediaUrls,
         send: async ({ text, mediaUrl }) =>
-          await sendSlackOutboundMessage({
-            cfg: ctx.cfg,
-            to: ctx.to,
+          await send({
+            ...preparedCtx,
             text,
             mediaUrl,
-            mediaAccess: ctx.mediaAccess,
-            mediaLocalRoots: ctx.mediaLocalRoots,
-            mediaReadFile: ctx.mediaReadFile,
-            accountId: ctx.accountId,
-            deps: ctx.deps,
-            replyToId: ctx.replyToId,
-            threadId: ctx.threadId,
-            identity: ctx.identity,
-            onDeliveryResult: ctx.onDeliveryResult,
           }),
+        onResult: (result) => {
+          sentResults.push(result);
+        },
         finalize: async () => {
-          const blockResult = await sendSlackOutboundMessage({
-            cfg: ctx.cfg,
-            to: ctx.to,
-            text: payload.text ?? "",
-            mediaAccess: ctx.mediaAccess,
-            mediaLocalRoots: ctx.mediaLocalRoots,
-            mediaReadFile: ctx.mediaReadFile,
-            blocks,
-            accountId: ctx.accountId,
-            deps: ctx.deps,
-            replyToId: ctx.replyToId,
-            threadId: ctx.threadId,
-            identity: ctx.identity,
-            onDeliveryResult: ctx.onDeliveryResult,
-          });
-          if (!presentationFallbackText) {
-            return blockResult;
+          for (const message of deliveryMessages) {
+            sentResults.push(await send({ ...preparedCtx, ...message }));
           }
-          return await sendSlackOutboundMessage({
-            cfg: ctx.cfg,
-            to: ctx.to,
-            text: presentationFallbackText,
-            mediaAccess: ctx.mediaAccess,
-            mediaLocalRoots: ctx.mediaLocalRoots,
-            mediaReadFile: ctx.mediaReadFile,
-            accountId: ctx.accountId,
-            deps: ctx.deps,
-            replyToId: ctx.replyToId,
-            threadId: ctx.threadId,
-            identity: ctx.identity,
-            onDeliveryResult: ctx.onDeliveryResult,
-          });
+          return mergeSlackSendResults(sentResults);
         },
       }),
     );
   },
-  ...createAttachedChannelResultAdapter({
-    channel: "slack",
-    sendText: async ({
-      cfg,
-      to,
-      text,
-      accountId,
-      deps,
-      replyToId,
-      threadId,
-      identity,
-      deliveryQueueId,
-      onPlatformSendDispatch,
-      onDeliveryResult,
-    }) =>
-      await sendSlackOutboundMessage({
-        cfg,
-        to,
-        text,
-        accountId,
-        deps,
-        replyToId,
-        threadId,
-        identity,
-        deliveryQueueId,
-        onPlatformSendDispatch,
-        onDeliveryResult,
-      }),
-    sendMedia: async ({
-      cfg,
-      to,
-      text,
-      mediaUrl,
-      mediaAccess,
-      mediaLocalRoots,
-      mediaReadFile,
-      accountId,
-      deps,
-      replyToId,
-      threadId,
-      identity,
-      onDeliveryResult,
-    }) =>
-      await sendSlackOutboundMessage({
-        cfg,
-        to,
-        text,
-        mediaUrl,
-        mediaAccess,
-        mediaLocalRoots,
-        mediaReadFile,
-        accountId,
-        deps,
-        replyToId,
-        threadId,
-        identity,
-        onDeliveryResult,
-      }),
-  }),
+  afterDeliverPayload: async ({ cfg, target, payload, results }) => {
+    const questionId = questionGatewayRuntime.readAskUserQuestionId(payload);
+    const slackData = payload.channelData?.slack as SlackOutboundChannelData | undefined;
+    if (!questionId) {
+      return;
+    }
+    const resolution = readSlackRenderedPresentation(slackData);
+    if (!resolution) {
+      return;
+    }
+    const deliveryMessages = resolveSlackReplyDeliveryMessages({
+      authoredTextPlacement: resolution.authoredTextPlacement,
+      segments: resolution.segments,
+      text: payload.text,
+    });
+    const deliveryMessage = deliveryMessages.find(
+      (message) => resolveSlackQuestionActionIds(message.blocks, questionId).length > 0,
+    );
+    const questionActionIds = resolveSlackQuestionActionIds(deliveryMessage?.blocks, questionId);
+    const result = results.find(
+      ({ channel, meta }) =>
+        channel === "slack" &&
+        Array.isArray(meta?.slackQuestionActionIds) &&
+        meta.slackQuestionActionIds.some(
+          (actionId) => typeof actionId === "string" && questionActionIds.includes(actionId),
+        ),
+    );
+    if (!deliveryMessage || !result?.messageId) {
+      return;
+    }
+    const channelId = result.target?.kind === "channel" ? result.target.id : undefined;
+    if (!channelId) {
+      return;
+    }
+    const teamId = parseSlackTarget(target.to, { defaultKind: "channel" })?.teamId;
+    registerSlackQuestionDelivery({
+      questionId,
+      accountId: target.accountId ?? undefined,
+      result: { ...result, channelId, meta: result.meta as SlackSendResult["meta"] },
+      text: deliveryMessage.text,
+      update: async (message) => {
+        const { updateMessageSlack } = await loadSlackSendRuntime();
+        await updateMessageSlack({
+          cfg,
+          accountId: target.accountId ?? undefined,
+          teamId,
+          ...message,
+        });
+      },
+    });
+  },
+  sendText: async (ctx) => {
+    const send = await prepareSlackOutboundSend(ctx);
+    return toSlackOutboundResult(await send(ctx));
+  },
+  sendMedia: async (ctx) => {
+    const send = await prepareSlackOutboundSend(ctx);
+    return toSlackOutboundResult(await send({ ...ctx, deliveryQueueId: undefined }));
+  },
 };

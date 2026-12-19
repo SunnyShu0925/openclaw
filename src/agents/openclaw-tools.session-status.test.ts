@@ -1,110 +1,61 @@
-// Verifies session status output across scoped stores, tasks, and runtime hooks.
+import { expectDefined } from "@openclaw/normalization-core";
+import { Value } from "typebox/value";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SessionEntry } from "../config/sessions.js";
+import { GatewayProtocolRequestTimeoutError } from "../../packages/gateway-client/src/protocol-request.js";
+import { resolveSessionStoreEntryCore } from "../config/sessions/store-entry.js";
+import { mergeSessionEntry, type SessionEntry } from "../config/sessions/types.js";
+import { clearInternalHooks } from "../hooks/internal-hooks.js";
+import { normalizeLegacySessionEntryDelivery } from "../infra/state-migrations.legacy-session-store.js";
+import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
+import { MODEL_SELECTION_LOCKED_MESSAGE } from "../sessions/model-overrides.js";
+import { normalizeSessionDeliveryState } from "../utils/delivery-context.shared.js";
+import { createTestOperatorAuthority } from "./admitted-run-context.test-support.js";
+import { prepareSharedAuthStoreOwnership } from "./auth-profiles/path-resolve.async.js";
 import {
-  clearInternalHooks,
-  registerInternalHook,
-  type InternalHookEvent,
-} from "../hooks/internal-hooks.js";
-import { resolvePreferredSessionKeyForSessionIdMatches } from "../sessions/session-id-resolution.js";
-import type { TaskRecord } from "../tasks/task-registry.types.js";
-import { buildTaskStatusSnapshot } from "../tasks/task-status.js";
+  addSession,
+  deleteSession,
+  markExited,
+  markProcessAwaitedByYield,
+} from "./bash-process-registry.js";
+import { createProcessSessionFixture } from "./bash-process-registry.test-helpers.js";
+import {
+  createMockConfig,
+  expectSpawnedSessionLookupCalls,
+  fixedStoreConfig,
+} from "./openclaw-tools.session-status.test-support.js";
+import { withGatewayToolCallerIdentity } from "./tools/gateway-caller-context.js";
 
 const loadSessionStoreMock = vi.fn();
 const updateSessionStoreMock = vi.fn();
 const callGatewayMock = vi.fn();
-const loadCombinedSessionStoreForGatewayMock = vi.fn();
+const agentToolGatewayCallMock = vi.fn();
 const buildStatusMessageMock = vi.hoisted(() =>
   vi.fn((_params?: unknown) => "OpenClaw\n🧠 Model: GPT-5.4"),
 );
-const resolveQueueSettingsMock = vi.hoisted(() =>
-  vi.fn((_params?: unknown) => ({ mode: "interrupt" })),
+const getSessionStateVersionMock = vi.hoisted(() =>
+  vi.fn((_sessionKey: string, _agentId: string) => 0),
 );
-const listTasksForRelatedSessionKeyForOwnerMock = vi.hoisted(() =>
-  vi.fn(
-    (_: { relatedSessionKey: string; callerOwnerKey: string }) =>
-      [] as Array<Record<string, unknown>>,
-  ),
+const listSessionStateEventsSinceMock = vi.hoisted(() =>
+  vi.fn((_sessionKey: string, _agentId: string, _after: number, _limit: number) => ({
+    events: [] as Array<Record<string, unknown>>,
+    truncated: false,
+    earliestAvailableSequence: 0,
+    historyGap: false,
+  })),
 );
-const resolveEnvApiKeyMock = vi.hoisted(() =>
-  vi.fn((_provider?: string, _env?: NodeJS.ProcessEnv) => null),
-);
-const resolveUsableCustomProviderApiKeyMock = vi.hoisted(() =>
-  vi.fn((_params?: { provider?: string }) => null as { apiKey: string; source: string } | null),
-);
-const emptyPluginMetadataSnapshot = vi.hoisted(() => ({
+const emptyPluginMetadataSnapshot = {
   configFingerprint: "session-status-test-empty-plugin-metadata",
-  plugins: [],
-}));
+  ...createPluginMetadataSnapshotFixture(),
+};
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-const createMockConfig = () => ({
-  session: { mainKey: "main", scope: "per-sender" },
-  agents: {
-    defaults: {
-      model: { primary: "openai/gpt-5.4" },
-      models: {},
-    },
-  },
-  tools: {
-    agentToAgent: { enabled: false },
-  },
-});
-
 let mockConfig: Record<string, unknown> = createMockConfig();
-const TASK_STATUS_SNAPSHOT_NOW = 1_000_000_000_000;
 
-function createScopedSessionStores() {
-  // Two stores simulate per-agent session files merged by gateway status paths.
-  return new Map<string, Record<string, unknown>>([
-    [
-      "/tmp/main/sessions.json",
-      {
-        "agent:main:main": { sessionId: "s-main", updatedAt: 10 },
-      },
-    ],
-    [
-      "/tmp/support/sessions.json",
-      {
-        main: { sessionId: "s-support", updatedAt: 20 },
-      },
-    ],
-  ]);
-}
-
-function installScopedSessionStores(syncUpdates = false) {
-  // Tests choose whether session-store writes should mutate the backing map.
-  const stores = createScopedSessionStores();
-  loadSessionStoreMock.mockClear();
-  updateSessionStoreMock.mockClear();
-  callGatewayMock.mockClear();
-  loadCombinedSessionStoreForGatewayMock.mockClear();
-  loadSessionStoreMock.mockImplementation((storePath: string) => stores.get(storePath) ?? {});
-  loadCombinedSessionStoreForGatewayMock.mockReturnValue({
-    storePath: "(multiple)",
-    store: Object.fromEntries([...stores.values()].flatMap((store) => Object.entries(store))),
-  });
-  if (syncUpdates) {
-    updateSessionStoreMock.mockImplementation(
-      (storePath: string, store: Record<string, unknown>) => {
-        if (storePath) {
-          stores.set(storePath, store);
-        }
-      },
-    );
-  }
-  return stores;
-}
-
-async function createSessionsModuleMock() {
-  const actual =
-    await vi.importActual<typeof import("../config/sessions.js")>("../config/sessions.js");
+function createSessionsModuleMock() {
   const resolveMockStorePath = (_store: string | undefined, opts?: { agentId?: string }) =>
     opts?.agentId === "support" ? "/tmp/support/sessions.json" : "/tmp/main/sessions.json";
   const cloneEntry = (entry: SessionEntry): SessionEntry => structuredClone(entry);
   return {
-    ...actual,
-    loadSessionStore: (storePath: string) => loadSessionStoreMock(storePath),
     patchSessionEntryWithKey: async (
       scope: { agentId?: string; sessionKey: string; storePath?: string },
       update: (
@@ -116,7 +67,7 @@ async function createSessionsModuleMock() {
       const storePath =
         scope.storePath ?? resolveMockStorePath(undefined, { agentId: scope.agentId });
       const store = loadSessionStoreMock(storePath) as Record<string, SessionEntry>;
-      const resolved = actual.resolveSessionStoreEntry({ store, sessionKey: scope.sessionKey });
+      const resolved = resolveSessionStoreEntryCore({ store, sessionKey: scope.sessionKey });
       const existing = resolved.existing ?? options?.fallbackEntry;
       if (!existing) {
         return null;
@@ -129,7 +80,7 @@ async function createSessionsModuleMock() {
       }
       const next = options?.replaceEntry
         ? cloneEntry(patch as SessionEntry)
-        : actual.mergeSessionEntry(existing, patch);
+        : mergeSessionEntry(existing, patch);
       store[resolved.normalizedKey] = next;
       updateSessionStoreMock(storePath, store);
       return { sessionKey: resolved.normalizedKey, entry: cloneEntry(next) };
@@ -142,75 +93,40 @@ async function createSessionsModuleMock() {
     }) => {
       const storePath = resolveMockStorePath(scope.cfg.session?.store, { agentId: scope.agentId });
       const store = loadSessionStoreMock(storePath) as Record<string, SessionEntry>;
+      const target = (key: string, entry: SessionEntry, persisted: boolean, sessionKey = key) => ({
+        agentId: scope.agentId,
+        candidateKey: key,
+        entry: cloneEntry(entry),
+        persisted,
+        sessionKey,
+      });
       const candidates = [...new Set(scope.candidateKeys.map((key) => key.trim()))];
       for (const candidateKey of candidates) {
         if (!candidateKey) {
           continue;
         }
-        const resolved = actual.resolveSessionStoreEntry({ store, sessionKey: candidateKey });
+        const resolved = resolveSessionStoreEntryCore({ store, sessionKey: candidateKey });
         if (!resolved.existing) {
           continue;
         }
-        return {
-          agentId: scope.agentId,
-          candidateKey,
-          entry: cloneEntry(resolved.existing),
-          persisted: true,
-          sessionKey: resolved.normalizedKey,
-        };
+        return target(candidateKey, resolved.existing, true, resolved.normalizedKey);
       }
       const fallbackKey = scope.fallback?.sessionKey.trim();
       return fallbackKey && scope.fallback
-        ? {
-            agentId: scope.agentId,
-            candidateKey: fallbackKey,
-            entry: cloneEntry(scope.fallback.entry),
-            persisted: false,
-            sessionKey: fallbackKey,
-          }
+        ? target(fallbackKey, scope.fallback.entry, false)
         : null;
     },
-    updateSessionStore: async (
-      storePath: string,
-      mutator: (store: Record<string, unknown>) => Promise<void> | void,
-    ) => {
-      const store = loadSessionStoreMock(storePath) as Record<string, unknown>;
-      await mutator(store);
-      updateSessionStoreMock(storePath, store);
-      return store;
-    },
-    resolveStorePath: resolveMockStorePath,
-  };
-}
-
-function createGatewayCallModuleMock() {
-  return {
-    callGateway: (opts: unknown) => callGatewayMock(opts),
-  };
-}
-
-async function createGatewaySessionUtilsModuleMock() {
-  const actual = await vi.importActual<typeof import("../gateway/session-utils.js")>(
-    "../gateway/session-utils.js",
-  );
-  return {
-    ...actual,
-    loadCombinedSessionStoreForGateway: (cfg: unknown) =>
-      loadCombinedSessionStoreForGatewayMock(cfg),
-  };
-}
-
-async function createConfigModuleMock() {
-  const actual = await vi.importActual<typeof import("../config/config.js")>("../config/config.js");
-  return {
-    ...actual,
-    getRuntimeConfig: () => mockConfig,
+    resolveSessionStorePathCore: resolveMockStorePath,
   };
 }
 
 function createModelCatalogModuleMock() {
   return {
-    loadModelCatalog: async () => [
+    loadProviderScopedThinkingCatalog: async () => [],
+    readPreparedModelCatalog: async () => {
+      throw new Error("prepared model catalog owner config was replaced during the read (/tmp)");
+    },
+    loadPublishedPreparedModelCatalog: async () => [
       {
         provider: "anthropic",
         id: "claude-sonnet-4-6",
@@ -228,1039 +144,737 @@ function createModelCatalogModuleMock() {
   };
 }
 
-function createAuthProfilesModuleMock() {
-  return {
-    ensureAuthProfileStore: () => ({ profiles: {} }),
-    resolveAuthProfileDisplayLabel: () => undefined,
-    resolveAuthProfileOrder: () => [],
-  };
-}
-
-function createModelAuthModuleMock() {
-  return {
-    resolveEnvApiKey: resolveEnvApiKeyMock,
-    resolveUsableCustomProviderApiKey: resolveUsableCustomProviderApiKeyMock,
-    resolveModelAuthMode: () => "api-key",
-  };
-}
-
-function createProviderUsageModuleMock() {
-  return {
-    resolveUsageProviderId: () => undefined,
-    loadProviderUsageSummary: async () => ({
-      updatedAt: Date.now(),
-      providers: [],
-    }),
-    formatUsageSummaryLine: () => null,
-  };
-}
-
-function formatPrimaryModelLabel(provider: string | undefined, model: string): string {
-  return provider ? `${provider}/${model}` : model;
-}
-
-function formatStatusLines(primary: string, taskLineOverride: string | undefined): string {
-  return taskLineOverride
-    ? `OpenClaw\n🧠 Model: ${primary}\n${taskLineOverride}`
-    : `OpenClaw\n🧠 Model: ${primary}`;
-}
-
 function createCommandsStatusRuntimeModuleMock() {
-  // Status text mock keeps model/task/session routing observable in one place.
   return {
-    buildStatusText: async (params: {
-      sessionKey: string;
-      sessionEntry: SessionEntry;
-      statusChannel: string;
-      provider?: string;
-      model: string;
-      workspaceDir?: string;
-      primaryModelLabelOverride?: string;
-      includeTranscriptUsage?: boolean;
-      taskLineOverride?: string;
-      resolveDefaultThinkingLevel?: () => unknown;
-    }) => {
-      resolveQueueSettingsMock({
-        channel: params.statusChannel,
-        sessionEntry: params.sessionEntry,
-      });
-      const parsed = params.sessionKey.startsWith("agent:") ? params.sessionKey.split(":") : null;
-      const agentId = parsed?.[1] || "main";
-      const configuredAgent = Array.isArray(
-        (mockConfig as { agents?: { list?: Array<Record<string, unknown>> } }).agents?.list,
-      )
-        ? (mockConfig as { agents?: { list?: Array<Record<string, unknown>> } }).agents?.list?.find(
-            (entry) => entry.id === agentId,
-          )
-        : undefined;
+    buildStatusText: async (
+      params: Parameters<typeof import("../status/status-text.js").buildStatusText>[0],
+    ) => {
       const primary =
-        params.primaryModelLabelOverride ?? formatPrimaryModelLabel(params.provider, params.model);
-      const customAuth = params.provider
-        ? resolveUsableCustomProviderApiKeyMock({ provider: params.provider })
-        : null;
-      const envAuth =
-        !customAuth && params.provider ? resolveEnvApiKeyMock(params.provider, process.env) : null;
-      const modelAuth = customAuth
-        ? `api-key (${customAuth.source})`
-        : envAuth
-          ? "api-key (env)"
-          : undefined;
-      buildStatusMessageMock({
-        agentId,
-        agent: {
-          model: { primary },
-          thinkingDefault:
-            configuredAgent?.thinkingDefault ?? (await params.resolveDefaultThinkingLevel?.()),
-        },
-        sessionEntry: params.sessionEntry,
-        modelAuth,
-        includeTranscriptUsage: params.includeTranscriptUsage,
-        workspaceDir: params.workspaceDir,
-      });
-      return formatStatusLines(primary, params.taskLineOverride);
+        params.primaryModelLabelOverride ??
+        (params.provider ? `${params.provider}/${params.model}` : params.model);
+      await params.resolveDefaultThinkingLevel?.();
+      buildStatusMessageMock(params);
+      return `OpenClaw\n🧠 Model: ${primary}`;
     },
   };
 }
 
+// mock-isolation: Session status reads and mutations use the suite's in-memory session entries.
 vi.mock("../config/sessions.js", createSessionsModuleMock);
-vi.mock("../gateway/call.js", createGatewayCallModuleMock);
-vi.mock("../gateway/session-utils.js", createGatewaySessionUtilsModuleMock);
-vi.mock("../config/config.js", createConfigModuleMock);
-vi.mock("../agents/model-catalog.js", createModelCatalogModuleMock);
+vi.mock("../config/sessions/session-accessor.entry.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../config/sessions/session-accessor.entry.js")>()),
+  resolveSessionEntryCandidateTargetForRuntime:
+    createSessionsModuleMock().resolveSessionEntryCandidateTarget,
+}));
+// mock-isolation: Gateway requests are observed without connecting to an operator Gateway.
+vi.mock("../gateway/call.js", () => ({ callGateway: (opts: unknown) => callGatewayMock(opts) }));
+vi.mock("./tools/in-process-gateway.js", () => ({
+  callAgentToolGatewayRequest: (opts: unknown) => agentToolGatewayCallMock(opts),
+  hasGatewayToolRoutingContext: () => false,
+}));
+// mock-isolation: Each scenario supplies its own runtime config instead of reading host state.
+vi.mock("../config/config.js", () => ({ getRuntimeConfig: () => mockConfig }));
+vi.mock("../agents/prepared-model-catalog.js", createModelCatalogModuleMock);
 vi.mock("../agents/provider-model-normalization.runtime.js", () => ({
   normalizeProviderModelIdWithRuntime: () => undefined,
 }));
-vi.mock("../plugins/current-plugin-metadata-snapshot.js", () => ({
+vi.mock("../plugins/current-plugin-metadata-snapshot.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugins/current-plugin-metadata-snapshot.js")>()),
   getCurrentPluginMetadataSnapshot: () => emptyPluginMetadataSnapshot,
 }));
-// Keep provider-runtime/plugin activation out of this focused tool test. The
-// session_status surface only needs model selection semantics here, not real
-// bundled provider registration.
-vi.mock("../plugins/providers.runtime.js", () => ({
-  resolvePluginProviders: () => [],
+vi.mock("../plugins/plugin-metadata-snapshot.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugins/plugin-metadata-snapshot.js")>()),
+  isPluginMetadataSnapshotCompatible: () => true,
+  resolvePluginMetadataSnapshot: () => emptyPluginMetadataSnapshot,
 }));
-vi.mock("../agents/auth-profiles.js", createAuthProfilesModuleMock);
-vi.mock("../agents/model-auth.js", createModelAuthModuleMock);
-vi.mock("../infra/provider-usage.js", createProviderUsageModuleMock);
-vi.mock("./tools/session-status.runtime.js", createCommandsStatusRuntimeModuleMock);
+vi.mock("../plugins/provider-thinking.js", () => ({
+  resolveProviderBinaryThinking: () => undefined,
+  resolveProviderDefaultThinkingLevel: () => undefined,
+  resolveEffectiveThinkingProfile: () => undefined,
+  resolveProviderXHighThinking: () => undefined,
+}));
+vi.mock("../plugins/providers.runtime.js", () => ({
+  resolvePluginProvidersCore: () => [],
+}));
+// mock-isolation: Auth profiles are synthetic labels; host credentials must not be discovered.
+vi.mock("../agents/auth-profiles.js", () => ({
+  ensureAuthProfileStore: () => ({ profiles: {} }),
+  resolveAuthProfileDisplayLabel: () => undefined,
+  resolveAuthProfileOrder: () => [],
+}));
+// mock-isolation: Session status uses fixture auth labels without discovering host keys or accounts.
+vi.mock("../agents/model-auth.js", () => ({
+  resolveEnvApiKey: () => null,
+  resolveUsableCustomProviderApiKey: () => null,
+  resolveModelAuthModeAsync: () => "api-key",
+}));
+// mock-isolation: Provider usage is a fixed empty response without remote quota requests.
+vi.mock("../infra/provider-usage.js", () => ({
+  resolveUsageProviderId: () => undefined,
+  loadProviderUsageSummary: async () => ({ updatedAt: Date.now(), providers: [] }),
+}));
+// mock-isolation: Observe status rendering inputs without loading unrelated status providers.
+vi.mock("../status/status-text.js", createCommandsStatusRuntimeModuleMock);
 vi.mock("../auto-reply/group-activation.js", () => ({
   normalizeGroupActivation: (value: unknown) => value ?? "always",
 }));
+// mock-isolation: Session status observes fixed queue metrics without opening live queues.
 vi.mock("../auto-reply/reply/queue.js", () => ({
   getFollowupQueueDepth: () => 0,
-  resolveQueueSettings: resolveQueueSettingsMock,
+  resolveQueueSettings: () => ({ mode: "interrupt" }),
 }));
-vi.mock("../auto-reply/status.js", () => ({
-  buildStatusMessage: buildStatusMessageMock,
-}));
-vi.mock("../tasks/task-owner-access.js", () => ({
-  listTasksForRelatedSessionKeyForOwner: (params: {
-    relatedSessionKey: string;
-    callerOwnerKey: string;
-  }) => listTasksForRelatedSessionKeyForOwnerMock(params),
-  buildTaskStatusSnapshotForRelatedSessionKeyForOwner: (params: {
-    relatedSessionKey: string;
-    callerOwnerKey: string;
-  }) =>
-    buildTaskStatusSnapshot(listTasksForRelatedSessionKeyForOwnerMock(params) as TaskRecord[], {
-      now: TASK_STATUS_SNAPSHOT_NOW,
-    }),
+vi.mock("../sessions/session-state-events.js", () => ({
+  getSessionStateVersion: (sessionKey: string, agentId: string) =>
+    getSessionStateVersionMock(sessionKey, agentId),
+  listSessionStateEventsSince: (
+    sessionKey: string,
+    agentId: string,
+    after: number,
+    limit: number,
+  ) => listSessionStateEventsSinceMock(sessionKey, agentId, after, limit),
 }));
 
 let createSessionStatusTool: typeof import("./tools/session-status-tool.js").createSessionStatusTool;
 
 beforeAll(async () => {
+  await prepareSharedAuthStoreOwnership();
   ({ createSessionStatusTool } = await import("./tools/session-status-tool.js"));
-  resetSessionStore({
-    "agent:main:spawned": {
-      sessionId: "spawned-status-warmup",
-      updatedAt: 1,
-      spawnedWorkspaceDir: "/tmp/openclaw-spawned-workspace",
-      providerOverride: "anthropic",
-      modelOverride: "claude-opus-4-6",
-    },
-  });
-  await getSessionStatusTool("agent:main:spawned").execute("warm-spawned-workspace-status", {});
 });
 
-function resetSessionStore(store: Record<string, SessionEntry>) {
+function resetSessionStore(inputStore: Record<string, SessionEntry>) {
+  const store = Object.fromEntries(
+    Object.entries(inputStore).map(([key, entry]) => [
+      key,
+      normalizeLegacySessionEntryDelivery(entry),
+    ]),
+  ) as Record<string, SessionEntry>;
   buildStatusMessageMock.mockClear();
-  resolveQueueSettingsMock.mockClear();
-  resolveQueueSettingsMock.mockReturnValue({ mode: "interrupt" });
-  resolveEnvApiKeyMock.mockReset();
-  resolveEnvApiKeyMock.mockReturnValue(null);
-  resolveUsableCustomProviderApiKeyMock.mockReset();
-  resolveUsableCustomProviderApiKeyMock.mockReturnValue(null);
   loadSessionStoreMock.mockClear();
   updateSessionStoreMock.mockClear();
-  callGatewayMock.mockClear();
-  loadCombinedSessionStoreForGatewayMock.mockClear();
-  listTasksForRelatedSessionKeyForOwnerMock.mockClear();
-  listTasksForRelatedSessionKeyForOwnerMock.mockReturnValue([]);
+  callGatewayMock.mockReset().mockResolvedValue({});
+  agentToolGatewayCallMock.mockReset();
+  agentToolGatewayCallMock.mockImplementation((opts: unknown) => callGatewayMock(opts));
+  getSessionStateVersionMock.mockReset();
+  getSessionStateVersionMock.mockReturnValue(0);
+  listSessionStateEventsSinceMock.mockReset();
+  listSessionStateEventsSinceMock.mockReturnValue({
+    events: [],
+    truncated: false,
+    earliestAvailableSequence: 0,
+    historyGap: false,
+  });
   loadSessionStoreMock.mockReturnValue(store);
-  loadCombinedSessionStoreForGatewayMock.mockReturnValue({
-    storePath: "(multiple)",
-    store,
-  });
-  callGatewayMock.mockImplementation(async (opts: unknown) => {
-    const request = opts as { method?: string; params?: Record<string, unknown> };
-    if (request.method === "sessions.resolve") {
-      const key = typeof request.params?.key === "string" ? request.params.key.trim() : "";
-      if (key && store[key]) {
-        return { key };
-      }
-      const sessionId =
-        typeof request.params?.sessionId === "string" ? request.params.sessionId.trim() : "";
-      if (!sessionId) {
-        return {};
-      }
-      const spawnedBy =
-        typeof request.params?.spawnedBy === "string" ? request.params.spawnedBy.trim() : "";
-      const matches = Object.entries(store).filter((entry): entry is [string, SessionEntry] => {
-        return (
-          entry[1].sessionId === sessionId &&
-          (!spawnedBy ||
-            entry[1].spawnedBy === spawnedBy ||
-            entry[1].parentSessionKey === spawnedBy)
-        );
-      });
-      return { key: resolvePreferredSessionKeyForSessionIdMatches(matches, sessionId) };
-    }
-    if (request.method === "sessions.list") {
-      return { sessions: [] };
-    }
-    return {};
-  });
   mockConfig = createMockConfig();
 }
 
 function installSandboxedSessionStatusConfig() {
+  installVisibility("all", { sessionToolsVisibility: "spawned" });
+}
+
+function installVisibility(
+  visibility: "self" | "tree" | "agent" | "all",
+  sandbox?: { sessionToolsVisibility: "spawned" },
+) {
   mockConfig = {
     session: { mainKey: "main", scope: "per-sender" },
-    tools: {
-      sessions: { visibility: "all" },
-      agentToAgent: { enabled: true, allow: ["*"] },
-    },
+    tools: { sessions: { visibility }, agentToAgent: { enabled: true, allow: ["*"] } },
     agents: {
       defaults: {
         model: { primary: "openai/gpt-5.4" },
         models: {},
-        sandbox: { sessionToolsVisibility: "spawned" },
+        ...(sandbox ? { sandbox } : {}),
       },
     },
   };
 }
 
-function mockSpawnedSessionList(
-  resolveSessions: (spawnedBy: string | undefined) => Array<Record<string, unknown>>,
-) {
-  callGatewayMock.mockImplementation(async (opts: unknown) => {
-    const request = opts as { method?: string; params?: Record<string, unknown> };
-    if (request.method === "sessions.list") {
-      return { sessions: resolveSessions(request.params?.spawnedBy as string | undefined) };
-    }
-    return {};
+function installSameAgentVisibility(visibility: "self" | "tree" | "agent") {
+  resetSessionStore({
+    "agent:main:main": fixtureSession("s-parent", {
+      providerOverride: "anthropic",
+      modelOverride: "claude-sonnet-4-6",
+    }),
+    "agent:main:subagent:child": fixtureSession("s-child", { updatedAt: 20 }),
   });
+  installVisibility(visibility);
 }
 
-function expectSpawnedSessionLookupCalls(spawnedBy: string) {
-  const expectedCall = {
-    method: "sessions.list",
-    params: {
-      includeGlobal: false,
-      includeUnknown: false,
-      spawnedBy,
+function mockSessionResolution(
+  lookup: { key: string; spawnedBy?: string } | { sessionId: string },
+  result: { key: string; agentId?: string },
+) {
+  callGatewayMock.mockImplementation(
+    async ({ method, params }: { method: string; params: Record<string, unknown> }) => {
+      if (method !== "sessions.resolve") {
+        return {};
+      }
+      const matches =
+        "key" in lookup
+          ? params.key === lookup.key && params.spawnedBy === lookup.spawnedBy
+          : params.sessionId === lookup.sessionId && !params.spawnedBy;
+      return matches ? result : {};
     },
-  };
-  expect(callGatewayMock).toHaveBeenCalledTimes(2);
-  expect(callGatewayMock).toHaveBeenNthCalledWith(1, expectedCall);
-  expect(callGatewayMock).toHaveBeenNthCalledWith(2, expectedCall);
+  );
 }
 
-function expectRecordFields(record: unknown, expected: Record<string, unknown>) {
-  if (!record || typeof record !== "object") {
-    throw new Error("Expected record");
-  }
-  const actual = record as Record<string, unknown>;
-  for (const [key, value] of Object.entries(expected)) {
-    expect(actual[key]).toEqual(value);
-  }
-  return actual;
+function savedSession(key = "main") {
+  const store = updateSessionStoreMock.mock.calls.at(-1)?.[1] as Record<string, SessionEntry>;
+  return expectDefined(store[key], `saved session ${key}`);
 }
 
-function mockCallArg(mock: ReturnType<typeof vi.fn>, callIndex = 0, argIndex = 0) {
-  const call = mock.mock.calls[callIndex];
-  if (!call) {
-    throw new Error(`Expected mock call ${callIndex}`);
-  }
-  return call[argIndex];
-}
-
-function latestMockCallArg(mock: ReturnType<typeof vi.fn>, argIndex = 0) {
-  return mockCallArg(mock, mock.mock.calls.length - 1, argIndex);
+function expectNoStoreAccess() {
+  expect(loadSessionStoreMock).not.toHaveBeenCalled();
+  expect(updateSessionStoreMock).not.toHaveBeenCalled();
 }
 
 function getSessionStatusTool(
   agentSessionKey = "main",
-  options?: { sandboxed?: boolean; activeModelProvider?: string; activeModelId?: string },
+  options?: Omit<
+    NonNullable<Parameters<typeof createSessionStatusTool>[0]>,
+    "agentSessionKey" | "config"
+  >,
 ) {
-  const tool = createSessionStatusTool({
-    agentSessionKey,
-    sandboxed: options?.sandboxed,
-    activeModelProvider: options?.activeModelProvider,
-    activeModelId: options?.activeModelId,
-    config: mockConfig as never,
-  });
-  expect(tool.name).toBe("session_status");
-  return tool;
+  return createSessionStatusTool({ ...options, agentSessionKey, config: mockConfig as never });
 }
+
+function fixtureSession(sessionId: string, fields: Partial<SessionEntry> = {}): SessionEntry {
+  return { sessionId, updatedAt: 10, ...fields };
+}
+
+function status(
+  params: Record<string, unknown> = {},
+  requester = "main",
+  options?: Parameters<typeof getSessionStatusTool>[1],
+) {
+  return getSessionStatusTool(requester, options).execute("status", params);
+}
+
+function runSessionTool(persisted: boolean, thinking: boolean, treeVisibility: boolean) {
+  resetSessionStore({
+    [liveKey]: fixtureSession("s-tg-direct", {
+      updatedAt: 5,
+      status: "done",
+      ...(thinking ? { thinkingLevel: "off" } : {}),
+    }),
+    ...(persisted
+      ? { [mainKey]: fixtureSession("s-main", thinking ? { thinkingLevel: "high" } : {}) }
+      : {}),
+  });
+  if (treeVisibility) {
+    mockConfig = { ...mockConfig, tools: { sessions: { visibility: "tree" } } };
+  }
+  return getSessionStatusTool(liveKey, { runSessionKey: mainKey });
+}
+
+const mainKey = "agent:main:main";
+const childKey = "agent:main:subagent:child";
+const liveKey = "agent:main:telegram:default:direct:1234";
+const channelKey = "agent:main:scope:scopy:direct:scopy";
 
 describe("session_status tool", () => {
   beforeEach(() => {
-    buildStatusMessageMock.mockClear();
     clearInternalHooks();
+    buildStatusMessageMock.mockClear();
   });
 
-  it("returns a status card for the current session", async () => {
+  it("resets the fixed-store model, ignoring the active model and preserving compatible auth", async () => {
+    const authPin = {
+      authProfileOverride: "session-status-team:prod",
+      authProfileOverrideSource: "user" as const,
+      authProfileOverrideCompactionCount: 2,
+    };
     resetSessionStore({
-      main: {
-        sessionId: "s1",
-        updatedAt: 10,
-      },
-    });
-
-    const tool = getSessionStatusTool();
-
-    const result = await tool.execute("call1", {});
-    const details = result.details as { ok?: boolean; statusText?: string };
-    expect(details.ok).toBe(true);
-    expect(details.statusText).toContain("OpenClaw");
-    expect(details.statusText).toContain("🧠 Model:");
-    expect(details.statusText).not.toContain("OAuth/token status");
-  });
-
-  it("enables transcript usage fallback for session_status", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "s1",
-        updatedAt: 10,
-      },
-    });
-
-    const tool = getSessionStatusTool();
-
-    await tool.execute("call-transcript-usage", {});
-
-    expectRecordFields(mockCallArg(buildStatusMessageMock), { includeTranscriptUsage: true });
-  });
-
-  it("passes spawned workspace to session_status auth labels", async () => {
-    resetSessionStore({
-      "agent:main:spawned": {
-        sessionId: "spawned-status",
-        updatedAt: 10,
-        spawnedWorkspaceDir: "/tmp/openclaw-spawned-workspace",
+      global: fixtureSession("ops-global", {
         providerOverride: "anthropic",
-        modelOverride: "claude-opus-4-6",
-      },
+        modelOverride: "claude-sonnet-4-6",
+        ...authPin,
+      }),
     });
-
-    const tool = getSessionStatusTool("agent:main:spawned");
-
-    await tool.execute("call-spawned-workspace-status", {});
-
-    expectRecordFields(mockCallArg(buildStatusMessageMock), {
-      workspaceDir: "/tmp/openclaw-spawned-workspace",
+    mockConfig = {
+      ...fixedStoreConfig(),
+      auth: { profiles: { "session-status-team:prod": { provider: "openai", mode: "api_key" } } },
+    };
+    const tool = getSessionStatusTool("global", {
+      activeModelProvider: "openai",
+      activeModelId: "gpt-5.2",
     });
+    const result = await tool.execute("owned-global", { model: "default" });
+    expect(result.details).toMatchObject({
+      ok: true,
+      sessionKey: "global",
+      agentId: "ops",
+      changedModel: true,
+      model: "gpt-5.4",
+      modelOverride: null,
+    });
+    expect(Value.Check(tool.outputSchema!, result.details)).toBe(true);
+    expect(getSessionStateVersionMock).toHaveBeenCalledWith("global", "ops");
+    expect(savedSession("global")).toMatchObject(authPin);
   });
 
-  it("errors for unknown session keys", async () => {
-    resetSessionStore({
-      main: { sessionId: "s1", updatedAt: 10 },
-    });
+  it("does not treat another agent's fixed-store bare key as self", async () => {
+    resetSessionStore({ global: fixtureSession("ops-global") });
+    mockConfig = fixedStoreConfig();
 
-    const tool = getSessionStatusTool();
-
-    await expect(tool.execute("call2", { sessionKey: "nope" })).rejects.toThrow(
-      "Unknown sessionId",
-    );
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
+    await expect(
+      status({ sessionKey: "global" }, "agent:research:main", {
+        requesterAgentIdOverride: "research",
+      }),
+    ).rejects.toThrow("Agent-to-agent status is disabled");
   });
 
-  it("resolves sessionKey=current to the requester session", async () => {
+  it("returns sanitized group state changes from main under tree visibility", async () => {
+    const groupKey = "agent:main:telegram:group:unspawned";
     resetSessionStore({
-      main: {
+      [mainKey]: fixtureSession("s-main"),
+      [groupKey]: fixtureSession("s1", { chatType: "group", updatedAt: 20 }),
+    });
+    mockConfig = {
+      ...createMockConfig(),
+      tools: { sessions: { visibility: "tree" }, agentToAgent: { enabled: false } },
+    };
+    const expectedStateChanges = {
+      events: [
+        {
+          sequence: 11,
+          kind: "run_failed",
+          actorType: "agent",
+          occurredAt: 90,
+          summary: "child run timed out",
+          actorId: "worker-1",
+          runId: "run-11",
+          payload: { outcome: "timeout", channel: "codex", turns: 2 },
+        },
+        {
+          sequence: 12,
+          kind: "upstream_missing",
+          actorType: "system",
+          occurredAt: 100,
+          summary: "upstream missing via codex",
+          payload: { channel: "codex" },
+        },
+      ],
+      truncated: false,
+      earliestAvailableSequence: 11,
+      historyGap: true,
+    };
+    getSessionStateVersionMock.mockReturnValue(12);
+    listSessionStateEventsSinceMock.mockReturnValue({
+      ...expectedStateChanges,
+      events: expectedStateChanges.events.map((event) => ({
+        ...event,
+        sessionKey: groupKey,
         sessionId: "s1",
-        updatedAt: 10,
-      },
+        agentId: "main",
+        payload: { ...event.payload, catalogId: "internal-catalog", nested: { drop: true } },
+      })),
     });
+
+    const tool = getSessionStatusTool(mainKey);
+    const result = await tool.execute("call-state", { sessionKey: groupKey, changesSince: 3 });
+    const text = (result.content?.[0] as { text?: string } | undefined)?.text ?? "";
+    expect(getSessionStateVersionMock).toHaveBeenCalledWith(groupKey, "main");
+    expect(listSessionStateEventsSinceMock).toHaveBeenCalledWith(groupKey, "main", 3, 200);
+    expect(result.details).toMatchObject({
+      ok: true,
+      sessionKey: groupKey,
+      stateVersion: 12,
+      statusText: text,
+    });
+    expect((result.details as Record<string, unknown>).stateChanges).toEqual(expectedStateChanges);
+    expect(Value.Check(tool.outputSchema!, result.details)).toBe(true);
+    const stateJson = text.match(/Session state changes:\n```json\n([\s\S]*?)\n```/)?.[1];
+    expect(JSON.parse(expectDefined(stateJson, "visible state changes"))).toEqual({
+      stateVersion: 12,
+      stateChanges: expectedStateChanges,
+    });
+    for (const omittedField of [
+      '"sessionKey"',
+      '"sessionId"',
+      '"agentId"',
+      '"catalogId"',
+      '"nested"',
+      "internal-catalog",
+    ]) {
+      expect(text).not.toContain(omittedField);
+    }
+  });
+
+  it("reads current background work locally without describing the session", async () => {
+    resetSessionStore({ [mainKey]: fixtureSession("s1") });
+    const command = createProcessSessionFixture({ id: "status-command", backgrounded: true });
+    command.scopeKey = mainKey;
+    addSession(command);
+    const tool = getSessionStatusTool(mainKey, { callGateway: agentToolGatewayCallMock });
+    try {
+      await markProcessAwaitedByYield(command);
+      const busy = await tool.execute("busy", {});
+      expect(busy.details).toMatchObject({
+        backgroundProcessCount: 1,
+        waitingForBackgroundProcess: true,
+        yieldWaitReasons: ["background-command"],
+        statusText: expect.stringContaining("Waiting for a command to finish."),
+      });
+      expect((busy.content[0] as { text: string }).text).toContain("Background commands: 1");
+      expect(Value.Check(tool.outputSchema!, busy.details)).toBe(true);
+    } finally {
+      markExited(command, 0, null, "completed");
+      deleteSession(command.id);
+    }
+    const idle = await tool.execute("idle", {});
+    expect(idle.details).not.toHaveProperty("backgroundProcessCount");
+    expect(idle.details).not.toHaveProperty("waitingForBackgroundProcess");
+    expect(idle.details).not.toHaveProperty("yieldWaitReasons");
+    expect(agentToolGatewayCallMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ method: "sessions.describe" }),
+    );
+  });
+
+  it.each([
+    new GatewayProtocolRequestTimeoutError({
+      method: "sessions.describe",
+      timeoutMs: 1000,
+      requestSent: true,
+    }),
+    new Error("gateway timeout after 1000ms"),
+  ])("keeps status only when the timed-out activity read is optional (%s)", async (timeout) => {
+    installSameAgentVisibility("agent");
+    const read = () =>
+      status({ sessionKey: childKey }, mainKey, { callGateway: agentToolGatewayCallMock });
+    agentToolGatewayCallMock
+      .mockResolvedValueOnce({ session: { sessionId: "s-child" } })
+      .mockRejectedValue(timeout);
+    const operatorAuthority = createTestOperatorAuthority({
+      profileId: "viewer",
+      scopes: ["operator.read"],
+    });
+    await expect(
+      withGatewayToolCallerIdentity(
+        { agentId: "main", sessionKey: mainKey, operatorAuthority },
+        read,
+      ),
+    ).rejects.toBe(timeout);
+    const result = read();
+    await expect(result).resolves.toMatchObject({
+      details: { ok: true, sessionKey: childKey, statusText: expect.stringContaining("Model:") },
+    });
+    expect((await result).details).not.toHaveProperty("backgroundProcessCount");
+  });
+
+  it("rejects activity for a replacement session returned by a successful describe", async () => {
+    installSameAgentVisibility("agent");
+    const session = {
+      key: childKey,
+      sessionId: "s-child",
+      backgroundProcessCount: 1,
+      yieldWaitReasons: ["children", "background-command"],
+    };
+    agentToolGatewayCallMock.mockImplementation((opts: { method?: string }) =>
+      opts.method === "sessions.describe" ? Promise.resolve({ session }) : callGatewayMock(opts),
+    );
+    const tool = getSessionStatusTool(mainKey, { callGateway: agentToolGatewayCallMock });
+    const child = await tool.execute("child", { sessionKey: childKey });
+    expect(child.details).toMatchObject({
+      backgroundProcessCount: 1,
+      statusText: expect.stringContaining("Waiting for child results, a command to finish."),
+    });
+    session.sessionId = "replacement";
+    await expect(tool.execute("replaced", { sessionKey: childKey })).rejects.toThrow(
+      "Session not visible",
+    );
+  });
+
+  it("reports session capabilities from the Gateway tool inventory on request", async () => {
+    resetSessionStore({ main: fixtureSession("s1") });
+    agentToolGatewayCallMock.mockImplementation((opts: { method?: string }) =>
+      opts.method === "tools.effective"
+        ? Promise.resolve({
+            agentId: "main",
+            profile: "coding",
+            groups: [
+              {
+                id: "core",
+                label: "Built-in tools",
+                source: "core",
+                tools: [
+                  {
+                    id: "exec",
+                    label: "Exec",
+                    description: "",
+                    rawDescription: "",
+                    source: "core",
+                  },
+                ],
+              },
+            ],
+            toolAccess: {
+              checked: "live-session",
+              profiles: [],
+              tools: [{ id: "exec", status: "available", reasons: [] }],
+            },
+          })
+        : callGatewayMock(opts),
+    );
 
     const tool = getSessionStatusTool();
+    const plain = await tool.execute("call-plain", {});
+    expect((plain.details as Record<string, unknown>).capabilities).toBeUndefined();
+    expect(agentToolGatewayCallMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ method: "tools.effective" }),
+    );
 
-    const result = await tool.execute("call-current", { sessionKey: "current" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("main");
-  });
-
-  it("resolves sessionKey=current to the requester agent session", async () => {
-    installScopedSessionStores();
-
-    const tool = getSessionStatusTool("agent:support:main");
-
-    // "current" resolves to the support agent's own session via the "main" alias.
-    const result = await tool.execute("call-current-child", { sessionKey: "current" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("main");
-  });
-
-  it("resolves webchat sessionKey=current to the full requester main key (#89773)", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "s-fallback-main",
-        updatedAt: 5,
-        thinkingLevel: "high",
-      },
-      "agent:admin:main": {
-        sessionId: "s-admin-main",
-        updatedAt: 10,
-        thinkingLevel: "low",
+    const result = await tool.execute("call-capabilities", { capabilities: true });
+    const text = (result.content?.[0] as { text?: string } | undefined)?.text ?? "";
+    expect(agentToolGatewayCallMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "tools.effective",
+        params: { agentId: "main", sessionKey: "main" },
+      }),
+    );
+    expect(result.details).toMatchObject({
+      capabilities: {
+        checked: "live-session",
+        available: ["exec"],
+        unavailable: [],
       },
     });
+    expect(Value.Check(tool.outputSchema!, result.details)).toBe(true);
+    expect(text).toContain("Capabilities (this session only");
+  });
 
-    const tool = createSessionStatusTool({
-      agentSessionKey: "agent:admin:main",
+  it("keeps status usable when the capability inventory cannot be read", async () => {
+    resetSessionStore({ main: fixtureSession("s1") });
+    agentToolGatewayCallMock.mockImplementation((opts: { method?: string }) =>
+      opts.method === "tools.effective"
+        ? Promise.reject(new Error("missing scope: operator.read"))
+        : callGatewayMock(opts),
+    );
+
+    const tool = getSessionStatusTool();
+    const result = await tool.execute("call-capabilities-error", { capabilities: true });
+    const text = (result.content?.[0] as { text?: string } | undefined)?.text ?? "";
+    expect(result.details).toMatchObject({
+      ok: true,
+      capabilities: { checked: "unavailable", error: "missing scope: operator.read" },
+    });
+    expect(Value.Check(tool.outputSchema!, result.details)).toBe(true);
+    expect(text).toContain("not evidence that OpenClaw lacks a capability");
+  });
+
+  it("resolves whitespace-decorated current to the webchat requester (#89773, #89800)", async () => {
+    resetSessionStore({
+      main: fixtureSession("s-fallback-main", { updatedAt: 5, thinkingLevel: "high" }),
+      "agent:admin:main": fixtureSession("s-admin-main", { thinkingLevel: "low" }),
+    });
+
+    const result = await status({ sessionKey: " current " }, "agent:admin:main", {
       activeDeliveryContext: {
         channel: "webchat",
         to: "control-ui-conversation",
       },
-      config: mockConfig as never,
     });
 
-    const result = await tool.execute("call-current-webchat-main", { sessionKey: "current" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:admin:main");
+    expect(result.details).toMatchObject({ ok: true, sessionKey: "agent:admin:main" });
 
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    expectRecordFields(statusArg.sessionEntry, {
-      sessionId: "s-admin-main",
-      thinkingLevel: "low",
+    expect(buildStatusMessageMock.mock.calls[0]?.[0]).toMatchObject({
+      sessionEntry: { sessionId: "s-admin-main", thinkingLevel: "low" },
     });
   });
 
-  it("resolves whitespace-decorated webchat sessionKey=current to the full requester main key (#89800)", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "s-fallback-main",
-        updatedAt: 5,
-        thinkingLevel: "high",
-      },
-      "agent:admin:main": {
-        sessionId: "s-admin-main",
-        updatedAt: 10,
-        thinkingLevel: "low",
-      },
+  it.each([
+    { name: "implicit thinking (#82669)", persisted: true, thinking: true, tree: false },
+    {
+      name: "explicit current under tree visibility (#76708)",
+      persisted: true,
+      thinking: false,
+      tree: true,
+    },
+    { name: "unpersisted semantic current", persisted: false, thinking: false, tree: false },
+  ])("resolves the live run for $name", async ({ persisted, thinking, tree }) => {
+    const result = await runSessionTool(persisted, thinking, tree).execute(
+      "current",
+      thinking ? {} : { sessionKey: "current" },
+    );
+    expect(result.details).toMatchObject({
+      ok: true,
+      sessionKey: mainKey,
+      ...(!persisted ? { statusText: expect.stringContaining("OpenClaw") } : {}),
     });
-
-    const tool = createSessionStatusTool({
-      agentSessionKey: "agent:admin:main",
-      activeDeliveryContext: {
-        channel: "webchat",
-        to: "control-ui-conversation",
-      },
-      config: mockConfig as never,
-    });
-
-    const result = await tool.execute("call-current-webchat-main-spaced", {
-      sessionKey: " current ",
-    });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:admin:main");
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    expectRecordFields(statusArg.sessionEntry, {
-      sessionId: "s-admin-main",
-      thinkingLevel: "low",
-    });
-  });
-
-  it("synthesizes webchat sessionKey=current from the full requester main key (#89773)", async () => {
-    resetSessionStore({});
-
-    const tool = createSessionStatusTool({
-      agentSessionKey: "agent:admin:main",
-      activeDeliveryContext: {
-        channel: "webchat",
-        to: "control-ui-conversation",
-      },
-      config: mockConfig as never,
-    });
-
-    const result = await tool.execute("call-current-webchat-main-unpersisted", {
-      sessionKey: "current",
-    });
-    const details = result.details as { ok?: boolean; sessionKey?: string; statusText?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:admin:main");
-    expect(details.statusText).toContain("OpenClaw");
-  });
-
-  it("uses runSessionKey thinking level for implicit no-arg status lookups (#82669)", async () => {
-    resetSessionStore({
-      "agent:main:telegram:default:direct:1234": {
-        sessionId: "s-tg-direct",
-        updatedAt: 5,
-        status: "done",
-        thinkingLevel: "off",
-      },
-      "agent:main:main": {
-        sessionId: "s-main",
-        updatedAt: 10,
-        status: "running",
-        thinkingLevel: "high",
-      },
-    });
-
-    const tool = createSessionStatusTool({
-      agentSessionKey: "agent:main:telegram:default:direct:1234",
-      runSessionKey: "agent:main:main",
-      config: mockConfig as never,
-    });
-
-    const result = await tool.execute("call-implicit-run-session-thinking", {});
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:main");
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    const sessionEntry = statusArg.sessionEntry as SessionEntry;
-    expect(sessionEntry.thinkingLevel).toBe("high");
-  });
-
-  it("resolves sessionKey=current to runSessionKey under default tree visibility (#76708)", async () => {
-    resetSessionStore({
-      "agent:main:telegram:default:direct:1234": {
-        sessionId: "s-tg-direct",
-        updatedAt: 5,
-        status: "done",
-      },
-      "agent:main:main": {
-        sessionId: "s-main",
-        updatedAt: 10,
-        status: "running",
-      },
-    });
-
-    // Default visibility is "tree". The tool is constructed with the Telegram
-    // sandbox key as agentSessionKey but the live run session key as runSessionKey.
-    // semantic-current must be treated as self for visibility purposes.
-    const tool = createSessionStatusTool({
-      agentSessionKey: "agent:main:telegram:default:direct:1234",
-      runSessionKey: "agent:main:main",
-      config: mockConfig as never,
-    });
-
-    const result = await tool.execute("call-current-run-session", { sessionKey: "current" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:main");
-  });
-
-  it("synthesizes semantic current from runSessionKey when the live run is not persisted yet", async () => {
-    resetSessionStore({
-      "agent:main:telegram:default:direct:1234": {
-        sessionId: "s-tg-direct",
-        updatedAt: 5,
-        status: "done",
-      },
-    });
-
-    const tool = createSessionStatusTool({
-      agentSessionKey: "agent:main:telegram:default:direct:1234",
-      runSessionKey: "agent:main:main",
-      config: mockConfig as never,
-    });
-
-    const result = await tool.execute("call-current-unpersisted-run", { sessionKey: "current" });
-    const details = result.details as { ok?: boolean; sessionKey?: string; statusText?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:main");
-    expect(details.statusText).toContain("OpenClaw");
+    if (thinking) {
+      expect(buildStatusMessageMock.mock.calls[0]?.[0]).toMatchObject({
+        sessionEntry: { thinkingLevel: "high" },
+      });
+    }
   });
 
   it("reports origin, active, and persisted delivery route metadata for semantic current", async () => {
     const sessionKey = "agent:main:discord:channel:1489550370136129537";
-    resetSessionStore({
-      [sessionKey]: {
-        sessionId: "s-discord-origin-webchat-active",
-        updatedAt: 10,
-        origin: { provider: "discord", accountId: "bot-primary" },
-        deliveryContext: {
-          channel: "discord",
-          to: "channel:1489550370136129537",
-          accountId: "bot-primary",
-          threadId: "thread-origin",
-        },
-      },
-    });
-
-    const tool = createSessionStatusTool({
-      agentSessionKey: sessionKey,
-      runSessionKey: sessionKey,
-      activeDeliveryContext: {
-        channel: "webchat",
-        to: "control-ui-conversation",
-        accountId: "browser",
-        threadId: "webchat-thread",
-      },
-      config: mockConfig as never,
-    });
-
-    const result = await tool.execute("call-current-route-context", { sessionKey: "current" });
-    const details = result.details as {
-      ok?: boolean;
-      sessionKey?: string;
-      statusText?: string;
-      origin?: { provider?: string; accountId?: string };
-      active?: { channel?: string; to?: string; accountId?: string; threadId?: string };
-      deliveryContext?: {
-        channel?: string;
-        to?: string;
-        accountId?: string;
-        threadId?: string;
-      };
-    };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe(sessionKey);
-    expect(details.origin).toEqual({ provider: "discord", accountId: "bot-primary" });
-    expect(details.active).toEqual({
-      channel: "webchat",
-      to: "control-ui-conversation",
-      accountId: "browser",
-      threadId: "webchat-thread",
-    });
-    expect(details.deliveryContext).toEqual({
+    const origin = { provider: "discord", accountId: "bot-primary" };
+    const delivery = {
       channel: "discord",
       to: "channel:1489550370136129537",
       accountId: "bot-primary",
       threadId: "thread-origin",
+    };
+    const active = {
+      channel: "webchat",
+      to: "control-ui-conversation",
+      accountId: "browser",
+      threadId: "webchat-thread",
+    };
+    resetSessionStore({
+      [sessionKey]: fixtureSession("s-discord-origin-webchat-active", {
+        delivery: normalizeSessionDeliveryState({ origin, context: delivery }),
+      }),
     });
+    const result = await status({ sessionKey: "current" }, sessionKey, {
+      runSessionKey: sessionKey,
+      activeDeliveryContext: active,
+    });
+    expect(result.details).toEqual(
+      expect.objectContaining({
+        ok: true,
+        sessionKey,
+        origin: { ...origin, threadId: "thread-origin" },
+        active,
+        deliveryContext: delivery,
+        statusText: expect.stringContaining('"active"'),
+      }),
+    );
     const text =
       result.content.find((item): item is { type: "text"; text: string } => item.type === "text")
         ?.text ?? "";
-    expect(text).toContain("Route context:");
-    expect(text).toContain('"origin"');
-    expect(text).toContain('"active"');
-    expect(text).toContain('"deliveryContext"');
-    expect(details.statusText).toContain('"active"');
-  });
-
-  it("does not report an active route for explicit non-live session lookups", async () => {
-    const currentKey = "agent:main:main";
-    const targetKey = "agent:main:discord:channel:1489550370136129537";
-    resetSessionStore({
-      [currentKey]: {
-        sessionId: "s-main",
-        updatedAt: 5,
-      },
-      [targetKey]: {
-        sessionId: "s-target",
-        updatedAt: 10,
-        deliveryContext: {
-          channel: "discord",
-          to: "channel:1489550370136129537",
-        },
-      },
-    });
-    mockConfig = {
-      ...mockConfig,
-      tools: { sessions: { visibility: "all" }, agentToAgent: { enabled: true, allow: ["*"] } },
-    };
-
-    const tool = createSessionStatusTool({
-      agentSessionKey: currentKey,
-      runSessionKey: currentKey,
-      activeDeliveryContext: {
-        channel: "webchat",
-        to: "control-ui-conversation",
-      },
-      config: mockConfig as never,
-    });
-
-    const result = await tool.execute("call-explicit-non-live-route-context", {
-      sessionKey: targetKey,
-    });
-    const details = result.details as {
-      origin?: { provider?: string };
-      active?: { channel?: string };
-      deliveryContext?: { channel?: string; to?: string };
-    };
-    expect(details.origin).toEqual({ provider: "discord" });
-    expect(details.active).toBeUndefined();
-    expect(details.deliveryContext).toEqual({
-      channel: "discord",
-      to: "channel:1489550370136129537",
-    });
+    for (const marker of ["Route context:", '"origin"', '"active"', '"deliveryContext"']) {
+      expect(text).toContain(marker);
+    }
   });
 
   it("does not report an active route for an explicit stale policy-key lookup", async () => {
-    const policyKey = "agent:main:telegram:default:direct:1234";
-    const runKey = "agent:main:main";
     resetSessionStore({
-      [policyKey]: {
-        sessionId: "s-policy",
+      [liveKey]: fixtureSession("s-policy", {
         updatedAt: 5,
-        deliveryContext: {
-          channel: "telegram",
-          to: "telegram:direct:1234",
-        },
-      },
-      [runKey]: {
-        sessionId: "s-run",
-        updatedAt: 10,
-      },
+        delivery: normalizeSessionDeliveryState({
+          context: { channel: "telegram", to: "telegram:direct:1234" },
+        }),
+      }),
+      [mainKey]: fixtureSession("s-run"),
     });
 
-    const tool = createSessionStatusTool({
-      agentSessionKey: policyKey,
-      runSessionKey: runKey,
+    const result = await status({ sessionKey: liveKey }, liveKey, {
+      runSessionKey: mainKey,
       activeDeliveryContext: {
         channel: "webchat",
         to: "control-ui-conversation",
       },
-      config: mockConfig as never,
     });
 
-    const result = await tool.execute("call-explicit-stale-policy-key-route-context", {
-      sessionKey: policyKey,
-    });
-    const details = result.details as {
-      sessionKey?: string;
-      active?: { channel?: string };
-      deliveryContext?: { channel?: string; to?: string };
-    };
-    expect(details.sessionKey).toBe(policyKey);
-    expect(details.active).toBeUndefined();
-    expect(details.deliveryContext).toEqual({
-      channel: "telegram",
-      to: "telegram:direct:1234",
-    });
+    expect(result.details).toEqual(
+      expect.objectContaining({
+        sessionKey: liveKey,
+        deliveryContext: { channel: "telegram", to: "telegram:direct:1234" },
+      }),
+    );
+    expect(result.details).not.toHaveProperty("active");
   });
 
   it("rejects explicit cross-session key under tree visibility even when it equals runSessionKey (#76708)", async () => {
-    resetSessionStore({
-      "agent:main:telegram:default:direct:1234": {
-        sessionId: "s-tg-direct",
-        updatedAt: 5,
-        status: "done",
-      },
-      "agent:main:main": {
-        sessionId: "s-main",
-        updatedAt: 10,
-        status: "running",
-      },
-    });
+    const tool = runSessionTool(true, false, true);
+    mockSessionResolution({ key: mainKey }, { key: mainKey });
 
-    // Same setup but with an explicit key — should NOT bypass visibility.
-    const tool = createSessionStatusTool({
-      agentSessionKey: "agent:main:telegram:default:direct:1234",
-      runSessionKey: "agent:main:main",
-      config: mockConfig as never,
-    });
-
-    await expect(
-      tool.execute("call-explicit-key", { sessionKey: "agent:main:main" }),
-    ).rejects.toThrow(/visibility is restricted/);
-  });
-
-  it("treats the TUI client label as the current requester session", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-main",
-        updatedAt: 10,
-      },
-    });
-
-    const tool = getSessionStatusTool("agent:main:main");
-
-    const result = await tool.execute("call-tui-label", { sessionKey: "openclaw-tui" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:main");
+    await expect(tool.execute("call-explicit-key", { sessionKey: mainKey })).rejects.toThrow(
+      /visibility is restricted/,
+    );
   });
 
   it("falls back from implicit default-account direct policy keys to persisted direct sessions", async () => {
     resetSessionStore({
-      "agent:main:telegram:direct:1053274893": {
-        sessionId: "s-direct",
-        updatedAt: 10,
-      },
+      "agent:main:telegram:direct:1053274893": fixtureSession("s-direct"),
     });
 
-    const tool = getSessionStatusTool("agent:main:telegram:default:direct:1053274893");
-
-    const result = await tool.execute("call-default-direct", {});
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:telegram:direct:1053274893");
-  });
-
-  it("falls back from implicit default-account direct policy keys to main sessions", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-main",
-        updatedAt: 10,
-      },
+    const result = await status({}, "agent:main:telegram:default:direct:1053274893");
+    expect(result.details).toMatchObject({
+      ok: true,
+      sessionKey: "agent:main:telegram:direct:1053274893",
     });
-
-    const tool = getSessionStatusTool("agent:main:telegram:default:direct:1053274893");
-
-    const result = await tool.execute("call-default-direct-main", {});
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:main");
   });
 
   it("keeps explicit default-account direct session lookups strict", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-main",
-        updatedAt: 10,
-      },
-    });
+    resetSessionStore({ [mainKey]: fixtureSession("s-main") });
 
-    const tool = getSessionStatusTool("agent:main:telegram:default:direct:1053274893");
-
-    await expect(
-      tool.execute("call-default-direct-explicit", {
-        sessionKey: "agent:main:telegram:default:direct:1053274893",
-      }),
-    ).rejects.toThrow("Unknown sessionKey: agent:main:telegram:default:direct:1053274893");
+    const key = "agent:main:telegram:default:direct:1053274893";
+    await expect(status({ sessionKey: key }, key)).rejects.toThrow(
+      "Unknown sessionKey: agent:main:telegram:default:direct:1053274893",
+    );
   });
 
-  it("prefers a literal current session key in session_status", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "s-main",
-        updatedAt: 10,
-      },
-      "agent:main:current": {
-        sessionId: "s-current",
-        updatedAt: 20,
-      },
-    });
-
-    const tool = getSessionStatusTool();
-
-    const result = await tool.execute("call-current-literal-key", { sessionKey: "current" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:current");
-  });
-
-  it("does not apply the active run model to a literal current session key", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "s-main",
-        updatedAt: 10,
-      },
-      "agent:main:current": {
-        sessionId: "s-current",
-        updatedAt: 20,
-        providerOverride: "anthropic",
-        modelOverride: "claude-sonnet-4-6",
-      },
-    });
-
-    const tool = getSessionStatusTool("main", {
-      activeModelProvider: "openai",
-      activeModelId: "gpt-5.2",
-    });
-
-    const result = await tool.execute("call-current-literal-key-active-model", {
-      sessionKey: "current",
-    });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:current");
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    expectRecordFields(statusArg.sessionEntry, {
-      providerOverride: "anthropic",
-      modelOverride: "claude-sonnet-4-6",
-    });
-    const agent = statusArg.agent as Record<string, unknown>;
-    const model = agent.model as Record<string, unknown>;
-    expect(model.primary).not.toBe("openai/gpt-5.2");
-  });
-
-  it("resolves sessionKey=current for a channel-plugin requester via implicit fallback", async () => {
-    resetSessionStore({});
-
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy");
-
-    const result = await tool.execute("call-current-channel-plugin", { sessionKey: "current" });
-    const details = result.details as { ok?: boolean; sessionKey?: string; statusText?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:scope:scopy:direct:scopy");
-    expect(details.statusText).toContain("OpenClaw");
-    expect(details.statusText).toContain("🧠 Model:");
-  });
+  it.each([false, true])(
+    "applies the active run model only to semantic current (literal=%s)",
+    async (literal) => {
+      const key = literal ? "agent:main:current" : channelKey;
+      const overrides = { providerOverride: "anthropic", modelOverride: "claude-sonnet-4-6" };
+      resetSessionStore({
+        ...(literal ? { main: fixtureSession("s-main") } : {}),
+        [key]: fixtureSession("s-current", { ...overrides, updatedAt: literal ? 20 : 10 }),
+      });
+      const result = await getSessionStatusTool(literal ? "main" : key, {
+        activeModelProvider: "openai",
+        activeModelId: "gpt-5.2",
+      }).execute("current-model", { sessionKey: "current" });
+      const statusArg = buildStatusMessageMock.mock.calls[0]?.[0] as {
+        sessionEntry: SessionEntry;
+        primaryModelLabelOverride: string;
+      };
+      if (literal) {
+        expect(result.details).toMatchObject({ ok: true, sessionKey: key });
+        expect(statusArg).toMatchObject({ sessionEntry: overrides });
+        expect(statusArg.primaryModelLabelOverride).not.toBe("openai/gpt-5.2");
+      } else {
+        expect(statusArg.sessionEntry.providerOverride).toBeUndefined();
+        expect(statusArg.sessionEntry.modelOverride).toBeUndefined();
+        expect(statusArg.primaryModelLabelOverride).toBe("openai/gpt-5.2");
+      }
+    },
+  );
 
   it("resolves sandboxed sessionKey=current to the requester when no run session override exists", async () => {
     resetSessionStore({});
 
-    const tool = getSessionStatusTool("agent:main:telegram:group:-5096326138", {
-      sandboxed: true,
+    const result = await status(
+      { sessionKey: "current" },
+      "agent:main:telegram:group:-5096326138",
+      { sandboxed: true },
+    );
+    expect(result.details).toMatchObject({
+      ok: true,
+      sessionKey: "agent:main:telegram:group:-5096326138",
+      statusText: expect.stringContaining("OpenClaw"),
     });
-
-    const result = await tool.execute("call-current-sandboxed-channel", {
-      sessionKey: "current",
-    });
-    const details = result.details as { ok?: boolean; sessionKey?: string; statusText?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:telegram:group:-5096326138");
-    expect(details.statusText).toContain("OpenClaw");
-    expect(details.statusText).toContain("🧠 Model:");
-    expect(
-      callGatewayMock.mock.calls.some(([arg]) => {
-        const request = arg as { method?: string; params?: { key?: string } };
-        return request.method === "sessions.resolve" && request.params?.key === "current";
+    expect(result.details).toMatchObject({ statusText: expect.stringContaining("🧠 Model:") });
+    expect(callGatewayMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "sessions.resolve",
+        params: expect.objectContaining({ key: "current" }),
       }),
-    ).toBe(false);
-  });
-
-  it("resolves the default session_status lookup for a channel-plugin requester via implicit fallback", async () => {
-    resetSessionStore({});
-
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy");
-
-    const result = await tool.execute("call-current-channel-plugin-default", {});
-    const details = result.details as { ok?: boolean; sessionKey?: string; statusText?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:scope:scopy:direct:scopy");
-    expect(details.statusText).toContain("OpenClaw");
-    expect(details.statusText).toContain("🧠 Model:");
-  });
-
-  it("renders the active run model for semantic current lookups", async () => {
-    resetSessionStore({
-      "agent:main:scope:scopy:direct:scopy": {
-        sessionId: "current-active-model",
-        updatedAt: 10,
-      },
-    });
-
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy", {
-      activeModelProvider: "openai",
-      activeModelId: "gpt-5.2",
-    });
-
-    await tool.execute("call-current-active-model", { sessionKey: "current" });
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    const agent = statusArg.agent as Record<string, unknown>;
-    expectRecordFields(agent.model, { primary: "openai/gpt-5.2" });
-  });
-
-  it("renders the active run model for omitted sessionKey lookups", async () => {
-    resetSessionStore({
-      "agent:main:scope:scopy:direct:scopy": {
-        sessionId: "implicit-current-active-model",
-        updatedAt: 10,
-      },
-    });
-
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy", {
-      activeModelProvider: "openai",
-      activeModelId: "gpt-5.2",
-    });
-
-    await tool.execute("call-implicit-current-active-model", {});
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    const agent = statusArg.agent as Record<string, unknown>;
-    expectRecordFields(agent.model, { primary: "openai/gpt-5.2" });
-  });
-
-  it("renders the active run model for current lookups with persisted overrides", async () => {
-    resetSessionStore({
-      "agent:main:scope:scopy:direct:scopy": {
-        sessionId: "current-active-model-with-override",
-        updatedAt: 10,
-        providerOverride: "anthropic",
-        modelOverride: "claude-sonnet-4-6",
-      },
-    });
-
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy", {
-      activeModelProvider: "openai",
-      activeModelId: "gpt-5.2",
-    });
-
-    await tool.execute("call-current-active-model-with-override", { sessionKey: "current" });
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    const sessionEntry = statusArg.sessionEntry as Record<string, unknown>;
-    expect(sessionEntry.providerOverride).toBeUndefined();
-    expect(sessionEntry.modelOverride).toBeUndefined();
-    const agent = statusArg.agent as Record<string, unknown>;
-    expectRecordFields(agent.model, { primary: "openai/gpt-5.2" });
-  });
-
-  it("does not reuse the active run model after a semantic current reset", async () => {
-    resetSessionStore({
-      "agent:main:scope:scopy:direct:scopy": {
-        sessionId: "current-reset-model",
-        updatedAt: 10,
-        providerOverride: "openai",
-        modelOverride: "gpt-5.2",
-      },
-    });
-
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy", {
-      activeModelProvider: "openai",
-      activeModelId: "gpt-5.2",
-    });
-
-    await tool.execute("call-current-reset-model", {
-      sessionKey: "current",
-      model: "default",
-    });
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    const agent = statusArg.agent as Record<string, unknown>;
-    expectRecordFields(agent.model, { primary: "openai/gpt-5.4" });
+    );
   });
 
   it("materializes a valid persisted session entry when implicit current fallback mutates model state", async () => {
     resetSessionStore({});
 
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy");
-
-    const result = await tool.execute("call-current-channel-plugin-model", {
-      sessionKey: "current",
-      model: "anthropic/claude-sonnet-4-6",
+    const result = await status(
+      { sessionKey: "current", model: "anthropic/claude-sonnet-4-6" },
+      channelKey,
+    );
+    expect(result.details).toMatchObject({
+      ok: true,
+      sessionKey: channelKey,
+      model: "claude-sonnet-4-6",
+      modelProvider: "anthropic",
+      modelOverride: "anthropic/claude-sonnet-4-6",
     });
-    const details = result.details as {
-      ok?: boolean;
-      sessionKey?: string;
-      model?: string;
-      modelProvider?: string;
-      modelOverride?: string | null;
-    };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:scope:scopy:direct:scopy");
-    expect(details.model).toBe("claude-sonnet-4-6");
-    expect(details.modelProvider).toBe("anthropic");
-    expect(details.modelOverride).toBe("anthropic/claude-sonnet-4-6");
     expect(updateSessionStoreMock).toHaveBeenCalledTimes(1);
-    const savedStore = latestMockCallArg(updateSessionStoreMock, 1) as Record<string, SessionEntry>;
-    const saved = savedStore["agent:main:scope:scopy:direct:scopy"];
-    expectRecordFields(saved, {
+    const saved = savedSession(channelKey);
+    expect(saved).toMatchObject({
       providerOverride: "anthropic",
       modelOverride: "claude-sonnet-4-6",
       liveModelSwitchPending: true,
@@ -1268,1163 +882,178 @@ describe("session_status tool", () => {
     expect(saved.sessionId).toMatch(UUID_RE);
   });
 
-  it("preserves an existing legacy main row when implicit fallback mutates model state", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "legacy-main-session",
-        updatedAt: 10,
-        label: "Legacy Main",
-        lastChannel: "telegram",
-      },
-    });
-
-    const tool = getSessionStatusTool("agent:main:main");
-
-    const result = await tool.execute("call-legacy-main-fallback-model", {
-      model: "anthropic/claude-sonnet-4-6",
-    });
-    const details = result.details as {
-      ok?: boolean;
-      sessionKey?: string;
-      modelOverride?: string | null;
-    };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("main");
-    expect(details.modelOverride).toBe("anthropic/claude-sonnet-4-6");
-    expect(updateSessionStoreMock).toHaveBeenCalledTimes(1);
-    const savedStore = latestMockCallArg(updateSessionStoreMock, 1) as Record<string, SessionEntry>;
-    expect(savedStore.main).toMatchObject({
-      sessionId: "legacy-main-session",
-      label: "Legacy Main",
-      lastChannel: "telegram",
-      providerOverride: "anthropic",
-      modelOverride: "claude-sonnet-4-6",
-      liveModelSwitchPending: true,
-    });
-  });
-
-  it("fires session:patch when session_status changes the persisted session model", async () => {
-    const events: InternalHookEvent[] = [];
-    registerInternalHook("session:patch", async (event) => {
-      events.push(event);
-    });
-    resetSessionStore({
-      main: {
-        sessionId: "s1",
-        updatedAt: 10,
-      },
-    });
-
-    const tool = getSessionStatusTool();
-
-    await tool.execute("call-session-status-model-hook", {
-      model: "anthropic/claude-sonnet-4-6",
-    });
-
-    await vi.waitFor(() => expect(events).toHaveLength(1));
-    const event = events[0];
-    expect(event.type).toBe("session");
-    expect(event.action).toBe("patch");
-    expect(event.sessionKey).toBe("main");
-    const context = event.context;
-    expect(context.patch).toMatchObject({
-      key: "main",
-      model: "anthropic/claude-sonnet-4-6",
-    });
-    expect(context.sessionEntry).toMatchObject({
-      providerOverride: "anthropic",
-      modelOverride: "claude-sonnet-4-6",
-      liveModelSwitchPending: true,
-    });
-  });
-
-  it("materializes a valid persisted session entry when the default implicit current fallback mutates model state", async () => {
-    resetSessionStore({});
-
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy");
-
-    const result = await tool.execute("call-current-channel-plugin-default-model", {
-      model: "anthropic/claude-sonnet-4-6",
-    });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:scope:scopy:direct:scopy");
-    expect(updateSessionStoreMock).toHaveBeenCalledTimes(1);
-    const savedStore = latestMockCallArg(updateSessionStoreMock, 1) as Record<string, SessionEntry>;
-    const saved = savedStore["agent:main:scope:scopy:direct:scopy"];
-    expectRecordFields(saved, {
-      providerOverride: "anthropic",
-      modelOverride: "claude-sonnet-4-6",
-      liveModelSwitchPending: true,
-    });
-    expect(saved.sessionId).toMatch(UUID_RE);
-  });
-
-  it("does not synthesize a current fallback for unknown non-literal session keys", async () => {
-    resetSessionStore({});
-
-    const tool = getSessionStatusTool("agent:main:scope:scopy:direct:scopy");
-
-    await expect(
-      tool.execute("call-current-non-literal", { sessionKey: "definitely-not-current" }),
-    ).rejects.toThrow("Unknown sessionId: definitely-not-current");
-  });
-
-  it("includes background task context in session_status output", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "sess-main",
-        updatedAt: Date.now(),
-      },
-    });
-    listTasksForRelatedSessionKeyForOwnerMock.mockReturnValue([
-      {
-        taskId: "task-1",
-        runtime: "acp",
-        requesterSessionKey: "agent:main:main",
-        task: "Summarize inbox backlog",
-        status: "running",
-        deliveryStatus: "pending",
-        notifyPolicy: "done_only",
-        createdAt: Date.now() - 5_000,
-        progressSummary: "Indexing the latest threads",
-      },
-    ]);
-
-    const tool = createSessionStatusTool({ agentSessionKey: "agent:main:main" });
-    const result = await tool.execute("tc-1", { sessionKey: "agent:main:main" });
-    const firstContent = result.content?.[0];
-    const text = (firstContent as { text: string } | undefined)?.text ?? "";
-
-    expect(text).toContain("📌 Tasks: 1 active");
-    expect(text).toContain("acp");
-    expect(text).toContain("Summarize inbox backlog");
-    expect(text).toContain("Indexing the latest threads");
-  });
-
-  it("hides stale completed task rows from session_status output", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "sess-main",
-        updatedAt: Date.now(),
-      },
-    });
-    listTasksForRelatedSessionKeyForOwnerMock.mockReturnValue([
-      {
-        taskId: "task-stale",
-        runtime: "cron",
-        requesterSessionKey: "agent:main:main",
-        task: "stale completed task",
-        status: "succeeded",
-        deliveryStatus: "delivered",
-        notifyPolicy: "done_only",
-        createdAt: Date.now() - 15 * 60_000,
-        terminalSummary: "finished long ago",
-      },
-      {
-        taskId: "task-live",
-        runtime: "subagent",
-        requesterSessionKey: "agent:main:main",
-        task: "live task",
-        status: "running",
-        deliveryStatus: "pending",
-        notifyPolicy: "done_only",
-        createdAt: Date.now() - 5_000,
-        progressSummary: "still working",
-      },
-    ]);
-
-    const tool = createSessionStatusTool({ agentSessionKey: "agent:main:main" });
-    const result = await tool.execute("tc-stale", { sessionKey: "agent:main:main" });
-    const firstContent = result.content?.[0];
-    const text = (firstContent as { text: string } | undefined)?.text ?? "";
-
-    expect(text).toContain("📌 Tasks: 1 active");
-    expect(text).toContain("live task");
-    expect(text).not.toContain("stale completed task");
-    expect(text).not.toContain("finished long ago");
-  });
-
-  it("shows recent failure context in session_status output when no task is active", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "sess-main",
-        updatedAt: Date.now(),
-      },
-    });
-    listTasksForRelatedSessionKeyForOwnerMock.mockReturnValue([
-      {
-        taskId: "task-failed",
-        runtime: "cron",
-        requesterSessionKey: "agent:main:main",
-        task: "failing task",
-        status: "failed",
-        deliveryStatus: "pending",
-        notifyPolicy: "done_only",
-        createdAt: Date.now() - 5_000,
-        error: "permission denied",
-      },
-    ]);
-
-    const tool = createSessionStatusTool({ agentSessionKey: "agent:main:main" });
-    const result = await tool.execute("tc-failed", { sessionKey: "agent:main:main" });
-    const firstContent = result.content?.[0];
-    const text = (firstContent as { text: string } | undefined)?.text ?? "";
-
-    expect(text).toContain("📌 Tasks: 1 recent failure");
-    expect(text).toContain("failing task");
-    expect(text).toContain("permission denied");
-  });
-
-  it("truncates long task titles and details in session_status output", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "sess-main",
-        updatedAt: Date.now(),
-      },
-    });
-    listTasksForRelatedSessionKeyForOwnerMock.mockReturnValue([
-      {
-        taskId: "task-long",
-        runtime: "subagent",
-        requesterSessionKey: "agent:main:main",
-        task: "This is a deliberately long task prompt that should never be emitted in full by session_status because it can include internal instructions and file paths that are not appropriate for user-visible task summaries.",
-        status: "running",
-        deliveryStatus: "pending",
-        notifyPolicy: "done_only",
-        createdAt: Date.now() - 5_000,
-        progressSummary:
-          "This progress detail is also intentionally long so the session_status tool proves it truncates verbose task context instead of dumping a long internal update into the tool response.",
-      },
-    ]);
-
-    const tool = createSessionStatusTool({ agentSessionKey: "agent:main:main" });
-    const result = await tool.execute("tc-truncated", { sessionKey: "agent:main:main" });
-    const firstContent = result.content?.[0];
-    const text = (firstContent as { text: string } | undefined)?.text ?? "";
-
-    expect(text).toContain(
-      "This is a deliberately long task prompt that should never be emitted in full by…",
-    );
-    expect(text).toContain(
-      "This progress detail is also intentionally long so the session_status tool proves it truncates verbose task context ins…",
-    );
-    expect(text).not.toContain("internal instructions and file paths");
-    expect(text).not.toContain("dumping a long internal update");
-  });
-
-  it("prefers failure context over newer success context in session_status output", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "sess-main",
-        updatedAt: Date.now(),
-      },
-    });
-    listTasksForRelatedSessionKeyForOwnerMock.mockReturnValue([
-      {
-        taskId: "task-failed",
-        runtime: "cron",
-        requesterSessionKey: "agent:main:main",
-        task: "failing task",
-        status: "failed",
-        deliveryStatus: "pending",
-        notifyPolicy: "done_only",
-        createdAt: Date.now() - 60_000,
-        endedAt: Date.now() - 30_000,
-        error: "permission denied",
-      },
-      {
-        taskId: "task-succeeded",
-        runtime: "subagent",
-        requesterSessionKey: "agent:main:main",
-        task: "successful task",
-        status: "succeeded",
-        deliveryStatus: "delivered",
-        notifyPolicy: "done_only",
-        createdAt: Date.now() - 10_000,
-        endedAt: Date.now(),
-        terminalSummary: "all done",
-      },
-    ]);
-
-    const tool = createSessionStatusTool({ agentSessionKey: "agent:main:main" });
-    const result = await tool.execute("tc-failed-priority", { sessionKey: "agent:main:main" });
-    const firstContent = result.content?.[0];
-    const text = (firstContent as { text: string } | undefined)?.text ?? "";
-
-    expect(text).toContain("📌 Tasks: 1 recent failure");
-    expect(text).toContain("failing task");
-    expect(text).toContain("permission denied");
-    expect(text).not.toContain("successful task");
-    expect(text).not.toContain("all done");
-  });
-
-  it("resolves a literal current sessionId in session_status", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "s-main",
-        updatedAt: 10,
-      },
-      "agent:main:other": {
-        sessionId: "current",
-        updatedAt: 20,
-      },
-    });
-    mockConfig = {
-      session: { mainKey: "main", scope: "per-sender" },
-      tools: {
-        sessions: { visibility: "all" },
-        agentToAgent: { enabled: true, allow: ["*"] },
-      },
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.4" },
-          models: {},
-        },
-      },
-    };
-
-    const tool = getSessionStatusTool();
-
-    const result = await tool.execute("call-current-literal-id", { sessionKey: "current" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:other");
-  });
-
-  it("keeps sessionKey=current bound to the requester subagent session", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-      },
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
+  it("rejects model changes for model-locked sessions", async () => {
+    const store: Record<string, SessionEntry> = {
+      main: fixtureSession("s1", {
         providerOverride: "openai",
         modelOverride: "gpt-5.4",
-      },
-    });
-
-    const tool = getSessionStatusTool("agent:main:subagent:child");
-
-    const result = await tool.execute("call-current-subagent", {
-      sessionKey: "current",
-      model: "anthropic/claude-sonnet-4-6",
-    });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:subagent:child");
-    expect(mockCallArg(updateSessionStoreMock)).toBe("/tmp/main/sessions.json");
-    const savedStore = mockCallArg(updateSessionStoreMock, 0, 1) as Record<string, unknown>;
-    expectRecordFields(savedStore["agent:main:subagent:child"], {
-      liveModelSwitchPending: true,
-      modelOverride: "claude-sonnet-4-6",
-    });
-  });
-
-  it("uses the runtime session model as the selected card model when no override is set", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "runtime-model",
-        updatedAt: 10,
-        modelProvider: "anthropic",
-        model: "claude-opus-4-6",
-      },
-    });
-
-    const tool = getSessionStatusTool();
-
-    await tool.execute("call-runtime-model", {});
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    const agent = statusArg.agent as Record<string, unknown>;
-    expectRecordFields(agent.model, { primary: "anthropic/claude-opus-4-6" });
-  });
-
-  it("infers configured custom providers for runtime-only models in session_status", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "runtime-custom-provider",
-        updatedAt: 10,
-        model: "qwen-max",
-      },
-    });
-    mockConfig = {
-      session: { mainKey: "main", scope: "per-sender" },
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.4" },
-          models: {},
-        },
-      },
-      models: {
-        providers: {
-          "qwen-dashscope": {
-            apiKey: "DASHSCOPE_API_KEY",
-            models: [{ id: "qwen-max" }],
-          },
-        },
-      },
-      tools: {
-        agentToAgent: { enabled: false },
-      },
+        modelSelectionLocked: true,
+      }),
     };
-    resolveUsableCustomProviderApiKeyMock.mockImplementation((params) =>
-      params?.provider === "qwen-dashscope" ? { apiKey: "sk-test", source: "models.json" } : null,
+    resetSessionStore(store);
+
+    await expect(status({ model: "anthropic/claude-sonnet-4-6" })).rejects.toThrow(
+      MODEL_SELECTION_LOCKED_MESSAGE,
     );
 
-    const tool = getSessionStatusTool();
-
-    await tool.execute("call-runtime-custom-provider", {});
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    const agent = statusArg.agent as Record<string, unknown>;
-    expectRecordFields(agent.model, { primary: "qwen-dashscope/qwen-max" });
-    expect(statusArg.modelAuth).toBe("api-key (models.json)");
+    expect(updateSessionStoreMock).not.toHaveBeenCalled();
+    expect(store.main).toMatchObject({
+      providerOverride: "openai",
+      modelOverride: "gpt-5.4",
+      modelSelectionLocked: true,
+    });
   });
 
   it("preserves an unknown runtime provider in the selected status card model", async () => {
     resetSessionStore({
-      main: {
-        sessionId: "legacy-runtime-model",
-        updatedAt: 10,
-        model: "legacy-runtime-model",
-      },
+      main: fixtureSession("legacy-runtime-model", { model: "legacy-runtime-model" }),
     });
 
-    const tool = getSessionStatusTool();
+    await status();
 
-    await tool.execute("call-legacy-runtime-model", {});
-
-    const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-    const agent = statusArg.agent as Record<string, unknown>;
-    expectRecordFields(agent.model, { primary: "legacy-runtime-model" });
-    expectRecordFields(statusArg.sessionEntry, {
-      model: "legacy-runtime-model",
-      providerOverride: "",
+    expect(buildStatusMessageMock.mock.calls[0]?.[0]).toMatchObject({
+      primaryModelLabelOverride: "legacy-runtime-model",
+      sessionEntry: { model: "legacy-runtime-model", providerOverride: "" },
     });
-    expect(statusArg.modelAuth).toBeUndefined();
   });
 
-  it("passes per-agent thinkingDefault through to the status card", async () => {
+  it("defers fixed-store ownership until a requester-owned sessionId resolves", async () => {
+    const sessionId = "research-session-id";
     resetSessionStore({
-      "agent:kira:main": {
-        sessionId: "agent-thinking",
-        updatedAt: 10,
-      },
-    });
-    const savedConfig = mockConfig;
-    try {
-      mockConfig = {
-        session: { mainKey: "main", scope: "per-sender" },
-        agents: {
-          defaults: {
-            model: { primary: "openai/gpt-5.4" },
-            models: {},
-          },
-          list: [
-            {
-              id: "kira",
-              model: "openai/gpt-5.4",
-              thinkingDefault: "xhigh",
-            },
-          ],
-        },
-        tools: {
-          agentToAgent: { enabled: false },
-        },
-      };
-
-      const tool = getSessionStatusTool("agent:kira:main");
-
-      await tool.execute("call-agent-thinking", {});
-
-      const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-      expect(statusArg.agentId).toBe("kira");
-      expectRecordFields(statusArg.agent, { thinkingDefault: "xhigh" });
-    } finally {
-      mockConfig = savedConfig;
-    }
-  });
-
-  it("uses the implicit model thinking default when no config default is set", async () => {
-    resetSessionStore({
-      "agent:kira:main": {
-        sessionId: "agent-thinking-implicit",
-        updatedAt: 10,
-      },
-    });
-    const savedConfig = mockConfig;
-    try {
-      mockConfig = {
-        session: { mainKey: "main", scope: "per-sender" },
-        agents: {
-          defaults: {
-            model: { primary: "openai/gpt-5.4" },
-            models: {},
-          },
-          list: [
-            {
-              id: "kira",
-              model: "openai/gpt-5.4",
-            },
-          ],
-        },
-        tools: {
-          agentToAgent: { enabled: false },
-        },
-      };
-
-      const tool = getSessionStatusTool("agent:kira:main");
-
-      await tool.execute("call-agent-thinking-implicit", {});
-
-      const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-      expect(statusArg.agentId).toBe("kira");
-      expectRecordFields(statusArg.agent, { thinkingDefault: "medium" });
-    } finally {
-      mockConfig = savedConfig;
-    }
-  });
-
-  it("hydrates runtime catalog metadata for status when configured model metadata omits reasoning", async () => {
-    resetSessionStore({
-      "agent:kira:main": {
-        sessionId: "agent-thinking-runtime-hydration",
-        updatedAt: 10,
-      },
-    });
-    const savedConfig = mockConfig;
-    try {
-      mockConfig = {
-        session: { mainKey: "main", scope: "per-sender" },
-        agents: {
-          defaults: {
-            model: { primary: "openai/gpt-5.4" },
-            models: {},
-          },
-          list: [
-            {
-              id: "kira",
-              model: "openai/gpt-5.4",
-            },
-          ],
-        },
-        models: {
-          providers: {
-            openai: {
-              baseUrl: "https://api.openai.com/v1",
-              models: [{ id: "gpt-5.4", name: "GPT-5.4" }],
-            },
-          },
-        },
-        tools: {
-          agentToAgent: { enabled: false },
-        },
-      };
-
-      const tool = getSessionStatusTool("agent:kira:main");
-
-      await tool.execute("call-agent-thinking-runtime-hydration", {});
-
-      const statusArg = mockCallArg(buildStatusMessageMock) as Record<string, unknown>;
-      expect(statusArg.agentId).toBe("kira");
-      expectRecordFields(statusArg.agent, { thinkingDefault: "medium" });
-    } finally {
-      mockConfig = savedConfig;
-    }
-  });
-
-  it("falls back to origin.provider when resolving queue settings", async () => {
-    resetSessionStore({
-      main: {
-        sessionId: "status-origin-provider",
-        updatedAt: 10,
-        origin: { provider: "quietchat" },
-      },
-    });
-
-    const tool = getSessionStatusTool();
-
-    await tool.execute("call-origin-provider", {});
-
-    const queueArg = mockCallArg(resolveQueueSettingsMock) as Record<string, unknown>;
-    expect(queueArg.channel).toBe("quietchat");
-    expectRecordFields(queueArg.sessionEntry, { origin: { provider: "quietchat" } });
-  });
-
-  it("resolves sessionId inputs", async () => {
-    const sessionId = "sess-main";
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId,
-        updatedAt: 10,
-      },
-    });
-
-    const tool = getSessionStatusTool();
-
-    const result = await tool.execute("call3", { sessionKey: sessionId });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:main");
-  });
-
-  it("resolves duplicate sessionId inputs deterministically", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "current",
-        updatedAt: 10,
-      },
-      "agent:main:other": {
-        sessionId: "run-dup",
-        updatedAt: 999,
-      },
-      "agent:main:acp:run-dup": {
-        sessionId: "run-dup",
-        updatedAt: 100,
-      },
+      "agent:research:incident": fixtureSession(sessionId),
     });
     mockConfig = {
-      session: { mainKey: "main", scope: "per-sender" },
-      tools: {
-        sessions: { visibility: "all" },
-        agentToAgent: { enabled: true, allow: ["*"] },
-      },
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.4" },
-          models: {},
-        },
-      },
+      ...fixedStoreConfig(),
+      tools: { agentToAgent: { enabled: false }, sessions: { visibility: "all" } },
     };
+    mockSessionResolution({ sessionId }, { agentId: "research", key: "agent:research:incident" });
 
-    const tool = getSessionStatusTool();
-
-    const result = await tool.execute("call-dup", { sessionKey: "run-dup" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:acp:run-dup");
-  });
-
-  it("uses non-standard session keys without sessionId resolution", async () => {
-    resetSessionStore({
-      "temp:slug-generator": {
-        sessionId: "sess-temp",
-        updatedAt: 10,
-      },
+    const result = await status({ sessionKey: sessionId }, "agent:research:requester", {
+      requesterAgentIdOverride: "research",
     });
 
-    const tool = getSessionStatusTool();
-
-    const result = await tool.execute("call4", { sessionKey: "temp:slug-generator" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("temp:slug-generator");
-  });
-
-  it("blocks cross-agent session_status without agent-to-agent access", async () => {
-    resetSessionStore({
-      "agent:other:main": {
-        sessionId: "s2",
-        updatedAt: 10,
-      },
-    });
-
-    const tool = getSessionStatusTool("agent:main:main");
-
-    await expect(tool.execute("call5", { sessionKey: "agent:other:main" })).rejects.toThrow(
-      "Agent-to-agent status is disabled",
+    const lookup = callGatewayMock.mock.calls.find(
+      ([request]) =>
+        request.method === "sessions.resolve" && request.params?.sessionId === sessionId,
     );
+    expect(expectDefined(lookup, "session ID lookup")[0].params.agentId).toBeUndefined();
+    expect(result.details).toMatchObject({ ok: true, sessionKey: "agent:research:incident" });
   });
 
-  it("blocks unsandboxed same-agent session_status outside self visibility", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-        providerOverride: "anthropic",
-        modelOverride: "claude-sonnet-4-6",
-      },
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-    });
-    mockConfig = {
-      session: { mainKey: "main", scope: "per-sender" },
-      tools: {
-        sessions: { visibility: "self" },
-        agentToAgent: { enabled: true, allow: ["*"] },
-      },
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.4" },
-          models: {},
-        },
-      },
-    };
-
-    const tool = getSessionStatusTool("agent:main:subagent:child");
-
-    await expect(
-      tool.execute("call-self-visibility", {
-        sessionKey: "agent:main:main",
-        model: "default",
-      }),
-    ).rejects.toThrow(
+  it("blocks same-agent status outside self visibility before reading or mutating", async () => {
+    installSameAgentVisibility("self");
+    await expect(status({ sessionKey: mainKey, model: "default" }, childKey)).rejects.toThrow(
       "Session status visibility is restricted to the current session (tools.sessions.visibility=self).",
     );
-
-    expect(loadSessionStoreMock).not.toHaveBeenCalled();
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
+    expectNoStoreAccess();
   });
 
-  it("blocks unsandboxed same-agent bare main session_status outside self visibility", async () => {
+  it.each([false, true])(
+    "blocks incognito status before opening its store (implicit=%s)",
+    async (implicit) => {
+      const requesterSessionKey = implicit ? liveKey : mainKey;
+      const incognitoSessionKey = `agent:main:dashboard:incognito-${implicit ? "live-run" : "private"}`;
+      resetSessionStore({
+        [requesterSessionKey]: fixtureSession("s-requester"),
+        [incognitoSessionKey]: fixtureSession("s-incognito", { updatedAt: 20, incognito: true }),
+      });
+      installVisibility("agent");
+      await expect(
+        status(
+          implicit ? {} : { sessionKey: incognitoSessionKey, model: "default" },
+          requesterSessionKey,
+          implicit ? { runSessionKey: incognitoSessionKey } : {},
+        ),
+      ).rejects.toThrow(`Session not visible from session tools: ${incognitoSessionKey}`);
+      expectNoStoreAccess();
+      expect(callGatewayMock).not.toHaveBeenCalled();
+      expect(buildStatusMessageMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["main", mainKey, "Session status visibility is restricted to the current session tree"],
+    ["s-other", "agent:other:main", "Session status visibility is restricted."],
+    ["s-parent", mainKey, "Session status visibility is restricted to the current session tree"],
+  ])("blocks sandboxed child access to %s", async (sessionId, targetKey, expectedError) => {
     resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
+      [childKey]: fixtureSession("s-child", { updatedAt: 20 }),
+      [mainKey]: fixtureSession("s-parent", {
         providerOverride: "anthropic",
         modelOverride: "claude-sonnet-4-6",
-      },
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-    });
-    mockConfig = {
-      session: { mainKey: "main", scope: "per-sender" },
-      tools: {
-        sessions: { visibility: "self" },
-        agentToAgent: { enabled: true, allow: ["*"] },
-      },
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.4" },
-          models: {},
-        },
-      },
-    };
-
-    const tool = getSessionStatusTool("agent:main:subagent:child");
-
-    await expect(
-      tool.execute("call-self-visibility-bare-main", {
-        sessionKey: "main",
-        model: "default",
       }),
-    ).rejects.toThrow(
-      "Session status visibility is restricted to the current session (tools.sessions.visibility=self).",
-    );
-
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
-  });
-
-  it("blocks unsandboxed same-agent session_status outside tree visibility before mutation", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-        providerOverride: "anthropic",
-        modelOverride: "claude-sonnet-4-6",
-      },
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-    });
-    mockConfig = {
-      session: { mainKey: "main", scope: "per-sender" },
-      tools: {
-        sessions: { visibility: "tree" },
-        agentToAgent: { enabled: true, allow: ["*"] },
-      },
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.4" },
-          models: {},
-        },
-      },
-    };
-    mockSpawnedSessionList(() => []);
-
-    const tool = getSessionStatusTool("agent:main:subagent:child");
-
-    await expect(
-      tool.execute("call-tree-visibility", {
-        sessionKey: "agent:main:main",
-        model: "default",
-      }),
-    ).rejects.toThrow(
-      "Session status visibility is restricted to the current session tree (tools.sessions.visibility=tree).",
-    );
-
-    expect(loadSessionStoreMock).not.toHaveBeenCalled();
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
-    expect(callGatewayMock).toHaveBeenCalledTimes(1);
-    expect(callGatewayMock).toHaveBeenCalledWith({
-      method: "sessions.list",
-      params: {
-        includeGlobal: false,
-        includeUnknown: false,
-        spawnedBy: "agent:main:subagent:child",
-      },
-    });
-  });
-
-  it("allows unsandboxed same-agent session_status under agent visibility", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-        providerOverride: "anthropic",
-        modelOverride: "claude-sonnet-4-6",
-      },
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-    });
-    mockConfig = {
-      session: { mainKey: "main", scope: "per-sender" },
-      tools: {
-        sessions: { visibility: "agent" },
-        agentToAgent: { enabled: true, allow: ["*"] },
-      },
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.4" },
-          models: {},
-        },
-      },
-    };
-
-    const tool = getSessionStatusTool("agent:main:subagent:child");
-
-    const result = await tool.execute("call-agent-visibility", {
-      sessionKey: "agent:main:main",
-      model: "default",
-    });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("agent:main:main");
-    expect(updateSessionStoreMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("blocks unsandboxed sessionId session_status outside tree visibility before mutation", async () => {
-    resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-        providerOverride: "anthropic",
-        modelOverride: "claude-sonnet-4-6",
-      },
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-    });
-    mockConfig = {
-      session: { mainKey: "main", scope: "per-sender" },
-      tools: {
-        sessions: { visibility: "tree" },
-        agentToAgent: { enabled: true, allow: ["*"] },
-      },
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.4" },
-          models: {},
-        },
-      },
-    };
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string; params?: Record<string, unknown> };
-      if (request.method === "sessions.resolve") {
-        if (request.params?.sessionId === "s-parent") {
-          return { key: "agent:main:main" };
-        }
-        return {};
-      }
-      if (request.method === "sessions.list") {
-        return { sessions: [] };
-      }
-      return {};
-    });
-
-    const tool = getSessionStatusTool("agent:main:subagent:child");
-
-    await expect(
-      tool.execute("call-tree-session-id-visibility", {
-        sessionKey: "s-parent",
-        model: "default",
-      }),
-    ).rejects.toThrow(
-      "Session status visibility is restricted to the current session tree (tools.sessions.visibility=tree).",
-    );
-
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
-  });
-
-  it("blocks sandboxed child session_status access outside its tree before store lookup", async () => {
-    resetSessionStore({
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-      },
+      ...(sessionId === "s-other"
+        ? { "agent:other:main": fixtureSession("s-other", { updatedAt: 30 }) }
+        : {}),
     });
     installSandboxedSessionStatusConfig();
-    mockSpawnedSessionList(() => []);
-
-    const tool = getSessionStatusTool("agent:main:subagent:child", {
-      sandboxed: true,
-    });
-    const expectedError = "Session status visibility is restricted to the current session tree";
-
+    mockSessionResolution({ sessionId }, { key: targetKey });
     await expect(
-      tool.execute("call6", {
-        sessionKey: "agent:main:main",
-        model: "anthropic/claude-sonnet-4-6",
-      }),
+      status(
+        { sessionKey: sessionId, ...(sessionId === "main" ? { model: "default" } : {}) },
+        childKey,
+        { sandboxed: true },
+      ),
     ).rejects.toThrow(expectedError);
-
-    await expect(
-      tool.execute("call7", {
-        sessionKey: "agent:main:subagent:missing",
-      }),
-    ).rejects.toThrow(expectedError);
-
-    expect(loadSessionStoreMock).not.toHaveBeenCalled();
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
-    expectSpawnedSessionLookupCalls("agent:main:subagent:child");
-  });
-
-  it("blocks sandboxed child bare main session_status access outside its tree", async () => {
-    resetSessionStore({
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-        providerOverride: "anthropic",
-        modelOverride: "claude-sonnet-4-6",
-      },
-    });
-    installSandboxedSessionStatusConfig();
-    mockSpawnedSessionList(() => []);
-
-    const tool = getSessionStatusTool("agent:main:subagent:child", {
-      sandboxed: true,
-    });
-    const expectedError = "Session status visibility is restricted to the current session tree";
-
-    await expect(
-      tool.execute("call6-bare-main", {
-        sessionKey: "main",
-        model: "default",
-      }),
-    ).rejects.toThrow(expectedError);
-
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
-    expect(callGatewayMock).toHaveBeenCalledTimes(1);
-    expect(callGatewayMock).toHaveBeenCalledWith({
-      method: "sessions.list",
-      params: {
-        includeGlobal: false,
-        includeUnknown: false,
-        spawnedBy: "agent:main:subagent:child",
-      },
-    });
-  });
-
-  it("blocks sandboxed child session_status sessionId access outside its tree before store lookup", async () => {
-    resetSessionStore({
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-      },
-      "agent:other:main": {
-        sessionId: "s-other",
-        updatedAt: 30,
-      },
-    });
-    installSandboxedSessionStatusConfig();
-    mockSpawnedSessionList(() => []);
-
-    const tool = getSessionStatusTool("agent:main:subagent:child", {
-      sandboxed: true,
-    });
-    const expectedError = "Session status visibility is restricted to the current session tree";
-
-    await expect(
-      tool.execute("call6-session-id", {
-        sessionKey: "s-other",
-      }),
-    ).rejects.toThrow(expectedError);
-
-    expect(loadSessionStoreMock).toHaveBeenCalledTimes(1);
-    expect(loadSessionStoreMock).toHaveBeenCalledWith("/tmp/main/sessions.json");
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
-    expect(callGatewayMock).toHaveBeenCalledTimes(3);
-    expect(callGatewayMock).toHaveBeenNthCalledWith(1, {
-      method: "sessions.list",
-      params: {
-        includeGlobal: false,
-        includeUnknown: false,
-        spawnedBy: "agent:main:subagent:child",
-      },
-    });
-    expect(callGatewayMock).toHaveBeenNthCalledWith(2, {
-      method: "sessions.resolve",
-      params: {
-        key: "s-other",
-        spawnedBy: "agent:main:subagent:child",
-      },
-    });
-    expect(callGatewayMock).toHaveBeenNthCalledWith(3, {
-      method: "sessions.resolve",
-      params: {
-        sessionId: "s-other",
-        spawnedBy: "agent:main:subagent:child",
-        includeGlobal: false,
-        includeUnknown: false,
-      },
-    });
-  });
-
-  it("blocks sandboxed child session_status parent sessionId access outside its tree", async () => {
-    resetSessionStore({
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
-      "agent:main:main": {
-        sessionId: "s-parent",
-        updatedAt: 10,
-      },
-    });
-    installSandboxedSessionStatusConfig();
-    mockSpawnedSessionList(() => []);
-
-    const tool = getSessionStatusTool("agent:main:subagent:child", {
-      sandboxed: true,
-    });
-
-    await expect(
-      tool.execute("call7-parent-session-id", {
-        sessionKey: "s-parent",
-      }),
-    ).rejects.toThrow("Session status visibility is restricted to the current session tree");
-
-    expect(loadSessionStoreMock).toHaveBeenCalledTimes(1);
-    expect(loadSessionStoreMock).toHaveBeenCalledWith("/tmp/main/sessions.json");
-    expect(updateSessionStoreMock).not.toHaveBeenCalled();
-    expect(callGatewayMock).toHaveBeenCalledTimes(3);
-    expect(callGatewayMock).toHaveBeenNthCalledWith(1, {
-      method: "sessions.list",
-      params: {
-        includeGlobal: false,
-        includeUnknown: false,
-        spawnedBy: "agent:main:subagent:child",
-      },
-    });
-    expect(callGatewayMock).toHaveBeenNthCalledWith(2, {
-      method: "sessions.resolve",
-      params: {
-        key: "s-parent",
-        spawnedBy: "agent:main:subagent:child",
-      },
-    });
-    expect(callGatewayMock).toHaveBeenNthCalledWith(3, {
-      method: "sessions.resolve",
-      params: {
-        sessionId: "s-parent",
-        spawnedBy: "agent:main:subagent:child",
-        includeGlobal: false,
-        includeUnknown: false,
-      },
-    });
+    if (sessionId === "main") {
+      expect(updateSessionStoreMock).not.toHaveBeenCalled();
+      expect(callGatewayMock).toHaveBeenCalledTimes(1);
+      expectSpawnedSessionLookupCalls(callGatewayMock, childKey, ["main"]);
+    } else {
+      expectNoStoreAccess();
+    }
   });
 
   it("keeps legacy main requester keys for sandboxed session tree checks", async () => {
     resetSessionStore({
-      "agent:main:main": {
-        sessionId: "s-main",
-        updatedAt: 10,
-      },
-      "agent:main:subagent:child": {
-        sessionId: "s-child",
-        updatedAt: 20,
-      },
+      [mainKey]: fixtureSession("s-main"),
+      [childKey]: fixtureSession("s-child", { updatedAt: 20 }),
     });
     installSandboxedSessionStatusConfig();
-    mockSpawnedSessionList((spawnedBy) =>
-      spawnedBy === "main" ? [{ key: "agent:main:subagent:child" }] : [],
-    );
+    mockSessionResolution({ key: childKey, spawnedBy: "main" }, { key: childKey });
 
-    const tool = getSessionStatusTool("main", {
-      sandboxed: true,
-    });
+    const tool = getSessionStatusTool("main", { sandboxed: true });
 
     const mainResult = await tool.execute("call8", {});
-    const mainDetails = mainResult.details as { ok?: boolean; sessionKey?: string };
-    expect(mainDetails.ok).toBe(true);
-    expect(mainDetails.sessionKey).toBe("agent:main:main");
+    expect(mainResult.details).toMatchObject({ ok: true, sessionKey: mainKey });
 
     const childResult = await tool.execute("call9", {
-      sessionKey: "agent:main:subagent:child",
+      sessionKey: childKey,
     });
-    const childDetails = childResult.details as { ok?: boolean; sessionKey?: string };
-    expect(childDetails.ok).toBe(true);
-    expect(childDetails.sessionKey).toBe("agent:main:subagent:child");
+    expect(childResult.details).toMatchObject({ ok: true, sessionKey: childKey });
 
-    expectSpawnedSessionLookupCalls("main");
+    expectSpawnedSessionLookupCalls(callGatewayMock, "main", [childKey]);
   });
 
-  it("scopes bare session keys to the requester agent", async () => {
-    installScopedSessionStores(true);
-
-    const tool = getSessionStatusTool("agent:support:main");
-
-    const result = await tool.execute("call6", { sessionKey: "main" });
-    const details = result.details as { ok?: boolean; sessionKey?: string };
-    expect(details.ok).toBe(true);
-    expect(details.sessionKey).toBe("main");
-  });
-
-  it("resets per-session model override via model=default", async () => {
+  it("rejects a colliding provider-wildcard model change without writing the session", async () => {
     resetSessionStore({
-      main: {
-        sessionId: "s1",
-        updatedAt: 10,
-        providerOverride: "anthropic",
-        modelOverride: "claude-sonnet-4-6",
-        authProfileOverride: "p1",
-      },
+      main: fixtureSession("s1", {
+        providerOverride: "custom/team",
+        modelOverride: "Reader",
+        modelOverrideSource: "user",
+      }),
     });
+    mockConfig = {
+      ...createMockConfig(),
+      agents: {
+        defaults: {
+          model: { primary: "openai/gpt-5.4" },
+          models: {},
+          modelPolicy: { allow: ["custom/*"] },
+        },
+      },
+    };
 
-    const tool = getSessionStatusTool();
+    await expect(status({ model: "Reader" })).rejects.toThrow(
+      'Model "custom/team/Reader" is not allowed.',
+    );
+    expect(updateSessionStoreMock).not.toHaveBeenCalled();
 
-    const result = await tool.execute("call3", { model: "default" });
-    const details = result.details as { modelOverride?: string | null };
-    expect(details.modelOverride).toBeNull();
-    expect(updateSessionStoreMock).toHaveBeenCalledTimes(1);
-    const savedStore = latestMockCallArg(updateSessionStoreMock, 1) as Record<string, unknown>;
-    const saved = savedStore.main as Record<string, unknown>;
-    expect(saved.providerOverride).toBeUndefined();
-    expect(saved.modelOverride).toBeUndefined();
-    expect(saved.authProfileOverride).toBeUndefined();
-    expect(saved.liveModelSwitchPending).toBe(true);
+    await status({ model: "custom/team/Reader" });
+    expect(savedSession()).toMatchObject({
+      providerOverride: "custom",
+      modelOverride: "team/Reader",
+      modelOverrideSource: "user",
+    });
   });
 });

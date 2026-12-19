@@ -1,5 +1,6 @@
-// Telegram tests cover ingress worker runtime behavior.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as telegramTransport from "./fetch-transport.js";
 import type {
   TelegramIngressWorkerCommand,
   TelegramIngressWorkerMessage,
@@ -9,27 +10,29 @@ import { runTelegramIngressWorkerRuntime } from "./telegram-ingress-worker.runti
 type RuntimePort = Parameters<typeof runTelegramIngressWorkerRuntime>[0]["port"];
 
 function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+  return Response.json(body, { status });
 }
 
-function htmlResponse(status: number, body: string): Response {
-  return new Response(body, {
-    status,
-    headers: { "content-type": "text/html" },
-  });
-}
+const emptyPoll = () => jsonResponse(200, { ok: true, result: [] });
+const errorPoll = (error_code: number, description: string, parameters?: unknown) =>
+  jsonResponse(error_code, { ok: false, error_code, description, parameters });
+const expectMessage = (messages: TelegramIngressWorkerMessage[], fields: object) =>
+  expect(messages).toContainEqual(expect.objectContaining(fields));
 
-function createRuntime(responses: Response[]): {
-  calls: number[];
-  messages: TelegramIngressWorkerMessage[];
-  done: Promise<void>;
-} {
+function createRuntime(
+  responses: Response[],
+  options: {
+    stopAfterPollSuccesses?: number;
+    timeoutSeconds?: number;
+    acknowledge?: () => Promise<number>;
+    initialUpdateId?: number;
+  } = {},
+) {
   const calls: number[] = [];
+  const pollBodies: Array<Record<string, unknown>> = [];
   const messages: TelegramIngressWorkerMessage[] = [];
   const listeners = new Set<(message: TelegramIngressWorkerCommand) => void>();
+  let pollSuccesses = 0;
   const sendCommand = (message: TelegramIngressWorkerCommand) => {
     for (const listener of listeners) {
       listener(message);
@@ -38,8 +41,24 @@ function createRuntime(responses: Response[]): {
   const port: RuntimePort = {
     postMessage(message) {
       messages.push(message);
+      if (message.type === "updates") {
+        const acknowledge = (updateId: number) =>
+          sendCommand({
+            type: "spool-ack",
+            requestId: message.requestId,
+            result: { ok: true, updateId },
+          });
+        if (options.acknowledge) {
+          void options.acknowledge().then(acknowledge);
+        } else {
+          acknowledge(42);
+        }
+      }
       if (message.type === "poll-success") {
-        sendCommand({ type: "stop" });
+        pollSuccesses += 1;
+        if (pollSuccesses >= (options.stopAfterPollSuccesses ?? 1)) {
+          sendCommand({ type: "stop" });
+        }
       }
     },
     onMessage(listener) {
@@ -47,26 +66,36 @@ function createRuntime(responses: Response[]): {
     },
     close() {},
   };
-  const fetchImpl: typeof fetch = async () => {
+  const fetchImpl: typeof fetch = async (_url, init) => {
     calls.push(Date.now());
-    return responses[Math.min(calls.length - 1, responses.length - 1)];
+    pollBodies.push(
+      JSON.parse((init?.body as string | undefined) ?? "{}") as Record<string, unknown>,
+    );
+    const responseIndex = Math.min(calls.length - 1, responses.length - 1);
+    return expectDefined(responses[responseIndex], `Telegram response ${responseIndex}`);
   };
+  vi.spyOn(telegramTransport, "createTelegramTransport").mockReturnValue({
+    fetch: fetchImpl,
+    sourceFetch: fetchImpl,
+    close: async () => {},
+  });
   const done = runTelegramIngressWorkerRuntime({
     options: {
-      token: "TEST:TOKEN",
+      token: "test-auth-token",
       accountId: "acct",
-      initialUpdateId: null,
-      spoolDir: "/tmp/openclaw-telegram-ingress-worker-test",
+      initialUpdateId: options.initialUpdateId ?? null,
       apiRoot: "https://api.telegram.test",
-      timeoutSeconds: 1,
+      timeoutSeconds: options.timeoutSeconds ?? 1,
     },
     port,
-    deps: {
-      fetch: fetchImpl,
-      closeTransport: async () => {},
-    },
   });
-  return { calls, messages, done };
+  return {
+    calls,
+    pollBodies,
+    messages,
+    done,
+    elapsed: () => calls.map((calledAt) => calledAt - expectDefined(calls[0], "first poll")),
+  };
 }
 
 async function flushRuntime(): Promise<void> {
@@ -74,104 +103,150 @@ async function flushRuntime(): Promise<void> {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-07-01T12:00:00.000Z"));
+});
 
-describe("telegram ingress worker retry policy", () => {
-  it("honors Telegram retry_after for getUpdates 429 responses", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-07-01T12:00:00.000Z"));
-    const runtime = createRuntime([
-      jsonResponse(429, {
-        ok: false,
-        error_code: 429,
-        description: "Too Many Requests: retry after 0.05",
-        parameters: { retry_after: 0.05 },
-      }),
-      jsonResponse(200, { ok: true, result: [] }),
-    ]);
-
-    expect(runtime.calls).toHaveLength(1);
-    await flushRuntime();
-    expect(runtime.messages).toContainEqual(
-      expect.objectContaining({ type: "poll-error", errorCode: 429 }),
-    );
-    await vi.advanceTimersByTimeAsync(49);
-    expect(runtime.calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    await runtime.done;
-
-    expect(runtime.calls).toHaveLength(2);
-    expect(runtime.calls[1] - runtime.calls[0]).toBe(50);
-    expect(runtime.messages).toContainEqual(
-      expect.objectContaining({ type: "poll-success", count: 0 }),
-    );
+it("keeps short polling until a getUpdates request succeeds", async () => {
+  const runtime = createRuntime([errorPoll(502, "Bad Gateway"), emptyPoll(), emptyPoll()], {
+    stopAfterPollSuccesses: 2,
+    timeoutSeconds: 30,
   });
 
-  it.each([500, 502])("retries getUpdates %s responses with backoff", async (status) => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-07-01T12:00:00.000Z"));
-    const runtime = createRuntime([
-      jsonResponse(status, {
-        ok: false,
-        error_code: status,
-        description: status === 500 ? "Internal Server Error" : "Bad Gateway",
+  await flushRuntime();
+  expectMessage(runtime.messages, { type: "poll-error", errorCode: 502 });
+  await vi.advanceTimersByTimeAsync(1_000);
+  await flushRuntime();
+  await runtime.done;
+
+  expect(runtime.pollBodies.map((body) => body.timeout)).toEqual([0, 0, 30]);
+  for (const body of runtime.pollBodies) {
+    expect(body.allowed_updates).toEqual(
+      expect.arrayContaining(["message_reaction", "channel_post"]),
+    );
+    expect(body.allowed_updates).not.toContain("stopped_message_generation");
+  }
+});
+
+it("backs off idle polls without hot spinning and resets immediately when activity resumes", async () => {
+  const runtime = createRuntime(
+    [
+      ...Array.from({ length: 9 }, emptyPoll),
+      jsonResponse(200, { ok: true, result: [{ update_id: 42 }] }),
+      emptyPoll(),
+    ],
+    { stopAfterPollSuccesses: 11 },
+  );
+
+  await flushRuntime();
+  await vi.advanceTimersByTimeAsync(4_550);
+  await runtime.done;
+
+  expect(runtime.elapsed()).toEqual([0, 0, 50, 150, 350, 750, 1_550, 2_550, 3_550, 4_550, 4_550]);
+  expectMessage(runtime.messages, { type: "spooled", updateId: 42 });
+});
+
+it("advances getUpdates offset only after the whole response is acknowledged", async () => {
+  const spoolGate = Promise.withResolvers<number>();
+  const updates = [
+    { update_id: 42, message: { text: "hi" } },
+    { update_id: 44, message: { text: "again" } },
+    { update_id: 42, message: { text: "hi" } },
+  ];
+  const { messages, pollBodies, calls, done } = createRuntime(
+    [jsonResponse(200, { ok: true, result: updates }), emptyPoll()],
+    { stopAfterPollSuccesses: 2, acknowledge: () => spoolGate.promise },
+  );
+
+  await flushRuntime();
+  expect(messages.filter((message) => message.type === "updates")).toEqual([
+    expect.objectContaining({ updates, queued: 3 }),
+  ]);
+  expect(messages.some((m) => m.type === "spooled")).toBe(false);
+  expect(calls).toHaveLength(1);
+
+  spoolGate.resolve(44);
+  await flushRuntime();
+  await vi.advanceTimersByTimeAsync(0);
+  await done;
+
+  expect(messages.filter((message) => message.type === "spooled")).toEqual([
+    expect.objectContaining({ type: "spooled", updateId: 44 }),
+  ]);
+  expect(pollBodies[1]?.offset).toBe(45);
+  expect(pollBodies.map((body) => body.timeout)).toEqual([0, 1]);
+});
+
+it("confirms a response whose update ids restarted below the previous offset", async () => {
+  const { pollBodies, done } = createRuntime(
+    [jsonResponse(200, { ok: true, result: [{ update_id: 30_739_880 }] }), emptyPoll()],
+    {
+      stopAfterPollSuccesses: 2,
+      initialUpdateId: 879_582_717,
+      acknowledge: async () => 30_739_880,
+    },
+  );
+  await flushRuntime();
+  await vi.advanceTimersByTimeAsync(0);
+  await done;
+
+  expect(pollBodies.map((body) => body.offset)).toEqual([879_582_718, 30_739_881]);
+});
+
+it("honors Telegram retry_after for getUpdates 429 responses", async () => {
+  const runtime = createRuntime([
+    errorPoll(429, "Too Many Requests: retry after 0.05", { retry_after: 0.05 }),
+    emptyPoll(),
+  ]);
+
+  expect(runtime.calls).toHaveLength(1);
+  await flushRuntime();
+  expectMessage(runtime.messages, { type: "poll-error", errorCode: 429, retryAfterMs: 50 });
+  await vi.advanceTimersByTimeAsync(49);
+  expect(runtime.calls).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await runtime.done;
+
+  expect(runtime.calls).toHaveLength(2);
+  expect(runtime.elapsed()).toEqual([0, 50]);
+  expectMessage(runtime.messages, { type: "poll-success", count: 0 });
+});
+
+it.each([
+  {
+    name: "non-JSON",
+    response: () =>
+      new Response("<html>Bad Gateway</html>", {
+        status: 502,
+        headers: { "content-type": "text/html" },
       }),
-      jsonResponse(200, { ok: true, result: [] }),
-    ]);
+  },
+  { name: "JSON-null", response: () => jsonResponse(502, null) },
+])("retries a $name getUpdates 502 response as a server error", async ({ response }) => {
+  const runtime = createRuntime([response(), emptyPoll()]);
 
-    expect(runtime.calls).toHaveLength(1);
-    await flushRuntime();
-    expect(runtime.messages).toContainEqual(
-      expect.objectContaining({ type: "poll-error", errorCode: status }),
-    );
-    await vi.advanceTimersByTimeAsync(999);
-    expect(runtime.calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    await runtime.done;
-
-    expect(runtime.calls).toHaveLength(2);
-    expect(runtime.calls[1] - runtime.calls[0]).toBe(1000);
+  expect(runtime.calls).toHaveLength(1);
+  await flushRuntime();
+  expectMessage(runtime.messages, {
+    type: "poll-error",
+    errorCode: 502,
+    message: "Telegram getUpdates failed with HTTP 502",
   });
+  await vi.advanceTimersByTimeAsync(1000);
+  await runtime.done;
 
-  it("retries a non-json getUpdates 502 response as a server error", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-07-01T12:00:00.000Z"));
-    const runtime = createRuntime([
-      htmlResponse(502, "<html>Bad Gateway</html>"),
-      jsonResponse(200, { ok: true, result: [] }),
-    ]);
+  expect(runtime.calls).toHaveLength(2);
+});
 
-    expect(runtime.calls).toHaveLength(1);
-    await flushRuntime();
-    expect(runtime.messages).toContainEqual(
-      expect.objectContaining({
-        type: "poll-error",
-        errorCode: 502,
-        message: "Telegram getUpdates failed with HTTP 502",
-      }),
-    );
-    await vi.advanceTimersByTimeAsync(1000);
-    await runtime.done;
+it("propagates getUpdates 409 responses to the parent", async () => {
+  const runtime = createRuntime([
+    errorPoll(409, "Conflict: terminated by other getUpdates request"),
+  ]);
 
-    expect(runtime.calls).toHaveLength(2);
-  });
-
-  it.each([401, 409])("propagates getUpdates %s responses to the parent", async (status) => {
-    const runtime = createRuntime([
-      jsonResponse(status, {
-        ok: false,
-        error_code: status,
-        description:
-          status === 401 ? "Unauthorized" : "Conflict: terminated by other getUpdates request",
-      }),
-    ]);
-
-    await expect(runtime.done).rejects.toThrow(
-      status === 401 ? "Unauthorized" : "Conflict: terminated by other getUpdates request",
-    );
-    expect(runtime.messages).toContainEqual(
-      expect.objectContaining({ type: "poll-error", errorCode: status }),
-    );
-  });
+  await expect(runtime.done).rejects.toThrow("Conflict: terminated by other getUpdates request");
+  expectMessage(runtime.messages, { type: "poll-error", errorCode: 409 });
 });

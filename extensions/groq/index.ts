@@ -1,42 +1,45 @@
-// Groq plugin entrypoint registers its OpenClaw integration.
-import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import { createProviderApiKeyAuthMethod } from "openclaw/plugin-sdk/provider-auth-api-key";
-import { groqMediaUnderstandingProvider } from "./media-understanding-provider.js";
+import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
+import { defineSingleProviderPluginEntry } from "openclaw/plugin-sdk/provider-entry";
+import { transcribeOpenAiCompatibleAudio } from "openclaw/plugin-sdk/provider-http";
+import { createPayloadPatchStreamWrapper } from "openclaw/plugin-sdk/provider-stream-shared";
+import manifest from "./openclaw.plugin.json" with { type: "json" };
 
-const GROQ_DEFAULT_MODEL_REF = "groq/llama-3.3-70b-versatile";
+const DEFAULT_GROQ_AUDIO_BASE_URL = "https://api.groq.com/openai/v1";
+const DEFAULT_GROQ_AUDIO_MODEL = "whisper-large-v3-turbo";
 
-export default definePluginEntry({
+function wrapGroqParsedReasoning(streamFn: StreamFn | undefined): StreamFn {
+  return createPayloadPatchStreamWrapper(streamFn, ({ model, payload }) => {
+    if (model.id.startsWith("qwen/") && model.reasoning && payload.reasoning_effort !== "none") {
+      payload.reasoning_format = "parsed";
+    }
+  });
+}
+
+export default defineSingleProviderPluginEntry({
   id: "groq",
   name: "Groq Provider",
   description: "Bundled Groq provider plugin",
+  manifest,
+  provider: {
+    label: "Groq",
+    docsPath: "/providers/groq",
+    catalog: { liveModelDiscovery: true, discoveryMode: "strict" },
+    resolveRequestOutputTokens: (_model, _options, transportLimit) => transportLimit,
+    wrapStreamFn: (ctx) => wrapGroqParsedReasoning(ctx.streamFn),
+    wrapSimpleCompletionStreamFn: (ctx) => wrapGroqParsedReasoning(ctx.streamFn),
+  },
   register(api) {
-    api.registerProvider({
+    api.registerMediaUnderstandingProvider({
       id: "groq",
-      label: "Groq",
-      docsPath: "/providers/groq",
-      envVars: ["GROQ_API_KEY"],
-      auth: [
-        createProviderApiKeyAuthMethod({
-          providerId: "groq",
-          methodId: "api-key",
-          label: "Groq API key",
-          hint: "Fast OpenAI-compatible inference",
-          optionKey: "groqApiKey",
-          flagName: "--groq-api-key",
-          envVar: "GROQ_API_KEY",
-          promptMessage: "Enter Groq API key",
-          defaultModel: GROQ_DEFAULT_MODEL_REF,
-          wizard: {
-            choiceId: "groq-api-key",
-            choiceLabel: "Groq API key",
-            choiceHint: "Fast OpenAI-compatible inference",
-            groupId: "groq",
-            groupLabel: "Groq",
-            groupHint: "Fast OpenAI-compatible inference",
-          },
+      capabilities: ["audio"],
+      defaultModels: { audio: DEFAULT_GROQ_AUDIO_MODEL },
+      autoPriority: { audio: 20 },
+      transcribeAudio: (req) =>
+        transcribeOpenAiCompatibleAudio({
+          ...req,
+          defaultBaseUrl: DEFAULT_GROQ_AUDIO_BASE_URL,
+          defaultModel: DEFAULT_GROQ_AUDIO_MODEL,
         }),
-      ],
     });
-    api.registerMediaUnderstandingProvider(groqMediaUnderstandingProvider);
   },
 });

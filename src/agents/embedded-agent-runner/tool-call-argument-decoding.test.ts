@@ -1,56 +1,17 @@
-// Tool-call argument decoding tests cover HTML entity repair for model-emitted
-// tool arguments without corrupting invalid numeric entities.
 import { describe, expect, it } from "vitest";
-import {
-  createHtmlEntityToolCallArgumentDecodingWrapper,
-  decodeHtmlEntitiesInObject,
-} from "./tool-call-argument-decoding.js";
-
-describe("decodeHtmlEntitiesInObject", () => {
-  it("decodes valid HTML entities in nested tool arguments", () => {
-    expect(
-      decodeHtmlEntitiesInObject({
-        query: "Rock &amp; Roll &#65; &#39;ok&#39; &#x27;hex&#x27;",
-        emoji: "ok &#x1F600;",
-        args: ["--flag=&quot;value&quot;", "&lt;input&gt;"],
-        nested: { deep: "a &amp; b" },
-      }),
-    ).toEqual({
-      query: "Rock & Roll A 'ok' 'hex'",
-      emoji: "ok 😀",
-      args: ['--flag="value"', "<input>"],
-      nested: { deep: "a & b" },
-    });
-  });
-
-  it("passes through primitives and strings without entities", () => {
-    expect(decodeHtmlEntitiesInObject(42)).toBe(42);
-    expect(decodeHtmlEntitiesInObject(null)).toBe(null);
-    expect(decodeHtmlEntitiesInObject(true)).toBe(true);
-    expect(decodeHtmlEntitiesInObject(undefined)).toBe(undefined);
-    expect(decodeHtmlEntitiesInObject("plain string")).toBe("plain string");
-  });
-
-  it("preserves invalid numeric HTML entities", () => {
-    expect(
-      decodeHtmlEntitiesInObject({
-        query: "bad &#x110000; and &#9999999999; and &#xD800; and &#55296;",
-      }),
-    ).toEqual({
-      query: "bad &#x110000; and &#9999999999; and &#xD800; and &#55296;",
-    });
-  });
-});
+import { createHtmlEntityToolCallArgumentDecodingWrapper } from "./tool-call-argument-decoding.js";
 
 describe("createHtmlEntityToolCallArgumentDecodingWrapper", () => {
-  type DecodedMessage = { content: Array<{ arguments: { content: string } }> };
+  type DecodedMessage = { content: Array<{ arguments: Record<string, unknown> }> };
 
-  const buildSharedArgumentsAssistant = () => {
+  const buildSharedArgumentsAssistant = (
+    args: Record<string, unknown> = { content: "&amp;amp;" },
+  ) => {
     const toolCall = {
       type: "toolCall" as const,
       id: "call_1",
       name: "write",
-      arguments: { content: "&amp;amp;" },
+      arguments: args,
     };
     const assistant = { role: "assistant" as const, content: [toolCall] };
     const events = [
@@ -70,7 +31,7 @@ describe("createHtmlEntityToolCallArgumentDecodingWrapper", () => {
     return { assistant, baseStreamFn };
   };
 
-  const drive = async (baseStreamFn: never): Promise<DecodedMessage> => {
+  const drive = async (baseStreamFn: never, onEvent?: () => void): Promise<DecodedMessage> => {
     const wrapped = createHtmlEntityToolCallArgumentDecodingWrapper(baseStreamFn);
     const stream = wrapped({} as never, {} as never, {} as never) as unknown as {
       [Symbol.asyncIterator](): AsyncIterator<unknown>;
@@ -78,19 +39,34 @@ describe("createHtmlEntityToolCallArgumentDecodingWrapper", () => {
     };
     for await (const event of stream as AsyncIterable<unknown>) {
       void event;
+      onEvent?.();
     }
     return stream.result();
   };
 
-  it("decodes a shared tool-call arguments object exactly once, keyed by object identity, across its partial, message, and result()", async () => {
-    const { baseStreamFn } = buildSharedArgumentsAssistant();
+  it("decodes nested valid entities while preserving primitive and invalid numeric arguments", async () => {
+    const { baseStreamFn } = buildSharedArgumentsAssistant({
+      query: "Rock &amp; Roll &#65; &#39;ok&#39; &#x27;hex&#x27;",
+      emoji: "ok &#x1F600;",
+      args: ["--flag=&quot;value&quot;", "&lt;input&gt;", 42, true, null],
+      nested: JSON.parse(
+        '{"deep":"a &amp; b &mdash; &copy;","__proto__":{"note":"&lt;metadata&gt;"}}',
+      ),
+      invalid: "bad &#x110000; and &#9999999999; and &#xD800; and &#55296;",
+    });
 
     const finalMessage = await drive(baseStreamFn);
 
-    expect(finalMessage.content[0]?.arguments.content).toBe("&amp;");
+    expect(finalMessage.content[0]?.arguments).toEqual({
+      query: "Rock & Roll A 'ok' 'hex'",
+      emoji: "ok 😀",
+      args: ['--flag="value"', "<input>", 42, true, null],
+      nested: { deep: "a & b — ©", ["__proto__"]: { note: "<metadata>" } },
+      invalid: "bad &#x110000; and &#9999999999; and &#xD800; and &#55296;",
+    });
   });
 
-  it("decodes the same arguments object once even when it flows through two independent wrapper invocations (the guard spans wrapper instances, not a single stream)", async () => {
+  it("decodes shared arguments once across partials, results, and wrapper invocations", async () => {
     const { assistant, baseStreamFn } = buildSharedArgumentsAssistant();
     const secondStreamFn = (() => ({
       async *[Symbol.asyncIterator]() {
@@ -101,7 +77,9 @@ describe("createHtmlEntityToolCallArgumentDecodingWrapper", () => {
       },
     })) as never;
 
-    const first = await drive(baseStreamFn);
+    const first = await drive(baseStreamFn, () => {
+      expect(assistant.content[0]?.arguments.content).toBe("&amp;");
+    });
     const second = await drive(secondStreamFn);
 
     expect(first.content[0]?.arguments.content).toBe("&amp;");

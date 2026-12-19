@@ -1,18 +1,13 @@
-// Media Generation Core module implements catalog behavior.
-import { uniqueTrimmedStrings } from "./string.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { normalizeUniqueTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
 
-// Shared media-generation catalog contracts and static entry synthesis.
-
-/** Catalog kind for generated media model entries. */
 export type MediaGenerationCatalogKind =
   | "image_generation"
   | "video_generation"
   | "music_generation";
 
-/** Source for a media generation catalog entry. */
 export type MediaGenerationCatalogSource = "static" | "live" | "cache" | "configured";
 
-/** Media generation model catalog entry. */
 export type MediaGenerationCatalogEntry<TCapabilities = unknown> = {
   kind: MediaGenerationCatalogKind;
   provider: string;
@@ -30,7 +25,12 @@ export type MediaGenerationCatalogEntry<TCapabilities = unknown> = {
   warnings?: readonly string[];
 };
 
-/** Provider metadata used to synthesize static media generation catalog entries. */
+export type MediaGenerationCatalogModelEntry<TCapabilities = unknown> = {
+  label?: string;
+  capabilities?: TCapabilities;
+  modes?: readonly string[];
+};
+
 export type MediaGenerationCatalogProvider<TCapabilities = unknown> = {
   id: string;
   aliases?: readonly string[];
@@ -38,45 +38,55 @@ export type MediaGenerationCatalogProvider<TCapabilities = unknown> = {
   defaultModel?: string;
   models?: readonly string[];
   capabilities: TCapabilities;
+  capabilitiesByModel?: Readonly<Record<string, TCapabilities>>;
+  catalogByModel?: Readonly<Record<string, MediaGenerationCatalogModelEntry<TCapabilities>>>;
 };
 
-/** Return unique configured models with default model first when present. */
-function uniqueModels(provider: { defaultModel?: string; models?: readonly string[] }): string[] {
-  return uniqueTrimmedStrings([provider.defaultModel, ...(provider.models ?? [])]);
-}
-
-/** Synthesize static catalog entries from provider metadata. */
 export function synthesizeMediaGenerationCatalogEntries<TCapabilities>(params: {
   kind: MediaGenerationCatalogKind;
   provider: MediaGenerationCatalogProvider<TCapabilities>;
   modes?: readonly string[];
+  modesFromCapabilities?: (capabilities: TCapabilities) => readonly string[];
 }): Array<MediaGenerationCatalogEntry<TCapabilities>> {
-  const defaultModel = uniqueTrimmedStrings([params.provider.defaultModel])[0];
-  return uniqueModels(params.provider).map((model) => {
+  const defaultModel = normalizeOptionalString(params.provider.defaultModel);
+  return listMediaGenerationProviderModels(params.provider).map((model) => {
+    const modelCatalogEntry =
+      params.provider.catalogByModel && Object.hasOwn(params.provider.catalogByModel, model)
+        ? params.provider.catalogByModel[model]
+        : undefined;
+    const modelCapabilitiesOverride =
+      params.provider.capabilitiesByModel &&
+      Object.hasOwn(params.provider.capabilitiesByModel, model)
+        ? params.provider.capabilitiesByModel[model]
+        : undefined;
+    const capabilities =
+      modelCatalogEntry?.capabilities ?? modelCapabilitiesOverride ?? params.provider.capabilities;
     const entry: MediaGenerationCatalogEntry<TCapabilities> = {
       kind: params.kind,
       provider: params.provider.id,
       model,
       source: "static",
-      capabilities: params.provider.capabilities,
+      capabilities,
     };
-    if (params.provider.label) {
-      entry.label = params.provider.label;
+    const label = modelCatalogEntry?.label || params.provider.label;
+    if (label) {
+      entry.label = label;
     }
     if (model === defaultModel) {
       entry.default = true;
     }
-    if (params.modes) {
-      entry.modes = params.modes;
+    const modes =
+      modelCatalogEntry?.modes ?? params.modesFromCapabilities?.(capabilities) ?? params.modes;
+    if (modes) {
+      entry.modes = modes;
     }
     return entry;
   });
 }
 
-/** Return unique model ids exposed by a media generation provider. */
 export function listMediaGenerationProviderModels(provider: {
   defaultModel?: string;
   models?: readonly string[];
 }): string[] {
-  return uniqueModels(provider);
+  return normalizeUniqueTrimmedStringList([provider.defaultModel, ...(provider.models ?? [])]);
 }

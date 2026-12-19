@@ -1,107 +1,166 @@
-/** Shared bundle MCP catalog, runtime, and manager types. */
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { TSchema } from "typebox";
+import type {
+  CallToolResult,
+  GetPromptResult,
+  ListResourceTemplatesResult,
+  ListToolsResult,
+} from "@modelcontextprotocol/sdk/types.js";
+import type { SessionMcpStoreSource } from "../config/sessions/session-mcp-store-admission.js";
+import type { SessionToolOverrides } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { PluginManifestRegistry } from "../plugins/manifest-registry.types.js";
+import type { McpToolCatalog, McpToolCatalogDiagnostic } from "./agent-bundle-mcp-catalog.types.js";
 import type { AnyAgentTool } from "./tools/common.js";
 
-/** Materialized MCP tools plus diagnostics and cleanup handle for one run. */
+export type SessionMcpConfigReload = {
+  cfg: OpenClawConfig;
+  manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
+  reloadPlugins?: boolean;
+};
+
 export type BundleMcpToolRuntime = {
   tools: AnyAgentTool[];
+  appTools?: AnyAgentTool[];
   diagnostics?: readonly McpToolCatalogDiagnostic[];
+  restrictAppTools?: (tools: readonly AnyAgentTool[]) => void;
   dispose: () => Promise<void>;
 };
 
-/** Catalog metadata for one configured MCP server. */
-export type McpServerCatalog = {
-  serverName: string;
-  safeServerName?: string;
-  launchSummary: string;
-  toolCount: number;
-  resources?: {
-    listChanged?: boolean;
-  };
-  prompts?: {
-    listChanged?: boolean;
-  };
-  tools?: {
-    listChanged?: boolean;
-    filteredCount?: number;
-  };
-  requestTimeoutMs?: number;
-  supportsParallelToolCalls?: boolean;
-  toolFilter?: {
-    include?: string[];
-    exclude?: string[];
-  };
+export type RequesterMcpConnect = {
+  catalog: McpToolCatalog;
+  authorizedServerNames: readonly string[];
+  requesterListingKey?: string;
+  configFingerprint: string;
+  createExecute: (
+    serverName: string,
+    options?: { assertCurrent: () => void },
+  ) => AnyAgentTool["execute"] | undefined;
 };
 
-/** MCP tool entry after server-name sanitization and schema normalization. */
-export type McpCatalogTool = {
+type PreparedNativeMcpServerPolicy = {
   serverName: string;
   safeServerName: string;
-  toolName: string;
-  title?: string;
-  description?: string;
-  inputSchema: TSchema;
-  fallbackDescription: string;
+  allowedTools: string[];
+  deniedTools: string[];
 };
 
-/** Complete tool catalog for a session-scoped MCP runtime. */
-export type McpToolCatalog = {
-  version: number;
-  generatedAt: number;
-  servers: Record<string, McpServerCatalog>;
-  tools: McpCatalogTool[];
-  diagnostics?: readonly McpToolCatalogDiagnostic[];
+export type PreparedNativeMcpPolicy = {
+  servers: Record<string, PreparedNativeMcpServerPolicy>;
 };
 
-export type McpToolCatalogDiagnostic = {
-  serverName: string;
-  safeServerName: string;
-  launchSummary: string;
-  message: string;
+export type McpRequestOptions = {
+  failureBackoff?: "track" | "ignore";
+  _meta?: Record<string, unknown>;
 };
 
-/** Live MCP runtime bound to one session/workspace. */
+export type SessionMcpRequesterScope = {
+  requesterSenderId: string;
+  agentAccountId?: string;
+  messageChannel?: string;
+};
+
+export type McpAppRequesterIdentity = { kind: "gateway-profile"; profileId: string };
+
 export type SessionMcpRuntime = {
+  appRequester?: McpAppRequesterIdentity;
   sessionId: string;
   sessionKey?: string;
   workspaceDir: string;
+  agentDir?: string;
   configFingerprint: string;
+  requesterScope?: SessionMcpRequesterScope;
+  requesterConnect?: RequesterMcpConnect;
+  isRequesterScopedServer?: (serverName: string) => boolean;
+  canReadLocalFiles?: (serverName: string) => boolean;
+  mcpAppsEnabled?: boolean;
+  assertOwnerCurrent?: () => void;
+  mcpAppModelContextRevoked?: boolean;
   createdAt: number;
   lastUsedAt: number;
   activeLeases?: number;
   acquireLease?: () => () => void;
-  /** Lists tools if needed and may connect MCP transports. */
+  readonly retiredCatalog?: McpToolCatalog;
   getCatalog: () => Promise<McpToolCatalog>;
-  /** Returns the cached catalog only; must not start runtimes, connect transports, or issue tools/list. */
   peekCatalog: () => McpToolCatalog | null;
+  getServerRequestTimeoutMs?: (serverName: string) => number | undefined;
   markUsed: () => void;
-  callTool: (serverName: string, toolName: string, input: unknown) => Promise<CallToolResult>;
-  listResources?: (serverName: string) => Promise<unknown>;
-  readResource?: (serverName: string, uri: string) => Promise<unknown>;
+  callTool: (
+    serverName: string,
+    toolName: string,
+    input: unknown,
+    options?: { _meta?: Record<string, unknown>; assertCurrent?: () => void },
+  ) => Promise<CallToolResult>;
+  listTools?: (serverName: string, params?: { cursor?: string }) => Promise<ListToolsResult>;
+  listResources?: (serverName: string, options?: McpRequestOptions) => Promise<unknown>;
+  readResource?: (serverName: string, uri: string, options?: McpRequestOptions) => Promise<unknown>;
+  listResourceTemplates?: (
+    serverName: string,
+    params?: { cursor?: string },
+  ) => Promise<ListResourceTemplatesResult>;
   listPrompts?: (serverName: string) => Promise<unknown>;
-  getPrompt?: (serverName: string, name: string, args?: Record<string, string>) => Promise<unknown>;
+  getPrompt?: (
+    serverName: string,
+    name: string,
+    args?: Record<string, string>,
+  ) => Promise<GetPromptResult>;
+  joinCleanup?: () => Promise<void>;
   dispose: () => Promise<void>;
 };
 
-/** Manager for session-scoped MCP runtimes and their idle lifecycle. */
+export type SessionMcpRuntimeLease = {
+  runtime: SessionMcpRuntime;
+  releaseLease: () => void;
+  retireUnusedServers?: (retainedServerNames: ReadonlySet<string>) => Promise<void>;
+};
+
+export type RequesterScopedMcpRuntimeHandle = SessionMcpRuntimeLease & {
+  advertisedCatalogConfigFingerprint: string;
+};
+
 export type SessionMcpRuntimeManager = {
-  getOrCreate: (params: {
+  acquire: (params: {
+    storeAdmission?: object;
     sessionId: string;
     sessionKey?: string;
+    agentId?: string;
     workspaceDir: string;
+    agentDir?: string;
     cfg?: OpenClawConfig;
-  }) => Promise<SessionMcpRuntime>;
-  bindSessionKey: (sessionKey: string, sessionId: string) => void;
+    manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
+    requesterSenderId?: string | null;
+    assertRequesterCurrent?: () => void;
+    agentAccountId?: string | null;
+    messageChannel?: string | null;
+    toolOverrides?: Pick<SessionToolOverrides, "mcpServers" | "mcpToolsDeny">;
+    toolDenylist?: string[];
+    includeServerNames?: ReadonlySet<string>;
+  }) => Promise<SessionMcpRuntimeLease>;
+  acquireRequesterScoped: (
+    params: Parameters<SessionMcpRuntimeManager["acquire"]>[0],
+  ) => Promise<RequesterScopedMcpRuntimeHandle | undefined>;
+  rememberAdvertisedScopedCatalog: (
+    handle: RequesterScopedMcpRuntimeHandle,
+    catalog: McpToolCatalog,
+  ) => void;
+  getAdvertisedScopedCatalog: (sessionId: string) => McpToolCatalog | null;
   resolveSessionId: (sessionKey: string) => string | undefined;
-  /** Looks up an existing runtime only; must not create runtimes or connect transports. */
   peekSession: (params: {
     sessionId?: string;
     sessionKey?: string;
   }) => SessionMcpRuntime | undefined;
+  captureSessionRetirement: (params: {
+    sessionId?: string;
+    sessionKey?: string;
+  }) => { sessionId: string; retire: (assertCurrent: () => void) => Promise<void> } | undefined;
+  captureStoreRetirement: (
+    sessionId: string,
+  ) => ((source: SessionMcpStoreSource) => Promise<void>) | undefined;
   disposeSession: (sessionId: string) => Promise<void>;
+  deferRetirement: (sessionId: string, opts?: { retainAcrossReuse?: boolean }) => boolean;
+  completeDeferredRetirement: (sessionId: string, runtime?: SessionMcpRuntime) => Promise<boolean>;
+  reloadConfig: (params: SessionMcpConfigReload) => Promise<void>;
   disposeAll: () => Promise<void>;
-  sweepIdleRuntimes: () => Promise<number>;
+  sweepIdleRuntimes: () => Promise<void>;
   listSessionIds: () => string[];
+  listRuntimeKeys: () => string[];
+  totalActiveLeasesForSession: (sessionId: string) => number;
 };

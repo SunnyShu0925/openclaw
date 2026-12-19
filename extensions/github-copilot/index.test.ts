@@ -1,520 +1,702 @@
-// Github Copilot tests cover index plugin behavior.
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { expectDefined } from "@openclaw/normalization-core";
 import {
   clearRuntimeAuthProfileStoreSnapshots,
   ensureAuthProfileStore,
   saveAuthProfileStore,
 } from "openclaw/plugin-sdk/agent-runtime";
-import { MAX_DATE_TIMESTAMP_MS, MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
+import { MAX_DATE_TIMESTAMP_MS } from "openclaw/plugin-sdk/number-runtime";
 import type {
   OpenClawConfig,
   OpenClawPluginApi,
   ProviderAuthResult,
-  ProviderCatalogResult,
-  UnifiedModelCatalogEntry,
 } from "openclaw/plugin-sdk/plugin-entry";
 import { createTestPluginApi } from "openclaw/plugin-sdk/plugin-test-api";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import {
-  runGitHubCopilotDeviceFlow,
-  setGitHubCopilotDeviceFlowFetchGuardForTesting,
-} from "./login.js";
+import type { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
+import { markdownToIR } from "openclaw/plugin-sdk/text-chunking";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runGitHubCopilotDeviceFlow } from "./login.js";
+import { CopilotRuntimeAuthError } from "./runtime-auth-error.js";
 
 const mocks = vi.hoisted(() => ({
-  githubCopilotLoginCommand: vi.fn(),
-  fetchWithSsrFGuard: vi.fn(async (params: { url: string; init?: RequestInit }) => ({
-    response: await fetch(params.url, params.init),
-    release: vi.fn(async () => {}),
-  })),
-  resolveCopilotApiToken: vi.fn(),
+  fetchWithSsrFGuard: vi.fn<typeof fetchWithSsrFGuard>(),
+  resolveCopilotRuntimeAuth: vi.fn(),
+  resolveCopilotStarterModel: vi.fn(async () => "github-copilot/claude-sonnet-5"),
 }));
-
-vi.mock("openclaw/plugin-sdk/ssrf-runtime", async () => {
-  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/ssrf-runtime")>(
-    "openclaw/plugin-sdk/ssrf-runtime",
-  );
-  return {
-    ...actual,
-    fetchWithSsrFGuard: mocks.fetchWithSsrFGuard,
-  };
-});
-
+vi.mock("openclaw/plugin-sdk/ssrf-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/ssrf-runtime")>()),
+  fetchWithSsrFGuard: mocks.fetchWithSsrFGuard,
+}));
 vi.mock("./register.runtime.js", () => ({
   DEFAULT_COPILOT_API_BASE_URL: "https://api.githubcopilot.test",
-  resolveCopilotApiToken: mocks.resolveCopilotApiToken,
-  githubCopilotLoginCommand: mocks.githubCopilotLoginCommand,
+  resolveCopilotRuntimeAuth: mocks.resolveCopilotRuntimeAuth,
+  resolveCopilotStarterModel: mocks.resolveCopilotStarterModel,
   fetchCopilotUsage: vi.fn(),
 }));
-
 import plugin from "./index.js";
+import {
+  interactiveContext,
+  registerProviderWithPluginConfig,
+  requireAuthMethod,
+} from "./provider.test-support.js";
 
+const {
+  resolveCopilotRuntimeAuth: runtimeAuth,
+  resolveCopilotStarterModel: starterModel,
+  fetchWithSsrFGuard: guard,
+} = mocks;
+const ID = "github-copilot",
+  PROFILE = "github-copilot:github",
+  STARTER = "github-copilot/claude-sonnet-5";
 const tempDirs: string[] = [];
-type RegisteredMemoryEmbeddingProvider = Parameters<
-  OpenClawPluginApi["registerMemoryEmbeddingProvider"]
->[0];
-type RegisteredProvider = Parameters<OpenClawPluginApi["registerProvider"]>[0];
-type GithubCopilotTestProvider = RegisteredProvider & {
-  auth: Array<{
-    run: (ctx: unknown) => Promise<ProviderAuthResult | null>;
-    runNonInteractive: (ctx: unknown) => Promise<OpenClawConfig | null>;
-  }>;
-  catalog: {
-    run: (ctx: unknown) => Promise<ProviderCatalogResult>;
-  };
-  resolveThinkingProfile: NonNullable<RegisteredProvider["resolveThinkingProfile"]>;
-};
-type GithubCopilotTestModelCatalogProvider = {
-  liveCatalog: (ctx: unknown) => Promise<readonly UnifiedModelCatalogEntry[] | null | undefined>;
-};
-
+let provider: ReturnType<typeof registerProviderWithPluginConfig>;
+beforeEach(() => {
+  provider = registerProviderWithPluginConfig({});
+  guard.mockImplementation(async (params) => ({
+    response: await fetch(params.url, params.init),
+    finalUrl: params.url,
+    release: vi.fn(async () => {}),
+  }));
+});
 afterEach(async () => {
+  vi.useRealTimers();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
-  setGitHubCopilotDeviceFlowFetchGuardForTesting(null);
   clearRuntimeAuthProfileStoreSnapshots();
   await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
 });
-
 afterAll(() => {
   vi.doUnmock("./register.runtime.js");
   vi.resetModules();
 });
 
+const tokenProfile = (token: string) => ({ type: "token" as const, provider: ID, token });
+const oauthProfile = (enterpriseUrl?: string) => ({
+  type: "oauth" as const,
+  provider: ID,
+  access: "short-lived-copilot-token",
+  refresh: "durable-github-token",
+  expires: Date.now() + 60_000,
+  ...(enterpriseUrl ? { enterpriseUrl } : {}),
+});
+const copilotConfig = <T>(settings: T) => ({ models: { providers: { [ID]: settings } } });
+const domainOf = (config?: Partial<OpenClawConfig> | ProviderAuthResult["configPatch"] | null) =>
+  config?.models?.providers?.[ID]?.params?.githubDomain;
+const storedToken = (token: string) => ({
+  profileId: PROFILE,
+  credential: tokenProfile(token),
+  secretStorage: { kind: "store", namePrefix: "GITHUB_COPILOT_TOKEN" },
+});
+function noCalls(...functions: unknown[]) {
+  for (const fn of functions) {
+    expect(fn).not.toHaveBeenCalled();
+  }
+}
 async function createAgentDir() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-github-copilot-test-"));
   tempDirs.push(dir);
   return dir;
 }
-
-function writeExistingCopilotTokenProfile(agentDir: string) {
-  saveAuthProfileStore(
-    {
-      version: 1,
-      profiles: {
-        "github-copilot:github": {
-          type: "token",
-          provider: "github-copilot",
-          token: "existing-token",
-        },
-      },
-    },
-    agentDir,
-    { filterExternalAuthProfiles: false, syncExternalCli: false },
-  );
-}
-
-function requireFirstMockArg<T>(
-  mock: { mock: { calls: Array<[T, ...unknown[]]> } },
-  label: string,
+function writeProfiles(
+  agentDir: string,
+  profiles: Parameters<typeof saveAuthProfileStore>[0]["profiles"],
 ) {
-  const [call] = mock.mock.calls;
-  if (!call) {
-    throw new Error(`Expected ${label}`);
-  }
-  return call[0];
+  saveAuthProfileStore({ version: 1, profiles }, agentDir, {
+    filterExternalAuthProfiles: false,
+    syncExternalCli: false,
+  });
 }
-
-function registerProviderAndCatalogWithPluginConfig(pluginConfig: Record<string, unknown>) {
-  const registerProviderMock = vi.fn<OpenClawPluginApi["registerProvider"]>();
-  const registerModelCatalogProviderMock =
-    vi.fn<OpenClawPluginApi["registerModelCatalogProvider"]>();
-
-  plugin.register(
-    createTestPluginApi({
-      id: "github-copilot",
-      name: "GitHub Copilot",
-      source: "test",
-      config: {},
-      pluginConfig,
-      runtime: {} as never,
-      registerProvider: registerProviderMock,
-      registerModelCatalogProvider: registerModelCatalogProviderMock,
-    }),
-  );
-
-  expect(registerProviderMock).toHaveBeenCalledTimes(1);
-  expect(registerModelCatalogProviderMock).toHaveBeenCalledTimes(1);
+const writeExisting = (dir: string) =>
+  writeProfiles(dir, { [PROFILE]: tokenProfile("existing-token") });
+const readToken = (dir: string) => ensureAuthProfileStore(dir).profiles[PROFILE];
+const mockRuntimeAuth = (apiKey: string, baseUrl: string) =>
+  runtimeAuth.mockResolvedValue({ apiKey, baseUrl });
+const modelRegistry = () => ({
+  getAll: vi.fn(() => []),
+  getAvailable: vi.fn(() => []),
+  find: vi.fn(() => undefined),
+  hasConfiguredAuth: vi.fn(() => false),
+});
+function catalogModel(
+  id: string,
+  limits = {},
+  extra = {},
+  supports: Record<string, unknown> | null = { streaming: true, tool_calls: true },
+) {
   return {
-    provider: requireFirstMockArg(
-      registerProviderMock,
-      "provider registration",
-    ) as GithubCopilotTestProvider,
-    modelCatalogProvider: requireFirstMockArg(
-      registerModelCatalogProviderMock,
-      "model catalog provider registration",
-    ) as GithubCopilotTestModelCatalogProvider,
+    id,
+    name: id,
+    model_picker_enabled: true,
+    policy: { state: "enabled" },
+    capabilities: { type: "chat", ...(supports ? { supports } : {}), limits },
+    ...extra,
   };
 }
-
-function registerProviderWithPluginConfig(pluginConfig: Record<string, unknown>) {
-  return registerProviderAndCatalogWithPluginConfig(pluginConfig).provider;
+function mockCatalog(data: unknown[]) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ data })),
+  );
+}
+function catalog(agentDir: string, config = {}, env = {}) {
+  return provider.catalog.run({ agentDir, config, env });
+}
+async function withDeviceTimers<T>(
+  run: (openUrl: (url: string) => Promise<void>) => T | Promise<T>,
+): Promise<T> {
+  vi.useFakeTimers();
+  try {
+    const { promise: ready, resolve: shown } = Promise.withResolvers<void>();
+    const pending = Promise.resolve(run(async () => shown()));
+    expect(await Promise.race([ready.then(() => true), pending.then(() => false)])).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    return await pending;
+  } finally {
+    vi.useRealTimers();
+  }
+}
+async function interactive(existing = false, index = 0, domain = "") {
+  const dir = await createAgentDir();
+  if (existing) {
+    writeExisting(dir);
+  }
+  const context = interactiveContext(dir);
+  const method = requireAuthMethod(provider.auth, index);
+  const prompter = {
+    confirm: vi.fn(async () => false),
+    text: vi.fn(async () => domain),
+    note: vi.fn(async (_message: string, _title?: string) => {}),
+  };
+  const run = (options = {}) => method.run({ ...context, prompter, openUrl: vi.fn(), ...options });
+  return {
+    dir,
+    prompter,
+    run,
+    login: (options = {}) => withDeviceTimers((openUrl) => run({ ...options, openUrl })),
+  };
+}
+async function onboard(token?: string, overrides = {}) {
+  const dir = await createAgentDir();
+  const runtime = { error: vi.fn(), exit: vi.fn() };
+  const method = requireAuthMethod(provider.auth, 0);
+  return {
+    dir,
+    runtime,
+    run: () =>
+      method.runNonInteractive({
+        authChoice: ID,
+        config: {},
+        baseConfig: {},
+        opts: token ? { githubCopilotToken: token } : {},
+        agentDir: dir,
+        toApiKeyCredential: vi.fn(),
+        runtime,
+        resolveApiKey: token
+          ? vi.fn(async () => ({ key: token, source: "flag" as const }))
+          : vi.fn(async () => null),
+        ...overrides,
+      }),
+  };
+}
+function deviceFetch(domain: string, accessToken: string) {
+  const responses = new Map<string, unknown>([
+    [
+      `https://${domain}/login/device/code`,
+      {
+        device_code: "device-code-stub",
+        user_code: "ABCD-1234",
+        verification_uri: `https://${domain}/login/device`,
+        expires_in: 900,
+        interval: 0,
+      },
+    ],
+    [
+      `https://${domain}/login/oauth/access_token`,
+      { access_token: accessToken, token_type: "bearer" },
+    ],
+  ]);
+  const fn = vi.fn(async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!responses.has(url)) {
+      throw new Error(`unexpected fetch in github-copilot device flow test: ${url}`);
+    }
+    return Response.json(responses.get(url));
+  });
+  vi.stubGlobal("fetch", fn);
+  return fn;
 }
 
 describe("github-copilot plugin", () => {
-  it("owns Claude replay thinking cleanup", () => {
-    const provider = registerProviderWithPluginConfig({});
-    const messages = [
-      {
-        role: "assistant",
-        content: [
-          { type: "thinking", thinking: "private", thinkingSignature: "sig" },
-          { type: "redacted_thinking", data: "opaque" },
-          { type: "text", text: "visible" },
-        ],
-      },
-    ];
-
-    expect(provider.buildReplayPolicy?.({ modelId: "claude-haiku-4.5" } as never)).toEqual({
-      dropThinkingBlocks: true,
-    });
-    expect(
-      provider.sanitizeReplayHistory?.({
-        modelId: "claude-haiku-4.5",
-        messages,
-      } as never),
-    ).toEqual([
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "visible" }],
-      },
-    ]);
-    expect(
-      provider.sanitizeReplayHistory?.({
-        modelId: "gpt-5.4",
-        messages,
-      } as never),
-    ).toBe(messages);
-  });
-
   it("registers embedding provider", () => {
-    const registerMemoryEmbeddingProviderMock =
-      vi.fn<OpenClawPluginApi["registerMemoryEmbeddingProvider"]>();
-
-    plugin.register(
-      createTestPluginApi({
-        id: "github-copilot",
-        name: "GitHub Copilot",
-        source: "test",
-        config: {},
-        pluginConfig: {},
-        runtime: {} as never,
-        registerProvider: vi.fn(),
-        registerMemoryEmbeddingProvider: registerMemoryEmbeddingProviderMock,
-      }),
-    );
-
-    expect(registerMemoryEmbeddingProviderMock).toHaveBeenCalledTimes(1);
-    const adapter = requireFirstMockArg<RegisteredMemoryEmbeddingProvider>(
-      registerMemoryEmbeddingProviderMock,
-      "memory embedding provider registration",
-    );
-    expect(adapter.id).toBe("github-copilot");
+    const register = vi.fn<OpenClawPluginApi["registerEmbeddingProvider"]>();
+    plugin.register(createTestPluginApi({ registerEmbeddingProvider: register }));
+    expect(register).toHaveBeenCalledOnce();
+    expect(register.mock.calls[0]?.[0].id).toBe(ID);
   });
-
-  it("skips catalog discovery when plugin discovery is disabled", async () => {
-    const provider = registerProviderWithPluginConfig({ discovery: { enabled: false } });
-
-    const result = await provider.catalog.run({
-      config: {
-        plugins: {
-          entries: {
-            "github-copilot": {
-              config: {
-                discovery: { enabled: false },
-              },
-            },
-          },
+  it("normalizes legacy OAuth profiles without losing tenant metadata", async () => {
+    const credential = { ...oauthProfile("acme.ghe.com"), expires: 1 },
+      before = { ...credential };
+    await expect(provider.refreshOAuth?.(credential)).resolves.toEqual({
+      ...credential,
+      access: "durable-github-token",
+      expires: MAX_DATE_TIMESTAMP_MS,
+    });
+    expect(credential).toEqual(before);
+  });
+  it("rejects unsafe legacy OAuth tenants before formatting or refresh", async () => {
+    const credential = { ...oauthProfile("attacker.example"), expires: 1 };
+    expect(() => provider.formatApiKey?.(credential)).toThrow(/attacker\.example/);
+    await expect(provider.refreshOAuth?.(credential)).rejects.toThrow(/attacker\.example/);
+  });
+  it("owns unsupported legacy OAuth doctor guidance", async () => {
+    const store = { version: 1, profiles: { [PROFILE]: oauthProfile("attacker.example") } };
+    const hint = () => provider.buildAuthDoctorHint?.({ store, provider: ID, profileId: PROFILE });
+    expect(await hint()).toContain("unsupported enterprise domain");
+    store.profiles[PROFILE].enterpriseUrl = "acme.ghe.com";
+    expect(await hint()).toBeUndefined();
+  });
+  it("rejects unresolved integration SecretRefs before catalog or inference", async () => {
+    const config = copilotConfig({
+      request: {
+        headers: {
+          "Copilot-Integration-Id": { source: "env", provider: "default", id: "IDENTITY" },
         },
       },
-      agentDir: "/tmp/agent",
-      env: { GH_TOKEN: "gh_test_token" },
-      resolveProviderApiKey: () => ({ apiKey: "gh_test_token" }),
-    } as never);
-
-    expect(result).toBeNull();
-    expect(mocks.resolveCopilotApiToken).not.toHaveBeenCalled();
+    });
+    mockRuntimeAuth("github-source-token", "https://copilot-api.acme.ghe.com");
+    const fetchMock = vi.fn<typeof fetch>(),
+      streamFn = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      catalog(await createAgentDir(), config, { COPILOT_GITHUB_TOKEN: "github-source-token" }),
+    ).rejects.toMatchObject({ name: "UnresolvedSecretInputError" });
+    const model = { id: "claude-sonnet-5", provider: ID, api: "openai-responses" };
+    for (const wrap of [provider.wrapStreamFn, provider.wrapSimpleCompletionStreamFn]) {
+      const wrapped = wrap?.({ config, streamFn } as never);
+      expect(() => wrapped?.(model as never, { messages: [] }, {})).toThrow(
+        expect.objectContaining({ name: "UnresolvedSecretInputError" }),
+      );
+    }
+    noCalls(streamFn, fetchMock);
   });
-
-  it("exposes xhigh thinking for catalog-supported Copilot reasoning efforts", () => {
-    const provider = registerProviderWithPluginConfig({});
-
-    const profile = provider.resolveThinkingProfile({
-      provider: "github-copilot",
-      modelId: "claude-opus-4.7-1m-internal",
-      compat: { supportedReasoningEfforts: ["low", "medium", "high", "xhigh"] },
-    });
-
-    expect(profile?.levels.map((level) => level.id)).toContain("xhigh");
-  });
-
-  it("exposes max thinking for catalog-supported Copilot reasoning efforts", () => {
-    const provider = registerProviderWithPluginConfig({});
-
-    const profile = provider.resolveThinkingProfile({
-      provider: "github-copilot",
-      modelId: "claude-fable-5",
-      compat: { supportedReasoningEfforts: ["low", "medium", "high", "max"] },
-    });
-
-    expect(profile?.levels.map((level) => level.id)).toContain("max");
-  });
-
-  it("does not expose max for non-adaptive Claude Copilot models", () => {
-    const provider = registerProviderWithPluginConfig({});
-
-    const profile = provider.resolveThinkingProfile({
-      provider: "github-copilot",
-      modelId: "claude-opus-4-5",
-      compat: { supportedReasoningEfforts: ["low", "medium", "high", "max"] },
-    });
-
-    expect(profile?.levels.map((level) => level.id)).not.toContain("max");
-  });
-
-  it("exposes xhigh thinking for non-Claude Copilot models with catalog xhigh effort", () => {
-    // Regression for #59416: mini-family models (e.g. gpt-5.4-mini) are
-    // entitled to xhigh per live /models, but the static xhigh allowlist only
-    // contains gpt-5.4 and gpt-5.3-codex. When live metadata wins, the
-    // resolved compat must drive xhigh for these non-Claude ids as well.
-    const provider = registerProviderWithPluginConfig({});
-
-    const profile = provider.resolveThinkingProfile({
-      provider: "github-copilot",
-      modelId: "gpt-5.4-mini",
-      compat: { supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"] },
-    });
-
-    expect(profile?.levels.map((level) => level.id)).toContain("xhigh");
-  });
-
-  it("omits xhigh for non-Claude Copilot models whose catalog effort lacks it", () => {
-    // Negative half of the #59416 regression: live-first must not over-grant.
-    // gpt-5-mini reports only [low, medium, high] live, so xhigh must stay off
-    // even though the reporter asked for the whole mini family to gain it.
-    const provider = registerProviderWithPluginConfig({});
-
-    const profile = provider.resolveThinkingProfile({
-      provider: "github-copilot",
-      modelId: "gpt-5-mini",
-      compat: { supportedReasoningEfforts: ["low", "medium", "high"] },
-    });
-
-    expect(profile?.levels.map((level) => level.id)).not.toContain("xhigh");
-  });
-
-  it("uses live plugin config to re-enable discovery after startup disable", async () => {
-    mocks.resolveCopilotApiToken.mockResolvedValueOnce({
-      token: "copilot_api_token",
-      baseUrl: "https://api.githubcopilot.live",
-    });
-    const provider = registerProviderWithPluginConfig({ discovery: { enabled: false } });
-
-    const result = await provider.catalog.run({
-      config: {
-        plugins: {
-          entries: {
-            "github-copilot": {
-              config: {
-                discovery: { enabled: true },
-              },
-            },
-          },
-        },
-      },
-      agentDir: "/tmp/agent",
-      env: { GH_TOKEN: "gh_test_token" },
-      resolveProviderApiKey: () => ({ apiKey: "gh_test_token" }),
-    } as never);
-
-    expect(mocks.resolveCopilotApiToken).toHaveBeenCalledWith({
-      githubToken: "gh_test_token",
-      env: { GH_TOKEN: "gh_test_token" },
-    });
-    expect(result).toEqual({
-      provider: {
-        baseUrl: "https://api.githubcopilot.live",
-        models: [],
-      },
-    });
-  });
-
-  it("dual-publishes unified live catalog rows with existing discovery semantics", async () => {
-    mocks.resolveCopilotApiToken.mockResolvedValueOnce({
-      token: "copilot_api_token",
-      baseUrl: "https://api.githubcopilot.live",
-    });
-    const { modelCatalogProvider } = registerProviderAndCatalogWithPluginConfig({
-      discovery: { enabled: false },
-    });
-
-    const result = await modelCatalogProvider.liveCatalog({
-      config: {
-        plugins: {
-          entries: {
-            "github-copilot": {
-              config: {
-                discovery: { enabled: true },
-              },
-            },
-          },
-        },
-      },
-      agentDir: "/tmp/agent",
-      env: { GH_TOKEN: "gh_test_token" },
-      resolveProviderApiKey: () => ({ apiKey: "gh_test_token" }),
-      resolveProviderAuth: () => ({
-        apiKey: "gh_test_token",
-        mode: "token",
-        source: "env",
-      }),
-    } as never);
-
-    expect(mocks.resolveCopilotApiToken).toHaveBeenCalledWith({
-      githubToken: "gh_test_token",
-      env: { GH_TOKEN: "gh_test_token" },
-    });
-    expect(result).toEqual([]);
-  });
-
-  it("offers to reuse an existing token profile during interactive onboarding", async () => {
-    const provider = registerProviderWithPluginConfig({});
-    const method = provider.auth[0];
-    const agentDir = await createAgentDir();
-    writeExistingCopilotTokenProfile(agentDir);
-    const prompter = {
-      confirm: vi.fn(async () => false),
-      note: vi.fn(),
+  it("keeps secret headers sealed and sends public identity through stream wrappers", async () => {
+    const auth = {
+      apiKey: "github-source-token",
+      baseUrl: "https://api.individual.githubcopilot.com",
     };
-
-    const result = await method.run({
-      config: {},
-      env: {},
-      agentDir,
-      workspaceDir: "/tmp/workspace",
-      prompter,
-      runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
-      opts: {},
+    runtimeAuth.mockResolvedValue(auth);
+    const prepare = (headers?: Record<string, string>) =>
+      provider.prepareRuntimeAuthV2({
+        capability: "chat",
+        config: {},
+        env: {},
+        provider: ID,
+        modelId: "gpt-5.4-mini",
+        model: { id: "gpt-5.4-mini", provider: ID, headers },
+        apiKey: auth.apiKey,
+        authMode: "token",
+      });
+    await expect(prepare()).resolves.toEqual(auth);
+    await expect(prepare({ "X-Opaque": "inline-header-credential" })).resolves.toEqual({
+      ...auth,
+      request: { headers: { "X-Opaque": "inline-header-credential" } },
+    });
+    const streamFn = vi.fn();
+    const wrapped = provider.wrapSimpleCompletionStreamFn?.({ config: {}, streamFn } as never);
+    void wrapped?.(
+      {
+        id: "gpt-5.4-mini",
+        provider: ID,
+        api: "openai-completions",
+        headers: { "X-Custom": "kept" },
+      } as never,
+      { messages: [] },
+      {},
+    );
+    expect(streamFn.mock.calls[0]?.[2]?.headers).toMatchObject({
+      "Openai-Organization": ID,
+      "Copilot-Integration-Id": "copilot-developer-cli",
+      "X-Custom": "kept",
+    });
+  });
+  it("isolates live catalogs by integration identity and excludes private headers", async () => {
+    const agentDir = await createAgentDir(),
+      registry = modelRegistry(),
+      observed: Headers[] = [];
+    writeExisting(agentDir);
+    mockRuntimeAuth("identity-catalog-token", "https://copilot-api.acme.ghe.com");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (_url, init) => {
+        const headers = new Headers(init?.headers);
+        observed.push(headers);
+        return Response.json({
+          data: [
+            catalogModel("gpt-5-mini", {
+              max_context_window_tokens:
+                headers.get("copilot-integration-id") === "vscode-chat" ? 100_000 : 200_000,
+            }),
+          ],
+        });
+      }),
+    );
+    for (const [identity, contextWindow] of [
+      ["vscode-chat", 100_000],
+      ["copilot-developer-cli", 200_000],
+    ] as const) {
+      const config = copilotConfig({
+        baseUrl: "https://copilot-api.acme.ghe.com",
+        models: [],
+        headers: { "copilot-integration-id": identity, "X-Private-Header": "not-for-catalog" },
+      });
+      const result = await catalog(agentDir, config, {
+        COPILOT_GITHUB_TOKEN: "identity-catalog-token",
+      });
+      expect(result && "provider" in result ? result.provider.models : []).toMatchObject([
+        { id: "gpt-5-mini", contextWindow },
+      ]);
+      const context = {
+        config,
+        agentDir,
+        modelRegistry: registry,
+        provider: ID,
+        modelId: "gpt-5-mini",
+        authProfileId: PROFILE,
+      };
+      await provider.prepareDynamicModel(context);
+      expect(provider.resolveDynamicModel(context)).toMatchObject({
+        id: "gpt-5-mini",
+        contextWindow,
+      });
+    }
+    expect(observed).toHaveLength(2);
+    expect(observed.every((headers) => !headers.has("x-private-header"))).toBe(true);
+  });
+  it.each([
+    [undefined, "github.com", undefined],
+    ["acme.ghe.com", "override.ghe.com", "override.ghe.com"],
+  ])(
+    "discovers OAuth tenant %s with effective domain %s",
+    async (tenant, expectedDomain, override) => {
+      const dir = await createAgentDir();
+      writeProfiles(dir, {
+        "github-copilot:first": tokenProfile("first-token"),
+        "github-copilot:preferred": oauthProfile(tenant),
+      });
+      mockRuntimeAuth("preferred-copilot-token", "https://api.githubcopilot.preferred");
+      mockCatalog([
+        catalogModel("gpt-5.4", { max_context_window_tokens: 200_000, max_output_tokens: 64_000 }),
+      ]);
+      const env = override ? { COPILOT_GITHUB_DOMAIN: override } : {};
+      const result = await catalog(
+        dir,
+        {
+          auth: { order: { [ID]: ["github-copilot:preferred"] } },
+          ...copilotConfig({
+            baseUrl: "https://api.githubcopilot.com",
+            models: [],
+            params: { githubDomain: "other.ghe.com" },
+          }),
+        },
+        env,
+      );
+      expect(runtimeAuth).toHaveBeenCalledWith({
+        githubToken: "durable-github-token",
+        env,
+        githubDomain: expectedDomain,
+      });
+      expect(
+        result && "provider" in result ? result.provider.models.map(({ id }) => id) : [],
+      ).toEqual(["gpt-5.4"]);
+    },
+  );
+  it("ignores generic GITHUB_TOKEN during catalog discovery", async () => {
+    expect(await catalog(await createAgentDir(), {}, { GITHUB_TOKEN: "generic-token" })).toBeNull();
+    noCalls(runtimeAuth);
+  });
+  it("rejects unavailable direct SecretRefs without ambient fallback", async () => {
+    const config = copilotConfig({
+      apiKey: { source: "env", provider: "default", id: "OPENCLAW_MISSING_COPILOT_CATALOG_TOKEN" },
+    });
+    await expect(
+      catalog(await createAgentDir(), config, { COPILOT_GITHUB_TOKEN: "ambient-token" }),
+    ).rejects.toThrow("models.providers.github-copilot.apiKey");
+    noCalls(runtimeAuth, guard);
+  });
+  it("filters hidden and disabled models without excluding chat-only models", async () => {
+    mockRuntimeAuth("catalog-policy-token", "https://api.githubcopilot.policy-test");
+    mockCatalog([
+      catalogModel(
+        "eligible",
+        { max_context_window_tokens: 200_000, max_output_tokens: 64_000 },
+        { model_picker_category: "versatile" },
+      ),
+      catalogModel("disabled", {}, { policy: { state: "disabled" } }),
+      catalogModel("hidden", {}, { model_picker_enabled: false }),
+      catalogModel(
+        "chat-only",
+        {},
+        { capabilities: { type: "chat", supports: { streaming: false, tool_calls: false } } },
+      ),
+    ]);
+    const result = await catalog(
+      "/tmp/agent",
+      {},
+      { COPILOT_GITHUB_TOKEN: "catalog-source-token" },
+    );
+    expect(
+      result && "provider" in result ? result.provider.models.map(({ id }) => id) : [],
+    ).toEqual(["eligible", "chat-only"]);
+  });
+  it.each(["user", "models"])("records unavailable catalog attempts at %s", async (stage) => {
+    const dir = await createAgentDir();
+    writeExisting(dir);
+    runtimeAuth.mockReset();
+    if (stage === "user") {
+      runtimeAuth.mockRejectedValue(
+        new CopilotRuntimeAuthError({ reason: "http_error", status: 503 }),
+      );
+    } else {
+      mockRuntimeAuth("catalog-attempt-token", "https://api.githubcopilot.attempt-503");
+    }
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ data: [] }, { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await catalog(dir);
+    expect(result?.outcomes).toEqual([{ provider: ID, profileId: PROFILE, status: "unavailable" }]);
+    expect(result && "providers" in result ? result.providers : undefined).toEqual({});
+    expect(runtimeAuth).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(stage === "user" ? 0 : 1);
+  });
+  it.each([true, false])(
+    "returns supplied credentials without login (credentialOnly=%s)",
+    async (credentialOnly) => {
+      const { dir, prompter, run } = await interactive(true);
+      const before = structuredClone(ensureAuthProfileStore(dir)),
+        openUrl = vi.fn();
+      const result = await run({
+        credentialOnly,
+        opts: { tokenProvider: ID, token: "supplied-setup-token" },
+        isRemote: true,
+        openUrl,
+        existingProfiles: undefined,
+      });
+      expect(result).toMatchObject({ profiles: [storedToken("supplied-setup-token")] });
+      if (credentialOnly) {
+        expect(result?.defaultModel).toBeUndefined();
+      } else {
+        expect(result?.defaultModel).toBeTruthy();
+      }
+      expect(ensureAuthProfileStore(dir)).toEqual(before);
+      noCalls(prompter.confirm, prompter.text, openUrl, runtimeAuth, starterModel);
+    },
+  );
+  it("keeps valid interactive auth when live discovery fails", async () => {
+    starterModel.mockRejectedValueOnce(new Error("catalog unavailable"));
+    const { run } = await interactive(true);
+    const result = await run({ secretInputMode: "plaintext" });
+    expect(result).toMatchObject({
+      profiles: [{ profileId: PROFILE, credential: tokenProfile("existing-token") }],
+      notes: [expect.stringContaining("authentication succeeded")],
+    });
+    expect(result?.defaultModel).toBeUndefined();
+  });
+  it.each([false, true])(
+    "isolates prepared metadata across profile fallback=%s",
+    async (fallback) => {
+      const dir = await createAgentDir();
+      const tokens = fallback ? ["test-auth-token", "test-token-placeholder"] : ["chosen", "first"];
+      const hosts = fallback ? ["profile", "direct"] : ["live", "first"];
+      const limits = fallback
+        ? [
+            [200_000, 150_000],
+            [1_050_000, 922_000],
+          ]
+        : [
+            [1_050_000, 922_000],
+            [400_000, 272_000],
+          ];
+      writeProfiles(dir, {
+        "github-copilot:first": tokenProfile(fallback ? tokens[0]! : tokens[1]!),
+        ...(!fallback ? { "github-copilot:selected": tokenProfile(tokens[0]!) } : {}),
+      });
+      const fetchMock = vi.fn();
+      for (const [i, token] of tokens.entries()) {
+        runtimeAuth.mockResolvedValueOnce({
+          apiKey: token,
+          baseUrl: `https://api.githubcopilot.${hosts[i]}`,
+        });
+        const model = catalogModel(
+          "gpt-5.6-sol",
+          {
+            max_context_window_tokens: limits[i]![0],
+            max_prompt_tokens: limits[i]![1],
+            max_output_tokens: 128_000,
+          },
+          {},
+          fallback
+            ? null
+            : { vision: true, reasoning_effort: ["none", "low", "medium", "high", "xhigh"] },
+        );
+        fetchMock.mockResolvedValueOnce(Response.json({ data: [model] }));
+      }
+      vi.stubGlobal("fetch", fetchMock);
+      const first = {
+        config: fallback
+          ? copilotConfig({
+              apiKey: tokens[1],
+              baseUrl: "https://api.githubcopilot.test",
+              models: [],
+            })
+          : {},
+        agentDir: dir,
+        provider: ID,
+        modelId: "gpt-5.6-sol",
+        modelRegistry: modelRegistry(),
+        authProfileId: fallback ? "github-copilot:first" : "github-copilot:selected",
+      } as Parameters<typeof provider.prepareDynamicModel>[0];
+      const second = {
+        ...first,
+        authProfileId: fallback ? undefined : "github-copilot:first",
+        ...(fallback ? { authProfileMode: "api_key" as const } : {}),
+      };
+      await provider.prepareDynamicModel(first);
+      await provider.prepareDynamicModel(second);
+      if (!fallback) {
+        expect(provider.preferRuntimeResolvedModel(first)).toBe(true);
+      }
+      for (const [i, context] of [first, second].entries()) {
+        expect(runtimeAuth).toHaveBeenNthCalledWith(i + 1, {
+          githubToken: tokens[i],
+          env: process.env,
+          githubDomain: "github.com",
+        });
+        expect(provider.resolveDynamicModel(context)).toMatchObject({
+          ...(!fallback ? { id: "gpt-5.6-sol", provider: ID, maxTokens: 128_000 } : {}),
+          baseUrl: `https://api.githubcopilot.${hosts[i]}`,
+          contextWindow: limits[i]![0],
+          contextTokens: limits[i]![1],
+        });
+      }
+    },
+  );
+  it("threads authority into the guarded device request", async () => {
+    const { run } = await interactive();
+    let current = true;
+    const dispatch = vi.fn();
+    guard.mockImplementation(async (params) => {
+      await Promise.resolve();
+      current = false;
+      params.beforeRequest?.();
+      dispatch();
+      throw new Error("Request dispatched after authority was revoked");
+    });
+    await expect(
+      run({
+        credentialOnly: true,
+        isRemote: true,
+        existingProfiles: undefined,
+        assertCurrent: () => {
+          if (!current) {
+            throw new Error("Login revoked");
+          }
+        },
+      }),
+    ).rejects.toThrow("Login revoked");
+    noCalls(dispatch);
+  });
+  it.each([
+    { index: 1, domain: "acme.ghe.com", existing: false, credentialOnly: true },
+    { index: 0, domain: "github.com", existing: true, credentialOnly: false },
+  ])(
+    "starts fresh $domain login without unauthorized stored credentials",
+    async ({ index, domain, existing, credentialOnly }) => {
+      const { prompter, login } = await interactive(existing, index, domain);
+      prompter.confirm.mockImplementation(async () => {
+        throw new Error("Login must not offer unauthorized stored credentials");
+      });
+      const fetchMock = deviceFetch(domain, "connected-token");
+      const result = await login({ credentialOnly, isRemote: true, existingProfiles: undefined });
+      expect(result?.profiles).toEqual([storedToken("connected-token")]);
+      expect(result?.defaultModel).toBe(credentialOnly ? undefined : STARTER);
+      expect(result?.configPatch).toEqual(
+        index === 1 ? copilotConfig({ params: { githubDomain: domain } }) : undefined,
+      );
+      expect(starterModel).toHaveBeenCalledTimes(credentialOnly ? 0 : 1);
+      expect(prompter.text).toHaveBeenCalledTimes(index);
+      noCalls(prompter.confirm, runtimeAuth);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
+  it.each([false, true])(
+    "forces a fresh login when changing tenant (public=%s)",
+    async (publicLogin) => {
+      const domain = publicLogin ? "github.com" : "acme.ghe.com",
+        token = publicLogin ? "public-fresh-token" : "tenant-fresh-token";
+      const { login, prompter } = await interactive(
+        true,
+        publicLogin ? 0 : 1,
+        publicLogin ? "" : "typed-tenant.ghe.com",
+      );
+      deviceFetch(domain, token);
+      const result = await login(
+        publicLogin
+          ? { config: copilotConfig({ params: { githubDomain: "acme.ghe.com" } }) }
+          : { env: { COPILOT_GITHUB_DOMAIN: domain }, secretInputMode: "plaintext" },
+      );
+      noCalls(prompter.confirm);
+      expect(result?.profiles[0]).toEqual(
+        publicLogin ? storedToken(token) : { profileId: PROFILE, credential: tokenProfile(token) },
+      );
+      expect(domainOf(result?.configPatch)).toBe(publicLogin ? undefined : domain);
+      if (publicLogin) {
+        const [message] = expectDefined(
+          prompter.note.mock.calls.find(([, title]) => title === "Authorize GitHub Copilot"),
+          "device-code note",
+        );
+        expect(markdownToIR(message, { linkify: false }).links.map(({ href }) => href)).toEqual([
+          "https://github.com/login/device",
+        ]);
+        expect(message).toContain("\nCode: ABCD-1234\n");
+        expect(
+          Object.hasOwn(result?.configPatch?.models?.providers?.[ID]?.params ?? {}, "githubDomain"),
+        ).toBe(true);
+      } else {
+        noCalls(prompter.text);
+      }
+    },
+  );
+  it("reuses the host-authorized reference for the same tenant", async () => {
+    const { run, prompter } = await interactive(true, 1, "acme.ghe.com");
+    const authorized: ProviderAuthResult["profiles"][number] = {
+      profileId: "github-copilot:authorized",
+      credential: {
+        type: "token",
+        provider: ID,
+        tokenRef: { source: "env", provider: "default", id: "AUTHORIZED_COPILOT_TOKEN" },
+      },
+    };
+    const result = await run({
+      env: { AUTHORIZED_COPILOT_TOKEN: "authorized-token" },
+      existingProfiles: [authorized],
+      config: copilotConfig({ params: { githubDomain: "acme.ghe.com" } }),
       secretInputMode: "plaintext",
-      allowSecretRefPrompt: false,
-      isRemote: false,
-      openUrl: vi.fn(),
-      oauth: { createVpsAwareHandlers: vi.fn() },
-    } as never);
-
+    });
     expect(prompter.confirm).toHaveBeenCalledWith({
       message: "GitHub Copilot auth already exists. Re-run login?",
       initialValue: false,
     });
-    expect(mocks.githubCopilotLoginCommand).not.toHaveBeenCalled();
-    expect(result).toEqual({
-      profiles: [
-        {
-          profileId: "github-copilot:github",
-          credential: {
-            type: "token",
-            provider: "github-copilot",
-            token: "existing-token",
-          },
-        },
-      ],
-      defaultModel: "github-copilot/claude-opus-4.7",
-    });
+    expect(result?.profiles).toEqual([authorized]);
+    expect(starterModel).toHaveBeenCalledWith(
+      expect.objectContaining({ githubToken: "authorized-token", githubDomain: "acme.ghe.com" }),
+    );
+    expect(domainOf(result?.configPatch)).toBe("acme.ghe.com");
   });
-
-  it("can refresh an existing token profile during interactive onboarding", async () => {
-    const provider = registerProviderWithPluginConfig({});
-    const method = provider.auth[0];
-    const agentDir = await createAgentDir();
-    writeExistingCopilotTokenProfile(agentDir);
-    const fetchMock = vi.fn(async (input: unknown, _init?: RequestInit) => {
-      const target =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input instanceof Request
-              ? input.url
-              : String(input);
-      if (target === "https://github.com/login/device/code") {
-        return new Response(
-          JSON.stringify({
-            device_code: "device-code-stub",
-            user_code: "ABCD-1234",
-            verification_uri: "https://github.com/login/device",
-            expires_in: 900,
-            interval: 0,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (target === "https://github.com/login/oauth/access_token") {
-        return new Response(
-          JSON.stringify({ access_token: "refreshed-token", token_type: "bearer" }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      throw new Error(`unexpected fetch in github-copilot refresh test: ${target}`);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    setGitHubCopilotDeviceFlowFetchGuardForTesting(async (params) => ({
-      response: await fetchMock(params.url, params.init),
-      finalUrl: params.url,
-      release: async () => {},
-    }));
-    const prompter = {
-      confirm: vi.fn(async () => true),
-      note: vi.fn(),
-    };
-    const isTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-    Object.defineProperty(process.stdin, "isTTY", {
-      configurable: true,
-      value: true,
-    });
-
-    try {
-      const result = await method.run({
-        config: {},
-        env: {},
-        agentDir,
-        workspaceDir: "/tmp/workspace",
-        prompter,
-        runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
-        opts: {},
-        secretInputMode: "plaintext",
-        allowSecretRefPrompt: false,
-        isRemote: false,
-        openUrl: vi.fn(),
-        oauth: { createVpsAwareHandlers: vi.fn() },
-      } as never);
-
-      expect(prompter.confirm).toHaveBeenCalledWith({
-        message: "GitHub Copilot auth already exists. Re-run login?",
-        initialValue: false,
-      });
-      expect(mocks.githubCopilotLoginCommand).not.toHaveBeenCalled();
-      if (!result) {
-        throw new Error("Expected GitHub Copilot auth result");
-      }
-      expect(result.profiles[0]?.credential).toEqual({
-        type: "token",
-        provider: "github-copilot",
-        token: "refreshed-token",
-      });
-    } finally {
-      vi.unstubAllGlobals();
-      if (isTtyDescriptor) {
-        Object.defineProperty(process.stdin, "isTTY", isTtyDescriptor);
-      } else {
-        delete (process.stdin as { isTTY?: boolean }).isTTY;
-      }
-    }
-  });
-
-  it("rejects unsafe GitHub device code lifetimes before polling", async () => {
-    const release = vi.fn(async () => {});
-    setGitHubCopilotDeviceFlowFetchGuardForTesting(async () => ({
+  it("rejects unsafe device-code lifetimes before polling", async () => {
+    const release = vi.fn(async () => {}),
+      showCode = vi.fn();
+    guard.mockImplementation(async () => ({
       response: new Response(
         '{"device_code":"device-code-stub","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":1e309,"interval":0}',
         { status: 200, headers: { "Content-Type": "application/json" } },
@@ -522,318 +704,130 @@ describe("github-copilot plugin", () => {
       finalUrl: "https://github.com/login/device/code",
       release,
     }));
-
-    const showCode = vi.fn();
     await expect(runGitHubCopilotDeviceFlow({ showCode })).rejects.toThrow(
       "GitHub device code response missing fields",
     );
-    expect(showCode).not.toHaveBeenCalled();
-    expect(release).toHaveBeenCalledTimes(1);
+    noCalls(showCode);
+    expect(release).toHaveBeenCalledOnce();
   });
-
-  it("rejects GitHub device code expiries outside the Date timestamp range before polling", async () => {
-    const release = vi.fn(async () => {});
-    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(MAX_DATE_TIMESTAMP_MS);
-    setGitHubCopilotDeviceFlowFetchGuardForTesting(async () => ({
-      response: new Response(
-        '{"device_code":"device-code-stub","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":1,"interval":0}',
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ),
-      finalUrl: "https://github.com/login/device/code",
-      release,
-    }));
-
-    const showCode = vi.fn();
-    try {
-      await expect(runGitHubCopilotDeviceFlow({ showCode })).rejects.toThrow(
-        "GitHub device code response missing fields",
+  it("does not persist a token when starter discovery fails", async () => {
+    starterModel.mockRejectedValueOnce(new Error("no eligible models"));
+    const { dir, run } = await onboard("ghu_invalid_for_catalog");
+    await expect(run()).rejects.toThrow("no eligible models");
+    expect(readToken(dir)).toBeUndefined();
+  });
+  it.each(["acme.ghe.com", "github.com"])(
+    "persists the effective onboarding domain %s",
+    async (domain) => {
+      vi.stubEnv("COPILOT_GITHUB_DOMAIN", domain);
+      const { dir, runtime, run } = await onboard(
+        "ghu_test123",
+        domain === "github.com"
+          ? { config: copilotConfig({ params: { githubDomain: "acme.ghe.com" } }) }
+          : {},
       );
-    } finally {
-      nowSpy.mockRestore();
-    }
-    expect(showCode).not.toHaveBeenCalled();
-    expect(release).toHaveBeenCalledTimes(1);
-  });
-
-  it("bounds oversized GitHub device polling intervals before waiting", async () => {
-    vi.useFakeTimers();
-    try {
-      const release = vi.fn(async () => {});
-      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-      let accessTokenPolls = 0;
-      setGitHubCopilotDeviceFlowFetchGuardForTesting(async (params) => {
-        if (params.url === "https://github.com/login/device/code") {
-          return {
-            response: new Response(
-              '{"device_code":"device-code-stub","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":3000010,"interval":3000000}',
-              { status: 200, headers: { "Content-Type": "application/json" } },
-            ),
-            finalUrl: params.url,
-            release,
-          };
-        }
-        accessTokenPolls += 1;
-        return {
-          response: new Response(
-            JSON.stringify(
-              accessTokenPolls === 1
-                ? { error: "authorization_pending" }
-                : { access_token: "refreshed-token", token_type: "bearer" },
-            ),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          ),
-          finalUrl: params.url,
-          release,
-        };
-      });
-
-      const flow = runGitHubCopilotDeviceFlow({ showCode: vi.fn(async () => {}) });
-      await vi.waitFor(() =>
-        expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), MAX_TIMER_TIMEOUT_MS),
-      );
-      await vi.advanceTimersByTimeAsync(MAX_TIMER_TIMEOUT_MS);
-      expect(accessTokenPolls).toBe(1);
-
-      await vi.advanceTimersByTimeAsync(3_000_000_000 - MAX_TIMER_TIMEOUT_MS);
-      await expect(flow).resolves.toEqual({
-        status: "authorized",
-        accessToken: "refreshed-token",
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("stores GitHub Copilot token from non-interactive onboarding", async () => {
-    const provider = registerProviderWithPluginConfig({});
-    const method = provider.auth[0];
-    const agentDir = await createAgentDir();
-    const runtime = { error: vi.fn(), exit: vi.fn() };
-
-    const result = await method.runNonInteractive({
-      authChoice: "github-copilot",
-      config: {},
-      baseConfig: {},
-      opts: { githubCopilotToken: "ghu_test\r\n123" },
-      runtime,
-      agentDir,
-      resolveApiKey: vi.fn(async () => ({
-        key: "ghu_test123",
-        source: "flag" as const,
-      })),
-      toApiKeyCredential: vi.fn(),
-    });
-
-    expect(runtime.error).not.toHaveBeenCalled();
-    expect(result?.auth?.profiles?.["github-copilot:github"]).toEqual({
-      provider: "github-copilot",
-      mode: "token",
-    });
-    expect(result?.agents?.defaults?.model).toEqual({
-      primary: "github-copilot/claude-opus-4.7",
-    });
-    expect(result?.agents?.defaults?.models?.["github-copilot/claude-opus-4.7"]).toStrictEqual({});
-
-    const profile = ensureAuthProfileStore(agentDir).profiles["github-copilot:github"];
-    expect(profile).toEqual({
-      type: "token",
-      provider: "github-copilot",
-      token: "ghu_test123",
-    });
-  });
-
-  it("stores env-backed token refs for non-interactive onboarding ref mode", async () => {
-    const provider = registerProviderWithPluginConfig({});
-    const method = provider.auth[0];
-    const agentDir = await createAgentDir();
-    const runtime = { error: vi.fn(), exit: vi.fn() };
-
-    const result = await method.runNonInteractive({
-      authChoice: "github-copilot",
+      const result = await run();
+      noCalls(runtime.error);
+      expect(domainOf(result)).toBe(domain === "github.com" ? undefined : domain);
+      if (domain !== "github.com") {
+        expect(result?.auth?.profiles?.[PROFILE]).toEqual({ provider: ID, mode: "token" });
+        expect(readToken(dir)).toEqual(tokenProfile("ghu_test123"));
+      }
+    },
+  );
+  it("stores env-backed references and preserves model fallbacks", async () => {
+    const { dir, runtime, run } = await onboard(undefined, {
       config: { agents: { defaults: { model: { fallbacks: ["openai/gpt-5.4"] } } } },
-      baseConfig: {},
       opts: { secretInputMode: "ref" },
-      runtime,
-      agentDir,
       resolveApiKey: vi.fn(async () => ({
         key: "ghu_from_env",
         source: "env" as const,
         envVarName: "COPILOT_GITHUB_TOKEN",
       })),
-      toApiKeyCredential: vi.fn(),
     });
-
-    expect(runtime.error).not.toHaveBeenCalled();
+    const result = await run();
+    noCalls(runtime.error);
     expect(result?.agents?.defaults?.model).toEqual({
       fallbacks: ["openai/gpt-5.4"],
-      primary: "github-copilot/claude-opus-4.7",
+      primary: STARTER,
     });
-
-    const profile = ensureAuthProfileStore(agentDir).profiles["github-copilot:github"];
-    expect(profile).toEqual({
+    expect(readToken(dir)).toEqual({
       type: "token",
-      provider: "github-copilot",
-      tokenRef: {
-        source: "env",
-        provider: "default",
-        id: "COPILOT_GITHUB_TOKEN",
-      },
+      provider: ID,
+      tokenRef: { source: "env", provider: "default", id: "COPILOT_GITHUB_TOKEN" },
     });
   });
-
-  it("falls back to GH_TOKEN during non-interactive onboarding", async () => {
-    const provider = registerProviderWithPluginConfig({});
-    const method = provider.auth[0];
-    const agentDir = await createAgentDir();
-    const runtime = { error: vi.fn(), exit: vi.fn() };
-    const resolveApiKey = vi.fn(async ({ envVar }: { envVar?: string }) =>
-      envVar === "GH_TOKEN"
-        ? {
-            key: "ghu_from_gh_token",
-            source: "env" as const,
-            envVarName: "GH_TOKEN",
-          }
-        : null,
-    );
-
-    const result = await method.runNonInteractive({
-      authChoice: "github-copilot",
-      config: {},
-      baseConfig: {},
-      opts: {},
-      runtime,
-      agentDir,
-      resolveApiKey,
-      toApiKeyCredential: vi.fn(),
+  it("ignores generic GITHUB_TOKEN during non-interactive onboarding", async () => {
+    const { dir, runtime, run } = await onboard(undefined, {
+      resolveApiKey: vi.fn(async ({ envVar }: { envVar?: string }) =>
+        envVar === "GITHUB_TOKEN"
+          ? { key: "generic-token", source: "env", envVarName: envVar }
+          : null,
+      ),
     });
-
-    expect(runtime.error).not.toHaveBeenCalled();
-    expect(resolveApiKey).toHaveBeenCalledTimes(2);
-    expect(resolveApiKey.mock.calls.map(([params]) => params)).toEqual([
-      {
-        provider: "github-copilot",
-        flagName: "--github-copilot-token",
-        envVar: "COPILOT_GITHUB_TOKEN",
-        envVarName: "COPILOT_GITHUB_TOKEN",
-        allowProfile: false,
-        required: false,
-      },
-      {
-        provider: "github-copilot",
-        flagName: "--github-copilot-token",
-        envVar: "GH_TOKEN",
-        envVarName: "GH_TOKEN",
-        allowProfile: false,
-        required: false,
-      },
-    ]);
-    expect(result?.auth?.profiles?.["github-copilot:github"]).toEqual({
-      provider: "github-copilot",
-      mode: "token",
-    });
-
-    const profile = ensureAuthProfileStore(agentDir).profiles["github-copilot:github"];
-    expect(profile).toEqual({
-      type: "token",
-      provider: "github-copilot",
-      token: "ghu_from_gh_token",
-    });
+    await expect(run()).rejects.toThrow("Missing --github-copilot-token");
+    noCalls(runtime.error, runtime.exit);
+    expect(ensureAuthProfileStore(dir).profiles).toEqual({});
   });
-
-  it("preserves an existing primary model during non-interactive onboarding", async () => {
-    const provider = registerProviderWithPluginConfig({});
-    const method = provider.auth[0];
-    const agentDir = await createAgentDir();
-    const runtime = { error: vi.fn(), exit: vi.fn() };
-
-    const result = await method.runNonInteractive({
-      authChoice: "github-copilot",
-      config: {
-        agents: {
-          defaults: {
-            model: {
-              primary: "github-copilot/gpt-5.4",
-              fallbacks: ["openai/gpt-5.4"],
-            },
-            models: {
-              "github-copilot/gpt-5.4": { label: "Existing" },
-            },
-          },
+  it("preserves an existing primary model", async () => {
+    mockRuntimeAuth("ghu_test", "https://api.individual.githubcopilot.com");
+    const config = {
+      agents: {
+        defaults: {
+          model: { primary: "github-copilot/gpt-5.4", fallbacks: ["openai/gpt-5.4"] },
+          models: { "github-copilot/gpt-5.4": { label: "Existing" } },
         },
       },
-      baseConfig: {},
-      opts: { githubCopilotToken: "ghu_test" },
-      runtime,
-      agentDir,
-      resolveApiKey: vi.fn(async () => ({
-        key: "ghu_test",
-        source: "flag" as const,
-      })),
-      toApiKeyCredential: vi.fn(),
-    });
-
-    expect(runtime.error).not.toHaveBeenCalled();
-    expect(result?.agents?.defaults?.model).toEqual({
-      primary: "github-copilot/gpt-5.4",
-      fallbacks: ["openai/gpt-5.4"],
-    });
-    expect(result?.agents?.defaults?.models).toEqual({
-      "github-copilot/gpt-5.4": { label: "Existing" },
+    };
+    const before = structuredClone(config),
+      { runtime, run } = await onboard("ghu_test", { config });
+    const result = await run();
+    noCalls(runtime.error, starterModel);
+    expect(result?.agents?.defaults?.model).toEqual(before.agents.defaults.model);
+    expect(result?.agents?.defaults?.models).toEqual(before.agents.defaults.models);
+    expect(runtimeAuth).toHaveBeenCalledWith({
+      githubToken: "ghu_test",
+      env: process.env,
+      githubDomain: "github.com",
+      config: before,
     });
   });
-
-  it("reuses an existing token profile during non-interactive onboarding", async () => {
-    const provider = registerProviderWithPluginConfig({});
-    const method = provider.auth[0];
-    const agentDir = await createAgentDir();
-    const runtime = { error: vi.fn(), exit: vi.fn() };
-    writeExistingCopilotTokenProfile(agentDir);
-
-    const result = await method.runNonInteractive({
-      authChoice: "github-copilot",
-      config: {},
-      baseConfig: {},
-      opts: {},
-      runtime,
-      agentDir,
-      resolveApiKey: vi.fn(async () => null),
-      toApiKeyCredential: vi.fn(),
+  it("does not overwrite stored auth after explicit-model validation fails", async () => {
+    runtimeAuth.mockRejectedValueOnce(new Error("invalid credential"));
+    const { dir, run } = await onboard("fresh-invalid-token", {
+      config: { agents: { defaults: { model: { primary: "github-copilot/gpt-5.4" } } } },
     });
-
-    expect(runtime.error).not.toHaveBeenCalled();
-    expect(result?.auth?.profiles?.["github-copilot:github"]).toEqual({
-      provider: "github-copilot",
-      mode: "token",
-    });
+    writeExisting(dir);
+    await expect(run()).rejects.toThrow("invalid credential");
+    expect(readToken(dir)).toMatchObject({ token: "existing-token" });
   });
-
-  it("does not emit a second missing-token error after ref-mode flag validation fails", async () => {
-    const provider = registerProviderWithPluginConfig({});
-    const method = provider.auth[0];
-    const agentDir = await createAgentDir();
-    const runtime = { error: vi.fn(), exit: vi.fn() };
-
-    const result = await method.runNonInteractive({
-      authChoice: "github-copilot",
-      config: {},
-      baseConfig: {},
-      opts: {
-        githubCopilotToken: "ghu_secret",
-        secretInputMode: "ref",
-      },
-      runtime,
-      agentDir,
-      resolveApiKey: vi.fn(async () => null),
-      toApiKeyCredential: vi.fn(),
+  it("reuses an existing non-interactive token", async () => {
+    const { dir, runtime, run } = await onboard();
+    writeExisting(dir);
+    const result = await run();
+    noCalls(runtime.error);
+    expect(result?.auth?.profiles?.[PROFILE]).toEqual({ provider: ID, mode: "token" });
+  });
+  it.each([
+    {
+      name: "flag without matching environment credential",
+      resolveApiKey: async () => null,
+      error:
+        "--github-copilot-token cannot be used with --secret-input-mode ref unless COPILOT_GITHUB_TOKEN is set in env. Set COPILOT_GITHUB_TOKEN and omit --github-copilot-token, or use --secret-input-mode plaintext.",
+    },
+    {
+      name: "environment credential without reference name",
+      resolveApiKey: async () => ({ key: "synthetic-credential", source: "env" as const }),
+      error:
+        '--secret-input-mode ref requires an explicit environment variable for provider "github-copilot".',
+    },
+  ])("rejects $name before persistence", async ({ resolveApiKey, error }) => {
+    const { dir, runtime, run } = await onboard(undefined, {
+      opts: { githubCopilotToken: "synthetic-credential", secretInputMode: "ref" },
+      resolveApiKey: vi.fn(resolveApiKey),
     });
-
-    expect(result).toBeNull();
-    expect(runtime.error).toHaveBeenCalledTimes(1);
-    expect(runtime.error).toHaveBeenCalledWith(
-      [
-        "--github-copilot-token cannot be used with --secret-input-mode ref unless COPILOT_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN is set in env.",
-        "Set one of those env vars and omit --github-copilot-token, or use --secret-input-mode plaintext.",
-      ].join("\n"),
-    );
+    await expect(run()).rejects.toThrow(error);
+    noCalls(runtime.error, runtime.exit);
+    expect(ensureAuthProfileStore(dir).profiles).toEqual({});
   });
 });

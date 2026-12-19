@@ -1,8 +1,7 @@
-import type { SessionUsageTimeSeries } from "../../../../src/shared/session-usage-timeseries-types.js";
 import type { SessionsUsageResult } from "../../../../src/shared/usage-types.js";
-import type { GatewayBrowserClient } from "../../api/gateway.ts";
+import type { SessionRequestClient } from "./session-capability.ts";
 
-type SessionRequestClient = Pick<GatewayBrowserClient, "request">;
+export type SessionUsageTarget = { key: string; agentId?: string };
 
 export type SessionUsageQuery = {
   startDate: string;
@@ -10,7 +9,18 @@ export type SessionUsageQuery = {
   scope: "instance" | "family";
   timeZone: "local" | "utc";
   agentId?: string;
+  creatorKey?: string;
+  query?: string;
+  selectedDays?: string[];
+  selectedSessions?: string[];
+  offset?: number;
+  sort?: "recent" | "tokens" | "cost" | "messages" | "errors";
+  sortDirection?: "asc" | "desc";
 };
+
+type SessionUsageRequestQuery =
+  | SessionUsageQuery
+  | (Omit<SessionUsageQuery, "startDate" | "endDate"> & { range: "all" | "30d" });
 
 function formatUtcOffset(timezoneOffsetMinutes: number): string {
   const offsetFromUtcMinutes = -timezoneOffsetMinutes;
@@ -28,45 +38,46 @@ export function buildSessionUsageDateParams(timeZone: "local" | "utc") {
     ? { mode: "utc" }
     : {
         mode: "specific",
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         utcOffset: formatUtcOffset(new Date().getTimezoneOffset()),
       };
 }
 
-function buildSessionUsageParams(query: SessionUsageQuery): Record<string, unknown> {
-  return {
-    startDate: query.startDate,
-    endDate: query.endDate,
-    ...(query.agentId ? { agentId: query.agentId } : { agentScope: "all" }),
-    ...buildSessionUsageDateParams(query.timeZone),
-    groupBy: query.scope,
-    includeHistorical: query.scope === "family",
-    limit: 1000,
-    includeContextWeight: true,
-  };
-}
-
 export function requestSessionUsage(
   client: SessionRequestClient,
-  query: SessionUsageQuery,
+  query: SessionUsageRequestQuery,
+  options?: {
+    key?: string;
+    projection?: "overview";
+    limit?: number;
+    includeContextWeight?: boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<SessionsUsageResult> {
-  return client.request<SessionsUsageResult>("sessions.usage", buildSessionUsageParams(query));
-}
-
-export function requestSessionUsageTimeSeries(
-  client: SessionRequestClient,
-  key: string,
-): Promise<SessionUsageTimeSeries | null> {
-  return client
-    .request<SessionUsageTimeSeries | undefined>("sessions.usage.timeseries", { key })
-    .then((result) => result ?? null);
-}
-
-export function requestSessionUsageLogs(
-  client: SessionRequestClient,
-  key: string,
-): Promise<{ logs?: unknown }> {
-  return client.request<{ logs?: unknown }>("sessions.usage.logs", {
-    key,
-    limit: 1000,
-  });
+  const key = options?.key;
+  const params = {
+    ...("range" in query
+      ? { range: query.range }
+      : { startDate: query.startDate, endDate: query.endDate }),
+    ...(query.agentId ? { agentId: query.agentId } : key ? {} : { agentScope: "all" }),
+    ...buildSessionUsageDateParams(query.timeZone),
+    ...(query.creatorKey ? { creatorKey: query.creatorKey } : {}),
+    groupBy: query.scope,
+    ...(key
+      ? { key, limit: 1 }
+      : {
+          limit: options?.limit ?? (options?.projection === "overview" ? 50 : 1000),
+          ...(options?.projection ? { projection: options.projection } : {}),
+          ...(query.query ? { query: query.query } : {}),
+          ...(query.selectedDays?.length ? { selectedDays: query.selectedDays } : {}),
+          ...(query.selectedSessions?.length ? { selectedSessions: query.selectedSessions } : {}),
+          ...(query.offset ? { offset: query.offset } : {}),
+          ...(query.sort ? { sort: query.sort } : {}),
+          ...(query.sortDirection ? { sortDirection: query.sortDirection } : {}),
+        }),
+    includeContextWeight: options?.includeContextWeight === true,
+  };
+  return options?.signal
+    ? client.request<SessionsUsageResult>("sessions.usage", params, { signal: options.signal })
+    : client.request<SessionsUsageResult>("sessions.usage", params);
 }

@@ -1,10 +1,16 @@
-// Msteams tests cover attachments plugin behavior.
+import {
+  useAttachmentTestTransport,
+  type AttachmentTestTransport,
+} from "./attachments/transport.test-support.js";
+const installAttachmentTestTransport = useAttachmentTestTransport();
+import { cloudFromName } from "@microsoft/teams.api";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { resolveRequestUrl } from "openclaw/plugin-sdk/request-url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginRuntime, SsrFPolicy } from "../runtime-api.js";
-import { readRemoteMediaResponse } from "./attachments.test-helpers.js";
-import { downloadMSTeamsAttachments } from "./attachments/download.js";
-import { resolveRequestUrl } from "./attachments/shared.js";
+import type { MSTeamsCloudName, PluginRuntime } from "../runtime-api.js";
+import { downloadMSTeamsAttachments as downloadAttachments } from "./attachments/download.js";
 import { setMSTeamsRuntime } from "./runtime.js";
+import { createMSTeamsTokenProvider } from "./sdk.js";
 
 const saveResponseMediaMock = vi.hoisted(() =>
   vi.fn(async (response: Response) => {
@@ -33,7 +39,6 @@ const createTestUrl = (pathSegment: string) => createUrlForHost(TEST_HOST, pathS
 const SAVED_PNG_PATH = "/tmp/saved.png";
 const SAVED_PDF_PATH = "/tmp/saved.pdf";
 const TEST_URL_IMAGE = createTestUrl("img");
-const TEST_URL_INLINE_IMAGE = createTestUrl("inline.png");
 const TEST_URL_DOC_PDF = createTestUrl("doc.pdf");
 const TEST_URL_FILE_DOWNLOAD = createTestUrl("dl");
 const TEST_URL_OUTSIDE_ALLOWLIST = "https://evil.test/img";
@@ -42,16 +47,6 @@ const CONTENT_TYPE_APPLICATION_PDF = "application/pdf";
 const CONTENT_TYPE_APPLICATION_ZIP = "application/zip";
 const CONTENT_TYPE_TEXT_HTML = "text/html";
 const CONTENT_TYPE_TEAMS_FILE_DOWNLOAD_INFO = "application/vnd.microsoft.teams.file.download.info";
-const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
-const MAX_REDIRECT_HOPS = 5;
-type RemoteMediaFetchParams = {
-  url: string;
-  maxBytes?: number;
-  filePathHint?: string;
-  ssrfPolicy?: SsrFPolicy;
-  fetchImpl?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
-};
-
 const detectMimeDefault = async () => CONTENT_TYPE_IMAGE_PNG;
 const saveMediaBufferDefault = async (
   _buffer: Buffer,
@@ -67,80 +62,27 @@ const saveMediaBufferDefault = async (
 });
 const detectMimeMock = vi.fn(detectMimeDefault);
 const saveMediaBufferMock = vi.fn(saveMediaBufferDefault);
-function isHostnameAllowedByPattern(hostname: string, pattern: string): boolean {
-  if (pattern.startsWith("*.")) {
-    const suffix = pattern.slice(2);
-    return suffix.length > 0 && hostname !== suffix && hostname.endsWith(`.${suffix}`);
-  }
-  return hostname === pattern;
-}
-
-function isUrlAllowedBySsrfPolicy(url: string, policy?: SsrFPolicy): boolean {
-  if (!policy?.hostnameAllowlist || policy.hostnameAllowlist.length === 0) {
-    return true;
-  }
-  const hostname = new URL(url).hostname.toLowerCase();
-  return policy.hostnameAllowlist.some((pattern) =>
-    isHostnameAllowedByPattern(hostname, pattern.toLowerCase()),
-  );
-}
-
-async function readRemoteMediaBufferWithRedirects(
-  params: RemoteMediaFetchParams,
-  requestInit?: RequestInit,
-) {
-  const fetchFn = params.fetchImpl ?? fetch;
-  let currentUrl = params.url;
-  for (let i = 0; i <= MAX_REDIRECT_HOPS; i += 1) {
-    if (!isUrlAllowedBySsrfPolicy(currentUrl, params.ssrfPolicy)) {
-      throw new Error(`Blocked hostname (not in allowlist): ${currentUrl}`);
-    }
-    const res = await fetchFn(currentUrl, { redirect: "manual", ...requestInit });
-    if (REDIRECT_STATUS_CODES.has(res.status)) {
-      const location = res.headers.get("location");
-      if (!location) {
-        throw new Error("redirect missing location");
-      }
-      currentUrl = new URL(location, currentUrl).toString();
-      continue;
-    }
-    return readRemoteMediaResponse(res, params);
-  }
-  throw new Error("too many redirects");
-}
-
-const readRemoteMediaBufferMock = vi.fn(async (params: RemoteMediaFetchParams) => {
-  return await readRemoteMediaBufferWithRedirects(params);
-});
-const saveRemoteMediaMock = vi.fn(async (params: RemoteMediaFetchParams) => {
-  const fetched = await readRemoteMediaBufferWithRedirects(params);
-  return await saveMediaBufferMock(
-    fetched.buffer,
-    fetched.contentType,
-    "inbound",
-    params.maxBytes,
-    params.filePathHint,
-  );
-});
-
 const runtimeStub = {
   media: {
     detectMime: detectMimeMock,
   },
   channel: {
     media: {
-      readRemoteMediaBuffer: readRemoteMediaBufferMock,
-      saveRemoteMedia: saveRemoteMediaMock,
-      saveResponseMedia: saveResponseMediaMock,
       saveMediaBuffer: saveMediaBufferMock,
     },
   },
 } as unknown as PluginRuntime;
 
-type DownloadAttachmentsParams = Parameters<typeof downloadMSTeamsAttachments>[0];
-type DownloadedMedia = Awaited<ReturnType<typeof downloadMSTeamsAttachments>>;
+type DownloadAttachmentsParams = Parameters<typeof downloadAttachments>[0] &
+  AttachmentTestTransport;
+type DownloadedMedia = Awaited<ReturnType<typeof downloadAttachments>>;
+
+function downloadMSTeamsAttachments({ fetchFn, resolveFn, ...params }: DownloadAttachmentsParams) {
+  installAttachmentTestTransport({ fetchFn, resolveFn });
+  return downloadAttachments(params);
+}
 type DownloadAttachmentsBuildOverrides = Partial<
-  Omit<DownloadAttachmentsParams, "attachments" | "maxBytes" | "allowHosts">
+  Omit<DownloadAttachmentsParams, "attachments" | "allowHosts">
 > &
   Pick<DownloadAttachmentsParams, "allowHosts">;
 type DownloadAttachmentsNoFetchOverrides = Partial<
@@ -149,18 +91,12 @@ type DownloadAttachmentsNoFetchOverrides = Partial<
   Pick<DownloadAttachmentsParams, "allowHosts">;
 type FetchFn = typeof fetch;
 type MSTeamsAttachments = DownloadAttachmentsParams["attachments"];
-type LabeledCase = { label: string };
 type FetchCallExpectation = { expectFetchCalled?: boolean };
-type DownloadedMediaExpectation = { path?: string; placeholder?: string };
+type DownloadedMediaExpectation = { path?: string; kind?: "image" | "document" };
 
 const DEFAULT_MAX_BYTES = 1024 * 1024;
 const DEFAULT_ALLOW_HOSTS = [TEST_HOST];
-const MEDIA_PLACEHOLDER_DOCUMENT = "<media:document>";
-const formatDocumentPlaceholder = (count: number) =>
-  count > 1 ? `${MEDIA_PLACEHOLDER_DOCUMENT} (${count} files)` : MEDIA_PLACEHOLDER_DOCUMENT;
-const IMAGE_ATTACHMENT = { contentType: CONTENT_TYPE_IMAGE_PNG, contentUrl: TEST_URL_IMAGE };
 const PNG_BUFFER = Buffer.from("png");
-const PNG_BASE64 = PNG_BUFFER.toString("base64");
 const PDF_BUFFER = Buffer.from("pdf");
 const createTokenProvider = (
   tokenOrResolver: string | ((scope: string) => string | Promise<string>) = "token",
@@ -170,10 +106,6 @@ const createTokenProvider = (
   ),
 });
 const asSingleItemArray = <T>(value: T) => [value];
-const withLabel = <T extends object>(label: string, fields: T): T & LabeledCase => ({
-  label,
-  ...fields,
-});
 const buildAttachment = <T extends Record<string, unknown>>(contentType: string, props: T) => ({
   contentType,
   ...props,
@@ -271,189 +203,254 @@ const expectSingleMedia = (media: DownloadedMedia, expected: DownloadedMediaExpe
   expectAttachmentMediaLength(media, 1);
   expectFirstMedia(media, expected);
 };
-const expectMediaBufferSaved = () => {
-  expect(
-    saveResponseMediaMock.mock.calls.length + saveMediaBufferMock.mock.calls.length,
-  ).toBeGreaterThan(0);
-};
 const expectFirstMedia = (media: DownloadedMedia, expected: DownloadedMediaExpectation) => {
   const first = media[0];
   if (expected.path !== undefined) {
     expect(first?.path).toBe(expected.path);
   }
-  if (expected.placeholder !== undefined) {
-    expect(first?.placeholder).toBe(expected.placeholder);
+  if (expected.kind !== undefined) {
+    expect(first?.kind).toBe(expected.kind);
   }
 };
-type AttachmentDownloadSuccessCase = LabeledCase & {
-  attachments: MSTeamsAttachments;
-  buildFetchFn?: () => unknown;
-  beforeDownload?: () => void;
-  assert?: (media: DownloadedMedia) => void;
-};
-type AttachmentAuthRetryScenario = {
-  attachmentUrl: string;
-  unauthStatus: number;
-  unauthBody: string;
-  overrides?: Omit<DownloadAttachmentsNoFetchOverrides, "tokenProvider">;
-};
-type AttachmentAuthRetryCase = LabeledCase & {
-  scenario: AttachmentAuthRetryScenario;
-  expectedMediaLength: number;
-  expectTokenFetch: boolean;
-};
-const ATTACHMENT_DOWNLOAD_SUCCESS_CASES: AttachmentDownloadSuccessCase[] = [
-  withLabel("downloads and stores image contentUrl attachments", {
-    attachments: asSingleItemArray(IMAGE_ATTACHMENT),
-    assert: (media) => {
-      expectFirstMedia(media, { path: SAVED_PNG_PATH });
-      expectMediaBufferSaved();
-    },
-  }),
-  withLabel("supports Teams file.download.info downloadUrl attachments", {
-    attachments: createTeamsFileDownloadInfoAttachments(),
-  }),
-  withLabel("downloads inline image URLs from html attachments", {
-    attachments: createHtmlImageAttachments([TEST_URL_INLINE_IMAGE]),
-  }),
-  withLabel("downloads non-image file attachments (PDF)", {
-    attachments: createPdfAttachments(TEST_URL_DOC_PDF),
-    buildFetchFn: () => createOkFetchMock(CONTENT_TYPE_APPLICATION_PDF, "pdf"),
-    beforeDownload: () => {
-      detectMimeMock.mockResolvedValueOnce(CONTENT_TYPE_APPLICATION_PDF);
-      saveMediaBufferMock.mockResolvedValueOnce({
-        id: "saved.pdf",
-        path: SAVED_PDF_PATH,
-        size: Buffer.byteLength(PDF_BUFFER),
-        contentType: CONTENT_TYPE_APPLICATION_PDF,
-      });
-    },
-    assert: (media) => {
-      expectSingleMedia(media, {
-        path: SAVED_PDF_PATH,
-        placeholder: formatDocumentPlaceholder(1),
-      });
-    },
-  }),
-];
-const ATTACHMENT_AUTH_RETRY_CASES: AttachmentAuthRetryCase[] = [
-  withLabel("retries with auth when the first request is unauthorized", {
-    scenario: {
-      attachmentUrl: IMAGE_ATTACHMENT.contentUrl,
-      unauthStatus: 401,
-      unauthBody: "unauthorized",
-      overrides: { authAllowHosts: [TEST_HOST] },
-    },
-    expectedMediaLength: 1,
-    expectTokenFetch: true,
-  }),
-  withLabel("skips auth retries when the host is not in auth allowlist", {
-    scenario: {
-      attachmentUrl: createUrlForHost(AZUREEDGE_HOST, "img"),
-      unauthStatus: 403,
-      unauthBody: "forbidden",
-      overrides: {
-        allowHosts: [AZUREEDGE_HOST],
-        authAllowHosts: [GRAPH_HOST],
-      },
-    },
-    expectedMediaLength: 0,
-    expectTokenFetch: false,
-  }),
-];
-const runAttachmentDownloadSuccessCase = async ({
-  attachments,
-  buildFetchFn,
-  beforeDownload,
-  assert,
-}: AttachmentDownloadSuccessCase) => {
-  const fetchFn = (buildFetchFn ?? (() => createOkFetchMock(CONTENT_TYPE_IMAGE_PNG)))();
-  beforeDownload?.();
-  const media = await downloadAttachmentsWithFetch(attachments, fetchFn);
-  expectSingleMedia(media);
-  assert?.(media);
-};
-const runAttachmentAuthRetryCase = async ({
-  scenario,
-  expectedMediaLength,
-  expectTokenFetch,
-}: AttachmentAuthRetryCase) => {
-  const tokenProvider = createTokenProvider();
-  const fetchMock = createAuthAwareImageFetchMock({
-    unauthStatus: scenario.unauthStatus,
-    unauthBody: scenario.unauthBody,
-  });
-  const media = await downloadAttachmentsWithFetch(
-    createImageAttachments(scenario.attachmentUrl),
-    fetchMock,
-    { tokenProvider, ...scenario.overrides },
-  );
-  expectAttachmentMediaLength(media, expectedMediaLength);
-  expectMockCallState(tokenProvider.getAccessToken, expectTokenFetch);
-};
-
 describe("msteams attachments", () => {
   beforeEach(() => {
     detectMimeMock.mockReset();
     detectMimeMock.mockImplementation(detectMimeDefault);
     saveMediaBufferMock.mockReset();
     saveMediaBufferMock.mockImplementation(saveMediaBufferDefault);
-    readRemoteMediaBufferMock.mockClear();
-    saveRemoteMediaMock.mockClear();
     saveResponseMediaMock.mockClear();
     setMSTeamsRuntime(runtimeStub);
   });
 
   describe("downloadMSTeamsAttachments", () => {
-    it.each<AttachmentDownloadSuccessCase>(ATTACHMENT_DOWNLOAD_SUCCESS_CASES)(
-      "$label",
-      runAttachmentDownloadSuccessCase,
-    );
-
-    it("stores inline data:image base64 payloads", async () => {
-      const media = await downloadMSTeamsAttachments(
-        buildDownloadParams([
-          ...createHtmlImageAttachments([`data:image/png;base64,${PNG_BASE64}`]),
-        ]),
+    it("supports Teams file.download.info downloadUrl attachments", async () => {
+      const media = await downloadAttachmentsWithFetch(
+        createTeamsFileDownloadInfoAttachments(),
+        createOkFetchMock(CONTENT_TYPE_IMAGE_PNG),
       );
-
       expectSingleMedia(media);
-      expectMediaBufferSaved();
     });
 
-    it("stores every inline data:image base64 payload", async () => {
-      const media = await downloadMSTeamsAttachments(
-        buildDownloadParams([
-          ...createHtmlImageAttachments([
-            `data:image/png;base64,${PNG_BASE64}`,
-            `data:image/png;base64,${PNG_BASE64}`,
-          ]),
-        ]),
-      );
+    it("preserves inline bytes and exact size limits with whitespace", async () => {
+      const payload = "Z E = =";
+      const data = Buffer.from("64", "hex");
+      const attachments = createHtmlImageAttachments([`data:image/png;base64,${payload}`]);
 
-      expectAttachmentMediaLength(media, 2);
-      expect(saveMediaBufferMock).toHaveBeenCalledTimes(2);
-    });
-
-    it("skips inline data:image payloads whose bytes sniff as non-image", async () => {
-      detectMimeMock.mockResolvedValueOnce(CONTENT_TYPE_APPLICATION_ZIP);
-
-      const media = await downloadMSTeamsAttachments(
-        buildDownloadParams([
-          ...createHtmlImageAttachments([`data:image/png;base64,${PNG_BASE64}`]),
-        ]),
-      );
-
-      expectAttachmentMediaLength(media, 0);
+      await expect(
+        downloadMSTeamsAttachments(buildDownloadParams(attachments, { maxBytes: data.length - 1 })),
+      ).resolves.toEqual([{ kind: "image" }]);
+      expect(detectMimeMock).not.toHaveBeenCalled();
       expect(saveMediaBufferMock).not.toHaveBeenCalled();
+
+      await expect(
+        downloadMSTeamsAttachments(buildDownloadParams(attachments, { maxBytes: data.length })),
+      ).resolves.toEqual([
+        { path: SAVED_PNG_PATH, contentType: CONTENT_TYPE_IMAGE_PNG, kind: "image" },
+      ]);
+      expect(saveMediaBufferMock).toHaveBeenCalledExactlyOnceWith(
+        data,
+        CONTENT_TYPE_IMAGE_PNG,
+        "inbound",
+        data.length,
+      );
     });
 
-    it.each<AttachmentAuthRetryCase>(ATTACHMENT_AUTH_RETRY_CASES)(
-      "$label",
-      runAttachmentAuthRetryCase,
+    it.each(["AA", "A!AA", "A\nA=="])(
+      "keeps malformed inline base64 %s pathless without consuming the budget",
+      async (payload) => {
+        const logger = { warn: vi.fn() };
+        await expect(
+          downloadMSTeamsAttachments(
+            buildDownloadParams(
+              createHtmlImageAttachments([
+                `data:image/png;base64,${payload}`,
+                "data:image/png;base64,AQID",
+              ]),
+              { maxBytes: 3, logger },
+            ),
+          ),
+        ).resolves.toEqual([
+          { kind: "image" },
+          { path: SAVED_PNG_PATH, contentType: CONTENT_TYPE_IMAGE_PNG, kind: "image" },
+        ]);
+        expect(detectMimeMock).toHaveBeenCalledOnce();
+        expect(saveMediaBufferMock.mock.calls.map(([data]) => data)).toEqual([
+          Buffer.from([1, 2, 3]),
+        ]);
+        expect(logger.warn).not.toHaveBeenCalled();
+      },
     );
 
-    it("preserves auth fallback when dispatcher-mode fetch returns a redirect", async () => {
+    it.each(["successful save", "MIME rejection", "MIME error", "save error"])(
+      "keeps the inline budget after %s and leaves room after cumulative rejection",
+      async (failure) => {
+        const logger = { warn: vi.fn() };
+        const error = new Error("inline processing failed");
+        if (failure === "MIME rejection") {
+          detectMimeMock.mockResolvedValueOnce(CONTENT_TYPE_APPLICATION_ZIP);
+        } else if (failure === "MIME error") {
+          detectMimeMock.mockRejectedValueOnce(error);
+        } else if (failure === "save error") {
+          saveMediaBufferMock.mockRejectedValueOnce(error);
+        }
+        const media = await downloadMSTeamsAttachments(
+          buildDownloadParams(
+            createHtmlImageAttachments([
+              "data:image/png;base64,aGVsbG8=",
+              "data:image/png;base64,QUJDRA==",
+              "data:image/png;base64,AQID",
+            ]),
+            { maxBytes: 8, logger },
+          ),
+        );
+
+        const savedImage = {
+          path: SAVED_PNG_PATH,
+          contentType: CONTENT_TYPE_IMAGE_PNG,
+          kind: "image",
+        };
+        expect(media).toEqual([
+          failure === "successful save" ? savedImage : { kind: "image" },
+          { kind: "image" },
+          savedImage,
+        ]);
+        expect(detectMimeMock).toHaveBeenCalledTimes(2);
+        expect(saveMediaBufferMock.mock.calls.map(([data]) => data)).toEqual(
+          failure === "successful save" || failure === "save error"
+            ? [Buffer.from("hello"), Buffer.from([1, 2, 3])]
+            : [Buffer.from([1, 2, 3])],
+        );
+        if (failure === "MIME error" || failure === "save error") {
+          expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+            "msteams inline attachment decode failed",
+            { error: error.message },
+          );
+        } else {
+          expect(logger.warn).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it("keeps captured inline bytes while a leading remote download is pending", async () => {
+      const started = createDeferred<void>();
+      const response = createDeferred<Response>();
+      const firstInline = createHtmlAttachment(buildHtmlImageTag("data:image/png;base64,AQID"));
+      const secondInline = createHtmlAttachment(buildHtmlImageTag("data:image/png;base64,BAUG"));
+      const fetchMock = vi.fn(async () => {
+        started.resolve();
+        return await response.promise;
+      });
+      const pending = downloadMSTeamsAttachments(
+        buildDownloadParams(
+          [...createPdfAttachments(TEST_URL_DOC_PDF), firstInline, secondInline],
+          { fetchFn: asFetchFn(fetchMock) },
+        ),
+      );
+
+      try {
+        await Promise.race([started.promise, pending]);
+        expect(fetchMock).toHaveBeenCalledOnce();
+        firstInline.content = buildHtmlImageTag("data:image/png;base64,BwgJ");
+        secondInline.content = buildHtmlImageTag("data:image/png;base64,CgsM");
+      } finally {
+        response.resolve(createBufferResponse(PDF_BUFFER, CONTENT_TYPE_APPLICATION_PDF));
+      }
+
+      await expect(pending).resolves.toEqual([
+        { path: SAVED_PDF_PATH, contentType: CONTENT_TYPE_APPLICATION_PDF, kind: "document" },
+        { path: SAVED_PNG_PATH, contentType: CONTENT_TYPE_IMAGE_PNG, kind: "image" },
+        { path: SAVED_PNG_PATH, contentType: CONTENT_TYPE_IMAGE_PNG, kind: "image" },
+      ]);
+      expect(saveMediaBufferMock.mock.calls.map(([data]) => data)).toEqual([
+        Buffer.from([1, 2, 3]),
+        Buffer.from([4, 5, 6]),
+      ]);
+    });
+
+    it("preserves the advertised image kind when an inline URL has an opaque MIME", async () => {
+      const media = await downloadAttachmentsWithFetch(
+        createHtmlImageAttachments([createTestUrl("opaque")]),
+        createOkFetchMock("application/octet-stream", "opaque"),
+      );
+
+      expectSingleMedia(media, { path: SAVED_PNG_PATH, kind: "image" });
+    });
+
+    it("preserves HTML-referenced attachments as aligned type-only facts", async () => {
+      const media = await downloadMSTeamsAttachments(
+        buildDownloadParams([createHtmlAttachment('<attachment id="graph-file-1"></attachment>')]),
+      );
+
+      expect(media).toEqual([{ kind: "document", sourceId: "graph-file-1" }]);
+    });
+
+    it("skips auth retries when the host is not in auth allowlist", async () => {
+      const tokenProvider = createTokenProvider();
+      const fetchMock = createAuthAwareImageFetchMock({
+        unauthStatus: 403,
+        unauthBody: "forbidden",
+      });
+      const media = await downloadAttachmentsWithFetch(
+        createImageAttachments(createUrlForHost(AZUREEDGE_HOST, "img")),
+        fetchMock,
+        { tokenProvider, allowHosts: [AZUREEDGE_HOST], authAllowHosts: [GRAPH_HOST] },
+      );
+      expectAttachmentMediaLength(media, 1);
+      expect(tokenProvider.getAccessToken).not.toHaveBeenCalled();
+    });
+
+    describe("Graph token on sender-written URLs", () => {
+      const OTHER_CHAT_MESSAGES_URL = `https://${GRAPH_HOST}/v1.0/chats/19%3Aother%40thread.v2/messages`;
+      const INLINE_IMAGE_URL = `https://${GRAPH_HOST}/v1.0/chats/19%3Achat%40thread.v2/messages/171/hostedContents/aWQ9/$value`;
+      const graphOptions = { allowHosts: [GRAPH_HOST], authAllowHosts: [GRAPH_HOST] };
+
+      it.each([
+        [
+          "attachment contentUrl",
+          createContentUrlAttachments("application/octet-stream", OTHER_CHAT_MESSAGES_URL),
+        ],
+        ["inline image src", createHtmlImageAttachments([OTHER_CHAT_MESSAGES_URL])],
+      ])(
+        "sends no token to another chat's messages named by an %s",
+        async (_label, attachments) => {
+          const tokenProvider = createTokenProvider();
+          const fetchMock = createAuthAwareImageFetchMock({
+            unauthStatus: 401,
+            unauthBody: "unauthorized",
+          });
+
+          const media = await downloadAttachmentsWithFetch(attachments, fetchMock, {
+            ...graphOptions,
+            tokenProvider,
+          });
+
+          expect(media.some((item) => item.path)).toBe(false);
+          expect(tokenProvider.getAccessToken).not.toHaveBeenCalled();
+          expect(
+            fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get("Authorization")),
+          ).toEqual([null]);
+        },
+      );
+
+      it("still sends the token to a message inline image", async () => {
+        const tokenProvider = createTokenProvider();
+        const fetchMock = createAuthAwareImageFetchMock({
+          unauthStatus: 401,
+          unauthBody: "unauthorized",
+        });
+
+        const media = await downloadAttachmentsWithFetch(
+          createHtmlImageAttachments([INLINE_IMAGE_URL]),
+          fetchMock,
+          { ...graphOptions, tokenProvider },
+        );
+
+        expectSingleMedia(media, { path: SAVED_PNG_PATH, kind: "image" });
+        expect(tokenProvider.getAccessToken).toHaveBeenCalledOnce();
+      });
+    });
+
+    it("follows an authenticated redirect through guarded fetch", async () => {
       const redirectedUrl = createTestUrl("redirected.png");
       const tokenProvider = createTokenProvider();
       const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
@@ -469,12 +466,6 @@ describe("msteams attachments", () => {
         return createNotFoundResponse();
       });
 
-      readRemoteMediaBufferMock.mockImplementationOnce(async (params) => {
-        return await readRemoteMediaBufferWithRedirects(params, {
-          dispatcher: {},
-        } as RequestInit);
-      });
-
       const media = await downloadAttachmentsWithFetch(
         createImageAttachments(TEST_URL_IMAGE),
         fetchMock,
@@ -483,22 +474,38 @@ describe("msteams attachments", () => {
 
       expectAttachmentMediaLength(media, 1);
       expect(tokenProvider.getAccessToken).toHaveBeenCalledOnce();
-      expect(fetchMock.mock.calls.map(([calledUrl]) => calledUrl)).toContain(redirectedUrl);
+      expect(fetchMock.mock.calls.map(([calledUrl]) => calledUrl)).toEqual([
+        TEST_URL_IMAGE,
+        TEST_URL_IMAGE,
+        redirectedUrl,
+      ]);
+      expect(
+        fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get("Authorization")),
+      ).toEqual([null, "Bearer token", "Bearer token"]);
+      for (const [, init] of fetchMock.mock.calls) {
+        expect(init).toHaveProperty("dispatcher");
+        expect(init?.redirect).toBe("manual");
+      }
     });
 
-    it("continues scope fallback after non-auth failure and succeeds on later scope", async () => {
+    it("returns the final auth failure with a readable response body", async () => {
       let authAttempt = 0;
+      let observedStatus = 0;
+      let observedBodyUsed = true;
+      let observedBody = "";
       const tokenProvider = createTokenProvider((scope) => `token:${scope}`);
       const fetchMock = vi.fn(async (_url: string, opts?: RequestInit) => {
-        const auth = new Headers(opts?.headers).get("Authorization");
-        if (!auth) {
-          return createTextResponse("unauthorized", 401);
+        if (!new Headers(opts?.headers).has("Authorization")) {
+          return createTextResponse("initial unauthorized", 401);
         }
         authAttempt += 1;
-        if (authAttempt === 1) {
-          return createTextResponse("upstream transient", 500);
-        }
-        return createBufferResponse(PNG_BUFFER, CONTENT_TYPE_IMAGE_PNG);
+        return createTextResponse(`auth failure ${authAttempt}`, 403);
+      });
+      saveResponseMediaMock.mockImplementationOnce(async (response: Response) => {
+        observedStatus = response.status;
+        observedBodyUsed = response.bodyUsed;
+        observedBody = await response.text();
+        throw new Error(`HTTP ${response.status}`);
       });
 
       const media = await downloadAttachmentsWithFetch(
@@ -507,52 +514,174 @@ describe("msteams attachments", () => {
         { tokenProvider, authAllowHosts: [TEST_HOST] },
       );
 
-      expectAttachmentMediaLength(media, 1);
-      expect(tokenProvider.getAccessToken).toHaveBeenCalledTimes(2);
+      expect(media).toEqual([{ kind: "image" }]);
+      expect(tokenProvider.getAccessToken).toHaveBeenCalledOnce();
+      expect(observedStatus).toBe(403);
+      expect(observedBodyUsed).toBe(false);
+      expect(observedBody).toBe("auth failure 1");
     });
 
-    it("does not forward Authorization to redirects outside auth allowlist", async () => {
-      const tokenProvider = createTokenProvider("top-secret-token");
-      const graphFileUrl = createUrlForHost(GRAPH_HOST, "file");
-      const seen: Array<{ url: string; auth: string }> = [];
-      const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
-        const auth = new Headers(opts?.headers).get("Authorization") ?? "";
-        seen.push({ url, auth });
-        if (url === graphFileUrl && !auth) {
-          return new Response("unauthorized", { status: 401 });
-        }
-        if (url === graphFileUrl && auth) {
-          return new Response("", {
-            status: 302,
-            headers: { location: "https://attacker.azureedge.net/collect" },
+    describe("one token per host, from the configured cloud", () => {
+      const cloudTokenProvider = (cloud: MSTeamsCloudName) =>
+        createMSTeamsTokenProvider({
+          tokenProvider: { getAppToken: vi.fn(async (scope: string) => `token:${scope}`) },
+          cloud: cloudFromName(cloud),
+        });
+      const GRAPH_TOKEN = "Bearer token:https://graph.microsoft.com/.default";
+      const inlineImageUrl = (host: string) =>
+        `https://${host}/v1.0/chats/19%3Achat%40thread.v2/messages/171/hostedContents/aWQ9/$value`;
+      const authHeaders = (fetchMock: { mock: { calls: unknown[][] } }) =>
+        fetchMock.mock.calls.map(([input, init]) => [
+          new URL(resolveRequestUrl(input as RequestInfo | URL)).hostname,
+          new Headers((init as RequestInit | undefined)?.headers).get("Authorization"),
+        ]);
+      const downloadWithCloud = (
+        attachments: MSTeamsAttachments,
+        fetchMock: unknown,
+        cloud: MSTeamsCloudName = "Public",
+      ) =>
+        downloadMSTeamsAttachments(
+          buildDownloadParams(attachments, {
+            allowHosts: undefined,
+            tokenProvider: cloudTokenProvider(cloud),
+            fetchFn: asFetchFn(fetchMock),
+          }),
+        );
+
+      it.each([
+        {
+          cloud: "Public",
+          graphHost: "graph.microsoft.com",
+          sharePointHost: "contoso.sharepoint.com",
+        },
+        {
+          cloud: "USGov",
+          graphHost: "graph.microsoft.us",
+          sharePointHost: "contoso.sharepoint.us",
+        },
+        {
+          cloud: "USGovDoD",
+          graphHost: "dod-graph.microsoft.us",
+          sharePointHost: "contoso.sharepoint.us",
+        },
+      ] as const)(
+        "downloads $cloud inline images and file shares with that cloud's Graph token",
+        async ({ cloud, graphHost, sharePointHost }) => {
+          const graphToken = `Bearer token:https://${graphHost}/.default`;
+          const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = resolveRequestUrl(input);
+            if (new URL(url).hostname !== graphHost) {
+              return createNotFoundResponse();
+            }
+            if (new Headers(init?.headers).get("Authorization") !== graphToken) {
+              return createTextResponse("unauthorized", 401);
+            }
+            return url.includes("/shares/")
+              ? createBufferResponse(PDF_BUFFER, CONTENT_TYPE_APPLICATION_PDF)
+              : createBufferResponse(PNG_BUFFER, CONTENT_TYPE_IMAGE_PNG);
           });
-        }
-        if (url === "https://attacker.azureedge.net/collect") {
-          return new Response(Buffer.from("png"), {
-            status: 200,
-            headers: { "content-type": CONTENT_TYPE_IMAGE_PNG },
+          detectMimeMock.mockResolvedValueOnce(CONTENT_TYPE_APPLICATION_PDF);
+
+          const media = await downloadWithCloud(
+            [
+              {
+                contentType: "reference",
+                contentUrl: `https://${sharePointHost}/personal/user/Documents/report.pdf`,
+                name: "report.pdf",
+              },
+              ...createHtmlImageAttachments([inlineImageUrl(graphHost)]),
+            ],
+            fetchMock,
+            cloud,
+          );
+
+          expect(media.map((item) => item.path)).toEqual([SAVED_PDF_PATH, SAVED_PNG_PATH]);
+          expect(new Set(authHeaders(fetchMock).map(([, auth]) => auth))).toEqual(
+            new Set([null, graphToken]),
+          );
+        },
+      );
+
+      it.each([
+        {
+          cloud: "Public",
+          connectorHost: "smba.trafficmanager.net",
+          botScope: "api.botframework.com",
+        },
+        {
+          cloud: "China",
+          connectorHost: "smba.botframework.azure.cn",
+          botScope: "api.botframework.azure.cn",
+        },
+      ] as const)(
+        "sends only the $cloud Bot Framework token to the Bot Connector, also when it fails",
+        async ({ cloud, connectorHost, botScope }) => {
+          const botToken = `Bearer token:https://${botScope}/.default`;
+          const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+            const auth = new Headers(init?.headers).get("Authorization");
+            if (!auth) {
+              return createTextResponse("unauthorized", 401);
+            }
+            return resolveRequestUrl(input).includes("pasted") && auth === botToken
+              ? createBufferResponse(PNG_BUFFER, CONTENT_TYPE_IMAGE_PNG)
+              : createNotFoundResponse();
           });
-        }
-        return createNotFoundResponse();
+
+          const media = await downloadWithCloud(
+            createHtmlImageAttachments([
+              `https://${connectorHost}/teams/v3/attachments/pasted/views/original`,
+              `https://${connectorHost}/teams/v3/attachments/missing/views/original`,
+            ]),
+            fetchMock,
+            cloud,
+          );
+
+          expect(media.map((item) => item.path)).toEqual([SAVED_PNG_PATH, undefined]);
+          expect(authHeaders(fetchMock)).toEqual([
+            [connectorHost, null],
+            [connectorHost, botToken],
+            [connectorHost, null],
+            [connectorHost, botToken],
+          ]);
+        },
+      );
+
+      it("sends only the Graph token to Graph, also when Graph refuses it", async () => {
+        const fetchMock = vi.fn(async () => createTextResponse("unauthorized", 401));
+
+        await downloadWithCloud(
+          [
+            {
+              contentType: "reference",
+              contentUrl: "https://contoso.sharepoint.com/personal/user/Documents/report.pdf",
+              name: "report.pdf",
+            },
+          ],
+          fetchMock,
+        );
+
+        expect(authHeaders(fetchMock)).toEqual([
+          ["graph.microsoft.com", null],
+          ["graph.microsoft.com", GRAPH_TOKEN],
+        ]);
       });
 
-      const media = await downloadMSTeamsAttachments(
-        buildDownloadParams([{ contentType: CONTENT_TYPE_IMAGE_PNG, contentUrl: graphFileUrl }], {
-          tokenProvider,
-          allowHosts: [GRAPH_HOST, AZUREEDGE_HOST],
-          authAllowHosts: [GRAPH_HOST],
-          fetchFn: asFetchFn(fetchMock),
-        }),
-      );
+      it("sends a public-cloud bot's tokens to no other cloud's hosts", async () => {
+        const fetchMock = vi.fn(async () => createTextResponse("unauthorized", 401));
 
-      expectSingleMedia(media);
-      const redirected = seen.find(
-        (entry) => entry.url === "https://attacker.azureedge.net/collect",
-      );
-      if (!redirected) {
-        throw new Error("expected Azure CDN redirect request to be observed");
-      }
-      expect(redirected.auth).toBe("");
+        await downloadWithCloud(
+          createHtmlImageAttachments([
+            "https://api.botframework.azure.cn/teams/v3/attachments/a/views/original",
+            inlineImageUrl("graph.microsoft.us"),
+          ]),
+          fetchMock,
+        );
+
+        expect(authHeaders(fetchMock)).toEqual([
+          ["api.botframework.azure.cn", null],
+          ["graph.microsoft.us", null],
+        ]);
+      });
     });
 
     it("skips urls outside the allowlist", async () => {
@@ -566,32 +695,8 @@ describe("msteams attachments", () => {
         { expectFetchCalled: false },
       );
 
-      expectAttachmentMediaLength(media, 0);
-    });
-
-    it("blocks redirects to non-https URLs", async () => {
-      const insecureUrl = "http://x/insecure.png";
-      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-        const url = resolveRequestUrl(input);
-        if (url === TEST_URL_IMAGE) {
-          return createRedirectResponse(insecureUrl);
-        }
-        if (url === insecureUrl) {
-          return createBufferResponse("insecure", CONTENT_TYPE_IMAGE_PNG);
-        }
-        return createNotFoundResponse();
-      });
-
-      const media = await downloadAttachmentsWithFetch(
-        createImageAttachments(TEST_URL_IMAGE),
-        fetchMock,
-        {
-          allowHosts: [TEST_HOST],
-        },
-      );
-
-      expectAttachmentMediaLength(media, 0);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expectAttachmentMediaLength(media, 1);
+      expect(media[0]).toEqual({ kind: "image" });
     });
 
     describe("OneDrive/SharePoint shared links", () => {
@@ -656,7 +761,6 @@ describe("msteams attachments", () => {
 
         expectAttachmentMediaLength(media, 1);
         expect(media[0]?.path).toBe(SAVED_PDF_PATH);
-        // The only host that should be fetched is graph.microsoft.com.
         const calledUrls = (fetchMock.mock.calls as Array<[RequestInfo | URL, RequestInit?]>).map(
           ([input]) => resolveRequestUrl(input),
         );
@@ -664,42 +768,11 @@ describe("msteams attachments", () => {
         for (const url of calledUrls) {
           expect(url.startsWith(GRAPH_SHARES_URL_PREFIX)).toBe(true);
         }
-        // Graph scope token was acquired for the shares fetch.
         expect(tokenProvider.getAccessToken).toHaveBeenCalled();
-      });
-
-      it("falls through to direct fetch for non-shared-link URLs", async () => {
-        const directUrl = createTestUrl("direct.pdf");
-        const fetchMock = createOkFetchMock(CONTENT_TYPE_APPLICATION_PDF, "pdf");
-        detectMimeMock.mockResolvedValueOnce(CONTENT_TYPE_APPLICATION_PDF);
-        saveMediaBufferMock.mockResolvedValueOnce({
-          id: "saved.pdf",
-          path: SAVED_PDF_PATH,
-          size: Buffer.byteLength(PDF_BUFFER),
-          contentType: CONTENT_TYPE_APPLICATION_PDF,
-        });
-
-        const media = await downloadAttachmentsWithFetch(
-          createPdfAttachments(directUrl),
-          fetchMock,
-        );
-
-        expectAttachmentMediaLength(media, 1);
-        const calledUrls = (fetchMock.mock.calls as unknown[]).map((call) => {
-          const input = (call as [RequestInfo | URL])[0];
-          return resolveRequestUrl(input);
-        });
-        // Should have hit the original host, NOT graph shares.
-        expect(calledUrls).toContain(directUrl);
-        expect(calledUrls.some((url) => url.startsWith(GRAPH_SHARES_URL_PREFIX))).toBe(false);
       });
     });
 
     describe("error logging (issue #63396)", () => {
-      // Before this fix, fetch failures were swallowed by empty `catch {}`
-      // blocks, leaving operators with no signal that SharePoint downloads
-      // were silently failing on Node 24+. These tests pin the logger contract
-      // so the regression cannot return.
       it("invokes logger.warn when a remote media download fails", async () => {
         const logger = { warn: vi.fn(), error: vi.fn() };
         const fetchMock = vi.fn(async () => createTextResponse("server error", 500));
@@ -711,29 +784,12 @@ describe("msteams attachments", () => {
           }),
         );
 
-        expectAttachmentMediaLength(media, 0);
+        expectAttachmentMediaLength(media, 1);
+        expect(media[0]).toEqual({ kind: "image" });
 
-        // Migration inlines host + error into the message text — the structured
-        // meta object was being dropped by the logger formatter pre-migration.
         expect(logger.warn).toHaveBeenCalledWith(
           expect.stringMatching(/msteams attachment download failed.*host=.*error=.*HTTP 500/),
         );
-      });
-
-      it("does not log when downloads succeed", async () => {
-        const logger = { warn: vi.fn(), error: vi.fn() };
-        const fetchMock = createOkFetchMock(CONTENT_TYPE_IMAGE_PNG);
-
-        const media = await downloadMSTeamsAttachments(
-          buildDownloadParams(createImageAttachments(TEST_URL_IMAGE), {
-            fetchFn: asFetchFn(fetchMock),
-            logger,
-          }),
-        );
-
-        expectAttachmentMediaLength(media, 1);
-        expect(logger.warn).not.toHaveBeenCalled();
-        expect(logger.error).not.toHaveBeenCalled();
       });
     });
   });

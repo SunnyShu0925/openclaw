@@ -1,69 +1,101 @@
-// Shared harness for extra-params wrapper tests.
-import type { ThinkLevel } from "../../auto-reply/thinking.shared.js";
+import { vi } from "vitest";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import type { Context, Model, SimpleStreamOptions } from "../../llm/types.js";
+import type { Model, SimpleStreamOptions } from "../../llm/types.js";
+import * as providerRuntime from "../../plugins/provider-hook-runtime.js";
+import type { ProviderPlugin } from "../../plugins/types.js";
 import type { StreamFn } from "../runtime/index.js";
-import { testing as extraParamsTesting, applyExtraParamsToAgent } from "./extra-params.js";
+import { applyExtraParamsToAgent } from "./extra-params.js";
+import type { ProviderThinkLevel } from "./utils.js";
+
+type ProviderHook<K extends keyof ProviderPlugin> = Extract<
+  ProviderPlugin[K],
+  (...args: never[]) => unknown
+>;
+type ProviderHookCall<K extends keyof ProviderPlugin> = {
+  provider: string;
+  config?: OpenClawConfig;
+  workspaceDir?: string;
+  context: Parameters<ProviderHook<K>>[0];
+};
+export type WrapProviderStreamFnParams = ProviderHookCall<"wrapStreamFn">;
+type ProviderRuntimeHook<K extends keyof ProviderPlugin> = (
+  params: ProviderHookCall<K>,
+) => ReturnType<ProviderHook<K>>;
+type ProviderRuntimeDeps = {
+  prepareProviderExtraParams: ProviderRuntimeHook<"prepareExtraParams">;
+  resolveProviderExtraParamsForTransport: ProviderRuntimeHook<"extraParamsForTransport">;
+  wrapProviderStreamFn: ProviderRuntimeHook<"wrapStreamFn">;
+};
+
+export const testing = {
+  setProviderRuntimeDepsForTest(deps: Partial<ProviderRuntimeDeps> = {}): void {
+    vi.spyOn(providerRuntime, "ensureProviderRuntimePluginHandle").mockImplementation(
+      (params) =>
+        params.runtimeHandle ?? {
+          ...params,
+          plugin: {
+            id: params.provider,
+            label: params.provider,
+            auth: [],
+            prepareExtraParams: (context) =>
+              deps.prepareProviderExtraParams?.({ ...params, context }),
+            extraParamsForTransport: (context) =>
+              deps.resolveProviderExtraParamsForTransport?.({ ...params, context }),
+            wrapStreamFn: (context) => deps.wrapProviderStreamFn?.({ ...params, context }),
+          },
+        },
+    );
+  },
+  resetProviderRuntimeDepsForTest(): void {
+    vi.mocked(providerRuntime.ensureProviderRuntimePluginHandle).mockRestore();
+  },
+};
 
 type ExtraParamsCapture<TPayload extends Record<string, unknown>> = {
-  headers?: Record<string, string>;
+  headers?: SimpleStreamOptions["headers"];
   options?: SimpleStreamOptions;
   payload: TPayload;
 };
 
-function createMockStream(): ReturnType<StreamFn> {
-  // Minimal async stream surface for wrappers that decorate push/result/iterate
-  // behavior without needing a real model provider.
-  return {
-    push() {},
-    async result() {
-      return undefined;
-    },
-    async *[Symbol.asyncIterator]() {
-      // Minimal async stream surface for wrappers that decorate iteration.
-    },
-  } as unknown as ReturnType<StreamFn>;
-}
-
-type RunExtraParamsCaseParams<
-  TApi extends "openai-completions" | "openai-responses" | "azure-openai-responses",
-  TPayload extends Record<string, unknown>,
-> = {
+type ExtraParamsApi =
+  | "openai-completions"
+  | "openai-responses"
+  | "openai-chatgpt-responses"
+  | "azure-openai-responses";
+type RunExtraParamsCaseParams<TPayload extends Record<string, unknown>> = {
+  agentId?: string;
   applyModelId?: string;
   applyProvider?: string;
-  callerHeaders?: Record<string, string>;
+  callerHeaders?: SimpleStreamOptions["headers"];
   cfg?: OpenClawConfig;
-  model: Model<TApi>;
+  model: Model<ExtraParamsApi>;
+  runtimeModel?: Model;
+  policyOptions?: Parameters<typeof applyExtraParamsToAgent>[11];
   mockProviderRuntime?: boolean;
   options?: SimpleStreamOptions;
   payload: TPayload;
-  thinkingLevel?: ThinkLevel;
+  thinkingLevel?: ProviderThinkLevel;
+  workspaceDir?: string;
 };
 
-export function runExtraParamsCase<
-  TApi extends "openai-completions" | "openai-responses" | "azure-openai-responses",
-  TPayload extends Record<string, unknown>,
->(params: RunExtraParamsCaseParams<TApi, TPayload>): ExtraParamsCapture<TPayload> {
-  // Capture both transport options and payload mutation, which are the two
-  // public effects of applyExtraParamsToAgent.
-  const captured: ExtraParamsCapture<TPayload> = {
-    payload: params.payload,
-  };
-
+export function runExtraParamsCase<TPayload extends Record<string, unknown>>(
+  params: RunExtraParamsCaseParams<TPayload>,
+): ExtraParamsCapture<TPayload> {
+  const captured: ExtraParamsCapture<TPayload> = { payload: params.payload };
   const baseStreamFn: StreamFn = (model, _context, options) => {
     captured.headers = options?.headers;
     captured.options = options;
     options?.onPayload?.(params.payload, model);
-    return createMockStream();
+    return {
+      push() {},
+      result: async () => undefined,
+      async *[Symbol.asyncIterator]() {},
+    } as unknown as ReturnType<StreamFn>;
   };
   const agent = { streamFn: baseStreamFn };
 
   if (params.mockProviderRuntime === true) {
-    extraParamsTesting.setProviderRuntimeDepsForTest({
-      prepareProviderExtraParams: () => undefined,
-      resolveProviderExtraParamsForTransport: () => undefined,
-      wrapProviderStreamFn: () => undefined,
-    });
+    testing.setProviderRuntimeDepsForTest();
   }
   try {
     applyExtraParamsToAgent(
@@ -73,18 +105,23 @@ export function runExtraParamsCase<
       params.applyModelId ?? params.model.id,
       undefined,
       params.thinkingLevel,
+      params.agentId,
+      params.workspaceDir,
+      params.runtimeModel,
+      undefined,
+      undefined,
+      params.policyOptions,
     );
   } finally {
     if (params.mockProviderRuntime === true) {
-      extraParamsTesting.resetProviderRuntimeDepsForTest();
+      testing.resetProviderRuntimeDepsForTest();
     }
   }
 
-  const context: Context = { messages: [] };
-  void agent.streamFn?.(params.model, context, {
+  const options = {
     ...params.options,
     headers: params.callerHeaders ?? params.options?.headers,
-  });
-
+  };
+  void agent.streamFn?.(params.model, { messages: [] }, options);
   return captured;
 }

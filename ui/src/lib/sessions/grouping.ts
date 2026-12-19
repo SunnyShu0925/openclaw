@@ -1,124 +1,326 @@
-// Pure grouping helpers for the sessions table "Group by" modes.
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import {
+  normalizeTrimmedStringList,
+  normalizeUniqueTrimmedStringList,
+} from "@openclaw/normalization-core/string-normalization";
 import type { GatewaySessionRow } from "../../api/types.ts";
-import { parseSessionKeyParts } from "../format.ts";
-import { parseAgentSessionKey } from "./session-key.ts";
+import { moveArrayEntry } from "../array-order.ts";
+import { pathDisplayName } from "../path-display.ts";
+import { foldWorktreeCheckoutPath, sessionActorGroupId } from "./catalog-project-grouping.ts";
+import { normalizeSessionSectionOrderTokens } from "./custom-groups.ts";
 
-export const SESSION_GROUP_MODES = [
-  "none",
-  "category",
-  "channel",
-  "kind",
-  "agent",
-  "date",
-] as const;
-
-export type SessionsGroupBy = (typeof SESSION_GROUP_MODES)[number];
-
-/** Group id for rows without a value in the active mode (category-less, key-less, etc.). */
-export const UNGROUPED_ID = "";
-
-const DATE_BUCKET_ORDER = ["today", "yesterday", "week", "older", UNGROUPED_ID] as const;
-
-export type SessionRowGroup = {
-  id: string;
-  rows: GatewaySessionRow[];
+export type SidebarSessionSection<Row> = {
+  id:
+    | `agent:${string}`
+    | "pinned"
+    | "ungrouped"
+    | "groups"
+    | "work"
+    | `category:${string}`
+    | `person:${string}`
+    | `project:${string}`
+    | `project-category:${string}`
+    | `catalog:${string}`;
+  category?: string;
+  projectCategory?: string;
+  personOwner?: NonNullable<GatewaySessionRow["owner"]>["actor"] & { id: string };
+  project?: { name: string; path: string };
+  groups?: boolean;
+  work?: boolean;
+  rows: Row[];
 };
 
-export function normalizeSessionsGroupBy(raw: unknown): SessionsGroupBy {
-  return SESSION_GROUP_MODES.includes(raw as SessionsGroupBy) ? (raw as SessionsGroupBy) : "none";
+export function collectKnownSessionGroups(
+  catalog: readonly string[],
+  rows: readonly GatewaySessionRow[],
+): string[] {
+  const catalogSet = new Set(catalog);
+  const discovered = rows
+    .map((row) => normalizeOptionalString(row.category))
+    .filter((name): name is string => name !== undefined && !catalogSet.has(name))
+    .toSorted((a, b) => a.localeCompare(b));
+  return [...catalog, ...new Set(discovered)];
 }
 
-function dateBucketId(updatedAt: number | null | undefined, now: number): string {
-  if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt) || updatedAt <= 0) {
-    return UNGROUPED_ID;
-  }
-  const startOfToday = new Date(now);
-  startOfToday.setHours(0, 0, 0, 0);
-  const dayMs = 24 * 60 * 60 * 1000;
-  if (updatedAt >= startOfToday.getTime()) {
-    return "today";
-  }
-  if (updatedAt >= startOfToday.getTime() - dayMs) {
-    return "yesterday";
-  }
-  if (updatedAt >= startOfToday.getTime() - 6 * dayMs) {
-    return "week";
-  }
-  return "older";
-}
+const DEFAULT_SESSION_SECTION_ORDER = ["ungrouped", "groups", "work"] as const;
 
-export function sessionRowChannel(row: GatewaySessionRow): string {
-  return row.channel ?? parseSessionKeyParts(row.key)?.channel ?? UNGROUPED_ID;
-}
-
-export function resolveSessionGroupId(
-  row: GatewaySessionRow,
-  mode: SessionsGroupBy,
-  now: number,
-): string {
-  switch (mode) {
-    case "category":
-      return row.category?.trim() ?? UNGROUPED_ID;
-    case "channel":
-      return sessionRowChannel(row);
-    case "kind":
-      return row.kind;
-    case "agent":
-      // parseSessionKeyParts only matches channel-style keys; plain agent
-      // sessions like "agent:main:main" need the agent:<id>:<rest> parser.
-      return parseAgentSessionKey(row.key)?.agentId ?? UNGROUPED_ID;
-    case "date":
-      return dateBucketId(row.updatedAt, now);
-    default:
-      return UNGROUPED_ID;
+function insertMissingSections(
+  order: string[],
+  index: number,
+  prefix: "category" | "catalog",
+  names: ReadonlySet<string>,
+): void {
+  if (names.size === 0) {
+    return;
+  }
+  const tail = order.splice(index);
+  for (const name of names) {
+    order.push(`${prefix}:${name}`);
+  }
+  for (const token of tail) {
+    order.push(token);
   }
 }
 
-/**
- * Partition sorted rows into ordered groups; row order within groups is preserved.
- * Category mode also emits empty groups for `knownCategories` so they stay drop targets,
- * and always emits the trailing ungrouped bucket.
- */
-export function groupSessionRows(params: {
-  rows: readonly GatewaySessionRow[];
-  mode: SessionsGroupBy;
-  knownCategories?: readonly string[];
-  now?: number;
-}): SessionRowGroup[] {
-  const now = params.now ?? Date.now();
-  const byId = new Map<string, GatewaySessionRow[]>();
-  for (const row of params.rows) {
-    const id = resolveSessionGroupId(row, params.mode, now);
-    const bucket = byId.get(id);
-    if (bucket) {
-      bucket.push(row);
+export function normalizeSessionSectionOrder(
+  stored: readonly string[],
+  knownGroups: readonly string[],
+  knownCatalogIds: readonly string[] = [],
+): string[] {
+  const missingGroups = new Set(normalizeTrimmedStringList(knownGroups));
+  const unseenCatalogs = new Set(normalizeTrimmedStringList(knownCatalogIds));
+  const order: string[] = [];
+  let firstBuiltInIndex: number | undefined;
+  for (const token of normalizeSessionSectionOrderTokens(stored) ?? []) {
+    if (token.startsWith("category:")) {
+      if (!missingGroups.delete(token.slice("category:".length))) {
+        continue;
+      }
+    } else if (token.startsWith("catalog:")) {
+      if (!unseenCatalogs.delete(token.slice("catalog:".length))) {
+        continue;
+      }
     } else {
-      byId.set(id, [row]);
+      firstBuiltInIndex ??= order.length;
+    }
+    order.push(token);
+  }
+
+  insertMissingSections(order, firstBuiltInIndex ?? order.length, "category", missingGroups);
+
+  for (const [index, sectionId] of DEFAULT_SESSION_SECTION_ORDER.entries()) {
+    if (order.includes(sectionId)) {
+      continue;
+    }
+    if (index === 0) {
+      order.push(sectionId);
+      continue;
+    }
+    const previousId = DEFAULT_SESSION_SECTION_ORDER[index - 1]!;
+    order.splice(order.indexOf(previousId) + 1, 0, sectionId);
+  }
+  if (unseenCatalogs.size > 0) {
+    insertMissingSections(order, order.indexOf("work") + 1, "catalog", unseenCatalogs);
+  }
+  return order;
+}
+
+export const moveSessionSection = moveArrayEntry<string>;
+
+export type SidebarSessionsGrouping = "category" | "person" | "project" | "none";
+
+export function normalizeSidebarSessionsGrouping(raw: unknown): SidebarSessionsGrouping {
+  return raw === "none" || raw === "person" || raw === "project" ? raw : "category";
+}
+
+type SidebarGroupableRow = {
+  pinned?: boolean;
+  category?: string | null;
+  owner?: GatewaySessionRow["owner"];
+  workContext?: { path: string };
+  kind?: string;
+  workSession?: boolean;
+  acpSession?: boolean;
+};
+
+function automaticSidebarSection(row: SidebarGroupableRow): "groups" | "work" | "ungrouped" {
+  if (row.kind === "group") {
+    return "groups";
+  }
+  return row.workSession || row.acpSession ? "work" : "ungrouped";
+}
+
+export function sidebarReturnSection(
+  row: SidebarGroupableRow,
+  grouping: SidebarSessionsGrouping,
+  fromPersonalPin = false,
+): "groups" | "ungrouped" | null {
+  if (grouping !== "category") {
+    return null;
+  }
+  const section = automaticSidebarSection(row);
+  if (row.category?.trim()) {
+    return section === "groups" && !row.pinned ? section : null;
+  }
+  return fromPersonalPin && section !== "work" ? section : null;
+}
+
+export function groupSidebarSessionRows<Row extends SidebarGroupableRow>(
+  rows: readonly Row[],
+  options: {
+    knownGroups?: readonly string[];
+    grouping?: SidebarSessionsGrouping;
+    selfOwnerId?: string | null;
+    sectionOrder?: readonly string[];
+    catalogIds?: readonly string[];
+    personalPins?: readonly Row[];
+  } = {},
+): SidebarSessionSection<Row>[] {
+  const grouping = options.grouping ?? "category";
+  const pinned: Row[] = [];
+  const threads: Row[] = [];
+  const groups: Row[] = [];
+  const coding: Row[] = [];
+  const automaticSections = { groups, work: coding, ungrouped: threads };
+  const grouped = new Map<string, SidebarSessionSection<Row>>();
+  const knownGroups =
+    grouping === "category" ? normalizeUniqueTrimmedStringList(options.knownGroups) : [];
+  for (const category of knownGroups) {
+    grouped.set(`category:${category}`, { id: `category:${category}`, category, rows: [] });
+  }
+  for (const row of rows) {
+    if (row.pinned === true) {
+      pinned.push(row);
+      continue;
+    }
+    if (grouping === "none") {
+      threads.push(row);
+      continue;
+    }
+    const group = sidebarRowGroup(row, grouping, grouped);
+    if (group) {
+      group.rows.push(row);
+      grouped.set(group.id, group);
+      continue;
+    }
+    automaticSections[automaticSidebarSection(row)].push(row);
+  }
+
+  const sections: SidebarSessionSection<Row>[] = [];
+  if (pinned.length > 0) {
+    sections.push({ id: "pinned", rows: pinned });
+  }
+  const orderedCategories =
+    grouping === "category"
+      ? [
+          ...knownGroups,
+          ...[...grouped.values()]
+            .slice(knownGroups.length)
+            .map((section) => section.category!)
+            .toSorted((a, b) => a.localeCompare(b)),
+        ]
+      : [];
+  const orderedSections = orderedCategories.map((category) => grouped.get(`category:${category}`)!);
+  if (grouping !== "category") {
+    sections.push(
+      ...[...grouped.values()].toSorted((left, right): number => {
+        const selfOwnerId = options.selfOwnerId;
+        if (left.project && right.project) {
+          return (
+            left.project.name.localeCompare(right.project.name) ||
+            left.project.path.localeCompare(right.project.path)
+          );
+        }
+        const rank = (owner: NonNullable<typeof left.personOwner>) =>
+          owner.identity?.type === "agent"
+            ? 2
+            : owner.identity?.type === "profile" && owner.id === selfOwnerId
+              ? 0
+              : 1;
+        const leftOwner = left.personOwner!;
+        const rightOwner = right.personOwner!;
+        return (
+          rank(leftOwner) - rank(rightOwner) ||
+          (leftOwner.label || leftOwner.id).localeCompare(rightOwner.label || rightOwner.id) ||
+          leftOwner.id.localeCompare(rightOwner.id)
+        );
+      }),
+    );
+  }
+  orderedSections.push({ id: "ungrouped", rows: threads });
+  const hasGroupsReturnTarget =
+    rows.some((row) => sidebarReturnSection(row, grouping) === "groups") ||
+    options.personalPins?.some((row) => sidebarReturnSection(row, grouping, true) === "groups");
+  if (groups.length > 0 || hasGroupsReturnTarget) {
+    orderedSections.push({ id: "groups", groups: true, rows: groups });
+  }
+  orderedSections.push({ id: "work", work: true, rows: coding });
+  const catalogIds = normalizeUniqueTrimmedStringList(options.catalogIds);
+  orderedSections.push(
+    ...catalogIds.map((catalogId): SidebarSessionSection<Row> => ({
+      id: `catalog:${catalogId}`,
+      rows: [],
+    })),
+  );
+  if (options.sectionOrder) {
+    const sectionsById = new Map(orderedSections.map((section) => [section.id, section]));
+    for (const sectionId of normalizeSessionSectionOrder(
+      options.sectionOrder,
+      orderedCategories,
+      catalogIds,
+    )) {
+      const section = sectionsById.get(sectionId as SidebarSessionSection<Row>["id"]);
+      if (section) {
+        sections.push(section);
+        sectionsById.delete(section.id);
+      }
+    }
+    sections.push(...orderedSections.filter((section) => sectionsById.has(section.id)));
+    return sections;
+  }
+  sections.push(...orderedSections);
+  return sections;
+}
+
+export function projectSessionGroupId(
+  path: string,
+  category: string,
+): `project-category:${string}` {
+  return `project-category:${JSON.stringify([path, category])}`;
+}
+
+export function splitSidebarProjectRows<Row extends { category?: string | null }>(
+  rows: readonly Row[],
+) {
+  const direct: Row[] = [];
+  const byCategory = new Map<string, Row[]>();
+  for (const row of rows) {
+    const name = row.category?.trim();
+    if (!name) {
+      direct.push(row);
+      continue;
+    }
+    const group = byCategory.get(name);
+    if (group) {
+      group.push(row);
+    } else {
+      byCategory.set(name, [row]);
     }
   }
-  const ids = orderedGroupIds(params.mode, byId, params.knownCategories ?? []);
-  return ids.map((id) => ({ id, rows: byId.get(id) ?? [] }));
+  return { direct, groups: [...byCategory].toSorted(([a], [b]) => a.localeCompare(b)) };
 }
 
-function orderedGroupIds(
-  mode: SessionsGroupBy,
-  byId: ReadonlyMap<string, GatewaySessionRow[]>,
-  knownCategories: readonly string[],
-): string[] {
-  if (mode === "date") {
-    return DATE_BUCKET_ORDER.filter((id) => byId.has(id));
+function sidebarRowGroup<Row extends SidebarGroupableRow>(
+  row: Row,
+  grouping: SidebarSessionsGrouping,
+  groups: ReadonlyMap<string, SidebarSessionSection<Row>>,
+): SidebarSessionSection<Row> | undefined {
+  if (grouping === "project" && row.workContext) {
+    const path = foldWorktreeCheckoutPath(row.workContext.path);
+    if (path) {
+      return (
+        groups.get(`project:${path}`) ?? {
+          id: `project:${path}`,
+          project: { name: pathDisplayName(path), path },
+          rows: [],
+        }
+      );
+    }
   }
-  if (mode === "category") {
-    const known = [...new Set(knownCategories.map((name) => name.trim()).filter(Boolean))];
-    const extras = [...byId.keys()]
-      .filter((id) => id !== UNGROUPED_ID && !known.includes(id))
-      .toSorted((a, b) => a.localeCompare(b));
-    return [...known, ...extras, UNGROUPED_ID];
+  const owner = grouping === "person" ? row.owner?.actor : undefined;
+  const ownerId = owner?.identity?.id;
+  const ownerKey = sessionActorGroupId(owner);
+  if (owner && ownerId && ownerKey) {
+    return (
+      groups.get(`person:${ownerKey}`) ?? {
+        id: `person:${ownerKey}`,
+        personOwner: { ...owner, id: ownerId },
+        rows: [],
+      }
+    );
   }
-  const ids = [...byId.keys()].filter((id) => id !== UNGROUPED_ID);
-  ids.sort((a, b) => a.localeCompare(b));
-  if (byId.has(UNGROUPED_ID)) {
-    ids.push(UNGROUPED_ID);
-  }
-  return ids;
+  const category = grouping === "category" ? row.category?.trim() : undefined;
+  return category
+    ? (groups.get(`category:${category}`) ?? { id: `category:${category}`, category, rows: [] })
+    : undefined;
 }

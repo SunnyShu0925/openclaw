@@ -1,12 +1,16 @@
-// Gateway config reload planner.
-// Maps changed config paths to hot-reload actions, no-ops, or full restarts.
+import { listBundledChannelIds } from "../channels/plugins/bundled-ids.js";
 import { type ChannelId, listChannelPlugins } from "../channels/plugins/index.js";
-import {
-  getActivePluginChannelRegistryVersion,
-  getActivePluginRegistry,
-  getActivePluginRegistryVersion,
-} from "../plugins/runtime.js";
+import type { AnyChannelPlugin as ChannelPlugin } from "../channels/plugins/types.plugin.js";
+import { GATEWAY_CONFIG_SELECTION_ENV_KEYS } from "../config/gateway-env-selection.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { PLUGIN_INSTALL_TIMESTAMP_KEYS } from "../plugins/installs.js";
+import type { PluginLifecycleReason } from "../plugins/lifecycle.js";
+import { listOfficialExternalChannelEnvVars } from "../plugins/official-external-plugin-catalog.js";
+import { getActivePluginRegistry, getActivePluginRegistryVersion } from "../plugins/runtime.js";
+import { DEFAULT_ACCOUNT_ID } from "../routing/account-id.js";
 import { isPlainObject } from "../utils.js";
+import { canHotReloadGatewayAuthCredentials } from "./auth-resolve.js";
+import { haveSameOperatorRoleSourcePolicies } from "./operator-role-source-policy.js";
 
 export type ChannelKind = ChannelId;
 
@@ -16,243 +20,508 @@ export type GatewayReloadPlan = {
   restartReasons: string[];
   hotReasons: string[];
   reloadHooks: boolean;
+  reloadInternalHooks?: boolean;
+  refreshHooksPolicy?: boolean;
   restartGmailWatcher: boolean;
   restartCron: boolean;
-  restartHeartbeat: boolean;
-  restartHealthMonitor: boolean;
   reloadPlugins: boolean;
+  reloadPluginPaths?: string[];
+  reloadPluginIds?: Set<string>;
+  pluginLifecycle?: {
+    pluginIds: readonly string[];
+    reason: PluginLifecycleReason;
+    operationId: string;
+    waitForDrain?: boolean;
+    drainSignal?: AbortSignal;
+    expectedSourceDigests?: Readonly<Record<string, string>>;
+    reloadGroups?: readonly (readonly string[])[];
+  };
   restartChannels: Set<ChannelKind>;
+  restartServices?: Set<string>;
   disposeMcpRuntimes: boolean;
+  reconcileTailscaleSandbox: boolean;
+  restartChannelAccounts?: Map<ChannelKind, Set<string>>;
   noopPaths: string[];
 };
 
-type ReloadRule = {
-  prefix: string;
+const RELOAD_ACTIONS = [
+  "reloadHooks",
+  "reloadInternalHooks",
+  "refreshHooksPolicy",
+  "restartGmailWatcher",
+  "restartCron",
+  "reloadPlugins",
+  "disposeMcpRuntimes",
+  "reconcileTailscaleSandbox",
+] as const;
+type ReloadAction = (typeof RELOAD_ACTIONS)[number];
+
+export function isNoopGatewayReloadPlan(plan: GatewayReloadPlan): boolean {
+  return (
+    !plan.restartGateway &&
+    plan.hotReasons.length === 0 &&
+    RELOAD_ACTIONS.every((action) => !plan[action]) &&
+    plan.restartChannels.size === 0 &&
+    (plan.restartServices?.size ?? 0) === 0 &&
+    (plan.restartChannelAccounts?.size ?? 0) === 0
+  );
+}
+
+type ReloadPolicy = {
+  prefixes: readonly string[];
   kind: "restart" | "hot" | "none";
-  actions?: ReloadAction[];
+  actions?: readonly ReloadAction[];
+  channels?: readonly ChannelPlugin[];
+  replaceChannelPlugins?: boolean;
+  accountScoped?: boolean;
 };
-
-type ConfigReloadMetadata = {
-  kind: ReloadRule["kind"];
-};
-
-type ReloadAction =
-  | "reload-hooks"
-  | "restart-gmail-watcher"
-  | "restart-cron"
-  | "restart-heartbeat"
-  | "restart-health-monitor"
-  | "reload-plugins"
-  | "dispose-mcp-runtimes"
-  | `restart-channel:${ChannelId}`;
+type ReloadRule = Omit<ReloadPolicy, "prefixes"> & { prefix: string };
 
 type GatewayReloadPlanOptions = {
+  pluginLifecycle?: GatewayReloadPlan["pluginLifecycle"];
   noopPaths?: Iterable<string>;
   forceChangedPaths?: Iterable<string>;
+  candidateConfig?: OpenClawConfig;
+  previousConfig?: OpenClawConfig;
+  previousCompareConfig?: OpenClawConfig;
+  candidateCompareConfig?: OpenClawConfig;
 };
 
-const PLUGIN_INSTALL_TIMESTAMP_KEYS = ["installedAt", "resolvedAt"] as const;
+const PLUGIN_INSTALL_TIMESTAMP_PATH = new RegExp(
+  `^plugins\\.installs\\..+\\.(?:${PLUGIN_INSTALL_TIMESTAMP_KEYS.join("|")})$`,
+);
+const AUTH_CREDENTIAL_PATHS = ["gateway.auth.token", "gateway.auth.password"];
+const RESTART_REQUIRED_CONFIG_ENV_KEYS: ReadonlySet<string> = new Set(
+  GATEWAY_CONFIG_SELECTION_ENV_KEYS,
+);
+const RESTART_REQUIRED_CONFIG_ENV_PREFIXES = [
+  "OPENCLAW_",
+  "TELNYX_",
+  "PLIVO_",
+  "NGROK_",
+  "TWILIO_",
+  "OTEL_",
+] as const;
+const CHANNEL_ENV_VAR_PREFIX_ALIASES: ReadonlyArray<readonly [prefix: string, channelId: string]> =
+  [
+    ["GOOGLE_CHAT_", "googlechat"],
+    ["SYNOLOGY_", "synology-chat"],
+  ];
+const CHANNEL_ENV_VAR_ALIASES: ReadonlyMap<string, string> = new Map([["ZCA_PROFILE", "zalouser"]]);
+const SHARED_CHANNEL_PREFIXES = [
+  "agents.defaults.mediaMaxMb",
+  "channels.defaults",
+  "channels.modelByChannel",
+  "messages.inbound",
+  "messages.ackReactionScope",
+  "commands",
+  "accessGroups",
+  "tts",
+  "surfaces",
+  "acp.stream",
+  "diagnostics.flags",
+];
 
-const BASE_RELOAD_RULES: ReloadRule[] = [
-  { prefix: "gateway.remote", kind: "none" },
-  { prefix: "gateway.reload", kind: "none" },
-  // gateway.terminal.* deliberately has no rule here: it falls through to the
-  // `gateway` restart rule below. The terminal drives the Control UI CSP (WASM
-  // permissions) and the bootstrap availability flag, both fixed at document
-  // load, plus live PTYs — none can hot-update a connected client, so a change
-  // must restart the gateway (clients reconnect with a fresh page and CSP).
+function matchesReloadPrefix(path: string, prefix: string, includeAncestors = false): boolean {
+  if (prefix.includes("*")) {
+    const segments = path.split(".");
+    return prefix
+      .split(".")
+      .every(
+        (segment, index) =>
+          (includeAncestors && index >= segments.length) ||
+          (segment === "*" ? Boolean(segments[index]) : segment === segments[index]),
+      );
+  }
+  return (
+    path === prefix ||
+    path.startsWith(`${prefix}.`) ||
+    (includeAncestors && prefix.startsWith(`${path}.`))
+  );
+}
+
+function compareReloadRules(left: ReloadRule, right: ReloadRule): number {
+  const leftSegments = left.prefix.split(".");
+  const rightSegments = right.prefix.split(".");
+  return (
+    rightSegments.length - leftSegments.length ||
+    leftSegments.filter((segment) => segment === "*").length -
+      rightSegments.filter((segment) => segment === "*").length
+  );
+}
+
+function expandReloadPolicies(policies: ReloadPolicy[]): ReloadRule[] {
+  return policies
+    .flatMap(({ prefixes, ...policy }) => prefixes.map((prefix) => ({ ...policy, prefix })))
+    .toSorted(compareReloadRules);
+}
+
+const AGENT_ROSTER_RELOAD_ACTIONS: readonly ReloadAction[] = [
+  "refreshHooksPolicy",
+  "reloadInternalHooks",
+];
+
+const CORE_RELOAD_POLICIES: ReloadPolicy[] = [
+  { prefixes: ["gateway.remote", "gateway.reload"], kind: "none" },
   {
-    prefix: "gateway.channelHealthCheckMinutes",
-    kind: "hot",
-    actions: ["restart-health-monitor"],
-  },
-  {
-    prefix: "gateway.channelStaleEventThresholdMinutes",
-    kind: "hot",
-    actions: ["restart-health-monitor"],
-  },
-  {
-    prefix: "gateway.channelMaxRestartsPerHour",
-    kind: "hot",
-    actions: ["restart-health-monitor"],
-  },
-  // Diagnostics heartbeat reads these from current runtime config.
-  { prefix: "diagnostics.stuckSessionWarnMs", kind: "none" },
-  { prefix: "diagnostics.stuckSessionAbortMs", kind: "none" },
-  { prefix: "diagnostics.memoryPressureSnapshot", kind: "hot" },
-  { prefix: "hooks.gmail", kind: "hot", actions: ["restart-gmail-watcher"] },
-  { prefix: "hooks", kind: "hot", actions: ["reload-hooks"] },
-  {
-    prefix: "agents.defaults.heartbeat",
-    kind: "hot",
-    actions: ["restart-heartbeat"],
-  },
-  {
-    prefix: "agents.defaults.models",
-    kind: "hot",
-    actions: ["restart-heartbeat"],
-  },
-  {
-    prefix: "agents.defaults.model",
-    kind: "hot",
-    actions: ["restart-heartbeat"],
-  },
-  {
-    prefix: "models.pricing",
+    prefixes: [
+      ...AUTH_CREDENTIAL_PATHS,
+      "env.shellEnv",
+      "mcp.apps",
+      "secrets.egressProxy",
+      "gateway.portals",
+    ],
     kind: "restart",
   },
+  { prefixes: ["env", "env.vars.*"], kind: "hot" },
+  { prefixes: ["tools.gatewayPolicy"], kind: "restart" },
   {
-    prefix: "models",
+    prefixes: [
+      "gateway.http.endpoints",
+      "gateway.http.securityHeaders.strictTransportSecurity",
+      "gateway.tools",
+      "gateway.uploads",
+      "gateway.cliAgents",
+      "gateway.sessionControl",
+      "gateway.controlUi.enabled",
+      "gateway.controlUi.environment",
+      "gateway.controlUi.communityInvite",
+      "gateway.controlUi.newSessionModelDefaults",
+      "gateway.controlUi.github",
+      "gateway.controlUi.sessionObserver",
+      "gateway.controlUi.embedSandbox",
+      "gateway.controlUi.allowExternalEmbedUrls",
+      "gateway.controlUi.automaticallyFetchFavicons",
+      "gateway.controlUi.experimental.customPlugins",
+      "gateway.controlUi.experimental.templates",
+      "gateway.controlUi.experimental.chatBubbles",
+      "gateway.controlUi.allowedOrigins",
+      "gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback",
+      "gateway.nodes.browser",
+      "gateway.nodes.pairing",
+      "gateway.nodes.commands",
+      "gateway.nodes.ssh",
+      "gateway.nodes.pluginTools.enabled",
+      "gateway.nodes.allowSkills",
+      "gateway.push.apns.relay",
+      "gateway.terminal",
+      "gateway.auth.rateLimit",
+      "gateway.roles",
+      "gateway.trustedProxies",
+      "gateway.allowRealIpFallback",
+      "gateway.auth.allowTailscale",
+      "gateway.auth.identityScopes",
+      "gateway.auth.trustedProxy",
+      "diagnostics.enabled",
+      "discovery.mdns.mode",
+      "agents.defaults",
+      "models",
+      "desktop.host",
+      "gateway.openclawId",
+      "cloudWorkers",
+    ],
     kind: "hot",
-    actions: ["restart-heartbeat"],
   },
-  // Auth cooldown readers resolve values from the active runtime config for each
-  // auth failure decision, so cooldown tuning needs a snapshot refresh but not
-  // a gateway restart.
-  { prefix: "auth.cooldowns", kind: "hot" },
+  { prefixes: ["mcp.apps.sandboxOrigin"], kind: "hot", actions: ["reconcileTailscaleSandbox"] },
+  { prefixes: ["hooks.gmail"], kind: "hot", actions: ["restartGmailWatcher", "reloadHooks"] },
   {
-    prefix: "agents.list",
+    prefixes: ["hooks.internal", "agents.defaults.workspace"],
     kind: "hot",
-    actions: ["restart-heartbeat"],
+    actions: ["reloadInternalHooks"],
   },
-  { prefix: "agent.heartbeat", kind: "hot", actions: ["restart-heartbeat"] },
-  { prefix: "cron", kind: "hot", actions: ["restart-cron"] },
-  { prefix: "mcp", kind: "hot", actions: ["dispose-mcp-runtimes"] },
-  { prefix: "plugins.load", kind: "restart" },
-  { prefix: "plugins.installs", kind: "restart" },
+  { prefixes: ["hooks"], kind: "hot", actions: ["reloadHooks"] },
+  {
+    prefixes: ["agents.entries"],
+    kind: "hot",
+    actions: AGENT_ROSTER_RELOAD_ACTIONS,
+  },
+  {
+    prefixes: ["agents.entries.*.decisionModel"],
+    kind: "hot",
+    actions: [...AGENT_ROSTER_RELOAD_ACTIONS, "reloadPlugins"],
+  },
+  {
+    prefixes: ["agents.defaults.sessionStore", "agents.ownership"],
+    kind: "hot",
+    actions: ["refreshHooksPolicy"],
+  },
+  {
+    prefixes: ["agents.defaults.decisionModel"],
+    kind: "hot",
+    actions: ["reloadPlugins"],
+  },
+  { prefixes: ["plugins.load", "plugins.installs"], kind: "hot", actions: ["reloadPlugins"] },
+  { prefixes: ["cron"], kind: "hot", actions: ["restartCron"] },
+  { prefixes: ["transcripts", "cloudWorkers.profiles"], kind: "hot", actions: ["reloadPlugins"] },
+  { prefixes: ["mcp", "gateway.publicOrigin"], kind: "hot", actions: ["disposeMcpRuntimes"] },
+  {
+    prefixes: ["talk.provider", "talk.realtime.provider"],
+    kind: "hot",
+    actions: ["reloadPlugins"],
+  },
 ];
 
-const BASE_RELOAD_RULES_TAIL: ReloadRule[] = [
-  { prefix: "meta", kind: "none" },
-  { prefix: "identity", kind: "none" },
-  { prefix: "wizard", kind: "none" },
-  { prefix: "logging", kind: "none" },
-  { prefix: "agents", kind: "none" },
-  { prefix: "tools", kind: "none" },
-  { prefix: "bindings", kind: "none" },
-  { prefix: "audio", kind: "none" },
-  { prefix: "agent", kind: "none" },
-  { prefix: "routing", kind: "none" },
-  { prefix: "messages", kind: "none" },
-  { prefix: "session", kind: "none" },
-  { prefix: "talk", kind: "none" },
-  { prefix: "skills", kind: "none" },
-  { prefix: "secrets", kind: "none" },
-  { prefix: "plugins", kind: "hot", actions: ["reload-plugins", "dispose-mcp-runtimes"] },
-  { prefix: "tui", kind: "none" },
-  { prefix: "ui", kind: "none" },
-  { prefix: "gateway", kind: "restart" },
-  { prefix: "discovery", kind: "restart" },
+const DEFAULT_RELOAD_POLICIES: ReloadPolicy[] = [
+  {
+    prefixes: [
+      "meta",
+      "identity",
+      "wizard",
+      "logging",
+      "agents",
+      "bindings",
+      "audio",
+      "agent",
+      "routing",
+      "messages",
+      "session",
+      "talk",
+      "skills",
+      "secrets",
+      "tui",
+      "ui",
+    ],
+    kind: "none",
+  },
+  {
+    prefixes: [
+      "tools",
+      "approvals.exec",
+      "approvals.plugin",
+      "auth.order",
+      "auth.profiles",
+      "broadcast",
+      "memory.citations",
+      "worktreeRoot",
+      "worktreeMaxCount",
+      "worktreeAcceleration",
+      "security.audit.suppressions",
+      "security.installPolicy",
+      "diagnostics.cacheTrace.enabled",
+      "acp",
+      "attachments.ttlHours",
+      "update.checkOnStart",
+      "update.channel",
+      "update.auto.enabled",
+      "update.auto.schedule",
+      "telemetry.enabled",
+      "telemetry.consentedAt",
+    ],
+    kind: "hot",
+  },
+  { prefixes: ["plugins"], kind: "hot", actions: ["reloadPlugins", "disposeMcpRuntimes"] },
+  {
+    prefixes: ["channels"],
+    kind: "hot",
+    actions: ["reloadPlugins"],
+    replaceChannelPlugins: true,
+  },
+  { prefixes: ["gateway", "discovery", "database"], kind: "restart" },
 ];
 
-let cachedReloadRules: ReloadRule[] | null = null;
-let cachedRegistry: ReturnType<typeof getActivePluginRegistry> | null = null;
-let cachedActiveRegistryVersion = -1;
-let cachedChannelRegistryVersion = -1;
-
-function listReloadRules(): ReloadRule[] {
-  const registry = getActivePluginRegistry();
-  const activeRegistryVersion = getActivePluginRegistryVersion();
-  const channelRegistryVersion = getActivePluginChannelRegistryVersion();
-  // Plugin/channel reload rules are process-stable until the active registry
-  // version changes; cache them to keep every config diff cheap.
-  if (
-    registry !== cachedRegistry ||
-    activeRegistryVersion !== cachedActiveRegistryVersion ||
-    channelRegistryVersion !== cachedChannelRegistryVersion
-  ) {
-    cachedReloadRules = null;
-    cachedRegistry = registry;
-    cachedActiveRegistryVersion = activeRegistryVersion;
-    cachedChannelRegistryVersion = channelRegistryVersion;
-  }
-  if (cachedReloadRules) {
-    return cachedReloadRules;
-  }
-  // Channel docking: plugins contribute hot reload/no-op prefixes here.
-  const channelReloadRules: ReloadRule[] = listChannelPlugins().flatMap((plugin) =>
-    (plugin.reload?.configPrefixes ?? [])
-      .map(
-        (prefix): ReloadRule => ({
-          prefix,
-          kind: "hot",
-          actions: [`restart-channel:${plugin.id}` as ReloadAction],
-        }),
-      )
-      .concat(
-        (plugin.reload?.noopPrefixes ?? []).map(
-          (prefix): ReloadRule => ({
-            prefix,
-            kind: "none",
-          }),
-        ),
-      ),
-  );
-  const channelPluginStateRules: ReloadRule[] = listChannelPlugins().flatMap((plugin) => [
-    {
-      prefix: `plugins.entries.${plugin.id}`,
-      kind: "hot",
-      actions: [
-        "reload-plugins",
-        "dispose-mcp-runtimes",
-        `restart-channel:${plugin.id}` as ReloadAction,
-      ],
-    },
-  ]);
-  const pluginReloadRules: ReloadRule[] = (registry?.reloads ?? []).flatMap((entry) =>
-    (entry.registration.restartPrefixes ?? [])
-      .map(
-        (prefix): ReloadRule => ({
-          prefix,
-          kind: "restart",
-        }),
-      )
-      .concat(
-        (entry.registration.hotPrefixes ?? []).map(
-          (prefix): ReloadRule => ({
-            prefix,
-            kind: "hot",
-          }),
-        ),
-        (entry.registration.noopPrefixes ?? []).map(
-          (prefix): ReloadRule => ({
-            prefix,
-            kind: "none",
-          }),
-        ),
-      ),
-  );
-  const rules = [
-    ...BASE_RELOAD_RULES,
-    ...pluginReloadRules,
-    ...channelReloadRules,
-    ...channelPluginStateRules,
-    ...BASE_RELOAD_RULES_TAIL,
-  ];
-  cachedReloadRules = rules;
-  return rules;
+let cachedBundledChannelIds: readonly string[] | undefined;
+function getBundledChannelIds(): readonly string[] {
+  cachedBundledChannelIds ??= listBundledChannelIds();
+  return cachedBundledChannelIds;
 }
 
-function matchRule(path: string): ReloadRule | null {
-  for (const rule of listReloadRules()) {
-    if (path === rule.prefix || path.startsWith(`${rule.prefix}.`)) {
-      return rule;
+let cachedCatalog:
+  | {
+      registry: ReturnType<typeof getActivePluginRegistry>;
+      version: number;
+      rules: ReloadRule[];
+      servicePolicies: { id: string; prefixes: readonly string[] }[];
+      refinementPrefixes: string[];
+      channelPluginsById: Map<string, ChannelPlugin>;
+      channelEnvPrefixes: Array<[prefix: string, channelId: string]>;
+      officialExternalChannelEnvVars: ReturnType<typeof listOfficialExternalChannelEnvVars>;
+    }
+  | undefined;
+
+function getReloadPolicyCatalog() {
+  const registry = getActivePluginRegistry();
+  const version = getActivePluginRegistryVersion();
+  if (cachedCatalog?.registry === registry && cachedCatalog.version === version) {
+    return cachedCatalog;
+  }
+  const channelPlugins = listChannelPlugins();
+  const servicePolicies = (registry?.services ?? []).map(({ id, service }) => ({
+    id,
+    prefixes: service.reload?.configPrefixes ?? [],
+  }));
+  const channelPolicies = channelPlugins.flatMap((plugin): ReloadPolicy[] => [
+    {
+      prefixes: plugin.reload?.configPrefixes ?? [],
+      kind: "hot",
+      channels: [plugin],
+      accountScoped: plugin.reload?.accountScopedRestart,
+    },
+    { prefixes: plugin.reload?.noopPrefixes ?? [], kind: "none", channels: [plugin] },
+  ]);
+  const channelRules = expandReloadPolicies(channelPolicies);
+  const sharedPrefixes = new Set([
+    ...SHARED_CHANNEL_PREFIXES,
+    ...channelRules
+      .filter(({ prefix }) =>
+        SHARED_CHANNEL_PREFIXES.some((root) => matchesReloadPrefix(prefix, root)),
+      )
+      .map(({ prefix }) => prefix),
+  ]);
+  const policies: ReloadPolicy[] = [
+    ...CORE_RELOAD_POLICIES,
+    ...(registry?.reloads ?? []).flatMap(({ registration }) =>
+      (
+        [
+          ["restart", registration.restartPrefixes],
+          ["hot", registration.hotPrefixes],
+          ["none", registration.noopPrefixes],
+        ] as const
+      ).map(([kind, prefixes]) => ({ kind, prefixes: prefixes ?? [] })),
+    ),
+    ...Array.from(sharedPrefixes, (prefix): ReloadPolicy => {
+      const channels = channelPlugins.filter(
+        (plugin) =>
+          channelRules.find(
+            (rule) => rule.channels?.includes(plugin) && matchesReloadPrefix(prefix, rule.prefix),
+          )?.kind !== "none",
+      );
+      const hasService = servicePolicies.some(({ prefixes }) =>
+        prefixes.some((owner) => matchesReloadPrefix(prefix, owner)),
+      );
+      return { prefixes: [prefix], kind: channels.length || hasService ? "hot" : "none", channels };
+    }),
+    ...channelPolicies,
+    ...channelPlugins.map((plugin): ReloadPolicy => ({
+      prefixes: [`plugins.entries.${plugin.id}`],
+      kind: "hot",
+      actions: ["reloadPlugins", "disposeMcpRuntimes"],
+      channels: [plugin],
+    })),
+    { prefixes: ["session.scope", "session.store"], kind: "hot", actions: ["refreshHooksPolicy"] },
+    ...DEFAULT_RELOAD_POLICIES,
+  ];
+  const ownedRules = expandReloadPolicies(policies);
+  const rules = [
+    ...ownedRules,
+    ...servicePolicies.flatMap(({ prefixes }) =>
+      prefixes.map((prefix): ReloadRule => ({
+        ...ownedRules.find((owner) => matchesReloadPrefix(prefix, owner.prefix)),
+        kind: "hot",
+        prefix,
+      })),
+    ),
+  ];
+  rules.sort(compareReloadRules);
+  const channelPluginsById = new Map(channelPlugins.map((plugin) => [plugin.id, plugin]));
+  const candidateChannelIds = new Set<string>([
+    ...getBundledChannelIds(),
+    ...channelPlugins.map((plugin) => plugin.id),
+  ]);
+  const channelEnvPrefixes: Array<[prefix: string, channelId: string]> = [
+    ...[...candidateChannelIds].map((channelId): [string, string] => [
+      `${channelId.replace(/[^a-z0-9]+/gi, "_").toUpperCase()}_`,
+      channelId,
+    ]),
+    ...CHANNEL_ENV_VAR_PREFIX_ALIASES.map(([prefix, channelId]): [string, string] => [
+      prefix,
+      channelId,
+    ]),
+  ];
+  cachedCatalog = {
+    registry,
+    version,
+    rules,
+    servicePolicies,
+    refinementPrefixes: rules.map((rule) => rule.prefix),
+    channelPluginsById,
+    channelEnvPrefixes,
+    officialExternalChannelEnvVars: listOfficialExternalChannelEnvVars(),
+  };
+  return cachedCatalog;
+}
+
+export function listConfigReloadRefinementPrefixes(): string[] {
+  return getReloadPolicyCatalog().refinementPrefixes;
+}
+
+function extractConfigEnvKey(path: string): string | undefined {
+  if (path.startsWith("env.vars.")) {
+    const key = path.slice("env.vars.".length);
+    return key && !key.includes(".") ? key : undefined;
+  }
+  if (path.startsWith("env.")) {
+    const key = path.slice("env.".length);
+    if (key === "vars" || key === "shellEnv" || key.includes(".")) {
+      return undefined;
+    }
+    return key;
+  }
+  return undefined;
+}
+
+function isRestartRequiredConfigEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return (
+    RESTART_REQUIRED_CONFIG_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix)) ||
+    RESTART_REQUIRED_CONFIG_ENV_KEYS.has(upper)
+  );
+}
+
+function matchConfigEnvChannelIds(
+  key: string,
+  catalog: ReturnType<typeof getReloadPolicyCatalog>,
+): string[] {
+  const upper = key.toUpperCase();
+  const matched = new Set<string>();
+  const aliased = CHANNEL_ENV_VAR_ALIASES.get(upper);
+  if (aliased) {
+    matched.add(aliased);
+  }
+  for (const [prefix, channelId] of catalog.channelEnvPrefixes) {
+    if (upper.startsWith(prefix)) {
+      matched.add(channelId);
     }
   }
-  return null;
+  for (const { channelId, envVars } of catalog.officialExternalChannelEnvVars) {
+    if (envVars.some((envVar) => envVar.toUpperCase() === upper)) {
+      matched.add(channelId);
+    }
+  }
+  return [...matched];
 }
 
-export function resolveConfigReloadMetadata(path: string): ConfigReloadMetadata {
+function matchRule(path: string): ReloadRule | undefined {
+  const catalog = getReloadPolicyCatalog();
+  const envKey = extractConfigEnvKey(path);
+  if (envKey) {
+    if (isRestartRequiredConfigEnvKey(envKey)) {
+      return { prefix: path, kind: "restart" };
+    }
+    const matchedChannelIds = matchConfigEnvChannelIds(envKey, catalog);
+    if (matchedChannelIds.length > 0) {
+      const matchedPlugins: ChannelPlugin[] = [];
+      for (const channelId of matchedChannelIds) {
+        const plugin = catalog.channelPluginsById.get(channelId);
+        if (!plugin) {
+          return { prefix: path, kind: "restart" };
+        }
+        matchedPlugins.push(plugin);
+      }
+      return { prefix: path, kind: "hot", channels: matchedPlugins };
+    }
+  }
+  return catalog.rules.find(({ prefix }) => matchesReloadPrefix(path, prefix));
+}
+
+export function resolveConfigReloadMetadata(path: string): Pick<ReloadRule, "kind"> {
   if (isPluginInstallTimestampPath(path)) {
     return { kind: "none" };
   }
   return { kind: matchRule(path)?.kind ?? "restart" };
 }
 
-function isPluginInstallTimestampPath(path: string): boolean {
-  // Legacy compatibility only: new plugin install metadata lives in the
-  // managed plugin index, but old config writes may still touch this path.
-  return /^plugins\.installs\..+\.(installedAt|resolvedAt)$/.test(path);
+export function isPluginInstallTimestampPath(path: string): boolean {
+  return PLUGIN_INSTALL_TIMESTAMP_PATH.test(path);
 }
 
 function getPluginInstallRecords(config: unknown): Record<string, unknown> {
@@ -263,67 +532,59 @@ function getPluginInstallRecords(config: unknown): Record<string, unknown> {
   if (!isPlainObject(plugins)) {
     return {};
   }
-  // Keep legacy config install records out of gateway restart decisions while
-  // migration/doctor moves them into the managed plugin index install records.
   const installs = plugins.installs;
   return isPlainObject(installs) ? installs : {};
 }
 
-function listPluginInstallRecordDiffPaths(
-  prevConfig: unknown,
-  nextConfig: unknown,
-  visit: (record: {
-    id: string;
-    prevRecord: unknown;
-    nextRecord: unknown;
-    paths: string[];
-  }) => void,
-): string[] {
+export function resolvePluginInstallReloadMetadata(prevConfig: unknown, nextConfig: unknown) {
   const prevInstalls = getPluginInstallRecords(prevConfig);
   const nextInstalls = getPluginInstallRecords(nextConfig);
   const ids = new Set([...Object.keys(prevInstalls), ...Object.keys(nextInstalls)]);
-  const paths: string[] = [];
+  const noopPaths: string[] = [];
+  const forceChangedPaths: string[] = [];
 
   for (const id of ids) {
-    visit({ id, prevRecord: prevInstalls[id], nextRecord: nextInstalls[id], paths });
+    const prevRecord = prevInstalls[id];
+    const nextRecord = nextInstalls[id];
+    if (!isPlainObject(prevRecord) || !isPlainObject(nextRecord)) {
+      forceChangedPaths.push(`plugins.installs.${id}`);
+      continue;
+    }
+    for (const key of PLUGIN_INSTALL_TIMESTAMP_KEYS) {
+      if (prevRecord[key] !== nextRecord[key]) {
+        noopPaths.push(`plugins.installs.${id}.${key}`);
+      }
+    }
   }
 
-  return paths;
+  return { noopPaths, forceChangedPaths };
 }
 
-export function listPluginInstallTimestampMetadataPaths(
-  prevConfig: unknown,
-  nextConfig: unknown,
-): string[] {
-  return listPluginInstallRecordDiffPaths(
-    prevConfig,
-    nextConfig,
-    ({ id, prevRecord, nextRecord, paths }) => {
-      if (!isPlainObject(prevRecord) || !isPlainObject(nextRecord)) {
-        return;
-      }
-      for (const key of PLUGIN_INSTALL_TIMESTAMP_KEYS) {
-        if (prevRecord[key] !== nextRecord[key]) {
-          paths.push(`plugins.installs.${id}.${key}`);
-        }
-      }
-    },
-  );
+function extractAccountIdFromPath(channel: ChannelId, path: string): string | null {
+  const prefix = `channels.${channel}.accounts.`;
+  const id = path.startsWith(prefix) ? path.slice(prefix.length).split(".", 1)[0] : undefined;
+  return id && id !== DEFAULT_ACCOUNT_ID ? id : null;
 }
 
-export function listPluginInstallWholeRecordPaths(
-  prevConfig: unknown,
-  nextConfig: unknown,
-): string[] {
-  return listPluginInstallRecordDiffPaths(
-    prevConfig,
-    nextConfig,
-    ({ id, prevRecord, nextRecord, paths }) => {
-      if (!isPlainObject(prevRecord) || !isPlainObject(nextRecord)) {
-        paths.push(`plugins.installs.${id}`);
-      }
-    },
-  );
+function isInspectableChannelAccount(params: {
+  plugin: ChannelPlugin;
+  accountId: string;
+  config: OpenClawConfig;
+}): boolean {
+  try {
+    if (!params.plugin.config.listAccountIds(params.config).includes(params.accountId)) {
+      return false;
+    }
+    if (!params.plugin.config.inspectAccount && params.plugin.config.resolveAccountAsync) {
+      return false;
+    }
+    const inspectAccount =
+      params.plugin.config.inspectAccount ?? params.plugin.config.resolveAccount;
+    inspectAccount(params.config, params.accountId);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function buildGatewayReloadPlan(
@@ -332,56 +593,44 @@ export function buildGatewayReloadPlan(
 ): GatewayReloadPlan {
   const noopPaths = new Set(options.noopPaths);
   const forceChangedPaths = new Set(options.forceChangedPaths);
+  const roleLivePolicyOnly =
+    haveSameOperatorRoleSourcePolicies(
+      options.previousConfig?.gateway?.roles,
+      options.candidateConfig?.gateway?.roles,
+    ) &&
+    ((!options.previousCompareConfig && !options.candidateCompareConfig) ||
+      haveSameOperatorRoleSourcePolicies(
+        options.previousCompareConfig?.gateway?.roles,
+        options.candidateCompareConfig?.gateway?.roles,
+      ));
+  const restartChannelAccounts = new Map<ChannelKind, Set<string>>();
   const plan: GatewayReloadPlan = {
     changedPaths,
     restartGateway: false,
     restartReasons: [],
     hotReasons: [],
     reloadHooks: false,
+    reloadInternalHooks: false,
     restartGmailWatcher: false,
     restartCron: false,
-    restartHeartbeat: false,
-    restartHealthMonitor: false,
     reloadPlugins: false,
     restartChannels: new Set(),
+    restartServices: new Set(),
     disposeMcpRuntimes: false,
+    reconcileTailscaleSandbox: false,
+    restartChannelAccounts,
     noopPaths: [],
   };
 
-  const applyAction = (action: ReloadAction) => {
-    if (action.startsWith("restart-channel:")) {
-      const channel = action.slice("restart-channel:".length) as ChannelId;
-      plan.restartChannels.add(channel);
-      return;
-    }
-    switch (action) {
-      case "reload-hooks":
-        plan.reloadHooks = true;
-        break;
-      case "restart-gmail-watcher":
-        plan.restartGmailWatcher = true;
-        break;
-      case "restart-cron":
-        plan.restartCron = true;
-        break;
-      case "restart-heartbeat":
-        plan.restartHeartbeat = true;
-        break;
-      case "restart-health-monitor":
-        plan.restartHealthMonitor = true;
-        break;
-      case "reload-plugins":
-        plan.reloadPlugins = true;
-        break;
-      case "dispose-mcp-runtimes":
-        plan.disposeMcpRuntimes = true;
-        break;
-      default:
-        break;
-    }
-  };
-
   for (const path of changedPaths) {
+    if (
+      roleLivePolicyOnly &&
+      matchesReloadPrefix(path, "gateway.roles") &&
+      !forceChangedPaths.has(path)
+    ) {
+      plan.noopPaths.push(path);
+      continue;
+    }
     const isTimestampNoop =
       !forceChangedPaths.has(path) &&
       (noopPaths.size > 0 ? noopPaths.has(path) : isPluginInstallTimestampPath(path));
@@ -390,28 +639,77 @@ export function buildGatewayReloadPlan(
       continue;
     }
     const rule = matchRule(path);
-    if (!rule) {
+    const kind = rule?.kind ?? "restart";
+    const isCredentialRotation =
+      rule &&
+      AUTH_CREDENTIAL_PATHS.includes(rule.prefix) &&
+      canHotReloadGatewayAuthCredentials(options.previousConfig, options.candidateConfig);
+    if (kind === "restart" && !isCredentialRotation) {
       plan.restartGateway = true;
       plan.restartReasons.push(path);
       continue;
     }
-    if (rule.kind === "restart") {
-      plan.restartGateway = true;
-      plan.restartReasons.push(path);
-      continue;
-    }
-    if (rule.kind === "none") {
+    if (kind === "none") {
       plan.noopPaths.push(path);
       continue;
     }
     plan.hotReasons.push(path);
-    for (const action of rule.actions ?? []) {
-      applyAction(action);
+    for (const action of rule?.actions ?? []) {
+      plan[action] = true;
+      if (action === "reloadPlugins") {
+        (plan.reloadPluginPaths ??= []).push(path);
+      }
+    }
+    if (rule?.replaceChannelPlugins) {
+      for (const record of getReloadPolicyCatalog().registry?.plugins ?? []) {
+        if (
+          record.channelIds.some(
+            (id) => path === "channels" || matchesReloadPrefix(path, `channels.${id}`),
+          )
+        ) {
+          (plan.reloadPluginIds ??= new Set()).add(record.id);
+        }
+      }
+    }
+    for (const service of getReloadPolicyCatalog().servicePolicies) {
+      if (service.prefixes.some((prefix) => matchesReloadPrefix(path, prefix, true))) {
+        plan.restartServices?.add(service.id);
+      }
+    }
+    for (const plugin of rule?.channels ?? []) {
+      const accountId = rule?.accountScoped ? extractAccountIdFromPath(plugin.id, path) : null;
+      if (
+        accountId === null ||
+        (options.candidateConfig &&
+          !isInspectableChannelAccount({ plugin, accountId, config: options.candidateConfig }))
+      ) {
+        plan.restartChannels.add(plugin.id);
+        continue;
+      }
+      const accounts = restartChannelAccounts.get(plugin.id) ?? new Set<string>();
+      accounts.add(accountId);
+      restartChannelAccounts.set(plugin.id, accounts);
     }
   }
 
-  if (plan.restartGmailWatcher) {
-    plan.reloadHooks = true;
+  for (const channel of plan.restartChannels) {
+    restartChannelAccounts.delete(channel);
+  }
+
+  const { pluginLifecycle } = options;
+  if (pluginLifecycle) {
+    plan.pluginLifecycle = pluginLifecycle;
+    plan.reloadPlugins = true;
+    const unrelatedRestart = plan.restartReasons.find(
+      (path) => path !== "plugins" && !path.startsWith("plugins."),
+    );
+    if (unrelatedRestart) {
+      throw new Error(
+        `Cannot apply plugin change while ${unrelatedRestart} requires a Gateway restart.`,
+      );
+    }
+    plan.restartGateway = false;
+    plan.restartReasons = [];
   }
 
   return plan;

@@ -1,5 +1,8 @@
-// Talk provider types describe realtime voice provider configuration and APIs.
-import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import type { SchemaContract } from "../../packages/gateway-protocol/src/schema-contract.js";
+import type { TalkClientCreateResult } from "../../packages/gateway-protocol/src/schema/channels.js";
+import type { RealtimeVoiceAudioOutputPort } from "./audio-output-port.js";
 import type { TalkTransport } from "./talk-events.js";
 
 export type RealtimeVoiceProviderId = string;
@@ -19,6 +22,24 @@ export type RealtimeVoiceAudioFormat =
       sampleRateHz: 24000;
       channels: 1;
     };
+
+export function realtimeVoiceAudioDurationMs(
+  format: RealtimeVoiceAudioFormat,
+  byteLength: number,
+): number {
+  const bytesPerSample = format.encoding === "pcm16" ? 2 : 1;
+  return (byteLength * 1000) / (format.sampleRateHz * format.channels * bytesPerSample);
+}
+
+export type OpenAICompatibleRealtimeAudioFormat =
+  | { type: "audio/pcm"; rate: 24000 }
+  | { type: "audio/pcmu" };
+
+export function toOpenAICompatibleRealtimeAudioFormat(
+  format: RealtimeVoiceAudioFormat,
+): OpenAICompatibleRealtimeAudioFormat {
+  return format.encoding === "pcm16" ? { type: "audio/pcm", rate: 24000 } : { type: "audio/pcmu" };
+}
 
 export const REALTIME_VOICE_AUDIO_FORMAT_G711_ULAW_8KHZ: RealtimeVoiceAudioFormat = {
   encoding: "g711_ulaw",
@@ -51,12 +72,14 @@ export type RealtimeVoiceToolCallEvent = {
 };
 
 export type RealtimeVoiceToolResultOptions = {
-  /**
-   * Submit the tool result without prompting the realtime provider to generate a new assistant
-   * response. Use when another channel has already delivered the user-visible answer.
-   */
   suppressResponse?: boolean;
   willContinue?: boolean;
+};
+
+export type RealtimeVoiceCloseDisposition = "abort" | "detach";
+
+export type RealtimeVoiceCloseOptions = {
+  disposition?: RealtimeVoiceCloseDisposition;
 };
 
 export type RealtimeVoiceBridgeEvent = {
@@ -67,12 +90,108 @@ export type RealtimeVoiceBridgeEvent = {
   responseId?: string;
 };
 
+export type RealtimeVoiceResponseError = {
+  code?: string;
+  message?: string;
+  type?: string;
+};
+
+type RealtimeVoiceResponseOutcomeBase = {
+  responseId?: string;
+};
+
+export type RealtimeVoiceResponseOutcome =
+  | (RealtimeVoiceResponseOutcomeBase & { status: "completed" })
+  | (RealtimeVoiceResponseOutcomeBase & { status: "cancelled"; reason?: string })
+  | (RealtimeVoiceResponseOutcomeBase & {
+      status: "failed" | "incomplete";
+      reason?: string;
+      error?: RealtimeVoiceResponseError;
+      message: string;
+    });
+
+export function normalizeRealtimeVoiceResponseOutcome(params: {
+  providerLabel: string;
+  response: unknown;
+  responseId?: unknown;
+}): RealtimeVoiceResponseOutcome {
+  const response = isRecord(params.response) ? params.response : undefined;
+  const details = isRecord(response?.status_details) ? response.status_details : undefined;
+  const rawError = isRecord(details?.error) ? details.error : undefined;
+  const code = normalizeOptionalString(rawError?.code);
+  const errorMessage = normalizeOptionalString(rawError?.message);
+  const errorType = normalizeOptionalString(rawError?.type);
+  const error =
+    code || errorMessage || errorType
+      ? {
+          ...(code ? { code } : {}),
+          ...(errorMessage ? { message: errorMessage } : {}),
+          ...(errorType ? { type: errorType } : {}),
+        }
+      : undefined;
+  const reason = normalizeOptionalString(details?.reason);
+  const responseId =
+    normalizeOptionalString(response?.id) ?? normalizeOptionalString(params.responseId);
+  const base = responseId ? { responseId } : {};
+  switch (response?.status) {
+    case "completed":
+      return { ...base, status: "completed" };
+    case "cancelled":
+      return { ...base, status: "cancelled", ...(reason ? { reason } : {}) };
+    case "failed":
+    case "incomplete": {
+      const status = response.status;
+      const detail = [reason, errorMessage ?? code ?? errorType].filter(Boolean).join(": ");
+      return {
+        ...base,
+        status,
+        ...(reason ? { reason } : {}),
+        ...(error ? { error } : {}),
+        message: `${params.providerLabel} response ${status}${detail ? `: ${detail}` : ""}`,
+      };
+    }
+    default: {
+      const rawStatus = normalizeOptionalString(response?.status);
+      const detail = rawStatus ? `invalid status ${rawStatus}` : "missing terminal status";
+      return {
+        ...base,
+        status: "failed",
+        reason: "invalid_response_status",
+        error: { type: "invalid_response_status", message: detail },
+        message: `${params.providerLabel} response failed: ${detail}`,
+      };
+    }
+  }
+}
+
+export type RealtimeVoiceAudioClearReason = "barge-in";
+
+export type RealtimeVoiceAudioChunkMetadata = {
+  itemId: string;
+};
+
+export type RealtimeVoicePlaybackItem = {
+  itemId: string;
+  audioEndMs: number;
+};
+
 export type RealtimeVoiceBridgeCallbacks = {
-  onAudio: (audio: Buffer) => void;
-  onClearAudio: () => void;
-  onMark?: (markName: string) => void;
-  onTranscript?: (role: RealtimeVoiceRole, text: string, isFinal: boolean) => void;
+  onAudio: (audio: Buffer, metadata?: RealtimeVoiceAudioChunkMetadata) => void;
+  getPlaybackState?: () => readonly RealtimeVoicePlaybackItem[];
+  onClearAudio: (reason?: RealtimeVoiceAudioClearReason) => void;
+  onMark?: (markName: string, acknowledge?: () => void) => void;
+  onTranscript?: (
+    role: RealtimeVoiceRole,
+    text: string,
+    isFinal: boolean,
+    metadata?: { textMode: "snapshot" },
+  ) => void;
+  handleDelegationInput?: (
+    text: string,
+    respond: (message: string) => void,
+  ) => "control" | "consult";
   onEvent?: (event: RealtimeVoiceBridgeEvent) => void;
+  onResponseDone?: (outcome: RealtimeVoiceResponseOutcome) => void;
   onToolCall?: (event: RealtimeVoiceToolCallEvent) => void;
   onReady?: () => void;
   onError?: (error: Error) => void;
@@ -87,121 +206,72 @@ export type RealtimeVoiceProviderCapabilities = {
   outputAudioFormats: RealtimeVoiceAudioFormat[];
   supportsBrowserSession?: boolean;
   supportsBargeIn?: boolean;
+  handlesInputAudioBargeIn?: boolean;
   supportsToolCalls?: boolean;
+  supportsActivationNameGating?: boolean;
   supportsVideoFrames?: boolean;
   supportsSessionResumption?: boolean;
 };
 
-export type RealtimeVoiceProviderResolveConfigContext = {
-  cfg: OpenClawConfig;
-  rawConfig: RealtimeVoiceProviderConfig;
+export type RealtimeVoiceAgentConsultRunner = (params: {
+  prompt: string;
+  signal?: AbortSignal;
+}) => Promise<{ text: string }>;
+
+export type RealtimeVoiceGatewayControl = Omit<
+  RealtimeVoiceBridgeCallbacks,
+  "onAudio" | "onClearAudio" | "onMark" | "getPlaybackState"
+> & {
+  bindControl?: (
+    control: Partial<Pick<RealtimeVoiceBridge, "submitToolResult" | "sendUserMessage">>,
+  ) => void;
+  /** @deprecated Stable 2026.8.1 SDK contract; remove only with a versioned SDK break. */
+  bindBridge: (bridge: RealtimeVoiceBridge) => void;
 };
 
-export type RealtimeVoiceProviderConfiguredContext = {
-  cfg?: OpenClawConfig;
-  providerConfig: RealtimeVoiceProviderConfig;
-};
+export type RealtimeVoiceBrowserAudioContract = Extract<
+  TalkClientCreateResult,
+  { transport: "provider-websocket" }
+>["audio"];
 
-export type RealtimeVoiceBridgeCreateRequest = RealtimeVoiceBridgeCallbacks & {
-  cfg?: OpenClawConfig;
-  providerConfig: RealtimeVoiceProviderConfig;
-  audioFormat?: RealtimeVoiceAudioFormat;
-  instructions?: string;
-  autoRespondToAudio?: boolean;
-  interruptResponseOnInputAudio?: boolean;
-  tools?: RealtimeVoiceTool[];
-};
-
-export type RealtimeVoiceBrowserSessionCreateRequest = {
-  cfg?: OpenClawConfig;
-  providerConfig: RealtimeVoiceProviderConfig;
-  instructions?: string;
-  tools?: RealtimeVoiceTool[];
-  model?: string;
-  voice?: string;
-  vadThreshold?: number;
-  silenceDurationMs?: number;
-  prefixPaddingMs?: number;
-  reasoningEffort?: string;
-};
-
-export type RealtimeVoiceBrowserAudioContract = {
-  inputEncoding: "pcm16" | "g711_ulaw";
-  inputSampleRateHz: number;
-  outputEncoding: "pcm16" | "g711_ulaw";
-  outputSampleRateHz: number;
-};
-
-export type RealtimeVoiceBrowserWebRtcSdpSession = {
-  provider: RealtimeVoiceProviderId;
-  transport: "webrtc";
-  clientSecret: string;
-  offerUrl?: string;
-  offerHeaders?: Record<string, string>;
-  model?: string;
-  voice?: string;
-  expiresAt?: number;
-};
-
-export type RealtimeVoiceBrowserJsonPcmWebSocketSession = {
-  provider: RealtimeVoiceProviderId;
-  transport: "provider-websocket";
-  protocol: string;
-  clientSecret: string;
-  websocketUrl: string;
-  audio: RealtimeVoiceBrowserAudioContract;
-  initialMessage?: unknown;
-  model?: string;
-  voice?: string;
-  expiresAt?: number;
-};
-
-export type RealtimeVoiceBrowserGatewayRelaySession = {
-  provider: RealtimeVoiceProviderId;
-  transport: "gateway-relay";
-  relaySessionId: string;
-  audio: RealtimeVoiceBrowserAudioContract;
-  model?: string;
-  voice?: string;
-  expiresAt?: number;
-};
-
-export type RealtimeVoiceBrowserManagedRoomSession = {
-  provider: RealtimeVoiceProviderId;
-  transport: "managed-room";
-  roomUrl: string;
-  token?: string;
-  model?: string;
-  voice?: string;
-  expiresAt?: number;
-};
-
-export type RealtimeVoiceBrowserSession =
-  | RealtimeVoiceBrowserWebRtcSdpSession
-  | RealtimeVoiceBrowserJsonPcmWebSocketSession
-  | RealtimeVoiceBrowserGatewayRelaySession
-  | RealtimeVoiceBrowserManagedRoomSession;
+export type RealtimeVoiceBrowserSession = SchemaContract<
+  | (Omit<
+      Extract<TalkClientCreateResult, { transport: "webrtc" }>,
+      "voiceSessionId" | "clientControl"
+    > & { offerResponseMaxBytes?: number })
+  | Omit<Extract<TalkClientCreateResult, { transport: "provider-websocket" }>, "voiceSessionId">
+  | Omit<Extract<TalkClientCreateResult, { transport: "gateway-relay" }>, "voiceSessionId">
+  | Omit<Extract<TalkClientCreateResult, { transport: "managed-room" }>, "voiceSessionId">
+>;
 
 export type RealtimeVoiceBridge = {
+  setAudioOutputPort?(output: RealtimeVoiceAudioOutputPort): void;
+  outputAudioMode?: "response" | "continuous";
+  announcesResponseStart?: boolean;
+  pacesInputAudio?: boolean;
   supportsToolResultContinuation?: boolean;
+  supportsToolResultSuppression?: boolean;
+  handlesInputAudioBargeIn?: boolean;
   connect(): Promise<void>;
   sendAudio(audio: Buffer): void;
   setMediaTimestamp(ts: number): void;
-  sendUserMessage?(text: string): void;
+  sendUserMessage?(
+    text: string,
+    options?: { toolChoice?: { type: "function"; name: string } },
+  ): void;
   triggerGreeting?(instructions?: string): void;
   handleBargeIn?(options?: RealtimeVoiceBargeInOptions): void;
-  submitToolResult(callId: string, result: unknown, options?: RealtimeVoiceToolResultOptions): void;
-  acknowledgeMark(): void;
-  close(): void;
+  submitToolResult(
+    callId: string,
+    result: unknown,
+    options?: RealtimeVoiceToolResultOptions,
+  ): void | Promise<void>;
+  acknowledgeMark(markName?: string): void;
+  close(options?: RealtimeVoiceCloseOptions): void | Promise<void>;
   isConnected(): boolean;
 };
 
 export type RealtimeVoiceBargeInOptions = {
-  /**
-   * The caller has already confirmed assistant audio is still playing in its output sink.
-   * This lets providers interrupt output even when the sink cannot provide real playback marks.
-   */
   audioPlaybackActive?: boolean;
-  /** Interrupt even when normal barge-in audio-duration guards would treat the event as echo. */
   force?: boolean;
 };

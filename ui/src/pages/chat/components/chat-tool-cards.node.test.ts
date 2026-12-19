@@ -1,507 +1,240 @@
 // @vitest-environment node
 
-import { describe, expect, it, vi } from "vitest";
-import { extractToolCards } from "../../../lib/chat/tool-cards.ts";
-import { buildToolCardSidebarContent } from "./chat-tool-cards.ts";
+import { expect, it } from "vitest";
+import { resolveCanvasIframeUrl } from "../../../lib/chat/canvas-embed-policy.ts";
+import type { ToolCard } from "../../../lib/chat/chat-types.ts";
+import {
+  extractToolCardsCached as extractToolCards,
+  isRoutineWidgetReceipt,
+  resolveToolCardOutcome,
+} from "../../../lib/chat/tool-cards.ts";
+import { liveToolDisplays } from "../../../lib/chat/tool-live-output.ts";
+import { publishedToolMessage } from "../tool-stream.test-helpers.ts";
 
-vi.mock("../../../components/icons.ts", () => ({
-  icons: {},
-}));
+const assistantCards = (content: unknown[], metadata: Record<string, unknown> = {}) =>
+  extractToolCards({ role: "assistant", content, ...metadata });
 
-vi.mock("../../../lib/chat/tool-display.ts", () => ({
-  formatToolDetail: () => undefined,
-  resolveToolDisplay: ({ name }: { name: string }) => ({
-    name,
-    label:
-      {
-        sessions_spawn: "Sub-agent",
-        skill_workshop: "Skill Workshop",
-        web_search: "Web Search",
-      }[name] ??
-      name
-        .split(/[._-]/g)
-        .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : part))
-        .join(" "),
-    icon: "zap",
-  }),
-}));
+const browserCard = (browserTab: unknown, fields: Record<string, unknown>) =>
+  extractToolCards({
+    role: "toolResult",
+    toolName: "browser",
+    details: { browserTab },
+    ...fields,
+  })[0];
 
-describe("tool-card extraction", () => {
-  it("pretty-prints structured args and pairs tool output onto the same card", () => {
-    const cards = extractToolCards(
-      {
-        role: "assistant",
-        toolCallId: "call-1",
-        content: [
-          {
-            type: "toolcall",
-            id: "call-1",
-            name: "browser.open",
-            arguments: { url: "https://example.com", retry: 0 },
-          },
-          {
-            type: "toolresult",
-            id: "call-1",
-            name: "browser.open",
-            text: "Opened page",
-          },
-        ],
-      },
-      "msg:1",
-    );
-
-    expect(cards).toHaveLength(1);
-    expect(cards[0]?.id).toBe("msg:1:call-1");
-    expect(cards[0]?.name).toBe("browser.open");
-    expect(cards[0]?.outputText).toBe("Opened page");
-    expect(cards[0]?.inputText).toBe(`{
-  "url": "https://example.com",
-  "retry": 0
-}`);
-  });
-
-  it("preserves string args verbatim and keeps empty-output cards", () => {
-    const cards = extractToolCards(
-      {
-        role: "assistant",
-        toolCallId: "call-2",
-        content: [
-          {
-            type: "toolcall",
-            name: "deck_manage",
-            arguments: "with Example Deck",
-          },
-        ],
-      },
-      "msg:2",
-    );
-
-    expect(cards).toHaveLength(1);
-    expect(cards[0]?.inputText).toBe("with Example Deck");
-    expect(cards[0]?.outputText).toBeUndefined();
-  });
-
-  it("preserves tool-call input payloads from tool_use blocks", () => {
-    const cards = extractToolCards(
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool_use",
-            id: "call-2b",
-            name: "deck_manage",
-            input: { deck: "Example Deck", mode: "preview" },
-          },
-        ],
-      },
-      "msg:2b",
-    );
-
-    expect(cards).toHaveLength(1);
-    expect(cards[0]?.inputText).toBe(`{
-  "deck": "Example Deck",
-  "mode": "preview"
-}`);
-  });
-
-  it("preserves legacy callId tool block identities", () => {
-    const cards = extractToolCards(
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool_use",
-            callId: "legacy-call-id",
-            name: "bash",
-            input: { command: "pwd" },
-          },
-        ],
-      },
-      "legacy-call",
-    );
-
-    expect(cards[0]?.callId).toBe("legacy-call-id");
-    expect(cards[0]?.id).toBe("legacy-call:legacy-call-id");
-  });
-
-  it("pairs interleaved nameless tool results in content order", () => {
-    const cards = extractToolCards(
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool_use",
-            name: "browser.open",
-            input: { url: "https://example.com/a" },
-          },
-          {
-            type: "tool_result",
-            name: "browser.open",
-            text: "Opened A",
-          },
-          {
-            type: "tool_use",
-            name: "browser.open",
-            input: { url: "https://example.com/b" },
-          },
-          {
-            type: "tool_result",
-            name: "browser.open",
-            text: "Opened B",
-          },
-        ],
-      },
-      "msg:ordered",
-    );
-
-    expect(cards).toHaveLength(2);
-    expect(cards[0]?.inputText).toBe('{\n  "url": "https://example.com/a"\n}');
-    expect(cards[0]?.outputText).toBe("Opened A");
-    expect(cards[1]?.inputText).toBe('{\n  "url": "https://example.com/b"\n}');
-    expect(cards[1]?.outputText).toBe("Opened B");
-  });
-
-  it("pairs sequential nameless same-name tool results with the earliest unmatched call", () => {
-    const cards = extractToolCards(
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool_use",
-            name: "read",
-            input: { path: "a.txt" },
-          },
-          {
-            type: "tool_use",
-            name: "read",
-            input: { path: "b.txt" },
-          },
-          {
-            type: "tool_result",
-            name: "read",
-            text: "A contents",
-          },
-          {
-            type: "tool_result",
-            name: "read",
-            text: "B contents",
-          },
-        ],
-      },
-      "msg:sequential",
-    );
-
-    expect(cards).toHaveLength(2);
-    expect(cards[0]?.inputText).toBe('{\n  "path": "a.txt"\n}');
-    expect(cards[0]?.outputText).toBe("A contents");
-    expect(cards[1]?.inputText).toBe('{\n  "path": "b.txt"\n}');
-    expect(cards[1]?.outputText).toBe("B contents");
-  });
-
-  it("does not reuse nameless same-name calls after an empty result", () => {
-    const cards = extractToolCards(
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool_use",
-            name: "read",
-            input: { path: "empty.txt" },
-          },
-          {
-            type: "tool_use",
-            name: "read",
-            input: { path: "next.txt" },
-          },
-          {
-            type: "tool_result",
-            name: "read",
-            text: "",
-          },
-          {
-            type: "tool_result",
-            name: "read",
-            text: "Next contents",
-          },
-        ],
-      },
-      "msg:empty-result",
-    );
-
-    expect(cards).toHaveLength(2);
-    expect(cards[0]?.inputText).toBe('{\n  "path": "empty.txt"\n}');
-    expect(cards[0]?.outputText).toBe("");
-    expect(cards[1]?.inputText).toBe('{\n  "path": "next.txt"\n}');
-    expect(cards[1]?.outputText).toBe("Next contents");
-  });
-
-  it("extracts tool result output from text block content arrays", () => {
-    const cards = extractToolCards(
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "toolcall",
-            id: "call-read",
-            name: "read",
-            input: { path: "README.md" },
-          },
-          {
-            type: "tool_result",
-            id: "call-read",
-            name: "read",
-            content: [
-              { type: "text", text: "# Heading" },
-              { type: "text", text: "file body" },
-            ],
-          },
-        ],
-      },
-      "msg:read",
-    );
-
-    expect(cards).toHaveLength(1);
-    expect(cards[0]?.outputText).toBe("# Heading\nfile body");
-  });
-
-  it("preserves explicit tool error flags from tool result items and messages", () => {
-    const pairedCards = extractToolCards(
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "toolcall",
-            id: "call-error",
-            name: "lookup",
-          },
-          {
-            type: "tool_result",
-            id: "call-error",
-            name: "lookup",
-            text: "lookup failed",
-            isError: true,
-          },
-        ],
-      },
-      "msg:error-item",
-    );
-
-    expect(pairedCards[0]?.isError).toBe(true);
-
-    const messageFlagCards = extractToolCards(
-      {
-        role: "toolResult",
-        isError: true,
-        content: [
-          {
-            type: "tool_result",
-            id: "call-message-error",
-            name: "lookup",
-            text: "lookup failed",
-          },
-        ],
-      },
-      "msg:error-message-flag",
-    );
-
-    expect(messageFlagCards[0]?.isError).toBe(true);
-
-    const standaloneCards = extractToolCards(
-      {
-        role: "tool",
-        toolName: "lookup",
-        content: "lookup failed",
-        isError: true,
-      },
-      "msg:error-message",
-    );
-
-    expect(standaloneCards[0]?.isError).toBe(true);
-  });
-
-  it("builds sidebar content with input and empty output status", () => {
-    const [card] = extractToolCards(
-      {
-        role: "assistant",
-        toolCallId: "call-3",
-        content: [
-          {
-            type: "toolcall",
-            name: "deck_manage",
-            arguments: "with Example Deck",
-          },
-        ],
-      },
-      "msg:3",
-    );
-
-    const sidebar = buildToolCardSidebarContent(card);
-    expect(sidebar).toBe(`## Deck Manage
-
-**Tool:** \`deck_manage\`
-
-### Tool input
-\`\`\`text
-with Example Deck
-\`\`\`
-
-### Tool output
-*No output — tool completed successfully.*`);
-  });
-
-  it("builds sidebar content with a failed empty-output status for explicit errors", () => {
-    const sidebar = buildToolCardSidebarContent({
-      id: "msg:error-empty",
-      name: "lookup",
-      isError: true,
-    });
-
-    expect(sidebar).toBe(`## Lookup
-
-**Tool:** \`lookup\`
-
-### Tool error
-*No output — tool failed.*`);
-  });
-
-  it("extracts canvas handle payloads into canvas previews", () => {
-    const [card] = extractToolCards(
-      {
-        role: "tool",
-        toolName: "canvas_render",
-        content: JSON.stringify({
-          kind: "canvas",
-          view: {
-            backend: "canvas",
-            id: "cv_inline",
-            url: "/__openclaw__/canvas/documents/cv_inline/index.html",
-          },
-          presentation: {
-            target: "assistant_message",
-            title: "Inline demo",
-            preferred_height: 420,
-          },
-        }),
-      },
-      "msg:view:1",
-    );
-
-    expect(card?.preview?.kind).toBe("canvas");
-    expect(card?.preview?.surface).toBe("assistant_message");
-    expect(card?.preview?.render).toBe("url");
-    expect(card?.preview?.viewId).toBe("cv_inline");
-    expect(card?.preview?.url).toBe("/__openclaw__/canvas/documents/cv_inline/index.html");
-    expect(card?.preview?.title).toBe("Inline demo");
-    expect(card?.preview?.preferredHeight).toBe(420);
-  });
-
-  it("uses transcript metadata ids for history-backed tool messages", () => {
-    const [card] = extractToolCards(
-      {
-        role: "tool",
-        toolName: "browser.open",
-        content: [{ type: "text", text: "Opened page" }],
-        __openclaw: { id: "msg-tool-history-1", seq: 7 },
-      },
-      "msg:history",
-    );
-
-    expect(card?.messageId).toBe("msg-tool-history-1");
-    expect(card?.outputText).toBe("Opened page");
-  });
-
-  it("does not create previews for non-assistant canvas or generic outputs", () => {
-    const cases = [
-      {
-        name: "tool-card target",
-        toolName: "canvas_render",
-        content: JSON.stringify({
-          kind: "canvas",
-          view: {
-            backend: "canvas",
-            id: "cv_tool_card",
-            url: "/__openclaw__/canvas/documents/cv_tool_card/index.html",
-          },
-          presentation: {
-            target: "tool_card",
-            title: "Tool card demo",
-          },
-        }),
-      },
-      {
-        name: "inline html",
-        toolName: "canvas_render",
-        content: JSON.stringify({
-          kind: "canvas",
-          source: {
-            type: "html",
-            content: "<div>hello</div>",
-          },
-          presentation: {
-            target: "assistant_message",
-            title: "Status",
-            preferred_height: 300,
-          },
-        }),
-      },
-      {
-        name: "malformed json",
-        toolName: "canvas_render",
-        content: '{"kind":"present_view","view":{"id":"broken"}',
-      },
-      {
-        name: "generic text",
-        toolName: "browser.open",
-        content: "present_view: cv_widget",
-      },
-    ] as const;
-
-    for (const testCase of cases) {
-      const [card] = extractToolCards(
+it.each(["assistant_message", "node_panel"])(
+  "only suppresses the inline widget receipt (%s)",
+  (target) => {
+    const [card] = extractToolCards({
+      role: "toolResult",
+      toolName: "show_widget",
+      toolCallId: "widget",
+      content: [
         {
-          role: "tool",
-          toolName: testCase.toolName,
-          content: testCase.content,
+          type: "text",
+          text: JSON.stringify({
+            kind: "canvas",
+            presentation: { target },
+            view: { id: "cv_test", url: "/__openclaw__/canvas/documents/cv_test/index.html" },
+          }),
         },
-        `msg:view:${testCase.name}`,
-      );
+      ],
+    });
+    expect(card).toBeDefined();
+    expect(isRoutineWidgetReceipt(card!)).toBe(target === "assistant_message");
+  },
+);
 
-      expect(card?.preview, testCase.name).toBeUndefined();
-    }
-  });
+const browserTarget = { profile: "managed", target: "host", targetId: "tab-origin" };
+const browserDetails = { browserTab: { ...browserTarget, url: "https://example.com" } };
+const browserOutput = "Tool output";
+const browserResult = (fields: Record<string, unknown>) => ({
+  type: "tool_result",
+  text: browserOutput,
+  details: browserDetails,
+  ...fields,
 });
 
-describe("tool-card canvas URLs", () => {
-  async function loadResolver() {
-    return vi.importActual<typeof import("../../../lib/chat/tool-display.ts")>(
-      "../../../lib/chat/tool-display.ts",
-    );
+it.each([
+  ["browser", "read", true],
+  ["read", "browser", true],
+  ["browser", undefined, false],
+] as const)("trusts paired origin: %s / %s paired=%s", (callName, resultName, paired) => {
+  const cards = assistantCards([
+    { type: "toolcall", id: "origin", name: callName },
+    browserResult({
+      [paired ? "tool_use_id" : "id"]: paired ? "origin" : "unpaired",
+      name: resultName,
+    }),
+  ]);
+  expect(cards).toHaveLength(paired ? 1 : 2);
+  const card = cards.at(-1);
+  if (paired) {
+    expect(card?.name).toBe(callName);
   }
+  expect(card?.outputText).toBe(browserOutput);
+  const browserOrigin = paired && callName === "browser";
+  expect(card?.preview).toBeUndefined();
+  expect(card?.browserTab).toEqual(browserOrigin ? browserTarget : undefined);
+});
 
-  it("accepts hosted canvas paths and scopes them through the canvas capability host", async () => {
-    const { resolveCanvasIframeUrl } = await loadResolver();
+it.each([
+  ["toolName", "browser.open", false],
+  ["tool_name", "browser.open", true],
+  ["tool_name", "browser", false],
+] as const)("uses envelope origin: %s=%s paired=%s", (nameField, toolName, paired) => {
+  const [card] = extractToolCards({
+    role: "toolResult",
+    [nameField]: toolName,
+    content: [
+      ...(paired ? [{ type: "toolcall", id: "nested", name: "browser" }] : []),
+      browserResult({
+        name: toolName === "browser" ? undefined : "browser",
+        id: paired ? "nested" : undefined,
+      }),
+    ],
+  });
+  expect(card).toMatchObject({ name: "browser", outputText: browserOutput });
+  expect(card?.preview).toBeUndefined();
+  expect(card?.browserTab).toEqual(toolName === "browser" ? browserTarget : undefined);
+});
 
-    expect(resolveCanvasIframeUrl("/__openclaw__/canvas/documents/cv_demo/index.html")).toBe(
-      "/__openclaw__/canvas/documents/cv_demo/index.html",
+const nodeTarget = {
+  targetId: "t".repeat(128),
+  profile: "p".repeat(128),
+  target: "node",
+  node: "n".repeat(256),
+};
+it.each([
+  [{}, undefined],
+  [{ targetId: " " }, undefined],
+  [{ targetId: "t1" }, undefined],
+  [{ targetId: "t1", profile: "managed", target: "node" }, undefined],
+  [{ targetId: "t1", profile: "managed", target: "host", node: "node-a" }, undefined],
+  [{ targetId: "t".repeat(129), profile: "managed", target: "host" }, undefined],
+  [{ ...nodeTarget, cdpUrl: "https://private.example/", token: "synthetic" }, nodeTarget],
+  [{ ...browserTarget, url: "javascript:void(0)" }, browserTarget],
+  [{ ...browserTarget, url: 42, title: [] }, browserTarget],
+])(
+  "retains only an exact route and suppresses unsafe preview metadata (%j)",
+  (browserTab, target) => {
+    const output = JSON.stringify(browserTab);
+    const card = browserCard(browserTab, { role: "tool", content: output });
+    expect([card?.outputText, card?.details, card?.browserTab, card?.preview]).toEqual([
+      output,
+      { browserTab },
+      target,
+      undefined,
+    ]);
+  },
+);
+
+it("prefers assistant Canvas details, then text, over browser metadata", () => {
+  const browserTab = browserDetails.browserTab;
+  const canvas = { kind: "canvas", view: { id: "cv_app" }, mcpApp: { viewId: "cv_app" } };
+  const textCanvas = { ...canvas, view: { id: "cv_text" }, mcpApp: { viewId: "cv_text" } };
+  for (const [toolName, target] of [
+    ["browser", "assistant_message"],
+    ["browser", "node_panel"],
+    ["canvas_render", undefined],
+  ] as const) {
+    const message = {
+      role: "tool",
+      toolName,
+      details: { browserTab, ...(target ? { mcpAppPreview: { ...canvas, target } } : {}) },
+      content: JSON.stringify(textCanvas),
+    };
+    expect(extractToolCards(message)[0]?.preview).toMatchObject({
+      kind: "canvas",
+      surface: "assistant_message",
+      viewId: target === "assistant_message" ? "cv_app" : "cv_text",
+    });
+  }
+});
+
+it("keeps a same-name result with different legacy call IDs separate from an open call", () => {
+  const cards = assistantCards([
+    { type: "tool_use", id: "call-a", name: "read" },
+    { type: "tool_result", callId: "call-b", name: "read", text: "B failed", isError: true },
+  ]);
+
+  expect(
+    cards.map((card) => [card.callId, card.name, card.completed, card.outputText, card.isError]),
+  ).toEqual([
+    ["call-a", "read", undefined, undefined, undefined],
+    ["call-b", "read", true, "B failed", true],
+  ]);
+});
+
+it.each([
+  ["only the call owns an ID", { id: "call-a" }, {}],
+  ["only the result owns an ID", {}, { tool_use_id: "call-b" }],
+])("preserves legacy same-name fallback when %s", (_label, callId, resultId) => {
+  const cards = assistantCards([
+    { type: "tool_use", ...callId, name: "read" },
+    { type: "tool_result", ...resultId, name: "read", text: "Legacy contents" },
+  ]);
+
+  expect(cards).toMatchObject([{ name: "read", completed: true, outputText: "Legacy contents" }]);
+});
+
+it("does not reuse nameless same-name calls after an empty result", () => {
+  const cards = assistantCards([
+    { type: "tool_use", name: "read", input: { path: "empty.txt" } },
+    { type: "tool_use", name: "read", input: { path: "next.txt" } },
+    { type: "tool_result", name: "read", text: "" },
+    { type: "tool_result", name: "read", text: "Next contents" },
+  ]);
+
+  expect(cards.map(({ inputText, outputText }) => [inputText, outputText])).toEqual([
+    ['{\n  "path": "empty.txt"\n}', ""],
+    ['{\n  "path": "next.txt"\n}', "Next contents"],
+  ]);
+  expect(cards[0]?.completed).toBe(true);
+});
+
+const entry = "/__openclaw__/canvas/documents/cv_demo/index.html";
+const host = "http://127.0.0.1:19003/__openclaw__/cap/cap_123";
+it.each([
+  [entry, undefined, false, entry],
+  [entry, host, false, `${host}${entry}`],
+  ["/not-canvas/snake.html", undefined, false, undefined],
+  ["https://example.com/evil.html", undefined, false, undefined],
+  ["file:///tmp/snake.html", undefined, true, undefined],
+  ["https://example.com/embed.html?x=1#y", undefined, true, "https://example.com/embed.html?x=1#y"],
+] as const)("scopes canvas: %s %s external=%s", (url, capabilityHost, external, expected) => {
+  expect(resolveCanvasIframeUrl(url, capabilityHost, external)).toBe(expected);
+});
+
+it.each([
+  [false, '{"error": "partial text"}', "running", "unrecorded"],
+  [true, "ok", "succeeded", "succeeded"],
+] as const)(
+  "settles live output only with a result receipt: %s",
+  (received, text, active, idle) => {
+    const message = publishedToolMessage({ name: "bash", output: text, resultReceived: received });
+    const cards = extractToolCards(message);
+    expect(cards).toMatchObject([{ live: true, completed: received, outputText: text }]);
+    expect(liveToolDisplays.get(message)).toEqual(
+      received ? undefined : { outputText: text, liveOutput: undefined },
     );
     expect(
-      resolveCanvasIframeUrl(
-        "/__openclaw__/canvas/documents/cv_demo/index.html",
-        "http://127.0.0.1:19003/__openclaw__/cap/cap_123",
-      ),
-    ).toBe(
-      "http://127.0.0.1:19003/__openclaw__/cap/cap_123/__openclaw__/canvas/documents/cv_demo/index.html",
-    );
-  });
+      cards.map((card) => [
+        resolveToolCardOutcome(card, true),
+        resolveToolCardOutcome(card, false),
+      ]),
+    ).toEqual([[active, idle]]);
+  },
+);
 
-  it("rejects unsafe canvas frame URLs unless external embeds are explicitly enabled", async () => {
-    const { resolveCanvasIframeUrl } = await loadResolver();
-
-    expect(resolveCanvasIframeUrl("/not-canvas/snake.html")).toBeUndefined();
-    expect(resolveCanvasIframeUrl("https://example.com/evil.html")).toBeUndefined();
-    expect(resolveCanvasIframeUrl("file:///tmp/snake.html")).toBeUndefined();
-    expect(resolveCanvasIframeUrl("https://example.com/embed.html?x=1#y", undefined, true)).toBe(
-      "https://example.com/embed.html?x=1#y",
-    );
-  });
+it.each(["start", "end"] as const)("keeps unknown activity: %s", (phase) => {
+  const card: ToolCard = {
+    id: "call-live",
+    name: "bash",
+    live: true,
+    completed: false,
+    activity: { itemId: "tool:call-live", kind: "tool", phase, title: "Outcome unknown" },
+  };
+  expect(resolveToolCardOutcome(card, true)).toBe(phase === "start" ? "running" : "unknown");
+  expect(resolveToolCardOutcome(card, false)).toBe("unknown");
 });

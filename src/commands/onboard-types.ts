@@ -1,89 +1,75 @@
-/**
- * Shared onboarding option and choice types.
- *
- * These types model CLI flags plus plugin-defined dynamic auth options used by
- * interactive and non-interactive setup.
- */
 import type { ChannelId } from "../channels/plugins/types.public.js";
 import type { SecretInputMode } from "../plugins/provider-auth-types.js";
 import type { GatewayDaemonRuntime } from "./daemon-runtime.js";
 
 export type OnboardMode = "local" | "remote";
 
-/**
- * Auth choices are plugin-owned contract ids plus a few legacy aliases that
- * are normalized elsewhere (for example `oauth` -> `setup-token`).
- */
 type BuiltInAuthChoice =
   /** @deprecated Use `setup-token`. */
   "oauth" | "setup-token" | "token" | "apiKey" | "custom-api-key" | "skip";
 export type AuthChoice = BuiltInAuthChoice | (string & {});
 
-/** Auth choice groups are plugin-owned ids plus the core `custom` bucket. */
 export type AuthChoiceGroupId = "custom" | (string & {});
-export type GatewayAuthChoice = "token" | "password";
 export type ResetScope = "config" | "config+creds+sessions" | "full";
-export type GatewayBind = "loopback" | "lan" | "auto" | "custom" | "tailnet";
-export type TailscaleMode = "off" | "serve" | "funnel";
-export type NodeManagerChoice = "npm" | "pnpm" | "bun";
+const NODE_MANAGER_CHOICES = ["npm", "pnpm", "bun"] as const;
+export type NodeManagerChoice = (typeof NODE_MANAGER_CHOICES)[number];
+const ONBOARD_FLOWS = ["quickstart", "advanced", "manual", "import"] as const;
+type OnboardFlow = (typeof ONBOARD_FLOWS)[number];
 export type ChannelChoice = ChannelId;
 export type { SecretInputMode } from "../plugins/provider-auth-types.js";
 
+export function isNodeManagerChoice(value: unknown): value is NodeManagerChoice {
+  return NODE_MANAGER_CHOICES.some((choice) => choice === value);
+}
+
+export function isOnboardFlow(value: unknown): value is OnboardFlow {
+  return ONBOARD_FLOWS.some((flow) => flow === value);
+}
+
 type OnboardDynamicProviderOptions = {
-  /**
-   * Provider-specific non-interactive auth flags are plugin-owned and keyed by
-   * manifest `providerAuthChoices[].optionKey` values.
-   */
   [optionKey: string]: unknown;
 };
 
-/** Parsed options accepted by `openclaw onboard`. */
 export type OnboardOptions = OnboardDynamicProviderOptions & {
   mode?: OnboardMode;
-  /** "manual" is an alias for "advanced". */
-  flow?: "quickstart" | "advanced" | "manual" | "import";
-  /** Force the classic multi-step interactive wizard instead of the bootstrap flow. */
+  flow?: OnboardFlow;
   classic?: boolean;
+  tui?: boolean;
   workspace?: string;
+  agentName?: string;
+  team?: boolean;
   nonInteractive?: boolean;
-  /** Required for non-interactive setup; skips the interactive risk prompt when true. */
   acceptRisk?: boolean;
   reset?: boolean;
   resetScope?: ResetScope;
   authChoice?: AuthChoice;
-  /** Used when `authChoice=token` in non-interactive mode. */
   tokenProvider?: string;
-  /** Used when `authChoice=token` in non-interactive mode. */
   token?: string;
-  /** Used when `authChoice=token` in non-interactive mode. */
   tokenProfileId?: string;
-  /** Used when `authChoice=token` in non-interactive mode. */
   tokenExpiresIn?: string;
-  /** API key persistence mode for setup flows (default: plaintext). */
   secretInputMode?: SecretInputMode;
   arceeaiApiKey?: string;
   cloudflareAiGatewayAccountId?: string;
   cloudflareAiGatewayGatewayId?: string;
   customBaseUrl?: string;
   customApiKey?: string;
+  customNoAuth?: boolean;
   lmstudioApiKey?: string;
   customModelId?: string;
+  customModelIds?: string[];
   customProviderId?: string;
   customCompatibility?: "openai" | "openai-responses" | "anthropic";
   customImageInput?: boolean;
   gatewayPort?: number;
-  gatewayBind?: GatewayBind;
-  gatewayAuth?: GatewayAuthChoice;
+  gatewayBind?: "loopback" | "lan" | "auto" | "custom" | "tailnet";
+  gatewayAuth?: "token" | "password";
   gatewayToken?: string;
   gatewayTokenRefEnv?: string;
   gatewayPassword?: string;
-  tailscale?: TailscaleMode;
-  tailscaleResetOnExit?: boolean;
+  tailscale?: "off" | "serve" | "funnel";
   installDaemon?: boolean;
   daemonRuntime?: GatewayDaemonRuntime;
   skipChannels?: boolean;
-  /** @deprecated Legacy alias for `skipChannels`. */
-  skipProviders?: boolean;
   skipSkills?: boolean;
   skipBootstrap?: boolean;
   skipSearch?: boolean;
@@ -94,6 +80,7 @@ export type OnboardOptions = OnboardDynamicProviderOptions & {
   nodeManager?: NodeManagerChoice;
   remoteUrl?: string;
   remoteToken?: string;
+  remotePassword?: string;
   importFrom?: string;
   importSource?: string;
   importSecrets?: boolean;

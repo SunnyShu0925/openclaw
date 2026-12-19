@@ -1,2696 +1,866 @@
-// Covers command-session store updates after agent runs, CLI compaction, and
-// runtime metadata persistence.
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../../config/config.js";
-import type { SessionEntry } from "../../config/sessions.js";
-import { loadSessionStore } from "../../config/sessions.js";
-import type { EmbeddedAgentRunResult } from "../embedded-agent.js";
+import { describe, expect, it as baseIt, vi } from "vitest";
 import {
-  clearCliSessionInStore,
-  recordCliCompactionInStore,
+  isSessionEntryDataSql,
+  observeHostDataSql,
+} from "../../../test/helpers/sqlite-statement-execution-counter.js";
+import type { OpenClawConfig } from "../../config/config.js";
+import type { InternalSessionEntry as SessionEntry } from "../../config/sessions.js";
+import { contextBudgetStatusFixture } from "../../config/sessions/context-budget.test-support.js";
+import {
+  accountSessionGoalUsage,
+  buildCreatedSessionGoal,
+  captureSessionGoalBudget,
+} from "../../config/sessions/goals-transitions.js";
+import * as sessionAccessor from "../../config/sessions/session-accessor.js";
+import { composeSessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
+import { parseCliOutput } from "../cli-output.js";
+import { createGeminiBackend } from "../cli-output.test-helpers.js";
+import {
+  observeCandidateGoalUsage,
+  hasRunEntryGoalUsage,
+  type RunEntryGoalUsage,
+} from "../embedded-agent-runner/run-entry-goal-usage.js";
+import { publishEmbeddedRequestContext } from "../embedded-agent-runner/run/attempt-context-accounting.js";
+import { modelDefinition } from "../model-auth.fixtures.test-support.js";
+import { recordCliCompactionInStore } from "./session-store.js";
+import {
+  createRunResult,
+  loadPersistedSessionEntry,
+  seedSessionStore,
   updateSessionStoreAfterAgentRun,
-} from "./session-store.js";
+  withTempSessionStore,
+} from "./session-store.test-support.js";
 import { resolveSession } from "./session.js";
 
-const sessionStoreMocks = vi.hoisted(() => ({
-  updateSessionStore: vi.fn(),
-}));
+const { loadSessionEntry } = sessionAccessor;
 
-vi.mock("../model-selection.js", () => ({
-  isCliProvider: (provider: string, cfg?: OpenClawConfig) =>
-    Object.hasOwn(cfg?.agents?.defaults?.cliBackends ?? {}, provider),
+vi.mock("../model-selection.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../model-selection.js")>()),
+  isCliProvider: (provider: string, _cfg?: OpenClawConfig) =>
+    ["claude-cli", "codex-cli", "google-gemini-cli"].includes(provider.trim().toLowerCase()),
   normalizeProviderId: (provider: string) => provider.trim().toLowerCase(),
 }));
 
-type MockCost = {
-  input?: number;
-  output?: number;
-};
+const sessionId = "test-session";
+const sessionKey = "agent:main:explicit:test-session";
+type Update = Parameters<typeof updateSessionStoreAfterAgentRun>[0];
+type Compact = Parameters<typeof recordCliCompactionInStore>[0];
 
-type MockProviderModel = {
-  id: string;
-  cost?: MockCost;
-};
+function runResult(
+  agentMeta: Partial<Parameters<typeof createRunResult>[0]> = {},
+  meta: Parameters<typeof createRunResult>[1] = {},
+) {
+  return createRunResult({ sessionId, provider: "openai", model: "gpt-5.5", ...agentMeta }, meta);
+}
 
-type MockUsageFormatConfig = {
-  models?: {
-    providers?: Record<string, { models?: MockProviderModel[] }>;
-  };
-};
+function candidateGoalUsage(
+  goal: NonNullable<SessionEntry["goal"]>,
+  cli: boolean,
+  runtime: string,
+  meta: Update["result"]["meta"],
+): Update["goalUsage"] {
+  const usage: RunEntryGoalUsage = {};
+  observeCandidateGoalUsage(usage, { cli, runtime, meta });
+  return hasRunEntryGoalUsage(usage)
+    ? { admitted: captureSessionGoalBudget(goal)!, tokens: usage.goalTokens }
+    : undefined;
+}
 
-vi.mock("../../utils/usage-format.js", () => ({
-  estimateUsageCost: (params: { usage?: { input?: number; output?: number }; cost?: MockCost }) => {
-    if (!params.usage || !params.cost) {
-      return undefined;
-    }
-    const input = params.usage.input ?? 0;
-    const output = params.usage.output ?? 0;
-    const costInput = params.cost.input ?? 0;
-    const costOutput = params.cost.output ?? 0;
-    const total = input * costInput + output * costOutput;
-    if (!Number.isFinite(total)) {
-      return undefined;
-    }
-    return total / 1e6;
-  },
-  resolveModelCostConfig: (params: { provider?: string; model?: string; config?: unknown }) => {
-    const providers = (params.config as MockUsageFormatConfig | undefined)?.models?.providers;
-    if (!providers) {
-      return undefined;
-    }
-    const model = providers[params.provider ?? ""]?.models?.find(
-      (entry) => entry.id === params.model,
-    );
-    if (!model) {
-      return undefined;
-    }
-    return model.cost;
-  },
-}));
-
-vi.mock("../../config/sessions.js", async () => {
-  const fsSync = await import("node:fs");
-  const fsLocal = await import("node:fs/promises");
-  const pathLocal = await import("node:path");
-  const readStore = async (storePath: string): Promise<Record<string, SessionEntry>> => {
-    try {
-      return JSON.parse(await fsLocal.readFile(storePath, "utf8")) as Record<string, SessionEntry>;
-    } catch {
-      return {};
-    }
-  };
-  const writeStore = async (storePath: string, store: Record<string, SessionEntry>) => {
-    await fsLocal.mkdir(pathLocal.dirname(storePath), { recursive: true });
-    await fsLocal.writeFile(storePath, JSON.stringify(store, null, 2), "utf8");
-  };
-  sessionStoreMocks.updateSessionStore.mockImplementation(
-    async <T>(
-      storePath: string,
-      mutator: (store: Record<string, SessionEntry>) => Promise<T> | T,
-    ) => {
-      const store = await readStore(storePath);
-      const previousAcpByKey = new Map(
-        Object.entries(store)
-          .filter(
-            (entry): entry is [string, SessionEntry & { acp: NonNullable<SessionEntry["acp"]> }] =>
-              Boolean(entry[1]?.acp),
-          )
-          .map(([key, entry]) => [key, entry.acp]),
-      );
-      const result = await mutator(store);
-      // The mocked store keeps ACP metadata sticky to preserve the production
-      // merge behavior that protects persistent ACP session handles.
-      for (const [key, acp] of previousAcpByKey) {
-        const next = store[key];
-        if (next && !next.acp) {
-          next.acp = acp;
-        }
-      }
-      await writeStore(storePath, store);
-      return result;
-    },
-  );
+function accountingFact(
+  storePath: string,
+  target: Partial<NonNullable<Update["compactionAccounting"]>["target"]> = {},
+): NonNullable<Update["compactionAccounting"]> {
   return {
-    mergeSessionEntry: (existing: SessionEntry | undefined, patch: Partial<SessionEntry>) => ({
-      ...existing,
-      ...patch,
-      sessionId: patch.sessionId ?? existing?.sessionId ?? "mock-session",
-      updatedAt: Math.max(existing?.updatedAt ?? 0, patch.updatedAt ?? 0, Date.now()),
-    }),
-    setSessionRuntimeModel: (entry: SessionEntry, runtime: { provider: string; model: string }) => {
-      entry.modelProvider = runtime.provider;
-      entry.model = runtime.model;
-      return true;
-    },
-    updateSessionStore: sessionStoreMocks.updateSessionStore,
-    loadSessionStore: (storePath: string) => {
-      try {
-        return JSON.parse(fsSync.readFileSync(storePath, "utf8")) as Record<string, SessionEntry>;
-      } catch {
-        return {};
-      }
-    },
-    canonicalizeAbsoluteSessionFilePath: (filePath: string) => pathLocal.resolve(filePath),
-    rewriteSessionFileForNewSessionId: (params: {
-      sessionFile?: string;
-      previousSessionId: string;
-      nextSessionId: string;
-    }) => params.sessionFile?.replace(params.previousSessionId, params.nextSessionId),
-    resolveSessionFilePathOptions: (params: unknown) => params,
-    resolveSessionFilePath: (sessionId: string, entry?: SessionEntry) =>
-      entry?.sessionFile ?? pathLocal.join("/tmp", `${sessionId}.jsonl`),
-  };
-});
-
-function acpMeta() {
-  return {
-    backend: "acpx",
-    agent: "codex",
-    runtimeSessionName: "runtime-1",
-    mode: "persistent" as const,
-    state: "idle" as const,
-    lastActivityAt: Date.now(),
+    kind: "durable",
+    count: 0,
+    currentContextSnapshot: { tokens: 42 },
+    target: { agentId: "main", sessionId, sessionKey, storePath, ...target },
   };
 }
 
-async function withTempSessionStore<T>(
-  run: (params: { dir: string; storePath: string }) => Promise<T>,
-): Promise<T> {
-  // Session-store tests exercise real JSON persistence, but each case gets an
-  // isolated file so mutation order remains deterministic.
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-session-store-"));
-  try {
-    return await run({ dir, storePath: path.join(dir, "sessions.json") });
-  } finally {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+function sessionFixture({ dir, storePath }: { dir: string; storePath: string }) {
+  const sessionStore: Record<string, SessionEntry> = {};
+  const cfg = { session: { store: storePath, mainKey: "main" }, agents: { defaults: {} } };
+  const persist = (entry: SessionEntry) => seedSessionStore(storePath, { [sessionKey]: entry });
+  const read = () => loadPersistedSessionEntry(storePath, sessionKey);
+  return {
+    dir,
+    cfg,
+    storePath,
+    sessionStore,
+    persist,
+    seed: async (patch: Partial<SessionEntry> = {}) => {
+      const entry: SessionEntry = { sessionId, updatedAt: 1, ...patch };
+      await persist(entry);
+      sessionStore[sessionKey] = entry;
+      return entry;
+    },
+    update: (params: Partial<Update> = {}) =>
+      updateSessionStoreAfterAgentRun({
+        cfg: {},
+        sessionId,
+        sessionKey,
+        storePath,
+        sessionStore,
+        defaultProvider: "openai",
+        defaultModel: "gpt-5.5",
+        result: runResult(),
+        ...params,
+      }),
+    compact: (params: Pick<Compact, "compactionKind" | "expectedSession" | "tokensAfter">) =>
+      recordCliCompactionInStore({
+        agentId: "main",
+        sessionKey,
+        sessionStore,
+        storePath,
+        ...params,
+      }),
+    read,
+    resolve: (target: Pick<Parameters<typeof resolveSession>[0], "sessionId" | "sessionKey">) =>
+      resolveSession({ cfg, ...target }),
+    check: (expected: Partial<SessionEntry>, cleared: (keyof SessionEntry)[] = []) => {
+      for (const entry of [sessionStore[sessionKey], read()]) {
+        expect(entry).toMatchObject(expected);
+        for (const field of cleared) {
+          expect(entry?.[field]).toBeUndefined();
+        }
+      }
+    },
+  };
+}
+
+const it = baseIt.extend<{ s: ReturnType<typeof sessionFixture> }>({
+  s: async ({ task: _task }, use) => withTempSessionStore((paths) => use(sessionFixture(paths))),
+});
+
+function accountingState(revision: number): SessionEntry {
+  return {
+    sessionId: `visible-session-${revision}`,
+    updatedAt: revision,
+    sessionStartedAt: revision * 100,
+    lastInteractionAt: revision * 10,
+    lastActivityAt: revision * 10 + 1,
+    modelProvider: revision === 1 ? "anthropic" : "openai",
+    model: revision === 1 ? "claude-opus-4-6" : "gpt-5.5",
+    contextTokens: revision * 100_000,
+    inputTokens: revision * 11,
+    outputTokens: revision * 22,
+    totalTokens: revision * 333,
+    totalTokensFresh: true,
+    cacheRead: revision * 4,
+    cacheWrite: revision * 5,
+    estimatedCostUsd: revision * 0.25,
+    abortedLastRun: false,
+    cliSessionBindings: { "claude-cli": { sessionId: `cli-session-${revision}` } },
+    compactionCount: revision * 7,
+  };
 }
 
 describe("updateSessionStoreAfterAgentRun", () => {
-  it("preserves a concurrent rename and unpin during final accounting", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-management-race";
-      const sessionId = "test-management-race-session";
-      const staleEntry: SessionEntry = {
-        sessionId,
-        updatedAt: 1,
-        label: "Old label",
-        pinnedAt: 100,
-        chatType: "direct",
-        elevatedLevel: "full",
-        inheritedToolAllow: ["exec"],
-        sendPolicy: "allow",
-      };
-      const sessionStore = { [sessionKey]: staleEntry };
-      const concurrentEntry: SessionEntry = {
-        ...staleEntry,
-        chatType: "group",
-        label: "Renamed while running",
-        sendPolicy: "deny",
-        updatedAt: 2,
-      };
-      delete concurrentEntry.elevatedLevel;
-      delete concurrentEntry.inheritedToolAllow;
-      delete concurrentEntry.pinnedAt;
-      await fs.writeFile(
-        storePath,
-        JSON.stringify({
-          [sessionKey]: concurrentEntry,
-        }),
+  it("settles earlier private usage after a preflight winner", async ({ s }) => {
+    const initial = await s.seed({ activeWriterRunId: "fallback" });
+    const goal = buildCreatedSessionGoal(
+      initial,
+      { objective: "Retain earlier work", tokenBudget: 10 },
+      1,
+    );
+    await s.seed({ ...initial, goal });
+    await s.update({
+      result: runResult(
+        { agentHarnessId: "codex", usage: { total: 4 } },
+        { providerStarted: false },
+      ),
+      goalUsage: { admitted: captureSessionGoalBudget(goal)!, tokens: 12 },
+    });
+    for (const entry of [s.read(), s.sessionStore[sessionKey]]) {
+      expect(entry?.goal).toMatchObject({ id: goal.id, tokensUsed: 12, status: "budget_limited" });
+    }
+  });
+
+  for (const scenario of [
+    {
+      label: "reported CLI usage",
+      harness: undefined,
+      cli: true,
+      usage: { input: 40_000, output: 5_000 },
+      started: undefined,
+      succeeded: true,
+      status: "budget_limited",
+      tokens: 45_000,
+    },
+    {
+      label: "unreported CLI usage",
+      harness: undefined,
+      cli: true,
+      usage: undefined,
+      started: undefined,
+      succeeded: true,
+      status: "usage_limited",
+      tokens: 0,
+    },
+    {
+      label: "CLI preflight result",
+      harness: undefined,
+      cli: true,
+      usage: undefined,
+      started: false,
+      succeeded: true,
+      status: "active",
+      tokens: 0,
+    },
+    {
+      label: "failed CLI after delivery",
+      harness: undefined,
+      cli: true,
+      usage: undefined,
+      started: true,
+      succeeded: false,
+      status: "usage_limited",
+      tokens: 0,
+    },
+    {
+      label: "failed started provider",
+      harness: "openclaw",
+      cli: false,
+      usage: undefined,
+      started: true,
+      succeeded: false,
+      status: "usage_limited",
+      tokens: 0,
+    },
+    {
+      label: "failure before provider start",
+      harness: "openclaw",
+      cli: false,
+      usage: undefined,
+      started: false,
+      succeeded: false,
+      status: "active",
+      tokens: 0,
+    },
+    {
+      label: "native harness accounting",
+      harness: "codex",
+      cli: false,
+      usage: { input: 40_000, output: 5_000 },
+      started: true,
+      succeeded: true,
+      status: "active",
+      tokens: 0,
+    },
+  ] as const) {
+    it(`settles the admitted Goal from ${scenario.label}`, async ({ s }) => {
+      const writerRunId = "goal-command-writer";
+      const initial = await s.seed({ activeWriterRunId: writerRunId });
+      const goal = buildCreatedSessionGoal(
+        initial,
+        { objective: "Index poems", tokenBudget: 40_000 },
+        1,
       );
-
-      await updateSessionStoreAfterAgentRun({
-        cfg: {} as OpenClawConfig,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.5",
-        result: {
-          meta: {
-            durationMs: 1,
-            agentMeta: { sessionId, provider: "openai", model: "gpt-5.5" },
-          },
-        },
-      });
-
-      expect(sessionStore[sessionKey]).toMatchObject({
-        chatType: "group",
-        label: "Renamed while running",
-        model: "gpt-5.5",
-        sendPolicy: "deny",
-      });
-      expect(sessionStore[sessionKey]?.elevatedLevel).toBeUndefined();
-      expect(sessionStore[sessionKey]?.inheritedToolAllow).toBeUndefined();
-      expect(sessionStore[sessionKey]?.pinnedAt).toBeUndefined();
-      expect(loadSessionStore(storePath, { skipCache: true })[sessionKey]).toEqual(
-        sessionStore[sessionKey],
-      );
-    });
-  });
-
-  it("passes resolved maintenance config to the gateway turn store write", async () => {
-    sessionStoreMocks.updateSessionStore.mockClear();
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        session: {
-          maintenance: {
-            mode: "enforce",
-            maxEntries: 42,
-          },
-        },
-      } as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-maintenance-config";
-      const sessionId = "test-maintenance-config-session";
-      const now = Date.now();
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: now,
-        },
-        ...Object.fromEntries(
-          Array.from({ length: 45 }, (_, index) => [
-            `agent:main:stale:${index}`,
-            {
-              sessionId: `stale-${index}`,
-              updatedAt: now - index - 1,
-            } satisfies SessionEntry,
-          ]),
-        ),
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 1,
-          agentMeta: {
-            sessionId,
-            provider: "openai",
-            model: "gpt-5.5",
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.5",
-        result,
-      });
-
-      const persisted = loadSessionStore(storePath, { skipCache: true });
-      expect(Object.keys(persisted)).toHaveLength(42);
-      expect(persisted[sessionKey]?.sessionId).toBe(sessionId);
-      expect(persisted["agent:main:stale:44"]).toBeUndefined();
-    });
-  });
-
-  it("persists the selected embedded harness id on the session", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-harness-pin";
-      const sessionId = "test-harness-pin-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 1,
-          agentMeta: {
-            sessionId,
-            provider: "openai",
-            model: "gpt-5.4",
-            agentHarnessId: "codex",
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.4",
-        result,
-      });
-
-      expect(sessionStore[sessionKey]?.agentHarnessId).toBe("codex");
-      expect(loadSessionStore(storePath)[sessionKey]?.agentHarnessId).toBe("codex");
-    });
-  });
-
-  it("persists rotated compaction session identity and transcript file", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-rotated-session";
-      const sessionId = "test-rotated-session-old";
-      const rotatedSessionId = "test-rotated-session-new";
-      const rotatedSessionFile = path.join(path.dirname(storePath), "rotated-session.jsonl");
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          sessionFile: path.join(path.dirname(storePath), "old-session.jsonl"),
-          updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId: rotatedSessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.5",
-        result: {
-          meta: {
-            durationMs: 1,
-            agentMeta: {
-              sessionId: rotatedSessionId,
-              sessionFile: rotatedSessionFile,
-              provider: "openai",
-              model: "gpt-5.5",
-              compactionCount: 1,
-            },
-          },
-        },
-      });
-
-      expect(sessionStore[sessionKey]).toMatchObject({
-        sessionId: rotatedSessionId,
-        sessionFile: rotatedSessionFile,
-        usageFamilyKey: sessionKey,
-        usageFamilySessionIds: [sessionId, rotatedSessionId],
-        compactionCount: 1,
-      });
-      expect(sessionStore[sessionKey]?.sessionStartedAt).toBeGreaterThan(1);
-    });
-  });
-
-  it("uses the runtime context budget from agent metadata instead of cold fallback", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-runtime-context";
-      const sessionId = "test-runtime-context-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 1,
-          agentMeta: {
-            sessionId,
-            provider: "openai",
-            model: "gpt-5.5",
-            contextTokens: 400_000,
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.5",
-        result,
-      });
-
-      expect(sessionStore[sessionKey]?.contextTokens).toBe(400_000);
-      expect(loadSessionStore(storePath)[sessionKey]?.contextTokens).toBe(400_000);
-    });
-  });
-
-  it("caps configured context override by the resolved runtime model window", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        models: {
-          providers: {
-            openai: {
-              models: [{ id: "gpt-5.5", contextWindow: 272_000 }],
-            },
-          },
-        },
-      } as unknown as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-capped-context-override";
-      const sessionId = "test-capped-context-override-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 1,
-          agentMeta: {
-            sessionId,
-            provider: "openai",
-            model: "gpt-5.5",
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        contextTokensOverride: 1_000_000,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.5",
-        result,
-      });
-
-      expect(sessionStore[sessionKey]?.contextTokens).toBe(272_000);
-      expect(loadSessionStore(storePath)[sessionKey]?.contextTokens).toBe(272_000);
-    });
-  });
-
-  it("clears the embedded harness pin after a CLI run", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        agents: {
-          defaults: {
-            cliBackends: {
-              "claude-cli": {
-                command: "claude",
-              },
-            },
-          },
-        },
-      } as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-harness-pin-cli";
-      const sessionId = "test-harness-pin-cli-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          agentHarnessId: "codex",
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 1,
-          executionTrace: { runner: "cli" },
-          agentMeta: {
-            sessionId: "cli-session-123",
-            provider: "claude-cli",
-            model: "claude-sonnet-4-6",
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-sonnet-4-6",
-        result,
-      });
-
-      expect(sessionStore[sessionKey]?.agentHarnessId).toBeUndefined();
-      expect(loadSessionStore(storePath)[sessionKey]?.agentHarnessId).toBeUndefined();
-    });
-  });
-
-  it("persists claude-cli session bindings when the backend is configured", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        agents: {
-          defaults: {
-            cliBackends: {
-              "claude-cli": {
-                command: "claude",
-              },
-            },
-          },
-        },
-      } as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-claude-cli";
-      const sessionId = "test-openclaw-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 1,
-          agentMeta: {
-            sessionId: "cli-session-123",
-            provider: "claude-cli",
-            model: "claude-sonnet-4-6",
-            cliSessionBinding: {
-              sessionId: "cli-session-123",
-            },
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        contextTokensOverride: 200_000,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-sonnet-4-6",
-        result,
-      });
-
-      expect(sessionStore[sessionKey]?.cliSessionBindings?.["claude-cli"]).toEqual({
-        sessionId: "cli-session-123",
-      });
-      expect(sessionStore[sessionKey]?.sessionId).toBe(sessionId);
-      expect(sessionStore[sessionKey]?.cliSessionIds?.["claude-cli"]).toBe("cli-session-123");
-      expect(sessionStore[sessionKey]?.claudeCliSessionId).toBe("cli-session-123");
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.cliSessionBindings?.["claude-cli"]).toEqual({
-        sessionId: "cli-session-123",
-      });
-      expect(persisted[sessionKey]?.sessionId).toBe(sessionId);
-      expect(persisted[sessionKey]?.cliSessionIds?.["claude-cli"]).toBe("cli-session-123");
-      expect(persisted[sessionKey]?.claudeCliSessionId).toBe("cli-session-123");
-    });
-  });
-
-  it("clears stale CLI bindings when a successful run reports an unflushed replacement", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        agents: {
-          defaults: {
-            cliBackends: {
-              "claude-cli": {
-                command: "claude",
-              },
-            },
-          },
-        },
-      } as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-clear-unflushed-cli";
-      const sessionId = "test-openclaw-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          cliSessionBindings: {
-            "claude-cli": {
-              sessionId: "stale-cli-session",
-              authEpoch: "old-epoch",
-            },
-            "codex-cli": {
-              sessionId: "codex-session",
-            },
-          },
-          cliSessionIds: {
-            "claude-cli": "stale-cli-session",
-            "codex-cli": "codex-session",
-          },
-          claudeCliSessionId: "stale-cli-session",
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 1,
-          agentMeta: {
-            sessionId: "",
-            provider: "claude-cli",
-            model: "claude-sonnet-4-6",
-            clearCliSessionBinding: true,
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        contextTokensOverride: 200_000,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-sonnet-4-6",
-        result,
-      });
-
-      expect(sessionStore[sessionKey]?.cliSessionBindings?.["claude-cli"]).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cliSessionBindings?.["codex-cli"]).toEqual({
-        sessionId: "codex-session",
-      });
-      expect(sessionStore[sessionKey]?.cliSessionIds?.["claude-cli"]).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cliSessionIds?.["codex-cli"]).toBe("codex-session");
-      expect(sessionStore[sessionKey]?.claudeCliSessionId).toBeUndefined();
-
-      const persisted = loadSessionStore(storePath, { skipCache: true });
-      expect(persisted[sessionKey]?.cliSessionBindings?.["claude-cli"]).toBeUndefined();
-      expect(persisted[sessionKey]?.cliSessionIds?.["claude-cli"]).toBeUndefined();
-      expect(persisted[sessionKey]?.claudeCliSessionId).toBeUndefined();
-    });
-  });
-
-  it("preserves ACP metadata when caller has a stale session snapshot", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:codex:acp:test-acp-preserve";
-      const sessionId = "test-acp-session";
-
-      const existing: SessionEntry = {
-        sessionId,
-        updatedAt: Date.now(),
-        acp: acpMeta(),
-      };
-      await fs.writeFile(storePath, JSON.stringify({ [sessionKey]: existing }, null, 2), "utf8");
-
-      const staleInMemory: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: Date.now(),
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg: {} as never,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore: staleInMemory,
-        contextTokensOverride: 200_000,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.4",
-        result: {
-          payloads: [],
-          meta: {
-            aborted: false,
-            agentMeta: {
-              provider: "openai",
-              model: "gpt-5.4",
-            },
-          },
-        } as never,
-      });
-
-      const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
-      expect(persisted?.acp?.backend).toBe("acpx");
-      expect(persisted?.acp?.agent).toBe("codex");
-      expect(persisted?.acp?.runtimeSessionName).toBe("runtime-1");
-      expect(persisted?.acp?.mode).toBe("persistent");
-      expect(persisted?.acp?.state).toBe("idle");
-      expect(staleInMemory[sessionKey]?.acp).toEqual(persisted?.acp);
-    });
-  });
-
-  it("preserves terminal lifecycle state when caller has a stale running snapshot", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-lifecycle-preserve";
-      const sessionId = "test-lifecycle-preserve-session";
-      const terminalEntry: SessionEntry = {
-        sessionId,
-        updatedAt: 2_000,
-        status: "done",
-        startedAt: 1_000,
-        endedAt: 1_900,
-        runtimeMs: 900,
-      };
-      await fs.writeFile(storePath, JSON.stringify({ [sessionKey]: terminalEntry }, null, 2));
-
-      const staleInMemory: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1_100,
-          status: "running",
-          startedAt: 1_000,
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore: staleInMemory,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.4",
-        result: {
-          payloads: [],
-          meta: {
-            aborted: false,
-            agentMeta: {
-              provider: "openai",
-              model: "gpt-5.4",
-            },
-          },
-        } as never,
-      });
-
-      const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
-      expect(persisted?.status).toBe("done");
-      expect(persisted?.startedAt).toBe(1_000);
-      expect(persisted?.endedAt).toBe(1_900);
-      expect(persisted?.runtimeMs).toBe(900);
-      expect(persisted?.modelProvider).toBe("openai");
-      expect(persisted?.model).toBe("gpt-5.4");
-      expect(staleInMemory[sessionKey]?.status).toBe("done");
-    });
-  });
-
-  it("persists latest systemPromptReport for downstream warning dedupe", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:codex:report:test-system-prompt-report";
-      const sessionId = "test-system-prompt-report-session";
-
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: Date.now(),
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2), "utf8");
-
-      const report = {
-        source: "run" as const,
-        generatedAt: Date.now(),
-        bootstrapTruncation: {
-          warningMode: "once" as const,
-          warningSignaturesSeen: ["sig-a", "sig-b"],
-        },
-        systemPrompt: {
-          chars: 1,
-          projectContextChars: 1,
-          nonProjectContextChars: 0,
-        },
-        injectedWorkspaceFiles: [],
-        skills: { promptChars: 0, entries: [] },
-        tools: { listChars: 0, schemaChars: 0, entries: [] },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg: {} as never,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        contextTokensOverride: 200_000,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.4",
-        result: {
-          payloads: [],
-          meta: {
-            agentMeta: {
-              provider: "openai",
-              model: "gpt-5.4",
-            },
-            systemPromptReport: report,
-          },
-        } as never,
-      });
-
-      const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
-      expect(persisted?.systemPromptReport?.bootstrapTruncation?.warningSignaturesSeen).toEqual([
-        "sig-a",
-        "sig-b",
-      ]);
-      expect(sessionStore[sessionKey]?.systemPromptReport?.bootstrapTruncation?.warningMode).toBe(
-        "once",
-      );
-    });
-  });
-
-  it("stores and reloads the runtime model for explicit session-id-only runs", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        session: {
-          store: storePath,
-          mainKey: "main",
-        },
-        agents: {
-          defaults: {
-            cliBackends: {
-              "claude-cli": { command: "claude" },
-            },
-          },
-        },
-      } as never;
-
-      const first = resolveSession({
-        cfg,
-        sessionId: "explicit-session-123",
-      });
-
-      expect(first.sessionKey).toBe("agent:main:explicit:explicit-session-123");
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId: first.sessionId,
-        sessionKey: first.sessionKey!,
-        storePath: first.storePath,
-        sessionStore: first.sessionStore!,
-        contextTokensOverride: 200_000,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-sonnet-4-6",
-        result: {
-          payloads: [],
-          meta: {
-            agentMeta: {
-              provider: "claude-cli",
-              model: "claude-sonnet-4-6",
-              sessionId: "claude-cli-session-1",
-              cliSessionBinding: {
-                sessionId: "claude-cli-session-1",
-                authEpoch: "auth-epoch-1",
-              },
-            },
-          },
-        } as never,
-      });
-
-      const second = resolveSession({
-        cfg,
-        sessionId: "explicit-session-123",
-      });
-
-      expect(second.sessionKey).toBe(first.sessionKey);
-      expect(second.sessionEntry?.cliSessionBindings?.["claude-cli"]).toEqual({
-        sessionId: "claude-cli-session-1",
-        authEpoch: "auth-epoch-1",
-      });
-
-      const persisted = loadSessionStore(storePath, { skipCache: true })[first.sessionKey!];
-      expect(persisted?.cliSessionBindings?.["claude-cli"]).toEqual({
-        sessionId: "claude-cli-session-1",
-        authEpoch: "auth-epoch-1",
-      });
-    });
-  });
-
-  it("reuses a completed run entry while the session is still fresh", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:terminal-cli-session";
-      const existingSessionId = "terminal-cli-session-old";
-      const now = Date.now();
-      await fs.writeFile(
-        storePath,
-        JSON.stringify(
+      await s.seed({ activeWriterRunId: writerRunId, goal });
+      await s.update({
+        result: runResult(
           {
-            [sessionKey]: {
-              sessionId: existingSessionId,
-              updatedAt: now,
-              status: "done",
-              startedAt: now - 1_000,
-              endedAt: now - 100,
-              runtimeMs: 900,
-            },
+            agentHarnessId: scenario.harness,
+            usage: scenario.usage,
+            diagnosticUsage: scenario.cli ? scenario.usage : undefined,
           },
-          null,
-          2,
+          {
+            providerStarted: scenario.started,
+            ...(scenario.cli ? { executionTrace: { runner: "cli", fallbackUsed: false } } : {}),
+          },
         ),
+        goalUsage: candidateGoalUsage(
+          goal,
+          scenario.cli,
+          scenario.harness ?? "cli",
+          runResult(
+            {
+              usage: scenario.usage,
+              diagnosticUsage: scenario.cli ? scenario.usage : undefined,
+            },
+            { providerStarted: scenario.started },
+          ).meta,
+        ),
+      });
+      for (const stored of [s.read(), s.sessionStore[sessionKey]]) {
+        expect(stored?.goal).toMatchObject({
+          id: goal.id,
+          status: scenario.status,
+          tokensUsed: scenario.tokens,
+        });
+      }
+    });
+  }
+
+  for (const sample of [
+    { name: "zero", stats: { total_tokens: 0 }, tokens: 0 },
+    { name: "partial", stats: { output_tokens: 5 }, tokens: undefined },
+    { name: "complete", stats: { input_tokens: 9, output_tokens: 3 }, tokens: 12 },
+    { name: "missing", stats: {}, tokens: undefined },
+    { name: "context only", stats: undefined, tokens: undefined },
+  ]) {
+    it(`settles a command Goal from Gemini ${sample.name}`, async ({ s }) => {
+      const initial = await s.seed({ activeWriterRunId: "gemini-command-writer" });
+      const goal = buildCreatedSessionGoal(
+        initial,
+        { objective: "Check parsed usage", tokenBudget: 10 },
+        1,
       );
-
-      const result = resolveSession({
-        cfg: {
-          session: {
-            store: storePath,
-            mainKey: "main",
+      await s.seed({ activeWriterRunId: "gemini-command-writer", goal });
+      const output = sample.stats
+        ? parseCliOutput({
+            raw: JSON.stringify({
+              type: "result",
+              status: "success",
+              result: "done",
+              stats: sample.stats,
+            }),
+            backend: createGeminiBackend(),
+            providerId: "google-gemini-cli",
+            outputMode: "jsonl",
+          })
+        : { usage: { input: 9, output: 3 }, diagnosticUsage: undefined };
+      await s.update({
+        result: runResult(
+          {
+            provider: "google-gemini-cli",
+            usage: output.usage,
+            diagnosticUsage: output.diagnosticUsage,
           },
-        } as OpenClawConfig,
-        sessionKey,
+          { providerStarted: true, executionTrace: { runner: "cli", fallbackUsed: false } },
+        ),
+        goalUsage: candidateGoalUsage(
+          goal,
+          true,
+          "cli",
+          runResult({ diagnosticUsage: output.diagnosticUsage }, { providerStarted: true }).meta,
+        ),
       });
-
-      expect(result.isNewSession).toBe(false);
-      expect(result.sessionId).toBe(existingSessionId);
-      expect(result.sessionEntry?.sessionId).toBe(existingSessionId);
-      expect(result.sessionEntry?.status).toBe("done");
-      expect(result.sessionEntry?.endedAt).toBe(now - 100);
+      for (const stored of [s.read(), s.sessionStore[sessionKey]]) {
+        expect(stored?.goal).toMatchObject({
+          id: goal.id,
+          tokensUsed: sample.tokens ?? 0,
+          status:
+            sample.tokens === undefined
+              ? "usage_limited"
+              : sample.tokens >= 10
+                ? "budget_limited"
+                : "active",
+        });
+      }
     });
+  }
+
+  it("publishes request occupancy during a turn and replaces it with final accounting", async ({
+    s,
+  }) => {
+    const entry = await s.seed({
+      activeWriterRunId: "context-writer",
+      lifecycleRevision: "context-generation",
+      totalTokens: 436_631,
+      totalTokensFresh: true,
+    });
+    const target = {
+      agentId: "main",
+      sessionId,
+      sessionKey,
+      storePath: s.storePath,
+      expectedLifecycleRevision: entry.lifecycleRevision,
+      expectedWriterRunId: entry.activeWriterRunId,
+    };
+    const attempt = {
+      runId: "context-writer",
+      inputProvenance: { kind: "internal_system" as const, sourceTool: "cron_execution" },
+      preparedSessionTarget: { target, assertCurrent: composeSessionSourceAssertion([]) },
+    };
+    for (const tokens of [810_448, 20_000]) {
+      await publishEmbeddedRequestContext(attempt, tokens);
+      expect(s.read()).toMatchObject({ totalTokens: tokens, totalTokensFresh: true, updatedAt: 1 });
+    }
+    await publishEmbeddedRequestContext(
+      {
+        ...attempt,
+        preparedSessionTarget: {
+          ...attempt.preparedSessionTarget,
+          target: { ...target, expectedWriterRunId: "retired" },
+        },
+      },
+      900_000,
+    );
+    expect(s.read()?.totalTokens).toBe(20_000);
+    await s.update({
+      preserveUserFacingSessionModelState: true,
+      compactionAccounting: {
+        ...accountingFact(s.storePath, {
+          lifecycleRevision: entry.lifecycleRevision,
+          activeWriterRunId: entry.activeWriterRunId,
+        }),
+        currentContextSnapshot: { tokens: 20_015 },
+      },
+    });
+    expect(s.read()).toMatchObject({ totalTokens: 20_015, totalTokensFresh: true });
   });
 
-  it("preserves previous totalTokens when provider returns no usage data (#67667)", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-no-usage";
-      const sessionId = "test-session";
-
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 21225,
-          totalTokensFresh: true,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "minimax",
-            model: "MiniMax-M2.7",
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "minimax",
-        defaultModel: "MiniMax-M2.7",
-        result,
+  it.for(["finalizer", "cli-compaction"] as const)(
+    "publishes %s cache at commit without overwriting a subsequent writer",
+    async (operation, { s }) => {
+      const owner = await s.seed({
+        lifecycleRevision: "lifecycle",
+        activeWriterRunId: "current-writer",
+        compactionCount: 2,
+        cliSessionBindings: { codex: { sessionId: "native-session" } },
+        totalTokens: 900,
+        totalTokensFresh: true,
       });
-
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(21225);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(false);
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.totalTokens).toBe(21225);
-      expect(persisted[sessionKey]?.totalTokensFresh).toBe(false);
-    });
-  });
-
-  it("persists estimated context budget status without marking stale usage fresh", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-context-budget-status";
-      const sessionId = "test-context-budget-status-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 21225,
-          totalTokensFresh: true,
-        },
+      const replacement: SessionEntry = {
+        ...owner,
+        activeWriterRunId: "replacement-writer",
+        updatedAt: 2,
+        compactionCount: 9,
+        totalTokens: 777,
       };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "minimax",
-            model: "MiniMax-M2.7",
-            contextBudgetStatus: {
-              schemaVersion: 1,
-              source: "pre-prompt-estimate",
-              updatedAt: 123,
-              provider: "minimax",
-              model: "MiniMax-M2.7",
-              route: "fits",
-              shouldCompact: false,
-              estimatedPromptTokens: 18_000,
-              contextTokenBudget: 32_000,
-              promptBudgetBeforeReserve: 28_000,
-              reserveTokens: 4_000,
-              effectiveReserveTokens: 4_000,
-              remainingPromptBudgetTokens: 10_000,
-              overflowTokens: 0,
-              toolResultReducibleChars: 0,
-              messageCount: 4,
-              unwindowedMessageCount: 4,
+      const observed: Array<{ cached: SessionEntry; persisted?: SessionEntry }> = [];
+      let replacementSnapshot: SessionEntry | undefined;
+      const originalPatch = sessionAccessor.patchSessionEntryCore;
+      const patch = vi
+        .spyOn(sessionAccessor, "patchSessionEntryCore")
+        .mockImplementation((scope, patchEntry, options) =>
+          originalPatch(scope, patchEntry, {
+            ...options,
+            onCommitted: (committed) => {
+              options?.onCommitted?.(committed);
+              if (scope.sessionKey !== sessionKey || scope.storePath !== s.storePath) {
+                return;
+              }
+              observed.push({
+                cached: s.sessionStore[sessionKey]!,
+                persisted: loadSessionEntry({ ...scope, readConsistency: "latest" }),
+              });
+              sessionAccessor.replaceSessionEntrySync(scope, replacement);
+              const canonicalReplacement = loadSessionEntry({
+                ...scope,
+                readConsistency: "latest",
+              });
+              if (!canonicalReplacement) {
+                throw new Error("expected the committed replacement writer");
+              }
+              replacementSnapshot = structuredClone(canonicalReplacement);
+              s.sessionStore[sessionKey] = canonicalReplacement;
             },
-          },
-        },
-      };
+          }),
+        );
+      try {
+        let recorded: SessionEntry | undefined;
+        if (operation === "cli-compaction") {
+          recorded = await s.compact({
+            compactionKind: "native-harness",
+            expectedSession: owner,
+            tokensAfter: 42,
+          });
+        } else {
+          await s.update({
+            defaultModel: "gpt-5.6-luna",
+            compactionAccounting: accountingFact(s.storePath, {
+              lifecycleRevision: owner.lifecycleRevision,
+              activeWriterRunId: owner.activeWriterRunId,
+            }),
+            result: { meta: { durationMs: 1 } },
+          });
+        }
 
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "minimax",
-        defaultModel: "MiniMax-M2.7",
-        result,
-      });
+        expect(observed).toHaveLength(1);
+        expect(observed[0]?.persisted).toMatchObject({
+          activeWriterRunId: "current-writer",
+          totalTokens: 42,
+          cliSessionBindings: { codex: { sessionId: "native-session" } },
+          compactionCount: operation === "cli-compaction" ? 3 : 2,
+        });
+        expect(observed[0]?.cached).toEqual(observed[0]?.persisted);
+        expect(replacementSnapshot).toBeDefined();
+        expect(s.sessionStore[sessionKey]).toEqual(replacementSnapshot);
+        expect(s.read()).toEqual(replacementSnapshot);
+        if (operation === "cli-compaction") {
+          expect(recorded).toEqual(observed[0]?.persisted);
+        }
+      } finally {
+        patch.mockRestore();
+      }
+    },
+  );
 
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(21225);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(false);
-      expect(sessionStore[sessionKey]?.contextBudgetStatus).toMatchObject({
-        source: "pre-prompt-estimate",
-        estimatedPromptTokens: 18_000,
-        contextTokenBudget: 32_000,
-      });
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.contextBudgetStatus?.estimatedPromptTokens).toBe(18_000);
+  it("prices usage from the prepared agent directory", async ({ s }) => {
+    const costKey = "agent:marie:dashboard:cost-accounting";
+    const agentDir = path.join(s.dir, "agents", "marie", "agent");
+    const model = modelDefinition("gpt-5.5", {
+      cost: { input: 2, output: 4, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128_000,
     });
-  });
+    const localModel = { id: model.id, cost: { ...model.cost, input: 3, output: 5 } };
+    await fs.mkdir(agentDir, { recursive: true });
+    await fs.writeFile(
+      path.join(agentDir, "models.json"),
+      JSON.stringify({ providers: { openai: { models: [localModel] } } }),
+    );
 
-  it("clears stale estimated context budget status when a runtime refresh has no current estimate", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-clear-context-budget-status";
-      const sessionId = "test-clear-context-budget-status-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 21225,
-          totalTokensFresh: false,
-          contextBudgetStatus: {
-            schemaVersion: 1,
-            source: "pre-prompt-estimate",
-            updatedAt: 123,
-            provider: "anthropic",
-            model: "claude-sonnet-4.6",
-            route: "fits",
-            shouldCompact: false,
-            estimatedPromptTokens: 18_000,
-            contextTokenBudget: 32_000,
-            promptBudgetBeforeReserve: 28_000,
-            reserveTokens: 4_000,
-            effectiveReserveTokens: 4_000,
-            remainingPromptBudgetTokens: 10_000,
-            overflowTokens: 0,
-            toolResultReducibleChars: 0,
-            messageCount: 4,
-            unwindowedMessageCount: 4,
-          },
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "minimax",
-            model: "MiniMax-M2.7",
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "minimax",
-        defaultModel: "MiniMax-M2.7",
-        result,
-      });
-
-      expect(sessionStore[sessionKey]?.modelProvider).toBe("minimax");
-      expect(sessionStore[sessionKey]?.model).toBe("MiniMax-M2.7");
-      expect(sessionStore[sessionKey]?.contextBudgetStatus).toBeUndefined();
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.contextBudgetStatus).toBeUndefined();
-    });
-  });
-
-  it("does not treat CLI cumulative usage as a fresh context snapshot", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        agents: {
-          defaults: {
-            cliBackends: {
-              "claude-cli": { command: "claude" },
-            },
-          },
-        },
-      } as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-cli-cumulative-usage";
-      const sessionId = "test-cli-cumulative-usage-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 95_000,
-          totalTokensFresh: true,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        contextTokensOverride: 1_000_000,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-opus-4-7",
-        result: {
-          meta: {
-            durationMs: 1,
-            executionTrace: { runner: "cli" },
-            agentMeta: {
-              sessionId,
-              provider: "claude-cli",
-              model: "claude-opus-4-7",
-              usage: {
-                input: 3_800_000,
-                output: 20_000,
-                total: 3_820_000,
-              },
-            },
-          },
-        },
-      });
-
-      expect(sessionStore[sessionKey]?.inputTokens).toBe(3_800_000);
-      expect(sessionStore[sessionKey]?.outputTokens).toBe(20_000);
-      expect(sessionStore[sessionKey]?.totalTokens).toBeUndefined();
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(false);
-    });
-  });
-
-  it("uses the compaction snapshot when non-CLI last-call context is unavailable", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-unavailable-context";
-      const sessionId = "test-unavailable-context-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 95_000,
-          totalTokensFresh: true,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg: {} as OpenClawConfig,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "anthropic",
-        defaultModel: "claude-fable-5",
-        result: {
-          meta: {
-            durationMs: 1,
-            agentMeta: {
-              sessionId,
-              provider: "anthropic",
-              model: "claude-fable-5",
-              usage: {
-                input: 12,
-                output: 15_104,
-                cacheRead: 819_661,
-                cacheWrite: 93_130,
-                total: 927_907,
-              },
-              lastCallUsage: {
-                input: 12,
-                output: 15_104,
-                cacheRead: 819_661,
-                cacheWrite: 93_130,
-                contextUsage: { state: "unavailable" },
-                total: 927_907,
-              },
-              compactionTokensAfter: 80_000,
-            },
-          },
-        } as EmbeddedAgentRunResult,
-      });
-
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(80_000);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(true);
-      expect(sessionStore[sessionKey]?.cacheRead).toBeUndefined();
-    });
-  });
-
-  it("persists CLI lastCallUsage as the context snapshot (totalTokens)", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        agents: {
-          defaults: {
-            cliBackends: {
-              "claude-cli": { command: "claude" },
-            },
-          },
-        },
-      } as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-cli-last-call-usage";
-      const sessionId = "test-cli-last-call-usage-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        contextTokensOverride: 1_000_000,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-opus-4-7",
-        result: {
-          meta: {
-            durationMs: 1,
-            executionTrace: { runner: "cli" },
-            agentMeta: {
-              sessionId,
-              provider: "claude-cli",
-              model: "claude-opus-4-7",
-              usage: {
-                input: 6,
-                output: 25,
-                cacheRead: 50_000,
-                cacheWrite: 0,
-              },
-              lastCallUsage: {
-                input: 6,
-                output: 25,
-                cacheRead: 50_000,
-                cacheWrite: 0,
-              },
-            },
-          },
-        },
-      });
-
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(50_006);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(true);
-      expect(loadSessionStore(storePath)[sessionKey]?.totalTokens).toBe(50_006);
-      expect(loadSessionStore(storePath)[sessionKey]?.totalTokensFresh).toBe(true);
-    });
-  });
-
-  it("persists compaction tokensAfter when provider usage is unavailable", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-compaction-tokens-after";
-      const sessionId = "test-compaction-tokens-after-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "minimax",
-            model: "MiniMax-M2.7",
-            compactionCount: 1,
-            compactionTokensAfter: 21_225,
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "minimax",
-        defaultModel: "MiniMax-M2.7",
-        result,
-      });
-
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(21_225);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(true);
-      expect(sessionStore[sessionKey]?.compactionCount).toBe(1);
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.totalTokens).toBe(21_225);
-      expect(persisted[sessionKey]?.totalTokensFresh).toBe(true);
-    });
-  });
-
-  it("prefers fresh CLI usage over zero compaction tokensAfter", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-zero-compaction-with-usage";
-      const sessionId = "test-zero-compaction-with-usage-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 1_794_391,
-          totalTokensFresh: true,
-          inputTokens: 20,
-          outputTokens: 10_855,
-          cacheRead: 1_761_324,
-          cacheWrite: 33_047,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-opus-4-7",
-        result: {
-          meta: {
-            durationMs: 500,
-            agentMeta: {
-              sessionId,
-              provider: "claude-cli",
-              model: "claude-opus-4-7",
-              usage: {
-                input: 20,
-                output: 10_855,
-                cacheRead: 1_761_324,
-                cacheWrite: 33_047,
-              },
-              lastCallUsage: {
-                input: 20,
-                output: 10_855,
-                cacheRead: 1_761_324,
-                cacheWrite: 33_047,
-              },
-              compactionCount: 1,
-              compactionTokensAfter: 0,
-            },
-          },
-        } as EmbeddedAgentRunResult,
-      });
-
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(1_794_391);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(true);
-      expect(sessionStore[sessionKey]?.inputTokens).toBe(20);
-      expect(sessionStore[sessionKey]?.outputTokens).toBe(10_855);
-      expect(sessionStore[sessionKey]?.cacheRead).toBe(1_761_324);
-      expect(sessionStore[sessionKey]?.cacheWrite).toBe(33_047);
-    });
-  });
-
-  it("prefers fresh usage over positive compaction tokensAfter", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-positive-compaction-with-usage";
-      const sessionId = "test-positive-compaction-with-usage-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 180_000,
-          totalTokensFresh: true,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.5",
-        result: {
-          meta: {
-            durationMs: 500,
-            agentMeta: {
-              sessionId,
-              provider: "openai",
-              model: "gpt-5.5",
-              usage: {
-                input: 100_000,
-                output: 3_000,
-                cacheRead: 20_000,
-              },
-              lastCallUsage: {
-                input: 91_000,
-                output: 1_000,
-                cacheRead: 4_000,
-              },
-              compactionCount: 1,
-              compactionTokensAfter: 80_000,
-            },
-          },
-        } as EmbeddedAgentRunResult,
-      });
-
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(120_000);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(true);
-      expect(sessionStore[sessionKey]?.inputTokens).toBe(100_000);
-      expect(sessionStore[sessionKey]?.outputTokens).toBe(3_000);
-      expect(sessionStore[sessionKey]?.cacheRead).toBe(20_000);
-    });
-  });
-
-  it("accepts zero compaction tokensAfter when provider usage is unavailable", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-zero-compaction-tokens-after";
-      const sessionId = "test-zero-compaction-tokens-after-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 12_000,
-          totalTokensFresh: true,
-          inputTokens: 20,
-          outputTokens: 10_855,
-          cacheRead: 1_761_324,
-          cacheWrite: 33_047,
-          contextBudgetStatus: {
-            schemaVersion: 1,
-            source: "pre-prompt-estimate",
-            updatedAt: 1,
-            provider: "claude-cli",
-            model: "claude-opus-4-7",
-            route: "compact_only",
-            shouldCompact: true,
-            estimatedPromptTokens: 1_794_391,
-            contextTokenBudget: 1_048_576,
-            promptBudgetBeforeReserve: 1_044_480,
-            reserveTokens: 4_096,
-            effectiveReserveTokens: 4_096,
-            remainingPromptBudgetTokens: 0,
-            overflowTokens: 749_911,
-            toolResultReducibleChars: 0,
-            messageCount: 0,
-            unwindowedMessageCount: 0,
-          },
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "minimax",
-        defaultModel: "MiniMax-M2.7",
-        result: {
-          meta: {
-            durationMs: 500,
-            agentMeta: {
-              sessionId,
-              provider: "minimax",
-              model: "MiniMax-M2.7",
-              compactionCount: 1,
-              compactionTokensAfter: 0,
-            },
-          },
-        } as EmbeddedAgentRunResult,
-      });
-
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(0);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(true);
-      expect(sessionStore[sessionKey]?.compactionCount).toBe(1);
-      expect(sessionStore[sessionKey]?.inputTokens).toBeUndefined();
-      expect(sessionStore[sessionKey]?.outputTokens).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cacheRead).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cacheWrite).toBeUndefined();
-      expect(sessionStore[sessionKey]?.contextBudgetStatus).toBeUndefined();
-    });
-  });
-
-  it("ignores non-finite compaction tokensAfter values", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-compaction-tokens-after-invalid";
-      const sessionId = "test-compaction-tokens-after-invalid-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 12_000,
-          totalTokensFresh: true,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "minimax",
-        defaultModel: "MiniMax-M2.7",
-        result: {
-          meta: {
-            durationMs: 500,
-            agentMeta: {
-              sessionId,
-              provider: "minimax",
-              model: "MiniMax-M2.7",
-              compactionCount: 1,
-              compactionTokensAfter: Number.POSITIVE_INFINITY,
-            },
-          },
-        },
-      });
-
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(12_000);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(false);
-    });
-  });
-
-  it("snapshots cost instead of accumulating (fixes #69347)", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
+    await s.update({
+      agentId: "marie",
+      cfg: {
+        agents: { ownership: "explicit", entries: { main: {}, marie: {} } },
         models: {
           providers: {
-            openai: {
-              models: [
-                {
-                  id: "gpt-4",
-                  cost: {
-                    input: 10,
-                    output: 30,
-                    cacheRead: 0,
-                    cacheWrite: 0,
-                  },
-                },
-              ],
-            },
+            openai: { baseUrl: "https://api.openai.com/v1", models: [model] },
           },
         },
-      } as unknown as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-cost-snapshot";
-      const sessionId = "test-cost-snapshot-session";
+      } satisfies OpenClawConfig,
+      agentDir,
+      sessionKey: costKey,
+      result: runResult({ usage: { input: 1_000_000, output: 1_000_000 } }),
+    });
 
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
+    expect(s.sessionStore[costKey]?.estimatedCostUsd).toBe(8);
+  });
+
+  it("preserves concurrent management and permissions", async ({ s }) => {
+    const stale = await s.seed({
+      label: "Old label",
+      pinnedAt: 100,
+      chatType: "direct",
+      elevatedLevel: "full",
+      inheritedToolAllow: ["exec"],
+      sendPolicy: "allow",
+      agentHarnessId: "openclaw",
+    });
+    const concurrent: SessionEntry = {
+      ...stale,
+      chatType: "group",
+      label: "Renamed while running",
+      sendPolicy: "deny",
+      updatedAt: 2,
+    };
+    delete concurrent.elevatedLevel;
+    delete concurrent.inheritedToolAllow;
+    delete concurrent.pinnedAt;
+    await s.persist(concurrent);
+    const sql = observeHostDataSql();
+    await s
+      .update({
+        result: runResult({
+          contextTokens: 32_000,
+          contextTokensSource: "runtime",
+        }),
+      })
+      .finally(sql.restore);
+    expect(sql.queries.filter(isSessionEntryDataSql)).toEqual([]);
+    s.check(
+      {
+        chatType: "group",
+        label: "Renamed while running",
+        model: "gpt-5.5",
+        sendPolicy: "deny",
+        contextTokens: 32_000,
+        contextTokensSource: "runtime",
+      },
+      ["agentHarnessId", "elevatedLevel", "inheritedToolAllow", "pinnedAt"],
+    );
+    expect(s.read()).toEqual(s.sessionStore[sessionKey]);
+  });
+
+  it("rejects public compaction metadata as rebind authority", async ({ s }) => {
+    await s.seed({ sessionFile: "old-session.jsonl" });
+    await s.update({
+      sessionId: "rotated-session",
+      result: runResult({
+        sessionId: "rotated-session",
+        sessionFile: "rotated-session.jsonl",
+        compactionCount: 1,
+      }),
+    });
+    s.check({ sessionId }, ["compactionCount"]);
+  });
+
+  it("persists explicit-session runtime models", async ({ s }) => {
+    const first = await s.resolve({ sessionId });
+    expect(first.sessionKey).toBe(sessionKey);
+    await s.update({
+      cfg: s.cfg,
+      sessionId: first.sessionId,
+      sessionKey: first.sessionKey!,
+      result: runResult({
+        provider: "claude-cli",
+        model: "claude-sonnet-4-6",
+        sessionId: "claude-cli-session-1",
+      }),
+    });
+
+    const second = await s.resolve({ sessionId });
+    expect(second.sessionKey).toBe(first.sessionKey);
+    for (const entry of [second.sessionEntry, s.read()]) {
+      expect(entry).toMatchObject({ modelProvider: "claude-cli", model: "claude-sonnet-4-6" });
+    }
+  });
+
+  it("invalidates empty usage after compaction (#67667)", async ({ s }) => {
+    await s.seed({ totalTokens: 0, totalTokensFresh: true });
+    await s.update({
+      result: runResult({
+        provider: "minimax",
+        model: "MiniMax-M2.7",
+        compactionCount: 1,
+        compactionTokensAfter: 80_000,
+      }),
+    });
+    s.check({ totalTokens: 0, totalTokensFresh: false });
+  });
+
+  it.for(["last-call", "prompt"] as const)(
+    "enforces an external harness Goal from fresh %s context without aggregate usage",
+    async (source, { s }) => {
+      const initial = await s.seed({ agentHarnessId: "codex" });
+      const goal = {
+        ...buildCreatedSessionGoal(
+          initial,
+          { objective: "Bound external work", tokenBudget: 10 },
+          1,
+        ),
+        tokenStart: 0,
+        tokenStartFresh: true,
+      };
+      await s.seed({ ...initial, goal });
+      await s.update({
+        result: runResult({
+          agentHarnessId: "codex",
+          ...(source === "last-call"
+            ? { lastCallUsage: { input: 12, output: 0, total: 12 } }
+            : { promptTokens: 12 }),
+        }),
+      });
+      s.check({ totalTokens: 12, totalTokensFresh: true });
+      for (const entry of [s.read(), s.sessionStore[sessionKey]]) {
+        expect(accountSessionGoalUsage(entry!, 2)).toMatchObject({
+          id: goal.id,
+          tokensUsed: 12,
+          status: "budget_limited",
+        });
+      }
+    },
+  );
+
+  it("uses last-call context occupancy, not cumulative billing", async ({ s }) => {
+    await s.seed();
+    await s.update({
+      result: runResult({
+        provider: "custom-openai",
+        model: "responses-model",
+        usage: { input: 500, output: 8, cacheRead: 1_300, cacheWrite: 0, total: 1_808 },
+        lastCallUsage: { input: 38, output: 1, cacheRead: 120, total: 159 },
+      }),
+    });
+    s.check({ totalTokens: 159, totalTokensFresh: true });
+  });
+
+  it.for(["missing", "replaced"] as const)(
+    "does not write through a private fact whose owner is %s",
+    async (ownerState, { s }) => {
+      if (ownerState === "replaced") {
+        await s.persist({
           sessionId,
           updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      // Simulate a run with 10k input + 5k output tokens
-      // Cost = (10000 * 10 + 5000 * 30) / 1e6 = $0.25
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "openai",
-            model: "gpt-4",
-            usage: {
-              input: 10000,
-              output: 5000,
-            },
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-4",
-        result,
-      });
-
-      // First run: cost should be $0.25
-      expect(sessionStore[sessionKey]?.estimatedCostUsd).toBeCloseTo(0.25, 4);
-
-      // Simulate a second persist with the SAME cumulative usage (e.g., from a heartbeat or
-      // redundant persist). Before the fix, this would double the cost.
-      // After the fix, cost should remain the same because it's snapshotted.
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-4",
-        result, // Same usage again
-      });
-
-      // After second persist with same usage, cost should STILL be $0.25 (not $0.50)
-      expect(sessionStore[sessionKey]?.estimatedCostUsd).toBeCloseTo(0.25, 4);
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.estimatedCostUsd).toBeCloseTo(0.25, 4);
-    });
-  });
-
-  it("preserves lastInteractionAt for non-interactive system runs", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-system-run";
-      const sessionId = "test-system-run-session";
-      const lastInteractionAt = Date.now() - 60 * 60_000;
-      const sessionStartedAt = Date.now() - 2 * 60 * 60_000;
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: Date.now() - 10_000,
-          sessionStartedAt,
-          lastInteractionAt,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.4",
-        result: {
-          meta: {
-            durationMs: 1,
-            agentMeta: {
-              sessionId,
-              provider: "openai",
-              model: "gpt-5.4",
-            },
-          },
-        },
-        touchInteraction: false,
-      });
-
-      expect(sessionStore[sessionKey]?.lastInteractionAt).toBe(lastInteractionAt);
-      expect(sessionStore[sessionKey]?.sessionStartedAt).toBe(sessionStartedAt);
-      expect(sessionStore[sessionKey]?.updatedAt).toBeGreaterThan(lastInteractionAt);
-    });
-  });
-
-  it("advances lastInteractionAt for interactive runs", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-user-run";
-      const sessionId = "test-user-run-session";
-      const lastInteractionAt = Date.now() - 60 * 60_000;
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: Date.now() - 10_000,
-          lastInteractionAt,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.4",
-        result: {
-          meta: {
-            durationMs: 1,
-            agentMeta: {
-              sessionId,
-              provider: "openai",
-              model: "gpt-5.4",
-            },
-          },
-        },
-      });
-
-      expect(sessionStore[sessionKey]?.lastInteractionAt).toBeGreaterThan(lastInteractionAt);
-    });
-  });
-
-  it("preserves runtime model and contextTokens when preserveRuntimeModel is true (heartbeat bleed fix)", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-heartbeat-bleed";
-      const sessionId = "test-heartbeat-bleed-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          modelProvider: "anthropic",
-          model: "claude-opus-4-6",
-          agentHarnessId: "openclaw",
-          contextTokens: 1_000_000,
-          cliSessionBindings: {
-            "claude-cli": { sessionId: "existing-cli-session" },
-          },
-          cliSessionIds: {
-            "claude-cli": "existing-cli-session",
-          },
-          claudeCliSessionId: "existing-cli-session",
-          contextBudgetStatus: {
-            schemaVersion: 1,
-            source: "pre-prompt-estimate",
-            updatedAt: 100,
-            provider: "anthropic",
-            model: "claude-opus-4-6",
-            route: "fits",
-            shouldCompact: false,
-            estimatedPromptTokens: 640_000,
-            contextTokenBudget: 1_000_000,
-            promptBudgetBeforeReserve: 900_000,
-            reserveTokens: 100_000,
-            effectiveReserveTokens: 100_000,
-            remainingPromptBudgetTokens: 260_000,
-            overflowTokens: 0,
-            toolResultReducibleChars: 0,
-            messageCount: 12,
-            unwindowedMessageCount: 12,
-          },
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      // Heartbeat turn uses a different model
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "claude-cli",
-            model: "claude-sonnet-4-6",
-            agentHarnessId: "codex",
-            contextTokens: 128_000,
-            cliSessionBinding: { sessionId: "heartbeat-cli-session" },
-            contextBudgetStatus: {
-              schemaVersion: 1,
-              source: "pre-prompt-estimate",
-              updatedAt: 200,
-              provider: "ollama",
-              model: "llama3.2:1b",
-              route: "fits",
-              shouldCompact: false,
-              estimatedPromptTokens: 40_000,
-              contextTokenBudget: 128_000,
-              promptBudgetBeforeReserve: 112_000,
-              reserveTokens: 16_000,
-              effectiveReserveTokens: 16_000,
-              remainingPromptBudgetTokens: 72_000,
-              overflowTokens: 0,
-              toolResultReducibleChars: 0,
-              messageCount: 3,
-              unwindowedMessageCount: 3,
-            },
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "anthropic",
-        defaultModel: "claude-opus-4-6",
-        result,
-        preserveRuntimeModel: true,
-      });
-
-      // Runtime model and contextTokens should be preserved from the original entry
-      expect(sessionStore[sessionKey]?.model).toBe("claude-opus-4-6");
-      expect(sessionStore[sessionKey]?.modelProvider).toBe("anthropic");
-      expect(sessionStore[sessionKey]?.agentHarnessId).toBe("openclaw");
-      expect(sessionStore[sessionKey]?.contextTokens).toBe(1_000_000);
-      expect(sessionStore[sessionKey]?.contextBudgetStatus?.provider).toBe("anthropic");
-      expect(sessionStore[sessionKey]?.contextBudgetStatus?.estimatedPromptTokens).toBe(640_000);
-      expect(sessionStore[sessionKey]?.cliSessionBindings?.["claude-cli"]).toEqual({
-        sessionId: "existing-cli-session",
-      });
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.model).toBe("claude-opus-4-6");
-      expect(persisted[sessionKey]?.modelProvider).toBe("anthropic");
-      expect(persisted[sessionKey]?.agentHarnessId).toBe("openclaw");
-      expect(persisted[sessionKey]?.contextTokens).toBe(1_000_000);
-      expect(persisted[sessionKey]?.contextBudgetStatus?.provider).toBe("anthropic");
-      expect(persisted[sessionKey]?.contextBudgetStatus?.estimatedPromptTokens).toBe(640_000);
-      expect(persisted[sessionKey]?.cliSessionBindings?.["claude-cli"]).toEqual({
-        sessionId: "existing-cli-session",
-      });
-    });
-  });
-
-  it("preserves user-facing run accounting while allowing session touch metadata", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {
-        agents: {
-          defaults: {
-            cliBackends: {
-              "claude-cli": { command: "claude" },
-            },
-          },
-        },
-      } as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-preserve-user-facing-run-state";
-      const sessionId = "test-preserve-user-facing-run-state-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          lastInteractionAt: 10,
-          modelProvider: "anthropic",
-          model: "claude-opus-4-6",
-          contextTokens: 1_000_000,
-          inputTokens: 11,
-          outputTokens: 22,
-          totalTokens: 333,
+          lifecycleRevision: "lifecycle",
+          activeWriterRunId: "replacement-writer",
+          totalTokens: 73_000,
           totalTokensFresh: true,
-          cacheRead: 4,
-          cacheWrite: 5,
-          estimatedCostUsd: 0.25,
-          abortedLastRun: false,
-          cliSessionBindings: {
-            "claude-cli": { sessionId: "visible-cli-session" },
-          },
-          compactionCount: 7,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-      const freshVisibleEntry: SessionEntry = {
-        sessionId: "fresh-visible-session-id",
-        updatedAt: 2,
-        sessionStartedAt: 777,
-        lastInteractionAt: 20,
-        modelProvider: "openai",
-        model: "gpt-5.5",
-        contextTokens: 400_000,
-        inputTokens: 44,
-        outputTokens: 55,
-        totalTokens: 666,
-        totalTokensFresh: true,
-        cacheRead: 7,
-        cacheWrite: 8,
-        estimatedCostUsd: 0.5,
-        abortedLastRun: false,
-        cliSessionBindings: {
-          "claude-cli": { sessionId: "new-visible-cli-session" },
-        },
-        compactionCount: 9,
-      };
-      await fs.writeFile(storePath, JSON.stringify({ [sessionKey]: freshVisibleEntry }, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          aborted: true,
-          agentMeta: {
-            sessionId,
-            provider: "claude-cli",
-            model: "claude-sonnet-4-6",
-            contextTokens: 200_000,
-            usage: {
-              input: 100,
-              output: 50,
-              cacheRead: 10,
-              cacheWrite: 20,
-            },
-            compactionCount: 3,
-            cliSessionBinding: {
-              sessionId: "handoff-cli-session",
-            },
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-sonnet-4-6",
-        result,
+        });
+      }
+      const before = s.read();
+      await s.update({
         preserveUserFacingSessionModelState: true,
+        compactionAccounting: accountingFact(s.storePath, {
+          lifecycleRevision: "lifecycle",
+          activeWriterRunId: "previous-writer",
+        }),
+        result: runResult({
+          model: "gpt-5.6-luna",
+          usage: { cost: { total: 0 } },
+        }),
       });
+      expect(s.read()).toEqual(before);
+      expect(s.sessionStore[sessionKey]).toBeUndefined();
+    },
+  );
 
-      const next = sessionStore[sessionKey];
-      expect(next?.sessionId).toBe("fresh-visible-session-id");
-      expect(next?.sessionStartedAt).toBe(777);
-      expect(next?.modelProvider).toBe("openai");
-      expect(next?.model).toBe("gpt-5.5");
-      expect(next?.contextTokens).toBe(400_000);
-      expect(next?.inputTokens).toBe(44);
-      expect(next?.outputTokens).toBe(55);
-      expect(next?.totalTokens).toBe(666);
-      expect(next?.totalTokensFresh).toBe(true);
-      expect(next?.cacheRead).toBe(7);
-      expect(next?.cacheWrite).toBe(8);
-      expect(next?.estimatedCostUsd).toBe(0.5);
-      expect(next?.abortedLastRun).toBe(false);
-      expect(next?.cliSessionBindings?.["claude-cli"]?.sessionId).toBe("new-visible-cli-session");
-      expect(next?.compactionCount).toBe(9);
-      expect(next?.lastInteractionAt).toBeGreaterThan(20);
+  it("preserves the visible runtime model during a heartbeat using another model", async ({
+    s,
+  }) => {
+    const visible = {
+      modelProvider: "anthropic",
+      model: "claude-opus-4-6",
+      agentHarnessId: "openclaw",
+      contextTokens: 1_000_000,
+      cliSessionBindings: { "claude-cli": { sessionId: "existing-cli-session" } },
+      cliSessionIds: { "claude-cli": "existing-cli-session" },
+      claudeCliSessionId: "existing-cli-session",
+      contextBudgetStatus: contextBudgetStatusFixture({
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        estimatedPromptTokens: 640_000,
+        contextTokenBudget: 1_000_000,
+      }),
+    };
+    await s.seed(visible);
+    await s.update({
+      preserveRuntimeModel: true,
+      result: createRunResult({
+        sessionId,
+        provider: "claude-cli",
+        model: "claude-sonnet-4-6",
+        agentHarnessId: "codex",
+        contextTokens: 128_000,
+        cliSessionBinding: { sessionId: "heartbeat-cli-session" },
+        contextBudgetStatus: contextBudgetStatusFixture({
+          provider: "ollama",
+          model: "llama3.2:1b",
+        }),
+      }),
     });
+    s.check(visible);
   });
 
-  it.each([
-    ["normal", false],
-    ["user-facing state preserving", true],
-  ])("does not recreate a missing persisted row after a %s run", async (_mode, preserve) => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:missing-visible-row";
-      const sessionId = "missing-visible-row-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          modelProvider: "openai",
-          model: "gpt-5.5",
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify({}, null, 2), "utf8");
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "claude-cli",
-        defaultModel: "claude-sonnet-4-6",
-        preserveUserFacingSessionModelState: preserve,
-        result: {
-          meta: {
-            durationMs: 1,
-            agentMeta: {
-              sessionId,
-              provider: "claude-cli",
-              model: "claude-sonnet-4-6",
-            },
-          },
-        },
-      });
-
-      expect(sessionStore[sessionKey]).toEqual({
-        sessionId,
-        updatedAt: 1,
-        modelProvider: "openai",
-        model: "gpt-5.5",
-      });
-      expect(loadSessionStore(storePath, { skipCache: true })[sessionKey]).toBeUndefined();
-    });
-  });
-
-  it("creates a missing persisted row for a new normal run", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:new-normal-row";
-      const sessionId = "new-normal-row-session";
-      const sessionStore: Record<string, SessionEntry> = {};
-      await fs.writeFile(storePath, JSON.stringify({}, null, 2), "utf8");
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.5",
-        result: {
-          meta: {
-            durationMs: 1,
-            agentMeta: {
-              sessionId,
-              provider: "openai",
-              model: "gpt-5.5",
-            },
-          },
-        },
-      });
-
-      expect(sessionStore[sessionKey]).toMatchObject({ sessionId });
-      expect(loadSessionStore(storePath, { skipCache: true })[sessionKey]).toMatchObject({
-        sessionId,
-      });
-    });
-  });
-
-  it("does not overwrite a replacement persisted row after a normal run", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:rebound-visible-row";
-      const sessionId = "run-session-id";
-      const replacementEntry: SessionEntry = {
-        sessionId: "replacement-session-id",
-        updatedAt: 2,
-        modelProvider: "openai",
-        model: "gpt-5.5",
-      };
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          modelProvider: "anthropic",
+  it("preserves current accounting during session touch", async ({ s }) => {
+    await s.seed(accountingState(1));
+    const visible = accountingState(2);
+    await s.persist(visible);
+    await s.update({
+      preserveUserFacingSessionModelState: true,
+      result: runResult(
+        {
+          provider: "claude-cli",
           model: "claude-sonnet-4-6",
+          contextTokens: 200_000,
+          usage: { input: 100, output: 50, cacheRead: 10, cacheWrite: 20 },
+          compactionCount: 3,
+          cliSessionBinding: { sessionId: "handoff-cli-session" },
         },
-      };
-      await fs.writeFile(storePath, JSON.stringify({ [sessionKey]: replacementEntry }, null, 2));
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "anthropic",
-        defaultModel: "claude-sonnet-4-6",
-        result: {
-          meta: {
-            durationMs: 1,
-            agentMeta: {
-              sessionId,
-              provider: "anthropic",
-              model: "claude-sonnet-4-6",
-            },
-          },
-        },
-      });
-
-      expect(loadSessionStore(storePath, { skipCache: true })[sessionKey]).toEqual(
-        replacementEntry,
-      );
+        { aborted: true },
+      ),
     });
+    const { updatedAt, lastInteractionAt, ...untouched } = visible;
+    for (const entry of [s.sessionStore[sessionKey], s.read()]) {
+      expect(entry).toMatchObject(untouched);
+      expect(entry?.lastInteractionAt).toBeGreaterThan(lastInteractionAt!);
+      expect(entry?.updatedAt).toBeGreaterThan(updatedAt);
+    }
   });
 
-  it("leaves contextTokens unset when entry has prior model but no contextTokens (heartbeat bleed guard)", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-heartbeat-no-context-tokens";
-      const sessionId = "test-heartbeat-no-context-tokens-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          modelProvider: "anthropic",
-          model: "claude-opus-4-6",
-          // contextTokens intentionally missing — older session without cached context
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      // Heartbeat turn uses a different, smaller model
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "ollama",
-            model: "llama3.2:1b",
-            contextTokens: 128_000,
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "anthropic",
-        defaultModel: "claude-opus-4-6",
-        result,
-        preserveRuntimeModel: true,
-      });
-
-      // Runtime model should be preserved
-      expect(sessionStore[sessionKey]?.model).toBe("claude-opus-4-6");
-      expect(sessionStore[sessionKey]?.modelProvider).toBe("anthropic");
-      // contextTokens should NOT bleed from the heartbeat run's smaller window
-      expect(sessionStore[sessionKey]?.contextTokens).toBeUndefined();
+  it("does not recreate deleted rows after a run", async ({ s }) => {
+    const original = { sessionId, updatedAt: 1, modelProvider: "openai", model: "gpt-5.5" };
+    s.sessionStore[sessionKey] = original;
+    await s.update({
+      result: runResult({ usage: { input: 100, output: 20 } }),
     });
+    expect(s.sessionStore[sessionKey]).toEqual(original);
+    expect(s.read()).toBeUndefined();
   });
 
-  it("does not set runtime model when preserveRuntimeModel is true and entry has no prior runtime model", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-heartbeat-new-session";
-      const sessionId = "test-heartbeat-new-session-id";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "ollama",
-            model: "llama3.2:1b",
-            contextTokens: 128_000,
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "ollama",
-        defaultModel: "llama3.2:1b",
-        result,
-        preserveRuntimeModel: true,
-      });
-
-      // Heartbeat should NOT establish initial model state on an empty session
-      expect(sessionStore[sessionKey]?.model).toBeUndefined();
-      expect(sessionStore[sessionKey]?.modelProvider).toBeUndefined();
-      expect(sessionStore[sessionKey]?.contextTokens).toBeUndefined();
+  it("does not overwrite replacement rows after a run", async ({ s }) => {
+    await s.seed({ modelProvider: "anthropic", model: "claude-sonnet-4-6" });
+    const replacement: SessionEntry = {
+      sessionId: "replacement-session-id",
+      updatedAt: 2,
+      delivery: { kind: "none" },
+      modelProvider: "openai",
+      model: "gpt-5.5",
+    };
+    await s.persist(replacement);
+    await s.update({
+      result: runResult({ provider: "anthropic", model: "claude-sonnet-4-6" }),
     });
-  });
-
-  it("preserves model without borrowing heartbeat provider when entry has model but no modelProvider", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-heartbeat-model-no-provider";
-      const sessionId = "test-heartbeat-model-no-provider-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          model: "claude-opus-4-6",
-          // modelProvider intentionally missing
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      // Heartbeat turn uses a different provider
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "ollama",
-            model: "llama3.2:1b",
-            contextTokens: 128_000,
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "anthropic",
-        defaultModel: "claude-opus-4-6",
-        result,
-        preserveRuntimeModel: true,
-      });
-
-      // Model preserved, provider NOT borrowed from heartbeat
-      expect(sessionStore[sessionKey]?.model).toBe("claude-opus-4-6");
-      expect(sessionStore[sessionKey]?.modelProvider).toBeUndefined();
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.model).toBe("claude-opus-4-6");
-      expect(persisted[sessionKey]?.modelProvider).toBeUndefined();
-    });
-  });
-
-  it("overwrites runtime model when preserveRuntimeModel is false (default behavior)", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const cfg = {} as OpenClawConfig;
-      const sessionKey = "agent:main:explicit:test-normal-overwrite";
-      const sessionId = "test-normal-overwrite-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          modelProvider: "anthropic",
-          model: "claude-opus-4-6",
-          contextTokens: 1_000_000,
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      const result: EmbeddedAgentRunResult = {
-        meta: {
-          durationMs: 500,
-          agentMeta: {
-            sessionId,
-            provider: "openai",
-            model: "gpt-5.4",
-            contextTokens: 400_000,
-          },
-        },
-      };
-
-      await updateSessionStoreAfterAgentRun({
-        cfg,
-        sessionId,
-        sessionKey,
-        storePath,
-        sessionStore,
-        defaultProvider: "openai",
-        defaultModel: "gpt-5.4",
-        result,
-      });
-
-      // Normal turn: runtime model is updated
-      expect(sessionStore[sessionKey]?.model).toBe("gpt-5.4");
-      expect(sessionStore[sessionKey]?.modelProvider).toBe("openai");
-      expect(sessionStore[sessionKey]?.contextTokens).toBe(400_000);
-    });
+    expect(s.read()).toEqual(replacement);
   });
 });
 
 describe("recordCliCompactionInStore", () => {
-  it("persists native compaction token counts and clears stale CLI usage breakdown", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-record-cli-compaction";
-      const sessionId = "test-record-cli-compaction-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 12_000,
-          totalTokensFresh: true,
-          inputTokens: 9_000,
-          outputTokens: 100,
-          cacheRead: 2_900,
-          cacheWrite: 0,
-          contextBudgetStatus: {
-            schemaVersion: 1,
-            source: "pre-prompt-estimate",
-            updatedAt: 123,
-            provider: "codex",
-            model: "gpt-5.5",
-            route: "fits",
-            shouldCompact: false,
-            estimatedPromptTokens: 18_000,
-            contextTokenBudget: 32_000,
-            promptBudgetBeforeReserve: 28_000,
-            reserveTokens: 4_000,
-            effectiveReserveTokens: 4_000,
-            remainingPromptBudgetTokens: 10_000,
-            overflowTokens: 0,
-            toolResultReducibleChars: 0,
-            messageCount: 4,
-            unwindowedMessageCount: 4,
-          },
-          cliSessionBindings: {
-            codex: {
-              sessionId: "stale-cli-session",
-            },
-          },
-          cliSessionIds: {
-            codex: "stale-cli-session",
-          },
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await recordCliCompactionInStore({
-        provider: "codex",
-        sessionKey,
-        sessionStore,
-        storePath,
-        tokensAfter: 0,
-      });
-
-      const persisted = loadSessionStore(storePath);
-      expect(sessionStore[sessionKey]?.compactionCount).toBe(1);
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(0);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(true);
-      expect(sessionStore[sessionKey]?.inputTokens).toBeUndefined();
-      expect(sessionStore[sessionKey]?.outputTokens).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cacheRead).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cacheWrite).toBeUndefined();
-      expect(sessionStore[sessionKey]?.contextBudgetStatus).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cliSessionBindings?.codex).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cliSessionIds?.codex).toBeUndefined();
-      expect(persisted[sessionKey]?.totalTokens).toBe(0);
-      expect(persisted[sessionKey]?.totalTokensFresh).toBe(true);
-      expect(persisted[sessionKey]?.contextBudgetStatus).toBeUndefined();
+  it("invalidates usage after untallied native compaction", async ({ s }) => {
+    const owner = await s.seed({
+      totalTokens: 37_000,
+      totalTokensFresh: true,
+      inputTokens: 30_000,
+      outputTokens: 100,
+      cacheRead: 6_900,
+      cacheWrite: 0,
+      contextBudgetStatus: contextBudgetStatusFixture(),
     });
+    const sql = observeHostDataSql();
+    await s
+      .compact({ expectedSession: owner, compactionKind: "native-harness" })
+      .finally(sql.restore);
+    expect(sql.queries.filter(isSessionEntryDataSql)).toEqual([]);
+    s.check({ compactionCount: 1, totalTokens: 37_000, totalTokensFresh: false }, [
+      "inputTokens",
+      "outputTokens",
+      "cacheRead",
+      "cacheWrite",
+      "contextBudgetStatus",
+    ]);
+  });
+  it("does not recreate deleted rows after compaction", async ({ s }) => {
+    const owner = {
+      sessionId,
+      updatedAt: 1,
+      cliSessionIds: { codex: "stale-cli-session" },
+    };
+    s.sessionStore[sessionKey] = owner;
+    const result = await s.compact({
+      expectedSession: owner,
+      compactionKind: "context-engine",
+      tokensAfter: 42,
+    });
+    expect(result).toBeUndefined();
+    expect(s.read()).toBeUndefined();
   });
 
-  it("marks CLI token counts stale when native compaction returns no token count", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-record-cli-compaction-unknown";
-      const sessionId = "test-record-cli-compaction-unknown-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          totalTokens: 37_000,
-          totalTokensFresh: true,
-          inputTokens: 30_000,
-          outputTokens: 100,
-          cacheRead: 6_900,
-          cacheWrite: 0,
-          contextBudgetStatus: {
-            schemaVersion: 1,
-            source: "pre-prompt-estimate",
-            updatedAt: 123,
-            provider: "codex",
-            model: "gpt-5.5",
-            route: "compact_only",
-            shouldCompact: true,
-            estimatedPromptTokens: 48_000,
-            contextTokenBudget: 32_000,
-            promptBudgetBeforeReserve: 28_000,
-            reserveTokens: 4_000,
-            effectiveReserveTokens: 4_000,
-            remainingPromptBudgetTokens: 0,
-            overflowTokens: 20_000,
-            toolResultReducibleChars: 0,
-            messageCount: 40,
-            unwindowedMessageCount: 40,
-          },
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await recordCliCompactionInStore({
-        provider: "codex",
-        sessionKey,
-        sessionStore,
-        storePath,
+  it.for([{ lifecycleRevision: "replacement" }, { activeWriterRunId: "replacement" }])(
+    "does not account against a changed CLI owner: %j",
+    async (replacement, { s }) => {
+      const owner = await s.seed({
+        lifecycleRevision: "lifecycle",
+        activeWriterRunId: "writer",
+        compactionCount: 3,
       });
-
-      const persisted = loadSessionStore(storePath);
-      expect(sessionStore[sessionKey]?.compactionCount).toBe(1);
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(37_000);
-      expect(sessionStore[sessionKey]?.totalTokensFresh).toBe(false);
-      expect(sessionStore[sessionKey]?.inputTokens).toBeUndefined();
-      expect(sessionStore[sessionKey]?.outputTokens).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cacheRead).toBeUndefined();
-      expect(sessionStore[sessionKey]?.cacheWrite).toBeUndefined();
-      expect(sessionStore[sessionKey]?.contextBudgetStatus).toBeUndefined();
-      expect(persisted[sessionKey]?.totalTokens).toBe(37_000);
-      expect(persisted[sessionKey]?.totalTokensFresh).toBe(false);
-      expect(persisted[sessionKey]?.contextBudgetStatus).toBeUndefined();
-    });
-  });
-
-  it("persists successor session handles from native CLI compaction", async () => {
-    await withTempSessionStore(async ({ dir, storePath }) => {
-      const sessionKey = "agent:main:explicit:test-record-cli-compaction-rotate";
-      const sessionId = "test-record-cli-compaction-rotate-session";
-      const nextSessionId = "test-record-cli-compaction-rotate-next";
-      const nextSessionFile = path.join(dir, `${nextSessionId}.jsonl`);
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          sessionFile: path.join(dir, `${sessionId}.jsonl`),
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2));
-
-      await recordCliCompactionInStore({
-        provider: "codex",
-        sessionKey,
-        sessionStore,
-        storePath,
-        newSessionId: nextSessionId,
-        newSessionFile: nextSessionFile,
-      });
-
-      expect(sessionStore[sessionKey]?.sessionId).toBe(nextSessionId);
-      expect(sessionStore[sessionKey]?.sessionFile).toBe(nextSessionFile);
-      expect(sessionStore[sessionKey]?.usageFamilyKey).toBe(sessionKey);
-      expect(sessionStore[sessionKey]?.usageFamilySessionIds).toEqual([sessionId, nextSessionId]);
-
-      const persisted = loadSessionStore(storePath);
-      expect(persisted[sessionKey]?.sessionId).toBe(nextSessionId);
-      expect(persisted[sessionKey]?.sessionFile).toBe(nextSessionFile);
-    });
-  });
-
-  it("recreates a complete persisted row when the caller snapshot survived a missing store row", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-record-cli-compaction-missing-row";
-      const sessionId = "test-record-cli-compaction-missing-row-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          modelProvider: "openai",
-          model: "gpt-5.5",
-          totalTokens: 12_000,
-          totalTokensFresh: true,
-          inputTokens: 9_000,
-          outputTokens: 100,
-          cacheRead: 2_900,
-          cacheWrite: 0,
-          cliSessionBindings: {
-            codex: {
-              sessionId: "stale-cli-session",
-            },
-          },
-          cliSessionIds: {
-            codex: "stale-cli-session",
-          },
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify({}, null, 2), "utf8");
-
-      await recordCliCompactionInStore({
-        provider: "codex",
-        sessionKey,
-        sessionStore,
-        storePath,
+      const changed = { ...owner, ...replacement };
+      await s.persist(changed);
+      const result = await s.compact({
+        expectedSession: owner,
+        compactionKind: "context-engine",
         tokensAfter: 42,
       });
-
-      const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
-      expect(sessionStore[sessionKey]?.sessionId).toBe(sessionId);
-      expect(sessionStore[sessionKey]?.modelProvider).toBe("openai");
-      expect(sessionStore[sessionKey]?.model).toBe("gpt-5.5");
-      expect(sessionStore[sessionKey]?.compactionCount).toBe(1);
-      expect(sessionStore[sessionKey]?.totalTokens).toBe(42);
-      expect(sessionStore[sessionKey]?.cliSessionBindings?.codex).toBeUndefined();
-      expect(persisted?.sessionId).toBe(sessionId);
-      expect(persisted?.modelProvider).toBe("openai");
-      expect(persisted?.model).toBe("gpt-5.5");
-      expect(persisted?.compactionCount).toBe(1);
-      expect(persisted?.totalTokens).toBe(42);
-      expect(persisted?.cliSessionBindings?.codex).toBeUndefined();
-    });
-  });
-
-  it("does not recreate a missing row when a post-run compaction has an expected session id", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-record-cli-compaction-deleted";
-      const sessionId = "test-record-cli-compaction-deleted-session";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          cliSessionIds: {
-            codex: "stale-cli-session",
-          },
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify({}, null, 2), "utf8");
-
-      const result = await recordCliCompactionInStore({
-        provider: "codex",
-        sessionKey,
-        sessionStore,
-        storePath,
-        expectedSessionId: sessionId,
-        tokensAfter: 42,
-      });
-
-      expect(result).toEqual(sessionStore[sessionKey]);
-      expect(loadSessionStore(storePath, { skipCache: true })[sessionKey]).toBeUndefined();
-    });
-  });
+      expect(result).toBeUndefined();
+      expect(s.read()).toMatchObject(changed);
+    },
+  );
 });
 
-describe("clearCliSessionInStore", () => {
-  it("persists cleared Claude CLI bindings through session-store merge", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-clear-claude-cli";
-      const entry: SessionEntry = {
-        sessionId: "openclaw-session-1",
-        updatedAt: 1,
-        cliSessionBindings: {
-          "claude-cli": {
-            sessionId: "claude-session-1",
-            authEpoch: "epoch-1",
-          },
-          "codex-cli": {
-            sessionId: "codex-session-1",
-          },
-        },
-        cliSessionIds: {
-          "claude-cli": "claude-session-1",
-          "codex-cli": "codex-session-1",
-        },
-        claudeCliSessionId: "claude-session-1",
-      };
-      const sessionStore: Record<string, SessionEntry> = { [sessionKey]: entry };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2), "utf8");
-
-      const cleared = await clearCliSessionInStore({
-        provider: "claude-cli",
-        sessionKey,
-        sessionStore,
-        storePath,
-      });
-
-      expect(cleared?.cliSessionBindings?.["claude-cli"]).toBeUndefined();
-      expect(cleared?.cliSessionBindings?.["codex-cli"]).toEqual({
-        sessionId: "codex-session-1",
-      });
-      expect(cleared?.cliSessionIds?.["claude-cli"]).toBeUndefined();
-      expect(cleared?.cliSessionIds?.["codex-cli"]).toBe("codex-session-1");
-      expect(cleared?.claudeCliSessionId).toBeUndefined();
-      expect(sessionStore[sessionKey]).toEqual(cleared);
-
-      const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
-      expect(persisted?.cliSessionBindings?.["claude-cli"]).toBeUndefined();
-      expect(persisted?.cliSessionBindings?.["codex-cli"]).toEqual({
-        sessionId: "codex-session-1",
-      });
-      expect(persisted?.cliSessionIds?.["claude-cli"]).toBeUndefined();
-      expect(persisted?.cliSessionIds?.["codex-cli"]).toBe("codex-session-1");
-      expect(persisted?.claudeCliSessionId).toBeUndefined();
+it.for(["repair", "fallback"] as const)(
+  "persists compatible Access without overwriting %s state",
+  async (scenario, { s }) => {
+    const model = "synthetic-access-model";
+    await s.seed({
+      providerOverride: "openai",
+      modelOverride: model,
+      modelProvider: "openai",
+      model,
+      cyberAccessProgram: "daybreak_blue",
     });
-  });
-
-  it("leaves the caller snapshot intact when the session entry is missing", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const existingKey = "agent:main:explicit:existing";
-      const sessionStore: Record<string, SessionEntry> = {
-        [existingKey]: {
-          sessionId: "openclaw-session-1",
-          updatedAt: 1,
-          claudeCliSessionId: "claude-session-1",
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2), "utf8");
-
-      const cleared = await clearCliSessionInStore({
-        provider: "claude-cli",
-        sessionKey: "agent:main:explicit:missing",
-        sessionStore,
-        storePath,
-      });
-
-      expect(cleared).toBeUndefined();
-      expect(sessionStore[existingKey]?.claudeCliSessionId).toBe("claude-session-1");
-      expect(
-        loadSessionStore(storePath, { skipCache: true })[existingKey]?.claudeCliSessionId,
-      ).toBe("claude-session-1");
+    await s.update({
+      result: runResult({
+        model,
+        cyberAccessProgram: "standard",
+        cyberAccessProgramRepair: { previous: "daybreak_blue", program: "standard" },
+      }),
+      preserveRuntimeModel: scenario === "fallback",
     });
-  });
-
-  it("clears the caller snapshot and recreates a complete persisted row when the store row is missing", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-clear-cli-missing-row";
-      const entry: SessionEntry = {
-        sessionId: "openclaw-session-1",
-        updatedAt: 1,
-        modelProvider: "anthropic",
-        model: "claude-opus-4-6",
-        cliSessionBindings: {
-          "claude-cli": {
-            sessionId: "claude-session-1",
-            authEpoch: "epoch-1",
-          },
-          "codex-cli": {
-            sessionId: "codex-session-1",
-          },
-        },
-        cliSessionIds: {
-          "claude-cli": "claude-session-1",
-          "codex-cli": "codex-session-1",
-        },
-        claudeCliSessionId: "claude-session-1",
-      };
-      const sessionStore: Record<string, SessionEntry> = { [sessionKey]: entry };
-      await fs.writeFile(storePath, JSON.stringify({}, null, 2), "utf8");
-
-      const cleared = await clearCliSessionInStore({
-        provider: "claude-cli",
-        sessionKey,
-        sessionStore,
-        storePath,
-      });
-
-      const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
-      expect(cleared?.sessionId).toBe("openclaw-session-1");
-      expect(cleared?.modelProvider).toBe("anthropic");
-      expect(cleared?.model).toBe("claude-opus-4-6");
-      expect(cleared?.cliSessionBindings?.["claude-cli"]).toBeUndefined();
-      expect(cleared?.cliSessionBindings?.["codex-cli"]).toEqual({
-        sessionId: "codex-session-1",
-      });
-      expect(cleared?.claudeCliSessionId).toBeUndefined();
-      expect(sessionStore[sessionKey]).toEqual(cleared);
-      expect(persisted?.sessionId).toBe("openclaw-session-1");
-      expect(persisted?.modelProvider).toBe("anthropic");
-      expect(persisted?.model).toBe("claude-opus-4-6");
-      expect(persisted?.cliSessionBindings?.["claude-cli"]).toBeUndefined();
-      expect(persisted?.cliSessionBindings?.["codex-cli"]).toEqual({
-        sessionId: "codex-session-1",
-      });
-      expect(persisted?.claudeCliSessionId).toBeUndefined();
-    });
-  });
-
-  it("does not recreate a missing row when a post-run binding clear has an expected session id", async () => {
-    await withTempSessionStore(async ({ storePath }) => {
-      const sessionKey = "agent:main:explicit:test-clear-cli-deleted-row";
-      const sessionId = "openclaw-session-1";
-      const sessionStore: Record<string, SessionEntry> = {
-        [sessionKey]: {
-          sessionId,
-          updatedAt: 1,
-          claudeCliSessionId: "claude-session-1",
-        },
-      };
-      await fs.writeFile(storePath, JSON.stringify({}, null, 2), "utf8");
-
-      await clearCliSessionInStore({
-        provider: "claude-cli",
-        sessionKey,
-        sessionStore,
-        storePath,
-        expectedSessionId: sessionId,
-      });
-
-      expect(loadSessionStore(storePath, { skipCache: true })[sessionKey]).toBeUndefined();
-    });
-  });
-});
+    expect(s.read()?.cyberAccessProgram).toBe(scenario === "repair" ? "standard" : "daybreak_blue");
+  },
+);

@@ -1,25 +1,33 @@
-// Voice Call plugin module implements manager harness behavior.
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { OpenKeyedStoreOptions } from "openclaw/plugin-sdk/plugin-state-runtime";
-import { createPluginStateSyncKeyedStoreForTests } from "openclaw/plugin-sdk/plugin-state-test-runtime";
-import { VoiceCallConfigSchema } from "./config.js";
+import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
+import type { OpenAsyncKeyedStoreOptions } from "openclaw/plugin-sdk/plugin-state-runtime";
+import {
+  createPluginStateKeyedStoreV2ForTests,
+  resetPluginStateStoreForTests,
+} from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import {
+  closeOpenClawStateDatabaseAsync,
+  closeOpenClawStateDatabaseByPathAsync,
+} from "openclaw/plugin-sdk/sqlite-runtime-testing";
+import { onTestFinished } from "vitest";
+import { normalizeVoiceCallConfig } from "./config.js";
 import { CallManager } from "./manager.js";
+import type { CallManagerContext } from "./manager/context.js";
 import { persistCallRecord } from "./manager/store.js";
 import type { VoiceCallProvider } from "./providers/base.js";
-import {
-  getOptionalVoiceCallStateRuntime,
-  setVoiceCallStateRuntime,
-  type VoiceCallStateRuntime,
-} from "./runtime-state.js";
+import { setVoiceCallStateRuntime, type VoiceCallStateRuntime } from "./runtime-state.js";
 import { CallRecordSchema } from "./types.js";
 import type {
+  CallRecord,
   GetCallStatusInput,
   GetCallStatusResult,
   HangupCallInput,
   InitiateCallInput,
   InitiateCallResult,
+  NormalizedEvent,
   PlayTtsInput,
   ProviderWebhookParseResult,
   StartListeningInput,
@@ -79,27 +87,62 @@ export class FakeProvider implements VoiceCallProvider {
 }
 
 export function createTestStorePath(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-voice-call-test-"));
+  const storePath = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-voice-call-test-"));
+  onTestFinished(async () => {
+    await closeOpenClawStateDatabaseByPathAsync(path.join(storePath, "state", "openclaw.sqlite"));
+    fs.rmSync(storePath, { recursive: true, force: true });
+  });
+  return storePath;
 }
 
 export function createVoiceCallStateRuntimeForTests(): VoiceCallStateRuntime["state"] {
   return {
     resolveStateDir: () => "",
-    openKeyedStore: (() => {
-      throw new Error("openKeyedStore is not used by voice-call manager tests");
-    }) as VoiceCallStateRuntime["state"]["openKeyedStore"],
-    openSyncKeyedStore: <T>(options: OpenKeyedStoreOptions) =>
-      createPluginStateSyncKeyedStoreForTests<T>("voice-call", options),
+    openKeyedStoreV2: <T>(options: OpenAsyncKeyedStoreOptions) =>
+      createPluginStateKeyedStoreV2ForTests<T>("voice-call", options, { assertCurrent() {} }),
     openChannelIngressQueue: (() => {
       throw new Error("openChannelIngressQueue is not used by voice-call manager tests");
     }) as VoiceCallStateRuntime["state"]["openChannelIngressQueue"],
+    openChannelIngressDrain: (() => {
+      throw new Error("openChannelIngressDrain is not used by voice-call manager tests");
+    }) as VoiceCallStateRuntime["state"]["openChannelIngressDrain"],
   };
 }
 
 export function installVoiceCallStateRuntimeForTests(): void {
-  if (!getOptionalVoiceCallStateRuntime()) {
-    setVoiceCallStateRuntime({ state: createVoiceCallStateRuntimeForTests() });
+  setVoiceCallStateRuntime({ state: createVoiceCallStateRuntimeForTests() });
+}
+
+export async function finalizeTestManagerCalls(manager: CallManager): Promise<void> {
+  const errors: unknown[] = [];
+  for (const call of manager.getActiveCalls()) {
+    try {
+      await manager.processEvent({
+        id: randomUUID(),
+        type: "call.ended",
+        callId: call.callId,
+        providerCallId: call.providerCallId,
+        timestamp: Date.now(),
+        reason: "hangup-user",
+      });
+    } catch (error) {
+      errors.push(error);
+    }
   }
+  if (errors.length > 0) {
+    throw new AggregateError(errors, "Failed to finalize fixture calls");
+  }
+}
+
+export function registerTestManagerCleanup(manager: CallManager): CallManager {
+  onTestFinished(async () => {
+    try {
+      await finalizeTestManagerCalls(manager);
+    } finally {
+      await manager.stop();
+    }
+  });
+  return manager;
 }
 
 export async function createManagerHarness(
@@ -108,21 +151,27 @@ export async function createManagerHarness(
 ): Promise<{
   manager: CallManager;
   provider: FakeProvider;
+  storePath: string;
 }> {
-  const config = VoiceCallConfigSchema.parse({
+  const config = normalizeVoiceCallConfig({
     enabled: true,
     provider: "plivo",
     fromNumber: "+15550000000",
     ...configOverrides,
   });
   installVoiceCallStateRuntimeForTests();
-  const manager = new CallManager(config, createTestStorePath());
+  const storePath = createTestStorePath();
+  const manager = registerTestManagerCleanup(new CallManager(config, storePath));
   await manager.initialize(provider, "https://example.com/voice/webhook");
-  return { manager, provider };
+  return { manager, provider, storePath };
 }
 
-export function markCallAnswered(manager: CallManager, callId: string, eventId: string): void {
-  manager.processEvent({
+export async function markCallAnswered(
+  manager: CallManager,
+  callId: string,
+  eventId: string,
+): Promise<void> {
+  await manager.processEvent({
     id: eventId,
     type: "call.answered",
     callId,
@@ -131,18 +180,14 @@ export function markCallAnswered(manager: CallManager, callId: string, eventId: 
   });
 }
 
-export function writeCallsToStore(storePath: string, calls: Record<string, unknown>[]): void {
+export async function writeCallsToStore(
+  storePath: string,
+  calls: Record<string, unknown>[],
+): Promise<void> {
   fs.mkdirSync(storePath, { recursive: true });
   for (const call of calls) {
-    persistCallRecord(storePath, CallRecordSchema.parse(call));
+    await persistCallRecord(storePath, CallRecordSchema.parse(call));
   }
-}
-
-export function writeLegacyCallsJsonl(storePath: string, calls: Record<string, unknown>[]): void {
-  fs.mkdirSync(storePath, { recursive: true });
-  const logPath = path.join(storePath, "calls.jsonl");
-  const lines = calls.map((c) => JSON.stringify(c)).join("\n") + "\n";
-  fs.writeFileSync(logPath, lines);
 }
 
 export function makePersistedCall(
@@ -153,6 +198,7 @@ export function makePersistedCall(
     providerCallId: `prov-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     provider: "plivo",
     direction: "outbound",
+    agentId: "main",
     state: "answered",
     from: "+15550000000",
     to: "+15550000001",
@@ -161,5 +207,179 @@ export function makePersistedCall(
     transcript: [],
     processedEventIds: [],
     ...overrides,
+  };
+}
+
+export const EVENT_MANAGER_REPLAY_KEY_LIMIT = 10_000;
+
+export function createEventManagerHarness() {
+  const contexts: CallManagerContext[] = [];
+  const pendingWork = new Set<Promise<unknown>>();
+
+  function installStateRuntime(shouldFail?: () => boolean): void {
+    setVoiceCallStateRuntime({
+      state: {
+        resolveStateDir: () => "",
+        openKeyedStoreV2: (options: OpenAsyncKeyedStoreOptions) => {
+          if (shouldFail?.()) {
+            throw new Error("synthetic SQLite persistence failure");
+          }
+          return createPluginStateKeyedStoreV2ForTests("voice-call", options, {
+            assertCurrent() {},
+          });
+        },
+        openChannelIngressQueue: (() => {
+          throw new Error("openChannelIngressQueue is not used by voice-call event tests");
+        }) as never,
+        openChannelIngressDrain: (() => {
+          throw new Error("openChannelIngressDrain is not used by voice-call event tests");
+        }) as never,
+      },
+    });
+  }
+
+  function setup(): void {
+    resetPluginStateStoreForTests();
+    installStateRuntime();
+  }
+
+  async function cleanup(): Promise<void> {
+    const ownedContexts = contexts.splice(0);
+    for (const ctx of ownedContexts) {
+      for (const timer of ctx.maxDurationTimers.values()) {
+        clearTimeout(timer);
+      }
+      ctx.maxDurationTimers.clear();
+      for (const timer of ctx.notifyHangupTimers.values()) {
+        clearTimeout(timer);
+      }
+      ctx.notifyHangupTimers.clear();
+      for (const waiter of ctx.transcriptWaiters.values()) {
+        clearTimeout(waiter.timeout);
+        waiter.reject(new Error("Voice-call test finished"));
+      }
+      ctx.transcriptWaiters.clear();
+    }
+    while (pendingWork.size > 0) {
+      await Promise.allSettled(pendingWork);
+    }
+    await closeOpenClawStateDatabaseAsync();
+    for (const ctx of ownedContexts) {
+      fs.rmSync(ctx.storePath, { recursive: true, force: true });
+    }
+    resetPluginStateStoreForTests();
+  }
+
+  function createContext(overrides: Partial<CallManagerContext> = {}): CallManagerContext {
+    const storePath = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-voice-call-events-test-"));
+    const ctx: CallManagerContext = {
+      activeCalls: new Map(),
+      providerCallIdMap: new Map(),
+      processedEventIds: new Set(),
+      rejectedProviderCallIds: new Set(),
+      provider: null,
+      config: normalizeVoiceCallConfig({
+        enabled: true,
+        provider: "plivo",
+        fromNumber: "+15550000000",
+      }),
+      storePath,
+      webhookUrl: null,
+      activeTurnCalls: new Set(),
+      endCallOperations: new Map(),
+      transcriptWaiters: new Map(),
+      maxDurationTimers: new Map(),
+      initialMessageInFlight: new Set(),
+      notifyHangupTimers: new Map(),
+      isStopping: () => false,
+      mutationQueue: new KeyedAsyncQueue(),
+      pendingCallAdmissions: new Set(),
+      trackCallWork(work) {
+        pendingWork.add(work);
+        const remove = () => pendingWork.delete(work);
+        void work.then(remove, remove);
+      },
+      ...overrides,
+    };
+    contexts.push(ctx);
+    return ctx;
+  }
+
+  function createProvider(overrides: Partial<VoiceCallProvider> = {}): VoiceCallProvider {
+    return {
+      name: "plivo",
+      verifyWebhook: () => ({ ok: true }),
+      parseWebhookEvent: () => ({ events: [] }),
+      initiateCall: async () => ({ providerCallId: "provider-call-id", status: "initiated" }),
+      hangupCall: async () => {},
+      playTts: async () => {},
+      startListening: async () => {},
+      stopListening: async () => {},
+      getCallStatus: async () => ({ status: "in-progress", isTerminal: false }),
+      ...overrides,
+    };
+  }
+
+  function createInboundDisabledConfig() {
+    return normalizeVoiceCallConfig({
+      enabled: true,
+      provider: "plivo",
+      fromNumber: "+15550000000",
+      inboundPolicy: "disabled",
+    });
+  }
+
+  function createInboundInitiatedEvent(params: {
+    id: string;
+    providerCallId: string;
+    from: string;
+  }): NormalizedEvent {
+    return {
+      id: params.id,
+      type: "call.initiated",
+      callId: params.providerCallId,
+      providerCallId: params.providerCallId,
+      timestamp: Date.now(),
+      direction: "inbound",
+      from: params.from,
+      to: "+15550000000",
+    };
+  }
+
+  function createRejectingInboundContext(): {
+    ctx: CallManagerContext;
+    hangupCalls: HangupCallInput[];
+  } {
+    const hangupCalls: HangupCallInput[] = [];
+    const provider = createProvider({
+      hangupCall: async (input: HangupCallInput): Promise<void> => {
+        hangupCalls.push(input);
+      },
+    });
+    const ctx = createContext({
+      config: createInboundDisabledConfig(),
+      provider,
+    });
+    return { ctx, hangupCalls };
+  }
+
+  function requireFirstActiveCall(ctx: CallManagerContext): CallRecord {
+    const call = [...ctx.activeCalls.values()][0];
+    if (!call) {
+      throw new Error("expected one active call");
+    }
+    return call;
+  }
+
+  return {
+    cleanup,
+    createContext,
+    createInboundDisabledConfig,
+    createInboundInitiatedEvent,
+    createProvider,
+    createRejectingInboundContext,
+    installStateRuntime,
+    requireFirstActiveCall,
+    setup,
   };
 }

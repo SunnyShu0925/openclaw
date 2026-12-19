@@ -1,81 +1,50 @@
-/**
- * Tool descriptions for bash exec and process-control tools.
- * Descriptions include platform-specific guidance and approved executable
- * hints that are safe to show to the model.
- */
-import path from "node:path";
-import { loadExecApprovals, resolveExecApprovalsFromFile } from "../infra/exec-approvals.js";
+import { EXEC_WAIT_RECIPE } from "./bash-tools.exec-output.js";
 
-/**
- * Show the exact approved token in hints. Absolute paths stay absolute so the
- * hint cannot imply an equivalent PATH lookup that resolves to a different binary.
- */
-function deriveExecShortName(fullPath: string): string {
-  if (path.isAbsolute(fullPath)) {
-    return fullPath;
-  }
-  const base = path.basename(fullPath);
-  return base.replace(/\.exe$/i, "") || base;
-}
+export const EXEC_AUTO_REVIEW_GUIDANCE =
+  "An automatic reviewer may deny a command and explain why; if denied, choose a materially safer alternative or ask the user, never work around the denial.";
 
-/** Builds the model-facing exec tool description for the current platform/config. */
-export function describeExecTool(params?: { agentId?: string; hasCronTool?: boolean }): string {
+export function describeExecTool(params?: {
+  hasCronTool?: boolean;
+  hasProcessTool?: boolean;
+  autoReview?: boolean;
+}): string {
+  const continuation =
+    params?.hasProcessTool === false
+      ? ["Run shell and wait for completion."]
+      : [
+          "Run shell now; background continuation supported.",
+          "Use awaitResults=true for bounded tests or builds when you need the result.",
+          "Completed calls return output. Use process only when exec reports running with a sessionId.",
+          `Long run: a command still running at yieldMs returns a handle. If only waiting remains, follow the running result: end the turn for an exit wake, call sessions_yield if directed, otherwise collect with process poll. ${EXEC_WAIT_RECIPE} Output while still running does not start another turn. Background commands can outlive the turn; use process kill when no longer needed. This is not a saved, restartable automation.`,
+        ];
   const base = [
-    "Execute shell commands with background continuation for work that starts now.",
-    "Use yieldMs/background to continue later via process tool.",
-    "For long-running work started now, rely on automatic completion wake when it is enabled and the command emits output or fails; otherwise use process to confirm completion. Use process whenever you need logs, status, input, or intervention.",
     params?.hasCronTool
-      ? "Do not use exec sleep or delay loops for reminders or deferred follow-ups; use cron instead."
+      ? "For continuous monitoring with future alerts, check automations for supported saved watchers. Ordinary background output cannot wake you to report new events."
       : undefined,
-    "Use pty=true for TTY-required commands (terminal UIs, coding agents).",
+    ...continuation,
+    "Omit host/node to use the session's configured host.",
+    params?.hasCronTool
+      ? "A one-time wait in this conversation is one background command; saved, recurring or cross-session follow-ups use automations."
+      : undefined,
+    "TTY CLI/UI/coding agent: pty=true.",
   ]
     .filter(Boolean)
     .join(" ");
-  if (process.platform !== "win32") {
-    return base;
-  }
-  const lines: string[] = [base];
-  lines.push(
-    "IMPORTANT (Windows): Run executables directly; do NOT wrap commands in `cmd /c`, `powershell -Command`, `& ` prefix, or WSL. Use backslash paths (C:\\path), not forward slashes. Use short executable names (e.g. `node`, `python3`) instead of full paths.",
-  );
-  try {
-    const approvalsFile = loadExecApprovals();
-    const approvals = resolveExecApprovalsFromFile({
-      file: approvalsFile,
-      agentId: params?.agentId,
-    });
-    const allowlist = approvals.allowlist.filter((entry) => {
-      const pattern = entry.pattern?.trim() ?? "";
-      return (
-        pattern.length > 0 &&
-        pattern !== "*" &&
-        !pattern.startsWith("=command:") &&
-        (pattern.includes("/") || pattern.includes("\\") || pattern.includes("~"))
-      );
-    });
-    if (allowlist.length > 0) {
-      lines.push(
-        "Pre-approved executables (exact arguments are enforced at runtime; no approval prompt needed when args match):",
-      );
-      for (const entry of allowlist.slice(0, 10)) {
-        const shortName = deriveExecShortName(entry.pattern);
-        const argNote = entry.argPattern ? "(restricted args)" : "(any arguments)";
-        lines.push(`  ${shortName} ${argNote}`);
-      }
-    }
-  } catch {
-    // Allowlist loading is best-effort; don't block tool creation.
-  }
-  return lines.join("\n");
+  const description =
+    process.platform !== "win32"
+      ? `${base} Quote arguments containing shell metacharacters, including URL query strings with \`?\` or \`&\`.`
+      : `${base}\nIMPORTANT (Windows): Run executables directly; do NOT wrap commands in \`cmd /c\`, \`powershell -Command\`, \`& \` prefix, or WSL. Use backslash paths (C:\\path), not forward slashes. Use short executable names (e.g. \`node\`, \`python3\`) instead of full paths.`;
+  return params?.autoReview ? `${description} ${EXEC_AUTO_REVIEW_GUIDANCE}` : description;
 }
 
-/** Builds the model-facing process-control tool description. */
 export function describeProcessTool(params?: { hasCronTool?: boolean }): string {
   return [
-    "Manage running exec sessions for commands already started: list, poll, log, write, send-keys, submit, paste, kill.",
-    "Use poll/log when you need status, logs, quiet-success confirmation, or completion confirmation when automatic completion wake is unavailable. Use poll/log also for input-wait hints. Use write/send-keys/submit/paste/kill for input or intervention.",
+    "Control existing exec: list, poll, log, write, send-keys, submit, paste, kill.",
+    "poll/log: status, output, quiet success, completion without auto-wake, input hints. Others: input/intervention.",
+    "kill requests termination or returns the retained terminal result for an already-finished session. After a termination request, poll until a terminal result confirms exit and cleanup before saying stopped. A running poll is still pending. remove hides the record and cannot confirm cleanup.",
+    "Later process results supersede turn-start snapshots. Control sessions by sessionId; a displayed host PID is not a portable sandbox PID.",
     params?.hasCronTool
-      ? "Do not use process polling to emulate timers or reminders; use cron for scheduled follow-ups."
+      ? "No polling as timer/reminder; scheduled follow-up uses automations. On a requested monitoring stop, also stop any ordinary exec sessions you created for that request; stopping a saved automation does not stop them. Preserve unrelated work."
       : undefined,
   ]
     .filter(Boolean)

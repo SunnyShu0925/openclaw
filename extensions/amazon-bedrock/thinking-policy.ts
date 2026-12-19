@@ -1,147 +1,104 @@
-/**
- * Thinking-level policy for Claude models on Amazon Bedrock. It maps Bedrock
- * model ids to the provider SDK thinking levels that are actually supported.
- */
+import {
+  resolveClaudeFable5ModelIdentity,
+  resolveClaudeMythos5ModelIdentity,
+  resolveClaudeOpus5ModelIdentity,
+  resolveClaudeSonnet5ModelIdentity,
+  resolveClaudeThinkingProfile,
+} from "openclaw/plugin-sdk/claude-model-runtime";
 import type {
+  ProviderDefaultThinkingPolicyContext,
   ProviderRuntimeModel,
   ProviderThinkingProfile,
 } from "openclaw/plugin-sdk/plugin-entry";
 import {
-  resolveClaudeFable5ModelIdentity,
-  resolveClaudeModelIdentity,
+  resolveClaudeNativeThinkingLevelMap,
+  supportsClaudeNativeMaxEffort,
+  usesClaude5RequestContract,
 } from "openclaw/plugin-sdk/provider-model-shared";
+import { AMAZON_BEDROCK_ERGO_DEFAULT_THINKING_LEVEL } from "./model-profiles/ergo.generated.js";
 
-const BASE_CLAUDE_THINKING_LEVELS = [
-  { id: "off" },
-  { id: "minimal" },
-  { id: "low" },
-  { id: "medium" },
-  { id: "high" },
-] as const satisfies ProviderThinkingProfile["levels"];
+export const AMAZON_ERGO_ID = "amazon.ergo-1.0";
 
-function isOpus48BedrockModelRef(modelRef: string): boolean {
-  return /(?:^|[/.:])(?:(?:us|eu|ap|apac|au|jp|global)\.)?(?:anthropic\.)?claude-opus-4[.-]8(?:$|[-.:/])/i.test(
-    modelRef,
-  );
+// Discovery can supply the backing for an opaque inference profile. A conflicting
+// declared backing must never receive the effort intended for a different model.
+export function matchesAmazonErgoProfile(modelId: string, canonicalModelId: unknown) {
+  return canonicalModelId === undefined
+    ? isAmazonErgoModel({ id: modelId })
+    : canonicalModelId === AMAZON_ERGO_ID;
 }
 
-function isOpus46BedrockModelRef(modelRef: string): boolean {
-  return /(?:^|[/.:])(?:(?:us|eu|ap|apac|au|jp|global)\.)?(?:anthropic\.)?claude-opus-4[.-]6(?:$|[-.:/])/i.test(
-    modelRef,
-  );
+export function isAmazonErgoModel(model: Pick<ProviderRuntimeModel, "id" | "params">): boolean {
+  const id = model.id
+    .split("/")
+    .at(-1)
+    ?.replace(/^(?:us|global)\./, "");
+  return id === AMAZON_ERGO_ID || model.params?.canonicalModelId === AMAZON_ERGO_ID;
 }
 
-/** Return whether a Bedrock model ref names Claude Opus 4.7. */
-export function isOpus47BedrockModelRef(modelRef: string): boolean {
-  return /(?:^|[/.:])(?:(?:us|eu|ap|apac|au|jp|global)\.)?(?:anthropic\.)?claude-opus-4[.-]7(?:$|[-.:/])/i.test(
-    modelRef,
-  );
+export function isClaude5BedrockModel(model: Pick<ProviderRuntimeModel, "id" | "params">): boolean {
+  return usesClaude5RequestContract(model);
 }
 
-/** Return whether a Bedrock model ref names Claude Opus 4.7 or newer. */
-export function isOpus47OrNewerBedrockModelRef(modelRef: string): boolean {
-  return isOpus47BedrockModelRef(modelRef) || isOpus48BedrockModelRef(modelRef);
-}
-
-function isMythosPreviewBedrockModelRef(modelRef: string): boolean {
-  return /(?:^|[/.:])(?:(?:us|eu|ap|apac|au|jp|global)\.)?(?:anthropic\.)?claude-mythos-preview(?:$|[-.:/])/i.test(
-    modelRef,
-  );
-}
-
-/** Return whether a Bedrock Claude ref needs latest adaptive-thinking request shaping. */
-export function isLatestAdaptiveBedrockModelRef(
-  modelId: string,
-  params?: Record<string, unknown>,
-): boolean {
-  const modelRef = { id: modelId, params };
-  const canonicalModelId = resolveClaudeModelIdentity(modelRef);
-  return (
-    resolveClaudeFable5ModelIdentity(modelRef) !== undefined ||
-    [modelId, canonicalModelId].some(
-      (candidate) =>
-        isOpus47OrNewerBedrockModelRef(candidate) || isMythosPreviewBedrockModelRef(candidate),
-    )
-  );
-}
-
-/** Return whether a Bedrock Claude ref supports max effort. */
 export function supportsBedrockNativeMaxEffort(
   modelId: string,
   params?: Record<string, unknown>,
 ): boolean {
-  if (resolveClaudeFable5ModelIdentity({ id: modelId, params })) {
-    return true;
-  }
-  const canonicalModelId = resolveClaudeModelIdentity({ id: modelId, params });
-  return [modelId, canonicalModelId].some(
-    (modelRef) => isOpus46BedrockModelRef(modelRef) || isOpus47OrNewerBedrockModelRef(modelRef),
-  );
+  const modelRef = { id: modelId, params };
+  return isClaude5BedrockModel(modelRef) || supportsClaudeNativeMaxEffort(modelRef);
 }
 
-/** Resolve route-specific native effort mappings for Bedrock Claude models. */
 export function resolveBedrockNativeThinkingLevelMap(
   modelId: string,
   params?: Record<string, unknown>,
 ): ProviderRuntimeModel["thinkingLevelMap"] | undefined {
   const modelRef = { id: modelId, params };
-  if (resolveClaudeFable5ModelIdentity(modelRef)) {
+  if (isAmazonErgoModel(modelRef)) {
+    return { off: null, minimal: null, xhigh: "xhigh", max: "max" };
+  }
+  if (resolveClaudeFable5ModelIdentity(modelRef) || resolveClaudeMythos5ModelIdentity(modelRef)) {
     return { off: "low", minimal: "low", xhigh: "xhigh", max: "max" };
   }
-  if (!supportsBedrockNativeMaxEffort(modelId, params)) {
-    return undefined;
+  if (resolveClaudeOpus5ModelIdentity(modelRef)) {
+    return { xhigh: "xhigh", max: "max" };
   }
-  const canonicalModelId = resolveClaudeModelIdentity(modelRef);
-  return {
-    xhigh: [modelId, canonicalModelId].some(isOpus47OrNewerBedrockModelRef) ? "xhigh" : null,
-    max: "max",
-  };
+  if (resolveClaudeSonnet5ModelIdentity(modelRef)) {
+    return { off: "low", minimal: "low", xhigh: "xhigh", max: "max" };
+  }
+  return resolveClaudeNativeThinkingLevelMap(modelRef);
 }
 
-/** Resolve supported Claude thinking levels for a Bedrock model id. */
-export function resolveBedrockClaudeThinkingProfile(
-  modelId: string,
-  params?: Record<string, unknown>,
+const ergoLevels = [
+  { id: "low" },
+  { id: "medium" },
+  { id: "high" },
+  { id: "xhigh" },
+  { id: "max" },
+] as const;
+
+export function resolveBedrockThinkingProfile(
+  ctx: ProviderDefaultThinkingPolicyContext,
 ): ProviderThinkingProfile {
-  const trimmed = modelId.trim();
-  const canonicalModelId = resolveClaudeModelIdentity({ id: trimmed, params });
-  const modelRefs = [trimmed, canonicalModelId];
-  if (resolveClaudeFable5ModelIdentity({ id: trimmed, params })) {
+  const { modelId, params } = ctx;
+  if (isAmazonErgoModel({ id: modelId, params })) {
+    const requested = ergoLevels.find(({ id }) => id === ctx.modelProfileDefaultThinkingLevel)?.id;
+    // Keep the catalog's existing omission rule when a custom ladder removes the
+    // requested effort. Reintroducing it as a request would change admission.
+    const admitted =
+      requested !== undefined &&
+      ctx.provider === "amazon-bedrock" &&
+      ctx.agentRuntime === "openclaw" &&
+      (ctx.api == null || ctx.api === "bedrock-converse-stream") &&
+      matchesAmazonErgoProfile(modelId, params?.canonicalModelId) &&
+      ctx.thinkingLevelMap?.[requested] !== null &&
+      // Bare startup sees only the ID and reasoning flag. An opaque deployment
+      // cannot use its backing's effort until model normalization enables reasoning.
+      (ctx.reasoning === true || isAmazonErgoModel({ id: modelId }));
     return {
-      levels: [...BASE_CLAUDE_THINKING_LEVELS, { id: "xhigh" }, { id: "adaptive" }, { id: "max" }],
-      defaultLevel: "high",
+      levels: ergoLevels,
+      defaultLevel: AMAZON_BEDROCK_ERGO_DEFAULT_THINKING_LEVEL,
+      ...(admitted ? { requestedDefaultLevel: requested } : {}),
       preserveWhenCatalogReasoningFalse: true,
     };
   }
-  if (modelRefs.some(isOpus48BedrockModelRef)) {
-    return {
-      levels: [...BASE_CLAUDE_THINKING_LEVELS, { id: "xhigh" }, { id: "adaptive" }, { id: "max" }],
-      defaultLevel: "off",
-    };
-  }
-  if (modelRefs.some(isOpus47BedrockModelRef)) {
-    return {
-      levels: [...BASE_CLAUDE_THINKING_LEVELS, { id: "xhigh" }, { id: "adaptive" }, { id: "max" }],
-      defaultLevel: "off",
-    };
-  }
-  if (modelRefs.some(isOpus46BedrockModelRef)) {
-    return {
-      levels: [...BASE_CLAUDE_THINKING_LEVELS, { id: "adaptive" }, { id: "max" }],
-      defaultLevel: "adaptive",
-    };
-  }
-  if (modelRefs.some(isMythosPreviewBedrockModelRef)) {
-    return {
-      levels: [...BASE_CLAUDE_THINKING_LEVELS, { id: "adaptive" }],
-      defaultLevel: "adaptive",
-    };
-  }
-  if (modelRefs.some((modelRef) => /claude-sonnet-4(?:\.|-)6(?:$|[-.])/i.test(modelRef))) {
-    return {
-      levels: [...BASE_CLAUDE_THINKING_LEVELS, { id: "adaptive" }],
-      defaultLevel: "adaptive",
-    };
-  }
-  return { levels: BASE_CLAUDE_THINKING_LEVELS };
+  return resolveClaudeThinkingProfile(modelId.trim(), params, { includeNativeMax: true });
 }

@@ -1,20 +1,21 @@
-// Manages compile-cache respawn behavior for the CLI entrypoint.
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { enableCompileCache, getCompileCacheDir } from "node:module";
-import os from "node:os";
+import module from "node:module";
 import path from "node:path";
 import process from "node:process";
-import { isTerminalInteractiveRespawnArgv } from "./cli/respawn-policy.js";
-import { attachChildProcessBridge } from "./process/child-process-bridge.js";
+import { formatErrorStackWithMessage } from "@openclaw/normalization-core/error-coercion";
+import { resolveOpenClawCliInvocation, resolveOpenClawCliRespawn } from "../cli-invocation.mjs";
 import {
-  runRespawnChildWithSignalBridge,
-  type RespawnChildRuntime,
-} from "./process/respawn-child-runner.js";
+  enableOpenClawCompileCache as enableInstallCompileCache,
+  resolveOpenClawCompileCacheDirectory,
+  resolveOpenClawCompileCacheRespawnEnv,
+} from "../node-compile-cache.mjs";
+import { isForegroundGatewayRunArgv } from "./cli/gateway-run-argv.js";
+import {
+  isForegroundGmailRunArgv,
+  isTerminalInteractiveRespawnArgv,
+  shouldKeepNativeHookRelayInProcess,
+} from "./cli/respawn-policy.js";
+import { runRespawnChildWithSignalBridge } from "./process/respawn-child-runner.js";
 
-// Node 24.0-24.14 can deadlock during ESM module loading when compile cache is
-// enabled on Windows npm-global installs. Keep the skip scoped to that platform.
-const MIN_COMPILE_CACHE_NODE_24_MINOR = 15;
 const COMPILE_CACHE_DISABLED_RESPAWNED_ENV = "OPENCLAW_COMPILE_CACHE_DISABLED_RESPAWNED";
 
 export function resolveEntryInstallRoot(entryFile: string): string {
@@ -23,141 +24,56 @@ export function resolveEntryInstallRoot(entryFile: string): string {
   return entryParent === "dist" || entryParent === "src" ? path.dirname(entryDir) : entryDir;
 }
 
-export function isSourceCheckoutInstallRoot(installRoot: string): boolean {
-  return (
-    existsSync(path.join(installRoot, ".git")) ||
-    existsSync(path.join(installRoot, "src", "entry.ts"))
-  );
+function isSourceEntry(currentFile: string): boolean {
+  return path.extname(currentFile) === ".ts";
 }
 
-function isNodeCompileCacheDisabled(env: NodeJS.ProcessEnv | undefined): boolean {
-  return env?.NODE_DISABLE_COMPILE_CACHE !== undefined;
+function isNodeCompileCacheRequested(env: NodeJS.ProcessEnv): boolean {
+  return env.NODE_COMPILE_CACHE !== undefined && env.NODE_DISABLE_COMPILE_CACHE === undefined;
 }
 
-function isNodeCompileCacheRequested(env: NodeJS.ProcessEnv | undefined): boolean {
-  return env?.NODE_COMPILE_CACHE !== undefined && !isNodeCompileCacheDisabled(env);
-}
-
-export function isNodeVersionAffectedByCompileCacheDeadlock(
-  nodeVersion: string | undefined,
-): boolean {
-  if (!nodeVersion) {
-    return false;
-  }
-  const match = nodeVersion.match(/^(\d+)\.(\d+)/);
-  if (!match) {
-    return false;
-  }
-  const major = Number.parseInt(match[1], 10);
-  const minor = Number.parseInt(match[2], 10);
-  if (major !== 24) {
-    return false;
-  }
-  return minor < MIN_COMPILE_CACHE_NODE_24_MINOR;
-}
-
-export function shouldEnableOpenClawCompileCache(params: {
-  env?: NodeJS.ProcessEnv;
-  installRoot: string;
-  nodeVersion?: string;
-  platform?: NodeJS.Platform;
-}): boolean {
-  if (isNodeCompileCacheDisabled(params.env)) {
-    return false;
-  }
-  if (
-    (params.platform ?? process.platform) === "win32" &&
-    isNodeVersionAffectedByCompileCacheDeadlock(params.nodeVersion ?? process.versions.node)
-  ) {
-    return false;
-  }
-  return !isSourceCheckoutInstallRoot(params.installRoot);
-}
-
-function sanitizeCompileCachePathSegment(value: string): string {
-  const normalized = value.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
-  return normalized.length > 0 ? normalized : "unknown";
-}
-
-function readPackageVersion(packageJsonPath: string): string {
-  try {
-    const parsed = JSON.parse(readFileSync(packageJsonPath, "utf8")) as unknown;
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      "version" in parsed &&
-      typeof parsed.version === "string" &&
-      parsed.version.trim().length > 0
-    ) {
-      return parsed.version;
-    }
-  } catch {
-    // Fall through to an install-metadata-only cache key.
-  }
-  return "unknown";
-}
-
-export function resolveOpenClawCompileCacheDirectory(params: {
-  env?: NodeJS.ProcessEnv;
-  installRoot: string;
-}): string {
-  const env = params.env ?? process.env;
-  const packageJsonPath = path.join(params.installRoot, "package.json");
-  const version = sanitizeCompileCachePathSegment(readPackageVersion(packageJsonPath));
-  let installMarker = "no-package-json";
-  try {
-    const stat = statSync(packageJsonPath);
-    installMarker = `${Math.trunc(stat.mtimeMs)}-${stat.size}`;
-  } catch {
-    // Package archives should always have package.json, but keep startup best-effort.
-  }
-  const baseDirectory =
-    env.NODE_COMPILE_CACHE && !isNodeCompileCacheDisabled(env)
-      ? env.NODE_COMPILE_CACHE
-      : path.join(os.tmpdir(), "node-compile-cache");
-  return path.join(
-    baseDirectory,
-    "openclaw",
-    version,
-    sanitizeCompileCachePathSegment(installMarker),
-  );
-}
-
-type OpenClawCompileCacheRespawnPlan = {
-  command: string;
-  args: string[];
-  env: NodeJS.ProcessEnv;
-  detachForProcessTree: boolean;
-};
-
-type OpenClawCompileCacheRespawnRuntime = RespawnChildRuntime & {
-  writeError: (message: string) => void;
-};
-
-export function buildOpenClawCompileCacheRespawnPlan(params: {
+export async function respawnWithoutOpenClawCompileCacheIfNeeded(params: {
   currentFile: string;
   env?: NodeJS.ProcessEnv;
-  execArgv?: string[];
-  execPath?: string;
-  installRoot: string;
-  argv?: string[];
-  compileCacheDir?: string;
-  nodeVersion?: string;
-  platform?: NodeJS.Platform;
-}): OpenClawCompileCacheRespawnPlan | undefined {
+  prepareWriteError?: () => Promise<(message: string) => void | Promise<void>>;
+}): Promise<boolean> {
+  if (!isSourceEntry(params.currentFile) && isForegroundGatewayRunArgv(process.argv)) {
+    const env = resolveOpenClawCompileCacheRespawnEnv({
+      directory: resolveOpenClawCompileCacheDirectory({
+        installRoot: resolveEntryInstallRoot(params.currentFile),
+        env: params.env,
+        foregroundGateway: true,
+      }),
+      env: params.env,
+      foregroundGateway: true,
+    });
+    if (env) {
+      const { command, args } = resolveOpenClawCliInvocation({ entryPath: params.currentFile });
+      if (process.platform !== "win32" && process.execve) {
+        process.execve(command, [command, ...args], env);
+      }
+      const { runRespawnedChild } = await import("../node-runtime-recovery.mjs");
+      return runRespawnedChild(resolveOpenClawCliRespawn({ entryPath: params.currentFile, env }));
+    }
+  }
+  const compileCacheDir = module.getCompileCacheDir?.();
   const env = params.env ?? process.env;
-  const needsDisabledCompileCacheRespawn =
-    isSourceCheckoutInstallRoot(params.installRoot) ||
-    ((params.platform ?? process.platform) === "win32" &&
-      isNodeVersionAffectedByCompileCacheDeadlock(params.nodeVersion ?? process.versions.node));
-  if (!needsDisabledCompileCacheRespawn) {
-    return undefined;
+  const argv = process.argv;
+  const platform = process.platform;
+  if (platform !== "win32" && isForegroundGatewayRunArgv(argv)) {
+    return false;
+  }
+  if (isForegroundGmailRunArgv(argv) || shouldKeepNativeHookRelayInProcess(argv, platform)) {
+    return false;
+  }
+  if (!isSourceEntry(params.currentFile)) {
+    return false;
   }
   if (env[COMPILE_CACHE_DISABLED_RESPAWNED_ENV] === "1") {
-    return undefined;
+    return false;
   }
-  if (!params.compileCacheDir && !isNodeCompileCacheRequested(env)) {
-    return undefined;
+  if (!compileCacheDir && !isNodeCompileCacheRequested(env)) {
+    return false;
   }
   const nextEnv: NodeJS.ProcessEnv = {
     ...env,
@@ -165,71 +81,45 @@ export function buildOpenClawCompileCacheRespawnPlan(params: {
     [COMPILE_CACHE_DISABLED_RESPAWNED_ENV]: "1",
   };
   delete nextEnv.NODE_COMPILE_CACHE;
-  return {
-    command: params.execPath ?? process.execPath,
-    args: [
-      ...(params.execArgv ?? process.execArgv),
-      params.currentFile,
-      ...(params.argv ?? process.argv).slice(2),
-    ],
-    env: nextEnv,
-    detachForProcessTree:
-      (params.platform ?? process.platform) !== "win32" &&
-      !isTerminalInteractiveRespawnArgv(params.argv ?? process.argv),
+  const plan = {
+    ...resolveOpenClawCliRespawn({
+      entryPath: params.currentFile,
+      args: argv.slice(2),
+      env: nextEnv,
+    }),
+    detachForProcessTree: platform !== "win32" && !isTerminalInteractiveRespawnArgv(argv),
   };
-}
-
-export function respawnWithoutOpenClawCompileCacheIfNeeded(params: {
-  currentFile: string;
-  installRoot: string;
-}): boolean {
-  const plan = buildOpenClawCompileCacheRespawnPlan({
-    currentFile: params.currentFile,
-    installRoot: params.installRoot,
-    compileCacheDir: getCompileCacheDir?.(),
-  });
-  if (!plan) {
-    return false;
-  }
-  runOpenClawCompileCacheRespawnPlan(plan);
-  return true;
-}
-
-export function runOpenClawCompileCacheRespawnPlan(
-  plan: OpenClawCompileCacheRespawnPlan,
-  runtime: OpenClawCompileCacheRespawnRuntime = {
-    spawn,
-    attachChildProcessBridge,
-    exit: process.exit.bind(process) as (code?: number) => never,
-    writeError: (message: string) => process.stderr.write(message),
-  },
-): ChildProcess {
-  return runRespawnChildWithSignalBridge({
+  const writeError =
+    (await params.prepareWriteError?.()) ??
+    ((message: string) => {
+      process.stderr.write(message);
+    });
+  process.exitCode = await runRespawnChildWithSignalBridge({
     command: plan.command,
     args: plan.args,
     env: plan.env,
     detachForProcessTree: plan.detachForProcessTree,
-    runtime,
-    onError: (error) => {
-      runtime.writeError(
+    onError: (error) =>
+      writeError(
         `[openclaw] Failed to respawn CLI without compile cache: ${
-          error instanceof Error ? (error.stack ?? error.message) : String(error)
+          error instanceof Error ? formatErrorStackWithMessage(error) : String(error)
         }\n`,
-      );
-    },
+      ),
   });
+  return true;
 }
 
 export function enableOpenClawCompileCache(params: {
-  env?: NodeJS.ProcessEnv;
+  currentFile: string;
   installRoot: string;
 }): void {
-  if (!shouldEnableOpenClawCompileCache(params)) {
-    return;
-  }
-  try {
-    enableCompileCache(resolveOpenClawCompileCacheDirectory(params));
-  } catch {
-    // Best-effort only; never block startup.
+  if (!isSourceEntry(params.currentFile)) {
+    enableInstallCompileCache({
+      directory: resolveOpenClawCompileCacheDirectory({
+        ...params,
+        foregroundGateway: isForegroundGatewayRunArgv(process.argv),
+      }),
+      foregroundGateway: isForegroundGatewayRunArgv(process.argv),
+    });
   }
 }

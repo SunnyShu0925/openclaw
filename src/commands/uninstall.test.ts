@@ -1,103 +1,172 @@
-// Uninstall command tests cover cleanup flow, prompts, and runtime messages.
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   cleanupCommandLogMessages,
+  cleanupCommandErrorMessages,
   createCleanupCommandRuntime,
+  gatewayService,
+  removePath,
   removeStateAndLinkedPaths,
-  removeWorkspaceAttestationPaths,
+  removeWorkspaceDirs,
   resetCleanupCommandMocks,
+  setCleanupNixMode,
   silenceCleanupCommandRuntime,
 } from "./cleanup-command.test-support.js";
+
+const clackMocks = vi.hoisted(() => ({
+  cancel: vi.fn(),
+  confirm: vi.fn(),
+  isCancel: vi.fn(),
+  multiselect: vi.fn(),
+}));
+
+vi.mock("@clack/prompts", () => clackMocks);
 
 const { uninstallCommand } = await import("./uninstall.js");
 
 describe("uninstallCommand", () => {
   const runtime = createCleanupCommandRuntime();
 
+  const runUninstall = (options: Parameters<typeof uninstallCommand>[1]) =>
+    uninstallCommand(runtime, { yes: true, nonInteractive: true, ...options });
+  const expectFailure = (options: Parameters<typeof uninstallCommand>[1]) =>
+    expect(runUninstall(options)).rejects.toMatchObject({ name: "ExitError", code: 1 });
+  const expectDataPreserved = () => {
+    expect(removeStateAndLinkedPaths).not.toHaveBeenCalled();
+    expect(removeWorkspaceDirs).not.toHaveBeenCalled();
+  };
+
   beforeEach(() => {
     resetCleanupCommandMocks();
     silenceCleanupCommandRuntime(runtime);
+    clackMocks.confirm.mockResolvedValue(true);
+    clackMocks.isCancel.mockReturnValue(false);
+    clackMocks.multiselect.mockImplementation(
+      async (options: { initialValues?: string[] }) => options.initialValues ?? [],
+    );
   });
 
-  it("recommends creating a backup before removing state or workspaces", async () => {
-    await uninstallCommand(runtime, {
-      state: true,
-      yes: true,
-      nonInteractive: true,
-      dryRun: true,
-    });
+  it("defaults bare interactive uninstall to gateway service only", async () => {
+    await uninstallCommand(runtime, { yes: true, dryRun: true });
 
-    expect(
-      cleanupCommandLogMessages(runtime).some((message) =>
-        message.includes("openclaw backup create"),
-      ),
-    ).toBe(true);
+    expect(clackMocks.multiselect).toHaveBeenCalledWith(
+      expect.objectContaining({ initialValues: ["service"] }),
+    );
+    expect(cleanupCommandLogMessages(runtime)).toContain("[dry-run] remove gateway service");
+    expectDataPreserved();
   });
 
-  it("does not recommend backup for service-only uninstall", async () => {
-    await uninstallCommand(runtime, {
-      service: true,
-      yes: true,
-      nonInteractive: true,
-      dryRun: true,
-    });
+  it.each([
+    ["host", "isAbsent"],
+    ["host", "isLoaded"],
+    ["host", "nix"],
+    ["darwin", "uninstall"],
+    ["linux", "stop"],
+    ["linux", "uninstall"],
+    ["win32", "stop"],
+    ["win32", "uninstall"],
+  ] as const)(
+    "preserves user data when %s teardown is blocked by %s",
+    async (platform, failure) => {
+      using _ =
+        platform === "host"
+          ? undefined
+          : vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+      if (failure === "nix") {
+        setCleanupNixMode(true);
+      } else {
+        gatewayService[failure].mockRejectedValue(new Error(`${failure} failed`));
+      }
 
-    expect(
-      cleanupCommandLogMessages(runtime).some((message) =>
-        message.includes("openclaw backup create"),
-      ),
-    ).toBe(false);
+      await expectFailure({ all: true });
+      expectDataPreserved();
+      expect(cleanupCommandLogMessages(runtime)).not.toContain(
+        "CLI removal instructions: https://docs.openclaw.ai/install/uninstall",
+      );
+      if (failure === "nix") {
+        expect(gatewayService.stop).not.toHaveBeenCalled();
+        expect(gatewayService.uninstall).not.toHaveBeenCalled();
+      } else {
+        expect(gatewayService[failure]).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it("preserves a loaded macOS job when uninstall refuses its ownership", async () => {
+    using _ = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    gatewayService.uninstall.mockRejectedValue(new Error("LaunchAgent was left unchanged"));
+
+    await expectFailure({ service: true, state: true });
+
+    expect(gatewayService.stop).not.toHaveBeenCalled();
+    expect(gatewayService.uninstall).toHaveBeenCalledOnce();
+    expectDataPreserved();
+  });
+
+  it("blocks data removal while a legacy service is still running", async () => {
+    gatewayService.uninstall.mockResolvedValue("legacy-running");
+
+    await expectFailure({ all: true });
+    expectDataPreserved();
+    await runUninstall({ service: true });
+  });
+
+  it("removes an unloaded service definition before deleting user data", async () => {
+    gatewayService.isLoaded.mockResolvedValue(false);
+
+    await runUninstall({ all: true });
+
+    expect(gatewayService.stop).not.toHaveBeenCalled();
+    expect(gatewayService.uninstall).toHaveBeenCalledOnce();
+    expect(removeStateAndLinkedPaths).toHaveBeenCalledOnce();
+    expect(removeWorkspaceDirs).toHaveBeenCalledOnce();
   });
 
   it("preserves workspace dirs during state-only uninstall", async () => {
-    await uninstallCommand(runtime, {
-      state: true,
-      yes: true,
-      nonInteractive: true,
-      dryRun: true,
-    });
-
+    await runUninstall({ state: true, dryRun: true });
+    expect(cleanupCommandLogMessages(runtime).join("\n")).toContain("openclaw backup create");
     expect(removeStateAndLinkedPaths).toHaveBeenCalledWith(
       expect.any(Object),
       runtime,
       expect.objectContaining({
         dryRun: true,
         preservePaths: ["/tmp/.openclaw/workspace"],
+        preserveDefaultWorkspaces: true,
+        removeCompletionHooks: true,
       }),
     );
+    expect(removeWorkspaceDirs).not.toHaveBeenCalled();
   });
 
-  it("does not preserve workspace dirs when workspace removal is selected", async () => {
-    await uninstallCommand(runtime, {
-      state: true,
-      workspace: true,
-      yes: true,
-      nonInteractive: true,
-      dryRun: true,
-    });
+  it("continues app cleanup when the state owner reports incomplete cleanup", async () => {
+    using _ = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    removeStateAndLinkedPaths.mockResolvedValueOnce(false);
 
-    expect(removeStateAndLinkedPaths).toHaveBeenCalledWith(
+    await expectFailure({ state: true, app: true });
+
+    expect(removeStateAndLinkedPaths).toHaveBeenCalledOnce();
+    expect(removePath).toHaveBeenCalledWith(
+      "/Applications/OpenClaw.app",
+      runtime,
       expect.any(Object),
-      runtime,
-      expect.objectContaining({
-        dryRun: true,
-        preservePaths: [],
-      }),
     );
   });
 
-  it("removes workspace attestations when workspace removal is selected", async () => {
-    await uninstallCommand(runtime, {
-      workspace: true,
-      yes: true,
-      nonInteractive: true,
-      dryRun: true,
-    });
+  it("fails when workspace cleanup returns failures", async () => {
+    removeWorkspaceDirs.mockResolvedValueOnce(["/tmp/.openclaw/workspace"]);
+    await expectFailure({ workspace: true });
+    expect(cleanupCommandErrorMessages(runtime)).toContain(
+      "Workspace cleanup incomplete: /tmp/.openclaw/workspace",
+    );
+  });
 
-    expect(removeWorkspaceAttestationPaths).toHaveBeenCalledWith(
-      ["/tmp/.openclaw/workspace"],
-      runtime,
-      { dryRun: true },
+  it("blocks workspace cleanup after a thrown state ownership failure", async () => {
+    removeStateAndLinkedPaths.mockRejectedValueOnce(new Error("state is live"));
+
+    await expectFailure({ state: true, workspace: true });
+
+    expect(removeWorkspaceDirs).not.toHaveBeenCalled();
+    expect(cleanupCommandErrorMessages(runtime)).toContain(
+      "Workspace cleanup blocked because state cleanup could not safely complete.",
     );
   });
 });

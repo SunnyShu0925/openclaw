@@ -1,0 +1,1 @@
+export const TELEGRAM_CHAT_ACTION_INTERVAL_MS = 4_000;

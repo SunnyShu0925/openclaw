@@ -1,13 +1,10 @@
-// Maps the Control UI light/dark surfaces onto the terminal's 16-color theme.
-import type { CreateGhosttyTerminalOptions } from "@openclaw/libterminal/browser";
+import type {
+  CreateGhosttyTerminalOptions,
+  TerminalDefaultColors,
+} from "@openclaw/libterminal/browser";
+import { resolveThemeColor } from "../../lib/theme-color.ts";
 
-type TerminalTheme = NonNullable<
-  NonNullable<CreateGhosttyTerminalOptions["terminalOptions"]>["theme"]
->;
-
-// ANSI palette tuned to sit on the Control UI's near-black / near-white surfaces.
-// Shared 8 + bright 8; foreground/background/cursor are overridden per mode below.
-const ANSI = {
+const DARK_ANSI = {
   black: "#1b1e26",
   red: "#ff6b6b",
   green: "#4ec9a8",
@@ -26,26 +23,42 @@ const ANSI = {
   brightWhite: "#ffffff",
 } as const;
 
-/** Builds the terminal theme for the given Control UI color mode. */
-export function terminalTheme(mode: "dark" | "light"): TerminalTheme {
-  if (mode === "light") {
-    return {
-      ...ANSI,
-      background: "#f7f8fa",
-      foreground: "#1b1e26",
-      cursor: "#1b1e26",
-      cursorAccent: "#f7f8fa",
-      selectionBackground: "rgba(90, 162, 255, 0.30)",
-      black: "#3a3f4b",
-      white: "#1b1e26",
-    };
-  }
+const LIGHT_ANSI = {
+  black: "#3a3f4b",
+  red: "#c62f3d",
+  green: "#177a5e",
+  yellow: "#8f6400",
+  blue: "#1e66d0",
+  magenta: "#94439c",
+  cyan: "#0f7487",
+  white: "#1b1e26",
+  brightBlack: "#5c6370",
+  brightRed: "#a3242f",
+  brightGreen: "#0f664e",
+  brightYellow: "#755200",
+  brightBlue: "#1a55ab",
+  brightMagenta: "#7c3382",
+  brightCyan: "#0c6070",
+  brightWhite: "#0a0c10",
+} as const;
+
+export function terminalDynamicColors(): TerminalDefaultColors {
+  const styles = getComputedStyle(document.documentElement);
   return {
-    ...ANSI,
-    background: "#0e1015",
-    foreground: "#d7dae0",
-    cursor: "#ff5c5c",
-    cursorAccent: "#0e1015",
-    selectionBackground: "rgba(90, 162, 255, 0.32)",
+    background: resolveThemeColor(styles, "--bg"),
+    cursor: resolveThemeColor(styles, "--accent"),
+    foreground: resolveThemeColor(styles, "--text"),
+  };
+}
+
+export function terminalTheme(
+  mode: "dark" | "light",
+): NonNullable<NonNullable<CreateGhosttyTerminalOptions["terminalOptions"]>["theme"]> {
+  const colors = terminalDynamicColors();
+  return {
+    ...(mode === "light" ? LIGHT_ANSI : DARK_ANSI),
+    ...colors,
+    cursorAccent: colors.background,
+    selectionBackground: `${colors.cursor}${mode === "light" ? "4d" : "52"}`,
   };
 }

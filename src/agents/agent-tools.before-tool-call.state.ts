@@ -1,11 +1,9 @@
-/**
- * Shared before_tool_call state for adjusted tool params.
- * The adapter and wrapper both consult this map so later execution can use the
- * normalized payload selected by hook processing.
- */
-export const adjustedParamsByToolCallId = new Map<string, unknown>();
+import { pruneMapToMaxSize } from "../infra/map-size.js";
+
+const adjustedParamsByToolCallId = new Map<string, unknown>();
 export const preExecutionBlockedToolCallIds = new Set<string>();
 export const structuredReplaySafeToolCallIds = new Set<string>();
+const trackedToolCallIds = new Map<string, boolean>();
 
 export function buildAdjustedParamsKey(params: { runId?: string; toolCallId: string }): string {
   if (params.runId && params.runId.trim()) {
@@ -14,7 +12,24 @@ export function buildAdjustedParamsKey(params: { runId?: string; toolCallId: str
   return params.toolCallId;
 }
 
-/** Consume and remove hook-adjusted params for a completed tool call. */
+export function recordAdjustedParamsForToolCall(
+  toolCallId: string | undefined,
+  params: unknown,
+  runId?: string,
+): void {
+  if (!toolCallId) {
+    return;
+  }
+  let snapshot: unknown;
+  try {
+    snapshot = structuredClone(params);
+  } catch {
+    return;
+  }
+  adjustedParamsByToolCallId.set(buildAdjustedParamsKey({ runId, toolCallId }), snapshot);
+  pruneMapToMaxSize(adjustedParamsByToolCallId, 1024);
+}
+
 export function consumeAdjustedParamsForToolCall(toolCallId: string, runId?: string): unknown {
   const key = buildAdjustedParamsKey({ runId, toolCallId });
   const params = adjustedParamsByToolCallId.get(key);
@@ -22,19 +37,41 @@ export function consumeAdjustedParamsForToolCall(toolCallId: string, runId?: str
   return params;
 }
 
-/** Snapshot hook-adjusted params without consuming later outcome bookkeeping. */
 export function peekAdjustedParamsForToolCall(toolCallId: string, runId?: string): unknown {
-  const key = buildAdjustedParamsKey({ runId, toolCallId });
-  const params = adjustedParamsByToolCallId.get(key);
-  return params === undefined ? undefined : structuredClone(params);
+  return adjustedParamsByToolCallId.get(buildAdjustedParamsKey({ runId, toolCallId }));
 }
 
-/** Consume whether policy prevented the target tool from starting. */
 export function consumePreExecutionBlockedToolCall(toolCallId: string, runId?: string): boolean {
+  return preExecutionBlockedToolCallIds.delete(buildAdjustedParamsKey({ runId, toolCallId }));
+}
+
+export function peekPreExecutionBlockedToolCall(toolCallId: string, runId?: string): boolean {
+  return preExecutionBlockedToolCallIds.has(buildAdjustedParamsKey({ runId, toolCallId }));
+}
+
+export function recordToolExecutionTracked(toolCallId: string, runId?: string): void {
   const key = buildAdjustedParamsKey({ runId, toolCallId });
-  const blocked = preExecutionBlockedToolCallIds.has(key);
-  preExecutionBlockedToolCallIds.delete(key);
-  return blocked;
+  if (!trackedToolCallIds.has(key)) {
+    trackedToolCallIds.set(key, false);
+  }
+}
+
+export function recordToolExecutionStarted(toolCallId: string, runId?: string): void {
+  trackedToolCallIds.set(buildAdjustedParamsKey({ runId, toolCallId }), true);
+}
+
+export function clearTrackedToolExecution(toolCallId: string, runId?: string): void {
+  trackedToolCallIds.delete(buildAdjustedParamsKey({ runId, toolCallId }));
+}
+
+export function consumeTrackedToolExecutionStarted(
+  toolCallId: string,
+  runId?: string,
+): boolean | undefined {
+  const key = buildAdjustedParamsKey({ runId, toolCallId });
+  const started = trackedToolCallIds.get(key);
+  trackedToolCallIds.delete(key);
+  return started;
 }
 
 export function recordStructuredReplaySafeToolCall(toolCallId: string, runId?: string): void {
@@ -42,15 +79,12 @@ export function recordStructuredReplaySafeToolCall(toolCallId: string, runId?: s
 }
 
 export function consumeStructuredReplaySafeToolCall(toolCallId: string, runId?: string): boolean {
-  const key = buildAdjustedParamsKey({ runId, toolCallId });
-  const replaySafe = structuredReplaySafeToolCallIds.has(key);
-  structuredReplaySafeToolCallIds.delete(key);
-  return replaySafe;
+  return structuredReplaySafeToolCallIds.delete(buildAdjustedParamsKey({ runId, toolCallId }));
 }
 
-/** Clear adjusted tool parameters between isolated tests. */
 export function resetAdjustedParamsByToolCallIdForTests(): void {
   adjustedParamsByToolCallId.clear();
   preExecutionBlockedToolCallIds.clear();
+  trackedToolCallIds.clear();
   structuredReplaySafeToolCallIds.clear();
 }

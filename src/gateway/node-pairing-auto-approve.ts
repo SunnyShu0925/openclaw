@@ -1,20 +1,18 @@
-// Gateway node pairing auto-approval policy.
-// Allows first-time node pairing from configured CIDRs while rejecting upgrades/browser paths.
+import type { DevicePairingPendingRequest } from "../infra/device-pairing.types.js";
 import { isTrustedProxyAddress } from "./net.js";
+import type { NodePairingAutoApproveClientIpSource } from "./node-pairing-auto-approve.types.js";
 
-export type NodePairingAutoApproveReason =
-  | "not-paired"
-  | "role-upgrade"
-  | "scope-upgrade"
-  | "metadata-upgrade";
+export function isScopelessNodePairingRequest(
+  request: Pick<DevicePairingPendingRequest, "role" | "roles" | "scopes" | "isRepair">,
+): boolean {
+  return (
+    request.isRepair !== true &&
+    (request.scopes ?? []).length === 0 &&
+    (request.role === undefined || request.role === "node") &&
+    (request.roles ?? []).every((role) => role === "node")
+  );
+}
 
-type NodePairingAutoApproveClientIpSource =
-  | "direct"
-  | "trusted-proxy"
-  | "loopback-trusted-proxy"
-  | "none";
-
-/** Classifies how the gateway learned the client IP for node auto-approval. */
 export function resolveNodePairingClientIpSource(params: {
   reportedClientIp?: string;
   hasProxyHeaders: boolean;
@@ -30,41 +28,41 @@ export function resolveNodePairingClientIpSource(params: {
   return params.remoteIsLoopback ? "loopback-trusted-proxy" : "trusted-proxy";
 }
 
-/** Returns true when a node pairing request can be auto-approved by trusted CIDR policy. */
-export function shouldAutoApproveNodePairingFromTrustedCidrs(params: {
+export type FreshNodePairingEligibilityParams = {
   existingPairedDevice: boolean;
   role: string;
-  reason: NodePairingAutoApproveReason;
+  reason: "not-paired" | "role-upgrade" | "scope-upgrade" | "metadata-upgrade";
   scopes: readonly string[];
   hasBrowserOriginHeader: boolean;
   isControlUi: boolean;
   isWebchat: boolean;
   reportedClientIpSource: NodePairingAutoApproveClientIpSource;
   reportedClientIp?: string;
-  autoApproveCidrs?: readonly string[];
-}): boolean {
-  if (params.existingPairedDevice) {
-    return false;
-  }
-  if (params.role !== "node") {
-    return false;
-  }
-  if (params.reason !== "not-paired") {
-    return false;
-  }
-  if (params.scopes.length > 0) {
-    return false;
-  }
-  if (params.hasBrowserOriginHeader || params.isControlUi || params.isWebchat) {
-    return false;
-  }
-  if (
-    params.reportedClientIpSource === "none" ||
-    params.reportedClientIpSource === "loopback-trusted-proxy"
-  ) {
-    return false;
-  }
-  if (!params.reportedClientIp) {
+};
+
+export function isEligibleFreshNodePairingRequest(
+  params: FreshNodePairingEligibilityParams,
+): boolean {
+  return (
+    !params.existingPairedDevice &&
+    params.role === "node" &&
+    params.reason === "not-paired" &&
+    params.scopes.length === 0 &&
+    !params.hasBrowserOriginHeader &&
+    !params.isControlUi &&
+    !params.isWebchat &&
+    params.reportedClientIpSource !== "none" &&
+    params.reportedClientIpSource !== "loopback-trusted-proxy" &&
+    Boolean(params.reportedClientIp)
+  );
+}
+
+export function shouldAutoApproveNodePairingFromTrustedCidrs(
+  params: FreshNodePairingEligibilityParams & {
+    autoApproveCidrs?: readonly string[];
+  },
+): boolean {
+  if (!isEligibleFreshNodePairingRequest(params) || !params.reportedClientIp) {
     return false;
   }
 

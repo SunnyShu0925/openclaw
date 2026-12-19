@@ -1,16 +1,62 @@
+import OpenClawChatUI
 import OpenClawKit
-import OpenClawProtocol
 import SwiftUI
 import UIKit
 
+/// Re-evaluates only `content` when the settled visibility changes.
+private struct RootSidebarSettledReader<Content: View>: View {
+    let presentation: RootSidebarPresentation
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        self.content(self.presentation.isSettledPresented)
+    }
+}
+
+/// Applies the settled drawer coverage to the chat. Reading it here keeps a toggle from
+/// re-evaluating the destination views that RootTabs builds.
+private struct RootSidebarObscuredEnvironment: ViewModifier {
+    let presentation: RootSidebarPresentation
+    let isDrawerLayout: Bool
+
+    func body(content: Content) -> some View {
+        content.environment(
+            \.openClawChatIsObscured,
+            self.isDrawerLayout && self.presentation.isSettledPresented)
+    }
+}
+
 struct RootTabs: View {
+    struct SessionObserverTaskIdentity: Equatable {
+        let sidebarRefreshID: String
+        let isSceneActive: Bool
+        let isSidebarVisible: Bool
+
+        var isObserverVisible: Bool {
+            self.isSceneActive && self.isSidebarVisible
+        }
+    }
+
+    private struct ChatOwnerTaskIdentity: Equatable {
+        let route: String
+        let sessionKey: String
+        let routingContract: String?
+        let isConnected: Bool
+        let isRecording: Bool
+        let isAttachmentOwnerPinned: Bool
+        let newChatRequestID: Int
+        let authority: GatewayConnectConfig.ControlUIInputs?
+    }
+
     @Environment(NodeAppModel.self) private var appModel
     @Environment(VoiceWakeManager.self) private var voiceWake
     @Environment(GatewayConnectionController.self) private var gatewayController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.rootTabsUserInterfaceIdiomOverride) private var userInterfaceIdiomOverride
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage("screen.preventSleep") private var preventSleep: Bool = true
     @AppStorage("onboarding.requestID") private var onboardingRequestID: Int = 0
     @AppStorage("gateway.onboardingComplete") private var onboardingComplete: Bool = false
@@ -19,92 +65,76 @@ struct RootTabs: View {
     @AppStorage("gateway.manual.enabled") private var manualGatewayEnabled: Bool = false
     @AppStorage("gateway.manual.host") private var manualGatewayHost: String = ""
     @AppStorage("onboarding.quickSetupDismissed") private var quickSetupDismissed: Bool = false
-    @AppStorage("canvas.debugStatusEnabled") private var canvasDebugStatusEnabled: Bool = false
-    @State private var selectedTab: AppTab = Self.initialTab
     @State private var selectedSidebarDestination: SidebarDestination = Self.initialSidebarDestination
-    @State private var selectedSettingsRoute: SettingsRoute? = Self.initialSidebarDestination.settingsRoute
-    @State private var selectedSettingsRouteRequestID: Int = 0
-    @State private var phoneControlNavigationRequest: PhoneControlNavigationRequest?
-    @State private var phoneChatReturn: PhoneChatReturn?
-    @State private var phoneChatSettingsResetRequestID: Int = 0
-    // Embedded Settings rows push onto the sidebar stack; clear it before
-    // changing sidebar roots so stale settings detail screens cannot survive.
+    @State private var endPullHandoff = ChatEndPullHandoff()
+    @State private var sidebarModel = RootSidebarModel()
+    @State private var isSearchPresented = false
+    /// What a search result opens once the cover is gone, so a Settings sheet never races its dismissal.
+    @State private var pendingSearchTarget: RootSearchTarget?
     @State private var sidebarNavigationPath: [SettingsRoute] = []
-    @State private var isSidebarVisible: Bool = Self.initialSidebarVisibility ?? false
-    @State private var sidebarVisibilityUserOverridden: Bool = Self.initialSidebarVisibility != nil
+    private struct SubagentChatRoute: Hashable {
+        let parent: String
+        let key: String
+        let name: String
+    }
+
+    @State private var subagentChat: SubagentChatRoute?
+    @State private var isSidebarDetailRootVisible: Bool = true
+    @State private var sidebarPresentation: RootSidebarPresentation
+    @State private var initialSidebarVisibilityOverride: Bool?
+    @State private var splitSidebarVisibility: Bool?
     @State private var isSidebarDrawerLayout: Bool = false
     @State private var didResolveSidebarLayout: Bool = false
-    @State private var voiceWakeToastText: String?
-    @State private var toastDismissTask: Task<Void, Never>?
     @State private var presentedSheet: PresentedSheet?
+    @State private var settingsSheetPath: [SettingsRoute] = []
+    @State private var settingsToolQuery = ""
     @State private var showGatewayProblemDetails: Bool = false
     @State private var gatewayToastDragOffset: CGFloat = 0
-    // Swipe-up hides the toast only until the next problem report; every report
-    // (even an equal problem) must re-surface it or shake the visible toast.
+    @State private var gatewayRetryFailure: String?
+    // Swipe-up hides the current problem until it changes or resolves.
     @State private var isGatewayToastSwipeDismissed: Bool = false
-    @State private var gatewayToastShake: CGFloat = 0
-    // Mirror of the problem at the last handled report, used to tell a first
-    // appearance (animate in) from a re-report while visible (shake).
-    @State private var lastReportedGatewayProblem: GatewayConnectionProblem?
     @State private var showOnboarding: Bool = false
-    @State private var onboardingAllowSkip: Bool = true
+    @State private var hasSavedGateway: Bool?
+    @State private var gatewayRegistryRefreshID = UUID()
     @State private var didEvaluateOnboarding: Bool = false
     @State private var didAutoOpenSettings: Bool = false
     @State private var didApplyInitialChatSession: Bool = false
     @State private var gatewaySetupRequest: GatewaySetupRequest?
-    @State private var suppressedExecApprovalPromptIDForNotificationSettings: String?
 
-    private static var initialTab: AppTab {
-        Self.initialTab(arguments: ProcessInfo.processInfo.arguments)
-    }
-
-    static func initialTab(arguments: [String]) -> AppTab {
-        guard let flagIndex = arguments.firstIndex(of: "--openclaw-initial-tab") else {
-            return self.fallbackInitialTab(arguments: arguments)
+    init(initialSidebarVisibility: Bool? = nil) {
+        let resolvedVisibility = initialSidebarVisibility ?? Self.initialSidebarVisibility
+        _sidebarPresentation = State(initialValue: RootSidebarPresentation(isPresented: resolvedVisibility ?? false))
+        _initialSidebarVisibilityOverride = State(initialValue: resolvedVisibility)
+        _splitSidebarVisibility = State(initialValue: resolvedVisibility)
+        if let path = Self.initialSidebarDestination.settingsSheetPath {
+            _selectedSidebarDestination = State(initialValue: .chat)
+            _settingsSheetPath = State(initialValue: path)
+            _presentedSheet = State(initialValue: .settings)
         }
-        let valueIndex = arguments.index(after: flagIndex)
-        guard arguments.indices.contains(valueIndex) else {
-            return Self.fallbackInitialTab(arguments: arguments)
-        }
-
-        switch arguments[valueIndex].lowercased() {
-        case "control", "overview":
-            return .control
-        case "chat":
-            return .chat
-        case "talk", "voice":
-            return .talk
-        case "agent", "agents":
-            return .agent
-        case "settings":
-            return .settings
-        default:
-            return Self.fallbackInitialTab(arguments: arguments)
-        }
-    }
-
-    private static func fallbackInitialTab(arguments: [String]) -> AppTab {
-        self.requestedInitialSidebarDestination(arguments: arguments)?.appTab ?? .chat
     }
 
     private static var initialSidebarDestination: SidebarDestination {
-        if let requested = requestedInitialSidebarDestination {
-            return requested
-        }
-        return Self.defaultSidebarDestination(for: initialTab)
+        initialDestination(arguments: ProcessInfo.processInfo.arguments)
     }
 
-    private static var requestedInitialSidebarDestination: SidebarDestination? {
-        Self.requestedInitialSidebarDestination(arguments: ProcessInfo.processInfo.arguments)
+    static func initialDestination(arguments: [String]) -> SidebarDestination {
+        if let requested = self.requestedInitialSidebarDestination(arguments: arguments) {
+            return requested
+        }
+        guard let value = arguments.drop(while: { $0 != "--openclaw-initial-tab" }).dropFirst().first
+        else { return .chat }
+        return switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "control", "overview": .chat
+        case "chat", "talk", "voice": .chat
+        case "settings": .settings
+        default: .chat
+        }
     }
 
     static func requestedInitialSidebarDestination(arguments: [String]) -> SidebarDestination? {
-        guard let flagIndex = arguments.firstIndex(of: "--openclaw-initial-destination") else {
-            return nil
-        }
-        let valueIndex = arguments.index(after: flagIndex)
-        guard arguments.indices.contains(valueIndex) else { return nil }
-        let requested = arguments[valueIndex].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let value = arguments.drop(while: { $0 != "--openclaw-initial-destination" }).dropFirst().first
+        else { return nil }
+        let requested = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return SidebarDestination.allCases.first { $0.rawValue.lowercased() == requested }
     }
 
@@ -114,533 +144,373 @@ struct RootTabs: View {
 
     private static var initialChatSessionKey: String? {
         let arguments = ProcessInfo.processInfo.arguments
-        guard let flagIndex = arguments.firstIndex(of: "--openclaw-chat-session") else {
-            return nil
-        }
-        let valueIndex = arguments.index(after: flagIndex)
-        guard arguments.indices.contains(valueIndex) else { return nil }
-        let trimmed = arguments[valueIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = arguments.drop(while: { $0 != "--openclaw-chat-session" }).dropFirst().first
+        else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
     private enum PresentedSheet: Identifiable {
         case quickSetup
+        case settings
+        case sidebarPages
+        case sessionDashboard(sessionKey: String, agentId: String?)
 
-        var id: Int {
+        var id: String {
             switch self {
-            case .quickSetup: 0
+            case .quickSetup: "quick-setup"
+            case .settings: "settings"
+            case .sidebarPages: "sidebar-pages"
+            case let .sessionDashboard(sessionKey, agentId):
+                "session-dashboard:\(agentId ?? ""):\(sessionKey)"
             }
         }
-    }
-
-    static func shouldUseSidebarTabs(
-        idiom: UIUserInterfaceIdiom,
-        horizontalSizeClass _: UserInterfaceSizeClass?) -> Bool
-    {
-        idiom == .pad
     }
 
     var body: some View {
         self.rootPresentation(
             self.rootLifecycle(
-                self.rootOverlays(
-                    self.tabContent
-                        .tint(OpenClawBrand.accent))))
+                self.rootOverlays(self.sidebarSplitContent)))
+            .overlay(alignment: .topLeading) {
+                self.uiTestReadinessMarker
+            }
+            #if DEBUG
+            .task { self.presentRootSheetFixtureIfRequested() }
+            #endif
+            .task(id: self.appModel.agentAvatarRequest) {
+                await self.appModel.refreshAgentAvatars(self.appModel.agentAvatarRequest)
+            }
+            .task(id: self.chatOwnerTaskIdentity) {
+                await self.appModel.restoreChatSessionRoutingIdentityIfNeeded()
+                guard !Task.isCancelled else { return }
+                self.appModel.chatPresentation.sync(appModel: self.appModel)
+                if let viewModel = self.appModel.chatPresentation.viewModel,
+                   self.appModel.consumeNewChatRequest(self.appModel.newChatRequestID)
+                {
+                    viewModel.startNewChatDraft(focusComposer: UIDevice.current.userInterfaceIdiom == .phone)
+                }
+            }
+            // Pages that can't reach the Gateway, sheets included, offer the same recovery as the chat.
+            .environment(\.gatewayPageRecovery, self.gatewayPageRecovery)
+    }
+
+    private var chatOwnerTaskIdentity: ChatOwnerTaskIdentity {
+        ChatOwnerTaskIdentity(
+            route: self.appModel.chatViewModelIdentityID,
+            sessionKey: self.appModel.chatSessionKey,
+            routingContract: self.appModel.chatSessionRoutingContract,
+            isConnected: self.appModel.isOperatorGatewayConnected,
+            isRecording: self.appModel.voiceNoteRecorder.ownsPendingChatAttachment,
+            isAttachmentOwnerPinned: self.appModel.chatPresentation.viewModel?.isAttachmentOwnerPinned == true,
+            newChatRequestID: self.appModel.newChatRequestID,
+            authority: self.appModel.activeGatewayConnectConfig?.controlUIInputs)
     }
 
     @ViewBuilder
-    private var tabContent: some View {
-        if self.usesSidebarTabs {
-            self.sidebarSplitContent
-        } else {
-            self.phoneTabContent
+    private var uiTestReadinessMarker: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--openclaw-ui-test-readiness") {
+            let destination: SidebarDestination = if self.showsSettingsSheet {
+                self.settingsSheetPath.last == .gateway ? .gateway : .settings
+            } else {
+                self.selectedSidebarDestination
+            }
+            Color.clear
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityIdentifier("RootTabs.Ready")
+                .accessibilityLabel(Text(verbatim: "OpenClaw test readiness"))
+                .accessibilityValue(
+                    "\(self.scenePhase == .active ? "ready" : "inactive"):\(destination.rawValue)")
         }
+        #endif
     }
 
-    private var phoneTabContent: some View {
-        TabView(selection: self.phoneTabSelection) {
-            PhoneTabSettingsHost(resetRequestID: self.phoneChatSettingsResetRequestID) { openSettingsRoute in
-                ChatProTab(
-                    headerLeadingAction: self.phoneChatReturnAction,
-                    ownsNavigationStack: false,
-                    openSettings: { openSettingsRoute(.gateway) })
-            }
-            .tabItem { Label("Chat", systemImage: "bubble.left.fill") }
-            .tag(AppTab.chat)
-
-            PhoneTabSettingsHost { openSettingsRoute in
-                TalkProTab(
-                    ownsNavigationStack: false,
-                    openSettings: { openSettingsRoute(.gateway) },
-                    openVoiceSettings: { openSettingsRoute(.voice) })
-            }
-            .tabItem {
-                Label(
-                    "Talk",
-                    systemImage: self.appModel.talkMode.isEnabled ? "waveform.circle.fill" : "waveform.circle")
-                    .font(OpenClawType.captionSemiBold)
-            }
-            .tag(AppTab.talk)
-
-            RootTabsPhoneControlHub(
-                groups: Self.phoneControlGroups,
-                initialDestination: Self.requestedInitialSidebarDestination,
-                navigationRequest: self.phoneControlNavigationRequest,
-                openRootDestination: { self.selectSidebarDestination($0) },
-                openChatFromControlDetail: { self.openChatFromControlDetail($0) })
-                .tabItem { Label("Control", systemImage: "square.grid.2x2") }
-                .badge(self.appModel.pendingExecApprovalPrompt == nil ? 0 : 1)
-                .tag(AppTab.control)
-
-            PhoneTabSettingsHost { openSettingsRoute in
-                AgentProTab(
-                    directRoute: .agents,
-                    openSettings: { openSettingsRoute(.gateway) })
-            }
-            .tabItem { Label("Agent", systemImage: "person.2.fill") }
-            .tag(AppTab.agent)
-
-            SettingsProTab(
-                initialRoute: self.selectedSettingsRoute,
-                acceptsGatewaySetupRequests: !self.showOnboarding &&
-                    self.selectedTab == .settings &&
-                    self.selectedSettingsRoute == .gateway,
-                onRouteChange: self.handleSettingsRouteChange,
-                gatewaySetupRequest: self.gatewaySetupRequest,
-                onGatewaySetupRequestHandled: self.handleGatewaySetupRequest)
-                .id(self.settingsTabViewID)
-                .tabItem { Label("Settings", systemImage: "gearshape.fill") }
-                .tag(AppTab.settings)
+    private var sidebarOpeningRegion: SidebarDrawerGesturePolicy.OpeningRegion {
+        guard self.isSidebarDetailRootVisible, self.sidebarNavigationPath.isEmpty else { return .disabled }
+        return switch self.selectedSidebarDestination {
+        case .chat, .usage: .content
+        default: .edge
         }
-        .openClawTabBarBehavior()
     }
 
     private var sidebarSplitContent: some View {
         GeometryReader { proxy in
-            let isDrawerLayout = self.shouldUseSidebarDrawer(containerSize: proxy.size)
-            let sidebarWidth = self.sidebarWidth(containerWidth: proxy.size.width, isDrawerLayout: isDrawerLayout)
-            Group {
-                if isDrawerLayout {
-                    self.sidebarDrawerContent(sidebarWidth: sidebarWidth)
-                } else {
-                    self.sidebarNavigationSplitContent(sidebarWidth: sidebarWidth)
+            let layoutMode = self.sidebarLayoutMode(containerSize: proxy.size)
+            let isDrawerLayout = layoutMode == .drawer
+            let sidebarWidth = Self.sidebarWidth(
+                containerWidth: proxy.size.width,
+                isDrawerLayout: isDrawerLayout)
+            RootSidebarShell(
+                sidebarWidth: sidebarWidth,
+                isDrawerLayout: isDrawerLayout,
+                presentation: self.sidebarPresentation,
+                openingRegion: self.sidebarOpeningRegion,
+                reduceMotion: self.reduceMotion,
+                animation: self.sidebarAnimation,
+                onShow: self.showSidebar,
+                onHide: self.hideSidebar,
+                sidebar: self.sidebarColumn(drawerSafeAreaInsets: isDrawerLayout ? proxy.safeAreaInsets : nil),
+                detail: self.sidebarDetailNavigationShell
+                    .environment(\.openClawChatStatusBarInset, isDrawerLayout ? proxy.safeAreaInsets.top : 0)
+                    .modifier(RootSidebarObscuredEnvironment(
+                        presentation: self.sidebarPresentation,
+                        isDrawerLayout: isDrawerLayout)),
+                contentSafeAreaInsets: proxy.safeAreaInsets)
+                .onChange(of: layoutMode, initial: true) { _, mode in
+                    self.updateSidebarLayout(mode)
                 }
-            }
-            .animation(.easeInOut(duration: 0.22), value: self.isSidebarVisible)
-            .onAppear {
-                self.updateSidebarLayout(containerSize: proxy.size, force: false)
-            }
-            .onChange(of: proxy.size) { _, size in
-                self.updateSidebarLayout(containerSize: size, force: false)
-            }
+                // Single refresh owner: Gateway or agent changes, scene activation,
+                // and the periodic attention refresh all land here.
+                .task(id: self.sidebarRefreshID) {
+                    guard self.scenePhase == .active else { return }
+                    repeat {
+                        await self.sidebarModel.refresh(appModel: self.appModel)
+                        await self.appModel.refreshPendingApprovalInbox()
+                        guard !Task.isCancelled else { return }
+                        try? await Task.sleep(for: .seconds(600))
+                    } while !Task.isCancelled
+                }
+                .task(id: "\(self.sidebarRefreshID):events") {
+                    guard self.scenePhase == .active else { return }
+                    await self.sidebarModel.observeSessionEvents(appModel: self.appModel)
+                }
+                .background {
+                    self.sessionObserverVisibilityTask
+                        // Observation-only content must not cover native accessibility hit targets.
+                            .frame(width: 0, height: 0)
+                }
+                .fullScreenCover(isPresented: self.$isSearchPresented, onDismiss: self.openPendingSearchTarget) {
+                    // Search replaces the sidebar while it is open, bottom bar included. A cover owns its
+                    // keyboard inset, which the drawer layers do not pass down.
+                    RootSearchScreen(
+                        sidebarModel: self.sidebarModel,
+                        open: self.openSearchResult,
+                        close: { self.setSearchPresented(false) })
+                }
         }
     }
 
-    private func sidebarNavigationSplitContent(sidebarWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            if self.isSidebarVisible {
-                self.sidebarColumn
-                    .frame(width: sidebarWidth, alignment: .topLeading)
-                    .frame(maxHeight: .infinity, alignment: .topLeading)
-                    .overlay(alignment: .trailing) {
-                        self.sidebarVerticalSeparator
-                    }
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-            }
-
-            self.sidebarDetailNavigationShell
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    private var sessionObserverVisibilityTask: some View {
+        let sidebarRefreshID = self.sidebarRefreshID
+        let isSceneActive = self.scenePhase == .active
+        return RootSidebarSettledReader(presentation: self.sidebarPresentation) { isSidebarVisible in
+            let identity = SessionObserverTaskIdentity(
+                sidebarRefreshID: sidebarRefreshID,
+                isSceneActive: isSceneActive,
+                isSidebarVisible: isSidebarVisible)
+            Color.clear
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .task(id: identity) {
+                    await self.sidebarModel.setSessionObserverVisibility(
+                        appModel: self.appModel,
+                        visible: identity.isObserverVisible)
+                }
         }
-        .background(OpenClawProBackground())
     }
 
-    private func sidebarDrawerContent(sidebarWidth: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
-            self.sidebarDetailNavigationShell
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if self.isSidebarVisible {
-                HStack(spacing: 0) {
-                    Color.clear
-                        .frame(width: sidebarWidth)
-                        .allowsHitTesting(false)
-                    Color.black.opacity(0.28)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            self.hideSidebar()
-                        }
-                }
-                .ignoresSafeArea()
-                .transition(.opacity)
-                .zIndex(0)
-
-                self.sidebarColumn
-                    .frame(width: sidebarWidth, alignment: .topLeading)
-                    .frame(maxHeight: .infinity, alignment: .topLeading)
-                    .overlay(alignment: .trailing) {
-                        self.sidebarVerticalSeparator
-                    }
-                    .shadow(color: .black.opacity(0.26), radius: 18, x: 8, y: 0)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-                    .zIndex(1)
-            }
-        }
+    private var sidebarRefreshID: String {
+        [
+            self.appModel.chatViewModelIdentityID,
+            String(self.appModel.operatorAuthorityGeneration),
+            self.scenePhase == .active ? "active" : "inactive",
+        ].joined(separator: ":")
     }
 
     private var sidebarDetailShell: some View {
-        self.sidebarDetail
-            .id(self.sidebarDetailShellID)
-    }
-
-    private var sidebarColumn: some View {
-        VStack(spacing: 0) {
-            self.sidebarIdentityHeader
-            self.sidebarList
-        }
-        .safeAreaPadding(.top, 8)
-        .safeAreaPadding(.bottom, 8)
-        .background(Color(uiColor: .systemBackground))
-    }
-
-    private var sidebarIdentityHeader: some View {
-        HStack(spacing: 10) {
-            OpenClawProMark(size: 30, shadowRadius: 3)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("OpenClaw")
-                    .font(OpenClawType.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                HStack(spacing: 4) {
-                    Image(systemName: "circle.fill")
-                        .font(.system(size: 7, weight: .bold))
-                        .foregroundStyle(self.sidebarGatewayStatusColor)
-                    Text(self.sidebarGatewayStatusTitle)
-                        .font(OpenClawType.captionMedium)
-                        .lineLimit(1)
-                }
-                .font(OpenClawType.captionMedium)
-                .foregroundStyle(.secondary)
+        let shellID = self.selectedSidebarDestination.id
+        return self.sidebarDetail
+            .id(shellID)
+            .chatEndPullHandoffLift()
+            // Destination-style links replace this root inside the shared stack.
+            .onAppear {
+                guard self.selectedSidebarDestination.id == shellID else { return }
+                self.isSidebarDetailRootVisible = true
             }
-
-            Spacer(minLength: 8)
-
-            if self.isSidebarDrawerLayout {
-                self.sidebarHideButton
+            .onDisappear {
+                guard self.selectedSidebarDestination.id == shellID else { return }
+                self.isSidebarDetailRootVisible = false
             }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-        .background(Color(uiColor: .systemBackground))
-        .overlay(alignment: .bottom) {
-            self.sidebarHorizontalSeparator
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("OpenClaw \(self.sidebarGatewayStatusTitle)")
     }
 
-    private var sidebarGatewayStatusTitle: String {
-        switch self.gatewayStatus {
-        case .connected:
-            "Online"
-        case .connecting:
-            "Connecting"
-        case .error:
-            "Needs attention"
-        case .disconnected:
-            "Offline"
+    /// Restore the drawer's top inset here. The footer owns the bottom inset so
+    /// the native scroll edge effect reaches the screen edge with the bar.
+    private func sidebarColumn(drawerSafeAreaInsets: EdgeInsets? = nil) -> some View {
+        RootSidebarSettledReader(presentation: self.sidebarPresentation) { isSidebarVisible in
+            RootSidebar(
+                model: self.sidebarModel,
+                selectedDestination: self.selectedSidebarDestination,
+                isSidebarVisible: isSidebarVisible,
+                selectDestination: self.selectSidebarDestination,
+                selectSession: self.selectSidebarSession,
+                openPagesEditor: self.openSidebarPagesEditor,
+                openSearch: { self.setSearchPresented(true) },
+                drawerFooterBottomInset: drawerSafeAreaInsets.map { $0.bottom + 8 } ?? 0)
         }
-    }
-
-    private var sidebarList: some View {
-        List {
-            ForEach(Self.sidebarGroups) { group in
-                Section(group.title.capitalized) {
-                    ForEach(group.destinations) { destination in
-                        self.sidebarDestinationButton(destination)
-                    }
-                }
-                .listSectionSeparator(.hidden, edges: .all)
-            }
-        }
-        .listStyle(.sidebar)
-        .tint(OpenClawBrand.accent)
-        .scrollContentBackground(.hidden)
-        .background(Color(uiColor: .systemBackground))
-    }
-
-    private var sidebarHorizontalSeparator: some View {
-        Rectangle()
-            .fill(Color(uiColor: .separator))
-            .frame(height: 1 / UIScreen.main.scale)
-    }
-
-    private var sidebarVerticalSeparator: some View {
-        Rectangle()
-            .fill(Color(uiColor: .separator))
-            .frame(width: 1 / UIScreen.main.scale)
-    }
-
-    private var sidebarGatewayStatusColor: Color {
-        switch self.gatewayStatus {
-        case .connected:
-            OpenClawBrand.ok
-        case .connecting:
-            OpenClawBrand.accent
-        case .error:
-            OpenClawBrand.warn
-        case .disconnected:
-            .secondary
-        }
-    }
-
-    private func sidebarDestinationButton(
-        _ destination: SidebarDestination,
-        title: String? = nil) -> some View
-    {
-        Button {
-            self.selectSidebarDestination(destination)
-        } label: {
-            Label(title ?? destination.sidebarTitle, systemImage: destination.systemImage)
-                .font(OpenClawType.subheadSemiBold)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
-                .truncationMode(.tail)
-                .padding(.vertical, 8)
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-        }
-        .font(OpenClawType.subheadSemiBold)
-        .buttonStyle(.plain)
-        .foregroundStyle(destination == self.selectedSidebarDestination ? OpenClawBrand.accent : .primary)
-        .listRowBackground(
-            destination == self.selectedSidebarDestination
-                ? OpenClawBrand.accent.opacity(0.12)
-                : Color.clear)
-        .listRowSeparator(.hidden, edges: .all)
+        .padding(.top, drawerSafeAreaInsets?.top ?? 0)
+        .safeAreaPadding(.top, drawerSafeAreaInsets == nil ? 8 : 0)
+        .safeAreaPadding(.bottom, drawerSafeAreaInsets == nil ? 8 : 0)
+        // Paints the wrapper's inset strips; RootSidebar's own background
+        // stops at its bounds.
+        .background(OpenClawSidebarPalette.background)
     }
 
     @ViewBuilder
     private var sidebarDetail: some View {
-        switch self.selectedSidebarDestination {
+        switch self.selectedSidebarDestination.rootScreen {
         case .chat:
+            // Agent identity pill owns the chat header (prototype parity).
             ChatProTab(
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                headerTitle: "Chat",
-                showsAgentBadge: false,
-                ownsNavigationStack: false,
-                openSettings: { self.selectSidebarDestination(.gateway) })
-        case .talk:
-            TalkProTab(
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                ownsNavigationStack: false,
-                openSettings: { self.selectSidebarDestination(.gateway) },
-                openVoiceSettings: { self.selectSettingsRoute(.voice) })
-        case .overview:
-            CommandCenterTab(
-                ownsNavigationStack: false,
-                headerTitle: "Overview",
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                showsHeaderMark: false,
-                openChat: { self.selectSidebarDestination(.chat) },
-                openSettings: { self.selectSidebarDestination(.gateway) },
-                openSessions: { self.selectSidebarDestination(.sessions) })
-        case .activity:
-            IPadActivityScreen(
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                openChat: { self.selectSidebarDestination(.chat) },
-                openSettings: { self.selectSidebarDestination(.gateway) })
-        case .workboard:
-            IPadWorkboardScreen(
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                openChat: { self.selectSidebarDestination(.chat) },
-                openSettings: { self.selectSidebarDestination(.gateway) })
-        case .skillWorkshop:
-            IPadSkillWorkshopScreen(
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                openSettings: { self.selectSidebarDestination(.gateway) })
-        case .agents:
-            AgentProTab(
-                directRoute: .agents,
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                headerTitle: "Agents",
-                openSettings: { self.selectSidebarDestination(.gateway) })
-                .id(self.selectedSidebarDestination.id)
-        case .instances:
-            AgentProTab(
-                directRoute: .instances,
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                headerTitle: "Instances",
-                openSettings: { self.selectSidebarDestination(.gateway) })
-                .id(self.selectedSidebarDestination.id)
+                selectLinkedSession: self.selectSidebarSession,
+                openSessionDashboard: self.openSessionDashboard,
+                headerSidebarAction: self.sidebarHeaderAction,
+                startFirstGatewaySetup: self.hasNeverHadGateway
+                    ? { self.evaluateOnboardingPresentation(force: true) }
+                    : nil)
+                // Sidebar open/close rebuilds this branch with fresh closures; the gate keeps
+                // that from re-running the chat tab and its transcript (see `ChatProTab ==`).
+                    .equatable()
+                    // Once turned on in Settings > Chat, pulling past the end opens Sessions or the chosen page.
+                    .environment(
+                        \.openClawChatEndPull,
+                        OpenClawChatEndPull(title: SidebarDestination.sessions.title) {
+                            self.endPullHandoff.open(reduceMotion: self.reduceMotion) {
+                                self.selectSidebarDestination(.sessions)
+                            }
+                        })
+                    .environment(\.openClawOpenChildChat) { key, name in
+                        guard let chat = self.appModel.chatPresentation.viewModel else { return }
+                        let parent = chat.sessionKey
+                        chat.switchSession(to: key)
+                        guard chat.sessionKey == key else { return }
+                        self.subagentChat = SubagentChatRoute(parent: parent, key: key, name: name)
+                    }
+                    .navigationDestination(item: self.$subagentChat) { child in
+                        ChatProTab(
+                            selectLinkedSession: self.selectSidebarSession,
+                            openSessionDashboard: self.openSessionDashboard,
+                            childKey: child.key,
+                            childName: child.name,
+                            headerSidebarAction: nil,
+                            startFirstGatewaySetup: nil)
+                            .tint(.primary)
+                            // A subagent's chat goes back to its parent, not to the session list.
+                            .environment(\.openClawChatEndPull, nil)
+                    }
+                    .onChange(of: self.appModel.chatPresentation.viewModel?.sessionKey) { _, key in
+                        if let child = self.subagentChat, key != child.key { self.subagentChat = nil }
+                    }
+                    .onChange(of: self.subagentChat) { previous, current in
+                        guard current == nil, let previous, let chat = self.appModel.chatPresentation.viewModel,
+                              chat.sessionKey == previous.key else { return }
+                        chat.switchSession(to: previous.parent)
+                    }
+                    // The strip above the composer offers the same recovery as the top banner.
+                    .environment(\.gatewayProblemRecovery, GatewayProblemRecovery(
+                        perform: { self.handleGatewayProblemPrimaryAction($0, reportsRetryFailure: false) },
+                        showDetails: { self.showGatewayProblemDetails = true }))
+        case .automations:
+            AutomationsScreen(header: self.sidebarHeaderAction, gatewayID: self.appModel.chatTranscriptCacheGatewayID)
+                .id("automations:\(self.appModel.operatorAuthorityGeneration):\(self.appModel.chatViewModelIdentityID)")
+        case let .dashboard(path):
+            DashboardPageScreen(
+                path: path,
+                title: self.selectedSidebarDestination.title,
+                headerSidebarAction: self.sidebarHeaderAction,
+                onApprovalNotificationsRoute: self.openNotificationSettings)
+                .id(path)
+        case .usage:
+            NativeUsageScreen(headerSidebarAction: self.sidebarHeaderAction)
+                .id(self.appModel.operatorAuthorityGeneration)
         case .sessions:
             CommandSessionsScreen(
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                openChat: { self.selectSidebarDestination(.chat) })
-        case .dreaming:
-            AgentProTab(
-                directRoute: .dreaming,
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                headerTitle: "Dreaming",
-                openSettings: { self.selectSidebarDestination(.gateway) })
+                sidebarModel: self.sidebarModel,
+                headerSidebarAction: self.sidebarHeaderAction,
+                openChat: { self.selectSidebarDestination(.chat) },
+                openSearch: { self.setSearchPresented(true) })
+        case .files:
+            AgentWorkspaceFilesTab(headerSidebarAction: self.sidebarHeaderAction)
                 .id(self.selectedSidebarDestination.id)
-        case .usage:
-            AgentProTab(
-                directRoute: .usage,
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                headerTitle: "Usage",
-                openSettings: { self.selectSidebarDestination(.gateway) })
-                .id(self.selectedSidebarDestination.id)
-        case .cron:
-            AgentProTab(
-                directRoute: .cron,
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                headerTitle: "Cron Jobs",
-                openSettings: { self.selectSidebarDestination(.gateway) })
-                .id(self.selectedSidebarDestination.id)
+        case .desktop:
+            ControlUIHubScreen(
+                page: .desktop(source: nil, session: nil),
+                headerSidebarAction: self.sidebarHeaderAction)
         case .terminal:
-            TerminalHubScreen(
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                gatewayAction: { self.selectSidebarDestination(.gateway) })
-        case .docs:
-            OpenClawDocsScreen(
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                gatewayAction: { self.selectSidebarDestination(.gateway) })
-        case .settings:
-            if let selectedSettingsRoute {
-                SettingsProTab(
-                    directRoute: selectedSettingsRoute,
-                    headerLeadingAction: self.sidebarHeaderLeadingAction,
-                    ownsNavigationStack: false,
-                    navigateToRoute: pushSidebarSettingsRoute,
-                    onRouteChange: handleSettingsRouteChange,
-                    gatewaySetupRequest: self.gatewaySetupRequest,
-                    onGatewaySetupRequestHandled: handleGatewaySetupRequest)
-            } else {
-                SettingsProTab(
-                    headerLeadingAction: self.sidebarHeaderLeadingAction,
-                    ownsNavigationStack: false,
-                    navigateToRoute: pushSidebarSettingsRoute,
-                    onRouteChange: handleSettingsRouteChange,
-                    gatewaySetupRequest: self.gatewaySetupRequest,
-                    onGatewaySetupRequestHandled: handleGatewaySetupRequest)
-            }
-        case .gateway:
-            SettingsProTab(
-                directRoute: self.selectedSettingsRoute ?? self.selectedSidebarDestination.settingsRoute ?? .gateway,
-                acceptsGatewaySetupRequests: !self.showOnboarding,
-                headerLeadingAction: self.sidebarHeaderLeadingAction,
-                ownsNavigationStack: false,
-                navigateToRoute: pushSidebarSettingsRoute,
-                onRouteChange: handleSettingsRouteChange,
-                gatewaySetupRequest: self.gatewaySetupRequest,
-                onGatewaySetupRequestHandled: handleGatewaySetupRequest)
+            ControlUIHubScreen(
+                page: .terminal,
+                headerSidebarAction: self.sidebarHeaderAction)
         }
     }
 
     private var sidebarDetailNavigationShell: some View {
-        NavigationStack(path: self.$sidebarNavigationPath) {
-            self.sidebarDetailShell
+        Group {
+            if case .dashboard = self.selectedSidebarDestination.rootScreen {
+                self.sidebarDetailShell
+            } else {
+                NavigationStack(path: self.$sidebarNavigationPath) {
+                    self.sidebarDetailShell
+                        .background(SidebarNavigationMarginAnchor())
+                        // Every page starts on the chat's background, not the system's black or white.
+                        // Lists draw their own; they use `OpenClawPageList` to show this one.
+                        .containerBackground(OpenClawBrand.canvas, for: .navigation)
+                }
+            }
         }
+        // Every destination's content fades under its bar instead of meeting an opaque band and a hard line.
+        // Screens that choose their own edge style (Chat, Sessions) keep it; the nearer modifier wins.
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .clipped()
+        .environment(self.endPullHandoff)
     }
 
-    private var usesSidebarTabs: Bool {
-        Self.shouldUseSidebarTabs(
-            idiom: self.userInterfaceIdiom,
-            horizontalSizeClass: self.horizontalSizeClass)
-    }
-
-    private var userInterfaceIdiom: UIUserInterfaceIdiom {
-        if let userInterfaceIdiomOverride {
-            return userInterfaceIdiomOverride
+    private var hasApprovalInAnotherSession: Bool {
+        let chat = self.appModel.chatPresentation.viewModel
+        return self.appModel.pendingApprovalAttentionRequests.contains { request in
+            guard request.sessionKey != nil else { return false }
+            guard self.selectedSidebarDestination == .chat, let chat, !chat.isNewChatDraft else { return true }
+            return !self.appModel.approvalTargetsSession(
+                sourceSessionKey: request.sessionKey,
+                sourceAgentID: request.agentID,
+                sessionKey: chat.sessionKey,
+                agentID: self.appModel.chatAgentId)
         }
-        return UIDevice.current.userInterfaceIdiom
     }
 
-    private var sidebarDetailShellID: String {
-        let routeID = self.selectedSettingsRoute.map { "\($0)" } ?? "root"
-        return "\(self.selectedSidebarDestination.id):\(routeID):\(self.selectedSettingsRouteRequestID)"
-    }
-
-    private var settingsTabViewID: String {
-        let routeID = self.selectedSettingsRoute.map { "\($0)" } ?? "settings"
-        return "\(routeID):\(self.selectedSettingsRouteRequestID)"
-    }
-
-    private var activeExecApprovalPromptSuppressionID: String? {
-        guard self.selectedTab == .settings, self.selectedSettingsRoute == .notifications else { return nil }
-        return self.suppressedExecApprovalPromptIDForNotificationSettings
-    }
-
-    private var shouldCollapseSidebarAfterSelection: Bool {
-        Self.shouldCollapseSidebarAfterSelection(
+    /// Every destination header keeps this item; only split mode turns it into Hide.
+    /// In drawer mode it stays a constant Show item while the drawer covers the card.
+    /// The button observes presentation itself so opening never restructures the toolbar.
+    private var sidebarHeaderAction: OpenClawSidebarHeaderAction {
+        let hidesSidebar = Self.sidebarHeaderControlHidesSidebar(
+            isSidebarVisible: !self.isSidebarDrawerLayout && self.sidebarPresentation.isSettledPresented,
             layoutMode: self.isSidebarDrawerLayout ? .drawer : .split)
-    }
-
-    private var sidebarHeaderLeadingAction: OpenClawSidebarHeaderAction? {
-        guard Self.shouldShowSidebarRevealInDestinationHeader(
-            isSidebarVisible: self.isSidebarVisible,
-            layoutMode: self.isSidebarDrawerLayout ? .drawer : .split)
-        else {
-            return nil
-        }
-        if self.isSidebarVisible {
-            return OpenClawSidebarHeaderAction(
-                systemName: "sidebar.left",
-                accessibilityLabel: "Hide Sidebar",
-                accessibilityIdentifier: Self.sidebarHideButtonAccessibilityIdentifier,
-                action: { self.hideSidebar() })
-        }
         return OpenClawSidebarHeaderAction(
-            systemName: "sidebar.left",
-            accessibilityLabel: "Show Sidebar",
-            accessibilityIdentifier: Self.sidebarShowButtonAccessibilityIdentifier,
-            action: { self.showSidebar() })
+            systemName: "line.3.horizontal",
+            accessibilityLabel: hidesSidebar ? Self.sidebarHideLabel : .localized("Show Sidebar"),
+            accessibilityIdentifier: hidesSidebar
+                ? Self.sidebarHideButtonAccessibilityIdentifier
+                : Self.sidebarShowButtonAccessibilityIdentifier,
+            drawerPresentation: self.isSidebarDrawerLayout ? self.sidebarPresentation : nil,
+            hasApprovalAttention: self.hasApprovalInAnotherSession,
+            action: hidesSidebar ? { self.hideSidebar() } : { self.showSidebar() })
     }
 
-    private var phoneChatReturnAction: OpenClawSidebarHeaderAction? {
-        guard !self.usesSidebarTabs, let phoneChatReturn else { return nil }
-        return OpenClawSidebarHeaderAction(
-            systemName: "chevron.left",
-            accessibilityLabel: "Back to \(phoneChatReturn.destination.title)",
-            accessibilityIdentifier: "OpenClawChatBackToControlDetailButton",
-            action: { self.openPhoneControlDetail(phoneChatReturn.destination) })
+    static var sidebarHideLabel: OpenClawTextValue {
+        .localized("Hide Sidebar")
     }
 
-    /// TabView writes through this binding; internal routing writes selectedTab directly.
-    /// That distinction keeps only a user-selected Control tab responsible for resetting its child stack.
-    private var phoneTabSelection: Binding<AppTab> {
-        Binding(
-            get: { self.selectedTab },
-            set: { self.handlePhoneTabSelection($0) })
+    private var sidebarAnimation: Animation? {
+        self.reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.35, dampingFraction: 0.86)
     }
 
-    private var sidebarHideButton: some View {
-        Button {
-            self.hideSidebar()
-        } label: {
-            Image(systemName: self.isSidebarDrawerLayout ? "xmark" : "sidebar.left")
-                .font(OpenClawType.subheadSemiBold)
-        }
-        .frame(width: 44, height: 44)
-        .contentShape(Rectangle())
-        .buttonStyle(.plain)
-        .foregroundStyle(OpenClawBrand.accent)
-        .accessibilityLabel("Hide Sidebar")
-        .accessibilityIdentifier(Self.sidebarHideButtonAccessibilityIdentifier)
-    }
-
-    private func shouldUseSidebarDrawer(containerSize: CGSize) -> Bool {
-        Self.sidebarLayoutMode(containerSize: containerSize) == .drawer
-    }
-
-    private func sidebarWidth(containerWidth: CGFloat, isDrawerLayout: Bool) -> CGFloat {
-        Self.sidebarWidth(containerWidth: containerWidth, isDrawerLayout: isDrawerLayout)
+    private func sidebarLayoutMode(containerSize: CGSize) -> SidebarLayoutMode {
+        // RootTabs owns navigation; descendant chat views may override size classes.
+        Self.sidebarLayoutMode(
+            containerSize: containerSize,
+            horizontalSizeClass: self.horizontalSizeClass,
+            verticalSizeClass: self.verticalSizeClass,
+            usesAccessibilityText: self.dynamicTypeSize.isAccessibilitySize)
     }
 
     private func rootOverlays(_ content: some View) -> some View {
@@ -649,41 +519,43 @@ struct RootTabs: View {
                 // Stable container so the toast's move/opacity transition animates
                 // when the gateway problem appears or clears outside withAnimation.
                 ZStack(alignment: .top) {
-                    if let gatewayProblem = self.activeGatewayProblemToast {
+                    if let gatewayRetryFailure {
+                        OpenClawNoticeBanner(
+                            icon: "wifi.exclamationmark",
+                            title: "Gateway reconnect failed",
+                            message: .verbatim(gatewayRetryFailure),
+                            ownerLabel: "Needs attention",
+                            tint: OpenClawBrand.warn,
+                            secondaryActionTitle: "Dismiss",
+                            onSecondaryAction: { self.gatewayRetryFailure = nil })
+                            .padding(.horizontal, 12)
+                            .safeAreaPadding(.top, 10)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    } else if let gatewayProblem = self.activeGatewayProblemToast {
                         self.gatewayProblemToast(gatewayProblem)
                     }
                 }
+                .animation(self.gatewayToastAnimation, value: self.gatewayRetryFailure)
                 .animation(self.gatewayToastAnimation, value: self.activeGatewayProblemToast)
             }
-            .overlay(alignment: .topLeading) {
-                if let voiceWakeToastText, !voiceWakeToastText.isEmpty {
-                    VoiceWakeToast(command: voiceWakeToastText)
-                        .padding(.leading, 10)
-                        .safeAreaPadding(.top, self.activeGatewayProblemToast == nil ? 58 : 132)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-            }
-
             .overlay {
-                if self.appModel.cameraFlashNonce != 0 {
-                    RootCameraFlashOverlay(nonce: self.appModel.cameraFlashNonce)
-                }
-            }
-            .overlay {
-                if self.appModel.screen.isCanvasPresented {
-                    self.canvasPresentationOverlay
-                        .transition(.opacity)
-                        .zIndex(20)
-                }
+                // Keep the observer mounted so the first 0 -> 1 capture transition
+                // flashes without treating a later remount as a new capture.
+                RootCameraFlashOverlay(nonce: self.appModel.cameraFlashNonce)
             }
     }
 
     private var activeGatewayProblemToast: GatewayConnectionProblem? {
-        // Operator-scope auth/pairing failures can coexist with a connected node.
-        // The problem itself, not aggregate gateway status, owns toast visibility.
-        guard let problem = appModel.lastGatewayProblem,
+        // Auth and pairing failures remain actionable even if another route is connected.
+        guard let problem = appModel.gatewayProblemForToast,
               !self.isGatewayToastSwipeDismissed
         else { return nil }
+        // In a chat, the strip above the composer carries the problem and its action; one place, not two.
+        if self.selectedSidebarDestination == .chat, !self.hasNeverHadGateway,
+           ChatConnectionStatus.carries(problem, chatState: GatewayStatusBuilder.buildChat(appModel: self.appModel))
+        {
+            return nil
+        }
         return problem
     }
 
@@ -704,7 +576,6 @@ struct RootTabs: View {
             .padding(.horizontal, 12)
             .safeAreaPadding(.top, 10)
             .offset(y: min(self.gatewayToastDragOffset, 0))
-            .modifier(GatewayToastShakeEffect(animatableData: self.gatewayToastShake))
             .gesture(self.gatewayToastSwipeGesture)
             // A drag cancelled by toast removal never fires onEnded; clear the
             // offset so the next toast doesn't render shifted up.
@@ -728,42 +599,6 @@ struct RootTabs: View {
             }
     }
 
-    private func handleGatewayProblemReport() {
-        let toastWasVisible = self.lastReportedGatewayProblem != nil && !self.isGatewayToastSwipeDismissed
-        self.lastReportedGatewayProblem = self.appModel.lastGatewayProblem
-        if self.isGatewayToastSwipeDismissed {
-            self.isGatewayToastSwipeDismissed = false
-            return
-        }
-        guard toastWasVisible, self.activeGatewayProblemToast != nil else { return }
-        withAnimation(self.reduceMotion ? nil : .linear(duration: 0.4)) {
-            self.gatewayToastShake += 1
-        }
-    }
-
-    private var canvasPresentationOverlay: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
-            ScreenWebView(controller: self.appModel.screen)
-                .ignoresSafeArea()
-            Button {
-                self.appModel.screen.hideCanvas()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 30, weight: .semibold))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.32), radius: 8, y: 2)
-                    .frame(width: 48, height: 48)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close canvas")
-            .safeAreaPadding(.top, 8)
-            .padding(.trailing, 12)
-        }
-    }
-
     private func rootLifecycle(_ content: some View) -> some View {
         self.rootRequestLifecycle(
             self.rootGatewayLifecycle(
@@ -777,70 +612,71 @@ struct RootTabs: View {
                 guard let newValue else { return }
                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return }
-
-                self.toastDismissTask?.cancel()
-                withAnimation(self.reduceMotion ? .none : .spring(response: 0.25, dampingFraction: 0.85)) {
-                    self.voiceWakeToastText = trimmed
-                }
-
-                self.toastDismissTask = Task {
-                    try? await Task.sleep(nanoseconds: 2_300_000_000)
-                    await MainActor.run {
-                        withAnimation(self.reduceMotion ? .none : .easeOut(duration: 0.25)) {
-                            self.voiceWakeToastText = nil
-                        }
-                    }
-                }
+                // Shows over any sheet, since the command was heard wherever the person is.
+                self.appModel.toasts.post(OpenClawToast(
+                    String(format: String(localized: "“%@”"), trimmed),
+                    systemImage: "mic.fill",
+                    announcement: String(format: String(localized: "Voice Wake heard “%@”."), trimmed)))
             }
     }
 
     private func rootAppearLifecycle(_ content: some View) -> some View {
         content
-            .onAppear { self.updateIdleTimer() }
-            .onAppear { self.lastReportedGatewayProblem = self.appModel.lastGatewayProblem }
-            .onAppear { self.updateCanvasState() }
-            .onAppear { self.evaluateOnboardingPresentation(force: false) }
-            .onAppear { self.maybeAutoOpenSettings() }
-            .onAppear { self.maybeOpenSettingsForGatewaySetup() }
-            .onAppear { self.maybeShowQuickSetup() }
-            .onAppear { self.applyInitialChatSessionIfNeeded() }
+            .onAppear {
+                self.sidebarModel.setSnoozeWakeUpdatesActive(self.scenePhase == .active)
+                self.updateIdleTimer()
+                self.evaluateOnboardingPresentation(force: false)
+                self.maybeAutoOpenSettings()
+                self.maybeOpenSettingsForGatewaySetup()
+                self.maybeShowQuickSetup()
+                self.applyInitialChatSessionIfNeeded()
+                self.handleLiveVoiceStartRequest()
+                self.handleOpenChatRequest(self.appModel.openChatRequestID)
+            }
             .onChange(of: self.preventSleep) { _, _ in self.updateIdleTimer() }
             .onChange(of: self.appModel.talkMode.isEnabled) { _, _ in self.updateIdleTimer() }
             .onChange(of: self.scenePhase) { _, newValue in
+                self.sidebarModel.setSnoozeWakeUpdatesActive(newValue == .active)
                 self.updateIdleTimer()
-                self.updateHomeCanvasState()
                 guard newValue == .active else { return }
+                self.handleLiveVoiceStartRequest()
                 self.maybeRequestLocalNetworkAccess(reason: "scene_active")
                 Task {
                     await self.appModel.refreshGatewayOverviewIfConnected()
-                    await MainActor.run {
-                        self.updateHomeCanvasState()
-                    }
                 }
             }
             .onDisappear {
+                self.sidebarModel.setSnoozeWakeUpdatesActive(false)
                 UIApplication.shared.isIdleTimerDisabled = false
-                self.toastDismissTask?.cancel()
-                self.toastDismissTask = nil
             }
     }
 
     private func rootGatewayProblemLifecycle(_ content: some View) -> some View {
         content
-            .onChange(of: self.appModel.lastGatewayProblem) { _, newValue in
-                if newValue == nil {
-                    self.isGatewayToastSwipeDismissed = false
-                    self.lastReportedGatewayProblem = nil
-                }
-            }
-            .onChange(of: self.appModel.gatewayProblemReportCount) { _, _ in
-                self.handleGatewayProblemReport()
+            .onChange(of: self.appModel.gatewayProblemForToast) { _, _ in
+                self.isGatewayToastSwipeDismissed = false
             }
     }
 
     private func rootGatewayLifecycle(_ content: some View) -> some View {
-        self.rootGatewayProblemLifecycle(content)
-            .onChange(of: self.canvasDebugStatusEnabled) { _, _ in self.updateCanvasDebugStatus() }
+        let refreshID: UUID? = self.hasConnectedOnce || self.appModel.isLocalGatewayFixtureEnabled
+            ? nil : self.gatewayRegistryRefreshID
+        let registryChanges = NotificationCenter.default.publisher(for: GatewaySettingsStore.gatewayRegistryDidChange)
+            .receive(on: DispatchQueue.main)
+        return self.rootGatewayProblemLifecycle(content)
+            .task(id: refreshID) {
+                guard let refreshID else { return }
+                // Keychain lookup and registry decoding must not run during view evaluation.
+                let hasSavedGateway = await Task.detached(priority: .userInitiated) {
+                    !GatewaySettingsStore.loadGatewayRegistry().entries.isEmpty
+                }.value
+                guard !Task.isCancelled, refreshID == self.gatewayRegistryRefreshID else { return }
+                self.hasSavedGateway = hasSavedGateway
+            }
+            .onReceive(registryChanges) { _ in
+                self.hasSavedGateway = nil
+                self.gatewayRegistryRefreshID = UUID()
+            }
             .onChange(of: self.gatewayController.gateways.count) { _, _ in self.maybeShowQuickSetup() }
             .onChange(of: self.appModel.gatewayServerName) { _, newValue in
                 if newValue != nil {
@@ -850,23 +686,14 @@ struct RootTabs: View {
                 }
                 self.maybeAutoOpenSettings()
                 self.maybeShowQuickSetup()
-                self.updateCanvasState()
-            }
-            .onChange(of: self.appModel.gatewayStatusText) { _, _ in self.updateCanvasState() }
-            .onChange(of: self.appModel.gatewayRemoteAddress) { _, _ in self.updateCanvasState() }
-            .onChange(of: self.appModel.gatewayDisplayStatusText) { _, _ in self.updateCanvasState() }
-            .onChange(of: self.appModel.homeCanvasRevision) { _, _ in self.updateHomeCanvasState() }
-            .onChange(of: self.appModel.gatewayAgents.count) { _, _ in self.updateHomeCanvasState() }
-            .onChange(of: self.appModel.selectedAgentId) { _, _ in self.updateHomeCanvasState() }
-            .onChange(of: self.appModel.gatewayDefaultAgentId) { _, _ in self.updateHomeCanvasState() }
-            .onChange(of: self.appModel.activeAgentName) { _, _ in self.updateHomeCanvasState() }
-            .onChange(of: self.appModel.connectedGatewayID) { _, _ in
-                self.updateCanvasState()
             }
     }
 
     private func rootRequestLifecycle(_ content: some View) -> some View {
         content
+            .onAppear {
+                self.handleDashboardNavigationRequest(self.appModel.dashboardNavigationRequestID)
+            }
             .onChange(of: self.onboardingRequestID) { _, _ in
                 self.evaluateOnboardingPresentation(force: true)
             }
@@ -874,21 +701,37 @@ struct RootTabs: View {
                 guard !newValue else { return }
                 self.maybeRequestLocalNetworkAccess(reason: "onboarding_dismissed")
             }
+            .onChange(of: self.appModel.pendingLiveVoiceStart) { _, _ in
+                self.handleLiveVoiceStartRequest()
+            }
             .onChange(of: self.appModel.openChatRequestID) { _, newValue in
                 self.handleOpenChatRequest(newValue)
+            }
+            .onChange(of: self.appModel.approvalInboxNavigationRequestID, initial: true) { _, newValue in
+                guard newValue != 0 else { return }
+                self.selectSettingsRoute(.approvals)
+            }
+            .onChange(of: self.appModel.dashboardNavigationRequestID) { _, requestID in
+                self.handleDashboardNavigationRequest(requestID)
             }
             .onChange(of: self.appModel.gatewaySetupRequestID) { _, _ in
                 self.maybeOpenSettingsForGatewaySetup()
             }
-            .onChange(of: self.appModel.pendingExecApprovalPrompt?.id) { _, newValue in
-                if newValue != self.suppressedExecApprovalPromptIDForNotificationSettings {
-                    self.suppressedExecApprovalPromptIDForNotificationSettings = nil
-                }
-            }
+    }
+
+    private func handleDashboardNavigationRequest(_ requestID: Int) {
+        guard self.appModel.consumeDashboardNavigationRequest(requestID) else { return }
+        self.selectSidebarDestination(.chat)
+    }
+
+    private var showsSettingsSheet: Bool {
+        if case .settings = self.presentedSheet { return true }
+        return false
     }
 
     private func rootPresentation(_ content: some View) -> some View {
-        content
+        let offersNewUserGuide = self.hasNeverHadGateway
+        return content
             .sheet(isPresented: self.$showGatewayProblemDetails) {
                 if let gatewayProblem = self.appModel.lastGatewayProblem {
                     GatewayProblemDetailsSheet(
@@ -902,15 +745,46 @@ struct RootTabs: View {
             .sheet(item: self.$presentedSheet) { sheet in
                 switch sheet {
                 case .quickSetup:
-                    GatewayQuickSetupSheet()
-                        .environment(self.appModel)
-                        .environment(self.gatewayController)
+                    GatewayQuickSetupSheet(onUseManualSetup: {
+                        self.presentedSheet = nil
+                        self.selectSettingsRoute(.gateway)
+                    })
+                    .environment(self.appModel)
+                    .environment(self.gatewayController)
+                    .openClawSheetChrome()
+                case .settings:
+                    // Keep an open sheet in the root's resolved mode when returning to System.
+                    SettingsHubScreen(
+                        navigationPath: self.$settingsSheetPath,
+                        onClose: { self.presentedSheet = nil },
+                        onSelectPage: { destination in
+                            self.presentedSheet = nil
+                            self.selectSidebarDestination(destination)
+                        },
+                        onTrySkill: self.trySkillAction,
+                        toolQuery: self.settingsToolQuery,
+                        gatewaySetupRequest: self.gatewaySetupRequest,
+                        onGatewaySetupRequestHandled: self.handleGatewaySetupRequest)
+                        .preferredColorScheme(self.colorScheme)
+                        .presentationDragIndicator(.visible)
+                        .gatewayTrustPromptAlert()
                         .openClawSheetChrome()
+                case .sidebarPages:
+                    RootSidebarPagesEditor(onSelect: { destination in
+                        self.presentedSheet = nil
+                        self.selectSidebarDestination(destination)
+                    })
+                case let .sessionDashboard(sessionKey, agentId):
+                    NavigationStack {
+                        SessionDashboardScreen(sessionKey: sessionKey, agentId: agentId)
+                    }
+                    .openClawSheetHeaderEdge()
                 }
             }
             .fullScreenCover(isPresented: self.$showOnboarding) {
                 OnboardingWizardView(
-                    allowSkip: self.onboardingAllowSkip,
+                    allowSkip: true,
+                    offersNewUserGuide: offersNewUserGuide,
                     onRequestLocalNetworkAccess: { reason in
                         self.requestLocalNetworkAccess(reason: reason)
                     },
@@ -925,302 +799,178 @@ struct RootTabs: View {
                     .environment(self.voiceWake)
                     .environment(self.gatewayController)
             }
-            .gatewayTrustPromptAlert(isEnabled: !self.showOnboarding)
+            .gatewayTrustPromptAlert(isEnabled: !self.showOnboarding && !self.showsSettingsSheet)
             .deepLinkAgentPromptAlert()
-            .execApprovalPromptDialog(
-                suppressedApprovalID: self.activeExecApprovalPromptSuppressionID)
-            .notificationPermissionGuidanceDialog(openNotifications: { approvalId in
-                self.suppressedExecApprovalPromptIDForNotificationSettings = approvalId
-                self.selectSettingsRoute(.notifications)
-            })
-    }
-
-    private var gatewayStatus: GatewayDisplayState {
-        GatewayStatusBuilder.build(appModel: self.appModel)
+            .notificationPermissionGuidanceDialog(openNotifications: self.openNotificationSettings)
     }
 
     private func updateIdleTimer() {
         UIApplication.shared.isIdleTimerDisabled =
             self.scenePhase == .active && (self.preventSleep || self.appModel.talkMode.isEnabled)
     }
-
-    private func updateCanvasState() {
-        self.updateHomeCanvasState()
-        self.updateCanvasDebugStatus()
-    }
-
-    private func updateCanvasDebugStatus() {
-        self.appModel.screen.setDebugStatusEnabled(self.canvasDebugStatusEnabled)
-        guard self.canvasDebugStatusEnabled else { return }
-        let title = self.appModel.gatewayDisplayStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let subtitle = self.appModel.gatewayServerName ?? self.appModel.gatewayRemoteAddress
-        self.appModel.screen.updateDebugStatus(title: title, subtitle: subtitle)
-    }
-
-    private func updateHomeCanvasState() {
-        let payload = self.makeHomeCanvasPayload()
-        guard let data = try? JSONEncoder().encode(payload),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            self.appModel.screen.updateHomeCanvasState(json: nil)
-            return
-        }
-        self.appModel.screen.updateHomeCanvasState(json: json)
-    }
-
-    private func makeHomeCanvasPayload() -> RootTabsHomeCanvasPayload {
-        let gatewayName = normalized(appModel.gatewayServerName)
-        let gatewayAddress = normalized(appModel.gatewayRemoteAddress)
-        let gatewayLabel = gatewayName ?? gatewayAddress ?? "Gateway"
-        let activeAgentID = self.resolveActiveAgentID()
-        let agents = self.homeCanvasAgents(activeAgentID: activeAgentID)
-
-        switch self.gatewayStatus {
-        case .connected:
-            return RootTabsHomeCanvasPayload(
-                gatewayState: "connected",
-                eyebrow: "\(gatewayLabel) online",
-                title: "Command center",
-                subtitle:
-                "Use Chat for code work, Talk for realtime voice, and gateway tools for approved device actions.",
-                gatewayLabel: gatewayLabel,
-                activeAgentName: self.appModel.activeAgentName,
-                activeAgentBadge: agents.first(where: { $0.isActive })?.badge ?? "OC",
-                activeAgentCaption: "Routes chat and talk",
-                agentCount: agents.count,
-                agents: Array(agents.prefix(6)),
-                footer: "OpenClaw only runs phone-side capabilities while the app is connected and permitted.")
-        case .connecting:
-            return RootTabsHomeCanvasPayload(
-                gatewayState: "connecting",
-                eyebrow: "Gateway handshake",
-                title: "Reconnecting",
-                subtitle:
-                "Restoring the local node session, agent list, voice config, and device capability state.",
-                gatewayLabel: gatewayLabel,
-                activeAgentName: self.appModel.activeAgentName,
-                activeAgentBadge: "OC",
-                activeAgentCaption: "Session in progress",
-                agentCount: agents.count,
-                agents: Array(agents.prefix(4)),
-                footer: "If the gateway is reachable, the local node should recover without re-pairing.")
-        case .error, .disconnected:
-            return RootTabsHomeCanvasPayload(
-                gatewayState: self.gatewayStatus == .error ? "error" : "offline",
-                eyebrow: self.gatewayStatus == .error ? "Gateway needs attention" : "OpenClaw iOS",
-                title: "Pair a gateway",
-                subtitle:
-                "Connect this phone as a local node for chat, realtime voice, share intake, and approved device tools.",
-                gatewayLabel: gatewayLabel,
-                activeAgentName: "Main",
-                activeAgentBadge: "OC",
-                activeAgentCaption: "Connect to load your agents",
-                agentCount: agents.count,
-                agents: Array(agents.prefix(4)),
-                footer:
-                "Use Settings to scan a pairing QR code or paste a setup code from your OpenClaw gateway.")
-        }
-    }
-
-    private func resolveActiveAgentID() -> String {
-        let selected = normalized(appModel.selectedAgentId) ?? ""
-        if !selected.isEmpty {
-            return selected
-        }
-        return self.resolveDefaultAgentID()
-    }
-
-    private func resolveDefaultAgentID() -> String {
-        normalized(self.appModel.gatewayDefaultAgentId) ?? ""
-    }
-
-    private func homeCanvasAgents(activeAgentID: String) -> [RootTabsHomeCanvasAgentCard] {
-        let defaultAgentID = self.resolveDefaultAgentID()
-        let cards = self.appModel.gatewayAgents.map { agent -> RootTabsHomeCanvasAgentCard in
-            let isActive = !activeAgentID.isEmpty && agent.id == activeAgentID
-            let isDefault = !defaultAgentID.isEmpty && agent.id == defaultAgentID
-            return RootTabsHomeCanvasAgentCard(
-                id: agent.id,
-                name: self.homeCanvasName(for: agent),
-                badge: self.homeCanvasBadge(for: agent),
-                caption: isActive ? "Routed on this phone" : (isDefault ? "Gateway default" : "Available"),
-                isActive: isActive)
-        }
-
-        return cards.sorted { lhs, rhs in
-            if lhs.isActive != rhs.isActive {
-                return lhs.isActive
-            }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
-    }
-
-    private func homeCanvasName(for agent: AgentSummary) -> String {
-        normalized(agent.name) ?? agent.id
-    }
 }
 
 extension RootTabs {
-    private func selectSidebarDestination(
-        _ destination: SidebarDestination,
-        preservingChatReturn: Bool = false)
-    {
-        if destination != .chat || !preservingChatReturn {
-            self.phoneChatReturn = nil
-        }
-        self.sidebarNavigationPath.removeAll()
-        if destination.settingsRoute != .notifications {
-            self.suppressedExecApprovalPromptIDForNotificationSettings = nil
-        }
-        self.selectedSidebarDestination = destination
-        self.selectedSettingsRoute = destination.settingsRoute
-        self.selectedTab = destination.appTab
-        self.requestPhoneControlDestinationIfNeeded(destination)
-        guard self.usesSidebarTabs, self.shouldCollapseSidebarAfterSelection else { return }
-        withAnimation(.easeInOut(duration: 0.22)) {
-            self.setSidebarVisible(false)
+    #if DEBUG
+    /// Screenshot mode only: `--openclaw-root-sheet-fixture connection-problem|session-dashboard` opens that sheet;
+    /// `connection-problem-banner` shows the same problem in its banner.
+    private func presentRootSheetFixtureIfRequested() {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard arguments.contains("--openclaw-screenshot-mode"),
+              let index = arguments.firstIndex(of: "--openclaw-root-sheet-fixture"),
+              arguments.indices.contains(index + 1)
+        else { return }
+        switch arguments[index + 1] {
+        case "connection-problem":
+            self.appModel._debug_presentGatewayProblemForScreenshot()
+            self.showGatewayProblemDetails = self.appModel.lastGatewayProblem != nil
+        case "connection-problem-banner":
+            self.appModel._debug_presentGatewayProblemForScreenshot()
+        case "session-dashboard":
+            self.presentedSheet = .sessionDashboard(sessionKey: "main", agentId: nil)
+        default:
+            break
         }
     }
+    #endif
 
-    private func openChatFromControlDetail(_ returnDestination: SidebarDestination) {
-        // Detail screens focus a session before invoking this route callback. Remember that
-        // synchronous request so its later observation cannot erase the contextual return.
-        self.phoneChatReturn = PhoneChatReturn(
-            destination: returnDestination,
-            openChatRequestID: self.appModel.openChatRequestID)
-        // Chat owns an embedded Settings stack. Pop it before routing so the requested
-        // session and contextual return action cannot remain hidden behind Settings.
-        self.phoneChatSettingsResetRequestID &+= 1
-        self.selectSidebarDestination(.chat, preservingChatReturn: true)
+    private func openSessionDashboard(_ target: OpenClawChatSessionTarget) {
+        self.presentedSheet = .sessionDashboard(sessionKey: target.sessionKey, agentId: target.agentID)
     }
 
-    private func handleOpenChatRequest(_ requestID: Int) {
-        guard requestID != self.phoneChatReturn?.openChatRequestID else { return }
+    private func selectSidebarSession(_ session: OpenClawChatSessionEntry) {
+        self.appModel.openChat(sessionKey: session.key, preview: session)
         self.selectSidebarDestination(.chat)
     }
 
-    private func openPhoneControlDetail(_ destination: SidebarDestination) {
-        self.selectSidebarDestination(destination)
-        if destination == .overview {
-            self.requestPhoneControlDestinationIfNeeded(destination, force: true)
+    /// The cover appears in place, without the sheet slide: search takes the sidebar's spot, it is not a new layer.
+    private func setSearchPresented(_ isPresented: Bool) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            self.isSearchPresented = isPresented
         }
     }
 
-    private func handlePhoneTabSelection(_ selectedTab: AppTab) {
-        if selectedTab != .chat {
-            self.phoneChatReturn = nil
-        }
-        if selectedTab == .control {
-            self.requestPhoneControlNavigation(.root)
-        }
-        self.selectedTab = selectedTab
+    private func openSearchResult(_ target: RootSearchTarget) {
+        self.pendingSearchTarget = target
+        self.setSearchPresented(false)
     }
 
-    private func requestPhoneControlDestinationIfNeeded(
-        _ destination: SidebarDestination,
-        force: Bool = false)
-    {
-        guard !self.usesSidebarTabs else { return }
-        guard destination.appTab == .control else { return }
-        guard force || destination != .overview else { return }
-        self.requestPhoneControlNavigation(.detail(destination))
+    private func openPendingSearchTarget() {
+        guard let target = self.pendingSearchTarget else { return }
+        self.pendingSearchTarget = nil
+        switch target {
+        case let .destination(destination):
+            self.selectSidebarDestination(destination)
+        case let .settings(route, query):
+            self.showSettings(path: [route], toolQuery: query)
+        case .newChat:
+            self.appModel.requestNewChat()
+            self.selectSidebarDestination(.chat)
+        case let .session(session):
+            self.selectSidebarSession(session)
+        }
     }
 
-    private func requestPhoneControlNavigation(_ target: PhoneControlNavigationRequest.Target) {
-        let requestID = (phoneControlNavigationRequest?.id ?? 0) &+ 1
-        self.phoneControlNavigationRequest = PhoneControlNavigationRequest(id: requestID, target: target)
+    private func openSidebarPagesEditor() {
+        self.presentedSheet = .sidebarPages
+    }
+
+    private func selectSidebarDestination(_ destination: SidebarDestination) {
+        if let path = destination.settingsSheetPath {
+            self.showSettings(path: path)
+            return
+        }
+        self.sidebarNavigationPath.removeAll()
+        self.selectedSidebarDestination = destination
+        guard self.isSidebarDrawerLayout else { return }
+        self.hideSidebar()
+    }
+
+    private func handleOpenChatRequest(_ requestID: Int) {
+        guard self.appModel.consumeOpenChatRequest(requestID) else { return }
+        self.selectSidebarDestination(.chat)
+    }
+
+    private func handleLiveVoiceStartRequest() {
+        guard self.didApplyInitialChatSession, self.didEvaluateOnboarding,
+              self.scenePhase == .active, self.appModel.pendingLiveVoiceStart
+        else { return }
+        if !self.showOnboarding {
+            self.presentedSheet = nil
+            self.showGatewayProblemDetails = false
+        }
+        self.appModel.consumeLiveVoiceStartRequest(
+            isSceneActive: true,
+            isOnboardingPresented: self.showOnboarding,
+            hasGatewayConfiguration: self.hasExistingGatewayConfig() || self.appModel.gatewayServerName != nil)
+    }
+
+    private var trySkillAction: ((String) -> Void)? {
+        guard let viewModel = self.appModel.chatPresentation.viewModel else { return nil }
+        return { draft in
+            guard self.appModel.chatPresentation.viewModel === viewModel else { return }
+            viewModel.input = viewModel.input.isEmpty ? draft : viewModel.input + "\n\n" + draft
+            self.presentedSheet = nil
+            self.selectSidebarDestination(.chat)
+        }
+    }
+
+    private func showSettings(path: [SettingsRoute] = [], toolQuery: String = "") {
+        self.settingsSheetPath = path
+        self.settingsToolQuery = toolQuery
+        self.presentedSheet = .settings
+    }
+
+    private var gatewayPageRecovery: GatewayPageRecovery {
+        var recovery = GatewayPageRecovery()
+        recovery.openConnectionSettings = { self.selectSettingsRoute(.gateway) }
+        if self.hasNeverHadGateway {
+            recovery.startFirstGatewaySetup = { self.evaluateOnboardingPresentation(force: true) }
+        }
+        return recovery
     }
 
     private func selectSettingsRoute(_ route: SettingsRoute) {
-        self.phoneChatReturn = nil
-        self.sidebarNavigationPath.removeAll()
-        if route != .notifications {
-            self.suppressedExecApprovalPromptIDForNotificationSettings = nil
-        }
-        self.selectedSettingsRoute = route
-        self.selectedSettingsRouteRequestID &+= 1
-        self.selectedSidebarDestination = .settings
-        self.selectedTab = .settings
-        guard self.usesSidebarTabs, self.shouldCollapseSidebarAfterSelection else { return }
-        withAnimation(.easeInOut(duration: 0.22)) {
-            self.setSidebarVisible(false)
-        }
+        self.showSettings(path: [route])
     }
 
-    private func pushSidebarSettingsRoute(_ route: SettingsRoute) {
-        // Push, don't replace: Back must return to the settings screen the
-        // user came from (e.g. Approvals -> Notifications -> back -> Approvals).
-        self.sidebarNavigationPath.append(route)
-        self.handleSettingsRouteChange(route)
-    }
-
-    private func handleSettingsRouteChange(_ route: SettingsRoute?) {
-        guard route != .notifications else { return }
-        if route == nil {
-            self.selectedSettingsRoute = nil
-            if self.selectedTab == .settings {
-                self.selectedSidebarDestination = .settings
-            }
-        }
-        self.suppressedExecApprovalPromptIDForNotificationSettings = nil
+    private func openNotificationSettings(_: String?) {
+        self.selectSettingsRoute(.notifications)
     }
 
     private func showSidebar() {
-        self.sidebarVisibilityUserOverridden = true
-        withAnimation(.easeInOut(duration: 0.22)) {
-            self.setSidebarVisible(true)
-        }
+        if !self.isSidebarDrawerLayout { self.splitSidebarVisibility = true }
+        self.setSidebarPresented(true)
     }
 
     private func hideSidebar() {
-        self.sidebarVisibilityUserOverridden = true
-        withAnimation(.easeInOut(duration: 0.22)) {
-            self.setSidebarVisible(false)
+        if !self.isSidebarDrawerLayout { self.splitSidebarVisibility = false }
+        self.setSidebarPresented(false)
+    }
+
+    private func setSidebarPresented(_ isPresented: Bool) {
+        withAnimation(self.sidebarAnimation) {
+            self.sidebarPresentation.isPresented = isPresented
+        } completion: {
+            self.sidebarPresentation.isSettledPresented = self.sidebarPresentation.isPresented
         }
     }
 
-    private func updateSidebarLayout(containerSize: CGSize, force: Bool) {
-        let layoutMode = Self.sidebarLayoutMode(containerSize: containerSize)
+    private func updateSidebarLayout(_ layoutMode: SidebarLayoutMode) {
         let previousLayoutMode: SidebarLayoutMode = self.isSidebarDrawerLayout ? .drawer : .split
-        let didResolvePreviousLayout = self.didResolveSidebarLayout
-        let layoutModeDidChange = layoutMode != previousLayoutMode
+        guard !self.didResolveSidebarLayout || layoutMode != previousLayoutMode else { return }
+        let initialVisibility = self.didResolveSidebarLayout ? nil : self.initialSidebarVisibilityOverride
         self.didResolveSidebarLayout = true
         self.isSidebarDrawerLayout = layoutMode == .drawer
-        if layoutModeDidChange && didResolvePreviousLayout {
-            self.sidebarVisibilityUserOverridden = false
-        }
-        guard force || !self.sidebarVisibilityUserOverridden else { return }
-
-        let preferredVisibility = Self.preferredSidebarVisibility(layoutMode: layoutMode)
-        guard self.isSidebarVisible != preferredVisibility else { return }
-        self.setSidebarVisible(preferredVisibility)
-    }
-
-    private func setSidebarVisible(_ isVisible: Bool) {
-        self.isSidebarVisible = isVisible
-    }
-
-    private func homeCanvasBadge(for agent: AgentSummary) -> String {
-        if let identity = agent.identity,
-           let emoji = identity["emoji"]?.value as? String,
-           let normalizedEmoji = normalized(emoji)
-        {
-            return normalizedEmoji
-        }
-        let words = self.homeCanvasName(for: agent)
-            .split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
-            .prefix(2)
-        let initials = words.compactMap(\.first).map(String.init).joined()
-        if !initials.isEmpty {
-            return initials.uppercased()
-        }
-        return "OC"
-    }
-
-    private func normalized(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        // A drawer never opens just because the window narrowed. The user's split
+        // preference survives the compact interval, including an explicitly hidden sidebar.
+        let isVisible = initialVisibility ?? Self.sidebarVisibility(
+            layoutMode: layoutMode,
+            splitPreference: self.splitSidebarVisibility)
+        self.sidebarPresentation.isPresented = isVisible
+        self.sidebarPresentation.isSettledPresented = isVisible
     }
 
     private func gatewayProblemPrimaryActionTitle(_ problem: GatewayConnectionProblem) -> String? {
@@ -1231,7 +981,11 @@ extension RootTabs {
             nonRetryableTitle: "Open Settings")
     }
 
-    private func handleGatewayProblemPrimaryAction(_ problem: GatewayConnectionProblem) {
+    /// `reportsRetryFailure` is off for the chat's strip, which keeps showing the problem itself.
+    private func handleGatewayProblemPrimaryAction(
+        _ problem: GatewayConnectionProblem,
+        reportsRetryFailure: Bool = true)
+    {
         if problem.suggestsOnboardingReset {
             // Reset bumps onboarding.requestID, which re-presents the wizard.
             let instanceId = UserDefaults.standard.string(forKey: "node.instanceId") ?? ""
@@ -1240,10 +994,17 @@ extension RootTabs {
             }
         } else if problem.canTrustRotatedCertificate {
             Task { await self.gatewayController.trustRotatedGatewayCertificate(from: problem) }
-        } else if GatewayProblemPrimaryAction.openProtocolMismatchHelpIfNeeded(problem) {
+        } else if GatewayProblemPrimaryAction.handleProtocolMismatchIfNeeded(problem, toasts: self.appModel.toasts) {
             return
         } else if problem.retryable {
-            Task { await self.gatewayController.connectLastKnown() }
+            self.gatewayRetryFailure = nil
+            Task {
+                if case let .failed(message) = await self.gatewayController.retryGatewayConnection(),
+                   reportsRetryFailure
+                {
+                    self.gatewayRetryFailure = message
+                }
+            }
         } else {
             self.selectSidebarDestination(.gateway)
         }
@@ -1251,7 +1012,6 @@ extension RootTabs {
 
     private func evaluateOnboardingPresentation(force: Bool) {
         if force {
-            self.onboardingAllowSkip = true
             self.showOnboarding = true
             return
         }
@@ -1268,7 +1028,6 @@ extension RootTabs {
         case .none:
             self.maybeRequestLocalNetworkAccess(reason: "root_appear")
         case .onboarding:
-            self.onboardingAllowSkip = true
             self.showOnboarding = true
         case .settings:
             self.didAutoOpenSettings = true
@@ -1277,10 +1036,19 @@ extension RootTabs {
         }
     }
 
-    private func hasExistingGatewayConfig() -> Bool {
-        if self.appModel.activeGatewayConnectConfig != nil { return true }
-        if GatewaySettingsStore.loadLastGatewayConnection() != nil { return true }
+    private var hasNeverHadGateway: Bool {
+        !self.appModel.isLocalGatewayFixtureEnabled && Self.shouldOfferFirstGatewaySetup(
+            hasConnectedOnce: self.hasConnectedOnce,
+            hasSavedGateway: self.hasSavedGateway,
+            hasRuntimeOrLegacyGatewayConfig: self.hasRuntimeOrLegacyGatewayConfig)
+    }
 
+    private func hasExistingGatewayConfig() -> Bool {
+        self.hasRuntimeOrLegacyGatewayConfig || self.appModel.hasSavedActiveGateway
+    }
+
+    private var hasRuntimeOrLegacyGatewayConfig: Bool {
+        if self.appModel.activeGatewayConnectConfig != nil { return true }
         let preferredStableID = self.preferredGatewayStableID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !preferredStableID.isEmpty { return true }
 
@@ -1338,7 +1106,8 @@ extension RootTabs {
     private func applyInitialChatSessionIfNeeded() {
         guard !self.didApplyInitialChatSession else { return }
         self.didApplyInitialChatSession = true
-        self.appModel.focusChatSession(Self.initialChatSessionKey)
+        guard let initialChatSessionKey = Self.initialChatSessionKey else { return }
+        self.appModel.focusChatSession(initialChatSessionKey)
     }
 
     private func maybeShowQuickSetup() {
@@ -1354,74 +1123,13 @@ extension RootTabs {
     }
 }
 
-/// Phone tabs push Settings routes (gateway, voice) onto their own stack so
-/// Back returns to the tab content the user navigated from; only global flows
-/// (deep links, onboarding, problem banner) jump to the canonical Settings tab.
-private struct PhoneTabSettingsHost<Content: View>: View {
-    @State private var settingsPath: [SettingsRoute] = []
-    private let resetRequestID: Int
-    private let content: (_ openSettingsRoute: @escaping (SettingsRoute) -> Void) -> Content
-
-    init(
-        resetRequestID: Int = 0,
-        @ViewBuilder content: @escaping (_ openSettingsRoute: @escaping (SettingsRoute) -> Void) -> Content)
-    {
-        self.resetRequestID = resetRequestID
-        self.content = content
-    }
-
-    var body: some View {
-        NavigationStack(path: self.$settingsPath) {
-            self.content { route in
-                self.settingsPath.append(route)
-            }
-            .navigationDestination(for: SettingsRoute.self) { route in
-                SettingsProTab(directRoute: route)
-            }
-        }
-        .onChange(of: self.resetRequestID) { _, _ in
-            self.settingsPath.removeAll()
-        }
-    }
-}
-
-private struct RootTabsHomeCanvasPayload: Codable {
-    var gatewayState: String
-    var eyebrow: String
-    var title: String
-    var subtitle: String
-    var gatewayLabel: String
-    var activeAgentName: String
-    var activeAgentBadge: String
-    var activeAgentCaption: String
-    var agentCount: Int
-    var agents: [RootTabsHomeCanvasAgentCard]
-    var footer: String
-}
-
-private struct RootTabsHomeCanvasAgentCard: Codable {
-    var id: String
-    var name: String
-    var badge: String
-    var caption: String
-    var isActive: Bool
-}
-
-/// Horizontal shake for re-reported gateway problems: three oscillations that
-/// settle back to identity at integer trigger values.
-private struct GatewayToastShakeEffect: GeometryEffect {
-    var animatableData: CGFloat
-
-    func effectValue(size _: CGSize) -> ProjectionTransform {
-        ProjectionTransform(CGAffineTransform(translationX: 7 * sin(self.animatableData * 6 * .pi), y: 0))
-    }
-}
-
 private struct RootCameraFlashOverlay: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     var nonce: Int
 
     @State private var opacity: CGFloat = 0
-    @State private var task: Task<Void, Never>?
+    @State private var dismissGate = DelayedActionGate()
 
     var body: some View {
         Color.white
@@ -1429,26 +1137,34 @@ private struct RootCameraFlashOverlay: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
             .onChange(of: self.nonce) { _, _ in
-                self.task?.cancel()
-                self.task = Task { @MainActor in
-                    withAnimation(.easeOut(duration: 0.08)) {
-                        self.opacity = 0.85
-                    }
-                    try? await Task.sleep(nanoseconds: 110_000_000)
-                    withAnimation(.easeOut(duration: 0.32)) {
-                        self.opacity = 0
-                    }
+                guard self.scenePhase == .active else {
+                    self.clearFlash()
+                    return
                 }
+                self.showFlash()
             }
-            .onDisappear {
-                self.task?.cancel()
-                self.task = nil
+            .onChange(of: self.scenePhase) { _, newValue in
+                guard newValue != .active else { return }
+                self.clearFlash()
             }
+            .onDisappear { self.clearFlash() }
     }
-}
 
-extension EnvironmentValues {
-    @Entry var rootTabsUserInterfaceIdiomOverride: UIUserInterfaceIdiom?
+    private func showFlash() {
+        withAnimation(.easeOut(duration: 0.08)) {
+            self.opacity = 0.85
+        }
+        self.dismissGate.schedule(after: .milliseconds(110)) {
+            withAnimation(.easeOut(duration: 0.32)) {
+                self.opacity = 0
+            }
+        }
+    }
+
+    private func clearFlash() {
+        self.opacity = 0
+        self.dismissGate.cancel()
+    }
 }
 
 #if DEBUG
@@ -1457,7 +1173,15 @@ extension EnvironmentValues {
     traits: .fixedLayout(width: 393, height: 852),
     .portrait)
 {
-    RootTabsPreviewHost(idiom: .phone)
+    RootTabsPreviewHost()
+}
+
+#Preview(
+    "Shell iPhone drawer open",
+    traits: .fixedLayout(width: 393, height: 852),
+    .portrait)
+{
+    RootTabsPreviewHost(sidebarVisible: true)
 }
 
 #Preview(
@@ -1465,7 +1189,7 @@ extension EnvironmentValues {
     traits: .fixedLayout(width: 393, height: 852),
     .portrait)
 {
-    RootTabsPreviewHost(idiom: .phone, gatewayState: .connected)
+    RootTabsPreviewHost(gatewayState: .connected)
 }
 
 #Preview(
@@ -1473,7 +1197,7 @@ extension EnvironmentValues {
     traits: .fixedLayout(width: 393, height: 852),
     .portrait)
 {
-    RootTabsPreviewHost(idiom: .phone, gatewayState: .error)
+    RootTabsPreviewHost(gatewayState: .error)
 }
 
 #Preview(
@@ -1481,7 +1205,7 @@ extension EnvironmentValues {
     traits: .fixedLayout(width: 852, height: 393),
     .landscapeLeft)
 {
-    RootTabsPreviewHost(idiom: .phone)
+    RootTabsPreviewHost()
         .environment(\.horizontalSizeClass, .regular)
         .environment(\.verticalSizeClass, .compact)
 }
@@ -1491,7 +1215,7 @@ extension EnvironmentValues {
     traits: .fixedLayout(width: 1024, height: 1366),
     .portrait)
 {
-    RootTabsPreviewHost(idiom: .pad)
+    RootTabsPreviewHost()
 }
 
 #Preview(
@@ -1499,7 +1223,7 @@ extension EnvironmentValues {
     traits: .fixedLayout(width: 1366, height: 1024),
     .landscapeLeft)
 {
-    RootTabsPreviewHost(idiom: .pad, gatewayState: .connected)
+    RootTabsPreviewHost(gatewayState: .connected)
 }
 
 #Preview(
@@ -1507,7 +1231,7 @@ extension EnvironmentValues {
     traits: .fixedLayout(width: 1366, height: 1024),
     .landscapeLeft)
 {
-    RootTabsPreviewHost(idiom: .pad, gatewayState: .connecting)
+    RootTabsPreviewHost(gatewayState: .connecting)
 }
 
 #Preview(
@@ -1515,31 +1239,33 @@ extension EnvironmentValues {
     traits: .fixedLayout(width: 1366, height: 1024),
     .landscapeLeft)
 {
-    RootTabsPreviewHost(idiom: .pad, gatewayState: .error)
+    RootTabsPreviewHost(gatewayState: .error)
 }
 
 private struct RootTabsPreviewHost: View {
     @State private var appearanceModel = AppAppearanceModel()
     @State private var appModel: NodeAppModel
     @State private var gatewayController: GatewayConnectionController
-    private let idiom: UIUserInterfaceIdiom
+    private let sidebarVisible: Bool?
 
-    init(idiom: UIUserInterfaceIdiom, gatewayState: RootTabsPreviewGatewayState = .offline) {
+    init(
+        gatewayState: RootTabsPreviewGatewayState = .offline,
+        sidebarVisible: Bool? = nil)
+    {
         let appModel = NodeAppModel()
         gatewayState.apply(to: appModel)
-        self.idiom = idiom
+        self.sidebarVisible = sidebarVisible
         _appModel = State(initialValue: appModel)
         _gatewayController = State(
             initialValue: GatewayConnectionController(appModel: appModel, startDiscovery: false))
     }
 
     var body: some View {
-        RootTabs()
+        RootTabs(initialSidebarVisibility: self.sidebarVisible)
             .environment(self.appearanceModel)
             .environment(self.appModel)
             .environment(self.appModel.voiceWake)
             .environment(self.gatewayController)
-            .environment(\.rootTabsUserInterfaceIdiomOverride, self.idiom)
     }
 }
 
@@ -1555,11 +1281,17 @@ private enum RootTabsPreviewGatewayState {
         case .offline:
             break
         case .connecting:
-            appModel.gatewayStatusText = "Connecting..."
+            appModel.setGatewayConnectionProgress(.connecting)
         case .connected:
             appModel.enterAppleReviewDemoMode()
         case .error:
-            appModel.gatewayStatusText = "Gateway error: connection refused"
+            guard let problem = GatewayConnectionProblemMapper.map(error: URLError(.cannotConnectToHost))
+            else { return }
+            appModel.failGatewayPreconnectVerification(
+                problem,
+                stableID: "preview",
+                host: nil,
+                expectedGeneration: appModel.gatewayConnectGeneration)
         }
     }
 }

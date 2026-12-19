@@ -1,49 +1,177 @@
-/**
- * Runtime matcher for sandbox tool policies. Deny patterns always win, then
- * an empty allow list means "allow everything not denied".
- */
+import { pruneMapToMaxSize } from "../infra/map-size.js";
+import {
+  createExactToolMatcher,
+  exactToolGrant,
+  isExactToolGrant,
+  toolGrantNames,
+  type ToolGrant,
+} from "../shared/tool-grant.js";
+import { TOOL_NAME_SEPARATOR } from "./agent-bundle-mcp-names.js";
 import { compileGlobPatterns, matchesAnyGlobPattern } from "./glob-pattern.js";
 import type { SandboxToolPolicy } from "./sandbox/types.js";
-import { expandToolGroups, normalizeToolName } from "./tool-policy.js";
+import {
+  createToolExecutionMatcher,
+  expandToolGroups,
+  attachToolAllowlistIntersection,
+  isToolExecutionAllowlist,
+  normalizeToolPolicyName,
+  readToolAllowlistIntersection,
+} from "./tool-policy-shared.js";
 
-function makeToolPolicyMatcher(policy: SandboxToolPolicy) {
-  const deny = compileGlobPatterns({
-    raw: expandToolGroups(policy.deny ?? []),
-    normalize: normalizeToolName,
+const MAX_COMPILED_TOOL_POLICIES = 256;
+const compiledToolPatterns = new Map<string, ReturnType<typeof compileGlobPatterns>>();
+const emptyToolPatterns: ReturnType<typeof compileGlobPatterns> = [];
+
+function compileToolPolicyPatterns(patterns: string[] | undefined) {
+  if (!patterns?.length) {
+    return emptyToolPatterns;
+  }
+  const expanded = expandToolGroups(patterns);
+  const key = JSON.stringify(expanded);
+  let compiled = compiledToolPatterns.get(key);
+  if (!compiled) {
+    compiled = compileGlobPatterns({ raw: expanded, normalize: normalizeToolPolicyName });
+    compiledToolPatterns.set(key, compiled);
+    pruneMapToMaxSize(compiledToolPatterns, MAX_COMPILED_TOOL_POLICIES);
+  }
+  return compiled;
+}
+
+export function createMcpServerToolDenyMatcher(toolDenylist?: string[]) {
+  const denials = toolDenylist?.map(normalizeToolPolicyName) ?? [];
+  const denyAll = denials.includes("bundle-mcp") || denials.includes("group:plugins");
+  const namespaces = compileGlobPatterns({
+    raw: denials.filter((pattern) => pattern.endsWith("*")),
+    normalize: normalizeToolPolicyName,
   });
-  const allow = compileGlobPatterns({
-    raw: expandToolGroups(policy.allow ?? []),
-    normalize: normalizeToolName,
-  });
+  return (safeServerName: string): boolean =>
+    denyAll ||
+    matchesAnyGlobPattern(
+      normalizeToolPolicyName(safeServerName + TOOL_NAME_SEPARATOR),
+      namespaces,
+    );
+}
+
+export function createToolPolicyMatcher(
+  policy?: SandboxToolPolicy,
+  writeAllowsApplyPatch = true,
+): (name: string) => boolean {
+  if (!policy) {
+    return () => true;
+  }
+  const restrictions = policy.allow && readToolAllowlistIntersection(policy.allow);
+  if (restrictions) {
+    const matchers = restrictions.map((allow) =>
+      allow.length > 0
+        ? createToolPolicyMatcher({ ...policy, allow }, writeAllowsApplyPatch)
+        : () => false,
+    );
+    return (name) => matchers.every((matches) => matches(name));
+  }
+  if (isToolExecutionAllowlist(policy.allow)) {
+    const allowed = createToolExecutionMatcher(policy.allow ?? []);
+    const notDenied = createToolPolicyMatcher({ deny: policy.deny });
+    return (name) => allowed(name) && notDenied(name);
+  }
+  const deny = compileToolPolicyPatterns(policy.deny);
+  const allow = compileToolPolicyPatterns(policy.allow);
   return (name: string) => {
-    const normalized = normalizeToolName(name);
-    if (matchesAnyGlobPattern(normalized, deny)) {
+    const normalized = normalizeToolPolicyName(name);
+    const legacyDispatcher = normalized === "dispatch_action";
+    if (
+      matchesAnyGlobPattern(normalized, deny) ||
+      (legacyDispatcher && matchesAnyGlobPattern("tool_call", deny))
+    ) {
       return false;
     }
     if (allow.length === 0) {
       return true;
     }
-    if (matchesAnyGlobPattern(normalized, allow)) {
+    if (
+      matchesAnyGlobPattern(normalized, allow) ||
+      (legacyDispatcher && matchesAnyGlobPattern("tool_call", allow))
+    ) {
       return true;
     }
-    // `apply_patch` is the concrete write tool, so a broad write allowlist entry
-    // should cover it even though its tool name is more specific.
-    if (normalized === "apply_patch" && matchesAnyGlobPattern("write", allow)) {
+    if (
+      normalized === "skills_read" &&
+      matchesAnyGlobPattern("read", allow) &&
+      !matchesAnyGlobPattern("read", deny)
+    ) {
+      return true;
+    }
+    if (
+      writeAllowsApplyPatch &&
+      normalized === "apply_patch" &&
+      matchesAnyGlobPattern("write", allow) &&
+      !matchesAnyGlobPattern("write", deny)
+    ) {
       return true;
     }
     return false;
   };
 }
 
-/** Return whether one tool name is allowed by a single sandbox policy. */
 export function isToolAllowedByPolicyName(name: string, policy?: SandboxToolPolicy): boolean {
-  if (!policy) {
-    return true;
-  }
-  return makeToolPolicyMatcher(policy)(name);
+  return createToolPolicyMatcher(policy)(name);
 }
 
-/** Return whether one tool name is allowed by every active sandbox policy. */
+export function createRuntimeToolMatcher(
+  toolsAllow?: ToolGrant<readonly string[]>,
+  writeAllowsApplyPatch = true,
+) {
+  if (isExactToolGrant(toolsAllow)) {
+    return createExactToolMatcher(toolsAllow);
+  }
+  const matchers = (
+    toolsAllow === undefined ? [] : (readToolAllowlistIntersection(toolsAllow) ?? [toolsAllow])
+  ).map((allow) =>
+    isToolExecutionAllowlist(allow)
+      ? createToolExecutionMatcher(allow)
+      : allow.length > 0
+        ? createToolPolicyMatcher({ allow: [...allow] }, writeAllowsApplyPatch)
+        : () => false,
+  );
+  return (name: string) => matchers.every((matches) => matches(name));
+}
+
+export function intersectRuntimeToolGrants(
+  ...grants: (ToolGrant<readonly string[]> | undefined)[]
+): ToolGrant | undefined {
+  const present = grants.filter((grant) => grant !== undefined);
+  if (present.length === 0) {
+    return undefined;
+  }
+  const exact = present.find(isExactToolGrant);
+  if (exact) {
+    const matchers = present
+      .filter((grant) => grant !== exact)
+      .map((grant) => createRuntimeToolMatcher(grant));
+    return exactToolGrant(exact.allow.filter((name) => matchers.every((matches) => matches(name))));
+  }
+  const restrictions = present.flatMap((grant) =>
+    (readToolAllowlistIntersection(grant) ?? [toolGrantNames(grant)]).map((list) => list.slice()),
+  );
+  const matchers = restrictions.map((list) => createRuntimeToolMatcher(list));
+  const candidates = [
+    ...new Set(
+      restrictions
+        .flat()
+        .flatMap((name) =>
+          normalizeToolPolicyName(name).startsWith("group:") ? expandToolGroups([name]) : [name],
+        ),
+    ),
+  ].filter((name) => matchers.every((matches) => matches(name)));
+  return attachToolAllowlistIntersection(candidates, restrictions);
+}
+
+export function isRuntimeToolAllowed(
+  name: string,
+  toolsAllow?: ToolGrant<readonly string[]>,
+): boolean {
+  return createRuntimeToolMatcher(toolsAllow)(name);
+}
+
 export function isToolAllowedByPolicies(
   name: string,
   policies: Array<SandboxToolPolicy | undefined>,

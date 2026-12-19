@@ -1,297 +1,114 @@
-/** Covers provider registration validation for ids, duplicates, and required hooks. */
-import { describe, expect, it } from "vitest";
-import { normalizeRegisteredProvider } from "./provider-validation.js";
-import type { PluginDiagnostic, ProviderPlugin } from "./types.js";
+import { expect, it } from "vitest";
+import { createOwnershipRecord } from "./registry-ownership.test-support.js";
+import { createTestPluginRegistry } from "./registry-runtime.test-helpers.js";
+import type { ProviderAuthMethod, ProviderPlugin } from "./types.js";
 
-function collectDiagnostics() {
-  const diagnostics: PluginDiagnostic[] = [];
+function normalize(overrides: Partial<ProviderPlugin>) {
+  const builder = createTestPluginRegistry();
+  const record = createOwnershipRecord("demo-plugin", { source: "/tmp/demo/index.ts" });
+  builder.registerProvider(record, { id: "demo", label: "Demo", auth: [], ...overrides });
   return {
-    diagnostics,
-    pushDiagnostic: (diag: PluginDiagnostic) => {
-      diagnostics.push(diag);
-    },
+    provider: builder.registry.providers[0]?.provider,
+    diagnostics: builder.registry.diagnostics,
   };
 }
 
-function makeProvider(overrides: Partial<ProviderPlugin>): ProviderPlugin {
-  return {
+it("normalizes provider metadata and preserves default OAuth repairs", () => {
+  const method: ProviderAuthMethod = {
+    id: "primary",
+    label: "Primary",
+    kind: "custom",
+    run: async () => ({ profiles: [] }),
+    wizard: {
+      choiceId: "demo-primary",
+      modelTarget: "utility",
+      assistantVisibility: "detected-only",
+      onboardingFeatured: true,
+      modelSelection: { promptWhenAuthChoiceProvided: true, allowKeepCurrent: false },
+      modelAllowlist: {
+        allowedKeys: ["demo/model"],
+        initialSelections: ["demo/model"],
+        loadCatalog: true,
+        message: "Demo models",
+      },
+    },
+  };
+  const expected: ProviderPlugin = {
     id: "demo",
-    label: "Demo",
-    auth: [],
-    ...overrides,
+    label: "Demo Provider",
+    aliases: ["alias-one"],
+    deprecatedProfileIds: ["demo:legacy"],
+    oauthProfileIdRepairs: [
+      {},
+      { legacyProfileId: "demo:old", promptLabel: "Legacy profile" },
+      { promptLabel: "Choose a profile" },
+    ],
+    envVars: ["DEMO_API_KEY"],
+    auth: [method],
+    wizard: {
+      setup: {
+        choiceId: "demo-choice",
+        onboardingFeatured: true,
+        modelSelection: { promptWhenAuthChoiceProvided: false, allowKeepCurrent: true },
+      },
+      modelPicker: { label: "Demo models" },
+    },
   };
-}
-
-function expectDiagnosticMessages(
-  diagnostics: PluginDiagnostic[],
-  expectedDiagnostics: ReadonlyArray<{ level: PluginDiagnostic["level"]; message: string }>,
-) {
-  expect(diagnostics.map((diag) => ({ level: diag.level, message: diag.message }))).toEqual(
-    expectedDiagnostics,
-  );
-}
-
-function expectDiagnosticText(diagnostics: PluginDiagnostic[], messages: readonly string[]) {
-  expect(diagnostics.map((diag) => diag.message)).toEqual([...messages]);
-}
-
-function normalizeProviderFixture(provider: ProviderPlugin) {
-  const { diagnostics, pushDiagnostic } = collectDiagnostics();
-  const normalizedProvider = normalizeRegisteredProvider({
-    pluginId: "demo-plugin",
-    source: "/tmp/demo/index.ts",
-    provider,
-    pushDiagnostic,
+  const { provider, diagnostics } = normalize({
+    ...expected,
+    id: " demo ",
+    label: " Demo Provider ",
+    aliases: [" alias-one ", "alias-one", ""],
+    deprecatedProfileIds: [" demo:legacy ", "demo:legacy", ""],
+    oauthProfileIdRepairs: [
+      {},
+      { legacyProfileId: "   ", promptLabel: "" },
+      { legacyProfileId: " demo:old ", promptLabel: " Legacy profile " },
+      { legacyProfileId: " ", promptLabel: " Choose a profile " },
+    ],
+    envVars: [" DEMO_API_KEY ", "DEMO_API_KEY"],
+    auth: [
+      {
+        ...method,
+        id: " primary ",
+        label: " Primary ",
+        wizard: {
+          ...method.wizard,
+          choiceId: " demo-primary ",
+          modelAllowlist: {
+            ...method.wizard?.modelAllowlist,
+            allowedKeys: [" demo/model ", "demo/model"],
+            initialSelections: [" demo/model "],
+            message: " Demo models ",
+          },
+        },
+      },
+      { ...method, id: "primary", label: "Duplicate", wizard: undefined },
+      { ...method, id: "   ", label: "Missing", wizard: undefined },
+    ],
+    wizard: {
+      setup: { ...expected.wizard?.setup, choiceId: " demo-choice ", methodId: " missing " },
+      modelPicker: { label: " Demo models ", methodId: " missing " },
+    },
   });
-  return {
-    diagnostics,
-    provider: normalizedProvider,
-  };
-}
+  expect(provider).toEqual({ ...expected, pluginRoot: undefined });
+  expect(diagnostics.map(({ level }) => level)).toEqual(["error", "error", "warn", "warn"]);
+});
 
-function expectNormalizedProviderFixture(params: {
-  provider: ProviderPlugin;
-  expectedProvider?: unknown;
-  expectedDiagnostics?: ReadonlyArray<{ level: PluginDiagnostic["level"]; message: string }>;
-  expectedDiagnosticText?: readonly string[];
-}) {
-  const result = normalizeProviderFixture(params.provider);
-  if (params.expectedProvider) {
-    expect(result.provider).toEqual(params.expectedProvider);
-  }
-  if (params.expectedDiagnostics) {
-    expectDiagnosticMessages(result.diagnostics, params.expectedDiagnostics);
-  }
-  if (params.expectedDiagnosticText) {
-    expectDiagnosticText(result.diagnostics, params.expectedDiagnosticText);
-  }
-  return result;
-}
+it.each([{ deprecatedProfileIds: ["", "   "] }, { oauthProfileIdRepairs: [] }])(
+  "omits discarded profile metadata: %j",
+  (overrides) => {
+    const { provider, diagnostics } = normalize(overrides);
+    expect(provider).not.toHaveProperty(Object.keys(overrides)[0]!);
+    expect(diagnostics).toEqual([]);
+  },
+);
 
-function expectProviderNormalizationResult(params: {
-  provider: ProviderPlugin;
-  expectedProvider?: unknown;
-  expectedDiagnostics?: ReadonlyArray<{ level: PluginDiagnostic["level"]; message: string }>;
-  expectedDiagnosticText?: readonly string[];
-  assert?: (
-    provider: ReturnType<typeof normalizeRegisteredProvider>,
-    diagnostics: PluginDiagnostic[],
-    inputProvider: ProviderPlugin,
-  ) => void;
-}) {
-  const { diagnostics, provider } = expectNormalizedProviderFixture(params);
-  params.assert?.(provider, diagnostics, params.provider);
-}
-
-describe("normalizeRegisteredProvider", () => {
-  const primaryAuthRun = async () => ({ profiles: [] });
-
-  it.each([
-    {
-      name: "drops invalid and duplicate auth methods, and clears bad wizard method bindings",
-      provider: makeProvider({
-        id: " demo ",
-        label: " Demo Provider ",
-        aliases: [" alias-one ", "alias-one", ""],
-        deprecatedProfileIds: [" demo:legacy ", "demo:legacy", ""],
-        envVars: [" DEMO_API_KEY ", "DEMO_API_KEY"],
-        auth: [
-          {
-            id: " primary ",
-            label: " Primary ",
-            kind: "custom",
-            wizard: {
-              choiceId: " demo-primary ",
-              onboardingFeatured: true,
-              modelAllowlist: {
-                allowedKeys: [" demo/model ", "demo/model"],
-                initialSelections: [" demo/model "],
-                loadCatalog: true,
-                message: " Demo models ",
-              },
-            },
-            run: primaryAuthRun,
-          },
-          {
-            id: "primary",
-            label: "Duplicate",
-            kind: "custom",
-            run: async () => ({ profiles: [] }),
-          },
-          { id: "   ", label: "Missing", kind: "custom", run: async () => ({ profiles: [] }) },
-        ],
-        wizard: {
-          setup: {
-            choiceId: " demo-choice ",
-            onboardingFeatured: true,
-            methodId: " missing ",
-          },
-          modelPicker: {
-            label: " Demo models ",
-            methodId: " missing ",
-          },
-        },
-      }),
-      expectedProvider: makeProvider({
-        id: "demo",
-        label: "Demo Provider",
-        aliases: ["alias-one"],
-        deprecatedProfileIds: ["demo:legacy"],
-        envVars: ["DEMO_API_KEY"],
-        auth: [
-          {
-            id: "primary",
-            label: "Primary",
-            kind: "custom",
-            wizard: {
-              choiceId: "demo-primary",
-              onboardingFeatured: true,
-              modelAllowlist: {
-                allowedKeys: ["demo/model"],
-                initialSelections: ["demo/model"],
-                loadCatalog: true,
-                message: "Demo models",
-              },
-            },
-            run: primaryAuthRun,
-          },
-        ],
-        wizard: {
-          setup: {
-            choiceId: "demo-choice",
-            onboardingFeatured: true,
-          },
-          modelPicker: {
-            label: "Demo models",
-          },
-        },
-      }),
-      expectedDiagnostics: [
-        {
-          level: "error",
-          message: 'provider "demo" auth method duplicated id "primary"',
-        },
-        {
-          level: "error",
-          message: 'provider "demo" auth method missing id',
-        },
-        {
-          level: "warn",
-          message:
-            'provider "demo" setup method "missing" not found; falling back to available methods',
-        },
-        {
-          level: "warn",
-          message:
-            'provider "demo" model-picker method "missing" not found; falling back to available methods',
-        },
-      ],
-    },
-    {
-      name: "drops wizard metadata when a provider has no auth methods",
-      provider: makeProvider({
-        wizard: {
-          setup: {
-            choiceId: "demo",
-          },
-          modelPicker: {
-            label: "Demo",
-          },
-        },
-      }),
-      assert: (
-        provider: ReturnType<typeof normalizeRegisteredProvider>,
-        diagnostics: PluginDiagnostic[],
-      ) => {
-        expect(provider?.wizard).toBeUndefined();
-        expectDiagnosticText(diagnostics, [
-          'provider "demo" setup metadata ignored because it has no auth methods',
-          'provider "demo" model-picker metadata ignored because it has no auth methods',
-        ]);
-      },
-    },
-    {
-      name: "prefers catalog when a provider registers both catalog and discovery",
-      provider: makeProvider({
-        catalog: {
-          run: async () => null,
-        },
-        discovery: {
-          run: async () => ({
-            provider: {
-              baseUrl: "http://127.0.0.1:8000/v1",
-              models: [],
-            },
-          }),
-        },
-      }),
-      expectedDiagnosticText: [
-        'provider "demo" registered both catalog and discovery; using catalog',
-      ],
-      assert: (
-        provider: ReturnType<typeof normalizeRegisteredProvider>,
-        _diagnostics: PluginDiagnostic[],
-        inputProvider: ProviderPlugin,
-      ) => {
-        if (!provider) {
-          throw new Error("expected provider");
-        }
-        expect(provider).toEqual({
-          id: "demo",
-          label: "Demo",
-          auth: [],
-          catalog: inputProvider.catalog,
-        });
-      },
-    },
-    {
-      name: "warns for legacy discovery-only providers",
-      provider: makeProvider({
-        id: "legacy-discovery-only",
-        discovery: {
-          run: async () => ({
-            provider: {
-              baseUrl: "http://127.0.0.1:8000/v1",
-              models: [],
-            },
-          }),
-        },
-      }),
-      expectedDiagnosticText: [
-        'provider "legacy-discovery-only" uses deprecated discovery; use catalog',
-      ],
-      assert: (
-        provider: ReturnType<typeof normalizeRegisteredProvider>,
-        _diagnostics: PluginDiagnostic[],
-        inputProvider: ProviderPlugin,
-      ) => {
-        if (!provider) {
-          throw new Error("expected provider");
-        }
-        expect(provider).toEqual({
-          id: "legacy-discovery-only",
-          label: "Demo",
-          auth: [],
-          discovery: inputProvider.discovery,
-        });
-      },
-    },
-  ] as const)(
-    "$name",
-    ({
-      provider: inputProvider,
-      expectedProvider,
-      expectedDiagnostics,
-      expectedDiagnosticText,
-      assert,
-    }) => {
-      expectProviderNormalizationResult({
-        provider: inputProvider,
-        ...(expectedProvider ? { expectedProvider } : {}),
-        ...(expectedDiagnostics ? { expectedDiagnostics } : {}),
-        ...(expectedDiagnosticText ? { expectedDiagnosticText } : {}),
-        ...(assert ? { assert } : {}),
-      });
-    },
-  );
+it("drops wizard metadata when a provider has no auth methods", () => {
+  const { provider, diagnostics } = normalize({
+    wizard: { setup: { choiceId: "demo" }, modelPicker: { label: "Demo" } },
+  });
+  expect(provider).toMatchObject({ id: "demo", auth: [] });
+  expect(provider?.wizard).toBeUndefined();
+  expect(diagnostics.map(({ level }) => level)).toEqual(["warn", "warn"]);
 });

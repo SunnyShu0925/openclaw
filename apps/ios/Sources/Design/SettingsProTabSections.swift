@@ -1,327 +1,142 @@
 import OpenClawKit
 import SwiftUI
 
-/// iOS Settings-style icon: white glyph on a solid rounded-square, sized for a List row.
-struct SettingsIcon: View {
-    let systemName: String
-    let color: Color
-
-    var body: some View {
-        Image(systemName: self.systemName)
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 28, height: 28)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(self.color))
-    }
-}
-
-private struct AppearanceSettingsRow: View {
-    @Environment(AppAppearanceModel.self) private var appearanceModel
-
-    private var preference: AppAppearancePreference {
-        self.appearanceModel.preference
-    }
-
-    var body: some View {
-        NavigationLink {
-            AppearanceSettingsScreen()
-        } label: {
-            self.rowLabel
-        }
-        .accessibilityIdentifier("settings-appearance-row")
-        .accessibilityLabel("Appearance")
-        .accessibilityValue(self.preference.label)
-        .accessibilityHint("Choose system, light, or dark appearance")
-    }
-
-    private var rowLabel: some View {
-        HStack(spacing: 12) {
-            ProIconBadge(
-                systemName: "circle.lefthalf.filled",
-                color: .secondary)
-
-            Text("Appearance")
-                .font(OpenClawType.subheadSemiBold)
-
-            Spacer(minLength: 8)
-
-            Text(self.preference.label)
-                .font(OpenClawType.subhead)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct AppearanceSettingsScreen: View {
-    @Environment(AppAppearanceModel.self) private var appearanceModel
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        List {
-            Section {
-                ForEach(AppAppearancePreference.allCases) { preference in
-                    Button {
-                        self.select(preference)
-                    } label: {
-                        Label {
-                            HStack {
-                                Text(preference.label)
-                                    .font(OpenClawType.body)
-                                Spacer()
-                                if preference == self.appearanceModel.preference {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(OpenClawBrand.accent)
-                                }
-                            }
-                        } icon: {
-                            Image(systemName: preference.systemImage)
-                        }
-                    }
-                    .foregroundStyle(.primary)
-                    .accessibilityIdentifier("settings-appearance-\(preference.rawValue)")
-                    .accessibilityValue(
-                        preference == self.appearanceModel.preference ? "Selected" : "")
-                }
-            } footer: {
-                Text("System follows this device’s appearance setting.")
-                    .font(OpenClawType.footnote)
-            }
-        }
-        .navigationTitle("Appearance")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func select(_ preference: AppAppearancePreference) {
-        guard preference != self.appearanceModel.preference else { return }
-        self.dismiss()
-        Task { @MainActor in
-            // Changing the root scheme while an iPad split-view destination is active can
-            // leave that destination blank. Apply only after the native pop transition.
-            try? await Task.sleep(for: .milliseconds(500))
-            self.appearanceModel.select(preference)
-        }
+extension GatewaySessionInfo {
+    var offersPairingUpgrade: Bool {
+        !self.hasAdminScope && self.roleAllowsAdmin != false
     }
 }
 
 extension SettingsProTab {
-    var appearanceRow: some View {
-        AppearanceSettingsRow()
-    }
-
-    var gatewaySection: some View {
-        Section("Gateway") {
-            NavigationLink(value: SettingsRoute.gateway) {
-                self.gatewayConnectionRow
-            }
-            SettingsDetailRow("Address", value: self.gatewayAddress)
-            SettingsDetailRow("Server", value: self.gatewayServer)
-            SettingsDetailRow("Agents", value: "\(self.appModel.gatewayAgents.count)")
-            self.gatewayActions
-        }
-    }
-
-    var gatewayConnectionRow: some View {
-        LabeledContent {
-            Text(self.gatewayStatusDetail)
-                .font(OpenClawType.subhead)
-                .foregroundStyle(self.gatewayStatusColor)
-        } label: {
-            Text("Connection")
-                .font(OpenClawType.subheadSemiBold)
-        }
-    }
-
-    @ViewBuilder var settingsListSection: some View {
-        Section {
-            self.settingsListRow(
-                icon: "checkmark.shield.fill",
-                iconColor: self.pendingApproval == nil ? .green : .orange,
-                title: "Approvals",
-                route: .approvals,
-                badgeValue: self.pendingApproval == nil ? nil : "1")
-            self.settingsListRow(
-                icon: "person.2.fill",
-                iconColor: .blue,
-                title: "Permissions",
-                route: .permissions)
-            self.settingsListRow(
-                icon: "point.3.connected.trianglepath.dotted",
-                iconColor: .purple,
-                title: "Channels",
-                route: .channels)
-            self.settingsListRow(
-                icon: "waveform",
-                iconColor: .pink,
-                title: "Voice & Talk",
-                route: .voice)
-        }
-
-        Section {
-            self.appearanceRow
-            self.settingsListRow(
-                icon: "stethoscope",
-                iconColor: .teal,
-                title: "Diagnostics",
-                route: .diagnostics)
-            self.settingsListRow(
-                icon: "hand.raised.fill",
-                iconColor: .indigo,
-                title: "Privacy",
-                route: .privacy)
-            self.settingsListRow(
-                icon: "bell.fill",
-                iconColor: .red,
-                title: "Notifications",
-                route: .notifications)
-            self.settingsListRow(
-                icon: "info.circle.fill",
-                iconColor: .gray,
-                title: "About",
-                route: .about)
-        } header: {
-            Text("Device")
-                .font(OpenClawType.captionSemiBold)
-                .foregroundStyle(.secondary)
-        }
-
-        Section {
-            self.settingsListRow(
-                icon: "doc.text",
-                iconColor: .gray,
-                title: "Licenses",
-                route: .licenses)
-                .accessibilityIdentifier("settings-licenses-row")
-        }
-    }
-
-    func settingsListRow(
-        icon: String,
-        iconColor: Color,
-        title: String,
-        route: SettingsRoute,
-        badgeValue: String? = nil) -> some View
-    {
-        NavigationLink(value: route) {
-            Label {
-                Text(title)
-                    .font(OpenClawType.subheadSemiBold)
-            } icon: {
-                SettingsIcon(systemName: icon, color: iconColor)
-            }
-        }
-        .badge(badgeValue.map { Text($0).font(OpenClawType.captionSemiBold) })
-    }
-
-    @ViewBuilder
     func destination(for route: SettingsRoute) -> some View {
-        switch route {
-        case .channels:
-            SettingsChannelsDestination()
-                .navigationTitle(title(for: route))
-                .navigationBarTitleDisplayMode(.inline)
-        default:
-            List {
-                switch route {
-                case .gateway:
-                    self.gatewayDestination
-                case .approvals:
-                    self.approvalsDestination
-                case .permissions:
-                    self.permissionsDestination
-                case .voice:
-                    self.voiceDestination
-                case .diagnostics:
-                    self.diagnosticsDestination
-                case .privacy:
-                    self.privacyDestination
-                case .notifications:
-                    self.notificationsDestination
-                case .about:
-                    self.aboutDestination
-                case .licenses:
-                    self.licensesDestination
-                case .channels:
-                    EmptyView()
-                }
-            }
-            .font(OpenClawType.body)
-            .navigationTitle(title(for: route))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if let headerLeadingAction {
-                    ToolbarItem(placement: .topBarLeading) {
-                        OpenClawSidebarHeaderLeadingSlot(action: headerLeadingAction)
+        Group {
+            if route == .deviceSettings {
+                LocalDeviceSettingsScreen()
+            } else if route == .espSetup {
+                ESPDeviceSetupScreen()
+            } else {
+                List {
+                    switch route {
+                    case .deviceSettings, .voiceAndTalk, .notifications, .liveActivities, .permissions, .accessories,
+                         .chatPreferences, .coding, .storage, .sidebarPages, .skills, .plugins, .advanced:
+                        EmptyView()
+                    case .gateway:
+                        self.gatewayDestination
+                    case .gatewayDetails:
+                        self.gatewayDetailsDestination
+                    case .appleWatch:
+                        self.appleWatchDestination
+                    case .espSetup:
+                        EmptyView()
+                    case .approvals:
+                        self.approvalsDestination
+                    case .diagnostics:
+                        self.diagnosticsDestination
+                    case .about:
+                        self.aboutDestination
+                    case .licenses:
+                        self.licensesDestination
                     }
                 }
-                ToolbarItem(placement: .principal) {
-                    Text(title(for: route))
-                        .font(OpenClawType.headline)
-                        .foregroundStyle(.primary)
-                }
+                .listStyle(.insetGrouped)
+                .sheet(item: self.$systemReview) { ApprovalReviewSheet(prompt: $0) }
+            }
+        }
+        .font(OpenClawType.body)
+        .navigationTitle(title(for: route))
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: route) {
+            guard route == .appleWatch else { return }
+            await self.appModel.refreshWatchMessagingStatus()
+        }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(title(for: route))
+                    .font(OpenClawType.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .accessibilityIdentifier("Settings.Title.\(route)")
+                    .foregroundStyle(.primary)
+            }
+            if let headerSidebarAction {
+                OpenClawSidebarToolbarItem(
+                    action: headerSidebarAction,
+                    placement: .topBarLeading)
             }
         }
     }
 
     var gatewayDestination: some View {
         Group {
-            self.detailStatusCard(
-                icon: "antenna.radiowaves.left.and.right",
-                title: "Gateway",
-                detail: self.gatewayStatusDetail,
-                value: self.gatewayStatusValue,
-                color: self.gatewayStatusColor)
-
-            self.detailListCard {
-                SettingsDetailRow("Address", value: self.gatewayAddress)
-                SettingsDetailRow("Server", value: self.gatewayServer)
-                SettingsDetailRow("Discovered", value: "\(self.gatewayController.gateways.count)")
-                SettingsDetailRow("Default Agent", value: self.appModel.activeAgentName)
-                SettingsDetailRow("Agents", value: "\(self.appModel.gatewayAgents.count)")
+            if !self.appModel.isLocalGatewayFixtureEnabled, !self.gatewayRegistry.entries.isEmpty {
+                self.pairedGatewaysCard
+                self.tailscaleIdentityCard
             }
+            if !self.appModel.isOperatorGatewayConnected, !self.gatewayRegistry.entries.isEmpty {
+                Section {
+                    self.gatewayActionButton(
+                        title: "Reconnect",
+                        isBusy: self.isReconnectingGateway,
+                        isDisabled: self.appModel.isAppleReviewDemoModeEnabled)
+                    {
+                        Task { await self.reconnectGateway() }
+                    }
+                }
+            }
+
+            self.gatewaySetupCard
 
             Section {
-                Button {
-                    Task { await self.reconnectGateway() }
-                } label: {
-                    Label("Reconnect", systemImage: "arrow.triangle.2.circlepath")
-                        .font(OpenClawType.body)
-                }
-                .disabled(self.isReconnectingGateway || self.appModel.isAppleReviewDemoModeEnabled)
-                Button {
-                    Task { await self.runDiagnostics() }
-                } label: {
-                    Label("Diagnose", systemImage: "cross.case")
-                        .font(OpenClawType.body)
-                }
-                .disabled(self.isRefreshingGateway)
+                self.gatewayNavigationRow("Connection details", route: .gatewayDetails)
+                self.gatewayNavigationRow("Diagnostics", route: .diagnostics)
+            } header: {
+                SettingsSectionTitle("Connection")
+            } footer: {
+                self.gatewayActionStatusView
             }
+        }
+    }
 
-            self.manualGatewayCard
+    private var gatewayDetailsDestination: some View {
+        Group {
+            Section {
+                SettingsDetailRow("Address", value: .verbatim(self.gatewayAddress))
+                SettingsDetailRow("Server", value: .verbatim(self.gatewayServer))
+            } header: {
+                SettingsSectionTitle("Gateway")
+            }
             self.deviceIdentityCard
-            self.agentSelectionCard
-            self.gatewaySetupCard
-            self.discoveredGatewaysCard
+            if !self.appModel.isLocalGatewayFixtureEnabled {
+                self.manualGatewayCard
+            }
             self.gatewayAdvancedCard
         }
-        .font(OpenClawType.body)
+    }
+
+    /// Icons mark the Settings root only; rows on pages below it carry no icon.
+    private func gatewayNavigationRow(_ title: LocalizedStringKey, route: SettingsRoute) -> some View {
+        NavigationLink(value: route) {
+            Text(title).font(SettingsType.label)
+        }
     }
 
     var approvalsDestination: some View {
         Group {
             self.detailStatusCard(
-                icon: "checkmark.shield.fill",
                 title: "Approvals",
-                detail: self.notificationsNeedAttention
-                    ? "Out-of-app approval alerts need notification permission."
-                    : (self.pendingApproval == nil ? "No gateway actions are waiting for review." :
-                        "Review the pending gateway action."),
-                value: self.notificationsNeedAttention
-                    ? "Alerts Off"
-                    : (self.pendingApproval == nil ? "clear" : "1 waiting"),
-                color: self.notificationsNeedAttention ? OpenClawBrand.warn :
-                    (self.pendingApproval == nil ? OpenClawBrand.ok : OpenClawBrand.warn))
+                detail: .verbatim(self.notificationPresentation.needsAttention
+                    ? String(localized: "Out-of-app approval alerts need notification permission.")
+                    : (self.appModel.pendingExecApprovalCount == 0
+                        ? String(localized: "No actions are waiting for review.")
+                        : String(localized: "Review pending actions."))),
+                value: self.notificationPresentation.needsAttention
+                    ? .verbatim(String(localized: "Alerts Off"))
+                    : (self.appModel.pendingExecApprovalCount == 0
+                        ? .verbatim(String(localized: "Clear"))
+                        : .verbatim(self.approvalWaitingText)),
+                header: "Status")
 
-            if self.notificationsNeedAttention {
+            if self.notificationPresentation.needsAttention {
                 self.approvalNotificationsWarningCard
             }
 
@@ -329,233 +144,251 @@ extension SettingsProTab {
         }
     }
 
+    var appleWatchDestination: some View {
+        Group {
+            let watchStatus = self.appModel.watchMessagingStatus
+            Section {
+                SettingsDescriptionRow(
+                    "Apple Watch",
+                    description: .verbatim(watchStatus.appInstalled
+                        ? String(localized: """
+                        iPhone relay still works. \
+                        Direct mode connects your watch straight to OpenClaw.
+                        """)
+                        : String(
+                            localized: "Install the OpenClaw watch app before enabling direct mode.")),
+                    value: .verbatim(
+                        watchStatus.reachable
+                            ? String(localized: "Reachable")
+                            : (watchStatus.appInstalled
+                                ? String(localized: "Installed")
+                                : String(localized: "Unavailable"))))
+                NavigationLink {
+                    WatchMessageJournalView()
+                } label: {
+                    Text("Message Delivery").font(SettingsType.label)
+                }
+            } header: {
+                SettingsSectionTitle("Status")
+            }
+
+            Section {
+                SettingsDetailRow("Device", value: "Info and status")
+                SettingsDetailRow("Notifications", value: "While app is active")
+            } header: {
+                SettingsSectionTitle("Direct mode")
+            }
+
+            Section {
+                Button {
+                    Task { await self.sendDirectWatchSetup() }
+                } label: {
+                    Text("Connect Apple Watch").font(SettingsType.label)
+                }
+                .disabled(
+                    self.isSendingWatchDirectSetup
+                        || !self.appModel.isOperatorGatewayConnected
+                        || !self.appModel.hasOperatorAdminScope
+                        || !watchStatus.appInstalled)
+            } footer: {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let statusText = self.watchDirectSetupStatusText {
+                        SettingsFootnote(verbatim: statusText)
+                    }
+                    Text(
+                        """
+                        Your watch gets a one-time pairing code and its own credentials, \
+                        with read and Talk access (no admin access). \
+                        The microphone only starts when you tap Start on the watch. \
+                        Away from your iPhone, OpenClaw needs a secure address the watch can reach.
+                        """)
+                        .font(SettingsType.footnote)
+                }
+            }
+        }
+    }
+
     var approvalNotificationsWarningCard: some View {
         Section {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Notifications are off")
-                    .font(OpenClawType.subheadSemiBold)
-                Text("Enable Notifications to receive approval alerts while OpenClaw is not open.")
-                    .font(OpenClawType.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if self.directRoute == nil {
-                Button {
-                    self.openNotificationsRouteFromApprovals()
-                } label: {
-                    Label("Open Notifications", systemImage: "bell.badge")
-                        .font(OpenClawType.body)
-                }
+            SettingsDescriptionRow(
+                "Notifications are off",
+                description: "Turn on notifications to get approval alerts when OpenClaw isn’t open.") {}
+            Button {
+                self.openNotificationsRouteFromApprovals()
+            } label: {
+                Text("Open Notifications").font(SettingsType.label)
             }
         }
     }
 
     @ViewBuilder
     var approvalsReviewCard: some View {
-        if let pendingApproval {
+        if !self.appModel.pendingExecApprovalInboxItems.isEmpty {
+            Section {
+                ForEach(self.appModel.pendingExecApprovalInboxItems) { item in
+                    Button {
+                        self.appModel.presentPendingExecApprovalFromInbox(item.id)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.prompt.commandPreview ?? item.prompt.commandText)
+                                .font(SettingsType.label)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            Text(item.prompt.gatewayStableID)
+                                .font(SettingsType.description)
+                                .foregroundStyle(SettingsInk.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityLabel(item.prompt.kind == "exec"
+                        ? String(localized: "Review exec approval")
+                        : String(localized: "Review approval"))
+                    .accessibilityValue(item.prompt.commandPreview ?? item.prompt.commandText)
+                }
+            } header: {
+                SettingsSectionTitle("Pending approvals")
+            }
+        }
+
+        if let pendingApproval = self.appModel.pendingExecApprovalPrompt {
             Section {
                 ForEach(self.approvalItems, id: \.id) { item in
                     SettingsApprovalRow(item: item)
                 }
+                if let scope = pendingApproval.scope {
+                    Text(verbatim: scope.summary)
+                        .font(SettingsType.description)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let command = scope.command {
+                        Text(verbatim: command)
+                            .font(OpenClawType.mono)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let warningText = pendingApproval.warningText {
+                    Text(warningText)
+                        .font(SettingsType.description)
+                        .foregroundStyle(OpenClawBrand.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let errorText = self.appModel.pendingExecApprovalPromptErrorText {
                     Text(errorText)
-                        .font(OpenClawType.caption)
+                        .font(SettingsType.description)
                         .foregroundStyle(OpenClawBrand.danger)
                 }
-                Button {
-                    Task { await self.appModel.resolvePendingExecApprovalPrompt(decision: "allow-once") }
-                } label: {
-                    Label("Allow", systemImage: "checkmark")
-                        .font(OpenClawType.body)
-                }
-                .disabled(self.appModel.pendingExecApprovalPromptResolving)
-                if pendingApproval.allowsAllowAlways {
+                if let resolvedText = self.appModel.pendingExecApprovalPromptResolvedText {
+                    Text(resolvedText)
+                        .font(SettingsType.description)
+                        .foregroundStyle(self.approvalOutcomeColor)
                     Button {
-                        Task { await self.appModel.resolvePendingExecApprovalPrompt(decision: "allow-always") }
+                        self.appModel.dismissPendingExecApprovalPrompt()
                     } label: {
-                        Label("Always Allow", systemImage: "checkmark.shield")
-                            .font(OpenClawType.body)
+                        Text("Dismiss")
+                            .font(SettingsType.label)
                     }
-                    .disabled(self.appModel.pendingExecApprovalPromptResolving)
+                } else {
+                    if pendingApproval.kind == "system-agent" {
+                        SystemApprovalReviewButton(prompt: pendingApproval) { self.systemReview = pendingApproval }
+                    } else {
+                        if pendingApproval.allowsAllowOnce {
+                            Button {
+                                Task { await self.appModel.resolvePendingExecApprovalPrompt(decision: "allow-once") }
+                            } label: {
+                                Text("Allow Once")
+                                    .font(SettingsType.label)
+                            }
+                            .disabled(self.appModel.pendingExecApprovalPromptResolving)
+                        }
+                        if pendingApproval.allowsAllowAlways {
+                            Button {
+                                Task { await self.appModel.resolvePendingExecApprovalPrompt(decision: "allow-always") }
+                            } label: {
+                                Text("Allow Always")
+                                    .font(SettingsType.label)
+                            }
+                            .disabled(self.appModel.pendingExecApprovalPromptResolving)
+                        }
+                        if pendingApproval.allowsDeny {
+                            Button(role: .destructive) {
+                                Task { await self.appModel.resolvePendingExecApprovalPrompt(decision: "deny") }
+                            } label: {
+                                Text("Deny")
+                                    .font(SettingsType.label)
+                            }
+                            .disabled(self.appModel.pendingExecApprovalPromptResolving)
+                        }
+                    }
+                    if self.appModel.pendingExecApprovalPromptResolving,
+                       self.appModel.pendingExecApprovalPromptCanDismiss
+                    {
+                        Button(role: .cancel) {
+                            self.appModel.dismissPendingExecApprovalPrompt()
+                        } label: {
+                            Text("Dismiss")
+                                .font(SettingsType.label)
+                        }
+                    }
                 }
-                Button(role: .destructive) {
-                    Task { await self.appModel.resolvePendingExecApprovalPrompt(decision: "deny") }
-                } label: {
-                    Label("Deny", systemImage: "xmark")
-                        .font(OpenClawType.body)
-                }
-                .disabled(self.appModel.pendingExecApprovalPromptResolving)
+            } header: {
+                SettingsSectionTitle("Reviewing")
             }
-        } else {
+        } else if self.appModel.pendingExecApprovalCount == 0 {
             Section {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("No approvals waiting")
-                            .font(OpenClawType.subheadSemiBold)
-                        Text(self.approvalEmptyDetail)
-                            .font(OpenClawType.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: "checkmark.shield.fill")
-                        .foregroundStyle(OpenClawBrand.ok)
-                }
+                SettingsDescriptionRow(
+                    "No approvals waiting",
+                    description: .verbatim(self.approvalEmptyDetail)) {}
             }
         }
     }
 
-    var permissionsDestination: some View {
-        Group {
-            self.toggleCard(
-                title: "Camera",
-                isOn: self.$cameraEnabled)
-
-            self.locationModeCard
-
-            self.toggleCard(
-                title: "Keep Awake",
-                isOn: self.$preventSleep)
-
-            self.privacyAccessCard
-        }
-    }
-
-    var voiceDestination: some View {
-        Group {
-            self.detailStatusCard(
-                icon: "waveform",
-                title: "Voice & Talk",
-                detail: self.appModel.talkMode.gatewayTalkVoiceModeTitle,
-                value: self.voiceDetail,
-                color: self.talkEnabled || self.voiceWakeEnabled ? OpenClawBrand.accent : .secondary)
-
-            self.voiceFeatureCard
-            self.talkVoiceSettingsCard
-            self.shareSettingsCard
+    private var approvalOutcomeColor: Color {
+        switch self.appModel.pendingExecApprovalPromptOutcome?.tone {
+        case .success:
+            OpenClawBrand.ok
+        case .danger:
+            OpenClawBrand.danger
+        case .warning:
+            OpenClawBrand.warn
+        case .neutral, nil:
+            .secondary
         }
     }
 
     var diagnosticsDestination: some View {
         Group {
-            self.detailStatusCard(
-                icon: "checklist.checked",
-                title: "Health Check",
-                detail: "Run app, permission, and gateway-adjacent checks without editing setup.",
-                value: self.diagnosticsHealthValue,
-                color: self.gatewayDiagnosticConnected ? OpenClawBrand.ok : OpenClawBrand.warn)
-
-            Section {
-                Button {
-                    Task { await self.runDiagnostics() }
-                } label: {
-                    Label("Run Diagnostics", systemImage: "cross.case")
-                        .font(OpenClawType.body)
-                }
-                .disabled(self.isRefreshingGateway)
-            }
-
             self.diagnosticChecksCard
 
-            self.detailListCard {
-                SettingsDetailRow("Device", value: DeviceInfoHelper.deviceFamily())
-                SettingsDetailRow("Platform", value: DeviceInfoHelper.platformStringForDisplay())
-                SettingsDetailRow("App", value: DeviceInfoHelper.openClawVersionString())
-                SettingsDetailRow("Model", value: DeviceInfoHelper.modelIdentifier())
+            Section {
+                self.gatewayActionButton(title: "Run Diagnostics", isBusy: self.isRefreshingGateway) {
+                    Task { await self.runDiagnostics() }
+                }
+            } footer: {
+                SettingsFootnote(
+                    "Checks connection, discovery, Talk, and notifications without changing your settings.")
+            }
+
+            Section {
+                SettingsDetailRow("Device", value: .verbatim(InstanceIdentity.deviceFamily))
+                SettingsDetailRow(
+                    "Platform",
+                    value: .verbatim(DeviceInfoHelper.platformStringForDisplay()))
+                SettingsDetailRow(
+                    "App",
+                    value: .verbatim(DeviceInfoHelper.openClawVersionString()))
+                SettingsDetailRow("Model", value: .verbatim(DeviceInfoHelper.modelIdentifier()))
+            } header: {
+                SettingsSectionTitle("Device")
             }
 
             self.diagnosticsAdvancedCard
         }
     }
 
-    var privacyDestination: some View {
-        Group {
-            self.detailStatusCard(
-                icon: "hand.raised",
-                title: "Privacy",
-                detail: "Control what device context OpenClaw can expose to the gateway.",
-                value: self.privacyDetail,
-                color: .secondary)
-
-            self.toggleCard(
-                title: "Camera Access",
-                isOn: self.$cameraEnabled)
-
-            self.locationModeCard
-
-            self.toggleCard(
-                title: "Background Listening",
-                isOn: self.$talkBackgroundEnabled)
-
-            self.privacyAccessCard
-        }
-    }
-
-    var notificationsDestination: some View {
-        Group {
-            self.detailStatusCard(
-                icon: "bell",
-                title: "Notifications",
-                detail: self.notificationStatusDetail,
-                value: self.notificationStatusText,
-                color: self.notificationStatus.color)
-
-            Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    Button {
-                        self.handleNotificationAction()
-                    } label: {
-                        Label(
-                            self.notificationActionText,
-                            systemImage: self.notificationStatus.actionIcon)
-                            .font(OpenClawType.captionSemiBold)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(self.notificationStatus == .checking || self.isRequestingNotificationAuthorization)
-
-                    Text(self.notificationStatusDetail)
-                        .font(OpenClawType.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Divider()
-
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "network")
-                            .font(OpenClawType.captionSemiBold)
-                            .foregroundStyle(OpenClawBrand.accent)
-                            .frame(width: 22, height: 22)
-                        Text(self.notificationRelayDetail)
-                            .font(OpenClawType.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-    }
-
-    var gatewayActions: some View {
-        Group {
-            self.gatewayActionButton(
-                title: "Reconnect",
-                icon: "arrow.triangle.2.circlepath",
-                color: OpenClawBrand.accent,
-                isBusy: self.isReconnectingGateway,
-                isDisabled: self.appModel.isAppleReviewDemoModeEnabled)
-            {
-                Task { await self.reconnectGateway() }
-            }
-
-            self.gatewayActionButton(
-                title: "Diagnose",
-                icon: "cross.case",
-                color: OpenClawBrand.accent,
-                isBusy: self.isRefreshingGateway)
-            {
-                Task { await self.runDiagnostics() }
-            }
+    @ViewBuilder
+    var gatewayActionStatusView: some View {
+        if let gatewayActionStatusText {
+            SettingsFootnote(verbatim: gatewayActionStatusText)
         }
     }
 
@@ -565,7 +398,7 @@ extension SettingsProTab {
             ContentUnavailableView(
                 "No Licenses Bundled",
                 systemImage: "doc.text",
-                description: Text("License files are not available in this build."))
+                description: Text("License files aren’t available in this build."))
                 .font(OpenClawType.body)
         } else {
             Section {
@@ -573,35 +406,26 @@ extension SettingsProTab {
                     NavigationLink {
                         LicenseDocumentDetailView(document: document)
                     } label: {
-                        Label {
-                            Text(document.title)
-                                .font(OpenClawType.subhead)
-                        } icon: {
-                            SettingsIcon(systemName: "doc.text", color: .gray)
-                        }
+                        Text(document.title).font(SettingsType.label)
                     }
                 }
             } footer: {
-                Text("OpenClaw appreciates its partners in the open-source community.")
-                    .font(OpenClawType.footnote)
+                SettingsFootnote("OpenClaw appreciates its partners in the open-source community.")
             }
             .accessibilityIdentifier("settings-licenses-list")
         }
     }
 
-    /// Native inset-grouped action row (plain tinted text, no pill chrome).
+    /// Action row: the label in the row-label style, no icon, a spinner while it runs.
     func gatewayActionButton(
-        title: String,
-        icon: String,
-        color: Color,
+        title: LocalizedStringKey,
         isBusy: Bool,
         isDisabled: Bool = false,
         action: @escaping () -> Void) -> some View
     {
         Button(action: action) {
             HStack {
-                Label(title, systemImage: icon)
-                    .font(OpenClawType.body)
+                Text(title).font(SettingsType.label)
                 Spacer()
                 if isBusy {
                     ProgressView().controlSize(.small)
@@ -609,17 +433,16 @@ extension SettingsProTab {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(color)
+        // The list's own button style, so a disabled action dims like every other action row.
         .disabled(isBusy || isDisabled)
-        .accessibilityLabel(title)
+        .accessibilityLabel(Text(title))
     }
 
     var aboutDestination: some View {
         Group {
             Section {
                 VStack(spacing: 12) {
-                    OpenClawProMark(size: 96, shadowRadius: 18)
+                    OpenClawProMark(size: 96, shadowRadius: 18, interactive: true)
                         .accessibilityHidden(true)
                     VStack(spacing: 2) {
                         Text("OpenClaw")
@@ -627,428 +450,496 @@ extension SettingsProTab {
                         Text("Personal AI on your devices")
                             .font(OpenClawType.footnote)
                             .foregroundStyle(.secondary)
+                        SettingsBuildMetadataStrip(metadata: DeviceInfoHelper.buildMetadata())
+                            .padding(.top, 8)
                     }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.top, 4)
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .contain)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             }
 
             // Concise public details only; deep hardware identifiers live in Diagnostics.
-            detailListCard {
-                SettingsDetailRow("OpenClaw app version", value: DeviceInfoHelper.openClawVersionString())
-                SettingsDetailRow("Device", value: DeviceInfoHelper.deviceFamily())
-                SettingsDetailRow("iOS", value: DeviceInfoHelper.iOSVersionStringForDisplay())
+            Section {
+                SettingsDetailRow("Device", value: .verbatim(InstanceIdentity.deviceFamily))
+                SettingsDetailRow(
+                    "iOS",
+                    value: .verbatim(DeviceInfoHelper.iOSVersionStringForDisplay()))
+                NavigationLink(value: SettingsRoute.diagnostics) {
+                    Text("Diagnostics").font(SettingsType.label)
+                }
+            } header: {
+                SettingsSectionTitle("Device")
             }
 
             Section {
-                self.aboutLinkRow(
-                    title: "Website",
-                    icon: "globe",
-                    color: .blue,
-                    url: URL(string: "https://openclaw.ai")!)
-                self.aboutLinkRow(
-                    title: "Docs",
-                    icon: "book.fill",
-                    color: .orange,
-                    url: URL(string: "https://docs.openclaw.ai")!)
-                self.aboutLinkRow(
-                    title: "GitHub",
-                    icon: "chevron.left.slash.chevron.right",
-                    color: .gray,
-                    url: URL(string: "https://github.com/openclaw/openclaw")!)
+                self.aboutLinkRow(title: "Support", url: URL(string: "https://community.openclaw.ai/")!)
+                self.aboutLinkRow(title: "Website", url: URL(string: "https://openclaw.ai")!)
+                self.aboutLinkRow(title: "Docs", url: URL(string: "https://docs.openclaw.ai")!)
+                self.aboutLinkRow(title: "GitHub", url: URL(string: "https://github.com/openclaw/openclaw")!)
                 self.aboutLinkRow(
                     title: "Discord",
-                    icon: "bubble.left.and.bubble.right.fill",
-                    color: .indigo,
-                    url: URL(string: "https://discord.gg/clawd")!)
+                    url: URL(string: "https://openclaw.ai/discord?from=openclaw-app-ios-settings")!)
+                NavigationLink(value: SettingsRoute.licenses) {
+                    Text("Licenses").font(SettingsType.label)
+                }
+            } header: {
+                SettingsSectionTitle("Resources")
             } footer: {
-                Text("© 2026 OpenClaw Foundation — MIT License.")
-                    .font(OpenClawType.footnote)
+                SettingsFootnote("© 2026 OpenClaw Foundation. MIT License.")
             }
         }
     }
 
     /// About link row with explicit branded label; shorthand `Link("Title", ...)`
-    /// would bypass the typography audit and OpenClawType styling.
-    func aboutLinkRow(title: String, icon: String, color: Color, url: URL) -> some View {
+    /// would bypass the typography audit and OpenClawType styling. The trailing arrow says the
+    /// row leaves the app, where a chevron would say it pushes a page.
+    func aboutLinkRow(title: LocalizedStringKey, url: URL) -> some View {
         Link(destination: url) {
             HStack {
-                Label {
-                    Text(title)
-                        .font(OpenClawType.subheadSemiBold)
-                        .foregroundStyle(.primary)
-                } icon: {
-                    SettingsIcon(systemName: icon, color: color)
-                }
+                Text(title)
+                    .font(SettingsType.label)
+                    .foregroundStyle(.primary)
                 Spacer()
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(OpenClawType.footnoteSemiBold)
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
             .contentShape(Rectangle())
         }
-        .accessibilityLabel(title)
-    }
-
-    func toggleCard(title: String, isOn: Binding<Bool>) -> some View {
-        Section {
-            Toggle(isOn: isOn) {
-                Text(title)
-                    .font(OpenClawType.body)
-            }
-        }
-    }
-
-    var locationModeCard: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    SettingsIcon(
-                        systemName: "location",
-                        color: self.locationModeRaw == OpenClawLocationMode.off.rawValue ? .secondary : OpenClawBrand
-                            .accent)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Location")
-                            .font(OpenClawType.subheadSemiBold)
-                        Text("Controls whether location can be shared with gateway tools.")
-                            .font(OpenClawType.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 8)
-                    if self.isChangingLocationMode {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                }
-
-                Picker("Location", selection: self.$locationModeRaw) {
-                    Text("Off")
-                        .font(OpenClawType.captionSemiBold)
-                        .tag(OpenClawLocationMode.off.rawValue)
-                    Text("While Using")
-                        .font(OpenClawType.captionSemiBold)
-                        .tag(OpenClawLocationMode.whileUsing.rawValue)
-                    Text("Always")
-                        .font(OpenClawType.captionSemiBold)
-                        .tag(OpenClawLocationMode.always.rawValue)
-                }
-                .pickerStyle(.segmented)
-                .disabled(self.isChangingLocationMode)
-
-                Text(self.locationPermissionDetailText)
-                    .font(OpenClawType.caption2)
-                    .foregroundStyle(
-                        self.locationPermissionSummary.needsAttention ? OpenClawBrand.warn : .secondary)
-
-                if let locationPermissionWarningText {
-                    Text(locationPermissionWarningText)
-                        .font(OpenClawType.caption2)
-                        .foregroundStyle(OpenClawBrand.warn)
-                }
-            }
-        }
-    }
-
-    var agentSelectionCard: some View {
-        Section {
-            Picker("Default Agent", selection: self.$selectedAgentPickerId) {
-                Text("Default").font(OpenClawType.body).tag("")
-                let defaultId = (self.appModel.gatewayDefaultAgentId ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                ForEach(self.appModel.gatewayAgents.filter { $0.id != defaultId }, id: \.id) { agent in
-                    let name = (agent.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    Text(name.isEmpty ? agent.id : name).font(OpenClawType.body).tag(agent.id)
-                }
-            }
-            .font(OpenClawType.body)
-        } footer: {
-            Text("Used for new Chat and Talk sessions.")
-                .font(OpenClawType.footnote)
-        }
+        .accessibilityLabel(Text(title))
     }
 
     var gatewaySetupCard: some View {
-        Section {
-            TextField("Paste setup code", text: self.$setupCode)
-                .font(OpenClawType.body)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(self.connectingGatewayID != nil)
-            self.gatewayActionButton(
-                title: "Scan QR",
-                icon: "qrcode.viewfinder",
-                color: OpenClawBrand.accent,
-                isBusy: false,
-                isDisabled: self.connectingGatewayID != nil)
-            {
-                self.openGatewayQRScanner()
+        let session = self.appModel.connection.operator.connectedInfo
+        return Section {
+            if let link = self.stagedGatewaySetupLink {
+                if let destination = GatewayProxyLoginDestination(link: link) {
+                    NavigationLink {
+                        GatewayProxyLoginSettingsView(destination: destination)
+                    } label: {
+                        Text("Proxy login").font(SettingsType.label)
+                    }
+                }
+                self.gatewayActionButton(
+                    title: "Connect",
+                    isBusy: self.setupAttemptID != nil,
+                    isDisabled: self.connectingGateway != nil)
+                {
+                    Task { await self.applySetupCodeAndConnect() }
+                }
+            } else {
+                Button {
+                    self.showPairingCode()
+                    self.showGatewayPairing = true
+                } label: {
+                    Text(session?.offersPairingUpgrade == true ? "Upgrade access" : "Add Gateway")
+                        .font(SettingsType.label)
+                }
+                .disabled(self.connectingGateway != nil)
+                .accessibilityIdentifier("SettingsHub.PairGateway")
             }
+        } footer: {
+            if let status = self.setupStatusLine, self.setupStatusText != nil {
+                SettingsFootnote(verbatim: status)
+            }
+            if let session, !session.hasAdminScope, self.stagedGatewaySetupLink == nil {
+                switch session.roleAllowsAdmin {
+                case false?:
+                    SettingsFootnote("Your role limits access. Ask an administrator to change your role.")
+                case true?:
+                    SettingsFootnote("Pair again with a full-access setup code.")
+                case nil:
+                    SettingsFootnote(
+                        "Pair again with a full-access setup code, or ask an administrator to check your role.")
+                }
+            }
+        }
+    }
 
-            self.gatewayActionButton(
-                title: "Connect",
-                icon: "bolt.horizontal.circle",
-                color: OpenClawBrand.accent,
-                isBusy: self.connectingGatewayID == "manual",
-                isDisabled: !self.canApplyGatewaySetup || self.connectingGatewayID != nil)
-            {
-                Task { await self.applySetupCodeAndConnect() }
+    var pairedGatewaysCard: some View {
+        Section {
+            if self.gatewayRegistry.entries.isEmpty {
+                Text("Pair a Gateway to see it here.")
+                    .font(SettingsType.label)
+                    .foregroundStyle(SettingsInk.secondary)
+            } else {
+                ForEach(self.gatewayRegistry.entries) { entry in
+                    self.pairedGatewayRow(entry)
+                    if self.appModel.hasHeldWatchMessages(for: entry.stableID) {
+                        NavigationLink {
+                            WatchMessageJournalView(recoveringFor: entry.stableID)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Recover Watch messages").font(SettingsType.label)
+                                Text("Review older Watch data before forgetting this connection.")
+                                    .font(SettingsType.description)
+                                    .foregroundStyle(SettingsInk.secondary)
+                            }
+                        }
+                    }
+                }
             }
         } header: {
-            Text("Setup Code")
-                .font(OpenClawType.subheadSemiBold)
-        } footer: {
-            if let warning = self.tailnetWarningText {
-                Text(warning).font(OpenClawType.footnote).foregroundStyle(OpenClawBrand.warn)
-            } else if let status = self.setupStatusLine {
-                Text(status)
-                    .font(OpenClawType.footnote)
+            SettingsSectionTitle("Saved connections")
+        }
+        .task { _ = try? await self.appModel.watchMessageJournal() }
+    }
+
+    /// Offered for the selected Gateway when it is reached through Tailscale Serve.
+    @ViewBuilder var tailscaleIdentityCard: some View {
+        if let entry = self.gatewayRegistry.entries.first(where: {
+            GatewayStableIdentifier.matches($0.stableID, self.gatewayRegistry.activeStableID)
+        }), entry.personalTailscaleAuthentication == true ||
+            (entry.useTLS && entry.host?.lowercased().hasSuffix(".ts.net") == true)
+        {
+            Section {
+                self.settingsToggle("Sign in with my Tailscale account", isOn: Binding(
+                    get: { entry.personalTailscaleAuthentication == true },
+                    set: { enabled in
+                        guard GatewaySettingsStore.savePersonalTailscaleAuthentication(
+                            stableID: entry.stableID,
+                            enabled: enabled)
+                        else {
+                            self.gatewayActionStatusText = String(localized: "Couldn’t save the sign-in choice")
+                            return
+                        }
+                        self.refreshGatewayRegistry()
+                        Task { await self.reconnectGateway() }
+                    }))
+                    .disabled(self.connectingGateway != nil || self.isReconnectingGateway)
+            } footer: {
+                SettingsFootnote(
+                    "Chat and the Dashboard act as your Tailscale user, not the shared owner. No shared token is sent.")
             }
         }
     }
 
-    var discoveredGatewaysCard: some View {
-        Section("Discovered Gateways") {
-            if self.gatewayController.gateways.isEmpty {
-                Text("No gateways found yet. Use manual setup if Bonjour is blocked.")
-                    .font(OpenClawType.subhead)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(self.gatewayController.gateways) { gateway in
-                    self.discoveredGatewayRow(gateway)
-                }
-            }
+    func pairedGatewayRow(_ entry: GatewaySettingsStore.GatewayRegistryEntry) -> some View {
+        let isActive = GatewayStableIdentifier.matches(
+            entry.stableID,
+            self.gatewayRegistry.activeStableID)
+        let keepsConnected = self.gatewayRegistry.connectedStableIDs.contains {
+            GatewayStableIdentifier.matches($0, entry.stableID)
         }
-    }
-
-    func discoveredGatewayRow(_ gateway: GatewayDiscoveryModel.DiscoveredGateway) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: gateway.name)
-                    .font(OpenClawType.subheadSemiBold)
-                Text(verbatim: self.gatewayDetailLines(gateway).joined(separator: " • "))
-                    .font(OpenClawType.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 8)
+        let endpoint = self.gatewayEndpointSummary(entry)
+        return HStack(spacing: 12) {
             Button {
-                Task { await self.connect(gateway) }
+                guard !isActive else { return }
+                Task { await self.switchGateway(to: entry) }
             } label: {
-                if self.connectingGatewayID == gateway.id {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Text("Connect")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: entry.displayName)
+                        .font(SettingsType.label)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if entry.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .caseInsensitiveCompare(endpoint) != .orderedSame
+                    {
+                        Text(verbatim: endpoint)
+                            .font(SettingsType.description)
+                            .foregroundStyle(SettingsInk.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 8)
+            }
+            .buttonStyle(.plain)
+            .disabled(self.connectingGateway != nil)
+
+            if self.connectingGateway == .gateway(entry.id) {
+                ProgressView()
+                    .controlSize(.small)
+            } else if isActive {
+                Image(systemName: "checkmark")
+                    .font(SettingsType.label.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .accessibilityLabel("Selected connection")
+            }
+            Menu {
+                Button {
+                    self.gatewayNameDraft = entry.displayName
+                    self.renamingGateway = entry
+                } label: {
+                    Label { Text("Rename").font(OpenClawType.body) } icon: { Image(systemName: "pencil") }
+                }
+                if !isActive {
+                    Button {
+                        if self.gatewayController.setGatewayConnectionEnabled(
+                            stableID: entry.stableID,
+                            enabled: !keepsConnected)
+                        {
+                            self.refreshGatewayRegistry()
+                        }
+                    } label: {
+                        Text(keepsConnected ? "Disconnect" : "Keep connected").font(OpenClawType.body)
+                    }
+                }
+                Button(role: .destructive) {
+                    self.pendingForgetGateway = entry
+                } label: {
+                    Label { Text("Forget").font(OpenClawType.body) } icon: { Image(systemName: "trash") }
+                }
+                .disabled(self.appModel.hasHeldWatchMessages(for: entry.stableID))
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(SettingsType.label.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(String(
+                format: String(localized: "Options for %@"),
+                self.gatewayRegistry.compactName(for: entry)))
+        }
+        .contentShape(Rectangle())
+        .swipeActions {
+            Button(role: .destructive) {
+                self.pendingForgetGateway = entry
+            } label: {
+                Label {
+                    Text("Forget")
                         .font(OpenClawType.captionSemiBold)
+                } icon: {
+                    Image(systemName: "trash")
                 }
             }
-            .font(OpenClawType.captionSemiBold)
-            .buttonStyle(.bordered)
-            .disabled(self.connectingGatewayID != nil)
+            .disabled(self.appModel.hasHeldWatchMessages(for: entry.stableID))
         }
     }
 
+    /// Connect is the group's action row: the label style, no icon, gray only while disabled.
     var manualGatewayCard: some View {
-        Section("Manual Gateway") {
-            Toggle(isOn: self.manualGatewayEnabledBinding) {
-                Text("Use Manual Gateway")
-                    .font(OpenClawType.body)
-            }
-            TextField("Host", text: self.manualHostBinding)
-                .font(OpenClawType.body)
+        Section {
+            self.settingsToggle("Use Manual Gateway", isOn: self.manualGatewayEnabledBinding)
+            SettingsInputRow("Host") {
+                TextField(text: self.manualHostBinding, prompt: Text(verbatim: "—").font(SettingsType.value)) {
+                    Text("Host").font(SettingsType.label)
+                }
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            TextField("Port", text: self.manualPortBinding)
-                .font(OpenClawType.body)
-                .keyboardType(.numberPad)
-            Toggle(isOn: self.$manualGatewayTLS) {
-                Text("Use TLS")
-                    .font(OpenClawType.body)
             }
+            SettingsInputRow("Port") {
+                TextField(text: self.manualPortBinding, prompt: Text(verbatim: "—").font(SettingsType.value)) {
+                    Text("Port").font(SettingsType.label)
+                }
+                .keyboardType(.numberPad)
+            }
+            ManualGatewaySecurityRows(
+                presentation: self.manualGatewayTransport,
+                useTLS: self.manualGatewayTLSBinding,
+                showsHelperRow: false)
             self.gatewayActionButton(
-                title: "Connect Manual",
-                icon: "network",
-                color: OpenClawBrand.accent,
-                isBusy: self.connectingGatewayID == "manual",
+                title: "Connect",
+                isBusy: self.connectingGateway == .manual,
                 isDisabled: self.manualGatewayHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || self.manualGatewayHostIssue != nil
                     || !self.manualPortIsValid)
             {
                 Task { await self.connectManual() }
+            }
+            .accessibilityIdentifier("SettingsHub.ManualConnect")
+        } header: {
+            SettingsSectionTitle("Manual setup")
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                if let hostIssue = self.manualGatewayHostIssue {
+                    Text(hostIssue)
+                        .font(SettingsType.footnote)
+                        .foregroundStyle(OpenClawBrand.warn)
+                }
+                if let helperText = self.manualGatewayTransport.helperText {
+                    SettingsFootnote(verbatim: helperText)
+                }
             }
         }
         .disabled(self.setupAttemptID != nil)
     }
 
+    private var manualGatewayHostIssue: String? {
+        GatewayConnectionController.manualHostValidationMessage(host: self.manualGatewayHost)
+    }
+
+    private var manualGatewayTransport: GatewayManualTransportPresentation {
+        GatewayConnectionController.manualTransportPresentation(
+            host: self.manualGatewayHost,
+            requestedTLS: self.manualGatewayTLS)
+    }
+
+    private var manualGatewayTLSBinding: Binding<Bool> {
+        Binding(
+            get: { self.manualGatewayTransport.effectiveTLS },
+            set: { enabled in
+                guard !self.manualGatewayTransport.requiresTLS else { return }
+                self.manualGatewayContextPath = nil
+                self.manualGatewayTLS = enabled
+            })
+    }
+
+    @ViewBuilder
     var gatewayAdvancedCard: some View {
         Section {
-            Toggle(isOn: self.$gatewayAutoConnect) {
-                Text("Auto-connect on launch")
-                    .font(OpenClawType.body)
+            self.settingsToggle("Auto-connect on launch", isOn: self.$gatewayAutoConnect)
+            // Fixtures never load the saved manual Gateway, so a credential edit would overwrite
+            // its pair with blank fields and headers would target the wrong identity.
+            if !self.appModel.isLocalGatewayFixtureEnabled {
+                self.gatewaySecureField("Gateway Auth Token", text: self.gatewayCredentialBinding(\.token))
+                self.gatewaySecureField("Gateway Password", text: self.gatewayCredentialBinding(\.password))
+                if let destination = self.gatewayProxyLoginDestination {
+                    NavigationLink {
+                        GatewayProxyLoginSettingsView(destination: destination) {
+                            Task { await self.reconnectGateway() }
+                        }
+                    } label: {
+                        Text("Proxy login").font(SettingsType.label)
+                    }
+                    .accessibilityIdentifier("GatewaySettings.ProxyLogin")
+                }
+                if let headersStableID = self.gatewayCustomHeadersTargetStableID {
+                    NavigationLink {
+                        GatewayCustomHeadersSettingsView(gatewayStableID: headersStableID)
+                    } label: {
+                        Text("Custom Headers")
+                            .font(SettingsType.label)
+                    }
+                }
             }
-            self.gatewaySecureField("Gateway Auth Token", text: self.gatewayTokenBinding)
-            self.gatewaySecureField("Gateway Password", text: self.gatewayPasswordBinding)
+            if !self.appModel.isLocalGatewayFixtureEnabled,
+               let attention = Self.gatewayAccessAttention(
+                   in: self.gatewayRegistry, ingress: self.gatewayController.ingress)
+            {
+                Text(attention.message)
+                    .font(SettingsType.description)
+                    .foregroundStyle(SettingsInk.secondary)
+                if self.gatewayController.ingress.signingIn {
+                    Button {
+                        self.gatewayController.ingress.cancelSignIn()
+                    } label: {
+                        Text("Cancel sign-in").font(SettingsType.label)
+                    }
+                } else if attention.canSignIn {
+                    Button {
+                        Task { await self.reconnectGateway(ingressAttention: attention) }
+                    } label: {
+                        Text("Sign in to Cloudflare Access").font(SettingsType.label)
+                    }
+                    .disabled(self.isReconnectingGateway)
+                }
+            }
+            if !self.appModel.isLocalGatewayFixtureEnabled,
+               let target = Self.gatewayAccessSessionTarget(
+                   in: self.gatewayRegistry, ingress: self.gatewayController.ingress)
+            {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Access Host")
+                        .font(SettingsType.label)
+                    Text(verbatim: target.origin.url.absoluteString)
+                        .font(SettingsType.description)
+                        .foregroundStyle(SettingsInk.secondary)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    Task {
+                        await self.gatewayController.ingress.signOut(
+                            stableID: target.stableID, expectedOrigin: target.origin)
+                    }
+                } label: {
+                    Text("Sign out of Cloudflare Access").font(SettingsType.label)
+                }
+                Text("Signs out Gateways using this host’s Access session. Your browser may stay signed in.")
+                    .font(SettingsType.description)
+                    .foregroundStyle(SettingsInk.secondary)
+            }
+        } header: {
+            SettingsSectionTitle("Advanced")
+        }
+        Section {
             Button(role: .destructive) {
                 self.showResetOnboardingAlert = true
             } label: {
-                Label("Reset Onboarding", systemImage: "arrow.counterclockwise")
-                    .font(OpenClawType.body)
+                // The destructive role's system red, as Clear Cache uses.
+                Text("Reset Onboarding")
+                    .font(SettingsType.label)
             }
         }
     }
 
-    func gatewaySecureField(_ placeholder: String, text: Binding<String>) -> some View {
-        ZStack(alignment: .leading) {
-            SecureField("", text: text)
-                .font(OpenClawType.subhead)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .accessibilityLabel(placeholder)
-            if text.wrappedValue.isEmpty {
-                Text(placeholder)
-                    .font(OpenClawType.subheadSemiBold)
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 8)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+    func gatewaySecureField(
+        _ title: LocalizedStringKey,
+        text: Binding<String>) -> some View
+    {
+        SettingsInputRow(title) {
+            SecureField(text: text, prompt: Text(verbatim: "—").font(SettingsType.value)) {
+                Text(title).font(SettingsType.label)
             }
-        }
-        .font(OpenClawType.subhead)
-    }
-
-    var voiceFeatureCard: some View {
-        Section {
-            self.settingsToggle("Voice Wake", isOn: self.$voiceWakeEnabled) { enabled in
-                self.appModel.setVoiceWakeEnabled(enabled)
-            }
-            self.settingsToggle("Talk Mode", isOn: self.$talkEnabled) { enabled in
-                guard !self.appModel.isAppleReviewDemoModeEnabled else {
-                    self.talkEnabled = false
-                    return
-                }
-                self.appModel.setTalkEnabled(enabled)
-            }
-            .disabled(self.appModel.isAppleReviewDemoModeEnabled)
-            Picker("Speech Language", selection: self.$talkSpeechLocale) {
-                ForEach(TalkSpeechLocale.supportedOptions()) { option in
-                    Text(option.label).font(OpenClawType.body).tag(option.id)
-                }
-            }
-            .font(OpenClawType.body)
-            self.settingsToggle("Background Listening", isOn: self.$talkBackgroundEnabled)
-            self.settingsToggle("Speakerphone", isOn: self.talkSpeakerphoneBinding)
-            NavigationLink {
-                VoiceWakeWordsSettingsView()
-            } label: {
-                SettingsDetailRow(
-                    "Wake Words",
-                    value: VoiceWakePreferences.displayString(for: self.voiceWake.triggerWords))
-            }
-        }
-    }
-
-    var talkVoiceSettingsCard: some View {
-        Group {
-            if self.gatewayConnected,
-               let issue = self.appModel.talkMode.gatewayTalkCurrentFallbackIssue
-            {
-                Section {
-                    TalkRuntimeIssueBanner(
-                        issue: issue,
-                        onOpenSettings: nil,
-                        onShowDetails: {
-                            self.showTalkIssueDetails = true
-                        })
-                }
-            }
-            Section("Voice") {
-                Picker("Provider", selection: self.talkProviderSelectionBinding) {
-                    ForEach(TalkModeProviderSelection.allCases) { option in
-                        Text(option.label).font(OpenClawType.body).tag(option.rawValue)
-                    }
-                }
-                .font(OpenClawType.body)
-                if self.shouldShowRealtimeVoicePicker {
-                    Picker("Realtime Voice", selection: self.talkRealtimeVoiceSelectionBinding) {
-                        Text("Gateway Default").font(OpenClawType.body).tag("")
-                        ForEach(TalkModeRealtimeVoiceSelection.voices, id: \.self) { voice in
-                            Text(TalkModeRealtimeVoiceSelection.label(for: voice)).font(OpenClawType.body).tag(voice)
-                        }
-                    }
-                    .font(OpenClawType.body)
-                }
-                SettingsDetailRow("Voice Mode", value: self.appModel.talkMode.gatewayTalkVoiceModeTitle)
-                SettingsDetailRow("Active Voice", value: self.gatewayTalkActiveVoiceDetail)
-                if let issue = self.gatewayTalkLastIssueDetail {
-                    SettingsDetailRow("Last Voice Issue", value: issue)
-                }
-                SettingsDetailRow("Transport", value: self.appModel.talkMode.gatewayTalkTransportLabel)
-                SettingsDetailRow("API Key", value: self.talkApiKeyStatus)
-            }
-        }
-    }
-
-    var shareSettingsCard: some View {
-        Section {
-            Toggle(isOn: self.$talkButtonEnabled) {
-                Text("Show Talk Control")
-                    .font(OpenClawType.body)
-            }
-            TextField("Default Share Instruction", text: self.$defaultShareInstruction, axis: .vertical)
-                .font(OpenClawType.body)
-                .lineLimit(2...5)
-                .textInputAutocapitalization(.sentences)
-            Button {
-                Task { await self.appModel.runSharePipelineSelfTest() }
-            } label: {
-                Label("Run Share Self-Test", systemImage: "checkmark.seal")
-                    .font(OpenClawType.body)
-            }
-        } footer: {
-            Text(self.appModel.lastShareEventText)
-                .font(OpenClawType.footnote)
-        }
-    }
-
-    var privacyAccessCard: some View {
-        Section {
-            PrivacyAccessSectionView()
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
         }
     }
 
     var diagnosticsAdvancedCard: some View {
         Section {
-            self.settingsToggle("Discovery Debug Logs", isOn: self.$discoveryDebugLogsEnabled) { enabled in
+            self.settingsToggle("Debug logs", isOn: self.$discoveryDebugLogsEnabled) { enabled in
                 self.gatewayController.setDiscoveryDebugLoggingEnabled(enabled)
             }
-            self.settingsToggle("Debug Screen Status", isOn: self.$canvasDebugStatusEnabled)
+            // The discovery status is the Discovery check's description above; this row only opens the log.
             NavigationLink {
                 GatewayDiscoveryDebugLogView()
             } label: {
-                SettingsDetailRow("Discovery Logs", value: self.gatewayController.discoveryStatusText)
+                Text("Logs").font(SettingsType.label)
             }
+        } header: {
+            SettingsSectionTitle("Discovery")
         }
     }
 
     var deviceIdentityCard: some View {
-        Section("Device") {
-            TextField("Device Name", text: self.$displayName)
-                .font(OpenClawType.body)
-            SettingsDetailRow("Instance ID", value: self.instanceId)
+        Section {
+            SettingsInputRow("Device Name") {
+                TextField(text: self.$displayName, prompt: Text(verbatim: "—").font(SettingsType.value)) {
+                    Text("Device Name").font(SettingsType.label)
+                }
+            }
+            // A value, so it sits at the trailing edge; the full ID stays selectable.
+            SettingsDetailRow("Instance ID", value: .verbatim(self.instanceId))
+                .textSelection(.enabled)
+        } header: {
+            SettingsSectionTitle("Device")
         }
     }
 
     func settingsToggle(
-        _ title: String,
+        _ title: LocalizedStringKey,
         isOn: Binding<Bool>,
         onChange: ((Bool) -> Void)? = nil) -> some View
     {
-        Toggle(isOn: isOn) {
-            Text(title)
-                .font(OpenClawType.body)
+        // Native Toggle rows can ignore visible-row taps on iOS 26; reuse the shared indicator row.
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack {
+                Text(title)
+                    .font(SettingsType.label)
+                Spacer(minLength: 8)
+                // Like the system switch, the indicator overhangs the text line instead of
+                // making the row taller than a row with a native Toggle.
+                OpenClawToggleIndicator(isOn: isOn.wrappedValue).padding(.vertical, -4)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(isOn.wrappedValue
+            ? String(localized: "On")
+            : String(localized: "Off"))
         .onChange(of: isOn.wrappedValue) { _, enabled in
             onChange?(enabled)
         }

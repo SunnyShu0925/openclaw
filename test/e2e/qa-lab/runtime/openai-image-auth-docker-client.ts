@@ -1,4 +1,3 @@
-// Openai Image Auth Docker Client script supports OpenClaw repository automation.
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -168,7 +167,7 @@ function createCodexOAuthStore() {
   } as const;
 }
 
-export async function main() {
+async function main() {
   assert(
     process.env.OPENAI_API_KEY === DIRECT_TOKEN,
     "Docker lane must expose the direct OpenAI API key",
@@ -176,9 +175,24 @@ export async function main() {
   const records: RequestRecord[] = [];
   const mock = await startMockServer(records);
   try {
-    const { buildOpenAIImageGenerationProvider } =
-      await import("../../../../dist/extensions/openai/image-generation-provider.js");
-    const provider = buildOpenAIImageGenerationProvider();
+    const providerModulePath =
+      "../../../../dist/extensions/openai/image-generation-provider.js" as string;
+    const { buildOpenAIImageGenerationProvider } = (await import(
+      providerModulePath
+    )) as typeof import("../../../../extensions/openai/image-generation-provider.js");
+    const authModulePath = "../../../../dist/plugin-sdk/provider-auth.js" as string;
+    const {
+      ensureAuthProfileStoreAsync,
+      listProfilesForProvider,
+      isProviderApiKeyConfiguredAsync,
+    } = (await import(
+      authModulePath
+    )) as typeof import("../../../../src/plugin-sdk/provider-auth.js");
+    const provider = buildOpenAIImageGenerationProvider({
+      ensureAuthProfileStoreAsync,
+      listProfilesForProvider,
+      isProviderApiKeyConfiguredAsync,
+    });
 
     const directResult = await provider.generateImage({
       provider: "openai",

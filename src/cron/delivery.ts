@@ -1,199 +1,358 @@
-/** Sends cron announce payloads and best-effort failure notifications. */
-import { sendDurableMessageBatch } from "../channels/message/runtime.js";
+import { copyReplyPayloadMetadata, type ReplyPayload } from "../auto-reply/reply-payload.js";
+import type { NormalizeReplySkipReason } from "../auto-reply/reply/normalize-reply-skip-reason.js";
+import { createMessageReceiptFromOutboundResults } from "../channels/message/receipt.js";
+import { createChannelReplyTransform } from "../channels/message/reply-transform.js";
+import {
+  durableMessageBatchMayHaveReachedRecipient,
+  sendDurableMessageBatchCore,
+} from "../channels/message/runtime.js";
+import { getLoadedChannelPluginForRead } from "../channels/plugins/registry-loaded.js";
+import { normalizeAnyChannelId } from "../channels/registry-normalize.js";
 import type { CliDeps } from "../cli/deps.types.js";
 import { createOutboundSendDeps } from "../cli/outbound-send-deps.js";
 import type { OpenClawConfig } from "../config/types.js";
+import type { TtsAutoMode } from "../config/types.tts.js";
+import { captureDeliveryQueueStateContext } from "../infra/delivery-queue-sqlite.js";
 import { formatErrorMessage } from "../infra/errors.js";
+import { outboundDeliveryQueueName } from "../infra/outbound/delivery-queue-namespaces.js";
 import { resolveAgentOutboundIdentity } from "../infra/outbound/identity.js";
+import type { OutboundSessionRoute } from "../infra/outbound/outbound-session.js";
 import { buildOutboundSessionContext } from "../infra/outbound/session-context.js";
-import { getChildLogger } from "../logging.js";
+import { hasReplyPayloadContent } from "../interactive/payload.js";
+import type { ChatRef } from "../sessions/chat-ref.js";
+import type { CronCompletionDeliveryFence } from "./delivery-attempt-fence.js";
 import {
-  resolveFailureDestination,
-  type CronFailureDeliveryPlan,
-  type CronFailureDestinationInput,
-  type CronDeliveryPlan,
-  resolveCronDeliveryPlan,
-} from "./delivery-plan.js";
+  buildDirectCronDeliveryIdempotencyKey,
+  readDirectCronDeliveryReceipt,
+  logCronDeliveryWarn,
+  maybeApplyTtsToCronPayloads,
+  retryTransientDirectCronDelivery,
+  waitForCompletedDirectCronDelivery,
+} from "./isolated-agent/delivery-dispatch-policy.js";
 import {
-  resolveDeliveryTarget,
-  type DeliveryTargetResolution,
-} from "./isolated-agent/delivery-target.js";
-import { resolveCronNotificationSessionKey } from "./session-target.js";
-import type { CronMessageChannel } from "./types.js";
+  appendCronRunInspectionLink,
+  labelCronDeliveryPayloads,
+  normalizeDirectCronDeliveryPayloads,
+} from "./isolated-agent/delivery-payload-normalization.js";
+import { createCronRunDiagnosticsFromError } from "./run-diagnostics.js";
+import { createCronExecutionId, DIRECT_CRON_DELIVERY_COMPLETION_RETENTION } from "./run-id.js";
+import type {
+  CronRunDiagnostics,
+  CronDeliveryTrace,
+  CronJob,
+  CronWebhookDeliveryOutcome,
+} from "./types.js";
+export { resolveCronDeliveryPlan } from "./delivery-plan.js";
 
-export {
-  resolveCronDeliveryPlan,
-  resolveFailureDestination,
-  type CronDeliveryPlan,
-  type CronFailureDeliveryPlan,
-  type CronFailureDestinationInput,
-};
-
-const FAILURE_NOTIFICATION_TIMEOUT_MS = 30_000;
-const cronDeliveryLogger = getChildLogger({ subsystem: "cron-delivery" });
-
-/** Channel target metadata used for cron announcements and failure notifications. */
-export type CronAnnounceTarget = {
-  channel?: string;
-  to?: string;
+type CronAnnounceTarget = {
+  channel: string;
+  to: string;
+  threadId?: string | number;
   accountId?: string;
   sessionKey?: string;
-  inheritSessionThread?: boolean;
 };
 
-type SuccessfulDeliveryTarget = Extract<DeliveryTargetResolution, { ok: true }>;
+type CronAnnounceResult =
+  | { status: "sent"; payloads: ReplyPayload[]; diagnostics?: CronRunDiagnostics }
+  | { status: "suppressed"; reason: string; skipReason?: NormalizeReplySkipReason };
 
-async function resolveCronAnnounceDelivery(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  jobId: string;
-  target: CronAnnounceTarget;
-}): Promise<
-  | {
-      ok: true;
-      resolvedTarget: SuccessfulDeliveryTarget;
-      session: ReturnType<typeof buildOutboundSessionContext>;
-      identity: ReturnType<typeof resolveAgentOutboundIdentity>;
-    }
-  | { ok: false; error: Error }
-> {
-  // Resolve the target before building outbound identity/session so send errors
-  // report the configured route, not only the cron job id.
-  const targetResolutionOptions =
-    params.target.inheritSessionThread === false ? { inheritSessionThread: false } : undefined;
-  const resolvedTarget = await resolveDeliveryTarget(
-    params.cfg,
-    params.agentId,
-    {
-      channel: params.target.channel as CronMessageChannel | undefined,
-      to: params.target.to,
-      accountId: params.target.accountId,
-      sessionKey: params.target.sessionKey,
-    },
-    targetResolutionOptions,
-  );
-
-  if (!resolvedTarget.ok) {
-    return { ok: false, error: resolvedTarget.error };
-  }
-
-  const identity = resolveAgentOutboundIdentity(params.cfg, params.agentId);
-  const session = buildOutboundSessionContext({
-    cfg: params.cfg,
-    agentId: params.agentId,
-    sessionKey: resolveCronNotificationSessionKey({
-      jobId: params.jobId,
-      sessionKey: params.target.sessionKey,
-    }),
-  });
-
-  return {
-    ok: true,
-    resolvedTarget,
-    session,
-    identity,
-  };
-}
-
-async function deliverCronAnnouncePayload(params: {
-  deps: CliDeps;
-  cfg: OpenClawConfig;
-  delivery: {
-    resolvedTarget: SuccessfulDeliveryTarget;
-    session: ReturnType<typeof buildOutboundSessionContext>;
-    identity: ReturnType<typeof resolveAgentOutboundIdentity>;
-  };
-  message: string;
-  abortSignal: AbortSignal;
-}): Promise<void> {
-  // Cron delivery is durable and non-best-effort for primary announces; partial
-  // channel failure must surface as a cron run failure.
-  const send = await sendDurableMessageBatch({
-    cfg: params.cfg,
-    channel: params.delivery.resolvedTarget.channel,
-    to: params.delivery.resolvedTarget.to,
-    accountId: params.delivery.resolvedTarget.accountId,
-    threadId: params.delivery.resolvedTarget.threadId,
-    payloads: [{ text: params.message }],
-    session: params.delivery.session,
-    identity: params.delivery.identity,
-    bestEffort: false,
-    deps: createOutboundSendDeps(params.deps),
-    signal: params.abortSignal,
-  });
-  if (send.status === "failed" || send.status === "partial_failed") {
-    throw send.error;
-  }
-}
-
-/** Sends a cron announce payload and throws if target resolution or delivery fails. */
 export async function sendCronAnnouncePayloadStrict(params: {
   deps: CliDeps;
   cfg: OpenClawConfig;
   agentId: string;
   jobId: string;
   target: CronAnnounceTarget;
-  message: string;
+  payload: ReplyPayload | ReplyPayload[];
+  admittedReasoning?: true;
+  dropReplyMedia?: true;
   abortSignal: AbortSignal;
-}): Promise<void> {
-  const delivery = await resolveCronAnnounceDelivery(params);
-  if (!delivery.ok) {
-    throw delivery.error;
-  }
-  await deliverCronAnnouncePayload({
-    deps: params.deps,
+  bestEffort?: boolean;
+  jobName?: string;
+  tts?: { auto?: TtsAutoMode };
+  inspectionUrl?: string;
+  sessionGeneration?: ChatRef;
+  transcriptRoute?: OutboundSessionRoute;
+  onTranscriptDiagnostic?: (message: string) => void;
+  completion?: {
+    job: CronJob;
+    runStartedAt: number;
+    deliveryAttemptFence: CronCompletionDeliveryFence | null;
+  };
+  onDeliveryState?: (status: CronWebhookDeliveryOutcome["status"]) => void;
+  onDeliveryReceipt?: (receipt: NonNullable<CronDeliveryTrace["receipts"]>[number]) => void;
+}): Promise<CronAnnounceResult> {
+  const delivery = params.target;
+  params.abortSignal.throwIfAborted();
+  const channelId = normalizeAnyChannelId(delivery.channel) ?? delivery.channel;
+  const transform = createChannelReplyTransform({
     cfg: params.cfg,
-    delivery,
-    message: params.message,
-    abortSignal: params.abortSignal,
+    accountId: delivery.accountId,
+    messaging: getLoadedChannelPluginForRead(channelId)?.messaging,
   });
-}
-
-/** Sends a best-effort cron failure notification, logging resolution/send failures. */
-export async function sendFailureNotificationAnnounce(
-  deps: CliDeps,
-  cfg: OpenClawConfig,
-  agentId: string,
-  jobId: string,
-  target: CronAnnounceTarget,
-  message: string,
-): Promise<void> {
-  const delivery = await resolveCronAnnounceDelivery({ cfg, agentId, jobId, target });
-
-  if (!delivery.ok) {
-    // Failure alerts must not mask the original cron run failure.
-    cronDeliveryLogger.warn(
-      { error: delivery.error.message },
-      "cron: failed to resolve failure destination target",
-    );
-    return;
+  const sourcePayloads = Array.isArray(params.payload) ? params.payload : [params.payload];
+  const normalized = normalizeDirectCronDeliveryPayloads({
+    deliveryPayloads: params.dropReplyMedia
+      ? sourcePayloads.map((source) => {
+          const {
+            mediaUrl: _url,
+            mediaUrls: _urls,
+            attachments: _attachments,
+            ...payload
+          } = source;
+          return copyReplyPayloadMetadata(source, payload);
+        })
+      : sourcePayloads,
+    channelTransform: transform ? { apply: transform } : undefined,
+  });
+  if (normalized.kind === "suppress") {
+    return { status: "suppressed", reason: normalized.reason, skipReason: normalized.reason };
   }
-
-  const abortController = new AbortController();
-  const timeout = setTimeout(() => {
-    // Failure notifications are secondary; timeout prevents a stuck channel send
-    // from extending an already-failed cron run.
-    abortController.abort();
-  }, FAILURE_NOTIFICATION_TIMEOUT_MS);
-
-  try {
-    await deliverCronAnnouncePayload({
-      deps,
-      cfg,
-      delivery,
-      message,
-      abortSignal: abortController.signal,
-    });
-  } catch (err) {
-    cronDeliveryLogger.warn(
-      {
-        err: formatErrorMessage(err),
-        channel: delivery.resolvedTarget.channel,
-        to: delivery.resolvedTarget.to,
-      },
-      "cron: failure destination announce failed",
-    );
-  } finally {
-    clearTimeout(timeout);
+  const fence = params.completion?.deliveryAttemptFence;
+  const context = fence?.standingGrantAuthority?.context;
+  const queueContext = context
+    ? {
+        stateDir: context.environment.OPENCLAW_STATE_DIR,
+        workerContext: context,
+        supervisorMode: context.environment.OPENCLAW_SUPERVISOR_MODE,
+      }
+    : captureDeliveryQueueStateContext();
+  const handle = fence?.standingGrantAuthority?.handle;
+  const cronRunReceipt = handle
+    ? {
+        receiptId: handle.receiptId,
+        storeKey: handle.storeKey,
+        jobId: handle.jobId,
+        startedAtMs: handle.startedAtMs,
+        configRevision: handle.configRevision,
+        scheduleActivatedAtMs: params.completion?.job.state.scheduleActivatedAtMs ?? null,
+      }
+    : undefined;
+  let recipientReached = false;
+  const reachRecipient = () => {
+    if (!recipientReached) {
+      recipientReached = true;
+      params.onDeliveryState?.("unknown");
+    }
+  };
+  const completedResult = (
+    receipt: Awaited<ReturnType<typeof readDirectCronDeliveryReceipt>>,
+  ): CronAnnounceResult => {
+    reachRecipient();
+    if (
+      cronRunReceipt !== undefined &&
+      receipt.cronRunReceipt?.receiptId === cronRunReceipt.receiptId &&
+      receipt.cronRunReceipt.storeKey === cronRunReceipt.storeKey &&
+      receipt.cronRunReceipt.jobId === cronRunReceipt.jobId &&
+      receipt.cronRunReceipt.startedAtMs === cronRunReceipt.startedAtMs &&
+      receipt.cronRunReceipt.configRevision === cronRunReceipt.configRevision
+    ) {
+      params.onDeliveryState?.("delivered");
+      return { status: "sent", payloads: [] };
+    }
+    return { status: "suppressed", reason: "adapter_returned_no_identity" };
+  };
+  const id = params.completion
+    ? buildDirectCronDeliveryIdempotencyKey({
+        jobId: params.jobId,
+        runStartedAt: params.completion.runStartedAt,
+        delivery,
+      })
+    : undefined;
+  const queueName = outboundDeliveryQueueName({ sessionGeneration: params.sessionGeneration });
+  if (id) {
+    try {
+      const receipt = await readDirectCronDeliveryReceipt(id, queueName, queueContext);
+      if (receipt.status === "completed") {
+        return completedResult(receipt);
+      }
+    } catch (error) {
+      if (!params.bestEffort) {
+        throw error;
+      }
+      await logCronDeliveryWarn(
+        `[cron:${params.jobId}] delivery receipt unavailable; continuing best-effort notification`,
+      );
+    }
   }
+  const prepared = params.tts
+    ? await maybeApplyTtsToCronPayloads({
+        cfg: params.cfg,
+        payloads: normalized.payload,
+        delivery,
+        agentId: params.agentId,
+        ttsAuto: params.tts.auto,
+      })
+    : normalized.payload;
+  const payloads = appendCronRunInspectionLink(
+    labelCronDeliveryPayloads(
+      prepared.filter((payload) => hasReplyPayloadContent(payload, { trimText: true })),
+      { id: params.jobId, name: params.jobName },
+      params.cfg,
+    ),
+    params.inspectionUrl,
+    channelId,
+  );
+  if (payloads.length === 0) {
+    return { status: "suppressed", reason: "empty_after_tts" };
+  }
+  const session = buildOutboundSessionContext({
+    cfg: params.cfg,
+    agentId: params.agentId,
+    sessionKey: params.target.sessionKey,
+  });
+  const identity = resolveAgentOutboundIdentity(params.cfg, params.agentId);
+  return await retryTransientDirectCronDelivery({
+    jobId: params.jobId,
+    signal: params.abortSignal,
+    shouldRetryError: () => !recipientReached,
+    run: async () => {
+      const deliveredPayloads: ReplyPayload[] = [];
+      let confirmed = false;
+      let diagnostics: CronRunDiagnostics | undefined;
+      await fence?.beforeAttempt();
+      params.abortSignal.throwIfAborted();
+      fence?.assertCurrent();
+      const result = await sendDurableMessageBatchCore(
+        {
+          cfg: params.cfg,
+          channel: delivery.channel,
+          to: delivery.to,
+          accountId: delivery.accountId,
+          threadId: delivery.threadId,
+          payloads,
+          session,
+          // Media paths still named in the text resolve against Gateway-managed media only.
+          ...(params.dropReplyMedia ? { mediaAccess: { localRoots: [] } } : {}),
+          transcriptRoute: params.transcriptRoute,
+          onTranscriptDiagnostic: params.onTranscriptDiagnostic,
+          ...(params.completion
+            ? {
+                transcriptProvenance: {
+                  kind: "cron" as const,
+                  jobId: params.jobId,
+                  runId: createCronExecutionId(params.jobId, params.completion.runStartedAt),
+                },
+              }
+            : {}),
+          assertTranscriptCurrent: fence?.assertCurrent,
+          identity,
+          bestEffort: params.bestEffort === true,
+          durability: params.bestEffort === true ? "best_effort" : "required",
+          ...(id
+            ? {
+                deliveryIntentId: id,
+                reusePendingDeliveryIntent: true,
+                completionRetention: DIRECT_CRON_DELIVERY_COMPLETION_RETENTION,
+              }
+            : {}),
+          deps: createOutboundSendDeps(params.deps),
+          signal: params.abortSignal,
+          assertDirectAdapterHandoff: fence?.assertCurrent,
+          onPlatformSendDispatch: async () => {
+            if (!recipientReached) {
+              params.onDeliveryState?.("unknown");
+            }
+          },
+          onPayloadDeliveryOutcome: (outcome) => {
+            if (outcome.status === "sent") {
+              reachRecipient();
+            }
+          },
+          onDeliveredPayload: ({ hookContent, ...payload }) =>
+            deliveredPayloads.push({ ...payload, spokenText: hookContent }),
+          onDeliveryResult: (deliveryResult) => {
+            if (params.onDeliveryReceipt) {
+              const receipt = createMessageReceiptFromOutboundResults({
+                results: [deliveryResult],
+              });
+              for (const part of receipt.parts) {
+                params.onDeliveryReceipt({
+                  channel: part.raw?.channel ?? deliveryResult.channel,
+                  to: part.raw?.target?.id ?? deliveryResult.target?.id ?? delivery.to,
+                  accountId: delivery.accountId,
+                  threadId: part.threadId ?? delivery.threadId,
+                  messageId: part.platformMessageId,
+                });
+              }
+            }
+            reachRecipient();
+          },
+        },
+        undefined,
+        queueContext,
+        params.sessionGeneration,
+        params.admittedReasoning,
+        (batchConfirmed, bookkeepingError) => {
+          if (bookkeepingError !== undefined) {
+            diagnostics = createCronRunDiagnosticsFromError(
+              "delivery",
+              formatErrorMessage(bookkeepingError),
+              { severity: "warn" },
+            );
+            return;
+          }
+          confirmed = batchConfirmed;
+          if (confirmed) {
+            params.onDeliveryState?.("delivered");
+          }
+        },
+        cronRunReceipt,
+      );
+      if (durableMessageBatchMayHaveReachedRecipient(result)) {
+        reachRecipient();
+      } else if (!recipientReached) {
+        params.onDeliveryState?.("not-delivered");
+      }
+      if ((result.status === "failed" || result.status === "partial_failed") && confirmed) {
+        return {
+          status: "sent",
+          payloads: deliveredPayloads,
+          diagnostics: createCronRunDiagnosticsFromError(
+            "delivery",
+            formatErrorMessage(result.error),
+            { severity: "warn" },
+          ),
+        };
+      }
+      if (result.status === "failed" && id) {
+        const receipt = await waitForCompletedDirectCronDelivery({
+          id,
+          queueName,
+          context: queueContext,
+          signal: params.abortSignal,
+        });
+        if (receipt) {
+          return completedResult(receipt);
+        }
+      }
+      if (result.status === "failed" || result.status === "partial_failed") {
+        throw result.error;
+      }
+      if (result.status === "sent") {
+        if (!confirmed) {
+          throw new Error(
+            "The full automation result could not be confirmed as delivered. Check the destination before running the automation again to avoid duplicate messages.",
+          );
+        }
+        return {
+          status: "sent",
+          payloads: deliveredPayloads,
+          ...(diagnostics ? { diagnostics } : {}),
+        };
+      }
+      if (
+        id &&
+        (result.reason === "no_visible_result" || result.reason === "adapter_returned_no_identity")
+      ) {
+        const receipt = await readDirectCronDeliveryReceipt(id, queueName, queueContext);
+        if (receipt.status === "completed") {
+          return completedResult(receipt);
+        }
+      }
+      return {
+        status: "suppressed",
+        reason: recipientReached ? "adapter_returned_no_identity" : result.reason,
+      };
+    },
+  });
 }

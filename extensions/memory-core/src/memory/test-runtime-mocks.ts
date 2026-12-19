@@ -1,14 +1,25 @@
-// Memory Core plugin module implements test runtime mocks behavior.
-import { vi } from "vitest";
+import { afterAll, beforeAll, vi } from "vitest";
+import { configureMemoryCoreStateForTests, resetMemoryCoreStateForTests } from "../test-helpers.js";
 
-// Unit tests: avoid importing the real chokidar implementation (native fsevents, etc.).
-vi.mock("chokidar", () => ({
-  default: {
-    watch: () => ({ on: () => {}, close: async () => {} }),
-  },
-  watch: () => ({ on: () => {}, close: async () => {} }),
-}));
+vi.mock("openclaw/plugin-sdk/file-access-runtime", async (original) => {
+  const { createMemoryObservationHarness } = await import("./watcher-test-support.js");
+  return {
+    ...(await original<typeof import("openclaw/plugin-sdk/file-access-runtime")>()),
+    watch: createMemoryObservationHarness().watch,
+  };
+});
 
-vi.mock("./sqlite-vec.js", () => ({
-  loadSqliteVecExtension: async () => ({ ok: false, error: "sqlite-vec disabled in tests" }),
-}));
+vi.mock("./local-file-watcher.js", async (original) => {
+  const watcher = await import("./file-watcher.js");
+  return {
+    ...(await original<typeof import("./local-file-watcher.js")>()),
+    LocalMemoryFileWatcher: watcher.MemoryFileWatcher,
+  };
+});
+
+beforeAll(async () => {
+  await configureMemoryCoreStateForTests();
+});
+afterAll(() => {
+  resetMemoryCoreStateForTests();
+});

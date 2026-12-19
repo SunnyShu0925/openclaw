@@ -1,54 +1,32 @@
-// Mattermost plugin module implements monitor websocket behavior.
 import { randomUUID } from "node:crypto";
 import { safeParseJsonWithSchema, safeParseWithSchema } from "openclaw/plugin-sdk/extension-shared";
+import { channelReadyPatch } from "openclaw/plugin-sdk/gateway-runtime";
 import {
-  captureWsEvent,
+  captureWsEventAsync,
   createDebugProxyWebSocketAgent,
   resolveDebugProxySettings,
 } from "openclaw/plugin-sdk/proxy-capture";
-import WebSocket from "ws";
+import { rawDataToString } from "openclaw/plugin-sdk/webhook-ingress";
+import { type RawData, WebSocket } from "openclaw/plugin-sdk/websocket-runtime";
 import { z } from "zod";
 import { MattermostPostSchema, type MattermostPost } from "./client.js";
-import { rawDataToString } from "./monitor-helpers.js";
 import type { ChannelAccountSnapshot, RuntimeEnv } from "./runtime-api.js";
 
-export type MattermostEventPayload = {
-  event?: string;
-  data?: {
-    post?: string | MattermostPost;
-    reaction?: string | Record<string, unknown>;
-    channel_id?: string;
-    channel_name?: string;
-    channel_display_name?: string;
-    channel_type?: string;
-    sender_name?: string;
-    team_id?: string;
-  };
-  broadcast?: {
-    channel_id?: string;
-    team_id?: string;
-    user_id?: string;
-  };
-};
+export type MattermostEventPayload = z.infer<typeof MattermostEventPayloadSchema>;
 
-export type MattermostWebSocketLike = {
-  on(event: "open", listener: () => void): void;
-  on(event: "message", listener: (data: WebSocket.RawData) => void | Promise<void>): void;
-  on(event: "pong", listener: (data: Buffer) => void): void;
-  on(event: "close", listener: (code: number, reason: Buffer) => void): void;
-  on(event: "error", listener: (err: unknown) => void): void;
-  ping(): void;
-  send(data: string): void;
-  close(): void;
-  terminate(): void;
-};
-
-export type MattermostWebSocketFactory = (url: string) => MattermostWebSocketLike;
+const MATTERMOST_WEBSOCKET_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MATTERMOST_WEBSOCKET_HANDSHAKE_TIMEOUT_MS = 30_000;
+const MATTERMOST_WEBSOCKET_AUTH_TIMEOUT_MS = 30_000;
+const MATTERMOST_WEBSOCKET_HEALTH_CHECK_INTERVAL_MS = 30_000;
+const MATTERMOST_WEBSOCKET_PING_INTERVAL_MS = 30_000;
+const MATTERMOST_WEBSOCKET_PONG_TIMEOUT_MS = 10_000;
 const MattermostEventPayloadSchema = z.object({
   event: z.string().optional(),
+  status: z.string().optional(),
+  seq_reply: z.number().optional(),
   data: z
     .object({
-      post: z.union([z.string(), MattermostPostSchema]).optional(),
+      post: z.unknown().optional(),
       reaction: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
       channel_id: z.string().optional(),
       channel_name: z.string().optional(),
@@ -65,27 +43,17 @@ const MattermostEventPayloadSchema = z.object({
       user_id: z.string().optional(),
     })
     .optional(),
-}) as z.ZodType<MattermostEventPayload>;
+});
 
-function parseMattermostEventPayload(raw: string): MattermostEventPayload | null {
+export function parseMattermostEventPayload(raw: string): MattermostEventPayload | null {
   return safeParseJsonWithSchema(MattermostEventPayloadSchema, raw);
 }
 
-function parseMattermostPost(value: unknown): MattermostPost | null {
+export function parseMattermostPost(value: unknown): MattermostPost | null {
   if (typeof value === "string") {
     return safeParseJsonWithSchema(MattermostPostSchema, value);
   }
   return safeParseWithSchema(MattermostPostSchema, value);
-}
-
-export class WebSocketClosedBeforeOpenError extends Error {
-  constructor(
-    public readonly code: number,
-    public readonly reason?: string,
-  ) {
-    super(`websocket closed before open (code ${code})`);
-    this.name = "WebSocketClosedBeforeOpenError";
-  }
 }
 
 type CreateMattermostConnectOnceOpts = {
@@ -95,113 +63,70 @@ type CreateMattermostConnectOnceOpts = {
   statusSink?: (patch: Partial<ChannelAccountSnapshot>) => void;
   runtime: RuntimeEnv;
   nextSeq: () => number;
-  onPosted: (post: MattermostPost, payload: MattermostEventPayload) => Promise<void>;
-  onReaction?: (payload: MattermostEventPayload) => Promise<void>;
-  webSocketFactory?: MattermostWebSocketFactory;
-  /**
-   * Called periodically to check whether the bot account has been modified
-   * (e.g. disabled then re-enabled) since the WebSocket was opened.
-   * Returns the bot's current `update_at` timestamp.  When it differs from
-   * the value recorded at connect time, the connection is terminated so the
-   * reconnect loop can establish a fresh one.
-   */
-  getBotUpdateAt?: () => Promise<number>;
-  healthCheckIntervalMs?: number;
-  pingIntervalMs?: number;
-  pongTimeoutMs?: number;
+  onPosted: (rawEvent: string) => Promise<void>;
+  onEdited?: (post: MattermostPost) => void;
+  onReaction: (payload: MattermostEventPayload) => Promise<void>;
+  getBotUpdateAt: () => Promise<number>;
 };
-
-const defaultMattermostWebSocketFactory: MattermostWebSocketFactory = (url) => {
-  const agent = createDebugProxyWebSocketAgent(resolveDebugProxySettings());
-  return new WebSocket(url, agent ? { agent } : undefined) as MattermostWebSocketLike;
-};
-
-function parsePostedPayload(
-  payload: MattermostEventPayload,
-): { payload: MattermostEventPayload; post: MattermostPost } | null {
-  if (payload.event !== "posted") {
-    return null;
-  }
-  const postData = payload.data?.post;
-  if (!postData) {
-    return null;
-  }
-  const post = parseMattermostPost(postData);
-  if (!post) {
-    return null;
-  }
-  return { payload, post };
-}
 
 export function createMattermostConnectOnce(
   opts: CreateMattermostConnectOnceOpts,
 ): () => Promise<void> {
-  const webSocketFactory = opts.webSocketFactory ?? defaultMattermostWebSocketFactory;
-  const healthCheckIntervalMs = opts.healthCheckIntervalMs ?? 30_000;
-  const pingIntervalMs = opts.pingIntervalMs ?? 30_000;
-  const pongTimeoutMs = opts.pongTimeoutMs ?? 10_000;
   return async () => {
     const flowId = randomUUID();
-    const ws = webSocketFactory(opts.wsUrl);
+    const captureEvent = (
+      event: Omit<Parameters<typeof captureWsEventAsync>[0], "url" | "flowId">,
+    ) => {
+      void captureWsEventAsync({
+        ...event,
+        url: opts.wsUrl,
+        flowId,
+        meta: { subsystem: "mattermost-websocket", ...event.meta },
+      }).catch(() => {});
+    };
+    const agent = createDebugProxyWebSocketAgent(resolveDebugProxySettings());
+    const ws = new WebSocket(opts.wsUrl, {
+      maxPayload: MATTERMOST_WEBSOCKET_MAX_PAYLOAD_BYTES,
+      handshakeTimeout: MATTERMOST_WEBSOCKET_HANDSHAKE_TIMEOUT_MS,
+      ...(agent ? { agent } : {}),
+    });
     const onAbort = () => ws.terminate();
     opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
-    const getBotUpdateAt = opts.getBotUpdateAt;
 
     try {
       return await new Promise<void>((resolve, reject) => {
         let opened = false;
-        let settled = false;
-        let healthCheckEnabled = getBotUpdateAt != null;
-        let healthCheckInFlight = false;
+        let authenticated = false;
+        let stopped = false;
         let healthCheckTimer: ReturnType<typeof setTimeout> | undefined;
-        let protocolKeepaliveEnabled = true;
         let protocolPingTimer: ReturnType<typeof setTimeout> | undefined;
         let protocolPongTimer: ReturnType<typeof setTimeout> | undefined;
         let initialUpdateAt: number | undefined;
-
-        const clearTimers = () => {
-          if (healthCheckTimer !== undefined) {
-            clearTimeout(healthCheckTimer);
-            healthCheckTimer = undefined;
-          }
-          if (protocolPingTimer !== undefined) {
-            clearTimeout(protocolPingTimer);
-            protocolPingTimer = undefined;
-          }
-          if (protocolPongTimer !== undefined) {
-            clearTimeout(protocolPongTimer);
-            protocolPongTimer = undefined;
-          }
-        };
+        let authenticationSeq: number | undefined;
+        let authTimer: ReturnType<typeof setTimeout> | undefined;
 
         const stopHealthChecks = () => {
-          healthCheckEnabled = false;
-          protocolKeepaliveEnabled = false;
-          clearTimers();
+          stopped = true;
+          clearTimeout(healthCheckTimer);
+          clearTimeout(authTimer);
+          clearTimeout(protocolPingTimer);
+          clearTimeout(protocolPongTimer);
         };
 
         const sendProtocolPing = () => {
-          if (!protocolKeepaliveEnabled || settled) {
+          if (stopped) {
             return;
           }
-          if (protocolPongTimer !== undefined) {
-            clearTimeout(protocolPongTimer);
-          }
+          clearTimeout(protocolPongTimer);
           protocolPongTimer = setTimeout(() => {
             protocolPongTimer = undefined;
-            if (!protocolKeepaliveEnabled || settled) {
-              return;
-            }
             opts.runtime.error?.("mattermost websocket pong timeout — reconnecting");
             stopHealthChecks();
             ws.terminate();
-          }, pongTimeoutMs);
+          }, MATTERMOST_WEBSOCKET_PONG_TIMEOUT_MS);
           try {
             ws.ping();
           } catch (err) {
-            if (!protocolKeepaliveEnabled || settled) {
-              return;
-            }
             opts.runtime.error?.(`mattermost websocket ping failed: ${String(err)}`);
             stopHealthChecks();
             ws.terminate();
@@ -209,33 +134,32 @@ export function createMattermostConnectOnce(
         };
 
         const scheduleProtocolPing = () => {
-          if (!protocolKeepaliveEnabled || settled || protocolPingTimer !== undefined) {
+          if (stopped || protocolPingTimer !== undefined) {
             return;
           }
           protocolPingTimer = setTimeout(() => {
             protocolPingTimer = undefined;
             sendProtocolPing();
-          }, pingIntervalMs);
+          }, MATTERMOST_WEBSOCKET_PING_INTERVAL_MS);
         };
 
         const scheduleHealthCheck = () => {
-          if (!getBotUpdateAt || !healthCheckEnabled || settled || healthCheckInFlight) {
+          if (stopped) {
             return;
           }
           healthCheckTimer = setTimeout(() => {
             healthCheckTimer = undefined;
             void runHealthCheck();
-          }, healthCheckIntervalMs);
+          }, MATTERMOST_WEBSOCKET_HEALTH_CHECK_INTERVAL_MS);
         };
 
         const runHealthCheck = async () => {
-          if (!getBotUpdateAt || !healthCheckEnabled || settled || healthCheckInFlight) {
+          if (stopped) {
             return;
           }
-          healthCheckInFlight = true;
           try {
-            const current = await getBotUpdateAt();
-            if (!healthCheckEnabled || settled) {
+            const current = await opts.getBotUpdateAt();
+            if (stopped) {
               return;
             }
             if (initialUpdateAt === undefined) {
@@ -250,7 +174,7 @@ export function createMattermostConnectOnce(
               ws.terminate();
             }
           } catch (err) {
-            if (!healthCheckEnabled || settled) {
+            if (stopped) {
               return;
             }
             const label =
@@ -259,95 +183,71 @@ export function createMattermostConnectOnce(
                 : "mattermost: health check error";
             opts.runtime.error?.(`${label}: ${String(err)}`);
           } finally {
-            healthCheckInFlight = false;
             scheduleHealthCheck();
           }
         };
 
-        const resolveOnce = () => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          stopHealthChecks();
-          resolve();
-        };
-        const rejectOnce = (error: Error) => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          stopHealthChecks();
-          reject(error);
-        };
-
         ws.on("open", () => {
           opened = true;
-          captureWsEvent({
-            url: opts.wsUrl,
+          captureEvent({
             direction: "local",
             kind: "ws-open",
-            flowId,
-            meta: { subsystem: "mattermost-websocket" },
           });
           opts.statusSink?.({
             connected: true,
-            lastConnectedAt: Date.now(),
-            lastError: null,
+            lifecycle: "starting",
           });
+          authenticationSeq = opts.nextSeq();
           const authPayload = JSON.stringify({
-            seq: opts.nextSeq(),
+            seq: authenticationSeq,
             action: "authentication_challenge",
             data: { token: opts.botToken },
           });
-          captureWsEvent({
-            url: opts.wsUrl,
+          captureEvent({
             direction: "outbound",
             kind: "ws-frame",
-            flowId,
             payload: authPayload,
-            meta: { subsystem: "mattermost-websocket", eventType: "authentication_challenge" },
+            meta: { eventType: "authentication_challenge" },
           });
           ws.send(authPayload);
+          authTimer = setTimeout(() => {
+            authTimer = undefined;
+            opts.runtime.error?.("mattermost websocket authentication timed out — reconnecting");
+            stopHealthChecks();
+            ws.terminate();
+          }, MATTERMOST_WEBSOCKET_AUTH_TIMEOUT_MS);
           scheduleProtocolPing();
 
-          // Periodically check if the bot account was modified (e.g. disable/enable).
-          // After such a cycle the WebSocket silently stops delivering events even
-          // though the connection itself stays alive.  Comparing update_at detects
-          // this reliably regardless of how quickly the cycle happens.
-          if (getBotUpdateAt) {
-            // Use a recursive timeout so only one REST poll can be in flight at a time.
-            void runHealthCheck();
-          }
+          void runHealthCheck();
         });
 
         ws.on("pong", () => {
-          if (protocolPongTimer !== undefined) {
-            clearTimeout(protocolPongTimer);
-            protocolPongTimer = undefined;
-          }
+          clearTimeout(protocolPongTimer);
+          protocolPongTimer = undefined;
           scheduleProtocolPing();
         });
 
-        ws.on("message", async (data) => {
-          captureWsEvent({
-            url: opts.wsUrl,
+        const onMessage = async (data: RawData) => {
+          const raw = rawDataToString(data);
+          captureEvent({
             direction: "inbound",
             kind: "ws-frame",
-            flowId,
-            payload: Buffer.from(rawDataToString(data)),
-            meta: { subsystem: "mattermost-websocket" },
+            payload: Buffer.from(raw),
           });
-          const raw = rawDataToString(data);
           const payload = parseMattermostEventPayload(raw);
           if (!payload) {
             return;
           }
 
+          if (payload.status === "OK" && payload.seq_reply === authenticationSeq) {
+            authenticated = true;
+            clearTimeout(authTimer);
+            authTimer = undefined;
+            opts.statusSink?.(channelReadyPatch());
+            return;
+          }
+
           if (payload.event === "reaction_added" || payload.event === "reaction_removed") {
-            if (!opts.onReaction) {
-              return;
-            }
             try {
               await opts.onReaction(payload);
             } catch (err) {
@@ -356,58 +256,77 @@ export function createMattermostConnectOnce(
             return;
           }
 
+          if (payload.event === "post_edited") {
+            const post = parseMattermostPost(payload.data?.post);
+            if (post) {
+              opts.onEdited?.(post);
+            }
+            return;
+          }
           if (payload.event !== "posted") {
             return;
           }
-          const parsed = parsePostedPayload(payload);
-          if (!parsed) {
-            return;
-          }
           try {
-            await opts.onPosted(parsed.post, parsed.payload);
+            await opts.onPosted(raw);
           } catch (err) {
-            opts.runtime.error?.(`mattermost handler failed: ${String(err)}`);
+            opts.runtime.error?.(
+              `mattermost durable admission failed; terminating websocket: ${String(err)}`,
+            );
+            ws.terminate();
           }
+        };
+        ws.on("message", (data) => {
+          void onMessage(data);
         });
 
         ws.on("close", (code, reason) => {
-          captureWsEvent({
-            url: opts.wsUrl,
+          captureEvent({
             direction: "local",
             kind: "ws-close",
-            flowId,
             closeCode: code,
             payload: reason,
-            meta: { subsystem: "mattermost-websocket" },
           });
           stopHealthChecks();
-          const message = reasonToString(reason);
+          const message = reason.toString("utf8");
           opts.statusSink?.({
             connected: false,
+            lifecycle: "recovering",
             lastDisconnect: {
               at: Date.now(),
               status: code,
               error: message || undefined,
             },
           });
-          if (opened) {
-            resolveOnce();
+          if (opened && authenticated) {
+            resolve();
             return;
           }
-          rejectOnce(new WebSocketClosedBeforeOpenError(code, message || undefined));
+          const error = new Error(
+            opened
+              ? `websocket closed before authentication completed (code ${code}) — either the bot token was rejected or the connection dropped (server restart, proxy reset); check the Mattermost bot token if this repeats`
+              : `websocket closed before open (code ${code})`,
+          );
+          reject(
+            Object.assign(error, {
+              code,
+              reason: message || undefined,
+              name: opened
+                ? "WebSocketClosedBeforeAuthenticationError"
+                : "WebSocketClosedBeforeOpenError",
+            }),
+          );
         });
 
         ws.on("error", (err) => {
-          captureWsEvent({
-            url: opts.wsUrl,
+          captureEvent({
             direction: "local",
             kind: "error",
-            flowId,
             errorText: String(err),
-            meta: { subsystem: "mattermost-websocket" },
           });
           opts.runtime.error?.(`mattermost websocket error: ${String(err)}`);
           opts.statusSink?.({
+            connected: false,
+            lifecycle: "recovering",
             lastError: String(err),
           });
           try {
@@ -419,14 +338,4 @@ export function createMattermostConnectOnce(
       opts.abortSignal?.removeEventListener("abort", onAbort);
     }
   };
-}
-
-function reasonToString(reason: Buffer | string | undefined): string {
-  if (!reason) {
-    return "";
-  }
-  if (typeof reason === "string") {
-    return reason;
-  }
-  return reason.length > 0 ? reason.toString("utf8") : "";
 }

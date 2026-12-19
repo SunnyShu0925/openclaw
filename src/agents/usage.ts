@@ -1,23 +1,40 @@
-/**
- * Token usage normalization helpers.
- * Converts provider-specific usage shapes into OpenClaw's normalized input,
- * output, cache, reasoning, and total token accounting fields.
- */
-import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import {
+  asFiniteNumber,
+  asNonNegativeFiniteNumber,
+  asPositiveFiniteNumber,
+} from "@openclaw/normalization-core/number-coercion";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { createZeroUsage } from "../../packages/ai/src/utils/usage.js";
+import type { Usage } from "../llm/types.js";
 
-export type ContextUsage =
-  | { state: "available"; promptTokens: number; totalTokens: number }
-  | { state: "unavailable" };
+export type ContextUsage = NonNullable<Usage["contextUsage"]>;
 
-/** Provider/SDK usage payload variants accepted by usage normalization. */
-export type UsageLike = {
+export const USAGE_COST_COMPONENTS = ["input", "output", "cacheRead", "cacheWrite"] as const;
+
+export const COMPACTION_ATTEMPT_CUSTOM_TYPE = "openclaw.compaction-attempt";
+
+type PromptTokenDetails = {
+  cached_tokens?: number;
+  cache_write_tokens?: number;
+  cache_creation_input_tokens?: number;
+};
+
+type UsageTokenFields = {
   input?: number;
   output?: number;
   cacheRead?: number;
   cacheWrite?: number;
+  cacheWrite1h?: number;
+  cacheWrite5m?: number;
+  cacheTelemetry?: Usage["cacheTelemetry"];
+  cacheUnmeasuredInput?: number;
   contextUsage?: ContextUsage;
+  usageReport?: Usage["usageReport"];
+  reasoningTokens?: number;
   total?: number;
-  // Common alternates across providers/SDKs.
+};
+
+export type UsageLike = UsageTokenFields & {
   inputTokens?: number;
   outputTokens?: number;
   promptTokens?: number;
@@ -28,88 +45,45 @@ export type UsageLike = {
   completion_tokens?: number;
   cache_read_input_tokens?: number;
   cache_creation_input_tokens?: number;
-  reasoningTokens?: number;
+  cache_creation?: { ephemeral_1h_input_tokens?: number };
   reasoning_tokens?: number;
   completion_tokens_details?: { reasoning_tokens?: number };
-  output_tokens_details?: { reasoning_tokens?: number };
-  // Moonshot/Kimi uses cached_tokens for cache read count (explicit caching API).
+  output_tokens_details?: { reasoning_tokens?: number; thinking_tokens?: number };
   cached_tokens?: number;
-  // OpenAI Responses reports cached prompt reuse here.
-  input_tokens_details?: { cached_tokens?: number };
-  // Kimi K2 uses prompt_tokens_details.cached_tokens for automatic prefix caching.
-  prompt_tokens_details?: { cached_tokens?: number };
-  // Some agents/logs emit alternate naming.
+  input_tokens_details?: PromptTokenDetails;
+  prompt_tokens_details?: PromptTokenDetails;
+  cached_input_tokens?: number;
+  cache_write_input_tokens?: number;
+  cached?: number;
   totalTokens?: number;
   total_tokens?: number;
   cache_read?: number;
   cache_write?: number;
-  // llama.cpp-style streamed completion metadata.
   prompt_n?: number;
   predicted_n?: number;
   timings?: {
     prompt_n?: number;
     predicted_n?: number;
   };
+  cost?: Partial<Usage["cost"]>;
 };
 
-/** Normalized token counts used by runtime accounting. */
-export type NormalizedUsage = {
-  input?: number;
-  output?: number;
-  cacheRead?: number;
-  cacheWrite?: number;
-  contextUsage?: ContextUsage;
-  reasoningTokens?: number;
-  total?: number;
+export type NormalizedUsage = UsageTokenFields & {
+  cost?: Pick<Usage["cost"], "total" | "totalOrigin"> &
+    Partial<Pick<Usage["cost"], "input" | "output" | "cacheRead" | "cacheWrite">>;
+  costStatus?: "complete" | "unavailable";
 };
 
-/** OpenAI chat-completions compatible usage shape. */
-export type OpenAiChatCompletionsUsage = {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-  prompt_tokens_details?: { cached_tokens: number };
-  completion_tokens_details?: { reasoning_tokens: number };
-};
+export type OpenAiChatCompletionsUsage = ReturnType<typeof toOpenAiChatCompletionsUsage>;
 
-/** Assistant usage snapshot with token counts and computed cost buckets. */
-export type AssistantUsageSnapshot = {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  contextUsage?: ContextUsage;
-  totalTokens: number;
-  cost: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    total: number;
-  };
-};
+export type AssistantUsageSnapshot = Usage;
 
-/** Build a zeroed assistant usage snapshot. */
 export function makeZeroUsageSnapshot(): AssistantUsageSnapshot {
-  return {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      total: 0,
-    },
-  };
+  return createZeroUsage();
 }
 
-/** Return true when any normalized usage bucket is positive. */
 export function hasNonzeroUsage(usage?: NormalizedUsage | null): usage is NormalizedUsage {
-  if (!usage) {
+  if (!usage || usage.usageReport?.state === "unavailable") {
     return false;
   }
   return (
@@ -127,32 +101,132 @@ export function hasNonzeroUsage(usage?: NormalizedUsage | null): usage is Normal
   );
 }
 
+export function hasBillableUsage(usage?: NormalizedUsage | null): usage is NormalizedUsage {
+  return (
+    usage?.usageReport?.state !== "unavailable" &&
+    (usage?.usageReport?.state === "available" ||
+      usage?.cost !== undefined ||
+      hasNonzeroUsage(usage))
+  );
+}
+
+export function hasRecordedUsageCost(value: unknown): boolean {
+  const cost = asOptionalRecord(value);
+  const total = asFiniteNumber(cost?.total);
+  return (
+    total !== undefined &&
+    total >= 0 &&
+    (total > 0 ||
+      cost?.totalOrigin === "provider-billed" ||
+      USAGE_COST_COMPONENTS.some((key) => (asFiniteNumber(cost?.[key]) ?? 0) !== 0))
+  );
+}
+
+export function hasObservedModelUsage(usage?: NormalizedUsage | null): usage is NormalizedUsage {
+  return (
+    usage?.usageReport !== undefined || hasRecordedUsageCost(usage?.cost) || hasNonzeroUsage(usage)
+  );
+}
+
 const normalizeTokenCount = (value: unknown): number | undefined => {
   const numeric = asFiniteNumber(value);
-  if (numeric === undefined) {
-    return undefined;
-  }
-  if (numeric <= 0) {
-    return 0;
-  }
-  return Math.min(Math.trunc(numeric), Number.MAX_SAFE_INTEGER);
+  return numeric === undefined
+    ? undefined
+    : Math.min(Math.max(0, Math.trunc(numeric)), Number.MAX_SAFE_INTEGER);
 };
 
-/** Normalize provider-specific token usage fields into OpenClaw usage buckets. */
+export function normalizeContextUsage(value: unknown): ContextUsage | undefined {
+  const raw = asOptionalRecord(value);
+  if (raw?.state !== "available") {
+    return raw?.state === "unavailable" ? { state: "unavailable" } : undefined;
+  }
+  const promptTokens = normalizeTokenCount(raw.promptTokens);
+  const totalTokens = normalizeTokenCount(raw.totalTokens);
+  return promptTokens !== undefined && totalTokens !== undefined && totalTokens >= promptTokens
+    ? { state: "available", promptTokens, totalTokens }
+    : undefined;
+}
+
+// Only calls with prompt tokens can change the coverage of a nonempty
+// prompt. A reported zero or output-only call still owns its costs and usage.
+export function mergeCacheTelemetry(
+  current: UsageTokenFields,
+  call: UsageTokenFields,
+): UsageTokenFields["cacheTelemetry"] {
+  const priorPrompt = derivePromptTokens(current) !== undefined;
+  const nextPrompt = derivePromptTokens(call) !== undefined;
+  if (priorPrompt !== nextPrompt) {
+    return nextPrompt ? call.cacheTelemetry : current.cacheTelemetry;
+  }
+  if (
+    current.cacheTelemetry?.state === "unavailable" ||
+    call.cacheTelemetry?.state === "unavailable"
+  ) {
+    return { state: "unavailable" };
+  }
+  if (priorPrompt && (!current.cacheTelemetry || !call.cacheTelemetry)) {
+    return undefined;
+  }
+  return current.cacheTelemetry ?? call.cacheTelemetry;
+}
+
+// A missing read is different from a measured zero. A prior aggregate can
+// already include measured calls, so carry its exact gap through nested sums.
+export function unmeasuredCacheInput(usage: UsageTokenFields): number {
+  if (usage.cacheTelemetry?.state === "unavailable") {
+    return usage.cacheUnmeasuredInput ?? (usage.input ?? 0) + (usage.cacheWrite ?? 0);
+  }
+  return usage.cacheRead === undefined && !usage.cacheTelemetry
+    ? (usage.input ?? 0) + (usage.cacheWrite ?? 0)
+    : 0;
+}
+
+export function cacheCoverageFields(
+  usage: Pick<UsageTokenFields, "input" | "cacheRead" | "cacheWrite">,
+  unmeasured: number,
+) {
+  if (!unmeasured) {
+    return {};
+  }
+  const prompt = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+  return {
+    cacheTelemetry: { state: "unavailable" as const },
+    ...(unmeasured < prompt ? { cacheUnmeasuredInput: unmeasured } : {}),
+  };
+}
+
 export function normalizeUsage(raw?: UsageLike | null): NormalizedUsage | undefined {
   if (!raw) {
     return undefined;
   }
-
+  if (raw.usageReport?.state === "unavailable") {
+    return { usageReport: { state: "unavailable" }, contextUsage: { state: "unavailable" } };
+  }
   const cacheRead = normalizeTokenCount(
     raw.cacheRead ??
       raw.cache_read ??
       raw.cache_read_input_tokens ??
+      raw.cached_input_tokens ??
+      raw.cached ??
       raw.cached_tokens ??
       raw.input_tokens_details?.cached_tokens ??
       raw.prompt_tokens_details?.cached_tokens,
   );
+  const cacheWrite = normalizeTokenCount(
+    raw.cacheWrite ??
+      raw.cache_write ??
+      raw.cache_creation_input_tokens ??
+      raw.cache_write_input_tokens ??
+      raw.input_tokens_details?.cache_write_tokens ??
+      raw.prompt_tokens_details?.cache_write_tokens ??
+      raw.prompt_tokens_details?.cache_creation_input_tokens,
+  );
+  const cacheWrite1h = normalizeTokenCount(
+    raw.cacheWrite1h ?? raw.cache_creation?.ephemeral_1h_input_tokens,
+  );
+  const cacheWrite5m = normalizeTokenCount(raw.cacheWrite5m);
 
+  const directInput = asFiniteNumber(raw.input);
   const rawInputValue =
     raw.input ??
     raw.inputTokens ??
@@ -162,20 +236,26 @@ export function normalizeUsage(raw?: UsageLike | null): NormalizedUsage | undefi
     raw.prompt_n ??
     raw.timings?.prompt_n;
 
-  const usesOpenAIStylePromptTotals =
+  const cliCacheReadIncludedInInput =
+    raw.cached_input_tokens !== undefined || raw.cached !== undefined;
+  const openAiCacheReadIncludedInInput =
     raw.cached_tokens !== undefined ||
     raw.input_tokens_details?.cached_tokens !== undefined ||
     raw.prompt_tokens_details?.cached_tokens !== undefined;
+  const cacheWriteIncludedInInput =
+    raw.cache_write_input_tokens !== undefined ||
+    raw.input_tokens_details?.cache_write_tokens !== undefined ||
+    raw.prompt_tokens_details?.cache_write_tokens !== undefined ||
+    raw.prompt_tokens_details?.cache_creation_input_tokens !== undefined;
 
-  // Some providers (shared model runtime OpenAI-format) pre-subtract cached_tokens from
-  // prompt/input totals upstream, while OpenAI-style prompt/input aliases
-  // include cached tokens in the reported prompt total. Normalize both cases
-  // to uncached input tokens so downstream prompt-token math does not double-
-  // count cache reads.
   const rawInput = asFiniteNumber(rawInputValue);
+  const subtractCacheRead =
+    openAiCacheReadIncludedInInput || (directInput === undefined && cliCacheReadIncludedInInput);
   const normalizedInput =
-    rawInput !== undefined && usesOpenAIStylePromptTotals && cacheRead !== undefined
-      ? rawInput - cacheRead
+    rawInput !== undefined
+      ? rawInput -
+        (subtractCacheRead ? (cacheRead ?? 0) : 0) -
+        (directInput === undefined && cacheWriteIncludedInInput ? (cacheWrite ?? 0) : 0)
       : rawInput;
   const input = normalizeTokenCount(normalizedInput);
   const output = normalizeTokenCount(
@@ -187,45 +267,47 @@ export function normalizeUsage(raw?: UsageLike | null): NormalizedUsage | undefi
       raw.predicted_n ??
       raw.timings?.predicted_n,
   );
-  const cacheWrite = normalizeTokenCount(
-    raw.cacheWrite ?? raw.cache_write ?? raw.cache_creation_input_tokens,
-  );
-  const contextPromptTokens =
-    raw.contextUsage?.state === "available"
-      ? normalizeTokenCount(raw.contextUsage.promptTokens)
-      : undefined;
-  const contextTotalTokens =
-    raw.contextUsage?.state === "available"
-      ? normalizeTokenCount(raw.contextUsage.totalTokens)
-      : undefined;
-  const contextUsage =
-    raw.contextUsage?.state === "unavailable"
-      ? ({ state: "unavailable" } as const)
-      : contextPromptTokens !== undefined &&
-          contextTotalTokens !== undefined &&
-          contextTotalTokens >= contextPromptTokens
-        ? ({
-            state: "available",
-            promptTokens: contextPromptTokens,
-            totalTokens: contextTotalTokens,
-          } as const)
-        : undefined;
+  const contextUsage = normalizeContextUsage(raw.contextUsage);
   const reasoningTokens = normalizeTokenCount(
     raw.reasoningTokens ??
       raw.reasoning_tokens ??
       raw.completion_tokens_details?.reasoning_tokens ??
-      raw.output_tokens_details?.reasoning_tokens,
+      raw.output_tokens_details?.reasoning_tokens ??
+      raw.output_tokens_details?.thinking_tokens,
   );
   const total = normalizeTokenCount(raw.total ?? raw.totalTokens ?? raw.total_tokens);
+  const costTotal = asFiniteNumber(raw.cost?.total);
+  const cost: NormalizedUsage["cost"] =
+    costTotal !== undefined && costTotal >= 0
+      ? {
+          total: costTotal,
+          ...(raw.cost?.totalOrigin === "provider-billed"
+            ? { totalOrigin: "provider-billed" }
+            : {}),
+        }
+      : undefined;
+  if (cost?.total === 0) {
+    for (const key of USAGE_COST_COMPONENTS) {
+      const component = asFiniteNumber(raw.cost?.[key]);
+      if (component !== undefined && component !== 0) {
+        cost[key] = component;
+      }
+    }
+  }
 
   if (
-    input === undefined &&
-    output === undefined &&
-    cacheRead === undefined &&
-    cacheWrite === undefined &&
-    contextUsage === undefined &&
-    reasoningTokens === undefined &&
-    total === undefined
+    [
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      cacheWrite1h,
+      cacheWrite5m,
+      contextUsage,
+      reasoningTokens,
+      total,
+      cost,
+    ].every((value) => value === undefined)
   ) {
     return undefined;
   }
@@ -235,61 +317,99 @@ export function normalizeUsage(raw?: UsageLike | null): NormalizedUsage | undefi
     output,
     cacheRead,
     cacheWrite,
+    ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
+    ...(cacheWrite5m !== undefined ? { cacheWrite5m } : {}),
+    ...(raw.cacheTelemetry?.state === "unavailable" &&
+    cacheRead !== undefined &&
+    raw.cacheUnmeasuredInput !== undefined &&
+    Number.isSafeInteger(raw.cacheUnmeasuredInput) &&
+    raw.cacheUnmeasuredInput > 0 &&
+    raw.cacheUnmeasuredInput <= (input ?? 0) + (cacheWrite ?? 0)
+      ? { cacheUnmeasuredInput: raw.cacheUnmeasuredInput }
+      : {}),
+    ...(raw.cacheTelemetry?.state === "available" || raw.cacheTelemetry?.state === "unavailable"
+      ? { cacheTelemetry: { state: raw.cacheTelemetry.state } }
+      : {}),
+    ...(cost ? { cost } : {}),
     ...(contextUsage ? { contextUsage } : {}),
+    ...(raw.usageReport?.state === "available"
+      ? { usageReport: { state: "available" } as const }
+      : {}),
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     total,
   };
 }
 
-/**
- * Maps normalized usage to OpenAI Chat Completions `usage` fields.
- *
- * `prompt_tokens` is input + cacheRead (cache write is excluded to match the
- * OpenAI-style breakdown used by the compat endpoint).
- *
- * `total_tokens` is the greater of the component sum and aggregate `total` when
- * present, so a partial breakdown cannot discard a valid upstream total.
- *
- * `prompt_tokens_details.cached_tokens` is emitted when `cacheRead > 0` so
- * downstream chat-completions clients can compute the cache-aware blended
- * cost. Field name and shape match OpenAI's documented usage breakdown:
- * https://platform.openai.com/docs/guides/prompt-caching
- */
-export function toOpenAiChatCompletionsUsage(
-  usage: NormalizedUsage | undefined,
-): OpenAiChatCompletionsUsage {
+export function toDiagnosticUsage(usage: NormalizedUsage) {
+  const input = usage.input ?? 0;
+  const output = usage.output ?? 0;
+  const cacheRead = usage.cacheRead ?? 0;
+  const cacheWrite = usage.cacheWrite ?? 0;
+  const promptTokens = input + cacheRead + cacheWrite;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    promptTokens,
+    total: usage.total ?? promptTokens + output,
+  };
+}
+
+export function toOpenAiChatCompletionsUsage(usage: NormalizedUsage | undefined) {
+  if (usage?.usageReport?.state === "unavailable") {
+    return undefined;
+  }
   const input = usage?.input ?? 0;
   const output = usage?.output ?? 0;
   const cacheRead = usage?.cacheRead ?? 0;
   const promptTokens = Math.max(0, input + cacheRead);
   const completionTokens = Math.max(0, output);
   const componentTotal = promptTokens + completionTokens;
-  const aggregateRaw = usage?.total;
-  const aggregateTotal =
-    typeof aggregateRaw === "number" && Number.isFinite(aggregateRaw)
-      ? Math.max(0, aggregateRaw)
-      : undefined;
-  const totalTokens =
-    aggregateTotal !== undefined ? Math.max(componentTotal, aggregateTotal) : componentTotal;
+  const totalTokens = Math.max(componentTotal, asNonNegativeFiniteNumber(usage?.total) ?? 0);
 
   const reasoningTokens = normalizeTokenCount(usage?.reasoningTokens);
   return {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: totalTokens,
-    ...(cacheRead > 0 ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
+    ...(cacheRead > 0 || (usage?.cacheRead === 0 && usage.cacheTelemetry?.state === "available")
+      ? { prompt_tokens_details: { cached_tokens: cacheRead } }
+      : {}),
     ...(reasoningTokens !== undefined
       ? { completion_tokens_details: { reasoning_tokens: reasoningTokens } }
       : {}),
   };
 }
 
-/** Derive prompt/context tokens from normalized input and cache buckets. */
-export function derivePromptTokens(usage?: {
-  input?: number;
-  cacheRead?: number;
-  cacheWrite?: number;
-}): number | undefined {
+export function toOpenAiResponsesUsage(usage: NormalizedUsage | undefined) {
+  if (usage?.usageReport?.state === "unavailable") {
+    return undefined;
+  }
+  const input = Math.max(0, usage?.input ?? 0);
+  const output = Math.max(0, usage?.output ?? 0);
+  const cacheRead = Math.max(0, usage?.cacheRead ?? 0);
+  const cacheWrite = Math.max(0, usage?.cacheWrite ?? 0);
+  const reasoningTokens = Math.max(0, usage?.reasoningTokens ?? 0);
+  const inputTokens = input + cacheRead + cacheWrite;
+  const componentTotal = inputTokens + output;
+  const aggregateTotal = Math.max(0, usage?.total ?? 0);
+
+  return {
+    input_tokens: inputTokens,
+    input_tokens_details: {
+      cached_tokens: cacheRead,
+      cache_write_tokens: cacheWrite,
+    },
+    output_tokens: output,
+    output_tokens_details: { reasoning_tokens: reasoningTokens },
+    total_tokens: Math.max(componentTotal, aggregateTotal),
+  };
+}
+
+export function derivePromptTokens(
+  usage?: Pick<UsageTokenFields, "input" | "cacheRead" | "cacheWrite">,
+): number | undefined {
   if (!usage) {
     return undefined;
   }
@@ -301,87 +421,69 @@ export function derivePromptTokens(usage?: {
 }
 
 function derivePromptTokensFromTotal(usage?: NormalizedUsage): number | undefined {
-  const total = usage?.total;
-  const output = usage?.output;
   if (
-    typeof total !== "number" ||
-    !Number.isFinite(total) ||
-    total <= 0 ||
-    typeof output !== "number" ||
-    !Number.isFinite(output) ||
-    output < 0
+    usage?.usageReport?.state === "available" &&
+    usage.input === 0 &&
+    usage.output === 0 &&
+    usage.total === 0 &&
+    !hasNonzeroUsage(usage)
   ) {
+    return 0;
+  }
+  const total = asPositiveFiniteNumber(usage?.total);
+  const output = asNonNegativeFiniteNumber(usage?.output);
+  if (total === undefined || output === undefined) {
     return undefined;
   }
   const promptTokens = total - output;
   return promptTokens > 0 ? promptTokens : undefined;
 }
 
-/** Resolve context prompt tokens from explicit override, last call, or aggregate usage. */
 export function deriveContextPromptTokens(params: {
   lastCallUsage?: NormalizedUsage;
   promptTokens?: number;
   usage?: NormalizedUsage;
 }): number | undefined {
-  const promptOverride = params.promptTokens;
-  if (typeof promptOverride === "number" && Number.isFinite(promptOverride) && promptOverride > 0) {
+  const promptOverride = asPositiveFiniteNumber(params.promptTokens);
+  if (promptOverride !== undefined) {
     return promptOverride;
   }
 
-  if (params.lastCallUsage?.contextUsage?.state === "unavailable") {
-    return undefined;
+  for (const [index, usage] of [params.lastCallUsage, params.usage].entries()) {
+    if (
+      usage?.usageReport?.state === "unavailable" ||
+      usage?.contextUsage?.state === "unavailable"
+    ) {
+      return undefined;
+    }
+    if (usage?.contextUsage?.state === "available") {
+      return usage.contextUsage.promptTokens;
+    }
+    const promptTokens =
+      derivePromptTokens(usage) ?? (index === 0 ? derivePromptTokensFromTotal(usage) : undefined);
+    if (promptTokens !== undefined) {
+      return promptTokens;
+    }
   }
-  if (params.lastCallUsage?.contextUsage?.state === "available") {
-    return params.lastCallUsage.contextUsage.promptTokens;
-  }
-  const lastCallPromptTokens =
-    derivePromptTokens(params.lastCallUsage) ?? derivePromptTokensFromTotal(params.lastCallUsage);
-  if (lastCallPromptTokens !== undefined) {
-    return lastCallPromptTokens;
-  }
-  if (params.usage?.contextUsage?.state === "unavailable") {
-    return undefined;
-  }
-  if (params.usage?.contextUsage?.state === "available") {
-    return params.usage.contextUsage.promptTokens;
-  }
-  return derivePromptTokens(params.usage);
+  return undefined;
 }
 
-/** Derive the session prompt-token snapshot stored for context display. */
 export function deriveSessionTotalTokens(params: {
-  usage?: {
-    input?: number;
-    output?: number;
-    total?: number;
-    cacheRead?: number;
-    cacheWrite?: number;
-    contextUsage?: ContextUsage;
-  };
+  lastCallUsage?: NormalizedUsage;
+  usage?: NormalizedUsage;
   contextTokens?: number;
   promptTokens?: number;
 }): number | undefined {
-  const promptOverride = params.promptTokens;
-  const hasPromptOverride =
-    typeof promptOverride === "number" && Number.isFinite(promptOverride) && promptOverride > 0;
-
-  const usage = params.usage;
-  if (!usage && !hasPromptOverride) {
-    return undefined;
-  }
-
-  // NOTE: SessionEntry.totalTokens is used as a prompt/context snapshot.
-  // It intentionally excludes completion/output tokens.
-  const promptTokens = deriveContextPromptTokens({
-    promptTokens: hasPromptOverride ? promptOverride : undefined,
-    usage,
-  });
-
-  if (!(typeof promptTokens === "number") || !Number.isFinite(promptTokens) || promptTokens <= 0) {
-    return undefined;
-  }
-
-  // Keep this value unclamped; display layers are responsible for capping
-  // percentages for terminal output.
-  return promptTokens;
+  const currentUsage = params.lastCallUsage ?? params.usage;
+  const promptTokens = deriveContextPromptTokens(params);
+  const tokens =
+    currentUsage?.contextUsage?.state === "available"
+      ? currentUsage.contextUsage.totalTokens
+      : promptTokens === undefined
+        ? undefined
+        : promptTokens + (currentUsage?.output ?? 0);
+  return currentUsage?.usageReport?.state === "available" ||
+    currentUsage?.contextUsage?.state === "available"
+    ? asNonNegativeFiniteNumber(tokens)
+    : asPositiveFiniteNumber(tokens);
 }

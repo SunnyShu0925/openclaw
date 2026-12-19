@@ -1,85 +1,137 @@
-/**
- * Tests the registered gateway server method list and exported method names.
- */
-import { describe, expect, it } from "vitest";
-import { listCoreGatewayMethodNames } from "./methods/core-descriptors.js";
-import { GATEWAY_EVENTS, listGatewayMethods } from "./server-methods-list.js";
+import { expect, it } from "vitest";
+import { authorizeOperatorScopesForMethod } from "./method-scopes.js";
+import {
+  createCoreGatewayMethodDescriptors,
+  STARTUP_UNAVAILABLE_GATEWAY_METHODS,
+} from "./methods/core-method-policy.js";
+import { listGatewayMethods } from "./server-methods-list.js";
+import { LEGACY_ADVERTISED_GATEWAY_METHODS } from "./server-methods-list.test-fixtures.js";
 import { coreGatewayHandlers } from "./server-methods.js";
 
-describe("GATEWAY_EVENTS", () => {
-  it("advertises Talk event streams in hello features", () => {
-    expect(GATEWAY_EVENTS).toContain("talk.event");
-    expect(GATEWAY_EVENTS).not.toContain("talk.realtime.relay");
-    expect(GATEWAY_EVENTS).not.toContain("talk.transcription.relay");
-  });
+const descriptors = createCoreGatewayMethodDescriptors(coreGatewayHandlers);
+const descriptor = (name: string) => descriptors.find((entry) => entry.name === name);
+
+it.each([
+  [
+    "chat.toolTitles",
+    "operator.write",
+    {
+      since: "<=2026.7",
+      description: expect.stringContaining("empty titles map with disabled=true"),
+    },
+  ],
+  ["skills.categories mcp.authStatus", "operator.read", { since: "2026.11" }],
+  ["projects.rename", "operator.admin", { since: "2026.11" }],
+  ["session.members.setAccess", "operator.write", { since: "2026.11" }],
+  ["toolUsage.status", "operator.admin", { since: "2026.11" }],
+  ["openclaw.setup.options", "operator.admin", { since: "2026.11" }],
+  ["models.authProfileRename", "operator.admin", { since: "2026.11", controlPlaneWrite: true }],
+  [
+    "toolUsage.import toolUsage.reset",
+    "operator.admin",
+    { since: "2026.11", controlPlaneWrite: true },
+  ],
+  ["agents.avatar.generate", "operator.admin", { since: "2026.10", controlPlaneWrite: true }],
+  [
+    "models.authSetApiKey plugins.reload plugins.refresh cron.add cron.update cron.remove cron.run",
+    "operator.admin",
+    { controlPlaneWrite: true },
+  ],
+  ["sessions.title.prepare projects.add", "operator.write", { controlPlaneWrite: true }],
+  ["projects.searchRemote", "operator.write", {}],
+  ["node.runnerInventory.update", "node", { advertise: false }],
+  ["mcp.events.list", "operator.read", { since: "2026.10" }],
+  ["sessions.groups.create", "operator.write", { since: "2026.10" }],
+  [
+    "gateway.restart.preflight",
+    "operator.read",
+    {
+      since: "<=2026.7",
+      description: expect.stringMatching(/read-only preview.*gateway\.restart\.request/),
+    },
+  ],
+  ["gateway.restart.request", "operator.admin", { since: "<=2026.7", controlPlaneWrite: true }],
+  [
+    "environments.create environments.destroy environments.prepare",
+    "operator.admin",
+    { startup: "unavailable-until-sidecars", controlPlaneWrite: true },
+  ],
+  ["environments.session.status", "operator.read", { since: "2026.9" }],
+  [
+    "environments.session.create environments.session.destroy",
+    "operator.admin",
+    { since: "2026.9", controlPlaneWrite: true },
+  ],
+  ["environments.session.exec", "operator.admin", { since: "2026.9" }],
+] as const)("applies discovery and authority policy to %s", (names, scope, policy) => {
+  const methods = listGatewayMethods();
+  for (const name of names.split(" ")) {
+    expect(coreGatewayHandlers[name]).toBeTypeOf("function");
+    expect(descriptor(name)).toMatchObject({ scope, ...policy });
+    if ("startup" in policy) {
+      expect(STARTUP_UNAVAILABLE_GATEWAY_METHODS).toContain(name);
+    }
+    if (name !== "node.runnerInventory.update") {
+      expect(methods).toContain(name);
+    }
+  }
 });
 
-describe("listGatewayMethods", () => {
-  it("advertises plugin surface refresh for capability rotation", () => {
-    expect(listGatewayMethods()).toContain("node.pluginSurface.refresh");
-  });
-
-  it("advertises ClawHub skill trust methods", () => {
-    const methods = listGatewayMethods();
-    expect(methods).toContain("skills.securityVerdicts");
-    expect(methods).toContain("skills.skillCard");
-  });
-
-  it("advertises Control UI GitHub previews", () => {
-    expect(listGatewayMethods()).toContain("controlUi.githubPreview");
-  });
-
-  it("does not advertise hidden core handlers", () => {
-    const methods = listGatewayMethods();
-    expect(methods).not.toContain("config.openFile");
-    expect(methods).not.toContain("chat.inject");
-    expect(methods).not.toContain("nativeHook.invoke");
-    expect(methods).not.toContain("sessions.usage");
-  });
-
-  it("preserves the legacy advertised method order", () => {
-    const methods = listGatewayMethods();
-    expect(methods.slice(0, 5)).toEqual([
-      "health",
-      "diagnostics.stability",
-      "doctor.memory.status",
-      "doctor.memory.dreamDiary",
-      "doctor.memory.backfillDreamDiary",
-    ]);
-    expect(methods.slice(32, 37)).toEqual([
-      "exec.approvals.get",
-      "exec.approvals.set",
-      "exec.approvals.node.get",
-      "exec.approvals.node.set",
-      "exec.approval.get",
-    ]);
-  });
-
-  it("advertises the versioned Talk session RPCs", () => {
-    const methods = listGatewayMethods();
-    expect(methods).toContain("talk.client.create");
-    expect(methods).toContain("talk.client.toolCall");
-    expect(methods).toContain("talk.client.steer");
-    expect(methods).toContain("talk.session.create");
-    expect(methods).toContain("talk.session.join");
-    expect(methods).toContain("talk.session.appendAudio");
-    expect(methods).toContain("talk.session.startTurn");
-    expect(methods).toContain("talk.session.endTurn");
-    expect(methods).toContain("talk.session.cancelTurn");
-    expect(methods).toContain("talk.session.cancelOutput");
-    expect(methods).toContain("talk.session.submitToolResult");
-    expect(methods).toContain("talk.session.steer");
-    expect(methods).toContain("talk.session.close");
-  });
-
-  it("wires a dispatchable handler for every terminal.* descriptor", () => {
-    // A descriptor without a matching entry in the lazy handler routing table
-    // advertises a method that then dispatches as "unknown method" — exactly
-    // how terminal.attach/list/text first shipped broken. (Approval methods
-    // are excluded: they are injected per-request via extraHandlers.)
-    const missing = listCoreGatewayMethodNames()
-      .filter((method) => method.startsWith("terminal."))
-      .filter((method) => typeof coreGatewayHandlers[method] !== "function");
-    expect(missing).toEqual([]);
-  });
+it("keeps read-only methods outside the control-plane write budget", () => {
+  for (const name of [
+    "gateway.restart.preflight",
+    "cron.get",
+    "cron.list",
+    "cron.status",
+    "cron.runs",
+    "cron.history",
+    "environments.session.status",
+    "environments.session.exec",
+  ]) {
+    expect(descriptor(name)?.controlPlaneWrite).toBeUndefined();
+  }
 });
+
+it("preserves the legacy advertised prefix and appends new methods", () => {
+  const methods = listGatewayMethods();
+  expect(methods.slice(0, LEGACY_ADVERTISED_GATEWAY_METHODS.length)).toEqual(
+    LEGACY_ADVERTISED_GATEWAY_METHODS,
+  );
+  for (const method of ["mcp.events.list", "session.members.setAccess"]) {
+    expect(methods.indexOf(method)).toBeGreaterThanOrEqual(
+      LEGACY_ADVERTISED_GATEWAY_METHODS.length,
+    );
+  }
+});
+
+it.each([
+  "users.background.get",
+  "users.background.upload",
+  "users.background.remove",
+  "controlUi.sessionPullRequests.checks",
+  "update.runs.get",
+  "update.runs.list",
+  "talk.voice.get",
+  "talk.voice.set",
+  "talk.voice.complete",
+  "sessions.setInvolvement",
+])("advertises and wires %s", (name) => {
+  expect(listGatewayMethods()).toContain(name);
+  expect(coreGatewayHandlers[name]).toBeTypeOf("function");
+});
+
+it.each(["toolUsage.status", "toolUsage.import", "toolUsage.reset"])(
+  "requires admin authority for %s, including inspection",
+  (method) => {
+    expect(authorizeOperatorScopesForMethod(method, ["operator.admin"]).allowed).toBe(true);
+    expect(
+      authorizeOperatorScopesForMethod(method, ["operator.read", "operator.write"]).allowed,
+    ).toBe(false);
+    expect(
+      authorizeOperatorScopesForMethod(method, [
+        "operator.sessions.read",
+        "operator.sessions.write",
+      ]).allowed,
+    ).toBe(false);
+  },
+);

@@ -1,75 +1,89 @@
-// Talk provider registry stores realtime voice provider factories.
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   resolvePluginCapabilityProvider,
   resolvePluginCapabilityProviders,
 } from "../plugins/capability-provider-runtime.js";
 import {
-  buildCapabilityProviderMaps,
-  normalizeCapabilityProviderId,
+  buildCapabilityProviderIndex,
+  normalizeCapabilityProviderId as normalizeRealtimeVoiceProviderId,
 } from "../plugins/provider-registry-shared.js";
 import type { RealtimeVoiceProviderPlugin } from "../plugins/types.js";
 import type { RealtimeVoiceProviderId } from "./provider-types.js";
 
-/**
- * Normalizes realtime voice provider ids so direct ids and aliases compare through one registry key.
- */
-export function normalizeRealtimeVoiceProviderId(
-  providerId: string | undefined,
-): RealtimeVoiceProviderId | undefined {
-  return normalizeCapabilityProviderId(providerId);
+type ProviderConfigs = Record<string, Record<string, unknown> | undefined>;
+const VLLM_OMNI_DUPLEX = "vllm-omni-duplex";
+
+export function resolveNamedRealtimeVoiceProvider(
+  id: string,
+  providerConfigs: ProviderConfigs | undefined,
+  getRegistered: (id: string) => RealtimeVoiceProviderPlugin | undefined,
+): RealtimeVoiceProviderPlugin | undefined {
+  const config = providerConfigs?.[id];
+  if (config?.protocol !== VLLM_OMNI_DUPLEX) {
+    return undefined;
+  }
+  const adapter = getRegistered(VLLM_OMNI_DUPLEX);
+  if (!adapter) {
+    return undefined;
+  }
+  return {
+    ...adapter,
+    id,
+    label: id,
+    defaultModel: normalizeOptionalString(config.model),
+    aliases: undefined,
+    autoSelectOrder: undefined,
+  };
 }
 
-// Realtime voice providers are regular plugin capability providers; Talk keeps this small
-// wrapper so gateway and SDK callers do not need to know the manifest capability key.
-function resolveRealtimeVoiceProviderEntries(cfg?: OpenClawConfig): RealtimeVoiceProviderPlugin[] {
-  return resolvePluginCapabilityProviders({
+export function listRealtimeVoiceProviders(
+  cfg?: OpenClawConfig,
+  additionalProviderIds?: readonly string[],
+  providerConfigs: ProviderConfigs | undefined = cfg?.talk?.realtime?.providers,
+): RealtimeVoiceProviderPlugin[] {
+  const providers = resolvePluginCapabilityProviders({
     key: "realtimeVoiceProviders",
     cfg,
+    additionalProviderIds: Object.values(providerConfigs ?? {}).some(
+      (config) => config?.protocol === VLLM_OMNI_DUPLEX,
+    )
+      ? [...(additionalProviderIds ?? []), VLLM_OMNI_DUPLEX]
+      : additionalProviderIds,
   });
+  const canonical = buildCapabilityProviderIndex(providers, "canonical");
+  const names = buildCapabilityProviderIndex(providers, "aliases");
+  return [
+    ...canonical.values(),
+    ...Object.keys(providerConfigs ?? {}).flatMap((id) => {
+      if (id !== normalizeRealtimeVoiceProviderId(id) || names.has(id)) {
+        return [];
+      }
+      const instance = resolveNamedRealtimeVoiceProvider(id, providerConfigs, (key) =>
+        canonical.get(key),
+      );
+      return instance ? [instance] : [];
+    }),
+  ];
 }
 
-function buildProviderMaps(cfg?: OpenClawConfig): {
-  canonical: Map<string, RealtimeVoiceProviderPlugin>;
-  aliases: Map<string, RealtimeVoiceProviderPlugin>;
-} {
-  return buildCapabilityProviderMaps(resolveRealtimeVoiceProviderEntries(cfg));
-}
-
-/**
- * Lists canonical realtime voice provider plugins in registry order.
- */
-export function listRealtimeVoiceProviders(cfg?: OpenClawConfig): RealtimeVoiceProviderPlugin[] {
-  return [...buildProviderMaps(cfg).canonical.values()];
-}
-
-/**
- * Resolves a realtime voice provider by canonical id or declared alias.
- */
 export function getRealtimeVoiceProvider(
   providerId: string | undefined,
   cfg?: OpenClawConfig,
+  providerConfigs: ProviderConfigs | undefined = cfg?.talk?.realtime?.providers,
 ): RealtimeVoiceProviderPlugin | undefined {
   const normalized = normalizeRealtimeVoiceProviderId(providerId);
   if (!normalized) {
     return undefined;
   }
-  // Prefer the capability runtime's direct provider lookup; alias maps are a secondary
-  // Talk-level convenience for user config and gateway requests.
-  const directProvider = resolvePluginCapabilityProvider({
-    key: "realtimeVoiceProviders",
-    providerId: normalized,
-    cfg,
-  });
-  if (directProvider) {
-    return directProvider;
-  }
-  return buildProviderMaps(cfg).aliases.get(normalized);
+  const getRegistered = (id: string) =>
+    resolvePluginCapabilityProvider({ key: "realtimeVoiceProviders", providerId: id, cfg });
+  return (
+    getRegistered(normalized) ??
+    resolveNamedRealtimeVoiceProvider(normalized, providerConfigs, getRegistered)
+  );
 }
 
-/**
- * Converts a realtime voice provider id or alias into the canonical provider id when known.
- */
 export function canonicalizeRealtimeVoiceProviderId(
   providerId: string | undefined,
   cfg?: OpenClawConfig,
@@ -78,6 +92,5 @@ export function canonicalizeRealtimeVoiceProviderId(
   if (!normalized) {
     return undefined;
   }
-  // Unknown ids stay normalized so validation can report the same operator-facing value.
   return getRealtimeVoiceProvider(normalized, cfg)?.id ?? normalized;
 }

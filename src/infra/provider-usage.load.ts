@@ -1,18 +1,26 @@
-// Loads provider usage snapshots from built-in and plugin providers.
+import { ensureAuthProfileStoreAsync, type AuthProfileStore } from "../agents/auth-profiles.js";
+import {
+  describeIneligibleProviderAuth,
+  INELIGIBLE_PROVIDER_AUTH_LABELS,
+} from "../agents/auth-profiles/order.js";
+import { resolveEnvApiKey, resolveUsableCustomProviderApiKey } from "../agents/model-auth.js";
+import { resolveProviderDisplayName } from "../agents/provider-display-name.js";
 import { getRuntimeConfig, type OpenClawConfig } from "../config/config.js";
 import {
   listProviderUsagePluginDescriptors,
   resolveProviderUsageSnapshotWithPlugin,
   type ProviderUsagePluginDescriptor,
 } from "../plugins/provider-runtime.js";
-import { resolveFetch } from "./fetch.js";
+import { trackAsyncWork } from "../shared/async-work-scope.js";
+import { formatErrorMessage } from "./errors.js";
+import { wrapFetchWithAbortSignal } from "./fetch.js";
 import { resolveProxyFetchFromEnv } from "./net/proxy-fetch.js";
+import { fetchWithRuntimeDispatcherOrMockedGlobal } from "./net/runtime-fetch.js";
 import { type ProviderAuth, resolveProviderAuths } from "./provider-usage.auth.js";
 import {
-  DEFAULT_TIMEOUT_MS,
+  PROVIDER_USAGE_TIMEOUT_MS,
   ignoredErrors,
-  resolveProviderUsageDisplayName,
-  withTimeout,
+  raceUsageTimeout,
 } from "./provider-usage.shared.js";
 import type {
   ProviderUsageSnapshot,
@@ -20,168 +28,172 @@ import type {
   UsageSummary,
 } from "./provider-usage.types.js";
 
-// Built-in fallback intentionally reports unsupported until a plugin supplies usage behavior.
-async function fetchProviderUsageSnapshotFallback(params: {
-  auth: ProviderAuth;
-  timeoutMs: number;
-  fetchFn: typeof fetch;
-}): Promise<ProviderUsageSnapshot> {
-  void params.timeoutMs;
-  void params.fetchFn;
-  return {
-    provider: params.auth.provider,
-    displayName: resolveProviderUsageDisplayName(params.auth.provider),
-    windows: [],
-    error: "Unsupported provider",
-  };
-}
-
-type UsageSummaryOptions = {
-  now?: number;
-  timeoutMs?: number;
-  providers?: UsageProviderId[];
-  auth?: ProviderAuth[];
-  agentDir?: string;
-  workspaceDir?: string;
-  config?: OpenClawConfig;
-  env?: NodeJS.ProcessEnv;
-  fetch?: typeof fetch;
-  skipPluginAuthWithoutCredentialSource?: boolean;
-};
-
-async function fetchProviderUsageSnapshot(params: {
-  auth: ProviderAuth;
-  config: OpenClawConfig;
-  env: NodeJS.ProcessEnv;
-  agentDir?: string;
-  workspaceDir?: string;
-  timeoutMs: number;
-  fetchFn: typeof fetch;
-}): Promise<ProviderUsageSnapshot> {
-  const pluginSnapshot = await resolveProviderUsageSnapshotWithPlugin({
-    provider: params.auth.hookProvider ?? params.auth.provider,
-    config: params.config,
-    workspaceDir: params.workspaceDir,
-    env: params.env,
-    context: {
-      config: params.config,
-      agentDir: params.agentDir,
-      workspaceDir: params.workspaceDir,
-      env: params.env,
-      provider: params.auth.provider,
-      token: params.auth.token,
-      accountId: params.auth.accountId,
-      authProfileId: params.auth.authProfileId,
-      timeoutMs: params.timeoutMs,
-      fetchFn: params.fetchFn,
-    },
-  });
-  if (pluginSnapshot) {
-    return pluginSnapshot;
-  }
-  return await fetchProviderUsageSnapshotFallback({
-    auth: params.auth,
-    timeoutMs: params.timeoutMs,
-    fetchFn: params.fetchFn,
-  });
-}
-
-/** Loads usage snapshots from configured provider auth and plugin-backed usage hooks. */
 export async function loadProviderUsageSummary(
-  opts: UsageSummaryOptions = {},
+  opts: {
+    timeoutMs?: number;
+    providers?: UsageProviderId[];
+    auth?: ProviderAuth[];
+    requiredAuthProfileId?: string;
+    authStore?: AuthProfileStore;
+    agentDir?: string;
+    workspaceDir?: string;
+    config?: OpenClawConfig;
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ): Promise<UsageSummary> {
-  const now = opts.now ?? Date.now();
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const now = Date.now();
+  const timeoutMs = opts.timeoutMs ?? PROVIDER_USAGE_TIMEOUT_MS;
   const config = opts.config ?? getRuntimeConfig();
   const env = opts.env ?? process.env;
-  const fetchFn = opts.fetch
-    ? resolveFetch(opts.fetch)
-    : (resolveProxyFetchFromEnv(env) ?? resolveFetch());
-  if (!fetchFn) {
-    throw new Error("fetch is not available");
-  }
-
-  const descriptors: ProviderUsagePluginDescriptor[] = opts.providers
-    ? opts.providers.map((provider) => ({
+  const requestedProviders = opts.providers ?? opts.auth?.map(({ provider }) => provider);
+  const descriptors: ProviderUsagePluginDescriptor[] = requestedProviders
+    ? requestedProviders.map((provider) => ({
         provider,
-        displayName: resolveProviderUsageDisplayName(provider),
+        displayName: resolveProviderDisplayName(provider, { config }),
       }))
-    : opts.auth
-      ? opts.auth.map((auth) => ({
-          provider: auth.provider,
-          displayName: resolveProviderUsageDisplayName(auth.provider),
-        }))
-      : listProviderUsagePluginDescriptors({
-          config,
-          workspaceDir: opts.workspaceDir,
-          env,
-        });
-  const displayNames = new Map(
-    descriptors.map((descriptor) => [descriptor.provider, descriptor.displayName]),
-  );
-  const auths = await resolveProviderAuths({
-    providers: descriptors.map((descriptor) => descriptor.provider),
-    auth: opts.auth,
-    agentDir: opts.agentDir,
-    config,
-    env,
-    skipPluginAuthWithoutCredentialSource: opts.skipPluginAuthWithoutCredentialSource,
-  });
-  if (auths.length === 0) {
-    return { updatedAt: now, providers: [] };
-  }
-
-  const tasks = auths.map((auth) => {
-    const failureSnapshot = (error: string): ProviderUsageSnapshot => ({
-      provider: auth.provider,
-      displayName:
-        displayNames.get(auth.provider) ?? resolveProviderUsageDisplayName(auth.provider),
-      windows: [],
-      error,
-    });
-    return withTimeout(
-      fetchProviderUsageSnapshot({
-        auth,
+    : listProviderUsagePluginDescriptors({
         config,
-        env,
-        agentDir: opts.agentDir,
         workspaceDir: opts.workspaceDir,
-        timeoutMs,
-        fetchFn,
-      }),
-      timeoutMs + 1000,
-      {
-        provider: auth.provider,
-        displayName:
-          displayNames.get(auth.provider) ?? resolveProviderUsageDisplayName(auth.provider),
-        windows: [],
-        error: "Timeout",
-      },
+        env,
+      });
+  const failureSnapshot = (provider: UsageProviderId, error: string): ProviderUsageSnapshot => ({
+    provider,
+    displayName: resolveProviderDisplayName(provider, { config }),
+    windows: [],
+    error,
+  });
+  if (timeoutMs <= 0) {
+    return {
+      updatedAt: now,
+      providers: descriptors.map(({ provider }) => failureSnapshot(provider, "Timeout")),
+    };
+  }
+  const fetchFn =
+    resolveProxyFetchFromEnv(env) ??
+    wrapFetchWithAbortSignal(fetchWithRuntimeDispatcherOrMockedGlobal);
+  let authStore: Promise<AuthProfileStore> | undefined;
+  const getAuthStore = () =>
+    opts.authStore ??
+    (authStore ??= ensureAuthProfileStoreAsync(opts.agentDir, { allowKeychainPrompt: false }));
+  const tasks = descriptors.map(({ provider }) => {
+    return raceUsageTimeout(
+      (signal) =>
+        trackAsyncWork(async () => {
+          let authError: unknown;
+          const auth =
+            opts.auth?.find((candidate) => candidate.provider === provider) ??
+            (
+              await resolveProviderAuths({
+                providers: [provider],
+                requiredAuthProfileId: opts.requiredAuthProfileId,
+                agentDir: opts.agentDir,
+                config,
+                env,
+                signal,
+                getStore: getAuthStore,
+                store: opts.authStore,
+                onError: (_provider, error) => {
+                  authError = error;
+                },
+              })
+            )[0];
+          signal.throwIfAborted();
+          if (authError) {
+            const message = formatErrorMessage(authError);
+            return failureSnapshot(provider, message.trim() || "Auth failed");
+          }
+          if (
+            !auth ||
+            (opts.requiredAuthProfileId && auth.authProfileId !== opts.requiredAuthProfileId)
+          ) {
+            if (
+              !opts.requiredAuthProfileId &&
+              (resolveEnvApiKey(provider, env, { config, workspaceDir: opts.workspaceDir })
+                ?.apiKey ||
+                resolveUsableCustomProviderApiKey({ cfg: config, provider, env })?.apiKey)
+            ) {
+              return undefined;
+            }
+            const unavailable = describeIneligibleProviderAuth({
+              cfg: config,
+              store: await getAuthStore(),
+              provider,
+              requiredAuthProfileId: opts.requiredAuthProfileId,
+            });
+            return unavailable
+              ? failureSnapshot(provider, INELIGIBLE_PROVIDER_AUTH_LABELS[unavailable.reasonCode])
+              : undefined;
+          }
+          const snapshot = await resolveProviderUsageSnapshotWithPlugin({
+            provider: auth.hookProvider ?? auth.provider,
+            config,
+            workspaceDir: opts.workspaceDir,
+            env,
+            context: {
+              config,
+              agentDir: opts.agentDir,
+              workspaceDir: opts.workspaceDir,
+              env,
+              provider: auth.provider,
+              token: auth.token,
+              accountId: auth.accountId,
+              authProfileId: auth.authProfileId,
+              requiredAuthProfileId: opts.requiredAuthProfileId,
+              subscriptionType: auth.subscriptionType,
+              authFlow: auth.authFlow,
+              rateLimitTier: auth.rateLimitTier,
+              email: auth.email,
+              timeoutMs,
+              signal,
+              fetchFn: (input, init) => {
+                signal.throwIfAborted();
+                const callerSignal =
+                  init?.signal === undefined && input instanceof Request
+                    ? input.signal
+                    : init?.signal;
+                return fetchFn(input, {
+                  ...init,
+                  signal: callerSignal ? AbortSignal.any([signal, callerSignal]) : signal,
+                });
+              },
+            },
+          });
+          return snapshot
+            ? {
+                ...snapshot,
+                displayName: resolveProviderDisplayName(snapshot.provider, {
+                  config,
+                  fallbackName: snapshot.displayName,
+                }),
+                authProfileId: auth.authProfileId,
+              }
+            : {
+                provider: auth.provider,
+                displayName: resolveProviderDisplayName(auth.provider, { config }),
+                windows: [],
+                error: "Unsupported provider",
+              };
+        }),
+      timeoutMs,
+      failureSnapshot(provider, "Timeout"),
     ).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
-      return failureSnapshot(message.trim() || "Fetch failed");
+      return failureSnapshot(provider, message.trim() || "Fetch failed");
     });
   });
 
-  const snapshots = await Promise.all(tasks);
-  const providers = snapshots.filter((entry) => {
-    if (entry.windows.length > 0) {
-      return true;
-    }
-    if (entry.billing && entry.billing.length > 0) {
-      return true;
-    }
-    if (entry.costHistory?.daily.length) {
-      return true;
-    }
-    if (entry.summary?.trim()) {
-      return true;
-    }
-    if (!entry.error) {
-      return true;
-    }
-    return !ignoredErrors.has(entry.error);
-  });
+  const snapshots = (await Promise.all(tasks)).filter(
+    (snapshot): snapshot is ProviderUsageSnapshot => snapshot !== undefined,
+  );
+  const providers = snapshots.filter(
+    (entry) =>
+      entry.windows.length > 0 ||
+      (entry.billing?.length ?? 0) > 0 ||
+      entry.costHistory?.daily.length ||
+      entry.summary?.trim() ||
+      !entry.error ||
+      !ignoredErrors.has(entry.error),
+  );
 
   return { updatedAt: now, providers };
 }

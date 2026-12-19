@@ -1,249 +1,375 @@
-// Server chat agent-event tests protect event fanout, heartbeat visibility,
-// session lifecycle persistence, and subscriber registry behavior.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core";
+import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
+import { Value } from "typebox/value";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { ChatEventSchema } from "../../packages/gateway-protocol/src/schema/logs-chat.js";
+import { createDeferred } from "../../test/helpers/promise.js";
+import { buildAgentRunTerminalOutcome } from "../agents/agent-run-terminal-outcome.js";
+import { resolveDefaultAgentId } from "../agents/agent-scope-config.js";
+import {
+  createAgentAttemptLifecycleCallbacks,
+  type AgentAttemptLifecycleState,
+} from "../agents/command/attempt-callbacks.js";
+import { createAgentCommandLifecycle } from "../agents/command/lifecycle.js";
+import { createSubscribedSessionHarness } from "../agents/embedded-agent-subscribe.e2e-harness.js";
 import {
   INTERNAL_RUNTIME_CONTEXT_BEGIN,
   INTERNAL_RUNTIME_CONTEXT_END,
 } from "../agents/internal-runtime-context.js";
-import { formatChannelProgressDraftLine } from "../channels/streaming.js";
-import { registerAgentRunContext, resetAgentRunContextForTest } from "../infra/agent-events.js";
+import { createAgentLifecycleTerminalBackstop } from "../auto-reply/reply/agent-lifecycle-terminal.js";
+import {
+  emitAgentEvent as emitRuntimeAgentEvent,
+  emitAgentEventForOwner,
+  emitAgentEventForRunContext,
+  getAgentEventLifecycleGeneration,
+  onAgentRuntimeEvent,
+  resetAgentEventsForTest,
+  type AgentEventPayload,
+} from "../infra/agent-events.js";
+import {
+  clearAgentRunContext as clearRegisteredAgentRunContext,
+  claimAgentRunContext,
+  getAgentRunContext,
+  registerAgentRunContext,
+  releaseAgentRunContext,
+} from "../infra/agent-run-registry.js";
+import { subscribePluginSessionsChanged } from "../plugins/services.test-support.js";
+import { internalTurnRunProjection } from "../sessions/input-provenance.js";
+import { GatewayClientRegistry } from "./server/client-registry.js";
 
 const persistGatewaySessionLifecycleEventMock = vi.fn();
+const loadGatewaySessionLifecycleSnapshotMock = vi.hoisted(() => vi.fn());
 const logErrorMock = vi.fn();
-
-vi.mock("./server-chat.persist-session-lifecycle.runtime.js", () => ({
-  persistGatewaySessionLifecycleEvent: (...args: unknown[]) =>
-    persistGatewaySessionLifecycleEventMock(...args),
+const logWarnMock = vi.fn();
+const loadGatewaySessionRow = vi.hoisted(() => vi.fn());
+const emptySessionLookup = vi.hoisted(() => () => ({
+  cfg: {},
+  agentId: "main",
+  storePath: "/tmp/sessions.json",
+  store: {},
+  entry: undefined,
+  canonicalKey: "session-1",
+  storeKeys: ["session-1"],
+  legacyKey: undefined,
 }));
 
 vi.mock("../logger.js", () => ({
   logError: (...args: unknown[]) => logErrorMock(...args),
+  logWarn: (...args: unknown[]) => logWarnMock(...args),
 }));
 
 vi.mock("../config/io.js", () => ({
   getRuntimeConfig: vi.fn(() => ({})),
 }));
 
-vi.mock("../infra/heartbeat-visibility.js", () => ({
-  resolveHeartbeatVisibility: vi.fn(() => ({
-    showOk: false,
-    showAlerts: true,
-    useIndicator: true,
-  })),
+// mock-isolation: Reuse controlled session state without admitting a worker database.
+vi.mock("./session-utils-store-worker.js", () => ({
+  loadGatewaySessionEntryReadOnlyInWorker: async () => emptySessionLookup(),
 }));
 
-vi.mock("./server-chat.load-gateway-session-row.runtime.js", () => ({
-  loadGatewaySessionRow: vi.fn(),
-}));
-
-vi.mock("./session-utils.js", () => ({
-  loadSessionEntry: vi.fn(() => ({
-    cfg: {},
-    storePath: "/tmp/sessions.json",
-    store: {},
-    entry: undefined,
-    canonicalKey: "session-1",
-    storeKeys: ["session-1"],
-    legacyKey: undefined,
-  })),
-}));
-
+import { waitForFast } from "../../test/helpers/vitest-wait.js";
 import { getRuntimeConfig } from "../config/io.js";
-import { resolveHeartbeatVisibility } from "../infra/heartbeat-visibility.js";
 import {
-  createAgentEventHandler,
-  createChatRunState,
-  createSessionEventSubscriberRegistry,
-  createChatAbortMarker,
-  createSessionMessageSubscriberRegistry,
-  createToolEventRecipientRegistry,
-  type AgentEventHandlerOptions,
-} from "./server-chat.js";
-import { loadGatewaySessionRow } from "./server-chat.load-gateway-session-row.runtime.js";
-import { loadSessionEntry } from "./session-utils.js";
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
+import { makeClient, registerNodeSession } from "./node-registry.test-helpers.js";
+import type { GatewayBroadcastOpts } from "./server-broadcast-types.js";
+import { createGatewayBroadcaster } from "./server-broadcast.js";
+import {
+  agentBroadcastCalls,
+  answerCandidate,
+  chatBroadcastCalls,
+  createAgentEventTestHarness,
+  widgetResult,
+  type AgentEventTestHarnessOptions,
+} from "./server-chat.agent-events.test-harness.js";
+import {
+  registerBoundedWidgetSnapshotsTest,
+  subscribeAgentEvents,
+} from "./server-chat.agent-events.test-helpers.js";
+import { createChatAbortMarker, type AgentEventHandlerOptions } from "./server-chat.js";
+import { broadcastChatFinal } from "./server-methods/chat-broadcast.js";
+import { createGatewayNodeSessionRuntime } from "./server-node-session-runtime.js";
+import * as sessionEventRows from "./session-event-prepared-row.js";
+import { createSessionRowProjectionFixture } from "./session-row-projection.test-support.js";
 
 describe("agent event handler", () => {
+  let lineageProjection: ReturnType<typeof createSessionRowProjectionFixture> | undefined;
   beforeEach(() => {
+    lineageProjection = undefined;
+    resetAgentEventsForTest({ preserveListeners: true });
     vi.mocked(getRuntimeConfig).mockReturnValue({});
-    vi.mocked(resolveHeartbeatVisibility).mockReturnValue({
-      showOk: false,
-      showAlerts: true,
-      useIndicator: true,
-    });
-    vi.mocked(loadSessionEntry)
-      .mockReset()
-      .mockReturnValue({
-        cfg: {},
-        storePath: "/tmp/sessions.json",
-        store: {},
-        entry: undefined,
-        canonicalKey: "session-1",
-        storeKeys: ["session-1"],
-        legacyKey: undefined,
-      });
     vi.mocked(loadGatewaySessionRow).mockReset().mockReturnValue(null);
+    loadGatewaySessionLifecycleSnapshotMock
+      .mockReset()
+      .mockImplementation((sessionKey, options) => ({
+        row: options
+          ? loadGatewaySessionRow(sessionKey, options)
+          : loadGatewaySessionRow(sessionKey),
+      }));
     persistGatewaySessionLifecycleEventMock.mockReset().mockResolvedValue(undefined);
     logErrorMock.mockReset();
-    resetAgentRunContextForTest();
+    logWarnMock.mockReset();
   });
 
   afterEach(() => {
+    lineageProjection?.dispose();
     vi.useRealTimers();
-    resetAgentRunContextForTest();
+    resetAgentEventsForTest({ preserveListeners: true });
   });
 
-  function createHarness(params?: {
-    now?: number;
-    resolveSessionKeyForRun?: (runId: string) => string | undefined;
-    lifecycleErrorRetryGraceMs?: number;
-    isChatSendRunActive?: (runId: string) => boolean;
-    clearTrackedActiveRun?: AgentEventHandlerOptions["clearTrackedActiveRun"];
-    markTrackedRunTerminalPersisted?: AgentEventHandlerOptions["markTrackedRunTerminalPersisted"];
-    trackTrackedRunTerminalPersistence?: AgentEventHandlerOptions["trackTrackedRunTerminalPersistence"];
-    resolveActiveLifecycleGenerationForRun?: (runId: string) => string | undefined;
-    updateRunToolErrorSummary?: AgentEventHandlerOptions["updateRunToolErrorSummary"];
-    resolveSessionActiveRunState?: AgentEventHandlerOptions["resolveSessionActiveRunState"];
-  }) {
-    const nowSpy =
-      params?.now === undefined ? undefined : vi.spyOn(Date, "now").mockReturnValue(params.now);
-    const broadcast = vi.fn();
-    const broadcastToConnIds = vi.fn();
-    const nodeSendToSession = vi.fn();
-    const clearAgentRunContext = vi.fn();
-    const clearTrackedActiveRun =
-      vi.fn<NonNullable<AgentEventHandlerOptions["clearTrackedActiveRun"]>>();
-    const agentRunSeq = new Map<string, number>();
-    const chatRunState = createChatRunState();
-    const toolEventRecipients = createToolEventRecipientRegistry();
-    const sessionEventSubscribers = createSessionEventSubscriberRegistry();
-    const sessionMessageSubscribers = createSessionMessageSubscriberRegistry();
-
-    const handler = createAgentEventHandler({
-      broadcast,
-      broadcastToConnIds,
-      nodeSendToSession,
-      agentRunSeq,
-      chatRunState,
-      resolveSessionKeyForRun: params?.resolveSessionKeyForRun ?? (() => undefined),
-      clearAgentRunContext,
-      toolEventRecipients,
-      sessionEventSubscribers,
-      sessionMessageSubscribers,
-      loadGatewaySessionRowForSnapshot: loadGatewaySessionRow,
-      lifecycleErrorRetryGraceMs: params?.lifecycleErrorRetryGraceMs,
-      isChatSendRunActive: params?.isChatSendRunActive,
-      clearTrackedActiveRun: params?.clearTrackedActiveRun ?? clearTrackedActiveRun,
-      markTrackedRunTerminalPersisted: params?.markTrackedRunTerminalPersisted,
-      trackTrackedRunTerminalPersistence: params?.trackTrackedRunTerminalPersistence,
-      resolveActiveLifecycleGenerationForRun: params?.resolveActiveLifecycleGenerationForRun,
-      updateRunToolErrorSummary: params?.updateRunToolErrorSummary,
-      resolveSessionActiveRunState: params?.resolveSessionActiveRunState,
+  function createHarness(params?: AgentEventTestHarnessOptions) {
+    const projection = lineageProjection;
+    return createAgentEventTestHarness({
+      ...params,
+      loadGatewaySessionLifecycleSnapshotForEvent: loadGatewaySessionLifecycleSnapshotMock,
+      persistGatewaySessionLifecycleEventForEvent: persistGatewaySessionLifecycleEventMock,
+      getSessionRowProjection: () => projection,
     });
-
-    return {
-      nowSpy,
-      broadcast,
-      broadcastToConnIds,
-      nodeSendToSession,
-      clearAgentRunContext,
-      clearTrackedActiveRun,
-      agentRunSeq,
-      chatRunState,
-      toolEventRecipients,
-      sessionEventSubscribers,
-      sessionMessageSubscribers,
-      handler,
-    };
   }
 
-  function emitRun1AssistantText(
-    harness: ReturnType<typeof createHarness>,
-    text: string,
-    field: "text" | "delta" = "text",
-  ): ReturnType<typeof createHarness> {
-    harness.chatRunState.registry.add("run-1", {
-      sessionKey: "session-1",
-      clientRunId: "client-1",
+  function claimOwnedRun(runId: string, context: Parameters<typeof claimAgentRunContext>[1]) {
+    return expectDefined(
+      claimAgentRunContext(runId, context, { exclusive: true, trackOwner: true }),
+      "run owner claim",
+    );
+  }
+
+  it("resolves each synchronous streamed event once while keeping routing current", () => {
+    let sessionKey = "agent:main:first";
+    const resolveSessionKeyForRun = vi.fn(() => sessionKey);
+    const h = createHarness({ resolveSessionKeyForRun });
+    onTestFinished(async () => {
+      await h.handler.dispose();
+      h.chatRunState.clear();
     });
-    harness.handler({
-      runId: "run-1",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { [field]: text },
-    });
-    return harness;
-  }
+    const expected = [];
+    for (let seq = 1; seq <= 12; seq++) {
+      if (seq === 7) {
+        sessionKey = "agent:main:second";
+      }
+      const stream = seq % 2 ? "assistant" : "thinking";
+      const data = { text: `fragment ${seq}` };
+      expect(h.emit("streamed-run", stream, data, { seq })).toBeUndefined();
+      expected.push({ runId: "streamed-run", sessionKey, stream, seq, data });
+    }
+    expect(h.agent().map(([, payload]) => payload)).toMatchObject(expected);
+    expect(resolveSessionKeyForRun).toHaveBeenCalledTimes(12);
+  });
 
-  function chatBroadcastCalls(broadcast: ReturnType<typeof vi.fn>) {
-    return broadcast.mock.calls.filter(([event]) => event === "chat");
-  }
-
-  function agentBroadcastCalls(broadcast: ReturnType<typeof vi.fn>) {
-    return broadcast.mock.calls.filter(([event]) => event === "agent");
-  }
-
-  function sessionChatCalls(nodeSendToSession: ReturnType<typeof vi.fn>) {
-    return nodeSendToSession.mock.calls.filter(([, event]) => event === "chat");
-  }
-
-  it("carries prepared validation diagnostics into active run state", () => {
-    const updateRunToolErrorSummary = vi.fn();
-    const { chatRunState, handler } = createHarness({ updateRunToolErrorSummary });
-    chatRunState.registry.add("provider-run", {
-      sessionKey: "session-1",
-      clientRunId: "client-run",
-    });
-
-    handler({
-      runId: "provider-run",
-      seq: 1,
-      stream: "tool",
-      ts: 1_000,
-      data: {
-        phase: "result",
-        name: "edit",
-        isError: true,
-        toolErrorSummary: "edit tool validation failed: edits: must be an array",
+  it("projects successful widgets into live assistant snapshots without final text", async () => {
+    const h = createHarness();
+    h.registerNamed("widgets", {
+      chatSendTiming: {
+        ackedAtMs: 0,
+        receivedAtMs: 0,
+        dispatchStartedAtMs: 0,
+        connId: "conn-widgets",
       },
     });
+    await h.emitMany("run-widgets", [
+      ["tool", { phase: "result", name: "show_widget", result: widgetResult("alpha") }],
+      ["tool", { phase: "result", name: "show_widget", result: widgetResult("beta").content }],
+      ["tool", { phase: "result", name: "show_widget", result: widgetResult("alpha") }],
+      ["assistant", { text: "" }],
+      ["lifecycle", { phase: "end" }],
+    ]);
 
-    expect(updateRunToolErrorSummary).toHaveBeenCalledWith({
-      runId: "provider-run",
-      clientRunId: "client-run",
-      summary: "edit tool validation failed: edits: must be an array",
+    const content = ["alpha", "beta"].map((id) => ({
+      type: "canvas",
+      preview: {
+        kind: "canvas",
+        surface: "assistant_message",
+        render: "url",
+        title: id,
+        url: `/__openclaw__/canvas/documents/${id}/index.html`,
+        viewId: id,
+        sandbox: "scripts",
+      },
+      rawText: null,
+    }));
+    expect(h.chat().at(-1)?.[1]).toMatchObject({
+      message: { role: "assistant", content },
     });
+    for (const [, payload] of h.chat()) {
+      expect(payload.message?.content).toEqual(content);
+      expect(Value.Check(ChatEventSchema, payload)).toBe(true);
+    }
+    expect(h.nodeChat().at(-1)?.[2].message.content).toEqual(content);
+    expect(
+      h.broadcastToConnIds.mock.calls.filter(([event]) => event === "chat.send_timing"),
+    ).toEqual([
+      [
+        "chat.send_timing",
+        expect.objectContaining({
+          phase: "first-assistant-event",
+          runId: "client-widgets",
+          sessionKey: "session-widgets",
+        }),
+        new Set(["conn-widgets"]),
+        { dropIfSlow: true },
+      ],
+    ]);
+
+    h.registerNamed("widgets");
+    h.broadcast.mockClear();
+    await h.emitMany("run-widgets", [
+      ["assistant", { text: "Next turn." }],
+      ["lifecycle", { phase: "end" }],
+    ]);
+    expect(h.chat().at(-1)?.[1]).toMatchObject({
+      message: { content: [{ type: "text", text: "Next turn." }] },
+    });
+  });
+
+  registerBoundedWidgetSnapshotsTest({ createHarness, widgetResult, logWarnMock });
+
+  it("drops failed-attempt widgets before a runtime retry succeeds", async () => {
+    vi.useFakeTimers();
+    const h = createHarness({ lifecycleErrorRetryGraceMs: 100 });
+    h.registerNamed("widgets");
+    await h.emitMany("run-widgets", [
+      ["tool", { phase: "result", name: "show_widget", result: widgetResult("failed-attempt") }],
+      ["lifecycle", { phase: "error", error: "retryable failure" }],
+      ["tool", { phase: "result", name: "show_widget", result: widgetResult("retried") }],
+      ["lifecycle", { phase: "end" }],
+    ]);
+    expect(h.chat().at(-1)?.[1]).toMatchObject({
+      state: "final",
+      message: { content: [{ type: "canvas", preview: { viewId: "retried" } }] },
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    await h.handler.dispose();
+  });
+
+  it("retires tool-only widgets when a new owner reuses the run before assistant text", async () => {
+    const h = createHarness();
+    const runId = "widget-owner-reuse";
+    const claim = () =>
+      claimOwnedRun(runId, { sessionKey: "session-widgets", isControlUiVisible: false });
+    const firstClaim = claim();
+    let currentClaim = firstClaim;
+    h.sessionMessageSubscribers.subscribe("conn-widgets", "session-widgets");
+    const stop = subscribeAgentEvents(h.handler);
+    const emitWidget = (id: string, owner: string) =>
+      emitAgentEventForOwner(
+        {
+          runId,
+          stream: "tool",
+          data: { phase: "result", name: "show_widget", result: widgetResult(id) },
+        },
+        owner,
+      );
+    try {
+      emitWidget("retired", firstClaim);
+      releaseAgentRunContext(runId, firstClaim);
+      currentClaim = claim();
+      emitWidget("fresh", currentClaim);
+      emitWidget("late", firstClaim);
+      emitAgentEventForOwner({ runId, stream: "lifecycle", data: { phase: "end" } }, currentClaim);
+      await stop.drain();
+      expect(h.targetedChat().at(-1)?.[1]).toMatchObject({
+        state: "final",
+        message: { content: [{ type: "canvas", preview: { viewId: "fresh" } }] },
+      });
+    } finally {
+      await stop();
+      releaseAgentRunContext(runId, firstClaim);
+      releaseAgentRunContext(runId, currentClaim);
+      await h.handler.dispose();
+      h.chatRunState.clear();
+    }
+  });
+
+  it("retains standalone warnings and Guardian decisions in the client-owned reconnect snapshot", async () => {
+    const h = createHarness();
+    h.register("provider-run", "session-1", "client-run");
+
+    await h.emitMany("provider-run", [
+      ["notice", { phase: "warning", message: "Custom execution rules were not applied." }],
+      [
+        "codex_app_server.guardian",
+        { phase: "started", reviewId: "network-review", targetItemId: null, status: "inProgress" },
+      ],
+      [
+        "codex_app_server.guardian",
+        { phase: "completed", reviewId: "network-review", targetItemId: null, status: "denied" },
+      ],
+    ]);
+
+    expect(h.inFlight("client-run").events).toMatchObject([
+      {
+        runId: "client-run",
+        sessionKey: "session-1",
+        stream: "notice",
+        data: { phase: "warning", message: "Custom execution rules were not applied." },
+      },
+      {
+        runId: "client-run",
+        sessionKey: "session-1",
+        stream: "codex_app_server.guardian",
+        data: { phase: "completed", reviewId: "network-review", status: "denied" },
+      },
+    ]);
+
+    await h.emit(
+      "provider-run",
+      "codex_app_server.guardian",
+      {
+        phase: "strict_review_required",
+        reviewId: "command-review",
+        targetItemId: "command-item",
+      },
+      { seq: 4 },
+    );
+    expect(h.inFlight("client-run").events?.at(-1)?.data).toMatchObject({
+      phase: "strict_review_required",
+      reviewId: "command-review",
+    });
+
+    await h.emit(
+      "provider-run",
+      "codex_app_server.guardian",
+      {
+        phase: "completed",
+        reviewId: "command-review",
+        targetItemId: "command-item",
+        status: "approved",
+      },
+      { seq: 5 },
+    );
+    expect(h.inFlight("client-run").events).not.toContainEqual(
+      expect.objectContaining({ data: expect.objectContaining({ reviewId: "command-review" }) }),
+    );
   });
 
   it.each([
     { stream: "assistant", data: { text: "Recovered" } },
     { stream: "tool", data: { phase: "start", name: "read" } },
-  ] as const)("clears stale validation diagnostics on $stream progress", (progressEvent) => {
+  ] as const)("clears stale validation diagnostics on $stream progress", async (progressEvent) => {
     const updateRunToolErrorSummary = vi.fn();
-    const { chatRunState, handler } = createHarness({ updateRunToolErrorSummary });
-    chatRunState.registry.add("provider-run", {
-      sessionKey: "session-1",
-      clientRunId: "client-run",
-    });
-
-    handler({
-      runId: "provider-run",
-      seq: 1,
-      stream: "tool",
-      ts: 1_000,
-      data: {
+    const h = createHarness({ updateRunToolErrorSummary });
+    h.register("provider-run", "session-1", "client-run");
+    await h.emit(
+      "provider-run",
+      "tool",
+      {
         phase: "result",
         name: "edit",
         isError: true,
         toolErrorSummary: "edit tool validation failed: invalid arguments",
       },
-    });
-    handler({
+      { ts: 1_000 },
+    );
+    expect(updateRunToolErrorSummary).toHaveBeenCalledWith({
       runId: "provider-run",
+      clientRunId: "client-run",
+      summary: "edit tool validation failed: invalid arguments",
+    });
+    await h.emit("provider-run", progressEvent.stream, progressEvent.data, {
       seq: 2,
-      stream: progressEvent.stream,
       ts: 1_100,
-      data: progressEvent.data,
     });
 
     expect(updateRunToolErrorSummary).toHaveBeenLastCalledWith({
@@ -253,23 +379,7 @@ describe("agent event handler", () => {
     });
   });
 
-  function sessionAgentCalls(nodeSendToSession: ReturnType<typeof vi.fn>) {
-    return nodeSendToSession.mock.calls.filter(([, event]) => event === "agent");
-  }
-
-  function requireCall<T>(call: T | undefined, label: string): T {
-    if (call === undefined) {
-      throw new Error(`expected ${label}`);
-    }
-    return call;
-  }
-
-  function requireRecord(value: unknown, label: string): Record<string, unknown> {
-    if (typeof value !== "object" || value === null) {
-      throw new Error(`${label} was not an object`);
-    }
-    return value as Record<string, unknown>;
-  }
+  const requireRecord = createRequireRecord("object", "label-not-object");
 
   function expectRecordFields(record: Record<string, unknown>, fields: Record<string, unknown>) {
     for (const [key, value] of Object.entries(fields)) {
@@ -286,21 +396,13 @@ describe("agent event handler", () => {
     expectRecordFields(requireRecord(payload.data, "event payload data"), fields);
   }
 
-  function requireMockCall(mock: ReturnType<typeof vi.fn>, index: number, label: string) {
-    const call = mock.mock.calls[index];
-    if (!call) {
-      throw new Error(`missing ${label} call ${index + 1}`);
-    }
-    return call;
-  }
-
   function requireMockArg(
     mock: ReturnType<typeof vi.fn>,
     index: number,
     argIndex: number,
     label: string,
   ) {
-    return requireMockCall(mock, index, label)[argIndex];
+    return expectDefined(mock.mock.calls[index], `${label} call ${index + 1}`)[argIndex];
   }
 
   function requireMockPayload(
@@ -312,1232 +414,690 @@ describe("agent event handler", () => {
     return requireRecord(requireMockArg(mock, index, payloadIndex, label), label);
   }
 
-  const FALLBACK_LIFECYCLE_DATA = {
-    phase: "fallback",
-    selectedProvider: "fireworks",
-    selectedModel: "fireworks/accounts/fireworks/routers/kimi-k2p5-turbo",
-    activeProvider: "deepinfra",
-    activeModel: "moonshotai/Kimi-K2.5",
-  } as const;
-
-  function emitLifecycleEnd(
-    handler: ReturnType<typeof createHarness>["handler"],
-    runId: string,
-    seq = 2,
-  ) {
-    handler({
-      runId,
-      seq,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "end" },
-    });
-  }
-
-  function emitFallbackLifecycle(params: {
-    handler: ReturnType<typeof createHarness>["handler"];
-    runId: string;
-    seq?: number;
-    sessionKey?: string;
-  }) {
-    params.handler({
-      runId: params.runId,
-      seq: params.seq ?? 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
-      data: { ...FALLBACK_LIFECYCLE_DATA },
-    });
-  }
-
-  function expectSingleAgentBroadcastPayload(broadcast: ReturnType<typeof vi.fn>) {
-    const broadcastAgentCalls = broadcast.mock.calls.filter(([event]) => event === "agent");
-    expect(broadcastAgentCalls).toHaveLength(1);
-    return broadcastAgentCalls[0]?.[1] as {
-      runId?: string;
-      sessionKey?: string;
-      stream?: string;
-      data?: Record<string, unknown>;
-    };
-  }
-
-  function expectSingleFinalChatPayload(broadcast: ReturnType<typeof vi.fn>) {
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(1);
-    const payload = chatCalls[0]?.[1] as {
-      state?: string;
-      message?: unknown;
-    };
-    expect(payload.state).toBe("final");
-    return payload;
-  }
-
-  it("injects isHeartbeat into agent broadcast payloads when present in run context", () => {
-    const harness = createHarness();
-    registerAgentRunContext("run-heartbeat-true", { sessionKey: "session-1", isHeartbeat: true });
-    registerAgentRunContext("run-heartbeat-false", { sessionKey: "session-2", isHeartbeat: false });
-
-    // 1. isHeartbeat: true
-    harness.handler({
-      runId: "run-heartbeat-true",
-      seq: 1,
-      stream: "assistant",
-      ts: 100,
-      data: { text: "hello" },
-    });
-
-    const agentPayload1 = requireRecord(
-      requireCall(
-        harness.broadcast.mock.calls.find(([event]) => event === "agent")?.[1],
-        "agent broadcast payload",
-      ),
-      "agent broadcast payload",
-    );
-    expect(agentPayload1.isHeartbeat).toBe(true);
-
-    // sessionKey is required for nodeSendToSession to be called
-    harness.chatRunState.registry.add("run-heartbeat-true", {
-      sessionKey: "session-1",
-      clientRunId: "run-heartbeat-true",
-    });
-    harness.handler({
-      runId: "run-heartbeat-true",
-      seq: 2,
-      stream: "assistant",
-      ts: 100,
-      data: { text: "hello" },
-    });
-
-    const nodeSendPayload1 = requireRecord(
-      requireCall(
-        harness.nodeSendToSession.mock.calls.find(([, event]) => event === "agent")?.[2],
-        "agent node-send payload",
-      ),
-      "agent node-send payload",
-    );
-    expect(nodeSendPayload1.isHeartbeat).toBe(true);
-
-    harness.broadcast.mockClear();
-    harness.nodeSendToSession.mockClear();
-
-    // 2. isHeartbeat: false
-    harness.chatRunState.registry.add("run-heartbeat-false", {
-      sessionKey: "session-2",
-      clientRunId: "run-heartbeat-false",
-    });
-    harness.handler({
-      runId: "run-heartbeat-false",
-      seq: 1,
-      stream: "assistant",
-      ts: 101,
-      data: { text: "hello" },
-    });
-
-    const agentPayload2 = requireRecord(
-      requireCall(
-        harness.broadcast.mock.calls.find(([event]) => event === "agent")?.[1],
-        "agent broadcast payload",
-      ),
-      "agent broadcast payload",
-    );
-    expect(agentPayload2.isHeartbeat).toBe(false);
-
-    const nodeSendPayload2 = requireRecord(
-      requireCall(
-        harness.nodeSendToSession.mock.calls.find(([, event]) => event === "agent")?.[2],
-        "agent node-send payload",
-      ),
-      "agent node-send payload",
-    );
-    expect(nodeSendPayload2.isHeartbeat).toBe(false);
-
-    harness.broadcast.mockClear();
-    harness.nodeSendToSession.mockClear();
-
-    // 3. isHeartbeat: undefined (absent)
-    harness.chatRunState.registry.add("run-normal", {
-      sessionKey: "session-3",
-      clientRunId: "run-normal",
-    });
-    harness.handler({
-      runId: "run-normal",
-      seq: 1,
-      stream: "assistant",
-      ts: 102,
-      data: { text: "hello" },
-    });
-
-    const normalBroadcast = requireRecord(
-      requireCall(
-        harness.broadcast.mock.calls.find(([event]) => event === "agent")?.[1],
-        "normal agent broadcast payload",
-      ),
-      "normal agent broadcast payload",
-    );
-    expect("isHeartbeat" in normalBroadcast).toBe(false);
-
-    const normalNodeSend = requireRecord(
-      requireCall(
-        harness.nodeSendToSession.mock.calls.find(([, event]) => event === "agent")?.[2],
-        "normal agent node-send payload",
-      ),
-      "normal agent node-send payload",
-    );
-    expect("isHeartbeat" in normalNodeSend).toBe(false);
-  });
-
-  it.each(["text", "delta"] as const)("emits chat delta for assistant %s-only events", (field) => {
-    const { broadcast, nodeSendToSession, nowSpy } = emitRun1AssistantText(
-      createHarness({ now: 1_000 }),
-      "Hello world",
-      field,
-    );
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(1);
-    const payload = chatCalls[0]?.[1] as {
-      state?: string;
-      deltaText?: string;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(payload.state).toBe("delta");
-    expect(payload.deltaText).toBe("Hello world");
-    expect(payload.message?.content?.[0]?.text).toBe("Hello world");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-    nowSpy?.mockRestore();
-  });
-
-  it("keeps internal context private when it spans delta-only events", () => {
-    const { broadcast, chatRunState, handler, nowSpy } = createHarness({ now: 1_000 });
-    chatRunState.registry.add("run-split-context", {
-      sessionKey: "session-split-context",
-      clientRunId: "client-split-context",
-    });
-
-    const deltas = [
-      `Visible\n${INTERNAL_RUNTIME_CONTEXT_BEGIN}\n`,
-      "private runtime detail\n",
-      `${INTERNAL_RUNTIME_CONTEXT_END}\nAfter`,
-    ];
-    deltas.forEach((delta, index) => {
-      handler({
-        runId: "run-split-context",
-        seq: index + 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { delta },
-      });
-    });
-    emitLifecycleEnd(handler, "run-split-context", 4);
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(JSON.stringify(chatCalls)).not.toContain("private runtime detail");
-    const finalPayload = chatCalls.at(-1)?.[1] as {
-      state?: string;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(finalPayload.state).toBe("final");
-    expect(finalPayload.message?.content?.[0]?.text).toBe("Visible\n\nAfter");
-    nowSpy?.mockRestore();
-  });
-
-  it("emits the first assistant chat.send timing event to the originating Control UI", () => {
-    const { broadcastToConnIds, chatRunState, handler, nowSpy } = createHarness({ now: 1_000 });
-    chatRunState.registry.add("run-1", {
-      sessionKey: "session-1",
-      clientRunId: "client-1",
-      chatSendTiming: {
-        ackedAtMs: 0,
-        connId: "conn-control-ui",
-        dispatchStartedAtMs: 0,
-        receivedAtMs: 0,
-      },
-    });
-
-    handler({
-      runId: "run-1",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world" },
-    });
-    handler({
-      runId: "run-1",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world again" },
-    });
-
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    expect(broadcastToConnIds).toHaveBeenCalledWith(
-      "chat.send_timing",
-      expect.objectContaining({
-        phase: "first-assistant-event",
-        runId: "client-1",
-        sessionKey: "session-1",
-        ackToPhaseMs: expect.any(Number),
-        dispatchStartedToPhaseMs: expect.any(Number),
-        receivedToPhaseMs: expect.any(Number),
-      }),
-      new Set(["conn-control-ui"]),
-      { dropIfSlow: true },
-    );
-    nowSpy?.mockRestore();
-  });
-
-  it("emits first assistant chat.send timing when text first flushes on final", () => {
-    const { broadcastToConnIds, chatRunState, handler, nowSpy } = createHarness({ now: 1_000 });
-    chatRunState.registry.add("run-final-only", {
-      sessionKey: "session-1",
-      clientRunId: "client-final",
-      chatSendTiming: {
-        ackedAtMs: 0,
-        connId: "conn-control-ui",
-        dispatchStartedAtMs: 0,
-        receivedAtMs: 0,
-      },
-    });
-    chatRunState.buffers.set("client-final", "Final only reply");
-
-    handler({
-      runId: "run-final-only",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "end" },
-    });
-
-    expect(broadcastToConnIds).toHaveBeenCalledWith(
-      "chat.send_timing",
-      expect.objectContaining({
-        phase: "first-assistant-event",
-        runId: "client-final",
-        sessionKey: "session-1",
-        ackToPhaseMs: expect.any(Number),
-        dispatchStartedToPhaseMs: expect.any(Number),
-        receivedToPhaseMs: expect.any(Number),
-      }),
-      new Set(["conn-control-ui"]),
-      { dropIfSlow: true },
-    );
-    nowSpy?.mockRestore();
-  });
-
-  it("coalesces assistant agent events under the chat delta throttle", () => {
+  it("sanitizes only broadcasted assistant buffers while preserving cross-frame tags", async () => {
     let now = 10_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-agent-throttle", {
-      sessionKey: "session-agent-throttle",
-      clientRunId: "client-agent-throttle",
-    });
+    const h = createHarness();
+    h.registerNamed("lazy-sanitize");
 
-    for (let i = 0; i < 5; i += 1) {
-      now = 10_000 + i * 20;
-      handler({
-        runId: "run-agent-throttle",
-        seq: i + 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "x".repeat(i + 1), delta: "x" },
-      });
+    const deltas = [
+      "Visible",
+      `\n${INTERNAL_RUNTIME_CONTEXT_BEGIN.slice(0, 20)}`,
+      `${INTERNAL_RUNTIME_CONTEXT_BEGIN.slice(20)}\nprivate runtime detail\n`,
+      ...Array.from({ length: 16 }, (_, index) => `private fragment ${index}\n`),
+      INTERNAL_RUNTIME_CONTEXT_END.slice(0, 18),
+      `${INTERNAL_RUNTIME_CONTEXT_END.slice(18)}\nAfter [[reply_`,
+      "to_current]] done",
+    ];
+    for (const [index, delta] of deltas.entries()) {
+      now = 10_000 + index;
+      await h.emit("run-lazy-sanitize", "assistant", { delta }, { seq: index + 1 });
     }
 
-    const agentCalls = agentBroadcastCalls(broadcast);
-    expect(agentCalls).toHaveLength(1);
-    expect(sessionAgentCalls(nodeSendToSession)).toHaveLength(1);
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(1);
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-    expect((agentCalls[0][1] as { data?: { text?: string } }).data?.text).toBe("x");
+    expect(h.chat()).toHaveLength(1);
+    await h.end("run-lazy-sanitize", deltas.length + 1);
+
+    const payloads = h.chat().map(([, payload]) => payload) as Array<{
+      state?: string;
+      message?: { content?: Array<{ text?: string }> };
+    }>;
+    expect(payloads.map((payload) => payload.message?.content?.[0]?.text)).toEqual([
+      "Visible",
+      "Visible\n\nAfter  done",
+      "Visible\n\nAfter  done",
+    ]);
+    expect(JSON.stringify(payloads)).not.toContain("private runtime detail");
     nowSpy.mockRestore();
   });
 
-  it("flushes coalesced assistant agent text before lifecycle end", () => {
-    let now = 20_000;
+  it.each(["rate_limit"])(
+    "keeps %s retries transient through long backoff and subsequent assistant output",
+    async (reason) => {
+      vi.useFakeTimers();
+      const h = createHarness();
+      h.registerNamed("retry");
+      for (let attempt = 2; attempt <= 5; attempt++) {
+        await h.emit(
+          "run-retry",
+          "lifecycle",
+          {
+            phase: "finishing",
+            error: "provider rate limit",
+          },
+          { seq: attempt * 2 },
+        );
+        await h.emit(
+          "run-retry",
+          "run_status",
+          {
+            phase: "retrying",
+            attempt,
+            maxAttempts: 10,
+            reason,
+            retryAt: 1_800_000_000_000 + attempt * 30_000,
+          },
+          { seq: attempt * 2 + 1 },
+        );
+        vi.advanceTimersByTime(30_000);
+      }
+      expect(h.chat().map(([, payload]) => payload)).toEqual(
+        [2, 3, 4, 5].map((attempt) =>
+          expect.objectContaining({
+            runId: "client-retry",
+            state: "status",
+            phase: "starting_model",
+            retry: {
+              attempt,
+              maxAttempts: 10,
+              reason,
+              retryAt: 1_800_000_000_000 + attempt * 30_000,
+            },
+          }),
+        ),
+      );
+      expect(h.clearAgentRunContext).not.toHaveBeenCalled();
+      expect(persistGatewaySessionLifecycleEventMock).not.toHaveBeenCalled();
+      await h.emit("run-retry", "assistant", { text: "I", delta: "I" }, { seq: 12 });
+      vi.advanceTimersByTime(500);
+      await h.emit("run-retry", "assistant", { text: "I agree", delta: " agree" }, { seq: 13 });
+      await h.end("run-retry", 14);
+      expect(h.chat().map(([, payload]) => payload.state)).toEqual([
+        "status",
+        "status",
+        "status",
+        "status",
+        "delta",
+        "delta",
+        "final",
+      ]);
+      expect(h.chat().at(-1)?.[1]).toMatchObject({
+        runId: "client-retry",
+        message: { content: [{ type: "text", text: "I agree" }] },
+      });
+    },
+  );
+
+  it("keeps hidden progress batched while timer callbacks are overdue", async () => {
+    vi.useFakeTimers();
+    let now = 10_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-agent-flush", {
-      sessionKey: "session-agent-flush",
-      clientRunId: "client-agent-flush",
-    });
-
-    handler({
-      runId: "run-agent-flush",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello", delta: "Hello" },
-    });
-    now = 20_050;
-    handler({
-      runId: "run-agent-flush",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world", delta: " world" },
-    });
-    now = 20_090;
-    handler({
-      runId: "run-agent-flush",
-      seq: 3,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world!", delta: "!" },
-    });
-    handler({
-      runId: "run-agent-flush",
-      seq: 4,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "end" },
-    });
-
-    const agentCalls = agentBroadcastCalls(broadcast);
-    expect(agentCalls).toHaveLength(3);
-    expect((agentCalls[0][1] as { data?: { text?: string } }).data?.text).toBe("Hello");
-    expect((agentCalls[1][1] as { data?: { delta?: string } }).data?.delta).toBe(" world!");
-    expect((agentCalls[1][1] as { data?: { text?: string } }).data?.text).toBe("Hello world!");
-    expect((agentCalls[1][1] as { seq?: number }).seq).toBe(3);
-    expect((agentCalls[2][1] as { stream?: string; data?: { phase?: string } }).stream).toBe(
-      "lifecycle",
+    const h = createHarness();
+    const runs = Array.from(
+      {
+        length: 32,
+      },
+      (_, index) => {
+        const name = `overdue-${index}`;
+        const run = {
+          runId: `run-${name}`,
+          clientRunId: `client-${name}`,
+          sessionKey: `session-${name}`,
+          recipient: `conn-${name}`,
+          chunks: Array.from(
+            {
+              length: 5,
+            },
+            (_chunk, step) => `[${index}:${step}]🚀`,
+          ),
+        };
+        h.registerNamed(name);
+        registerAgentRunContext(run.runId, {
+          sessionKey: run.sessionKey,
+          isControlUiVisible: false,
+        });
+        h.sessionMessageSubscribers.subscribe(run.recipient, run.sessionKey);
+        return run;
+      },
     );
-    expect((agentCalls[2][1] as { data?: { phase?: string } }).data?.phase).toBe("end");
-    expect(sessionAgentCalls(nodeSendToSession)).toHaveLength(3);
-    nowSpy.mockRestore();
+    const delivery = h.broadcastToConnIds;
+    const progressFor = (runId: string) =>
+      agentBroadcastCalls(delivery)
+        .map(([, payload]) => payload as AgentEventPayload)
+        .filter((payload) => payload.runId === runId);
+    const chatFor = (runId: string) =>
+      chatBroadcastCalls(delivery)
+        .map(([, payload]) => payload)
+        .filter((payload) => payload.runId === runId);
+    const emitStep = async (step: number) => {
+      for (const run of runs) {
+        const text = run.chunks.slice(0, step + 1).join("");
+        await h.emit(run.runId, "item", answerCandidate("shared-item", text), {
+          seq: step * 2 + 1,
+        });
+        await h.emit(
+          run.runId,
+          "assistant",
+          {
+            text,
+            delta: run.chunks[step],
+          },
+          {
+            seq: step * 2 + 2,
+          },
+        );
+      }
+    };
+    const leadingFrames = 1;
+    try {
+      await emitStep(0);
+      now += 1;
+      await emitStep(1);
+      now += 100;
+      await emitStep(2);
+      for (const run of runs) {
+        expect(progressFor(run.clientRunId)).toHaveLength(leadingFrames);
+      }
+      vi.advanceTimersByTime(75);
+      for (const run of runs) {
+        const progress = progressFor(run.clientRunId);
+        expect(progress).toHaveLength(leadingFrames * 2);
+        expect(progress.findLast((event) => event.stream === "item")?.data.progressText).toBe(
+          run.chunks.slice(0, 3).join(""),
+        );
+      }
+
+      now += 200;
+      await emitStep(3);
+      now += 100;
+      await emitStep(4);
+      for (const run of runs) {
+        expect(progressFor(run.clientRunId)).toHaveLength(leadingFrames * 2);
+      }
+      vi.advanceTimersByTime(1);
+      for (const run of runs) {
+        const expected = run.chunks.join("");
+        const progress = progressFor(run.clientRunId);
+        expect(progress).toHaveLength(leadingFrames * 3);
+        expect(progress.findLast((event) => event.stream === "item")?.data).toEqual(
+          answerCandidate("shared-item", expected),
+        );
+        expect(progress.every((event) => event.sessionKey === run.sessionKey)).toBe(true);
+        expect(
+          progress
+            .filter((event) => event.stream === "assistant")
+            .map((event) => event.data.delta)
+            .join(""),
+        ).toBe("");
+        await h.emit(run.runId, "item", answerCandidate("shared-item", expected, "selected"), {
+          seq: 11,
+        });
+        await h.end(run.runId, 12);
+        const chat = chatFor(run.clientRunId);
+        expect(
+          chat
+            .filter((payload) => payload.state === "delta")
+            .map((payload) => payload.deltaText)
+            .join(""),
+        ).toBe(expected);
+        expect(chat.at(-1)).toMatchObject({
+          state: "final",
+          message: {
+            content: [
+              {
+                type: "text",
+                text: expected,
+              },
+            ],
+          },
+        });
+        const scopedCalls = delivery.mock.calls.filter(
+          ([, payload]) => payload.runId === run.clientRunId,
+        );
+        for (const [, payload, recipients] of scopedCalls) {
+          expect(payload.sessionKey).toBe(run.sessionKey);
+          expect(recipients).toEqual(new Set([run.recipient]));
+        }
+      }
+      expect(h.broadcast).not.toHaveBeenCalled();
+      expect(h.nodeSendToSession).not.toHaveBeenCalled();
+      const completedCalls = delivery.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(delivery).toHaveBeenCalledTimes(completedCalls);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await h.handler.dispose();
+      h.chatRunState.clear();
+      nowSpy.mockRestore();
+    }
   });
 
-  it("flushes pending assistant agent deltas before post-window text", () => {
-    let now = 22_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-agent-window", {
-      sessionKey: "session-agent-window",
-      clientRunId: "client-agent-window",
-    });
+  it.each([
+    [
+      "native item start",
+      "item",
+      { itemId: "command-1", kind: "command", title: "Command", phase: "start" },
+    ],
+  ] as const)("flushes candidate and assistant progress before %s", async (_name, stream, data) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const h = createHarness();
+    h.registerNamed("candidate-boundary");
+    h.toolEventRecipients.add("run-candidate-boundary", "conn-tools");
 
-    handler({
-      runId: "run-agent-window",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hel", delta: "Hel" },
-    });
-    now = 22_050;
-    handler({
-      runId: "run-agent-window",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello", delta: "lo" },
-    });
-    now = 22_200;
-    handler({
-      runId: "run-agent-window",
-      seq: 3,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello!", delta: "!" },
-    });
+    try {
+      await h.emitMany("run-candidate-boundary", [
+        ["item", answerCandidate("answer-1", "Hel")],
+        ["assistant", { text: "Hel", delta: "Hel" }],
+        ["item", answerCandidate("answer-1", "Hello")],
+        ["assistant", { text: "Hello", delta: "lo" }],
+      ]);
+      expect(h.agent().length).toBeLessThanOrEqual(2);
 
-    const agentCalls = agentBroadcastCalls(broadcast);
-    expect(agentCalls).toHaveLength(3);
-    expect((agentCalls[0][1] as { data?: { delta?: string } }).data?.delta).toBe("Hel");
-    expect((agentCalls[1][1] as { data?: { delta?: string } }).data?.delta).toBe("lo");
-    expect((agentCalls[1][1] as { seq?: number }).seq).toBe(2);
-    expect((agentCalls[2][1] as { data?: { delta?: string } }).data?.delta).toBe("!");
-    expect((agentCalls[2][1] as { seq?: number }).seq).toBe(3);
-    expect(sessionAgentCalls(nodeSendToSession)).toHaveLength(3);
-    nowSpy.mockRestore();
+      await h.emit("run-candidate-boundary", stream, data, { seq: 5 });
+      const delivered = [h.broadcast, h.broadcastToConnIds]
+        .flatMap((sink) =>
+          sink.mock.calls.flatMap(([event, payload], index) =>
+            event === "agent"
+              ? [
+                  {
+                    order: expectDefined(sink.mock.invocationCallOrder[index], "agent call order"),
+                    payload: payload as AgentEventPayload,
+                  },
+                ]
+              : [],
+          ),
+        )
+        .toSorted((a, b) => a.order - b.order)
+        .map(({ payload }) => payload);
+      expect(delivered.filter((payload) => payload.seq >= 3)).toMatchObject([
+        { seq: 3, stream: "item", data: answerCandidate("answer-1", "Hello") },
+        { seq: 4, stream: "assistant", data: { text: "Hello" } },
+        { seq: 5, stream, data },
+      ]);
+      expect(
+        delivered
+          .filter((payload) => payload.seq < 5 && payload.stream === "assistant")
+          .map((payload) => payload.data.delta)
+          .join(""),
+      ).toBe("Hello");
+
+      await h.end("run-candidate-boundary", 6);
+      const completedCalls = h.broadcast.mock.calls.length;
+      vi.advanceTimersByTime(1_000);
+      expect(h.broadcast).toHaveBeenCalledTimes(completedCalls);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await h.handler.dispose();
+      h.chatRunState.clear();
+    }
   });
 
-  it("flushes older cross-stream agent deltas before immediate text", () => {
-    let now = 23_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-agent-cross-stream", {
-      sessionKey: "session-agent-cross-stream",
-      clientRunId: "client-agent-cross-stream",
-    });
+  it("isolates candidate batches across runs and releases an aborted run before session reuse", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const h = createHarness();
+    h.registerNamed("candidate-abort");
+    h.registerNamed("candidate-sibling");
+    const deliveredFor = (runId: string) =>
+      h
+        .agent()
+        .map(([, payload]) => payload as AgentEventPayload)
+        .filter((payload) => payload.runId === runId);
 
-    handler({
-      runId: "run-agent-cross-stream",
-      seq: 1,
-      stream: "thinking",
-      ts: Date.now(),
-      data: { text: "Think", delta: "Think" },
-    });
-    now = 23_050;
-    handler({
-      runId: "run-agent-cross-stream",
-      seq: 2,
-      stream: "thinking",
-      ts: Date.now(),
-      data: { text: "Thinking", delta: "ing" },
-    });
-    now = 23_080;
-    handler({
-      runId: "run-agent-cross-stream",
-      seq: 3,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Answer", delta: "Answer" },
-    });
+    try {
+      for (const [runId, prefix] of [
+        ["run-candidate-abort", "Alpha"],
+        ["run-candidate-sibling", "Beta"],
+      ] as const) {
+        await h.emitMany(runId, [
+          ["item", answerCandidate("shared-item-id", prefix)],
+          ["assistant", { text: prefix, delta: prefix }],
+          ["item", answerCandidate("shared-item-id", `${prefix} tail`)],
+          ["assistant", { text: `${prefix} tail`, delta: " tail" }],
+        ]);
+      }
+      expect(h.agent().length).toBeLessThanOrEqual(4);
+      const siblingBeforeAbort = deliveredFor("client-candidate-sibling");
+      await h.emit(
+        "run-candidate-abort",
+        "item",
+        answerCandidate("shared-item-id", "Alpha tail", "superseded"),
+        {
+          seq: 5,
+        },
+      );
+      await h.emit(
+        "run-candidate-abort",
+        "lifecycle",
+        { phase: "error", aborted: true, stopReason: "rpc" },
+        { seq: 6 },
+      );
+      expect(deliveredFor("client-candidate-sibling")).toEqual(siblingBeforeAbort);
+      expect(h.chat().at(-1)?.[1]).toMatchObject({
+        runId: "client-candidate-abort",
+        state: "aborted",
+        message: { content: [{ type: "text", text: "Alpha tail" }] },
+      });
 
-    const agentCalls = agentBroadcastCalls(broadcast);
-    expect(agentCalls.map(([, payload]) => (payload as { seq?: number }).seq)).toEqual([1, 2, 3]);
-    expect(agentCalls.map(([, payload]) => (payload as { stream?: string }).stream)).toEqual([
+      h.register("run-reuse", "session-candidate-abort", "client-reuse");
+      await h.emitMany("run-reuse", [
+        ["item", answerCandidate("shared-item-id", "Fresh")],
+        ["assistant", { text: "Fresh", delta: "Fresh" }],
+        ["item", answerCandidate("shared-item-id", "Fresh", "selected")],
+        ["lifecycle", { phase: "end" }],
+      ]);
+      const abortedDeliveries = deliveredFor("client-candidate-abort");
+      vi.advanceTimersByTime(75);
+      expect(deliveredFor("client-candidate-abort")).toEqual(abortedDeliveries);
+      const sibling = deliveredFor("client-candidate-sibling");
+      expect(sibling.findLast((payload) => payload.stream === "item")?.data).toEqual(
+        answerCandidate("shared-item-id", "Beta tail"),
+      );
+      expect(
+        sibling
+          .filter((payload) => payload.stream === "assistant")
+          .map((payload) => payload.data.delta)
+          .join(""),
+      ).toBe("Beta tail");
+      await h.emit(
+        "run-candidate-sibling",
+        "item",
+        answerCandidate("shared-item-id", "Beta tail", "selected"),
+        { seq: 5 },
+      );
+      await h.end("run-candidate-sibling", 6);
+      expect(
+        h
+          .chat()
+          .map(([, payload]) => payload)
+          .filter((payload) => payload.state === "final")
+          .map((payload) => [payload.runId, payload.message.content[0].text]),
+      ).toEqual([
+        ["client-reuse", "Fresh"],
+        ["client-candidate-sibling", "Beta tail"],
+      ]);
+      const completedCalls = h.broadcast.mock.calls.length;
+      vi.advanceTimersByTime(1_000);
+      expect(h.broadcast).toHaveBeenCalledTimes(completedCalls);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await h.handler.dispose();
+      h.chatRunState.clear();
+    }
+  });
+
+  it("delivers assistant text immediately after buffered thinking", async () => {
+    const h = createHarness({ now: 23_000 });
+    h.registerNamed("cross-stream");
+    await h.emit("run-cross-stream", "thinking", { text: "Think", delta: "Think" });
+    h.nowSpy?.mockReturnValue(23_050);
+    await h.emit("run-cross-stream", "thinking", { text: "Thinking", delta: "ing" }, { seq: 2 });
+    expect(h.agent()).toHaveLength(1);
+    expect(h.nodeAgent()).toHaveLength(1);
+    h.nowSpy?.mockReturnValue(23_080);
+    await h.emit("run-cross-stream", "assistant", { text: "Answer", delta: "Answer" }, { seq: 3 });
+    const calls = h.agent();
+    expect(calls.map(([, payload]) => payload.stream)).toEqual([
       "thinking",
       "thinking",
       "assistant",
     ]);
-    expect((agentCalls[1][1] as { data?: { delta?: string } }).data?.delta).toBe("ing");
-    expect(sessionAgentCalls(nodeSendToSession)).toHaveLength(3);
-    nowSpy.mockRestore();
-  });
-
-  it("does not let lifecycle start throttle the first assistant agent event", () => {
-    let now = 25_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-agent-start", {
-      sessionKey: "session-agent-start",
-      clientRunId: "client-agent-start",
-    });
-
-    handler({
-      runId: "run-agent-start",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "start" },
-    });
-    now = 25_050;
-    handler({
-      runId: "run-agent-start",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello", delta: "Hello" },
-    });
-
-    const agentCalls = agentBroadcastCalls(broadcast);
-    expect(agentCalls).toHaveLength(2);
-    expect((agentCalls[0][1] as { stream?: string }).stream).toBe("lifecycle");
-    expect((agentCalls[1][1] as { data?: { text?: string } }).data?.text).toBe("Hello");
-    expect(sessionAgentCalls(nodeSendToSession)).toHaveLength(2);
-    nowSpy.mockRestore();
-  });
-
-  it("coalesces thinking agent events under the chat delta throttle", () => {
-    let now = 27_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-agent-thinking", {
-      sessionKey: "session-agent-thinking",
-      clientRunId: "client-agent-thinking",
-    });
-
-    for (let i = 0; i < 5; i += 1) {
-      now = 27_000 + i * 20;
-      handler({
-        runId: "run-agent-thinking",
-        seq: i + 1,
-        stream: "thinking",
-        ts: Date.now(),
-        data: { text: "t".repeat(i + 1), delta: "t" },
-      });
-    }
-
-    const agentCalls = agentBroadcastCalls(broadcast);
-    expect(agentCalls).toHaveLength(1);
-    expect(sessionAgentCalls(nodeSendToSession)).toHaveLength(1);
-    expect((agentCalls[0][1] as { stream?: string }).stream).toBe("thinking");
-    expect((agentCalls[0][1] as { data?: { text?: string } }).data?.text).toBe("t");
-    nowSpy.mockRestore();
-  });
-
-  it("does not drop non-cumulative assistant agent events while coalescing text", () => {
-    let now = 30_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-agent-media", {
-      sessionKey: "session-agent-media",
-      clientRunId: "client-agent-media",
-    });
-
-    handler({
-      runId: "run-agent-media",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Look", delta: "Look" },
-    });
-    now = 30_050;
-    handler({
-      runId: "run-agent-media",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Look", delta: "", mediaUrls: ["https://example.test/image.png"] },
-    });
-    now = 30_070;
-    handler({
-      runId: "run-agent-media",
-      seq: 3,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Look elsewhere", delta: "", replace: true },
-    });
-    now = 30_090;
-    handler({
-      runId: "run-agent-media",
-      seq: 4,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Look elsewhere now", delta: " now" },
-    });
-    handler({
-      runId: "run-agent-media",
-      seq: 5,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "end" },
-    });
-
-    const agentCalls = agentBroadcastCalls(broadcast);
-    expect(agentCalls).toHaveLength(5);
-    expect((agentCalls[1][1] as { data?: { mediaUrls?: string[] } }).data?.mediaUrls).toEqual([
-      "https://example.test/image.png",
-    ]);
-    expect((agentCalls[2][1] as { data?: { replace?: boolean } }).data?.replace).toBe(true);
-    expect((agentCalls[3][1] as { data?: { text?: string } }).data?.text).toBe(
-      "Look elsewhere now",
-    );
-    expect(sessionAgentCalls(nodeSendToSession)).toHaveLength(5);
-    nowSpy.mockRestore();
-  });
-
-  it("strips inline directives from assistant chat events", () => {
-    const { broadcast, nodeSendToSession, nowSpy } = emitRun1AssistantText(
-      createHarness({ now: 1_000 }),
-      "Hello [[reply_to_current]] world [[audio_as_voice]]",
-    );
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(1);
-    const payload = chatCalls[0]?.[1] as {
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(payload.message?.content?.[0]?.text).toBe("Hello  world ");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-    nowSpy?.mockRestore();
-  });
-
-  it("strips internal runtime context from assistant chat events", () => {
-    const { broadcast, nodeSendToSession, nowSpy } = emitRun1AssistantText(
-      createHarness({ now: 1_000 }),
-      [
-        "Visible before.",
-        "",
-        "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>",
-        "OpenClaw runtime context (internal):",
-        "[Internal task completion event]",
-        "secret child result",
-        "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>",
-        "",
-        "Visible after.",
-      ].join("\n"),
-    );
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(1);
-    const payload = chatCalls[0]?.[1] as {
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(payload.message?.content?.[0]?.text).toBe("Visible before.\n\nVisible after.");
-    expect(payload.message?.content?.[0]?.text).not.toContain("BEGIN_OPENCLAW_INTERNAL_CONTEXT");
-    expect(payload.message?.content?.[0]?.text).not.toContain("secret child result");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-    nowSpy?.mockRestore();
-  });
-
-  it.each([" NO_REPLY  ", " ANNOUNCE_SKIP ", " REPLY_SKIP "])(
-    "does not emit chat delta for suppressed control text %s",
-    (replyText) => {
-      const { broadcast, nodeSendToSession, nowSpy } = emitRun1AssistantText(
-        createHarness({ now: 1_000 }),
-        replyText,
-      );
-      expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-      expect(sessionChatCalls(nodeSendToSession)).toHaveLength(0);
-      nowSpy?.mockRestore();
-    },
-  );
-
-  it.each(["NO_REPLY", "ANNOUNCE_SKIP", "REPLY_SKIP"])(
-    "does not include %s text in chat final message",
-    (replyText) => {
-      const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
-        now: 2_000,
-      });
-      chatRunState.registry.add("run-2", { sessionKey: "session-2", clientRunId: "client-2" });
-
-      handler({
-        runId: "run-2",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: replyText },
-      });
-      emitLifecycleEnd(handler, "run-2");
-
-      const payload = expectSingleFinalChatPayload(broadcast) as { message?: unknown };
-      expect(payload.message).toBeUndefined();
-      expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-      nowSpy?.mockRestore();
-    },
-  );
-
-  it("suppresses NO_REPLY lead fragments and does not leak NO in final chat message", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
-      now: 2_100,
-    });
-    chatRunState.registry.add("run-3", { sessionKey: "session-3", clientRunId: "client-3" });
-
-    for (const text of ["NO", "NO_", "NO_RE", "NO_REPLY"]) {
-      handler({
-        runId: "run-3",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text },
-      });
-    }
-    emitLifecycleEnd(handler, "run-3");
-
-    const payload = expectSingleFinalChatPayload(broadcast) as { message?: unknown };
-    expect(payload.message).toBeUndefined();
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-    nowSpy?.mockRestore();
+    expect(calls.map(([, payload]) => payload.seq)).toEqual([1, 2, 3]);
+    expectPayloadDataFields(calls.at(-1)?.[1], { text: "Answer" });
+    expectPayloadDataFields(calls[1]?.[1], { delta: "ing" });
+    expect(h.nodeAgent()).toHaveLength(3);
+    h.nowSpy?.mockRestore();
   });
 
   it.each([
-    ["ANNOUNCE_SKIP", ["ANN", "ANNOUNCE_", "ANNOUNCE_SKIP"]],
-    ["REPLY_SKIP", ["REP", "REPLY_", "REPLY_SKIP"]],
-  ] as const)(
-    "suppresses %s lead fragments and does not leak the streamed prefix in the final chat message",
-    (_replyText, fragments) => {
-      const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
-        now: 2_150,
-      });
-      chatRunState.registry.add("run-control", {
-        sessionKey: "session-control",
-        clientRunId: "client-control",
-      });
-
-      for (const text of fragments) {
-        handler({
-          runId: "run-control",
-          seq: 1,
-          stream: "assistant",
-          ts: Date.now(),
-          data: { text },
-        });
+    {
+      name: "media-only snapshot",
+      chunks: ["MEDIA:./attachment-catalog-tiny/demo.jpg"],
+      split: false,
+    },
+    {
+      name: "split MEDIA directive",
+      chunks: ["Prepared the batch.\n  M", "EDIA:./attachment-catalog-tiny/", "demo.jpg"],
+      split: true,
+    },
+  ])("withholds managed media from $name", async ({ chunks, split }) => {
+    const h = createHarness({ now: 1_000 });
+    h.registerNamed("managed-media");
+    for (const [index, chunk] of chunks.entries()) {
+      await h.emit(
+        "run-managed-media",
+        "assistant",
+        {
+          ...(split ? { delta: chunk } : { text: chunk }),
+          ...(index === chunks.length - 1
+            ? { managedMediaUrls: ["./attachment-catalog-tiny/demo.jpg"] }
+            : {}),
+        },
+        { seq: index + 1 },
+      );
+    }
+    if (!split) {
+      expect(h.chat()).toHaveLength(0);
+    }
+    await h.end("run-managed-media", chunks.length + 1);
+    const payloads = h.chat().map(([, payload]) => payload) as Array<{
+      state?: string;
+      message?: { content?: Array<{ text?: string }> };
+    }>;
+    expect(JSON.stringify(payloads)).not.toContain("MEDIA:");
+    if (split) {
+      expect(payloads.length).toBeGreaterThan(0);
+      for (const payload of payloads) {
+        const text = payload.message?.content?.[0]?.text ?? "";
+        expect(text).not.toMatch(/(?:^|\n)\s*(?:M|ME|MED|MEDI|MEDIA:)/u);
+        expect(text).not.toContain("attachment-catalog-tiny");
       }
-      emitLifecycleEnd(handler, "run-control");
+      expect(payloads.at(-1)?.message?.content?.[0]?.text).toBe("Prepared the batch.");
+    } else {
+      expect(payloads).toEqual([expect.objectContaining({ state: "final", message: undefined })]);
+    }
+    h.nowSpy?.mockRestore();
+  });
 
-      const payload = expectSingleFinalChatPayload(broadcast) as { message?: unknown };
-      expect(payload.message).toBeUndefined();
-      expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-      nowSpy?.mockRestore();
+  it.each([{ text: "MEDIA:./image.png", delta: "", mediaUrls: ["./image.png"] }])(
+    "preserves ordinary control-like text at completion: $text",
+    async (data) => {
+      const h = createHarness({ now: 1_000 });
+      h.registerNamed("ordinary-media");
+      await h.emit("run-ordinary-media", "assistant", data);
+      await h.end("run-ordinary-media", 2);
+      expect(h.chat().at(-1)?.[1]).toMatchObject({
+        state: "final",
+        message: { content: [{ text: data.text }] },
+      });
+      h.nowSpy?.mockRestore();
     },
   );
 
-  it("keeps final short replies like 'No' even when lead-fragment deltas are suppressed", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
-      now: 2_200,
-    });
-    chatRunState.registry.add("run-4", { sessionKey: "session-4", clientRunId: "client-4" });
-
-    handler({
-      runId: "run-4",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "No" },
-    });
-    emitLifecycleEnd(handler, "run-4");
-
-    const payload = expectSingleFinalChatPayload(broadcast) as {
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(payload.message?.content?.[0]?.text).toBe("No");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-    nowSpy?.mockRestore();
-  });
-
-  it("strips a glued leading NO_REPLY token from cumulative chat snapshots", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
+  it("preserves a glued leading NO_REPLY literal in cumulative chat snapshots", async () => {
+    const h = createHarness({
       now: 2_250,
     });
-    chatRunState.registry.add("run-4b", { sessionKey: "session-4b", clientRunId: "client-4b" });
+    h.registerNamed("4b");
 
-    handler({
-      runId: "run-4b",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "NO_REPLYThe user" },
-    });
-    handler({
-      runId: "run-4b",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "NO_REPLYThe user is saying hello" },
-    });
-    emitLifecycleEnd(handler, "run-4b");
+    await h.emitMany("run-4b", [
+      ["assistant", { text: "NO_REPLYThe user" }],
+      ["assistant", { text: "NO_REPLYThe user is saying hello" }],
+    ]);
+    await h.end("run-4b");
 
-    const chatCalls = chatBroadcastCalls(broadcast);
+    const chatCalls = h.chat();
     const finalPayload = chatCalls.at(-1)?.[1] as {
       message?: { content?: Array<{ text?: string }> };
       state?: string;
     };
     expect(finalPayload.state).toBe("final");
-    expect(finalPayload.message?.content?.[0]?.text).toBe("The user is saying hello");
-    expect(
-      chatCalls.every(([, payload]) => {
-        const text = (payload as { message?: { content?: Array<{ text?: string }> } }).message
-          ?.content?.[0]?.text;
-        return !text || !text.includes("NO_REPLY");
-      }),
-    ).toBe(true);
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(chatCalls.length);
-    nowSpy?.mockRestore();
+    expect(finalPayload.message?.content?.[0]?.text).toBe("NO_REPLYThe user is saying hello");
+    expect(chatCalls[0]?.[1]).toMatchObject({
+      message: { content: [{ text: "NO_REPLYThe user" }] },
+    });
+    expect(h.nodeChat()).toHaveLength(chatCalls.length);
+    h.nowSpy?.mockRestore();
   });
 
-  it("flushes buffered text as delta before final when throttle suppresses the latest chunk", () => {
-    let now = 10_000;
+  it.each([
+    {
+      name: "segmented text",
+      first: { text: "Before tool call", delta: "Before tool call" },
+      next: { text: "After tool call", delta: "\nAfter tool call" },
+      delta: {
+        deltaText: "\nAfter tool call",
+        message: { content: [{ text: "Before tool call\nAfter tool call" }] },
+      },
+      final: {
+        state: "final",
+        message: { content: [{ text: "Before tool call\nAfter tool call" }] },
+      },
+    },
+    {
+      name: "empty scoped replacement",
+      first: { text: "Hello world", itemId: "message-1" },
+      next: { text: "", itemId: "message-1" },
+      delta: { deltaText: "", replace: true, message: { content: [{ text: "" }] } },
+      final: { state: "final", message: undefined },
+    },
+  ])("flushes $name before final", async ({ first, next, delta, final }) => {
+    const h = createHarness({ now: 10_800 });
+    h.registerNamed("final-flush");
+    await h.emit("run-final-flush", "assistant", first);
+    h.nowSpy?.mockReturnValue(10_860);
+    await h.emit("run-final-flush", "assistant", next, { seq: 2 });
+    await h.end("run-final-flush", 3);
+    const calls = h.chat();
+    expect(calls).toHaveLength(3);
+    expect(calls[1]?.[1]).toMatchObject({ state: "delta", ...delta });
+    expect(calls[2]?.[1]).toMatchObject(final);
+    expect(h.nodeChat()).toHaveLength(3);
+    h.nowSpy?.mockRestore();
+  });
+
+  it("cancels trailing deltas when gateway chat state is cleared", async () => {
+    vi.useFakeTimers();
+    let now = 14_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-flush", {
-      sessionKey: "session-flush",
-      clientRunId: "client-flush",
+    const h = createHarness();
+    h.registerNamed("shutdown-trailing");
+
+    await h.emit("run-shutdown-trailing", "assistant", {
+      text: "Hello",
+      delta: "Hello",
     });
-
-    handler({
-      runId: "run-flush",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello" },
-    });
-
-    now = 10_100;
-    handler({
-      runId: "run-flush",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world" },
-    });
-
-    emitLifecycleEnd(handler, "run-flush");
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(3);
-    const firstPayload = chatCalls[0]?.[1] as { state?: string; deltaText?: string };
-    const secondPayload = chatCalls[1]?.[1] as {
-      state?: string;
-      deltaText?: string;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    const thirdPayload = chatCalls[2]?.[1] as { state?: string };
-    expect(firstPayload.state).toBe("delta");
-    expect(firstPayload.deltaText).toBe("Hello");
-    expect(secondPayload.state).toBe("delta");
-    expect(secondPayload.deltaText).toBe(" world");
-    expect(secondPayload.message?.content?.[0]?.text).toBe("Hello world");
-    expect(thirdPayload.state).toBe("final");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(3);
-    nowSpy.mockRestore();
-  });
-
-  it("preserves pre-tool assistant text when later segments stream as non-prefix snapshots", () => {
-    let now = 10_500;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-segmented", {
-      sessionKey: "session-segmented",
-      clientRunId: "client-segmented",
-    });
-
-    handler({
-      runId: "run-segmented",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Before tool call", delta: "Before tool call" },
-    });
-
-    now = 10_700;
-    handler({
-      runId: "run-segmented",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "After tool call", delta: "\nAfter tool call" },
-    });
-
-    emitLifecycleEnd(handler, "run-segmented", 3);
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(3);
-    const secondPayload = chatCalls[1]?.[1] as {
-      state?: string;
-      deltaText?: string;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    const finalPayload = chatCalls[2]?.[1] as {
-      state?: string;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(secondPayload.state).toBe("delta");
-    expect(secondPayload.deltaText).toBe("\nAfter tool call");
-    expect(secondPayload.message?.content?.[0]?.text).toBe("Before tool call\nAfter tool call");
-    expect(finalPayload.state).toBe("final");
-    expect(finalPayload.message?.content?.[0]?.text).toBe("Before tool call\nAfter tool call");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(3);
-    nowSpy.mockRestore();
-  });
-
-  it("flushes merged segmented text before final when latest segment is throttled", () => {
-    let now = 10_800;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-segmented-flush", {
-      sessionKey: "session-segmented-flush",
-      clientRunId: "client-segmented-flush",
-    });
-
-    handler({
-      runId: "run-segmented-flush",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Before tool call", delta: "Before tool call" },
-    });
-
-    now = 10_860;
-    handler({
-      runId: "run-segmented-flush",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "After tool call", delta: "\nAfter tool call" },
-    });
-
-    emitLifecycleEnd(handler, "run-segmented-flush", 3);
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(3);
-    const flushPayload = chatCalls[1]?.[1] as {
-      state?: string;
-      deltaText?: string;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    const finalPayload = chatCalls[2]?.[1] as {
-      state?: string;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(flushPayload.state).toBe("delta");
-    expect(flushPayload.deltaText).toBe("\nAfter tool call");
-    expect(flushPayload.message?.content?.[0]?.text).toBe("Before tool call\nAfter tool call");
-    expect(finalPayload.state).toBe("final");
-    expect(finalPayload.message?.content?.[0]?.text).toBe("Before tool call\nAfter tool call");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(3);
-    nowSpy.mockRestore();
-  });
-
-  it("does not flush an extra delta when the latest text already broadcast", () => {
-    let now = 11_000;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-no-dup-flush", {
-      sessionKey: "session-no-dup-flush",
-      clientRunId: "client-no-dup-flush",
-    });
-
-    handler({
-      runId: "run-no-dup-flush",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello" },
-    });
-
-    now = 11_200;
-    handler({
-      runId: "run-no-dup-flush",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world" },
-    });
-
-    emitLifecycleEnd(handler, "run-no-dup-flush");
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(3);
-    expect(chatCalls.map(([, payload]) => (payload as { state?: string }).state)).toEqual([
-      "delta",
-      "delta",
-      "final",
-    ]);
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(3);
-    nowSpy.mockRestore();
-  });
-
-  it("does not emit a delta when a repeated assistant snapshot is unchanged", () => {
-    let now = 11_250;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-unchanged-snapshot", {
-      sessionKey: "session-unchanged-snapshot",
-      clientRunId: "client-unchanged-snapshot",
-    });
-
-    handler({
-      runId: "run-unchanged-snapshot",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world" },
-    });
-
-    now = 11_450;
-    handler({
-      runId: "run-unchanged-snapshot",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world" },
-    });
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(1);
-    const payload = chatCalls[0]?.[1] as { deltaText?: string };
-    expect(payload.deltaText).toBe("Hello world");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-    nowSpy.mockRestore();
-  });
-
-  it("marks non-prefix replacement deltas explicitly", () => {
-    let now = 11_300;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-replacement", {
-      sessionKey: "session-replacement",
-      clientRunId: "client-replacement",
-    });
-
-    handler({
-      runId: "run-replacement",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world" },
-    });
-
-    now = 11_500;
-    handler({
-      runId: "run-replacement",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Goodbye world" },
-    });
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(2);
-    const firstPayload = chatCalls[0]?.[1] as { deltaText?: string };
-    const replacementPayload = chatCalls[1]?.[1] as {
-      deltaText?: string;
-      replace?: boolean;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(firstPayload.deltaText).toBe("Hello world");
-    expect(replacementPayload.message?.content?.[0]?.text).toBe("Goodbye world");
-    expect(replacementPayload.deltaText).toBe("Goodbye world");
-    expect(replacementPayload.replace).toBe(true);
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(2);
-    nowSpy.mockRestore();
-  });
-
-  it("flushes throttled shorter replacement deltas before final", () => {
-    let now = 11_700;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-short-replacement-flush", {
-      sessionKey: "session-short-replacement-flush",
-      clientRunId: "client-short-replacement-flush",
-    });
-
-    handler({
-      runId: "run-short-replacement-flush",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hello world" },
-    });
-
-    now = 11_760;
-    handler({
-      runId: "run-short-replacement-flush",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Hi" },
-    });
-
-    emitLifecycleEnd(handler, "run-short-replacement-flush", 3);
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(3);
-    const replacementPayload = chatCalls[1]?.[1] as {
-      state?: string;
-      deltaText?: string;
-      replace?: boolean;
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(replacementPayload.state).toBe("delta");
-    expect(replacementPayload.deltaText).toBe("Hi");
-    expect(replacementPayload.replace).toBe(true);
-    expect(replacementPayload.message?.content?.[0]?.text).toBe("Hi");
-    expect((chatCalls[2][1] as { state?: string }).state).toBe("final");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(3);
-    nowSpy.mockRestore();
-  });
-
-  it("cleans up agent run sequence tracking when lifecycle completes", () => {
-    const { agentRunSeq, chatRunState, handler, nowSpy } = createHarness({ now: 2_500 });
-    chatRunState.registry.add("run-cleanup", {
-      sessionKey: "session-cleanup",
-      clientRunId: "client-cleanup",
-    });
-
-    handler({
-      runId: "run-cleanup",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "done" },
-    });
-    expect(agentRunSeq.get("run-cleanup")).toBe(1);
-
-    handler({
-      runId: "run-cleanup",
-      seq: 2,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "end" },
-    });
-
-    expect(agentRunSeq.has("run-cleanup")).toBe(false);
-    expect(agentRunSeq.has("client-cleanup")).toBe(false);
-    nowSpy?.mockRestore();
-  });
-
-  it("drops stale events that arrive after lifecycle completion", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({
-      now: 2_500,
-    });
-    chatRunState.registry.add("run-stale-tail", {
-      sessionKey: "session-stale-tail",
-      clientRunId: "client-stale-tail",
-    });
-
-    handler({
-      runId: "run-stale-tail",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "done" },
-    });
-    emitLifecycleEnd(handler, "run-stale-tail");
-    const errorCallsBeforeStaleEvent = broadcast.mock.calls.filter(
-      ([event, payload]) =>
-        event === "agent" && (payload as { stream?: string }).stream === "error",
-    ).length;
-    const sessionChatCallsBeforeStaleEvent = sessionChatCalls(nodeSendToSession).length;
-
-    handler({
-      runId: "run-stale-tail",
-      seq: 3,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "late tail" },
-    });
-
-    const errorCalls = broadcast.mock.calls.filter(
-      ([event, payload]) =>
-        event === "agent" && (payload as { stream?: string }).stream === "error",
+    now = 14_020;
+    await h.emit(
+      "run-shutdown-trailing",
+      "assistant",
+      { text: "Hello world", delta: " world" },
+      { seq: 2 },
     );
-    expect(errorCalls).toHaveLength(errorCallsBeforeStaleEvent);
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(sessionChatCallsBeforeStaleEvent);
-    nowSpy?.mockRestore();
+    expect(vi.getTimerCount()).toBe(2);
+
+    h.chatRunState.clear();
+    expect(vi.getTimerCount()).toBe(0);
+    now = 14_500;
+    vi.advanceTimersByTime(1_000);
+    expect(h.deltas()).toEqual(["Hello"]);
+    expect(h.agent()).toHaveLength(1);
+    nowSpy.mockRestore();
   });
 
-  it("flushes buffered chat delta before tool start events", () => {
+  it("keeps item ownership across message-2 correction Hi", async () => {
+    const h = createHarness({ now: 11_800 });
+    h.registerNamed("item-correction");
+    await h.emit("run-item-correction", "assistant", {
+      itemId: "message-1",
+      text: "Hello",
+      delta: "Hello",
+    });
+    await h.emit(
+      "run-item-correction",
+      "assistant",
+      { itemId: "message-2", text: "Hi", replace: true, replaceable: true },
+      { seq: 2 },
+    );
+    await h.end("run-item-correction", 3);
+
+    const final = { state: "final", message: { content: [{ type: "text", text: "Hi" }] } };
+    expect(h.chat().at(-1)?.[1]).toMatchObject(final);
+    expect(h.nodeChat().at(-1)?.[2]).toMatchObject(final);
+    h.nowSpy?.mockRestore();
+  });
+
+  it("keeps chat frames identical for native appends, item switches, and corrections", async () => {
+    const rows = [
+      { itemId: "one", text: "Start\n", delta: "Start\n" },
+      { itemId: "one", text: "Start\nMore", delta: "More", base: "Start\n" },
+      { itemId: "two", text: "\nSecond \uD83D", delta: "\nSecond \uD83D" },
+      { itemId: "two", text: "\nSecond 🚀", delta: "\uDE80", base: "\nSecond \uD83D" },
+      {
+        itemId: "two",
+        text: "\nSecond 🚀\nMEDIA:./plot.png\n",
+        delta: "\nMEDIA:./plot.png\n",
+        base: "\nSecond 🚀",
+        managedMediaUrls: ["./plot.png"],
+      },
+      { itemId: "one", text: "Start\nMore again", delta: " again", base: "Start\nMore" },
+      { itemId: "draft", text: "Draft.", replace: true, replaceable: true },
+      { itemId: "draft", text: "Draft. More", delta: " More", base: "Draft." },
+      { itemId: "draft", text: "Final.", replace: true },
+    ];
+    async function replay(useAppendBase: boolean) {
+      resetAgentEventsForTest({ preserveListeners: true });
+      const runId = "run-native-append-parity";
+      const h = createHarness({ now: 20_000 });
+      h.register(runId, "session-native-append-parity", runId);
+      const unsubscribe = subscribeAgentEvents(h.handler);
+      try {
+        for (const [index, { base, ...data }] of rows.entries()) {
+          h.nowSpy?.mockReturnValue(20_000 + index * 100);
+          emitRuntimeAgentEvent({
+            runId,
+            stream: "assistant",
+            data,
+            assistantAppendBase: useAppendBase ? base : undefined,
+          });
+          h.chatRunState.flushPendingText(runId);
+        }
+        emitRuntimeAgentEvent({ runId, stream: "lifecycle", data: { phase: "end" } });
+        await unsubscribe.drain();
+        expect(h.chat().at(-1)?.[1]).toMatchObject({
+          state: "final",
+          message: { content: [{ text: "Final." }] },
+        });
+        expect(h.deltas()).toContain("More");
+        expect(JSON.stringify(h.agent())).not.toContain("assistantAppendBase");
+        return JSON.stringify(h.chat());
+      } finally {
+        await unsubscribe();
+        await h.handler.dispose();
+        h.chatRunState.clear();
+        h.nowSpy?.mockRestore();
+      }
+    }
+    expect(await replay(true)).toBe(await replay(false));
+  });
+
+  it("flushes buffered chat delta before tool start events", async () => {
     let now = 12_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-    const {
-      broadcast,
-      broadcastToConnIds,
-      nodeSendToSession,
-      chatRunState,
-      toolEventRecipients,
-      handler,
-    } = createHarness({
+    const h = createHarness({
       resolveSessionKeyForRun: () => "session-tool-flush",
     });
 
-    chatRunState.registry.add("run-tool-flush", {
-      sessionKey: "session-tool-flush",
-      clientRunId: "client-tool-flush",
-    });
+    h.registerNamed("tool-flush");
     registerAgentRunContext("run-tool-flush", {
       sessionKey: "session-tool-flush",
       verboseLevel: "off",
     });
-    toolEventRecipients.add("run-tool-flush", "conn-1");
+    h.toolEventRecipients.add("run-tool-flush", "conn-1");
 
-    handler({
-      runId: "run-tool-flush",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Before tool" },
-    });
+    await h.emit("run-tool-flush", "assistant", { text: "Before tool" });
 
-    // Throttled assistant update (within 150ms window).
     now = 12_050;
-    handler({
-      runId: "run-tool-flush",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Before tool expanded" },
-    });
+    await h.emit("run-tool-flush", "assistant", { text: "Before tool expanded" }, { seq: 2 });
 
-    handler({
-      runId: "run-tool-flush",
-      seq: 3,
-      stream: "tool",
-      ts: Date.now(),
-      data: { phase: "start", name: "read", toolCallId: "tool-flush-1" },
-    });
+    await h.emit(
+      "run-tool-flush",
+      "tool",
+      { phase: "start", name: "read", toolCallId: "tool-flush-1" },
+      { seq: 3 },
+    );
 
-    const chatCalls = chatBroadcastCalls(broadcast);
+    const chatCalls = h.chat();
     expect(chatCalls).toHaveLength(2);
     const flushedPayload = chatCalls[1]?.[1] as {
       state?: string;
@@ -1547,74 +1107,58 @@ describe("agent event handler", () => {
     expect(flushedPayload.state).toBe("delta");
     expect(flushedPayload.deltaText).toBe(" expanded");
     expect(flushedPayload.message?.content?.[0]?.text).toBe("Before tool expanded");
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(2);
+    expect(h.nodeChat()).toHaveLength(2);
 
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    const flushCallOrder = broadcast.mock.invocationCallOrder[1] ?? 0;
-    const toolCallOrder = broadcastToConnIds.mock.invocationCallOrder[0] ?? Number.MAX_SAFE_INTEGER;
+    expect(h.broadcastToConnIds).toHaveBeenCalledTimes(1);
+    const flushCallIndex = h.broadcast.mock.calls.findIndex((call) => call === chatCalls[1]);
+    const flushCallOrder = expectDefined(
+      h.broadcast.mock.invocationCallOrder[flushCallIndex],
+      "flushed chat delta invocation",
+    );
+    const toolCallOrder = expectDefined(
+      h.broadcastToConnIds.mock.invocationCallOrder[0],
+      "tool start invocation",
+    );
     expect(flushCallOrder).toBeLessThan(toolCallOrder);
     nowSpy.mockRestore();
-    resetAgentRunContextForTest();
   });
 
-  it("routes tool events only to registered recipients when verbose is enabled", () => {
-    const { broadcast, broadcastToConnIds, toolEventRecipients, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-1",
-    });
+  it("drops an expired run audience while preserving current session subscribers", async () => {
+    const h = createHarness({ now: 1_000, resolveSessionKeyForRun: () => "session-1" });
+    try {
+      registerAgentRunContext("run-expired", { sessionKey: "session-1", verboseLevel: "off" });
+      h.toolEventRecipients.add("run-expired", "conn-run");
+      h.sessionEventSubscribers.subscribe("conn-session");
+      h.toolEventRecipients.markFinal("run-expired");
+      h.nowSpy!.mockReturnValue(31_000);
 
-    registerAgentRunContext("run-tool", { sessionKey: "session-1", verboseLevel: "on" });
-    toolEventRecipients.add("run-tool", "conn-1");
+      await h.emit("run-expired", "tool", {
+        phase: "result",
+        name: "read",
+        toolCallId: "late-result",
+      });
 
-    handler({
-      runId: "run-tool",
-      seq: 1,
-      stream: "tool",
-      ts: Date.now(),
-      data: { phase: "start", name: "read", toolCallId: "t1" },
-    });
-
-    expect(broadcast).not.toHaveBeenCalled();
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    resetAgentRunContextForTest();
+      expect(
+        h.broadcastToConnIds.mock.calls.map(([event, , recipients]) => [event, recipients]),
+      ).toEqual([["session.tool", new Set(["conn-session"])]]);
+    } finally {
+      h.nowSpy?.mockRestore();
+    }
   });
 
-  it("broadcasts tool events to WS recipients even when verbose is off, but skips node send", () => {
-    const { broadcastToConnIds, nodeSendToSession, toolEventRecipients, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-1",
+  it("uses newer session verbose state for in-flight tool events", async () => {
+    const cfg = { agents: { entries: { main: {} } } };
+    vi.mocked(getRuntimeConfig).mockReturnValue(cfg);
+    lineageProjection = createSessionRowProjectionFixture({
+      cfg,
+      agentId: "main",
+      store: {
+        "session-1": { sessionId: "session-1", verboseLevel: "on", updatedAt: 1_500 },
+      },
     });
-
-    registerAgentRunContext("run-tool-off", { sessionKey: "session-1", verboseLevel: "off" });
-    toolEventRecipients.add("run-tool-off", "conn-1");
-
-    handler({
-      runId: "run-tool-off",
-      seq: 1,
-      stream: "tool",
-      ts: Date.now(),
-      data: { phase: "start", name: "read", toolCallId: "t2" },
-    });
-
-    // Tool events always broadcast to registered WS recipients
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    // But node/channel subscribers should NOT receive when verbose is off
-    const nodeToolCalls = nodeSendToSession.mock.calls.filter(([, event]) => event === "agent");
-    expect(nodeToolCalls).toHaveLength(0);
-    resetAgentRunContextForTest();
-  });
-
-  it("uses newer session verbose state for in-flight tool events", () => {
-    const { nodeSendToSession, handler } = createHarness({
+    const h = createHarness({
       now: 1_000,
       resolveSessionKeyForRun: () => "session-1",
-    });
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: { sessionId: "session-1", verboseLevel: "on", updatedAt: 1_500 },
-      canonicalKey: "session-1",
-      storeKeys: ["session-1"],
-      legacyKey: undefined,
     });
 
     registerAgentRunContext("run-tool-toggle", {
@@ -1622,15 +1166,13 @@ describe("agent event handler", () => {
       verboseLevel: "off",
     });
 
-    handler({
-      runId: "run-tool-toggle",
-      seq: 1,
-      stream: "tool",
-      ts: Date.now(),
-      data: { phase: "start", name: "read", toolCallId: "t-toggle" },
+    await h.emit("run-tool-toggle", "tool", {
+      phase: "start",
+      name: "read",
+      toolCallId: "t-toggle",
     });
 
-    const nodeToolCalls = nodeSendToSession.mock.calls.filter(([, event]) => event === "agent");
+    const nodeToolCalls = h.nodeSendToSession.mock.calls.filter(([, event]) => event === "agent");
     expect(nodeToolCalls).toHaveLength(1);
     const payload = requireRecord(nodeToolCalls[0]?.[2], "node tool payload");
     expect(payload.stream).toBe("tool");
@@ -1638,425 +1180,119 @@ describe("agent event handler", () => {
       phase: "start",
       name: "read",
     });
-    resetAgentRunContextForTest();
   });
 
-  it("keeps one-shot run verbose over older session state", () => {
-    const { nodeSendToSession, handler } = createHarness({
-      now: 2_000,
-      resolveSessionKeyForRun: () => "session-1",
+  it("does not duplicate tool events to clients subscribed by run and session", async () => {
+    const runId = "provider-tool";
+    const sessionKey = "session-dedupe";
+    loadGatewaySessionRow.mockReturnValue({
+      key: sessionKey,
+      sessionId: "session-dedupe-id",
+      label: "Tool session",
+      lastAssistantMessage: "Previous answer",
     });
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: { sessionId: "session-1", verboseLevel: "off", updatedAt: 1_500 },
-      canonicalKey: "session-1",
-      storeKeys: ["session-1"],
-      legacyKey: undefined,
-    });
-
-    registerAgentRunContext("run-tool-inline", {
-      sessionKey: "session-1",
-      verboseLevel: "on",
-    });
-
-    handler({
-      runId: "run-tool-inline",
-      seq: 1,
-      stream: "tool",
-      ts: Date.now(),
-      data: { phase: "start", name: "read", toolCallId: "t-inline" },
-    });
-
-    const nodeToolCalls = nodeSendToSession.mock.calls.filter(([, event]) => event === "agent");
-    expect(nodeToolCalls).toHaveLength(1);
-    resetAgentRunContextForTest();
-  });
-
-  it("mirrors tool events to session subscribers so late-joining operator UIs can render them", () => {
-    const { broadcastToConnIds, sessionEventSubscribers, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-1",
-    });
-
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "session-1",
-      kind: "direct",
-      spawnedBy: "agent:main:main",
-      spawnedWorkspaceDir: "/tmp/subagent",
-      forkedFromParent: true,
-      spawnDepth: 2,
-      subagentRole: "orchestrator",
-      subagentControlScope: "children",
-      lastThreadId: 42,
-      fastMode: true,
-      verboseLevel: "on",
-      updatedAt: 1_200,
-    });
-
-    registerAgentRunContext("run-session-tool", { sessionKey: "session-1", verboseLevel: "off" });
-    sessionEventSubscribers.subscribe("conn-session");
-
-    handler({
-      runId: "run-session-tool",
-      seq: 1,
-      stream: "tool",
-      ts: 1_234,
-      data: {
-        phase: "start",
-        name: "exec",
-        toolCallId: "tool-session-1",
-        args: { command: "echo hi" },
-      },
-    });
-
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    expect(requireMockArg(broadcastToConnIds, 0, 0, "session tool event")).toBe("session.tool");
-    const sessionToolPayload = requireMockPayload(broadcastToConnIds, 0, 1, "session tool payload");
-    expectRecordFields(sessionToolPayload, {
-      runId: "run-session-tool",
-      sessionKey: "session-1",
-      spawnedBy: "agent:main:main",
-      spawnedWorkspaceDir: "/tmp/subagent",
-      forkedFromParent: true,
-      spawnDepth: 2,
-      subagentRole: "orchestrator",
-      subagentControlScope: "children",
-      lastThreadId: 42,
-      fastMode: true,
-      verboseLevel: "on",
-      stream: "tool",
-      ts: 1_234,
-    });
-    expectRecordFields(requireRecord(sessionToolPayload.data, "session tool payload data"), {
-      phase: "start",
-      name: "exec",
-      toolCallId: "tool-session-1",
-      args: { command: "echo hi" },
-    });
-    expect(requireMockArg(broadcastToConnIds, 0, 2, "session tool recipients")).toEqual(
-      new Set(["conn-session"]),
-    );
-    expect(requireMockArg(broadcastToConnIds, 0, 3, "session tool options")).toEqual({
-      dropIfSlow: true,
-    });
-    resetAgentRunContextForTest();
-  });
-
-  it("loads selected-agent global session snapshots for tool events", () => {
-    const { broadcastToConnIds, chatRunState, sessionEventSubscribers, handler } = createHarness();
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "global",
-      kind: "global",
-      model: "work-model",
-      goal: {
-        schemaVersion: 1,
-        id: "goal-work",
-        objective: "ship scoped goals",
-        status: "active",
-        createdAt: 1_000,
-        updatedAt: 1_100,
-        tokenStart: 0,
-        tokensUsed: 0,
-        continuationTurns: 0,
-      },
-      status: "running",
-      updatedAt: 1_200,
-    });
-    chatRunState.registry.add("run-global-tool", {
-      sessionKey: "global",
-      agentId: "work",
-      clientRunId: "client-global-tool",
-    });
-    sessionEventSubscribers.subscribe("conn-session");
-
-    handler({
-      runId: "run-global-tool",
-      seq: 1,
-      stream: "tool",
-      ts: 1_234,
-      data: { phase: "start", name: "exec", toolCallId: "tool-global-1" },
-    });
-
-    expect(loadGatewaySessionRow).toHaveBeenCalledWith("global", { agentId: "work" });
-    expect(requireMockArg(broadcastToConnIds, 0, 0, "session tool event")).toBe("session.tool");
-    expect(requireMockPayload(broadcastToConnIds, 0, 1, "session tool payload")).toEqual(
-      expect.objectContaining({
-        sessionKey: "global",
-        agentId: "work",
-        model: "work-model",
-        goal: expect.objectContaining({
-          objective: "ship scoped goals",
-          status: "active",
-        }),
-        status: "running",
-      }),
-    );
-  });
-
-  it("does not duplicate tool events to clients subscribed by run and session", () => {
-    const { broadcastToConnIds, sessionEventSubscribers, toolEventRecipients, handler } =
-      createHarness({
-        resolveSessionKeyForRun: () => "session-dedupe",
-      });
-
-    registerAgentRunContext("run-session-dedupe-tool", {
-      sessionKey: "session-dedupe",
-      verboseLevel: "off",
-    });
-    toolEventRecipients.add("run-session-dedupe-tool", "conn-overlap");
-    toolEventRecipients.add("run-session-dedupe-tool", "conn-run-only");
-    sessionEventSubscribers.subscribe("conn-overlap");
-    sessionEventSubscribers.subscribe("conn-session-only");
-
-    handler({
-      runId: "run-session-dedupe-tool",
-      seq: 1,
-      stream: "tool",
-      ts: 1_234,
-      data: {
+    const h = createHarness({ resolveSessionKeyForRun: () => sessionKey });
+    h.register(runId, sessionKey, "client-tool", { agentId: "work" });
+    registerAgentRunContext(runId, { sessionKey, verboseLevel: "off" });
+    h.toolEventRecipients.add(runId, "conn-overlap");
+    h.toolEventRecipients.add(runId, "conn-run-only");
+    h.sessionEventSubscribers.subscribe("conn-overlap");
+    h.sessionEventSubscribers.subscribe("conn-session-only");
+    await h.emit(
+      runId,
+      "tool",
+      {
         phase: "start",
         name: "exec",
         toolCallId: "tool-session-dedupe-1",
         args: { command: "echo hi" },
       },
-    });
-
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(2);
-    expect(requireMockArg(broadcastToConnIds, 0, 0, "run tool event")).toBe("agent");
-    expect(requireMockArg(broadcastToConnIds, 0, 2, "run tool recipients")).toEqual(
-      new Set(["conn-overlap", "conn-run-only"]),
+      { ts: 1_234 },
     );
-    expect(requireMockArg(broadcastToConnIds, 1, 0, "session tool event")).toBe("session.tool");
-    expect(requireMockArg(broadcastToConnIds, 1, 2, "session tool recipients")).toEqual(
-      new Set(["conn-session-only"]),
-    );
-  });
-
-  it("suppresses heartbeat tool events for Control UI and verbose node subscribers", () => {
-    const {
-      broadcastToConnIds,
-      nodeSendToSession,
-      sessionEventSubscribers,
-      toolEventRecipients,
-      handler,
-    } = createHarness({
-      resolveSessionKeyForRun: () => "session-heartbeat",
-    });
-
-    registerAgentRunContext("run-heartbeat-tool", {
-      sessionKey: "session-heartbeat",
-      isHeartbeat: true,
-      verboseLevel: "on",
-    });
-    toolEventRecipients.add("run-heartbeat-tool", "conn-run");
-    sessionEventSubscribers.subscribe("conn-session");
-
-    handler({
-      runId: "run-heartbeat-tool",
-      seq: 1,
-      stream: "tool",
-      ts: 1_234,
-      data: {
-        phase: "start",
-        name: "read",
-        toolCallId: "tool-heartbeat-1",
-        args: { path: "HEARTBEAT.md" },
-      },
-    });
-
-    expect(broadcastToConnIds).not.toHaveBeenCalled();
-    const nodeToolCalls = nodeSendToSession.mock.calls.filter(([, event]) => event === "agent");
-    expect(nodeToolCalls).toHaveLength(0);
-    resetAgentRunContextForTest();
-  });
-
-  it("hydrates run-scoped tool events with session ownership metadata", () => {
-    const { broadcastToConnIds, toolEventRecipients, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-1",
-    });
-
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "session-1",
-      kind: "direct",
-      spawnedBy: "agent:main:main",
-      spawnedWorkspaceDir: "/tmp/subagent",
-      forkedFromParent: true,
-      spawnDepth: 2,
-      subagentRole: "orchestrator",
-      subagentControlScope: "children",
-      lastThreadId: 42,
-      fastMode: true,
-      verboseLevel: "on",
-      updatedAt: 1_200,
-    });
-
-    registerAgentRunContext("run-tool-owner", { sessionKey: "session-1", verboseLevel: "off" });
-    toolEventRecipients.add("run-tool-owner", "conn-run");
-
-    handler({
-      runId: "run-tool-owner",
-      seq: 1,
-      stream: "tool",
-      ts: 1_234,
-      data: {
-        phase: "start",
-        name: "exec",
-        toolCallId: "tool-run-1",
-        args: { command: "echo hi" },
-      },
-    });
-
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    expect(requireMockArg(broadcastToConnIds, 0, 0, "run tool event")).toBe("agent");
-    const runToolPayload = requireMockPayload(broadcastToConnIds, 0, 1, "run tool payload");
-    expectRecordFields(runToolPayload, {
-      runId: "run-tool-owner",
-      sessionKey: "session-1",
-      spawnedBy: "agent:main:main",
-      spawnedWorkspaceDir: "/tmp/subagent",
-      forkedFromParent: true,
-      spawnDepth: 2,
-      subagentRole: "orchestrator",
-      subagentControlScope: "children",
-      lastThreadId: 42,
-      fastMode: true,
-      verboseLevel: "on",
-      stream: "tool",
-      ts: 1_234,
-    });
-    expectRecordFields(requireRecord(runToolPayload.data, "run tool payload data"), {
-      phase: "start",
-      name: "exec",
-      toolCallId: "tool-run-1",
-      args: { command: "echo hi" },
-    });
-    expect(requireMockArg(broadcastToConnIds, 0, 2, "run tool recipients")).toEqual(
-      new Set(["conn-run"]),
-    );
-    resetAgentRunContextForTest();
-  });
-
-  it("projects tool-search bridge calls like native channel verbose tool events", () => {
-    const { nodeSendToSession, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-1",
-    });
-
-    registerAgentRunContext("run-tool-search-node", {
-      sessionKey: "session-1",
-      verboseLevel: "on",
-    });
-
-    handler({
-      runId: "run-tool-search-node",
-      seq: 1,
-      stream: "tool",
-      ts: 1_234,
-      data: {
-        phase: "start",
-        name: "tool_search_code",
-        toolCallId: "tool-search-node-1",
-        args: {
-          code: 'return await openclaw.tools.call("openclaw:core:exec", { command: "echo hi" });',
-        },
-      },
-    });
-
-    const payload = requireMockArg(nodeSendToSession, 0, 2, "node tool-search payload") as {
-      stream?: string;
-      data?: { name?: string; args?: Record<string, unknown> };
-    };
-    expect(payload.stream).toBe("tool");
-    expect(payload.data).toEqual({
-      phase: "start",
-      name: "exec",
-      toolCallId: "tool-search-node-1",
-      bridgeToolName: "tool_search_code",
-      bridgeTargetToolName: "openclaw:core:exec",
-      bridgeVerb: "call",
-      args: { command: "echo hi" },
-    });
     expect(
-      formatChannelProgressDraftLine({
-        event: "tool",
-        name: payload.data?.name,
-        args: payload.data?.args,
-      }),
-    ).toBe(
-      formatChannelProgressDraftLine({
-        event: "tool",
-        name: "exec",
-        args: { command: "echo hi" },
-      }),
-    );
-    resetAgentRunContextForTest();
+      h.broadcastToConnIds.mock.calls.map(([event, payload, recipients, options]) => [
+        event,
+        payload.runId,
+        payload.agentId,
+        new Set([...recipients].filter((id) => !options?.excludeConnIds?.has(id))),
+      ]),
+    ).toEqual([
+      ["agent", "client-tool", "work", new Set(["conn-overlap", "conn-run-only"])],
+      ["session.tool", "client-tool", "work", new Set(["conn-session-only"])],
+    ]);
+    const mirror = h.broadcastToConnIds.mock.calls.find(([event]) => event === "session.tool")?.[1];
+    expect(mirror).toMatchObject({
+      sessionKey,
+      runId: "client-tool",
+      agentId: "work",
+      stream: "tool",
+      data: { phase: "start", args: { command: "echo hi" } },
+    });
+    expect(mirror).not.toHaveProperty("session");
+    expect(mirror).not.toHaveProperty("label");
+    expect(mirror).not.toHaveProperty("lastAssistantMessage");
   });
 
-  it("hydrates node session tool events with session ownership metadata", () => {
-    const { nodeSendToSession, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-1",
-    });
-
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "session-1",
-      kind: "direct",
-      spawnedBy: "agent:main:main",
-      spawnedWorkspaceDir: "/tmp/subagent",
-      forkedFromParent: true,
-      spawnDepth: 2,
-      subagentRole: "orchestrator",
-      subagentControlScope: "children",
-      lastThreadId: 42,
-      fastMode: true,
-      verboseLevel: "on",
-      updatedAt: 1_200,
-    });
-
-    registerAgentRunContext("run-tool-node", { sessionKey: "session-1", verboseLevel: "on" });
-
-    handler({
-      runId: "run-tool-node",
-      seq: 1,
-      stream: "tool",
-      ts: 1_234,
-      data: {
-        phase: "start",
-        name: "exec",
-        toolCallId: "tool-node-1",
-        args: { command: "echo hi" },
-      },
-    });
-
-    expect(requireMockArg(nodeSendToSession, 0, 0, "node tool session")).toBe("session-1");
-    expect(requireMockArg(nodeSendToSession, 0, 1, "node tool event")).toBe("agent");
-    const nodeToolPayload = requireMockPayload(nodeSendToSession, 0, 2, "node tool payload");
-    expectRecordFields(nodeToolPayload, {
-      runId: "run-tool-node",
-      sessionKey: "session-1",
-      spawnedBy: "agent:main:main",
-      spawnedWorkspaceDir: "/tmp/subagent",
-      forkedFromParent: true,
-      spawnDepth: 2,
-      subagentRole: "orchestrator",
-      subagentControlScope: "children",
-      lastThreadId: 42,
-      fastMode: true,
-      verboseLevel: "on",
-      stream: "tool",
-      ts: 1_234,
-    });
-    expectRecordFields(requireRecord(nodeToolPayload.data, "node tool payload data"), {
-      phase: "start",
-      name: "exec",
-      toolCallId: "tool-node-1",
-      args: { command: "echo hi" },
-    });
-    resetAgentRunContextForTest();
-  });
+  it.each(["dispatch_action", "mcp_report"])(
+    "preserves %s display output while omitting only the dispatcher's raw result mirror",
+    async (name) => {
+      const runId = "run-dispatch-result";
+      const h = createHarness({ resolveSessionKeyForRun: () => "session-dispatch" });
+      h.toolEventRecipients.add(runId, "conn-run");
+      h.sessionEventSubscribers.subscribe("conn-session");
+      const rawResult = {
+        content: [{ type: "image", data: "raw-image-data", mimeType: "image/png" }],
+        structuredContent: { report: "full structured report" },
+      };
+      const result = {
+        content: [
+          { type: "text", text: "bounded display output" },
+          { type: "image", bytes: 123, omitted: true, mimeType: "image/png" },
+        ],
+        details: {
+          tool: { id: "mcp_report", name: "mcp_report", source: "mcp" },
+          result: rawResult,
+          status: "error",
+          permissionMissing: "screenRecording",
+        },
+      };
+      await h.emit(runId, "tool", {
+        phase: "result",
+        name,
+        toolCallId: "dispatch-result-1",
+        result,
+        isError: true,
+      });
+      expect(h.broadcastToConnIds.mock.calls.map(([event]) => event)).toEqual([
+        "agent",
+        "session.tool",
+      ]);
+      for (const [, payload] of h.broadcastToConnIds.mock.calls) {
+        expect(payload.data).toMatchObject({
+          phase: "result",
+          name,
+          toolCallId: "dispatch-result-1",
+          isError: true,
+        });
+        expect(payload.data.result).toEqual({
+          content: result.content,
+          details:
+            name === "dispatch_action"
+              ? { status: "error", permissionMissing: "screenRecording" }
+              : result.details,
+        });
+      }
+      expect(result.details.result).toBe(rawResult);
+      expect(result.details.tool.id).toBe("mcp_report");
+    },
+  );
 
   it("broadcasts terminal session status to session subscribers on lifecycle end", async () => {
+    const runId = "provider-run";
+    const clientRunId = "client-run";
+    const sessionKey = "session-finished";
     vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "session-finished",
+      key: sessionKey,
       kind: "direct",
       updatedAt: 1_700,
       status: "done",
@@ -2067,58 +1303,29 @@ describe("agent event handler", () => {
     });
     const resolveSessionActiveRunState = vi
       .fn<NonNullable<AgentEventHandlerOptions["resolveSessionActiveRunState"]>>()
-      .mockReturnValueOnce({ active: true, runIds: ["run-finished"] })
+      .mockReturnValueOnce({ active: true, runIds: [runId] })
       .mockReturnValue({ active: false, runIds: [] });
-    const { broadcastToConnIds, sessionEventSubscribers, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-finished",
+    const h = createHarness({
+      resolveSessionKeyForRun: () => sessionKey,
       resolveSessionActiveRunState,
     });
-
-    sessionEventSubscribers.subscribe("conn-session");
-    registerAgentRunContext("run-finished", {
-      sessionKey: "session-finished",
-      verboseLevel: "off",
-    });
-
-    handler({
-      runId: "run-finished",
-      seq: 1,
-      stream: "lifecycle",
-      ts: 1_000,
-      data: {
-        phase: "start",
-        startedAt: 900,
-      },
-    });
-    handler({
-      runId: "run-finished",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_800,
-      data: {
-        phase: "end",
-        startedAt: 900,
-        endedAt: 1_700,
-      },
-    });
-
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(2);
-    });
-    const sessionsChangedCalls = broadcastToConnIds.mock.calls.filter(
-      ([event]) => event === "sessions.changed",
-    );
-    expect(sessionsChangedCalls).toHaveLength(2);
-    expectPayloadFields(sessionsChangedCalls[0]?.[1], {
-      sessionKey: "session-finished",
+    h.sessionEventSubscribers.subscribe("conn-session");
+    h.register(runId, sessionKey, clientRunId);
+    registerAgentRunContext(runId, { sessionKey, verboseLevel: "off" });
+    await h.emitMany(runId, [
+      ["lifecycle", { phase: "start", startedAt: 900 }, { ts: 1_000 }],
+      ["lifecycle", { phase: "end", startedAt: 900, endedAt: 1_700 }, { seq: 2, ts: 1_800 }],
+    ]);
+    await waitForFast(() => expect(h.changes()).toHaveLength(2));
+    const changes = h.changes();
+    expectPayloadFields(changes[0]?.[1], {
+      sessionKey,
       phase: "start",
       hasActiveRun: true,
-      activeRunIds: ["run-finished"],
+      activeRunIds: [runId],
     });
-    expectPayloadFields(sessionsChangedCalls[1]?.[1], {
-      sessionKey: "session-finished",
+    expectPayloadFields(changes[1]?.[1], {
+      sessionKey,
       phase: "end",
       hasActiveRun: false,
       activeRunIds: [],
@@ -2130,351 +1337,61 @@ describe("agent event handler", () => {
       abortedLastRun: false,
     });
     expect(resolveSessionActiveRunState).toHaveBeenCalledWith({
-      requestedKey: "session-finished",
-      canonicalKey: "session-finished",
+      requestedKey: sessionKey,
+      canonicalKey: sessionKey,
     });
     const persistParams = requireRecord(
-      persistGatewaySessionLifecycleEventMock.mock.calls
-        .map((call) => call[0])
-        .find((params) => {
-          const event = (params as { event?: { data?: { phase?: string } } } | undefined)?.event;
-          return event?.data?.phase === "end";
-        }),
-      "persist lifecycle params",
+      persistGatewaySessionLifecycleEventMock.mock.calls.find(
+        ([params]) => params.event.data.phase === "end",
+      )?.[0],
+      "terminal persistence",
     );
-    expect(persistParams.sessionKey).toBe("session-finished");
-    const persistEvent = requireRecord(persistParams.event, "persist lifecycle event");
-    expect(persistEvent.runId).toBe("run-finished");
-    expect(requireRecord(persistEvent.data, "persist lifecycle event data").phase).toBe("end");
-    resetAgentRunContextForTest();
+    expect(persistParams.sessionKey).toBe(sessionKey);
+    expect(persistParams.clientRunId).toBe(clientRunId);
+    const event = requireRecord(persistParams.event, "persisted event");
+    expectRecordFields(event, { runId });
+    expect(requireRecord(event.data, "lifecycle data").phase).toBe("end");
+    expect(h.clearTrackedActiveRun).toHaveBeenCalledWith({ runId, clientRunId, sessionKey });
+    const terminalCallIndex = h.broadcastToConnIds.mock.calls.indexOf(
+      expectDefined(changes[1], "terminal session publication"),
+    );
+    expect(h.clearTrackedActiveRun.mock.invocationCallOrder[0]).toBeLessThan(
+      h.broadcastToConnIds.mock.invocationCallOrder[terminalCallIndex] ?? Number.POSITIVE_INFINITY,
+    );
   });
 
-  it("does not project stale pre-reset lifecycle events into session subscriber snapshots", async () => {
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "session-reset",
-      kind: "direct",
-      sessionId: "new-session",
-      updatedAt: 2_000,
-      status: "done",
-      startedAt: 1_000,
-      endedAt: 1_500,
-      runtimeMs: 500,
-      abortedLastRun: false,
+  it("publishes run lifecycle changes to plugins without websocket subscribers", async () => {
+    const sessionKey = "agent:main:headless-run";
+    const received = vi.fn();
+    const unsubscribe = subscribePluginSessionsChanged(received);
+    const publisher = createGatewayBroadcaster({ clients: new GatewayClientRegistry() });
+    const h = createHarness({
+      resolveSessionKeyForRun: () => sessionKey,
     });
-    const { broadcastToConnIds, sessionEventSubscribers, handler } = createHarness({
-      lifecycleErrorRetryGraceMs: 0,
-    });
-    sessionEventSubscribers.subscribe("conn-session");
+    h.broadcastToConnIds.mockImplementation(publisher.broadcastToConnIds);
+    registerAgentRunContext("run-headless", { sessionKey, verboseLevel: "off" });
 
-    handler({
-      runId: "old-run",
-      seq: 1,
-      stream: "lifecycle",
-      sessionKey: "session-reset",
-      sessionId: "old-session",
-      ts: 2_100,
-      data: {
-        phase: "start",
-        startedAt: 2_100,
-      },
-    });
-    handler({
-      runId: "old-run",
-      seq: 2,
-      stream: "lifecycle",
-      sessionKey: "session-reset",
-      sessionId: "old-session",
-      ts: 2_200,
-      data: {
-        phase: "error",
-        endedAt: 2_200,
-        error: "old run failed",
-      },
-    });
+    try {
+      await h.emit("run-headless", "lifecycle", { phase: "start", startedAt: 900 });
+      await waitForFast(() => {
+        expect(received).toHaveBeenCalledWith({ sessionKey, phase: "start" });
+      });
 
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(2);
-    });
-    const sessionsChangedCalls = broadcastToConnIds.mock.calls.filter(
-      ([event]) => event === "sessions.changed",
-    );
-    expect(sessionsChangedCalls).toHaveLength(2);
-    for (const [, payload] of sessionsChangedCalls) {
-      expectPayloadFields(payload, {
-        sessionKey: "session-reset",
-        sessionId: "new-session",
-        status: "done",
-        startedAt: 1_000,
-        endedAt: 1_500,
-        runtimeMs: 500,
-        updatedAt: 2_000,
-        abortedLastRun: false,
+      await h.emit(
+        "run-headless",
+        "lifecycle",
+        { phase: "end", startedAt: 900, endedAt: 1_700 },
+        { seq: 2, ts: 1_800 },
+      );
+      await waitForFast(() => {
+        expect(received.mock.calls.map(([event]) => event.phase)).toEqual(["start", "end"]);
       });
-      expectRecordFields(requireRecord(requireRecord(payload, "payload").session, "session"), {
-        sessionId: "new-session",
-        status: "done",
-        startedAt: 1_000,
-        endedAt: 1_500,
-        runtimeMs: 500,
-      });
+    } finally {
+      unsubscribe();
     }
-    resetAgentRunContextForTest();
   });
 
-  it("suppresses late interrupted pre-restart lifecycle events from live projections", () => {
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: {
-        sessionId: "session-recovery",
-        updatedAt: 2_000,
-        status: "running",
-        abortedLastRun: true,
-        restartRecoveryRuns: [
-          {
-            runId: "interrupted-run",
-            lifecycleGeneration: "pre-restart",
-          },
-        ],
-      },
-      canonicalKey: "session-recovery",
-      storeKeys: ["session-recovery"],
-      legacyKey: undefined,
-    });
-    const {
-      broadcast,
-      broadcastToConnIds,
-      chatRunState,
-      clearAgentRunContext,
-      clearTrackedActiveRun,
-      handler,
-      sessionEventSubscribers,
-    } = createHarness({
-      resolveSessionKeyForRun: () => "session-recovery",
-      lifecycleErrorRetryGraceMs: 0,
-    });
-    sessionEventSubscribers.subscribe("conn-session");
-    chatRunState.registry.add("interrupted-run", {
-      sessionKey: "session-recovery",
-      clientRunId: "interrupted-run",
-    });
-
-    handler({
-      runId: "interrupted-run",
-      lifecycleGeneration: "pre-restart",
-      seq: 2,
-      stream: "lifecycle",
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      ts: 2_100,
-      data: {
-        phase: "end",
-        aborted: true,
-        stopReason: "restart",
-        endedAt: 2_100,
-      },
-    });
-
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(
-      broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-    ).toHaveLength(0);
-    expect(persistGatewaySessionLifecycleEventMock).not.toHaveBeenCalled();
-    expect(chatRunState.registry.peek("interrupted-run")).toBeUndefined();
-    expect(clearAgentRunContext).toHaveBeenCalledWith("interrupted-run");
-    expect(clearTrackedActiveRun).toHaveBeenCalledWith({
-      runId: "interrupted-run",
-      clientRunId: "interrupted-run",
-      sessionKey: "session-recovery",
-    });
-  });
-
-  it("projects successful completion when a restart marker was persisted before abort", async () => {
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: {
-        sessionId: "session-recovery",
-        updatedAt: 2_000,
-        status: "running",
-        abortedLastRun: true,
-        restartRecoveryRuns: [
-          {
-            runId: "completed-during-marker-write",
-            lifecycleGeneration: "pre-restart",
-          },
-        ],
-      },
-      canonicalKey: "session-recovery",
-      storeKeys: ["session-recovery"],
-      legacyKey: undefined,
-    });
-    const markTrackedRunTerminalPersisted = vi.fn();
-    const trackTrackedRunTerminalPersistence = vi.fn();
-    const {
-      broadcast,
-      broadcastToConnIds,
-      chatRunState,
-      clearAgentRunContext,
-      clearTrackedActiveRun,
-      handler,
-      sessionEventSubscribers,
-    } = createHarness({
-      resolveSessionKeyForRun: () => "session-recovery",
-      lifecycleErrorRetryGraceMs: 0,
-      markTrackedRunTerminalPersisted,
-      trackTrackedRunTerminalPersistence,
-    });
-    sessionEventSubscribers.subscribe("conn-session");
-    chatRunState.registry.add("completed-during-marker-write", {
-      sessionKey: "session-recovery",
-      clientRunId: "completed-during-marker-write",
-    });
-
-    handler({
-      runId: "completed-during-marker-write",
-      lifecycleGeneration: "pre-restart",
-      seq: 2,
-      stream: "lifecycle",
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      ts: 2_100,
-      data: {
-        phase: "end",
-        endedAt: 2_100,
-      },
-    });
-
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(1);
-    expect(persistGatewaySessionLifecycleEventMock).toHaveBeenCalledTimes(1);
-    expect(trackTrackedRunTerminalPersistence).toHaveBeenCalledWith({
-      runId: "completed-during-marker-write",
-      clientRunId: "completed-during-marker-write",
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      observedAt: 2_100,
-      persistence: expect.any(Promise),
-    });
-    await vi.waitFor(() => {
-      expect(markTrackedRunTerminalPersisted).toHaveBeenCalledWith({
-        runId: "completed-during-marker-write",
-        clientRunId: "completed-during-marker-write",
-        sessionKey: "session-recovery",
-      });
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(1);
-    });
-    expect(chatRunState.registry.peek("completed-during-marker-write")).toBeUndefined();
-    expect(clearAgentRunContext).toHaveBeenCalledWith("completed-during-marker-write");
-    expect(clearTrackedActiveRun).toHaveBeenCalledWith({
-      runId: "completed-during-marker-write",
-      clientRunId: "completed-during-marker-write",
-      sessionKey: "session-recovery",
-    });
-  });
-
-  it("keeps live session status running while another recovery run remains", async () => {
-    const restartRecoveryRuns = [
-      {
-        runId: "completed-run",
-        lifecycleGeneration: "pre-restart",
-      },
-      {
-        runId: "interrupted-run",
-        lifecycleGeneration: "pre-restart",
-      },
-    ];
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: {
-        sessionId: "session-recovery",
-        updatedAt: 2_000,
-        status: "running",
-        abortedLastRun: true,
-        restartRecoveryRuns,
-      },
-      canonicalKey: "session-recovery",
-      storeKeys: ["session-recovery"],
-      legacyKey: undefined,
-    });
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "session-recovery",
-      kind: "direct",
-      sessionId: "session-recovery",
-      updatedAt: 2_000,
-      status: "running",
-      abortedLastRun: true,
-    });
-    const { broadcastToConnIds, handler, sessionEventSubscribers } = createHarness({
-      resolveSessionKeyForRun: () => "session-recovery",
-      lifecycleErrorRetryGraceMs: 0,
-    });
-    sessionEventSubscribers.subscribe("conn-session");
-
-    handler({
-      runId: "completed-run",
-      lifecycleGeneration: "pre-restart",
-      seq: 2,
-      stream: "lifecycle",
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      ts: 2_100,
-      data: {
-        phase: "end",
-        endedAt: 2_100,
-      },
-    });
-
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(1);
-    });
-    const payload = requireRecord(
-      requireMockArg(broadcastToConnIds, 0, 1, "sessions changed payload"),
-      "sessions changed payload",
-    );
-    expectPayloadFields(payload, {
-      status: "running",
-      abortedLastRun: true,
-      endedAt: undefined,
-      runtimeMs: undefined,
-    });
-  });
-
-  it("broadcasts canonical state after concurrent recovery completions persist", async () => {
-    const restartRecoveryRuns = [
-      {
-        runId: "run-a",
-        lifecycleGeneration: "pre-restart-a",
-      },
-      {
-        runId: "run-b",
-        lifecycleGeneration: "pre-restart-b",
-      },
-    ];
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: {
-        sessionId: "session-recovery",
-        updatedAt: 2_000,
-        status: "running",
-        abortedLastRun: true,
-        restartRecoveryRuns,
-      },
-      canonicalKey: "session-recovery",
-      storeKeys: ["session-recovery"],
-      legacyKey: undefined,
-    });
+  it("broadcasts canonical state after concurrent completions persist", async () => {
     let currentRow = {
       key: "session-recovery",
       kind: "direct" as const,
@@ -2484,29 +1401,23 @@ describe("agent event handler", () => {
       abortedLastRun: true,
     };
     vi.mocked(loadGatewaySessionRow).mockImplementation(() => currentRow);
-    let resolveRunA: (() => void) | undefined;
-    let resolveRunB: (() => void) | undefined;
+    const runA = createDeferred();
+    const runB = createDeferred();
     persistGatewaySessionLifecycleEventMock.mockImplementation(
       ({ event }: { event: { runId: string } }) =>
-        new Promise<void>((resolve) => {
-          if (event.runId === "run-a") {
-            resolveRunA = resolve;
-          } else {
-            resolveRunB = resolve;
-          }
-        }),
+        event.runId === "run-a" ? runA.promise : runB.promise,
     );
-    const { broadcastToConnIds, handler, sessionEventSubscribers } = createHarness({
+    const h = createHarness({
       resolveSessionKeyForRun: () => "session-recovery",
       lifecycleErrorRetryGraceMs: 0,
     });
-    sessionEventSubscribers.subscribe("conn-session");
+    h.sessionEventSubscribers.subscribe("conn-session");
 
     for (const [runId, lifecycleGeneration, seq] of [
       ["run-a", "pre-restart-a", 1],
       ["run-b", "pre-restart-b", 2],
     ] as const) {
-      handler({
+      await h.handler({
         runId,
         lifecycleGeneration,
         seq,
@@ -2522,15 +1433,13 @@ describe("agent event handler", () => {
     }
 
     currentRow = { ...currentRow, updatedAt: 2_101 };
-    resolveRunA?.();
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(1);
-    });
-    expectPayloadFields(requireMockArg(broadcastToConnIds, 0, 1, "run-a session snapshot"), {
+    runA.resolve();
+    await waitForFast(() => expect(h.changes()).toHaveLength(1));
+    expectPayloadFields(requireMockArg(h.broadcastToConnIds, 0, 1, "run-a session snapshot"), {
       status: "running",
       abortedLastRun: true,
+      endedAt: null,
+      runtimeMs: null,
     });
 
     currentRow = {
@@ -2539,89 +1448,114 @@ describe("agent event handler", () => {
       status: "done",
       abortedLastRun: false,
     };
-    resolveRunB?.();
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(2);
-    });
-    expectPayloadFields(requireMockArg(broadcastToConnIds, 1, 1, "run-b session snapshot"), {
+    runB.resolve();
+    await waitForFast(() => expect(h.changes()).toHaveLength(2));
+    expectPayloadFields(requireMockArg(h.broadcastToConnIds, 1, 1, "run-b session snapshot"), {
       status: "done",
       abortedLastRun: false,
     });
   });
 
-  it("reloads canonical state when a restart marker races terminal persistence", async () => {
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: {
-        sessionId: "session-recovery",
-        updatedAt: 2_000,
-        status: "running",
-      },
-      canonicalKey: "session-recovery",
-      storeKeys: ["session-recovery"],
-      legacyKey: undefined,
-    });
-    let currentRow = {
-      key: "session-recovery",
-      kind: "direct" as const,
-      sessionId: "session-recovery",
-      updatedAt: 2_000,
-      status: "done" as "done" | "running",
-      abortedLastRun: false,
-    };
-    vi.mocked(loadGatewaySessionRow).mockImplementation(() => currentRow);
-    let resolvePersistence: (() => void) | undefined;
-    persistGatewaySessionLifecycleEventMock.mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          resolvePersistence = resolve;
-        }),
-    );
-    const { broadcastToConnIds, handler, sessionEventSubscribers } = createHarness({
-      resolveSessionKeyForRun: () => "session-recovery",
-      lifecycleErrorRetryGraceMs: 0,
-    });
-    sessionEventSubscribers.subscribe("conn-session");
+  it.each([false, true])(
+    "settles failure persistence without delaying another run's final (write fails=%s)",
+    async (writeFails) => {
+      const persistence = createDeferred();
+      persistGatewaySessionLifecycleEventMock.mockReturnValueOnce(persistence.promise);
+      const h = createHarness({ resolveSessionKeyForRun: (runId) => `session-${runId}` });
+      try {
+        await h.emit("failed", "lifecycle", {
+          phase: "error",
+          error: "runtime connection lost",
+          executionSettled: true,
+        });
+        expect(h.chat()).toEqual([]);
 
-    handler({
-      runId: "completed-run",
-      lifecycleGeneration: "pre-restart",
-      seq: 2,
-      stream: "lifecycle",
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      ts: 2_100,
-      data: {
-        phase: "end",
-        endedAt: 2_100,
-      },
-    });
+        await h.emit("completed", "lifecycle", { phase: "end" });
+        expect(h.chat().map(([, payload]) => [payload.runId, payload.state])).toEqual([
+          ["completed", "final"],
+        ]);
 
-    expect(
-      broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-    ).toHaveLength(0);
-    currentRow = {
-      ...currentRow,
-      updatedAt: 2_100,
-      status: "running",
-      abortedLastRun: true,
-    };
-    resolvePersistence?.();
+        if (writeFails) {
+          persistence.reject(new Error("disk full"));
+        } else {
+          persistence.resolve();
+        }
+        await persistence.promise.catch(() => undefined);
+        expect(h.chat().map(([, payload]) => [payload.runId, payload.state])).toEqual([
+          ["completed", "final"],
+          ["failed", "error"],
+        ]);
+      } finally {
+        persistence.resolve();
+        await h.handler.dispose();
+      }
+    },
+  );
 
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(1);
-    });
-    expectPayloadFields(requireMockArg(broadcastToConnIds, 0, 1, "canonical session snapshot"), {
-      status: "running",
-      abortedLastRun: true,
-    });
-  });
+  it.each([false, true])(
+    "keeps a failure terminal behind transcript publication after persistence settles (owned=%s)",
+    async (owned) => {
+      const runId = "run-held-transcript-failure";
+      const sessionKey = "session-held-transcript-failure";
+      const lifecycleGeneration = getAgentEventLifecycleGeneration();
+      const claimId = owned ? claimOwnedRun(runId, { sessionKey, lifecycleGeneration }) : undefined;
+      const persistence = createDeferred();
+      const publication = createDeferred<boolean>();
+      persistGatewaySessionLifecycleEventMock.mockReturnValueOnce(persistence.promise);
+      const h = createHarness({ resolveSessionKeyForRun: () => sessionKey });
+      h.clearAgentRunContext.mockImplementation(clearRegisteredAgentRunContext);
+      h.register(runId, sessionKey, runId, { chatSend: true, senderConnId: "sender" });
+      h.handler.retireTranscript(
+        {
+          sessionKey,
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "Saved partial reply" }],
+            __openclaw: { runId, idempotencyKey: "saved-partial" },
+            idempotencyKey: "saved-partial",
+          },
+        },
+        publication.promise,
+      );
+      const event = {
+        runId,
+        sessionKey,
+        lifecycleGeneration,
+        ...(claimId ? { contextClaimId: claimId } : {}),
+        seq: 1,
+        ts: Date.now(),
+        stream: "lifecycle" as const,
+        data: { phase: "error", error: "Synthetic settled failure", executionSettled: true },
+      };
+      try {
+        await h.handler(event);
+        persistence.resolve();
+        await waitForFast(() => expect(h.clearAgentRunContext).toHaveBeenCalled());
+        expect(h.chat()).toEqual([]);
+        expect(h.targetedChat()).toEqual([]);
+        expect(h.targetedAgent()).toHaveLength(owned ? 0 : 1);
+        if (!owned) {
+          expect(h.targetedAgent()[0]?.[1]).toMatchObject({
+            stream: "notice",
+            data: { phase: "chat_error", message: "Synthetic settled failure" },
+          });
+        }
+        publication.resolve(true);
+        await h.handler.dispose();
+        await waitForFast(() => expect(h.chat()).toHaveLength(1));
+        expect(h.chat()[0]?.[1]).toMatchObject({ runId, state: "error" });
+        expect(h.chat()[0]?.[2]).not.toHaveProperty("excludeConnIds");
+        expect(h.targetedChat()).toEqual([]);
+      } finally {
+        persistence.resolve();
+        publication.resolve(true);
+        await h.handler.dispose();
+        if (claimId) {
+          releaseAgentRunContext(runId, claimId);
+        }
+      }
+    },
+  );
 
   it("broadcasts a terminal fallback snapshot when persistence fails", async () => {
     vi.mocked(loadGatewaySessionRow).mockReturnValue({
@@ -2636,33 +1570,26 @@ describe("agent event handler", () => {
     persistGatewaySessionLifecycleEventMock.mockRejectedValueOnce(
       new Error("disk full sk-abcdefghijklmnopqrstuvwxyz123456"),
     );
-    const markTrackedRunTerminalPersisted = vi.fn();
-    const { broadcastToConnIds, handler, sessionEventSubscribers } = createHarness({
+    const trackTrackedRunTerminalPersistence = vi.fn();
+    const h = createHarness({
       resolveSessionKeyForRun: () => "session-failed-write",
       lifecycleErrorRetryGraceMs: 0,
-      markTrackedRunTerminalPersisted,
+      trackTrackedRunTerminalPersistence,
     });
-    sessionEventSubscribers.subscribe("conn-session");
+    h.sessionEventSubscribers.subscribe("conn-session");
 
-    handler({
-      runId: "run-failed-write",
-      seq: 2,
-      stream: "lifecycle",
-      sessionKey: "session-failed-write",
-      sessionId: "session-failed-write",
-      ts: 2_100,
-      data: {
+    await h.emit(
+      "run-failed-write",
+      "lifecycle",
+      {
         phase: "end",
         endedAt: 2_100,
       },
-    });
+      { seq: 2, sessionKey: "session-failed-write", sessionId: "session-failed-write", ts: 2_100 },
+    );
 
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(1);
-    });
-    expectPayloadFields(requireMockArg(broadcastToConnIds, 0, 1, "fallback session snapshot"), {
+    await waitForFast(() => expect(h.changes()).toHaveLength(1));
+    expectPayloadFields(requireMockArg(h.broadcastToConnIds, 0, 1, "fallback session snapshot"), {
       status: "done",
       updatedAt: 2_100,
       abortedLastRun: false,
@@ -2671,1069 +1598,287 @@ describe("agent event handler", () => {
     expect(logErrorMock).toHaveBeenCalledWith(
       "gateway: terminal session persistence failed session=session-failed-write run=run-failed-write error=Error: disk full sk-abc…3456",
     );
-    expect(markTrackedRunTerminalPersisted).not.toHaveBeenCalled();
+    expect(trackTrackedRunTerminalPersistence).toHaveBeenCalledWith({
+      runId: "run-failed-write",
+      clientRunId: "run-failed-write",
+      sessionKey: "session-failed-write",
+      sessionId: "session-failed-write",
+      persistence: expect.any(Promise),
+    });
+    expect(trackTrackedRunTerminalPersistence.mock.invocationCallOrder[0]).toBeLessThan(
+      h.broadcastToConnIds.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    );
   });
 
-  it("does not clear a same-id retry when an old restart terminal arrives", () => {
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: {
-        sessionId: "session-recovery",
-        updatedAt: 2_000,
-        status: "running",
-        restartRecoveryRuns: [
-          {
-            runId: "shared-run",
-            lifecycleGeneration: "pre-restart",
-          },
-        ],
-      },
-      canonicalKey: "session-recovery",
-      storeKeys: ["session-recovery"],
-      legacyKey: undefined,
-    });
-    registerAgentRunContext("shared-run", {
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      lifecycleGeneration: "pre-restart",
-    });
-    const { agentRunSeq, chatRunState, clearAgentRunContext, clearTrackedActiveRun, handler } =
-      createHarness({
-        resolveSessionKeyForRun: () => "session-recovery",
-        lifecycleErrorRetryGraceMs: 0,
-        resolveActiveLifecycleGenerationForRun: () => "post-restart",
-      });
-    agentRunSeq.set("shared-run", 4);
-    chatRunState.registry.add("shared-run", {
-      sessionKey: "session-recovery",
-      clientRunId: "shared-run",
-    });
-    chatRunState.buffers.set("shared-run", "new retry output");
-
-    handler({
-      runId: "shared-run",
-      lifecycleGeneration: "pre-restart",
-      seq: 3,
-      stream: "lifecycle",
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      ts: 2_100,
-      data: {
-        phase: "end",
-        endedAt: 2_100,
-      },
-    });
-
-    expect(chatRunState.registry.peek("shared-run")).toBeDefined();
-    expect(chatRunState.buffers.get("shared-run")).toBe("new retry output");
-    expect(agentRunSeq.get("shared-run")).toBe(4);
-    expect(clearAgentRunContext).not.toHaveBeenCalled();
-    expect(clearTrackedActiveRun).not.toHaveBeenCalled();
-    expect(persistGatewaySessionLifecycleEventMock).not.toHaveBeenCalled();
-  });
-
-  it("cancels a deferred old-generation error before a same-id retry", () => {
+  it("cancels a deferred old-generation error before a same-id retry", async () => {
     vi.useFakeTimers();
+    const runId = "shared-run";
+    const sessionKey = "session-recovery";
     let activeLifecycleGeneration = "pre-restart";
-    registerAgentRunContext("shared-run", {
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      lifecycleGeneration: activeLifecycleGeneration,
-    });
-    const { chatRunState, clearAgentRunContext, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-recovery",
+    const context = { sessionKey, sessionId: sessionKey };
+    registerAgentRunContext(runId, { ...context, lifecycleGeneration: activeLifecycleGeneration });
+    const h = createHarness({
+      resolveSessionKeyForRun: () => sessionKey,
       lifecycleErrorRetryGraceMs: 100,
       resolveActiveLifecycleGenerationForRun: () => activeLifecycleGeneration,
     });
-    chatRunState.registry.add("shared-run", {
-      sessionKey: "session-recovery",
-      clientRunId: "shared-run",
-    });
-
-    handler({
-      runId: "shared-run",
-      lifecycleGeneration: "pre-restart",
-      seq: 1,
-      stream: "lifecycle",
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      ts: 2_000,
-      data: {
+    h.register(runId, sessionKey, runId);
+    const oldEvent = { ...context, lifecycleGeneration: "pre-restart" };
+    await h.emit(
+      runId,
+      "lifecycle",
+      {
         phase: "error",
         error: "retryable provider failure",
         endedAt: 2_000,
       },
-    });
+      { ...oldEvent, ts: 2_000 },
+    );
     expect(vi.getTimerCount()).toBe(1);
-
-    vi.mocked(loadSessionEntry).mockReturnValue({
-      cfg: {},
-      storePath: "/tmp/sessions.json",
-      store: {},
-      entry: {
-        sessionId: "session-recovery",
-        updatedAt: 2_000,
-        status: "running",
-        restartRecoveryRuns: [
-          {
-            runId: "shared-run",
-            lifecycleGeneration: "pre-restart",
-          },
-        ],
-      },
-      canonicalKey: "session-recovery",
-      storeKeys: ["session-recovery"],
-      legacyKey: undefined,
-    });
-    resetAgentRunContextForTest();
     activeLifecycleGeneration = "post-restart";
-    registerAgentRunContext("shared-run", {
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      lifecycleGeneration: activeLifecycleGeneration,
-    });
-
-    handler({
-      runId: "shared-run",
-      lifecycleGeneration: "pre-restart",
-      seq: 2,
-      stream: "lifecycle",
-      sessionKey: "session-recovery",
-      sessionId: "session-recovery",
-      ts: 2_100,
-      data: {
-        phase: "end",
-        endedAt: 2_100,
+    registerAgentRunContext(runId, { ...context, lifecycleGeneration: activeLifecycleGeneration });
+    h.agentRunSeq.set(runId, 4);
+    h.chatRunState.getOrCreate(runId).buffer = "new retry output";
+    await h.emit(
+      runId,
+      "lifecycle",
+      { phase: "end", endedAt: 2_100 },
+      {
+        ...oldEvent,
+        seq: 3,
+        ts: 2_100,
       },
-    });
-
+    );
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(100);
-    expect(chatRunState.registry.peek("shared-run")).toBeDefined();
-    expect(clearAgentRunContext).not.toHaveBeenCalled();
+    expect(h.chatRunState.registry.peek(runId)).toBeDefined();
+    expect(h.chatRunState.runs.get(runId)?.buffer).toBe("new retry output");
+    expect(h.agentRunSeq.get(runId)).toBe(4);
+    expect(h.clearAgentRunContext).not.toHaveBeenCalled();
+    expect(h.clearTrackedActiveRun).not.toHaveBeenCalled();
+    expect(persistGatewaySessionLifecycleEventMock).not.toHaveBeenCalled();
   });
 
-  it("clears tracked active runs before terminal sessions.changed broadcasts", async () => {
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "session-finished",
-      kind: "direct",
-      updatedAt: 1_650,
-      status: "running",
-      startedAt: 900,
-    });
-    const {
-      broadcastToConnIds,
-      clearTrackedActiveRun,
-      chatRunState,
-      sessionEventSubscribers,
-      handler,
-    } = createHarness();
-    sessionEventSubscribers.subscribe("conn-session");
-    chatRunState.registry.add("provider-run", {
-      sessionKey: "session-finished",
-      clientRunId: "client-run",
-    });
-
-    handler({
-      runId: "provider-run",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_800,
-      data: {
-        phase: "end",
-        startedAt: 900,
-        endedAt: 1_700,
-      },
-    });
-
-    expect(clearTrackedActiveRun).toHaveBeenCalledWith({
-      runId: "provider-run",
-      clientRunId: "client-run",
-      sessionKey: "session-finished",
-    });
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(1);
-    });
-    expect(requireMockArg(broadcastToConnIds, 0, 0, "sessions changed event")).toBe(
-      "sessions.changed",
-    );
-    expect(clearTrackedActiveRun.mock.invocationCallOrder[0]).toBeLessThan(
-      broadcastToConnIds.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
-    );
-  });
-
-  it("keeps chat send retry guards while hiding terminal session projection across session aliases", () => {
-    const trackedActiveRuns = new Map<
-      string,
-      { sessionKey: string; projectSessionActive?: boolean }
-    >([
-      ["provider-run", { sessionKey: "session-finished" }],
-      ["client-run", { sessionKey: "requested-session" }],
-    ]);
-    const { chatRunState, handler } = createHarness({
-      clearTrackedActiveRun: ({ runId, clientRunId }) => {
-        for (const candidateRunId of new Set([runId, clientRunId])) {
-          const entry = trackedActiveRuns.get(candidateRunId);
-          if (entry) {
-            entry.projectSessionActive = false;
-          }
-        }
-      },
-    });
-    chatRunState.registry.add("provider-run", {
-      sessionKey: "session-finished",
-      clientRunId: "client-run",
-    });
-
-    handler({
-      runId: "provider-run",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_800,
-      data: {
-        phase: "end",
-        startedAt: 900,
-        endedAt: 1_700,
-      },
-    });
-
-    const providerGuard = trackedActiveRuns.get("provider-run");
-    const retryGuard = trackedActiveRuns.get("client-run");
-    expect(providerGuard?.projectSessionActive).toBe(false);
-    expect(retryGuard).toBeDefined();
-    expect(retryGuard?.sessionKey).toBe("requested-session");
-    expect(retryGuard?.projectSessionActive).toBe(false);
-  });
-
-  it("keeps aborted chat run markers through terminal lifecycle cleanup", () => {
-    const { broadcast, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-aborted", {
-      sessionKey: "session-aborted",
-      clientRunId: "client-aborted",
-    });
-    chatRunState.abortedRuns.set("client-aborted", createChatAbortMarker());
-
-    handler({
-      runId: "run-aborted",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_500,
-      data: { phase: "end", aborted: true, stopReason: "rpc" },
-    });
-
-    expect(chatRunState.abortedRuns.has("client-aborted")).toBe(true);
-    expect(chatRunState.registry.peek("run-aborted")).toBeUndefined();
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-  });
-
-  it("projects lifecycle self-aborts with their validation diagnostic", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("provider-validation-loop", {
+  const terminalProjectionCases: {
+    name: string;
+    sessionKey: string;
+    data: AgentEventPayload["data"];
+    text?: string;
+    expected: Record<string, unknown>;
+    absent?: string;
+  }[] = [
+    {
+      name: "safe validation diagnostic",
       sessionKey: "session-validation-loop",
-      clientRunId: "client-validation-loop",
-    });
-
-    handler({
-      runId: "provider-validation-loop",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_500,
       data: {
-        phase: "end",
         aborted: true,
         toolErrorSummary: "edit tool validation failed: edits: must be an array",
       },
-    });
-
-    const chatCalls = chatBroadcastCalls(broadcast);
-    expect(chatCalls).toHaveLength(1);
-    expect(chatCalls[0][1]).toMatchObject({
-      runId: "client-validation-loop",
-      sessionKey: "session-validation-loop",
-      seq: 2,
-      state: "aborted",
-      stopReason: "aborted",
-      errorMessage: "edit tool validation failed: edits: must be an array",
-    });
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-    expect(chatRunState.registry.peek("provider-validation-loop")).toBeUndefined();
-  });
-
-  it.each([
-    { stopReason: "rpc", expectedState: "aborted" },
-    { stopReason: "timeout", expectedState: "error" },
-  ])("preserves $stopReason lifecycle abort classification", ({ stopReason, expectedState }) => {
-    const { broadcast, chatRunState, handler } = createHarness();
-    chatRunState.registry.add(`provider-${stopReason}`, {
-      sessionKey: `session-${stopReason}`,
-      clientRunId: `client-${stopReason}`,
-    });
-
-    handler({
-      runId: `provider-${stopReason}`,
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_500,
-      data: { phase: "end", aborted: true, stopReason },
-    });
-
-    expect(chatBroadcastCalls(broadcast)[0][1]).toMatchObject({
-      runId: `client-${stopReason}`,
-      state: expectedState,
-      stopReason,
-    });
-  });
-
-  it("does not forward unsafe lifecycle abort diagnostics", () => {
-    const { broadcast, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("provider-unsafe-abort", {
+      expected: {
+        state: "aborted",
+        stopReason: "aborted",
+        errorMessage: "edit tool validation failed: edits: must be an array",
+      },
+    },
+    {
+      name: "unsafe abort diagnostic",
       sessionKey: "session-unsafe-abort",
-      clientRunId: "client-unsafe-abort",
-    });
-
-    handler({
-      runId: "provider-unsafe-abort",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_500,
       data: {
-        phase: "end",
         aborted: true,
         stopReason: "aborted",
         toolErrorSummary: "browser failed\nsecret output",
       },
-    });
-
-    const payload = chatBroadcastCalls(broadcast)[0][1] as Record<string, unknown>;
-    expect(payload.state).toBe("aborted");
-    expect(payload).not.toHaveProperty("errorMessage");
-  });
-
-  it("preserves timeout terminal precedence for abort-marked lifecycle events", () => {
-    const { broadcast, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("provider-timeout", {
-      sessionKey: "session-timeout",
-      clientRunId: "client-timeout",
-    });
-
-    handler({
-      runId: "provider-timeout",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_500,
-      data: {
-        phase: "end",
-        aborted: true,
-        stopReason: "timeout",
-        timeoutPhase: "provider",
-        providerStarted: true,
-        error: "agent provider timeout",
-      },
-    });
-
-    expect(chatBroadcastCalls(broadcast)[0][1]).toMatchObject({
-      runId: "client-timeout",
-      state: "error",
-      stopReason: "timeout",
-      errorMessage: "agent provider timeout",
-    });
-  });
-
-  it.each([
-    {
-      name: "older timestamp",
-      marker: () => 1_000,
+      expected: { state: "aborted" },
+      absent: "errorMessage",
     },
     {
-      name: "same-millisecond older sequence",
-      marker: () => ({ abortedAtMs: 2_000, sequence: -1 }),
+      name: "timeout without error text",
+      sessionKey: "session-idle",
+      data: { aborted: true, stopReason: "timeout", timeoutPhase: "idle" },
+      expected: { state: "error", stopReason: "timeout", errorKind: "timeout" },
     },
-  ])(
-    "ignores stale aborted markers from older same-key runs for fresh chat lifecycle events ($name)",
-    ({ marker }) => {
-      const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness({ now: 2_000 });
-      chatRunState.abortedRuns.set("client-stale-abort", marker());
-      chatRunState.registry.add("run-stale-abort", {
-        sessionKey: "session-stale-abort",
-        clientRunId: "client-stale-abort",
-      });
-
-      handler({
-        runId: "run-stale-abort",
-        seq: 1,
-        stream: "assistant",
-        ts: 2_100,
-        data: { text: "Fresh output", delta: "Fresh output" },
-      });
-      handler({
-        runId: "run-stale-abort",
+    {
+      name: "yielded parent turn",
+      sessionKey: "agent:main:main",
+      text: "Waiting for registered continuation work.",
+      data: { yielded: true, livenessState: "paused", stopReason: "end_turn" },
+      expected: { state: "final", stopReason: "end_turn", yielded: true },
+    },
+    {
+      name: "abort overriding stale yield metadata",
+      sessionKey: "agent:main:main",
+      data: { aborted: true, yielded: true, livenessState: "paused", stopReason: "end_turn" },
+      expected: { state: "error", stopReason: "end_turn" },
+      absent: "yielded",
+    },
+  ];
+  it.each(terminalProjectionCases)(
+    "projects $name on lifecycle end",
+    async ({ sessionKey, data, text, expected, absent }) => {
+      const h = createHarness({ resolveSessionKeyForRun: () => sessionKey });
+      h.register("provider-terminal", sessionKey, "client-terminal");
+      if (text) {
+        await h.emit("provider-terminal", "assistant", { text });
+      }
+      await h.emit(
+        "provider-terminal",
+        "lifecycle",
+        { phase: "end", ...data },
+        { seq: 2, ts: 1_500 },
+      );
+      expect(h.chat()).toHaveLength(text ? 2 : 1);
+      const terminal = h.chat().filter(([, payload]) => payload.state !== "delta");
+      expect(terminal).toHaveLength(1);
+      expect(terminal[0]?.[1]).toMatchObject({
+        runId: "client-terminal",
+        sessionKey,
         seq: 2,
-        stream: "lifecycle",
-        ts: 2_200,
-        data: { phase: "end" },
+        ...expected,
       });
-
-      const chatCalls = chatBroadcastCalls(broadcast);
-      expect(chatCalls).toHaveLength(2);
-      const deltaPayload = chatCalls[0][1];
-      const finalPayload = chatCalls[1][1];
-      expect(deltaPayload.state).toBe("delta");
-      expect(finalPayload.state).toBe("final");
-      expect(sessionChatCalls(nodeSendToSession)).toHaveLength(2);
-      expect(chatRunState.abortedRuns.has("client-stale-abort")).toBe(true);
-      expect(chatRunState.registry.peek("run-stale-abort")).toBeUndefined();
+      if (absent) {
+        expect(terminal[0]?.[1]).not.toHaveProperty(absent);
+      }
+      expect(h.nodeChat()).toHaveLength(text ? 2 : 1);
+      expect(h.chatRunState.registry.peek("provider-terminal")).toBeUndefined();
     },
   );
 
-  it("honors same-millisecond abort markers from the current same-key run", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness({ now: 3_000 });
-    chatRunState.registry.add("run-current-abort", {
-      sessionKey: "session-current-abort",
-      clientRunId: "client-current-abort",
-    });
-    chatRunState.abortedRuns.set("client-current-abort", createChatAbortMarker());
-
-    handler({
-      runId: "run-current-abort",
-      seq: 1,
-      stream: "assistant",
-      ts: 3_100,
-      data: { text: "Suppressed output", delta: "Suppressed output" },
-    });
-    handler({
-      runId: "run-current-abort",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 3_200,
-      data: { phase: "end", aborted: true, stopReason: "rpc" },
-    });
-
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(0);
-    expect(chatRunState.abortedRuns.has("client-current-abort")).toBe(true);
-    expect(chatRunState.registry.peek("run-current-abort")).toBeUndefined();
-  });
-
-  it("keeps live session setting metadata at the top level for lifecycle updates", async () => {
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "session-finished",
-      kind: "direct",
-      updatedAt: 1_650,
-      spawnedBy: "agent:main:main",
-      spawnedWorkspaceDir: "/tmp/subagent",
-      forkedFromParent: true,
-      spawnDepth: 2,
-      subagentRole: "orchestrator",
-      subagentControlScope: "children",
-      fastMode: true,
-      sendPolicy: "deny",
-      verboseLevel: "on",
-      responseUsage: "full",
-      totalTokens: 42,
-      totalTokensFresh: true,
-      contextTokens: 21,
-      estimatedCostUsd: 0.12,
-      lastThreadId: 42,
-      status: "running",
-      startedAt: 900,
-      runtimeMs: 750,
-      abortedLastRun: false,
-    });
-
-    const { broadcastToConnIds, sessionEventSubscribers, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-finished",
-    });
-
-    sessionEventSubscribers.subscribe("conn-session");
-    registerAgentRunContext("run-finished", {
-      sessionKey: "session-finished",
-      verboseLevel: "off",
-    });
-
-    handler({
-      runId: "run-finished",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_800,
-      data: {
-        phase: "end",
-        startedAt: 900,
-        endedAt: 1_700,
-      },
-    });
-
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(1);
-    });
-    expect(requireMockArg(broadcastToConnIds, 0, 0, "sessions changed event")).toBe(
-      "sessions.changed",
-    );
-    expectPayloadFields(requireMockArg(broadcastToConnIds, 0, 1, "sessions changed payload"), {
-      sessionKey: "session-finished",
-      phase: "end",
-      spawnedBy: "agent:main:main",
-      spawnedWorkspaceDir: "/tmp/subagent",
-      forkedFromParent: true,
-      spawnDepth: 2,
-      subagentRole: "orchestrator",
-      subagentControlScope: "children",
-      fastMode: true,
-      sendPolicy: "deny",
-      verboseLevel: "on",
-      responseUsage: "full",
-      totalTokens: 42,
-      totalTokensFresh: true,
-      contextTokens: 21,
-      estimatedCostUsd: 0.12,
-      lastThreadId: 42,
-    });
-    expect(requireMockArg(broadcastToConnIds, 0, 2, "sessions changed recipients")).toEqual(
-      new Set(["conn-session"]),
-    );
-    expect(requireMockArg(broadcastToConnIds, 0, 3, "sessions changed options")).toEqual({
-      dropIfSlow: true,
-    });
-  });
-
-  it("omits goal state from unscoped global lifecycle snapshots", async () => {
-    vi.mocked(loadGatewaySessionRow).mockReturnValue({
-      key: "global",
-      kind: "global",
-      updatedAt: 1_650,
-      status: "running",
-      goal: {
-        schemaVersion: 1,
-        id: "goal-default",
-        objective: "Wrong agent goal",
-        status: "active",
-        createdAt: 1,
-        updatedAt: 2,
-        tokenStart: 0,
-        tokensUsed: 42,
-        continuationTurns: 0,
-      },
-    });
-
-    const { broadcastToConnIds, sessionEventSubscribers, handler } = createHarness({
-      resolveSessionKeyForRun: () => "global",
-    });
-
-    sessionEventSubscribers.subscribe("conn-session");
-
-    handler({
-      runId: "run-global",
-      seq: 2,
-      stream: "lifecycle",
-      ts: 1_800,
-      data: { phase: "end", endedAt: 1_700 },
-    });
-
-    await vi.waitFor(() => {
-      expect(
-        broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
-      ).toHaveLength(1);
-    });
-    const payload = requireRecord(
-      requireMockArg(broadcastToConnIds, 0, 1, "sessions changed payload"),
-      "sessions changed payload",
-    );
-    expect(payload).not.toHaveProperty("goal");
-    expect(requireRecord(payload.session, "nested session")).not.toHaveProperty("goal");
-  });
-
-  it("keeps tool output for Control UI recipients when verbose is on", () => {
-    const { broadcastToConnIds, toolEventRecipients, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-1",
-    });
-
-    registerAgentRunContext("run-tool-on", { sessionKey: "session-1", verboseLevel: "on" });
-    toolEventRecipients.add("run-tool-on", "conn-1");
-
-    handler({
+  it.each([
+    {
+      name: "keeps tool output only for Control UI recipients when verbose is on",
       runId: "run-tool-on",
-      seq: 1,
-      stream: "tool",
-      ts: Date.now(),
-      data: {
-        phase: "result",
-        name: "exec",
-        toolCallId: "t3",
-        result: { content: [{ type: "text", text: "secret" }] },
-        partialResult: { content: [{ type: "text", text: "partial" }] },
-      },
-    });
-
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    const payload = requireMockArg(broadcastToConnIds, 0, 1, "tool output payload") as {
-      data?: Record<string, unknown>;
-    };
-    expect(payload.data?.result).toEqual({ content: [{ type: "text", text: "secret" }] });
-    expect(payload.data?.partialResult).toEqual({ content: [{ type: "text", text: "partial" }] });
-    resetAgentRunContextForTest();
-  });
-
-  it("keeps tool output when verbose is full", () => {
-    const { broadcastToConnIds, toolEventRecipients, handler } = createHarness({
+      toolCallId: "t3",
+      verboseLevel: "on",
+      partialResult: { content: [{ type: "text", text: "partial" }] },
+    },
+    {
+      name: "keeps tool output when verbose is full",
+      runId: "run-tool-full",
+      toolCallId: "t4",
+      verboseLevel: "full",
+      partialResult: undefined,
+    },
+  ] as const)("$name", async ({ runId, toolCallId, verboseLevel, partialResult }) => {
+    const h = createHarness({
       resolveSessionKeyForRun: () => "session-1",
     });
-
-    registerAgentRunContext("run-tool-full", { sessionKey: "session-1", verboseLevel: "full" });
-    toolEventRecipients.add("run-tool-full", "conn-1");
-
     const result = { content: [{ type: "text", text: "secret" }] };
-    handler({
-      runId: "run-tool-full",
-      seq: 1,
-      stream: "tool",
-      ts: Date.now(),
-      data: {
-        phase: "result",
-        name: "exec",
-        toolCallId: "t4",
-        result,
-      },
+    registerAgentRunContext(runId, { sessionKey: "session-1", verboseLevel });
+    h.toolEventRecipients.add(runId, "conn-1");
+    await h.emit(runId, "tool", {
+      phase: "result",
+      name: "exec",
+      toolCallId,
+      result,
+      ...(partialResult ? { partialResult } : {}),
     });
 
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    const payload = requireMockArg(broadcastToConnIds, 0, 1, "full tool output payload") as {
+    expect(h.broadcastToConnIds).toHaveBeenCalledTimes(1);
+    const payload = requireMockArg(h.broadcastToConnIds, 0, 1, "tool output payload") as {
       data?: Record<string, unknown>;
     };
     expect(payload.data?.result).toEqual(result);
-    resetAgentRunContextForTest();
+    expect(payload.data?.partialResult).toEqual(partialResult);
+    const nodePayload = requireMockPayload(h.nodeSendToSession, 0, 2, "node tool output payload");
+    const nodeData = requireRecord(nodePayload.data, "node tool output data");
+    expect(nodeData.result).toEqual(verboseLevel === "full" ? result : undefined);
+    expect(nodeData.partialResult).toBeUndefined();
   });
 
-  it("broadcasts fallback events to agent subscribers and node session", () => {
-    const { broadcast, broadcastToConnIds, nodeSendToSession, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-fallback",
-    });
-
-    emitFallbackLifecycle({ handler, runId: "run-fallback" });
-
-    expect(broadcastToConnIds).not.toHaveBeenCalled();
-    const payload = expectSingleAgentBroadcastPayload(broadcast);
-    expect(payload.stream).toBe("lifecycle");
-    expect(payload.data?.phase).toBe("fallback");
-    expect(payload.sessionKey).toBe("session-fallback");
-    expect(payload.data?.activeProvider).toBe("deepinfra");
-
-    const nodeCalls = nodeSendToSession.mock.calls.filter(([, event]) => event === "agent");
-    expect(nodeCalls).toHaveLength(1);
-  });
-
-  it("remaps chat-linked lifecycle runId to client runId", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-fallback",
-    });
-    chatRunState.registry.add("run-fallback-internal", {
-      sessionKey: "session-fallback",
-      clientRunId: "run-fallback-client",
-    });
-
-    emitFallbackLifecycle({ handler, runId: "run-fallback-internal" });
-
-    const payload = expectSingleAgentBroadcastPayload(broadcast);
-    expect(payload.runId).toBe("run-fallback-client");
-    expect(payload.stream).toBe("lifecycle");
-    expect(payload.data?.phase).toBe("fallback");
-
-    const nodeCalls = nodeSendToSession.mock.calls.filter(([, event]) => event === "agent");
-    expect(nodeCalls).toHaveLength(1);
-    const nodePayload = nodeCalls[0]?.[2] as { runId?: string };
-    expect(nodePayload.runId).toBe("run-fallback-client");
-  });
-
-  it("keeps selected-agent global chat events scoped to the linked agent", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness();
-    chatRunState.registry.add("run-global-main", {
-      sessionKey: "global",
-      agentId: "main",
-      clientRunId: "client-global-main",
-    });
-
-    handler({
-      runId: "run-global-main",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "main global reply" },
-    });
-
-    const chatPayload = chatBroadcastCalls(broadcast)[0]?.[1] as {
-      agentId?: string;
-      sessionKey?: string;
-    };
-    expect(chatPayload).toEqual(
-      expect.objectContaining({
-        agentId: "main",
+  it.each([
+    { name: "selected agent", agentId: "main", receiver: "main", systemAgent: "main" },
+    { name: "configured system agent", agentId: undefined, receiver: "ops", systemAgent: "ops" },
+  ])(
+    "routes hidden global events to the $name subscriber",
+    async ({ agentId, receiver, systemAgent }) => {
+      if (!agentId) {
+        vi.mocked(getRuntimeConfig).mockReturnValue({
+          agents: {
+            ownership: "explicit",
+            defaults: { systemAgent: { agentId: systemAgent } },
+            entries: { main: {}, ops: {} },
+          },
+        });
+      }
+      const h = createHarness();
+      for (const id of ["main", "work", "ops"]) {
+        h.sessionMessageSubscribers.subscribe(`conn-${id}`, `agent:${id}:global`);
+      }
+      h.register("run-hidden-global", "global", "client-hidden-global", { agentId });
+      registerAgentRunContext("run-hidden-global", {
         sessionKey: "global",
-      }),
-    );
-    const nodeCalls = sessionChatCalls(nodeSendToSession);
-    expect(nodeCalls[0]?.[0]).toBe("agent:main:global");
-    expect(nodeCalls.map(([sessionKey]) => sessionKey)).toContain("global");
-  });
-
-  it("persists selected-agent global lifecycle state with the linked agent", () => {
-    const { broadcastToConnIds, chatRunState, handler, sessionEventSubscribers } = createHarness();
-    sessionEventSubscribers.subscribe("conn-1");
-    chatRunState.registry.add("run-global-work", {
-      sessionKey: "global",
-      agentId: "work",
-      clientRunId: "client-global-work",
-    });
-
-    handler({
-      runId: "run-global-work",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "start" },
-    });
-
-    expect(persistGatewaySessionLifecycleEventMock).toHaveBeenCalledWith(
-      expect.objectContaining({
+        sessionId: `${receiver}-global`,
+        isControlUiVisible: false,
+      });
+      loadGatewaySessionLifecycleSnapshotMock.mockReturnValue({
+        row: { key: "global", kind: "global", updatedAt: 1_000, sessionId: `${receiver}-global` },
+      });
+      await h.emit("run-hidden-global", "assistant", { text: "hidden global reply" });
+      const chatCall = h.targetedChat()[0];
+      expect(chatCall?.[2]).toEqual(new Set([`conn-${receiver}`]));
+      expect(chatCall?.[1]).toMatchObject({
         sessionKey: "global",
-        agentId: "work",
-      }),
-    );
-    expect(loadGatewaySessionRow).toHaveBeenCalledWith("global", { agentId: "work" });
-    expect(broadcastToConnIds).toHaveBeenCalledWith(
-      "sessions.changed",
-      expect.objectContaining({
+        ...(agentId ? { agentId } : {}),
+      });
+      expect(chatCall?.[1]).not.toHaveProperty("session");
+      await h.emit(
+        "run-hidden-global",
+        "item",
+        { kind: "status", phase: "update", title: "Working" },
+        { seq: 2 },
+      );
+      const agentCall = h.targetedAgent()[0];
+      expect(agentCall?.[2]).toEqual(new Set([`conn-${receiver}`]));
+      expect(agentCall?.[1]).toMatchObject({
         sessionKey: "global",
-        agentId: "work",
-      }),
-      new Set(["conn-1"]),
-      { dropIfSlow: true },
-    );
-  });
+        sessionId: `${receiver}-global`,
+      });
+      expect(agentCall?.[1]).not.toHaveProperty("session");
+      expect(agentCall?.[1]).not.toHaveProperty("participants");
+      expect(loadGatewaySessionLifecycleSnapshotMock).not.toHaveBeenCalled();
+    },
+  );
 
-  it("logs when start session persistence fails", async () => {
-    const { chatRunState, handler, sessionEventSubscribers } = createHarness();
-    sessionEventSubscribers.subscribe("conn-1");
-    chatRunState.registry.add("run-global-work", {
-      sessionKey: "global",
-      agentId: "work",
-      clientRunId: "client-global-work",
-    });
-    persistGatewaySessionLifecycleEventMock.mockRejectedValueOnce(new Error("start disk full"));
+  it.each([
+    ["fallback exhaustion", { fallbackExhaustedFailure: true }, "error"],
+    ["native cancellation", { aborted: true, stopReason: "aborted" }, "aborted"],
+  ])(
+    "finalizes %s immediately and retires the preceding retryable error",
+    async (_name, data, state) => {
+      vi.useFakeTimers();
+      const h = createHarness({
+        resolveSessionKeyForRun: () => "session-terminal-error",
+      });
+      const runId = "run-terminal-final-failure";
+      registerAgentRunContext(runId, { sessionKey: "session-terminal-error" });
+      await h.emit(runId, "lifecycle", { phase: "error", error: "retryable failure" });
+      expect(h.chat()).toHaveLength(0);
 
-    handler({
-      runId: "run-global-work",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "start" },
-    });
+      await h.emit(
+        runId,
+        "lifecycle",
+        {
+          phase: "error",
+          error: "Terminal failure",
+          ...data,
+        },
+        { seq: 2 },
+      );
 
-    await vi.waitFor(() => {
-      expect(logErrorMock).toHaveBeenCalledTimes(1);
-    });
-    expect(logErrorMock).toHaveBeenCalledWith(
-      "gateway: start session persistence failed session=global run=run-global-work error=Error: start disk full",
-    );
-  });
+      expect(h.chat()).toHaveLength(1);
+      expect(h.chat()[0]?.[1]).toMatchObject({ runId, state });
+      expect(h.clearAgentRunContext).toHaveBeenCalledWith(runId);
+      expect(h.agentRunSeq.has(runId)).toBe(false);
+      expect(persistGatewaySessionLifecycleEventMock).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(15_000);
+      expect(h.chat()).toHaveLength(1);
+      expect(persistGatewaySessionLifecycleEventMock).toHaveBeenCalledOnce();
+    },
+  );
 
-  it("routes hidden selected-agent global chat events only to matching subscribers", () => {
-    const { broadcastToConnIds, chatRunState, handler, sessionMessageSubscribers } =
-      createHarness();
-    sessionMessageSubscribers.subscribe("conn-main", "agent:main:global");
-    sessionMessageSubscribers.subscribe("conn-work", "agent:work:global");
-    chatRunState.registry.add("run-hidden-main", {
-      sessionKey: "global",
-      agentId: "main",
-      clientRunId: "client-hidden-main",
-    });
-    registerAgentRunContext("run-hidden-main", {
-      sessionKey: "global",
-      isControlUiVisible: false,
-    });
-
-    handler({
-      runId: "run-hidden-main",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "hidden main global reply" },
-    });
-
-    const chatCall = broadcastToConnIds.mock.calls.find(([event]) => event === "chat");
-    expect(chatCall?.[2]).toEqual(new Set(["conn-main"]));
-    expect(chatCall?.[1]).toEqual(
-      expect.objectContaining({
-        agentId: "main",
-        sessionKey: "global",
-      }),
-    );
-  });
-
-  it("routes hidden bare global chat events to the configured default agent subscriber", () => {
-    vi.mocked(getRuntimeConfig).mockReturnValue({
-      agents: { list: [{ id: "main" }, { id: "ops", default: true }] },
-    });
-    const { broadcastToConnIds, chatRunState, handler, sessionMessageSubscribers } =
-      createHarness();
-    sessionMessageSubscribers.subscribe("conn-main", "agent:main:global");
-    sessionMessageSubscribers.subscribe("conn-ops", "agent:ops:global");
-    chatRunState.registry.add("run-hidden-default", {
-      sessionKey: "global",
-      clientRunId: "client-hidden-default",
-    });
-    registerAgentRunContext("run-hidden-default", {
-      sessionKey: "global",
-      isControlUiVisible: false,
-    });
-
-    handler({
-      runId: "run-hidden-default",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "hidden default global reply" },
-    });
-
-    const chatCall = broadcastToConnIds.mock.calls.find(([event]) => event === "chat");
-    expect(chatCall?.[2]).toEqual(new Set(["conn-ops"]));
-    expect(chatCall?.[1]).toEqual(
-      expect.objectContaining({
-        sessionKey: "global",
-      }),
-    );
-  });
-
-  it("keeps chat-linked run remapping alive across per-attempt lifecycle errors", () => {
+  it("keeps deferred lifecycle-error cleanup across phase-less lifecycle events", async () => {
     vi.useFakeTimers();
-    const { broadcast, chatRunState, clearAgentRunContext, agentRunSeq, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-fallback",
-      lifecycleErrorRetryGraceMs: 100,
-    });
-    chatRunState.registry.add("run-fallback-retry", {
-      sessionKey: "session-fallback",
-      clientRunId: "run-fallback-client",
-    });
-
-    handler({
-      runId: "run-fallback-retry",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "draft" },
-    });
-    handler({
-      runId: "run-fallback-retry",
-      seq: 2,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "error", error: "provider failed" },
-    });
-
-    expect(chatRunState.registry.peek("run-fallback-retry")).toMatchObject({
-      sessionKey: "session-fallback",
-      clientRunId: "run-fallback-client",
-    });
-    expect(clearAgentRunContext).not.toHaveBeenCalled();
-    expect(agentRunSeq.get("run-fallback-retry")).toBe(2);
-
-    emitFallbackLifecycle({
-      handler,
-      runId: "run-fallback-retry",
-      seq: 3,
-      sessionKey: "session-fallback",
-    });
-    const agentCalls = broadcast.mock.calls.filter(([event]) => event === "agent");
-    const fallbackPayload = agentCalls.at(-1)?.[1] as {
-      runId?: string;
-      data?: Record<string, unknown>;
-    };
-    expect(fallbackPayload.runId).toBe("run-fallback-client");
-    expect(fallbackPayload.data?.phase).toBe("fallback");
-
-    vi.advanceTimersByTime(100);
-
-    expect(chatRunState.registry.peek("run-fallback-retry")).toMatchObject({
-      sessionKey: "session-fallback",
-      clientRunId: "run-fallback-client",
-    });
-    expect(
-      chatBroadcastCalls(broadcast).some(
-        ([, payload]) => (payload as { state?: string }).state === "error",
-      ),
-    ).toBe(false);
-    expect(clearAgentRunContext).not.toHaveBeenCalled();
-    expect(agentRunSeq.get("run-fallback-retry")).toBe(3);
-
-    emitLifecycleEnd(handler, "run-fallback-retry", 4);
-
-    expect(
-      chatBroadcastCalls(broadcast).some(
-        ([, payload]) => (payload as { state?: string }).state === "error",
-      ),
-    ).toBe(false);
-    const finalPayload = chatBroadcastCalls(broadcast).at(-1)?.[1] as {
-      state?: string;
-      runId?: string;
-    };
-    expect(finalPayload.state).toBe("final");
-    expect(finalPayload.runId).toBe("run-fallback-client");
-    expect(clearAgentRunContext).toHaveBeenCalledWith("run-fallback-retry");
-    expect(agentRunSeq.has("run-fallback-retry")).toBe(false);
-  });
-
-  it("defers terminal lifecycle-error cleanup for non-chat-send runs until the retry grace expires", () => {
-    vi.useFakeTimers();
-    const { broadcast, clearAgentRunContext, agentRunSeq, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-terminal-error",
-      lifecycleErrorRetryGraceMs: 100,
-    });
-    registerAgentRunContext("run-terminal-error", { sessionKey: "session-terminal-error" });
-
-    handler({
-      runId: "run-terminal-error",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "partial" },
-    });
-    handler({
-      runId: "run-terminal-error",
-      seq: 2,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "error", error: "still broken" },
-    });
-
-    expect(clearAgentRunContext).not.toHaveBeenCalled();
-    expect(agentRunSeq.get("run-terminal-error")).toBe(2);
-    expect(
-      chatBroadcastCalls(broadcast).some(
-        ([, payload]) => (payload as { state?: string }).state === "error",
-      ),
-    ).toBe(false);
-
-    vi.advanceTimersByTime(100);
-
-    const finalPayload = chatBroadcastCalls(broadcast).at(-1)?.[1] as {
-      state?: string;
-      runId?: string;
-    };
-    expect(finalPayload.state).toBe("error");
-    expect(finalPayload.runId).toBe("run-terminal-error");
-    expect(clearAgentRunContext).toHaveBeenCalledWith("run-terminal-error");
-    expect(agentRunSeq.has("run-terminal-error")).toBe(false);
-  });
-
-  it("finalizes fallback-exhausted lifecycle errors without waiting for retry grace", () => {
-    vi.useFakeTimers();
-    const { broadcast, clearAgentRunContext, agentRunSeq, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-terminal-error",
-      lifecycleErrorRetryGraceMs: 100,
-    });
-    registerAgentRunContext("run-terminal-final-failure", {
-      sessionKey: "session-terminal-error",
-    });
-
-    handler({
-      runId: "run-terminal-final-failure",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: {
-        phase: "error",
-        error: "LLM request failed: network connection error.",
-        fallbackExhaustedFailure: true,
-      },
-    });
-
-    const finalPayload = chatBroadcastCalls(broadcast).at(-1)?.[1] as {
-      state?: string;
-      runId?: string;
-      errorMessage?: string;
-    };
-    expect(finalPayload.state).toBe("error");
-    expect(finalPayload.runId).toBe("run-terminal-final-failure");
-    expect(finalPayload.errorMessage).toContain("network connection error");
-    expect(clearAgentRunContext).toHaveBeenCalledWith("run-terminal-final-failure");
-    expect(agentRunSeq.has("run-terminal-final-failure")).toBe(false);
-    expect(
-      persistGatewaySessionLifecycleEventMock.mock.calls.some(
-        ([params]) =>
-          (params as { event?: { data?: { fallbackExhaustedFailure?: boolean } } }).event?.data
-            ?.fallbackExhaustedFailure === true,
-      ),
-    ).toBe(true);
-  });
-
-  it("keeps deferred lifecycle-error cleanup across later non-terminal events", () => {
-    vi.useFakeTimers();
-    const { broadcast, clearAgentRunContext, agentRunSeq, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-terminal-error",
-      lifecycleErrorRetryGraceMs: 100,
-    });
-    registerAgentRunContext("run-terminal-late-tool", {
-      sessionKey: "session-terminal-error",
-    });
-
-    handler({
-      runId: "run-terminal-late-tool",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "start" },
-    });
-    handler({
-      runId: "run-terminal-late-tool",
-      seq: 2,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "error", error: "request timed out" },
-    });
-    handler({
-      runId: "run-terminal-late-tool",
-      seq: 3,
-      stream: "tool",
-      ts: Date.now(),
-      data: { phase: "result", name: "exec" },
-    });
-
-    vi.advanceTimersByTime(99);
-
-    expect(clearAgentRunContext).not.toHaveBeenCalled();
-    expect(agentRunSeq.get("run-terminal-late-tool")).toBe(3);
-    expect(
-      chatBroadcastCalls(broadcast).some(
-        ([, payload]) => (payload as { state?: string }).state === "error",
-      ),
-    ).toBe(false);
-
-    vi.advanceTimersByTime(1);
-
-    const finalPayload = chatBroadcastCalls(broadcast).at(-1)?.[1] as {
-      state?: string;
-      runId?: string;
-      errorMessage?: string;
-    };
-    expect(finalPayload.state).toBe("error");
-    expect(finalPayload.runId).toBe("run-terminal-late-tool");
-    expect(finalPayload.errorMessage).toContain("request timed out");
-    expect(clearAgentRunContext).toHaveBeenCalledWith("run-terminal-late-tool");
-    expect(agentRunSeq.has("run-terminal-late-tool")).toBe(false);
-    expect(
-      persistGatewaySessionLifecycleEventMock.mock.calls.some(
-        ([params]) =>
-          (params as { event?: { data?: { phase?: string } } }).event?.data?.phase === "error",
-      ),
-    ).toBe(true);
-  });
-
-  it("keeps deferred lifecycle-error cleanup across phase-less lifecycle events", () => {
-    vi.useFakeTimers();
-    const { broadcast, clearAgentRunContext, agentRunSeq, handler } = createHarness({
+    const h = createHarness({
       resolveSessionKeyForRun: () => "session-terminal-error",
       lifecycleErrorRetryGraceMs: 100,
     });
@@ -3741,31 +1886,15 @@ describe("agent event handler", () => {
       sessionKey: "session-terminal-error",
     });
 
-    handler({
-      runId: "run-terminal-late-lifecycle",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "start" },
-    });
-    handler({
-      runId: "run-terminal-late-lifecycle",
-      seq: 2,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "error", error: "request timed out" },
-    });
-    handler({
-      runId: "run-terminal-late-lifecycle",
-      seq: 3,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { msg: "status update" },
-    });
+    await h.emitMany("run-terminal-late-lifecycle", [
+      ["lifecycle", { phase: "start" }],
+      ["lifecycle", { phase: "error", error: "request timed out" }],
+      ["lifecycle", { msg: "status update" }],
+    ]);
 
-    vi.advanceTimersByTime(100);
+    await vi.advanceTimersByTimeAsync(100);
 
-    const finalPayload = chatBroadcastCalls(broadcast).at(-1)?.[1] as {
+    const finalPayload = h.chat().at(-1)?.[1] as {
       state?: string;
       runId?: string;
       errorMessage?: string;
@@ -3773,991 +1902,1080 @@ describe("agent event handler", () => {
     expect(finalPayload.state).toBe("error");
     expect(finalPayload.runId).toBe("run-terminal-late-lifecycle");
     expect(finalPayload.errorMessage).toContain("request timed out");
-    expect(clearAgentRunContext).toHaveBeenCalledWith("run-terminal-late-lifecycle");
-    expect(agentRunSeq.has("run-terminal-late-lifecycle")).toBe(false);
+    expect(h.clearAgentRunContext).toHaveBeenCalledWith("run-terminal-late-lifecycle");
+    expect(h.agentRunSeq.has("run-terminal-late-lifecycle")).toBe(false);
   });
 
-  it("cancels deferred lifecycle-error cleanup when the run restarts", () => {
-    vi.useFakeTimers();
-    const { broadcast, clearAgentRunContext, agentRunSeq, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-terminal-retry",
-      lifecycleErrorRetryGraceMs: 100,
-    });
-    registerAgentRunContext("run-terminal-retry", {
-      sessionKey: "session-terminal-retry",
-    });
+  it.each(
+    (["command", "reply"] as const).flatMap((owner) =>
+      [true, false].map((direct) => ({ owner, direct })),
+    ),
+  )(
+    "projects subscribed provider errors through $owner ownership with direct=$direct",
+    async ({ owner, direct }) => {
+      setRuntimeConfigSnapshot({ messages: { providerErrorDetails: { direct } } });
+      const runId = "run-provider-error";
+      const h = createHarness();
+      const chatTerminals = () =>
+        h.chat().filter(([, event]) => ["final", "error", "aborted"].includes(event.state));
+      h.register(runId, "session-provider-detail", runId);
+      const state: AgentAttemptLifecycleState = {
+        lifecycleFinishing: false,
+        lifecycleEnded: false,
+      };
+      const callbacks = createAgentAttemptLifecycleCallbacks(state);
+      const command = createAgentCommandLifecycle({
+        runId,
+        lifecycleGeneration: getAgentEventLifecycleGeneration,
+        startedAt: 1,
+        state,
+      });
+      const reply = createAgentLifecycleTerminalBackstop({
+        runId,
+        getLifecycleGeneration: getAgentEventLifecycleGeneration,
+        resolveTerminationFields: () => ({}),
+      });
+      const onAgentEvent = vi.fn((event) => {
+        if (owner === "command") {
+          void callbacks.onAgentEvent(event);
+        } else {
+          reply.note(event);
+        }
+      });
+      const unlisten = subscribeAgentEvents(h.handler);
+      const { emit, subscription } = createSubscribedSessionHarness({
+        runId,
+        onAgentEvent,
+        terminalLifecyclePhase: "finishing",
+      });
+      try {
+        emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            stopReason: "error",
+            provider: "openai",
+            model: "gpt-5.6-luna",
+            content: [],
+            errorMessage:
+              '502 {"error":{"type":"server_error","message":"Upstream unavailable x-api-key: synthetic-provider-credential"}}',
+          },
+        });
+        emit({ type: "agent_end" });
+        await unlisten.drain();
+        expect(chatTerminals()).toHaveLength(0);
+        if (owner === "command") {
+          command.emitResultError({ payloads: [], meta: { durationMs: 0 } }, false, {
+            metadata: {},
+            outcome: buildAgentRunTerminalOutcome({ status: "error", stopReason: "error" }),
+          });
+        } else {
+          reply.capture("error", "Provider failed");
+          expect(chatTerminals()).toHaveLength(0);
+          reply.emit("error", "Provider failed");
+        }
+        await unlisten.drain();
+        expect(chatTerminals()).toHaveLength(1);
+        const payload = chatTerminals()[0]?.[1];
+        const runtimeTerminal = h
+          .agent()
+          .find(([, event]) => event.stream === "lifecycle" && event.data.phase === "error")?.[1];
+        expect(runtimeTerminal.data.executionSettled).toBe(true);
+        const serialized = JSON.stringify(payload);
+        const wire = JSON.parse(serialized);
+        expect(Value.Check(ChatEventSchema, wire)).toBe(true);
+        expect(h.nodeChat().at(-1)?.[2]).toEqual(payload);
+        expect(wire.errorDetail).toEqual({
+          provider: "openai",
+          model: "gpt-5.6-luna",
+          failoverReason: "server_error",
+          providerRuntimeFailureKind: "timeout",
+          providerErrorType: "server_error",
+          httpStatus: 502,
+          ...(direct ? { providerErrorMessagePreview: "Upstream unavailable x-api-key: ***" } : {}),
+        });
+        const callbackTerminal = onAgentEvent.mock.calls.find(
+          ([event]) => event.stream === "lifecycle" && event.data.error,
+        )?.[0];
+        expect(callbackTerminal.data.errorObservation).toMatchObject({
+          provider: "openai",
+          model: "gpt-5.6-luna",
+          httpStatus: 502,
+          providerErrorMessagePreview: "Upstream unavailable x-api-key: ***",
+        });
+        expect(runtimeTerminal.data.errorObservation).toEqual(wire.errorDetail);
+        if (!direct) {
+          expect(JSON.stringify([wire, runtimeTerminal])).not.toContain("Upstream unavailable");
+        }
+        expect(serialized).not.toContain("synthetic-provider-credential");
+        expect(JSON.stringify(callbackTerminal.data.errorObservation)).not.toContain("rawError");
+      } finally {
+        clearRuntimeConfigSnapshot();
+        subscription.unsubscribe();
+        await unlisten();
+        await h.handler.dispose();
+      }
+    },
+  );
 
-    handler({
-      runId: "run-terminal-retry",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "start" },
-    });
-    handler({
-      runId: "run-terminal-retry",
-      seq: 2,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "error", error: "attempt failed" },
-    });
-    handler({
-      runId: "run-terminal-retry",
-      seq: 3,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "start" },
-    });
-
-    vi.advanceTimersByTime(100);
-
-    expect(
-      chatBroadcastCalls(broadcast).some(
-        ([, payload]) => (payload as { state?: string }).state === "error",
-      ),
-    ).toBe(false);
-    expect(clearAgentRunContext).not.toHaveBeenCalled();
-    expect(agentRunSeq.get("run-terminal-retry")).toBe(3);
-    expect(
-      persistGatewaySessionLifecycleEventMock.mock.calls.filter(
-        ([params]) =>
-          (params as { event?: { data?: { phase?: string } } }).event?.data?.phase === "error",
-      ),
-    ).toHaveLength(0);
-  });
-
-  it("adds detected errorKind to chat lifecycle error payloads", () => {
-    const { broadcast, nodeSendToSession, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-detected-error",
+  it("bounds the chat error allowlist and omits invalid or log-only facts", async () => {
+    const h = createHarness({
+      resolveSessionKeyForRun: () => "session-bounded-error",
       lifecycleErrorRetryGraceMs: 0,
     });
-    registerAgentRunContext("run-detected-error", { sessionKey: "session-detected-error" });
-
-    handler({
-      runId: "run-detected-error",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: {
+    try {
+      await h.emit("run-bounded-error", "lifecycle", {
         phase: "error",
-        error: Object.assign(new Error("Too many requests"), { code: 429 }),
+        error: "Request failed",
+        errorObservation: {
+          provider: "p".repeat(301),
+          model: "m".repeat(301),
+          failoverReason: "f".repeat(301),
+          providerRuntimeFailureKind: "k".repeat(301),
+          providerErrorType: "t".repeat(301),
+          providerErrorMessagePreview: `${"x".repeat(299)}🚀tail`,
+          httpStatus: "invalid",
+          rawErrorPreview: "log-only",
+          rawErrorHash: "log-only",
+          errorBody: "log-only",
+          unexpected: "log-only",
+        },
+      });
+      const serialized = JSON.stringify(h.chat().at(-1)?.[1]);
+      const payload = JSON.parse(serialized);
+      expect(serialized).not.toContain("log-only");
+      expect(payload.errorDetail).toEqual({
+        provider: "p".repeat(300),
+        model: "m".repeat(300),
+        failoverReason: "f".repeat(300),
+        providerRuntimeFailureKind: "k".repeat(300),
+        providerErrorType: "t".repeat(300),
+        providerErrorMessagePreview: "x".repeat(299),
+      });
+      expect(Value.Check(ChatEventSchema, payload)).toBe(true);
+    } finally {
+      await h.handler.dispose();
+    }
+  });
+
+  it("publishes the settled rewrite without the original error preview", async () => {
+    const runId = "plugin-rewrite";
+    const sessionKey = "agent:main:rewrite";
+    const notice = createDeferred<string>();
+    const h = createHarness({
+      lifecycleErrorRetryGraceMs: 0,
+      delegateChatError: () => notice.promise,
+    });
+    onTestFinished(() => h.handler.dispose());
+    h.register(runId, sessionKey, runId);
+    await h.emit(runId, "lifecycle", {
+      phase: "error",
+      error: "Fixture private error",
+      errorObservation: {
+        provider: "openai",
+        failoverReason: "server_error",
+        providerErrorMessagePreview: "Fixture private error",
       },
     });
-
-    const payload = chatBroadcastCalls(broadcast).at(-1)?.[1] as {
-      state?: string;
-      errorKind?: string;
-      errorMessage?: string;
-      message?: { role?: string; content?: Array<{ type?: string; text?: string }> };
-    };
-    expect(payload.state).toBe("error");
-    expect(payload.errorKind).toBe("rate_limit");
-    expect(payload.errorMessage).toContain("Too many requests");
-    expect(payload.message?.role).toBe("assistant");
-    expect(payload.message?.content?.[0]?.text).toContain("Too many requests");
-
-    const nodePayload = sessionChatCalls(nodeSendToSession).at(-1)?.[2] as {
-      errorKind?: string;
-      message?: { role?: string; content?: Array<{ type?: string; text?: string }> };
-    };
-    expect(nodePayload.errorKind).toBe("rate_limit");
-    expect(nodePayload.message?.content?.[0]?.text).toContain("Too many requests");
+    const errors = () => h.chat().filter(([, payload]) => payload.state === "error");
+    expect(errors()).toHaveLength(0);
+    const title = "Please try this request again later.";
+    notice.resolve(title);
+    await expect.poll(errors).toEqual([
+      expect.arrayContaining([
+        "chat",
+        expect.objectContaining({
+          runId,
+          state: "error",
+          errorMessage: title,
+          errorDetail: { provider: "openai", failoverReason: "server_error" },
+        }),
+      ]),
+    ]);
+    expect(JSON.stringify(errors())).not.toContain("Fixture private error");
   });
 
-  it("suppresses delayed lifecycle chat errors for active chat.send runs while still cleaning up", () => {
-    vi.useFakeTimers();
-    const { broadcast, clearAgentRunContext, agentRunSeq, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-chat-send",
-      lifecycleErrorRetryGraceMs: 100,
-      isChatSendRunActive: (runId) => runId === "run-chat-send",
-    });
-    registerAgentRunContext("run-chat-send", { sessionKey: "session-chat-send" });
-
-    handler({
-      runId: "run-chat-send",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "partial" },
-    });
-    handler({
-      runId: "run-chat-send",
-      seq: 2,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "error", error: "chat.send failed" },
-    });
-
-    vi.advanceTimersByTime(100);
-
-    expect(
-      chatBroadcastCalls(broadcast).some(
-        ([, payload]) => (payload as { state?: string }).state === "error",
-      ),
-    ).toBe(false);
-    expect(clearAgentRunContext).toHaveBeenCalledWith("run-chat-send");
-    expect(agentRunSeq.has("run-chat-send")).toBe(false);
-  });
-
-  it("emits lifecycle chat errors for active chat.send runs with a chat run link", () => {
-    vi.useFakeTimers();
-    const { broadcast, chatRunState, clearAgentRunContext, agentRunSeq, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-chat-send",
-      lifecycleErrorRetryGraceMs: 100,
-      isChatSendRunActive: (runId) => runId === "run-chat-send",
-    });
-    chatRunState.registry.add("run-chat-send", {
-      sessionKey: "session-chat-send",
-      clientRunId: "run-chat-send",
-    });
-    registerAgentRunContext("run-chat-send", { sessionKey: "session-chat-send" });
-
-    handler({
-      runId: "run-chat-send",
-      seq: 1,
-      stream: "lifecycle",
-      ts: Date.now(),
-      data: { phase: "error", error: "chat.send failed" },
-    });
-
-    vi.advanceTimersByTime(100);
-
-    const chatErrors = chatBroadcastCalls(broadcast).filter(
-      ([, payload]) => (payload as { state?: string }).state === "error",
-    );
-    expect(chatErrors).toHaveLength(1);
-    expectPayloadFields(chatErrors[0]?.[1], {
-      runId: "run-chat-send",
-      sessionKey: "session-chat-send",
-      state: "error",
-      errorMessage: "chat.send failed",
-    });
-    expect(chatRunState.registry.peek("run-chat-send")).toBeUndefined();
-    expect(clearAgentRunContext).toHaveBeenCalledWith("run-chat-send");
-    expect(agentRunSeq.has("run-chat-send")).toBe(false);
-  });
-
-  it("suppresses live client events but persists lifecycle for non-control-UI-visible runs", () => {
-    const { broadcast, nodeSendToSession, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-hidden",
-    });
-    registerAgentRunContext("run-hidden", {
-      sessionKey: "session-hidden",
-      isControlUiVisible: false,
-      verboseLevel: "off",
-    });
-
-    handler({
-      runId: "run-hidden",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Reply from quietchat" },
-    });
-    emitLifecycleEnd(handler, "run-hidden", 2);
-
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(broadcast.mock.calls.some(([event]) => event === "agent")).toBe(false);
-    expect(nodeSendToSession).not.toHaveBeenCalled();
-    const persistParams = requireRecord(
-      requireMockArg(persistGatewaySessionLifecycleEventMock, 0, 0, "persist lifecycle params"),
-      "persist lifecycle params",
-    );
-    expect(persistParams.sessionKey).toBe("session-hidden");
-    const persistEvent = requireRecord(persistParams.event, "persist lifecycle event");
-    expect(persistEvent.runId).toBe("run-hidden");
-    expect(requireRecord(persistEvent.data, "persist lifecycle event data").phase).toBe("end");
-  });
-
-  it("sends non-control-UI-visible live chat only to exact session message subscribers", () => {
-    const { broadcast, broadcastToConnIds, nodeSendToSession, sessionMessageSubscribers, handler } =
-      createHarness({
-        resolveSessionKeyForRun: () => "session-hidden",
+  it.each([false, true])(
+    "projects active chat.send errors only with a chat link (linked=%s)",
+    async (linked) => {
+      vi.useFakeTimers();
+      const runId = "run-chat-send";
+      const sessionKey = "session-chat-send";
+      const h = createHarness({
+        resolveSessionKeyForRun: () => sessionKey,
+        lifecycleErrorRetryGraceMs: 100,
+        delegateChatError: (id) => id === runId,
       });
-    sessionMessageSubscribers.subscribe("conn-selected", "session-hidden");
-    sessionMessageSubscribers.subscribe("conn-other", "session-other");
+      if (linked) {
+        h.register(runId, sessionKey, runId);
+      }
+      registerAgentRunContext(runId, { sessionKey });
+      if (!linked) {
+        await h.emit(runId, "assistant", { text: "partial" });
+      }
+      await h.emit(
+        runId,
+        "lifecycle",
+        { phase: "error", error: "chat.send failed" },
+        { seq: linked ? 1 : 2 },
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      const errors = h.chat().filter(([, payload]) => payload.state === "error");
+      expect(errors).toHaveLength(linked ? 1 : 0);
+      if (linked) {
+        expectPayloadFields(errors[0]?.[1], {
+          runId,
+          sessionKey,
+          state: "error",
+          errorMessage: "chat.send failed",
+        });
+        expect(errors[0]?.[1]).not.toHaveProperty("message");
+        expect(h.chatRunState.registry.peek(runId)).toBeUndefined();
+      }
+      expect(h.clearAgentRunContext).toHaveBeenCalledWith(runId);
+      expect(h.agentRunSeq.has(runId)).toBe(false);
+    },
+  );
+
+  it("publishes the selected saved partial with its terminal error and retains the backstop diagnostic", async () => {
+    const h = createHarness({
+      resolveSessionKeyForRun: () => "session-saved-error",
+    });
+    const runId = "run-saved-error";
+    h.register(runId, "session-saved-error", runId);
+    registerAgentRunContext(runId, { sessionKey: "session-saved-error" });
+    await h.emit(runId, "assistant", { itemId: "earlier", text: "Earlier candidate" });
+    await h.emit(runId, "assistant", { itemId: "later", text: "Saved partial" });
+    await h.emit(runId, "assistant", {
+      text: "Saved partial",
+      itemId: "saved-partial",
+      replace: true,
+      replaceable: true,
+    });
+    await h.emit(runId, "lifecycle", {
+      phase: "finishing",
+      error: "client closed",
+      assistantTranscriptIdempotencyKey: "saved-partial",
+    });
+    expect(h.chat().filter(([, payload]) => payload.state === "error")).toHaveLength(0);
+    await h.emit(runId, "lifecycle", {
+      phase: "error",
+      executionSettled: true,
+      error: "client closed",
+      assistantTranscriptIdempotencyKey: "saved-partial",
+    });
+    const errors = h.chat().filter(([, payload]) => payload.state === "error");
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.[1]).toMatchObject({
+      errorMessage: "client closed",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Saved partial" }],
+        __openclaw: { runId, idempotencyKey: "saved-partial" },
+      },
+    });
+  });
+
+  it("drains reply-dispatch text once across global after its source is released", async () => {
+    const sessionKey = "global";
+
+    vi.useFakeTimers();
+    const runId = "run-reply-dispatch-drain";
+    const harness = createHarness({ resolveSessionKeyForRun: () => sessionKey });
+    const entered = createDeferred();
+    const pairing = createDeferred();
+    let delayed = false;
+    const runtime = createGatewayNodeSessionRuntime({
+      captureNodeSessionRead: () => () => true,
+      broadcast: vi.fn(),
+      resolveCurrentPairingState: async () => {
+        if (delayed) {
+          entered.resolve();
+          await pairing.promise;
+        }
+        return { identity: "identity-a", generation: "generation-a" };
+      },
+      isPairingStateCurrent: (_nodeId, expected) => expected.generation === "generation-a",
+      sessionEventSubscribers: harness.sessionEventSubscribers,
+      sessionMessageSubscribers: harness.sessionMessageSubscribers,
+    });
+    const frames: string[] = [];
+    registerNodeSession(runtime.nodeRegistry, makeClient("conn-node", "node-a", frames), {
+      pairingGeneration: "generation-a",
+    });
+    runtime.nodeSubscribe("node-a", sessionKey, "conn-node");
+    runtime.nodeSubscribe("node-a", "agent:main:global", "conn-node");
+    const sends: Promise<void>[] = [];
+    harness.nodeSendToSession.mockImplementation(
+      (key: string, event: string, payload: unknown, opts?: GatewayBroadcastOpts) => {
+        sends.push(runtime.nodeSendToSession(key, event, payload, opts));
+      },
+    );
+    const claimId = claimOwnedRun(runId, { sessionKey, agentId: "main" });
+    const stop = subscribeAgentEvents(harness.handler);
+    try {
+      emitAgentEventForOwner(
+        { runId, stream: "assistant", data: { text: "one", delta: "one" } },
+        claimId,
+      );
+      await stop.drain();
+      await Promise.all(sends);
+      delayed = true;
+      emitAgentEventForOwner(
+        { runId, stream: "assistant", data: { text: "one two", delta: " two" } },
+        claimId,
+      );
+      emitAgentEventForOwner(
+        {
+          runId,
+          stream: "lifecycle",
+          data: { phase: "end", completionSource: "reply-dispatch" },
+        },
+        claimId,
+      );
+      await entered.promise;
+      releaseAgentRunContext(runId, claimId);
+      broadcastChatFinal({
+        terminalEntry: undefined,
+        context: harness,
+        runId,
+        sessionKey,
+        message: { role: "assistant", content: [{ type: "text", text: "one two" }] },
+      });
+      harness.chatRunState.clearRun(runId);
+      pairing.resolve();
+      await stop.drain();
+      await Promise.all(sends);
+
+      const events = frames.map((frame) => JSON.parse(frame));
+      expect(
+        events
+          .filter((frame) => frame.event === "agent" && frame.payload.stream === "assistant")
+          .map((frame) => frame.payload.data),
+      ).toEqual([{ text: "one", delta: "one" }, { delta: " two" }]);
+      expect(events.at(-1)?.payload).toMatchObject({
+        state: "final",
+        message: { content: [{ text: "one two" }] },
+      });
+    } finally {
+      await stop();
+      releaseAgentRunContext(runId, claimId);
+      await harness.handler.dispose();
+    }
+  });
+
+  it("preserves the owner claim in terminal persistence", async () => {
+    const runId = "run-terminal-metadata";
+    const sessionKey = "session-terminal-metadata";
+    const claimId = expectDefined(
+      claimAgentRunContext(runId, { sessionKey }, { exclusive: true, trackOwner: true }),
+      "terminal owner claim",
+    );
+    const h = createHarness({ resolveSessionKeyForRun: () => sessionKey });
+    let event: Parameters<typeof h.handler>[0] | undefined;
+    const stop = onAgentRuntimeEvent((received) => {
+      event = received;
+    });
+    emitAgentEventForOwner({ runId, stream: "lifecycle", data: { phase: "end" } }, claimId);
+    stop();
+    await h.handler(expectDefined(event, "terminal runtime event"));
+    expect(persistGatewaySessionLifecycleEventMock).toHaveBeenCalledWith(
+      expect.objectContaining({ event: expect.objectContaining({ contextClaimId: claimId }) }),
+    );
+    releaseAgentRunContext(runId, claimId);
+  });
+
+  it.each([
+    ["assistant", { text: "owned reply", delta: "owned reply", phase: "commentary" }],
+    ["lifecycle", { phase: "end" }],
+  ] as const)(
+    "routes owner-scoped %s events after their run context disappears",
+    async (stream, data) => {
+      const hidden = stream !== "lifecycle";
+      const config = {
+        agents: { ownership: "explicit" as const, entries: { main: {}, work: {} } },
+      };
+      vi.mocked(getRuntimeConfig).mockReturnValue(config);
+      const runId = `run-owned-${stream}`;
+      const resolveSessionKeyForRun = vi.fn(
+        (_runId: string, options?: { agentId?: string }) =>
+          `agent:${options?.agentId ?? resolveDefaultAgentId(config)}:shared`,
+      );
+      const h = createHarness({ resolveSessionKeyForRun });
+      h.sessionMessageSubscribers.subscribe("conn-main", "agent:main:shared");
+      h.sessionMessageSubscribers.subscribe("conn-work", "agent:work:shared");
+      h.sessionEventSubscribers.subscribe("conn-session");
+
+      if (hidden) {
+        registerAgentRunContext(runId, {
+          agentId: "work",
+          sessionKey: "agent:work:shared",
+          isControlUiVisible: false,
+        });
+      }
+      let event: Parameters<typeof h.handler>[0] | undefined;
+      const unsubscribe = onAgentRuntimeEvent((received) => {
+        event = received;
+      });
+      emitRuntimeAgentEvent({ runId, stream, data, agentId: "work" });
+      unsubscribe();
+      if (hidden) {
+        clearRegisteredAgentRunContext(runId);
+      }
+      const received = expectDefined(event, "owner-scoped runtime event");
+      expect(received.sessionKey).toBeUndefined();
+
+      await h.handler(received);
+
+      if (hidden) {
+        expect(h.broadcast).not.toHaveBeenCalled();
+        expect(h.nodeSendToSession).not.toHaveBeenCalled();
+        const delivered = h.broadcastToConnIds.mock.calls.filter(
+          ([eventName]) => eventName === "agent" || eventName === "chat",
+        );
+        expect(delivered.length).toBeGreaterThan(0);
+        for (const [, payload, recipients] of delivered) {
+          expect(payload).toEqual(
+            expect.objectContaining({ agentId: "work", sessionKey: "agent:work:shared" }),
+          );
+          expect(recipients).toEqual(new Set(["conn-work"]));
+        }
+        return;
+      }
+
+      expect(h.chat()).toEqual([
+        [
+          "chat",
+          expect.objectContaining({
+            agentId: "work",
+            runId,
+            sessionKey: "agent:work:shared",
+            state: "final",
+          }),
+          expect.objectContaining({ sessionKeys: ["agent:work:shared"] }),
+        ],
+      ]);
+      expect(h.nodeSendToSession.mock.calls.map(([sessionKey]) => sessionKey)).toEqual([
+        "agent:work:shared",
+        "agent:work:shared",
+      ]);
+      expect(h.clearAgentRunContext).toHaveBeenCalledWith(runId);
+      expect(h.agentRunSeq.has(runId)).toBe(false);
+      expect(persistGatewaySessionLifecycleEventMock).toHaveBeenCalledWith({
+        agentId: "work",
+        event: expect.objectContaining({
+          data,
+          lifecycleGeneration: received.lifecycleGeneration,
+          runId,
+        }),
+        sessionKey: "agent:work:shared",
+      });
+      await waitForFast(() => {
+        expect(h.broadcastToConnIds).toHaveBeenCalledWith(
+          "sessions.changed",
+          expect.objectContaining({
+            agentId: "work",
+            phase: "end",
+            runId,
+            sessionKey: "agent:work:shared",
+          }),
+          new Set(["conn-session"]),
+          { dropIfSlow: false, sessionEventSubscriptionKeys: ["agent:work:shared"] },
+        );
+      });
+    },
+  );
+
+  it.each([
+    { stream: "assistant", controlUiVisible: true },
+    { stream: "item", controlUiVisible: false },
+  ] as const)(
+    "drops queued $stream progress after release without dropping another run's updates (visible: $controlUiVisible)",
+    async ({ stream, controlUiVisible }) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(10_000);
+      const h = createHarness();
+      const delivery = controlUiVisible ? h.broadcast : h.broadcastToConnIds;
+      const claim = (runId: string) =>
+        claimOwnedRun(runId, {
+          sessionKey: `session-${runId}`,
+          isControlUiVisible: controlUiVisible,
+        });
+      const retiredRunId = "run-preview-retired";
+      const activeRunId = "run-preview-active";
+      const retiredClaim = claim(retiredRunId);
+      const activeClaim = claim(activeRunId);
+      if (!controlUiVisible) {
+        h.sessionMessageSubscribers.subscribe("conn-retired", `session-${retiredRunId}`);
+        h.sessionMessageSubscribers.subscribe("conn-active", `session-${activeRunId}`);
+      }
+      const stop = subscribeAgentEvents(h.handler);
+
+      try {
+        for (const [runId, claimId] of [
+          [retiredRunId, retiredClaim],
+          [activeRunId, activeClaim],
+        ] as const) {
+          for (const [text, delta] of [
+            ["First", "First"],
+            ["First queued", " queued"],
+          ] as const) {
+            emitAgentEventForOwner(
+              {
+                runId,
+                stream,
+                data: stream === "item" ? answerCandidate("answer-1", text) : { text, delta },
+              },
+              claimId,
+            );
+          }
+        }
+        await stop.drain();
+        expect(agentBroadcastCalls(delivery)).toHaveLength(2);
+        expect(loadGatewaySessionLifecycleSnapshotMock).not.toHaveBeenCalled();
+
+        releaseAgentRunContext(retiredRunId, retiredClaim);
+        vi.advanceTimersByTime(75);
+
+        const delivered = agentBroadcastCalls(delivery).map(
+          ([, payload]) => payload as AgentEventPayload,
+        );
+        const expected = [
+          [retiredRunId, "First"],
+          [activeRunId, "First"],
+          [activeRunId, "First queued"],
+        ];
+        expect(
+          delivered.map(({ runId, data }) => [
+            runId,
+            stream === "item" ? data.progressText : data.text,
+          ]),
+        ).toEqual(expected);
+        expect(loadGatewaySessionLifecycleSnapshotMock).not.toHaveBeenCalled();
+        if (controlUiVisible) {
+          expect(h.nodeAgent().map((call) => call[2])).toEqual(delivered);
+        } else {
+          expect(h.nodeSendToSession).not.toHaveBeenCalled();
+        }
+        if (stream === "assistant") {
+          const chat = chatBroadcastCalls(delivery).map(([, payload]) => payload);
+          expect(chat.map((payload) => [payload.runId, payload.message.content[0].text])).toEqual(
+            expected,
+          );
+          expect(chat.map((payload) => payload.deltaText)).toEqual(["First", "First", " queued"]);
+          if (controlUiVisible) {
+            expect(h.nodeChat().map((call) => call[2])).toEqual(chat);
+          }
+        }
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        await stop();
+        releaseAgentRunContext(retiredRunId, retiredClaim);
+        releaseAgentRunContext(activeRunId, activeClaim);
+        await h.handler.dispose();
+        h.chatRunState.clear();
+      }
+    },
+  );
+
+  it("starts fresh chat text when a new owner reuses a source run id with a queued tail", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const h = createHarness();
+    const runId = "run-owner-reuse";
+    const claim = () =>
+      claimOwnedRun(runId, { sessionKey: "session-reuse", isControlUiVisible: false });
+    const firstClaim = claim();
+    let currentClaim = firstClaim;
+    h.sessionMessageSubscribers.subscribe("conn-selected", "session-reuse");
+    const stop = subscribeAgentEvents(h.handler);
+    const emitText = (text: string, delta: string) =>
+      emitAgentEventForOwner({ runId, stream: "assistant", data: { text, delta } }, currentClaim);
+
+    try {
+      emitText("First", "First");
+      emitText("First queued", " queued");
+      await stop.drain();
+      expect(h.targetedDeltas()).toEqual(["First"]);
+
+      releaseAgentRunContext(runId, firstClaim);
+      currentClaim = claim();
+      emitText("Fresh", "Fresh");
+      await stop.drain();
+      vi.advanceTimersByTime(75);
+
+      expect(h.targetedChat().map(([, payload]) => payload.message.content[0].text)).toEqual([
+        "First",
+        "Fresh",
+      ]);
+      emitAgentEventForOwner({ runId, stream: "lifecycle", data: { phase: "end" } }, currentClaim);
+      await stop.drain();
+      expect(h.targetedChat().at(-1)?.[1]).toMatchObject({
+        runId,
+        state: "final",
+        message: { content: [{ type: "text", text: "Fresh" }] },
+      });
+      expect(h.broadcast).not.toHaveBeenCalled();
+      expect(h.nodeSendToSession).not.toHaveBeenCalled();
+      for (const call of h.broadcastToConnIds.mock.calls) {
+        expect(call[2]).toEqual(new Set(["conn-selected"]));
+      }
+      const completedCalls = h.broadcastToConnIds.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.broadcastToConnIds).toHaveBeenCalledTimes(completedCalls);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await stop();
+      releaseAgentRunContext(runId, firstClaim);
+      releaseAgentRunContext(runId, currentClaim);
+      await h.handler.dispose();
+      h.chatRunState.clear();
+    }
+  });
+
+  it.each(["session change", "subscriber removal", "subscriber replacement"] as const)(
+    "keeps queued hidden previews isolated across %s",
+    async (change) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(10_000);
+      const h = createHarness();
+      const runId = "run-hidden-audience";
+      const claimId = claimOwnedRun(runId, { sessionKey: "session-A", isControlUiVisible: false });
+      h.sessionMessageSubscribers.subscribe("conn-A", "session-A");
+      h.sessionMessageSubscribers.subscribe("conn-B", "session-B");
+      const stop = subscribeAgentEvents(h.handler);
+      const preview = (text: string) =>
+        emitAgentEventForOwner(
+          { runId, stream: "item", data: answerCandidate("answer-1", text) },
+          claimId,
+        );
+
+      try {
+        preview("Old visible");
+        preview("Old queued");
+        await stop.drain();
+        expect(h.targetedAgent()).toHaveLength(1);
+
+        if (change === "session change") {
+          registerAgentRunContext(runId, { sessionKey: "session-B" }, claimId);
+        } else if (change === "subscriber removal") {
+          h.sessionMessageSubscribers.unsubscribe("conn-A", "session-A");
+          vi.advanceTimersByTime(75);
+          expect(h.targetedAgent()).toHaveLength(1);
+          h.sessionMessageSubscribers.subscribe("conn-replacement", "session-A");
+        } else {
+          h.sessionMessageSubscribers.unsubscribe("conn-A", "session-A");
+          h.sessionMessageSubscribers.subscribe("conn-replacement", "session-A");
+          vi.advanceTimersByTime(75);
+        }
+        preview("New visible");
+        await stop.drain();
+        vi.advanceTimersByTime(75);
+
+        expect(
+          h.targetedAgent().map(([, event, recipients]) => {
+            const payload = event as AgentEventPayload;
+            return [payload.sessionKey, payload.data.progressText, recipients];
+          }),
+        ).toEqual([
+          ["session-A", "Old visible", new Set(["conn-A"])],
+          ...(change === "session change"
+            ? [
+                ["session-A", "Old queued", new Set(["conn-A"])],
+                ["session-B", "New visible", new Set(["conn-B"])],
+              ]
+            : [
+                ...(change === "subscriber replacement"
+                  ? [["session-A", "Old queued", new Set(["conn-replacement"])]]
+                  : []),
+                ["session-A", "New visible", new Set(["conn-replacement"])],
+              ]),
+        ]);
+        expect(h.broadcast).not.toHaveBeenCalled();
+        expect(h.nodeSendToSession).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        await stop();
+        releaseAgentRunContext(runId, claimId);
+        await h.handler.dispose();
+        h.chatRunState.clear();
+      }
+    },
+  );
+
+  it("shows only the permission notice from an internal plugin turn in chat", async () => {
+    const h = createHarness();
+    const sessionKey = "agent:main:shipping";
+    const runId = "plugin-check";
+    registerAgentRunContext(runId, {
+      sessionKey,
+      ...internalTurnRunProjection({
+        kind: "internal_system",
+        sourceTool: "plugin",
+        internalPluginId: "fixture",
+      }),
+    });
+    h.sessionMessageSubscribers.subscribe("conn-selected", sessionKey);
+    const permissionMissing = {
+      nodeId: "paired-node",
+      command: "screen.capture",
+      capabilities: ["screenRecording"],
+      state: "denied",
+    };
+    await h.emitMany(runId, [
+      ["notice", { phase: "warning", message: "Background check" }],
+      ["notice", { phase: "warning", kind: "permission_missing", permissionMissing }],
+      ["assistant", { text: "Checked." }],
+    ]);
+    await h.handler.dispose();
+    expect(h.agent().map(([, event]) => event)).toMatchObject([
+      { sessionKey, stream: "notice", data: { permissionMissing } },
+    ]);
+    expect(h.chat()).toHaveLength(0);
+    expect(h.broadcastToConnIds).not.toHaveBeenCalled();
+  });
+
+  it("does not project maintenance child events onto its selected parent session", async () => {
+    const runId = "run-maintenance-child";
+    const sessionKey = "session-maintenance-parent";
+    const settleTrackedTerminal = vi.fn();
+    const h = createHarness({ resolveSessionKeyForRun: () => sessionKey, settleTrackedTerminal });
+    h.sessionMessageSubscribers.subscribe("conn-selected", sessionKey);
+    registerAgentRunContext(runId, {
+      isControlUiVisible: false,
+      projectSessionActive: false,
+      projectSessionLifecycle: false,
+      projectSessionMessages: false,
+      sessionId: "session-parent",
+      sessionKey,
+    });
+    const stop = subscribeAgentEvents(h.handler);
+    for (const [stream, data] of [
+      ["lifecycle", { phase: "start", startedAt: 1_000 }],
+      ["assistant", { text: "Internal review output", delta: "Internal review output" }],
+      ["tool", { phase: "start", name: "skill_workshop", toolCallId: "review-tool" }],
+      ["item", { phase: "update", kind: "status", title: "Reviewing" }],
+      ["lifecycle", { phase: "end", endedAt: 2_000 }],
+    ] as const) {
+      emitRuntimeAgentEvent({ runId, stream, data });
+    }
+    await stop();
+    await h.handler.dispose();
+    expect(h.chat()).toHaveLength(0);
+    expect(h.agent()).toHaveLength(0);
+    expect(h.broadcastToConnIds).not.toHaveBeenCalled();
+    expect(h.nodeSendToSession).not.toHaveBeenCalled();
+    expect(persistGatewaySessionLifecycleEventMock).not.toHaveBeenCalled();
+    expect(settleTrackedTerminal).toHaveBeenCalledWith({ runId, clientRunId: runId, sessionKey });
+  });
+
+  it("sends non-control-UI-visible live chat only to exact session message subscribers", async () => {
+    vi.useFakeTimers();
+    const h = createHarness({
+      resolveSessionKeyForRun: () => "session-hidden",
+      lifecycleErrorRetryGraceMs: 1,
+    });
+    h.sessionMessageSubscribers.subscribe("conn-selected", "session-hidden");
+    h.sessionMessageSubscribers.subscribe("conn-other", "session-other");
     registerAgentRunContext("run-hidden", {
       sessionKey: "session-hidden",
       isControlUiVisible: false,
       verboseLevel: "off",
     });
 
-    handler({
-      runId: "run-hidden",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "visible only to the selected session" },
+    await h.emit("run-hidden", "assistant", {
+      text: "visible only to the selected session",
     });
-    emitLifecycleEnd(handler, "run-hidden", 2);
+    await h.end("run-hidden", 2);
 
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(nodeSendToSession).not.toHaveBeenCalled();
-    expect(requireMockArg(broadcastToConnIds, 0, 0, "hidden chat delta event")).toBe("chat");
-    expect(requireMockArg(broadcastToConnIds, 0, 2, "hidden chat delta recipients")).toEqual(
-      new Set(["conn-selected"]),
-    );
-    expect(requireMockArg(broadcastToConnIds, 1, 0, "hidden chat final event")).toBe("chat");
-    const finalPayload = requireMockPayload(broadcastToConnIds, 1, 1, "hidden chat final payload");
-    expectPayloadFields(finalPayload, {
+    expect(h.chat()).toHaveLength(0);
+    expect(h.nodeSendToSession).not.toHaveBeenCalled();
+    const chatCalls = h.broadcastToConnIds.mock.calls.filter(([event]) => event === "chat");
+    expect(chatCalls).toHaveLength(2);
+    expect(chatCalls[0]?.[2]).toEqual(new Set(["conn-selected"]));
+    expectPayloadFields(chatCalls[0]?.[1], {
+      runId: "run-hidden",
+      sessionKey: "session-hidden",
+      state: "delta",
+    });
+    expectPayloadFields(chatCalls[1]?.[1], {
       runId: "run-hidden",
       sessionKey: "session-hidden",
       state: "final",
     });
-    expect(requireMockArg(broadcastToConnIds, 1, 2, "hidden chat final recipients")).toEqual(
-      new Set(["conn-selected"]),
+    expect(chatCalls[1]?.[2]).toEqual(new Set(["conn-selected"]));
+
+    const streams = ["tool", "thinking", "approval"] as const;
+    const streamCallStart = h.broadcastToConnIds.mock.calls.length;
+    for (const [index, stream] of streams.entries()) {
+      await h.handler({
+        runId: "run-hidden",
+        seq: index + 3,
+        stream,
+        ts: Date.now(),
+        data: { phase: "start", delta: "Inspecting", name: "read" },
+      });
+    }
+    expect(
+      h.broadcastToConnIds.mock.calls
+        .slice(streamCallStart)
+        .map(([event, payload, recipients]) => [
+          event,
+          requireRecord(payload, "event").stream,
+          recipients,
+        ]),
+    ).toEqual(streams.map((stream) => ["agent", stream, new Set(["conn-selected"])]));
+
+    h.broadcastToConnIds.mockClear();
+    const claimId = claimAgentRunContext(
+      "revoked",
+      { isControlUiVisible: false, sessionKey: "session-hidden" },
+      { exclusive: true, trackOwner: true },
+    )!;
+    const stop = subscribeAgentEvents(h.handler);
+    emitAgentEventForOwner(
+      { runId: "revoked", stream: "lifecycle", data: { phase: "error", error: "retry" } },
+      claimId,
     );
+    await stop();
+    expect(h.broadcastToConnIds).toHaveBeenCalledTimes(1);
+    const persisted = persistGatewaySessionLifecycleEventMock.mock.calls.length;
+    releaseAgentRunContext("revoked", claimId);
+    vi.advanceTimersByTime(1);
+    expect(h.broadcastToConnIds).toHaveBeenCalledTimes(1);
+    expect(persistGatewaySessionLifecycleEventMock).toHaveBeenCalledTimes(persisted);
   });
 
-  it("mirrors commentary-phase assistant events only to exact session message subscribers", () => {
-    const {
-      broadcast,
-      broadcastToConnIds,
-      nodeSendToSession,
-      sessionMessageSubscribers,
-      handler,
-      nowSpy,
-    } = createHarness({
-      now: 1_000,
-      resolveSessionKeyForRun: () => "session-hidden",
-    });
-    sessionMessageSubscribers.subscribe("conn-selected", "session-hidden");
-    sessionMessageSubscribers.subscribe("conn-other", "session-other");
-    registerAgentRunContext("run-hidden-commentary", {
-      sessionKey: "session-hidden",
-      isControlUiVisible: false,
-      verboseLevel: "off",
-    });
-
-    handler({
-      runId: "run-hidden-commentary",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: {
-        text: "I will inspect the files first.",
-        delta: "I will inspect the files first.",
-        phase: "commentary",
-      },
-    });
-    handler({
-      runId: "run-hidden-commentary",
-      seq: 2,
-      stream: "assistant",
-      ts: Date.now(),
-      data: {
-        text: "Untagged text frame must not mirror.",
-        delta: "Untagged text frame must not mirror.",
-      },
-    });
-    handler({
-      runId: "run-hidden-commentary",
-      seq: 3,
-      stream: "assistant",
-      ts: Date.now(),
-      data: {
-        delta: "Untagged delta-only stream must not mirror.",
-      },
-    });
-    handler({
-      runId: "run-hidden-commentary",
-      seq: 4,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Terminal echo without delta" },
-    });
-    handler({
-      runId: "run-hidden-commentary",
-      seq: 5,
-      stream: "assistant",
-      ts: Date.now(),
-      data: { text: "Final answer", delta: "Final answer", phase: "final_answer" },
-    });
-    handler({
-      runId: "run-hidden-commentary",
-      seq: 6,
-      stream: "assistant",
-      ts: Date.now(),
-      data: {
-        delta: "Streaming commentary delta.",
-        phase: "commentary",
-      },
-    });
-
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(agentBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(nodeSendToSession).not.toHaveBeenCalled();
-
-    const agentCalls = broadcastToConnIds.mock.calls.filter(([event]) => event === "agent");
-    expect(agentCalls).toHaveLength(2);
-    expect(agentCalls[0]?.[2]).toEqual(new Set(["conn-selected"]));
-    expect(agentCalls[1]?.[2]).toEqual(new Set(["conn-selected"]));
-    expectPayloadFields(agentCalls[0]?.[1], {
-      runId: "run-hidden-commentary",
-      sessionKey: "session-hidden",
-      stream: "assistant",
-    });
-    expectPayloadFields(agentCalls[1]?.[1], {
-      runId: "run-hidden-commentary",
-      sessionKey: "session-hidden",
-      stream: "assistant",
-    });
-    expectPayloadDataFields(agentCalls[0]?.[1], {
-      text: "I will inspect the files first.",
-      delta: "I will inspect the files first.",
-      phase: "commentary",
-    });
-    expectPayloadDataFields(agentCalls[1]?.[1], {
-      delta: "Streaming commentary delta.",
-      phase: "commentary",
-    });
-
-    const chatCalls = broadcastToConnIds.mock.calls.filter(([event]) => event === "chat");
-    expect(chatCalls).toHaveLength(1);
-    expect(chatCalls[0]?.[2]).toEqual(new Set(["conn-selected"]));
-    expectPayloadFields(chatCalls[0]?.[1], {
-      runId: "run-hidden-commentary",
-      sessionKey: "session-hidden",
-      state: "delta",
-    });
-    nowSpy?.mockRestore();
-  });
-
-  it("does not mirror aborted non-control-UI-visible assistant commentary", () => {
-    const {
-      broadcast,
-      broadcastToConnIds,
-      chatRunState,
-      nodeSendToSession,
-      sessionMessageSubscribers,
-      handler,
-      nowSpy,
-    } = createHarness({
-      now: 1_000,
-      resolveSessionKeyForRun: () => "session-hidden-aborted",
-    });
-    sessionMessageSubscribers.subscribe("conn-selected", "session-hidden-aborted");
-    registerAgentRunContext("run-hidden-commentary-aborted", {
-      sessionKey: "session-hidden-aborted",
-      isControlUiVisible: false,
-      verboseLevel: "off",
-    });
-    chatRunState.abortedRuns.set("run-hidden-commentary-aborted", 1_000);
-
-    handler({
-      runId: "run-hidden-commentary-aborted",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: {
-        text: "This aborted commentary must not be mirrored.",
-        delta: "This aborted commentary must not be mirrored.",
-        phase: "commentary",
-      },
-    });
-
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(agentBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(broadcastToConnIds).not.toHaveBeenCalled();
-    expect(nodeSendToSession).not.toHaveBeenCalled();
-    nowSpy?.mockRestore();
-  });
-
-  it("sends non-control-UI-visible status item events to exact session message subscribers", () => {
-    const { broadcast, broadcastToConnIds, nodeSendToSession, sessionMessageSubscribers, handler } =
-      createHarness({
-        resolveSessionKeyForRun: () => "session-hidden",
-      });
-    sessionMessageSubscribers.subscribe("conn-selected", "session-hidden");
-    sessionMessageSubscribers.subscribe("conn-other", "session-other");
-    registerAgentRunContext("run-hidden", {
-      sessionKey: "session-hidden",
-      isControlUiVisible: false,
-      verboseLevel: "off",
-    });
-
-    handler({
-      runId: "run-hidden",
-      seq: 1,
-      stream: "item",
-      ts: Date.now(),
-      data: {
-        kind: "status",
-        title: "Fast",
-        phase: "update",
-        summary: "💨Fast: auto-off(8s>=5s)",
-      },
-    });
-
-    expect(agentBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(nodeSendToSession).not.toHaveBeenCalled();
-    expect(requireMockArg(broadcastToConnIds, 0, 0, "hidden status item event")).toBe("agent");
-    const payload = requireMockPayload(broadcastToConnIds, 0, 1, "hidden status item payload");
-    expectPayloadFields(payload, {
-      runId: "run-hidden",
-      sessionKey: "session-hidden",
-      stream: "item",
-    });
-    expectPayloadDataFields(payload, {
-      kind: "status",
-      title: "Fast",
-      summary: "💨Fast: auto-off(8s>=5s)",
-    });
-    expect(requireMockArg(broadcastToConnIds, 0, 2, "hidden status item recipients")).toEqual(
-      new Set(["conn-selected"]),
-    );
-  });
-
-  it("uses agent event sessionKey when run-context lookup cannot resolve", () => {
-    const { broadcast, handler } = createHarness({
-      resolveSessionKeyForRun: () => undefined,
-    });
-
-    emitFallbackLifecycle({
-      handler,
-      runId: "run-fallback-session-key",
-      sessionKey: "session-from-event",
-    });
-
-    const payload = expectSingleAgentBroadcastPayload(broadcast);
-    expect(payload.sessionKey).toBe("session-from-event");
-  });
-
-  it("remaps chat-linked tool runId for non-full verbose payloads", () => {
-    const { broadcastToConnIds, chatRunState, toolEventRecipients, handler } = createHarness({
-      resolveSessionKeyForRun: () => "session-tool-remap",
-    });
-
-    chatRunState.registry.add("run-tool-internal", {
-      sessionKey: "session-tool-remap",
-      clientRunId: "run-tool-client",
-    });
-    registerAgentRunContext("run-tool-internal", {
-      sessionKey: "session-tool-remap",
-      verboseLevel: "on",
-    });
-    toolEventRecipients.add("run-tool-internal", "conn-1");
-
-    handler({
-      runId: "run-tool-internal",
-      seq: 1,
-      stream: "tool",
-      ts: Date.now(),
-      data: {
-        phase: "result",
-        name: "exec",
-        toolCallId: "tool-remap-1",
-        result: { content: [{ type: "text", text: "secret" }] },
-      },
-    });
-
-    expect(broadcastToConnIds).toHaveBeenCalledTimes(1);
-    const payload = requireMockArg(broadcastToConnIds, 0, 1, "remapped tool payload") as {
-      runId?: string;
-    };
-    expect(payload.runId).toBe("run-tool-client");
-    resetAgentRunContextForTest();
-  });
-
-  it("suppresses heartbeat ack-like chat output when showOk is false", () => {
-    const { broadcast, nodeSendToSession, chatRunState, handler } = createHarness({
-      now: 2_000,
-    });
-    chatRunState.registry.add("run-heartbeat", {
-      sessionKey: "session-heartbeat",
-      clientRunId: "client-heartbeat",
-    });
-    registerAgentRunContext("run-heartbeat", {
-      sessionKey: "session-heartbeat",
-      isHeartbeat: true,
-      verboseLevel: "off",
-    });
-
-    handler({
-      runId: "run-heartbeat",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: {
-        text: "HEARTBEAT_OK Read HEARTBEAT.md if it exists (workspace context). Follow it strictly.",
-      },
-    });
-
-    expect(chatBroadcastCalls(broadcast)).toHaveLength(0);
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(0);
-
-    emitLifecycleEnd(handler, "run-heartbeat");
-
-    const finalPayload = expectSingleFinalChatPayload(broadcast) as { message?: unknown };
-    expect(finalPayload.message).toBeUndefined();
-    expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
-  });
-
-  it("keeps heartbeat alert text in final chat output when remainder exceeds ackMaxChars", () => {
-    vi.mocked(getRuntimeConfig).mockReturnValue({
-      agents: { defaults: { heartbeat: { ackMaxChars: 10 } } },
-    });
-
-    const { broadcast, chatRunState, handler } = createHarness({ now: 3_000 });
-    chatRunState.registry.add("run-heartbeat-alert", {
-      sessionKey: "session-heartbeat-alert",
-      clientRunId: "client-heartbeat-alert",
-    });
-    registerAgentRunContext("run-heartbeat-alert", {
-      sessionKey: "session-heartbeat-alert",
-      isHeartbeat: true,
-      verboseLevel: "off",
-    });
-
-    handler({
-      runId: "run-heartbeat-alert",
-      seq: 1,
-      stream: "assistant",
-      ts: Date.now(),
-      data: {
-        text: "HEARTBEAT_OK Disk usage crossed 95 percent on /data and needs cleanup now.",
-      },
-    });
-
-    emitLifecycleEnd(handler, "run-heartbeat-alert");
-
-    const payload = expectSingleFinalChatPayload(broadcast) as {
-      message?: { content?: Array<{ text?: string }> };
-    };
-    expect(payload.message?.content?.[0]?.text).toBe(
-      "Disk usage crossed 95 percent on /data and needs cleanup now.",
-    );
-  });
-
-  describe("spawnedBy enrichment in chat and agent broadcasts", () => {
-    it("includes spawnedBy in chat delta broadcasts for subagent sessions", () => {
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:coder:subagent:abc",
-        kind: "direct",
-        updatedAt: null,
-        spawnedBy: "agent:conductor:task:parent-1",
-      });
-
-      const { broadcast, nodeSendToSession, handler, chatRunState } = createHarness({
-        resolveSessionKeyForRun: () => "agent:coder:subagent:abc",
-      });
-
-      chatRunState.registry.add("run-sub-1", {
-        sessionKey: "agent:coder:subagent:abc",
-        clientRunId: "client-sub-1",
-      });
-
-      handler({
-        runId: "run-sub-1",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "hello from subagent" },
-      });
-
-      const chatCalls = chatBroadcastCalls(broadcast);
-      expect(chatCalls.length).toBeGreaterThanOrEqual(1);
-      const [, payload] = chatCalls[0];
-      expectPayloadFields(payload, {
-        sessionKey: "agent:coder:subagent:abc",
-        spawnedBy: "agent:conductor:task:parent-1",
-        state: "delta",
-      });
-
-      const nodeCalls = sessionChatCalls(nodeSendToSession);
-      expect(nodeCalls.length).toBeGreaterThanOrEqual(1);
-      expectPayloadFields(nodeCalls[0]?.[2], {
-        spawnedBy: "agent:conductor:task:parent-1",
-      });
-    });
-
-    it("includes spawnedBy in chat final broadcasts for subagent sessions", () => {
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:coder:subagent:abc",
-        kind: "direct",
-        updatedAt: null,
-        spawnedBy: "agent:conductor:task:parent-1",
-      });
-
-      const { broadcast, handler, chatRunState } = createHarness({
-        resolveSessionKeyForRun: () => "agent:coder:subagent:abc",
-      });
-
-      chatRunState.registry.add("run-sub-final", {
-        sessionKey: "agent:coder:subagent:abc",
-        clientRunId: "client-sub-final",
-      });
-
-      handler({
-        runId: "run-sub-final",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "done" },
-      });
-
-      handler({
-        runId: "run-sub-final",
-        seq: 2,
-        stream: "lifecycle",
-        ts: Date.now(),
-        data: { phase: "end" },
-      });
-
-      const chatCalls = chatBroadcastCalls(broadcast);
-      const finalCall = requireCall(
-        chatCalls.find(([, p]) => p.state === "final"),
-        "final chat call",
-      );
-      expectPayloadFields(finalCall[1], {
-        sessionKey: "agent:coder:subagent:abc",
-        spawnedBy: "agent:conductor:task:parent-1",
-        state: "final",
-      });
-    });
-
-    it("omits spawnedBy from chat broadcasts for non-subagent sessions", () => {
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:main:main",
-        kind: "direct",
-        updatedAt: null,
-      });
-
-      const { broadcast, handler, chatRunState } = createHarness({
-        resolveSessionKeyForRun: () => "agent:main:main",
-      });
-
-      chatRunState.registry.add("run-main", {
-        sessionKey: "agent:main:main",
-        clientRunId: "client-main",
-      });
-
-      handler({
-        runId: "run-main",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "hello from main" },
-      });
-
-      const chatCalls = chatBroadcastCalls(broadcast);
-      expect(chatCalls.length).toBeGreaterThanOrEqual(1);
-      expect(chatCalls[0][1]).not.toHaveProperty("spawnedBy");
-    });
-
-    it("skips session row load entirely for session keys that cannot carry lineage", () => {
-      const { broadcast, handler, chatRunState } = createHarness({
-        resolveSessionKeyForRun: () => "agent:main:main",
-      });
-
-      chatRunState.registry.add("run-no-lineage", {
-        sessionKey: "agent:main:main",
-        clientRunId: "client-no-lineage",
-      });
-
-      for (let seq = 1; seq <= 5; seq++) {
-        handler({
-          runId: "run-no-lineage",
-          seq,
-          stream: "assistant",
-          ts: Date.now() + seq * 200,
-          data: { text: `message ${seq}` },
-        });
-      }
-
-      // The chat delta path invokes resolveSpawnedBy only. Non-subagent,
-      // non-acp keys cannot carry spawnedBy (see supportsSpawnLineage in
-      // sessions-patch.ts), so resolveSpawnedBy must short-circuit without
-      // ever calling loadGatewaySessionRow on this hot path.
-      expect(loadGatewaySessionRow).not.toHaveBeenCalled();
-
-      const chatCalls = chatBroadcastCalls(broadcast);
-      expect(chatCalls.length).toBeGreaterThanOrEqual(1);
-      expect(chatCalls[0][1]).not.toHaveProperty("spawnedBy");
-    });
-
-    it("includes spawnedBy in non-tool agent event broadcasts for subagent sessions", () => {
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:coder:subagent:xyz",
-        kind: "direct",
-        updatedAt: null,
-        spawnedBy: "agent:conductor:task:parent-2",
-      });
-
-      const { broadcast, handler } = createHarness({
-        resolveSessionKeyForRun: () => "agent:coder:subagent:xyz",
-      });
-
-      registerAgentRunContext("run-agent-sub", { sessionKey: "agent:coder:subagent:xyz" });
-
-      handler({
-        runId: "run-agent-sub",
-        seq: 1,
-        stream: "lifecycle",
-        ts: Date.now(),
-        data: { phase: "start" },
-      });
-
-      const agentCalls = broadcast.mock.calls.filter(([event]) => event === "agent");
-      expect(agentCalls.length).toBeGreaterThanOrEqual(1);
-      expectPayloadFields(agentCalls[0]?.[1], {
-        sessionKey: "agent:coder:subagent:xyz",
-        spawnedBy: "agent:conductor:task:parent-2",
-      });
-
-      resetAgentRunContextForTest();
-    });
-
-    it("includes spawnedBy in chat error final broadcasts for subagent sessions", () => {
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:coder:subagent:err",
-        kind: "direct",
-        updatedAt: null,
-        spawnedBy: "agent:conductor:task:parent-err",
-      });
-
-      const { broadcast, handler, chatRunState } = createHarness({
-        resolveSessionKeyForRun: () => "agent:coder:subagent:err",
-        lifecycleErrorRetryGraceMs: 0,
-      });
-
-      chatRunState.registry.add("run-sub-err", {
-        sessionKey: "agent:coder:subagent:err",
-        clientRunId: "client-sub-err",
-      });
-
-      handler({
-        runId: "run-sub-err",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "partial" },
-      });
-
-      handler({
-        runId: "run-sub-err",
-        seq: 2,
-        stream: "lifecycle",
-        ts: Date.now(),
-        data: { phase: "error", error: "provider failed" },
-      });
-
-      const chatCalls = chatBroadcastCalls(broadcast);
-      const errorCall = requireCall(
-        chatCalls.find(([, p]) => p.state === "error"),
-        "error chat call",
-      );
-      expectPayloadFields(errorCall[1], {
-        sessionKey: "agent:coder:subagent:err",
-        spawnedBy: "agent:conductor:task:parent-err",
-        state: "error",
-      });
-    });
-
-    it("includes spawnedBy in flushed chat delta for subagent sessions", () => {
-      let now = 20_000;
-      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:coder:subagent:flush",
-        kind: "direct",
-        updatedAt: null,
-        spawnedBy: "agent:conductor:task:parent-flush",
-      });
-
-      const { broadcast, chatRunState, toolEventRecipients, handler } = createHarness({
-        resolveSessionKeyForRun: () => "agent:coder:subagent:flush",
-      });
-
-      chatRunState.registry.add("run-sub-flush", {
-        sessionKey: "agent:coder:subagent:flush",
-        clientRunId: "client-sub-flush",
-      });
-      registerAgentRunContext("run-sub-flush", {
-        sessionKey: "agent:coder:subagent:flush",
+  it.each([false, true])(
+    "mirrors hidden commentary only while active (aborted=%s)",
+    async (aborted) => {
+      const h = createHarness({ now: 1_000, resolveSessionKeyForRun: () => "session-hidden" });
+      const runId = "run-hidden-commentary";
+      const commentary = "I will inspect the files first.";
+      const untagged = "Untagged text frame must not mirror.";
+      h.sessionMessageSubscribers.subscribe("conn-selected", "session-hidden");
+      h.sessionMessageSubscribers.subscribe("conn-other", "session-other");
+      registerAgentRunContext(runId, {
+        sessionKey: "session-hidden",
+        isControlUiVisible: false,
         verboseLevel: "off",
       });
-      toolEventRecipients.add("run-sub-flush", "conn-flush");
-
-      handler({
-        runId: "run-sub-flush",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "before tool" },
-      });
-
-      now = 20_050;
-      handler({
-        runId: "run-sub-flush",
-        seq: 2,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "before tool expanded" },
-      });
-
-      handler({
-        runId: "run-sub-flush",
-        seq: 3,
-        stream: "tool",
-        ts: Date.now(),
-        data: { phase: "start", name: "exec", toolCallId: "tool-flush-sub" },
-      });
-
-      const chatCalls = chatBroadcastCalls(broadcast);
-      const flushedDelta = requireCall(
-        chatCalls.find(
-          ([, p]) =>
-            p.state === "delta" && p.message?.content?.[0]?.text === "before tool expanded",
-        ),
-        "flushed delta chat call",
-      );
-      expectPayloadFields(flushedDelta[1], {
-        spawnedBy: "agent:conductor:task:parent-flush",
-      });
-
-      nowSpy.mockRestore();
-      resetAgentRunContextForTest();
-    });
-
-    it("includes spawnedBy in seq gap error broadcasts for subagent sessions", () => {
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:coder:subagent:gap",
-        kind: "direct",
-        updatedAt: null,
-        spawnedBy: "agent:conductor:task:parent-gap",
-      });
-
-      const { broadcast, handler } = createHarness({
-        resolveSessionKeyForRun: () => "agent:coder:subagent:gap",
-      });
-
-      registerAgentRunContext("run-sub-gap", { sessionKey: "agent:coder:subagent:gap" });
-
-      handler({
-        runId: "run-sub-gap",
-        seq: 1,
-        stream: "lifecycle",
-        ts: Date.now(),
-        data: { phase: "start" },
-      });
-
-      handler({
-        runId: "run-sub-gap",
-        seq: 5,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "skipped seq" },
-      });
-
-      const agentCalls = broadcast.mock.calls.filter(([event]) => event === "agent");
-      const gapError = requireCall(
-        agentCalls.find(([, p]) => p.stream === "error" && p.data?.reason === "seq gap"),
-        "seq gap error agent call",
-      );
-      expectPayloadFields(gapError[1], {
-        sessionKey: "agent:coder:subagent:gap",
-        spawnedBy: "agent:conductor:task:parent-gap",
-      });
-      expectPayloadDataFields(gapError[1], { reason: "seq gap", expected: 2, received: 5 });
-
-      resetAgentRunContextForTest();
-    });
-
-    it("caches spawnedBy lookup so repeated events for the same subagent session only load the row once", () => {
-      vi.mocked(loadGatewaySessionRow).mockClear();
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:coder:subagent:cache-test",
-        kind: "direct",
-        updatedAt: null,
-        spawnedBy: "agent:conductor:task:parent-cache",
-      });
-
-      const { broadcast, handler, chatRunState } = createHarness({
-        resolveSessionKeyForRun: () => "agent:coder:subagent:cache-test",
-      });
-
-      chatRunState.registry.add("run-cache", {
-        sessionKey: "agent:coder:subagent:cache-test",
-        clientRunId: "client-cache",
-      });
-
-      // Fire multiple events for the same session
-      handler({
-        runId: "run-cache",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "chunk 1" },
-      });
-      handler({
-        runId: "run-cache",
-        seq: 2,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "chunk 2" },
-      });
-      handler({
-        runId: "run-cache",
-        seq: 3,
-        stream: "lifecycle",
-        ts: Date.now(),
-        data: { phase: "end" },
-      });
-
-      // Key assertion: loadGatewaySessionRow called exactly once despite 3 events
-      expect(loadGatewaySessionRow).toHaveBeenCalledTimes(1);
-      expect(loadGatewaySessionRow).toHaveBeenCalledWith("agent:coder:subagent:cache-test");
-
-      // All broadcasts still have correct spawnedBy
-      const chatCalls = chatBroadcastCalls(broadcast);
-      for (const [, payload] of chatCalls) {
-        expectPayloadFields(payload, {
-          spawnedBy: "agent:conductor:task:parent-cache",
+      if (aborted) {
+        h.chatRunState.getOrCreate(runId).abortMarker = createChatAbortMarker(1_000);
+        await h.emit(runId, "assistant", {
+          text: commentary,
+          delta: commentary,
+          phase: "commentary",
         });
+      } else {
+        await h.emitMany(runId, [
+          ["assistant", { text: commentary, delta: commentary, phase: "commentary" }],
+          ["assistant", { text: untagged, delta: untagged }],
+          ["assistant", { delta: "Untagged delta-only stream must not mirror." }],
+          ["assistant", { text: "Terminal echo without delta" }],
+          ["assistant", { text: "Final answer", delta: "Final answer", phase: "final_answer" }],
+          ["assistant", { delta: "Streaming commentary delta.", phase: "commentary" }],
+        ]);
       }
+      expect(h.chat()).toHaveLength(0);
+      expect(h.agent()).toHaveLength(0);
+      expect(h.nodeSendToSession).not.toHaveBeenCalled();
+      if (aborted) {
+        expect(h.broadcastToConnIds).not.toHaveBeenCalled();
+        h.nowSpy?.mockRestore();
+        return;
+      }
+      const agentCalls = h.targetedAgent();
+      expect(agentCalls).toHaveLength(2);
+      for (const [, payload, recipients] of agentCalls) {
+        expect(recipients).toEqual(new Set(["conn-selected"]));
+        expectPayloadFields(payload, { runId, sessionKey: "session-hidden", stream: "assistant" });
+      }
+      expectPayloadDataFields(agentCalls[0]?.[1], {
+        text: commentary,
+        delta: commentary,
+        phase: "commentary",
+      });
+      expectPayloadDataFields(agentCalls[1]?.[1], {
+        delta: "Streaming commentary delta.",
+        phase: "commentary",
+      });
+      const chatCalls = h.targetedChat();
+      expect(chatCalls).toHaveLength(1);
+      expect(chatCalls[0]?.[2]).toEqual(new Set(["conn-selected"]));
+      expectPayloadFields(chatCalls[0]?.[1], {
+        runId,
+        sessionKey: "session-hidden",
+        state: "delta",
+      });
+      h.nowSpy?.mockRestore();
+    },
+  );
+
+  describe("agent model roster publications", () => {
+    type ModelObservation = { provider: string | null; model: string | null };
+    const PRIMARY_MODEL: ModelObservation = { provider: "provider", model: "primary" };
+    function createModelHarness() {
+      const runId = "run-model";
+      registerAgentRunContext(runId, {
+        agentId: "main",
+        sessionKey: "session-1",
+        sessionId: "original",
+        projectSessionActive: true,
+      });
+      const owner = getAgentRunContext(runId)!;
+      const h = createHarness({
+        resolveSessionKeyForRun: () => owner.sessionKey,
+        resolveSessionActiveRunState: () => ({ active: true, runIds: [runId] }),
+      });
+      const broadcast = vi.fn<AgentEventHandlerOptions["broadcast"]>();
+      const broadcastToConnIds = vi.fn<AgentEventHandlerOptions["broadcastToConnIds"]>();
+      const persist = vi
+        .fn<NonNullable<AgentEventHandlerOptions["persistGatewaySessionLifecycleEventForEvent"]>>()
+        .mockResolvedValue(undefined);
+      h.broadcast.mockImplementation(broadcast);
+      h.broadcastToConnIds.mockImplementation(broadcastToConnIds);
+      h.nodeHasSessionSubscribers.mockReturnValue(false);
+      persistGatewaySessionLifecycleEventMock.mockImplementation(persist);
+      loadGatewaySessionLifecycleSnapshotMock.mockImplementation((key) => ({
+        row: {
+          key,
+          sessionId: owner.sessionId,
+          kind: "direct",
+          updatedAt: 1,
+          status: "running",
+          modelProvider: "selected",
+          model: "configured",
+          activeModelProvider: owner.activeModel?.provider,
+          activeModel: owner.activeModel?.model,
+        },
+      }));
+      onTestFinished(subscribeAgentEvents(h.handler));
+      return {
+        runId,
+        broadcast,
+        broadcastToConnIds,
+        persist,
+        sessionEventSubscribers: h.sessionEventSubscribers,
+        changes: () =>
+          broadcastToConnIds.mock.calls
+            .filter(([event]) => event === "sessions.changed")
+            .map(([, payload]) => payload),
+        observe: (candidate: ModelObservation = PRIMARY_MODEL, sessionKey?: string) =>
+          emitAgentEventForRunContext(
+            { runId, sessionKey, stream: "lifecycle", data: { phase: "model", ...candidate } },
+            owner,
+          ),
+      };
+    }
+
+    beforeEach(() => {
+      resetAgentEventsForTest();
+      logErrorMock.mockReset();
+    });
+    afterEach(() => resetAgentEventsForTest());
+
+    it("publishes candidate changes and clearing without persisting session selection", () => {
+      const { runId, broadcast, changes, observe, persist, sessionEventSubscribers } =
+        createModelHarness();
+      sessionEventSubscribers.subscribe("conn-model");
+      const candidates: ModelObservation[] = [
+        PRIMARY_MODEL,
+        { provider: "other-provider", model: "primary" },
+        { provider: "other-provider", model: "fallback" },
+        { provider: null, model: null },
+      ];
+      for (const candidate of candidates) {
+        observe(candidate);
+        observe(candidate);
+      }
+      expect(broadcast.mock.calls.filter(([event]) => event === "agent")).toHaveLength(8);
+      expect(changes()).toHaveLength(4);
+      for (const [index, { provider, model }] of candidates.entries()) {
+        expect(changes()[index]).toMatchObject({
+          phase: "model",
+          modelProvider: "selected",
+          model: "configured",
+          activeModelProvider: provider,
+          activeModel: model,
+          hasActiveRun: true,
+          activeRunIds: [runId],
+          session: { activeModelProvider: provider, activeModel: model },
+        });
+        expect(changes()[index]).not.toHaveProperty("catalogChanged");
+      }
+      expect(persist).not.toHaveBeenCalled();
     });
 
-    it("caches null spawnedBy for eligible subagent sessions that lack a spawnedBy value", () => {
-      vi.mocked(loadGatewaySessionRow).mockClear();
-      vi.mocked(loadGatewaySessionRow).mockReturnValue({
-        key: "agent:coder:subagent:no-lineage",
-        kind: "direct",
-        updatedAt: null,
-        // no spawnedBy field
-      });
+    it("publishes unchanged candidates after visibility, receiver, or target changes", () => {
+      const sessionKey = "session-2";
 
-      const { broadcast, handler, chatRunState } = createHarness({
-        resolveSessionKeyForRun: () => "agent:coder:subagent:no-lineage",
+      const { runId, changes, observe, sessionEventSubscribers } = createModelHarness();
+      observe();
+      registerAgentRunContext(runId, { isControlUiVisible: false });
+      sessionEventSubscribers.subscribe("conn-model");
+      observe();
+      expect(changes()).toHaveLength(0);
+      registerAgentRunContext(runId, { isControlUiVisible: true });
+      observe();
+      observe();
+      expect(changes()).toHaveLength(1);
+      registerAgentRunContext(runId, { sessionId: "replacement" });
+      observe();
+      observe();
+      expect(changes()).toHaveLength(2);
+      expect(changes()[1]).toMatchObject({ session: { sessionId: "replacement" } });
+      observe(PRIMARY_MODEL, sessionKey);
+      observe(PRIMARY_MODEL, sessionKey);
+      expect(changes()).toHaveLength(3);
+      expect(changes()[2]).toMatchObject({
+        sessionKey,
+        session: { key: sessionKey, activeModel: "primary" },
       });
+    });
 
-      chatRunState.registry.add("run-null", {
-        sessionKey: "agent:coder:subagent:no-lineage",
-        clientRunId: "client-null",
+    it("remembers the committed model after deferred row preparation", async () => {
+      const { changes, observe, sessionEventSubscribers } = createModelHarness();
+      sessionEventSubscribers.subscribe("conn-model");
+      observe();
+      const ready = createDeferred();
+      const preparation = vi
+        .spyOn(sessionEventRows, "withPreparedSessionEventRow")
+        .mockImplementationOnce(async (_projection, _key, _agentId, publish) => {
+          await ready.promise;
+          publish();
+        });
+      onTestFinished(() => preparation.mockRestore());
+      const fallback = { provider: "provider", model: "fallback" };
+      observe(fallback);
+      const pending = preparation.mock.results[0]?.value;
+      observe();
+      ready.resolve();
+      await pending;
+      expect(changes()).toHaveLength(1);
+      expect(changes()[0]).toMatchObject({ session: { activeModel: "primary" } });
+      observe(fallback);
+      observe(fallback);
+      expect(changes()).toHaveLength(2);
+      expect(changes()[1]).toMatchObject({ session: { activeModel: "fallback" } });
+    });
+
+    it("retries an unchanged model snapshot after publication fails", async () => {
+      const { broadcastToConnIds, changes, observe, sessionEventSubscribers } =
+        createModelHarness();
+      sessionEventSubscribers.subscribe("conn-model");
+      broadcastToConnIds.mockImplementationOnce(() => {
+        throw new Error("publication failed");
       });
-
-      handler({
-        runId: "run-null",
-        seq: 1,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "chunk 1" },
-      });
-      handler({
-        runId: "run-null",
-        seq: 2,
-        stream: "assistant",
-        ts: Date.now(),
-        data: { text: "chunk 2" },
-      });
-
-      // null result is cached — only one DB call despite two events
-      expect(loadGatewaySessionRow).toHaveBeenCalledTimes(1);
-
-      const chatCalls = chatBroadcastCalls(broadcast);
-      for (const [, payload] of chatCalls) {
-        expect(payload).not.toHaveProperty("spawnedBy");
-      }
+      observe();
+      await Promise.resolve();
+      expect(logErrorMock).toHaveBeenCalledWith(
+        expect.stringContaining("session snapshot publication failed"),
+      );
+      observe();
+      observe();
+      expect(changes()).toHaveLength(2);
+      expect(changes()[1]).toMatchObject({ session: { activeModel: "primary" } });
     });
   });
 });

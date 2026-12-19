@@ -2,11 +2,11 @@ title: Docker agents delete shared workspace
 
 scenario:
   id: docker-agents-delete-shared-workspace
-  surface: docker-podman-hosting
-  category: docker-podman-hosting.agent-sandbox-and-tooling
+  surface: containers
+  category: containers.agent-sandbox-and-tooling
   coverage:
     primary:
-      - docker.backed-agent-sandbox-support
+      - containers.docker-backed-agent-sandbox-support
   objective: Verify Docker-hosted agent workspace deletion keeps shared workspace state safe while running against the package-installed image.
   successCriteria:
     - The Docker lane starts from an empty OpenClaw state.
@@ -15,7 +15,7 @@ scenario:
     - The fixture assertion validates the JSON result and workspace state.
   docsRefs:
     - docs/install/docker.md
-    - docs/help/testing.md
+    - contributing/help/testing.md
   codeRefs:
     - scripts/e2e/agents-delete-shared-workspace-docker.sh
     - scripts/e2e/lib/fixture.mjs

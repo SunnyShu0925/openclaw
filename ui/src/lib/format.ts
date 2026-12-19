@@ -1,108 +1,234 @@
-// Control UI module implements format behavior.
+import {
+  bucketRelativeTimeMs,
+  formatByteSize,
+  formatCompactTokenCount as formatTokenUnits,
+  type RelativeTimeUnit,
+} from "@openclaw/normalization-core";
 import { asDateTimestampMs } from "@openclaw/normalization-core/number-coercion";
-import { formatDurationHuman } from "../../../src/infra/format-time/format-duration.ts";
-import { formatRelativeTimestamp } from "../../../src/infra/format-time/format-relative.ts";
-import { t } from "../i18n/index.ts";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import type { DurationPart } from "../../../src/infra/format-time/format-duration-internal.ts";
+import { i18n, t } from "../i18n/index.ts";
+import { formatUiError } from "./format-error.ts";
 
-export { formatRelativeTimestamp, formatDurationHuman };
-export { stripThinkingTags } from "../lib/strip-thinking-tags.ts";
+export { formatByteSize } from "@openclaw/normalization-core";
 
-export function formatUnknownText(
-  value: unknown,
-  opts: { fallback?: string; pretty?: boolean } = {},
+export function formatResourceBytes(bytes: number): string {
+  return formatByteSize(bytes, {
+    style: "legacy-binary",
+    maxUnit: "tera",
+    separator: " ",
+    fractionDigits: (value, unit) => (unit === "tera" || value < 10 ? 1 : 0),
+  });
+}
+
+export function formatCountdown(deadlineMs: number, nowMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil((deadlineMs - nowMs) / 1_000));
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return hours
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}`
+    : `${minutes}:${seconds}`;
+}
+
+let localeFormatters:
+  | {
+      locale: string;
+      units: Partial<
+        Record<`${DurationPart["unit"] | "byte"}:${"narrow" | "long"}`, Intl.NumberFormat>
+      >;
+      relative?: Intl.RelativeTimeFormat;
+      numbers: Map<string, Intl.NumberFormat>;
+    }
+  | undefined;
+
+function getLocaleFormatters() {
+  const locale = i18n.getLocale();
+  if (localeFormatters?.locale !== locale) {
+    localeFormatters = { locale, units: {}, numbers: new Map() };
+  }
+  return localeFormatters;
+}
+
+export function formatUnit({
+  value,
+  unit,
+  unitDisplay = "narrow",
+}: (DurationPart | { value: number; unit: "byte" }) & { unitDisplay?: "narrow" | "long" }): string {
+  const formatters = getLocaleFormatters();
+  const key = `${unit}:${unitDisplay}` as const;
+  return (formatters.units[key] ??= new Intl.NumberFormat(formatters.locale, {
+    style: "unit",
+    unit,
+    unitDisplay,
+    maximumFractionDigits: 0,
+  })).format(value);
+}
+
+function formatRelative(value: number, unit: RelativeTimeUnit): string {
+  const formatters = getLocaleFormatters();
+  return (formatters.relative ??= new Intl.RelativeTimeFormat(formatters.locale, {
+    numeric: "auto",
+    style: "narrow",
+  })).format(value, unit);
+}
+
+export function formatTimeAgo(
+  durationMs: number | null | undefined,
+  options: { suffix?: boolean; fallback?: string } = {},
 ): string {
-  const fallback = opts.fallback ?? "";
-  if (value == null) {
+  const fallback = options.fallback ?? t("common.unknown");
+  if (durationMs == null || !Number.isFinite(durationMs) || durationMs < 0) {
     return fallback;
+  }
+
+  const { value, unit } = bucketRelativeTimeMs(durationMs);
+  if (unit === "second" && options.suffix !== false) {
+    return t("common.justNow");
+  }
+  return options.suffix === false ? formatUnit({ value, unit }) : formatRelative(-value, unit);
+}
+
+export function formatRelativeTimestamp(
+  timestampMs: number | null | undefined,
+  options: { fallback?: string; suffix?: boolean } = {},
+): string {
+  const fallback = options.fallback ?? t("common.na");
+  if (timestampMs == null || !Number.isFinite(timestampMs)) {
+    return fallback;
+  }
+
+  const diff = timestampMs - Date.now();
+  const isPast = diff <= 0;
+  const { value, unit } = bucketRelativeTimeMs(Math.abs(diff));
+  if (unit === "second") {
+    if (options.suffix === false) {
+      return formatUnit({ value, unit });
+    }
+    return isPast ? t("common.justNow") : formatRelative(value, unit);
+  }
+
+  const signedValue = isPast ? -value : value;
+  return options.suffix === false ? formatUnit({ value, unit }) : formatRelative(signedValue, unit);
+}
+
+export function formatUnknownText(value: unknown, jsonIndent?: number): string {
+  if (value == null) {
+    return "";
   }
   if (typeof value === "string") {
     return value;
   }
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+  if (
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint" ||
+    typeof value === "symbol"
+  ) {
     return String(value);
   }
-  if (typeof value === "symbol") {
-    return value.description ? `Symbol(${value.description})` : "Symbol()";
-  }
   try {
-    const serialized = JSON.stringify(value, null, opts.pretty ? 2 : undefined);
+    const serialized = JSON.stringify(value, null, jsonIndent);
     if (serialized !== undefined) {
       return serialized;
     }
-  } catch {
-    // Fall back when value is not JSON-serializable.
-  }
+  } catch {}
   if (value instanceof Error) {
-    return value.message || value.name;
+    return formatUiError(value);
   }
   return Object.prototype.toString.call(value);
 }
 
-export type UiTimeFormatPreference = "auto" | "12" | "24";
-
-// Resolved `agents.defaults.timeFormat`, threaded in once at bootstrap. "auto"
-// (or unset) keeps the browser locale default so existing deployments render
-// unchanged; only "12"/"24" force an hour cycle across Control UI timestamps.
-let uiTimeFormatPreference: UiTimeFormatPreference = "auto";
-
-export function setUiTimeFormatPreference(value: UiTimeFormatPreference | null | undefined): void {
-  uiTimeFormatPreference = value === "12" || value === "24" ? value : "auto";
-}
-
-export function resolveUiHourCycleOptions(): Intl.DateTimeFormatOptions {
-  if (uiTimeFormatPreference === "12") {
-    return { hour12: true };
-  }
-  if (uiTimeFormatPreference === "24") {
-    return { hour12: false };
-  }
-  return {};
-}
-
 export function formatMs(ms?: number | null): string {
-  const timestampMs = asDateTimestampMs(ms);
-  if (timestampMs === undefined) {
-    return t("common.na");
-  }
-  return new Date(timestampMs).toLocaleString([], resolveUiHourCycleOptions());
+  return createMsFormatter()(ms);
 }
 
-export function formatDateMs(
-  ms?: number | null,
-  options?: Intl.DateTimeFormatOptions,
-  fallback = t("common.na"),
-): string {
-  const timestampMs = asDateTimestampMs(ms);
-  return timestampMs === undefined
-    ? fallback
-    : new Date(timestampMs).toLocaleDateString([], options);
+export function formatCompactMs(ms?: number | null): string {
+  return createCompactMsFormatter()(ms);
 }
 
-export function formatTimeMs(
-  ms?: number | null,
-  options?: Intl.DateTimeFormatOptions,
-  fallback = t("common.na"),
-): string {
-  const timestampMs = asDateTimestampMs(ms);
-  return timestampMs === undefined
-    ? fallback
-    : new Date(timestampMs).toLocaleTimeString([], { ...resolveUiHourCycleOptions(), ...options });
+const DEFAULT_MS_FORMAT: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+};
+const YEAR_FIELDS = new Set(["era", "year"]);
+const DATE_FIELDS = new Set([...YEAR_FIELDS, "month", "day", "weekday", "dateStyle"]);
+
+export function createCompactMsFormatter(
+  options: Intl.DateTimeFormatOptions = DEFAULT_MS_FORMAT,
+  fallback?: string,
+): (ms?: number | null) => string {
+  const without = (fields: Set<string>) =>
+    Object.fromEntries(Object.entries(options).filter(([field]) => !fields.has(field)));
+  const formatters = {
+    full: createMsFormatter(options, fallback),
+    year: options.dateStyle ? undefined : createMsFormatter(without(YEAR_FIELDS), fallback),
+    day: createMsFormatter(without(DATE_FIELDS), fallback),
+  };
+  return (ms) => {
+    const timestampMs = asDateTimestampMs(ms);
+    if (timestampMs === undefined) {
+      return formatters.full(ms);
+    }
+    const date = new Date(timestampMs);
+    const now = new Date();
+    if (date.toDateString() === now.toDateString()) {
+      return formatters.day(timestampMs);
+    }
+    const sameYear = date.getFullYear() === now.getFullYear() ? formatters.year : undefined;
+    return (sameYear ?? formatters.full)(timestampMs);
+  };
 }
 
-export function formatDateTimeMs(
-  ms?: number | null,
+export function createMsFormatter(
   options?: Intl.DateTimeFormatOptions,
-  fallback = t("common.na"),
-): string {
-  const timestampMs = asDateTimestampMs(ms);
-  return timestampMs === undefined
-    ? fallback
-    : new Date(timestampMs).toLocaleString([], { ...resolveUiHourCycleOptions(), ...options });
+  fallback?: string,
+): (ms?: number | null) => string {
+  let formatter: Intl.DateTimeFormat | undefined;
+  let locale: string | undefined;
+  return (ms) => {
+    const timestampMs = asDateTimestampMs(ms);
+    if (timestampMs === undefined) {
+      return fallback ?? t("common.na");
+    }
+    if (locale !== i18n.getLocale()) {
+      locale = i18n.getLocale();
+      formatter = undefined;
+    }
+    formatter ??= new Intl.DateTimeFormat(locale, options ?? DEFAULT_MS_FORMAT);
+    return formatter.format(new Date(timestampMs));
+  };
 }
+
+function calendarFormatter(
+  method: "toLocaleDateString" | "toLocaleTimeString" | "toLocaleString",
+  defaultOptions?: () => Intl.DateTimeFormatOptions,
+) {
+  return (
+    ms?: number | null,
+    options?: Intl.DateTimeFormatOptions,
+    fallback = t("common.na"),
+  ): string => {
+    const timestampMs = asDateTimestampMs(ms);
+    return timestampMs === undefined
+      ? fallback
+      : new Date(timestampMs)[method](
+          i18n.getLocale(),
+          defaultOptions && options == null ? defaultOptions() : options,
+        );
+  };
+}
+
+export const formatDateMs = calendarFormatter("toLocaleDateString");
+export const formatTimeMs = calendarFormatter("toLocaleTimeString", () => ({ timeStyle: "short" }));
+export const formatDateTimeMs = calendarFormatter("toLocaleString");
 
 export function formatList(values?: Array<string | null | undefined>): string {
   if (!values || values.length === 0) {
-    return "none";
+    return t("common.none");
   }
   return values.filter((v): v is string => Boolean(v && v.trim())).join(", ");
 }
@@ -111,22 +237,15 @@ export function clampText(value: string, max = 120): string {
   if (value.length <= max) {
     return value;
   }
-  return `${value.slice(0, Math.max(0, max - 1))}…`;
+  return `${truncateUtf16Safe(value, Math.max(0, max - 1))}…`;
 }
 
-export function truncateText(
-  value: string,
-  max: number,
-): {
-  text: string;
-  truncated: boolean;
-  total: number;
-} {
+export function truncateText(value: string, max: number) {
   if (value.length <= max) {
     return { text: value, truncated: false, total: value.length };
   }
   return {
-    text: value.slice(0, Math.max(0, max)),
+    text: truncateUtf16Safe(value, Math.max(0, max)),
     truncated: true,
     total: value.length,
   };
@@ -137,86 +256,64 @@ export function toNumber(value: string, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-export function formatCost(cost: number | null | undefined, fallback = "$0.00"): string {
-  if (cost == null || !Number.isFinite(cost)) {
-    return fallback;
-  }
-  if (cost === 0) {
-    return "$0.00";
-  }
-  if (cost < 0.01) {
-    return `$${cost.toFixed(4)}`;
-  }
-  if (cost < 1) {
-    return `$${cost.toFixed(3)}`;
-  }
-  return `$${cost.toFixed(2)}`;
+export function formatCost(cost: number | null | undefined): string {
+  const value = cost != null && Number.isFinite(cost) && cost !== 0 ? cost : 0;
+  const digits = value === 0 ? 2 : value < 0.01 ? 4 : value < 1 ? 3 : 2;
+  return formatUsd(value, digits);
 }
 
-export function formatTokens(tokens: number | null | undefined, fallback = "0"): string {
-  if (tokens == null || !Number.isFinite(tokens)) {
-    return fallback;
+export function formatUsd(value: number, digits = 2): string {
+  return formatNumber(value, {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+export function formatNumber(value: number, options: Intl.NumberFormatOptions = {}): string {
+  const cache = getLocaleFormatters();
+  const key = JSON.stringify(options);
+  let formatter = cache.numbers.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(cache.locale, options);
+    cache.numbers.set(key, formatter);
   }
-  if (tokens < 1000) {
-    return String(Math.round(tokens));
-  }
-  if (tokens < 1_000_000) {
-    const k = tokens / 1000;
-    if (k < 10) {
-      return `${k.toFixed(1)}k`;
-    }
-    const rounded = Math.round(k);
-    // 999_500..999_999 rounds to 1000k; roll it over to the M branch instead of emitting "1000k".
-    if (rounded < 1000) {
-      return `${rounded}k`;
-    }
-  }
-  const m = tokens / 1_000_000;
-  return m < 10 ? `${m.toFixed(1)}M` : `${Math.round(m)}M`;
+  return formatter.format(value);
+}
+
+export function formatDateTimeRangeMs(first: number, last: number): string {
+  return new Intl.DateTimeFormat(i18n.getLocale(), {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).formatRange(first, last);
 }
 
 export function formatCompactTokenCount(
-  tokens: number,
-  options: { thousandsSuffix?: string; millionsSuffix?: string; trimTrailingZero?: boolean } = {},
+  tokens: number | null | undefined,
+  options: {
+    thousandsPrecision?: 0 | 1;
+    thousandsSuffix?: string;
+    trimTrailingZero?: boolean;
+  } = {},
 ): string {
-  const thousandsSuffix = options.thousandsSuffix ?? "k";
-  const millionsSuffix = options.millionsSuffix ?? "M";
-  const trimTrailingZero = options.trimTrailingZero ?? true;
-  const trim = (value: string) => (trimTrailingZero ? value.replace(/\.0$/, "") : value);
-  if (tokens >= 1_000_000) {
-    return `${trim((tokens / 1_000_000).toFixed(1))}${millionsSuffix}`;
+  if (tokens == null || !Number.isFinite(tokens)) {
+    return "0";
   }
-  if (tokens >= 1_000) {
-    const thousands = (tokens / 1_000).toFixed(1);
-    if (Number(thousands) >= 1_000) {
-      return `${trim((tokens / 1_000_000).toFixed(1))}${millionsSuffix}`;
-    }
-    return `${trim(thousands)}${thousandsSuffix}`;
-  }
-  return String(tokens);
+  return formatTokenUnits(tokens, {
+    thousandsPrecision: options.thousandsPrecision,
+    thousandsSuffix: options.thousandsSuffix,
+    millionsSuffix: "M",
+    trimTrailingZero: options.trimTrailingZero ?? true,
+    maxUnit: "billion",
+  });
 }
 
-export function parseSessionKeyParts(
-  key: string,
-): { agentId: string; channel: string; accountId: string } | null {
-  if (!key.startsWith("agent:")) {
-    return null;
+export function formatContextTokenCapacity(tokens: number, thousandsPrecision: 0 | 1 = 1): string {
+  if (tokens < 1_000_000) {
+    return formatCompactTokenCount(tokens, { thousandsPrecision });
   }
-  const rest = key.slice("agent:".length);
-  const firstColon = rest.indexOf(":");
-  if (firstColon < 1) {
-    return null;
-  }
-  const agentId = rest.slice(0, firstColon);
-  const afterAgent = rest.slice(firstColon + 1);
-  const secondColon = afterAgent.indexOf(":");
-  if (secondColon < 1) {
-    return null;
-  }
-  const channel = afterAgent.slice(0, secondColon);
-  const accountId = afterAgent.slice(secondColon + 1);
-  if (!accountId) {
-    return null;
-  }
-  return { agentId, channel, accountId };
+  return `${Math.floor(tokens / 100_000) / 10}M`;
 }

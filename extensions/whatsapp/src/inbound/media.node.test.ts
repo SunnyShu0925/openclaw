@@ -1,150 +1,156 @@
-// Whatsapp tests cover media plugin behavior.
-import { Readable } from "node:stream";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { mockNormalizeMessageContent } from "../../../../test/mocks/baileys.js";
-
+import { PassThrough, Readable } from "node:stream";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  mockExtractMessageContent,
+  mockGetContentType,
+  mockNormalizeMessageContent,
+} from "../../../../test/mocks/baileys.js";
+import { downloadInboundMedia, downloadQuotedInboundMedia } from "./media.js";
 type MockMessageInput = Parameters<typeof mockNormalizeMessageContent>[0];
 
-const { normalizeMessageContent, downloadMediaMessage, saveMediaStream } = vi.hoisted(() => ({
-  normalizeMessageContent: vi.fn((msg: MockMessageInput) => mockNormalizeMessageContent(msg)),
-  downloadMediaMessage: vi.fn().mockResolvedValue(Buffer.from("fake-media-data")),
+const { downloadMediaMessage, saveMediaStream } = vi.hoisted(() => ({
+  downloadMediaMessage: vi.fn(),
   saveMediaStream: vi.fn(),
 }));
 
-vi.mock("baileys", async () => {
-  return {
-    DisconnectReason: { loggedOut: 401 },
-    normalizeMessageContent,
-    downloadMediaMessage,
-  };
-});
-
-vi.mock("openclaw/plugin-sdk/media-store", () => ({
-  saveMediaStream,
+vi.mock("baileys", () => ({
+  DisconnectReason: { loggedOut: 401 },
+  extractMessageContent: (msg: MockMessageInput) => mockExtractMessageContent(msg),
+  getContentType: (msg: MockMessageInput) => mockGetContentType(msg),
+  normalizeMessageContent: (msg: MockMessageInput) => mockNormalizeMessageContent(msg),
+  downloadMediaMessage,
 }));
 
-let downloadInboundMedia: typeof import("./media.js").downloadInboundMedia;
+// mock-isolation: Exercise inbound media streams without writing to the real media store.
+vi.mock("openclaw/plugin-sdk/media-store", () => ({ saveMediaStream }));
 
 const mockSock = {
   updateMediaMessage: vi.fn(),
   logger: { child: () => ({}) },
+  user: {
+    id: "15559876543:7@s.whatsapp.net",
+    lid: "277038292303944@lid",
+    phoneNumber: "15559876543@s.whatsapp.net",
+  },
 };
+const SAVED = { id: "saved-media", path: "/tmp/saved-media", size: 15 };
+const IMAGE = { imageMessage: { mimetype: "image/jpeg" } };
 
-async function expectMimetype(message: Record<string, unknown>, expected: string) {
-  const result = await downloadInboundMedia({ message } as never, mockSock as never);
-  expect(result).toEqual({
-    saved: {
-      id: "saved-media",
-      path: "/tmp/saved-media",
-      size: Buffer.byteLength("fake-media-data"),
-      contentType: expected,
+function download(message: Record<string, unknown>, maxBytes?: number) {
+  return downloadInboundMedia({ message } as never, mockSock as never, maxBytes);
+}
+
+function trackOutcome(promise: Promise<unknown>) {
+  const outcome: { error?: string; saved?: boolean } = {};
+  promise.then(
+    () => {
+      outcome.saved = true;
     },
-    mimetype: expected,
-    fileName: undefined,
-  });
+    (error: unknown) => {
+      outcome.error = error instanceof Error ? error.name : String(error);
+    },
+  );
+  return outcome;
 }
 
 describe("downloadInboundMedia", () => {
-  beforeAll(async () => {
-    ({ downloadInboundMedia } = await import("./media.js"));
-  });
-
   beforeEach(() => {
-    normalizeMessageContent.mockClear();
-    downloadMediaMessage.mockClear();
-    downloadMediaMessage.mockImplementation(() => Readable.from([Buffer.from("fake-media-data")]));
-    saveMediaStream.mockClear();
-    saveMediaStream.mockImplementation(
-      async (
-        stream: AsyncIterable<Buffer>,
-        contentType: string | undefined,
-        _subdir: string,
-        maxBytes: number,
-      ) => {
-        let total = 0;
-        for await (const chunk of stream) {
-          total += chunk.byteLength;
-          if (total > maxBytes) {
-            throw new Error("Media exceeds limit");
-          }
-        }
-        return { id: "saved-media", path: "/tmp/saved-media", size: total, contentType };
-      },
-    );
-    mockSock.updateMediaMessage.mockClear();
+    downloadMediaMessage.mockReset().mockImplementation(() => Readable.from([Buffer.alloc(15)]));
+    saveMediaStream.mockReset();
+    saveMediaStream.mockImplementation(async (_stream, contentType) => ({ ...SAVED, contentType }));
   });
 
   it("returns undefined for messages without media", async () => {
-    const msg = { message: { conversation: "hello" } } as never;
-    const result = await downloadInboundMedia(msg, mockSock as never);
-    expect(result).toBeUndefined();
-  });
-
-  it("uses explicit mimetype from audioMessage when present", async () => {
-    await expectMimetype({ audioMessage: { mimetype: "audio/mp4", ptt: true } }, "audio/mp4");
+    expect(await download({ conversation: "hello" })).toBeUndefined();
   });
 
   it.each([
-    { name: "voice messages without explicit MIME", audioMessage: { ptt: true } },
-    { name: "audio messages without MIME or ptt flag", audioMessage: {} },
-  ])("defaults to audio/ogg for $name", async ({ audioMessage }) => {
-    await expectMimetype({ audioMessage }, "audio/ogg; codecs=opus");
-  });
-
-  it("uses explicit mimetype from imageMessage when present", async () => {
-    await expectMimetype({ imageMessage: { mimetype: "image/png" } }, "image/png");
-  });
-
-  it.each([
-    { name: "image", message: { imageMessage: {} }, mimetype: "image/jpeg" },
-    { name: "video", message: { videoMessage: {} }, mimetype: "video/mp4" },
-    { name: "sticker", message: { stickerMessage: {} }, mimetype: "image/webp" },
-  ])("defaults MIME for $name messages without explicit MIME", async ({ message, mimetype }) => {
-    await expectMimetype(message, mimetype);
-  });
-
-  it("preserves fileName from document messages", async () => {
-    const msg = {
-      message: {
-        documentMessage: { mimetype: "application/pdf", fileName: "report.pdf" },
-      },
-    } as never;
-    const result = await downloadInboundMedia(msg, mockSock as never);
-    expect(result).toEqual({
-      saved: {
-        id: "saved-media",
-        path: "/tmp/saved-media",
-        size: Buffer.byteLength("fake-media-data"),
-        contentType: "application/pdf",
-      },
-      mimetype: "application/pdf",
-      fileName: "report.pdf",
+    [{ audioMessage: {} }, "audio/ogg; codecs=opus"],
+    [{ imageMessage: {} }, "image/jpeg"],
+    [{ videoMessage: {} }, "video/mp4"],
+    [{ ptvMessage: {} }, "video/mp4"],
+    [{ stickerMessage: {} }, "image/webp"],
+  ] as const)("downloads %j with MIME %s", async (message, mimetype) => {
+    expect(await download(message)).toEqual({
+      saved: { ...SAVED, contentType: mimetype },
+      mimetype,
+      fileName: undefined,
     });
   });
 
-  it("downloads in stream mode and rejects over the configured cap", async () => {
-    downloadMediaMessage.mockImplementationOnce(() =>
-      Readable.from([Buffer.alloc(4), Buffer.alloc(4)]),
-    );
-
-    await expect(
-      downloadInboundMedia(
-        { message: { imageMessage: { mimetype: "image/jpeg" } } } as never,
-        mockSock as never,
-        7,
-      ),
-    ).rejects.toThrow(/Media exceeds/i);
+  it("forwards streams and the configured cap, propagating store rejection", async () => {
+    const stream = Readable.from([Buffer.alloc(4), Buffer.alloc(4)]);
+    const error = new Error("Media exceeds limit");
+    downloadMediaMessage.mockReturnValueOnce(stream);
+    saveMediaStream.mockRejectedValueOnce(error);
+    await expect(download(IMAGE, 7)).rejects.toBe(error);
     expect(downloadMediaMessage.mock.calls[0]?.[1]).toBe("stream");
+    expect(saveMediaStream).toHaveBeenCalledWith(stream, "image/jpeg", "inbound", 7, undefined);
   });
 
-  it("propagates transport download failures to the message owner", async () => {
-    downloadMediaMessage.mockRejectedValueOnce(new Error("expired media reference"));
+  describe("download deadline", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      return () => vi.useRealTimers();
+    });
 
-    await expect(
-      downloadInboundMedia(
-        { message: { imageMessage: { mimetype: "image/jpeg" } } } as never,
-        mockSock as never,
-      ),
-    ).rejects.toThrow("expired media reference");
+    it("stops a download that is still streaming after four minutes", async () => {
+      const stream = new PassThrough();
+      stream.write(Buffer.alloc(1));
+      downloadMediaMessage.mockResolvedValueOnce(stream);
+      saveMediaStream.mockImplementationOnce(async (source: AsyncIterable<unknown>) => {
+        // Drain like the media store does.
+        for await (const chunk of source) {
+          expect(chunk).toBeInstanceOf(Buffer);
+        }
+        return SAVED;
+      });
+
+      const outcome = trackOutcome(download(IMAGE));
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
+      expect(outcome).toEqual({});
+      expect(stream.destroyed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(outcome).toEqual({ error: "TimeoutError" });
+      expect(stream.destroyed).toBe(true);
+    });
+
+    it("discards a stream that only arrives after the deadline", async () => {
+      const stream = new PassThrough();
+      let respond!: (value: PassThrough) => void;
+      downloadMediaMessage.mockReturnValueOnce(
+        new Promise((resolve) => {
+          respond = resolve;
+        }),
+      );
+
+      const outcome = trackOutcome(download(IMAGE));
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(outcome).toEqual({ error: "TimeoutError" });
+
+      respond(stream);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stream.destroyed).toBe(true);
+      expect(saveMediaStream).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    { name: "the bot's LID identity", participant: "277038292303944@lid", expectedFromMe: true },
+    { name: "another sender", participant: "15550000000@s.whatsapp.net", expectedFromMe: false },
+  ])("preserves quoted media authorship for $name", async ({ participant, expectedFromMe }) => {
+    const contextInfo = { stanzaId: "quoted-image", participant, quotedMessage: IMAGE };
+    await downloadQuotedInboundMedia(
+      {
+        key: { remoteJid: "120363000000000000@g.us", id: "reply-1", fromMe: false },
+        message: { extendedTextMessage: { text: "inspect this", contextInfo } },
+      } as never,
+      mockSock as never,
+    );
+
+    expect(downloadMediaMessage.mock.calls[0]?.[0]).toMatchObject({
+      key: { fromMe: expectedFromMe, id: "quoted-image", participant },
+    });
   });
 });

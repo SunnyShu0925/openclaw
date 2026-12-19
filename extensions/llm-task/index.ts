@@ -1,9 +1,8 @@
-// Llm Task plugin entrypoint registers its OpenClaw integration.
 import { optionalPositiveIntegerSchema } from "openclaw/plugin-sdk/channel-actions";
+import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
 import { Type } from "typebox";
-import type { AnyAgentTool } from "./api.js";
-import { createLlmTaskTool, llmTaskToolDefinition } from "./src/llm-task-tool.js";
+import { llmTaskToolDefinition } from "./src/llm-task-tool-definition.js";
 
 export default defineToolPlugin({
   id: "llm-task",
@@ -14,11 +13,6 @@ export default defineToolPlugin({
       defaultProvider: Type.Optional(Type.String()),
       defaultModel: Type.Optional(Type.String()),
       defaultAuthProfileId: Type.Optional(Type.String()),
-      allowedModels: Type.Optional(
-        Type.Array(Type.String(), {
-          description: "Allowlist of provider/model keys like openai/gpt-5.5.",
-        }),
-      ),
       maxTokens: optionalPositiveIntegerSchema(),
       timeoutMs: optionalPositiveIntegerSchema(),
     },
@@ -28,7 +22,16 @@ export default defineToolPlugin({
     tool({
       ...llmTaskToolDefinition,
       optional: true,
-      factory: ({ api }) => createLlmTaskTool(api) as unknown as AnyAgentTool,
+      factory: ({ api }) => {
+        const loadTool = createLazyRuntimeModule(() =>
+          import("./src/llm-task-tool.js").then(({ createLlmTaskTool }) => createLlmTaskTool(api)),
+        );
+        return {
+          ...llmTaskToolDefinition,
+          execute: async (id, params, signal) =>
+            await (await loadTool()).execute(id, params, signal),
+        };
+      },
     }),
   ],
 });

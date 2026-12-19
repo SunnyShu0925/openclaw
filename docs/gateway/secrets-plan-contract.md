@@ -1,5 +1,5 @@
 ---
-summary: "Contract for `secrets apply` plans: target validation, path matching, and `auth-profiles.json` target scope"
+summary: "Contract for `secrets apply` plans: target validation, path matching, and SQLite auth-profile target scope"
 read_when:
   - Generating or reviewing `openclaw secrets apply` plans
   - Debugging `Invalid plan target path` errors
@@ -8,6 +8,12 @@ title: "Secrets apply plan contract"
 ---
 
 This page defines the strict contract enforced by `openclaw secrets apply`. If a target does not match these rules, apply fails before mutating any file.
+
+## Plan file requirements
+
+`openclaw secrets apply --from <plan.json>` accepts regular files up to 16 MiB (16,777,216 bytes). The limit applies to the complete serialized file, including whitespace. Directories, FIFOs, device files, and files larger than the limit are rejected before JSON parsing or target validation.
+
+`openclaw secrets configure --plan-out <plan.json>` enforces the same limit on the UTF-8 serialized output before creating the file. Hand-written plans and external plan generators must also keep the serialized file within this boundary.
 
 ## Plan file shape
 
@@ -81,9 +87,9 @@ Plan targets are accepted for supported credential paths in [SecretRef Credentia
 
 `target.type` must be a recognized target type, and the normalized `target.path` must match that type's registered path shape.
 
-Some target types accept a compatibility alias as `target.type` for existing plans, in addition to their canonical type name:
+Some target types accept a compatibility alias as `target.type` for existing plans, in addition to their primary type name:
 
-| Canonical type                       | Accepted alias                                  |
+| Primary type                         | Accepted alias                                  |
 | ------------------------------------ | ----------------------------------------------- |
 | `models.providers.apiKey`            | `models.providers.*.apiKey`                     |
 | `skills.entries.apiKey`              | `skills.entries.*.apiKey`                       |
@@ -99,8 +105,8 @@ Each target is validated with all of the following:
 - Forbidden segments are rejected: `__proto__`, `prototype`, `constructor`.
 - The normalized path must match the registered path shape for the target type.
 - If `providerId` or `accountId` is set, it must match the id encoded in the path.
-- `auth-profiles.json` targets require `agentId`.
-- When creating a new `auth-profiles.json` mapping, include `authProfileProvider`.
+- SQLite auth-profile targets require `agentId`.
+- When creating a new auth-profile mapping, include `authProfileProvider`.
 
 ## Failure behavior
 
@@ -110,7 +116,7 @@ If a target fails validation, apply exits with an error like:
 Invalid plan target path for models.providers.apiKey: models.providers.openai.baseUrl
 ```
 
-No writes are committed for an invalid plan: target resolution and path validation run before any file is touched. Separately, once a valid plan starts writing, apply snapshots every touched file first and restores those snapshots if a later write in the same run fails, so a partial write never leaves config, auth-profile, or env state out of sync.
+No writes are committed for an invalid plan: target resolution and path validation run before any state is changed. For a valid plan, apply captures file snapshots and SQLite auth-store snapshots before writing. If a later write fails, it attempts to restore the files and conditionally roll back the auth-store writes without overwriting concurrent credential changes.
 
 ## Exec provider consent behavior
 
@@ -120,8 +126,14 @@ No writes are committed for an invalid plan: target resolution and path validati
 
 ## Runtime and audit scope notes
 
-- Ref-only `auth-profiles.json` entries (`keyRef`/`tokenRef`) are included in runtime credential resolution and audit coverage.
-- `secrets apply` writes supported `openclaw.json` targets, supported `auth-profiles.json` targets, and three optional scrub passes, each on by default: `scrubEnv` (removes migrated plaintext values from `.env`), `scrubAuthProfilesForProviderTargets` (clears plaintext/unused-ref residue in `auth-profiles.json` for providers a plan just migrated), and `scrubLegacyAuthJson` (drops migrated `api_key` entries from legacy `auth.json` stores). Set any of `options.scrubEnv`, `options.scrubAuthProfilesForProviderTargets`, `options.scrubLegacyAuthJson` to `false` in the plan to skip that pass.
+- Ref-only SQLite auth-profile entries (`keyRef`/`tokenRef`) are included in runtime credential resolution and audit coverage.
+- `secrets apply` writes supported `openclaw.json` targets and SQLite auth-profile targets. Two optional scrub passes are on by default:
+  - `options.scrubEnv` removes migrated plaintext values from known secret assignments in `.env` files in the effective state and active-config directories. Assignments for every surviving env SecretRef in the resulting config and effective auth stores are preserved, including inline auth-profile refs, refs the plan does not change, duplicate assignments, and file precedence. Variables declared in the remaining exec providers' `passEnv` are also preserved, including active trusted plugin-managed integrations. Those values remain plaintext and can still appear in audit findings.
+  - `scrubAuthProfilesForProviderTargets` clears plaintext in auth stores for providers a plan just migrated only when the profile has a valid `keyRef` or `tokenRef`. Profiles without a replacement ref keep their credentials and produce a warning; add an explicit auth-profile target for each intended account rather than reusing another account’s provider key.
+
+  Set either option to `false` inside `options` to skip that pass, for example `"options": { "scrubEnv": false }`. Top-level scrub settings, unknown options, and non-boolean option values are rejected before writes.
+
+- `scrubLegacyAuthJson` is a deprecated plan input and is always disabled. Doctor owns legacy `auth.json` migration. `secrets apply` does not read or rewrite it.
 
 ## Operator checks
 

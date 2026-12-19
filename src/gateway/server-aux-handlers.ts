@@ -1,83 +1,168 @@
-// Gateway auxiliary method handlers.
-// Wires reload, secrets, exec approval, and plugin approval RPC handlers.
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { isTruthyEnvValue } from "../infra/env.js";
+import { randomUUID } from "node:crypto";
+import { resolveProjectedMcpCodexToolApprovalMode } from "../agents/mcp-codex-tool-approval.js";
+import { getRuntimeConfig } from "../config/io.js";
+import type { AgentRunApprovalClosureReason } from "../infra/agent-run-approval-leases.js";
+import {
+  type AgentRunDelegatedAuthority,
+  registerAgentRunDelegatedAuthorityClosedHandler,
+} from "../infra/agent-run-registry.js";
+import type { ApprovalNativeRouteCoordinator } from "../infra/approval-native-route-coordinator.js";
+import type { ChannelApprovalKind } from "../infra/approval-types.js";
 import { createExecApprovalForwarder } from "../infra/exec-approval-forwarder.js";
+import {
+  type ExecApprovalDecision,
+  resolveExecApprovalRequestAllowedDecisions,
+  type ExecApprovalRequestPayload,
+} from "../infra/exec-approvals.js";
+import type { GatewayScheduler } from "../infra/gateway-scheduler.js";
+import { resolveCanonicalPluginApprovalRequestAllowedDecisions } from "../infra/plugin-approval-canonical-decisions.js";
 import type { PluginApprovalRequestPayload } from "../infra/plugin-approvals.js";
 import {
-  resolveCommandSecretsFromActiveRuntimeSnapshot,
-  type CommandSecretAssignment,
-} from "../secrets/runtime-command-secrets.js";
-import {
-  getActiveSecretsRuntimeSnapshot,
-  type PreparedSecretsRuntimeSnapshot,
-} from "../secrets/runtime-state.js";
+  SYSTEM_AGENT_APPROVAL_DECISIONS,
+  type SystemAgentApprovalRequestPayload,
+} from "../infra/system-agent-approvals.js";
+import { runWithRetainedGatewayRootWork } from "../process/gateway-work-admission.js";
+import { resolveCommandSecretsFromActiveRuntimeSnapshot } from "../secrets/runtime-command-secrets.js";
+import { AsyncWorkScope } from "../shared/async-work-scope.js";
 import { createLazyPromise } from "../shared/lazy-runtime.js";
-import { diffConfigPaths } from "./config-diff.js";
+import type { AgentRuntimeDelegatedAuthority } from "./agent-runtime-identity-token.js";
+import { resolveApprovalSessionAudienceWithFallback } from "./approval-session-audience.js";
+import { createApprovalWebPushDelivery } from "./approval-web-push.js";
+import { createChannelNotificationDestination } from "./channel-notification-destination.js";
 import {
-  buildGatewayReloadPlan,
-  type ChannelKind,
-  type GatewayReloadPlan,
-} from "./config-reload-plan.js";
-import { createExecApprovalIosPushDelivery } from "./exec-approval-ios-push.js";
-import { ExecApprovalManager } from "./exec-approval-manager.js";
-import type { ChannelAutostartSuppression } from "./server-channels.js";
-import type { GatewayRequestHandler, GatewayRequestHandlers } from "./server-methods/types.js";
+  createExecApprovalIosPushDelivery,
+  createPluginApprovalIosPushDelivery,
+} from "./exec-approval-ios-push.js";
 import {
-  disconnectStaleSharedGatewayAuthClients,
-  setCurrentSharedGatewaySessionGeneration,
-  type SharedGatewayAuthClient,
-  type SharedGatewaySessionGenerationState,
-} from "./server-shared-auth-generation.js";
-import type { ActivateRuntimeSecrets } from "./server-startup-config.js";
-export { GATEWAY_AUX_METHODS } from "./server-aux-methods.js";
+  ExecApprovalManager,
+  type OperatorApprovalLifecycleEvent,
+  type OperatorStandingGrantMintSpec,
+} from "./exec-approval-manager.js";
+import {
+  createPlacementStandingGrantRuntime,
+  type PlacementStandingGrantRuntime,
+} from "./operator-approval-placement-grants.js";
+import { recoverOperatorApprovalsOnStartup } from "./operator-approval-store.js";
+import { QuestionManager } from "./question-manager.js";
+import { publishAppliedApprovalResolution } from "./server-methods/approval-publication.js";
+import {
+  cancelAgentRuntimeBoundApprovals,
+  cancelUnboundRunApprovals,
+  cancelWorkerTurnClaimBoundApprovals,
+} from "./server-methods/approval-run-cancellation.js";
+import type {
+  GatewayRequestContext,
+  GatewayRequestHandler,
+  GatewayRequestHandlers,
+} from "./server-methods/types.js";
+import {
+  createGatewaySecretsReloader,
+  type GatewaySecretsReloaderParams,
+} from "./server-secrets-reload.js";
+import type { WorkerSessionTurnClaim } from "./worker-environments/placement-record.js";
 
-type GatewayAuxHandlerLogger = {
-  warn?: (message: string) => void;
-  error?: (message: string) => void;
-  debug?: (message: string) => void;
-};
+type ApprovalPayload =
+  | ExecApprovalRequestPayload
+  | PluginApprovalRequestPayload
+  | SystemAgentApprovalRequestPayload;
 
-type ReloadSecretsResult = {
-  warningCount: number;
-};
-
-async function activateSecretsRuntimeSnapshot(
-  snapshot: PreparedSecretsRuntimeSnapshot,
-): Promise<void> {
-  const runtime = await import("../secrets/runtime.js");
-  runtime.activateSecretsRuntimeSnapshot(snapshot);
-}
-
-function createLazyHandler(
-  method: string,
-  loadHandlers: () => Promise<GatewayRequestHandlers>,
-): GatewayRequestHandler {
-  return async (opts) => {
-    const handlers = await loadHandlers();
-    const handler = handlers[method];
-    if (!handler) {
-      throw new Error(`lazy gateway handler not found: ${method}`);
-    }
-    await handler(opts);
-  };
-}
-
-/** Create auxiliary gateway handlers that are not part of the core descriptor set. */
-export function createGatewayAuxHandlers(params: {
-  log: GatewayAuxHandlerLogger;
-  activateRuntimeSecrets: ActivateRuntimeSecrets;
-  buildReloadPlan?: (changedPaths: string[]) => GatewayReloadPlan;
-  sharedGatewaySessionGenerationState: SharedGatewaySessionGenerationState;
-  resolveSharedGatewaySessionGenerationForConfig: (config: OpenClawConfig) => string | undefined;
-  clients: Iterable<SharedGatewayAuthClient>;
-  startChannel: (name: ChannelKind) => Promise<void>;
-  stopChannel: (name: ChannelKind) => Promise<void>;
-  getChannelAutostartSuppression?: () => ChannelAutostartSuppression | null;
-  logChannels: { info: (msg: string) => void };
-}) {
-  const execApprovalManager = new ExecApprovalManager();
-  const execApprovalForwarder = createExecApprovalForwarder();
+export function createGatewayAuxHandlers(
+  params: GatewaySecretsReloaderParams & {
+    scheduler: GatewayScheduler;
+    getSecretsStoreOwnerId?: () => string | undefined;
+    log: {
+      warn?: (message: string) => void;
+      error?: (message: string) => void;
+      debug?: (message: string) => void;
+    };
+    onApprovalLifecycle?: (event: OperatorApprovalLifecycleEvent) => void;
+    onAgentRunAuthorityClosed?: (
+      authority: AgentRunDelegatedAuthority,
+      approvalReason?: AgentRunApprovalClosureReason,
+    ) => void;
+    validateAgentRuntimeDelegatedAuthority?: (authority: AgentRuntimeDelegatedAuthority) => boolean;
+    hasRunAbortMarker?: (runId: string) => boolean;
+    getNativeApprovalRouteCoordinator: () => ApprovalNativeRouteCoordinator | undefined;
+    isSessionViewedByProfile?: (profileId: string, sessionKey: string) => boolean;
+    resolveGrantDefaultExpiresAtMs?: (nowMs: number) => number | null;
+    registerWorkerTurnClaimClosedHandler?: (
+      handler: (claim: WorkerSessionTurnClaim) => void,
+    ) => () => void;
+  },
+) {
+  const approvalPersistence = { runtimeEpoch: randomUUID() };
+  const placementStandingGrants = createPlacementStandingGrantRuntime({
+    runtimeEpoch: approvalPersistence.runtimeEpoch,
+  });
+  const ready = recoverOperatorApprovalsOnStartup({
+    runtimeEpoch: approvalPersistence.runtimeEpoch,
+    nowMs: Date.now(),
+  });
+  const presentationWork = new AsyncWorkScope();
+  const trackPresentationWork = (run: () => Promise<void>): Promise<void> =>
+    presentationWork.track(() => runWithRetainedGatewayRootWork(run));
+  const createApprovalManager = <TPayload extends ApprovalPayload>(
+    approvalKind: "exec" | "plugin" | "system-agent",
+    resolveAllowedDecisions: (request: TPayload) => readonly ExecApprovalDecision[],
+    resolveStandingGrantMint?: (request: TPayload) => OperatorStandingGrantMintSpec | null,
+    retainPlacementStandingGrantAsync?: PlacementStandingGrantRuntime["retainAsync"],
+  ) =>
+    new ExecApprovalManager<TPayload>({
+      scheduler: params.scheduler,
+      approvalKind,
+      persistence: approvalPersistence,
+      resolveAudienceSessionKeys: resolveApprovalSessionAudienceWithFallback,
+      resolveAllowedDecisions,
+      ...(resolveStandingGrantMint ? { resolveStandingGrantMint } : {}),
+      ...(retainPlacementStandingGrantAsync ? { retainPlacementStandingGrantAsync } : {}),
+      ...(params.resolveGrantDefaultExpiresAtMs
+        ? { resolveStandingGrantExpiresAtMs: params.resolveGrantDefaultExpiresAtMs }
+        : {}),
+      onLifecycle: params.onApprovalLifecycle,
+      onExpired: (record, liveRecord) =>
+        publishAuthorityClosure({ kind: approvalKind, record, liveRecord }),
+      validateAgentRuntimeDelegatedAuthority: params.validateAgentRuntimeDelegatedAuthority,
+      onError: (error, context) =>
+        params.log.error?.(
+          `${context.approvalKind} approval ${context.operation} failed for ${context.approvalId}: ${String(error)}`,
+        ),
+    });
+  const execApprovalManager = createApprovalManager<ExecApprovalRequestPayload>(
+    "exec",
+    resolveExecApprovalRequestAllowedDecisions,
+    (request) => {
+      const source = request.cronExecutionSource;
+      const operationBinding = request.cronOperationBinding?.trim();
+      const agentId = request.agentId?.trim();
+      if (!source || !operationBinding || !agentId) {
+        return null;
+      }
+      if (request.runId && params.hasRunAbortMarker?.(request.runId) === true) {
+        return null;
+      }
+      return {
+        kind: "cron",
+        agentId,
+        cronJobId: source.jobId,
+        jobConfigRevision: source.jobConfigRevision,
+        operationBinding,
+      };
+    },
+  );
+  const execApprovalForwarder = createExecApprovalForwarder({
+    getNativeApprovalRouteCoordinator: params.getNativeApprovalRouteCoordinator,
+  });
+  const approvalWebPushDelivery = createApprovalWebPushDelivery({
+    getRuntimeConfig,
+    log: params.log,
+  });
+  const approvalChannelDelivery = createChannelNotificationDestination({
+    getRuntimeConfig,
+    getNativeApprovalRouteCoordinator: params.getNativeApprovalRouteCoordinator,
+    ...(params.isSessionViewedByProfile
+      ? { isViewedByProfile: params.isSessionViewedByProfile }
+      : {}),
+  });
   const execApprovalIosPushDelivery = createExecApprovalIosPushDelivery({ log: params.log });
   const loadExecApprovalHandlers = createLazyPromise(
     () =>
@@ -89,219 +174,335 @@ export function createGatewayAuxHandlers(params: {
       ),
     { cacheRejections: true },
   );
-  const buildReloadPlan = params.buildReloadPlan ?? buildGatewayReloadPlan;
-  const pluginApprovalManager = new ExecApprovalManager<PluginApprovalRequestPayload>();
+  const reloadSecrets = createGatewaySecretsReloader(params);
+  const loadSecretStoreWriteService = createLazyPromise(
+    async () => {
+      const { createSecretStoreWriteService } = await import("./server-methods/secrets.js");
+      return createSecretStoreWriteService({ reloadSecrets, log: params.log });
+    },
+    { cacheRejections: true },
+  );
+  const questionManager = new QuestionManager(params.scheduler, () =>
+    params.log.warn?.("Question terminal publication failed; answer state retained."),
+  );
+  const loadQuestionHandlers = createLazyPromise(
+    async () => {
+      const [{ createQuestionHandlers }, storeWriteService] = await Promise.all([
+        import("./server-methods/question.js"),
+        loadSecretStoreWriteService(),
+      ]);
+      return createQuestionHandlers(questionManager, storeWriteService, params.scheduler);
+    },
+    { cacheRejections: true },
+  );
+  const pluginApprovalManager = createApprovalManager<PluginApprovalRequestPayload>(
+    "plugin",
+    resolveCanonicalPluginApprovalRequestAllowedDecisions,
+    (request) => {
+      if (request.runId && params.hasRunAbortMarker?.(request.runId) === true) {
+        return null;
+      }
+      if (
+        request.mcpTool &&
+        request.agentId &&
+        request.agentId !== "*" &&
+        request.agentId !== "default"
+      ) {
+        const servers = getRuntimeConfig().mcp?.servers;
+        const server =
+          servers && Object.hasOwn(servers, request.mcpTool.server)
+            ? servers[request.mcpTool.server]
+            : undefined;
+        const mode =
+          server &&
+          resolveProjectedMcpCodexToolApprovalMode(request.mcpTool.server, server, server);
+        if (server && server.enabled !== false && (mode === undefined || mode === "auto")) {
+          return { kind: "mcp-tool", agentId: request.agentId, ...request.mcpTool };
+        }
+      }
+      if (!request.placementGrant) {
+        return null;
+      }
+      return { kind: "placement", ...request.placementGrant };
+    },
+    placementStandingGrants.retainAsync,
+  );
+  const systemAgentApprovalManager = createApprovalManager<SystemAgentApprovalRequestPayload>(
+    "system-agent",
+    () => SYSTEM_AGENT_APPROVAL_DECISIONS,
+  );
+  const approvalManagers = [execApprovalManager, pluginApprovalManager, systemAgentApprovalManager];
+  const pluginApprovalIosPushDelivery = createPluginApprovalIosPushDelivery({ log: params.log });
+  type PendingAuthorityPublication = {
+    kind: ChannelApprovalKind;
+    record: Parameters<typeof publishAppliedApprovalResolution>[0]["record"];
+    liveRecord: Parameters<typeof publishAppliedApprovalResolution>[0]["liveRecord"];
+  };
+  let approvalPublicationContext: GatewayRequestContext | undefined;
+  const pendingAuthorityPublications: PendingAuthorityPublication[] = [];
+  const publishResolution = (
+    { kind, record, liveRecord }: PendingAuthorityPublication,
+    context: GatewayRequestContext,
+    reason: "authority-close" | "run-abort",
+  ) => {
+    void trackPresentationWork(() =>
+      publishAppliedApprovalResolution({
+        record,
+        liveRecord,
+        context,
+        forwarder: execApprovalForwarder,
+        ...(kind === "exec"
+          ? { iosPushDelivery: execApprovalIosPushDelivery }
+          : kind === "plugin"
+            ? { pluginIosPushDelivery: pluginApprovalIosPushDelivery }
+            : {}),
+      }).catch((error: unknown) => {
+        context.logGateway?.error?.(
+          `${kind} approvals: ${reason} publication failed: ${String(error)}`,
+        );
+      }),
+    );
+  };
+  const publishAuthorityClosure = (publication: PendingAuthorityPublication) => {
+    if (presentationWork.isClosing) {
+      return;
+    }
+    if (approvalPublicationContext) {
+      publishResolution(publication, approvalPublicationContext, "authority-close");
+    } else {
+      pendingAuthorityPublications.push(publication);
+    }
+  };
+  const bindApprovalPublicationContext = (context: GatewayRequestContext) => {
+    if (presentationWork.isClosing) {
+      return;
+    }
+    approvalPublicationContext = context;
+    for (const publication of pendingAuthorityPublications.splice(0)) {
+      publishAuthorityClosure(publication);
+    }
+  };
+  const unregisterApprovalAuthorityClosedObserver = registerAgentRunDelegatedAuthorityClosedHandler(
+    (authority, approvalReason) => {
+      for (const manager of approvalManagers) {
+        const kind = manager.approvalKind;
+        void cancelAgentRuntimeBoundApprovals<ApprovalPayload>({
+          authority,
+          reason: approvalReason,
+          manager,
+          publish: (record, liveRecord) => publishAuthorityClosure({ kind, record, liveRecord }),
+        }).catch((error: unknown) => {
+          params.log.error?.(
+            `${kind} approvals: authority-close settlement failed: ${String(error)}`,
+          );
+        });
+      }
+      questionManager.cancelClosedAuthorities(authority.operationalRunInstance);
+      params.onAgentRunAuthorityClosed?.(authority, approvalReason);
+    },
+  );
+  const unregisterWorkerTurnClaimClosedObserver = params.registerWorkerTurnClaimClosedHandler?.(
+    (claim) => {
+      for (const manager of approvalManagers) {
+        const kind = manager.approvalKind;
+        void cancelWorkerTurnClaimBoundApprovals<ApprovalPayload>({
+          claim,
+          manager,
+          publish: (record, liveRecord) => publishAuthorityClosure({ kind, record, liveRecord }),
+        }).catch((error: unknown) => {
+          params.log.error?.(`${kind} approvals: worker-claim settlement failed: ${String(error)}`);
+        });
+      }
+      questionManager.cancelClosedAuthorities({ runId: claim.runId });
+    },
+  );
+  const cancelRunBoundApprovals = (
+    target: string | AgentRunDelegatedAuthority,
+    context: GatewayRequestContext,
+  ): Promise<number> => {
+    if (presentationWork.isClosing) {
+      return Promise.resolve(0);
+    }
+    const cancellations: Promise<number>[] = [];
+    for (const manager of approvalManagers) {
+      const kind = manager.approvalKind;
+      const publish = (
+        record: PendingAuthorityPublication["record"],
+        liveRecord: PendingAuthorityPublication["liveRecord"],
+      ) => publishResolution({ kind, record, liveRecord }, context, "run-abort");
+      cancellations.push(
+        typeof target === "string"
+          ? cancelUnboundRunApprovals<ApprovalPayload>({ runId: target, manager, publish })
+          : cancelAgentRuntimeBoundApprovals<ApprovalPayload>({
+              authority: target,
+              reason: "permission-change",
+              manager,
+              publish,
+            }),
+      );
+    }
+    return Promise.all(cancellations).then((counts) =>
+      counts.reduce((sum, count) => sum + count, 0),
+    );
+  };
   const loadPluginApprovalHandlers = createLazyPromise(
     () =>
       import("./server-methods/plugin-approval.js").then(({ createPluginApprovalHandlers }) =>
         createPluginApprovalHandlers(pluginApprovalManager, {
           forwarder: execApprovalForwarder,
+          iosPushDelivery: pluginApprovalIosPushDelivery,
         }),
       ),
     { cacheRejections: true },
   );
-  // Serialize the entire `secrets.reload` path (activation + channel restart)
-  // so concurrent callers cannot overlap the stop/start loop and so the
-  // "before" snapshot used for the reload-plan diff is always the snapshot
-  // replaced by this call's activation, not one captured by a prior caller.
-  let reloadInFlight: Promise<ReloadSecretsResult> | null = null;
-  const runExclusiveReload = (
-    fn: () => Promise<ReloadSecretsResult>,
-  ): Promise<ReloadSecretsResult> => {
-    if (reloadInFlight) {
-      return reloadInFlight;
-    }
-    const run = (async () => {
-      try {
-        return await fn();
-      } finally {
-        reloadInFlight = null;
-      }
-    })();
-    reloadInFlight = run;
-    return run;
-  };
-  const loadSecretsHandlers = createLazyPromise(
+  const loadApprovalHandlers = createLazyPromise(
     () =>
-      import("./server-methods/secrets.js").then(({ createSecretsHandlers }) =>
-        createSecretsHandlers({
-          reloadSecrets: () =>
-            runExclusiveReload(async () => {
-              const previousSnapshot = getActiveSecretsRuntimeSnapshot();
-              if (!previousSnapshot) {
-                throw new Error("Secrets runtime snapshot is not active.");
-              }
-              // Snapshot both `current` and `required` because
-              // `setCurrentSharedGatewaySessionGeneration` can clear `required` as
-              // a side effect of activating a new generation. Restoring only
-              // `current` on rollback would leave `required` cleared and weaken
-              // shared-gateway auth-generation enforcement after a failed reload.
-              const previousSharedGatewaySessionGeneration =
-                params.sharedGatewaySessionGenerationState.current;
-              const previousSharedGatewaySessionGenerationRequired =
-                params.sharedGatewaySessionGenerationState.required;
-              let nextSharedGatewaySessionGeneration;
-              let sharedGatewaySessionGenerationChanged = false;
-              const stoppedChannels: ChannelKind[] = [];
-              const restartedChannels = new Set<ChannelKind>();
-              try {
-                const prepared = await params.activateRuntimeSecrets(
-                  previousSnapshot.sourceConfig,
-                  {
-                    reason: "reload",
-                    activate: true,
-                  },
-                );
-                nextSharedGatewaySessionGeneration =
-                  params.resolveSharedGatewaySessionGenerationForConfig(prepared.config);
-                const plan = buildReloadPlan(
-                  diffConfigPaths(previousSnapshot.config, prepared.config),
-                );
-                setCurrentSharedGatewaySessionGeneration(
-                  params.sharedGatewaySessionGenerationState,
-                  nextSharedGatewaySessionGeneration,
-                );
-                sharedGatewaySessionGenerationChanged =
-                  previousSharedGatewaySessionGeneration !== nextSharedGatewaySessionGeneration;
-                if (sharedGatewaySessionGenerationChanged) {
-                  disconnectStaleSharedGatewayAuthClients({
-                    clients: params.clients,
-                    expectedGeneration: nextSharedGatewaySessionGeneration,
-                  });
-                }
-                if (plan.restartChannels.size > 0) {
-                  const restartChannels = [...plan.restartChannels];
-                  if (
-                    isTruthyEnvValue(process.env.OPENCLAW_SKIP_CHANNELS) ||
-                    isTruthyEnvValue(process.env.OPENCLAW_SKIP_PROVIDERS)
-                  ) {
-                    throw new Error(
-                      `secrets.reload requires restarting channels: ${restartChannels.join(", ")}`,
-                    );
-                  }
-                  if (params.getChannelAutostartSuppression?.()) {
-                    throw new Error(
-                      `secrets.reload requires restarting channels but channel autostart is suppressed by crash-loop breaker: ${restartChannels.join(", ")}`,
-                    );
-                  }
-                  const restartFailures: ChannelKind[] = [];
-                  for (const channel of restartChannels) {
-                    params.logChannels.info(`restarting ${channel} channel after secrets reload`);
-                    // Track for rollback before awaiting stopChannel: if stopChannel
-                    // throws after partially stopping the channel (for example, a
-                    // plugin hook rejects after the runtime already closed the
-                    // socket), we still need the outer catch to attempt restart so
-                    // the channel is not left down after a failed reload.
-                    stoppedChannels.push(channel);
-                    try {
-                      await params.stopChannel(channel);
-                      await params.startChannel(channel);
-                      restartedChannels.add(channel);
-                    } catch {
-                      params.logChannels.info(
-                        `failed to restart ${channel} channel after secrets reload`,
-                      );
-                      restartFailures.push(channel);
-                    }
-                  }
-                  if (restartFailures.length > 0) {
-                    throw new Error(
-                      `failed to restart channels after secrets reload: ${restartFailures.join(", ")}`,
-                    );
-                  }
-                }
-                return { warningCount: prepared.warnings.length };
-              } catch (err) {
-                await activateSecretsRuntimeSnapshot(previousSnapshot);
-                params.sharedGatewaySessionGenerationState.current =
-                  previousSharedGatewaySessionGeneration;
-                params.sharedGatewaySessionGenerationState.required =
-                  previousSharedGatewaySessionGenerationRequired;
-                if (sharedGatewaySessionGenerationChanged) {
-                  disconnectStaleSharedGatewayAuthClients({
-                    clients: params.clients,
-                    expectedGeneration: previousSharedGatewaySessionGeneration,
-                  });
-                }
-                for (const channel of stoppedChannels) {
-                  params.logChannels.info(
-                    `rolling back ${channel} channel after secrets reload failure`,
-                  );
-                  try {
-                    if (restartedChannels.has(channel)) {
-                      await params.stopChannel(channel);
-                    }
-                    await params.startChannel(channel);
-                  } catch {
-                    params.logChannels.info(
-                      `failed to roll back ${channel} channel after secrets reload`,
-                    );
-                  }
-                }
-                throw err;
-              }
-            }),
-          log: params.log,
-          resolveSecrets: async ({
-            allowedPaths,
-            commandName,
-            forcedActivePaths,
-            optionalActivePaths,
-            providerOverrides,
-            targetIds,
-          }) => {
-            const { assignments, diagnostics, inactiveRefPaths } =
-              await resolveCommandSecretsFromActiveRuntimeSnapshot({
-                commandName,
-                targetIds: new Set(targetIds),
-                ...(allowedPaths ? { allowedPaths: new Set(allowedPaths) } : {}),
-                ...(forcedActivePaths ? { forcedActivePaths: new Set(forcedActivePaths) } : {}),
-                ...(optionalActivePaths
-                  ? { optionalActivePaths: new Set(optionalActivePaths) }
-                  : {}),
-                ...(providerOverrides ? { providerOverrides } : {}),
-              });
-            if (assignments.length === 0) {
-              return {
-                assignments: [] as CommandSecretAssignment[],
-                diagnostics,
-                inactiveRefPaths,
-              };
-            }
-            return { assignments, diagnostics, inactiveRefPaths };
-          },
+      import("./server-methods/approval.js").then(({ createApprovalHandlers }) =>
+        createApprovalHandlers({
+          execApprovalManager,
+          pluginApprovalManager,
+          systemAgentApprovalManager,
+          forwarder: execApprovalForwarder,
+          iosPushDelivery: execApprovalIosPushDelivery,
+          pluginIosPushDelivery: pluginApprovalIosPushDelivery,
         }),
       ),
+    { cacheRejections: true },
+  );
+  const loadSecretsHandlers = createLazyPromise(
+    async () => {
+      const [{ createSecretsHandlers }, storeWriteService] = await Promise.all([
+        import("./server-methods/secrets.js"),
+        loadSecretStoreWriteService(),
+      ]);
+      return createSecretsHandlers({
+        getSecretsStoreOwnerId: params.getSecretsStoreOwnerId,
+        reloadSecrets,
+        storeWriteService,
+        log: params.log,
+        resolveSecrets: async ({
+          allowedPaths,
+          commandName,
+          forcedActivePaths,
+          optionalActivePaths,
+          providerOverrides,
+          targetIds,
+        }) => {
+          const { assignments, diagnostics, inactiveRefPaths } =
+            await resolveCommandSecretsFromActiveRuntimeSnapshot({
+              commandName,
+              targetIds: new Set(targetIds),
+              ...(allowedPaths ? { allowedPaths: new Set(allowedPaths) } : {}),
+              ...(forcedActivePaths ? { forcedActivePaths: new Set(forcedActivePaths) } : {}),
+              ...(optionalActivePaths ? { optionalActivePaths: new Set(optionalActivePaths) } : {}),
+              ...(providerOverrides ? { providerOverrides } : {}),
+            });
+          return { assignments, diagnostics, inactiveRefPaths };
+        },
+      });
+    },
     { cacheRejections: true },
   );
 
+  const beginCloseApprovalObservers = () => {
+    for (const manager of approvalManagers) {
+      manager.beginClose();
+    }
+  };
+  let stopPromise: Promise<void> | undefined;
+  const stopOperatorInteractions = (): Promise<void> => {
+    if (!stopPromise) {
+      stopPromise = (async () => {
+        unregisterWorkerTurnClaimClosedObserver?.();
+        unregisterApprovalAuthorityClosedObserver();
+        beginCloseApprovalObservers();
+        for (const manager of approvalManagers) {
+          manager.retire();
+        }
+        questionManager.close();
+        await Promise.allSettled([ready]);
+        await questionManager.drain();
+        await Promise.all(approvalManagers.map((manager) => manager.drain()));
+        await presentationWork.drain();
+        await execApprovalForwarder.stop();
+        approvalPublicationContext = undefined;
+        pendingAuthorityPublications.length = 0;
+      })();
+    }
+    return stopPromise;
+  };
+
+  void trackPresentationWork(async () => {
+    try {
+      await ready;
+      await approvalWebPushDelivery.recoverTerminalDeliveries();
+    } catch (error: unknown) {
+      params.log.error?.(`approval Web Push restart recovery failed: ${String(error)}`);
+    }
+  });
+
+  const bindLazyHandlers =
+    (load: () => Promise<GatewayRequestHandlers>) =>
+    (method: string): GatewayRequestHandler =>
+    async (opts) => {
+      const handler = (await load())[method];
+      if (!handler) {
+        throw new Error(`lazy gateway handler not found: ${method}`);
+      }
+      await handler(opts);
+    };
+  const execApprovalHandler = bindLazyHandlers(loadExecApprovalHandlers);
+  const pluginApprovalHandler = bindLazyHandlers(loadPluginApprovalHandlers);
+  const approvalHandler = bindLazyHandlers(loadApprovalHandlers);
+  const questionHandler = bindLazyHandlers(loadQuestionHandlers);
+  const secretsHandler = bindLazyHandlers(loadSecretsHandlers);
+
   return {
+    ready,
     execApprovalManager,
+    cancelRunBoundApprovals,
+    forwardPluginApprovalRequest: execApprovalForwarder.handlePluginApprovalRequested,
+    forwardExecApprovalRequest: execApprovalForwarder.handleRequested,
+    forwardSystemAgentApprovalRequest: execApprovalForwarder.handleSystemAgentApprovalRequested,
+    forwardSystemAgentApprovalResolved: execApprovalForwarder.handleSystemAgentApprovalResolved,
+    execApprovalIosPushDelivery,
+    approvalWebPushDelivery,
+    approvalChannelDelivery,
+    pluginApprovalIosPushDelivery,
     pluginApprovalManager,
+    placementStandingGrants,
+    systemAgentApprovalManager,
+    bindApprovalPublicationContext,
+    beginCloseApprovalObservers,
+    stopOperatorInteractions,
+    questionManager,
     extraHandlers: {
-      "exec.approval.get": createLazyHandler("exec.approval.get", loadExecApprovalHandlers),
-      "exec.approval.list": createLazyHandler("exec.approval.list", loadExecApprovalHandlers),
-      "exec.approval.request": createLazyHandler("exec.approval.request", loadExecApprovalHandlers),
-      "exec.approval.waitDecision": createLazyHandler(
-        "exec.approval.waitDecision",
-        loadExecApprovalHandlers,
-      ),
-      "exec.approval.resolve": createLazyHandler("exec.approval.resolve", loadExecApprovalHandlers),
-      "plugin.approval.list": createLazyHandler("plugin.approval.list", loadPluginApprovalHandlers),
-      "plugin.approval.request": createLazyHandler(
-        "plugin.approval.request",
-        loadPluginApprovalHandlers,
-      ),
-      "plugin.approval.waitDecision": createLazyHandler(
-        "plugin.approval.waitDecision",
-        loadPluginApprovalHandlers,
-      ),
-      "plugin.approval.resolve": createLazyHandler(
-        "plugin.approval.resolve",
-        loadPluginApprovalHandlers,
-      ),
-      "secrets.reload": createLazyHandler("secrets.reload", loadSecretsHandlers),
-      "secrets.resolve": createLazyHandler("secrets.resolve", loadSecretsHandlers),
+      "exec.approval.get": execApprovalHandler("exec.approval.get"),
+      "exec.approval.list": execApprovalHandler("exec.approval.list"),
+      "exec.approval.request": execApprovalHandler("exec.approval.request"),
+      "exec.approval.waitDecision": execApprovalHandler("exec.approval.waitDecision"),
+      "exec.approval.resolve": execApprovalHandler("exec.approval.resolve"),
+      "exec.approval.grants.list": execApprovalHandler("exec.approval.grants.list"),
+      "exec.approval.grants.revoke": execApprovalHandler("exec.approval.grants.revoke"),
+      "plugin.approval.list": pluginApprovalHandler("plugin.approval.list"),
+      "plugin.approval.request": pluginApprovalHandler("plugin.approval.request"),
+      "plugin.approval.waitDecision": pluginApprovalHandler("plugin.approval.waitDecision"),
+      "plugin.approval.resolve": pluginApprovalHandler("plugin.approval.resolve"),
+      "approval.get": approvalHandler("approval.get"),
+      "approval.history": approvalHandler("approval.history"),
+      "approval.resolve": approvalHandler("approval.resolve"),
+      "question.request": questionHandler("question.request"),
+      "question.waitAnswer": questionHandler("question.waitAnswer"),
+      "question.resolve": questionHandler("question.resolve"),
+      "question.get": questionHandler("question.get"),
+      "question.list": questionHandler("question.list"),
+      "secrets.reload": secretsHandler("secrets.reload"),
+      "secrets.resolve": secretsHandler("secrets.resolve"),
+      "secrets.store.list": secretsHandler("secrets.store.list"),
+      "secrets.store.set": secretsHandler("secrets.store.set"),
+      "secrets.store.delete": secretsHandler("secrets.store.delete"),
+      "secrets.store.import": secretsHandler("secrets.store.import"),
+      "secrets.store.allowedHosts": secretsHandler("secrets.store.allowedHosts"),
     },
   };
 }

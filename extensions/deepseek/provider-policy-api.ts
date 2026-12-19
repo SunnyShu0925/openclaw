@@ -1,24 +1,18 @@
-// Deepseek API module exposes the plugin public contract.
 import type { ModelDefinitionConfig } from "openclaw/plugin-sdk/provider-model-shared";
 import type { ModelProviderConfig } from "openclaw/plugin-sdk/provider-model-types";
 import { DEEPSEEK_MODEL_CATALOG } from "./models.js";
-import { resolveDeepSeekV4ThinkingProfile } from "./thinking.js";
 
-type ModelDefinitionDraft = Partial<ModelDefinitionConfig> &
-  Pick<ModelDefinitionConfig, "id" | "name">;
-
-/**
- * Build a lookup from the bundled DeepSeek model catalog so we can hydrate
- * missing metadata (contextWindow, cost, maxTokens) into user-configured
- * model rows without overwriting explicit overrides.
- */
-function buildCatalogIndex(): Map<string, ModelDefinitionConfig> {
-  const index = new Map<string, ModelDefinitionConfig>();
-  for (const model of DEEPSEEK_MODEL_CATALOG) {
-    index.set(model.id, model);
-  }
-  return index;
-}
+const PREVIOUS_BUNDLED_COSTS: Record<string, ModelDefinitionConfig["cost"][]> = {
+  "deepseek-v4-flash": [
+    { input: 0.14, output: 0.28, cacheRead: 0.028, cacheWrite: 0 },
+    { input: 0.14, output: 0.28, cacheRead: 0.0028, cacheWrite: 0 },
+  ],
+  "deepseek-v4-pro": [
+    { input: 1.74, output: 3.48, cacheRead: 0.145, cacheWrite: 0 },
+    { input: 0.435, output: 0.87, cacheRead: 0.003625, cacheWrite: 0 },
+  ],
+  "deepseek-v4-flash-vision-exp": [{ input: 0.44, output: 1.32, cacheRead: 0.014, cacheWrite: 0 }],
+};
 
 function isPositiveNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -37,12 +31,30 @@ function hasCostValues(cost: unknown): cost is ModelDefinitionConfig["cost"] {
   );
 }
 
-/**
- * Provider policy surface for DeepSeek.
- *
- * Hydrates missing `contextWindow`, `cost`, and `maxTokens` from the bundled
- * catalog for matching model ids. Explicit user overrides are preserved.
- */
+function hasSameCost(left: unknown, right: ModelDefinitionConfig["cost"] | undefined): boolean {
+  if (!left || typeof left !== "object" || !right) {
+    return false;
+  }
+  const cost = left as Record<string, unknown>;
+  if (Object.hasOwn(cost, "tieredPricing")) {
+    return false;
+  }
+  return (
+    cost.input === right.input &&
+    cost.output === right.output &&
+    cost.cacheRead === right.cacheRead &&
+    cost.cacheWrite === right.cacheWrite
+  );
+}
+
+function isPreviousBundledMetadataSnapshot(raw: ModelDefinitionConfig): boolean {
+  return (
+    raw.contextWindow === 1_000_000 &&
+    raw.maxTokens === 384_000 &&
+    (PREVIOUS_BUNDLED_COSTS[raw.id]?.some((cost) => hasSameCost(raw.cost, cost)) ?? false)
+  );
+}
+
 export function normalizeConfig(params: {
   provider: string;
   providerConfig: ModelProviderConfig;
@@ -52,54 +64,46 @@ export function normalizeConfig(params: {
     return providerConfig;
   }
 
-  const catalog = buildCatalogIndex();
+  const catalog = new Map(DEEPSEEK_MODEL_CATALOG.map((model) => [model.id, model]));
   let mutated = false;
 
   const nextModels = providerConfig.models.map((model) => {
-    const raw = model as ModelDefinitionDraft;
-    const catalogEntry = catalog.get(raw.id);
+    const catalogEntry = catalog.get(model.id);
     if (!catalogEntry) {
       return model;
     }
+    const hasPreviousBundledMetadata = isPreviousBundledMetadataSnapshot(model);
+    const patched: Partial<ModelDefinitionConfig> = {};
 
-    let modelMutated = false;
-    const patched: Record<string, unknown> = {};
-
-    // Hydrate contextWindow from catalog when missing or not a positive number.
-    if (!isPositiveNumber(raw.contextWindow) && isPositiveNumber(catalogEntry.contextWindow)) {
-      patched.contextWindow = catalogEntry.contextWindow;
-      modelMutated = true;
+    for (const key of ["contextWindow", "maxTokens"] as const) {
+      if (
+        (!isPositiveNumber(model[key]) ||
+          (hasPreviousBundledMetadata && model[key] !== catalogEntry[key])) &&
+        isPositiveNumber(catalogEntry[key])
+      ) {
+        patched[key] = catalogEntry[key];
+      }
     }
 
-    // Hydrate maxTokens from catalog when missing or not a positive number.
-    if (!isPositiveNumber(raw.maxTokens) && isPositiveNumber(catalogEntry.maxTokens)) {
-      patched.maxTokens = catalogEntry.maxTokens;
-      modelMutated = true;
-    }
-
-    // Hydrate cost from catalog when missing or when all fields are zero/absent.
-    if (!hasCostValues(raw.cost) && hasCostValues(catalogEntry.cost)) {
+    if (
+      (!hasCostValues(model.cost) || hasPreviousBundledMetadata) &&
+      hasCostValues(catalogEntry.cost) &&
+      !hasSameCost(model.cost, catalogEntry.cost)
+    ) {
       patched.cost = catalogEntry.cost;
-      modelMutated = true;
     }
 
-    if (!modelMutated) {
+    if (Object.keys(patched).length === 0) {
       return model;
     }
 
     mutated = true;
-    return { ...raw, ...patched };
+    return { ...model, ...patched };
   });
 
   if (!mutated) {
     return providerConfig;
   }
 
-  return { ...providerConfig, models: nextModels as ModelDefinitionConfig[] };
-}
-
-export function resolveThinkingProfile(params: { provider: string; modelId: string }) {
-  return params.provider.trim().toLowerCase() === "deepseek"
-    ? resolveDeepSeekV4ThinkingProfile(params.modelId)
-    : null;
+  return { ...providerConfig, models: nextModels };
 }

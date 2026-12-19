@@ -1,84 +1,39 @@
-// Persists restart sentinel state that coordinates deferred restarts.
-import { readFile, rm } from "node:fs/promises";
-import path from "node:path";
-import { isRecord as isPlainRecord } from "@openclaw/normalization-core/record-coerce";
+import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { formatCliCommand } from "../cli/command-format.js";
-import { resolveStateDir } from "../config/paths.js";
-import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
+import { executeExistingOpenClawStateRead } from "../state/openclaw-state-db-readonly.js";
+import type { OpenClawStateReadCommand } from "../state/openclaw-state-read.types.js";
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import type { OpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.types.js";
 import {
-  openOpenClawStateDatabase,
-  runOpenClawStateWriteTransaction,
-} from "../state/openclaw-state-db.js";
-import { resolveRuntimeServiceVersion } from "../version.js";
-import {
-  executeSqliteQuerySync,
-  executeSqliteQueryTakeFirstSync,
-  getNodeSqliteKysely,
-} from "./kysely-sync.js";
+  executeOpenClawStateWorker,
+  runOpenClawStateWorkerOperation,
+} from "../state/openclaw-state-worker-store.js";
+import { resolveRuntimeServiceCommit, resolveRuntimeServiceVersion } from "../version.js";
+import { formatErrorMessage } from "./errors.js";
+import { resolveOpenClawPackageRoot } from "./openclaw-root.js";
+import type { RestartSentinelPayload } from "./restart-sentinel-codec.js";
+import type {
+  ManagedHandoffSentinelIdentity,
+  ManagedHandoffSentinelOutcome,
+  ManagedHandoffSentinelOutcomeResult,
+  RestartSentinel,
+  RestartSentinelRowState,
+} from "./restart-sentinel-store.js";
+import type { RestartSentinelWorkerOperations } from "./restart-sentinel.worker-contract.js";
+import { createSqliteWorkerWriteAdmission } from "./sqlite-worker-store.js";
+import { resolveUpdateInstallRoot, updateInstallRootsMatch } from "./update-install-root.js";
 
-export type RestartSentinelLog = {
-  stdoutTail?: string | null;
-  stderrTail?: string | null;
-  exitCode?: number | null;
+export type { RestartSentinelPayload } from "./restart-sentinel-codec.js";
+
+export type VerifiedGitUpdateReceipt = {
+  root: string;
+  sha: string;
+  upstreamRef?: string;
+  installedAtMs: number;
 };
 
-export type RestartSentinelStep = {
-  name: string;
-  command: string;
-  cwd?: string | null;
-  durationMs?: number | null;
-  log?: RestartSentinelLog | null;
-};
-
-export type RestartSentinelStats = {
-  mode?: string;
-  root?: string;
-  requiresRestart?: boolean;
-  handoffId?: string;
-  before?: Record<string, unknown> | null;
-  after?: Record<string, unknown> | null;
-  steps?: RestartSentinelStep[];
-  reason?: string | null;
-  durationMs?: number | null;
-};
-
-export type RestartSentinelContinuation =
-  | {
-      kind: "systemEvent";
-      text: string;
-    }
-  | {
-      kind: "agentTurn";
-      message: string;
-    };
-
-export type RestartSentinelPayload = {
-  kind: "config-apply" | "config-auto-recovery" | "config-patch" | "update" | "restart";
-  status: "ok" | "error" | "skipped";
-  ts: number;
-  sessionKey?: string;
-  /** Delivery context captured at restart time to ensure channel routing survives restart. */
-  deliveryContext?: {
-    channel?: string;
-    to?: string;
-    accountId?: string;
-  };
-  /** Thread ID for reply threading (e.g., Slack thread_ts). */
-  threadId?: string;
-  message?: string | null;
-  continuation?: RestartSentinelContinuation | null;
-  doctorHint?: string | null;
-  stats?: RestartSentinelStats | null;
-};
-
-export type RestartSentinel = {
-  version: 1;
-  payload: RestartSentinelPayload;
-};
-
-const RESTART_SENTINEL_KEY = "current";
-const LEGACY_RESTART_SENTINEL_FILENAME = "restart-sentinel.json";
-type GatewayRestartSentinelDatabase = Pick<OpenClawStateKyselyDatabase, "gateway_restart_sentinel">;
+const sentinelLog = createSubsystemLogger("restart-sentinel");
 
 export function formatDoctorNonInteractiveHint(
   env: Record<string, string | undefined> = process.env as Record<string, string | undefined>,
@@ -89,237 +44,300 @@ export function formatDoctorNonInteractiveHint(
   )} in a terminal or approvals-capable OpenClaw surface.`;
 }
 
+async function runRestartSentinelOperation<Key extends keyof RestartSentinelWorkerOperations>(
+  command: { type: Key; input: RestartSentinelWorkerOperations[Key]["input"] },
+  context: OpenClawStateWorkerContext,
+  assertProducerCurrent?: () => void,
+  existingOnly = false,
+): Promise<RestartSentinelWorkerOperations[Key]["output"]> {
+  const captured = structuredClone(command);
+  const assertCurrent = () => {
+    context.admission.assertCurrent();
+    assertProducerCurrent?.();
+  };
+  try {
+    const result = await runOpenClawStateWorkerOperation(
+      context,
+      async (scope) => ({ value: await scope.execute(captured) }),
+      {
+        existingOnly,
+        assertCurrent,
+        createAdmission: createSqliteWorkerWriteAdmission(assertCurrent, [
+          context.admission.databasePath,
+        ]),
+      },
+    );
+    context.admission.assertCurrent();
+    if (!result) {
+      throw new Error("Restart sentinel database is unavailable");
+    }
+    return result.value;
+  } catch (error) {
+    context.admission.assertCurrent();
+    throw error;
+  }
+}
+
+export async function inspectManagedHandoffSentinel(
+  input: ManagedHandoffSentinelIdentity,
+  env: NodeJS.ProcessEnv = process.env,
+  assertCurrent?: () => void,
+): Promise<{ sentinel: RestartSentinel | null; revision: number | null }> {
+  const context = captureOpenClawStateWorkerContext({ env });
+  assertCurrent?.();
+  const reply = await executeExistingOpenClawStateRead(
+    { env: context.environment, path: context.admission.databasePath },
+    { type: "restartSentinel.managedHandoffInspect", input: { ...input } },
+    { context, current: true },
+  );
+  context.admission.assertCurrent();
+  assertCurrent?.();
+  if (!reply) {
+    throw new Error("Managed handoff sentinel inspection is unavailable");
+  }
+  return reply.snapshot;
+}
+
+export function recordManagedHandoffSentinelOutcome(
+  input: ManagedHandoffSentinelOutcome,
+  env: NodeJS.ProcessEnv,
+  assertCurrent: () => void,
+): Promise<ManagedHandoffSentinelOutcomeResult> {
+  return runRestartSentinelOperation(
+    { type: "restartSentinel.managedHandoffOutcome", input },
+    captureOpenClawStateWorkerContext({ env }),
+    assertCurrent,
+    true,
+  );
+}
+
 export async function writeRestartSentinel(
   payload: RestartSentinelPayload,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<void> {
-  const updatedAtMs = Date.now();
-  runOpenClawStateWriteTransaction(
-    ({ db }) => {
-      const stateDb = getNodeSqliteKysely<GatewayRestartSentinelDatabase>(db);
-      executeSqliteQuerySync(
-        db,
-        stateDb
-          .insertInto("gateway_restart_sentinel")
-          .values({
-            sentinel_key: RESTART_SENTINEL_KEY,
-            version: 1,
-            kind: payload.kind,
-            status: payload.status,
-            ts: payload.ts,
-            session_key: payload.sessionKey ?? null,
-            thread_id: payload.threadId ?? null,
-            delivery_channel: payload.deliveryContext?.channel ?? null,
-            delivery_to: payload.deliveryContext?.to ?? null,
-            delivery_account_id: payload.deliveryContext?.accountId ?? null,
-            message: payload.message ?? null,
-            continuation_json: payload.continuation ? JSON.stringify(payload.continuation) : null,
-            doctor_hint: payload.doctorHint ?? null,
-            stats_json: payload.stats ? JSON.stringify(payload.stats) : null,
-            payload_json: JSON.stringify(payload),
-            updated_at_ms: updatedAtMs,
-          })
-          .onConflict((conflict) =>
-            conflict.column("sentinel_key").doUpdateSet({
-              version: (eb) => eb.ref("excluded.version"),
-              kind: (eb) => eb.ref("excluded.kind"),
-              status: (eb) => eb.ref("excluded.status"),
-              ts: (eb) => eb.ref("excluded.ts"),
-              session_key: (eb) => eb.ref("excluded.session_key"),
-              thread_id: (eb) => eb.ref("excluded.thread_id"),
-              delivery_channel: (eb) => eb.ref("excluded.delivery_channel"),
-              delivery_to: (eb) => eb.ref("excluded.delivery_to"),
-              delivery_account_id: (eb) => eb.ref("excluded.delivery_account_id"),
-              message: (eb) => eb.ref("excluded.message"),
-              continuation_json: (eb) => eb.ref("excluded.continuation_json"),
-              doctor_hint: (eb) => eb.ref("excluded.doctor_hint"),
-              stats_json: (eb) => eb.ref("excluded.stats_json"),
-              payload_json: (eb) => eb.ref("excluded.payload_json"),
-              updated_at_ms: (eb) => eb.ref("excluded.updated_at_ms"),
-            }),
-          ),
-      );
-    },
-    { env },
+  assertProducerCurrent?: () => void,
+): Promise<RestartSentinel> {
+  return runRestartSentinelOperation(
+    { type: "restartSentinel.write", input: payload },
+    captureOpenClawStateWorkerContext({ env }),
+    assertProducerCurrent,
   );
-  await removeLegacyRestartSentinel(env);
 }
 
-function cloneRestartSentinelPayload(payload: RestartSentinelPayload): RestartSentinelPayload {
-  return structuredClone(payload);
+export async function writeRestartSentinelIfUnchanged(params: {
+  payload: RestartSentinelPayload;
+  expectedRevision: number | null;
+  isCurrent: () => boolean;
+}): Promise<RestartSentinel | null> {
+  const retired = new Error("Restart sentinel producer retired");
+  try {
+    return await runRestartSentinelOperation(
+      {
+        type: "restartSentinel.writeIfUnchanged",
+        input: { payload: params.payload, expectedRevision: params.expectedRevision },
+      },
+      captureOpenClawStateWorkerContext(),
+      () => {
+        if (!params.isCurrent()) {
+          throw retired;
+        }
+      },
+    );
+  } catch (error) {
+    if (error === retired) {
+      return null;
+    }
+    throw error;
+  }
 }
 
-async function rewriteRestartSentinel(
-  rewrite: (payload: RestartSentinelPayload) => RestartSentinelPayload | null,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<RestartSentinel | null> {
-  const current = await readRestartSentinel(env);
-  if (!current) {
-    return null;
+export async function readRestartSentinelSnapshot(env: NodeJS.ProcessEnv = process.env): Promise<{
+  sentinel: RestartSentinel | null;
+  revision: number | null;
+}> {
+  const reply = await readSentinelState(
+    { type: "restartSentinel.snapshot", input: undefined },
+    captureOpenClawStateWorkerContext({ env }),
+  );
+  if (!reply) {
+    throw new Error("Restart sentinel snapshot unavailable");
   }
-  const nextPayload = rewrite(cloneRestartSentinelPayload(current.payload));
-  if (!nextPayload) {
-    return null;
-  }
-  await writeRestartSentinel(nextPayload, env);
-  return {
-    version: 1,
-    payload: nextPayload,
-  };
+  return reply.snapshot;
 }
 
 export async function finalizeUpdateRestartSentinelRunningVersion(
   version = resolveRuntimeServiceVersion(process.env),
   env: NodeJS.ProcessEnv = process.env,
+  commit = resolveRuntimeServiceCommit(),
+  runningRoot?: string | null,
 ): Promise<RestartSentinel | null> {
-  return await rewriteRestartSentinel((payload) => {
-    if (payload.kind !== "update") {
-      return null;
+  const context = captureOpenClawStateWorkerContext({ env });
+  const snapshot = await readCurrentRestartSentinel(() => context, false);
+  if (!snapshot || snapshot.payload.kind !== "update") {
+    return null;
+  }
+  const snapshotRoot = snapshot.payload.stats?.root;
+  const expectedRoot = snapshotRoot === undefined ? null : resolveUpdateInstallRoot(snapshotRoot);
+  const discoveredRoot = expectedRoot
+    ? (runningRoot ??
+      (await resolveOpenClawPackageRoot({
+        moduleUrl: import.meta.url,
+        argv1: process.argv[1],
+      })))
+    : null;
+  const actualRoot = discoveredRoot
+    ? expectedRoot && updateInstallRootsMatch(expectedRoot, discoveredRoot)
+      ? expectedRoot
+      : resolveUpdateInstallRoot(discoveredRoot)
+    : null;
+
+  const finalized = await runRestartSentinelOperation(
+    {
+      type: "restartSentinel.finalize",
+      input: { expectedRevision: snapshot.revision, version, commit, expectedRoot, actualRoot },
+    },
+    context,
+  );
+  if (finalized.installReceipt) {
+    try {
+      await runRestartSentinelOperation(
+        { type: "restartSentinel.recordInstall", input: finalized.installReceipt },
+        context,
+      );
+    } catch (error) {
+      sentinelLog.warn(`Failed to record update install history: ${formatErrorMessage(error)}`);
     }
-    const stats = payload.stats ? { ...payload.stats } : {};
-    const after = isPlainRecord(stats.after) ? { ...stats.after } : {};
-    if (after.version === version) {
-      return null;
-    }
-    after.version = version;
-    stats.after = after;
-    return {
-      ...payload,
-      stats,
-    };
-  }, env);
+  }
+  return finalized.sentinel;
 }
 
 export async function markUpdateRestartSentinelFailure(
   reason: string,
   env: NodeJS.ProcessEnv = process.env,
+  expectedOwner?: { runId?: string; handoffId?: string },
 ): Promise<RestartSentinel | null> {
-  return await rewriteRestartSentinel((payload) => {
-    if (payload.kind !== "update") {
-      return null;
+  return runRestartSentinelOperation(
+    { type: "restartSentinel.markFailure", input: { reason, expectedOwner } },
+    captureOpenClawStateWorkerContext({ env }),
+  );
+}
+
+export async function clearRestartSentinelIfRevision(
+  expectedRevision: number,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  return runRestartSentinelOperation(
+    { type: "restartSentinel.clear", input: expectedRevision },
+    captureOpenClawStateWorkerContext({ env }),
+  );
+}
+
+async function readSentinelState<
+  Command extends Extract<
+    OpenClawStateReadCommand,
+    {
+      type:
+        | "restartSentinel.current"
+        | "restartSentinel.snapshot"
+        | "restartSentinel.installReceipt";
     }
-    const payloadWithoutContinuation = { ...payload };
-    delete payloadWithoutContinuation.continuation;
-    const stats = payload.stats ? { ...payload.stats } : {};
-    stats.reason = reason;
-    return {
-      ...payloadWithoutContinuation,
-      status: "error",
-      stats,
-    };
-  }, env);
+  >,
+>(command: Command, context: OpenClawStateWorkerContext, existingOnly = false) {
+  if (!existingOnly) {
+    await executeOpenClawStateWorker(context, { type: "restartSentinel.admit", input: undefined });
+  }
+  const reply = await executeExistingOpenClawStateRead(
+    { env: context.environment, path: context.admission.databasePath },
+    command,
+    { context },
+  );
+  context.admission.assertCurrent();
+  return reply;
 }
 
-export async function clearRestartSentinel(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+function currentSentinel(current: RestartSentinelRowState | undefined): RestartSentinel | null {
+  if (current?.kind === "invalid") {
+    sentinelLog.warn("Ignoring invalid typed restart sentinel row");
+  }
+  return current?.kind === "valid" ? current.sentinel : null;
+}
+
+async function readCurrentRestartSentinel(
+  resolveContext: () => OpenClawStateWorkerContext,
+  existingOnly: boolean,
+  action: "read" | "check" = "read",
+): Promise<RestartSentinel | null> {
   try {
-    runOpenClawStateWriteTransaction(
-      ({ db }) => {
-        const stateDb = getNodeSqliteKysely<GatewayRestartSentinelDatabase>(db);
-        executeSqliteQuerySync(
-          db,
-          stateDb
-            .deleteFrom("gateway_restart_sentinel")
-            .where("sentinel_key", "=", RESTART_SENTINEL_KEY),
-        );
-      },
-      { env },
+    const reply = await readSentinelState(
+      { type: "restartSentinel.current", input: undefined },
+      resolveContext(),
+      existingOnly,
     );
-  } catch {}
-  await removeLegacyRestartSentinel(env);
+    return currentSentinel(reply?.state);
+  } catch (err) {
+    sentinelLog.warn(`Failed to ${action} restart sentinel: ${formatErrorMessage(err)}`);
+    return null;
+  }
 }
 
-function resolveLegacyRestartSentinelPath(env: NodeJS.ProcessEnv): string {
-  return path.join(resolveStateDir(env), LEGACY_RESTART_SENTINEL_FILENAME);
-}
-
-async function removeLegacyRestartSentinel(env: NodeJS.ProcessEnv): Promise<void> {
-  try {
-    await rm(resolveLegacyRestartSentinelPath(env), { force: true });
-  } catch {}
-}
-
-async function importLegacyRestartSentinel(
+export function readRestartSentinel(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<RestartSentinel | null> {
-  const legacyPath = resolveLegacyRestartSentinelPath(env);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await readFile(legacyPath, "utf-8")) as unknown;
-  } catch {
-    return null;
-  }
-  if (!isPlainRecord(parsed) || parsed.version !== 1 || !isPlainRecord(parsed.payload)) {
-    await removeLegacyRestartSentinel(env);
-    return null;
-  }
-  const payload = parsed.payload as RestartSentinelPayload;
-  await writeRestartSentinel(payload, env);
-  await removeLegacyRestartSentinel(env);
-  return { version: 1, payload };
+  return readCurrentRestartSentinel(() => captureOpenClawStateWorkerContext({ env }), false);
 }
 
-export function buildRestartSuccessContinuation(params: {
-  sessionKey?: string;
-  continuationMessage?: string | null;
-}): RestartSentinelContinuation | null {
-  const message = params.continuationMessage?.trim();
-  if (message) {
-    return { kind: "agentTurn", message };
-  }
-  return null;
-}
-
-export async function readRestartSentinel(
+export function readRestartSentinelReadOnly(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<RestartSentinel | null> {
+  return readCurrentRestartSentinel(() => captureOpenClawStateWorkerContext({ env }), true);
+}
+
+async function readUpdateInstallReceiptPayload(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<RestartSentinelPayload | null> {
   try {
-    const database = openOpenClawStateDatabase({ env });
-    const stateDb = getNodeSqliteKysely<GatewayRestartSentinelDatabase>(database.db);
-    const row = executeSqliteQueryTakeFirstSync(
-      database.db,
-      stateDb
-        .selectFrom("gateway_restart_sentinel")
-        .select(["version", "payload_json"])
-        .where("sentinel_key", "=", RESTART_SENTINEL_KEY),
+    const reply = await readSentinelState(
+      { type: "restartSentinel.installReceipt", input: undefined },
+      captureOpenClawStateWorkerContext({ env }),
     );
-    if (!row) {
-      return await importLegacyRestartSentinel(env);
-    }
-    let payload: RestartSentinelPayload | undefined;
-    try {
-      payload = JSON.parse(row.payload_json) as RestartSentinelPayload | undefined;
-    } catch {
-      await clearRestartSentinel(env);
-      return null;
-    }
-    if (row.version !== 1 || !payload) {
-      await clearRestartSentinel(env);
-      return null;
-    }
-    return { version: 1, payload };
-  } catch {
+    return reply?.sentinel?.payload ?? null;
+  } catch (err) {
+    sentinelLog.warn(`Failed to read update install receipt: ${formatErrorMessage(err)}`);
     return null;
   }
+}
+
+export async function readVerifiedGitUpdateReceipt(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<VerifiedGitUpdateReceipt | null> {
+  const payload = await readUpdateInstallReceiptPayload(env);
+  if (payload?.kind !== "update" || payload.stats?.mode !== "git" || !payload.stats.after) {
+    return null;
+  }
+  const root = payload.stats.root?.trim() ?? "";
+  const sha = typeof payload.stats.after.sha === "string" ? payload.stats.after.sha.trim() : "";
+  if (!root || !sha) {
+    return null;
+  }
+  const upstreamRef =
+    typeof payload.stats.after.upstreamRef === "string"
+      ? payload.stats.after.upstreamRef.trim()
+      : "";
+  return {
+    root,
+    sha,
+    ...(upstreamRef ? { upstreamRef } : {}),
+    installedAtMs: payload.ts,
+  };
 }
 
 export async function hasRestartSentinel(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-  try {
-    const database = openOpenClawStateDatabase({ env });
-    const stateDb = getNodeSqliteKysely<GatewayRestartSentinelDatabase>(database.db);
-    const row = executeSqliteQueryTakeFirstSync(
-      database.db,
-      stateDb
-        .selectFrom("gateway_restart_sentinel")
-        .select("sentinel_key")
-        .where("sentinel_key", "=", RESTART_SENTINEL_KEY),
-    );
-    if (row) {
-      return true;
-    }
-    return Boolean(await importLegacyRestartSentinel(env));
-  } catch {
-    return false;
-  }
+  return (
+    (await readCurrentRestartSentinel(
+      () => captureOpenClawStateWorkerContext({ env }),
+      false,
+      "check",
+    )) !== null
+  );
 }
 
 export function formatRestartSentinelMessage(payload: RestartSentinelPayload): string {
@@ -341,19 +359,15 @@ export function formatRestartSentinelMessage(payload: RestartSentinelPayload): s
   return lines.join("\n");
 }
 
-function isRestartRequiredConfigWriteSentinel(payload: RestartSentinelPayload): boolean {
-  return (
-    (payload.kind === "config-apply" || payload.kind === "config-patch") &&
-    payload.status === "ok" &&
-    payload.stats?.requiresRestart === true
-  );
-}
-
 export function summarizeRestartSentinel(payload: RestartSentinelPayload): string {
   if (payload.kind === "config-auto-recovery") {
     return "Gateway auto-recovery";
   }
-  if (isRestartRequiredConfigWriteSentinel(payload)) {
+  if (
+    (payload.kind === "config-apply" || payload.kind === "config-patch") &&
+    payload.status === "ok" &&
+    payload.stats?.requiresRestart === true
+  ) {
     const mode = payload.stats?.mode ? ` (${payload.stats.mode})` : "";
     return `Gateway restart required${mode}`.trim();
   }
@@ -372,5 +386,5 @@ export function trimLogTail(input?: string | null, maxChars = 8000) {
   if (text.length <= maxChars) {
     return text;
   }
-  return `…${text.slice(text.length - maxChars)}`;
+  return `…${sliceUtf16Safe(text, text.length - maxChars)}`;
 }

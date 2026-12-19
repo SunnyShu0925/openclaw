@@ -1,17 +1,18 @@
-// Vitest harness for daemon lifecycle-core service and runtime dependencies.
 import { vi } from "vitest";
 import type { GatewayService } from "../../../daemon/service.js";
 import type { MockFn } from "../../../test-utils/vitest-mock-fn.js";
 import { createCliRuntimeCapture } from "../../test-runtime-capture.js";
+import type { runServiceRestart } from "../lifecycle-core.js";
 
 const lifecycleRuntimeCapture = createCliRuntimeCapture();
-export const runtimeLogs = lifecycleRuntimeCapture.runtimeLogs;
+export const lifecycleRuntimeLogs = lifecycleRuntimeCapture.runtimeLogs;
 type LifecycleRuntimeHarness = typeof lifecycleRuntimeCapture.defaultRuntime;
 
 type LifecycleServiceHarness = GatewayService & {
   stage: MockFn<GatewayService["stage"]>;
   install: MockFn<GatewayService["install"]>;
   uninstall: MockFn<GatewayService["uninstall"]>;
+  start: MockFn<GatewayService["start"]>;
   stop: MockFn<GatewayService["stop"]>;
   isLoaded: MockFn<GatewayService["isLoaded"]>;
   readCommand: MockFn<GatewayService["readCommand"]>;
@@ -19,7 +20,20 @@ type LifecycleServiceHarness = GatewayService & {
   restart: MockFn<GatewayService["restart"]>;
 };
 
-export const defaultRuntime: LifecycleRuntimeHarness = lifecycleRuntimeCapture.defaultRuntime;
+export const lifecycleTestRuntime: LifecycleRuntimeHarness = lifecycleRuntimeCapture.defaultRuntime;
+
+export function createGatewayServiceRunArgs(
+  readDriftContext?: Parameters<typeof runServiceRestart>[0]["readDriftContext"],
+) {
+  return {
+    serviceNoun: "Gateway",
+    service,
+    renderStartHints: () => [],
+    renderFailureHints: () => [],
+    opts: { json: true as const },
+    readDriftContext,
+  };
+}
 
 export const service: LifecycleServiceHarness = {
   label: "TestService",
@@ -28,6 +42,7 @@ export const service: LifecycleServiceHarness = {
   stage: vi.fn(),
   install: vi.fn(),
   uninstall: vi.fn(),
+  start: vi.fn(),
   stop: vi.fn(),
   isLoaded: vi.fn(),
   readCommand: vi.fn(),
@@ -43,6 +58,7 @@ export function resetLifecycleServiceMocks() {
   service.stage.mockReset();
   service.install.mockReset();
   service.uninstall.mockReset();
+  service.start.mockReset();
   service.stop.mockReset();
   service.isLoaded.mockReset();
   service.readCommand.mockReset();
@@ -50,9 +66,10 @@ export function resetLifecycleServiceMocks() {
   service.restart.mockReset();
   service.isLoaded.mockResolvedValue(true);
   service.readCommand.mockResolvedValue({ programArguments: [], environment: {} });
-  service.readRuntime.mockResolvedValue({ status: "running" });
+  service.readRuntime.mockResolvedValue({ status: "stopped" });
   service.stop.mockResolvedValue(undefined);
   service.uninstall.mockResolvedValue(undefined);
+  service.start.mockResolvedValue(undefined);
   service.restart.mockResolvedValue({ outcome: "completed" });
 }
 

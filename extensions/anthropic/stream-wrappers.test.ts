@@ -1,132 +1,105 @@
-// Anthropic tests cover stream wrappers plugin behavior.
+import { configureAiTransportHost, getAiTransportHost } from "@openclaw/ai";
+import { calculateUsageCost } from "@openclaw/llm-core";
+import { expectDefined } from "@openclaw/normalization-core";
 import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { useProviderCatalogMetadata } from "openclaw/plugin-sdk/plugin-test-runtime";
+import { resolveProviderEndpoint } from "openclaw/plugin-sdk/provider-model-shared";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { makeModel } from "./model-contract-cases.test-support.js";
 import {
-  testing,
   createAnthropicBetaHeadersWrapper,
   createAnthropicFastModeWrapper,
-  createAnthropicServiceTierWrapper,
-  createAnthropicThinkingPrefillWrapper,
   resolveAnthropicBetas,
   resolveAnthropicFastMode,
   wrapAnthropicProviderStream,
 } from "./stream-wrappers.js";
 
+useProviderCatalogMetadata(new URL(".", import.meta.url), new URL("../google/", import.meta.url));
+
 const CONTEXT_1M_BETA = "context-1m-2025-08-07";
 const OAUTH_BETA = "oauth-2025-04-20";
-const DEFAULT_BETA_HEADER =
-  "fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14";
-const OAUTH_BETA_HEADER = `claude-code-20250219,${OAUTH_BETA},${DEFAULT_BETA_HEADER}`;
+const standardCost = { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 };
+const fastCost = { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 };
+const initialTransportHost = getAiTransportHost();
 
-function runWrapper(apiKey: string | undefined): Record<string, string> | undefined {
-  const captured: { headers?: Record<string, string> } = {};
-  const base: StreamFn = (_model, _context, options) => {
-    captured.headers = options?.headers;
-    return {} as never;
-  };
-  const wrapper = createAnthropicBetaHeadersWrapper(base, [CONTEXT_1M_BETA]);
-  void wrapper(
-    { provider: "anthropic", id: "claude-opus-4-6" } as never,
-    {} as never,
-    { apiKey } as never,
-  );
-  return captured.headers;
-}
+beforeAll(() => {
+  configureAiTransportHost({
+    ...initialTransportHost,
+    resolveProviderRequestCapabilities: (input) => ({
+      ...initialTransportHost.resolveProviderRequestCapabilities(input),
+      endpointClass: resolveProviderEndpoint(input.baseUrl).endpointClass,
+      allowsAnthropicServiceTier: input.provider === "anthropic",
+    }),
+  });
+});
 
-function createPayloadCapturingBaseStream(captured: {
+afterAll(() => configureAiTransportHost(initialTransportHost));
+
+type Captured = {
   headers?: Record<string, string>;
+  model?: Parameters<StreamFn>[0];
   payload?: Record<string, unknown>;
-}): StreamFn {
-  return (model, _context, options) => {
-    captured.headers = options?.headers;
-    const payload = {} as Record<string, unknown>;
-    options?.onPayload?.(payload as never, model as never);
-    captured.payload = payload;
+};
+type WrapperFactory = (base: StreamFn) => StreamFn | undefined;
+function captureStream({
+  wrap,
+  model = {},
+  options = {},
+  extraParams = {},
+  payload = {},
+}: {
+  wrap?: WrapperFactory;
+  model?: Partial<Parameters<StreamFn>[0]>;
+  options?: Parameters<StreamFn>[2];
+  extraParams?: Record<string, unknown>;
+  payload?: Record<string, unknown>;
+} = {}) {
+  const captured: Captured = {};
+  const base: StreamFn = (target, _context, opts) => {
+    Object.assign(captured, { headers: opts?.headers, model: target, payload });
+    opts?.onPayload?.(payload as never, target);
     return {} as never;
   };
-}
-
-function runComposedAnthropicProviderStream(apiKey: string, modelId = "claude-sonnet-4-6") {
-  const captured: { headers?: Record<string, string>; payload?: Record<string, unknown> } = {};
-  const wrapped = wrapAnthropicProviderStream({
-    streamFn: createPayloadCapturingBaseStream(captured),
-    modelId,
-    extraParams: { context1m: true, serviceTier: "auto" },
-  } as never);
-
-  void wrapped?.(
-    { provider: "anthropic", api: "anthropic-messages", id: modelId } as never,
-    {} as never,
-    { apiKey } as never,
-  );
+  const target = { ...makeModel("claude-sonnet-4-6"), ...model };
+  const wrapper = wrap
+    ? wrap(base)
+    : wrapAnthropicProviderStream({
+        streamFn: base,
+        modelId: target.id,
+        extraParams,
+      } as never);
+  void wrapper?.(target, {} as never, options);
   return captured;
 }
 
-function runPayloadWrapper(
+function runNativeFastModeWrapper(
   params: {
     apiKey?: string;
-    provider?: string;
-    api?: string;
     baseUrl?: string;
-  },
-  createWrapper: (base: StreamFn) => StreamFn,
-): Record<string, unknown> | undefined {
-  const captured: { payload?: Record<string, unknown> } = {};
-  const wrapper = createWrapper(createPayloadCapturingBaseStream(captured));
-  void wrapper(
-    {
-      provider: params.provider ?? "anthropic",
-      api: params.api ?? "anthropic-messages",
+    enabled?: boolean;
+    headers?: Record<string, string>;
+    cost?: Parameters<StreamFn>[0]["cost"];
+  } = {},
+) {
+  return captureStream({
+    wrap: (base) => createAnthropicFastModeWrapper(base, params.enabled ?? true),
+    model: {
+      id: "claude-opus-5",
       baseUrl: params.baseUrl,
-      id: "claude-sonnet-4-6",
-    } as never,
-    {} as never,
-    { apiKey: params.apiKey } as never,
-  );
-  return captured.payload;
+      cost: params.cost ?? { ...standardCost },
+    },
+    options: { apiKey: params.apiKey ?? "sk-ant-api03-test-key", headers: params.headers },
+  });
 }
 
 describe("anthropic stream wrappers", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("strips legacy context-1m betas for Claude CLI or legacy token auth", () => {
-    const warn = vi.spyOn(testing.log, "warn").mockImplementation(() => undefined);
-    const headers = runWrapper("sk-ant-oat01-123");
-    expect(headers?.["anthropic-beta"]).toBeDefined();
-    expect(headers?.["anthropic-beta"]).toContain(OAUTH_BETA);
-    expect(headers?.["anthropic-beta"]).not.toContain(CONTEXT_1M_BETA);
-    expect(warn).not.toHaveBeenCalled();
-  });
-
-  it("strips legacy context-1m betas for API key auth", () => {
-    const warn = vi.spyOn(testing.log, "warn").mockImplementation(() => undefined);
-    const headers = runWrapper("sk-ant-api-123");
-    expect(headers?.["anthropic-beta"]).toBeDefined();
-    expect(headers?.["anthropic-beta"]).not.toContain(CONTEXT_1M_BETA);
-    expect(warn).not.toHaveBeenCalled();
-  });
-
-  it("skips service_tier for OAuth token in composed stream chain", () => {
-    const captured = runComposedAnthropicProviderStream("sk-ant-oat01-oauth-token");
-    expect(captured.headers?.["anthropic-beta"]).toBe(OAUTH_BETA_HEADER);
-    expect(captured.payload?.service_tier).toBeUndefined();
-  });
-
   it("composes the anthropic provider stream chain from extra params", () => {
-    const captured = runComposedAnthropicProviderStream("sk-ant-api-123");
-    expect(captured.headers?.["anthropic-beta"]).not.toContain(CONTEXT_1M_BETA);
+    const captured = captureStream({
+      extraParams: { context1m: true, serviceTier: "auto" },
+      options: { apiKey: "sk-ant-api-123" },
+    });
+    expect(captured.headers?.["anthropic-beta"] ?? "").not.toContain(CONTEXT_1M_BETA);
     expect(captured.payload).toMatchObject({ service_tier: "auto" });
-  });
-
-  it("does not emit the legacy context-1m beta from context1m or explicit config", () => {
-    expect(
-      resolveAnthropicBetas(
-        { context1m: true, anthropicBeta: [CONTEXT_1M_BETA, "files-api-2025-04-14"] },
-        "claude-sonnet-4-6",
-      ),
-    ).toEqual(["files-api-2025-04-14"]);
   });
 
   it("strips legacy context-1m beta from comma-separated string config", () => {
@@ -138,184 +111,153 @@ describe("anthropic stream wrappers", () => {
     ).toEqual(["files-api-2025-04-14"]);
   });
 
-  it("preserves OAuth-required betas when context1m is the only configured beta trigger", () => {
-    const captured: { headers?: Record<string, string> } = {};
-    const wrapped = wrapAnthropicProviderStream({
-      streamFn: createPayloadCapturingBaseStream(captured),
-      modelId: "claude-sonnet-4-6",
-      extraParams: { context1m: true },
-    } as never);
-
-    void wrapped?.(
-      { provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet-4-6" } as never,
-      {} as never,
-      { apiKey: "sk-ant-oat01-oauth-token" } as never,
-    );
-
-    expect(captured.headers?.["anthropic-beta"]).toContain(OAUTH_BETA);
-    expect(captured.headers?.["anthropic-beta"]).not.toContain(CONTEXT_1M_BETA);
-  });
-
-  it("uses Fable 5 identity boundaries for context1m beta wrapper activation", () => {
-    const fable5 = runComposedAnthropicProviderStream("sk-ant-oat01-oauth-token", "claude-fable-5");
-    const fable50 = runComposedAnthropicProviderStream(
-      "sk-ant-oat01-oauth-token",
-      "claude-fable-50",
-    );
-
-    expect(fable5.headers?.["anthropic-beta"]).toBe(OAUTH_BETA_HEADER);
-    expect(fable50.headers?.["anthropic-beta"]).toBeUndefined();
-  });
-
-  it("preserves OAuth-required betas when legacy context-1m is the only configured beta", () => {
-    const captured: { headers?: Record<string, string> } = {};
-    const wrapped = wrapAnthropicProviderStream({
-      streamFn: createPayloadCapturingBaseStream(captured),
-      modelId: "claude-sonnet-4-6",
+  it.each(["provider", "beta"] as const)("preserves OAuth betas in the %s wrapper", (wrapper) => {
+    const captured = captureStream({
+      wrap:
+        wrapper === "beta"
+          ? (base) => createAnthropicBetaHeadersWrapper(base, [CONTEXT_1M_BETA])
+          : undefined,
       extraParams: { anthropicBeta: [CONTEXT_1M_BETA] },
-    } as never);
-
-    void wrapped?.(
-      { provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet-4-6" } as never,
-      {} as never,
-      { apiKey: "sk-ant-oat01-oauth-token" } as never,
-    );
+      options: { apiKey: "sk-ant-oat01-oauth-token" },
+    });
 
     expect(captured.headers?.["anthropic-beta"]).toContain(OAUTH_BETA);
     expect(captured.headers?.["anthropic-beta"]).not.toContain(CONTEXT_1M_BETA);
   });
 
-  it("ignores unresolved auto fast mode at the provider boundary", () => {
+  it("deduplicates beta headers once while preserving caller headers and first occurrence order", () => {
+    const streamingBeta = "fine-grained-tool-streaming-2025-05-14";
+    const thinkingBeta = "interleaved-thinking-2025-05-14";
+    const headers = { "Anthropic-Beta": `existing,${streamingBeta}`, "x-request": "unchanged" };
+    const betas = [thinkingBeta, "custom", "custom", CONTEXT_1M_BETA];
+    const model = makeModel("claude-sonnet-4-6");
+    let sentHeaders: Parameters<StreamFn>[2];
+    const stream = createAnthropicBetaHeadersWrapper((_model, _context, options) => {
+      sentHeaders = options;
+      return {} as never;
+    }, betas);
+    const add = vi.spyOn(Set.prototype, "add");
+    let additions: number;
+    try {
+      void stream(model, { messages: [] }, { headers });
+      additions = add.mock.calls.length;
+    } finally {
+      add.mockRestore();
+    }
+
+    expect(sentHeaders?.headers).toEqual({
+      "Anthropic-Beta": `existing,${streamingBeta},${thinkingBeta},custom`,
+      "x-request": "unchanged",
+    });
+    expect(headers["Anthropic-Beta"]).toBe(`existing,${streamingBeta}`);
+    expect(betas).toEqual([thinkingBeta, "custom", "custom", CONTEXT_1M_BETA]);
+    expect(additions).toBe(7);
+  });
+
+  it("leaves auto unresolved and falls back from Ultrafast to Fast at the provider boundary", () => {
     expect(resolveAnthropicFastMode({ fastMode: "auto" })).toBeUndefined();
+    expect(resolveAnthropicFastMode({ fastMode: "ultrafast" })).toBe(true);
+  });
+
+  it.each([true, false])(
+    "applies native Opus 5 fast mode and pricing only when enabled (%s)",
+    (enabled) => {
+      const captured = runNativeFastModeWrapper({
+        enabled,
+        baseUrl: enabled ? "https://api.anthropic.com" : undefined,
+        headers: enabled ? { "anthropic-beta": "files-api-2025-04-14" } : undefined,
+      });
+      expect([captured.headers, captured.payload, captured.model?.cost]).toEqual([
+        enabled ? { "anthropic-beta": "files-api-2025-04-14,fast-mode-2026-02-01" } : undefined,
+        enabled ? { speed: "fast" } : {},
+        enabled ? fastCost : standardCost,
+      ]);
+    },
+  );
+
+  it("prices fast-mode tiers and mixed cache writes without mutating standard pricing", () => {
+    const cost: Parameters<StreamFn>[0]["cost"] = {
+      ...standardCost,
+      tieredPricing: [
+        { range: [0, 200_000], ...standardCost },
+        { range: [200_000, Infinity], ...fastCost },
+      ],
+    };
+    const original = structuredClone(cost);
+    const captured = runNativeFastModeWrapper({ cost });
+    const pricedModel = expectDefined(captured.model, "fast-mode model");
+    const usageCost = calculateUsageCost(
+      { input: 1_000, output: 100, cacheRead: 250_000, cacheWrite: 20_000, cacheWrite1h: 5_000 },
+      pricedModel.cost,
+    );
+    expect(usageCost).toEqual({
+      input: 0.02,
+      output: 0.01,
+      cacheRead: 0.5,
+      cacheWrite: 0.575,
+      total: expect.closeTo(1.105, 10),
+    });
+    expect(cost).toEqual(original);
+  });
+
+  it.each([
+    { label: "OAuth", params: { apiKey: "sk-ant-oat01-test-token" } },
+    { label: "Vertex", params: { baseUrl: "https://us-east5-aiplatform.googleapis.com" } },
+  ])("does not send native fast mode over $label routes", ({ params }) => {
+    const captured = runNativeFastModeWrapper(params);
+
+    expect([captured.headers, captured.payload, captured.model?.cost.input]).toEqual([
+      undefined,
+      {},
+      5,
+    ]);
+  });
+
+  it("lets explicit service tier configuration override fast mode", () => {
+    const captured = captureStream({
+      extraParams: { fastMode: true, serviceTier: "standard_only" },
+      model: { id: "claude-opus-5" },
+      options: { apiKey: "sk-ant-api03-test-key" },
+    });
+
+    expect(captured.headers?.["anthropic-beta"] ?? "").not.toContain("fast-mode");
+    expect(captured.payload).toEqual({});
   });
 });
 
-describe("createAnthropicThinkingPrefillWrapper", () => {
-  function runThinkingPrefillWrapper(payload: Record<string, unknown>): Record<string, unknown> {
-    const wrapper = createAnthropicThinkingPrefillWrapper(((_model, _context, options) => {
-      options?.onPayload?.(payload as never, {} as never);
-      return {} as never;
-    }) as StreamFn);
-    void wrapper({ provider: "anthropic", api: "anthropic-messages" } as never, {} as never, {});
-    return payload;
-  }
-
-  it("removes trailing assistant prefill when extended thinking is enabled", () => {
-    const warn = vi.spyOn(testing.log, "warn").mockImplementation(() => undefined);
-    const payload = runThinkingPrefillWrapper({
+it("removes trailing assistant prefill when extended thinking is enabled", () => {
+  const { payload } = captureStream({
+    payload: {
       thinking: { type: "enabled", budget_tokens: 1024 },
       messages: [
         { role: "user", content: "Return JSON." },
         { role: "assistant", content: "{" },
       ],
-    });
-
-    expect(payload.messages).toEqual([{ role: "user", content: "Return JSON." }]);
-    expect(warn).toHaveBeenCalledOnce();
+    },
   });
 
-  it("keeps assistant prefill when thinking is disabled", () => {
-    const payload = runThinkingPrefillWrapper({
-      thinking: { type: "disabled" },
-      messages: [
-        { role: "user", content: "Return JSON." },
-        { role: "assistant", content: "{" },
-      ],
-    });
-
-    expect(payload.messages).toHaveLength(2);
-  });
-
-  it("keeps trailing assistant tool use turns", () => {
-    const payload = runThinkingPrefillWrapper({
-      thinking: { type: "adaptive" },
-      messages: [
-        { role: "user", content: "Read a file." },
-        { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "Read" }] },
-      ],
-    });
-
-    expect(payload.messages).toHaveLength(2);
-  });
+  expect(payload?.messages).toEqual([{ role: "user", content: "Return JSON." }]);
 });
 
-type ServiceTierWrapperParams = {
-  apiKey?: string;
-  provider?: string;
-  api?: string;
-  enabled?: boolean;
-  serviceTier?: "auto" | "standard_only";
-};
-
-const serviceTierWrapperCases: Array<{
-  name: string;
-  run: (params: ServiceTierWrapperParams) => Record<string, unknown> | undefined;
-}> = [
-  {
-    name: "fast mode",
-    run: (params) =>
-      runPayloadWrapper(params, (base) =>
-        createAnthropicFastModeWrapper(base, params.enabled ?? true),
-      ),
-  },
-  {
-    name: "explicit service tier",
-    run: (params) =>
-      runPayloadWrapper(params, (base) =>
-        createAnthropicServiceTierWrapper(base, params.serviceTier ?? "auto"),
-      ),
-  },
-];
-
 describe("Anthropic service_tier payload wrappers", () => {
-  it.each(serviceTierWrapperCases)("$name skips service_tier for OAuth token", ({ run }) => {
-    const payload = run({ apiKey: "sk-ant-oat01-test-token" });
-    expect(payload?.service_tier).toBeUndefined();
-  });
-
-  it.each(serviceTierWrapperCases)("$name injects service_tier for regular API keys", ({ run }) => {
-    const payload = run({ apiKey: "sk-ant-api03-test-key" });
-    expect(payload?.service_tier).toBe("auto");
-  });
-
-  it.each(serviceTierWrapperCases)(
-    "$name does not inject service_tier for non-anthropic provider",
-    ({ run }) => {
-      const payload = run({
-        apiKey: "sk-ant-api03-test-key",
-        provider: "openai",
-        api: "openai-completions",
-      });
-      expect(payload?.service_tier).toBeUndefined();
-    },
-  );
-
-  it("fast mode injects service_tier=standard_only when disabled for API keys", () => {
-    const payload = serviceTierWrapperCases[0].run({
-      apiKey: "sk-ant-api03-test-key",
-      enabled: false,
+  it("fast mode does not inject service_tier for non-anthropic provider", () => {
+    const { payload } = captureStream({
+      model: { provider: "openai", api: "openai-completions" },
+      options: { apiKey: "sk-ant-api03-test-key" },
+      wrap: (base) => createAnthropicFastModeWrapper(base, true),
     });
-    expect(payload?.service_tier).toBe("standard_only");
+    expect(payload?.service_tier).toBeUndefined();
   });
 
   it("fast mode resolves dynamic service_tier for each stream call", () => {
     let enabled = true;
-    const first = runPayloadWrapper({ apiKey: "sk-ant-api03-test-key" }, (base) =>
-      createAnthropicFastModeWrapper(base, () => enabled),
-    );
+    const run = () =>
+      captureStream({
+        options: { apiKey: "sk-ant-api03-test-key" },
+        wrap: (base) => createAnthropicFastModeWrapper(base, () => enabled),
+      }).payload;
+    const first = run();
     enabled = false;
-    const second = runPayloadWrapper({ apiKey: "sk-ant-api03-test-key" }, (base) =>
-      createAnthropicFastModeWrapper(base, () => enabled),
-    );
-    expect(first?.service_tier).toBe("auto");
-    expect(second?.service_tier).toBe("standard_only");
-  });
-
-  it("explicit service tier injects service_tier=standard_only for regular API keys", () => {
-    const payload = serviceTierWrapperCases[1].run({
-      apiKey: "sk-ant-api03-test-key",
-      serviceTier: "standard_only",
-    });
-    expect(payload?.service_tier).toBe("standard_only");
+    expect([first?.service_tier, run()?.service_tier]).toEqual(["auto", "standard_only"]);
   });
 });

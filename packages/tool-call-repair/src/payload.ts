@@ -1,385 +1,491 @@
-// Tool Call Repair module implements payload behavior.
+import { safeParseJsonRecord } from "@openclaw/normalization-core";
+import {
+  isOffsetInProtectedRanges,
+  type PlainTextToolCallNameMatcher,
+  type PlainTextToolCallParseOptions,
+  type PlainTextToolCallProtectedRangeResolver,
+} from "./contracts.js";
 import {
   consumeLineBreak,
+  consumeStructuralLineBreakAfterHorizontalWhitespace,
   END_TOOL_REQUEST,
-  findJsonObjectEnd,
   HARMONY_CALL_MARKER,
   HARMONY_CHANNEL_MARKER,
   HARMONY_MESSAGE_MARKER,
   isPlainTextToolNameChar,
+  scanJsonObject,
+  type JsonObjectScanState,
+  scanToolCallNameEnd,
+  scanXmlishToolCall,
   skipHorizontalWhitespace,
+  skipLineIndentation,
   skipWhitespace,
+  type StructuralLineBreakOptions,
+  utf8ByteLengthWithinLimit,
 } from "./grammar.js";
 
-/** Parsed standalone plain-text tool call block with source offsets for repair. */
 export type PlainTextToolCallBlock = {
-  /** Parsed JSON arguments object. */
   arguments: Record<string, unknown>;
-  /** Exclusive end offset of the parsed block. */
   end: number;
-  /** Tool name parsed from bracket, Harmony, or XML-ish syntax. */
   name: string;
-  /** Original text slice that produced this block. */
   raw: string;
-  /** Inclusive start offset of the parsed block. */
   start: number;
-};
-
-/** Parser limits and allowlist options for plain-text tool-call repair. */
-export type PlainTextToolCallParseOptions = {
-  /** Optional allowlist of tool names that may be repaired. */
-  allowedToolNames?: Iterable<string>;
-  /** Maximum JSON payload size accepted for one repaired call. */
-  maxPayloadBytes?: number;
 };
 
 const DEFAULT_MAX_PLAIN_TEXT_TOOL_PAYLOAD_BYTES = 256_000;
+const MAX_PLAIN_TEXT_TOOL_NAME_CHARS = 120;
+const HARMONY_CHANNELS = ["commentary", "analysis", "final"] as const;
+const PLAIN_TEXT_TOOL_CALL_CANDIDATE_RE =
+  /(?:^|[\r\n])[^\S\r\n]*(?:\[(?:tool:)?[A-Za-z0-9_-]+\]\s*(?:\{|<parameter=)|(?:<\|channel\|>)?(?:commentary|analysis|final)[ \t]+to=|<function=)/i;
 
-type PlainTextToolCallOpening = {
-  allowsOptionalXmlishClose?: boolean;
-  end: number;
-  name: string;
-  requiresClosing: boolean;
+export type PlainTextJsonToolCallSpan = { end: number; start: number };
+export type PlainTextJsonToolCallSyntax = "harmony" | "named-bracket" | "tool-bracket";
+export type PlainTextJsonToolCallState = JsonObjectScanState;
+export type PlainTextJsonToolCallCandidate = {
+  json?: PlainTextJsonToolCallState;
+  name: PlainTextJsonToolCallSpan;
+  nameComplete: boolean;
+  payload?: PlainTextJsonToolCallSpan;
+  syntax: PlainTextJsonToolCallSyntax;
+};
+export type PlainTextJsonToolCallScan =
+  | { at: number; candidate?: PlainTextJsonToolCallCandidate; kind: "invalid" }
+  | { candidate?: PlainTextJsonToolCallCandidate; kind: "prefix" }
+  | (PlainTextJsonToolCallCandidate & {
+      end: number;
+      kind: "complete";
+      nameComplete: true;
+      payload: PlainTextJsonToolCallSpan;
+    });
+
+type PlainTextToolCallScanBranches = {
+  json: PlainTextJsonToolCallScan;
+  matches: { json: boolean; xmlish: boolean };
+  xmlish: ReturnType<typeof scanXmlishToolCall>;
 };
 
-function parseBracketOpening(text: string, start: number): PlainTextToolCallOpening | null {
-  if (text[start] !== "[") {
-    return null;
-  }
-  let cursor = start + 1;
-  if (text.startsWith("tool:", cursor)) {
-    cursor += "tool:".length;
-    const nameStart = cursor;
-    while (isPlainTextToolNameChar(text[cursor])) {
-      cursor += 1;
-    }
-    if (cursor === nameStart || text[cursor] !== "]") {
-      return null;
-    }
-    return {
-      allowsOptionalXmlishClose: true,
-      end: cursor + 1,
-      name: text.slice(nameStart, cursor),
-      requiresClosing: false,
-    };
-  }
-  const nameStart = cursor;
-  while (isPlainTextToolNameChar(text[cursor])) {
-    cursor += 1;
-  }
-  if (cursor === nameStart || text[cursor] !== "]") {
-    return null;
-  }
-  const name = text.slice(nameStart, cursor);
-  cursor += 1;
-  cursor = skipHorizontalWhitespace(text, cursor);
-  const afterLineBreak = consumeLineBreak(text, cursor);
-  if (afterLineBreak === null) {
-    return null;
-  }
-  return { end: afterLineBreak, name, requiresClosing: true };
+export type PlainTextToolCallScan = PlainTextToolCallScanBranches &
+  (
+    | {
+        end: number;
+        kind: "complete";
+        next: number;
+        overCap: boolean;
+        payloadStart: number;
+        settled: boolean;
+      }
+    | {
+        completeEnd?: number;
+        kind: "prefix";
+        next: number;
+        overCap: boolean;
+        payloadStart?: number;
+      }
+    | {
+        at: number;
+        kind: "invalid";
+        next: number;
+        overCap: boolean;
+        payloadStart?: number;
+      }
+  );
+
+type PlainTextJsonToolCallOpening = {
+  cursor: number;
+  kind: "complete";
+  value: PlainTextJsonToolCallCandidate & { nameComplete: true };
+};
+type PlainTextJsonToolCallOpeningScan =
+  | PlainTextJsonToolCallOpening
+  | Extract<PlainTextJsonToolCallScan, { kind: "invalid" | "prefix" }>;
+
+function isLiteralPrefixAt(text: string, start: number, literal: string): boolean {
+  const available = text.length - start;
+  return start >= 0 && available < literal.length && literal.startsWith(text.slice(start));
 }
 
-function parseHarmonyOpening(text: string, start: number): PlainTextToolCallOpening | null {
+function candidate<NameComplete extends boolean>(
+  syntax: PlainTextJsonToolCallSyntax,
+  name: PlainTextJsonToolCallSpan,
+  nameComplete: NameComplete,
+  payload?: PlainTextJsonToolCallSpan,
+  json?: PlainTextJsonToolCallState,
+): PlainTextJsonToolCallCandidate & { nameComplete: NameComplete } {
+  return { syntax, name, nameComplete, ...(payload ? { payload } : {}), ...(json ? { json } : {}) };
+}
+
+function scanBracketOpening(
+  text: string,
+  start: number,
+  structuralLineBreaks?: StructuralLineBreakOptions,
+): PlainTextJsonToolCallOpeningScan {
+  let cursor = start + 1;
+  let syntax: PlainTextJsonToolCallSyntax = "named-bracket";
+  if (text.startsWith("tool:", cursor)) {
+    syntax = "tool-bracket";
+    cursor += "tool:".length;
+  } else if (isLiteralPrefixAt(text, cursor, "tool:")) {
+    return { kind: "prefix" };
+  }
+  const nameStart = cursor;
+  const nameEnd = scanToolCallNameEnd(text, nameStart, isPlainTextToolNameChar);
+  if (nameEnd - nameStart > MAX_PLAIN_TEXT_TOOL_NAME_CHARS) {
+    return { kind: "invalid", at: nameStart + MAX_PLAIN_TEXT_TOOL_NAME_CHARS };
+  }
+  const name = { start: nameStart, end: nameEnd };
+  cursor = nameEnd;
+  if (cursor === text.length) {
+    return {
+      kind: "prefix",
+      ...(nameStart === nameEnd ? {} : { candidate: candidate(syntax, name, false) }),
+    };
+  }
+  if (nameStart === nameEnd || text[cursor] !== "]") {
+    return { kind: "invalid", at: cursor };
+  }
+  cursor += 1;
+  const value = candidate(syntax, name, true);
+  if (syntax === "named-bracket") {
+    const horizontalEnd = skipHorizontalWhitespace(text, cursor);
+    if (horizontalEnd === text.length) {
+      return { kind: "prefix", candidate: value };
+    }
+    const afterLineBreak = consumeStructuralLineBreakAfterHorizontalWhitespace(
+      text,
+      cursor,
+      structuralLineBreaks,
+    );
+    if (afterLineBreak === null) {
+      return { kind: "invalid", at: horizontalEnd, candidate: value };
+    }
+    cursor = afterLineBreak;
+  }
+  return { kind: "complete", cursor, value };
+}
+
+function scanHarmonyOpening(text: string, start: number): PlainTextJsonToolCallOpeningScan {
   let cursor = start;
   if (text.startsWith(HARMONY_CHANNEL_MARKER, cursor)) {
     cursor += HARMONY_CHANNEL_MARKER.length;
+  } else if (isLiteralPrefixAt(text, cursor, HARMONY_CHANNEL_MARKER)) {
+    return { kind: "prefix" };
+  } else if (text[cursor] === "<") {
+    return { kind: "invalid", at: cursor };
   }
-  const channelStart = cursor;
-  while (/[A-Za-z_]/.test(text[cursor] ?? "")) {
-    cursor += 1;
+
+  const channel = HARMONY_CHANNELS.find((value) => text.startsWith(value, cursor));
+  if (!channel) {
+    return HARMONY_CHANNELS.some((value) => isLiteralPrefixAt(text, cursor, value))
+      ? { kind: "prefix" }
+      : { kind: "invalid", at: cursor };
   }
-  const channel = text.slice(channelStart, cursor);
-  if (channel !== "commentary" && channel !== "analysis" && channel !== "final") {
-    return null;
+  cursor += channel.length;
+  if (cursor === text.length) {
+    return { kind: "prefix" };
+  }
+  if (text[cursor] !== " " && text[cursor] !== "\t") {
+    return { kind: "invalid", at: cursor };
   }
   cursor = skipHorizontalWhitespace(text, cursor);
   if (!text.startsWith("to=", cursor)) {
-    return null;
+    return isLiteralPrefixAt(text, cursor, "to=")
+      ? { kind: "prefix" }
+      : { kind: "invalid", at: cursor };
   }
-  cursor += 3;
+  cursor += "to=".length;
+
   const nameStart = cursor;
-  while (isPlainTextToolNameChar(text[cursor])) {
-    cursor += 1;
+  const nameEnd = scanToolCallNameEnd(text, nameStart, isPlainTextToolNameChar);
+  if (nameEnd - nameStart > MAX_PLAIN_TEXT_TOOL_NAME_CHARS) {
+    return { kind: "invalid", at: nameStart + MAX_PLAIN_TEXT_TOOL_NAME_CHARS };
   }
-  if (cursor === nameStart) {
-    return null;
+  const name = { start: nameStart, end: nameEnd };
+  cursor = nameEnd;
+  if (cursor === text.length) {
+    return {
+      kind: "prefix",
+      ...(nameStart === nameEnd ? {} : { candidate: candidate("harmony", name, false) }),
+    };
   }
-  const name = text.slice(nameStart, cursor);
+  if (nameStart === nameEnd || (text[cursor] !== " " && text[cursor] !== "\t")) {
+    return { kind: "invalid", at: cursor };
+  }
   cursor = skipHorizontalWhitespace(text, cursor);
+  const value = candidate("harmony", name, true);
   if (!text.startsWith("code", cursor)) {
-    return null;
+    return isLiteralPrefixAt(text, cursor, "code")
+      ? { kind: "prefix", candidate: value }
+      : { kind: "invalid", at: cursor, candidate: value };
   }
-  cursor += 4;
-  cursor = skipWhitespace(text, cursor);
+  cursor = skipWhitespace(text, cursor + "code".length);
   if (text.startsWith(HARMONY_MESSAGE_MARKER, cursor)) {
     cursor = skipWhitespace(text, cursor + HARMONY_MESSAGE_MARKER.length);
+  } else if (isLiteralPrefixAt(text, cursor, HARMONY_MESSAGE_MARKER)) {
+    return { kind: "prefix", candidate: value };
+  } else if (text[cursor] === "<") {
+    return { kind: "invalid", at: cursor, candidate: value };
   }
-  return { end: cursor, name, requiresClosing: false };
+  return { kind: "complete", cursor, value };
 }
 
-function parseXmlishFunctionOpening(text: string, start: number): PlainTextToolCallOpening | null {
-  const match = /^<function=([A-Za-z0-9_.:-]{1,120})>\s*/i.exec(text.slice(start));
-  if (!match?.[1]) {
-    return null;
-  }
-  return { end: start + match[0].length, name: match[1], requiresClosing: false };
-}
-
-function parseOpening(text: string, start: number): PlainTextToolCallOpening | null {
-  return parseBracketOpening(text, start) ?? parseHarmonyOpening(text, start);
-}
-
-function consumeJsonObject(
+export function scanPlainTextJsonToolCall(
   text: string,
-  start: number,
-  maxPayloadBytes: number,
-): { end: number; value: Record<string, unknown> } | null {
-  const cursor = skipWhitespace(text, start);
-  if (text[cursor] !== "{") {
-    return null;
+  start = 0,
+  structuralLineBreaks?: StructuralLineBreakOptions,
+): PlainTextJsonToolCallScan {
+  const opening =
+    text[start] === "["
+      ? scanBracketOpening(text, start, structuralLineBreaks)
+      : scanHarmonyOpening(text, start);
+  if (opening.kind !== "complete") {
+    return opening;
   }
-  const end = findJsonObjectEnd(text, cursor, maxPayloadBytes);
-  if (end === null) {
-    return null;
+
+  const value = opening.value;
+  const payloadStart = skipWhitespace(text, opening.cursor);
+  if (payloadStart === text.length) {
+    return { kind: "prefix", candidate: value };
   }
-  const rawJson = text.slice(cursor, end);
-  try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return null;
+  if (text[payloadStart] !== "{") {
+    return { kind: "invalid", at: payloadStart, candidate: value };
+  }
+
+  const json = scanJsonObject(text, payloadStart);
+  const payload = { start: payloadStart, end: json.end };
+  if (json.kind === "prefix") {
+    return {
+      kind: "prefix",
+      candidate: candidate(value.syntax, value.name, true, payload, json.state),
+    };
+  }
+
+  const closingCandidate = candidate(value.syntax, value.name, true, payload, json.state);
+  const namedBracket = value.syntax === "named-bracket";
+  const closingStart = skipWhitespace(text, json.end);
+  if (namedBracket && closingStart === text.length) {
+    return { kind: "prefix", candidate: closingCandidate };
+  }
+  const name = text.slice(value.name.start, value.name.end);
+  const closings = namedBracket
+    ? [END_TOOL_REQUEST, `[/${name}]`]
+    : [HARMONY_CALL_MARKER, END_TOOL_REQUEST, `[/${name}]`];
+  for (const closing of closings) {
+    if (text.startsWith(closing, closingStart)) {
+      return { ...value, payload, kind: "complete", end: closingStart + closing.length };
     }
-    return { end, value: parsed as Record<string, unknown> };
-  } catch {
-    return null;
-  }
-}
-
-function parseClosing(text: string, start: number, name: string): number | null {
-  const cursor = skipWhitespace(text, start);
-  if (text.startsWith(END_TOOL_REQUEST, cursor)) {
-    return cursor + END_TOOL_REQUEST.length;
-  }
-  const namedClosing = `[/${name}]`;
-  if (text.startsWith(namedClosing, cursor)) {
-    return cursor + namedClosing.length;
-  }
-  return null;
-}
-
-function parseOptionalHarmonyClosing(text: string, start: number): number {
-  const cursor = skipWhitespace(text, start);
-  if (text.startsWith(HARMONY_CALL_MARKER, cursor)) {
-    return cursor + HARMONY_CALL_MARKER.length;
-  }
-  return start;
-}
-
-function parsePlainTextToolCallBlockAt(
-  text: string,
-  start: number,
-  options?: PlainTextToolCallParseOptions,
-): PlainTextToolCallBlock | null {
-  const opening = parseOpening(text, start);
-  if (!opening) {
-    return null;
-  }
-  const allowedToolNames = options?.allowedToolNames
-    ? new Set(options.allowedToolNames)
-    : undefined;
-  if (allowedToolNames && !allowedToolNames.has(opening.name)) {
-    return null;
-  }
-  const payload = consumeJsonObject(
-    text,
-    opening.end,
-    options?.maxPayloadBytes ?? DEFAULT_MAX_PLAIN_TEXT_TOOL_PAYLOAD_BYTES,
-  );
-  if (!payload) {
-    return null;
-  }
-  const closingEnd = opening.requiresClosing
-    ? parseClosing(text, payload.end, opening.name)
-    : parseOptionalHarmonyClosing(text, payload.end);
-  if (closingEnd === null) {
-    return null;
-  }
-  return {
-    arguments: payload.value,
-    end: closingEnd,
-    name: opening.name,
-    raw: text.slice(start, closingEnd),
-    start,
-  };
-}
-
-type XmlishParameterBlockBounds = {
-  closeStart: number;
-  end: number;
-  name: string;
-  payloadStart: number;
-  start: number;
-};
-
-function findXmlishParameterBlock(text: string, start: number): XmlishParameterBlockBounds | null {
-  const cursor = skipWhitespace(text, start);
-  const openMatch = /^<parameter=([A-Za-z0-9_.:-]{1,120})>/i.exec(text.slice(cursor));
-  if (!openMatch?.[1]) {
-    return null;
-  }
-  const payloadStart = cursor + openMatch[0].length;
-  const closeMatch = /<\/parameter>/i.exec(text.slice(payloadStart));
-  if (!closeMatch) {
-    return null;
-  }
-  const closeStart = payloadStart + closeMatch.index;
-  const closeEnd = closeStart + closeMatch[0].length;
-  return {
-    closeStart,
-    end: closeEnd,
-    name: openMatch[1],
-    payloadStart,
-    start: cursor,
-  };
-}
-
-function consumeXmlishParameterBlock(
-  text: string,
-  start: number,
-  maxPayloadBytes: number,
-): { end: number; name: string; value: string } | null {
-  const bounds = findXmlishParameterBlock(text, start);
-  if (!bounds) {
-    return null;
-  }
-  if (bounds.end - bounds.start > maxPayloadBytes) {
-    return null;
-  }
-  return {
-    end: bounds.end,
-    name: bounds.name,
-    value: extractXmlishParameterValue(text, bounds.payloadStart, bounds.closeStart),
-  };
-}
-
-function extractXmlishParameterValue(text: string, start: number, end: number): string {
-  let payloadStart = start;
-  let payloadEnd = end;
-  const afterOpeningLineBreak = consumeLineBreak(text, payloadStart);
-  if (afterOpeningLineBreak !== null) {
-    payloadStart = afterOpeningLineBreak;
-    if (payloadEnd > payloadStart && text[payloadEnd - 1] === "\n") {
-      payloadEnd -= 1;
-      if (payloadEnd > payloadStart && text[payloadEnd - 1] === "\r") {
-        payloadEnd -= 1;
-      }
-    } else if (payloadEnd > payloadStart && text[payloadEnd - 1] === "\r") {
-      payloadEnd -= 1;
+    if (closingStart < text.length && isLiteralPrefixAt(text, closingStart, closing)) {
+      return { kind: "prefix", candidate: closingCandidate };
     }
   }
-  return text.slice(payloadStart, payloadEnd);
+  return namedBracket
+    ? { kind: "invalid", at: closingStart, candidate: closingCandidate }
+    : { ...value, payload, kind: "complete", end: json.end };
 }
 
-function consumeXmlishFunctionClose(text: string, start: number): number | null {
-  const cursor = skipWhitespace(text, start);
-  return text.slice(cursor).toLowerCase().startsWith("</function>")
-    ? cursor + "</function>".length
-    : null;
-}
-
-function consumeOptionalXmlishFunctionClose(text: string, start: number): number {
-  return consumeXmlishFunctionClose(text, start) ?? start;
-}
-
-function parseXmlishPlainTextToolCallBlockEndAt(text: string, start: number): number | null {
-  const opening = parseXmlishOpening(text, start);
-  if (!opening) {
-    return null;
-  }
-
-  let cursor = opening.end;
-  let parameterCount = 0;
-  while (true) {
-    const parameter = findXmlishParameterBlock(text, cursor);
-    if (!parameter) {
-      break;
-    }
-    parameterCount += 1;
-    cursor = parameter.end;
-  }
-  if (parameterCount === 0) {
-    return null;
-  }
-  return opening.allowsOptionalXmlishClose
-    ? consumeOptionalXmlishFunctionClose(text, cursor)
-    : consumeXmlishFunctionClose(text, cursor);
-}
-
-function parseXmlishOpening(text: string, start: number): PlainTextToolCallOpening | null {
-  return parseBracketOpening(text, start) ?? parseXmlishFunctionOpening(text, start);
-}
-
-function parseXmlishPlainTextToolCallBlockAt(
+export function scanPlainTextToolCall(
   text: string,
-  start: number,
-  options?: PlainTextToolCallParseOptions,
-): PlainTextToolCallBlock | null {
-  const opening = parseXmlishOpening(text, start);
-  if (!opening) {
-    return null;
-  }
-  const allowedToolNames = options?.allowedToolNames
-    ? new Set(options.allowedToolNames)
-    : undefined;
-  if (allowedToolNames && !allowedToolNames.has(opening.name)) {
-    return null;
-  }
-
+  start = 0,
+  options?: {
+    matcher?: PlainTextToolCallNameMatcher;
+    maxPayloadBytes?: number;
+    structuralLineBreaks?: StructuralLineBreakOptions;
+  },
+): PlainTextToolCallScan {
+  const xmlish = scanXmlishToolCall(text, start, options?.structuralLineBreaks);
+  const json = scanPlainTextJsonToolCall(text, start, options?.structuralLineBreaks);
   const maxPayloadBytes = options?.maxPayloadBytes ?? DEFAULT_MAX_PLAIN_TEXT_TOOL_PAYLOAD_BYTES;
-  const args: Record<string, unknown> = {};
-  let cursor = opening.end;
-  let parameterCount = 0;
-  while (true) {
-    const parameter = consumeXmlishParameterBlock(text, cursor, maxPayloadBytes);
-    if (!parameter) {
-      break;
+  const allowed = (
+    scan: PlainTextToolCallScanBranches["json" | "xmlish"],
+  ): {
+    accepted: boolean;
+    payload?: PlainTextJsonToolCallSpan;
+  } => {
+    const value = scan.kind === "complete" ? scan : scan.candidate;
+    if (!value) {
+      return { accepted: scan.kind === "prefix" };
     }
-    if (parameter.end - opening.end > maxPayloadBytes) {
-      return null;
+    const name = text.slice(value.name.start, value.name.end);
+    const matches = value.nameComplete
+      ? (options?.matcher?.hasExactName(name) ?? true)
+      : (options?.matcher?.hasNamePrefix(name) ?? true);
+    return matches
+      ? { accepted: true, ...(value.payload ? { payload: value.payload } : {}) }
+      : { accepted: false };
+  };
+  const xml = allowed(xmlish);
+  const jsonValue = allowed(json);
+  const branches = {
+    json,
+    matches: { json: jsonValue.accepted, xmlish: xml.accepted },
+    xmlish,
+  };
+  const overCap = (payload?: PlainTextJsonToolCallSpan) =>
+    Boolean(
+      payload &&
+      utf8ByteLengthWithinLimit(text, payload.start, payload.end, maxPayloadBytes) === null,
+    );
+  const xmlOverCap = overCap(xml.payload);
+  const jsonOverCap = overCap(jsonValue.payload);
+  const complete =
+    xml.accepted && xmlish.kind === "complete"
+      ? xmlish
+      : jsonValue.accepted && json.kind === "complete"
+        ? json
+        : undefined;
+  if (complete) {
+    const payloadOverCap = complete === xmlish ? xmlOverCap : jsonOverCap;
+    if (complete === xmlish || payloadOverCap || parseJsonArguments(text, complete.payload)) {
+      return {
+        ...branches,
+        end: complete.end,
+        kind: "complete",
+        next: complete.end,
+        overCap: payloadOverCap,
+        payloadStart: complete.payload.start,
+        settled:
+          complete.end > complete.payload.end || skipWhitespace(text, complete.end) < text.length,
+      };
     }
-    args[parameter.name] = parameter.value;
-    parameterCount += 1;
-    cursor = parameter.end;
+    return {
+      ...branches,
+      at: complete.end,
+      kind: "invalid",
+      next: complete.end,
+      overCap: false,
+      payloadStart: complete.payload.start,
+    };
   }
-  if (parameterCount === 0) {
-    return null;
+  const invalid =
+    xmlOverCap && xmlish.kind === "invalid"
+      ? xmlish
+      : jsonOverCap && json.kind === "invalid"
+        ? json
+        : undefined;
+  if (invalid?.candidate?.payload) {
+    return {
+      ...branches,
+      at: invalid.at,
+      kind: "invalid",
+      next: invalid.at,
+      overCap: true,
+      payloadStart: invalid.candidate.payload.start,
+    };
   }
 
-  const end = opening.allowsOptionalXmlishClose
-    ? consumeOptionalXmlishFunctionClose(text, cursor)
-    : consumeXmlishFunctionClose(text, cursor);
-  if (end === null) {
-    return null;
+  const xmlPrefix = xml.accepted && xmlish.kind === "prefix";
+  const jsonPrefix = jsonValue.accepted && json.kind === "prefix";
+  if (xmlPrefix || jsonPrefix) {
+    const payload = xmlPrefix ? xml.payload : jsonValue.payload;
+    return {
+      ...branches,
+      ...(xmlish.kind === "prefix" && xmlish.completeEnd !== undefined
+        ? { completeEnd: xmlish.completeEnd }
+        : {}),
+      kind: "prefix",
+      next: text.length,
+      overCap: xmlPrefix ? xmlOverCap : jsonOverCap,
+      ...(payload ? { payloadStart: payload.start } : {}),
+    };
   }
-  return {
-    arguments: args,
-    end,
-    name: opening.name,
-    raw: text.slice(start, end),
-    start,
-  };
+
+  let next = start + 1;
+  if (xml.accepted) {
+    next = Math.max(next, xmlish.kind === "invalid" ? xmlish.at : text.length);
+  }
+  if (jsonValue.accepted) {
+    next = Math.max(
+      next,
+      json.kind === "complete" ? json.end : json.kind === "invalid" ? json.at : text.length,
+    );
+  }
+  return { ...branches, at: next, kind: "invalid", next, overCap: false };
+}
+
+function parseJsonArguments(
+  text: string,
+  payload: PlainTextJsonToolCallSpan,
+): Record<string, unknown> | null {
+  return safeParseJsonRecord(text.slice(payload.start, payload.end)) ?? null;
+}
+
+function extractXmlishParameterValue(
+  text: string,
+  start: number,
+  end: number,
+  structuralLineBreaks?: StructuralLineBreakOptions,
+): string {
+  let value = text.slice(start, end);
+  if (consumeLineBreak(text, skipHorizontalWhitespace(text, start)) === null) {
+    const boundary = consumeStructuralLineBreakAfterHorizontalWhitespace(
+      text,
+      start,
+      structuralLineBreaks,
+    );
+    if (boundary !== null) {
+      const offset = boundary - start;
+      value = `${value.slice(0, offset)}\n${value.slice(offset)}`;
+    }
+  }
+  const payloadStart = consumeLineBreak(value, 0);
+  if (payloadStart === null) {
+    return value;
+  }
+  return value.slice(payloadStart).replace(/(?:\r\n|[\r\n])$/u, "");
 }
 
 export function parseStandalonePlainTextToolCallBlocks(
   text: string,
   options?: PlainTextToolCallParseOptions,
+  structuralLineBreaks?: StructuralLineBreakOptions,
 ): PlainTextToolCallBlock[] | null {
   const blocks: PlainTextToolCallBlock[] = [];
+  const allowedToolNames = options?.allowedToolNames
+    ? new Set(options.allowedToolNames)
+    : undefined;
+  const maxPayloadBytes = options?.maxPayloadBytes ?? DEFAULT_MAX_PLAIN_TEXT_TOOL_PAYLOAD_BYTES;
   let cursor = skipWhitespace(text, 0);
   while (cursor < text.length) {
-    const block =
-      parsePlainTextToolCallBlockAt(text, cursor, options) ??
-      parseXmlishPlainTextToolCallBlockAt(text, cursor, options);
+    let block: PlainTextToolCallBlock | undefined;
+    for (const scanCall of [scanPlainTextJsonToolCall, scanXmlishToolCall]) {
+      const scan = scanCall(text, cursor, structuralLineBreaks);
+      if (scan.kind !== "complete") {
+        continue;
+      }
+      const name = text.slice(scan.name.start, scan.name.end);
+      if (allowedToolNames && !allowedToolNames.has(name)) {
+        continue;
+      }
+      if (
+        utf8ByteLengthWithinLimit(text, scan.payload.start, scan.payload.end, maxPayloadBytes) ===
+        null
+      ) {
+        continue;
+      }
+      const args =
+        "parameters" in scan
+          ? Object.fromEntries(
+              scan.parameters.map((parameter) => [
+                text.slice(parameter.name.start, parameter.name.end),
+                extractXmlishParameterValue(
+                  text,
+                  parameter.value.start,
+                  parameter.value.end,
+                  structuralLineBreaks,
+                ),
+              ]),
+            )
+          : parseJsonArguments(text, scan.payload);
+      if (args) {
+        block = {
+          arguments: args,
+          end: scan.end,
+          name,
+          raw: text.slice(cursor, scan.end),
+          start: cursor,
+        };
+        break;
+      }
+    }
     if (!block) {
       return null;
     }
@@ -389,40 +495,186 @@ export function parseStandalonePlainTextToolCallBlocks(
   return blocks.length > 0 ? blocks : null;
 }
 
-/** Removes full-line standalone plain-text tool-call blocks from user-visible text. */
-export function stripPlainTextToolCallBlocks(text: string): string {
-  if (
-    !text ||
-    (!/\[(?:tool:)?[A-Za-z0-9_-]+\]/.test(text) &&
-      !/(?:^|\n)\s*(?:<\|channel\|>)?(?:commentary|analysis|final)\s+to=/.test(text) &&
-      !/(?:^|\n)\s*<function=[A-Za-z0-9_.:-]{1,120}>/i.test(text))
-  ) {
+export function stripPlainTextToolCallBlocks(
+  text: string,
+  options: { resolveProtectedRanges?: PlainTextToolCallProtectedRangeResolver } = {},
+): string {
+  if (!PLAIN_TEXT_TOOL_CALL_CANDIDATE_RE.test(text)) {
     return text;
   }
+  return projectPlainTextToolCallBlocks(text, options).text;
+}
+
+export function createPlainTextToolCallBraceProbe(
+  includePrefixes = false,
+): (delta: string) => boolean {
+  let lineStart = true;
+  let header = "";
+  let awaitingPayload = "";
+  return (delta) => {
+    for (const char of delta) {
+      if (char === "\r" || char === "\n") {
+        lineStart = true;
+        header = "";
+        if (awaitingPayload && !awaitingPayload.endsWith("\n")) {
+          awaitingPayload += "\n";
+        }
+        continue;
+      }
+      if (awaitingPayload) {
+        if (/\s/u.test(char)) {
+          continue;
+        }
+        const opening = char === "{" ? scanBracketOpening(awaitingPayload + char, 0) : undefined;
+        awaitingPayload = "";
+        if (opening?.kind === "complete") {
+          return true;
+        }
+      }
+      if (header) {
+        header += char;
+        if (char === "]") {
+          awaitingPayload = header;
+          header = "";
+        } else if (
+          /\s/u.test(char) ||
+          header.length > MAX_PLAIN_TEXT_TOOL_NAME_CHARS + "[tool:]".length
+        ) {
+          header = "";
+        }
+        continue;
+      }
+      if (!lineStart || /[^\S\r\n]/u.test(char)) {
+        continue;
+      }
+      lineStart = false;
+      if (
+        includePrefixes &&
+        (char === "[" || char === "<" || HARMONY_CHANNELS.some((channel) => channel[0] === char))
+      ) {
+        return true;
+      }
+      if (char === "[") {
+        header = char;
+      }
+    }
+    return false;
+  };
+}
+
+export function projectPlainTextToolCallBlocks(
+  text: string,
+  options: {
+    resolveProtectedRanges?: PlainTextToolCallProtectedRangeResolver;
+    settleBefore?: number;
+    preview?: boolean;
+    isProtectionSettled?: (offset: number) => boolean;
+  } = {},
+): {
+  text: string;
+  retainStart: number;
+  retainedOutputStart: number;
+  unsettled: boolean;
+} {
+  let protectedRanges: ReturnType<PlainTextToolCallProtectedRangeResolver> | undefined;
+  const isProtected = (offset: number) =>
+    isOffsetInProtectedRanges(
+      offset,
+      (protectedRanges ??= options.resolveProtectedRanges?.(text) ?? []),
+    );
   let result = "";
   let cursor = 0;
   let index = 0;
+  let retainStart = 0;
+  let retainedOutputStart = 0;
+  let pending = false;
+  const pendingResult = (end?: number) => ({
+    text: result + text.slice(cursor, end),
+    retainStart,
+    retainedOutputStart,
+    unsettled: true,
+  });
   while (index < text.length) {
-    const lineStart = index === 0 || text[index - 1] === "\n";
+    const lineStart = index === 0 || text[index - 1] === "\n" || text[index - 1] === "\r";
     if (!lineStart) {
       index += 1;
       continue;
     }
-    const blockStart = skipHorizontalWhitespace(text, index);
-    const block = parsePlainTextToolCallBlockAt(text, blockStart);
-    const blockEnd = block?.end ?? parseXmlishPlainTextToolCallBlockEndAt(text, blockStart);
-    if (blockEnd === null) {
+    if (!pending && index <= (options.settleBefore ?? text.length)) {
+      retainStart = index;
+      retainedOutputStart = result.length + index - cursor;
+    }
+    const blockStart = skipLineIndentation(text, index);
+    const protectedCandidate =
+      (text[blockStart] === "[" ||
+        text[blockStart] === "<" ||
+        HARMONY_CHANNELS.some((channel) => channel[0] === text[blockStart])) &&
+      isProtected(blockStart);
+    if (
+      protectedCandidate &&
+      (!options.preview || options.isProtectionSettled?.(blockStart) !== false)
+    ) {
       index += 1;
       continue;
     }
-    result += text.slice(cursor, index);
-    cursor = blockEnd;
-    const afterBlockLineBreak = consumeLineBreak(text, cursor);
-    if (afterBlockLineBreak !== null) {
-      cursor = afterBlockLineBreak;
+    const scan = scanPlainTextToolCall(text, blockStart);
+    if (scan.kind === "invalid") {
+      index = Math.max(index + 1, scan.next);
+      continue;
     }
+    if (options.preview && (scan.kind === "prefix" || protectedCandidate)) {
+      return pendingResult(index);
+    }
+    pending ||= scan.kind === "prefix" || !scan.settled;
+    let blockEnd = scan.kind === "complete" ? scan.end : scan.completeEnd;
+    if (blockEnd === undefined) {
+      return pendingResult();
+    }
+    result += text.slice(cursor, index);
+    while (true) {
+      const adjacentStart = skipLineIndentation(text, blockEnd);
+      const protectedAdjacent = isProtected(adjacentStart);
+      if (
+        protectedAdjacent &&
+        (!options.preview || options.isProtectionSettled?.(adjacentStart) !== false)
+      ) {
+        break;
+      }
+      const adjacent = scanPlainTextToolCall(text, adjacentStart);
+      if (
+        options.preview &&
+        (adjacent.kind === "prefix" || (protectedAdjacent && adjacent.kind === "complete"))
+      ) {
+        return pendingResult(cursor);
+      }
+      pending ||= adjacent.kind === "prefix" || (adjacent.kind === "complete" && !adjacent.settled);
+      const adjacentEnd =
+        adjacent.kind === "complete"
+          ? adjacent.end
+          : adjacent.kind === "prefix"
+            ? adjacent.completeEnd
+            : undefined;
+      if (adjacentEnd === undefined || adjacentEnd <= blockEnd) {
+        break;
+      }
+      blockEnd = adjacentEnd;
+    }
+    const lineBreakStart = skipLineIndentation(text, blockEnd);
+    cursor =
+      lineBreakStart === text.length
+        ? lineBreakStart
+        : (consumeLineBreak(text, lineBreakStart) ?? blockEnd);
     index = cursor;
   }
   result += text.slice(cursor);
-  return result;
+  if (!pending && text.endsWith("\n") && text.length <= (options.settleBefore ?? text.length)) {
+    retainStart = text.length;
+    retainedOutputStart = result.length;
+  }
+  return {
+    text: result,
+    retainStart,
+    retainedOutputStart,
+    unsettled: pending,
+  };
 }

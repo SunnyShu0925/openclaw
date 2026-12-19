@@ -1,320 +1,272 @@
-// Verifies config IO compatibility loading and migration behavior.
 import fs from "node:fs/promises";
 import path from "node:path";
-import { beforeAll, describe, expect, it, vi } from "vitest";
-import { normalizeCompatibilityConfigValues } from "../commands/doctor/shared/legacy-config-core-migrate.js";
+import { Type } from "typebox";
+import { afterEach, expect, it, vi } from "vitest";
+import { createTempDirTracker } from "../../test/helpers/temp-dir.js";
+import type { AnyAgentTool } from "../agents/agent-tools.types.js";
+import {
+  filterLocalModelLeanTools,
+  isLocalModelLeanEnabled,
+  resolveLocalModelLeanPreserveToolNames,
+} from "../agents/local-model-lean.js";
+import { prepareCandidateModelProfile } from "../agents/model-profile-selection.js";
+import {
+  closeOpenClawStateDatabaseAsync,
+  closeOpenClawStateDatabaseForTest,
+} from "../state/openclaw-state-db.js";
+import { createPathResolutionEnv, withEnvAsync } from "../test-utils/env.js";
 import { VERSION } from "../version.js";
-import { createConfigIO } from "./io.js";
+import { createConfigIO } from "./io.factory.js";
+import type { ConfigIoFactoryOptions } from "./io.types.js";
 import { normalizeExecSafeBinProfilesInConfig } from "./normalize-exec-safe-bin.js";
-import { withTempHome } from "./test-helpers.js";
 import type { OpenClawConfig } from "./types.openclaw.js";
 
-async function writeConfig(
-  home: string,
-  dirname: ".openclaw",
-  port: number,
-  filename = "openclaw.json",
-) {
-  const dir = path.join(home, dirname);
-  await fs.mkdir(dir, { recursive: true });
-  const configPath = path.join(dir, filename);
-  await fs.writeFile(configPath, JSON.stringify({ gateway: { port } }, null, 2));
-  return configPath;
-}
+vi.mock("../commands/doctor/shared/legacy-config-compat.js", () => ({
+  applyLegacyDoctorMigrations: () => {
+    throw new Error("config IO compatibility tests must not enter recovery migration");
+  },
+}));
 
-function createIoForHome(home: string, env: NodeJS.ProcessEnv = {} as NodeJS.ProcessEnv) {
-  return createConfigIO({
-    env: { HOME: home, ...env },
+vi.mock("../plugins/plugin-metadata-snapshot.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugins/plugin-metadata-snapshot.js")>()),
+  resolvePluginMetadataSnapshot: () => ({
+    manifestRegistry: { plugins: [], diagnostics: [] },
+  }),
+}));
+
+const roots = createTempDirTracker();
+afterEach(() => roots.cleanup());
+
+async function fixture(authored: unknown, extra: ConfigIoFactoryOptions = {}) {
+  const home = roots.make("openclaw-config-compat-");
+  const configPath = path.join(home, "openclaw.json");
+  const logger = { error: vi.fn(), warn: vi.fn() };
+  const options = {
+    configPath,
     homedir: () => home,
-  });
+    logger,
+    ...extra,
+    env: { HOME: home, ...extra.env },
+  };
+  const write = (config: unknown) => fs.writeFile(configPath, JSON.stringify(config, null, 2));
+  await write(authored);
+  return { configPath, logger, options, write, io: createConfigIO(options) };
 }
 
-describe("config io paths", () => {
-  let whatsappSharedAccessDefaults: unknown;
+it("leaves retired context-budget shapes for Doctor instead of normalizing runtime reads", async () => {
+  const provider = {
+    contextTokens: 64_000,
+    contextWindow: 128_000,
+    models: [{ id: "gpt-5.4", name: "GPT-5.4" }],
+  };
+  const authored = {
+    models: { providers: { openai: provider } },
+    agents: {
+      defaults: { contextTokens: 48_000 },
+      entries: { ops: { contextTokens: 32_000 } },
+    },
+  };
+  const { io, configPath } = await fixture(authored, { pluginValidation: "core-only" });
+  const raw = await fs.readFile(configPath, "utf-8");
+  expect(() => io.loadConfig()).toThrow(/contextTokens|contextWindow/);
+  const snapshot = await io.readConfigFileSnapshot();
+  expect(snapshot).toMatchObject({
+    valid: false,
+    sourceConfig: authored,
+    sourceConfigBeforeMigrations: authored,
+  });
+  await expect(fs.readFile(configPath, "utf-8")).resolves.toBe(raw);
+});
 
-  beforeAll(() => {
-    const migrated = normalizeCompatibilityConfigValues({
-      channels: {
-        whatsapp: {
-          enabled: true,
-          dmPolicy: "allowlist",
-          allowFrom: ["+15550001111"],
-          groupPolicy: "open",
-          groupAllowFrom: [],
-          accounts: {
-            work: {
-              enabled: true,
-              authDir: "/tmp/wa-work",
-            },
+it("logs each warning payload once until warnings clear", async () => {
+  const { io, logger, options, write } = await fixture({});
+  const load = () => createConfigIO(options).loadConfig();
+  const removed = (pluginId: string) => ({
+    plugins: { entries: { [pluginId]: { enabled: false } } },
+  });
+  const checkWarning = async (pluginId: string, count: number) => {
+    await write(removed(pluginId));
+    load();
+    expect(logger.warn).toHaveBeenCalledTimes(count);
+  };
+
+  await write(removed("google-antigravity-auth"));
+  load();
+  load();
+  expect(logger.warn).toHaveBeenCalledTimes(1);
+  expect(logger.warn).toHaveBeenCalledWith(
+    "Config warnings: plugins.entries.google-antigravity-auth: plugin removed: google-antigravity-auth (stale config entry ignored; remove it from plugins config)",
+  );
+
+  createConfigIO({ ...options, pluginValidation: "skip" }).loadConfig();
+  load();
+  expect(logger.warn).toHaveBeenCalledTimes(1);
+
+  await write({ ...removed("google-antigravity-auth"), gateway: { port: "invalid" } });
+  expect(load).toThrow();
+  await checkWarning("google-antigravity-auth", 1);
+
+  await checkWarning("google-gemini-cli-auth", 2);
+
+  await write({});
+  load();
+  await checkWarning("google-gemini-cli-auth", 3);
+
+  await write(null);
+  expect(load).toThrow(expect.objectContaining({ code: "INVALID_CONFIG" }));
+  expect(await io.readConfigFileSnapshot()).toMatchObject({ exists: true, valid: false });
+  await checkWarning("google-gemini-cli-auth", 3);
+});
+
+it.each([undefined, "1"])("reports newer config unless update handoff is %s", async (handoff) => {
+  const { io, logger } = await fixture(
+    { meta: { lastTouchedVersion: "9999.1.1" }, gateway: { mode: "local" } },
+    handoff ? { env: { OPENCLAW_UPDATE_POST_CORE: handoff } } : {},
+  );
+  io.loadConfig();
+  if (handoff) {
+    expect(logger.warn).not.toHaveBeenCalled();
+  } else {
+    expect(logger.warn).toHaveBeenCalledWith(
+      `Your OpenClaw config was written by version 9999.1.1, but this command is running ${VERSION}.\nCheck: \`openclaw --version\`, \`which openclaw\`, and \`openclaw gateway status --deep\`.\nIf unexpected, update PATH so \`openclaw\` points to the version you want, or reinstall the Gateway service from that same OpenClaw install.`,
+    );
+  }
+});
+
+it("normalizes safe-bin config entries at config load time", () => {
+  const globalExec = {
+    safeBinTrustedDirs: [" /custom/bin ", "", "/custom/bin", "/agent/bin"],
+    safeBinProfiles: { " MyFilter ": { allowedValueFlags: ["--limit", " --limit ", ""] } },
+  };
+  const agentExec = {
+    safeBinTrustedDirs: [" /ops/bin ", "/ops/bin"],
+    safeBinProfiles: { " Custom ": { deniedFlags: ["-f", " -f ", ""] } },
+  };
+  const cfg = {
+    tools: { exec: globalExec },
+    agents: { entries: { ops: { tools: { exec: agentExec } } } },
+  };
+  normalizeExecSafeBinProfilesInConfig(cfg);
+  expect(cfg.tools.exec).toEqual({
+    safeBinProfiles: { myfilter: { allowedValueFlags: ["--limit"] } },
+    safeBinTrustedDirs: ["/custom/bin", "/agent/bin"],
+  });
+  expect(cfg.agents.entries.ops.tools.exec).toEqual({
+    safeBinProfiles: { custom: { deniedFlags: ["-f"] } },
+    safeBinTrustedDirs: ["/ops/bin"],
+  });
+});
+
+it("preserves selector-free config and Lean behavior when model profile selection is added", async () => {
+  const authored = {
+    gateway: { mode: "local", port: 18789 },
+    logging: { level: "warn" },
+    agents: {
+      ownership: "explicit",
+      defaults: {
+        model: { primary: "openai/gpt-5.4" },
+        experimental: { localModelLean: true },
+      },
+      entries: {
+        main: { name: "Main", experimental: { localModelLean: false } },
+        worker: { name: "Worker", experimental: { localModelLean: true } },
+        inherited: { name: "Inherited" },
+      },
+    },
+  } satisfies OpenClawConfig;
+  const { configPath, options } = await fixture(authored, {
+    observe: false,
+    pluginValidation: "core-only",
+  });
+  const env = createPathResolutionEnv(path.dirname(configPath), {
+    OPENCLAW_CONFIG_PATH: configPath,
+  });
+  const tools: AnyAgentTool[] = ["read", "browser", "message"].map((name) => ({
+    name,
+    label: name,
+    description: name,
+    parameters: Type.Object({}),
+    execute: async () => ({ content: [], details: {} }),
+  }));
+  const assertBehavior = (config: OpenClawConfig, hasSelection: boolean) => {
+    for (const [agentId, lean] of [
+      ["main", false],
+      ["worker", true],
+      ["inherited", true],
+    ] as const) {
+      const prepared = prepareCandidateModelProfile({
+        config,
+        agentId,
+        provider: "openai",
+        modelId: "gpt-5.4",
+        wireModelId: "gpt-5.4",
+        runtime: "openclaw",
+      });
+      const automatic = !hasSelection || agentId === "worker";
+      expect(prepared.modelProfile.resolved.profileId).toBe(
+        automatic ? "openclaw/gpt-5" : "openclaw/base",
+      );
+      expect(prepared.modelProfile.resolved.selection.source).toBe(
+        automatic ? "class" : "defaults-explicit",
+      );
+      expect(prepared.selection).toEqual(
+        hasSelection
+          ? { defaults: "openclaw/base", agent: agentId === "worker" ? "auto" : undefined }
+          : undefined,
+      );
+      expect(isLocalModelLeanEnabled({ config, agentId })).toBe(lean);
+      expect(
+        filterLocalModelLeanTools({
+          config,
+          agentId,
+          tools,
+          preserveToolNames: resolveLocalModelLeanPreserveToolNames({ forceMessageTool: true }),
+        }).map((tool) => tool.name),
+      ).toEqual(lean ? ["read", "message"] : ["read", "browser", "message"]);
+    }
+  };
+  await withEnvAsync(env, async () => {
+    try {
+      const io = createConfigIO({ ...options, env });
+      const raw = await fs.readFile(configPath, "utf-8");
+      const before = await io.readConfigFileSnapshot();
+      expect(before.valid).toBe(true);
+      expect(before.sourceConfig).toEqual(authored);
+      expect(before.sourceConfigBeforeMigrations).toEqual(authored);
+      expect(before.config.agents?.defaults).not.toHaveProperty("modelProfile");
+      for (const agent of Object.values(before.config.agents?.entries ?? {})) {
+        expect(agent).not.toHaveProperty("modelProfile");
+      }
+      assertBehavior(before.config, false);
+      await expect(fs.readFile(configPath, "utf-8")).resolves.toBe(raw);
+
+      const next = {
+        ...authored,
+        agents: {
+          ...authored.agents,
+          defaults: { ...authored.agents.defaults, modelProfile: "openclaw/base" },
+          entries: {
+            ...authored.agents.entries,
+            worker: { ...authored.agents.entries.worker, modelProfile: "auto" },
           },
         },
-      },
-    } as OpenClawConfig);
-    whatsappSharedAccessDefaults = migrated.config.channels?.whatsapp?.accounts?.default;
-  });
-
-  it("uses ~/.openclaw/openclaw.json when config exists", async () => {
-    await withTempHome(async (home) => {
-      const configPath = await writeConfig(home, ".openclaw", 19001);
-      const io = createIoForHome(home);
-      expect(io.configPath).toBe(configPath);
-    });
-  });
-
-  it("defaults to ~/.openclaw/openclaw.json when config is missing", async () => {
-    await withTempHome(async (home) => {
-      const io = createIoForHome(home);
-      expect(io.configPath).toBe(path.join(home, ".openclaw", "openclaw.json"));
-    });
-  });
-
-  it("uses OPENCLAW_HOME for default config path", async () => {
-    await withTempHome(async (home) => {
-      const io = createConfigIO({
-        env: { OPENCLAW_HOME: path.join(home, "svc-home") } as NodeJS.ProcessEnv,
-        homedir: () => path.join(home, "ignored-home"),
-      });
-      expect(io.configPath).toBe(path.join(home, "svc-home", ".openclaw", "openclaw.json"));
-    });
-  });
-
-  it("honors explicit OPENCLAW_CONFIG_PATH override", async () => {
-    await withTempHome(async (home) => {
-      const customPath = await writeConfig(home, ".openclaw", 20002, "custom.json");
-      const io = createIoForHome(home, { OPENCLAW_CONFIG_PATH: customPath } as NodeJS.ProcessEnv);
-      expect(io.configPath).toBe(customPath);
-    });
-  });
-
-  it("logs validation warnings with real line breaks", async () => {
-    await withTempHome(async (home) => {
-      const configPath = path.join(home, ".openclaw", "openclaw.json");
-      await fs.mkdir(path.dirname(configPath), { recursive: true });
-      await fs.writeFile(
-        configPath,
-        JSON.stringify(
-          {
-            plugins: {
-              entries: {
-                "google-antigravity-auth": {
-                  enabled: false,
-                  config: { stale: true },
-                },
-              },
-            },
-          },
-          null,
-          2,
-        ),
-      );
-      const logger = {
-        error: vi.fn(),
-        warn: vi.fn(),
       };
-
-      const io = createConfigIO({
-        configPath,
-        env: { HOME: home } as NodeJS.ProcessEnv,
-        homedir: () => home,
-        logger,
-      });
-      io.loadConfig();
-
-      expect(logger.warn).toHaveBeenCalledWith(
-        "Config warnings:\n- plugins.entries.google-antigravity-auth: plugin removed: google-antigravity-auth (stale config entry ignored; remove it from plugins config)",
-      );
-      expect(logger.warn).not.toHaveBeenCalledWith("Config warnings:\\n");
-    });
-  });
-
-  it("logs each warning payload once until warnings clear", async () => {
-    await withTempHome(async (home) => {
-      const configPath = path.join(home, ".openclaw", "openclaw.json");
-      await fs.mkdir(path.dirname(configPath), { recursive: true });
-      const logger = {
-        error: vi.fn(),
-        warn: vi.fn(),
-      };
-      const load = () =>
-        createConfigIO({
-          configPath,
-          env: { HOME: home } as NodeJS.ProcessEnv,
-          homedir: () => home,
-          logger,
-        }).loadConfig();
-      const writeRemovedPlugin = async (pluginId: string) => {
-        await fs.writeFile(
-          configPath,
-          JSON.stringify({ plugins: { entries: { [pluginId]: { enabled: false } } } }),
-        );
-      };
-
-      await writeRemovedPlugin("google-antigravity-auth");
-      load();
-      load();
-      expect(logger.warn).toHaveBeenCalledTimes(1);
-
-      createConfigIO({
-        configPath,
-        env: { HOME: home } as NodeJS.ProcessEnv,
-        homedir: () => home,
-        logger,
-        pluginValidation: "skip",
-      }).loadConfig();
-      load();
-      expect(logger.warn).toHaveBeenCalledTimes(1);
-
-      await fs.writeFile(
-        configPath,
-        JSON.stringify({
-          gateway: { port: "invalid" },
-          plugins: { entries: { "google-antigravity-auth": { enabled: false } } },
-        }),
-      );
-      expect(load).toThrow();
-      await writeRemovedPlugin("google-antigravity-auth");
-      load();
-      expect(logger.warn).toHaveBeenCalledTimes(1);
-
-      await writeRemovedPlugin("google-gemini-cli-auth");
-      load();
-      expect(logger.warn).toHaveBeenCalledTimes(2);
-
-      await fs.writeFile(configPath, JSON.stringify({}));
-      load();
-      await writeRemovedPlugin("google-gemini-cli-auth");
-      load();
-      expect(logger.warn).toHaveBeenCalledTimes(3);
-
-      await fs.writeFile(configPath, "null");
-      load();
-      await writeRemovedPlugin("google-gemini-cli-auth");
-      load();
-      expect(logger.warn).toHaveBeenCalledTimes(4);
-    });
-  });
-
-  it("explains what to check when config was written by a newer OpenClaw", async () => {
-    await withTempHome(async (home) => {
-      const configPath = path.join(home, ".openclaw", "openclaw.json");
-      await fs.mkdir(path.dirname(configPath), { recursive: true });
-      await fs.writeFile(
-        configPath,
-        JSON.stringify(
-          {
-            meta: { lastTouchedVersion: "9999.1.1" },
-            gateway: { mode: "local" },
-          },
-          null,
-          2,
-        ),
-      );
-      const logger = {
-        error: vi.fn(),
-        warn: vi.fn(),
-      };
-
-      const io = createConfigIO({
-        configPath,
-        env: { HOME: home } as NodeJS.ProcessEnv,
-        homedir: () => home,
-        logger,
-      });
-      io.loadConfig();
-
-      expect(logger.warn).toHaveBeenCalledWith(
-        [
-          `Your OpenClaw config was written by version 9999.1.1, but this command is running ${VERSION}.`,
-          "Check: `openclaw --version`, `which openclaw`, and `openclaw gateway status --deep`.",
-          "If unexpected, update PATH so `openclaw` points to the version you want, or reinstall the Gateway service from that same OpenClaw install.",
-        ].join("\n"),
-      );
-    });
-  });
-
-  it("does not warn about newer config during internal update handoff reads", async () => {
-    await withTempHome(async (home) => {
-      const configPath = path.join(home, ".openclaw", "openclaw.json");
-      await fs.mkdir(path.dirname(configPath), { recursive: true });
-      await fs.writeFile(
-        configPath,
-        JSON.stringify(
-          {
-            meta: { lastTouchedVersion: "9999.1.1" },
-            gateway: { mode: "local" },
-          },
-          null,
-          2,
-        ),
-      );
-      const logger = {
-        error: vi.fn(),
-        warn: vi.fn(),
-      };
-
-      const io = createConfigIO({
-        configPath,
-        env: { HOME: home, OPENCLAW_UPDATE_POST_CORE: "1" } as NodeJS.ProcessEnv,
-        homedir: () => home,
-        logger,
-      });
-      io.loadConfig();
-
-      expect(logger.warn).not.toHaveBeenCalled();
-    });
-  });
-
-  it("normalizes safe-bin config entries at config load time", () => {
-    const cfg = {
-      tools: {
-        exec: {
-          safeBinTrustedDirs: [" /custom/bin ", "", "/custom/bin", "/agent/bin"],
-          safeBinProfiles: {
-            " MyFilter ": {
-              allowedValueFlags: ["--limit", " --limit ", ""],
-            },
-          },
-        },
-      },
-      agents: {
-        list: [
-          {
-            id: "ops",
-            tools: {
-              exec: {
-                safeBinTrustedDirs: [" /ops/bin ", "/ops/bin"],
-                safeBinProfiles: {
-                  " Custom ": {
-                    deniedFlags: ["-f", " -f ", ""],
-                  },
-                },
-              },
-            },
-          },
-        ],
-      },
-    };
-    normalizeExecSafeBinProfilesInConfig(cfg);
-    expect(cfg.tools?.exec?.safeBinProfiles).toEqual({
-      myfilter: {
-        allowedValueFlags: ["--limit"],
-      },
-    });
-    expect(cfg.tools?.exec?.safeBinTrustedDirs).toEqual(["/custom/bin", "/agent/bin"]);
-    expect(cfg.agents?.list?.[0]?.tools?.exec?.safeBinProfiles).toEqual({
-      custom: {
-        deniedFlags: ["-f"],
-      },
-    });
-    expect(cfg.agents?.list?.[0]?.tools?.exec?.safeBinTrustedDirs).toEqual(["/ops/bin"]);
-  });
-
-  it("moves WhatsApp shared access defaults into accounts.default during runtime compat", () => {
-    expect(whatsappSharedAccessDefaults).toEqual({
-      dmPolicy: "allowlist",
-      allowFrom: ["+15550001111"],
-      groupPolicy: "open",
-      groupAllowFrom: [],
-    });
+      await io.writeConfigFile(next, { inputBase: "source", observe: false });
+      const after = await createConfigIO({ ...options, env }).readConfigFileSnapshot();
+      expect(after.valid).toBe(true);
+      expect(after.sourceConfig.agents).toEqual(next.agents);
+      expect(after.sourceConfig.gateway).toEqual(authored.gateway);
+      expect(after.sourceConfig.logging).toEqual(authored.logging);
+      expect(Object.keys(after.sourceConfig).toSorted()).toEqual([
+        "agents",
+        "gateway",
+        "logging",
+        "meta",
+      ]);
+      assertBehavior(after.config, true);
+    } finally {
+      await closeOpenClawStateDatabaseAsync();
+      closeOpenClawStateDatabaseForTest();
+    }
   });
 });

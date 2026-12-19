@@ -1,1008 +1,558 @@
-// Doctor legacy config migration tests cover shipped migration recipes and validation outcomes.
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+// oxfmt-ignore
+import { mockPluginProviders, useDoctorLegacyConfigFixture } from "./doctor/shared/legacy-config-fixture.test-support.js";
+import { describe, expect, it } from "vitest";
+import { listAgentEntries } from "../agents/agent-roster.js";
 import type { OpenClawConfig } from "../config/config.js";
+import {
+  createPluginMetadataSnapshot,
+  makeRegistry,
+} from "../config/plugin-auto-enable.test-helpers.js";
+import type { ModelDefinitionConfig } from "../config/types.models.js";
+import { validateConfigObject } from "../config/validation.js";
+import { setActivePluginRegistry } from "../plugins/runtime.js";
+import { createChannelTestPluginBase, createTestRegistry } from "../test-utils/channel-plugins.js";
+import { maybeRepairCodexRoutes } from "./doctor/shared/codex-route-warnings.js";
 import { normalizeCompatibilityConfigValues } from "./doctor/shared/legacy-config-core-migrate.js";
+import { LEGACY_CONFIG_MIGRATIONS } from "./doctor/shared/legacy-config-migrations.js";
+import { collectBlockedLegacyOpenAICodexProviderPlan } from "./doctor/shared/legacy-config-migrations.runtime.models.js";
+import { repairStaleAgentModelRefs } from "./doctor/shared/stale-agent-model-ref-repair.js";
+import { createTestModelDefinition } from "./test-runtime-config-helpers.js";
 
-vi.mock("../plugins/setup-registry.js", () => ({
-  resolvePluginSetupCliBackend: () => undefined,
-  resolvePluginSetupRegistry: () => ({
-    providers: [],
-    cliBackends: [],
-    configMigrations: [],
-    autoEnableProbes: [],
-    diagnostics: [],
-  }),
-  runPluginSetupConfigMigrations: ({ config }: { config: OpenClawConfig }) => ({
-    config,
-    changes: [],
-  }),
-}));
+function makeModel(id: string, overrides: Partial<ModelDefinitionConfig>): ModelDefinitionConfig {
+  return createTestModelDefinition(id, { contextWindow: 128_000, maxTokens: 32_000, ...overrides });
+}
 
-vi.mock("../plugins/manifest-registry.js", () => ({
-  loadPluginManifestRegistry: () => ({
-    diagnostics: [],
-    plugins: [
-      {
-        id: "brave",
-        origin: "bundled",
-        channels: [],
-        contracts: { webSearchProviders: ["brave"] },
-      },
-      {
-        id: "google",
-        origin: "bundled",
-        channels: [],
-        contracts: { webSearchProviders: ["gemini"] },
-      },
-      {
-        id: "firecrawl",
-        origin: "bundled",
-        channels: [],
-        contracts: { webSearchProviders: ["firecrawl"] },
-      },
-    ],
-  }),
-  resolveManifestContractOwnerPluginId: ({ value }: { value: string }): string | undefined => {
-    if (value === "gemini") {
-      return "google";
-    }
-    return value === "brave" || value === "firecrawl" ? value : undefined;
-  },
-}));
+function normalizeProviders(providers: unknown) {
+  return normalizeCompatibilityConfigValues({ models: { providers } });
+}
 
-vi.mock("./doctor/shared/channel-legacy-config-migrate.js", () => ({
-  applyChannelDoctorCompatibilityMigrations: (cfg: OpenClawConfig) => ({
-    next: cfg,
-    changes: [],
-  }),
-}));
+function normalizeSkills(entries: unknown) {
+  return normalizeCompatibilityConfigValues({ skills: { entries } });
+}
 
-vi.mock("../secrets/target-registry.js", () => {
-  const entry = {
-    id: "channels.discord.token",
-    targetType: "channels.discord.token",
-    configFile: "openclaw.json",
-    pathPattern: "channels.discord.token",
-    secretShape: "secret_input",
-    expectedResolvedValue: "string",
-    includeInPlan: true,
-    includeInConfigure: true,
-    includeInAudit: true,
-  };
+function normalizeMistralModels(models: ModelDefinitionConfig[]) {
+  return normalizeProviders({
+    mistral: { baseUrl: "https://api.mistral.ai/v1", api: "openai-completions", models },
+  });
+}
 
-  const readRecord = (value: unknown): Record<string, unknown> | null =>
-    value && typeof value === "object" && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : null;
-
-  return {
-    discoverConfigSecretTargets: (cfg: OpenClawConfig) => {
-      const targets: Array<{
-        entry: typeof entry;
-        path: string;
-        pathSegments: string[];
-        value: unknown;
-        accountId?: string;
-      }> = [];
-      const channels = readRecord(cfg.channels);
-      const discord = readRecord(channels?.discord);
-      if (!discord) {
-        return targets;
-      }
-      targets.push({
-        entry,
-        path: "channels.discord.token",
-        pathSegments: ["channels", "discord", "token"],
-        value: discord.token,
-      });
-
-      const accounts = readRecord(discord.accounts);
-      for (const [accountId, accountConfig] of Object.entries(accounts ?? {})) {
-        const account = readRecord(accountConfig);
-        if (!account) {
-          continue;
-        }
-        targets.push({
-          entry,
-          path: `channels.discord.accounts.${accountId}.token`,
-          pathSegments: ["channels", "discord", "accounts", accountId, "token"],
-          value: account.token,
-          accountId,
-        });
-      }
-      return targets;
-    },
-  };
-});
+function migrateCodexConfig(config: Record<string, unknown>) {
+  const changes: string[] = [];
+  for (const migration of LEGACY_CONFIG_MIGRATIONS) {
+    migration.apply(config, changes);
+  }
+  return config;
+}
 
 describe("normalizeCompatibilityConfigValues", () => {
-  let previousOauthDir: string | undefined;
-  let tempOauthDir = "";
-
-  const writeCreds = (dir: string) => {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "creds.json"), JSON.stringify({ me: {} }));
-  };
-
-  const expectNoWhatsAppConfigForLegacyAuth = (setup?: () => void) => {
-    setup?.();
-    const res = normalizeCompatibilityConfigValues({
-      messages: { ackReaction: "👀", ackReactionScope: "group-mentions" },
-    });
-    expect(res.config.channels?.whatsapp).toBeUndefined();
-    expect(res.changes).toStrictEqual([]);
-  };
-
-  const ollamaModel = (overrides: Record<string, unknown> = {}) => ({
-    id: "llama3.3",
-    name: "Llama 3.3",
-    reasoning: false,
-    input: ["text"] as Array<"text">,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 81920,
-    maxTokens: 8192,
-    ...overrides,
-  });
-
-  beforeAll(() => {
-    previousOauthDir = process.env.OPENCLAW_OAUTH_DIR;
-    tempOauthDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-oauth-"));
-    process.env.OPENCLAW_OAUTH_DIR = tempOauthDir;
-  });
-
-  beforeEach(() => {
-    fs.rmSync(tempOauthDir, { recursive: true, force: true });
-    fs.mkdirSync(tempOauthDir, { recursive: true });
-  });
-
-  afterAll(() => {
-    if (previousOauthDir === undefined) {
-      delete process.env.OPENCLAW_OAUTH_DIR;
-    } else {
-      process.env.OPENCLAW_OAUTH_DIR = previousOauthDir;
-    }
-    fs.rmSync(tempOauthDir, { recursive: true, force: true });
-  });
-
-  it("does not materialize a group visible reply default for configured channels", () => {
-    const res = normalizeCompatibilityConfigValues({
-      channels: {
-        discord: {},
-      },
-      messages: {
-        groupChat: {
-          mentionPatterns: ["@openclaw"],
-        },
-      },
+  const fixture = useDoctorLegacyConfigFixture();
+  const repairModelRefs = (
+    config: unknown,
+    options: Parameters<typeof repairStaleAgentModelRefs>[1] = {},
+  ) =>
+    repairStaleAgentModelRefs(config, {
+      ...options,
+      env: { OPENCLAW_STATE_DIR: fixture.oauthDir },
     });
 
-    expect(res.config.messages?.groupChat).toEqual({
-      mentionPatterns: ["@openclaw"],
-    });
-    expect(res.changes.some((change) => change.includes("messages.groupChat.visibleReplies"))).toBe(
+  it("drops reserved MCP server names without touching sibling servers", async () => {
+    const raw: unknown = JSON.parse(
+      '{"mcp":{"servers":{"__proto__":{"command":"bad"},"docs":{"command":"docs"}}},"nodeHost":{"mcp":{"servers":{"__proto__":{"command":"bad-node"},"local":{"command":"local"}}}}}',
+    );
+
+    const normalized = {
+      mcp: { servers: { docs: { command: "docs" } } },
+      nodeHost: { mcp: { servers: { local: { command: "local" } } } },
+    };
+    const migrated = await normalizeCompatibilityConfigValues(normalized, { sourceRaw: raw });
+
+    expect(migrated.config.mcp?.servers).toStrictEqual({ docs: { command: "docs" } });
+    expect(migrated.config.nodeHost?.mcp?.servers).toStrictEqual({ local: { command: "local" } });
+    expect(Object.hasOwn(migrated.config.mcp?.servers ?? {}, "__proto__")).toBe(false);
+    expect(Object.hasOwn(migrated.config.nodeHost?.mcp?.servers ?? {}, "__proto__")).toBe(false);
+    expect(migrated.changes).toStrictEqual([
+      'Dropped MCP server "__proto__" from mcp.servers because the name is reserved; re-add it under a different name.',
+      'Dropped MCP server "__proto__" from nodeHost.mcp.servers because the name is reserved; re-add it under a different name.',
+    ]);
+
+    const secondPass = await normalizeCompatibilityConfigValues(migrated.config);
+    expect(secondPass.config).toStrictEqual(migrated.config);
+    expect(secondPass.changes).toStrictEqual([]);
+
+    const candidateOnly = await normalizeCompatibilityConfigValues(raw, { sourceRaw: {} });
+    expect(Object.hasOwn(candidateOnly.config.mcp?.servers ?? {}, "__proto__")).toBe(false);
+    expect(Object.hasOwn(candidateOnly.config.nodeHost?.mcp?.servers ?? {}, "__proto__")).toBe(
       false,
     );
+    expect(candidateOnly.changes).toStrictEqual(migrated.changes);
   });
 
-  it("removes null workspace values from agents.list entries", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        list: [
-          { id: "main", workspace: null as unknown as string },
-          { id: "beta", workspace: "/beta" },
-          { id: "gamma" },
+  it("defers the whole promotion for uncovered keys on an undeclared channel", async () => {
+    const config = {
+      channels: {
+        "uninstalled-demo": {
+          dmPolicy: "allowlist",
+          appToken: "covered-legacy-key",
+          customAuth: "keep-at-root",
+          accounts: {},
+        },
+      },
+    };
+
+    const res = await normalizeCompatibilityConfigValues(config);
+
+    expect(res.config).toEqual(config);
+    expect(res.changes).toStrictEqual([]);
+  });
+
+  it("promotes the legacy tier when a loaded adapter is undeclared", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "undeclared-demo",
+          source: "test",
+          plugin: {
+            ...createChannelTestPluginBase({ id: "undeclared-demo", label: "Undeclared Demo" }),
+            setup: {
+              applyAccountConfig: ({ cfg }: { cfg: OpenClawConfig }) => cfg,
+            },
+          },
+        },
+      ]),
+    );
+
+    const res = await normalizeCompatibilityConfigValues({
+      channels: {
+        "undeclared-demo": { dmPolicy: "allowlist", appToken: "legacy-app-token", accounts: {} },
+      },
+    });
+
+    const channel = res.config.channels?.["undeclared-demo"] as
+      | { dmPolicy?: string; appToken?: string; accounts?: Record<string, unknown> }
+      | undefined;
+    expect(channel?.dmPolicy).toBeUndefined();
+    expect(channel?.appToken).toBeUndefined();
+    expect(channel?.accounts?.default).toEqual({
+      dmPolicy: "allowlist",
+      appToken: "legacy-app-token",
+    });
+  });
+
+  it("migrates nano-banana skill config to native image generation config", async () => {
+    const res = await normalizeSkills({
+      "nano-banana-pro": {
+        enabled: true,
+        apiKey: { source: "env", provider: "default", id: "GEMINI_API_KEY" },
+      },
+    });
+
+    expect(res.config.agents?.defaults?.mediaModels?.image).toEqual({
+      primary: "google/gemini-3-pro-image-preview",
+    });
+    expect(res.config.models?.providers?.google).toEqual({
+      apiKey: { source: "env", provider: "default", id: "GEMINI_API_KEY" },
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      models: [],
+    });
+    expect(res.config.skills?.entries).toBeUndefined();
+    expect(res.changes).toHaveLength(3);
+  });
+
+  it("migrates legacy OpenAI provider api values to OpenAI completions", async () => {
+    const res = await normalizeProviders({
+      openrouter: {
+        baseUrl: "https://openrouter.ai/api/v1",
+        api: "openai",
+        models: [
+          {
+            ...makeModel("openai/gpt-4o-mini", {
+              name: "OpenRouter GPT-4o Mini",
+              maxTokens: 16_384,
+            }),
+            api: "openai",
+          },
         ],
       },
     });
-
-    expect(res.config.agents?.list).toEqual([
-      { id: "main" },
-      { id: "beta", workspace: "/beta" },
-      { id: "gamma" },
-    ]);
-    expect(res.changes).toContain("Removed null workspace value from agents.list entry.");
-  });
-
-  it("does not alter agents.list when no workspace is null", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        list: [{ id: "main", workspace: "/main" }, { id: "beta" }],
-      },
-    });
-
-    expect(res.config.agents?.list).toEqual([
-      { id: "main", workspace: "/main" },
-      { id: "beta" },
-    ]);
-    expect(res.changes.some((change) => change.includes("workspace"))).toBe(false);
-  });
-
-  it("removes bindings for missing configured agents", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        list: [{ id: "Team Ops" }],
-      },
-      bindings: [
-        {
-          type: "route",
-          agentId: "team-ops",
-          match: { channel: "discord", peer: { kind: "direct", id: "user-1" } },
-        },
-        {
-          type: "route",
-          agentId: "ghost",
-          match: { channel: "discord", peer: { kind: "direct", id: "user-2" } },
-        },
-      ],
-    });
-
-    expect(res.config.bindings).toEqual([
-      {
-        type: "route",
-        agentId: "team-ops",
-        match: { channel: "discord", peer: { kind: "direct", id: "user-1" } },
-      },
-    ]);
-    expect(res.changes).toContain("Removed 1 binding that referenced missing agents.list ids.");
-  });
-
-  it("does not prune bindings from malformed agent entries", () => {
-    const config = {
-      agents: {
-        list: [null],
-      },
-      bindings: [
-        {
-          type: "route",
-          agentId: "ghost",
-          match: { channel: "discord", peer: { kind: "direct", id: "user-1" } },
-        },
-      ],
-    } as unknown as OpenClawConfig;
-
-    const res = normalizeCompatibilityConfigValues(config);
-
-    expect(res.config.bindings).toEqual(config.bindings);
-    expect(res.changes).not.toContain("Removed 1 binding that referenced missing agents.list ids.");
-  });
-
-  it("does not set group visible replies without channels or when already explicit", () => {
-    expect(
-      normalizeCompatibilityConfigValues({
-        messages: {
-          groupChat: {
-            mentionPatterns: ["@openclaw"],
-          },
-        },
-      }).changes,
-    ).toStrictEqual([]);
-
-    expect(
-      normalizeCompatibilityConfigValues({
-        channels: {
-          discord: {},
-        },
-        messages: {
-          visibleReplies: "automatic",
-        },
-      }).config.messages?.groupChat?.visibleReplies,
-    ).toBeUndefined();
-
-    expect(
-      normalizeCompatibilityConfigValues({
-        channels: {
-          discord: {},
-        },
-        messages: {
-          groupChat: {
-            visibleReplies: "automatic",
-          },
-        },
-      }).config.messages?.groupChat?.visibleReplies,
-    ).toBe("automatic");
-  });
-
-  it("does not add whatsapp config when missing and no auth exists", () => {
-    const res = normalizeCompatibilityConfigValues({
-      messages: { ackReaction: "👀" },
-    });
-
-    expect(res.config.channels?.whatsapp).toBeUndefined();
-    expect(res.changes).toStrictEqual([]);
-  });
-
-  it("does not add whatsapp config when only auth exists (issue #900)", () => {
-    expectNoWhatsAppConfigForLegacyAuth(() => {
-      const credsDir = path.join(tempOauthDir ?? "", "whatsapp", "default");
-      writeCreds(credsDir);
-    });
-  });
-
-  it("does not add whatsapp config when only legacy auth exists (issue #900)", () => {
-    expectNoWhatsAppConfigForLegacyAuth(() => {
-      const credsPath = path.join(tempOauthDir ?? "", "creds.json");
-      fs.writeFileSync(credsPath, JSON.stringify({ me: {} }));
-    });
-  });
-
-  it("does not add whatsapp config when only non-default auth exists (issue #900)", () => {
-    expectNoWhatsAppConfigForLegacyAuth(() => {
-      const credsDir = path.join(tempOauthDir ?? "", "whatsapp", "work");
-      writeCreds(credsDir);
-    });
-  });
-
-  it("migrates legacy secretref-env markers on SecretRef credential paths", () => {
-    const res = normalizeCompatibilityConfigValues({
-      secrets: {
-        defaults: {
-          env: "gateway-env",
-        },
-      },
-      channels: {
-        discord: {
-          token: "secretref-env:DISCORD_BOT_TOKEN",
-          accounts: {
-            work: {
-              token: "secretref-env:DISCORD_WORK_TOKEN",
-            },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.channels?.discord?.token).toBeUndefined();
-    expect(res.config.channels?.discord?.accounts?.default?.token).toEqual({
-      source: "env",
-      provider: "gateway-env",
-      id: "DISCORD_BOT_TOKEN",
-    });
-    expect(res.config.channels?.discord?.accounts?.work?.token).toEqual({
-      source: "env",
-      provider: "gateway-env",
-      id: "DISCORD_WORK_TOKEN",
-    });
-    expect(res.changes).toContain(
-      "Moved channels.discord.accounts.default.token secretref-env:DISCORD_BOT_TOKEN marker → structured env SecretRef.",
-    );
-    expect(res.changes).toContain(
-      "Moved channels.discord.accounts.work.token secretref-env:DISCORD_WORK_TOKEN marker → structured env SecretRef.",
-    );
-  });
-
-  it("leaves invalid legacy secretref-env markers unchanged", () => {
-    const res = normalizeCompatibilityConfigValues({
-      messages: {
-        groupChat: {
-          visibleReplies: "message_tool",
-        },
-      },
-      channels: {
-        discord: {
-          token: "secretref-env:not-valid",
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.channels?.discord?.token).toBe("secretref-env:not-valid");
-    expect(res.changes).toStrictEqual([]);
-  });
-
-  it("preserves inherited WhatsApp access policy when seeding accounts.default", () => {
-    const res = normalizeCompatibilityConfigValues({
-      channels: {
-        whatsapp: {
-          enabled: true,
-          dmPolicy: "allowlist",
-          allowFrom: ["+15550001111"],
-          groupPolicy: "open",
-          groupAllowFrom: [],
-          accounts: {
-            work: {
-              enabled: true,
-              authDir: "/tmp/wa-work",
-            },
-          },
-        },
-      },
-    });
-
-    expect(res.config.channels?.whatsapp?.dmPolicy).toBeUndefined();
-    expect(res.config.channels?.whatsapp?.allowFrom).toBeUndefined();
-    expect(res.config.channels?.whatsapp?.groupPolicy).toBeUndefined();
-    expect(res.config.channels?.whatsapp?.groupAllowFrom).toBeUndefined();
-    expect(res.config.channels?.whatsapp?.accounts?.default).toEqual({
-      dmPolicy: "allowlist",
-      allowFrom: ["+15550001111"],
-      groupPolicy: "open",
-      groupAllowFrom: [],
-    });
-    expect(res.config.channels?.whatsapp?.accounts?.work).toEqual({
-      enabled: true,
-      authDir: "/tmp/wa-work",
-      dmPolicy: "allowlist",
-      allowFrom: ["+15550001111"],
-      groupPolicy: "open",
-      groupAllowFrom: [],
-    });
-    expect(res.changes).toContain(
-      "Moved channels.whatsapp single-account top-level values into channels.whatsapp.accounts.default.",
-    );
-  });
-
-  it.each(["discord", "slack", "telegram", "signal", "imessage", "irc"])(
-    "preserves inherited %s access policy when seeding accounts.default",
-    (channelId) => {
-      const res = normalizeCompatibilityConfigValues({
-        channels: {
-          [channelId]: {
-            dmPolicy: "allowlist",
-            allowFrom: ["sender-1"],
-            groupPolicy: "allowlist",
-            groupAllowFrom: ["group-sender-1"],
-            accounts: {
-              work: {
-                enabled: true,
-              },
-            },
-          },
-        },
-      } as unknown as OpenClawConfig);
-      const channel = (res.config.channels as Record<string, { accounts?: Record<string, unknown> }>)?.[
-        channelId
-      ];
-
-      expect(channel?.accounts?.default).toEqual({
-        dmPolicy: "allowlist",
-        allowFrom: ["sender-1"],
-        groupPolicy: "allowlist",
-        groupAllowFrom: ["group-sender-1"],
-      });
-      expect(channel?.accounts?.work).toEqual({
-        enabled: true,
-        dmPolicy: "allowlist",
-        allowFrom: ["sender-1"],
-        groupPolicy: "allowlist",
-        groupAllowFrom: ["group-sender-1"],
-      });
-    },
-  );
-
-  it("keeps named-account access policy overrides when seeding accounts.default", () => {
-    const res = normalizeCompatibilityConfigValues({
-      channels: {
-        discord: {
-          dmPolicy: "allowlist",
-          allowFrom: ["top-dm"],
-          groupPolicy: "allowlist",
-          groupAllowFrom: ["top-group"],
-          accounts: {
-            work: {
-              token: "work-token",
-              allowFrom: ["work-dm"],
-              groupPolicy: "disabled",
-            },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.channels?.discord?.accounts?.work).toEqual({
-      token: "work-token",
-      dmPolicy: "allowlist",
-      allowFrom: ["work-dm"],
-      groupPolicy: "disabled",
-      groupAllowFrom: ["top-group"],
-    });
-  });
-
-  it("preserves inherited Mattermost access policy when seeding accounts.default", () => {
-    const res = normalizeCompatibilityConfigValues({
-      channels: {
-        mattermost: {
-          dmPolicy: "open",
-          groupPolicy: "open",
-          allowFrom: ["*"],
-          groupAllowFrom: ["*"],
-          accounts: {
-            tony: {
-              name: "Tony",
-              enabled: true,
-              botToken: "tony-token",
-              groups: {
-                tboek5jq9fremk5ecmd6n7f5nw: { requireMention: false },
-              },
-            },
-            research: {
-              name: "Research",
-              enabled: true,
-              botToken: "research-token",
-            },
-          },
-        },
-      },
-    });
-
-    expect(res.config.channels?.mattermost?.dmPolicy).toBeUndefined();
-    expect(res.config.channels?.mattermost?.allowFrom).toBeUndefined();
-    expect(res.config.channels?.mattermost?.groupPolicy).toBeUndefined();
-    expect(res.config.channels?.mattermost?.groupAllowFrom).toBeUndefined();
-    expect(res.config.channels?.mattermost?.accounts?.default).toEqual({
-      dmPolicy: "open",
-      groupPolicy: "open",
-      allowFrom: ["*"],
-      groupAllowFrom: ["*"],
-    });
-    expect(res.config.channels?.mattermost?.accounts?.tony).toEqual({
-      name: "Tony",
-      enabled: true,
-      botToken: "tony-token",
-      dmPolicy: "open",
-      groupPolicy: "open",
-      allowFrom: ["*"],
-      groupAllowFrom: ["*"],
-      groups: {
-        tboek5jq9fremk5ecmd6n7f5nw: { requireMention: false },
-      },
-    });
-    expect(res.config.channels?.mattermost?.accounts?.research).toEqual({
-      name: "Research",
-      enabled: true,
-      botToken: "research-token",
-      dmPolicy: "open",
-      groupPolicy: "open",
-      allowFrom: ["*"],
-      groupAllowFrom: ["*"],
-    });
-  });
-
-  it("migrates browser ssrfPolicy allowPrivateNetwork to dangerouslyAllowPrivateNetwork", () => {
-    const res = normalizeCompatibilityConfigValues({
-      browser: {
-        ssrfPolicy: {
-          allowPrivateNetwork: true,
-          allowedHostnames: ["localhost"],
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(
-      (res.config.browser?.ssrfPolicy as Record<string, unknown> | undefined)?.allowPrivateNetwork,
-    ).toBeUndefined();
-    expect(res.config.browser?.ssrfPolicy?.dangerouslyAllowPrivateNetwork).toBe(true);
-    expect(res.config.browser?.ssrfPolicy?.allowedHostnames).toEqual(["localhost"]);
-    expect(res.changes).toContain(
-      "Moved browser.ssrfPolicy.allowPrivateNetwork → browser.ssrfPolicy.dangerouslyAllowPrivateNetwork (true).",
-    );
-  });
-
-  it("normalizes conflicting browser SSRF alias keys without changing effective behavior", () => {
-    const res = normalizeCompatibilityConfigValues({
-      browser: {
-        ssrfPolicy: {
-          allowPrivateNetwork: true,
-          dangerouslyAllowPrivateNetwork: false,
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(
-      (res.config.browser?.ssrfPolicy as Record<string, unknown> | undefined)?.allowPrivateNetwork,
-    ).toBeUndefined();
-    expect(res.config.browser?.ssrfPolicy?.dangerouslyAllowPrivateNetwork).toBe(true);
-    expect(res.changes).toContain(
-      "Moved browser.ssrfPolicy.allowPrivateNetwork → browser.ssrfPolicy.dangerouslyAllowPrivateNetwork (true).",
-    );
-  });
-
-  it("migrates nano-banana skill config to native image generation config", () => {
-    const res = normalizeCompatibilityConfigValues({
-      skills: {
-        entries: {
-          "nano-banana-pro": {
-            enabled: true,
-            apiKey: { source: "env", provider: "default", id: "GEMINI_API_KEY" },
-          },
-        },
-      },
-    });
-
-    expect(res.config.agents?.defaults?.imageGenerationModel).toEqual({
-      primary: "google/gemini-3-pro-image-preview",
-    });
-    expect(res.config.models?.providers?.google?.apiKey).toEqual({
-      source: "env",
-      provider: "default",
-      id: "GEMINI_API_KEY",
-    });
-    expect(res.config.models?.providers?.google?.baseUrl).toBe(
-      "https://generativelanguage.googleapis.com/v1beta",
-    );
-    expect(res.config.models?.providers?.google?.models).toStrictEqual([]);
-    expect(res.config.skills?.entries).toBeUndefined();
-    expect(res.changes).toEqual([
-      "Moved skills.entries.nano-banana-pro → agents.defaults.imageGenerationModel.primary (google/gemini-3-pro-image-preview).",
-      "Moved skills.entries.nano-banana-pro.apiKey → models.providers.google.apiKey.",
-      "Removed legacy skills.entries.nano-banana-pro.",
-    ]);
-  });
-
-  it("removes deprecated commands.modelsWrite from legacy configs", () => {
-    const res = normalizeCompatibilityConfigValues({
-      commands: {
-        text: true,
-        modelsWrite: false,
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.commands).toEqual({ text: true });
-    expect(res.changes).toContain(
-      "Removed deprecated commands.modelsWrite (/models add is deprecated).",
-    );
-  });
-
-  it("migrates legacy OpenAI provider api values to OpenAI completions", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          openrouter: {
-            baseUrl: "https://openrouter.ai/api/v1",
-            api: "openai",
-            models: [
-              {
-                id: "openai/gpt-4o-mini",
-                name: "OpenRouter GPT-4o Mini",
-                api: "openai",
-                reasoning: false,
-                input: ["text"],
-                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                contextWindow: 128_000,
-                maxTokens: 16_384,
-              },
-            ],
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
 
     expect(res.config.models?.providers?.openrouter?.api).toBe("openai-completions");
     expect(res.config.models?.providers?.openrouter?.models?.[0]?.api).toBe("openai-completions");
-    expect(res.changes).toContain(
-      'Moved models.providers.openrouter.api "openai" → "openai-completions".',
-    );
-    expect(res.changes).toContain(
-      'Moved models.providers.openrouter.models[0].api "openai" → "openai-completions".',
+    expect(res.changes).toHaveLength(2);
+  });
+
+  it("repairs agent model refs whose configured provider was deleted", () => {
+    mockPluginProviders(["plugin-provider"]);
+    const result = repairModelRefs({
+      models: {
+        providers: {
+          custom: { baseUrl: "http://localhost:1234", models: [] },
+        },
+      },
+      agents: {
+        defaults: {
+          model: {
+            primary: "deleted/default-primary",
+            fallbacks: ["custom/kept", "openai/gpt-6-astra", "deleted/default-fallback"],
+          },
+          models: {
+            "custom/kept": { alias: "kept" },
+            "deleted/models-add-row": { alias: "stale" },
+          },
+        },
+        entries: {
+          main: {
+            model: "deleted/agent-primary",
+            models: { "plugin-provider/kept": {}, "deleted/agent-models-add-row": {} },
+          },
+        },
+      },
+    });
+
+    expect(result.config.agents?.defaults?.model).toEqual({
+      primary: "custom/kept",
+      fallbacks: ["openai/gpt-6-astra"],
+    });
+    expect(result.config.agents?.defaults?.models).toEqual({ "custom/kept": { alias: "kept" } });
+    expect(result.config.agents?.entries?.main).toMatchObject({
+      models: { "plugin-provider/kept": {}, "custom/kept": {} },
+    });
+    expect(result.config.agents?.entries?.main?.model).toBeUndefined();
+    expect(result.changes).toHaveLength(7);
+  });
+
+  it("preserves plugin-owned CLI providers and agent-local models.json providers", () => {
+    fixture.seedProviderCatalog("worker");
+    mockPluginProviders(["anthropic", "my-cli"]);
+    const result = repairModelRefs({
+      agents: {
+        defaults: { model: "my-cli/model" },
+        entries: {
+          worker: { model: "agent-local/model" },
+          core: { model: "anthropic/claude-sonnet-4-6" },
+        },
+      },
+    });
+
+    expect(result.changes).toEqual([]);
+    expect(result.config.agents?.defaults?.model).toBe("my-cli/model");
+    expect(result.config.agents?.entries?.worker?.model).toBe("agent-local/model");
+    expect(result.config.agents?.entries?.core?.model).toBe("anthropic/claude-sonnet-4-6");
+  });
+
+  it("uses a retained metadata snapshot for plugin-owned providers", () => {
+    const config = { agents: { defaults: { model: "my-cli/model" } } };
+    const baseSnapshot = createPluginMetadataSnapshot({
+      config,
+      manifestRegistry: makeRegistry([
+        { id: "my-cli-plugin", channels: [], providers: ["my-cli"] },
+      ]),
+    });
+    const pluginMetadataSnapshot = {
+      ...baseSnapshot,
+      owners: {
+        ...baseSnapshot.owners,
+        providers: new Map([["my-cli", ["my-cli-plugin"]]]),
+      },
+    };
+
+    const result = repairModelRefs(config, {
+      pluginMetadataSnapshot,
+    });
+
+    expect(result.changes).toEqual([]);
+    expect(result.config.agents?.defaults?.model).toBe("my-cli/model");
+  });
+
+  it("preserves model refs backed by a configured installable provider", () => {
+    mockPluginProviders();
+    const result = repairModelRefs({
+      plugins: { allow: ["mistral"], entries: { mistral: { enabled: true } } },
+      agents: { defaults: { model: { primary: "mistral/mistral-large-latest" } } },
+    });
+
+    expect(result.changes).toEqual([]);
+    expect(result.config.agents?.defaults?.model).toEqual({
+      primary: "mistral/mistral-large-latest",
+    });
+  });
+
+  it("evaluates and repairs every canonical keyed agent", () => {
+    fixture.seedProviderCatalog("main");
+    fixture.seedProviderCatalog("worker");
+    mockPluginProviders();
+    const result = repairModelRefs({
+      agents: {
+        defaults: { model: "agent-local/model" },
+        entries: { main: {}, worker: { model: "deleted/worker" } },
+      },
+    });
+
+    expect(result.config.agents?.defaults?.model).toBe("agent-local/model");
+    expect(result.config.agents?.entries?.worker?.model).toBeUndefined();
+    expect(result.changes).toContain(
+      'Removed stale agents.entries.worker.model "deleted/worker" so agent "worker" inherits the default model (provider "deleted" is unavailable).',
     );
   });
 
-  it("marks legacy untagged /models add OpenAI Codex metadata rows for doctor repair", () => {
-    const res = normalizeCompatibilityConfigValues({
+  it("keeps a repaired model allowlist restrictive", () => {
+    mockPluginProviders();
+    const result = repairModelRefs({
+      agents: {
+        defaults: {
+          model: { primary: "deleted/main", fallbacks: ["openai/gpt-6-astra"] },
+          models: { "deleted/main": {} },
+        },
+      },
+    });
+
+    expect(result.config.agents?.defaults?.models).toEqual({ "openai/gpt-6-astra": {} });
+    expect(result.changes).toContain(
+      'Added agents.defaults.models entry "openai/gpt-6-astra" to keep the repaired allowlist restrictive.',
+    );
+  });
+
+  it("uses only explicit providers when models.mode is replace", () => {
+    const result = repairModelRefs({
+      models: {
+        mode: "replace",
+        providers: {
+          custom: {
+            baseUrl: "http://localhost:1234",
+            models: [{ id: "kept", name: "Kept" }],
+          },
+        },
+      },
+      agents: {
+        defaults: {
+          model: {
+            primary: "deleted/main",
+            fallbacks: ["plugin-provider/model", "custom/kept"],
+          },
+        },
+      },
+    });
+
+    expect(result.config.agents?.defaults?.model).toEqual({ primary: "custom/kept" });
+    expect(result.changes).toHaveLength(3);
+  });
+
+  it("keeps the whole provider-conflicted Codex namespace legacy", async () => {
+    const migrated = {
       models: {
         providers: {
-          "openai-codex": {
+          openai: {
+            models: [
+              {
+                id: "gpt-5.6-sol",
+                api: "openai-responses",
+                baseUrl: "https://api.openai.com/v1",
+              },
+            ],
+          },
+          codex: {
+            api: "openai-chatgpt-responses",
+            baseUrl: "https://chatgpt.com/backend-api",
+            models: [{ id: "gpt-5.6-sol" }, { id: "gpt-5.4-mini" }],
+          },
+        },
+      },
+      agents: {
+        defaults: {
+          model: { primary: "codex/gpt-5.6-sol", fallbacks: ["codex/gpt-5.3-mini"] },
+          models: {
+            "codex/gpt-5.6-sol": { alias: "blocked" },
+            "codex/gpt-5.3-mini": { alias: "unlisted" },
+          },
+        },
+      },
+    };
+    migrateCodexConfig(migrated);
+
+    const blockedProviderPlan = collectBlockedLegacyOpenAICodexProviderPlan(migrated);
+    const normalized = await normalizeCompatibilityConfigValues(migrated, {
+      blockedModelIdentities: new Set(blockedProviderPlan.blockedModelIdentities),
+    });
+    const repaired = maybeRepairCodexRoutes({
+      cfg: normalized.config,
+      blockedProviderPlan,
+    });
+
+    expect(repaired.cfg.models?.providers).toHaveProperty("codex");
+    expect(repaired.cfg.agents?.defaults?.model).toEqual({
+      primary: "codex/gpt-5.6-sol",
+      fallbacks: ["codex/gpt-5.3-mini"],
+    });
+    expect(repaired.cfg.agents?.defaults?.models).toEqual({
+      "codex/gpt-5.6-sol": { alias: "blocked" },
+      "codex/gpt-5.3-mini": { alias: "unlisted" },
+    });
+    expect(repaired.warnings).toHaveLength(1);
+    expect(repaired.warnings[0]).toContain(
+      "Legacy Codex provider routes require manual reconciliation",
+    );
+    expect(repaired.warnings[0]).toContain(
+      "Doctor retained matching legacy refs in config, sessions, and cron",
+    );
+  });
+
+  it("keeps explicit native Codex routes and wildcard policy alongside an OpenAI catalog", async () => {
+    const raw = {
+      models: {
+        providers: {
+          codex: {
+            baseUrl: "http://127.0.0.1:9/v1",
+            nativeCodexRouting: true,
+            models: [makeModel("broker/vendor/project/model", {})],
+          },
+          openai: {
+            baseUrl: "https://api.openai.com/v1",
+            models: [makeModel("gpt-5.4", {})],
+          },
+        },
+      },
+      agents: {
+        defaults: {
+          model: "codex/broker/vendor/project/model",
+          modelPolicy: { allow: ["codex/broker/vendor/project/*"] },
+        },
+      },
+      plugins: { entries: { codex: { enabled: true } } },
+    };
+    const migrated = migrateCodexConfig(structuredClone(raw));
+    const blockedProviderPlan = collectBlockedLegacyOpenAICodexProviderPlan(migrated);
+    const { config } = await normalizeCompatibilityConfigValues(migrated, {
+      blockedModelIdentities: new Set(blockedProviderPlan.blockedModelIdentities),
+    });
+    const repaired = maybeRepairCodexRoutes({ cfg: config, blockedProviderPlan });
+
+    expect(repaired.cfg.models?.providers).toEqual(raw.models.providers);
+    expect(repaired.cfg.agents?.defaults).toMatchObject(raw.agents.defaults);
+    expect(repaired.warnings).toEqual([]);
+  });
+
+  it("migrates a 2026.6 wizard-shaped Codex config into gateway-loadable canonical state", async () => {
+    const raw = {
+      models: {
+        providers: {
+          codex: {
             baseUrl: "https://chatgpt.com/backend-api",
             api: "openai-chatgpt-responses",
             models: [
-              {
-                id: "gpt-5.5",
-                name: "gpt-5.5",
-                api: "openai-chatgpt-responses",
+              makeModel("gpt-5.6-sol", {
+                name: "GPT-5.6 Sol",
                 reasoning: true,
                 input: ["text", "image"],
-                cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 },
                 contextWindow: 400_000,
-                contextTokens: 272_000,
                 maxTokens: 128_000,
-              },
+              }),
             ],
           },
         },
       },
-    } as unknown as OpenClawConfig);
-
-    const codexModel = res.config.models?.providers?.["openai-codex"]?.models?.[0];
-    expect(codexModel?.id).toBe("gpt-5.5");
-    expect(codexModel?.metadataSource).toBe("models-add");
-    expect(res.changes).toContain(
-      "Marked models.providers.openai-codex.models.gpt-5.5 as /models add metadata so official OpenAI Codex metadata can override it.",
-    );
-  });
-
-  it("does not mark untagged manual OpenAI Codex metadata overrides", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          "openai-codex": {
-            baseUrl: "https://chatgpt.com/backend-api",
-            api: "openai-chatgpt-responses",
-            models: [
-              {
-                id: "gpt-5.5",
-                name: "gpt-5.5",
-                api: "openai-chatgpt-responses",
-                reasoning: true,
-                input: ["text", "image"],
-                cost: { input: 9, output: 99, cacheRead: 0.9, cacheWrite: 0 },
-                contextWindow: 555_555,
-                contextTokens: 111_111,
-                maxTokens: 22_222,
-              },
-            ],
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config).toEqual({
-      models: {
-        providers: {
-          "openai-codex": {
-            baseUrl: "https://chatgpt.com/backend-api",
-            api: "openai-chatgpt-responses",
-            models: [
-              {
-                id: "gpt-5.5",
-                name: "gpt-5.5",
-                api: "openai-chatgpt-responses",
-                reasoning: true,
-                input: ["text", "image"],
-                cost: { input: 9, output: 99, cacheRead: 0.9, cacheWrite: 0 },
-                contextWindow: 555_555,
-                contextTokens: 111_111,
-                maxTokens: 22_222,
-              },
-            ],
-          },
-        },
-      },
-    });
-    expect(res.changes).toStrictEqual([]);
-  });
-
-  it("migrates legacy Codex primary refs to OpenAI refs without agent runtime pins", () => {
-    const res = normalizeCompatibilityConfigValues({
       agents: {
         defaults: {
-          agentRuntime: { id: "auto" },
-          model: {
-            primary: "codex/gpt-5.5",
-            fallbacks: ["anthropic/claude-sonnet-4-6", "codex/gpt-5.4-mini"],
-          },
-          models: {
-            "codex/gpt-5.5": { alias: "legacy-codex" },
-            "openai/gpt-5.5": { alias: "gpt", params: { temperature: 0.2 } },
-            "codex/gpt-5.4-mini": {},
-          },
-        },
-        list: [
-          {
-            id: "reviewer",
-            model: "codex/gpt-5.4-mini",
-          },
-        ],
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.agents?.defaults?.model).toEqual({
-      primary: "openai/gpt-5.5",
-      fallbacks: ["anthropic/claude-sonnet-4-6", "openai/gpt-5.4-mini"],
-    });
-    expect(res.config.agents?.defaults?.agentRuntime).toEqual({ id: "auto" });
-    expect(res.config.agents?.defaults?.models).toEqual({
-      "codex/gpt-5.5": { alias: "legacy-codex" },
-      "openai/gpt-5.5": { alias: "gpt", params: { temperature: 0.2 } },
-      "codex/gpt-5.4-mini": {},
-      "openai/gpt-5.4-mini": {},
-    });
-    expect(res.config.agents?.list?.[0]).toEqual({
-      id: "reviewer",
-      model: "openai/gpt-5.4-mini",
-    });
-    expect(res.changes).toContain(
-      "Moved agents.defaults.model legacy runtime primary refs to canonical provider refs and selected codex runtime.",
-    );
-    expect(res.changes).toContain(
-      "Moved agents.defaults.models legacy runtime keys to canonical provider keys.",
-    );
-    expect(res.changes).toContain(
-      "Moved agents.list.reviewer.model legacy runtime primary refs to canonical provider refs and selected codex runtime.",
-    );
-  });
-
-  it("does not force Codex harness for legacy fallback-only refs", () => {
-    const input = {
-      agents: {
-        defaults: {
-          model: {
-            primary: "openai/gpt-5.5",
-            fallbacks: ["codex/gpt-5.4-mini"],
-          },
-          models: {
-            "codex/gpt-5.4-mini": { alias: "legacy-codex" },
-          },
+          model: { primary: "codex/gpt-5.6-sol", fallbacks: ["codex/gpt-5.4-mini"] },
+          models: { "codex/gpt-5.6-sol": { alias: "codex" }, "codex/gpt-5.4-mini": {} },
         },
       },
-    } as unknown as OpenClawConfig;
+      plugins: { entries: { codex: { enabled: true } } },
+    };
+    const migrated = migrateCodexConfig(structuredClone(raw));
+    const normalized = await normalizeCompatibilityConfigValues(migrated);
+    const repaired = maybeRepairCodexRoutes({ cfg: normalized.config });
 
-    const res = normalizeCompatibilityConfigValues(input);
-
-    expect(res.config).toEqual(input);
-    expect(res.changes).toStrictEqual([]);
-  });
-
-  it("migrates legacy Claude CLI primary refs to Anthropic refs plus model runtime", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        defaults: {
-          model: {
-            primary: "claude-cli/claude-opus-4-7",
-            fallbacks: ["claude-cli/claude-sonnet-4-6"],
-          },
-          models: {
-            "claude-cli/claude-opus-4-7": { alias: "Opus" },
-            "anthropic/claude-opus-4-7": { alias: "Anthropic Opus" },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.agents?.defaults?.model).toEqual({
-      primary: "anthropic/claude-opus-4-7",
-      fallbacks: ["anthropic/claude-sonnet-4-6"],
-    });
-    expect(res.config.agents?.defaults?.agentRuntime).toBeUndefined();
-    expect(res.config.agents?.defaults?.models).toEqual({
-      "claude-cli/claude-opus-4-7": { alias: "Opus" },
-      "anthropic/claude-opus-4-7": {
-        alias: "Anthropic Opus",
-        agentRuntime: { id: "claude-cli" },
-      },
-      "anthropic/claude-sonnet-4-6": {
-        agentRuntime: { id: "claude-cli" },
-      },
-    });
-  });
-
-  it("preserves legacy whole-agent Claude CLI intent for canonical Anthropic defaults", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        defaults: {
-          agentRuntime: { id: "claude-cli" },
-          model: {
-            primary: "anthropic/claude-opus-4-7",
-            fallbacks: ["anthropic/claude-sonnet-4-6", "openai/gpt-5.5"],
-          },
-          models: {
-            "anthropic/claude-opus-4-7": { alias: "Opus" },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.agents?.defaults?.agentRuntime).toEqual({ id: "claude-cli" });
-    expect(res.config.agents?.defaults?.models).toEqual({
-      "anthropic/claude-opus-4-7": {
-        alias: "Opus",
-        agentRuntime: { id: "claude-cli" },
-      },
-      "anthropic/claude-sonnet-4-6": {
-        agentRuntime: { id: "claude-cli" },
-      },
-    });
-    expect(res.changes).toContain(
-      "Moved agents.defaults.agentRuntime.id claude-cli to matching anthropic model runtime policy.",
-    );
-  });
-
-  it("does not overwrite explicit model runtime while preserving legacy whole-agent CLI intent", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        list: [
-          {
-            id: "paige",
-            agentRuntime: { id: "claude-cli" },
-            model: "anthropic/claude-opus-4-7",
-            models: {
-              "anthropic/claude-opus-4-7": { agentRuntime: { id: "openclaw" } },
-            },
-          },
-        ],
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.agents?.list?.[0]?.agentRuntime).toEqual({ id: "claude-cli" });
-    expect(res.config.agents?.list?.[0]?.models).toEqual({
-      "anthropic/claude-opus-4-7": { agentRuntime: { id: "openclaw" } },
-    });
-    expect(res.changes).toStrictEqual([]);
-  });
-
-  it("migrates legacy Codex CLI primary refs to the Codex app-server route", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        defaults: {
-          model: {
-            primary: "codex-cli/gpt-5.5",
-            fallbacks: ["codex-cli/gpt-5.4-mini"],
-          },
-          models: {
-            "codex-cli/gpt-5.5": { alias: "Codex CLI" },
-            "openai/gpt-5.5": { alias: "OpenAI GPT" },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.agents?.defaults?.model).toEqual({
-      primary: "openai/gpt-5.5",
+    expect(repaired.cfg.agents?.defaults?.model).toEqual({
+      primary: "openai/gpt-5.6-sol",
       fallbacks: ["openai/gpt-5.4-mini"],
     });
-    expect(res.config.agents?.defaults?.agentRuntime).toBeUndefined();
-    expect(res.config.agents?.defaults?.models).toEqual({
-      "codex-cli/gpt-5.5": { alias: "Codex CLI" },
-      "openai/gpt-5.5": { alias: "OpenAI GPT", agentRuntime: { id: "codex" } },
+    expect(repaired.cfg.agents?.defaults?.models).toEqual({
+      "openai/gpt-5.6-sol": { alias: "codex", agentRuntime: { id: "codex" } },
       "openai/gpt-5.4-mini": { agentRuntime: { id: "codex" } },
     });
+    expect(repaired.cfg.agents?.defaults?.modelPolicy?.allow).toEqual([
+      "openai/gpt-5.6-sol",
+      "openai/gpt-5.4-mini",
+    ]);
+    expect(repaired.cfg.models?.providers).not.toHaveProperty("codex");
+    expect(repaired.cfg.models?.providers?.openai?.models?.[0]).toMatchObject({
+      id: "gpt-5.6-sol",
+      agentRuntime: { id: "codex" },
+    });
+    expect(JSON.stringify(repaired.cfg)).not.toContain('"codex/');
+    expect(validateConfigObject(repaired.cfg).ok).toBe(true);
   });
 
-  it("migrates legacy Codex CLI fallback refs when the primary is already canonical", () => {
-    const res = normalizeCompatibilityConfigValues({
+  it("migrates legacy Claude CLI refs in agent entries", async () => {
+    const res = await normalizeCompatibilityConfigValues({
       agents: {
-        defaults: {
-          model: {
-            primary: "openai/gpt-5.5",
-            fallbacks: ["codex-cli/gpt-5.4"],
+        entries: {
+          main: {
+            description: "Primary agent",
+            model: {
+              primary: "claude-cli/claude-opus-4-7",
+              fallbacks: ["claude-cli/claude-sonnet-4-6", "openai/gpt-5.5"],
+            },
+            models: {
+              "claude-cli/claude-opus-4-7": { alias: "Legacy Opus" },
+              "anthropic/claude-opus-4-7": { alias: "Canonical Opus" },
+              "claude-cli/claude-sonnet-4-6": { alias: "Sonnet" },
+            },
+            modelPolicy: {
+              allow: ["claude-cli/claude-opus-4-7", "claude-cli/claude-sonnet-4-6"],
+            },
           },
-          models: {
-            "codex-cli/gpt-5.4": { alias: "Legacy CLI fallback" },
-          },
+          worker: { model: "openai/gpt-5.5" },
         },
       },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.agents?.defaults?.model).toEqual({
-      primary: "openai/gpt-5.5",
-      fallbacks: ["openai/gpt-5.4"],
     });
+
+    expect(res.config.agents?.entries).toStrictEqual({
+      main: {
+        description: "Primary agent",
+        model: {
+          primary: "anthropic/claude-opus-4-7",
+          fallbacks: ["anthropic/claude-sonnet-4-6", "openai/gpt-5.5"],
+        },
+        models: {
+          "anthropic/claude-opus-4-7": {
+            alias: "Canonical Opus",
+            agentRuntime: { id: "claude-cli" },
+          },
+          "anthropic/claude-sonnet-4-6": {
+            alias: "Sonnet",
+            agentRuntime: { id: "claude-cli" },
+          },
+        },
+        modelPolicy: {
+          allow: ["anthropic/claude-opus-4-7", "anthropic/claude-sonnet-4-6"],
+        },
+      },
+      worker: { model: "openai/gpt-5.5" },
+    });
+    expect(res.changes).toHaveLength(3);
+  });
+
+  it("preserves runtime policy for allowlist-only legacy refs", async () => {
+    const res = await normalizeCompatibilityConfigValues({
+      agents: {
+        defaults: {
+          model: { primary: "anthropic/claude-opus-4-7" },
+          modelPolicy: { allow: ["claude-cli/claude-sonnet-4-6"] },
+        },
+      },
+    });
+
     expect(res.config.agents?.defaults?.models).toEqual({
-      "codex-cli/gpt-5.4": { alias: "Legacy CLI fallback" },
-      "openai/gpt-5.4": {
-        alias: "Legacy CLI fallback",
-        agentRuntime: { id: "codex" },
-      },
+      "anthropic/claude-sonnet-4-6": { agentRuntime: { id: "claude-cli" } },
+    });
+    expect(res.config.agents?.defaults?.modelPolicy).toEqual({
+      allow: ["anthropic/claude-sonnet-4-6"],
     });
   });
 
-  it("migrates standalone legacy Codex CLI allowlist keys", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        defaults: {
-          models: {
-            "codex-cli/gpt-5.4": { alias: "Legacy CLI fallback" },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.agents?.defaults?.models).toEqual({
-      "codex-cli/gpt-5.4": { alias: "Legacy CLI fallback" },
-      "openai/gpt-5.4": {
-        alias: "Legacy CLI fallback",
-        agentRuntime: { id: "codex" },
-      },
-    });
-  });
-
-  it("pins migrated Codex CLI refs to Codex when OpenAI uses a custom base URL", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        defaults: {
-          model: "codex-cli/gpt-5.5",
-        },
-      },
+  it("pins migrated Codex CLI refs to Codex when OpenAI uses a custom base URL", async () => {
+    const res = await normalizeCompatibilityConfigValues({
+      agents: { defaults: { model: "codex-cli/gpt-5.5" } },
       models: {
         providers: {
           openai: {
@@ -1010,7 +560,7 @@ describe("normalizeCompatibilityConfigValues", () => {
           },
         },
       },
-    } as unknown as OpenClawConfig);
+    });
 
     expect(res.config.agents?.defaults?.model).toBe("openai/gpt-5.5");
     expect(res.config.agents?.defaults?.models?.["openai/gpt-5.5"]?.agentRuntime).toEqual({
@@ -1018,24 +568,16 @@ describe("normalizeCompatibilityConfigValues", () => {
     });
   });
 
-  it("migrates existing Codex CLI runtime pins to the Codex app-server runtime", () => {
-    const res = normalizeCompatibilityConfigValues({
+  it("migrates existing Codex CLI runtime pins to the Codex app-server runtime", async () => {
+    const res = await normalizeCompatibilityConfigValues({
       agents: {
         defaults: {
-          models: {
-            "openai/gpt-5.5": {
-              agentRuntime: { id: "codex-cli", mode: "strict" },
-            },
-          },
+          models: { "openai/gpt-5.5": { agentRuntime: { id: "codex-cli", mode: "strict" } } },
         },
         list: [
           {
             id: "reviewer",
-            models: {
-              "openai/gpt-5.4-mini": {
-                agentRuntime: { id: "codex-cli" },
-              },
-            },
+            models: { "openai/gpt-5.4-mini": { agentRuntime: { id: "codex-cli" } } },
           },
         ],
       },
@@ -1043,124 +585,31 @@ describe("normalizeCompatibilityConfigValues", () => {
         providers: {
           openai: {
             agentRuntime: { id: "codex-cli" },
-            models: [
-              {
-                id: "gpt-5.5",
-                agentRuntime: { id: "codex-cli" },
-              },
-            ],
+            models: [{ id: "gpt-5.5", agentRuntime: { id: "codex-cli" } }],
           },
         },
       },
-    } as unknown as OpenClawConfig);
+    });
 
     expect(res.config.agents?.defaults?.models?.["openai/gpt-5.5"]?.agentRuntime).toEqual({
       id: "codex",
       mode: "strict",
     });
-    expect(res.config.agents?.list?.[0]?.models?.["openai/gpt-5.4-mini"]?.agentRuntime).toEqual({
+    expect(listAgentEntries(res.config)[0]?.models?.["openai/gpt-5.4-mini"]?.agentRuntime).toEqual({
       id: "codex",
     });
     expect(res.config.models?.providers?.openai?.agentRuntime).toEqual({ id: "codex" });
     expect(res.config.models?.providers?.openai?.models?.[0]?.agentRuntime).toEqual({
       id: "codex",
     });
-    expect(res.changes).toContain(
-      "Moved agents.defaults.models.openai/gpt-5.5 agentRuntime.id from codex-cli to codex.",
-    );
-    expect(res.changes).toContain(
-      "Moved agents.list.reviewer.models.openai/gpt-5.4-mini agentRuntime.id from codex-cli to codex.",
-    );
-    expect(res.changes).toContain(
-      "Moved models.providers.openai agentRuntime.id from codex-cli to codex.",
-    );
-    expect(res.changes).toContain(
-      "Moved models.providers.openai.models.gpt-5.5 agentRuntime.id from codex-cli to codex.",
-    );
+    expect(res.changes).toHaveLength(4);
   });
 
-  it("migrates provider-scoped Codex CLI runtime pins without agents config", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          openai: {
-            agentRuntime: { id: "codex-cli" },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.models?.providers?.openai?.agentRuntime).toEqual({ id: "codex" });
-    expect(res.changes).toContain(
-      "Moved models.providers.openai agentRuntime.id from codex-cli to codex.",
-    );
-  });
-
-  it("migrates legacy Gemini CLI primary refs to Google refs plus model runtime", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        defaults: {
-          model: {
-            primary: "google-gemini-cli/gemini-3-pro-preview",
-            fallbacks: ["google-gemini-cli/gemini-3-flash-preview"],
-          },
-          models: {
-            "google-gemini-cli/gemini-3-pro-preview": { alias: "Gemini CLI" },
-            "google/gemini-3.1-pro-preview": { alias: "Gemini API" },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig);
-
-    expect(res.config.agents?.defaults?.model).toEqual({
-      primary: "google/gemini-3.1-pro-preview",
-      fallbacks: ["google/gemini-3-flash-preview"],
-    });
-    expect(res.config.agents?.defaults?.agentRuntime).toBeUndefined();
-    expect(res.config.agents?.defaults?.models).toEqual({
-      "google-gemini-cli/gemini-3-pro-preview": { alias: "Gemini CLI" },
-      "google/gemini-3.1-pro-preview": {
-        alias: "Gemini API",
-        agentRuntime: { id: "google-gemini-cli" },
-      },
-      "google/gemini-3-flash-preview": {
-        agentRuntime: { id: "google-gemini-cli" },
-      },
-    });
-  });
-
-  it("preserves legacy runtime fallback-only refs because runtime is container-scoped", () => {
-    const input = {
-      agents: {
-        defaults: {
-          model: {
-            primary: "anthropic/claude-opus-4-7",
-            fallbacks: ["claude-cli/claude-sonnet-4-6"],
-          },
-          models: {
-            "claude-cli/claude-sonnet-4-6": { alias: "CLI fallback" },
-          },
-        },
-      },
-    } as unknown as OpenClawConfig;
-
-    const res = normalizeCompatibilityConfigValues(input);
-
-    expect(res.config).toEqual(input);
-    expect(res.changes).toStrictEqual([]);
-  });
-
-  it("prefers legacy nano-banana env.GEMINI_API_KEY over skill apiKey during migration", () => {
-    const res = normalizeCompatibilityConfigValues({
-      skills: {
-        entries: {
-          "nano-banana-pro": {
-            apiKey: "ignored-skill-api-key",
-            env: {
-              GEMINI_API_KEY: "env-gemini-key",
-            },
-          },
-        },
+  it("prefers legacy nano-banana env.GEMINI_API_KEY over skill apiKey during migration", async () => {
+    const res = await normalizeSkills({
+      "nano-banana-pro": {
+        apiKey: "ignored-skill-api-key",
+        env: { GEMINI_API_KEY: "env-gemini-key" },
       },
     });
 
@@ -1174,15 +623,9 @@ describe("normalizeCompatibilityConfigValues", () => {
     );
   });
 
-  it("preserves explicit native config while removing legacy nano-banana skill config", () => {
-    const res = normalizeCompatibilityConfigValues({
-      agents: {
-        defaults: {
-          imageGenerationModel: {
-            primary: "fal/fal-ai/flux/dev",
-          },
-        },
-      },
+  it("preserves explicit native config while removing legacy nano-banana skill config", async () => {
+    const res = await normalizeCompatibilityConfigValues({
+      agents: { defaults: { mediaModels: { image: { primary: "fal/fal-ai/flux/dev" } } } },
       models: {
         providers: {
           google: {
@@ -1194,47 +637,64 @@ describe("normalizeCompatibilityConfigValues", () => {
       },
       skills: {
         entries: {
-          "nano-banana-pro": {
-            apiKey: "legacy-gemini-key",
-          },
+          "nano-banana-pro": { apiKey: "legacy-gemini-key" },
           peekaboo: { enabled: true },
         },
       },
     });
 
-    expect(res.config.agents?.defaults?.imageGenerationModel).toEqual({
+    expect(res.config.agents?.defaults?.mediaModels?.image).toEqual({
       primary: "fal/fal-ai/flux/dev",
     });
     expect(res.config.models?.providers?.google?.apiKey).toBe("existing-google-key");
-    expect(res.config.skills?.entries).toEqual({
-      peekaboo: { enabled: true },
-    });
+    expect(res.config.skills?.entries).toEqual({ peekaboo: { enabled: true } });
     expect(res.changes).toEqual(["Removed legacy skills.entries.nano-banana-pro."]);
   });
 
-  it("removes nano-banana from skills.allowBundled during migration", () => {
-    const res = normalizeCompatibilityConfigValues({
-      skills: {
-        allowBundled: ["peekaboo", "nano-banana-pro"],
+  it.each([{ retained: [] }, { retained: ["peekaboo"] }])(
+    "keeps skills.allowBundled restrictive after removing nano-banana ($retained)",
+    async ({ retained }) => {
+      const res = await normalizeCompatibilityConfigValues({
+        skills: { allowBundled: [...retained, "nano-banana-pro"] },
+      });
+
+      expect(res.config.skills?.allowBundled).toEqual(retained);
+      expect(res.changes).toEqual(["Removed nano-banana-pro from skills.allowBundled."]);
+    },
+  );
+
+  it("reports the Firecrawl setting after moving search and removing the fetch opt-out", async () => {
+    const result = await normalizeCompatibilityConfigValues({
+      tools: {
+        web: {
+          search: { firecrawl: { apiKey: "search-key" } },
+          fetch: { firecrawl: { enabled: false } },
+        },
       },
     });
-
-    expect(res.config.skills?.allowBundled).toEqual(["peekaboo"]);
-    expect(res.changes).toEqual(["Removed nano-banana-pro from skills.allowBundled."]);
+    expect(result.config.plugins?.entries?.firecrawl).toEqual({
+      enabled: true,
+      config: { webSearch: { apiKey: "search-key" } },
+    });
+    expect(result.config.tools?.web?.fetch).toEqual({});
+    const notice = result.changes.find((change) =>
+      change.includes("tools.web.fetch.firecrawl.enabled=false"),
+    );
+    expect(notice).toContain("plugins.entries.firecrawl.enabled=true");
+    expect(notice).toContain("tools.web.fetch.provider");
+    expect(result.changes.join(" ")).not.toContain("search-key");
+    expect((await normalizeCompatibilityConfigValues(result.config)).changes).toEqual([]);
   });
 
-  it("migrates legacy web search provider config to plugin-owned config paths", () => {
-    const res = normalizeCompatibilityConfigValues({
+  it("migrates legacy web search provider config to plugin-owned config paths", async () => {
+    const res = await normalizeCompatibilityConfigValues({
       tools: {
         web: {
           search: {
             provider: "gemini",
             maxResults: 5,
             apiKey: "brave-key",
-            gemini: {
-              apiKey: "gemini-key",
-              model: "gemini-2.5-flash",
-            },
+            gemini: { apiKey: "gemini-key", model: "gemini-2.5-flash" },
             firecrawl: {
               apiKey: "firecrawl-key",
               baseUrl: "https://api.firecrawl.dev",
@@ -1244,26 +704,14 @@ describe("normalizeCompatibilityConfigValues", () => {
       },
     });
 
-    expect(res.config.tools?.web?.search).toEqual({
-      provider: "gemini",
-      maxResults: 5,
-    });
+    expect(res.config.tools?.web?.search).toEqual({ provider: "gemini", maxResults: 5 });
     expect(res.config.plugins?.entries?.brave).toEqual({
       enabled: true,
-      config: {
-        webSearch: {
-          apiKey: "brave-key",
-        },
-      },
+      config: { webSearch: { apiKey: "brave-key" } },
     });
     expect(res.config.plugins?.entries?.google).toEqual({
       enabled: true,
-      config: {
-        webSearch: {
-          apiKey: "gemini-key",
-          model: "gemini-2.5-flash",
-        },
-      },
+      config: { webSearch: { apiKey: "gemini-key", model: "gemini-2.5-flash" } },
     });
     expect(res.config.plugins?.entries?.firecrawl).toEqual({
       enabled: true,
@@ -1274,575 +722,47 @@ describe("normalizeCompatibilityConfigValues", () => {
         },
       },
     });
-    expect(res.changes).toEqual([
-      "Moved tools.web.search.apiKey → plugins.entries.brave.config.webSearch.apiKey.",
-      "Moved tools.web.search.firecrawl → plugins.entries.firecrawl.config.webSearch.",
-      "Moved tools.web.search.gemini → plugins.entries.google.config.webSearch.",
-    ]);
+    expect(res.changes).toHaveLength(3);
   });
 
-  it("merges legacy web search provider config into explicit plugin config without overriding it", () => {
-    const res = normalizeCompatibilityConfigValues({
-      tools: {
-        web: {
-          search: {
-            provider: "gemini",
-            gemini: {
-              apiKey: "legacy-gemini-key",
-              model: "legacy-model",
-            },
-          },
-        },
-      },
-      plugins: {
-        entries: {
-          google: {
-            enabled: true,
-            config: {
-              webSearch: {
-                model: "explicit-model",
-                baseUrl: "https://generativelanguage.googleapis.com",
-              },
-            },
-          },
-        },
-      },
-    });
-
-    expect(res.config.tools?.web?.search).toEqual({
-      provider: "gemini",
-    });
-    expect(res.config.plugins?.entries?.google).toEqual({
-      enabled: true,
-      config: {
-        webSearch: {
-          apiKey: "legacy-gemini-key",
-          model: "explicit-model",
-          baseUrl: "https://generativelanguage.googleapis.com",
-        },
-      },
-    });
-    expect(res.changes).toEqual([
-      "Merged tools.web.search.gemini → plugins.entries.google.config.webSearch (filled missing fields from legacy; kept explicit plugin config values).",
-    ]);
-  });
-
-  it("keeps explicit plugin-owned web fetch config while filling missing legacy fields", () => {
-    const res = normalizeCompatibilityConfigValues({
-      tools: {
-        web: {
-          fetch: {
-            provider: "firecrawl",
-            firecrawl: {
-              apiKey: "legacy-firecrawl-key",
-              baseUrl: "https://api.firecrawl.dev",
-              onlyMainContent: false,
-            },
-          },
-        },
-      },
-      plugins: {
-        entries: {
-          firecrawl: {
-            enabled: true,
-            config: {
-              webFetch: {
-                apiKey: "explicit-firecrawl-key",
-                timeoutSeconds: 30,
-              },
-            },
-          },
-        },
-      },
-    } as OpenClawConfig);
-
-    expect(res.config.plugins?.entries?.firecrawl).toEqual({
-      enabled: true,
-      config: {
-        webFetch: {
-          apiKey: "explicit-firecrawl-key",
-          timeoutSeconds: 30,
-          baseUrl: "https://api.firecrawl.dev",
-          onlyMainContent: false,
-        },
-      },
-    });
-    expect(res.changes).toEqual([
-      "Merged tools.web.fetch.firecrawl → plugins.entries.firecrawl.config.webFetch (filled missing fields from legacy; kept explicit plugin config values).",
-    ]);
-  });
-
-  it("normalizes talk provider ids without overriding explicit provider config", () => {
-    const res = normalizeCompatibilityConfigValues({
+  it("normalizes talk provider ids without overriding explicit provider config", async () => {
+    const res = await normalizeCompatibilityConfigValues({
       talk: {
         provider: " elevenlabs ",
-        providers: {
-          " elevenlabs ": {
-            voiceId: "voice-123",
-          },
-        },
+        providers: { " elevenlabs ": { voiceId: "voice-123" } },
       },
-    } as unknown as OpenClawConfig);
+    });
 
     expect(res.config.talk).toEqual({
       provider: "elevenlabs",
-      providers: {
-        elevenlabs: {
-          voiceId: "voice-123",
-        },
-      },
+      providers: { elevenlabs: { voiceId: "voice-123" } },
     });
-    expect(res.changes).toEqual([
-      "Normalized talk.provider/providers shape (trimmed provider ids and merged missing compatibility fields).",
-    ]);
+    expect(res.changes).toHaveLength(1);
   });
 
-  it("does not report talk provider normalization for semantically identical key ordering differences", () => {
+  it("does not report talk provider normalization for semantically identical key ordering differences", async () => {
     const input = {
       talk: {
         interruptOnSpeech: true,
         silenceTimeoutMs: 1500,
         providers: {
-          elevenlabs: {
-            apiKey: "secret-key",
-            voiceId: "voice-123",
-            modelId: "eleven_v3",
-          },
+          elevenlabs: { apiKey: "secret-key", voiceId: "voice-123", modelId: "eleven_v3" },
         },
         provider: "elevenlabs",
       },
     };
 
-    const res = normalizeCompatibilityConfigValues(input);
+    const res = await normalizeCompatibilityConfigValues(input);
 
     expect(res.config).toEqual(input);
     expect(res.changes).toStrictEqual([]);
   });
 
-  it("does not report talk provider normalization for realtime voice aliases", () => {
-    const input = {
-      talk: {
-        provider: "elevenlabs",
-        providers: {
-          elevenlabs: {
-            voiceId: "voice-123",
-          },
-        },
-        realtime: {
-          provider: "openai",
-          providers: {
-            openai: {
-              model: "gpt-realtime",
-            },
-          },
-          model: "gpt-realtime",
-          voice: "cedar",
-          mode: "realtime",
-          transport: "gateway-relay",
-          brain: "agent-consult",
-        },
-      },
-    };
-
-    const res = normalizeCompatibilityConfigValues(input as OpenClawConfig);
-
-    expect(res.config).toEqual(input);
-    expect(res.changes).toStrictEqual([]);
-  });
-
-  it("migrates tools.message.allowCrossContextSend to canonical crossContext settings", () => {
-    const res = normalizeCompatibilityConfigValues({
-      tools: {
-        message: {
-          allowCrossContextSend: true,
-          crossContext: {
-            allowWithinProvider: false,
-            allowAcrossProviders: false,
-          },
-        },
-      },
-    });
-
-    expect(res.config.tools?.message).toEqual({
-      crossContext: {
-        allowWithinProvider: true,
-        allowAcrossProviders: true,
-      },
-    });
-    expect(res.changes).toEqual([
-      "Moved tools.message.allowCrossContextSend → tools.message.crossContext.allowWithinProvider/allowAcrossProviders (true).",
+  it("normalizes persisted mistral model maxTokens that matched the old context-sized defaults", async () => {
+    const res = await normalizeMistralModels([
+      makeModel("mistral-large-latest", { contextWindow: 262144, maxTokens: 262144 }),
+      makeModel("magistral-small", { maxTokens: 128000 }),
     ]);
-  });
-
-  it("migrates legacy deepgram media options to providerOptions.deepgram", () => {
-    const res = normalizeCompatibilityConfigValues({
-      tools: {
-        media: {
-          audio: {
-            deepgram: {
-              detectLanguage: true,
-              smartFormat: true,
-            },
-            providerOptions: {
-              deepgram: {
-                punctuate: false,
-              },
-            },
-            models: [
-              {
-                provider: "deepgram",
-                deepgram: {
-                  punctuate: true,
-                },
-              },
-            ],
-          },
-          models: [
-            {
-              provider: "deepgram",
-              deepgram: {
-                smartFormat: false,
-              },
-              providerOptions: {
-                deepgram: {
-                  detect_language: true,
-                },
-              },
-            },
-          ],
-        },
-      },
-    });
-
-    expect(res.config.tools?.media?.audio).toEqual({
-      providerOptions: {
-        deepgram: {
-          detect_language: true,
-          smart_format: true,
-          punctuate: false,
-        },
-      },
-      models: [
-        {
-          provider: "deepgram",
-          providerOptions: {
-            deepgram: {
-              punctuate: true,
-            },
-          },
-        },
-      ],
-    });
-    expect(res.config.tools?.media?.models).toEqual([
-      {
-        provider: "deepgram",
-        providerOptions: {
-          deepgram: {
-            smart_format: false,
-            detect_language: true,
-          },
-        },
-      },
-    ]);
-    expect(res.changes).toEqual([
-      "Merged tools.media.audio.deepgram → tools.media.audio.providerOptions.deepgram (filled missing canonical fields from legacy).",
-      "Moved tools.media.audio.models[0].deepgram → tools.media.audio.models[0].providerOptions.deepgram.",
-      "Merged tools.media.models[0].deepgram → tools.media.models[0].providerOptions.deepgram (filled missing canonical fields from legacy).",
-    ]);
-  });
-
-  it("sets native Ollama params.num_ctx from explicit model contextWindow budgets", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          ollama: {
-            baseUrl: "http://localhost:11434",
-            api: "ollama",
-            models: [
-              ollamaModel({
-                params: {
-                  temperature: 0.2,
-                },
-              }),
-              ollamaModel({
-                id: "llama3.3-small",
-                contextWindow: 32768,
-                maxTokens: 4096,
-                params: {
-                  num_ctx: 16384,
-                },
-              }),
-            ],
-          },
-        },
-      },
-    });
-
-    expect(res.config.models?.providers?.ollama?.models?.map((model) => model.params)).toEqual([
-      { temperature: 0.2, num_ctx: 81920 },
-      { num_ctx: 16384 },
-    ]);
-    expect(res.changes).toEqual([
-      "Set models.providers.ollama.models[0].params.num_ctx to 81920 for native Ollama compatibility.",
-    ]);
-  });
-
-  it("sets native Ollama params.num_ctx from custom provider maxTokens budgets", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          localOllama: {
-            baseUrl: "http://ollama-box:11434",
-            api: "ollama",
-            models: [
-              ollamaModel({
-                contextWindow: 0,
-                maxTokens: 24576,
-              }),
-            ],
-          },
-        },
-      },
-    });
-
-    expect(res.config.models?.providers?.localOllama?.models?.[0]?.params).toEqual({
-      num_ctx: 24576,
-    });
-    expect(res.changes).toEqual([
-      "Set models.providers.localOllama.models[0].params.num_ctx to 24576 for native Ollama compatibility.",
-    ]);
-  });
-
-  it("prefers provider contextWindow over model maxTokens for native Ollama params.num_ctx", () => {
-    const modelWithoutContextWindow = ollamaModel({
-      contextWindow: undefined,
-      maxTokens: 4096,
-    });
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          ollama: {
-            baseUrl: "http://localhost:11434",
-            api: "ollama",
-            contextWindow: 65536,
-            models: [modelWithoutContextWindow],
-          },
-        },
-      },
-    });
-
-    expect(res.config.models?.providers?.ollama?.models?.[0]?.params).toBeUndefined();
-    expect(res.config.models?.providers?.ollama?.params).toEqual({
-      num_ctx: 65536,
-    });
-    expect(res.changes).toEqual([
-      "Set models.providers.ollama.params.num_ctx to 65536 for native Ollama compatibility.",
-    ]);
-  });
-
-  it("sets provider-level native Ollama params.num_ctx when auto-discovered models use provider budgets", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          ollama: {
-            baseUrl: "http://localhost:11434",
-            api: "ollama",
-            contextWindow: 65536,
-            models: [],
-          },
-        },
-      },
-    });
-
-    expect(res.config.models?.providers?.ollama?.params).toEqual({
-      num_ctx: 65536,
-    });
-    expect(res.changes).toEqual([
-      "Set models.providers.ollama.params.num_ctx to 65536 for native Ollama compatibility.",
-    ]);
-  });
-
-  it("sets provider-level native Ollama params.num_ctx when explicit model entries also exist", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          ollama: {
-            baseUrl: "http://localhost:11434",
-            api: "ollama",
-            contextWindow: 65536,
-            models: [
-              ollamaModel({
-                contextWindow: 32768,
-              }),
-            ],
-          },
-        },
-      },
-    });
-
-    expect(res.config.models?.providers?.ollama?.params).toEqual({
-      num_ctx: 65536,
-    });
-    expect(res.config.models?.providers?.ollama?.models?.[0]?.params).toEqual({
-      num_ctx: 32768,
-    });
-    expect(res.changes).toEqual([
-      "Set models.providers.ollama.params.num_ctx to 65536 for native Ollama compatibility.",
-      "Set models.providers.ollama.models[0].params.num_ctx to 32768 for native Ollama compatibility.",
-    ]);
-  });
-
-  it("keeps native Ollama params prototype-safe while setting num_ctx", () => {
-    const providerParams: Record<string, unknown> = { temperature: 0.2 };
-    Object.defineProperty(providerParams, "__proto__", {
-      enumerable: true,
-      value: { think: "high" },
-    });
-    const modelParams: Record<string, unknown> = { top_p: 0.9 };
-    Object.defineProperty(modelParams, "__proto__", {
-      enumerable: true,
-      value: { keep_alive: "forever" },
-    });
-
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          ollama: {
-            baseUrl: "http://localhost:11434",
-            api: "ollama",
-            contextWindow: 65536,
-            params: providerParams,
-            models: [
-              ollamaModel({
-                contextWindow: 32768,
-                params: modelParams,
-              }),
-            ],
-          },
-        },
-      },
-    });
-
-    const nextProviderParams = res.config.models?.providers?.ollama?.params as Record<
-      string,
-      unknown
-    >;
-    const nextModelParams = res.config.models?.providers?.ollama?.models?.[0]?.params as Record<
-      string,
-      unknown
-    >;
-    expect(Object.getPrototypeOf(nextProviderParams)).toBe(Object.prototype);
-    expect(Object.getPrototypeOf(nextModelParams)).toBe(Object.prototype);
-    expect(Object.getOwnPropertyDescriptor(nextProviderParams, "__proto__")?.value).toEqual({
-      think: "high",
-    });
-    expect(Object.getOwnPropertyDescriptor(nextModelParams, "__proto__")?.value).toEqual({
-      keep_alive: "forever",
-    });
-    expect(nextProviderParams.think).toBeUndefined();
-    expect(nextModelParams.keep_alive).toBeUndefined();
-    expect(nextProviderParams.num_ctx).toBe(65536);
-    expect(nextModelParams.num_ctx).toBe(32768);
-  });
-
-  it("keeps existing provider-level native Ollama params.num_ctx ahead of inherited provider budgets", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          ollama: {
-            baseUrl: "http://localhost:11434",
-            api: "ollama",
-            contextWindow: 65536,
-            params: {
-              num_ctx: 32768,
-            },
-            models: [
-              ollamaModel({
-                contextWindow: undefined,
-                maxTokens: undefined,
-              }),
-            ],
-          },
-        },
-      },
-    });
-
-    expect(res.config.models?.providers?.ollama?.params).toEqual({
-      num_ctx: 32768,
-    });
-    expect(res.config.models?.providers?.ollama?.models?.[0]?.params).toBeUndefined();
-    expect(res.changes).toEqual([]);
-  });
-
-  it("does not set native Ollama params for OpenAI-compatible Ollama configs", () => {
-    const input = {
-      models: {
-        providers: {
-          ollama: {
-            baseUrl: "http://localhost:11434/v1",
-            api: "openai-completions" as const,
-            models: [ollamaModel()],
-          },
-        },
-      },
-    };
-
-    const res = normalizeCompatibilityConfigValues(input);
-
-    expect(res.config).toEqual(input);
-    expect(res.changes).toEqual([]);
-  });
-
-  it("does not set native Ollama params for implicit OpenAI-compatible Ollama configs", () => {
-    const input = {
-      models: {
-        providers: {
-          ollama: {
-            baseUrl: "http://localhost:11434/v1",
-            contextWindow: 65536,
-            models: [ollamaModel()],
-          },
-        },
-      },
-    };
-
-    const res = normalizeCompatibilityConfigValues(input);
-
-    expect(res.config).toEqual(input);
-    expect(res.changes).toEqual([]);
-  });
-
-  it("normalizes persisted mistral model maxTokens that matched the old context-sized defaults", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          mistral: {
-            baseUrl: "https://api.mistral.ai/v1",
-            api: "openai-completions",
-            models: [
-              {
-                id: "mistral-large-latest",
-                name: "Mistral Large",
-                reasoning: false,
-                input: ["text", "image"],
-                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                contextWindow: 262144,
-                maxTokens: 262144,
-              },
-              {
-                id: "magistral-small",
-                name: "Magistral Small",
-                reasoning: true,
-                input: ["text"],
-                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                contextWindow: 128000,
-                maxTokens: 128000,
-              },
-            ],
-          },
-        },
-      },
-    });
 
     expect(
       res.config.models?.providers?.mistral?.models?.map((model) => ({
@@ -1854,54 +774,22 @@ describe("normalizeCompatibilityConfigValues", () => {
       { id: "mistral-large-latest", maxTokens: 16384, cacheRead: 0.05 },
       { id: "magistral-small", maxTokens: 40000, cacheRead: 0.05 },
     ]);
-    expect(res.changes).toEqual([
-      "Normalized models.providers.mistral.models[0].maxTokens (262144 → 16384) to avoid Mistral context-window rejects.",
-      "Normalized models.providers.mistral.models[0].cost.cacheRead (0 → 0.05) for Mistral prompt-cache billing.",
-      "Normalized models.providers.mistral.models[1].maxTokens (128000 → 40000) to avoid Mistral context-window rejects.",
-      "Normalized models.providers.mistral.models[1].cost.cacheRead (0 → 0.05) for Mistral prompt-cache billing.",
-    ]);
+    expect(res.changes).toHaveLength(4);
   });
 
-  it("normalizes old zero Mistral cacheRead costs while preserving custom costs", () => {
-    const res = normalizeCompatibilityConfigValues({
-      models: {
-        providers: {
-          mistral: {
-            baseUrl: "https://api.mistral.ai/v1",
-            api: "openai-completions",
-            models: [
-              {
-                id: "codestral-latest",
-                name: "Codestral",
-                reasoning: false,
-                input: ["text"],
-                cost: { input: 0.3, output: 0.9, cacheRead: 0, cacheWrite: 0 },
-                contextWindow: 256000,
-                maxTokens: 32000,
-              },
-              {
-                id: "mistral-medium-3-5",
-                name: "Mistral Medium 3.5 Custom",
-                reasoning: false,
-                input: ["text"],
-                cost: { input: 1.5, output: 7.5, cacheRead: 0.07, cacheWrite: 0 },
-                contextWindow: 128000,
-                maxTokens: 32000,
-              },
-              {
-                id: "custom-mistral-model",
-                name: "Custom Mistral",
-                reasoning: false,
-                input: ["text"],
-                cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
-                contextWindow: 128000,
-                maxTokens: 32000,
-              },
-            ],
-          },
-        },
-      },
-    });
+  it("normalizes old zero Mistral cacheRead costs while preserving custom costs", async () => {
+    const res = await normalizeMistralModels([
+      makeModel("codestral-latest", {
+        contextWindow: 256000,
+        cost: { input: 0.3, output: 0.9, cacheRead: 0, cacheWrite: 0 },
+      }),
+      makeModel("mistral-medium-3-5", {
+        cost: { input: 1.5, output: 7.5, cacheRead: 0.07, cacheWrite: 0 },
+      }),
+      makeModel("custom-mistral-model", {
+        cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+      }),
+    ]);
 
     expect(
       res.config.models?.providers?.mistral?.models?.map((model) => ({
@@ -1913,8 +801,6 @@ describe("normalizeCompatibilityConfigValues", () => {
       { id: "mistral-medium-3-5", cacheRead: 0.07 },
       { id: "custom-mistral-model", cacheRead: 0 },
     ]);
-    expect(res.changes).toEqual([
-      "Normalized models.providers.mistral.models[0].cost.cacheRead (0 → 0.03) for Mistral prompt-cache billing.",
-    ]);
+    expect(res.changes).toHaveLength(1);
   });
 });

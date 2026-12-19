@@ -1,31 +1,28 @@
-// Console logging helpers format and write messages to console streams.
 import util from "node:util";
-import { stripAnsi } from "../../packages/terminal-core/src/ansi.js";
-import type { OpenClawConfig } from "../config/types.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { stripAnsi } from "../../packages/terminal-core/src/ansi-strip.js";
+import { clearActiveProgressLine } from "../../packages/terminal-core/src/progress-line.js";
+import { exitAfterSignalExitBarriers } from "../cli/signal-exit-barrier.js";
 import { isVerbose } from "../global-state.js";
-import { readLoggingConfig, shouldSkipMutatingLoggingConfigRead } from "./config.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { readLoggingConfig } from "./config.js";
 import { resolveEnvLogLevelOverride } from "./env-log-level.js";
+import { formatJsonConsoleLine } from "./json-console-line.js";
 import { type LogLevel, normalizeLogLevel } from "./levels.js";
 import { getLogger } from "./logger.js";
 import { redactSensitiveText } from "./redact.js";
 import { loggingState } from "./state.js";
-import { formatLocalIsoWithOffset, formatTimestamp } from "./timestamps.js";
+import { formatTimestamp } from "./timestamps.js";
 import type { ConsoleStyle, LoggerSettings } from "./types.js";
 
 export type { ConsoleStyle } from "./types.js";
+export { routeLogsToStderr } from "./state.js";
+export { formatJsonConsoleLine };
 type ConsoleSettings = {
   level: LogLevel;
   style: ConsoleStyle;
 };
 export type ConsoleLoggerSettings = ConsoleSettings;
-
-type ConsoleConfigLoader = () => OpenClawConfig["logging"] | undefined;
-const loadConfigFallbackDefault: ConsoleConfigLoader = () => undefined;
-let loadConfigFallback: ConsoleConfigLoader = loadConfigFallbackDefault;
-
-export function setConsoleConfigLoaderForTests(loader?: ConsoleConfigLoader): void {
-  loadConfigFallback = loader ?? loadConfigFallbackDefault;
-}
 
 function normalizeConsoleLevel(level?: string): LogLevel {
   if (isVerbose()) {
@@ -49,8 +46,6 @@ function normalizeConsoleStyle(style?: string): ConsoleStyle {
 
 function resolveConsoleSettings(): ConsoleSettings {
   const envLevel = resolveEnvLogLevelOverride();
-  // Test runs default to silent console logging unless explicitly overridden.
-  // Skip config-file and full config fallback reads in this fast path.
   if (
     process.env.VITEST === "true" &&
     process.env.OPENCLAW_TEST_CONSOLE !== "1" &&
@@ -61,49 +56,20 @@ function resolveConsoleSettings(): ConsoleSettings {
     return { level: "silent", style: normalizeConsoleStyle(undefined) };
   }
 
-  let cfg: OpenClawConfig["logging"] | undefined =
-    (loggingState.overrideSettings as LoggerSettings | null) ?? readLoggingConfig();
-  if (!cfg && !shouldSkipMutatingLoggingConfigRead()) {
-    if (loggingState.resolvingConsoleSettings) {
-      cfg = undefined;
-    } else {
-      loggingState.resolvingConsoleSettings = true;
-      try {
-        cfg = loadConfigFallback();
-      } finally {
-        loggingState.resolvingConsoleSettings = false;
-      }
-    }
-  }
+  const cfg = (loggingState.overrideSettings as LoggerSettings | null) ?? readLoggingConfig();
   const level = envLevel ?? normalizeConsoleLevel(cfg?.consoleLevel);
   const style = normalizeConsoleStyle(cfg?.consoleStyle);
   return { level, style };
 }
 
-function consoleSettingsChanged(a: ConsoleSettings | null, b: ConsoleSettings) {
-  if (!a) {
-    return true;
-  }
-  return a.level !== b.level || a.style !== b.style;
-}
-
 export function getConsoleSettings(): ConsoleLoggerSettings {
-  const settings = resolveConsoleSettings();
   const cached = loggingState.cachedConsoleSettings as ConsoleSettings | null;
-  if (!cached || consoleSettingsChanged(cached, settings)) {
-    loggingState.cachedConsoleSettings = settings;
+  if (cached) {
+    return cached;
   }
-  return loggingState.cachedConsoleSettings as ConsoleSettings;
-}
-
-export function getResolvedConsoleSettings(): ConsoleLoggerSettings {
-  return getConsoleSettings();
-}
-
-// Route all console output (including tslog console writes) to stderr.
-// This keeps stdout clean for RPC/JSON modes.
-export function routeLogsToStderr(): void {
-  loggingState.forceConsoleToStderr = true;
+  const settings = resolveConsoleSettings();
+  loggingState.cachedConsoleSettings = settings;
+  return settings;
 }
 
 export function setConsoleSubsystemFilter(filters?: string[] | null): void {
@@ -115,16 +81,20 @@ export function setConsoleSubsystemFilter(filters?: string[] | null): void {
   loggingState.consoleSubsystemFilter = normalized.length > 0 ? normalized : null;
 }
 
-export function setConsoleTimestampPrefix(enabled: boolean): void {
-  loggingState.consoleTimestampPrefix = enabled;
+export async function withConsoleSubsystemsSuppressed<T>(work: () => Promise<T>): Promise<T> {
+  const previousFilter = loggingState.consoleSubsystemFilter
+    ? [...loggingState.consoleSubsystemFilter]
+    : null;
+  setConsoleSubsystemFilter(["__openclaw_tui_quiet__"]);
+  try {
+    return await work();
+  } finally {
+    setConsoleSubsystemFilter(previousFilter);
+  }
 }
 
-function normalizeConsoleSubsystem(subsystem?: string | null): string | null {
-  if (typeof subsystem !== "string") {
-    return null;
-  }
-  const normalized = subsystem.trim();
-  return normalized.length > 0 ? normalized : null;
+export function setConsoleTimestampPrefix(enabled: boolean): void {
+  loggingState.consoleTimestampPrefix = enabled;
 }
 
 export function shouldLogSubsystemToConsole(subsystem?: string | null): boolean {
@@ -132,7 +102,7 @@ export function shouldLogSubsystemToConsole(subsystem?: string | null): boolean 
   if (!filter || filter.length === 0) {
     return true;
   }
-  const normalizedSubsystem = normalizeConsoleSubsystem(subsystem);
+  const normalizedSubsystem = normalizeOptionalString(subsystem);
   if (!normalizedSubsystem) {
     return false;
   }
@@ -149,19 +119,19 @@ const SUPPRESSED_CONSOLE_PREFIXES = [
   "Session already open",
 ] as const;
 
+const NODE_PROCESS_WARNING_PREFIX = `(${process.release.name}:${process.pid}) `;
+
 function shouldSuppressConsoleMessage(message: string): boolean {
-  if (SUPPRESSED_CONSOLE_PREFIXES.some((prefix) => message.startsWith(prefix))) {
-    return true;
-  }
-  if (isVerbose()) {
-    return false;
-  }
-  return false;
+  return SUPPRESSED_CONSOLE_PREFIXES.some((prefix) => message.startsWith(prefix));
 }
 
-function isEpipeError(err: unknown): boolean {
+function brokenOutputReason(err: unknown): string | undefined {
   const code = (err as { code?: string })?.code;
-  return code === "EPIPE" || code === "EIO";
+  return code === "EPIPE"
+    ? "output pipe closed (EPIPE)"
+    : code === "EIO"
+      ? "output I/O failed (EIO)"
+      : undefined;
 }
 
 export function formatConsoleTimestamp(style: ConsoleStyle): string {
@@ -169,7 +139,18 @@ export function formatConsoleTimestamp(style: ConsoleStyle): string {
   if (style === "pretty") {
     return formatTimestamp(now, { style: "short" }).replace(/[+-]\d{2}:\d{2}$/, "");
   }
-  return formatLocalIsoWithOffset(now);
+  return formatTimestamp(now, { style: "long" });
+}
+
+function captureConsoleTraceStack(message: string, caller: (...args: unknown[]) => void): string {
+  const trace = new Error(message);
+  trace.name = "Trace";
+  Error.captureStackTrace(trace, caller);
+  return trace.stack === undefined
+    ? `Trace: ${message}`
+    : typeof trace.stack === "string"
+      ? trace.stack
+      : util.format(trace.stack);
 }
 
 function hasTimestampPrefix(value: string): boolean {
@@ -178,32 +159,107 @@ function hasTimestampPrefix(value: string): boolean {
   );
 }
 
-/**
- * Route console.* calls through file logging while still emitting to stdout/stderr.
- * This keeps user-facing output unchanged but guarantees every console call is captured in log files.
- */
+const consoleReports = resolveGlobalSingleton(
+  Symbol.for("openclaw.consoleReports"),
+  () => new WeakMap<object, string>(),
+);
+
+function redactConsoleText(text: string, foldSeparators = false): string {
+  const redacted = redactSensitiveText(text);
+  return foldSeparators ? redacted.replace(/[\u2028\u2029]/gu, " ") : redacted;
+}
+
+export function consoleReportWithFoldedSeparators(text: string) {
+  if (!/[\u2028\u2029]/u.test(text)) {
+    return text;
+  }
+  const display = () => redactConsoleText(text, true);
+  const report = { toString: display, [util.inspect.custom]: display };
+  consoleReports.set(report, text);
+  return report;
+}
+
+function writeFormattedConsoleOutput(params: {
+  level: LogLevel;
+  args: unknown[];
+  formatted: string;
+  write: (...args: unknown[]) => void;
+  caller?: (...args: unknown[]) => void;
+  foldSeparators?: boolean;
+}) {
+  const consoleStyle = getConsoleSettings().style;
+  const trimmed =
+    consoleStyle !== "json" && loggingState.consoleTimestampPrefix
+      ? stripAnsi(params.formatted).trimStart()
+      : "";
+  const timestamp =
+    trimmed && !hasTimestampPrefix(trimmed) ? formatConsoleTimestamp(consoleStyle) : "";
+  const stack =
+    params.level === "trace" && params.caller
+      ? captureConsoleTraceStack(params.formatted, params.caller)
+      : undefined;
+  try {
+    const rendered =
+      consoleStyle === "json"
+        ? formatJsonConsoleLine({
+            level: params.level,
+            message: stripAnsi(params.formatted),
+            meta: stack === undefined ? undefined : { stack: stripAnsi(stack) },
+          })
+        : redactConsoleText(stack ?? params.formatted, params.foldSeparators);
+    const line = timestamp ? `${timestamp} ${rendered}` : rendered;
+    clearActiveProgressLine();
+    if (loggingState.forceConsoleToStderr) {
+      process.stderr.write(`${line}\n`);
+    } else if (
+      consoleStyle !== "json" &&
+      !timestamp &&
+      params.args.length === 0 &&
+      stack === undefined
+    ) {
+      params.write.apply(console, params.args as []);
+    } else {
+      params.write.call(console, line);
+    }
+  } catch (err) {
+    if (brokenOutputReason(err)) {
+      return;
+    }
+    throw err;
+  }
+}
+
+export function writeRootConsoleLine(method: "log" | "error", line: string): boolean {
+  const rawConsole = loggingState.rawConsole;
+  if (!rawConsole) {
+    return false;
+  }
+  if (shouldSuppressConsoleMessage(line)) {
+    return true;
+  }
+  const level = method === "error" ? "error" : "info";
+  writeFormattedConsoleOutput({
+    level,
+    args: [line],
+    formatted: line,
+    write: rawConsole[method],
+  });
+  return true;
+}
+
 export function enableConsoleCapture(): void {
   if (loggingState.consolePatched) {
     return;
   }
   loggingState.consolePatched = true;
 
-  // Handle async EPIPE errors on stdout/stderr. The synchronous try/catch in
-  // the forward() wrapper below only covers errors thrown during write dispatch.
-  // When the receiving pipe closes (e.g. during shutdown), Node emits the error
-  // asynchronously on the stream. Without a listener this becomes an uncaught
-  // exception that crashes the gateway.
-  // Guard separately from consolePatched so test resets don't stack listeners.
   if (!loggingState.streamErrorHandlersInstalled) {
     loggingState.streamErrorHandlersInstalled = true;
     for (const stream of [process.stdout, process.stderr]) {
       stream.on("error", (err) => {
-        if (isEpipeError(err)) {
-          // stdout/stderr broken means the process is orphaned (e.g. the parent
-          // service restarted and closed the journal pipe). Exit cleanly instead
-          // of spinning in a tight loop where every log attempt re-triggers EPIPE.
-          const exitCode = process.exitCode;
-          process.exit(exitCode !== undefined && exitCode !== 0 && exitCode !== "0" ? exitCode : 0);
+        const reason = brokenOutputReason(err);
+        if (reason) {
+          exitAfterSignalExitBarriers(process.exitCode ?? 0, reason);
           return;
         }
         throw err;
@@ -211,21 +267,12 @@ export function enableConsoleCapture(): void {
     }
   }
 
-  let logger: ReturnType<typeof getLogger> | null = null;
-  const getLoggerLazy = () => {
-    if (!logger) {
-      logger = getLogger();
-    }
-    return logger;
-  };
-
   const original = {
     log: console.log,
     info: console.info,
     warn: console.warn,
     error: console.error,
     debug: console.debug,
-    trace: console.trace,
   };
   loggingState.rawConsole = {
     log: original.log,
@@ -234,75 +281,47 @@ export function enableConsoleCapture(): void {
     error: original.error,
   };
 
-  const forward =
-    (level: LogLevel, orig: (...args: unknown[]) => void) =>
-    (...args: unknown[]) => {
-      const formatted = util.format(...args);
+  const forward = (
+    level: Exclude<LogLevel, "fatal" | "silent">,
+    orig: (...args: unknown[]) => void,
+  ) => {
+    const forwardedConsoleCall = (...args: unknown[]) => {
+      const value = args.length === 1 ? args[0] : undefined;
+      const report =
+        typeof value === "object" && value !== null ? consoleReports.get(value) : undefined;
+      const formatted = report ?? util.format(...args);
+      let routedLevel = level;
+      if (level === "error" && formatted.startsWith(NODE_PROCESS_WARNING_PREFIX)) {
+        const caller = util.getCallSites(2, { sourceMap: false })[1];
+        if (
+          caller?.functionName === "writeOut" &&
+          caller.scriptName === "node:internal/process/warning"
+        ) {
+          routedLevel = "warn";
+        }
+      }
       if (shouldSuppressConsoleMessage(formatted)) {
         return;
       }
-      const trimmed = stripAnsi(formatted).trimStart();
-      const shouldPrefixTimestamp =
-        loggingState.consoleTimestampPrefix && trimmed.length > 0 && !hasTimestampPrefix(trimmed);
-      const timestamp = shouldPrefixTimestamp
-        ? formatConsoleTimestamp(getConsoleSettings().style)
-        : "";
       try {
-        const resolvedLogger = getLoggerLazy();
-        // Map console levels to file logger
-        if (level === "trace") {
-          resolvedLogger.trace(formatted);
-        } else if (level === "debug") {
-          resolvedLogger.debug(formatted);
-        } else if (level === "info") {
-          resolvedLogger.info(formatted);
-        } else if (level === "warn") {
-          resolvedLogger.warn(formatted);
-        } else if (level === "error" || level === "fatal") {
-          resolvedLogger.error(formatted);
-        } else {
-          resolvedLogger.info(formatted);
-        }
-      } catch {
-        // never block console output on logging failures
-      }
-      if (loggingState.forceConsoleToStderr) {
-        // In --json mode, all console.* writes are diagnostics and should stay off stdout.
-        try {
-          const redacted = redactSensitiveText(formatted);
-          const line = timestamp ? `${timestamp} ${redacted}` : redacted;
-          process.stderr.write(`${line}\n`);
-        } catch (err) {
-          if (isEpipeError(err)) {
-            return;
-          }
-          throw err;
-        }
-      } else {
-        try {
-          const redacted = redactSensitiveText(formatted);
-          if (!timestamp) {
-            if (args.length === 0) {
-              orig.apply(console, args as []);
-              return;
-            }
-            orig.call(console, redacted);
-            return;
-          }
-          orig.call(console, redacted ? `${timestamp} ${redacted}` : timestamp);
-        } catch (err) {
-          if (isEpipeError(err)) {
-            return;
-          }
-          throw err;
-        }
-      }
+        getLogger()[routedLevel](formatted);
+      } catch {}
+      writeFormattedConsoleOutput({
+        level: routedLevel,
+        args,
+        formatted,
+        write: orig,
+        caller: forwardedConsoleCall,
+        foldSeparators: report !== undefined,
+      });
     };
+    return forwardedConsoleCall;
+  };
 
   console.log = forward("info", original.log);
   console.info = forward("info", original.info);
   console.warn = forward("warn", original.warn);
   console.error = forward("error", original.error);
   console.debug = forward("debug", original.debug);
-  console.trace = forward("trace", original.trace);
+  console.trace = forward("trace", original.error);
 }

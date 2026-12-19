@@ -1,643 +1,325 @@
-// ACPX tests cover runtime plugin behavior.
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { RequestedModelUnsupportedError } from "acpx/runtime";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { useAutoCleanupTempDirTracker } from "openclaw/plugin-sdk/test-env";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AcpRuntimeError,
-  type AcpRuntime,
   type AcpRuntimeEvent,
-  type AcpRuntimeTurn,
+  type AcpRuntimeTurnResult,
 } from "../runtime-api.js";
+import { OPENCLAW_CODEX_CONFIG_ARG } from "./codex-adapter.js";
+import { renderAgentCommand, type AcpxAgentCommand } from "./command-line.js";
 import { OPENCLAW_ACPX_LEASE_ID_ARG, OPENCLAW_GATEWAY_INSTANCE_ID_ARG } from "./process-lease.js";
-import { AcpxRuntime, testing, type AcpSessionStore } from "./runtime.js";
+import {
+  CODEX_ACP_WRAPPER_COMMAND,
+  makeEmptySessionStore,
+  makeLeasedRuntime,
+  makeLeaseStore,
+  makeRuntime,
+  makeSessionStore as sessionStore,
+  makeTurn,
+  observeLaunch,
+  runtimeCommand,
+} from "./runtime.test-support.js";
+import { resolveAcpxSessionResource } from "./session-owner.js";
 
-type TestSessionStore = {
-  load(sessionId: string): Promise<Record<string, unknown> | undefined>;
-  save(record: Record<string, unknown>): Promise<void>;
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+const CODEX_ACP_COMMAND = "npx @agentclientprotocol/codex-acp@1.11.0";
+const sessionKey = "agent:codex:acp:binding:test";
+const testHandle = { sessionKey, backend: "acpx", runtimeSessionName: sessionKey };
+const ensureInput = { sessionKey, agent: "codex", mode: "persistent" as const };
+const WRAPPER_ROOT = "/tmp/openclaw/acpx";
+const gatewayOptions = {
+  openclawGatewayInstanceId: "gateway-test",
+  openclawWrapperRoot: WRAPPER_ROOT,
+};
+const closeInput = { handle: testHandle, reason: "user-close" };
+const progress: AcpRuntimeEvent = { type: "text_delta", text: "Progress" };
+const providerError = {
+  code: "ACP_TURN_FAILED",
+  detailCode: "PROVIDER_ERROR",
+  message: "Provider failed",
+  retryable: false,
+};
+const invalidOption = "ACP_INVALID_RUNTIME_OPTION";
+const bedrockModel = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/claude";
+const turnInput = {
+  handle: testHandle,
+  text: "Do work",
+  mode: "prompt" as const,
+  requestId: "turn",
 };
 
-const DOCUMENTED_OPENCLAW_BRIDGE_COMMAND =
-  "env OPENCLAW_HIDE_BANNER=1 OPENCLAW_SUPPRESS_NOTES=1 openclaw acp --url ws://127.0.0.1:18789 --token-file ~/.openclaw/gateway.token --session agent:main:main";
-const CODEX_ACP_COMMAND = "npx @zed-industries/codex-acp@0.13.0";
-const CODEX_ACP_WRAPPER_COMMAND = `node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"`;
-const CODEX_ACP_WRAPPER_COMMAND_WITH_LEASE = `${CODEX_ACP_WRAPPER_COMMAND} ${OPENCLAW_ACPX_LEASE_ID_ARG} lease-close ${OPENCLAW_GATEWAY_INSTANCE_ID_ARG} gateway-test`;
-const LOCAL_NODE_MODULES_CODEX_COMMAND = `node "${path.resolve(
-  "node_modules/@zed-industries/codex-acp/bin/codex-acp.js",
-)}"`;
+async function collectEvents(source: AsyncIterable<AcpRuntimeEvent>) {
+  const collected: AcpRuntimeEvent[] = [];
+  for await (const event of source) {
+    collected.push(event);
+  }
+  return collected;
+}
 
-function makeRuntime(
-  baseStore: TestSessionStore,
-  options: Partial<ConstructorParameters<typeof AcpxRuntime>[0]> = {},
-  testOptions?: ConstructorParameters<typeof AcpxRuntime>[1],
-): {
-  runtime: AcpxRuntime;
-  wrappedStore: TestSessionStore & { markFresh: (sessionKey: string) => void };
-  delegate: {
-    cancel: AcpRuntime["cancel"];
-    close: AcpRuntime["close"];
-    ensureSession: AcpRuntime["ensureSession"];
-    startTurn: NonNullable<AcpRuntime["startTurn"]>;
-    runTurn: AcpRuntime["runTurn"];
-    getStatus: NonNullable<AcpRuntime["getStatus"]>;
-    setConfigOption: NonNullable<AcpRuntime["setConfigOption"]>;
-    isHealthy(): boolean;
-    probeAvailability(): Promise<void>;
+async function* events(...values: AcpRuntimeEvent[]) {
+  yield* values;
+}
+
+function savedSession(overrides: Record<string, unknown> = {}) {
+  return { name: sessionKey, agentCommand: CODEX_ACP_WRAPPER_COMMAND, ...overrides };
+}
+
+function persistentSession(agentCommand = CODEX_ACP_WRAPPER_COMMAND) {
+  return savedSession({
+    acpxRecordId: "record-1",
+    acpSessionId: "session-1",
+    agentCommand,
+    cwd: "/tmp",
+    closed: false,
+    pid: 777,
+  });
+}
+
+function leasedRuntime(
+  record?: Record<string, unknown>,
+  cleanup?: Parameters<typeof makeRuntime>[2],
+  wrapperRoot = "/tmp/openclaw/acpx",
+) {
+  const baseStore = sessionStore(record);
+  const leaseStore = makeLeaseStore();
+  return {
+    ...makeLeasedRuntime(
+      baseStore,
+      leaseStore,
+      cleanup?.openclawProcessCleanup,
+      `node "${path.join(wrapperRoot, "codex-acp-wrapper.mjs")}"`,
+      wrapperRoot,
+    ),
+    baseStore,
+    leaseStore,
   };
-  bridgeSafeDelegate: {
-    close: AcpRuntime["close"];
-    ensureSession: AcpRuntime["ensureSession"];
-    getStatus: NonNullable<AcpRuntime["getStatus"]>;
-    setConfigOption: NonNullable<AcpRuntime["setConfigOption"]>;
-    isHealthy(): boolean;
-    probeAvailability(): Promise<void>;
-  };
-} {
-  const runtime = new AcpxRuntime(
-    {
-      cwd: "/tmp",
-      sessionStore: baseStore as unknown as AcpSessionStore,
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "openclaw" ? "openclaw acp" : agentName),
-        list: () => ["codex", "openclaw"],
-      },
-      permissionMode: "approve-reads",
-      ...options,
-    },
-    testOptions,
+}
+
+function mockTurn(
+  delegate: ReturnType<typeof makeRuntime>["delegate"],
+  overrides: Parameters<typeof makeTurn>[1],
+) {
+  return vi.spyOn(delegate, "startTurn").mockImplementation((input) => makeTurn(input, overrides));
+}
+
+function commandForLease(leaseId: string, gateway = "gateway-test") {
+  return `${CODEX_ACP_WRAPPER_COMMAND} ${OPENCLAW_ACPX_LEASE_ID_ARG} ${leaseId} ${OPENCLAW_GATEWAY_INSTANCE_ID_ARG} ${gateway}`;
+}
+
+async function diagnosticRuntime(message: string) {
+  const wrapperRoot = tempDirs.make("openclaw-acpx-runtime-");
+  await fs.writeFile(path.join(wrapperRoot, "codex-acp-wrapper.stderr.diagnostic.log"), message);
+  return makeRuntime(
+    sessionStore({
+      acpxRecordId: sessionKey,
+      agentCommand: CODEX_ACP_WRAPPER_COMMAND,
+      openclawLeaseId: "diagnostic",
+    }),
+    { openclawWrapperRoot: wrapperRoot },
   );
+}
 
+function recordCommand(command: AcpxAgentCommand) {
   return {
-    runtime,
-    wrappedStore: (
-      runtime as unknown as {
-        sessionStore: TestSessionStore & { markFresh: (sessionKey: string) => void };
-      }
-    ).sessionStore,
-    delegate: (
-      runtime as unknown as {
-        delegate: {
-          cancel: AcpRuntime["cancel"];
-          close: AcpRuntime["close"];
-          ensureSession: AcpRuntime["ensureSession"];
-          startTurn: NonNullable<AcpRuntime["startTurn"]>;
-          runTurn: AcpRuntime["runTurn"];
-          getStatus: NonNullable<AcpRuntime["getStatus"]>;
-          setConfigOption: NonNullable<AcpRuntime["setConfigOption"]>;
-          isHealthy(): boolean;
-          probeAvailability(): Promise<void>;
-        };
-      }
-    ).delegate,
-    bridgeSafeDelegate: (
-      runtime as unknown as {
-        bridgeSafeDelegate: {
-          close: AcpRuntime["close"];
-          ensureSession: AcpRuntime["ensureSession"];
-          getStatus: NonNullable<AcpRuntime["getStatus"]>;
-          setConfigOption: NonNullable<AcpRuntime["setConfigOption"]>;
-          isHealthy(): boolean;
-          probeAvailability(): Promise<void>;
-        };
-      }
-    ).bridgeSafeDelegate,
+    agentCommand: renderAgentCommand(command),
+    ...(typeof command === "string" ? {} : { agentArgv: command }),
   };
 }
 
-function makeLeaseStore() {
-  const leases = new Map<string, Record<string, unknown>>();
-  return {
-    leases,
-    store: {
-      load: vi.fn(async (leaseId: string) => leases.get(leaseId) as never),
-      listOpen: vi.fn(async () => Array.from(leases.values()) as never),
-      save: vi.fn(async (lease: Record<string, unknown>) => {
-        leases.set(String(lease.leaseId), lease);
-      }),
-      markState: vi.fn(async (leaseId: string, state: string) => {
-        if (state === "closed" || state === "lost") {
-          leases.delete(leaseId);
-          return;
-        }
-        const lease = leases.get(leaseId);
-        if (lease) {
-          lease.state = state;
-        }
-      }),
-    },
-  };
+function closingRuntime(...args: Parameters<typeof leasedRuntime>) {
+  const fixture = leasedRuntime(...args);
+  vi.spyOn(fixture.delegate, "close").mockResolvedValue(undefined);
+  return fixture;
 }
 
-function readFirstEnsureSessionInput(ensure: {
-  mock: { calls: Array<Array<unknown>> };
-}): Parameters<AcpRuntime["ensureSession"]>[0] {
-  const [call] = ensure.mock.calls;
-  if (!call) {
-    throw new Error("Expected ensureSession to be called");
-  }
-  const [input] = call;
-  if (typeof input !== "object" || input === null) {
-    throw new Error("Expected ensureSession to be called with an input object");
-  }
-  return input as Parameters<AcpRuntime["ensureSession"]>[0];
+function makeAgentRuntime(agent: string, command: AcpxAgentCommand) {
+  const { runtime, delegate } = makeRuntime(makeEmptySessionStore(), {
+    agentRegistry: { resolve: () => command, list: () => [agent] },
+  });
+  const ensure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
+    sessionKey: `agent:${agent}:acp:test`,
+    backend: "acpx",
+    runtimeSessionName: agent,
+  });
+  return { runtime, ensure };
+}
+
+function seedLease(
+  leases: ReturnType<typeof makeLeaseStore>,
+  leaseId: string,
+  rootPid: number,
+  startedAt: number,
+) {
+  leases.leases.set(leaseId, {
+    leaseId,
+    gatewayInstanceId: "gateway-test",
+    sessionKey,
+    wrapperRoot: WRAPPER_ROOT,
+    wrapperPath: path.join(WRAPPER_ROOT, "codex-acp-wrapper.mjs"),
+    rootPid,
+    commandHash: "hash",
+    startedAt,
+    state: "open",
+  });
 }
 
 describe("AcpxRuntime fresh reset wrapper", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
+  beforeEach(() => vi.restoreAllMocks());
 
-  it("rejects unsupported runtime session modes with a clear AcpRuntimeError (issue #73071)", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore);
-    const ensureSpy = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:claude:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "claude",
-    });
-
-    for (const badMode of ["run", "session", "", undefined, null, 0]) {
-      let error: unknown;
-      try {
-        await runtime.ensureSession({
-          sessionKey: "agent:claude:acp:test",
-          agent: "claude",
-          mode: badMode as never,
-        });
-      } catch (caught) {
-        error = caught;
+  it.each([
+    [undefined, undefined, undefined],
+    ["earlier", "earlier-request", undefined],
+    ["current", "   ", null],
+    ["current", " request ", "request"],
+  ] as const)(
+    "only exposes an observed cursor for backend %s (%j)",
+    async (backendId, cursor, expected) => {
+      const record =
+        backendId &&
+        savedSession({ acpxRecordId: sessionKey, acpSessionId: backendId, lastRequestId: cursor });
+      const { runtime, delegate } = makeRuntime(sessionStore(record));
+      vi.spyOn(delegate, "ensureSession").mockResolvedValue({
+        ...testHandle,
+        acpxRecordId: sessionKey,
+        backendSessionId: "current",
+      });
+      const handle = await runtime.ensureSession(ensureInput);
+      if (expected === undefined) {
+        expect(handle).not.toHaveProperty("lastRequestId");
+      } else {
+        expect(handle.lastRequestId).toBe(expected);
       }
+    },
+  );
 
-      expect(error).toBeInstanceOf(AcpRuntimeError);
-      const acpError = error as AcpRuntimeError;
-      expect(acpError.name).toBe("AcpRuntimeError");
-      expect(acpError.code).toBe("ACP_INVALID_RUNTIME_OPTION");
-      expect(acpError.message).toBe(
-        `Unsupported ACP runtime session mode ${JSON.stringify(badMode)}. Expected one of: persistent, oneshot.`,
-      );
-    }
-
-    expect(ensureSpy).not.toHaveBeenCalled();
-  });
-
-  it("exposes assertSupportedRuntimeSessionMode as a typed guard", () => {
-    expect(testing.assertSupportedRuntimeSessionMode("persistent")).toBeUndefined();
-    expect(testing.assertSupportedRuntimeSessionMode("oneshot")).toBeUndefined();
-    expect(() => testing.assertSupportedRuntimeSessionMode("run" as never)).toThrow(
-      AcpRuntimeError,
-    );
-  });
-
-  it("adds the OpenClaw session key to the managed OpenClaw tools MCP bridge", () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime } = makeRuntime(baseStore, {
-      openclawToolsMcpBridgeEnabled: true,
-      mcpServers: [
-        {
-          name: "openclaw-tools",
-          command: "node",
-          args: ["dist/mcp/openclaw-tools-serve.js"],
-          env: [],
-        },
-      ],
-    });
-
-    const readScopedMcpEnv = (sessionKey: string) => {
-      const delegate = (
-        runtime as unknown as {
-          resolveOpenClawToolsDelegateForSession(sessionKey: string): unknown;
-        }
-      ).resolveOpenClawToolsDelegateForSession(sessionKey) as {
-        options: {
-          mcpServers?: Array<{
-            env?: Array<{ name: string; value: string }>;
-            name: string;
-          }>;
-        };
+  it.each([
+    [true, "turn", "recovered"],
+    [true, "other-turn", "initial"],
+    [false, "turn", "initial"],
+  ] as const)(
+    "follows cloned checkpoints only for a prepared turn (prepared=%s, request=%s)",
+    async (prepared, lastRequestId, expected) => {
+      const record = savedSession({
+        acpxRecordId: sessionKey,
+        acpSessionId: "initial",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+      const handle = {
+        ...testHandle,
+        lastRequestId: "observed",
+        acpxRecordId: sessionKey,
+        backendSessionId: "initial",
       };
-      return delegate.options.mcpServers?.find((server) => server.name === "openclaw-tools")?.env;
-    };
+      const { runtime, delegate, wrappedStore } = makeRuntime(sessionStore(record));
+      vi.spyOn(delegate, "startTurn").mockImplementation((input) =>
+        makeTurn(input, {
+          result: (async () => {
+            if (prepared) {
+              await wrappedStore.save({ ...record, lastRequestId: "foreign-preparation" });
+            }
+            await wrappedStore.save({ ...record, acpSessionId: "recovered", lastRequestId });
+            return { status: "completed" as const };
+          })(),
+        }),
+      );
+      await expect(runtime.startTurn({ ...turnInput, handle }).result).resolves.toMatchObject({
+        status: "completed",
+      });
+      expect(handle.backendSessionId).toBe(expected);
+      expect(handle.lastRequestId).toBe(expected === "recovered" ? "turn" : "observed");
+    },
+  );
 
-    expect(readScopedMcpEnv("agent:worker:main")).toContainEqual({
-      name: "OPENCLAW_TOOLS_MCP_AGENT_SESSION_KEY",
-      value: "agent:worker:main",
-    });
-    expect(readScopedMcpEnv("agent:research:main")).toContainEqual({
-      name: "OPENCLAW_TOOLS_MCP_AGENT_SESSION_KEY",
-      value: "agent:research:main",
-    });
+  it("rejects unsupported runtime session modes (issue #73071)", async () => {
+    const { runtime, ensure } = makeAgentRuntime("codex", CODEX_ACP_COMMAND);
+    await expect(
+      runtime.ensureSession({ ...ensureInput, mode: "run" as never }),
+    ).rejects.toMatchObject({ name: "AcpRuntimeError", code: "ACP_INVALID_RUNTIME_OPTION" });
+    expect(ensure).not.toHaveBeenCalled();
   });
 
-  it("keeps managed OpenClaw tools MCP delegates reachable for fresh sessions", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime } = makeRuntime(baseStore, {
-      openclawToolsMcpBridgeEnabled: true,
-      mcpServers: [
-        {
-          name: "openclaw-tools",
-          command: "node",
-          args: ["dist/mcp/openclaw-tools-serve.js"],
-          env: [],
-        },
-      ],
-    });
-    const exposedRuntime = runtime as unknown as {
-      openclawToolsSessionDelegates: Map<string, unknown>;
-      resolveOpenClawToolsDelegateForSession(sessionKey: string): unknown;
-    };
-
-    const firstDelegate =
-      exposedRuntime.resolveOpenClawToolsDelegateForSession("agent:worker:main");
-    expect(exposedRuntime.openclawToolsSessionDelegates.has("agent:worker:main")).toBe(true);
-
-    await runtime.prepareFreshSession({ sessionKey: "agent:worker:main" });
-
-    expect(exposedRuntime.openclawToolsSessionDelegates.has("agent:worker:main")).toBe(true);
-    expect(exposedRuntime.resolveOpenClawToolsDelegateForSession("agent:worker:main")).toBe(
-      firstDelegate,
+  it("strips the Bedrock prefix for a portable Claude wrapper command", async () => {
+    const { runtime, ensure } = makeAgentRuntime(
+      "claude",
+      'Node.EXE "C:/openclaw/acpx/claude-agent-acp-wrapper.mjs"',
     );
-  });
-
-  it("uses the no-MCP delegate for startup probes when the OpenClaw tools bridge is enabled", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      openclawToolsMcpBridgeEnabled: true,
-      mcpServers: [
-        {
-          name: "openclaw-tools",
-          command: "node",
-          args: ["dist/mcp/openclaw-tools-serve.js"],
-          env: [],
-        },
-      ],
-    });
-    const defaultProbe = vi.spyOn(delegate, "probeAvailability").mockResolvedValue(undefined);
-    const safeProbe = vi
-      .spyOn(bridgeSafeDelegate, "probeAvailability")
-      .mockResolvedValue(undefined);
-
-    await runtime.probeAvailability();
-
-    expect(safeProbe).toHaveBeenCalledTimes(1);
-    expect(defaultProbe).not.toHaveBeenCalled();
-  });
-
-  it("normalizes OpenClaw Codex model ids for ACP startup", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "codex" ? CODEX_ACP_COMMAND : agentName),
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const ensure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "codex",
-    });
-
     await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-      model: "openai/gpt-5.4",
-    });
-
-    expect(readFirstEnsureSessionInput(ensure)).toEqual({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-      model: "gpt-5.4",
-      sessionOptions: { model: "gpt-5.4" },
-    });
-  });
-
-  it("strips the OpenClaw Anthropic provider prefix for Claude ACP startup", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "claude" ? "npx @agentclientprotocol/claude-agent-acp" : agentName,
-        list: () => ["claude", "openclaw"],
-      },
-    });
-    const ensure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:claude:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "claude",
-    });
-
-    await runtime.ensureSession({
-      sessionKey: "agent:claude:acp:test",
+      ...ensureInput,
       agent: "claude",
-      mode: "persistent",
-      model: "anthropic/claude-sonnet-4-6",
+      model: "Amazon-Bedrock/us.anthropic.claude-opus-4-6-v1",
     });
-
-    expect(readFirstEnsureSessionInput(ensure)).toEqual({
-      sessionKey: "agent:claude:acp:test",
+    expect(ensure.mock.calls[0]?.[0]).toEqual({
+      ...ensureInput,
       agent: "claude",
-      mode: "persistent",
-      model: "claude-sonnet-4-6",
-      sessionOptions: { model: "claude-sonnet-4-6" },
+      model: "us.anthropic.claude-opus-4-6-v1",
+      sessionOptions: { model: "us.anthropic.claude-opus-4-6-v1" },
     });
   });
 
-  it("keeps Claude ACP model ids intact after stripping the OpenClaw provider prefix", () => {
-    expect(testing.normalizeClaudeAcpModelOverride("anthropic/claude-sonnet-4-6")).toBe(
-      "claude-sonnet-4-6",
-    );
-    expect(testing.normalizeClaudeAcpModelOverride("anthropic/claude-opus-4-8")).toBe(
-      "claude-opus-4-8",
-    );
-    expect(testing.normalizeClaudeAcpModelOverride("anthropic/claude-haiku-4-5")).toBe(
-      "claude-haiku-4-5",
-    );
-    expect(testing.normalizeClaudeAcpModelOverride("anthropic/claude-sonnet-4-6-1m")).toBe(
-      "claude-sonnet-4-6-1m",
-    );
-    expect(testing.normalizeClaudeAcpModelOverride("custom-model")).toBe("custom-model");
-  });
-
-  it("leaves Codex ACP startup defaults alone when no model or thinking is provided", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "codex" ? CODEX_ACP_COMMAND : agentName),
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const ensure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "codex",
-    });
-
-    await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-    });
-
-    const ensureInput = readFirstEnsureSessionInput(ensure);
-    expect(ensureInput).toEqual({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-    });
-    expect(ensureInput).not.toHaveProperty("model");
-    expect(ensureInput).not.toHaveProperty("thinking");
-  });
-
-  it("adds Codex wrapper stderr tail to generic session initialization failures", async () => {
-    const wrapperRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-acpx-runtime-"));
-    const leaseStore = makeLeaseStore();
-    const wrapperCommand = `node "${path.join(wrapperRoot, "codex-acp-wrapper.mjs")}"`;
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      openclawGatewayInstanceId: "gateway-test",
-      openclawProcessLeaseStore: leaseStore.store,
-      openclawWrapperRoot: wrapperRoot,
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "codex" ? wrapperCommand : agentName),
-        list: () => ["codex"],
-      },
-    });
-    vi.spyOn(delegate, "ensureSession").mockImplementation(async () => {
-      const leaseId = String(Array.from(leaseStore.leases.values())[0]?.leaseId);
-      await fs.writeFile(
-        path.join(wrapperRoot, `codex-acp-wrapper.stderr.${leaseId}.log`),
+  it.each([
+    {
+      stderr:
         "noise\nUnhandled error during session/new: deployment missing token=[REDACTED] sk-testsecret1234567890\n",
-        "utf8",
-      );
-      throw new Error("Internal error");
-    });
+      expected: "deployment missing",
+      forbidden: "sk-testsecret1234567890",
+    },
+    {
+      stderr: `🚀${"a".repeat(5_999)}`,
+      expected: `Internal error: ${"a".repeat(5_999)}`,
+      forbidden: "\ude80",
+    },
+  ])(
+    "reports a redacted, UTF-16-safe initialization diagnostic ($forbidden)",
+    async ({ stderr, expected, forbidden }) => {
+      const wrapperRoot = tempDirs.make("openclaw-acpx-runtime-");
+      const { runtime, delegate, leaseStore } = leasedRuntime(undefined, undefined, wrapperRoot);
+      vi.spyOn(delegate, "ensureSession").mockImplementation(async () => {
+        await observeLaunch(runtime, { sessionKey });
+        const leaseId = Array.from(leaseStore.leases.keys())[0];
+        await fs.writeFile(
+          path.join(wrapperRoot, `codex-acp-wrapper.stderr.${leaseId}.log`),
+          stderr,
+        );
+        throw new Error("Internal error");
+      });
+      const error = await runtime
+        .ensureSession({ ...ensureInput, mode: "oneshot" })
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(AcpRuntimeError);
+      expect(error).toMatchObject({
+        code: "ACP_SESSION_INIT_FAILED",
+        message: expect.stringContaining(expected),
+      });
+      expect(error).toHaveProperty("message", expect.not.stringContaining(forbidden));
+    },
+  );
 
-    const outcome = await runtime
-      .ensureSession({
-        sessionKey: "agent:codex:acp:test",
-        agent: "codex",
-        mode: "oneshot",
-      })
-      .then(
-        () => ({ status: "resolved" as const }),
-        (error: unknown) => ({ status: "rejected" as const, error }),
-      );
-
-    expect(outcome.status).toBe("rejected");
-    if (outcome.status !== "rejected") {
-      return;
-    }
-    expect(outcome.error).toMatchObject({
-      name: "AcpRuntimeError",
-      code: "ACP_SESSION_INIT_FAILED",
-      message: expect.stringContaining("deployment missing"),
-    });
-    const error = outcome.error;
-    expect(error).toBeInstanceOf(AcpRuntimeError);
-    if (!(error instanceof AcpRuntimeError)) {
-      throw new Error("expected AcpRuntimeError");
-    }
-    expect(error.message).not.toContain("sk-testsecret1234567890");
-  });
-
-  it("adds Codex wrapper stderr tail to generic first-turn failures", async () => {
-    const wrapperRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-acpx-runtime-"));
-    await fs.writeFile(
-      path.join(wrapperRoot, "codex-acp-wrapper.stderr.lease-turn.log"),
-      "Unhandled error during turn: upstream model returned 404\n",
-      "utf8",
-    );
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_WRAPPER_COMMAND,
-        openclawLeaseId: "lease-turn",
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      openclawWrapperRoot: wrapperRoot,
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "codex" ? CODEX_ACP_WRAPPER_COMMAND : agentName,
-        list: () => ["codex"],
-      },
-    });
-    vi.spyOn(delegate, "runTurn").mockImplementation(async function* () {
-      const emptyAsyncIterable: AsyncIterable<never> = {
-        [Symbol.asyncIterator]: () => ({
-          next: async () => ({ done: true, value: undefined as never }),
-        }),
-      };
-      yield* emptyAsyncIterable;
-      throw new Error("Internal error");
-    });
-
-    await expect(async () => {
-      for await (const ignoredEventValue of runtime.runTurn({
-        handle: {
-          sessionKey: "agent:codex:acp:test",
-          backend: "acpx",
-          runtimeSessionName: "agent:codex:acp:test",
-          acpxRecordId: "agent:codex:acp:test",
-        },
-        text: "Reply exactly OK",
-        mode: "prompt",
-        requestId: "turn-1",
-      })) {
-        void ignoredEventValue;
-        // no-op
-      }
-    }).rejects.toMatchObject({
-      name: "AcpRuntimeError",
-      code: "ACP_TURN_FAILED",
-      message: expect.stringContaining("upstream model returned 404"),
-    });
-  });
-
-  it("adds Codex wrapper stderr tail to generic terminal turn error events", async () => {
-    const wrapperRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-acpx-runtime-"));
-    await fs.writeFile(
-      path.join(wrapperRoot, "codex-acp-wrapper.stderr.lease-turn-event.log"),
-      "Unhandled error during turn: profile missing OPENAI_API_KEY\n",
-      "utf8",
-    );
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_WRAPPER_COMMAND,
-        openclawLeaseId: "lease-turn-event",
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      openclawWrapperRoot: wrapperRoot,
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "codex" ? CODEX_ACP_WRAPPER_COMMAND : agentName,
-        list: () => ["codex"],
-      },
-    });
-    vi.spyOn(delegate, "runTurn").mockImplementation(async function* () {
-      yield {
-        type: "error",
-        message: "Internal error",
-        retryable: false,
-      };
-    });
-
-    const events: AcpRuntimeEvent[] = [];
-    for await (const event of runtime.runTurn({
-      handle: {
-        sessionKey: "agent:codex:acp:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:test",
-        acpxRecordId: "agent:codex:acp:test",
-      },
-      text: "Reply exactly OK",
-      mode: "prompt",
-      requestId: "turn-1",
-    })) {
-      events.push(event);
-    }
-
-    expect(events).toEqual([
-      {
-        type: "error",
-        code: "ACP_TURN_FAILED",
-        message: expect.stringContaining("profile missing OPENAI_API_KEY"),
-        retryable: false,
-      },
-    ]);
-  });
-
-  it("adds Codex wrapper stderr tail to generic startTurn failure results", async () => {
-    const wrapperRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-acpx-runtime-"));
-    await fs.writeFile(
-      path.join(wrapperRoot, "codex-acp-wrapper.stderr.lease-start-turn.log"),
-      "Unhandled error during turn: adapter disconnected after progress\n",
-      "utf8",
-    );
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_WRAPPER_COMMAND,
-        openclawLeaseId: "lease-start-turn",
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      openclawWrapperRoot: wrapperRoot,
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "codex" ? CODEX_ACP_WRAPPER_COMMAND : agentName,
-        list: () => ["codex"],
-      },
-    });
-    vi.spyOn(delegate, "startTurn").mockImplementation(
-      (input): AcpRuntimeTurn => ({
-        requestId: input.requestId,
-        events: (async function* () {
-          yield {
-            type: "text_delta" as const,
-            stream: "output" as const,
-            text: "Vou mapear o fluxo real primeiro...",
-          };
-        })(),
-        result: Promise.resolve({
-          status: "failed" as const,
-          error: {
-            message: "Internal error",
-            retryable: false,
-          },
-        }),
-        cancel: vi.fn(async () => {}),
-        closeStream: vi.fn(async () => {}),
+  it("adds diagnostics to failed turns without settling prompt submission early", async () => {
+    const promptStarted = createDeferred<void>();
+    const { runtime, delegate } = await diagnosticRuntime("adapter disconnected after progress");
+    const outputProgress: AcpRuntimeEvent = { ...progress, stream: "output" };
+    mockTurn(delegate, {
+      promptStarted: promptStarted.promise,
+      events: events(outputProgress),
+      result: Promise.resolve({
+        status: "failed",
+        error: { message: "Internal error", retryable: false },
       }),
-    );
-
-    const turn = runtime.startTurn({
-      handle: {
-        sessionKey: "agent:codex:acp:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:test",
-        acpxRecordId: "agent:codex:acp:test",
-      },
-      text: "Reply exactly OK",
-      mode: "prompt",
-      requestId: "turn-1",
     });
-    const events: AcpRuntimeEvent[] = [];
-    for await (const event of turn.events) {
-      events.push(event);
-    }
-
+    const turn = runtime.startTurn(turnInput);
+    let submitted = false;
+    const observed = turn.promptStarted.then(() => {
+      submitted = true;
+    });
+    expect(await collectEvents(turn.events)).toEqual([outputProgress]);
+    expect(submitted).toBe(false);
+    promptStarted.resolve();
+    await observed;
+    expect(submitted).toBe(true);
     await expect(turn.result).resolves.toMatchObject({
       status: "failed",
       error: {
@@ -646,1575 +328,484 @@ describe("AcpxRuntime fresh reset wrapper", () => {
         retryable: false,
       },
     });
-    expect(events).toEqual([
-      {
-        type: "text_delta",
-        stream: "output",
-        text: "Vou mapear o fluxo real primeiro...",
-      },
-    ]);
   });
 
-  it("adds Codex wrapper stderr tail when startTurn creation throws", async () => {
-    const wrapperRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-acpx-runtime-"));
-    await fs.writeFile(
-      path.join(wrapperRoot, "codex-acp-wrapper.stderr.lease-start-turn-create.log"),
-      "Unhandled error during turn: adapter failed before returning turn\n",
-      "utf8",
-    );
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_WRAPPER_COMMAND,
-        openclawLeaseId: "lease-start-turn-create",
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      openclawWrapperRoot: wrapperRoot,
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "codex" ? CODEX_ACP_WRAPPER_COMMAND : agentName,
-        list: () => ["codex"],
-      },
-    });
-    vi.spyOn(delegate, "startTurn").mockImplementation(() => {
-      throw new Error("Internal error");
-    });
-
-    const turn = runtime.startTurn({
-      handle: {
-        sessionKey: "agent:codex:acp:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:test",
-        acpxRecordId: "agent:codex:acp:test",
-      },
-      text: "Reply exactly OK",
-      mode: "prompt",
-      requestId: "turn-1",
-    });
-
-    await expect(turn.result).rejects.toMatchObject({
-      name: "AcpRuntimeError",
-      code: "ACP_TURN_FAILED",
-      message: expect.stringContaining("adapter failed before returning turn"),
-    });
-  });
-
-  it("disables delegate prompt timeout for OpenClaw-managed turns", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_COMMAND,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      timeoutMs: 1,
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "codex" ? CODEX_ACP_COMMAND : agentName),
-        list: () => ["codex"],
-      },
-    });
-    const runTurn = vi.spyOn(delegate, "runTurn").mockImplementation(async function* () {
-      yield { type: "done" };
-    });
-    const startTurn = vi.spyOn(delegate, "startTurn").mockImplementation(
-      (input): AcpRuntimeTurn => ({
-        requestId: input.requestId,
-        events: (async function* () {
-          yield { type: "done" as const, stopReason: "end_turn" };
-        })(),
-        result: Promise.resolve({
-          status: "completed" as const,
-          stopReason: "end_turn",
-        }),
-        cancel: vi.fn(async () => {}),
-        closeStream: vi.fn(async () => {}),
-      }),
-    );
-
-    for await (const ignoredEventValue of runtime.runTurn({
-      handle: {
-        sessionKey: "agent:codex:acp:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:test",
-        acpxRecordId: "agent:codex:acp:test",
-      },
-      text: "Reply exactly OK",
-      mode: "prompt",
-      requestId: "turn-1",
-    })) {
-      void ignoredEventValue;
-      // no-op
-    }
-
-    expect(runTurn).toHaveBeenCalledWith(
-      expect.objectContaining({
-        timeoutMs: 0,
-      }),
-    );
-
-    const turn = runtime.startTurn({
-      handle: {
-        sessionKey: "agent:codex:acp:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:test",
-        acpxRecordId: "agent:codex:acp:test",
-      },
-      text: "Reply exactly OK",
-      mode: "prompt",
-      requestId: "turn-2",
-    });
-    for await (const ignoredEventValue of turn.events) {
-      void ignoredEventValue;
-      // no-op
-    }
-    await turn.result;
-
-    expect(startTurn).toHaveBeenCalledWith(
-      expect.objectContaining({
-        timeoutMs: 0,
-      }),
-    );
-  });
-
-  it("passes model startup through sessionOptions for non-Codex ACP agents", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "main" ? CODEX_ACP_COMMAND : agentName),
-        list: () => ["main", "codex", "openclaw"],
-      },
-    });
-    const ensure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:main:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "main",
-    });
-
-    await runtime.ensureSession({
-      sessionKey: "agent:main:acp:test",
-      agent: "main",
-      mode: "persistent",
-      model: "openai/gpt-5.5",
-    });
-
-    expect(readFirstEnsureSessionInput(ensure)).toEqual({
-      sessionKey: "agent:main:acp:test",
-      agent: "main",
-      mode: "persistent",
-      model: "openai/gpt-5.5",
-      sessionOptions: { model: "openai/gpt-5.5" },
-    });
-  });
-
-  it("retries without a model when ACPX reports missing model capability", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "opencode" ? "opencode acp" : agentName),
-        list: () => ["opencode"],
-      },
-    });
-    const ensure = vi
-      .spyOn(delegate, "ensureSession")
-      .mockRejectedValueOnce(
-        new RequestedModelUnsupportedError(
-          "Cannot apply --model: the ACP agent did not advertise model support",
-          "missing-capability",
-        ),
-      )
-      .mockResolvedValueOnce({
-        sessionKey: "agent:opencode:acp:test",
-        backend: "acpx",
-        runtimeSessionName: "opencode",
+  it.each(["creation", "events"] as const)(
+    "adds diagnostics when turn %s throws",
+    async (boundary) => {
+      const { runtime, delegate } = await diagnosticRuntime("adapter failed before returning turn");
+      vi.spyOn(delegate, "startTurn").mockImplementation((input) => {
+        if (boundary === "creation") {
+          throw new Error("Internal error");
+        }
+        return makeTurn(input, {
+          events: (async function* () {
+            yield { type: "status" as const, text: "Connecting" };
+            throw new Error("Internal error");
+          })(),
+        });
       });
+      const turn = runtime.startTurn(turnInput);
+      const expected = {
+        name: "AcpRuntimeError",
+        code: "ACP_TURN_FAILED",
+        message: expect.stringContaining("adapter failed before returning turn"),
+      };
+      await expect(
+        boundary === "events" ? collectEvents(turn.events) : turn.promptStarted,
+      ).rejects.toMatchObject(expected);
+      if (boundary === "events") {
+        await expect(turn.result).resolves.toEqual({ status: "completed" });
+      } else {
+        await expect(turn.result).rejects.toMatchObject(expected);
+      }
+    },
+  );
 
-    await runtime.ensureSession({
-      sessionKey: "agent:opencode:acp:test",
-      agent: "opencode",
-      mode: "persistent",
-      model: "openrouter/owl-alpha",
-    });
+  it.each([
+    {
+      result: { status: "completed", stopReason: "end_turn" },
+      event: { type: "done", stopReason: "end_turn" },
+    },
+    {
+      result: { status: "failed", error: providerError },
+      event: { type: "error", ...providerError },
+    },
+  ] satisfies Array<{ result: AcpRuntimeTurnResult; event: AcpRuntimeEvent }>)(
+    "projects $result.status into one legacy terminal event",
+    async ({ result, event }) => {
+      const { runtime, delegate } = makeRuntime(
+        sessionStore(savedSession({ agentCommand: "claude" })),
+      );
+      const cancel = vi.fn(async () => {});
+      mockTurn(delegate, {
+        events: events(progress),
+        result: Promise.resolve(result),
+        cancel,
+      });
+      expect(await collectEvents(runtime.runTurn(turnInput))).toEqual([progress, event]);
+      expect(cancel).not.toHaveBeenCalled();
+    },
+  );
 
+  it("drops an inherited model when the agent lacks model support", async () => {
+    const { runtime, ensure } = makeAgentRuntime("opencode", "opencode acp");
+    ensure.mockRejectedValueOnce(
+      new RequestedModelUnsupportedError("No model support", "missing-capability"),
+    );
+    await expect(
+      runtime.ensureSession({ ...ensureInput, agent: "opencode", model: "openrouter/owl-alpha" }),
+    ).resolves.toMatchObject({ appliedModel: { kind: "dropped" } });
     expect(ensure).toHaveBeenCalledTimes(2);
-    expect(readFirstEnsureSessionInput(ensure)).toMatchObject({
+    expect(ensure.mock.calls[0]?.[0]).toMatchObject({
       model: "openrouter/owl-alpha",
       sessionOptions: { model: "openrouter/owl-alpha" },
     });
-    const [, secondCall] = ensure.mock.calls;
-    expect(secondCall?.[0]).not.toHaveProperty("sessionOptions");
-    expect((secondCall?.[0] as { model?: string } | undefined)?.model).toBeUndefined();
+    expect(ensure.mock.calls[1]?.[0]).toMatchObject({ model: undefined });
+    expect(ensure.mock.calls[1]?.[0]).not.toHaveProperty("sessionOptions");
   });
 
-  it("does not retry when ACPX rejects an explicitly unsupported model id", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "opencode" ? "opencode acp" : agentName),
-        list: () => ["opencode"],
-      },
+  it("persists explicit thinking off over a Codex model suffix", async () => {
+    const { runtime, delegate, wrappedStore, baseStore } = leasedRuntime(undefined);
+    vi.spyOn(delegate, "ensureSession").mockImplementation(async (input) => {
+      await wrappedStore.save({ name: input.sessionKey, cwd: "/tmp", pid: 777 });
+      return testHandle;
     });
-    const ensure = vi
-      .spyOn(delegate, "ensureSession")
-      .mockRejectedValueOnce(
-        new RequestedModelUnsupportedError(
-          "Cannot apply --model: the ACP agent did not advertise that model",
-          "unadvertised-model",
-        ),
-      );
+    await runtime.ensureSession({
+      ...ensureInput,
+      model: "openai/gpt-5.6-luna/high",
+      thinking: "off",
+    });
+    const argv = (await baseStore.load(sessionKey))?.agentArgv;
+    if (!Array.isArray(argv)) {
+      throw new Error("Expected persisted ACP argv");
+    }
+    expect(argv).toContain(OPENCLAW_CODEX_CONFIG_ARG);
+    const config: unknown = argv[argv.indexOf(OPENCLAW_CODEX_CONFIG_ARG) + 1];
+    if (typeof config !== "string") {
+      throw new Error("Expected a Codex startup config argument");
+    }
+    expect(JSON.parse(config)).toEqual({ model: "gpt-5.6-luna" });
+  });
 
+  it.each([
+    {
+      name: "inherited max thinking",
+      input: { thinking: "max", thinkingExplicit: false },
+      forwarded: {},
+      field: "appliedThinking" as const,
+      command: "env OPENCLAW_HIDE_BANNER=1 codex-acp",
+    },
+    {
+      name: "unsupported model while retaining thinking",
+      input: { model: "google/gemini-3.1-flash-lite", thinking: "low" },
+      forwarded: { thinking: "low" },
+      field: "appliedModel" as const,
+      command: CODEX_ACP_COMMAND,
+    },
+  ])("drops $name", async ({ input, forwarded, field, command }) => {
+    const { runtime, ensure } = makeAgentRuntime("codex", command);
+    const handle = await runtime.ensureSession({ ...ensureInput, ...input });
+    expect(ensure.mock.calls[0]?.[0]).toEqual({ ...ensureInput, ...forwarded });
+    expect(handle[field]).toEqual({ kind: "dropped" });
+  });
+
+  it("rejects explicit unsupported models before delegation", async () => {
+    const { runtime, ensure } = makeAgentRuntime("codex", CODEX_ACP_COMMAND);
     await expect(
       runtime.ensureSession({
-        sessionKey: "agent:opencode:acp:test",
-        agent: "opencode",
-        mode: "persistent",
-        model: "unknown/model",
+        ...ensureInput,
+        model: "google/gemini-3.1-flash-lite",
+        modelExplicit: true,
       }),
-    ).rejects.toThrow("did not advertise that model");
-    expect(ensure).toHaveBeenCalledTimes(1);
+    ).rejects.toMatchObject({ code: "ACP_INVALID_RUNTIME_OPTION" });
+    expect(ensure).not.toHaveBeenCalled();
   });
 
-  it("does not retry an unrelated error with similar wording", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore);
-    const ensure = vi
-      .spyOn(delegate, "ensureSession")
-      .mockRejectedValueOnce(new Error("the ACP agent did not advertise model support"));
-
-    await expect(
-      runtime.ensureSession({
-        sessionKey: "agent:main:acp:test",
-        agent: "main",
-        mode: "persistent",
-        model: "openrouter/owl-alpha",
-      }),
-    ).rejects.toThrow("did not advertise model support");
-    expect(ensure).toHaveBeenCalledTimes(1);
-  });
-
-  it("injects Codex ACP startup config into the scoped registry", () => {
-    expect(testing.isCodexAcpCommand(CODEX_ACP_COMMAND)).toBe(true);
-    expect(testing.isCodexAcpCommand(CODEX_ACP_WRAPPER_COMMAND)).toBe(true);
-    expect(
-      testing.appendCodexAcpConfigOverrides(CODEX_ACP_COMMAND, {
-        model: "gpt-5.4",
-        reasoningEffort: "medium",
-      }),
-    ).toBe(
-      "npx @zed-industries/codex-acp@0.13.0 -c model=gpt-5.4 -c model_reasoning_effort=medium",
-    );
-    expect(testing.isCodexAcpCommand("openclaw acp")).toBe(false);
-  });
-
-  it("passes gpt-5.5 Codex ACP startup through instead of blocking it", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "codex" ? CODEX_ACP_COMMAND : agentName),
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const ensure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "codex",
-    });
-
-    await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-      model: "openai/gpt-5.5",
-    });
-
-    expect(readFirstEnsureSessionInput(ensure)).toEqual({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-      model: "gpt-5.5",
-      sessionOptions: { model: "gpt-5.5" },
-    });
-  });
-
-  it("maps explicit Codex ACP thinking to startup reasoning effort", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "codex" ? CODEX_ACP_COMMAND : agentName),
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const ensure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "codex",
-    });
-
-    await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-      model: "openai/gpt-5.4",
-      thinking: "x-high",
-    });
-
-    expect(readFirstEnsureSessionInput(ensure)).toEqual({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-      model: "gpt-5.4/xhigh",
-      thinking: "x-high",
-      sessionOptions: { model: "gpt-5.4/xhigh" },
-    });
-  });
-
-  it("normalizes Codex ACP model config controls to adapter ids", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_COMMAND,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore);
-    const setConfigOption = vi.spyOn(delegate, "setConfigOption").mockResolvedValue(undefined);
-    const handle: Parameters<NonNullable<AcpRuntime["setConfigOption"]>>[0]["handle"] = {
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "agent:codex:acp:test",
-      acpxRecordId: "agent:codex:acp:test",
-    };
-
-    await runtime.setConfigOption({
-      handle,
-      key: "model",
-      value: "openai/gpt-5.4",
-    });
-
-    expect(setConfigOption).toHaveBeenNthCalledWith(1, {
-      handle,
-      key: "model",
-      value: "gpt-5.4",
-    });
-    expect(setConfigOption).toHaveBeenCalledOnce();
-  });
-
-  it("normalizes Codex ACP slash reasoning suffixes to config controls", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_COMMAND,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore);
-    const setConfigOption = vi.spyOn(delegate, "setConfigOption").mockResolvedValue(undefined);
-    const handle: Parameters<NonNullable<AcpRuntime["setConfigOption"]>>[0]["handle"] = {
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "agent:codex:acp:test",
-      acpxRecordId: "agent:codex:acp:test",
-    };
-
-    await runtime.setConfigOption({
-      handle,
-      key: "model",
-      value: "openai/gpt-5.4/high",
-    });
-
-    expect(setConfigOption).toHaveBeenNthCalledWith(1, {
-      handle,
-      key: "model",
-      value: "gpt-5.4",
-    });
-    expect(setConfigOption).toHaveBeenNthCalledWith(2, {
-      handle,
-      key: "reasoning_effort",
-      value: "high",
-    });
-  });
-
-  it("normalizes Codex ACP thinking config controls to reasoning effort", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_COMMAND,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore);
-    const setConfigOption = vi.spyOn(delegate, "setConfigOption").mockResolvedValue(undefined);
-    const handle: Parameters<NonNullable<AcpRuntime["setConfigOption"]>>[0]["handle"] = {
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "agent:codex:acp:test",
-      acpxRecordId: "agent:codex:acp:test",
-    };
-
-    await runtime.setConfigOption({
-      handle,
-      key: "thinking",
-      value: "minimal",
-    });
-
-    expect(setConfigOption).toHaveBeenCalledWith({
-      handle,
-      key: "reasoning_effort",
-      value: "low",
-    });
-  });
-
-  it("ignores unsupported Codex ACP timeout config controls", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:test",
-        agentCommand: CODEX_ACP_COMMAND,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore);
-    const setConfigOption = vi.spyOn(delegate, "setConfigOption").mockResolvedValue(undefined);
-    const handle: Parameters<NonNullable<AcpRuntime["setConfigOption"]>>[0]["handle"] = {
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "agent:codex:acp:test",
-      acpxRecordId: "agent:codex:acp:test",
-    };
-
-    await runtime.setConfigOption({
-      handle,
-      key: "timeout",
-      value: "60000",
-    });
-    await runtime.setConfigOption({
-      handle,
-      key: "Timeout_Seconds",
-      value: "60",
-    });
-
-    expect(setConfigOption).not.toHaveBeenCalled();
-  });
-
-  it("ignores unsupported claude-agent-acp timeout config controls", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:claude:acp:test",
-        agentCommand: "npx @agentclientprotocol/claude-agent-acp",
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore);
-    const setConfigOption = vi.spyOn(delegate, "setConfigOption").mockResolvedValue(undefined);
-    const handle: Parameters<NonNullable<AcpRuntime["setConfigOption"]>>[0]["handle"] = {
-      sessionKey: "agent:claude:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "agent:claude:acp:test",
-      acpxRecordId: "agent:claude:acp:test",
-    };
-
-    await runtime.setConfigOption({
-      handle,
-      key: "timeout",
-      value: "60",
-    });
-    await runtime.setConfigOption({
-      handle,
-      key: "Timeout_Seconds",
-      value: "60",
-    });
-
-    expect(setConfigOption).not.toHaveBeenCalled();
-  });
-
-  it("normalizes model config controls for claude-agent-acp", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:claude:acp:test",
-        agentCommand: "npx @agentclientprotocol/claude-agent-acp",
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { runtime, delegate } = makeRuntime(baseStore);
-    const setConfigOption = vi.spyOn(delegate, "setConfigOption").mockResolvedValue(undefined);
-    const handle: Parameters<NonNullable<AcpRuntime["setConfigOption"]>>[0]["handle"] = {
-      sessionKey: "agent:claude:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "agent:claude:acp:test",
-      acpxRecordId: "agent:claude:acp:test",
-    };
-
-    await runtime.setConfigOption({
-      handle,
-      key: "model",
-      value: "anthropic/claude-sonnet-4-6",
-    });
-
-    expect(setConfigOption).toHaveBeenCalledOnce();
-    expect(setConfigOption).toHaveBeenCalledWith({
-      handle,
-      key: "model",
-      value: "claude-sonnet-4-6",
-    });
-  });
-
-  it("recognizes claude-agent-acp commands", () => {
-    expect(testing.isClaudeAcpCommand("npx @agentclientprotocol/claude-agent-acp")).toBe(true);
-    expect(testing.isClaudeAcpCommand("npx -y @agentclientprotocol/claude-agent-acp@0.33.1")).toBe(
-      true,
-    );
-    expect(testing.isClaudeAcpCommand("claude-agent-acp")).toBe(true);
-    expect(testing.isClaudeAcpCommand("claude-agent-acp.exe")).toBe(true);
-    expect(
-      testing.isClaudeAcpCommand(`node "/tmp/openclaw/acpx/claude-agent-acp-wrapper.mjs"`),
-    ).toBe(true);
-    expect(
-      testing.isClaudeAcpCommand(
-        `node.exe "C:/Users/runner/AppData/Local/Temp/openclaw/acpx/claude-agent-acp-wrapper.mjs"`,
-      ),
-    ).toBe(true);
-    expect(
-      testing.isClaudeAcpCommand(
-        `Node.EXE "C:/Users/runner/AppData/Local/Temp/openclaw/acpx/claude-agent-acp-wrapper.mjs"`,
-      ),
-    ).toBe(true);
-    expect(testing.isClaudeAcpCommand("openclaw acp")).toBe(false);
-    expect(testing.isClaudeAcpCommand("npx @zed-industries/codex-acp")).toBe(false);
-  });
-
-  it("keeps stale persistent loads hidden until a fresh record is saved", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({ acpxRecordId: "stale" }) as never),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, wrappedStore } = makeRuntime(baseStore);
-
-    expect(await wrappedStore.load("agent:codex:acp:binding:test")).toEqual({
-      acpxRecordId: "stale",
-    });
-    expect(baseStore["load"]).toHaveBeenCalledTimes(1);
-
-    await runtime.prepareFreshSession({
-      sessionKey: "agent:codex:acp:binding:test",
-    });
-
-    expect(await wrappedStore.load("agent:codex:acp:binding:test")).toBeUndefined();
-    expect(baseStore["load"]).toHaveBeenCalledTimes(1);
-    expect(await wrappedStore.load("agent:codex:acp:binding:test")).toBeUndefined();
-    expect(baseStore["load"]).toHaveBeenCalledTimes(1);
-
-    await wrappedStore.save({
-      acpxRecordId: "fresh-record",
-      name: "agent:codex:acp:binding:test",
-    } as never);
-
-    expect(await wrappedStore.load("agent:codex:acp:binding:test")).toEqual({
-      acpxRecordId: "stale",
-    });
-    expect(baseStore["load"]).toHaveBeenCalledTimes(2);
-  });
-
-  it("marks the session fresh after discardPersistentState close", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({ acpxRecordId: "stale" }) as never),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, wrappedStore, delegate } = makeRuntime(baseStore);
-    const close = vi.spyOn(delegate, "close").mockResolvedValue(undefined);
-
-    await runtime.close({
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-      reason: "new-in-place-reset",
-      discardPersistentState: true,
-    });
-
-    expect(close).toHaveBeenCalledWith({
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-      reason: "new-in-place-reset",
-      discardPersistentState: true,
-    });
-    expect(await wrappedStore.load("agent:codex:acp:binding:test")).toBeUndefined();
-    expect(baseStore["load"]).toHaveBeenCalledOnce();
-  });
-
-  it("releases managed OpenClaw tools MCP delegates after close", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime } = makeRuntime(baseStore, {
-      openclawToolsMcpBridgeEnabled: true,
-      mcpServers: [
-        {
-          name: "openclaw-tools",
-          command: "node",
-          args: ["dist/mcp/openclaw-tools-serve.js"],
-          env: [],
-        },
+  it.each<[string, string, string, string[][] | string, string?]>([
+    ["bare model", "model", "gpt-5.4", [["model", "gpt-5.4"]]],
+    ["empty qualified model", "model", "openai//high", invalidOption],
+    [
+      "reasoning suffix",
+      "model",
+      "openai/gpt-5.4/high",
+      [
+        ["model", "gpt-5.4"],
+        ["reasoning_effort", "high"],
       ],
-    });
-    const exposedRuntime = runtime as unknown as {
-      openclawToolsSessionDelegates: Map<string, { close: AcpRuntime["close"] }>;
-      resolveOpenClawToolsDelegateForSession(sessionKey: string): {
-        close: AcpRuntime["close"];
-      };
-    };
-    const scopedDelegate =
-      exposedRuntime.resolveOpenClawToolsDelegateForSession("agent:codex:main");
-    const close = vi.spyOn(scopedDelegate, "close").mockResolvedValue(undefined);
-
-    await runtime.close({
-      handle: {
-        sessionKey: "agent:codex:main",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:main",
-      },
-      reason: "closed",
-    });
-
-    expect(close).toHaveBeenCalledOnce();
-    expect(exposedRuntime.openclawToolsSessionDelegates.has("agent:codex:main")).toBe(false);
-  });
-
-  it("cleans up OpenClaw-owned ACPX process trees after close", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:binding:test",
-        agentCommand: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-        pid: 900,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    ],
+    ["unsupported model", "model", "google/gemini-3.1-flash-lite", invalidOption],
+    ["reasoning alias", "reasoning_effort", "x-high", [["reasoning_effort", "xhigh"]]],
+    ["clearing thinking", "thought_level", "off", "ACP_BACKEND_UNSUPPORTED_CONTROL"],
+    ["Claude timeout", "Timeout_Seconds", "60", [], "claude"],
+    ["Claude model", "model", bedrockModel, [["model", bedrockModel]], "claude"],
+  ])("normalizes config control: %s", async (_name, key, value, outcome, agent = "codex") => {
+    const handle = testHandle;
     const { runtime, delegate } = makeRuntime(
-      baseStore,
-      {
-        openclawWrapperRoot: "/tmp/openclaw/acpx",
-      },
-      {
-        openclawProcessCleanup: {
-          listProcesses: vi.fn(async () => [
-            {
-              pid: 900,
-              ppid: 1,
-              command: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-            },
-            {
-              pid: 901,
-              ppid: 900,
-              command:
-                "node /tmp/openclaw/plugin-runtime-deps/node_modules/@zed-industries/codex-acp/bin/codex-acp.js",
-            },
-          ]),
-          killProcess: vi.fn((pid, signal) => {
-            killed.push({ pid, signal });
-          }),
-          sleep: vi.fn(async () => {}),
-        },
-      },
-    );
-    vi.spyOn(delegate, "close").mockResolvedValue(undefined);
-
-    await runtime.close({
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-      reason: "user-close",
-    });
-
-    expect(killed.slice(0, 2)).toEqual([
-      { pid: 901, signal: "SIGTERM" },
-      { pid: 900, signal: "SIGTERM" },
-    ]);
-  });
-
-  it("records ACPX process leases without persisting lease-specific agent commands", async () => {
-    const savedRecords: Record<string, unknown>[] = [];
-    const launchCommands: string[] = [];
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async (record) => {
-        savedRecords.push(record);
+      sessionStore({
+        acpxRecordId: sessionKey,
+        agentCommand: agent === "codex" ? CODEX_ACP_COMMAND : "claude-agent-acp.exe",
       }),
-    };
-    const leaseStore = makeLeaseStore();
-    const { runtime, delegate, wrappedStore } = makeRuntime(baseStore, {
-      openclawGatewayInstanceId: "gateway-test",
-      openclawProcessLeaseStore: leaseStore.store,
-      openclawWrapperRoot: "/tmp/openclaw/acpx",
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "codex" ? CODEX_ACP_WRAPPER_COMMAND : agentName,
-        list: () => ["codex"],
-      },
-    });
-    vi.spyOn(delegate, "ensureSession").mockImplementation(async (input) => {
-      const command = (
-        runtime as unknown as { scopedAgentRegistry: { resolve(agent: string): string } }
-      ).scopedAgentRegistry.resolve("codex");
-      launchCommands.push(command);
-      await wrappedStore.save({
-        name: input.sessionKey,
-        agentCommand: command,
-        pid: 777,
-      });
-      return {
-        sessionKey: input.sessionKey,
-        backend: "acpx",
-        runtimeSessionName: input.sessionKey,
-      };
-    });
-
-    await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:binding:test",
-      agent: "codex",
-      mode: "persistent",
-    });
-
-    expect(leaseStore.store.save).toHaveBeenCalledTimes(2);
-    const leases = Array.from(leaseStore.leases.values());
-    expect(leases).toHaveLength(1);
-    const lease = leases[0];
-    expect(lease?.gatewayInstanceId).toBe("gateway-test");
-    expect(lease?.sessionKey).toBe("agent:codex:acp:binding:test");
-    expect(lease?.rootPid).toBe(777);
-    expect(lease?.state).toBe("open");
-    expect(lease?.wrapperPath).toBe("/tmp/openclaw/acpx/codex-acp-wrapper.mjs");
-    expect(launchCommands[0]).toContain("OPENCLAW_ACPX_LEASE_ID=");
-    expect(launchCommands[0]).toContain("OPENCLAW_GATEWAY_INSTANCE_ID=gateway-test");
-    expect(savedRecords[0]?.agentCommand).toBe(CODEX_ACP_WRAPPER_COMMAND);
-    expect(savedRecords[0]?.openclawGatewayInstanceId).toBe("gateway-test");
-    expect(savedRecords[0]?.openclawLeaseId).toBe(lease?.leaseId);
-  });
-
-  it("does not create launch leases for direct plugin-local ACP adapter commands", async () => {
-    const launchCommands: string[] = [];
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-    const leaseStore = makeLeaseStore();
-    const { runtime, delegate, wrappedStore } = makeRuntime(baseStore, {
-      openclawGatewayInstanceId: "gateway-test",
-      openclawProcessLeaseStore: leaseStore.store,
-      openclawWrapperRoot: "/tmp/openclaw/acpx",
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "codex" ? LOCAL_NODE_MODULES_CODEX_COMMAND : agentName,
-        list: () => ["codex"],
-      },
-    });
-    vi.spyOn(delegate, "ensureSession").mockImplementation(async (input) => {
-      const command = (
-        runtime as unknown as { scopedAgentRegistry: { resolve(agent: string): string } }
-      ).scopedAgentRegistry.resolve("codex");
-      launchCommands.push(command);
-      await wrappedStore.save({
-        name: input.sessionKey,
-        agentCommand: command,
-        pid: 777,
-      });
-      return {
-        sessionKey: input.sessionKey,
-        backend: "acpx",
-        runtimeSessionName: input.sessionKey,
-      };
-    });
-
-    await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:binding:test",
-      agent: "codex",
-      mode: "persistent",
-    });
-
-    expect(leaseStore.store.save).not.toHaveBeenCalled();
-    expect(launchCommands).toEqual([LOCAL_NODE_MODULES_CODEX_COMMAND]);
-  });
-
-  it("keeps reusable persistent ACP launch commands stable across ensures", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        name: "agent:codex:acp:binding:test",
-        acpxRecordId: "record-1",
-        acpSessionId: "session-1",
-        agentCommand: CODEX_ACP_WRAPPER_COMMAND,
-        cwd: "/tmp",
-        closed: false,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const leaseStore = makeLeaseStore();
-    const { runtime, delegate } = makeRuntime(baseStore, {
-      openclawGatewayInstanceId: "gateway-test",
-      openclawProcessLeaseStore: leaseStore.store,
-      openclawWrapperRoot: "/tmp/openclaw/acpx",
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "codex" ? CODEX_ACP_WRAPPER_COMMAND : agentName,
-        list: () => ["codex"],
-      },
-    });
-    const resolvedCommands: string[] = [];
-    vi.spyOn(delegate, "ensureSession").mockImplementation(async (input) => {
-      resolvedCommands.push(
-        (
-          runtime as unknown as { scopedAgentRegistry: { resolve(agent: string): string } }
-        ).scopedAgentRegistry.resolve("codex"),
-      );
-      return {
-        sessionKey: input.sessionKey,
-        backend: "acpx",
-        runtimeSessionName: input.sessionKey,
-      };
-    });
-
-    await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:binding:test",
-      agent: "codex",
-      mode: "persistent",
-    });
-
-    expect(resolvedCommands).toEqual([CODEX_ACP_WRAPPER_COMMAND]);
-    expect(leaseStore.store.save).not.toHaveBeenCalled();
-  });
-
-  it("merges sidecar lease ids into loaded ACPX session records", async () => {
-    const leaseStore = makeLeaseStore();
-    leaseStore.leases.set("lease-loaded", {
-      leaseId: "lease-loaded",
-      gatewayInstanceId: "gateway-test",
-      sessionKey: "agent:codex:acp:binding:test",
-      wrapperRoot: "/tmp/openclaw/acpx",
-      wrapperPath: "/tmp/openclaw/acpx/codex-acp-wrapper.mjs",
-      rootPid: 777,
-      commandHash: "hash",
-      startedAt: 1,
-      state: "open",
-    });
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        name: "agent:codex:acp:binding:test",
-        agentCommand: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-        pid: 777,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { wrappedStore } = makeRuntime(baseStore, {
-      openclawGatewayInstanceId: "gateway-test",
-      openclawProcessLeaseStore: leaseStore.store,
-      openclawWrapperRoot: "/tmp/openclaw/acpx",
-    });
-
-    const loadedRecord = await wrappedStore.load("agent:codex:acp:binding:test");
-    expect(loadedRecord?.openclawGatewayInstanceId).toBe("gateway-test");
-    expect(loadedRecord?.openclawLeaseId).toBe("lease-loaded");
-  });
-
-  it("merges the lease for the current ACPX session process when old leases exist", async () => {
-    const leaseStore = makeLeaseStore();
-    leaseStore.leases.set("lease-old", {
-      leaseId: "lease-old",
-      gatewayInstanceId: "gateway-test",
-      sessionKey: "agent:codex:acp:binding:test",
-      wrapperRoot: "/tmp/openclaw/acpx",
-      wrapperPath: "/tmp/openclaw/acpx/codex-acp-wrapper.mjs",
-      rootPid: 700,
-      commandHash: "hash",
-      startedAt: 1,
-      state: "open",
-    });
-    leaseStore.leases.set("lease-current", {
-      leaseId: "lease-current",
-      gatewayInstanceId: "gateway-test",
-      sessionKey: "agent:codex:acp:binding:test",
-      wrapperRoot: "/tmp/openclaw/acpx",
-      wrapperPath: "/tmp/openclaw/acpx/codex-acp-wrapper.mjs",
-      rootPid: 777,
-      commandHash: "hash",
-      startedAt: 2,
-      state: "open",
-    });
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        name: "agent:codex:acp:binding:test",
-        agentCommand: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-        pid: 777,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const { wrappedStore } = makeRuntime(baseStore, {
-      openclawGatewayInstanceId: "gateway-test",
-      openclawProcessLeaseStore: leaseStore.store,
-      openclawWrapperRoot: "/tmp/openclaw/acpx",
-    });
-
-    const loadedRecord = await wrappedStore.load("agent:codex:acp:binding:test");
-    expect(loadedRecord?.openclawGatewayInstanceId).toBe("gateway-test");
-    expect(loadedRecord?.openclawLeaseId).toBe("lease-current");
-  });
-
-  it("uses matching leases before legacy pid cleanup on close", async () => {
-    const leaseStore = makeLeaseStore();
-    leaseStore.leases.set("lease-close", {
-      leaseId: "lease-close",
-      gatewayInstanceId: "gateway-test",
-      sessionKey: "agent:codex:acp:binding:test",
-      wrapperRoot: "/tmp/openclaw/acpx",
-      wrapperPath: "/tmp/openclaw/acpx/codex-acp-wrapper.mjs",
-      rootPid: 930,
-      commandHash: "hash",
-      startedAt: 1,
-      state: "open",
-    });
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:binding:test",
-        agentCommand: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-        openclawLeaseId: "lease-close",
-        pid: 930,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
-    const { runtime, delegate } = makeRuntime(
-      baseStore,
-      {
-        openclawGatewayInstanceId: "gateway-test",
-        openclawProcessLeaseStore: leaseStore.store,
-        openclawWrapperRoot: "/tmp/openclaw/acpx",
-      },
-      {
-        openclawProcessCleanup: {
-          listProcesses: vi.fn(async () => [
-            {
-              pid: 930,
-              ppid: 1,
-              command: CODEX_ACP_WRAPPER_COMMAND_WITH_LEASE,
-            },
-            { pid: 931, ppid: 930, command: "node child.js" },
-          ]),
-          killProcess: vi.fn((pid, signal) => {
-            killed.push({ pid, signal });
-          }),
-          sleep: vi.fn(async () => {}),
-        },
-      },
     );
-    vi.spyOn(delegate, "close").mockResolvedValue(undefined);
-
-    await runtime.close({
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-      reason: "user-close",
-    });
-
-    expect(killed.slice(0, 2)).toEqual([
-      { pid: 931, signal: "SIGTERM" },
-      { pid: 930, signal: "SIGTERM" },
-    ]);
-    expect(leaseStore.store.markState).toHaveBeenCalledWith("lease-close", "closing");
-    expect(leaseStore.store.markState).toHaveBeenLastCalledWith("lease-close", "closed");
+    const accepted = { configOptions: [{ id: "effort", currentValue: "high" }] };
+    const update = vi.spyOn(delegate, "setConfigOption").mockResolvedValue(accepted);
+    const result = runtime.setConfigOption({ handle, key, value });
+    if (typeof outcome === "string") {
+      await expect(result).rejects.toMatchObject({ code: outcome });
+      expect(update).not.toHaveBeenCalled();
+    } else {
+      await expect(result).resolves.toBe(outcome.length ? accepted : undefined);
+      expect(update.mock.calls).toEqual(
+        outcome.map(([controlKey, controlValue]) => [
+          { handle, key: controlKey, value: controlValue },
+        ]),
+      );
+    }
   });
+
+  it("does not reuse commands leased by another gateway instance", async () => {
+    const foreign = commandForLease("foreign", "gateway-foreign");
+    const { runtime, delegate, wrappedStore, baseStore, leaseStore } = leasedRuntime(
+      persistentSession(foreign),
+    );
+    vi.spyOn(delegate, "ensureSession").mockImplementation(async () => {
+      await observeLaunch(runtime, { sessionKey, pid: 888 });
+      await wrappedStore.save(
+        savedSession({ ...recordCommand(runtimeCommand(runtime)), cwd: "/tmp", pid: 888 }),
+      );
+      return testHandle;
+    });
+    await runtime.ensureSession(ensureInput);
+    const saved = await baseStore.load(sessionKey);
+    expect(saved?.agentCommand).not.toBe(foreign);
+    expect(saved?.agentCommand).toContain(`${OPENCLAW_GATEWAY_INSTANCE_ID_ARG} gateway-test`);
+    expect(saved?.pid).toBe(888);
+    expect(leaseStore.leases.size).toBe(1);
+  });
+
+  it.each([true, false])(
+    "steers the saved session through its delegate when the host assertion is %s",
+    async (active) => {
+      const { runtime, delegate } = makeRuntime(sessionStore(persistentSession()));
+      const submitted: unknown[] = [];
+      const steer = vi.spyOn(delegate, "steerTurn").mockImplementation(async (request) => {
+        request.assertActive?.();
+        submitted.push(request);
+      });
+      const assertActive = vi.fn(() => {
+        if (!active) {
+          throw new Error("turn ended");
+        }
+      });
+      const request = runtime.steerTurn({
+        handle: testHandle,
+        requestId: "steer-1",
+        text: "Also check the tests",
+        assertActive,
+      });
+
+      if (active) {
+        await expect(request).resolves.toBeUndefined();
+      } else {
+        await expect(request).rejects.toThrow("turn ended");
+      }
+      expect(steer).toHaveBeenCalledOnce();
+      expect(steer.mock.calls[0]?.[0]).toMatchObject({
+        handle: { ...testHandle, sessionKey: resolveAcpxSessionResource(testHandle) },
+        requestId: "steer-1",
+        text: "Also check the tests",
+      });
+      expect(assertActive).toHaveBeenCalledOnce();
+      expect(submitted).toHaveLength(active ? 1 : 0);
+    },
+  );
+
+  it("rejects reconnect operations for commands leased by another gateway", async () => {
+    const { runtime, delegate, leaseStore } = leasedRuntime(
+      savedSession({ agentCommand: commandForLease("foreign", "gateway-foreign") }),
+    );
+    const calls = [
+      vi.spyOn(delegate, "startTurn").mockImplementation(makeTurn),
+      vi.spyOn(delegate, "setMode").mockResolvedValue(undefined),
+      vi.spyOn(delegate, "setConfigOption").mockResolvedValue(undefined),
+      vi.spyOn(delegate, "close").mockResolvedValue(undefined),
+    ];
+    const expected = {
+      code: "ACP_TURN_FAILED",
+      message: expect.stringContaining("belongs to another gateway"),
+    };
+    await expect(
+      runtime.setConfigOption({ handle: testHandle, key: "thinking", value: "minimal" }),
+    ).rejects.toMatchObject(expected);
+    await expect(runtime.setMode({ handle: testHandle, mode: "plan" })).rejects.toMatchObject(
+      expected,
+    );
+    await expect(runtime.close({ handle: testHandle, reason: "done" })).rejects.toMatchObject(
+      expected,
+    );
+    const turn = runtime.startTurn(turnInput);
+    const outcomes = await Promise.allSettled([turn.result, turn.cancel(), turn.closeStream()]);
+    for (const outcome of outcomes) {
+      expect(outcome).toMatchObject({ status: "rejected", reason: expected });
+    }
+    for (const call of calls) {
+      expect(call).not.toHaveBeenCalled();
+    }
+    expect(leaseStore.leases.size).toBe(0);
+  });
+
+  it("serializes concurrent persistent ensures for one session", async () => {
+    const { runtime, delegate, wrappedStore, baseStore, leaseStore } = leasedRuntime(undefined);
+    const started = createDeferred<void>();
+    const release = createDeferred<void>();
+    const commands: string[] = [];
+    let active = 0;
+    let maxActive = 0;
+    const ensure = vi.spyOn(delegate, "ensureSession").mockImplementation(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      commands.push(renderAgentCommand(runtimeCommand(runtime)));
+      if (commands.length === 1) {
+        await observeLaunch(runtime, { sessionKey, pid: 777 });
+        await wrappedStore.save(
+          savedSession({
+            acpSessionId: "session-1",
+            ...recordCommand(runtimeCommand(runtime)),
+            cwd: "/tmp",
+            pid: 777,
+          }),
+        );
+        started.resolve();
+        await release.promise;
+      } else {
+        await wrappedStore.save((await baseStore.load(sessionKey))!);
+      }
+      active -= 1;
+      return testHandle;
+    });
+    const first = runtime.ensureSession(ensureInput);
+    await started.promise;
+    const second = runtime.ensureSession(ensureInput);
+    await Promise.resolve();
+    try {
+      expect(ensure).toHaveBeenCalledOnce();
+      release.resolve();
+      await Promise.all([first, second]);
+      expect(maxActive).toBe(1);
+      expect(commands).toHaveLength(2);
+      expect(commands[1]).toBe(commands[0]);
+      expect(leaseStore.leases.size).toBe(1);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([first, second]);
+    }
+  });
+
+  it("adopts legacy persistent commands before their next reconnect", async () => {
+    const record = persistentSession();
+    const { runtime, delegate, wrappedStore, baseStore, leaseStore } = leasedRuntime(record);
+    vi.spyOn(delegate, "ensureSession").mockImplementation(async () => {
+      expect(renderAgentCommand(runtimeCommand(runtime))).toBe(CODEX_ACP_WRAPPER_COMMAND);
+      await wrappedStore.save(record);
+      return testHandle;
+    });
+    await runtime.ensureSession(ensureInput);
+    const saved = (await baseStore.load(sessionKey))!;
+    expect(saved.agentCommand).toContain(OPENCLAW_ACPX_LEASE_ID_ARG);
+    expect(saved.agentCommand).toContain(OPENCLAW_GATEWAY_INSTANCE_ID_ARG);
+    expect(saved.pid).toBeUndefined();
+    expect(leaseStore.leases.size).toBe(0);
+    await observeLaunch(runtime, { sessionKey, command: String(saved.agentCommand), pid: 888 });
+    await wrappedStore.save({ ...saved, pid: 888 });
+    expect(Array.from(leaseStore.leases.values())).toEqual([
+      expect.objectContaining({ leaseId: saved.openclawLeaseId, rootPid: 888 }),
+    ]);
+  });
+
+  it("joins abandoned runTurn cancellation and leaves uncertain process cleanup to close", async () => {
+    const command = commandForLease("abandoned");
+    const { runtime, delegate, leaseStore } = closingRuntime(
+      savedSession({ agentCommand: command }),
+      { openclawProcessCleanup: { listProcesses: async () => [] } },
+    );
+    await observeLaunch(runtime, { sessionKey, command });
+    const result = createDeferred<{ status: "cancelled" }>();
+    const cancelling = createDeferred<void>();
+    const cancel = vi.fn(async () => {
+      cancelling.resolve();
+    });
+    mockTurn(delegate, {
+      result: result.promise,
+      cancel,
+      events: events({ type: "text_delta", text: "Partial progress" }),
+    });
+    const iterator = runtime.runTurn(turnInput)[Symbol.asyncIterator]();
+    await expect(iterator.next()).resolves.toMatchObject({
+      done: false,
+      value: { type: "text_delta", text: "Partial progress" },
+    });
+    let returned = false;
+    const closing = iterator.return?.().then(() => {
+      returned = true;
+    });
+    try {
+      await cancelling.promise;
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(returned).toBe(false);
+      expect(leaseStore.leases.has("abandoned")).toBe(true);
+      result.resolve({ status: "cancelled" });
+      await closing;
+      expect(leaseStore.leases.size).toBe(1);
+      await runtime.close({ handle: testHandle, reason: "explicit-close" });
+      expect(leaseStore.leases.size).toBe(0);
+    } finally {
+      result.resolve({ status: "cancelled" });
+      await closing;
+    }
+  });
+
+  it("keeps close pending leases when cleanup fails", async () => {
+    const command = commandForLease("close-failure");
+    const { runtime, delegate, leaseStore } = closingRuntime(
+      savedSession({ agentCommand: command }),
+    );
+    await observeLaunch(runtime, { command, sessionKey });
+    leaseStore.store.load
+      .mockResolvedValueOnce(await leaseStore.store.load("close-failure"))
+      .mockRejectedValueOnce(new Error("cleanup failed"));
+    await expect(runtime.close(closeInput)).rejects.toThrow("cleanup failed");
+    expect(delegate.close).toHaveBeenCalledOnce();
+    expect(leaseStore.leases.get("close-failure")).toMatchObject({ rootPid: 0, state: "open" });
+  });
+
+  it.each(["unavailable", "windows"])(
+    "keeps close leases retryable when process evidence is %s",
+    async (evidence) => {
+      const listProcesses = vi.fn(async () => {
+        throw new Error("process listing unavailable");
+      });
+      const { runtime, leaseStore } = closingRuntime(
+        savedSession({ agentCommand: commandForLease("close-list"), pid: 777 }),
+        {
+          openclawProcessCleanup: {
+            listProcesses,
+            ...(evidence === "windows" ? { platform: "win32" as const } : {}),
+          },
+        },
+      );
+      seedLease(leaseStore, "close-list", 777, 1);
+      await runtime.close(closeInput);
+      expect(leaseStore.leases.get("close-list")).toMatchObject({ rootPid: 777, state: "open" });
+      if (evidence === "windows") {
+        expect(listProcesses).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("closes the current process lease when the saved lease id is stale", async () => {
-    const leaseStore = makeLeaseStore();
-    leaseStore.leases.set("lease-old", {
-      leaseId: "lease-old",
-      gatewayInstanceId: "gateway-test",
-      sessionKey: "agent:codex:acp:binding:test",
-      wrapperRoot: "/tmp/openclaw/acpx",
-      wrapperPath: "/tmp/openclaw/acpx/codex-acp-wrapper.mjs",
-      rootPid: 930,
-      commandHash: "hash",
-      startedAt: 1,
-      state: "open",
-    });
-    leaseStore.leases.set("lease-current", {
-      leaseId: "lease-current",
-      gatewayInstanceId: "gateway-test",
-      sessionKey: "agent:codex:acp:binding:test",
-      wrapperRoot: "/tmp/openclaw/acpx",
-      wrapperPath: "/tmp/openclaw/acpx/codex-acp-wrapper.mjs",
-      rootPid: 940,
-      commandHash: "hash",
-      startedAt: 2,
-      state: "open",
-    });
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:binding:test",
-        agentCommand: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-        openclawLeaseId: "lease-old",
-        pid: 940,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
-    const { runtime, delegate } = makeRuntime(
-      baseStore,
+    const killProcess = vi.fn();
+    const { runtime, leaseStore } = closingRuntime(
       {
-        openclawGatewayInstanceId: "gateway-test",
-        openclawProcessLeaseStore: leaseStore.store,
-        openclawWrapperRoot: "/tmp/openclaw/acpx",
+        acpxRecordId: sessionKey,
+        agentCommand: CODEX_ACP_WRAPPER_COMMAND,
+        openclawLeaseId: "old",
+        pid: 940,
       },
       {
         openclawProcessCleanup: {
-          listProcesses: vi.fn(async () => [
-            {
-              pid: 930,
-              ppid: 1,
-              command: `${CODEX_ACP_WRAPPER_COMMAND} ${OPENCLAW_ACPX_LEASE_ID_ARG} lease-old ${OPENCLAW_GATEWAY_INSTANCE_ID_ARG} gateway-test`,
-            },
-            {
-              pid: 940,
-              ppid: 1,
-              command: `${CODEX_ACP_WRAPPER_COMMAND} ${OPENCLAW_ACPX_LEASE_ID_ARG} lease-current ${OPENCLAW_GATEWAY_INSTANCE_ID_ARG} gateway-test`,
-            },
+          listProcesses: async () => [
+            { pid: 930, ppid: 1, command: commandForLease("old") },
+            { pid: 940, ppid: 1, command: commandForLease("current") },
             { pid: 941, ppid: 940, command: "node child.js" },
-          ]),
-          killProcess: vi.fn((pid, signal) => {
-            killed.push({ pid, signal });
-          }),
-          sleep: vi.fn(async () => {}),
+          ],
+          killProcess,
+          sleep: async () => {},
         },
       },
     );
-    vi.spyOn(delegate, "close").mockResolvedValue(undefined);
-
-    await runtime.close({
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-      reason: "user-close",
-    });
-
-    expect(killed.slice(0, 2)).toEqual([
-      { pid: 941, signal: "SIGTERM" },
-      { pid: 940, signal: "SIGTERM" },
+    seedLease(leaseStore, "old", 930, 1);
+    seedLease(leaseStore, "current", 940, 2);
+    await runtime.close(closeInput);
+    expect(killProcess.mock.calls.slice(0, 2)).toEqual([
+      [941, "SIGTERM"],
+      [940, "SIGTERM"],
     ]);
     expect(leaseStore.store.markState.mock.calls).toEqual([
-      ["lease-current", "closing"],
-      ["lease-current", "closed"],
+      ["current", "closing"],
+      ["current", "closed"],
     ]);
   });
 
-  it("does not clean up a stale close pid reused by another wrapper root", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:binding:test",
-        agentCommand: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-        pid: 920,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+  it.each([
+    ["reused wrapper root", 'node "/tmp/other-gateway/acpx/codex-acp-wrapper.mjs"', {}],
+    [
+      "reused lease",
+      commandForLease("other-lease"),
+      { openclawGatewayInstanceId: "gateway-test", openclawLeaseId: "lease-record" },
+    ],
+  ] as const)("validates fallback close ownership for %s", async (_name, command, metadata) => {
+    const killProcess = vi.fn();
     const { runtime, delegate } = makeRuntime(
-      baseStore,
-      {
-        openclawWrapperRoot: "/tmp/openclaw/acpx",
-      },
-      {
-        openclawProcessCleanup: {
-          listProcesses: vi.fn(async () => [
-            {
-              pid: 920,
-              ppid: 1,
-              command: 'node "/tmp/other-gateway/acpx/codex-acp-wrapper.mjs"',
-            },
-          ]),
-          killProcess: vi.fn((pid, signal) => {
-            killed.push({ pid, signal });
-          }),
-          sleep: vi.fn(async () => {}),
-        },
-      },
-    );
-    vi.spyOn(delegate, "close").mockResolvedValue(undefined);
-
-    await runtime.close({
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-      reason: "user-close",
-    });
-
-    expect(killed).toStrictEqual([]);
-  });
-
-  it("cleans up non-lease-aware wrapper commands through fallback close cleanup", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:binding:test",
+      sessionStore({
+        acpxRecordId: sessionKey,
         agentCommand: CODEX_ACP_WRAPPER_COMMAND,
         pid: 920,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
-    const { runtime, delegate } = makeRuntime(
-      baseStore,
-      {
-        openclawGatewayInstanceId: "gateway-test",
-        openclawWrapperRoot: "/tmp/openclaw/acpx",
-      },
+        ...metadata,
+      }),
+      gatewayOptions,
       {
         openclawProcessCleanup: {
-          listProcesses: vi.fn(async () => [
-            {
-              pid: 920,
-              ppid: 1,
-              command: CODEX_ACP_WRAPPER_COMMAND,
-            },
+          listProcesses: async () => [
+            { pid: 920, ppid: 1, command },
             { pid: 921, ppid: 920, command: "node child.js" },
-          ]),
-          killProcess: vi.fn((pid, signal) => {
-            killed.push({ pid, signal });
-          }),
-          sleep: vi.fn(async () => {}),
+          ],
+          killProcess,
+          sleep: async () => {},
         },
       },
     );
     vi.spyOn(delegate, "close").mockResolvedValue(undefined);
-
-    await runtime.close({
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-      reason: "user-close",
-    });
-
-    expect(killed.slice(0, 2)).toEqual([
-      { pid: 921, signal: "SIGTERM" },
-      { pid: 920, signal: "SIGTERM" },
-    ]);
-  });
-
-  it("uses session lease metadata for fallback close cleanup identity checks", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:binding:test",
-        agentCommand: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-        openclawGatewayInstanceId: "gateway-test",
-        openclawLeaseId: "lease-record",
-        pid: 920,
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
-    const { runtime, delegate } = makeRuntime(
-      baseStore,
-      {
-        openclawGatewayInstanceId: "gateway-test",
-        openclawWrapperRoot: "/tmp/openclaw/acpx",
-      },
-      {
-        openclawProcessCleanup: {
-          listProcesses: vi.fn(async () => [
-            {
-              pid: 920,
-              ppid: 1,
-              command: `${CODEX_ACP_WRAPPER_COMMAND} ${OPENCLAW_ACPX_LEASE_ID_ARG} other-lease ${OPENCLAW_GATEWAY_INSTANCE_ID_ARG} gateway-test`,
-            },
-          ]),
-          killProcess: vi.fn((pid, signal) => {
-            killed.push({ pid, signal });
-          }),
-          sleep: vi.fn(async () => {}),
-        },
-      },
-    );
-    vi.spyOn(delegate, "close").mockResolvedValue(undefined);
-
-    await runtime.close({
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-      reason: "user-close",
-    });
-
-    expect(killed).toStrictEqual([]);
-  });
-
-  it("does not tear down reusable ACPX sessions after cancel", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:codex:acp:binding:test",
-        agentCommand: 'node "/tmp/openclaw/acpx/codex-acp-wrapper.mjs"',
-        processId: "910",
-      })),
-      save: vi.fn(async () => {}),
-    };
-    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
-    const listProcesses = vi.fn(async () => {
-      throw new Error("process listing should not run on cancel");
-    });
-    const { runtime, delegate } = makeRuntime(
-      baseStore,
-      {},
-      {
-        openclawProcessCleanup: {
-          listProcesses,
-          killProcess: vi.fn((pid, signal) => {
-            killed.push({ pid, signal });
-          }),
-          sleep: vi.fn(async () => {}),
-        },
-      },
-    );
-    const cancel = vi.spyOn(delegate, "cancel").mockResolvedValue(undefined);
-
-    const input = {
-      handle: {
-        sessionKey: "agent:codex:acp:binding:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:codex:acp:binding:test",
-      },
-    } satisfies Parameters<AcpRuntime["cancel"]>[0];
-
-    await runtime.cancel(input);
-
-    expect(cancel).toHaveBeenCalledWith(input);
-    expect(listProcesses).not.toHaveBeenCalled();
-    expect(killed).toStrictEqual([]);
-  });
-
-  it("routes openclaw ensureSession through the bridge-safe delegate when MCP servers are configured", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-    });
-    const defaultEnsure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "default",
-    });
-    const bridgeEnsure = vi.spyOn(bridgeSafeDelegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "bridge",
-    });
-
-    const result = await runtime.ensureSession({
-      sessionKey: "agent:openclaw:acp:test",
-      agent: "openclaw",
-      mode: "persistent",
-    });
-
-    expect(result.runtimeSessionName).toBe("bridge");
-    expect(bridgeEnsure).toHaveBeenCalledOnce();
-    expect(defaultEnsure).not.toHaveBeenCalled();
-  });
-
-  it("routes non-openclaw sessions through the default delegate", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-    });
-    const defaultEnsure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "default",
-    });
-    const bridgeEnsure = vi.spyOn(bridgeSafeDelegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "bridge",
-    });
-
-    const result = await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-    });
-
-    expect(result.runtimeSessionName).toBe("default");
-    expect(defaultEnsure).toHaveBeenCalledOnce();
-    expect(bridgeEnsure).not.toHaveBeenCalled();
-  });
-
-  it("routes handle-based follow-up calls for openclaw sessions through the bridge-safe delegate", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-    });
-    const defaultStatus = vi.spyOn(delegate, "getStatus").mockResolvedValue({
-      summary: "default",
-    });
-    const bridgeStatus = vi.spyOn(bridgeSafeDelegate, "getStatus").mockResolvedValue({
-      summary: "bridge",
-    });
-    const handle: Parameters<NonNullable<AcpRuntime["getStatus"]>>[0]["handle"] = {
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "openclaw-session-handle",
-    };
-
-    const status = await runtime.getStatus({ handle });
-
-    expect(status.summary).toBe("bridge");
-    expect(bridgeStatus).toHaveBeenCalledWith({ handle });
-    expect(defaultStatus).not.toHaveBeenCalled();
-  });
-
-  it("keeps MCP-enabled routing when the openclaw agent is overridden to a non-bridge adapter", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "openclaw" ? "codex" : agentName),
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const defaultEnsure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "default",
-    });
-    const bridgeEnsure = vi.spyOn(bridgeSafeDelegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "bridge",
-    });
-
-    const result = await runtime.ensureSession({
-      sessionKey: "agent:openclaw:acp:test",
-      agent: "openclaw",
-      mode: "persistent",
-    });
-
-    expect(result.runtimeSessionName).toBe("default");
-    expect(defaultEnsure).toHaveBeenCalledOnce();
-    expect(bridgeEnsure).not.toHaveBeenCalled();
-  });
-
-  it("uses the bridge-safe delegate for any agent mapped to the openclaw bridge command", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "codex" ? "openclaw acp" : agentName),
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const defaultEnsure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "default",
-    });
-    const bridgeEnsure = vi.spyOn(bridgeSafeDelegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:codex:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "bridge",
-    });
-
-    const result = await runtime.ensureSession({
-      sessionKey: "agent:codex:acp:test",
-      agent: "codex",
-      mode: "persistent",
-    });
-
-    expect(result.runtimeSessionName).toBe("bridge");
-    expect(bridgeEnsure).toHaveBeenCalledOnce();
-    expect(defaultEnsure).not.toHaveBeenCalled();
-  });
-
-  it("uses the bridge-safe delegate for documented env-wrapped openclaw bridge commands", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "openclaw" ? DOCUMENTED_OPENCLAW_BRIDGE_COMMAND : agentName,
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const defaultEnsure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "default",
-    });
-    const bridgeEnsure = vi.spyOn(bridgeSafeDelegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "bridge",
-    });
-
-    const result = await runtime.ensureSession({
-      sessionKey: "agent:openclaw:acp:test",
-      agent: "openclaw",
-      mode: "persistent",
-    });
-
-    expect(result.runtimeSessionName).toBe("bridge");
-    expect(bridgeEnsure).toHaveBeenCalledOnce();
-    expect(defaultEnsure).not.toHaveBeenCalled();
-  });
-
-  it("uses the bridge-safe delegate for local node openclaw entrypoints", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "openclaw" ? "env OPENCLAW_HIDE_BANNER=1 node openclaw.mjs acp" : agentName,
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const defaultEnsure = vi.spyOn(delegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "default",
-    });
-    const bridgeEnsure = vi.spyOn(bridgeSafeDelegate, "ensureSession").mockResolvedValue({
-      sessionKey: "agent:openclaw:acp:test",
-      backend: "acpx",
-      runtimeSessionName: "bridge",
-    });
-
-    const result = await runtime.ensureSession({
-      sessionKey: "agent:openclaw:acp:test",
-      agent: "openclaw",
-      mode: "persistent",
-    });
-
-    expect(result.runtimeSessionName).toBe("bridge");
-    expect(bridgeEnsure).toHaveBeenCalledOnce();
-    expect(defaultEnsure).not.toHaveBeenCalled();
-  });
-
-  it("routes follow-up calls by persisted agent command before current config", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => ({
-        acpxRecordId: "agent:openclaw:acp:test",
-        agentCommand: DOCUMENTED_OPENCLAW_BRIDGE_COMMAND,
-      })),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-      agentRegistry: {
-        resolve: (agentName: string) => (agentName === "openclaw" ? "codex" : agentName),
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const defaultStatus = vi.spyOn(delegate, "getStatus").mockResolvedValue({
-      summary: "default",
-    });
-    const bridgeStatus = vi.spyOn(bridgeSafeDelegate, "getStatus").mockResolvedValue({
-      summary: "bridge",
-    });
-
-    const status = await runtime.getStatus({
-      handle: {
-        sessionKey: "agent:openclaw:acp:test",
-        backend: "acpx",
-        runtimeSessionName: "agent:openclaw:acp:test",
-      },
-    });
-
-    expect(status.summary).toBe("bridge");
-    expect(bridgeStatus).toHaveBeenCalledOnce();
-    expect(defaultStatus).not.toHaveBeenCalled();
-  });
-
-  it("probes through the bridge-safe delegate when probeAgent resolves to openclaw bridge", async () => {
-    const baseStore: TestSessionStore = {
-      load: vi.fn(async () => undefined),
-      save: vi.fn(async () => {}),
-    };
-
-    const { runtime, delegate, bridgeSafeDelegate } = makeRuntime(baseStore, {
-      mcpServers: [{ name: "tools", command: "mcp-tools" }] as never,
-      probeAgent: "openclaw",
-      agentRegistry: {
-        resolve: (agentName: string) =>
-          agentName === "openclaw" ? DOCUMENTED_OPENCLAW_BRIDGE_COMMAND : agentName,
-        list: () => ["codex", "openclaw"],
-      },
-    });
-    const defaultProbe = vi.spyOn(delegate, "probeAvailability").mockResolvedValue(undefined);
-    const bridgeProbe = vi
-      .spyOn(bridgeSafeDelegate, "probeAvailability")
-      .mockResolvedValue(undefined);
-    vi.spyOn(delegate, "isHealthy").mockReturnValue(false);
-    vi.spyOn(bridgeSafeDelegate, "isHealthy").mockReturnValue(true);
-
-    await runtime.probeAvailability();
-
-    expect(runtime.isHealthy()).toBe(true);
-    expect(bridgeProbe).toHaveBeenCalledOnce();
-    expect(defaultProbe).not.toHaveBeenCalled();
+    await runtime.close(closeInput);
+    expect(killProcess).not.toHaveBeenCalled();
   });
 });

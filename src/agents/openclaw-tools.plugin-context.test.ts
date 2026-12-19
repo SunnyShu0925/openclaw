@@ -1,326 +1,202 @@
-/**
- * Regression coverage for plugin tool context and delivery defaults.
- * Verifies requester metadata, plugin tool wrapping, and default preservation.
- */
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { resolveOpenClawPluginToolInputs } from "./openclaw-tools.plugin-context.js";
-import { applyPluginToolDeliveryDefaults } from "./plugin-tool-delivery-defaults.js";
-import type { AnyAgentTool } from "./tools/common.js";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { pluginFixtureConfig } from "../plugins/loader-fixture-builders.test-support.js";
+import { loadOpenClawPluginsAsync } from "../plugins/loader.js";
+import { writePlugin } from "../plugins/loader.test-fixtures.js";
+import { resolveMemoryAudienceFromEntry } from "../plugins/memory-audience.js";
+import { fakeSessionOwner } from "../plugins/memory-audience.test-support.js";
+import { disposePluginRegistryInstances } from "../plugins/runtime.js";
+import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
+import { withEnvAsync } from "../test-utils/env.js";
+import { withTempDir } from "../test-utils/temp-dir.js";
+import { readLanceDbImportPage } from "./knowledge-memory-import.js";
+import {
+  resolveOpenClawPluginToolInputs,
+  type OpenClawPluginToolOptions,
+} from "./openclaw-tools.plugin-context.js";
 
-describe("openclaw plugin tool context", () => {
-  it("forwards trusted requester sender identity", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        requesterSenderId: "trusted-sender",
-      },
-    });
+vi.mock("../config/sessions/session-delivery-generation.js", async () => {
+  const { fakeSessionGenerationModule } =
+    await import("../plugins/memory-audience.test-support.js");
+  return fakeSessionGenerationModule;
+});
 
-    expect(result.context.requesterSenderId).toBe("trusted-sender");
+function resolve(options: OpenClawPluginToolOptions) {
+  return resolveOpenClawPluginToolInputs({
+    options: { config: {}, ...options },
+    resolvedConfig: options.config,
+  }).context;
+}
+
+it("forwards one host-minted memory audience and its currency assertion", async () => {
+  const sessionId = randomUUID();
+  const sessionKey = "agent:main:direct:owner";
+  const entry = { sessionId, updatedAt: 1, chatType: "direct" as const };
+  fakeSessionOwner.rows.set(sessionKey, entry);
+  onTestFinished(() => {
+    fakeSessionOwner.rows.delete(sessionKey);
   });
-
-  it("forwards the trusted owner bit", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        senderIsOwner: true,
+  const resolution = await resolveMemoryAudienceFromEntry(
+    {
+      agentId: "main",
+      sessionKey,
+      sessionId,
+      senderIsOwner: true,
+      storePath: "/tmp/openclaw-tools/main.sqlite",
+    },
+    entry,
+  );
+  const memoryAudience = resolution.status === "granted" ? resolution.audience : undefined;
+  if (resolution.status === "granted") {
+    onTestFinished(resolution.release);
+  }
+  expect(memoryAudience).toBeDefined();
+  const bindings = (sources: string[], sandboxed = false) =>
+    resolve({
+      sandboxed,
+      agentSessionKey: sessionKey,
+      memoryAudience,
+      config: {
+        plugins: { entries: { "memory-lancedb": { config: { dbPath: "/private/fixture" } } } },
       },
-    });
-
-    expect(result.context.senderIsOwner).toBe(true);
+      toolBindings: { knowledge_scribe: { kind: "memory", sources } },
+    }).toolBindings;
+  expect(bindings(["memory-md"])?.knowledge_memory_import_lancedb).toBeUndefined();
+  expect(bindings(["memory-md", "lancedb"])).toMatchObject({
+    knowledge_memory_import_expects_lancedb: true,
+    knowledge_memory_import_lancedb: { read: expect.any(Function) },
   });
+  expect(bindings(["daily-notes"])?.knowledge_memory_import_lancedb).toBeUndefined();
+  expect(bindings(["memory-md", "lancedb"], true)?.knowledge_memory_import_lancedb).toBeUndefined();
 
-  it("forwards fs policy for plugin tool sandbox enforcement", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        fsPolicy: { workspaceOnly: true },
-      },
-    });
+  const result = resolve({ memoryAudience, agentSessionKey: sessionKey });
 
-    expect(result.context.fsPolicy).toStrictEqual({ workspaceOnly: true });
-  });
+  expect(result.memoryAudience).toBe(memoryAudience);
+  result.assertMemoryAudienceCurrent!();
+  expect(() => resolve({ memoryAudience, agentSessionKey: "agent:main:other" })).toThrow(
+    "memory audience is bound to a different session",
+  );
 
-  it("forwards ephemeral sessionId", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        agentSessionKey: "agent:main:telegram:direct:12345",
-        sessionId: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-      },
-    });
+  fakeSessionOwner.rows.set(sessionKey, { ...entry, lifecycleRevision: randomUUID() });
+  expect(() => result.assertMemoryAudienceCurrent!()).toThrow(
+    "memory audience is no longer current",
+  );
+});
 
-    expect(result.context.sessionKey).toBe("agent:main:telegram:direct:12345");
-    expect(result.context.sessionId).toBe("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
-  });
-
-  it("forwards runtime-owned active model metadata", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        modelProvider: " local-provider ",
-        modelId: " local-model ",
-      },
-    });
-
-    expect(result.context.activeModel).toStrictEqual({
-      provider: "local-provider",
-      modelId: "local-model",
-      modelRef: "local-provider/local-model",
-    });
-  });
-
-  it("does not duplicate provider-qualified active model refs", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        modelProvider: "openrouter",
-        modelId: "openrouter/auto",
-      },
-    });
-
-    expect(result.context.activeModel).toStrictEqual({
-      provider: "openrouter",
-      modelId: "openrouter/auto",
-      modelRef: "openrouter/auto",
-    });
-  });
-
-  it("infers the default agent workspace when workspaceDir is omitted", () => {
-    const workspaceDir = path.join(process.cwd(), "tmp-main-workspace");
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {
-          agents: {
-            defaults: { workspace: workspaceDir },
-            list: [{ id: "main", default: true }],
-          },
-        } as never,
-        agentSessionKey: "main",
-      },
-      resolvedConfig: {
-        agents: {
-          defaults: { workspace: workspaceDir },
-          list: [{ id: "main", default: true }],
+it.each(["active", "slot-disabled"] as const)(
+  "reads the installed LanceDB API from its %s plugin instance",
+  async (mode) => {
+    await withTempDir("scribe-inactive-lancedb-", async (root) => {
+      const id = "memory-lancedb";
+      const registered = path.join(root, "registered");
+      const plugin = writePlugin({
+        dir: path.join(root, "plugin"),
+        id,
+        filename: "index.cjs",
+        configSchema: { type: "object", additionalProperties: true },
+        body: `module.exports = { id:"memory-lancedb", kind:"memory", register() {
+          require("node:fs").writeFileSync(${JSON.stringify(registered)}, "");
+        } };`,
+      });
+      await writeFile(
+        path.join(plugin.dir, "api.cjs"),
+        'exports.readMemoryImportPage = ({resolvePath}) => resolvePath("data/lancedb");',
+      );
+      const config = pluginFixtureConfig(plugin, {
+        enabled: true,
+        config: { dbPath: path.join(root, "db") },
+      });
+      config.plugins.slots.memory = mode === "active" ? id : "knowledge";
+      await withEnvAsync(
+        { OPENCLAW_STATE_DIR: path.join(root, "state"), OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1" },
+        async () => {
+          const registry = await loadOpenClawPluginsAsync({
+            config,
+            onlyPluginIds: [id],
+            cache: false,
+            activate: false,
+          });
+          try {
+            const record = registry.plugins.find((candidate) => candidate.id === id);
+            expect(record?.status).toBe(mode === "active" ? "loaded" : "disabled");
+            if (mode === "active") {
+              await rm(path.join(plugin.dir, "api.cjs"));
+            }
+            await expect(
+              withPluginRuntimeGatewayRequestScope(
+                { pluginRegistry: registry, isWebchatConnect: () => false },
+                () => readLanceDbImportPage(config, "main"),
+              ),
+            ).resolves.toBe(path.join(plugin.dir, "data", "lancedb"));
+            expect(existsSync(registered)).toBe(mode === "active");
+          } finally {
+            await disposePluginRegistryInstances(registry);
+          }
         },
-      } as never,
+      );
     });
+  },
+);
 
-    expect(result.context.agentId).toBe("main");
-    expect(result.context.workspaceDir).toBe(workspaceDir);
+it.each([
+  [" local ", " model ", "local", "model", "local/model"],
+  ["openrouter", "openrouter/auto", "openrouter", "openrouter/auto", "openrouter/auto"],
+])(
+  "normalizes active model metadata for %s/%s",
+  (modelProvider, inputId, provider, modelId, modelRef) => {
+    expect(resolve({ modelProvider, modelId: inputId }).activeModel).toStrictEqual({
+      provider,
+      modelId,
+      modelRef,
+    });
+  },
+);
+
+it("uses requester agent override for synthetic embedded session keys", () => {
+  const recallWorkspace = path.join(process.cwd(), "tmp-recall-workspace");
+  const config = {
+    agents: {
+      defaults: { workspace: path.join(process.cwd(), "tmp-default-workspace") },
+      entries: { main: {}, recall: { workspace: recallWorkspace } },
+    },
+  } as never;
+  const result = resolve({
+    config,
+    agentSessionKey: "explicit:user-session:active-memory:abc123",
+    requesterAgentIdOverride: "recall",
   });
 
-  it("infers the session agent workspace when workspaceDir is omitted", () => {
-    const supportWorkspace = path.join(process.cwd(), "tmp-support-workspace");
-    const config = {
-      agents: {
-        defaults: { workspace: path.join(process.cwd(), "tmp-default-workspace") },
-        list: [
-          { id: "main", default: true },
-          { id: "support", workspace: supportWorkspace },
-        ],
-      },
-    } as never;
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config,
-        agentSessionKey: "agent:support:main",
-      },
-      resolvedConfig: config,
-    });
+  expect(result).toMatchObject({ agentId: "recall", workspaceDir: recallWorkspace });
+});
 
-    expect(result.context.agentId).toBe("support");
-    expect(result.context.workspaceDir).toBe(supportWorkspace);
+it("keeps the routable conversation target ahead of the native channel id", () => {
+  const result = resolve({
+    agentChannel: "slack",
+    currentMessagingTarget: "user:U123",
+    currentChannelId: "D123",
   });
 
-  it("uses requester agent override for synthetic embedded session keys", () => {
-    const recallWorkspace = path.join(process.cwd(), "tmp-recall-workspace");
-    const config = {
-      agents: {
-        defaults: { workspace: path.join(process.cwd(), "tmp-default-workspace") },
-        list: [
-          { id: "main", default: true },
-          { id: "recall", workspace: recallWorkspace },
-        ],
-      },
-    } as never;
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config,
-        agentSessionKey: "explicit:user-session:active-memory:abc123",
-        requesterAgentIdOverride: "recall",
-      },
-      resolvedConfig: config,
-    });
+  expect(result.deliveryContext?.to).toBe("user:U123");
+});
 
-    expect(result.context.agentId).toBe("recall");
-    expect(result.context.workspaceDir).toBe(recallWorkspace);
-  });
+it.each([
+  { approvalReviewerDeviceIds: ["device-reviewer"] },
+  { approvalReviewerDeviceId: "device-reviewer" },
+])("carries host-selected approval reviewers into plugin tools: %j", (options) => {
+  expect(resolve(options).approvalReviewerDeviceIds).toEqual(["device-reviewer"]);
+});
 
-  it("forwards browser session wiring", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        sandboxBrowserBridgeUrl: "http://127.0.0.1:9999",
-        allowHostBrowserControl: true,
-      },
-    });
-
-    expect(result.context.browser).toStrictEqual({
-      sandboxBridgeUrl: "http://127.0.0.1:9999",
-      allowHostControl: true,
-    });
-  });
-
-  it("forwards gateway subagent binding", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        allowGatewaySubagentBinding: true,
-      },
-    });
-
-    expect(result.allowGatewaySubagentBinding).toBe(true);
-  });
-
-  it("forwards ambient deliveryContext", () => {
-    const result = resolveOpenClawPluginToolInputs({
-      options: {
-        config: {} as never,
-        agentChannel: "slack",
-        agentTo: "channel:C123",
-        agentAccountId: "work",
-        agentThreadId: "1710000000.000100",
-      },
-    });
-
-    expect(result.context.deliveryContext).toStrictEqual({
-      channel: "slack",
-      to: "channel:C123",
-      accountId: "work",
-      threadId: "1710000000.000100",
-    });
-  });
-
-  it("does not inject ambient thread defaults into plugin tools", async () => {
-    const executeMock = vi.fn(async () => ({
-      content: [{ type: "text" as const, text: "ok" }],
-      details: {},
-    }));
-    const sharedTool: AnyAgentTool = {
-      name: "plugin-thread-default",
-      label: "plugin-thread-default",
-      description: "test",
-      parameters: {
-        type: "object",
-        properties: {
-          threadId: { type: "string" },
-        },
-      },
-      execute: executeMock,
-    };
-
-    const [first] = applyPluginToolDeliveryDefaults({
-      tools: [sharedTool],
-      deliveryContext: { threadId: "111.222" },
-    });
-    const [second] = applyPluginToolDeliveryDefaults({
-      tools: [sharedTool],
-      deliveryContext: { threadId: "333.444" },
-    });
-
-    expect(first).toBe(sharedTool);
-    expect(second).toBe(sharedTool);
-
-    await first?.execute("call-1", {});
-    await second?.execute("call-2", {});
-
-    expect(executeMock).toHaveBeenNthCalledWith(1, "call-1", {});
-    expect(executeMock).toHaveBeenNthCalledWith(2, "call-2", {});
-  });
-
-  it("does not inject messageThreadId defaults for missing params objects", async () => {
-    const executeMock = vi.fn(async () => ({
-      content: [{ type: "text" as const, text: "ok" }],
-      details: {},
-    }));
-    const tool: AnyAgentTool = {
-      name: "plugin-message-thread-default",
-      label: "plugin-message-thread-default",
-      description: "test",
-      parameters: {
-        type: "object",
-        properties: {
-          messageThreadId: { type: "number" },
-        },
-      },
-      execute: executeMock,
-    };
-
-    const [wrapped] = applyPluginToolDeliveryDefaults({
-      tools: [tool],
-      deliveryContext: { threadId: "77" },
-    });
-
-    await wrapped?.execute("call-1", undefined);
-
-    expect(executeMock).toHaveBeenCalledWith("call-1", undefined);
-  });
-
-  it("does not infer string thread ids for tools that declare thread parameters", async () => {
-    const executeMock = vi.fn(async () => ({
-      content: [{ type: "text" as const, text: "ok" }],
-      details: {},
-    }));
-    const tool: AnyAgentTool = {
-      name: "plugin-string-thread-default",
-      label: "plugin-string-thread-default",
-      description: "test",
-      parameters: {
-        type: "object",
-        properties: {
-          threadId: { type: "string" },
-        },
-      },
-      execute: executeMock,
-    };
-
-    const [wrapped] = applyPluginToolDeliveryDefaults({
-      tools: [tool],
-      deliveryContext: { threadId: "77" },
-    });
-
-    await wrapped?.execute("call-1", {});
-
-    expect(executeMock).toHaveBeenCalledWith("call-1", {});
-  });
-
-  it("preserves explicit thread params when ambient defaults exist", async () => {
-    const executeMock = vi.fn(async () => ({
-      content: [{ type: "text" as const, text: "ok" }],
-      details: {},
-    }));
-    const tool: AnyAgentTool = {
-      name: "plugin-thread-override",
-      label: "plugin-thread-override",
-      description: "test",
-      parameters: {
-        type: "object",
-        properties: {
-          threadId: { type: "string" },
-        },
-      },
-      execute: executeMock,
-    };
-
-    const [wrapped] = applyPluginToolDeliveryDefaults({
-      tools: [tool],
-      deliveryContext: { threadId: "111.222" },
-    });
-
-    await wrapped?.execute("call-1", { threadId: "explicit" });
-
-    expect(executeMock).toHaveBeenCalledWith("call-1", { threadId: "explicit" });
+it("forwards the run id and host-stamped input provenance to plugin tools", () => {
+  const inputProvenance = {
+    kind: "internal_system" as const,
+    sourceTool: "exec",
+    runId: "owner-run",
+  };
+  expect(resolve({ runId: "wake-run", inputProvenance })).toMatchObject({
+    runId: "wake-run",
+    inputProvenance,
   });
 });

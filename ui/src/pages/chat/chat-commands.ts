@@ -1,279 +1,226 @@
-// Control UI Chat page owns slash command metadata loading.
-import type { CommandsListResult } from "../../../../packages/gateway-protocol/src/index.js";
 import type { GatewayBrowserClient } from "../../api/gateway.ts";
-import type { ModelCatalogEntry, SessionsListResult } from "../../api/types.ts";
-import type { ChatQueueItem } from "../../lib/chat/chat-types.ts";
+import type { ModelCatalogEntry } from "../../api/types.ts";
+import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
+import { retryControlUiImport } from "../../app/stale-chunk-reload.ts";
+import type { ChatAttachment } from "../../lib/chat/chat-types.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { readSessionMethodAccess } from "../../lib/session-method-access.ts";
+import type { SessionCapability } from "../../lib/sessions/index.ts";
+import { scopedAgentIdForSession, visibleSessionMatches } from "../../lib/sessions/navigation.ts";
 import {
-  buildFallbackSlashCommands,
-  buildSlashCommandsFromEntries,
-  getRemoteCommandEntries,
-  replaceSlashCommands,
-  type SlashCommandDef,
-} from "../../lib/chat/commands.ts";
-import { scopedAgentIdForSession, type SessionCapability } from "../../lib/sessions/index.ts";
-import { executeSlashCommand } from "./chat-command-executor.ts";
-import { clearChatHistory } from "./chat-history.ts";
-import { enqueuePendingRunMessage } from "./chat-queue.ts";
+  areUiSessionKeysEquivalent,
+  type UiSessionDefaultsHost,
+} from "../../lib/sessions/session-key.ts";
+import { generateUUID } from "../../lib/uuid.ts";
+import type { clearChatHistory } from "./chat-history-clear.runtime.ts";
+import { setChatError } from "./chat-history-state.ts";
+import { chatOutboxOwner } from "./chat-outbox-owner.ts";
+import { readChatSessionActionAccess } from "./chat-session-action-access.ts";
+import { transcriptMessageSourceKey } from "./chat-thread-item-identity.ts";
+import type { ChatExportResult } from "./export.ts";
 import { handleAbortChat } from "./run-lifecycle.ts";
-import { scheduleChatScroll } from "./scroll.ts";
+import type { ChatScrollHost } from "./scroll.ts";
+import { lastUserMessageIndex } from "./stream-causal-boundary.ts";
 
-let refreshSeq = 0;
-const REMOTE_SLASH_COMMAND_CACHE_TTL_MS = 60_000;
+export type ChatCommandDispatchResult =
+  | "completed"
+  | "failed"
+  | "uncertain"
+  | "cancelled"
+  | "deferred";
 
-type RemoteSlashCommandCacheEntry = {
-  commands?: SlashCommandDef[];
-  expiresAt: number;
-  inFlight?: Promise<SlashCommandDef[]>;
-};
-
-let remoteSlashCommandCache = new WeakMap<
-  GatewayBrowserClient,
-  Map<string, RemoteSlashCommandCacheEntry>
->();
-
-export type ChatCommandResetOptions = {
-  previousDraft?: string;
-  restoreDraft?: boolean;
-};
-
-export type ChatCommandSendOptions = ChatCommandResetOptions & {
-  sendResetMessage: (message: string, opts: ChatCommandResetOptions) => Promise<void>;
+export type ChatCommandTarget = {
+  client: GatewayBrowserClient;
+  connectionEpoch: number;
+  sessionKey: string;
+  agentId?: string;
 };
 
 export type ChatCommandHost = Parameters<typeof handleAbortChat>[0] &
   Parameters<typeof clearChatHistory>[0] & {
     sessions: SessionCapability;
-    chatQueue: ChatQueueItem[];
     chatModelCatalog: ModelCatalogEntry[];
-    sessionsResult?: SessionsListResult | null;
-    createChatSession?: () => Promise<void>;
-    exportCurrentChat?: () => Promise<void> | void;
-    refreshCurrentSessionTools?: () => Promise<void>;
-    refreshCurrentChat?: () => Promise<void>;
+    createChatSession?: () => Promise<boolean>;
+    forkChatSession?: (title?: string) => Promise<ChatCommandDispatchResult>;
+    confirmConversationReset?: () => Promise<boolean>;
+    exportCurrentChat?: () => Promise<ChatExportResult> | ChatExportResult;
+  } & UiSessionDefaultsHost &
+  ChatScrollHost;
+
+export function currentSessionAccessSnapshot(
+  host: ChatCommandHost,
+): Pick<ApplicationGatewaySnapshot, "client" | "hello" | "phase"> {
+  return {
+    client: host.client ?? null,
+    hello: host.hello ?? null,
+    phase: host.connected ? "connected" : "offline",
   };
-
-function setChatCommandError(
-  host: { lastError?: string | null; chatError?: string | null },
-  error: string | null,
-) {
-  host.lastError = error;
-  host.chatError = error;
 }
 
-function remoteSlashCommandCacheKey(agentId: string | undefined): string {
-  return agentId ?? "";
-}
-
-function getRemoteSlashCommandCache(
-  client: GatewayBrowserClient,
-): Map<string, RemoteSlashCommandCacheEntry> {
-  let cache = remoteSlashCommandCache.get(client);
-  if (!cache) {
-    cache = new Map();
-    remoteSlashCommandCache.set(client, cache);
+export function requireChatSessionAction(
+  host: ChatCommandHost,
+  action: "abort" | "compact" | "reset",
+): boolean {
+  const access = readChatSessionActionAccess(currentSessionAccessSnapshot(host), false, {
+    session: host.sessionsResult?.sessions.find((row) =>
+      visibleSessionMatches(host, row.key, row.agentId ?? host.sessionsResultAgentId ?? undefined),
+    ),
+  })[action];
+  if (access.allowed) {
+    return true;
   }
-  return cache;
+  setChatError(host, access.reason);
+  return false;
 }
 
-function storeRemoteSlashCommands(
-  client: GatewayBrowserClient,
-  agentId: string | undefined,
-  commands: SlashCommandDef[],
-) {
-  getRemoteSlashCommandCache(client).set(remoteSlashCommandCacheKey(agentId), {
-    commands,
-    expiresAt: Date.now() + REMOTE_SLASH_COMMAND_CACHE_TTL_MS,
+export function captureChatCommandTarget(host: ChatCommandHost): ChatCommandTarget | null {
+  if (!host.client || !host.connected) {
+    return null;
+  }
+  return {
+    client: host.client,
+    connectionEpoch: host.connectionEpoch,
+    sessionKey: host.sessionKey,
+    agentId: scopedAgentIdForSession(host, host.sessionKey),
+  };
+}
+
+export function isChatCommandConnectionCurrent(
+  host: ChatCommandHost,
+  target: ChatCommandTarget,
+): boolean {
+  return (
+    host.connected &&
+    host.client === target.client &&
+    host.connectionEpoch === target.connectionEpoch
+  );
+}
+
+export function isChatCommandTargetCurrent(
+  host: ChatCommandHost,
+  target: ChatCommandTarget,
+): boolean {
+  return (
+    isChatCommandConnectionCurrent(host, target) &&
+    visibleSessionMatches(host, target.sessionKey, target.agentId)
+  );
+}
+
+export function readChatResetTargetAccess(
+  host: ChatCommandHost,
+  target: ChatCommandTarget,
+): { allowed: true } | { allowed: false; reason: string } {
+  if (!isChatCommandTargetCurrent(host, target)) {
+    return { allowed: false, reason: "The Gateway connection changed. Retry the command." };
+  }
+  const access = readSessionMethodAccess(currentSessionAccessSnapshot(host), {
+    method: "chat.send",
+    requiredScope: "operator.admin",
   });
-}
-
-async function requestRemoteSlashCommands(
-  client: GatewayBrowserClient,
-  agentId: string | undefined,
-  fallback: SlashCommandDef[] | undefined,
-): Promise<SlashCommandDef[]> {
-  try {
-    const result = await client.request<CommandsListResult>("commands.list", {
-      ...(agentId ? { agentId } : {}),
-      includeArgs: true,
-      scope: "text",
-    });
-    if (!Array.isArray(result?.commands)) {
-      return buildFallbackSlashCommands();
-    }
-    const commands = buildSlashCommandsFromEntries(getRemoteCommandEntries(result));
-    storeRemoteSlashCommands(client, agentId, commands);
-    return commands;
-  } catch {
-    return fallback ?? buildFallbackSlashCommands();
-  }
-}
-
-function loadRemoteSlashCommands(
-  client: GatewayBrowserClient,
-  agentId: string | undefined,
-): Promise<SlashCommandDef[]> {
-  const cache = getRemoteSlashCommandCache(client);
-  const key = remoteSlashCommandCacheKey(agentId);
-  const cached = cache.get(key);
-  const now = Date.now();
-  if (cached?.commands && cached.expiresAt > now) {
-    return Promise.resolve(cached.commands);
-  }
-  if (cached?.inFlight) {
-    return cached.inFlight;
-  }
-  const inFlight = requestRemoteSlashCommands(client, agentId, cached?.commands).finally(() => {
-    const latest = cache.get(key);
-    if (latest?.inFlight === inFlight) {
-      delete latest.inFlight;
-    }
-  });
-  cache.set(key, {
-    ...(cached?.commands ? { commands: cached.commands } : {}),
-    expiresAt: cached?.expiresAt ?? 0,
-    inFlight,
-  });
-  return inFlight;
-}
-
-export function applyRemoteSlashCommandsResult(params: {
-  client: GatewayBrowserClient | null;
-  agentId?: string | null;
-  result: CommandsListResult | null | undefined;
-}): boolean {
-  if (!Array.isArray(params.result?.commands)) {
-    return false;
-  }
-  const agentId = params.agentId?.trim();
-  const commands = buildSlashCommandsFromEntries(getRemoteCommandEntries(params.result));
-  if (params.client) {
-    storeRemoteSlashCommands(params.client, agentId, commands);
-  }
-  refreshSeq += 1;
-  replaceSlashCommands(commands);
-  return true;
-}
-
-export async function refreshSlashCommands(params: {
-  client: GatewayBrowserClient | null;
-  agentId?: string | null;
-}): Promise<void> {
-  const seq = ++refreshSeq;
-  const agentId = params.agentId?.trim();
-  if (!params.client) {
-    if (seq !== refreshSeq) {
-      return;
-    }
-    replaceSlashCommands(buildFallbackSlashCommands());
-    return;
-  }
-  const commands = await loadRemoteSlashCommands(params.client, agentId);
-  if (seq !== refreshSeq) {
-    return;
-  }
-  replaceSlashCommands(commands);
-}
-
-export function resetChatSlashCommandMetadataForTest(): void {
-  refreshSeq = 0;
-  remoteSlashCommandCache = new WeakMap();
-  replaceSlashCommands(buildFallbackSlashCommands());
+  return access.allowed ? { allowed: true } : access;
 }
 
 export function shouldQueueLocalSlashCommand(name: string): boolean {
-  return !["stop", "export-session", "steer", "redirect", "new"].includes(name);
+  return !["stop", "export-session", "steer", "redirect", "new", "fork"].includes(name);
+}
+
+export async function confirmConversationResetForCurrentSession(
+  host: ChatCommandHost,
+  target?: { sessionKey: string; agentId?: string },
+): Promise<"confirmed" | "cancelled" | "deferred"> {
+  const resetSessionKey = target?.sessionKey ?? host.sessionKey;
+  const targetIsCurrent = target
+    ? () => visibleSessionMatches(host, target.sessionKey, target.agentId)
+    : () =>
+        host.sessionKey === resetSessionKey ||
+        areUiSessionKeysEquivalent(host.sessionKey, resetSessionKey);
+  if (!targetIsCurrent()) {
+    return "deferred";
+  }
+  if (!host.confirmConversationReset) {
+    return "confirmed";
+  }
+  const confirmed = await host.confirmConversationReset();
+  if (!targetIsCurrent()) {
+    return target ? "deferred" : "cancelled";
+  }
+  if (!confirmed) {
+    return "cancelled";
+  }
+  return host.chatRunId ? "deferred" : "confirmed";
+}
+
+export type ChatCommandAdmission = ReturnType<
+  ReturnType<typeof chatOutboxOwner>["admissions"]["beginRequest"]
+>;
+
+export function reserveSteerOrder(host: ChatCommandHost) {
+  return host.chatSubmissions?.reserveOrder(
+    transcriptMessageSourceKey(host.chatMessages[lastUserMessageIndex(host.chatMessages)]),
+    host.chatRunId ?? undefined,
+  );
 }
 
 export async function dispatchChatSlashCommand(
   host: ChatCommandHost,
   name: string,
   args: string,
-  opts: ChatCommandSendOptions,
-) {
-  switch (name) {
-    case "stop":
-      await handleAbortChat(host);
-      return;
-    case "new":
-      if (!host.createChatSession) {
-        setChatCommandError(host, "New Chat is unavailable.");
-        return;
-      }
-      await host.createChatSession();
-      return;
-    case "reset":
-      await opts.sendResetMessage(args ? `/reset ${args}` : "/reset", opts);
-      return;
-    case "clear":
-      await clearChatHistory(host);
-      return;
-    case "export-session":
-      await host.exportCurrentChat?.();
-      return;
+  attachments?: readonly ChatAttachment[],
+): Promise<ChatCommandDispatchResult> {
+  if (name === "stop") {
+    if (!requireChatSessionAction(host, "abort")) {
+      return "failed";
+    }
+    await handleAbortChat(host, { scope: "session" });
+    return "completed";
   }
-
-  if (!host.client || !host.connected) {
-    setChatCommandError(host, "Gateway not connected");
-    injectCommandResult(
-      host,
-      `Cannot run \`/${name}\`: Control UI is not connected to the Gateway.`,
-    );
-    scheduleChatScroll(host as unknown as Parameters<typeof scheduleChatScroll>[0]);
-    return;
+  if (
+    (name === "clear" || name === "compact") &&
+    !requireChatSessionAction(host, name === "clear" ? "reset" : "compact")
+  ) {
+    return "failed";
   }
-
-  const targetSessionKey = host.sessionKey;
-  let result: Awaited<ReturnType<typeof executeSlashCommand>>;
+  const target = captureChatCommandTarget(host);
+  const { client, connectionEpoch, sessionKey, currentSessionId } = host;
+  const isCurrent = () =>
+    host.client === client &&
+    host.connectionEpoch === connectionEpoch &&
+    host.currentSessionId === currentSessionId &&
+    (target ? isChatCommandTargetCurrent(host, target) : host.sessionKey === sessionKey);
+  const runId = target && (name === "steer" || name === "redirect") ? generateUUID() : undefined;
+  const request =
+    target && runId
+      ? chatOutboxOwner(host).admissions.beginRequest(host, target, runId)
+      : undefined;
+  const requestOrder = name === "steer" ? reserveSteerOrder(host) : undefined;
+  let runtimeOwnsRequest = false;
   try {
-    result = await executeSlashCommand(host.client, targetSessionKey, name, args, {
-      sessions: host.sessions,
-      chatModelCatalog: host.chatModelCatalog,
-      sessionsResult: host.sessionsResult,
-      agentId: scopedAgentIdForSession(host, targetSessionKey),
-    });
-  } catch (err) {
-    setChatCommandError(host, String(err));
-    injectCommandResult(host, `Command \`/${name}\` failed unexpectedly.`);
-    scheduleChatScroll(host as unknown as Parameters<typeof scheduleChatScroll>[0]);
-    return;
-  }
-
-  if (result.content) {
-    injectCommandResult(host, result.content);
-  }
-
-  if (result.trackRunId) {
-    host.chatRunId = result.trackRunId;
-    host.chatStream = "";
-    host.chatSending = false;
-  }
-
-  if (result.pendingCurrentRun && host.chatRunId) {
-    enqueuePendingRunMessage(host, `/${name} ${args}`.trim(), host.chatRunId);
-  }
-
-  if (result.sessionPatch && "modelOverride" in result.sessionPatch) {
-    host.sessions.setModelOverride(
-      targetSessionKey,
-      result.sessionPatch.modelOverride?.value ?? null,
+    const { dispatchCapturedChatSlashCommand } = await retryControlUiImport(
+      () => import("./chat-command-dispatch.runtime.ts"),
     );
-    await host.refreshCurrentSessionTools?.();
+    if (!isCurrent() || request?.signal.aborted) {
+      return "cancelled";
+    }
+    runtimeOwnsRequest = true;
+    return await dispatchCapturedChatSlashCommand(
+      host,
+      name,
+      args,
+      attachments,
+      target,
+      isCurrent,
+      runId,
+      request,
+      requestOrder,
+    );
+  } catch (error) {
+    if (isCurrent()) {
+      setChatError(host, formatUiError(error));
+    }
+    return "failed";
+  } finally {
+    if (!runtimeOwnsRequest) {
+      request?.release();
+    }
   }
-
-  if (result.action === "refresh") {
-    await host.refreshCurrentChat?.();
-  }
-
-  scheduleChatScroll(host as unknown as Parameters<typeof scheduleChatScroll>[0]);
-}
-
-function injectCommandResult(host: ChatCommandHost, content: string) {
-  host.chatMessages = [
-    ...host.chatMessages,
-    {
-      role: "system",
-      content,
-      timestamp: Date.now(),
-    },
-  ];
 }

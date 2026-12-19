@@ -1,129 +1,69 @@
-/**
- * Auth profile API-key/OAuth runtime resolver.
- * Converts selected auth profiles into provider API keys, refreshes OAuth
- * credentials, resolves SecretRefs, and maintains runtime store snapshots.
- */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { isDeepStrictEqual } from "node:util";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
-import { getRuntimeConfig } from "../../config/config.js";
+import { getRuntimeConfig, getRuntimeConfigSourceSnapshot } from "../../config/config.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { coerceSecretRef } from "../../config/types.secrets.js";
+import { parseSecretRef } from "../../config/types.secrets.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import { hasSqliteWorkerOutcomeUnknown } from "../../infra/sqlite-worker-contract.js";
+import { secretRefKey } from "../../secrets/ref-contract.js";
+import { resolveAuthProfileSecretOwnerId } from "../../secrets/runtime-auth-profile-owner.js";
 import {
-  getOAuthApiKey,
-  getOAuthProviders,
-  type OAuthCredentials,
-  type OAuthProvider,
-} from "../../llm/oauth.js";
-import {
-  formatProviderAuthProfileApiKeyWithPlugin,
-  refreshProviderOAuthCredentialWithPlugin,
-} from "../../plugins/provider-runtime.runtime.js";
-import { resolveSecretRefString, type SecretRefResolveCache } from "../../secrets/resolve.js";
+  findActiveDegradedSecretOwner,
+  SecretSurfaceUnavailableError,
+} from "../../secrets/runtime-degraded-state.js";
+import { isUserModelAuthProfileId } from "../../state/user-model-account-id.js";
 import { normalizeOptionalSecretInput } from "../../utils/normalize-secret-input.js";
-import { refreshChutesTokens } from "../chutes-oauth.js";
+import { resolveRegisteredAgentIdForDir } from "../agent-dir-registry.js";
 import { resolveProviderIdForAuth } from "../provider-auth-aliases.js";
-import { log } from "./constants.js";
+import { authProfilesLog, CLAUDE_CLI_PROFILE_ID } from "./constants.js";
 import {
   evaluateStoredCredentialEligibility,
   resolveTokenExpiryState,
 } from "./credential-state.js";
 import { formatAuthDoctorHint } from "./doctor.js";
-import { readExternalCliBootstrapCredential } from "./external-cli-sync.js";
-import { createOAuthManager, OAuthManagerRefreshError } from "./oauth-manager.js";
-import { OAuthRefreshFailureError } from "./oauth-refresh-failure.js";
+import { createOAuthManager } from "./oauth-manager.js";
+import { refreshOAuthCredential } from "./oauth-provider-operations.js";
+import {
+  OAuthManagerRefreshError,
+  isSettledOAuthRefreshFailure,
+  markOAuthRefreshFailureSettled,
+  OAuthRefreshFailureError,
+  OAuthRefreshOwnerError,
+} from "./oauth-refresh-failure.js";
+import { withPersonalAuthProfileStore, type PersonalAuthProfileStore } from "./personal-store.js";
 import { assertNoOAuthSecretRefPolicyViolations } from "./policy.js";
 import { clearLastGoodProfileWithLock } from "./profiles.js";
 import { suggestOAuthProfileIdForLegacyDefault } from "./repair.js";
 import {
-  getRuntimeAuthProfileStoreSnapshot,
-  hasRuntimeAuthProfileStoreSnapshot,
-  setRuntimeAuthProfileStoreSnapshot,
+  getRuntimeAuthProfileStoreSnapshotCore,
+  updateRuntimeAuthProfileStoreSnapshot,
 } from "./runtime-snapshots.js";
+import { getSetupCredentialRuntimeProfile, isSetupCredentialAccessible } from "./setup-access.js";
+import { assertAuthProfileStoreAgentOwner } from "./sqlite.js";
 import {
-  loadAuthProfileStoreForSecretsRuntime,
-  resolvePersistedAuthProfileOwnerAgentDir,
-} from "./store.js";
+  findPersistedAuthProfileCredentialAsync,
+  loadAuthProfileStoreForRuntimeAsync,
+  prepareAuthProfileCredentialRead,
+  resolvePersistedAuthProfileOwnerAgentDirAsync,
+} from "./store-runtime.js";
+import { getScopedAuthProfileEnv, resolveRuntimeAuthProfileAgentDir } from "./store.js";
 import type { AuthProfileCredential, AuthProfileStore, OAuthCredential } from "./types.js";
-
-export {
-  isSafeToCopyOAuthIdentity,
-  isSameOAuthIdentity,
-  normalizeAuthEmailToken,
-  normalizeAuthIdentityToken,
-  shouldMirrorRefreshedOAuthCredential,
-} from "./oauth-identity.js";
-export type { OAuthMirrorDecision, OAuthMirrorDecisionReason } from "./oauth-identity.js";
-
-function listOAuthProviderIds(): string[] {
-  if (typeof getOAuthProviders !== "function") {
-    return [];
-  }
-  const providers = getOAuthProviders();
-  if (!Array.isArray(providers)) {
-    return [];
-  }
-  return providers
-    .map((provider) =>
-      provider &&
-      typeof provider === "object" &&
-      "id" in provider &&
-      typeof provider.id === "string"
-        ? provider.id
-        : undefined,
-    )
-    .filter((providerId): providerId is string => typeof providerId === "string");
-}
-
-const OAUTH_PROVIDER_IDS = new Set<string>(listOAuthProviderIds());
-
-const isOAuthProvider = (provider: string): provider is OAuthProvider =>
-  OAUTH_PROVIDER_IDS.has(provider);
-
-const resolveOAuthProvider = (provider: string): OAuthProvider | null =>
-  isOAuthProvider(provider) ? provider : null;
-
-/** Bearer-token auth modes that are interchangeable (oauth tokens and raw tokens). */
-const BEARER_AUTH_MODES = new Set(["oauth", "token"]);
-
-const isCompatibleModeType = (mode: string | undefined, type: string | undefined): boolean => {
-  if (!mode || !type) {
-    return false;
-  }
-  if (mode === type) {
-    return true;
-  }
-  // Both token and oauth represent bearer-token auth paths — allow bidirectional compat.
-  return BEARER_AUTH_MODES.has(mode) && BEARER_AUTH_MODES.has(type);
-};
 
 function isProfileConfigCompatible(params: {
   cfg?: OpenClawConfig;
   profileId: string;
   provider: string;
   mode: "api_key" | "token" | "oauth";
-  allowOAuthTokenCompatibility?: boolean;
 }): boolean {
   const profileConfig = params.cfg?.auth?.profiles?.[params.profileId];
-  if (profileConfig && profileConfig.provider !== params.provider) {
-    return false;
-  }
-  if (profileConfig && !isCompatibleModeType(profileConfig.mode, params.mode)) {
-    return false;
-  }
-  return true;
-}
-
-async function buildOAuthApiKey(
-  provider: string,
-  credentials: OAuthCredential,
-  context: { cfg?: OpenClawConfig },
-): Promise<string> {
-  const formatted = await formatProviderAuthProfileApiKeyWithPlugin({
-    provider,
-    config: context.cfg,
-    context: credentials,
-  });
-  return typeof formatted === "string" && formatted.length > 0 ? formatted : credentials.access;
+  return (
+    !profileConfig ||
+    (profileConfig.provider === params.provider &&
+      (profileConfig.mode === params.mode ||
+        ((profileConfig.mode === "oauth" || profileConfig.mode === "token") &&
+          (params.mode === "oauth" || params.mode === "token"))))
+  );
 }
 
 type ResolveApiKeyForProfileResult = {
@@ -133,45 +73,29 @@ type ResolveApiKeyForProfileResult = {
   profileId: string;
   profileType: AuthProfileCredential["type"];
   credential?: AuthProfileCredential;
+  readCurrentCredential: (() => AuthProfileCredential | undefined) | null;
 };
 
-function buildApiKeyProfileResult(params: {
-  apiKey: string;
-  provider: string;
-  email?: string;
-  profileId: string;
-  profileType: AuthProfileCredential["type"];
-  credential?: AuthProfileCredential;
-}): ResolveApiKeyForProfileResult {
+function buildApiKeyProfileResult(
+  params: Omit<ResolveApiKeyForProfileResult, "readCurrentCredential"> &
+    Partial<Pick<ResolveApiKeyForProfileResult, "readCurrentCredential">>,
+): ResolveApiKeyForProfileResult {
   const result = {
     apiKey: params.apiKey,
     provider: params.provider,
     email: params.email,
   };
-  Object.defineProperties(result, {
-    profileId: {
-      value: params.profileId,
+  for (const key of ["profileId", "profileType", "credential", "readCurrentCredential"] as const) {
+    Object.defineProperty(result, key, {
+      value: key === "readCurrentCredential" ? (params[key] ?? null) : params[key],
       enumerable: false,
-    },
-    profileType: {
-      value: params.profileType,
-      enumerable: false,
-    },
-    credential: {
-      value: params.credential,
-      enumerable: false,
-    },
-  });
+    });
+  }
   return result as ResolveApiKeyForProfileResult;
 }
 
-function extractErrorMessage(error: unknown): string {
-  return formatErrorMessage(error);
-}
-
-/** Detect provider errors caused by single-use OAuth refresh token races. */
-export function isRefreshTokenReusedError(error: unknown): boolean {
-  const message = normalizeLowercaseStringOrEmpty(extractErrorMessage(error));
+function isRefreshTokenReusedError(error: unknown): boolean {
+  const message = normalizeLowercaseStringOrEmpty(formatErrorMessage(error));
   return (
     message.includes("refresh_token_reused") ||
     message.includes("refresh token has already been used") ||
@@ -185,40 +109,50 @@ type ResolveApiKeyForProfileParams = {
   profileId: string;
   agentDir?: string;
   forceRefresh?: boolean;
+  allowProfileFallback?: boolean;
+  signal?: AbortSignal;
+  validateOAuthCredential?: (credential: OAuthCredential) => void;
+  assertRefreshAdmission?: () => void;
 };
 
 type SecretDefaults = NonNullable<OpenClawConfig["secrets"]>["defaults"];
 
-async function refreshOAuthCredential(
-  credential: OAuthCredential,
-): Promise<OAuthCredentials | null> {
-  const pluginRefreshed = await refreshProviderOAuthCredentialWithPlugin({
-    provider: credential.provider,
-    context: credential,
-  });
-  if (pluginRefreshed) {
-    return pluginRefreshed;
-  }
+const offlineEmbeddingAgent = new AsyncLocalStorage<{ agentDir?: string }>();
 
-  if (credential.provider === "chutes") {
-    return await refreshChutesTokens({ credential });
+export async function withEmbeddingAccountLookup<T>(
+  agentDir: string | undefined,
+  lookup: () => Promise<T>,
+) {
+  const { holdsOfflineLocalState } = await import("../../cli/local-state-owner.js");
+  if (
+    !agentDir ||
+    getScopedAuthProfileEnv() ||
+    !holdsOfflineLocalState(["memory.cli", "memory.search.owner"])
+  ) {
+    return lookup();
   }
-
-  const oauthProvider = resolveOAuthProvider(credential.provider);
-  if (!oauthProvider || typeof getOAuthApiKey !== "function") {
-    return null;
+  const agentId = resolveRegisteredAgentIdForDir(agentDir);
+  if (!agentId) {
+    throw new Error("Cannot identify the selected agent for offline embedding credentials.");
   }
-  const result = await getOAuthApiKey(oauthProvider, {
-    [credential.provider]: credential,
-  });
-  return result?.newCredentials ?? null;
+  assertAuthProfileStoreAgentOwner(agentDir, agentId);
+  const { getActiveSecretsRuntimeConfigSnapshot } = await import("../../secrets/runtime-state.js");
+  if (getActiveSecretsRuntimeConfigSnapshot()) {
+    return lookup();
+  }
+  const scope: { agentDir?: string } = { agentDir };
+  try {
+    return await offlineEmbeddingAgent.run(scope, lookup);
+  } finally {
+    scope.agentDir = undefined;
+  }
 }
 
-/** Refresh one OAuth credential and merge provider-returned token fields. */
 export async function refreshOAuthCredentialForRuntime(params: {
   credential: OAuthCredential;
+  cfg?: OpenClawConfig;
 }): Promise<OAuthCredential | null> {
-  const refreshed = await refreshOAuthCredential(params.credential);
+  const refreshed = await refreshOAuthCredential(params.credential, { cfg: params.cfg });
   return refreshed
     ? {
         ...params.credential,
@@ -228,29 +162,55 @@ export async function refreshOAuthCredentialForRuntime(params: {
     : null;
 }
 
-const oauthManager = createOAuthManager({
-  buildApiKey: buildOAuthApiKey,
-  refreshCredential: refreshOAuthCredential,
-  readBootstrapCredential: ({ store, profileId, credential }) =>
-    readExternalCliBootstrapCredential({
-      store,
-      profileId,
-      credential,
-    }),
-  isRefreshTokenReusedError,
-});
+const oauthManager = createOAuthManager();
 
-/** Clear in-process OAuth refresh queues between isolated tests. */
-export function resetOAuthRefreshQueuesForTest(): void {
-  oauthManager.resetRefreshQueuesForTest();
+async function resolveOAuthProfileAccess(
+  params: ResolveApiKeyForProfileParams,
+  credential: OAuthCredential,
+  personalStore?: PersonalAuthProfileStore,
+): Promise<ResolveApiKeyForProfileResult | null> {
+  const readCurrentCredential =
+    !personalStore && credential.authFlow === "chatgpt-token-sharing"
+      ? await prepareAuthProfileCredentialRead(params)
+      : null;
+  const resolved = await oauthManager.resolveOAuthAccess({
+    personalStore,
+    store: params.store,
+    profileId: params.profileId,
+    credential,
+    agentDir: params.agentDir,
+    cfg: params.cfg,
+    forceRefresh: params.forceRefresh,
+    validateCredential: params.validateOAuthCredential,
+    assertRefreshAdmission: params.assertRefreshAdmission,
+    signal: params.signal,
+  });
+  return resolved
+    ? buildApiKeyProfileResult({
+        apiKey: resolved.apiKey,
+        provider: resolved.credential.provider,
+        email: resolved.credential.email ?? credential.email,
+        profileId: params.profileId,
+        profileType: credential.type,
+        credential: resolved.credential,
+        readCurrentCredential: personalStore?.readCurrentCredential ?? readCurrentCredential,
+      })
+    : null;
 }
 
 async function tryResolveOAuthProfile(
   params: ResolveApiKeyForProfileParams,
 ): Promise<ResolveApiKeyForProfileResult | null> {
   const { cfg, store, profileId } = params;
+  if (profileId === CLAUDE_CLI_PROFILE_ID) {
+    return null;
+  }
   const cred = store.profiles[profileId];
-  if (!cred || cred.type !== "oauth") {
+  if (
+    !cred ||
+    cred.type !== "oauth" ||
+    !isSetupCredentialAccessible({ profileId, credential: cred, agentDir: params.agentDir })
+  ) {
     return null;
   }
   if (
@@ -264,86 +224,92 @@ async function tryResolveOAuthProfile(
     return null;
   }
 
-  const resolved = await oauthManager.resolveOAuthAccess({
-    store,
-    profileId,
-    credential: cred,
-    agentDir: params.agentDir,
-    cfg,
-    forceRefresh: params.forceRefresh,
-  });
-  if (!resolved) {
-    return null;
-  }
-  return buildApiKeyProfileResult({
-    apiKey: resolved.apiKey,
-    provider: resolved.credential.provider,
-    email: resolved.credential.email ?? cred.email,
-    profileId,
-    profileType: cred.type,
-    credential: resolved.credential,
-  });
+  const resolved = await resolveOAuthProfileAccess(params, cred);
+  params.signal?.throwIfAborted();
+  return resolved;
 }
 
-async function resolveProfileSecretString(params: {
-  profileId: string;
-  provider: string;
-  value: string | undefined;
-  valueRef: unknown;
-  refDefaults: SecretDefaults | undefined;
-  configForRefResolution: OpenClawConfig;
-  cache: SecretRefResolveCache;
-  inlineFailureMessage: string;
-  refFailureMessage: string;
-}): Promise<string | undefined> {
-  let resolvedValue = params.value?.trim();
-  if (resolvedValue) {
-    const inlineRef = coerceSecretRef(resolvedValue, params.refDefaults);
-    if (inlineRef) {
-      try {
-        resolvedValue = await resolveSecretRefString(inlineRef, {
-          config: params.configForRefResolution,
-          env: process.env,
-          cache: params.cache,
-        });
-      } catch (err) {
-        log.debug(params.inlineFailureMessage, {
-          profileId: params.profileId,
-          provider: params.provider,
-          error: formatErrorMessage(err),
-        });
-      }
-    }
-  }
-
-  const explicitRef = coerceSecretRef(params.valueRef, params.refDefaults);
-  if (!resolvedValue && explicitRef) {
-    try {
-      resolvedValue = await resolveSecretRefString(explicitRef, {
-        config: params.configForRefResolution,
-        env: process.env,
-        cache: params.cache,
-      });
-    } catch (err) {
-      log.debug(params.refFailureMessage, {
-        profileId: params.profileId,
-        provider: params.provider,
-        error: formatErrorMessage(err),
-      });
-    }
-  }
-
-  return normalizeOptionalSecretInput(resolvedValue);
+function authProfileSecretRefKey(
+  profile: AuthProfileCredential,
+  defaults: SecretDefaults | undefined,
+): string | undefined {
+  const ref =
+    profile.type === "api_key"
+      ? (parseSecretRef(profile.keyRef, defaults) ?? parseSecretRef(profile.key, defaults))
+      : profile.type === "token"
+        ? (parseSecretRef(profile.tokenRef, defaults) ?? parseSecretRef(profile.token, defaults))
+        : null;
+  return ref ? secretRefKey(ref) : undefined;
 }
 
-/** Resolve a selected auth profile into the provider API key string. */
 export async function resolveApiKeyForProfile(
   params: ResolveApiKeyForProfileParams,
 ): Promise<ResolveApiKeyForProfileResult | null> {
+  const scopedParams = { ...params, agentDir: resolveRuntimeAuthProfileAgentDir(params.agentDir) };
+  params.signal?.throwIfAborted();
+  const resolved = isUserModelAuthProfileId(params.profileId)
+    ? ((await withPersonalAuthProfileStore(params.profileId, (owner) =>
+        resolveApiKeyForProfileOwned(scopedParams, owner),
+      )) ?? null)
+    : await resolveApiKeyForProfileOwned(scopedParams);
+  params.signal?.throwIfAborted();
+  return resolved;
+}
+
+async function resolveApiKeyForProfileOwned(
+  params: ResolveApiKeyForProfileParams,
+  personalStore?: PersonalAuthProfileStore,
+): Promise<ResolveApiKeyForProfileResult | null> {
+  params.signal?.throwIfAborted();
   const { cfg, store, profileId } = params;
-  const cred = store.profiles[profileId];
-  if (!cred) {
+  const storedProfile = personalStore
+    ? (await personalStore.read()).profiles[profileId]
+    : store.profiles[profileId];
+  params.signal?.throwIfAborted();
+  if (
+    !storedProfile ||
+    !isSetupCredentialAccessible({
+      profileId,
+      credential: storedProfile,
+      agentDir: params.agentDir,
+    })
+  ) {
     return null;
+  }
+  if (profileId === CLAUDE_CLI_PROFILE_ID) {
+    return null;
+  }
+  const configForRefResolution = cfg ?? getRuntimeConfig();
+  const refDefaults = configForRefResolution.secrets?.defaults;
+  const agentDir = params.agentDir;
+  const setupProfile = getSetupCredentialRuntimeProfile({
+    agentDir,
+    profileId,
+    profile: storedProfile,
+  });
+  const runtimeProfile =
+    setupProfile === undefined
+      ? getRuntimeAuthProfileStoreSnapshotCore(agentDir)?.profiles[profileId]
+      : setupProfile;
+  const inputRefKey = authProfileSecretRefKey(storedProfile, refDefaults);
+  const runtimeRefKey = runtimeProfile
+    ? authProfileSecretRefKey(runtimeProfile, refDefaults)
+    : undefined;
+  const published = Boolean(
+    runtimeProfile &&
+    (isDeepStrictEqual(runtimeProfile, storedProfile) ||
+      (inputRefKey &&
+        runtimeRefKey === inputRefKey &&
+        runtimeProfile.type === storedProfile.type &&
+        runtimeProfile.provider === storedProfile.provider)),
+  );
+  let cred = storedProfile;
+  if (published && runtimeProfile?.type === "api_key" && storedProfile.type === "api_key") {
+    const value = runtimeProfile.key;
+    cred = { ...storedProfile, key: value };
+  } else if (published && runtimeProfile?.type === "token" && storedProfile.type === "token") {
+    const value = runtimeProfile.token;
+    cred = { ...storedProfile, token: value };
   }
   if (
     !isProfileConfigCompatible({
@@ -351,140 +317,166 @@ export async function resolveApiKeyForProfile(
       profileId,
       provider: cred.provider,
       mode: cred.type,
-      // Compatibility: treat "oauth" config as compatible with stored token profiles.
-      allowOAuthTokenCompatibility: true,
     })
   ) {
     return null;
   }
 
-  const refResolveCache: SecretRefResolveCache = {};
-  const configForRefResolution = cfg ?? getRuntimeConfig();
-  const refDefaults = configForRefResolution.secrets?.defaults;
   assertNoOAuthSecretRefPolicyViolations({
     store,
     cfg: configForRefResolution,
     profileIds: [profileId],
     context: `auth profile ${profileId}`,
   });
-
-  if (cred.type === "api_key") {
-    if (!evaluateStoredCredentialEligibility({ credential: cred }).eligible) {
-      return null;
+  if (cred.type === "api_key" || cred.type === "token") {
+    if (cred.type === "api_key") {
+      if (!evaluateStoredCredentialEligibility({ credential: cred }).eligible) {
+        return null;
+      }
+    } else {
+      const expiryState = resolveTokenExpiryState(cred.expires);
+      if (expiryState === "expired" || expiryState === "invalid_expires") {
+        return null;
+      }
     }
-    const key = await resolveProfileSecretString({
-      profileId,
-      provider: cred.provider,
-      value: cred.key,
-      valueRef: cred.keyRef,
-      refDefaults,
-      configForRefResolution,
-      cache: refResolveCache,
-      inlineFailureMessage: "failed to resolve inline auth profile api_key ref",
-      refFailureMessage: "failed to resolve auth profile api_key ref",
-    });
-    if (!key) {
+    const ownerId = resolveAuthProfileSecretOwnerId(params);
+    const degraded = findActiveDegradedSecretOwner("account", ownerId);
+    if (degraded && published) {
+      throw new SecretSurfaceUnavailableError(degraded);
+    }
+    const inlineValue = cred.type === "api_key" ? cred.key : cred.token;
+    const refKey = authProfileSecretRefKey(cred, refDefaults);
+    let apiKey = !refKey || published ? normalizeOptionalSecretInput(inlineValue) : undefined;
+    if (
+      refKey &&
+      cred.type === "api_key" &&
+      agentDir &&
+      offlineEmbeddingAgent.getStore()?.agentDir === agentDir &&
+      !personalStore &&
+      !storedProfile.setup?.replacement &&
+      setupProfile === undefined &&
+      (!runtimeProfile || isDeepStrictEqual(runtimeProfile, storedProfile))
+    ) {
+      apiKey = undefined;
+      try {
+        const { prepareSecretsRuntimeSnapshot } = await import("../../secrets/runtime.js");
+        const snapshot = await prepareSecretsRuntimeSnapshot({
+          config: getRuntimeConfigSourceSnapshot() ?? configForRefResolution,
+          agentDirs: [agentDir],
+          includeConfigRefs: false,
+          loadAuthStore: async () => {
+            const source = await findPersistedAuthProfileCredentialAsync({ agentDir, profileId });
+            return {
+              version: store.version,
+              profiles:
+                source && isDeepStrictEqual(source, storedProfile) ? { [profileId]: source } : {},
+            };
+          },
+        });
+        const profile = snapshot.authStores[0]?.store.profiles[profileId];
+        apiKey =
+          profile?.type === "api_key" ? normalizeOptionalSecretInput(profile.key) : undefined;
+      } catch {
+        params.signal?.throwIfAborted();
+      }
+    }
+    if (refKey && !apiKey) {
+      throw new SecretSurfaceUnavailableError({
+        ownerKind: "account",
+        ownerId,
+        state: "unavailable",
+        paths: [`auth-profiles.${profileId}.${cred.type === "api_key" ? "key" : "token"}`],
+        refKeys: [refKey],
+        reason: "secret reference was not materialized by the active runtime",
+      });
+    }
+    if (!apiKey) {
       return null;
     }
     return buildApiKeyProfileResult({
-      apiKey: key,
+      apiKey,
       provider: cred.provider,
       email: cred.email,
       profileId,
       profileType: cred.type,
-    });
-  }
-  if (cred.type === "token") {
-    const expiryState = resolveTokenExpiryState(cred.expires);
-    if (expiryState === "expired" || expiryState === "invalid_expires") {
-      return null;
-    }
-    const token = await resolveProfileSecretString({
-      profileId,
-      provider: cred.provider,
-      value: cred.token,
-      valueRef: cred.tokenRef,
-      refDefaults,
-      configForRefResolution,
-      cache: refResolveCache,
-      inlineFailureMessage: "failed to resolve inline auth profile token ref",
-      refFailureMessage: "failed to resolve auth profile token ref",
-    });
-    if (!token) {
-      return null;
-    }
-    return buildApiKeyProfileResult({
-      apiKey: token,
-      provider: cred.provider,
-      email: cred.email,
-      profileId,
-      profileType: cred.type,
+      readCurrentCredential: personalStore?.readCurrentCredential,
     });
   }
 
   try {
-    const resolved = await oauthManager.resolveOAuthAccess({
-      store,
-      agentDir: params.agentDir,
-      profileId,
-      credential: cred,
-      cfg,
-      forceRefresh: params.forceRefresh,
-    });
-    if (!resolved) {
-      return null;
-    }
-    return buildApiKeyProfileResult({
-      apiKey: resolved.apiKey,
-      provider: resolved.credential.provider,
-      email: resolved.credential.email ?? cred.email,
-      profileId,
-      profileType: cred.type,
-      credential: resolved.credential,
-    });
+    const resolved = await resolveOAuthProfileAccess(params, cred, personalStore);
+    params.signal?.throwIfAborted();
+    return resolved;
   } catch (error) {
+    params.signal?.throwIfAborted();
+    if (hasSqliteWorkerOutcomeUnknown(error) || error instanceof OAuthRefreshOwnerError) {
+      throw error;
+    }
+    let settlementComplete = isSettledOAuthRefreshFailure(error);
     let refreshedStore =
       error instanceof OAuthManagerRefreshError
         ? error.getRefreshedStore()
-        : loadAuthProfileStoreForSecretsRuntime(params.agentDir);
+        : personalStore
+          ? await personalStore.read()
+          : await loadAuthProfileStoreForRuntimeAsync(params.agentDir, {
+              profileId,
+              readOnly: true,
+              allowKeychainPrompt: false,
+            });
     const surfacedCause =
       error instanceof OAuthManagerRefreshError && error.cause ? error.cause : error;
-    const surfacedMessageError =
-      error instanceof OAuthManagerRefreshError && error.code === "refresh_contention"
-        ? error
-        : surfacedCause;
     if (isRefreshTokenReusedError(surfacedCause)) {
-      const ownerAgentDir = resolvePersistedAuthProfileOwnerAgentDir({
+      const ownerAgentDir = await resolvePersistedAuthProfileOwnerAgentDirAsync({
         agentDir: params.agentDir,
         profileId,
       });
-      await clearLastGoodProfileWithLock({
-        provider: cred.provider,
-        profileId,
-        agentDir: ownerAgentDir,
-      });
-      if (
-        params.agentDir !== ownerAgentDir &&
-        hasRuntimeAuthProfileStoreSnapshot(params.agentDir)
-      ) {
-        const snapshot = getRuntimeAuthProfileStoreSnapshot(params.agentDir);
+      let clearedLastGood = false;
+      try {
+        await clearLastGoodProfileWithLock({
+          provider: cred.provider,
+          profileId,
+          agentDir: ownerAgentDir,
+        });
+        clearedLastGood = true;
+      } catch (cleanupError) {
+        settlementComplete = false;
+        authProfilesLog.warn("failed to clear stale OAuth last-good state after refresh failure", {
+          error: formatErrorMessage(cleanupError),
+        });
+      }
+      const snapshot =
+        params.agentDir !== ownerAgentDir
+          ? getRuntimeAuthProfileStoreSnapshotCore(params.agentDir)
+          : undefined;
+      if (snapshot) {
         const providerKey = resolveProviderIdForAuth(cred.provider);
-        if (snapshot?.lastGood?.[providerKey] === profileId) {
+        if (snapshot.lastGood?.[providerKey] === profileId) {
           delete snapshot.lastGood[providerKey];
           if (Object.keys(snapshot.lastGood).length === 0) {
             snapshot.lastGood = undefined;
           }
-          setRuntimeAuthProfileStoreSnapshot(snapshot, params.agentDir);
+          updateRuntimeAuthProfileStoreSnapshot(snapshot, params.agentDir);
         }
       }
-      refreshedStore = loadAuthProfileStoreForSecretsRuntime(params.agentDir);
+      if (clearedLastGood) {
+        refreshedStore = personalStore
+          ? await personalStore.read()
+          : await loadAuthProfileStoreForRuntimeAsync(params.agentDir, {
+              profileId,
+              readOnly: true,
+              allowKeychainPrompt: false,
+            });
+      }
     }
-    const fallbackProfileId = suggestOAuthProfileIdForLegacyDefault({
-      cfg,
-      store: refreshedStore,
-      provider: cred.provider,
-      legacyProfileId: profileId,
-    });
+    const fallbackProfileId =
+      params.allowProfileFallback === false
+        ? null
+        : suggestOAuthProfileIdForLegacyDefault({
+            cfg,
+            store: refreshedStore,
+            provider: cred.provider,
+            legacyProfileId: profileId,
+          });
     if (fallbackProfileId && fallbackProfileId !== profileId) {
       try {
         const fallbackResolved = await tryResolveOAuthProfile({
@@ -493,30 +485,41 @@ export async function resolveApiKeyForProfile(
           profileId: fallbackProfileId,
           agentDir: params.agentDir,
           forceRefresh: params.forceRefresh,
+          validateOAuthCredential: params.validateOAuthCredential,
+          assertRefreshAdmission: params.assertRefreshAdmission,
+          signal: params.signal,
         });
+        params.signal?.throwIfAborted();
         if (fallbackResolved) {
           return fallbackResolved;
         }
       } catch {
-        // keep original error
+        params.signal?.throwIfAborted();
       }
     }
 
-    const message = extractErrorMessage(surfacedMessageError);
-    const hint = await formatAuthDoctorHint({
-      cfg,
-      store: refreshedStore,
-      provider: cred.provider,
-      profileId,
-    });
-    throw new OAuthRefreshFailureError({
+    const message = formatErrorMessage(surfacedCause);
+    const retryable = error instanceof OAuthRefreshFailureError && error.retryable === true;
+    const hint = retryable
+      ? undefined
+      : await formatAuthDoctorHint({
+          cfg,
+          store: refreshedStore,
+          provider: cred.provider,
+          profileId,
+        });
+    const failure = new OAuthRefreshFailureError({
       provider: cred.provider,
       profileId,
       message:
         `OAuth token refresh failed for ${cred.provider}: ${message}. ` +
-        "Please try again or re-authenticate." +
+        (retryable ? "Please try again shortly." : "Please try again or re-authenticate.") +
         (hint ? `\n\n${hint}` : ""),
       cause: error,
     });
+    if (settlementComplete) {
+      markOAuthRefreshFailureSettled(failure);
+    }
+    throw failure;
   }
 }

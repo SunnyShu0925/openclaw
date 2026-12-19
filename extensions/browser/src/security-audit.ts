@@ -1,14 +1,14 @@
-/**
- * Browser plugin security audit checks for auth and remote CDP exposure.
- */
 import type { OpenClawPluginSecurityAuditContext } from "openclaw/plugin-sdk/plugin-entry";
 import { hasConfiguredSecretInput } from "openclaw/plugin-sdk/secret-input";
 import { formatCliCommand } from "openclaw/plugin-sdk/setup-tools";
 import { isPrivateNetworkOptInEnabled, isPrivateIpAddress } from "openclaw/plugin-sdk/ssrf-policy";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { redactCdpUrl, resolveBrowserConfig, resolveProfile } from "./browser/config.js";
+import {
+  hasNonEmptyString,
+  normalizeLowercaseStringOrEmpty,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { canonicalCdpAuthority } from "./browser/cdp.helpers.js";
+import { resolveBrowserConfig, resolveProfile } from "./browser/config.js";
 import { resolveBrowserControlAuth } from "./browser/control-auth.js";
-import { hasNonEmptyString } from "./record-shared.js";
 
 const BLOCKED_HOSTNAMES = new Set([
   "localhost",
@@ -21,7 +21,6 @@ function isTrustedPrivateHostname(hostname: string): boolean {
   return normalized.length > 0 && BLOCKED_HOSTNAMES.has(normalized);
 }
 
-/** Collects Browser plugin security audit findings for the current config/env. */
 export function collectBrowserSecurityAuditFindings(ctx: OpenClawPluginSecurityAuditContext) {
   const findings: Array<{
     checkId: string;
@@ -49,6 +48,18 @@ export function collectBrowserSecurityAuditFindings(ctx: OpenClawPluginSecurityA
     return findings;
   }
 
+  if (resolved.extensionRelay.allowLegacyAuth) {
+    findings.push({
+      checkId: "browser.extension_relay_legacy_auth",
+      severity: "warn" as const,
+      title: "Legacy browser extension relay authentication is enabled",
+      detail:
+        "browser.extensionRelay.allowLegacyAuth defaults to true for one migration window, so old relay Bearer, Basic, and token-subprotocol clients can still authenticate.",
+      remediation:
+        "Update paired Chrome extensions and external CDP clients to Browser Relay Authentication v2, then set browser.extensionRelay.allowLegacyAuth=false.",
+    });
+  }
+
   const browserAuth = resolveBrowserControlAuth(ctx.config, ctx.env);
   const explicitAuthMode = ctx.config.gateway?.auth?.mode;
   const tokenConfigured =
@@ -69,7 +80,7 @@ export function collectBrowserSecurityAuditFindings(ctx: OpenClawPluginSecurityA
           ctx.config.gateway?.auth?.password,
           ctx.config.secrets?.defaults,
         )));
-  if (!tokenConfigured && !passwordConfigured) {
+  if (explicitAuthMode !== "trusted-proxy" && !tokenConfigured && !passwordConfigured) {
     findings.push({
       checkId: "browser.control_no_auth",
       severity: "critical" as const,
@@ -87,19 +98,18 @@ export function collectBrowserSecurityAuditFindings(ctx: OpenClawPluginSecurityA
     if (!profile || profile.cdpIsLoopback) {
       continue;
     }
-    let url: URL;
-    try {
-      url = new URL(profile.cdpUrl);
-    } catch {
+    const url = URL.parse(profile.cdpUrl);
+    if (!url) {
       continue;
     }
-    const redactedCdpUrl = redactCdpUrl(profile.cdpUrl) ?? profile.cdpUrl;
-    if (url.protocol === "http:") {
+    const cdpAuthority = canonicalCdpAuthority(url);
+    if (url.protocol === "http:" || url.protocol === "ws:") {
       findings.push({
         checkId: "browser.remote_cdp_http",
         severity: "warn" as const,
-        title: "Remote CDP uses HTTP",
-        detail: `browser profile "${name}" uses http CDP (${redactedCdpUrl}); this is OK only if it's tailnet-only or behind an encrypted tunnel.`,
+        title:
+          url.protocol === "ws:" ? "Remote CDP uses unencrypted WebSocket" : "Remote CDP uses HTTP",
+        detail: `browser profile "${name}" uses ${url.protocol.slice(0, -1)} CDP (${cdpAuthority}); this is OK only if it's tailnet-only or behind an encrypted tunnel.`,
         remediation: "Prefer HTTPS/TLS or a tailnet-only endpoint for remote CDP.",
       });
     }
@@ -112,7 +122,7 @@ export function collectBrowserSecurityAuditFindings(ctx: OpenClawPluginSecurityA
         severity: "warn" as const,
         title: "Remote CDP targets a private/internal host",
         detail:
-          `browser profile "${name}" points at a private/internal CDP host (${redactedCdpUrl}). ` +
+          `browser profile "${name}" points at a private/internal CDP host (${cdpAuthority}). ` +
           "This is expected for LAN/tailnet/WSL-style setups, but treat it as a trusted-network endpoint.",
         remediation:
           "Prefer a tailnet or tunnel for remote CDP. If you want strict blocking, set browser.ssrfPolicy.dangerouslyAllowPrivateNetwork=false and allow only explicit hosts.",

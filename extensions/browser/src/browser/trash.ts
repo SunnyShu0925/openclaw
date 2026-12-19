@@ -1,14 +1,10 @@
-/**
- * Trash helpers for Browser-owned files constrained to user and OpenClaw temp
- * roots.
- */
-import os from "node:os";
-import { movePathToTrash as movePathToTrashWithAllowedRoots } from "openclaw/plugin-sdk/browser-config";
-import { resolvePreferredOpenClawTmpDir } from "openclaw/plugin-sdk/temp-path";
+import path from "node:path";
+import { CONFIG_DIR } from "openclaw/plugin-sdk/text-utility-runtime";
 
-/** Moves a path to trash only when it lives under allowed Browser roots. */
 export async function movePathToTrash(targetPath: string): Promise<string> {
+  const { movePathToTrash: movePathToTrashWithAllowedRoots } =
+    await import("openclaw/plugin-sdk/browser-config");
   return await movePathToTrashWithAllowedRoots(targetPath, {
-    allowedRoots: [os.homedir(), resolvePreferredOpenClawTmpDir()],
+    allowedRoots: [path.join(CONFIG_DIR, "browser")],
   });
 }

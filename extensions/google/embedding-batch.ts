@@ -1,284 +1,170 @@
-// Google plugin module implements embedding batch behavior.
-import crypto from "node:crypto";
+import {
+  isValidGeminiEmbeddingValues,
+  sanitizeGeminiEmbedding,
+  type GeminiEmbeddingRequest,
+} from "openclaw/plugin-sdk/embedding-native-runtime";
 import {
   buildEmbeddingBatchGroupOptions,
   runEmbeddingBatchGroups,
   buildBatchHeaders,
   debugEmbeddingsLog,
-  normalizeBatchBaseUrl,
-  sanitizeAndNormalizeEmbedding,
+  EmbeddingBatchUnavailableError,
+  formatBatchErrorDetail,
+  readEmbeddingBatchJsonl,
+  resolveEmbeddingEndpointUrl,
   withRemoteHttpResponse,
+  type EmbeddingBatchExecutionParams,
 } from "openclaw/plugin-sdk/memory-core-host-engine-embeddings";
+import { sha256Hex as hashText } from "openclaw/plugin-sdk/node-crypto-runtime";
 import {
+  assertOkOrThrowProviderError,
+  createProviderOperationDeadline,
   createProviderHttpError,
-  readProviderJsonResponse,
+  readProviderJsonObjectResponse,
+  resolveProviderOperationTimeoutMs,
+  waitProviderOperationPollInterval,
 } from "openclaw/plugin-sdk/provider-http";
-import { normalizeStringEntries } from "openclaw/plugin-sdk/string-coerce-runtime";
-import type { GeminiEmbeddingClient, GeminiTextEmbeddingRequest } from "./embedding-provider.js";
-
-type EmbeddingBatchExecutionParams = {
-  wait: boolean;
-  pollIntervalMs: number;
-  timeoutMs: number;
-  concurrency: number;
-  debug?: (message: string, data?: Record<string, unknown>) => void;
-};
+import type { GeminiEmbeddingClient } from "./embedding-provider.js";
+import { parseGeminiAuth } from "./gemini-auth.js";
 
 type GeminiBatchRequest = {
   custom_id: string;
-  request: GeminiTextEmbeddingRequest;
+  request: GeminiEmbeddingRequest;
 };
 
-type GeminiBatchStatus = {
+type GeminiBatchOperation = {
   name?: string;
-  state?: string;
-  outputConfig?: { file?: string; fileId?: string };
+  done?: boolean;
   metadata?: {
+    state?: string;
     output?: {
       responsesFile?: string;
     };
   };
-  error?: { message?: string };
+  response?: { responsesFile?: string };
+  error?: { code?: number; message?: string };
 };
+
+type GeminiBatchState = "pending" | "succeeded" | "failed" | "cancelled" | "expired" | "unknown";
 
 type GeminiBatchOutputLine = {
   key?: string;
   custom_id?: string;
   request_id?: string;
-  embedding?: { values?: number[] };
+  embedding?: { values?: unknown };
   response?: {
-    embedding?: { values?: number[] };
+    embedding?: { values?: unknown };
     error?: { message?: string };
   };
   error?: { message?: string };
 };
 
 const GEMINI_BATCH_MAX_REQUESTS = 50000;
-function hashText(text: string): string {
-  return crypto.createHash("sha256").update(text).digest("hex");
-}
 
-function getGeminiUploadUrl(baseUrl: string): string {
-  if (baseUrl.includes("/v1beta")) {
-    return baseUrl.replace(/\/v1beta\/?$/, "/upload/v1beta");
+function bindGeminiBatchAuth(client: GeminiEmbeddingClient): GeminiEmbeddingClient {
+  const apiKey = client.apiKeys[0];
+  if (!apiKey) {
+    throw new Error("gemini batch requires an API key");
   }
-  return `${baseUrl.replace(/\/$/, "")}/upload`;
-}
-
-function buildGeminiUploadBody(params: { jsonl: string; displayName: string }): {
-  body: Blob;
-  contentType: string;
-} {
-  const boundary = `openclaw-${hashText(params.displayName)}`;
-  const jsonPart = JSON.stringify({
-    file: {
-      displayName: params.displayName,
-      mimeType: "application/jsonl",
-    },
-  });
-  const delimiter = `--${boundary}\r\n`;
-  const closeDelimiter = `--${boundary}--\r\n`;
-  const parts = [
-    `${delimiter}Content-Type: application/json; charset=UTF-8\r\n\r\n${jsonPart}\r\n`,
-    `${delimiter}Content-Type: application/jsonl; charset=UTF-8\r\n\r\n${params.jsonl}\r\n`,
-    closeDelimiter,
-  ];
-  const body = new Blob([parts.join("")], { type: "multipart/related" });
   return {
-    body,
-    contentType: `multipart/related; boundary=${boundary}`,
+    ...client,
+    headers: {
+      ...parseGeminiAuth(apiKey).headers,
+      ...client.headers,
+    },
   };
 }
 
-async function submitGeminiBatch(params: {
-  gemini: GeminiEmbeddingClient;
-  requests: GeminiBatchRequest[];
-  agentId: string;
-}): Promise<GeminiBatchStatus> {
-  const baseUrl = normalizeBatchBaseUrl(params.gemini);
-  const jsonl = params.requests
-    .map((request) =>
-      JSON.stringify({
-        key: request.custom_id,
-        request: request.request,
-      }),
-    )
-    .join("\n");
-  const displayName = `memory-embeddings-${hashText(String(Date.now()))}`;
-  const uploadPayload = buildGeminiUploadBody({ jsonl, displayName });
-
-  const uploadUrl = `${getGeminiUploadUrl(baseUrl)}/files?uploadType=multipart`;
-  debugEmbeddingsLog("memory embeddings: gemini batch upload", {
-    uploadUrl,
-    baseUrl,
-    requests: params.requests.length,
-  });
-  const filePayload = await withRemoteHttpResponse({
-    url: uploadUrl,
-    ssrfPolicy: params.gemini.ssrfPolicy,
-    init: {
-      method: "POST",
-      headers: {
-        ...buildBatchHeaders(params.gemini, { json: false }),
-        "Content-Type": uploadPayload.contentType,
-      },
-      body: uploadPayload.body,
-    },
-    onResponse: async (fileRes) => {
-      if (!fileRes.ok) {
-        const text = await fileRes.text();
-        throw new Error(`gemini batch file upload failed: ${fileRes.status} ${text}`);
-      }
-      return readProviderJsonResponse<{ name?: string; file?: { name?: string } }>(
-        fileRes,
-        "gemini.batch-file-upload",
-      );
-    },
-  });
-  const fileId = filePayload.name ?? filePayload.file?.name;
-  if (!fileId) {
-    throw new Error("gemini batch file upload failed: missing file id");
+function getGeminiBatchFileUrl(
+  baseUrl: string,
+  route: "upload" | "download",
+  fileId: string,
+): string {
+  const base = new URL(baseUrl);
+  const pathname = base.pathname.replace(/\/+$/, "");
+  if (route === "upload" || base.origin === "https://generativelanguage.googleapis.com") {
+    const version = pathname.match(/^(.*)\/(v\d+(?:alpha|beta)?)$/);
+    base.pathname = version
+      ? `${version[1]}/${route}/${version[2]}`
+      : route === "upload"
+        ? `${pathname}/upload`
+        : pathname;
   }
+  const endpoint =
+    route === "upload"
+      ? fileId
+      : `${fileId.startsWith("files/") ? fileId : `files/${fileId}`}:download`;
+  const url = new URL(resolveEmbeddingEndpointUrl(base.href, endpoint));
+  url.searchParams.set(
+    route === "upload" ? "uploadType" : "alt",
+    route === "upload" ? "multipart" : "media",
+  );
+  return url.href;
+}
 
-  const batchBody = {
-    batch: {
-      displayName: `memory-embeddings-${params.agentId}`,
-      inputConfig: {
-        file_name: fileId,
-      },
-    },
-  };
+function getGeminiBatchState(operation: GeminiBatchOperation): GeminiBatchState {
+  const rawState = operation.metadata?.state?.replace(/^(?:BATCH|JOB)_STATE_/, "");
+  if (rawState === "FAILED") {
+    return "failed";
+  }
+  if (rawState === "CANCELLED" || rawState === "CANCELED") {
+    return "cancelled";
+  }
+  if (rawState === "EXPIRED") {
+    return "expired";
+  }
+  if (operation.error) {
+    return "failed";
+  }
+  if (operation.done === false) {
+    return "pending";
+  }
+  if (operation.done === true) {
+    return "succeeded";
+  }
+  if (rawState === "SUCCEEDED") {
+    return "succeeded";
+  }
+  if (rawState === "PENDING" || rawState === "RUNNING") {
+    return "pending";
+  }
+  return "unknown";
+}
 
-  const batchEndpoint = `${baseUrl}/${params.gemini.modelPath}:asyncBatchEmbedContent`;
-  debugEmbeddingsLog("memory embeddings: gemini batch create", {
-    batchEndpoint,
-    fileId,
-  });
-  return await withRemoteHttpResponse({
-    url: batchEndpoint,
-    ssrfPolicy: params.gemini.ssrfPolicy,
-    init: {
-      method: "POST",
-      headers: buildBatchHeaders(params.gemini, { json: true }),
-      body: JSON.stringify(batchBody),
-    },
-    onResponse: async (batchRes) => {
-      if (batchRes.ok) {
-        return readProviderJsonResponse<GeminiBatchStatus>(batchRes, "gemini.batch-create");
-      }
-      const text = await batchRes.text();
-      if (batchRes.status === 404) {
-        throw new Error(
-          "gemini batch create failed: 404 (asyncBatchEmbedContent not available for this model/baseUrl). Disable remote.batch.enabled or switch providers.",
-        );
-      }
-      throw new Error(`gemini batch create failed: ${batchRes.status} ${text}`);
-    },
-  });
+function getGeminiBatchOutputFileId(operation: GeminiBatchOperation): string | undefined {
+  const responseFile = operation.response?.responsesFile;
+  const metadataFile = operation.metadata?.output?.responsesFile;
+  if (responseFile && metadataFile && responseFile !== metadataFile) {
+    throw new Error("gemini batch operation returned conflicting output files");
+  }
+  return responseFile ?? metadataFile;
 }
 
 async function fetchGeminiBatchStatus(params: {
   gemini: GeminiEmbeddingClient;
   batchName: string;
-}): Promise<GeminiBatchStatus> {
-  const baseUrl = normalizeBatchBaseUrl(params.gemini);
+  signal?: AbortSignal;
+}): Promise<GeminiBatchOperation> {
   const name = params.batchName.startsWith("batches/")
     ? params.batchName
     : `batches/${params.batchName}`;
-  const statusUrl = `${baseUrl}/${name}`;
+  const statusUrl = resolveEmbeddingEndpointUrl(params.gemini.baseUrl, name);
   debugEmbeddingsLog("memory embeddings: gemini batch status", { statusUrl });
   return await withRemoteHttpResponse({
     url: statusUrl,
     ssrfPolicy: params.gemini.ssrfPolicy,
+    signal: params.signal,
     init: {
       headers: buildBatchHeaders(params.gemini, { json: true }),
     },
     onResponse: async (res) => {
-      if (!res.ok) {
-        throw await createProviderHttpError(res, "gemini batch status failed");
-      }
-      return readProviderJsonResponse<GeminiBatchStatus>(res, "gemini.batch-status");
+      await assertOkOrThrowProviderError(res, "gemini.batch-status");
+      return (await readProviderJsonObjectResponse(
+        res,
+        "gemini.batch-status",
+      )) as GeminiBatchOperation;
     },
   });
-}
-
-async function fetchGeminiFileContent(params: {
-  gemini: GeminiEmbeddingClient;
-  fileId: string;
-}): Promise<string> {
-  const baseUrl = normalizeBatchBaseUrl(params.gemini);
-  const file = params.fileId.startsWith("files/") ? params.fileId : `files/${params.fileId}`;
-  const downloadUrl = `${baseUrl}/${file}:download`;
-  debugEmbeddingsLog("memory embeddings: gemini batch download", { downloadUrl });
-  return await withRemoteHttpResponse({
-    url: downloadUrl,
-    ssrfPolicy: params.gemini.ssrfPolicy,
-    init: {
-      headers: buildBatchHeaders(params.gemini, { json: true }),
-    },
-    onResponse: async (res) => {
-      if (!res.ok) {
-        throw await createProviderHttpError(res, "gemini batch file content failed");
-      }
-      return await res.text();
-    },
-  });
-}
-
-function parseGeminiBatchOutput(text: string): GeminiBatchOutputLine[] {
-  if (!text.trim()) {
-    return [];
-  }
-  return normalizeStringEntries(text.split("\n")).map(
-    (line) => JSON.parse(line) as GeminiBatchOutputLine,
-  );
-}
-
-async function waitForGeminiBatch(params: {
-  gemini: GeminiEmbeddingClient;
-  batchName: string;
-  wait: boolean;
-  pollIntervalMs: number;
-  timeoutMs: number;
-  debug?: (message: string, data?: Record<string, unknown>) => void;
-  initial?: GeminiBatchStatus;
-}): Promise<{ outputFileId: string }> {
-  const start = Date.now();
-  let current: GeminiBatchStatus | undefined = params.initial;
-  while (true) {
-    const status =
-      current ??
-      (await fetchGeminiBatchStatus({
-        gemini: params.gemini,
-        batchName: params.batchName,
-      }));
-    const state = status.state ?? "UNKNOWN";
-    if (["SUCCEEDED", "COMPLETED", "DONE"].includes(state)) {
-      const outputFileId =
-        status.outputConfig?.file ??
-        status.outputConfig?.fileId ??
-        status.metadata?.output?.responsesFile;
-      if (!outputFileId) {
-        throw new Error(`gemini batch ${params.batchName} completed without output file`);
-      }
-      return { outputFileId };
-    }
-    if (["FAILED", "CANCELLED", "CANCELED", "EXPIRED"].includes(state)) {
-      const message = status.error?.message ?? "unknown error";
-      throw new Error(`gemini batch ${params.batchName} ${state}: ${message}`);
-    }
-    if (!params.wait) {
-      throw new Error(`gemini batch ${params.batchName} still ${state}; wait disabled`);
-    }
-    if (Date.now() - start > params.timeoutMs) {
-      throw new Error(`gemini batch ${params.batchName} timed out after ${params.timeoutMs}ms`);
-    }
-    params.debug?.(`gemini batch ${params.batchName} ${state}; waiting ${params.pollIntervalMs}ms`);
-    await new Promise((resolve) => {
-      setTimeout(resolve, params.pollIntervalMs);
-    });
-    current = undefined;
-  }
 }
 
 export async function runGeminiEmbeddingBatches(
@@ -288,16 +174,111 @@ export async function runGeminiEmbeddingBatches(
     requests: GeminiBatchRequest[];
   } & EmbeddingBatchExecutionParams,
 ): Promise<Map<string, number[]>> {
+  const gemini = bindGeminiBatchAuth(params.gemini);
   return await runEmbeddingBatchGroups({
     ...buildEmbeddingBatchGroupOptions(params, {
       maxRequests: GEMINI_BATCH_MAX_REQUESTS,
       debugLabel: "memory embeddings: gemini batch submit",
     }),
     runGroup: async ({ group, groupIndex, groups, byCustomId, pollIntervalMs, timeoutMs }) => {
-      const batchInfo = await submitGeminiBatch({
-        gemini: params.gemini,
-        requests: group,
-        agentId: params.agentId,
+      const agentId = params.agentId;
+      const baseUrl = gemini.baseUrl;
+      const jsonl = group
+        .map((request) =>
+          JSON.stringify({
+            key: request.custom_id,
+            request: request.request,
+          }),
+        )
+        .join("\n");
+      const displayName = `memory-embeddings-${hashText(String(Date.now()))}`;
+      const boundary = `openclaw-${hashText(displayName)}`;
+      const jsonPart = JSON.stringify({
+        file: {
+          displayName,
+          mimeType: "application/jsonl",
+        },
+      });
+      const delimiter = `--${boundary}\r\n`;
+      const closeDelimiter = `--${boundary}--\r\n`;
+      const parts = [
+        `${delimiter}Content-Type: application/json; charset=UTF-8\r\n\r\n${jsonPart}\r\n`,
+        `${delimiter}Content-Type: application/jsonl; charset=UTF-8\r\n\r\n${jsonl}\r\n`,
+        closeDelimiter,
+      ];
+      const uploadBody = new Blob([parts.join("")], { type: "multipart/related" });
+      const contentType = `multipart/related; boundary=${boundary}`;
+
+      const uploadUrl = getGeminiBatchFileUrl(baseUrl, "upload", "files");
+      debugEmbeddingsLog("memory embeddings: gemini batch upload", {
+        uploadUrl,
+        baseUrl,
+        requests: group.length,
+      });
+      const filePayload = await withRemoteHttpResponse({
+        url: uploadUrl,
+        ssrfPolicy: gemini.ssrfPolicy,
+        signal: params.signal,
+        init: {
+          method: "POST",
+          headers: {
+            ...buildBatchHeaders(gemini, { json: false }),
+            "Content-Type": contentType,
+          },
+          body: uploadBody,
+        },
+        onResponse: async (fileRes) => {
+          await assertOkOrThrowProviderError(fileRes, "gemini.batch-file-upload");
+          return (await readProviderJsonObjectResponse(fileRes, "gemini.batch-file-upload")) as {
+            file?: { name?: string };
+          };
+        },
+      });
+      const fileId = filePayload.file?.name;
+      if (!fileId) {
+        throw new Error("gemini batch file upload failed: missing file id");
+      }
+
+      const batchBody = {
+        batch: {
+          displayName: `memory-embeddings-${agentId}`,
+          inputConfig: {
+            file_name: fileId,
+          },
+        },
+      };
+
+      const batchEndpoint = resolveEmbeddingEndpointUrl(
+        baseUrl,
+        `${gemini.modelPath}:asyncBatchEmbedContent`,
+      );
+      debugEmbeddingsLog("memory embeddings: gemini batch create", {
+        batchEndpoint,
+        fileId,
+      });
+      const batchInfo = await withRemoteHttpResponse({
+        url: batchEndpoint,
+        ssrfPolicy: gemini.ssrfPolicy,
+        signal: params.signal,
+        init: {
+          method: "POST",
+          headers: buildBatchHeaders(gemini, { json: true }),
+          body: JSON.stringify(batchBody),
+        },
+        onResponse: async (batchRes) => {
+          if (batchRes.status === 404) {
+            const cause = await createProviderHttpError(batchRes, "gemini.batch-create");
+            throw new EmbeddingBatchUnavailableError(
+              "gemini asyncBatchEmbedContent not available for this request",
+              { cause },
+            );
+          }
+          await assertOkOrThrowProviderError(batchRes, "gemini.batch-create");
+          return (await readProviderJsonObjectResponse(
+            batchRes,
+            "gemini.batch-create",
+          )) as GeminiBatchOperation;
+        },
       });
       const batchName = batchInfo.name ?? "";
       if (!batchName) {
@@ -306,78 +287,122 @@ export async function runGeminiEmbeddingBatches(
 
       params.debug?.("memory embeddings: gemini batch created", {
         batchName,
-        state: batchInfo.state,
+        state: getGeminiBatchState(batchInfo),
         group: groupIndex + 1,
         groups,
         requests: group.length,
       });
 
-      if (
-        !params.wait &&
-        batchInfo.state &&
-        !["SUCCEEDED", "COMPLETED", "DONE"].includes(batchInfo.state)
-      ) {
-        throw new Error(
-          `gemini batch ${batchName} submitted; enable remote.batch.wait to await completion`,
-        );
-      }
-
-      const completed =
-        batchInfo.state && ["SUCCEEDED", "COMPLETED", "DONE"].includes(batchInfo.state)
-          ? {
-              outputFileId:
-                batchInfo.outputConfig?.file ??
-                batchInfo.outputConfig?.fileId ??
-                batchInfo.metadata?.output?.responsesFile ??
-                "",
+      const wait = params.wait;
+      const debug = params.debug;
+      const waitForBatch = async (): Promise<{ outputFileId: string }> => {
+        const deadline = createProviderOperationDeadline({
+          label: `gemini batch ${batchName}`,
+          timeoutMs,
+        });
+        let current: GeminiBatchOperation | undefined = batchInfo;
+        while (true) {
+          params.signal?.throwIfAborted();
+          const operation = current
+            ? current
+            : await fetchGeminiBatchStatus({
+                gemini,
+                batchName,
+                signal: AbortSignal.any([
+                  AbortSignal.timeout(
+                    resolveProviderOperationTimeoutMs({
+                      deadline,
+                      defaultTimeoutMs: timeoutMs,
+                    }),
+                  ),
+                  ...(params.signal ? [params.signal] : []),
+                ]),
+              });
+          const state = getGeminiBatchState(operation);
+          if (state === "succeeded") {
+            const outputFileId = getGeminiBatchOutputFileId(operation);
+            if (!outputFileId) {
+              throw new Error(`gemini batch ${batchName} completed without output file`);
             }
-          : await waitForGeminiBatch({
-              gemini: params.gemini,
-              batchName,
-              wait: params.wait,
-              pollIntervalMs,
-              timeoutMs,
-              debug: params.debug,
-              initial: batchInfo,
-            });
-      if (!completed.outputFileId) {
-        throw new Error(`gemini batch ${batchName} completed without output file`);
-      }
+            return { outputFileId };
+          }
+          if (state === "failed" || state === "cancelled" || state === "expired") {
+            const rawMessage =
+              operation.error?.message ??
+              (operation.error?.code === undefined
+                ? "unknown error"
+                : `code ${operation.error.code}`);
+            throw new Error(
+              `gemini batch ${batchName} ${state}: ${formatBatchErrorDetail(rawMessage) ?? "unknown error"}`,
+            );
+          }
+          if (!wait) {
+            throw new Error(
+              `gemini batch ${batchName} submitted; enable remote.batch.wait to await completion`,
+            );
+          }
+          debug?.(`gemini batch ${batchName} ${state}; waiting up to ${pollIntervalMs}ms`);
+          await waitProviderOperationPollInterval({
+            deadline,
+            pollIntervalMs,
+            signal: params.signal,
+          });
+          current = undefined;
+        }
+      };
+      const completed = await waitForBatch();
 
-      const content = await fetchGeminiFileContent({
-        gemini: params.gemini,
-        fileId: completed.outputFileId,
-      });
-      const outputLines = parseGeminiBatchOutput(content);
       const errors: string[] = [];
       const remaining = new Set(group.map((request) => request.custom_id));
-
-      for (const line of outputLines) {
-        const customId = line.key ?? line.custom_id ?? line.request_id;
-        if (!customId) {
-          continue;
-        }
-        remaining.delete(customId);
-        if (line.error?.message) {
-          errors.push(`${customId}: ${line.error.message}`);
-          continue;
-        }
-        if (line.response?.error?.message) {
-          errors.push(`${customId}: ${line.response.error.message}`);
-          continue;
-        }
-        const embedding = sanitizeAndNormalizeEmbedding(
-          line.embedding?.values ?? line.response?.embedding?.values ?? [],
-        );
-        if (embedding.length === 0) {
-          errors.push(`${customId}: empty embedding`);
-          continue;
-        }
-        byCustomId.set(customId, embedding);
-      }
+      const outputFileId = completed.outputFileId;
+      const downloadUrl = getGeminiBatchFileUrl(gemini.baseUrl, "download", outputFileId);
+      debugEmbeddingsLog("memory embeddings: gemini batch download", { downloadUrl });
+      await withRemoteHttpResponse({
+        url: downloadUrl,
+        ssrfPolicy: gemini.ssrfPolicy,
+        signal: params.signal,
+        init: {
+          headers: buildBatchHeaders(gemini, { json: true }),
+        },
+        onResponse: async (res) => {
+          await assertOkOrThrowProviderError(res, "gemini.batch-file-content");
+          const applyOutputLine = (line: GeminiBatchOutputLine): void => {
+            const expectedDimensions = gemini.outputDimensionality;
+            const customId = line.key ?? line.custom_id ?? line.request_id;
+            if (!customId || !remaining.delete(customId)) {
+              return;
+            }
+            const error = line.error?.message || line.response?.error?.message;
+            if (error) {
+              errors.push(`${customId}: ${error}`);
+              return;
+            }
+            const values = line.embedding?.values ?? line.response?.embedding?.values;
+            if (!isValidGeminiEmbeddingValues(values)) {
+              const reason =
+                values == null || (Array.isArray(values) && values.length === 0)
+                  ? "empty"
+                  : "invalid";
+              errors.push(`${customId}: ${reason} embedding`);
+              return;
+            }
+            byCustomId.set(customId, sanitizeGeminiEmbedding(values, expectedDimensions));
+          };
+          await readEmbeddingBatchJsonl<GeminiBatchOutputLine>(res, {
+            label: "gemini.batch-file-content",
+            maxRecords: remaining.size,
+            onRecord: (line) => {
+              applyOutputLine(line);
+              return errors.length === 0 && remaining.size > 0;
+            },
+          });
+        },
+      });
 
       if (errors.length > 0) {
-        throw new Error(`gemini batch ${batchName} failed: ${errors.join("; ")}`);
+        throw new Error(
+          `gemini batch ${batchName} failed: ${formatBatchErrorDetail(errors[0]) ?? "unknown error"}`,
+        );
       }
       if (remaining.size > 0) {
         throw new Error(`gemini batch ${batchName} missing ${remaining.size} embedding responses`);

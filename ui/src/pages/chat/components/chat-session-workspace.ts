@@ -1,890 +1,489 @@
-import { html, nothing, type TemplateResult } from "lit";
-import type { GatewayBrowserClient, GatewayHelloOk } from "../../../api/gateway.ts";
-import type { ArtifactDownloadResult, SessionWorkspaceListResult } from "../../../api/types.ts";
-import { icons } from "../../../components/icons.ts";
-import "../../../components/tooltip.ts";
+import {
+  buildOutgoingVariantUrl,
+  parseManagedOutgoingArtifactId,
+} from "../../../../../src/gateway/managed-outgoing-artifact-id.ts";
+import { GatewayRequestError } from "../../../api/gateway-connect-errors.ts";
+import { SESSION_FILES_DISPLAY_DEFAULTS } from "../../../app/settings-contract.ts";
+import { retryControlUiImport } from "../../../app/stale-chunk-reload.ts";
 import { t } from "../../../i18n/index.ts";
-import { copyToClipboard } from "../../../lib/clipboard.ts";
+import { registerChatSessionEnglish } from "../../../i18n/locales/en-chat-session.ts";
+import { registerFilePreviewEnglish } from "../../../i18n/locales/en-file-preview.ts";
+import { pathDisplayName } from "../../../lib/path-display.ts";
+import { resolveSessionDisplayName } from "../../../lib/session-display.ts";
+import { parseAgentSessionKey } from "../../../lib/sessions/session-key.ts";
+import { showToast } from "../../../lib/toast.ts";
+import { isManagedOutgoingMediaSource } from "./chat-message-attachment-availability.ts";
+import type { WorkspaceFileSearchTarget } from "./chat-message-media-actions.ts";
+import { resolveSessionWorkspaceDiff } from "./chat-session-workspace-diff.ts";
+import { workspaceBrowserFilePath } from "./chat-session-workspace-file-content.ts";
+import { openWorkspaceItem } from "./chat-session-workspace-preview.ts";
 import {
-  scopedAgentParamsForSession,
-  type SessionCapability,
-  type SessionScopeHost,
-} from "../../../lib/sessions/index.ts";
-import {
-  resolveAgentIdFromSessionKey,
-  normalizeAgentId,
-} from "../../../lib/sessions/session-key.ts";
-import { normalizeOptionalString } from "../../../lib/string-coerce.ts";
-import type { SidebarContent } from "./chat-sidebar.ts";
+  captureSessionWorkspaceNavigation,
+  clearWorkspaceTimer,
+  getSessionWorkspace,
+  isCurrentSessionWorkspace,
+  loadSessionWorkspace,
+  loadSessionWorkspaceArtifacts,
+  refreshSessionWorkspaceState,
+  selectSessionWorkspacePreview,
+  sessionWorkspaceForHost,
+} from "./chat-session-workspace-state.ts";
+import type {
+  SessionWorkspaceHost,
+  SessionWorkspaceState,
+} from "./chat-session-workspace-types.ts";
+import type {
+  SidebarSelection,
+  TranscriptAttachments,
+  WorkspaceFileLinkTarget,
+} from "./chat-sidebar-content-types.ts";
 
-export type SessionWorkspaceProps = {
-  collapsed: boolean;
-  sessionKey: string;
-  list: SessionWorkspaceListResult | null;
-  loading: boolean;
-  error: string | null;
-  activeId: string | null;
-  onToggleCollapsed: () => void;
-  onRefresh: () => void;
-  onBrowsePath: (path: string) => void;
-  onCopyPath: (path: string) => void;
-  onOpenFile: (path: string) => void;
-  onSearch: (search: string) => void;
-  onOpenArtifact: (artifactId: string) => void;
-};
+registerChatSessionEnglish();
 
-export type SessionWorkspaceState = {
-  activeId: string | null;
-  agentId: string;
-  browserPath: string;
-  browserSearch: string;
-  browserSearchTimer: ReturnType<typeof globalThis.setTimeout> | null;
-  collapsed: boolean;
-  error: string | null;
-  list: SessionWorkspaceListResult | null;
-  loading: boolean;
-  pendingReload: boolean;
-  requestId: number;
-  sessionKey: string;
-};
+registerFilePreviewEnglish();
 
-type OpenRequest = {
-  agentId: string;
-  id: number;
-  itemId: string;
-  sessionKey: string;
-};
+export { retireSessionWorkspaceCheckout } from "./chat-session-workspace-state.ts";
+export type { SessionWorkspaceHost } from "./chat-session-workspace-types.ts";
 
-export type SessionWorkspaceOpenRequest = OpenRequest;
-
-export type SessionWorkspaceHost = {
-  sessionKey: string;
-  sessions: SessionCapability;
-  client: GatewayBrowserClient | null;
-  connected: boolean;
-  hello: GatewayHelloOk | null;
-  assistantAgentId?: string | null;
-  agentsList?: SessionScopeHost["agentsList"];
-  sessionWorkspaceState?: SessionWorkspaceState;
-  sessionWorkspaceOpenRequest?: SessionWorkspaceOpenRequest;
-  requestUpdate?: () => void;
-  handleOpenSidebar: (content: SidebarContent) => void;
-};
-
-function workspaceAgentId(state: SessionWorkspaceHost): string {
-  const normalizedKey = normalizeOptionalString(state.sessionKey)?.toLowerCase();
-  const activeAgentId =
-    normalizedKey === "global" ? null : resolveAgentIdFromSessionKey(state.sessionKey);
-  const scopedAgentId = scopedAgentParamsForSession(state, state.sessionKey).agentId;
-  const fallback = normalizeAgentId(
-    state.assistantAgentId ??
-      state.agentsList?.defaultId ??
-      state.agentsList?.agents?.[0]?.id ??
-      "main",
-  );
-  return normalizedKey === "global"
-    ? (scopedAgentId ?? fallback)
-    : (activeAgentId ?? scopedAgentId ?? fallback);
-}
-
-function clearWorkspaceSearchTimer(workspace: SessionWorkspaceState | undefined) {
-  if (workspace?.browserSearchTimer) {
-    globalThis.clearTimeout(workspace.browserSearchTimer);
-    workspace.browserSearchTimer = null;
+export function refreshSessionWorkspace(state: SessionWorkspaceHost, refreshFiles: boolean) {
+  const retired = refreshSessionWorkspaceState(state, refreshFiles);
+  if (retired) {
+    const next = resolveSessionDiffSidebarContent(state);
+    if (next?.kind === "session-diff" && next.owner === retired.owner) {
+      next.uncommitted = retired.uncommitted;
+    }
+    if (state.sidebarContent === retired) {
+      state.sidebarContent = next;
+    }
   }
+  sessionWorkspaceForHost(state).publish();
 }
 
-export function clearSessionWorkspaceTimers(state: SessionWorkspaceHost) {
-  clearWorkspaceSearchTimer(state.sessionWorkspaceState);
-}
-
-function getWorkspaceState(state: SessionWorkspaceHost): SessionWorkspaceState {
-  const sessionKey = state.sessionKey;
-  const agentId = workspaceAgentId(state);
-  const current = state.sessionWorkspaceState;
-  if (current?.sessionKey === sessionKey && current.agentId === agentId) {
-    return current;
-  }
-  clearWorkspaceSearchTimer(current);
-  const next: SessionWorkspaceState = {
-    activeId: null,
-    agentId,
-    browserPath: "",
-    browserSearch: "",
-    browserSearchTimer: null,
-    collapsed: true,
-    error: null,
-    list: null,
-    loading: false,
-    pendingReload: false,
-    requestId: 0,
-    sessionKey,
-  };
-  state.sessionWorkspaceState = next;
-  return next;
-}
-
-function currentWorkspaceState(state: SessionWorkspaceHost): SessionWorkspaceState {
-  return getWorkspaceState(state);
-}
-
-function requestUpdate(state: SessionWorkspaceHost) {
-  state.requestUpdate?.();
-}
-
-function languageForFile(name: string): string {
-  const extension = name.match(/\.([a-z0-9_-]+)$/i)?.[1]?.toLowerCase() ?? "";
-  if (extension === "yml") {
-    return "yaml";
-  }
-  return extension;
-}
-
-function fileSidebarContent(name: string, content: string): string {
-  if (/\.(?:md|markdown|mdx)$/i.test(name)) {
-    return content;
-  }
-  return `# ${name}\n\n\`\`\`${languageForFile(name)}\n${content}\n\`\`\``;
-}
-
-function artifactSidebarContent(params: {
-  data?: string;
-  encoding?: string;
-  mimeType: string;
-  title: string;
-  url?: string;
-}): SidebarContent {
-  const { data, encoding, mimeType, title, url } = params;
-  if (encoding === "base64" && data && mimeType.startsWith("image/")) {
-    return {
-      kind: "image",
-      title,
-      src: `data:${mimeType};base64,${data}`,
-      mimeType,
-      rawText: url ?? null,
-    };
-  }
-  if (encoding === "base64" && data && mimeType === "application/json") {
-    const decoded = globalThis.atob(data);
-    return {
-      kind: "markdown",
-      content: `# ${title}\n\n\`\`\`json\n${decoded}\n\`\`\``,
-      rawText: decoded,
-    };
-  }
-  if (encoding === "base64" && data && mimeType.startsWith("text/")) {
-    const decoded = globalThis.atob(data);
-    return {
-      kind: "markdown",
-      content: `# ${title}\n\n\`\`\`\n${decoded}\n\`\`\``,
-      rawText: decoded,
-    };
-  }
-  if (url) {
-    const content = `# ${title}\n\n[Open artifact](${url})`;
-    return { kind: "markdown", content, rawText: content };
-  }
-  const content = `# ${title}\n\nArtifact download is not previewable in the sidebar.`;
-  return { kind: "markdown", content, rawText: content };
-}
-
-function loadWorkspace(
+export async function readWorkspaceContent<T>(
   state: SessionWorkspaceHost,
   workspace: SessionWorkspaceState,
-  force = false,
+  read: (runtime: typeof import("./chat-session-workspace-content.runtime.ts")) => Promise<T>,
+): Promise<T | null> {
+  const client = state.client;
+  const {
+    checkFileLinkAvailability,
+    downloadSessionFile,
+    loadSessionWorkspaceArtifactContent,
+    loadSessionWorkspaceFileContent,
+  } = await retryControlUiImport(() => import("./chat-session-workspace-content.runtime.ts"));
+  return state.connected && state.client === client && isCurrentSessionWorkspace(state, workspace)
+    ? read({
+        checkFileLinkAvailability,
+        downloadSessionFile,
+        loadSessionWorkspaceArtifactContent,
+        loadSessionWorkspaceFileContent,
+      })
+    : null;
+}
+
+function openFile(
+  state: SessionWorkspaceHost,
+  workspace: SessionWorkspaceState,
+  path: string,
+  opts: {
+    line?: number | null;
+    requestPath?: string;
+    sessionKey?: string;
+    agentId?: string;
+    disposition?: "pinned" | "preview";
+    intent?: "navigate";
+    messageEntryId?: string;
+    relativeTo?: WorkspaceFileLinkTarget["relativeTo"];
+    searchBareName?: boolean;
+  } = {},
 ) {
-  if (!state.client || !state.connected) {
-    return;
-  }
-  if (workspace.loading) {
-    if (force) {
-      workspace.pendingReload = true;
-    }
-    return;
-  }
-  const requestId = workspace.requestId + 1;
-  workspace.requestId = requestId;
-  workspace.loading = true;
-  workspace.error = null;
-  if (force) {
-    workspace.list = null;
-  }
-  workspace.pendingReload = false;
-  const sessionKey = state.sessionKey;
-  const agentId = workspace.agentId;
-  void (async () => {
-    try {
-      const files = await state.sessions.listFiles(sessionKey, {
-        path: workspace.browserSearch ? "" : workspace.browserPath,
-        search: workspace.browserSearch,
-        agentId,
-      });
-      const artifacts = await state.client?.request<{
-        artifacts?: SessionWorkspaceListResult["artifacts"];
-      } | null>("artifacts.list", {
-        sessionKey,
-        ...(agentId ? { agentId } : {}),
-      });
-      const current = currentWorkspaceState(state);
-      if (current !== workspace || current.requestId !== requestId) {
-        return;
-      }
-      const fileItems = files?.files ?? [];
-      const artifactItems = artifacts?.artifacts ?? [];
-      current.list = {
-        sessionKey,
-        ...(files?.root ? { root: files.root } : {}),
-        files: fileItems,
-        ...(files?.browser ? { browser: files.browser } : {}),
-        artifacts: artifactItems,
-      };
-      if (
-        current.activeId &&
-        !fileItems.some((file) => `file:${file.path}` === current.activeId) &&
-        !artifactItems.some((artifact) => `artifact:${artifact.id}` === current.activeId)
-      ) {
-        current.activeId = null;
-      }
-    } catch (error) {
-      const current = currentWorkspaceState(state);
-      if (current === workspace && current.requestId === requestId) {
-        current.error = String(error);
-      }
-    } finally {
-      const current = currentWorkspaceState(state);
-      if (current === workspace && current.requestId === requestId) {
-        current.loading = false;
-        const reload = current.pendingReload;
-        current.pendingReload = false;
-        if (reload) {
-          loadWorkspace(state, current, true);
-        }
-      }
-      requestUpdate(state);
-    }
-  })();
-}
-
-function beginOpenRequest(
-  state: SessionWorkspaceHost,
-  workspace: SessionWorkspaceState,
-  itemId: string,
-): OpenRequest {
-  workspace.activeId = itemId;
-  const previous = state.sessionWorkspaceOpenRequest;
-  const request: OpenRequest = {
-    agentId: workspace.agentId,
-    id: (previous?.id ?? 0) + 1,
-    itemId,
-    sessionKey: state.sessionKey,
-  };
-  state.sessionWorkspaceOpenRequest = request;
-  return request;
-}
-
-function isCurrentOpenRequest(state: SessionWorkspaceHost, request: OpenRequest): boolean {
-  const currentRequest = state.sessionWorkspaceOpenRequest;
-  const current = currentWorkspaceState(state);
-  return (
-    currentRequest?.id === request.id &&
-    currentRequest.agentId === workspaceAgentId(state) &&
-    currentRequest.itemId === request.itemId &&
-    currentRequest.sessionKey === state.sessionKey &&
-    current?.agentId === request.agentId &&
-    current.activeId === request.itemId
-  );
-}
-
-function openWorkspaceItem<T>(
-  state: SessionWorkspaceHost,
-  workspace: SessionWorkspaceState,
-  itemId: string,
-  load: (request: OpenRequest) => Promise<T | null | undefined>,
-  render: (result: T) => SidebarContent | null,
-  missingMessage: string,
-) {
-  const request = beginOpenRequest(state, workspace, itemId);
-  void (async () => {
-    if (!state.client || !state.connected) {
-      return;
-    }
-    workspace.error = null;
-    try {
-      const result = await load(request);
-      const content = result == null ? null : render(result);
-      if (!content) {
-        if (isCurrentOpenRequest(state, request)) {
-          workspace.error = missingMessage;
-          requestUpdate(state);
-        }
-        return;
-      }
-      if (isCurrentOpenRequest(state, request)) {
-        state.handleOpenSidebar(content);
-      }
-    } catch (error) {
-      if (isCurrentOpenRequest(state, request)) {
-        workspace.error = String(error);
-      }
-    } finally {
-      requestUpdate(state);
-    }
-  })();
-}
-
-function openFile(state: SessionWorkspaceHost, workspace: SessionWorkspaceState, path: string) {
-  openWorkspaceItem(
+  const requestPath = opts.requestPath ?? path;
+  const sessionKey = opts.sessionKey ?? workspace.sessionKey;
+  const agentId =
+    opts.agentId ??
+    (opts.sessionKey ? parseAgentSessionKey(opts.sessionKey)?.agentId : workspace.agentId);
+  const viewingSession = sessionKey === workspace.sessionKey;
+  const lookup = opts.searchBareName ? "file-search" : "file";
+  const draftScope = state.sessionWorkspaceDraftScope;
+  const draftContext = state.sessionWorkspaceDraftContext;
+  const gatewayUrl = state.settings?.gatewayUrl ?? "";
+  return openWorkspaceItem(
     state,
     workspace,
-    `file:${path}`,
-    (request) => state.sessions.getFile(request.sessionKey, path, { agentId: request.agentId }),
-    (result) => {
-      const file = result.file;
-      return !file || typeof file.content !== "string"
-        ? null
-        : {
-            kind: "markdown",
-            content: fileSidebarContent(file.name || path, file.content),
-            rawText: file.content,
-          };
+    viewingSession && !opts.messageEntryId
+      ? `${lookup}:${requestPath}`
+      : JSON.stringify([lookup, sessionKey, requestPath, opts.messageEntryId]),
+    () =>
+      readWorkspaceContent(state, workspace, (runtime) =>
+        runtime.loadSessionWorkspaceFileContent(
+          state,
+          workspace,
+          {
+            requestPath,
+            sessionKey,
+            agentId,
+            messageEntryId: opts.messageEntryId,
+            line: opts.line,
+            draftScope,
+            draftContext,
+            gatewayUrl,
+            relativeTo: opts.relativeTo,
+            searchBareName: opts.searchBareName,
+          },
+          () => refreshSessionWorkspace(state, true),
+        ),
+      ),
+    `Couldn’t load ${path}. Check that the file still exists.`,
+    {
+      line: opts.line,
+      disposition: opts.disposition,
+      intent: opts.intent,
+      label: pathDisplayName(path),
+      revalidate: true,
+      revalidateBeforeSelect: Boolean(opts.relativeTo),
+      resolveError: (error) =>
+        error instanceof GatewayRequestError &&
+        typeof error.details === "object" &&
+        error.details !== null &&
+        "reason" in error.details &&
+        error.details.reason === "outside_session_boundary"
+          ? t("chat.detailPanel.outsideSessionBoundary", {
+              session:
+                (viewingSession ? draftContext?.sessionTitle : undefined) ??
+                resolveSessionDisplayName(sessionKey),
+            })
+          : undefined,
     },
-    `Failed to load ${path}`,
   );
 }
 
-function openArtifact(
+export function openSessionWorkspaceFile(
   state: SessionWorkspaceHost,
-  workspace: SessionWorkspaceState,
-  artifactId: string,
+  target: WorkspaceFileLinkTarget,
+  disposition?: "pinned" | "preview",
+  reference: "chat" | "exact" = "chat",
 ) {
-  openWorkspaceItem(
+  const document = target.relativeTo;
+  const source = document?.sessionFileSource;
+  const documentPath = document?.absolutePath ?? document?.path;
+  const path =
+    document?.root &&
+    !document.root.startsWith("/") &&
+    documentPath &&
+    /^(?:[a-z]:[\\/]|\\\\)/i.test(documentPath)
+      ? documentPath.replaceAll("\\", "/")
+      : documentPath;
+  const folder = path ? path.slice(0, path.lastIndexOf("/") + 1) : "";
+  let requestPath = folder + target.path;
+  if (document && !document.root) {
+    const parts: string[] = [];
+    for (const part of [...folder.split("/"), ...target.path.replaceAll("\\", "/").split("/")]) {
+      if (!part || part === ".") {
+        continue;
+      }
+      if (part === ".." && parts.length && parts.at(-1) !== "..") {
+        parts.pop();
+      } else {
+        parts.push(part);
+      }
+    }
+    requestPath = `./${parts.join("/") || "."}`;
+  }
+  return openFile(state, getSessionWorkspace(state), target.path, {
+    requestPath,
+    line: target.line,
+    sessionKey: source?.sessionKey ?? target.sessionKey,
+    agentId: source?.agentId,
+    disposition,
+    messageEntryId: source?.messageEntryId ?? target.messageEntryId,
+    relativeTo: document,
+    searchBareName: reference === "chat" && !document,
+  });
+}
+
+function checkSessionWorkspaceFileLinks(
+  state: SessionWorkspaceHost,
+  links: HTMLElement[],
+  scope: string,
+) {
+  const workspace = getSessionWorkspace(state);
+  readWorkspaceContent(state, workspace, (runtime) =>
+    runtime.checkFileLinkAvailability(state, workspace, links, scope),
+  ).catch(() => {});
+}
+
+function openSessionWorkspaceManagedArtifact(state: SessionWorkspaceHost, href: string) {
+  if (!isManagedOutgoingMediaSource(href)) {
+    return false;
+  }
+  if (!state.connected || !state.client) {
+    showToast({ message: t("chat.detailPanel.attachmentOffline"), severity: "error" });
+    return true;
+  }
+  const pathname = new URL(href, window.location.origin).pathname;
+  const workspace = getSessionWorkspace(state);
+  const client = state.client;
+  void openWorkspaceItem(
     state,
     workspace,
-    `artifact:${artifactId}`,
-    (request) =>
-      state.client!.request<ArtifactDownloadResult | null>("artifacts.download", {
-        sessionKey: request.sessionKey,
-        artifactId,
-        ...(request.agentId ? { agentId: request.agentId } : {}),
-      }),
-    (result) =>
-      !result.artifact
-        ? null
-        : artifactSidebarContent({
-            data: result.data,
-            encoding: result.encoding,
-            mimeType: result.artifact.mimeType ?? "",
-            title: result.artifact.title,
-            url: result.url,
-          }),
-    `Failed to load artifact ${artifactId}`,
+    `managed-reference:${pathname}`,
+    async (signal) => {
+      await loadSessionWorkspaceArtifacts(state);
+      if (
+        signal.aborted ||
+        !state.connected ||
+        state.client !== client ||
+        !isCurrentSessionWorkspace(state, workspace)
+      ) {
+        return null;
+      }
+      if (workspace.artifacts?.error) {
+        throw new Error(workspace.artifacts.error);
+      }
+      const artifact = workspace.artifacts?.loaded
+        ? workspace.artifacts.items.find((item) => {
+            const managed = parseManagedOutgoingArtifactId(item.id);
+            return (
+              managed &&
+              buildOutgoingVariantUrl(workspace.sessionKey, managed.attachmentId, "full") ===
+                pathname
+            );
+          })
+        : undefined;
+      return artifact
+        ? readWorkspaceContent(state, workspace, (runtime) =>
+            runtime.loadSessionWorkspaceArtifactContent(state, workspace, artifact.id, signal),
+          )
+        : null;
+    },
+    t("chat.detailPanel.attachmentUnavailable"),
+    {
+      label: t("chat.workspaceFiles.artifacts"),
+      revalidate: true,
+    },
   );
+  return true;
 }
 
-export function createSessionWorkspaceProps(state: SessionWorkspaceHost): SessionWorkspaceProps {
-  const workspace = getWorkspaceState(state);
+export function prepareSessionWorkspace(
+  state: SessionWorkspaceHost,
+  options?: {
+    presentation?: "desktop" | "mobile";
+    openIntent?: "navigate";
+    transcriptAttachments?: TranscriptAttachments;
+    draftScope?: string;
+    draftContext?: SessionWorkspaceHost["sessionWorkspaceDraftContext"];
+    expanded?: boolean;
+    presented?: boolean;
+  },
+) {
+  state.sessionWorkspaceDraftScope = options?.draftScope;
+  state.sessionWorkspaceDraftContext = options?.draftContext;
+  const workspace = getSessionWorkspace(state);
   if (
-    !workspace.collapsed &&
+    (options?.expanded === false || options?.presented === false) &&
+    workspace.browserSearchTimer
+  ) {
+    clearWorkspaceTimer(workspace);
+    workspace.pendingReload = true;
+  }
+  if (
+    options?.presented !== false &&
+    options?.expanded === true &&
     state.connected &&
     state.agentsList &&
     !workspace.loading &&
-    !workspace.error &&
-    workspace.list?.sessionKey !== state.sessionKey
+    !workspace.browserSearchTimer &&
+    (!workspace.error || workspace.pendingReload) &&
+    (workspace.pendingReload || workspace.list?.sessionKey !== state.sessionKey)
   ) {
-    loadWorkspace(state, workspace);
+    loadSessionWorkspace(state, workspace);
   }
+  const diffContent = resolveSessionDiffSidebarContent(state);
+  const navigation = captureSessionWorkspaceNavigation(workspace);
+  const mobile =
+    options?.presentation === "mobile"
+      ? (workspace.mobileNavigation ??= {
+          expandedGroups: { changed: true, read: false, artifacts: false, workspace: true },
+          scrollTop: 0,
+          locations: Object.create(null),
+        })
+      : undefined;
+  const client = state.client;
+  const publish = () => sessionWorkspaceForHost(state).publish();
+  const searchFiles = (search: string) => {
+    if (mobile && search !== workspace.browserSearch) {
+      mobile.scrollTop = 0;
+      if (!workspace.browserPath && search.trim()) {
+        mobile.expandedGroups = { changed: true, read: true, artifacts: true, workspace: true };
+      }
+    }
+    workspace.browserSearch = search;
+    workspace.tree!.searchOpen = true;
+    clearWorkspaceTimer(workspace);
+    workspace.browserSearchTimer = globalThis.setTimeout(() => {
+      workspace.browserSearchTimer = null;
+      if (state.client === client && isCurrentSessionWorkspace(state, workspace)) {
+        loadSessionWorkspace(state, workspace);
+      }
+    }, 160);
+    publish();
+  };
   return {
-    collapsed: workspace.collapsed,
-    sessionKey: state.sessionKey,
+    presentation: options?.presentation,
+    folderView:
+      options?.presentation === "desktop" &&
+      workspace.previews.some(
+        (preview) => preview.id === workspace.activePreviewId && preview.catalogVisible === true,
+      ),
+    mobileNavigation: mobile
+      ? { expandedGroups: { ...mobile.expandedGroups }, scrollTop: mobile.scrollTop }
+      : undefined,
+    directories: workspace.directories,
+    sessionFilesDisplay: state.settings?.sessionFilesDisplay ?? SESSION_FILES_DISPLAY_DEFAULTS,
+    readResult: workspace.readResult,
     list: workspace.list?.sessionKey === state.sessionKey ? workspace.list : null,
     loading: workspace.loading,
-    error: workspace.error,
+    error: workspace.error ?? workspace.artifacts?.error ?? null,
     activeId: workspace.activeId,
-    onToggleCollapsed: () => {
-      workspace.collapsed = !workspace.collapsed;
-      if (!workspace.collapsed && workspace.list?.sessionKey !== state.sessionKey) {
-        loadWorkspace(state, workspace);
+    filter: workspace.filter,
+    browserPath: workspace.browserPath,
+    browserSearch: workspace.browserSearch,
+    connectionEpoch: state.connectionEpoch,
+    transcriptAttachments: options?.transcriptAttachments,
+    connected: state.connected,
+    navigation,
+    sessionKey: state.sessionKey,
+    readState: workspace,
+    onOpenFile: (
+      path: string,
+      origin: "session" | "workspace",
+      disposition?: "pinned" | "preview",
+    ) => {
+      const opts =
+        origin === "workspace"
+          ? { requestPath: workspaceBrowserFilePath(workspace.list?.root, path) }
+          : {};
+      void openFile(state, workspace, path, {
+        ...opts,
+        intent: options?.openIntent,
+        disposition: options?.presentation === "desktop" ? (disposition ?? "preview") : undefined,
+      });
+    },
+    onSearch: searchFiles,
+    onFindWorkspaceFile: (target: WorkspaceFileSearchTarget): boolean => {
+      const search = target.name.trim();
+      if (
+        !search ||
+        !client ||
+        !state.connected ||
+        state.client !== client ||
+        !isCurrentSessionWorkspace(state, workspace) ||
+        (target.sessionKey !== undefined && target.sessionKey !== workspace.sessionKey) ||
+        (target.agentId !== undefined && target.agentId !== workspace.agentId)
+      ) {
+        return false;
       }
-      requestUpdate(state);
+      workspace.catalogNavigation = undefined;
+      selectSessionWorkspacePreview(state, null);
+      workspace.browserPath = "";
+      workspace.filter = "all";
+      workspace.tree!.treeVisible = true;
+      workspace.catalogNavigation = {
+        ...captureSessionWorkspaceNavigation(workspace),
+        browserSearch: search,
+        searchOpen: true,
+      };
+      searchFiles(search);
+      return true;
     },
-    onRefresh: () => loadWorkspace(state, workspace, true),
-    onBrowsePath: (path) => {
-      clearWorkspaceSearchTimer(workspace);
-      workspace.browserPath = path;
-      workspace.browserSearch = "";
-      loadWorkspace(state, workspace, true);
+    onOpenArtifact: (artifactId: string, disposition?: "pinned" | "preview") => {
+      const artifactDisposition =
+        options?.presentation === "desktop" ? (disposition ?? "preview") : undefined;
+      const openIntent = options?.openIntent;
+      void openWorkspaceItem(
+        state,
+        workspace,
+        `artifact:${artifactId}`,
+        (signal) =>
+          readWorkspaceContent(state, workspace, (runtime) =>
+            runtime.loadSessionWorkspaceArtifactContent(state, workspace, artifactId, signal),
+          ),
+        `Couldn’t load artifact ${artifactId}. Check that the artifact is still available.`,
+        {
+          disposition: artifactDisposition,
+          intent: openIntent,
+          label:
+            workspace.list?.artifacts?.find((artifact) => artifact.id === artifactId)?.title ||
+            t("chat.workspaceFiles.artifacts"),
+        },
+      );
     },
-    onCopyPath: (path) => {
-      void copyToClipboard(path);
-    },
-    onOpenFile: (path) => openFile(state, workspace, path),
-    onSearch: (search) => {
-      workspace.browserSearch = search;
-      clearWorkspaceSearchTimer(workspace);
-      workspace.browserSearchTimer = globalThis.setTimeout(() => {
-        workspace.browserSearchTimer = null;
-        loadWorkspace(state, workspace, true);
-      }, 160);
-    },
-    onOpenArtifact: (artifactId) => openArtifact(state, workspace, artifactId),
+    onOpenDiff: diffContent
+      ? () =>
+          state.handleOpenSidebar(
+            state.sessionWorktreeRemoved ? null : resolveSessionDiffSidebarContent(state),
+          )
+      : undefined,
   };
 }
 
-function formatWorkspaceFileSize(file: { size?: number }): string {
-  const size = file.size;
-  if (typeof size !== "number" || !Number.isFinite(size) || size < 0) {
-    return "";
-  }
-  if (size >= 1024 * 1024) {
-    return `${(size / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
-  }
-  if (size >= 1024) {
-    return `${(size / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
-  }
-  return `${size} B`;
+export function resolveSessionDiffSidebarContent(
+  state: SessionWorkspaceHost,
+): SidebarSelection | null {
+  const workspace = getSessionWorkspace(state);
+  return resolveSessionWorkspaceDiff(
+    state,
+    (path) => openFile(state, getSessionWorkspace(state), path),
+    async (path) => {
+      const client = state.client;
+      if (!client || !state.connected || !isCurrentSessionWorkspace(state, workspace)) {
+        return false;
+      }
+      try {
+        const loaded = await readWorkspaceContent(state, workspace, (runtime) =>
+          runtime.loadSessionWorkspaceFileContent(
+            state,
+            workspace,
+            {
+              requestPath: path,
+              sessionKey: workspace.sessionKey,
+              agentId: workspace.agentId,
+              gatewayUrl: state.settings?.gatewayUrl ?? "",
+            },
+            () => refreshSessionWorkspace(state, true),
+          ),
+        );
+        return (
+          state.connected &&
+          state.client === client &&
+          isCurrentSessionWorkspace(state, workspace) &&
+          loaded?.content?.kind === "file" &&
+          Boolean(loaded.content.edit)
+        );
+      } catch {
+        return false;
+      }
+    },
+  );
 }
 
-function renderWorkspaceArtifactSize(artifact: { sizeBytes?: number }): string {
-  return formatWorkspaceFileSize({ size: artifact.sizeBytes });
-}
-
-function renderWorkspaceRailSection(
-  title: string,
-  content: TemplateResult | typeof nothing,
-): TemplateResult | typeof nothing {
-  if (content === nothing) {
-    return nothing;
-  }
-  return html`
-    <section class="chat-workspace-rail__section">
-      <div class="chat-workspace-rail__section-title">${title}</div>
-      ${content}
-    </section>
-  `;
-}
-
-export function renderSessionWorkspaceRail(
-  sessionWorkspace: SessionWorkspaceProps | undefined,
-): TemplateResult | typeof nothing {
-  if (!sessionWorkspace) {
-    return nothing;
-  }
-  if (sessionWorkspace.collapsed) {
-    return html`
-      <aside
-        class="chat-workspace-rail chat-workspace-rail--collapsed"
-        aria-label=${t("chat.workspaceFiles.label")}
-      >
-        <openclaw-tooltip .content=${t("chat.workspaceFiles.expand")}>
-          <button
-            type="button"
-            class="nav-collapse-toggle chat-workspace-rail__collapse-toggle"
-            aria-label=${t("chat.workspaceFiles.expand")}
-            aria-expanded="false"
-            @click=${sessionWorkspace.onToggleCollapsed}
-          >
-            <span class="nav-collapse-toggle__icon" aria-hidden="true"
-              >${icons.panelRightOpen}</span
-            >
-          </button>
-        </openclaw-tooltip>
-        <span class="chat-workspace-rail__collapsed-icon" aria-hidden="true"
-          >${icons.fileText}</span
-        >
-      </aside>
-    `;
-  }
-  const files = sessionWorkspace.list?.files ?? [];
-  const modifiedFiles = files.filter((file) => file.kind === "modified");
-  const readFiles = files.filter((file) => file.kind === "read");
-  const artifacts = sessionWorkspace.list?.artifacts ?? [];
-  const browser = sessionWorkspace.list?.browser ?? null;
-  const hasSessionItems = files.length > 0 || artifacts.length > 0;
-  const hasBrowserItems = (browser?.entries.length ?? 0) > 0;
-  const hasItems = hasSessionItems || hasBrowserItems;
-  const renderPathActions = (
-    path: string,
-    options: { preview?: boolean } = {},
-  ): TemplateResult => html`
-    <span
-      class="chat-workspace-rail__row-actions"
-      role="group"
-      aria-label=${t("chat.workspaceFiles.actions")}
-    >
-      ${options.preview === false
-        ? nothing
-        : html`<openclaw-tooltip .content=${t("chat.workspaceFiles.preview")}>
-            <button
-              class="chat-workspace-rail__row-action"
-              type="button"
-              aria-label=${t("chat.workspaceFiles.preview")}
-              @click=${(event: Event) => {
-                event.stopPropagation();
-                sessionWorkspace.onOpenFile(path);
-              }}
-            >
-              ${icons.eye}
-            </button>
-          </openclaw-tooltip>`}
-      <openclaw-tooltip .content=${t("chat.workspaceFiles.copyPath")}>
-        <button
-          class="chat-workspace-rail__row-action"
-          type="button"
-          aria-label=${t("chat.workspaceFiles.copyPath")}
-          @click=${(event: Event) => {
-            event.stopPropagation();
-            sessionWorkspace.onCopyPath(path);
-          }}
-        >
-          ${icons.copy}
-        </button>
-      </openclaw-tooltip>
-    </span>
-  `;
-  const renderSessionSummary = (): TemplateResult | typeof nothing => {
-    if (!sessionWorkspace.list) {
-      return nothing;
-    }
-    const browserCount = browser?.entries.length ?? 0;
-    return html`
-      <div class="chat-workspace-rail__summary" aria-label=${t("chat.workspaceFiles.summary")}>
-        <span
-          >${t("chat.workspaceFiles.changedCount", { count: String(modifiedFiles.length) })}</span
-        >
-        <span>${t("chat.workspaceFiles.readCount", { count: String(readFiles.length) })}</span>
-        <span>${t("chat.workspaceFiles.artifactCount", { count: String(artifacts.length) })}</span>
-        <span>${t("chat.workspaceFiles.browserCount", { count: String(browserCount) })}</span>
-      </div>
-    `;
+export function sessionWorkspaceFileLinkProps(
+  state: SessionWorkspaceHost,
+  session: { permissionMode?: string | null } | null | undefined,
+  picker: { defaultMode?: string | null } | undefined,
+) {
+  const scope = JSON.stringify([
+    session?.permissionMode,
+    picker?.defaultMode,
+    state.sessionWorkspaceState?.fileLinksRevision ?? 0,
+  ]);
+  return {
+    workspaceFileLinkScope: scope,
+    onWorkspaceFileLinks: (links: HTMLElement[]) =>
+      checkSessionWorkspaceFileLinks(state, links, scope),
+    onOpenWorkspaceFile: (target: WorkspaceFileLinkTarget) =>
+      void openSessionWorkspaceFile(state, target),
+    onOpenManagedArtifact: (href: string) => openSessionWorkspaceManagedArtifact(state, href),
   };
-  const renderFileRows = (rows: typeof files): TemplateResult | typeof nothing =>
-    rows.length === 0
-      ? nothing
-      : html`
-          <div class="chat-workspace-rail__list" role="list">
-            ${rows.map((file) => {
-              const size = formatWorkspaceFileSize(file);
-              const itemId = `file:${file.path}`;
-              const isActive = itemId === sessionWorkspace.activeId;
-              return html`
-                <div
-                  class="chat-workspace-rail__file ${isActive
-                    ? "chat-workspace-rail__file--active"
-                    : ""}"
-                  role="listitem"
-                >
-                  <button
-                    class="chat-workspace-rail__file-open"
-                    type="button"
-                    @click=${() => sessionWorkspace.onOpenFile(file.path)}
-                  >
-                    <span class="chat-workspace-rail__file-icon">${icons.fileText}</span>
-                    <span class="chat-workspace-rail__file-main">
-                      <openclaw-tooltip .content=${file.path || file.name}>
-                        <span class="chat-workspace-rail__file-name"
-                          >${file.path || file.name}</span
-                        >
-                      </openclaw-tooltip>
-                      ${size
-                        ? html`<span class="chat-workspace-rail__file-meta">${size}</span>`
-                        : nothing}
-                    </span>
-                  </button>
-                  ${file.missing
-                    ? html`<span class="chat-workspace-rail__file-badge"
-                        >${t("chat.workspaceFiles.missing")}</span
-                      >`
-                    : nothing}
-                  ${renderPathActions(file.path)}
-                </div>
-              `;
-            })}
-          </div>
-        `;
-  const renderBrowserBadge = (
-    sessionKind: "modified" | "read" | "mixed" | undefined,
-  ): TemplateResult | typeof nothing => {
-    if (!sessionKind) {
-      return nothing;
-    }
-    const label =
-      sessionKind === "modified"
-        ? t("chat.workspaceFiles.changed")
-        : sessionKind === "read"
-          ? t("chat.workspaceFiles.read")
-          : t("chat.workspaceFiles.session");
-    return html`<span class="chat-workspace-rail__file-badge">${label}</span>`;
-  };
-  const renderBrowserBreadcrumbs = (): TemplateResult | typeof nothing => {
-    if (!browser || browser.search) {
-      return nothing;
-    }
-    const parts = browser.path ? browser.path.split("/").filter(Boolean) : [];
-    let currentPath = "";
-    return html`
-      <div class="chat-workspace-rail__breadcrumbs" aria-label=${t("chat.workspaceFiles.path")}>
-        <button
-          class="chat-workspace-rail__crumb"
-          type="button"
-          @click=${() => sessionWorkspace.onBrowsePath("")}
-        >
-          ${t("chat.workspaceFiles.root")}
-        </button>
-        ${parts.map((part) => {
-          currentPath = currentPath ? `${currentPath}/${part}` : part;
-          const pathForPart = currentPath;
-          return html`
-            <span class="chat-workspace-rail__crumb-separator">/</span>
-            <button
-              class="chat-workspace-rail__crumb"
-              type="button"
-              @click=${() => sessionWorkspace.onBrowsePath(pathForPart)}
-            >
-              ${part}
-            </button>
-          `;
-        })}
-      </div>
-    `;
-  };
-  const renderBrowserRows = (): TemplateResult => {
-    const entries = browser?.entries ?? [];
-    const parentPath = browser?.parentPath;
-    return html`
-      <section class="chat-workspace-rail__browser">
-        <div class="chat-workspace-rail__browser-tools">
-          <label class="chat-workspace-rail__search">
-            <span class="chat-workspace-rail__search-icon" aria-hidden="true">${icons.search}</span>
-            <input
-              type="search"
-              placeholder=${t("chat.workspaceFiles.search")}
-              aria-label=${t("chat.workspaceFiles.search")}
-              .value=${browser?.search ?? ""}
-              @input=${(event: Event) => {
-                const target = event.target as HTMLInputElement;
-                sessionWorkspace.onSearch(target.value);
-              }}
-            />
-          </label>
-        </div>
-        ${renderBrowserBreadcrumbs()}
-        ${browser?.search
-          ? html`<div class="chat-workspace-rail__browser-caption">
-              ${t("chat.workspaceFiles.searchResults")}
-            </div>`
-          : nothing}
-        <div class="chat-workspace-rail__list chat-workspace-rail__list--browser" role="list">
-          ${!browser?.search && parentPath != null
-            ? html`
-                <div
-                  class="chat-workspace-rail__file chat-workspace-rail__file--directory"
-                  role="listitem"
-                >
-                  <button
-                    class="chat-workspace-rail__file-open"
-                    type="button"
-                    @click=${() => sessionWorkspace.onBrowsePath(parentPath)}
-                  >
-                    <span class="chat-workspace-rail__file-icon">${icons.folder}</span>
-                    <span class="chat-workspace-rail__file-main">
-                      <span class="chat-workspace-rail__file-name">..</span>
-                      <span class="chat-workspace-rail__file-meta"
-                        >${t("chat.workspaceFiles.parentFolder")}</span
-                      >
-                    </span>
-                  </button>
-                </div>
-              `
-            : nothing}
-          ${entries.length === 0
-            ? html`<div class="chat-workspace-rail__state">
-                ${browser?.search
-                  ? t("chat.workspaceFiles.noSearchResults")
-                  : t("chat.workspaceFiles.noBrowserFiles")}
-              </div>`
-            : entries.map((entry) => {
-                const size = entry.kind === "file" ? formatWorkspaceFileSize(entry) : "";
-                const itemId = `file:${entry.path}`;
-                const isActive = itemId === sessionWorkspace.activeId;
-                const canPreview = entry.kind === "file" && Boolean(entry.sessionKind);
-                return html`
-                  <div
-                    class="chat-workspace-rail__file ${entry.kind === "directory"
-                      ? "chat-workspace-rail__file--directory"
-                      : ""} ${isActive ? "chat-workspace-rail__file--active" : ""}"
-                    role="listitem"
-                  >
-                    <button
-                      class="chat-workspace-rail__file-open"
-                      type="button"
-                      ?disabled=${entry.kind === "file" && !canPreview}
-                      @click=${() =>
-                        entry.kind === "directory"
-                          ? sessionWorkspace.onBrowsePath(entry.path)
-                          : canPreview
-                            ? sessionWorkspace.onOpenFile(entry.path)
-                            : undefined}
-                    >
-                      <span class="chat-workspace-rail__file-icon"
-                        >${entry.kind === "directory" ? icons.folder : icons.fileText}</span
-                      >
-                      <span class="chat-workspace-rail__file-main">
-                        <openclaw-tooltip .content=${entry.path || entry.name}>
-                          <span class="chat-workspace-rail__file-name">${entry.name}</span>
-                        </openclaw-tooltip>
-                        <span class="chat-workspace-rail__file-meta">
-                          ${entry.kind === "directory"
-                            ? entry.path || t("chat.workspaceFiles.root")
-                            : [entry.path, size].filter(Boolean).join(" / ")}
-                        </span>
-                      </span>
-                    </button>
-                    ${renderBrowserBadge(entry.sessionKind)}
-                    ${entry.kind === "file"
-                      ? renderPathActions(entry.path, { preview: canPreview })
-                      : nothing}
-                  </div>
-                `;
-              })}
-        </div>
-        ${browser?.truncated
-          ? html`<div class="chat-workspace-rail__state">
-              ${t("chat.workspaceFiles.truncated")}
-            </div>`
-          : nothing}
-      </section>
-    `;
-  };
-  const renderArtifactRows = (): TemplateResult | typeof nothing =>
-    artifacts.length === 0
-      ? nothing
-      : html`
-          <div class="chat-workspace-rail__list" role="list">
-            ${artifacts.map((artifact) => {
-              const size = renderWorkspaceArtifactSize(artifact);
-              const itemId = `artifact:${artifact.id}`;
-              const isActive = itemId === sessionWorkspace.activeId;
-              const isImage = artifact.mimeType?.startsWith("image/");
-              return html`
-                <div
-                  class="chat-workspace-rail__file ${isActive
-                    ? "chat-workspace-rail__file--active"
-                    : ""}"
-                  role="listitem"
-                >
-                  <button
-                    class="chat-workspace-rail__file-open"
-                    type="button"
-                    @click=${() => sessionWorkspace.onOpenArtifact(artifact.id)}
-                  >
-                    <span class="chat-workspace-rail__file-icon"
-                      >${isImage ? icons.image : icons.paperclip}</span
-                    >
-                    <span class="chat-workspace-rail__file-main">
-                      <openclaw-tooltip .content=${artifact.title}>
-                        <span class="chat-workspace-rail__file-name">${artifact.title}</span>
-                      </openclaw-tooltip>
-                      ${size || artifact.mimeType
-                        ? html`<span class="chat-workspace-rail__file-meta"
-                            >${[artifact.mimeType, size].filter(Boolean).join(" / ")}</span
-                          >`
-                        : nothing}
-                    </span>
-                  </button>
-                  <span class="chat-workspace-rail__row-actions">
-                    <openclaw-tooltip .content=${t("chat.workspaceFiles.preview")}>
-                      <button
-                        class="chat-workspace-rail__row-action"
-                        type="button"
-                        aria-label=${t("chat.workspaceFiles.preview")}
-                        @click=${(event: Event) => {
-                          event.stopPropagation();
-                          sessionWorkspace.onOpenArtifact(artifact.id);
-                        }}
-                      >
-                        ${icons.eye}
-                      </button>
-                    </openclaw-tooltip>
-                  </span>
-                </div>
-              `;
-            })}
-          </div>
-        `;
-  return html`
-    <aside class="chat-workspace-rail" aria-label=${t("chat.workspaceFiles.label")}>
-      <div class="chat-workspace-rail__header">
-        <div class="chat-workspace-rail__title">
-          <span class="chat-workspace-rail__eyebrow">${t("chat.workspaceFiles.workspace")}</span>
-          <strong>${t("chat.workspaceFiles.files")}</strong>
-        </div>
-        <div class="chat-workspace-rail__actions">
-          <openclaw-tooltip .content=${t("chat.workspaceFiles.refresh")}>
-            <button
-              class="btn btn--ghost btn--sm chat-workspace-rail__refresh"
-              type="button"
-              aria-label=${t("chat.workspaceFiles.refresh")}
-              ?disabled=${sessionWorkspace.loading}
-              @click=${sessionWorkspace.onRefresh}
-            >
-              ${icons.refresh}
-            </button>
-          </openclaw-tooltip>
-          <openclaw-tooltip .content=${t("chat.workspaceFiles.collapse")}>
-            <button
-              type="button"
-              class="nav-collapse-toggle chat-workspace-rail__collapse-toggle"
-              aria-label=${t("chat.workspaceFiles.collapse")}
-              aria-expanded="true"
-              @click=${sessionWorkspace.onToggleCollapsed}
-            >
-              <span class="nav-collapse-toggle__icon" aria-hidden="true"
-                >${icons.panelRightClose}</span
-              >
-            </button>
-          </openclaw-tooltip>
-        </div>
-      </div>
-      ${sessionWorkspace.list?.root
-        ? html`
-            <openclaw-tooltip .content=${sessionWorkspace.list.root}>
-              <div class="chat-workspace-rail__path">${sessionWorkspace.list.root}</div>
-            </openclaw-tooltip>
-          `
-        : nothing}
-      ${renderSessionSummary()}
-      ${sessionWorkspace.error
-        ? html`<div class="chat-workspace-rail__state chat-workspace-rail__state--error">
-            ${sessionWorkspace.error}
-          </div>`
-        : sessionWorkspace.loading && !hasItems
-          ? html`<div class="chat-workspace-rail__state">${t("chat.workspaceFiles.loading")}</div>`
-          : html`
-              <div class="chat-workspace-rail__scroll">
-                ${!hasSessionItems
-                  ? html`<div class="chat-workspace-rail__state">
-                      ${t("chat.workspaceFiles.empty")}
-                    </div>`
-                  : html`
-                      ${renderWorkspaceRailSection(
-                        t("chat.workspaceFiles.changed"),
-                        renderFileRows(modifiedFiles),
-                      )}
-                      ${renderWorkspaceRailSection(
-                        t("chat.workspaceFiles.read"),
-                        renderFileRows(readFiles),
-                      )}
-                      ${renderWorkspaceRailSection(
-                        t("chat.workspaceFiles.artifacts"),
-                        renderArtifactRows(),
-                      )}
-                    `}
-                ${renderWorkspaceRailSection(
-                  t("chat.workspaceFiles.browser"),
-                  browser ? renderBrowserRows() : nothing,
-                )}
-              </div>
-            `}
-    </aside>
-  `;
 }

@@ -1,452 +1,366 @@
-/* @vitest-environment jsdom */
-
-import { render } from "lit";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CostDailyEntry, UsageAggregates, UsageSessionEntry, UsageTotals } from "./types.ts";
+import { createSignal } from "solid-js";
+import { describe, expect, it, vi } from "vitest";
+import { i18n } from "../../i18n/index.ts";
+import { captureI18nStateForTesting } from "../../i18n/lib/translate.test-support.ts";
+import { flush } from "../../test-helpers/solid-settle.ts";
+import type { UsageAggregates, UsageProps, UsageSessionEntry, UsageTotals } from "./types.ts";
+import { totals } from "./usage-chart.test-support.ts";
+import { renderFilterChips, UsageInsights } from "./view-overview.tsx";
+import { mountView, text, texts, usageState } from "./view-render.test-support.ts";
+import { SessionsCard } from "./view-sessions-card.tsx";
 import {
-  renderDailyChartCompact,
-  renderCostWindowComparison,
-  renderSessionsCard,
-  renderUsageInsights,
-} from "./view-overview.ts";
+  buildAggregatesFromSessions,
+  createUsageOverview,
+  usageFixture,
+  usageTotals,
+} from "./view.test-support.ts";
 
-const totals: UsageTotals = {
-  input: 100,
-  output: 40,
-  cacheRead: 300,
-  cacheWrite: 600,
-  totalTokens: 1040,
-  totalCost: 0,
-  inputCost: 0,
-  outputCost: 0,
-  cacheReadCost: 0,
-  cacheWriteCost: 0,
-  missingCostEntries: 0,
-};
+const aggregates = buildAggregatesFromSessions([]);
+Object.assign(aggregates.messages, { total: 4, user: 2, assistant: 2 });
 
-const aggregates = {
-  messages: {
-    total: 4,
-    user: 2,
-    assistant: 2,
-    toolCalls: 0,
-    toolResults: 0,
-    errors: 0,
-  },
-  tools: {
-    totalCalls: 0,
-    uniqueTools: 0,
-    tools: [],
-  },
-  byModel: [],
-  byProvider: [],
-  byAgent: [],
-  byChannel: [],
-  daily: [],
-} as unknown as UsageAggregates;
-
-function dailyEntry(date: string, totalTokens: number, totalCost = 0): CostDailyEntry {
-  return {
-    ...totals,
-    date,
-    input: totalTokens,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens,
-    totalCost,
-  };
-}
-
-function renderDailyChart(
-  daily: CostDailyEntry[],
-  onSelectDay = vi.fn<(day: string, shiftKey: boolean) => void>(),
+function mountInsights(
+  currentTotals: () => UsageTotals,
+  currentAggregates: () => UsageAggregates,
+  throughputCostPerMin?: number,
 ) {
-  const container = document.createElement("div");
-  document.body.append(container);
-  render(
-    renderDailyChartCompact(daily, [], "tokens", "total", () => {}, onSelectDay),
-    container,
-  );
-  return {
-    container,
-    onSelectDay,
-    bars: Array.from(container.querySelectorAll<HTMLElement>(".daily-bar-wrapper")),
-  };
-}
-
-afterEach(() => {
-  document.body.replaceChildren();
-  vi.restoreAllMocks();
-});
-
-function directText(element: Element | null | undefined): string | undefined {
-  return Array.from(element?.childNodes ?? [])
-    .filter((node) => node.nodeType === Node.TEXT_NODE)
-    .map((node) => node.textContent ?? "")
-    .join("")
-    .trim();
-}
-
-function getSummaryCards(container: HTMLElement): Array<{
-  title: string | undefined;
-  value: string | undefined;
-  sub: string | undefined;
-}> {
-  return Array.from(container.querySelectorAll(".usage-summary-card")).map((card) => ({
-    title: directText(card.querySelector(".usage-summary-title")),
-    value: card.querySelector(".usage-summary-value")?.textContent?.trim(),
-    sub: card.querySelector(".usage-summary-sub")?.textContent?.trim(),
-  }));
-}
-
-describe("renderUsageInsights", () => {
-  it("includes cache writes in cache-hit-rate denominator", () => {
-    const container = document.createElement("div");
-
-    render(
-      renderUsageInsights(
-        totals,
-        aggregates,
-        {
-          durationSumMs: 0,
-          durationCount: 0,
-          avgDurationMs: 0,
-          errorRate: 0,
-        },
-        false,
-        true,
-        [],
-        1,
-        1,
-      ),
-      container,
-    );
-
-    expect(getSummaryCards(container).filter((card) => card.title === "Cache Hit Rate")).toEqual([
-      {
-        title: "Cache Hit Rate",
-        value: "30.0%",
-        sub: "300 cached · 1.0K prompt",
+  return mountView(() =>
+    UsageInsights({
+      get totals() {
+        return currentTotals();
       },
-    ]);
-  });
+      get aggregates() {
+        return currentAggregates();
+      },
+      stats: { durationCount: 0, avgDurationMs: 0, errorRate: 0, throughputCostPerMin },
+      errorHours: [],
+    }),
+  );
+}
 
-  it("shows provider cost share when cost data is available", () => {
-    const container = document.createElement("div");
-    const costTotals = { ...totals, totalCost: 10 };
-    const costAggregates = {
+describe("UsageInsights", () => {
+  it("keeps an unmeasured cache rate neutral and rates measured results", () => {
+    const [current, setCurrent] = createSignal(usageTotals(0, 0));
+    const { container } = mountInsights(current, () => aggregates);
+    for (const [input, cacheRead, label, tone] of [
+      [0, 0, "—", undefined],
+      [100, 0, "0.0%", "bad"],
+      [50, 50, "50.0%", "warn"],
+      [25, 75, "75.0%", "good"],
+    ] as const) {
+      setCurrent(usageTotals(input, 0, { cacheRead, totalTokens: input + cacheRead }));
+      flush();
+      const card = container
+        .querySelector("#usage-summary-hint-cache-hit-rate")!
+        .closest(".usage-summary-card")!;
+      expect(text(card, ".usage-summary-value")).toBe(label);
+      for (const value of ["bad", "warn", "good"]) {
+        expect(card.classList.contains("usage-summary-card--" + value)).toBe(value === tone);
+      }
+    }
+  });
+  it("identifies agents and model providers and keeps the active hint focused on refresh", async () => {
+    const used = { ...totals, totalTokens: 100, totalCost: 1 };
+    const [currentTotals, setCurrentTotals] = createSignal(totals);
+    const [currentAggregates, setCurrentAggregates] = createSignal({
       ...aggregates,
-      byProvider: [
-        {
-          provider: "openai",
-          count: 3,
-          totals: { ...totals, totalCost: 7, totalTokens: 700 },
-        },
+      byModel: [
+        { provider: "anthropic", model: "claude-opus-5.5", count: 2, totals: used },
+        { provider: "github-copilot", model: "claude-opus-5.5", count: 1, totals: used },
       ],
-    } as UsageAggregates;
-
-    render(
-      renderUsageInsights(
-        costTotals,
-        costAggregates,
-        {
-          durationSumMs: 0,
-          durationCount: 0,
-          avgDurationMs: 0,
-          errorRate: 0,
-        },
-        false,
-        true,
-        [],
-        1,
-        1,
-      ),
-      container,
-    );
-
-    const providerCard = Array.from(container.querySelectorAll(".usage-insight-card")).find(
-      (card) => card.querySelector(".usage-insight-title")?.textContent === "Top Providers",
-    );
-    expect(providerCard?.textContent).toContain("70.0% of cost");
-  });
-
-  it("omits cost shares when category totals are not day-scoped", () => {
-    const container = document.createElement("div");
-    const costTotals = { ...totals, totalCost: 1 };
-    const costAggregates = {
-      ...aggregates,
-      byProvider: [
-        {
-          provider: "openai",
-          count: 3,
-          totals: { ...totals, totalCost: 10, totalTokens: 700 },
-        },
+      byAgent: [
+        { agentId: "main", totals },
+        { agentId: "research", totals },
       ],
-    } as UsageAggregates;
-
-    render(
-      renderUsageInsights(
-        costTotals,
-        costAggregates,
-        {
-          durationSumMs: 0,
-          durationCount: 0,
-          avgDurationMs: 0,
-          errorRate: 0,
-        },
-        false,
-        false,
-        [],
-        1,
-        1,
-      ),
-      container,
-    );
-
-    expect(container.textContent).not.toContain("1000.0% of cost");
-  });
-});
-
-describe("renderDailyChartCompact", () => {
-  it("keeps day selection operable with mouse and keyboard", () => {
-    const { bars, onSelectDay } = renderDailyChart([dailyEntry("2026-05-04", 500, 0.2)]);
-
-    bars[0].dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
-    expect(onSelectDay).toHaveBeenCalledWith("2026-05-04", true);
-
-    bars[0].dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
-    expect(onSelectDay).toHaveBeenCalledWith("2026-05-04", false);
-
-    const space = new KeyboardEvent("keydown", {
-      bubbles: true,
-      cancelable: true,
-      key: " ",
-      shiftKey: true,
     });
-    bars[0].dispatchEvent(space);
-    expect(space.defaultPrevented).toBe(true);
-    expect(onSelectDay).toHaveBeenCalledWith("2026-05-04", true);
-  });
 
-  it("labels the chart scale with the selected metric", () => {
-    const container = document.createElement("div");
-    render(
-      renderDailyChartCompact(
-        [dailyEntry("2026-05-03", 500, 1), dailyEntry("2026-05-04", 1_000, 2)],
-        [],
-        "cost",
-        "total",
-        () => {},
-        () => {},
-      ),
-      container,
-    );
+    const { container } = mountInsights(currentTotals, currentAggregates);
 
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>("button.usage-summary-hint")];
+    const cacheCard = container
+      .querySelector("#usage-summary-hint-cache-hit-rate")
+      ?.closest(".usage-summary-card");
+    expect(text(cacheCard, ".usage-summary-value")).toBe("30.0%");
+    expect(text(cacheCard, ".usage-summary-sub")).toBe("300 cached · 1.0K prompt");
+    const tooltips = [...container.querySelectorAll("openclaw-tooltip")];
+    expect(buttons).toHaveLength(3);
+    expect(tooltips).toHaveLength(3);
     expect(
-      Array.from(container.querySelectorAll(".daily-chart-scale span")).map((entry) =>
-        entry.textContent?.trim(),
+      [...container.querySelectorAll(".usage-list-item .agent-row-chip")].map((chip) =>
+        chip.getAttribute("data-agent-id"),
       ),
-    ).toEqual(["$2.00", "$1.00", "$0.00"]);
-    expect(container.querySelector(".daily-chart-scale-badge")).toBeNull();
-  });
+    ).toEqual(["main", "research"]);
+    const subs = [...container.querySelectorAll(".usage-list-item")]
+      .filter((item) => item.querySelector(".usage-list-label")?.textContent === "claude-opus-5.5")
+      .map((item) => item.querySelector(".usage-list-sub")?.textContent ?? "");
+    expect(subs).toHaveLength(2);
+    expect(subs[0]).toMatch(/^Anthropic · /u);
+    expect(subs[1]).not.toMatch(/^Anthropic · /u);
 
-  it("labels the true midpoint of a compressed chart scale", () => {
-    const container = document.createElement("div");
-    render(
-      renderDailyChartCompact(
-        [dailyEntry("2026-05-03", 500, 1), dailyEntry("2026-05-04", 1_000, 100)],
-        [],
-        "cost",
-        "total",
-        () => {},
-        () => {},
-      ),
-      container,
-    );
+    for (const button of buttons) {
+      expect([
+        button.type,
+        button.hasAttribute("title"),
+        Boolean(button.getAttribute("aria-label")),
+      ]).toEqual(["button", false, true]);
+    }
+    for (const tooltip of tooltips) {
+      const button = tooltip.querySelector<HTMLButtonElement>("button.usage-summary-hint");
+      const content = tooltip.querySelector('[slot="content"]');
+      expect(buttons).toContain(button);
+      expect(content).not.toBeNull();
+      expect(button?.getAttribute("aria-label")).not.toBe(content?.textContent);
+    }
 
-    expect(
-      Array.from(container.querySelectorAll(".daily-chart-scale span")).map((entry) =>
-        entry.textContent?.trim(),
-      ),
-    ).toEqual(["$100.00", "$25.00", "$0.00"]);
-    expect(container.querySelector(".daily-chart-scale-badge")?.textContent?.trim()).toBe("√");
-  });
+    await Promise.all(tooltips.map((tooltip) => tooltip.updateComplete));
+    const button = buttons[0]!;
+    const tooltip = button.closest("openclaw-tooltip")!;
+    button.click();
+    await tooltip.updateComplete;
+    const popup = tooltip.shadowRoot?.querySelector(".tooltip-surface[popover]");
+    expect(popup).toBeTruthy();
+    expect(document.activeElement).toBe(button);
 
-  it("preserves sub-cent values in chart scale labels", () => {
-    const container = document.createElement("div");
-    render(
-      renderDailyChartCompact(
-        [dailyEntry("2026-05-03", 500, 0.004), dailyEntry("2026-05-04", 1_000, 0.008)],
-        [],
-        "cost",
-        "total",
-        () => {},
-        () => {},
-      ),
-      container,
-    );
-
-    expect(
-      Array.from(container.querySelectorAll(".daily-chart-scale span")).map((entry) =>
-        entry.textContent?.trim(),
-      ),
-    ).toEqual(["$0.0080", "$0.0040", "$0.00"]);
-  });
-
-  it("normalizes a nonzero micro-cost bar to the labeled maximum", () => {
-    const container = document.createElement("div");
-    const microCostDay = {
-      ...dailyEntry("2026-05-04", 1_000, 0.00001),
-      inputCost: 0.000004,
-      outputCost: 0.000006,
-    };
-    render(
-      renderDailyChartCompact(
-        [microCostDay],
-        [],
-        "cost",
-        "by-type",
-        () => {},
-        () => {},
-      ),
-      container,
-    );
-
-    expect(
-      Array.from(container.querySelectorAll(".daily-chart-scale span")).map((entry) =>
-        entry.textContent?.trim(),
-      ),
-    ).toEqual(["$0.000010", "$0.000005", "$0.00"]);
-    expect(container.querySelector<HTMLElement>(".daily-bar")?.style.height).toBe("200px");
-    expect(container.querySelector(".daily-bar-total")?.textContent?.trim()).toBe("$0.000010");
-    const tooltip = container.querySelector<HTMLElement & { content: string }>("openclaw-tooltip");
-    expect(tooltip?.content).toContain("$0.000010");
-    expect(tooltip?.content).toContain("Output $0.000006");
-    expect(tooltip?.content).toContain("Input $0.000004");
-    expect(container.querySelector(".daily-chart-scale-badge")).toBeNull();
-  });
-
-  it("reserves the totals row when dense ranges hide bar totals", () => {
-    const container = document.createElement("div");
-    const daily = Array.from({ length: 15 }, (_, index) =>
-      dailyEntry(`2026-05-${String(index + 1).padStart(2, "0")}`, 1_000, index + 1),
-    );
-    render(
-      renderDailyChartCompact(
-        daily,
-        [],
-        "cost",
-        "total",
-        () => {},
-        () => {},
-      ),
-      container,
-    );
-
-    expect(container.querySelectorAll(".daily-bar-total--placeholder")).toHaveLength(15);
-  });
-});
-
-describe("renderCostWindowComparison", () => {
-  it("shows the selected range and shorter calendar periods", () => {
-    const container = document.createElement("div");
-    render(
-      renderCostWindowComparison(
-        [
-          dailyEntry("2026-06-01", 100, 1),
-          dailyEntry("2026-06-25", 400, 4),
-          dailyEntry("2026-07-01", 500, 5),
-        ],
-        "2026-06-01",
-        "2026-07-01",
-      ),
-      container,
-    );
-
-    const cards = Array.from(container.querySelectorAll(".cost-window-card")).map((card) => ({
-      label: card.querySelector(".cost-window-card__label")?.textContent?.trim(),
-      value: card.querySelector(".cost-window-card__value")?.textContent?.trim(),
+    setCurrentTotals((current) => ({ ...current, totalCost: 12 }));
+    setCurrentAggregates((current) => ({
+      ...current,
+      messages: { ...current.messages, total: 8 },
     }));
-    expect(cards).toEqual([
-      { label: "Selected Range", value: "$10.00" },
-      { label: "Jul 1", value: "$5.00" },
-      { label: "Last 7 days", value: "$9.00" },
-      { label: "Last 30 days", value: "$9.00" },
-    ]);
-  });
-
-  it("preserves sub-cent totals and daily averages", () => {
-    const container = document.createElement("div");
-    render(
-      renderCostWindowComparison(
-        [dailyEntry("2026-07-01", 300, 0.003)],
-        "2026-06-02",
-        "2026-07-01",
-      ),
-      container,
+    flush();
+    expect(container.querySelector("#usage-summary-hint-throughput")).toBe(button);
+    expect(button.closest("openclaw-tooltip")).toBe(tooltip);
+    expect(tooltip.shadowRoot?.querySelector(".tooltip-surface[popover]")).toBe(popup);
+    expect(document.activeElement).toBe(button);
+    const messagesCard = [...container.querySelectorAll(".usage-summary-card")].find(
+      (card) => card.querySelector(".usage-summary-title")?.textContent === "Messages",
     );
-
-    const range = container.querySelector(".cost-window-card--range");
-    expect(range?.querySelector(".cost-window-card__value")?.textContent?.trim()).toBe("$0.0030");
-    expect(range?.querySelector(".cost-window-card__meta")?.textContent).toContain("$0.0001 / day");
+    expect(text(messagesCard ?? null, ".usage-summary-value")).toBe("8");
+  });
+  it("labels usage without a known price as unpriced, never free", () => {
+    const unpriced = { ...totals, totalCost: 0, missingCostEntries: 3 };
+    const { container } = mountInsights(
+      () => unpriced,
+      () => ({ ...aggregates, byProvider: [{ provider: "ollama", count: 1, totals: unpriced }] }),
+      0,
+    );
+    const provider = [...container.querySelectorAll(".usage-list-item")].find((item) =>
+      item.textContent?.toLowerCase().includes("ollama"),
+    );
+    expect(text(provider, ".usage-list-value")).toContain("Unpriced");
+    expect(provider?.textContent).not.toContain("$0.00");
+    const throughput = container
+      .querySelector("#usage-summary-hint-throughput")
+      ?.closest(".usage-summary-card");
+    expect(text(throughput, ".usage-summary-sub")).toBe("Unpriced");
   });
 });
 
-describe("renderSessionsCard", () => {
-  const noop = () => {};
+it("preserves filter-chip order, session-only title, labels, and clear callbacks", () => {
+  const onClearDays = vi.fn();
+  const onClearSessions = vi.fn();
+  const props = usageFixture(
+    {},
+    {
+      selectedDays: ["2026-08-01"],
+      selectedSessions: ["agent:main:usage"],
+    },
+  );
+  Object.assign(props.callbacks.filters, { onClearDays, onClearSessions });
+  const { container } = mountView(() =>
+    renderFilterChips(
+      [{ key: "agent:main:usage", label: "Usage thread" } as UsageSessionEntry],
+      props,
+    ),
+  );
 
-  it("sorts cost by the selected day values when day filters are active", () => {
-    const container = document.createElement("div");
-    const sessions: UsageSessionEntry[] = [
-      {
-        key: "all-time-winner",
-        label: "All time winner",
-        updatedAt: 2,
-        usage: {
-          ...totals,
-          totalCost: 100,
-          totalTokens: 100,
-          dailyBreakdown: [{ date: "2026-02-05", cost: 1, tokens: 1 }],
-        },
-      } as UsageSessionEntry,
-      {
-        key: "day-winner",
-        label: "Day winner",
-        updatedAt: 1,
-        usage: {
-          ...totals,
-          totalCost: 50,
-          totalTokens: 50,
-          dailyBreakdown: [{ date: "2026-02-05", cost: 10, tokens: 10 }],
-        },
-      } as UsageSessionEntry,
-    ];
+  const chips = [...container.querySelectorAll<HTMLElement>(".filter-chip")];
+  expect(chips.map((chip) => chip.querySelector("button")?.getAttribute("aria-label"))).toEqual([
+    "Remove days filter",
+    "Remove session filter",
+  ]);
+  expect(chips.map((chip) => chip.getAttribute("title"))).toEqual([null, "Usage thread"]);
+  chips.forEach((chip) => chip.querySelector<HTMLButtonElement>("button")?.click());
+  expect(onClearDays).toHaveBeenCalledOnce();
+  expect(onClearSessions).toHaveBeenCalledOnce();
+});
 
-    render(
-      renderSessionsCard(
-        sessions,
-        [],
-        ["2026-02-05"],
-        false,
-        "cost",
-        "desc",
-        [],
-        "all",
-        noop,
-        noop,
-        noop,
-        noop,
-        [],
-        sessions.length,
-        noop,
-      ),
-      container,
+it("shows a count without exposing routing keys for a multiple-session filter", () => {
+  const props = usageFixture({}, { selectedSessions: ["agent:main:first", "agent:main:second"] });
+  const { container } = mountView(() => renderFilterChips([], props));
+
+  const chip = container.querySelector(".filter-chip");
+  expect(chip?.textContent).toContain("Session: 2 sessions");
+  expect(chip?.getAttribute("title")).toBeNull();
+});
+
+describe("SessionsCard", () => {
+  const session = (key: string, tokens = 100): UsageSessionEntry => ({
+    key,
+    label: key,
+    agentId: "main",
+    usage: { ...totals, totalTokens: tokens },
+  });
+  const mountSessions = (
+    sessions: () => UsageSessionEntry[],
+    usage: UsageProps,
+    totalSessions = 2,
+    overview?: UsageProps["data"]["sessionPage"],
+  ) =>
+    mountView(() =>
+      SessionsCard({
+        get sessions() {
+          return sessions();
+        },
+        get selectedRows() {
+          return usage.data.overview?.selectedRows ?? [];
+        },
+        usage,
+        totalSessions,
+        overview,
+      }),
     );
 
-    const titles = Array.from(container.querySelectorAll(".session-bar-title")).map((el) =>
-      el.textContent?.trim(),
+  it("preserves sort focus while waiting for the server to reorder rows", () => {
+    const { usage, onChange } = usageState();
+    const [sessions, setSessions] = createSignal([session("Alpha"), session("Beta")]);
+    const { container } = mountSessions(sessions, usage);
+    const select = container.querySelector<HTMLSelectElement>(".sessions-sort select")!;
+    select.focus();
+    select.value = "cost";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(onChange).toHaveBeenCalledWith({ sessionSort: "cost" });
+    expect(text(container, ".session-bar-title")).toBe("Alpha");
+    setSessions([session("Beta"), session("Alpha")]);
+    flush();
+    expect(text(container, ".session-bar-title")).toBe("Beta");
+    expect(container.querySelector(".sessions-sort select")).toBe(select);
+    expect(document.activeElement).toBe(select);
+  });
+
+  it("updates retained rows and shift selection across selection, mode, and roster changes", () => {
+    const [sessions, setSessions] = createSignal([session("Alpha"), session("Beta")]);
+    const { base, usage, setDisplay, setFilters } = usageState({}, (data) => ({
+      ...data,
+      overview: createUsageOverview({ selectedRows: sessions() }),
+    }));
+    const onSelectSession = vi.fn();
+    usage.callbacks.details.onSelectSession = onSelectSession;
+    const { container } = mountSessions(sessions, usage);
+    const first = container.querySelector<HTMLButtonElement>(".session-bar-selection")!;
+    first.focus();
+
+    setFilters({ ...base.filters, selectedSessions: ["Alpha"] });
+    setDisplay({ ...base.display, chartMode: "cost" });
+    flush();
+    expect(container.querySelector(".session-bar-selection")).toBe(first);
+    expect(document.activeElement).toBe(first);
+    expect(first.getAttribute("aria-pressed")).toBe("true");
+    const values = [...container.querySelectorAll(".session-bar-value")];
+    expect(values).toHaveLength(4);
+    expect(values.every((value) => value.textContent?.startsWith("$"))).toBe(true);
+
+    setSessions([session("Beta"), { ...session("Alpha", 250), label: "Renamed", channel: "web" }]);
+    setDisplay(base.display);
+    flush();
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>(".session-bar-selection")];
+    expect(buttons[1]).toBe(first);
+    expect(text(first, ".session-bar-title")).toBe("Renamed");
+    expect(text(first, ".session-bar-meta")).toContain("web");
+    expect(text(first.closest(".session-bar-row"), ".session-bar-value")).toBe("250");
+    first.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true }));
+    expect(onSelectSession).toHaveBeenLastCalledWith("Alpha", true, ["Beta", "Alpha"]);
+  });
+
+  it("keeps metadata and usage labels localized without replacing a row", async () => {
+    const restoreI18n = captureI18nStateForTesting();
+    const entry = session("Alpha");
+    const sessionUsage = entry.usage!;
+    sessionUsage.durationMs = 60_000;
+    const { base, usage, setDisplay } = usageState();
+    const overview = createUsageOverview({
+      total: 1,
+      tableSessionCount: 1,
+      tableTotals: {
+        tokens: sessionUsage.totalTokens,
+        cost: sessionUsage.totalCost,
+        errors: 0,
+      },
+    });
+    try {
+      await i18n.setLocale("en");
+      const { container } = mountView(() =>
+        SessionsCard({ sessions: [entry], selectedRows: [], usage, overview, totalSessions: 1 }),
+      );
+      const row = container.querySelector(".session-bar-row");
+      const value = () => text(row, ".session-bar-value");
+      expect(text(row, ".session-bar-meta")).toContain("1m");
+      const englishValue = value();
+      await i18n.setLocale("de");
+      flush();
+      expect(container.querySelector(".session-bar-row")).toBe(row);
+      const germanMinute = new Intl.NumberFormat("de", {
+        style: "unit",
+        unit: "minute",
+        unitDisplay: "narrow",
+      }).format(1);
+      expect(text(row, ".session-bar-meta")).toContain(germanMinute);
+      expect(value()).toBe(englishValue);
+      setDisplay({ ...base.display, chartMode: "cost" });
+      flush();
+      expect(value()).toBe(
+        new Intl.NumberFormat(i18n.getLocale(), {
+          style: "currency",
+          currency: "USD",
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format(0),
+      );
+      await i18n.setLocale("en");
+      flush();
+      expect(container.querySelector(".session-bar-row")).toBe(row);
+      expect(value()).toBe(
+        new Intl.NumberFormat(i18n.getLocale(), {
+          style: "currency",
+          currency: "USD",
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format(0),
+      );
+    } finally {
+      await restoreI18n();
+    }
+  });
+
+  it("renders a server page in its server order", () => {
+    const overview = createUsageOverview({
+      total: 2,
+      tableSessionCount: 100,
+      tableTotals: { tokens: 50000, cost: 100, errors: 7 },
+    });
+    const usage = usageFixture({ overview });
+    const { container } = mountView(() =>
+      SessionsCard({
+        sessions: [session("B"), session("A")],
+        selectedRows: [],
+        usage,
+        overview,
+        totalSessions: 2,
+      }),
     );
-    expect(titles.slice(0, 2)).toEqual(["Day winner", "All time winner"]);
+    expect(texts(container, ".session-bar-title", false)).toEqual(["B", "A"]);
+  });
+
+  it("leads with the top ten sessions and expands to the full page on request", () => {
+    const sessions = Array.from({ length: 12 }, (_, index) => session(`S${index + 1}`));
+    const overview = createUsageOverview({ total: 12, tableSessionCount: 12 });
+    const { container } = mountSessions(() => sessions, usageFixture({ overview }), 12, overview);
+    const rows = () => container.querySelectorAll(".session-bar-row").length;
+    expect(rows()).toBe(10);
+    const toggle = container.querySelector<HTMLButtonElement>(".sessions-show-all")!;
+    expect(toggle.textContent?.trim()).toBe("Show all 12");
+    toggle.click();
+    flush();
+    expect(rows()).toBe(12);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
   });
 });

@@ -1,13 +1,7 @@
-// Discord plugin module implements preflight audio behavior.
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 import { getFileExtension } from "openclaw/plugin-sdk/media-mime";
-import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
+import { createChannelPreflightAudio } from "openclaw/plugin-sdk/media-understanding-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
-
-const loadDiscordPreflightAudioRuntime = createLazyRuntimeModule(
-  () => import("./preflight-audio.runtime.js"),
-);
 
 type DiscordAudioAttachment = {
   content_type?: string;
@@ -34,93 +28,80 @@ function inferAudioAttachmentMime(attachment: DiscordAudioAttachment): string | 
   if (contentType?.startsWith("audio/")) {
     return contentType;
   }
-  if (
-    typeof attachment.duration_secs === "number" ||
-    typeof normalizeOptionalString(attachment.waveform) === "string"
-  ) {
+  if (typeof normalizeOptionalString(attachment.waveform) === "string") {
+    return "audio/ogg";
+  }
+  const definitiveVisual =
+    contentType?.startsWith("video/") === true || contentType?.startsWith("image/") === true;
+  if (!definitiveVisual && typeof attachment.duration_secs === "number") {
     return "audio/ogg";
   }
   const ext = getFileExtension(attachment.filename ?? attachment.url);
   return ext ? AUDIO_ATTACHMENT_MIME_BY_EXT.get(ext) : undefined;
 }
 
-function collectAudioAttachments(
-  attachments: DiscordAudioAttachment[] | undefined,
-): DiscordAudioAttachment[] {
-  if (!Array.isArray(attachments)) {
-    return [];
-  }
-  return attachments.filter(
-    (att) => normalizeOptionalString(att.url) && inferAudioAttachmentMime(att),
-  );
-}
+const discordPreflightAudio = createChannelPreflightAudio({
+  channel: "discord",
+  isAudio: (attachment: DiscordAudioAttachment) =>
+    Boolean(normalizeOptionalString(attachment.url) && inferAudioAttachmentMime(attachment)),
+});
+
+export const sendDiscordPreflightAudioTranscriptEcho =
+  discordPreflightAudio.send.bind(discordPreflightAudio);
 
 export async function resolveDiscordPreflightAudioMentionContext(params: {
   message: {
     attachments?: DiscordAudioAttachment[];
     content?: string;
   };
-  isDirectMessage: boolean;
+  chatType: "direct" | "group" | "channel";
+  sessionKey: string;
   shouldRequireMention: boolean;
   mentionRegexes: RegExp[];
   cfg: OpenClawConfig;
   abortSignal?: AbortSignal;
-}): Promise<{
-  hasAudioAttachment: boolean;
-  hasTypedText: boolean;
-  transcript?: string;
-}> {
-  const audioAttachments = collectAudioAttachments(params.message.attachments);
+}) {
+  const audioAttachments = Array.isArray(params.message.attachments)
+    ? params.message.attachments.filter(discordPreflightAudio.isAudio)
+    : [];
   const hasAudioAttachment = audioAttachments.length > 0;
   const hasTypedText = Boolean(params.message.content?.trim());
   const needsPreflightTranscription =
     hasAudioAttachment &&
-    // `baseText` includes media placeholders; gate on typed text only.
     !hasTypedText &&
-    (params.isDirectMessage || (params.shouldRequireMention && params.mentionRegexes.length > 0));
+    (params.chatType === "direct" ||
+      (params.shouldRequireMention && params.mentionRegexes.length > 0));
 
   let transcript: string | undefined;
   if (needsPreflightTranscription) {
     if (params.abortSignal?.aborted) {
       return {
-        hasAudioAttachment,
         hasTypedText,
       };
     }
-    try {
-      const { transcribeFirstAudio } = await loadDiscordPreflightAudioRuntime();
-      if (params.abortSignal?.aborted) {
-        return {
-          hasAudioAttachment,
-          hasTypedText,
-        };
-      }
-      const audioUrls = audioAttachments
-        .map((att) => att.url)
-        .map((url) => normalizeOptionalString(url))
-        .filter((url): url is string => Boolean(url));
-      if (audioUrls.length > 0) {
-        transcript = await transcribeFirstAudio({
+    const media = audioAttachments.flatMap((attachment) => {
+      const url = normalizeOptionalString(attachment.url);
+      return url ? [{ url, contentType: inferAudioAttachmentMime(attachment) }] : [];
+    });
+    if (media.length > 0) {
+      transcript = await discordPreflightAudio.resolve({
+        request: {
           ctx: {
-            MediaUrls: audioUrls,
-            MediaTypes: audioAttachments
-              .map((att) => inferAudioAttachmentMime(att))
-              .filter((contentType): contentType is string => Boolean(contentType)),
+            media,
+            Provider: "discord",
+            Surface: "discord",
+            ChatType: params.chatType,
+            SessionKey: params.sessionKey,
           },
           cfg: params.cfg,
           agentDir: undefined,
-        });
-        if (params.abortSignal?.aborted) {
-          transcript = undefined;
-        }
-      }
-    } catch (err) {
-      logVerbose(`discord: audio preflight transcription failed: ${String(err)}`);
+        },
+        abortSignal: params.abortSignal,
+      });
     }
   }
 
   return {
-    hasAudioAttachment,
     hasTypedText,
     transcript,
   };

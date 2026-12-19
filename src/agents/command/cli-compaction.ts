@@ -1,86 +1,116 @@
-/**
- * CLI turn compaction lifecycle.
- *
- * This module decides when CLI-backed sessions need context compaction, chooses
- * native harness or context-engine compaction, and records resulting session state.
- */
-import type { SessionEntry } from "../../config/sessions/types.js";
-import type { AgentCompactionMode } from "../../config/types.agent-defaults.js";
+import { coerceErrorMessage } from "@openclaw/normalization-core/error-coercion";
+import { floorPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import { readSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
+import { composeSessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
+import { resolveFreshSessionTotalTokens, type SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { buildGenericCliContextEngineHostSupport } from "../../context-engine/host-compat.js";
-import { ensureContextEnginesInitialized as ensureContextEnginesInitializedImpl } from "../../context-engine/init.js";
-import { resolveContextEngine as resolveContextEngineImpl } from "../../context-engine/registry.js";
+import { ensureContextEnginesInitialized } from "../../context-engine/init.js";
+import { resolveContextEngine } from "../../context-engine/registry.js";
 import { buildContextEngineRuntimeSettings } from "../../context-engine/runtime-settings.js";
 import type { ContextEngine } from "../../context-engine/types.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { getCurrentPluginMetadataSnapshot } from "../../plugins/current-plugin-metadata-snapshot.js";
+import { withPluginRuntimeGenerationScope } from "../../plugins/runtime/generation-scope.js";
+import { runWithAsyncWorkResources } from "../../shared/async-work-resources.js";
+import { AsyncWorkScope, captureAsyncWorkTracker } from "../../shared/async-work-scope.js";
 import type { SkillSnapshot } from "../../skills/types.js";
-import { createPreparedEmbeddedAgentSettingsManager as createPreparedEmbeddedAgentSettingsManagerImpl } from "../agent-project-settings.js";
-import { OPENCLAW_AGENT_RUNTIME_ID } from "../agent-runtime-id.js";
-import { normalizeOptionalAgentRuntimeId } from "../agent-runtime-id.js";
+import { createPreparedEmbeddedAgentSettingsManager } from "../agent-project-settings.js";
+import { OPENCLAW_AGENT_RUNTIME_ID, normalizeOptionalAgentRuntimeId } from "../agent-runtime-id.js";
+import { resolveCliBackendConfig } from "../cli-backends.js";
+import { clearCliSessionInStore } from "../cli-session-store.js";
+import { exceedsContextWindow } from "../context-pressure.js";
 import {
-  applyAgentAutoCompactionGuard as applyAgentAutoCompactionGuardImpl,
-  resolveEffectiveCompactionMode,
-} from "../agent-settings.js";
-import { resolveCliBackendConfig as resolveCliBackendConfigImpl } from "../cli-backends.js";
-import { classifyCompactionReason } from "../embedded-agent-runner/compact-reasons.js";
+  isBenignCompactionSkipReason,
+  isBenignCompactionSkipResult,
+} from "../embedded-agent-runner/compact-reasons.js";
+import type { QueuedCompactionHostOptions } from "../embedded-agent-runner/compact.types.js";
 import { buildEmbeddedCompactionRuntimeContext } from "../embedded-agent-runner/compaction-runtime-context.js";
 import {
   compactContextEngineWithSafetyTimeout,
-  compactWithSafetyTimeout,
   resolveCompactionTimeoutMs,
 } from "../embedded-agent-runner/compaction-safety-timeout.js";
-import { runContextEngineMaintenance as runContextEngineMaintenanceImpl } from "../embedded-agent-runner/context-engine-maintenance.js";
-import { shouldPreemptivelyCompactBeforePrompt as shouldPreemptivelyCompactBeforePromptImpl } from "../embedded-agent-runner/run/preemptive-compaction.js";
-import { resolveLiveToolResultMaxChars as resolveLiveToolResultMaxCharsImpl } from "../embedded-agent-runner/tool-result-truncation.js";
+import {
+  acceptCompactionSuccessor,
+  type AcceptedCompactionSuccessor,
+} from "../embedded-agent-runner/compaction-successor.js";
+import { runContextEngineMaintenance } from "../embedded-agent-runner/context-engine-maintenance.js";
+import { attachCompactionAccountingRecorder } from "../embedded-agent-runner/run/compaction-accounting-bridge.js";
+import { shouldPreemptivelyCompactBeforePrompt } from "../embedded-agent-runner/run/preemptive-compaction.js";
+import { resolveLiveToolResultMaxChars } from "../embedded-agent-runner/tool-result-truncation.js";
 import type { EmbeddedAgentCompactResult } from "../embedded-agent-runner/types.js";
 import { isRecoverableNativeHarnessBindingFailure } from "../harness/compaction-recovery.js";
-import { maybeCompactAgentHarnessSession as maybeCompactAgentHarnessSessionImpl } from "../harness/compaction.js";
-import { ensureSelectedAgentHarnessPlugin as ensureSelectedAgentHarnessPluginImpl } from "../harness/runtime-plugin.js";
-import type { AgentMessage } from "../runtime/index.js";
+import { maybeCompactAgentHarnessSession } from "../harness/compaction.js";
+import { retainAgentHarnessCompactionSource } from "../harness/host-source-authority.js";
+import { ensureSelectedAgentHarnessPlugin } from "../harness/runtime-plugin.js";
+import { acquireAgentRunPreparedModelRuntime } from "../prepared-model-runtime.js";
+import type { PreparedModelRuntimePluginGeneration } from "../prepared-model-runtime.types.js";
 import { SessionManager } from "../sessions/session-manager.js";
-import {
-  clearCliSessionInStore as clearCliSessionInStoreImpl,
-  recordCliCompactionInStore as recordCliCompactionInStoreImpl,
-} from "./session-store.js";
+import { recordCliCompactionInStore } from "./session-store.js";
+
+type CliCompactionContext = {
+  sessionAgentId: string;
+  cfg: OpenClawConfig;
+  sessionKey: string;
+  workspaceDir: string;
+  cwd?: string;
+  agentDir: string;
+  provider: string;
+  model: string;
+  cliBackendId?: string;
+  skillsSnapshot?: SkillSnapshot;
+  messageChannel?: string;
+  agentAccountId?: string;
+  senderIsOwner?: boolean;
+  thinkLevel?: Parameters<typeof buildEmbeddedCompactionRuntimeContext>[0]["thinkLevel"];
+  extraSystemPrompt?: string;
+};
+
+type CliCompactionRuntimeContextParams = CliCompactionContext & {
+  authProfileId?: string;
+  harnessRuntime?: string;
+  modelSelectionLocked?: boolean;
+  currentTokenCount: number;
+  contextTokenBudget: number;
+  trigger: string;
+};
+
+function buildCliCompactionParams(params: CliCompactionContext) {
+  return {
+    agentId: params.sessionAgentId,
+    config: params.cfg,
+    sessionKey: params.sessionKey,
+    workspaceDir: params.workspaceDir,
+    cwd: params.cwd,
+    agentDir: params.agentDir,
+    provider: params.provider,
+    model: params.model,
+    skillsSnapshot: params.skillsSnapshot,
+    messageChannel: params.messageChannel,
+    agentAccountId: params.agentAccountId,
+    senderIsOwner: params.senderIsOwner,
+    thinkLevel: params.thinkLevel,
+    extraSystemPrompt: params.extraSystemPrompt,
+  };
+}
+
+function buildCliCompactionRuntimeContext(params: CliCompactionRuntimeContextParams) {
+  return {
+    ...buildEmbeddedCompactionRuntimeContext({
+      ...buildCliCompactionParams(params),
+      messageProvider: params.messageChannel,
+      authProfileId: params.authProfileId,
+      modelId: params.model,
+      harnessRuntime: params.harnessRuntime,
+      modelSelectionLocked: params.modelSelectionLocked,
+    }),
+    currentTokenCount: params.currentTokenCount,
+    tokenBudget: params.contextTokenBudget,
+    trigger: params.trigger,
+  };
+}
 
 const CODEX_APP_SERVER_OWNS_AUTO_COMPACTION_REASON = "codex app-server owns automatic compaction";
-
-type SessionManagerLike = ReturnType<typeof SessionManager.open>;
-type SettingsManagerLike = {
-  getCompactionReserveTokens: () => number;
-  getCompactionKeepRecentTokens: () => number;
-  applyOverrides: (overrides: {
-    compaction: {
-      reserveTokens?: number;
-      keepRecentTokens?: number;
-    };
-  }) => void;
-  setCompactionEnabled?: (enabled: boolean) => void;
-};
-type CliCompactionDeps = {
-  openSessionManager: (sessionFile: string) => SessionManagerLike;
-  ensureContextEnginesInitialized: () => void;
-  resolveContextEngine: (cfg: OpenClawConfig) => Promise<ContextEngine>;
-  createPreparedEmbeddedAgentSettingsManager: (params: {
-    cwd: string;
-    agentDir: string;
-    cfg?: OpenClawConfig;
-    contextTokenBudget?: number;
-  }) => SettingsManagerLike | Promise<SettingsManagerLike>;
-  applyAgentAutoCompactionGuard: (params: {
-    settingsManager: SettingsManagerLike;
-    contextEngineInfo?: ContextEngine["info"];
-    compactionMode?: AgentCompactionMode;
-  }) => unknown;
-  shouldPreemptivelyCompactBeforePrompt: typeof shouldPreemptivelyCompactBeforePromptImpl;
-  resolveLiveToolResultMaxChars: typeof resolveLiveToolResultMaxCharsImpl;
-  runContextEngineMaintenance: typeof runContextEngineMaintenanceImpl;
-  ensureSelectedAgentHarnessPlugin: typeof ensureSelectedAgentHarnessPluginImpl;
-  maybeCompactAgentHarnessSession: typeof maybeCompactAgentHarnessSessionImpl;
-  clearCliSessionInStore: typeof clearCliSessionInStoreImpl;
-  resolveCliBackendConfig: typeof resolveCliBackendConfigImpl;
-  recordCliCompactionInStore: typeof recordCliCompactionInStoreImpl;
-};
 
 type NativeHarnessCliCompactionOutcome = {
   compacted: boolean;
@@ -92,91 +122,11 @@ type NativeHarnessCliCompactionOutcome = {
 type CliTranscriptCompactionOutcome = {
   compacted: boolean;
   failureReason?: string;
-};
-type CliCompactionRuntimeContextParams = {
-  sessionKey: string;
-  messageChannel?: string;
-  agentAccountId?: string;
-  authProfileId?: string;
-  workspaceDir: string;
-  cwd?: string;
-  agentDir: string;
-  cfg: OpenClawConfig;
-  skillsSnapshot?: SkillSnapshot;
-  senderIsOwner?: boolean;
-  provider: string;
-  model: string;
-  thinkLevel?: Parameters<typeof buildEmbeddedCompactionRuntimeContext>[0]["thinkLevel"];
-  extraSystemPrompt?: string;
-  currentTokenCount: number;
-  contextTokenBudget: number;
-  trigger: string;
+  accepted?: AcceptedCompactionSuccessor;
+  tokensAfter?: number;
 };
 
 const log = createSubsystemLogger("agents/cli-compaction");
-
-const cliCompactionDeps: CliCompactionDeps = {
-  openSessionManager: (sessionFile: string) => SessionManager.open(sessionFile),
-  ensureContextEnginesInitialized: ensureContextEnginesInitializedImpl,
-  resolveContextEngine: resolveContextEngineImpl,
-  createPreparedEmbeddedAgentSettingsManager: createPreparedEmbeddedAgentSettingsManagerImpl,
-  applyAgentAutoCompactionGuard: applyAgentAutoCompactionGuardImpl,
-  shouldPreemptivelyCompactBeforePrompt: shouldPreemptivelyCompactBeforePromptImpl,
-  resolveLiveToolResultMaxChars: resolveLiveToolResultMaxCharsImpl,
-  runContextEngineMaintenance: runContextEngineMaintenanceImpl,
-  ensureSelectedAgentHarnessPlugin: ensureSelectedAgentHarnessPluginImpl,
-  maybeCompactAgentHarnessSession: maybeCompactAgentHarnessSessionImpl,
-  clearCliSessionInStore: clearCliSessionInStoreImpl,
-  resolveCliBackendConfig: resolveCliBackendConfigImpl,
-  recordCliCompactionInStore: recordCliCompactionInStoreImpl,
-};
-
-/** Overrides CLI compaction dependencies for focused tests. */
-export function setCliCompactionTestDeps(overrides: Partial<typeof cliCompactionDeps>): void {
-  Object.assign(cliCompactionDeps, overrides);
-}
-
-/** Restores production CLI compaction dependencies after tests. */
-export function resetCliCompactionTestDeps(): void {
-  Object.assign(cliCompactionDeps, {
-    openSessionManager: (sessionFile: string) => SessionManager.open(sessionFile),
-    ensureContextEnginesInitialized: ensureContextEnginesInitializedImpl,
-    resolveContextEngine: resolveContextEngineImpl,
-    createPreparedEmbeddedAgentSettingsManager: createPreparedEmbeddedAgentSettingsManagerImpl,
-    applyAgentAutoCompactionGuard: applyAgentAutoCompactionGuardImpl,
-    shouldPreemptivelyCompactBeforePrompt: shouldPreemptivelyCompactBeforePromptImpl,
-    resolveLiveToolResultMaxChars: resolveLiveToolResultMaxCharsImpl,
-    runContextEngineMaintenance: runContextEngineMaintenanceImpl,
-    ensureSelectedAgentHarnessPlugin: ensureSelectedAgentHarnessPluginImpl,
-    maybeCompactAgentHarnessSession: maybeCompactAgentHarnessSessionImpl,
-    clearCliSessionInStore: clearCliSessionInStoreImpl,
-    resolveCliBackendConfig: resolveCliBackendConfigImpl,
-    recordCliCompactionInStore: recordCliCompactionInStoreImpl,
-  });
-}
-
-function resolvePositiveInteger(value: number | undefined): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    return undefined;
-  }
-  return Math.floor(value);
-}
-
-function getSessionBranchMessages(sessionManager: SessionManagerLike): AgentMessage[] {
-  return sessionManager
-    .getBranch()
-    .flatMap((entry) =>
-      entry.type === "message" && typeof entry.message === "object" && entry.message !== null
-        ? [entry.message]
-        : [],
-    );
-}
-
-function resolveSessionTokenSnapshot(sessionEntry: SessionEntry | undefined): number | undefined {
-  return resolvePositiveInteger(
-    sessionEntry?.totalTokensFresh === false ? undefined : sessionEntry?.totalTokens,
-  );
-}
 
 function isNativeHarnessCompactionSession(
   sessionEntry: SessionEntry | undefined,
@@ -194,516 +144,500 @@ function isNativeHarnessCompactionSession(
   );
 }
 
-function isUnsupportedNativeHarnessCompaction(
-  result: EmbeddedAgentCompactResult | undefined,
-): boolean {
-  return result?.ok === false && result.failure?.reason === "unsupported_harness_compaction";
-}
+export async function runCliTurnCompactionLifecycle(
+  input: CliCompactionContext & {
+    sessionId: string;
+    sessionEntry: SessionEntry | undefined;
+    sessionStore?: Record<string, SessionEntry>;
+    storePath?: string;
+    pluginGeneration?: PreparedModelRuntimePluginGeneration;
+    abortSignal?: AbortSignal;
+  },
+  host: QueuedCompactionHostOptions,
+): Promise<SessionEntry | undefined> {
+  const storePath = input.storePath;
+  const contextTokenBudget = floorPositiveFiniteNumber(input.sessionEntry?.contextTokens);
+  if (!storePath || !contextTokenBudget) {
+    return input.sessionEntry;
+  }
 
-function isBenignCliCompactionNoopReason(reason: string | undefined): boolean {
-  const classification = classifyCompactionReason(reason);
-  return classification === "below_threshold" || classification === "already_compacted_recently";
-}
-
-function isIntentionalNativeAutoCompactionSkip(
-  result: EmbeddedAgentCompactResult | undefined,
-): boolean {
-  return (
-    result?.ok === true &&
-    !result.compacted &&
-    result.reason === CODEX_APP_SERVER_OWNS_AUTO_COMPACTION_REASON
-  );
-}
-
-function readAgentIdFromSessionKey(sessionKey: string): string | undefined {
-  const parts = sessionKey.trim().split(":");
-  return parts[0] === "agent" && parts[1]?.trim() ? parts[1].trim() : undefined;
-}
-
-function buildCliCompactionRuntimeContext(params: CliCompactionRuntimeContextParams) {
-  return {
-    ...buildEmbeddedCompactionRuntimeContext({
-      sessionKey: params.sessionKey,
-      messageChannel: params.messageChannel,
-      messageProvider: params.messageChannel,
-      agentAccountId: params.agentAccountId,
-      authProfileId: params.authProfileId,
-      workspaceDir: params.workspaceDir,
-      cwd: params.cwd,
-      agentDir: params.agentDir,
-      config: params.cfg,
-      skillsSnapshot: params.skillsSnapshot,
-      senderIsOwner: params.senderIsOwner,
-      provider: params.provider,
-      modelId: params.model,
-      thinkLevel: params.thinkLevel,
-      extraSystemPrompt: params.extraSystemPrompt,
-    }),
-    currentTokenCount: params.currentTokenCount,
-    tokenBudget: params.contextTokenBudget,
-    trigger: params.trigger,
-  };
-}
-
-async function compactCliTranscript(params: {
-  contextEngine: ContextEngine;
-  sessionId: string;
-  sessionKey: string;
-  sessionFile: string;
-  sessionManager: SessionManagerLike;
-  cfg: OpenClawConfig;
-  workspaceDir: string;
-  cwd?: string;
-  agentDir: string;
-  provider: string;
-  model: string;
-  contextTokenBudget: number;
-  currentTokenCount: number;
-  skillsSnapshot?: SkillSnapshot;
-  messageChannel?: string;
-  agentAccountId?: string;
-  authProfileId?: string;
-  senderIsOwner?: boolean;
-  thinkLevel?: Parameters<typeof buildEmbeddedCompactionRuntimeContext>[0]["thinkLevel"];
-  extraSystemPrompt?: string;
-  bestEffortMaintenance?: boolean;
-}): Promise<CliTranscriptCompactionOutcome> {
-  const runtimeContext = buildCliCompactionRuntimeContext({
-    sessionKey: params.sessionKey,
-    messageChannel: params.messageChannel,
-    agentAccountId: params.agentAccountId,
-    authProfileId: params.authProfileId,
-    workspaceDir: params.workspaceDir,
-    cwd: params.cwd,
-    agentDir: params.agentDir,
-    cfg: params.cfg,
-    skillsSnapshot: params.skillsSnapshot,
-    senderIsOwner: params.senderIsOwner,
-    provider: params.provider,
-    model: params.model,
-    thinkLevel: params.thinkLevel,
-    extraSystemPrompt: params.extraSystemPrompt,
-    currentTokenCount: params.currentTokenCount,
-    contextTokenBudget: params.contextTokenBudget,
-    trigger: "cli_budget",
-  });
-  const runtimeSettings = buildContextEngineRuntimeSettings({
-    contextEngineHost: buildGenericCliContextEngineHostSupport({
-      backendId: params.provider,
-      capabilities: ["compact", "maintain"],
-    }),
-    provider: params.provider,
-    requestedModel: params.model,
-    resolvedModel: params.model,
-    selectedContextEngineId: params.contextEngine.info.id,
-    contextEngineSelectionSource: "configured",
-    promptTokenBudget: params.contextTokenBudget,
-  });
-
-  let compactResult: Awaited<ReturnType<typeof params.contextEngine.compact>>;
-  try {
-    compactResult = await compactContextEngineWithSafetyTimeout(
-      params.contextEngine,
+  return await runWithAsyncWorkResources(async (onAcquired) => {
+    const sourceAuthority = host.sourceAuthority;
+    const releaseSource = retainAgentHarnessCompactionSource(sourceAuthority);
+    onAcquired({ release: releaseSource, releaseBeforeResultWhenIdle: true });
+    const operatorAuthority = sourceAuthority.operatorAuthority;
+    const assertSourceActive = sourceAuthority.assertActive;
+    const sourceSignal = operatorAuthority?.signal;
+    const abortSignal =
+      input.abortSignal && sourceSignal
+        ? AbortSignal.any([input.abortSignal, sourceSignal])
+        : (input.abortSignal ?? sourceSignal);
+    const params = { ...input, abortSignal };
+    const assertActive = composeSessionSourceAssertion(
+      [assertSourceActive, host.assertActive],
+      (assertSources) => {
+        params.abortSignal?.throwIfAborted();
+        assertSources();
+      },
+    );
+    assertActive();
+    const capturedEntry = await readSessionEntryReadOnlyInWorker(
       {
+        agentId: params.sessionAgentId,
+        sessionKey: params.sessionKey,
+        storePath,
+        readConsistency: "latest",
+      },
+      assertActive,
+    );
+    const expectedEntry = {
+      sessionId: params.sessionId,
+      lifecycleRevision: capturedEntry?.lifecycleRevision,
+      activeWriterRunId: capturedEntry?.activeWriterRunId,
+    };
+    const onCommitted = (accepted: AcceptedCompactionSuccessor) => {
+      if (params.sessionStore) {
+        params.sessionStore[params.sessionKey] = accepted.entry;
+      }
+      host.onCommitted?.(accepted);
+    };
+    const sessionManager = await SessionManager.openAsync(
+      {
+        agentId: params.sessionAgentId,
         sessionId: params.sessionId,
         sessionKey: params.sessionKey,
-        sessionFile: params.sessionFile,
-        tokenBudget: params.contextTokenBudget,
-        currentTokenCount: params.currentTokenCount,
-        force: true,
-        compactionTarget: "budget",
-        runtimeContext,
-        runtimeSettings,
+        storePath,
       },
-      resolveCompactionTimeoutMs(params.cfg),
+      undefined,
+      { compaction: true },
+      abortSignal,
     );
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    if (isBenignCliCompactionNoopReason(reason)) {
-      log.info(
-        `CLI transcript compaction skipped for ${params.provider}/${params.model}: ${reason}`,
-      );
-      return { compacted: false };
-    }
-    log.warn(`CLI transcript compaction failed for ${params.provider}/${params.model}: ${reason}`);
-    return {
-      compacted: false,
-      failureReason: reason,
-    };
-  }
-
-  if (!compactResult.compacted) {
-    const reason = compactResult.reason ?? "nothing to compact";
-    if (isBenignCliCompactionNoopReason(reason)) {
-      log.info(
-        `CLI transcript compaction skipped for ${params.provider}/${params.model}: ${reason}`,
-      );
-      return { compacted: false };
-    }
-    log.warn(
-      `CLI transcript compaction did not reduce context for ${params.provider}/${params.model}: ${reason}`,
-    );
-    return {
-      compacted: false,
-      failureReason: compactResult.reason ?? "compaction did not reduce context",
-    };
-  }
-
-  try {
-    await cliCompactionDeps.runContextEngineMaintenance({
-      contextEngine: params.contextEngine,
-      sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-      sessionFile: params.sessionFile,
-      reason: "compaction",
-      sessionManager: params.sessionManager,
-      runtimeContext,
-      runtimeSettings,
-      config: params.cfg,
-    });
-  } catch (error) {
-    if (!params.bestEffortMaintenance) {
-      throw error;
-    }
-    log.warn(
-      `CLI transcript compaction maintenance failed after fallback for ${params.provider}/${params.model}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  return { compacted: true };
-}
-
-async function compactNativeHarnessCliTranscript(params: {
-  cfg: OpenClawConfig;
-  sessionId: string;
-  sessionKey: string;
-  sessionFile: string;
-  sessionEntry: SessionEntry;
-  workspaceDir: string;
-  cwd?: string;
-  agentDir: string;
-  provider: string;
-  model: string;
-  contextTokenBudget: number;
-  currentTokenCount: number;
-  contextEngine?: ContextEngine;
-  skillsSnapshot?: SkillSnapshot;
-  messageChannel?: string;
-  agentAccountId?: string;
-  senderIsOwner?: boolean;
-  thinkLevel?: Parameters<typeof buildEmbeddedCompactionRuntimeContext>[0]["thinkLevel"];
-  extraSystemPrompt?: string;
-}): Promise<NativeHarnessCliCompactionOutcome> {
-  let result: EmbeddedAgentCompactResult | undefined;
-  try {
-    const sessionAgentId = readAgentIdFromSessionKey(params.sessionKey);
-    const nativeHarnessId = params.sessionEntry.agentHarnessId?.trim();
-    const authProfileId = params.sessionEntry.authProfileOverride?.trim() || undefined;
-    await cliCompactionDeps.ensureSelectedAgentHarnessPlugin({
-      provider: params.provider,
-      modelId: params.model,
-      config: params.cfg,
-      sessionKey: params.sessionKey,
-      workspaceDir: params.workspaceDir,
-      ...(sessionAgentId ? { agentId: sessionAgentId } : {}),
-      ...(nativeHarnessId ? { agentHarnessRuntimeOverride: nativeHarnessId } : {}),
-    });
-    result = await compactWithSafetyTimeout(
-      (abortSignal) =>
-        cliCompactionDeps.maybeCompactAgentHarnessSession({
-          sessionId: params.sessionId,
-          sessionKey: params.sessionKey,
-          sessionFile: params.sessionFile,
-          workspaceDir: params.workspaceDir,
-          cwd: params.cwd,
-          agentDir: params.agentDir,
-          config: params.cfg,
-          skillsSnapshot: params.skillsSnapshot,
-          provider: params.provider,
-          model: params.model,
-          authProfileId,
-          contextTokenBudget: params.contextTokenBudget,
-          currentTokenCount: params.currentTokenCount,
-          trigger: "budget",
-          force: true,
-          messageChannel: params.messageChannel,
-          agentAccountId: params.agentAccountId,
-          senderIsOwner: params.senderIsOwner,
-          thinkLevel: params.thinkLevel,
-          extraSystemPrompt: params.extraSystemPrompt,
-          allowGatewaySubagentBinding: true,
-          ...(params.contextEngine
-            ? {
-                contextEngine: params.contextEngine,
-                contextEngineRuntimeContext: buildCliCompactionRuntimeContext({
-                  sessionKey: params.sessionKey,
-                  messageChannel: params.messageChannel,
-                  agentAccountId: params.agentAccountId,
-                  authProfileId,
-                  workspaceDir: params.workspaceDir,
-                  cwd: params.cwd,
-                  agentDir: params.agentDir,
-                  cfg: params.cfg,
-                  skillsSnapshot: params.skillsSnapshot,
-                  senderIsOwner: params.senderIsOwner,
-                  provider: params.provider,
-                  model: params.model,
-                  thinkLevel: params.thinkLevel,
-                  extraSystemPrompt: params.extraSystemPrompt,
-                  currentTokenCount: params.currentTokenCount,
-                  contextTokenBudget: params.contextTokenBudget,
-                  trigger: "cli_native_budget",
-                }),
-              }
-            : {}),
-          ...(nativeHarnessId ? { agentHarnessId: nativeHarnessId } : {}),
-          ...(abortSignal ? { abortSignal } : {}),
-        }),
-      resolveCompactionTimeoutMs(params.cfg),
-    );
-  } catch (error) {
-    log.warn(
-      `CLI native harness compaction failed for ${params.provider}/${params.model}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return {
-      compacted: false,
-      failureReason: error instanceof Error ? error.message : String(error),
-    };
-  }
-
-  if (!result?.compacted) {
-    const reason = result?.reason ?? "nothing to compact";
-    if (isBenignCliCompactionNoopReason(reason)) {
-      log.info(
-        `CLI native harness compaction skipped for ${params.provider}/${params.model}: ${reason}`,
-      );
-      return { compacted: false };
-    }
-    if (isIntentionalNativeAutoCompactionSkip(result)) {
-      return {
-        compacted: false,
-        fallbackToContextEngine: true,
-        failureReason: CODEX_APP_SERVER_OWNS_AUTO_COMPACTION_REASON,
-      };
-    }
-    const recoverableBindingFailure = isRecoverableNativeHarnessBindingFailure(result);
-    const fallbackToContextEngine =
-      isUnsupportedNativeHarnessCompaction(result) || recoverableBindingFailure;
-    // Native harness binding failures can be repaired by clearing the stored CLI
-    // session binding and falling back to the context engine for this turn.
-    log.warn(
-      `CLI native harness compaction did not reduce context for ${params.provider}/${params.model}: ${reason}`,
-    );
-    return {
-      compacted: false,
-      fallbackToContextEngine,
-      clearCliSessionBinding: recoverableBindingFailure,
-      failureReason: result?.reason ?? "native harness compaction did not reduce context",
-    };
-  }
-
-  return { compacted: true, result };
-}
-
-/** Runs pre-turn compaction for a CLI session and returns the updated session entry. */
-export async function runCliTurnCompactionLifecycle(params: {
-  cfg: OpenClawConfig;
-  sessionId: string;
-  sessionKey: string;
-  sessionEntry: SessionEntry | undefined;
-  sessionStore?: Record<string, SessionEntry>;
-  storePath?: string;
-  sessionAgentId: string;
-  workspaceDir: string;
-  cwd?: string;
-  agentDir: string;
-  provider: string;
-  model: string;
-  skillsSnapshot?: SkillSnapshot;
-  messageChannel?: string;
-  agentAccountId?: string;
-  senderIsOwner?: boolean;
-  thinkLevel?: Parameters<typeof buildEmbeddedCompactionRuntimeContext>[0]["thinkLevel"];
-  extraSystemPrompt?: string;
-}): Promise<SessionEntry | undefined> {
-  const sessionFile = params.sessionEntry?.sessionFile;
-  const contextTokenBudget = resolvePositiveInteger(params.sessionEntry?.contextTokens);
-  if (!sessionFile || !contextTokenBudget) {
-    return params.sessionEntry;
-  }
-
-  const sessionManager = cliCompactionDeps.openSessionManager(sessionFile);
-  const settingsManager = await cliCompactionDeps.createPreparedEmbeddedAgentSettingsManager({
-    cwd: params.cwd ?? params.workspaceDir,
-    agentDir: params.agentDir,
-    cfg: params.cfg,
-    contextTokenBudget,
-  });
-
-  const preemptiveCompaction = cliCompactionDeps.shouldPreemptivelyCompactBeforePrompt({
-    messages: getSessionBranchMessages(sessionManager),
-    prompt: "",
-    contextTokenBudget,
-    reserveTokens: settingsManager.getCompactionReserveTokens(),
-    toolResultMaxChars: cliCompactionDeps.resolveLiveToolResultMaxChars({
-      contextWindowTokens: contextTokenBudget,
-      cfg: params.cfg,
+    assertActive();
+    const sessionFile = params.sessionKey;
+    const settingsManager = createPreparedEmbeddedAgentSettingsManager({
       agentId: params.sessionAgentId,
-    }),
-  });
-  const tokenSnapshot = resolveSessionTokenSnapshot(params.sessionEntry);
-  const currentTokenCount = Math.max(
-    preemptiveCompaction.estimatedPromptTokens,
-    tokenSnapshot ?? 0,
-  );
-  if (
-    !preemptiveCompaction.shouldCompact &&
-    currentTokenCount <= preemptiveCompaction.promptBudgetBeforeReserve
-  ) {
-    return params.sessionEntry;
-  }
-
-  const resolvedBackend = cliCompactionDeps.resolveCliBackendConfig(params.provider, params.cfg);
-  if (
-    resolvedBackend?.ownsNativeCompaction &&
-    !isNativeHarnessCompactionSession(params.sessionEntry, params.provider)
-  ) {
-    log.info(`CLI backend "${params.provider}" owns native compaction — deferring to backend`);
-    return params.sessionEntry;
-  }
-
-  let compacted = false;
-  let nativeCompactionResult: EmbeddedAgentCompactResult | undefined;
-  let useContextEngineCompaction = true;
-  let nativeFallbackToContextEngine = false;
-  let nativeFallbackNeedsBindingClear = false;
-  let resolvedContextEngine: ContextEngine | undefined;
-  let autoCompactionGuardApplied = false;
-  const authProfileId = params.sessionEntry?.authProfileOverride?.trim() || undefined;
-  const applyAutoCompactionGuard = async (contextEngine: ContextEngine): Promise<void> => {
-    if (autoCompactionGuardApplied) {
-      return;
-    }
-    autoCompactionGuardApplied = true;
-    // Apply once for the selected compaction path; settings are shared between
-    // native-harness and context-engine fallback attempts.
-    await cliCompactionDeps.applyAgentAutoCompactionGuard({
-      settingsManager,
-      contextEngineInfo: contextEngine.info,
-      compactionMode: resolveEffectiveCompactionMode(params.cfg),
-    });
-  };
-
-  if (isNativeHarnessCompactionSession(params.sessionEntry, params.provider)) {
-    cliCompactionDeps.ensureContextEnginesInitialized();
-    resolvedContextEngine = await cliCompactionDeps.resolveContextEngine(params.cfg);
-    await applyAutoCompactionGuard(resolvedContextEngine);
-    const nativeOutcome = await compactNativeHarnessCliTranscript({
-      cfg: params.cfg,
       sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-      sessionFile,
-      sessionEntry: params.sessionEntry,
-      workspaceDir: params.workspaceDir,
-      cwd: params.cwd,
+      cwd: params.cwd ?? params.workspaceDir,
       agentDir: params.agentDir,
-      provider: params.provider,
-      model: params.model,
-      contextTokenBudget,
-      currentTokenCount,
-      contextEngine: resolvedContextEngine,
-      skillsSnapshot: params.skillsSnapshot,
-      messageChannel: params.messageChannel,
-      agentAccountId: params.agentAccountId,
-      senderIsOwner: params.senderIsOwner,
-      thinkLevel: params.thinkLevel,
-      extraSystemPrompt: params.extraSystemPrompt,
-    });
-    if (nativeOutcome.compacted) {
-      compacted = true;
-      nativeCompactionResult = nativeOutcome.result;
-      useContextEngineCompaction = false;
-    } else if (nativeOutcome.fallbackToContextEngine) {
-      // Unsupported or recoverable native compaction should not abort the CLI turn.
-      nativeFallbackToContextEngine = true;
-      nativeFallbackNeedsBindingClear = nativeOutcome.clearCliSessionBinding === true;
-    } else if (nativeOutcome.failureReason) {
-      throw new Error(
-        `CLI native harness compaction failed for ${params.provider}/${params.model}: ${
-          nativeOutcome.failureReason ?? "compaction did not reduce context"
-        }`,
-      );
-    } else {
-      useContextEngineCompaction = false;
-    }
-  }
-
-  if (useContextEngineCompaction) {
-    if (!resolvedContextEngine) {
-      cliCompactionDeps.ensureContextEnginesInitialized();
-      resolvedContextEngine = await cliCompactionDeps.resolveContextEngine(params.cfg);
-    }
-    const contextEngine = resolvedContextEngine;
-    await applyAutoCompactionGuard(contextEngine);
-
-    const contextOutcome = await compactCliTranscript({
-      contextEngine,
-      sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-      sessionFile,
-      sessionManager,
       cfg: params.cfg,
-      workspaceDir: params.workspaceDir,
-      cwd: params.cwd,
-      agentDir: params.agentDir,
-      provider: params.provider,
-      model: params.model,
+      pluginMetadataSnapshot:
+        params.pluginGeneration?.pluginMetadataSnapshot ??
+        getCurrentPluginMetadataSnapshot({
+          config: params.cfg,
+          env: process.env,
+          workspaceDir: params.workspaceDir,
+        }),
       contextTokenBudget,
-      currentTokenCount,
-      skillsSnapshot: params.skillsSnapshot,
-      messageChannel: params.messageChannel,
-      agentAccountId: params.agentAccountId,
-      authProfileId,
-      senderIsOwner: params.senderIsOwner,
-      thinkLevel: params.thinkLevel,
-      extraSystemPrompt: params.extraSystemPrompt,
-      bestEffortMaintenance: nativeFallbackToContextEngine,
     });
-    compacted = contextOutcome.compacted;
-    if (!compacted && contextOutcome.failureReason) {
-      throw new Error(
-        `CLI transcript compaction failed for ${params.provider}/${params.model}: ${
-          contextOutcome.failureReason ?? "compaction did not reduce context"
-        }`,
-      );
-    }
-  }
+    assertActive();
 
-  if (nativeFallbackNeedsBindingClear && !compacted && params.sessionStore && params.storePath) {
-    return (
-      (await cliCompactionDeps.clearCliSessionInStore({
-        provider: params.provider,
-        sessionKey: params.sessionKey,
-        sessionStore: params.sessionStore,
-        storePath: params.storePath,
-        expectedSessionId: params.sessionId,
-      })) ?? params.sessionEntry
+    const preemptiveCompaction = shouldPreemptivelyCompactBeforePrompt({
+      messages: sessionManager.buildSessionContext().messages,
+      prompt: "",
+      contextTokenBudget,
+      reserveTokens: settingsManager.getCompactionReserveTokens(),
+      toolResultMaxChars: resolveLiveToolResultMaxChars({
+        contextWindowTokens: contextTokenBudget,
+      }),
+    });
+    const currentTokenCount = Math.max(
+      preemptiveCompaction.estimatedPromptTokens,
+      floorPositiveFiniteNumber(resolveFreshSessionTotalTokens(params.sessionEntry)) ?? 0,
     );
-  }
+    const settleFailedMaintenance = (message: string) => {
+      assertActive();
+      if (exceedsContextWindow(currentTokenCount, contextTokenBudget)) {
+        throw new Error(message);
+      }
+      log.warn(`${message}; continuing because the next prompt fits the context window`);
+    };
+    if (
+      !preemptiveCompaction.shouldCompact &&
+      currentTokenCount <= preemptiveCompaction.promptBudgetBeforeReserve
+    ) {
+      return params.sessionEntry;
+    }
 
-  if (!compacted || !params.sessionStore || !params.storePath) {
-    return params.sessionEntry;
-  }
+    const cliBackendId = params.cliBackendId?.trim() || params.provider;
+    const resolvedBackend = resolveCliBackendConfig(cliBackendId, params.cfg);
+    const nativeSessionEntry = isNativeHarnessCompactionSession(
+      params.sessionEntry,
+      params.provider,
+    )
+      ? params.sessionEntry
+      : undefined;
+    const lockedHarnessRuntime = normalizeOptionalAgentRuntimeId(
+      params.sessionEntry?.agentHarnessId,
+    );
+    if (
+      params.sessionEntry?.modelSelectionLocked === true &&
+      lockedHarnessRuntime !== OPENCLAW_AGENT_RUNTIME_ID &&
+      !nativeSessionEntry
+    ) {
+      throw new Error("CLI compaction cannot replace a model-locked native harness runtime");
+    }
+    if (resolvedBackend?.ownsNativeCompaction && !nativeSessionEntry) {
+      log.info(`CLI backend "${cliBackendId}" owns native compaction — deferring to backend`);
+      return params.sessionEntry;
+    }
 
-  return (
-    (await cliCompactionDeps.recordCliCompactionInStore({
-      provider: params.provider,
-      sessionKey: params.sessionKey,
-      sessionStore: params.sessionStore,
-      storePath: params.storePath,
-      tokensAfter: nativeCompactionResult?.result?.tokensAfter,
-      newSessionId: nativeCompactionResult?.result?.sessionId,
-      newSessionFile: nativeCompactionResult?.result?.sessionFile,
-      expectedSessionId: params.sessionId,
-    })) ?? params.sessionEntry
-  );
+    let compactionKind: EmbeddedAgentCompactResult["compactionKind"];
+    let contextCompactionOutcome: CliTranscriptCompactionOutcome | undefined;
+    let nativeOutcome: NativeHarnessCliCompactionOutcome | undefined;
+    let resolvedContextEngine: ContextEngine | undefined;
+    const authProfileId = params.sessionEntry?.authProfileOverride?.trim() || undefined;
+
+    const work = new AsyncWorkScope();
+    const trackCleanup = captureAsyncWorkTracker();
+    let result: SessionEntry | undefined;
+    let failure: { error: unknown } | undefined;
+    try {
+      result = await work.run(async () => {
+        if (!nativeSessionEntry) {
+          assertActive();
+        }
+        const contextEngine = await resolveContextEngine(params.cfg, {
+          initialize: ensureContextEnginesInitialized,
+        });
+        resolvedContextEngine = contextEngine;
+        if (nativeSessionEntry) {
+          const nativeEntry = nativeSessionEntry;
+          const tokenBudget = contextTokenBudget;
+          async function compactNativeHarnessCliTranscript(): Promise<NativeHarnessCliCompactionOutcome> {
+            let nativeResult: EmbeddedAgentCompactResult | undefined;
+            try {
+              const nativeHarnessId = nativeEntry.agentHarnessId?.trim();
+              const nativeModelSelectionLocked = nativeEntry.modelSelectionLocked === true;
+              const nativeAuthProfileId = nativeEntry.authProfileOverride?.trim() || undefined;
+              await using preparedRuntimeLease = await acquireAgentRunPreparedModelRuntime(
+                {
+                  config: params.cfg,
+                  agentId: params.sessionAgentId,
+                  agentDir: params.agentDir,
+                  workspaceDir: params.workspaceDir,
+                  allowGatewaySubagentBinding: true,
+                  runtimePluginSelections: [
+                    {
+                      provider: params.provider,
+                      modelId: params.model,
+                      agentId: params.sessionAgentId,
+                      ...(nativeHarnessId ? { runtime: nativeHarnessId } : {}),
+                    },
+                  ],
+                },
+                params.pluginGeneration ? { pluginGeneration: params.pluginGeneration } : {},
+              );
+              const preparedModelRuntime = preparedRuntimeLease.snapshot;
+              nativeResult = await preparedRuntimeLease.run(() =>
+                withPluginRuntimeGenerationScope(preparedModelRuntime, async () => {
+                  await ensureSelectedAgentHarnessPlugin({
+                    provider: params.provider,
+                    modelId: params.model,
+                    config: params.cfg,
+                    sessionKey: params.sessionKey,
+                    workspaceDir: params.workspaceDir,
+                    agentId: params.sessionAgentId,
+                    ...(nativeHarnessId ? { agentHarnessRuntimeOverride: nativeHarnessId } : {}),
+                    pluginRegistry: preparedModelRuntime.pluginRegistry,
+                  });
+                  assertActive();
+                  return await maybeCompactAgentHarnessSession(
+                    {
+                      ...buildCliCompactionParams(params),
+                      sessionId: params.sessionId,
+                      sessionFile,
+                      authProfileId: nativeAuthProfileId,
+                      contextTokenBudget: tokenBudget,
+                      currentTokenCount,
+                      trigger: "budget",
+                      force: true,
+                      modelSelectionLocked: nativeModelSelectionLocked,
+                      allowGatewaySubagentBinding: true,
+                      contextEngine,
+                      contextEngineRuntimeContext: buildCliCompactionRuntimeContext({
+                        ...params,
+                        contextTokenBudget: tokenBudget,
+                        currentTokenCount,
+                        authProfileId: nativeAuthProfileId,
+                        harnessRuntime: nativeHarnessId,
+                        modelSelectionLocked: nativeModelSelectionLocked,
+                        trigger: "cli_native_budget",
+                      }),
+                      ...(nativeHarnessId ? { agentHarnessId: nativeHarnessId } : {}),
+                      abortSignal: params.abortSignal,
+                    },
+                    { preparedModelRuntime, sourceAuthority: { assertActive, operatorAuthority } },
+                  );
+                }),
+              );
+            } catch (error) {
+              const reason = coerceErrorMessage(error);
+              log.warn(
+                `CLI native harness compaction failed for ${params.provider}/${params.model}: ${reason}`,
+              );
+              return {
+                compacted: false,
+                failureReason: reason,
+              };
+            }
+
+            if (!nativeResult?.ok || !nativeResult.compacted) {
+              const reason = nativeResult?.reason;
+              if (
+                (nativeResult && isBenignCompactionSkipResult(nativeResult)) ||
+                (nativeResult?.ok === true &&
+                  nativeResult.reason === CODEX_APP_SERVER_OWNS_AUTO_COMPACTION_REASON)
+              ) {
+                log.info(
+                  `CLI native harness compaction skipped for ${params.provider}/${params.model}: ${reason}`,
+                );
+                return { compacted: false };
+              }
+              const recoverableBindingFailure =
+                isRecoverableNativeHarnessBindingFailure(nativeResult);
+              const fallbackToContextEngine =
+                nativeEntry.modelSelectionLocked !== true &&
+                ((nativeResult?.ok === false &&
+                  nativeResult.failure?.reason === "unsupported_harness_compaction") ||
+                  recoverableBindingFailure);
+              log.warn(
+                `CLI native harness compaction did not reduce context for ${params.provider}/${params.model}: ${reason}`,
+              );
+              return {
+                compacted: false,
+                fallbackToContextEngine,
+                clearCliSessionBinding:
+                  nativeEntry.modelSelectionLocked !== true && recoverableBindingFailure,
+                failureReason:
+                  nativeResult?.reason ?? "native harness compaction did not reduce context",
+              };
+            }
+
+            return { compacted: true, result: nativeResult };
+          }
+          nativeOutcome = await compactNativeHarnessCliTranscript();
+          if (nativeOutcome.compacted) {
+            compactionKind = "native-harness";
+          } else if (!nativeOutcome.fallbackToContextEngine && nativeOutcome.failureReason) {
+            settleFailedMaintenance(
+              `CLI native harness compaction failed for ${params.provider}/${params.model}: ${nativeOutcome.failureReason}`,
+            );
+          }
+        }
+
+        if (!nativeOutcome || nativeOutcome.fallbackToContextEngine) {
+          assertActive();
+          const tokenBudget = contextTokenBudget;
+          const activeStorePath = storePath;
+          const harnessRuntime = params.sessionEntry?.agentHarnessId;
+          const modelSelectionLocked = params.sessionEntry?.modelSelectionLocked;
+          const bestEffortMaintenance = nativeOutcome?.fallbackToContextEngine === true;
+          async function compactCliTranscript(): Promise<CliTranscriptCompactionOutcome> {
+            const runtimeContext = buildCliCompactionRuntimeContext({
+              ...params,
+              authProfileId,
+              harnessRuntime,
+              modelSelectionLocked,
+              contextTokenBudget: tokenBudget,
+              currentTokenCount,
+              trigger: "cli_budget",
+            });
+            attachCompactionAccountingRecorder(runtimeContext, { operatorAuthority });
+            const runtimeSettings = buildContextEngineRuntimeSettings({
+              contextEngineHost: buildGenericCliContextEngineHostSupport({
+                backendId: params.provider,
+                capabilities: ["compact", "maintain"],
+              }),
+              provider: params.provider,
+              requestedModel: params.model,
+              resolvedModel: params.model,
+              selectedContextEngineId: contextEngine.info.id,
+              contextEngineSelectionSource: "configured",
+              promptTokenBudget: tokenBudget,
+            });
+
+            let compactResult: Awaited<ReturnType<typeof contextEngine.compact>>;
+            assertActive();
+            try {
+              compactResult = await compactContextEngineWithSafetyTimeout(
+                contextEngine,
+                {
+                  sessionId: params.sessionId,
+                  sessionKey: params.sessionKey,
+                  sessionTarget: {
+                    agentId: params.sessionAgentId,
+                    sessionId: params.sessionId,
+                    sessionKey: params.sessionKey,
+                    ...(activeStorePath ? { storePath: activeStorePath } : {}),
+                  },
+                  tokenBudget,
+                  currentTokenCount,
+                  force: true,
+                  reason: "budget",
+                  compactionTarget: "budget",
+                  runtimeContext,
+                  runtimeSettings,
+                },
+                resolveCompactionTimeoutMs(params.cfg),
+                params.abortSignal,
+              );
+            } catch (error) {
+              const reason = coerceErrorMessage(error);
+              if (isBenignCompactionSkipReason(reason)) {
+                log.info(
+                  `CLI transcript compaction skipped for ${params.provider}/${params.model}: ${reason}`,
+                );
+                return { compacted: false };
+              }
+              log.warn(
+                `CLI transcript compaction failed for ${params.provider}/${params.model}: ${reason}`,
+              );
+              return {
+                compacted: false,
+                failureReason: reason,
+              };
+            }
+
+            if (!compactResult.ok || !compactResult.compacted) {
+              const reason = compactResult.reason;
+              if (isBenignCompactionSkipResult(compactResult)) {
+                log.info(
+                  `CLI transcript compaction skipped for ${params.provider}/${params.model}: ${reason}`,
+                );
+                return { compacted: false };
+              }
+              log.warn(
+                `CLI transcript compaction did not reduce context for ${params.provider}/${params.model}: ${reason ?? "compaction did not reduce context"}`,
+              );
+              return {
+                compacted: false,
+                failureReason: compactResult.reason ?? "compaction did not reduce context",
+              };
+            }
+
+            const compactedResult = compactResult.result;
+            const successor = await acceptCompactionSuccessor({
+              expectedEntry,
+              assertActive,
+              onCommitted,
+              config: params.cfg,
+              currentSessionFile: sessionFile,
+              currentTarget: {
+                agentId: params.sessionAgentId,
+                sessionId: params.sessionId,
+                sessionKey: params.sessionKey,
+                storePath: activeStorePath,
+              },
+              result: compactResult,
+            });
+            const outcome: CliTranscriptCompactionOutcome = {
+              compacted: true,
+              accepted: successor,
+              ...(compactedResult?.tokensAfter !== undefined
+                ? { tokensAfter: compactedResult.tokensAfter }
+                : {}),
+            };
+            try {
+              assertActive();
+              await runContextEngineMaintenance({
+                contextEngine,
+                sessionId: successor.sessionId,
+                sessionKey: params.sessionKey,
+                sessionFile: successor.sessionFile,
+                sessionTarget: successor.sessionTarget,
+                reason: "compaction",
+                ...(successor.previousSessionId ? {} : { sessionManager }),
+                runtimeContext,
+                runtimeSettings,
+                config: params.cfg,
+                assertActive,
+              });
+            } catch (error) {
+              try {
+                assertActive();
+              } catch {
+                return outcome;
+              }
+              if (!bestEffortMaintenance) {
+                throw error;
+              }
+              log.warn(
+                `CLI transcript compaction maintenance failed after fallback for ${params.provider}/${params.model}: ${coerceErrorMessage(error)}`,
+              );
+            }
+            return outcome;
+          }
+          const contextOutcome = await compactCliTranscript();
+          contextCompactionOutcome = contextOutcome;
+          compactionKind = contextOutcome.compacted ? "context-engine" : undefined;
+          if (!compactionKind && contextOutcome.failureReason) {
+            settleFailedMaintenance(
+              `CLI transcript compaction failed for ${params.provider}/${params.model}: ${contextOutcome.failureReason}`,
+            );
+          }
+        }
+
+        if (nativeOutcome?.clearCliSessionBinding && !compactionKind && params.sessionStore) {
+          assertActive();
+          return (
+            (await clearCliSessionInStore({
+              agentId: params.sessionAgentId,
+              provider: params.provider,
+              sessionKey: params.sessionKey,
+              sessionStore: params.sessionStore,
+              storePath,
+              expectedSessionId: params.sessionId,
+              assertCommitAllowed: assertActive,
+            })) ?? params.sessionEntry
+          );
+        }
+
+        if (!compactionKind || !params.sessionStore) {
+          return params.sessionEntry;
+        }
+
+        const recorded = await recordCliCompactionInStore({
+          agentId: params.sessionAgentId,
+          compactionKind,
+          sessionKey: params.sessionKey,
+          sessionStore: params.sessionStore,
+          storePath,
+          tokensAfter:
+            nativeOutcome?.result?.result?.tokensAfter ?? contextCompactionOutcome?.tokensAfter,
+          expectedSession: contextCompactionOutcome?.accepted?.entry ?? expectedEntry,
+        });
+        if (!recorded) {
+          throw new Error("Session changed before CLI compaction could be recorded");
+        }
+        return recorded;
+      });
+    } catch (error) {
+      failure = { error };
+    }
+    const cleanup = async () => {
+      try {
+        await AsyncWorkScope.runWhenAllIdle(
+          () => [work],
+          () => resolvedContextEngine?.dispose?.(),
+        );
+      } finally {
+        await work.run(() => work.drain());
+      }
+    };
+    if (work.hasPendingWork) {
+      void trackCleanup(cleanup).catch((error: unknown) => {
+        log.warn(`CLI compaction engine cleanup failed: ${String(error)}`);
+      });
+    } else {
+      try {
+        await cleanup();
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure) {
+      throw failure.error;
+    }
+    return result;
+  });
 }

@@ -1,10 +1,38 @@
-/**
- * Resolves provider/model prompt-cache retention behavior.
- */
+import { isOpenAIResponsesApi, resolveOpenAIPromptCacheKeySupport } from "@openclaw/ai/transports";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import { resolveAnthropicCacheRetentionFamily } from "../../llm/providers/stream-wrappers/anthropic-family-cache-semantics.js";
+import type { OpenAICompletionsCompat } from "../../llm/types.js";
 
 type CacheRetention = "none" | "short" | "long";
+
+export function resolveExplicitCachedContent(extraParams: Record<string, unknown> | undefined) {
+  const raw =
+    typeof extraParams?.cachedContent === "string"
+      ? extraParams.cachedContent
+      : typeof extraParams?.cached_content === "string"
+        ? extraParams.cached_content
+        : undefined;
+  return raw?.trim() || undefined;
+}
+
+function parseCacheRetention(value: unknown): CacheRetention | undefined {
+  return value === "none" || value === "short" || value === "long" ? value : undefined;
+}
+
+export function resolvePromptCacheInputs(extraParams: Record<string, unknown> | undefined) {
+  const retention = parseCacheRetention(extraParams?.cacheRetention);
+  const promptCacheTtl = extraParams?.promptCacheTtl;
+  const streamPromptCacheTtl =
+    promptCacheTtl === "30m" || promptCacheTtl === "12h" ? promptCacheTtl : undefined;
+  return {
+    retention,
+    promptCacheTtl,
+    streamPromptCacheTtl,
+    allowsProfileDefault:
+      (extraParams?.cacheRetention === undefined || retention !== undefined) &&
+      (promptCacheTtl === undefined || streamPromptCacheTtl !== undefined),
+  } as const;
+}
 
 export function isGooglePromptCacheEligible(params: {
   modelApi?: string;
@@ -22,7 +50,8 @@ export function resolveCacheRetention(
   provider: string,
   modelApi?: string,
   modelId?: string,
-  supportsPromptCacheKey?: boolean,
+  compat?: Pick<OpenAICompletionsCompat, "supportsPromptCacheKey" | "cacheControlFormat">,
+  baseUrl?: string,
 ): CacheRetention | undefined {
   const hasExplicitCacheConfig =
     extraParams?.cacheRetention !== undefined || extraParams?.cacheControlTtl !== undefined;
@@ -32,23 +61,21 @@ export function resolveCacheRetention(
     modelId,
     hasExplicitCacheConfig,
   });
+  const openAIEligible =
+    (isOpenAIResponsesApi(modelApi) || modelApi === "openai-completions") &&
+    resolveOpenAIPromptCacheKeySupport({ provider, api: modelApi, baseUrl, compat });
   const googleEligible = isGooglePromptCacheEligible({ modelApi, modelId });
-  // OpenAI-compatible completions backends (oMLX, llama.cpp, etc.) opt into
-  // prompt caching via `compat.supportsPromptCacheKey: true`. Without that
-  // flag they sit outside the anthropic/google family gates, so issue #81281
-  // dropped the user's explicit `cacheRetention` before the transport layer
-  // could emit it. Proxies that route non-cacheable models via the same
-  // openai-completions wire (amazon-bedrock + amazon.* nova models) leave
-  // the flag unset, so the existing family gate still applies to them.
-  const cacheKeyEligible = supportsPromptCacheKey === true;
+  const compatEligible =
+    compat?.supportsPromptCacheKey === true || compat?.cacheControlFormat === "anthropic";
 
-  if (!family && !googleEligible && !cacheKeyEligible) {
+  const bedrockEligible = modelApi === "bedrock-converse-stream";
+  if (!family && !googleEligible && !openAIEligible && !compatEligible && !bedrockEligible) {
     return undefined;
   }
 
-  const newVal = extraParams?.cacheRetention;
-  if (newVal === "none" || newVal === "short" || newVal === "long") {
-    return newVal;
+  const retention = parseCacheRetention(extraParams?.cacheRetention);
+  if (retention) {
+    return retention;
   }
 
   const legacy = extraParams?.cacheControlTtl;

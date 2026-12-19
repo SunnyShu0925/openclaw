@@ -1,416 +1,434 @@
 import type { Dirent } from "node:fs";
-// Matrix API module exposes the plugin public contract.
 import fs from "node:fs/promises";
 import path from "node:path";
+import { normalizeAccountId } from "openclaw/plugin-sdk/account-id";
 import {
-  legacyStateFileExists,
+  archiveLegacyStateSource,
+  decodeUtf8Input,
+  Utf8InputError,
   type PluginDoctorStateMigration,
-} from "openclaw/plugin-sdk/runtime-doctor";
+  type PluginDoctorRecoveryCliRegistrar,
+} from "openclaw/plugin-sdk/runtime-doctor-migrations";
+import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { matrixAccountStateSchemaMigration } from "./src/matrix/account-state-schema-doctor.js";
 import {
   hasMatrixSyncCacheStateInStore,
   openMatrixSyncCacheStoreOptions,
   readLegacyMatrixSyncCacheState,
   writeMatrixSyncCacheStateToStore,
   type MatrixSyncCacheRecord,
-} from "./src/matrix/client/file-sync-store.js";
+} from "./src/matrix/client/sync-cache-state.js";
 import {
-  hasMatrixStorageMetaStateInStore,
-  normalizeMatrixStorageMetadata,
-  openMatrixStorageMetaStoreOptions,
-  writeMatrixStorageMetaStateToStore,
-  type MatrixStorageMetadata,
-} from "./src/matrix/client/storage.js";
+  MATRIX_CREDENTIALS_MAX_ENTRIES,
+  MATRIX_CREDENTIALS_NAMESPACE,
+  isMatrixCredentialRevocation,
+  matrixCredentialsStoreKey,
+  normalizeMatrixStoredCredentials,
+  type MatrixCredentialStateRecord,
+  type MatrixStoredCredentialRecord,
+} from "./src/matrix/credentials-state.js";
 import {
-  MATRIX_IDB_SNAPSHOT_FILENAME,
-  MATRIX_LEGACY_CRYPTO_MIGRATION_FILENAME,
-  MATRIX_RECOVERY_KEY_FILENAME,
-  hasMatrixIdbSnapshotStateInStore,
-  hasMatrixLegacyCryptoMigrationStateInStore,
-  hasMatrixRecoveryKeyStateInStore,
-  openMatrixIdbSnapshotStoreOptions,
-  openMatrixLegacyCryptoMigrationStoreOptions,
-  openMatrixRecoveryKeyStoreOptions,
-  readLegacyMatrixLegacyCryptoMigrationState,
-  readLegacyMatrixRecoveryKeyState,
-  writeMatrixIdbSnapshotJsonToStore,
-  writeMatrixLegacyCryptoMigrationStateToStore,
-  writeMatrixRecoveryKeyStateToStore,
-  type MatrixIdbSnapshotRecord,
-  type MatrixLegacyCryptoMigrationState,
-} from "./src/matrix/crypto-state-store.js";
-import { readLegacyMatrixIdbSnapshotState } from "./src/matrix/sdk/idb-persistence.js";
-import type { MatrixStoredRecoveryKey } from "./src/matrix/sdk/types.js";
+  collectMatrixInboundDedupeSources,
+  hasCompletedMatrixInboundDedupeMigration,
+  importInboundDedupeMarkersToIngress,
+  matrixReplayGuardIngressMigration,
+  readLegacyInboundDedupeSqliteSource,
+  recordMatrixInboundDedupeMigrationCompletion,
+  retireLegacyInboundDedupeSqliteRows,
+  type LegacyInboundDedupeMarker,
+} from "./src/matrix/monitor/inbound-dedupe-migration.js";
+import { walkMatrixStateFiles } from "./src/matrix/state-layout-walk.js";
+import { resolveMatrixCredentialsDir } from "./src/storage-paths.js";
 
-export { normalizeCompatibilityConfig, legacyConfigRules } from "./src/doctor-contract.js";
+export { normalizeCompatibilityConfig, legacyConfigRules } from "./config-doctor-api.js";
+
+export const registerRecoveryCli: PluginDoctorRecoveryCliRegistrar = async (params) => {
+  const { registerMatrixDoctorCommands } = await import("./src/cli-doctor.js");
+  registerMatrixDoctorCommands(params);
+};
 
 const MATRIX_SYNC_CACHE_FILENAME = "bot-storage.json";
-const MATRIX_STORAGE_META_FILENAME = "storage-meta.json";
 
-async function collectLegacyMatrixStateRoots(
-  stateDir: string,
-  filename: string,
-): Promise<string[]> {
-  const matrixRoot = path.join(stateDir, "matrix");
-  const roots: string[] = [];
-  async function visit(dir: string): Promise<void> {
-    let entries: Dirent[];
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const entryPath = path.join(dir, entry.name);
-      if (entry.isFile() && entry.name === filename) {
-        roots.push(dir);
-        continue;
-      }
-      if (entry.isDirectory()) {
-        await visit(entryPath);
-      }
-    }
-  }
-  await visit(matrixRoot);
-  return roots.filter((root) => path.resolve(root) !== path.resolve(matrixRoot)).toSorted();
-}
+type LegacyMatrixCredentialSource = {
+  accountId: string | null;
+  filePath: string;
+};
 
-async function collectLegacySyncCacheRoots(stateDir: string): Promise<string[]> {
-  return collectLegacyMatrixStateRoots(stateDir, MATRIX_SYNC_CACHE_FILENAME);
-}
-
-async function readLegacyMatrixStorageMetadata(
-  storageRootDir: string,
-): Promise<MatrixStorageMetadata | null> {
+async function collectLegacyMatrixCredentialSources(params: {
+  config: Parameters<PluginDoctorStateMigration["migrateLegacyState"]>[0]["config"];
+  env: NodeJS.ProcessEnv;
+  stateDir: string;
+}): Promise<LegacyMatrixCredentialSource[]> {
+  const credentialsDir = resolveMatrixCredentialsDir(params.stateDir);
+  let entries: Dirent[];
   try {
-    return normalizeMatrixStorageMetadata(
-      JSON.parse(
-        await fs.readFile(path.join(storageRootDir, MATRIX_STORAGE_META_FILENAME), "utf8"),
-      ),
-    );
+    entries = await fs.readdir(credentialsDir, { withFileTypes: true });
   } catch {
+    return [];
+  }
+  const files = entries
+    .filter((entry) => entry.isFile() && /^credentials(?:-[a-z0-9._-]+)?\.json$/iu.test(entry.name))
+    .toSorted((left, right) => {
+      if (left.name === "credentials.json") {
+        return 1;
+      }
+      if (right.name === "credentials.json") {
+        return -1;
+      }
+      return left.name.localeCompare(right.name);
+    });
+  if (files.length === 0) {
+    return [];
+  }
+  const { requiresExplicitMatrixDefaultAccount, resolveMatrixDefaultOrOnlyAccountId } =
+    await import("./src/account-selection.js");
+  return files.map((entry) => {
+    const match = /^credentials(?:-([a-z0-9._-]+))?\.json$/iu.exec(entry.name);
+    const namedAccount = match?.[1];
+    const accountId = namedAccount
+      ? normalizeAccountId(namedAccount)
+      : requiresExplicitMatrixDefaultAccount(params.config, params.env)
+        ? null
+        : normalizeAccountId(resolveMatrixDefaultOrOnlyAccountId(params.config, params.env));
+    return { accountId, filePath: path.join(credentialsDir, entry.name) };
+  });
+}
+
+async function readLegacyMatrixCredentials(
+  source: LegacyMatrixCredentialSource,
+): Promise<MatrixStoredCredentialRecord | null> {
+  if (!source.accountId) {
+    return null;
+  }
+  try {
+    const raw = JSON.parse(
+      decodeUtf8Input(await fs.readFile(source.filePath), "Legacy Matrix credentials"),
+    ) as unknown;
+    const createdAt =
+      isRecord(raw) && typeof raw.createdAt === "string" && raw.createdAt
+        ? raw.createdAt
+        : (await fs.stat(source.filePath)).mtime.toISOString();
+    return normalizeMatrixStoredCredentials(
+      isRecord(raw) ? { ...raw, createdAt } : raw,
+      source.accountId,
+    );
+  } catch (error) {
+    if (error instanceof Utf8InputError) {
+      throw error;
+    }
     return null;
   }
 }
 
-async function archiveLegacySyncCache(params: {
-  storageRootDir: string;
-  changes: string[];
-  warnings: string[];
-}): Promise<void> {
-  const sourcePath = path.join(params.storageRootDir, MATRIX_SYNC_CACHE_FILENAME);
-  const archivedPath = `${sourcePath}.migrated`;
-  if (await legacyStateFileExists(archivedPath)) {
-    params.warnings.push(
-      `Left migrated Matrix sync cache in place because ${archivedPath} already exists`,
-    );
-    return;
-  }
-  try {
-    await fs.rename(sourcePath, archivedPath);
-    params.changes.push(`Archived Matrix sync cache legacy source -> ${archivedPath}`);
-  } catch (err) {
-    params.warnings.push(`Failed archiving Matrix sync cache legacy source: ${String(err)}`);
+async function* readLegacyMatrixSyncCacheSources(stateDir: string) {
+  const { entries } = await walkMatrixStateFiles(
+    stateDir,
+    (name, depth) => name === MATRIX_SYNC_CACHE_FILENAME && (depth === 2 || depth === 4),
+  );
+  for (const storageRootDir of entries.map((entry) => path.dirname(entry.path)).toSorted()) {
+    let payload;
+    try {
+      payload = await readLegacyMatrixSyncCacheState(storageRootDir);
+    } catch (error) {
+      if (!(error instanceof Utf8InputError)) {
+        throw error;
+      }
+      yield { storageRootDir, payload: null, error };
+      continue;
+    }
+    if (payload) {
+      yield { storageRootDir, payload, error: undefined };
+    }
   }
 }
 
-async function archiveLegacyMatrixStateFile(params: {
-  storageRootDir: string;
-  filename: string;
-  label: string;
-  changes: string[];
-  warnings: string[];
-}): Promise<void> {
-  const sourcePath = path.join(params.storageRootDir, params.filename);
-  const archivedPath = `${sourcePath}.migrated`;
-  if (await legacyStateFileExists(archivedPath)) {
-    params.warnings.push(
-      `Left migrated ${params.label} in place because ${archivedPath} already exists`,
-    );
-    return;
-  }
-  try {
-    await fs.rename(sourcePath, archivedPath);
-    params.changes.push(`Archived ${params.label} legacy source -> ${archivedPath}`);
-  } catch (err) {
-    params.warnings.push(`Failed archiving ${params.label} legacy source: ${String(err)}`);
-  }
-}
+const matrixSyncCacheMigration: PluginDoctorStateMigration = {
+  id: "matrix-sync-cache-json-to-plugin-state",
+  label: "Matrix sync cache",
+  async detectLegacyState(params) {
+    const previews: string[] = [];
+    for await (const { storageRootDir } of readLegacyMatrixSyncCacheSources(params.stateDir)) {
+      previews.push(`Matrix sync cache JSON can migrate to SQLite: ${storageRootDir}`);
+    }
+    return previews.length > 0 ? { preview: previews } : null;
+  },
+  async migrateLegacyState(params) {
+    const changes: string[] = [];
+    const warnings: string[] = [];
+    const notices: string[] = [];
+    let utf8Warnings = 0;
+    for await (const source of readLegacyMatrixSyncCacheSources(params.stateDir)) {
+      if (source.error) {
+        warnings.push(
+          `${source.error.message} Left legacy source in place: ${source.storageRootDir}`,
+        );
+        utf8Warnings++;
+        continue;
+      }
+      const store = params.context.openPluginStateKeyedStore<MatrixSyncCacheRecord>(
+        openMatrixSyncCacheStoreOptions(source.storageRootDir),
+      );
+      const existing = await hasMatrixSyncCacheStateInStore({ ...source, store });
+      if (!existing) {
+        await writeMatrixSyncCacheStateToStore({ ...source, store });
+        changes.push(`Migrated Matrix sync cache JSON to SQLite for ${source.storageRootDir}`);
+      }
+      const warningCount = warnings.length;
+      await archiveLegacyStateSource({
+        filePath: path.join(source.storageRootDir, MATRIX_SYNC_CACHE_FILENAME),
+        label: "Matrix sync cache",
+        changes,
+        warnings,
+      });
+      if (existing && warnings.length === warningCount) {
+        notices.push(
+          `Kept existing Matrix sync cache in SQLite and archived the legacy source for ${source.storageRootDir}`,
+        );
+      }
+    }
+    return {
+      changes,
+      warnings,
+      ...(notices.length > 0 ? { notices } : {}),
+      ...(utf8Warnings > 0 && utf8Warnings === warnings.length
+        ? { warningDisposition: "recoverable" as const }
+        : {}),
+    };
+  },
+};
 
 export const stateMigrations: PluginDoctorStateMigration[] = [
   {
-    id: "matrix-storage-meta-json-to-plugin-state",
-    label: "Matrix storage metadata",
+    id: "matrix-crypto-unsafe-state",
+    label: "Matrix crypto unsafe final state",
     async detectLegacyState(params) {
-      const previews: string[] = [];
-      for (const storageRootDir of await collectLegacyMatrixStateRoots(
-        params.stateDir,
-        MATRIX_STORAGE_META_FILENAME,
-      )) {
-        if (!(await readLegacyMatrixStorageMetadata(storageRootDir))) {
-          continue;
-        }
-        previews.push(`Matrix storage metadata JSON can migrate to SQLite: ${storageRootDir}`);
-      }
-      return previews.length > 0 ? { preview: previews } : null;
+      const { listMatrixCryptoUnsafeState } =
+        await import("./src/matrix/crypto-unsafe-state-doctor.js");
+      const roots = await listMatrixCryptoUnsafeState(params.stateDir, {
+        openKeyedStoreV2: params.context.openPluginStateKeyedStore,
+      });
+      return roots.length > 0
+        ? {
+            preview: roots.map(
+              (root) =>
+                `Matrix crypto store is blocked after unsafe final save: ${root}. Run openclaw matrix doctor inspect; recovery is never automatic.`,
+            ),
+          }
+        : null;
+    },
+    async migrateLegacyState(params) {
+      const { listMatrixCryptoUnsafeState } =
+        await import("./src/matrix/crypto-unsafe-state-doctor.js");
+      const roots = await listMatrixCryptoUnsafeState(params.stateDir, {
+        openKeyedStoreV2: params.context.openPluginStateKeyedStore,
+      });
+      return {
+        changes: [],
+        warnings: roots.map(
+          (root) =>
+            `Matrix crypto store remains blocked: ${root}. Inspect with openclaw matrix doctor inspect; explicit recovery may roll back keys.`,
+        ),
+      };
+    },
+  },
+  matrixAccountStateSchemaMigration,
+  {
+    id: "matrix-credentials-json-to-plugin-state",
+    label: "Matrix credentials",
+    async detectLegacyState(params) {
+      const sources = await collectLegacyMatrixCredentialSources(params);
+      return sources.length > 0
+        ? {
+            preview: [
+              `Matrix credential JSON can migrate to SQLite (${sources.length} ${sources.length === 1 ? "file" : "files"})`,
+            ],
+          }
+        : null;
     },
     async migrateLegacyState(params) {
       const changes: string[] = [];
       const warnings: string[] = [];
-      for (const storageRootDir of await collectLegacyMatrixStateRoots(
-        params.stateDir,
-        MATRIX_STORAGE_META_FILENAME,
-      )) {
-        const payload = await readLegacyMatrixStorageMetadata(storageRootDir);
-        if (!payload) {
+      const sources = await collectLegacyMatrixCredentialSources(params);
+      let utf8Warnings = 0;
+      const store = params.context.openPluginStateKeyedStore<MatrixCredentialStateRecord>({
+        namespace: MATRIX_CREDENTIALS_NAMESPACE,
+        maxEntries: MATRIX_CREDENTIALS_MAX_ENTRIES,
+        overflowPolicy: "reject-new",
+      });
+      for (const source of sources) {
+        if (!source.accountId) {
+          warnings.push(
+            `Left ambiguous Matrix credential legacy source in place because no default account is selected: ${source.filePath}`,
+          );
           continue;
         }
-        const store = params.context.openPluginStateKeyedStore<MatrixStorageMetadata>(
-          openMatrixStorageMetaStoreOptions(storageRootDir),
-        );
-        if (await hasMatrixStorageMetaStateInStore({ store })) {
+        let credentials;
+        try {
+          credentials = await readLegacyMatrixCredentials(source);
+        } catch (error) {
+          if (!(error instanceof Utf8InputError)) {
+            throw error;
+          }
+          warnings.push(`${error.message} Left legacy source in place: ${source.filePath}`);
+          utf8Warnings++;
+          continue;
+        }
+        if (!credentials) {
           warnings.push(
-            `Skipped Matrix storage metadata import for ${storageRootDir} because SQLite already has metadata`,
+            `Left invalid Matrix credential legacy source in place: ${source.filePath}`,
           );
-          await archiveLegacyMatrixStateFile({
-            storageRootDir,
-            filename: MATRIX_STORAGE_META_FILENAME,
-            label: "Matrix storage metadata",
+          continue;
+        }
+        const key = matrixCredentialsStoreKey(source.accountId);
+        const stored = await store.lookup(key);
+        const archiveSource = () =>
+          archiveLegacyStateSource({
+            filePath: source.filePath,
+            label: "Matrix credentials",
             changes,
             warnings,
           });
+        if (isMatrixCredentialRevocation(stored, source.accountId)) {
+          changes.push(
+            `Archived revoked Matrix credential legacy source for account ${source.accountId}`,
+          );
+          await archiveSource();
           continue;
         }
-        await writeMatrixStorageMetaStateToStore({ payload, store });
-        changes.push(`Migrated Matrix storage metadata JSON to SQLite for ${storageRootDir}`);
-        await archiveLegacyMatrixStateFile({
-          storageRootDir,
-          filename: MATRIX_STORAGE_META_FILENAME,
-          label: "Matrix storage metadata",
-          changes,
-          warnings,
-        });
+        const existing = normalizeMatrixStoredCredentials(stored, source.accountId);
+        if (existing && JSON.stringify(existing) !== JSON.stringify(credentials)) {
+          changes.push(`Kept existing Matrix credentials for account ${source.accountId}`);
+          await archiveSource();
+          continue;
+        }
+        if (!existing) {
+          try {
+            if (!(await store.registerIfAbsent(key, credentials))) {
+              throw new Error("Canonical state appeared during offline import.");
+            }
+          } catch (error) {
+            warnings.push(
+              `Failed importing Matrix credentials for account ${source.accountId}: ${String(error)}; left legacy source in place`,
+            );
+            continue;
+          }
+        }
+        changes.push(`Migrated Matrix credentials for account ${source.accountId} to SQLite`);
+        await archiveSource();
       }
-      return { changes, warnings };
+      return {
+        changes,
+        warnings,
+        ...(utf8Warnings > 0 && utf8Warnings === warnings.length
+          ? { warningDisposition: "recoverable" as const }
+          : {}),
+      };
     },
   },
   {
-    id: "matrix-sync-cache-json-to-plugin-state",
-    label: "Matrix sync cache",
+    id: "matrix-inbound-dedupe-to-claimable-dedupe",
+    label: "Matrix inbound dedupe markers",
+    sqliteOnly: { family: "state" },
     async detectLegacyState(params) {
-      const previews: string[] = [];
-      for (const storageRootDir of await collectLegacySyncCacheRoots(params.stateDir)) {
-        const persisted = await readLegacyMatrixSyncCacheState(storageRootDir);
-        if (!persisted) {
-          continue;
-        }
-        previews.push(`Matrix sync cache JSON can migrate to SQLite: ${storageRootDir}`);
+      const sources = await collectMatrixInboundDedupeSources(params.stateDir);
+      if (sources.status === "complete" && sources.sqliteRoots.length === 0) {
+        return null;
       }
-      return previews.length > 0 ? { preview: previews } : null;
+      if (await hasCompletedMatrixInboundDedupeMigration(params.context, params.env)) {
+        return null;
+      }
+      const pending = {
+        preview: ["Matrix inbound dedupe legacy sources need a one-time migration scan"],
+      };
+      if (sources.status === "incomplete") {
+        return pending;
+      }
+      for (const storageRootDir of sources.sqliteRoots) {
+        if ((await readLegacyInboundDedupeSqliteSource(storageRootDir)).legacyRowCount > 0) {
+          return pending;
+        }
+      }
+      return null;
     },
     async migrateLegacyState(params) {
+      const sources = await collectMatrixInboundDedupeSources(params.stateDir);
       const changes: string[] = [];
       const warnings: string[] = [];
-      for (const storageRootDir of await collectLegacySyncCacheRoots(params.stateDir)) {
-        const persisted = await readLegacyMatrixSyncCacheState(storageRootDir);
-        if (!persisted) {
-          continue;
+      if (await hasCompletedMatrixInboundDedupeMigration(params.context, params.env)) {
+        return { changes, warnings };
+      }
+      if (sources.status === "incomplete") {
+        warnings.push(...sources.warnings);
+      }
+
+      const recordCompletionIfClean = async () => {
+        if (warnings.length > 0) {
+          return;
         }
-        const store = params.context.openPluginStateKeyedStore<MatrixSyncCacheRecord>(
-          openMatrixSyncCacheStoreOptions(storageRootDir),
-        );
-        if (await hasMatrixSyncCacheStateInStore({ storageRootDir, store })) {
+        try {
+          await recordMatrixInboundDedupeMigrationCompletion(params.context, params.env);
+          if (sources.sqliteRoots.length > 0) {
+            changes.push(
+              `Recorded Matrix inbound dedupe migration completion (${sources.sqliteRoots.length} SQLite roots scanned)`,
+            );
+          }
+        } catch (err) {
           warnings.push(
-            `Skipped Matrix sync cache import for ${storageRootDir} because SQLite already has sync cache state`,
+            `Failed recording Matrix inbound dedupe migration completion: ${String(err)}`,
           );
-          await archiveLegacySyncCache({ storageRootDir, changes, warnings });
-          continue;
         }
-        await writeMatrixSyncCacheStateToStore({
-          storageRootDir,
-          payload: persisted,
-          store,
-        });
-        changes.push(`Migrated Matrix sync cache JSON to SQLite for ${storageRootDir}`);
-        await archiveLegacySyncCache({ storageRootDir, changes, warnings });
-      }
-      return { changes, warnings };
-    },
-  },
-  {
-    id: "matrix-recovery-key-json-to-plugin-state",
-    label: "Matrix recovery key",
-    async detectLegacyState(params) {
-      const previews: string[] = [];
-      for (const storageRootDir of await collectLegacyMatrixStateRoots(
-        params.stateDir,
-        MATRIX_RECOVERY_KEY_FILENAME,
-      )) {
-        if (!readLegacyMatrixRecoveryKeyState(storageRootDir)) {
-          continue;
-        }
-        previews.push(`Matrix recovery-key JSON can migrate to SQLite: ${storageRootDir}`);
-      }
-      return previews.length > 0 ? { preview: previews } : null;
-    },
-    async migrateLegacyState(params) {
-      const changes: string[] = [];
-      const warnings: string[] = [];
-      for (const storageRootDir of await collectLegacyMatrixStateRoots(
-        params.stateDir,
-        MATRIX_RECOVERY_KEY_FILENAME,
-      )) {
-        const payload = readLegacyMatrixRecoveryKeyState(storageRootDir);
-        if (!payload) {
-          continue;
-        }
-        const store = params.context.openPluginStateKeyedStore<MatrixStoredRecoveryKey>(
-          openMatrixRecoveryKeyStoreOptions(storageRootDir),
-        );
-        if (await hasMatrixRecoveryKeyStateInStore({ store })) {
+      };
+
+      const gathered: LegacyInboundDedupeMarker[] = [];
+      const sqliteRootsToRetire: string[] = [];
+      for (const storageRootDir of sources.sqliteRoots) {
+        try {
+          const source = await readLegacyInboundDedupeSqliteSource(storageRootDir);
+          if (source.legacyRowCount === 0) {
+            continue;
+          }
+          gathered.push(...source.markers);
+          sqliteRootsToRetire.push(storageRootDir);
+        } catch (err) {
           warnings.push(
-            `Skipped Matrix recovery-key import for ${storageRootDir} because SQLite already has recovery-key state`,
+            `Failed reading Matrix inbound dedupe rows for ${storageRootDir}: ${String(err)}; left legacy rows in place`,
           );
-          await archiveLegacyMatrixStateFile({
-            storageRootDir,
-            filename: MATRIX_RECOVERY_KEY_FILENAME,
-            label: "Matrix recovery key",
-            changes,
-            warnings,
-          });
-          continue;
         }
-        await writeMatrixRecoveryKeyStateToStore({ payload, store });
-        changes.push(`Migrated Matrix recovery-key JSON to SQLite for ${storageRootDir}`);
-        await archiveLegacyMatrixStateFile({
-          storageRootDir,
-          filename: MATRIX_RECOVERY_KEY_FILENAME,
-          label: "Matrix recovery key",
-          changes,
-          warnings,
+      }
+      if (sqliteRootsToRetire.length === 0) {
+        await recordCompletionIfClean();
+        return { changes, warnings };
+      }
+
+      try {
+        const result = await importInboundDedupeMarkersToIngress({
+          context: params.context,
+          markers: gathered,
         });
-      }
-      return { changes, warnings };
-    },
-  },
-  {
-    id: "matrix-idb-snapshot-json-to-plugin-state",
-    label: "Matrix IndexedDB snapshot",
-    async detectLegacyState(params) {
-      const previews: string[] = [];
-      for (const storageRootDir of await collectLegacyMatrixStateRoots(
-        params.stateDir,
-        MATRIX_IDB_SNAPSHOT_FILENAME,
-      )) {
-        const snapshot = await readLegacyMatrixIdbSnapshotState(storageRootDir);
-        if (!snapshot) {
-          continue;
-        }
-        previews.push(`Matrix IndexedDB snapshot JSON can migrate to SQLite: ${storageRootDir}`);
-      }
-      return previews.length > 0 ? { preview: previews } : null;
-    },
-    async migrateLegacyState(params) {
-      const changes: string[] = [];
-      const warnings: string[] = [];
-      for (const storageRootDir of await collectLegacyMatrixStateRoots(
-        params.stateDir,
-        MATRIX_IDB_SNAPSHOT_FILENAME,
-      )) {
-        const snapshot = await readLegacyMatrixIdbSnapshotState(storageRootDir);
-        if (!snapshot) {
-          continue;
-        }
-        const store = params.context.openPluginStateKeyedStore<MatrixIdbSnapshotRecord>(
-          openMatrixIdbSnapshotStoreOptions(storageRootDir),
-        );
-        if (await hasMatrixIdbSnapshotStateInStore({ store })) {
-          warnings.push(
-            `Skipped Matrix IndexedDB snapshot import for ${storageRootDir} because SQLite already has snapshot state`,
-          );
-          await archiveLegacyMatrixStateFile({
-            storageRootDir,
-            filename: MATRIX_IDB_SNAPSHOT_FILENAME,
-            label: "Matrix IndexedDB snapshot",
-            changes,
-            warnings,
-          });
-          continue;
-        }
-        await writeMatrixIdbSnapshotJsonToStore({
-          snapshotJson: JSON.stringify(snapshot),
-          databaseCount: snapshot.length,
-          store,
-        });
-        changes.push(`Migrated Matrix IndexedDB snapshot JSON to SQLite for ${storageRootDir}`);
-        await archiveLegacyMatrixStateFile({
-          storageRootDir,
-          filename: MATRIX_IDB_SNAPSHOT_FILENAME,
-          label: "Matrix IndexedDB snapshot",
-          changes,
-          warnings,
-        });
-      }
-      return { changes, warnings };
-    },
-  },
-  {
-    id: "matrix-legacy-crypto-migration-json-to-plugin-state",
-    label: "Matrix legacy crypto migration",
-    async detectLegacyState(params) {
-      const previews: string[] = [];
-      for (const storageRootDir of await collectLegacyMatrixStateRoots(
-        params.stateDir,
-        MATRIX_LEGACY_CRYPTO_MIGRATION_FILENAME,
-      )) {
-        if (!readLegacyMatrixLegacyCryptoMigrationState(storageRootDir)) {
-          continue;
-        }
-        previews.push(
-          `Matrix legacy crypto migration JSON can migrate to SQLite: ${storageRootDir}`,
-        );
-      }
-      return previews.length > 0 ? { preview: previews } : null;
-    },
-    async migrateLegacyState(params) {
-      const changes: string[] = [];
-      const warnings: string[] = [];
-      for (const storageRootDir of await collectLegacyMatrixStateRoots(
-        params.stateDir,
-        MATRIX_LEGACY_CRYPTO_MIGRATION_FILENAME,
-      )) {
-        const state = readLegacyMatrixLegacyCryptoMigrationState(storageRootDir);
-        if (!state) {
-          continue;
-        }
-        const store = params.context.openPluginStateKeyedStore<MatrixLegacyCryptoMigrationState>(
-          openMatrixLegacyCryptoMigrationStoreOptions(storageRootDir),
-        );
-        if (await hasMatrixLegacyCryptoMigrationStateInStore({ store })) {
-          warnings.push(
-            `Skipped Matrix legacy crypto migration import for ${storageRootDir} because SQLite already has migration state`,
-          );
-          await archiveLegacyMatrixStateFile({
-            storageRootDir,
-            filename: MATRIX_LEGACY_CRYPTO_MIGRATION_FILENAME,
-            label: "Matrix legacy crypto migration",
-            changes,
-            warnings,
-          });
-          continue;
-        }
-        await writeMatrixLegacyCryptoMigrationStateToStore({ state, store });
         changes.push(
-          `Migrated Matrix legacy crypto migration JSON to SQLite for ${storageRootDir}`,
+          `Migrated Matrix inbound dedupe markers to the durable ingress spool (${result.imported} of ${result.total} entries)`,
         );
-        await archiveLegacyMatrixStateFile({
-          storageRootDir,
-          filename: MATRIX_LEGACY_CRYPTO_MIGRATION_FILENAME,
-          label: "Matrix legacy crypto migration",
-          changes,
-          warnings,
-        });
+      } catch (err) {
+        warnings.push(
+          `Failed importing Matrix inbound dedupe markers: ${String(err)}; left legacy sources in place`,
+        );
+        return { changes, warnings };
       }
+
+      for (const storageRootDir of sqliteRootsToRetire) {
+        try {
+          await retireLegacyInboundDedupeSqliteRows(storageRootDir);
+          changes.push(`Retired Matrix inbound dedupe rows for ${storageRootDir}`);
+        } catch (err) {
+          warnings.push(
+            `Failed retiring Matrix inbound dedupe rows for ${storageRootDir}: ${String(err)}`,
+          );
+        }
+      }
+      await recordCompletionIfClean();
       return { changes, warnings };
     },
   },
+  matrixReplayGuardIngressMigration,
+  matrixSyncCacheMigration,
 ];

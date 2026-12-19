@@ -1,249 +1,272 @@
-// Owns the lifecycle of operator terminal sessions: one PTY per open, bound to
-// the connection that opened it, streamed back over the gateway event channel.
 import { randomUUID } from "node:crypto";
-import { spawnTerminalPty, type TerminalPtyHandle } from "./pty.js";
+import {
+  ensureTerminalUploadCleanup,
+  stageTerminalUpload,
+  type TerminalUploadFile,
+  type TerminalUploadResult,
+} from "../../infra/terminal-file-upload.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { spawnTerminalPty } from "../../process/terminal-pty.js";
+import {
+  agentTerminalOwnerMatches,
+  AgentTerminalSessionDrainTracker,
+} from "./agent-session-drain.js";
+import type { TerminalBackend } from "./backend.js";
+import { composeTerminalIntroBanner } from "./intro-banner.js";
+import { TerminalOutputController } from "./output-flow-control.js";
+import { TerminalOutputRing } from "./output-ring.js";
+import { TerminalConnectionIndex } from "./session-connection-index.js";
+import {
+  DEFAULT_MAX_DETACHED_SESSIONS,
+  DEFAULT_MAX_SESSIONS,
+  DEFAULT_SCROLLBACK_CHARS,
+} from "./session-limits.js";
+import type {
+  AgentTerminalOwner,
+  AgentTerminalSessionDrain,
+  TerminalAgentActionOutcome,
+  TerminalEventSink,
+  TerminalExitReason,
+  TerminalOpenOutcome,
+  TerminalOpenRequest,
+  TerminalPendingOpen,
+  TerminalSession,
+  TerminalSessionManagerOptions,
+  TerminalOwner,
+} from "./session-manager.types.js";
+import {
+  terminalAttachSummary,
+  terminalSessionRecipientIds,
+  terminalSessionSummary,
+} from "./session-projection.js";
+import {
+  TERMINAL_EVENT_DATA,
+  TERMINAL_EVENT_EXIT,
+  type TerminalAttachSummary,
+  type TerminalSessionSummary,
+} from "./session-types.js";
+export { DEFAULT_TERMINAL_DETACH_SECONDS } from "./session-limits.js";
 
-/** Emits one terminal event frame to the single owning connection. */
-export type TerminalEventSink = (connId: string, event: string, payload: unknown) => void;
+const log = createSubsystemLogger("gateway/terminal");
 
-/** Injectable PTY spawner so tests can drive sessions without a real shell. */
-export type TerminalSpawner = typeof spawnTerminalPty;
-
-export const TERMINAL_EVENT_DATA = "terminal.data" as const;
-export const TERMINAL_EVENT_EXIT = "terminal.exit" as const;
-
-type TerminalExitReason = "process_exit" | "closed" | "disconnected" | "detached" | "error";
-
-type TerminalSession = {
-  id: string;
-  /** Owning connection; null while the session is detached. */
-  connId: string | null;
-  agentId: string;
-  cwd: string;
-  shell: string;
-  pty: TerminalPtyHandle;
-  seq: number;
-  closed: boolean;
-  createdAtMs: number;
-  buffer: TerminalOutputRing;
-  /** Kills the session when a detach outlives the grace period. */
-  reaper: ReturnType<typeof setTimeout> | null;
-  detachedAtMs: number | null;
-};
-
-/** One session's facts as reported by terminal.list. */
-export type TerminalSessionSummary = {
-  sessionId: string;
-  agentId: string;
-  shell: string;
-  cwd: string;
-  attached: boolean;
-  createdAtMs: number;
-};
-
-/** Bounds concurrent shells so a client cannot exhaust host processes. */
-const DEFAULT_MAX_SESSIONS = 24;
-/**
- * Rolling output kept per session for reattach replay and terminal.text,
- * in UTF-16 code units (≈ bytes for typical terminal output). Constant, not
- * config: ~256 KiB × session cap bounds worst-case memory at a few MiB.
- */
-const DEFAULT_SCROLLBACK_CHARS = 256 * 1024;
-/**
- * Cap on simultaneously detached sessions; the oldest detached session is
- * killed to make room. Keeps repeated disconnects from parking a full
- * session-cap worth of headless shells.
- */
-const DEFAULT_MAX_DETACHED_SESSIONS = 8;
-/** Default grace period before a detached session is killed (seconds). */
-export const DEFAULT_TERMINAL_DETACH_SECONDS = 300;
-
-/**
- * Bounded ring of recent PTY output. Raw bytes, not a screen snapshot: after
- * head truncation a replay can start mid-escape-sequence; emulators recover on
- * the next full repaint (prompt, clear, resize-triggered redraw). A true
- * server-side VT snapshot would need a terminal emulator per session and is a
- * tracked follow-up.
- */
-class TerminalOutputRing {
-  private chunks: string[] = [];
-  private total = 0;
-
-  constructor(private readonly cap: number) {}
-
-  push(chunk: string): void {
-    if (chunk.length >= this.cap) {
-      this.chunks = [chunk.slice(chunk.length - this.cap)];
-      this.total = this.cap;
-      return;
-    }
-    this.chunks.push(chunk);
-    this.total += chunk.length;
-    // Evict whole chunks (PTY write granularity) so surviving data keeps its
-    // original boundaries; the ring may briefly dip below cap, never above.
-    while (this.total > this.cap && this.chunks.length > 1) {
-      const head = this.chunks.shift();
-      if (!head) {
-        break;
-      }
-      this.total -= head.length;
-    }
-  }
-
-  snapshot(): string {
-    return this.chunks.join("");
-  }
+function killTerminalBackend(backend: TerminalBackend): void {
+  try {
+    backend.kill();
+  } catch {}
 }
 
-export type TerminalSessionManagerOptions = {
-  emit: TerminalEventSink;
-  spawn?: TerminalSpawner;
-  maxSessions?: number;
-  env?: NodeJS.ProcessEnv;
-  /**
-   * How long a session may stay detached after its connection drops before it
-   * is killed. 0 (default) preserves kill-on-disconnect; the config-facing
-   * default lives in DEFAULT_TERMINAL_DETACH_SECONDS and is applied by the
-   * gateway wiring.
-   */
-  detachGraceMs?: number;
-  maxDetachedSessions?: number;
-  scrollbackChars?: number;
-};
+function gatewayLocalTerminalBlockReason(options: TerminalSessionManagerOptions) {
+  return options.disableGatewayLocalTerminals
+    ? "Gateway-local terminals are disabled by deployment policy; contact the Gateway deployment administrator to enable them."
+    : undefined;
+}
 
-/** Parameters for a resolved host terminal launch (isolation already checked). */
-export type TerminalOpenRequest = {
-  connId: string;
-  agentId: string;
-  cwd: string;
-  shell: string;
-  args: string[];
-  cols: number;
-  rows: number;
-  env: Record<string, string>;
-};
-
-export type TerminalOpenOutcome =
-  | { ok: true; sessionId: string; agentId: string; cwd: string; shell: string }
-  | { ok: false; code: "limit" | "spawn_failed" | "closed"; message: string };
-
-/** Abort state shared between a pending open and lifecycle/policy teardown. */
-type OpenToken = { agentId: string; abortMessage?: string };
-
-/**
- * Tracks live PTY sessions keyed by session id, with a reverse index by
- * connection so a disconnect can tear down every shell it owned.
- */
 export class TerminalSessionManager {
   private readonly sessions = new Map<string, TerminalSession>();
-  private readonly byConn = new Map<string, Set<string>>();
-  // Opens still awaiting spawn, keyed by connection. A disconnect flips their
-  // abort flag so the resumed open kills the PTY instead of registering an
-  // orphan for a dead connection.
-  private readonly pendingOpens = new Map<string, Set<OpenToken>>();
+  private readonly pendingOpens = new Map<TerminalPendingOpen, TerminalOwner>();
+  private readonly agentSessionDrain = new AgentTerminalSessionDrainTracker();
+  private readonly sessionConnections = new TerminalConnectionIndex<string>();
+  private readonly pendingConnections = new TerminalConnectionIndex<TerminalPendingOpen>();
   private readonly emit: TerminalEventSink;
-  private readonly spawn: TerminalSpawner;
+  private readonly getBufferedAmount: (connId: string) => number | undefined;
+  private readonly spawn: typeof spawnTerminalPty;
+  readonly gatewayLocalTerminalBlockReason: string | undefined;
+  private readonly withOpenAdmission: TerminalSessionManagerOptions["withOpenAdmission"];
   private readonly maxSessions: number;
-  private readonly detachGraceMs: number;
+  private detachGraceMs: number;
   private readonly maxDetachedSessions: number;
   private readonly scrollbackChars: number;
-  // Slots reserved by opens that are still awaiting spawn. Counted against the
-  // cap so concurrent opens cannot all pass the check and exceed maxSessions.
   private opening = 0;
+  private spawning = 0;
 
   constructor(options: TerminalSessionManagerOptions) {
     this.emit = options.emit;
+    this.getBufferedAmount = options.getBufferedAmount ?? (() => undefined);
     this.spawn = options.spawn ?? spawnTerminalPty;
+    this.gatewayLocalTerminalBlockReason = gatewayLocalTerminalBlockReason(options);
+    this.withOpenAdmission = options.withOpenAdmission;
     this.maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
     this.detachGraceMs = options.detachGraceMs ?? 0;
     this.maxDetachedSessions = options.maxDetachedSessions ?? DEFAULT_MAX_DETACHED_SESSIONS;
     this.scrollbackChars = options.scrollbackChars ?? DEFAULT_SCROLLBACK_CHARS;
   }
 
-  /** Number of live sessions; used by tests and health surfaces. */
   get size(): number {
     return this.sessions.size;
   }
 
-  /** Spawns a shell and wires its output/exit to the owning connection. */
   async open(request: TerminalOpenRequest): Promise<TerminalOpenOutcome> {
-    if (this.sessions.size + this.opening >= this.maxSessions) {
+    return this.withOpenAdmission
+      ? await this.withOpenAdmission(request, (admitted) => this.openAdmitted(admitted))
+      : await this.openAdmitted(request);
+  }
+
+  private async openAdmitted(request: TerminalOpenRequest): Promise<TerminalOpenOutcome> {
+    if (
+      this.gatewayLocalTerminalBlockReason &&
+      (request.executionHost !== "node" || !request.createBackend)
+    ) {
+      return {
+        ok: false,
+        code: "disabled",
+        message: this.gatewayLocalTerminalBlockReason,
+      };
+    }
+    if (request.signal?.aborted) {
+      return { ok: false, code: "closed", message: this.openAbortMessage(request.signal) };
+    }
+    if (this.agentSessionDrain.isActive(request.owner, request.agentId)) {
+      return { ok: false, code: "closed", message: "terminal session is closing" };
+    }
+    if (this.spawning >= this.maxSessions * 2) {
       return {
         ok: false,
         code: "limit",
-        message: `terminal session limit reached (${this.maxSessions})`,
+        message: `terminal spawn limit reached (${this.maxSessions * 2})`,
       };
     }
-    // Reserve the slot before the async spawn so it is visible to concurrent opens.
+    const sessionLimitReached = (): TerminalOpenOutcome => ({
+      ok: false,
+      code: "limit",
+      message: `terminal session limit reached (${this.maxSessions})`,
+    });
+    if (this.sessions.size + this.opening >= this.maxSessions + this.idleAgentSessions().length) {
+      return sessionLimitReached();
+    }
     this.opening += 1;
-    const token: OpenToken = { agentId: request.agentId };
-    this.trackPendingOpen(request.connId, token);
-    let pty: TerminalPtyHandle;
-    try {
-      pty = await this.spawn({
-        file: request.shell,
-        args: request.args,
-        cwd: request.cwd,
-        env: request.env,
-        cols: request.cols,
-        rows: request.rows,
-      });
-    } catch (err) {
+    this.spawning += 1;
+    let reservationActive = true;
+    const releaseReservation = () => {
+      if (!reservationActive) {
+        return;
+      }
+      reservationActive = false;
       this.opening -= 1;
-      this.untrackPendingOpen(request.connId, token);
+    };
+    const pending: TerminalPendingOpen = {
+      agentId: request.agentId,
+      abort: (message) => {
+        pending.abortMessage ??= message;
+        releaseReservation();
+      },
+    };
+    const abortPending = () => {
+      pending.abort(this.openAbortMessage(request.signal));
+    };
+    request.signal?.addEventListener("abort", abortPending, { once: true });
+    this.trackPendingOpen(request.owner, pending, request.viewerConnId);
+    let backend: TerminalBackend;
+    const spawn = this.spawn;
+    try {
+      backend = request.createBackend
+        ? await request.createBackend()
+        : await spawn({
+            executionIntent: "gateway-internal",
+            file: request.shell,
+            args: request.args,
+            cwd: request.cwd,
+            env: request.env,
+            cols: request.cols,
+            rows: request.rows,
+          });
+    } catch (err) {
+      this.spawning -= 1;
+      releaseReservation();
+      this.untrackPendingOpen(request.owner, pending, request.viewerConnId);
+      request.signal?.removeEventListener("abort", abortPending);
       const message = err instanceof Error ? err.message : String(err);
       return { ok: false, code: "spawn_failed", message };
     }
-    // Hand the reservation over to the live session (synchronous from here — no
-    // await — so the counts never both drop).
-    this.opening -= 1;
-    this.untrackPendingOpen(request.connId, token);
-    if (token.abortMessage) {
-      // The owning connection disconnected while the shell was spawning; kill it
-      // now rather than register an orphan no one can reach or close.
-      try {
-        pty.kill();
-      } catch {
-        // Best-effort; the process may already be gone.
+    this.spawning -= 1;
+    releaseReservation();
+    request.signal?.removeEventListener("abort", abortPending);
+    if (pending.abortMessage) {
+      backend.onExit(() => this.untrackPendingOpen(request.owner, pending, request.viewerConnId));
+      killTerminalBackend(backend);
+      return { ok: false, code: "closed", message: pending.abortMessage };
+    }
+    this.untrackPendingOpen(request.owner, pending, request.viewerConnId);
+    if (this.sessions.size >= this.maxSessions) {
+      const victim = this.idleAgentSessions()[0];
+      if (!victim) {
+        killTerminalBackend(backend);
+        return sessionLimitReached();
       }
-      return { ok: false, code: "closed", message: token.abortMessage };
+      log.info(
+        `evicted idle agent terminal session under pool pressure: id=${victim.id} agent=${victim.agentId} idleMs=${Date.now() - victim.lastActivityAtMs}`,
+      );
+      this.finalize(victim, "closed", {});
     }
 
+    const sessionId = randomUUID();
+    const buffer = new TerminalOutputRing(this.scrollbackChars);
+    const output = new TerminalOutputController({
+      backend,
+      getConnIds: () => terminalSessionRecipientIds(session),
+      getBufferedAmount: this.getBufferedAmount,
+      record: (chunk) => buffer.push(chunk),
+      emit: (connIds, data, seq) => {
+        for (const connId of connIds) {
+          this.emit(connId, TERMINAL_EVENT_DATA, {
+            sessionId,
+            seq,
+            data,
+          });
+        }
+      },
+    });
     const session: TerminalSession = {
-      id: randomUUID(),
-      connId: request.connId,
+      id: sessionId,
+      owner: request.owner,
+      viewers: request.viewerConnId ? new Set([request.viewerConnId]) : new Set(),
+      ...(request.owner.kind === "agent" && request.viewerConnId
+        ? { unadoptedViewerConnId: request.viewerConnId }
+        : {}),
       agentId: request.agentId,
       cwd: request.cwd,
       shell: request.shell,
-      pty,
-      seq: 0,
+      ...(request.title ? { title: request.title } : {}),
+      backend,
+      stageUpload: request.stageUpload ?? stageTerminalUpload,
       closed: false,
       createdAtMs: Date.now(),
-      buffer: new TerminalOutputRing(this.scrollbackChars),
+      buffer,
+      output,
       reaper: null,
       detachedAtMs: null,
+      lastActivityAtMs: Date.now(),
     };
     this.sessions.set(session.id, session);
-    this.indexByConn(request.connId, session.id);
+    if (request.owner.kind === "conn") {
+      this.sessionConnections.add(request.owner.connId, session.id);
+    }
+    if (request.viewerConnId) {
+      this.sessionConnections.add(request.viewerConnId, session.id);
+    }
+    if (request.owner.kind === "conn" || request.viewerConnId) {
+      session.output.push(composeTerminalIntroBanner());
+    }
 
-    pty.onData((chunk) => {
-      if (session.closed) {
-        return;
+    backend.onData((chunk) => {
+      if (!session.closed) {
+        session.lastActivityAtMs = Date.now();
+        session.output.push(chunk);
       }
-      // Always buffer so attach can replay; stream only while a conn owns it.
-      session.buffer.push(chunk);
-      if (session.connId === null) {
-        return;
-      }
-      this.emit(session.connId, TERMINAL_EVENT_DATA, {
-        sessionId: session.id,
-        seq: session.seq++,
-        data: chunk,
-      });
     });
-    pty.onExit((event) => {
+    backend.onExit((event) => {
+      this.agentSessionDrain.observeExit(session);
       const signal = event.signal && event.signal !== 0 ? event.signal : null;
-      this.finalize(session, "process_exit", { exitCode: event.exitCode ?? null, signal });
+      this.finalize(
+        session,
+        event.error ? "error" : "process_exit",
+        {
+          exitCode: event.exitCode ?? null,
+          signal,
+          ...(event.error ? { error: event.error } : {}),
+        },
+        { backendExited: true },
+      );
+      this.agentSessionDrain.settleIfIdle(session.owner, session.agentId);
     });
 
     return {
@@ -255,154 +278,218 @@ export class TerminalSessionManager {
     };
   }
 
-  /** Writes client input to a session; returns false when the session is gone. */
   write(connId: string, sessionId: string, data: string): boolean {
-    const session = this.ownedSession(connId, sessionId);
-    if (!session) {
-      return false;
-    }
-    try {
-      session.pty.write(data);
-      return true;
-    } catch {
-      this.finalize(session, "error", { error: "write failed" });
-      return false;
-    }
+    return this.updateSession(connId, sessionId, ["write", data]).ok;
   }
 
-  /** Applies a new PTY grid size; returns false when the session is gone. */
+  writeAgent(
+    owner: AgentTerminalOwner,
+    sessionId: string,
+    data: string,
+  ): TerminalAgentActionOutcome {
+    return this.updateSession(owner, sessionId, ["write", data]);
+  }
+
   resize(connId: string, sessionId: string, cols: number, rows: number): boolean {
-    const session = this.ownedSession(connId, sessionId);
+    return this.updateSession(connId, sessionId, ["resize", cols, rows]).ok;
+  }
+
+  resizeAgent(
+    owner: AgentTerminalOwner,
+    sessionId: string,
+    cols: number,
+    rows: number,
+  ): TerminalAgentActionOutcome {
+    return this.updateSession(owner, sessionId, ["resize", cols, rows]);
+  }
+
+  private updateSession(
+    owner: string | AgentTerminalOwner,
+    sessionId: string,
+    action: ["write", string] | ["resize", number, number],
+  ): TerminalAgentActionOutcome {
+    const session = this.ownedSession(owner, sessionId);
     if (!session) {
-      return false;
+      return { ok: false, code: "session_unavailable" };
     }
     try {
-      session.pty.resize(cols, rows);
-      return true;
+      if (action[0] === "write") {
+        session.lastActivityAtMs = Date.now();
+        session.output.noteInput();
+        session.backend.write(action[1]);
+      } else {
+        session.backend.resize(action[1], action[2]);
+      }
+      return { ok: true };
     } catch {
-      return false;
+      this.finalize(session, "error", { error: `${action[0]} failed` });
+      return { ok: false, code: "backend_failed" };
     }
   }
 
-  /** Closes one session on operator request. */
-  close(connId: string, sessionId: string): boolean {
+  async upload(
+    connId: string,
+    sessionId: string,
+    file: TerminalUploadFile,
+  ): Promise<TerminalUploadResult | undefined> {
     const session = this.ownedSession(connId, sessionId);
     if (!session) {
+      return undefined;
+    }
+    const result = await session.stageUpload(file);
+    return this.ownedSession(connId, sessionId) === session ? result : undefined;
+  }
+
+  close(connId: string, sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return false;
+    }
+    if (session.owner?.kind === "agent") {
+      if (!session.viewers.has(connId)) {
+        return false;
+      }
+      if (session.unadoptedViewerConnId === connId) {
+        this.finalize(session, "closed", {});
+        return true;
+      }
+      return this.removeViewer(session, connId);
+    }
+    if (session.owner?.kind !== "conn" || session.owner.connId !== connId || session.closed) {
       return false;
     }
     this.finalize(session, "closed", {});
     return true;
   }
 
-  /**
-   * Rebinds a live-or-detached session to `connId` and returns the replay
-   * buffer. Take-over is deliberate: the surface is operator.admin (full host
-   * access already), so any admin connection may adopt any session; a previous
-   * live owner is notified with reason "detached". Snapshot and rebind happen
-   * in one synchronous step, so no PTY chunk can land in both the returned
-   * buffer and the new owner's event stream.
-   */
-  attach(
-    connId: string,
-    sessionId: string,
-  ):
-    | { sessionId: string; agentId: string; cwd: string; shell: string; buffer: string }
-    | undefined {
+  closeAgent(owner: AgentTerminalOwner, sessionId: string): TerminalAgentActionOutcome {
+    const session = this.ownedSession(owner, sessionId);
+    if (!session) {
+      return { ok: false, code: "session_unavailable" };
+    }
+    this.finalize(session, "closed", {});
+    return { ok: true };
+  }
+
+  beginAgentSessionDrain(
+    owner: AgentTerminalOwner | string,
+    assertCurrent?: () => void,
+  ): AgentTerminalSessionDrain {
+    return this.agentSessionDrain.begin(owner, {
+      pendingOpens: this.pendingOpens,
+      sessions: this.sessions,
+      closeSession: (session) => this.finalize(session, "closed", {}, { assertCurrent }),
+      assertCurrent,
+    });
+  }
+
+  attach(connId: string, sessionId: string): TerminalAttachSummary | undefined {
     const session = this.sessions.get(sessionId);
     if (!session || session.closed) {
       return undefined;
+    }
+    if (session.owner?.kind === "agent") {
+      delete session.unadoptedViewerConnId;
+      session.output.prepareViewerAttach();
+      session.viewers.add(connId);
+      this.sessionConnections.add(connId, session.id);
+      return terminalAttachSummary(session);
     }
     if (session.reaper) {
       clearTimeout(session.reaper);
       session.reaper = null;
     }
+    session.output.resetOwnership();
     session.detachedAtMs = null;
-    if (session.connId !== null && session.connId !== connId) {
-      this.byConn.get(session.connId)?.delete(session.id);
-      this.emit(session.connId, TERMINAL_EVENT_EXIT, {
+    const previousConnId = session.owner?.kind === "conn" ? session.owner.connId : null;
+    if (previousConnId !== null && previousConnId !== connId) {
+      this.sessionConnections.remove(previousConnId, session.id);
+      this.emit(previousConnId, TERMINAL_EVENT_EXIT, {
         sessionId: session.id,
         exitCode: null,
         signal: null,
         reason: "detached",
       });
     }
-    session.connId = connId;
-    this.indexByConn(connId, session.id);
-    return {
-      sessionId: session.id,
-      agentId: session.agentId,
-      cwd: session.cwd,
-      shell: session.shell,
-      buffer: session.buffer.snapshot(),
-    };
+    session.owner = { kind: "conn", connId };
+    this.sessionConnections.add(connId, session.id);
+    return terminalAttachSummary(session);
   }
 
-  /** Every live session, oldest first; all admin connections see the same list. */
   list(): TerminalSessionSummary[] {
     return [...this.sessions.values()]
       .filter((session) => !session.closed)
-      .map((session) => ({
-        sessionId: session.id,
-        agentId: session.agentId,
-        shell: session.shell,
-        cwd: session.cwd,
-        attached: session.connId !== null,
-        createdAtMs: session.createdAtMs,
-      }))
+      .map(terminalSessionSummary)
       .toSorted((a, b) => a.createdAtMs - b.createdAtMs);
   }
 
-  /** Raw buffered output for one session, or undefined when it is gone. */
   snapshot(sessionId: string): string | undefined {
     const session = this.sessions.get(sessionId);
-    if (!session || session.closed) {
-      return undefined;
-    }
-    return session.buffer.snapshot();
+    return session && !session.closed ? session.buffer.snapshot() : undefined;
   }
 
-  private trackPendingOpen(connId: string, token: OpenToken): void {
-    let set = this.pendingOpens.get(connId);
-    if (!set) {
-      set = new Set();
-      this.pendingOpens.set(connId, set);
-    }
-    set.add(token);
+  snapshotAgent(owner: AgentTerminalOwner, sessionId: string): string | undefined {
+    return this.ownedSession(owner, sessionId)?.buffer.snapshot();
   }
 
-  private untrackPendingOpen(connId: string, token: OpenToken): void {
-    const set = this.pendingOpens.get(connId);
-    if (set) {
-      set.delete(token);
-      if (set.size === 0) {
-        this.pendingOpens.delete(connId);
-      }
+  listAgent(owner: AgentTerminalOwner): TerminalSessionSummary[] {
+    return [...this.sessions.values()]
+      .filter((session) => !session.closed && agentTerminalOwnerMatches(session.owner, owner))
+      .map(terminalSessionSummary)
+      .toSorted((a, b) => a.createdAtMs - b.createdAtMs);
+  }
+
+  private trackPendingOpen(
+    owner: TerminalOwner,
+    pending: TerminalPendingOpen,
+    viewerConnId?: string,
+  ): void {
+    this.pendingOpens.set(pending, owner);
+    const connId = owner.kind === "conn" ? owner.connId : viewerConnId;
+    if (connId) {
+      this.pendingConnections.add(connId, pending);
     }
   }
 
-  /**
-   * Handles a dropped connection: detaches its sessions for later reattach
-   * when a grace period is configured, otherwise kills them (legacy behavior,
-   * still selected by detachedSessionTimeoutSeconds: 0).
-   */
+  private openAbortMessage(signal: AbortSignal | undefined): string {
+    return signal?.reason instanceof Error ? signal.reason.message : "terminal open cancelled";
+  }
+
+  private untrackPendingOpen(
+    owner: TerminalOwner,
+    pending: TerminalPendingOpen,
+    viewerConnId?: string,
+  ): void {
+    this.pendingOpens.delete(pending);
+    this.agentSessionDrain.settleIfIdle(owner, pending.agentId);
+    const connId = owner.kind === "conn" ? owner.connId : viewerConnId;
+    if (connId) {
+      this.pendingConnections.remove(connId, pending);
+    }
+  }
+
   handleDisconnect(connId: string): void {
-    // Abort opens still awaiting spawn so they don't register orphaned PTYs.
-    // These stay kill-on-disconnect even with detach enabled: the open RPC
-    // never answered, so the client has no session id to reattach.
-    const opens = this.pendingOpens.get(connId);
-    if (opens) {
-      for (const token of opens) {
-        token.abortMessage = "connection closed during open";
-      }
+    for (const pending of this.pendingConnections.get(connId) ?? []) {
+      pending.abort("connection closed during open");
     }
-    const ids = this.byConn.get(connId);
+    const ids = this.sessionConnections.get(connId);
     if (!ids) {
       return;
     }
-    // Snapshot first: finalize()/detach() mutate the same set during iteration.
-    for (const id of Array.from(ids)) {
+    for (const id of ids) {
       const session = this.sessions.get(id);
       if (!session) {
+        continue;
+      }
+      if (session.owner?.kind === "agent") {
+        if (session.unadoptedViewerConnId === connId) {
+          this.finalize(session, "disconnected", {}, { silent: true });
+          continue;
+        }
+        this.removeViewer(session, connId);
+        continue;
+      }
+      if (session.owner?.kind !== "conn" || session.owner.connId !== connId) {
         continue;
       }
       if (this.detachGraceMs > 0) {
@@ -411,23 +498,15 @@ export class TerminalSessionManager {
         this.finalize(session, "disconnected", {}, { silent: true });
       }
     }
-    this.byConn.delete(connId);
+    this.sessionConnections.clear(connId);
   }
 
-  /** Closes live and pending sessions whose agent no longer permits a host shell. */
   closeDisallowedAgents(isAllowed: (agentId: string) => boolean): void {
-    // Config can change while spawn is awaiting the native PTY import. Mark the
-    // pending open so it kills the process instead of registering stale access.
-    for (const opens of this.pendingOpens.values()) {
-      for (const token of opens) {
-        if (!isAllowed(token.agentId)) {
-          token.abortMessage = "terminal closed because the agent policy changed";
-        }
+    for (const pending of this.pendingOpens.keys()) {
+      if (!isAllowed(pending.agentId)) {
+        pending.abort("terminal closed because the agent policy changed");
       }
     }
-    // Snapshot first: finalize() mutates the session map. Detached sessions of
-    // disallowed agents are killed too; finalize clears their reaper and skips
-    // the exit event when no connection owns the stream.
     for (const session of Array.from(this.sessions.values())) {
       if (!isAllowed(session.agentId)) {
         this.finalize(session, "closed", {
@@ -437,22 +516,43 @@ export class TerminalSessionManager {
     }
   }
 
-  /** Parks a session ownerless with a reaper; PTY output keeps buffering. */
   private detach(session: TerminalSession): void {
-    session.connId = null;
+    session.output.resetOwnership();
+    session.owner = null;
     session.detachedAtMs = Date.now();
-    session.reaper = setTimeout(() => {
-      // Silent: nobody owns the stream, so there is no socket to notify.
-      this.finalize(session, "disconnected", {}, { silent: true });
-    }, this.detachGraceMs);
-    // Never keep the process alive just to reap an abandoned shell.
-    session.reaper.unref?.();
+    this.scheduleDetachedExpiry(session, session.detachedAtMs);
     this.enforceDetachedCap();
+  }
+
+  updateDetachGraceMs(graceMs: number): void {
+    if (this.detachGraceMs === graceMs) {
+      return;
+    }
+    this.detachGraceMs = graceMs;
+    for (const session of this.sessions.values()) {
+      if (session.detachedAtMs !== null) {
+        this.scheduleDetachedExpiry(session, session.detachedAtMs);
+      }
+    }
+  }
+
+  private scheduleDetachedExpiry(session: TerminalSession, detachedAtMs: number): void {
+    if (session.reaper) {
+      clearTimeout(session.reaper);
+    }
+    const remainingMs = detachedAtMs + this.detachGraceMs - Date.now();
+    if (remainingMs <= 0) {
+      this.finalize(session, "disconnected", {}, { silent: true });
+      return;
+    }
+    session.reaper = setTimeout(() => {
+      this.finalize(session, "disconnected", {}, { silent: true });
+    }, remainingMs).unref();
   }
 
   private enforceDetachedCap(): void {
     const detached = [...this.sessions.values()]
-      .filter((session) => !session.closed && session.connId === null)
+      .filter((session) => !session.closed && session.owner === null)
       .toSorted((a, b) => (a.detachedAtMs ?? 0) - (b.detachedAtMs ?? 0));
     for (const session of detached.slice(
       0,
@@ -462,39 +562,56 @@ export class TerminalSessionManager {
     }
   }
 
-  /**
-   * Tears down every session — detached ones included — on gateway
-   * shutdown/stop. Silent because the sockets are going away anyway (disabling
-   * the terminal is a `gateway` restart, so that path also runs through here,
-   * not a live notification).
-   */
   disposeAll(): void {
-    // Abort any opens still spawning so they don't register after shutdown.
-    for (const opens of this.pendingOpens.values()) {
-      for (const token of opens) {
-        token.abortMessage = "gateway closed during terminal open";
-      }
+    for (const pending of this.pendingOpens.keys()) {
+      pending.abort("gateway closed during terminal open");
     }
-    // Snapshot first: finalize() deletes from this.sessions during iteration.
     for (const session of Array.from(this.sessions.values())) {
       this.finalize(session, "disconnected", {}, { silent: true });
     }
   }
 
-  private indexByConn(connId: string, sessionId: string): void {
-    let connSessions = this.byConn.get(connId);
-    if (!connSessions) {
-      connSessions = new Set();
-      this.byConn.set(connId, connSessions);
-    }
-    connSessions.add(sessionId);
+  private idleAgentSessions(): TerminalSession[] {
+    return Array.from(this.sessions.values())
+      .filter(
+        (session) =>
+          !session.closed && session.owner?.kind === "agent" && session.viewers.size === 0,
+      )
+      .toSorted((left, right) => left.lastActivityAtMs - right.lastActivityAtMs);
   }
 
-  private ownedSession(connId: string, sessionId: string): TerminalSession | undefined {
+  private removeViewer(session: TerminalSession, connId: string): boolean {
+    if (!session.viewers.delete(connId)) {
+      return false;
+    }
+    this.sessionConnections.remove(connId, session.id);
+    if (session.viewers.size === 0) {
+      session.output.resetOwnership();
+    } else {
+      session.output.reconcileRecipients();
+    }
+    return true;
+  }
+
+  private ownedSession(
+    owner: string | AgentTerminalOwner,
+    sessionId: string,
+  ): TerminalSession | undefined {
     const session = this.sessions.get(sessionId);
-    if (!session || session.connId !== connId || session.closed) {
+    if (!session || session.closed) {
       return undefined;
     }
+    if (typeof owner === "string" && session.owner?.kind === "conn") {
+      return session.owner.connId === owner ? session : undefined;
+    }
+    const authorized =
+      typeof owner === "string"
+        ? session.owner?.kind === "agent" && session.viewers.has(owner)
+        : agentTerminalOwnerMatches(session.owner, owner);
+    if (!authorized) {
+      return undefined;
+    }
+    delete session.unadoptedViewerConnId;
     return session;
   }
 
@@ -502,36 +619,73 @@ export class TerminalSessionManager {
     session: TerminalSession,
     reason: TerminalExitReason,
     detail: { exitCode?: number | null; signal?: number | null; error?: string },
-    opts?: { silent?: boolean },
+    opts?: { silent?: boolean; backendExited?: boolean; assertCurrent?: () => void },
   ): void {
     if (session.closed) {
       return;
     }
+    const recipients = terminalSessionRecipientIds(session);
+    if (!opts?.silent && recipients.length > 0) {
+      session.output.flush();
+    }
+    opts?.assertCurrent?.();
+    session.output.dispose();
     session.closed = true;
     if (session.reaper) {
       clearTimeout(session.reaper);
       session.reaper = null;
     }
+    if (!opts?.backendExited) {
+      this.agentSessionDrain.trackExit(session);
+    }
+    killTerminalBackend(session.backend);
     this.sessions.delete(session.id);
-    if (session.connId !== null) {
-      this.byConn.get(session.connId)?.delete(session.id);
+    if (session.owner?.kind === "conn") {
+      this.sessionConnections.remove(session.owner.connId, session.id);
     }
-    try {
-      session.pty.kill();
-    } catch {
-      // Process may already be gone; the kill is best-effort teardown.
+    for (const viewerConnId of session.viewers) {
+      this.sessionConnections.remove(viewerConnId, session.id);
     }
-    // A disconnect already dropped the socket, so emitting there is pointless;
-    // process/close/error exits still notify the live client. Detached
-    // sessions have no owner to notify at all.
-    if (!opts?.silent && session.connId !== null) {
-      this.emit(session.connId, TERMINAL_EVENT_EXIT, {
-        sessionId: session.id,
-        exitCode: detail.exitCode ?? null,
-        signal: detail.signal ?? null,
-        reason,
-        ...(detail.error ? { error: detail.error } : {}),
-      });
+    session.viewers.clear();
+    if (!opts?.silent) {
+      for (const connId of recipients) {
+        this.emit(connId, TERMINAL_EVENT_EXIT, {
+          sessionId: session.id,
+          exitCode: detail.exitCode ?? null,
+          signal: detail.signal ?? null,
+          reason,
+          ...(detail.error ? { error: detail.error } : {}),
+        });
+      }
     }
   }
+}
+
+export function createGatewayTerminalSessions(
+  options: TerminalSessionManagerOptions,
+  isEnabled: () => boolean,
+) {
+  void ensureTerminalUploadCleanup();
+  let detachGraceMs = options.detachGraceMs;
+  const create = () => new TerminalSessionManager({ ...options, detachGraceMs });
+  let manager = isEnabled() ? create() : undefined;
+  return {
+    gatewayLocalTerminalBlockReason: gatewayLocalTerminalBlockReason(options),
+    get current() {
+      if (!manager && isEnabled()) {
+        manager = create();
+      }
+      return manager;
+    },
+    closeDisallowedAgents(isAllowed: (agentId: string) => boolean) {
+      manager?.closeDisallowedAgents(isAllowed);
+    },
+    updateDetachGraceMs(graceMs: number) {
+      detachGraceMs = graceMs;
+      manager?.updateDetachGraceMs(graceMs);
+    },
+    disposeAll() {
+      manager?.disposeAll();
+    },
+  };
 }

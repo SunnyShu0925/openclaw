@@ -1,24 +1,27 @@
-/**
- * Phase helpers for node-host exec.
- * Resolves nodes, prepares `system.run` payloads, analyzes remote approval
- * requirements, and formats node invoke results for the exec tool.
- */
 import crypto from "node:crypto";
-import { normalizeNullableString } from "@openclaw/normalization-core/string-coerce";
+import path from "node:path";
+import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import {
+  SYSTEM_RUN_EXECUTION_CONTEXT_CAPABILITY,
+  type SystemRunExecutionContext,
+} from "../../packages/gateway-protocol/src/system-run-execution-context.js";
+import { isGatewayCredentialsRequiredError } from "../gateway/call.js";
+import { isGatewayRpcUnavailableError } from "../gateway/transport-error.js";
 import {
   describeInterpreterInlineEval,
   type InterpreterInlineEvalHit,
 } from "../infra/command-analysis/inline-eval.js";
-import { detectPolicyInlineEval } from "../infra/command-analysis/policy.js";
+import { detectInlineEvalInSegments } from "../infra/command-analysis/risks.js";
+import { hasExactCommandDurableExecApproval } from "../infra/exec-approvals-allow-always.js";
 import {
   type ExecApprovalsFile,
   type ExecAllowlistEntry,
   type ExecAsk,
   type AllowAlwaysPersistenceDecision,
-  type ExecCommandSegment,
   type ExecSecurity,
   type SystemRunApprovalPlan,
-  commandRequiresSecurityAuditSuppressionApproval,
+  countObsoleteGeneratedExecApprovalRules,
   evaluateShellAllowlistWithAuthorization,
   hasDurableExecApproval,
   hasNodeCommandAllowAlwaysMarker,
@@ -27,35 +30,48 @@ import {
   resolveAllowAlwaysPatternCoverage,
   type AllowAlwaysPattern,
 } from "../infra/exec-approvals.js";
+import { isWindowsShellWrapperAllowlistBlocked } from "../infra/exec-policy.js";
+import {
+  hasPosixShellStartupBeforeInlineCommand,
+  isBlockedShellWrapperCommand,
+  resolveShellWrapperTransportArgv,
+} from "../infra/exec-wrapper-resolution.js";
 import { buildNodeShellCommand } from "../infra/node-shell.js";
+import { buildExecRoutingEnv } from "../infra/openclaw-exec-env.js";
 import {
   parsePreparedSystemRunPayload,
   type PreparedRunExecPolicy,
 } from "../infra/system-run-approval-context.js";
 import {
   extractShellCommandFromArgv,
-  formatExecCommand,
   resolveSystemRunCommandRequest,
 } from "../infra/system-run-command.js";
-import { addSafeTimeoutDelayGraceMs } from "../utils/timer-delay.js";
+import { resolveEligibleNodeFromList } from "../shared/node-resolve.js";
+import { resolveNodeAutoApprovalEligibility } from "./bash-tools.exec-host-node-approval-eligibility.js";
+import {
+  formatNodeInvokeFailureToolResult,
+  invokeNodeSystemRun,
+} from "./bash-tools.exec-host-node-failure.js";
 import type { ExecuteNodeHostCommandParams } from "./bash-tools.exec-host-node.types.js";
-import { renderExecOutputText } from "./bash-tools.exec-output.js";
-import type { ExecToolDetails } from "./bash-tools.exec-types.js";
+import { appendExecTimeoutRetryGuidance, renderExecUpdateText } from "./bash-tools.exec-output.js";
+import type { ExecToolDetails } from "./bash-tools.exec-result.types.js";
+import type { ExecMachine } from "./bash-tools.exec-ssh.js";
+import { resolveNodeExecTimeouts } from "./exec-tool-timeout.js";
 import type { AgentToolResult } from "./runtime/index.js";
 import { callGatewayTool } from "./tools/gateway.js";
 import { listNodes, resolveNodeIdFromList } from "./tools/nodes-utils.js";
 
 type NodeExecutionTarget = {
+  machine?: ExecMachine;
   nodeId: string;
   platform?: string | null;
   argv: string[];
   env: Record<string, string> | undefined;
-  invokeTimeoutMs: number;
-  runTimeoutSec: number;
+  executionContext?: SystemRunExecutionContext;
   supportsSystemRunPrepare: boolean;
 };
 
-type PreparedNodeRun = {
+type PreparedNodeRun = ReturnType<typeof resolveNodeExecTimeouts> & {
   plan: SystemRunApprovalPlan;
   argv: string[];
   rawCommand: string;
@@ -69,39 +85,17 @@ type PreparedNodeRun = {
 type NodeApprovalAnalysis = {
   analysisOk: boolean;
   allowlistSatisfied: boolean;
+  remoteAllowlistSatisfied: boolean;
   durableApprovalSatisfied: boolean;
   nodeApprovalPolicyKnown: boolean;
   nodeSecurity?: ExecSecurity;
   nodeAsk?: ExecAsk;
   inlineEvalHit: InterpreterInlineEvalHit | null;
-  requiresSecurityAuditSuppressionApproval: boolean;
+  autoReviewBlockedByShellStartup: boolean;
+  autoReviewEligibility: ReturnType<typeof resolveNodeAutoApprovalEligibility>;
   autoReviewArgv?: string[];
   allowAlwaysPersistence: AllowAlwaysPersistenceDecision;
 };
-
-function resolveNodeRunTimeoutSec(
-  timeoutSec: number | null | undefined,
-  defaultTimeoutSec: number,
-): number {
-  return typeof timeoutSec === "number" && Number.isFinite(timeoutSec)
-    ? timeoutSec
-    : defaultTimeoutSec;
-}
-
-function resolveNodeInvokeTimeoutMs(runTimeoutSec: number, defaultTimeoutSec: number): number {
-  const baseTimeoutSec =
-    Number.isFinite(runTimeoutSec) && runTimeoutSec > 0 ? runTimeoutSec : defaultTimeoutSec;
-  if (!Number.isFinite(baseTimeoutSec) || baseTimeoutSec <= 0) {
-    return 10_000;
-  }
-  return Math.max(10_000, addSafeTimeoutDelayGraceMs(baseTimeoutSec * 1000, 5_000));
-}
-
-function resolveNodeRunTimeoutMs(runTimeoutSec: number): number {
-  return Number.isFinite(runTimeoutSec) && runTimeoutSec > 0
-    ? addSafeTimeoutDelayGraceMs(runTimeoutSec * 1000, 0, { minMs: 0 })
-    : 0;
-}
 
 type NodePolicyCommandEval = {
   command: string;
@@ -113,27 +107,6 @@ type NodeAllowAlwaysCoverage = {
   complete: boolean;
   patterns: AllowAlwaysPattern[];
 };
-
-function hasExactCommandDurableApproval(params: {
-  allowlist: readonly ExecAllowlistEntry[];
-  commandText: string;
-}): boolean {
-  const normalizedCommand = params.commandText.trim();
-  if (!normalizedCommand) {
-    return false;
-  }
-  const commandPattern = `=command:${crypto
-    .createHash("sha256")
-    .update(normalizedCommand)
-    .digest("hex")
-    .slice(0, 16)}`;
-  return params.allowlist.some(
-    (entry) =>
-      entry.source === "allow-always" &&
-      (entry.pattern === commandPattern ||
-        (typeof entry.commandText === "string" && entry.commandText.trim() === normalizedCommand)),
-  );
-}
 
 function extractPreparedNodeShellPayload(argv: readonly string[]): string | null {
   const extracted = extractShellCommandFromArgv([...argv]);
@@ -149,132 +122,28 @@ function extractPreparedNodeShellPayload(argv: readonly string[]): string | null
   return null;
 }
 
-function buildNodeApprovalAnalysisEnv(env: Record<string, string> | undefined): NodeJS.ProcessEnv {
-  return {
-    ...env,
-    // The gateway cannot see the node host PATH, so bare-name resolution must
-    // not fall back to the gateway process environment during the precheck.
-    PATH: "",
-    Path: "",
-  };
-}
-
-function hasNodeAllowAlwaysCommandApproval(params: {
-  allowlist: readonly ExecAllowlistEntry[];
-  commandText: string;
-  segments: readonly ExecCommandSegment[];
-  cwd?: string;
-  env: NodeJS.ProcessEnv;
-  platform?: string | null;
-  strictInlineEval?: boolean;
-  nodeCoverage?: NodeAllowAlwaysCoverage;
-}): boolean {
-  const normalizedCommand = params.commandText.trim();
-  if (!normalizedCommand) {
-    return false;
-  }
-  if (params.segments.length === 0) {
-    return false;
-  }
-  if (
-    !hasNodeCommandAllowAlwaysMarker({
-      allowlist: params.allowlist,
-      commandText: normalizedCommand,
-    })
-  ) {
-    return false;
-  }
-  const matchingEntries = new Set<string>();
-  for (const entry of params.allowlist) {
-    if (entry.source !== "allow-always") {
-      continue;
-    }
-    matchingEntries.add(`${entry.pattern}\x00${entry.argPattern ?? ""}`);
-  }
-  const coverage =
-    params.nodeCoverage ??
-    resolveAllowAlwaysPatternCoverage({
-      segments: [...params.segments],
-      cwd: params.cwd,
-      env: params.env,
-      platform: params.platform,
-      strictInlineEval: params.strictInlineEval,
-    });
-  const expectedPatterns = coverage.patterns.map(
-    (pattern) => `${pattern.pattern}\x00${pattern.argPattern ?? ""}`,
-  );
-  if (!coverage.complete || expectedPatterns.length === 0) {
-    return false;
-  }
-  return expectedPatterns.every((pattern) => matchingEntries.has(pattern));
-}
-
-/** Returns true when local policy allows direct node invoke without prepare/approval. */
-export function shouldSkipNodeApprovalPrepare(params: {
-  hostSecurity: ExecSecurity;
-  hostAsk: ExecAsk;
-  strictInlineEval?: boolean;
-}): boolean {
-  return (
-    params.hostSecurity === "full" && params.hostAsk === "off" && params.strictInlineEval !== true
-  );
-}
-
-/** Formats a raw `node.invoke system.run` response as an exec tool result. */
-export function formatNodeRunToolResult(params: {
-  raw: unknown;
-  startedAt: number;
-  cwd: string | undefined;
-}): AgentToolResult<ExecToolDetails> {
-  const payload =
-    params.raw && typeof params.raw === "object"
-      ? (params.raw as { payload?: unknown }).payload
-      : undefined;
-  const payloadObj =
-    payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
-  const stdout = typeof payloadObj.stdout === "string" ? payloadObj.stdout : "";
-  const stderr = typeof payloadObj.stderr === "string" ? payloadObj.stderr : "";
-  const errorText = typeof payloadObj.error === "string" ? payloadObj.error : "";
-  const success = typeof payloadObj.success === "boolean" ? payloadObj.success : false;
-  const exitCode = typeof payloadObj.exitCode === "number" ? payloadObj.exitCode : null;
-  return {
-    content: [
-      {
-        type: "text",
-        text: renderExecOutputText(stdout || stderr || errorText),
-      },
-    ],
-    details: {
-      status: success ? "completed" : "failed",
-      exitCode,
-      durationMs: Date.now() - params.startedAt,
-      aggregated: [stdout, stderr, errorText].filter(Boolean).join("\n"),
-      cwd: params.cwd,
-    } satisfies ExecToolDetails,
-  };
-}
-
-/** Resolves the node id, platform, argv, env, and timeout for a node-host exec. */
 export async function resolveNodeExecutionTarget(
   params: ExecuteNodeHostCommandParams,
 ): Promise<NodeExecutionTarget> {
-  const nodes = await listNodes({});
+  const nodes = await listNodes({}, params.signal, params.sshNodes).catch((err: unknown) => {
+    if (
+      params.signal?.aborted ||
+      !(isGatewayCredentialsRequiredError(err) || isGatewayRpcUnavailableError(err))
+    ) {
+      throw err;
+    }
+    throw new Error(
+      "exec host=node needs a reachable Gateway to list paired nodes, and this run cannot reach one. Omit node and host to run the command on the configured exec host (this machine unless that host is node), or tell the user to start the Gateway and pair a node.",
+    );
+  });
   if (nodes.length === 0) {
     throw new Error(
-      "exec host=node requires a paired node (none available). This requires a companion app or node host.",
+      "exec host=node requires a paired node (none available). This lasts until the operator pairs a device or sets up SSH access for this agent. Do not retry until a device is available.",
     );
   }
-  // Canonicalize boundNode and requestedNode (which may be display names, IPs,
-  // or partial ID prefixes) to full device IDs before comparing.
-  let resolvedBoundNodeId: string | undefined;
-  if (params.boundNode) {
-    try {
-      resolvedBoundNodeId = resolveNodeIdFromList(nodes, params.boundNode);
-    } catch {
-      // boundNode comes from config; if it cannot be resolved, fall through
-      // to the existing nodeQuery resolution which produces a clearer error.
-    }
-  }
+  const resolvedBoundNodeId = params.boundNode
+    ? resolveNodeIdFromList(nodes, params.boundNode)
+    : undefined;
   let resolvedRequestedNodeId: string | undefined;
   if (params.requestedNode) {
     try {
@@ -286,134 +155,245 @@ export async function resolveNodeExecutionTarget(
       );
     }
   }
-  const canonicalBound = resolvedBoundNodeId ?? params.boundNode;
-  if (canonicalBound && resolvedRequestedNodeId && canonicalBound !== resolvedRequestedNodeId) {
+  if (
+    resolvedBoundNodeId &&
+    resolvedRequestedNodeId &&
+    resolvedBoundNodeId !== resolvedRequestedNodeId
+  ) {
     throw new Error(
-      `exec node not allowed (bound to ${canonicalBound}, requested resolved to ${resolvedRequestedNodeId})`,
+      `exec node not allowed (bound to ${resolvedBoundNodeId}, requested resolved to ${resolvedRequestedNodeId})`,
     );
   }
-  // Prefer resolved IDs; fall back to raw boundNode so stale/unresolvable
-  // values still reach resolveNodeIdFromList (which produces a clear
-  // "unknown node" error) instead of silently picking a default node.
-  const nodeQuery = resolvedBoundNodeId || resolvedRequestedNodeId || params.boundNode;
-  let nodeId: string;
-  try {
-    nodeId = resolveNodeIdFromList(nodes, nodeQuery, !nodeQuery);
-  } catch (err) {
-    if (!nodeQuery && String(err).includes("node required")) {
-      throw new Error(
-        "exec host=node requires a node id when multiple nodes are available (set tools.exec.node or exec.node).",
-        { cause: err },
-      );
+  // A placed command runs through the placement sandbox, so its device only
+  // needs to review it; ordinary host=node commands run through system.run.
+  const placed = params.placementDispatch !== undefined;
+  const required = placed ? "system.run.prepare" : "system.run";
+  const nodeInfo = resolveEligibleNodeFromList(
+    nodes,
+    resolvedBoundNodeId ?? resolvedRequestedNodeId,
+    (node) =>
+      (node.nodeId.startsWith("ssh:")
+        ? !placed && Boolean(resolvedBoundNodeId || resolvedRequestedNodeId)
+        : node.connected === true) && node.commands?.includes(required) === true,
+    {
+      ineligibleExact: (query, eligibleIds) =>
+        placed
+          ? nodes.some(
+              (node) =>
+                node.connected === true &&
+                node.nodeId === (resolvedBoundNodeId ?? resolvedRequestedNodeId),
+            )
+            ? `exec on this device needs its command review (system.run.prepare), which ${query} doesn't allow. Ask the device's admin to allow command review (system.run.prepare) for it.`
+            : `exec on this device needs it connected, and ${query} isn't connected. Reconnect the device, then retry.`
+          : `exec host=node requires a connected node that supports system.run (${query} is not eligible; eligible node ids: ${eligibleIds}).`,
+      nameResolveFailed: (reason, eligibleIds) =>
+        `${reason} (eligible connected system.run node ids: ${eligibleIds})`,
+      noneEligible: () => {
+        const ssh = nodes.filter(
+          (node) => node.nodeId.startsWith("ssh:") && node.commands?.includes("system.run"),
+        );
+        return ssh.length
+          ? `SSH requires an explicit node. Set node to one of: ${ssh.map((node) => node.nodeId).join(", ")}.`
+          : "exec host=node requires a connected node that supports system.run (none available). This lasts until a node reconnects, so retrying will not help. Run the command on another exec host if the task allows it, or tell the user to start or reconnect the companion app or node host.";
+      },
+      multipleEligible: (eligible) =>
+        `exec host=node requires a node when multiple executable nodes are connected: ${eligible
+          .map((node) => (node.displayName ? `${node.nodeId} (${node.displayName})` : node.nodeId))
+          .join(", ")}. Set exec.node, tools.exec.node, or /exec node=...`,
+    },
+  );
+  if (nodeInfo.nodeId.startsWith("ssh:")) {
+    const name = nodeInfo.displayName;
+    const settings =
+      name && params.sshNodes && Object.hasOwn(params.sshNodes, name)
+        ? params.sshNodes[name]
+        : undefined;
+    if (!name || !settings) {
+      throw new Error("SSH node unavailable.");
     }
-    throw err;
+    if (params.pty || Object.keys(params.requestedEnv ?? {}).length) {
+      throw new Error("SSH nodes support foreground commands without env or pty.");
+    }
+    return {
+      nodeId: nodeInfo.nodeId,
+      machine: { name, settings },
+      argv: params.workdir
+        ? ["/bin/sh", "-c", 'cd "$1" && exec /bin/sh -c "$2"', "sh", params.workdir, params.command]
+        : ["/bin/sh", "-c", params.command],
+      env: undefined,
+      platform: "linux",
+      supportsSystemRunPrepare: false,
+    };
   }
-  const nodeInfo = nodes.find((entry) => entry.nodeId === nodeId);
-  if (nodeInfo?.connected === false) {
-    throw new Error(
-      `exec host=node requires a connected node (${nodeId} is currently disconnected). Start or reconnect the companion app or node host, or select a connected node.`,
-    );
-  }
-  const declaredCommands = Array.isArray(nodeInfo?.commands) ? nodeInfo.commands : [];
-  const supportsSystemRun = declaredCommands.includes("system.run");
-  if (!supportsSystemRun) {
-    throw new Error(
-      "exec host=node requires a node that supports system.run (companion app or node host).",
-    );
-  }
+  const executionContext = nodeInfo.caps?.includes(SYSTEM_RUN_EXECUTION_CONTEXT_CAPABILITY)
+    ? params.executionContext
+    : undefined;
 
-  const runTimeoutSec = resolveNodeRunTimeoutSec(params.timeoutSec, params.defaultTimeoutSec);
   return {
-    nodeId,
-    platform: nodeInfo?.platform,
-    argv: buildNodeShellCommand(params.command, nodeInfo?.platform),
-    env: params.requestedEnv ? { ...params.requestedEnv } : undefined,
-    invokeTimeoutMs: resolveNodeInvokeTimeoutMs(runTimeoutSec, params.defaultTimeoutSec),
-    runTimeoutSec,
-    supportsSystemRunPrepare: declaredCommands.includes("system.run.prepare"),
+    nodeId: nodeInfo.nodeId,
+    platform: nodeInfo.platform,
+    argv: buildNodeShellCommand(params.command, nodeInfo.platform),
+    env:
+      !executionContext && params.executionContext
+        ? { ...params.requestedEnv, ...buildExecRoutingEnv(params.executionContext) }
+        : params.requestedEnv
+          ? { ...params.requestedEnv }
+          : undefined,
+    executionContext,
+    supportsSystemRunPrepare: nodeInfo.commands?.includes("system.run.prepare") === true,
   };
 }
 
-/** Builds the `node.invoke` payload for `system.run`. */
 export function buildNodeSystemRunInvoke(params: {
   target: NodeExecutionTarget;
-  command: string[];
-  rawCommand: string;
-  cwd: string | undefined;
-  agentId: string | undefined;
-  sessionKey: string | undefined;
-  turnSourceChannel?: string;
-  turnSourceTo?: string;
-  turnSourceAccountId?: string;
-  turnSourceThreadId?: string | number;
+  prepared: PreparedNodeRun;
+  request: ExecuteNodeHostCommandParams;
   approved?: boolean;
   approvalDecision?: "allow-once" | "allow-always" | null;
+  approvalSource?: "ask-fallback";
   runId?: string;
   suppressNotifyOnExit?: boolean;
-  notifyOnExit?: boolean;
-  systemRunPlan?: SystemRunApprovalPlan;
-}): Record<string, unknown> {
-  const timeoutMs = resolveNodeRunTimeoutMs(params.target.runTimeoutSec);
+}): Parameters<typeof invokeNodeSystemRun>[0]["invoke"] {
+  const { prepared, request } = params;
+  const machine = params.target.machine;
+  if (machine) {
+    return async () => {
+      const { runSshMachineCommand } = await import("./bash-tools.exec-ssh.js");
+      return runSshMachineCommand({
+        machine,
+        argv: prepared.argv,
+        timeoutMs: prepared.runTimeoutMs,
+        signal: request.signal,
+      });
+    };
+  }
   const runId = params.runId ?? crypto.randomUUID();
   return {
     nodeId: params.target.nodeId,
     command: "system.run",
+    timeoutMs: prepared.invokeDeadlineMs,
     params: {
-      command: params.command,
-      rawCommand: params.rawCommand,
-      ...(params.systemRunPlan ? { systemRunPlan: params.systemRunPlan } : {}),
-      ...(params.cwd != null ? { cwd: params.cwd } : {}),
+      command: prepared.argv,
+      rawCommand: prepared.rawCommand,
+      ...(prepared.plan ? { systemRunPlan: prepared.plan } : {}),
+      ...(prepared.cwd != null ? { cwd: prepared.cwd } : {}),
       env: params.target.env,
-      timeoutMs,
-      agentId: params.agentId,
-      sessionKey: params.sessionKey,
-      ...(params.turnSourceChannel != null ? { turnSourceChannel: params.turnSourceChannel } : {}),
-      ...(params.turnSourceTo != null ? { turnSourceTo: params.turnSourceTo } : {}),
-      ...(params.turnSourceAccountId != null
-        ? { turnSourceAccountId: params.turnSourceAccountId }
+      executionContext: params.target.executionContext,
+      ...(request.pty === true ? { pty: true } : {}),
+      timeoutMs: prepared.runTimeoutMs,
+      agentId: prepared.agentId,
+      sessionKey: prepared.sessionKey,
+      ...(request.turnSourceChannel != null
+        ? { turnSourceChannel: request.turnSourceChannel }
         : {}),
-      ...(params.turnSourceThreadId != null
-        ? { turnSourceThreadId: params.turnSourceThreadId }
+      ...(request.turnSourceTo != null ? { turnSourceTo: request.turnSourceTo } : {}),
+      ...(request.turnSourceAccountId != null
+        ? { turnSourceAccountId: request.turnSourceAccountId }
+        : {}),
+      ...(request.turnSourceThreadId != null
+        ? { turnSourceThreadId: request.turnSourceThreadId }
         : {}),
       approved: params.approved,
       approvalDecision: params.approvalDecision ?? undefined,
+      approvalSource: params.approvalSource,
       runId,
       suppressNotifyOnExit:
-        params.suppressNotifyOnExit === true || params.notifyOnExit === false ? true : undefined,
+        params.suppressNotifyOnExit === true || request.notifyOnExit === false ? true : undefined,
     },
     idempotencyKey: crypto.randomUUID(),
   };
 }
 
-/** Invokes `system.run` directly when approval policy is fully bypassed. */
-export async function invokeNodeSystemRunDirect(params: {
+export async function dispatchNodeSystemRun(params: {
   request: ExecuteNodeHostCommandParams;
   target: NodeExecutionTarget;
+  invoke: Parameters<typeof invokeNodeSystemRun>[0]["invoke"];
+  invokeWaitMs: number;
+  scopes?: Parameters<typeof invokeNodeSystemRun>[0]["scopes"];
 }): Promise<AgentToolResult<ExecToolDetails>> {
   const startedAt = Date.now();
-  const raw = await callGatewayTool(
-    "node.invoke",
-    { timeoutMs: params.target.invokeTimeoutMs },
-    buildNodeSystemRunInvoke({
-      target: params.target,
-      command: params.target.argv,
-      rawCommand: params.request.command,
+  params.request.signal?.throwIfAborted();
+  const result = await invokeNodeSystemRun({
+    invokeWaitMs: params.invokeWaitMs,
+    invoke: params.invoke,
+    scopes: params.scopes,
+    signal: params.request.signal,
+  });
+  const warnings = [...params.request.warnings, ...(params.request.foregroundWarnings ?? [])];
+  if (!result.ok) {
+    return formatNodeInvokeFailureToolResult({
+      failure: result.failure,
+      nodeId: params.target.nodeId,
+      command: params.request.command,
+      startedAt,
       cwd: params.request.workdir,
-      agentId: params.request.agentId,
-      sessionKey: params.request.sessionKey,
-      notifyOnExit: params.request.notifyOnExit,
-    }),
-  );
-  return formatNodeRunToolResult({ raw, startedAt, cwd: params.request.workdir });
+      warnings,
+    });
+  }
+  const payloadObj = asNullableRecord(asNullableRecord(result.raw)?.payload) ?? {};
+  if (result.ptyWarning) {
+    warnings.push(result.ptyWarning);
+  }
+  const stdout = typeof payloadObj.stdout === "string" ? payloadObj.stdout : "";
+  const stderr = typeof payloadObj.stderr === "string" ? payloadObj.stderr : "";
+  const errorText = typeof payloadObj.error === "string" ? payloadObj.error : "";
+  const success = typeof payloadObj.success === "boolean" ? payloadObj.success : false;
+  const exitCode = typeof payloadObj.exitCode === "number" ? payloadObj.exitCode : null;
+  const timedOut = payloadObj.timedOut === true;
+  const outcomeNote = timedOut
+    ? appendExecTimeoutRetryGuidance("Command timed out.", "overall-timeout")
+    : !success && exitCode !== null && exitCode !== 0
+      ? `(Command exited with code ${exitCode})`
+      : "";
+  const output = [stdout, stderr, errorText, outcomeNote].filter(Boolean).join("\n");
+  const label = params.target.machine
+    ? `Execution host: SSH machine ${params.target.machine.name}\nCommand output:`
+    : `Node: ${params.target.nodeId}`;
+  return {
+    content: [
+      {
+        type: "text",
+        text: `${label}\n${renderExecUpdateText({ tailText: output, warnings })}`,
+      },
+    ],
+    details: {
+      status: success ? "completed" : "failed",
+      exitCode,
+      durationMs: Date.now() - startedAt,
+      aggregated: output,
+      nodeId: params.target.nodeId,
+      ...(timedOut ? { timedOut: true } : {}),
+      cwd: params.request.workdir,
+      ...(warnings.length ? { warningText: warnings.join("\n") } : {}),
+    } satisfies ExecToolDetails,
+  };
 }
 
-/** Prepares a node-host system run using remote prepare support or local fallback. */
 export async function prepareNodeSystemRun(params: {
   request: ExecuteNodeHostCommandParams;
   target: NodeExecutionTarget;
 }): Promise<PreparedNodeRun> {
+  if (params.target.machine) {
+    const { agentId, sessionKey, workdir: cwd, command: rawCommand } = params.request;
+    const { argv } = params.target;
+    return {
+      ...resolveNodeExecTimeouts(params.request.timeoutSec, params.request.defaultTimeoutSec),
+      plan: {
+        argv,
+        commandText: rawCommand,
+        cwd: cwd ?? null,
+        agentId: agentId ?? null,
+        sessionKey: sessionKey ?? null,
+      },
+      argv,
+      rawCommand,
+      cwd,
+      agentId,
+      sessionKey,
+    };
+  }
   if (!params.target.supportsSystemRunPrepare) {
-    return buildLocalPreparedNodeRun(params);
+    throw new Error("exec denied: node approval requires system.run.prepare support");
   }
 
   const prepareRaw = await callGatewayTool(
@@ -424,9 +404,12 @@ export async function prepareNodeSystemRun(params: {
       command: "system.run.prepare",
       params: {
         command: params.target.argv,
+        security: params.request.security,
+        ask: params.request.ask,
         rawCommand: params.request.command,
         ...(params.request.workdir != null ? { cwd: params.request.workdir } : {}),
         ...(params.target.env !== undefined ? { env: params.target.env } : {}),
+        executionContext: params.target.executionContext,
         ...(params.request.strictInlineEval === true ? { strictInlineEval: true } : {}),
         agentId: params.request.agentId,
         sessionKey: params.request.sessionKey,
@@ -439,6 +422,11 @@ export async function prepareNodeSystemRun(params: {
     throw new Error("invalid system.run.prepare response");
   }
   return {
+    ...resolveNodeExecTimeouts(
+      params.request.timeoutSec,
+      params.request.defaultTimeoutSec,
+      prepared.execHost,
+    ),
     plan: prepared.plan,
     argv: prepared.plan.argv,
     rawCommand: prepared.plan.commandText,
@@ -450,43 +438,6 @@ export async function prepareNodeSystemRun(params: {
   };
 }
 
-function buildLocalPreparedNodeRun(params: {
-  request: ExecuteNodeHostCommandParams;
-  target: NodeExecutionTarget;
-}): PreparedNodeRun {
-  const rawCommand = formatExecCommand(params.target.argv);
-  const command = resolveSystemRunCommandRequest({
-    command: params.target.argv,
-    rawCommand,
-  });
-  if (!command.ok) {
-    throw new Error(command.message);
-  }
-  if (command.argv.length === 0) {
-    throw new Error("command required");
-  }
-  const commandText = formatExecCommand(command.argv);
-  const previewText = params.request.command.trim() || command.previewText?.trim();
-  const commandPreview = previewText && previewText !== commandText ? previewText : null;
-  const plan = {
-    argv: [...command.argv],
-    cwd: normalizeNullableString(params.request.workdir),
-    commandText,
-    commandPreview,
-    agentId: normalizeNullableString(params.request.agentId),
-    sessionKey: normalizeNullableString(params.request.sessionKey),
-  } satisfies SystemRunApprovalPlan;
-  return {
-    plan,
-    argv: plan.argv,
-    rawCommand: plan.commandText,
-    cwd: plan.cwd ?? params.request.workdir,
-    agentId: plan.agentId ?? params.request.agentId,
-    sessionKey: plan.sessionKey ?? params.request.sessionKey,
-  };
-}
-
-/** Analyzes whether a prepared node run satisfies node/caller approval policy. */
 export async function analyzeNodeApprovalRequirement(params: {
   request: ExecuteNodeHostCommandParams;
   target: NodeExecutionTarget;
@@ -496,16 +447,24 @@ export async function analyzeNodeApprovalRequirement(params: {
 }): Promise<NodeApprovalAnalysis> {
   const approvalCommand = params.prepared.rawCommand;
   const approvalCwd = params.prepared.cwd ?? params.request.workdir;
-  const analysisEnv = buildNodeApprovalAnalysisEnv(params.target.env);
-  const baseAllowlistEval = await evaluateShellAllowlistWithAuthorization({
-    command: approvalCommand,
-    allowlist: [],
-    safeBins: new Set(),
-    cwd: approvalCwd,
-    env: analysisEnv,
-    platform: params.target.platform,
-    trustedSafeBinDirs: params.request.trustedSafeBinDirs,
-  });
+  const analysisEnv = { ...params.target.env, PATH: "", Path: "" };
+  const evaluateCommand = (
+    command: string,
+    cwd: string | undefined,
+    allowlist: ExecAllowlistEntry[] = [],
+    remoteAbsolutePaths = false,
+  ) =>
+    evaluateShellAllowlistWithAuthorization({
+      command,
+      allowlist,
+      safeBins: new Set(),
+      cwd,
+      env: analysisEnv,
+      platform: params.target.platform,
+      remoteAbsolutePaths,
+      trustedSafeBinDirs: params.request.trustedSafeBinDirs,
+    });
+  const baseAllowlistEval = await evaluateCommand(approvalCommand, approvalCwd);
   const bindingCommandEvals: NodePolicyCommandEval[] = [
     {
       command: approvalCommand,
@@ -528,15 +487,7 @@ export async function analyzeNodeApprovalRequirement(params: {
     entries.push({
       command: normalizedCommand,
       cwd,
-      allowlistEval: await evaluateShellAllowlistWithAuthorization({
-        command: normalizedCommand,
-        allowlist: [],
-        safeBins: new Set(),
-        cwd,
-        env: analysisEnv,
-        platform: params.target.platform,
-        trustedSafeBinDirs: params.request.trustedSafeBinDirs,
-      }),
+      allowlistEval: await evaluateCommand(normalizedCommand, cwd),
     });
   };
   const preparedCommand = resolveSystemRunCommandRequest({
@@ -553,17 +504,29 @@ export async function analyzeNodeApprovalRequirement(params: {
       (entry) =>
         entry.command.trim() === autoReviewBindingCommand.trim() && entry.cwd === approvalCwd,
     )?.allowlistEval ?? baseAllowlistEval;
+  // The prepared shell is transport. Its analyzed payload determines whether
+  // the starting directory is trustworthy, including any nested wrappers.
+  const transport = buildNodeShellCommand(params.request.command, params.target.platform);
+  const isNodeTransport =
+    preparedShellPayload === params.request.command &&
+    transport.length === params.prepared.argv.length &&
+    transport.every((arg, index) => arg === params.prepared.argv[index]);
+  const uncertainCwd = isNodeTransport
+    ? autoReviewBindingEval.uncertainCwd === true
+    : bindingCommandEvals.some((entry) => entry.allowlistEval.uncertainCwd);
   const policyCommandEvals = [...bindingCommandEvals];
   await addCommandEval(policyCommandEvals, params.prepared.plan.commandPreview, approvalCwd);
   await addCommandEval(policyCommandEvals, params.request.command, params.request.workdir);
   let analysisOk = baseAllowlistEval.analysisOk;
   let allowlistSatisfied = false;
+  let remoteAllowlistSatisfied = false;
   let durableApprovalSatisfied = false;
   let nodeApprovalsFileKnown = false;
+  let obsoleteGeneratedApprovalCount = 0;
   const inlineEvalHit =
     params.request.strictInlineEval === true
       ? (policyCommandEvals
-          .map((entry) => detectPolicyInlineEval(entry.allowlistEval.segments))
+          .map((entry) => detectInlineEvalInSegments(entry.allowlistEval.segments))
           .find((hit) => hit !== null) ?? null)
       : null;
   if (inlineEvalHit) {
@@ -573,82 +536,104 @@ export async function analyzeNodeApprovalRequirement(params: {
       )}.`,
     );
   }
-  const suppressionCommandEvals =
-    preparedShellPayload && preparedShellPayload.trim().length > 0
-      ? policyCommandEvals.filter(
-          (entry) => entry.command.trim() !== approvalCommand.trim() || entry.cwd !== approvalCwd,
-        )
-      : policyCommandEvals;
-  const requiresSecurityAuditSuppressionApproval =
-    suppressionCommandEvals.some((entry) =>
-      commandRequiresSecurityAuditSuppressionApproval({
-        command: entry.command,
-        cwd: entry.cwd,
-        env: analysisEnv,
-        segments: entry.allowlistEval.segments,
-      }),
-    ) && !(params.hostSecurity === "full" && params.hostAsk === "off");
+  if (params.target.machine) {
+    return {
+      analysisOk,
+      allowlistSatisfied: false,
+      remoteAllowlistSatisfied: false,
+      durableApprovalSatisfied: false,
+      nodeApprovalPolicyKnown: false,
+      inlineEvalHit,
+      autoReviewBlockedByShellStartup: false,
+      autoReviewEligibility: { eligible: false, reason: "SSH commands need one-time approval." },
+      allowAlwaysPersistence: { kind: "one-shot", reasons: ["no-reusable-pattern"] },
+    };
+  }
   if (
     (params.hostAsk === "always" ||
       params.hostSecurity === "allowlist" ||
+      params.prepared.execPolicy?.security === "allowlist" ||
+      params.prepared.execPolicy?.ask === "always" ||
       params.request.autoReview === true) &&
     analysisOk
   ) {
     try {
-      const approvalsSnapshot = await callGatewayTool<{ file: string }>(
-        "exec.approvals.node.get",
-        { timeoutMs: 10_000 },
-        { nodeId: params.target.nodeId },
-      );
-      const approvalsFile =
-        approvalsSnapshot && typeof approvalsSnapshot === "object"
-          ? approvalsSnapshot.file
-          : undefined;
-      if (approvalsFile && typeof approvalsFile === "object") {
+      const snapshotRules = params.prepared.plan.policySnapshot?.allowlistRules;
+      let allowlist = snapshotRules ? [...snapshotRules] : undefined;
+      if (!allowlist) {
+        const snapshot = await callGatewayTool<{ file?: ExecApprovalsFile }>(
+          "exec.approvals.node.get",
+          { timeoutMs: 10_000 },
+          { nodeId: params.target.nodeId },
+        );
+        if (snapshot?.file && typeof snapshot.file === "object") {
+          allowlist = resolveExecApprovalsFromFile({
+            file: snapshot.file,
+            agentId: params.prepared.agentId,
+          }).allowlist;
+        }
+      }
+      if (allowlist) {
         nodeApprovalsFileKnown = true;
-        const resolved = resolveExecApprovalsFromFile({
-          file: approvalsFile as ExecApprovalsFile,
-          agentId: params.prepared.agentId,
-          overrides: { security: "full" },
-        });
-        // Allowlist-only precheck; safe bins are node-local and may diverge.
-        // POSIX node transport wraps commands, so mirror node policy by
-        // accepting either the prepared wrapper or its semantic inner command.
+        obsoleteGeneratedApprovalCount = countObsoleteGeneratedExecApprovalRules(allowlist);
         const allowlistEvals = await Promise.all(
           bindingCommandEvals.map(async (entry) => {
-            const allowlistEval = await evaluateShellAllowlistWithAuthorization({
-              command: entry.command,
-              allowlist: resolved.allowlist,
-              safeBins: new Set(),
-              cwd: entry.cwd,
-              env: analysisEnv,
-              platform: params.target.platform,
-              trustedSafeBinDirs: params.request.trustedSafeBinDirs,
+            const allowlistEval = await evaluateCommand(entry.command, entry.cwd, allowlist);
+            const allowlistEligible =
+              !preparedShellPayload || entry.command.trim() === preparedShellPayload.trim();
+            const remoteMatch =
+              allowlistEligible &&
+              !allowlistEval.allowlistSatisfied &&
+              params.hostSecurity === "full" &&
+              params.prepared.execPolicy?.security === "allowlist" &&
+              (await evaluateCommand(entry.command, entry.cwd, allowlist, true)).allowlistSatisfied;
+            const exactDurableApprovalSatisfied = hasExactCommandDurableExecApproval({
+              allowlist,
+              commandText: uncertainCwd ? undefined : entry.command,
             });
+            let nodeCommandDurableApprovalSatisfied = false;
+            const normalizedCommand = params.prepared.rawCommand.trim();
+            if (
+              !uncertainCwd &&
+              normalizedCommand &&
+              entry.allowlistEval.segments.length > 0 &&
+              hasNodeCommandAllowAlwaysMarker({ allowlist, commandText: normalizedCommand })
+            ) {
+              const matchingEntries = new Set<string>();
+              for (const rule of allowlist) {
+                if (rule.source !== "allow-always") {
+                  continue;
+                }
+                matchingEntries.add(`${rule.pattern}\x00${rule.argPattern ?? ""}`);
+              }
+              const coverage =
+                params.prepared.allowAlwaysCoverage ??
+                (await resolveAllowAlwaysPatternCoverage({
+                  segments: [...entry.allowlistEval.segments],
+                  cwd: entry.cwd,
+                  env: analysisEnv,
+                  platform: params.target.platform,
+                  strictInlineEval: params.request.strictInlineEval,
+                }));
+              const expectedPatterns = coverage.patterns.map(
+                (pattern) => `${pattern.pattern}\x00${pattern.argPattern ?? ""}`,
+              );
+              nodeCommandDurableApprovalSatisfied =
+                coverage.complete &&
+                expectedPatterns.length > 0 &&
+                expectedPatterns.every((pattern) => matchingEntries.has(pattern));
+            }
             return {
-              command: entry.command,
-              allowlistEligible:
-                !preparedShellPayload || entry.command.trim() === preparedShellPayload.trim(),
-              exactDurableApprovalSatisfied: hasExactCommandDurableApproval({
-                allowlist: resolved.allowlist,
-                commandText: entry.command,
-              }),
-              nodeCommandDurableApprovalSatisfied: hasNodeAllowAlwaysCommandApproval({
-                allowlist: resolved.allowlist,
-                commandText: params.prepared.rawCommand,
-                segments: entry.allowlistEval.segments,
-                cwd: entry.cwd,
-                env: analysisEnv,
-                platform: params.target.platform,
-                strictInlineEval: params.request.strictInlineEval,
-                nodeCoverage: params.prepared.allowAlwaysCoverage,
-              }),
+              allowlistEligible,
+              remoteMatch,
+              exactDurableApprovalSatisfied,
+              nodeCommandDurableApprovalSatisfied,
               allowlistEval,
               durableApprovalSatisfied: hasDurableExecApproval({
                 analysisOk: allowlistEval.analysisOk,
                 segmentAllowlistEntries: allowlistEval.segmentAllowlistEntries,
-                allowlist: resolved.allowlist,
-                commandText: entry.command,
+                allowlist,
+                commandText: uncertainCwd ? undefined : entry.command,
               }),
             };
           }),
@@ -662,22 +647,70 @@ export async function analyzeNodeApprovalRequirement(params: {
         allowlistSatisfied = allowlistEvals.some(
           (entry) => entry.allowlistEligible && entry.allowlistEval.allowlistSatisfied,
         );
+        remoteAllowlistSatisfied = allowlistEvals.some((entry) => entry.remoteMatch);
         analysisOk = allowlistEvals.some((entry) => entry.allowlistEval.analysisOk);
       }
-    } catch {
-      // Fall back to requiring approval if node approvals cannot be fetched.
-    }
+    } catch {}
   }
+  const transportArgv =
+    resolveShellWrapperTransportArgv(params.prepared.argv) ?? params.prepared.argv;
+  const transportExecutable = normalizeLowercaseStringOrEmpty(
+    path.win32.basename(transportArgv[0]?.trim() ?? ""),
+  );
+  if (
+    isWindowsShellWrapperAllowlistBlocked({
+      security: params.prepared.execPolicy?.security ?? params.hostSecurity,
+      shellWrapperInvocation: preparedShellPayload !== null,
+      isWindows: normalizeLowercaseStringOrEmpty(params.target.platform).startsWith("win"),
+      cmdInvocation: transportExecutable === "cmd.exe" || transportExecutable === "cmd",
+    })
+  ) {
+    analysisOk = false;
+    allowlistSatisfied = false;
+    remoteAllowlistSatisfied = false;
+  }
+  const [autoReviewSegment] = autoReviewBindingEval.segments;
+  const autoReviewArgv =
+    autoReviewBindingEval.segments.length === 1 &&
+    autoReviewSegment !== undefined &&
+    autoReviewSegment.resolution?.policyBlocked !== true &&
+    !isBlockedShellWrapperCommand(autoReviewSegment.argv) &&
+    (autoReviewSegment.raw === undefined ||
+      autoReviewSegment.raw.trim() === autoReviewBindingCommand.trim())
+      ? autoReviewSegment.argv
+      : undefined;
+  if (
+    (params.hostSecurity === "allowlist" || params.prepared.execPolicy?.security === "allowlist") &&
+    !allowlistSatisfied &&
+    obsoleteGeneratedApprovalCount > 0
+  ) {
+    params.request.warnings.push(
+      `${obsoleteGeneratedApprovalCount} older generated exec ${obsoleteGeneratedApprovalCount === 1 ? "rule is" : "rules are"} inactive for this agent on the node because they are not tied to a working directory. Run "openclaw doctor --fix" on the node, then rerun the workflow and choose "Always allow here".`,
+    );
+  }
+  const autoReviewEligibility = resolveNodeAutoApprovalEligibility({
+    argv: params.prepared.argv,
+    shellPayload: preparedShellPayload,
+    platform: params.target.platform,
+    authorizationPlan: autoReviewBindingEval.authorizationPlan,
+    segmentSatisfiedBy: autoReviewBindingEval.segmentSatisfiedBy,
+  });
+  const autoReviewBlockedByShellStartup = autoReviewBindingEval.segments.some((segment) =>
+    hasPosixShellStartupBeforeInlineCommand(segment.argv),
+  );
   return {
     analysisOk,
     allowlistSatisfied,
+    remoteAllowlistSatisfied,
     durableApprovalSatisfied,
     nodeApprovalPolicyKnown: nodeApprovalsFileKnown && params.prepared.execPolicy !== undefined,
     nodeSecurity: params.prepared.execPolicy?.security,
     nodeAsk: params.prepared.execPolicy?.ask,
     inlineEvalHit,
-    requiresSecurityAuditSuppressionApproval,
-    allowAlwaysPersistence: resolveAllowAlwaysPersistenceDecision({
+    autoReviewBlockedByShellStartup,
+    autoReviewEligibility,
+    allowAlwaysPersistence: await resolveAllowAlwaysPersistenceDecision({
+      agentId: params.prepared.agentId,
       segments: baseAllowlistEval.segments,
       commandText: approvalCommand,
       cwd: approvalCwd,
@@ -686,13 +719,9 @@ export async function analyzeNodeApprovalRequirement(params: {
       strictInlineEval: params.request.strictInlineEval,
       authorizationPlan: baseAllowlistEval.authorizationPlan,
       runtimePayload: inlineEvalHit !== null,
+      uncertainCwd,
       preparedCoverage: params.prepared.allowAlwaysCoverage,
     }),
-    autoReviewArgv:
-      autoReviewBindingEval.segments.length === 1 &&
-      (autoReviewBindingEval.segments[0]?.raw === undefined ||
-        autoReviewBindingEval.segments[0].raw.trim() === autoReviewBindingCommand.trim())
-        ? autoReviewBindingEval.segments[0].argv
-        : undefined,
+    autoReviewArgv,
   };
 }

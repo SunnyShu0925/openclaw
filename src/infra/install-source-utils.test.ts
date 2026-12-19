@@ -1,68 +1,47 @@
-// Covers npm install source packing and archive path resolution.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { expectedNpmCommand } from "../test-utils/npm-command.js";
+import { npmCommandFailureCases } from "../test-utils/npm-spec-install-test-helpers.js";
 import { createTrackedTempDirs } from "../test-utils/tracked-temp-dirs.js";
 import {
   packNpmSpecToArchive,
   resolveArchiveSourcePath,
-  withTempDir,
+  resolveNpmPackArchiveMetadata,
+  resolveNpmSpecMetadata,
 } from "./install-source-utils.js";
 
-const execFileSyncMock = vi.hoisted(() => vi.fn(() => "/tmp/openclaw-test-global-npmrc\n"));
 const runCommandWithTimeoutMock = vi.fn();
-const TEMP_DIR_PREFIX = "openclaw-install-source-utils-";
 const tempDirs = createTrackedTempDirs();
+let cwd: string;
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
-  return {
-    ...actual,
-    execFileSync: execFileSyncMock,
-  };
+  return { ...actual, execFileSync: () => "/tmp/openclaw-test-global-npmrc\n" };
 });
 
 vi.mock("../process/exec.js", () => ({
   runCommandWithTimeout: (...args: unknown[]) => runCommandWithTimeoutMock(...args),
 }));
 
-async function createTempDir(prefix: string) {
-  return await tempDirs.make(prefix);
-}
+const packFields = {
+  name: "openclaw-plugin",
+  version: "1.2.3",
+  integrity: "sha512-test-integrity",
+  shasum: "abc123",
+};
+const packMetadata = { ...packFields, resolvedSpec: "openclaw-plugin@1.2.3" };
+const packEntry = {
+  ...packFields,
+  id: packMetadata.resolvedSpec,
+  filename: "openclaw-plugin-1.2.3.tgz",
+};
+const createArchive = (contents = "") => createFixtureFile(packEntry.filename, contents);
 
-async function expectPathMissing(targetPath: string): Promise<void> {
-  try {
-    await fs.stat(targetPath);
-  } catch (error) {
-    expect(error).toBeInstanceOf(Error);
-    const statError = error as NodeJS.ErrnoException;
-    expect({
-      code: statError.code,
-      path: statError.path,
-      syscall: statError.syscall,
-    }).toEqual({
-      code: "ENOENT",
-      path: targetPath,
-      syscall: "stat",
-    });
-    return;
-  }
-  throw new Error(`Expected path to be missing: ${targetPath}`);
-}
-
-async function createFixtureDir() {
-  return await createTempDir(TEMP_DIR_PREFIX);
-}
-
-async function createFixtureFile(params: {
-  fileName: string;
-  contents: string;
-  dir?: string;
-}): Promise<{ dir: string; filePath: string }> {
-  const dir = params.dir ?? (await createFixtureDir());
-  const filePath = path.join(dir, params.fileName);
-  await fs.writeFile(filePath, params.contents, "utf-8");
-  return { dir, filePath };
+async function createFixtureFile(fileName: string, contents = "") {
+  const filePath = path.join(cwd, fileName);
+  await fs.writeFile(filePath, contents, "utf-8");
+  return filePath;
 }
 
 function mockPackCommandResult(params: { stdout: string; stderr?: string; code?: number }) {
@@ -75,152 +54,142 @@ function mockPackCommandResult(params: { stdout: string; stderr?: string; code?:
   });
 }
 
-async function runPack(spec: string, cwd: string, timeoutMs = 1000) {
-  return await packNpmSpecToArchive({
-    spec,
-    timeoutMs,
-    cwd,
-  });
-}
-
-async function expectPackFallsBackToDetectedArchive(params: {
-  stdout: string;
-  expectedMetadata?: Record<string, unknown>;
-}) {
-  const cwd = await createTempDir("openclaw-install-source-utils-");
-  const archivePath = path.join(cwd, "openclaw-plugin-1.2.3.tgz");
-  await fs.writeFile(archivePath, "", "utf-8");
-  runCommandWithTimeoutMock.mockResolvedValue({
-    stdout: params.stdout,
-    stderr: "",
-    code: 0,
-    signal: null,
-    killed: false,
-  });
-
-  const result = await packNpmSpecToArchive({
-    spec: "openclaw-plugin@1.2.3",
-    timeoutMs: 5000,
-    cwd,
-  });
-
-  expect(result).toEqual({
-    ok: true,
-    archivePath,
-    metadata: params.expectedMetadata ?? {},
-  });
+async function runPack(spec = packMetadata.resolvedSpec) {
+  return await packNpmSpecToArchive({ spec, timeoutMs: 1000, cwd });
 }
 
 function expectPackError(result: { ok: boolean; error?: string }, expected: string[]): void {
-  expect(result.ok).toBe(false);
-  if (result.ok) {
-    return;
-  }
+  expect(result).toMatchObject({ ok: false });
   for (const part of expected) {
-    expect(result.error ?? "").toContain(part);
+    expect(result.error).toContain(part);
   }
 }
 
-beforeEach(() => {
-  execFileSyncMock.mockClear();
+beforeEach(async () => {
   runCommandWithTimeoutMock.mockClear();
+  cwd = await tempDirs.make("openclaw-install-source-utils-");
 });
 
 afterEach(async () => {
   await tempDirs.cleanup();
 });
 
-describe("withTempDir", () => {
-  it("creates a temp dir and always removes it after callback", async () => {
-    let observedDir = "";
-    const markerFile = "marker.txt";
+describe.each([
+  ["npm view failed: ", "metadata-env", () => resolveNpmSpecMetadata({ spec: "example-plugin" })],
+  ["npm pack failed: ", undefined, () => runPack("example-plugin")],
+  [
+    "npm pack metadata read failed: ",
+    undefined,
+    async () => resolveNpmPackArchiveMetadata({ archivePath: await createArchive() }),
+  ],
+] as const)("npm failure diagnostics: %s", (prefix, category, run) => {
+  const failureCases =
+    category === "metadata-env"
+      ? npmCommandFailureCases.filter(({ label }) =>
+          [
+            "exit code without output",
+            "cancellation followed by a nonzero exit",
+            "no-output-timeout with normalized exit code",
+          ].includes(label),
+        )
+      : npmCommandFailureCases.filter(({ label }) => label === "signal without output");
+  it.each(failureCases)("preserves $label", async ({ npmResult, expectedDetail }) => {
+    runCommandWithTimeoutMock.mockResolvedValue(npmResult);
 
-    const value = await withTempDir("openclaw-install-source-utils-", async (tmpDir) => {
-      observedDir = tmpDir;
-      await fs.writeFile(path.join(tmpDir, markerFile), "ok", "utf-8");
-      await expect(fs.readFile(path.join(tmpDir, markerFile), "utf8")).resolves.toBe("ok");
-      return "done";
+    await expect(run()).resolves.toEqual({
+      ok: false,
+      error: `${prefix}${expectedDetail}`,
+      ...(category ? { category } : {}),
     });
-
-    expect(value).toBe("done");
-    await expectPathMissing(observedDir);
   });
 });
 
-describe("resolveArchiveSourcePath", () => {
-  it.each([
-    {
-      name: "returns not found error for missing archive paths",
-      path: async () => "/tmp/does-not-exist-openclaw-archive.tgz",
-      expected: "archive not found",
-    },
-    {
-      name: "rejects unsupported archive extensions",
-      path: async () =>
-        (
-          await createFixtureFile({
-            fileName: "plugin.txt",
-            contents: "not-an-archive",
-          })
-        ).filePath,
-      expected: "unsupported archive",
-    },
-  ])("$name", async ({ path: resolvePath, expected }) => {
-    expectPackError(await resolveArchiveSourcePath(await resolvePath()), [expected]);
-  });
-
-  it.each(["plugin.zip", "plugin.tgz", "plugin.tar.gz"])(
-    "accepts supported archive extension %s",
-    async (fileName) => {
-      const { filePath } = await createFixtureFile({
-        fileName,
-        contents: "",
-      });
-
-      const result = await resolveArchiveSourcePath(filePath);
-      expect(result).toEqual({ ok: true, path: filePath });
-    },
-  );
+it.each([
+  ["archive not found", async (): Promise<string> => "/tmp/does-not-exist-openclaw-archive.tgz"],
+  [
+    "unsupported archive",
+    async (): Promise<string> => await createFixtureFile("plugin.txt", "not-an-archive"),
+  ],
+] as const)("resolveArchiveSourcePath rejects %s", async (expected, resolvePath) => {
+  expectPackError(await resolveArchiveSourcePath(await resolvePath()), [expected]);
 });
 
-describe("packNpmSpecToArchive", () => {
-  it("packs spec and returns archive path using JSON output metadata", async () => {
-    const cwd = await createFixtureDir();
-    const archivePath = path.join(cwd, "openclaw-plugin-1.2.3.tgz");
-    await fs.writeFile(archivePath, "", "utf-8");
+describe("resolveNpmSpecMetadata", () => {
+  it("normalizes npm 12 view JSON", async () => {
+    const openclaw = { extensions: ["./index.ts"] };
     mockPackCommandResult({
       stdout: JSON.stringify([
         {
-          id: "openclaw-plugin@1.2.3",
-          name: "openclaw-plugin",
-          version: "1.2.3",
-          filename: "openclaw-plugin-1.2.3.tgz",
-          integrity: "sha512-test-integrity",
-          shasum: "abc123",
+          name: packFields.name,
+          version: packFields.version,
+          "dist.integrity": packFields.integrity,
+          "dist.shasum": packFields.shasum,
+          openclaw,
         },
       ]),
     });
 
-    const result = await runPack("openclaw-plugin@1.2.3", cwd);
-
-    expect(result).toEqual({
+    expect(await resolveNpmSpecMetadata({ spec: packFields.name })).toEqual({
       ok: true,
-      archivePath,
-      metadata: {
-        name: "openclaw-plugin",
-        version: "1.2.3",
-        resolvedSpec: "openclaw-plugin@1.2.3",
-        integrity: "sha512-test-integrity",
-        shasum: "abc123",
-      },
+      metadata: { ...packMetadata, packageOpenClaw: openclaw },
     });
-    expect(runCommandWithTimeoutMock).toHaveBeenCalledWith(
-      ["npm", "pack", "openclaw-plugin@1.2.3", "--ignore-scripts", "--json"],
-      {
+  });
+
+  it.each([
+    { selector: "v2", versions: ["1.0.0"], version: "1.0.0" },
+    { selector: "v2", versions: ["2.9.0", "2.1.0"], version: "2.9.0" },
+    { selector: "^2", versions: ["1.0.0"], version: undefined },
+  ])("resolves $selector from $versions", async ({ selector, versions, version }) => {
+    const name = "example-plugin";
+    const entries = versions.map((entryVersion) => ({ name, version: entryVersion }));
+    mockPackCommandResult({ stdout: JSON.stringify(entries) });
+    await expect(resolveNpmSpecMetadata({ spec: `${name}@${selector}` })).resolves.toMatchObject(
+      version
+        ? { ok: true, metadata: { name, version, resolvedSpec: `${name}@${version}` } }
+        : { ok: false, category: "metadata-env" },
+    );
+  });
+
+  it("reports which required metadata fields are missing", async () => {
+    mockPackCommandResult({ stdout: JSON.stringify({ version: "2026.6.11" }) });
+
+    await expect(resolveNpmSpecMetadata({ spec: "@openclaw/codex" })).resolves.toEqual({
+      ok: false,
+      error: "npm view produced incomplete package metadata (missing: name)",
+      category: "metadata-env",
+    });
+  });
+});
+
+describe("packNpmSpecToArchive", () => {
+  it("packs spec with an unbounded work deadline and retains metadata", async () => {
+    const archivePath = await createArchive();
+    mockPackCommandResult({ stdout: JSON.stringify([packEntry]) });
+
+    const signal = new AbortController().signal;
+    expect(
+      await packNpmSpecToArchive({
+        spec: "openclaw-plugin@1.2.3",
+        timeoutMs: 1000,
+        workTimeoutMs: null,
         cwd,
-        timeoutMs: 300_000,
-        env: {
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+        signal,
+      }),
+    ).toEqual({ ok: true, archivePath, metadata: packMetadata });
+    expect(runCommandWithTimeoutMock).toHaveBeenCalledWith(
+      expectedNpmCommand([
+        "pack",
+        packMetadata.resolvedSpec,
+        "--ignore-scripts",
+        "--json",
+        "--dry-run=false",
+        `--pack-destination=${cwd}`,
+      ]),
+      expect.objectContaining({
+        timeoutMs: undefined,
+        signal,
+        killProcessTree: true,
+        env: expect.objectContaining({
           NPM_CONFIG_IGNORE_SCRIPTS: "true",
           NPM_CONFIG_BEFORE: "",
           NPM_CONFIG_MIN_RELEASE_AGE: "",
@@ -228,131 +197,94 @@ describe("packNpmSpecToArchive", () => {
           npm_config_before: "",
           "npm_config_min-release-age": "",
           npm_config_min_release_age: "0",
-        },
-      },
+        }),
+      }),
     );
   });
 
-  it("falls back to parsing final stdout line when npm json output is unavailable", async () => {
-    const cwd = await createFixtureDir();
-    const expectedArchivePath = path.join(cwd, "openclaw-plugin-1.2.3.tgz");
-    await fs.writeFile(expectedArchivePath, "", "utf-8");
-    mockPackCommandResult({
-      stdout: "npm notice created package\nopenclaw-plugin-1.2.3.tgz\n",
-    });
-
-    const result = await runPack("openclaw-plugin@1.2.3", cwd);
-
-    expect(result).toEqual({
-      ok: true,
-      archivePath: expectedArchivePath,
-      metadata: {},
-    });
-  });
-
-  it("returns npm pack error details when command fails", async () => {
-    const cwd = await createFixtureDir();
-    mockPackCommandResult({
-      stdout: "fallback stdout",
-      stderr: "registry timeout",
-      code: 1,
-    });
-
-    const result = await runPack("bad-spec", cwd, 5000);
-    expectPackError(result, ["npm pack failed", "registry timeout"]);
-  });
-
   it.each([
+    { stdout: `npm notice created package\n${packEntry.filename}\n`, metadata: {} },
     {
-      name: "falls back to archive detected in cwd when npm pack stdout is empty",
-      stdout: " \n\n",
+      stdout: `npm notice using cache\n${JSON.stringify([{ ...packFields, id: packEntry.id }])}\n`,
+      metadata: packMetadata,
     },
-    {
-      name: "falls back to archive detected in cwd when stdout does not contain a tgz",
-      stdout: "npm pack completed successfully\n",
-    },
-    {
-      name: "falls back to cwd archive when logged JSON metadata omits filename",
-      stdout:
-        'npm notice using cache\n[{"id":"openclaw-plugin@1.2.3","name":"openclaw-plugin","version":"1.2.3","integrity":"sha512-test-integrity","shasum":"abc123"}]\n',
-      expectedMetadata: {
-        name: "openclaw-plugin",
-        version: "1.2.3",
-        resolvedSpec: "openclaw-plugin@1.2.3",
-        integrity: "sha512-test-integrity",
-        shasum: "abc123",
-      },
-    },
-  ])("$name", async ({ stdout, expectedMetadata }) => {
-    await expectPackFallsBackToDetectedArchive({ stdout, expectedMetadata });
+  ])("falls back to the cwd archive for $stdout", async ({ stdout, metadata }) => {
+    const archivePath = await createArchive();
+    mockPackCommandResult({ stdout });
+    expect(await runPack()).toEqual({
+      ok: true,
+      archivePath,
+      metadata,
+    });
   });
 
   it("returns friendly error for 404 (package not on npm)", async () => {
-    const cwd = await createFixtureDir();
     mockPackCommandResult({
       stdout: "",
       stderr: "npm error code E404\nnpm error 404  '@openclaw/whatsapp@*' is not in this registry.",
       code: 1,
     });
 
-    const result = await runPack("@openclaw/whatsapp", cwd);
-    expectPackError(result, [
+    expectPackError(await runPack("@openclaw/whatsapp"), [
       "Package not found on npm",
       "@openclaw/whatsapp",
       "docs.openclaw.ai/tools/plugin",
     ]);
   });
 
-  it("returns explicit error when npm pack produces no archive name", async () => {
-    const cwd = await createFixtureDir();
-    mockPackCommandResult({
-      stdout: " \n\n",
-    });
-
-    const result = await runPack("openclaw-plugin@1.2.3", cwd, 5000);
-
-    expect(result).toEqual({
+  it.each([" \n\n", "[broken"])("rejects npm output without a cwd archive: %s", async (stdout) => {
+    mockPackCommandResult({ stdout });
+    expect(await runPack()).toEqual({
       ok: false,
       error: "npm pack produced no archive",
     });
   });
 
   it("parses scoped metadata from id-only json output even with npm notice prefix", async () => {
-    const cwd = await createFixtureDir();
-    await fs.writeFile(path.join(cwd, "openclaw-plugin-demo-2.0.0.tgz"), "", "utf-8");
+    const filename = "openclaw-plugin-demo-2.0.0.tgz";
+    const archivePath = await createFixtureFile(filename);
     mockPackCommandResult({
       stdout:
         "npm notice creating package\n" +
-        JSON.stringify([
-          {
-            id: "@openclaw/plugin-demo@2.0.0",
-            filename: "openclaw-plugin-demo-2.0.0.tgz",
-          },
-        ]),
+        JSON.stringify([{ id: "@openclaw/plugin-demo@2.0.0", filename }]),
     });
 
-    const result = await runPack("@openclaw/plugin-demo@2.0.0", cwd);
-    expect(result).toEqual({
+    expect(await runPack("@openclaw/plugin-demo@2.0.0")).toEqual({
       ok: true,
-      archivePath: path.join(cwd, "openclaw-plugin-demo-2.0.0.tgz"),
-      metadata: {
-        resolvedSpec: "@openclaw/plugin-demo@2.0.0",
-      },
+      archivePath,
+      metadata: { resolvedSpec: "@openclaw/plugin-demo@2.0.0" },
     });
   });
+});
 
-  it("uses stdout fallback error text when stderr is empty", async () => {
-    const cwd = await createFixtureDir();
-    mockPackCommandResult({
-      stdout: "network timeout",
-      stderr: " ",
-      code: 1,
-    });
+describe.each([
+  ["openclaw-plugin", "openclaw-plugin-1.2.3.tgz"],
+  ["@scope/plugin", "scope-plugin-1.2.3.tgz"],
+  ["id", "id-1.2.3.tgz"],
+  ["name", "name-1.2.3.tgz"],
+  ["version", "version-1.2.3.tgz"],
+  ["filename", "filename-1.2.3.tgz"],
+])("npm pack metadata for %s", (name, filename) => {
+  it.each(
+    ["entry", "array", "name-keyed"].flatMap((shape) =>
+      ["pack", "archive"].map((consumer) => ({ shape, consumer })),
+    ),
+  )("preserves $shape metadata through $consumer", async ({ shape, consumer }) => {
+    const archivePath = await createFixtureFile(filename, "tar-bytes");
+    const metadata = { ...packFields, name, resolvedSpec: `${name}@1.2.3` };
+    const entry = { ...packFields, name, id: metadata.resolvedSpec, filename };
+    const output = shape === "entry" ? entry : shape === "array" ? [entry] : { [name]: entry };
+    mockPackCommandResult({ stdout: JSON.stringify(output) });
 
-    const result = await runPack("bad-spec", cwd);
-    expect(result).toEqual({
-      ok: false,
-      error: "npm pack failed: network timeout",
+    expect(
+      consumer === "pack"
+        ? await runPack(metadata.resolvedSpec)
+        : await resolveNpmPackArchiveMetadata({ archivePath, timeoutMs: 1000 }),
+    ).toEqual({
+      ok: true,
+      archivePath,
+      ...(consumer === "archive" ? { tarballName: filename } : {}),
+      metadata,
     });
   });
 });

@@ -1,10 +1,10 @@
-// Target prefix helpers separate provider-owned prefixes from generic target
-// kind prefixes and validate selected-channel mismatches.
 import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
-import { getActivePluginChannelRegistryFromState } from "../../plugins/runtime-channel-state.js";
+import type { AnyChannelPlugin as ChannelPlugin } from "../../channels/plugins/types.plugin.js";
 import { normalizeMessageChannel } from "../../utils/message-channel-core.js";
+import { listRuntimeVisibleChannelPlugins } from "./runtime-visible-channels.js";
+import { missingChannelDestinationError } from "./target-errors.js";
 
-const TARGET_KIND_PREFIXES = new Set([
+const TARGET_KIND_PREFIXES: readonly string[] = [
   "channel",
   "conversation",
   "dm",
@@ -12,12 +12,12 @@ const TARGET_KIND_PREFIXES = new Set([
   "room",
   "thread",
   "user",
-]);
+];
+const TARGET_KIND_PATTERN = new RegExp(`^(${TARGET_KIND_PREFIXES.join("|")}):`, "i");
 
-/** Removes a selected channel/provider prefix from an outbound target string. */
 export function stripTargetProviderPrefix(raw: string, ...providers: string[]): string {
   const trimmed = raw.trim();
-  const lower = normalizeOptionalLowercaseString(trimmed) ?? "";
+  const lower = trimmed.toLowerCase();
   for (const provider of providers) {
     const normalizedProvider = normalizeOptionalLowercaseString(provider);
     if (normalizedProvider && lower.startsWith(`${normalizedProvider}:`)) {
@@ -27,11 +27,13 @@ export function stripTargetProviderPrefix(raw: string, ...providers: string[]): 
   return trimmed;
 }
 
-/** Removes generic target-kind prefixes such as room:, thread:, or user:. */
-export function stripTargetKindPrefix(
+export function stripOutboundTargetKindPrefix(
   raw: string,
-  kinds: readonly string[] = ["channel", "conversation", "dm", "group", "room", "thread", "user"],
+  kinds: readonly string[] = TARGET_KIND_PREFIXES,
 ): string {
+  if (kinds === TARGET_KIND_PREFIXES) {
+    return raw.replace(TARGET_KIND_PATTERN, "").trim();
+  }
   const kindPattern = kinds
     .map((kind) => normalizeOptionalLowercaseString(kind))
     .filter((kind): kind is string => Boolean(kind))
@@ -39,71 +41,58 @@ export function stripTargetKindPrefix(
   return kindPattern ? raw.replace(new RegExp(`^(${kindPattern}):`, "i"), "").trim() : raw.trim();
 }
 
-/** Strips plugin topic suffixes while preserving ordinary colon-containing targets. */
-export function stripTargetTopicSuffix(
-  raw: string,
-  options: { allowNumericShorthand?: boolean } = {},
-): string {
-  const trimmed = raw.trim();
-  const numericTopicMatch = options.allowNumericShorthand ? /^(-?\d+):(\d+)$/.exec(trimmed) : null;
-  if (numericTopicMatch?.[1]) {
-    return numericTopicMatch[1];
-  }
-  return trimmed.replace(/:topic:.*$/i, "").trim();
-}
-
-/** Parsed provider prefix and the channel that owns it. */
-export type ChannelTargetProviderPrefix = {
-  prefix: string;
-  channel: string;
-};
-
-function resolvePluginTargetPrefix(prefix: string): string | undefined {
-  const normalizedPrefix = normalizeOptionalLowercaseString(prefix);
-  if (!normalizedPrefix) {
+function resolveChannelTargetProviderPrefix(
+  raw?: string | null,
+): { prefix: string; channel: string } | undefined {
+  const match = /^\s*([a-z][a-z0-9_-]*):/i.exec(raw ?? "");
+  const prefix = normalizeOptionalLowercaseString(match?.[1]);
+  if (!prefix || TARGET_KIND_PREFIXES.includes(prefix)) {
     return undefined;
   }
-  const registry = getActivePluginChannelRegistryFromState();
-  for (const entry of registry?.channels ?? []) {
-    const plugin = entry.plugin;
+  for (const plugin of listRuntimeVisibleChannelPlugins()) {
     const channelId = normalizeOptionalLowercaseString(plugin.id);
     const candidates = plugin.messaging?.targetPrefixes ?? [];
     if (
       channelId &&
-      candidates.some(
-        (candidate) => normalizeOptionalLowercaseString(candidate) === normalizedPrefix,
-      )
+      candidates.some((candidate) => normalizeOptionalLowercaseString(candidate) === prefix)
     ) {
-      return channelId;
+      return { prefix, channel: channelId };
     }
   }
   return undefined;
 }
 
-function resolveChannelTargetProviderPrefix(
-  raw?: string | null,
-): ChannelTargetProviderPrefix | undefined {
-  const match = /^\s*([a-z][a-z0-9_-]*):/i.exec(raw ?? "");
-  const prefix = normalizeOptionalLowercaseString(match?.[1]);
-  if (!prefix || TARGET_KIND_PREFIXES.has(prefix)) {
-    return undefined;
-  }
-  const channel = resolvePluginTargetPrefix(prefix);
-  return channel ? { prefix, channel } : undefined;
-}
-
-/** Resolves the channel implied by a plugin-owned target prefix, if any. */
 export function resolveTargetPrefixedChannel(raw?: string | null): string | undefined {
   return resolveChannelTargetProviderPrefix(raw)?.channel;
 }
 
-/** Rejects targets whose plugin-owned prefix belongs to a different selected channel. */
+export function resolveChannelNamespaceTargetError(
+  raw: unknown,
+  plugin?: ChannelPlugin,
+): Error | undefined {
+  const normalized = normalizeOptionalLowercaseString(raw);
+  if (!normalized || !plugin) {
+    return undefined;
+  }
+  return [
+    plugin.id,
+    ...(plugin.meta?.aliases ?? []),
+    ...(plugin.messaging?.targetPrefixes ?? []),
+  ].some((candidate) => normalizeOptionalLowercaseString(candidate) === normalized)
+    ? missingChannelDestinationError(
+        plugin.meta.label,
+        normalized,
+        plugin.id,
+        plugin.messaging?.targetResolver?.hint,
+      )
+    : undefined;
+}
+
 export function validateTargetProviderPrefix(params: {
   channel: string;
   to?: string | null;
 }): Error | undefined {
-  const selectedChannel =
-    normalizeMessageChannel(params.channel) ?? normalizeOptionalLowercaseString(params.channel);
+  const selectedChannel = normalizeMessageChannel(params.channel);
   if (!selectedChannel || selectedChannel === "last") {
     return undefined;
   }

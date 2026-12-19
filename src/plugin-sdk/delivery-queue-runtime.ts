@@ -1,15 +1,18 @@
-// Delivery queue runtime helpers persist and replay outbound plugin delivery work.
+import { captureDeliveryQueueStateContext } from "../infra/delivery-queue-sqlite.js";
 import {
-  drainPendingDeliveries as coreDrainPendingDeliveries,
+  drainPendingDeliveriesCore,
   type DeliverFn,
-} from "../infra/outbound/delivery-queue.js";
+} from "../infra/outbound/delivery-queue-recovery.js";
+import {
+  GatewayDrainingError,
+  runWithGatewayIndependentRootWorkAdmission,
+} from "../process/gateway-work-admission.js";
 import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
 
 type DrainPendingDeliveriesOptions = Omit<
-  Parameters<typeof coreDrainPendingDeliveries>[0],
+  Parameters<typeof drainPendingDeliveriesCore>[0],
   "deliver"
 > & {
-  /** Optional delivery implementation for tests or plugin-owned send paths. */
   deliver?: DeliverFn;
 };
 
@@ -17,16 +20,28 @@ const loadOutboundDeliverRuntime = createLazyRuntimeModule(
   () => import("../infra/outbound/deliver-runtime.js"),
 );
 
-/**
- * Drain queued outbound payloads after a channel reconnect or transport recovery.
- * When no deliver function is provided, the heavy outbound delivery runtime is
- * loaded lazily so importing this SDK subpath does not eagerly bind send internals.
- */
 export async function drainPendingDeliveries(opts: DrainPendingDeliveriesOptions): Promise<void> {
-  const deliver =
-    opts.deliver ?? (await loadOutboundDeliverRuntime()).deliverOutboundPayloadsInternal;
-  await coreDrainPendingDeliveries({
-    ...opts,
-    deliver,
+  const capturedState = captureDeliveryQueueStateContext(opts.stateDir);
+  let admitted = false;
+  await runWithGatewayIndependentRootWorkAdmission(async () => {
+    admitted = true;
+    const deliver =
+      opts.deliver ?? (await loadOutboundDeliverRuntime()).deliverOutboundPayloadsInternal;
+    await drainPendingDeliveriesCore(
+      {
+        ...opts,
+        deliver,
+        selectEntry: (entry, now) =>
+          entry.deliveryCompletion?.kind === "conversation"
+            ? { match: false, bypassBackoff: false }
+            : opts.selectEntry(entry, now),
+      },
+      opts.deliver ? undefined : deliver,
+      capturedState,
+    );
+  }, "delivery-queue:drain").catch((error: unknown) => {
+    if (admitted || !(error instanceof GatewayDrainingError)) {
+      throw error;
+    }
   });
 }

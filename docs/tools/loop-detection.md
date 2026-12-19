@@ -1,179 +1,112 @@
 ---
-summary: "How to enable and tune guardrails that detect repetitive tool-call loops"
+summary: "How the tool repeat guard stops identical tool-call loops"
 title: "Tool-loop detection"
 read_when:
   - A user reports agents getting stuck repeating tool calls
-  - You need to tune repetitive-call protection
+  - You need to control repetitive-call protection
   - You are editing agent tool/runtime policies
-  - You hit `compaction_loop_persisted` aborts after a context-overflow retry
+  - You see a `tool_repeat_limit` stop
 ---
 
-OpenClaw has two cooperating guardrails against repetitive tool-call patterns,
-both configured under `tools.loopDetection`:
+The tool repeat guard stops a model that calls the same tool with the same
+arguments again and again. It is on by default.
 
-1. **Loop detection** (`enabled`) - disabled by default. Watches the rolling
-   tool-call history for repeated patterns and unknown-tool retries.
-2. **Post-compaction guard** (`postCompactionGuard`) - enabled whenever
-   `enabled` is not explicitly `false`. Arms after every compaction-retry and
-   aborts the run if the agent repeats the same `(tool, args, result)` triple
-   within the window.
+<a id="repeated-tool-errors" />
 
-Set `tools.loopDetection.enabled: false` to silence both guardrails.
+## How it works
 
-## Why this exists
+The guard compares each tool call with the call before it. It matches the tool
+name and the arguments the model supplied, ignoring key order. It doesn't compare
+results, so repeated calls count the same whether they succeed or fail.
 
-- Detect repetitive sequences that make no progress.
-- Detect high-frequency no-result loops (same tool, same inputs, repeated
-  errors).
-- Detect specific repeated-call patterns for known polling tools.
-- Break context-overflow -> compaction -> same-loop cycles instead of letting
-  them run indefinitely.
+For the embedded agent's built-in shell `exec` tool, changing only the display
+`title` or an otherwise unused `description` string doesn't reset the count.
+This also applies to the shell arguments in a standard nested Tool Search call;
+the dispatcher's own arguments still count. If a before-tool hook, session
+extension, or trusted policy can use either label to decide what runs, the guard
+compares all arguments. This exception doesn't change what `exec` runs or how the
+guard compares other tools.
 
-## Configuration block
+- **3rd identical call in a row:** the call runs. OpenClaw adds a system note to
+  its result that names the tool and tells the model to change its approach.
+- **20th identical call in a row:** block only matching calls in the batch.
+  If all are blocked, end the turn with `tool_repeat_limit`:
+  `OpenClaw stopped this turn: the model called <tool> with the same arguments 20 times in a row. Send a new message to continue.`
 
-Global defaults, with every documented field shown:
+A different call resets the count. New user input also resets it.
+
+A call to an unavailable tool counts by name only, so a model that keeps trying
+a missing tool with changing arguments still reaches the note and the stop.
+
+### Tools that repeat by design
+
+Some tools poll or wait, so identical calls are expected. These tools declare
+`repeatable` and the guard skips them:
+
+- `wait` (Code Mode)
+- `process` with `poll`, `log` or `list`
+- `agents_wait` and `subagents` with `list`
+- `computer` with `screenshot` or `wait`
+
+`sessions_yield` is **not** exempt. Its calls count by name and arguments,
+regardless of the result. Repeated calls returning `nothing_pending` or
+`already_pending` therefore reach the same limit. A normal child-completion
+yield ends the current attempt; the resumed attempt starts with a fresh guard.
+Within one attempt, different calls reset the streak as described above.
+
+A plugin tool can declare `repeatable: true`, or `repeatable: { actions: [...] }`
+to skip only calls whose `action` argument is listed.
+
+Worker turns (cloud and node workers) run the same guard over all their tools and
+follow the same `tools.loopDetection.enabled` setting.
+
+## Configuration
+
+Global setting:
 
 ```json5
 {
   tools: {
     loopDetection: {
-      enabled: false, // master switch for the rolling-history detectors
-      historySize: 30,
-      warningThreshold: 10,
-      criticalThreshold: 20,
-      unknownToolThreshold: 10,
-      globalCircuitBreakerThreshold: 30,
-      detectors: {
-        genericRepeat: true,
-        knownPollNoProgress: true,
-        pingPong: true,
-      },
-      postCompactionGuard: {
-        windowSize: 3, // armed after compaction-retry; runs unless enabled is explicitly false
-      },
+      enabled: false, // turn the repeat guard off (default: on)
     },
   },
 }
 ```
 
-Per-agent override (optional, at `agents.list[].tools.loopDetection`):
+Per-agent override (optional, at `agents.entries.*.tools.loopDetection`):
 
 ```json5
 {
   agents: {
-    list: [
-      {
-        id: "safe-runner",
+    entries: {
+      "safe-runner": {
         tools: {
           loopDetection: {
             enabled: true,
-            warningThreshold: 8,
-            criticalThreshold: 16,
           },
         },
-      },
-    ],
-  },
-}
-```
-
-Per-agent settings overlay the global block field by field (including nested
-`detectors` and `postCompactionGuard`), so an agent only needs to set the
-fields it wants to change.
-
-### Field behavior
-
-| Field                            | Default | Effect                                                                                                                                     |
-| -------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `enabled`                        | `false` | Master switch for the rolling-history detectors. `false` also disables the post-compaction guard.                                          |
-| `historySize`                    | `30`    | Number of recent tool calls kept for analysis.                                                                                             |
-| `warningThreshold`               | `10`    | Repeat count before a pattern is classified as warning-only.                                                                               |
-| `criticalThreshold`              | `20`    | Repeat count for blocking a no-progress loop pattern. Runtime clamps this above `warningThreshold` if misconfigured.                       |
-| `unknownToolThreshold`           | `10`    | Blocks repeated calls to the same unavailable tool after this many misses. Not gated by `detectors`.                                       |
-| `globalCircuitBreakerThreshold`  | `30`    | Global no-progress breaker across all detectors. Runtime clamps this above `criticalThreshold` if misconfigured. Not gated by `detectors`. |
-| `detectors.genericRepeat`        | `true`  | Warns on repeated same-tool + same-args calls; blocks once those calls also return identical outcomes.                                     |
-| `detectors.knownPollNoProgress`  | `true`  | Detects known no-progress polling patterns (`process` with `action: "poll"`/`"log"`, `command_status`).                                    |
-| `detectors.pingPong`             | `true`  | Detects alternating no-progress ping-pong patterns between two calls.                                                                      |
-| `postCompactionGuard.windowSize` | `3`     | Attempts the guard stays armed after compaction, and the count of identical triples that aborts the run.                                   |
-
-For `exec`, no-progress hashing compares stable command outcomes (status,
-exit code, timed-out flag, output) and ignores volatile runtime metadata such
-as duration, PID, session ID, and working directory. Outbound message-send
-results are hashed with volatile per-call ids (message id, file id, timestamp)
-stripped, so a "sent" result does not look identical to a different "sent"
-result. When a run id is available, history is evaluated only within that run,
-so scheduled heartbeat cycles and fresh runs do not inherit stale loop counts
-from earlier runs.
-
-## Recommended setup
-
-- For smaller models, set `enabled: true` and leave thresholds at their
-  defaults. Flagship models rarely need rolling-history detection and can
-  leave the master switch `false` while still benefiting from the
-  post-compaction guard.
-- Keep thresholds ordered `warningThreshold < criticalThreshold <
-globalCircuitBreakerThreshold`; the runtime nudges `criticalThreshold` and
-  `globalCircuitBreakerThreshold` upward if you set them at or below the
-  threshold they must exceed.
-- If false positives occur:
-  - Raise `warningThreshold` and/or `criticalThreshold`.
-  - Optionally raise `globalCircuitBreakerThreshold`.
-  - Disable only the specific detector causing issues (`detectors.<name>: false`).
-  - Reduce `historySize` for a shorter historical window.
-- To disable everything, including the post-compaction guard, set
-  `tools.loopDetection.enabled: false` explicitly.
-
-## Post-compaction guard
-
-After a compaction-retry following a context-overflow, the runner arms a
-short-window guard on the next few tool calls. If the agent emits the same
-`(toolName, argsHash, resultHash)` triple `postCompactionGuard.windowSize`
-times within that window, the guard concludes compaction did not break the
-loop and aborts the run with a `compaction_loop_persisted` error.
-
-The guard is gated by the master `tools.loopDetection.enabled` flag with one
-twist: it stays **enabled when the flag is unset or `true`**, and only turns
-off when the flag is explicitly `false`. This is intentional - the guard
-exists to escape compaction loops that would otherwise burn unbounded tokens,
-so a no-config user still gets the protection.
-
-```json5
-{
-  tools: {
-    loopDetection: {
-      // master switch; set false to disable the guard along with the rolling detectors
-      enabled: true,
-      postCompactionGuard: {
-        windowSize: 3, // default
       },
     },
   },
 }
 ```
 
-- Lower `windowSize` is stricter (fewer attempts before abort).
-- Higher `windowSize` gives the agent more recovery attempts.
-- The guard never aborts while results are changing; only byte-identical
-  results across the window trigger it.
-- It only arms in the immediate aftermath of a compaction-retry, not at other
-  points in a run.
+The per-agent setting overrides the global setting.
 
-<Note>
-  The post-compaction guard runs whenever the master flag is not explicitly `false`, even if you never wrote a `tools.loopDetection` block. To verify, look for `post-compaction guard armed for N attempts` in the gateway log immediately after a compaction event.
-</Note>
+| Field     | Default | Effect                                         |
+| --------- | ------- | ---------------------------------------------- |
+| `enabled` | `true`  | Set `false` to turn the tool repeat guard off. |
 
-## Logs and expected behavior
+Older loop-detection keys (`warningThreshold`, `criticalThreshold`,
+`detectors`, `postCompactionGuard` and similar) are retired; `openclaw doctor --fix`
+removes them.
 
-When a loop is detected, OpenClaw logs a loop event and either warns or blocks
-the next tool-cycle depending on severity, protecting against runaway token
-spend and lockups while preserving normal tool access.
+## Logs
 
-- Warnings come first.
-- Blocking follows once a pattern persists past the warning threshold.
-- Critical thresholds block the next tool-cycle and surface a clear
-  loop-detection reason in the run record.
-- The post-compaction guard emits `compaction_loop_persisted` errors naming
-  the offending tool and identical-call count.
+Each note and each stop writes a `tool loop:` diagnostic line and a `tool.loop`
+diagnostic event with `detector=tool_repeat`. A note uses `action=warn`; a stop
+uses `action=block`.
 
 ## Related
 
@@ -187,7 +120,7 @@ spend and lockups while preserving normal tool access.
   <Card title="Sub-agents" href="/tools/subagents" icon="users">
     Spawning isolated agents to bound runaway behavior.
   </Card>
-  <Card title="Configuration reference" href="/gateway/config-tools#toolsloopdetection" icon="gear">
+  <Card title="Configuration reference" href="/gateway/config-tools#tools-loopdetection" icon="gear">
     Full `tools.loopDetection` schema and merging semantics.
   </Card>
 </CardGroup>

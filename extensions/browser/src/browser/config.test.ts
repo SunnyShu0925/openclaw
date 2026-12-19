@@ -1,283 +1,336 @@
-// Browser tests cover config plugin behavior.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { BrowserConfig } from "../config/config.js";
-import { resolveUserPath } from "../utils.js";
+import type { BrowserConfig, BrowserProfileConfig } from "openclaw/plugin-sdk/config-contracts";
+import { withEnv, withTempDir } from "openclaw/plugin-sdk/test-env";
+import { resolveUserPath } from "openclaw/plugin-sdk/text-utility-runtime";
+import { describe, expect, it, vi } from "vitest";
 import {
   getManagedBrowserMissingDisplayError,
-  OPENCLAW_BROWSER_HEADLESS_ENV,
+  isLocalManagedProfile,
   resolveBrowserConfig,
   resolveManagedBrowserHeadlessMode,
   resolveProfile,
 } from "./config.js";
 import { getBrowserProfileCapabilities } from "./profile-capabilities.js";
 
-// Isolate the extension relay secret (read from stateDir/credentials) so the
-// extension-token assertions do not pick up a developer's real secret file.
-let isolatedStateDir = "";
-const prevStateDir = process.env.OPENCLAW_STATE_DIR;
-beforeEach(() => {
-  isolatedStateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-cfg-")));
-  process.env.OPENCLAW_STATE_DIR = isolatedStateDir;
-});
-afterEach(() => {
-  if (prevStateDir === undefined) {
-    delete process.env.OPENCLAW_STATE_DIR;
-  } else {
-    process.env.OPENCLAW_STATE_DIR = prevStateDir;
-  }
-  fs.rmSync(isolatedStateDir, { recursive: true, force: true });
-});
+const BROWSER_HEADLESS_ENV_KEY = "OPENCLAW_BROWSER_HEADLESS";
 
-/** Write a relay secret into the isolated state dir's credentials directory. */
-function writeRelaySecret(token: string): void {
-  const dir = path.join(isolatedStateDir, "credentials");
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "browser-extension-relay.secret"), `${token}\n`);
+function resolveRequiredProfile(config: BrowserConfig, profileName: string) {
+  const profile = resolveProfile(resolveBrowserConfig(config), profileName);
+  if (!profile) {
+    throw new Error(`Expected resolved browser profile ${profileName}`);
+  }
+  return profile;
 }
 
-function withEnv<T>(env: Record<string, string | undefined>, fn: () => T): T {
-  const snapshot = new Map<string, string | undefined>();
-  for (const [key] of Object.entries(env)) {
-    snapshot.set(key, process.env[key]);
-  }
-
-  try {
-    for (const key of Object.keys(env)) {
-      const value = env[key];
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-    return fn();
-  } finally {
-    for (const [key, value] of snapshot) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-  }
+function withProfile(
+  name: string,
+  profile: BrowserProfileConfig,
+  root: Omit<BrowserConfig, "profiles"> = {},
+): BrowserConfig {
+  return { ...root, profiles: { [name]: { color: "#FF4500", ...profile } } };
 }
 
 describe("browser config", () => {
+  it.each(["chromium", "lightpanda", "kitesurf"] as const)(
+    "rejects Lightpanda endpoint aliases in unvalidated runtime config (%s)",
+    (engine) => {
+      expect(() =>
+        resolveBrowserConfig({
+          profiles: {
+            lightweight: {
+              engine: "lightpanda",
+              cdpUrl: "ws://127.0.0.1:9222/",
+              attachOnly: true,
+            },
+            alias: { engine, cdpUrl: "ws://127.0.0.1:9222", attachOnly: true },
+          },
+        }),
+      ).toThrow(/dedicated CDP endpoint/);
+    },
+  );
+
+  it.each(["ws://127.0.0.1:9222/", "ws://lightpanda:9222/", "wss://browser.example/cdp"])(
+    "resolves Lightpanda as a persistent, externally owned semantic browser: %s",
+    (cdpUrl) => {
+      const profile = resolveRequiredProfile(
+        withProfile(
+          "lightweight",
+          { engine: "lightpanda", cdpUrl, attachOnly: true },
+          { headless: false, executablePath: "/usr/bin/chromium", attachOnly: false },
+        ),
+        "lightweight",
+      );
+      expect(profile).toMatchObject({
+        engine: "lightpanda",
+        cdpUrl,
+        attachOnly: true,
+        headless: true,
+        driver: "openclaw",
+      });
+      expect(profile.executablePath).toBeUndefined();
+      expect(isLocalManagedProfile(profile)).toBe(false);
+      expect(getBrowserProfileCapabilities(profile)).toMatchObject({
+        mode: "lightweight-cdp",
+        browserFilesystemLocal: false,
+        usesPersistentPlaywright: true,
+        supportsPerTabWs: false,
+        supportsPageText: true,
+        supportsScreenshots: false,
+        supportsVisualActions: false,
+        supportsDownloads: false,
+        supportsPdf: false,
+        supportsUploads: false,
+        supportsDialogs: false,
+        supportsConsole: false,
+        supportsBatchActions: false,
+        supportsRequests: false,
+        supportsErrors: false,
+        supportsEmulation: false,
+      });
+    },
+  );
+
+  it.each<Partial<BrowserProfileConfig>>([
+    { cdpUrl: undefined },
+    { cdpUrl: "http://127.0.0.1:9222" },
+    { cdpUrl: "not-a-url" },
+    { attachOnly: undefined },
+    { attachOnly: false },
+    { driver: "existing-session" },
+    { driver: "extension" },
+    { cdpPort: 9222 },
+    { userDataDir: "/tmp/chrome-profile" },
+    { mcpCommand: "chrome-devtools-mcp" },
+    { mcpArgs: [] },
+    { executablePath: "/usr/bin/chromium" },
+    { headless: false },
+  ])("rejects incompatible Lightpanda runtime config without schema validation: %j", (invalid) => {
+    expect(() =>
+      resolveRequiredProfile(
+        withProfile("lightweight", {
+          engine: "lightpanda",
+          cdpUrl: "ws://127.0.0.1:9222/",
+          attachOnly: true,
+          ...invalid,
+        }),
+        "lightweight",
+      ),
+    ).toThrow(/Lightpanda/);
+  });
+
+  it("keeps Kitesurf external even when local Chrome launch defaults are set", () => {
+    const profile = resolveRequiredProfile(
+      withProfile(
+        "kite",
+        {
+          engine: "kitesurf",
+          cdpUrl: "ws://127.0.0.1:8787/devtools/browser",
+          attachOnly: true,
+        },
+        { executablePath: "/usr/bin/chromium", attachOnly: false },
+      ),
+      "kite",
+    );
+    expect(profile.engine).toBe("kitesurf");
+    expect(profile.executablePath).toBeUndefined();
+    expect(isLocalManagedProfile(profile)).toBe(false);
+    expect(getBrowserProfileCapabilities(profile)).toMatchObject({
+      usesPersistentPlaywright: true,
+      supportsScreenshots: true,
+      supportsVisualActions: false,
+      browserFilesystemLocal: false,
+    });
+  });
+
+  it("fills defaults without changing caller-owned profiles or prototype-like names", () => {
+    const selected = Object.freeze({ driver: "existing-session" as const, attachOnly: true });
+    const profiles = Object.freeze({
+      ["__proto__"]: Object.freeze({ cdpPort: 18802 }),
+      constructor: Object.freeze({ cdpPort: 18803 }),
+      user: selected,
+    });
+    const resolved = resolveBrowserConfig(
+      Object.freeze({ profiles, defaultProfile: "user", cdpUrl: "http://127.0.0.1:9222/" }),
+    );
+
+    expect(Object.keys(profiles)).toEqual(["__proto__", "constructor", "user"]);
+    expect(selected).not.toHaveProperty("cdpUrl");
+    expect(Object.keys(resolved.profiles)).toEqual([
+      "__proto__",
+      "constructor",
+      "user",
+      "openclaw",
+      "chrome",
+    ]);
+    expect(Object.getPrototypeOf(resolved.profiles)).toBe(Object.prototype);
+    expect(resolveProfile(resolved, "__proto__")?.cdpPort).toBe(18802);
+    expect(resolveProfile(resolved, "constructor")?.cdpPort).toBe(18803);
+    expect(resolveProfile(resolved, "user")?.cdpUrl).toBe("http://127.0.0.1:9222");
+  });
+
   it("defaults to enabled with loopback defaults and lobster-orange color", () => {
     const resolved = resolveBrowserConfig(undefined);
-    expect(resolved.enabled).toBe(true);
-    expect(resolved.controlPort).toBe(18791);
-    expect(resolved.color).toBe("#FF4500");
-    expect(resolved.cdpHost).toBe("127.0.0.1");
-    expect(resolved.cdpProtocol).toBe("http");
-    const profile = resolveProfile(resolved, resolved.defaultProfile);
-    expect(profile?.name).toBe("openclaw");
-    expect(profile?.driver).toBe("openclaw");
-    expect(profile?.cdpPort).toBe(18800);
-    expect(profile?.cdpUrl).toBe("http://127.0.0.1:18800");
-
-    const openclaw = resolveProfile(resolved, "openclaw");
-    expect(openclaw?.driver).toBe("openclaw");
-    expect(openclaw?.cdpPort).toBe(18800);
-    expect(openclaw?.cdpUrl).toBe("http://127.0.0.1:18800");
-    const user = resolveProfile(resolved, "user");
-    expect(user?.driver).toBe("existing-session");
-    expect(user?.cdpPort).toBe(0);
-    expect(user?.cdpUrl).toBe("");
-    expect(user?.userDataDir).toBeUndefined();
-    // chrome-relay is no longer auto-created
-    expect(resolveProfile(resolved, "chrome-relay")).toBe(null);
-    expect(resolved.remoteCdpTimeoutMs).toBe(1500);
-    expect(resolved.remoteCdpHandshakeTimeoutMs).toBe(3000);
-    expect(resolved.actionTimeoutMs).toBe(60_000);
+    expect(resolved).toMatchObject({
+      enabled: true,
+      controlPort: 18791,
+      color: "#FF4500",
+      cdpHost: "127.0.0.1",
+      cdpProtocol: "http",
+      remoteCdpTimeoutMs: 1500,
+      remoteCdpHandshakeTimeoutMs: 3000,
+      actionTimeoutMs: 60_000,
+      localLaunchTimeoutMs: 60_000,
+      localCdpReadyTimeoutMs: 30_000,
+    });
     expect(resolved.tabCleanup).toEqual({
       enabled: true,
       idleMinutes: 120,
       maxTabsPerSession: 8,
       sweepMinutes: 5,
     });
+    expect(resolveProfile(resolved, resolved.defaultProfile)).toMatchObject({
+      name: "openclaw",
+      driver: "openclaw",
+      engine: "chromium",
+      cdpPort: 18800,
+      cdpUrl: "http://127.0.0.1:18800",
+    });
+    expect(resolveProfile(resolved, "user")).toMatchObject({
+      driver: "existing-session",
+      cdpPort: 0,
+      cdpUrl: "",
+      userDataDir: undefined,
+    });
+    expect(resolveProfile(resolved, "chrome-relay")).toBe(null);
   });
 
   it("provides a built-in chrome extension-relay profile with a derived loopback port", () => {
     const resolved = resolveBrowserConfig(undefined);
-    const chrome = resolveProfile(resolved, "chrome");
-    expect(chrome?.driver).toBe("extension");
-    expect(chrome?.attachOnly).toBe(true);
-    // Relay port sits just below the CDP allocation range (controlPort + 8).
-    expect(chrome?.cdpPort).toBe(resolved.extensionRelayDefaultPort);
     expect(resolved.extensionRelayDefaultPort).toBe(resolved.controlPort + 8);
-    // No host-local relay secret exists yet (isolated state dir), so the relay
-    // cdpUrl carries no Basic credentials until pairing/startup creates one.
-    expect(chrome?.cdpUrl).toBe(`http://127.0.0.1:${resolved.extensionRelayDefaultPort}`);
-    expect(chrome?.cdpIsLoopback).toBe(true);
+    expect(resolveProfile(resolved, "chrome")).toMatchObject({
+      driver: "extension",
+      attachOnly: true,
+      cdpPort: resolved.extensionRelayDefaultPort,
+      cdpUrl: `http://127.0.0.1:${resolved.extensionRelayDefaultPort}`,
+      cdpIsLoopback: true,
+    });
   });
 
   it("assigns distinct relay ports to multiple extension profiles", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        work: { driver: "extension", color: "#00AA00" },
-      },
-    });
+    const resolved = resolveBrowserConfig(withProfile("work", { driver: "extension" }));
     const chrome = resolveProfile(resolved, "chrome");
     const work = resolveProfile(resolved, "work");
-    // Both are extension profiles without an explicit cdpPort; they must not
-    // collide on one relay port (the second would fail to bind).
     expect(chrome?.cdpPort).not.toBe(work?.cdpPort);
-    expect(new Set([chrome?.cdpPort, work?.cdpPort]).size).toBe(2);
-    // Ports count down from the default, staying below the CDP allocation band.
     expect(Math.max(chrome?.cdpPort ?? 0, work?.cdpPort ?? 0)).toBe(
       resolved.extensionRelayDefaultPort,
     );
   });
 
-  it("honors an explicit cdpPort on an extension profile", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        work: { driver: "extension", cdpPort: 20123, color: "#00AA00" },
-      },
-    });
-    expect(resolveProfile(resolved, "work")?.cdpPort).toBe(20123);
+  it("keeps literal $ patterns in home when expanding a tilde executable path", () => {
+    const spy = vi.spyOn(os, "homedir").mockReturnValue("/home/$&user");
+    try {
+      expect(resolveBrowserConfig({ executablePath: "~/chrome-bin" }).executablePath).toBe(
+        path.resolve("/home/$&user/chrome-bin"),
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 
-  it("embeds the host-local relay secret as Basic auth in the extension cdpUrl", () => {
-    const token = "a".repeat(64);
-    writeRelaySecret(token);
+  it.each(["extension", "openclaw"] as const)(
+    "reserves explicit %s ports before relay allocation",
+    (driver) => {
+      const resolved = resolveBrowserConfig(withProfile("pinned", { driver, cdpPort: 18799 }));
+      expect(resolveProfile(resolved, "pinned")?.cdpPort).toBe(18799);
+      expect(resolveProfile(resolved, "chrome")?.cdpPort).toBe(18798);
+    },
+  );
+
+  it.each([
+    { label: "managed", pinned: { cdpUrl: "http://127.0.0.1:18799", attachOnly: true } },
+    {
+      label: "existing-session",
+      pinned: { driver: "existing-session" as const, cdpUrl: "http://127.0.0.1:18799" },
+    },
+  ])("does not assign an implicit extension relay a $label profile's cdpUrl port", ({ pinned }) => {
+    const resolved = resolveBrowserConfig(withProfile("pinned", pinned));
+
+    expect(resolveProfile(resolved, "chrome")?.cdpPort).toBe(18798);
+  });
+
+  it("rejects implicit extension relays that exhaust the reserved port band", () => {
+    const profiles: NonNullable<BrowserConfig["profiles"]> = Object.fromEntries(
+      Array.from({ length: 8 }, (_, index) => [
+        `extension-${index}`,
+        { driver: "extension" as const, color: "#00AA00" },
+      ]),
+    );
+
+    expect(() => resolveBrowserConfig({ profiles })).toThrow(/extension.*relay.*port/i);
+  });
+
+  it("normalizes config without reading or rewriting the relay secret", async () => {
+    const content = `${"a1".repeat(32)}\n`;
+    await withTempDir("openclaw-config-relay-", async (dir) => {
+      const stateDir = fs.realpathSync(dir);
+      const credentials = path.join(stateDir, "credentials");
+      fs.mkdirSync(credentials, { mode: 0o700 });
+      const secretPath = path.join(credentials, "browser-extension-relay.secret");
+      withEnv({ OPENCLAW_STATE_DIR: stateDir, OPENCLAW_OAUTH_DIR: credentials }, () => {
+        const withoutSecret = resolveBrowserConfig(undefined);
+        fs.writeFileSync(secretPath, content, { flag: "wx", mode: 0o600 });
+        expect(resolveBrowserConfig(undefined)).toEqual(withoutSecret);
+        expect(fs.readFileSync(secretPath, "utf8")).toBe(content);
+      });
+    });
+  });
+
+  it("keeps the lifecycle's host-local relay key out of the extension cdpUrl", () => {
     const resolved = resolveBrowserConfig(undefined);
-    expect(resolved.extensionRelayToken).toBe(token);
+    resolved.extensionRelayToken = "a1".repeat(32);
     const chrome = resolveProfile(resolved, "chrome");
-    expect(chrome?.cdpUrl).toBe(
-      `http://openclaw:${token}@127.0.0.1:${resolved.extensionRelayDefaultPort}`,
+    expect(chrome?.cdpUrl).toBe(`http://127.0.0.1:${resolved.extensionRelayDefaultPort}`);
+
+    resolved.extensionRelayInternalTokens.chrome = "process-only-token";
+    expect(resolveProfile(resolved, "chrome")?.cdpUrl).toBe(
+      `http://openclaw-internal:process-only-token@127.0.0.1:${resolved.extensionRelayDefaultPort}`,
     );
   });
 
-  it("derives default ports from OPENCLAW_GATEWAY_PORT when unset", () => {
-    withEnv({ OPENCLAW_GATEWAY_PORT: "19001" }, () => {
-      const resolved = resolveBrowserConfig(undefined);
-      expect(resolved.controlPort).toBe(19003);
+  it("allows legacy extension relay auth for one migration window by default", () => {
+    expect(resolveBrowserConfig(undefined).extensionRelay.allowLegacyAuth).toBe(true);
+    expect(
+      resolveBrowserConfig({ extensionRelay: { allowLegacyAuth: false } }).extensionRelay
+        .allowLegacyAuth,
+    ).toBe(false);
+  });
+
+  it.each([
+    ["19001", undefined, 19003, 19012],
+    [undefined, 19011, 19013, 19022],
+  ] as const)("derives ports from env=%s gateway.port=%s", (env, port, controlPort, cdpPort) => {
+    withEnv({ OPENCLAW_GATEWAY_PORT: env }, () => {
+      const resolved = resolveBrowserConfig(undefined, { gateway: { port } });
+      expect(resolved.controlPort).toBe(controlPort);
       expect(resolveProfile(resolved, "chrome-relay")).toBe(null);
-
-      const openclaw = resolveProfile(resolved, "openclaw");
-      expect(openclaw?.cdpPort).toBe(19012);
-      expect(openclaw?.cdpUrl).toBe("http://127.0.0.1:19012");
+      expect(resolveProfile(resolved, "openclaw")).toMatchObject({
+        cdpPort,
+        cdpUrl: `http://127.0.0.1:${cdpPort}`,
+      });
     });
   });
 
-  it("derives default ports from gateway.port when env is unset", () => {
-    withEnv({ OPENCLAW_GATEWAY_PORT: undefined }, () => {
-      const resolved = resolveBrowserConfig(undefined, { gateway: { port: 19011 } });
-      expect(resolved.controlPort).toBe(19013);
-      expect(resolveProfile(resolved, "chrome-relay")).toBe(null);
-
-      const openclaw = resolveProfile(resolved, "openclaw");
-      expect(openclaw?.cdpPort).toBe(19022);
-      expect(openclaw?.cdpUrl).toBe("http://127.0.0.1:19022");
-    });
+  it.each([
+    [" ~/.local/bin/chromium ", path.resolve(os.homedir(), ".local/bin/chromium")],
+    ["   ", undefined],
+    ["~", path.resolve(os.homedir())],
+    [" /opt/~chromium/chrome ", "/opt/~chromium/chrome"],
+  ])("normalizes executablePath %j", (input, expected) => {
+    expect(resolveBrowserConfig({ executablePath: input }).executablePath).toBe(expected);
   });
 
-  it("supports overriding the local CDP auto-allocation range start", () => {
-    const resolved = resolveBrowserConfig({
-      cdpPortRangeStart: 19000,
-    });
-    const openclaw = resolveProfile(resolved, "openclaw");
-    expect(resolved.cdpPortRangeStart).toBe(19000);
-    expect(openclaw?.cdpPort).toBe(19000);
-    expect(openclaw?.cdpUrl).toBe("http://127.0.0.1:19000");
-  });
-
-  it("rejects cdpPortRangeStart values that overflow the CDP range window", () => {
-    expect(() => resolveBrowserConfig({ cdpPortRangeStart: 65535 })).toThrow(
-      /cdpPortRangeStart .* too high/i,
-    );
-  });
-
-  it("normalizes hex colors", () => {
-    const resolved = resolveBrowserConfig({
-      color: "ff4500",
-    });
-    expect(resolved.color).toBe("#FF4500");
-  });
-
-  it("supports custom remote CDP timeouts", () => {
-    const resolved = resolveBrowserConfig({
-      remoteCdpTimeoutMs: 2200,
-      remoteCdpHandshakeTimeoutMs: 5000,
-      actionTimeoutMs: 45_000,
-    });
-    expect(resolved.remoteCdpTimeoutMs).toBe(2200);
-    expect(resolved.remoteCdpHandshakeTimeoutMs).toBe(5000);
-    expect(resolved.actionTimeoutMs).toBe(45_000);
-  });
-
-  it("supports custom browser tab cleanup policy", () => {
-    const resolved = resolveBrowserConfig({
-      tabCleanup: {
-        enabled: false,
-        idleMinutes: 0,
-        maxTabsPerSession: 0,
-        sweepMinutes: 15,
-      },
-    });
-    expect(resolved.tabCleanup).toEqual({
-      enabled: false,
-      idleMinutes: 0,
-      maxTabsPerSession: 0,
-      sweepMinutes: 15,
-    });
-  });
-
-  it("caps browser tab cleanup timer minutes before converting to milliseconds", () => {
-    const maxTimerMinutes = Math.floor(MAX_TIMER_TIMEOUT_MS / 60_000);
-    const resolved = resolveBrowserConfig({
-      tabCleanup: {
-        idleMinutes: Number.MAX_SAFE_INTEGER,
-        sweepMinutes: Number.MAX_SAFE_INTEGER,
-      },
-    });
-
-    expect(resolved.tabCleanup.idleMinutes).toBe(maxTimerMinutes);
-    expect(resolved.tabCleanup.sweepMinutes).toBe(maxTimerMinutes);
-  });
-
-  it("expands tilde-prefixed executablePath with the OS home directory", () => {
-    const resolved = resolveBrowserConfig({
-      executablePath: " ~/.local/bin/chromium ",
-    });
-
-    expect(resolved.executablePath).toBe(path.resolve(os.homedir(), ".local/bin/chromium"));
-  });
-
-  it("keeps non-tilde executablePath values unchanged after trimming", () => {
-    const resolved = resolveBrowserConfig({
-      executablePath: " ./local-chromium ",
-    });
-
-    expect(resolved.executablePath).toBe("./local-chromium");
-  });
-
-  it("normalizes blank executablePath to undefined", () => {
-    const resolved = resolveBrowserConfig({
-      executablePath: "   ",
-    });
-
-    expect(resolved.executablePath).toBeUndefined();
-  });
-
-  it("expands a bare ~ executablePath to the OS home directory", () => {
-    const resolved = resolveBrowserConfig({
-      executablePath: "~",
-    });
-
-    expect(resolved.executablePath).toBe(path.resolve(os.homedir()));
-  });
-
-  // Windows-only: on POSIX path.resolve treats `\` as a literal character,
-  // so "~\foo" cannot resolve to "$HOME/foo". The helper's regex still matches
-  // a leading `~\` on every platform; we only assert the resolved form where
-  // the OS path module agrees.
   (process.platform === "win32" ? it : it.skip)(
     "expands a Windows-style ~\\ executablePath to the OS home directory",
     () => {
@@ -291,225 +344,96 @@ describe("browser config", () => {
     },
   );
 
-  it("does not expand executablePath values where ~ is not the home prefix", () => {
-    const resolved = resolveBrowserConfig({
-      executablePath: "/opt/~chromium/chrome",
-    });
-
-    expect(resolved.executablePath).toBe("/opt/~chromium/chrome");
-  });
-
-  it("normalizes invalid browser tab cleanup numbers to defaults", () => {
-    const resolved = resolveBrowserConfig({
-      tabCleanup: {
-        idleMinutes: -1,
-        maxTabsPerSession: -2,
-        sweepMinutes: 0,
-      },
-    });
-    expect(resolved.tabCleanup).toEqual({
-      enabled: true,
-      idleMinutes: 120,
-      maxTabsPerSession: 8,
-      sweepMinutes: 5,
-    });
-  });
-
-  it("falls back to default color for invalid hex", () => {
-    const resolved = resolveBrowserConfig({
-      color: "#GGGGGG",
-    });
-    expect(resolved.color).toBe("#FF4500");
-  });
-
-  it("treats non-loopback cdpUrl as remote", () => {
-    const resolved = resolveBrowserConfig({
-      cdpUrl: "http://example.com:9222",
-    });
-    const profile = resolveProfile(resolved, "openclaw");
-    expect(profile?.cdpIsLoopback).toBe(false);
-  });
-
   it("supports explicit CDP URLs for the default profile", () => {
-    const resolved = resolveBrowserConfig({
-      cdpUrl: "http://example.com:9222",
-    });
-    const profile = resolveProfile(resolved, "openclaw");
-    expect(profile?.cdpPort).toBe(9222);
-    expect(profile?.cdpUrl).toBe("http://example.com:9222");
-    expect(profile?.cdpIsLoopback).toBe(false);
+    expect(resolveRequiredProfile({ cdpUrl: "http://example.com:9222" }, "openclaw")).toMatchObject(
+      {
+        cdpPort: 9222,
+        cdpUrl: "http://example.com:9222",
+        cdpIsLoopback: false,
+      },
+    );
   });
 
   it("uses profile cdpUrl when provided", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        remote: { cdpUrl: "http://10.0.0.42:9222", color: "#0066CC" },
-      },
+    expect(
+      resolveRequiredProfile(withProfile("remote", { cdpUrl: "http://10.0.0.42:9222" }), "remote"),
+    ).toMatchObject({
+      cdpUrl: "http://10.0.0.42:9222",
+      cdpHost: "10.0.0.42",
+      cdpIsLoopback: false,
     });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.cdpUrl).toBe("http://10.0.0.42:9222");
-    expect(remote?.cdpHost).toBe("10.0.0.42");
-    expect(remote?.cdpIsLoopback).toBe(false);
   });
 
-  it("inherits attachOnly from global browser config when profile override is not set", () => {
-    const resolved = resolveBrowserConfig({
-      attachOnly: true,
-      profiles: {
-        remote: { cdpUrl: "http://127.0.0.1:9222", color: "#0066CC" },
-      },
-    });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.attachOnly).toBe(true);
-  });
-
-  it("allows profile attachOnly to override global browser attachOnly", () => {
-    const resolved = resolveBrowserConfig({
-      attachOnly: false,
-      profiles: {
-        remote: { cdpUrl: "http://127.0.0.1:9222", attachOnly: true, color: "#0066CC" },
-      },
-    });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.attachOnly).toBe(true);
-  });
-
-  it("inherits headless from global browser config when profile override is not set", () => {
-    const resolved = resolveBrowserConfig({
-      headless: true,
-      profiles: {
-        remote: { cdpUrl: "http://127.0.0.1:9222", color: "#0066CC" },
-      },
-    });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.headless).toBe(true);
-  });
-
-  it("allows profile headless to override global browser headless", () => {
-    const resolved = resolveBrowserConfig({
-      headless: false,
-      profiles: {
-        remote: { cdpUrl: "http://127.0.0.1:9222", headless: true, color: "#0066CC" },
-      },
-    });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.headless).toBe(true);
-  });
-
-  it("allows profile headless=false to override global browser headless=true", () => {
-    const resolved = resolveBrowserConfig({
-      headless: true,
-      profiles: {
-        remote: { cdpUrl: "http://127.0.0.1:9222", headless: false, color: "#0066CC" },
-      },
-    });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.headless).toBe(false);
+  it.each<[BrowserConfig, BrowserProfileConfig, Partial<BrowserProfileConfig>]>([
+    [{ attachOnly: true }, {}, { attachOnly: true }],
+    [{ attachOnly: false }, { attachOnly: true }, { attachOnly: true }],
+    [{ headless: true }, {}, { headless: true }],
+    [{ headless: false }, { headless: true }, { headless: true }],
+    [{ headless: true }, { headless: false }, { headless: false }],
+    [
+      { executablePath: "~/bin/chrome-global" },
+      {},
+      { executablePath: path.resolve(os.homedir(), "bin/chrome-global") },
+    ],
+    [
+      { executablePath: "/usr/bin/chrome-global" },
+      { executablePath: " ~/bin/chrome-profile " },
+      { executablePath: path.resolve(os.homedir(), "bin/chrome-profile") },
+    ],
+    [
+      { executablePath: "/usr/bin/chrome-global" },
+      { executablePath: "   " },
+      { executablePath: "/usr/bin/chrome-global" },
+    ],
+  ])("resolves root %j and profile override %j", (root, profile, expected) => {
+    expect(
+      resolveRequiredProfile(
+        withProfile("remote", { cdpUrl: "http://127.0.0.1:9222", ...profile }, root),
+        "remote",
+      ),
+    ).toMatchObject(expected);
   });
 
   describe("managed browser headless mode", () => {
     const noDisplayEnv = {
       DISPLAY: undefined,
       WAYLAND_DISPLAY: undefined,
-      [OPENCLAW_BROWSER_HEADLESS_ENV]: undefined,
+      [BROWSER_HEADLESS_ENV_KEY]: undefined,
     };
 
-    it("falls back to headless for local managed Linux profiles without display", () => {
-      const resolved = resolveBrowserConfig({});
-      const profile = resolveProfile(resolved, "openclaw")!;
-
-      expect(
-        resolveManagedBrowserHeadlessMode(resolved, profile, {
-          platform: "linux",
-          env: noDisplayEnv,
-        }),
-      ).toEqual({ headless: true, source: "linux-display-fallback" });
-    });
-
-    it("does not apply the no-display fallback to remote CDP profiles", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          remote: { cdpUrl: "http://10.0.0.42:9222", color: "#00AA00" },
-        },
-      });
-      const profile = resolveProfile(resolved, "remote")!;
-
-      expect(
-        resolveManagedBrowserHeadlessMode(resolved, profile, {
-          platform: "linux",
-          env: noDisplayEnv,
-        }),
-      ).toEqual({ headless: false, source: "default" });
-    });
-
-    it("lets explicit profile headless=false beat the Linux no-display fallback", () => {
-      const resolved = resolveBrowserConfig({
-        headless: true,
-        profiles: {
-          openclaw: { cdpPort: 18800, color: "#FF4500", headless: false },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw")!;
-
-      expect(
-        resolveManagedBrowserHeadlessMode(resolved, profile, {
-          platform: "linux",
-          env: noDisplayEnv,
-        }),
-      ).toEqual({ headless: false, source: "profile" });
-    });
-
-    it("lets explicit global headless=false beat the Linux no-display fallback", () => {
-      const resolved = resolveBrowserConfig({ headless: false });
-      const profile = resolveProfile(resolved, "openclaw")!;
-
-      expect(
-        resolveManagedBrowserHeadlessMode(resolved, profile, {
-          platform: "linux",
-          env: noDisplayEnv,
-        }),
-      ).toEqual({ headless: false, source: "config" });
-    });
-
-    it("lets OPENCLAW_BROWSER_HEADLESS override profile/global config", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: { cdpPort: 18800, color: "#FF4500", headless: false },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw")!;
-
-      expect(
-        resolveManagedBrowserHeadlessMode(resolved, profile, {
-          platform: "linux",
-          env: { ...noDisplayEnv, [OPENCLAW_BROWSER_HEADLESS_ENV]: "1" },
-        }),
-      ).toEqual({ headless: true, source: "env" });
-    });
-
-    it("lets request-local headless override beat env and profile/global config", () => {
-      const resolved = resolveBrowserConfig({
-        headless: false,
-        profiles: {
-          openclaw: { cdpPort: 18800, color: "#FF4500", headless: false },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw")!;
-
-      expect(
-        resolveManagedBrowserHeadlessMode(resolved, profile, {
-          headlessOverride: true,
-          platform: "linux",
-          env: { ...noDisplayEnv, [OPENCLAW_BROWSER_HEADLESS_ENV]: "0" },
-        }),
-      ).toEqual({ headless: true, source: "request" });
-    });
+    it.each<[BrowserConfig, string, boolean, string, string?, boolean?]>([
+      [{}, "openclaw", true, "default"],
+      [withProfile("remote", { cdpUrl: "http://10.0.0.42:9222" }), "remote", false, "default"],
+      [
+        withProfile("openclaw", { cdpPort: 18800, headless: false }, { headless: true }),
+        "openclaw",
+        false,
+        "profile",
+      ],
+      [{ headless: false }, "openclaw", false, "config"],
+      [withProfile("openclaw", { cdpPort: 18800, headless: false }), "openclaw", true, "env", "1"],
+      [
+        withProfile("openclaw", { cdpPort: 18800, headless: false }, { headless: false }),
+        "openclaw",
+        true,
+        "request",
+        "0",
+        true,
+      ],
+    ])(
+      "resolves headless config %j profile %s via %s/%s",
+      (config, profileName, headless, source, headlessEnv, headlessOverride) => {
+        const resolved = resolveBrowserConfig(config);
+        const profile = resolveProfile(resolved, profileName)!;
+        expect(
+          resolveManagedBrowserHeadlessMode(resolved, profile, {
+            headlessOverride,
+            platform: "linux",
+            env: { ...noDisplayEnv, [BROWSER_HEADLESS_ENV_KEY]: headlessEnv },
+          }),
+        ).toEqual({ headless, source });
+      },
+    );
 
     it("returns an actionable error only when headed mode is explicitly selected", () => {
       const defaultResolved = resolveBrowserConfig({});
@@ -521,360 +445,160 @@ describe("browser config", () => {
         }),
       ).toBeNull();
 
-      const profileResolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: { cdpPort: 18800, color: "#FF4500", headless: false },
-        },
-      });
+      const profileResolved = resolveBrowserConfig(
+        withProfile("openclaw", { cdpPort: 18800, headless: false }),
+      );
       const profile = resolveProfile(profileResolved, "openclaw")!;
       expect(
         getManagedBrowserMissingDisplayError(profileResolved, profile, {
           platform: "linux",
           env: noDisplayEnv,
         }),
-      ).toContain("browser.profiles.openclaw.headless=false");
+      ).toMatchObject({
+        message: expect.stringContaining("browser.profiles.openclaw.headless=false"),
+        headlessSource: "profile",
+      });
+
+      expect(
+        getManagedBrowserMissingDisplayError(defaultResolved, defaultProfile, {
+          headlessOverride: false,
+          platform: "linux",
+          env: noDisplayEnv,
+        }),
+      ).toMatchObject({
+        message: expect.stringContaining("request override"),
+        headlessSource: "request",
+      });
     });
   });
 
-  describe("managed browser startup timeouts", () => {
-    it("uses defaults for local launch and post-launch readiness windows", () => {
-      const resolved = resolveBrowserConfig({});
-
-      expect(resolved.localLaunchTimeoutMs).toBe(15_000);
-      expect(resolved.localCdpReadyTimeoutMs).toBe(8_000);
-    });
-
-    it("accepts custom local startup timeout values", () => {
-      const resolved = resolveBrowserConfig({
-        localLaunchTimeoutMs: 45_000,
-        localCdpReadyTimeoutMs: 30_000,
-      });
-
-      expect(resolved.localLaunchTimeoutMs).toBe(45_000);
-      expect(resolved.localCdpReadyTimeoutMs).toBe(30_000);
-    });
-
-    it("clamps oversized local startup timeout values", () => {
-      const resolved = resolveBrowserConfig({
-        localLaunchTimeoutMs: 999_999,
-        localCdpReadyTimeoutMs: 999_999,
-      });
-
-      expect(resolved.localLaunchTimeoutMs).toBe(120_000);
-      expect(resolved.localCdpReadyTimeoutMs).toBe(120_000);
-    });
-  });
-
-  it("inherits executablePath from global browser config when profile override is not set", () => {
-    const resolved = resolveBrowserConfig({
-      executablePath: "~/bin/chrome-global",
-      profiles: {
-        remote: { cdpUrl: "http://127.0.0.1:9222", color: "#0066CC" },
+  it.each([
+    {
+      name: "uses base protocol for profiles with only cdpPort",
+      config: withProfile("work", { cdpPort: 18801 }, { cdpUrl: "https://example.com:9443" }),
+      profileName: "work",
+      expected: { cdpUrl: "https://example.com:18801" },
+    },
+    {
+      name: "preserves wss:// cdpUrl with query params for the default profile",
+      config: { cdpUrl: "wss://connect.browserbase.com?apiKey=test-key" },
+      profileName: "openclaw",
+      expected: {
+        cdpUrl: "wss://connect.browserbase.com/?apiKey=test-key",
+        cdpHost: "connect.browserbase.com",
+        cdpPort: 443,
+        cdpIsLoopback: false,
       },
-    });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.executablePath).toBe(path.resolve(os.homedir(), "bin/chrome-global"));
-  });
-
-  it("allows profile executablePath to override global browser executablePath", () => {
-    const resolved = resolveBrowserConfig({
-      executablePath: "/usr/bin/chrome-global",
-      profiles: {
-        remote: {
-          cdpUrl: "http://127.0.0.1:9222",
-          executablePath: " ~/bin/chrome-profile ",
-          color: "#0066CC",
-        },
+    },
+    {
+      name: "preserves loopback direct WebSocket cdpUrl for explicit profiles",
+      config: withProfile("localws", {
+        cdpUrl: "ws://127.0.0.1:9222/devtools/browser/ABC?token=test-key",
+      }),
+      profileName: "localws",
+      expected: {
+        cdpUrl: "ws://127.0.0.1:9222/devtools/browser/ABC?token=test-key",
+        cdpPort: 9222,
+        cdpIsLoopback: true,
       },
-    });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.executablePath).toBe(path.resolve(os.homedir(), "bin/chrome-profile"));
-  });
-
-  it("falls back to global executablePath when profile executablePath is blank", () => {
-    const resolved = resolveBrowserConfig({
-      executablePath: "/usr/bin/chrome-global",
-      profiles: {
-        remote: {
-          cdpUrl: "http://127.0.0.1:9222",
-          executablePath: "   ",
-          color: "#0066CC",
-        },
+    },
+    {
+      name: "URL with non-default port wins over cdpPort",
+      config: withProfile("openclaw", { cdpPort: 18800, cdpUrl: "http://127.0.0.1:9222" }),
+      profileName: "openclaw",
+      expected: { cdpPort: 9222, cdpUrl: "http://127.0.0.1:9222" },
+    },
+    {
+      name: "URL with explicit default port :80 wins over cdpPort",
+      config: withProfile("openclaw", { cdpPort: 18800, cdpUrl: "http://127.0.0.1:80" }),
+      profileName: "openclaw",
+      expected: { cdpPort: 80, cdpUrl: "http://127.0.0.1:80" },
+    },
+    {
+      name: "URL without port defers to cdpPort",
+      config: withProfile("openclaw", { cdpPort: 18800, cdpUrl: "http://127.0.0.1" }),
+      profileName: "openclaw",
+      expected: { cdpPort: 18800, cdpUrl: "http://127.0.0.1:18800" },
+    },
+    {
+      name: "URL without port and no cdpPort falls back to protocol default",
+      config: withProfile("openclaw", { cdpUrl: "https://remote-browser.example.com" }),
+      profileName: "openclaw",
+      expected: { cdpPort: 443, cdpUrl: "https://remote-browser.example.com" },
+    },
+    {
+      name: "stale WS devtools URL + cdpPort drops path and uses cdpPort",
+      config: withProfile("chrome-cdp", {
+        cdpPort: 9222,
+        cdpUrl: "ws://127.0.0.1:12345/devtools/browser/old-stale-id",
+        attachOnly: true,
+      }),
+      profileName: "chrome-cdp",
+      expected: {
+        cdpUrl: "http://127.0.0.1:9222",
+        cdpPort: 9222,
+        cdpIsLoopback: true,
+        attachOnly: true,
       },
-    });
-
-    const remote = resolveProfile(resolved, "remote");
-    expect(remote?.executablePath).toBe("/usr/bin/chrome-global");
-  });
-
-  it("uses base protocol for profiles with only cdpPort", () => {
-    const resolved = resolveBrowserConfig({
-      cdpUrl: "https://example.com:9443",
-      profiles: {
-        work: { cdpPort: 18801, color: "#0066CC" },
+    },
+    {
+      name: "IPv6 URL without port defers to cdpPort",
+      config: withProfile("openclaw", { cdpPort: 18800, cdpUrl: "http://[::1]" }),
+      profileName: "openclaw",
+      expected: { cdpPort: 18800, cdpUrl: "http://[::1]:18800" },
+    },
+    {
+      name: "IPv6 URL with explicit port wins over cdpPort",
+      config: withProfile("openclaw", { cdpPort: 18800, cdpUrl: "http://[::1]:9222" }),
+      profileName: "openclaw",
+      expected: { cdpPort: 9222, cdpUrl: "http://[::1]:9222" },
+    },
+    {
+      name: "preserves profile host when dropping stale devtools WS path",
+      config: withProfile(
+        "chrome-local",
+        { cdpPort: 9222, cdpUrl: "ws://10.0.0.42:9222/devtools/browser/stale-id" },
+        { cdpUrl: "http://devbox.local:9000" },
+      ),
+      profileName: "chrome-local",
+      expected: {
+        cdpUrl: "http://10.0.0.42:9222",
+        cdpHost: "10.0.0.42",
+        cdpIsLoopback: false,
       },
-    });
-
-    const work = resolveProfile(resolved, "work");
-    expect(work?.cdpUrl).toBe("https://example.com:18801");
+    },
+  ])("$name", ({ config, profileName, expected }) => {
+    expect(resolveRequiredProfile(config, profileName)).toMatchObject(expected);
   });
 
-  it("preserves wss:// cdpUrl with query params for the default profile", () => {
-    const resolved = resolveBrowserConfig({
-      cdpUrl: "wss://connect.browserbase.com?apiKey=test-key",
-    });
-    const profile = resolveProfile(resolved, "openclaw");
-    expect(profile?.cdpUrl).toBe("wss://connect.browserbase.com/?apiKey=test-key");
-    expect(profile?.cdpHost).toBe("connect.browserbase.com");
-    expect(profile?.cdpPort).toBe(443);
-    expect(profile?.cdpIsLoopback).toBe(false);
+  it.each([
+    ["https://user:pass@remote-browser.example.com:443/json/version?token=abc#frag", 443],
+    ["wss://remote-browser.example.com:443/json/version?token=abc", 443],
+    ["http://[::1]:80/json/version?token=abc", 80],
+  ] as const)("preserves explicit default port and URL details: %s", (cdpUrl, cdpPort) => {
+    expect(
+      resolveRequiredProfile(
+        withProfile("openclaw", { cdpPort: 18800, cdpUrl, driver: "openclaw" }),
+        "openclaw",
+      ),
+    ).toMatchObject({ cdpPort, cdpUrl });
   });
 
-  it("preserves loopback direct WebSocket cdpUrl for explicit profiles", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        localws: {
-          cdpUrl: "ws://127.0.0.1:9222/devtools/browser/ABC?token=test-key",
-          color: "#0066CC",
-        },
-      },
+  it("userinfo colons without a URL port defer to cdpPort", () => {
+    const config = withProfile("openclaw", {
+      cdpPort: 18800,
+      cdpUrl: "http://user:pass@127.0.0.1/json/version",
+      driver: "openclaw",
     });
-    const profile = resolveProfile(resolved, "localws");
-    expect(profile?.cdpUrl).toBe("ws://127.0.0.1:9222/devtools/browser/ABC?token=test-key");
-    expect(profile?.cdpPort).toBe(9222);
-    expect(profile?.cdpIsLoopback).toBe(true);
-  });
-
-  describe("cdpPort vs cdpUrl port precedence", () => {
-    it("URL with non-default port wins over cdpPort", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpPort: 18800,
-            cdpUrl: "http://127.0.0.1:9222",
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(9222);
-      expect(profile?.cdpUrl).toBe("http://127.0.0.1:9222");
-    });
-
-    it("URL with explicit default port :80 wins over cdpPort", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpPort: 18800,
-            cdpUrl: "http://127.0.0.1:80",
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(80);
-      expect(profile?.cdpUrl).toBe("http://127.0.0.1:80");
-    });
-
-    it("URL with explicit default port preserves normalized URL details", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          secure: {
-            cdpPort: 18800,
-            cdpUrl: "https://user:pass@remote-browser.example.com:443/json/version?token=abc#frag",
-            color: "#0066CC",
-            driver: "openclaw",
-          },
-          websocket: {
-            cdpPort: 18800,
-            cdpUrl: "wss://remote-browser.example.com:443/json/version?token=abc",
-            color: "#0066CC",
-            driver: "openclaw",
-          },
-          ipv6: {
-            cdpPort: 18800,
-            cdpUrl: "http://[::1]:80/json/version?token=abc",
-            color: "#0066CC",
-            driver: "openclaw",
-          },
-        },
-      });
-
-      const secure = resolveProfile(resolved, "secure");
-      expect(secure?.cdpPort).toBe(443);
-      expect(secure?.cdpUrl).toBe(
-        "https://user:pass@remote-browser.example.com:443/json/version?token=abc#frag",
-      );
-
-      const websocket = resolveProfile(resolved, "websocket");
-      expect(websocket?.cdpPort).toBe(443);
-      expect(websocket?.cdpUrl).toBe("wss://remote-browser.example.com:443/json/version?token=abc");
-
-      const ipv6 = resolveProfile(resolved, "ipv6");
-      expect(ipv6?.cdpPort).toBe(80);
-      expect(ipv6?.cdpUrl).toBe("http://[::1]:80/json/version?token=abc");
-    });
-
-    it("userinfo colons without a URL port defer to cdpPort", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpPort: 18800,
-            cdpUrl: "http://user:pass@127.0.0.1/json/version",
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(18800);
-      expect(profile?.cdpUrl).toBe("http://user:pass@127.0.0.1:18800/json/version");
-    });
-
-    it("URL without port defers to cdpPort", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpPort: 18800,
-            cdpUrl: "http://127.0.0.1",
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(18800);
-      expect(profile?.cdpUrl).toBe("http://127.0.0.1:18800");
-    });
-
-    it("URL with non-default port, no cdpPort configured", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpUrl: "http://127.0.0.1:9222",
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(9222);
-      expect(profile?.cdpUrl).toBe("http://127.0.0.1:9222");
-    });
-
-    it("URL without port and no cdpPort falls back to protocol default", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpUrl: "https://remote-browser.example.com",
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(443);
-      expect(profile?.cdpUrl).toBe("https://remote-browser.example.com");
-    });
-
-    it("no URL + cdpPort constructs URL from defaults", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpPort: 9222,
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(9222);
-      expect(profile?.cdpUrl).toContain(":9222");
-    });
-
-    it("no URL + no cdpPort throws", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          bad: {
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      expect(() => resolveProfile(resolved, "bad")).toThrow("must define cdpPort or cdpUrl");
-    });
-
-    it("stale WS devtools URL + cdpPort drops path and uses cdpPort", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          "chrome-cdp": {
-            cdpPort: 9222,
-            cdpUrl: "ws://127.0.0.1:12345/devtools/browser/old-stale-id",
-            attachOnly: true,
-            color: "#F59E0B",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "chrome-cdp");
-      expect(profile?.cdpUrl).toBe("http://127.0.0.1:9222");
-      expect(profile?.cdpPort).toBe(9222);
-      expect(profile?.cdpIsLoopback).toBe(true);
-      expect(profile?.attachOnly).toBe(true);
-    });
-
-    it("IPv6 URL without port defers to cdpPort", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpPort: 18800,
-            cdpUrl: "http://[::1]",
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(18800);
-      expect(profile?.cdpUrl).toBe("http://[::1]:18800");
-    });
-
-    it("IPv6 URL with explicit port wins over cdpPort", () => {
-      const resolved = resolveBrowserConfig({
-        profiles: {
-          openclaw: {
-            cdpPort: 18800,
-            cdpUrl: "http://[::1]:9222",
-            color: "#FF4500",
-            driver: "openclaw",
-          },
-        },
-      });
-      const profile = resolveProfile(resolved, "openclaw");
-      expect(profile?.cdpPort).toBe(9222);
-      expect(profile?.cdpUrl).toBe("http://[::1]:9222");
+    expect(resolveRequiredProfile(config, "openclaw")).toMatchObject({
+      cdpPort: 18800,
+      cdpUrl: "http://user:pass@127.0.0.1:18800/json/version",
     });
   });
 
-  it("preserves profile host when dropping stale devtools WS path", () => {
-    const resolved = resolveBrowserConfig({
-      cdpUrl: "http://devbox.local:9000",
-      profiles: {
-        "chrome-local": {
-          cdpPort: 9222,
-          cdpUrl: "ws://10.0.0.42:9222/devtools/browser/stale-id",
-          color: "#0066CC",
-        },
-      },
-    });
-    const profile = resolveProfile(resolved, "chrome-local");
-    // Host comes from the profile WS URL, not the global cdpUrl.
-    expect(profile?.cdpUrl).toBe("http://10.0.0.42:9222");
-    expect(profile?.cdpHost).toBe("10.0.0.42");
-    expect(profile?.cdpIsLoopback).toBe(false);
+  it("rejects openclaw profiles without cdpPort or cdpUrl", () => {
+    const resolved = resolveBrowserConfig(withProfile("bad", { driver: "openclaw" }));
+    expect(() => resolveProfile(resolved, "bad")).toThrow("must define cdpPort or cdpUrl");
   });
 
   it("rejects unsupported protocols", () => {
@@ -883,222 +607,185 @@ describe("browser config", () => {
     );
   });
 
-  it("defaults extraArgs to empty array when not provided", () => {
-    const resolved = resolveBrowserConfig(undefined);
-    expect(resolved.extraArgs).toStrictEqual([]);
+  it.each<[BrowserConfig | undefined, string[]]>([
+    [undefined, []],
+    [{ extraArgs: ["--flag", "", "  ", "--other"] }, ["--flag", "--other"]],
+    [
+      { extraArgs: ["--flag", 42, null, undefined, true, "--other"] as unknown as string[] },
+      ["--flag", "--other"],
+    ],
+    [{ extraArgs: "not-an-array" as unknown as string[] }, []],
+  ])("normalizes extraArgs in %j", (config, expected) => {
+    expect(resolveBrowserConfig(config).extraArgs).toStrictEqual(expected);
   });
 
-  it("passes through valid extraArgs strings", () => {
-    const resolved = resolveBrowserConfig({
-      extraArgs: ["--no-sandbox", "--disable-gpu"],
-    });
-    expect(resolved.extraArgs).toEqual(["--no-sandbox", "--disable-gpu"]);
-  });
-
-  it("filters out empty strings and whitespace-only entries from extraArgs", () => {
-    const resolved = resolveBrowserConfig({
-      extraArgs: ["--flag", "", "  ", "--other"],
-    });
-    expect(resolved.extraArgs).toEqual(["--flag", "--other"]);
-  });
-
-  it("filters out non-string entries from extraArgs", () => {
-    const resolved = resolveBrowserConfig({
-      extraArgs: ["--flag", 42, null, undefined, true, "--other"] as unknown as string[],
-    });
-    expect(resolved.extraArgs).toEqual(["--flag", "--other"]);
-  });
-
-  it("defaults extraArgs to empty array when set to non-array", () => {
-    const resolved = resolveBrowserConfig({
-      extraArgs: "not-an-array" as unknown as string[],
-    });
-    expect(resolved.extraArgs).toStrictEqual([]);
-  });
-
-  it("resolves browser SSRF policy when configured", () => {
-    const resolved = resolveBrowserConfig({
-      ssrfPolicy: {
-        allowPrivateNetwork: true,
-        allowedHostnames: [" localhost ", ""],
-        hostnameAllowlist: [" *.trusted.example ", " "],
-      },
-    } as unknown as BrowserConfig);
-    expect(resolved.ssrfPolicy).toEqual({
-      dangerouslyAllowPrivateNetwork: true,
-      allowedHostnames: ["localhost"],
-      hostnameAllowlist: ["*.trusted.example"],
-    });
-  });
-
-  it("defaults browser SSRF policy to strict mode when unset", () => {
-    const resolved = resolveBrowserConfig({});
-    expect(resolved.ssrfPolicy).toStrictEqual({});
-  });
-
-  it("supports explicit strict mode by disabling private network access", () => {
-    const resolved = resolveBrowserConfig({
-      ssrfPolicy: {
-        dangerouslyAllowPrivateNetwork: false,
-      },
-    });
-    expect(resolved.ssrfPolicy).toEqual({ dangerouslyAllowPrivateNetwork: false });
-  });
-
-  it("preserves legacy explicit strict mode from allowPrivateNetwork=false", () => {
-    const resolved = resolveBrowserConfig({
-      ssrfPolicy: {
-        allowPrivateNetwork: false,
-      },
-    } as unknown as BrowserConfig);
-    expect(resolved.ssrfPolicy).toEqual({ dangerouslyAllowPrivateNetwork: false });
-  });
-
-  it("keeps allowlist-only browser SSRF policy strict by default", () => {
-    const resolved = resolveBrowserConfig({
-      ssrfPolicy: {
-        allowedHostnames: ["example.com"],
-        hostnameAllowlist: ["*.example.com"],
-      },
-    } as unknown as BrowserConfig);
-    expect(resolved.ssrfPolicy).toEqual({
-      allowedHostnames: ["example.com"],
-      hostnameAllowlist: ["*.example.com"],
-    });
-  });
-
-  it("keeps configured profile cdpUrls out of the shared browser SSRF policy", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        remote: {
-          color: "#123456",
-          cdpUrl: "http://172.29.128.1:9223",
+  it.each([
+    {
+      name: "resolves browser SSRF policy when configured",
+      config: {
+        ssrfPolicy: {
+          dangerouslyAllowPrivateNetwork: true,
+          allowRfc2544BenchmarkRange: true,
+          allowIpv6UniqueLocalRange: true,
+          allowedHostnames: [" localhost ", " *.trusted.example ", ""],
         },
       },
-    });
-    expect(resolved.ssrfPolicy).toStrictEqual({});
-  });
-
-  it("resolves existing-session profiles without cdpPort or cdpUrl", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        "chrome-live": {
-          driver: "existing-session",
-          attachOnly: true,
-          color: "#00AA00",
-        },
+      expected: {
+        dangerouslyAllowPrivateNetwork: true,
+        allowRfc2544BenchmarkRange: true,
+        allowIpv6UniqueLocalRange: true,
+        allowedHostnames: ["localhost", "*.trusted.example"],
       },
-    });
-    const profile = resolveProfile(resolved, "chrome-live");
-    expect(profile).toStrictEqual({
-      name: "chrome-live",
-      driver: "existing-session",
-      attachOnly: true,
-      cdpPort: 0,
-      cdpUrl: "",
-      cdpHost: "",
-      cdpIsLoopback: true,
-      color: "#00AA00",
-      executablePath: undefined,
-      headless: false,
-      headlessSource: "default",
-      mcpArgs: undefined,
-      mcpCommand: undefined,
-      userDataDir: undefined,
-    });
+    },
+    {
+      name: "defaults browser SSRF policy to strict mode when unset",
+      config: {},
+      expected: {},
+    },
+    {
+      name: "supports explicit strict mode by disabling private network access",
+      config: { ssrfPolicy: { dangerouslyAllowPrivateNetwork: false } },
+      expected: { dangerouslyAllowPrivateNetwork: false },
+    },
+    {
+      name: "keeps allowlist-only browser SSRF policy strict by default",
+      config: {
+        ssrfPolicy: { allowedHostnames: ["example.com", "*.example.com"] },
+      } as unknown as BrowserConfig,
+      expected: { allowedHostnames: ["example.com", "*.example.com"] },
+    },
+    {
+      name: "keeps configured profile cdpUrls out of the shared browser SSRF policy",
+      config: withProfile("remote", {
+        color: "#123456",
+        cdpUrl: "http://172.29.128.1:9223",
+      }),
+      expected: {},
+    },
+  ])("$name", ({ config, expected }) => {
+    expect(resolveBrowserConfig(config).ssrfPolicy).toStrictEqual(expected);
   });
 
-  it("expands tilde-prefixed userDataDir for existing-session profiles", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        brave: {
-          driver: "existing-session",
-          attachOnly: true,
-          userDataDir: "~/Library/Application Support/BraveSoftware/Brave-Browser",
-          color: "#FB542B",
-        },
+  it.each([
+    {
+      name: "resolves existing-session profiles without cdpPort or cdpUrl",
+      config: {
+        profiles: { "chrome-live": { driver: "existing-session", attachOnly: true } },
       },
-    });
-
-    const profile = resolveProfile(resolved, "brave");
-    expect(profile?.driver).toBe("existing-session");
-    expect(profile?.userDataDir).toBe(
-      resolveUserPath("~/Library/Application Support/BraveSoftware/Brave-Browser"),
-    );
-  });
-
-  it("resolves Chrome MCP command, args, and endpoint URL for existing-session profiles", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        "chrome-live": {
-          driver: "existing-session",
-          attachOnly: true,
-          cdpUrl: "http://127.0.0.1:9222/",
-          mcpCommand: " /usr/local/bin/chrome-devtools-mcp ",
-          mcpArgs: ["--no-usage-statistics", " ", "--performanceCrux", "false"],
-          color: "#00AA00",
-        },
+      profileName: "chrome-live",
+      exact: true,
+      expected: {
+        name: "chrome-live",
+        engine: "chromium",
+        driver: "existing-session",
+        attachOnly: true,
+        cdpPort: 0,
+        cdpUrl: "",
+        cdpHost: "",
+        cdpIsLoopback: true,
+        color: "#FF4500",
+        executablePath: undefined,
+        headless: false,
+        headlessSource: "default",
+        mcpArgs: undefined,
+        mcpCommand: undefined,
+        userDataDir: undefined,
       },
-    });
-
-    const profile = resolveProfile(resolved, "chrome-live");
-    expect(profile?.driver).toBe("existing-session");
-    expect(profile?.cdpUrl).toBe("http://127.0.0.1:9222");
-    expect(profile?.cdpHost).toBe("127.0.0.1");
-    expect(profile?.cdpIsLoopback).toBe(true);
-    expect(profile?.mcpCommand).toBe("/usr/local/bin/chrome-devtools-mcp");
-    expect(profile?.mcpArgs).toEqual(["--no-usage-statistics", "--performanceCrux", "false"]);
-  });
-
-  it("applies top-level cdpUrl to an existing-session default profile", () => {
-    const resolved = resolveBrowserConfig({
-      defaultProfile: "user",
-      cdpUrl: "http://127.0.0.1:9222/",
-    });
-
-    const profile = resolveProfile(resolved, resolved.defaultProfile);
-    expect(resolved.defaultProfile).toBe("user");
-    expect(profile?.driver).toBe("existing-session");
-    expect(profile?.cdpUrl).toBe("http://127.0.0.1:9222");
-    expect(profile?.cdpHost).toBe("127.0.0.1");
-    expect(profile?.cdpIsLoopback).toBe(true);
-  });
-
-  it("keeps explicit existing-session profile cdpUrl over the top-level cdpUrl", () => {
-    const resolved = resolveBrowserConfig({
-      defaultProfile: "chrome-live",
-      cdpUrl: "http://127.0.0.1:9222",
-      profiles: {
-        "chrome-live": {
+    },
+    {
+      name: "expands tilde-prefixed userDataDir for existing-session profiles",
+      config: withProfile("brave", {
+        driver: "existing-session",
+        attachOnly: true,
+        userDataDir: "~/Library/Application Support/BraveSoftware/Brave-Browser",
+        color: "#FB542B",
+      }),
+      profileName: "brave",
+      expected: {
+        driver: "existing-session",
+        userDataDir: resolveUserPath("~/Library/Application Support/BraveSoftware/Brave-Browser"),
+      },
+    },
+    {
+      name: "resolves Chrome MCP command, args, and endpoint URL for existing-session profiles",
+      config: withProfile("chrome-live", {
+        driver: "existing-session",
+        attachOnly: true,
+        cdpUrl: "http://127.0.0.1:9222/",
+        mcpCommand: " /usr/local/bin/chrome-devtools-mcp ",
+        mcpArgs: ["--no-usage-statistics", " ", "--performanceCrux", "false"],
+        color: "#00AA00",
+      }),
+      profileName: "chrome-live",
+      expected: {
+        driver: "existing-session",
+        cdpUrl: "http://127.0.0.1:9222",
+        cdpHost: "127.0.0.1",
+        cdpIsLoopback: true,
+        mcpCommand: "/usr/local/bin/chrome-devtools-mcp",
+        mcpArgs: ["--no-usage-statistics", "--performanceCrux", "false"],
+      },
+    },
+    {
+      name: "applies top-level cdpUrl to an existing-session default profile",
+      config: { defaultProfile: "user", cdpUrl: "http://127.0.0.1:9222/" },
+      profileName: "user",
+      expectedDefaultProfile: "user",
+      expected: {
+        driver: "existing-session",
+        cdpUrl: "http://127.0.0.1:9222",
+        cdpHost: "127.0.0.1",
+        cdpIsLoopback: true,
+      },
+    },
+    {
+      name: "keeps explicit existing-session profile cdpUrl over the top-level cdpUrl",
+      config: withProfile(
+        "chrome-live",
+        {
           driver: "existing-session",
           attachOnly: true,
           cdpUrl: "http://127.0.0.1:9333",
           color: "#00AA00",
         },
+        { defaultProfile: "chrome-live", cdpUrl: "http://127.0.0.1:9222" },
+      ),
+      profileName: "chrome-live",
+      expected: { driver: "existing-session", cdpUrl: "http://127.0.0.1:9333" },
+    },
+    {
+      name: "preserves direct websocket cdpUrl for existing-session profiles",
+      config: withProfile("chrome-live", {
+        driver: "existing-session",
+        attachOnly: true,
+        cdpUrl: "ws://127.0.0.1:9222/devtools/browser/ABC?token=test-key",
+        color: "#00AA00",
+      }),
+      profileName: "chrome-live",
+      expected: {
+        cdpUrl: "ws://127.0.0.1:9222/devtools/browser/ABC?token=test-key",
+        cdpHost: "127.0.0.1",
+        cdpIsLoopback: true,
       },
-    });
-
-    const profile = resolveProfile(resolved, resolved.defaultProfile);
-    expect(profile?.driver).toBe("existing-session");
-    expect(profile?.cdpUrl).toBe("http://127.0.0.1:9333");
-  });
-
-  it("preserves direct websocket cdpUrl for existing-session profiles", () => {
-    const resolved = resolveBrowserConfig({
-      profiles: {
-        "chrome-live": {
-          driver: "existing-session",
-          attachOnly: true,
-          cdpUrl: "ws://127.0.0.1:9222/devtools/browser/ABC?token=test-key",
-          color: "#00AA00",
-        },
-      },
-    });
-
-    const profile = resolveProfile(resolved, "chrome-live");
-    expect(profile?.cdpUrl).toBe("ws://127.0.0.1:9222/devtools/browser/ABC?token=test-key");
-    expect(profile?.cdpHost).toBe("127.0.0.1");
-    expect(profile?.cdpIsLoopback).toBe(true);
+    },
+  ] as Array<{
+    name: string;
+    config: BrowserConfig;
+    profileName: string;
+    exact?: boolean;
+    expectedDefaultProfile?: string;
+    expected: Record<string, unknown>;
+  }>)("$name", ({ config, profileName, exact, expectedDefaultProfile, expected }) => {
+    const resolved = resolveBrowserConfig(config);
+    if (expectedDefaultProfile) {
+      expect(resolved.defaultProfile).toBe(expectedDefaultProfile);
+    }
+    const profile = resolveProfile(resolved, profileName);
+    if (exact) {
+      expect(profile).toStrictEqual(expected);
+    } else {
+      expect(profile).toMatchObject(expected);
+    }
   });
 
   it("sets usesChromeMcp only for existing-session profiles", () => {
@@ -1119,62 +806,17 @@ describe("browser config", () => {
     expect(getBrowserProfileCapabilities(work).usesChromeMcp).toBe(false);
   });
 
-  describe("default profile preference", () => {
-    it("defaults to openclaw profile when defaultProfile is not configured", () => {
-      const resolved = resolveBrowserConfig({
-        headless: false,
-        noSandbox: false,
-      });
-      expect(resolved.defaultProfile).toBe("openclaw");
+  it("resolves a configured custom default profile", () => {
+    const resolved = resolveBrowserConfig({
+      defaultProfile: "custom",
+      profiles: {
+        custom: { cdpPort: 19999 },
+      },
     });
 
-    it("keeps openclaw default when headless=true", () => {
-      const resolved = resolveBrowserConfig({
-        headless: true,
-      });
-      expect(resolved.defaultProfile).toBe("openclaw");
-    });
-
-    it("keeps openclaw default when noSandbox=true", () => {
-      const resolved = resolveBrowserConfig({
-        noSandbox: true,
-      });
-      expect(resolved.defaultProfile).toBe("openclaw");
-    });
-
-    it("keeps openclaw default when both headless and noSandbox are true", () => {
-      const resolved = resolveBrowserConfig({
-        headless: true,
-        noSandbox: true,
-      });
-      expect(resolved.defaultProfile).toBe("openclaw");
-    });
-
-    it("explicit defaultProfile config overrides defaults in headless mode", () => {
-      const resolved = resolveBrowserConfig({
-        headless: true,
-        defaultProfile: "user",
-      });
-      expect(resolved.defaultProfile).toBe("user");
-    });
-
-    it("explicit defaultProfile config overrides defaults in noSandbox mode", () => {
-      const resolved = resolveBrowserConfig({
-        noSandbox: true,
-        defaultProfile: "user",
-      });
-      expect(resolved.defaultProfile).toBe("user");
-    });
-
-    it("allows custom profile as default even in headless mode", () => {
-      const resolved = resolveBrowserConfig({
-        headless: true,
-        defaultProfile: "custom",
-        profiles: {
-          custom: { cdpPort: 19999, color: "#00FF00" },
-        },
-      });
-      expect(resolved.defaultProfile).toBe("custom");
-    });
+    const profile = resolveProfile(resolved, resolved.defaultProfile);
+    expect(resolved.defaultProfile).toBe("custom");
+    expect(profile?.name).toBe("custom");
+    expect(profile?.cdpPort).toBe(19999);
   });
 });

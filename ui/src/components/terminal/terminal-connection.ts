@@ -1,37 +1,38 @@
-// Terminal protocol layer: wraps the gateway client with typed
-// terminal.* RPCs and fans the terminal.data / terminal.exit event stream out to
-// per-session sinks. Kept DOM-free so it can be unit tested without ghostty-web.
+import type {
+  EventFrame,
+  SessionsCatalogStartTerminalParams,
+  TerminalAttachResult,
+  TerminalDataEvent,
+  TerminalExitEvent,
+  TerminalOpenParams,
+  TerminalSessionInfo,
+} from "@openclaw/gateway-protocol";
+import { readNonEmptyStringPreservingWhitespace } from "@openclaw/normalization-core/string-coerce";
+import { BoundedBuffer } from "../../../../src/shared/bounded-buffer.ts";
+import { t } from "../../i18n/index.ts";
+import { registerTerminalEnglish } from "../../i18n/locales/en-terminal.ts";
 
-/** Minimal gateway surface the terminal needs; GatewayBrowserClient satisfies it. */
+registerTerminalEnglish();
+
+type TerminalRequestOptions = { timeoutMs?: number | null; signal?: AbortSignal };
+
 export interface TerminalGatewayClient {
-  request<T = unknown>(method: string, params?: unknown): Promise<T>;
-  addEventListener(listener: (evt: { event: string; payload: unknown }) => void): () => void;
+  request<T = unknown>(
+    method: string,
+    params?: unknown,
+    options?: TerminalRequestOptions,
+  ): Promise<T>;
+  addEventListener(listener: (evt: Pick<EventFrame, "event" | "payload">) => void): () => void;
+  readonly recoveryScope?: string;
+  readonly recoveryScopeReady?: boolean;
+  readonly offlineRecoveryRetired?: boolean;
+  forceReconnect(reason: string): void;
 }
 
-export type TerminalOpenResult = {
-  sessionId: string;
-  agentId: string;
-  shell: string;
-  cwd: string;
-  confined: boolean;
-};
+export type TerminalOpenResult = Omit<TerminalAttachResult, "buffer" | "seq">;
+export type { TerminalSessionInfo } from "@openclaw/gateway-protocol";
 
-export type TerminalAttachResult = TerminalOpenResult & {
-  /** Recent output replayed into the emulator before live data resumes. */
-  buffer: string;
-};
-
-export type TerminalSessionInfo = {
-  sessionId: string;
-  agentId: string;
-  shell: string;
-  cwd: string;
-  confined: boolean;
-  attached: boolean;
-  createdAtMs: number;
-};
-
-export type TerminalExitInfo = {
+type TerminalExitInfo = {
   exitCode: number | null;
   signal: number | null;
   reason?: string;
@@ -40,62 +41,115 @@ export type TerminalExitInfo = {
 
 type SessionSink = {
   onData: (data: string) => void;
+  onReplay: (replay: {
+    data: string;
+    newlyObservedFrom: number;
+    mode: "initial" | "recovery" | "resume";
+    signal: AbortSignal;
+  }) => void | Promise<void>;
   onExit: (info: TerminalExitInfo) => void;
 };
 
-/** An event buffered before its session sink was registered. */
-type PendingEvent = { kind: "data"; data: string } | { kind: "exit"; info: TerminalExitInfo };
+type StreamState = {
+  abort: AbortController;
+  sink: SessionSink;
+  expectedSeq: number;
+  recovering: boolean;
+};
 
-/** Routes the shared terminal event stream to the session that owns each id. */
+type PendingEvent =
+  | { kind: "data"; seq: number; data: string }
+  | { kind: "exit"; info: TerminalExitInfo };
+
+const TERMINAL_OPEN_WATCHDOG_MS = 35_000;
+export class TerminalOpenTimeoutError extends Error {
+  constructor(cause: unknown) {
+    super("terminal open timed out", { cause });
+    this.name = "TerminalOpenTimeoutError";
+  }
+}
+
+export class TerminalOpenUnusableSessionError extends Error {
+  constructor(readonly field: string) {
+    super(`terminal session response is missing ${field}`);
+    this.name = "TerminalOpenUnusableSessionError";
+  }
+}
+
+function missingTerminalSessionField(result: Partial<TerminalAttachResult>): string | null {
+  for (const field of ["sessionId", "agentId", "shell", "cwd"] as const) {
+    if (!readNonEmptyStringPreservingWhitespace(result[field])) {
+      return field;
+    }
+  }
+  return null;
+}
+
+function assertTerminalReplay(
+  result: TerminalAttachResult,
+): asserts result is TerminalAttachResult & { seq: number } {
+  const missingField =
+    missingTerminalSessionField(result) ??
+    (typeof result.buffer === "string" ? null : "buffer") ??
+    (typeof result.seq === "number" && Number.isSafeInteger(result.seq) ? null : "seq");
+  if (missingField) {
+    throw new TerminalOpenUnusableSessionError(missingField);
+  }
+}
+
+function isTerminalOpenRequestTimeout(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /^gateway request timed out after \d+ms: (?:terminal\.open|sessions\.catalog\.startTerminal)$/u.test(
+      error.message,
+    )
+  );
+}
+
+function isTerminalOpenTimeout(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.message === "terminal open timed out" || isTerminalOpenRequestTimeout(error))
+  );
+}
+
 export class TerminalConnection {
-  private readonly client: TerminalGatewayClient;
-  private readonly sinks = new Map<string, SessionSink>();
-  // Events that arrive after the terminal.open RPC response but before the
-  // caller registers its sink (the server wires the PTY before responding, so a
-  // prompt/MOTD — or an instant exit — can race ahead). Buffered in arrival
-  // order per session and flushed on register so nothing is dropped.
-  private readonly pending = new Map<string, PendingEvent[]>();
+  private readonly streams = new Map<string, StreamState>();
+  private readonly pending = new Map<string, BoundedBuffer<PendingEvent>>();
   private unsubscribe: (() => void) | null = null;
-  // Opens still awaiting their RPC response; keeps the subscription alive so
-  // their early output is buffered even if every registered session closes.
+  private disposed = false;
+  private suspended = false;
+  private transportGeneration = 0;
   private pendingOpenCount = 0;
 
-  // Bounds the pre-registration buffer so a session that never registers (e.g.
-  // its open failed after the server started streaming) cannot grow unbounded.
   private static readonly MAX_PENDING_EVENTS = 512;
 
-  constructor(client: TerminalGatewayClient) {
-    this.client = client;
-  }
+  constructor(private readonly client: TerminalGatewayClient) {}
 
-  /** Starts listening for terminal events; idempotent. */
   private ensureSubscribed(): void {
     if (this.unsubscribe) {
       return;
     }
     this.unsubscribe = this.client.addEventListener((evt) => {
       if (evt.event === "terminal.data") {
-        const payload = evt.payload as { sessionId?: string; data?: string } | undefined;
-        if (payload?.sessionId && typeof payload.data === "string") {
-          const sink = this.sinks.get(payload.sessionId);
-          if (sink) {
-            sink.onData(payload.data);
+        const payload = evt.payload as Partial<TerminalDataEvent> | undefined;
+        if (
+          payload?.sessionId &&
+          typeof payload.seq === "number" &&
+          typeof payload.data === "string"
+        ) {
+          const frame = { kind: "data" as const, seq: payload.seq, data: payload.data };
+          const stream = this.streams.get(payload.sessionId);
+          if (stream) {
+            this.deliverData(payload.sessionId, stream, frame);
           } else {
-            this.bufferEarly(payload.sessionId, { kind: "data", data: payload.data });
+            this.bufferEarly(payload.sessionId, frame);
           }
         }
         return;
       }
       if (evt.event === "terminal.exit") {
-        const payload = evt.payload as
-          | {
-              sessionId?: string;
-              exitCode?: number | null;
-              signal?: number | null;
-              reason?: string;
-              error?: string;
-            }
-          | undefined;
+        const payload = evt.payload as Partial<TerminalExitEvent> | undefined;
         if (payload?.sessionId) {
           const info: TerminalExitInfo = {
             exitCode: payload.exitCode ?? null,
@@ -103,12 +157,10 @@ export class TerminalConnection {
             reason: payload.reason,
             error: payload.error,
           };
-          const sink = this.sinks.get(payload.sessionId);
-          if (sink) {
-            this.deliverExit(payload.sessionId, sink, info);
+          const stream = this.streams.get(payload.sessionId);
+          if (stream && !stream.recovering) {
+            this.deliverExit(payload.sessionId, stream, info);
           } else {
-            // An instant-exiting shell can emit exit before its sink registers;
-            // buffer it so the UI does not keep a live tab for a dead session.
             this.bufferEarly(payload.sessionId, { kind: "exit", info });
           }
         }
@@ -116,41 +168,107 @@ export class TerminalConnection {
     });
   }
 
-  /** Opens a session and registers its output/exit sinks before returning. */
-  async open(
-    params: { agentId?: string; cols: number; rows: number },
+  open(params: TerminalOpenParams, sink: SessionSink): Promise<TerminalOpenResult> {
+    return this.openRequest("terminal.open", params, sink);
+  }
+
+  start(
+    params: SessionsCatalogStartTerminalParams,
     sink: SessionSink,
   ): Promise<TerminalOpenResult> {
-    const result = await this.requestWhileHoldingStream(() =>
-      this.client.request<TerminalOpenResult>("terminal.open", params),
-    );
-    this.adoptSession(result.sessionId, sink);
+    return this.openRequest("sessions.catalog.startTerminal", params, sink);
+  }
+
+  private async openRequest(
+    method: "terminal.open" | "sessions.catalog.startTerminal",
+    params: TerminalOpenParams | SessionsCatalogStartTerminalParams,
+    sink: SessionSink,
+  ): Promise<TerminalOpenResult> {
+    const generation = this.transportGeneration;
+    let result: TerminalOpenResult;
+    try {
+      result = await this.requestWhileHoldingStream(() =>
+        this.client.request<TerminalOpenResult>(method, params, {
+          timeoutMs: TERMINAL_OPEN_WATCHDOG_MS,
+        }),
+      );
+    } catch (error) {
+      if (generation !== this.transportGeneration || !isTerminalOpenTimeout(error)) {
+        throw error;
+      }
+      if (isTerminalOpenRequestTimeout(error)) {
+        this.client.forceReconnect("terminal open watchdog timeout");
+      }
+      throw new TerminalOpenTimeoutError(error);
+    }
+    const missingField = missingTerminalSessionField(result);
+    if (missingField) {
+      if (readNonEmptyStringPreservingWhitespace(result.sessionId)) {
+        void this.close(result.sessionId);
+      }
+      throw new TerminalOpenUnusableSessionError(missingField);
+    }
+    if (this.disposed || this.suspended || generation !== this.transportGeneration) {
+      return result;
+    }
+    const stream = this.setStream(result.sessionId, sink, {
+      expectedSeq: 0,
+      recovering: false,
+    });
+    this.flushPending(result.sessionId, stream);
     return result;
   }
 
-  /**
-   * Rebinds an existing (usually detached) session to this connection and
-   * replays its buffered output into the sink before live data resumes.
-   */
   async attach(sessionId: string, sink: SessionSink): Promise<TerminalAttachResult> {
-    const result = await this.requestWhileHoldingStream(() =>
-      this.client.request<TerminalAttachResult>("terminal.attach", { sessionId }),
-    );
-    this.adoptSession(sessionId, sink, result.buffer);
+    const generation = this.transportGeneration;
+    const result = await this.requestReplay(sessionId);
+    const offset = result.seq;
+    if (this.disposed || this.suspended || generation !== this.transportGeneration) {
+      return result;
+    }
+    const stream = this.setStream(sessionId, sink, {
+      expectedSeq: offset,
+      recovering: true,
+    });
+    const signal = stream.abort.signal;
+    try {
+      await sink.onReplay({
+        data: result.buffer,
+        newlyObservedFrom: result.buffer.length,
+        mode: "initial",
+        signal,
+      });
+    } catch (error) {
+      if (!signal.aborted) {
+        this.removeStream(sessionId);
+        this.pending.delete(sessionId);
+        this.maybeUnsubscribe();
+      }
+      throw error;
+    }
+    if (signal.aborted) {
+      return result;
+    }
+    stream.recovering = false;
+    this.flushPending(sessionId, stream, offset);
     return result;
   }
 
-  /** Sessions this operator could attach; empty when the surface is off. */
   async list(): Promise<TerminalSessionInfo[]> {
     const result = await this.client.request<{ sessions?: TerminalSessionInfo[] }>("terminal.list");
     return result?.sessions ?? [];
   }
 
-  /**
-   * Holds the event subscription while an open/attach RPC is in flight so a
-   * concurrent close/exit on another session cannot drop the listener and lose
-   * this session's early output.
-   */
+  private requestReplay(sessionId: string) {
+    return this.requestWhileHoldingStream(async () => {
+      const result = await this.client.request<TerminalAttachResult>("terminal.attach", {
+        sessionId,
+      });
+      assertTerminalReplay(result);
+      return result;
+    });
+  }
+
   private async requestWhileHoldingStream<T>(run: () => Promise<T>): Promise<T> {
     this.ensureSubscribed();
     this.pendingOpenCount += 1;
@@ -159,111 +277,267 @@ export class TerminalConnection {
       this.pendingOpenCount -= 1;
       return result;
     } catch (err) {
-      // A rejected open/attach (sandboxed agent, disabled terminal, expired
-      // session, disconnect race) never registers a sink. Drop the listener
-      // when no sessions remain so repeated failures across reconnects don't
-      // accumulate listeners on the shared gateway client.
       this.pendingOpenCount -= 1;
       this.maybeUnsubscribe();
       throw err;
     }
   }
 
-  /** Registers a sink, replaying the attach buffer first, then early events. */
-  private adoptSession(sessionId: string, sink: SessionSink, replay?: string): void {
-    this.sinks.set(sessionId, sink);
-    if (replay) {
-      sink.onData(replay);
+  private deliverData(
+    sessionId: string,
+    stream: StreamState,
+    frame: Extract<PendingEvent, { kind: "data" }>,
+  ): void {
+    if (stream.recovering) {
+      this.bufferEarly(sessionId, frame);
+      return;
     }
-    // Replay any events that raced ahead of registration, in arrival order.
-    // These are post-snapshot bytes, so they follow the attach replay.
-    const early = this.pending.get(sessionId);
-    if (early) {
-      this.pending.delete(sessionId);
-      for (const event of early) {
-        if (event.kind === "data") {
-          sink.onData(event.data);
-        } else {
-          this.deliverExit(sessionId, sink, event.info);
+    if (!Number.isSafeInteger(frame.seq)) {
+      this.recoverGap(sessionId, stream, frame);
+      return;
+    }
+    const startOfChunk = frame.seq - frame.data.length;
+    if (startOfChunk === stream.expectedSeq) {
+      stream.expectedSeq = frame.seq;
+      stream.sink.onData(frame.data);
+      return;
+    }
+    this.recoverGap(sessionId, stream, frame);
+  }
+
+  private recoverGap(
+    sessionId: string,
+    stream: StreamState,
+    gapFrame: Extract<PendingEvent, { kind: "data" }>,
+  ): void {
+    if (stream.recovering) {
+      return;
+    }
+    const signal = stream.abort.signal;
+    void this.reattachStream(sessionId, stream, gapFrame).catch(() => {
+      if (!signal.aborted) {
+        this.client.forceReconnect("terminal replay failed");
+      }
+    });
+  }
+
+  private async reattachStream(
+    sessionId: string,
+    stream: StreamState,
+    gapFrame?: Extract<PendingEvent, { kind: "data" }>,
+  ): Promise<void> {
+    stream.recovering = true;
+    const signal = stream.abort.signal;
+    return this.requestReplay(sessionId)
+      .then(async (result) => {
+        if (signal.aborted) {
+          return;
         }
+        const offset = result.seq;
+        const previouslyObservedThrough = stream.expectedSeq;
+        const replayStart = offset - result.buffer.length;
+        const newlyObservedFrom = Math.max(
+          0,
+          Math.min(result.buffer.length, previouslyObservedThrough - replayStart),
+        );
+        await stream.sink.onReplay({
+          data: result.buffer,
+          newlyObservedFrom,
+          mode:
+            !gapFrame &&
+            replayStart <= previouslyObservedThrough &&
+            offset >= previouslyObservedThrough
+              ? "resume"
+              : "recovery",
+          signal,
+        });
+        if (signal.aborted) {
+          return;
+        }
+        stream.expectedSeq = offset;
+        stream.recovering = false;
+        this.flushPending(sessionId, stream, offset);
+      })
+      .catch(() => {
+        if (signal.aborted) {
+          return;
+        }
+        const queued = this.pending.get(sessionId)?.drain();
+        if (gapFrame && queued?.some((event) => event.kind === "exit")) {
+          this.pending.delete(sessionId);
+          stream.recovering = false;
+          stream.sink.onData(gapFrame.data);
+          for (const event of queued) {
+            if (event.kind === "data") {
+              stream.sink.onData(event.data);
+            } else {
+              this.deliverExit(sessionId, stream, event.info);
+              break;
+            }
+          }
+          return;
+        }
+        stream.recovering = false;
+        this.pending.delete(sessionId);
+        throw new Error("terminal replay failed");
+      });
+  }
+
+  suspend(): void {
+    this.suspended = true;
+    this.transportGeneration += 1;
+    for (const stream of this.streams.values()) {
+      stream.abort.abort();
+    }
+    this.pending.clear();
+    this.dropSubscriptions();
+  }
+
+  async resume(): Promise<Map<string, unknown>> {
+    this.suspended = false;
+    const failures = new Map<string, unknown>();
+    await Promise.all(
+      [...this.streams].map(([sessionId, stream]) => {
+        stream.abort.abort();
+        stream.abort = new AbortController();
+        return this.reattachStream(sessionId, stream).catch((error: unknown) => {
+          failures.set(sessionId, error);
+        });
+      }),
+    );
+    return failures;
+  }
+
+  private flushPending(sessionId: string, stream: StreamState, coveredThroughSeq?: number): void {
+    const pending = this.pending.get(sessionId);
+    if (!pending) {
+      return;
+    }
+    this.pending.delete(sessionId);
+    const events = pending.drain();
+    for (const event of events) {
+      if (this.streams.get(sessionId) !== stream) {
+        break;
+      }
+      if (
+        coveredThroughSeq !== undefined &&
+        event.kind === "exit" &&
+        event.info.reason === "detached"
+      ) {
+        continue;
+      }
+      if (event.kind === "data") {
+        if (coveredThroughSeq !== undefined && event.seq <= coveredThroughSeq) {
+          continue;
+        }
+        this.deliverData(sessionId, stream, event);
+      } else if (stream.recovering) {
+        this.bufferEarly(sessionId, event);
+      } else {
+        this.deliverExit(sessionId, stream, event.info);
       }
     }
   }
 
-  /**
-   * Delivers a terminal exit and drops the session's own sink. The connection
-   * owns this cleanup (rather than the caller) because an exit can be replayed
-   * during open() before the caller has recorded the session id, so caller-side
-   * release would target an empty id and leak the sink.
-   */
-  private deliverExit(sessionId: string, sink: SessionSink, info: TerminalExitInfo): void {
-    sink.onExit(info);
-    this.sinks.delete(sessionId);
+  private deliverExit(sessionId: string, stream: StreamState, info: TerminalExitInfo): void {
+    this.removeStream(sessionId);
+    stream.sink.onExit(info);
     this.pending.delete(sessionId);
     this.maybeUnsubscribe();
   }
 
-  /** Buffers a pre-registration event, dropping the oldest once the cap is hit. */
+  private setStream(
+    sessionId: string,
+    sink: SessionSink,
+    state: Pick<StreamState, "expectedSeq" | "recovering">,
+  ): StreamState {
+    this.removeStream(sessionId);
+    const stream = { abort: new AbortController(), sink, ...state };
+    this.streams.set(sessionId, stream);
+    return stream;
+  }
+
+  private removeStream(sessionId: string): void {
+    this.streams.get(sessionId)?.abort.abort();
+    this.streams.delete(sessionId);
+  }
+
   private bufferEarly(sessionId: string, event: PendingEvent): void {
-    let buf = this.pending.get(sessionId);
-    if (!buf) {
-      buf = [];
-      this.pending.set(sessionId, buf);
+    const buffer =
+      this.pending.get(sessionId) ??
+      new BoundedBuffer<PendingEvent>(TerminalConnection.MAX_PENDING_EVENTS, {
+        mode: "drop-oldest",
+      });
+    this.pending.set(sessionId, buffer);
+    buffer.push(event);
+  }
+
+  input(sessionId: string, data: string): Promise<void> {
+    return this.requestAction("terminal.input", sessionId, { sessionId, data });
+  }
+
+  resize(sessionId: string, cols: number, rows: number): Promise<void> {
+    return this.requestAction("terminal.resize", sessionId, { sessionId, cols, rows });
+  }
+
+  private async requestAction(method: string, sessionId: string, params: unknown): Promise<void> {
+    const stream = this.streams.get(sessionId);
+    const signal = stream?.abort.signal;
+    if (this.suspended || this.disposed || stream?.recovering) {
+      throw new Error(t("terminal.inputPaused"));
     }
-    buf.push(event);
-    if (buf.length > TerminalConnection.MAX_PENDING_EVENTS) {
-      buf.shift();
+    const result = await this.client.request<{ ok: boolean }>(method, params);
+    if (result == null || signal?.aborted) {
+      throw new Error(t("terminal.deliveryFailed"));
     }
+    if (result.ok || !stream || this.streams.get(sessionId) !== stream) {
+      return;
+    }
+    this.deliverExit(sessionId, stream, {
+      exitCode: null,
+      signal: null,
+      reason: "disconnected",
+      error: "Terminal session is no longer available. Open a new terminal session.",
+    });
   }
 
-  /** Sends client input; failures are swallowed since the exit event drives teardown. */
-  async input(sessionId: string, data: string): Promise<void> {
-    await this.client.request("terminal.input", { sessionId, data }).catch(() => undefined);
+  release(sessionId: string): void {
+    this.removeStream(sessionId);
+    this.pending.delete(sessionId);
+    this.maybeUnsubscribe();
   }
 
-  async resize(sessionId: string, cols: number, rows: number): Promise<void> {
-    await this.client.request("terminal.resize", { sessionId, cols, rows }).catch(() => undefined);
-  }
-
-  /** Closes a session server-side and drops its local sink. */
   async close(sessionId: string): Promise<void> {
-    this.sinks.delete(sessionId);
+    this.removeStream(sessionId);
     this.pending.delete(sessionId);
     await this.client.request("terminal.close", { sessionId }).catch(() => undefined);
-    // The server emits this session's final terminal.exit while handling the
-    // close RPC (the event frame precedes the response), and with the sink
-    // already gone it lands in the early-event buffer. Drop it again or closed
-    // ids accumulate for the lifetime of the subscription.
     this.pending.delete(sessionId);
     this.maybeUnsubscribe();
   }
 
-  /** Number of live session sinks; used by the panel and tests. */
   get size(): number {
-    return this.sinks.size;
+    return this.streams.size;
   }
 
-  /**
-   * Drops the gateway subscription and all buffered state. The panel calls this
-   * when it discards the connection (disconnect/disable) so the listener does
-   * not outlive the connection and leak on the shared gateway client.
-   */
   dispose(): void {
-    this.sinks.clear();
-    this.pending.clear();
-    if (this.unsubscribe) {
-      this.unsubscribe();
-      this.unsubscribe = null;
+    this.disposed = true;
+    for (const stream of this.streams.values()) {
+      stream.abort.abort();
     }
+    this.streams.clear();
+    this.pending.clear();
+    this.dropSubscriptions();
   }
 
   private maybeUnsubscribe(): void {
-    if (this.sinks.size === 0 && this.pendingOpenCount === 0 && this.unsubscribe) {
-      // No live sessions and no opens in flight: drop the listener and any
-      // orphaned early-output buffers too.
+    if (this.streams.size === 0 && this.pendingOpenCount === 0) {
       this.pending.clear();
-      this.unsubscribe();
-      this.unsubscribe = null;
+      this.dropSubscriptions();
     }
+  }
+
+  private dropSubscriptions(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
   }
 }

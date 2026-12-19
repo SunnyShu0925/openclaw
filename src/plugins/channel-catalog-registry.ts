@@ -1,10 +1,19 @@
-// Maintains channel catalog entries advertised by plugins.
 import { normalizeOptionalString as resolveOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
+import {
+  getCurrentPluginMetadataSnapshotState,
+  getGatewayPluginMetadataSnapshot,
+} from "./current-plugin-metadata-state.js";
 import { discoverOpenClawPlugins, type PluginDiscoveryResult } from "./discovery.js";
 import { loadInstalledPluginIndexInstallRecordsSync } from "./installed-plugin-index-record-reader.js";
+import { resolveInstalledPluginIndexStorePath } from "./installed-plugin-index-store-path.js";
+import { resolvePluginTrust } from "./installed-plugin-record-match.js";
 import type { PluginPackageChannel, PluginPackageInstall } from "./manifest.js";
+import { resolvePluginMetadataEnvFingerprint } from "./plugin-metadata-env.js";
 import type { PluginOrigin } from "./plugin-origin.types.js";
+
+const log = createSubsystemLogger("plugins/channel-catalog");
 
 export type PluginChannelCatalogEntry = {
   pluginId: string;
@@ -14,33 +23,32 @@ export type PluginChannelCatalogEntry = {
   rootDir: string;
   channel: PluginPackageChannel;
   install?: PluginPackageInstall;
+  trustedOfficialInstall?: boolean;
+};
+
+type ChannelCatalogParams = {
+  origin?: PluginOrigin;
+  workspaceDir?: string;
+  env?: NodeJS.ProcessEnv;
+  extraPaths?: string[];
+  installRecords?: Record<string, PluginInstallRecord>;
+  discovery?: PluginDiscoveryResult;
 };
 
 export function listChannelCatalogEntries(
-  params: {
-    origin?: PluginOrigin;
-    workspaceDir?: string;
-    env?: NodeJS.ProcessEnv;
-    extraPaths?: string[];
-    /**
-     * Optional override.  When omitted and `origin !== "bundled"`, the persisted
-     * plugin install ledger is loaded synchronously so that npm-installed
-     * channels stored outside the discovery roots are visible to the catalog.
-     * Bundled-only callers skip the load to avoid the disk read.
-     */
-    installRecords?: Record<string, PluginInstallRecord>;
-    discovery?: PluginDiscoveryResult;
-  } = {},
+  params: ChannelCatalogParams = {},
 ): PluginChannelCatalogEntry[] {
-  const installRecords = resolveInstallRecords(params);
-  const discovery =
-    params.discovery ??
-    discoverOpenClawPlugins({
+  let discovery = params.discovery;
+  const installRecords =
+    params.installRecords ?? (discovery ? undefined : resolveInstallRecords(params));
+  if (!discovery) {
+    discovery = discoverOpenClawPlugins({
       workspaceDir: params.workspaceDir,
       env: params.env,
       extraPaths: params.extraPaths,
       ...(installRecords && Object.keys(installRecords).length > 0 ? { installRecords } : {}),
     });
+  }
   return discovery.candidates.flatMap((candidate) => {
     if (params.origin && candidate.origin !== params.origin) {
       return [];
@@ -49,13 +57,26 @@ export function listChannelCatalogEntries(
     if (!channel?.id) {
       return [];
     }
-    const pluginId = resolveChannelCatalogPluginId(candidate);
+    const pluginId =
+      resolveOptionalString(candidate.bundledManifest?.id) ??
+      resolveOptionalString(candidate.bundledManifestId) ??
+      resolveOptionalString(candidate.packageManifest?.plugin?.id) ??
+      resolveOptionalString(candidate.idHint);
     if (!pluginId) {
       return [];
     }
+    const trusted =
+      installRecords &&
+      resolvePluginTrust({
+        candidate,
+        installRecords,
+        env: params.env ?? process.env,
+        registryPath: resolveInstalledPluginIndexStorePath({ env: params.env }),
+      }).reason === "trusted-official";
     return [
       {
         pluginId,
+        ...(trusted ? { trustedOfficialInstall: true } : {}),
         origin: candidate.origin,
         packageName: candidate.packageName,
         workspaceDir: candidate.workspaceDir,
@@ -69,31 +90,27 @@ export function listChannelCatalogEntries(
   });
 }
 
-function resolveChannelCatalogPluginId(
-  candidate: PluginDiscoveryResult["candidates"][number],
-): string | undefined {
-  return (
-    resolveOptionalString(candidate.bundledManifest?.id) ??
-    resolveOptionalString(candidate.bundledManifestId) ??
-    resolveOptionalString(candidate.packageManifest?.plugin?.id) ??
-    resolveOptionalString(candidate.idHint)
-  );
-}
-
-function resolveInstallRecords(params: {
-  origin?: PluginOrigin;
-  env?: NodeJS.ProcessEnv;
-  installRecords?: Record<string, PluginInstallRecord>;
-}): Record<string, PluginInstallRecord> | undefined {
-  if (params.installRecords) {
+function resolveInstallRecords(
+  params: ChannelCatalogParams,
+): Record<string, PluginInstallRecord> | undefined {
+  if (params.installRecords || params.origin === "bundled") {
     return params.installRecords;
   }
-  if (params.origin === "bundled") {
-    return undefined;
+  const snapshot = getGatewayPluginMetadataSnapshot();
+  if (
+    snapshot &&
+    getCurrentPluginMetadataSnapshotState().envFingerprint ===
+      resolvePluginMetadataEnvFingerprint(params.env)
+  ) {
+    return snapshot.index.installRecords;
   }
   try {
     return loadInstalledPluginIndexInstallRecordsSync(params.env ? { env: params.env } : {});
-  } catch {
+  } catch (error) {
+    log.warn(
+      "Channel catalog could not load plugin installation records; installed channels may be missing. Run openclaw doctor to inspect plugin state.",
+      { error },
+    );
     return undefined;
   }
 }

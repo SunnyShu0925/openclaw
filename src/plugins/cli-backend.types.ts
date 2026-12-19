@@ -1,7 +1,53 @@
-/** Type contracts for plugin-owned CLI backend integrations. */
-import type { CliBackendConfig } from "../config/types.js";
+import type { ModelThinkingLevel } from "@openclaw/llm-core/types";
+import type { NormalizedUsage } from "../agents/usage.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { ContextEngineHostCapability } from "../context-engine/types.js";
+import type { CliBackendTurnStatus } from "./cli-backend-turn-status.types.js";
+
+type CliBackendNoOutputWatchdog = {
+  noOutputTimeoutRatio?: number;
+  minMs?: number;
+  maxMs?: number;
+};
+
+export type CliBackendConfig = {
+  command: string;
+  args?: string[];
+  output?: "json" | "text" | "jsonl";
+  resumeOutput?: "json" | "text" | "jsonl";
+  jsonlDialect?: "claude-stream-json" | "gemini-stream-json";
+  liveSession?: "claude-stdio";
+  input?: "arg" | "stdin";
+  maxPromptArgChars?: number;
+  env?: Record<string, string>;
+  clearEnv?: string[];
+  modelArg?: string;
+  modelAliases?: Record<string, string>;
+  sessionArgs?: string[];
+  resumeArgs?: string[];
+  forkArg?: string;
+  resumeAtArg?: string;
+  sessionMode?: "always" | "existing" | "none";
+  sessionIdFields?: string[];
+  systemPromptArg?: string;
+  systemPromptFileArg?: string;
+  systemPromptFileConfigArg?: string;
+  systemPromptFileConfigKey?: string;
+  systemPromptMode?: "append" | "replace";
+  systemPromptWhen?: "first" | "always" | "never";
+  imageArg?: string;
+  imageMode?: "repeat" | "list";
+  imagePathScope?: "temp" | "workspace";
+  serialize?: boolean;
+  reseedFromRawTranscriptWhenUncompacted?: boolean;
+  freshSessionRecovery?: "replace-binding" | "invalidated-only";
+  reliability?: {
+    watchdog?: {
+      fresh?: CliBackendNoOutputWatchdog;
+      resume?: CliBackendNoOutputWatchdog;
+    };
+  };
+};
 
 export type PluginTextReplacement = {
   from: string | RegExp;
@@ -9,9 +55,7 @@ export type PluginTextReplacement = {
 };
 
 export type PluginTextTransforms = {
-  /** Rewrites applied to outbound prompt text before provider/CLI transport. */
   input?: PluginTextReplacement[];
-  /** Rewrites applied to inbound assistant text before OpenClaw consumes it. */
   output?: PluginTextReplacement[];
 };
 
@@ -26,42 +70,189 @@ export type CliBackendPrepareExecutionContext = {
   agentDir?: string;
   provider: string;
   modelId: string;
+  contextWindow?: string;
+  contextTokenBudget?: number;
+  thinkingLevel?: CliBackendThinkingLevel;
   authProfileId?: string;
   executionMode?: CliBackendExecutionMode;
+  toolAvailability?: CliBackendToolAvailability;
+  env?: Readonly<Record<string, string>>;
 };
 
 export type CliBackendPreparedExecution = {
   env?: Record<string, string>;
   clearEnv?: string[];
-  /**
-   * Backend-owned staging that must run after the core CLI queue admits the turn.
-   * Use this for mutable per-profile CLI homes that the launched process also owns.
-   */
   beforeExecution?: () => Promise<void>;
   cleanup?: () => Promise<void>;
+  toolAvailabilityEnforced?: true;
+  /** @deprecated Use executeV2 to receive host-owned native worktree admission. */
+  execute?: CliBackendExecute;
+  executeV2?: CliBackendExecuteV2;
 };
 
-export type CliBackendThinkingLevel =
-  | "off"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "adaptive"
-  | "max";
+export type CliBackendThinkingLevel = ModelThinkingLevel | "adaptive";
 
 export type CliBackendExecutionMode = "agent" | "side-question";
 
-export type CliBackendResolveExecutionArgsContext = {
-  config?: OpenClawConfig;
-  workspaceDir: string;
-  provider: string;
+export type CliBackendToolAvailability = {
+  native: readonly string[];
+  discovery?: readonly string[];
+  openClaw: readonly string[];
+};
+
+export type CliBackendToolPermissionRequest = {
+  cwd?: string;
+  toolName: string;
+  toolInput: Record<string, unknown>;
+  toolCallId?: string;
+  abortSignal?: AbortSignal;
+};
+
+export type CliBackendToolPermissionResult =
+  | { behavior: "allow"; updatedInput: Record<string, unknown> }
+  | { behavior: "deny"; message: string };
+
+export type CliBackendUserInputOption = {
+  label: string;
+  description?: string;
+};
+
+export type CliBackendUserInputQuestion = {
+  id: string;
+  header: string;
+  question: string;
+  multiSelect?: boolean;
+  isOther?: boolean;
+  options?: readonly CliBackendUserInputOption[] | null;
+};
+
+export type CliBackendUserInputRequest = {
+  toolName: string;
+  questions: readonly CliBackendUserInputQuestion[];
+  intro?: string;
+  toolCallId?: string;
+  abortSignal?: AbortSignal;
+};
+
+export type CliBackendUserInputResult =
+  | { status: "answered"; answers: Record<string, string[]> }
+  | { status: "cancelled"; message: string };
+
+export type CliBackendLiveSessionCloseReason =
+  | "idle"
+  | "restart"
+  | "abort"
+  | "mcp-capture-rotation";
+
+export type CliBackendLiveSessionHandle = {
+  generation: string;
+  fingerprint: string;
+  isIdle(): boolean;
+  close(reason: CliBackendLiveSessionCloseReason, error?: unknown): void;
+  waitForExit(): Promise<void>;
+};
+
+export type CliBackendLiveSessionCapability = {
+  fingerprint: string;
+  current(): CliBackendLiveSessionHandle | undefined;
+  restart(): Promise<void>;
+  register(handle: CliBackendLiveSessionHandle): void;
+  activate(handle: CliBackendLiveSessionHandle): void;
+  remove(handle: CliBackendLiveSessionHandle): void;
+};
+
+export type CliBackendMessageInjection = {
+  isAvailable(): boolean;
+  acceptsImages?: boolean;
+  queueMessage(
+    text: string,
+    withCurrent: (submit: () => void) => Promise<void>,
+    options?: Pick<CliBackendExecuteContext, "promptOrigin" | "promptContext"> & {
+      images?: readonly CliBackendInputImage[];
+    },
+  ): Promise<void | { cliSessionId: string; externalId: string }>;
+};
+
+export type CliBackendInputImage = {
+  data: string;
+  mimeType: string;
+};
+
+export type CliBackendTurnInterrupt = {
+  interrupt(reason: "yield" | "source_reply"): Promise<void>;
+};
+
+export type CliBackendPromptContext = {
+  prependContext?: string;
+  appendContext?: string;
+  forkInputImages?: readonly CliBackendInputImage[];
+};
+
+/** @deprecated Register executeV2 and accept CliBackendExecuteContextV2. */
+export type CliBackendExecuteContext = {
+  command: string;
+  argv0?: string;
+  args: readonly string[];
+  cwd: string;
+  env: Record<string, string>;
+  prompt: string;
+  images?: readonly CliBackendInputImage[];
+  promptContext?: CliBackendPromptContext;
+  promptOrigin?: "host";
   modelId: string;
-  authProfileId?: string;
-  thinkingLevel?: CliBackendThinkingLevel;
-  executionMode?: CliBackendExecutionMode;
+  systemPrompt: string;
+  sessionId?: string;
   useResume: boolean;
+  abortSignal?: AbortSignal;
+  assertCurrent?: () => void;
+  timeoutMs: number;
+  executionMode?: CliBackendExecutionMode;
+  toolAvailability?: CliBackendToolAvailability;
+  liveSession?: CliBackendLiveSessionCapability;
+  registerMessageInjection?: (injection: CliBackendMessageInjection) => void;
+  registerTurnInterrupt?: (interrupt: CliBackendTurnInterrupt) => void;
+  registerTurnStatus?: (status: CliBackendTurnStatus) => void;
+  requestToolPermission: (
+    request: CliBackendToolPermissionRequest,
+  ) => Promise<CliBackendToolPermissionResult>;
+  requestUserInput: (request: CliBackendUserInputRequest) => Promise<CliBackendUserInputResult>;
+};
+
+export type CliBackendWorktreeCapability = Readonly<{
+  create(request: {
+    name: string;
+    repository: string;
+    signal?: AbortSignal;
+  }): Promise<{ path: string }>;
+  remove(request: { path: string; signal?: AbortSignal }): Promise<{ removed: boolean }>;
+  bindMcpToolCall(request: {
+    cwd: string;
+    input: Record<string, unknown>;
+  }): Promise<Record<string, unknown>>;
+}>;
+
+export type CliBackendExecuteContextV2 = CliBackendExecuteContext & {
+  worktrees: CliBackendWorktreeCapability;
+};
+
+export type CliBackendExecuteV2 = (
+  context: CliBackendExecuteContextV2,
+) => AsyncIterable<Record<string, unknown>>;
+
+/** @deprecated Register executeV2 and accept CliBackendExecuteContextV2. */
+export type CliBackendExecute = (
+  context: CliBackendExecuteContext,
+) => AsyncIterable<Record<string, unknown>>;
+
+export type CliBackendResolveExecutionArgsContext = Omit<
+  CliBackendPrepareExecutionContext,
+  "agentDir" | "contextWindow" | "contextTokenBudget" | "env"
+> & {
+  agentId?: string;
+  fastMode?: boolean;
+  hostOwnedTools?: readonly string[];
+  useResume: boolean;
+  controlOperation?: "compact";
   baseArgs: readonly string[];
 };
 
@@ -69,11 +260,82 @@ export type CliBackendResolveExecutionArgs = (
   ctx: CliBackendResolveExecutionArgsContext,
 ) => readonly string[] | null | undefined;
 
+type CliBackendResolveModelIdContext = {
+  modelId: string;
+  contextWindow?: string;
+};
+
+export type CliBackendJsonlUsage = Pick<
+  NormalizedUsage,
+  "input" | "output" | "cacheRead" | "cacheWrite" | "cacheWrite1h" | "total"
+>;
+
+export type CliBackendParsedJsonlEvent =
+  | { kind: "text"; text: string }
+  | { kind: "thinking"; text: string }
+  | {
+      kind: "toolStart";
+      toolCallId: string;
+      name: string;
+      args?: Record<string, unknown>;
+    }
+  | {
+      kind: "toolResult";
+      toolCallId: string;
+      name?: string;
+      isError?: boolean;
+      result?: unknown;
+    }
+  | {
+      kind: "result";
+      text?: string;
+      sessionId?: string;
+      usage?: CliBackendJsonlUsage;
+      errorText?: string;
+    }
+  | { kind: "sessionId"; sessionId: string };
+
+export type CliBackendParseJsonlEventContext = {
+  backendId: string;
+  backend: Readonly<CliBackendConfig>;
+};
+
+export type CliBackendParseJsonlEvent = (
+  line: string,
+  ctx: CliBackendParseJsonlEventContext,
+) => CliBackendParsedJsonlEvent | readonly CliBackendParsedJsonlEvent[] | null | undefined;
+
+export type CliCompactionMeasurement = {
+  trigger?: "auto" | "manual";
+  tokensBefore?: number;
+  tokensAfter?: number;
+};
+
+export type CliBackendParsedJsonlLifecycleEvent =
+  | { kind: "compaction"; phase: "start" }
+  | ({ kind: "compaction"; phase: "end"; completed: boolean } & CliCompactionMeasurement);
+
+export type CliBackendParseJsonlLifecycleEvent = (
+  line: string,
+  ctx: CliBackendParseJsonlEventContext,
+) =>
+  | CliBackendParsedJsonlLifecycleEvent
+  | readonly CliBackendParsedJsonlLifecycleEvent[]
+  | null
+  | undefined;
+
 export type CliBackendAuthEpochMode = "combined" | "profile-only";
 
-export type CliBackendNativeToolMode = "none" | "always-on";
+export type CliBackendNativeToolMode = "none" | "always-on" | "selectable";
+
+export type CliBackendToolAvailabilityEnforcement = "execution-args" | "prepare-execution";
 
 export type CliBackendSideQuestionToolMode = "disabled";
+
+type CliBackendExactToolAvailabilityVersionPolicy = Readonly<{
+  stableMinimum: string;
+  prereleaseMinimums?: Readonly<Record<string, string>>;
+}>;
 
 export type CliBackendNormalizeConfigContext = {
   config?: OpenClawConfig;
@@ -81,30 +343,35 @@ export type CliBackendNormalizeConfigContext = {
   agentId?: string;
 };
 
-/** Plugin-owned CLI backend defaults used by the text-only CLI runner. */
-export type CliBackendPlugin = {
-  /** Provider id used in model refs, for example `claude-cli/opus`. */
+export type CliBackendRuntimeArtifactPolicy = Readonly<{
+  kind: "bundled-package-tree";
+  packageName: string;
+  entrypoint: "command";
+  exactToolAvailabilityVersionPolicy?: CliBackendExactToolAvailabilityVersionPolicy;
+  nativeExecutableNames?: readonly string[];
+}>;
+
+type CliCompactionValidation =
+  | { ok: true; compacted?: boolean; resumeCheckpointId?: string | null; reason?: string }
+  | { ok: false; reason: string };
+
+type CliBackendManualCompaction = Readonly<{
+  buildPrompt: (customInstructions?: string) => string;
+  input: "arg" | "stdin";
+  systemPromptFileArg?: string;
+  validateOutput: (rawOutput: string) => CliCompactionValidation;
+  createJsonlValidator?: () => {
+    observeLine: (line: string) => void;
+    finish: () => CliCompactionValidation;
+  };
+}>;
+
+type CliBackendPluginBase = {
   id: string;
-  /** Canonical model provider whose models this CLI backend can execute. */
   modelProvider?: string;
-  /** Default backend config before user overrides from `agents.defaults.cliBackends`. */
   config: CliBackendConfig;
-  /**
-   * Context-engine host capabilities provided by this backend when it is
-   * driven through the generic CLI runner.
-   */
   contextEngineHostCapabilities?: readonly ContextEngineHostCapability[];
-  /**
-   * Backend-owned compaction for non-harness CLI sessions.
-   * Set only when the backend bounds its own transcript and persists resumable state.
-   */
-  ownsNativeCompaction?: boolean;
-  /**
-   * Optional live-smoke metadata owned by the backend plugin.
-   *
-   * Keep provider-specific test wiring here instead of scattering it across
-   * Docker wrappers, docs, and gateway live tests.
-   */
+  subscriptionAuthDispatch?: boolean;
   liveTest?: {
     defaultModelRef?: string;
     defaultImageProbe?: boolean;
@@ -114,38 +381,13 @@ export type CliBackendPlugin = {
       binaryName?: string;
     };
   };
-  /**
-   * Whether OpenClaw should inject bundle MCP config for this backend.
-   *
-   * Keep this opt-in. Only backends that explicitly consume OpenClaw's bundle
-   * MCP bridge should enable it.
-   */
+  runtimeArtifact?: CliBackendRuntimeArtifactPolicy;
   bundleMcp?: boolean;
-  /**
-   * Provider-owned bundle MCP integration strategy.
-   *
-   * Different CLIs wire MCP through different surfaces:
-   * - Claude: `--strict-mcp-config --mcp-config`
-   * - Codex: `-c mcp_servers=...`
-   * - Gemini: system-level `settings.json`
-   */
   bundleMcpMode?: CliBundleMcpMode;
-  /**
-   * Optional config normalizer applied after user overrides merge.
-   *
-   * Use this for backend-specific compatibility rewrites when old config
-   * shapes need to stay working.
-   */
   normalizeConfig?: (
     config: CliBackendConfig,
     context?: CliBackendNormalizeConfigContext,
   ) => CliBackendConfig;
-  /**
-   * Backend-owned final system-prompt transform.
-   *
-   * Use this for tiny CLI-specific compatibility rewrites without replacing
-   * the generic CLI runner or prompt builder.
-   */
   transformSystemPrompt?: (ctx: {
     config?: OpenClawConfig;
     workspaceDir?: string;
@@ -154,36 +396,12 @@ export type CliBackendPlugin = {
     modelDisplay: string;
     agentId?: string;
     systemPrompt: string;
+    openClawMcpToolNames?: readonly string[];
   }) => string | null | undefined;
-  /**
-   * Backend-owned bidirectional text replacements.
-   *
-   * `input` applies to the system prompt and user prompt passed to the CLI.
-   * `output` applies to parsed/streamed assistant text from the CLI.
-   */
   textTransforms?: PluginTextTransforms;
-  /**
-   * Preferred auth-profile id when the caller did not explicitly lock one.
-   *
-   * Use this when the backend should consume a canonical OpenClaw auth profile
-   * rather than ambient host auth by default.
-   */
   defaultAuthProfileId?: string;
-  /**
-   * Session/auth epoch source policy.
-   *
-   * `combined` keeps the legacy "host credential + auth profile" fingerprint.
-   * `profile-only` treats the selected OpenClaw auth profile as the sole auth
-   * owner for session invalidation when one is present.
-   */
   authEpochMode?: CliBackendAuthEpochMode;
-  /**
-   * Backend-owned execution bridge.
-   *
-   * Use this on async run paths when the backend needs a generated auth/config
-   * bridge (for example a private CLI home directory) without teaching the core
-   * runner about provider-specific file formats.
-   */
+  autoSelectAuthProfile?: boolean;
   prepareExecution?: (
     ctx: CliBackendPrepareExecutionContext,
   ) =>
@@ -191,27 +409,46 @@ export type CliBackendPlugin = {
     | CliBackendPreparedExecution
     | null
     | undefined;
-  /**
-   * Backend-owned per-run argv rewrite.
-   *
-   * Use this for request-scoped CLI dialect flags that should not be modeled
-   * as static config, such as mapping OpenClaw thinking levels to a backend's
-   * native effort flag.
-   */
   resolveExecutionArgs?: CliBackendResolveExecutionArgs;
-  /**
-   * Whether this CLI backend can expose native tools outside OpenClaw's tool
-   * catalog. Backends that cannot provide a true no-tools mode must mark
-   * themselves as `always-on` so callers that require disabled tools fail
-   * closed instead of launching a native harness.
-   */
+  encodeInput?: (input: { prompt: string; images: readonly CliBackendInputImage[] }) =>
+    | {
+        stdin: string;
+        args: readonly string[];
+        output?: CliBackendConfig["output"];
+      }
+    | undefined;
+  validateExecution?: (input: {
+    command: string;
+    leadingArgv: readonly string[];
+    args?: readonly string[];
+    cwd: string;
+    env: Record<string, string | undefined>;
+    abortSignal?: AbortSignal;
+  }) => Promise<void>;
+  resolveModelId?: (ctx: CliBackendResolveModelIdContext) => string;
+  toolAvailabilityEnforcement?: CliBackendToolAvailabilityEnforcement;
+  projectNativeToolAuthority?: (nativeTools: readonly string[]) => readonly string[];
+  nativeToolSearch?: string;
+  resolveManagedNativeTools?: (ctx: {
+    config?: OpenClawConfig;
+    agentId: string;
+  }) => readonly string[];
+  parseJsonlEvent?: CliBackendParseJsonlEvent;
+  classifyErrorCode?: (message: string) => string | undefined;
+  parseJsonlLifecycleEvent?: CliBackendParseJsonlLifecycleEvent;
   nativeToolMode?: CliBackendNativeToolMode;
-  /**
-   * Side-question native tool behavior.
-   *
-   * Set to `disabled` only when `executionMode: "side-question"` reliably
-   * launches the CLI without native tools, even if normal agent turns expose
-   * backend-owned tools.
-   */
+  hostOwnedTools?: readonly string[];
   sideQuestionToolMode?: CliBackendSideQuestionToolMode;
 };
+
+type CliBackendNativeCompactionContract =
+  | {
+      ownsNativeCompaction: true;
+      manualCompaction?: CliBackendManualCompaction;
+    }
+  | {
+      ownsNativeCompaction?: boolean;
+      manualCompaction?: never;
+    };
+
+export type CliBackendPlugin = CliBackendPluginBase & CliBackendNativeCompactionContract;

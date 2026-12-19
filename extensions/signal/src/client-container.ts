@@ -1,62 +1,38 @@
-/**
- * Signal client for bbernhard/signal-cli-rest-api container.
- * Uses WebSocket for receiving messages and REST API for sending.
- *
- * This is a separate implementation from client.ts (native signal-cli)
- * to keep the two modes cleanly isolated.
- */
-
-import fs from "node:fs/promises";
-import nodePath from "node:path";
-import { resolveFetch } from "openclaw/plugin-sdk/fetch-runtime";
-import { detectMime, parseMediaContentLength } from "openclaw/plugin-sdk/media-runtime";
+import { coerceErrorMessage, toErrorObject } from "openclaw/plugin-sdk/error-runtime";
+import { captureEffectAuthority, resolveFetch } from "openclaw/plugin-sdk/fetch-runtime";
 import {
+  detectMime,
+  extractOriginalFilename,
+  parseMediaContentLength,
+} from "openclaw/plugin-sdk/media-runtime";
+import {
+  asNonNegativeFiniteNumber,
+  asPositiveFiniteNumber,
   parseStrictNonNegativeInteger,
+  resolvePositiveTimerTimeoutMs,
   resolveTimerTimeoutMs,
 } from "openclaw/plugin-sdk/number-runtime";
 import {
-  readProviderTextResponse,
-  readResponseTextLimited,
-} from "openclaw/plugin-sdk/provider-http";
-import { readResponseWithLimit } from "openclaw/plugin-sdk/response-limit-runtime";
-import WebSocket from "ws";
+  readResponseTextPrefix,
+  readResponseWithLimit,
+} from "openclaw/plugin-sdk/response-limit-runtime";
+import { readRegularFile } from "openclaw/plugin-sdk/security-runtime";
+import { startWebSocketKeepalive, WebSocket } from "openclaw/plugin-sdk/websocket-runtime";
+import type { SignalRpcOptions } from "./client-types.js";
+import type { SignalReceivePayload } from "./monitor/event-handler.types.js";
 
-export type ContainerRpcOptions = {
-  baseUrl: string;
-  timeoutMs?: number;
-  maxResponseBytes?: number;
-};
-
-export type ContainerWebSocketMessage = {
-  envelope?: {
-    syncMessage?: unknown;
-    dataMessage?: {
-      message?: string;
-      groupInfo?: { groupId?: string; groupName?: string };
-      attachments?: Array<{
-        id?: string;
-        contentType?: string;
-        filename?: string;
-        size?: number;
-      }>;
-      quote?: { text?: string };
-      reaction?: unknown;
-    };
-    editMessage?: { dataMessage?: unknown };
-    reactionMessage?: unknown;
-    sourceNumber?: string;
-    sourceUuid?: string;
-    sourceName?: string;
-    timestamp?: number;
-  };
-  exception?: { message?: string };
+type ContainerRpcOptions = SignalRpcOptions & {
+  maxAttachmentBytes?: number;
 };
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_ATTACHMENT_RESPONSE_MAX_BYTES = 1_048_576;
-// Receive envelopes contain JSON metadata; attachment bytes are fetched separately.
-// Keep the ws pre-buffer limit narrow so a container cannot force 100 MiB frames.
-const SIGNAL_CONTAINER_WS_MAX_PAYLOAD_BYTES = 1024 * 1024;
+const SIGNAL_REST_ERROR_RESPONSE_MAX_BYTES = 16 * 1024;
+const SIGNAL_REST_SUCCESS_RESPONSE_MAX_BYTES = 16 * 1024 * 1024;
+const WS_MAX_PAYLOAD = 1024 * 1024;
+const WS_HANDSHAKE_MS = 30_000;
+const WS_SHUTDOWN_DRAIN_TIMEOUT_MS = 1_500;
+const DEFAULT_SIGNAL_CONTAINER_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const CONTAINER_TEXT_STYLE_MARKERS: Record<string, string> = {
   BOLD: "**",
   ITALIC: "*",
@@ -82,51 +58,59 @@ function normalizeBaseUrl(url: string): string {
   return `${parsed.protocol}//${parsed.host}${pathname}`;
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number) {
-  const fetchImpl = resolveFetch();
-  if (!fetchImpl) {
-    throw new Error("fetch is not available");
+class SignalRestTimeoutError extends Error {
+  constructor() {
+    super("Signal REST request timed out");
+    this.name = "SignalRestTimeoutError";
   }
+}
+
+function signalRestRequestTimeoutError(): SignalRestTimeoutError {
+  return new SignalRestTimeoutError();
+}
+
+type SignalRestDeadline = {
+  signal: AbortSignal;
+  timeoutMs: () => number;
+};
+
+async function withSignalRestDeadline<T>(
+  timeoutMs: number,
+  run: (deadline: SignalRestDeadline) => Promise<T>,
+): Promise<T> {
   const safeTimeoutMs = resolveTimerTimeoutMs(timeoutMs, DEFAULT_TIMEOUT_MS);
+  const deadlineAtMs = Date.now() + safeTimeoutMs;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), safeTimeoutMs);
+  const timer = setTimeout(
+    () => controller.abort(signalRestRequestTimeoutError()),
+    safeTimeoutMs,
+  ).unref();
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    return await run({
+      signal: controller.signal,
+      timeoutMs: () => {
+        const remainingMs = deadlineAtMs - Date.now();
+        if (remainingMs <= 0) {
+          throw signalRestRequestTimeoutError();
+        }
+        return Math.max(1, Math.min(safeTimeoutMs, remainingMs));
+      },
+    });
   } finally {
     clearTimeout(timer);
   }
 }
 
-function normalizeMaxResponseBytes(value: number | undefined): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    return DEFAULT_ATTACHMENT_RESPONSE_MAX_BYTES;
-  }
-  return Math.floor(value);
+function signalRestIdleTimeoutError({ chunkTimeoutMs }: { chunkTimeoutMs: number }): Error {
+  return new Error(`Signal REST response body stalled after ${chunkTimeoutMs}ms`);
 }
 
-function readContentLength(res: Response): number | undefined {
-  return parseMediaContentLength(res.headers?.get("content-length") ?? null) ?? undefined;
-}
-
-async function readCappedResponseBuffer(res: Response, maxResponseBytes: number): Promise<Buffer> {
-  const contentLength = readContentLength(res);
-  if (contentLength !== undefined && contentLength > maxResponseBytes) {
-    throw new Error("Signal REST attachment exceeded size limit");
-  }
-  return await readResponseWithLimit(res, maxResponseBytes, {
-    onOverflow: () => new Error("Signal REST attachment exceeded size limit"),
-  });
-}
-
-async function releaseUnreadResponseBody(res: Response | undefined): Promise<void> {
+function releaseUnreadResponseBody(res: Response | undefined): void {
   if (res?.bodyUsed !== true) {
-    await res?.body?.cancel().catch(() => undefined);
+    void res?.body?.cancel().catch(() => undefined);
   }
 }
 
-/**
- * Check if bbernhard container REST API is available.
- */
 export async function containerCheck(
   baseUrl: string,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -135,7 +119,13 @@ export async function containerCheck(
   const normalized = normalizeBaseUrl(baseUrl);
   let res: Response | undefined;
   try {
-    res = await fetchWithTimeout(`${normalized}/v1/about`, { method: "GET" }, timeoutMs);
+    const fetchImpl = resolveFetch();
+    if (!fetchImpl) {
+      throw new Error("fetch is not available");
+    }
+    res = await withSignalRestDeadline(timeoutMs, ({ signal }) =>
+      fetchImpl(`${normalized}/v1/about`, { method: "GET", signal }),
+    );
     if (!res.ok) {
       return { ok: false, status: res.status, error: `HTTP ${res.status}` };
     }
@@ -148,10 +138,10 @@ export async function containerCheck(
     return {
       ok: false,
       status: null,
-      error: err instanceof Error ? err.message : String(err),
+      error: coerceErrorMessage(err),
     };
   } finally {
-    await releaseUnreadResponseBody(res);
+    releaseUnreadResponseBody(res);
   }
 }
 
@@ -168,8 +158,7 @@ function containerReceiveCheck(
     const timer = setTimeout(() => {
       settle({ ok: false, status: null, error: "Signal container receive WebSocket timed out" });
       ws?.terminate();
-    }, safeTimeoutMs);
-    timer.unref?.();
+    }, safeTimeoutMs).unref();
     const settle = (result: { ok: boolean; status?: number | null; error?: string | null }) => {
       if (settled) {
         return;
@@ -179,12 +168,12 @@ function containerReceiveCheck(
       resolve(result);
     };
     try {
-      ws = new WebSocket(wsUrl, { maxPayload: SIGNAL_CONTAINER_WS_MAX_PAYLOAD_BYTES });
+      ws = new WebSocket(wsUrl, { maxPayload: WS_MAX_PAYLOAD });
     } catch (err) {
       settle({
         ok: false,
         status: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: coerceErrorMessage(err),
       });
       return;
     }
@@ -206,7 +195,7 @@ function containerReceiveCheck(
       settle({
         ok: false,
         status: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: coerceErrorMessage(err),
       });
     });
     ws.once("close", (code, reason) => {
@@ -220,15 +209,13 @@ function containerReceiveCheck(
   });
 }
 
-/**
- * Make a REST API request to bbernhard container.
- */
-export async function containerRestRequest<T = unknown>(
+async function containerRestRequest<T = unknown>(
   endpoint: string,
   opts: ContainerRpcOptions,
   method: "GET" | "POST" | "PUT" | "DELETE" = "GET",
   body?: unknown,
 ): Promise<T> {
+  const effect = captureEffectAuthority();
   const baseUrl = normalizeBaseUrl(opts.baseUrl);
   const url = `${baseUrl}${endpoint}`;
 
@@ -241,69 +228,113 @@ export async function containerRestRequest<T = unknown>(
     init.body = JSON.stringify(body);
   }
 
-  const res = await fetchWithTimeout(url, init, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-
-  if (res.status === 204) {
-    return undefined as T;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const bodyIdleTimeoutMs = resolveTimerTimeoutMs(timeoutMs, DEFAULT_TIMEOUT_MS);
+  const fetchImpl = resolveFetch();
+  if (!fetchImpl) {
+    throw new Error("fetch is not available");
   }
 
-  if (!res.ok) {
-    // Bound the error body: signal-cli-rest-api is an untrusted external container,
-    // and a hostile/buggy response must not let an error path buffer an unbounded body.
-    const errorText = await readResponseTextLimited(res).catch(() => "");
-    throw new Error(`Signal REST ${res.status}: ${errorText || res.statusText}`);
-  }
+  return await withSignalRestDeadline(timeoutMs, async ({ signal, timeoutMs: bodyTimeoutMs }) => {
+    const res = await effect.initiate(() => {
+      opts.assertDirectAdapterHandoff?.();
+      return fetchImpl(url, { ...init, signal });
+    });
+    if (res.status === 204) {
+      return undefined as T;
+    }
 
-  // Bound the success body under the shared 16 MiB provider cap before JSON.parse so a
-  // malicious/runaway container response cannot OOM the runtime (send/typing/version all
-  // funnel through here). Reuse the same bounded reader family as the attachment path.
-  const text = await readProviderTextResponse(res, "Signal REST");
-  if (!text) {
-    return undefined as T;
-  }
+    if (!res.ok) {
+      let errorText = "";
+      try {
+        errorText = (
+          await readResponseTextPrefix(res, SIGNAL_REST_ERROR_RESPONSE_MAX_BYTES, {
+            chunkTimeoutMs: bodyIdleTimeoutMs,
+            onIdleTimeout: signalRestIdleTimeoutError,
+            timeoutMs: bodyTimeoutMs,
+            onTimeout: signalRestRequestTimeoutError,
+          })
+        ).text;
+      } catch (error) {
+        if (error instanceof SignalRestTimeoutError) {
+          throw error;
+        }
+      }
+      throw new Error(`Signal REST ${res.status}: ${errorText || res.statusText}`);
+    }
 
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error("Signal REST returned malformed JSON");
-  }
+    const bytes = await readResponseWithLimit(res, SIGNAL_REST_SUCCESS_RESPONSE_MAX_BYTES, {
+      chunkTimeoutMs: bodyIdleTimeoutMs,
+      onIdleTimeout: signalRestIdleTimeoutError,
+      timeoutMs: bodyTimeoutMs,
+      onTimeout: signalRestRequestTimeoutError,
+      onOverflow: ({ maxBytes }) =>
+        new Error(`Signal REST: text response exceeds ${maxBytes} bytes`),
+    });
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    if (!text) {
+      return undefined as T;
+    }
+
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error("Signal REST returned malformed JSON");
+    }
+  });
 }
 
-/**
- * Fetch attachment binary from bbernhard container.
- */
-export async function containerFetchAttachment(
+async function containerFetchAttachment(
   attachmentId: string,
   opts: ContainerRpcOptions,
 ): Promise<Buffer | null> {
   const baseUrl = normalizeBaseUrl(opts.baseUrl);
   const url = `${baseUrl}/v1/attachments/${encodeURIComponent(attachmentId)}`;
-  let res: Response | undefined;
-
-  try {
-    res = await fetchWithTimeout(url, { method: "GET" }, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-
-    if (!res.ok) {
-      return null;
-    }
-
-    return await readCappedResponseBuffer(res, normalizeMaxResponseBytes(opts.maxResponseBytes));
-  } finally {
-    await releaseUnreadResponseBody(res);
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const bodyIdleTimeoutMs = resolveTimerTimeoutMs(timeoutMs, DEFAULT_TIMEOUT_MS);
+  const fetchImpl = resolveFetch();
+  if (!fetchImpl) {
+    throw new Error("fetch is not available");
   }
+
+  return await withSignalRestDeadline(timeoutMs, async ({ signal, timeoutMs: bodyTimeoutMs }) => {
+    let res: Response | undefined;
+    try {
+      const fetched = await fetchImpl(url, { method: "GET", signal });
+      res = fetched;
+
+      if (!fetched.ok) {
+        return null;
+      }
+
+      const maxResponseBytes = Math.floor(
+        asPositiveFiniteNumber(opts.maxResponseBytes) ?? DEFAULT_ATTACHMENT_RESPONSE_MAX_BYTES,
+      );
+      const contentLength = parseMediaContentLength(fetched.headers?.get("content-length") ?? null);
+      if (contentLength !== null && contentLength > maxResponseBytes) {
+        throw new Error("Signal REST attachment exceeded size limit");
+      }
+      return await readResponseWithLimit(fetched, maxResponseBytes, {
+        chunkTimeoutMs: bodyIdleTimeoutMs,
+        onIdleTimeout: ({ chunkTimeoutMs }) =>
+          new Error(`Signal REST attachment response body stalled after ${chunkTimeoutMs}ms`),
+        timeoutMs: bodyTimeoutMs,
+        onTimeout: signalRestRequestTimeoutError,
+        onOverflow: () => new Error("Signal REST attachment exceeded size limit"),
+      });
+    } finally {
+      releaseUnreadResponseBody(res);
+    }
+  });
 }
 
-/**
- * Stream messages using WebSocket from bbernhard container.
- * The Promise resolves when the connection closes (for any reason).
- * The caller (runSignalLoopAdapter) is responsible for reconnection.
- */
 export async function streamContainerEvents(params: {
   baseUrl: string;
   account?: string;
   abortSignal?: AbortSignal;
   timeoutMs?: number;
-  onEvent: (event: ContainerWebSocketMessage) => void;
+  onEvent: (event: SignalReceivePayload) => unknown;
+  onStreamOpen?: () => void;
   logger?: { log?: (msg: string) => void; error?: (msg: string) => void };
 }): Promise<void> {
   const normalized = normalizeBaseUrl(params.baseUrl);
@@ -316,88 +347,131 @@ export async function streamContainerEvents(params: {
 
   return new Promise((resolve, reject) => {
     let ws: WebSocket;
-    let resolved = false;
+    let settled = false;
+    let eventChain = Promise.resolve();
     let abortHandler: (() => void) | undefined;
+    let shutdownDrainTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
-      if (resolved) {
-        return;
+      if (shutdownDrainTimer) {
+        clearTimeout(shutdownDrainTimer);
+        shutdownDrainTimer = undefined;
       }
-      resolved = true;
       if (abortHandler) {
         params.abortSignal?.removeEventListener("abort", abortHandler);
         abortHandler = undefined;
       }
     };
+    const resolveOnce = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const rejectOnce = (error: unknown) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(toErrorObject(error, "Signal WebSocket receive handler failed"));
+    };
 
     try {
-      ws = new WebSocket(wsUrl, { maxPayload: SIGNAL_CONTAINER_WS_MAX_PAYLOAD_BYTES });
+      ws = new WebSocket(wsUrl, {
+        maxPayload: WS_MAX_PAYLOAD,
+        handshakeTimeout: resolvePositiveTimerTimeoutMs(params.timeoutMs, WS_HANDSHAKE_MS),
+      });
     } catch (err) {
-      logError(
-        `[signal-ws] failed to create WebSocket: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      reject(toLintErrorObject(err, "Non-Error rejection"));
+      logError(`[signal-ws] failed to create WebSocket: ${coerceErrorMessage(err)}`);
+      reject(toErrorObject(err, "Non-Error rejection"));
       return;
     }
 
     ws.on("open", () => {
       log("[signal-ws] connected");
+      startWebSocketKeepalive(ws, () => {
+        if (ws.isPaused) {
+          return;
+        }
+        logError("[signal-ws] heartbeat timed out; reconnecting");
+        ws.terminate();
+      });
+      params.onStreamOpen?.();
     });
 
     ws.on("message", (data: Buffer) => {
+      if (settled) {
+        return;
+      }
       try {
         const text = data.toString();
-        const envelope = JSON.parse(text) as ContainerWebSocketMessage;
+        const envelope = JSON.parse(text) as SignalReceivePayload;
         if (envelope) {
-          params.onEvent(envelope);
+          eventChain = eventChain.then(async () => {
+            await params.onEvent(envelope);
+          });
+          void eventChain.catch((err: unknown) => {
+            logError(`[signal-ws] receive handler failed: ${coerceErrorMessage(err)}`);
+            rejectOnce(err);
+            ws.close();
+          });
         }
-      } catch (err) {
-        logError(`[signal-ws] parse error: ${err instanceof Error ? err.message : String(err)}`);
+      } catch {
+        logError("[signal-ws] parse error: invalid JSON frame");
       }
     });
 
     ws.on("error", (err) => {
-      logError(`[signal-ws] error: ${err instanceof Error ? err.message : String(err)}`);
-      // Don't resolve here - the close event will fire next
+      logError(`[signal-ws] error: ${coerceErrorMessage(err)}`);
     });
 
     ws.on("close", (code, reason) => {
       const reasonStr = reason?.toString() || "no reason";
       log(`[signal-ws] closed (code=${code}, reason=${reasonStr})`);
-      cleanup();
-      resolve(); // Let the outer loop handle reconnection
+      void eventChain.then(resolveOnce, rejectOnce);
     });
 
     ws.on("ping", () => {
       log("[signal-ws] ping received");
     });
 
-    ws.on("pong", () => {
-      log("[signal-ws] pong received");
-    });
-
     if (params.abortSignal) {
       abortHandler = () => {
         log("[signal-ws] aborted, closing connection");
-        cleanup();
+        shutdownDrainTimer = setTimeout(() => {
+          logError(
+            "[signal-ws] shutdown timed out draining accepted receive events; messages may be lost",
+          );
+          ws.terminate();
+          resolveOnce();
+        }, WS_SHUTDOWN_DRAIN_TIMEOUT_MS).unref();
         ws.close();
-        resolve();
       };
       params.abortSignal.addEventListener("abort", abortHandler, { once: true });
+      if (params.abortSignal.aborted) {
+        abortHandler();
+      }
     }
   });
 }
 
-/**
- * Convert local file paths to base64 data URIs for the container REST API.
- * The bbernhard container /v2/send only accepts `base64_attachments` (not file paths).
- */
-async function filesToBase64DataUris(filePaths: string[]): Promise<string[]> {
+async function filesToBase64DataUris(
+  filePaths: string[],
+  maxAttachmentBytes: number,
+): Promise<string[]> {
   const results: string[] = [];
+  let remainingBytes = maxAttachmentBytes;
   for (const filePath of filePaths) {
-    const buffer = await fs.readFile(filePath);
+    const { buffer } = await readRegularFile({
+      filePath,
+      maxBytes: remainingBytes,
+    });
+    remainingBytes -= buffer.byteLength;
     const mime = (await detectMime({ buffer, filePath })) ?? "application/octet-stream";
-    const filename = nodePath.basename(filePath);
+    const filename = extractOriginalFilename(filePath).replace(/[,;#]/g, "_");
     const b64 = buffer.toString("base64");
     results.push(`data:${mime};filename=${filename};base64,${b64}`);
   }
@@ -435,8 +509,7 @@ function renderContainerStyledText(
     ...new Set([0, text.length, ...spans.flatMap((span) => [span.start, span.end])]),
   ].toSorted((a, b) => a - b);
   let rendered = "";
-  for (let i = 0; i < positions.length; i += 1) {
-    const pos = positions[i];
+  for (const [index, pos] of positions.entries()) {
     for (const span of spans
       .filter((candidate) => candidate.end === pos)
       .toSorted((a, b) => b.start - a.start)) {
@@ -447,7 +520,7 @@ function renderContainerStyledText(
       .toSorted((a, b) => b.end - a.end)) {
       rendered += span.marker;
     }
-    const next = positions[i + 1];
+    const next = positions[index + 1];
     if (next !== undefined && next > pos) {
       rendered += escapeContainerStyledText(text.slice(pos, next));
     }
@@ -466,168 +539,10 @@ function parseContainerSendTimestamp(raw: unknown): number | undefined {
   return timestamp;
 }
 
-/**
- * Send message via bbernhard container REST API.
- */
-export async function containerSendMessage(params: {
-  baseUrl: string;
-  account: string;
-  recipients: string[];
-  message: string;
-  textStyles?: Array<{ start: number; length: number; style: string }>;
-  attachments?: string[];
-  timeoutMs?: number;
-}): Promise<{ timestamp?: number }> {
-  const payload: Record<string, unknown> = {
-    message: params.message,
-    number: params.account,
-    recipients: params.recipients,
-  };
-
-  if (params.textStyles && params.textStyles.length > 0) {
-    payload.message = renderContainerStyledText(params.message, params.textStyles);
-    payload["text_mode"] = "styled";
-  }
-
-  if (params.attachments && params.attachments.length > 0) {
-    // Container API only accepts base64-encoded attachments, not file paths.
-    payload.base64_attachments = await filesToBase64DataUris(params.attachments);
-  }
-
-  const result = await containerRestRequest<{ timestamp?: unknown }>(
-    "/v2/send",
-    { baseUrl: params.baseUrl, timeoutMs: params.timeoutMs },
-    "POST",
-    payload,
-  );
-
-  const timestamp = parseContainerSendTimestamp(result?.timestamp);
-  return timestamp === undefined ? {} : { timestamp };
-}
-
-/**
- * Send typing indicator via bbernhard container REST API.
- */
-export async function containerSendTyping(params: {
-  baseUrl: string;
-  account: string;
-  recipient: string;
-  stop?: boolean;
-  timeoutMs?: number;
-}): Promise<boolean> {
-  const method = params.stop ? "DELETE" : "PUT";
-  await containerRestRequest(
-    `/v1/typing-indicator/${encodeURIComponent(params.account)}`,
-    { baseUrl: params.baseUrl, timeoutMs: params.timeoutMs },
-    method,
-    { recipient: params.recipient },
-  );
-  return true;
-}
-
-/**
- * Send read receipt via bbernhard container REST API.
- */
-export async function containerSendReceipt(params: {
-  baseUrl: string;
-  account: string;
-  recipient: string;
-  timestamp: number;
-  type?: "read" | "viewed";
-  timeoutMs?: number;
-}): Promise<boolean> {
-  await containerRestRequest(
-    `/v1/receipts/${encodeURIComponent(params.account)}`,
-    { baseUrl: params.baseUrl, timeoutMs: params.timeoutMs },
-    "POST",
-    {
-      recipient: params.recipient,
-      timestamp: params.timestamp,
-      receipt_type: params.type ?? "read",
-    },
-  );
-  return true;
-}
-
-/**
- * Send a reaction to a message via bbernhard container REST API.
- */
-export async function containerSendReaction(params: {
-  baseUrl: string;
-  account: string;
-  recipient: string;
-  emoji: string;
-  targetAuthor: string;
-  targetTimestamp: number;
-  groupId?: string;
-  timeoutMs?: number;
-}): Promise<{ timestamp?: number }> {
-  const payload: Record<string, unknown> = {
-    recipient: params.recipient,
-    reaction: params.emoji,
-    target_author: params.targetAuthor,
-    timestamp: params.targetTimestamp,
-  };
-
-  if (params.groupId) {
-    payload.group_id = params.groupId;
-  }
-
-  const result = await containerRestRequest<{ timestamp?: number }>(
-    `/v1/reactions/${encodeURIComponent(params.account)}`,
-    { baseUrl: params.baseUrl, timeoutMs: params.timeoutMs },
-    "POST",
-    payload,
-  );
-
-  return result ?? {};
-}
-
-/**
- * Remove a reaction from a message via bbernhard container REST API.
- */
-export async function containerRemoveReaction(params: {
-  baseUrl: string;
-  account: string;
-  recipient: string;
-  emoji: string;
-  targetAuthor: string;
-  targetTimestamp: number;
-  groupId?: string;
-  timeoutMs?: number;
-}): Promise<{ timestamp?: number }> {
-  const payload: Record<string, unknown> = {
-    recipient: params.recipient,
-    reaction: params.emoji,
-    target_author: params.targetAuthor,
-    timestamp: params.targetTimestamp,
-  };
-
-  if (params.groupId) {
-    payload.group_id = params.groupId;
-  }
-
-  const result = await containerRestRequest<{ timestamp?: number }>(
-    `/v1/reactions/${encodeURIComponent(params.account)}`,
-    { baseUrl: params.baseUrl, timeoutMs: params.timeoutMs },
-    "DELETE",
-    payload,
-  );
-
-  return result ?? {};
-}
-
-/**
- * Strip the "uuid:" prefix that native signal-cli accepts but the container API rejects.
- */
 function stripUuidPrefix(id: string): string {
   return id.startsWith("uuid:") ? id.slice(5) : id;
 }
 
-/**
- * Convert a group internal_id to the container-expected format.
- * The bbernhard container expects groups as "group.{base64(internal_id)}".
- */
 function formatGroupIdForContainer(groupId: string): string {
   if (groupId.startsWith("group.")) {
     return groupId;
@@ -635,12 +550,6 @@ function formatGroupIdForContainer(groupId: string): string {
   return `group.${Buffer.from(groupId).toString("base64")}`;
 }
 
-/**
- * Drop-in replacement for native signalRpcRequest that translates
- * JSON-RPC method + params into the equivalent container REST API calls.
- * This keeps all container protocol details (uuid: stripping, group ID
- * formatting, base64 attachments, text-style conversion) isolated here.
- */
 export async function containerRpcRequest<T = unknown>(
   method: string,
   params: Record<string, unknown> | undefined,
@@ -663,21 +572,55 @@ export async function containerRpcRequest<T = unknown>(
               : [];
 
       const textStylesRaw = p["text-style"] as string[] | undefined;
-      const textStyles = textStylesRaw?.map((s) => {
+      const textStyles = textStylesRaw?.flatMap((s) => {
         const [start, length, style] = s.split(":");
-        return { start: Number(start), length: Number(length), style };
+        if (start === undefined || length === undefined || style === undefined) {
+          return [];
+        }
+        return [{ start: Number(start), length: Number(length), style }];
       });
 
-      const result = await containerSendMessage({
-        baseUrl: opts.baseUrl,
-        account: (p.account as string) ?? "",
+      const message = (p.message as string) ?? "";
+      const payload: Record<string, unknown> = {
+        message,
+        number: (p.account as string) ?? "",
         recipients: finalRecipients,
-        message: (p.message as string) ?? "",
-        textStyles,
-        attachments: p.attachments as string[] | undefined,
-        timeoutMs: opts.timeoutMs,
-      });
-      return result as T;
+      };
+      if (textStyles?.length) {
+        payload.message = renderContainerStyledText(message, textStyles);
+        payload.text_mode = "styled";
+      }
+      const attachments = p.attachments as string[] | undefined;
+      if (attachments?.length) {
+        const maxAttachmentBytes = Math.floor(
+          asNonNegativeFiniteNumber(opts.maxAttachmentBytes) ??
+            DEFAULT_SIGNAL_CONTAINER_MAX_ATTACHMENT_BYTES,
+        );
+        payload.base64_attachments = await filesToBase64DataUris(attachments, maxAttachmentBytes);
+      }
+      const quoteTimestamp = parseStrictNonNegativeInteger(
+        p.quoteTimestamp ?? p["quote-timestamp"],
+      );
+      const quoteAuthor = p.quoteAuthor ?? p["quote-author"];
+      if (quoteTimestamp !== undefined && typeof quoteAuthor === "string" && quoteAuthor) {
+        const author = stripUuidPrefix(quoteAuthor);
+        if (author) {
+          const quoteMessage = p.quoteMessage ?? p["quote-message"];
+          payload.quote_timestamp = quoteTimestamp;
+          payload.quote_author = author;
+          payload.quote_message = typeof quoteMessage === "string" ? quoteMessage : "";
+        }
+      }
+      type SendResult = { timestamp?: unknown };
+      const result = await containerRestRequest<SendResult | SendResult[]>(
+        "/v2/send",
+        opts,
+        "POST",
+        payload,
+      );
+      const sent = Array.isArray(result) ? result[0] : result;
+      const timestamp = parseContainerSendTimestamp(sent?.timestamp);
+      return (timestamp === undefined ? {} : { timestamp }) as T;
     }
 
     case "sendTyping": {
@@ -685,48 +628,46 @@ export async function containerRpcRequest<T = unknown>(
         (p.recipient as string[] | undefined)?.[0] ??
           ((p.groupId as string | undefined) ? formatGroupIdForContainer(p.groupId as string) : ""),
       );
-      await containerSendTyping({
-        baseUrl: opts.baseUrl,
-        account: (p.account as string) ?? "",
-        recipient,
-        stop: p.stop as boolean | undefined,
-        timeoutMs: opts.timeoutMs,
-      });
+      await containerRestRequest(
+        `/v1/typing-indicator/${encodeURIComponent((p.account as string) ?? "")}`,
+        opts,
+        p.stop ? "DELETE" : "PUT",
+        { recipient },
+      );
       return undefined as T;
     }
 
     case "sendReceipt": {
-      const recipient = stripUuidPrefix((p.recipient as string[] | undefined)?.[0] ?? "");
-      await containerSendReceipt({
-        baseUrl: opts.baseUrl,
-        account: (p.account as string) ?? "",
-        recipient,
-        timestamp: p.targetTimestamp as number,
-        type: p.type as "read" | "viewed" | undefined,
-        timeoutMs: opts.timeoutMs,
-      });
+      await containerRestRequest(
+        `/v1/receipts/${encodeURIComponent((p.account as string) ?? "")}`,
+        opts,
+        "POST",
+        {
+          recipient: stripUuidPrefix((p.recipient as string[] | undefined)?.[0] ?? ""),
+          timestamp: p.targetTimestamp,
+          receipt_type: p.type ?? "read",
+        },
+      );
       return undefined as T;
     }
 
     case "sendReaction": {
       const recipient = stripUuidPrefix((p.recipients as string[] | undefined)?.[0] ?? "");
-      const groupId = (p.groupIds as string[] | undefined)?.[0] ?? undefined;
+      const groupId = (p.groupIds as string[] | undefined)?.[0];
       const formattedGroupId = groupId ? formatGroupIdForContainer(groupId) : undefined;
-      // Container API uses `recipient` for both DMs and groups.
-      // For groups, pass the formatted group ID as recipient.
-      const effectiveRecipient = formattedGroupId || recipient || "";
-      const reactionParams = {
-        baseUrl: opts.baseUrl,
-        account: (p.account as string) ?? "",
-        recipient: effectiveRecipient,
-        emoji: (p.emoji as string) ?? "",
-        targetAuthor: stripUuidPrefix((p.targetAuthor as string) ?? recipient),
-        targetTimestamp: p.targetTimestamp as number,
-        groupId: formattedGroupId,
-        timeoutMs: opts.timeoutMs,
-      };
-      const fn = p.remove ? containerRemoveReaction : containerSendReaction;
-      return (await fn(reactionParams)) as T;
+      const result = await containerRestRequest<{ timestamp?: number }>(
+        `/v1/reactions/${encodeURIComponent((p.account as string) ?? "")}`,
+        opts,
+        p.remove ? "DELETE" : "POST",
+        {
+          recipient: formattedGroupId || recipient || "",
+          reaction: (p.emoji as string) ?? "",
+          target_author: stripUuidPrefix((p.targetAuthor as string) ?? recipient),
+          timestamp: p.targetTimestamp,
+          ...(formattedGroupId ? { group_id: formattedGroupId } : {}),
+        },
+      );
+      return (result ?? {}) as T;
     }
 
     case "getAttachment": {
@@ -736,7 +677,6 @@ export async function containerRpcRequest<T = unknown>(
         timeoutMs: opts.timeoutMs,
         maxResponseBytes: opts.maxResponseBytes,
       });
-      // Convert to native format: { data: base64String }
       if (!buffer) {
         return { data: undefined } as T;
       }
@@ -754,18 +694,4 @@ export async function containerRpcRequest<T = unknown>(
     default:
       throw new Error(`Unsupported container RPC method: ${method}`);
   }
-}
-
-function toLintErrorObject(value: unknown, fallbackMessage: string): Error {
-  if (value instanceof Error) {
-    return value;
-  }
-  if (typeof value === "string") {
-    return new Error(value);
-  }
-  const error = new Error(fallbackMessage, { cause: value });
-  if ((typeof value === "object" && value !== null) || typeof value === "function") {
-    Object.assign(error, value);
-  }
-  return error;
 }

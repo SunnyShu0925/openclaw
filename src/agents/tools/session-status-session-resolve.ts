@@ -1,12 +1,8 @@
-// Status-tool session resolution helpers keep storage lookup out of the tool body.
 import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
 import { resolveSessionEntryCandidateTarget, type SessionEntry } from "../../config/sessions.js";
+import { resolveSessionEntryCandidateTargetForRuntime } from "../../config/sessions/session-accessor.entry.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import {
-  buildAgentMainSessionKey,
-  DEFAULT_AGENT_ID,
-  parseAgentSessionKey,
-} from "../../routing/session-key.js";
+import { buildAgentMainSessionKey, parseAgentSessionKey } from "../../routing/session-key.js";
 import { resolveInternalSessionKey } from "./sessions-helpers.js";
 
 export type ResolvedStatusSessionEntry = {
@@ -15,8 +11,17 @@ export type ResolvedStatusSessionEntry = {
   persisted: boolean;
 };
 
-/** Resolves one status lookup against ordered tool-local session key candidates. */
-export function resolveSessionStatusEntry(params: {
+function projectStatusEntry(
+  resolved: ReturnType<typeof resolveSessionEntryCandidateTarget>,
+): ResolvedStatusSessionEntry | null {
+  if (!resolved) {
+    return null;
+  }
+  const { entry, sessionKey: key, persisted } = resolved;
+  return { entry, key, persisted };
+}
+
+export async function resolveSessionStatusEntry(params: {
   agentId: string;
   alias: string;
   cfg: OpenClawConfig;
@@ -24,7 +29,7 @@ export function resolveSessionStatusEntry(params: {
   keyRaw: string;
   mainKey: string;
   requesterInternalKey?: string;
-}): ResolvedStatusSessionEntry | null {
+}): Promise<ResolvedStatusSessionEntry | null> {
   const keyRaw = params.keyRaw.trim();
   if (!keyRaw) {
     return null;
@@ -33,27 +38,22 @@ export function resolveSessionStatusEntry(params: {
   const internal = resolveInternalSessionKey({
     key: keyRaw,
     alias: params.alias,
-    mainKey: params.mainKey,
     requesterInternalKey: params.requesterInternalKey,
   });
 
   const candidates: string[] = [keyRaw];
   if (!keyRaw.startsWith("agent:")) {
-    candidates.push(`agent:${DEFAULT_AGENT_ID}:${keyRaw}`);
+    candidates.push(`agent:${params.agentId}:${keyRaw}`);
   }
   if (includeAliasFallback && internal !== keyRaw) {
     candidates.push(internal);
-  }
-  if (includeAliasFallback && !keyRaw.startsWith("agent:")) {
-    const agentInternal = `agent:${DEFAULT_AGENT_ID}:${internal}`;
-    const agentRaw = `agent:${DEFAULT_AGENT_ID}:${keyRaw}`;
-    if (agentInternal !== agentRaw) {
-      candidates.push(agentInternal);
+    if (!keyRaw.startsWith("agent:")) {
+      candidates.push(`agent:${params.agentId}:${internal}`);
     }
   }
   if (includeAliasFallback && (keyRaw === "main" || keyRaw === "current")) {
     const defaultMainKey = buildAgentMainSessionKey({
-      agentId: DEFAULT_AGENT_ID,
+      agentId: params.agentId,
       mainKey: params.mainKey,
     });
     if (!candidates.includes(defaultMainKey)) {
@@ -61,21 +61,14 @@ export function resolveSessionStatusEntry(params: {
     }
   }
 
-  const resolved = resolveSessionEntryCandidateTarget({
+  const resolved = await resolveSessionEntryCandidateTargetForRuntime({
     agentId: params.agentId,
     candidateKeys: candidates,
     cfg: params.cfg,
   });
-  return resolved
-    ? {
-        entry: resolved.entry,
-        key: resolved.sessionKey,
-        persisted: resolved.persisted,
-      }
-    : null;
+  return projectStatusEntry(resolved);
 }
 
-/** Maps requester keys into the currently selected agent store's legacy main key shape. */
 export function resolveStoreScopedRequesterKey(params: {
   agentId: string;
   mainKey: string;
@@ -88,14 +81,6 @@ export function resolveStoreScopedRequesterKey(params: {
   return parsed.rest === params.mainKey ? params.mainKey : params.requesterKey;
 }
 
-function synthesizeImplicitCurrentSessionEntry(): SessionEntry {
-  return {
-    sessionId: "",
-    updatedAt: Date.now(),
-  };
-}
-
-/** Returns a synthesized current-session entry without writing it to storage. */
 export function resolveImplicitCurrentSessionFallback(params: {
   agentId: string;
   allowFallback: boolean;
@@ -112,19 +97,12 @@ export function resolveImplicitCurrentSessionFallback(params: {
     cfg: params.cfg,
     fallback: {
       sessionKey: fallbackKey,
-      entry: synthesizeImplicitCurrentSessionEntry(),
+      entry: { sessionId: "", updatedAt: Date.now() },
     },
   });
-  return resolved
-    ? {
-        entry: resolved.entry,
-        key: resolved.sessionKey,
-        persisted: resolved.persisted,
-      }
-    : null;
+  return projectStatusEntry(resolved);
 }
 
-/** Lists policy-key fallbacks for implicit default-account direct status lookups. */
 export function listImplicitDefaultDirectFallbackKeys(params: {
   keyRaw: string;
   mainKey: string;
@@ -139,16 +117,15 @@ export function listImplicitDefaultDirectFallbackKeys(params: {
   }
   const channel = parts[0];
   const peerParts = parts.slice(3);
-  if (!channel || peerParts.length === 0) {
+  if (!channel) {
     return [];
   }
-  const candidates = [
+  return uniqueStrings([
     `agent:${parsed.agentId}:${channel}:direct:${peerParts.join(":")}`,
     buildAgentMainSessionKey({
       agentId: parsed.agentId,
       mainKey: params.mainKey,
     }),
     params.mainKey,
-  ];
-  return uniqueStrings(candidates);
+  ]);
 }

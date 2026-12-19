@@ -1,20 +1,19 @@
-// Lmstudio plugin module implements models.fetch behavior.
 import { createSubsystemLogger } from "openclaw/plugin-sdk/logging-core";
 import { resolveTimerTimeoutMs } from "openclaw/plugin-sdk/number-runtime";
+import { LiveModelCatalogHttpError } from "openclaw/plugin-sdk/provider-catalog-live-runtime";
 import {
   readProviderJsonArrayFieldResponse,
   readProviderJsonResponse,
-  readResponseTextLimited,
+  redactProviderResponseErrorText,
 } from "openclaw/plugin-sdk/provider-http";
 import type { ModelDefinitionConfig } from "openclaw/plugin-sdk/provider-model-shared";
-import { SELF_HOSTED_DEFAULT_COST } from "openclaw/plugin-sdk/provider-setup";
+import { readResponseTextPrefix } from "openclaw/plugin-sdk/response-limit-runtime";
 import { fetchWithSsrFGuard, type SsrFPolicy } from "openclaw/plugin-sdk/ssrf-runtime";
-import { asPositiveSafeInteger } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { asPositiveSafeInteger, isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { LMSTUDIO_DEFAULT_LOAD_CONTEXT_LENGTH } from "./defaults.js";
 import {
-  buildLmstudioModelName,
-  mapLmstudioWireEntry,
-  resolveLmstudioCanonicalModelKey,
+  mapLmstudioWireModels,
+  resolveLmstudioListedModel,
   resolveLmstudioServerBase,
   resolveLoadedContextWindow,
   type LmstudioModelWire,
@@ -23,30 +22,46 @@ import { buildLmstudioAuthHeaders } from "./runtime.js";
 
 const log = createSubsystemLogger("extensions/lmstudio/models");
 const LMSTUDIO_ERROR_BODY_LIMIT_BYTES = 8 * 1024;
+const LMSTUDIO_INVALID_MODEL_LIST_MESSAGE = "LM Studio model list: malformed JSON response";
+
+function redactLmstudioLoadError(value: string, headers: Record<string, string> | undefined) {
+  return redactProviderResponseErrorText(
+    value,
+    Object.fromEntries(
+      Object.entries(headers ?? {})
+        .filter(([name]) => name.toLowerCase() !== "content-type")
+        .map(([name, header]) => [name, header.trim()]),
+    ),
+  );
+}
 
 type LmstudioLoadResponse = {
   status?: string;
+  instance_id?: string;
 };
 
-type LmstudioResolvedModelKeyError = {
-  resolvedModelKey: string;
-};
+export class LmstudioModelLoadError extends Error {
+  readonly requiredContextLength: number | undefined;
 
-type FetchLmstudioModelsResult = {
-  reachable: boolean;
-  status?: number;
-  models: LmstudioModelWire[];
-  error?: unknown;
-};
-
-type DiscoverLmstudioModelsParams = {
-  baseUrl: string;
-  apiKey: string;
-  headers?: Record<string, string>;
-  quiet: boolean;
-  /** Injectable fetch implementation; defaults to the global fetch. */
-  fetchImpl?: typeof fetch;
-};
+  constructor(
+    readonly resolvedModelKey: string,
+    readonly attemptedContextLength: number,
+    smallerInstanceLoaded: boolean,
+    cause: unknown,
+    readonly requestedInstanceId?: string,
+  ) {
+    const requiredContextLength = smallerInstanceLoaded ? attemptedContextLength : undefined;
+    super(
+      requiredContextLength === undefined
+        ? cause instanceof Error
+          ? cause.message
+          : String(cause)
+        : `LM Studio could not load "${resolvedModelKey}" with ${requiredContextLength} context tokens. Wait for loading to finish in LM Studio, then retry, or lower the model's contextTokens.`,
+      { cause },
+    );
+    this.requiredContextLength = requiredContextLength;
+  }
+}
 
 async function fetchLmstudioEndpoint(params: {
   url: string;
@@ -55,58 +70,60 @@ async function fetchLmstudioEndpoint(params: {
   fetchImpl?: typeof fetch;
   ssrfPolicy?: SsrFPolicy;
   auditContext: string;
+  signal?: AbortSignal;
 }): Promise<{ response: Response; release: () => Promise<void> }> {
+  params.signal?.throwIfAborted();
   const timeoutMs = resolveTimerTimeoutMs(params.timeoutMs, 1);
+  let response: Response;
+  let release: () => Promise<void>;
   if (params.ssrfPolicy) {
-    return await fetchWithSsrFGuard({
+    const guarded = await fetchWithSsrFGuard({
       url: params.url,
       init: params.init,
       timeoutMs,
+      signal: params.signal,
       fetchImpl: params.fetchImpl,
       policy: params.ssrfPolicy,
       auditContext: params.auditContext,
     });
-  }
-  const fetchFn = params.fetchImpl ?? fetch;
-  return {
-    response: await fetchFn(params.url, {
+    response = guarded.response;
+    release = guarded.release;
+  } else {
+    const fetchFn = params.fetchImpl ?? fetch;
+    response = await fetchFn(params.url, {
       ...params.init,
-      signal: AbortSignal.timeout(timeoutMs),
-    }),
-    release: async () => {},
+      signal: params.signal
+        ? AbortSignal.any([params.signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs),
+    });
+    release = async () => undefined;
+  }
+  return {
+    response,
+    release: async () => {
+      if (!response.bodyUsed) {
+        void response.body?.cancel().catch(() => undefined);
+      }
+      await release();
+    },
   };
 }
 
-function asLmstudioModelWire(value: unknown): LmstudioModelWire {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error("LM Studio model list: malformed JSON response");
-  }
-  return value as LmstudioModelWire;
-}
-
-function withResolvedLmstudioModelKey(
-  error: unknown,
-  resolvedModelKey: string,
-): Error & LmstudioResolvedModelKeyError {
-  if (error instanceof Error) {
-    return Object.assign(error, { resolvedModelKey });
-  }
-  return Object.assign(new Error(String(error)), {
-    cause: error,
-    resolvedModelKey,
-  });
-}
-
-/** Fetches /api/v1/models and reports transport reachability separately from HTTP status. */
 export async function fetchLmstudioModels(params: {
   baseUrl?: string;
   apiKey?: string;
   headers?: Record<string, string>;
   ssrfPolicy?: SsrFPolicy;
   timeoutMs?: number;
-  /** Injectable fetch implementation; defaults to the global fetch. */
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
-}): Promise<FetchLmstudioModelsResult> {
+}): Promise<{
+  reachable: boolean;
+  status?: number;
+  models: LmstudioModelWire[];
+  invalidModelList?: boolean;
+  error?: unknown;
+}> {
   const baseUrl = resolveLmstudioServerBase(params.baseUrl);
   const timeoutMs = params.timeoutMs ?? 5000;
   try {
@@ -119,6 +136,7 @@ export async function fetchLmstudioModels(params: {
         }),
       },
       timeoutMs,
+      signal: params.signal,
       fetchImpl: params.fetchImpl,
       ssrfPolicy: params.ssrfPolicy,
       auditContext: "lmstudio-model-discovery",
@@ -136,10 +154,32 @@ export async function fetchLmstudioModels(params: {
         "LM Studio model list",
         "models",
       );
+      const validModels = models.filter(
+        (row): row is Record<string, unknown> =>
+          isRecord(row) &&
+          typeof row.key === "string" &&
+          row.key.trim().length > 0 &&
+          (row.display_name == null || typeof row.display_name === "string") &&
+          (row.loaded_instances == null || Array.isArray(row.loaded_instances)),
+      );
+      if (models.length > 0 && validModels.length === 0) {
+        throw new Error(LMSTUDIO_INVALID_MODEL_LIST_MESSAGE);
+      }
       return {
         reachable: true,
         status: response.status,
-        models: models.map(asLmstudioModelWire),
+        models: validModels,
+      };
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== LMSTUDIO_INVALID_MODEL_LIST_MESSAGE) {
+        throw error;
+      }
+      return {
+        reachable: true,
+        status: response.status,
+        models: [],
+        invalidModelList: true,
+        error,
       };
     } finally {
       await release();
@@ -153,10 +193,16 @@ export async function fetchLmstudioModels(params: {
   }
 }
 
-/** Discovers LLM models from LM Studio and maps them to OpenClaw model definitions. */
-export async function discoverLmstudioModels(
-  params: DiscoverLmstudioModelsParams,
-): Promise<ModelDefinitionConfig[]> {
+export async function discoverLmstudioModels(params: {
+  onListedModels?: (models: LmstudioModelWire[]) => void;
+  modelKey?: string;
+  baseUrl: string;
+  apiKey: string;
+  headers?: Record<string, string>;
+  quiet: boolean;
+  discoveryMode?: "strict";
+  fetchImpl?: typeof fetch;
+}): Promise<ModelDefinitionConfig[]> {
   const fetched = await fetchLmstudioModels({
     baseUrl: params.baseUrl,
     apiKey: params.apiKey,
@@ -164,66 +210,84 @@ export async function discoverLmstudioModels(
     fetchImpl: params.fetchImpl,
   });
   const quiet = params.quiet;
-  if (!fetched.reachable) {
-    if (!quiet) {
-      log.debug(`Failed to discover LM Studio models: ${String(fetched.error)}`);
+  if (
+    !fetched.reachable ||
+    fetched.invalidModelList ||
+    (fetched.status !== undefined && fetched.status >= 400)
+  ) {
+    const error =
+      fetched.status === undefined || fetched.invalidModelList
+        ? fetched.error
+        : new LiveModelCatalogHttpError("lmstudio", fetched.status);
+    if (params.discoveryMode === "strict") {
+      throw error;
     }
-    return [];
-  }
-  if (fetched.status !== undefined && fetched.status >= 400) {
     if (!quiet) {
-      log.debug(`Failed to discover LM Studio models: ${fetched.status}`);
-    }
-    return [];
-  }
-  const models = fetched.models;
-  if (models.length === 0) {
-    if (!quiet) {
-      log.debug("No LM Studio models found on local instance");
+      log.debug(`Failed to discover LM Studio models: ${String(error)}`);
     }
     return [];
   }
 
-  return models
-    .map((entry): ModelDefinitionConfig | null => {
-      const base = mapLmstudioWireEntry(entry);
-      if (!base) {
-        return null;
-      }
-      return {
-        id: base.id,
-        // Runtime display: include format/vision/tool-use/loaded tags in the name.
-        name: buildLmstudioModelName(base),
-        reasoning: base.reasoning,
-        input: base.input,
-        cost: SELF_HOSTED_DEFAULT_COST,
-        compat: { ...base.compat, supportsUsageInStreaming: true },
-        contextWindow: base.contextWindow,
-        contextTokens: base.contextTokens,
-        maxTokens: base.maxTokens,
-      };
-    })
-    .filter((entry): entry is ModelDefinitionConfig => entry !== null);
+  params.onListedModels?.(fetched.models);
+  if (params.modelKey !== undefined) {
+    const match = resolveLmstudioListedModel({
+      modelKey: params.modelKey,
+      models: fetched.models.filter((row) => row.type === "llm"),
+    });
+    if (!match) {
+      return [];
+    }
+    // Keep the requested wire ID and isolate its context. A sibling may
+    // be loaded with a much larger window than this instance can consume.
+    return mapLmstudioWireModels(
+      [
+        {
+          ...match.model,
+          key: params.modelKey,
+          loaded_instances: match.instance ? [match.instance] : match.model.loaded_instances,
+        },
+      ],
+      "runtime",
+    );
+  }
+  return mapLmstudioWireModels(fetched.models, "runtime");
 }
 
-/** Ensures a model is loaded in LM Studio before first real inference/embedding call. */
-export async function ensureLmstudioModelLoaded(params: {
+type LmstudioModelLoadParams = {
   baseUrl?: string;
   apiKey?: string;
   headers?: Record<string, string>;
   ssrfPolicy?: SsrFPolicy;
   modelKey: string;
+  preferredInstanceId?: string;
   requestedContextLength?: number;
   timeoutMs?: number;
-  /** Injectable fetch implementation; defaults to the global fetch. */
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
-}): Promise<string> {
+};
+
+export type LmstudioPreparedModel = {
+  modelKey: string;
+  contextLength: number;
+  instanceId?: string;
+  // Distinct from the instance chosen to satisfy the requested context.
+  requestedInstanceId?: string;
+};
+
+export async function ensureLmstudioModelLoaded(params: LmstudioModelLoadParams): Promise<string> {
+  return (await prepareLmstudioModelForInference(params)).modelKey;
+}
+
+export async function prepareLmstudioModelForInference(
+  params: LmstudioModelLoadParams,
+  modelType?: LmstudioModelWire["type"],
+): Promise<LmstudioPreparedModel> {
   const modelKey = params.modelKey.trim();
   if (!modelKey) {
     throw new Error("LM Studio model key is required");
   }
 
-  const timeoutMs = params.timeoutMs ?? 30_000;
+  const timeoutMs = params.timeoutMs ?? 120_000;
   const baseUrl = resolveLmstudioServerBase(params.baseUrl);
   const preflight = await fetchLmstudioModels({
     baseUrl,
@@ -231,19 +295,24 @@ export async function ensureLmstudioModelLoaded(params: {
     headers: params.headers,
     ssrfPolicy: params.ssrfPolicy,
     timeoutMs,
+    signal: params.signal,
     fetchImpl: params.fetchImpl,
   });
-  if (!preflight.reachable) {
+  params.signal?.throwIfAborted();
+  if (!preflight.reachable || preflight.invalidModelList) {
     throw new Error(`LM Studio model discovery failed: ${String(preflight.error)}`);
   }
   if (preflight.status !== undefined && preflight.status >= 400) {
     throw new Error(`LM Studio model discovery failed (${preflight.status})`);
   }
-  const canonicalModelKey = resolveLmstudioCanonicalModelKey({
+  const match = resolveLmstudioListedModel({
     modelKey,
     models: preflight.models,
+    modelType,
   });
-  const matchingModel = preflight.models.find((entry) => entry.key?.trim() === canonicalModelKey);
+  const requestedInstanceId = match?.instance?.id?.trim();
+  const matchingModel = match?.model;
+  const canonicalModelKey = matchingModel?.key?.trim() ?? modelKey;
   const loadedContextWindow = matchingModel ? resolveLoadedContextWindow(matchingModel) : null;
   const advertisedContextLimit = asPositiveSafeInteger(matchingModel?.max_context_length) ?? null;
   const requestedContextLength = asPositiveSafeInteger(params.requestedContextLength) ?? null;
@@ -255,52 +324,94 @@ export async function ensureLmstudioModelLoaded(params: {
           advertisedContextLimit,
         );
   if (loadedContextWindow !== null && loadedContextWindow >= contextLengthForLoad) {
-    return canonicalModelKey;
+    const instances = Array.isArray(matchingModel?.loaded_instances)
+      ? matchingModel.loaded_instances
+      : [];
+    const preferred = params.preferredInstanceId ?? requestedInstanceId;
+    let instanceId: string | undefined;
+    for (const instance of instances) {
+      const id = typeof instance?.id === "string" ? instance.id.trim() : "";
+      if (
+        !id ||
+        (asPositiveSafeInteger(instance?.config?.context_length) ?? 0) < contextLengthForLoad
+      ) {
+        continue;
+      }
+      if (!preferred || id === preferred) {
+        instanceId = id;
+        break;
+      }
+      instanceId ??= id;
+    }
+    return {
+      modelKey: canonicalModelKey,
+      requestedInstanceId,
+      contextLength: contextLengthForLoad,
+      instanceId,
+    };
   }
 
   try {
+    const requestHeaders = buildLmstudioAuthHeaders({
+      apiKey: params.apiKey,
+      headers: params.headers,
+      json: true,
+    });
     const { response, release } = await fetchLmstudioEndpoint({
       url: `${baseUrl}/api/v1/models/load`,
       init: {
         method: "POST",
-        headers: buildLmstudioAuthHeaders({
-          apiKey: params.apiKey,
-          headers: params.headers,
-          json: true,
-        }),
+        headers: requestHeaders,
         body: JSON.stringify({
           model: canonicalModelKey,
-          // Ask LM Studio to load with our default target, capped to the model's own limit.
           context_length: contextLengthForLoad,
         }),
       },
       timeoutMs,
+      signal: params.signal,
       fetchImpl: params.fetchImpl,
       ssrfPolicy: params.ssrfPolicy,
       auditContext: "lmstudio-model-load",
     });
     try {
       if (!response.ok) {
-        const body = await readResponseTextLimited(response, LMSTUDIO_ERROR_BODY_LIMIT_BYTES);
+        const bodyRead = await readResponseTextPrefix(response, LMSTUDIO_ERROR_BODY_LIMIT_BYTES, {
+          chunkTimeoutMs: 10_000,
+        });
+        const detail = bodyRead.truncated
+          ? ""
+          : redactLmstudioLoadError(bodyRead.text, requestHeaders);
         throw new Error(
-          `LM Studio model load failed (${response.status})${body ? `: ${body}` : ""}`,
+          `LM Studio model load failed (${response.status})${detail ? `: ${detail}` : ""}`,
         );
       }
-      // Read the success body through the shared byte-capped reader so a misbehaving
-      // or compromised LM Studio server cannot stream an unbounded JSON payload into
-      // memory before we parse it. Malformed JSON is wrapped with our own label.
       const payload = await readProviderJsonResponse<LmstudioLoadResponse>(
         response,
         "LM Studio model load",
       );
       if (typeof payload.status === "string" && payload.status.toLowerCase() !== "loaded") {
-        throw new Error(`LM Studio model load returned unexpected status: ${payload.status}`);
+        const status = redactLmstudioLoadError(payload.status, requestHeaders);
+        throw new Error(`LM Studio model load returned unexpected status: ${status}`);
       }
+      return {
+        modelKey: canonicalModelKey,
+        requestedInstanceId,
+        contextLength: contextLengthForLoad,
+        instanceId:
+          typeof payload.instance_id === "string"
+            ? payload.instance_id.trim() || undefined
+            : undefined,
+      };
     } finally {
       await release();
     }
   } catch (error) {
-    throw withResolvedLmstudioModelKey(error, canonicalModelKey);
+    throw new LmstudioModelLoadError(
+      canonicalModelKey,
+      contextLengthForLoad,
+      loadedContextWindow !== null,
+      error,
+      requestedInstanceId,
+    );
   }
-  return canonicalModelKey;
 }

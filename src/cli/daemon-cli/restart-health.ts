@@ -1,684 +1,512 @@
-// Restart health probes for gateway service restarts and port listener recovery.
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalString,
-} from "@openclaw/normalization-core/string-coerce";
-import type { PluginHealthErrorSummary } from "../../commands/health.types.js";
-import { createConfigIO } from "../../config/io.js";
+import type { ChildProcess } from "node:child_process";
+import { resolveGatewayStartupTiming } from "../../commands/gateway-startup-timing.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import type { GatewayServiceRuntime } from "../../daemon/service-runtime.js";
+import { resolveGatewayServiceProbeHosts } from "../../daemon/gateway-service-probe-hosts.js";
 import type { GatewayService } from "../../daemon/service.js";
-import { resolveGatewayProbeAuthSafeWithSecretInputs } from "../../gateway/probe-auth.js";
-import { probeGateway } from "../../gateway/probe.js";
-import {
-  classifyPortListener,
-  formatPortDiagnostics,
-  inspectPortUsage,
-  type PortUsage,
-} from "../../infra/ports.js";
-import { killProcessTree } from "../../process/kill-tree.js";
+import { createGatewayCredentialPlan } from "../../gateway/credential-planner.js";
+import { createConfiguredGatewayLocalProbe } from "../../gateway/local-http-probe.js";
+import { classifyPortListener } from "../../infra/ports-format.js";
+import { STARTUP_MIGRATION_LEASE_TTL_MS } from "../../infra/startup-migration-checkpoint.js";
+import { ignoreNonCleanupCommandError } from "../../process/exec-result.js";
+import { resolveCommandProcessSignal } from "../../process/exec-spawn.js";
+import { isPidAlive, isPidDefinitelyDead } from "../../shared/pid-alive.js";
 import { sleep } from "../../utils.js";
+import {
+  GatewayRestartDeadlineError,
+  type GatewayRestartDeadline,
+} from "./restart-health-deadline.js";
+import { inspectGatewayRestart } from "./restart-health-inspect.js";
+import {
+  resolveGatewayRestartProbeContext,
+  type GatewayRestartProbeContext,
+} from "./restart-health-probe.js";
+import {
+  DEFAULT_RESTART_HEALTH_ATTEMPTS,
+  DEFAULT_RESTART_HEALTH_DELAY_MS,
+} from "./restart-health.constants.js";
+import type {
+  GatewayRestartResult,
+  GatewayRestartSnapshot,
+  GatewayRestartWaitOutcome,
+} from "./restart-health.types.js";
+import {
+  allListenersOwnedByRuntimePid,
+  listenerOwnedByRuntimePid,
+} from "./restart-port-ownership.js";
+export { terminateStaleGatewayPids } from "../../infra/restart-stale-pids.js";
+export {
+  formatGatewayRestartFailure,
+  renderGatewayPortHealthDiagnostics,
+  renderRestartDiagnostics,
+} from "./restart-health-diagnostics.js";
+export { waitForGatewayHealthyListener } from "./restart-health-external.js";
+export { inspectGatewayRestart } from "./restart-health-inspect.js";
+export { waitForGatewayHttpReadiness } from "./restart-health-probe.js";
+export {
+  DEFAULT_RESTART_HEALTH_ATTEMPTS,
+  DEFAULT_RESTART_HEALTH_DELAY_MS,
+} from "./restart-health.constants.js";
+export type { GatewayRestartSnapshot } from "./restart-health.types.js";
 
-export const DEFAULT_RESTART_HEALTH_TIMEOUT_MS = 60_000;
-export const DEFAULT_RESTART_HEALTH_DELAY_MS = 500;
-export const DEFAULT_RESTART_HEALTH_ATTEMPTS = Math.ceil(
-  DEFAULT_RESTART_HEALTH_TIMEOUT_MS / DEFAULT_RESTART_HEALTH_DELAY_MS,
-);
 const STOPPED_FREE_EARLY_EXIT_GRACE_MS = 10_000;
 const WINDOWS_STOPPED_FREE_EARLY_EXIT_GRACE_MS = 90_000;
-
-export type GatewayRestartWaitOutcome =
-  | "healthy"
-  | "plugin-errors"
-  | "channel-errors"
-  | "version-mismatch"
-  | "stale-pids"
-  | "stopped-free"
-  | "timeout";
-
-export type GatewayRestartSnapshot = {
-  runtime: GatewayServiceRuntime;
-  portUsage: PortUsage;
-  healthy: boolean;
-  staleGatewayPids: number[];
-  gatewayVersion?: string | null;
-  activatedPluginErrors?: PluginHealthErrorSummary[];
-  channelProbeErrors?: Array<{ id: string; error: string }>;
-  expectedVersion?: string;
-  versionMismatch?: {
-    expected: string;
-    actual: string | null;
-  };
-  waitOutcome?: GatewayRestartWaitOutcome;
-  elapsedMs?: number;
-};
-
-export type GatewayPortHealthSnapshot = {
-  portUsage: PortUsage;
-  healthy: boolean;
-};
-
-type GatewayReachability = {
-  reachable: boolean;
-  gatewayVersion: string | null;
-  activatedPluginErrors: PluginHealthErrorSummary[];
-  channelProbeErrors: Array<{ id: string; error: string }>;
-};
-
-type GatewayRestartProbeAuth = {
-  token?: string;
-  password?: string;
-};
-
-function hasListenerAttributionGap(portUsage: PortUsage): boolean {
-  // lsof/netstat may report a busy port without a PID; keep that distinct from a free port.
-  if (portUsage.status !== "busy" || portUsage.listeners.length > 0) {
-    return false;
-  }
-  if (portUsage.errors?.length) {
-    return true;
-  }
-  return portUsage.hints.some((hint) => hint.includes("process details are unavailable"));
-}
-
-function listenerOwnedByRuntimePid(params: {
-  listener: PortUsage["listeners"][number];
-  runtimePid: number;
-}): boolean {
-  return params.listener.pid === params.runtimePid || params.listener.ppid === params.runtimePid;
-}
-
-function looksLikeAuthClose(code: number | undefined, reason: string | undefined): boolean {
-  if (code !== 1008) {
-    return false;
-  }
-  const normalized = normalizeLowercaseStringOrEmpty(reason);
-  if (!normalized) {
-    return false;
-  }
-  // The restart probe runs against loopback only and only decides restart
-  // liveness, not authorization. Keep this allowlist exact so a local listener
-  // cannot satisfy the health check with broad device/auth-looking text.
-  return (
-    normalized === "auth required" ||
-    normalized === "owner auth required" ||
-    normalized === "connect failed" ||
-    normalized === "device required" ||
-    normalized === "pairing required" ||
-    normalized.startsWith("pairing required:") ||
-    normalized.startsWith("unauthorized: gateway token missing") ||
-    normalized.startsWith("unauthorized: gateway token mismatch") ||
-    normalized.startsWith("unauthorized: gateway token not configured") ||
-    normalized.startsWith("unauthorized: gateway password missing") ||
-    normalized.startsWith("unauthorized: gateway password mismatch") ||
-    normalized.startsWith("unauthorized: gateway password not configured") ||
-    normalized.startsWith("unauthorized: bootstrap token invalid or expired") ||
-    normalized.startsWith("unauthorized: tailscale identity missing") ||
-    normalized.startsWith("unauthorized: tailscale proxy headers missing") ||
-    normalized.startsWith("unauthorized: tailscale identity check failed") ||
-    normalized.startsWith("unauthorized: tailscale identity mismatch") ||
-    normalized.startsWith("unauthorized: too many failed authentication attempts") ||
-    normalized.startsWith("unauthorized: device token mismatch") ||
-    normalized.startsWith("unauthorized: device token rejected")
-  );
-}
-
-function applyExpectedVersion(
-  snapshot: GatewayRestartSnapshot,
-  expectedVersion: string | undefined,
-): GatewayRestartSnapshot {
-  if (!expectedVersion) {
-    return snapshot;
-  }
-  if (snapshot.gatewayVersion === expectedVersion) {
-    return { ...snapshot, expectedVersion };
-  }
-  if (snapshot.gatewayVersion == null) {
-    return { ...snapshot, healthy: false, expectedVersion };
-  }
-  return {
-    ...snapshot,
-    healthy: false,
-    expectedVersion,
-    versionMismatch: {
-      expected: expectedVersion,
-      actual: snapshot.gatewayVersion ?? null,
-    },
-  };
-}
-
-function readActivatedPluginErrors(health: unknown): PluginHealthErrorSummary[] {
-  if (!health || typeof health !== "object") {
-    return [];
-  }
-  const plugins = (health as { plugins?: unknown }).plugins;
-  if (!plugins || typeof plugins !== "object") {
-    return [];
-  }
-  const errors = (plugins as { errors?: unknown }).errors;
-  if (!Array.isArray(errors)) {
-    return [];
-  }
-  return errors
-    .filter((entry): entry is PluginHealthErrorSummary => {
-      if (!entry || typeof entry !== "object") {
-        return false;
-      }
-      const candidate = entry as Partial<PluginHealthErrorSummary>;
-      return (
-        candidate.activated === true &&
-        typeof candidate.id === "string" &&
-        typeof candidate.error === "string"
-      );
-    })
-    .map((entry) => {
-      const error: PluginHealthErrorSummary = {
-        id: entry.id,
-        origin: typeof entry.origin === "string" ? entry.origin : "unknown",
-        activated: true,
-        error: entry.error,
-      };
-      if (typeof entry.activationSource === "string") {
-        error.activationSource = entry.activationSource;
-      }
-      if (typeof entry.activationReason === "string") {
-        error.activationReason = entry.activationReason;
-      }
-      if (typeof entry.failurePhase === "string") {
-        error.failurePhase = entry.failurePhase;
-      }
-      return error;
-    });
-}
-
-function readChannelProbeErrors(health: unknown): Array<{ id: string; error: string }> {
-  if (!health || typeof health !== "object") {
-    return [];
-  }
-  const channels = (health as { channels?: unknown }).channels;
-  if (!channels || typeof channels !== "object" || Array.isArray(channels)) {
-    return [];
-  }
-  const errors: Array<{ id: string; error: string }> = [];
-  for (const [id, summary] of Object.entries(channels)) {
-    if (!summary || typeof summary !== "object") {
-      continue;
-    }
-    const probe = (summary as { probe?: unknown }).probe;
-    if (!probe || typeof probe !== "object") {
-      continue;
-    }
-    const ok = (probe as { ok?: unknown }).ok;
-    if (ok !== false) {
-      continue;
-    }
-    const error = (probe as { error?: unknown }).error;
-    errors.push({
-      id,
-      error: typeof error === "string" && error.trim() ? error : "probe failed",
-    });
-  }
-  return errors;
-}
-
-function applyActivatedPluginErrors(snapshot: GatewayRestartSnapshot): GatewayRestartSnapshot {
-  if (!snapshot.activatedPluginErrors?.length) {
-    return snapshot;
-  }
-  return { ...snapshot, healthy: false };
-}
-
-function applyChannelProbeErrors(snapshot: GatewayRestartSnapshot): GatewayRestartSnapshot {
-  if (!snapshot.channelProbeErrors?.length) {
-    return snapshot;
-  }
-  return { ...snapshot, healthy: false };
-}
-
-async function confirmGatewayReachable(params: {
-  port: number;
-  includeHealthDetails?: boolean;
-  auth?: GatewayRestartProbeAuth;
-  env?: NodeJS.ProcessEnv;
-}): Promise<GatewayReachability> {
-  const token = normalizeOptionalString(params.auth?.token ?? process.env.OPENCLAW_GATEWAY_TOKEN);
-  const password = normalizeOptionalString(
-    params.auth?.password ?? process.env.OPENCLAW_GATEWAY_PASSWORD,
-  );
-  const probe = await probeGateway({
-    url: `ws://127.0.0.1:${params.port}`,
-    auth: token || password ? { token, password } : undefined,
-    timeoutMs: 3_000,
-    includeDetails: params.includeHealthDetails === true,
-    env: params.env,
-  });
-  const reachedGateway =
-    probe.ok ||
-    looksLikeAuthClose(probe.close?.code, probe.close?.reason) ||
-    (probe.connectLatencyMs != null &&
-      probe.server?.version != null &&
-      probe.auth.capability === "connected_no_operator_scope");
-  return {
-    reachable: reachedGateway,
-    gatewayVersion: probe.server?.version ?? null,
-    activatedPluginErrors: readActivatedPluginErrors(probe.health),
-    channelProbeErrors: readChannelProbeErrors(probe.health),
-  };
-}
-
-async function resolveGatewayRestartProbeAuth(
-  env: NodeJS.ProcessEnv | undefined,
-): Promise<GatewayRestartProbeAuth | undefined> {
-  const mergedEnv = {
-    ...(process.env as Record<string, string | undefined>),
-    ...(env ?? undefined),
-  } as NodeJS.ProcessEnv;
-  const cfg = await createConfigIO({
-    env: mergedEnv,
-    pluginValidation: "skip",
-    suppressFutureVersionWarning: true,
-  })
-    .readBestEffortConfig()
-    .catch((): OpenClawConfig => ({}));
-  const resolved = await resolveGatewayProbeAuthSafeWithSecretInputs({
-    cfg,
-    mode: "local",
-    env: mergedEnv,
-  });
-  return resolved.auth;
-}
-
-async function inspectGatewayPortHealth(params: {
-  port: number;
-  auth?: GatewayRestartProbeAuth;
-}): Promise<GatewayPortHealthSnapshot> {
-  let portUsage: PortUsage;
-  try {
-    portUsage = await inspectPortUsage(params.port);
-  } catch (err) {
-    portUsage = {
-      port: params.port,
-      status: "unknown",
-      listeners: [],
-      hints: [],
-      errors: [String(err)],
-    };
-  }
-
-  let healthy = false;
-  if (portUsage.status === "busy") {
-    try {
-      healthy = (
-        await confirmGatewayReachable({
-          port: params.port,
-          auth: params.auth,
-          env: process.env,
-        })
-      ).reachable;
-    } catch {
-      // best-effort probe
-    }
-  }
-
-  return { portUsage, healthy };
-}
-
-export async function inspectGatewayRestart(params: {
-  service: GatewayService;
-  port: number;
-  env?: NodeJS.ProcessEnv;
-  expectedVersion?: string | null;
-  includeUnknownListenersAsStale?: boolean;
-  probeAuth?: GatewayRestartProbeAuth;
-}): Promise<GatewayRestartSnapshot> {
-  const env = params.env ?? process.env;
-  const expectedVersion = normalizeOptionalString(params.expectedVersion);
-  let reachability: GatewayReachability | null = null;
-  let activatedPluginErrors: PluginHealthErrorSummary[] = [];
-  let channelProbeErrors: Array<{ id: string; error: string }> = [];
-  const loadReachability = async () => {
-    if (!reachability) {
-      reachability = await confirmGatewayReachable({
-        port: params.port,
-        includeHealthDetails: Boolean(expectedVersion),
-        auth: params.probeAuth,
-        env,
-      });
-      activatedPluginErrors = reachability.activatedPluginErrors;
-      channelProbeErrors = reachability.channelProbeErrors;
-    }
-    return reachability;
-  };
-  let runtime: GatewayServiceRuntime = { status: "unknown" };
-  try {
-    runtime = await params.service.readRuntime(env);
-  } catch (err) {
-    runtime = { status: "unknown", detail: String(err) };
-  }
-
-  let portUsage: PortUsage;
-  try {
-    portUsage = await inspectPortUsage(params.port);
-  } catch (err) {
-    portUsage = {
-      port: params.port,
-      status: "unknown",
-      listeners: [],
-      hints: [],
-      errors: [String(err)],
-    };
-  }
-
-  if (portUsage.status === "busy" && runtime.status !== "running") {
-    try {
-      const reachable = await loadReachability();
-      if (reachable.reachable) {
-        return applyChannelProbeErrors(
-          applyActivatedPluginErrors(
-            applyExpectedVersion(
-              {
-                runtime,
-                portUsage,
-                healthy: true,
-                staleGatewayPids: [],
-                gatewayVersion: reachable.gatewayVersion,
-                ...(reachable.activatedPluginErrors.length > 0
-                  ? { activatedPluginErrors: reachable.activatedPluginErrors }
-                  : {}),
-                ...(reachable.channelProbeErrors.length > 0
-                  ? { channelProbeErrors: reachable.channelProbeErrors }
-                  : {}),
-              },
-              expectedVersion,
-            ),
-          ),
-        );
-      }
-    } catch {
-      // Probe is best-effort; keep the ownership-based diagnostics.
-    }
-  }
-
-  const gatewayListeners =
-    portUsage.status === "busy"
-      ? portUsage.listeners.filter(
-          (listener) => classifyPortListener(listener, params.port) === "gateway",
-        )
-      : [];
-  const fallbackListenerPids =
-    params.includeUnknownListenersAsStale &&
-    process.platform === "win32" &&
-    runtime.status !== "running" &&
-    portUsage.status === "busy"
-      ? portUsage.listeners
-          .filter((listener) => classifyPortListener(listener, params.port) === "unknown")
-          .map((listener) => listener.pid)
-          .filter((pid): pid is number => Number.isFinite(pid))
-      : [];
-  const running = runtime.status === "running";
-  const runtimePid = runtime.pid;
-  const listenerAttributionGap = hasListenerAttributionGap(portUsage);
-  const ownsPort =
-    runtimePid != null
-      ? portUsage.listeners.some((listener) =>
-          listenerOwnedByRuntimePid({ listener, runtimePid }),
-        ) || listenerAttributionGap
-      : gatewayListeners.length > 0 || listenerAttributionGap;
-  let healthy = running && ownsPort;
-  let gatewayVersion: string | null | undefined;
-  if (expectedVersion && healthy && portUsage.status === "busy") {
-    try {
-      const reachable = await loadReachability();
-      healthy = reachable.reachable;
-      gatewayVersion = reachable.gatewayVersion;
-      if (reachable.activatedPluginErrors.length > 0) {
-        healthy = false;
-      }
-      if (reachable.channelProbeErrors.length > 0) {
-        healthy = false;
-      }
-    } catch {
-      healthy = false;
-    }
-  }
-  if (!healthy && running && portUsage.status === "busy" && !expectedVersion) {
-    try {
-      const reachable = await loadReachability();
-      healthy = reachable.reachable;
-      gatewayVersion = reachable.gatewayVersion;
-    } catch {
-      // best-effort probe
-    }
-  }
-  const staleGatewayPids = Array.from(
-    new Set([
-      ...gatewayListeners
-        .filter((listener) => Number.isFinite(listener.pid))
-        .filter((listener) => {
-          if (!running) {
-            return true;
-          }
-          if (runtimePid == null) {
-            return false;
-          }
-          return !listenerOwnedByRuntimePid({ listener, runtimePid });
-        })
-        .map((listener) => listener.pid as number),
-      ...fallbackListenerPids.filter(
-        (pid) => runtime.pid == null || pid !== runtime.pid || !running,
-      ),
-    ]),
-  );
-
-  return applyChannelProbeErrors(
-    applyActivatedPluginErrors(
-      applyExpectedVersion(
-        {
-          runtime,
-          portUsage,
-          healthy,
-          staleGatewayPids,
-          ...(gatewayVersion !== undefined ? { gatewayVersion } : {}),
-          ...(activatedPluginErrors.length ? { activatedPluginErrors } : {}),
-          ...(channelProbeErrors.length ? { channelProbeErrors } : {}),
-        },
-        expectedVersion,
-      ),
-    ),
-  );
-}
-
-function shouldEarlyExitStoppedFree(
-  snapshot: GatewayRestartSnapshot,
-  attempt: number,
-  minAttempt: number,
-): boolean {
-  return (
-    attempt >= minAttempt &&
-    snapshot.runtime.status === "stopped" &&
-    snapshot.portUsage.status === "free"
-  );
-}
-
-function stoppedFreeEarlyExitGraceMs(): number {
-  return process.platform === "win32"
-    ? WINDOWS_STOPPED_FREE_EARLY_EXIT_GRACE_MS
-    : STOPPED_FREE_EARLY_EXIT_GRACE_MS;
-}
 
 function withWaitContext(
   snapshot: GatewayRestartSnapshot,
   waitOutcome: GatewayRestartWaitOutcome,
   elapsedMs: number,
-): GatewayRestartSnapshot {
-  return { ...snapshot, waitOutcome, elapsedMs };
+): GatewayRestartResult {
+  const outcome =
+    waitOutcome === "healthy" ? "ready" : waitOutcome === "still-starting" ? "starting" : "failed";
+  return { ...snapshot, outcome, waitOutcome, elapsedMs };
 }
 
-export async function waitForGatewayHealthyRestart(params: {
-  service: GatewayService;
+export function isSameGatewayRestartGeneration(
+  previous: GatewayRestartSnapshot,
+  current: GatewayRestartSnapshot,
+): boolean {
+  return (
+    previous.runtime.status === current.runtime.status &&
+    previous.runtime.pid === current.runtime.pid &&
+    previous.gatewayBootId === current.gatewayBootId
+  );
+}
+
+type GatewayRestartWaitOptions = {
   port: number;
   attempts?: number;
   delayMs?: number;
+  timeoutMs?: number;
+  probeTimeoutMs?: number;
+  deadlineMs?: number;
+  deadline?: GatewayRestartDeadline;
+  deadlineOutcome?: "throw" | "snapshot";
+  phase?: string;
   env?: NodeJS.ProcessEnv;
+  config?: OpenClawConfig;
   expectedVersion?: string | null;
-  includeUnknownListenersAsStale?: boolean;
+  expectedBuildId?: string | null;
   requireRunningService?: boolean;
-}): Promise<GatewayRestartSnapshot> {
+  requireHealthRpc?: boolean;
+  requireChannelHealth?: boolean;
+  requireOwnedListener?: boolean;
+  allowUnattributedDiagnosticProbe?: boolean;
+  waitForMissingService?: boolean;
+  supervisorKeepsAlive?: boolean;
+  watchReplacedPid?: number;
+  probeHosts?: readonly string[];
+  probeContext?: GatewayRestartProbeContext;
+  onProgress?: (phase: string) => void;
+  onObservation?: (snapshot: GatewayRestartSnapshot) => void;
+  signal?: AbortSignal;
+  assertCurrent?: () => void;
+};
+
+export async function waitForGatewayHealthyRestart(
+  params: GatewayRestartWaitOptions &
+    (
+      | { service: Pick<GatewayService, "readCommand" | "readRuntime">; child?: never }
+      | { child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">; service?: never }
+    ),
+): Promise<GatewayRestartResult> {
+  const signal = resolveCommandProcessSignal(params.deadline?.signal ?? params.signal);
+  const read = <T>(phase: string, operation: () => Promise<T>) =>
+    params.deadline
+      ? params.deadline.read(`${params.phase ?? "health-wait"}:${phase}`, operation)
+      : operation();
+  const child = params.child;
+  const service: Pick<GatewayService, "readCommand" | "readRuntime"> = params.service ?? {
+    readCommand: async () => null,
+    readRuntime: async () => ({
+      status:
+        child?.pid !== undefined &&
+        child.exitCode === null &&
+        child.signalCode === null &&
+        isPidAlive(child.pid)
+          ? "running"
+          : "stopped",
+      pid: child?.pid,
+    }),
+  };
+  const startedAtMs = performance.now();
+  const absoluteDeadlineMs = params.deadline?.deadlineMs ?? params.deadlineMs;
+  const remainingDeadlineMs =
+    absoluteDeadlineMs === undefined ? undefined : Math.max(0, absoluteDeadlineMs - startedAtMs);
+  const timeoutMs = params.deadline
+    ? remainingDeadlineMs
+    : remainingDeadlineMs === undefined
+      ? params.timeoutMs
+      : Math.min(params.timeoutMs ?? remainingDeadlineMs, remainingDeadlineMs);
   const attempts = params.attempts ?? DEFAULT_RESTART_HEALTH_ATTEMPTS;
   const delayMs = params.delayMs ?? DEFAULT_RESTART_HEALTH_DELAY_MS;
+  const progressWindowMs = attempts * delayMs;
+  const standardDeadlineMs =
+    timeoutMs ??
+    (params.attempts === undefined && process.platform === "win32"
+      ? resolveGatewayStartupTiming().deadlineMs
+      : progressWindowMs);
+  const inspectionTimeoutMs = () =>
+    params.deadline
+      ? Math.max(1, params.deadline.remainingMs())
+      : timeoutMs === undefined
+        ? undefined
+        : Math.max(1, timeoutMs - (performance.now() - startedAtMs));
+  const updateInProgress = (params.env ?? process.env).OPENCLAW_UPDATE_IN_PROGRESS === "1";
 
-  const probeAuth = await resolveGatewayRestartProbeAuth(params.env).catch(() => undefined);
-  let snapshot = await inspectGatewayRestart({
-    service: params.service,
-    port: params.port,
-    env: params.env,
-    expectedVersion: params.expectedVersion,
-    includeUnknownListenersAsStale: params.includeUnknownListenersAsStale,
-    probeAuth,
-  });
-
+  let snapshot: GatewayRestartSnapshot = {
+    runtime: { status: "unknown" },
+    portUsage: { port: params.port, status: "unknown", listeners: [], hints: [] },
+    healthy: false,
+    staleGatewayPids: [],
+    probeError: "Gateway readiness budget exhausted.",
+  };
   let consecutiveStoppedFreeCount = 0;
   const STOPPED_FREE_THRESHOLD = 6;
+  const stoppedFreeGraceMs =
+    process.platform === "win32"
+      ? WINDOWS_STOPPED_FREE_EARLY_EXIT_GRACE_MS
+      : STOPPED_FREE_EARLY_EXIT_GRACE_MS;
   const minAttemptForEarlyExit = Math.min(
-    Math.ceil(stoppedFreeEarlyExitGraceMs() / delayMs),
+    Math.ceil(stoppedFreeGraceMs / delayMs),
     Math.floor(attempts / 2),
   );
+  let installationReplaced: boolean | undefined;
+  let observedRunning = false;
+  let observedListener = false;
+  let startupPhasePid: number | undefined;
+  const observedStartupPhases = new Set<string>();
+  let startupProgressDeadlineMs = progressWindowMs;
+  let updateStartupDeadlineMs: number | undefined;
+  let observedBootId: string | undefined;
+  let reportedStartupPhase: string | undefined;
+  let lastProgressPhase: string | undefined;
+  const expiredOutcome = (elapsedMs: number, atStartupCap: boolean): GatewayRestartWaitOutcome => {
+    if (
+      snapshot.runtime.status !== "running" ||
+      snapshot.versionMismatch ||
+      snapshot.buildIdMismatch ||
+      (params.requireChannelHealth !== false && snapshot.channelProbeErrors?.length) ||
+      snapshot.staleGatewayPids.length > 0
+    ) {
+      return "timeout";
+    }
+    if (snapshot.operatorScopeWarning) {
+      return "connected-no-operator-scope";
+    }
+    if (snapshot.authenticationError) {
+      return "auth-rejected";
+    }
+    if (snapshot.portUsage.status === "free") {
+      return "still-starting";
+    }
+    if (snapshot.runtime.pid === undefined && snapshot.gatewayBootId === undefined) {
+      return "timeout";
+    }
+    const ownedStartup =
+      reportedStartupPhase &&
+      snapshot.portUsage.status === "busy" &&
+      snapshot.runtime.pid !== undefined &&
+      allListenersOwnedByRuntimePid(snapshot.portUsage.listeners, snapshot.runtime.pid);
+    return ownedStartup ||
+      (atStartupCap &&
+        startupProgressDeadlineMs > progressWindowMs &&
+        elapsedMs < startupProgressDeadlineMs)
+      ? "still-starting"
+      : "timeout";
+  };
 
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const healthy =
-      snapshot.healthy && (!params.requireRunningService || snapshot.runtime.status === "running");
-    if (healthy) {
-      return withWaitContext(snapshot, "healthy", attempt * delayMs);
+  try {
+    signal?.throwIfAborted();
+    if (remainingDeadlineMs === 0) {
+      await read("setup", async () => undefined);
+      return withWaitContext(snapshot, "timeout", 0);
     }
-    if (snapshot.activatedPluginErrors?.length) {
-      return withWaitContext(snapshot, "plugin-errors", attempt * delayMs);
-    }
-    if (snapshot.channelProbeErrors?.length) {
-      return withWaitContext(snapshot, "channel-errors", attempt * delayMs);
-    }
-    if (snapshot.versionMismatch) {
-      return withWaitContext(snapshot, "version-mismatch", attempt * delayMs);
-    }
-    if (snapshot.staleGatewayPids.length > 0 && snapshot.runtime.status !== "running") {
-      return withWaitContext(snapshot, "stale-pids", attempt * delayMs);
-    }
-    if (shouldEarlyExitStoppedFree(snapshot, attempt, minAttemptForEarlyExit)) {
-      consecutiveStoppedFreeCount += 1;
-      if (consecutiveStoppedFreeCount >= STOPPED_FREE_THRESHOLD) {
-        return withWaitContext(snapshot, "stopped-free", attempt * delayMs);
+    let probeContext = params.probeContext;
+    let awaitingProbeCredential = false;
+    const loadProbeContext = async () => {
+      if (probeContext) {
+        return probeContext;
       }
-    } else if (snapshot.runtime.status !== "stopped" || snapshot.portUsage.status !== "free") {
-      consecutiveStoppedFreeCount = 0;
+      const context = await read("probe-context", () =>
+        resolveGatewayRestartProbeContext(params.env, undefined, signal, params.config).catch(
+          () => ({ auth: undefined, config: params.config ?? {} }),
+        ),
+      );
+      if (context.auth?.token || context.auth?.password) {
+        probeContext = context;
+      } else {
+        const plan = createGatewayCredentialPlan({ config: context.config, env: params.env });
+        awaitingProbeCredential =
+          context.auth === undefined ||
+          Boolean(
+            (plan.localTokenCanWin && plan.localToken.refPath) ||
+            (plan.localPasswordCanWin && plan.localPassword.refPath),
+          );
+      }
+      return context;
+    };
+    const probeConfig = probeContext?.config ?? params.config ?? (await loadProbeContext()).config;
+    const configuredProbe = createConfiguredGatewayLocalProbe(probeConfig);
+    const probeHosts =
+      params.probeHosts ??
+      (await read("probe-hosts", async () => {
+        const command = await read("service-command", () =>
+          service.readCommand(params.env ?? process.env).catch(ignoreNonCleanupCommandError),
+        );
+        return resolveGatewayServiceProbeHosts({ env: params.env, command });
+      }));
+
+    for (let attempt = 0; ; attempt += 1) {
+      awaitingProbeCredential = false;
+      snapshot = await inspectGatewayRestart({
+        assertCurrent: params.assertCurrent,
+        service,
+        port: params.port,
+        env: params.env,
+        expectedVersion: params.expectedVersion,
+        expectedBuildId: params.expectedBuildId,
+        requireChannelHealth: params.requireChannelHealth,
+        requireOwnedListener: params.requireOwnedListener,
+        allowUnattributedDiagnosticProbe: params.allowUnattributedDiagnosticProbe,
+        loadProbeContext,
+        configuredProbe,
+        probeHosts,
+        timeoutMs: inspectionTimeoutMs(),
+        probeTimeoutMs: params.probeTimeoutMs,
+        deadline: params.deadline,
+        phase: params.phase ?? "health-wait",
+        ...(signal ? { signal } : {}),
+      });
+      signal?.throwIfAborted();
+      const identifiedBoot = observedBootId === undefined && snapshot.gatewayBootId !== undefined;
+      observedBootId = snapshot.gatewayBootId ?? observedBootId;
+      const elapsedMs = Math.max(0, performance.now() - startedAtMs);
+      if (updateInProgress && snapshot.runtime.status === "running") {
+        updateStartupDeadlineMs ??= Math.max(standardDeadlineMs, STARTUP_MIGRATION_LEASE_TTL_MS);
+      }
+      const boundedDeadlineMs = timeoutMs ?? updateStartupDeadlineMs;
+      const healthy =
+        snapshot.healthy &&
+        (!params.requireHealthRpc || snapshot.healthRpcVerified === true) &&
+        (!params.requireRunningService ||
+          (snapshot.runtime.status === "running" &&
+            (process.platform === "win32" || typeof snapshot.runtime.pid === "number")));
+      reportedStartupPhase = snapshot.startupPhase;
+      snapshot.startupPhase =
+        reportedStartupPhase ??
+        (healthy
+          ? "healthy Gateway"
+          : snapshot.runtime.status !== "running"
+            ? "waiting for managed service"
+            : snapshot.portUsage.status === "free"
+              ? "waiting for Gateway listener"
+              : "waiting for Gateway health and identity");
+      params.onObservation?.(snapshot);
+      if (!healthy && snapshot.runtime?.systemd?.startRefusal) {
+        return withWaitContext(
+          { ...snapshot, healthy: false },
+          "service-definition-refused",
+          elapsedMs,
+        );
+      }
+      if (boundedDeadlineMs !== undefined && elapsedMs > boundedDeadlineMs) {
+        return withWaitContext(
+          { ...snapshot, healthy: false },
+          expiredOutcome(elapsedMs, true),
+          elapsedMs,
+        );
+      }
+      if (healthy) {
+        return withWaitContext(snapshot, "healthy", elapsedMs);
+      }
+      const pid = params.watchReplacedPid;
+      if (pid) {
+        if (
+          snapshot.staleConnection === "installation-replaced" &&
+          snapshot.runtime.pid === pid &&
+          allListenersOwnedByRuntimePid(snapshot.portUsage.listeners, pid)
+        ) {
+          installationReplaced = true;
+        }
+        if (
+          snapshot.runtime.status === "stopped" &&
+          snapshot.portUsage.status === "free" &&
+          isPidDefinitelyDead(pid)
+        ) {
+          installationReplaced ??= await read("last-shutdown", async () => {
+            const { didGatewayExitForReplacedInstallation } =
+              await import("../../infra/gateway-boot-lifecycle.js");
+            return (
+              (await didGatewayExitForReplacedInstallation(pid, params.env).catch(
+                ignoreNonCleanupCommandError,
+              )) === true
+            );
+          });
+          if (installationReplaced) {
+            return withWaitContext(
+              { ...snapshot, staleConnection: "installation-replaced" },
+              "stopped-free",
+              elapsedMs,
+            );
+          }
+        }
+      }
+      snapshot.healthy = false;
+      if (params.requireChannelHealth !== false && snapshot.channelProbeErrors?.length) {
+        return withWaitContext(snapshot, "channel-errors", elapsedMs);
+      }
+      if (snapshot.versionMismatch) {
+        return withWaitContext(snapshot, "version-mismatch", elapsedMs);
+      }
+      if (snapshot.buildIdMismatch) {
+        return withWaitContext(snapshot, "build-id-mismatch", elapsedMs);
+      }
+      if (snapshot.authenticationError && !awaitingProbeCredential) {
+        return withWaitContext(snapshot, "auth-rejected", elapsedMs);
+      }
+      if (snapshot.operatorScopeWarning) {
+        return withWaitContext(snapshot, "connected-no-operator-scope", elapsedMs);
+      }
+      if (snapshot.staleGatewayPids.length > 0 && snapshot.runtime.status !== "running") {
+        return withWaitContext(snapshot, "stale-pids", elapsedMs);
+      }
+      const portHeldByForeignProcess =
+        params.waitForMissingService === false &&
+        (snapshot.runtime.status === "stopped" ||
+          (snapshot.runtime.status === "unknown" && snapshot.runtime.missingUnit === true)) &&
+        !reportedStartupPhase &&
+        snapshot.portUsage.status === "busy" &&
+        !snapshot.portUsage.errors?.length &&
+        snapshot.portUsage.listeners.length > 0 &&
+        snapshot.portUsage.listeners.every(
+          (listener) =>
+            classifyPortListener(listener) === "non_gateway" &&
+            (snapshot.runtime.pid === undefined ||
+              !listenerOwnedByRuntimePid({ listener, runtimePid: snapshot.runtime.pid })),
+        );
+      const missingServiceFree =
+        params.waitForMissingService === false &&
+        snapshot.runtime.status !== "running" &&
+        snapshot.runtime.missingUnit === true &&
+        snapshot.portUsage.status === "free";
+      if (missingServiceFree && !reportedStartupPhase) {
+        return withWaitContext(snapshot, "stopped-free", elapsedMs);
+      }
+      if (portHeldByForeignProcess && !params.supervisorKeepsAlive) {
+        snapshot.startupPhase = "Gateway port held by another process";
+        snapshot.probeError = `Gateway port ${params.port} is held by another process. Inspect it with openclaw gateway status --deep; stop the conflicting listener or choose another Gateway port.`;
+        return withWaitContext(snapshot, "port-held", elapsedMs);
+      }
+      if (
+        !missingServiceFree &&
+        !reportedStartupPhase &&
+        !params.supervisorKeepsAlive &&
+        attempt >= minAttemptForEarlyExit &&
+        snapshot.runtime.status === "stopped" &&
+        snapshot.portUsage.status === "free"
+      ) {
+        consecutiveStoppedFreeCount += 1;
+        if (consecutiveStoppedFreeCount >= STOPPED_FREE_THRESHOLD) {
+          return withWaitContext(snapshot, "stopped-free", elapsedMs);
+        }
+      } else {
+        consecutiveStoppedFreeCount = 0;
+      }
+
+      if (
+        (reportedStartupPhase || snapshot.runtime.status === "running") &&
+        snapshot.startupPhase !== lastProgressPhase
+      ) {
+        lastProgressPhase = snapshot.startupPhase;
+        params.onProgress?.(snapshot.startupPhase);
+      }
+      const runtimePid = snapshot.runtime.pid;
+      const ownsListener =
+        snapshot.portUsage.status === "busy" &&
+        runtimePid !== undefined &&
+        snapshot.portUsage.listeners.some((listener) =>
+          listenerOwnedByRuntimePid({ listener, runtimePid }),
+        );
+      const running = snapshot.runtime.status === "running";
+      const preListenerStartup =
+        running &&
+        runtimePid !== undefined &&
+        !observedListener &&
+        snapshot.portUsage.status === "free" &&
+        (startupPhasePid ??= runtimePid) === runtimePid;
+      let phaseProgress = false;
+      if (
+        running &&
+        runtimePid !== undefined &&
+        reportedStartupPhase &&
+        (startupPhasePid === undefined || runtimePid === startupPhasePid) &&
+        allListenersOwnedByRuntimePid(snapshot.portUsage.listeners, runtimePid)
+      ) {
+        startupPhasePid = runtimePid;
+        phaseProgress = !observedStartupPhases.has(reportedStartupPhase);
+        observedStartupPhases.add(reportedStartupPhase);
+      }
+      const startupProgress =
+        attempt > 0 &&
+        ((!observedRunning && running) ||
+          (!observedListener && ownsListener) ||
+          identifiedBoot ||
+          phaseProgress);
+      const stableRunning =
+        running && (snapshot.runtime.pid !== undefined || snapshot.gatewayBootId !== undefined);
+      if (
+        !healthy &&
+        stableRunning &&
+        (boundedDeadlineMs !== undefined || elapsedMs <= startupProgressDeadlineMs) &&
+        (startupProgress || preListenerStartup)
+      ) {
+        startupProgressDeadlineMs = Math.max(
+          startupProgressDeadlineMs,
+          elapsedMs + progressWindowMs,
+        );
+      }
+      observedRunning ||= running;
+      observedListener ||= ownsListener;
+      if (elapsedMs >= standardDeadlineMs) {
+        const startupCapMs = Math.max(standardDeadlineMs, STARTUP_MIGRATION_LEASE_TTL_MS);
+        const deadlineMs =
+          boundedDeadlineMs !== undefined
+            ? boundedDeadlineMs
+            : Math.min(
+                stableRunning ? startupProgressDeadlineMs : standardDeadlineMs,
+                startupCapMs,
+              );
+        if (elapsedMs >= deadlineMs) {
+          return withWaitContext(
+            snapshot,
+            expiredOutcome(elapsedMs, boundedDeadlineMs !== undefined || elapsedMs >= startupCapMs),
+            elapsedMs,
+          );
+        }
+      }
+      await read("interval", () =>
+        sleep(
+          boundedDeadlineMs === undefined
+            ? delayMs
+            : Math.min(delayMs, Math.max(0, boundedDeadlineMs - elapsedMs)),
+          signal,
+        ),
+      );
     }
-    await sleep(delayMs);
-    snapshot = await inspectGatewayRestart({
-      service: params.service,
-      port: params.port,
-      env: params.env,
-      expectedVersion: params.expectedVersion,
-      includeUnknownListenersAsStale: params.includeUnknownListenersAsStale,
-      probeAuth,
-    });
-  }
-
-  return withWaitContext(snapshot, "timeout", attempts * delayMs);
-}
-
-export async function waitForGatewayHealthyListener(params: {
-  port: number;
-  attempts?: number;
-  delayMs?: number;
-}): Promise<GatewayPortHealthSnapshot> {
-  const attempts = params.attempts ?? DEFAULT_RESTART_HEALTH_ATTEMPTS;
-  const delayMs = params.delayMs ?? DEFAULT_RESTART_HEALTH_DELAY_MS;
-
-  const probeAuth = await resolveGatewayRestartProbeAuth(undefined).catch(() => undefined);
-  let snapshot = await inspectGatewayPortHealth({
-    port: params.port,
-    auth: probeAuth,
-  });
-
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (snapshot.healthy) {
-      return snapshot;
+  } catch (error) {
+    if (
+      params.deadlineOutcome === "snapshot" &&
+      params.deadline?.timeout &&
+      error instanceof GatewayRestartDeadlineError &&
+      params.deadline.signal.reason === error
+    ) {
+      const elapsedMs = Math.max(0, performance.now() - startedAtMs);
+      return withWaitContext(
+        { ...snapshot, healthy: false },
+        expiredOutcome(elapsedMs, true),
+        elapsedMs,
+      );
     }
-    await sleep(delayMs);
-    snapshot = await inspectGatewayPortHealth({
-      port: params.port,
-      auth: probeAuth,
-    });
+    throw error;
   }
-
-  return snapshot;
-}
-
-function renderPortUsageDiagnostics(snapshot: GatewayPortHealthSnapshot): string[] {
-  const lines: string[] = [];
-
-  if (snapshot.portUsage.status === "busy") {
-    lines.push(...formatPortDiagnostics(snapshot.portUsage));
-  } else {
-    lines.push(`Gateway port ${snapshot.portUsage.port} status: ${snapshot.portUsage.status}.`);
-  }
-
-  if (snapshot.portUsage.errors?.length) {
-    lines.push(`Port diagnostics errors: ${snapshot.portUsage.errors.join("; ")}`);
-  }
-
-  return lines;
-}
-
-export function renderRestartDiagnostics(snapshot: GatewayRestartSnapshot): string[] {
-  const lines: string[] = [];
-  if (snapshot.versionMismatch) {
-    const actual = snapshot.versionMismatch.actual ?? "unavailable";
-    lines.push(
-      `Gateway version mismatch: expected ${snapshot.versionMismatch.expected}, running gateway reported ${actual}.`,
-    );
-  }
-  if (snapshot.activatedPluginErrors?.length) {
-    lines.push("Activated plugin load errors:");
-    for (const plugin of snapshot.activatedPluginErrors) {
-      lines.push(`- ${plugin.id}: ${plugin.error}`);
-    }
-  }
-  if (snapshot.channelProbeErrors?.length) {
-    lines.push("Channel health probe errors:");
-    for (const channel of snapshot.channelProbeErrors) {
-      lines.push(`- ${channel.id}: ${channel.error}`);
-    }
-  }
-  const runtimeSummary = [
-    snapshot.runtime.status ? `status=${snapshot.runtime.status}` : null,
-    snapshot.runtime.state ? `state=${snapshot.runtime.state}` : null,
-    snapshot.runtime.pid != null ? `pid=${snapshot.runtime.pid}` : null,
-    snapshot.runtime.lastExitStatus != null ? `lastExit=${snapshot.runtime.lastExitStatus}` : null,
-  ]
-    .filter(Boolean)
-    .join(", ");
-
-  if (runtimeSummary) {
-    lines.push(`Service runtime: ${runtimeSummary}`);
-  }
-
-  lines.push(...renderPortUsageDiagnostics(snapshot));
-
-  return lines;
-}
-
-export function renderGatewayPortHealthDiagnostics(snapshot: GatewayPortHealthSnapshot): string[] {
-  return renderPortUsageDiagnostics(snapshot);
-}
-
-export async function terminateStaleGatewayPids(pids: number[]): Promise<number[]> {
-  const targets = Array.from(
-    new Set(pids.filter((pid): pid is number => Number.isFinite(pid) && pid > 0)),
-  );
-  for (const pid of targets) {
-    killProcessTree(pid, { graceMs: 300 });
-  }
-  if (targets.length > 0) {
-    await sleep(500);
-  }
-  return targets;
 }

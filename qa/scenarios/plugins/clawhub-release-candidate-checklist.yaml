@@ -2,8 +2,8 @@ title: ClawHub release candidate package install proof
 
 scenario:
   id: clawhub-release-candidate-checklist
-  surface: clawhub-and-external-plugin-distribution
-  category: clawhub-and-external-plugin-distribution.plugin-lifecycle-and-health
+  surface: clawhub
+  category: clawhub.plugin-lifecycle-and-health
   coverage:
     primary:
       - clawhub.npm-pack-local-release-candidate-installs
@@ -15,7 +15,7 @@ scenario:
     - Primary evidence is pass only when at least one selected platform passes fresh target install and at least one selected platform passes update.
     - Missing candidate tarball or Parallels prerequisites are reported as blocked evidence, not false passing evidence.
   docsRefs:
-    - docs/help/testing.md
+    - contributing/help/testing.md
     - docs/concepts/qa-e2e-automation.md
   codeRefs:
     - test/e2e/qa-lab/plugins/clawhub-release-candidate-install.ts

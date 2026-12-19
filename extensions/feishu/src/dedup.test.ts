@@ -1,95 +1,93 @@
-// Feishu tests cover dedup plugin behavior.
-import fs from "node:fs/promises";
+import assert from "node:assert/strict";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { OpenKeyedStoreOptions } from "openclaw/plugin-sdk/plugin-state-runtime";
-import {
-  createPluginStateSyncKeyedStoreForTests,
-  resetPluginStateStoreForTests,
-} from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import { resetPluginStateStoreForTests } from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runtime-testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginRuntime } from "../runtime-api.js";
+import { feishuDedupeState } from "./dedup-state.js";
 import {
+  claimUnprocessedFeishuMessage as claimMessage,
+  finalizeFeishuMessageProcessing as finalizeMessage,
   hasProcessedFeishuMessage,
-  testingHooks,
-  tryRecordMessagePersistent,
   warmupDedupFromPluginState,
 } from "./dedup.js";
-import { setFeishuRuntime } from "./runtime.js";
 
 let tempDir: string | undefined;
-let previousStateDir: string | undefined;
+const message = (messageId: string) => ({ messageId, namespace: "account-a" });
 
-beforeEach(async () => {
-  previousStateDir = process.env.OPENCLAW_STATE_DIR;
-  tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-feishu-dedup-"));
-  process.env.OPENCLAW_STATE_DIR = tempDir;
-  setFeishuRuntime({
-    state: {
-      openSyncKeyedStore: (options: OpenKeyedStoreOptions) =>
-        createPluginStateSyncKeyedStoreForTests("feishu", options),
-    },
-  } as unknown as PluginRuntime);
-  testingHooks.resetFeishuDedupForTests();
+beforeEach(() => {
+  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-feishu-dedup-"));
+  vi.stubEnv("OPENCLAW_STATE_DIR", tempDir);
+  feishuDedupeState.reset();
 });
 
 afterEach(async () => {
   vi.useRealTimers();
-  testingHooks.resetFeishuDedupForTests();
+  await closeOpenClawStateDatabaseAsync();
   resetPluginStateStoreForTests();
-  if (previousStateDir === undefined) {
-    delete process.env.OPENCLAW_STATE_DIR;
-  } else {
-    process.env.OPENCLAW_STATE_DIR = previousStateDir;
-  }
+  vi.unstubAllEnvs();
   if (tempDir) {
-    await fs.rm(tempDir, { recursive: true, force: true });
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
   tempDir = undefined;
 });
 
-describe("Feishu persistent dedupe", () => {
-  it("records message ids in plugin state", async () => {
-    await expect(tryRecordMessagePersistent("msg-1", "account-a")).resolves.toBe(true);
-    await expect(tryRecordMessagePersistent("msg-1", "account-a")).resolves.toBe(false);
-    await expect(hasProcessedFeishuMessage("msg-1", "account-a")).resolves.toBe(true);
-    await expect(hasProcessedFeishuMessage("msg-1", "account-b")).resolves.toBe(false);
+async function restartFeishuDedup(): Promise<void> {
+  await closeOpenClawStateDatabaseAsync();
+  feishuDedupeState.reset();
+}
+
+describe("Feishu claimable dedupe", () => {
+  it("preserves committed marks but not pending claims across a restart", async () => {
+    const params = message("msg-4");
+    await expect(claimMessage(params)).resolves.toMatchObject({ kind: "claimed" });
+    await restartFeishuDedup();
+    await expect(finalizeMessage(params)).resolves.toBe(true);
+
+    await restartFeishuDedup();
+    await expect(claimMessage(params)).resolves.toEqual({ kind: "duplicate" });
+    await expect(finalizeMessage(params)).resolves.toBe(false);
+  });
+
+  it("commits a held claim without reclaiming it", async () => {
+    const params = message("msg-5");
+    const claim = await claimMessage(params);
+    assert(claim.kind === "claimed");
+    await expect(finalizeMessage({ ...params, processingClaim: claim.handle })).resolves.toBe(true);
+    await expect(finalizeMessage(params)).resolves.toBe(false);
   });
 
   it("warms memory from persisted plugin state", async () => {
-    await expect(tryRecordMessagePersistent("msg-2", "account-a")).resolves.toBe(true);
-    testingHooks.resetFeishuDedupMemoryForTests();
+    const params = message("msg-7");
+    await expect(finalizeMessage(params)).resolves.toBe(true);
+    await restartFeishuDedup();
 
     await expect(warmupDedupFromPluginState("account-a")).resolves.toBe(1);
-    await expect(tryRecordMessagePersistent("msg-2", "account-a")).resolves.toBe(false);
+    await expect(finalizeMessage(params)).resolves.toBe(false);
   });
 
-  it("ignores expired persisted entries", async () => {
+  it("ignores committed messages after the TTL expires", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000);
-    await expect(tryRecordMessagePersistent("msg-3", "account-a")).resolves.toBe(true);
-    testingHooks.resetFeishuDedupMemoryForTests();
+    await expect(finalizeMessage(message("msg-8"))).resolves.toBe(true);
+    await restartFeishuDedup();
 
     vi.setSystemTime(1_000 + 24 * 60 * 60 * 1000 + 1);
-    await expect(hasProcessedFeishuMessage("msg-3", "account-a")).resolves.toBe(false);
+    await expect(hasProcessedFeishuMessage("msg-8", "account-a")).resolves.toBe(false);
   });
 
-  it("ignores legacy JSON dedupe files at runtime", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(2_000);
-    const legacyPath = path.join(tempDir as string, "feishu", "dedup", "account-a.json");
-    await fs.mkdir(path.dirname(legacyPath), { recursive: true });
-    await fs.writeFile(
-      legacyPath,
-      JSON.stringify({
-        "msg-legacy": 1_000,
-        "msg-expired": 2_000 - 24 * 60 * 60 * 1000 - 1,
-      }),
-      "utf8",
-    );
+  it("keeps deduping in memory and logs when plugin-state persistence fails", async () => {
+    const blockedPath = path.join(tempDir as string, "not-a-dir");
+    fs.writeFileSync(blockedPath, "x", "utf8");
+    process.env.OPENCLAW_STATE_DIR = path.join(blockedPath, "nested");
+    const log = vi.fn();
+    const params = { ...message("msg-9"), log };
 
-    await expect(hasProcessedFeishuMessage("msg-legacy", "account-a")).resolves.toBe(false);
-    await expect(tryRecordMessagePersistent("msg-legacy", "account-a")).resolves.toBe(true);
-    await expect(hasProcessedFeishuMessage("msg-expired", "account-a")).resolves.toBe(false);
+    await expect(finalizeMessage(params)).resolves.toBe(true);
+    await expect(claimMessage(params)).resolves.toEqual({ kind: "duplicate" });
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("feishu-dedup: persistent state error"),
+    );
   });
 });

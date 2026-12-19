@@ -1,344 +1,401 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { mergeProcessEnv, resolveEnvironmentValue } from "../../infra/process-env.js";
+import { withEnv } from "../../test-utils/env.js";
 import {
   buildTerminalEnv,
   createTerminalLaunchPolicy,
-  resolveTerminalLaunch,
-  resolveTerminalShell,
+  resolveTerminalSpawnPlan,
 } from "./launch.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
-describe("resolveTerminalShell", () => {
-  it("prefers an explicitly configured shell", () => {
-    const resolved = resolveTerminalShell({
-      configuredShell: "/usr/bin/fish",
-      platform: "linux",
-      env: { SHELL: "/bin/zsh" },
-    });
-    expect(resolved).toEqual({ shell: "/usr/bin/fish", args: [] });
-  });
-
-  it("uses the unix login shell as a login shell", () => {
-    const resolved = resolveTerminalShell({ platform: "linux", env: { SHELL: "/bin/zsh" } });
-    expect(resolved).toEqual({ shell: "/bin/zsh", args: ["-l"] });
-  });
-
-  it("falls back to bash when no login shell is set", () => {
-    const resolved = resolveTerminalShell({ platform: "linux", env: {} });
-    expect(resolved).toEqual({ shell: "/bin/bash", args: ["-l"] });
-  });
-
-  it("uses ComSpec on windows", () => {
-    const resolved = resolveTerminalShell({
-      platform: "win32",
-      env: { ComSpec: "C:/Windows/System32/cmd.exe" },
-    });
-    expect(resolved).toEqual({ shell: "C:/Windows/System32/cmd.exe", args: [] });
-  });
-});
-
-describe("resolveTerminalLaunch", () => {
-  it("blocks when the terminal is disabled", () => {
-    const result = resolveTerminalLaunch({ config: {} as OpenClawConfig, enabled: false });
-    expect(result).toEqual({ ok: false, block: { kind: "disabled" } });
-  });
-
-  it("returns a host plan starting in the agent workspace", () => {
-    const workspace = tempDirs.make("term-ws-");
-    const config = {
-      agents: { defaults: { workspace } },
-    } as unknown as OpenClawConfig;
-    const result = resolveTerminalLaunch({
-      config,
-      enabled: true,
-      env: { SHELL: "/bin/zsh" },
-      platform: "linux",
-    });
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.plan.cwd).toBe(workspace);
-      expect(result.plan.shell).toBe("/bin/zsh");
-      expect(result.plan.args).toEqual(["-l"]);
-      expect(result.plan.agentId).toBeTruthy();
-    }
-  });
-
-  it("fails closed for a fully sandboxed (mode: all) agent", () => {
-    const config = {
-      agents: { defaults: { sandbox: { mode: "all" } } },
-    } as unknown as OpenClawConfig;
-    const result = resolveTerminalLaunch({ config, enabled: true });
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.block.kind).toBe("sandboxed");
-      if (result.block.kind === "sandboxed") {
-        expect(result.block.mode).toBe("all");
-      }
-    }
-  });
-
-  it("allows a host terminal under non-main sandbox mode (main session runs on host)", () => {
-    const workspace = tempDirs.make("term-ws-nm-");
-    const config = {
-      agents: { defaults: { workspace, sandbox: { mode: "non-main" } } },
-    } as unknown as OpenClawConfig;
-    const result = resolveTerminalLaunch({
-      config,
-      enabled: true,
-      env: { SHELL: "/bin/zsh" },
-      platform: "linux",
-    });
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.plan.cwd).toBe(workspace);
-    }
-  });
-
-  it("fails closed for an unknown explicit agent id", () => {
-    // Every configured agent is fully sandboxed; an unknown id must not fall
-    // through to the (unsandboxed) global defaults and a host-home shell.
-    const config = {
-      agents: {
-        list: [{ id: "locked", sandbox: { mode: "all" } }],
+const disabled: OpenClawConfig = { gateway: { terminal: { enabled: false } } };
+const enabled: OpenClawConfig = { gateway: { terminal: { enabled: true } } };
+const hot = { restartPending: false };
+const restart = { restartPending: true };
+const acceptHot = { retireRejectedRestart: false };
+const retireRestart = { retireRejectedRestart: true };
+function terminalConfig(
+  terminal: NonNullable<NonNullable<OpenClawConfig["gateway"]>["terminal"]>,
+  port?: number,
+): OpenClawConfig {
+  return { gateway: { terminal, ...(port === undefined ? {} : { port }) } };
+}
+const shellConfig = (shell: string) => terminalConfig({ enabled: true, shell });
+function fleetConfig(blocked?: "alpha" | "beta"): OpenClawConfig {
+  return {
+    agents: {
+      ownership: "explicit",
+      entries: {
+        alpha: blocked === "alpha" ? { sandbox: { mode: "all" } } : {},
+        beta: blocked === "beta" ? { sandbox: { mode: "all" } } : {},
       },
-    } as unknown as OpenClawConfig;
-    const result = resolveTerminalLaunch({
-      config,
-      enabled: true,
-      agentId: "ghost",
-      env: { SHELL: "/bin/zsh" },
-      platform: "linux",
-    });
-    expect(result).toEqual({ ok: false, block: { kind: "unknown-agent", agentId: "ghost" } });
-  });
-
-  it("accepts an explicit id that names a configured agent", () => {
-    const workspace = tempDirs.make("term-ws-id-");
-    const config = {
-      agents: {
-        defaults: { workspace },
-        list: [{ id: "Ops" }],
-      },
-    } as unknown as OpenClawConfig;
-    const result = resolveTerminalLaunch({
-      config,
-      enabled: true,
-      agentId: "ops",
-      env: { SHELL: "/bin/zsh" },
-      platform: "linux",
-    });
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.plan.agentId).toBe("ops");
-    }
-  });
+    },
+  };
+}
+const sandboxConfig = (mode: "all" | "off"): OpenClawConfig => ({
+  ...enabled,
+  agents: { defaults: { sandbox: { mode } } },
 });
+function expectDisabled(policy: ReturnType<typeof createTerminalLaunchPolicy>) {
+  expect(policy.isEnabled()).toBe(false);
+  expect(policy.resolve()).toEqual({ ok: false, block: { kind: "disabled" } });
+}
+function expectShell(policy: ReturnType<typeof createTerminalLaunchPolicy>, shell: string) {
+  expect(policy.resolve()).toMatchObject({ ok: true, plan: { shell } });
+}
 
 describe("createTerminalLaunchPolicy", () => {
+  it("is enabled by default and fails closed when disabled, sandboxed, or unknown-agent", () => {
+    expect(createTerminalLaunchPolicy({}).isEnabled()).toBe(true);
+    expectDisabled(createTerminalLaunchPolicy(disabled));
+
+    const sandboxed = createTerminalLaunchPolicy(sandboxConfig("all"));
+    expect(sandboxed.resolve()).toMatchObject({
+      ok: false,
+      block: { kind: "sandboxed", mode: "all" },
+    });
+
+    const configured = createTerminalLaunchPolicy({
+      gateway: { terminal: { enabled: true } },
+      agents: { entries: { locked: { sandbox: { mode: "all" } } } },
+    });
+    expect(configured.resolve("ghost")).toEqual({
+      ok: false,
+      block: { kind: "unknown-agent", agentId: "ghost" },
+    });
+  });
+
+  it("requires an explicit terminal owner in explicit multi-agent fleets", () => {
+    const policy = createTerminalLaunchPolicy({
+      agents: {
+        ownership: "explicit",
+        entries: { main: {}, research: {} },
+      },
+    });
+
+    expect(policy.resolve()).toMatchObject({
+      ok: false,
+      block: {
+        kind: "owner-required",
+        message: expect.stringContaining("no explicit owner"),
+      },
+    });
+    expect(policy.resolve("research")).toMatchObject({
+      ok: true,
+      plan: { agentId: "research" },
+    });
+  });
+
   it("applies restart-bound revocations without granting access early", () => {
-    const enabled = {
-      gateway: { terminal: { enabled: true } },
-    } as OpenClawConfig;
-    const policy = createTerminalLaunchPolicy(enabled);
+    const initial = terminalConfig({ enabled: true }, 18789);
+    const policy = createTerminalLaunchPolicy(initial);
 
-    policy.prepareConfig({}, { restartPending: true });
-    policy.prepareConfig(enabled, { restartPending: true });
-    expect(policy.isEnabled()).toBe(false);
-    expect(policy.resolve()).toEqual({ ok: false, block: { kind: "disabled" } });
+    policy.prepareConfig(terminalConfig({ enabled: false }, 18790), restart);
+    policy.prepareConfig(initial, restart);
+    expectDisabled(policy);
 
-    const disabledPolicy = createTerminalLaunchPolicy({});
-    disabledPolicy.prepareConfig(enabled, { restartPending: true });
-    expect(disabledPolicy.isEnabled()).toBe(false);
-    expect(disabledPolicy.resolve()).toEqual({ ok: false, block: { kind: "disabled" } });
+    policy.prepareConfig(terminalConfig({ enabled: true, shell: "/bin/new-shell" }, 18790), hot);
+    policy.commitConfig();
+    policy.acceptConfig(acceptHot);
+    expectDisabled(policy);
+
+    const disabledPolicy = createTerminalLaunchPolicy(disabled);
+    disabledPolicy.prepareConfig(initial, restart);
+    expectDisabled(disabledPolicy);
   });
 
-  it("preserves sandbox revocations across later restart-bound updates", () => {
-    const workspace = tempDirs.make("term-policy-agent-");
-    const baseConfig: OpenClawConfig = {
-      gateway: { terminal: { enabled: true } },
-      agents: { defaults: { workspace }, list: [{ id: "ops" }] },
-    };
+  it("preserves restart revocations across updates and isolates hot restrictions by agent", () => {
+    const baseConfig: OpenClawConfig = fleetConfig();
     const policy = createTerminalLaunchPolicy(baseConfig);
-    policy.prepareConfig(
-      {
-        ...baseConfig,
-        agents: {
-          defaults: { workspace },
-          list: [{ id: "ops", sandbox: { mode: "all" } }],
+
+    policy.prepareConfig(fleetConfig("alpha"), restart);
+    policy.prepareConfig(baseConfig, restart);
+    policy.prepareConfig(fleetConfig("beta"), hot);
+
+    expect(policy.resolve("alpha")).toMatchObject({ ok: false, block: { kind: "sandboxed" } });
+    expect(policy.resolve("beta").ok).toBe(false);
+
+    policy.acceptConfig(acceptHot);
+    expect(policy.resolve("alpha").ok).toBe(false);
+    expect(policy.resolve("beta").ok).toBe(true);
+
+    policy.acceptConfig(retireRestart);
+    expect(policy.resolve("alpha").ok).toBe(true);
+  });
+
+  it.each(["sandboxed", "unknown-agent"] as const)(
+    "retains a pending %s restriction when hot-enabling an initially disabled terminal",
+    (kind) => {
+      const initial: OpenClawConfig = {
+        ...disabled,
+        agents: { ownership: "explicit", entries: { ops: {}, other: {} } },
+      };
+      const policy = createTerminalLaunchPolicy(initial);
+      policy.prepareConfig(
+        {
+          gateway: { ...initial.gateway, port: 18790 },
+          agents: {
+            ...initial.agents,
+            entries:
+              kind === "sandboxed"
+                ? { ops: { sandbox: { mode: "all" } }, other: {} }
+                : { other: {} },
+          },
         },
-      },
-      { restartPending: true },
-    );
-    policy.prepareConfig(baseConfig, { restartPending: true });
+        restart,
+      );
+      policy.acceptConfig(acceptHot);
+      policy.prepareConfig(
+        { ...initial, gateway: { port: 18790, terminal: { enabled: true } } },
+        hot,
+      );
+      policy.commitConfig();
+      policy.acceptConfig(acceptHot);
 
-    const resolved = policy.resolve("ops");
-    expect(resolved.ok).toBe(false);
-    if (!resolved.ok) {
-      expect(resolved.block.kind).toBe("sandboxed");
-    }
-  });
+      expect(policy.isEnabled()).toBe(true);
+      expect(policy.resolve("ops")).toMatchObject({ ok: false, block: { kind } });
+      expect(policy.resolve("other").ok).toBe(true);
+    },
+  );
 
-  it("keeps current launch details until a restart-bound change takes effect", () => {
-    const workspace = tempDirs.make("term-policy-");
-    const policy = createTerminalLaunchPolicy({
-      gateway: { terminal: { enabled: true, shell: "/bin/old-shell" } },
-      agents: { defaults: { workspace } },
-    });
+  it.each([false, true])(
+    "publishes shell changes only at hot commit with pending restart=%s",
+    (restartPending) => {
+      const initial = shellConfig("/bin/old-shell");
+      const policy = createTerminalLaunchPolicy(initial);
+      const originalLaunch = policy.resolve();
+      if (restartPending) {
+        policy.prepareConfig(
+          terminalConfig({ enabled: true, shell: "/bin/new-shell" }, 18790),
+          restart,
+        );
+        expectShell(policy, "/bin/old-shell");
+      }
+      const nextConfig = shellConfig("/bin/new-shell");
+      policy.prepareConfig(nextConfig, hot);
+      expectShell(policy, "/bin/old-shell");
 
-    policy.prepareConfig(
-      {
-        gateway: { terminal: { enabled: true, shell: "/bin/new-shell" } },
-        agents: { defaults: { workspace } },
-      },
-      { restartPending: true },
-    );
+      policy.commitConfig();
+      expectShell(policy, "/bin/new-shell");
+      expect(originalLaunch).toMatchObject({ ok: true, plan: { shell: "/bin/old-shell" } });
 
-    const resolved = policy.resolve();
-    expect(resolved.ok).toBe(true);
-    if (resolved.ok) {
-      expect(resolved.plan.shell).toBe("/bin/old-shell");
-    }
+      policy.prepareConfig(terminalConfig({ shell: "/bin/rejected-shell" }), hot);
+      policy.acceptConfig(acceptHot);
+      policy.commitConfig();
+      expectShell(policy, "/bin/new-shell");
 
-    policy.prepareConfig(
-      {
-        gateway: { terminal: { enabled: true, shell: "/bin/new-shell" } },
-        agents: { defaults: { workspace, sandbox: { mode: "all" } } },
-      },
-      { restartPending: false },
-    );
-    const tightened = policy.resolve();
-    expect(tightened.ok).toBe(false);
-    if (!tightened.ok) {
-      expect(tightened.block.kind).toBe("sandboxed");
-    }
-  });
-
-  it("applies non-restart sandbox policy changes immediately", () => {
-    const policy = createTerminalLaunchPolicy({
-      gateway: { terminal: { enabled: true } },
-    });
-    policy.prepareConfig(
-      {
-        gateway: { terminal: { enabled: true } },
-        agents: { defaults: { sandbox: { mode: "all" } } },
-      },
-      { restartPending: false },
-    );
-
-    const blocked = policy.resolve();
-    expect(blocked.ok).toBe(false);
-    if (!blocked.ok) {
-      expect(blocked.block.kind).toBe("sandboxed");
-    }
-  });
+      const defaults = createTerminalLaunchPolicy({}).resolve();
+      policy.prepareConfig({}, hot);
+      policy.commitConfig();
+      expect(policy.resolve()).toEqual(defaults);
+    },
+  );
 
   it("does not grant a non-restart policy relaxation before commit", () => {
-    const policy = createTerminalLaunchPolicy({
-      gateway: { terminal: { enabled: true } },
-      agents: { defaults: { sandbox: { mode: "all" } } },
-    });
-    policy.prepareConfig(
-      {
-        gateway: { terminal: { enabled: true } },
-        agents: { defaults: { sandbox: { mode: "off" } } },
-      },
-      { restartPending: false },
-    );
+    const policy = createTerminalLaunchPolicy(sandboxConfig("all"));
+    policy.prepareConfig(sandboxConfig("off"), hot);
     expect(policy.resolve().ok).toBe(false);
 
     policy.commitConfig();
     expect(policy.resolve().ok).toBe(true);
   });
 
-  it("retains failed hot-reload revocations until a later commit succeeds", () => {
-    const baseConfig: OpenClawConfig = {
-      gateway: { terminal: { enabled: true } },
-      agents: { defaults: { sandbox: { mode: "off" } } },
-    };
-    const policy = createTerminalLaunchPolicy(baseConfig);
-    policy.prepareConfig(
-      {
-        gateway: { terminal: { enabled: true } },
-        agents: { defaults: { sandbox: { mode: "all" } } },
-      },
-      { restartPending: false },
-    );
-    // Simulate a failed hot reload, followed by a relaxation that has not
-    // succeeded yet. The first attempt's revocation must remain in force.
-    policy.prepareConfig(baseConfig, { restartPending: false });
-    expect(policy.resolve().ok).toBe(false);
-
-    policy.commitConfig();
-    expect(policy.resolve().ok).toBe(true);
-
+  it("retires a failed hot restriction when the replacement restart is accepted", () => {
+    const baseConfig: OpenClawConfig = sandboxConfig("off");
     const restartPolicy = createTerminalLaunchPolicy(baseConfig);
-    restartPolicy.prepareConfig(
-      {
-        ...baseConfig,
-        agents: { defaults: { sandbox: { mode: "all" } } },
-      },
-      { restartPending: false },
-    );
-    restartPolicy.prepareConfig(baseConfig, { restartPending: true });
+    restartPolicy.prepareConfig(sandboxConfig("all"), hot);
+    restartPolicy.prepareConfig(baseConfig, restart);
     expect(restartPolicy.resolve().ok).toBe(false);
+    restartPolicy.acceptConfig(acceptHot);
+    restartPolicy.commitConfig();
+    expect(restartPolicy.resolve().ok).toBe(true);
   });
 
-  it("does not promote a terminal setting previously ignored by reload mode", () => {
-    const disabledPolicy = createTerminalLaunchPolicy({});
-    disabledPolicy.prepareConfig(
-      {
-        gateway: { terminal: { enabled: true } },
-        agents: { defaults: { sandbox: { mode: "non-main" } } },
-      },
-      { restartPending: false },
-    );
-    disabledPolicy.commitConfig();
-    expect(disabledPolicy.isEnabled()).toBe(false);
-    expect(disabledPolicy.resolve()).toEqual({ ok: false, block: { kind: "disabled" } });
+  it.each(["all", "off"] as const)("publishes %s after retiring a rejected restart", (mode) => {
+    const policy = createTerminalLaunchPolicy(mode === "all" ? enabled : sandboxConfig("all"));
+    policy.prepareConfig(disabled, restart);
+    policy.prepareConfig(sandboxConfig(mode), hot);
+    policy.commitConfig();
+    expectDisabled(policy);
+    policy.acceptConfig(retireRestart);
+    policy.commitConfig();
+    expect(policy.isEnabled()).toBe(true);
+    expect(policy.resolve().ok).toBe(mode === "off");
+  });
 
-    const enabledPolicy = createTerminalLaunchPolicy({
-      gateway: { terminal: { enabled: true, shell: "/bin/current-shell" } },
-    });
-    enabledPolicy.prepareConfig(
-      {
-        gateway: { terminal: { enabled: false, shell: "/bin/ignored-shell" } },
-        agents: { defaults: { sandbox: { mode: "non-main" } } },
-      },
-      { restartPending: false },
-    );
-    enabledPolicy.commitConfig();
-    expect(enabledPolicy.isEnabled()).toBe(true);
-    const resolved = enabledPolicy.resolve();
-    expect(resolved.ok).toBe(true);
-    if (resolved.ok) {
-      expect(resolved.plan.shell).toBe("/bin/current-shell");
+  it.each([
+    ["off", false],
+    ["all", false],
+    ["off", true],
+  ] as const)("retires an uncommitted hot candidate (base=%s, restart=%s)", (mode, pending) => {
+    const base = sandboxConfig(mode);
+    const policy = createTerminalLaunchPolicy(base);
+    if (pending) {
+      policy.prepareConfig(base, restart);
     }
-
-    enabledPolicy.prepareConfig({}, { restartPending: true });
-    enabledPolicy.prepareConfig(
-      {
-        gateway: { terminal: { enabled: true } },
-        agents: { defaults: { sandbox: { mode: "non-main" } } },
-      },
-      { restartPending: false },
-    );
-    expect(enabledPolicy.isEnabled()).toBe(false);
+    policy.prepareConfig(sandboxConfig(mode === "off" ? "all" : "off"), hot);
+    expect(policy.resolve().ok).toBe(false);
+    policy.acceptConfig(acceptHot);
+    policy.commitConfig();
+    expect(policy.resolve().ok).toBe(mode === "off");
   });
+
+  it("retains committed hot restrictions while a restart is pending", () => {
+    const baseConfig = sandboxConfig("off");
+    const appliedPendingPolicy = createTerminalLaunchPolicy(baseConfig);
+    appliedPendingPolicy.prepareConfig(baseConfig, restart);
+    appliedPendingPolicy.prepareConfig(sandboxConfig("all"), hot);
+    appliedPendingPolicy.commitConfig();
+    appliedPendingPolicy.acceptConfig(acceptHot);
+    appliedPendingPolicy.commitConfig();
+    expect(appliedPendingPolicy.resolve().ok).toBe(false);
+    appliedPendingPolicy.prepareConfig(baseConfig, hot);
+    appliedPendingPolicy.commitConfig();
+    appliedPendingPolicy.acceptConfig(acceptHot);
+    appliedPendingPolicy.commitConfig();
+    expect(appliedPendingPolicy.resolve().ok).toBe(true);
+  });
+
+  it.each([false, true])(
+    "commits hot enablement and keeps failed disable restrictions until commit with pending restart=%s",
+    (restartPending) => {
+      const policy = createTerminalLaunchPolicy(disabled);
+      const port = restartPending ? 18790 : undefined;
+      const disabledConfig = terminalConfig({ enabled: false }, port);
+      const enabledConfig = terminalConfig({ enabled: true, shell: "/bin/sh" }, port);
+      if (restartPending) {
+        policy.prepareConfig(disabledConfig, restart);
+        policy.acceptConfig(acceptHot);
+      }
+      policy.prepareConfig(enabledConfig, hot);
+      expectDisabled(policy);
+
+      policy.commitConfig();
+      policy.acceptConfig(acceptHot);
+      expect(policy.isEnabled()).toBe(true);
+      expectShell(policy, "/bin/sh");
+
+      policy.prepareConfig(disabledConfig, hot);
+      expectDisabled(policy);
+      policy.prepareConfig(enabledConfig, hot);
+      expectDisabled(policy);
+      policy.commitConfig();
+      policy.acceptConfig(acceptHot);
+      expect(policy.isEnabled()).toBe(true);
+      expect(policy.resolve().ok).toBe(true);
+
+      policy.prepareConfig(disabledConfig, hot);
+      policy.commitConfig();
+      policy.acceptConfig(acceptHot);
+      expectDisabled(policy);
+    },
+  );
 });
 
 describe("buildTerminalEnv", () => {
-  it("carries the base env, defaults TERM, and marks the terminal", () => {
-    const env = buildTerminalEnv({ PATH: "/usr/bin", FOO: "bar" });
-    expect(env.PATH).toBe("/usr/bin");
-    expect(env.FOO).toBe("bar");
-    expect(env.TERM).toBe("xterm-256color");
-    expect(env.OPENCLAW_TERMINAL).toBe("1");
+  it.each([
+    [
+      { PATH: "/usr/bin", FOO: "bar" },
+      {
+        PATH: "/usr/bin",
+        FOO: "bar",
+        TERM: "xterm-256color",
+        COLORTERM: "truecolor",
+        OPENCLAW_TERMINAL: "1",
+      },
+    ],
+    [
+      { FORCE_COLOR: "0", NO_COLOR: "1", COLORTERM: undefined },
+      { FORCE_COLOR: "0", NO_COLOR: "1", COLORTERM: "truecolor" },
+    ],
+    [{ TERM: "screen-256color" }, { TERM: "screen-256color" }],
+  ])("preserves environment controls and supplies terminal defaults %#", (baseEnv, expected) => {
+    const original = { ...baseEnv };
+    expect(buildTerminalEnv(baseEnv)).toMatchObject(expected);
+    expect(baseEnv).toEqual(original);
   });
 
-  it("preserves an existing TERM", () => {
-    const env = buildTerminalEnv({ TERM: "screen-256color" });
-    expect(env.TERM).toBe("screen-256color");
+  it.each(["truecolor", "24bit", ""])("preserves explicit COLORTERM=%j", (colorterm) => {
+    expect(buildTerminalEnv({ COLORTERM: colorterm }).COLORTERM).toBe(colorterm);
+  });
+
+  it.each(["COLORTERM", "ColorTerm", "colorterm"])(
+    "preserves explicit Windows %s through catalog merging",
+    (key) => {
+      for (const value of ["truecolor", "24bit", "ansi", ""]) {
+        const baseEnv = { [key]: value };
+        const env = buildTerminalEnv(baseEnv, "win32");
+        const merged = mergeProcessEnv([env], "win32");
+        expect(resolveEnvironmentValue(merged, "COLORTERM", "win32")).toBe(value);
+        expect(env[key]).toBe(value);
+        expect(baseEnv).toEqual({ [key]: value });
+      }
+    },
+  );
+
+  it("keeps platform key semantics and catalog override precedence", () => {
+    expect(buildTerminalEnv({}, "win32").COLORTERM).toBe("truecolor");
+    expect(buildTerminalEnv({ colorterm: "ansi" }, "linux")).toMatchObject({
+      COLORTERM: "truecolor",
+      colorterm: "ansi",
+    });
+    const env = buildTerminalEnv({ ColorTerm: "24bit", colorterm: "ansi" }, "win32");
+    expect(resolveEnvironmentValue(env, "COLORTERM", "win32")).toBe("24bit");
+    const merged = mergeProcessEnv([env, { colorterm: "" }], "win32");
+    expect(resolveEnvironmentValue(merged, "COLORTERM", "win32")).toBe("");
+  });
+});
+
+describe("resolveTerminalSpawnPlan", () => {
+  it("quotes every command argument for a login shell", () => {
+    const plan = resolveTerminalSpawnPlan({
+      agentId: "main",
+      cwd: "/work",
+      shell: "/bin/zsh",
+      args: ["-l"],
+      initialCommand: ["codex", "resume", "a b;$HOME", "it's"],
+    });
+    expect(plan).toMatchObject({
+      shell: "/bin/zsh",
+      args: ["-il", "-c", "'codex' 'resume' 'a b;$HOME' 'it'\"'\"'s'"],
+    });
+  });
+
+  it("uses a valid cwd override and falls back to home for a missing override", () => {
+    const cwd = tempDirs.make("terminal-resume-cwd-");
+    const base = {
+      agentId: "main",
+      cwd: "/missing/base",
+      shell: "/bin/sh",
+      args: [],
+      initialCommand: ["claude", "--resume", "id"],
+    };
+    expect(resolveTerminalSpawnPlan({ ...base, cwdOverride: cwd }).cwd).toBe(cwd);
+    withEnv({ HOME: "/fallback/home" }, () => {
+      expect(resolveTerminalSpawnPlan({ ...base, cwdOverride: "/definitely/missing" }).cwd).toBe(
+        "/fallback/home",
+      );
+    });
+  });
+
+  it("spawns the resume executable directly on Windows", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      expect(
+        resolveTerminalSpawnPlan({
+          agentId: "main",
+          cwd: "/work",
+          shell: "cmd.exe",
+          args: [],
+          initialCommand: ["codex.exe", "resume", "thread"],
+        }),
+      ).toMatchObject({ shell: "codex.exe", args: ["resume", "thread"] });
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
   });
 });

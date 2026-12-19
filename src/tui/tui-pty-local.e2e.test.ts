@@ -1,164 +1,148 @@
-// Exercises slower TUI PTY paths against real local and Gateway backends.
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
-import { createOpenClawTestInstance } from "../../test/helpers/openclaw-test-instance.js";
+import { setTimeout as waitForProcessTick } from "node:timers/promises";
+import { afterAll, beforeAll, describe, expect, it, type TestFunction } from "vitest";
+import {
+  writeOpenAiResponsesSse,
+  writeOpenAiResponsesText,
+} from "../../test/helpers/openai-responses-sse.js";
+import {
+  createOpenClawTestInstance,
+  type OpenClawTestInstance,
+} from "../../test/helpers/openclaw-test-instance.js";
+import { isProcessAlive } from "../../test/helpers/process-wait.js";
+import { createDeferred, withinTest } from "../../test/helpers/promise.js";
+import { runQaGatewayFixture } from "../../test/helpers/qa-gateway-cleanup.js";
+import { resolveAgentModelPrimaryValue } from "../config/model-input.js";
+import { loadSessionEntry } from "../config/sessions/session-accessor.js";
+import type { ModelProviderConfig } from "../config/types.models.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { buildOpenAiResponsesTestModel } from "../gateway/test-openai-responses-model.js";
+import { listUsageCountedTranscriptStats } from "../infra/session-cost-usage-collection.test-support.js";
+import { resolveOpenClawAgentSqlitePath } from "../state/openclaw-agent-db.paths.js";
+import { withEnv, withEnvAsync } from "../test-utils/env.js";
+import { killPidIfAlive } from "../test-utils/process-tree.js";
+import { sleep } from "../utils/sleep.js";
 import { GatewayChatClient } from "./gateway-chat.js";
-import { sleep, startPty, waitFor, type PtyRun } from "./tui-pty-test-support.js";
+import { extractTextFromMessage } from "./tui-formatters.js";
+import {
+  synchronizedFrameRows,
+  waitForSynchronizedFrameRows,
+} from "./tui-pty-harness-assertion-test-support.js";
+import {
+  cleanupStartedFixture,
+  createChatTerminalObserver,
+  createIdempotentCleanup,
+  createFreshSession,
+  createLocalShellControlFloodOwner,
+  lastOutputIndexAfter,
+  readLocalShellControlFloodPids,
+  registerIdempotentCleanup,
+  prepareLocalAuthProviderFixture,
+  signInToLocalPtyProvider,
+  readLocalPtyAuthProfile,
+  writeJsonFixture,
+  startGatewayCaseControlClient,
+  waitForOutputAfter,
+} from "./tui-pty-local-test-support.js";
+import { readRequestBody, writeTuiModelHttpJson } from "./tui-pty-model-http-test-support.js";
+import { buildTuiProcessArgs } from "./tui-pty-process-test-support.js";
+import { startRuntimePty, waitFor, type PtyRun } from "./tui-pty-test-support.js";
 
 type MockModelServer = {
   baseUrl: string;
-  requests: () => MockModelRequest[];
+  requests: (modelId?: string) => MockModelRequest[];
+  releaseFirstResponse: (modelId: string) => void;
   stop: () => Promise<void>;
 };
 
+type MockModelBehavior = {
+  replyText: string;
+  holdFirstResponse?: boolean;
+  invalidEdit?: boolean;
+  followupReplyText?: string;
+};
+
 type MockModelRequest = {
-  method: string;
-  path: string;
+  authorization?: string;
   body: Record<string, unknown>;
 };
 
-const activeRuns: PtyRun[] = [];
+type GatewayScenario = MockModelBehavior & {
+  agentId: string;
+  modelId: string;
+};
+
+const SHARED_GATEWAY_AGENT_ID = "tui-pty-gateway";
+const itWithBuiltCli = process.env.OPENCLAW_TUI_PTY_USE_BUILT_CLI === "1" ? it : it.skip;
+
+function gatewayScenario(id: string): GatewayScenario;
+function gatewayScenario<T extends Partial<GatewayScenario>>(
+  id: string,
+  overrides: T,
+): GatewayScenario & T;
+function gatewayScenario(id: string, overrides: Partial<GatewayScenario> = {}): GatewayScenario {
+  return {
+    agentId: SHARED_GATEWAY_AGENT_ID,
+    modelId: `tui-pty-${id}`,
+    replyText: "FIRST_RUN_ACTIVE",
+    ...overrides,
+  };
+}
+const followup = { holdFirstResponse: true, followupReplyText: "FOLLOWUP_RUN_COMPLETE" };
+const GATEWAY_SCENARIOS = {
+  history: gatewayScenario("history", {
+    replyText: "T02_HISTORY_ASSISTANT",
+    followupReplyText: "T03_RESUMED_REPLY",
+  }),
+  followup: gatewayScenario("followup", followup),
+  reconnect: gatewayScenario("reconnect", { replyText: "RECONNECTED_RUN_COMPLETE" }),
+};
+
+type GatewayScenarioId = keyof typeof GATEWAY_SCENARIOS;
+
 const LOCAL_STARTUP_TIMEOUT_MS = 60_000;
 const LOCAL_OUTPUT_TIMEOUT_MS = 120_000;
 const LOCAL_EXIT_TIMEOUT_MS = 4_000;
 const LOCAL_TEST_TIMEOUT_MS = 150_000;
+const SUBMISSION_SETTLE_MS = 150;
 
-async function waitForOutputAfter(run: PtyRun, needle: string, offset: number) {
+async function waitForModelRequests(
+  fixture: {
+    run: PtyRun;
+    mockModel: { requests: () => MockModelRequest[] };
+    gateway?: { logs: () => string };
+  },
+  count: number,
+) {
   await waitFor({
     timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-    read: () => (run.output().slice(offset).includes(needle) ? true : null),
+    read: () => (fixture.mockModel.requests().length === count ? true : null),
     onTimeout: () =>
       new Error(
-        `timed out waiting for ${JSON.stringify(needle)} after offset ${offset}\n${run.output()}`,
+        `expected ${count} model requests\nrequests=${JSON.stringify(fixture.mockModel.requests())}\n${fixture.gateway?.logs() ?? ""}\n${fixture.run.output()}`,
       ),
   });
 }
 
-async function readRequestBody(req: IncomingMessage): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
+type CleanupRegistrar = (cleanup: () => Promise<void>) => void;
 
-function writeJson(res: ServerResponse, status: number, body: unknown) {
-  const text = JSON.stringify(body);
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(text),
-    "cache-control": "no-store",
-  });
-  res.end(text);
-}
-
-async function writeResponsesSse(res: ServerResponse, text: string, completionDelayMs = 0) {
-  const id = "msg_tui_pty_local";
-  const events = [
-    {
-      type: "response.output_item.added",
-      item: { type: "message", id, role: "assistant", content: [], status: "in_progress" },
-    },
-    {
-      type: "response.output_text.delta",
-      item_id: id,
-      output_index: 0,
-      content_index: 0,
-      delta: text,
-    },
-    {
-      type: "response.output_text.done",
-      item_id: id,
-      output_index: 0,
-      content_index: 0,
+async function writeResponsesSse(
+  res: ServerResponse,
+  text: string,
+  completionGate?: Promise<void>,
+) {
+  await completionGate;
+  if (!res.destroyed) {
+    writeOpenAiResponsesText(res, {
       text,
-    },
-    {
-      type: "response.output_item.done",
-      item: {
-        type: "message",
-        id,
-        role: "assistant",
-        status: "completed",
-        content: [{ type: "output_text", text, annotations: [] }],
-      },
-    },
-    {
-      type: "response.completed",
-      response: {
-        id: "resp_tui_pty_local",
-        status: "completed",
-        output: [
-          {
-            type: "message",
-            id,
-            role: "assistant",
-            status: "completed",
-            content: [{ type: "output_text", text, annotations: [] }],
-          },
-        ],
-        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-      },
-    },
-  ];
-  res.writeHead(200, {
-    "content-type": "text/event-stream",
-    "cache-control": "no-store",
-    connection: "keep-alive",
-  });
-  res.write(`data: ${JSON.stringify(events[0])}\n\n`);
-  if (completionDelayMs > 0) {
-    await sleep(completionDelayMs);
+      messageId: "msg_tui_pty_local",
+      responseId: "resp_tui_pty_local",
+    });
   }
-  if (res.destroyed) {
-    return;
-  }
-  const completionBody = `${events
-    .slice(1)
-    .map((event) => `data: ${JSON.stringify(event)}\n\n`)
-    .join("")}data: [DONE]\n\n`;
-  res.end(completionBody);
-}
-
-function writeInvalidEditCallSse(res: ServerResponse, requestIndex: number) {
-  const item = {
-    type: "function_call",
-    id: `fc_tui_validation_${requestIndex}`,
-    call_id: `call_tui_validation_${requestIndex}`,
-    name: "edit",
-    arguments: "{}",
-    status: "completed",
-  };
-  const events = [
-    {
-      type: "response.output_item.added",
-      output_index: 0,
-      item: { ...item, status: "in_progress" },
-    },
-    { type: "response.output_item.done", output_index: 0, item },
-    {
-      type: "response.completed",
-      response: {
-        id: `resp_tui_validation_${requestIndex}`,
-        status: "completed",
-        output: [item],
-        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-      },
-    },
-  ];
-  res.writeHead(200, {
-    "content-type": "text/event-stream",
-    "cache-control": "no-store",
-    connection: "keep-alive",
-  });
-  res.end(
-    `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
-  );
 }
 
 async function readJsonRequest(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -166,46 +150,94 @@ async function readJsonRequest(req: IncomingMessage): Promise<Record<string, unk
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }
 
-async function startMockModelServer(
-  replyText: string,
-  opts: {
-    firstResponseDelayMs?: number;
-    followupReplyText?: string;
-    invalidEditLoop?: boolean;
-  } = {},
+async function startRoutedMockModelServer(
+  behaviors: Readonly<Record<string, MockModelBehavior>>,
 ): Promise<MockModelServer> {
   const requests: MockModelRequest[] = [];
+  const requestsByModel = new Map<string, MockModelRequest[]>();
+  const firstResponseGates = new Map(
+    Object.entries(behaviors)
+      .filter(([, behavior]) => behavior.holdFirstResponse)
+      .map(([modelId]) => [modelId, createDeferred()] as const),
+  );
   const server = createServer((req, res) => {
     void (async () => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "GET" && (url.pathname === "/healthz" || url.pathname === "/readyz")) {
-        writeJson(res, 200, { ok: true });
+        writeTuiModelHttpJson(res, 200, { ok: true });
         return;
       }
       if (req.method === "GET" && url.pathname === "/v1/models") {
-        writeJson(res, 200, { data: [{ id: "gpt-5.5", object: "model" }] });
+        writeTuiModelHttpJson(res, 200, {
+          data: Object.keys(behaviors).map((id) => ({
+            id,
+            object: "model",
+          })),
+        });
         return;
       }
       if (req.method === "POST") {
         const body = await readJsonRequest(req);
-        const requestIndex = requests.length;
-        requests.push({ method: req.method, path: url.pathname, body });
         if (url.pathname === "/v1/responses" || url.pathname === "/responses") {
-          if (opts.invalidEditLoop) {
-            writeInvalidEditCallSse(res, requestIndex);
+          const modelId = typeof body.model === "string" ? body.model : "";
+          const request = {
+            authorization: req.headers.authorization,
+            body,
+          };
+          const behavior = behaviors[modelId];
+          if (!behavior) {
+            writeTuiModelHttpJson(res, 400, {
+              error: `unknown mock model: ${modelId || "missing"}`,
+            });
+            return;
+          }
+          const modelRequests = requestsByModel.get(modelId) ?? [];
+          if (!requestsByModel.has(modelId)) {
+            requestsByModel.set(modelId, modelRequests);
+          }
+          const requestIndex = modelRequests.length;
+          requests.push(request);
+          modelRequests.push(request);
+          if (behavior.invalidEdit && requestIndex < 2) {
+            // Hold the retry open until the PTY aborts the failed edit.
+            if (requestIndex === 1) {
+              return;
+            }
+            const item = {
+              type: "function_call",
+              id: "fc_edit",
+              call_id: "call_edit",
+              name: "edit",
+              arguments: "{}",
+              status: "completed",
+            };
+            writeOpenAiResponsesSse(res, [
+              {
+                type: "response.output_item.added",
+                output_index: 0,
+                item: { ...item, status: "in_progress" },
+              },
+              { type: "response.output_item.done", output_index: 0, item },
+              {
+                type: "response.completed",
+                response: { id: "resp_edit", status: "completed", output: [item] },
+              },
+            ]);
             return;
           }
           await writeResponsesSse(
             res,
-            requestIndex === 0 ? replyText : (opts.followupReplyText ?? replyText),
-            requestIndex === 0 ? (opts.firstResponseDelayMs ?? 0) : 0,
+            requestIndex === 0
+              ? behavior.replyText
+              : (behavior.followupReplyText ?? behavior.replyText),
+            requestIndex === 0 ? firstResponseGates.get(modelId)?.promise : undefined,
           );
           return;
         }
-        writeJson(res, 404, { error: "not found" });
+        writeTuiModelHttpJson(res, 404, { error: "not found" });
         return;
       }
-      writeJson(res, 404, { error: "not found" });
+      writeTuiModelHttpJson(res, 404, { error: "not found" });
     })();
   });
 
@@ -219,38 +251,33 @@ async function startMockModelServer(
   }
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
-    requests: () => requests,
+    requests: (modelId) => (modelId ? (requestsByModel.get(modelId) ?? []) : requests),
+    releaseFirstResponse: (modelId) => {
+      firstResponseGates.get(modelId)?.resolve();
+    },
     stop: async () => {
+      for (const gate of firstResponseGates.values()) {
+        gate.resolve();
+      }
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
-        // Aborted local runs can leave a provider keep-alive open. Force-close
-        // test-owned connections so cleanup does not wait for idle expiry.
         server.closeAllConnections();
       });
     },
   };
 }
 
-function buildTuiCliScript(args: string[]) {
-  const tuiCliModuleUrl = pathToFileURL(path.join(process.cwd(), "src/cli/tui-cli.ts")).href;
-  return [
-    `import { Command } from "commander";`,
-    `import { registerTuiCli } from ${JSON.stringify(tuiCliModuleUrl)};`,
-    `const program = new Command();`,
-    `program.exitOverride();`,
-    `registerTuiCli(program);`,
-    `program.parseAsync([process.execPath, "openclaw", ...${JSON.stringify(args)}], { from: "node" }).catch((error) => {`,
-    `  console.error(error);`,
-    `  process.exit(1);`,
-    `});`,
-  ].join("\n");
+function buildMockModelProvider(baseUrl: string, modelIds: string[]): ModelProviderConfig {
+  return {
+    baseUrl: `${baseUrl}/v1`,
+    apiKey: "test",
+    api: "openai-responses",
+    request: { allowPrivateNetwork: true },
+    models: modelIds.map((id) => buildOpenAiResponsesTestModel(id)),
+  };
 }
 
-function buildLocalModeConfig(params: {
-  workspaceDir: string;
-  providerBaseUrl: string;
-  toolsProfile?: "minimal" | "coding";
-}) {
+function buildLocalModeConfig(params: { workspaceDir: string; providerBaseUrl: string }) {
   return {
     plugins: {
       enabled: false,
@@ -268,39 +295,20 @@ function buildLocalModeConfig(params: {
         skills: [],
         skipBootstrap: true,
       },
-      list: [
-        {
-          id: "main",
-          default: true,
+      entries: {
+        main: {
           skills: [],
           model: { primary: "tui-pty-mock/gpt-5.5" },
         },
-      ],
+      },
     },
     tools: {
-      profile: params.toolsProfile ?? "minimal",
+      profile: "minimal",
     },
     models: {
       mode: "replace",
       providers: {
-        "tui-pty-mock": {
-          baseUrl: `${params.providerBaseUrl}/v1`,
-          apiKey: "test",
-          api: "openai-responses",
-          request: { allowPrivateNetwork: true },
-          models: [
-            {
-              id: "gpt-5.5",
-              name: "gpt-5.5",
-              api: "openai-responses",
-              reasoning: false,
-              input: ["text"],
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-              contextWindow: 128000,
-              maxTokens: 4096,
-            },
-          ],
-        },
+        "tui-pty-mock": buildMockModelProvider(params.providerBaseUrl, ["gpt-5.5"]),
       },
     },
     gateway: {
@@ -311,8 +319,49 @@ function buildLocalModeConfig(params: {
   } satisfies OpenClawConfig;
 }
 
-async function startLocalModeTui(opts: { invalidEditLoop?: boolean } = {}) {
-  const replyText = "LOCAL_PTY_RESPONSE";
+async function cleanupLocalModeResources(params: {
+  run?: PtyRun;
+  mockModel: MockModelServer;
+  tempDir: string;
+}) {
+  const settled = await Promise.allSettled([
+    ...(params.run ? [params.run.dispose()] : []),
+    params.mockModel.stop(),
+  ]);
+  const failures = settled.flatMap((result) =>
+    result.status === "rejected" ? [result.reason] : [],
+  );
+  try {
+    await rm(params.tempDir, { recursive: true, force: true });
+  } catch (error) {
+    failures.push(error);
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(failures, "local TUI PTY fixture cleanup failed");
+  }
+}
+
+async function startLocalModeTui(
+  registerCleanup: CleanupRegistrar,
+  opts: {
+    cliArgs?: string[];
+    invalidEdit?: boolean;
+    followupReplyText?: string;
+    replyText?: string;
+    prepareConfig?: (params: {
+      config: OpenClawConfig;
+      tempDir: string;
+      stateDir: string;
+    }) => Promise<OpenClawConfig> | OpenClawConfig;
+    prepareEnv?: (params: {
+      env: NodeJS.ProcessEnv;
+      tempDir: string;
+      stateDir: string;
+    }) => Promise<NodeJS.ProcessEnv> | NodeJS.ProcessEnv;
+    nativeProcessOwner?: (params: { tempDir: string }) => Promise<string> | string;
+  } = {},
+) {
+  const replyText = opts.replyText ?? "LOCAL_PTY_RESPONSE";
   const tempDir = await mkdtemp(path.join(tmpdir(), "openclaw-tui-pty-local-"));
   const workspaceDir = path.join(tempDir, "workspace");
   const homeDir = path.join(tempDir, "home");
@@ -321,544 +370,1137 @@ async function startLocalModeTui(opts: { invalidEditLoop?: boolean } = {}) {
   const xdgDataHome = path.join(tempDir, "xdg-data");
   const xdgCacheHome = path.join(tempDir, "xdg-cache");
   const configPath = path.join(tempDir, "openclaw.json");
-  const mockModel = await startMockModelServer(replyText, {
-    invalidEditLoop: opts.invalidEditLoop,
+  let env: NodeJS.ProcessEnv = {
+    HOME: homeDir,
+    OPENCLAW_HOME: homeDir,
+    OPENCLAW_CONFIG_PATH: configPath,
+    OPENCLAW_STATE_DIR: stateDir,
+    OPENCLAW_TUI_LOCAL_RUN_SHUTDOWN_GRACE_MS: "500",
+    OPENCLAW_AGENT_DIR: undefined,
+    OPENCLAW_SKIP_PROVIDERS: undefined,
+    XDG_CONFIG_HOME: xdgConfigHome,
+    XDG_DATA_HOME: xdgDataHome,
+    XDG_CACHE_HOME: xdgCacheHome,
+    OPENCLAW_THEME: "dark",
+    OPENCLAW_CODEX_DISCOVERY_LIVE: "0",
+    NO_COLOR: undefined,
+  };
+  const mockModel = await startRoutedMockModelServer({
+    "gpt-5.5": {
+      replyText,
+      followupReplyText: opts.followupReplyText,
+      invalidEdit: opts.invalidEdit,
+    },
   });
-  const config = buildLocalModeConfig({
+  let config: OpenClawConfig = buildLocalModeConfig({
     workspaceDir,
     providerBaseUrl: mockModel.baseUrl,
-    toolsProfile: opts.invalidEditLoop ? "coding" : "minimal",
   });
-  const script = buildTuiCliScript(["tui", "--local"]);
-  await Promise.all([
-    mkdir(workspaceDir, { recursive: true }),
-    mkdir(homeDir, { recursive: true }),
-    mkdir(stateDir, { recursive: true }),
-    mkdir(xdgConfigHome, { recursive: true }),
-    mkdir(xdgDataHome, { recursive: true }),
-    mkdir(xdgCacheHome, { recursive: true }),
-    writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8"),
-  ]);
+  let run: PtyRun;
+  try {
+    config =
+      (await opts.prepareConfig?.({
+        config,
+        tempDir,
+        stateDir,
+      })) ?? config;
+    env = (await opts.prepareEnv?.({ env, tempDir, stateDir })) ?? env;
+    await Promise.all([
+      mkdir(workspaceDir, { recursive: true }),
+      mkdir(homeDir, { recursive: true }),
+      mkdir(stateDir, { recursive: true }),
+      mkdir(xdgConfigHome, { recursive: true }),
+      mkdir(xdgDataHome, { recursive: true }),
+      mkdir(xdgCacheHome, { recursive: true }),
+      writeJsonFixture(configPath, config),
+    ]);
 
-  const run = startPty(process.execPath, ["--import", "tsx", "--eval", script], {
-    activeRuns,
-    cwd: process.cwd(),
-    env: {
-      HOME: homeDir,
-      OPENCLAW_HOME: homeDir,
-      OPENCLAW_CONFIG_PATH: configPath,
-      OPENCLAW_STATE_DIR: stateDir,
-      XDG_CONFIG_HOME: xdgConfigHome,
-      XDG_DATA_HOME: xdgDataHome,
-      XDG_CACHE_HOME: xdgCacheHome,
-      OPENCLAW_THEME: "dark",
-      OPENCLAW_CODEX_DISCOVERY_LIVE: "0",
-      NO_COLOR: undefined,
-    },
-    exitTimeoutMs: LOCAL_EXIT_TIMEOUT_MS,
-    outputTimeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+    run = await startRuntimePty(
+      process.execPath,
+      await buildTuiProcessArgs(opts.cliArgs ?? ["tui", "--local"], {
+        nativeProcessOwner: await opts.nativeProcessOwner?.({ tempDir }),
+      }),
+      {
+        cwd: process.cwd(),
+        env,
+        exitTimeoutMs: LOCAL_EXIT_TIMEOUT_MS,
+        outputTimeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+      },
+    );
+  } catch (error) {
+    return await runQaGatewayFixture(
+      async (): Promise<never> => {
+        throw error;
+      },
+      () => cleanupLocalModeResources({ mockModel, tempDir }),
+    );
+  }
+
+  const cleanup = createIdempotentCleanup(async () => {
+    await cleanupLocalModeResources({ run, mockModel, tempDir });
   });
-
+  registerCleanup(cleanup);
   return {
-    kind: "local" as const,
     run,
     mockModel,
-    cleanup: async () => {
-      run.dispose();
-      await mockModel.stop();
-      await rm(tempDir, { recursive: true, force: true });
-    },
+    configPath,
+    env,
+    stateDir,
+    cleanup,
   };
 }
 
-async function startGatewayModeTui(params: {
-  queueMode: "followup" | "collect";
-  firstReplyText?: string;
-  firstResponseDelayMs?: number;
-  queueDebounceMs?: number;
-  invalidEditLoop?: boolean;
-}) {
-  const tempDir = await mkdtemp(path.join(tmpdir(), "openclaw-tui-pty-gateway-"));
-  const workspaceDir = path.join(tempDir, "workspace");
-  const mockModel = await startMockModelServer(params.firstReplyText ?? "FIRST_RUN_ACTIVE", {
-    firstResponseDelayMs: params.firstResponseDelayMs ?? 1_500,
-    followupReplyText: "FOLLOWUP_RUN_COMPLETE",
-    invalidEditLoop: params.invalidEditLoop,
+type SharedGatewayFixture = {
+  gateway: OpenClawTestInstance;
+  controlClient: GatewayChatClient;
+  mockModel: MockModelServer;
+  run: PtyRun;
+  cleanup: () => Promise<void>;
+};
+
+let sharedGatewayFixtureStartup: Promise<SharedGatewayFixture> | undefined;
+let gatewaySessionSequence = 0;
+
+function buildGatewayModeConfig(params: { tempDir: string; providerBaseUrl: string }) {
+  const scenarios: GatewayScenario[] = Object.values(GATEWAY_SCENARIOS);
+  const defaultScenario = GATEWAY_SCENARIOS.history;
+  const defaultModelRef = `tui-pty-mock/${defaultScenario.modelId}`;
+  const modelRefs = scenarios.map((scenario) => `tui-pty-mock/${scenario.modelId}`);
+  const base = buildLocalModeConfig({
+    workspaceDir: path.join(params.tempDir, defaultScenario.agentId),
+    providerBaseUrl: params.providerBaseUrl,
   });
-  const config = {
-    ...buildLocalModeConfig({
-      workspaceDir,
-      providerBaseUrl: mockModel.baseUrl,
-      toolsProfile: params.invalidEditLoop ? "coding" : "minimal",
-    }),
+  return {
+    ...base,
+    agents: {
+      ownership: "explicit",
+      defaults: {
+        workspace: path.join(params.tempDir, defaultScenario.agentId),
+        model: { primary: defaultModelRef },
+        models: Object.fromEntries(
+          modelRefs.map((modelRef) => [modelRef, { agentRuntime: { id: "openclaw" } }]),
+        ),
+        skills: [],
+        skipBootstrap: true,
+        systemAgent: { agentId: defaultScenario.agentId },
+        authInheritance: { agentId: defaultScenario.agentId },
+      },
+      entries: {
+        [defaultScenario.agentId]: {
+          workspace: path.join(params.tempDir, defaultScenario.agentId),
+          skills: [],
+          model: { primary: defaultModelRef },
+          tools: { profile: "minimal" },
+        },
+      },
+    },
+    talk: { agentId: defaultScenario.agentId },
+    models: {
+      mode: "replace",
+      providers: {
+        "tui-pty-mock": buildMockModelProvider(
+          params.providerBaseUrl,
+          scenarios.map((scenario) => scenario.modelId),
+        ),
+      },
+    },
     messages: {
       queue: {
-        mode: params.queueMode,
-        debounceMs: params.queueDebounceMs ?? 25,
+        mode: "followup",
       },
     },
   } satisfies OpenClawConfig;
-  const gateway = await createOpenClawTestInstance({
-    name: `tui-pty-gateway-${params.queueMode}`,
-    gatewayToken: "tui-pty-local",
-    config,
-    env: {
-      OPENCLAW_CODEX_DISCOVERY_LIVE: "0",
-      OPENCLAW_SKIP_PROVIDERS: undefined,
-    },
-  });
+}
+
+async function startSharedGatewayFixture(): Promise<SharedGatewayFixture> {
+  const tempDir = await mkdtemp(path.join(tmpdir(), "openclaw-tui-pty-gateway-"));
+  let mockModel: MockModelServer | undefined;
+  let gateway: OpenClawTestInstance | undefined;
+  let controlClient: GatewayChatClient | undefined;
+  let run: PtyRun | undefined;
   try {
-    await mkdir(workspaceDir, { recursive: true });
+    const scenarios: GatewayScenario[] = Object.values(GATEWAY_SCENARIOS);
+    await mkdir(path.join(tempDir, SHARED_GATEWAY_AGENT_ID), { recursive: true });
+    mockModel = await startRoutedMockModelServer(
+      Object.fromEntries(scenarios.map((scenario) => [scenario.modelId, scenario])),
+    );
+    gateway = await createOpenClawTestInstance({
+      name: "tui-pty-shared-gateway",
+      gatewayToken: "tui-pty-local",
+      config: buildGatewayModeConfig({ tempDir, providerBaseUrl: mockModel.baseUrl }),
+      env: {
+        OPENCLAW_CODEX_DISCOVERY_LIVE: "0",
+        OPENCLAW_SKIP_PROVIDERS: undefined,
+      },
+    });
     await gateway.startGateway();
-    const script = buildTuiCliScript([
-      "tui",
-      "--url",
-      gateway.url,
-      "--token",
-      gateway.gatewayToken,
-      "--session",
-      "agent:main:main",
-    ]);
-    const run = startPty(process.execPath, ["--import", "tsx", "--eval", script], {
-      activeRuns,
+
+    let controlClientConnected = false;
+    controlClient = new GatewayChatClient({
+      url: gateway.url,
+      token: gateway.gatewayToken,
+    });
+    controlClient.onConnected = () => {
+      controlClientConnected = true;
+    };
+    controlClient.start();
+    await waitFor({
+      timeoutMs: LOCAL_STARTUP_TIMEOUT_MS,
+      read: () => (controlClientConnected ? true : null),
+      onTimeout: () => new Error("shared Gateway control client did not connect"),
+    });
+
+    const initialScenario = GATEWAY_SCENARIOS.history;
+    const initialSessionKey = `agent:${initialScenario.agentId}:tui-pty-shared`;
+    await controlClient.createSession({
+      key: initialSessionKey,
+      agentId: initialScenario.agentId,
+    });
+    run = await startRuntimePty(
+      process.execPath,
+      await buildTuiProcessArgs([
+        "tui",
+        "--url",
+        gateway.url,
+        "--token",
+        gateway.gatewayToken,
+        "--session",
+        initialSessionKey,
+      ]),
+      {
+        cwd: process.cwd(),
+        env: {
+          ...gateway.env,
+          OPENCLAW_THEME: "dark",
+          NO_COLOR: undefined,
+        },
+        exitTimeoutMs: LOCAL_EXIT_TIMEOUT_MS,
+        outputTimeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+      },
+    );
+    await run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
+
+    const fixtureGateway = gateway;
+    const fixtureMockModel = mockModel;
+    const fixtureControlClient = controlClient;
+    const fixtureRun = run;
+    const cleanup = createIdempotentCleanup(() =>
+      runQaGatewayFixture(
+        () => fixtureRun.dispose(),
+        () => fixtureControlClient.stop(),
+        () => fixtureGateway.cleanup(),
+        () => fixtureMockModel.stop(),
+        () => rm(tempDir, { recursive: true, force: true }),
+      ),
+    );
+    return {
+      gateway: fixtureGateway,
+      controlClient: fixtureControlClient,
+      mockModel: fixtureMockModel,
+      run: fixtureRun,
+      cleanup,
+    };
+  } catch (error) {
+    return await runQaGatewayFixture(
+      async (): Promise<never> => {
+        throw error;
+      },
+      () => run?.dispose(),
+      () => controlClient?.stop(),
+      () => gateway?.cleanup(),
+      () => mockModel?.stop(),
+      () => rm(tempDir, { recursive: true, force: true }),
+    );
+  }
+}
+
+async function requireSharedGatewayFixture(): Promise<SharedGatewayFixture> {
+  if (!sharedGatewayFixtureStartup) {
+    throw new Error("shared Gateway fixture startup was not initialized");
+  }
+  return await sharedGatewayFixtureStartup;
+}
+
+async function startGatewayModeTui(
+  scenarioId: GatewayScenarioId,
+  registerCleanup: CleanupRegistrar,
+) {
+  const shared = await requireSharedGatewayFixture();
+  const scenario = GATEWAY_SCENARIOS[scenarioId];
+  const requestOffset = shared.mockModel.requests(scenario.modelId).length;
+  const sessionKey = `agent:${scenario.agentId}:tui-pty-${++gatewaySessionSequence}`;
+  const sessionKeys = new Set([sessionKey]);
+  const controlClient = new GatewayChatClient({
+    url: shared.gateway.url,
+    token: shared.gateway.gatewayToken,
+  });
+  const cleanup = await startGatewayCaseControlClient({
+    client: controlClient,
+    sessionKeys,
+    registerCleanup,
+    releaseResponse: () => shared.mockModel.releaseFirstResponse(scenario.modelId),
+    timeoutMs: LOCAL_STARTUP_TIMEOUT_MS,
+  });
+  await controlClient.createSession({ key: sessionKey, agentId: scenario.agentId });
+  await controlClient.patchSession({
+    key: sessionKey,
+    agentId: scenario.agentId,
+    model: `tui-pty-mock/${scenario.modelId}`,
+  });
+  const run = shared.run;
+  const adoptionOffset = run.visibleOutput().length;
+  await run.write(`/session ${sessionKey}\r`, { delay: false });
+  const sessionAcknowledgement = `session ${sessionKey.split(":").at(-1)}`;
+  await waitForOutputAfter(run, sessionAcknowledgement, adoptionOffset);
+  await waitFor({
+    timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+    read: () => {
+      const screen = synchronizedFrameRows(run.output(), run)[0]?.join("\n") ?? "";
+      return screen.includes(sessionAcknowledgement) &&
+        screen.includes(scenario.modelId) &&
+        screen.includes("| idle")
+        ? true
+        : null;
+    },
+    onTimeout: () => new Error("adopted Gateway session did not reach an idle final screen"),
+  });
+  const outputOffset = run.visibleOutput().length;
+  return {
+    kind: "gateway" as const,
+    controlClient,
+    run,
+    gateway: shared.gateway,
+    mockModel: {
+      requests: () => shared.mockModel.requests(scenario.modelId).slice(requestOffset),
+      releaseFirstResponse: () => shared.mockModel.releaseFirstResponse(scenario.modelId),
+    },
+    agentId: scenario.agentId,
+    sessionKey,
+    trackSession: (key: string) => sessionKeys.add(key),
+    outputOffset,
+    waitForOutput: async (needle: string, timeoutMs = LOCAL_OUTPUT_TIMEOUT_MS) =>
+      await waitForOutputAfter(run, needle, outputOffset, timeoutMs),
+    visibleOutput: () => run.visibleOutput().slice(outputOffset),
+    lastOutputIndex: (needle: string) => lastOutputIndexAfter(run, needle, outputOffset),
+    cleanup,
+  };
+}
+
+async function startIsolatedGatewayPty(params: {
+  gateway: OpenClawTestInstance;
+  registerCleanup: CleanupRegistrar;
+  sessionKey?: string;
+  token?: string;
+}) {
+  const { gateway, registerCleanup, sessionKey, token = gateway.gatewayToken } = params;
+  const tempDir = await mkdtemp(path.join(tmpdir(), "openclaw-tui-pty-gateway-client-"));
+  const launch = async (key?: string) => {
+    const args = ["tui", "--url", gateway.url, "--token", token];
+    if (key) {
+      args.push("--session", key);
+    }
+    return await startRuntimePty(process.execPath, await buildTuiProcessArgs(args), {
       cwd: process.cwd(),
       env: {
         ...gateway.env,
+        HOME: tempDir,
+        OPENCLAW_HOME: tempDir,
+        OPENCLAW_CONFIG_PATH: path.join(tempDir, "openclaw.json"),
+        OPENCLAW_STATE_DIR: tempDir,
+        OPENCLAW_AGENT_DIR: undefined,
+        OPENCLAW_GATEWAY_TOKEN: undefined,
+        OPENCLAW_GATEWAY_PASSWORD: undefined,
         OPENCLAW_THEME: "dark",
         NO_COLOR: undefined,
       },
       exitTimeoutMs: LOCAL_EXIT_TIMEOUT_MS,
       outputTimeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
     });
-    return {
-      kind: "gateway" as const,
-      run,
-      gateway,
-      mockModel,
-      cleanup: async () => {
-        run.dispose();
-        await gateway.cleanup();
-        await mockModel.stop();
-        await rm(tempDir, { recursive: true, force: true });
-      },
-    };
+  };
+  let run: PtyRun;
+  try {
+    await writeJsonFixture(path.join(tempDir, "openclaw.json"), {
+      agents: { entries: { [SHARED_GATEWAY_AGENT_ID]: {} } },
+    });
+    run = await launch(sessionKey);
   } catch (error) {
-    await gateway.cleanup();
-    await mockModel.stop();
     await rm(tempDir, { recursive: true, force: true });
     throw error;
   }
-}
-
-describe("TUI PTY real backends", () => {
-  afterEach(async () => {
-    for (const run of activeRuns.splice(0)) {
-      run.dispose();
+  const cleanup = createIdempotentCleanup(async () => {
+    try {
+      await run.dispose();
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
+  registerCleanup(cleanup);
+  return {
+    run,
+    cleanup,
+    async relaunch() {
+      await run.write("/exit\r", { delay: false });
+      expect((await run.waitForExit()).exitCode).toBe(0);
+      await run.dispose();
+      run = await launch();
+      return run;
+    },
+  };
+}
 
-  it(
-    "drives the real local backend with a mocked model endpoint",
-    async () => {
-      const fixture = await startLocalModeTui();
-      try {
+type GatewayHistory = { messages: unknown[]; sessionInfo?: Record<string, unknown> };
+function findOrderedTurn(messages: unknown[], userText: string, assistantText: string, after = -1) {
+  const exact = (message: unknown, role: "assistant" | "user", text: string) =>
+    (message as { role?: unknown } | null)?.role === role &&
+    extractTextFromMessage(message).trim() === text;
+  const user = messages.findIndex((m, i) => i > after && exact(m, "user", userText));
+  return user < 0
+    ? -1
+    : messages.findIndex((m, i) => i > user && exact(m, "assistant", assistantText));
+}
+async function waitForHistoryMessages(
+  client: GatewayChatClient,
+  key: string,
+  accept: (history: GatewayHistory) => boolean,
+) {
+  const deadline = Date.now() + LOCAL_OUTPUT_TIMEOUT_MS;
+  for (; Date.now() < deadline; await sleep(25)) {
+    const history = (await client.loadHistory({ sessionKey: key, limit: 100 })) as GatewayHistory;
+    if (Array.isArray(history.messages) && accept(history)) {
+      return history;
+    }
+  }
+  throw new Error(`history ${key} did not reach the expected authoritative state`);
+}
+describe("TUI PTY real backends", () => {
+  for (const alias of ["chat", "terminal"] as const) {
+    it(
+      `launches openclaw ${alias} as local mode through a real PTY`,
+      async ({ onTestFinished }) => {
+        const replyText = `${alias.toUpperCase()}_ALIAS_RESPONSE`;
+        const prompt =
+          alias === "terminal" ? "!literal initial message" : "message through chat alias";
+        const cliModelId = "claude-sonnet-5";
+        const cliModelRef = `claude-cli/${cliModelId}`;
+        const canonicalModelRef = `anthropic/${cliModelId}`;
+        const fixture = await startLocalModeTui(onTestFinished, {
+          cliArgs: alias === "terminal" ? [alias, "--message", prompt] : [alias],
+          replyText,
+          ...(alias === "chat"
+            ? {
+                prepareConfig: ({ config }: { config: OpenClawConfig }) => {
+                  const mockProvider = config.models?.providers?.["tui-pty-mock"];
+                  if (!mockProvider) {
+                    throw new Error("local PTY fixture model provider is missing");
+                  }
+                  const cliProvider = structuredClone(mockProvider);
+                  for (const model of cliProvider.models) {
+                    model.id = cliModelId;
+                    model.name = cliModelId;
+                  }
+                  return {
+                    ...config,
+                    plugins: {
+                      enabled: true,
+                      allow: ["anthropic"],
+                      entries: { anthropic: { enabled: true } },
+                      slots: { memory: "none" },
+                    },
+                    agents: {
+                      ...config.agents,
+                      defaults: {
+                        ...config.agents?.defaults,
+                        models: {
+                          ...config.agents?.defaults?.models,
+                          [cliModelRef]: {},
+                        },
+                      },
+                    },
+                    models: {
+                      ...config.models,
+                      providers: {
+                        ...config.models?.providers,
+                        "claude-cli": cliProvider,
+                      },
+                    },
+                  } satisfies OpenClawConfig;
+                },
+              }
+            : {}),
+        });
         await fixture.run.waitForOutput("local ready", LOCAL_STARTUP_TIMEOUT_MS);
-        for (const command of ["/status", "/compact", "/commands", "/context"]) {
-          await fixture.run.write(`${command}\r`);
-          await fixture.run.waitForOutput(
-            `${command} is not available in local embedded mode; message not sent`,
-          );
-        }
-        await fixture.run.write("/side\r");
-        await fixture.run.waitForOutput("Usage: /btw [side question]");
-        expect(fixture.mockModel.requests()).toHaveLength(0);
-
-        await fixture.run.write("send the local PTY smoke response\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length > 0 ? true : null),
-          onTimeout: () =>
-            new Error(
-              `mock model server did not receive a request\nrequests=${JSON.stringify(
-                fixture.mockModel.requests(),
-                null,
-                2,
-              )}\n${fixture.run.output()}`,
-            ),
-        });
-        const request = fixture.mockModel.requests()[0];
-        expect(request?.path).toBe("/v1/responses");
-        expect(request?.body.model).toBe("gpt-5.5");
-        await fixture.run.waitForOutput("LOCAL_PTY_RESPONSE");
-
-        // Text deltas arrive before the terminal lifecycle event. Wait for the
-        // finished run to become idle so /new exercises session creation.
-        const responseOffset = fixture.run.output().lastIndexOf("LOCAL_PTY_RESPONSE");
-        await waitForOutputAfter(fixture.run, "| idle", responseOffset);
-
-        await fixture.run.write("/new\r", { delay: false });
-        await fixture.run.waitForOutput("new session: agent:main:tui-");
-        await fixture.run.write("send after local new\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 2 ? true : null),
-          onTimeout: () =>
-            new Error(`post-/new prompt did not reach the model\n${fixture.run.output()}`),
-        });
-        expect(JSON.stringify(fixture.mockModel.requests()[1]?.body)).toContain(
-          "send after local new",
-        );
-
-        await fixture.run.write("/exit\r", { delay: false });
-        const exit = await fixture.run.waitForExit();
-        expect(exit.exitCode).toBe(0);
-      } finally {
-        await fixture.cleanup();
-      }
-    },
-    LOCAL_TEST_TIMEOUT_MS,
-  );
-
-  it.each(["gateway", "local"] as const)(
-    "renders safe validation-loop abort diagnostics through the real %s backend",
-    async (mode) => {
-      const fixture =
-        mode === "gateway"
-          ? await startGatewayModeTui({
-              queueMode: "followup",
-              invalidEditLoop: true,
-            })
-          : await startLocalModeTui({ invalidEditLoop: true });
-      let eventProbe: GatewayChatClient | undefined;
-      const probedEvents: Array<{ event: string; payload: unknown }> = [];
-      try {
-        if (fixture.kind === "gateway") {
-          let probeConnected = false;
-          eventProbe = new GatewayChatClient({
-            url: fixture.gateway.url,
-            token: fixture.gateway.gatewayToken,
-            allowInsecureLocalOperatorUi: false,
-          });
-          eventProbe.onConnected = () => {
-            probeConnected = true;
-          };
-          eventProbe.onEvent = ({ event, payload }) => {
-            probedEvents.push({ event, payload });
-          };
-          eventProbe.start();
-          await waitFor({
-            timeoutMs: LOCAL_STARTUP_TIMEOUT_MS,
-            read: () => (probeConnected ? true : null),
-            onTimeout: () => new Error("Gateway event probe did not connect"),
-          });
-          await eventProbe.subscribeSessionEvents();
-        }
-        await fixture.run.waitForOutput(
-          mode === "gateway" ? "gateway connected" : "local ready",
-          LOCAL_STARTUP_TIMEOUT_MS,
-        );
-        await fixture.run.write("trigger malformed edit calls\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length >= 2 ? true : null),
-          onTimeout: () =>
-            new Error(`model did not repeat the malformed edit call\n${fixture.run.output()}`),
-        });
-        if (eventProbe) {
-          await waitFor({
-            timeoutMs: 30_000,
+        if (alias === "chat") {
+          const modelOffset = fixture.run.visibleOutput().length;
+          await fixture.run.write(`/model ${cliModelRef}\r`, { delay: false });
+          const confirmation = await waitFor({
+            timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
             read: () => {
-              const observed = probedEvents.some((event) => {
-                if (event.event !== "session.tool" || !event.payload) {
-                  return false;
-                }
-                const data = (event.payload as { data?: Record<string, unknown> }).data;
-                return typeof data?.toolErrorSummary === "string";
-              });
-              return observed ? true : null;
+              const output = fixture.run.visibleOutput().slice(modelOffset);
+              return output.includes(`model set to ${canonicalModelRef}`) ||
+                output.includes(`model set to ${cliModelRef}`)
+                ? output
+                : null;
             },
-            onTimeout: () =>
-              new Error(`Gateway did not project a safe tool diagnostic (${probedEvents.length})`),
+            onTimeout: () => new Error(`model selection did not finish\n${fixture.run.output()}`),
           });
+          expect.soft(confirmation).toContain(`model set to ${canonicalModelRef}`);
+          expect(fixture.mockModel.requests()).toHaveLength(0);
+
+          const restoreOffset = fixture.run.visibleOutput().length;
+          await fixture.run.write("/model tui-pty-mock/gpt-5.5\r", { delay: false });
+          await waitForOutputAfter(fixture.run, "model set to tui-pty-mock/gpt-5.5", restoreOffset);
+          await fixture.run.write(`${prompt}\r`);
         }
-        await fixture.run.write("\u001b", { delay: false });
+        await waitForModelRequests(fixture, 1);
+        expect(JSON.stringify(fixture.mockModel.requests()[0]?.body)).toContain(prompt);
+        await fixture.run.waitForOutput(replyText, LOCAL_OUTPUT_TIMEOUT_MS);
+        await fixture.run.write("/exit\r", { delay: false });
+        const exitCode = (await fixture.run.waitForExit()).exitCode;
+        expect(exitCode).toBe(0);
+      },
+      LOCAL_TEST_TIMEOUT_MS,
+    );
+  }
+
+  it(
+    "rejects Gateway options on a local TUI alias through a real PTY",
+    async ({ onTestFinished }) => {
+      const run = await startRuntimePty(
+        process.execPath,
+        await buildTuiProcessArgs(["chat", "--url", "ws://127.0.0.1:1"]),
+        {
+          cwd: process.cwd(),
+          env: {
+            OPENCLAW_THEME: "dark",
+            NO_COLOR: undefined,
+          },
+          exitTimeoutMs: LOCAL_EXIT_TIMEOUT_MS,
+          outputTimeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+        },
+      );
+      onTestFinished(async () => {
+        await run.dispose();
+      });
+
+      await run.waitForOutput(
+        "--local cannot be combined with --url, --token, --password, or --tls-fingerprint",
+        LOCAL_STARTUP_TIMEOUT_MS,
+      );
+      expect((await run.waitForExit()).exitCode).toBe(1);
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "prints local usage costs without submitting a model request",
+    async ({ onTestFinished }) => {
+      const agentId = "main";
+      const sessionKey = `agent:${agentId}:usage-cost-unpersisted`;
+      const fixture = await startLocalModeTui(onTestFinished, {
+        cliArgs: ["tui", "--local", "--session", sessionKey],
+      });
+      const databasePath = resolveOpenClawAgentSqlitePath({ agentId, env: fixture.env });
+      const selectedSession = { agentId, sessionKey, storePath: databasePath };
+      await fixture.run.waitForOutput("local ready", LOCAL_STARTUP_TIMEOUT_MS);
+      withEnv(fixture.env, () => {
+        expect(loadSessionEntry(selectedSession)).toBeUndefined();
+      });
+      expect(
+        await withEnvAsync(fixture.env, () =>
+          listUsageCountedTranscriptStats(agentId, {
+            storePath: databasePath,
+            sessionsDir: path.join(fixture.stateDir, "agents", agentId, "sessions"),
+          }),
+        ),
+      ).toEqual([]);
+
+      await fixture.run.write("/usage cost\r", { delay: false });
+      const rows = await waitForSynchronizedFrameRows(
+        fixture.run,
+        (frame) => frame.some((row) => row.includes("Last 30d")),
+        LOCAL_OUTPUT_TIMEOUT_MS,
+      );
+      const text = rows.join(" ").replace(/\s+/gu, " ");
+      expect(text).toContain("Session n/a Today $0.0000 Last 30d $0.0000");
+      expect(fixture.mockModel.requests()).toHaveLength(0);
+      withEnv(fixture.env, () => {
+        expect(loadSessionEntry(selectedSession)).toBeUndefined();
+      });
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "lists local session history through a real PTY",
+    async ({ onTestFinished }) => {
+      const [first, second] = ["T03_HISTORY_FIRST_REPLY", "T03_HISTORY_SECOND_REPLY"];
+      const pickerClosed = (rows: string[]) =>
+        !rows.some((row) => row.includes("Filter:")) &&
+        rows.some((row) => row.includes("local ready") && row.includes("| idle"));
+      const fixture = await startLocalModeTui(onTestFinished, {
+        replyText: first,
+        followupReplyText: second,
+      });
+      await fixture.run.waitForOutput("local ready", LOCAL_STARTUP_TIMEOUT_MS);
+      await fixture.run.write("T03_HISTORY_FIRST_PROMPT\r");
+      await fixture.run.waitForOutput(first, LOCAL_OUTPUT_TIMEOUT_MS);
+      const firstReplyOffset = fixture.run.visibleOutput().lastIndexOf(first);
+      await waitForOutputAfter(fixture.run, "| idle", firstReplyOffset);
+      const newOffset = fixture.run.visibleOutput().length;
+      await createFreshSession(fixture.run, "new session: agent:main:tui-");
+      const createdKey = fixture.run
+        .visibleOutput()
+        .slice(newOffset)
+        .match(/new session: (agent:main:tui-\S+)/)?.[1];
+      expect(createdKey).toBeDefined();
+      await waitForSynchronizedFrameRows(
+        fixture.run,
+        (rows) => rows.some((row) => row.includes(`session ${createdKey!.split(":").at(-1)}`)),
+        LOCAL_OUTPUT_TIMEOUT_MS,
+      );
+      await fixture.run.write("T03_HISTORY_SECOND_PROMPT\r");
+      await fixture.run.waitForOutput(second, LOCAL_OUTPUT_TIMEOUT_MS);
+      const secondReplyOffset = fixture.run.visibleOutput().lastIndexOf(second);
+      await waitForOutputAfter(fixture.run, "| idle", secondReplyOffset);
+      await fixture.run.write("/sessions\r", { delay: false });
+      const pickerRows = await waitForSynchronizedFrameRows(
+        fixture.run,
+        (rows) => [first, second].every((reply) => rows.some((row) => row.includes(reply))),
+        LOCAL_OUTPUT_TIMEOUT_MS,
+      );
+      const picker = pickerRows.join("\n");
+      expect(picker.indexOf(second)).toBeLessThan(picker.indexOf(first));
+      expect(fixture.mockModel.requests()).toHaveLength(2);
+      const freshRequest = JSON.stringify(fixture.mockModel.requests()[1]?.body);
+      expect(freshRequest).toContain("T03_HISTORY_SECOND_PROMPT");
+      expect(freshRequest).not.toContain("T03_HISTORY_FIRST_PROMPT");
+      await fixture.run.write("\u001b", { delay: false });
+      await waitForSynchronizedFrameRows(fixture.run, pickerClosed, LOCAL_EXIT_TIMEOUT_MS);
+      await fixture.run.write("/exit\r", { delay: false });
+      expect((await fixture.run.waitForExit()).exitCode).toBe(0);
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "confirms and renders local shell output, then extinguishes descendants before TUI exit",
+    async ({ onTestFinished }) => {
+      const fixture = await startLocalModeTui(onTestFinished);
+      const rootPath = path.join(fixture.stateDir, "tui-local-owned-root.cjs");
+      const pidPath = path.join(fixture.stateDir, "tui-local-owned-descendant.pid");
+      let descendantPid: number | undefined;
+      try {
+        await writeFile(
+          rootPath,
+          `
+            const { spawn } = require("node:child_process");
+            const { writeFileSync } = require("node:fs");
+            const stdio = process.platform === "win32"
+              ? ["ignore", "ignore", "ignore"]
+              : ["ignore", "ignore", "ignore", 3];
+            const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+              stdio,
+              detached: process.platform === "win32",
+            });
+            child.unref();
+            writeFileSync(${JSON.stringify(pidPath)}, String(child.pid));
+          `,
+          "utf8",
+        );
+        await fixture.run.waitForOutput("local ready", LOCAL_STARTUP_TIMEOUT_MS);
+        await fixture.run.write(
+          "!node -e \"console.log('T06_STDOUT'); console.error('T06_STDERR'); console.log('T06_ENV='+process.env.OPENCLAW_SHELL); process.exitCode=7\"\r",
+        );
+        await fixture.run.waitForOutput("Allow local shell commands for this session?");
+        await fixture.run.waitForOutput("Select Yes/No (arrows + Enter), Esc to cancel.");
+        expect(fixture.run.visibleOutput()).toContain("No");
+        expect(fixture.run.visibleOutput()).toContain("Yes");
+
+        await fixture.run.write("\u001b[B\r", { delay: false });
+        await fixture.run.waitForOutput("local shell: enabled for this session");
+        await fixture.run.waitForOutput("[local] T06_STDOUT");
+        await fixture.run.waitForOutput("[local] T06_STDERR");
+        await fixture.run.waitForOutput("[local] T06_ENV=tui-local");
+        await fixture.run.waitForOutput("[local] exit 7");
+
+        // After approval, a leading space must still keep bang input out of the shell.
+        await fixture.run.write(" !echo T06_CHAT_ONLY\r");
+        await waitForModelRequests(fixture, 1);
+        expect(JSON.stringify(fixture.mockModel.requests()[0]?.body)).toContain(
+          "!echo T06_CHAT_ONLY",
+        );
+        await fixture.run.waitForOutput("LOCAL_PTY_RESPONSE", LOCAL_OUTPUT_TIMEOUT_MS);
+        expect(fixture.run.visibleOutput()).not.toContain("[local] T06_CHAT_ONLY");
+
+        const descendantCommandOffset = fixture.run.visibleOutput().length;
+        await fixture.run.write(`!node ${JSON.stringify(rootPath)}\r`);
+        await waitForOutputAfter(fixture.run, "[local] exit 0", descendantCommandOffset);
+        descendantPid = Number.parseInt(await readFile(pidPath, "utf8"), 10);
+        expect(Number.isSafeInteger(descendantPid) && descendantPid > 0).toBe(true);
+        expect(isProcessAlive(descendantPid)).toBe(true);
+
+        await fixture.run.write("/exit\r", { delay: false });
+        expect((await fixture.run.waitForExit()).exitCode).toBe(0);
+        expect(isProcessAlive(descendantPid)).toBe(false);
+      } finally {
+        killPidIfAlive(descendantPid);
+        await fixture.cleanup();
+      }
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "reports a flooded local-shell control pipe and reclaims its command group",
+    async ({ onTestFinished, signal }) => {
+      let rolePidPath = "";
+      const trackedPids: number[] = [];
+      const fixture = await startLocalModeTui(onTestFinished, {
+        prepareEnv: ({ env, tempDir }) => {
+          rolePidPath = path.join(tempDir, "control-flood-pids.txt");
+          return { ...env, OPENCLAW_CONTROL_PROBE_PATH: rolePidPath };
+        },
+        nativeProcessOwner: ({ tempDir }) => createLocalShellControlFloodOwner(tempDir),
+      });
+      const commandPath = path.join(fixture.stateDir, "control-flood-command.cjs");
+      const commandPidPath = path.join(fixture.stateDir, "control-flood-command-pids.txt");
+      try {
+        await writeFile(
+          commandPath,
+          `
+            const fs = require("node:fs");
+            const { spawn } = require("node:child_process");
+            const descendant = spawn(process.execPath, [
+              "-e", "setInterval(() => {}, 1000); process.send('ready');",
+            ], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+            descendant.once("message", (message) => {
+              if (message !== "ready") throw new Error("unexpected descendant readiness");
+              fs.writeFileSync(
+                ${JSON.stringify(commandPidPath)},
+                "command " + process.pid + "\\ndescendant " + descendant.pid + "\\n",
+              );
+              descendant.disconnect();
+            });
+            setInterval(() => {}, 1000);
+          `,
+          "utf8",
+        );
+        await fixture.run.waitForOutput("local ready", LOCAL_STARTUP_TIMEOUT_MS);
+        await fixture.run.write(
+          `!${JSON.stringify(process.execPath)} ${JSON.stringify(commandPath)}\r`,
+        );
+        await fixture.run.waitForOutput("Allow local shell commands for this session?");
+        await fixture.run.write("\u001b[B\r", { delay: false });
+        await fixture.run.waitForOutput("local shell: enabled for this session");
+        const pidEntries = await waitFor({
+          timeoutMs: LOCAL_EXIT_TIMEOUT_MS,
+          read: () => readLocalShellControlFloodPids(rolePidPath, commandPidPath),
+          onTimeout: () => new Error("local shell did not report its complete process group"),
+        });
+        trackedPids.push(...pidEntries.values());
+        expect(trackedPids.every(isProcessAlive)).toBe(true);
+        await writeFile(`${rolePidPath}.release`, "release", "utf8");
         await fixture.run.waitForOutput(
-          "run aborted: edit tool validation failed:",
-          LOCAL_OUTPUT_TIMEOUT_MS,
+          "[local] error: service child cleanup identity lost: control pipe pending line exceeded cap",
+          LOCAL_EXIT_TIMEOUT_MS,
         );
-
-        expect(fixture.mockModel.requests().length).toBeGreaterThan(0);
-        expect(fixture.run.output()).not.toContain("Received arguments");
+        await withinTest(
+          (async () => {
+            while (trackedPids.some(isProcessAlive)) {
+              await waitForProcessTick(10, undefined, { signal });
+            }
+          })(),
+          signal,
+        ).catch((cause: unknown) => {
+          throw new Error("local shell control-pipe failure left its group alive", { cause });
+        });
 
         await fixture.run.write("/exit\r", { delay: false });
-        expect((await fixture.run.waitForExit()).exitCode).toBe(0);
+        expect((await fixture.run.waitForExit()).exitCode).toBe(1);
       } finally {
-        eventProbe?.stop();
+        trackedPids.forEach(killPidIfAlive);
         await fixture.cleanup();
       }
     },
     LOCAL_TEST_TIMEOUT_MS,
   );
 
-  it(
-    "creates and adopts a fresh session through the real Gateway backend",
-    async () => {
-      const fixture = await startGatewayModeTui({
-        queueMode: "followup",
-        firstResponseDelayMs: 0,
+  itWithBuiltCli(
+    "recovers local chat after aborting an invalid edit",
+    async ({ onTestFinished }) => {
+      const fixture = await startLocalModeTui(onTestFinished, {
+        prepareConfig: ({ config }) => ({ ...config, tools: { profile: "coding" } }),
+        invalidEdit: true,
+      });
+      const { run } = fixture;
+      await run.waitForOutput("local ready", LOCAL_STARTUP_TIMEOUT_MS);
+      await run.write("try an invalid edit\r");
+      await waitForModelRequests(fixture, 2);
+      await run.write("\u001b", { delay: false });
+      await run.waitForOutput("run aborted: edit tool validation failed:", LOCAL_OUTPUT_TIMEOUT_MS);
+      expect(run.visibleOutput()).not.toContain("Received arguments");
+      await run.write("chat after abort\r");
+      await run.waitForOutput("LOCAL_PTY_RESPONSE", LOCAL_OUTPUT_TIMEOUT_MS);
+      expect(JSON.stringify(fixture.mockModel.requests().at(-1)?.body)).toContain(
+        "chat after abort",
+      );
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  itWithBuiltCli.for(["inline API key", "store-backed token"])(
+    "authenticates a manifest-discovered provider and resumes the unchanged local model (%s)",
+    { timeout: LOCAL_TEST_TIMEOUT_MS },
+    async (credential, { onTestFinished }) => {
+      const storeToken = credential === "store-backed token";
+      const providerId = "tui-pty-mock";
+      const prompt = storeToken ? "Enter T05 local auth token" : "Enter T05 local auth API key";
+      const reply = storeToken ? "STORED_TOKEN_RESPONSE" : "LOCAL_AUTH_RESPONSE";
+      const sentinel = `t05-${randomUUID()}`;
+      const fixture = await startLocalModeTui(onTestFinished, {
+        replyText: storeToken ? "WARM_SESSION_READY" : reply,
+        followupReplyText: reply,
+        prepareConfig: (params) =>
+          prepareLocalAuthProviderFixture({ ...params, providerId, storeToken }),
+      });
+      await fixture.run.waitForOutput("local ready", LOCAL_STARTUP_TIMEOUT_MS);
+      await signInToLocalPtyProvider(fixture.run, {
+        providerId,
+        prompt,
+        credential: sentinel,
+        warmSession: storeToken,
+      });
+      expect(fixture.run.output().includes(sentinel)).toBe(false);
+
+      const offset = fixture.run.visibleOutput().length;
+      await fixture.run.write("prompt after local auth\r");
+      await waitForOutputAfter(fixture.run, reply, offset, LOCAL_OUTPUT_TIMEOUT_MS);
+      const requests = fixture.mockModel.requests();
+      expect(requests).toHaveLength(storeToken ? 2 : 1);
+      expect(requests.at(-1)?.body.model).toBe("gpt-5.5");
+      expect(requests.at(-1)?.authorization === `Bearer ${sentinel}`).toBe(true);
+      await waitForOutputAfter(
+        fixture.run,
+        "| idle",
+        fixture.run.visibleOutput().indexOf(reply, offset),
+      );
+
+      if (process.platform === "win32") {
+        await fixture.run.write("/exit\r", { delay: false });
+      } else {
+        const shutdownOffset = fixture.run.visibleOutput().length;
+        await fixture.run.write(`/auth ${providerId}\r`, { delay: false });
+        await waitForOutputAfter(fixture.run, prompt, shutdownOffset);
+        process.kill(fixture.run.pid, "SIGTERM");
+      }
+      const exit = await fixture.run.waitForExit();
+      expect(exit.exitCode).toBe(0);
+      expect(exit.signal ?? 0).toBe(0);
+
+      const profile = await readLocalPtyAuthProfile(fixture.stateDir, `${providerId}:default`);
+      expect(profile?.provider).toBe(providerId);
+      if (storeToken) {
+        expect(profile?.type === "token" && profile.tokenRef?.source === "store").toBe(true);
+        expect(profile?.type === "token" && profile.token === undefined).toBe(true);
+      } else {
+        expect(profile?.type === "api_key" && profile.key === sentinel).toBe(true);
+      }
+      const config = JSON.parse(await readFile(fixture.configPath, "utf8")) as OpenClawConfig;
+      expect(resolveAgentModelPrimaryValue(config.agents?.defaults?.model)).toBe(
+        "tui-pty-mock/gpt-5.5",
+      );
+    },
+  );
+
+  const gatewayTestRegistrations: Array<() => void> = [];
+  function registerGatewayTest(name: string, run: TestFunction, timeoutMs: number) {
+    gatewayTestRegistrations.push(() => {
+      it(name, run, timeoutMs);
+    });
+  }
+
+  registerGatewayTest(
+    "authenticates valid tokens and rejects invalid tokens through a real Gateway PTY",
+    async ({ onTestFinished }) => {
+      const shared = await requireSharedGatewayFixture();
+      const agentId = SHARED_GATEWAY_AGENT_ID;
+      const sessionKey = `agent:${agentId}:tui-pty-auth`;
+      const invalidToken = "T02_INVALID_TOKEN_MUST_NOT_LEAK";
+      await shared.controlClient.createSession({ key: sessionKey, agentId });
+      const valid = await startIsolatedGatewayPty({
+        gateway: shared.gateway,
+        registerCleanup: onTestFinished,
+        sessionKey,
+      });
+      const invalid = await startIsolatedGatewayPty({
+        gateway: shared.gateway,
+        registerCleanup: onTestFinished,
+        sessionKey,
+        token: invalidToken,
       });
       try {
-        await fixture.run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
-        await fixture.run.write("seed gateway session\r");
-        await fixture.run.waitForOutput("FIRST_RUN_ACTIVE");
-
-        const responseOffset = fixture.run.output().lastIndexOf("FIRST_RUN_ACTIVE");
-        await waitForOutputAfter(fixture.run, "| idle", responseOffset);
-
-        await fixture.run.write("/new\r", { delay: false });
-        await fixture.run.waitForOutput("new session: agent:main:tui-");
-        await fixture.run.write("send after gateway new\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 2 ? true : null),
-          onTimeout: () =>
-            new Error(
-              `post-/new Gateway prompt did not reach the model\n${fixture.gateway.logs()}\n${fixture.run.output()}`,
-            ),
-        });
-        const freshRequest = JSON.stringify(fixture.mockModel.requests()[1]?.body);
-        expect(freshRequest).toContain("send after gateway new");
-        expect(freshRequest).not.toContain("seed gateway session");
-
-        await fixture.run.write("/exit\r", { delay: false });
-        expect((await fixture.run.waitForExit()).exitCode).toBe(0);
+        await valid.run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
+        await invalid.run.waitForOutput("gateway token mismatch", LOCAL_STARTUP_TIMEOUT_MS);
+        const output = `${valid.run.output()}\n${invalid.run.output()}\n${shared.gateway.logs()}`;
+        for (const token of [shared.gateway.gatewayToken, invalidToken]) {
+          expect(output.includes(token), "Gateway token leaked into captured output").toBe(false);
+        }
       } finally {
-        await fixture.cleanup();
+        await Promise.all([valid.cleanup(), invalid.cleanup()]);
       }
     },
     LOCAL_TEST_TIMEOUT_MS,
   );
 
-  it(
-    "forwards an active-run prompt through the real Gateway followup queue",
-    async () => {
-      const fixture = await startGatewayModeTui({ queueMode: "followup" });
-      try {
-        await fixture.run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
-        await fixture.run.write("slow first turn\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 1 ? true : null),
-          onTimeout: () =>
-            new Error(`first prompt did not reach the model\n${fixture.run.output()}`),
-        });
-
-        await fixture.run.write("queued followup turn\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 2 ? true : null),
-          onTimeout: () =>
-            new Error(
-              `queued prompt did not reach the model\nrequests=${JSON.stringify(
-                fixture.mockModel.requests(),
-                null,
-                2,
-              )}\n${fixture.gateway.logs()}\n${fixture.run.output()}`,
-            ),
-        });
-        await fixture.run.waitForOutput("FOLLOWUP_RUN_COMPLETE");
-
-        await fixture.run.write("turn after queued followup\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 3 ? true : null),
-          onTimeout: () =>
-            new Error(
-              `TUI stayed blocked after queued followup\nrequests=${JSON.stringify(
-                fixture.mockModel.requests(),
-                null,
-                2,
-              )}\n${fixture.gateway.logs()}\n${fixture.run.output()}`,
-            ),
-        });
-        expect(JSON.stringify(fixture.mockModel.requests()[2]?.body)).toContain(
-          "turn after queued followup",
-        );
-
-        await fixture.run.write("/exit\r", { delay: false });
-        expect((await fixture.run.waitForExit()).exitCode).toBe(0);
-      } finally {
-        await fixture.cleanup();
-      }
-    },
-    LOCAL_TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "renders a non-deliverable direct reply failure through the real Gateway and TUI",
-    async () => {
-      const fixture = await startGatewayModeTui({
-        queueMode: "followup",
-        firstReplyText: "[[reply_to_current]]",
-        firstResponseDelayMs: 0,
+  registerGatewayTest(
+    "loads completed Gateway history on a fresh TUI attach before user input",
+    async ({ onTestFinished }) => {
+      const shared = await requireSharedGatewayFixture();
+      const agentId = SHARED_GATEWAY_AGENT_ID;
+      const sessionKey = `agent:${agentId}:tui-pty-history`;
+      const runId = randomUUID();
+      const userMarker = "T02_HISTORY_USER";
+      const assistantMarker = GATEWAY_SCENARIOS.history.replyText;
+      const model = `tui-pty-mock/${GATEWAY_SCENARIOS.history.modelId}`;
+      const terminalObserver = createChatTerminalObserver();
+      const historyClient = new GatewayChatClient({
+        url: shared.gateway.url,
+        token: shared.gateway.gatewayToken,
       });
-      try {
-        await fixture.run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
-        await fixture.run.write("non-deliverable first turn\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 1 ? true : null),
-          onTimeout: () =>
-            new Error(`first prompt did not reach the model\n${fixture.run.output()}`),
-        });
-
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () =>
-            fixture.run.output().includes("did not produce a visible reply") ? true : null,
-          onTimeout: () =>
-            new Error(
-              `empty-reply fallback was not rendered\nrequests=${JSON.stringify(
-                fixture.mockModel.requests(),
-                null,
-                2,
-              )}\n${fixture.gateway.logs()}\n${fixture.run.output()}`,
-            ),
-        });
-        expect(fixture.mockModel.requests()).toHaveLength(1);
-        expect(fixture.run.output()).not.toContain("[[reply_to_current]]");
-
-        await fixture.run.write("turn after empty reply\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 2 ? true : null),
-          onTimeout: () =>
-            new Error(
-              `TUI stayed blocked after empty-reply fallback\n${fixture.gateway.logs()}\n${fixture.run.output()}`,
-            ),
-        });
-        await fixture.run.waitForOutput("FOLLOWUP_RUN_COMPLETE");
-
-        await fixture.run.write("/exit\r", { delay: false });
-        expect((await fixture.run.waitForExit()).exitCode).toBe(0);
-      } finally {
-        await fixture.cleanup();
-      }
-    },
-    LOCAL_TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "cancels an admitted followup with Esc before it reaches the model",
-    async () => {
-      const fixture = await startGatewayModeTui({
-        queueMode: "followup",
-        firstResponseDelayMs: 1_500,
+      let historyClientConnected = false;
+      historyClient.onConnected = () => {
+        historyClientConnected = true;
+      };
+      historyClient.onEvent = terminalObserver.onEvent;
+      const cleanup = registerIdempotentCleanup(onTestFinished, async () => {
+        try {
+          if (historyClientConnected) {
+            await historyClient.abortChat({ sessionKey, runId });
+          }
+        } finally {
+          await historyClient.stop();
+        }
       });
+      let attached: Awaited<ReturnType<typeof startIsolatedGatewayPty>> | undefined;
       try {
-        await fixture.run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
-        await fixture.run.write("slow turn to abort\r");
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 1 ? true : null),
-          onTimeout: () =>
-            new Error(`first prompt did not reach the model\n${fixture.run.output()}`),
-        });
-        await fixture.run.write("must never reach model\r");
-        await sleep(150);
-        await fixture.run.write("\u001b", { delay: false });
-        await fixture.run.waitForOutput("aborted");
-        await sleep(1_750);
-
-        expect(fixture.mockModel.requests()).toHaveLength(1);
-        expect(fixture.run.output()).not.toContain("FOLLOWUP_RUN_COMPLETE");
-
-        await fixture.run.write("/exit\r", { delay: false });
-        expect((await fixture.run.waitForExit()).exitCode).toBe(0);
-      } finally {
-        await fixture.cleanup();
-      }
-    },
-    LOCAL_TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "collects two TUI-client prompts into one real Gateway followup turn",
-    async () => {
-      const fixture = await startGatewayModeTui({
-        queueMode: "collect",
-        firstResponseDelayMs: 1_500,
-        queueDebounceMs: 250,
-      });
-      const queueClient = new GatewayChatClient({
-        url: fixture.gateway.url,
-        token: fixture.gateway.gatewayToken,
-        allowInsecureLocalOperatorUi: false,
-      });
-      try {
-        let queueClientConnected = false;
-        queueClient.onConnected = () => {
-          queueClientConnected = true;
-        };
-        queueClient.start();
-        await fixture.run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
+        historyClient.start();
         await waitFor({
           timeoutMs: LOCAL_STARTUP_TIMEOUT_MS,
-          read: () => (queueClientConnected ? true : null),
-          onTimeout: () => new Error("TUI Gateway client did not connect"),
+          read: () => (historyClientConnected ? true : null),
+          onTimeout: () => new Error("history Gateway client did not connect"),
         });
-        await fixture.run.write("/queue collect debounce:250ms\r", { delay: false });
-        await fixture.run.waitForOutput("Queue mode set to collect.");
-        await fixture.run.write("slow collect parent\r");
-        await waitFor({
+        await historyClient.subscribeSessionEvents();
+        await historyClient.createSession({ key: sessionKey, agentId });
+        await historyClient.patchSession({ key: sessionKey, agentId, model });
+        await historyClient.sendChat({ sessionKey, message: userMarker, runId });
+        await terminalObserver.waitForFinal({
+          runId,
+          sessionKey,
           timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 1 ? true : null),
-          onTimeout: () =>
-            new Error(`first prompt did not reach the model\n${fixture.run.output()}`),
         });
-        const alphaSend = queueClient.sendChat({
-          sessionKey: "agent:main:main",
-          message: "collect prompt alpha",
-          runId: "collect-alpha",
+        await waitForHistoryMessages(
+          historyClient,
+          sessionKey,
+          ({ messages }) => findOrderedTurn(messages, userMarker, assistantMarker) >= 0,
+        );
+        attached = await startIsolatedGatewayPty({
+          gateway: shared.gateway,
+          registerCleanup: onTestFinished,
+          sessionKey,
         });
-        await sleep(50);
-        const betaSend = queueClient.sendChat({
-          sessionKey: "agent:main:main",
-          message: "collect prompt beta",
-          runId: "collect-beta",
+        const attachedRun = attached.run;
+        await attachedRun.waitForOutput(assistantMarker, LOCAL_STARTUP_TIMEOUT_MS);
+        const output = await waitFor({
+          timeoutMs: LOCAL_STARTUP_TIMEOUT_MS,
+          read: () => {
+            const screen =
+              synchronizedFrameRows(attachedRun.output(), attachedRun)[0]?.join("\n") ?? "";
+            return screen.includes(userMarker) && screen.includes(assistantMarker) ? screen : null;
+          },
+          onTimeout: () => new Error("history did not reach a final synchronized TUI screen"),
         });
-        const sendResults = await Promise.all([alphaSend, betaSend]);
-        expect(sendResults.map((result) => result.status)).toEqual(["started", "started"]);
-        await waitFor({
-          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
-          read: () => (fixture.mockModel.requests().length === 2 ? true : null),
-          onTimeout: () =>
-            new Error(
-              `collected prompt did not reach the model\n${fixture.gateway.logs()}\n${fixture.run.output()}`,
+        expect(output.split(userMarker)).toHaveLength(2);
+        expect(output.split(assistantMarker)).toHaveLength(2);
+        expect(output.indexOf(userMarker)).toBeLessThan(output.indexOf(assistantMarker));
+
+        const resumed = await attached.relaunch();
+        await waitForSynchronizedFrameRows(
+          resumed,
+          (rows) =>
+            ["session tui-pty-history", userMarker, assistantMarker].every((marker) =>
+              rows.some((row) => row.includes(marker)),
             ),
+          LOCAL_STARTUP_TIMEOUT_MS,
+        );
+        const resumePrompt = "T03_RESUME_PROMPT";
+        const reply = GATEWAY_SCENARIOS.history.followupReplyText;
+        await resumed.write(`${resumePrompt}\r`);
+        await resumed.waitForOutput(reply, LOCAL_OUTPUT_TIMEOUT_MS);
+        await waitForHistoryMessages(historyClient, sessionKey, ({ messages }) => {
+          const first = findOrderedTurn(messages, userMarker, assistantMarker);
+          return first >= 0 && findOrderedTurn(messages, resumePrompt, reply, first) > first;
         });
-        await sleep(500);
-
-        const requests = fixture.mockModel.requests();
-        expect(
-          requests,
-          `collect emitted ${requests.length} model requests\n${JSON.stringify(
-            requests.map((request) => request.body.input),
-            null,
-            2,
-          )}\n${fixture.gateway.logs()}`,
-        ).toHaveLength(2);
-        const collectedBody = JSON.stringify(fixture.mockModel.requests()[1]?.body);
-        expect(collectedBody).toContain("collect prompt alpha");
-        expect(collectedBody).toContain("collect prompt beta");
-
-        await fixture.run.write("/exit\r", { delay: false });
-        expect((await fixture.run.waitForExit()).exitCode).toBe(0);
       } finally {
-        queueClient.stop();
+        try {
+          await attached?.cleanup();
+        } finally {
+          await cleanup();
+        }
+      }
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  registerGatewayTest(
+    "executes Gateway status model new and reset RPCs through a real TUI PTY",
+    async ({ onTestFinished }) => {
+      const { run, controlClient, sessionKey, trackSession, waitForOutput, visibleOutput } =
+        await startGatewayModeTui("history", onTestFinished);
+      await run.write("/gateway-status\r", { delay: false });
+      await waitForOutput("Default model: tui-pty-history (128k ctx)");
+      await run.write("/new\r", { delay: false });
+      await waitForOutput("new session: agent:");
+      const key = visibleOutput().match(/new session: (agent:\S+)/)?.[1];
+      if (!key || key === sessionKey) {
+        throw new Error("Gateway did not adopt a new session");
+      }
+      trackSession(key);
+      const { sessionInfo: created } = await waitForHistoryMessages(
+        controlClient,
+        key,
+        ({ sessionInfo }) => Boolean(sessionInfo?.sessionId),
+      );
+      const { modelId, replyText } = GATEWAY_SCENARIOS.reconnect;
+      const model = `tui-pty-mock/${modelId}`;
+      await run.write(`/model ${model}\r`, { delay: false });
+      await waitForOutput(`model set to ${model}`);
+      const marker = "T02_RESET_HISTORY";
+      await run.write(`${marker}\r`);
+      await waitForOutput(replyText);
+      const { sessionInfo: seeded } = await waitForHistoryMessages(
+        controlClient,
+        key,
+        ({ sessionInfo, messages }) =>
+          Boolean(sessionInfo?.activeLeafEntryId) &&
+          findOrderedTurn(messages, marker, replyText) >= 0,
+      );
+      expect(seeded).toMatchObject({
+        sessionId: created?.sessionId,
+        modelProvider: "tui-pty-mock",
+        model: modelId,
+      });
+      await run.write("/reset\r", { delay: false });
+      await waitForOutput(`session ${key} reset`);
+      const reset = await waitForHistoryMessages(
+        controlClient,
+        key,
+        ({ sessionInfo }) =>
+          Boolean(sessionInfo?.activeLeafEntryId) &&
+          sessionInfo?.activeLeafEntryId !== seeded?.activeLeafEntryId,
+      );
+      expect(reset.sessionInfo).toMatchObject({
+        sessionId: created?.sessionId,
+        modelProvider: "tui-pty-mock",
+        model: modelId,
+      });
+      expect(reset.messages.map((message) => extractTextFromMessage(message).trim())).not.toContain(
+        marker,
+      );
+      expect(reset.messages.map((message) => extractTextFromMessage(message).trim())).not.toContain(
+        replyText,
+      );
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  registerGatewayTest(
+    "preserves a disconnected draft across a real Gateway restart",
+    async ({ onTestFinished }) => {
+      const fixture = await startGatewayModeTui("reconnect", onTestFinished);
+      let gatewayStopped = false;
+      try {
+        const disconnectOffset = fixture.run.visibleOutput().length;
+        await fixture.gateway.stopGateway();
+        gatewayStopped = true;
+        await waitForOutputAfter(fixture.run, "gateway disconnected", disconnectOffset);
+
+        await fixture.run.write("send preserved draft after restart\r");
+        await fixture.waitForOutput("not connected to gateway — message not sent");
+        expect(fixture.mockModel.requests()).toHaveLength(0);
+
+        const reconnectOffset = fixture.run.visibleOutput().length;
+        await fixture.gateway.startGateway();
+        gatewayStopped = false;
+        await waitForOutputAfter(fixture.run, "gateway reconnected", reconnectOffset);
+        await waitForOutputAfter(
+          fixture.run,
+          "gateway reconnected after transport loss",
+          reconnectOffset,
+        );
+        await fixture.run.write("\r", { delay: false });
+        await waitForModelRequests(fixture, 1);
+        expect(JSON.stringify(fixture.mockModel.requests()[0]?.body)).toContain(
+          "send preserved draft after restart",
+        );
+        await fixture.waitForOutput("RECONNECTED_RUN_COMPLETE");
+      } finally {
+        if (gatewayStopped) {
+          await fixture.gateway.startGateway();
+        }
         await fixture.cleanup();
       }
     },
     LOCAL_TEST_TIMEOUT_MS,
   );
+
+  registerGatewayTest(
+    "forwards an active-run prompt through the real Gateway followup queue",
+    async ({ onTestFinished }) => {
+      const fixture = await startGatewayModeTui("followup", onTestFinished);
+      await fixture.run.write("slow first turn\r");
+      await waitForModelRequests(fixture, 1);
+
+      const followupOffset = fixture.run.visibleOutput().length;
+      await fixture.run.write("queued followup turn\r");
+      await waitForOutputAfter(fixture.run, "queued followup turn", followupOffset);
+      await sleep(SUBMISSION_SETTLE_MS);
+      fixture.mockModel.releaseFirstResponse();
+      await waitForModelRequests(fixture, 2);
+      await fixture.waitForOutput("FOLLOWUP_RUN_COMPLETE");
+      const completedOffset = fixture.lastOutputIndex("FOLLOWUP_RUN_COMPLETE");
+
+      await fixture.run.write("turn after queued followup\r");
+      await waitForModelRequests(fixture, 3);
+      expect(JSON.stringify(fixture.mockModel.requests()[2]?.body)).toContain(
+        "turn after queued followup",
+      );
+      const nextResponseOffset = completedOffset + "FOLLOWUP_RUN_COMPLETE".length;
+      await waitForOutputAfter(fixture.run, "FOLLOWUP_RUN_COMPLETE", nextResponseOffset);
+      const finalResponseOffset = lastOutputIndexAfter(
+        fixture.run,
+        "FOLLOWUP_RUN_COMPLETE",
+        nextResponseOffset,
+      );
+      await waitForOutputAfter(fixture.run, "| idle", finalResponseOffset);
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  describe("with shared Gateway fixture", () => {
+    beforeAll(async () => {
+      const startup = startSharedGatewayFixture();
+      sharedGatewayFixtureStartup = startup;
+      await startup;
+    }, LOCAL_TEST_TIMEOUT_MS);
+
+    afterAll(async () => {
+      const startup = sharedGatewayFixtureStartup;
+      sharedGatewayFixtureStartup = undefined;
+      await cleanupStartedFixture(startup);
+    }, LOCAL_TEST_TIMEOUT_MS);
+
+    for (const register of gatewayTestRegistrations) {
+      register();
+    }
+  });
 });

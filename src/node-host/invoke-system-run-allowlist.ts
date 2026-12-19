@@ -1,11 +1,11 @@
-/** Resolves system.run allowlist matches, argv plans, and truncated command output. */
+import { expectDefined } from "@openclaw/normalization-core";
 import {
   analyzeArgvCommand,
   evaluateExecAllowlist,
   evaluateShellAllowlistWithAuthorization,
   resolvePlannedSegmentArgv,
-  resolveExecApprovals,
-  type ExecAllowlistEntry,
+  type ExecAllowlistAnalysis,
+  type ExecApprovalsResolved,
   type ExecCommandSegment,
   type ExecSegmentSatisfiedBy,
   type ExecSecurity,
@@ -16,6 +16,7 @@ import { buildAuthorizedShellCommandFromPlan } from "../infra/exec-authorization
 import { resolveExecSafeBinRuntimePolicy } from "../infra/exec-safe-bin-runtime-policy.js";
 import {
   normalizeExecutableToken,
+  POSIX_PARSEABLE_SHELL_WRAPPERS,
   POSIX_SHELL_WRAPPERS,
   resolveShellWrapperTransportArgv,
 } from "../infra/exec-wrapper-resolution.js";
@@ -25,70 +26,26 @@ import {
 } from "../infra/shell-inline-command.js";
 import type { RunResult } from "./invoke-types.js";
 
-/**
- * Allowlist analysis and argv rewriting for node-host system.run.
- *
- * This module keeps command approval analysis separate from process execution,
- * and only rewrites shell transports when the rebuilt command still satisfies policy.
- */
-const POSIX_SHELL_WRAPPER_NAMES: ReadonlySet<string> = POSIX_SHELL_WRAPPERS;
-
-type SystemRunAllowlistAnalysis = {
-  analysisOk: boolean;
-  allowlistMatches: ExecAllowlistEntry[];
-  allowlistSatisfied: boolean;
-  segments: ExecCommandSegment[];
-  segmentAllowlistEntries: Array<ExecAllowlistEntry | null>;
-  segmentSatisfiedBy: ExecSegmentSatisfiedBy[];
-  authorizationPlan?: ExecAuthorizationPlan;
+type SystemRunAllowlistAnalysis = ExecAllowlistAnalysis & {
+  allowlistAuthorizationSatisfied: boolean;
 };
 
-/** Evaluates analyzed command segments against allowlist and trusted safe-bin policy. */
 export async function evaluateSystemRunAllowlist(params: {
   shellCommand: string | null;
   argv: string[];
-  approvals: ReturnType<typeof resolveExecApprovals>;
+  approvals: ExecApprovalsResolved;
   security: ExecSecurity;
-  safeBins: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["safeBins"];
-  safeBinProfiles: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["safeBinProfiles"];
-  trustedSafeBinDirs: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["trustedSafeBinDirs"];
+  safeBins: Awaited<ReturnType<typeof resolveExecSafeBinRuntimePolicy>>["safeBins"];
+  safeBinProfiles: Awaited<ReturnType<typeof resolveExecSafeBinRuntimePolicy>>["safeBinProfiles"];
+  trustedSafeBinDirs: Awaited<
+    ReturnType<typeof resolveExecSafeBinRuntimePolicy>
+  >["trustedSafeBinDirs"];
   cwd: string | undefined;
   env: Record<string, string> | undefined;
   skillBins: SkillBinTrustEntry[];
   autoAllowSkills: boolean;
 }): Promise<SystemRunAllowlistAnalysis> {
-  if (params.shellCommand) {
-    const allowlistEval = await evaluateShellAllowlistWithAuthorization({
-      command: params.shellCommand,
-      allowlist: params.approvals.allowlist,
-      safeBins: params.safeBins,
-      safeBinProfiles: params.safeBinProfiles,
-      cwd: params.cwd,
-      env: params.env,
-      trustedSafeBinDirs: params.trustedSafeBinDirs,
-      skillBins: params.skillBins,
-      autoAllowSkills: params.autoAllowSkills,
-      platform: process.platform,
-    });
-    return {
-      analysisOk: allowlistEval.analysisOk,
-      allowlistMatches: allowlistEval.allowlistMatches,
-      allowlistSatisfied:
-        params.security === "allowlist" && allowlistEval.analysisOk
-          ? allowlistEval.allowlistSatisfied
-          : false,
-      segments: allowlistEval.segments,
-      segmentAllowlistEntries: allowlistEval.segmentAllowlistEntries,
-      segmentSatisfiedBy: allowlistEval.segmentSatisfiedBy,
-      ...(allowlistEval.authorizationPlan
-        ? { authorizationPlan: allowlistEval.authorizationPlan }
-        : {}),
-    };
-  }
-
-  const analysis = analyzeArgvCommand({ argv: params.argv, cwd: params.cwd, env: params.env });
-  const allowlistEval = evaluateExecAllowlist({
-    analysis,
+  const context = {
     allowlist: params.approvals.allowlist,
     safeBins: params.safeBins,
     safeBinProfiles: params.safeBinProfiles,
@@ -96,19 +53,35 @@ export async function evaluateSystemRunAllowlist(params: {
     trustedSafeBinDirs: params.trustedSafeBinDirs,
     skillBins: params.skillBins,
     autoAllowSkills: params.autoAllowSkills,
-  });
+  };
+  let evaluation: ExecAllowlistAnalysis;
+  if (params.shellCommand) {
+    evaluation = await evaluateShellAllowlistWithAuthorization({
+      ...context,
+      command: params.shellCommand,
+      env: params.env,
+      platform: process.platform,
+    });
+  } else {
+    const analysis = await analyzeArgvCommand({
+      argv: params.argv,
+      cwd: params.cwd,
+      env: params.env,
+    });
+    evaluation = {
+      ...(await evaluateExecAllowlist({ ...context, analysis })),
+      analysisOk: analysis.ok,
+      segments: analysis.segments,
+    };
+  }
   return {
-    analysisOk: analysis.ok,
-    allowlistMatches: allowlistEval.allowlistMatches,
+    ...evaluation,
     allowlistSatisfied:
-      params.security === "allowlist" && analysis.ok ? allowlistEval.allowlistSatisfied : false,
-    segments: analysis.segments,
-    segmentAllowlistEntries: allowlistEval.segmentAllowlistEntries,
-    segmentSatisfiedBy: allowlistEval.segmentSatisfiedBy,
+      params.security === "allowlist" && evaluation.analysisOk && evaluation.allowlistSatisfied,
+    allowlistAuthorizationSatisfied: evaluation.analysisOk && evaluation.allowlistSatisfied,
   };
 }
 
-/** Resolve the single planned argv that can replace the caller argv after allowlist approval. */
 export function resolvePlannedAllowlistArgv(params: {
   security: ExecSecurity;
   shellCommand: string | null;
@@ -118,6 +91,7 @@ export function resolvePlannedAllowlistArgv(params: {
     allowlistSatisfied: boolean;
   };
   segments: ExecCommandSegment[];
+  segmentSatisfiedBy: ExecSegmentSatisfiedBy[];
 }): string[] | undefined | null {
   if (
     params.security !== "allowlist" ||
@@ -129,21 +103,17 @@ export function resolvePlannedAllowlistArgv(params: {
   ) {
     return undefined;
   }
-  const plannedAllowlistArgv = resolvePlannedSegmentArgv(params.segments[0]);
+  const plannedAllowlistArgv = resolvePlannedSegmentArgv(
+    expectDefined(params.segments[0], "segments entry at 0"),
+    { safeBin: params.segmentSatisfiedBy[0] === "safeBins" },
+  );
   return plannedAllowlistArgv && plannedAllowlistArgv.length > 0 ? plannedAllowlistArgv : null;
 }
 
-/** Resolve final argv after safe-bin shell rewriting. */
 export async function resolveSystemRunExecArgv(params: {
   plannedAllowlistArgv: string[] | undefined;
   argv: string[];
   security: ExecSecurity;
-  approvals: ReturnType<typeof resolveExecApprovals>;
-  safeBins: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["safeBins"];
-  safeBinProfiles: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["safeBinProfiles"];
-  trustedSafeBinDirs: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["trustedSafeBinDirs"];
-  skillBins: SkillBinTrustEntry[];
-  autoAllowSkills: boolean;
   isWindows: boolean;
   policy: {
     approvedByAsk: boolean;
@@ -154,67 +124,52 @@ export async function resolveSystemRunExecArgv(params: {
   segments: ExecCommandSegment[];
   segmentSatisfiedBy: ExecSegmentSatisfiedBy[];
   authorizationPlan: ExecAuthorizationPlan | undefined;
-  cwd: string | undefined;
-  env: Record<string, string> | undefined;
 }): Promise<string[] | null> {
-  let execArgv = params.plannedAllowlistArgv ?? params.argv;
+  const execArgv = params.plannedAllowlistArgv ?? params.argv;
   if (
-    params.security === "allowlist" &&
-    params.isWindows &&
-    !params.policy.approvedByAsk &&
-    params.shellCommand &&
-    params.policy.analysisOk &&
-    params.policy.allowlistSatisfied &&
-    params.segments.length === 1
+    params.security !== "allowlist" ||
+    params.policy.approvedByAsk ||
+    !params.shellCommand ||
+    !params.policy.analysisOk ||
+    !params.policy.allowlistSatisfied
   ) {
-    // Exact-path matches stay bound to the resolved executable, while the bare
-    // wildcard contract can still authorize unresolved Windows commands.
-    const plannedArgv = resolvePlannedSegmentArgv(params.segments[0]);
-    if (!plannedArgv) {
-      return null;
-    }
-    execArgv = plannedArgv;
+    return execArgv;
+  }
+  const transportArgv = resolveShellWrapperTransportArgv(params.argv);
+  const executable = normalizeExecutableToken(transportArgv?.[0] ?? "");
+  const parseableTransport =
+    transportArgv && POSIX_PARSEABLE_SHELL_WRAPPERS.has(executable) ? transportArgv : null;
+  if (POSIX_SHELL_WRAPPERS.has(executable) && !parseableTransport) {
+    return null;
+  }
+  if (params.isWindows) {
+    return params.segments.length === 1
+      ? resolvePlannedSegmentArgv(expectDefined(params.segments[0], "segments entry at 0"))
+      : execArgv;
   }
   if (
-    params.security === "allowlist" &&
-    !params.isWindows &&
-    !params.policy.approvedByAsk &&
-    params.shellCommand &&
-    params.policy.analysisOk &&
-    params.policy.allowlistSatisfied &&
-    params.segmentSatisfiedBy.some((entry) => entry === "safeBins" || entry === "inlineChain") &&
-    isPosixShellInlineCommandTransport(params.argv)
+    !parseableTransport ||
+    !params.segmentSatisfiedBy.some((entry) => entry === "safeBins" || entry === "inlineChain")
   ) {
-    if (!params.authorizationPlan) {
-      return null;
-    }
-    const rebuilt = buildAuthorizedShellCommandFromPlan({
-      plan: params.authorizationPlan,
-      mode: "safeBins",
-      segmentSatisfiedBy: params.segmentSatisfiedBy,
-    });
-    if (!rebuilt.ok || !rebuilt.command) {
-      return null;
-    }
-    const rewrittenArgv = replacePosixShellInlineCommand({
-      argv: params.argv,
-      oldCommand: params.shellCommand,
-      nextCommand: rebuilt.command,
-    });
-    if (!rewrittenArgv) {
-      return null;
-    }
-    execArgv = rewrittenArgv;
+    return execArgv;
   }
-  return execArgv;
-}
-
-function isPosixShellInlineCommandTransport(argv: string[]): boolean {
-  const transportArgv = resolveShellWrapperTransportArgv(argv);
-  return Boolean(
-    transportArgv &&
-    POSIX_SHELL_WRAPPER_NAMES.has(normalizeExecutableToken(transportArgv[0] ?? "")),
-  );
+  if (!params.authorizationPlan) {
+    return null;
+  }
+  const rebuilt = buildAuthorizedShellCommandFromPlan({
+    plan: params.authorizationPlan,
+    mode: "safeBins",
+    segmentSatisfiedBy: params.segmentSatisfiedBy,
+  });
+  if (!rebuilt.ok || !rebuilt.command) {
+    return null;
+  }
+  return replacePosixShellInlineCommand({
+    argv: params.argv,
+    transportArgv: parseableTransport,
+    oldCommand: params.shellCommand,
+    nextCommand: rebuilt.command,
+  });
 }
 
 function findSubsequence(haystack: readonly string[], needle: readonly string[]): number {
@@ -222,14 +177,7 @@ function findSubsequence(haystack: readonly string[], needle: readonly string[])
     return -1;
   }
   for (let start = 0; start <= haystack.length - needle.length; start += 1) {
-    let matches = true;
-    for (let offset = 0; offset < needle.length; offset += 1) {
-      if (haystack[start + offset] !== needle[offset]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
+    if (needle.every((value, offset) => haystack[start + offset] === value)) {
       return start;
     }
   }
@@ -238,16 +186,11 @@ function findSubsequence(haystack: readonly string[], needle: readonly string[])
 
 function replacePosixShellInlineCommand(params: {
   argv: string[];
+  transportArgv: string[];
   oldCommand: string;
   nextCommand: string;
 }): string[] | null {
-  const transportArgv = resolveShellWrapperTransportArgv(params.argv);
-  if (
-    !transportArgv ||
-    !POSIX_SHELL_WRAPPER_NAMES.has(normalizeExecutableToken(transportArgv[0] ?? ""))
-  ) {
-    return null;
-  }
+  const { transportArgv } = params;
   const transportStart = findSubsequence(params.argv, transportArgv);
   if (transportStart < 0) {
     return null;
@@ -259,26 +202,19 @@ function replacePosixShellInlineCommand(params: {
     return null;
   }
   const absoluteValueIndex = transportStart + match.valueTokenIndex;
-  const token = params.argv[absoluteValueIndex];
+  const token = params.argv[absoluteValueIndex]?.trimEnd();
   if (token === undefined) {
     return null;
   }
+  if (!token.endsWith(params.oldCommand)) {
+    return null;
+  }
   const rewritten = [...params.argv];
-  if (token === params.oldCommand) {
-    rewritten[absoluteValueIndex] = params.nextCommand;
-    return rewritten;
-  }
-  if (token.endsWith(params.oldCommand)) {
-    // Combined shell flags can leave the inline command in a suffix of the same argv token.
-    rewritten[absoluteValueIndex] =
-      token.slice(0, token.length - params.oldCommand.length) + params.nextCommand;
-    return rewritten;
-  }
-  return null;
+  rewritten[absoluteValueIndex] =
+    token.slice(0, token.length - params.oldCommand.length) + params.nextCommand;
+  return rewritten;
 }
 
-/** Mark truncated output in stderr when possible, otherwise stdout. */
-/** Truncates captured stdout/stderr in place to the node-host output cap. */
 export function applyOutputTruncation(result: RunResult): void {
   if (!result.truncated) {
     return;

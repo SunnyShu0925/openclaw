@@ -15,10 +15,10 @@ Responses, Azure OpenAI Responses, ChatGPT/Codex Responses, Google Generative
 AI, Google Vertex, Mistral Conversations).
 
 It publishes alongside the root `openclaw` package on every release, pinned to
-the same version, with its own `npm-shrinkwrap.json` so its transitive
-dependency tree is locked at install time. Installing `openclaw` installs the
-matching `@openclaw/ai` automatically; library consumers can depend on it
-directly without any OpenClaw application code.
+the same version. Its exact-pinned direct dependencies resolve at install time;
+the package ships no npm lockfile. Installing `openclaw` installs the matching
+`@openclaw/ai` automatically, and library consumers can depend on it directly
+without any OpenClaw application code.
 
 ## Quick start
 
@@ -29,6 +29,8 @@ import { registerBuiltInApiProviders } from "@openclaw/ai/providers";
 const runtime = createLlmRuntime();
 registerBuiltInApiProviders(runtime.registry);
 
+// `model` (a model descriptor), `messages`, and `apiKey` are supplied by you;
+// see `examples/ai-chat` for concrete values.
 const stream = runtime.streamSimple(model, { messages }, { apiKey });
 for await (const event of stream) {
   if (event.type === "text_delta") process.stdout.write(event.delta);
@@ -45,11 +47,11 @@ A runnable version lives in the repository at `examples/ai-chat`.
   instances; `registerBuiltInApiProviders(registry)` opts one registry into the
   built-in transports. Provider SDK modules load lazily on first use.
 - **Host policy is injected, not bundled.** Request fetch guarding (for
-  example SSRF policy), secret redaction of tool-result replay text, OpenAI
+  example SSRF policy), credential masking for diagnostics, OpenAI
   strict-tool defaults, and diagnostics logging are `AiTransportHost` ports
   configured with `configureAiTransportHost`. The library defaults are inert;
   OpenClaw installs its real implementations in its stream facade.
-- **One event-stream identity.** `@openclaw/ai/event-stream` is the canonical
+- **One event-stream identity.** `@openclaw/ai/event-stream` is the shared
   `EventStream` constructor shared by OpenClaw core, agent-core, and external
   consumers.
 - **`internal/*` subpaths are not API.** They exist for the OpenClaw
@@ -66,6 +68,11 @@ A runnable version lives in the repository at `examples/ai-chat`.
 | `./providers`    | `registerBuiltInApiProviders`, `resetApiProviders`                             |
 | `./types`        | Model/message/tool/stream types                                                |
 | `./validation`   | Tool argument validation                                                       |
-| `./diagnostics`  | Diagnostics contracts                                                          |
+| `./diagnostics`  | Diagnostics contracts, transport logging, and sanitized URL formatting         |
 | `./event-stream` | Shared `EventStream` implementation                                            |
 | `./internal/*`   | OpenClaw-internal, no semver guarantee                                         |
+
+Use `@openclaw/ai/diagnostics` for `emitModelTransportDebug`,
+`formatModelTransportDebugUrl`, and `formatModelTransportDebugBaseUrl` when
+you only need logging helpers. This entrypoint keeps provider transport
+implementations out of the import graph.

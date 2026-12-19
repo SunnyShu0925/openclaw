@@ -1,20 +1,15 @@
-// OpenClaw SDK module implements event hub behavior.
 import type { GatewayEvent } from "./types.js";
 
-// Async event hub with bounded replay for SDK event streams.
 type Listener<T> = (event: T) => void;
 
-/** Replay settings for EventHub streams. */
-export type EventHubOptions = {
+type EventHubOptions = {
   replayLimit?: number;
 };
 
-/** Per-stream options for including replayed events. */
-export type EventStreamOptions = {
+type EventStreamOptions = {
   replay?: boolean;
 };
 
-/** Small publish/subscribe hub used by SDK transports and normalized events. */
 export class EventHub<T> {
   private readonly replayLimit: number;
   private readonly replayEvents: T[] = [];
@@ -66,68 +61,93 @@ export class EventHub<T> {
   stream(filter?: (event: T) => boolean, options: EventStreamOptions = {}): AsyncIterable<T> {
     return {
       [Symbol.asyncIterator]: (): AsyncIterator<T> => {
-        const queue: T[] = options.replay ? this.snapshot(filter) : [];
+        let queue: (T | undefined)[] = options.replay ? this.snapshot(filter) : [];
+        let queueHead = 0;
         let stopped = false;
-        let wake: (() => void) | null = null;
-        const wakePending = () => {
-          const pending = wake;
-          if (!pending) {
-            return;
-          }
-          wake = null;
-          this.waiters.delete(pending);
-          pending();
+        let streamError: unknown;
+        let hasStreamError = false;
+        type PendingRead = {
+          resolve: (result: IteratorResult<T>) => void;
+          reject: (error: unknown) => void;
+          wake: () => void;
         };
-        const listener = (event: T) => {
-          if (!filter || filter(event)) {
-            queue.push(event);
-            wakePending();
-          }
-        };
+        const pendingReads: PendingRead[] = [];
         const cleanup = () => {
           if (stopped) {
             return;
           }
           stopped = true;
+          queue.length = 0;
           this.listeners.delete(listener);
-          wakePending();
+          for (const pending of pendingReads.splice(0)) {
+            this.waiters.delete(pending.wake);
+            if (hasStreamError) {
+              pending.reject(streamError);
+            } else if (this.hasCloseError) {
+              pending.reject(this.closeError);
+            } else {
+              pending.resolve({ done: true, value: undefined });
+            }
+          }
+        };
+        const listener = (event: T) => {
+          let matches: boolean;
+          try {
+            matches = !filter || filter(event);
+          } catch (error) {
+            streamError = error;
+            hasStreamError = true;
+            cleanup();
+            return;
+          }
+          if (!matches || stopped) {
+            return;
+          }
+          const pending = pendingReads.shift();
+          if (pending) {
+            this.waiters.delete(pending.wake);
+            pending.resolve({ done: false, value: event });
+            return;
+          }
+          queue.push(event);
         };
 
         this.listeners.add(listener);
 
         return {
           next: async (): Promise<IteratorResult<T>> => {
-            while (true) {
-              if (stopped) {
-                break;
+            if (!stopped && queueHead < queue.length) {
+              const value = queue[queueHead] as T;
+              queue[queueHead++] = undefined;
+              if (queueHead >= 1024 && queueHead * 2 >= queue.length) {
+                queue = queue.slice(queueHead);
+                queueHead = 0;
               }
-              if (queue.length > 0) {
-                return { done: false, value: queue.shift() as T };
-              }
-              if (this.closed) {
-                break;
-              }
-              await new Promise<void>((resolve) => {
-                const wakeCurrent = () => {
-                  if (wake === wakeCurrent) {
-                    wake = null;
-                  }
-                  this.waiters.delete(wakeCurrent);
-                  resolve();
+              return { done: false, value };
+            }
+            if (!stopped && !this.closed) {
+              return await new Promise<IteratorResult<T>>((resolve, reject) => {
+                const pending: PendingRead = {
+                  resolve,
+                  reject,
+                  wake: () => cleanup(),
                 };
-                wake = wakeCurrent;
-                this.waiters.add(wakeCurrent);
+                pendingReads.push(pending);
+                this.waiters.add(pending.wake);
               });
             }
             cleanup();
+            if (hasStreamError) {
+              throw streamError;
+            }
             if (this.hasCloseError) {
               throw this.closeError;
             }
-            return { done: true, value: undefined as never };
+            return { done: true, value: undefined };
           },
           return: async (): Promise<IteratorResult<T>> => {
             cleanup();
-            return { done: true, value: undefined as never };
+            return { done: true, value: undefined };
           },
         };
       },

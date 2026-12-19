@@ -1,76 +1,151 @@
-// Feishu plugin module implements monitor.startup behavior.
-import { parseStrictPositiveInteger } from "openclaw/plugin-sdk/number-runtime";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { normalizeAccountId } from "openclaw/plugin-sdk/account-resolution";
+import {
+  asOptionalObjectRecord,
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { RuntimeEnv } from "../runtime-api.js";
-import { probeFeishu } from "./probe.js";
+import { resolveStartupProbeTimeoutMs } from "./monitor-startup-timeout.js";
+import { probeFeishu, registerFeishuAiAgent } from "./probe.js";
+import { getFeishuRuntime } from "./runtime.js";
 import type { ResolvedFeishuAccount } from "./types.js";
 
-const FEISHU_STARTUP_BOT_INFO_TIMEOUT_DEFAULT_MS = 30_000;
-const FEISHU_STARTUP_BOT_INFO_TIMEOUT_ENV = "OPENCLAW_FEISHU_STARTUP_PROBE_TIMEOUT_MS";
+const FEISHU_BOT_IDENTITY_CACHE_NAMESPACE = "feishu.bot-identity-cache";
 
-export function resolveStartupProbeTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env[FEISHU_STARTUP_BOT_INFO_TIMEOUT_ENV];
-  if (raw) {
-    const parsed = parseStrictPositiveInteger(raw);
-    if (parsed !== undefined) {
-      return parsed;
-    }
-    console.warn(
-      `[feishu] ${FEISHU_STARTUP_BOT_INFO_TIMEOUT_ENV}="${raw}" is invalid; using default ${FEISHU_STARTUP_BOT_INFO_TIMEOUT_DEFAULT_MS}ms`,
-    );
+const FEISHU_BOT_IDENTITY_CACHE_MAX_ENTRIES = 128;
+
+type FeishuBotIdentityCacheState = {
+  appId: string;
+  botOpenId: string;
+  botName?: string;
+  fetchedAt: string;
+};
+
+function openFeishuBotIdentityCache() {
+  return getFeishuRuntime().state.openKeyedStore<FeishuBotIdentityCacheState>({
+    namespace: FEISHU_BOT_IDENTITY_CACHE_NAMESPACE,
+    maxEntries: FEISHU_BOT_IDENTITY_CACHE_MAX_ENTRIES,
+  });
+}
+
+function parseCachedFeishuBotIdentity(value: unknown): FeishuBotIdentityCacheState | null {
+  const state = asOptionalObjectRecord(value);
+  if (!state) {
+    return null;
   }
-  return FEISHU_STARTUP_BOT_INFO_TIMEOUT_DEFAULT_MS;
+  const appId = normalizeOptionalString(state.appId);
+  const botOpenId = normalizeOptionalString(state.botOpenId);
+  const fetchedAt = normalizeOptionalString(state.fetchedAt);
+  if (!appId || !botOpenId || !fetchedAt || Number.isNaN(Date.parse(fetchedAt))) {
+    return null;
+  }
+  return { appId, botOpenId, fetchedAt };
 }
 
 const FEISHU_STARTUP_BOT_INFO_TIMEOUT_MS = resolveStartupProbeTimeoutMs();
 
-type FetchBotOpenIdOptions = {
-  runtime?: RuntimeEnv;
-  abortSignal?: AbortSignal;
-  timeoutMs?: number;
-};
-
 export type FeishuMonitorBotIdentity = {
   botOpenId?: string;
-  botName?: string;
+  source?: "provider" | "cache";
 };
-
-function isTimeoutErrorMessage(message: string | undefined): boolean {
-  const lower = normalizeLowercaseStringOrEmpty(message);
-  return lower.includes("timeout") || lower.includes("timed out");
-}
-
-function isAbortErrorMessage(message: string | undefined): boolean {
-  return normalizeLowercaseStringOrEmpty(message).includes("aborted");
-}
 
 export async function fetchBotIdentityForMonitor(
   account: ResolvedFeishuAccount,
-  options: FetchBotOpenIdOptions = {},
+  options: {
+    runtime?: RuntimeEnv;
+    abortSignal?: AbortSignal;
+    allowCachedFallback?: boolean;
+  } = {},
 ): Promise<FeishuMonitorBotIdentity> {
   if (options.abortSignal?.aborted) {
     return {};
   }
 
-  const timeoutMs = options.timeoutMs ?? FEISHU_STARTUP_BOT_INFO_TIMEOUT_MS;
+  const timeoutMs = FEISHU_STARTUP_BOT_INFO_TIMEOUT_MS;
   const result = await probeFeishu(account, {
     timeoutMs,
     abortSignal: options.abortSignal,
   });
-  if (result.ok) {
-    return { botOpenId: result.botOpenId, botName: result.botName };
+  const resultAppId = normalizeOptionalString(result.appId);
+  if (result.ok && resultAppId === account.appId) {
+    void registerFeishuAiAgent(account, { abortSignal: options.abortSignal })
+      .then((registration) => {
+        if (!registration.ok && registration.reason !== "aborted") {
+          const log = options.runtime?.log ?? console.log;
+          log(
+            `feishu[${account.accountId}]: AI-agent registration unavailable (${registration.reason}); continuing with standard bot identity`,
+          );
+        }
+      })
+      .catch(() => {
+        const log = options.runtime?.log ?? console.log;
+        log(
+          `feishu[${account.accountId}]: AI-agent registration failed unexpectedly; continuing with standard bot identity`,
+        );
+      });
+    try {
+      const appId = normalizeOptionalString(account.appId);
+      const botOpenId = normalizeOptionalString(result.botOpenId);
+      if (appId && botOpenId) {
+        const botName = normalizeOptionalString(result.botName);
+        await openFeishuBotIdentityCache().register(normalizeAccountId(account.accountId), {
+          appId,
+          botOpenId,
+          botName,
+          fetchedAt: new Date().toISOString(),
+        });
+      }
+    } catch {
+      options.runtime?.log(
+        `feishu[${account.accountId}]: bot identity cache write failed; continuing startup`,
+      );
+    }
+    return {
+      botOpenId: normalizeOptionalString(result.botOpenId),
+      source: "provider",
+    };
   }
 
-  const probeError = result.error ?? undefined;
-  if (options.abortSignal?.aborted || isAbortErrorMessage(probeError)) {
+  if (result.ok) {
+    const log = options.runtime?.log ?? console.log;
+    log(
+      `feishu[${account.accountId}]: bot info check returned identity for a different app; ignoring stale result`,
+    );
+  }
+
+  const probeError = normalizeLowercaseStringOrEmpty(result.error);
+  if (options.abortSignal?.aborted || probeError.includes("aborted")) {
     return {};
   }
 
-  if (isTimeoutErrorMessage(probeError)) {
+  if (probeError.includes("timeout") || probeError.includes("timed out")) {
     const error = options.runtime?.error ?? console.error;
     error(
-      `feishu[${account.accountId}]: bot info probe timed out after ${timeoutMs}ms; continuing startup`,
+      `feishu[${account.accountId}]: bot info check timed out after ${timeoutMs}ms; continuing startup`,
     );
   }
-  return {};
+  if (options.allowCachedFallback === false) {
+    return {};
+  }
+  try {
+    const appId = normalizeOptionalString(account.appId);
+    if (!appId) {
+      return {};
+    }
+    const cached = parseCachedFeishuBotIdentity(
+      await openFeishuBotIdentityCache().lookup(normalizeAccountId(account.accountId)),
+    );
+    if (!cached || cached.appId !== appId) {
+      return {};
+    }
+    options.runtime?.log(
+      `feishu[${account.accountId}]: using cached provider-verified bot identity while the fresh check is unavailable`,
+    );
+    return { botOpenId: cached.botOpenId, source: "cache" };
+  } catch {
+    options.runtime?.log(
+      `feishu[${account.accountId}]: bot identity cache read failed; continuing without cached identity`,
+    );
+    return {};
+  }
 }

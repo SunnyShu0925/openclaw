@@ -1,4 +1,3 @@
-// Google API module exposes the plugin public contract.
 import type { ProviderPlugin } from "openclaw/plugin-sdk/provider-model-shared";
 
 const noopAuth = async () => ({ profiles: [] });
@@ -6,23 +5,30 @@ const noopAuth = async () => ({ profiles: [] });
 export function createGoogleProvider(): ProviderPlugin {
   return {
     id: "google",
-    label: "Google AI Studio",
+    label: "Google",
     docsPath: "/providers/models",
-    hookAliases: ["google-antigravity", "google-vertex"],
+    hookAliases: ["google-antigravity", "google-vertex", "google-interactions"],
     envVars: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     auth: [
       {
+        id: "oauth",
+        kind: "oauth",
+        label: "Sign in with Google (AI Ultra)",
+        hint: "Use your Google AI Ultra plan",
+        run: noopAuth,
+      },
+      {
         id: "api-key",
         kind: "api_key",
-        label: "Google Gemini API key",
-        hint: "AI Studio / Gemini API key",
+        label: "Gemini API key",
+        hint: "Supported API-key access from aistudio.google.com/apikey",
         run: noopAuth,
         wizard: {
           choiceId: "gemini-api-key",
-          choiceLabel: "Google Gemini API key",
+          choiceLabel: "Gemini API key",
           groupId: "google",
           groupLabel: "Google",
-          groupHint: "Gemini API key + OAuth",
+          groupHint: "Sign in with Google to use Gemini models",
         },
       },
     ],
@@ -48,31 +54,10 @@ export function createGoogleVertexProvider(): ProviderPlugin {
 export function createGoogleGeminiCliProvider(): ProviderPlugin {
   return {
     id: "google-gemini-cli",
-    label: "Gemini CLI OAuth",
+    label: "Gemini CLI runtime",
     docsPath: "/providers/models",
     aliases: ["gemini-cli"],
-    envVars: [
-      "OPENCLAW_GEMINI_OAUTH_CLIENT_ID",
-      "OPENCLAW_GEMINI_OAUTH_CLIENT_SECRET",
-      "GEMINI_CLI_OAUTH_CLIENT_ID",
-      "GEMINI_CLI_OAUTH_CLIENT_SECRET",
-    ],
-    auth: [
-      {
-        id: "oauth",
-        kind: "oauth",
-        label: "Google OAuth",
-        hint: "PKCE + localhost callback",
-        run: noopAuth,
-      },
-    ],
-    wizard: {
-      setup: {
-        choiceId: "google-gemini-cli",
-        choiceLabel: "Gemini CLI OAuth",
-        choiceHint: "Google OAuth with project-aware token payload",
-        methodId: "oauth",
-      },
-    },
+    envVars: [],
+    auth: [],
   };
 }

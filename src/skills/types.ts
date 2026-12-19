@@ -1,5 +1,7 @@
-// Skill types expose the shared skill contracts used by discovery, loading, and runtime flows.
+import type { SkillLibraryFile } from "../../packages/gateway-protocol/src/schema/skill-library.js";
 import type { Skill } from "./loading/skill-contract.js";
+
+export const SKILLS_DISCOVERY_KEY = Symbol.for("openclaw.skillsDiscovery");
 
 export type SkillInstallSpec = {
   id?: string;
@@ -11,6 +13,7 @@ export type SkillInstallSpec = {
   package?: string;
   module?: string;
   url?: string;
+  sha256?: string;
   archive?: string;
   extract?: boolean;
   stripComponents?: number;
@@ -38,32 +41,40 @@ export type SkillInvocationPolicy = {
   disableModelInvocation: boolean;
 };
 
-export type SkillCommandDispatchSpec = {
+type SkillCommandDispatchSpec = {
   kind: "tool";
-  /** Name of the tool to invoke (AnyAgentTool.name). */
   toolName: string;
-  /**
-   * How to forward user-provided args to the tool.
-   * - raw: forward the raw args string (no core parsing).
-   */
   argMode?: "raw";
 };
 
 export type SkillTelemetrySource = "bundled" | "unknown" | "workspace";
 
+export type SkillUsagePath = {
+  readPath: string;
+  sourceReadPath?: string;
+  sourceFilePath?: string;
+  skillFile: string;
+  skillName: string;
+  skillSource: SkillTelemetrySource;
+};
+
+export type ExplicitSkillSelection = {
+  name: string;
+  path: string;
+};
+
 export type SkillCommandSpec = {
   name: string;
+  displayName?: string;
+  skillFile?: string;
   skillName: string;
   description: string;
-  /** Bounded source label used for diagnostics. */
+  modelVisible?: boolean;
   skillSource?: SkillTelemetrySource;
-  /** Localized descriptions for native command surfaces that support them. */
+  librarySlug?: string;
   descriptionLocalizations?: Record<string, string>;
-  /** Optional deterministic dispatch behavior for this command. */
   dispatch?: SkillCommandDispatchSpec;
-  /** Native prompt template used by Claude-bundle command markdown files. */
   promptTemplate?: string;
-  /** Source markdown path for bundle-backed commands. */
   sourceFilePath?: string;
 };
 
@@ -74,7 +85,7 @@ export type SkillsInstallPreferences = {
 
 export type ParsedSkillFrontmatter = Record<string, string>;
 
-export type SkillExposure = {
+type SkillExposure = {
   includeInRuntimeRegistry: boolean;
   includeInAvailableSkillsPrompt: boolean;
   userInvocable: boolean;
@@ -88,9 +99,15 @@ export type SkillEntry = {
   exposure?: SkillExposure;
   syncSourceDir?: string;
   syncDirName?: string;
+  disableCommandDispatch?: boolean;
+  librarySlug?: string;
 };
 
 export type SkillEligibilityContext = {
+  nodeSkills?: {
+    canExec: boolean;
+    node?: string;
+  };
   remote?: {
     platforms: string[];
     hasBin: (bin: string) => boolean;
@@ -99,14 +116,37 @@ export type SkillEligibilityContext = {
   };
 };
 
-export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 1;
+export const WORKSPACE_SKILLS_PROMPT_FORMAT_VERSION = 8;
 
 export type SkillSnapshot = {
+  librarySelections?: import("../../packages/gateway-protocol/src/schema/skill-library.js").SkillLibrarySelection[];
   prompt: string;
-  skills: Array<{ name: string; primaryEnv?: string; requiredEnv?: string[] }>;
-  /** Normalized agent-level filter used to build this snapshot; undefined means unrestricted. */
+  skills: Array<{
+    name: string;
+    source?: Pick<Skill, "filePath" | "fileHost">;
+    gatewayFilePath?: string;
+    skillKey?: string;
+    primaryEnv?: string;
+    requiredEnv?: string[];
+  }>;
   skillFilter?: string[];
+  skillOverrides?: Record<string, boolean>;
+  nodeSkillsEligibility?: SkillEligibilityContext["nodeSkills"];
   resolvedSkills?: Skill[];
+  discoverySkills?: Skill[];
+  skillRoots?: {
+    agentWorkspaceDir: string;
+    executionWorkspaceDir: string;
+  };
   version?: number;
   promptFormatVersion?: number;
+};
+
+export type SkillResourceSourceReader = {
+  readInstructions: (filePath: string, options: { signal?: AbortSignal }) => Promise<string>;
+  resolveExplicitSkill: (selection: ExplicitSkillSelection) => Promise<Skill | null>;
+  readSkillFiles: (
+    skill: Skill,
+    options: { allowMissingRoot: boolean },
+  ) => Promise<SkillLibraryFile[] | null>;
 };

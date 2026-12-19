@@ -1,26 +1,82 @@
-// Session store types define durable per-session metadata and merge/usage helpers.
 import crypto from "node:crypto";
 import type {
   AcpSessionRuntimeOptions,
   SessionAcpIdentity,
-  SessionAcpIdentitySource,
-  SessionAcpIdentityState,
   SessionAcpMeta,
 } from "@openclaw/acp-core/types";
+import { asNonNegativeFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import { normalizeOptionalString, type FastMode } from "@openclaw/normalization-core/string-coerce";
+import type {
+  SessionEntryArchiveReason,
+  SessionRow,
+  SessionRunStatus,
+} from "../../../packages/gateway-protocol/src/index.js";
+import type { QueueMode } from "../../../packages/gateway-protocol/src/schema/logs-chat.js";
+import type { SessionGoal as PublicSessionGoal } from "../../../packages/gateway-protocol/src/schema/sessions-goal.js";
+import type { SessionObserverDigest } from "../../../packages/gateway-protocol/src/schema/sessions.js";
+import type { SessionAgentStatus } from "../../../packages/gateway-protocol/src/session-agent-status.js";
+import type { SessionCommunicationPolicy } from "../../../packages/gateway-protocol/src/session-communication.js";
+import type { PreemptiveCompactionRoute as SessionContextBudgetStatusRoute } from "../../agents/embedded-agent-runner/run/preemptive-compaction.types.js";
 import type { ChatType } from "../../channels/chat-type.js";
-import type { ChannelId } from "../../channels/plugins/channel-id.types.js";
+import type { TelegramPostingRestriction } from "../../channels/telegram-posting-restrictions.types.js";
+import type {
+  CronScheduledToolCallerOrigin,
+  CronScheduledToolPolicy,
+  CronToolsAllowExecTarget,
+  CronToolsAllowExecTargetRequirement,
+} from "../../cron/scheduled-tool-policy.js";
+import type { QueuedOperatorRecoverySource } from "../../gateway/operator-run-recovery-source.codec.js";
 import type { ChannelRouteRef } from "../../plugin-sdk/channel-route.js";
-import type { Skill } from "../../skills/loading/skill-contract.js";
+import type { PluginJsonValue as SessionPluginJsonValue } from "../../plugins/host-hook-json.js";
+import type { SessionBoardFace } from "../../shared/session-types.js";
+import type { SavedSkillPresentation } from "../../skills/library/authoring-presentation.js";
 import type { DeliveryContext } from "../../utils/delivery-context.types.js";
 import type { TtsAutoMode } from "../types.tts.js";
-import { rewriteSessionFileForNewSessionId } from "./session-file-rotation.js";
+import type { CliSessionBinding } from "./cli-session-binding.types.js";
+import type {
+  PendingDeliveryNoticeState,
+  PendingFinalDeliveryState,
+} from "./pending-final-delivery-types.js";
+import type {
+  SessionCreatedActor,
+  SessionActor,
+  SessionCreatedVia,
+  SessionEntryProvenance,
+  SessionOwnerAssignment,
+  SessionParticipant,
+} from "./session-entry-provenance.js";
+import type { AgentPatchedSessionModelFallback } from "./session-model-fallback.js";
+import type { SessionSkillSnapshot } from "./session-prompt-types.js";
+import type { SessionSystemPromptReport } from "./session-system-prompt-report.js";
+import type { SessionToolOverrides } from "./session-tool-overrides.js";
+import type { PendingSessionWorktree } from "./session-worktree-intent.js";
+import type { TranscriptEntryAnchor } from "./transcript-entry-anchor.js";
 
-export type SessionScope = "per-sender" | "global";
+export type { CliSessionBinding, CliSessionReseedReceipt } from "./cli-session-binding.types.js";
+export type { SessionToolOverrides } from "./session-tool-overrides.js";
+export type { SessionSystemPromptReport } from "./session-system-prompt-report.js";
 
-export type SessionChannelId = ChannelId;
-
+export type { SessionScope } from "../types.base.js";
 export type SessionChatType = ChatType;
+export type PersistedSessionRunStatus = Exclude<SessionRunStatus, "running" | "queued">;
+export const SESSION_TOTAL_TOKENS_VERSION = 2 as const;
+
+type SessionGitHubPullRequestSource = {
+  repository: string;
+  repositoryId: number;
+  branch: string;
+  commit: string;
+};
+
+export type SessionGitHubPullRequestBinding = {
+  url: string;
+  host: string;
+  number: number;
+  base: SessionGitHubPullRequestSource;
+  head: SessionGitHubPullRequestSource;
+  origin?: "session-publication" | "external-pr";
+  preparedHeadCommit?: string;
+};
 
 export type SessionOrigin = {
   label?: string;
@@ -31,74 +87,70 @@ export type SessionOrigin = {
   to?: string;
   nativeChannelId?: string;
   nativeDirectUserId?: string;
+  avatar?: string;
   accountId?: string;
   threadId?: string | number;
 };
 
-export type {
-  AcpSessionRuntimeOptions,
-  SessionAcpIdentity,
-  SessionAcpIdentitySource,
-  SessionAcpIdentityState,
-  SessionAcpMeta,
-};
+export type SessionDeliveryState =
+  | { kind: "none" }
+  | { kind: "internal" }
+  | {
+      kind: "external";
+      route: ChannelRouteRef;
+      context: DeliveryContext;
+      origin: SessionOrigin;
+    };
 
-export type CliSessionReseedReceipt = {
-  version: 1;
-  promptHash: string;
-  localSessionId: string;
-  userTurnDisposition: "persisted" | "omitted";
-};
-
-export type CliSessionBinding = {
-  sessionId: string;
-  /** Trust an explicitly attached CLI session even when auth, prompt, or MCP fingerprints drift. */
-  forceReuse?: boolean;
-  authProfileId?: string;
-  authEpoch?: string;
-  authEpochVersion?: number;
-  extraSystemPromptHash?: string;
-  messageToolPolicyHash?: string;
-  promptToolNamesHash?: string;
-  cwdHash?: string;
-  mcpConfigHash?: string;
-  mcpResumeHash?: string;
-  /** Identifies one synthetic history prompt and the trusted local handling of its user turn. */
-  reseedReceipt?: CliSessionReseedReceipt;
-};
-
-export type SessionCompactionCheckpointReason =
-  | "manual"
-  | "auto-threshold"
-  | "overflow-retry"
-  | "timeout-retry";
-
-export type SessionCompactionTranscriptReference = {
-  sessionId: string;
-  sessionFile?: string;
-  leafId?: string;
-  entryId?: string;
-};
-
-export type SessionCompactionCheckpoint = {
-  checkpointId: string;
-  sessionKey: string;
-  sessionId: string;
+export type PendingTranscriptRepairState = {
+  id: string;
+  text: string;
+  provider?: string;
+  model?: string;
   createdAt: number;
-  reason: SessionCompactionCheckpointReason;
-  tokensBefore?: number;
-  tokensAfter?: number;
-  summary?: string;
-  firstKeptEntryId?: string;
-  preCompaction: SessionCompactionTranscriptReference;
-  postCompaction: SessionCompactionTranscriptReference;
 };
 
-export type SessionContextBudgetStatusRoute =
-  | "fits"
-  | "compact_only"
-  | "truncate_tool_results_only"
-  | "compact_then_truncate";
+type FallbackNoticeState = {
+  kind: "active";
+  selectedModel: string;
+  activeModel: string;
+  reason?: string;
+};
+
+type MemoryFlushState =
+  | { kind: "succeeded"; compactionCount: number }
+  | {
+      kind: "failed";
+      compactionCount?: number;
+      failureCount: number;
+    };
+
+export type { AcpSessionRuntimeOptions, SessionAcpIdentity, SessionAcpMeta };
+
+export type SessionDiffBaseline = {
+  version: 1;
+  sessionId: string;
+  root: string;
+  files: Array<{ path: string; fingerprint: string }>;
+  truncated?: true;
+};
+
+type AcpSessionBinding = {
+  acpBackendId: string;
+  acpAgentId: string;
+  agentSessionId: string;
+};
+
+/** A compaction checkpoint of the transcript up to `source`, generated but not yet committed. */
+export type SessionIdleSummary = {
+  /** The reply the summary was made after; any later reply makes it stale. */
+  source: TranscriptEntryAnchor;
+  route: { provider: string; model: string; authProfileId?: string };
+  /** When the prompt cache it was made on expires; a return before then keeps the full history. */
+  expiresAt: number;
+  endedAt: number;
+  result: { summary: string; firstKeptEntryId: string; tokensBefore: number; details?: unknown };
+};
 
 export type SessionContextBudgetStatus = {
   schemaVersion: 1;
@@ -128,20 +180,14 @@ export type AmbientTranscriptWatermark = {
   updatedAt: number;
 };
 
-export type SessionPluginDebugEntry = {
+type SessionPluginDebugEntry = {
   pluginId: string;
   lines: string[];
 };
 
-export type SessionPluginJsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | SessionPluginJsonValue[]
-  | { [key: string]: SessionPluginJsonValue };
+export type { SessionPluginJsonValue };
 
-export type SessionPluginNextTurnInjection = {
+type SessionPluginNextTurnInjection = {
   id: string;
   pluginId: string;
   pluginName?: string;
@@ -153,20 +199,7 @@ export type SessionPluginNextTurnInjection = {
   metadata?: SessionPluginJsonValue;
 };
 
-export type SubagentRecoveryState = {
-  /** Consecutive accepted automatic orphan-recovery resumes in the rapid re-wedge window. */
-  automaticAttempts?: number;
-  /** Timestamp (ms) of the latest accepted automatic orphan-recovery resume. */
-  lastAttemptAt?: number;
-  /** Registry run id that triggered the latest automatic orphan-recovery resume. */
-  lastRunId?: string;
-  /** Timestamp (ms) when automatic recovery was tombstoned for this session. */
-  wedgedAt?: number;
-  /** Human-readable reason automatic recovery was tombstoned. */
-  wedgedReason?: string;
-};
-
-export type LaneExecutionState =
+type LaneExecutionState =
   | "active"
   | "draining"
   | "suspended"
@@ -176,293 +209,377 @@ export type LaneExecutionState =
 
 export interface QuotaSuspension {
   schemaVersion: 1;
-  suspendedAt: number; // epoch ms
+  suspendedAt: number;
   reason: "quota_exhausted" | "manual" | "circuit_open";
   failedProvider: string;
   failedModel: string;
-  /** Recovery briefing text injected into the next attempt when state === "resuming". */
   summary?: string;
-  /** Opaque pointer to an external snapshot blob (path/key); not the briefing text itself. */
   snapshotRef?: string;
-  /** Lane that was set to concurrency=0 when this suspension was issued. */
+  /**
+   * @deprecated Lane suspension was removed; nothing writes this anymore. Kept only to
+   * hold the shipped SDK surface stable; drop at the next surface window.
+   */
   laneId?: string;
-  expectedResumeBy?: number; // Reaper TTL (e.g. 30min)
-  state: LaneExecutionState; // State machine check for hot-path
+  expectedResumeBy?: number;
+  state: LaneExecutionState;
 }
 
-export type SessionGoalStatus =
-  | "active"
-  | "paused"
-  | "blocked"
-  | "usage_limited"
-  | "budget_limited"
-  | "complete";
+export type { SessionGoalStatus } from "../../../packages/gateway-protocol/src/schema/sessions-goal.js";
+export type SessionGoal = PublicSessionGoal & { budgetWindow?: number };
 
-export type SessionGoal = {
-  schemaVersion: 1;
+type SessionEntryCore = SessionEntryProvenance &
+  Pick<SessionRow, "permissionMode" | "sandboxMode" | "nativeRuntimeConsent" | "sessionRoot"> & {
+    fullAccessConsentSessionId?: string;
+    visibility?: NonNullable<SessionRow["visibility"]>;
+    lastHeartbeatText?: string;
+    lastHeartbeatSentAt?: number;
+    heartbeatIsolatedBaseSessionKey?: string;
+    heartbeatTaskState?: Record<string, number>;
+    pluginExtensions?: Record<string, Record<string, SessionPluginJsonValue>>;
+    initializationPending?: true;
+    templateInitialization?: {
+      source: { packageName: string; version?: string };
+      deviceTimeZone?: string;
+      agentConfig: import("../types.agents.js").AgentEntryConfig;
+      workspaceIdentity: string;
+      preparing?: {
+        agentConfig: import("../types.agents.js").AgentEntryConfig;
+        planDigest: string;
+        sourceIntegrity: string;
+        workspaceAdditions: Record<string, string | null>;
+      };
+      configured?: { planDigest: string; sourceIntegrity: string };
+    };
+    templateSetup?: import("../../templates/conversation.js").TemplateSetupOpening & {
+      source: { packageName: string; version?: string };
+      requiredAutomationIds?: string[];
+      openingComplete?: true;
+    };
+    pluginExtensionSlotKeys?: Record<string, Record<string, string>>;
+    pluginNextTurnInjections?: Record<string, SessionPluginNextTurnInjection[]>;
+    sessionId: string;
+    clientCapabilities?: string[];
+    updatedAt: number;
+    incognito?: true;
+    lifecycleRevision?: string;
+    providerReview?: import("./provider-review.types.js").SessionProviderReview;
+    archivedAt?: number;
+    archivedBy?: SessionActor;
+    archiveReason?: SessionEntryArchiveReason;
+    pinnedAt?: number;
+    sidebarRoot?: boolean;
+    $sidebarParentKey?: string;
+    snoozedUntil?: number;
+    snoozedAt?: number;
+    lastReadAt?: number;
+    agentStatus?: SessionAgentStatus;
+    observerDigest?: SessionObserverDigest;
+    activitySummary?: import("./activity-summary.js").SessionActivitySummary;
+    markedUnreadAt?: number;
+    lastActivityAt?: number;
+    spawnedBy?: string;
+    spawnedBySenderIsOwner?: boolean;
+    spawnedBySessionId?: string;
+    completionOwnerSessionKey?: string;
+    spawnedWorkspaceDir?: string;
+    spawnedCwd?: string;
+    sessionDiffBaseline?: SessionDiffBaseline;
+    deviceFolder?: { deviceId: string; path: string };
+    worktree?: {
+      id: string;
+      branch: string;
+      repoRoot: string;
+      canonicalWorkspaceDir?: string;
+      githubPullRequest?: SessionGitHubPullRequestBinding;
+    };
+    projectId?: string;
+    repositoryWorkspaceId?: string;
+    parentSessionKey?: string;
+    parentSessionId?: string;
+    parentSessionLifecycleRevision?: string;
+    createdVia?: SessionCreatedVia;
+    createdIndependently?: true;
+    createdSurface?: SessionRow["createdSurface"];
+    createdActor?: SessionCreatedActor;
+    sandbox?: "required";
+    owner?: SessionOwnerAssignment;
+    participants?: SessionParticipant[];
+    participantCount?: number;
+    createdAt?: number;
+    forkSource?: { sessionKey: string; sessionId: string; entryId?: string };
+    previousSessionId?: string;
+    forkedFromParent?: boolean;
+    spawnDepth?: number;
+    subagentRole?: "orchestrator" | "leaf";
+    subagentControlScope?: "children" | "none";
+    blindPrompt?: true;
+    inheritedToolPolicyVersion?: 1;
+    inheritedToolPolicySource?: "sender";
+    delegatedOperatorSource?: QueuedOperatorRecoverySource;
+    inheritedToolDeny?: string[];
+    inheritedTelegramPostingRestrictions?: readonly TelegramPostingRestriction[];
+    inheritedToolAllow?: string[];
+    delegatedToolPolicy?: {
+      requesterSessionKey: string;
+      targetAgentId: string;
+      allow?: string[][];
+      requesterAllow?: string[];
+      deny: string[];
+      requesterDeny: string[];
+    };
+    systemSent?: boolean;
+    abortedLastRun?: boolean;
+    quotaSuspension?: QuotaSuspension;
+    goal?: SessionGoal;
+    sessionStartedAt?: number;
+    usageFamilyKey?: string;
+    usageFamilySessionIds?: string[];
+    lastInteractionAt?: number;
+    startedAt?: number;
+    endedAt?: number;
+    runtimeMs?: number;
+    status?: PersistedSessionRunStatus;
+    lastRunError?: string;
+    suppressErrorNotice?: boolean;
+    abortCutoffMessageSid?: string;
+    abortCutoffTimestamp?: number;
+    chatType?: SessionChatType;
+    contextWindow?: string;
+    thinkingLevel?: string;
+    cronRunContinuation?: {
+      lifecycleRevision: string;
+      phase: "running" | "ready" | "continuing";
+      basePersisted?: boolean;
+      ownerRunId?: string;
+      ownerLifecycleGeneration?: string;
+      cliExecutionProvider?: string;
+      toolsAllow?: string[];
+      toolsAllowIsDefault?: boolean;
+      scheduledToolPolicy?: CronScheduledToolPolicy;
+      toolsAllowExecTarget?: CronToolsAllowExecTarget;
+      toolsAllowExecTargetRequirement?: CronToolsAllowExecTargetRequirement;
+      scheduledToolCallerOrigin?: CronScheduledToolCallerOrigin;
+      cliSessionBindingFacts?: {
+        extraSystemPromptStatic?: string;
+        sourceReplyDeliveryMode?: "automatic" | "message_tool_only";
+        requireExplicitMessageTarget?: boolean;
+      };
+    };
+    cyberAccessProgram?: SessionRow["cyberAccessProgram"];
+    fastMode?: FastMode;
+    toolOverrides?: SessionToolOverrides;
+    swarmGroupId?: string;
+    swarmCollector?: boolean;
+    swarmOutputSchema?: Record<string, unknown>;
+    verboseLevel?: string;
+    traceLevel?: string;
+    reasoningLevel?: string;
+    elevatedLevel?: string;
+    ttsAuto?: TtsAutoMode;
+    lastTtsReadLatestHash?: string;
+    lastTtsReadLatestAt?: number;
+    execHost?: string;
+    execNode?: string;
+    execCwd?: string;
+    responseUsage?: "on" | "off" | "tokens" | "full";
+    providerOverride?: string;
+    modelOverride?: string;
+    lastSubmittedModel?: { provider: string; model: string };
+    agentRuntimeOverride?: string;
+    agentRuntimeOverrideSource?: "user";
+    modelOverrideSource?: "auto" | "user" | "default";
+    modelOverrideRouteResolution?: "resolved";
+    modelOverrideFallbackOriginProvider?: string;
+    modelOverrideFallbackOriginModel?: string;
+    modelFallback?: AgentPatchedSessionModelFallback;
+    authProfileOverride?: string;
+    authProfileOverrideSource?: "auto" | "user" | "user-link";
+    authProfileOverrideCompactionCount?: number;
+    liveModelSwitchPending?: boolean;
+    groupActivation?: "mention" | "always";
+    groupActivationNeedsSystemIntro?: boolean;
+    sendPolicy?: "allow" | "deny";
+    communication?: SessionCommunicationPolicy;
+    queueMode?: QueueMode;
+    queueDebounceMs?: number;
+    queueCap?: number;
+    queueDrop?: "old" | "new" | "summarize";
+    inputTokens?: number;
+    outputTokens?: number;
+    usageReport?: { state: "available" | "unavailable" };
+    totalTokens?: number;
+    pendingFinalDelivery?: PendingFinalDeliveryState;
+    /** @deprecated No longer written or read; dropped on the next write of the row. */
+    pendingDeliveryNotice?: PendingDeliveryNoticeState;
+    pendingTranscriptRepair?: PendingTranscriptRepairState[];
+    totalTokensFresh?: boolean;
+    totalTokensVersion?: 1 | typeof SESSION_TOTAL_TOKENS_VERSION;
+    estimatedCostUsd?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    /** Input and cache writes from calls without a cache read measurement. */
+    cacheUnmeasuredInput?: number;
+    modelProvider?: string;
+    model?: string;
+    modelSelectionLocked?: boolean;
+    agentHarnessId?: string;
+    fallbackNotice?: FallbackNoticeState;
+    ultrafastFallbackNotice?: { model: string; speed: "fast" | "standard" };
+    contextTokens?: number;
+    contextTokensSource?: "runtime" | "runtime-configured" | "resolved" | "resolved-v1";
+    contextBudgetStatus?: SessionContextBudgetStatus;
+    compactionCount?: number;
+    compactionQualityDegraded?: true;
+    memoryFlush?: MemoryFlushState;
+    promptCacheKeepWarm?: {
+      anchorEntryId: string;
+      provider: string;
+      model: string;
+      lastPingAt: number;
+      pings: number;
+    };
+    promptCacheExpiresAt?: number;
+    /**
+     * The idle summary keep-warm made while the prompt cache was warm, kept until the session's
+     * next request applies or discards it, so a Gateway restart does not lose it.
+     */
+    idleSummary?: SessionIdleSummary;
+    cliSessionIds?: Record<string, string>;
+    cliSessionBindings?: Record<string, CliSessionBinding>;
+    acpSessionBinding?: AcpSessionBinding;
+    claudeCliSessionId?: string;
+    label?: string;
+    autoLabel?: string;
+    icon?: string;
+    color?: string;
+    category?: string;
+    boardFace?: SessionBoardFace;
+    boardPresentation?: NonNullable<SessionRow["boardPresentation"]>;
+    displayName?: string;
+    delivery?: SessionDeliveryState;
+    groupId?: string;
+    subject?: string;
+    topicName?: string;
+    groupChannel?: string;
+    space?: string;
+    ambientTranscriptWatermarks?: Record<string, AmbientTranscriptWatermark>;
+    skillsSnapshot?: SessionSkillSnapshot;
+    toolUsageRankingSeed?: import("../../agents/tool-usage-ranking.js").ToolUsageRankingSnapshot;
+    skillLibrarySelections?: import("../../../packages/gateway-protocol/src/schema/skill-library.js").SkillLibrarySelection[];
+    systemPromptReport?: SessionSystemPromptReport;
+    pluginDebugEntries?: SessionPluginDebugEntry[];
+    acp?: SessionAcpMeta;
+  };
+
+export interface SessionEntry extends SessionEntryCore {}
+
+export type SessionProfileInvolvement = {
+  hidden: boolean;
+  updatedAt: number;
+  lastMention?: { generation: string; sequence: number; timestamp: number };
+};
+
+/** Room identity only: never resolved permissions or a sender. */
+export type SessionConversationScope = {
+  channel: string;
+  kind: "group" | "channel";
   id: string;
-  objective: string;
-  status: SessionGoalStatus;
-  createdAt: number;
-  updatedAt: number;
-  tokenStart: number;
-  tokenStartFresh?: boolean;
-  tokensUsed: number;
-  tokenBudget?: number;
-  continuationTurns: number;
-  lastStatusNote?: string;
-  pausedAt?: number;
-  blockedAt?: number;
-  completedAt?: number;
-  usageLimitedAt?: number;
-  budgetLimitedAt?: number;
 };
 
-export type PendingSkillSuggestion = {
-  skillName: string;
-  detectedAt: number;
-};
-
-export type RestartRecoveryRun = {
-  runId: string;
-  lifecycleGeneration: string;
-};
-
-export type SessionEntry = {
-  /**
-   * Last delivered heartbeat payload (used to suppress duplicate heartbeat notifications).
-   * Stored on the main session entry.
-   */
-  lastHeartbeatText?: string;
-  /** Timestamp (ms) when lastHeartbeatText was delivered. */
-  lastHeartbeatSentAt?: number;
-  /**
-   * Base session key for heartbeat-created isolated sessions.
-   * When present, `<base>:heartbeat` is a synthetic isolated session rather than
-   * a real user/session-scoped key that merely happens to end with `:heartbeat`.
-   */
-  heartbeatIsolatedBaseSessionKey?: string;
-  /** Heartbeat task state (task name -> last run timestamp ms). */
-  heartbeatTaskState?: Record<string, number>;
-  /** Plugin-owned session state, grouped by plugin id then extension namespace. */
-  pluginExtensions?: Record<string, Record<string, SessionPluginJsonValue>>;
-  /** Top-level SessionEntry mirror slots owned by plugin session extensions. */
-  pluginExtensionSlotKeys?: Record<string, Record<string, string>>;
-  /** Durable one-shot prompt additions drained before the next agent turn. */
-  pluginNextTurnInjections?: Record<string, SessionPluginNextTurnInjection[]>;
+export type SessionScheduledMemoryParent = {
+  sessionKey: string;
   sessionId: string;
-  updatedAt: number;
-  /** Opaque owner revision used to reject stale lifecycle mutations. */
   lifecycleRevision?: string;
-  // archivedAt/pinnedAt mirror the Codex thread-management shape (state DB
-  // threads.archived_at: the boolean is always derived from the timestamp and
-  // stamped server-side). Codex serializes camelCase but in epoch SECONDS;
-  // these are epoch MS like every other session timestamp — convert at the
-  // codex plugin seam when exchanging thread metadata.
-  /** Timestamp (ms) when the session was archived from active session lists. */
-  archivedAt?: number;
-  /** Timestamp (ms) when the session was pinned for quick access. */
-  pinnedAt?: number;
-  sessionFile?: string;
-  /** Parent session key that spawned this session (used for sandbox session-tool scoping). */
-  spawnedBy?: string;
-  /** Workspace inherited by spawned sessions and reused on later turns for the same child session. */
-  spawnedWorkspaceDir?: string;
-  /** Task working directory inherited by spawned sessions and reused on later turns. */
-  spawnedCwd?: string;
-  /** Explicit parent session linkage for dashboard-created child sessions. */
-  parentSessionKey?: string;
-  /** True after a thread/topic session has been forked from its parent transcript once. */
-  forkedFromParent?: boolean;
-  /** Subagent spawn depth (0 = main, 1 = sub-agent, 2 = sub-sub-agent). */
-  spawnDepth?: number;
-  /** Explicit role assigned at spawn time for subagent tool policy/control decisions. */
-  subagentRole?: "orchestrator" | "leaf";
-  /** Explicit control scope assigned at spawn time for subagent control decisions. */
-  subagentControlScope?: "children" | "none";
-  /** Session-scoped tool deny entries inherited from the caller that created this session. */
-  inheritedToolDeny?: string[];
-  /** Session-scoped tool allow entries inherited from the caller that created this session. */
-  inheritedToolAllow?: string[];
-  /** Plugin id that created this session through api.runtime.subagent. */
-  pluginOwnerId?: string;
-  systemSent?: boolean;
-  abortedLastRun?: boolean;
-  /** Interrupted run generations whose late lifecycle events must be ignored. */
-  restartRecoveryRuns?: RestartRecoveryRun[];
-  /** Durable guard state for automatic subagent orphan recovery. */
-  subagentRecovery?: SubagentRecoveryState;
-  /** Quota cascade protection and state-aware failover status. */
-  quotaSuspension?: QuotaSuspension;
-  /** Core-owned durable goal state for this thread/session. */
-  goal?: SessionGoal;
-  /** Durable one-shot Skill Workshop suggestion for the next interactive turn. */
-  pendingSkillSuggestion?: PendingSkillSuggestion;
-  /** Recent durable-instruction fingerprints already processed by Skill Workshop capture. */
-  skillCaptureSignalHashes?: string[];
-  /** Timestamp (ms) when the current sessionId first became active. */
-  sessionStartedAt?: number;
-  /** Stable usage lineage key for transcript-backed rollups across sessionId rotations. */
-  usageFamilyKey?: string;
-  /** Session ids known to belong to this usage lineage, including archived predecessors. */
-  usageFamilySessionIds?: string[];
-  /** Timestamp (ms) of the last user/channel interaction that should extend idle lifetime. */
-  lastInteractionAt?: number;
-  /** Stable first-run start time for subagent sessions, persisted after completion. */
-  startedAt?: number;
-  /** Latest completed run end time for subagent sessions, persisted after completion. */
-  endedAt?: number;
-  /** Accumulated runtime across subagent follow-up runs, persisted after completion. */
-  runtimeMs?: number;
-  /** Final persisted subagent run status, used after in-memory run archival. */
-  status?: "running" | "done" | "failed" | "killed" | "timeout";
-  /**
-   * Session-level stop cutoff captured when /stop is received.
-   * Messages at/before this boundary are skipped to avoid replaying
-   * queued pre-stop backlog.
-   */
-  abortCutoffMessageSid?: string;
-  /** Epoch ms cutoff paired with abortCutoffMessageSid when available. */
-  abortCutoffTimestamp?: number;
-  chatType?: SessionChatType;
-  thinkingLevel?: string;
-  fastMode?: FastMode;
-  verboseLevel?: string;
-  traceLevel?: string;
-  reasoningLevel?: string;
-  elevatedLevel?: string;
-  ttsAuto?: TtsAutoMode;
-  /** Hash of the latest assistant reply that was sent through `/tts latest`. */
-  lastTtsReadLatestHash?: string;
-  /** Timestamp (ms) when `/tts latest` last sent audio for this session. */
-  lastTtsReadLatestAt?: number;
-  execHost?: string;
-  execSecurity?: string;
-  execAsk?: string;
-  execNode?: string;
-  responseUsage?: "on" | "off" | "tokens" | "full";
-  providerOverride?: string;
-  modelOverride?: string;
-  /** Session-scoped agent runtime/harness override selected with the model picker. */
-  agentRuntimeOverride?: string;
-  /**
-   * Tracks whether the persisted model override came from an explicit user
-   * action (`/model`, `sessions.patch`) or from a temporary runtime fallback.
-   * Resets only preserve user-driven overrides.
-   */
-  modelOverrideSource?: "auto" | "user";
-  /** Selected model that produced the current auto fallback override. */
-  modelOverrideFallbackOriginProvider?: string;
-  modelOverrideFallbackOriginModel?: string;
-  authProfileOverride?: string;
-  authProfileOverrideSource?: "auto" | "user";
-  authProfileOverrideCompactionCount?: number;
-  /**
-   * Set on explicit user-driven session model changes (for example `/model`
-   * and `sessions.patch`) during an active run. The embedded runner checks
-   * this flag to decide whether to throw `LiveSessionModelSwitchError`.
-   * System-initiated fallbacks (rate-limit retry rotation) never set this
-   * flag, so they are never mistaken for user-initiated switches.
-   */
-  liveModelSwitchPending?: boolean;
-  groupActivation?: "mention" | "always";
-  groupActivationNeedsSystemIntro?: boolean;
-  sendPolicy?: "allow" | "deny";
-  queueMode?: "steer" | "followup" | "collect" | "interrupt";
-  queueDebounceMs?: number;
-  queueCap?: number;
-  queueDrop?: "old" | "new" | "summarize";
-  inputTokens?: number;
-  outputTokens?: number;
-  totalTokens?: number;
-  /** Durable marker that final user reply delivery still needs a retry/resume pass. */
-  pendingFinalDelivery?: boolean;
-  pendingFinalDeliveryCreatedAt?: number;
-  pendingFinalDeliveryLastAttemptAt?: number;
-  pendingFinalDeliveryAttemptCount?: number;
-  pendingFinalDeliveryLastError?: string | null;
-  /** Frozen reply text that needs delivery. */
-  pendingFinalDeliveryText?: string | null;
-  /** Original delivery context (channel, recipient, etc). */
-  pendingFinalDeliveryContext?: DeliveryContext;
-  /** Durable send intent backing pending final delivery, when already created. */
-  pendingFinalDeliveryIntentId?: string | null;
-  /** Current visible run delivery context used only for restart recovery. */
-  restartRecoveryDeliveryContext?: DeliveryContext;
-  /** Active run id that owns restartRecoveryDeliveryContext cleanup. */
-  restartRecoveryDeliveryRunId?: string;
-  /**
-   * Whether totalTokens reflects a fresh context snapshot for the latest run.
-   * Undefined means legacy/unknown freshness; false forces consumers to treat
-   * totalTokens as stale/unknown for context-utilization displays.
-   */
-  totalTokensFresh?: boolean;
-  estimatedCostUsd?: number;
-  cacheRead?: number;
-  cacheWrite?: number;
-  modelProvider?: string;
-  model?: string;
-  /**
-   * Embedded agent harness selected for this session id.
-   * Prevents config/env changes from moving an existing transcript between
-   * incompatible runtime harnesses.
-   */
-  agentHarnessId?: string;
-  /**
-   * Last selected/runtime model pair for which a fallback notice was emitted.
-   * Used to avoid repeating the same fallback notice every turn.
-   */
-  fallbackNoticeSelectedModel?: string;
-  fallbackNoticeActiveModel?: string;
-  fallbackNoticeReason?: string;
-  contextTokens?: number;
-  contextBudgetStatus?: SessionContextBudgetStatus;
-  compactionCount?: number;
-  compactionCheckpoints?: SessionCompactionCheckpoint[];
-  memoryFlushAt?: number;
-  memoryFlushCompactionCount?: number;
-  memoryFlushContextHash?: string;
-  /** Consecutive memory flush failures since the last successful flush. */
-  memoryFlushFailureCount?: number;
-  /** Timestamp (ms) of the last failed memory flush attempt. */
-  memoryFlushLastFailedAt?: number;
-  /** Last memory flush failure error message, truncated for durable metadata. */
-  memoryFlushLastFailureError?: string;
-  cliSessionIds?: Record<string, string>;
-  cliSessionBindings?: Record<string, CliSessionBinding>;
-  claudeCliSessionId?: string;
-  label?: string;
-  /** User-defined organization bucket for session lists; unrelated to chat groupId/groupChannel. */
-  category?: string;
-  displayName?: string;
-  channel?: string;
-  groupId?: string;
-  subject?: string;
-  groupChannel?: string;
-  space?: string;
-  origin?: SessionOrigin;
-  route?: ChannelRouteRef;
-  deliveryContext?: DeliveryContext;
-  /** Last ambient room message durably appended to this transcript, keyed by channel scope. */
-  ambientTranscriptWatermarks?: Record<string, AmbientTranscriptWatermark>;
-  lastChannel?: SessionChannelId;
-  lastTo?: string;
-  lastAccountId?: string;
-  lastThreadId?: string | number;
-  skillsSnapshot?: SessionSkillSnapshot;
-  systemPromptReport?: SessionSystemPromptReport;
-  /**
-   * Generic plugin-owned runtime debug entries shown in verbose status surfaces.
-   * Each plugin owns and may overwrite only its own entry between turns.
-   */
-  pluginDebugEntries?: SessionPluginDebugEntry[];
-  acp?: SessionAcpMeta;
+  senderIsOwner: boolean;
 };
 
-export function isTerminalSessionStatus(
-  status: unknown,
-): status is Exclude<NonNullable<SessionEntry["status"]>, "running"> {
-  return status === "done" || status === "failed" || status === "killed" || status === "timeout";
+export type SessionParticipantToolGrant = {
+  profileId: string;
+  tool: string;
+  grantedBy: string;
+  grantedAt: number;
+};
+
+export type SessionParticipantToolGrants = {
+  sessionId: string;
+  grants: SessionParticipantToolGrant[];
+};
+
+/** Fork lineage as stored. Public entries carry only the SessionEntry fields. */
+export type InternalSessionForkSource = NonNullable<SessionEntryCore["forkSource"]> & {
+  /**
+   * Room a Gateway fork belongs to, recorded once when the fork is created. Scheduled runs it
+   * owns apply that room's tool policy, as they do in the room's own session.
+   */
+  conversationScope?: SessionConversationScope;
+};
+
+export type InternalSessionEntryCore = Omit<SessionEntryCore, "forkSource"> & {
+  forkSource?: InternalSessionForkSource;
+  pendingFirstRunWelcome?: {
+    locale: import("../../shared/control-ui-locale.js").Locale;
+    agentName: string;
+    cards: import("../../shared/clawhub-recommendations.js").ClawHubRecommendation[];
+  };
+  titleFallbackReady?: true;
+  skillLibraryAuthoringPresentation?: SavedSkillPresentation;
+  scheduledMemoryParent?: SessionScheduledMemoryParent;
+  localWorkspaceHandoff?: {
+    worktreeId: string;
+    fromSessionId: string;
+    toSessionId: string;
+    lifecycleRevision: string | null;
+    projectionRevision: number;
+  };
+  priorWorkspace?: {
+    worktreeId: string;
+    sessionId: string;
+    workspaceDir: string;
+    fileRoot: string;
+    through: { generation: string | null; maxSeq: number | null };
+  };
+  profileInvolvement?: { key: string; profiles: Record<string, SessionProfileInvolvement> };
+  cliHistoryBoundary?: import("./cli-history-boundary.js").CliHistoryBoundary;
+  publicShare?: { id: string; sessionId: string; createdAt: number };
+  participantToolGrants?: SessionParticipantToolGrants;
+  lifecycleRunId?: string;
+  lifecycleRestartScope?: string;
+  lastRunId?: string;
+  activeWriterRunId?: string;
+  pendingShellCalls?: import("./session-restart-resume-scope.js").PendingSessionShellCalls;
+  pendingProjectGitUrl?: string;
+  pendingWorktree?: PendingSessionWorktree;
+  transcriptByteCompactionLatch?: {
+    activeBytes: number;
+    sessionId: string;
+    maxBytes: number;
+  };
+  sessionDiffBaselineCapture?: import("./session-diff-baseline-capture.js").SessionDiffBaselineCapture;
+  resumeAfterRestart?: {
+    sourceRunId?: string;
+    directChat?: true;
+    admittedSource?: QueuedOperatorRecoverySource;
+    memoryImport?: import("../../agents/knowledge-scribe-scope.js").MemoryScribeSelection;
+    operatorSource?: QueuedOperatorRecoverySource;
+    scope?: string;
+  };
+  operatorSources?: Record<
+    string,
+    import("../../gateway/operator-run-recovery-source.codec.js").OperatorRunRecoverySnapshot
+  >;
+  mainRestartRecovery?: { cycleId: string };
+};
+
+export interface InternalSessionEntry extends InternalSessionEntryCore {}
+
+export function isTerminalSessionStatus(status: unknown): status is PersistedSessionRunStatus {
+  return (
+    status === "done" ||
+    status === "failed" ||
+    status === "interrupted" ||
+    status === "killed" ||
+    status === "timeout"
+  );
 }
 
 function isSessionPluginTraceLine(line: string): boolean {
@@ -474,7 +591,6 @@ function resolveSessionPluginLines(
   entry: Pick<SessionEntry, "pluginDebugEntries"> | undefined,
   includeLine: (line: string) => boolean,
 ): string[] {
-  // Status and trace surfaces share the same plugin-owned lines but apply different filters.
   return Array.isArray(entry?.pluginDebugEntries)
     ? entry.pluginDebugEntries.flatMap((pluginEntry) =>
         Array.isArray(pluginEntry?.lines)
@@ -502,40 +618,20 @@ export function resolveSessionPluginTraceLines(
 export function normalizeSessionRuntimeModelFields(entry: SessionEntry): SessionEntry {
   const normalizedModel = normalizeOptionalString(entry.model);
   const normalizedProvider = normalizeOptionalString(entry.modelProvider);
-  let next = entry;
-
-  if (!normalizedModel) {
-    // A model without a valid provider/model pair is not durable runtime metadata.
-    if (entry.model !== undefined || entry.modelProvider !== undefined) {
-      next = { ...next };
-      delete next.model;
-      delete next.modelProvider;
-    }
-    return next;
+  const modelProvider = normalizedModel ? normalizedProvider : undefined;
+  if (entry.model === normalizedModel && entry.modelProvider === modelProvider) {
+    return entry;
   }
-
-  if (entry.model !== normalizedModel) {
-    if (next === entry) {
-      next = { ...next };
-    }
+  const next = { ...entry };
+  if (normalizedModel) {
     next.model = normalizedModel;
+  } else {
+    delete next.model;
   }
-
-  if (!normalizedProvider) {
-    if (entry.modelProvider !== undefined) {
-      if (next === entry) {
-        next = { ...next };
-      }
-      delete next.modelProvider;
-    }
-    return next;
-  }
-
-  if (entry.modelProvider !== normalizedProvider) {
-    if (next === entry) {
-      next = { ...next };
-    }
-    next.modelProvider = normalizedProvider;
+  if (modelProvider) {
+    next.modelProvider = modelProvider;
+  } else if (!normalizedModel || entry.modelProvider !== undefined) {
+    delete next.modelProvider;
   }
   return next;
 }
@@ -554,48 +650,41 @@ export function setSessionRuntimeModel(
   return true;
 }
 
-export type SessionEntryMergePolicy = "touch-activity" | "preserve-activity";
-
-type MergeSessionEntryOptions = {
-  policy?: SessionEntryMergePolicy;
-  now?: number;
-};
-
 function resolveMergedUpdatedAt(
   existing: SessionEntry | undefined,
   patch: Partial<SessionEntry>,
-  options?: MergeSessionEntryOptions,
+  preserveActivity: boolean,
 ): number {
-  const now = options?.now ?? Date.now();
+  const now = Date.now();
   const existingUpdatedAt = normalizeMergedUpdatedAt(existing?.updatedAt, now);
   const patchUpdatedAt = normalizeMergedUpdatedAt(patch.updatedAt, now);
-  if (options?.policy === "preserve-activity" && existing) {
+  if (preserveActivity && existing) {
     return existingUpdatedAt ?? patchUpdatedAt ?? now;
   }
   return Math.max(existingUpdatedAt ?? 0, patchUpdatedAt ?? 0, now);
 }
 
 function normalizeMergedUpdatedAt(value: number | undefined, now: number): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    return undefined;
-  }
-  return Math.min(value, now);
+  const normalized = asNonNegativeFiniteNumber(value);
+  return normalized === undefined ? undefined : Math.min(normalized, now);
 }
 
-export function mergeSessionEntryWithPolicy(
+function mergeSessionEntryWithPolicy(
   existing: SessionEntry | undefined,
   patch: Partial<SessionEntry>,
-  options?: MergeSessionEntryOptions,
+  preserveActivity = false,
 ): SessionEntry {
   const sessionId = patch.sessionId ?? existing?.sessionId ?? crypto.randomUUID();
-  const updatedAt = resolveMergedUpdatedAt(existing, patch, options);
+  const updatedAt = resolveMergedUpdatedAt(existing, patch, preserveActivity);
   if (!existing) {
-    return normalizeSessionRuntimeModelFields({
-      ...patch,
-      sessionId,
-      updatedAt,
-      sessionStartedAt: patch.sessionStartedAt ?? updatedAt,
-    });
+    return stripRetiredSessionEntryLocators(
+      normalizeSessionRuntimeModelFields({
+        ...patch,
+        sessionId,
+        updatedAt,
+        sessionStartedAt: patch.sessionStartedAt ?? updatedAt,
+      }),
+    );
   }
   const next = {
     ...existing,
@@ -607,22 +696,33 @@ export function mergeSessionEntryWithPolicy(
       (existing.sessionId === sessionId ? existing.sessionStartedAt : updatedAt),
   };
 
-  if (existing.sessionId !== sessionId) {
-    // Session id rotations should move transcript paths when they match known reset/fork shapes.
-    const patchHasSessionFile = Object.hasOwn(patch, "sessionFile");
-    const candidateSessionFile = patchHasSessionFile ? patch.sessionFile : existing.sessionFile;
-    const rewrittenSessionFile = rewriteSessionFileForNewSessionId({
-      sessionFile: candidateSessionFile,
-      previousSessionId: existing.sessionId,
-      nextSessionId: sessionId,
-    });
-    if (rewrittenSessionFile) {
-      next.sessionFile = rewrittenSessionFile;
-    }
+  if (existing.createdVia !== undefined) {
+    next.createdVia = existing.createdVia;
+  }
+  next.createdSurface = existing.createdSurface;
+  next.createdIndependently = existing.createdIndependently;
+  if (existing.createdActor !== undefined) {
+    next.createdActor = existing.createdActor;
+  }
+  next.inheritedGitContributorProfileIds = existing.inheritedGitContributorProfileIds;
+  if (existing.sandbox === "required") {
+    next.sandbox = existing.sandbox;
+  } else {
+    delete next.sandbox;
+  }
+  if (existing.createdAt !== undefined) {
+    next.createdAt = existing.createdAt;
+  }
+  if (existing.projectId !== undefined) {
+    next.projectId = existing.projectId;
+  }
+  if (existing.repositoryWorkspaceId !== undefined) {
+    next.repositoryWorkspaceId = existing.repositoryWorkspaceId;
+  }
+  if (existing.forkSource !== undefined) {
+    next.forkSource = existing.forkSource;
   }
 
-  // Guard against stale provider carry-over when callers patch runtime model
-  // without also patching runtime provider.
   if (Object.hasOwn(patch, "model") && !Object.hasOwn(patch, "modelProvider")) {
     const patchedModel = normalizeOptionalString(patch.model);
     const existingModel = normalizeOptionalString(existing.model);
@@ -630,7 +730,14 @@ export function mergeSessionEntryWithPolicy(
       delete next.modelProvider;
     }
   }
-  return normalizeSessionRuntimeModelFields(next);
+  return stripRetiredSessionEntryLocators(normalizeSessionRuntimeModelFields(next));
+}
+
+function stripRetiredSessionEntryLocators(entry: SessionEntry): SessionEntry {
+  const mutable = entry as SessionEntry & { sessionFile?: unknown; transcriptPath?: unknown };
+  delete mutable.sessionFile;
+  delete mutable.transcriptPath;
+  return entry;
 }
 
 export function mergeSessionEntry(
@@ -644,29 +751,24 @@ export function mergeSessionEntryPreserveActivity(
   existing: SessionEntry | undefined,
   patch: Partial<SessionEntry>,
 ): SessionEntry {
-  return mergeSessionEntryWithPolicy(existing, patch, {
-    policy: "preserve-activity",
-  });
+  return mergeSessionEntryWithPolicy(existing, patch, true);
 }
 
-export function resolveSessionTotalTokens(
-  entry?: Pick<SessionEntry, "totalTokens" | "totalTokensFresh"> | null,
-): number | undefined {
-  const total = entry?.totalTokens;
-  if (typeof total !== "number" || !Number.isFinite(total) || total < 0) {
-    return undefined;
-  }
-  return total;
+export function resolveSessionTotalTokens(entry?: Pick<SessionEntry, "totalTokens"> | null) {
+  return asNonNegativeFiniteNumber(entry?.totalTokens);
 }
 
 export function resolveFreshSessionTotalTokens(
-  entry?: Pick<SessionEntry, "totalTokens" | "totalTokensFresh"> | null,
+  entry?: Pick<SessionEntry, "totalTokens" | "totalTokensFresh" | "totalTokensVersion"> | null,
 ): number | undefined {
   const total = resolveSessionTotalTokens(entry);
   if (total === undefined) {
     return undefined;
   }
-  if (entry?.totalTokensFresh === false) {
+  if (
+    entry?.totalTokensFresh !== true ||
+    entry.totalTokensVersion !== SESSION_TOTAL_TOKENS_VERSION
+  ) {
     return undefined;
   }
   return total;
@@ -679,92 +781,6 @@ export type GroupKeyResolution = {
   chatType?: SessionChatType;
 };
 
-export type SessionSkillPromptRef = {
-  version: 1;
-  algorithm: "sha256";
-  hash: string;
-  bytes: number;
-};
-
-export type SessionSkillSnapshot = {
-  prompt: string;
-  /** Persisted stores may replace large duplicate prompts with a content-addressed blob ref. */
-  promptRef?: SessionSkillPromptRef;
-  skills: Array<{ name: string; primaryEnv?: string; requiredEnv?: string[] }>;
-  /** Normalized agent-level filter used to build this snapshot; undefined means unrestricted. */
-  skillFilter?: string[];
-  /**
-   * Runtime-only, never persisted. Carries the full parsed Skill[] (including
-   * each SKILL.md body) so the embedded runner can skip a workspace skill
-   * scan within a turn. Stripped from sessions.json on every read and write
-   * via normalizeSessionStore — see store-load.ts. On a cold session resume
-   * this is undefined and src/skills/runtime/embedded-run-entries.ts
-   * rebuilds it by reloading skill entries from disk.
-   */
-  resolvedSkills?: Skill[];
-  version?: number;
-};
-
-export type SessionSystemPromptReport = {
-  source: "run" | "estimate";
-  generatedAt: number;
-  sessionId?: string;
-  sessionKey?: string;
-  provider?: string;
-  model?: string;
-  workspaceDir?: string;
-  bootstrapMaxChars?: number;
-  bootstrapTotalMaxChars?: number;
-  bootstrapTruncation?: {
-    warningMode?: "off" | "once" | "always";
-    warningShown?: boolean;
-    promptWarningSignature?: string;
-    warningSignaturesSeen?: string[];
-    truncatedFiles?: number;
-    nearLimitFiles?: number;
-    totalNearLimit?: boolean;
-  };
-  sandbox?: {
-    mode?: string;
-    sandboxed?: boolean;
-  };
-  systemPrompt: {
-    chars: number;
-    projectContextChars: number;
-    nonProjectContextChars: number;
-    hash?: string;
-  };
-  currentTurn?: {
-    kind?: "user_request" | "room_event";
-    promptChars: number;
-    runtimeContextChars: number;
-  };
-  injectedWorkspaceFiles: Array<{
-    name: string;
-    path: string;
-    missing: boolean;
-    rawChars: number;
-    injectedChars: number;
-    truncated: boolean;
-  }>;
-  skills: {
-    promptChars: number;
-    hash?: string;
-    entries: Array<{ name: string; blockChars: number }>;
-  };
-  tools: {
-    listChars: number;
-    schemaChars: number;
-    entries: Array<{
-      name: string;
-      summaryChars: number;
-      summaryHash?: string;
-      schemaChars: number;
-      schemaHash?: string;
-      propertiesCount?: number | null;
-    }>;
-  };
-};
+export type { SessionSkillPromptRef, SessionSkillSnapshot } from "./session-prompt-types.js";
 
 export const DEFAULT_RESET_TRIGGERS = ["/new", "/reset"];
-export const DEFAULT_IDLE_MINUTES = 0;

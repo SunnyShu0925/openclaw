@@ -1,123 +1,129 @@
-import { describe, expect, it, vi } from "vitest";
-import type { TerminalPtyHandle } from "./pty.js";
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import { composeTerminalIntroBanner } from "./intro-banner.js";
+import { TerminalSessionManager } from "./session-manager.js";
 import {
-  TERMINAL_EVENT_DATA,
-  TERMINAL_EVENT_EXIT,
-  TerminalSessionManager,
-  type TerminalOpenRequest,
-} from "./session-manager.js";
+  agentTerminalOwner,
+  baseOpenRequest as baseRequest,
+  expectTerminalOpen,
+  type FakeTerminalPty,
+  makeFakePty,
+} from "./session-manager.test-helpers.js";
+const managers: TerminalSessionManager[] = [];
+afterEach(() => {
+  for (const manager of managers.splice(0)) {
+    manager.disposeAll();
+  }
+  vi.useRealTimers();
+});
 
-/** A controllable fake PTY that records writes and lets tests drive data/exit. */
-function makeFakePty() {
-  let dataListener: ((chunk: string) => void) | undefined;
-  let exitListener: ((event: { exitCode: number; signal?: number }) => void) | undefined;
-  const handle: TerminalPtyHandle & {
-    writes: string[];
-    resizes: Array<[number, number]>;
-    killed: boolean;
-    emitData: (chunk: string) => void;
-    emitExit: (code: number, signal?: number) => void;
-  } = {
-    pid: 4242,
-    writes: [],
-    resizes: [],
-    killed: false,
-    write: (data) => handle.writes.push(data),
-    resize: (cols, rows) => handle.resizes.push([cols, rows]),
-    onData: (listener) => {
-      dataListener = listener;
-    },
-    onExit: (listener) => {
-      exitListener = listener;
-    },
-    kill: () => {
-      handle.killed = true;
-    },
-    emitData: (chunk) => dataListener?.(chunk),
-    emitExit: (code, signal) => exitListener?.({ exitCode: code, signal }),
-  };
-  return handle;
+const TERMINAL_EVENT_DATA = "terminal.data";
+const TERMINAL_EVENT_EXIT = "terminal.exit";
+const OPERATOR_INTRO = composeTerminalIntroBanner();
+type ManagerOptions = Partial<ConstructorParameters<typeof TerminalSessionManager>[0]>;
+const agentOwner = agentTerminalOwner("agent:main:main");
+
+function fixture(options: ManagerOptions = {}) {
+  const { emit: observe, ...settings } = options;
+  const emit = vi.fn(observe);
+  const fake = makeFakePty();
+  const manager = new TerminalSessionManager({ emit, spawn: async () => fake, ...settings });
+  managers.push(manager);
+  return { emit, fake, manager };
+}
+function heldPty() {
+  const fake = makeFakePty();
+  const gate = createDeferred<FakeTerminalPty>();
+  return { fake, spawn: () => gate.promise, release: () => gate.resolve(fake) };
+}
+const start = (manager: TerminalSessionManager, request?: Parameters<typeof baseRequest>[0]) =>
+  manager.open(baseRequest(request));
+async function openSession(
+  manager: TerminalSessionManager,
+  request?: Parameters<typeof baseRequest>[0],
+) {
+  return expectTerminalOpen(await start(manager, request));
 }
 
-function baseRequest(overrides?: Partial<TerminalOpenRequest>): TerminalOpenRequest {
-  return {
-    connId: "conn-1",
-    agentId: "main",
-    cwd: "/work",
-    shell: "/bin/zsh",
-    args: ["-l"],
-    cols: 80,
-    rows: 24,
-    env: { TERM: "xterm-256color" },
-    ...overrides,
-  };
+async function openSlowViewers() {
+  const bufferedAmounts = new Map([
+    ["viewer-slow", Number.MAX_SAFE_INTEGER],
+    ["viewer-healthy", 0],
+  ]);
+  const setup = fixture({ getBufferedAmount: (connId) => bufferedAmounts.get(connId) });
+  const { sessionId } = await openSession(setup.manager, {
+    owner: agentTerminalOwner("agent:main:main"),
+  });
+  setup.manager.attach("viewer-slow", sessionId);
+  setup.manager.attach("viewer-healthy", sessionId);
+  setup.fake.emitData("pressure");
+  await vi.advanceTimersByTimeAsync(4);
+  expect(setup.fake.paused).toBe(true);
+  return { ...setup, sessionId };
 }
 
 describe("TerminalSessionManager", () => {
-  it("opens a session and streams output only to the owning connection", async () => {
-    const emit = vi.fn();
-    const fake = makeFakePty();
-    const manager = new TerminalSessionManager({ emit, spawn: async () => fake });
+  it("denies Gateway-local terminals before spawning a shell", async () => {
+    const spawn = vi.fn(async () => makeFakePty());
+    const { manager } = fixture({ disableGatewayLocalTerminals: true, spawn });
+    await expect(start(manager)).resolves.toMatchObject({ ok: false, code: "disabled" });
+    expect(spawn).not.toHaveBeenCalled();
+  });
 
-    const outcome = await manager.open(baseRequest());
-    expect(outcome.ok).toBe(true);
-    if (!outcome.ok) {
-      return;
-    }
-    expect(manager.size).toBe(1);
-
-    fake.emitData("hello");
-    fake.emitData("world");
-    expect(emit).toHaveBeenNthCalledWith(1, "conn-1", TERMINAL_EVENT_DATA, {
-      sessionId: outcome.sessionId,
-      seq: 0,
-      data: "hello",
+  it("finalizes a failed resize before reporting the backend error", async () => {
+    const { emit, fake, manager } = fixture();
+    const kill = vi.spyOn(fake, "kill").mockImplementation(() => manager.size);
+    vi.spyOn(fake, "resize").mockImplementation(() => {
+      throw new Error("dead PTY");
     });
-    expect(emit).toHaveBeenNthCalledWith(2, "conn-1", TERMINAL_EVENT_DATA, {
-      sessionId: outcome.sessionId,
-      seq: 1,
-      data: "world",
+    const { sessionId } = await openSession(manager);
+    expect(manager.resize("conn-1", sessionId, 120, 40)).toBe(false);
+    expect(manager.size).toBe(0);
+    expect(kill).toHaveReturnedWith(1);
+    expect(emit).toHaveBeenCalledWith("conn-1", TERMINAL_EVENT_EXIT, {
+      sessionId,
+      exitCode: null,
+      signal: null,
+      reason: "error",
+      error: "resize failed",
     });
   });
 
-  it("routes input and resize to the pty for the owning connection", async () => {
-    const fake = makeFakePty();
-    const manager = new TerminalSessionManager({ emit: vi.fn(), spawn: async () => fake });
-    const outcome = await manager.open(baseRequest());
-    if (!outcome.ok) {
-      throw new Error("expected open");
+  it("coalesces output, flushes input echoes immediately, and publishes process exit", async () => {
+    vi.useFakeTimers();
+    const { emit, fake, manager } = fixture();
+    const { sessionId } = await openSession(manager);
+    await vi.advanceTimersByTimeAsync(4);
+    emit.mockClear();
+
+    const chunk = "12345678";
+    for (let index = 0; index < 10_000; index += 1) {
+      fake.emitData(chunk);
     }
+    await vi.advanceTimersByTimeAsync(4);
 
-    expect(manager.write("conn-1", outcome.sessionId, "ls\n")).toBe(true);
-    expect(fake.writes).toEqual(["ls\n"]);
-    expect(manager.resize("conn-1", outcome.sessionId, 120, 40)).toBe(true);
-    expect(fake.resizes).toEqual([[120, 40]]);
-  });
-
-  it("refuses input from a different connection", async () => {
-    const fake = makeFakePty();
-    const manager = new TerminalSessionManager({ emit: vi.fn(), spawn: async () => fake });
-    const outcome = await manager.open(baseRequest());
-    if (!outcome.ok) {
-      throw new Error("expected open");
-    }
-    expect(manager.write("conn-2", outcome.sessionId, "rm -rf /\n")).toBe(false);
-    expect(fake.writes).toEqual([]);
-  });
-
-  it("emits an exit event and drops the session when the process exits", async () => {
-    const emit = vi.fn();
-    const fake = makeFakePty();
-    const manager = new TerminalSessionManager({ emit, spawn: async () => fake });
-    const outcome = await manager.open(baseRequest());
-    if (!outcome.ok) {
-      throw new Error("expected open");
-    }
-
+    const frames = emit.mock.calls
+      .filter(([, event]) => event === TERMINAL_EVENT_DATA)
+      .map((call) => call[2] as { seq: number; data: string });
+    expect(frames.map(({ seq }) => seq)).toEqual([
+      OPERATOR_INTRO.length + 65_536,
+      OPERATOR_INTRO.length + 80_000,
+    ]);
+    expect(frames.every(({ data }) => Buffer.byteLength(data, "utf8") <= 64 * 1024)).toBe(true);
+    expect(frames.map(({ data }) => data).join("")).toBe(chunk.repeat(10_000));
+    emit.mockClear();
+    expect(manager.write("conn-1", sessionId, "x")).toBe(true);
+    fake.emitData("x");
+    expect(emit).toHaveBeenCalledWith("conn-1", TERMINAL_EVENT_DATA, {
+      sessionId,
+      seq: OPERATOR_INTRO.length + 80_001,
+      data: "x",
+    });
     fake.emitExit(0);
     expect(manager.size).toBe(0);
     expect(emit).toHaveBeenCalledWith("conn-1", TERMINAL_EVENT_EXIT, {
-      sessionId: outcome.sessionId,
+      sessionId,
       exitCode: 0,
       signal: null,
       reason: "process_exit",
@@ -125,48 +131,43 @@ describe("TerminalSessionManager", () => {
     expect(fake.killed).toBe(true);
   });
 
-  it("kills every session a disconnected connection owned without emitting", async () => {
-    const emit = vi.fn();
-    const ptys = [makeFakePty(), makeFakePty()];
-    let idx = 0;
-    const manager = new TerminalSessionManager({ emit, spawn: async () => ptys[idx++] });
-    await manager.open(baseRequest());
-    await manager.open(baseRequest());
-    expect(manager.size).toBe(2);
-    emit.mockClear();
-
-    manager.handleDisconnect("conn-1");
-    expect(manager.size).toBe(0);
-    expect(ptys[0].killed).toBe(true);
-    expect(ptys[1].killed).toBe(true);
-    // Silent teardown: the socket is already gone.
-    expect(emit).not.toHaveBeenCalled();
-  });
+  it.each(["connection", "viewer"] as const)(
+    "stages uploads only for an authorized %s",
+    async (kind) => {
+      const stageUpload = vi.fn(async () => ({ path: "/tmp/node/report.pdf", size: 4 }));
+      const { manager } = fixture();
+      const viewer = kind === "viewer";
+      const { sessionId } = await openSession(manager, {
+        stageUpload,
+        ...(viewer ? { owner: agentTerminalOwner("agent:main:main") } : {}),
+      });
+      const file = { name: "report.pdf", contentBase64: "dGVzdA==" };
+      await expect(manager.upload("stranger", sessionId, file)).resolves.toBeUndefined();
+      expect(stageUpload).not.toHaveBeenCalled();
+      if (viewer) {
+        expect(manager.attach("viewer-1", sessionId)?.sessionId).toBe(sessionId);
+      }
+      await expect(
+        manager.upload(viewer ? "viewer-1" : "conn-1", sessionId, file),
+      ).resolves.toEqual({
+        path: "/tmp/node/report.pdf",
+        size: 4,
+      });
+      expect(stageUpload).toHaveBeenCalledWith(file);
+    },
+  );
 
   it("closes live and pending sessions when their agent becomes disallowed", async () => {
-    const emit = vi.fn();
-    const livePty = makeFakePty();
-    const pendingPty = makeFakePty();
-    let releasePending: (() => void) | undefined;
-    const pendingGate = new Promise<void>((resolve) => {
-      releasePending = resolve;
-    });
-    const manager = new TerminalSessionManager({
-      emit,
-      spawn: async (request) => {
-        if (request.cwd === "/pending") {
-          await pendingGate;
-          return pendingPty;
-        }
-        return livePty;
-      },
-    });
+    const pending = heldPty();
+    const { emit, fake: livePty, manager } = fixture();
 
-    const live = await manager.open(baseRequest({ agentId: "locked" }));
+    const live = await start(manager, { agentId: "locked" });
     expect(live.ok).toBe(true);
-    const pending = manager.open(
-      baseRequest({ agentId: "locked", connId: "conn-2", cwd: "/pending" }),
-    );
+    const opening = start(manager, {
+      agentId: "locked",
+      owner: { kind: "conn", connId: "conn-2" },
+      createBackend: pending.spawn,
+    });
 
     manager.closeDisallowedAgents((agentId) => agentId !== "locked");
     expect(livePty.killed).toBe(true);
@@ -177,338 +178,619 @@ describe("TerminalSessionManager", () => {
       expect.objectContaining({ reason: "closed" }),
     );
 
-    releasePending?.();
-    const pendingOutcome = await pending;
-    expect(pendingOutcome.ok).toBe(false);
-    expect(pendingPty.killed).toBe(true);
+    pending.release();
+    expect((await opening).ok).toBe(false);
+    expect(pending.fake.killed).toBe(true);
     expect(manager.size).toBe(0);
   });
 
-  it("disposes every session silently (gateway shutdown)", async () => {
-    const emit = vi.fn();
-    const ptys = [makeFakePty(), makeFakePty()];
-    let idx = 0;
-    const manager = new TerminalSessionManager({ emit, spawn: async () => ptys[idx++] });
-    await manager.open(baseRequest());
-    await manager.open(baseRequest({ connId: "conn-2" }));
-    emit.mockClear();
-
-    manager.disposeAll();
-    expect(manager.size).toBe(0);
-    expect(ptys[0].killed).toBe(true);
-    expect(ptys[1].killed).toBe(true);
-    // Shutdown drops the sockets, so notifying clients is pointless.
-    expect(emit).not.toHaveBeenCalled();
-  });
-
-  it("enforces the session limit", async () => {
-    const manager = new TerminalSessionManager({
-      emit: vi.fn(),
-      spawn: async () => makeFakePty(),
-      maxSessions: 1,
-    });
-    const first = await manager.open(baseRequest());
-    expect(first.ok).toBe(true);
-    const second = await manager.open(baseRequest());
-    expect(second.ok).toBe(false);
-    if (!second.ok) {
-      expect(second.code).toBe("limit");
-    }
-  });
-
-  it("kills a pending open whose connection disconnects during spawn", async () => {
-    const emit = vi.fn();
-    const fake = makeFakePty();
-    let release: (() => void) | undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const manager = new TerminalSessionManager({
-      emit,
-      spawn: async () => {
-        await gate;
-        return fake;
+  it.each([
+    ["owner", { owner: { kind: "conn" as const, connId: "conn-x" } }],
+    [
+      "initial viewer",
+      {
+        owner: agentTerminalOwner("agent:main:ui-session", "ui-session-id"),
+        viewerConnId: "conn-x",
       },
-    });
-    const openPromise = manager.open(baseRequest({ connId: "conn-x" }));
-    // Connection drops while the shell is still spawning.
+    ],
+  ] as const)("kills pending opens on %s disconnect", async (_, request) => {
+    const { fake, spawn, release } = heldPty();
+    const { manager } = fixture({ spawn });
+    const openPromise = start(manager, request);
+
     manager.handleDisconnect("conn-x");
-    release?.();
+    release();
     const outcome = await openPromise;
-    expect(outcome.ok).toBe(false);
-    if (!outcome.ok) {
-      expect(outcome.code).toBe("closed");
-    }
-    // The freshly spawned PTY is killed, not registered as an orphan.
+    expect(outcome).toMatchObject({ ok: false, code: "closed" });
+
     expect(fake.killed).toBe(true);
     expect(manager.size).toBe(0);
   });
+});
 
-  it("enforces the cap against concurrent opens racing on the async spawn", async () => {
-    // Spawn resolves on a later tick so both opens await it before either registers.
-    let release: (() => void) | undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const manager = new TerminalSessionManager({
-      emit: vi.fn(),
-      spawn: async () => {
-        await gate;
-        return makeFakePty();
+describe("TerminalSessionManager agent ownership", () => {
+  it.each([
+    ["none", "close", false],
+    ["none", "disconnect", false],
+    ["resize", "close", true],
+    ["resize", "disconnect", true],
+    ["agent read", "close", true],
+    ["attach", "close", true],
+  ] as const)(
+    "%s adoption then %s leaves the UI-created shared terminal alive=%s",
+    async (adoption, removal, survives) => {
+      const { fake, manager } = fixture({ maxSessions: 1 });
+      const outcome = await openSession(manager, { owner: agentOwner, viewerConnId: "viewer-1" });
+
+      expect(manager.close("stranger", outcome.sessionId)).toBe(false);
+      if (adoption === "resize") {
+        manager.resize("viewer-1", outcome.sessionId, 120, 40);
+      } else if (adoption === "agent read") {
+        manager.snapshotAgent(agentOwner, outcome.sessionId);
+      } else if (adoption === "attach") {
+        manager.attach("viewer-2", outcome.sessionId);
+      }
+      if (removal === "close") {
+        expect(manager.close("viewer-1", outcome.sessionId)).toBe(true);
+      } else {
+        manager.handleDisconnect("viewer-1");
+      }
+      expect([manager.size, fake.killed]).toEqual([survives ? 1 : 0, !survives]);
+      if (!survives && removal === "close") {
+        expect((await start(manager)).ok).toBe(true);
+      }
+    },
+  );
+
+  it("co-attaches viewers without take-over and cleans each viewer independently", async () => {
+    vi.useFakeTimers();
+    const { emit, fake, manager } = fixture({
+      emit: (connId, event) => {
+        if (connId === "viewer-1" && event === TERMINAL_EVENT_DATA) {
+          manager.handleDisconnect(connId);
+        }
       },
-      maxSessions: 1,
     });
-    const both = Promise.all([manager.open(baseRequest()), manager.open(baseRequest())]);
-    release?.();
-    const [a, b] = await both;
-    // Exactly one succeeds; the reserved slot blocks the concurrent open.
-    expect([a.ok, b.ok].filter(Boolean)).toHaveLength(1);
+    const { sessionId } = await openSession(manager, { owner: agentOwner });
+    fake.emitData("😀");
+    await vi.advanceTimersByTimeAsync(4);
+    expect(manager.attach("viewer-1", sessionId)).toMatchObject({
+      buffer: "😀",
+      seq: 2,
+      owner: `agent:${agentOwner.agentSessionKey}`,
+    });
+    expect(manager.attach("viewer-2", sessionId)).toBeDefined();
+    expect(manager.attach("viewer-1", sessionId)).toBeDefined();
+    expect(emit).not.toHaveBeenCalledWith(
+      "viewer-1",
+      TERMINAL_EVENT_EXIT,
+      expect.objectContaining({ reason: "detached" }),
+    );
+
+    fake.emitData("both");
+    await vi.advanceTimersByTimeAsync(4);
+    const dataRecipients = emit.mock.calls
+      .filter(([, event]) => event === TERMINAL_EVENT_DATA)
+      .map(([connId]) => connId);
+    expect(dataRecipients).toEqual(["viewer-1", "viewer-2"]);
+    expect(emit).toHaveBeenCalledWith("viewer-2", TERMINAL_EVENT_DATA, {
+      sessionId,
+      seq: 6,
+      data: "both",
+    });
+
+    emit.mockClear();
+    fake.emitData("one");
+    await vi.advanceTimersByTimeAsync(4);
+    expect(emit).toHaveBeenCalledWith(
+      "viewer-2",
+      TERMINAL_EVENT_DATA,
+      expect.objectContaining({ data: "one" }),
+    );
+    expect(emit).not.toHaveBeenCalledWith("viewer-1", TERMINAL_EVENT_DATA, expect.anything());
+
+    expect(manager.close("viewer-2", sessionId)).toBe(true);
     expect(manager.size).toBe(1);
+    expect(fake.killed).toBe(false);
+    expect(manager.list()).toMatchObject([
+      { sessionId, attached: false, owner: "agent:agent:main:main" },
+    ]);
+    expect(manager.close("stranger", sessionId)).toBe(false);
+    expect(manager.attach("viewer-2", sessionId)).toBeDefined();
+    expect(manager.closeAgent(agentOwner, sessionId)).toEqual({ ok: true });
+    expect(manager.size).toBe(0);
+    expect(fake.killed).toBe(true);
   });
 
-  it("reports a spawn failure instead of throwing", async () => {
-    const manager = new TerminalSessionManager({
-      emit: vi.fn(),
-      spawn: async () => {
-        throw new Error("node-pty missing");
-      },
-    });
-    const outcome = await manager.open(baseRequest());
-    expect(outcome.ok).toBe(false);
-    if (!outcome.ok) {
-      expect(outcome.code).toBe("spawn_failed");
-      expect(outcome.message).toContain("node-pty missing");
+  it.each(["disconnect slow", "close slow", "disconnect healthy"] as const)(
+    "reconciles shared-terminal backpressure after %s",
+    async (removal) => {
+      vi.useFakeTimers();
+      const { fake, emit, manager, sessionId } = await openSlowViewers();
+      if (removal === "close slow") {
+        expect(manager.close("viewer-slow", sessionId)).toBe(true);
+      } else {
+        manager.handleDisconnect(removal === "disconnect slow" ? "viewer-slow" : "viewer-healthy");
+      }
+      if (removal === "disconnect healthy") {
+        expect(fake).toMatchObject({ paused: true, resumeCalls: 0 });
+      } else {
+        expect(fake.paused).toBe(false);
+        emit.mockClear();
+        fake.emitData("resumed");
+        await vi.advanceTimersByTimeAsync(4);
+        expect(emit).toHaveBeenCalledWith(
+          "viewer-healthy",
+          TERMINAL_EVENT_DATA,
+          expect.objectContaining({ data: "resumed" }),
+        );
+        expect(emit).not.toHaveBeenCalledWith(
+          "viewer-slow",
+          TERMINAL_EVENT_DATA,
+          expect.anything(),
+        );
+      }
+    },
+  );
+});
+
+describe("TerminalSessionManager agent session lifecycle", () => {
+  it.each(["previous cancellation", "output flush"] as const)(
+    "stops cancelling terminals when drain authority is revoked by %s",
+    async (revocation) => {
+      vi.useFakeTimers();
+      const owner = agentTerminalOwner("agent:main:archive-target");
+      const firstPty = makeFakePty();
+      const secondPty = makeFakePty();
+      const pending = heldPty();
+      let current = true;
+      let bufferedAmount = Number.MAX_SAFE_INTEGER;
+      const killFirst = firstPty.kill.bind(firstPty);
+      firstPty.kill = () => {
+        killFirst();
+        current = false;
+      };
+      const { emit, manager } = fixture({
+        emit: (_connId, event) => {
+          if (revocation === "output flush" && event === TERMINAL_EVENT_DATA) {
+            current = false;
+          }
+        },
+        getBufferedAmount: revocation === "output flush" ? () => bufferedAmount : undefined,
+        spawn: async () => makeFakePty(),
+      });
+      let drain: ReturnType<TerminalSessionManager["beginAgentSessionDrain"]> | undefined;
+      let opening: ReturnType<TerminalSessionManager["open"]> | undefined;
+      try {
+        const first = await openSession(manager, {
+          owner,
+          viewerConnId: "viewer",
+          createBackend: async () => firstPty,
+        });
+        const second = await openSession(manager, { owner, createBackend: async () => secondPty });
+        const beginDrain = () =>
+          manager.beginAgentSessionDrain(owner, () => {
+            if (!current) {
+              throw new Error("deletion superseded");
+            }
+          });
+        if (revocation === "output flush") {
+          expect(beginDrain).toThrow("deletion superseded");
+          expect(firstPty.paused).toBe(true);
+        } else {
+          opening = start(manager, { owner, createBackend: pending.spawn });
+          drain = beginDrain();
+          const settled = vi.fn((error?: unknown) => error);
+          const outcome = drain.drained.then(() => settled(), settled);
+          await Promise.resolve();
+          expect(settled).not.toHaveBeenCalled();
+          expect(drain.hasWork()).toBe(true);
+          firstPty.emitExit(0);
+          await Promise.resolve();
+          expect(settled).not.toHaveBeenCalled();
+          pending.release();
+          await expect(opening).resolves.toMatchObject({ ok: false, code: "closed" });
+          expect(pending.fake.killed).toBe(true);
+          expect(settled).not.toHaveBeenCalled();
+          pending.fake.emitExit(0);
+          expect(await outcome).toEqual(new Error("deletion superseded"));
+          expect(drain.hasWork()).toBe(false);
+          drain.release();
+        }
+        expect(firstPty.killed).toBe(revocation === "previous cancellation");
+        expect(secondPty.killed).toBe(false);
+        const survivor = revocation === "output flush" ? first : second;
+        const survivorPty = revocation === "output flush" ? firstPty : secondPty;
+        expect(manager.writeAgent(owner, survivor.sessionId, "still active")).toEqual({ ok: true });
+        expect(survivorPty.writes).toEqual(["still active"]);
+        if (revocation === "output flush") {
+          bufferedAmount = 0;
+          await vi.advanceTimersByTimeAsync(5_000);
+          expect(survivorPty.paused).toBe(false);
+          emit.mockClear();
+          survivorPty.emitData("still streaming");
+          await vi.advanceTimersByTimeAsync(4);
+          expect(emit).toHaveBeenCalledWith(
+            "viewer",
+            TERMINAL_EVENT_DATA,
+            expect.objectContaining({ sessionId: survivor.sessionId, data: "still streaming" }),
+          );
+        }
+        await expect(start(manager, { owner })).resolves.toMatchObject({ ok: true });
+      } finally {
+        pending.release();
+        await opening;
+        firstPty.emitExit(0);
+        pending.fake.emitExit(0);
+        await drain?.drained.catch(() => {});
+        drain?.release();
+      }
+    },
+  );
+
+  it("settles live and pending exits before releasing overlapping drain fences", async () => {
+    const owner = agentTerminalOwner("agent:main:archive-target");
+    const { manager, fake } = fixture();
+    const pending = heldPty();
+    await openSession(manager, { owner });
+    const opening = start(manager, { owner, createBackend: pending.spawn });
+    const first = manager.beginAgentSessionDrain(owner);
+    const second = manager.beginAgentSessionDrain(owner);
+    try {
+      expect(fake.killed).toBe(true);
+      expect(first.hasWork()).toBe(true);
+      pending.release();
+      await expect(opening).resolves.toMatchObject({ ok: false, code: "closed" });
+      expect(pending.fake.killed).toBe(true);
+      expect(first.hasWork()).toBe(true);
+      fake.emitExit(0);
+      expect(first.hasWork()).toBe(true);
+      pending.fake.emitExit(0);
+      await Promise.all([first.drained, second.drained]);
+      expect(first.hasWork()).toBe(false);
+      await openSession(manager, { owner: { ...owner, agentSessionId: "replacement" } });
+      first.release();
+      first.release();
+      await expect(start(manager, { owner })).resolves.toMatchObject({ ok: false, code: "closed" });
+      second.release();
+      await openSession(manager, { owner });
+    } finally {
+      pending.release();
+      await opening;
+      fake.emitExit(0);
+      pending.fake.emitExit(0);
+      first.release();
+      second.release();
     }
+  });
+});
+
+describe("TerminalSessionManager open cancellation", () => {
+  it("kills a backend that finishes after its open request is cancelled", async () => {
+    const first = heldPty();
+    const second = makeFakePty();
+    const controller = new AbortController();
+    const spawn = vi.fn(first.spawn).mockImplementationOnce(first.spawn).mockResolvedValue(second);
+    const { manager } = fixture({ maxSessions: 1, spawn });
+    const opening = start(manager, { signal: controller.signal });
+
+    controller.abort(new Error("terminal open timed out"));
+    const next = await openSession(manager, { owner: { kind: "conn", connId: "conn-2" } });
+    first.release();
+
+    await expect(opening).resolves.toEqual({
+      ok: false,
+      code: "closed",
+      message: "terminal open timed out",
+    });
+    expect(first.fake.killed).toBe(true);
+    expect(manager.size).toBe(1);
+    expect(manager.close("conn-2", next.sessionId)).toBe(true);
+    expect(second.killed).toBe(true);
+    expect(manager.size).toBe(0);
+  });
+
+  it("bounds cancelled backend operations until they settle", async () => {
+    const pending = [heldPty(), heldPty()];
+    const { manager } = fixture({ maxSessions: 1 });
+    const openings = pending.map((backend, index) => {
+      const controller = new AbortController();
+      const opening = start(manager, {
+        owner: { kind: "conn", connId: `conn-${index}` },
+        createBackend: backend.spawn,
+        signal: controller.signal,
+      });
+      controller.abort(new Error("cancelled"));
+      return opening;
+    });
+    await expect(start(manager)).resolves.toMatchObject({ ok: false, code: "limit" });
+    for (const backend of pending) {
+      backend.release();
+    }
+    expect(await Promise.all(openings)).toMatchObject([
+      { ok: false, code: "closed" },
+      { ok: false, code: "closed" },
+    ]);
+    expect(pending.map(({ fake }) => fake.killed)).toEqual([true, true]);
   });
 });
 
 describe("TerminalSessionManager output ring", () => {
   it("bounds buffered output by evicting whole head chunks", async () => {
-    const fake = makeFakePty();
-    const manager = new TerminalSessionManager({
-      emit: vi.fn(),
-      spawn: async () => fake,
-      scrollbackChars: 8,
-    });
-    const outcome = await manager.open(baseRequest());
-    if (!outcome.ok) {
-      throw new Error("expected open");
-    }
+    const { fake, manager } = fixture({ scrollbackChars: 8 });
+    const outcome = await openSession(manager);
     fake.emitData("abcd");
     fake.emitData("efgh");
     expect(manager.snapshot(outcome.sessionId)).toBe("abcdefgh");
     fake.emitData("ijkl");
-    // Cap exceeded: the oldest whole chunk goes; boundaries stay intact.
+
     expect(manager.snapshot(outcome.sessionId)).toBe("efghijkl");
-  });
 
-  it("keeps only the tail of a single oversized chunk", async () => {
-    const fake = makeFakePty();
-    const manager = new TerminalSessionManager({
-      emit: vi.fn(),
-      spawn: async () => fake,
-      scrollbackChars: 8,
-    });
-    const outcome = await manager.open(baseRequest());
-    if (!outcome.ok) {
-      throw new Error("expected open");
-    }
-    fake.emitData("0123456789AB");
-    expect(manager.snapshot(outcome.sessionId)).toBe("456789AB");
-  });
-
-  it("returns undefined for unknown sessions", () => {
-    const manager = new TerminalSessionManager({ emit: vi.fn() });
-    expect(manager.snapshot("nope")).toBeUndefined();
+    expect(manager.attach("conn-2", outcome.sessionId)?.buffer).toBe("efghijkl");
+    fake.emitData("tail");
+    expect(manager.snapshot(outcome.sessionId)).toBe("ijkltail");
   });
 });
 
 describe("TerminalSessionManager detach/reattach", () => {
-  async function openDetachable(options?: {
-    detachGraceMs?: number;
-    maxDetachedSessions?: number;
-  }) {
-    const emit = vi.fn();
+  beforeEach(() => vi.useFakeTimers());
+  async function openDetachable(options: ManagerOptions = {}, title?: string) {
     const fake = makeFakePty();
-    const manager = new TerminalSessionManager({
-      emit,
-      spawn: async () => fake,
-      detachGraceMs: options?.detachGraceMs ?? 60_000,
-      maxDetachedSessions: options?.maxDetachedSessions,
+    const ptys = [fake, makeFakePty()];
+    let spawned = 0;
+    const { manager, emit } = fixture({
+      detachGraceMs: 60_000,
+      spawn: async () => expectDefined(ptys[spawned++], "PTY"),
+      ...options,
     });
-    const outcome = await manager.open(baseRequest());
-    if (!outcome.ok) {
-      throw new Error("expected open");
-    }
-    return { manager, fake, emit, sessionId: outcome.sessionId };
+    const open = async (connId = "conn-1") =>
+      expectTerminalOpen(
+        await manager.open(baseRequest({ owner: { kind: "conn", connId }, title })),
+      );
+    const { sessionId } = await open();
+    return { manager, fake, ptys, emit, sessionId, open };
   }
 
-  it("detaches sessions on disconnect and reaps them after the grace period", async () => {
-    vi.useFakeTimers();
-    try {
-      const { manager, fake, emit } = await openDetachable();
-      manager.handleDisconnect("conn-1");
-      expect(manager.size).toBe(1);
-      expect(fake.killed).toBe(false);
-      // Output while detached is buffered, never emitted to a dead conn.
-      emit.mockClear();
-      fake.emitData("while away");
-      expect(emit).not.toHaveBeenCalled();
-      vi.advanceTimersByTime(59_999);
-      expect(fake.killed).toBe(false);
-      vi.advanceTimersByTime(1);
-      expect(fake.killed).toBe(true);
-      expect(manager.size).toBe(0);
-      expect(emit).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
+  it.each([0, 10_000, "shutdown"] as const)("clears detached sessions after %s", async (grace) => {
+    const { manager, fake, sessionId } = await openDetachable({ detachGraceMs: 20_000 });
+    manager.handleDisconnect("conn-1");
+    if (grace === "shutdown") {
+      manager.disposeAll();
+    } else {
+      vi.advanceTimersByTime(5_000);
+      manager.updateDetachGraceMs(grace);
+      if (grace > 5_000) {
+        vi.advanceTimersByTime(grace - 5_001);
+        expect(fake.killed).toBe(false);
+        vi.advanceTimersByTime(1);
+      }
     }
+    expect(fake.killed).toBe(true);
+    expect(manager.size).toBe(0);
+    expect(manager.attach("conn-2", sessionId)).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("attach rebinds a detached session, replays the buffer, and resumes streaming", async () => {
-    vi.useFakeTimers();
-    try {
-      const { manager, fake, emit, sessionId } = await openDetachable();
+  it("preserves attached sessions and uses the new timeout on their next disconnect", async () => {
+    const { manager, fake, sessionId } = await openDetachable();
+    manager.updateDetachGraceMs(10_000);
+    vi.advanceTimersByTime(60_000);
+    expect(fake.killed).toBe(false);
+
+    manager.handleDisconnect("conn-1");
+    vi.advanceTimersByTime(5_000);
+    expect(manager.attach("conn-2", sessionId)).toBeDefined();
+    manager.updateDetachGraceMs(0);
+    vi.advanceTimersByTime(60_000);
+    expect(manager.write("conn-2", sessionId, "still attached")).toBe(true);
+    expect(fake.killed).toBe(false);
+    manager.handleDisconnect("conn-2");
+    expect(fake.killed).toBe(true);
+    expect(manager.size).toBe(0);
+  });
+
+  it.each([false, true])(
+    "reattaches and replays a connection terminal (detached=%s)",
+    async (detached) => {
+      const { manager, fake, emit, sessionId } = await openDetachable({}, "codex");
       fake.emitData("before ");
-      manager.handleDisconnect("conn-1");
+      if (detached) {
+        manager.handleDisconnect("conn-1");
+      }
       fake.emitData("away ");
       emit.mockClear();
-
-      const attached = manager.attach("conn-2", sessionId);
-      expect(attached?.buffer).toBe("before away ");
-      expect(attached?.agentId).toBe("main");
-      // The reaper is cancelled: the session survives past the grace deadline.
+      expect(manager.attach("conn-2", sessionId)).toMatchObject({
+        sessionId,
+        buffer: `${OPERATOR_INTRO}before away `,
+        seq: OPERATOR_INTRO.length + 12,
+        agentId: "main",
+        title: "codex",
+        owner: "conn",
+      });
+      if (!detached) {
+        expect(emit).toHaveBeenCalledWith("conn-1", TERMINAL_EVENT_EXIT, {
+          sessionId,
+          exitCode: null,
+          signal: null,
+          reason: "detached",
+        });
+      }
+      expect(manager.list()).toEqual([
+        expect.objectContaining({ sessionId, title: "codex", owner: "conn" }),
+      ]);
+      manager.handleDisconnect("conn-1");
       vi.advanceTimersByTime(120_000);
       expect(fake.killed).toBe(false);
-
+      emit.mockClear();
       fake.emitData("live");
-      expect(emit).toHaveBeenCalledWith("conn-2", TERMINAL_EVENT_DATA, {
-        sessionId,
-        seq: 1,
-        data: "live",
-      });
+      await vi.advanceTimersByTimeAsync(4);
+      expect(emit.mock.calls).toEqual([
+        [
+          "conn-2",
+          TERMINAL_EVENT_DATA,
+          {
+            sessionId,
+            seq: OPERATOR_INTRO.length + 16,
+            data: "live",
+          },
+        ],
+      ]);
       expect(manager.write("conn-2", sessionId, "ls\n")).toBe(true);
       expect(manager.write("conn-1", sessionId, "ls\n")).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+      expect(fake.writes).toEqual(["ls\n"]);
+    },
+  );
 
-  it("attach takes over a live session and notifies the previous owner", async () => {
-    const { manager, fake, emit, sessionId } = await openDetachable();
-    emit.mockClear();
-    const attached = manager.attach("conn-2", sessionId);
-    expect(attached?.sessionId).toBe(sessionId);
-    expect(emit).toHaveBeenCalledWith("conn-1", TERMINAL_EVENT_EXIT, {
-      sessionId,
-      exitCode: null,
-      signal: null,
-      reason: "detached",
-    });
-    emit.mockClear();
-    fake.emitData("output");
-    expect(emit).toHaveBeenCalledTimes(1);
-    expect(emit.mock.calls[0][0]).toBe("conn-2");
-    // The old owner's disconnect later must not tear down the stolen session.
+  it("lists attachment state oldest first and evicts the oldest detached session", async () => {
+    const { manager, ptys, sessionId, open } = await openDetachable({ maxDetachedSessions: 1 });
+    vi.advanceTimersByTime(5);
+    const second = await open("conn-2");
+    manager.handleDisconnect("conn-2");
+    const listed = manager.list();
+    expect(listed).toMatchObject([
+      { sessionId, attached: true, agentId: "main", shell: "/bin/zsh" },
+      { sessionId: second.sessionId, attached: false },
+    ]);
+    expect(expectDefined(listed[1], "second session").createdAtMs).toBeGreaterThan(
+      expectDefined(listed[0], "first session").createdAtMs,
+    );
+    vi.advanceTimersByTime(1);
     manager.handleDisconnect("conn-1");
+    expect(ptys).toMatchObject([{ killed: false }, { killed: true }]);
     expect(manager.size).toBe(1);
-    expect(manager.write("conn-2", sessionId, "x")).toBe(true);
+  });
+});
+
+function trackingManager(maxSessions: number, spawn = async () => makeFakePty()) {
+  const ptys: FakeTerminalPty[] = [];
+  const { manager } = fixture({
+    spawn: async () => {
+      const pty = await spawn();
+      ptys.push(pty);
+      return pty;
+    },
+    maxSessions,
+  });
+  const open = (overrides: Parameters<typeof baseRequest>[0] = {}) =>
+    manager.open(baseRequest({ owner: agentOwner, ...overrides }));
+  return { manager, ptys, open };
+}
+
+describe("TerminalSessionManager idle eviction", () => {
+  it("never evicts viewer-attached or connection-owned sessions under pressure", async () => {
+    const { manager, ptys, open } = trackingManager(2);
+    expectTerminalOpen(await manager.open(baseRequest()));
+    const viewed = expectTerminalOpen(await open());
+    expect(manager.attach("viewer-1", viewed.sessionId)?.sessionId).toBe(viewed.sessionId);
+
+    await expect(open()).resolves.toMatchObject({ ok: false, code: "limit" });
+    expect(manager.size).toBe(2);
+    expect(ptys.some((pty) => pty.killed)).toBe(false);
   });
 
-  it("attach returns undefined for unknown or reaped sessions", async () => {
-    vi.useFakeTimers();
-    try {
-      const { manager, sessionId } = await openDetachable();
-      expect(manager.attach("conn-2", "nope")).toBeUndefined();
-      manager.handleDisconnect("conn-1");
-      vi.advanceTimersByTime(60_000);
-      expect(manager.attach("conn-2", sessionId)).toBeUndefined();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("re-detaches with a fresh grace period when the adopting connection drops", async () => {
-    vi.useFakeTimers();
-    try {
-      const { manager, fake, sessionId } = await openDetachable();
-      manager.handleDisconnect("conn-1");
-      vi.advanceTimersByTime(30_000);
-      expect(manager.attach("conn-2", sessionId)).toBeDefined();
-      manager.handleDisconnect("conn-2");
-      // The second detach restarts the clock; the original deadline is void.
-      vi.advanceTimersByTime(59_999);
-      expect(fake.killed).toBe(false);
-      vi.advanceTimersByTime(1);
-      expect(fake.killed).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("caps detached sessions by killing the oldest", async () => {
-    vi.useFakeTimers();
-    try {
-      const ptys = [makeFakePty(), makeFakePty()];
-      let idx = 0;
-      const manager = new TerminalSessionManager({
-        emit: vi.fn(),
-        spawn: async () => ptys[idx++],
-        detachGraceMs: 60_000,
-        maxDetachedSessions: 1,
-      });
-      await manager.open(baseRequest({ connId: "conn-1" }));
-      await manager.open(baseRequest({ connId: "conn-2" }));
-      manager.handleDisconnect("conn-1");
-      vi.advanceTimersByTime(1);
-      manager.handleDisconnect("conn-2");
-      expect(ptys[0].killed).toBe(true);
-      expect(ptys[1].killed).toBe(false);
-      expect(manager.size).toBe(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("lists sessions with attachment state, oldest first", async () => {
-    vi.useFakeTimers();
-    try {
-      const ptys = [makeFakePty(), makeFakePty()];
-      let idx = 0;
-      const manager = new TerminalSessionManager({
-        emit: vi.fn(),
-        spawn: async () => ptys[idx++],
-        detachGraceMs: 60_000,
-      });
-      const first = await manager.open(baseRequest({ connId: "conn-1" }));
-      vi.advanceTimersByTime(5);
-      const second = await manager.open(baseRequest({ connId: "conn-2" }));
-      if (!first.ok || !second.ok) {
-        throw new Error("expected opens");
+  it.each(["gains viewer", "spawn fails"] as const)(
+    "preserves an idle victim when replacement %s",
+    async (change) => {
+      const victimPty = makeFakePty();
+      const replacement = heldPty();
+      const spawn = vi.fn(replacement.spawn).mockResolvedValueOnce(victimPty);
+      const { manager, open } = trackingManager(1, spawn);
+      const victim = expectTerminalOpen(await open());
+      if (change === "spawn fails") {
+        spawn.mockRejectedValueOnce(new Error("pty exhausted"));
       }
-      manager.handleDisconnect("conn-2");
-      const listed = manager.list();
-      expect(listed.map((s) => s.sessionId)).toEqual([first.sessionId, second.sessionId]);
-      expect(listed[0]).toMatchObject({ attached: true, agentId: "main", shell: "/bin/zsh" });
-      expect(listed[1]).toMatchObject({ attached: false });
-      expect(listed[1].createdAtMs).toBeGreaterThan(listed[0].createdAtMs);
-    } finally {
-      vi.useRealTimers();
-    }
+      const opening = open();
+      if (change === "gains viewer") {
+        expect(manager.attach("viewer-1", victim.sessionId)?.sessionId).toBe(victim.sessionId);
+        replacement.release();
+      }
+      await expect(opening).resolves.toMatchObject({
+        ok: false,
+        code: change === "gains viewer" ? "limit" : "spawn_failed",
+      });
+      expect(victimPty.killed).toBe(false);
+      expect(manager.size).toBe(1);
+      if (change === "gains viewer") {
+        expect(replacement.fake.killed).toBe(true);
+        expect(manager.write("viewer-1", victim.sessionId, "still-alive\r")).toBe(true);
+      } else {
+        victimPty.emitData("still-alive\n");
+        expect(manager.snapshotAgent(agentOwner, victim.sessionId)).toContain("still-alive");
+        replacement.release();
+        expectTerminalOpen(await open());
+        expect(manager.size).toBe(1);
+        expect(victimPty.killed).toBe(true);
+      }
+    },
+  );
+
+  it("evicts the freshly idlest session when the oldest becomes active mid-spawn", async () => {
+    vi.useFakeTimers();
+    const replacement = heldPty();
+    const spawn = vi
+      .fn(replacement.spawn)
+      .mockResolvedValueOnce(makeFakePty())
+      .mockResolvedValueOnce(makeFakePty());
+    const { manager, ptys, open } = trackingManager(2, spawn);
+    expectTerminalOpen(await open());
+    await vi.advanceTimersByTimeAsync(5_000);
+    expectTerminalOpen(await open());
+
+    const opening = open();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expectDefined(ptys[0], "oldest pty invariant").emitData("busy\n");
+    replacement.release();
+
+    expectTerminalOpen(await opening);
+    expect(manager.size).toBe(2);
+    expect(expectDefined(ptys[0], "oldest pty invariant").killed).toBe(false);
+    expect(expectDefined(ptys[1], "newer pty invariant").killed).toBe(true);
   });
 
-  it("shutdown hard-kills detached sessions and clears their reapers", async () => {
-    vi.useFakeTimers();
-    try {
-      const { manager, fake } = await openDetachable();
-      manager.handleDisconnect("conn-1");
-      manager.disposeAll();
-      expect(fake.killed).toBe(true);
-      expect(manager.size).toBe(0);
-      // No reaper left behind to fire against the disposed session.
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
+  it("holds the cap when concurrent opens complete out of order", async () => {
+    const [seed, first, second] = [heldPty(), heldPty(), heldPty()];
+    const spawn = vi
+      .fn()
+      .mockImplementationOnce(seed.spawn)
+      .mockImplementationOnce(first.spawn)
+      .mockImplementationOnce(second.spawn);
+    const { manager, open } = trackingManager(2, spawn);
+    const seeded = open();
+    seed.release();
+    expectTerminalOpen(await seeded);
+
+    const openA = open();
+    const openB = open();
+    const excess = open();
+    expect(spawn).toHaveBeenCalledTimes(3);
+    await expect(excess).resolves.toMatchObject({ ok: false, code: "limit" });
+    second.release();
+    const outcomeB = await openB;
+    first.release();
+    const outcomeA = await openA;
+
+    expect([outcomeA.ok, outcomeB.ok]).toEqual([true, true]);
+    expect(manager.size).toBeLessThanOrEqual(2);
+  });
+
+  it("allows idle eviction after a cancelled open's spawn never settles", async () => {
+    let hangNextSpawn = false;
+    const { manager, open } = trackingManager(1, async () => {
+      if (hangNextSpawn) {
+        hangNextSpawn = false;
+        return await new Promise<never>(() => {});
+      }
+      return makeFakePty();
+    });
+    expectTerminalOpen(await open());
+    hangNextSpawn = true;
+    const controller = new AbortController();
+    const hung = open({ signal: controller.signal });
+    await vi.waitFor(() => expect(hangNextSpawn).toBe(false));
+    controller.abort(new Error("cancelled"));
+
+    expectTerminalOpen(await open());
+    expect(manager.size).toBe(1);
+    void hung;
   });
 });

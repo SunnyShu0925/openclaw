@@ -1,117 +1,56 @@
-// Telegram tests cover group migration plugin behavior.
 import { describe, expect, it } from "vitest";
-import { migrateTelegramGroupConfig, migrateTelegramGroupsInPlace } from "./group-migration.js";
+import { migrateTelegramGroupConfig } from "./group-migration.js";
 
-function createTelegramGlobalGroupConfig(groups: Record<string, Record<string, unknown>>) {
+function config(groups: Record<string, Record<string, unknown>>, accountId?: string) {
   return {
-    channels: {
-      telegram: {
-        groups,
-      },
-    },
+    channels: { telegram: accountId ? { accounts: { [accountId]: { groups } } } : { groups } },
   };
 }
 
-function createTelegramAccountGroupConfig(
-  accountId: string,
-  groups: Record<string, Record<string, unknown>>,
+function migrate(
+  cfg: Parameters<typeof migrateTelegramGroupConfig>[0]["cfg"],
+  accountId = "default",
+  newChatId = "-100123",
 ) {
-  return {
-    channels: {
-      telegram: {
-        accounts: {
-          [accountId]: {
-            groups,
-          },
-        },
-      },
-    },
-  };
+  return migrateTelegramGroupConfig({ cfg, accountId, oldChatId: "-123", newChatId });
 }
 
 describe("migrateTelegramGroupConfig", () => {
-  it("migrates global group ids", () => {
-    const cfg = createTelegramGlobalGroupConfig({
-      "-123": { requireMention: false },
-    });
-
-    const result = migrateTelegramGroupConfig({
-      cfg,
-      accountId: "default",
-      oldChatId: "-123",
-      newChatId: "-100123",
-    });
-
-    expect(result.migrated).toBe(true);
-    expect(cfg.channels.telegram.groups).toEqual({
-      "-100123": { requireMention: false },
-    });
+  it.each([
+    ["global", undefined, { requireMention: false }],
+    ["account-scoped", "primary", { requireMention: true }],
+    ["case-insensitive account", "Primary", {}],
+  ] as const)("migrates %s group ids", (_name, accountId, group) => {
+    const groups = { "-123": { ...group } };
+    expect(migrate(config(groups, accountId), accountId?.toLowerCase()).migrated).toBe(true);
+    expect(groups).toEqual({ "-100123": group });
   });
 
-  it("migrates account-scoped groups", () => {
-    const cfg = createTelegramAccountGroupConfig("primary", {
-      "-123": { requireMention: true },
-    });
-
-    const result = migrateTelegramGroupConfig({
-      cfg,
-      accountId: "primary",
-      oldChatId: "-123",
-      newChatId: "-100123",
-    });
-
-    expect(result.migrated).toBe(true);
-    expect(result.scopes).toEqual(["account"]);
-    expect(cfg.channels.telegram.accounts.primary.groups).toEqual({
-      "-100123": { requireMention: true },
-    });
-  });
-
-  it("matches account ids case-insensitively", () => {
-    const cfg = createTelegramAccountGroupConfig("Primary", {
-      "-123": {},
-    });
-
-    const result = migrateTelegramGroupConfig({
-      cfg,
-      accountId: "primary",
-      oldChatId: "-123",
-      newChatId: "-100123",
-    });
-
-    expect(result.migrated).toBe(true);
-    expect(cfg.channels.telegram.accounts.Primary.groups).toEqual({
-      "-100123": {},
-    });
+  it("moves the selected account's group deny when its Telegram group id changes", () => {
+    const groups = { "-123": { tools: { deny: ["exec"] } } };
+    expect(migrate(config(groups, "Ops.Team"), "ops-team").migrated).toBe(true);
+    expect(groups).toEqual({ "-100123": { tools: { deny: ["exec"] } } });
   });
 
   it("skips migration when new id already exists", () => {
-    const cfg = createTelegramGlobalGroupConfig({
+    const groups = {
       "-123": { requireMention: true },
       "-100123": { requireMention: false },
-    });
+    };
 
-    const result = migrateTelegramGroupConfig({
-      cfg,
-      accountId: "default",
-      oldChatId: "-123",
-      newChatId: "-100123",
-    });
-
-    expect(result.migrated).toBe(false);
-    expect(result.skippedExisting).toBe(true);
-    expect(cfg.channels.telegram.groups).toEqual({
+    expect(migrate(config(groups))).toEqual({ migrated: false, skippedExisting: true });
+    expect(groups).toEqual({
       "-123": { requireMention: true },
       "-100123": { requireMention: false },
     });
   });
 
   it("no-ops when old and new group ids are the same", () => {
-    const groups = {
-      "-123": { requireMention: true },
-    };
-    const result = migrateTelegramGroupsInPlace(groups, "-123", "-123");
-    expect(result).toEqual({ migrated: false, skippedExisting: false });
+    const groups = { "-123": { requireMention: true } };
+    expect(migrate(config(groups), "default", "-123")).toEqual({
+      migrated: false,
+      skippedExisting: false,
+    });
     expect(groups).toEqual({
       "-123": { requireMention: true },
     });

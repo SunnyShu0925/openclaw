@@ -1,147 +1,228 @@
-// Slack tests cover real Web API routing behavior.
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
-import { createSlackWebClient } from "./client.js";
+import { WebClient, type WebClientOptions } from "@slack/web-api";
+import { withServer } from "openclaw/plugin-sdk/test-env";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createSlackLookupClient,
+  createSlackReadClient,
+  createSlackStartupAuthClient,
+  createSlackWebClient,
+  getSlackListenerWriteClient,
+} from "./client.js";
+import { startSlackStream } from "./streaming.js";
 
-const SLACK_API_URL_KEYS = ["SLACK_API_URL"] as const;
-const PROXY_KEYS = [
-  "HTTPS_PROXY",
-  "HTTP_PROXY",
-  "https_proxy",
-  "http_proxy",
-  "NO_PROXY",
-  "no_proxy",
-  "OPENCLAW_PROXY_ACTIVE",
-  "OPENCLAW_PROXY_CA_FILE",
-] as const;
-const TEST_ENV_KEYS = [...SLACK_API_URL_KEYS, ...PROXY_KEYS] as const;
-const originalEnv = { ...process.env };
-
-type SlackApiRequest = {
-  authorization?: string;
-  method?: string;
-  url?: string;
-};
-
-function restoreTestEnv() {
-  for (const key of TEST_ENV_KEYS) {
-    if (originalEnv[key] !== undefined) {
-      process.env[key] = originalEnv[key];
-    } else {
-      delete process.env[key];
-    }
+beforeEach(() => {
+  for (const key of [
+    "SLACK_API_URL",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "OPENCLAW_PROXY_ACTIVE",
+    "OPENCLAW_PROXY_CA_FILE",
+  ]) {
+    vi.stubEnv(key, undefined);
   }
-}
-
-async function closeServer(server: Server): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => {
-      if (error) {
-        reject(error);
-        return;
-      }
-      resolve();
-    });
-  });
-}
-
-async function startSlackApiServer(requests: SlackApiRequest[]): Promise<{
-  baseUrl: string;
-  close(): Promise<void>;
-}> {
-  const server = createServer((request, response) => {
-    requests.push({
-      authorization: request.headers.authorization,
-      method: request.method,
-      url: request.url,
-    });
-    request.resume();
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(
-      `${JSON.stringify({
-        ok: true,
-        team: "Mock Slack",
-        team_id: "TMOCK",
-        url: "https://mock.slack.test/",
-        user: "mock-bot",
-        user_id: "UMOCK",
-      })}\n`,
-    );
-  });
-  await new Promise<void>((resolve) => {
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const address = server.address() as AddressInfo;
-  return {
-    baseUrl: `http://127.0.0.1:${address.port}`,
-    close: () => closeServer(server),
-  };
-}
-
-afterEach(() => {
-  restoreTestEnv();
 });
 
-describe("Slack Web API routing", () => {
-  it("routes real WebClient requests to the SLACK_API_URL root", async () => {
-    for (const key of TEST_ENV_KEYS) {
-      delete process.env[key];
-    }
-    const requests: SlackApiRequest[] = [];
-    const server = await startSlackApiServer(requests);
-    try {
-      process.env.SLACK_API_URL = `${server.baseUrl}/api/`;
-
-      const client = createSlackWebClient("xoxb-route-proof", {
-        retryConfig: { retries: 0 },
-        timeout: 1000,
+type Api = {
+  requests: { authorization?: string; method?: string; url?: string; body: string }[];
+  options: WebClientOptions;
+  socketClosed: Promise<void>;
+};
+async function withApi(mode: number | "drop" | "stall", use: (api: Api) => Promise<void>) {
+  const requests: Api["requests"] = [];
+  const { promise: socketClosed, resolve } = Promise.withResolvers<void>();
+  await withServer(
+    (request, response) => {
+      const entry = {
+        authorization: request.headers.authorization,
+        method: request.method,
+        url: request.url,
+        body: "",
+      };
+      requests.push(entry);
+      request.setEncoding("utf8");
+      request.on("data", (chunk) => {
+        entry.body += String(chunk);
       });
-      const result = await client.auth.test();
+      request.socket.once("close", resolve);
+      if (mode === "drop") {
+        request.once("end", () => request.socket.destroy());
+      } else if (mode !== "stall") {
+        const send = () => {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(JSON.stringify({ ok: true }));
+        };
+        if (mode > 0) {
+          setTimeout(send, mode);
+        } else {
+          send();
+        }
+      }
+    },
+    async (url) => use({ requests, socketClosed, options: { slackApiUrl: url + "/api/" } }),
+  );
+}
+function withListener(
+  mode: number | "drop",
+  use: (api: Api, listener: WebClient, options: WebClientOptions) => Promise<void>,
+  overrides: WebClientOptions = {},
+) {
+  return withApi(mode, async (api) => {
+    const options = {
+      ...api.options,
+      retryConfig: { retries: 2, minTimeout: 1, maxTimeout: 1 },
+      ...overrides,
+    };
+    await use(api, new WebClient("listener-fixture", options), options);
+  });
+}
+function writer(
+  listenerClient: WebClient,
+  clientOptions: WebClientOptions,
+  teamId = "TENTERPRISE1",
+) {
+  return getSlackListenerWriteClient({ listenerClient, clientOptions, teamId });
+}
+function requireWriter(listener: WebClient, options: WebClientOptions) {
+  const client = writer(listener, options);
+  if (!client) {
+    throw new Error("missing Enterprise upload completion client");
+  }
+  return client;
+}
+const upload = (client: WebClient) =>
+  client.files.completeUploadExternal({
+    files: [{ id: "F123", title: "proof.txt" }],
+    channel_id: "C123",
+  });
+const authResult = { ok: true, team_id: "TMOCK", user_id: "UMOCK" };
+const rateLimited = (seconds: string) =>
+  new Response(JSON.stringify({ ok: false, error: "ratelimited" }), {
+    status: 429,
+    headers: { "retry-after": seconds },
+  });
 
-      expect(result.ok).toBe(true);
-      expect(requests).toEqual([
-        {
-          authorization: "Bearer xoxb-route-proof",
-          method: "POST",
-          url: "/api/auth.test",
-        },
-      ]);
+describe("Slack Web API routing", () => {
+  it("keeps lost stream responses one-shot without changing listener reads", async () => {
+    await withListener(
+      "drop",
+      async ({ requests }, client, clientOptions) => {
+        await expect(
+          startSlackStream({
+            client,
+            clientOptions,
+            channel: "C123",
+            threadTs: "1700000000.000100",
+            teamId: "TRECIPIENT",
+            text: "one committed answer",
+            chunks: [],
+          }),
+        ).rejects.toThrow();
+        expect(requests).toHaveLength(1);
+        expect(requests[0]).toMatchObject({
+          authorization: "Bearer listener-fixture",
+          url: "/api/chat.startStream",
+        });
+        expect(Object.fromEntries(new URLSearchParams(requests[0]?.body))).toMatchObject({
+          team_id: "TENTERPRISE1",
+          recipient_team_id: "TRECIPIENT",
+        });
+        await expect(client.auth.test()).rejects.toThrow();
+        expect(requests.filter(({ url }) => url === "/api/auth.test")).toHaveLength(3);
+      },
+      { teamId: "TENTERPRISE1" },
+    );
+  });
+
+  it.each(["transient failures", "rate limit"])(
+    "retries startup auth after %s",
+    async (failure) => {
+      const fetch = vi.fn();
+      if (failure === "transient failures") {
+        fetch
+          .mockRejectedValueOnce(new Error("request timed out"))
+          .mockRejectedValueOnce(new Error("connection reset"));
+      } else {
+        fetch.mockResolvedValueOnce(rateLimited("0"));
+      }
+      fetch.mockResolvedValueOnce(Response.json(authResult));
+      await expect(
+        createSlackStartupAuthClient("startup-fixture", { fetch: fetch as never }).auth.test(),
+      ).resolves.toMatchObject(authResult);
+      expect(fetch).toHaveBeenCalledTimes(failure === "transient failures" ? 3 : 2);
+    },
+  );
+
+  it("aborts a stalled-header lookup after one request", async () => {
+    await withApi("stall", async ({ requests, options, socketClosed }) => {
+      await expect(
+        createSlackLookupClient("lookup-fixture", { ...options, timeout: 50 }).auth.test(),
+      ).rejects.toThrow();
+      await socketClosed;
+      expect(requests).toMatchObject([{ method: "POST", url: "/api/auth.test" }]);
+    });
+  });
+
+  it("rejects rate limits without sleeping through Retry-After", async () => {
+    const fetch = vi.fn().mockResolvedValue(rateLimited("2"));
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    try {
+      await expect(
+        createSlackLookupClient("lookup-fixture", { fetch: fetch as never }).auth.test(),
+      ).rejects.toThrow();
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(timer).not.toHaveBeenCalledWith(expect.any(Function), 2000);
     } finally {
-      await server.close();
+      timer.mockRestore();
     }
   });
 
-  it("routes real WebClient requests to explicit Slack API URL options before SLACK_API_URL", async () => {
-    for (const key of TEST_ENV_KEYS) {
-      delete process.env[key];
-    }
-    const envRequests: SlackApiRequest[] = [];
-    const explicitRequests: SlackApiRequest[] = [];
-    const envServer = await startSlackApiServer(envRequests);
-    const explicitServer = await startSlackApiServer(explicitRequests);
-    try {
-      process.env.SLACK_API_URL = `${envServer.baseUrl}/api/`;
+  it("keeps dropped upload completions one-shot, authenticated and team-scoped", async () => {
+    await withListener(
+      "drop",
+      async ({ requests }, listener, options) => {
+        const client = requireWriter(listener, options);
+        expect(writer(listener, options)).toBe(client);
+        expect(writer(listener, options, "TENTERPRISE2")).toBeUndefined();
+        await expect(upload(client)).rejects.toThrow();
+        expect(requests).toMatchObject([
+          {
+            authorization: "Bearer listener-fixture",
+            method: "POST",
+            url: "/api/files.completeUploadExternal",
+          },
+        ]);
+        expect(new URLSearchParams(requests[0]?.body).get("team_id")).toBe("TENTERPRISE1");
+      },
+      { headers: { Authorization: "Bearer stale-fixture", "X-Slack-Test": "preserved" } },
+    );
+  });
 
-      const client = createSlackWebClient("xoxb-route-proof", {
-        retryConfig: { retries: 0 },
-        slackApiUrl: `${explicitServer.baseUrl}/api/`,
-        timeout: 1000,
+  it("does not inherit the listener request timeout for upload completion", async () => {
+    await withListener(
+      80,
+      async ({ requests }, listener, options) => {
+        await expect(upload(requireWriter(listener, options))).resolves.toMatchObject({ ok: true });
+        expect(requests).toHaveLength(1);
+      },
+      { timeout: 20 },
+    );
+  });
+
+  it("bounds dedicated reads without timing out shared clients", async () => {
+    await withApi(80, async ({ requests, options }) => {
+      const config = { ...options, retryConfig: { retries: 0 } };
+      await expect(
+        createSlackReadClient("xoxb-read", { ...config, timeout: 20 }).auth.test(),
+      ).rejects.toThrow();
+      await expect(createSlackWebClient("xoxb-shared", config).auth.test()).resolves.toMatchObject({
+        ok: true,
       });
-      const result = await client.auth.test();
-
-      expect(result.ok).toBe(true);
-      expect(envRequests).toEqual([]);
-      expect(explicitRequests).toEqual([
-        {
-          authorization: "Bearer xoxb-route-proof",
-          method: "POST",
-          url: "/api/auth.test",
-        },
-      ]);
-    } finally {
-      await explicitServer.close();
-      await envServer.close();
-    }
+      expect(requests.length).toBeGreaterThanOrEqual(1);
+      expect(requests.at(-1)?.authorization).toBe("Bearer xoxb-shared");
+    });
   });
 });

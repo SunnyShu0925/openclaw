@@ -1,43 +1,24 @@
-// JSON parse helpers recover structured values from partial model output.
+import { asNonArrayRecord } from "@openclaw/normalization-core/record-coerce";
 import { parse as partialParse } from "partial-json";
 
-const VALID_JSON_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t", "u"]);
+const SIMPLE_JSON_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t"]);
 const JSON_CONTROL_ESCAPES = new Set(["b", "f", "n", "r", "t"]);
 
-function isControlCharacter(char: string): boolean {
-  const codePoint = char.codePointAt(0);
-  return codePoint !== undefined && codePoint >= 0x00 && codePoint <= 0x1f;
-}
-
-function escapeControlCharacter(char: string): string {
-  switch (char) {
-    case "\b":
-      return "\\b";
-    case "\f":
-      return "\\f";
-    case "\n":
-      return "\\n";
-    case "\r":
-      return "\\r";
-    case "\t":
-      return "\\t";
-    default:
-      return `\\u${char.codePointAt(0)?.toString(16).padStart(4, "0") ?? "0000"}`;
+export function repairJson(
+  json: string,
+  options?: { preserveValidControlEscapes?: boolean },
+): string {
+  // oxlint-disable-next-line no-control-regex -- JSON string repair must detect raw control characters.
+  if (!/[\\\x00-\x1f]/.test(json)) {
+    return json;
   }
-}
-
-/**
- * Repairs malformed JSON string literals by:
- * - escaping raw control characters inside strings
- * - doubling backslashes before invalid escape characters
- */
-export function repairJson(json: string): string {
+  const preserveValidControlEscapes = options?.preserveValidControlEscapes === true;
   let repaired = "";
   let inString = false;
   let stringValuePrefix = "";
 
   for (let index = 0; index < json.length; index++) {
-    const char = json[index];
+    const char = json.charAt(index);
 
     if (!inString) {
       repaired += char;
@@ -56,8 +37,8 @@ export function repairJson(json: string): string {
     }
 
     if (char === "\\") {
-      const nextChar = json[index + 1];
-      if (nextChar === undefined) {
+      const nextChar = json.charAt(index + 1);
+      if (!nextChar) {
         repaired += "\\\\";
         continue;
       }
@@ -70,22 +51,18 @@ export function repairJson(json: string): string {
           index += 5;
           continue;
         }
-        // A \u not followed by four hex digits is an invalid escape: double the
-        // backslash like the other invalid escapes below. Falling through would
-        // hit the valid-escape branch (VALID_JSON_ESCAPES contains "u") and
-        // re-emit the broken \u, leaving the JSON unparseable.
-        repaired += "\\\\";
-        stringValuePrefix += "\\";
-        continue;
       }
 
-      if (JSON_CONTROL_ESCAPES.has(nextChar) && looksLikeWindowsPathPrefix(stringValuePrefix)) {
-        repaired += "\\\\";
-        stringValuePrefix += "\\";
-        continue;
+      if (!preserveValidControlEscapes && JSON_CONTROL_ESCAPES.has(nextChar)) {
+        stringValuePrefix = stringValuePrefix.slice(-160);
+        if (/(?:^|[^A-Za-z0-9])[A-Za-z]:(?:[\\/][^"\\/:*?<>|\r\n]*)*$/.test(stringValuePrefix)) {
+          repaired += "\\\\";
+          stringValuePrefix += "\\";
+          continue;
+        }
       }
 
-      if (VALID_JSON_ESCAPES.has(nextChar)) {
+      if (SIMPLE_JSON_ESCAPES.has(nextChar)) {
         repaired += `\\${nextChar}`;
         stringValuePrefix += nextChar === "\\" ? "\\" : `\\${nextChar}`;
         index += 1;
@@ -97,7 +74,7 @@ export function repairJson(json: string): string {
       continue;
     }
 
-    repaired += isControlCharacter(char) ? escapeControlCharacter(char) : char;
+    repaired += char.charCodeAt(0) <= 0x1f ? JSON.stringify(char).slice(1, -1) : char;
     stringValuePrefix += char;
   }
 
@@ -105,49 +82,39 @@ export function repairJson(json: string): string {
 }
 
 export function parseJsonWithRepair(json: string): unknown {
-  const repairedJson = repairJson(json);
-  if (repairedJson !== json) {
-    return JSON.parse(repairedJson) as unknown;
-  }
-  return JSON.parse(json) as unknown;
+  return JSON.parse(repairJson(json)) as unknown;
 }
 
-function looksLikeWindowsPathPrefix(prefix: string): boolean {
-  const tail = prefix.slice(-160);
-  return /(?:^|[^A-Za-z0-9])[A-Za-z]:(?:[\\/][^"\\/:*?<>|\r\n]*)*$/.test(tail);
-}
-
-function asStreamingJsonRecord(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
-/**
- * Attempts to parse potentially incomplete JSON during streaming.
- * Always returns a valid object, even if the JSON is incomplete.
- *
- * @param partialJson The partial JSON string from streaming
- * @returns Parsed object or empty object if parsing fails
- */
-export function parseStreamingJson(partialJson: string | undefined): Record<string, unknown> {
+export function parseStreamingJson(
+  partialJson: string | undefined,
+  options?: { preserveValidControlEscapes?: boolean },
+): Record<string, unknown> {
   if (!partialJson || partialJson.trim() === "") {
     return {};
   }
 
   try {
-    return asStreamingJsonRecord(parseJsonWithRepair(partialJson));
+    return asNonArrayRecord(JSON.parse(repairJson(partialJson, options)));
   } catch {
     try {
-      const result = partialParse(partialJson);
-      return asStreamingJsonRecord(result);
+      return asNonArrayRecord(partialParse(partialJson));
     } catch {
-      try {
-        const result = partialParse(repairJson(partialJson));
-        return asStreamingJsonRecord(result);
-      } catch {
-        return {};
-      }
+      return {};
     }
   }
+}
+
+const TOOL_ARGUMENT_PREVIEW_FIRST_CHECKPOINT_CHARS = 512;
+
+export type ToolArgumentPreviewSchedule = (accumulatedChars: number) => boolean;
+
+export function createToolArgumentPreviewSchedule(): ToolArgumentPreviewSchedule {
+  let nextCheckpointChars = TOOL_ARGUMENT_PREVIEW_FIRST_CHECKPOINT_CHARS;
+  return (accumulatedChars: number): boolean => {
+    if (accumulatedChars < nextCheckpointChars) {
+      return false;
+    }
+    nextCheckpointChars = accumulatedChars * 2;
+    return true;
+  };
 }

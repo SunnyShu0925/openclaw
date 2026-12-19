@@ -1,72 +1,118 @@
-// Session patch tests cover model/provider edits, subagent patching, provider
-// aliases, model catalog validation, and rejected invalid patch payloads.
-import { afterEach, describe, expect, test } from "vitest";
-import { resetProviderAuthAliasMapCacheForTest } from "../agents/provider-auth-aliases.js";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { prepareSharedAuthStoreOwnership } from "../agents/auth-profiles/path-resolve.async.js";
+import * as authStore from "../agents/auth-profiles/store-runtime.js";
+import type { ModelCatalogEntry } from "../agents/model-catalog.types.js";
+import * as modelSelection from "../agents/model-selection.js";
 import type { OpenClawConfig } from "../config/config.js";
 import type { SessionEntry } from "../config/sessions.js";
-import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
-import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../plugins/runtime.js";
-import { applySessionsPatchToStore } from "./sessions-patch.js";
+import { contextBudgetStatusFixture } from "../config/sessions/context-budget.test-support.js";
+import { projectCanonicalSessionEntryShape } from "../config/sessions/store-entry-shape.js";
+import type { PluginManifestRecord } from "../plugins/manifest-registry.js";
+import { clearPluginMetadataLifecycleCaches } from "../plugins/plugin-metadata-lifecycle.js";
+import { resetPluginRuntimeStateForTest } from "../plugins/runtime.js";
+import { AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE } from "../sessions/agent-harness-session-key.js";
+import * as auth from "../sessions/auth-profile-preservation.js";
+import { MODEL_SELECTION_LOCKED_MESSAGE } from "../sessions/model-overrides.js";
+import { withAgentSessionModelPatchOrigin } from "./session-model-patch-origin.js";
+import {
+  type ApplySessionsPatchArgs,
+  MAIN_SESSION_KEY,
+  runPatch as runPatchWithOptions,
+  expectPatchOk,
+  expectPatchError,
+  mainStoreEntry,
+} from "./sessions-patch.test-support.js";
 
-const SUBAGENT_MODEL = "synthetic/hf:moonshotai/Kimi-K2.5";
+const acpSessionMetaMocks = vi.hoisted(() => ({
+  readAcpSessionMetaForEntryAsync: vi.fn(),
+}));
+const providerThinkingMocks = vi.hoisted(() => ({
+  resolveProviderThinkingProfile:
+    vi.fn<typeof import("../plugins/provider-thinking.js").resolveEffectiveThinkingProfile>(),
+}));
+
+// mock-isolation: Patch projection fixtures provide ACP metadata without opening real session stores.
+vi.mock("../acp/runtime/session-meta-readonly.js", () => ({
+  readAcpSessionMetaForEntryAsync: acpSessionMetaMocks.readAcpSessionMetaForEntryAsync,
+}));
+
+vi.mock("../plugins/provider-thinking.js", () => ({
+  resolveEffectiveThinkingProfile: providerThinkingMocks.resolveProviderThinkingProfile,
+}));
+
+const SUBAGENT_MODEL = "synthetic/hf:moonshotai/Kimi-K2.7-Code";
 const KIMI_SUBAGENT_KEY = "agent:kimi:subagent:child";
-const MAIN_SESSION_KEY = "agent:main:main";
 const ANTHROPIC_SONNET_MODEL = "anthropic/claude-sonnet-4-6";
 const ANTHROPIC_SONNET_ID = "claude-sonnet-4-6";
+const ANTHROPIC_OPUS_MODEL = "anthropic/claude-opus-4-6";
 const ANTHROPIC_OPUS_ID = "claude-opus-4-6";
 const OPENAI_GPT_MODEL = "openai/gpt-5.4";
 const OPENAI_GPT_ID = "gpt-5.4";
-const EMPTY_CFG = {} as OpenClawConfig;
 
-type ApplySessionsPatchArgs = Parameters<typeof applySessionsPatchToStore>[0];
+const applyAuthOverride = auth.applyModelOverrideWithAuthProfileCompatibility;
+type ProviderAuthMetadataSnapshot = NonNullable<
+  Parameters<typeof applyAuthOverride>[0]["metadataSnapshot"]
+>;
 
-async function runPatch(params: {
-  patch: ApplySessionsPatchArgs["patch"];
-  store?: Record<string, SessionEntry>;
-  cfg?: OpenClawConfig;
-  storeKey?: string;
-  agentId?: string;
-  loadGatewayModelCatalog?: ApplySessionsPatchArgs["loadGatewayModelCatalog"];
-}) {
-  return applySessionsPatchToStore({
-    cfg: params.cfg ?? EMPTY_CFG,
-    store: params.store ?? {},
-    storeKey: params.storeKey ?? MAIN_SESSION_KEY,
-    agentId: params.agentId,
-    patch: params.patch,
-    loadGatewayModelCatalog: params.loadGatewayModelCatalog,
+const EMPTY_PROVIDER_AUTH_METADATA_SNAPSHOT = {
+  plugins: [],
+} satisfies ProviderAuthMetadataSnapshot;
+const BYTEPLUS_PROVIDER_AUTH_METADATA_SNAPSHOT = {
+  plugins: [
+    {
+      id: "byteplus",
+      channels: [],
+      providers: ["byteplus", "byteplus-plan"],
+      cliBackends: [],
+      skills: [],
+      hooks: [],
+      origin: "bundled",
+      rootDir: "/plugins/byteplus",
+      source: "test",
+      manifestPath: "/plugins/byteplus/openclaw.plugin.json",
+      providerAuthAliases: { "byteplus-plan": "byteplus" },
+    } satisfies PluginManifestRecord,
+  ],
+} satisfies ProviderAuthMetadataSnapshot;
+
+type PatchFixture = Omit<Parameters<typeof runPatchWithOptions>[0], "patch"> &
+  Omit<ApplySessionsPatchArgs["patch"], "key"> & {
+    key?: string;
+    mainEntry?: Partial<SessionEntry>;
+  };
+function runPatch({
+  cfg,
+  store,
+  storeKey = MAIN_SESSION_KEY,
+  agentId,
+  loadGatewayModelCatalog,
+  archivedBy,
+  mainEntry,
+  ...patch
+}: PatchFixture) {
+  return runPatchWithOptions({
+    cfg,
+    store: mainEntry === undefined ? store : mainStoreEntry(mainEntry),
+    storeKey,
+    agentId,
+    loadGatewayModelCatalog,
+    archivedBy,
+    patch: { key: storeKey, ...patch },
   });
 }
-
-function expectPatchOk(
-  result: Awaited<ReturnType<typeof applySessionsPatchToStore>>,
-): SessionEntry {
-  expect(result.ok).toBe(true);
-  if (!result.ok) {
-    throw new Error(result.error.message);
-  }
-  return result.entry;
+async function patchOk(options: PatchFixture) {
+  return expectPatchOk(await runPatch(options));
 }
 
-function expectPatchError(
-  result: Awaited<ReturnType<typeof applySessionsPatchToStore>>,
-  message: string,
-): void {
-  expect(result.ok).toBe(false);
-  if (result.ok) {
-    throw new Error(`Expected patch failure containing: ${message}`);
-  }
-  expect(result.error.message).toContain(message);
+type ModelDefaults = NonNullable<NonNullable<OpenClawConfig["agents"]>["defaults"]>;
+function agentConfig(
+  defaults: ModelDefaults | undefined,
+  entries?: NonNullable<OpenClawConfig["agents"]>["entries"],
+): OpenClawConfig {
+  return { agents: { ...(defaults ? { defaults } : {}), ...(entries ? { entries } : {}) } };
 }
-
-function mainStoreEntry(overrides: Partial<SessionEntry>): Record<string, SessionEntry> {
-  return {
-    [MAIN_SESSION_KEY]: {
-      sessionId: "sess",
-      updatedAt: 1,
-      ...overrides,
-    } as SessionEntry,
-  };
+function modelConfig(primary: string, defaults: ModelDefaults = {}): OpenClawConfig {
+  return agentConfig({ model: { primary }, ...defaults });
 }
 
 function mainAuthOverrideStore(overrides: Partial<SessionEntry>): Record<string, SessionEntry> {
@@ -78,7 +124,7 @@ function mainAuthOverrideStore(overrides: Partial<SessionEntry>): Record<string,
   });
 }
 
-function catalogEntry(ref: string, name?: string) {
+function catalogEntry(ref: string, metadata: Partial<ModelCatalogEntry> = {}): ModelCatalogEntry {
   const separator = ref.indexOf("/");
   if (separator < 0) {
     throw new Error(`model ref must include provider: ${ref}`);
@@ -87,7 +133,8 @@ function catalogEntry(ref: string, name?: string) {
   return {
     provider: ref.slice(0, separator),
     id,
-    name: name ?? id,
+    name: id,
+    ...metadata,
   };
 }
 
@@ -100,8 +147,7 @@ function expectModelSelection(
   providerOverride: string | undefined,
   modelOverride: string | undefined,
 ) {
-  expect(entry.providerOverride).toBe(providerOverride);
-  expect(entry.modelOverride).toBe(modelOverride);
+  expect([entry.providerOverride, entry.modelOverride]).toEqual([providerOverride, modelOverride]);
 }
 
 async function applyMainModelPatch(params: {
@@ -109,232 +155,401 @@ async function applyMainModelPatch(params: {
   cfg?: OpenClawConfig;
   model: string | null;
   catalogRefs?: string[];
+  providerAuthMetadataSnapshot?: ProviderAuthMetadataSnapshot;
 }) {
-  return expectPatchOk(
-    await runPatch({
-      store: params.store,
-      cfg: params.cfg,
-      patch: { key: MAIN_SESSION_KEY, model: params.model },
-      loadGatewayModelCatalog:
-        params.catalogRefs === undefined ? undefined : loadCatalog(...params.catalogRefs),
-    }),
-  );
-}
-
-async function expectProviderChangeClearsAuthOverride(store: Record<string, SessionEntry>) {
-  const entry = await applyMainModelPatch({
-    store,
-    model: OPENAI_GPT_MODEL,
-    catalogRefs: [OPENAI_GPT_MODEL],
+  const metadataSnapshot =
+    params.providerAuthMetadataSnapshot ?? EMPTY_PROVIDER_AUTH_METADATA_SNAPSHOT;
+  using _ = vi
+    .spyOn(auth, "applyModelOverrideWithAuthProfileCompatibility")
+    .mockImplementation((options) => applyAuthOverride({ ...options, metadataSnapshot }));
+  return await patchOk({
+    store: params.store,
+    cfg: params.cfg,
+    model: params.model,
+    loadGatewayModelCatalog:
+      params.catalogRefs === undefined ? undefined : loadCatalog(...params.catalogRefs),
   });
-  expectModelSelection(entry, "openai", OPENAI_GPT_ID);
-  expectAuthOverride(entry, { profile: undefined });
 }
 
 function expectAuthOverride(
   entry: SessionEntry,
   expected: {
     profile: string | undefined;
-    source?: string;
     compactionCount?: number;
   },
 ) {
-  expect(entry.authProfileOverride).toBe(expected.profile);
-  if (expected.profile === undefined) {
-    expect(entry.authProfileOverrideSource).toBeUndefined();
-    expect(entry.authProfileOverrideCompactionCount).toBeUndefined();
-    return;
-  }
-  expect(entry.authProfileOverrideSource).toBe(expected.source ?? "user");
-  if (expected.compactionCount === undefined) {
-    expect(entry.authProfileOverrideCompactionCount).toBeUndefined();
-  } else {
-    expect(entry.authProfileOverrideCompactionCount).toBe(expected.compactionCount);
-  }
+  expect([
+    entry.authProfileOverride,
+    entry.authProfileOverrideSource,
+    entry.authProfileOverrideCompactionCount,
+  ]).toEqual([
+    expected.profile,
+    expected.profile === undefined ? undefined : "user",
+    expected.profile === undefined ? undefined : expected.compactionCount,
+  ]);
 }
 
-async function applySubagentModelPatch(cfg: OpenClawConfig) {
-  return expectPatchOk(
-    await runPatch({
-      cfg,
-      storeKey: KIMI_SUBAGENT_KEY,
-      patch: {
-        key: KIMI_SUBAGENT_KEY,
-        model: SUBAGENT_MODEL,
-      },
-      loadGatewayModelCatalog: async () => [
-        { provider: "anthropic", id: ANTHROPIC_SONNET_ID, name: "sonnet" },
-        { provider: "synthetic", id: "hf:moonshotai/Kimi-K2.5", name: "kimi" },
-      ],
-    }),
-  );
+async function applySubagentModelPatch(cfg: OpenClawConfig, store: Record<string, SessionEntry>) {
+  return runPatch({
+    cfg,
+    store,
+    storeKey: KIMI_SUBAGENT_KEY,
+    model: SUBAGENT_MODEL,
+    loadGatewayModelCatalog: async () => [
+      { provider: "anthropic", id: ANTHROPIC_SONNET_ID, name: "sonnet" },
+      { provider: "synthetic", id: "hf:moonshotai/Kimi-K2.7-Code", name: "kimi" },
+    ],
+  });
 }
 
 function makeKimiSubagentCfg(params: {
+  allowModel: boolean;
   agentPrimaryModel?: string;
   agentSubagentModel?: string;
   defaultsSubagentModel?: string;
 }): OpenClawConfig {
-  return {
-    agents: {
-      defaults: {
-        model: { primary: "anthropic/claude-sonnet-4-6" },
-        subagents: params.defaultsSubagentModel
-          ? { model: params.defaultsSubagentModel }
-          : undefined,
-        models: {
-          "anthropic/claude-sonnet-4-6": { alias: "default" },
-        },
+  return agentConfig(
+    {
+      model: { primary: "anthropic/claude-sonnet-4-6" },
+      modelPolicy: { allow: [ANTHROPIC_SONNET_MODEL] },
+      subagents: params.defaultsSubagentModel ? { model: params.defaultsSubagentModel } : undefined,
+      models: {
+        "anthropic/claude-sonnet-4-6": { alias: "default" },
       },
-      list: [
-        {
-          id: "kimi",
-          model: params.agentPrimaryModel ? { primary: params.agentPrimaryModel } : undefined,
-          subagents: params.agentSubagentModel ? { model: params.agentSubagentModel } : undefined,
-        },
-      ],
     },
-  } as OpenClawConfig;
+    {
+      kimi: {
+        ...(params.allowModel ? { modelPolicy: { allow: [SUBAGENT_MODEL] } } : {}),
+        model: params.agentPrimaryModel ? { primary: params.agentPrimaryModel } : undefined,
+        subagents: params.agentSubagentModel ? { model: params.agentSubagentModel } : undefined,
+      },
+    },
+  );
 }
 
 function createAllowlistedAnthropicModelCfg(): OpenClawConfig {
-  return {
-    agents: {
-      defaults: {
-        model: { primary: OPENAI_GPT_MODEL },
-        models: {
-          [ANTHROPIC_SONNET_MODEL]: { alias: "sonnet" },
-        },
-      },
+  return modelConfig(OPENAI_GPT_MODEL, {
+    models: {
+      [ANTHROPIC_SONNET_MODEL]: { alias: "sonnet" },
     },
-  } as OpenClawConfig;
+  });
 }
 
 describe("gateway sessions patch", () => {
+  beforeAll(async () => {
+    await prepareSharedAuthStoreOwnership();
+  });
+
+  beforeEach(() => {
+    providerThinkingMocks.resolveProviderThinkingProfile.mockReset();
+    providerThinkingMocks.resolveProviderThinkingProfile.mockImplementation(
+      ({ provider, context }) => {
+        if (provider !== "openai") {
+          return undefined;
+        }
+        const base = ["off", "minimal", "low", "medium", "high"] as const;
+        const levels =
+          context.modelId === "gpt-5.5"
+            ? ([...base, "xhigh"] as const)
+            : context.modelId === "gpt-5.6-luna"
+              ? context.agentRuntime === "openclaw"
+                ? ([...base, "max", "ultra"] as const)
+                : ([...base, "max"] as const)
+              : undefined;
+        return levels && { levels: levels.map((id) => ({ id })) };
+      },
+    );
+  });
+
   afterEach(() => {
-    resetProviderAuthAliasMapCacheForTest();
+    acpSessionMetaMocks.readAcpSessionMetaForEntryAsync.mockReset();
+    clearPluginMetadataLifecycleCaches();
     resetPluginRuntimeStateForTest();
   });
 
-  test("archives and restores sessions without retaining a pin", async () => {
-    const archived = expectPatchOk(
-      await runPatch({
-        store: mainStoreEntry({ pinnedAt: 10 }),
-        patch: { key: MAIN_SESSION_KEY, archived: true },
-      }),
-    );
-    expect(archived.archivedAt).toEqual(expect.any(Number));
-    expect(archived.pinnedAt).toBeUndefined();
-
-    const restored = expectPatchOk(
-      await runPatch({
-        store: mainStoreEntry({ archivedAt: archived.archivedAt }),
-        patch: { key: MAIN_SESSION_KEY, archived: false },
-      }),
-    );
-    expect(restored.archivedAt).toBeUndefined();
+  test("keeps a custom SVG icon through store normalization, unrelated patches, and clearing", async () => {
+    using defaults = vi.spyOn(modelSelection, "resolveDefaultModelForAgent");
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>';
+    const icon = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+    const store = mainStoreEntry({ label: "Night watch", color: "purple" });
+    const patch = async (fields: { icon?: string | null; label?: string }) =>
+      runPatch({ store, ...fields });
+    const entry = expectPatchOk(await patch({ icon: svg }));
+    expect(entry).toMatchObject({ icon, color: "purple" });
+    store[MAIN_SESSION_KEY] = projectCanonicalSessionEntryShape({ ...entry });
+    expect(expectPatchOk(await patch({ label: "Updated night watch" }))).toMatchObject({ icon });
+    expectPatchError(await patch({ icon: "https://example.com/icon.svg" }), "icon must be");
+    expect(store[MAIN_SESSION_KEY].icon).toBe(icon);
+    expect(expectPatchOk(await patch({ icon: null })).icon).toBeUndefined();
+    expect(store[MAIN_SESSION_KEY].color).toBe("purple");
+    expect(defaults).not.toHaveBeenCalled();
   });
 
-  test("pins active sessions and rejects pinned archived sessions", async () => {
-    const pinned = expectPatchOk(
-      await runPatch({ patch: { key: MAIN_SESSION_KEY, pinned: true } }),
-    );
+  test("keeps manual renames independent of automatic device-label writes and clears", async () => {
+    const key = "agent:main:node-1234567890ab";
+    const autoLabel = "OpenClaw App · Pixel · 1234567890ab";
+    const label = "OpenClaw App · Release planning · 1234567890ab";
+    const store: Record<string, SessionEntry> = {};
+    const patch = async (fields: { label?: string | null; autoLabel?: string | null }) =>
+      await patchOk({ store, storeKey: key, ...fields });
+
+    expect(await patch({ autoLabel })).toMatchObject({ autoLabel });
+    await patch({ label });
+    expect(await patch({ autoLabel: "Updated device" })).toMatchObject({
+      label,
+      autoLabel: "Updated device",
+    });
+    const cleared = await patch({ label: null });
+    expect(cleared.label).toBeUndefined();
+    expect(cleared.autoLabel).toBe("Updated device");
+    expect((await patch({ autoLabel: null })).autoLabel).toBeUndefined();
+
+    store.other = { sessionId: "other", updatedAt: 1, label: autoLabel, autoLabel };
+    expect(await patch({ autoLabel })).toMatchObject({ autoLabel });
+  });
+
+  test.each([false, true])("patches harness sessions only when existing=%s", async (existing) => {
+    const key = "agent:main:harness:codex:supervision:session";
+    const store: Record<string, SessionEntry> = existing
+      ? {
+          [key]: {
+            sessionId: "harness-session",
+            updatedAt: 1,
+            agentHarnessId: "codex",
+            modelSelectionLocked: true,
+          },
+        }
+      : {};
+
+    const result = await runPatch({ store, storeKey: key, label: "kept" });
+    if (!existing) {
+      expectPatchError(result, AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE);
+      expect(store[key]).toBeUndefined();
+      return;
+    }
+    const entry = expectPatchOk(result);
+    expect(entry.label).toBe("kept");
+    expect(store[key]).toMatchObject({
+      sessionId: "harness-session",
+      label: "kept",
+      agentHarnessId: "codex",
+      modelSelectionLocked: true,
+    });
+  });
+
+  test.each([undefined, { type: "human" as const, id: "profile-ada", label: "Ada" }])(
+    "attributes the archive transition and clears attribution on restore: %j",
+    async (archivedBy) => {
+      const archived = await patchOk({
+        mainEntry: { pinnedAt: 10 },
+        archived: true,
+        expectedSessionId: "sess",
+        archivedBy,
+      });
+      expect(archived.archivedAt).toEqual(expect.any(Number));
+      expect(archived.archivedBy).toEqual(archivedBy);
+      expect(archived.archiveReason).toBe("manual");
+      expect(archived.pinnedAt).toBeUndefined();
+
+      const idempotent = await patchOk({
+        mainEntry: {
+          archivedAt: archived.archivedAt,
+          archivedBy,
+          archiveReason: "manual",
+        },
+        archived: true,
+        expectedSessionId: "sess",
+        archivedBy: { type: "human", id: "profile-bob", label: "Bob" },
+      });
+      expect(idempotent.archivedAt).toBe(archived.archivedAt);
+      expect(idempotent.archivedBy).toEqual(archivedBy);
+      expect(idempotent.archiveReason).toBe("manual");
+
+      const restored = await patchOk({
+        store: { [MAIN_SESSION_KEY]: idempotent },
+        archived: false,
+        expectedSessionId: "sess",
+      });
+      expect([restored.archivedAt, restored.archivedBy, restored.archiveReason]).toEqual([
+        undefined,
+        undefined,
+        undefined,
+      ]);
+    },
+  );
+
+  const childPinError = "cannot pin a child session; pin its parent session instead";
+  test.each<[string, Partial<SessionEntry>, boolean, string?]>([
+    [MAIN_SESSION_KEY, {}, false],
+    [MAIN_SESSION_KEY, { archivedAt: 10 }, true, "restore it first"],
+    [
+      "agent:main:dashboard:child",
+      { pinnedAt: 10, spawnedBy: MAIN_SESSION_KEY },
+      true,
+      childPinError,
+    ],
+    [
+      "agent:main:dashboard:child",
+      { pinnedAt: 10, parentSessionKey: "agent:main:dashboard:parent" },
+      true,
+      childPinError,
+    ],
+    ["agent:main:subagent:child", { pinnedAt: 10 }, true, childPinError],
+    ["agent:main:dashboard:root", { spawnedBy: "  ", parentSessionKey: "  " }, true],
+    ["agent:main:dashboard:work", { parentSessionKey: MAIN_SESSION_KEY }, true],
+  ])("validates pin eligibility on %s with %j", async (key, fields, existing, error) => {
+    const result = await runPatch({
+      storeKey: key,
+      store: existing ? { [key]: { sessionId: "session", updatedAt: 1, ...fields } } : {},
+      pinned: true,
+    });
+    if (error) {
+      expectPatchError(result, error);
+    } else {
+      expect(expectPatchOk(result).pinnedAt).toEqual(expect.any(Number));
+    }
+  });
+
+  test.each([{ pinned: false }, { label: "Child task" }] as const)(
+    "clears stale child pins on a metadata or unpin patch: %j",
+    async (patch) => {
+      const key = "agent:main:dashboard:child";
+      const updated = await patchOk({
+        storeKey: key,
+        store: {
+          [key]: { sessionId: "child", updatedAt: 1, pinnedAt: 10, spawnedBy: MAIN_SESSION_KEY },
+        },
+        ...patch,
+      });
+      expect(updated.pinnedAt).toBeUndefined();
+    },
+  );
+
+  test("preserves existing pins on Home-parented sessions through metadata patches", async () => {
+    const key = "agent:main:dashboard:work";
+    const updated = await patchOk({
+      storeKey: key,
+      store: {
+        [key]: {
+          sessionId: "work",
+          updatedAt: 1,
+          pinnedAt: 10,
+          parentSessionKey: MAIN_SESSION_KEY,
+        },
+      },
+      label: "Work session",
+    });
+    expect(updated.pinnedAt).toBe(10);
+  });
+
+  test("marks archived sessions unread and clears the marker when read", async () => {
+    const store = mainStoreEntry({
+      archivedAt: 10,
+      lastReadAt: 20,
+      agentStatus: { note: "Waiting", attention: "hand", expiresAt: Date.now() + 60_000 },
+    });
+    const unread = await patchOk({ store, unread: true });
+    expect(unread.archivedAt).toBe(10);
+    expect(unread.lastReadAt).toBe(20);
+    expect(unread.markedUnreadAt).toEqual(expect.any(Number));
+
+    const read = await patchOk({ store, unread: false });
+    expect(read.archivedAt).toBe(10);
+    expect(read.lastReadAt).toEqual(expect.any(Number));
+    expect(read.lastReadAt).toBeGreaterThanOrEqual(unread.markedUnreadAt ?? 0);
+    expect(read.markedUnreadAt).toBeUndefined();
+    expect(read.agentStatus).toBeUndefined();
+  });
+
+  test("commits read and unread marks without ageing the session row", async () => {
+    const store = mainStoreEntry({
+      markedUnreadAt: 40,
+      agentStatus: { note: "Waiting", attention: "hand", expiresAt: Date.now() + 60_000 },
+    });
+
+    const read = await patchOk({ store, unread: false, expectedMarkedUnreadAt: 40 });
+    expect(read.updatedAt).toBe(1);
+    expect(read.lastReadAt).toEqual(expect.any(Number));
+    expect(read.markedUnreadAt).toBeUndefined();
+    expect(read.agentStatus).toBeUndefined();
+
+    const marked = await patchOk({ store, unread: true });
+    expect(marked.updatedAt).toBe(1);
+    expect(marked.markedUnreadAt).toEqual(expect.any(Number));
+
+    const pinned = await patchOk({
+      mainEntry: { markedUnreadAt: 40 },
+      pinned: true,
+      unread: false,
+    });
     expect(pinned.pinnedAt).toEqual(expect.any(Number));
+    expect(pinned.updatedAt).toBeGreaterThan(1);
+  });
+
+  test("commits an icon or color change without ageing the session row", async () => {
+    const store = mainStoreEntry({ sessionId: "sess-icon" });
+
+    const iconed = await patchOk({ store, icon: "✅", expectedSessionId: "sess-icon" });
+    expect(iconed.icon).toBe("✅");
+    expect(iconed.updatedAt).toBe(1);
+
+    const cleared = await patchOk({ store, icon: null, color: null });
+    expect(cleared.icon).toBeUndefined();
+    expect(cleared.updatedAt).toBe(1);
+
+    const renamed = await patchOk({ store, icon: "🐛", label: "Waiting" });
+    expect(renamed.icon).toBe("🐛");
+    expect(renamed.updatedAt).toBeGreaterThan(1);
+  });
+
+  test("stores sanitized agent status with attention and a bounded TTL", async () => {
+    const before = Date.now();
+    const entry = await patchOk({
+      mainEntry: {},
+      statusNote: "  Blocked:\n need the staging password  ",
+      attention: "key",
+    });
+    expect(entry.agentStatus).toMatchObject({
+      note: "Blocked: need the staging password",
+      attention: "key",
+    });
+    expect(entry.agentStatus?.expiresAt).toBeGreaterThanOrEqual(before + 30 * 60_000);
+    expect(entry.agentStatus?.expiresAt).toBeLessThanOrEqual(Date.now() + 30 * 60_000);
 
     expectPatchError(
-      await runPatch({
-        store: mainStoreEntry({ archivedAt: 10 }),
-        patch: { key: MAIN_SESSION_KEY, pinned: true },
-      }),
-      "restore it first",
+      await runPatch({ mainEntry: {}, statusNote: "Waiting", ttlMinutes: 121 }),
+      "use 1-120",
     );
   });
 
-  test("persists thinkingLevel=off (does not clear)", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: { key: MAIN_SESSION_KEY, thinkingLevel: "off" },
-      }),
-    );
-    expect(entry.thinkingLevel).toBe("off");
+  test("clears the whole agent status explicitly", async () => {
+    const entry = await patchOk({
+      mainEntry: {
+        agentStatus: { note: "Waiting", attention: "flag", expiresAt: Date.now() + 60_000 },
+      },
+      attention: null,
+    });
+    expect(entry.agentStatus).toBeUndefined();
   });
 
-  test("clears thinkingLevel when patch sets null", async () => {
-    const store: Record<string, SessionEntry> = {
-      [MAIN_SESSION_KEY]: { thinkingLevel: "low" } as SessionEntry,
-    };
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, thinkingLevel: null },
-      }),
-    );
-    expect(entry.thinkingLevel).toBeUndefined();
-  });
-
-  test("persists responseUsage=off (does not clear)", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: { key: MAIN_SESSION_KEY, responseUsage: "off" },
-      }),
-    );
-    // Explicit off must persist so a configured messages.responseUsage default
-    // cannot re-enable the footer the user turned off.
-    expect(entry.responseUsage).toBe("off");
-  });
-
-  test("clears responseUsage when patch sets null", async () => {
-    const store: Record<string, SessionEntry> = {
-      [MAIN_SESSION_KEY]: { responseUsage: "tokens" } as SessionEntry,
-    };
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, responseUsage: null },
-      }),
-    );
-    expect(entry.responseUsage).toBeUndefined();
-  });
-
-  test("persists reasoningLevel=off (does not clear)", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: { key: MAIN_SESSION_KEY, reasoningLevel: "off" },
-      }),
-    );
-    expect(entry.reasoningLevel).toBe("off");
-  });
-
-  test("clears reasoningLevel when patch sets null", async () => {
-    const store: Record<string, SessionEntry> = {
-      [MAIN_SESSION_KEY]: { reasoningLevel: "stream" } as SessionEntry,
-    };
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, reasoningLevel: null },
-      }),
-    );
-    expect(entry.reasoningLevel).toBeUndefined();
-  });
-
-  test("persists fastMode=false (does not clear)", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: { key: MAIN_SESSION_KEY, fastMode: false },
-      }),
-    );
-    expect(entry.fastMode).toBe(false);
-  });
-
-  test("persists fastMode=true", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: { key: MAIN_SESSION_KEY, fastMode: true },
-      }),
-    );
-    expect(entry.fastMode).toBe(true);
-  });
+  test.each(["thinkingLevel", "contextWindow", "elevatedLevel"] as const)(
+    "clears %s without loading the catalog",
+    async (field) => {
+      const store = mainStoreEntry({
+        ...(field === "elevatedLevel" ? { sessionId: undefined } : {}),
+        thinkingLevel: "low",
+        contextWindow: "extended",
+        elevatedLevel: "off",
+      });
+      const loadGatewayModelCatalog = vi.fn(async () => {
+        throw new Error("Catalog must not be needed for a clear");
+      });
+      const entry = await patchOk({ store, [field]: null, loadGatewayModelCatalog });
+      expect(entry[field]).toBeUndefined();
+      expect(loadGatewayModelCatalog).not.toHaveBeenCalled();
+    },
+  );
 
   test("recreates partial rows without dropping session settings", async () => {
     const store: Record<string, SessionEntry> = {
@@ -344,16 +559,12 @@ describe("gateway sessions patch", () => {
         label: "Stale Session",
         sendPolicy: "deny",
         modelOverride: OPENAI_GPT_ID,
+        liveModelSwitchPending: true,
         responseUsage: "tokens",
         parentSessionKey: "agent:main:main",
       } as SessionEntry,
     };
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, fastMode: true },
-      }),
-    );
+    const entry = await patchOk({ store, fastMode: true });
 
     expect(entry.sessionId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
@@ -362,243 +573,347 @@ describe("gateway sessions patch", () => {
     expect(entry.label).toBeUndefined();
     expect(entry.sendPolicy).toBe("deny");
     expect(entry.modelOverride).toBe(OPENAI_GPT_ID);
+    expect(entry.liveModelSwitchPending).toBeUndefined();
     expect(entry.responseUsage).toBe("tokens");
     expect(entry.parentSessionKey).toBe("agent:main:main");
     expect(entry.fastMode).toBe(true);
   });
 
-  test("persists, trims, and clears category", async () => {
-    const store = mainStoreEntry({});
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, category: "  Research  " },
-      }),
-    );
-    expect(entry.category).toBe("Research");
+  test.each([
+    { field: "category", raw: "  Research  ", normalized: "Research" },
+    { field: "color", raw: "  Blue ", normalized: "blue" },
+    { field: "verboseLevel", raw: "  EVERYTHING  ", normalized: "full" },
+    { field: "traceLevel", raw: "  UNFILTERED  ", normalized: "raw" },
+  ] as const)("normalizes and clears $field", async ({ field, raw, normalized }) => {
+    const entry = await patchOk({ mainEntry: {}, [field]: raw });
+    expect(entry[field]).toBe(normalized);
 
-    const cleared = expectPatchOk(
-      await runPatch({
-        store: mainStoreEntry({ category: "Research" }),
-        patch: { key: MAIN_SESSION_KEY, category: null },
-      }),
-    );
-    expect(cleared.category).toBeUndefined();
+    const cleared = await patchOk({ mainEntry: { [field]: normalized }, [field]: null });
+    expect(cleared[field]).toBeUndefined();
   });
 
-  test("allows duplicate categories across sessions", async () => {
-    const store: Record<string, SessionEntry> = {
-      ...mainStoreEntry({}),
-      "agent:main:discord:channel:123": {
-        sessionId: "other",
-        updatedAt: 1,
-        category: "Research",
-      } as SessionEntry,
-    };
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, category: "Research" },
-      }),
-    );
-    expect(entry.category).toBe("Research");
-  });
-
-  test("rejects empty category", async () => {
-    expectPatchError(
-      await runPatch({
-        store: mainStoreEntry({}),
-        patch: { key: MAIN_SESSION_KEY, category: "   " },
-      }),
-      "invalid category: empty",
-    );
-  });
-
-  test("clears fastMode when patch sets null", async () => {
-    const store = mainStoreEntry({ fastMode: true });
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, fastMode: null },
-      }),
-    );
-    expect(entry.fastMode).toBeUndefined();
-  });
-
-  test("sets fastMode to auto", async () => {
+  test.each(["ultrafast"] as const)("sets fastMode to %s", async (fastMode) => {
     const store: Record<string, SessionEntry> = {
       [MAIN_SESSION_KEY]: {} as SessionEntry,
     };
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, fastMode: "auto" },
-      }),
-    );
+    const entry = await patchOk({ store, fastMode });
 
-    expect(entry.fastMode).toBe("auto");
+    expect(entry.fastMode).toBe(fastMode);
   });
 
-  test("persists verboseLevel=full", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: { key: MAIN_SESSION_KEY, verboseLevel: "full" },
-      }),
-    );
-    expect(entry.verboseLevel).toBe("full");
-  });
-
-  test("rejects invalid verboseLevel values with all valid choices in the error", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, verboseLevel: "maybe" },
+  test("sets, replaces, clears, and normalizes tool overrides", async () => {
+    const store = mainStoreEntry({});
+    const set = await patchOk({
+      store,
+      toolOverrides: {
+        mcpServers: { zeta: false, alpha: true },
+        mcpToolsDeny: { zeta: [], alpha: ["write", "read", "write"] },
+        skills: {},
+        webSearch: true,
+      },
     });
-    expectPatchError(result, 'invalid verboseLevel (use "on"|"off"|"full")');
-  });
+    expect(set.toolOverrides).toEqual({
+      mcpServers: { alpha: true, zeta: false },
+      mcpToolsDeny: { alpha: ["read", "write"] },
+      webSearch: true,
+    });
 
-  test("persists elevatedLevel=off (does not clear)", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: { key: MAIN_SESSION_KEY, elevatedLevel: "off" },
-      }),
-    );
-    expect(entry.elevatedLevel).toBe("off");
-  });
+    const replaced = await patchOk({ store, toolOverrides: { skills: { release: false } } });
+    expect(replaced.toolOverrides).toEqual({ skills: { release: false } });
 
-  test("persists elevatedLevel=on", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: { key: MAIN_SESSION_KEY, elevatedLevel: "on" },
-      }),
-    );
-    expect(entry.elevatedLevel).toBe("on");
-  });
+    const normalizedEmpty = await patchOk({ store, toolOverrides: { mcpToolsDeny: { docs: [] } } });
+    expect(normalizedEmpty.toolOverrides).toBeUndefined();
 
-  test("clears elevatedLevel when patch sets null", async () => {
-    const store: Record<string, SessionEntry> = {
-      [MAIN_SESSION_KEY]: { elevatedLevel: "off" } as SessionEntry,
+    store[MAIN_SESSION_KEY] = {
+      ...normalizedEmpty,
+      toolOverrides: { webSearch: false },
     };
-    const entry = expectPatchOk(
-      await runPatch({
-        store,
-        patch: { key: MAIN_SESSION_KEY, elevatedLevel: null },
-      }),
-    );
-    expect(entry.elevatedLevel).toBeUndefined();
+    const cleared = await patchOk({ store, toolOverrides: null });
+    expect(cleared.toolOverrides).toBeUndefined();
   });
 
-  test("rejects invalid elevatedLevel values", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, elevatedLevel: "maybe" },
-    });
-    expectPatchError(result, "invalid elevatedLevel");
-  });
+  test.each([
+    { patch: { verboseLevel: "maybe" }, error: 'invalid verboseLevel (use "on"|"off"|"full")' },
+    { patch: { traceLevel: "maybe" }, error: 'invalid traceLevel (use "on"|"off"|"raw")' },
+    {
+      patch: { verboseLevel: "maybe", traceLevel: "maybe" },
+      error: 'invalid verboseLevel (use "on"|"off"|"full")',
+    },
+    { patch: { elevatedLevel: "maybe" }, error: "invalid elevatedLevel" },
+    {
+      patch: { color: "crimson" },
+      error: "color must be one of: red, blue, green, yellow, purple, orange, pink, cyan",
+    },
+    { patch: { inheritedToolDeny: ["exec"] }, error: "inheritedToolDeny is only supported" },
+    {
+      patch: { inheritedToolPolicyVersion: 1 },
+      error: "inheritedToolPolicyVersion is only supported",
+    },
+    { patch: { inheritedToolAllow: ["read"] }, error: "inheritedToolAllow is only supported" },
+    { patch: { execHost: "edge" }, error: "invalid execHost" },
+    { patch: { sendPolicy: "ask" as unknown as "allow" }, error: "invalid sendPolicy" },
+    {
+      patch: { groupActivation: "never" as unknown as "mention" },
+      error: "invalid groupActivation",
+    },
+  ] satisfies { patch: Omit<ApplySessionsPatchArgs["patch"], "key">; error: string }[])(
+    "rejects $patch: $error",
+    async ({ patch, error }) => {
+      const result = await runPatch({ ...patch });
+      expectPatchError(result, error);
+    },
+  );
 
-  test("preserves same-provider auth overrides when model patch changes", async () => {
-    const store = mainAuthOverrideStore({
-      authProfileOverride: "anthropic:default",
-      authProfileOverrideCompactionCount: 3,
-    });
-    const entry = await applyMainModelPatch({
-      store,
-      model: ANTHROPIC_SONNET_MODEL,
-      catalogRefs: [ANTHROPIC_SONNET_MODEL],
-    });
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expectAuthOverride(entry, { profile: "anthropic:default", compactionCount: 3 });
-  });
+  const anthropicSelection = {
+    model: ANTHROPIC_SONNET_MODEL,
+    provider: "anthropic",
+    modelId: ANTHROPIC_SONNET_ID,
+  };
 
-  test("preserves auth overrides for provider-auth aliases when model patch changes", async () => {
-    const store = mainStoreEntry({
-      sessionId: "sess-alias",
-      providerOverride: "byteplus",
-      modelOverride: "seedance-1-0-lite-t2v-250428",
-      authProfileOverride: "byteplus:work",
-      authProfileOverrideSource: "user",
-      authProfileOverrideCompactionCount: 2,
-    });
-    const entry = await applyMainModelPatch({
-      store,
+  test.each([
+    {
+      name: "provider auth alias",
+      overrides: {
+        providerOverride: "byteplus",
+        modelOverride: "seedance-1-0-lite-t2v-250428",
+        authProfileOverride: "byteplus:work",
+        authProfileOverrideSource: "user",
+        authProfileOverrideCompactionCount: 2,
+      },
       model: "byteplus-plan/ark-code-latest",
-      catalogRefs: ["byteplus-plan/ark-code-latest"],
-    });
-    expectModelSelection(entry, "byteplus-plan", "ark-code-latest");
-    expectAuthOverride(entry, { profile: "byteplus:work", compactionCount: 2 });
-  });
-
-  test("preserves unprefixed auth overrides when existing provider matches model patch", async () => {
-    const store = mainAuthOverrideStore({
-      sessionId: "sess-unprefixed-same-provider",
-      authProfileOverride: "work",
-      authProfileOverrideCompactionCount: 4,
-    });
-    const entry = await applyMainModelPatch({
-      store,
-      model: ANTHROPIC_SONNET_MODEL,
-      catalogRefs: [ANTHROPIC_SONNET_MODEL],
-    });
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expectAuthOverride(entry, { profile: "work", compactionCount: 4 });
-  });
-
-  test("preserves unprefixed auth overrides when existing provider is the default", async () => {
-    const store = mainStoreEntry({
-      sessionId: "sess-unprefixed-default-provider",
-      authProfileOverride: "work",
-      authProfileOverrideSource: "user",
-      authProfileOverrideCompactionCount: 4,
-    });
-    const entry = await applyMainModelPatch({
-      cfg: {
-        agents: {
-          defaults: {
-            model: { primary: `anthropic/${ANTHROPIC_OPUS_ID}` },
-          },
-        },
-      } as OpenClawConfig,
-      store,
-      model: ANTHROPIC_SONNET_MODEL,
-      catalogRefs: [ANTHROPIC_SONNET_MODEL],
-    });
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expectAuthOverride(entry, { profile: "work", compactionCount: 4 });
-  });
-
-  test("clears unprefixed auth overrides when model patch changes provider", async () => {
-    await expectProviderChangeClearsAuthOverride(
-      mainAuthOverrideStore({
-        sessionId: "sess-unprefixed-provider-change",
+      provider: "byteplus-plan",
+      modelId: "ark-code-latest",
+      providerAuthMetadataSnapshot: BYTEPLUS_PROVIDER_AUTH_METADATA_SNAPSHOT,
+      expected: { profile: "byteplus:work", compactionCount: 2 },
+    },
+    {
+      name: "unprefixed default provider",
+      overrides: {
+        authProfileOverride: "work",
+        authProfileOverrideSource: "user",
+        authProfileOverrideCompactionCount: 4,
+        providerOverride: undefined,
+        modelOverride: undefined,
+      },
+      cfg: modelConfig(`anthropic/${ANTHROPIC_OPUS_ID}`) satisfies OpenClawConfig,
+      ...anthropicSelection,
+      expected: { profile: "work", compactionCount: 4 },
+    },
+    {
+      name: "unprefixed provider change",
+      overrides: {
         authProfileOverride: "work",
         authProfileOverrideCompactionCount: 4,
-      }),
-    );
+      },
+      model: OPENAI_GPT_MODEL,
+      provider: "openai",
+      modelId: OPENAI_GPT_ID,
+      expected: { profile: undefined },
+    },
+  ] satisfies {
+    name: string;
+    overrides: Partial<SessionEntry>;
+    model: string;
+    provider: string;
+    modelId: string;
+    expected: Parameters<typeof expectAuthOverride>[1];
+    cfg?: OpenClawConfig;
+    providerAuthMetadataSnapshot?: ProviderAuthMetadataSnapshot;
+  }[])("preserves only compatible auth overrides: $name", async (scenario) => {
+    const entry = await applyMainModelPatch({
+      ...scenario,
+      store: mainAuthOverrideStore(scenario.overrides),
+      catalogRefs: [scenario.model],
+    });
+    expectModelSelection(entry, scenario.provider, scenario.modelId);
+    expectAuthOverride(entry, scenario.expected);
   });
 
-  test("clears provider-prefixed auth overrides when model patch changes provider", async () => {
-    await expectProviderChangeClearsAuthOverride(
-      mainAuthOverrideStore({
-        sessionId: "sess-provider-change",
-        authProfileOverride: "anthropic:default",
-        authProfileOverrideCompactionCount: 3,
-      }),
-    );
-  });
-
-  test("marks explicit model patches as pending live model switches", async () => {
+  test.each([
+    { name: "change", model: ANTHROPIC_SONNET_MODEL },
+    { name: "reset", model: null },
+  ])("rejects locked model $name patches before catalog loading", async ({ model }) => {
     const store = mainStoreEntry({
-      sessionId: "sess-live",
+      sessionId: "sess-model-locked",
       providerOverride: "openai",
       modelOverride: OPENAI_GPT_ID,
+      modelSelectionLocked: true,
     });
-    const entry = await applyMainModelPatch({
+    const before = { ...store[MAIN_SESSION_KEY] };
+    const loadGatewayModelCatalog = vi.fn(loadCatalog(ANTHROPIC_SONNET_MODEL));
+
+    const result = await runPatch({
       store,
       cfg: createAllowlistedAnthropicModelCfg(),
-      model: ANTHROPIC_SONNET_MODEL,
-      catalogRefs: [OPENAI_GPT_MODEL, ANTHROPIC_SONNET_MODEL],
+      model,
+      loadGatewayModelCatalog,
     });
 
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expect(entry.liveModelSwitchPending).toBe(true);
+    expectPatchError(result, MODEL_SELECTION_LOCKED_MESSAGE);
+    expect(loadGatewayModelCatalog).not.toHaveBeenCalled();
+    expect(store[MAIN_SESSION_KEY]).toEqual(before);
   });
+
+  test.each(["fresh", "placeholder", "existing"] as const)(
+    "queues model switches only for existing sessions (%s)",
+    async (sessionState) => {
+      const store =
+        sessionState === "fresh"
+          ? undefined
+          : mainStoreEntry({
+              sessionId: sessionState === "existing" ? "sess-live" : undefined,
+              providerOverride: "openai",
+              modelOverride: OPENAI_GPT_ID,
+              modelFallback: {
+                prevModel: OPENAI_GPT_ID,
+                prevProvider: "openai",
+                ts: 1,
+                source: "agent-patch",
+              },
+            });
+      const entry = await applyMainModelPatch({
+        store,
+        cfg: createAllowlistedAnthropicModelCfg(),
+        model: ANTHROPIC_SONNET_MODEL,
+        catalogRefs: [OPENAI_GPT_MODEL, ANTHROPIC_SONNET_MODEL],
+      });
+
+      expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
+      expect(entry.liveModelSwitchPending).toBe(sessionState === "existing" ? true : undefined);
+      expect(entry.modelFallback).toBeUndefined();
+    },
+  );
+
+  test("snapshots prior selection atomically and retains it across consecutive agent patches", async () => {
+    const cfg = createAllowlistedAnthropicModelCfg();
+    cfg.agents!.defaults!.models![ANTHROPIC_OPUS_MODEL] = { alias: "opus" };
+    const store = mainStoreEntry({
+      providerOverride: "openai",
+      modelOverride: OPENAI_GPT_ID,
+      modelOverrideSource: "auto",
+      modelOverrideFallbackOriginProvider: "openai",
+      modelOverrideFallbackOriginModel: "gpt-primary",
+      authProfileOverride: "openai:good",
+      authProfileOverrideSource: "user",
+      thinkingLevel: "high",
+      fastMode: "ultrafast",
+    });
+    const entry = await withAgentSessionModelPatchOrigin(
+      async () =>
+        await applyMainModelPatch({
+          store,
+          cfg,
+          model: ANTHROPIC_SONNET_MODEL,
+          catalogRefs: [OPENAI_GPT_MODEL, ANTHROPIC_SONNET_MODEL],
+        }),
+    );
+
+    expect(entry.modelFallback).toMatchObject({
+      prevModel: OPENAI_GPT_ID,
+      prevProvider: "openai",
+      prevModelOverrideSource: "auto",
+      prevModelOverrideFallbackOriginProvider: "openai",
+      prevModelOverrideFallbackOriginModel: "gpt-primary",
+      prevAuthProfileOverride: "openai:good",
+      prevThinkingLevel: "high",
+      prevFastMode: "ultrafast",
+      source: "agent-patch",
+    });
+    expect(entry.fastMode).toBeUndefined();
+    const firstMarker = entry.modelFallback;
+
+    const second = await withAgentSessionModelPatchOrigin(
+      async () =>
+        await applyMainModelPatch({
+          store: { [MAIN_SESSION_KEY]: entry },
+          cfg,
+          model: ANTHROPIC_OPUS_MODEL,
+          catalogRefs: [OPENAI_GPT_MODEL, ANTHROPIC_SONNET_MODEL, ANTHROPIC_OPUS_MODEL],
+        }),
+    );
+
+    expect(second.modelFallback).toMatchObject({
+      prevModel: OPENAI_GPT_ID,
+      prevProvider: "openai",
+    });
+    expect(second.modelFallback?.ts).toBeGreaterThan(firstMarker?.ts ?? 0);
+  });
+
+  test.each([
+    { patch: { thinkingLevel: "low" }, thinking: "low", context: "extended" },
+    { patch: { contextWindow: null }, thinking: "high", context: undefined },
+    {
+      patch: { contextWindow: null, thinkingLevel: null },
+      thinking: undefined,
+      context: undefined,
+    },
+  ] as const)(
+    "realigns rollback metadata without mutating its input: $patch",
+    async ({ patch, thinking, context }) => {
+      const store = mainStoreEntry({
+        modelOverride: ANTHROPIC_SONNET_ID,
+        providerOverride: "anthropic",
+        thinkingLevel: "high",
+        contextWindow: "extended",
+        modelFallback: {
+          prevModel: OPENAI_GPT_ID,
+          prevProvider: "openai",
+          prevThinkingLevel: "high",
+          prevContextWindow: "extended",
+          ts: 1,
+          source: "agent-patch",
+        },
+      });
+      const input = Object.freeze(store[MAIN_SESSION_KEY]!);
+      const before = structuredClone(input);
+      const entry = await patchOk({ store, ...patch });
+      expect(entry.thinkingLevel).toBe(thinking);
+      expect(entry.contextWindow).toBe(context);
+      if (!thinking) {
+        expect(entry.modelFallback).not.toHaveProperty("prevThinkingLevel");
+      }
+      if (!context) {
+        expect(entry.modelFallback).not.toHaveProperty("prevContextWindow");
+      }
+      expect(entry.modelFallback?.prevThinkingLevel).toBe(thinking);
+      expect(entry.modelFallback?.prevContextWindow).toBe(context);
+      expect(entry.modelFallback).toMatchObject({
+        prevModel: OPENAI_GPT_ID,
+        prevProvider: "openai",
+        preferencePatchTs: {
+          ...("thinkingLevel" in patch ? { thinkingLevel: 1 } : {}),
+          ...("contextWindow" in patch ? { contextWindow: 1 } : {}),
+        },
+        ts: 1,
+        source: "agent-patch",
+      });
+      expect(input).toEqual(before);
+    },
+  );
+
+  test.each([false, "ultrafast", null] as const)(
+    "keeps the previous model's speed separate from a pending speed edit: %s",
+    async (fastMode) => {
+      const store = mainStoreEntry({
+        fastMode: true,
+        modelFallback: {
+          source: "agent-patch",
+          ts: 1,
+          prevModel: OPENAI_GPT_ID,
+          prevProvider: "openai",
+          prevThinkingLevel: "high",
+          prevFastMode: true,
+        },
+      });
+      const entry = await patchOk({ store, fastMode });
+      expect(entry.modelFallback).toMatchObject({
+        prevFastMode: true,
+        prevThinkingLevel: "high",
+        ts: 1,
+      });
+      expect(entry.fastMode).toBe(fastMode ?? undefined);
+    },
+  );
 
   test("clears pending live model switches for model reset patches", async () => {
     const store = mainStoreEntry({
@@ -608,452 +923,619 @@ describe("gateway sessions patch", () => {
       modelOverrideSource: "user",
       liveModelSwitchPending: true,
     });
-    const entry = await applyMainModelPatch({
+    const loadGatewayModelCatalog = vi.fn(async () => {
+      throw new Error("Catalog must not be needed for an unqualified reset");
+    });
+    const entry = await patchOk({
       store,
       cfg: createAllowlistedAnthropicModelCfg(),
       model: null,
+      loadGatewayModelCatalog,
     });
 
     expectModelSelection(entry, undefined, undefined);
-    expect(entry.modelOverrideSource).toBeUndefined();
+    expect(entry.modelOverrideSource).toBe("default");
     expect(entry.liveModelSwitchPending).toBeUndefined();
+    expect(loadGatewayModelCatalog).not.toHaveBeenCalled();
   });
 
   test.each([
-    {
-      name: "accepts explicit allowlisted provider/model refs from sessions.patch",
-      catalog: [
-        { provider: "anthropic", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
-        { provider: "anthropic", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.5" },
-      ],
-    },
-    {
-      name: "accepts explicit allowlisted refs absent from bundled catalog",
-      catalog: [
-        { provider: "anthropic", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.5" },
-        { provider: "openai", id: "gpt-5.4", name: "GPT-5.2" },
-      ],
-    },
-  ])("$name", async ({ catalog }) => {
-    const entry = expectPatchOk(
-      await runPatch({
-        cfg: createAllowlistedAnthropicModelCfg(),
-        patch: { key: MAIN_SESSION_KEY, model: ANTHROPIC_SONNET_MODEL },
-        loadGatewayModelCatalog: async () => catalog,
+    { model: ANTHROPIC_SONNET_MODEL, expected: "ultrafast" },
+    { model: ANTHROPIC_OPUS_MODEL, expected: undefined },
+    { model: ANTHROPIC_OPUS_MODEL, explicit: false, expected: false },
+  ] as const)("scopes a saved speed to the selected model: %j", async (row) => {
+    const entry = await patchOk({
+      mainEntry: {
+        providerOverride: "anthropic",
+        modelOverride: ANTHROPIC_SONNET_ID,
+        fastMode: "ultrafast",
+      },
+      cfg: modelConfig(ANTHROPIC_SONNET_MODEL, {
+        models: { [ANTHROPIC_SONNET_MODEL]: {}, [ANTHROPIC_OPUS_MODEL]: {} },
       }),
-    );
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
+      loadGatewayModelCatalog: async () => [
+        catalogEntry(ANTHROPIC_SONNET_MODEL),
+        catalogEntry(ANTHROPIC_OPUS_MODEL),
+      ],
+      model: row.model,
+      ...("explicit" in row ? { fastMode: row.explicit } : {}),
+    });
+    expect(entry.fastMode).toBe(row.expected);
   });
 
-  test("persists provider-qualified aliases without cross-provider collisions", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        cfg: {
-          agents: {
-            defaults: {
-              model: { primary: OPENAI_GPT_MODEL },
-              models: {
-                "lmstudio-moe/qwen3.6-35b-a3b": { alias: "Local" },
-                "lmstudio-dense/qwen3.6-27b": { alias: "Local" },
-              },
-            },
-          },
-        } as OpenClawConfig,
-        patch: { key: MAIN_SESSION_KEY, model: "lmstudio-moe/Local" },
-        loadGatewayModelCatalog: loadCatalog(
-          "lmstudio-moe/qwen3.6-35b-a3b",
-          "lmstudio-dense/qwen3.6-27b",
-        ),
-      }),
-    );
+  test.each([true, false])(
+    "model reset revalidates retained selections once (context supported: %s)",
+    async (supported) => {
+      const loadGatewayModelCatalog = vi.fn(async () => [
+        {
+          ...catalogEntry(ANTHROPIC_SONNET_MODEL),
+          reasoning: true,
+          contextWindows: supported
+            ? [{ id: "extended", label: "Extended", contextWindow: 200_000 }]
+            : [],
+        },
+      ]);
+      const entry = await patchOk({
+        cfg: agentConfig({ model: ANTHROPIC_SONNET_MODEL }),
+        mainEntry: {
+          providerOverride: "anthropic",
+          modelOverride: ANTHROPIC_OPUS_ID,
+          thinkingLevel: "high",
+          contextWindow: "extended",
+        },
+        model: null,
+        loadGatewayModelCatalog,
+      });
+      expectModelSelection(entry, undefined, undefined);
+      expect(entry.thinkingLevel).toBe("high");
+      expect(entry.contextWindow).toBe(supported ? "extended" : undefined);
+      expect(loadGatewayModelCatalog).toHaveBeenCalledOnce();
+    },
+  );
 
-    expectModelSelection(entry, "lmstudio-moe", "qwen3.6-35b-a3b");
+  test("one catalog prepares a combined model, thinking, and context-window patch", async () => {
+    const loadGatewayModelCatalog = vi.fn(async () => [
+      {
+        ...catalogEntry(ANTHROPIC_SONNET_MODEL),
+        reasoning: true,
+        contextWindows: [{ id: "extended", label: "Extended", contextWindow: 200_000 }],
+      },
+    ]);
+    const entry = await patchOk({
+      cfg: createAllowlistedAnthropicModelCfg(),
+      mainEntry: {},
+      model: ANTHROPIC_SONNET_MODEL,
+      thinkingLevel: "high",
+      contextWindow: "extended",
+      loadGatewayModelCatalog,
+    });
+    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
+    expect(entry).toMatchObject({ thinkingLevel: "high", contextWindow: "extended" });
+    expect(loadGatewayModelCatalog).toHaveBeenCalledOnce();
+  });
+
+  test.each([
+    { patch: { category: "" }, message: "invalid category" },
+    { patch: { model: "" }, message: "invalid model: empty" },
+  ])(
+    "preserves early validation before catalog preparation: $message",
+    async ({ patch, message }) => {
+      const loadGatewayModelCatalog = vi.fn(async () => {
+        throw new Error("Catalog failure must not replace early validation");
+      });
+      const store = mainStoreEntry({ label: "Original" });
+      expectPatchError(
+        await runPatch({ store, contextWindow: "extended", ...patch, loadGatewayModelCatalog }),
+        message,
+      );
+      expect(loadGatewayModelCatalog).not.toHaveBeenCalled();
+      expect(store[MAIN_SESSION_KEY]).toEqual({
+        sessionId: "sess",
+        updatedAt: 1,
+        label: "Original",
+      });
+    },
+  );
+
+  test.each([
+    { name: "explicit allowlist", agentPolicy: undefined },
+    { name: "unrestricted default policy", agentPolicy: false },
+    { name: "unrestricted agent policy", agentPolicy: true },
+  ])("accepts uncataloged refs: $name", async ({ agentPolicy }) => {
+    const explicitAllowlist = agentPolicy === undefined;
+    const cfg = explicitAllowlist
+      ? createAllowlistedAnthropicModelCfg()
+      : (agentConfig(
+          {
+            model: { primary: "synthetic/primary" },
+            modelPolicy: { allow: agentPolicy ? ["synthetic/primary"] : [] },
+          },
+          { main: agentPolicy ? { modelPolicy: { allow: [] } } : {} },
+        ) satisfies OpenClawConfig);
+    const key = explicitAllowlist ? MAIN_SESSION_KEY : "global";
+    const entry = await patchOk({
+      cfg,
+      storeKey: key,
+      model: explicitAllowlist ? ANTHROPIC_SONNET_MODEL : "synthetic/uncataloged",
+      loadGatewayModelCatalog: loadCatalog(...(explicitAllowlist ? [OPENAI_GPT_MODEL] : [])),
+    });
+    expectModelSelection(
+      entry,
+      explicitAllowlist ? "anthropic" : "synthetic",
+      explicitAllowlist ? ANTHROPIC_SONNET_ID : "uncataloged",
+    );
     expect(entry.modelOverrideSource).toBe("user");
   });
 
-  test("sets spawnDepth for subagent sessions", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        storeKey: "agent:main:subagent:child",
-        patch: { key: "agent:main:subagent:child", spawnDepth: 2 },
-      }),
-    );
-    expect(entry.spawnDepth).toBe(2);
-  });
-
-  test("validates thinking patches with live catalog reasoning metadata", async () => {
-    const registry = createEmptyPluginRegistry();
-    registry.providers.push({
-      pluginId: "ollama",
-      source: "test",
-      provider: {
-        id: "ollama",
-        label: "Ollama",
-        auth: [],
-        resolveThinkingProfile: ({ reasoning }) => ({
-          levels:
-            reasoning === true
-              ? [{ id: "off" }, { id: "low" }, { id: "medium" }, { id: "high" }, { id: "max" }]
-              : [{ id: "off" }],
-          defaultLevel: "off",
-        }),
-      },
+  test("enforces the default agent policy without an explicit agent or qualified key", async () => {
+    const key = "global";
+    const existing: SessionEntry = { sessionId: "default-policy", updatedAt: 1, label: "Original" };
+    const store = { [key]: existing };
+    const result = await runPatch({
+      cfg: agentConfig(
+        { model: "synthetic/primary", modelPolicy: { allow: [] } },
+        { main: { modelPolicy: { allow: ["synthetic/allowed"] } } },
+      ),
+      store,
+      storeKey: key,
+      model: "synthetic/outside",
+      label: "Changed",
+      loadGatewayModelCatalog: loadCatalog("synthetic/allowed", "synthetic/outside"),
     });
-    setActivePluginRegistry(registry);
 
-    const entry = expectPatchOk(
-      await runPatch({
-        cfg: {
-          agents: {
-            defaults: {
-              model: { primary: "ollama/qwen3:0.6b" },
-            },
-          },
-        } as OpenClawConfig,
-        patch: {
-          key: MAIN_SESSION_KEY,
-          thinkingLevel: "medium",
-        },
-        loadGatewayModelCatalog: async () => [
-          {
-            provider: "ollama",
-            id: "qwen3:0.6b",
-            name: "qwen3:0.6b",
-            reasoning: true,
-          },
-        ],
-      }),
-    );
-
-    expect(entry.thinkingLevel).toBe("medium");
+    expectPatchError(result, "model not allowed: synthetic/outside");
+    expect(store[key]).toEqual(existing);
   });
 
-  test("accepts xhigh thinking patches from configured catalog compat", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        cfg: {
-          agents: {
-            defaults: {
-              model: { primary: "gmn/gpt-5.4" },
-            },
+  test.each(["fresh", "placeholder", "existing"] as const)(
+    "validates context-window initialization without queuing fresh-session switches (%s)",
+    async (sessionState) => {
+      const cfg = modelConfig("claude-cli/claude-fable-5");
+      const loadGatewayModelCatalog = async () => [
+        catalogEntry("claude-cli/claude-fable-5", {
+          name: "Claude Fable 5",
+          contextWindow: 1_000_000,
+          contextWindows: [
+            { id: "200k", label: "200K", contextWindow: 200_000 },
+            { id: "1m", label: "1M", contextWindow: 1_000_000 },
+          ],
+          contextWindowDefault: "1m",
+        }),
+      ];
+
+      const entry = await patchOk({
+        cfg,
+        store:
+          sessionState === "fresh"
+            ? undefined
+            : mainStoreEntry({
+                sessionId: sessionState === "existing" ? "sess-context" : undefined,
+                contextBudgetStatus: contextBudgetStatusFixture(),
+              }),
+        contextWindow: "200k",
+        loadGatewayModelCatalog,
+      });
+      expect(entry.contextWindow).toBe("200k");
+      expect(entry.contextBudgetStatus).toBeUndefined();
+      expect(entry.liveModelSwitchPending).toBe(sessionState === "existing" ? true : undefined);
+
+      const invalid = await runPatch({ cfg, contextWindow: "2m", loadGatewayModelCatalog });
+      expectPatchError(invalid, 'contextWindow "2m" is not supported');
+    },
+  );
+
+  test("rejects thinking levels forbidden by the concrete runtime policy", async () => {
+    providerThinkingMocks.resolveProviderThinkingProfile.mockImplementation(({ provider }) =>
+      provider === "claude-cli"
+        ? { levels: [{ id: "off" }], defaultLevel: "off" }
+        : {
+            levels: [{ id: "minimal" }, { id: "medium" }, { id: "adaptive" }],
+            defaultLevel: "adaptive",
+            preserveWhenCatalogReasoningFalse: true,
           },
-        } as OpenClawConfig,
-        patch: {
-          key: MAIN_SESSION_KEY,
-          thinkingLevel: "xhigh",
-        },
-        loadGatewayModelCatalog: async () => [
-          {
-            provider: "gmn",
-            id: "gpt-5.4",
-            name: "GPT 5.4 via GMN",
-            reasoning: true,
-            compat: { supportedReasoningEfforts: ["low", "medium", "high", "xhigh"] },
-          },
-        ],
-      }),
     );
 
+    const result = await runPatch({
+      cfg: modelConfig("anthropic/claude-mythos-5"),
+      thinkingLevel: "medium",
+      loadGatewayModelCatalog: async () => [
+        catalogEntry("anthropic/claude-mythos-5", {
+          name: "Claude Mythos 5",
+          reasoning: false,
+          thinkingPolicyProvider: "claude-cli",
+        }),
+      ],
+    });
+
+    expectPatchError(result, 'thinkingLevel "medium" is not supported');
+  });
+
+  test("accepts a thinking level supported only by the active fallback", async () => {
+    const selectedModel = "gmn/gpt-5.4";
+    const activeModel = "openai/gpt-5.5";
+    const entry = await patchOk({
+      cfg: modelConfig(selectedModel),
+      mainEntry: { fallbackNotice: { kind: "active", selectedModel, activeModel } },
+      thinkingLevel: "xhigh",
+      loadGatewayModelCatalog: loadCatalog(selectedModel, activeModel),
+    });
     expect(entry.thinkingLevel).toBe("xhigh");
   });
 
   test("validates global patches against the selected agent", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        cfg: {
-          agents: {
-            list: [
-              {
-                id: "main",
-                default: true,
-                model: { primary: "gmn/gpt-5.4" },
-              },
-              {
-                id: "work",
-                model: { primary: "openai/gpt-5.5" },
-              },
-            ],
-          },
-        } as OpenClawConfig,
-        storeKey: "global",
-        agentId: "work",
-        patch: {
-          key: "global",
-          thinkingLevel: "xhigh",
+    const entry = await patchOk({
+      cfg: agentConfig(undefined, {
+        main: {
+          model: { primary: "gmn/gpt-5.4" },
         },
-        loadGatewayModelCatalog: async () => [],
-      }),
-    );
+        work: {
+          model: { primary: "openai/gpt-5.5" },
+        },
+      }) as OpenClawConfig,
+      storeKey: "global",
+      agentId: "work",
+      thinkingLevel: "xhigh",
+      loadGatewayModelCatalog: async () => [],
+    });
 
     expect(entry.thinkingLevel).toBe("xhigh");
   });
 
-  test("accepts xhigh thinking patches from bundled startup-lazy provider policy without catalog", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        cfg: {
-          agents: {
-            defaults: {
-              model: { primary: "openai/gpt-5.5" },
-            },
-          },
-        } as OpenClawConfig,
-        patch: {
-          key: MAIN_SESSION_KEY,
-          thinkingLevel: "xhigh",
-        },
+  test.each(["codex", "openclaw"] as const)(
+    "saves Persistent only on an eligible %s route",
+    async (id) => {
+      const ref = "openai/gpt-6.3-astra";
+      const cfg = modelConfig(ref, { models: { [ref]: { agentRuntime: { id } } } });
+      const row = catalogEntry(ref, {
+        api: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+        reasoning: true,
+        compat:
+          id === "codex"
+            ? { supportedReasoningEfforts: ["medium", "persistent"] }
+            : { thinkingLevels: ["medium", "persistent"] },
+      });
+      const patch = { cfg, thinkingLevel: "PERSISTENT" };
+      const entry = await patchOk({ ...patch, loadGatewayModelCatalog: async () => [row] });
+      expect(entry.thinkingLevel).toBe("persistent");
+      const rejected = await runPatch({
+        ...patch,
+        loadGatewayModelCatalog: async () => [
+          { ...row, compat: { supportedReasoningEfforts: ["medium"] } },
+        ],
+      });
+      expectPatchError(rejected, 'thinkingLevel "persistent" is not supported');
+    },
+  );
+
+  test.each(["configured", "session"] as const)(
+    "validates Ultra with the %s runtime override",
+    async (source) => {
+      const entry = await patchOk({
+        cfg: modelConfig("openai/gpt-5.6-luna", {
+          models:
+            source === "configured"
+              ? {
+                  "openai/gpt-5.6-luna": { agentRuntime: { id: "openclaw" } },
+                }
+              : undefined,
+        }),
+        store:
+          source === "session"
+            ? mainStoreEntry({
+                agentRuntimeOverride: "openclaw",
+                agentHarnessId: "codex",
+              })
+            : undefined,
+        thinkingLevel: "ultra",
         loadGatewayModelCatalog: async () => [],
-      }),
-    );
+      });
 
-    expect(entry.thinkingLevel).toBe("xhigh");
-  });
+      expect(entry.thinkingLevel).toBe("ultra");
+    },
+  );
 
-  test("sets spawnedBy for ACP sessions", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        storeKey: "agent:main:acp:child",
-        patch: {
-          key: "agent:main:acp:child",
-          spawnedBy: "agent:main:main",
+  test("preserves stored Ultra when a model patch selects Codex Luna", async () => {
+    const entry = await patchOk({
+      cfg: modelConfig("openai/gpt-5.6-sol", {
+        models: {
+          "openai/gpt-5.6-luna": { agentRuntime: { id: "codex" } },
         },
       }),
-    );
-    expect(entry.spawnedBy).toBe("agent:main:main");
+      mainEntry: { thinkingLevel: "ultra" },
+      model: "openai/gpt-5.6-luna",
+      loadGatewayModelCatalog: loadCatalog("openai/gpt-5.6-sol", "openai/gpt-5.6-luna"),
+    });
+
+    expect(entry.thinkingLevel).toBe("ultra");
   });
 
-  test("sets spawnedWorkspaceDir for subagent sessions", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        storeKey: "agent:main:subagent:child",
-        patch: {
-          key: "agent:main:subagent:child",
-          spawnedWorkspaceDir: "/tmp/subagent-workspace",
+  test("clearing a runtime pin preserves supported thinking and invalidates derived context", async () => {
+    const entry = await patchOk({
+      cfg: agentConfig({ model: "openai/gpt-5.6-luna" }),
+      mainEntry: {
+        agentRuntimeOverride: "openclaw",
+        thinkingLevel: "ultra",
+        contextTokens: 1000,
+      },
+      agentRuntime: null,
+      loadGatewayModelCatalog: loadCatalog("openai/gpt-5.6-luna"),
+    });
+    expect(entry).toMatchObject({ thinkingLevel: "ultra", liveModelSwitchPending: true });
+    expect(entry).not.toHaveProperty("agentRuntimeOverride");
+    expect(entry).not.toHaveProperty("contextTokens");
+  });
+
+  test.each([null, "openclaw"])(
+    "retains locked model and runtime ownership (%s)",
+    async (agentRuntime) => {
+      const store = mainStoreEntry({ modelSelectionLocked: true, agentRuntimeOverride: "codex" });
+      expectPatchError(
+        await runPatch({
+          store,
+          agentRuntime,
+          ...(agentRuntime ? { model: "openai/gpt-5.6-sol" } : {}),
+        }),
+        MODEL_SELECTION_LOCKED_MESSAGE,
+      );
+      expect(store[MAIN_SESSION_KEY]?.agentRuntimeOverride).toBe("codex");
+    },
+  );
+
+  test("does not persist a misleading runtime pin on an ACP-owned session", async () => {
+    acpSessionMetaMocks.readAcpSessionMetaForEntryAsync.mockResolvedValue({
+      backend: "codex",
+      agent: "main",
+      state: "idle",
+    });
+    expectPatchError(
+      await runPatch({ mainEntry: {}, agentRuntime: null }),
+      "owned by this ACP session",
+    );
+  });
+
+  test("uses ACP backend metadata on canonical agent keys for thinking validation", async () => {
+    acpSessionMetaMocks.readAcpSessionMetaForEntryAsync.mockResolvedValue({
+      backend: "codex",
+      agent: "main",
+      runtimeSessionName: MAIN_SESSION_KEY,
+      mode: "persistent",
+      state: "idle",
+      lastActivityAt: 1,
+    });
+
+    const result = await runPatch({
+      cfg: modelConfig("openai/gpt-5.6-luna", {
+        models: {
+          "openai/gpt-5.6-luna": { agentRuntime: { id: "openclaw" } },
         },
       }),
-    );
-    expect(entry.spawnedWorkspaceDir).toBe("/tmp/subagent-workspace");
+      mainEntry: {},
+      thinkingLevel: "xhigh",
+      loadGatewayModelCatalog: async () => [],
+    });
+
+    expectPatchError(result, 'thinkingLevel "xhigh" is not supported');
+    expect(acpSessionMetaMocks.readAcpSessionMetaForEntryAsync).toHaveBeenCalledWith({
+      sessionKey: MAIN_SESSION_KEY,
+      agentId: "main",
+      entry: expect.objectContaining({ sessionId: "sess" }),
+    });
   });
 
-  test("sets spawnDepth for ACP sessions", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        storeKey: "agent:main:acp:child",
-        patch: { key: "agent:main:acp:child", spawnDepth: 2 },
-      }),
-    );
-    expect(entry.spawnDepth).toBe(2);
+  test("preserves an incompatible stored thinkingLevel without loading the catalog for unrelated patches", async () => {
+    const loadGatewayModelCatalog = vi.fn(async () => [
+      catalogEntry("synthetic/plain", { reasoning: false }),
+    ]);
+    const entry = await patchOk({
+      cfg: modelConfig("synthetic/plain"),
+      mainEntry: { thinkingLevel: "max" },
+      label: "new label",
+      loadGatewayModelCatalog,
+    });
+
+    expect(loadGatewayModelCatalog).not.toHaveBeenCalled();
+    expect(entry).toMatchObject({ label: "new label", thinkingLevel: "max" });
   });
 
-  test("sets inheritedToolDeny for ACP sessions", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        storeKey: "agent:main:acp:child",
-        patch: { key: "agent:main:acp:child", inheritedToolDeny: ["bash", "read", "bash"] },
-      }),
-    );
-    expect(entry.inheritedToolDeny).toEqual(["exec", "read"]);
-  });
+  test.each([
+    {
+      field: "completionOwnerSessionKey",
+      value: "agent:main:main",
+      replacement: "agent:main:discord:direct:bob",
+      error: "completionOwnerSessionKey cannot be changed once set",
+    },
+    {
+      field: "inheritedToolPolicyVersion",
+      value: 1,
+      replacement: null,
+      error: "inheritedToolPolicyVersion cannot be cleared once set",
+    },
+  ] as const)(
+    "sets immutable $field for ACP sessions",
+    async ({ field, value, replacement, error }) => {
+      const entry = await patchOk({ storeKey: "agent:main:acp:child", [field]: value });
+      expect(entry[field]).toBe(value);
 
-  test("sets inheritedToolAllow for ACP sessions", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
+      const result = await runPatch({
         storeKey: "agent:main:acp:child",
-        patch: {
-          key: "agent:main:acp:child",
-          inheritedToolAllow: ["sessions_spawn", "read", "sessions_spawn"],
-        },
-      }),
-    );
-    expect(entry.inheritedToolAllow).toEqual(["sessions_spawn", "read"]);
+        store: { "agent:main:acp:child": entry },
+        [field]: replacement,
+      });
+      expectPatchError(result, error);
+    },
+  );
+
+  test.each([
+    { field: "inheritedToolDeny", input: ["bash", "read", "bash"], expected: ["exec", "read"] },
+    {
+      field: "inheritedToolAllow",
+      input: ["sessions_spawn", "read", "sessions_spawn"],
+      expected: ["sessions_spawn", "read"],
+    },
+  ] as const)("normalizes $field for ACP sessions", async ({ field, input, expected }) => {
+    const entry = await patchOk({ storeKey: "agent:main:acp:child", [field]: [...input] });
+    expect(entry[field]).toEqual(expected);
   });
 
   test("preserves inheritedToolDeny entries beyond large configured lists", async () => {
     const configuredDeny = Array.from({ length: 150 }, (_, index) => `custom_${index}`);
-    const entry = expectPatchOk(
-      await runPatch({
-        storeKey: "agent:main:subagent:child",
-        patch: {
-          key: "agent:main:subagent:child",
-          inheritedToolDeny: [...configuredDeny, "exec"],
-        },
-      }),
-    );
+    const entry = await patchOk({
+      storeKey: "agent:main:subagent:child",
+      inheritedToolDeny: [...configuredDeny, "exec"],
+    });
     expect(entry.inheritedToolDeny).toHaveLength(151);
     expect(entry.inheritedToolDeny?.at(-1)).toBe("exec");
   });
 
-  test("rejects spawnDepth on non-subagent sessions", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, spawnDepth: 1 },
-    });
-    expectPatchError(result, "spawnDepth is only supported");
-  });
-
-  test("rejects spawnedWorkspaceDir on non-subagent sessions", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, spawnedWorkspaceDir: "/tmp/nope" },
-    });
-    expectPatchError(result, "spawnedWorkspaceDir is only supported");
-  });
-
-  test("rejects inheritedToolDeny on non-subagent sessions", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, inheritedToolDeny: ["exec"] },
-    });
-    expectPatchError(result, "inheritedToolDeny is only supported");
-  });
-
-  test("rejects inheritedToolAllow on non-subagent sessions", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, inheritedToolAllow: ["read"] },
-    });
-    expectPatchError(result, "inheritedToolAllow is only supported");
-  });
-
   test("normalizes exec/send/group patches", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        patch: {
-          key: MAIN_SESSION_KEY,
-          execHost: " AUTO ",
-          execSecurity: " ALLOWLIST ",
-          execAsk: " ON-MISS ",
-          execNode: " worker-1 ",
-          sendPolicy: "DENY" as unknown as "allow",
-          groupActivation: "Always" as unknown as "mention",
-        },
-      }),
-    );
+    const entry = await patchOk({
+      execHost: " AUTO ",
+      execNode: " worker-1 ",
+      sendPolicy: "DENY" as unknown as "allow",
+      groupActivation: "Always" as unknown as "mention",
+    });
     expect(entry.execHost).toBe("auto");
-    expect(entry.execSecurity).toBe("allowlist");
-    expect(entry.execAsk).toBe("on-miss");
     expect(entry.execNode).toBe("worker-1");
     expect(entry.sendPolicy).toBe("deny");
     expect(entry.groupActivation).toBe("always");
   });
 
-  test("rejects invalid execHost values", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, execHost: "edge" },
+  test("stores and clears the session permission mode", async () => {
+    const stored = await patchOk({
+      mainEntry: { sessionRoot: "/workspace/project" },
+      permissionMode: "workspace",
     });
-    expectPatchError(result, "invalid execHost");
+    expect(stored.permissionMode).toBe("workspace");
+    expect(stored.sessionRoot).toBe("/workspace/project");
+
+    const cleared = await patchOk({ store: { [MAIN_SESSION_KEY]: stored }, permissionMode: null });
+    expect(cleared.permissionMode).toBeUndefined();
+    expect(cleared.sessionRoot).toBe("/workspace/project");
   });
 
-  test("rejects invalid sendPolicy values", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, sendPolicy: "ask" as unknown as "allow" },
-    });
-    expectPatchError(result, "invalid sendPolicy");
+  test.each([{ execSecurity: null }, { execAsk: "always" }])(
+    "rejects retired session policy patch %j without writing",
+    async (retiredPatch) => {
+      for (const store of [
+        {},
+        mainStoreEntry({ label: "Original", permissionMode: "read-only" }),
+      ]) {
+        const before = structuredClone(store);
+        const result = await runPatch({
+          store,
+          label: "Changed",
+          permissionMode: "guarded",
+          ...retiredPatch,
+        });
+
+        expect(result).toMatchObject({
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message:
+              "execSecurity/execAsk are retired; set permissionMode (read-only|guarded|workspace|full) instead, or use /exec for this run only.",
+          },
+        });
+        expect(store).toEqual(before);
+      }
+    },
+  );
+
+  test.each([
+    { host: "node", node: "worker-2", expectedHost: "node", expectedNode: "worker-2" },
+    { host: "node", node: null, expectedHost: undefined, expectedNode: undefined },
+    { host: "gateway", node: null, expectedHost: "gateway", expectedNode: undefined },
+  ] as const)(
+    "clears node cwd when $host binding changes to $node",
+    async ({ host, node, expectedHost, expectedNode }) => {
+      const store = mainStoreEntry({
+        execHost: host,
+        execNode: "worker-1",
+        execCwd: "/workspace/on-worker-1",
+      });
+      const changed = await patchOk({ store, execNode: node });
+      expect(changed.execNode).toBe(expectedNode);
+      expect(changed.execCwd).toBeUndefined();
+      expect(changed.execHost).toBe(expectedHost);
+    },
+  );
+
+  test.each(
+    [
+      { source: "target agent primary", agentPrimaryModel: SUBAGENT_MODEL },
+      {
+        source: "target agent subagents.model",
+        agentPrimaryModel: ANTHROPIC_SONNET_MODEL,
+        agentSubagentModel: SUBAGENT_MODEL,
+      },
+      { source: "global subagents.model", defaultsSubagentModel: SUBAGENT_MODEL },
+    ].flatMap((config) => [
+      { ...config, allowModel: false },
+      { ...config, allowModel: true },
+    ]),
+  )("requires manual permission for $source (allowed: $allowModel)", async (config) => {
+    const cfg = makeKimiSubagentCfg(config);
+    const store: Record<string, SessionEntry> = {
+      [KIMI_SUBAGENT_KEY]: {
+        sessionId: "subagent-policy",
+        updatedAt: 1,
+        delivery: { kind: "none" },
+      },
+    };
+    const before = structuredClone(store);
+    const result = await applySubagentModelPatch(cfg, store);
+    if (!config.allowModel) {
+      expectPatchError(result, "model not allowed");
+      expect(store).toEqual(before);
+      return;
+    }
+    const entry = expectPatchOk(result);
+    if (config.agentPrimaryModel === SUBAGENT_MODEL) {
+      expectModelSelection(entry, undefined, undefined);
+      expect(entry.modelOverrideSource).toBe("default");
+      expect(entry.modelOverrideRouteResolution).toBeUndefined();
+    } else {
+      expectModelSelection(entry, "synthetic", "hf:moonshotai/Kimi-K2.7-Code");
+      expect(entry.modelOverrideSource).toBe("user");
+    }
   });
 
-  test("rejects invalid groupActivation values", async () => {
-    const result = await runPatch({
-      patch: { key: MAIN_SESSION_KEY, groupActivation: "never" as unknown as "mention" },
-    });
-    expectPatchError(result, "invalid groupActivation");
-  });
-
-  test("allows target agent own model for subagent session even when missing from global allowlist", async () => {
-    const cfg = makeKimiSubagentCfg({
-      agentPrimaryModel: SUBAGENT_MODEL,
-    });
-
-    const entry = await applySubagentModelPatch(cfg);
-    // Selected model matches the target agent default, so no override is stored.
-    expect(entry.providerOverride).toBeUndefined();
-    expect(entry.modelOverride).toBeUndefined();
-  });
-
-  test("allows target agent subagents.model for subagent session even when missing from global allowlist", async () => {
-    const cfg = makeKimiSubagentCfg({
-      agentPrimaryModel: ANTHROPIC_SONNET_MODEL,
-      agentSubagentModel: SUBAGENT_MODEL,
-    });
-
-    const entry = await applySubagentModelPatch(cfg);
-    expectModelSelection(entry, "synthetic", "hf:moonshotai/Kimi-K2.5");
-  });
-
-  test("allows global defaults.subagents.model for subagent session even when missing from global allowlist", async () => {
-    const cfg = makeKimiSubagentCfg({
-      defaultsSubagentModel: SUBAGENT_MODEL,
-    });
-
-    const entry = await applySubagentModelPatch(cfg);
-    expectModelSelection(entry, "synthetic", "hf:moonshotai/Kimi-K2.5");
-  });
-
-  test("persists trailing @profile suffix as authProfileOverride on model patch", async () => {
-    const entry = await applyMainModelPatch({
-      cfg: createAllowlistedAnthropicModelCfg(),
-      model: `${ANTHROPIC_SONNET_MODEL}@myprofile`,
-      catalogRefs: [ANTHROPIC_SONNET_MODEL],
-    });
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expectAuthOverride(entry, { profile: "myprofile" });
-    expect(entry.liveModelSwitchPending).toBe(true);
-  });
-
-  test("marks same-model @profile patches as pending live model switches", async () => {
-    const store = mainStoreEntry({
-      sessionId: "sess-live-profile-only",
-      providerOverride: "anthropic",
-      modelOverride: ANTHROPIC_SONNET_ID,
-      authProfileOverride: "oldprofile",
-      authProfileOverrideSource: "user",
-    });
+  test.each([
+    { profile: "newprofile", existing: true },
+    { profile: "openai:user@example.com", existing: false },
+  ])("persists @profile=$profile (existing=$existing)", async ({ profile, existing }) => {
+    using previousProfile = vi.spyOn(authStore, "prepareAuthProfileProvider");
+    const store = existing
+      ? mainStoreEntry({
+          providerOverride: "anthropic",
+          modelOverride: ANTHROPIC_SONNET_ID,
+          authProfileOverride: "oldprofile",
+          authProfileOverrideSource: "user",
+        })
+      : undefined;
     const entry = await applyMainModelPatch({
       store,
       cfg: createAllowlistedAnthropicModelCfg(),
-      model: `${ANTHROPIC_SONNET_MODEL}@newprofile`,
+      model: `${ANTHROPIC_SONNET_MODEL}@${profile}`,
       catalogRefs: [ANTHROPIC_SONNET_MODEL],
     });
     expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expectAuthOverride(entry, { profile: "newprofile" });
-    expect(entry.liveModelSwitchPending).toBe(true);
-  });
-
-  test("does not set authProfileOverride when profile suffix is missing", async () => {
-    const entry = await applyMainModelPatch({
-      cfg: createAllowlistedAnthropicModelCfg(),
-      model: ANTHROPIC_SONNET_MODEL,
-      catalogRefs: [ANTHROPIC_SONNET_MODEL],
-    });
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expectAuthOverride(entry, { profile: undefined });
-  });
-
-  test("persists full provider:profile authProfileOverride on model patch", async () => {
-    const entry = await applyMainModelPatch({
-      cfg: createAllowlistedAnthropicModelCfg(),
-      model: `${ANTHROPIC_SONNET_MODEL}@openai:user@example.com`,
-      catalogRefs: [ANTHROPIC_SONNET_MODEL],
-    });
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expectAuthOverride(entry, { profile: "openai:user@example.com" });
+    expectAuthOverride(entry, { profile });
+    expect(previousProfile).not.toHaveBeenCalled();
+    expect(entry.liveModelSwitchPending).toBe(existing ? true : undefined);
   });
 
   test("resolves bare allowlisted model ids before persisting @profile suffix", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        cfg: {
-          agents: {
-            defaults: {
-              model: { primary: "openai/gpt-5.4" },
-              models: {
-                "opencode-go/kimi-k2.6": {},
-              },
-            },
-          },
-        } as OpenClawConfig,
-        patch: { key: MAIN_SESSION_KEY, model: "kimi-k2.6@work" },
-        loadGatewayModelCatalog: async () => [
-          { provider: "openai", id: "gpt-5.4", name: "gpt-5.4" },
-          { provider: "opencode-go", id: "kimi-k2.6", name: "kimi-k2.6" },
-        ],
+    const entry = await patchOk({
+      cfg: modelConfig("openai/gpt-5.4", {
+        models: {
+          "opencode-go/kimi-k2.6": {},
+        },
       }),
-    );
+      model: "kimi-k2.6@work",
+      loadGatewayModelCatalog: loadCatalog(OPENAI_GPT_MODEL, "opencode-go/kimi-k2.6"),
+    });
     expect(entry.providerOverride).toBe("opencode-go");
     expect(entry.modelOverride).toBe("kimi-k2.6");
     expect(entry.authProfileOverride).toBe("work");

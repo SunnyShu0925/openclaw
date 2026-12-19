@@ -1,152 +1,80 @@
-// Discord plugin module implements tts behavior.
-import {
-  getTtsProvider,
-  resolveAgentDir,
-  resolveTtsConfig,
-  resolveTtsPrefsPath,
-  type ResolvedTtsConfig,
-} from "openclaw/plugin-sdk/agent-runtime";
 import type { OpenClawConfig, TtsConfig } from "openclaw/plugin-sdk/config-contracts";
-import { parseTtsDirectives } from "openclaw/plugin-sdk/speech";
-import { normalizeOptionalString, uniqueStrings } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { stripInlineDirectiveTagsForDisplay } from "openclaw/plugin-sdk/text-chunking";
+import { escapeRegExp } from "openclaw/plugin-sdk/text-utility-runtime";
 import { getDiscordRuntime } from "../runtime.js";
-import { sanitizeVoiceReplyTextForSpeech } from "./sanitize.js";
 
-type VoiceReplyAudioResult =
-  | {
-      status: "ok";
-      mode: "file";
-      audioPath: string;
-      speakText: string;
-    }
-  | {
-      status: "ok";
-      mode: "stream";
-      audioStream: ReadableStream<Uint8Array>;
-      release?: () => Promise<void>;
-      speakText: string;
-    }
-  | {
-      status: "empty";
-    }
-  | {
-      status: "failed";
-      error?: string;
-    };
-
-function mergeTtsConfig(base: TtsConfig, override?: TtsConfig): TtsConfig {
-  if (!override) {
-    return base;
-  }
-  const baseProviders = base.providers ?? {};
-  const overrideProviders = override.providers ?? {};
-  const mergedProviders = Object.fromEntries(
-    uniqueStrings([...Object.keys(baseProviders), ...Object.keys(overrideProviders)]).map(
-      (providerId) => {
-        const baseProvider = baseProviders[providerId] ?? {};
-        const overrideProvider = overrideProviders[providerId] ?? {};
-        return [
-          providerId,
-          {
-            ...baseProvider,
-            ...overrideProvider,
-          },
-        ];
-      },
-    ),
-  );
-  return {
-    ...base,
-    ...override,
-    modelOverrides: {
-      ...base.modelOverrides,
-      ...override.modelOverrides,
-    },
-    ...(Object.keys(mergedProviders).length === 0 ? {} : { providers: mergedProviders }),
-  };
-}
-
-function resolveVoiceTtsConfig(params: { cfg: OpenClawConfig; override?: TtsConfig }): {
-  cfg: OpenClawConfig;
-  resolved: ResolvedTtsConfig;
-} {
-  if (!params.override) {
-    return { cfg: params.cfg, resolved: resolveTtsConfig(params.cfg) };
-  }
-  const base = params.cfg.messages?.tts ?? {};
-  const merged = mergeTtsConfig(base, params.override);
-  const messages = params.cfg.messages ?? {};
-  const cfg = {
-    ...params.cfg,
-    messages: {
-      ...messages,
-      tts: merged,
-    },
-  };
-  return { cfg, resolved: resolveTtsConfig(cfg) };
-}
-
-export async function transcribeVoiceAudio(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  filePath: string;
-}): Promise<string | undefined> {
-  const result = await getDiscordRuntime().mediaUnderstanding.transcribeAudioFile({
-    filePath: params.filePath,
-    cfg: params.cfg,
-    agentDir: resolveAgentDir(params.cfg, params.agentId),
-    mime: "audio/wav",
-  });
-  return normalizeOptionalString(result.text);
-}
+const SPEECH_EMOJI_RE =
+  /(?:\p{Extended_Pictographic}(?:\uFE0F|\u200D|\p{Extended_Pictographic}|\p{Emoji_Modifier})*)+/gu;
 
 export async function synthesizeVoiceReplyAudio(params: {
   cfg: OpenClawConfig;
   override?: TtsConfig;
   replyText: string;
   speakerLabel: string;
-}): Promise<VoiceReplyAudioResult> {
-  const { cfg: ttsCfg, resolved: ttsConfig } = resolveVoiceTtsConfig({
+  buffered?: boolean;
+}) {
+  const runtime = getDiscordRuntime();
+  const prepared = await runtime.tts.prepareTtsRequest({
     cfg: params.cfg,
     override: params.override,
+    text: params.replyText,
   });
-  const directive = parseTtsDirectives(params.replyText, ttsConfig.modelOverrides, {
-    cfg: ttsCfg,
-    providerConfigs: ttsConfig.providerConfigs,
-    preferredProviderId: getTtsProvider(ttsConfig, resolveTtsPrefsPath(ttsConfig)),
-  });
+  const directive = prepared.directives;
   const rawSpeakText = directive.overrides.ttsText ?? directive.cleanedText.trim();
-  const speakText = sanitizeVoiceReplyTextForSpeech(rawSpeakText, params.speakerLabel);
-  if (!speakText) {
-    return { status: "empty" };
+  let cleaned = stripInlineDirectiveTagsForDisplay(rawSpeakText).text.trim();
+  if (!cleaned) {
+    return { status: "empty" as const };
   }
 
-  const runtime = getDiscordRuntime();
-  const streamResult = await runtime.tts.textToSpeechStream?.({
+  const label = params.speakerLabel?.trim();
+  if (label) {
+    const prefix = new RegExp(`^${escapeRegExp(label)}\\s*:\\s*`, "i");
+    cleaned = cleaned.replace(prefix, "").trim();
+  }
+
+  const speakText = cleaned
+    .replace(SPEECH_EMOJI_RE, " ")
+    .replace(/\s+([?!.,:;])/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/ *\n */g, "\n")
+    .trim();
+  if (!speakText) {
+    return { status: "empty" as const };
+  }
+  const request = {
     text: speakText,
-    cfg: ttsCfg,
+    cfg: prepared.cfg,
     channel: "discord",
     overrides: directive.overrides,
-    disableFallback: true,
-  });
+  };
+  const streamResult = params.buffered
+    ? undefined
+    : await runtime.tts.textToSpeechStream({ ...request, disableFallback: true });
   if (streamResult?.success && streamResult.audioStream) {
     return {
-      status: "ok",
-      mode: "stream",
+      status: "ok" as const,
+      mode: "stream" as const,
       audioStream: streamResult.audioStream,
       release: streamResult.release,
-      speakText,
     };
   }
+  const streamFailure =
+    streamResult?.success === false
+      ? streamResult.attempts?.findLast((attempt) => attempt.outcome === "failed")
+      : undefined;
 
-  const result = await runtime.tts.textToSpeech({
-    text: speakText,
-    cfg: ttsCfg,
-    channel: "discord",
-    overrides: directive.overrides,
-  });
+  const result = await runtime.tts.textToSpeech(request);
   if (!result.success || !result.audioPath) {
-    return { status: "failed", error: result.error ?? "unknown error" };
+    return { status: "failed" as const, error: result.error ?? "unknown error" };
   }
-  return { status: "ok", mode: "file", audioPath: result.audioPath, speakText };
+  return {
+    status: "ok" as const,
+    mode: "file" as const,
+    audioPath: result.audioPath,
+    ...(streamFailure
+      ? {
+          streamFailure: { provider: streamFailure.provider, reasonCode: streamFailure.reasonCode },
+        }
+      : {}),
+  };
 }

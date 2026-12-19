@@ -1,12 +1,3 @@
-/**
- * Minimal public surface we depend on from the Microsoft SDK types.
- *
- * Note: we intentionally avoid coupling to SDK classes with private members
- * (like TurnContext) in our own public signatures. The SDK's TS surface is also
- * stricter than what the runtime accepts (e.g. it allows plain activity-like
- * objects), so we model the minimal structural shape we rely on.
- */
-
 type MSTeamsActivity = {
   type: string;
   id?: string;
@@ -27,7 +18,7 @@ type MSTeamsActivity = {
   locale?: string;
   serviceUrl?: string;
   channelData?: {
-    team?: { id?: string; name?: string };
+    team?: { id?: string; aadGroupId?: string; name?: string };
     channel?: { id?: string; name?: string };
     tenant?: { id?: string };
     [key: string]: unknown;
@@ -44,18 +35,19 @@ type MSTeamsActivity = {
   name?: string;
   membersAdded?: Array<{ id?: string; name?: string }>;
   membersRemoved?: Array<{ id?: string; name?: string }>;
+  reactionsAdded?: Array<{ type?: string }>;
+  reactionsRemoved?: Array<{ type?: string }>;
   replyToId?: string;
   [key: string]: unknown;
 };
 
-/** Structural alias for ActivityParams — avoids tsgo resolution bugs with the bundled @microsoft/teams.api package. */
-export type MSTeamsActivityParams = { type?: string; [key: string]: unknown };
-/** Structural alias for ActivityLike. */
+type MSTeamsActivityParams = { type?: string; [key: string]: unknown };
 export type MSTeamsActivityLike = MSTeamsActivityParams | string;
 
-export type MSTeamsStreamer = {
+type MSTeamsStreamer = {
   emit(activity: MSTeamsActivityParams | string): void;
   update(text: string): void;
+  clearText(): void;
   close(): Promise<unknown>;
   readonly canceled: boolean;
 };
@@ -63,8 +55,7 @@ export type MSTeamsStreamer = {
 export type MSTeamsTurnContext = {
   activity: MSTeamsActivity;
   sendActivity: (activity: MSTeamsActivityLike) => Promise<unknown>;
-  sendActivities: (activities: Array<MSTeamsActivityParams>) => Promise<unknown>;
   updateActivity: (activity: MSTeamsActivityParams) => Promise<{ id?: string } | void>;
-  deleteActivity: (activityId: string) => Promise<void>;
+  getTeamDetails?: (teamId: string) => Promise<{ aadGroupId?: string }>;
   stream?: MSTeamsStreamer;
 };

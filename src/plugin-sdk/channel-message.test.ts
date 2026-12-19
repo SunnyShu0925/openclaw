@@ -1,63 +1,45 @@
-/**
- * Tests channel message helper behavior and mocked runtime interactions.
- */
-import { beforeAll, describe, expect, it, vi } from "vitest";
-import { defineChannelMessageAdapter as defineCoreChannelMessageAdapter } from "../channels/message/index.js";
-import { defineChannelMessageAdapter } from "./channel-outbound.js";
+import { describe, expect, it } from "vitest";
+import * as channelInbound from "./channel-inbound.js";
+import {
+  defineChannelMessageAdapter,
+  type ChannelMessageDurableFinalAdapter,
+} from "./channel-outbound.js";
+
+function dispatch(result: Parameters<typeof channelInbound.resolveInboundReplyDispatchCounts>[0]) {
+  return {
+    counts: channelInbound.resolveInboundReplyDispatchCounts(result),
+    visible: channelInbound.hasVisibleInboundReplyDispatch(result),
+    final: channelInbound.hasFinalInboundReplyDispatch(result),
+  };
+}
 
 describe("defineChannelMessageAdapter", () => {
-  const loadPluginSdkSubpaths = async () =>
-    await Promise.all([
-      import("openclaw/plugin-sdk/channel-outbound"),
-      import("openclaw/plugin-sdk/channel-message"),
-      import("openclaw/plugin-sdk/channel-message-runtime"),
-      import("openclaw/plugin-sdk/channel-reply-pipeline"),
-      import("openclaw/plugin-sdk/compat"),
-    ] as const);
-  let pluginSdkSubpaths: Awaited<ReturnType<typeof loadPluginSdkSubpaths>>;
-
-  beforeAll(async () => {
-    pluginSdkSubpaths = await loadPluginSdkSubpaths();
-  });
-
-  it("keeps new and legacy channel plugin SDK subpaths importable", async () => {
-    const [channelOutbound, channelMessage, channelMessageRuntime, channelReplyPipeline, compat] =
-      pluginSdkSubpaths;
-
-    expect(channelOutbound.createChannelMessageReplyPipeline).toBe(
-      channelReplyPipeline.createChannelReplyPipeline,
-    );
-    expect(channelMessage.createChannelMessageReplyPipeline).toBe(
-      channelOutbound.createChannelMessageReplyPipeline,
-    );
-    expect(channelMessage.createReplyPrefixOptions).toBe(
-      channelReplyPipeline.createReplyPrefixOptions,
-    );
-    expect(channelMessage.createTypingCallbacks).toBe(channelReplyPipeline.createTypingCallbacks);
-    expect(channelMessageRuntime.sendDurableMessageBatch).toBe(
-      channelMessage.sendDurableMessageBatch,
-    );
-    expect(channelMessageRuntime.withDurableMessageSendContext).toBe(
-      channelMessage.withDurableMessageSendContext,
-    );
-    expect(channelOutbound.defineChannelMessageAdapter).toBe(defineCoreChannelMessageAdapter);
-    expect(compat.createChannelReplyPipeline).toBe(channelReplyPipeline.createChannelReplyPipeline);
+  it("preserves legacy count-shaped dispatch projections", () => {
+    const legacyResult = {
+      queuedFinal: false,
+      counts: { tool: 1, block: 2, final: 1 },
+    };
+    expect(dispatch(legacyResult)).toEqual({
+      counts: { tool: 1, block: 2, final: 1 },
+      visible: true,
+      final: true,
+    });
+    const receiptResult = {
+      ...legacyResult,
+      queuedFinal: true,
+      settledReceipt: { anyVisibleDelivered: false, counts: {} },
+    };
+    expect(dispatch(receiptResult)).toEqual({
+      counts: { tool: 0, block: 0, final: 0 },
+      visible: false,
+      final: false,
+    });
   });
 
   it("defaults new message adapters to plugin-owned receive acknowledgement", () => {
     const adapter = defineChannelMessageAdapter({
       id: "demo",
       durableFinal: { capabilities: { text: true } },
-      send: {
-        text: vi.fn(async () => ({
-          receipt: {
-            primaryPlatformMessageId: "msg-1",
-            platformMessageIds: ["msg-1"],
-            parts: [],
-            sentAt: 123,
-          },
-        })),
-      },
     });
 
     expect(adapter.receive).toEqual({
@@ -74,10 +56,38 @@ describe("defineChannelMessageAdapter", () => {
         supportedAckPolicies: ["after_receive_record", "after_agent_dispatch"],
       },
     });
-
     expect(adapter.receive).toEqual({
       defaultAckPolicy: "after_agent_dispatch",
       supportedAckPolicies: ["after_receive_record", "after_agent_dispatch"],
+    });
+  });
+
+  it("exposes the synchronous deferred-delivery admission contract", () => {
+    const admitDeferredDelivery: NonNullable<
+      ChannelMessageDurableFinalAdapter["admitDeferredDelivery"]
+    > = (ctx) =>
+      ctx.phase === "recovery"
+        ? { status: "permanent_rejection", reason: "account no longer supports replay" }
+        : { status: "allowed" };
+    const adapter = defineChannelMessageAdapter({
+      id: "demo",
+      durableFinal: { admitDeferredDelivery },
+    });
+    const context = {
+      cfg: {},
+      channel: "demo",
+      to: "conversation-1",
+      accountId: "workspace-1",
+    } as Parameters<typeof admitDeferredDelivery>[0];
+
+    expect(adapter.durableFinal?.admitDeferredDelivery?.({ ...context, phase: "live" })).toEqual({
+      status: "allowed",
+    });
+    expect(
+      adapter.durableFinal?.admitDeferredDelivery?.({ ...context, phase: "recovery" }),
+    ).toEqual({
+      status: "permanent_rejection",
+      reason: "account no longer supports replay",
     });
   });
 });

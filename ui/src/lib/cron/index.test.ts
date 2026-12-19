@@ -1,1819 +1,636 @@
-// Control UI tests cover cron behavior.
-import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_CRON_FORM } from "../../lib/cron/index.ts";
+// @vitest-environment node
+import { expect, it, vi } from "vitest";
+import {
+  validateCronAddParams,
+  validateCronUpdateParams,
+} from "../../../../packages/gateway-protocol/src/index.js";
+import { createDeferred } from "../../../../test/helpers/promise.js";
+import { createRequireRecord } from "../../../../test/helpers/record.js";
+import type { CronJob, CronJobsListResult } from "../../api/types.ts";
+import { parseCronDurationMs } from "../../lib/cron/decimal.ts";
 import {
   addCronJob,
-  cancelCronEdit,
-  loadCronModelSuggestions,
+  getCronFeedback,
+  toggleCronJob,
   loadCronJobsPage,
-  loadCronRuns,
-  loadMoreCronRuns,
-  normalizeCronFormState,
-  runCronJob,
+  removeCronJob,
   startCronEdit,
   startCronClone,
-  updateCronJobsFilter,
-  validateCronForm,
-  type CronState,
 } from "../../lib/cron/index.ts";
+import type { CronState } from "../../lib/cron/types.ts";
+import {
+  DEFAULT_CRON_FORM,
+  createCronJob,
+  cronJobsListResponse as jobsPage,
+} from "../../test-helpers/cron.ts";
+import { createMethodRequest, createStateWithRequest as createState } from "./cron.test-support.ts";
 
-function createState(overrides: Partial<CronState> = {}): CronState {
-  return {
-    client: null,
-    connected: true,
-    cronLoading: false,
-    cronJobsLoadingMore: false,
-    cronJobsReloadPending: false,
-    cronJobsReloadPendingTableFilters: false,
-    cronJobs: [],
-    cronJobsTotal: 0,
-    cronJobsHasMore: false,
-    cronJobsNextOffset: null,
-    cronJobsLimit: 50,
-    cronJobsQuery: "",
-    cronJobsEnabledFilter: "all",
-    cronJobsScheduleKindFilter: "all",
-    cronJobsLastStatusFilter: "all",
-    cronJobsSortBy: "nextRunAtMs",
-    cronJobsSortDir: "asc",
-    cronStatus: null,
-    cronError: null,
-    cronForm: { ...DEFAULT_CRON_FORM },
-    cronFormCollapsed: false,
-    cronFieldErrors: {},
-    cronEditingJobId: null,
-    cronRunsJobId: null,
-    cronRunsLoadingMore: false,
-    cronRuns: [],
-    cronRunsTotal: 0,
-    cronRunsHasMore: false,
-    cronRunsNextOffset: null,
-    cronRunsLimit: 50,
-    cronRunsScope: "all",
-    cronRunsStatuses: [],
-    cronRunsDeliveryStatuses: [],
-    cronRunsStatusFilter: "all",
-    cronRunsQuery: "",
-    cronRunsSortDir: "desc",
-    cronBusy: false,
-    ...overrides,
-  };
+function requestFor(jobId: string, options: { existing?: boolean } = {}) {
+  const existingJob = createCronJob(jobId, "Existing job");
+  const jobs = options.existing ? [existingJob] : [];
+  return createMethodRequest({
+    "cron.add": { job: { id: jobId } },
+    "cron.update": existingJob,
+    "cron.list": jobsPage(jobs),
+    "cron.status": { enabled: true, jobs: jobs.length, nextWakeAtMs: null },
+  });
 }
 
-function findRequestCall(
-  calls: ReadonlyArray<readonly [method: string, payload?: unknown]>,
-  method: string,
-): readonly [method: string, payload?: unknown] {
-  const call = calls.find(([callMethod]) => callMethod === method);
+function newJob(jobId: string, form: Partial<CronState["cronForm"]> = {}) {
+  const request = requestFor(jobId);
+  const state = createState(request);
+  state.cronForm = { ...DEFAULT_CRON_FORM, name: jobId, payloadText: "run", ...form };
+  const submit = async () => {
+    const result = await addCronJob(state);
+    return { call: sent(request), result };
+  };
+  return { request, state, submit };
+}
+
+it.each(["imperative", "declarative"] as const)(
+  "preserves the successful create warning for %s results",
+  async (kind) => {
+    const { request, state, submit } = newJob("retention-warning");
+    const job = createCronJob("retention-warning", "Synthetic warning");
+    const warning = "Protected actions require a restartable operator grant";
+    request.mockResolvedValueOnce(
+      kind === "imperative" ? { ...job, warning } : { created: true, job, warning },
+    );
+    expect((await submit()).result).toEqual({ saved: true, jobId: job.id });
+    expect(state.cronNotice).toBe(warning);
+    expect(state.cronError).toBeNull();
+  },
+);
+
+it.each(["imperative", "declarative"] as const)(
+  "reports a saved automation's reauthorization requirement with any other %s warning",
+  async (kind) => {
+    const { request, state, submit } = newJob("creator-scheduled");
+    const job = createCronJob("creator-scheduled", "Check the garden", {
+      reauthorizationRequired: true,
+    });
+    const warning = "The delivery target is unavailable.";
+    request.mockResolvedValueOnce(
+      kind === "imperative" ? { ...job, warning } : { created: true, job, warning },
+    );
+
+    expect((await submit()).result).toEqual({ saved: true, jobId: job.id });
+    expect(state.cronNotice).toContain("Reauthorization required");
+    expect(state.cronNotice).toContain("creator’s authenticated turn in the original conversation");
+    expect(state.cronNotice).toContain(warning);
+    expect(state.cronError).toBeNull();
+  },
+);
+
+type Rejection = { form: Partial<CronState["cronForm"]>; field: string; error: string };
+
+function editJob(
+  job: CronJob,
+  request = requestFor(job.id, { existing: true }),
+  overrides: Partial<CronState> = {},
+) {
+  const state = createState(request, { cronJobs: [job], ...overrides });
+  startCronEdit(state, job);
+  const submit = async () => {
+    expect(await addCronJob(state)).toEqual({ saved: true, jobId: job.id });
+    const call = sent(request, "cron.update");
+    expect(validateCronUpdateParams(call)).toBe(true);
+    return call;
+  };
+  return { request, state, submit };
+}
+
+it("shows a successful edit warning only as feedback for the saved job", async () => {
+  const job = makeJob();
+  const { request, state, submit } = editJob(job);
+  const warning = "Some waiting webhook notices may not be delivered.";
+  request.mockResolvedValueOnce({ ...job, warning });
+  await submit();
+  expect(getCronFeedback(state, "cronNotice")).toBe(warning);
+  expect(state.cronEditingJob).not.toHaveProperty("warning");
+});
+
+function cloneJob(source: CronJob, overrides: Partial<CronState> = {}) {
+  const request = requestFor("clone");
+  const state = createState(request, {
+    cronJobs: [source],
+    cronAgentId: "main",
+    ...overrides,
+  });
+  startCronClone(state, source);
+  const submit = async () => {
+    expect(await addCronJob(state)).toEqual({ saved: true, jobId: "clone" });
+    const call = sent(request);
+    expect(validateCronAddParams(call)).toBe(true);
+    return call;
+  };
+  return { request, state, submit };
+}
+
+function editFields(stored: Partial<CronJob>, form: Partial<CronState["cronForm"]> = {}) {
+  const harness = editJob(makeJob(stored));
+  Object.assign(harness.state.cronForm, form);
+  return harness;
+}
+
+function agentPayload(overrides: Partial<Extract<CronJob["payload"], { kind: "agentTurn" }>> = {}) {
+  return { kind: "agentTurn", message: "run", ...overrides } as const;
+}
+
+function makeJob(overrides: Partial<CronJob> = {}) {
+  return createCronJob("job", "Job", overrides);
+}
+
+function revisionConflict() {
+  return Object.assign(new Error("cron job definition changed"), {
+    details: { code: "CRON_JOB_CHANGED" },
+  });
+}
+
+const requireRecord = createRequireRecord("record", "expected-label-record");
+const hiddenPolicy = {
+  toolsAllow: ["read"],
+  fallbacks: [],
+  allowUnsafeExternalContent: true,
+  lightContext: false,
+  toolsAllowIsDefault: true,
+};
+
+it("preserves an explicit zero timeout in the saved payload", async () => {
+  const { call, result } = await newJob("no-timeout", { timeoutSeconds: "0" }).submit();
+  expect(result).toEqual({ saved: true, jobId: "no-timeout" });
+  expect(call.payload).toMatchObject({ kind: "agentTurn", timeoutSeconds: 0 });
+});
+
+function patchOf(call: Record<string, unknown>) {
+  return requireRecord(call.patch, "cron.update patch");
+}
+
+function sent(request: ReturnType<typeof createMethodRequest>, method = "cron.add") {
+  const call = request.mock.calls.find(([name]) => name === method);
   if (!call) {
     throw new Error(`Expected ${method} request call`);
   }
-  return call;
+  return requireRecord(call[1], `${method} payload`);
 }
 
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`expected ${label} to be a record`);
-  }
-  return value as Record<string, unknown>;
-}
+it.each([
+  [
+    { model: "openai/gpt-5.5", thinking: "high", timeoutSeconds: 0 },
+    { payloadModel: "", payloadThinking: "", timeoutSeconds: "" },
+    { model: null, thinking: null, timeoutSeconds: null },
+  ],
+  [hiddenPolicy, { description: "Metadata changed" }, { lightContext: false }],
+] as const)(
+  "edits payload overrides without copying authority: %j",
+  async (stored, form, expected) => {
+    const payload = agentPayload(stored);
+    const job = createCronJob("payload", "Payload", { payload });
+    const original = structuredClone(job);
+    const { state, submit } = editJob(job);
+    Object.assign(state.cronForm, form);
+    expect(patchOf(await submit()).payload).toEqual({
+      kind: "agentTurn",
+      message: "run",
+      ...expected,
+    });
+    expect(job).toEqual(original);
+  },
+);
 
-function expectRecordFields(record: Record<string, unknown>, fields: Record<string, unknown>) {
-  for (const [key, value] of Object.entries(fields)) {
-    expect(record[key]).toEqual(value);
-  }
-}
-
-function expectNestedRecordFields(
-  record: Record<string, unknown>,
-  key: string,
-  fields: Record<string, unknown>,
-) {
-  expectRecordFields(requireRecord(record[key], key), fields);
-}
-
-function requestPayload(call: readonly [method: string, payload?: unknown]) {
-  return requireRecord(call[1], `${call[0]} payload`);
-}
-
-function requestPatch(call: readonly [method: string, payload?: unknown]) {
-  return requireRecord(requestPayload(call).patch, `${call[0]} patch`);
-}
-
-type EmptyCronListResponse = {
-  jobs: [];
-  total: number;
-  hasMore: boolean;
-  nextOffset: null;
-};
-
-describe("cron controller", () => {
-  it("loads model suggestions from the configured model view", async () => {
-    const request = vi.fn(async () => ({
-      models: [
-        { id: "z-model", provider: "zai" },
-        { id: "a-model", provider: "anthropic" },
-        { id: "z-model", provider: "other" },
-        { provider: "missing-id" },
-      ],
-    }));
-    const state = {
-      client: { request } as unknown as CronState["client"],
-      connected: true,
-      cronModelSuggestions: [],
-    };
-
-    await loadCronModelSuggestions(state);
-
-    expect(request).toHaveBeenCalledWith("models.list", { view: "configured" });
-    expect(state.cronModelSuggestions).toEqual(["a-model", "z-model"]);
-  });
-
-  it("normalizes stale announce mode when session/payload no longer support announce", () => {
-    const normalized = normalizeCronFormState({
-      ...DEFAULT_CRON_FORM,
-      sessionTarget: "main",
+it("saves exact event timing and clears its owner", async () => {
+  const { submit } = editFields(
+    {},
+    {
+      clearAgent: true,
+      scheduleExact: true,
       payloadKind: "systemEvent",
-      deliveryMode: "announce",
-    });
-
-    expect(normalized.deliveryMode).toBe("none");
+      payloadText: "updated",
+    },
+  );
+  const patch = patchOf(await submit());
+  expect(patch).toMatchObject({
+    agentId: null,
+    schedule: { kind: "cron", expr: "0 * * * *", staggerMs: 0 },
+    payload: { kind: "systemEvent", text: "updated" },
+    delivery: { mode: "none" },
   });
+  expect(patch).not.toHaveProperty("deleteAfterRun");
+});
 
-  it("keeps announce mode when isolated agentTurn supports announce", () => {
-    const normalized = normalizeCronFormState({
-      ...DEFAULT_CRON_FORM,
-      sessionTarget: "isolated",
-      payloadKind: "agentTurn",
-      deliveryMode: "announce",
-    });
-
-    expect(normalized.deliveryMode).toBe("announce");
+it("clears persisted delivery routing", async () => {
+  const { submit } = editFields(
+    {
+      delivery: { mode: "announce", channel: "telegram", to: "123", accountId: "ops" },
+    },
+    { deliveryChannel: "last", deliveryTo: " ", deliveryAccountId: " " },
+  );
+  expect(patchOf(await submit()).delivery).toMatchObject({
+    mode: "announce",
+    channel: "last",
+    to: null,
+    accountId: null,
   });
+});
 
-  it("forwards webhook delivery in cron.add payload", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.add") {
-        return { id: "job-1" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 0, nextWakeAtMs: null };
-      }
-      return {};
-    });
+it.each([
+  [0, "0"],
+  [Number.MAX_SAFE_INTEGER, "9007199254740.991"],
+] as const)("round trips %s ms and clears cloned cooldown", async (cooldownMs, seconds) => {
+  const { state, submit } = editFields({ failureAlert: { cooldownMs } });
+  expect(state.cronForm.failureAlertCooldownSeconds).toBe(seconds);
+  state.cronForm.description = "Metadata changed";
+  expect(patchOf(await submit()).failureAlert).toMatchObject({ cooldownMs });
+  const clone = cloneJob(makeJob({ failureAlert: { cooldownMs, threadId: 41 } }));
+  clone.state.cronForm.failureAlertCooldownSeconds = "";
+  const alert = (await clone.submit()).failureAlert;
+  expect(alert).toMatchObject({ cooldownMs: undefined, threadId: 41 });
+});
 
-    const state = createState({
-      client: {
-        request,
-      } as unknown as CronState["client"],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "webhook job",
-        scheduleKind: "every",
-        everyAmount: "1",
-        everyUnit: "minutes",
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payloadKind: "agentTurn",
-        payloadText: "run this",
-        deliveryMode: "webhook",
-        deliveryTo: "https://example.invalid/cron",
+it("submits webhook delivery and resets the form", async () => {
+  const { state, submit } = newJob("Webhook", {
+    deliveryMode: "webhook",
+    deliveryTo: "https://example.invalid/cron",
+  });
+  const { call, result } = await submit();
+  expect(result).toEqual({ saved: true, jobId: "Webhook" });
+  expect(call.delivery).toMatchObject({ mode: "webhook", to: "https://example.invalid/cron" });
+  expect(state.cronForm.deliveryMode).toBe("none");
+});
+
+it("requires a loaded config revision before form saves and toggles", async () => {
+  const job = makeJob({ configRevision: undefined });
+  const request = vi.fn(async () => {
+    throw new Error("unguarded mutation should not be issued");
+  });
+  const saveState = createState(request, { cronJobs: [job] });
+  startCronEdit(saveState, job);
+  saveState.cronForm.name = "Unsafe edit";
+  await expect(addCronJob(saveState)).resolves.toEqual({ saved: false });
+  expect(saveState).toMatchObject({
+    cronJobs: [job],
+    cronEditingJob: job,
+    cronForm: { name: "Unsafe edit" },
+  });
+  expect(getCronFeedback(saveState, "cronError")).toContain("configuration revision");
+  expect(request).not.toHaveBeenCalled();
+
+  const toggleState = createState(request, { cronJobs: [job] });
+  await expect(toggleCronJob(toggleState, job, false)).resolves.toBe(false);
+  expect(getCronFeedback(toggleState, "cronError")).toContain("configuration revision");
+  expect(request).not.toHaveBeenCalled();
+});
+
+it("keeps the draft's frozen revision when exact conflict recovery fails", async () => {
+  const stale = makeJob({ configRevision: "stale" });
+  const current = { ...stale, name: "Current", configRevision: "current" };
+  const firstList = createDeferred<CronJobsListResult>();
+  const list = vi
+    .fn()
+    .mockReturnValueOnce(firstList.promise)
+    .mockResolvedValue(jobsPage([current]));
+  const revisions: unknown[] = [];
+  const request = createMethodRequest(
+    { "cron.status": { enabled: true, jobs: 1 } },
+    {
+      "cron.update": (payload) => {
+        revisions.push(requireRecord(payload, "update").expectedConfigRevision);
+        throw revisionConflict();
       },
-    });
-
-    const saved = await addCronJob(state);
-
-    const addCall = findRequestCall(request.mock.calls, "cron.add");
-    expect(saved).toBe(true);
-    const payload = requestPayload(addCall);
-    expectRecordFields(payload, {
-      name: "webhook job",
-    });
-    expectNestedRecordFields(payload, "delivery", {
-      mode: "webhook",
-      to: "https://example.invalid/cron",
-    });
-  });
-
-  it("forwards sessionKey and delivery accountId in cron.add payload", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.add") {
-        return { id: "job-3" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 0, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "account-routed",
-        scheduleKind: "cron",
-        cronExpr: "0 * * * *",
-        sessionTarget: "isolated",
-        payloadKind: "agentTurn",
-        payloadText: "run this",
-        sessionKey: "agent:ops:main",
-        deliveryMode: "announce",
-        deliveryAccountId: "ops-bot",
+      "cron.list": list,
+      "cron.get": () => {
+        throw new Error("Exact refresh unavailable");
       },
-    });
-
-    await addCronJob(state);
-
-    const addCall = findRequestCall(request.mock.calls, "cron.add");
-    const payload = requestPayload(addCall);
-    expectRecordFields(payload, {
-      sessionKey: "agent:ops:main",
-    });
-    expectNestedRecordFields(payload, "delivery", {
-      mode: "announce",
-      accountId: "ops-bot",
-    });
+    },
+  );
+  const { state } = editJob(stale, request);
+  state.cronForm.name = "Unsaved";
+  const pending = loadCronJobsPage(state, { tableFilters: true });
+  expect(await addCronJob(state)).toEqual({ saved: false });
+  expect(state).toMatchObject({
+    cronForm: { name: "Unsaved" },
+    cronEditingJob: { configRevision: "stale" },
   });
-
-  it('omits delivery.channel when the form still uses the "last" sentinel', async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.add") {
-        return { id: "job-last-add" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 0, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "implicit channel",
-        scheduleKind: "cron",
-        cronExpr: "0 * * * *",
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payloadKind: "agentTurn",
-        payloadText: "run this",
-        deliveryMode: "announce",
-        deliveryChannel: "last",
-      },
-    });
-
-    await addCronJob(state);
-
-    const addCall = findRequestCall(request.mock.calls, "cron.add");
-    expectRecordFields(requireRecord(requestPayload(addCall).delivery, "delivery"), {
-      mode: "announce",
-    });
-    expect(
-      (addCall[1] as { delivery?: { channel?: string } } | undefined)?.delivery?.channel,
-    ).toBeUndefined();
+  expect(getCronFeedback(state, "cronError")).toContain(
+    "Copy your edits before reloading the page",
+  );
+  firstList.resolve(jobsPage([current]));
+  await pending;
+  expect(state).toMatchObject({
+    cronJobs: [current],
+    cronForm: { name: "Unsaved" },
+    cronEditingJob: { configRevision: "stale" },
   });
+  expect(await addCronJob(state)).toEqual({ saved: false });
+  expect(revisions).toEqual(["stale", "stale"]);
+});
 
-  it("forwards lightContext in cron payload", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.add") {
-        return { id: "job-light" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 0, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "light-context job",
-        scheduleKind: "cron",
-        cronExpr: "0 * * * *",
-        sessionTarget: "isolated",
-        payloadKind: "agentTurn",
-        payloadText: "run this",
-        payloadLightContext: true,
-      },
-    });
-
-    await addCronJob(state);
-
-    const addCall = findRequestCall(request.mock.calls, "cron.add");
-    expectNestedRecordFields(requestPayload(addCall), "payload", {
-      kind: "agentTurn",
-      lightContext: true,
-    });
+it("commits authoritative toggle state and advances an open editor revision", async () => {
+  const loadedJob = makeJob({ configRevision: "revision-loaded" });
+  const updatedJob = {
+    ...loadedJob,
+    enabled: false,
+    configRevision: "revision-toggled",
+  };
+  const listResponse = createDeferred<CronJobsListResult>();
+  const request = createMethodRequest({
+    "cron.update": updatedJob,
+    "cron.list": listResponse.promise,
+    "cron.status": { enabled: true, jobs: 1 },
   });
-
-  it('sends delivery: { mode: "none" } explicitly in cron.add payload', async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.add") {
-        return { id: "job-none-add" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 0, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: {
-        request,
-      } as unknown as CronState["client"],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "none delivery job",
-        scheduleKind: "every",
-        everyAmount: "1",
-        everyUnit: "minutes",
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payloadKind: "agentTurn",
-        payloadText: "run this",
-        deliveryMode: "none",
-      },
-    });
-
-    await addCronJob(state);
-
-    const addCall = findRequestCall(request.mock.calls, "cron.add");
-    expect((addCall[1] as { delivery?: unknown } | undefined)?.delivery).toEqual({
-      mode: "none",
-    });
-  });
-
-  it('sends delivery: { mode: "none" } explicitly in cron.update patch', async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-none-update" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-none-update" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: {
-        request,
-      } as unknown as CronState["client"],
-      cronEditingJobId: "job-none-update",
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "switch to none",
-        scheduleKind: "every",
-        everyAmount: "30",
-        everyUnit: "minutes",
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payloadKind: "agentTurn",
-        payloadText: "do work",
-        deliveryMode: "none",
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expect(
-      (updateCall[1] as { patch?: { delivery?: unknown } } | undefined)?.patch?.delivery,
-    ).toEqual({
-      mode: "none",
-    });
-  });
-
-  it("sends explicit null model/thinking clears when blanking stored overrides on edit", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-clear-overrides" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-clear-overrides" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: {
-        request,
-      } as unknown as CronState["client"],
-      cronEditingJobId: "job-clear-overrides",
-      cronJobs: [
-        {
-          id: "job-clear-overrides",
-          payload: {
-            kind: "agentTurn",
-            message: "do work",
-            model: "openai/gpt-5.5",
-            thinking: "high",
-          },
-        } as unknown as CronState["cronJobs"][number],
-      ],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "clear overrides",
-        scheduleKind: "every",
-        everyAmount: "30",
-        everyUnit: "minutes",
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payloadKind: "agentTurn",
-        payloadText: "do work",
-        payloadModel: "",
-        payloadThinking: "",
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectNestedRecordFields(requestPatch(updateCall), "payload", {
-      kind: "agentTurn",
-      message: "do work",
-      model: null,
-      thinking: null,
-    });
-  });
-
-  it("does not send null model/thinking for a new job with blank fields", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.add") {
-        return { id: "job-new-blank" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-new-blank" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: {
-        request,
-      } as unknown as CronState["client"],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "new blank",
-        scheduleKind: "every",
-        everyAmount: "30",
-        everyUnit: "minutes",
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payloadKind: "agentTurn",
-        payloadText: "do work",
-        payloadModel: "",
-        payloadThinking: "",
-      },
-    });
-
-    await addCronJob(state);
-
-    const addCall = findRequestCall(request.mock.calls, "cron.add");
-    // A new job never had a stored override, so a blank field stays omitted
-    // (no explicit null clear) rather than being mistaken for a cleared value.
-    expectNestedRecordFields(requestPayload(addCall), "payload", {
-      kind: "agentTurn",
-      message: "do work",
-      model: undefined,
-      thinking: undefined,
-    });
-  });
-
-  it("does not submit stale announce delivery when unsupported", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.add") {
-        return { id: "job-2" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 0, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: {
-        request,
-      } as unknown as CronState["client"],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "main job",
-        scheduleKind: "every",
-        everyAmount: "1",
-        everyUnit: "minutes",
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payloadKind: "systemEvent",
-        payloadText: "run this",
-        deliveryMode: "announce",
-        deliveryTo: "buddy",
-      },
-    });
-
-    await addCronJob(state);
-
-    const addCall = findRequestCall(request.mock.calls, "cron.add");
-    expectRecordFields(requestPayload(addCall), {
-      name: "main job",
-    });
-    // Delivery is explicitly sent as { mode: "none" } to clear the announce delivery on the backend.
-    // Previously this was sent as undefined, which left announce in place (bug #31075).
-    expect((addCall[1] as { delivery?: unknown } | undefined)?.delivery).toEqual({
-      mode: "none",
-    });
-    // After submit, form is reset to defaults (deliveryMode = "announce" from DEFAULT_CRON_FORM).
-    expect(state.cronForm.deliveryMode).toBe("announce");
-  });
-
-  it("submits cron.update when editing an existing job", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-1" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-1" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: {
-        request,
-      } as unknown as CronState["client"],
-      cronEditingJobId: "job-1",
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "edited job",
-        description: "",
-        clearAgent: true,
-        deleteAfterRun: false,
-        scheduleKind: "cron",
-        cronExpr: "0 8 * * *",
-        scheduleExact: true,
-        payloadKind: "systemEvent",
-        payloadText: "updated",
-        deliveryMode: "none",
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-1",
-    });
-    expectRecordFields(requestPatch(updateCall), {
-      name: "edited job",
-      description: "",
-      agentId: null,
-      deleteAfterRun: false,
-      schedule: { kind: "cron", expr: "0 8 * * *", staggerMs: 0 },
-      payload: { kind: "systemEvent", text: "updated" },
-      delivery: { mode: "none" },
-    });
-    expect(state.cronEditingJobId).toBeNull();
-  });
-
-  it("sends empty delivery.accountId in cron.update to clear persisted account routing", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-clear-account-id" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-clear-account-id" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronEditingJobId: "job-clear-account-id",
-      cronJobs: [
-        {
-          id: "job-clear-account-id",
-          name: "clear account",
-          enabled: true,
-          createdAtMs: 0,
-          updatedAtMs: 0,
-          schedule: { kind: "cron", expr: "0 * * * *" },
-          sessionTarget: "isolated",
-          wakeMode: "next-heartbeat",
-          payload: { kind: "agentTurn", message: "run" },
-          delivery: { mode: "announce", accountId: "ops-bot" },
-          state: {},
-        },
-      ],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "clear account",
-        scheduleKind: "cron",
-        cronExpr: "0 * * * *",
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payloadKind: "agentTurn",
-        payloadText: "run",
-        deliveryMode: "announce",
-        deliveryAccountId: "   ",
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-clear-account-id",
-    });
-    expectRecordFields(requireRecord(requestPatch(updateCall).delivery, "delivery"), {
-      mode: "announce",
-      accountId: "",
-    });
-  });
-
-  it("maps a cron job into editable form fields", () => {
-    const state = createState();
-    const job = {
-      id: "job-9",
-      name: "Weekly report",
-      description: "desc",
-      sessionKey: "agent:ops:main",
-      enabled: false,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "every" as const, everyMs: 7_200_000 },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "agentTurn" as const, message: "ship it", timeoutSeconds: 45 },
-      delivery: { mode: "announce" as const, channel: "telegram", to: "123", accountId: "bot-2" },
-      state: {},
-    };
-
-    startCronEdit(state, job);
-
-    expect(state.cronEditingJobId).toBe("job-9");
-    expect(state.cronRunsJobId).toBe("job-9");
-    expect(state.cronForm.name).toBe("Weekly report");
-    expect(state.cronForm.sessionKey).toBe("agent:ops:main");
-    expect(state.cronForm.enabled).toBe(false);
-    expect(state.cronForm.scheduleKind).toBe("every");
-    expect(state.cronForm.everyAmount).toBe("2");
-    expect(state.cronForm.everyUnit).toBe("hours");
-    expect(state.cronForm.payloadKind).toBe("agentTurn");
-    expect(state.cronForm.payloadText).toBe("ship it");
-    expect(state.cronForm.timeoutSeconds).toBe("45");
-    expect(state.cronForm.deliveryMode).toBe("announce");
-    expect(state.cronForm.deliveryChannel).toBe("telegram");
-    expect(state.cronForm.deliveryTo).toBe("123");
-    expect(state.cronForm.deliveryAccountId).toBe("bot-2");
-  });
-
-  it("preserves command payloads when editing Control UI metadata", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-command" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-command" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const job = {
-      id: "job-command",
-      name: "Command",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "every" as const, everyMs: 600_000 },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "command" as const, argv: ["sh", "-lc", "echo ok"] },
-      delivery: { mode: "announce" as const, channel: "telegram", to: "123" },
-      state: {},
-    };
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [job],
-    });
-
-    startCronEdit(state, job);
-    state.cronForm.name = "Command renamed";
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    const patch = requestPatch(updateCall);
-    expect(patch.name).toBe("Command renamed");
-    expect(patch).not.toHaveProperty("payload");
-  });
-
-  it("preserves on-exit schedules when editing Control UI metadata", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-on-exit" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-on-exit" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const job = {
-      id: "job-on-exit",
-      name: "On exit",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "on-exit" as const, command: "make build", cwd: "/repo" },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "agentTurn" as const, message: "report" },
-      delivery: { mode: "none" as const },
-      state: {},
-    };
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [job],
-    });
-
-    startCronEdit(state, job);
-    state.cronForm.name = "On exit renamed";
-    state.cronForm.cronExpr = "";
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    const patch = requestPatch(updateCall);
-    expect(patch.name).toBe("On exit renamed");
-    expect(patch).not.toHaveProperty("schedule");
-    expect(state.cronFieldErrors).toEqual({});
-  });
-
-  it("applies schedule edits when changing an on-exit job to a regular schedule", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-on-exit" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-on-exit" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const job = {
-      id: "job-on-exit",
-      name: "On exit",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "on-exit" as const, command: "make build", cwd: "/repo" },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "agentTurn" as const, message: "report" },
-      delivery: { mode: "none" as const },
-      state: {},
-    };
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [job],
-    });
-
-    startCronEdit(state, job);
-    state.cronForm.scheduleKind = "every";
-    state.cronForm.everyAmount = "5";
-    state.cronForm.everyUnit = "minutes";
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    const patch = requestPatch(updateCall);
-    expect(patch.schedule).toEqual({ kind: "every", everyMs: 300_000 });
-  });
-
-  it('keeps implicit announce delivery implicit when editing a job that shows "last" in the form', async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-implicit-delivery" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-implicit-delivery" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const job = {
-      id: "job-implicit-delivery",
-      name: "Implicit delivery",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "cron" as const, expr: "0 * * * *" },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "agentTurn" as const, message: "run" },
-      delivery: { mode: "announce" as const, to: "123" },
-      state: {},
-    };
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [job],
-    });
-
-    startCronEdit(state, job);
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-implicit-delivery",
-    });
-    expectRecordFields(requireRecord(requestPatch(updateCall).delivery, "delivery"), {
-      mode: "announce",
-      to: "123",
-    });
-    expect(
-      (updateCall[1] as { patch?: { delivery?: { channel?: string } } } | undefined)?.patch
-        ?.delivery?.channel,
-    ).toBeUndefined();
-  });
-
-  it('sends delivery.channel="last" when editing clears an explicit channel back to implicit-last', async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-clear-delivery-channel" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-clear-delivery-channel" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const job = {
-      id: "job-clear-delivery-channel",
-      name: "Clear delivery channel",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "cron" as const, expr: "0 * * * *" },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "agentTurn" as const, message: "run" },
-      delivery: { mode: "announce" as const, channel: "telegram", to: "123" },
-      state: {},
-    };
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [job],
-    });
-
-    startCronEdit(state, job);
-    state.cronForm.deliveryChannel = "last";
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expect(
-      (updateCall[1] as { patch?: { delivery?: { channel?: string } } } | undefined)?.patch
-        ?.delivery?.channel,
-    ).toBe("last");
-  });
-
-  it("includes model/thinking/stagger/bestEffort in cron.update patch", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-2" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-2" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronEditingJobId: "job-2",
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "advanced edit",
-        scheduleKind: "cron",
-        cronExpr: "0 9 * * *",
-        staggerAmount: "30",
-        staggerUnit: "seconds",
-        payloadKind: "agentTurn",
-        payloadText: "run it",
-        payloadModel: "opus",
-        payloadThinking: "low",
-        deliveryMode: "announce",
-        deliveryBestEffort: true,
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-2",
-    });
-    const patch = requestPatch(updateCall);
-    expectRecordFields(patch, {
-      schedule: { kind: "cron", expr: "0 9 * * *", staggerMs: 30_000 },
-      payload: {
-        kind: "agentTurn",
-        message: "run it",
-        model: "opus",
-        thinking: "low",
-      },
-    });
-    expectNestedRecordFields(patch, "delivery", {
-      mode: "announce",
-      bestEffort: true,
-    });
-  });
-
-  it("sends lightContext=false in cron.update when clearing prior light-context setting", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-clear-light" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-clear-light" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronEditingJobId: "job-clear-light",
-      cronJobs: [
-        {
-          id: "job-clear-light",
-          name: "Light job",
-          enabled: true,
-          createdAtMs: 0,
-          updatedAtMs: 0,
-          schedule: { kind: "cron", expr: "0 9 * * *" },
-          sessionTarget: "isolated",
-          wakeMode: "now",
-          payload: { kind: "agentTurn", message: "run", lightContext: true },
-          state: {},
-        },
-      ],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "Light job",
-        scheduleKind: "cron",
-        cronExpr: "0 9 * * *",
-        payloadKind: "agentTurn",
-        payloadText: "run",
-        payloadLightContext: false,
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-clear-light",
-    });
-    expectRecordFields(requireRecord(requestPatch(updateCall).payload, "payload"), {
-      kind: "agentTurn",
-      lightContext: false,
-    });
-  });
-
-  it("includes custom failureAlert fields in cron.update patch", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-alert" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-alert" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronEditingJobId: "job-alert",
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "alert job",
-        payloadKind: "agentTurn",
-        payloadText: "run it",
-        failureAlertMode: "custom",
-        failureAlertAfter: "3",
-        failureAlertCooldownSeconds: "120",
-        failureAlertChannel: "telegram",
-        failureAlertTo: "123456",
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-alert",
-    });
-    expectRecordFields(requireRecord(requestPatch(updateCall).failureAlert, "failureAlert"), {
-      after: 3,
-      cooldownMs: 120_000,
-      channel: "telegram",
-      to: "123456",
-      mode: "announce",
-      accountId: undefined,
-    });
-  });
-
-  it("includes failure alert mode/accountId in cron.update patch", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-alert-mode" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-alert-mode" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronEditingJobId: "job-alert-mode",
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "alert mode job",
-        payloadKind: "agentTurn",
-        payloadText: "run it",
-        failureAlertMode: "custom",
-        failureAlertAfter: "1",
-        failureAlertDeliveryMode: "webhook",
-        failureAlertAccountId: "bot-a",
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-alert-mode",
-    });
-    expectRecordFields(requireRecord(requestPatch(updateCall).failureAlert, "failureAlert"), {
-      after: 1,
-      mode: "webhook",
-      accountId: "bot-a",
-    });
-  });
-
-  it('keeps implicit failure alert delivery implicit when editing a job that shows "last" in the form', async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-alert-implicit-channel" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-alert-implicit-channel" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const job = {
-      id: "job-alert-implicit-channel",
-      name: "Implicit failure alert",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "cron" as const, expr: "0 * * * *" },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "agentTurn" as const, message: "run" },
-      delivery: { mode: "announce" as const, channel: "telegram", to: "123" },
-      failureAlert: { after: 2, to: "123" },
-      state: {},
-    };
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [job],
-    });
-
-    startCronEdit(state, job);
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-alert-implicit-channel",
-    });
-    expectRecordFields(requireRecord(requestPatch(updateCall).failureAlert, "failureAlert"), {
-      after: 2,
-      to: "123",
-      mode: "announce",
-    });
-    expect(
-      (updateCall[1] as { patch?: { failureAlert?: { channel?: string } } } | undefined)?.patch
-        ?.failureAlert?.channel,
-    ).toBeUndefined();
-  });
-
-  it('sends failureAlert.channel="last" when editing clears an explicit failure channel back to implicit-last', async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-clear-failure-channel" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-clear-failure-channel" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const job = {
-      id: "job-clear-failure-channel",
-      name: "Clear failure channel",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "cron" as const, expr: "0 * * * *" },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "agentTurn" as const, message: "run" },
-      delivery: { mode: "announce" as const, channel: "telegram", to: "123" },
-      failureAlert: { after: 2, channel: "telegram", to: "123" },
-      state: {},
-    };
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [job],
-    });
-
-    startCronEdit(state, job);
-    state.cronForm.failureAlertChannel = "last";
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expect(
-      (updateCall[1] as { patch?: { failureAlert?: { channel?: string } } } | undefined)?.patch
-        ?.failureAlert?.channel,
-    ).toBe("last");
-  });
-
-  it("omits failureAlert.cooldownMs when custom cooldown is left blank", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-alert-no-cooldown" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-alert-no-cooldown" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronEditingJobId: "job-alert-no-cooldown",
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "alert job no cooldown",
-        payloadKind: "agentTurn",
-        payloadText: "run it",
-        failureAlertMode: "custom",
-        failureAlertAfter: "3",
-        failureAlertCooldownSeconds: "",
-        failureAlertChannel: "telegram",
-        failureAlertTo: "123456",
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-alert-no-cooldown",
-    });
-    expectRecordFields(requireRecord(requestPatch(updateCall).failureAlert, "failureAlert"), {
-      after: 3,
-      channel: "telegram",
-      to: "123456",
-    });
-    expect(
-      (updateCall[1] as { patch?: { failureAlert?: { cooldownMs?: number } } })?.patch
-        ?.failureAlert,
-    ).not.toHaveProperty("cooldownMs");
-  });
-
-  it("includes failureAlert=false when disabled per job", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.update") {
-        return { id: "job-no-alert" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [{ id: "job-no-alert" }] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 1, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronEditingJobId: "job-no-alert",
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "alert off",
-        payloadKind: "agentTurn",
-        payloadText: "run it",
-        failureAlertMode: "disabled",
-      },
-    });
-
-    await addCronJob(state);
-
-    const updateCall = findRequestCall(request.mock.calls, "cron.update");
-    expectRecordFields(requestPayload(updateCall), {
-      id: "job-no-alert",
-    });
-    expect(requestPatch(updateCall).failureAlert).toBe(false);
-  });
-
-  it("maps cron stagger, model, thinking, and best effort into form", () => {
-    const state = createState();
-    const job = {
-      id: "job-10",
-      name: "Advanced job",
-      enabled: true,
-      deleteAfterRun: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "cron" as const, expr: "0 7 * * *", tz: "UTC", staggerMs: 60_000 },
-      sessionTarget: "isolated" as const,
-      wakeMode: "now" as const,
-      payload: {
-        kind: "agentTurn" as const,
-        message: "hi",
-        model: "opus",
-        thinking: "high",
-      },
-      delivery: { mode: "announce" as const, bestEffort: true },
-      state: {},
-    };
-    startCronEdit(state, job);
-
-    expect(state.cronForm.deleteAfterRun).toBe(true);
-    expect(state.cronForm.scheduleKind).toBe("cron");
-    expect(state.cronForm.scheduleExact).toBe(false);
-    expect(state.cronForm.staggerAmount).toBe("1");
-    expect(state.cronForm.staggerUnit).toBe("minutes");
-    expect(state.cronForm.payloadModel).toBe("opus");
-    expect(state.cronForm.payloadThinking).toBe("high");
-    expect(state.cronForm.deliveryBestEffort).toBe(true);
-  });
-
-  it("maps failureAlert overrides into form fields", () => {
-    const state = createState();
-    const job = {
-      id: "job-11",
-      name: "Failure alerts",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "every" as const, everyMs: 60_000 },
-      sessionTarget: "isolated" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "agentTurn" as const, message: "hello" },
-      failureAlert: {
-        after: 4,
-        cooldownMs: 30_000,
-        channel: "telegram",
-        to: "999",
-      },
-      state: {},
-    };
-
-    startCronEdit(state, job);
-
-    expect(state.cronForm.failureAlertMode).toBe("custom");
-    expect(state.cronForm.failureAlertAfter).toBe("4");
-    expect(state.cronForm.failureAlertCooldownSeconds).toBe("30");
-    expect(state.cronForm.failureAlertChannel).toBe("telegram");
-    expect(state.cronForm.failureAlertTo).toBe("999");
-    expect(state.cronForm.failureAlertDeliveryMode).toBe("announce");
-    expect(state.cronForm.failureAlertAccountId).toBe("");
-  });
-
-  it("validates key cron form errors", () => {
-    const errors = validateCronForm({
-      ...DEFAULT_CRON_FORM,
-      name: "",
-      scheduleKind: "cron",
-      cronExpr: "",
-      payloadKind: "agentTurn",
-      payloadText: "",
-      timeoutSeconds: "0",
-      deliveryMode: "webhook",
-      deliveryTo: "ftp://bad",
-    });
-    expect(errors.name).toBe("cron.errors.nameRequired");
-    expect(errors.cronExpr).toBe("cron.errors.cronExprRequired");
-    expect(errors.payloadText).toBe("cron.errors.agentMessageRequired");
-    expect(errors.timeoutSeconds).toBe("cron.errors.timeoutInvalid");
-    expect(errors.deliveryTo).toBe("cron.errors.webhookUrlInvalid");
-  });
-
-  it("does not require cron expression fields for on-exit schedules", () => {
-    const errors = validateCronForm({
-      ...DEFAULT_CRON_FORM,
-      name: "on exit",
-      scheduleKind: "on-exit",
-      cronExpr: "",
-      payloadKind: "agentTurn",
-      payloadText: "report",
-    });
-    expect(errors.cronExpr).toBeUndefined();
-  });
-
-  it("blocks add/update submit when validation errors exist", async () => {
-    const request = vi.fn(async () => ({}));
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronForm: {
-        ...DEFAULT_CRON_FORM,
-        name: "",
-        payloadText: "",
-      },
-    });
-    const saved = await addCronJob(state);
-    expect(saved).toBe(false);
-    expect(request).not.toHaveBeenCalled();
-    expectRecordFields(state.cronFieldErrors, {
-      name: "cron.errors.nameRequired",
-      payloadText: "cron.errors.agentMessageRequired",
-    });
-  });
-
-  it("canceling edit resets form to defaults and clears edit mode", () => {
-    const state = createState();
-    const job = {
-      id: "job-cancel",
-      name: "Editable",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "cron" as const, expr: "0 6 * * *" },
-      sessionTarget: "isolated" as const,
-      wakeMode: "now" as const,
-      payload: { kind: "agentTurn" as const, message: "run" },
-      delivery: { mode: "announce" as const, to: "123" },
-      state: {},
-    };
-    startCronEdit(state, job);
-    state.cronForm.name = "changed";
-    state.cronFieldErrors = { name: "Name is required." };
-
-    cancelCronEdit(state);
-
-    expect(state.cronEditingJobId).toBeNull();
-    expect(state.cronForm).toEqual({ ...DEFAULT_CRON_FORM });
-    expect(state.cronFieldErrors).toEqual(validateCronForm(DEFAULT_CRON_FORM));
-  });
-
-  it("cloning a job switches to create mode and applies copy naming", () => {
-    const state = createState({
-      cronJobs: [
-        {
-          id: "job-1",
-          name: "Daily ping",
-          enabled: true,
-          createdAtMs: 0,
-          updatedAtMs: 0,
-          schedule: { kind: "cron", expr: "0 9 * * *" },
-          sessionTarget: "main",
-          wakeMode: "next-heartbeat",
-          payload: { kind: "systemEvent", text: "ping" },
-          state: {},
-        },
-      ],
-      cronEditingJobId: "job-1",
-    });
-
-    const sourceJob = state.cronJobs[0];
-    if (!sourceJob) {
-      throw new Error("Expected source cron job");
-    }
-    startCronClone(state, sourceJob);
-
-    expect(state.cronEditingJobId).toBeNull();
-    expect(state.cronRunsJobId).toBe("job-1");
-    expect(state.cronForm.name).toBe("Daily ping copy");
-    expect(state.cronForm.payloadText).toBe("ping");
-  });
-
-  it("submits cron.add after cloning", async () => {
-    const request = vi.fn(async (method: string, _payload?: unknown) => {
-      if (method === "cron.add") {
-        return { id: "job-new" };
-      }
-      if (method === "cron.list") {
-        return { jobs: [] };
-      }
-      if (method === "cron.status") {
-        return { enabled: true, jobs: 0, nextWakeAtMs: null };
-      }
-      return {};
-    });
-    const sourceJob = {
-      id: "job-1",
-      name: "Daily ping",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "cron" as const, expr: "0 9 * * *" },
-      sessionTarget: "main" as const,
-      wakeMode: "next-heartbeat" as const,
-      payload: { kind: "systemEvent" as const, text: "ping" },
-      state: {},
-    };
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [sourceJob],
-      cronEditingJobId: "job-1",
-    });
-
-    startCronClone(state, sourceJob);
-    await addCronJob(state);
-
-    const addCall = findRequestCall(request.mock.calls, "cron.add");
-    const updateCall = request.mock.calls.find(([method]) => method === "cron.update");
-    expect(updateCall).toBeUndefined();
-    expect((addCall[1] as { name?: string } | undefined)?.name).toBe("Daily ping copy");
-  });
-
-  it("loads paged jobs with query/filter/sort params", async () => {
-    const request = vi.fn(async (method: string, payload?: unknown) => {
-      if (method === "cron.list") {
-        expectRecordFields(requireRecord(payload, "cron.list payload"), {
-          limit: 50,
-          offset: 0,
-          query: "daily",
-          enabled: "enabled",
-          scheduleKind: "cron",
-          lastRunStatus: "error",
-          sortBy: "updatedAtMs",
-          sortDir: "desc",
-        });
-        return {
-          jobs: [
-            {
-              id: "job-1",
-              name: "Daily",
-              enabled: true,
-              createdAtMs: 0,
-              updatedAtMs: 0,
-              schedule: { kind: "cron", expr: "0 9 * * *" },
-              sessionTarget: "main",
-              wakeMode: "next-heartbeat",
-              payload: { kind: "systemEvent", text: "ping" },
-            },
-          ],
-          total: 1,
-          hasMore: false,
-          nextOffset: null,
-        };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobsQuery: "daily",
-      cronJobsEnabledFilter: "enabled",
-      cronJobsScheduleKindFilter: "cron",
-      cronJobsLastStatusFilter: "error",
-      cronJobsSortBy: "updatedAtMs",
-      cronJobsSortDir: "desc",
-    });
-
-    await loadCronJobsPage(state, { tableFilters: true });
-
-    expect(state.cronJobs).toHaveLength(1);
-    expect(state.cronJobsTotal).toBe(1);
-    expect(state.cronJobsHasMore).toBe(false);
-  });
-
-  it("keeps table-only filters out of shared cron jobs loads", async () => {
-    const request = vi.fn(async (method: string, payload?: unknown) => {
-      if (method === "cron.list") {
-        const listPayload = requireRecord(payload, "cron.list payload");
-        expect(listPayload).not.toHaveProperty("scheduleKind");
-        expect(listPayload).not.toHaveProperty("lastRunStatus");
-        return { jobs: [], total: 0, hasMore: false, nextOffset: null };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobsScheduleKindFilter: "cron",
-      cronJobsLastStatusFilter: "error",
-    });
-
-    await loadCronJobsPage(state);
-
-    expect(request).toHaveBeenCalledWith(
-      "cron.list",
-      expect.not.objectContaining({
-        scheduleKind: expect.anything(),
-        lastRunStatus: expect.anything(),
+  const { state } = editJob(loadedJob, request);
+  state.cronForm.name = "Unsaved rename";
+
+  const toggle = toggleCronJob(state, loadedJob, false);
+  try {
+    await vi.waitFor(() =>
+      expect(request).toHaveBeenCalledWith("cron.list", expect.anything(), {
+        signal: expect.any(AbortSignal),
       }),
     );
+    expect(request).toHaveBeenCalledWith("cron.status", {});
+    expect(sent(request, "cron.update")).toMatchObject({
+      id: loadedJob.id,
+      expectedConfigRevision: "revision-loaded",
+      patch: { enabled: false },
+    });
+    expect(state).toMatchObject({
+      cronJobs: [updatedJob],
+      cronEditingJob: updatedJob,
+      cronForm: { name: "Unsaved rename" },
+    });
+  } finally {
+    listResponse.resolve(jobsPage([updatedJob]));
+    await toggle;
+  }
+  await expect(toggle).resolves.toBe(true);
+  await addCronJob(state);
+  const updateCalls = request.mock.calls.filter(([method]) => method === "cron.update");
+  expect(updateCalls[1]?.[1]).toMatchObject({
+    expectedConfigRevision: "revision-toggled",
+    patch: { name: "Unsaved rename" },
+  });
+});
+
+it("removes confirmed jobs locally before a failed reconciliation", async () => {
+  const removedJob = makeJob();
+  const remainingJob = createCronJob("job-remaining", "Keep locally");
+  const request = createMethodRequest(
+    {
+      "cron.remove": { ok: true, removed: true },
+      "cron.status": { enabled: true, jobs: 1 },
+    },
+    {
+      "cron.list": () => {
+        throw new Error("reconciliation unavailable");
+      },
+    },
+  );
+  const { state } = editJob(removedJob, request, {
+    cronJobs: [removedJob, remainingJob],
+    cronJobsTotal: 2,
+    cronRunsJobId: removedJob.id,
+    cronRuns: [{ ts: 1, jobId: removedJob.id, action: "finished", status: "ok" }],
+  });
+  await removeCronJob(state, removedJob);
+  expect(state).toMatchObject({
+    cronJobs: [remainingJob],
+    cronJobsTotal: 1,
+    cronEditingJob: null,
+    cronRunsJobId: null,
+    cronRuns: [],
+  });
+});
+
+it.each<[Partial<CronState["cronForm"]>, string, unknown]>([
+  [
+    { scheduleKind: "cron", cronExpr: "0 * * * *", staggerAmount: "0x10" },
+    "schedule",
+    { kind: "cron", expr: "0 * * * *", staggerMs: 16_000 },
+  ],
+  [
+    { failureAlertMode: "custom", failureAlertCooldownSeconds: "1e-3" },
+    "failureAlert",
+    expect.objectContaining({ cooldownMs: 1 }),
+  ],
+])("serializes numeric form input %j", async (form, field, expected) => {
+  const { call, result } = await newJob("numeric", form).submit();
+  expect(result.saved).toBe(true);
+  expect(validateCronAddParams(call)).toBe(true);
+  expect(call[field]).toEqual(expected);
+});
+
+it("requires an explicit clear before saving an existing script payload with a condition trigger", async () => {
+  const job = makeJob({
+    schedule: { kind: "every", everyMs: 30_000 },
+    payload: { kind: "script", script: "json({ state: {} })" },
+    trigger: { script: "json({ fire: true })" },
+  });
+  const { request, state, submit } = editJob(job);
+  expect(state.cronForm.triggerEnabled).toBe(true);
+  expect(await addCronJob(state)).toEqual({ saved: false });
+  expect(state.cronFieldErrors.triggerScript).toBe("cron.errors.triggerScriptPayloadUnsupported");
+  expect(request).not.toHaveBeenCalled();
+
+  state.cronForm.triggerEnabled = false;
+  const call = await submit();
+  expect(patchOf(call).trigger).toBeNull();
+  expect(patchOf(call)).not.toHaveProperty("payload");
+});
+
+it("clears stored alert routing without losing skipped-run policy", async () => {
+  const job = createCronJob("alerts", "Alerts", {
+    failureAlert: { channel: "telegram", to: "123", accountId: "bot", includeSkipped: true },
+  });
+  const { state, submit } = editJob(job);
+  Object.assign(state.cronForm, {
+    failureAlertChannel: "last",
+    failureAlertTo: "",
+    failureAlertAccountId: "",
+  });
+  expect(patchOf(await submit()).failureAlert).toMatchObject({
+    channel: "last",
+    to: null,
+    accountId: null,
+    includeSkipped: true,
+  });
+});
+
+it.each`
+  form                                                                                                            | field                            | error
+  ${{ scheduleKind: "cron", cronExpr: "bad", cronTz: "" }}                                                        | ${"cronExpr"}                    | ${"cron.errors.cronExprInvalid"}
+  ${{ scheduleKind: "cron", cronExpr: "0 7 * * *", cronTz: "Mars/Phobos" }}                                       | ${"cronTz"}                      | ${"cron.errors.cronTzInvalid"}
+  ${{ scheduleKind: "cron", staggerAmount: "8640000000000.001", staggerUnit: "seconds" }}                         | ${"staggerAmount"}               | ${"cron.errors.staggerAmountInvalid"}
+  ${{ scheduleKind: "cron", staggerAmount: "0.0001" }}                                                            | ${"staggerAmount"}               | ${"cron.errors.staggerAmountInvalid"}
+  ${{ timeoutSeconds: "Infinity" }}                                                                               | ${"timeoutSeconds"}              | ${"cron.errors.timeoutInvalid"}
+  ${{ everyAmount: "0x10" }}                                                                                      | ${"everyAmount"}                 | ${"cron.errors.everyAmountInvalid"}
+  ${{ everyAmount: "29.999", everyUnit: "seconds", triggerEnabled: true, triggerScript: "json({ fire: true })" }} | ${"everyAmount"}                 | ${"cron.errors.triggerIntervalTooShort"}
+  ${{ failureAlertMode: "custom", failureAlertAfter: ".5" }}                                                      | ${"failureAlertAfter"}           | ${"Failure alert threshold must be at least 1."}
+  ${{ failureAlertMode: "custom", failureAlertCooldownSeconds: "1e308" }}                                         | ${"failureAlertCooldownSeconds"} | ${"Cooldown must be finite and 0 or greater."}
+`("rejects invalid $field before RPC", async ({ form, field, error }: Rejection) => {
+  const { state, request } = newJob("invalid", form);
+  expect(await addCronJob(state)).toEqual({ saved: false });
+  expect(state.cronFieldErrors).toHaveProperty(field, error);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it("copies the saved script and its limits without inheriting its authority", async () => {
+  const payload = {
+    kind: "script" as const,
+    script: 'return { notify: "done" };\n',
+    toolsAllow: [],
+    timeoutSeconds: 42,
+    toolBudget: 3,
+  };
+  const source = makeJob({
+    delivery: { mode: "none" },
+    payload: { ...payload, toolsAllowIsDefault: true },
+    owner: { agentId: "main", sessionKey: "agent:main:main", accountId: "source" },
+  });
+  const { state, submit } = cloneJob(source);
+  expect(state.cronForm).toMatchObject({ payloadLocked: true, payloadText: payload.script });
+  const create = await submit();
+  expect(create).toMatchObject({ enabled: false, activationPending: true });
+  expect(create.payload).toEqual(payload);
+  expect(create).not.toHaveProperty("owner");
+});
+
+it.each([
+  ["systemEvent", agentPayload(hiddenPolicy), undefined],
+  [
+    "agentTurn",
+    { kind: "command", argv: ["node", "synthetic.mjs"], toolsAllow: [] },
+    { script: "return { fire: true }", once: false },
+  ],
+] satisfies Array<["agentTurn" | "systemEvent", CronJob["payload"], CronJob["trigger"]]>)(
+  "clones to %s without inheriting payload authority",
+  async (target, payload, trigger) => {
+    const source = makeJob({ schedule: { kind: "every", everyMs: 60_000 }, payload, trigger });
+    const original = structuredClone(source);
+    const { request, state, submit } = cloneJob(source);
+    if (payload.kind === "command") {
+      expect(state.cronForm.payloadText).toBe("");
+      expect(await addCronJob(state)).toEqual({ saved: false });
+      expect(state.cronFieldErrors.payloadText).toBe("cron.errors.agentMessageRequired");
+      expect(request).not.toHaveBeenCalled();
+    }
+    Object.assign(state.cronForm, {
+      payloadKind: target,
+      sessionTarget: target === "systemEvent" ? "main" : "isolated",
+      payloadText: "New task",
+    });
+    const submitted = await submit();
+    expect(source).toEqual(original);
+    expect(submitted.trigger).toEqual(trigger);
+    expect(submitted.payload).toEqual({
+      kind: target,
+      ...(target === "systemEvent" ? { text: "New task" } : { message: "New task" }),
+      toolsAllow: payload.toolsAllow,
+    });
+  },
+);
+
+it.each([
+  { schedule: { kind: "cron", expr: "0 * * * *", tz: "UTC", staggerMs: 60_000 } },
+  { schedule: { kind: "on-exit", command: "make build", cwd: "/repo" } },
+  {
+    failureAlert: {
+      after: 4,
+      cooldownMs: 1_001,
+      mode: "webhook",
+      to: "https://alerts.example.test/cron",
+      accountId: "bot-a",
+      includeSkipped: true,
+    },
+  },
+  { failureAlert: { channel: "last", includeSkipped: false, threadId: 41 } },
+  { failureAlert: false },
+] as const)("clones exact persisted fields: %j", async (fields) => {
+  const sourceJob = createCronJob("source", "Source", { ...fields, agentId: "writer" });
+  const cronJobs = "schedule" in fields ? [sourceJob] : [];
+  const payload = await cloneJob(sourceJob, { cronJobs }).submit();
+  expect(payload).toMatchObject({ agentId: "writer", name: "Source copy" });
+  for (const [field, expected] of Object.entries(fields)) {
+    // oxlint-disable-next-line unicorn/prefer-structured-clone -- verify omitted fields on the wire
+    expect(JSON.parse(JSON.stringify(payload[field]))).toEqual(expected);
+  }
+});
+
+it("round-trips hidden delivery destinations through clone and edit", async () => {
+  const sourceJob = createCronJob("job-routing", "Routed job", {
+    sessionKey: "agent:ops:main",
+    enabled: false,
+    deleteAfterRun: false,
+    schedule: { kind: "at", at: "2030-01-02T03:04:00.000Z" },
+    delivery: {
+      mode: "announce",
+      accountId: "ops-bot",
+      threadId: 42,
+      bestEffort: true,
+      completionDestination: { mode: "webhook", to: "https://example.test/complete" },
+      failureDestination: { mode: "announce", to: "ops" },
+    },
   });
 
-  it("reloads cron jobs after filters change during an in-flight table load", async () => {
-    let resolveFirst!: (value: EmptyCronListResponse) => void;
-    const firstResponse = new Promise<EmptyCronListResponse>((resolve) => {
-      resolveFirst = resolve;
-    });
-    const request = vi.fn(async (method: string, payload?: unknown) => {
-      if (method !== "cron.list") {
-        return {};
-      }
-      if (request.mock.calls.length === 1) {
-        return firstResponse;
-      }
-      expectRecordFields(requireRecord(payload, "pending cron.list payload"), {
-        scheduleKind: "cron",
-        lastRunStatus: "unknown",
-      });
-      return { jobs: [], total: 0, hasMore: false, nextOffset: null };
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-    });
-
-    const firstLoad = loadCronJobsPage(state, { tableFilters: true });
-    updateCronJobsFilter(state, {
-      cronJobsScheduleKindFilter: "cron",
-      cronJobsLastStatusFilter: "unknown",
-    });
-    await loadCronJobsPage(state, { tableFilters: true });
-    resolveFirst({ jobs: [], total: 0, hasMore: false, nextOffset: null });
-    await firstLoad;
-
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(state.cronJobsReloadPending).toBe(false);
-    expect(state.cronJobsReloadPendingTableFilters).toBe(false);
+  const addPayload = await cloneJob(sourceJob).submit();
+  expect(addPayload.delivery).toEqual(sourceJob.delivery);
+  expect(addPayload).toMatchObject({
+    sessionKey: "agent:ops:main",
+    enabled: false,
+    deleteAfterRun: false,
   });
 
-  it("reloads cron jobs after filters change during an in-flight append load", async () => {
-    let resolveAppend!: (value: EmptyCronListResponse) => void;
-    const appendResponse = new Promise<EmptyCronListResponse>((resolve) => {
-      resolveAppend = resolve;
-    });
-    const request = vi.fn(async (method: string, payload?: unknown) => {
-      if (method !== "cron.list") {
-        return {};
-      }
-      if (request.mock.calls.length === 1) {
-        expectRecordFields(requireRecord(payload, "append cron.list payload"), {
-          offset: 1,
-        });
-        return appendResponse;
-      }
-      expectRecordFields(requireRecord(payload, "pending append cron.list payload"), {
-        offset: 0,
-        scheduleKind: "cron",
-        lastRunStatus: "unknown",
-      });
-      return { jobs: [], total: 0, hasMore: false, nextOffset: null };
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobs: [
-        {
-          id: "existing",
-          name: "Existing",
-          enabled: true,
-          createdAtMs: 0,
-          updatedAtMs: 0,
-          schedule: { kind: "every", everyMs: 60_000 },
-          sessionTarget: "main",
-          wakeMode: "next-heartbeat",
-          payload: { kind: "systemEvent", text: "ping" },
-        },
-      ],
-      cronJobsHasMore: true,
-      cronJobsNextOffset: 1,
-    });
+  const { state, submit } = editJob(sourceJob);
+  state.cronForm.deliveryThreadId = "thread-42";
+  const patch = patchOf(await submit());
+  expect(patch).not.toHaveProperty("enabled");
+  expect(patch.delivery).toEqual({
+    ...sourceJob.delivery,
+    threadId: "thread-42",
+  });
+});
 
-    const appendLoad = loadCronJobsPage(state, { append: true, tableFilters: true });
-    updateCronJobsFilter(state, {
-      cronJobsScheduleKindFilter: "cron",
-      cronJobsLastStatusFilter: "unknown",
-    });
-    await loadCronJobsPage(state, { tableFilters: true });
-    resolveAppend({ jobs: [], total: 0, hasMore: false, nextOffset: null });
-    await appendLoad;
+it("reads intervals into the largest exact unit without rounding", () => {
+  for (const [everyMs, amount, unit] of [
+    [1, "0.001", "seconds"],
+    [60_000, "1", "minutes"],
+    [7_200_000, "2", "hours"],
+    [86_400_000, "1", "days"],
+    [8_639_999_999_999_999, "8639999999999.999", "seconds"],
+  ] as const) {
+    const { state } = editJob(makeJob({ schedule: { kind: "every", everyMs } }));
+    expect(state.cronForm.everyUnit).toBe(unit);
+    expect(state.cronForm.everyAmount).toBe(amount);
+    expect(parseCronDurationMs(state.cronForm.everyAmount, state.cronForm.everyUnit)).toBe(everyMs);
+  }
+});
 
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(state.cronJobsReloadPending).toBe(false);
-    expect(state.cronJobsReloadPendingTableFilters).toBe(false);
+it("omits an unchanged minute but sends a genuinely changed minute", async () => {
+  const originalAt = new Date(2030, 0, 2, 3, 4, 56, 789).toISOString();
+  const original = makeJob({
+    schedule: { kind: "at", at: originalAt },
+    deleteAfterRun: true,
   });
 
-  it("uses the latest queued cron jobs table-filter mode", async () => {
-    let resolveFirst!: (value: EmptyCronListResponse) => void;
-    const firstResponse = new Promise<EmptyCronListResponse>((resolve) => {
-      resolveFirst = resolve;
-    });
-    const request = vi.fn(async (method: string, payload?: unknown) => {
-      if (method !== "cron.list") {
-        return {};
-      }
-      if (request.mock.calls.length === 1) {
-        return firstResponse;
-      }
-      const pendingPayload = requireRecord(payload, "latest pending cron.list payload");
-      expect(pendingPayload).not.toHaveProperty("scheduleKind");
-      expect(pendingPayload).not.toHaveProperty("lastRunStatus");
-      return { jobs: [], total: 0, hasMore: false, nextOffset: null };
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronJobsScheduleKindFilter: "cron",
-      cronJobsLastStatusFilter: "unknown",
-    });
+  const unchanged = editJob(original);
+  unchanged.state.cronForm.description = "metadata only";
+  expect(patchOf(await unchanged.submit())).not.toHaveProperty("schedule");
 
-    const firstLoad = loadCronJobsPage(state);
-    await loadCronJobsPage(state, { tableFilters: true });
-    await loadCronJobsPage(state);
-    resolveFirst({ jobs: [], total: 0, hasMore: false, nextOffset: null });
-    await firstLoad;
-
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(state.cronJobsReloadPending).toBe(false);
-    expect(state.cronJobsReloadPendingTableFilters).toBe(false);
+  const changed = editJob(original);
+  changed.state.cronForm.scheduleAt = "2030-01-02T03:05";
+  expect(patchOf(await changed.submit()).schedule).toEqual({
+    kind: "at",
+    at: new Date(2030, 0, 2, 3, 5).toISOString(),
   });
+});
 
-  it("drops malformed cron jobs before they enter UI state", async () => {
-    const request = vi.fn(async (method: string) => {
-      if (method === "cron.list") {
-        return {
-          jobs: [
-            { id: "bad-missing-payload", name: "Broken", enabled: true },
-            {
-              id: "job-ok",
-              name: "Daily",
-              enabled: true,
-              createdAtMs: 0,
-              updatedAtMs: 0,
-              schedule: { kind: "cron", expr: "0 9 * * *" },
-              sessionTarget: "main",
-              wakeMode: "next-heartbeat",
-              payload: { kind: "systemEvent", text: "ping" },
-            },
-          ],
-          total: 2,
-          hasMore: false,
-          nextOffset: null,
-        };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-    });
-
-    await loadCronJobsPage(state);
-
-    expect(state.cronJobs.map((job) => job.id)).toEqual(["job-ok"]);
-    expect(state.cronJobsTotal).toBe(2);
-    expect(state.cronJobsHasMore).toBe(false);
-  });
-
-  it("loads and appends paged run history", async () => {
-    const request = vi.fn(async (method: string, payload?: unknown) => {
-      if (method !== "cron.runs") {
-        return {};
-      }
-      const offset = (payload as { offset?: number } | undefined)?.offset ?? 0;
-      if (offset === 0) {
-        return {
-          entries: [{ ts: 2, jobId: "job-1", status: "ok", summary: "newest" }],
-          total: 2,
-          hasMore: true,
-          nextOffset: 1,
-        };
-      }
-      return {
-        entries: [{ ts: 1, jobId: "job-1", status: "ok", summary: "older" }],
-        total: 2,
-        hasMore: false,
-        nextOffset: null,
-      };
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-    });
-
-    await expect(loadCronRuns(state, "job-1")).resolves.toBe("ok");
-    expect(state.cronRuns).toHaveLength(1);
-    expect(state.cronRunsHasMore).toBe(true);
-
-    await loadMoreCronRuns(state);
-    expect(state.cronRuns).toHaveLength(2);
-    expect(state.cronRuns[0]?.summary).toBe("newest");
-    expect(state.cronRuns[1]?.summary).toBe("older");
-  });
-
-  it("returns an error status when run history loading fails", async () => {
-    const request = vi.fn(async () => {
-      throw new Error("cron.runs unavailable");
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-    });
-
-    await expect(loadCronRuns(state, null)).resolves.toBe("error");
-
-    expect(state.cronError).toBe("Error: cron.runs unavailable");
-  });
-
-  it("runs cron job in due mode when requested", async () => {
-    const request = vi.fn(async (method: string, payload?: unknown) => {
-      if (method === "cron.run") {
-        expectRecordFields(requireRecord(payload, "cron.run payload"), {
-          id: "job-due",
-          mode: "due",
-        });
-        return { ok: true };
-      }
-      if (method === "cron.runs") {
-        return { entries: [], total: 0, hasMore: false, nextOffset: null };
-      }
-      return {};
-    });
-    const state = createState({
-      client: { request } as unknown as CronState["client"],
-      cronRunsScope: "job",
-      cronRunsJobId: "job-due",
-    });
-    const job = {
-      id: "job-due",
-      name: "Due test",
-      enabled: true,
-      createdAtMs: 0,
-      updatedAtMs: 0,
-      schedule: { kind: "cron" as const, expr: "0 * * * *" },
-      sessionTarget: "isolated" as const,
-      wakeMode: "now" as const,
-      payload: { kind: "agentTurn" as const, message: "run" },
-      state: {},
-    };
-
-    await runCronJob(state, job, "due");
-
-    expect(request).toHaveBeenCalledWith("cron.run", { id: "job-due", mode: "due" });
-  });
+it("preserves inherited alert fields while editing a command with hidden alert controls", async () => {
+  const { submit } = editFields(
+    { payload: { kind: "command", argv: ["node", "report.mjs"] }, failureAlert: {} },
+    { description: "Only metadata changed" },
+  );
+  const patch = patchOf(await submit());
+  expect(patch).not.toHaveProperty("payload");
+  // oxlint-disable-next-line unicorn/prefer-structured-clone -- hidden controls must not materialize defaults on the wire
+  expect(JSON.parse(JSON.stringify(patch.failureAlert))).toEqual({});
 });

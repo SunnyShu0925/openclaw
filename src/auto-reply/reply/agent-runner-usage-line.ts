@@ -1,29 +1,125 @@
-import { hasNonzeroUsage, type NormalizedUsage } from "../../agents/usage.js";
+import { expectDefined } from "@openclaw/normalization-core";
+import { hasBillableUsage, hasNonzeroUsage, type NormalizedUsage } from "../../agents/usage.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import type { CapturedModelCostPricing } from "../../model-catalog/usage-pricing.js";
 import type { PluginHookReplyUsageState } from "../../plugins/hook-types.js";
+import { promptCacheHitRate } from "../../shared/prompt-cache-hit-rate.js";
+import { formatTokenCount } from "../../utils/token-format.js";
+import { estimateAggregateUsageCostAsync, formatUsd } from "../../utils/usage-format.js";
 import {
-  estimateUsageCost,
-  formatTokenCount,
-  formatUsd,
-  type ModelCostConfig,
-  resolveModelCostConfig,
-} from "../../utils/usage-format.js";
-import { getReplyPayloadMetadata, setReplyPayloadMetadata } from "../reply-payload.js";
+  copyReplyPayloadMetadata,
+  getReplyPayloadMetadata,
+  markReplyPayloadForSourceSuppressionDelivery,
+  setReplyPayloadMetadata,
+} from "../reply-payload.js";
 import { resolveEffectiveResponseUsage } from "../thinking.js";
 import type { ReplyPayload } from "../types.js";
-import { buildUsageContract } from "../usage-bar/contract.js";
 import { loadUsageBarTemplate } from "../usage-bar/template.js";
-import { renderUsageBar } from "../usage-bar/translator.js";
+import { renderUsageBar, type UsageContract } from "../usage-bar/translator.js";
 
-export const formatResponseUsageLine = (params: {
-  usage?: {
-    input?: number;
-    output?: number;
-    cacheRead?: number;
-    cacheWrite?: number;
+function projectUsage(usage: NonNullable<PluginHookReplyUsageState["usage"]>) {
+  const { input = 0, cacheRead, cacheWrite = 0, cacheTelemetry, cacheUnmeasuredInput } = usage;
+  // Context includes every call. Only calls reporting a cache read belong in the hit rate.
+  const promptTotal = (cacheRead ?? 0) + cacheWrite + input;
+  const rate =
+    cacheRead === undefined ||
+    (cacheTelemetry?.state === "unavailable" && cacheUnmeasuredInput === undefined)
+      ? null
+      : promptCacheHitRate({ input, cacheRead, cacheWrite, cacheUnmeasuredInput });
+  return {
+    promptTotal,
+    tokens: {
+      input_tokens: usage.input,
+      output_tokens: usage.output,
+      cache_read_tokens: usage.cacheRead,
+      cache_write_tokens: usage.cacheWrite,
+      total_tokens: usage.total,
+      cache_hit_pct: rate === null ? undefined : Math.round(rate * 100),
+    },
   };
+}
+
+function buildUsageContract(state: PluginHookReplyUsageState, surface?: string): UsageContract {
+  const usage = state.usage ?? {};
+  const { input, output, cacheRead, cacheWrite, total } = usage;
+  const hasSplitTokens = input !== undefined || output !== undefined;
+  const hasTotalOnlyTokens = !hasSplitTokens && total !== undefined;
+  const hasTokens =
+    hasSplitTokens || cacheRead !== undefined || cacheWrite !== undefined || total !== undefined;
+
+  const { promptTotal, tokens } = projectUsage(usage);
+  const last = state.lastUsage;
+
+  const maxTokens = state.contextTokenBudget;
+  const usedTokens =
+    state.contextUsedTokens !== undefined && state.contextUsedTokens > 0
+      ? state.contextUsedTokens
+      : promptTotal > 0
+        ? promptTotal
+        : undefined;
+  const pctUsed =
+    maxTokens && usedTokens !== undefined ? Math.round((usedTokens / maxTokens) * 100) : undefined;
+
+  const overrideSource = state.overrideSource ?? null;
+  const isOverride =
+    state.overrideSource !== undefined &&
+    state.overrideSource !== "" &&
+    state.overrideSource !== "auto";
+
+  return {
+    schema: "openclaw.usageLine.v1",
+    surface: surface ?? null,
+    agentId: state.agentId ?? null,
+    chat_type: state.chatType ?? null,
+    model: {
+      id: state.model ?? null,
+      display_name: state.model ?? null,
+      provider: state.provider ?? null,
+      reasoning: state.reasoningEffort ?? null,
+      actual: state.resolvedRef ?? null,
+      resolved_ref: state.resolvedRef ?? null,
+      requested: state.requested ?? null,
+      is_fallback: state.fallbackUsed === true,
+      is_override: isOverride,
+      override_source: overrideSource,
+      auth_mode: state.authMode ?? null,
+    },
+    state: {
+      fast_mode: state.fastMode ?? null,
+      compactions: state.compactionCount ?? null,
+    },
+    usage: {
+      ...tokens,
+      has_tokens: hasTokens,
+      has_split_tokens: hasSplitTokens,
+      has_total_only_tokens: hasTotalOnlyTokens,
+      last: last ? projectUsage(last).tokens : undefined,
+    },
+    context: {
+      used_tokens: usedTokens,
+      max_tokens: maxTokens,
+      pct_used: pctUsed,
+    },
+    cost: {
+      turn_usd: state.turnUsd ?? null,
+      available: state.turnUsd !== undefined,
+    },
+    timing: {
+      duration_ms: state.durationMs ?? null,
+    },
+    identity: {
+      name: state.identity?.name ?? null,
+      emoji: state.identity?.emoji ?? null,
+      avatar: state.identity?.avatar ?? null,
+    },
+    session: { id: state.sessionId ?? null },
+  };
+}
+
+const formatResponseUsageLine = (params: {
+  usage?: NormalizedUsage;
   showCost: boolean;
-  costConfig?: ModelCostConfig;
+  costUsd?: number;
 }): string | null => {
   const usage = params.usage;
   if (!usage) {
@@ -31,37 +127,30 @@ export const formatResponseUsageLine = (params: {
   }
   const input = usage.input;
   const output = usage.output;
-  if (typeof input !== "number" && typeof output !== "number") {
-    return null;
-  }
-  const inputLabel = typeof input === "number" ? formatTokenCount(input) : "?";
-  const outputLabel = typeof output === "number" ? formatTokenCount(output) : "?";
-  const cacheRead = typeof usage.cacheRead === "number" ? usage.cacheRead : undefined;
-  const cacheWrite = typeof usage.cacheWrite === "number" ? usage.cacheWrite : undefined;
-  const cost =
-    params.showCost && typeof input === "number" && typeof output === "number"
-      ? estimateUsageCost({
-          usage: {
-            input,
-            output,
-            cacheRead: usage.cacheRead,
-            cacheWrite: usage.cacheWrite,
-          },
-          cost: params.costConfig,
-        })
+  const hasSplitTokens = input !== undefined || output !== undefined;
+  const inputLabel = input !== undefined ? formatTokenCount(input) : "?";
+  const outputLabel = output !== undefined ? formatTokenCount(output) : "?";
+  const totalLabel =
+    !hasSplitTokens && usage.total !== undefined
+      ? `${formatTokenCount(usage.total)} total`
       : undefined;
-  const costLabel = params.showCost ? formatUsd(cost) : undefined;
+  const cacheRead = usage.cacheRead;
+  const cacheWrite = usage.cacheWrite;
+  const costLabel = params.showCost ? formatUsd(params.costUsd) : undefined;
   const cacheSuffix =
-    (typeof cacheRead === "number" && cacheRead > 0) ||
-    (typeof cacheWrite === "number" && cacheWrite > 0)
+    (cacheRead ?? 0) > 0 || (cacheWrite ?? 0) > 0
       ? ` · cache ${formatTokenCount(cacheRead ?? 0)} cached / ${formatTokenCount(cacheWrite ?? 0)} new`
       : "";
+  if (!hasSplitTokens && !totalLabel && !cacheSuffix && !costLabel) {
+    return null;
+  }
   const suffix = costLabel ? ` · est ${costLabel}` : "";
-  return `Usage: ${inputLabel} in / ${outputLabel} out${cacheSuffix}${suffix}`;
+  return `Usage: ${totalLabel ?? `${inputLabel} in / ${outputLabel} out`}${cacheSuffix}${suffix}`;
 };
 
-export const resolveResponseUsageLine = (params: {
+export const resolveResponseUsageLine = async (params: {
   config: OpenClawConfig;
+  preparePricing: () => Promise<CapturedModelCostPricing>;
   sessionRaw?: string | null;
   channel?: string;
   usage?: NormalizedUsage;
@@ -69,32 +158,30 @@ export const resolveResponseUsageLine = (params: {
   model?: string;
   preserveUserFacingSessionState?: boolean;
   replyUsageState?: PluginHookReplyUsageState;
-}): string | undefined => {
+}): Promise<string | undefined> => {
   const responseUsageMode = resolveEffectiveResponseUsage(
     params.sessionRaw,
     params.config.messages?.responseUsage,
     params.channel,
   );
-  if (
-    responseUsageMode === "off" ||
-    !hasNonzeroUsage(params.usage) ||
-    params.preserveUserFacingSessionState === true
-  ) {
+  const showCost = responseUsageMode === "full";
+  const hasUsage = showCost ? hasBillableUsage(params.usage) : hasNonzeroUsage(params.usage);
+  if (responseUsageMode === "off" || !hasUsage || params.preserveUserFacingSessionState === true) {
     return undefined;
   }
 
-  const costConfig = resolveModelCostConfig({
-    provider: params.provider,
-    model: params.model,
-    config: params.config,
-    allowPluginNormalization: false,
-  });
-  const showCost = responseUsageMode === "full" && costConfig !== undefined;
-  const formatted = formatResponseUsageLine({
-    usage: params.usage,
-    showCost,
-    costConfig,
-  });
+  const usage = params.usage;
+  const canPriceUsage =
+    usage?.cost !== undefined || (usage?.input !== undefined && usage.output !== undefined);
+  const costUsd =
+    showCost && canPriceUsage
+      ? await estimateAggregateUsageCostAsync({
+          usage,
+          prepareCost: async () =>
+            (await params.preparePricing()).resolve(params.provider, params.model, false),
+        })
+      : undefined;
+  const formatted = formatResponseUsageLine({ usage, showCost, costUsd });
   const usageTemplate =
     responseUsageMode === "full" && params.replyUsageState
       ? loadUsageBarTemplate(params.config.messages?.usageTemplate)
@@ -104,46 +191,52 @@ export const resolveResponseUsageLine = (params: {
       ? renderUsageBar(usageTemplate, buildUsageContract(params.replyUsageState, params.channel))
       : undefined;
 
-  if (rendered) {
-    return rendered;
-  }
-  return formatted ?? undefined;
+  return rendered || formatted || undefined;
 };
 
-export const appendUsageLine = (payloads: ReplyPayload[], line: string): ReplyPayload[] => {
-  let index = -1;
-  for (let i = payloads.length - 1; i >= 0; i -= 1) {
-    if (payloads[i]?.text) {
-      index = i;
-      break;
-    }
+export const appendUsageLine = (
+  payloads: ReplyPayload[],
+  line: string,
+  options?: { completedSourceReply?: boolean },
+): ReplyPayload[] => {
+  const sourceReplyIndex = options?.completedSourceReply
+    ? payloads.findLastIndex((payload) => {
+        const metadata = getReplyPayloadMetadata(payload);
+        return (
+          Boolean(payload?.text) &&
+          Boolean(metadata?.sourceReplyTranscriptMirror) &&
+          metadata?.deliverDespiteSourceReplySuppression === true
+        );
+      })
+    : -1;
+  if (options?.completedSourceReply && sourceReplyIndex === -1) {
+    const footer = markReplyPayloadForSourceSuppressionDelivery({
+      text: line,
+      isStatusNotice: true,
+    });
+    setReplyPayloadMetadata(footer, { responseUsageLine: line });
+    return [...payloads, footer];
   }
+  const index =
+    sourceReplyIndex >= 0 ? sourceReplyIndex : payloads.findLastIndex((payload) => payload?.text);
   if (index === -1) {
-    return [...payloads, { text: line }];
+    return [...payloads, { text: line, isStatusNotice: true }];
   }
-  const existing = payloads[index];
+  const existing = expectDefined(payloads[index], "payloads entry at index");
   const existingText = existing.text ?? "";
   const separator = existingText.endsWith("\n") ? "" : "\n";
-  const next = {
+  const next = copyReplyPayloadMetadata(existing, {
     ...existing,
     text: `${existingText}${separator}${line}`,
-  };
-  const metadata = getReplyPayloadMetadata(existing);
-  // Transcript mirrors must track the mutated text or source-reply delivery drifts.
-  const nextWithMetadata = metadata
-    ? setReplyPayloadMetadata(next, {
-        ...metadata,
-        ...(metadata.sourceReplyTranscriptMirror
-          ? {
-              sourceReplyTranscriptMirror: {
-                ...metadata.sourceReplyTranscriptMirror,
-                text: next.text,
-              },
-            }
-          : {}),
-      })
-    : next;
+  });
+  setReplyPayloadMetadata(next, { responseUsageLine: line });
+  const mirror = getReplyPayloadMetadata(existing)?.sourceReplyTranscriptMirror;
+  if (mirror) {
+    setReplyPayloadMetadata(next, {
+      sourceReplyTranscriptMirror: { ...mirror, text: next.text },
+    });
+  }
   const updated = payloads.slice();
-  updated[index] = nextWithMetadata;
+  updated[index] = next;
   return updated;
 };

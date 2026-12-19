@@ -2,34 +2,22 @@ import { buildExecApprovalPendingReplyPayload } from "openclaw/plugin-sdk/approv
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import type { ReplyPayload } from "openclaw/plugin-sdk/reply-runtime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  clearSignalApprovalReactionTargetsForTest,
-  resolveSignalApprovalReactionTargetWithPersistence,
-} from "./approval-reactions.js";
+import { resolveSignalApprovalReactionTargetWithPersistence } from "./approval-reactions.js";
 
-const sendMocks = vi.hoisted(() => ({
-  sendMessageSignal: vi.fn(),
+const reactionStores = await vi.hoisted(() => import("./approval-reactions.test-support.js"));
+
+const sendMessage = vi.hoisted(() => vi.fn());
+vi.mock("./send.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./send.js")>()),
+  sendMessageSignal: sendMessage,
 }));
-
-vi.mock("./send.js", async () => {
-  const actual = await vi.importActual<typeof import("./send.js")>("./send.js");
-  return {
-    ...actual,
-    sendMessageSignal: sendMocks.sendMessageSignal,
-  };
-});
 
 const { deliverReplies } = await import("./monitor.js");
 
-const botAccount = "+15550009999";
 const approver = "+15551230000";
+const accountUuid = "123e4567-e89b-12d3-a456-426614174000";
 const cfg = {
-  channels: {
-    signal: {
-      account: botAccount,
-      allowFrom: [approver],
-    },
-  },
+  channels: { signal: { accountUuid, allowFrom: [approver] } },
   approvals: {
     exec: {
       enabled: true,
@@ -45,7 +33,7 @@ async function deliverReplyPayload(payload: ReplyPayload) {
     replies: [payload],
     target: approver,
     baseUrl: "http://127.0.0.1:8080",
-    account: botAccount,
+    accountUuid,
     accountId: "default",
     runtime: { log: vi.fn() } as never,
     maxBytes: 8 * 1024 * 1024,
@@ -54,74 +42,83 @@ async function deliverReplyPayload(payload: ReplyPayload) {
   });
 }
 
-describe("Signal monitor approval reply delivery", () => {
+function resolveReaction() {
+  return resolveSignalApprovalReactionTargetWithPersistence({
+    accountId: "default",
+    conversationKey: approver,
+    messageId: "1700000000200",
+    reactionKey: "👍",
+    targetAuthorUuid: accountUuid,
+  });
+}
+
+const sentText = () => String(sendMessage.mock.calls[0]?.[1] ?? "");
+
+describe("Signal monitor reply delivery", () => {
   beforeEach(() => {
-    clearSignalApprovalReactionTargetsForTest();
-    sendMocks.sendMessageSignal.mockReset().mockResolvedValue({
+    reactionStores.clearSignalApprovalReactionStoresForTest();
+    sendMessage.mockReset().mockResolvedValue({
       messageId: "1700000000200",
     });
   });
 
-  it("adds reaction hints and registers structured approval replies delivered by the monitor", async () => {
-    const payload = buildExecApprovalPendingReplyPayload({
-      approvalId: "exec-monitor-structured",
-      approvalSlug: "exec-mon",
-      allowedDecisions: ["allow-once", "deny"],
-      command: "printf monitor",
-      host: "gateway",
-      agentId: "main",
-      sessionKey: "agent:main:signal:direct:+15551230000",
+  it("preserves ordinary control-only presentation fallback text", async () => {
+    await deliverReplyPayload({
+      presentation: {
+        blocks: [
+          {
+            type: "buttons",
+            buttons: [{ label: "Retry", action: { type: "command", command: "/retry" } }],
+          },
+        ],
+      },
     });
+
+    expect(sentText()).toBe("- Retry: `/retry`");
+  });
+
+  it("materializes mixed approvals and binds their reactions for UUID-only accounts", async () => {
+    const payload = buildExecApprovalPendingReplyPayload({
+      approvalId: "exec-monitor-mixed",
+      approvalSlug: "exec-monitor-mixed",
+      allowedDecisions: ["allow-once", "deny"],
+      command: "printf mixed",
+      host: "gateway",
+    });
+    payload.presentation = {
+      ...payload.presentation!,
+      blocks: [
+        { type: "context", text: "Deployment audit context" },
+        ...payload.presentation!.blocks,
+      ],
+    };
 
     await deliverReplyPayload(payload);
 
-    const sentText = String(sendMocks.sendMessageSignal.mock.calls[0]?.[1] ?? "");
-    expect(sentText).toContain("React with:\n\n👍 Allow Once\n👎 Deny");
-    await expect(
-      resolveSignalApprovalReactionTargetWithPersistence({
-        accountId: "default",
-        conversationKey: approver,
-        messageId: "1700000000200",
-        reactionKey: "👍",
-        targetAuthor: botAccount,
-      }),
-    ).resolves.toEqual({
-      approvalId: "exec-monitor-structured",
+    const text = sentText();
+    expect(text).toContain("Deployment audit context");
+    expect(text.match(/React with:/g)).toHaveLength(1);
+    expect(text.match(/\/approve exec-monitor-mixed allow-once/g)).toHaveLength(1);
+    expect(text.match(/\/approve exec-monitor-mixed deny/g)).toHaveLength(1);
+    expect(text).not.toMatch(/- Allow Once:|- Deny:/);
+    expect(text).toContain("React with:\n\n👍 Allow Once\n👎 Deny");
+    await expect(resolveReaction()).resolves.toEqual({
+      approvalId: "exec-monitor-mixed",
       approvalKind: "exec",
       decision: "allow-once",
       route: {
         deliveryMode: "target",
         to: approver,
         accountId: "default",
-        agentId: "main",
-        sessionKey: "agent:main:signal:direct:+15551230000",
       },
     });
   });
 
   it("does not bind ordinary monitor replies that quote approval commands", async () => {
-    const payload = {
-      text: [
-        "The docs show this example:",
-        "Exec approval required",
-        "ID: exec-monitor-quoted",
-        "",
-        "Reply with: /approve exec-monitor-quoted allow-once|deny",
-      ].join("\n"),
-    };
-
-    await deliverReplyPayload(payload);
-
-    const sentText = String(sendMocks.sendMessageSignal.mock.calls[0]?.[1] ?? "");
-    expect(sentText).not.toContain("React with:");
-    await expect(
-      resolveSignalApprovalReactionTargetWithPersistence({
-        accountId: "default",
-        conversationKey: approver,
-        messageId: "1700000000200",
-        reactionKey: "👍",
-        targetAuthor: botAccount,
-      }),
-    ).resolves.toBeNull();
+    await deliverReplyPayload({
+      text: "The docs show this example:\nExec approval required\nID: exec-monitor-quoted\n\nReply with: /approve exec-monitor-quoted allow-once|deny",
+    });
+    expect(sentText()).not.toContain("React with:");
+    await expect(resolveReaction()).resolves.toBeNull();
   });
 });

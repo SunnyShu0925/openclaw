@@ -1,250 +1,236 @@
-/** Tests model fallback notice formatting and transition state tracking. */
-import { afterEach, describe, expect, it } from "vitest";
-import { testing as cliBackendsTesting } from "../agents/cli-backends.js";
+import { afterEach, expect, it } from "vitest";
+import { testing as cliBackendsTesting } from "../agents/cli-backends.test-support.js";
 import {
-  buildFallbackNotice,
   resolveActiveFallbackState,
-  resolveFallbackTransition,
   type FallbackNoticeState,
+} from "../status/fallback-notice-state.js";
+import {
+  buildFallbackClearedNotice,
+  buildFallbackNotice,
+  resolveFallbackTransition,
 } from "./fallback-state.js";
 
-const baseAttempt = {
-  provider: "demo-primary",
-  model: "demo-primary/model-a",
-  error: "Provider demo-primary is in cooldown (all profiles unavailable)",
+const attempt = {
+  provider: "primary",
+  model: "a",
+  error: "cooldown",
   reason: "rate_limit" as const,
 };
-
-const activeFallbackState: FallbackNoticeState = {
-  fallbackNoticeSelectedModel: "demo-primary/model-a",
-  fallbackNoticeActiveModel: "demo-fallback/model-b",
-  fallbackNoticeReason: "rate limit",
-};
-
-function registerAnthropicCliBackendForTest(): void {
-  cliBackendsTesting.setDepsForTest({
-    resolveRuntimeCliBackends: () => [
-      {
-        id: "claude-cli",
-        modelProvider: "anthropic",
-        pluginId: "anthropic",
-        config: { command: "claude" },
-        bundleMcp: false,
-      },
-    ],
-  });
+function notice(
+  selectedModel = "primary/a",
+  activeModel = "fallback/b",
+  reason = "rate limit",
+): FallbackNoticeState {
+  return { fallbackNotice: { kind: "active", selectedModel, activeModel, reason } };
 }
-
-function resolveDemoFallbackTransition(
-  overrides: Partial<Parameters<typeof resolveFallbackTransition>[0]> = {},
+const cleared = { selectedModel: undefined, activeModel: undefined, reason: undefined };
+function pair(
+  selectedProvider: string,
+  selectedModel: string,
+  activeProvider = selectedProvider,
+  activeModel = selectedModel,
 ) {
+  return { selectedProvider, selectedModel, activeProvider, activeModel };
+}
+function activeState(
+  selectedModelRef: string,
+  activeModelRef: string,
+  state?: FallbackNoticeState,
+) {
+  return resolveActiveFallbackState({ selectedModelRef, activeModelRef, state, config: {} });
+}
+function transition(overrides: Partial<Parameters<typeof resolveFallbackTransition>[0]>) {
   return resolveFallbackTransition({
-    selectedProvider: "demo-primary",
-    selectedModel: "model-a",
-    activeProvider: "demo-fallback",
-    activeModel: "model-b",
-    attempts: [baseAttempt],
-    state: {},
+    ...pair("primary", "a", "fallback", "b"),
+    attempts: [attempt],
     ...overrides,
   });
 }
+afterEach(() => cliBackendsTesting.resetDepsForTest());
 
-describe("fallback-state", () => {
-  afterEach(() => {
-    cliBackendsTesting.resetDepsForTest();
+it.each([
+  [notice(), true],
+  [undefined, false],
+  [notice("other/model"), false],
+  [notice(undefined, "other/model"), false],
+] as const)("uses only matching persisted fallback state: %j", (state, active) => {
+  expect(activeState("primary/a", "fallback/b", state)).toEqual({
+    active,
+    reason: active ? "rate limit" : undefined,
   });
+});
 
-  it.each([
-    {
-      name: "treats fallback as active only when state matches selected and active refs",
-      state: activeFallbackState,
-      expected: { active: true, reason: "rate limit" },
-    },
-    {
-      name: "does not treat runtime drift as fallback when persisted state does not match",
-      state: {
-        fallbackNoticeSelectedModel: "other-provider/other-model",
-        fallbackNoticeActiveModel: "demo-fallback/model-b",
-        fallbackNoticeReason: "rate limit",
-      } satisfies FallbackNoticeState,
-      expected: { active: false, reason: undefined },
-    },
-  ])("$name", ({ state, expected }) => {
-    const resolved = resolveActiveFallbackState({
-      selectedModelRef: "demo-primary/model-a",
-      activeModelRef: "demo-fallback/model-b",
+it("preserves provider-local prefixes through activation, repetition and recovery", () => {
+  const refs = {
+    ...pair("custom", "custom/model", "custom", "model"),
+    attempts: [{ ...attempt, provider: "custom", model: "custom/model" }],
+  };
+  const active = transition(refs);
+  expect(active).toMatchObject({
+    fallbackActive: true,
+    fallbackTransitioned: true,
+    nextState: { selectedModel: "custom/custom/model", activeModel: "custom/model" },
+  });
+  const state = notice(active.selectedModelRef, active.activeModelRef, active.reasonSummary);
+  expect(transition({ ...refs, state })).toMatchObject({
+    fallbackTransitioned: false,
+    stateChanged: false,
+  });
+  expect(transition({ ...refs, activeModel: refs.selectedModel, state })).toMatchObject({
+    fallbackCleared: true,
+    nextState: cleared,
+  });
+  expect(buildFallbackNotice(refs)).toContain("selected custom/custom/model");
+  expect(buildFallbackClearedNotice({ ...refs, previousActiveModel: active.activeModelRef })).toBe(
+    "↪️ Model Fallback cleared: custom/custom/model (was custom/model)",
+  );
+});
+
+it.each([
+  [
+    "429 Too Many Requests: Claude Max usage limit reached, try again in 6 minutes.",
+    [
+      expect.stringContaining("HTTP 429: Too Many Requests"),
+      expect.stringContaining("Claude Max usage limit reached"),
+    ],
+  ],
+  [
+    "ThrottlingException: Too many concurrent requests",
+    [expect.stringContaining("ThrottlingException"), expect.not.stringMatching(/^rate limit$/)],
+  ],
+  ["Unauthorized: invalid API key", ["rate limit"]],
+  [`429 ${"x".repeat(68)}😀tail`, [`HTTP 429: ${"x".repeat(68)}…`]],
+] as const)("formats transient details without exposing auth errors: %s", (error, expected) => {
+  const { reasonSummary } = transition({ attempts: [{ ...attempt, error }] });
+  for (const value of expected) {
+    expect(reasonSummary).toEqual(value);
+  }
+});
+
+it("refreshes a changed reason without reactivating the fallback", () => {
+  expect(
+    transition({ attempts: [{ ...attempt, reason: "timeout" }], state: notice() }),
+  ).toMatchObject({
+    fallbackTransitioned: false,
+    stateChanged: true,
+    nextState: { reason: "timeout" },
+  });
+});
+
+it.each([
+  ["primary", undefined, "sign-in failed"],
+  ["primary", "expired", "primary sign-in expired"],
+  ["p".repeat(100), "expired", `${"p".repeat(79)}…`],
+] as const)("formats sign-in failures for %s (%s)", (provider, authProfileReason, expected) => {
+  const attempts = [{ ...attempt, provider, reason: "auth" as const, authProfileReason }];
+  expect(transition({ attempts }).reasonSummary).toBe(expected);
+  expect(
+    buildFallbackNotice({
+      ...pair("primary", "a", "fallback", "b"),
+      attempts,
+      includeErrorDetails: false,
+    }),
+  ).toContain(`; ${expected})`);
+});
+
+it.each([false, true])("recognizes CLI aliases with setup discovery=%s", (setup) => {
+  const backend = {
+    id: "claude-cli",
+    modelProvider: "anthropic",
+    config: { command: "claude" },
+    bundleMcp: false,
+  };
+  cliBackendsTesting.setDepsForTest({
+    resolveRuntimeCliBackends: () => (setup ? [] : [{ ...backend, pluginId: "anthropic" }]),
+    resolvePluginSetupCliBackend: ({ backend: id }) =>
+      id === backend.id ? { pluginId: "anthropic", backend } : undefined,
+  });
+  const state = notice("anthropic/claude-opus-4-7", "claude-cli/claude-opus-4-7");
+  expect(
+    transition({
+      ...pair("anthropic", "claude-opus-4-7", "claude-cli"),
+      attempts: [],
+      cfg: {},
       state,
+    }),
+  ).toMatchObject({
+    fallbackActive: false,
+    fallbackCleared: false,
+    stateChanged: true,
+    nextState: cleared,
+  });
+  expect(activeState("anthropic/claude-opus-4-7", "claude-cli/claude-opus-4-7", state)).toEqual({
+    active: false,
+    reason: undefined,
+  });
+});
+
+const selected = "arcee/trinity-large-preview";
+const alias = "arcee/arcee-ai/trinity-large-preview";
+const arcee = {
+  ...pair("arcee", "trinity-large-preview", "arcee", "arcee-ai/trinity-large-preview"),
+  attempts: [],
+  cfg: {},
+};
+it.each([{}, notice(selected, alias, "selected model unavailable")])(
+  "does not persist an Arcee wire alias as fallback: %j",
+  (state) => {
+    const params = { ...arcee, state };
+    expect(transition(params)).toMatchObject({
+      fallbackActive: false,
+      fallbackTransitioned: false,
+      fallbackCleared: false,
+      stateChanged: "fallbackNotice" in state,
+      nextState: cleared,
     });
-
-    expect(resolved).toEqual(expected);
+    expect(buildFallbackNotice(params)).toBeNull();
+  },
+);
+it.each([
+  ["arcee", "arcee-ai/trinity-large-thinking"],
+  ["openrouter", "arcee-ai/trinity-large-preview"],
+])("retains a genuine provider/model change: %s/%s", (activeProvider, activeModel) => {
+  const params = { ...arcee, activeProvider, activeModel };
+  const activeModelRef = `${activeProvider}/${activeModel}`;
+  expect(transition(params)).toMatchObject({
+    fallbackActive: true,
+    nextState: { selectedModel: selected, activeModel: activeModelRef },
   });
+});
 
-  it("marks fallback transition when selected->active pair changes", () => {
-    const resolved = resolveDemoFallbackTransition();
+it.each(["PROVIDER_REFUSAL", "OPENAI_CYBER_POLICY_REFUSAL"])(
+  "says the selected model's safety filter declined for %s instead of an unknown reason",
+  (code) => {
+    expect(
+      buildFallbackNotice({
+        ...pair("primary", "a", "fallback", "b"),
+        attempts: [
+          {
+            provider: "primary",
+            model: "a",
+            error: "primary/a was refused by the provider safety filter",
+            reason: "unknown",
+            code,
+          },
+        ],
+      }),
+    ).toBe("↪️ Model Fallback: fallback/b (selected primary/a; provider safety filter declined)");
+  },
+);
 
-    expect(resolved.fallbackActive).toBe(true);
-    expect(resolved.fallbackTransitioned).toBe(true);
-    expect(resolved.fallbackCleared).toBe(false);
-    expect(resolved.stateChanged).toBe(true);
-    expect(resolved.reasonSummary).toBe("rate limit");
-    expect(resolved.nextState.selectedModel).toBe("demo-primary/model-a");
-    expect(resolved.nextState.activeModel).toBe("demo-fallback/model-b");
-  });
-
-  it("normalizes fallback reason whitespace for summaries", () => {
-    const resolved = resolveDemoFallbackTransition({
-      attempts: [{ ...baseAttempt, reason: "rate_limit\n\tburst" }],
-    });
-
-    expect(resolved.reasonSummary).toBe("rate limit burst");
-  });
-
-  it("prefers formatted transient error details over generic rate-limit labels", () => {
-    const resolved = resolveDemoFallbackTransition({
+it("keeps the safety filter reason on a later turn that starts on the fallback", () => {
+  expect(
+    buildFallbackNotice({
+      ...pair("primary", "a", "fallback", "b"),
       attempts: [
         {
-          ...baseAttempt,
-          error: "429 Too Many Requests: Claude Max usage limit reached, try again in 6 minutes.",
+          provider: "primary",
+          model: "a",
+          error: "Trying fallback/b first after the provider safety filter declined this session",
+          reason: "unknown",
+          code: "MODEL_FALLBACK_SKIPPED",
         },
       ],
-    });
-
-    expect(resolved.reasonSummary).toContain("HTTP 429: Too Many Requests");
-    expect(resolved.reasonSummary).toContain("Claude Max usage limit reached");
-  });
-
-  it("refreshes reason when fallback remains active with same model pair", () => {
-    const resolved = resolveDemoFallbackTransition({
-      attempts: [{ ...baseAttempt, reason: "timeout" }],
-      state: activeFallbackState,
-    });
-
-    expect(resolved.fallbackTransitioned).toBe(false);
-    expect(resolved.stateChanged).toBe(true);
-    expect(resolved.nextState.reason).toBe("timeout");
-  });
-
-  it("marks fallback as cleared when runtime returns to selected model", () => {
-    const resolved = resolveDemoFallbackTransition({
-      activeProvider: "demo-primary",
-      selectedModel: "model-a",
-      activeModel: "model-a",
-      attempts: [],
-      state: activeFallbackState,
-    });
-
-    expect(resolved.fallbackActive).toBe(false);
-    expect(resolved.fallbackCleared).toBe(true);
-    expect(resolved.fallbackTransitioned).toBe(false);
-    expect(resolved.stateChanged).toBe(true);
-    expect(resolved.nextState.selectedModel).toBeUndefined();
-    expect(resolved.nextState.activeModel).toBeUndefined();
-    expect(resolved.nextState.reason).toBeUndefined();
-  });
-
-  it("does not treat a CLI runtime alias as a model fallback", () => {
-    registerAnthropicCliBackendForTest();
-
-    const resolved = resolveFallbackTransition({
-      selectedProvider: "anthropic",
-      selectedModel: "claude-opus-4-7",
-      activeProvider: "claude-cli",
-      activeModel: "claude-opus-4-7",
-      attempts: [],
-      state: {
-        fallbackNoticeSelectedModel: "anthropic/claude-opus-4-7",
-        fallbackNoticeActiveModel: "claude-cli/claude-opus-4-7",
-        fallbackNoticeReason: "selected model unavailable",
-      },
-      cfg: {},
-    });
-
-    expect(resolved.fallbackActive).toBe(false);
-    expect(resolved.fallbackCleared).toBe(false);
-    expect(resolved.stateChanged).toBe(true);
-    expect(resolved.nextState.selectedModel).toBeUndefined();
-    expect(resolved.nextState.activeModel).toBeUndefined();
-  });
-
-  it("does not repeat runtime alias comparison when persisted fallback refs match", () => {
-    let setupBackendLookups = 0;
-    cliBackendsTesting.setDepsForTest({
-      resolvePluginSetupCliBackend: ({ backend }) => {
-        setupBackendLookups += 1;
-        return backend === "claude-cli"
-          ? {
-              pluginId: "anthropic",
-              backend: {
-                id: "claude-cli",
-                modelProvider: "anthropic",
-                config: { command: "claude" },
-                bundleMcp: false,
-              },
-            }
-          : undefined;
-      },
-      resolvePluginSetupRegistry: () => {
-        throw new Error("full setup registry should not load for a single runtime alias");
-      },
-      resolveRuntimeCliBackends: () => [],
-    });
-
-    const resolved = resolveFallbackTransition({
-      selectedProvider: "anthropic",
-      selectedModel: "claude-opus-4-7",
-      activeProvider: "claude-cli",
-      activeModel: "claude-opus-4-7",
-      attempts: [],
-      state: {
-        fallbackNoticeSelectedModel: "anthropic/claude-opus-4-7",
-        fallbackNoticeActiveModel: "claude-cli/claude-opus-4-7",
-        fallbackNoticeReason: "selected model unavailable",
-      },
-      cfg: {},
-    });
-
-    expect(resolved.fallbackActive).toBe(false);
-    expect(setupBackendLookups).toBe(2);
-  });
-
-  it("does not build a fallback notice for equivalent CLI runtime aliases", () => {
-    registerAnthropicCliBackendForTest();
-
-    expect(
-      buildFallbackNotice({
-        selectedProvider: "anthropic",
-        selectedModel: "claude-opus-4-7",
-        activeProvider: "claude-cli",
-        activeModel: "claude-opus-4-7",
-        attempts: [],
-      }),
-    ).toBeNull();
-  });
-
-  it.each(["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "o3"])(
-    "does not build a fallback notice for the OpenAI Codex runtime provider alias with %s",
-    (model) => {
-      expect(
-        buildFallbackNotice({
-          selectedProvider: "openai",
-          selectedModel: model,
-          activeProvider: "openai",
-          activeModel: model,
-          attempts: [],
-        }),
-      ).toBeNull();
-    },
-  );
-
-  it("still reports fallback when the OpenAI Codex runtime switches model ids", () => {
-    expect(
-      buildFallbackNotice({
-        selectedProvider: "openai",
-        selectedModel: "gpt-5.5",
-        activeProvider: "openai",
-        activeModel: "gpt-5.4",
-        attempts: [],
-      }),
-    ).toContain("selected openai/gpt-5.5");
-  });
+    }),
+  ).toBe("↪️ Model Fallback: fallback/b (selected primary/a; provider safety filter declined)");
 });

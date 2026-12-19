@@ -1,5 +1,5 @@
-// Matrix type declarations define plugin contracts.
 import type { MessageReceipt } from "openclaw/plugin-sdk/channel-outbound";
+import type { OutboundMediaAccess } from "openclaw/plugin-sdk/media-runtime";
 import type { CoreConfig } from "../../types.js";
 import { MATRIX_ANNOTATION_RELATION_TYPE, MATRIX_REACTION_EVENT_TYPE } from "../reaction-common.js";
 import type {
@@ -12,7 +12,6 @@ import type {
   VideoFileInfo,
 } from "../sdk.js";
 
-// Message types
 export const MsgType = {
   Text: "m.text",
   Image: "m.image",
@@ -22,14 +21,12 @@ export const MsgType = {
   Notice: "m.notice",
 } as const;
 
-// Relation types
 export const RelationType = {
   Annotation: MATRIX_ANNOTATION_RELATION_TYPE,
   Replace: "m.replace",
   Thread: "m.thread",
 } as const;
 
-// Event types
 export const EventType = {
   Direct: "m.direct",
   Reaction: MATRIX_REACTION_EVENT_TYPE,
@@ -40,11 +37,11 @@ export const MATRIX_OPENCLAW_FINALIZED_PREVIEW_KEY = "com.openclaw.finalized_pre
 
 export type MatrixDirectAccountData = Record<string, string[]>;
 
-export type MatrixReplyRelation = {
+type MatrixReplyRelation = {
   "m.in_reply_to": { event_id: string };
 };
 
-export type MatrixThreadRelation = {
+type MatrixThreadRelation = {
   rel_type: typeof RelationType.Thread;
   event_id: string;
   is_falling_back?: boolean;
@@ -57,11 +54,7 @@ type MatrixReplyMeta = {
   "m.relates_to"?: MatrixRelation;
 };
 
-export type MatrixMediaInfo =
-  | FileWithThumbnailInfo
-  | DimensionalFileInfo
-  | TimedFileInfo
-  | VideoFileInfo;
+type MatrixMediaInfo = FileWithThumbnailInfo | DimensionalFileInfo | TimedFileInfo | VideoFileInfo;
 
 export type MatrixTextContent = TextualMessageEventContent & MatrixReplyMeta;
 
@@ -82,27 +75,29 @@ export type MatrixSendResult = {
   roomId: string;
   primaryMessageId?: string;
   receipt: MessageReceipt;
+  content: string;
 };
 
 export type MatrixSendOpts = {
   cfg: CoreConfig;
   client?: import("../sdk.js").MatrixClient;
   mediaUrl?: string;
-  mediaAccess?: {
-    localRoots?: readonly string[];
-    readFile?: (filePath: string) => Promise<Buffer>;
-  };
+  mediaAccess?: OutboundMediaAccess;
   mediaLocalRoots?: readonly string[];
   mediaReadFile?: (filePath: string) => Promise<Buffer>;
   accountId?: string;
   replyToId?: string;
+  fallbackReplyToId?: string;
   threadId?: string | number | null;
   timeoutMs?: number;
-  /** Additional Matrix event content fields to merge into the first sent event. */
+  deliveryQueueId?: string;
+  deliveryPartIndex?: number;
+  deliveryPartCount?: number;
+  onPlatformSendDispatch?: () => Promise<void>;
+  assertDirectAdapterHandoff?: () => void;
+  signal?: AbortSignal;
   extraContent?: MatrixExtraContentFields;
-  /** Send audio as voice message instead of audio file. Defaults to false. */
   audioAsVoice?: boolean;
-  /** Persist each concrete platform send before any later event can fail. */
   onDeliveryResult?: (result: MatrixSendResult) => Promise<void> | void;
 };
 
@@ -114,8 +109,6 @@ export type MatrixMediaMsgType =
 
 export type MatrixTextMsgType = typeof MsgType.Text | typeof MsgType.Notice;
 
-export type MediaKind = "image" | "audio" | "video" | "document" | "unknown";
-
 export type MatrixFormattedContent = MessageEventContent & {
   format?: string;
   formatted_body?: string;
@@ -123,12 +116,4 @@ export type MatrixFormattedContent = MessageEventContent & {
 
 export type MatrixExtraContentFields = Record<string, unknown>;
 
-/**
- * MSC4357 live marker key.
- * When present on event content, signals that the message is still being
- * streamed (e.g. an LLM generating a response). Supporting clients render
- * the message with a streaming animation until an edit without this marker
- * arrives, indicating the stream is complete.
- * @see https://github.com/matrix-org/matrix-spec-proposals/pull/4357
- */
 export const MSC4357_LIVE_KEY = "org.matrix.msc4357.live" as const;

@@ -1,19 +1,34 @@
-// Exposes generic path guard helpers with fs-safe defaults.
-import "./fs-safe-defaults.js";
+import path from "node:path";
+import { isPathInside } from "@openclaw/fs-safe/path";
 
-// Generic path guard facade for containment checks and safe relative paths.
 export {
-  isNotFoundPathError,
   hasNodeErrorCode,
-  isNodeError,
-  isPathInside,
-  isPathInsideWithRealpath,
-  isSymlinkOpenError,
-  isWithinDir,
+  isNotFoundPathError,
   normalizeWindowsPathForComparison,
-  resolveSafeBaseDir,
-  resolveSafeRelativePath,
-  safeRealpathSync,
   safeStatSync,
-  splitSafeRelativePath,
 } from "@openclaw/fs-safe/path";
+export { isPathInside };
+
+export function relativePathEscapesRoot(relativePath: string): boolean {
+  return (
+    relativePath === ".." ||
+    relativePath.startsWith("../") ||
+    relativePath.startsWith("..\\") ||
+    path.isAbsolute(relativePath)
+  );
+}
+
+export function isPathStrictlyInside(root: string, target: string): boolean {
+  return isPathInside(root, target) && !isPathInside(target, root);
+}
+
+export function normalizeWindowsPathPreservingCase(input: string): string {
+  const normalized = path.win32.normalize(input);
+  if (!normalized.startsWith("\\\\?\\")) {
+    return normalized;
+  }
+  const withoutPrefix = normalized.slice(4);
+  return withoutPrefix.toUpperCase().startsWith("UNC\\")
+    ? `\\\\${withoutPrefix.slice(4)}`
+    : withoutPrefix;
+}

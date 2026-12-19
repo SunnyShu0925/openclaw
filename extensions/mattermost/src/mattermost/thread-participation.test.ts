@@ -1,115 +1,112 @@
-// Mattermost tests cover thread participation cache plugin behavior.
+import { resolveGlobalDedupeCache } from "openclaw/plugin-sdk/dedupe-runtime";
 import type { OpenKeyedStoreOptions } from "openclaw/plugin-sdk/plugin-state-runtime";
-import {
-  createPluginStateKeyedStoreForTests,
-  resetPluginStateStoreForTests,
-} from "openclaw/plugin-sdk/plugin-state-test-runtime";
+import * as initialStateRuntime from "openclaw/plugin-sdk/plugin-state-test-runtime";
 import type { PluginRuntime } from "openclaw/plugin-sdk/runtime-store";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { setMattermostRuntime } from "../runtime.js";
-import {
-  clearMattermostThreadParticipationCache,
-  hasMattermostThreadParticipationWithPersistence,
-  recordMattermostThreadParticipation,
-} from "./thread-participation.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Drain microtasks + the immediate queue so the fire-and-forget persistent write
-// in recordMattermostThreadParticipation has settled before we assert on it.
-const flush = (): Promise<void> =>
-  new Promise((resolve) => {
-    setImmediate(resolve);
-  });
+const threadParticipationMemory = resolveGlobalDedupeCache(
+  Symbol.for("openclaw.mattermostThreadParticipation"),
+  { ttlMs: 7 * 24 * 60 * 60 * 1000, maxSize: 5000 },
+);
 
-function setRuntime(openKeyedStore: (options: OpenKeyedStoreOptions) => unknown): void {
+let stateRuntime = initialStateRuntime;
+let setMattermostRuntime: typeof import("../runtime.js").setMattermostRuntime;
+let hasMattermostThreadParticipationWithPersistence: typeof import("./thread-participation.js").hasMattermostThreadParticipationWithPersistence;
+let recordMattermostThreadParticipation: typeof import("./thread-participation.js").recordMattermostThreadParticipation;
+
+function setRuntime(openKeyedStoreV2: (options: OpenKeyedStoreOptions) => unknown): void {
   setMattermostRuntime({
-    state: { openKeyedStore },
+    state: { openKeyedStoreV2 },
     logging: { getChildLogger: () => ({ warn() {} }) },
   } as unknown as PluginRuntime);
 }
 
-function setPersistentRuntime(): void {
-  setRuntime((options) => createPluginStateKeyedStoreForTests("mattermost", options));
+function hasParticipation(accountId = "acct", threadRootId = "root-1", channelId = "chan") {
+  return hasMattermostThreadParticipationWithPersistence({
+    accountId,
+    channelId,
+    threadRootId,
+  });
 }
 
 describe("mattermost thread participation", () => {
-  beforeEach(() => {
-    resetPluginStateStoreForTests();
-    clearMattermostThreadParticipationCache();
-    setPersistentRuntime();
+  beforeEach(async () => {
+    stateRuntime.resetPluginStateStoreForTests();
+    threadParticipationMemory.clear();
+    vi.resetModules();
+    stateRuntime = await import("openclaw/plugin-sdk/plugin-state-test-runtime");
+    ({ setMattermostRuntime } = await import("../runtime.js"));
+    ({ hasMattermostThreadParticipationWithPersistence, recordMattermostThreadParticipation } =
+      await import("./thread-participation.js"));
+    setRuntime((options) =>
+      stateRuntime.createPluginStateKeyedStoreV2ForTests("mattermost", options, {
+        assertCurrent() {},
+      }),
+    );
   });
 
   afterEach(() => {
-    clearMattermostThreadParticipationCache();
-    resetPluginStateStoreForTests();
+    threadParticipationMemory.clear();
+    stateRuntime.resetPluginStateStoreForTests();
+    vi.restoreAllMocks();
   });
 
   it("remembers a thread the bot replied in", async () => {
-    recordMattermostThreadParticipation("acct", "chan", "root-1");
-    await expect(
-      hasMattermostThreadParticipationWithPersistence({
-        accountId: "acct",
-        channelId: "chan",
-        threadRootId: "root-1",
-      }),
-    ).resolves.toBe(true);
+    await recordMattermostThreadParticipation("acct", "chan", "root-1");
+    await expect(hasParticipation()).resolves.toBe(true);
   });
 
   it("isolates participation by account, channel, and thread", async () => {
-    recordMattermostThreadParticipation("acct", "chan", "root-1");
-    await flush();
-    for (const probe of [
-      { accountId: "other", channelId: "chan", threadRootId: "root-1" },
-      { accountId: "acct", channelId: "other", threadRootId: "root-1" },
-      { accountId: "acct", channelId: "chan", threadRootId: "root-2" },
+    await recordMattermostThreadParticipation("acct", "chan", "root-1");
+    for (const [account, thread, channel] of [
+      ["other", "root-1", "chan"],
+      ["acct", "root-1", "other"],
+      ["acct", "root-2", "chan"],
     ]) {
-      await expect(hasMattermostThreadParticipationWithPersistence(probe)).resolves.toBe(false);
+      await expect(hasParticipation(account, thread, channel)).resolves.toBe(false);
     }
   });
 
   it("ignores empty identifiers", async () => {
-    recordMattermostThreadParticipation("", "chan", "root-1");
-    await expect(
-      hasMattermostThreadParticipationWithPersistence({
-        accountId: "",
-        channelId: "chan",
-        threadRootId: "root-1",
-      }),
-    ).resolves.toBe(false);
+    await recordMattermostThreadParticipation("", "chan", "root-1");
+    await expect(hasParticipation("")).resolves.toBe(false);
   });
 
-  it("recovers participation from the persistent store after the in-memory cache is lost", async () => {
-    recordMattermostThreadParticipation("acct", "chan", "root-1");
-    await flush();
-    // Simulate a restart: in-memory cache cleared, persistent SQLite store intact.
-    clearMattermostThreadParticipationCache();
-    await expect(
-      hasMattermostThreadParticipationWithPersistence({
-        accountId: "acct",
-        channelId: "chan",
-        threadRootId: "root-1",
-      }),
-    ).resolves.toBe(true);
+  it("restores participation after a restart without extending its original expiry", async () => {
+    const repliedAt = 1_711_406_400_000;
+    const now = vi.spyOn(Date, "now").mockReturnValue(repliedAt);
+    await recordMattermostThreadParticipation("acct", "chan", "root-1");
+    now.mockReturnValue(repliedAt + 7 * 24 * 60 * 60 * 1000 - 1000);
+    threadParticipationMemory.clear();
+    await expect(hasParticipation()).resolves.toBe(true);
+
+    now.mockReturnValue(repliedAt + 7 * 24 * 60 * 60 * 1000 + 1000);
+    await expect(hasParticipation()).resolves.toBe(false);
   });
 
   it("degrades to in-memory only when the persistent store fails", async () => {
     setRuntime(() => {
       throw new Error("sqlite unavailable");
     });
-    // record + read must not throw; the in-memory cache still answers.
-    recordMattermostThreadParticipation("acct", "chan", "root-1");
-    await expect(
-      hasMattermostThreadParticipationWithPersistence({
-        accountId: "acct",
-        channelId: "chan",
-        threadRootId: "root-1",
-      }),
-    ).resolves.toBe(true);
-    await expect(
-      hasMattermostThreadParticipationWithPersistence({
-        accountId: "acct",
-        channelId: "chan",
-        threadRootId: "missing",
-      }),
-    ).resolves.toBe(false);
+    await recordMattermostThreadParticipation("acct", "chan", "root-1");
+    await expect(hasParticipation()).resolves.toBe(true);
+    await expect(hasParticipation("acct", "missing")).resolves.toBe(false);
+  });
+
+  it("restores historical participation carrying an optional agent identity", async () => {
+    const store = stateRuntime.createPluginStateKeyedStoreV2ForTests(
+      "mattermost",
+      {
+        namespace: "mattermost.thread-participation",
+        maxEntries: 1000,
+        defaultTtlMs: 7 * 24 * 60 * 60 * 1000,
+      },
+      { assertCurrent() {} },
+    );
+    await store.register("acct:chan:historic-root", {
+      agentId: "historic-agent",
+      repliedAt: Date.now(),
+    });
+    await expect(hasParticipation("acct", "historic-root")).resolves.toBe(true);
   });
 });

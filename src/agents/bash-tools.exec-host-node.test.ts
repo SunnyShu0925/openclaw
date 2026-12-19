@@ -1,16 +1,19 @@
-/**
- * Node-host exec orchestration tests.
- * Covers node target resolution, remote prepare/invoke payloads, approvals,
- * auto-review, and follow-up execution paths.
- */
 import crypto from "node:crypto";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { setImmediate } from "node:timers/promises";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_SAFE_TIMEOUT_DELAY_MS } from "../../packages/gateway-client/src/timeouts.js";
+import { createDeferred } from "../../test/helpers/promise.js";
+import { requiresExecApproval } from "../infra/exec-approvals-policy.js";
 import type { ExecAllowlistEntry } from "../infra/exec-approvals.types.js";
-import { MAX_SAFE_TIMEOUT_DELAY_MS } from "../utils/timer-delay.js";
+import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";
+import type { ExecuteNodeHostCommandParams } from "./bash-tools.exec-host-node.types.js";
+import { captureProcessUnhandledRejections } from "./bash-tools.exec-runtime.test-support.js";
 
-type StrictInlineEvalBoundary =
-  typeof import("./bash-tools.exec-host-shared.js").enforceStrictInlineEvalApprovalBoundary;
+const pathWarning =
+  "Warning: tools.exec.pathPrepend is ignored for host=node. Configure PATH on the node host/service instead.";
+
 type ExecAutoReviewer = typeof import("../infra/exec-auto-review.js").defaultExecAutoReviewer;
+type ExecAutoReviewDecision = Awaited<ReturnType<ExecAutoReviewer>>;
 type ExecAsk = import("../infra/exec-approvals.js").ExecAsk;
 type ExecSecurity = import("../infra/exec-approvals.js").ExecSecurity;
 type MockAllowAlwaysPersistenceInput = Parameters<
@@ -18,15 +21,13 @@ type MockAllowAlwaysPersistenceInput = Parameters<
 >[0];
 type MockAllowAlwaysPersistenceDecision =
   import("../infra/exec-approvals.js").AllowAlwaysPersistenceDecision;
-type MockExecApprovalDecision = import("../infra/exec-approvals.js").ExecApprovalDecision;
-type MockExecApprovalUnavailableDecision =
-  import("../infra/exec-approvals.js").ExecApprovalUnavailableDecision;
 type MockAllowlistSegment = {
   raw?: string;
   resolution: null;
   argv: string[];
 };
 type MockAllowlistResult = {
+  uncertainCwd?: boolean;
   allowlistMatches: unknown[];
   analysisOk: boolean;
   allowlistSatisfied: boolean;
@@ -55,13 +56,6 @@ type ShellAllowlistMockParams = {
   allowlist?: unknown[];
   env?: NodeJS.ProcessEnv;
 };
-type RequiresExecApprovalMockParams = {
-  ask?: string;
-  security?: string;
-  analysisOk?: boolean;
-  allowlistSatisfied?: boolean;
-  durableApprovalSatisfied?: boolean;
-};
 
 const INLINE_EVAL_HIT = {
   executable: "python3",
@@ -71,12 +65,19 @@ const INLINE_EVAL_HIT = {
 };
 
 const preparedPlan = vi.hoisted(() => ({
-  argv: ["bun", "./script.ts"],
+  argv: ["/usr/local/bin/bun", "./script.ts"],
   cwd: "/tmp/work",
-  commandText: "bun ./script.ts",
+  commandText: "/usr/local/bin/bun ./script.ts",
   commandPreview: "bun ./script.ts",
   agentId: "prepared-agent",
   sessionKey: "prepared-session",
+  policySnapshot: {
+    security: "full" as const,
+    ask: "off" as const,
+    askFallback: "deny" as const,
+    autoAllowSkills: false,
+    allowlistRules: [{ pattern: "/usr/local/bin/bun" }],
+  },
   mutableFileOperand: {
     argvIndex: 1,
     path: "/tmp/work/script.ts",
@@ -87,84 +88,29 @@ const nodeCommandMarker = vi.hoisted(() => "=node-command:test");
 const exactCommandMarker = (commandText: string): string =>
   `=command:${crypto.createHash("sha256").update(commandText).digest("hex").slice(0, 16)}`;
 
-const callGatewayToolMock = vi.hoisted(() => vi.fn());
+const gatewayMock = vi.hoisted(() => vi.fn());
 const listNodesMock = vi.hoisted(() => vi.fn());
-const parsePreparedSystemRunPayloadMock = vi.hoisted(() => vi.fn());
-const commandRequiresSecurityAuditSuppressionApprovalMock = vi.hoisted(() => vi.fn(() => false));
-const evaluateShellAllowlistMock = vi.hoisted(() =>
-  vi.fn(
-    (_raw?: ShellAllowlistMockParams): MockAllowlistResult => ({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["bun", "./script.ts"] }],
-      segmentAllowlistEntries: [],
-      segmentSatisfiedBy: [],
-    }),
-  ),
+const preparedMock = vi.hoisted(() => vi.fn());
+const allowlistMock = vi.hoisted(() =>
+  vi.fn<(_raw?: ShellAllowlistMockParams) => MockAllowlistResult>(),
 );
-const hasNodeCommandAllowAlwaysMarkerMock = vi.hoisted(() =>
+const commandMarkerMock = vi.hoisted(() =>
   vi.fn((raw: unknown): boolean =>
     ((raw as { allowlist?: Array<{ pattern?: string }> }).allowlist ?? []).some(
       (entry) => entry.pattern === "=node-command:test",
     ),
   ),
 );
-const resolveAllowAlwaysPatternCoverageMock = vi.hoisted(() =>
-  vi.fn((_raw: unknown): unknown => ({
-    complete: true,
-    patterns: [{ pattern: "/trusted/bin/tool" }],
-  })),
+const patternCoverageMock = vi.hoisted(() => vi.fn<(_raw: unknown) => unknown>());
+const nodeApprovalsMock = vi.hoisted(() => vi.fn<() => MockExecApprovalsResolved>());
+const requiresApprovalMock = vi.hoisted(() =>
+  vi.fn<typeof import("../infra/exec-approvals-policy.js").requiresExecApproval>(),
 );
-const resolveExecApprovalsFromFileMock = vi.hoisted(() =>
-  vi.fn(
-    (): MockExecApprovalsResolved => ({
-      allowlist: [],
-      file: { version: 1, agents: {} },
-      agent: {
-        security: "full",
-        ask: "off",
-        askFallback: "deny",
-        autoAllowSkills: false,
-      },
-    }),
-  ),
+const durableApprovalMock = vi.hoisted(() => vi.fn(() => false));
+const persistenceMock = vi.hoisted(() =>
+  vi.fn<(_raw: MockAllowAlwaysPersistenceInput) => MockAllowAlwaysPersistenceDecision>(),
 );
-const requiresExecApprovalMock = vi.hoisted(() =>
-  vi.fn((_raw?: RequiresExecApprovalMockParams) => true),
-);
-const hasDurableExecApprovalMock = vi.hoisted(() => vi.fn(() => false));
-const resolveAllowAlwaysPersistenceDecisionMock = vi.hoisted(() =>
-  vi.fn(
-    (_raw: MockAllowAlwaysPersistenceInput): MockAllowAlwaysPersistenceDecision => ({
-      kind: "patterns",
-      patterns: [{ pattern: "/trusted/bin/tool" }],
-    }),
-  ),
-);
-const resolveExecApprovalAllowedDecisionsMock = vi.hoisted(() =>
-  vi.fn(
-    (params?: {
-      ask?: string | null;
-      allowAlwaysPersistence?: { kind: string } | null;
-    }): readonly MockExecApprovalDecision[] =>
-      params?.ask === "always" || params?.allowAlwaysPersistence?.kind === "one-shot"
-        ? ["allow-once", "deny"]
-        : ["allow-once", "allow-always", "deny"],
-  ),
-);
-const resolveExecApprovalUnavailableDecisionsMock = vi.hoisted(() =>
-  vi.fn(
-    (params?: {
-      ask?: string | null;
-      allowAlwaysPersistence?: { kind: string } | null;
-    }): readonly MockExecApprovalUnavailableDecision[] =>
-      params?.ask === "always" || params?.allowAlwaysPersistence?.kind === "one-shot"
-        ? ["allow-always"]
-        : [],
-  ),
-);
-const resolveExecHostApprovalContextMock = vi.hoisted(() =>
+const hostPolicyMock = vi.hoisted(() =>
   vi.fn(() => ({
     approvals: { allowlist: [] as ExecAllowlistEntry[], file: { version: 1, agents: {} } },
     hostSecurity: "full",
@@ -172,636 +118,1008 @@ const resolveExecHostApprovalContextMock = vi.hoisted(() =>
     askFallback: "deny",
   })),
 );
-const createAndRegisterDefaultExecApprovalRequestMock = vi.hoisted(() => vi.fn());
-const resolveApprovalDecisionOrUndefinedMock = vi.hoisted(() =>
-  vi.fn(async (): Promise<string | null | undefined> => "allow-once"),
+const approvalDecisionMock = vi.hoisted(() =>
+  vi.fn<
+    typeof import("./bash-tools.exec-approval-request.js").resolveRegisteredExecApprovalDecision
+  >(),
 );
-const createExecApprovalDecisionStateMock = vi.hoisted(() =>
-  vi.fn(
-    (): {
-      baseDecision: { timedOut: boolean };
-      approvedByAsk: boolean;
-      deniedReason: string | null;
-    } => ({
-      baseDecision: { timedOut: false },
-      approvedByAsk: false,
-      deniedReason: null,
-    }),
-  ),
-);
-const buildExecApprovalPendingToolResultMock = vi.hoisted(() => vi.fn());
-const sendExecApprovalFollowupResultMock = vi.hoisted(() =>
+const pendingResultMock = vi.hoisted(() => vi.fn());
+const followupMock = vi.hoisted(() =>
   vi.fn(async (_target: unknown, _resultText: string) => undefined),
 );
-const enforceStrictInlineEvalApprovalBoundaryMock = vi.hoisted(() =>
-  vi.fn<StrictInlineEvalBoundary>((value) => ({
-    approvedByAsk: value.approvedByAsk,
-    deniedReason: value.deniedReason,
-  })),
+const registerApprovalMock = vi.hoisted(() =>
+  vi.fn<
+    typeof import("./bash-tools.exec-approval-request.js").registerExecApprovalRequestForHostOrThrow
+  >(),
 );
-const registerExecApprovalRequestForHostOrThrowMock = vi.hoisted(() =>
-  vi.fn(async () => undefined),
-);
-const detectInterpreterInlineEvalArgvMock = vi.hoisted(() =>
-  vi.fn(
-    (): {
-      executable: string;
-      normalizedExecutable: string;
-      flag: string;
-      argv: string[];
-    } | null => null,
-  ),
-);
+const inlineEvalMock = vi.hoisted(() => vi.fn<() => typeof INLINE_EVAL_HIT | null>());
 
-vi.mock("../infra/exec-approvals.js", () => ({
-  evaluateShellAllowlist: evaluateShellAllowlistMock,
-  evaluateShellAllowlistWithAuthorization: evaluateShellAllowlistMock,
-  commandRequiresSecurityAuditSuppressionApproval:
-    commandRequiresSecurityAuditSuppressionApprovalMock,
-  hasDurableExecApproval: hasDurableExecApprovalMock,
-  hasNodeCommandAllowAlwaysMarker: hasNodeCommandAllowAlwaysMarkerMock,
-  requiresExecApproval: requiresExecApprovalMock,
-  resolveAllowAlwaysPersistenceDecision: resolveAllowAlwaysPersistenceDecisionMock,
-  resolveAllowAlwaysPatternCoverage: resolveAllowAlwaysPatternCoverageMock,
-  resolveExecApprovalAllowedDecisions: resolveExecApprovalAllowedDecisionsMock,
-  resolveExecApprovalUnavailableDecisions: resolveExecApprovalUnavailableDecisionsMock,
-  resolveExecApprovalsFromFile: resolveExecApprovalsFromFileMock,
-  maxAsk: (a: ExecAsk, b: ExecAsk): ExecAsk => {
-    const order: Record<ExecAsk, number> = { off: 0, "on-miss": 1, always: 2 };
-    return order[a] >= order[b] ? a : b;
-  },
-}));
+vi.mock("../infra/exec-approvals.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../infra/exec-approvals.js")>();
+  return {
+    ...actual,
+    countObsoleteGeneratedExecApprovalRules: vi.fn(() => 0),
+    evaluateShellAllowlist: allowlistMock,
+    evaluateShellAllowlistWithAuthorization: allowlistMock,
+    hasDurableExecApproval: durableApprovalMock,
+    hasNodeCommandAllowAlwaysMarker: commandMarkerMock,
+    requiresExecApproval: requiresApprovalMock,
+    resolveAllowAlwaysPersistenceDecision: persistenceMock,
+    resolveAllowAlwaysPatternCoverage: patternCoverageMock,
+    resolveExecApprovalsFromFile: nodeApprovalsMock,
+  };
+});
 
+// mock-isolation: classify inline evaluation deterministically for host approval scenarios.
 vi.mock("../infra/command-analysis/inline-eval.js", () => ({
   describeInterpreterInlineEval: vi.fn(() => "inline-eval"),
-  detectInterpreterInlineEvalArgv: detectInterpreterInlineEvalArgvMock,
+  detectInterpreterInlineEvalArgv: inlineEvalMock,
 }));
 
 vi.mock("../infra/node-shell.js", () => ({
   buildNodeShellCommand: vi.fn(() => ["/bin/sh", "-lc", "bun ./script.ts"]),
 }));
 
+// mock-isolation: supply fixture node plans instead of parsing remote preparation responses.
 vi.mock("../infra/system-run-approval-context.js", () => ({
-  parsePreparedSystemRunPayload: parsePreparedSystemRunPayloadMock,
+  parsePreparedSystemRunPayload: preparedMock,
 }));
 
-vi.mock("./bash-tools.exec-approval-request.js", () => ({
-  buildExecApprovalRequesterContext: vi.fn(() => ({})),
-  buildExecApprovalTurnSourceContext: vi.fn(() => ({})),
-  registerExecApprovalRequestForHostOrThrow: registerExecApprovalRequestForHostOrThrowMock,
-}));
+vi.mock("node:crypto", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:crypto")>();
+  return { ...actual, default: { ...actual, randomUUID: () => "approval-1" } };
+});
 
-vi.mock("./bash-tools.exec-host-shared.js", () => ({
-  resolveExecHostApprovalContext: resolveExecHostApprovalContextMock,
-  buildDefaultExecApprovalRequestArgs: vi.fn(() => ({})),
-  createAndRegisterDefaultExecApprovalRequest: createAndRegisterDefaultExecApprovalRequestMock,
-  shouldResolveExecApprovalUnavailableInline: vi.fn(() => false),
-  buildExecApprovalFollowupTarget: vi.fn((value) => value),
-  resolveApprovalDecisionOrUndefined: resolveApprovalDecisionOrUndefinedMock,
-  createExecApprovalDecisionState: createExecApprovalDecisionStateMock,
-  enforceStrictInlineEvalApprovalBoundary: enforceStrictInlineEvalApprovalBoundaryMock,
-  sendExecApprovalFollowupResult: sendExecApprovalFollowupResultMock,
-  buildExecApprovalPendingToolResult: buildExecApprovalPendingToolResultMock,
-  buildHeadlessExecApprovalDeniedMessage: vi.fn(() => "denied"),
-}));
-
-vi.mock("./bash-tools.exec-runtime.js", () => ({
-  DEFAULT_NOTIFY_TAIL_CHARS: 1000,
-  createApprovalSlug: vi.fn(() => "slug"),
-  normalizeNotifyOutput: vi.fn((value: string) => value),
-}));
-
-vi.mock("./tools/gateway.js", () => ({
-  callGatewayTool: callGatewayToolMock,
-}));
-
-const resolveNodeIdFromListMock = vi.hoisted(() =>
-  vi.fn((nodes: Array<{ nodeId: string; displayName?: string }>, query?: string) => {
-    if (!query) {
-      if (nodes.length === 1) {
-        return nodes[0].nodeId;
-      }
-      throw new Error("node required");
-    }
-    const byId = nodes.find((n) => n.nodeId === query);
-    if (byId) {
-      return byId.nodeId;
-    }
-    const byName = nodes.find((n) => n.displayName === query);
-    if (byName) {
-      return byName.nodeId;
-    }
-    if (query.length >= 6) {
-      const byPrefix = nodes.find((n) => n.nodeId.startsWith(query));
-      if (byPrefix) {
-        return byPrefix.nodeId;
-      }
-    }
-    throw new Error(`unknown node: ${query}`);
+vi.mock("../infra/exec-approval-surface.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../infra/exec-approval-surface.js")>()),
+  resolveExecApprovalInitiatingSurfaceStateAsync: async () => ({
+    kind: "enabled",
+    channel: "telegram",
+    channelLabel: "Telegram",
   }),
-);
+}));
 
-vi.mock("./tools/nodes-utils.js", () => ({
+vi.mock("./bash-tools.exec-approval-request.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./bash-tools.exec-approval-request.js")>()),
+  registerExecApprovalRequestForHostOrThrow: registerApprovalMock,
+  resolveRegisteredExecApprovalDecision: approvalDecisionMock,
+}));
+
+vi.mock("./bash-tools.exec-host-shared.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./bash-tools.exec-host-shared.js")>()),
+  resolveExecHostApprovalContext: hostPolicyMock,
+  sendExecApprovalFollowupResult: followupMock,
+  buildExecApprovalPendingToolResult: pendingResultMock,
+}));
+
+vi.mock("./bash-tools.exec-runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./bash-tools.exec-runtime.js")>()),
+  createApprovalSlug: vi.fn(() => "slug-1"),
+}));
+
+// mock-isolation: keep node RPC effects inside the fixture without a live Gateway connection.
+vi.mock("./tools/gateway.js", () => ({
+  callGatewayTool: gatewayMock,
+}));
+
+vi.mock("./tools/nodes-utils.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./tools/nodes-utils.js")>()),
   listNodes: listNodesMock,
-  resolveNodeIdFromList: resolveNodeIdFromListMock,
 }));
 
-vi.mock("../logger.js", () => ({
+vi.mock("../logger.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../logger.js")>()),
   logInfo: vi.fn(),
+  logWarn: vi.fn(),
 }));
 
-let executeNodeHostCommand: typeof import("./bash-tools.exec-host-node.js").executeNodeHostCommand;
+function runNode(overrides: Partial<ExecuteNodeHostCommandParams> = {}) {
+  return executeNodeHostCommand({
+    command: "bun ./script.ts",
+    workdir: "/tmp/work",
+    env: {},
+    security: "full",
+    ask: "off",
+    defaultTimeoutSec: 30,
+    approvalRunningNoticeMs: 0,
+    warnings: [],
+    agentId: "requested-agent",
+    sessionKey: "requested-session",
+    ...overrides,
+  });
+}
 
 type MockNodeInvokeParams = {
   command?: string;
+  timeoutMs?: number;
   params?: Record<string, unknown>;
 };
 
 type GatewayToolCall = {
-  method: string;
   options: { timeoutMs?: number };
   params?: MockNodeInvokeParams;
   callOptions?: unknown;
 };
 
-function requireGatewayCall(index: number): GatewayToolCall {
-  const call = callGatewayToolMock.mock.calls[index];
-  if (!call) {
-    throw new Error(`expected gateway call at index ${index}`);
-  }
-  const [method, options, params, callOptions] = call as [
-    string,
-    { timeoutMs?: number },
-    MockNodeInvokeParams | undefined,
-    unknown,
-  ];
-  return { method, options, params, callOptions };
-}
-
 function requireGatewayCommand(command: string): GatewayToolCall {
-  const call = callGatewayToolMock.mock.calls.find(
+  const call = gatewayMock.mock.calls.find(
     ([method, , params]) =>
       method === "node.invoke" && (params as MockNodeInvokeParams | undefined)?.command === command,
   );
   if (!call) {
     throw new Error(`expected gateway command ${command}`);
   }
-  const [method, options, params, callOptions] = call as [
+  const [, options, params, callOptions] = call as [
     string,
     { timeoutMs?: number },
     MockNodeInvokeParams | undefined,
     unknown,
   ];
-  return { method, options, params, callOptions };
+  return { options, params, callOptions };
 }
 
 function requireRunParams(call: GatewayToolCall): Record<string, unknown> {
-  expect(call.method).toBe("node.invoke");
-  expect(call.params?.command).toBe("system.run");
   const params = call.params?.params;
   if (!params) {
     throw new Error("expected system.run params");
   }
+
   return params;
 }
 
+function getRunParams() {
+  return requireRunParams(requireGatewayCommand("system.run"));
+}
+
+function expectNoSystemRun() {
+  expect(
+    gatewayMock.mock.calls.some(
+      ([method, , params]) =>
+        method === "node.invoke" &&
+        (params as MockNodeInvokeParams | undefined)?.command === "system.run",
+    ),
+  ).toBe(false);
+}
+
 function requireRegisteredApprovalRequest(): Record<string, unknown> {
-  const calls = registerExecApprovalRequestForHostOrThrowMock.mock.calls as unknown as [
-    Record<string, unknown>,
-  ][];
-  const firstCall = calls[0];
+  const firstCall = registerApprovalMock.mock.calls[0];
   if (!firstCall) {
     throw new Error("expected approval request registration");
   }
   return firstCall[0];
 }
 
-function expectSystemRunInvoke(params: { invokeTimeoutMs: number; runTimeoutMs: number }) {
+function expectSystemRunInvoke(params: {
+  invokeDeadlineMs: number;
+  invokeWaitMs: number;
+  runTimeoutMs: number;
+}) {
   const call = requireGatewayCommand("system.run");
-  expect(call.options.timeoutMs).toBe(params.invokeTimeoutMs);
   expect(requireRunParams(call).timeoutMs).toBe(params.runTimeoutMs);
+  expect(call.params?.timeoutMs).toBe(params.invokeDeadlineMs);
+  expect(call.options.timeoutMs).toBe(params.invokeWaitMs);
 }
 
-function mockGatewayInvokesWithNodeApprovals(file: Record<string, unknown>) {
-  callGatewayToolMock.mockImplementation(
-    async (method: string, _options: unknown, params: MockNodeInvokeParams | undefined) => {
-      if (method === "exec.approvals.node.get") {
-        return { file };
+function createNodeGatewayHandler(params: {
+  approvals: Record<string, unknown> | Error;
+  allowApprovalResolve?: boolean;
+  execPolicy?: { security: string; ask: string };
+  stderr?: string;
+  stdout?: string;
+}) {
+  return async (method: string, _options: unknown, invoke: MockNodeInvokeParams | undefined) => {
+    if (method === "exec.approvals.node.get") {
+      if (params.approvals instanceof Error) {
+        throw params.approvals;
       }
-      if (method !== "node.invoke") {
-        throw new Error(`unexpected gateway method: ${method}`);
-      }
-      if (params?.command === "system.run.prepare") {
-        return { payload: { plan: preparedPlan } };
-      }
-      if (params?.command === "system.run") {
-        return {
-          payload: {
-            success: true,
-            stdout: "ok",
-            stderr: "",
-            exitCode: 0,
-            timedOut: false,
-          },
-        };
-      }
-      throw new Error(`unexpected node invoke command: ${String(params?.command)}`);
-    },
+      return { file: params.approvals };
+    }
+    if (method === "exec.approval.resolve" && params.allowApprovalResolve) {
+      return { payload: {} };
+    }
+    if (method !== "node.invoke") {
+      throw new Error(`unexpected gateway method: ${method}`);
+    }
+    if (invoke?.command === "system.run.prepare") {
+      return {
+        payload: {
+          plan: preparedPlan,
+          ...(params.execPolicy ? { execPolicy: params.execPolicy } : {}),
+        },
+      };
+    }
+    if (invoke?.command === "system.run") {
+      return {
+        payload: {
+          success: true,
+          stdout: params.stdout ?? "ok",
+          stderr: params.stderr ?? "",
+          exitCode: 0,
+          timedOut: false,
+        },
+      };
+    }
+    throw new Error(`unexpected node invoke command: ${String(invoke?.command)}`);
+  };
+}
+
+function mockGateway(params: Partial<Parameters<typeof createNodeGatewayHandler>[0]> = {}) {
+  gatewayMock.mockImplementation(
+    createNodeGatewayHandler({ approvals: { version: 1, agents: {} }, ...params }),
   );
 }
 
-function usePolicyApprovalRequirementMock() {
-  requiresExecApprovalMock.mockImplementation((raw: unknown) => {
-    const params = raw as {
-      ask: string;
-      security: string;
-      analysisOk: boolean;
-      allowlistSatisfied: boolean;
-      durableApprovalSatisfied: boolean;
-    };
-    return (
-      params.ask === "always" ||
-      (params.ask === "on-miss" &&
-        params.security === "allowlist" &&
-        (!params.analysisOk || !params.allowlistSatisfied) &&
-        !params.durableApprovalSatisfied)
-    );
-  });
+function mockSystemRun(run: () => unknown) {
+  const handler = gatewayMock.getMockImplementation();
+  if (!handler) {
+    throw new Error("missing default gateway mock");
+  }
+  gatewayMock.mockImplementation((method, options, params: MockNodeInvokeParams | undefined) =>
+    method === "node.invoke" && params?.command === "system.run"
+      ? run()
+      : handler(method, options, params),
+  );
+}
+
+function expectCall(mock: unknown, fields: object) {
+  expect(mock).toHaveBeenCalledWith(expect.objectContaining(fields));
 }
 
 function buildAllowlistEvalResult(params?: {
   allowlistSatisfied?: boolean;
   segmentAllowlistEntry?: { pattern: string } | null;
 }) {
+  const matched = params?.allowlistSatisfied === true;
+  const entries = matched && params?.segmentAllowlistEntry ? [params.segmentAllowlistEntry] : [];
+  return analysis([segment(["tool", "--version"])], {
+    allowlistMatches: entries,
+    allowlistSatisfied: matched,
+    segmentAllowlistEntries: entries.length ? entries : [null],
+    segmentSatisfiedBy: [matched ? "allowlist" : null],
+  });
+}
+
+const fullNodePolicy: MockExecApprovalsResolved["agent"] = {
+  security: "full",
+  ask: "off",
+  askFallback: "deny",
+  autoAllowSkills: false,
+};
+
+function createNodeApprovals(
+  allowlist: MockExecAllowlistEntry[],
+  agent: MockExecApprovalsResolved["agent"] = { security: "allowlist", ask: "on-miss" },
+): MockExecApprovalsResolved {
+  return { allowlist, agent, file: { version: 1, agents: {} } };
+}
+
+function allowReviewer(risk: "low" | "medium" = "low") {
+  return vi.fn<ExecAutoReviewer>(async () => ({
+    decision: "allow-once",
+    risk,
+    rationale: "safe command",
+  }));
+}
+
+function analysis(
+  segments: MockAllowlistSegment[],
+  overrides: Partial<Omit<MockAllowlistResult, "segments">> = {},
+): MockAllowlistResult {
   return {
-    allowlistMatches:
-      params?.allowlistSatisfied && params.segmentAllowlistEntry
-        ? [params.segmentAllowlistEntry]
-        : [],
+    allowlistMatches: [],
     analysisOk: true,
-    allowlistSatisfied: params?.allowlistSatisfied === true,
-    segments: [{ resolution: null, argv: ["tool", "--version"] }],
-    segmentAllowlistEntries:
-      params?.allowlistSatisfied && params.segmentAllowlistEntry
-        ? [params.segmentAllowlistEntry]
-        : [null],
-    segmentSatisfiedBy: [params?.allowlistSatisfied ? "allowlist" : null],
+    allowlistSatisfied: false,
+    segments,
+    segmentAllowlistEntries: [],
+    ...overrides,
   };
 }
 
-describe("executeNodeHostCommand", () => {
-  beforeAll(async () => {
-    ({ executeNodeHostCommand } = await import("./bash-tools.exec-host-node.js"));
-  });
+function segment(argv: string[], raw?: string): MockAllowlistSegment {
+  return { resolution: null, argv, ...(raw === undefined ? {} : { raw }) };
+}
 
+function matchAnalysis(matched: boolean, selected: MockAllowlistSegment) {
+  const entries = matched ? [{}] : [];
+  return analysis([selected], {
+    allowlistMatches: entries,
+    allowlistSatisfied: matched,
+    segmentAllowlistEntries: entries,
+  });
+}
+
+function nodeInfo(
+  overrides: Partial<
+    Awaited<ReturnType<typeof import("./tools/nodes-utils.js").listNodes>>[number]
+  > = {},
+) {
+  return {
+    nodeId: "node-1",
+    commands: ["system.run", "system.run.prepare"],
+    connected: true,
+    platform: process.platform,
+    ...overrides,
+  };
+}
+
+function nodePlan(
+  argv: string[],
+  commandText: string,
+  commandPreview: string | null = commandText,
+) {
+  const { cwd, agentId, sessionKey } = preparedPlan;
+  return { argv, cwd, commandText, commandPreview, agentId, sessionKey };
+}
+
+function createHostPolicy(
+  hostSecurity: ExecSecurity,
+  hostAsk: ExecAsk,
+  askFallback: ExecSecurity = "deny",
+): ReturnType<typeof hostPolicyMock> {
+  return {
+    approvals: { allowlist: [], file: { version: 1, agents: {} } },
+    hostSecurity,
+    hostAsk,
+    askFallback,
+  };
+}
+
+function requireUnmatchedApproval() {
+  requiresApprovalMock.mockImplementation(
+    (params?: { allowlistSatisfied?: boolean; durableApprovalSatisfied?: boolean }) =>
+      params?.allowlistSatisfied !== true && params?.durableApprovalSatisfied !== true,
+  );
+}
+
+function reviewNode(
+  autoReviewer: ExecAutoReviewer,
+  overrides: Partial<ExecuteNodeHostCommandParams> = {},
+) {
+  return runNode({
+    security: "allowlist",
+    ask: "on-miss",
+    autoReview: true,
+    autoReviewer,
+    ...overrides,
+  });
+}
+
+function usePlan(
+  plan: unknown,
+  execPolicy: { security: ExecSecurity; ask: ExecAsk } | undefined = {
+    security: "full",
+    ask: "off",
+  },
+) {
+  preparedMock.mockReturnValue({ plan, execPolicy });
+}
+
+function setHostPolicy(...args: Parameters<typeof createHostPolicy>) {
+  hostPolicyMock.mockReturnValue(createHostPolicy(...args));
+}
+
+function useAllowlistedWindowsCommand(ask: ExecAsk = "on-miss") {
+  const executable = "C:\\Windows\\System32\\whoami.exe";
+  const command = `${executable} /user`;
+  const argv = ["cmd.exe", "/d", "/s", "/c", command];
+  const rule = { pattern: executable, argPattern: "^/user$" };
+  listNodesMock.mockResolvedValue([nodeInfo({ platform: "win32" })]);
+  usePlan(nodePlan(argv, `cmd.exe /d /s /c "${command}"`, command), {
+    security: "allowlist",
+    ask,
+  });
+  nodeApprovalsMock.mockReturnValue(createNodeApprovals([rule], { security: "allowlist", ask }));
+  allowlistMock.mockImplementation((params) => {
+    const matched = (params?.allowlist?.length ?? 0) > 0;
+    return analysis([segment([executable, "/user"], command)], {
+      allowlistSatisfied: matched,
+      segmentAllowlistEntries: matched ? [rule] : [null],
+      segmentSatisfiedBy: [matched ? "allowlist" : null],
+    });
+  });
+  return command;
+}
+
+describe("executeNodeHostCommand", () => {
   beforeEach(() => {
-    callGatewayToolMock.mockReset();
-    callGatewayToolMock.mockImplementation(
-      async (method: string, _options: unknown, params: MockNodeInvokeParams | undefined) => {
-        if (method === "exec.approvals.node.get") {
-          return { file: { version: 1, agents: {} } };
-        }
-        if (method === "exec.approval.resolve") {
-          return { payload: {} };
-        }
-        if (method !== "node.invoke") {
-          throw new Error(`unexpected gateway method: ${method}`);
-        }
-        if (params?.command === "system.run.prepare") {
-          return { payload: { plan: preparedPlan } };
-        }
-        if (params?.command === "system.run") {
-          return {
-            payload: {
-              success: true,
-              stdout: "ok",
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            },
-          };
-        }
-        throw new Error(`unexpected node invoke command: ${String(params?.command)}`);
-      },
-    );
-    listNodesMock.mockReset();
-    listNodesMock.mockResolvedValue([
-      {
-        nodeId: "node-1",
-        commands: ["system.run", "system.run.prepare"],
-        platform: process.platform,
-      },
-    ]);
-    parsePreparedSystemRunPayloadMock.mockReset();
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: preparedPlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
-    commandRequiresSecurityAuditSuppressionApprovalMock.mockReset();
-    commandRequiresSecurityAuditSuppressionApprovalMock.mockReturnValue(false);
-    evaluateShellAllowlistMock.mockReset();
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["bun", "./script.ts"] }],
-      segmentAllowlistEntries: [],
-    });
-    hasNodeCommandAllowAlwaysMarkerMock.mockClear();
-    resolveAllowAlwaysPatternCoverageMock.mockReset();
-    resolveAllowAlwaysPatternCoverageMock.mockReturnValue({
+    gatewayMock.mockReset();
+    mockGateway({ allowApprovalResolve: true });
+    listNodesMock.mockReset().mockResolvedValue([nodeInfo()]);
+    preparedMock.mockReset();
+    usePlan(preparedPlan);
+
+    allowlistMock
+      .mockReset()
+      .mockReturnValue(analysis([segment(["/usr/local/bin/bun", "./script.ts"])]));
+    commandMarkerMock.mockClear();
+    patternCoverageMock.mockReset().mockReturnValue({
       complete: true,
       patterns: [{ pattern: "/trusted/bin/tool" }],
     });
-    hasDurableExecApprovalMock.mockReset();
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    resolveExecApprovalsFromFileMock.mockReset();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      allowlist: [],
-      file: { version: 1, agents: {} },
-      agent: {
-        security: "full",
-        ask: "off",
-        askFallback: "deny",
-        autoAllowSkills: false,
-      },
-    });
-    requiresExecApprovalMock.mockReset();
-    requiresExecApprovalMock.mockReturnValue(true);
-    hasDurableExecApprovalMock.mockReset();
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    resolveAllowAlwaysPersistenceDecisionMock.mockReset();
-    resolveAllowAlwaysPersistenceDecisionMock.mockReturnValue({
+    durableApprovalMock.mockReset().mockReturnValue(false);
+    nodeApprovalsMock.mockReset().mockReturnValue(createNodeApprovals([], fullNodePolicy));
+    requiresApprovalMock.mockReset().mockImplementation(requiresExecApproval);
+    persistenceMock.mockReset().mockReturnValue({
       kind: "patterns",
       patterns: [{ pattern: "/trusted/bin/tool" }],
     });
-    resolveExecApprovalAllowedDecisionsMock.mockClear();
-    resolveExecApprovalUnavailableDecisionsMock.mockClear();
-    resolveExecHostApprovalContextMock.mockReset();
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "full",
-      hostAsk: "off",
-      askFallback: "deny",
-    });
-    createAndRegisterDefaultExecApprovalRequestMock.mockReset();
-    createAndRegisterDefaultExecApprovalRequestMock.mockImplementation(async (args?: unknown) => {
-      const register =
-        args && typeof args === "object" && "register" in args
-          ? (args as { register?: (approvalId: string) => Promise<void> }).register
-          : undefined;
-      await register?.("approval-1");
-      return {
-        approvalId: "approval-1",
-        approvalSlug: "slug-1",
-        warningText: "",
-        expiresAtMs: Date.now() + 60_000,
-        preResolvedDecision: null,
-        initiatingSurface: "origin",
-        sentApproverDms: false,
-        unavailableReason: null,
-      };
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockReset();
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue("allow-once");
-    createExecApprovalDecisionStateMock.mockReset();
-    createExecApprovalDecisionStateMock.mockReturnValue({
-      baseDecision: { timedOut: false },
-      approvedByAsk: false,
-      deniedReason: null,
-    });
-    buildExecApprovalPendingToolResultMock.mockReset();
-    buildExecApprovalPendingToolResultMock.mockReturnValue({
+    hostPolicyMock.mockReset();
+    setHostPolicy("full", "off");
+    registerApprovalMock.mockReset().mockImplementation(async ({ approvalId }) => ({
+      id: approvalId,
+      expiresAtMs: Date.now() + 60_000,
+    }));
+    approvalDecisionMock.mockReset().mockResolvedValue("allow-once");
+    pendingResultMock.mockReset().mockReturnValue({
       content: [],
       details: { status: "approval-pending" },
     });
-    sendExecApprovalFollowupResultMock.mockReset();
-    enforceStrictInlineEvalApprovalBoundaryMock.mockReset();
-    enforceStrictInlineEvalApprovalBoundaryMock.mockImplementation((value) => ({
-      approvedByAsk: value.approvedByAsk,
-      deniedReason: value.deniedReason,
-    }));
-    detectInterpreterInlineEvalArgvMock.mockReset();
-    detectInterpreterInlineEvalArgvMock.mockReturnValue(null);
-    registerExecApprovalRequestForHostOrThrowMock.mockReset();
+    followupMock.mockReset();
+    inlineEvalMock.mockReset().mockReturnValue(null);
   });
 
-  it("forwards prepared systemRunPlan on async node invoke after approval", async () => {
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "full",
-      hostAsk: "always",
-      askFallback: "deny",
+  it("inspects Windows node commands after resolving the destination platform", async () => {
+    listNodesMock.mockResolvedValue([nodeInfo({ platform: "win32" })]);
+
+    await expect(runNode({ command: "echo ready\r\necho done" })).resolves.toBeDefined();
+    await expect(runNode({ command: "echo ready\r\n/approve abc123 allow-once" })).rejects.toThrow(
+      /exec cannot run \/approve commands/,
+    );
+
+    listNodesMock.mockResolvedValue([nodeInfo({ platform: "linux" })]);
+    await expect(runNode({ command: "echo ready\r\necho done" })).rejects.toThrow(
+      /unsupported control characters/,
+    );
+  });
+
+  it.each(["allow-once", "deny"] as const)(
+    "requests approval for an allowlisted Windows transport command before %s",
+    async (decision) => {
+      const command = useAllowlistedWindowsCommand();
+      approvalDecisionMock.mockResolvedValue(decision);
+
+      const execution = runNode({ command });
+
+      if (decision === "deny") {
+        await expect(execution).rejects.toThrow("exec denied: user-denied");
+        expectNoSystemRun();
+      } else {
+        expect((await execution).details?.status).toBe("completed");
+        expect(getRunParams()).toMatchObject({ approved: true, approvalDecision: "allow-once" });
+      }
+      expect(registerApprovalMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("reuses a durable Windows approval without requesting another decision", async () => {
+    const command = useAllowlistedWindowsCommand();
+    durableApprovalMock.mockReturnValue(true);
+
+    expect((await runNode({ command })).details?.status).toBe("completed");
+    expect(registerApprovalMock).not.toHaveBeenCalled();
+  });
+
+  it("denies a Windows wrapper before dispatch when the node disables prompts", async () => {
+    const command = useAllowlistedWindowsCommand("off");
+
+    await expect(runNode({ command })).rejects.toThrow("allowlist miss (ask=off)");
+    expect(registerApprovalMock).not.toHaveBeenCalled();
+    expectNoSystemRun();
+  });
+
+  it("does not turn a Windows allowlist match into approval after a prompt timeout", async () => {
+    const command = useAllowlistedWindowsCommand();
+    setHostPolicy("allowlist", "on-miss", "allowlist");
+    approvalDecisionMock.mockResolvedValue(null);
+
+    await expect(runNode({ command, security: "allowlist", ask: "on-miss" })).rejects.toThrow(
+      "approval-timeout",
+    );
+    expect(registerApprovalMock).toHaveBeenCalledOnce();
+    expectNoSystemRun();
+  });
+
+  it("denies non-interactive approval requests without creating operator events", async () => {
+    setHostPolicy("full", "always");
+    const result = await runNode({
+      ask: "always",
+      nonInteractiveApproval: true,
+      agentId: "collector",
+      sessionKey: "agent:collector:subagent:child",
     });
 
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
+    expect(result.details).toMatchObject({
+      status: "failed",
+      failureKind: "approval_required",
+    });
+    expect(registerApprovalMock).not.toHaveBeenCalled();
+  });
+
+  it("consumes rejected detached node approval recovery and fallback follow-ups", async () => {
+    const unhandledRejections = captureProcessUnhandledRejections();
+
+    try {
+      approvalDecisionMock.mockRejectedValueOnce(new Error("approval request failed"));
+      followupMock.mockRejectedValue(new Error("approval failure follow-up unavailable"));
+      setHostPolicy("full", "always");
+
+      const result = await runNode({ approvalFollowupMode: "agent" });
+
+      expect(result.details?.status).toBe("approval-pending");
+      await vi.waitFor(() => expect(followupMock).toHaveBeenCalledTimes(2));
+      await setImmediate();
+      expect(unhandledRejections.reasons).toEqual([]);
+      for (const call of [1, 2]) {
+        expect(followupMock).toHaveBeenNthCalledWith(
+          call,
+          expect.objectContaining({ approvalId: "approval-1" }),
+          "Exec denied (node=node-1 id=approval-1, approval-request-failed): bun ./script.ts",
+        );
+      }
+      expectNoSystemRun();
+    } finally {
+      unhandledRejections.restore();
+    }
+  });
+
+  it("never replaces a detached outcome-unknown result with denial when delivery fails", async () => {
+    const observe = vi.fn();
+    const unhandledRejections = captureProcessUnhandledRejections();
+
+    try {
+      mockSystemRun(async () => {
+        throw Object.assign(new Error("node disconnected"), {
+          name: "GatewayClientRequestError",
+          gatewayCode: "UNAVAILABLE",
+          details: {
+            nodeError: { code: "DISCONNECTED", message: "node disconnected" },
+            nodeCommandDispatched: true,
+          },
+        });
+      });
+      followupMock.mockRejectedValueOnce(new Error("outcome-unknown follow-up unavailable"));
+      setHostPolicy("full", "always");
+
+      const result = await runNode({
+        admitShellDispatch: async () => observe,
+        approvalFollowupMode: "agent",
+        ask: "always",
+      });
+
+      expect(result.details?.status).toBe("approval-pending");
+      await vi.waitFor(() => expect(followupMock).toHaveBeenCalled());
+      await setImmediate();
+
+      expect(observe).not.toHaveBeenCalled();
+      expect(unhandledRejections.reasons).toEqual([]);
+      expect(followupMock).toHaveBeenCalledOnce();
+      expect(followupMock).toHaveBeenCalledWith(
+        expect.objectContaining({ approvalId: "approval-1" }),
+        expect.stringContaining(
+          "Exec outcome unknown (node=node-1 id=approval-1, outcome-unknown)",
+        ),
+      );
+    } finally {
+      unhandledRejections.restore();
+    }
+  });
+
+  it.each(["decision", "policy", "dispatch"] as const)(
+    "drops detached node work cancelled during %s",
+    async (stage) => {
+      const unhandledRejections = captureProcessUnhandledRejections();
+      try {
+        const controller = new AbortController();
+        const policy = createHostPolicy("full", "always");
+        const decision = createDeferred<string | null>();
+        const checkpoint = createDeferred<typeof policy>();
+        const invocation = createDeferred<{
+          payload: { success: boolean; stdout: string; exitCode: number };
+        }>();
+        setHostPolicy("full", "always");
+        if (stage === "decision") {
+          approvalDecisionMock.mockReturnValueOnce(decision.promise);
+        } else if (stage === "policy") {
+          hostPolicyMock
+            .mockReturnValueOnce(policy)
+            .mockImplementationOnce(
+              () => checkpoint.promise as unknown as ReturnType<typeof hostPolicyMock>,
+            );
+        } else {
+          mockGateway();
+          mockSystemRun(() => invocation.promise);
+        }
+        const result = await runNode({ approvalFollowupMode: "agent", signal: controller.signal });
+        expect(result.details?.status).toBe("approval-pending");
+        if (stage === "decision") {
+          expect(approvalDecisionMock).toHaveBeenCalledOnce();
+          controller.abort();
+          decision.resolve("allow-once");
+        } else if (stage === "policy") {
+          await vi.waitFor(() => expect(hostPolicyMock).toHaveBeenCalledTimes(2));
+          controller.abort();
+          checkpoint.resolve(policy);
+        } else {
+          await vi.waitFor(() =>
+            expect(requireGatewayCommand("system.run").callOptions).toEqual({
+              scopes: ["operator.write", "operator.approvals"],
+              signal: controller.signal,
+            }),
+          );
+          controller.abort(new Error("run aborted during node invocation"));
+          invocation.reject(controller.signal.reason);
+        }
+        await setImmediate();
+        expect(unhandledRejections.reasons).toEqual([]);
+        expect(followupMock).not.toHaveBeenCalled();
+        if (stage !== "dispatch") {
+          expectNoSystemRun();
+        }
+        if (stage === "decision") {
+          expect(hostPolicyMock).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        unhandledRejections.restore();
+      }
+    },
+  );
+
+  it("forwards prepared systemRunPlan within the native turn after approval", async () => {
+    setHostPolicy("full", "always");
+
+    const result = await runNode({
+      toolCallId: "tool-node",
       turnSourceChannel: "telegram",
       turnSourceTo: "telegram:12345",
       turnSourceAccountId: "work",
       turnSourceThreadId: "42",
     });
 
-    expect(result.details?.status).toBe("approval-pending");
-    expect(requireRegisteredApprovalRequest().systemRunPlan).toEqual(preparedPlan);
-
-    await vi.waitFor(() => {
-      expect(callGatewayToolMock).toHaveBeenCalledTimes(3);
-    });
-
-    const call = requireGatewayCall(2);
-    expect(call.options.timeoutMs).toBe(35_000);
-    expect(call.callOptions).toEqual({ scopes: ["operator.write", "operator.approvals"] });
-    const runParams = requireRunParams(call);
-    expect(runParams.approved).toBe(true);
-    expect(runParams.approvalDecision).toBe("allow-once");
-    expect(runParams.systemRunPlan).toEqual(preparedPlan);
-    expect(runParams.timeoutMs).toBe(30_000);
-    expect(runParams.turnSourceChannel).toBe("telegram");
-    expect(runParams.turnSourceTo).toBe("telegram:12345");
-    expect(runParams.turnSourceAccountId).toBe("work");
-    expect(runParams.turnSourceThreadId).toBe("42");
-  });
-
-  it("keeps async node approval follow-up output on a UTF-16 boundary", async () => {
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "full",
-      hostAsk: "always",
-      askFallback: "deny",
-    });
-    const prefix = "a".repeat(50);
-    const tailHead = "b".repeat(999);
-    const stdout = `${prefix}🎉${tailHead}`;
-    callGatewayToolMock.mockImplementation(
-      async (method: string, _options: unknown, params: MockNodeInvokeParams | undefined) => {
-        if (method === "exec.approvals.node.get") {
-          return { file: { version: 1, agents: {} } };
-        }
-        if (method !== "node.invoke") {
-          throw new Error(`unexpected gateway method: ${method}`);
-        }
-        if (params?.command === "system.run.prepare") {
-          return { payload: { plan: preparedPlan } };
-        }
-        if (params?.command === "system.run") {
-          return {
-            payload: {
-              success: true,
-              stdout,
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            },
-          };
-        }
-        throw new Error(`unexpected node invoke command: ${String(params?.command)}`);
-      },
-    );
-
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    await vi.waitFor(() => {
-      expect(sendExecApprovalFollowupResultMock).toHaveBeenCalled();
-    });
-    const message = sendExecApprovalFollowupResultMock.mock.calls[0]?.[1];
-    if (typeof message !== "string") {
-      throw new Error("expected follow-up message");
-    }
-    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
-    expect(message).not.toMatch(loneSurrogate);
-    expect(message).not.toContain("�");
-    expect(message).toContain(`Exec finished (node=node-1 id=approval-1, code 0)\n${tailHead}`);
-  });
-
-  it("does not build a human approval prompt for node auto-review allows", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "safe read",
-    }));
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    requiresExecApprovalMock.mockImplementation(
-      (params?: { allowlistSatisfied?: boolean; durableApprovalSatisfied?: boolean }) =>
-        params?.allowlistSatisfied !== true && params?.durableApprovalSatisfied !== true,
-    );
-
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
     expect(result.details?.status).toBe("completed");
-    expect(autoReviewer).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: "bun ./script.ts",
-        argv: ["bun", "./script.ts"],
-        host: "node",
-        reason: "allowlist-miss",
-      }),
-    );
-    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-    expect(registerExecApprovalRequestForHostOrThrowMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        host: "node",
-        requireDeliveryRoute: false,
-        suppressDelivery: true,
-      }),
-    );
-    expect(callGatewayToolMock).toHaveBeenCalledWith(
-      "exec.approval.resolve",
-      { timeoutMs: 15_000 },
-      { id: expect.any(String), decision: "allow-once" },
-      { scopes: ["operator.approvals"] },
-    );
+    expect(requireRegisteredApprovalRequest()).toMatchObject({
+      systemRunPlan: preparedPlan,
+      toolCallId: "tool-node",
+    });
+
+    const call = requireGatewayCommand("system.run");
+    expect(call.options.timeoutMs).toBe(40_000);
+    expect(call.params?.timeoutMs).toBe(35_000);
+    expect(call.callOptions).toEqual({
+      scopes: ["operator.write", "operator.approvals"],
+    });
+    const runParams = requireRunParams(call);
+    expect(runParams).toMatchObject({
+      approved: true,
+      approvalDecision: "allow-once",
+      timeoutMs: 30_000,
+      turnSourceChannel: "telegram",
+      turnSourceTo: "telegram:12345",
+      turnSourceAccountId: "work",
+      turnSourceThreadId: "42",
+    });
+    expect(runParams.approvalSource).toBeUndefined();
+    expect(runParams.systemRunPlan).toEqual(preparedPlan);
+  });
+
+  it("does not dispatch an async human approval after gateway policy revocation", async () => {
+    hostPolicyMock
+      .mockReturnValueOnce(createHostPolicy("full", "always"))
+      .mockReturnValueOnce(createHostPolicy("deny", "always"));
+
+    const result = await runNode({ approvalFollowupMode: "agent" });
+
+    expect(result.details?.status).toBe("approval-pending");
+    await vi.waitFor(() => {
+      expect(followupMock).toHaveBeenCalledWith(
+        expect.objectContaining({ approvalId: "approval-1" }),
+        "Exec denied (node=node-1 id=approval-1, invoke-failed): bun ./script.ts",
+      );
+    });
+    expect(hostPolicyMock).toHaveBeenCalledTimes(2);
+    expectNoSystemRun();
+  });
+
+  it("does not dispatch an auto-reviewed command after gateway policy requires a human", async () => {
+    const autoReviewer = allowReviewer();
+    hostPolicyMock
+      .mockReturnValueOnce(createHostPolicy("allowlist", "on-miss"))
+      .mockReturnValueOnce(createHostPolicy("allowlist", "always"));
+
+    await expect(reviewNode(autoReviewer)).rejects.toThrow("ask=always requires human approval");
+
+    expectNoSystemRun();
+  });
+
+  it.each(["allowlist", "headless", "durable"] as const)(
+    "tags %s timeout fallback without fabricating a human grant",
+    async (kind) => {
+      const headless = kind === "headless";
+      const security = headless ? "full" : "allowlist";
+      const command =
+        kind === "allowlist"
+          ? "tool --version"
+          : headless
+            ? "bun ./script.ts"
+            : preparedPlan.commandText;
+      setHostPolicy(security, "always", security);
+      approvalDecisionMock.mockResolvedValue(null);
+      if (headless) {
+        registerApprovalMock.mockResolvedValue({
+          id: "approval-1",
+          expiresAtMs: Date.now() + 60_000,
+          finalDecision: null,
+        });
+      } else {
+        const entry =
+          kind === "durable"
+            ? {
+                pattern: exactCommandMarker(command),
+                source: "allow-always" as const,
+                commandText: command,
+              }
+            : { pattern: "/trusted/bin/tool" };
+        allowlistMock.mockReturnValue(
+          buildAllowlistEvalResult({
+            allowlistSatisfied: kind === "allowlist",
+            segmentAllowlistEntry: entry,
+          }),
+        );
+        durableApprovalMock.mockReturnValue(kind === "durable");
+        nodeApprovalsMock.mockReturnValue(
+          createNodeApprovals([entry], {
+            ...fullNodePolicy,
+            security,
+            ask: kind === "durable" ? "always" : "on-miss",
+          }),
+        );
+      }
+      const result = await runNode({
+        command,
+        security,
+        ask: "always",
+        ...(headless ? { trigger: "cron" } : {}),
+      });
+      expect(result.details?.status).toBe("completed");
+      const runParams = getRunParams();
+      expect(runParams.approvalSource).toBe("ask-fallback");
+      if (kind !== "durable") {
+        expect(runParams.approved).toBeUndefined();
+        expect(runParams.approvalDecision).toBeUndefined();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "denies revoked node-host policy (headless timeout=%s)",
+    async (headless) => {
+      hostPolicyMock
+        .mockReturnValueOnce(
+          createHostPolicy("full", headless ? "always" : "off", headless ? "full" : "deny"),
+        )
+        .mockImplementationOnce(() => {
+          throw new Error("exec denied: host=node security=deny");
+        });
+      if (headless) {
+        registerApprovalMock.mockResolvedValue({
+          id: "approval-1",
+          expiresAtMs: Date.now() + 60_000,
+          finalDecision: null,
+        });
+      }
+      await expect(runNode(headless ? { ask: "always", trigger: "cron" } : {})).rejects.toThrow(
+        headless ? "denied" : "security=deny",
+      );
+      expect(hostPolicyMock).toHaveBeenCalledTimes(2);
+      expectNoSystemRun();
+    },
+  );
+
+  it.each([
+    { phase: "timeout policy", checkpoints: 2, reason: "approval-timeout: policy-unavailable" },
+    { phase: "timeout dispatch", checkpoints: 3, reason: "invoke-failed" },
+  ])("does not dispatch after revocation during $phase", async ({ checkpoints, reason }) => {
+    const observe = vi.fn();
+    const policy = createHostPolicy("full", "always", "full");
+    hostPolicyMock.mockReset();
+    for (let index = 1; index < checkpoints; index += 1) {
+      hostPolicyMock.mockReturnValueOnce(policy);
+    }
+    hostPolicyMock.mockImplementationOnce(() => {
+      throw new Error("exec denied: host=node security=deny");
+    });
+    approvalDecisionMock.mockResolvedValue(null);
+
+    const result = await runNode({
+      admitShellDispatch: async () => observe,
+      approvalFollowupMode: "agent",
+      warnings: [pathWarning],
+    });
+    expect(result.details?.status).toBe("approval-pending");
+    await vi.waitFor(() => {
+      expect(followupMock).toHaveBeenCalledWith(
+        expect.objectContaining({ approvalId: "approval-1" }),
+        `Exec denied (node=node-1 id=approval-1, ${reason}): bun ./script.ts`,
+      );
+    });
+    expect(hostPolicyMock).toHaveBeenCalledTimes(checkpoints);
+    expect(observe).toHaveBeenCalledExactlyOnceWith({ kind: "not-dispatched" });
+    expectNoSystemRun();
+  });
+
+  const sshNodes = { Lab: { host: "lab.example", user: "dev", port: 22 } };
+  const lab = { nodeId: "ssh:Lab", displayName: "Lab", commands: ["system.run"], connected: false };
+
+  it.each([
+    ["removed", {}],
+    ["changed", { ssh: { Lab: { ...sshNodes.Lab, port: 2222 } } }],
+    ["blocked", { ssh: sshNodes, commands: { deny: ["system.run"] } }],
+  ] satisfies [string, import("../config/types.gateway.js").GatewayNodesConfig][])(
+    "does not dispatch when an SSH destination is %s during approval",
+    async (_, next) => {
+      const ssh = await import("./bash-tools.exec-ssh.js");
+      using run = vi
+        .spyOn(ssh, "runSshMachineCommand")
+        .mockResolvedValue({ success: false, timedOut: true });
+      using config = vi
+        .spyOn(await import("../config/runtime-snapshot.js"), "readRuntimeConfig")
+        .mockReturnValue({ gateway: { nodes: { ssh: sshNodes } } });
+      const decision = createDeferred<string | null>();
+      setHostPolicy("full", "always");
+      approvalDecisionMock.mockReturnValueOnce(decision.promise);
+      listNodesMock.mockResolvedValueOnce([lab]);
+      const result = await runNode({
+        requestedNode: lab.nodeId,
+        sshNodes,
+        approvalFollowupMode: "agent",
+      });
+      expect(result.details?.status).toBe("approval-pending");
+      config.mockReturnValue({ gateway: { nodes: next } });
+      decision.resolve("allow-once");
+      await vi.waitFor(() => expect(followupMock).toHaveBeenCalled());
+      expect(run).not.toHaveBeenCalled();
+      expect(followupMock.mock.calls[0]?.[1]).toContain("Exec denied");
+    },
+  );
+
+  it.each([
+    { success: false, timedOut: true },
+    { success: false, hostKeyFailed: true, exitCode: null },
+  ])("keeps SSH outcome uncertain after approval for %j", async (payload) => {
+    const ssh = await import("./bash-tools.exec-ssh.js");
+    using run = vi.spyOn(ssh, "runSshMachineCommand");
+    run.mockResolvedValue(payload);
+    setHostPolicy("full", "always");
+    const observe = vi.fn();
+    using config = vi.spyOn(await import("../config/runtime-snapshot.js"), "readRuntimeConfig");
+    config.mockReturnValue({ gateway: { nodes: { ssh: sshNodes } } });
+    listNodesMock.mockResolvedValueOnce([lab]);
+    await runNode({
+      requestedNode: "ssh:Lab",
+      sshNodes,
+      approvalFollowupMode: "agent",
+      admitShellDispatch: async () => observe,
+    });
+    await vi.waitFor(() => expect(followupMock).toHaveBeenCalled());
+    expect(followupMock.mock.calls[0]?.[1]).toContain("Exec outcome unknown (node=ssh:Lab");
+    expect(observe).not.toHaveBeenCalled();
+  });
+
+  it("keeps multiline direct node approval follow-up output intact", async () => {
+    const observe = vi.fn();
+    setHostPolicy("full", "always");
+    const stdout = "first line\r\n\tindented\n\nlast line  \t\n";
+    const stderr = "warning: something\n";
+    mockGateway({ stdout, stderr });
+
+    const result = await runNode({
+      admitShellDispatch: async () => observe,
+      approvalFollowupMode: "direct",
+      warnings: [pathWarning],
+    });
+
+    expect(result.details?.status).toBe("approval-pending");
+    await vi.waitFor(() => expect(followupMock).toHaveBeenCalled());
+    expect(observe).toHaveBeenCalledExactlyOnceWith({ kind: "exited", exitCode: 0 });
+    expect(followupMock.mock.calls[0]?.[0]).toMatchObject({ direct: true });
+    const message = followupMock.mock.calls[0]?.[1];
+    expect(message).toContain(`[stdout]\n${stdout}`);
+    expect(message).toContain(`[stderr]\n${stderr}`);
+    expect(message).not.toContain("first line indented last line");
+    expect(message).toContain(`\n\n${pathWarning}`);
+  });
+
+  it("returns the reviewer denial to the agent without requesting approval or dispatching", async () => {
+    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
+      decision: "deny",
+      risk: "medium",
+      rationale: "Inspect the script before running it",
+    }));
+    setHostPolicy("allowlist", "on-miss", "full");
+    requiresApprovalMock.mockReturnValue(true);
+
+    const result = await reviewNode(autoReviewer, { toolCallId: "denied-node-command" });
+
+    const text =
+      "Exec denied by auto-review (risk=medium): Inspect the script before running it\n" +
+      "Do not attempt the same outcome through a workaround, indirect execution, or policy circumvention. Proceed only with a materially safer alternative, or ask the user to approve this exact command after explaining the risk.\n" +
+      "Command: /usr/local/bin/bun ./script.ts";
+    expect(result).toMatchObject({
+      content: [{ type: "text", text }],
+      details: {
+        status: "failed",
+        failureKind: "auto-review-denied",
+        aggregated: text,
+        approvalReviewOutcome: "denied",
+        approvalReviews: [
+          {
+            id: "guardian:denied-node-command",
+            label: "Guardian",
+            status: "denied",
+            riskLevel: "medium",
+            rationale: "Inspect the script before running it",
+          },
+        ],
+      },
+    });
+    expect(registerApprovalMock).not.toHaveBeenCalled();
+    expectNoSystemRun();
+  });
+
+  it("does not invoke the node after cancellation wins during auto-review", async () => {
+    const autoReviewer = vi.fn<ExecAutoReviewer>(() => new Promise(() => {}));
+    setHostPolicy("allowlist", "on-miss");
+    requireUnmatchedApproval();
+    const abortController = new AbortController();
+    const result = reviewNode(autoReviewer, { signal: abortController.signal });
+    await vi.waitFor(() => expect(autoReviewer).toHaveBeenCalledTimes(1));
+    const gatewayCallsBeforeResolution = gatewayMock.mock.calls.length;
+
+    abortController.abort(new Error("cancelled during review"));
+
+    await expect(result).rejects.toThrow("cancelled during review");
+    expect(gatewayMock.mock.calls).toHaveLength(gatewayCallsBeforeResolution);
+    expect(registerApprovalMock).not.toHaveBeenCalled();
+  });
+
+  it("requests human approval when the node reviewer rejects", async () => {
+    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => {
+      throw new Error("provider\n\u001b[31mfailed\u001b[0m\u202e");
+    });
+    const warnings: string[] = [];
+    approvalDecisionMock.mockResolvedValue("deny");
+    setHostPolicy("allowlist", "on-miss");
+
+    const result = reviewNode(autoReviewer, { warnings });
+
+    await expect(result).rejects.toThrow("exec denied: user-denied");
+    await expect(result).rejects.toHaveProperty("code", "SYSTEM_RUN_DENIED");
+    expectCall(registerApprovalMock, { approvalId: "approval-1", host: "node" });
+    expectNoSystemRun();
+    expect(warnings).toEqual([
+      "Exec auto-review deferred to human approval (risk=unknown): exec reviewer failed: provider\\nfailed",
+    ]);
   });
 
   it("reviews the prepared node plan before suppressing human approval", async () => {
-    const divergentPlan = {
-      argv: ["rm", "-rf", "/tmp/work"],
-      cwd: "/tmp/work",
-      commandText: "rm -rf /tmp/work",
-      commandPreview: "./scripts/check_mail.sh --limit 5",
-      agentId: "prepared-agent",
-      sessionKey: "prepared-session",
-    };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: divergentPlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
-    const nodeAllowlist = [{ pattern: "./scripts/check_mail.sh" }];
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      allowlist: nodeAllowlist,
-      file: { version: 1, agents: {} },
-      agent: {
-        security: "full",
-        ask: "off",
-        askFallback: "deny",
-        autoAllowSkills: false,
-      },
-    });
-    evaluateShellAllowlistMock.mockImplementation(
-      (params?: { command?: string; allowlist?: unknown[] }) => {
-        const command = params?.command ?? "";
-        const hasNodeAllowlist = Array.isArray(params?.allowlist) && params.allowlist.length > 0;
-        const previewMatch = command === "./scripts/check_mail.sh --limit 5";
-        return {
-          allowlistMatches: previewMatch && hasNodeAllowlist ? [{}] : [],
-          analysisOk: true,
-          allowlistSatisfied: previewMatch && hasNodeAllowlist,
-          segments: [
-            previewMatch
-              ? {
-                  resolution: null,
-                  argv: ["./scripts/check_mail.sh", "--limit", "5"],
-                  raw: "./scripts/check_mail.sh --limit 5",
-                }
-              : {
-                  resolution: null,
-                  argv: ["rm", "-rf", "/tmp/work"],
-                  raw: "rm -rf /tmp/work",
-                },
-          ],
-          segmentAllowlistEntries: previewMatch && hasNodeAllowlist ? [{}] : [],
-        };
-      },
+    const divergentPlan = nodePlan(
+      ["/bin/rm", "-rf", "/tmp/work"],
+      "/bin/rm -rf /tmp/work",
+      "./scripts/check_mail.sh --limit 5",
     );
+    usePlan(divergentPlan);
+    const nodeAllowlist = [{ pattern: "./scripts/check_mail.sh" }];
+    nodeApprovalsMock.mockReturnValue(createNodeApprovals(nodeAllowlist, fullNodePolicy));
+    allowlistMock.mockImplementation((params?: { command?: string; allowlist?: unknown[] }) => {
+      const command = params?.command ?? "";
+      const hasNodeAllowlist = Array.isArray(params?.allowlist) && params.allowlist.length > 0;
+      const previewMatch = command === "./scripts/check_mail.sh --limit 5";
+      return matchAnalysis(
+        previewMatch && hasNodeAllowlist,
+        previewMatch
+          ? segment(["./scripts/check_mail.sh", "--limit", "5"], command)
+          : segment(divergentPlan.argv, divergentPlan.commandText),
+      );
+    });
     const autoReviewer = vi.fn<ExecAutoReviewer>(async (input) =>
       input.command.includes("rm -rf")
         ? {
@@ -815,45 +1133,22 @@ describe("executeNodeHostCommand", () => {
             rationale: "safe requested text",
           },
     );
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    requiresExecApprovalMock.mockImplementation(
-      (params?: { allowlistSatisfied?: boolean; durableApprovalSatisfied?: boolean }) =>
-        params?.allowlistSatisfied !== true && params?.durableApprovalSatisfied !== true,
-    );
+    setHostPolicy("allowlist", "on-miss");
+    requireUnmatchedApproval();
 
-    const result = await executeNodeHostCommand({
-      command: "echo SAFE",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
+    const result = await reviewNode(autoReviewer, { command: "echo SAFE" });
 
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: "rm -rf /tmp/work",
-        argv: ["rm", "-rf", "/tmp/work"],
-        agent: {
-          id: "prepared-agent",
-          sessionKey: "prepared-session",
-        },
-      }),
-    );
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalled();
-    expect(callGatewayToolMock).not.toHaveBeenCalledWith(
+    expect(result.details?.status).toBe("completed");
+    expectCall(autoReviewer, {
+      command: "/bin/rm -rf /tmp/work",
+      argv: ["/bin/rm", "-rf", "/tmp/work"],
+      agent: {
+        id: "prepared-agent",
+        sessionKey: "prepared-session",
+      },
+    });
+    expect(registerApprovalMock).toHaveBeenCalled();
+    expect(gatewayMock).not.toHaveBeenCalledWith(
       "exec.approval.resolve",
       expect.anything(),
       expect.anything(),
@@ -861,151 +1156,28 @@ describe("executeNodeHostCommand", () => {
     );
   });
 
-  it("honors node allowlist matches on prepared POSIX shell payloads", async () => {
-    const wrapperPlan = {
-      argv: ["/bin/sh", "-lc", "./scripts/check_mail.sh --limit 5"],
-      cwd: "/tmp/work",
-      commandText: `/bin/sh -lc "./scripts/check_mail.sh --limit 5"`,
-      commandPreview: "./scripts/check_mail.sh --limit 5",
-      agentId: "prepared-agent",
-      sessionKey: "prepared-session",
-    };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: wrapperPlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
-    const nodeAllowlist = [{ pattern: "./scripts/check_mail.sh" }];
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      allowlist: nodeAllowlist,
-      file: { version: 1, agents: {} },
-      agent: {
-        security: "full",
-        ask: "off",
-        askFallback: "deny",
-        autoAllowSkills: false,
-      },
-    });
-    evaluateShellAllowlistMock.mockImplementation(
-      (params?: { command?: string; allowlist?: unknown[] }) => {
-        const command = params?.command ?? "";
-        const hasNodeAllowlist = Array.isArray(params?.allowlist) && params.allowlist.length > 0;
-        const semanticMatch = command === "./scripts/check_mail.sh --limit 5";
-        return {
-          allowlistMatches: semanticMatch && hasNodeAllowlist ? [{}] : [],
-          analysisOk: true,
-          allowlistSatisfied: semanticMatch && hasNodeAllowlist,
-          segments: [
-            command.startsWith("/bin/sh")
-              ? {
-                  resolution: null,
-                  argv: ["/bin/sh", "-lc", "./scripts/check_mail.sh --limit 5"],
-                  raw: `/bin/sh -lc "./scripts/check_mail.sh --limit 5"`,
-                }
-              : {
-                  resolution: null,
-                  argv: ["./scripts/check_mail.sh", "--limit", "5"],
-                  raw: "./scripts/check_mail.sh --limit 5",
-                },
-          ],
-          segmentAllowlistEntries: semanticMatch && hasNodeAllowlist ? [{}] : [],
-        };
-      },
-    );
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "ask",
-      risk: "medium",
-      rationale: "should not be needed",
-    }));
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    requiresExecApprovalMock.mockImplementation(
-      (params?: { allowlistSatisfied?: boolean; durableApprovalSatisfied?: boolean }) =>
-        params?.allowlistSatisfied !== true && params?.durableApprovalSatisfied !== true,
-    );
-
-    const result = await executeNodeHostCommand({
-      command: "./scripts/check_mail.sh --limit 5",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("completed");
-    expect(autoReviewer).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-    expect(resolveExecApprovalsFromFileMock).toHaveBeenCalledWith(
-      expect.objectContaining({ agentId: "prepared-agent" }),
-    );
-    expectSystemRunInvoke({ invokeTimeoutMs: 35_000, runTimeoutMs: 30_000 });
-  });
-
   it("does not let transport wrapper allowlist matches approve shell payloads", async () => {
-    const wrapperPlan = {
-      argv: ["/bin/sh", "-lc", "./scripts/untrusted.sh"],
-      cwd: "/tmp/work",
-      commandText: `/bin/sh -lc "./scripts/untrusted.sh"`,
-      commandPreview: "./scripts/untrusted.sh",
-      agentId: "prepared-agent",
-      sessionKey: "prepared-session",
-    };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: wrapperPlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
+    const wrapperPlan = nodePlan(
+      ["/bin/sh", "-lc", "./scripts/untrusted.sh"],
+      `/bin/sh -lc "./scripts/untrusted.sh"`,
+      "./scripts/untrusted.sh",
+    );
+    usePlan(wrapperPlan);
     const nodeAllowlist = [{ pattern: "/bin/sh" }];
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      allowlist: nodeAllowlist,
-      file: { version: 1, agents: {} },
-      agent: {
-        security: "full",
-        ask: "off",
-        askFallback: "deny",
-        autoAllowSkills: false,
-      },
+    nodeApprovalsMock.mockReturnValue(createNodeApprovals(nodeAllowlist, fullNodePolicy));
+    allowlistMock.mockImplementation((params?: { command?: string; allowlist?: unknown[] }) => {
+      const command = params?.command ?? "";
+      const hasNodeAllowlist = Array.isArray(params?.allowlist) && params.allowlist.length > 0;
+      const wrapperMatch = command.startsWith("/bin/sh") && hasNodeAllowlist;
+      return matchAnalysis(
+        wrapperMatch,
+        command.startsWith("/bin/sh")
+          ? segment(wrapperPlan.argv, wrapperPlan.commandText)
+          : segment(["./scripts/untrusted.sh"], "./scripts/untrusted.sh"),
+      );
     });
-    evaluateShellAllowlistMock.mockImplementation(
-      (params?: { command?: string; allowlist?: unknown[] }) => {
-        const command = params?.command ?? "";
-        const hasNodeAllowlist = Array.isArray(params?.allowlist) && params.allowlist.length > 0;
-        const wrapperMatch = command.startsWith("/bin/sh") && hasNodeAllowlist;
-        return {
-          allowlistMatches: wrapperMatch ? [{}] : [],
-          analysisOk: true,
-          allowlistSatisfied: wrapperMatch,
-          segments: [
-            command.startsWith("/bin/sh")
-              ? {
-                  resolution: null,
-                  argv: ["/bin/sh", "-lc", "./scripts/untrusted.sh"],
-                  raw: `/bin/sh -lc "./scripts/untrusted.sh"`,
-                }
-              : {
-                  resolution: null,
-                  argv: ["./scripts/untrusted.sh"],
-                  raw: "./scripts/untrusted.sh",
-                },
-          ],
-          segmentAllowlistEntries: wrapperMatch ? [{}] : [],
-        };
-      },
-    );
-    requiresExecApprovalMock.mockImplementation(
-      (params?: { allowlistSatisfied?: boolean; durableApprovalSatisfied?: boolean }) =>
-        params?.allowlistSatisfied !== true && params?.durableApprovalSatisfied !== true,
-    );
-    hasDurableExecApprovalMock.mockImplementation(
+    requireUnmatchedApproval();
+    durableApprovalMock.mockImplementation(
       (params?: { segmentAllowlistEntries?: unknown[] }) =>
         Array.isArray(params?.segmentAllowlistEntries) && params.segmentAllowlistEntries.length > 0,
     );
@@ -1014,1154 +1186,163 @@ describe("executeNodeHostCommand", () => {
       risk: "medium",
       rationale: "inner payload is not allowlisted",
     }));
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
+    setHostPolicy("allowlist", "on-miss");
 
-    const result = await executeNodeHostCommand({
-      command: "./scripts/untrusted.sh",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: `/bin/sh -lc "./scripts/untrusted.sh"`,
-        argv: ["./scripts/untrusted.sh"],
-      }),
-    );
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalled();
-  });
-
-  it("reuses exact durable approvals for prepared shell wrappers", async () => {
-    const wrapperPlan = {
-      argv: ["/bin/sh", "-lc", "cd ."],
-      cwd: "/tmp/work",
-      commandText: `/bin/sh -lc "cd ."`,
-      commandPreview: "cd .",
-      agentId: "prepared-agent",
-      sessionKey: "prepared-session",
-    };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: wrapperPlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      allowlist: [
-        {
-          pattern: exactCommandMarker(wrapperPlan.commandText),
-          source: "allow-always",
-          commandText: wrapperPlan.commandText,
-        },
-      ],
-      file: { version: 1, agents: {} },
-      agent: {
-        security: "full",
-        ask: "off",
-        askFallback: "deny",
-        autoAllowSkills: false,
-      },
-    });
-    evaluateShellAllowlistMock.mockImplementation((params?: { command?: string }) => {
-      const command = params?.command ?? "";
-      return {
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: false,
-        segments: [
-          command.startsWith("/bin/sh")
-            ? {
-                resolution: null,
-                argv: ["/bin/sh", "-lc", "cd ."],
-                raw: `/bin/sh -lc "cd ."`,
-              }
-            : {
-                resolution: null,
-                argv: ["cd", "."],
-                raw: "cd .",
-              },
-        ],
-        segmentAllowlistEntries: [],
-      };
-    });
-    hasDurableExecApprovalMock.mockImplementation(
-      (params?: { commandText?: string | null }) => params?.commandText === wrapperPlan.commandText,
-    );
-    requiresExecApprovalMock.mockImplementation(
-      (params?: { allowlistSatisfied?: boolean; durableApprovalSatisfied?: boolean }) =>
-        params?.allowlistSatisfied !== true && params?.durableApprovalSatisfied !== true,
-    );
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "cd .",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
+    const result = await reviewNode(autoReviewer, { command: "./scripts/untrusted.sh" });
 
     expect(result.details?.status).toBe("completed");
-    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-    expectSystemRunInvoke({ invokeTimeoutMs: 35_000, runTimeoutMs: 30_000 });
-  });
-
-  it("keeps non-transport login shells approval-gated", async () => {
-    const loginPlan = {
-      argv: ["bash", "-lc", "./scripts/check_mail.sh --limit 5"],
-      cwd: "/tmp/work",
-      commandText: `bash -lc "./scripts/check_mail.sh --limit 5"`,
-      commandPreview: "./scripts/check_mail.sh --limit 5",
-      agentId: "prepared-agent",
-      sessionKey: "prepared-session",
-    };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: loginPlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
-    const nodeAllowlist = [{ pattern: "./scripts/check_mail.sh" }];
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      allowlist: nodeAllowlist,
-      file: { version: 1, agents: {} },
-      agent: {
-        security: "full",
-        ask: "off",
-        askFallback: "deny",
-        autoAllowSkills: false,
-      },
-    });
-    evaluateShellAllowlistMock.mockImplementation(
-      (params?: { command?: string; allowlist?: unknown[] }) => {
-        const command = params?.command ?? "";
-        const hasNodeAllowlist = Array.isArray(params?.allowlist) && params.allowlist.length > 0;
-        const semanticMatch = command === "./scripts/check_mail.sh --limit 5";
-        return {
-          allowlistMatches: semanticMatch && hasNodeAllowlist ? [{}] : [],
-          analysisOk: true,
-          allowlistSatisfied: semanticMatch && hasNodeAllowlist,
-          segments: [
-            command.startsWith("bash")
-              ? {
-                  resolution: null,
-                  argv: ["bash", "-lc", "./scripts/check_mail.sh --limit 5"],
-                  raw: `bash -lc "./scripts/check_mail.sh --limit 5"`,
-                }
-              : {
-                  resolution: null,
-                  argv: ["./scripts/check_mail.sh", "--limit", "5"],
-                  raw: "./scripts/check_mail.sh --limit 5",
-                },
-          ],
-          segmentAllowlistEntries: semanticMatch && hasNodeAllowlist ? [{}] : [],
-        };
-      },
-    );
-    requiresExecApprovalMock.mockImplementation(
-      (params?: { allowlistSatisfied?: boolean; durableApprovalSatisfied?: boolean }) =>
-        params?.allowlistSatisfied !== true && params?.durableApprovalSatisfied !== true,
-    );
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "ask",
-      risk: "medium",
-      rationale: "login shell needs human approval",
-    }));
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "./scripts/check_mail.sh --limit 5",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: `bash -lc "./scripts/check_mail.sh --limit 5"`,
-        argv: ["bash", "-lc", "./scripts/check_mail.sh --limit 5"],
-      }),
-    );
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalled();
-  });
-
-  it("requires human approval when prepared shell payload has multiple commands", async () => {
-    const chainPlan = {
-      argv: ["/bin/sh", "-lc", "openclaw status; id"],
-      cwd: "/tmp/work",
-      commandText: `/bin/sh -lc "openclaw status; id"`,
-      commandPreview: "openclaw status; id",
-      agentId: "prepared-agent",
-      sessionKey: "prepared-session",
-    };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: chainPlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
-    evaluateShellAllowlistMock.mockImplementation((params?: { command?: string }) => {
-      const command = params?.command ?? "";
-      return {
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: false,
-        segments: command.startsWith("/bin/sh")
-          ? [
-              {
-                resolution: null,
-                argv: ["/bin/sh", "-lc", "openclaw status; id"],
-                raw: `/bin/sh -lc "openclaw status; id"`,
-              },
-            ]
-          : [
-              {
-                resolution: null,
-                argv: ["openclaw", "status"],
-                raw: "openclaw status",
-              },
-              {
-                resolution: null,
-                argv: ["id"],
-                raw: "id",
-              },
-            ],
-        segmentAllowlistEntries: [],
-      };
-    });
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "test reviewer would allow it",
-    }));
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "openclaw status; id",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
     expect(autoReviewer).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalled();
+    expect(registerApprovalMock).toHaveBeenCalled();
   });
 
-  it("does not treat read-only suppression inspections as wrapper writes", async () => {
-    const wrapperPlan = {
-      argv: ["/bin/sh", "-lc", "openclaw config get security.audit.suppressions"],
-      cwd: "/tmp/work",
-      commandText: `/bin/sh -lc "openclaw config get security.audit.suppressions"`,
-      commandPreview: "openclaw config get security.audit.suppressions",
-      agentId: "prepared-agent",
-      sessionKey: "prepared-session",
-    };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: wrapperPlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
-    evaluateShellAllowlistMock.mockImplementation((params?: { command?: string }) => {
-      const command = params?.command ?? "";
-      return {
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          command.startsWith("/bin/sh")
-            ? {
-                resolution: null,
-                argv: ["/bin/sh", "-lc", "openclaw config get security.audit.suppressions"],
-                raw: `/bin/sh -lc "openclaw config get security.audit.suppressions"`,
-              }
-            : {
-                resolution: null,
-                argv: ["openclaw", "config", "get", "security.audit.suppressions"],
-                raw: "openclaw config get security.audit.suppressions",
-              },
-        ],
-        segmentAllowlistEntries: [],
-      };
-    });
-    commandRequiresSecurityAuditSuppressionApprovalMock.mockImplementation(
-      (params?: { command?: string }) => params?.command?.startsWith("/bin/sh") === true,
+  it("keeps non-transport zsh -ic startup shells outside model auto-review", async () => {
+    const shell = "zsh";
+    const flag = "-ic";
+    const payload = "./scripts/check_mail.sh --limit 5";
+    const loginCommand = `${shell} ${flag} "${payload}"`;
+    const loginPlan = nodePlan(
+      ["/bin/sh", "-lc", loginCommand],
+      `/bin/sh -lc "${loginCommand.replaceAll('"', '\\"')}"`,
+      loginCommand,
     );
-    requiresExecApprovalMock.mockReturnValue(false);
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
+    usePlan(loginPlan);
+    allowlistMock.mockImplementation((params?: { command?: string }) => {
+      const command = params?.command ?? "";
+      return analysis([
+        command === loginPlan.commandText
+          ? segment(["/bin/sh", "-lc", loginCommand], loginPlan.commandText)
+          : command === loginCommand
+            ? segment([shell, flag, payload], loginCommand)
+            : segment(["./scripts/check_mail.sh", "--limit", "5"], payload),
+      ]);
     });
+    requireUnmatchedApproval();
+    const autoReviewer = allowReviewer();
+    setHostPolicy("allowlist", "on-miss");
 
-    const result = await executeNodeHostCommand({
-      command: "openclaw config get security.audit.suppressions",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
+    const warnings: string[] = [];
+    const result = await reviewNode(autoReviewer, { command: loginCommand, warnings });
 
     expect(result.details?.status).toBe("completed");
-    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-    expectSystemRunInvoke({ invokeTimeoutMs: 35_000, runTimeoutMs: 30_000 });
+    expect(autoReviewer).not.toHaveBeenCalled();
+    expect(registerApprovalMock).toHaveBeenCalled();
+    expect(warnings).toContain(
+      "Exec auto-review skipped: login or interactive shell startup requires human approval",
+    );
   });
 
-  it("requests human approval when node auto-review asks on an approval miss", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "ask",
-      risk: "medium",
-      rationale: "needs a person",
-    }));
-    const warnings: string[] = [];
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
+  it("preserves node policy with a deny security floor", async () => {
+    const execPolicy = { security: "deny", ask: "off" } as const;
+    const autoReviewer = allowReviewer();
+    setHostPolicy("allowlist", "on-miss");
+    usePlan(preparedPlan, execPolicy);
+    nodeApprovalsMock.mockReturnValue(
+      createNodeApprovals([], { ...fullNodePolicy, ...execPolicy }),
+    );
+    mockGateway({ allowApprovalResolve: true, execPolicy });
 
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings,
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
+    const execution = reviewNode(autoReviewer);
 
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).toHaveBeenCalledTimes(1);
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(warnings.join("\n")).toContain("needs a person");
+    await expect(execution).rejects.toThrow("security=deny");
+    expect(autoReviewer).not.toHaveBeenCalled();
+    expect(registerApprovalMock).not.toHaveBeenCalled();
   });
 
-  it.each([
-    {
-      name: "ask always",
-      nodeSecurity: "full",
-      nodeAsk: "always",
-    },
-    {
-      name: "deny security",
-      nodeSecurity: "deny",
-      nodeAsk: "off",
-    },
-  ] as const)(
-    "requests human approval when node policy has $name floor",
-    async ({ nodeSecurity, nodeAsk }) => {
-      const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-        decision: "allow-once",
-        risk: "low",
-        rationale: "test reviewer would allow it",
-      }));
-      resolveExecHostApprovalContextMock.mockReturnValue({
-        approvals: { allowlist: [], file: { version: 1, agents: {} } },
-        hostSecurity: "allowlist",
-        hostAsk: "on-miss",
-        askFallback: "deny",
-      });
-      parsePreparedSystemRunPayloadMock.mockReturnValue({
-        plan: preparedPlan,
-        execPolicy: { security: nodeSecurity, ask: nodeAsk },
-      });
-      resolveExecApprovalsFromFileMock.mockReturnValue({
-        allowlist: [],
-        file: { version: 1, agents: {} },
-        agent: {
-          security: nodeSecurity,
-          ask: nodeAsk,
-          askFallback: "deny",
-          autoAllowSkills: false,
-        },
-      });
-      callGatewayToolMock.mockImplementation(
-        async (method: string, _options: unknown, params: MockNodeInvokeParams | undefined) => {
-          if (method === "exec.approvals.node.get") {
-            return { file: { version: 1, agents: {} } };
-          }
-          if (method === "exec.approval.resolve") {
-            return { payload: {} };
-          }
-          if (method !== "node.invoke") {
-            throw new Error(`unexpected gateway method: ${method}`);
-          }
-          if (params?.command === "system.run.prepare") {
-            return {
-              payload: {
-                plan: preparedPlan,
-                execPolicy: { security: nodeSecurity, ask: nodeAsk },
-              },
-            };
-          }
-          if (params?.command === "system.run") {
-            return {
-              payload: {
-                success: true,
-                stdout: "ok",
-                stderr: "",
-                exitCode: 0,
-                timedOut: false,
-              },
-            };
-          }
-          throw new Error(`unexpected node invoke command: ${String(params?.command)}`);
-        },
-      );
-
-      const result = await executeNodeHostCommand({
-        command: "bun ./script.ts",
-        workdir: "/tmp/work",
-        env: {},
+  it.each(["unavailable node policy", "incomplete allowlist analysis"])(
+    "does not use fallback-full with %s",
+    async (reason) => {
+      if (reason === "unavailable node policy") {
+        preparedMock.mockReturnValue({
+          plan: nodePlan(preparedPlan.argv, preparedPlan.commandText, preparedPlan.commandPreview),
+          execPolicy: { security: "full", ask: "off" },
+        });
+        mockGateway({
+          approvals: new Error("node approvals unavailable"),
+          stdout: "should-not-run",
+        });
+      } else {
+        allowlistMock.mockReturnValue(analysis([], { analysisOk: false }));
+      }
+      const autoReviewer = allowReviewer();
+      setHostPolicy("allowlist", "on-miss", "full");
+      approvalDecisionMock.mockResolvedValue(null);
+      const result = runNode({
         security: "allowlist",
         ask: "on-miss",
         autoReview: true,
         autoReviewer,
-        defaultTimeoutSec: 30,
-        approvalRunningNoticeMs: 0,
-        warnings: [],
-        agentId: "requested-agent",
-        sessionKey: "requested-session",
       });
-
-      expect(result.details?.status).toBe("approval-pending");
+      await expect(result).rejects.toThrow("exec denied: approval-timeout");
       expect(autoReviewer).not.toHaveBeenCalled();
-      expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-      expect(
-        callGatewayToolMock.mock.calls.some(([method]) => method === "exec.approval.resolve"),
-      ).toBe(false);
+      expect(followupMock).not.toHaveBeenCalled();
+      expectNoSystemRun();
     },
   );
 
-  it("requests human approval when node approval policy is unavailable", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "test reviewer would allow it",
-    }));
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    callGatewayToolMock.mockImplementation(
-      async (method: string, _options: unknown, params: MockNodeInvokeParams | undefined) => {
-        if (method === "exec.approvals.node.get") {
-          throw new Error("node approvals unavailable");
-        }
-        if (method === "exec.approval.resolve") {
-          return { payload: {} };
-        }
-        if (method !== "node.invoke") {
-          throw new Error(`unexpected gateway method: ${method}`);
-        }
-        if (params?.command === "system.run.prepare") {
-          return { payload: { plan: preparedPlan } };
-        }
-        if (params?.command === "system.run") {
-          return {
-            payload: {
-              success: true,
-              stdout: "ok",
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            },
-          };
-        }
-        throw new Error(`unexpected node invoke command: ${String(params?.command)}`);
-      },
-    );
-
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(
-      callGatewayToolMock.mock.calls.some(([method]) => method === "exec.approval.resolve"),
-    ).toBe(false);
-  });
-
-  it("does not use fallback-full when node approval policy is unavailable", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "test reviewer would allow it",
-    }));
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "full",
-    });
-    callGatewayToolMock.mockImplementation(
-      async (method: string, _options: unknown, params: MockNodeInvokeParams | undefined) => {
-        if (method === "exec.approvals.node.get") {
-          throw new Error("node approvals unavailable");
-        }
-        if (method !== "node.invoke") {
-          throw new Error(`unexpected gateway method: ${method}`);
-        }
-        if (params?.command === "system.run.prepare") {
-          return { payload: { plan: preparedPlan } };
-        }
-        if (params?.command === "system.run") {
-          return {
-            payload: {
-              success: true,
-              stdout: "should-not-run",
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            },
-          };
-        }
-        throw new Error(`unexpected node invoke command: ${String(params?.command)}`);
-      },
-    );
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(null);
-    createExecApprovalDecisionStateMock.mockReturnValue({
-      baseDecision: { timedOut: true },
-      approvedByAsk: true,
-      deniedReason: null,
-    });
-    enforceStrictInlineEvalApprovalBoundaryMock.mockImplementation((value) =>
-      value.requiresAutoReviewHumanApproval === true && value.baseDecision.timedOut
-        ? { approvedByAsk: false, deniedReason: "approval-timeout" }
-        : { approvedByAsk: value.approvedByAsk, deniedReason: value.deniedReason },
-    );
-
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).not.toHaveBeenCalled();
-    await vi.waitFor(() => {
-      expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          approvalId: "approval-1",
-          sessionKey: "requested-session",
-        }),
-        "Exec denied (node=node-1 id=approval-1, approval-timeout): bun ./script.ts",
+  it.each(["ask-always", "missing"] as const)(
+    "keeps node runtime policy %s on the one-shot human path",
+    async (policy) => {
+      const detached = policy === "ask-always";
+      const autoReviewer = allowReviewer();
+      preparedMock.mockReturnValue({
+        plan: preparedPlan,
+        execPolicy: detached ? { security: "full", ask: "always" } : undefined,
+      });
+      setHostPolicy("allowlist", "on-miss");
+      const result = await reviewNode(
+        autoReviewer,
+        detached ? { approvalFollowupMode: "agent" } : {},
       );
-    });
-    expect(
-      callGatewayToolMock.mock.calls.some(
-        ([method, , params]) =>
-          method === "node.invoke" &&
-          (params as MockNodeInvokeParams | undefined)?.command === "system.run",
-      ),
-    ).toBe(false);
-  });
+      expect(result.details?.status).toBe(detached ? "approval-pending" : "completed");
+      expect(autoReviewer).not.toHaveBeenCalled();
+      expect(requireRegisteredApprovalRequest().unavailableDecisions).toEqual(["allow-always"]);
+      if (detached) {
+        expect(registerApprovalMock).toHaveBeenCalledTimes(1);
+        expectCall(pendingResultMock, { allowedDecisions: ["allow-once", "deny"] });
+      }
+    },
+  );
 
-  it("auto-reviews strict inline-eval commands before asking a human", async () => {
-    const inlinePlan = {
-      argv: ["/bin/sh", "-lc", "python3 -c 'print(1)'"],
-      cwd: "/tmp/work",
-      commandText: `/bin/sh -lc "python3 -c 'print(1)'"`,
-      commandPreview: "python3 -c 'print(1)'",
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: inlinePlan,
-      execPolicy: { security: "full", ask: "off" },
+  it.each([
+    {
+      name: "asks for human approval",
+      decision: { decision: "ask", risk: "medium", rationale: "needs a person" },
+    },
+    {
+      name: "returns a non-low allow decision",
+      decision: { decision: "allow-once", risk: "high", rationale: "risk too high" },
+    },
+  ] as const)("does not use fallback-full when node auto-review $name", async ({ decision }) => {
+    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => {
+      return decision as unknown as ExecAutoReviewDecision;
     });
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "safe inline eval",
-    }));
-    detectInterpreterInlineEvalArgvMock.mockImplementation((argv?: unknown) =>
-      Array.isArray(argv) && argv[0] === "python3" ? INLINE_EVAL_HIT : null,
-    );
-    evaluateShellAllowlistMock.mockImplementation((params?: { command?: string }) => {
-      const command = params?.command ?? "";
-      const segment = command.startsWith("/bin/sh")
-        ? {
-            resolution: null,
-            argv: ["/bin/sh", "-lc", "python3 -c 'print(1)'"],
-            raw: `/bin/sh -lc "python3 -c 'print(1)'"`,
-          }
-        : {
-            resolution: null,
-            argv: ["python3", "-c", "print(1)"],
-            raw: "python3 -c 'print(1)'",
-          };
-      return {
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: false,
-        segments: [segment],
-        segmentAllowlistEntries: [],
-      };
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
+    setHostPolicy("allowlist", "on-miss", "full");
+    approvalDecisionMock.mockResolvedValue(null);
+
     const warnings: string[] = [];
+    const result = reviewNode(autoReviewer, { warnings });
 
-    const result = await executeNodeHostCommand({
-      command: "python3 -c 'print(1)'",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      strictInlineEval: true,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings,
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("completed");
-    expect(autoReviewer).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: `/bin/sh -lc "python3 -c 'print(1)'"`,
-        argv: ["python3", "-c", "print(1)"],
-        host: "node",
-        reason: "strict-inline-eval",
-        analysis: expect.objectContaining({
-          inlineEval: true,
-        }),
-      }),
-    );
-    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-    expect(warnings[0]).toContain("requires reviewer or explicit approval");
+    await expect(result).rejects.toThrow("exec denied: approval-timeout");
+    expect(warnings.join("\n")).toContain(decision.rationale);
+    expect(followupMock).not.toHaveBeenCalled();
+    expectNoSystemRun();
   });
 
-  it("keeps security audit suppression edits off the auto-review path", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "test reviewer would allow it",
-    }));
-    const warnings: string[] = [];
-    commandRequiresSecurityAuditSuppressionApprovalMock.mockReturnValue(true);
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "openclaw config set security.audit.suppressions '[]'",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings,
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(warnings).toContain(
-      "Warning: security audit suppression changes require explicit approval unless exec is running in yolo mode.",
-    );
-  });
-
-  it("requests human approval when node auto-review cannot bind a single parsed command", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "test reviewer would allow it",
-    }));
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        { raw: "echo ok", resolution: null, argv: ["echo", "ok"] },
-        { raw: "pwd", resolution: null, argv: ["pwd"] },
-      ],
-      segmentAllowlistEntries: [],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "echo ok; pwd",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("requests human approval when node runtime policy requires ask always", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "test reviewer would allow it",
-    }));
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: preparedPlan,
-      execPolicy: { security: "full", ask: "always" },
-    });
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      allowlist: [],
-      file: { version: 1, agents: {} },
-      agent: {
-        security: "full",
-        ask: "off",
-        askFallback: "deny",
-        autoAllowSkills: false,
-      },
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(resolveExecApprovalAllowedDecisionsMock).toHaveBeenCalledWith({
-      ask: "always",
-      allowAlwaysPersistence: {
-        kind: "patterns",
-        patterns: [{ pattern: "/trusted/bin/tool" }],
-      },
-    });
-    expect(requireRegisteredApprovalRequest().unavailableDecisions).toEqual(["allow-always"]);
-    expect(buildExecApprovalPendingToolResultMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        allowedDecisions: ["allow-once", "deny"],
-      }),
-    );
-  });
-
-  it("omits allow-always from node approval prompts when node runtime policy is missing", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "test reviewer would allow it",
-    }));
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: preparedPlan,
-      execPolicy: undefined,
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).not.toHaveBeenCalled();
-    expect(resolveExecApprovalAllowedDecisionsMock).toHaveBeenCalledWith({
-      ask: "always",
-      allowAlwaysPersistence: {
-        kind: "patterns",
-        patterns: [{ pattern: "/trusted/bin/tool" }],
-      },
-    });
-    expect(requireRegisteredApprovalRequest().unavailableDecisions).toEqual(["allow-always"]);
-  });
-
-  it("offers allow-always for prepared node commands with complete node coverage", async () => {
-    const preparedWrapperPlan = {
-      ...preparedPlan,
-      argv: ["/bin/sh", "-lc", "git status"],
-      commandText: '/bin/sh -lc "git status"',
-      commandPreview: "git status",
-    };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    parsePreparedSystemRunPayloadMock.mockReturnValueOnce({
-      plan: preparedWrapperPlan,
-      execPolicy: { security: "full", ask: "off" },
-      allowAlwaysCoverage: {
-        complete: true,
-        patterns: [{ pattern: "/node/bin/git" }],
-      },
-    });
-    resolveAllowAlwaysPersistenceDecisionMock.mockImplementationOnce((params) => {
-      const commandText = params.commandText?.trim();
-      return params.preparedCoverage?.complete === true && params.preparedCoverage.patterns.length
-        ? {
-            kind: "patterns",
-            ...(commandText ? { commandText } : {}),
-            patterns: params.preparedCoverage.patterns,
-          }
-        : {
-            kind: "one-shot",
-            reasons: ["no-reusable-pattern"],
-          };
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(undefined);
-
-    const result = await executeNodeHostCommand({
-      command: "git status",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(resolveAllowAlwaysPersistenceDecisionMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        commandText: '/bin/sh -lc "git status"',
-        preparedCoverage: {
-          complete: true,
-          patterns: [{ pattern: "/node/bin/git" }],
-        },
-      }),
-    );
-    expect(resolveExecApprovalAllowedDecisionsMock).toHaveBeenCalledWith({
-      ask: "on-miss",
-      allowAlwaysPersistence: {
-        kind: "patterns",
-        commandText: '/bin/sh -lc "git status"',
-        patterns: [{ pattern: "/node/bin/git" }],
-      },
-    });
-    expect(requireRegisteredApprovalRequest().unavailableDecisions).toBeUndefined();
-  });
-
-  it("does not use fallback-full when node auto-review cannot parse the command", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "test reviewer would allow it",
-    }));
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: false,
-      allowlistSatisfied: false,
-      segments: [],
-      segmentAllowlistEntries: [],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "full",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(null);
-    createExecApprovalDecisionStateMock.mockReturnValue({
-      baseDecision: { timedOut: true },
-      approvedByAsk: true,
-      deniedReason: null,
-    });
-    enforceStrictInlineEvalApprovalBoundaryMock.mockImplementation((value) =>
-      value.requiresAutoReviewHumanApproval === true && value.baseDecision.timedOut
-        ? { approvedByAsk: false, deniedReason: "approval-timeout" }
-        : { approvedByAsk: value.approvedByAsk, deniedReason: value.deniedReason },
-    );
-
-    const result = await executeNodeHostCommand({
-      command: "echo 'unterminated",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(autoReviewer).not.toHaveBeenCalled();
-    await vi.waitFor(() => {
-      expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          approvalId: "approval-1",
-          sessionKey: "requested-session",
-        }),
-        "Exec denied (node=node-1 id=approval-1, approval-timeout): echo 'unterminated",
-      );
-    });
-    expect(
-      callGatewayToolMock.mock.calls.some(
-        ([method, , params]) =>
-          method === "node.invoke" &&
-          (params as MockNodeInvokeParams | undefined)?.command === "system.run",
-      ),
-    ).toBe(false);
-  });
-
-  it("does not use fallback-full when node auto-review asks for human approval", async () => {
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "ask",
-      risk: "medium",
-      rationale: "needs a person",
-    }));
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "full",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(null);
-    createExecApprovalDecisionStateMock.mockReturnValue({
-      baseDecision: { timedOut: true },
-      approvedByAsk: true,
-      deniedReason: null,
-    });
-    enforceStrictInlineEvalApprovalBoundaryMock.mockImplementation((value) =>
-      value.requiresAutoReviewHumanApproval === true && value.baseDecision.timedOut
-        ? { approvedByAsk: false, deniedReason: "approval-timeout" }
-        : { approvedByAsk: value.approvedByAsk, deniedReason: value.deniedReason },
-    );
-
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    await vi.waitFor(() => {
-      expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          approvalId: "approval-1",
-          sessionKey: "requested-session",
-        }),
-        "Exec denied (node=node-1 id=approval-1, approval-timeout): bun ./script.ts",
-      );
-    });
-    expect(
-      callGatewayToolMock.mock.calls.some(
-        ([method, , params]) =>
-          method === "node.invoke" &&
-          (params as MockNodeInvokeParams | undefined)?.command === "system.run",
-      ),
-    ).toBe(false);
-  });
-
-  it("builds a local systemRunPlan when approval is required and the node omits prepare", async () => {
+  it("rejects approval when the node omits prepare", async () => {
     listNodesMock.mockResolvedValueOnce([
-      {
-        nodeId: "node-1",
-        commands: ["system.run", "system.which", "system.notify"],
-        platform: "darwin",
-      },
+      nodeInfo({ commands: ["system.run", "system.which", "system.notify"], platform: "darwin" }),
     ]);
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "full",
-      hostAsk: "always",
-      askFallback: "deny",
-    });
+    setHostPolicy("full", "always");
 
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(parsePreparedSystemRunPayloadMock).not.toHaveBeenCalled();
-    const expectedPlan = {
-      argv: ["/bin/sh", "-lc", "bun ./script.ts"],
-      cwd: "/tmp/work",
-      commandText: '/bin/sh -lc "bun ./script.ts"',
-      commandPreview: "bun ./script.ts",
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    };
-    expect(requireRegisteredApprovalRequest().systemRunPlan).toEqual(expectedPlan);
-
-    await vi.waitFor(() => {
-      const call = requireGatewayCommand("system.run");
-      expect(call.callOptions).toEqual({ scopes: ["operator.write", "operator.approvals"] });
-      const runParams = requireRunParams(call);
-      expect(runParams.rawCommand).toBe(expectedPlan.commandText);
-      expect(runParams.systemRunPlan).toEqual(expectedPlan);
-    });
+    await expect(runNode({})).rejects.toThrow("node approval requires system.run.prepare support");
+    expect(registerApprovalMock).not.toHaveBeenCalled();
   });
 
   it("requires approval when node allowlist matching would depend on gateway PATH", async () => {
     const allowlistEntry = { pattern: "/trusted/bin/tool" };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [allowlistEntry],
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockImplementation((raw: unknown) => {
+    mockGateway({ approvals: { version: 1, agents: {} } });
+    nodeApprovalsMock.mockReturnValue(createNodeApprovals([allowlistEntry]));
+    allowlistMock.mockImplementation((raw: unknown) => {
       const params = raw as ShellAllowlistMockParams;
       const hasNodeAllowlist = (params.allowlist ?? []).length > 0;
       const gatewayPathWouldMatch = params.env?.PATH?.includes("/trusted/bin") === true;
@@ -2170,38 +1351,52 @@ describe("executeNodeHostCommand", () => {
         segmentAllowlistEntry: allowlistEntry,
       });
     });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(undefined);
+    setHostPolicy("allowlist", "on-miss");
+    approvalDecisionMock.mockRejectedValue(new Error("approval request failed"));
 
-    const result = await executeNodeHostCommand({
+    const result = runNode({
       command: "tool --version",
-      workdir: "/tmp/work",
       env: { PATH: "/trusted/bin:/usr/bin" },
       security: "allowlist",
       ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
     });
 
-    expect(result.details?.status).toBe("approval-pending");
-    expect(registerExecApprovalRequestForHostOrThrowMock).toHaveBeenCalledTimes(1);
+    await expect(result).rejects.toThrow("exec denied: request-failed");
+    await expect(result).rejects.not.toHaveProperty("code");
+    expectNoSystemRun();
+    expect(registerApprovalMock).toHaveBeenCalledTimes(1);
     expect(requireRegisteredApprovalRequest().env).toBeUndefined();
-    const evalEnvs = evaluateShellAllowlistMock.mock.calls.map(
-      ([raw]) => (raw as ShellAllowlistMockParams).env,
-    );
+    const evalEnvs = allowlistMock.mock.calls.map(([raw]) => (raw as ShellAllowlistMockParams).env);
     expect(evalEnvs.length).toBeGreaterThanOrEqual(2);
     expect(evalEnvs.every((env) => env?.PATH === "" && env?.Path === "")).toBe(true);
-    await vi.waitFor(() => {
-      expect(resolveApprovalDecisionOrUndefinedMock).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(approvalDecisionMock).toHaveBeenCalledTimes(1));
+  });
+
+  it("withholds node command markers and reusable coverage after a directory change", async () => {
+    const command = "cd /tmp && /bin/pwd";
+    mockGateway({ approvals: { version: 1, agents: {} } });
+    nodeApprovalsMock.mockReturnValue(
+      createNodeApprovals([
+        { pattern: nodeCommandMarker, source: "allow-always" },
+        { pattern: "/bin/pwd", source: "allow-always" },
+      ]),
+    );
+    allowlistMock.mockReturnValue({
+      ...analysis([segment(["cd", "/tmp"]), segment(["/bin/pwd"])], {
+        segmentAllowlistEntries: [null, null],
+      }),
+      uncertainCwd: true,
     });
+    patternCoverageMock.mockReturnValue({ complete: true, patterns: [{ pattern: "/bin/pwd" }] });
+    setHostPolicy("allowlist", "on-miss");
+    approvalDecisionMock.mockRejectedValue(new Error("approval request failed"));
+    await expect(runNode({ command, security: "allowlist", ask: "on-miss" })).rejects.toThrow(
+      "exec denied: request-failed",
+    );
+    expect(commandMarkerMock).not.toHaveBeenCalled();
+    expect(persistenceMock).toHaveBeenCalledWith(expect.objectContaining({ uncertainCwd: true }));
+    expect(registerApprovalMock).toHaveBeenCalledTimes(1);
+    expectNoSystemRun();
   });
 
   it("reuses exact node allow-always command entries for prechecks", async () => {
@@ -2210,533 +1405,115 @@ describe("executeNodeHostCommand", () => {
       source: "allow-always" as const,
     };
     const commandMarker = { pattern: nodeCommandMarker, source: "allow-always" as const };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [commandMarker, allowlistEntry],
-      file: { version: 1, agents: {} },
+    mockGateway({ approvals: { version: 1, agents: {} } });
+    preparedMock.mockReturnValue({
+      plan: {
+        ...preparedPlan,
+        policySnapshot: {
+          ...preparedPlan.policySnapshot,
+          allowlistRules: [commandMarker, allowlistEntry],
+        },
+      },
+      execPolicy: { security: "full", ask: "off" },
     });
-    evaluateShellAllowlistMock.mockImplementation((raw: unknown) => {
-      const params = raw as ShellAllowlistMockParams;
-      expect(params.env?.PATH).toBe("");
-      expect(params.env?.Path).toBe("");
-      return {
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: false,
-        segments: [{ resolution: null, argv: ["/trusted/bin/tool", "--version"] }],
+    nodeApprovalsMock.mockReturnValue(createNodeApprovals([commandMarker, allowlistEntry]));
+    allowlistMock.mockReturnValue(
+      analysis([segment(["/trusted/bin/tool", "--version"])], {
         segmentAllowlistEntries: [null],
-      };
-    });
-    resolveAllowAlwaysPatternCoverageMock.mockImplementation((raw: unknown) => {
+      }),
+    );
+    patternCoverageMock.mockImplementation((raw: unknown) => {
       const params = raw as { segments?: MockAllowlistSegment[]; env?: NodeJS.ProcessEnv };
-      expect(params.env?.PATH).toBe("");
-      expect(params.env?.Path).toBe("");
       expect(params.segments?.[0]?.argv[0]).toBe("/trusted/bin/tool");
       return {
         complete: true,
         patterns: [{ pattern: "/trusted/bin/tool" }],
       };
     });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
+    setHostPolicy("allowlist", "on-miss");
 
-    const result = await executeNodeHostCommand({
+    const result = await runNode({
       command: "/trusted/bin/tool --version",
-      workdir: "/tmp/work",
       env: { PATH: "/gateway/bin:/usr/bin" },
       security: "allowlist",
       ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
     });
 
     expect(result.details?.status).toBe("completed");
-    expect(registerExecApprovalRequestForHostOrThrowMock).not.toHaveBeenCalled();
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        analysisOk: true,
-        allowlistSatisfied: false,
-        durableApprovalSatisfied: true,
-      }),
-    );
-    expect(requireRunParams(requireGatewayCommand("system.run")).env).toBeUndefined();
+    expect(registerApprovalMock).not.toHaveBeenCalled();
+    expect(getRunParams().env).toBeUndefined();
   });
 
-  it("omits allow-always from node approval prompts when persistence is one-shot", async () => {
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveAllowAlwaysPersistenceDecisionMock.mockReturnValue({
-      kind: "one-shot",
-      reasons: ["unplanned"],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(undefined);
+  it.each([undefined, "agent"] as const)(
+    "keeps one-shot node grants one-shot with %s follow-up mode",
+    async (approvalFollowupMode) => {
+      persistenceMock.mockReturnValue({
+        kind: "one-shot",
+        reasons: ["no-reusable-pattern"],
+      });
+      setHostPolicy("allowlist", "on-miss");
+      approvalDecisionMock.mockResolvedValue("allow-always");
 
-    const result = await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
+      await runNode({
+        security: "allowlist",
+        ask: "on-miss",
+        approvalFollowupMode,
+      });
 
-    expect(result.details?.status).toBe("approval-pending");
-    expect(resolveAllowAlwaysPersistenceDecisionMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        commandText: "bun ./script.ts",
-        platform: process.platform,
-        runtimePayload: false,
-      }),
-    );
-    expect(resolveExecApprovalAllowedDecisionsMock).toHaveBeenCalledWith({
-      ask: "on-miss",
-      allowAlwaysPersistence: { kind: "one-shot", reasons: ["unplanned"] },
-    });
-    expect(requireRegisteredApprovalRequest().unavailableDecisions).toEqual(["allow-always"]);
-    expect(buildExecApprovalPendingToolResultMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        allowedDecisions: ["allow-once", "deny"],
-      }),
-    );
-  });
+      await vi.waitFor(() => expect(getRunParams().approvalDecision).toBe("allow-once"));
+    },
+  );
 
-  it("reuses de-duplicated node allow-always metadata for repeated command segments", async () => {
-    const allowlistEntry = {
-      pattern: "/trusted/bin/tool",
-      source: "allow-always" as const,
-    };
-    const commandMarker = { pattern: nodeCommandMarker, source: "allow-always" as const };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [commandMarker, allowlistEntry],
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        { resolution: null, argv: ["/trusted/bin/tool", "a"] },
-        { resolution: null, argv: ["/trusted/bin/tool", "b"] },
-      ],
-      segmentAllowlistEntries: [null, null],
-    });
-    resolveAllowAlwaysPatternCoverageMock.mockReturnValue({
-      complete: true,
-      patterns: [{ pattern: "/trusted/bin/tool" }],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "/trusted/bin/tool a && /trusted/bin/tool b",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("completed");
-    expect(registerExecApprovalRequestForHostOrThrowMock).not.toHaveBeenCalled();
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        allowlistSatisfied: false,
-        durableApprovalSatisfied: true,
-      }),
-    );
-  });
-
-  it("does not reuse partial node allow-always metadata for compound commands", async () => {
-    const allowlistEntry = {
-      pattern: "/trusted/bin/foo",
-      source: "allow-always" as const,
-    };
-    const commandMarker = { pattern: nodeCommandMarker, source: "allow-always" as const };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [commandMarker, allowlistEntry],
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        { resolution: null, argv: ["foo"] },
-        { resolution: null, argv: ["bar"] },
-      ],
-      segmentAllowlistEntries: [null, null],
-    });
-    resolveAllowAlwaysPatternCoverageMock.mockReturnValue({
-      complete: true,
-      patterns: [{ pattern: "/trusted/bin/foo" }, { pattern: "/trusted/bin/bar" }],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(undefined);
-
-    const result = await executeNodeHostCommand({
+  it.each([
+    {
+      name: "partially matching compound command",
       command: "foo && bar",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(registerExecApprovalRequestForHostOrThrowMock).toHaveBeenCalledTimes(1);
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        allowlistSatisfied: false,
-        durableApprovalSatisfied: false,
-      }),
-    );
-  });
-
-  it("does not reuse a node command marker when concrete allow-always coverage is empty", async () => {
-    const commandMarker = { pattern: nodeCommandMarker, source: "allow-always" as const };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [commandMarker],
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["tool", "--version"] }],
-      segmentAllowlistEntries: [null],
-    });
-    resolveAllowAlwaysPatternCoverageMock.mockReturnValue({
-      complete: false,
-      patterns: [],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(undefined);
-
-    const result = await executeNodeHostCommand({
-      command: "tool --version",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(registerExecApprovalRequestForHostOrThrowMock).toHaveBeenCalledTimes(1);
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        allowlistSatisfied: false,
-        durableApprovalSatisfied: false,
-      }),
-    );
-  });
-
-  it("reuses current node-reported coverage when gateway analysis cannot resolve node paths", async () => {
-    const commandMarker = { pattern: nodeCommandMarker, source: "allow-always" as const };
-    const allowlistEntry = {
-      pattern: "/node/bin/tool",
-      source: "allow-always" as const,
-    };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    parsePreparedSystemRunPayloadMock.mockReturnValueOnce({
-      plan: preparedPlan,
-      execPolicy: { security: "full", ask: "off" },
-      allowAlwaysCoverage: {
+      patterns: ["/trusted/bin/foo"],
+      segments: [segment(["foo"]), segment(["bar"])],
+      coverage: {
         complete: true,
-        patterns: [{ pattern: "/node/bin/tool" }],
+        patterns: [{ pattern: "/trusted/bin/foo" }, { pattern: "/trusted/bin/bar" }],
       },
-    });
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [commandMarker, allowlistEntry],
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["tool", "--version"] }],
-      segmentAllowlistEntries: [null],
-    });
-    resolveAllowAlwaysPatternCoverageMock.mockReturnValue({
-      complete: false,
-      patterns: [],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await executeNodeHostCommand({
-      command: "tool --version",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("completed");
-    expect(registerExecApprovalRequestForHostOrThrowMock).not.toHaveBeenCalled();
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        allowlistSatisfied: false,
-        durableApprovalSatisfied: true,
-      }),
-    );
-  });
-
-  it("does not reuse last-used node metadata without an exact command marker", async () => {
-    const allowlistEntries = [
-      {
-        pattern: "/trusted/bin/foo",
-        argPattern: "^a\x00$",
-        source: "allow-always" as const,
-        lastUsedCommand: preparedPlan.commandText,
-      },
-      {
-        pattern: "/trusted/bin/foo",
-        argPattern: "^b\x00$",
-        source: "allow-always" as const,
-        lastUsedCommand: preparedPlan.commandText,
-      },
-    ];
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: allowlistEntries,
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        { resolution: null, argv: ["foo", "a"] },
-        { resolution: null, argv: ["foo", "b"] },
-        { resolution: null, argv: ["missingcmd"] },
-      ],
-      segmentAllowlistEntries: [null, null, null],
-    });
-    resolveAllowAlwaysPatternCoverageMock.mockReturnValue({ complete: false, patterns: [] });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(undefined);
-
-    const result = await executeNodeHostCommand({
-      command: "foo a && foo b && missingcmd",
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(registerExecApprovalRequestForHostOrThrowMock).toHaveBeenCalledTimes(1);
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        allowlistSatisfied: false,
-        durableApprovalSatisfied: false,
-      }),
-    );
-  });
-
-  it("does not reuse node allow-always metadata when only representable segments match", async () => {
-    const allowlistEntries = [
-      {
-        pattern: "/bin/echo",
-        source: "allow-always" as const,
-      },
-      {
-        pattern: "/bin/date",
-        source: "allow-always" as const,
-      },
-    ];
-    const commandMarker = { pattern: nodeCommandMarker, source: "allow-always" as const };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [commandMarker, ...allowlistEntries],
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        { resolution: null, argv: ["sh", "-c", "/bin/echo ok && /bin/date"] },
-        { resolution: null, argv: ["missingcmd"] },
-      ],
-      segmentAllowlistEntries: [null, null],
-    });
-    resolveAllowAlwaysPatternCoverageMock.mockReturnValue({
-      complete: false,
-      patterns: [{ pattern: "/bin/echo" }, { pattern: "/bin/date" }],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(undefined);
-
-    const result = await executeNodeHostCommand({
+    },
+    {
+      name: "unrepresentable segment",
       command: 'sh -c "/bin/echo ok && /bin/date" && missingcmd',
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
+      patterns: ["/bin/echo", "/bin/date"],
+      segments: [segment(["sh", "-c", "/bin/echo ok && /bin/date"]), segment(["missingcmd"])],
+      coverage: { complete: false, patterns: [{ pattern: "/bin/echo" }, { pattern: "/bin/date" }] },
+    },
+  ])(
+    "does not reuse node allow-always metadata for $name",
+    async ({ command, patterns, segments, coverage }) => {
+      const commandMarker = { pattern: nodeCommandMarker, source: "allow-always" as const };
+      mockGateway({ approvals: { version: 1, agents: {} } });
+      nodeApprovalsMock.mockReturnValue(
+        createNodeApprovals([
+          commandMarker,
+          ...patterns.map((pattern) => ({ pattern, source: "allow-always" as const })),
+        ]),
+      );
+      allowlistMock.mockReturnValue(analysis(segments, { segmentAllowlistEntries: [null, null] }));
+      patternCoverageMock.mockReturnValue(coverage);
+      setHostPolicy("allowlist", "on-miss");
+      approvalDecisionMock.mockRejectedValue(new Error("approval request failed"));
 
-    expect(result.details?.status).toBe("approval-pending");
-    expect(registerExecApprovalRequestForHostOrThrowMock).toHaveBeenCalledTimes(1);
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        allowlistSatisfied: false,
-        durableApprovalSatisfied: false,
-      }),
-    );
-  });
-
-  it("does not use unresolved node allow-always fallback for shell wrappers", async () => {
-    const allowlistEntry = {
-      pattern: "/trusted/bin/foo",
-      source: "allow-always" as const,
-    };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [allowlistEntry],
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["bash", "-lc", "foo && missingcmd"] }],
-      segmentAllowlistEntries: [null],
-    });
-    resolveAllowAlwaysPatternCoverageMock.mockReturnValue({ complete: false, patterns: [] });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(undefined);
-
-    const result = await executeNodeHostCommand({
-      command: 'bash -lc "foo && missingcmd"',
-      workdir: "/tmp/work",
-      env: {},
-      security: "allowlist",
-      ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expect(result.details?.status).toBe("approval-pending");
-    expect(registerExecApprovalRequestForHostOrThrowMock).toHaveBeenCalledTimes(1);
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        allowlistSatisfied: false,
-        durableApprovalSatisfied: false,
-      }),
-    );
-  });
+      await expect(
+        runNode({
+          command,
+          security: "allowlist",
+          ask: "on-miss",
+        }),
+      ).rejects.toThrow("exec denied: request-failed");
+      expect(registerApprovalMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("uses forwarded node env overrides for node approval prechecks", async () => {
     const allowlistEntry = { pattern: "/trusted/bin/tool" };
-    mockGatewayInvokesWithNodeApprovals({ version: 1, agents: {} });
-    usePolicyApprovalRequirementMock();
-    resolveExecApprovalsFromFileMock.mockReturnValue({
-      agent: { security: "allowlist", ask: "on-miss" },
-      allowlist: [allowlistEntry],
-      file: { version: 1, agents: {} },
-    });
-    evaluateShellAllowlistMock.mockImplementation((raw: unknown) => {
+    mockGateway({ approvals: { version: 1, agents: {} } });
+    nodeApprovalsMock.mockReturnValue(createNodeApprovals([allowlistEntry]));
+    allowlistMock.mockImplementation((raw: unknown) => {
       const params = raw as ShellAllowlistMockParams;
       const hasNodeAllowlist = (params.allowlist ?? []).length > 0;
       return buildAllowlistEvalResult({
@@ -2748,517 +1525,190 @@ describe("executeNodeHostCommand", () => {
         segmentAllowlistEntry: allowlistEntry,
       });
     });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
+    setHostPolicy("allowlist", "on-miss");
 
-    const result = await executeNodeHostCommand({
+    const result = await runNode({
       command: "tool --version",
-      workdir: "/tmp/work",
       env: { PATH: "/gateway/bin:/usr/bin" },
       requestedEnv: { FOO: "bar" },
       security: "allowlist",
       ask: "on-miss",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
     });
 
     expect(result.details?.status).toBe("completed");
-    expect(registerExecApprovalRequestForHostOrThrowMock).not.toHaveBeenCalled();
-    expect(requiresExecApprovalMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        analysisOk: true,
-        allowlistSatisfied: true,
-        durableApprovalSatisfied: false,
-      }),
-    );
-    expect(requireGatewayCommand("system.run.prepare").params?.params?.env).toEqual({
-      FOO: "bar",
-    });
-    expect(requireGatewayCommand("system.run.prepare").params?.params?.cwd).toBe("/tmp/work");
-    const runParams = requireRunParams(requireGatewayCommand("system.run"));
-    expect(runParams.env).toEqual({ FOO: "bar" });
-    expect(runParams.cwd).toBe("/tmp/work");
-    const evalEnvs = evaluateShellAllowlistMock.mock.calls.map(
-      ([raw]) => (raw as ShellAllowlistMockParams).env,
-    );
+    expect(registerApprovalMock).not.toHaveBeenCalled();
+    const preparation = requireGatewayCommand("system.run.prepare").params?.params;
+    const runParams = getRunParams();
+    for (const params of [preparation, runParams]) {
+      expect(params?.env).toEqual({ FOO: "bar" });
+      expect(params?.cwd).toBe("/tmp/work");
+    }
+    const evalEnvs = allowlistMock.mock.calls.map(([raw]) => (raw as ShellAllowlistMockParams).env);
     expect(evalEnvs.length).toBeGreaterThanOrEqual(2);
     expect(evalEnvs.every((env) => env != null && env.FOO === "bar" && env.PATH === "")).toBe(true);
   });
 
-  it("skips approval prepare in full/off mode", async () => {
-    await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-      notifyOnExit: false,
-    });
+  it("bypasses host approval floors for an explicit full session", async () => {
+    await runNode({ bypassHostApprovalFloors: true });
 
-    expect(callGatewayToolMock).toHaveBeenCalledTimes(1);
-    const call = requireGatewayCall(0);
-    expect(call.options.timeoutMs).toBe(35_000);
-    const runParams = requireRunParams(call);
-    expect(runParams.command).toEqual(["/bin/sh", "-lc", "bun ./script.ts"]);
-    expect(runParams.rawCommand).toBe("bun ./script.ts");
-    expect(runParams.cwd).toBe("/tmp/work");
-    expect(typeof runParams.runId).toBe("string");
-    expect(runParams.suppressNotifyOnExit).toBe(true);
-    expect(runParams.timeoutMs).toBe(30_000);
-    expect(Object.hasOwn(runParams, "systemRunPlan")).toBe(false);
+    expect(hostPolicyMock).not.toHaveBeenCalled();
+    expect(getRunParams().systemRunPlan).toEqual(preparedPlan);
   });
 
-  it("omits cwd from direct node system.run when workdir is undefined", async () => {
-    await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: undefined,
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
+  it("uses the prepared cwd when no workdir was requested", async () => {
+    await runNode({ workdir: undefined });
 
-    const runParams = requireRunParams(requireGatewayCall(0));
-    expect(Object.hasOwn(runParams, "cwd")).toBe(false);
+    expect(getRunParams().cwd).toBe(preparedPlan.cwd);
   });
 
   it("rejects disconnected node targets before invoking system.run", async () => {
-    listNodesMock.mockResolvedValueOnce([
-      {
-        nodeId: "node-1",
-        commands: ["system.run", "system.run.prepare"],
-        connected: false,
-        platform: process.platform,
-      },
-    ]);
+    listNodesMock.mockResolvedValueOnce([nodeInfo({ connected: false })]);
 
     await expect(
-      executeNodeHostCommand({
+      runNode({
         command: "git log --oneline -5",
-        workdir: "/tmp/work",
-        env: {},
         security: "allowlist",
-        ask: "off",
         requestedNode: "node-1",
-        defaultTimeoutSec: 30,
-        approvalRunningNoticeMs: 0,
-        warnings: [],
-        agentId: "requested-agent",
-        sessionKey: "requested-session",
       }),
     ).rejects.toThrow(
-      "exec host=node requires a connected node (node-1 is currently disconnected)",
+      "exec host=node requires a connected node that supports system.run (node-1 is not eligible; eligible node ids: none)",
     );
-    expect(callGatewayToolMock).not.toHaveBeenCalled();
+    expect(gatewayMock).not.toHaveBeenCalled();
+  });
+
+  it("warns when an older Gateway or node runs a terminal request through pipes", async () => {
+    mockGateway({ stdout: "plain output" });
+    const result = await runNode({ pty: true });
+    expect(result.content).toEqual([
+      { type: "text", text: expect.stringMatching(/no terminal.*plain output/is) },
+    ]);
+    expect(result.details).toMatchObject({ status: "completed", exitCode: 0 });
   });
 
   it("returns a non-empty placeholder for silent node exec results", async () => {
-    callGatewayToolMock.mockImplementationOnce(
-      async (method: string, _options: unknown, params: MockNodeInvokeParams | undefined) => {
-        if (method === "node.invoke" && params?.command === "system.run") {
-          return {
-            payload: {
-              success: true,
-              stdout: "",
-              stderr: "",
-              exitCode: 0,
-              timedOut: false,
-            },
-          };
-        }
-        throw new Error(`unexpected node invoke command: ${String(params?.command)}`);
-      },
-    );
+    mockGateway({ stdout: "" });
 
-    const result = await executeNodeHostCommand({
+    const result = await runNode({
       command: "mkdir /tmp/quiet",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
     });
 
-    expect(result.content).toEqual([{ type: "text", text: "(no output)" }]);
-    const details = result.details;
-    expect(details?.status).toBe("completed");
-    if (details?.status !== "completed") {
-      throw new Error(`expected completed details, got ${details?.status ?? "missing"}`);
-    }
-    expect(details.exitCode).toBe(0);
-    expect(details.aggregated).toBe("");
-    expect(details.cwd).toBe("/tmp/work");
-  });
-
-  it("forwards explicit timeouts to node system.run", async () => {
-    await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      timeoutSec: 12,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expectSystemRunInvoke({ invokeTimeoutMs: 17_000, runTimeoutMs: 12_000 });
-  });
-
-  it("normalizes unsafe explicit timeouts before invoking node system.run", async () => {
-    await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      timeoutSec: Number.POSITIVE_INFINITY,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expectSystemRunInvoke({ invokeTimeoutMs: 35_000, runTimeoutMs: 30_000 });
-
-    callGatewayToolMock.mockClear();
-
-    await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      timeoutSec: 3_000_000,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expectSystemRunInvoke({
-      invokeTimeoutMs: MAX_SAFE_TIMEOUT_DELAY_MS,
-      runTimeoutMs: MAX_SAFE_TIMEOUT_DELAY_MS,
-    });
-
-    callGatewayToolMock.mockClear();
-
-    await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      timeoutSec: Number.MAX_VALUE,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
-
-    expectSystemRunInvoke({
-      invokeTimeoutMs: MAX_SAFE_TIMEOUT_DELAY_MS,
-      runTimeoutMs: MAX_SAFE_TIMEOUT_DELAY_MS,
+    expect(result.content).toEqual([{ type: "text", text: "Node: node-1\n(no output)" }]);
+    expect(result.details).toMatchObject({
+      status: "completed",
+      exitCode: 0,
+      aggregated: "",
+      cwd: "/tmp/work",
     });
   });
 
-  it("forwards timeout zero to node system.run and keeps the invoke wait bounded", async () => {
-    await executeNodeHostCommand({
-      command: "bun ./script.ts",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      timeoutSec: 0,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
-    });
+  it.each([
+    [Number.POSITIVE_INFINITY, 35_000, 40_000, 30_000],
+    [3_000_000, MAX_SAFE_TIMEOUT_DELAY_MS, MAX_SAFE_TIMEOUT_DELAY_MS, MAX_SAFE_TIMEOUT_DELAY_MS],
+    [
+      Number.MAX_VALUE,
+      MAX_SAFE_TIMEOUT_DELAY_MS,
+      MAX_SAFE_TIMEOUT_DELAY_MS,
+      MAX_SAFE_TIMEOUT_DELAY_MS,
+    ],
+    [0, 35_000, 40_000, 0],
+    [120, 125_000, 130_000, 120_000],
+  ])(
+    "bounds invocation deadlines for timeoutSec=%s",
+    async (timeoutSec, invokeDeadlineMs, invokeWaitMs, runTimeoutMs) => {
+      await runNode({ timeoutSec });
+      expectSystemRunInvoke({ invokeDeadlineMs, invokeWaitMs, runTimeoutMs });
+      const prepare = requireGatewayCommand("system.run.prepare");
+      expect(prepare.params?.timeoutMs).toBeUndefined();
+      expect(prepare.options.timeoutMs).toBe(15_000);
+    },
+  );
 
-    expectSystemRunInvoke({ invokeTimeoutMs: 35_000, runTimeoutMs: 0 });
-  });
-
-  it("allows exec when requestedNode is display name matching boundNode's device", async () => {
-    listNodesMock.mockResolvedValue([
-      {
-        nodeId: "f2396b588d391d30a79d300e196a17cf197f34969b5e2485d2734c953567f44e",
-        displayName: "home-wsl-debian",
-        commands: ["system.run"],
-        platform: process.platform,
-      },
-    ]);
-    const result = await executeNodeHostCommand({
-      command: "echo hello",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "test-agent",
-      sessionKey: "test-session",
+  it.each([
+    {
+      requestedNode: "other-node",
       boundNode: "f2396b588d391d30a79d300e196a17cf197f34969b5e2485d2734c953567f44e",
-      requestedNode: "home-wsl-debian",
-    });
-    expect(result.details?.status).toBeDefined();
-  });
-
-  it("allows exec when requestedNode is partial ID matching boundNode's device", async () => {
-    listNodesMock.mockResolvedValue([
-      {
+      error: "exec node not allowed (bound to f2396b588d391d30",
+    },
+    {
+      requestedNode: "nonexistent-node",
+      boundNode: undefined,
+      error:
+        "requested node not found: nonexistent-node (unknown node: nonexistent-node (known: home-wsl-debian))",
+    },
+  ])(
+    "rejects requested target $requestedNode without dispatch",
+    async ({ requestedNode, boundNode, error }) => {
+      const homeNode = nodeInfo({
         nodeId: "f2396b588d391d30a79d300e196a17cf197f34969b5e2485d2734c953567f44e",
         displayName: "home-wsl-debian",
-        commands: ["system.run"],
-        platform: process.platform,
-      },
-    ]);
-    const result = await executeNodeHostCommand({
-      command: "echo hello",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "test-agent",
-      sessionKey: "test-session",
-      boundNode: "f2396b588d391d30a79d300e196a17cf197f34969b5e2485d2734c953567f44e",
-      requestedNode: "f2396b588d391d",
-    });
-    expect(result.details?.status).toBeDefined();
-  });
-
-  it("rejects exec when requestedNode resolves to a different node than boundNode", async () => {
-    listNodesMock.mockResolvedValue([
-      {
-        nodeId: "f2396b588d391d30a79d300e196a17cf197f34969b5e2485d2734c953567f44e",
-        displayName: "home-wsl-debian",
-        commands: ["system.run"],
-        platform: process.platform,
-      },
-      {
-        nodeId: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaa7777bbb88889999",
-        displayName: "other-node",
-        commands: ["system.run"],
-        platform: process.platform,
-      },
-    ]);
-    await expect(
-      executeNodeHostCommand({
-        command: "echo hello",
-        workdir: "/tmp/work",
-        env: {},
-        security: "full",
-        ask: "off",
-        defaultTimeoutSec: 30,
-        approvalRunningNoticeMs: 0,
-        warnings: [],
-        agentId: "test-agent",
-        sessionKey: "test-session",
-        boundNode: "f2396b588d391d30a79d300e196a17cf197f34969b5e2485d2734c953567f44e",
-        requestedNode: "other-node",
-      }),
-    ).rejects.toThrow("exec node not allowed (bound to f2396b588d391d30");
-  });
-
-  it("preserves original error when requestedNode matches no known node", async () => {
-    listNodesMock.mockResolvedValue([
-      {
-        nodeId: "f2396b588d391d30a79d300e196a17cf197f34969b5e2485d2734c953567f44e",
-        displayName: "home-wsl-debian",
-        commands: ["system.run"],
-        platform: process.platform,
-      },
-    ]);
-    await expect(
-      executeNodeHostCommand({
-        command: "echo hello",
-        workdir: "/tmp/work",
-        env: {},
-        security: "full",
-        ask: "off",
-        defaultTimeoutSec: 30,
-        approvalRunningNoticeMs: 0,
-        warnings: [],
-        agentId: "test-agent",
-        sessionKey: "test-session",
-        requestedNode: "nonexistent-node",
-      }),
-    ).rejects.toThrow(
-      "requested node not found: nonexistent-node (unknown node: nonexistent-node)",
-    );
-  });
-
-  it("allows exec when boundNode is a display name matching the same device as requestedNode", async () => {
-    listNodesMock.mockResolvedValue([
-      {
-        nodeId: "f2396b588d391d30a79d300e196a17cf197f34969b5e2485d2734c953567f44e",
-        displayName: "home-wsl-debian",
-        commands: ["system.run"],
-        platform: process.platform,
-      },
-    ]);
-    const result = await executeNodeHostCommand({
-      command: "echo hello",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "test-agent",
-      sessionKey: "test-session",
-      boundNode: "home-wsl-debian",
-      requestedNode: "home-wsl-debian",
-    });
-    expect(result.details?.status).toBeDefined();
-  });
+      });
+      listNodesMock.mockResolvedValue([
+        homeNode,
+        ...(boundNode
+          ? [
+              {
+                ...homeNode,
+                nodeId: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaa7777bbb88889999",
+                displayName: "other-node",
+              },
+            ]
+          : []),
+      ]);
+      await expect(
+        runNode({
+          command: "echo hello",
+          agentId: "test-agent",
+          sessionKey: "test-session",
+          boundNode,
+          requestedNode,
+        }),
+      ).rejects.toThrow(error);
+      expect(gatewayMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("auto-reviews strict inline-eval commands with full/off host policy when node policy is available", async () => {
     const inlinePlan = {
-      argv: ["python3", "-c", "print(1)"],
-      cwd: "/tmp/work",
-      commandText: "python3 -c 'print(1)'",
-      commandPreview: null,
+      ...nodePlan(["/usr/bin/python3", "-c", "print(1)"], "/usr/bin/python3 -c 'print(1)'", null),
       agentId: "requested-agent",
       sessionKey: "requested-session",
     };
-    parsePreparedSystemRunPayloadMock.mockReturnValue({
-      plan: inlinePlan,
-      execPolicy: { security: "full", ask: "off" },
-    });
-    const autoReviewer = vi.fn<ExecAutoReviewer>(async () => ({
-      decision: "allow-once",
-      risk: "low",
-      rationale: "safe inline eval",
-    }));
-    detectInterpreterInlineEvalArgvMock.mockReturnValue(INLINE_EVAL_HIT);
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        {
-          resolution: null,
-          argv: ["python3", "-c", "print(1)"],
-          raw: "python3 -c 'print(1)'",
-        },
-      ],
-      segmentAllowlistEntries: [],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "full",
-      hostAsk: "off",
-      askFallback: "deny",
-    });
+    usePlan(inlinePlan);
+    const autoReviewer = allowReviewer();
+    inlineEvalMock.mockReturnValue(INLINE_EVAL_HIT);
+    allowlistMock.mockReturnValue(
+      analysis([segment(["/usr/bin/python3", "-c", "print(1)"], "/usr/bin/python3 -c 'print(1)'")]),
+    );
+    setHostPolicy("full", "off");
 
-    const result = await executeNodeHostCommand({
+    const result = await runNode({
       command: "python3 -c 'print(1)'",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
       autoReview: true,
       autoReviewer,
       strictInlineEval: true,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
     });
 
     expect(result.details?.status).toBe("completed");
-    expect(autoReviewer).toHaveBeenCalledWith(
-      expect.objectContaining({
-        command: "python3 -c 'print(1)'",
-        argv: ["python3", "-c", "print(1)"],
-        host: "node",
-        reason: "strict-inline-eval",
-      }),
-    );
-    expect(callGatewayToolMock).toHaveBeenCalledWith(
-      "exec.approvals.node.get",
-      { timeoutMs: 10_000 },
-      { nodeId: "node-1" },
-    );
+    expectCall(autoReviewer, {
+      command: "/usr/bin/python3 -c 'print(1)'",
+      argv: ["/usr/bin/python3", "-c", "print(1)"],
+      host: "node",
+      reason: "strict-inline-eval",
+    });
   });
 
   it("denies timed-out inline-eval requests instead of invoking the node", async () => {
-    detectInterpreterInlineEvalArgvMock.mockReturnValue(INLINE_EVAL_HIT);
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(null);
-    createExecApprovalDecisionStateMock.mockReturnValue({
-      baseDecision: { timedOut: true },
-      approvedByAsk: true,
-      deniedReason: null,
-    });
-    enforceStrictInlineEvalApprovalBoundaryMock.mockReturnValue({
-      approvedByAsk: false,
-      deniedReason: "approval-timeout",
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "full",
-      hostAsk: "off",
-      askFallback: "full",
-    });
+    inlineEvalMock.mockReturnValue(INLINE_EVAL_HIT);
+    approvalDecisionMock.mockResolvedValue(null);
+    setHostPolicy("full", "off", "full");
 
-    const result = await executeNodeHostCommand({
+    const result = runNode({
       command: "python3 -c 'print(1)'",
-      workdir: "/tmp/work",
-      env: {},
-      security: "full",
-      ask: "off",
       strictInlineEval: true,
-      defaultTimeoutSec: 30,
-      approvalRunningNoticeMs: 0,
-      warnings: [],
-      agentId: "requested-agent",
-      sessionKey: "requested-session",
     });
 
-    expect(result.details?.status).toBe("approval-pending");
-    await vi.waitFor(() => {
-      expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          approvalId: "approval-1",
-          sessionKey: "requested-session",
-        }),
-        "Exec denied (node=node-1 id=approval-1, approval-timeout): python3 -c 'print(1)'",
-      );
-    });
-    expect(callGatewayToolMock).toHaveBeenCalledTimes(1);
+    await expect(result).rejects.toThrow("exec denied: approval-timeout");
+    expect(followupMock).not.toHaveBeenCalled();
+    expect(gatewayMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,76 +1,42 @@
-// Windows Gateway firewall diagnostics classify LAN reachability risks.
-import { describe, expect, it, vi } from "vitest";
-import {
-  DEFAULT_WINDOWS_GATEWAY_FIREWALL_TIMEOUT_MS,
-  QUICK_WINDOWS_GATEWAY_FIREWALL_TIMEOUT_MS,
-  inspectWindowsGatewayFirewall,
-  parseWindowsGatewayFirewallState,
-  classifyWindowsGatewayFirewallState,
-  type WindowsGatewayFirewallCommandRunner,
-} from "./windows-gateway-firewall-diagnostics.js";
-import { getWindowsPowerShellExePath, getWindowsSystem32ExePath } from "./windows-install-roots.js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { runCommandWithTimeout } from "../process/exec.js";
+import { createCommandResult as commandResult } from "../test-utils/npm-spec-install-test-helpers.js";
+import { inspectWindowsGatewayFirewall } from "./windows-gateway-firewall-diagnostics.js";
 
-function stateJson(params?: {
-  networkCategory?: string;
-  defaultInboundAction?: string;
-  allowInboundRules?: string;
-  activeAllowLocalRules?: string;
-  localAllowRules?: string;
-}) {
-  return JSON.stringify({
-    ConnectionProfiles: [
-      {
-        InterfaceAlias: "Ethernet",
-        NetworkCategory: params?.networkCategory ?? "Public",
-      },
-    ],
-    ActiveFirewallProfiles: [
-      {
-        Name: "Public",
-        Enabled: "True",
-        DefaultInboundAction: params?.defaultInboundAction ?? "Block",
-        AllowInboundRules: params?.allowInboundRules ?? "True",
-        AllowLocalFirewallRules: params?.activeAllowLocalRules ?? "True",
-      },
-    ],
-    LocalFirewallProfiles: [
-      {
-        Name: "Public",
-        Enabled: "True",
-        DefaultInboundAction: "NotConfigured",
-        AllowInboundRules: "NotConfigured",
-        AllowLocalFirewallRules: params?.localAllowRules ?? "NotConfigured",
-      },
-    ],
+type InspectOptions = Parameters<typeof inspectWindowsGatewayFirewall>[0];
+type FirewallCommandRunner = typeof runCommandWithTimeout;
+
+vi.mock("../process/exec.js", { spy: true });
+
+beforeEach(() => {
+  vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+  vi.mocked(runCommandWithTimeout).mockReset();
+});
+afterEach(() => vi.restoreAllMocks());
+
+function inspect(
+  runner: FirewallCommandRunner,
+  options: Partial<Pick<InspectOptions, "bind">> = {},
+) {
+  vi.mocked(runCommandWithTimeout).mockImplementation(runner);
+  return inspectWindowsGatewayFirewall({
+    bind: "lan",
+    port: 18789,
+    ...options,
   });
 }
 
-function multiProfileStateJson() {
-  return JSON.stringify({
-    ConnectionProfiles: [
-      {
-        InterfaceAlias: "Ethernet",
-        NetworkCategory: "Public",
-      },
-      {
-        InterfaceAlias: "Wi-Fi",
-        NetworkCategory: "Private",
-      },
-    ],
+function statePayload(active: Record<string, string> = {}, local = "True") {
+  return {
+    ConnectionProfiles: [{ NetworkCategory: "Public" }],
     ActiveFirewallProfiles: [
       {
         Name: "Public",
-        Enabled: "True",
-        DefaultInboundAction: "Block",
-        AllowInboundRules: "True",
-        AllowLocalFirewallRules: "False",
-      },
-      {
-        Name: "Private",
         Enabled: "True",
         DefaultInboundAction: "Block",
         AllowInboundRules: "True",
         AllowLocalFirewallRules: "True",
+        ...active,
       },
     ],
     LocalFirewallProfiles: [
@@ -79,593 +45,225 @@ function multiProfileStateJson() {
         Enabled: "True",
         DefaultInboundAction: "NotConfigured",
         AllowInboundRules: "NotConfigured",
-        AllowLocalFirewallRules: "NotConfigured",
-      },
-      {
-        Name: "Private",
-        Enabled: "True",
-        DefaultInboundAction: "NotConfigured",
-        AllowInboundRules: "NotConfigured",
-        AllowLocalFirewallRules: "NotConfigured",
+        AllowLocalFirewallRules: local,
       },
     ],
-  });
-}
-
-function ruleJson(params?: {
-  displayName?: string;
-  profile?: string;
-  policyStoreSource?: string;
-  policyStoreSourceType?: string;
-  program?: string;
-  localAddress?: string;
-  remoteAddress?: string;
-}) {
-  return JSON.stringify([ruleRow(params)]);
+  };
 }
 
 function quickPayloadJson(params?: {
-  state?: string;
-  activeRules?: Array<Record<string, unknown>>;
-  localRules?: Array<Record<string, unknown>>;
+  state?: ReturnType<typeof statePayload>;
+  activeRules?: unknown[];
+  localRules?: unknown[];
 }) {
   return JSON.stringify({
-    State: JSON.parse(params?.state ?? stateJson({ localAllowRules: "True" })),
+    State: params?.state ?? statePayload(),
     ActiveRules: params?.activeRules ?? [],
     LocalRules: params?.localRules ?? [ruleRow()],
   });
 }
 
-function rulesPayloadJson(params: { active?: unknown[]; local?: unknown[] }) {
-  return JSON.stringify({
-    ActiveRules: params.active ?? [],
-    LocalRules: params.local ?? [],
-  });
+const baseRule = {
+  DisplayName: "OpenClaw Gateway",
+  Profile: "Any",
+  PolicyStoreSource: "PersistentStore",
+  PolicyStoreSourceType: "Local",
+  Program: "Any",
+  LocalAddress: "Any",
+  RemoteAddress: "Any",
+};
+const ruleRow = (overrides: Partial<typeof baseRule> = {}) => ({ ...baseRule, ...overrides });
+
+async function classify(params: Parameters<typeof quickPayloadJson>[0]) {
+  const runner: FirewallCommandRunner = async () =>
+    commandResult({ stdout: quickPayloadJson(params) });
+  return await inspect(runner);
 }
 
-function ruleRow(params?: {
-  displayName?: string;
-  profile?: string;
-  policyStoreSource?: string;
-  policyStoreSourceType?: string;
-  program?: string;
-  localAddress?: string;
-  remoteAddress?: string;
-}) {
-  return {
-    DisplayName: params?.displayName ?? "OpenClaw Gateway",
-    Profile: params?.profile ?? "Any",
-    PolicyStoreSource: params?.policyStoreSource ?? "PersistentStore",
-    PolicyStoreSourceType: params?.policyStoreSourceType ?? "Local",
-    Program: params?.program ?? "Any",
-    LocalAddress: params?.localAddress ?? "Any",
-    RemoteAddress: params?.remoteAddress ?? "Any",
-  };
-}
-
-function classify(params: { stateJson: string; rulesJson: string; netshOutput?: string }) {
-  const state = parseWindowsGatewayFirewallState(params);
-  if (!state) {
-    throw new Error("expected parsed firewall state");
-  }
-  return classifyWindowsGatewayFirewallState(state);
-}
-
-describe("Windows Gateway firewall diagnostics", () => {
-  it("does not run commands outside Windows LAN binding", async () => {
-    const runner = vi.fn<WindowsGatewayFirewallCommandRunner>();
-
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "loopback",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
-      }),
-    ).resolves.toMatchObject({
-      applies: false,
-      code: "windows_firewall_not_applicable",
-    });
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        port: 18789,
-        platform: "darwin",
-        runCommandWithTimeout: runner,
-      }),
-    ).resolves.toMatchObject({
-      applies: false,
-      code: "windows_firewall_not_applicable",
-    });
-    expect(runner).not.toHaveBeenCalled();
+it("skips non-Windows and non-LAN bindings", async () => {
+  const runner = vi.fn<FirewallCommandRunner>();
+  await expect(inspect(runner, { bind: "loopback" })).resolves.toMatchObject({
+    applies: false,
+    code: "windows_firewall_not_applicable",
   });
-
-  it("detects managed Windows policy that ignores local Gateway allow rules", () => {
-    const diagnostic = classify({
-      stateJson: stateJson({
-        activeAllowLocalRules: "False",
-        localAllowRules: "NotConfigured",
-      }),
-      rulesJson: ruleJson(),
-      netshOutput: "LocalFirewallRules N/A (GPO-store only)",
-    });
-
-    expect(diagnostic).toMatchObject({
-      applies: true,
-      severity: "warning",
-      code: "windows_firewall_local_rules_ignored",
-    });
-    expect(diagnostic.details.join("\n")).toContain("GPO-store only");
+  vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+  await expect(inspect(runner)).resolves.toMatchObject({
+    applies: false,
+    code: "windows_firewall_not_applicable",
   });
+  expect(runner).not.toHaveBeenCalled();
+});
 
-  it("detects ignored local rules even when they are absent from ActiveStore", () => {
-    const diagnostic = classify({
-      stateJson: stateJson({
-        activeAllowLocalRules: "False",
-        localAllowRules: "NotConfigured",
-      }),
-      rulesJson: rulesPayloadJson({
-        active: [],
-        local: [ruleRow()],
-      }),
-      netshOutput: "LocalFirewallRules N/A (GPO-store only)",
-    });
-
-    expect(diagnostic).toMatchObject({
-      applies: true,
-      severity: "warning",
-      code: "windows_firewall_local_rules_ignored",
-    });
-    expect(diagnostic.details.join("\n")).toContain("OpenClaw Gateway");
+it("detects policy ignoring local rules", async () => {
+  const diagnostic = await classify({
+    state: statePayload({ AllowLocalFirewallRules: "False" }, "NotConfigured"),
+    localRules: [ruleRow()],
   });
+  expect(diagnostic).toMatchObject({
+    applies: true,
+    severity: "warning",
+    code: "windows_firewall_local_rules_ignored",
+  });
+  expect(diagnostic.details.join("\n")).toContain(
+    "Local firewall rules are disabled for the active profile.",
+  );
+});
 
-  it("requires every active profile to allow local firewall rules", () => {
-    expect(
-      classify({
-        stateJson: multiProfileStateJson(),
-        rulesJson: rulesPayloadJson({
-          active: [],
-          local: [ruleRow()],
+it.each([
+  ["inbound_rules_disabled", { state: statePayload({ AllowInboundRules: "False" }) }],
+  [
+    "program_scoped_rule_unverified",
+    { localRules: [ruleRow({ Program: "C:\\Other\\server.exe" })] },
+  ],
+  ["address_scoped_rule_unverified", { localRules: [ruleRow({ RemoteAddress: "192.168.1.20" })] }],
+  [
+    "rule_profile_mismatch",
+    {
+      state: statePayload({ AllowLocalFirewallRules: "False" }, "NotConfigured"),
+      activeRules: [
+        ruleRow({
+          DisplayName: "Managed private allow",
+          Profile: "Private",
+          PolicyStoreSource: "Intune",
+          PolicyStoreSourceType: "MDM",
         }),
-      }),
-    ).toMatchObject({
+      ],
+      localRules: [],
+    },
+  ],
+] satisfies Array<[string, Parameters<typeof quickPayloadJson>[0]]>)(
+  "classifies %s",
+  async (code, payload) => {
+    expect(await classify(payload)).toMatchObject({
       applies: true,
       severity: "warning",
-      code: "windows_firewall_local_rules_ignored",
+      code: `windows_firewall_${code}`,
     });
-  });
+  },
+);
 
-  it("does not treat NotConfigured local-rule policy as blocked", () => {
-    expect(
-      classify({
-        stateJson: stateJson({ localAllowRules: "NotConfigured" }),
-        rulesJson: ruleJson(),
-        netshOutput: "LocalFirewallRules N/A (GPO-store only)",
-      }),
-    ).toMatchObject({
-      applies: true,
-      severity: "info",
-      code: "windows_firewall_rule_present",
-    });
+it("warns when no profiles or rules exist", async () => {
+  await expect(
+    classify({
+      state: {
+        ConnectionProfiles: [],
+        ActiveFirewallProfiles: [],
+        LocalFirewallProfiles: [],
+      },
+      localRules: [],
+    }),
+  ).resolves.toEqual({
+    applies: true,
+    severity: "warning",
+    code: "windows_firewall_no_allow_rule",
+    message: "Windows Firewall is likely blocking LAN devices from reaching the Gateway port.",
+    details: [
+      "Active network profile: unknown.",
+      "No enabled inbound TCP allow rule for the Gateway port was found in the active firewall policy.",
+      "Allow the Gateway port in Windows Firewall, or use loopback, Tailscale, or an SSH tunnel instead of LAN binding.",
+    ],
   });
+});
 
-  it("accepts a local allow rule when local rules are enabled for the active profile", () => {
-    expect(
-      classify({
-        stateJson: stateJson({ localAllowRules: "True" }),
-        rulesJson: ruleJson(),
-      }),
-    ).toMatchObject({
-      applies: true,
-      severity: "info",
-      code: "windows_firewall_rule_present",
-    });
+it("reports unrestricted profiles before checking rules", async () => {
+  await expect(
+    classify({
+      state: statePayload({ DefaultInboundAction: "Allow" }, "NotConfigured"),
+      localRules: [],
+    }),
+  ).resolves.toEqual({
+    applies: true,
+    severity: "info",
+    code: "windows_firewall_unrestricted",
+    message: "Windows Firewall is not blocking unsolicited inbound traffic on the active profile.",
+    details: ["Active network profile: public."],
   });
+});
 
-  it("rejects allow rules when the active profile blocks inbound rules globally", () => {
-    expect(
-      classify({
-        stateJson: stateJson({ allowInboundRules: "False", localAllowRules: "True" }),
-        rulesJson: ruleJson(),
-      }),
-    ).toMatchObject({
-      applies: true,
-      severity: "warning",
-      code: "windows_firewall_inbound_rules_disabled",
-    });
-  });
-
-  it("does not treat program-scoped rules as sufficient Gateway allow rules", () => {
-    expect(
-      classify({
-        stateJson: stateJson({ localAllowRules: "True" }),
-        rulesJson: ruleJson({ program: "C:\\Other\\server.exe" }),
-      }),
-    ).toMatchObject({
-      applies: true,
-      severity: "warning",
-      code: "windows_firewall_program_scoped_rule_unverified",
-    });
-  });
-
-  it("does not treat address-scoped rules as sufficient Gateway allow rules", () => {
-    expect(
-      classify({
-        stateJson: stateJson({ localAllowRules: "True" }),
-        rulesJson: ruleJson({ remoteAddress: "192.168.1.20" }),
-      }),
-    ).toMatchObject({
-      applies: true,
-      severity: "warning",
-      code: "windows_firewall_address_scoped_rule_unverified",
-    });
-  });
-
-  it("detects a Gateway allow rule on the wrong Windows network profile", () => {
-    expect(
-      classify({
-        stateJson: stateJson({ networkCategory: "Public" }),
-        rulesJson: ruleJson({ profile: "Private" }),
-      }),
-    ).toMatchObject({
+it.each([
+  [
+    "a nonzero exit",
+    async () => commandResult({ code: 1, stdout: quickPayloadJson() }),
+    "OpenClaw could not quickly inspect Windows Firewall LAN Gateway policy.",
+  ],
+  [
+    "truncated stderr",
+    async () => commandResult({ stdout: quickPayloadJson(), stderrTruncatedBytes: 1 }),
+    "OpenClaw could not quickly inspect Windows Firewall LAN Gateway policy.",
+  ],
+  [
+    "malformed JSON",
+    async () => commandResult({ stdout: "{" }),
+    "OpenClaw could not parse Windows Firewall LAN Gateway policy.",
+  ],
+  [
+    "a runner exception",
+    async () => {
+      throw new Error("probe failed");
+    },
+    "OpenClaw could not quickly inspect Windows Firewall LAN Gateway policy.",
+  ],
+] satisfies Array<[string, FirewallCommandRunner, string]>)(
+  "fails closed after %s",
+  async (_label, run, message) => {
+    const runner = vi.fn<FirewallCommandRunner>(run);
+    await expect(inspect(runner)).resolves.toEqual({
       applies: true,
       severity: "warning",
-      code: "windows_firewall_rule_profile_mismatch",
-    });
-  });
-
-  it("prefers managed rule profile mismatch over local-rule-disabled fallback", () => {
-    expect(
-      classify({
-        stateJson: stateJson({
-          networkCategory: "Public",
-          activeAllowLocalRules: "False",
-        }),
-        rulesJson: rulesPayloadJson({
-          active: [
-            ruleRow({
-              displayName: "Managed private allow",
-              profile: "Private",
-              policyStoreSource: "Intune",
-              policyStoreSourceType: "MDM",
-            }),
-          ],
-          local: [],
-        }),
-      }),
-    ).toMatchObject({
-      applies: true,
-      severity: "warning",
-      code: "windows_firewall_rule_profile_mismatch",
-    });
-  });
-
-  it("detects a blocking profile with no inbound allow rule for the Gateway port", () => {
-    expect(
-      classify({
-        stateJson: stateJson(),
-        rulesJson: "[]",
-      }),
-    ).toMatchObject({
-      applies: true,
-      severity: "warning",
-      code: "windows_firewall_no_allow_rule",
-    });
-  });
-
-  it("classifies empty successful rule output as no allow rule", async () => {
-    const runner = vi.fn<WindowsGatewayFirewallCommandRunner>(async (argv) => {
-      const command = argv.join(" ");
-      if (command.includes("Get-NetConnectionProfile")) {
-        return { code: 0, stdout: stateJson() };
-      }
-      if (command.includes("HNetCfg.FwPolicy2")) {
-        return { code: 0, stdout: "" };
-      }
-      if (command.includes("advfirewall")) {
-        return { code: 0, stdout: "" };
-      }
-      throw new Error(`unexpected command: ${command}`);
-    });
-
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
-      }),
-    ).resolves.toMatchObject({
-      code: "windows_firewall_no_allow_rule",
-    });
-  });
-
-  it("fails closed when firewall rule output is truncated", async () => {
-    const runner = vi.fn<WindowsGatewayFirewallCommandRunner>(async (argv) => {
-      const command = argv.join(" ");
-      if (command.includes("Get-NetConnectionProfile")) {
-        return { code: 0, stdout: stateJson() };
-      }
-      if (command.includes("HNetCfg.FwPolicy2")) {
-        return { code: 0, stdout: ruleJson(), stdoutTruncatedBytes: 1 };
-      }
-      if (command.includes("advfirewall")) {
-        return { code: 0, stdout: "" };
-      }
-      throw new Error(`unexpected command: ${command}`);
-    });
-
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
-      }),
-    ).resolves.toMatchObject({
       code: "windows_firewall_inspection_failed",
+      message,
+      details: [
+        "Run `openclaw gateway status --deep` again, or verify the advertised LAN URL from another device.",
+      ],
     });
-  });
-
-  it("reports local-rule policy when the persistent detail probe is unavailable", async () => {
-    const runner = vi.fn<WindowsGatewayFirewallCommandRunner>(async (argv, opts) => {
-      const command = argv.join(" ");
-      if (command.includes("Get-NetConnectionProfile")) {
-        return { code: 0, stdout: stateJson({ activeAllowLocalRules: "False" }) };
-      }
-      if (command.includes("HNetCfg.FwPolicy2")) {
-        return { code: 0, stdout: "" };
-      }
-      if (command.includes("PolicyStore ActiveStore")) {
-        return { code: 0, stdout: "" };
-      }
-      if (command.includes("PolicyStore PersistentStore")) {
-        expect(opts.timeoutMs).toBeGreaterThanOrEqual(10_000);
-        return { code: null, stdout: "" };
-      }
-      if (command.includes("advfirewall")) {
-        return { code: 0, stdout: "LocalFirewallRules N/A (GPO-store only)" };
-      }
-      throw new Error(`unexpected command: ${command}`);
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(runner.mock.calls[0]?.[1]).toEqual({
+      timeoutMs: 5_000,
+      maxOutputBytes: 2 * 1024 * 1024,
     });
+  },
+);
 
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
+it("avoids follow-up probes for disabled local rules", async () => {
+  const runner = vi.fn<FirewallCommandRunner>(async () =>
+    commandResult({
+      stdout: quickPayloadJson({
+        state: statePayload({ AllowLocalFirewallRules: "False" }, "NotConfigured"),
+        activeRules: [],
+        localRules: [],
       }),
-    ).resolves.toMatchObject({
-      code: "windows_firewall_local_rules_ignored",
-    });
+    }),
+  );
+  await expect(inspect(runner)).resolves.toMatchObject({
+    code: "windows_firewall_local_rules_ignored",
   });
+  expect(runner).toHaveBeenCalledTimes(1);
+});
 
-  it("preserves managed ActiveStore allow rules when local rules are disabled", async () => {
-    const runner = vi.fn<WindowsGatewayFirewallCommandRunner>(async (argv) => {
-      const command = argv.join(" ");
-      if (command.includes("Get-NetConnectionProfile")) {
-        return { code: 0, stdout: stateJson({ activeAllowLocalRules: "False" }) };
-      }
-      if (command.includes("HNetCfg.FwPolicy2")) {
-        return { code: 0, stdout: ruleJson({ displayName: "Ignored local allow" }) };
-      }
-      if (command.includes("PolicyStore ActiveStore")) {
-        expect(command).toContain("requestedPolicyStoreSourceTypes");
-        expect(command).toContain("-ieq");
-        expect(command).toContain("GroupPolicy");
-        expect(command).toContain("MDM");
-        return {
-          code: 0,
-          stdout: ruleJson({
-            displayName: "MDM-managed Gateway allow",
-            policyStoreSource: "Intune",
-            policyStoreSourceType: "MDM",
+it("retains managed ActiveStore rules", async () => {
+  const runner = vi.fn<FirewallCommandRunner>(async (argv) => {
+    const command = argv.join(" ");
+    expect(command).toContain("requestedPolicyStoreSourceTypes");
+    expect(command).toContain("-ieq");
+    expect(command).toContain("GroupPolicy");
+    expect(command).toContain("MDM");
+    return commandResult({
+      stdout: quickPayloadJson({
+        state: statePayload({ AllowLocalFirewallRules: "False" }, "NotConfigured"),
+        activeRules: [
+          ruleRow({
+            DisplayName: "MDM-managed Gateway allow",
+            PolicyStoreSource: "Intune",
+            PolicyStoreSourceType: "MDM",
           }),
-        };
-      }
-      if (command.includes("advfirewall")) {
-        return { code: 0, stdout: "" };
-      }
-      throw new Error(`unexpected command: ${command}`);
-    });
-
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
-      }),
-    ).resolves.toMatchObject({
-      severity: "info",
-      code: "windows_firewall_rule_present",
-    });
-    expect(
-      runner.mock.calls.some(([argv]) => argv.join(" ").includes("PolicyStore PersistentStore")),
-    ).toBe(false);
-  });
-
-  it("keeps broad any-port rules from structured Windows rule output", () => {
-    const diagnostic = classify({
-      stateJson: stateJson({ localAllowRules: "True" }),
-      rulesJson: rulesPayloadJson({ active: [ruleRow({ displayName: "Broad TCP allow" })] }),
-    });
-
-    expect(diagnostic).toMatchObject({
-      severity: "info",
-      code: "windows_firewall_rule_present",
-    });
-  });
-
-  it("treats COM wildcard addresses as address-agnostic", () => {
-    const diagnostic = classify({
-      stateJson: stateJson({ localAllowRules: "True" }),
-      rulesJson: rulesPayloadJson({
-        active: [ruleRow({ localAddress: "*", remoteAddress: "*" })],
+        ],
+        localRules: [ruleRow({ DisplayName: "Ignored local allow" })],
       }),
     });
-
-    expect(diagnostic).toMatchObject({
-      severity: "info",
-      code: "windows_firewall_rule_present",
-    });
   });
-
-  it("does not treat app-scoped any-port rules as sufficient Gateway allow rules", () => {
-    const diagnostic = classify({
-      stateJson: stateJson({ localAllowRules: "True" }),
-      rulesJson: rulesPayloadJson({
-        active: [ruleRow({ displayName: "Microsoft Teams", program: "Microsoft Teams" })],
-      }),
-    });
-
-    expect(diagnostic).toMatchObject({
-      severity: "warning",
-      code: "windows_firewall_program_scoped_rule_unverified",
-    });
+  await expect(inspect(runner)).resolves.toMatchObject({
+    severity: "info",
+    code: "windows_firewall_rule_present",
   });
-
-  it("does not treat service-scoped explicit port rules as sufficient Gateway allow rules", () => {
-    const diagnostic = classify({
-      stateJson: stateJson({ localAllowRules: "True" }),
-      rulesJson: rulesPayloadJson({
-        active: [ruleRow({ displayName: "Service rule", program: "SomeService" })],
-      }),
-    });
-
-    expect(diagnostic).toMatchObject({
-      severity: "warning",
-      code: "windows_firewall_program_scoped_rule_unverified",
-    });
-  });
-
-  it("runs a quick bounded Windows probe without netsh or follow-up commands", async () => {
-    const runner = vi.fn<WindowsGatewayFirewallCommandRunner>(async (argv) => {
-      const command = argv.join(" ");
-      expect(command).toContain("Get-NetConnectionProfile");
-      expect(command).toContain("HNetCfg.FwPolicy2");
-      expect(command).toContain("Get-NetFirewallRule");
-      expect(command).toContain("PolicyStore ActiveStore");
-      expect(command).toContain("foreach ($entry in @($value))");
-      expect(command).not.toContain("advfirewall");
-      expect(command).not.toContain("PolicyStore PersistentStore");
-      return { code: 0, stdout: quickPayloadJson() };
-    });
-
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        mode: "quick",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
-      }),
-    ).resolves.toMatchObject({
-      code: "windows_firewall_rule_present",
-    });
-    expect(runner).toHaveBeenCalledTimes(1);
-    expect(runner.mock.calls[0]?.[0][0]).toBe(getWindowsPowerShellExePath());
-    expect(runner.mock.calls[0]?.[1]).toMatchObject({
-      timeoutMs: QUICK_WINDOWS_GATEWAY_FIREWALL_TIMEOUT_MS,
-    });
-  });
-
-  it("preserves managed ActiveStore allow rules during quick inspection", async () => {
-    const runner = vi.fn<WindowsGatewayFirewallCommandRunner>(async (argv) => {
-      const command = argv.join(" ");
-      expect(command).toContain("Get-NetFirewallRule");
-      expect(command).toContain("GroupPolicy");
-      expect(command).toContain("MDM");
-      return {
-        code: 0,
-        stdout: quickPayloadJson({
-          state: stateJson({ activeAllowLocalRules: "False" }),
-          activeRules: [
-            ruleRow({
-              displayName: "MDM-managed Gateway allow",
-              policyStoreSource: "Intune",
-              policyStoreSourceType: "MDM",
-            }),
-          ],
-          localRules: [ruleRow({ displayName: "Ignored local allow" })],
-        }),
-      };
-    });
-
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        mode: "quick",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
-      }),
-    ).resolves.toMatchObject({
-      severity: "info",
-      code: "windows_firewall_rule_present",
-    });
-    expect(runner).toHaveBeenCalledTimes(1);
-  });
-
-  it("runs bounded read-only full Windows probes for LAN binding", async () => {
-    const runner = vi.fn<WindowsGatewayFirewallCommandRunner>(async (argv) => {
-      const command = argv.join(" ");
-      if (command.includes("Get-NetConnectionProfile")) {
-        return { code: 0, stdout: stateJson({ localAllowRules: "True" }) };
-      }
-      if (command.includes("HNetCfg.FwPolicy2")) {
-        expect(command).toContain("$targetPort = 18789");
-        expect(command).not.toContain("Grouping");
-        expect(command).not.toContain("Description");
-        expect(command).toContain("System.Collections.ArrayList");
-        expect(command).toContain("$matchingRules.Add");
-        expect(command).toContain("[string]$rule.LocalAddresses");
-        expect(command).toContain("[string]$rule.RemoteAddresses");
-        return { code: 0, stdout: ruleJson() };
-      }
-      if (command.includes("advfirewall")) {
-        return { code: 0, stdout: "" };
-      }
-      throw new Error(`unexpected command: ${command}`);
-    });
-
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
-        timeoutMs: 1234,
-      }),
-    ).resolves.toMatchObject({
-      code: "windows_firewall_rule_present",
-    });
-    expect(runner).toHaveBeenCalledTimes(3);
-    expect(runner.mock.calls.map(([argv]) => argv[0])).toEqual(
-      expect.arrayContaining([
-        getWindowsPowerShellExePath(),
-        getWindowsSystem32ExePath("netsh.exe"),
-      ]),
-    );
-    for (const [, opts] of runner.mock.calls) {
-      expect(opts).toMatchObject({ timeoutMs: 1234 });
-    }
-
-    runner.mockClear();
-    await expect(
-      inspectWindowsGatewayFirewall({
-        bind: "lan",
-        port: 18789,
-        platform: "win32",
-        runCommandWithTimeout: runner,
-      }),
-    ).resolves.toMatchObject({
-      code: "windows_firewall_rule_present",
-    });
-    expect(runner).toHaveBeenCalledTimes(3);
-    for (const [, opts] of runner.mock.calls) {
-      expect(opts).toMatchObject({ timeoutMs: DEFAULT_WINDOWS_GATEWAY_FIREWALL_TIMEOUT_MS });
-    }
-  });
+  expect(runner).toHaveBeenCalledTimes(1);
 });

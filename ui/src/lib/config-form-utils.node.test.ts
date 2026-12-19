@@ -1,174 +1,105 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import type { JsonSchema } from "../components/config-form.shared.ts";
+import { i18n } from "../i18n/index.ts";
+import { configHintTranslationKey } from "../i18n/lib/config-hint-translation.ts";
 import {
-  cloneConfigObject,
+  hintForPath,
+  localizedHintForPath,
   removePathValue,
-  sanitizeRedactedFormForSubmit,
-  serializeConfigForm,
+  pruneEmptyConfigForm,
   setPathValue,
 } from "./config-form-utils.ts";
-import { coerceFormValues } from "./config/index.ts";
+import { configSettingId, configSettingSection } from "./config-setting-id.ts";
 
-/**
- * Minimal model provider schema matching the Zod-generated JSON Schema for
- * `models.providers` (see zod-schema.core.ts → ModelDefinitionSchema).
- */
-const modelDefinitionSchema: JsonSchema = {
-  type: "object",
-  properties: {
-    id: { type: "string" },
-    name: { type: "string" },
-    reasoning: { type: "boolean" },
-    contextWindow: { type: "number" },
-    maxTokens: { type: "number" },
-    cost: {
-      type: "object",
-      properties: {
-        input: { type: "number" },
-        output: { type: "number" },
-        cacheRead: { type: "number" },
-        cacheWrite: { type: "number" },
-      },
-    },
-  },
-};
-
-const modelProviderSchema: JsonSchema = {
-  type: "object",
-  properties: {
-    baseUrl: { type: "string" },
-    apiKey: { type: "string" },
-    models: {
-      type: "array",
-      items: modelDefinitionSchema,
-    },
-  },
-};
-
-const modelsConfigSchema: JsonSchema = {
-  type: "object",
-  properties: {
-    providers: {
-      type: "object",
-      additionalProperties: modelProviderSchema,
-    },
-  },
-};
-
-const topLevelSchema: JsonSchema = {
-  type: "object",
-  properties: {
-    gateway: {
-      type: "object",
-      properties: {
-        auth: {
-          type: "object",
-          properties: {
-            token: { type: "string" },
-          },
-        },
-      },
-    },
-    models: modelsConfigSchema,
-  },
-};
-
-function makeConfigWithProvider(): Record<string, unknown> {
-  return {
-    gateway: { auth: { token: "test-token" } },
-    models: {
-      providers: {
-        xai: {
-          baseUrl: "https://api.x.ai/v1",
-          models: [
-            {
-              id: "grok-4",
-              name: "Grok 4",
-              contextWindow: 131072,
-              maxTokens: 8192,
-              cost: { input: 0.5, output: 1, cacheRead: 0.1, cacheWrite: 0.2 },
-            },
-          ],
-        },
-      },
-    },
-  };
-}
-
-function getFirstXaiModel(payload: Record<string, unknown>): Record<string, unknown> {
-  const model = payload.models as Record<string, unknown>;
-  const providers = model.providers as Record<string, unknown>;
-  const xai = providers.xai as Record<string, unknown>;
-  const models = xai.models as Array<Record<string, unknown>>;
-  return models[0] ?? {};
-}
-
-function expectNumericModelCore(model: Record<string, unknown>) {
-  expect(typeof model.maxTokens).toBe("number");
-  expect(model.maxTokens).toBe(8192);
-  expect(typeof model.contextWindow).toBe("number");
-  expect(model.contextWindow).toBe(131072);
-}
-
-describe("form-utils preserves numeric types", () => {
-  it("serializeConfigForm preserves numbers in JSON output", () => {
-    const form = makeConfigWithProvider();
-    const raw = serializeConfigForm(form);
-    const parsed = JSON.parse(raw);
-    const model = parsed.models.providers.xai.models[0] as Record<string, unknown>;
-    const cost = model.cost as Record<string, unknown>;
-
-    expectNumericModelCore(model);
-    expect(typeof cost.input).toBe("number");
-    expect(cost.input).toBe(0.5);
+describe("configSettingId", () => {
+  it("uses the config path, which is unique for every setting", () => {
+    expect(configSettingId(["gateway", "publicOrigin"])).toBe("gateway.publicOrigin");
+    expect(configSettingSection("gateway.publicOrigin")).toBe("gateway");
+    expect(configSettingId(["mcp", "servers", "123", "enabled"])).toBe("mcp.servers.123.enabled");
+    expect(configSettingSection('env["A.B"]')).toBe("env");
   });
 
-  it("cloneConfigObject + setPathValue preserves unrelated numeric fields", () => {
-    const form = makeConfigWithProvider();
-    const cloned = cloneConfigObject(form);
-    setPathValue(cloned, ["gateway", "auth", "token"], "new-token");
-    const first = getFirstXaiModel(cloned);
-
-    expectNumericModelCore(first);
-    expect(typeof first.cost).toBe("object");
-    expect(typeof (first.cost as Record<string, unknown>).input).toBe("number");
+  it("names no section root, list item or block anchor", () => {
+    expect(configSettingId(["gateway"])).toBeUndefined();
+    expect(configSettingId(["hooks", "mappings", 0, "match"])).toBeUndefined();
+    expect(configSettingSection("config-section-gateway")).toBeNull();
+    expect(configSettingSection(null)).toBeNull();
   });
 });
 
-describe("sanitizeRedactedFormForSubmit", () => {
-  it("drops loaded redacted placeholders for paths missing from original raw config", () => {
-    const form = {
-      gateway: {
-        mode: "remote",
-        remote: {
-          token: "__OPENCLAW_REDACTED__",
-        },
-      },
+describe("hintForPath", () => {
+  it("localizes the first matching wildcard across interleaved lengths with direct precedence", async () => {
+    const wildcard = {
+      label: "Plugin Enabled",
+      help: "Enable this plugin",
+      advanced: true,
+      order: 7,
     };
-    const originalForm = {
-      gateway: {
-        mode: "remote",
-        remote: {
-          token: "__OPENCLAW_REDACTED__",
-        },
-      },
+    const path = ["plugins", "entries", "demo", "enabled"];
+    const direct = { label: "Specific plugin", sensitive: true };
+    const parent = { label: "Plugin" };
+    const nested = { label: "Display label" };
+    const hints = {
+      "plugins.*": parent,
+      "plugins.entries.*.enabled": wildcard,
+      "plugins.entries.*.display.label": nested,
+      "plugins.*.*.enabled": { label: "Later overlapping hint" },
+      "plugins.entries.specific.enabled": direct,
     };
-
-    expect(
-      sanitizeRedactedFormForSubmit(
-        form,
-        originalForm,
-        '{\n  gateway: {\n    mode: "remote"\n  }\n}\n',
-      ),
-    ).toEqual({
-      gateway: {
-        mode: "remote",
+    const key = configHintTranslationKey("plugins.entries.*.enabled", "label", wildcard.label);
+    i18n.registerTranslation("tr", {
+      configHints: {
+        "plugins%2Eentries%2E*%2Eenabled": { label: { [key.split(".").at(-1)!]: "Eklenti etkin" } },
       },
     });
+    await i18n.setLocale("tr");
+    try {
+      expect(localizedHintForPath(path, hints)).toEqual({
+        ...wildcard,
+        label: "Eklenti etkin",
+      });
+      expect(localizedHintForPath(["plugins", "entries", "specific", "enabled"], hints)).toEqual(
+        direct,
+      );
+      expect(hintForPath(path, hints)).toBe(wildcard);
+      expect(hintForPath(["plugins", "entries", 0, "enabled"], hints)).toBe(wildcard);
+      expect(hintForPath(["plugins", "demo"], hints)).toBe(parent);
+      expect(hintForPath(["plugins", "entries", "demo", "display", "label"], hints)).toBe(nested);
+      expect(localizedHintForPath(["missing"], hints)).toBeUndefined();
+      expect(
+        localizedHintForPath(path, {
+          "plugins.entries.*.enabled": { label: "Enable this plugin now" },
+        })?.label,
+      ).toBe("Enable this plugin now");
+    } finally {
+      await i18n.setLocale("en");
+    }
+    expect(localizedHintForPath(path, hints)).toEqual(wildcard);
   });
 
-  it("preserves loaded redacted placeholders that exist in original raw config", () => {
+  it("does not rescan wildcard hints for each path lookup", () => {
+    let catalogScans = 0;
+    const hints = new Proxy(
+      { "plugins.entries.*.enabled": { label: "Plugin Enabled" } },
+      {
+        ownKeys(target) {
+          catalogScans += 1;
+          return Reflect.ownKeys(target);
+        },
+      },
+    );
+
+    expect(hintForPath(["plugins", "entries", "voice-call", "enabled"], hints)?.label).toBe(
+      "Plugin Enabled",
+    );
+    expect(hintForPath(["plugins", "missing"], hints)).toBeUndefined();
+    expect(hintForPath(["channels", "missing"], hints)).toBeUndefined();
+    expect(catalogScans).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("pruneEmptyConfigForm", () => {
+  it("preserves loaded redacted placeholders from the authored original", () => {
     const form = {
       gateway: {
         mode: "remote",
@@ -177,15 +108,9 @@ describe("sanitizeRedactedFormForSubmit", () => {
         },
       },
     };
-    const originalForm = cloneConfigObject(form);
+    const originalForm = structuredClone(form);
 
-    expect(
-      sanitizeRedactedFormForSubmit(
-        form,
-        originalForm,
-        '{\n  gateway: {\n    mode: "remote",\n    remote: {\n      token: "__OPENCLAW_REDACTED__"\n    }\n  }\n}\n',
-      ),
-    ).toEqual(form);
+    expect(pruneEmptyConfigForm(form, originalForm)).toEqual(form);
   });
 
   it("keeps newly entered sentinel literals so gateway validation rejects them", () => {
@@ -202,502 +127,91 @@ describe("sanitizeRedactedFormForSubmit", () => {
       },
     };
 
-    expect(
-      sanitizeRedactedFormForSubmit(
-        form,
-        originalForm,
-        "{\n  gateway: {\n    remote: {}\n  }\n}\n",
-      ),
-    ).toEqual(form);
+    expect(pruneEmptyConfigForm(form, originalForm)).toEqual(form);
   });
 
-  it("prunes empty object parents when they are absent from original raw config", () => {
+  it("prunes newly empty objects while retaining authored empties and array positions", () => {
     const form = {
-      gateway: {
-        remote: {
-          nested: {
-            token: "__OPENCLAW_REDACTED__",
-          },
-        },
-      },
+      gateway: { remote: { nested: {} } },
+      authored: {},
+      items: [{ nested: {} }, "second"],
       ui: { theme: "dark" },
     };
-    const originalForm = cloneConfigObject(form);
+    const original = { authored: {}, ui: { theme: "dark" } };
 
-    expect(
-      sanitizeRedactedFormForSubmit(form, originalForm, '{\n  ui: { theme: "dark" }\n}\n'),
-    ).toEqual({
+    expect(pruneEmptyConfigForm(form, original)).toEqual({
+      authored: {},
+      items: [{}, "second"],
       ui: { theme: "dark" },
     });
   });
 
-  it("does not reindex arrays when a loaded scalar array sentinel is unrestorable", () => {
-    const form = {
-      channels: {
-        slack: {
-          tokens: ["__OPENCLAW_REDACTED__", "second-token"],
-        },
-      },
-    };
-    const originalForm = cloneConfigObject(form);
-
-    expect(
-      sanitizeRedactedFormForSubmit(
-        form,
-        originalForm,
-        '{\n  channels: { slack: { tokens: ["second-token"] } }\n}\n',
-      ),
-    ).toEqual(form);
+  it("does not reindex arrays containing redacted sentinels", () => {
+    const form = { tokens: ["__OPENCLAW_REDACTED__", "second-token"] };
+    expect(pruneEmptyConfigForm(form, structuredClone(form))).toEqual(form);
   });
 
-  it("leaves the form unchanged when original raw config cannot be parsed", () => {
-    const form = {
-      gateway: {
-        remote: {
-          token: "__OPENCLAW_REDACTED__",
-        },
-      },
-    };
-    const originalForm = cloneConfigObject(form);
-
-    expect(sanitizeRedactedFormForSubmit(form, originalForm, "{")).toEqual(form);
+  it("leaves the form unchanged without an authored original", () => {
+    const form = { token: "__OPENCLAW_REDACTED__" };
+    expect(pruneEmptyConfigForm(form, null)).toBe(form);
+  });
+});
+describe("config path mutations", () => {
+  it("edits and removes array entries without disturbing siblings or creating missing parents", () => {
+    const form = { agents: { worker: { allowlist: [{ pattern: "old" }, { pattern: "keep" }] } } };
+    setPathValue(form, ["agents", "worker", "allowlist", 0, "pattern"], "edited");
+    expect(form.agents.worker.allowlist).toEqual([{ pattern: "edited" }, { pattern: "keep" }]);
+    removePathValue(form, ["agents", "worker", "allowlist", 0]);
+    expect(form.agents.worker.allowlist).toEqual([{ pattern: "keep" }]);
+    setPathValue(form, ["agents", "worker", "allowlist", 1, "pattern"], "added");
+    removePathValue(form, ["missing", "allowlist", 0]);
+    expect(form).toEqual({
+      agents: { worker: { allowlist: [{ pattern: "keep" }, { pattern: "added" }] } },
+    });
   });
 });
 
 describe("prototype pollution prevention", () => {
-  it("setPathValue rejects __proto__ in path", () => {
+  it("setPathValue creates own __proto__ data without changing prototypes", () => {
     const obj: Record<string, unknown> = {};
     setPathValue(obj, ["__proto__", "polluted"], true);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(Object.getPrototypeOf(obj)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(obj, "__proto__")?.value).toEqual({ polluted: true });
   });
 
-  it("setPathValue rejects constructor in path", () => {
+  it("setPathValue never follows the inherited constructor", () => {
     const obj: Record<string, unknown> = {};
     setPathValue(obj, ["constructor", "prototype", "polluted"], true);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(obj).toEqual({ constructor: { prototype: { polluted: true } } });
   });
 
-  it("setPathValue rejects prototype in path", () => {
+  it("setPathValue supports an own prototype key", () => {
     const obj: Record<string, unknown> = {};
     setPathValue(obj, ["prototype", "bad"], true);
-    expect(obj).toStrictEqual({});
+    expect(obj).toStrictEqual({ prototype: { bad: true } });
+    expect(Object.getPrototypeOf(obj)).toBe(Object.prototype);
   });
 
-  it("removePathValue rejects __proto__ in path", () => {
+  it("removePathValue never follows inherited __proto__", () => {
     const obj = { safe: 1 } as Record<string, unknown>;
     removePathValue(obj, ["__proto__", "toString"]);
     expect("toString" in {}).toBe(true);
+  });
+
+  it.each(["constructor", "prototype", "__proto__"])("removes only own %s values", (key) => {
+    const obj = { [key]: { value: "remove", keep: "retained" } };
+    removePathValue(obj, [key, "value"]);
+    expect(obj).toEqual({ [key]: { keep: "retained" } });
+    removePathValue(obj, [key]);
+    expect(Object.keys(obj)).toEqual([]);
+    expect(Object.getPrototypeOf(obj)).toBe(Object.prototype);
   });
 
   it("setPathValue allows normal keys", () => {
     const obj: Record<string, unknown> = {};
     setPathValue(obj, ["a", "b"], 42);
     expect((obj.a as Record<string, unknown>).b).toBe(42);
-  });
-});
-
-describe("coerceFormValues", () => {
-  it("coerces string numbers to numbers based on schema", () => {
-    const form = {
-      models: {
-        providers: {
-          xai: {
-            baseUrl: "https://api.x.ai/v1",
-            models: [
-              {
-                id: "grok-4",
-                name: "Grok 4",
-                contextWindow: "131072",
-                maxTokens: "8192",
-                cost: { input: "0.5", output: "1.0", cacheRead: "0.1", cacheWrite: "0.2" },
-              },
-            ],
-          },
-        },
-      },
-    };
-
-    const coerced = coerceFormValues(form, topLevelSchema) as Record<string, unknown>;
-    const first = getFirstXaiModel(coerced);
-
-    expectNumericModelCore(first);
-    expect(typeof first.cost).toBe("object");
-    const cost = first.cost as Record<string, number>;
-    expect(typeof cost.input).toBe("number");
-    expect(cost.input).toBe(0.5);
-    expect(typeof cost.output).toBe("number");
-    expect(cost.output).toBe(1);
-    expect(typeof cost.cacheRead).toBe("number");
-    expect(cost.cacheRead).toBe(0.1);
-    expect(typeof cost.cacheWrite).toBe("number");
-    expect(cost.cacheWrite).toBe(0.2);
-  });
-
-  it("preserves already-correct numeric values", () => {
-    const form = makeConfigWithProvider();
-    const coerced = coerceFormValues(form, topLevelSchema) as Record<string, unknown>;
-    const first = getFirstXaiModel(coerced);
-    expect(typeof first.maxTokens).toBe("number");
-    expect(first.maxTokens).toBe(8192);
-  });
-
-  it("does not coerce non-numeric strings to numbers", () => {
-    const form = {
-      models: {
-        providers: {
-          xai: {
-            baseUrl: "https://api.x.ai/v1",
-            models: [
-              {
-                id: "grok-4",
-                name: "Grok 4",
-                maxTokens: "not-a-number",
-              },
-            ],
-          },
-        },
-      },
-    };
-
-    const coerced = coerceFormValues(form, topLevelSchema) as Record<string, unknown>;
-    const first = getFirstXaiModel(coerced);
-
-    expect(first.maxTokens).toBe("not-a-number");
-  });
-
-  it("coerces string booleans to booleans based on schema", () => {
-    const form = {
-      models: {
-        providers: {
-          xai: {
-            baseUrl: "https://api.x.ai/v1",
-            models: [
-              {
-                id: "grok-4",
-                name: "Grok 4",
-                reasoning: "true",
-              },
-            ],
-          },
-        },
-      },
-    };
-
-    const coerced = coerceFormValues(form, topLevelSchema) as Record<string, unknown>;
-    const first = getFirstXaiModel(coerced);
-    expect(first.reasoning).toBe(true);
-  });
-
-  it("handles empty string for number fields as undefined", () => {
-    const form = {
-      models: {
-        providers: {
-          xai: {
-            baseUrl: "https://api.x.ai/v1",
-            models: [
-              {
-                id: "grok-4",
-                name: "Grok 4",
-                maxTokens: "",
-              },
-            ],
-          },
-        },
-      },
-    };
-
-    const coerced = coerceFormValues(form, topLevelSchema) as Record<string, unknown>;
-    const first = getFirstXaiModel(coerced);
-    expect(first.maxTokens).toBeUndefined();
-  });
-
-  it("passes through null and undefined values untouched", () => {
-    expect(coerceFormValues(null, topLevelSchema)).toBeNull();
-    expect(coerceFormValues(undefined, topLevelSchema)).toBeUndefined();
-  });
-
-  it("handles anyOf schemas with number variant", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        timeout: {
-          anyOf: [{ type: "number" }, { type: "string" }],
-        },
-      },
-    };
-    const form = { timeout: "30" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    expect(typeof coerced.timeout).toBe("number");
-    expect(coerced.timeout).toBe(30);
-  });
-
-  it("handles integer schema type", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        count: { type: "integer" },
-      },
-    };
-    const form = { count: "42" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    expect(typeof coerced.count).toBe("number");
-    expect(coerced.count).toBe(42);
-  });
-
-  it("rejects non-integer string for integer schema type", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        count: { type: "integer" },
-      },
-    };
-    const form = { count: "1.5" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    expect(coerced.count).toBe("1.5");
-  });
-
-  it("does not coerce non-finite numeric strings", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        timeout: { type: "number" },
-      },
-    };
-    const form = { timeout: "Infinity" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    expect(coerced.timeout).toBe("Infinity");
-  });
-
-  it("supports allOf schema composition", () => {
-    const schema: JsonSchema = {
-      allOf: [
-        {
-          type: "object",
-          properties: {
-            port: { type: "number" },
-          },
-        },
-        {
-          type: "object",
-          properties: {
-            enabled: { type: "boolean" },
-          },
-        },
-      ],
-    };
-    const form = { port: "8080", enabled: "true" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    expect(coerced.port).toBe(8080);
-    expect(coerced.enabled).toBe(true);
-  });
-
-  it("recurses into object inside anyOf (nullable pattern)", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        settings: {
-          anyOf: [
-            {
-              type: "object",
-              properties: {
-                port: { type: "number" },
-                enabled: { type: "boolean" },
-              },
-            },
-            { type: "null" },
-          ],
-        },
-      },
-    };
-    const form = { settings: { port: "8080", enabled: "true" } };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    const settings = coerced.settings as Record<string, unknown>;
-    expect(typeof settings.port).toBe("number");
-    expect(settings.port).toBe(8080);
-    expect(settings.enabled).toBe(true);
-  });
-
-  it("recurses into array inside anyOf", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        items: {
-          anyOf: [
-            {
-              type: "array",
-              items: { type: "object", properties: { count: { type: "number" } } },
-            },
-            { type: "null" },
-          ],
-        },
-      },
-    };
-    const form = { items: [{ count: "5" }] };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    const items = coerced.items as Array<Record<string, unknown>>;
-    expect(typeof items[0].count).toBe("number");
-    expect(items[0].count).toBe(5);
-  });
-
-  it("handles tuple array schemas by index", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        pair: {
-          type: "array",
-          items: [{ type: "string" }, { type: "number" }],
-        },
-      },
-    };
-    const form = { pair: ["hello", "42"] };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    const pair = coerced.pair as unknown[];
-    expect(pair[0]).toBe("hello");
-    expect(typeof pair[1]).toBe("number");
-    expect(pair[1]).toBe(42);
-  });
-
-  it("preserves tuple indexes when a value is cleared", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        tuple: {
-          type: "array",
-          items: [{ type: "string" }, { type: "number" }, { type: "string" }],
-        },
-      },
-    };
-    const form = { tuple: ["left", "", "right"] };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    const tuple = coerced.tuple as unknown[];
-    expect(tuple).toHaveLength(3);
-    expect(tuple[0]).toBe("left");
-    expect(tuple[1]).toBeUndefined();
-    expect(tuple[2]).toBe("right");
-  });
-
-  it("omits cleared number field from object output", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        name: { type: "string" },
-        port: { type: "number" },
-      },
-    };
-    const form = { name: "test", port: "" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    expect(coerced.name).toBe("test");
-    expect("port" in coerced).toBe(false);
-  });
-
-  it("filters undefined from array when number item is cleared", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        values: {
-          type: "array",
-          items: { type: "number" },
-        },
-      },
-    };
-    const form = { values: ["1", "", "3"] };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    const values = coerced.values as number[];
-    expect(values).toEqual([1, 3]);
-  });
-
-  it("coerces boolean in anyOf union", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        flag: {
-          anyOf: [{ type: "boolean" }, { type: "string" }],
-        },
-      },
-    };
-    const form = { flag: "true" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    expect(coerced.flag).toBe(true);
-  });
-
-  it("returns undefined for empty string with minLength constraint", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        baseUrl: { type: "string", minLength: 1 },
-      },
-    };
-    const form = { baseUrl: "" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-
-    expect(coerced.baseUrl).toBeUndefined();
-    expect("baseUrl" in coerced).toBe(false);
-  });
-
-  it("returns empty string when no minLength constraint", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        description: { type: "string" },
-      },
-    };
-    const form = { description: "" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-
-    expect(coerced.description).toBe("");
-    expect("description" in coerced).toBe(true);
-  });
-
-  it("returns non-empty string with minLength constraint unchanged", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        baseUrl: { type: "string", minLength: 1 },
-      },
-    };
-    const form = { baseUrl: "https://api.example.com" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-
-    expect(coerced.baseUrl).toBe("https://api.example.com");
-  });
-
-  it("handles minLength: 0 as no constraint (empty string allowed)", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        optional: { type: "string", minLength: 0 },
-      },
-    };
-    const form = { optional: "" };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-
-    expect(coerced.optional).toBe("");
-  });
-
-  it("clears empty nested string field with minLength in object graph", () => {
-    const schema: JsonSchema = {
-      type: "object",
-      properties: {
-        provider: {
-          type: "object",
-          properties: {
-            baseUrl: { type: "string", minLength: 1 },
-            apiKey: { type: "string" },
-          },
-        },
-      },
-    };
-    const form = {
-      provider: {
-        baseUrl: "",
-        apiKey: "test-key",
-      },
-    };
-    const coerced = coerceFormValues(form, schema) as Record<string, unknown>;
-    const provider = coerced.provider as Record<string, unknown>;
-
-    expect("baseUrl" in provider).toBe(false);
-    expect(provider.apiKey).toBe("test-key");
   });
 });

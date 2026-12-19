@@ -1,4 +1,3 @@
-/** Mention matching, stripping, and explicit mention handling for group triggers. */
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalLowercaseString,
@@ -8,27 +7,190 @@ import { resolveAgentConfig } from "../../agents/agent-scope.js";
 import { resolveMentionPatternPolicy } from "../../channels/mention-pattern-policy.js";
 import type { ChannelId } from "../../channels/plugins/channel-id.types.js";
 import { getLoadedChannelPluginById } from "../../channels/plugins/registry-loaded.js";
-import type { ChannelPlugin } from "../../channels/plugins/types.plugin.js";
 import { normalizeAnyChannelId } from "../../channels/registry.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { compileConfigRegexes, type ConfigRegexRejectReason } from "../../security/config-regex.js";
 import { escapeRegExp } from "../../utils.js";
 import type { MsgContext } from "../templating.js";
+import { HISTORY_CONTEXT_MARKER, RECENT_HISTORY_CONTEXT_MARKER } from "./history.js";
 import type { BuildMentionRegexesOptions, ExplicitMentionSignal } from "./mentions.types.js";
-export type { BuildMentionRegexesOptions, ExplicitMentionSignal } from "./mentions.types.js";
+export type { BuildMentionRegexesOptions } from "./mentions.types.js";
+export { CURRENT_MESSAGE_MARKER } from "./history.js";
+
+const NAME_IDENTITY_CHARS = String.raw`\p{L}\p{N}\p{Pc}`;
+const NAME_TOKEN_CHARS = String.raw`${NAME_IDENTITY_CHARS}\p{M}`;
+const JOINER_CHARS = String.raw`\u200C\u200D`;
+const DECORATION_SPACING = String.raw`[${JOINER_CHARS}\s]*`;
+const OPTIONAL_JOINER_GAP = String.raw`[${JOINER_CHARS}]*`;
+const UNICODE_WORD_CHAR = String.raw`[${NAME_TOKEN_CHARS}${JOINER_CHARS}]`;
+const JOINER_RUN = new RegExp(`[${JOINER_CHARS}]+`, "u");
+const JOINER_ONLY = new RegExp(`^[${JOINER_CHARS}]+$`, "u");
+const OMISSIBLE_DECORATION_CHAR = new RegExp(
+  String.raw`[\p{So}\p{M}\u{1F3FB}-\u{1F3FF}\u200B-\u200F\u202A-\u202E\u2060-\u206F\u{E0020}-\u{E007F}]`,
+  "u",
+);
+const EMOJI_PRESENTATION_MARKS = new Set(["\uFE0F", "\u20E3"]);
+const EMOJI_PRESENTATION_BASE = /\p{Emoji}/u;
+const NAME_IDENTITY_GRAPHEME = new RegExp(`[${NAME_IDENTITY_CHARS}]`, "u");
+const NAME_GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function wrapDerivedMentionPattern(parts: ReturnType<typeof deriveNameParts>): string {
+  const leading = parts.leading ? `(?:${parts.leading}${DECORATION_SPACING}|)` : "";
+  const trailing = parts.trailing
+    ? `(?:${DECORATION_SPACING}${parts.trailing}(?!${UNICODE_WORD_CHAR})|(?!${UNICODE_WORD_CHAR})(?!${DECORATION_SPACING}${parts.trailing}${UNICODE_WORD_CHAR}))`
+    : `(?!${UNICODE_WORD_CHAR})`;
+  return `(?:@|(?<!${UNICODE_WORD_CHAR}${leading}))${leading}${parts.core}${trailing}`;
+}
+
+function encodeOptionalJoiners(literal: string): string {
+  return literal
+    .split(/([\u200C\u200D]+)/u)
+    .filter(Boolean)
+    .map((part) => (JOINER_ONLY.test(part) ? `(?:${escapeRegExp(part)}|)` : escapeRegExp(part)))
+    .join("");
+}
+
+function escapeJoinerTolerantLiteral(literal: string): string {
+  if (!literal || JOINER_ONLY.test(literal)) {
+    return "";
+  }
+  return encodeOptionalJoiners(literal);
+}
+
+type NameUnit =
+  | { kind: "token"; literal: string }
+  | { kind: "separator"; literal: string }
+  | { kind: "decoration"; literal: string; spellings: string[]; spaced: boolean };
+
+function isEmojiPresentationGrapheme(grapheme: string): boolean {
+  const characters = Array.from(grapheme);
+  const first = characters[0];
+  return Boolean(
+    first &&
+    EMOJI_PRESENTATION_BASE.test(first) &&
+    characters.some((character) => EMOJI_PRESENTATION_MARKS.has(character)),
+  );
+}
+
+function isIdentityGrapheme(grapheme: string): boolean {
+  return NAME_IDENTITY_GRAPHEME.test(grapheme) && !isEmojiPresentationGrapheme(grapheme);
+}
+
+function isDecorationGrapheme(grapheme: string): boolean {
+  if (isEmojiPresentationGrapheme(grapheme)) {
+    return true;
+  }
+  return Array.from(grapheme).every(
+    (character) =>
+      /\s/u.test(character) ||
+      JOINER_RUN.test(character) ||
+      OMISSIBLE_DECORATION_CHAR.test(character),
+  );
+}
+
+function parseNameUnits(name: string): NameUnit[] {
+  const graphemes = Array.from(NAME_GRAPHEME_SEGMENTER.segment(name), (part) => part.segment);
+  const runs: Array<{ identity: boolean; literal: string }> = [];
+  for (const grapheme of graphemes) {
+    const identity = isIdentityGrapheme(grapheme);
+    const previous = runs.at(-1);
+    if (previous?.identity === identity) {
+      previous.literal += grapheme;
+    } else {
+      runs.push({ identity, literal: grapheme });
+    }
+  }
+  return runs.map((run) => {
+    if (run.identity) {
+      return { kind: "token", literal: run.literal };
+    }
+    const gapGraphemes = Array.from(
+      NAME_GRAPHEME_SEGMENTER.segment(run.literal),
+      (part) => part.segment,
+    );
+    if (!gapGraphemes.every(isDecorationGrapheme)) {
+      return { kind: "separator", literal: run.literal };
+    }
+    return {
+      kind: "decoration",
+      literal: run.literal,
+      spellings: gapGraphemes
+        .filter((grapheme) => !/^\s+$/u.test(grapheme) && !JOINER_ONLY.test(grapheme))
+        .map(escapeJoinerTolerantLiteral),
+      spaced: /\s/u.test(run.literal),
+    };
+  });
+}
+
+function encodeSeparator(unit: Extract<NameUnit, { kind: "separator" }>): string {
+  return unit.literal
+    .split(/(\s+|[\u200C\u200D]+)/u)
+    .filter(Boolean)
+    .map((piece) =>
+      /^\s+$/u.test(piece)
+        ? String.raw`\s+`
+        : JOINER_ONLY.test(piece)
+          ? encodeOptionalJoiners(piece)
+          : escapeRegExp(piece),
+    )
+    .join("");
+}
+
+function encodeEdgeDecorationLiteral(unit: NameUnit | undefined): string {
+  if (unit?.kind !== "decoration") {
+    return "";
+  }
+  const spelled = unit.spellings.join(OPTIONAL_JOINER_GAP);
+  if (!spelled) {
+    return encodeOptionalJoiners(unit.literal.replace(/[^\u200C\u200D]/gu, ""));
+  }
+  return spelled;
+}
+
+function encodeInteriorDecoration(unit: Extract<NameUnit, { kind: "decoration" }>): string {
+  const spelled = unit.spellings.join(DECORATION_SPACING);
+  if (!spelled) {
+    const joiners = encodeOptionalJoiners(unit.literal.replace(/[^\u200C\u200D]/gu, ""));
+    return unit.spaced ? String.raw`${joiners}\s${DECORATION_SPACING}` : joiners;
+  }
+  return `(?:${DECORATION_SPACING}${spelled}${DECORATION_SPACING}|\\s${unit.spaced ? "+" : "*"})`;
+}
+
+function deriveNameParts(name: string) {
+  const units = parseNameUnits(name);
+  if (!units.some((unit) => unit.kind === "token")) {
+    return { leading: "", core: escapeJoinerTolerantLiteral(name), trailing: "" };
+  }
+  const start = units[0]?.kind === "decoration" ? 1 : 0;
+  const end = units.at(-1)?.kind === "decoration" ? units.length - 1 : units.length;
+  let core = "";
+  for (const unit of units.slice(start, end)) {
+    core +=
+      unit.kind === "token"
+        ? escapeJoinerTolerantLiteral(unit.literal)
+        : unit.kind === "separator"
+          ? encodeSeparator(unit)
+          : encodeInteriorDecoration(unit);
+  }
+  return {
+    leading: encodeEdgeDecorationLiteral(units[0]),
+    core,
+    trailing: encodeEdgeDecorationLiteral(units.at(-1)),
+  };
+}
 
 function deriveMentionPatterns(identity?: { name?: string; emoji?: string }) {
   const patterns: string[] = [];
   const name = normalizeOptionalString(identity?.name);
-  if (name) {
-    const parts = name.split(/\s+/).filter(Boolean).map(escapeRegExp);
-    const re = parts.length ? parts.join(String.raw`\s+`) : escapeRegExp(name);
-    patterns.push(String.raw`\b@?${re}\b`);
+  const parts = name ? deriveNameParts(name) : undefined;
+  if (parts?.core) {
+    patterns.push(wrapDerivedMentionPattern(parts));
   }
   const emoji = normalizeOptionalString(identity?.emoji);
-  if (emoji) {
-    patterns.push(escapeRegExp(emoji));
+  const emojiPattern = emoji ? escapeJoinerTolerantLiteral(emoji) : "";
+  if (emojiPattern) {
+    patterns.push(emojiPattern);
   }
   return patterns;
 }
@@ -41,19 +203,6 @@ const mentionPatternWarningCache = new Set<string>();
 const MAX_MENTION_PATTERN_WARNING_KEYS = 512;
 const log = createSubsystemLogger("mentions");
 
-export const CURRENT_MESSAGE_MARKER = "[Current message - respond to this]";
-
-function normalizeMentionPattern(pattern: string): string {
-  if (!pattern.includes(BACKSPACE_CHAR)) {
-    return pattern;
-  }
-  return pattern.split(BACKSPACE_CHAR).join("\\b");
-}
-
-function normalizeMentionPatterns(patterns: string[]): string[] {
-  return patterns.map(normalizeMentionPattern);
-}
-
 function warnRejectedMentionPattern(
   pattern: string,
   flags: string,
@@ -63,29 +212,15 @@ function warnRejectedMentionPattern(
   if (mentionPatternWarningCache.has(key)) {
     return;
   }
-  mentionPatternWarningCache.add(key);
-  if (mentionPatternWarningCache.size > MAX_MENTION_PATTERN_WARNING_KEYS) {
+  if (mentionPatternWarningCache.size >= MAX_MENTION_PATTERN_WARNING_KEYS) {
     mentionPatternWarningCache.clear();
-    mentionPatternWarningCache.add(key);
   }
+  mentionPatternWarningCache.add(key);
   log.warn("Ignoring unsupported group mention pattern", {
     pattern,
     flags,
     reason,
   });
-}
-
-function cacheMentionRegexes(
-  cache: Map<string, RegExp[]>,
-  cacheKey: string,
-  regexes: RegExp[],
-): RegExp[] {
-  cache.set(cacheKey, regexes);
-  if (cache.size > MAX_MENTION_REGEX_COMPILE_CACHE_KEYS) {
-    cache.clear();
-    cache.set(cacheKey, regexes);
-  }
-  return [...regexes];
 }
 
 function compileMentionPatternsCached(params: {
@@ -97,39 +232,41 @@ function compileMentionPatternsCached(params: {
   if (params.patterns.length === 0) {
     return [];
   }
-  const cacheKey = `${params.flags}\u001e${params.patterns.join("\u001f")}`;
+  const patterns = params.patterns.map((pattern) => pattern.replaceAll(BACKSPACE_CHAR, "\\b"));
+  const cacheKey = `${params.flags}\u001e${patterns.join("\u001f")}`;
   const cached = params.cache.get(cacheKey);
   if (cached) {
     return [...cached];
   }
 
-  const compiled = compileConfigRegexes(params.patterns, params.flags);
+  const compiled = compileConfigRegexes(patterns, params.flags);
   if (params.warnRejected) {
     for (const rejected of compiled.rejected) {
       warnRejectedMentionPattern(rejected.pattern, rejected.flags, rejected.reason);
     }
   }
-  return cacheMentionRegexes(params.cache, cacheKey, compiled.regexes);
+  params.cache.set(cacheKey, compiled.regexes);
+  if (params.cache.size > MAX_MENTION_REGEX_COMPILE_CACHE_KEYS) {
+    params.cache.clear();
+    params.cache.set(cacheKey, compiled.regexes);
+  }
+  return [...compiled.regexes];
 }
 
-function resolveMentionPatterns(cfg: OpenClawConfig | undefined, agentId?: string): string[] {
+function resolveMentionPatterns(cfg: OpenClawConfig | undefined, agentId?: string) {
   if (!cfg) {
-    return [];
+    return { patterns: [], unicode: false };
   }
   const agentConfig = agentId ? resolveAgentConfig(cfg, agentId) : undefined;
-  const agentGroupChat = agentConfig?.groupChat;
-  if (agentGroupChat && Object.hasOwn(agentGroupChat, "mentionPatterns")) {
-    return agentGroupChat.mentionPatterns ?? [];
-  }
-  const globalGroupChat = cfg.messages?.groupChat;
-  if (globalGroupChat && Object.hasOwn(globalGroupChat, "mentionPatterns")) {
-    return globalGroupChat.mentionPatterns ?? [];
+  for (const groupChat of [agentConfig?.groupChat, cfg.messages?.groupChat]) {
+    if (groupChat && Object.hasOwn(groupChat, "mentionPatterns")) {
+      return { patterns: groupChat.mentionPatterns ?? [], unicode: false };
+    }
   }
   const derived = deriveMentionPatterns(agentConfig?.identity);
-  return derived.length > 0 ? derived : [];
+  return { patterns: derived, unicode: derived.length > 0 };
 }
 
-/** Builds mention regexes from config, agent identity, and channel policy. */
 export function buildMentionRegexes(
   cfg: OpenClawConfig | undefined,
   agentId?: string,
@@ -138,23 +275,21 @@ export function buildMentionRegexes(
   if (!resolveMentionPatternPolicy({ ...options, cfg, agentId }).enabled) {
     return [];
   }
-  const patterns = normalizeMentionPatterns(resolveMentionPatterns(cfg, agentId));
+  const resolved = resolveMentionPatterns(cfg, agentId);
   return compileMentionPatternsCached({
-    patterns,
-    flags: "i",
+    patterns: resolved.patterns,
+    flags: resolved.unicode ? "iu" : "i",
     cache: mentionMatchRegexCompileCache,
     warnRejected: true,
   });
 }
 
-/** Normalizes text before mention matching. */
 export function normalizeMentionText(text: string): string {
   return normalizeLowercaseStringOrEmpty(
     (text ?? "").replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f]/g, ""),
   );
 }
 
-/** Returns true when text matches one of the configured mention patterns. */
 export function matchesMentionPatterns(text: string, mentionRegexes: RegExp[]): boolean {
   if (mentionRegexes.length === 0) {
     return false;
@@ -163,7 +298,6 @@ export function matchesMentionPatterns(text: string, mentionRegexes: RegExp[]): 
   return mentionRegexes.some((re) => re.test(cleaned));
 }
 
-/** Combines regex mention matching with provider-native explicit mention metadata. */
 export function matchesMentionWithExplicit(params: {
   text: string;
   mentionRegexes: RegExp[];
@@ -173,37 +307,30 @@ export function matchesMentionWithExplicit(params: {
   const cleaned = normalizeMentionText(params.text ?? "");
   const explicit = params.explicit?.isExplicitlyMentioned === true;
 
-  // Check transcript if text is empty and transcript is provided
   const transcriptCleaned = params.transcript ? normalizeMentionText(params.transcript) : "";
   const textToCheck = cleaned || transcriptCleaned;
 
   return explicit || params.mentionRegexes.some((re) => re.test(textToCheck));
 }
 
-/** Removes structural prompt prefixes before mention stripping. */
 export function stripStructuralPrefixes(text: string): string {
   if (!text) {
     return "";
   }
-  // Ignore wrapper labels, timestamps, and sender prefixes so directive-only
-  // detection still works in group batches that include history/context.
-  const afterMarker = text.includes(CURRENT_MESSAGE_MARKER)
-    ? text.slice(text.indexOf(CURRENT_MESSAGE_MARKER) + CURRENT_MESSAGE_MARKER.length).trimStart()
-    : text;
-  const afterEnvelope = afterMarker.replace(/\[[^\]]+\]\s*/g, "");
+  if (
+    text.trimStart().startsWith(HISTORY_CONTEXT_MARKER) ||
+    text.trimStart().startsWith(RECENT_HISTORY_CONTEXT_MARKER)
+  ) {
+    return text.trim();
+  }
+  const afterEnvelope = text.replace(/^(?:[ \t]*\[[^\]\n]+\][ \t]*)+/, "");
   const senderPrefixPattern =
-    afterEnvelope === afterMarker
-      ? /^[ \t]*(?!\/)[^\n:]{1,120}:\s+/gm
-      : /^[ \t]*[^\n:]{1,120}:\s+/gm;
+    afterEnvelope === text ? /^[ \t]*(?!\/)[^\n:]{1,120}:\s+/gm : /^[ \t]*[^\n:]{1,120}:\s+/gm;
 
   const stripped = afterEnvelope.replace(senderPrefixPattern, "").replace(/\\n/g, " ").trim();
-  if (stripped.startsWith("/")) {
-    return stripped.replace(/[ \t]+/g, " ");
-  }
-  return stripped.replace(/\s+/g, " ");
+  return stripped.replace(stripped.startsWith("/") ? /[ \t]+/g : /\s+/g, " ");
 }
 
-/** Removes bot mentions from command text before command normalization. */
 export function stripMentions(
   text: string,
   ctx: MsgContext,
@@ -216,26 +343,29 @@ export function stripMentions(
     (normalizeOptionalLowercaseString(ctx.Provider) as ChannelId | undefined) ??
     null;
   const providerMentions = providerId
-    ? (getLoadedChannelPluginById(providerId) as ChannelPlugin | undefined)?.mentions
+    ? getLoadedChannelPluginById(providerId)?.mentions
     : undefined;
+  const resolvedPatterns = resolveMentionPatterns(cfg, agentId);
   const configRegexes = compileMentionPatternsCached({
-    patterns: normalizeMentionPatterns(resolveMentionPatterns(cfg, agentId)),
-    flags: "gi",
+    patterns: resolvedPatterns.patterns,
+    flags: resolvedPatterns.unicode ? "giu" : "gi",
     cache: mentionStripRegexCompileCache,
     warnRejected: true,
   });
   const providerRegexes =
     providerMentions?.stripRegexes?.({ ctx, cfg, agentId }) ??
     compileMentionPatternsCached({
-      patterns: normalizeMentionPatterns(
-        providerMentions?.stripPatterns?.({ ctx, cfg, agentId }) ?? [],
-      ),
+      patterns: providerMentions?.stripPatterns?.({ ctx, cfg, agentId }) ?? [],
       flags: "gi",
       cache: mentionStripRegexCompileCache,
       warnRejected: false,
     });
   for (const re of [...configRegexes, ...providerRegexes]) {
-    result = result.replace(re, " ");
+    result = result.replace(new RegExp(`(?:${re.source})(?:!(?=\\s|$))?`, re.flags), (match) =>
+      // A bang separated from the mention by whitespace the pattern itself
+      // consumed is a separately written command, not mention punctuation.
+      match.endsWith("!") && /\s!$/.test(match) ? " !" : " ",
+    );
   }
   if (providerMentions?.stripMentions) {
     result = providerMentions.stripMentions({
@@ -245,7 +375,7 @@ export function stripMentions(
       agentId,
     });
   }
-  // Generic mention patterns like @123456789 or plain digits
-  result = result.replace(/@[0-9+]{5,}/g, " ");
-  return result.replace(/\s+/g, " ").trim();
+  result = result.replace(/@[0-9+]{5,}(?:!(?=\s|$))?/g, " ");
+  const stripped = result.trim();
+  return stripped.startsWith("/") ? stripped : stripped.replace(/\s+/g, " ");
 }

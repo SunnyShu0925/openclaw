@@ -1,26 +1,22 @@
-/**
- * Dynamic tool profile rules for Codex app-server tool loading and filtering.
- */
 import type {
   CodexAppServerConnectionClass,
   CodexDynamicToolsLoading,
   CodexPluginConfig,
-} from "./config.js";
+} from "./config-contracts.js";
 
-/** Tool names owned by Codex app-server and normally excluded from OpenClaw dynamic tools. */
-export const CODEX_APP_SERVER_OWNED_DYNAMIC_TOOL_EXCLUDES = [
-  "read",
-  "write",
-  "edit",
-  "apply_patch",
-  "exec",
-  "process",
-  "update_plan",
-  "tool_call",
-  "tool_describe",
-  "tool_search",
-  "tool_search_code",
-] as const;
+const CODEX_NATIVE_TOOLS = new Map<string, "workspace" | "shell" | "always">([
+  ["read", "workspace"],
+  ["write", "workspace"],
+  ["edit", "workspace"],
+  ["apply_patch", "workspace"],
+  ["exec", "shell"],
+  ["process", "shell"],
+  ["update_plan", "always"],
+  ["tool_call", "always"],
+  ["dispatch_action", "always"],
+  ["tool_describe", "always"],
+  ["tool_search", "always"],
+]);
 
 const DYNAMIC_TOOL_NAME_ALIASES: Record<string, string> = {
   bash: "exec",
@@ -32,13 +28,30 @@ type CodexDynamicToolProfileEnv = {
   OPENCLAW_QA_FORCE_RUNTIME?: string;
 };
 
-/** Normalizes OpenClaw/Codex tool names before filtering and allowlist checks. */
 export function normalizeCodexDynamicToolName(name: string): string {
   const normalized = name.trim().toLowerCase();
   return DYNAMIC_TOOL_NAME_ALIASES[normalized] ?? normalized;
 }
 
-/** Returns true for private QA runs that force the Codex runtime profile. */
+export function isSystemAgentOnlyCodexDynamicToolAllowlist(
+  toolsAllow: readonly string[] | undefined,
+): boolean {
+  return (
+    toolsAllow?.length === 1 && normalizeCodexDynamicToolName(toolsAllow[0] ?? "") === "openclaw"
+  );
+}
+
+export function isMessageOnlyCodexSourceReply(params: {
+  toolsAllow?: readonly string[];
+  sourceReplyDeliveryMode?: string;
+}): boolean {
+  return (
+    params.sourceReplyDeliveryMode === "message_tool_only" &&
+    params.toolsAllow?.length === 1 &&
+    normalizeCodexDynamicToolName(params.toolsAllow[0] ?? "") === "message"
+  );
+}
+
 export function isForcedPrivateQaCodexRuntime(
   env: CodexDynamicToolProfileEnv = process.env,
 ): boolean {
@@ -48,7 +61,6 @@ export function isForcedPrivateQaCodexRuntime(
   );
 }
 
-/** Resolves whether dynamic tools load directly or through Codex tool search. */
 export function resolveCodexDynamicToolsLoading(
   config: Pick<CodexPluginConfig, "codexDynamicToolsLoading">,
   env: CodexDynamicToolProfileEnv = process.env,
@@ -58,58 +70,50 @@ export function resolveCodexDynamicToolsLoading(
     : (config.codexDynamicToolsLoading ?? "searchable");
 }
 
-function normalizeCodexModelId(modelId: string | undefined): string {
-  const normalized = modelId?.trim().toLowerCase();
-  if (!normalized) {
-    return "";
-  }
-  return normalized.includes("/") ? normalized.split("/").at(-1)! : normalized;
+function shouldDisableCodexToolSearchForModel(modelId: string | undefined): boolean {
+  return modelId?.trim().toLowerCase().split("/").at(-1) === "gpt-5.4-nano";
 }
 
-/** Returns true when model behavior requires direct dynamic-tool registration. */
-export function shouldUseDirectCodexDynamicToolsForModel(modelId: string | undefined): boolean {
-  return shouldDisableCodexToolSearchForModel(modelId);
-}
-
-/** Returns true for models whose tool-search path is unsupported or inefficient. */
-export function shouldDisableCodexToolSearchForModel(modelId: string | undefined): boolean {
-  return normalizeCodexModelId(modelId) === "gpt-5.4-nano";
-}
-
-/** Resolves dynamic-tool loading after applying model-specific restrictions. */
-export function resolveCodexDynamicToolsLoadingForModel(
+export function resolveCodexDynamicToolsLoadingForRuntime(
   config: Pick<CodexPluginConfig, "codexDynamicToolsLoading">,
   modelId: string | undefined,
-  env: CodexDynamicToolProfileEnv = process.env,
+  options: {
+    connectionClass?: CodexAppServerConnectionClass;
+    nativeToolSurfaceEnabled?: boolean;
+  } = {},
 ): CodexDynamicToolsLoading {
-  const loading = resolveCodexDynamicToolsLoading(config, env);
-  return loading === "searchable" && shouldUseDirectCodexDynamicToolsForModel(modelId)
+  const loading = resolveCodexDynamicToolsLoading(config);
+  return loading === "searchable" &&
+    (options.nativeToolSurfaceEnabled === false ||
+      shouldDisableCodexToolSearchForModel(modelId) ||
+      options.connectionClass === "remote")
     ? "direct"
     : loading;
 }
 
-/** Resolves dynamic-tool loading for the app-server connection that will execute the turn. */
-export function resolveCodexDynamicToolsLoadingForRuntime(
-  config: Pick<CodexPluginConfig, "codexDynamicToolsLoading">,
-  modelId: string | undefined,
-  options: { connectionClass?: CodexAppServerConnectionClass } = {},
-  env: CodexDynamicToolProfileEnv = process.env,
-): CodexDynamicToolsLoading {
-  const loading = resolveCodexDynamicToolsLoadingForModel(config, modelId, env);
-  return loading === "searchable" && options.connectionClass === "remote" ? "direct" : loading;
-}
-
-/** Filters OpenClaw tools that Codex owns natively or config explicitly excludes. */
-export function filterCodexDynamicTools<T extends { name: string }>(
-  tools: T[],
+export function codexDynamicToolExclusions(
   config: Pick<CodexPluginConfig, "codexDynamicToolsExclude">,
-  env: CodexDynamicToolProfileEnv = process.env,
-): T[] {
+  options: {
+    disabledNativeSurface?: { preserveShell: boolean };
+  } = {},
+): Set<string> {
+  const { disabledNativeSurface } = options;
   const excludes = new Set<string>();
-  if (!isForcedPrivateQaCodexRuntime(env)) {
-    for (const name of CODEX_APP_SERVER_OWNED_DYNAMIC_TOOL_EXCLUDES) {
-      excludes.add(name);
+  const privateQa = isForcedPrivateQaCodexRuntime();
+  for (const [name, replacement] of CODEX_NATIVE_TOOLS) {
+    if (privateQa) {
+      if (name === "apply_patch") {
+        excludes.add(name);
+      }
+      continue;
     }
+    if (
+      (replacement === "workspace" && disabledNativeSurface) ||
+      (replacement === "shell" && disabledNativeSurface?.preserveShell)
+    ) {
+      continue;
+    }
+    excludes.add(name);
   }
   for (const name of config.codexDynamicToolsExclude ?? []) {
     const trimmed = normalizeCodexDynamicToolName(name);
@@ -117,7 +121,5 @@ export function filterCodexDynamicTools<T extends { name: string }>(
       excludes.add(trimmed);
     }
   }
-  return excludes.size === 0
-    ? tools
-    : tools.filter((tool) => !excludes.has(normalizeCodexDynamicToolName(tool.name)));
+  return excludes;
 }

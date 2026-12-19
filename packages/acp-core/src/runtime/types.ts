@@ -1,9 +1,7 @@
-// ACP Core type module defines shared TypeScript contracts.
 export type AcpRuntimePromptMode = "prompt" | "steer";
 
 export type AcpRuntimeSessionMode = "persistent" | "oneshot";
 
-/** Runtime update tags emitted by ACP adapters; unknown backend tags are passed through. */
 export type AcpSessionUpdateTag =
   | "agent_message_chunk"
   | "agent_thought_chunk"
@@ -15,35 +13,37 @@ export type AcpSessionUpdateTag =
   | "config_option_update"
   | "session_info_update"
   | "plan"
+  | "compaction_update"
+  | "compaction_summary_chunk"
   | (string & {});
 
 export type AcpRuntimeControl = "session/set_mode" | "session/set_config_option" | "session/status";
 
-/** Stable handle returned by ensureSession and passed back into all ACP runtime operations. */
 export type AcpRuntimeHandle = {
+  lastRequestId?: string | null;
   sessionKey: string;
+  agentId?: string;
   backend: string;
   runtimeSessionName: string;
-  /** Effective runtime working directory for this ACP session, if exposed by adapter/runtime. */
   cwd?: string;
-  /** Backend-local record identifier, if exposed by adapter/runtime (for example acpx record id). */
   acpxRecordId?: string;
-  /** Backend-level ACP session identifier, if exposed by adapter/runtime. */
   backendSessionId?: string;
-  /** Upstream harness session identifier, if exposed by adapter/runtime. */
   agentSessionId?: string;
+  appliedModel?: { kind: "applied"; model: string } | { kind: "dropped" };
+  appliedThinking?: { kind: "applied"; thinking: string } | { kind: "dropped" };
 };
 
 export type AcpRuntimeEnsureInput = {
   sessionKey: string;
+  agentId?: string;
+  persistedHandle?: AcpRuntimeHandle;
   agent: string;
   mode: AcpRuntimeSessionMode;
-  /** Backend or agent session id to resume when reopening an existing conversation. */
   resumeSessionId?: string;
-  /** Optional runtime model override that must be available during session creation. */
   model?: string;
-  /** Optional runtime thinking/reasoning override that must be available during session creation. */
+  modelExplicit?: boolean;
   thinking?: string;
+  thinkingExplicit?: boolean;
   cwd?: string;
   env?: Record<string, string>;
 };
@@ -53,7 +53,84 @@ export type AcpRuntimeTurnAttachment = {
   data: string;
 };
 
-/** Per-turn payload delivered to ACP adapters. */
+export type AcpJsonRpcId = string | number | null;
+
+export type AcpElicitationMeta = Record<string, unknown> | null;
+
+export type AcpElicitationRequest = {
+  mode: string;
+  message: string;
+  [key: string]: unknown;
+};
+
+export type AcpElicitationContentValue = string | number | boolean | string[];
+
+export type AcpElicitationResponse =
+  | {
+      action: "accept";
+      content?: Record<string, AcpElicitationContentValue> | null;
+      _meta?: AcpElicitationMeta;
+    }
+  | { action: "decline"; _meta?: AcpElicitationMeta }
+  | { action: "cancel"; _meta?: AcpElicitationMeta };
+
+export type AcpElicitationContext = {
+  requestId: AcpJsonRpcId;
+  signal: AbortSignal;
+};
+
+export type AcpElicitationHandler = (
+  request: AcpElicitationRequest,
+  context: AcpElicitationContext,
+) => Promise<AcpElicitationResponse>;
+
+export type AcpRuntimeApprovalRequest = {
+  title: string;
+  description: string;
+  detail?: string;
+  warning?: string;
+  toolName: string;
+  toolCallId?: string;
+  canAllow: boolean;
+  signal: AbortSignal;
+};
+
+export type AcpRuntimeApprovalOutcome =
+  | { decision: "allow" | "deny" }
+  | { decision: null; reason: "no-route" | "expired" | "cancelled" | "unavailable" };
+
+export type AcpRuntimeTurnApprovals = {
+  request: (request: AcpRuntimeApprovalRequest) => Promise<AcpRuntimeApprovalOutcome>;
+};
+
+/** Which OpenClaw tool selection the backend needs for this turn. */
+export type AcpRuntimeToolLoopbackRequest = Readonly<{
+  tools: "plugin" | "openclaw";
+}>;
+
+/**
+ * One per-turn OpenClaw MCP server bound to this exact backend attempt. Core
+ * owns its grant and closes it when the attempt ends. `stdio` reaches the same
+ * server for agents without HTTP MCP.
+ */
+export type AcpRuntimeToolLoopback = Readonly<{
+  url: string;
+  headers: Readonly<Record<string, string>>;
+  stdio: Readonly<{
+    command: string;
+    args: readonly string[];
+    env: Readonly<Record<string, string>>;
+  }>;
+  toolNames: readonly string[];
+}>;
+
+export type AcpRuntimeTurnHost = Readonly<{
+  approvals?: AcpRuntimeTurnApprovals;
+  openToolLoopback?: (
+    request: AcpRuntimeToolLoopbackRequest,
+  ) => Promise<AcpRuntimeToolLoopback | undefined>;
+}>;
+
 export type AcpRuntimeTurnInput = {
   handle: AcpRuntimeHandle;
   text: string;
@@ -61,24 +138,29 @@ export type AcpRuntimeTurnInput = {
   mode: AcpRuntimePromptMode;
   requestId: string;
   signal?: AbortSignal;
+  onElicitation?: AcpElicitationHandler;
+  host?: AcpRuntimeTurnHost;
 };
 
 export type AcpRuntimeCapabilities = {
   controls: AcpRuntimeControl[];
-  /**
-   * Optional backend-advertised option keys for session/set_config_option.
-   * Empty/undefined means "backend accepts keys, but did not advertise a strict list".
-   */
   configOptionKeys?: string[];
 };
 
+export type AcpRuntimeConfigOptionResult = {
+  configOptions: Array<{
+    id: string;
+    category?: string | null;
+    currentValue: string | boolean;
+    options?: Array<{ value: string }> | Array<{ options: Array<{ value: string }> }>;
+  }>;
+};
+
 export type AcpRuntimeStatus = {
+  lastRequestId?: string;
   summary?: string;
-  /** Backend-local record identifier, if exposed by adapter/runtime. */
   acpxRecordId?: string;
-  /** Backend-level ACP session identifier, if known at status time. */
   backendSessionId?: string;
-  /** Upstream harness session identifier, if known at status time. */
   agentSessionId?: string;
   details?: Record<string, unknown>;
 };
@@ -91,7 +173,6 @@ export type AcpRuntimeDoctorReport = {
   details?: string[];
 };
 
-/** Streaming event union produced by ACP adapters while a turn is running. */
 export type AcpRuntimeEvent =
   | {
       type: "text_delta";
@@ -105,6 +186,12 @@ export type AcpRuntimeEvent =
       tag?: AcpSessionUpdateTag;
       used?: number;
       size?: number;
+      compaction?: {
+        compactionId: string;
+        status?: string;
+        summary?: string;
+        error?: string;
+      };
     }
   | {
       type: "tool_call";
@@ -113,18 +200,24 @@ export type AcpRuntimeEvent =
       toolCallId?: string;
       status?: string;
       title?: string;
+      kind?:
+        | "read"
+        | "edit"
+        | "delete"
+        | "move"
+        | "search"
+        | "execute"
+        | "fetch"
+        | "switch_mode"
+        | "think"
+        | "other";
     }
   | {
       type: "done";
+      status?: "completed" | "cancelled";
       stopReason?: string;
     }
-  | {
-      type: "error";
-      message: string;
-      code?: string;
-      detailCode?: string;
-      retryable?: boolean;
-    };
+  | ({ type: "error" } & AcpRuntimeTurnResultError);
 
 export type AcpRuntimeTurnResultError = {
   message: string;
@@ -133,7 +226,6 @@ export type AcpRuntimeTurnResultError = {
   retryable?: boolean;
 };
 
-/** Terminal turn result, separated from the live event stream for reliable failure handling. */
 export type AcpRuntimeTurnResult =
   | {
       status: "completed";
@@ -150,23 +242,17 @@ export type AcpRuntimeTurnResult =
 
 export interface AcpRuntimeTurn {
   readonly requestId: string;
+  readonly promptStarted?: Promise<void>;
   readonly events: AsyncIterable<AcpRuntimeEvent>;
   readonly result: Promise<AcpRuntimeTurnResult>;
-  /** Requests backend cancellation while keeping result/error reporting adapter-owned. */
   cancel(input?: { reason?: string }): Promise<void>;
-  /** Closes the event stream when the caller stops listening before terminal result. */
   closeStream(input?: { reason?: string }): Promise<void>;
 }
 
-/** ACP adapter contract implemented by backend plugins and consumed by gateway/session flows. */
 export interface AcpRuntime {
+  readonly ownerAwareSessions?: 1;
   ensureSession(input: AcpRuntimeEnsureInput): Promise<AcpRuntimeHandle>;
 
-  /**
-   * Preferred turn API. Live events are streamed separately from the terminal
-   * result so adapters can report failures without relying on legacy done/error
-   * events in the stream.
-   */
   startTurn?(input: AcpRuntimeTurnInput): AcpRuntimeTurn;
 
   runTurn(input: AcpRuntimeTurnInput): AsyncIterable<AcpRuntimeEvent>;
@@ -179,25 +265,26 @@ export interface AcpRuntime {
 
   setMode?(input: { handle: AcpRuntimeHandle; mode: string }): Promise<void>;
 
-  setConfigOption?(input: { handle: AcpRuntimeHandle; key: string; value: string }): Promise<void>;
+  setConfigOption?(input: {
+    handle: AcpRuntimeHandle;
+    key: string;
+    value: string;
+    retainConnection?: boolean;
+  }): Promise<AcpRuntimeConfigOptionResult | void>;
 
   doctor?(): Promise<AcpRuntimeDoctorReport>;
 
-  /**
-   * Prepare the next ensureSession for this session key to start fresh instead
-   * of reopening backend-owned persistent state.
-   */
-  prepareFreshSession?(input: { sessionKey: string }): Promise<void>;
+  prepareFreshSession?(input: {
+    sessionKey: string;
+    agentId?: string;
+    persistedHandle?: AcpRuntimeHandle;
+  }): Promise<void>;
 
   cancel(input: { handle: AcpRuntimeHandle; reason?: string }): Promise<void>;
 
   close(input: {
     handle: AcpRuntimeHandle;
     reason: string;
-    /**
-     * Discard backend-owned persistent session state so the next ensureSession
-     * starts fresh instead of reopening the same conversation.
-     */
     discardPersistentState?: boolean;
   }): Promise<void>;
 }

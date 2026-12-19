@@ -1,167 +1,413 @@
-/**
- * Gateway server model catalog tests.
- */
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { createDeferred } from "../test-utils/deferred.js";
-import type { GatewayModelChoice } from "./server-model-catalog.js";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { buildAuthHealthSummary } from "../agents/auth-health.js";
+import type { ModelCatalogSnapshot } from "../agents/model-catalog.types.js";
+import { preparePublishedModelCatalogOwnerIdentity } from "../agents/prepared-model-catalog-owner.js";
+import type { PublishedModelCatalogOwnerCandidate } from "../agents/prepared-model-catalog.types.js";
+import { bindPreparedModelRuntimeAuth } from "../agents/prepared-model-runtime-auth.js";
 import {
-  resetModelCatalogCacheForTest,
-  loadGatewayModelCatalog,
-  markGatewayModelCatalogStaleForReload,
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import * as currentPluginMetadata from "../plugins/current-plugin-metadata-state.js";
+import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
+import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
+import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
+import type { GatewayClient } from "./server-methods/types.js";
+import {
+  loadDeferredCatalog,
+  registerGatewayModelCatalogPrivateAccess,
+} from "./server-model-catalog-auth.js";
+import {
+  createPreparedGatewayModelCatalog,
+  readPreparedGatewayModelCatalogMetadata,
+  readPreparedGatewaySessionRowPolicy,
+} from "./server-model-catalog-view.js";
+import {
+  loadGatewayModelCatalogSnapshot,
+  loadPreparedGatewayModelCatalogSnapshot,
 } from "./server-model-catalog.js";
+import { gatewayConnect } from "./server/client-fixtures.test-support.js";
+import { readSessionRowModelFacts } from "./session-row-model-facts.js";
+import { createSessionRowProjectionFixture } from "./session-row-projection.test-support.js";
+import { listProjectedSessions } from "./session-utils-list.js";
+import { buildSessionListRowMetadataContext } from "./session-utils-projection.js";
 
-type LoadModelCatalogForTest = NonNullable<
-  NonNullable<Parameters<typeof loadGatewayModelCatalog>[0]>["loadModelCatalog"]
->;
+const agentDir = "/tmp/gateway-agent";
+const workspaceDir = "/tmp/gateway-workspace";
+const snapshot: ModelCatalogSnapshot = {
+  entries: [{ provider: "openai", id: "gpt-5.5", name: "GPT-5.5" }],
+  routeVariants: [],
+};
 
-function model(id: string): GatewayModelChoice {
-  return { id, name: id, provider: "openai" } as GatewayModelChoice;
+function ownerConfig(agentId = "main", extra: OpenClawConfig = {}): OpenClawConfig {
+  return {
+    ...extra,
+    agents: { ...extra.agents, entries: { [agentId]: { agentDir, workspace: workspaceDir } } },
+  };
 }
 
-const getConfig = () => ({}) as OpenClawConfig;
+function ownerSnapshot(
+  config: OpenClawConfig = ownerConfig(),
+  agentId?: string,
+): PublishedModelCatalogOwnerCandidate {
+  return {
+    catalogOwner: preparePublishedModelCatalogOwnerIdentity({ config, agentId, agentDir }),
+    ...(agentId ? { agentId } : {}),
+    agentDir,
+    config,
+    observationConfig: config,
+    isCurrent: () => true,
+    authModes: {},
+    authStore: { version: 1, profiles: {} },
+    metadataSnapshot: { index: { plugins: [] }, plugins: [] } as never,
+    modelCatalog: snapshot,
+  };
+}
 
-function createRefreshingCatalogLoader(
-  firstCatalog: GatewayModelChoice[],
-  secondCatalog: GatewayModelChoice[],
+function catalogLoaders(candidate: PublishedModelCatalogOwnerCandidate) {
+  const params = {
+    getConfig: () => candidate.config,
+    loadPublishedPreparedModelCatalogOwnerSnapshot: vi.fn(async () => candidate),
+  };
+  const publicLoader = vi.fn(() => loadGatewayModelCatalogSnapshot(params));
+  registerGatewayModelCatalogPrivateAccess(publicLoader, {
+    loadDeferred: (options) => loadPreparedGatewayModelCatalogSnapshot({ ...params, ...options }),
+    readPrepared: async () => undefined,
+  });
+  return { params, publicLoader };
+}
+
+function rowFacts(
+  entry: Parameters<typeof readSessionRowModelFacts>[0]["entry"],
+  catalog: ReturnType<typeof createPreparedGatewayModelCatalog>,
+  extra: Partial<Parameters<typeof readSessionRowModelFacts>[0]> = {},
 ) {
-  return vi
-    .fn<LoadModelCatalogForTest>()
-    .mockResolvedValueOnce(firstCatalog)
-    .mockResolvedValueOnce(secondCatalog);
+  return readSessionRowModelFacts({
+    cfg: ownerConfig(),
+    key: "agent:main:prepared-catalog",
+    agentId: "main",
+    entry,
+    source: { entry, readSourceEntry: () => undefined },
+    rowContext: buildSessionListRowMetadataContext({ now: 1 }),
+    modelCatalog: new Map([["main", catalog]]),
+    lightweightListRow: true,
+    ...extra,
+  });
 }
 
-async function expectCatalog(
-  loadModelCatalog: LoadModelCatalogForTest,
-  catalog: GatewayModelChoice[],
-  readOnly = true,
-) {
-  await expect(
-    loadGatewayModelCatalog({
-      getConfig,
-      loadModelCatalog,
-      ...(readOnly ? {} : { readOnly: false }),
-    }),
-  ).resolves.toBe(catalog);
-}
+describe("gateway prepared model catalog", () => {
+  it("omits row comparison work for display reads while retaining eager projection snapshots", () => {
+    let reads = 0;
+    let contextTokens = 8_192;
+    const entry = {
+      provider: "fixture",
+      id: "model",
+      name: "Model",
+      get contextTokens() {
+        reads++;
+        return contextTokens;
+      },
+    };
+    const input = {
+      entries: [entry],
+      routeVariants: [entry],
+      pluginRegistry: createEmptyPluginRegistry(),
+      metadataSnapshot: createPluginMetadataSnapshotFixture(),
+    };
+    const display = createPreparedGatewayModelCatalog({
+      ...input,
+      includeSessionRowPolicy: false,
+    });
+    expect(reads).toBe(0);
+    expect(display.entries).toBe(input.entries);
+    expect(display.routeVariants).toBe(input.routeVariants);
+    expect(display.pluginRegistry).toBe(input.pluginRegistry);
+    expect(readPreparedGatewayModelCatalogMetadata(display)).toBe(input.metadataSnapshot);
+    expect(readPreparedGatewaySessionRowPolicy(display)).toBeUndefined();
 
-async function markStaleAndExpectPreviousCatalog(
-  loadModelCatalog: LoadModelCatalogForTest,
-  catalog: GatewayModelChoice[],
-) {
-  markGatewayModelCatalogStaleForReload();
-  await expectCatalog(loadModelCatalog, catalog);
-  await vi.waitFor(() => expect(loadModelCatalog).toHaveBeenCalledTimes(2));
-}
-
-describe("loadGatewayModelCatalog", () => {
-  beforeEach(async () => {
-    await resetModelCatalogCacheForTest();
+    const projection = createPreparedGatewayModelCatalog(input);
+    contextTokens = 16_384;
+    expect(readPreparedGatewaySessionRowPolicy(projection)).toMatchObject({
+      entries: [{ data: { contextTokens: 8_192 } }],
+      routeVariants: [{ data: { contextTokens: 8_192 } }],
+    });
   });
 
-  it("caches the first successful catalog until reload marks it stale", async () => {
-    const catalog = [model("gpt-5.4")];
-    const loadModelCatalog = vi.fn(async () => catalog);
-
-    await expect(loadGatewayModelCatalog({ getConfig, loadModelCatalog })).resolves.toBe(catalog);
-    await expect(loadGatewayModelCatalog({ getConfig, loadModelCatalog })).resolves.toBe(catalog);
-
-    expect(loadModelCatalog).toHaveBeenCalledTimes(1);
-    expect(loadModelCatalog).toHaveBeenCalledWith({ config: getConfig(), readOnly: true });
+  it("keeps a prepared metadata miss separate from the current runtime generation", async () => {
+    const currentMetadata = createPluginMetadataSnapshotFixture({
+      plugins: [
+        {
+          id: "ambient-provider",
+          providers: ["custom"],
+          cliBackends: ["catalog-generation-cli"],
+          modelIdNormalization: { providers: { custom: { aliases: { latest: "foreign" } } } },
+        },
+      ],
+    });
+    const absent = createPreparedGatewayModelCatalog({ entries: [] });
+    const current = createPreparedGatewayModelCatalog({
+      entries: [],
+      metadataSnapshot: currentMetadata,
+    });
+    withPluginRuntimeGenerationScope({ metadataSnapshot: currentMetadata }, () => {
+      const entry = {
+        sessionId: "prepared-catalog",
+        updatedAt: 1,
+        providerOverride: "custom",
+        modelOverride: "latest",
+      };
+      const facts = rowFacts(entry, absent, { preparedModelMetadata: currentMetadata });
+      expect(facts.selectedModel).toMatchObject({ provider: "custom", model: "latest" });
+      const cliEntry = {
+        ...entry,
+        providerOverride: "catalog-generation-cli",
+        modelOverride: "custom/shared-model",
+        modelOverrideRouteResolution: "resolved" as const,
+      };
+      const rowContext = buildSessionListRowMetadataContext({ now: 1 });
+      for (const catalog of [absent, current, absent]) {
+        const cliFacts = rowFacts(cliEntry, catalog, {
+          rowContext,
+          key: "agent:main:prepared-cli",
+        });
+        expect(cliFacts.rowModelIdentity).toEqual(
+          catalog === absent
+            ? { provider: "catalog-generation-cli", model: "custom/shared-model" }
+            : { provider: "custom", model: "shared-model" },
+        );
+      }
+    });
+    const cfg = ownerConfig("main", {
+      agents: { defaults: { model: "custom/latest" } },
+      gateway: {
+        roles: {
+          default: "reader",
+          definitions: {
+            reader: {
+              agents: ["main"],
+              scopes: ["operator.read"],
+              sessions: { others: "view" },
+              modelPolicy: { sourceAgent: "main", allow: ["custom/*"] },
+            },
+          },
+        },
+      },
+    });
+    const client: GatewayClient = {
+      connect: gatewayConnect(["operator.read"]),
+      internal: { operatorRoleActor: { kind: "operator", profileId: "reader" } },
+      preparedSessionProfile: { profileId: "reader", aliases: new Set(["reader"]), role: null },
+    };
+    const ambient = vi
+      .spyOn(currentPluginMetadata, "getGatewayPluginMetadataSnapshot")
+      .mockReturnValue(currentMetadata);
+    try {
+      for (const [catalog, model] of [
+        [absent, "latest"],
+        [current, "foreign"],
+      ] as const) {
+        const projection = createSessionRowProjectionFixture({
+          cfg,
+          store: {},
+          modelCatalog: new Map([["main", catalog]]),
+        });
+        try {
+          const result = await listProjectedSessions({
+            projection,
+            client,
+            opts: { agentId: "main" },
+          });
+          expect(result.defaults).toMatchObject({ modelProvider: "custom", model });
+        } finally {
+          projection.dispose();
+        }
+      }
+    } finally {
+      ambient.mockRestore();
+    }
   });
 
-  it("keeps read-only and full catalog caches separate", async () => {
-    const readOnlyCatalog = [model("configured-only")];
-    const fullCatalog = [model("configured-only"), model("browse-only")];
-    const loadModelCatalog = vi.fn<LoadModelCatalogForTest>(async (params) =>
-      params.readOnly === false ? fullCatalog : readOnlyCatalog,
-    );
+  it.each([
+    ["wrong directory", "main", "/tmp/wrong-agent", "unique", false],
+    ["unknown explicit id", "missing", agentDir, "unique", false],
+    ["explicit empty roster", "main", agentDir, "empty", false],
+    ["shared directory without id", undefined, agentDir, "shared", false],
+    ["explicit shared-directory id", "WORKER", agentDir, "shared", true],
+    ["unique directory without id", undefined, agentDir, "unique", true],
+  ] as const)(
+    "preserves prepared binding validation: %s",
+    async (_name, agentId, requestedDir, roster, bound) => {
+      const config = ownerConfig();
+      const shared = roster === "shared";
+      if (roster === "empty") {
+        config.agents = { entries: {} };
+      } else if (shared) {
+        config.agents!.entries!.worker = {
+          agentDir: requestedDir,
+          workspace: "/tmp/worker-workspace",
+        };
+      }
+      const input = { config, agentId, agentDir: requestedDir };
+      const candidate = {
+        ...ownerSnapshot(config),
+        ...input,
+        catalogOwner: preparePublishedModelCatalogOwnerIdentity(input),
+      };
+      const project = loadGatewayModelCatalogSnapshot(catalogLoaders(candidate).params);
+      if (!bound) {
+        await expect(project).rejects.toMatchObject({
+          name: "PublishedModelCatalogOwnerResolutionError",
+        });
+        return;
+      }
+      const expected = {
+        agentId: shared ? "worker" : "main",
+        workspaceDir: shared ? "/tmp/worker-workspace" : workspaceDir,
+      };
+      await expect(project).resolves.toMatchObject(expected);
+    },
+  );
 
-    await expect(loadGatewayModelCatalog({ getConfig, loadModelCatalog })).resolves.toBe(
-      readOnlyCatalog,
+  it("rejects a bound catalog without prepared auth", async () => {
+    const candidate = { ...ownerSnapshot(), authStore: undefined };
+    await expect(loadGatewayModelCatalogSnapshot(catalogLoaders(candidate).params)).rejects.toThrow(
+      "missing prepared auth state",
     );
-    await expect(
-      loadGatewayModelCatalog({ getConfig, loadModelCatalog, readOnly: false }),
-    ).resolves.toBe(fullCatalog);
-    await expect(loadGatewayModelCatalog({ getConfig, loadModelCatalog })).resolves.toBe(
-      readOnlyCatalog,
-    );
+  });
 
-    expect(loadModelCatalog).toHaveBeenCalledTimes(2);
-    expect(loadModelCatalog).toHaveBeenNthCalledWith(1, {
-      config: getConfig(),
+  it("classifies renewal using the captured provider without loading another generation", async () => {
+    const expires = Date.now() + 60_000;
+    const registry = createEmptyPluginRegistry();
+    registry.providers.push({
+      pluginId: "renewal-fixture",
+      source: "test",
+      provider: {
+        id: "renewal-fixture",
+        label: "Renewal fixture",
+        auth: [],
+        isOAuthRefreshConfigured: (profile) => profile.tokenEndpoint !== undefined,
+      },
+    });
+    const credential = {
+      type: "oauth" as const,
+      provider: "renewal-fixture",
+      access: "fixture-access",
+      refresh: "fixture-refresh",
+      expires,
+    };
+    const candidate = {
+      ...ownerSnapshot(),
+      pluginRegistry: registry,
+      authStore: {
+        version: 1 as const,
+        profiles: {
+          legacy: credential,
+          renewable: { ...credential, tokenEndpoint: "https://fixture.invalid/token" },
+        },
+      },
+    };
+    const prepared = await loadPreparedGatewayModelCatalogSnapshot(
+      catalogLoaders(candidate).params,
+    );
+    const health = buildAuthHealthSummary({
+      store: prepared.authStore,
+      oauthRefreshConfigured: prepared.oauthRefreshConfigured,
+    });
+    expect(health.profiles).toEqual([
+      expect.objectContaining({ profileId: "legacy", status: "expiring", expiresAt: expires }),
+      expect.objectContaining({ profileId: "renewable", status: "ok" }),
+    ]);
+  });
+
+  it.each([
+    { agentId: "worker", agentDir, workspaceDir },
+    { readOnly: false, refreshFullCatalog: true },
+  ])("forwards the requested lifecycle owner: %j", async (options) => {
+    const candidate = ownerSnapshot(ownerConfig("worker"), "worker");
+    const { params } = catalogLoaders(candidate);
+    const projected = await loadGatewayModelCatalogSnapshot({ ...params, ...options });
+    expect(projected).toMatchObject({
+      ...snapshot,
+      agentId: "worker",
+      agentDir,
+      config: candidate.config,
+      workspaceDir,
+    });
+    for (const key of [
+      "authStore",
+      "oauthRefreshConfigured",
+      "metadataSnapshot",
+      "pluginRegistry",
+      "isCurrent",
+    ]) {
+      expect(projected).not.toHaveProperty(key);
+    }
+    expect(params.loadPublishedPreparedModelCatalogOwnerSnapshot).toHaveBeenCalledWith({
+      config: candidate.config,
       readOnly: true,
-    });
-    expect(loadModelCatalog).toHaveBeenNthCalledWith(2, {
-      config: getConfig(),
-      readOnly: false,
+      ...options,
     });
   });
 
-  it("caches an empty read-only catalog until reload marks it stale", async () => {
-    const emptyCatalog: GatewayModelChoice[] = [];
-    const freshCatalog = [model("gpt-5.5")];
-    const loadModelCatalog = createRefreshingCatalogLoader(emptyCatalog, freshCatalog);
+  it.each(["refresh", "logout"])(
+    "defers prepared auth updates until requested: %s",
+    async (mode) => {
+      const candidate = { ...ownerSnapshot(), authModes: { openai: "oauth" as const } };
+      const credential = { type: "api_key" as const, provider: "openai", key: "refreshed" };
+      const profiles: Record<string, typeof credential> =
+        mode === "logout" ? {} : { "openai:refreshed": credential };
+      const authModes: PublishedModelCatalogOwnerCandidate["authModes"] =
+        mode === "logout" ? {} : { openai: "api_key" };
+      const scope = { providerIds: ["openai"], profileIds: ["openai:refreshed"] };
+      const authScope = mode === "logout" ? undefined : scope;
+      const loadAuth = vi.fn(async () => ({
+        authStore: { version: 1 as const, profiles },
+        authModes,
+      }));
+      bindPreparedModelRuntimeAuth(candidate, { load: loadAuth });
+      const { params, publicLoader } = catalogLoaders(candidate);
 
-    await expectCatalog(loadModelCatalog, emptyCatalog);
-    await expectCatalog(loadModelCatalog, emptyCatalog);
+      const prepared = await loadPreparedGatewayModelCatalogSnapshot(params);
+      expect(prepared.authStore).toEqual(candidate.authStore);
+      expect(loadAuth).not.toHaveBeenCalled();
 
-    expect(loadModelCatalog).toHaveBeenCalledTimes(1);
+      const loaded = await loadDeferredCatalog(
+        { loadGatewayModelCatalogSnapshot: publicLoader },
+        "main",
+        {
+          readOnly: true,
+          authScope,
+          refreshAuth: true,
+        },
+      );
+      expect(loaded.authStore?.profiles).toEqual(profiles);
+      expect(loaded.authModes).toEqual(mode === "logout" ? {} : { openai: "api_key" });
+      expect(loadAuth).toHaveBeenCalledWith(authScope ?? { providerIds: ["openai"] });
+    },
+  );
 
-    await markStaleAndExpectPreviousCatalog(loadModelCatalog, emptyCatalog);
-    await vi.waitFor(async () => {
-      await expectCatalog(loadModelCatalog, freshCatalog);
-    });
+  it("reports a prepared auth failure when fresh auth was requested", async () => {
+    const candidate = ownerSnapshot();
+    const error = new Error("prepared auth refresh failed");
+    bindPreparedModelRuntimeAuth(candidate, { load: vi.fn().mockRejectedValue(error) });
+
+    await expect(
+      loadPreparedGatewayModelCatalogSnapshot({
+        ...catalogLoaders(candidate).params,
+        refreshAuth: true,
+      }),
+    ).rejects.toBe(error);
   });
 
-  it("does not cache an empty full catalog so the next all-model request retries", async () => {
-    const emptyCatalog: GatewayModelChoice[] = [];
-    const freshCatalog = [model("gpt-5.5")];
-    const loadModelCatalog = createRefreshingCatalogLoader(emptyCatalog, freshCatalog);
+  it("does not hide lifecycle publication failures behind stale data", async () => {
+    setRuntimeConfigSnapshot({});
+    onTestFinished(clearRuntimeConfigSnapshot);
+    const error = new Error("generation failed");
+    const loadPublishedPreparedModelCatalogOwnerSnapshot = vi.fn().mockRejectedValue(error);
 
-    await expectCatalog(loadModelCatalog, emptyCatalog, false);
-    await expectCatalog(loadModelCatalog, freshCatalog, false);
-
-    expect(loadModelCatalog).toHaveBeenCalledTimes(2);
-  });
-
-  it("returns the last catalog while a stale reload refresh is still pending", async () => {
-    const staleCatalog = [model("gpt-5.4")];
-    const freshCatalog = [model("gpt-5.5")];
-    const refresh = createDeferred<GatewayModelChoice[]>();
-    const loadModelCatalog = vi
-      .fn<LoadModelCatalogForTest>()
-      .mockResolvedValueOnce(staleCatalog)
-      .mockReturnValueOnce(refresh.promise);
-
-    await expectCatalog(loadModelCatalog, staleCatalog);
-
-    await markStaleAndExpectPreviousCatalog(loadModelCatalog, staleCatalog);
-
-    refresh.resolve(freshCatalog);
-    await vi.waitFor(async () => {
-      await expectCatalog(loadModelCatalog, freshCatalog);
-    });
-  });
-
-  it("keeps serving the last catalog when a stale background refresh fails", async () => {
-    const staleCatalog = [model("gpt-5.4")];
-    const freshCatalog = [model("gpt-5.5")];
-    const loadModelCatalog = vi
-      .fn<LoadModelCatalogForTest>()
-      .mockResolvedValueOnce(staleCatalog)
-      .mockRejectedValueOnce(new Error("provider offline"))
-      .mockResolvedValueOnce(freshCatalog);
-
-    await expectCatalog(loadModelCatalog, staleCatalog);
-
-    await markStaleAndExpectPreviousCatalog(loadModelCatalog, staleCatalog);
-
-    await expectCatalog(loadModelCatalog, staleCatalog);
-    await vi.waitFor(() => expect(loadModelCatalog).toHaveBeenCalledTimes(3));
-
-    await vi.waitFor(async () => {
-      await expectCatalog(loadModelCatalog, freshCatalog);
-    });
+    await expect(
+      loadGatewayModelCatalogSnapshot({ loadPublishedPreparedModelCatalogOwnerSnapshot }),
+    ).rejects.toBe(error);
   });
 });

@@ -1,5 +1,7 @@
-// Plugin HTTP route auth helpers decide when gateway auth must protect a plugin route path.
-import type { PluginRegistry } from "../../../plugins/registry.js";
+import type {
+  PluginHttpRouteRegistration,
+  PluginRegistry,
+} from "../../../plugins/registry-types.js";
 import {
   isProtectedPluginRoutePathFromContext,
   resolvePluginRoutePathContext,
@@ -7,29 +9,42 @@ import {
 } from "./path-context.js";
 import { findMatchingPluginHttpRoutes } from "./route-match.js";
 
-/**
- * Gateway-auth decisions for plugin HTTP routes.
- */
 export function matchedPluginRoutesRequireGatewayAuth(
-  routes: readonly Pick<NonNullable<PluginRegistry["httpRoutes"]>[number], "auth">[],
+  routes: readonly Pick<PluginHttpRouteRegistration, "auth">[],
 ): boolean {
   return routes.some((route) => route.auth === "gateway");
 }
 
-/** Returns true when a plugin path must pass gateway auth before routing. */
-export function shouldEnforceGatewayAuthForPluginPath(
+function findRoutesOutsideProtectedPaths(
   registry: PluginRegistry,
   pathnameOrContext: string | PluginRoutePathContext,
-): boolean {
+) {
   const pathContext =
     typeof pathnameOrContext === "string"
       ? resolvePluginRoutePathContext(pathnameOrContext)
       : pathnameOrContext;
-  if (pathContext.malformedEncoding || pathContext.decodePassLimitReached) {
-    return true;
+  if (
+    pathContext.malformedEncoding ||
+    pathContext.decodePassLimitReached ||
+    isProtectedPluginRoutePathFromContext(pathContext)
+  ) {
+    return undefined;
   }
-  if (isProtectedPluginRoutePathFromContext(pathContext)) {
-    return true;
-  }
-  return matchedPluginRoutesRequireGatewayAuth(findMatchingPluginHttpRoutes(registry, pathContext));
+  return findMatchingPluginHttpRoutes(registry, pathContext);
+}
+
+export function shouldEnforceGatewayAuthForPluginPath(
+  registry: PluginRegistry,
+  pathnameOrContext: string | PluginRoutePathContext,
+): boolean {
+  const routes = findRoutesOutsideProtectedPaths(registry, pathnameOrContext);
+  return routes === undefined || matchedPluginRoutesRequireGatewayAuth(routes);
+}
+
+export function isPluginAuthenticatedRoutePath(
+  registry: PluginRegistry,
+  pathnameOrContext: string | PluginRoutePathContext,
+): boolean {
+  const routes = findRoutesOutsideProtectedPaths(registry, pathnameOrContext);
+  return Boolean(routes?.length && routes.every((route) => route.auth === "plugin"));
 }

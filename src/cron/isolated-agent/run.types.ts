@@ -1,23 +1,50 @@
-/** Result types returned by isolated cron agent runs. */
-import type { CronDeliveryTrace, CronRunOutcome, CronRunTelemetry } from "../types.js";
+import type { CompactionAccountingFact } from "../../agents/embedded-agent-runner/run/internal-params.js";
+import type { EmbeddedAgentRunResult } from "../../agents/embedded-agent-runner/types.js";
+import type { NormalizeReplySkipReason } from "../../auto-reply/reply/normalize-reply-skip-reason.js";
+import type {
+  CronDeliveryTrace,
+  CronResolvedDeliveryState,
+  CronNextCheckProposal,
+  CronRunOutcome,
+  CronRunTelemetry,
+} from "../types.js";
 
-/** Final isolated cron turn result merged into service state and run logs. */
+export type CronLaneWaitCallback = (info?: {
+  waiting?: boolean;
+  stage?: "session-preparation";
+}) => void;
+
+export type CronAgentAdmissionDisposition = "session-conflict" | "rejected";
+
 export type RunCronAgentTurnResult = {
-  /** Last non-empty agent text output (not truncated). */
+  admissionDisposition?: CronAgentAdmissionDisposition;
+  deliveryState?: CronResolvedDeliveryState;
   outputText?: string;
-  /**
-   * `true` when the isolated runner already handled the run's user-visible
-   * delivery outcome, either through runner fallback delivery, explicit
-   * suppression, or a matching message-tool send that already reached the
-   * target.
-   */
   delivered?: boolean;
-  /**
-   * `true` when cron attempted announce/direct delivery for this run.
-   * This is tracked separately from `delivered` because some announce paths
-   * cannot guarantee a final delivery ack synchronously.
-   */
   deliveryAttempted?: boolean;
+  deliveryError?: string;
+  deliverySuppressionReason?: NormalizeReplySkipReason;
   delivery?: CronDeliveryTrace;
+  nextCheck?: CronNextCheckProposal;
 } & CronRunOutcome &
   CronRunTelemetry;
+
+export type CronRunnerStartedInfo = {
+  lifecycleGeneration?: string;
+  isFallback?: boolean;
+  provider?: string;
+  model?: string;
+};
+
+export type CronCompletedPromptRun = {
+  runResult: EmbeddedAgentRunResult;
+  currentContextSnapshot?: CompactionAccountingFact["currentContextSnapshot"];
+  fallbackProvider: string;
+  fallbackModel: string;
+  runStartedAt: number;
+  runEndedAt: number;
+};
+
+export type CronExecutionResult = CronCompletedPromptRun & {
+  completedPromptRuns: readonly CronCompletedPromptRun[];
+};

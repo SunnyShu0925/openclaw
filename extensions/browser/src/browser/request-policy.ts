@@ -1,7 +1,7 @@
-/**
- * Request policy helpers for profile-aware Browser control server routes.
- */
-import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  asNullableRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 
 type BrowserRequestProfileParams = {
   query?: Record<string, unknown>;
@@ -9,7 +9,14 @@ type BrowserRequestProfileParams = {
   profile?: string | null;
 };
 
-/** Normalizes route paths so mutation-policy checks compare stable slash forms. */
+export function isManagedOnlyBrowserRequest(params: BrowserRequestProfileParams): boolean {
+  return (
+    params.query?.managedOnly === true ||
+    params.query?.managedOnly === "true" ||
+    asNullableRecord(params.body)?.managedOnly === true
+  );
+}
+
 export function normalizeBrowserRequestPath(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) {
@@ -22,19 +29,31 @@ export function normalizeBrowserRequestPath(value: string): string {
   return withLeadingSlash.replace(/\/+$/, "");
 }
 
-/** Returns true when a control request mutates persistent browser profile state. */
 export function isPersistentBrowserProfileMutation(method: string, path: string): boolean {
   const normalizedPath = normalizeBrowserRequestPath(path);
   if (
     method === "POST" &&
-    (normalizedPath === "/profiles/create" || normalizedPath === "/reset-profile")
+    (normalizedPath === "/profiles/create" ||
+      normalizedPath === "/profiles/import" ||
+      normalizedPath === "/reset-profile")
   ) {
     return true;
   }
   return method === "DELETE" && /^\/profiles\/[^/]+$/.test(normalizedPath);
 }
 
-/** Resolves the requested profile from query, body, or route defaults. */
+export function isBrowserHostLocalRoute(method: string, path: string): boolean {
+  const normalizedPath = normalizeBrowserRequestPath(path);
+  return (
+    (method === "GET" &&
+      (normalizedPath === "/system-profiles" ||
+        normalizedPath === "/system-profile-import/status")) ||
+    (method === "POST" &&
+      (normalizedPath === "/profiles/import" ||
+        normalizedPath === "/system-profile-import/dismiss"))
+  );
+}
+
 export function resolveRequestedBrowserProfile(
   params: BrowserRequestProfileParams,
 ): string | undefined {

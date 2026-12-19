@@ -1,12 +1,21 @@
-// Control UI tests cover theme behavior.
+// @vitest-environment node
+import { readFile } from "node:fs/promises";
+import { JSDOM } from "jsdom";
 import { describe, expect, it, vi } from "vitest";
-import { parseThemeSelection, resolveSystemTheme, resolveTheme } from "./theme.ts";
+import { parseThemeSelection, resolveTheme, type ThemeName } from "./theme.ts";
 
 describe("resolveTheme", () => {
-  it("resolves named theme families when mode is provided", () => {
-    expect(resolveTheme("knot", "dark")).toBe("openknot");
-    expect(resolveTheme("dash", "light")).toBe("dash-light");
-  });
+  it.each([
+    ["claw", "dark", "light"],
+    ["knot", "openknot", "openknot-light"],
+    ["dash", "dash", "dash-light"],
+  ] satisfies [ThemeName, string, string][])(
+    "resolves %s in both explicit modes",
+    (theme, dark, light) => {
+      expect(resolveTheme(theme, "dark")).toBe(dark);
+      expect(resolveTheme(theme, "light")).toBe(light);
+    },
+  );
 
   it("uses system preference when mode is system", () => {
     vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: true }));
@@ -15,23 +24,60 @@ describe("resolveTheme", () => {
   });
 });
 
-describe("resolveSystemTheme", () => {
-  it("mirrors the active preferred color scheme", () => {
-    vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: true }));
-    expect(resolveSystemTheme()).toBe("light");
-    vi.unstubAllGlobals();
-  });
-});
-
 describe("parseThemeSelection", () => {
-  it("maps legacy stored values onto theme + mode", () => {
-    expect(parseThemeSelection("system", undefined)).toEqual({
+  it("falls back to defaults for unknown stored values", () => {
+    expect(parseThemeSelection("fieldmanual", "invalid-mode")).toEqual({
       theme: "claw",
       mode: "system",
     });
-    expect(parseThemeSelection("fieldmanual", undefined)).toEqual({
+    expect(parseThemeSelection("dash", "light")).toEqual({
       theme: "dash",
-      mode: "dark",
+      mode: "light",
     });
   });
+});
+
+it.each([
+  ["claw", "dark", "light"],
+  ["knot", "openknot", "openknot-light"],
+  ["dash", "dash", "dash-light"],
+  ["absolutely", "absolutely", "absolutely-light"],
+  ["tide", "tide", "tide-light"],
+  ["beacon", "beacon", "beacon-light"],
+  ["phosphor", "phosphor", "phosphor-light"],
+  ["crt", "crt", "crt-light"],
+  ["manuscript", "manuscript", "manuscript-light"],
+  ["rose", "rose", "rose-light"],
+  ["miami", "miami", "miami-light"],
+])("keeps %s first-paint names and palette URLs in both modes", async (theme, dark, light) => {
+  const html = await readFile(new URL("../../index.html", import.meta.url), "utf8");
+  for (const [mode, resolved] of [
+    ["dark", dark],
+    ["light", light],
+  ]) {
+    const page = new JSDOM(html, {
+      url: "https://gateway.example/",
+      runScripts: "dangerously",
+      beforeParse(window) {
+        window.localStorage.setItem(
+          "openclaw.control.settings.v1",
+          JSON.stringify({ theme, themeMode: mode }),
+        );
+      },
+    });
+    try {
+      const root = page.window.document.documentElement;
+      expect(root.dataset.theme).toBe(resolved);
+      expect(root.dataset.themeMode).toBe(mode);
+      expect(root.dataset.themeResolved).toBe(mode);
+      const palettes = [
+        ...root.querySelectorAll<HTMLLinkElement>('link[id^="openclaw-theme-palette-"]'),
+      ];
+      expect(palettes.map((link) => new URL(link.href).pathname)).toEqual(
+        theme === "claw" ? [] : [`/themes/${theme}.css`],
+      );
+    } finally {
+      page.window.close();
+    }
+  }
 });

@@ -1,496 +1,303 @@
-// Diffs tests cover store plugin behavior.
 import fs from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
+import type { OpenClawPluginHttpRouteHandler } from "openclaw/plugin-sdk/plugin-entry";
 import { createMockServerResponse } from "openclaw/plugin-sdk/test-env";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDiffsHttpHandler } from "./http.js";
-import { DiffArtifactStore } from "./store.js";
-import { createDiffStoreHarness, ensureCuratedViewerRuntimeForTests } from "./test-helpers.js";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DiffArtifactStore } from "./store.js";
+import {
+  createDiffStoreHarness,
+  diffContext as context,
+  expireDiffArtifactForTest,
+  registerDiffsHttpRouteForTest,
+} from "./test-helpers.js";
 
-beforeAll(async () => {
-  await ensureCuratedViewerRuntimeForTests();
-});
+const fileMetadata = { version: 1, kind: "rendered_file", format: "png" } as const;
 
-describe("DiffArtifactStore", () => {
-  let rootDir: string;
-  let store: DiffArtifactStore;
-  let cleanupRootDir: () => Promise<void>;
+function artifactToken(artifact: { viewerPath: string }): string {
+  return artifact.viewerPath.slice(artifact.viewerPath.lastIndexOf("/") + 1);
+}
 
+let rootDir: string;
+let store: DiffArtifactStore;
+let fixture: Awaited<ReturnType<typeof createDiffStoreHarness>>;
+let blobStore: typeof fixture.blobStore;
+
+function setupStore(nativeKernel = false) {
   beforeEach(async () => {
-    ({
-      rootDir,
-      store,
-      cleanup: cleanupRootDir,
-    } = await createDiffStoreHarness("openclaw-diffs-store-"));
+    fixture = await createDiffStoreHarness("openclaw-diffs-store-", { nativeKernel });
+    ({ rootDir, store, blobStore } = fixture);
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
-    await cleanupRootDir();
+    await fixture.cleanup();
+  });
+}
+
+describe("DiffArtifactStore", () => {
+  setupStore(true);
+  const maximum = 64 * 1024 * 1024;
+
+  it("rejects oversized input without storing an artifact", async () => {
+    await expect(viewer({ html: "x".repeat(maximum + 1) })).rejects.toThrow(
+      `Diff viewer HTML exceeds ${maximum} bytes.`,
+    );
+    await expect(blobStore.entries()).resolves.toEqual([]);
   });
 
-  it("creates and retrieves an artifact", async () => {
-    const artifact = await store.createArtifact({
-      html: "<html>demo</html>",
-      title: "Demo",
-      inputKind: "before_after",
-      fileCount: 1,
-      context: {
-        agentId: "main",
-        sessionId: "session-123",
-        messageChannel: "discord",
-        agentAccountId: "default",
-      },
+  it.each(["size-mismatch", "oversized-output"] as const)(
+    "rejects %s with valid authorized metadata",
+    async (kind) => {
+      const artifact = await viewer({ html: "viewer", inputKind: "patch" });
+      const entry = await blobStore.lookup(artifact.id);
+      assert.isDefined(entry);
+      if (entry.metadata.kind !== "viewer") {
+        throw new Error("Expected viewer metadata");
+      }
+      const bytes =
+        kind === "oversized-output" ? gzipSync(Buffer.alloc(maximum + 1, 120)) : entry.bytes;
+      const decodedBytes = kind === "oversized-output" ? maximum : Buffer.byteLength("viewer") + 1;
+      await blobStore.register(artifact.id, bytes, { ...entry.metadata, decodedBytes });
+      await expect(read(artifact)).rejects.toBeInstanceOf(Error);
+    },
+  );
+  it("reopens, authorizes, and expires compressed viewers", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await store.stopCleanup();
+    const artifact = await viewer({
+      html: "<html>demo é 🦀</html>",
+      context,
+      ttlMs: 1_000,
     });
+    const stored = await blobStore.lookup(artifact.id);
+    expect(Date.parse(artifact.expiresAt)).toBe(stored?.expiresAt);
+    expect(stored?.metadata.context).toEqual(context);
+    expect(JSON.stringify(stored?.metadata)).not.toContain(artifactToken(artifact));
+    await expect(fs.stat(rootDir)).rejects.toMatchObject({ code: "ENOENT" });
 
-    const loaded = await store.getArtifact(artifact.id, artifact.token);
-    expect(loaded?.id).toBe(artifact.id);
-    expect(loaded?.context).toEqual({
-      agentId: "main",
-      sessionId: "session-123",
-      messageChannel: "discord",
-      agentAccountId: "default",
-    });
-    expect(await store.readHtml(artifact.id)).toBe("<html>demo</html>");
-    await expect(store.getArtifact(artifact.id, "0".repeat(48))).resolves.toBeNull();
-    await expect(store.getArtifact(artifact.id, "short")).resolves.toBeNull();
+    ({ store, blobStore } = await fixture.reopen());
+    const lookup = vi.spyOn(blobStore, "lookup");
+    const loaded = await read(artifact);
+    expect(Buffer.from(loaded!.html).toString("utf8")).toBe("<html>demo é 🦀</html>");
+    expect(lookup).toHaveBeenCalledTimes(1);
+    await expect(read(artifact, "0".repeat(48))).resolves.toBeNull();
+    await expect(read(artifact, "short")).resolves.toBeNull();
+    await expireDiffArtifactForTest(rootDir, artifact.id, 1_000);
+    await expect(read(artifact)).resolves.toBeNull();
+    await expect(blobStore.deleteExpired()).resolves.toEqual([]);
   });
 
   it("caps artifact expiry instead of throwing near the Date boundary", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date(8_640_000_000_000_000 - 1_000));
-
-    const artifact = await store.createArtifact({
-      html: "<html>demo</html>",
-      title: "Demo",
-      inputKind: "patch",
-      fileCount: 1,
-      ttlMs: 60_000,
-    });
+    await store.stopCleanup();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(8_640_000_000_000_000 - 1_000);
+    const artifact = await viewer({ inputKind: "patch", ttlMs: 60_000 });
 
     expect(artifact.expiresAt).toBe("+275760-09-13T00:00:00.000Z");
+    await expect(blobStore.lookup(artifact.id)).resolves.toMatchObject({
+      createdAt: 8_640_000_000_000_000 - 1_000,
+      expiresAt: 8_640_000_000_000_000,
+    });
   });
 
-  it("expires artifacts after the ttl", async () => {
-    vi.useFakeTimers();
-    const now = new Date("2026-02-27T16:00:00Z");
-    vi.setSystemTime(now);
-
-    const artifact = await store.createArtifact({
-      html: "<html>demo</html>",
-      title: "Demo",
-      inputKind: "patch",
-      fileCount: 2,
-      ttlMs: 1_000,
-    });
-
-    vi.setSystemTime(new Date(now.getTime() + 2_000));
-    const loaded = await store.getArtifact(artifact.id, artifact.token);
-    expect(loaded).toBeNull();
-  });
-
-  it("updates the stored file path", async () => {
-    const artifact = await store.createArtifact({
-      html: "<html>demo</html>",
-      title: "Demo",
-      inputKind: "before_after",
-      fileCount: 1,
-    });
-
-    const filePath = store.allocateFilePath(artifact.id);
-    const updated = await store.updateFilePath(artifact.id, filePath);
-    expect(updated.filePath).toBe(filePath);
-    expect(updated.imagePath).toBe(filePath);
-  });
-
-  it("rejects file paths that escape the store root", async () => {
-    const artifact = await store.createArtifact({
-      html: "<html>demo</html>",
-      title: "Demo",
-      inputKind: "before_after",
-      fileCount: 1,
-    });
-
-    await expect(store.updateFilePath(artifact.id, "../outside.png")).rejects.toThrow(
-      "escapes store root",
+  it("cleans expired rows and retries a quota-limited registration", async () => {
+    vi.spyOn(blobStore, "registerIfAbsentWithReceipt").mockRejectedValueOnce(
+      Object.assign(new Error("quota"), { code: "PLUGIN_BLOB_LIMIT_EXCEEDED" }),
     );
+    const cleanupSpy = vi.spyOn(store, "cleanupExpired").mockResolvedValue();
+
+    await expect(viewer()).resolves.toMatchObject({ title: "Demo" });
+    expect(cleanupSpy).toHaveBeenCalled();
   });
 
-  it("rejects tampered html metadata paths outside the store root", async () => {
-    const artifact = await store.createArtifact({
-      html: "<html>demo</html>",
-      title: "Demo",
-      inputKind: "before_after",
-      fileCount: 1,
+  it("retains an old directory registered while its age is being checked", async () => {
+    const id = "f".repeat(20);
+    const dir = path.join(rootDir, id);
+    await fs.mkdir(dir, { recursive: true });
+    const oldTime = new Date(Date.now() - 25 * 60 * 60 * 1_000);
+    await fs.utimes(dir, oldTime, oldTime);
+    const stat = vi.spyOn(fs, "stat").mockImplementationOnce(async () => {
+      await blobStore.register(id, new Uint8Array(), fileMetadata);
+      return await fs.lstat(dir);
     });
-    const metaPath = path.join(rootDir, artifact.id, "meta.json");
-    const rawMeta = await fs.readFile(metaPath, "utf8");
-    const meta = JSON.parse(rawMeta) as { htmlPath: string };
-    meta.htmlPath = "../outside.html";
-    await fs.writeFile(metaPath, JSON.stringify(meta), "utf8");
+    await store.cleanupExpired();
+    stat.mockRestore();
 
-    await expect(store.readHtml(artifact.id)).rejects.toThrow("escapes store root");
+    await expect(fs.stat(dir)).resolves.toMatchObject({});
+    await expect(blobStore.lookup(id)).resolves.toMatchObject({ key: id });
   });
 
-  it("creates standalone file artifacts with managed metadata", async () => {
-    const standalone = await store.createStandaloneFileArtifact({
-      context: {
-        agentId: "main",
-        sessionId: "session-123",
-      },
-    });
-    expect(standalone.filePath).toMatch(/preview\.png$/);
-    expect(standalone.filePath).toContain(rootDir);
-    expect(Date.parse(standalone.expiresAt)).toBeGreaterThan(Date.now());
-    expect(standalone.context).toEqual({
-      agentId: "main",
-      sessionId: "session-123",
-    });
-  });
-
-  it("caps standalone file expiry instead of throwing near the Date boundary", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date(8_640_000_000_000_000 - 1_000));
-
-    const standalone = await store.createStandaloneFileArtifact({ ttlMs: 60_000 });
-
-    expect(standalone.expiresAt).toBe("+275760-09-13T00:00:00.000Z");
-  });
-
-  it("expires standalone file artifacts using ttl metadata", async () => {
-    vi.useFakeTimers();
-    const now = new Date("2026-02-27T16:00:00Z");
+  it("preserves a rendering file after its blob expires until rendering completes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = new Date("2026-09-13T12:00:00Z");
     vi.setSystemTime(now);
-
-    const standalone = await store.createStandaloneFileArtifact({
-      format: "png",
-      ttlMs: 1_000,
-    });
-    await fs.writeFile(standalone.filePath, Buffer.from("png"));
-
+    const schedule = vi.spyOn(store, "scheduleCleanup").mockImplementation(() => undefined);
+    const artifact = await store.createStandaloneFileArtifact({ format: "png", ttlMs: 1_000 });
+    schedule.mockRestore();
+    await fs.writeFile(artifact.filePath, "rendering");
+    const oldTime = new Date(now.getTime() - 25 * 60 * 60 * 1_000);
+    await fs.utimes(path.dirname(artifact.filePath), oldTime, oldTime);
+    await store.stopCleanup();
+    await expireDiffArtifactForTest(rootDir, artifact.id, 1_000);
     vi.setSystemTime(new Date(now.getTime() + 2_000));
+
     await store.cleanupExpired();
 
-    const error = await fs.stat(path.dirname(standalone.filePath)).then(
-      () => undefined,
-      (statError: unknown) => statError,
-    );
-    expect(error).toBeInstanceOf(Error);
-    expect((error as NodeJS.ErrnoException).code).toBe("ENOENT");
-  });
-
-  it("supports image path aliases for backward compatibility", async () => {
-    const artifact = await store.createArtifact({
-      html: "<html>demo</html>",
-      title: "Demo",
-      inputKind: "before_after",
-      fileCount: 1,
-    });
-
-    const imagePath = store.allocateImagePath(artifact.id, "pdf");
-    expect(imagePath).toMatch(/preview\.pdf$/);
-    const standalone = await store.createStandaloneFileArtifact();
-    expect(standalone.filePath).toMatch(/preview\.png$/);
-
-    const updated = await store.updateImagePath(artifact.id, imagePath);
-    expect(updated.filePath).toBe(imagePath);
-    expect(updated.imagePath).toBe(imagePath);
-  });
-
-  it("allocates PDF file paths when format is pdf", async () => {
-    const artifact = await store.createArtifact({
-      html: "<html>demo</html>",
-      title: "Demo",
-      inputKind: "before_after",
-      fileCount: 1,
-    });
-
-    const artifactPdf = store.allocateFilePath(artifact.id, "pdf");
-    const standalonePdf = await store.createStandaloneFileArtifact({ format: "pdf" });
-    expect(artifactPdf).toMatch(/preview\.pdf$/);
-    expect(standalonePdf.filePath).toMatch(/preview\.pdf$/);
+    await expect(blobStore.lookup(artifact.id)).resolves.toBeUndefined();
+    await expect(fs.readFile(artifact.filePath, "utf8")).resolves.toBe("rendering");
+    await expect(store.completeFileArtifact(artifact.id)).rejects.toThrow();
+    await expect(fs.stat(artifact.filePath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("throttles cleanup sweeps across repeated artifact creation", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date"] });
     const now = new Date("2026-02-27T16:00:00Z");
     vi.setSystemTime(now);
-    store = new DiffArtifactStore({
-      rootDir,
-      cleanupIntervalMs: 60_000,
-    });
     const cleanupSpy = vi.spyOn(store, "cleanupExpired").mockResolvedValue();
 
-    await store.createArtifact({
-      html: "<html>one</html>",
-      title: "One",
-      inputKind: "before_after",
-      fileCount: 1,
-    });
-    await store.createArtifact({
-      html: "<html>two</html>",
-      title: "Two",
-      inputKind: "before_after",
-      fileCount: 1,
-    });
+    await viewer({ html: "<html>one</html>", title: "One" });
+    await viewer({ html: "<html>two</html>", title: "Two" });
 
     expect(cleanupSpy).toHaveBeenCalledTimes(1);
 
-    vi.setSystemTime(new Date(now.getTime() + 61_000));
-    await store.createArtifact({
-      html: "<html>three</html>",
-      title: "Three",
-      inputKind: "before_after",
-      fileCount: 1,
-    });
+    vi.setSystemTime(new Date(now.getTime() + 301_000));
+    await viewer({ html: "<html>three</html>", title: "Three" });
 
     expect(cleanupSpy).toHaveBeenCalledTimes(2);
   });
 });
 
-describe("createDiffsHttpHandler", () => {
-  let store: DiffArtifactStore;
-  let cleanupRootDir: () => Promise<void>;
+describe("registered Diffs viewer route", () => {
+  const missingViewerPath = "/plugins/diffs/view/not-a-real-id/not-a-real-token";
+  setupStore();
 
-  async function handleLocalGet(url: string) {
-    const handler = createDiffsHttpHandler({ store });
-    const res = createMockServerResponse();
-    const handled = await handler(
-      localReq({
+  function client(
+    access: { trustedProxies?: string[]; allowRemoteViewer?: boolean } = {},
+    remoteAddress = "127.0.0.1",
+  ) {
+    const handler = registerDiffsHttpRouteForTest({
+      stateDir: path.join(path.dirname(rootDir), "state"),
+      config: {
+        gateway: {
+          trustedProxies: access.trustedProxies,
+        },
+        plugins: {
+          entries: {
+            diffs: { config: { security: { allowRemoteViewer: access.allowRemoteViewer } } },
+          },
+        },
+      },
+    });
+    return (url: string, headers?: Record<string, string>) =>
+      get(handler, {
         method: "GET",
         url,
-      }),
-      res,
-    );
-    return { handled, res };
+        headers: headers ?? {},
+        socket: { remoteAddress },
+      } as unknown as IncomingMessage);
   }
 
-  beforeEach(async () => {
-    ({ store, cleanup: cleanupRootDir } = await createDiffStoreHarness("openclaw-diffs-http-"));
-  });
-
-  afterEach(async () => {
-    await cleanupRootDir();
-  });
-
   it("serves a stored diff document", async () => {
-    const artifact = await createViewerArtifact(store);
-    const { handled, res } = await handleLocalGet(artifact.viewerPath);
+    const artifact = await viewer();
+    const res = await client()(artifact.viewerPath);
 
-    expect(handled).toBe(true);
     expect(res.statusCode).toBe(200);
-    expect(res.body).toBe("<html>viewer</html>");
+    expect(String(res.body)).toBe("<html>viewer</html>");
     expect(res.getHeader("content-security-policy")).toContain("default-src 'none'");
     expect(res.getHeader("cache-control")).toBe("no-store, max-age=0");
   });
 
-  it("rejects invalid tokens", async () => {
-    const artifact = await createViewerArtifact(store);
-    const { handled, res } = await handleLocalGet(
-      artifact.viewerPath.replace(artifact.token, "bad-token"),
-    );
-
-    expect(handled).toBe(true);
-    expect(res.statusCode).toBe(404);
-  });
-
-  it("rejects malformed artifact ids before reading from disk", async () => {
-    const handler = createDiffsHttpHandler({ store });
-    const res = createMockServerResponse();
-    const handled = await handler(
-      localReq({
-        method: "GET",
-        url: "/plugins/diffs/view/not-a-real-id/not-a-real-token",
-      }),
-      res,
-    );
-
-    expect(handled).toBe(true);
-    expect(res.statusCode).toBe(404);
-  });
-
-  it("serves the shared viewer asset", async () => {
-    const handler = createDiffsHttpHandler({ store });
-    const res = createMockServerResponse();
-    const handled = await handler(
-      localReq({
-        method: "GET",
-        url: "/plugins/diffs/assets/viewer.js",
-      }),
-      res,
-    );
-
-    expect(handled).toBe(true);
-    expect(res.statusCode).toBe(200);
-    expect(String(res.body)).toContain("./viewer-runtime.js?v=");
-    expect(res.getHeader("cache-control")).toBe("no-store, max-age=0");
-  });
-
-  it("serves the shared viewer runtime asset", async () => {
-    const handler = createDiffsHttpHandler({ store });
-    const res = createMockServerResponse();
-    const handled = await handler(
-      localReq({
-        method: "GET",
-        url: "/plugins/diffs/assets/viewer-runtime.js",
-      }),
-      res,
-    );
-
-    expect(handled).toBe(true);
-    expect(res.statusCode).toBe(200);
-    expect(String(res.body)).toContain("openclawDiffsReady");
-    expect(res.getHeader("cache-control")).toBe("public, max-age=31536000, immutable");
-  });
-
   it.each([
-    {
-      name: "allows direct loopback viewer access by default",
-      request: localReq,
-      allowRemoteViewer: false,
-      expectedStatusCode: 200,
-    },
-    {
-      name: "allows ipv4-mapped ipv6 loopback viewer access by default",
-      request: ipv4MappedLoopbackReq,
-      allowRemoteViewer: false,
-      expectedStatusCode: 200,
-    },
-    {
-      name: "blocks non-loopback viewer access by default",
-      request: remoteReq,
-      allowRemoteViewer: false,
-      expectedStatusCode: 404,
-    },
-    {
-      name: "blocks loopback requests that carry proxy forwarding headers by default",
-      request: localReq,
-      headers: { "x-forwarded-for": "203.0.113.10" },
-      allowRemoteViewer: false,
-      expectedStatusCode: 404,
-    },
-    {
-      name: "blocks trusted-proxy loopback requests without client-origin headers by default",
-      request: localReq,
-      trustedProxies: ["127.0.0.1"],
-      allowRemoteViewer: false,
-      expectedStatusCode: 404,
-    },
-    {
-      name: "blocks proxied loopback requests when trusted proxies are configured",
-      request: localReq,
-      headers: { "x-forwarded-for": "203.0.113.10" },
-      trustedProxies: ["127.0.0.1"],
-      allowRemoteViewer: false,
-      expectedStatusCode: 404,
-    },
-    {
-      name: "allows remote access when allowRemoteViewer is enabled",
-      request: remoteReq,
-      allowRemoteViewer: true,
-      expectedStatusCode: 200,
-    },
-    {
-      name: "allows proxied loopback requests when allowRemoteViewer is enabled",
-      request: localReq,
-      headers: { "x-forwarded-for": "203.0.113.10" },
-      trustedProxies: ["127.0.0.1"],
-      allowRemoteViewer: true,
-      expectedStatusCode: 200,
-    },
-  ])(
-    "$name",
-    async ({ request, headers, trustedProxies, allowRemoteViewer, expectedStatusCode }) => {
-      const artifact = await createViewerArtifact(store);
+    ["invalid token", "127.0.0.1", false, false, false, 404, true],
+    ["non-loopback", "203.0.113.10", false, false, false, 404, false],
+    ["loopback with proxy headers", "127.0.0.1", true, false, false, 404, false],
+    ["trusted proxy without origin headers", "127.0.0.1", false, true, false, 404, false],
+    ["proxied loopback", "127.0.0.1", true, true, false, 404, false],
+    ["explicit remote access", "127.0.0.1", true, true, true, 200, false],
+    ["IPv4 loopback", "127.0.0.2", false, false, false, 200, false],
+    ["IPv6 loopback", "::1", false, false, false, 200, false],
+    ["mapped loopback", "::ffff:127.0.0.2", false, false, false, 200, false],
+  ] as const)(
+    "checks viewer access: %s",
+    async (
+      _name,
+      remoteAddress,
+      forwarded,
+      trusted,
+      allowRemoteViewer,
+      expectedStatusCode,
+      badToken,
+    ) => {
+      const artifact = await viewer();
 
-      const handler = createDiffsHttpHandler({ store, allowRemoteViewer, trustedProxies });
-      const res = createMockServerResponse();
-      const handled = await handler(
-        request({
-          method: "GET",
-          url: artifact.viewerPath,
-          headers,
-        }),
-        res,
+      const request = client(
+        { allowRemoteViewer, trustedProxies: trusted ? ["127.0.0.1"] : undefined },
+        remoteAddress,
+      );
+      const res = await request(
+        badToken
+          ? artifact.viewerPath.replace(artifactToken(artifact), "bad-token")
+          : artifact.viewerPath,
+        forwarded ? { "x-forwarded-for": "203.0.113.10" } : undefined,
       );
 
-      expect(handled).toBe(true);
       expect(res.statusCode).toBe(expectedStatusCode);
-      if (expectedStatusCode === 200) {
-        expect(res.body).toBe("<html>viewer</html>");
-      }
     },
   );
 
-  it("rate-limits repeated remote misses", async () => {
-    const handler = createDiffsHttpHandler({ store, allowRemoteViewer: true });
+  it("slides the remote failure window across the original window boundary", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const startedAt = new Date("2026-08-19T12:00:00Z").getTime();
+    vi.setSystemTime(startedAt);
+    const request = client({ allowRemoteViewer: true }, "203.0.113.10");
 
-    for (let i = 0; i < 40; i++) {
-      const miss = createMockServerResponse();
-      await handler(
-        remoteReq({
-          method: "GET",
-          url: "/plugins/diffs/view/aaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        }),
-        miss,
-      );
+    const recordMisses = async (count: number) => {
+      for (let i = 0; i < count; i++) {
+        const miss = await request(missingViewerPath);
+        expect(miss.statusCode).toBe(404);
+      }
+    };
+
+    await recordMisses(20);
+    vi.setSystemTime(startedAt + 59_000);
+    await recordMisses(19);
+    vi.setSystemTime(startedAt + 61_000);
+    await recordMisses(1);
+    vi.setSystemTime(startedAt + 118_000);
+    await recordMisses(20);
+
+    const limited = await request(missingViewerPath);
+    expect(limited.statusCode).toBe(429);
+  });
+
+  it("keeps loopback viewer requests outside the remote failure limiter", async () => {
+    const request = client({ allowRemoteViewer: true });
+
+    for (let i = 0; i < 41; i++) {
+      const miss = await request(missingViewerPath);
       expect(miss.statusCode).toBe(404);
     }
-
-    const limited = createMockServerResponse();
-    await handler(
-      remoteReq({
-        method: "GET",
-        url: "/plugins/diffs/view/aaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      }),
-      limited,
-    );
-    expect(limited.statusCode).toBe(429);
   });
 });
 
-async function createViewerArtifact(store: DiffArtifactStore) {
-  return await store.createArtifact({
+async function get(handler: OpenClawPluginHttpRouteHandler, request: IncomingMessage) {
+  const res = createMockServerResponse();
+  expect(await handler(request, res)).toBe(true);
+  return res;
+}
+
+function viewer(overrides: Partial<Parameters<DiffArtifactStore["createArtifact"]>[0]> = {}) {
+  return store.createArtifact({
     html: "<html>viewer</html>",
     title: "Demo",
     inputKind: "before_after",
     fileCount: 1,
+    ...overrides,
   });
 }
 
-function localReq(input: {
-  method: string;
-  url: string;
-  headers?: Record<string, string>;
-}): IncomingMessage {
-  return {
-    ...input,
-    headers: input.headers ?? {},
-    socket: { remoteAddress: "127.0.0.1" },
-  } as unknown as IncomingMessage;
-}
-
-function remoteReq(input: {
-  method: string;
-  url: string;
-  headers?: Record<string, string>;
-}): IncomingMessage {
-  return {
-    ...input,
-    headers: input.headers ?? {},
-    socket: { remoteAddress: "203.0.113.10" },
-  } as unknown as IncomingMessage;
-}
-
-function ipv4MappedLoopbackReq(input: {
-  method: string;
-  url: string;
-  headers?: Record<string, string>;
-}): IncomingMessage {
-  return {
-    ...input,
-    headers: input.headers ?? {},
-    socket: { remoteAddress: "::ffff:127.0.0.1" },
-  } as unknown as IncomingMessage;
-}
+const read = (artifact: { id: string; viewerPath: string }, token = artifactToken(artifact)) =>
+  store.readAuthorizedViewer(artifact.id, token);

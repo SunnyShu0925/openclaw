@@ -1,888 +1,497 @@
-// Agents gateway methods expose agent listing, config mutation, workspace file
-// reads/writes, identity merging, and safe deletion for operator clients.
-import fs from "node:fs/promises";
-import path from "node:path";
 import { normalizeOptionalString as resolveOptionalStringParam } from "@openclaw/normalization-core/string-coerce";
 import {
   ErrorCodes,
   errorShape,
-  formatValidationErrors,
   validateAgentsCreateParams,
   validateAgentsDeleteParams,
-  validateAgentsFilesGetParams,
-  validateAgentsFilesListParams,
-  validateAgentsFilesSetParams,
-  validateAgentsListParams,
   validateAgentsUpdateParams,
 } from "../../../packages/gateway-protocol/src/index.js";
-import { findOverlappingWorkspaceAgentIds } from "../../agents/agent-delete-safety.js";
+import { validateAgentIdInput } from "../../agents/agent-create.js";
+import { AgentSharedStoreOwnerError } from "../../agents/agent-delete-databases.js";
+import { resolveAgentIdForDeletion } from "../../agents/agent-delete-safety.js";
+import { resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
 import {
-  listAgentIds,
-  resolveAgentDir,
-  resolveAgentWorkspaceDir,
-} from "../../agents/agent-scope.js";
-import { mergeIdentityMarkdownContent } from "../../agents/identity-file.js";
+  createAgentIdentityConfig,
+  normalizeIdentityForFile,
+  sanitizeAgentIdentityLine,
+} from "../../agents/identity-file.js";
 import { resolveAgentIdentity } from "../../agents/identity.js";
-import {
-  DEFAULT_AGENTS_FILENAME,
-  DEFAULT_BOOTSTRAP_FILENAME,
-  DEFAULT_HEARTBEAT_FILENAME,
-  DEFAULT_IDENTITY_FILENAME,
-  DEFAULT_MEMORY_FILENAME,
-  DEFAULT_SOUL_FILENAME,
-  DEFAULT_TOOLS_FILENAME,
-  DEFAULT_USER_FILENAME,
-  ensureAgentWorkspace,
-  isWorkspaceSetupCompleted,
-  resolveWorkspaceAttestationPaths,
-  shouldRemoveWorkspaceAttestation,
-} from "../../agents/workspace.js";
+import { getAgentWorkspaceAccess } from "../../agents/workspace-access.js";
+import { DEFAULT_IDENTITY_FILENAME, ensureAgentWorkspace } from "../../agents/workspace.js";
 import { applyAgentConfig } from "../../commands/agents.config.js";
 import {
-  purgeAgentSessionStoreEntries,
-  resolveSessionTranscriptsDirForAgent,
-} from "../../config/sessions.js";
-import type { IdentityConfig } from "../../config/types.base.js";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { root, FsSafeError, type ReadResult } from "../../infra/fs-safe.js";
-import { movePathToTrash } from "../../plugin-sdk/browser-maintenance.js";
-import { DEFAULT_AGENT_ID, normalizeAgentId } from "../../routing/session-key.js";
+  AgentDeletionTargetsPendingError,
+  assertAgentDeletionTargetsUnchanged,
+} from "../../config/agent-workspace-roster-transition.js";
+import {
+  attachRuntimeConfigWriteApplication,
+  createRuntimeConfigWriteApplication,
+} from "../../config/runtime-write-application.js";
+import { resolveAgentMainSessionKey } from "../../config/sessions/main-session.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import { redactToolDetail } from "../../logging/redact.js";
+import {
+  captureGatewayRootWorkAdmissionContinuationScope,
+  runWithGatewayDetachedWorkContinuation,
+} from "../../process/gateway-work-admission.js";
+import { normalizeAgentIdSelectorStrict } from "../../routing/session-key.js";
 import { resolveUserPath } from "../../utils.js";
-import { listAgentsForGateway } from "../session-utils.js";
+import { prepareGatewayOperatorRunAuthority } from "../operator-run-authority.js";
+import { reviveAgentDatabasesAfterConfigCommit } from "../server-reload-agent-databases.js";
+import { SessionMutationAuthorizationChangedError } from "../session-mutation-authorization-error.js";
+import { startSlowRequestDiagnostics } from "../slow-request-diagnostics.js";
+import { captureGatewayClientUploadCommitGuard } from "../upload-policy.js";
+import { agentAvatarGenerateHandler } from "./agents-avatar.js";
 import {
   AgentConfigPreconditionError,
+  AgentModelSelectionError,
   createAgentConfigEntry,
-  deleteAgentConfigEntry,
   isConfiguredAgent,
+  isImplicitAgentModelUpdate,
   updateAgentConfigEntry,
+  validateAgentModelSelectionUpdate,
 } from "./agents-config-mutations.js";
-import { loadOptionalServerMethodModelCatalog } from "./optional-model-catalog.js";
+import { AgentSharedAuthStoreOwnerError, deleteGatewayAgent } from "./agents-delete.js";
+import {
+  agentFileHandlers,
+  buildIdentityMarkdownOrRespondUnsafe,
+  writeWorkspaceFileOrRespond,
+} from "./agents-files.js";
+import {
+  prepareAgentOnboarding,
+  completeAgentOnboarding,
+  startAgentOnboardingConversation,
+  type PreparedAgentOnboarding,
+} from "./agents-onboarding.js";
+import {
+  captureLocalStateMutationGuard,
+  localStateOwnerChangedError,
+} from "./local-state-owner.js";
 import type { GatewayRequestHandlers, RespondFn } from "./types.js";
-
-const BOOTSTRAP_FILE_NAMES = [
-  DEFAULT_AGENTS_FILENAME,
-  DEFAULT_SOUL_FILENAME,
-  DEFAULT_TOOLS_FILENAME,
-  DEFAULT_IDENTITY_FILENAME,
-  DEFAULT_USER_FILENAME,
-  DEFAULT_HEARTBEAT_FILENAME,
-  DEFAULT_BOOTSTRAP_FILENAME,
-] as const;
-const BOOTSTRAP_FILE_NAMES_POST_ONBOARDING = BOOTSTRAP_FILE_NAMES.filter(
-  (name) => name !== DEFAULT_BOOTSTRAP_FILENAME,
-);
-
-const agentsHandlerDeps = {
-  root,
-  isWorkspaceSetupCompleted,
-};
-
-export const testing = {
-  setDepsForTests(
-    overrides: Partial<{
-      root: typeof root;
-      isWorkspaceSetupCompleted: typeof isWorkspaceSetupCompleted;
-    }>,
-  ) {
-    if (overrides.isWorkspaceSetupCompleted) {
-      agentsHandlerDeps.isWorkspaceSetupCompleted = overrides.isWorkspaceSetupCompleted;
-    }
-    if (overrides.root) {
-      agentsHandlerDeps.root = overrides.root;
-    }
-  },
-  resetDepsForTests() {
-    agentsHandlerDeps.root = root;
-    agentsHandlerDeps.isWorkspaceSetupCompleted = isWorkspaceSetupCompleted;
-  },
-};
-
-const MEMORY_FILE_NAMES = [DEFAULT_MEMORY_FILENAME] as const;
-
-// Gateway file mutations are intentionally capped to the workspace files the UI owns.
-const ALLOWED_FILE_NAMES = new Set<string>([...BOOTSTRAP_FILE_NAMES, ...MEMORY_FILE_NAMES]);
-
-function resolveAgentWorkspaceFileOrRespondError(
-  params: Record<string, unknown>,
-  respond: RespondFn,
-  cfg: OpenClawConfig,
-): {
-  cfg: OpenClawConfig;
-  agentId: string;
-  workspaceDir: string;
-  name: string;
-} | null {
-  const rawAgentId = params.agentId;
-  const agentId = resolveAgentIdOrError(
-    typeof rawAgentId === "string" || typeof rawAgentId === "number" ? String(rawAgentId) : "",
-    cfg,
-  );
-  if (!agentId) {
-    respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "unknown agent id"));
-    return null;
-  }
-  const rawName = params.name;
-  const name = (
-    typeof rawName === "string" || typeof rawName === "number" ? String(rawName) : ""
-  ).trim();
-  if (!ALLOWED_FILE_NAMES.has(name)) {
-    respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, `unsupported file "${name}"`));
-    return null;
-  }
-  const workspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
-  return { cfg, agentId, workspaceDir, name };
-}
-
-type FileMeta = {
-  size: number;
-  updatedAtMs: number;
-};
-
-type WorkspaceRoot = Awaited<ReturnType<typeof root>>;
-
-function isRegularWorkspaceFileStat(stat: {
-  isFile: boolean | (() => boolean);
-  isSymbolicLink: boolean | (() => boolean);
-  nlink: number;
-}): boolean {
-  const isFile = typeof stat.isFile === "function" ? stat.isFile() : stat.isFile;
-  const isSymbolicLink =
-    typeof stat.isSymbolicLink === "function" ? stat.isSymbolicLink() : stat.isSymbolicLink;
-  // Reject links even after path-root containment so workspace reads cannot follow shared files.
-  return isFile && !isSymbolicLink && stat.nlink <= 1;
-}
-
-function toWorkspaceFileMeta(
-  stat: {
-    size: number;
-    mtimeMs: number;
-  } & Parameters<typeof isRegularWorkspaceFileStat>[0],
-): FileMeta | null {
-  if (!isRegularWorkspaceFileStat(stat)) {
-    return null;
-  }
-  return {
-    size: stat.size,
-    updatedAtMs: Math.floor(stat.mtimeMs),
-  };
-}
-
-async function statWorkspaceFileSafely(
-  workspaceRoot: WorkspaceRoot | null,
-  workspaceDir: string,
-  name: string,
-): Promise<FileMeta | null> {
-  try {
-    const stat = workspaceRoot
-      ? await workspaceRoot.stat(name)
-      : await fs.lstat(path.join(workspaceDir, name));
-    return toWorkspaceFileMeta(stat);
-  } catch {
-    if (!workspaceRoot) {
-      return null;
-    }
-    try {
-      // fs-safe roots can reject fixtures that are still valid regular files for listing metadata.
-      const stat = await fs.lstat(path.join(workspaceDir, name));
-      return toWorkspaceFileMeta(stat);
-    } catch {
-      return null;
-    }
-  }
-}
-
-async function openWorkspaceRootSafely(workspaceDir: string): Promise<WorkspaceRoot | null> {
-  try {
-    return await agentsHandlerDeps.root(workspaceDir);
-  } catch {
-    return null;
-  }
-}
-
-async function listAgentFiles(workspaceDir: string, options?: { hideBootstrap?: boolean }) {
-  const files: Array<{
-    name: string;
-    path: string;
-    missing: boolean;
-    size?: number;
-    updatedAtMs?: number;
-  }> = [];
-
-  const workspaceRoot = await openWorkspaceRootSafely(workspaceDir);
-  if (!workspaceRoot) {
-    // Keep the UI shape stable when the workspace path is missing or unsafe.
-    const missingNames = [
-      ...(options?.hideBootstrap ? BOOTSTRAP_FILE_NAMES_POST_ONBOARDING : BOOTSTRAP_FILE_NAMES),
-      DEFAULT_MEMORY_FILENAME,
-    ];
-    return missingNames.map((name) => ({
-      name,
-      path: path.join(workspaceDir, name),
-      missing: true,
-    }));
-  }
-
-  const bootstrapFileNames = options?.hideBootstrap
-    ? BOOTSTRAP_FILE_NAMES_POST_ONBOARDING
-    : BOOTSTRAP_FILE_NAMES;
-  for (const name of bootstrapFileNames) {
-    const filePath = path.join(workspaceDir, name);
-    const meta = await statWorkspaceFileSafely(workspaceRoot, workspaceDir, name);
-    if (meta) {
-      files.push({
-        name,
-        path: filePath,
-        missing: false,
-        size: meta.size,
-        updatedAtMs: meta.updatedAtMs,
-      });
-    } else {
-      files.push({ name, path: filePath, missing: true });
-    }
-  }
-
-  const primaryMeta = await statWorkspaceFileSafely(
-    workspaceRoot,
-    workspaceDir,
-    DEFAULT_MEMORY_FILENAME,
-  );
-  if (primaryMeta) {
-    files.push({
-      name: DEFAULT_MEMORY_FILENAME,
-      path: path.join(workspaceDir, DEFAULT_MEMORY_FILENAME),
-      missing: false,
-      size: primaryMeta.size,
-      updatedAtMs: primaryMeta.updatedAtMs,
-    });
-  } else {
-    files.push({
-      name: DEFAULT_MEMORY_FILENAME,
-      path: path.join(workspaceDir, DEFAULT_MEMORY_FILENAME),
-      missing: true,
-    });
-  }
-
-  return files;
-}
-
-function resolveAgentIdOrError(agentIdRaw: string, cfg: OpenClawConfig) {
-  const agentId = normalizeAgentId(agentIdRaw);
-  const allowed = new Set(listAgentIds(cfg));
-  if (!allowed.has(agentId)) {
-    return null;
-  }
-  return agentId;
-}
-
-function sanitizeIdentityLine(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
-}
-
-function respondInvalidMethodParams(
-  respond: RespondFn,
-  method: string,
-  errors: Parameters<typeof formatValidationErrors>[0],
-): void {
-  respond(
-    false,
-    undefined,
-    errorShape(
-      ErrorCodes.INVALID_REQUEST,
-      `invalid ${method} params: ${formatValidationErrors(errors)}`,
-    ),
-  );
-}
+import { assertValidParams } from "./validation.js";
 
 function respondAgentNotFound(respond: RespondFn, agentId: string): void {
   respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, `agent "${agentId}" not found`));
 }
 
-function respondAgentConfigPreconditionError(
-  respond: RespondFn,
-  error: AgentConfigPreconditionError,
-): void {
-  if (error.kind === "not-found") {
-    respondAgentNotFound(respond, error.agentId);
-    return;
-  }
-  respond(
-    false,
-    undefined,
-    errorShape(ErrorCodes.INVALID_REQUEST, `agent "${error.agentId}" already exists`),
+function createAgentConfigApplication(respond: RespondFn) {
+  const application = createRuntimeConfigWriteApplication(
+    captureGatewayRootWorkAdmissionContinuationScope()?.run,
   );
-}
-
-async function moveToTrashBestEffort(pathname: string): Promise<void> {
-  if (!pathname) {
-    return;
-  }
-  try {
-    await fs.access(pathname);
-  } catch {
-    return;
-  }
-  try {
-    await movePathToTrash(pathname);
-  } catch {
-    // Best-effort: path may already be gone or trash unavailable.
-  }
-}
-
-function respondWorkspaceFileUnsafe(respond: RespondFn, name: string): void {
-  respond(
-    false,
-    undefined,
-    errorShape(ErrorCodes.INVALID_REQUEST, `unsafe workspace file "${name}"`),
-  );
-}
-
-function respondWorkspaceFileMissing(params: {
-  respond: RespondFn;
-  agentId: string;
-  workspaceDir: string;
-  name: string;
-  filePath: string;
-}): void {
-  params.respond(
-    true,
-    {
-      agentId: params.agentId,
-      workspace: params.workspaceDir,
-      file: { name: params.name, path: params.filePath, missing: true },
-    },
-    undefined,
-  );
-}
-
-async function writeWorkspaceFileOrRespond(params: {
-  respond: RespondFn;
-  workspaceDir: string;
-  name: string;
-  content: string;
-}): Promise<boolean> {
-  await fs.mkdir(params.workspaceDir, { recursive: true });
-  try {
-    const workspaceRoot = await agentsHandlerDeps.root(params.workspaceDir);
-    await workspaceRoot.write(params.name, params.content, { encoding: "utf8" });
-  } catch (err) {
-    if (err instanceof FsSafeError) {
-      respondWorkspaceFileUnsafe(params.respond, params.name);
-      return false;
-    }
-    throw err;
-  }
-  return true;
-}
-
-function normalizeIdentityForFile(
-  identity: IdentityConfig | undefined,
-): IdentityConfig | undefined {
-  if (!identity) {
-    return undefined;
-  }
-  const resolved = {
-    name: identity.name?.trim() || undefined,
-    theme: identity.theme?.trim() || undefined,
-    emoji: identity.emoji?.trim() || undefined,
-    avatar: identity.avatar?.trim() || undefined,
-  } satisfies IdentityConfig;
-  if (!resolved.name && !resolved.theme && !resolved.emoji && !resolved.avatar) {
-    return undefined;
-  }
-  return resolved;
-}
-
-function createAgentIdentityConfig(params: {
-  safeName?: string;
-  emoji?: unknown;
-  avatar?: unknown;
-}): IdentityConfig | undefined {
-  const emoji = resolveOptionalStringParam(params.emoji);
-  const avatar = resolveOptionalStringParam(params.avatar);
-  const identity = {
-    ...(params.safeName ? { name: params.safeName } : {}),
-    ...(emoji ? { emoji: sanitizeIdentityLine(emoji) } : {}),
-    ...(avatar ? { avatar: sanitizeIdentityLine(avatar) } : {}),
-  } satisfies IdentityConfig;
-  return identity.name || identity.emoji || identity.avatar ? identity : undefined;
-}
-
-function buildAgentConfigUpdate(params: {
-  agentId: string;
-  safeName?: string;
-  workspaceDir?: string;
-  model?: string;
-  identity?: IdentityConfig;
-}): Parameters<typeof updateAgentConfigEntry>[0] {
   return {
-    agentId: params.agentId,
-    ...(params.safeName ? { name: params.safeName } : {}),
-    ...(params.workspaceDir ? { workspace: params.workspaceDir } : {}),
-    ...(params.model ? { model: params.model } : {}),
-    ...(params.identity ? { identity: params.identity } : {}),
+    attach: <T extends object>(options: T) =>
+      attachRuntimeConfigWriteApplication(options, application),
+    confirm: async (onUnconfirmed?: (message: string) => void) => {
+      const outcome = application.claimed ? await application.result : "unclaimed";
+      if (outcome === "applied") {
+        return true;
+      }
+      let failure;
+      if (typeof outcome === "object") {
+        const deferred = {
+          ...outcome,
+          reason: redactToolDetail(outcome.reason),
+          appliesWhen: redactToolDetail(outcome.appliesWhen),
+        };
+        failure = errorShape(
+          ErrorCodes.UNAVAILABLE,
+          `Agent configuration saved but deferred: ${deferred.reason} ${deferred.appliesWhen}`,
+          { details: { application: deferred } },
+        );
+      } else {
+        failure = errorShape(
+          ErrorCodes.UNAVAILABLE,
+          `Agent configuration was saved but its application to the active Gateway was not confirmed (${outcome}); run config.get, then apply the saved config or restart the Gateway.`,
+        );
+      }
+      if (onUnconfirmed) {
+        onUnconfirmed(failure.message);
+      } else {
+        respond(false, undefined, failure);
+      }
+      return false;
+    },
   };
 }
 
-async function readWorkspaceFileContent(
-  workspaceDir: string,
-  name: string,
-): Promise<string | undefined> {
-  try {
-    const workspaceRoot = await agentsHandlerDeps.root(workspaceDir);
-    const safeRead = await workspaceRoot.read(name, {
-      hardlinks: "reject",
-      nonBlockingRead: true,
-    });
-    return safeRead.buffer.toString("utf-8");
-  } catch (err) {
-    if (err instanceof FsSafeError && err.code === "not-found") {
-      return undefined;
-    }
-    throw err;
-  }
-}
-
-async function buildIdentityMarkdownForWrite(params: {
-  workspaceDir: string;
-  identity: IdentityConfig;
-  fallbackWorkspaceDir?: string;
-  preferFallbackWorkspaceContent?: boolean;
-}): Promise<string> {
-  let baseContent: string | undefined;
-  if (params.preferFallbackWorkspaceContent && params.fallbackWorkspaceDir) {
-    // Workspace moves may create a blank identity file; merge into the previous user-edited file.
-    baseContent = await readWorkspaceFileContent(
-      params.fallbackWorkspaceDir,
-      DEFAULT_IDENTITY_FILENAME,
-    );
-    if (baseContent === undefined) {
-      baseContent = await readWorkspaceFileContent(params.workspaceDir, DEFAULT_IDENTITY_FILENAME);
-    }
-  } else {
-    baseContent = await readWorkspaceFileContent(params.workspaceDir, DEFAULT_IDENTITY_FILENAME);
-    if (baseContent === undefined && params.fallbackWorkspaceDir) {
-      baseContent = await readWorkspaceFileContent(
-        params.fallbackWorkspaceDir,
-        DEFAULT_IDENTITY_FILENAME,
-      );
-    }
-  }
-
-  return mergeIdentityMarkdownContent(baseContent, params.identity);
-}
-
-async function buildIdentityMarkdownOrRespondUnsafe(params: {
-  respond: RespondFn;
-  workspaceDir: string;
-  identity: IdentityConfig;
-  fallbackWorkspaceDir?: string;
-  preferFallbackWorkspaceContent?: boolean;
-}): Promise<string | null> {
-  try {
-    return await buildIdentityMarkdownForWrite(params);
-  } catch (err) {
-    if (err instanceof FsSafeError) {
-      respondWorkspaceFileUnsafe(params.respond, DEFAULT_IDENTITY_FILENAME);
-      return null;
-    }
-    throw err;
-  }
-}
-
 export const agentsHandlers: GatewayRequestHandlers = {
-  "agents.list": async ({ params, respond, context }) => {
-    if (!validateAgentsListParams(params)) {
-      respondInvalidMethodParams(respond, "agents.list", validateAgentsListParams.errors);
+  "agents.avatar.generate": agentAvatarGenerateHandler,
+  "agents.create": async (options) => {
+    const { params, respond, client, context } = options;
+    using diagnostics = startSlowRequestDiagnostics<
+      | "preflight"
+      | "inference"
+      | "persistAgent"
+      | "reviveDatabases"
+      | "applyConfig"
+      | "createChat"
+      | "response"
+    >(context.logGateway, "slow agent create", "agents.create", "preflight");
+    if (!assertValidParams(params, validateAgentsCreateParams, "agents.create", respond)) {
       return;
     }
 
-    const cfg = context.getRuntimeConfig();
-    const modelCatalog = await loadOptionalServerMethodModelCatalog(context, "agents.list", {
-      logOnceKey: "agents.list",
-    });
-    const result = listAgentsForGateway(cfg, modelCatalog);
-    respond(true, result, undefined);
-  },
-  "agents.create": async ({ params, respond, context }) => {
-    if (!validateAgentsCreateParams(params)) {
-      respondInvalidMethodParams(respond, "agents.create", validateAgentsCreateParams.errors);
-      return;
-    }
-
-    const cfg = context.getRuntimeConfig();
-    const rawName = params.name.trim();
-    const agentId = normalizeAgentId(rawName);
-    if (agentId === DEFAULT_AGENT_ID) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, `"${DEFAULT_AGENT_ID}" is reserved`),
-      );
-      return;
-    }
-
-    if (isConfiguredAgent(cfg, agentId)) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, `agent "${agentId}" already exists`),
-      );
-      return;
-    }
-
-    const workspaceDir = resolveUserPath(params.workspace.trim());
-
-    const safeName = sanitizeIdentityLine(rawName);
-    const model = resolveOptionalStringParam(params.model);
-    const identity = createAgentIdentityConfig({
-      safeName,
-      emoji: params.emoji,
-      avatar: params.avatar,
-    }) ?? { name: safeName };
-
-    // Resolve agentDir against the config we're about to persist (vs the pre-write config),
-    // so subsequent resolutions can't disagree about the agent's directory.
-    let nextConfig = applyAgentConfig(cfg, {
-      agentId,
-      name: safeName,
-      workspace: workspaceDir,
-      model,
-      identity,
-    });
-    const agentDir = resolveAgentDir(nextConfig, agentId);
-    nextConfig = applyAgentConfig(nextConfig, { agentId, agentDir });
-
-    // Ensure workspace & transcripts exist BEFORE writing config so a failure
-    // here does not leave a broken config entry behind.
-    const skipBootstrap = Boolean(nextConfig.agents?.defaults?.skipBootstrap);
-    await ensureAgentWorkspace({
-      dir: workspaceDir,
-      ensureBootstrapFiles: !skipBootstrap,
-      skipOptionalBootstrapFiles: nextConfig.agents?.defaults?.skipOptionalBootstrapFiles,
-    });
-    await fs.mkdir(resolveSessionTranscriptsDirForAgent(agentId), { recursive: true });
-
-    const persistedIdentity = normalizeIdentityForFile(resolveAgentIdentity(nextConfig, agentId));
-    if (persistedIdentity) {
-      const identityContent = await buildIdentityMarkdownOrRespondUnsafe({
-        respond,
-        workspaceDir,
-        identity: persistedIdentity,
-      });
-      if (identityContent === null) {
-        return;
-      }
-      if (
-        !(await writeWorkspaceFileOrRespond({
-          respond,
-          workspaceDir,
-          name: DEFAULT_IDENTITY_FILENAME,
-          content: identityContent,
-        }))
-      ) {
-        return;
-      }
-    }
+    let assertOwnerCurrent: (() => void) | undefined;
     try {
-      await createAgentConfigEntry({
-        agentId,
-        name: safeName,
-        workspace: workspaceDir,
-        model,
-        identity,
-        agentDir,
-      });
+      assertOwnerCurrent = params.expectedOwnerId
+        ? captureLocalStateMutationGuard(params.expectedOwnerId, options)
+        : undefined;
     } catch (error) {
-      if (error instanceof AgentConfigPreconditionError) {
-        respondAgentConfigPreconditionError(respond, error);
+      respond(false, undefined, localStateOwnerChangedError(error));
+      return;
+    }
+    let preparation: PreparedAgentOnboarding | undefined;
+    if (params.onboarding) {
+      const identity = validateAgentIdInput(params.agentId ?? params.name, {
+        displayName: params.name,
+      });
+      if (!identity.ok) {
+        respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, identity.message));
+        return;
+      }
+      try {
+        diagnostics?.mark("inference");
+        preparation = await prepareAgentOnboarding(options, identity.agentId, params);
+      } catch (error) {
+        respond(false, undefined, errorShape(ErrorCodes.UNAVAILABLE, formatErrorMessage(error)));
+        return;
+      }
+    }
+    const application = createAgentConfigApplication(respond);
+    try {
+      diagnostics?.mark("persistAgent");
+      const result = await createAgentConfigEntry(
+        {
+          name: params.name,
+          ...(params.agentId ? { entry: { id: params.agentId, name: params.name } } : {}),
+          workspace: params.workspace,
+          model: params.model,
+          emoji: params.emoji,
+          avatar: params.avatar,
+          beforePersistentApply: () => {
+            assertOwnerCurrent?.();
+            preparation?.assertAuthorityCurrent();
+          },
+          ...(preparation
+            ? {
+                expectedConfigHash: preparation.expectedConfigHash,
+                assertBeforePublish: preparation.assertCurrent,
+              }
+            : {}),
+          assertIdentityInputAllowed: captureGatewayClientUploadCommitGuard({
+            method: "agents.create",
+            requestParams: params,
+            client,
+            context,
+          }),
+        },
+        application.attach({}),
+      );
+      if (result.status === "error") {
+        respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, result.message));
+        return;
+      }
+      diagnostics?.mark("reviveDatabases");
+      await reviveAgentDatabasesAfterConfigCommit([result.agentId], (message) =>
+        context.logGateway.warn(message),
+      );
+      diagnostics?.mark("applyConfig");
+      let applicationError: string | undefined;
+      const applied = await application.confirm(
+        preparation
+          ? (message) => {
+              applicationError = message;
+            }
+          : undefined,
+      );
+      if (!applied && !preparation) {
+        return;
+      }
+      if (applied) {
+        diagnostics?.mark("createChat");
+      }
+      let onboarding = preparation
+        ? applicationError
+          ? {
+              status: "error" as const,
+              sessionKey: resolveAgentMainSessionKey({
+                cfg: context.getRuntimeConfig(),
+                agentId: result.agentId,
+              }),
+              error: applicationError,
+            }
+          : await completeAgentOnboarding(options, result.agentId)
+        : undefined;
+      let onboardingOperatorAuthority:
+        | Awaited<ReturnType<typeof prepareGatewayOperatorRunAuthority>>
+        | undefined;
+      if (onboarding?.status === "completed" && client) {
+        try {
+          onboardingOperatorAuthority = await prepareGatewayOperatorRunAuthority({
+            client,
+            context,
+            hasCurrentClientAuthority: options.hasCurrentClientAuthority,
+          });
+          if (!onboardingOperatorAuthority) {
+            throw new Error("Could not retain operator authority for the agent's first turn.");
+          }
+        } catch (error) {
+          onboarding = {
+            status: "error",
+            sessionKey: onboarding.sessionKey,
+            error: formatErrorMessage(error),
+          };
+        }
+      }
+      diagnostics?.mark("response");
+      respond(
+        true,
+        {
+          ok: true,
+          agentId: result.agentId,
+          name: result.name,
+          workspace: result.workspace,
+          agentDir: result.agentDir,
+          ...(result.model ? { model: result.model } : {}),
+          ...(onboarding ? { onboarding } : {}),
+        },
+        undefined,
+      );
+      if (onboarding?.status === "completed" && (!client || onboardingOperatorAuthority)) {
+        const onboardingOptions =
+          client && onboardingOperatorAuthority
+            ? {
+                ...options,
+                client: {
+                  ...client,
+                  internal: {
+                    ...client.internal,
+                    operatorRunAuthority: onboardingOperatorAuthority.authority,
+                  },
+                },
+              }
+            : options;
+        void runWithGatewayDetachedWorkContinuation(async () => {
+          try {
+            await startAgentOnboardingConversation(
+              onboardingOptions,
+              result.agentId,
+              onboarding.sessionKey,
+            );
+          } finally {
+            onboardingOperatorAuthority?.release();
+          }
+        }, "agents:create-onboarding").catch((error: unknown) => {
+          context.logGateway.warn(
+            `could not start onboarding for agent ${result.agentId}: ${formatErrorMessage(error)}`,
+          );
+        });
+      }
+    } catch (error) {
+      if (error instanceof SessionMutationAuthorizationChangedError) {
+        respond(false, undefined, error.error);
         return;
       }
       throw error;
     }
-
-    respond(true, { ok: true, agentId, name: safeName, workspace: workspaceDir, model }, undefined);
   },
-  "agents.update": async ({ params, respond, context }) => {
-    if (!validateAgentsUpdateParams(params)) {
-      respondInvalidMethodParams(respond, "agents.update", validateAgentsUpdateParams.errors);
+  "agents.update": async ({ params, respond, context, client }) => {
+    if (!assertValidParams(params, validateAgentsUpdateParams, "agents.update", respond)) {
       return;
     }
 
+    const assertUploadCurrent = captureGatewayClientUploadCommitGuard({
+      method: "agents.update",
+      requestParams: params,
+      client,
+      context,
+    });
+    let identityPublished = false;
+    const assertUploadAllowed = () => {
+      if (!identityPublished) {
+        assertUploadCurrent?.();
+      }
+    };
     const cfg = context.getRuntimeConfig();
-    const agentId = normalizeAgentId(params.agentId);
-    if (!isConfiguredAgent(cfg, agentId)) {
-      respondAgentNotFound(respond, agentId);
+    const normalized = normalizeAgentIdSelectorStrict(params.agentId);
+    if (!normalized.ok) {
+      respondAgentNotFound(respond, params.agentId);
       return;
     }
+    const agentId = normalized.value;
+    const workspace = resolveOptionalStringParam(params.workspace);
+    const workspaceDir = workspace ? resolveUserPath(workspace) : undefined;
 
-    const workspaceDir =
-      typeof params.workspace === "string" && params.workspace.trim()
-        ? resolveUserPath(params.workspace.trim())
-        : undefined;
+    const model = params.model === null ? null : resolveOptionalStringParam(params.model);
 
-    const model = resolveOptionalStringParam(params.model);
-
-    const safeName =
-      typeof params.name === "string" && params.name.trim()
-        ? sanitizeIdentityLine(params.name.trim())
-        : undefined;
+    const name = resolveOptionalStringParam(params.name);
+    const safeName = name ? sanitizeAgentIdentityLine(name) : undefined;
 
     const identity = createAgentIdentityConfig({
-      safeName,
+      name: safeName,
       emoji: params.emoji,
       avatar: params.avatar,
     });
     const hasIdentityFields = Boolean(identity);
 
-    const agentConfigUpdate = buildAgentConfigUpdate({
+    const agentConfigUpdate: Parameters<typeof updateAgentConfigEntry>[0] = {
       agentId,
-      safeName,
-      workspaceDir,
-      model,
-      identity,
-    });
-    const nextConfig = applyAgentConfig(cfg, agentConfigUpdate);
-
-    let ensuredWorkspace: Awaited<ReturnType<typeof ensureAgentWorkspace>> | undefined;
-    if (workspaceDir) {
-      const skipBootstrap = Boolean(nextConfig.agents?.defaults?.skipBootstrap);
-      ensuredWorkspace = await ensureAgentWorkspace({
-        dir: workspaceDir,
-        ensureBootstrapFiles: !skipBootstrap,
-        skipOptionalBootstrapFiles: nextConfig.agents?.defaults?.skipOptionalBootstrapFiles,
-      });
-    }
-
-    const persistedIdentity = normalizeIdentityForFile(resolveAgentIdentity(nextConfig, agentId));
-    if (persistedIdentity && (workspaceDir || hasIdentityFields)) {
-      const identityWorkspaceDir = resolveAgentWorkspaceDir(nextConfig, agentId);
-      const previousWorkspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
-      const fallbackWorkspaceDir =
-        workspaceDir && identityWorkspaceDir !== previousWorkspaceDir
-          ? previousWorkspaceDir
-          : undefined;
-      const identityContent = await buildIdentityMarkdownOrRespondUnsafe({
-        respond,
-        workspaceDir: identityWorkspaceDir,
-        identity: persistedIdentity,
-        fallbackWorkspaceDir,
-        preferFallbackWorkspaceContent:
-          Boolean(fallbackWorkspaceDir) && ensuredWorkspace?.identityPathCreated === true,
-      });
-      if (identityContent === null) {
-        return;
-      }
-      if (
-        !(await writeWorkspaceFileOrRespond({
-          respond,
-          workspaceDir: identityWorkspaceDir,
-          name: DEFAULT_IDENTITY_FILENAME,
-          content: identityContent,
-        }))
-      ) {
-        return;
-      }
-    }
-
-    try {
-      await updateAgentConfigEntry(agentConfigUpdate);
-    } catch (error) {
-      if (error instanceof AgentConfigPreconditionError) {
-        respondAgentConfigPreconditionError(respond, error);
-        return;
-      }
-      throw error;
-    }
-
-    respond(true, { ok: true, agentId }, undefined);
-  },
-  "agents.delete": async ({ params, respond, context }) => {
-    if (!validateAgentsDeleteParams(params)) {
-      respondInvalidMethodParams(respond, "agents.delete", validateAgentsDeleteParams.errors);
+      ...(safeName ? { name: safeName } : {}),
+      ...(workspaceDir ? { workspace: workspaceDir } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(params.agentRuntime ? { agentRuntime: params.agentRuntime } : {}),
+      ...(identity ? { identity } : {}),
+    };
+    const selectionError = validateAgentModelSelectionUpdate(params);
+    if (selectionError) {
+      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, selectionError));
       return;
     }
-
-    const cfg = context.getRuntimeConfig();
-    const agentId = normalizeAgentId(params.agentId);
-    if (agentId === DEFAULT_AGENT_ID) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, `"${DEFAULT_AGENT_ID}" cannot be deleted`),
-      );
-      return;
-    }
-    if (!isConfiguredAgent(cfg, agentId)) {
+    const configured = isConfiguredAgent(cfg, agentId);
+    if (!configured && !isImplicitAgentModelUpdate(cfg, agentConfigUpdate)) {
       respondAgentNotFound(respond, agentId);
       return;
     }
+    const nextConfig = configured ? applyAgentConfig(cfg, agentConfigUpdate) : cfg;
+    const application = createAgentConfigApplication(respond);
 
-    const deleteFiles = typeof params.deleteFiles === "boolean" ? params.deleteFiles : true;
-    let committed: Awaited<ReturnType<typeof deleteAgentConfigEntry>>;
     try {
-      committed = await deleteAgentConfigEntry({ agentId });
+      let ensuredWorkspace: Awaited<ReturnType<typeof ensureAgentWorkspace>> | undefined;
+      if (workspaceDir) {
+        await assertAgentDeletionTargetsUnchanged(cfg, nextConfig);
+        const skipBootstrap = Boolean(nextConfig.agents?.defaults?.skipBootstrap);
+        ensuredWorkspace = await ensureAgentWorkspace({
+          dir: workspaceDir,
+          guard: { assertHost: assertUploadAllowed },
+          ensureBootstrapFiles: !skipBootstrap,
+          skipOptionalBootstrapFiles: nextConfig.agents?.defaults?.skipOptionalBootstrapFiles,
+        });
+      }
+
+      const persistedIdentity = normalizeIdentityForFile(resolveAgentIdentity(nextConfig, agentId));
+      if (persistedIdentity && (workspaceDir || hasIdentityFields)) {
+        const identityWorkspaceDir = resolveAgentWorkspaceDir(nextConfig, agentId);
+        const previousWorkspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
+        const fallbackWorkspaceDir =
+          workspaceDir && identityWorkspaceDir !== previousWorkspaceDir
+            ? previousWorkspaceDir
+            : undefined;
+        const workspaceAccess = [
+          identityWorkspaceDir,
+          ...(fallbackWorkspaceDir ? [fallbackWorkspaceDir] : []),
+        ].map((dir) => [dir, getAgentWorkspaceAccess(dir)] as const);
+        const assertWorkspaceAccessCurrent = () => {
+          assertUploadAllowed?.();
+          for (const [dir, access] of workspaceAccess) {
+            if (getAgentWorkspaceAccess(dir) !== access) {
+              throw new Error("Workspace access changed while updating Agent identity");
+            }
+          }
+        };
+        const identityContent = await buildIdentityMarkdownOrRespondUnsafe({
+          respond,
+          workspaceDir: identityWorkspaceDir,
+          identity: persistedIdentity,
+          fallbackWorkspaceDir,
+          preferFallbackWorkspaceContent:
+            Boolean(fallbackWorkspaceDir) && ensuredWorkspace?.identityPathCreated === true,
+        });
+        if (identityContent === null) {
+          return;
+        }
+        assertWorkspaceAccessCurrent();
+        if (
+          !(await writeWorkspaceFileOrRespond({
+            respond,
+            workspaceDir: identityWorkspaceDir,
+            name: DEFAULT_IDENTITY_FILENAME,
+            content: identityContent,
+            assertCurrent: assertWorkspaceAccessCurrent,
+          }))
+        ) {
+          return;
+        }
+        identityPublished = true;
+        assertWorkspaceAccessCurrent();
+      }
+
+      await updateAgentConfigEntry(
+        { ...agentConfigUpdate, assertCurrent: assertUploadAllowed },
+        application.attach({}),
+      );
     } catch (error) {
+      if (error instanceof SessionMutationAuthorizationChangedError) {
+        respond(false, undefined, error.error);
+        return;
+      }
       if (error instanceof AgentConfigPreconditionError) {
-        respondAgentConfigPreconditionError(respond, error);
+        respondAgentNotFound(respond, agentId);
+        return;
+      }
+      if (
+        error instanceof AgentModelSelectionError ||
+        error instanceof AgentDeletionTargetsPendingError
+      ) {
+        respond(false, undefined, errorShape(ErrorCodes.UNAVAILABLE, error.message));
         return;
       }
       throw error;
     }
-    const deleteResult = committed.result;
-    if (!deleteResult) {
-      respond(false, undefined, errorShape(ErrorCodes.UNAVAILABLE, "agent delete did not commit"));
-      return;
+
+    if (await application.confirm()) {
+      respond(true, { ok: true, agentId }, undefined);
     }
-
-    // Purge session store entries so orphaned sessions cannot be targeted (#65524).
-    await purgeAgentSessionStoreEntries(cfg, agentId);
-
-    if (deleteFiles) {
-      const workspaceSharedWith = findOverlappingWorkspaceAgentIds(
-        committed.nextConfig,
-        agentId,
-        deleteResult.workspaceDir,
-      );
-      const deleteWorkspace = workspaceSharedWith.length === 0;
-      const pathsToTrash = [deleteResult.agentDir, deleteResult.sessionsDir];
-      if (deleteWorkspace) {
-        pathsToTrash.unshift(deleteResult.workspaceDir);
-        for (const [index, attestationPath] of resolveWorkspaceAttestationPaths(
-          deleteResult.workspaceDir,
-        ).entries()) {
-          if (
-            await shouldRemoveWorkspaceAttestation(attestationPath, { trustUnknown: index === 0 })
-          ) {
-            pathsToTrash.push(attestationPath);
-          }
-        }
-      }
-      await Promise.all(pathsToTrash.map((pathname) => moveToTrashBestEffort(pathname)));
-    }
-
-    respond(true, { ok: true, agentId, removedBindings: deleteResult.removedBindings }, undefined);
   },
-  "agents.files.list": async ({ params, respond, context }) => {
-    if (!validateAgentsFilesListParams(params)) {
-      respondInvalidMethodParams(
-        respond,
-        "agents.files.list",
-        validateAgentsFilesListParams.errors,
-      );
+  "agents.delete": async ({ params, respond, context }) => {
+    if (!assertValidParams(params, validateAgentsDeleteParams, "agents.delete", respond)) {
       return;
     }
-    const cfg = context.getRuntimeConfig();
-    const agentId = resolveAgentIdOrError(params.agentId, cfg);
+
+    const agentId = resolveAgentIdForDeletion(params.agentId);
     if (!agentId) {
-      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "unknown agent id"));
+      respondAgentNotFound(respond, params.agentId);
       return;
     }
-    const workspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
-    let hideBootstrap = false;
+
+    const requestedDeleteFiles = params.deleteFiles ?? true;
+    const application = createAgentConfigApplication(respond);
     try {
-      hideBootstrap = await agentsHandlerDeps.isWorkspaceSetupCompleted(workspaceDir);
-    } catch {
-      // Fall back to showing BOOTSTRAP if workspace state cannot be read.
-    }
-    const files = await listAgentFiles(workspaceDir, { hideBootstrap });
-    respond(true, { agentId, workspace: workspaceDir, files }, undefined);
-  },
-  "agents.files.get": async ({ params, respond, context }) => {
-    if (!validateAgentsFilesGetParams(params)) {
-      respondInvalidMethodParams(respond, "agents.files.get", validateAgentsFilesGetParams.errors);
-      return;
-    }
-    const resolved = resolveAgentWorkspaceFileOrRespondError(
-      params,
-      respond,
-      context.getRuntimeConfig(),
-    );
-    if (!resolved) {
-      return;
-    }
-    const { agentId, workspaceDir, name } = resolved;
-    const filePath = path.join(workspaceDir, name);
-    let safeRead: ReadResult;
-    try {
-      const workspaceRoot = await agentsHandlerDeps.root(workspaceDir);
-      safeRead = await workspaceRoot.read(name, {
-        hardlinks: "reject",
-        nonBlockingRead: true,
+      const result = await deleteGatewayAgent(agentId, requestedDeleteFiles, context, {
+        writeOptions: application.attach({}),
       });
-    } catch (err) {
-      if (err instanceof FsSafeError && err.code === "not-found") {
-        respondWorkspaceFileMissing({ respond, agentId, workspaceDir, name, filePath });
+      if (!(await application.confirm())) {
         return;
       }
-      if (err instanceof FsSafeError) {
-        respondWorkspaceFileUnsafe(respond, name);
+      if (result.purgeFailed || result.failed?.length) {
+        const failures = result.failed?.map(({ path, reason }) => `${path}: ${reason}`) ?? [];
+        if (result.purgeFailed) {
+          failures.unshift("session-store cleanup failed");
+        }
+        respond(
+          false,
+          result,
+          errorShape(
+            ErrorCodes.UNAVAILABLE,
+            `Agent "${agentId}" is no longer configured, but deletion cleanup is still pending: ${failures.join("; ")}. Resolve the cleanup failure, then retry agents.delete.`,
+          ),
+        );
         return;
       }
-      throw err;
-    }
-    respond(
-      true,
-      {
-        agentId,
-        workspace: workspaceDir,
-        file: {
-          name,
-          path: filePath,
-          missing: false,
-          size: safeRead.stat.size,
-          updatedAtMs: Math.floor(safeRead.stat.mtimeMs),
-          content: safeRead.buffer.toString("utf-8"),
-        },
-      },
-      undefined,
-    );
-  },
-  "agents.files.set": async ({ params, respond, context }) => {
-    if (!validateAgentsFilesSetParams(params)) {
-      respondInvalidMethodParams(respond, "agents.files.set", validateAgentsFilesSetParams.errors);
-      return;
-    }
-    const resolved = resolveAgentWorkspaceFileOrRespondError(
-      params,
-      respond,
-      context.getRuntimeConfig(),
-    );
-    if (!resolved) {
-      return;
-    }
-    const { agentId, workspaceDir, name } = resolved;
-    await fs.mkdir(workspaceDir, { recursive: true });
-    const filePath = path.join(workspaceDir, name);
-    const content = params.content;
-    let workspaceRoot: WorkspaceRoot;
-    try {
-      workspaceRoot = await agentsHandlerDeps.root(workspaceDir);
-      await workspaceRoot.write(name, content, { encoding: "utf8" });
-    } catch (err) {
-      if (!(err instanceof FsSafeError)) {
-        throw err;
+      respond(true, result, undefined);
+    } catch (error) {
+      if (
+        error instanceof AgentSharedAuthStoreOwnerError ||
+        error instanceof AgentSharedStoreOwnerError
+      ) {
+        respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, error.message));
+        return;
       }
-      respondWorkspaceFileUnsafe(respond, name);
-      return;
+      if (error instanceof AgentConfigPreconditionError) {
+        respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, error.message));
+        return;
+      }
+      throw error;
     }
-    const meta = await statWorkspaceFileSafely(workspaceRoot, workspaceDir, name);
-    respond(
-      true,
-      {
-        ok: true,
-        agentId,
-        workspace: workspaceDir,
-        file: {
-          name,
-          path: filePath,
-          missing: false,
-          size: meta?.size,
-          updatedAtMs: meta?.updatedAtMs,
-          content,
-        },
-      },
-      undefined,
-    );
   },
+  ...agentFileHandlers,
 };
-export { testing as __testing };

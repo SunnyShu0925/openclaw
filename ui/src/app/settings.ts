@@ -1,398 +1,265 @@
-// Control UI module implements storage behavior.
-const SETTINGS_KEY_PREFIX = "openclaw.control.settings.v1:";
-const LEGACY_SETTINGS_KEY = "openclaw.control.settings.v1";
-const LOCAL_USER_IDENTITY_KEY = "openclaw.control.user.v1";
-const LEGACY_TOKEN_SESSION_KEY = "openclaw.control.token.v1";
-const TOKEN_SESSION_KEY_PREFIX = "openclaw.control.token.v1:";
-const MAX_SCOPED_SESSION_ENTRIES = 10;
+import { gatewayCredentialScope, gatewayOriginScope } from "@openclaw/gateway-client/browser";
+import { normalizeAgentId } from "@openclaw/normalization-core/agent-id";
+import { safeParseJson } from "@openclaw/normalization-core/json-coercion";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { normalizeUniqueTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
+import {
+  normalizeTabIconPreference,
+  UI_PREFERENCE_DEFAULTS,
+} from "../../../packages/gateway-protocol/src/schema/ui-appearance-preferences.ts";
+import { CONTROL_UI_TOKEN_SESSION_KEY_PREFIX } from "../../../src/shared/control-ui-storage.js";
+import { configuredUiDevGateway } from "../dev-gateway.ts";
+import { isSupportedLocale } from "../i18n/index.ts";
+import { normalizeBoardSessionViews } from "../lib/board/settings.ts";
+import { getSafeLocalStorage, getSafeSessionStorage } from "../local-storage.ts";
+import { normalizeChatBubbleSessionKeys } from "../pages/chat/chat-bubble-mode.ts";
+import {
+  normalizeSidebarSessionActivePanels,
+  normalizeSidebarSessionLayouts,
+} from "../pages/chat/sidebar-layout-persistence.ts";
+import { normalizeChatSplitLayout } from "../pages/chat/split-layout-persistence.ts";
+import { DEFAULT_SIDEBAR_ENTRIES, normalizeSidebarEntries } from "../sidebar-entries.ts";
+import { resolveControlUiPaths } from "./browser.ts";
+import { parseImportedCustomTheme } from "./custom-theme.ts";
+import { isRemoteControlUiIngress } from "./remote-ingress.ts";
+import { resolveProfileAppearanceProfileId } from "./server-prefs-profile.ts";
+import {
+  loadBackgroundPreference,
+  saveBackgroundPreference,
+  subscribeBackgroundPreferenceIdentity,
+} from "./settings-background.ts";
+import {
+  normalizeAccentColor,
+  normalizeCatalogOpenTarget,
+  normalizeChatFollowUpModeOverride,
+  normalizeChatMessageMaxWidth,
+  normalizeChatSendShortcut,
+  normalizeChatWorkspaceDock,
+  normalizeDashboardsDisplay,
+  normalizeSessionFilesDisplay,
+  normalizeTextScale,
+  UI_APPEARANCE_DEFAULTS,
+  type UiPreferences,
+  type UiSettings,
+} from "./settings-contract.ts";
+import { normalizeTerminalFontFamily } from "./terminal-font.ts";
+import { parseThemeSelection } from "./theme.ts";
+import { normalizeTypefaceOverride } from "./typography.ts";
 
-type WindowWithControlUiBasePath = Window &
-  typeof globalThis & {
-    [key: string]: unknown;
-  };
-
-function settingsKeyForGateway(gatewayUrl: string): string {
-  return `${SETTINGS_KEY_PREFIX}${normalizeGatewayTokenScope(gatewayUrl)}`;
-}
+export {
+  normalizeCatalogOpenTarget,
+  normalizeChatFollowUpModeOverride,
+  normalizeChatSendShortcut,
+  normalizeTextScale,
+  TEXT_SCALE_STOPS,
+  UI_APPEARANCE_DEFAULTS,
+} from "./settings-contract.ts";
+export type {
+  CatalogOpenTarget,
+  ChatFollowUpMode,
+  ChatSendShortcut,
+  TextScaleStop,
+  UiPreferences,
+  UiSettings,
+} from "./settings-contract.ts";
 
 type ScopedSessionSelection = {
   sessionKey: string;
   lastActiveSessionKey: string;
+  selectedAgentId?: string;
 };
 
-type PersistedUiSettings = Omit<UiSettings, "token" | "sessionKey" | "lastActiveSessionKey"> & {
-  token?: never;
-  sessionKey?: string;
-  lastActiveSessionKey?: string;
-  sessionsByGateway?: Record<string, ScopedSessionSelection>;
+type ProfileNavigation = {
+  railShortcuts?: string[];
 };
+type PersistedUiSettings = Omit<
+  UiSettings,
+  | "token"
+  | "sessionKey"
+  | "lastActiveSessionKey"
+  | "selectedAgentId"
+  | "navCollapsed"
+  | "sidebarEntries"
+  | "background"
+> &
+  Partial<ProfileNavigation> & {
+    token?: never;
+    sessionsByGateway?: Record<string, ScopedSessionSelection>;
+    navigationByProfile?: Record<string, Partial<ProfileNavigation> & Record<string, unknown>>;
+    sidebarEntries?: unknown;
+    sidebarPinnedRoutes?: unknown;
+    personalSessionGroups?: unknown;
+  };
 
-import {
-  DEFAULT_SIDEBAR_PINNED_ROUTES,
-  normalizeSidebarPinnedRoutes,
-  type SidebarNavRoute,
-} from "../app-navigation.ts";
-import { inferBasePathFromPathname, normalizeBasePath } from "../app-route-paths.ts";
-import { isSupportedLocale } from "../i18n/index.ts";
-import { normalizeOptionalString } from "../lib/string-coerce.ts";
-import { getSafeLocalStorage, getSafeSessionStorage } from "../local-storage.ts";
-import { parseImportedCustomTheme, type ImportedCustomTheme } from "./custom-theme.ts";
-import { parseThemeSelection, type ThemeMode, type ThemeName } from "./theme.ts";
-import {
-  hasLocalUserIdentity,
-  normalizeLocalUserIdentity,
-  type LocalUserIdentity,
-} from "./user-identity.ts";
-
-export const BORDER_RADIUS_STOPS = [0, 25, 50, 75, 100] as const;
-export type BorderRadiusStop = (typeof BORDER_RADIUS_STOPS)[number];
-
-export const TEXT_SCALE_STOPS = [90, 100, 110, 125, 140] as const;
-export type TextScaleStop = (typeof TEXT_SCALE_STOPS)[number];
-
-export const CHAT_AUTO_SCROLL_MODES = ["always", "near-bottom", "off"] as const;
-export type ChatAutoScrollMode = (typeof CHAT_AUTO_SCROLL_MODES)[number];
-
-export function normalizeChatAutoScrollMode(value: unknown): ChatAutoScrollMode {
-  return CHAT_AUTO_SCROLL_MODES.includes(value as ChatAutoScrollMode)
-    ? (value as ChatAutoScrollMode)
-    : "near-bottom";
-}
-
-function snapBorderRadius(value: number): BorderRadiusStop {
-  let best: BorderRadiusStop = BORDER_RADIUS_STOPS[0];
-  let bestDist = Math.abs(value - best);
-  for (const stop of BORDER_RADIUS_STOPS) {
-    const dist = Math.abs(value - stop);
-    if (dist < bestDist) {
-      best = stop;
-      bestDist = dist;
-    }
-  }
-  return best;
-}
-
-export function normalizeTextScale(value: unknown, fallback: TextScaleStop = 100): TextScaleStop {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return fallback;
-  }
-  let best: TextScaleStop = TEXT_SCALE_STOPS[0];
-  let bestDist = Math.abs(value - best);
-  for (const stop of TEXT_SCALE_STOPS) {
-    const dist = Math.abs(value - stop);
-    if (dist < bestDist) {
-      best = stop;
-      bestDist = dist;
-    }
-  }
-  return best;
-}
-
-export type UiSettings = {
+type PersistedSettingsSource = {
   gatewayUrl: string;
-  token: string;
-  sessionKey: string;
-  lastActiveSessionKey: string;
-  theme: ThemeName;
-  themeMode: ThemeMode;
-  chatShowThinking: boolean;
-  chatShowToolCalls: boolean;
-  chatPersistCommentary?: boolean;
-  chatAutoScroll?: ChatAutoScrollMode;
-  splitRatio: number; // Sidebar split ratio (0.4 to 0.7, default 0.6)
-  navCollapsed: boolean; // Collapsible sidebar state
-  navWidth: number; // Sidebar width when expanded (240–400px)
-  sidebarPinnedRoutes: SidebarNavRoute[]; // Nav routes shown above the "More" section
-  sidebarMoreExpanded: boolean; // Whether the sidebar "More" section is expanded
-  borderRadius: number; // Corner roundness (0–100, default 50)
-  textScale?: TextScaleStop; // Browser-local text scale percentage
-  customTheme?: ImportedCustomTheme;
-  locale?: string;
+  parsed: Partial<PersistedUiSettings>;
+  available: boolean;
 };
 
-export type { LocalUserIdentity } from "./user-identity.ts";
-
-type LastActiveSessionHost = {
-  settings: UiSettings;
-  applySettings(next: UiSettings): void;
+type SettingsStorageFallback = {
+  key: string;
+  record: Partial<PersistedUiSettings> & { gatewayUrl: string };
+  pendingNavigation: Record<string, ProfileNavigation> | null;
 };
 
-export function setLastActiveSessionKey(host: LastActiveSessionHost, next: string) {
-  const trimmed = next.trim();
-  if (!trimmed || host.settings.lastActiveSessionKey === trimmed) {
-    return;
-  }
-  host.applySettings({ ...host.settings, lastActiveSessionKey: trimmed });
+const SETTINGS_KEY_PREFIX = "openclaw.control.settings.v1:";
+const LEGACY_SETTINGS_KEY = "openclaw.control.settings.v1";
+export const NAV_WIDTH_MIN = 240;
+export const NAV_WIDTH_MAX = 400;
+const NAV_WIDTH_DEFAULT = 258;
+const CURRENT_GATEWAY_SELECTION_KEY_PREFIX = "openclaw.control.currentGateway.v1:";
+const LEGACY_TOKEN_SESSION_KEY = "openclaw.control.token.v1";
+const MAX_SCOPED_SESSION_ENTRIES = 10;
+
+export function settingsKeyForGateway(gatewayUrl: string): string {
+  return `${SETTINGS_KEY_PREFIX}${gatewayOriginScope(gatewayUrl)}`;
 }
 
-export type ApplicationStartupLocation = {
-  pathname: string;
-  search: string;
-  hash: string;
-};
-
-type NativeControlAuth = {
-  gatewayUrl?: string | null;
-  token?: string | null;
-  password?: string | null;
-};
-
-export type ApplicationStartupSettings = {
-  settings: UiSettings;
-  password: string | null;
-  pendingGatewayUrl: string | null;
-  pendingGatewayToken: string | null;
-  queryTokenUsed: boolean;
-  location: ApplicationStartupLocation;
-  changed: boolean;
-};
-
-declare global {
-  interface Window {
-    __OPENCLAW_NATIVE_CONTROL_AUTH__?: NativeControlAuth;
-  }
+function currentGatewaySelectionKeyForPage(pageUrl: string): string {
+  return `${CURRENT_GATEWAY_SELECTION_KEY_PREFIX}${gatewayOriginScope(pageUrl)}`;
 }
 
-export function resolveApplicationStartupSettings(
-  initialSettings: UiSettings,
-  location: ApplicationStartupLocation,
-): ApplicationStartupSettings {
-  let settings = initialSettings;
-  let changed = false;
-  let password: string | null = null;
-  let pendingGatewayUrl: string | null = null;
-  let pendingGatewayToken: string | null = null;
-  let queryTokenUsed = false;
-
-  const updateSettings = (patch: Partial<UiSettings>) => {
-    const entries = Object.entries(patch) as Array<
-      [keyof UiSettings, UiSettings[keyof UiSettings]]
-    >;
-    if (entries.every(([key, value]) => settings[key] === value)) {
-      return;
-    }
-    settings = { ...settings, ...patch };
-    changed = true;
-  };
-
-  const nativeAuth =
-    typeof window === "undefined" ? undefined : window["__OPENCLAW_NATIVE_CONTROL_AUTH__"];
-  if (nativeAuth) {
-    try {
-      delete window["__OPENCLAW_NATIVE_CONTROL_AUTH__"];
-    } catch {
-      window["__OPENCLAW_NATIVE_CONTROL_AUTH__"] = undefined;
-    }
-
-    const gatewayUrl = normalizeOptionalString(nativeAuth.gatewayUrl);
-    const token = normalizeOptionalString(nativeAuth.token);
-    const nativePassword = normalizeOptionalString(nativeAuth.password);
-    updateSettings({
-      ...(gatewayUrl ? { gatewayUrl } : {}),
-      ...(token ? { token } : {}),
-    });
-    if (nativePassword) {
-      password = nativePassword;
-    }
-  }
-
-  if (!location.search && !location.hash) {
-    return {
-      settings,
-      password,
-      pendingGatewayUrl,
-      pendingGatewayToken,
-      queryTokenUsed,
-      location,
-      changed,
-    };
-  }
-
-  const url = new URL(
-    `${location.pathname}${location.search}${location.hash}`,
-    "http://openclaw.local",
-  );
-  const params = new URLSearchParams(url.search);
-  const hashParams = new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
-  const gatewayUrlRaw = params.get("gatewayUrl") ?? hashParams.get("gatewayUrl");
-  const nextGatewayUrl = normalizeOptionalString(gatewayUrlRaw) ?? "";
-  const gatewayUrlChanged = Boolean(nextGatewayUrl && nextGatewayUrl !== settings.gatewayUrl);
-  const queryToken = params.get("token");
-  const hashToken = hashParams.get("token");
-  const hasTokenParam = hashToken != null || queryToken != null;
-  const token = normalizeOptionalString(hashToken ?? queryToken);
-  const session = normalizeOptionalString(params.get("session") ?? hashParams.get("session"));
-  const shouldResetSessionForToken = Boolean(token && !session && !gatewayUrlChanged);
-  let shouldCleanUrl = false;
-
-  if (params.has("token")) {
-    params.delete("token");
-    shouldCleanUrl = true;
-  }
-
-  if (hasTokenParam) {
-    if (queryToken != null) {
-      queryTokenUsed = true;
-      console.warn(
-        "[openclaw] Auth token passed as query parameter (?token=). Use URL fragment instead: #token=<token>. Query parameters may appear in server logs.",
-      );
-    }
-    if (token && gatewayUrlChanged) {
-      pendingGatewayToken = token;
-    } else if (token) {
-      updateSettings({ token });
-    }
-    hashParams.delete("token");
-    shouldCleanUrl = true;
-  }
-
-  if (shouldResetSessionForToken) {
-    updateSettings({
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-    });
-  }
-
-  if (params.has("password") || hashParams.has("password")) {
-    params.delete("password");
-    hashParams.delete("password");
-    shouldCleanUrl = true;
-  }
-
-  if (session) {
-    updateSettings({
-      sessionKey: session,
-      lastActiveSessionKey: session,
-    });
-  }
-
-  if (gatewayUrlRaw != null) {
-    pendingGatewayUrl = gatewayUrlChanged ? nextGatewayUrl : null;
-    if (!gatewayUrlChanged) {
-      pendingGatewayToken = null;
-    }
-    params.delete("gatewayUrl");
-    hashParams.delete("gatewayUrl");
-    shouldCleanUrl = true;
-  }
-
-  if (shouldCleanUrl) {
-    url.search = params.toString();
-    const nextHash = hashParams.toString();
-    url.hash = nextHash ? `#${nextHash}` : "";
-  }
-
-  return {
-    settings,
-    password,
-    pendingGatewayUrl,
-    pendingGatewayToken,
-    queryTokenUsed,
-    location: shouldCleanUrl
-      ? {
-          pathname: url.pathname,
-          search: url.search,
-          hash: url.hash,
-        }
-      : location,
-    changed,
-  };
+function normalizeSidebarPreTeamScope(value: unknown): string | null | undefined {
+  const agentId = normalizeOptionalString(value);
+  return value === null ? null : agentId ? normalizeAgentId(agentId) : undefined;
 }
 
-function isViteDevPage(): boolean {
-  if (typeof document === "undefined") {
-    return false;
-  }
-  return Boolean(document.querySelector('script[src*="/@vite/client"]'));
-}
-
-function formatHostWithPort(hostname: string, port: string): string {
-  const normalizedHost = hostname.includes(":") ? `[${hostname}]` : hostname;
-  return `${normalizedHost}:${port}`;
-}
+type BooleanSettingKey = {
+  [K in keyof UiPreferences]-?: UiPreferences[K] extends boolean | undefined ? K : never;
+}[keyof UiPreferences] &
+  keyof PersistedUiSettings;
 
 function deriveDefaultGatewayUrl(): { pageUrl: string; effectiveUrl: string } {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const configured =
-    typeof window !== "undefined" &&
-    normalizeOptionalString(
-      (window as WindowWithControlUiBasePath)["__OPENCLAW_CONTROL_UI_BASE_PATH__"],
-    );
-  const basePath = configured
-    ? normalizeBasePath(configured)
-    : inferBasePathFromPathname(location.pathname);
+  const basePath = resolveControlUiPaths(location.pathname)[0];
   const pageUrl = `${proto}://${location.host}${basePath}`;
-  if (!isViteDevPage()) {
+  const devGateway = configuredUiDevGateway();
+  if (devGateway) {
+    return { pageUrl, effectiveUrl: devGateway.gatewayUrl };
+  }
+  if (isRemoteControlUiIngress() || globalThis.OPENCLAW_UI_DEV_SERVER !== true) {
     return { pageUrl, effectiveUrl: pageUrl };
   }
-  const effectiveUrl = `${proto}://${formatHostWithPort(location.hostname, "18789")}`;
-  return { pageUrl, effectiveUrl };
+  const hostname = location.hostname;
+  const host = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+  return { pageUrl, effectiveUrl: `${proto}://${host}:18789` };
 }
 
-function getSessionStorage(): Storage | null {
-  return getSafeSessionStorage();
-}
-
-function normalizeGatewayTokenScope(gatewayUrl: string): string {
-  const trimmed = normalizeOptionalString(gatewayUrl) ?? "";
-  if (!trimmed) {
-    return "default";
+export function resolvePageGatewaySettings(settings: UiSettings): UiSettings {
+  const { effectiveUrl } = deriveDefaultGatewayUrl();
+  if (gatewayOriginScope(settings.gatewayUrl) === gatewayOriginScope(effectiveUrl)) {
+    return settings;
   }
+  const session = loadGatewaySessionSelection(effectiveUrl);
+  return {
+    ...settings,
+    gatewayUrl: effectiveUrl,
+    token: resolveGatewayCredentialsForUrlEdit(settings.gatewayUrl, effectiveUrl, {
+      token: settings.token,
+      password: "",
+    }).token,
+    sessionKey: session.sessionKey,
+    lastActiveSessionKey: session.lastActiveSessionKey,
+  };
+}
+
+export function readSettingsForGateway(
+  storage: Storage | null,
+  targetUrl: string,
+): PersistedSettingsSource | null {
+  const key = settingsKeyForGateway(targetUrl);
+  const cached = settingsFallback?.key === key ? settingsFallback : null;
+  let scoped: Partial<PersistedUiSettings> | undefined;
   try {
-    const base =
-      typeof location !== "undefined"
-        ? `${location.protocol}//${location.host}${location.pathname || "/"}`
-        : undefined;
-    const parsed = base ? new URL(trimmed, base) : new URL(trimmed);
-    const pathname =
-      parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "") || parsed.pathname;
-    return `${parsed.protocol}//${parsed.host}${pathname}`;
-  } catch {
-    return trimmed;
+    if (!storage && cached) {
+      return { gatewayUrl: targetUrl, parsed: cached.record, available: false };
+    }
+    scoped = asOptionalRecord(safeParseJson(storage?.getItem(key) ?? ""));
+  } catch (error) {
+    if (!cached) {
+      throw error;
+    }
+    return { gatewayUrl: targetUrl, parsed: cached.record, available: false };
   }
+  const storedUrl = normalizeOptionalString(scoped?.gatewayUrl);
+  if (storedUrl && gatewayOriginScope(storedUrl) !== gatewayOriginScope(targetUrl)) {
+    scoped = undefined;
+  }
+  if (cached?.pendingNavigation) {
+    scoped = {
+      ...scoped,
+      ...cached.record,
+      navigationByProfile: {
+        ...scoped?.navigationByProfile,
+        ...Object.fromEntries(
+          Object.entries(cached.pendingNavigation).map(([id, pending]) => [
+            id,
+            { ...scoped?.navigationByProfile?.[id], ...pending },
+          ]),
+        ),
+      },
+    };
+  }
+  if (!scoped) {
+    if (cached) {
+      settingsFallback = null;
+    }
+    return null;
+  }
+  const record = { ...scoped, gatewayUrl: normalizeOptionalString(scoped.gatewayUrl) ?? targetUrl };
+  if (cached || !settingsFallback?.pendingNavigation) {
+    settingsFallback = { key, record, pendingNavigation: cached?.pendingNavigation ?? null };
+  }
+  return {
+    gatewayUrl: record.gatewayUrl,
+    parsed: record,
+    available: Boolean(storage),
+  };
+}
+
+export function profileNavigation(
+  parsed: Partial<PersistedUiSettings> | undefined,
+  profileId: string,
+): ProfileNavigation | null {
+  const entry = asOptionalRecord(parsed?.navigationByProfile?.[profileId]);
+  const railShortcuts = normalizeSidebarEntries(entry?.railShortcuts);
+  return railShortcuts ? { railShortcuts } : null;
 }
 
 function tokenSessionKeyForGateway(gatewayUrl: string): string {
-  return `${TOKEN_SESSION_KEY_PREFIX}${normalizeGatewayTokenScope(gatewayUrl)}`;
+  return `${CONTROL_UI_TOKEN_SESSION_KEY_PREFIX}${gatewayOriginScope(gatewayUrl)}`;
 }
 
 function resolveScopedSessionSelection(
   gatewayUrl: string,
-  parsed: PersistedUiSettings,
+  parsed: Partial<PersistedUiSettings>,
   fallback: ScopedSessionSelection,
 ): ScopedSessionSelection {
-  const scope = normalizeGatewayTokenScope(gatewayUrl);
-  const scoped = parsed.sessionsByGateway?.[scope];
+  const scoped = parsed.sessionsByGateway?.[gatewayOriginScope(gatewayUrl)];
   const scopedSessionKey = normalizeOptionalString(scoped?.sessionKey);
   const scopedLastActiveSessionKey = normalizeOptionalString(scoped?.lastActiveSessionKey);
+  const scopedSelectedAgentId = normalizeOptionalString(scoped?.selectedAgentId);
   if (scopedSessionKey && scopedLastActiveSessionKey) {
     return {
       sessionKey: scopedSessionKey,
       lastActiveSessionKey: scopedLastActiveSessionKey,
+      ...(scopedSelectedAgentId
+        ? { selectedAgentId: normalizeAgentId(scopedSelectedAgentId) }
+        : {}),
     };
   }
 
-  const legacySessionKey = normalizeOptionalString(parsed.sessionKey) ?? fallback.sessionKey;
-  const legacyLastActiveSessionKey =
-    normalizeOptionalString(parsed.lastActiveSessionKey) ??
-    legacySessionKey ??
-    fallback.lastActiveSessionKey;
-
-  return {
-    sessionKey: legacySessionKey,
-    lastActiveSessionKey: legacyLastActiveSessionKey,
-  };
+  return fallback;
 }
 
 export function loadGatewaySessionSelection(gatewayUrl: string): ScopedSessionSelection {
   const fallback = { sessionKey: "main", lastActiveSessionKey: "main" };
   try {
     const storage = getSafeLocalStorage();
-    const raw =
-      storage?.getItem(settingsKeyForGateway(gatewayUrl)) ?? storage?.getItem(LEGACY_SETTINGS_KEY);
-    return raw
-      ? resolveScopedSessionSelection(gatewayUrl, JSON.parse(raw) as PersistedUiSettings, fallback)
-      : fallback;
+    const source = readSettingsForGateway(storage, gatewayUrl);
+    return source ? resolveScopedSessionSelection(gatewayUrl, source.parsed, fallback) : fallback;
   } catch {
     return fallback;
   }
@@ -400,7 +267,7 @@ export function loadGatewaySessionSelection(gatewayUrl: string): ScopedSessionSe
 
 function loadSessionToken(gatewayUrl: string): string {
   try {
-    const storage = getSessionStorage();
+    const storage = getSafeSessionStorage();
     if (!storage) {
       return "";
     }
@@ -412,24 +279,24 @@ function loadSessionToken(gatewayUrl: string): string {
   }
 }
 
-export function resolveGatewayTokenForUrlEdit(
+export function resolveGatewayCredentialsForUrlEdit(
   currentGatewayUrl: string,
   nextGatewayUrl: string,
-  currentToken: string,
-): string {
-  if (
-    normalizeGatewayTokenScope(currentGatewayUrl) === normalizeGatewayTokenScope(nextGatewayUrl)
-  ) {
-    return currentToken;
-  }
-  // Gateway tokens stay session-scoped across endpoint edits.
-  // Durable settings may contain scrubbed legacy tokens, but must not restore them here.
-  return loadSessionToken(nextGatewayUrl);
+  credentials: { token: string; password: string },
+): { token: string; password: string } {
+  const sameTokenScope =
+    gatewayOriginScope(currentGatewayUrl) === gatewayOriginScope(nextGatewayUrl);
+  const sameCredentialScope =
+    gatewayCredentialScope(currentGatewayUrl) === gatewayCredentialScope(nextGatewayUrl);
+  return {
+    token: sameTokenScope ? credentials.token : loadSessionToken(nextGatewayUrl),
+    password: sameCredentialScope ? credentials.password : "",
+  };
 }
 
-function persistSessionToken(gatewayUrl: string, token: string) {
+export function persistSessionToken(gatewayUrl: string, token: string) {
   try {
-    const storage = getSessionStorage();
+    const storage = getSafeSessionStorage();
     if (!storage) {
       return;
     }
@@ -441,170 +308,238 @@ function persistSessionToken(gatewayUrl: string, token: string) {
       return;
     }
     storage.removeItem(key);
-  } catch {
-    // best-effort
-  }
+  } catch {}
 }
 
-export function loadSettings(): UiSettings {
-  const { pageUrl: pageDerivedUrl, effectiveUrl: defaultUrl } = deriveDefaultGatewayUrl();
-  const storage = getSafeLocalStorage();
+let settingsFallback: SettingsStorageFallback | null = null;
 
-  const defaults: UiSettings = {
-    gatewayUrl: defaultUrl,
-    token: loadSessionToken(defaultUrl),
+type LivePreferenceOwner = { gatewayUrl: () => string; refresh: () => void };
+let livePreferenceOwner: LivePreferenceOwner | null = null;
+
+export function bindUiPreferences(owner: LivePreferenceOwner): () => void {
+  livePreferenceOwner = owner;
+  const stopIdentity = subscribeBackgroundPreferenceIdentity(() => {
+    if (livePreferenceOwner === owner) {
+      owner.refresh();
+    }
+  });
+  return () => {
+    stopIdentity();
+    if (livePreferenceOwner === owner) {
+      livePreferenceOwner = null;
+    }
+  };
+}
+
+export function loadSettings(gatewayUrl = livePreferenceOwner?.gatewayUrl()): UiSettings {
+  const preferences = loadUiPreferences(gatewayUrl);
+  return { ...preferences, token: loadSessionToken(preferences.gatewayUrl) };
+}
+
+export function loadUiPreferences(
+  requestedGatewayUrl = configuredUiDevGateway()?.gatewayUrl,
+): UiPreferences {
+  const storage = getSafeLocalStorage();
+  const targetGatewayUrl =
+    requestedGatewayUrl ??
+    (settingsFallback && (settingsFallback.pendingNavigation || !storage)
+      ? settingsFallback.record.gatewayUrl
+      : undefined);
+  const { pageUrl: pageDerivedUrl, effectiveUrl: defaultUrl } = deriveDefaultGatewayUrl();
+
+  const defaults: UiPreferences = {
+    gatewayUrl: targetGatewayUrl ?? defaultUrl,
     sessionKey: "main",
     lastActiveSessionKey: "main",
-    theme: "claw",
-    themeMode: "system",
-    chatShowThinking: true,
-    chatShowToolCalls: true,
-    chatPersistCommentary: false,
-    chatAutoScroll: "near-bottom",
-    splitRatio: 0.6,
+    theme: UI_APPEARANCE_DEFAULTS.theme,
+    themeMode: UI_APPEARANCE_DEFAULTS.themeMode,
+    chatShowThinking: UI_PREFERENCE_DEFAULTS.chatShowThinking,
+    chatShowToolCalls: UI_PREFERENCE_DEFAULTS.chatShowToolCalls,
+    chatPersistCommentary: UI_PREFERENCE_DEFAULTS.chatPersistCommentary,
+    chatShowTaskProgress: UI_APPEARANCE_DEFAULTS.chatShowTaskProgress,
+    chatCollapseTaskProgress: UI_APPEARANCE_DEFAULTS.chatCollapseTaskProgress,
+    chatSendShortcut: UI_APPEARANCE_DEFAULTS.chatSendShortcut,
+    catalogOpenTarget: UI_APPEARANCE_DEFAULTS.catalogOpenTarget,
+    talkChimeStart: true,
+    talkChimeEnd: true,
+    talkChimeReply: true,
     navCollapsed: false,
-    navWidth: 220,
-    sidebarPinnedRoutes: [...DEFAULT_SIDEBAR_PINNED_ROUTES],
-    sidebarMoreExpanded: false,
-    borderRadius: 50,
-    textScale: 100,
+    navWidth: NAV_WIDTH_DEFAULT,
+    sidebarAgentsMode: "chip",
+    sidebarEntries: [...DEFAULT_SIDEBAR_ENTRIES],
+    sidebarLiveActivity: UI_APPEARANCE_DEFAULTS.sidebarLiveActivity,
+    showAdvancedSettings: false,
+    pinnedAgentIds: [],
   };
 
   try {
-    // First check for legacy key (no scope), then check for scoped key
-    const scopedKey = settingsKeyForGateway(defaults.gatewayUrl);
-    const raw =
-      storage?.getItem(scopedKey) ??
-      storage?.getItem(SETTINGS_KEY_PREFIX + "default") ??
-      storage?.getItem(LEGACY_SETTINGS_KEY);
-    if (!raw) {
-      return defaults;
+    let selectedGatewayUrl = targetGatewayUrl;
+    if (!selectedGatewayUrl) {
+      try {
+        selectedGatewayUrl = normalizeOptionalString(
+          storage?.getItem(currentGatewaySelectionKeyForPage(pageDerivedUrl)),
+        );
+      } catch {
+        selectedGatewayUrl = settingsFallback?.record.gatewayUrl;
+      }
     }
-    const parsed = JSON.parse(raw) as PersistedUiSettings;
-    const parsedGatewayUrl = normalizeOptionalString(parsed.gatewayUrl) ?? defaults.gatewayUrl;
-    const gatewayUrl = parsedGatewayUrl === pageDerivedUrl ? defaultUrl : parsedGatewayUrl;
+    const source =
+      (selectedGatewayUrl ? readSettingsForGateway(storage, selectedGatewayUrl) : null) ??
+      (targetGatewayUrl ? null : readSettingsForGateway(storage, defaultUrl));
+    if (!source) {
+      return { ...defaults, background: loadBackgroundPreference(defaults.gatewayUrl) };
+    }
+    const parsed = source.parsed;
+    const parsedGatewayUrl = source.gatewayUrl;
+    const gatewayUrl =
+      targetGatewayUrl ?? (parsedGatewayUrl === pageDerivedUrl ? defaultUrl : parsedGatewayUrl);
     const scopedSessionSelection = resolveScopedSessionSelection(gatewayUrl, parsed, defaults);
-    const customTheme = parseImportedCustomTheme((parsed as { customTheme?: unknown }).customTheme);
-    const { theme, mode } = parseThemeSelection(
-      (parsed as { theme?: unknown }).theme,
-      (parsed as { themeMode?: unknown }).themeMode,
-    );
-    const settings: UiSettings = {
+    const customTheme = parseImportedCustomTheme(parsed.customTheme);
+    const { theme, mode } = parseThemeSelection(parsed.theme, parsed.themeMode);
+    const textScale = normalizeTextScale(parsed.textScale);
+    const parsedRecord = asOptionalRecord(parsed) ?? {};
+    const profileId = resolveProfileAppearanceProfileId(gatewayUrl);
+    const personalNavigation = profileId ? profileNavigation(parsed, profileId) : null;
+    const booleanSetting = <K extends BooleanSettingKey>(key: K) => {
+      const value = parsed[key];
+      return typeof value === "boolean" ? value : defaults[key];
+    };
+    const settings: UiPreferences = {
       gatewayUrl,
-      // Gateway auth is intentionally in-memory only; scrub any legacy persisted token on load.
-      token: loadSessionToken(gatewayUrl),
       sessionKey: scopedSessionSelection.sessionKey,
       lastActiveSessionKey: scopedSessionSelection.lastActiveSessionKey,
+      selectedAgentId: scopedSessionSelection.selectedAgentId,
       theme: theme === "custom" && !customTheme ? "claw" : theme,
       themeMode: mode,
-      chatShowThinking:
-        typeof parsed.chatShowThinking === "boolean"
-          ? parsed.chatShowThinking
-          : defaults.chatShowThinking,
-      chatShowToolCalls:
-        typeof parsed.chatShowToolCalls === "boolean"
-          ? parsed.chatShowToolCalls
-          : defaults.chatShowToolCalls,
-      chatPersistCommentary:
-        typeof parsed.chatPersistCommentary === "boolean"
-          ? parsed.chatPersistCommentary
-          : defaults.chatPersistCommentary,
-      chatAutoScroll: normalizeChatAutoScrollMode(parsed.chatAutoScroll),
-      splitRatio:
-        typeof parsed.splitRatio === "number" &&
-        parsed.splitRatio >= 0.4 &&
-        parsed.splitRatio <= 0.7
-          ? parsed.splitRatio
-          : defaults.splitRatio,
-      navCollapsed:
-        typeof parsed.navCollapsed === "boolean" ? parsed.navCollapsed : defaults.navCollapsed,
+      accent: normalizeAccentColor(parsed.accent),
+      fontUi: normalizeTypefaceOverride(parsed.fontUi),
+      fontChat: normalizeTypefaceOverride(parsed.fontChat),
+      background: loadBackgroundPreference(gatewayUrl),
+      tabIcon: normalizeTabIconPreference(parsed.tabIcon),
+      terminalFontFamily: normalizeTerminalFontFamily(parsed.terminalFontFamily),
+      chatShowThinking: booleanSetting("chatShowThinking"),
+      chatShowToolCalls: booleanSetting("chatShowToolCalls"),
+      chatInlineCommands: booleanSetting("chatInlineCommands"),
+      chatPersistCommentary: booleanSetting("chatPersistCommentary"),
+      chatShowTaskProgress: booleanSetting("chatShowTaskProgress"),
+      chatCollapseTaskProgress: booleanSetting("chatCollapseTaskProgress"),
+      chatBubbleSessionKeys: normalizeChatBubbleSessionKeys(parsed.chatBubbleSessionKeys),
+      chatBubbleDisabledSessionKeys: normalizeChatBubbleSessionKeys(
+        parsed.chatBubbleDisabledSessionKeys,
+      ),
+      chatSendShortcut: normalizeChatSendShortcut(parsed.chatSendShortcut),
+      chatFollowUpMode: normalizeChatFollowUpModeOverride(parsed.chatFollowUpMode),
+      catalogOpenTarget: normalizeCatalogOpenTarget(parsed.catalogOpenTarget),
+      realtimeTalkInputDeviceId: normalizeOptionalString(parsed.realtimeTalkInputDeviceId),
+      realtimeTalkVideoDeviceId: normalizeOptionalString(parsed.realtimeTalkVideoDeviceId),
+      talkChimeStart: parsed.talkChimeStart !== false,
+      talkChimeEnd: parsed.talkChimeEnd !== false,
+      talkChimeReply: parsed.talkChimeReply !== false,
+      talkCameraAutoEnable:
+        typeof parsed.talkCameraAutoEnable === "boolean" ? parsed.talkCameraAutoEnable : undefined,
+      chatSplitLayout: normalizeChatSplitLayout(parsed.chatSplitLayout),
+      chatWorkspaceDock: normalizeChatWorkspaceDock(parsed.chatWorkspaceDock),
+      boardSessionViews: normalizeBoardSessionViews(parsed.boardSessionViews),
+      dashboardsDisplay: normalizeDashboardsDisplay(parsed.dashboardsDisplay),
+      activityProfileUsageCollapsed: parsed.activityProfileUsageCollapsed === true || undefined,
+      sessionFilesDisplay: normalizeSessionFilesDisplay(parsed.sessionFilesDisplay),
+      sidebarSessionLayouts: normalizeSidebarSessionLayouts(parsed.sidebarSessionLayouts),
+      sidebarSessionActivePanels: normalizeSidebarSessionActivePanels(
+        parsed.sidebarSessionActivePanels,
+      ),
+      navCollapsed: defaults.navCollapsed,
       navWidth:
-        typeof parsed.navWidth === "number" && parsed.navWidth >= 200 && parsed.navWidth <= 400
+        typeof parsed.navWidth === "number" &&
+        parsed.navWidth >= NAV_WIDTH_MIN &&
+        parsed.navWidth <= NAV_WIDTH_MAX
           ? parsed.navWidth
           : defaults.navWidth,
-      sidebarPinnedRoutes:
-        normalizeSidebarPinnedRoutes(parsed.sidebarPinnedRoutes) ?? defaults.sidebarPinnedRoutes,
-      sidebarMoreExpanded:
-        typeof parsed.sidebarMoreExpanded === "boolean"
-          ? parsed.sidebarMoreExpanded
-          : defaults.sidebarMoreExpanded,
-      borderRadius:
-        typeof parsed.borderRadius === "number" &&
-        parsed.borderRadius >= 0 &&
-        parsed.borderRadius <= 100
-          ? snapBorderRadius(parsed.borderRadius)
-          : defaults.borderRadius,
-      textScale: normalizeTextScale(parsed.textScale, defaults.textScale),
+      sidebarAgentsMode: parsed.sidebarAgentsMode === "roster" ? "roster" : "chip",
+      sidebarPreTeamScope: normalizeSidebarPreTeamScope(parsed.sidebarPreTeamScope),
+      sidebarCollapsedAgentIds: normalizeUniqueTrimmedStringList(parsed.sidebarCollapsedAgentIds),
+      sidebarRecentlyCreatedAgentId: normalizeOptionalString(parsed.sidebarRecentlyCreatedAgentId),
+      sidebarEntries: profileId
+        ? (personalNavigation?.railShortcuts ?? defaults.sidebarEntries)
+        : (normalizeSidebarEntries(parsedRecord.railShortcuts) ?? defaults.sidebarEntries),
+      sidebarLiveActivity: booleanSetting("sidebarLiveActivity"),
+      chatMessageMaxWidth: normalizeChatMessageMaxWidth(parsed.chatMessageMaxWidth),
+      showAdvancedSettings: booleanSetting("showAdvancedSettings"),
+      pinnedAgentIds: normalizeUniqueTrimmedStringList(parsed.pinnedAgentIds),
+      textScale: textScale !== UI_APPEARANCE_DEFAULTS.textScale ? textScale : undefined,
       customTheme: customTheme ?? undefined,
       locale: isSupportedLocale(parsed.locale) ? parsed.locale : undefined,
+      ...(parsed.lobsterPetVisits === false ? { lobsterPetVisits: false } : {}),
+      ...(parsed.lobsterPetSounds === true ? { lobsterPetSounds: true } : {}),
+      ...(parsed.sessionDeleteConfirm === false ? { sessionDeleteConfirm: false } : {}),
+      ...(parsed.chatModelChangeConfirm === false ? { chatModelChangeConfirm: false } : {}),
+      dismissedReadOnlyConfigNotice: normalizeOptionalString(parsed.dismissedReadOnlyConfigNotice),
+      ...(parsed.openLinksInControlUiBrowser === true ? { openLinksInControlUiBrowser: true } : {}),
+      ...(parsed.openLinksExternally === true ? { openLinksExternally: true } : {}),
     };
-    if ("token" in parsed) {
-      persistSettings(settings);
-    }
     return settings;
   } catch {
     return defaults;
   }
 }
 
-export function saveSettings(next: UiSettings) {
-  persistSettings(next);
+type SettingsChangeListener = (previous: UiSettings, next: UiSettings) => void;
+let settingsChangeListener: SettingsChangeListener | null = null;
+
+export function setSettingsChangeListener(listener: SettingsChangeListener | null) {
+  settingsChangeListener = listener;
 }
 
-export function patchSettings(patch: Partial<UiSettings>): UiSettings {
-  const next = { ...loadSettings(), ...patch };
-  persistSettings(next);
+export function patchSettings(
+  patch: Partial<UiSettings>,
+  options: { selectGateway?: boolean } = {},
+): UiSettings {
+  const previous = loadSettings(patch.gatewayUrl);
+  const next = { ...previous, ...patch };
+  saveSettings(next, {
+    selectGateway: options.selectGateway ?? patch.gatewayUrl !== undefined,
+    writeShortcuts: Object.hasOwn(patch, "sidebarEntries"),
+  });
+  settingsChangeListener?.(previous, next);
   return next;
 }
 
-export function loadLocalUserIdentity(): LocalUserIdentity {
+export function saveSettings(
+  next: UiSettings,
+  options: {
+    selectGateway?: boolean;
+    writeShortcuts?: boolean;
+  } = {},
+) {
   const storage = getSafeLocalStorage();
-  try {
-    const raw = storage?.getItem(LOCAL_USER_IDENTITY_KEY);
-    if (!raw) {
-      return normalizeLocalUserIdentity();
-    }
-    return normalizeLocalUserIdentity(JSON.parse(raw) as Partial<LocalUserIdentity>);
-  } catch {
-    return normalizeLocalUserIdentity();
-  }
-}
-
-export function saveLocalUserIdentity(next: LocalUserIdentity) {
-  const storage = getSafeLocalStorage();
-  const normalized = normalizeLocalUserIdentity(next);
-  try {
-    if (!hasLocalUserIdentity(normalized)) {
-      storage?.removeItem(LOCAL_USER_IDENTITY_KEY);
-      return;
-    }
-    storage?.setItem(LOCAL_USER_IDENTITY_KEY, JSON.stringify(normalized));
-  } catch {
-    // best-effort — quota exceeded or security restrictions should not
-    // prevent in-memory identity updates from being applied
-  }
-}
-
-function persistSettings(next: UiSettings) {
-  persistSessionToken(next.gatewayUrl, next.token);
-  const storage = getSafeLocalStorage();
-  const scope = normalizeGatewayTokenScope(next.gatewayUrl);
+  const scope = gatewayOriginScope(next.gatewayUrl);
   const scopedKey = settingsKeyForGateway(next.gatewayUrl);
   let existingSessionsByGateway: Record<string, ScopedSessionSelection> = {};
+  let source: PersistedSettingsSource | null = null;
+  let available = Boolean(storage);
   try {
-    // Try to migrate from legacy key or other scopes
-    const raw =
-      storage?.getItem(scopedKey) ??
-      storage?.getItem(SETTINGS_KEY_PREFIX + "default") ??
-      storage?.getItem("openclaw.control.settings.v1");
-    if (raw) {
-      const parsed = JSON.parse(raw) as PersistedUiSettings;
+    source = readSettingsForGateway(storage, next.gatewayUrl);
+    available &&= source?.available !== false;
+    if (source) {
+      const parsed = source.parsed;
       if (parsed.sessionsByGateway && typeof parsed.sessionsByGateway === "object") {
         existingSessionsByGateway = parsed.sessionsByGateway;
       }
     }
   } catch {
-    // best-effort
+    available = false;
+  }
+  const profileId = resolveProfileAppearanceProfileId(next.gatewayUrl);
+  const writesShortcuts = options.writeShortcuts !== false;
+  const pendingNavigation = {
+    ...(settingsFallback?.key === scopedKey ? settingsFallback.pendingNavigation : null),
+  };
+  if (
+    profileId &&
+    writesShortcuts &&
+    JSON.stringify(next.sidebarEntries) !==
+      JSON.stringify(profileNavigation(source?.parsed, profileId)?.railShortcuts)
+  ) {
+    pendingNavigation[profileId] = { railShortcuts: next.sidebarEntries };
   }
   const sessionsByGateway = Object.fromEntries(
     [
@@ -614,6 +549,9 @@ function persistSettings(next: UiSettings) {
         {
           sessionKey: next.sessionKey,
           lastActiveSessionKey: next.lastActiveSessionKey,
+          ...(normalizeOptionalString(next.selectedAgentId)
+            ? { selectedAgentId: normalizeAgentId(next.selectedAgentId) }
+            : {}),
         },
       ],
     ].slice(-MAX_SCOPED_SESSION_ENTRIES),
@@ -622,27 +560,101 @@ function persistSettings(next: UiSettings) {
     gatewayUrl: next.gatewayUrl,
     theme: next.theme,
     themeMode: next.themeMode,
+    accent: normalizeAccentColor(next.accent),
+    fontUi: normalizeTypefaceOverride(next.fontUi),
+    fontChat: normalizeTypefaceOverride(next.fontChat),
+    tabIcon: normalizeTabIconPreference(next.tabIcon),
+    terminalFontFamily: normalizeTerminalFontFamily(next.terminalFontFamily),
     chatShowThinking: next.chatShowThinking,
     chatShowToolCalls: next.chatShowToolCalls,
-    chatPersistCommentary: next.chatPersistCommentary ?? false,
-    chatAutoScroll: normalizeChatAutoScrollMode(next.chatAutoScroll),
-    splitRatio: next.splitRatio,
-    navCollapsed: next.navCollapsed,
+    chatInlineCommands: next.chatInlineCommands === true ? true : undefined,
+    chatPersistCommentary: next.chatPersistCommentary ?? true,
+    chatShowTaskProgress: next.chatShowTaskProgress === false ? false : undefined,
+    chatCollapseTaskProgress: next.chatCollapseTaskProgress === true ? true : undefined,
+    chatBubbleSessionKeys: normalizeChatBubbleSessionKeys(next.chatBubbleSessionKeys),
+    chatBubbleDisabledSessionKeys: normalizeChatBubbleSessionKeys(
+      next.chatBubbleDisabledSessionKeys,
+    ),
+    chatSendShortcut: next.chatSendShortcut === "modifier-enter" ? "modifier-enter" : undefined,
+    chatFollowUpMode: normalizeChatFollowUpModeOverride(next.chatFollowUpMode),
+    catalogOpenTarget: next.catalogOpenTarget === "terminal" ? "terminal" : undefined,
+    realtimeTalkInputDeviceId: normalizeOptionalString(next.realtimeTalkInputDeviceId),
+    realtimeTalkVideoDeviceId: normalizeOptionalString(next.realtimeTalkVideoDeviceId),
+    talkChimeStart: next.talkChimeStart,
+    talkChimeEnd: next.talkChimeEnd,
+    talkChimeReply: next.talkChimeReply,
+    talkCameraAutoEnable: next.talkCameraAutoEnable,
+    chatSplitLayout: next.chatSplitLayout || undefined,
+    chatWorkspaceDock: next.chatWorkspaceDock === "bottom" ? "bottom" : undefined,
+    boardSessionViews:
+      next.boardSessionViews && Object.keys(next.boardSessionViews).length > 0
+        ? next.boardSessionViews
+        : undefined,
+    dashboardsDisplay: normalizeDashboardsDisplay(next.dashboardsDisplay),
+    activityProfileUsageCollapsed: next.activityProfileUsageCollapsed === true || undefined,
+    sessionFilesDisplay: normalizeSessionFilesDisplay(next.sessionFilesDisplay),
+    sidebarSessionLayouts:
+      next.sidebarSessionLayouts && Object.keys(next.sidebarSessionLayouts).length > 0
+        ? next.sidebarSessionLayouts
+        : undefined,
+    sidebarSessionActivePanels:
+      next.sidebarSessionActivePanels && Object.keys(next.sidebarSessionActivePanels).length > 0
+        ? next.sidebarSessionActivePanels
+        : undefined,
     navWidth: next.navWidth,
-    sidebarPinnedRoutes: next.sidebarPinnedRoutes,
-    sidebarMoreExpanded: next.sidebarMoreExpanded,
-    borderRadius: next.borderRadius,
-    textScale: normalizeTextScale(next.textScale),
-    ...(next.customTheme ? { customTheme: next.customTheme } : {}),
+    sidebarAgentsMode: next.sidebarAgentsMode === "roster" ? "roster" : "chip",
+    sidebarPreTeamScope: normalizeSidebarPreTeamScope(next.sidebarPreTeamScope),
+    sidebarCollapsedAgentIds: next.sidebarCollapsedAgentIds?.length
+      ? normalizeUniqueTrimmedStringList(next.sidebarCollapsedAgentIds)
+      : undefined,
+    railShortcuts:
+      !profileId && writesShortcuts ? next.sidebarEntries : source?.parsed.railShortcuts,
+    personalSessionGroups: source?.parsed.personalSessionGroups,
+    sidebarEntries: source?.parsed.sidebarEntries,
+    sidebarPinnedRoutes: source?.parsed.sidebarPinnedRoutes,
+    navigationByProfile: {
+      ...source?.parsed.navigationByProfile,
+      ...Object.fromEntries(
+        Object.entries(pendingNavigation).map(([id, value]) => [
+          id,
+          { ...source?.parsed.navigationByProfile?.[id], ...value },
+        ]),
+      ),
+    },
+    sidebarLiveActivity: next.sidebarLiveActivity === false ? false : undefined,
+    chatMessageMaxWidth: normalizeChatMessageMaxWidth(next.chatMessageMaxWidth),
+    showAdvancedSettings: next.showAdvancedSettings === true ? true : undefined,
+    pinnedAgentIds: next.pinnedAgentIds?.length ? next.pinnedAgentIds : undefined,
+    sidebarRecentlyCreatedAgentId: normalizeOptionalString(next.sidebarRecentlyCreatedAgentId),
+    textScale: next.textScale !== undefined ? normalizeTextScale(next.textScale) : undefined,
+    customTheme: next.customTheme || undefined,
     sessionsByGateway,
-    ...(next.locale ? { locale: next.locale } : {}),
+    locale: next.locale || undefined,
+    lobsterPetVisits: next.lobsterPetVisits === false ? false : undefined,
+    lobsterPetSounds: next.lobsterPetSounds === true ? true : undefined,
+    sessionDeleteConfirm: next.sessionDeleteConfirm === false ? false : undefined,
+    chatModelChangeConfirm: next.chatModelChangeConfirm === false ? false : undefined,
+    dismissedReadOnlyConfigNotice: normalizeOptionalString(next.dismissedReadOnlyConfigNotice),
+    openLinksInControlUiBrowser: next.openLinksInControlUiBrowser === true ? true : undefined,
+    openLinksExternally: next.openLinksExternally === true ? true : undefined,
   };
+  saveBackgroundPreference(next.gatewayUrl, next.background);
   const serialized = JSON.stringify(persisted);
+  settingsFallback = { key: scopedKey, record: persisted, pendingNavigation };
   try {
-    storage?.setItem(scopedKey, serialized);
-    storage?.setItem(LEGACY_SETTINGS_KEY, serialized);
-  } catch {
-    // best-effort — quota exceeded or security restrictions should not
-    // prevent in-memory settings and visual updates from being applied
+    const { pageUrl } = deriveDefaultGatewayUrl();
+    const selectionKey = currentGatewaySelectionKeyForPage(pageUrl);
+    if (available && storage) {
+      storage.setItem(scopedKey, serialized);
+      if (options.selectGateway || storage.getItem(selectionKey) == null) {
+        storage.setItem(selectionKey, next.gatewayUrl);
+      }
+      storage.removeItem(LEGACY_SETTINGS_KEY);
+      settingsFallback.pendingNavigation = null;
+    }
+  } catch {}
+  const owner = livePreferenceOwner;
+  if (owner && gatewayOriginScope(owner.gatewayUrl()) === scope) {
+    owner.refresh();
   }
 }

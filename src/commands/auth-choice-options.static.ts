@@ -1,5 +1,3 @@
-// Static auth-choice option definitions used before provider manifests are loaded.
-import { resolveLegacyAuthChoiceAliasesForCli } from "./auth-choice-legacy.js";
 import type { AuthChoice, AuthChoiceGroupId } from "./onboard-types.js";
 
 export type AuthChoiceOption = {
@@ -11,7 +9,8 @@ export type AuthChoiceOption = {
   groupLabel?: string;
   groupHint?: string;
   assistantPriority?: number;
-  assistantVisibility?: "visible" | "manual-only";
+  assistantVisibility?: "visible" | "manual-only" | "detected-only";
+  modelTarget?: "utility";
   onboardingFeatured?: boolean;
 };
 
@@ -19,6 +18,7 @@ export type AuthChoiceGroup = {
   value: AuthChoiceGroupId;
   label: string;
   hint?: string;
+  methodMessage?: string;
   providerIds?: string[];
   options: AuthChoiceOption[];
 };
@@ -34,24 +34,16 @@ export const CORE_AUTH_CHOICE_OPTIONS: ReadonlyArray<AuthChoiceOption> = [
   },
 ];
 
-/** Format static auth-choice values for Commander help/validation text. */
-export function formatStaticAuthChoiceChoicesForCli(params?: {
-  includeSkip?: boolean;
-  includeLegacyAliases?: boolean;
-  config?: import("../config/config.js").OpenClawConfig;
-  workspaceDir?: string;
-  env?: NodeJS.ProcessEnv;
-}): string {
-  const includeSkip = params?.includeSkip ?? true;
-  const includeLegacyAliases = params?.includeLegacyAliases ?? false;
-  const values = CORE_AUTH_CHOICE_OPTIONS.map((opt) => opt.value);
+export const GENERIC_PROVIDER_AUTH_CHOICES: ReadonlyArray<AuthChoice> = [
+  "setup-token",
+  "token",
+  "apiKey",
+];
 
-  if (includeSkip) {
-    values.push("skip");
-  }
-  if (includeLegacyAliases) {
-    values.push(...resolveLegacyAuthChoiceAliasesForCli(params));
-  }
-
-  return values.join("|");
+export function formatStaticAuthChoiceChoicesForCli(): string {
+  return [
+    ...CORE_AUTH_CHOICE_OPTIONS.map((opt) => opt.value),
+    ...GENERIC_PROVIDER_AUTH_CHOICES,
+    "skip",
+  ].join("|");
 }

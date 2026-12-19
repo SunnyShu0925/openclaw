@@ -1,21 +1,29 @@
-import { loadModelCatalog } from "openclaw/plugin-sdk/agent-runtime";
-// Discord provider module implements model/runtime integration.
+import { CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY } from "openclaw/plugin-sdk/approval-handler-adapter-runtime";
 import type { ChannelRuntimeSurface } from "openclaw/plugin-sdk/channel-contract";
-import {
-  listNativeCommandSpecsForConfig,
-  listSkillCommandsForAgents,
-} from "openclaw/plugin-sdk/command-auth-native";
+import type { PluginRuntime } from "openclaw/plugin-sdk/channel-core";
+import { registerChannelRuntimeContext } from "openclaw/plugin-sdk/channel-runtime-context";
 import type { OpenClawConfig, ReplyToMode } from "openclaw/plugin-sdk/config-contracts";
-import { createConnectedChannelStatusPatch } from "openclaw/plugin-sdk/gateway-runtime";
+import { formatThreadBindingDurationLabel } from "openclaw/plugin-sdk/conversation-runtime";
 import {
   resolveNativeCommandsEnabled,
   resolveNativeSkillsEnabled,
 } from "openclaw/plugin-sdk/native-command-config-runtime";
+import { asDateTimestampMs, resolvePromptHistoryLimit } from "openclaw/plugin-sdk/number-runtime";
+import type { PluginServiceSchedulerV1 } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveTextChunkLimit } from "openclaw/plugin-sdk/reply-chunking";
-import { getRuntimeConfig } from "openclaw/plugin-sdk/runtime-config-snapshot";
-import { isVerbose, logVerbose, shouldLogVerbose, warn } from "openclaw/plugin-sdk/runtime-env";
-import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
-import { createNonExitingRuntime, type RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
+import {
+  createRuntimeConfigReader,
+  captureRuntimeConfigAsyncReader,
+} from "openclaw/plugin-sdk/runtime-config-snapshot";
+import {
+  logVerbose,
+  danger,
+  warn,
+  createSubsystemLogger,
+  createNonExitingRuntime,
+  shouldLogVerbose,
+  type RuntimeEnv,
+} from "openclaw/plugin-sdk/runtime-env";
 import {
   GROUP_POLICY_BLOCKED_LABEL,
   resolveOpenProviderRuntimeGroupPolicy,
@@ -24,51 +32,74 @@ import {
 } from "openclaw/plugin-sdk/runtime-group-policy";
 import { formatErrorMessage } from "openclaw/plugin-sdk/ssrf-runtime";
 import {
+  normalizeOptionalString,
+  summarizeStringEntries,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { raceWithTimeout } from "openclaw/plugin-sdk/time-runtime";
+import {
   resolveDiscordAccount,
   resolveDiscordAccountAllowFrom,
   resolveDiscordAccountDmPolicy,
 } from "../accounts.js";
-import { Client } from "../internal/discord.js";
+import { createDiscordActivityButton } from "../activities/interaction.js";
+import type { DiscordCommandDeployHashStore } from "../command-deploy-store.js";
+import { getDiscordEndpointRuntime } from "../endpoint-runtime.js";
+import {
+  getDiscordExecApprovalApprovers,
+  isDiscordExecApprovalClientEnabled,
+} from "../exec-approvals.js";
+import type {
+  BaseMessageInteractiveComponent,
+  DiscordCommand,
+  Modal,
+} from "../internal/discord.js";
 import { GatewayCloseCodes } from "../internal/gateway.js";
-import { fetchDiscordApplicationId, parseApplicationIdFromToken } from "../probe.js";
+import { parseApplicationIdFromToken, probeDiscordApplicationId } from "../probe.js";
 import { normalizeDiscordToken } from "../token.js";
+import { createDiscordVoiceCommand, DISCORD_VOICE_COMMAND_SPEC } from "../voice/command.js";
 import { resolveDiscordVoiceEnabled } from "../voice/config.js";
-import { createDiscordAutoPresenceController } from "./auto-presence.js";
+import { setDiscordTranscriptsVoiceManager } from "../voice/transcripts-source.js";
+import {
+  createAgentComponentControls,
+  createDiscordComponentControls,
+  createDiscordComponentModal,
+} from "./agent-components.js";
 import { resolveDiscordSlashCommandConfig } from "./commands.js";
+import {
+  createDiscordExecApprovalButtonContext,
+  createExecApprovalButton,
+} from "./exec-approvals.js";
 import type { MutableDiscordGateway } from "./gateway-handle.js";
-import { createDiscordGatewayPlugin } from "./gateway-plugin.js";
 import { createDiscordGatewaySupervisor } from "./gateway-supervisor.js";
 import { registerDiscordListener } from "./listeners.js";
-import { createDiscordNativeCommand } from "./native-command.js";
-import { probeDiscordAcpBindingHealth } from "./provider.acp.js";
+import { createDiscordLivePolicyReader } from "./live-policy.js";
+import type { DiscordCommandArgContext } from "./native-command-ui.types.js";
+import {
+  createDiscordCommandArgFallbackButton,
+  createDiscordModelPickerFallbackButton,
+  createDiscordModelPickerFallbackSelect,
+  createDiscordNativeCommand,
+} from "./native-command.js";
 import { resolveDiscordAllowlistConfig } from "./provider.allowlist.js";
-import { cleanupDiscordProviderStartup } from "./provider.cleanup.js";
-import {
-  resolveDiscordProviderCommandSpecs,
-  type GetPluginCommandSpecs,
-} from "./provider.commands.js";
-import { logDiscordResolvedConfig } from "./provider.config-log.js";
-import {
-  formatDiscordDeployErrorDetails,
-  formatDiscordDeployErrorMessage,
-} from "./provider.deploy-errors.js";
+import { resolveDiscordProviderCommandSpecs } from "./provider.commands.js";
 import { runDiscordCommandDeployInBackground } from "./provider.deploy.js";
-import { createDiscordProviderInteractionSurface } from "./provider.interactions.js";
 import { runDiscordGatewayLifecycle } from "./provider.lifecycle.js";
-import { logDiscordStartupPhase as logDiscordStartupPhaseBase } from "./provider.startup-log.js";
 import {
   createDiscordMonitorClient,
   fetchDiscordBotIdentity,
   registerDiscordMonitorListeners,
 } from "./provider.startup.js";
+import { createDiscordQuestionButton } from "./questions.js";
 import { resolveDiscordRestFetch } from "./rest-fetch.js";
 import { formatDiscordStartupStatusMessage } from "./startup-status.js";
-import type { DiscordMonitorStatusSink } from "./status.js";
+import { createDiscordReadyStatusPatch, type DiscordMonitorStatusSink } from "./status.js";
 
 export type MonitorDiscordOpts = {
+  scheduler: PluginServiceSchedulerV1;
   token?: string;
   accountId?: string;
   config?: OpenClawConfig;
+  readConfig?: () => OpenClawConfig;
   runtime?: RuntimeEnv;
   channelRuntime?: ChannelRuntimeSurface;
   abortSignal?: AbortSignal;
@@ -76,101 +107,21 @@ export type MonitorDiscordOpts = {
   historyLimit?: number;
   replyToMode?: ReplyToMode;
   setStatus?: DiscordMonitorStatusSink;
+  commandDeployHashStore?: DiscordCommandDeployHashStore;
 };
 
 const DEFAULT_DISCORD_MEDIA_MAX_MB = 100;
+const DISCORD_ACP_STATUS_PROBE_TIMEOUT_MS = 8_000;
+const DISCORD_ACP_STALE_RUNNING_ACTIVITY_MS = 2 * 60 * 1000;
 
-type DiscordVoiceManager = import("../voice/manager.js").DiscordVoiceManager;
-
-type DiscordVoiceRuntimeModule = typeof import("../voice/manager.runtime.js");
-type DiscordProviderSessionRuntimeModule = typeof import("./provider-session.runtime.js");
-
-let discordVoiceRuntimePromise: Promise<DiscordVoiceRuntimeModule> | undefined;
-let discordProviderSessionRuntimePromise: Promise<DiscordProviderSessionRuntimeModule> | undefined;
-
-let fetchDiscordApplicationIdForTesting: typeof fetchDiscordApplicationId | undefined;
-let createDiscordNativeCommandForTesting: typeof createDiscordNativeCommand | undefined;
-let runDiscordGatewayLifecycleForTesting: typeof runDiscordGatewayLifecycle | undefined;
-let loadDiscordVoiceRuntimeForTesting: (() => Promise<DiscordVoiceRuntimeModule>) | undefined;
-let loadDiscordProviderSessionRuntimeForTesting:
-  | (() => Promise<DiscordProviderSessionRuntimeModule>)
-  | undefined;
-let createClientForTesting:
-  | ((
-      options: ConstructorParameters<typeof Client>[0],
-      handlers: ConstructorParameters<typeof Client>[1],
-      plugins: ConstructorParameters<typeof Client>[2],
-    ) => Client)
-  | undefined;
-let getPluginCommandSpecsForTesting: GetPluginCommandSpecs | undefined;
-let resolveDiscordAccountForTesting: typeof resolveDiscordAccount | undefined;
-let resolveNativeCommandsEnabledForTesting: typeof resolveNativeCommandsEnabled | undefined;
-let resolveNativeSkillsEnabledForTesting: typeof resolveNativeSkillsEnabled | undefined;
-let listNativeCommandSpecsForConfigForTesting: typeof listNativeCommandSpecsForConfig | undefined;
-let listSkillCommandsForAgentsForTesting: typeof listSkillCommandsForAgents | undefined;
-let isVerboseForTesting: typeof isVerbose | undefined;
-let shouldLogVerboseForTesting: typeof shouldLogVerbose | undefined;
-
-function logDiscordStartupPhase(
-  params: Omit<Parameters<typeof logDiscordStartupPhaseBase>[0], "isVerbose">,
-) {
-  logDiscordStartupPhaseBase({
-    ...params,
-    isVerbose: isVerboseForTesting ?? isVerbose,
-  });
-}
-
-async function loadDiscordVoiceRuntime(): Promise<DiscordVoiceRuntimeModule> {
-  if (loadDiscordVoiceRuntimeForTesting) {
-    return await loadDiscordVoiceRuntimeForTesting();
-  }
-  const promise = discordVoiceRuntimePromise ?? import("../voice/manager.runtime.js");
-  discordVoiceRuntimePromise = promise;
-  try {
-    return await promise;
-  } catch (error) {
-    if (discordVoiceRuntimePromise === promise) {
-      discordVoiceRuntimePromise = undefined;
-    }
-    throw error;
-  }
-}
-
-async function loadDiscordProviderSessionRuntime(): Promise<DiscordProviderSessionRuntimeModule> {
-  if (loadDiscordProviderSessionRuntimeForTesting) {
-    return await loadDiscordProviderSessionRuntimeForTesting();
-  }
-  const promise = discordProviderSessionRuntimePromise ?? import("./provider-session.runtime.js");
-  discordProviderSessionRuntimePromise = promise;
-  try {
-    return await promise;
-  } catch (error) {
-    if (discordProviderSessionRuntimePromise === promise) {
-      discordProviderSessionRuntimePromise = undefined;
-    }
-    throw error;
-  }
-}
-
-function normalizeBooleanForTesting(value: unknown): boolean | undefined {
-  if (typeof value === "boolean") {
-    return value;
-  }
-  return undefined;
-}
-
-function resolveThreadBindingsEnabledForTesting(params: {
-  channelEnabledRaw: unknown;
-  sessionEnabledRaw: unknown;
-}): boolean {
-  return (
-    normalizeBooleanForTesting(params.channelEnabledRaw) ??
-    normalizeBooleanForTesting(params.sessionEnabledRaw) ??
-    true
-  );
-}
+type DiscordVoiceManager = import("../voice/voice-runtime.js").DiscordVoiceManager;
 
 const DISCORD_DISALLOWED_INTENTS_CODE = GatewayCloseCodes.DisallowedIntents;
+
+function formatThreadBindingDurationForConfigLabel(durationMs: number): string {
+  const label = formatThreadBindingDurationLabel(durationMs);
+  return label === "disabled" ? "off" : label;
+}
 
 function isDiscordDisallowedIntentsError(err: unknown): boolean {
   if (!err) {
@@ -180,10 +131,11 @@ function isDiscordDisallowedIntentsError(err: unknown): boolean {
   return message.includes(String(DISCORD_DISALLOWED_INTENTS_CODE));
 }
 
-export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
-  const startupStartedAt = Date.now();
-  const cfg = opts.config ?? getRuntimeConfig();
-  const account = (resolveDiscordAccountForTesting ?? resolveDiscordAccount)({
+export async function monitorDiscordProvider(opts: MonitorDiscordOpts) {
+  const { scheduler } = opts;
+  const cfg = opts.config ?? (await captureRuntimeConfigAsyncReader()());
+  const readConfig = opts.readConfig ?? createRuntimeConfigReader(cfg);
+  const account = resolveDiscordAccount({
     cfg,
     accountId: opts.accountId,
   });
@@ -196,11 +148,9 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
   }
 
   const runtime: RuntimeEnv = opts.runtime ?? createNonExitingRuntime();
+  let lifecycleGateway: MutableDiscordGateway | undefined;
 
   const rawDiscordCfg = account.config;
-  const discordRootThreadBindings = cfg.channels?.discord?.threadBindings;
-  const discordAccountThreadBindings =
-    cfg.channels?.discord?.accounts?.[account.accountId]?.threadBindings;
   const discordRestFetch = resolveDiscordRestFetch(rawDiscordCfg.proxy, runtime);
   const dmConfig = rawDiscordCfg.dm;
   const configuredDmAllowFrom = resolveDiscordAccountAllowFrom({
@@ -230,9 +180,9 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
   const textLimit = resolveTextChunkLimit(cfg, "discord", account.accountId, {
     fallbackLimit: 2000,
   });
-  const historyLimit = Math.max(
-    0,
-    opts.historyLimit ?? discordCfg.historyLimit ?? cfg.messages?.groupChat?.historyLimit ?? 20,
+  const historyLimit = resolvePromptHistoryLimit(
+    opts.historyLimit ?? discordCfg.historyLimit ?? cfg.messages?.groupChat?.historyLimit,
+    20,
   );
   const replyToMode = opts.replyToMode ?? discordCfg.replyToMode ?? "off";
   const dmEnabled = dmConfig?.enabled ?? true;
@@ -241,41 +191,42 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
       cfg,
       accountId: account.accountId,
     }) ?? "pairing";
-  const discordProviderSessionRuntime = await loadDiscordProviderSessionRuntime();
+  const discordProviderSessionRuntime = await import("./provider-session.runtime.js");
   const threadBindingIdleTimeoutMs =
     discordProviderSessionRuntime.resolveThreadBindingIdleTimeoutMs({
-      channelIdleHoursRaw:
-        discordAccountThreadBindings?.idleHours ?? discordRootThreadBindings?.idleHours,
+      channelIdleHoursRaw: discordCfg.threadBindings?.idleHours,
       sessionIdleHoursRaw: cfg.session?.threadBindings?.idleHours,
     });
   const threadBindingMaxAgeMs = discordProviderSessionRuntime.resolveThreadBindingMaxAgeMs({
-    channelMaxAgeHoursRaw:
-      discordAccountThreadBindings?.maxAgeHours ?? discordRootThreadBindings?.maxAgeHours,
+    channelMaxAgeHoursRaw: discordCfg.threadBindings?.maxAgeHours,
     sessionMaxAgeHoursRaw: cfg.session?.threadBindings?.maxAgeHours,
   });
   const threadBindingsEnabled = discordProviderSessionRuntime.resolveThreadBindingsEnabled({
-    channelEnabledRaw: discordAccountThreadBindings?.enabled ?? discordRootThreadBindings?.enabled,
+    channelEnabledRaw: discordCfg.threadBindings?.enabled,
     sessionEnabledRaw: cfg.session?.threadBindings?.enabled,
   });
   const groupDmEnabled = dmConfig?.groupEnabled ?? false;
   const groupDmChannels = dmConfig?.groupChannels;
-  const nativeEnabled = (resolveNativeCommandsEnabledForTesting ?? resolveNativeCommandsEnabled)({
+  const nativeEnabled = resolveNativeCommandsEnabled({
     providerId: "discord",
     providerSetting: discordCfg.commands?.native,
     globalSetting: cfg.commands?.native,
   });
-  const nativeSkillsEnabled = (resolveNativeSkillsEnabledForTesting ?? resolveNativeSkillsEnabled)({
+  const nativeSkillsEnabled = resolveNativeSkillsEnabled({
     providerId: "discord",
     providerSetting: discordCfg.commands?.nativeSkills,
     globalSetting: cfg.commands?.nativeSkills,
   });
-  const useAccessGroups = cfg.commands?.useAccessGroups !== false;
   const slashCommand = resolveDiscordSlashCommandConfig(discordCfg.slashCommand);
   const sessionPrefix = "discord:slash";
   const ephemeralDefault = slashCommand.ephemeral;
   const voiceEnabled = resolveDiscordVoiceEnabled(discordCfg.voice);
+  if (voiceEnabled && getDiscordEndpointRuntime()) {
+    throw new Error("Discord voice transport is unavailable while DISCORD_API_URL is configured");
+  }
 
   const allowlistResolved = await resolveDiscordAllowlistConfig({
+    accountId: account.accountId,
     token,
     guildEntries,
     allowFrom,
@@ -285,69 +236,65 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
   });
   guildEntries = allowlistResolved.guildEntries;
   allowFrom = allowlistResolved.allowFrom ?? [];
+  const readPolicy = createDiscordLivePolicyReader({
+    cfg,
+    readConfig,
+    accountId: account.accountId,
+    discordConfig: discordCfg,
+    token,
+    runtime,
+    discordRestFetch,
+    abortSignal: opts.abortSignal,
+    resolvedAllowlist: allowlistResolved,
+  });
 
-  if ((shouldLogVerboseForTesting ?? shouldLogVerbose)()) {
-    logDiscordResolvedConfig({
-      dmEnabled,
-      dmPolicy,
-      allowFrom,
-      groupDmEnabled,
-      groupDmChannels,
-      groupPolicy,
-      guildEntries,
-      historyLimit,
-      mediaMaxBytes,
-      nativeEnabled,
-      nativeSkillsEnabled,
-      useAccessGroups,
-      threadBindingsEnabled,
-      threadBindingIdleTimeoutMs,
-      threadBindingMaxAgeMs,
-    });
+  if (shouldLogVerbose()) {
+    const summarize = (entries: readonly string[] | undefined) =>
+      summarizeStringEntries({ entries, limit: 4, emptyText: "any" });
+    const allowFromSummary = summarize(allowFrom);
+    const groupDmChannelSummary = summarize(groupDmChannels);
+    const guildSummary = summarize(Object.keys(guildEntries ?? {}));
+    logVerbose(
+      `discord: config dm=${dmEnabled ? "on" : "off"} dmPolicy=${dmPolicy} allowFrom=${allowFromSummary} groupDm=${groupDmEnabled ? "on" : "off"} groupDmChannels=${groupDmChannelSummary} groupPolicy=${groupPolicy} guilds=${guildSummary} historyLimit=${historyLimit} mediaMaxMb=${Math.round(mediaMaxBytes / (1024 * 1024))} native=${nativeEnabled ? "on" : "off"} nativeSkills=${nativeSkillsEnabled ? "on" : "off"} accessGroups=on threadBindings=${threadBindingsEnabled ? "on" : "off"} threadIdleTimeout=${formatThreadBindingDurationForConfigLabel(threadBindingIdleTimeoutMs)} threadMaxAge=${formatThreadBindingDurationForConfigLabel(threadBindingMaxAgeMs)}`,
+    );
   }
 
-  logDiscordStartupPhase({
-    runtime,
-    accountId: account.accountId,
-    phase: "fetch-application-id:start",
-    startAt: startupStartedAt,
-  });
-  const configuredApplicationId =
-    typeof discordCfg.applicationId === "string" && discordCfg.applicationId.trim()
-      ? discordCfg.applicationId.trim()
-      : undefined;
+  const configuredApplicationId = normalizeOptionalString(discordCfg.applicationId);
   const parsedApplicationId = configuredApplicationId ?? parseApplicationIdFromToken(token);
-  const applicationId =
-    parsedApplicationId ??
-    (await (fetchDiscordApplicationIdForTesting ?? fetchDiscordApplicationId)(
-      token,
-      4000,
-      discordRestFetch,
-    ));
-  if (!applicationId) {
-    throw new Error("Failed to resolve Discord application id");
+  const applicationIdProbe = parsedApplicationId
+    ? ({ kind: "resolved", applicationId: parsedApplicationId } as const)
+    : await probeDiscordApplicationId(token, 4000, discordRestFetch);
+  if (applicationIdProbe.kind !== "resolved") {
+    const at = Date.now();
+    const terminal = applicationIdProbe.kind === "rejected";
+    const probeError = formatErrorMessage(applicationIdProbe.error);
+    const message = `Failed to resolve Discord application id: ${probeError}`;
+    opts.setStatus?.({
+      connected: false,
+      lifecycle: terminal ? "blocked" : "recovering",
+      terminalDisconnect: terminal ? true : undefined,
+      lastEventAt: at,
+      lastDisconnect: {
+        at,
+        ...(applicationIdProbe.status !== null ? { status: applicationIdProbe.status } : {}),
+        error: probeError,
+      },
+      lastError: message,
+    });
+    throw new Error(message, { cause: applicationIdProbe.error });
   }
-  logDiscordStartupPhase({
-    runtime,
-    accountId: account.accountId,
-    phase: "fetch-application-id:done",
-    startAt: startupStartedAt,
-    details: `applicationId=${applicationId}`,
-  });
+  const applicationId = applicationIdProbe.applicationId;
 
   const { commandSpecs } = await resolveDiscordProviderCommandSpecs({
     cfg,
     runtime,
     nativeEnabled,
     nativeSkillsEnabled,
-    listSkillCommandsForAgents: listSkillCommandsForAgentsForTesting ?? listSkillCommandsForAgents,
-    listNativeCommandSpecsForConfig:
-      listNativeCommandSpecsForConfigForTesting ?? listNativeCommandSpecsForConfig,
-    getPluginCommandSpecs: getPluginCommandSpecsForTesting,
+    voiceEnabled,
   });
   const voiceManagerRef: { current: DiscordVoiceManager | null } = { current: null };
   const threadBindings = threadBindingsEnabled
-    ? discordProviderSessionRuntime.createThreadBindingManager({
+    ? await discordProviderSessionRuntime.createThreadBindingManager({
         accountId: account.accountId,
         token,
         cfg,
@@ -355,81 +302,216 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
         maxAgeMs: threadBindingMaxAgeMs,
       })
     : discordProviderSessionRuntime.createNoopThreadBindingManager(account.accountId);
-  if (threadBindingsEnabled) {
-    const uncertainProbeKeys = new Set<string>();
-    const reconciliation = await discordProviderSessionRuntime.reconcileAcpThreadBindingsOnStartup({
-      cfg,
-      accountId: account.accountId,
-      sendFarewell: false,
-      healthProbe: async ({ sessionKey, session }) => {
-        const probe = await probeDiscordAcpBindingHealth({
-          cfg,
-          sessionKey,
-          storedState: session.acp?.state,
-          lastActivityAt: session.acp?.lastActivityAt,
-          providerSessionRuntime: discordProviderSessionRuntime,
-        });
-        if (probe.status === "uncertain") {
-          uncertainProbeKeys.add(`${sessionKey}${probe.reason ? ` (${probe.reason})` : ""}`);
-        }
-        return probe;
-      },
-    });
-    if (reconciliation.removed > 0) {
-      logVerbose(
-        `discord: removed ${reconciliation.removed}/${reconciliation.checked} stale ACP thread bindings on startup for account ${account.accountId}: ${reconciliation.staleSessionKeys.join(", ")}`,
-      );
-    }
-    if (uncertainProbeKeys.size > 0) {
-      logVerbose(
-        `discord: ACP thread-binding health probe uncertain for account ${account.accountId}: ${[...uncertainProbeKeys].join(", ")}`,
-      );
-    }
-  }
   let lifecycleStarted = false;
   let gatewaySupervisor: ReturnType<typeof createDiscordGatewaySupervisor> | undefined;
-  let deactivateMessageHandler: (() => void) | undefined;
-  let autoPresenceController: Awaited<
-    ReturnType<typeof createDiscordMonitorClient>
-  >["autoPresenceController"] = null;
-  let lifecycleGateway: MutableDiscordGateway | undefined;
-  let earlyGatewayEmitter = gatewaySupervisor?.emitter;
-  let onEarlyGatewayDebug: ((msg: unknown) => void) | undefined;
+  let deactivateMessageHandler: (() => Promise<void>) | undefined;
+  let stopMonitorListeners: (() => Promise<void>) | undefined;
+  let autoPresenceController:
+    | Awaited<ReturnType<typeof createDiscordMonitorClient>>["autoPresenceController"]
+    | null = null;
   try {
-    if (nativeEnabled && commandSpecs.some((command) => command.name === "think")) {
-      // Autocomplete cannot defer. Warm opportunistically before interactions begin,
-      // but never let provider discovery block Discord startup.
-      void loadModelCatalog({ config: cfg });
+    if (opts.abortSignal?.aborted) {
+      return;
     }
-    const { commands, components, modals } = createDiscordProviderInteractionSurface({
+    if (threadBindingsEnabled) {
+      const uncertainProbeKeys = new Set<string>();
+      const reconciliation =
+        await discordProviderSessionRuntime.reconcileAcpThreadBindingsOnStartup({
+          cfg,
+          accountId: account.accountId,
+          sendFarewell: false,
+          healthProbe: async ({ sessionKey, session }) => {
+            const agentId = session.agentId;
+            const storedState = session.acp?.state;
+            const lastActivityAt = session.acp?.lastActivityAt;
+            const probe = await (async (): Promise<{
+              status: "healthy" | "stale" | "uncertain";
+              reason?: string;
+            }> => {
+              const { getAcpSessionManager, isAcpRuntimeError } = discordProviderSessionRuntime;
+              const manager = getAcpSessionManager();
+              const statusProbeAbortController = new AbortController();
+              const statusPromise = manager
+                .getSessionStatus({
+                  cfg,
+                  sessionKey,
+                  agentId,
+                  signal: statusProbeAbortController.signal,
+                })
+                .then((status) => ({ kind: "status" as const, status }))
+                .catch((error: unknown) => ({ kind: "error" as const, error }));
+              const result = await raceWithTimeout(
+                statusPromise,
+                DISCORD_ACP_STATUS_PROBE_TIMEOUT_MS,
+                () => ({ kind: "timeout" as const }),
+                { ref: false },
+              );
+              if (result.kind === "timeout") {
+                statusProbeAbortController.abort();
+              }
+              let runningForMs = 0;
+              if (storedState === "running") {
+                const activityAtMs = asDateTimestampMs(lastActivityAt);
+                const boundedActivityAtMs =
+                  activityAtMs === undefined ? 0 : Math.max(0, Math.floor(activityAtMs));
+                runningForMs = Math.max(0, Date.now() - boundedActivityAtMs);
+              }
+              const isStaleRunning =
+                storedState === "running" && runningForMs >= DISCORD_ACP_STALE_RUNNING_ACTIVITY_MS;
+              if (result.kind === "timeout") {
+                return isStaleRunning
+                  ? { status: "stale", reason: "status-timeout-running-stale" }
+                  : { status: "uncertain", reason: "status-timeout" };
+              }
+              if (result.kind === "error") {
+                discordProviderSessionRuntime.rethrowIncognitoSessionError(result.error);
+                const error = result.error;
+                if (
+                  isAcpRuntimeError(error) &&
+                  ["SESSION_OWNER_MIGRATION_REQUIRED", "SESSION_OWNER_UNSUPPORTED"].includes(
+                    error.detailCode ?? "",
+                  )
+                ) {
+                  return { status: "uncertain", reason: formatErrorMessage(error) };
+                }
+                if (isAcpRuntimeError(error) && error.code === "ACP_SESSION_INIT_FAILED") {
+                  return { status: "stale", reason: "session-init-failed" };
+                }
+                const message = formatErrorMessage(error);
+                if (
+                  message.includes("Session is not ACP-enabled") ||
+                  message.includes("ACP session metadata missing")
+                ) {
+                  return { status: "stale", reason: "session-missing" };
+                }
+                return isStaleRunning
+                  ? { status: "stale", reason: "status-error-running-stale" }
+                  : { status: "uncertain", reason: "status-error" };
+              }
+              if (result.status.state === "error") {
+                return { status: "uncertain", reason: "status-error-state" };
+              }
+              return { status: "healthy" };
+            })();
+            if (probe.status === "uncertain") {
+              uncertainProbeKeys.add(`${sessionKey}${probe.reason ? ` (${probe.reason})` : ""}`);
+            }
+            return probe;
+          },
+        });
+      if (reconciliation.removed > 0) {
+        logVerbose(
+          `discord: removed ${reconciliation.removed}/${reconciliation.checked} stale ACP thread bindings on startup for account ${account.accountId}: ${reconciliation.staleSessionKeys.join(", ")}`,
+        );
+      }
+      if (uncertainProbeKeys.size > 0) {
+        logVerbose(
+          `discord: ACP thread-binding health check uncertain for account ${account.accountId}: ${[...uncertainProbeKeys].join(", ")}`,
+        );
+      }
+    }
+    if (opts.abortSignal?.aborted) {
+      return;
+    }
+    // SAFETY: Gateway startup supplies the full plugin channel runtime; the surface type is the minimal external view.
+    const pluginChannelRuntime = opts.channelRuntime as PluginRuntime["channel"];
+    const accountContext = {
+      readPolicy,
       cfg,
       discordConfig: discordCfg,
       accountId: account.accountId,
-      token,
-      commandSpecs,
-      nativeEnabled,
-      voiceEnabled,
-      groupPolicy,
-      useAccessGroups,
+    };
+    const commandContext: DiscordCommandArgContext = {
+      ...accountContext,
       sessionPrefix,
-      ephemeralDefault,
       threadBindings,
-      voiceManagerRef,
+      buildContext: pluginChannelRuntime.inbound.buildContext,
+      dispatchReplyFromConfig: pluginChannelRuntime?.reply?.dispatchReplyFromConfig,
+    };
+    const commands: DiscordCommand[] = commandSpecs.map((spec) => {
+      if (nativeEnabled && voiceEnabled && spec.name === DISCORD_VOICE_COMMAND_SPEC.name) {
+        return createDiscordVoiceCommand({
+          ...accountContext,
+          groupPolicy,
+          getManager: () => voiceManagerRef.current,
+          ephemeralDefault,
+        });
+      }
+      return createDiscordNativeCommand({
+        ...commandContext,
+        command: spec,
+        ephemeralDefault,
+      });
+    });
+
+    const execApprovalsConfig = discordCfg.execApprovals ?? {};
+    const execApprovalOptions = {
+      cfg,
+      accountId: account.accountId,
+      configOverride: execApprovalsConfig,
+    };
+    const execApprovalsEnabled = isDiscordExecApprovalClientEnabled(execApprovalOptions);
+    const approvalActionsEnabled = getDiscordExecApprovalApprovers(execApprovalOptions).length > 0;
+    if (execApprovalsEnabled) {
+      registerChannelRuntimeContext({
+        channelRuntime: pluginChannelRuntime,
+        channelId: "discord",
+        accountId: account.accountId,
+        capability: CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY,
+        context: { token, config: execApprovalsConfig },
+        abortSignal: opts.abortSignal,
+      });
+    }
+
+    const componentContext = {
+      ...accountContext,
+      runtime,
+      token,
       guildEntries,
       allowFrom,
       dmPolicy,
-      runtime,
-      channelRuntime: opts.channelRuntime,
-      abortSignal: opts.abortSignal,
-      createNativeCommand: createDiscordNativeCommandForTesting ?? createDiscordNativeCommand,
-    });
-
+      channelRuntime: pluginChannelRuntime,
+    };
+    const components: BaseMessageInteractiveComponent[] = [
+      createDiscordQuestionButton({
+        cfg,
+        accountId: account.accountId,
+        authContext: componentContext,
+      }),
+      ...[
+        createDiscordCommandArgFallbackButton,
+        createDiscordModelPickerFallbackButton,
+        createDiscordModelPickerFallbackSelect,
+      ].map((create) => create(commandContext)),
+    ];
+    const activityButton = createDiscordActivityButton(componentContext, applicationId);
+    if (activityButton) {
+      components.push(activityButton);
+    }
+    const modals: Modal[] = [];
+    if (approvalActionsEnabled) {
+      components.push(
+        createExecApprovalButton(
+          createDiscordExecApprovalButtonContext({
+            cfg,
+            accountId: account.accountId,
+            config: execApprovalsConfig,
+          }),
+        ),
+      );
+    }
+    if (discordCfg.agentComponents?.enabled ?? true) {
+      components.push(...createAgentComponentControls.map((create) => create(componentContext)));
+      components.push(...createDiscordComponentControls.map((create) => create(componentContext)));
+      modals.push(createDiscordComponentModal(componentContext));
+    }
     const {
       client,
       gateway,
       gatewaySupervisor: createdGatewaySupervisor,
       autoPresenceController: createdAutoPresenceController,
     } = await createDiscordMonitorClient({
+      scheduler,
       accountId: account.accountId,
       applicationId,
       token,
@@ -440,101 +522,66 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
       voiceEnabled,
       discordConfig: discordCfg,
       runtime,
-      createClient: createClientForTesting ?? ((...args) => new Client(...args)),
-      createGatewayPlugin: createDiscordGatewayPlugin,
-      createGatewaySupervisor: createDiscordGatewaySupervisor,
-      createAutoPresenceController: createDiscordAutoPresenceController,
+      commandDeployHashStore: opts.commandDeployHashStore,
       isDisallowedIntentsError: isDiscordDisallowedIntentsError,
     });
     lifecycleGateway = gateway;
     gatewaySupervisor = createdGatewaySupervisor;
     autoPresenceController = createdAutoPresenceController;
 
-    earlyGatewayEmitter = gatewaySupervisor.emitter;
-    onEarlyGatewayDebug = (msg: unknown) => {
-      if (!(isVerboseForTesting ?? isVerbose)()) {
-        return;
-      }
-      runtime.log?.(
-        `discord startup [${account.accountId}] gateway-debug ${Math.max(0, Date.now() - startupStartedAt)}ms ${String(msg)}`,
-      );
-    };
-    earlyGatewayEmitter?.on("debug", onEarlyGatewayDebug);
-
-    logDiscordStartupPhase({
-      runtime,
-      accountId: account.accountId,
-      phase: "deploy-commands:schedule",
-      startAt: startupStartedAt,
-      gateway: lifecycleGateway,
-      details: `native=${nativeEnabled ? "on" : "off"} reconcile=on commandCount=${commands.length}`,
-    });
     runDiscordCommandDeployInBackground({
       client,
       runtime,
       enabled: nativeEnabled,
       accountId: account.accountId,
-      startupStartedAt,
-      shouldLogVerbose: shouldLogVerboseForTesting ?? shouldLogVerbose,
-      isVerbose: isVerboseForTesting ?? isVerbose,
     });
 
     const logger = createSubsystemLogger("discord/monitor");
     const guildHistories = new Map<
       string,
-      import("openclaw/plugin-sdk/reply-history").HistoryEntry[]
+      import("./message-handler.history.js").DiscordHistoryEntry[]
     >();
     const { botUserId, botUserName } = await fetchDiscordBotIdentity({
       client,
       token,
       runtime,
-      logStartupPhase: (phase, details) =>
-        logDiscordStartupPhase({
-          runtime,
-          accountId: account.accountId,
-          phase,
-          startAt: startupStartedAt,
-          gateway: lifecycleGateway,
-          details,
-        }),
     });
+    const monitorOptions = {
+      readPolicy,
+      client,
+      cfg,
+      discordConfig: discordCfg,
+      accountId: account.accountId,
+      runtime,
+      botUserId,
+    };
     let voiceManager: DiscordVoiceManager | null = null;
-
     if (voiceEnabled) {
+      const { DiscordVoiceManager } = await import("../voice/voice-runtime.js");
       const {
-        DiscordVoiceManager,
+        DiscordVoiceGuildCreateListener,
         DiscordVoiceReadyListener,
         DiscordVoiceResumedListener,
         DiscordVoiceStateUpdateListener,
-      } = await loadDiscordVoiceRuntime();
-      voiceManager = new DiscordVoiceManager({
-        client,
-        cfg,
-        discordConfig: discordCfg,
-        accountId: account.accountId,
-        runtime,
-        botUserId,
-      });
-      const { setDiscordTranscriptsVoiceManager } = await import("../voice/transcripts-source.js");
+      } = await import("../voice/listeners.js");
+      const { cfg: _startupConfig, ...voiceOptions } = monitorOptions;
+      voiceManager = new DiscordVoiceManager({ ...voiceOptions, readConfig, scheduler });
       setDiscordTranscriptsVoiceManager({
         accountId: account.accountId,
         manager: voiceManager,
       });
       voiceManagerRef.current = voiceManager;
+      registerDiscordListener(client.listeners, new DiscordVoiceGuildCreateListener(voiceManager));
       registerDiscordListener(client.listeners, new DiscordVoiceReadyListener(voiceManager));
       registerDiscordListener(client.listeners, new DiscordVoiceResumedListener(voiceManager));
       registerDiscordListener(client.listeners, new DiscordVoiceStateUpdateListener(voiceManager));
     }
-
     const messageHandler = discordProviderSessionRuntime.createDiscordMessageHandler({
-      cfg,
-      discordConfig: discordCfg,
-      accountId: account.accountId,
+      ...monitorOptions,
       token,
-      runtime,
+      buildContext: pluginChannelRuntime.inbound.buildContext,
       setStatus: opts.setStatus,
       abortSignal: opts.abortSignal,
-      botUserId,
       guildHistories,
       historyLimit,
       mediaMaxBytes,
@@ -553,17 +600,11 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
     const trackInboundEvent = opts.setStatus
       ? () => {
           const at = Date.now();
-          // Gateway heartbeat ACKs are transport-level; Discord app events stay app-level only.
           opts.setStatus?.({ lastEventAt: at, lastInboundAt: at });
         }
       : undefined;
-    registerDiscordMonitorListeners({
-      cfg,
-      client,
-      accountId: account.accountId,
-      discordConfig: discordCfg,
-      runtime,
-      botUserId,
+    stopMonitorListeners = registerDiscordMonitorListeners({
+      ...monitorOptions,
       dmEnabled,
       groupDmEnabled,
       groupDmChannels,
@@ -576,30 +617,20 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
       trackInboundEvent,
     });
 
-    logDiscordStartupPhase({
-      runtime,
-      accountId: account.accountId,
-      phase: "client-start",
-      startAt: startupStartedAt,
-      gateway: lifecycleGateway,
-    });
-
     const botIdentity =
       botUserId && botUserName ? `${botUserId} (${botUserName})` : (botUserId ?? botUserName ?? "");
     runtime.log?.(
       formatDiscordStartupStatusMessage({
-        gatewayReady: lifecycleGateway?.isConnected === true,
+        gatewayReady: lifecycleGateway.isConnected,
         botIdentity: botIdentity || undefined,
       }),
     );
     if (lifecycleGateway?.isConnected) {
-      opts.setStatus?.(createConnectedChannelStatusPatch());
+      opts.setStatus?.(createDiscordReadyStatusPatch());
     }
 
     lifecycleStarted = true;
-    earlyGatewayEmitter?.removeListener("debug", onEarlyGatewayDebug);
-    onEarlyGatewayDebug = undefined;
-    await (runDiscordGatewayLifecycleForTesting ?? runDiscordGatewayLifecycle)({
+    await runDiscordGatewayLifecycle({
       accountId: account.accountId,
       gateway: lifecycleGateway,
       runtime,
@@ -610,82 +641,31 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
       voiceManagerRef,
       threadBindings,
       gatewaySupervisor,
-      gatewayReadyTimeoutMs: account.config.gatewayReadyTimeoutMs,
-      gatewayRuntimeReadyTimeoutMs: account.config.gatewayRuntimeReadyTimeoutMs,
     });
   } finally {
-    cleanupDiscordProviderStartup({
-      deactivateMessageHandler,
-      autoPresenceController,
-      setStatus: opts.setStatus,
-      onEarlyGatewayDebug,
-      earlyGatewayEmitter,
-      lifecycleStarted,
-      lifecycleGateway,
-      gatewaySupervisor,
-      threadBindings,
-      runtime,
-    });
+    try {
+      const listenersStopped = stopMonitorListeners?.();
+      try {
+        await deactivateMessageHandler?.();
+      } finally {
+        await listenersStopped;
+      }
+      await autoPresenceController?.stop();
+      opts.setStatus?.({ connected: false });
+      if (!lifecycleStarted) {
+        try {
+          lifecycleGateway?.disconnect();
+        } catch (err) {
+          runtime.error?.(
+            danger(`discord: failed to disconnect gateway during startup cleanup: ${String(err)}`),
+          );
+        }
+      }
+      gatewaySupervisor?.dispose();
+    } finally {
+      if (!lifecycleStarted) {
+        await threadBindings.stop();
+      }
+    }
   }
 }
-
-export const testing = {
-  createDiscordGatewayPlugin,
-  resolveDiscordRuntimeGroupPolicy: resolveOpenProviderRuntimeGroupPolicy,
-  resolveDefaultGroupPolicy,
-  resolveDiscordRestFetch,
-  resolveThreadBindingsEnabled: resolveThreadBindingsEnabledForTesting,
-  formatDiscordDeployErrorDetails,
-  formatDiscordDeployErrorMessage,
-  setFetchDiscordApplicationId(mock?: typeof fetchDiscordApplicationId) {
-    fetchDiscordApplicationIdForTesting = mock;
-  },
-  setCreateDiscordNativeCommand(mock?: typeof createDiscordNativeCommand) {
-    createDiscordNativeCommandForTesting = mock;
-  },
-  setRunDiscordGatewayLifecycle(mock?: typeof runDiscordGatewayLifecycle) {
-    runDiscordGatewayLifecycleForTesting = mock;
-  },
-  setLoadDiscordVoiceRuntime(mock?: () => Promise<DiscordVoiceRuntimeModule>) {
-    loadDiscordVoiceRuntimeForTesting = mock;
-  },
-  setLoadDiscordProviderSessionRuntime(mock?: () => Promise<DiscordProviderSessionRuntimeModule>) {
-    loadDiscordProviderSessionRuntimeForTesting = mock;
-  },
-  setCreateClient(
-    mock?: (
-      options: ConstructorParameters<typeof Client>[0],
-      handlers: ConstructorParameters<typeof Client>[1],
-      plugins: ConstructorParameters<typeof Client>[2],
-    ) => Client,
-  ) {
-    createClientForTesting = mock;
-  },
-  setGetPluginCommandSpecs(mock?: GetPluginCommandSpecs) {
-    getPluginCommandSpecsForTesting = mock;
-  },
-  setResolveDiscordAccount(mock?: typeof resolveDiscordAccount) {
-    resolveDiscordAccountForTesting = mock;
-  },
-  setResolveNativeCommandsEnabled(mock?: typeof resolveNativeCommandsEnabled) {
-    resolveNativeCommandsEnabledForTesting = mock;
-  },
-  setResolveNativeSkillsEnabled(mock?: typeof resolveNativeSkillsEnabled) {
-    resolveNativeSkillsEnabledForTesting = mock;
-  },
-  setListNativeCommandSpecsForConfig(mock?: typeof listNativeCommandSpecsForConfig) {
-    listNativeCommandSpecsForConfigForTesting = mock;
-  },
-  setListSkillCommandsForAgents(mock?: typeof listSkillCommandsForAgents) {
-    listSkillCommandsForAgentsForTesting = mock;
-  },
-  setIsVerbose(mock?: typeof isVerbose) {
-    isVerboseForTesting = mock;
-  },
-  setShouldLogVerbose(mock?: typeof shouldLogVerbose) {
-    shouldLogVerboseForTesting = mock;
-  },
-};
-
-export const resolveDiscordRuntimeGroupPolicy = resolveOpenProviderRuntimeGroupPolicy;
-export { testing as __testing };

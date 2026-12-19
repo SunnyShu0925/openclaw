@@ -1,143 +1,46 @@
-/**
- * Configured binding compiler.
- *
- * Compiles config rules into channel/provider-specific binding registry entries.
- */
 import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
 } from "@openclaw/normalization-core/string-coerce";
+import { resolveConfiguredAcpAgentTarget } from "../../acp/configured-agent-target.js";
+import {
+  normalizeBindingConfig,
+  toConfiguredAcpBindingRecord,
+} from "../../acp/persistent-bindings.types.js";
 import { listConfiguredBindings } from "../../config/bindings.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { getPluginRegistryForContext } from "../../plugins/runtime/gateway-request-scope.js";
 import { pickFirstExistingAgentId } from "../../routing/resolve-route.js";
-import { resolveChannelConfiguredBindingProvider } from "./binding-provider.js";
-import type { CompiledConfiguredBinding, ConfiguredBindingChannel } from "./binding-types.js";
-import { resolveConfiguredBindingConsumer } from "./configured-binding-consumers.js";
-import { getChannelPlugin } from "./index.js";
-import type {
-  ChannelConfiguredBindingConversationRef,
-  ChannelConfiguredBindingProvider,
-} from "./types.adapters.js";
+import type { CompiledConfiguredBinding } from "./binding-types.js";
+import { getLoadedChannelPluginEntryById } from "./registry-loaded.js";
+import type { ChannelId } from "./types.public.js";
 
-export type CompiledConfiguredBindingRegistry = {
-  rulesByChannel: Map<ConfiguredBindingChannel, CompiledConfiguredBinding[]>;
-};
+export function resolveCompiledBindingRegistry(cfg: OpenClawConfig) {
+  const rulesByChannel = new Map<ChannelId, CompiledConfiguredBinding[]>();
 
-function resolveLoadedChannelPlugin(channel: string) {
-  const normalized = normalizeOptionalLowercaseString(channel);
-  if (!normalized) {
-    return undefined;
-  }
-  return getChannelPlugin(normalized as ConfiguredBindingChannel);
-}
-
-function resolveConfiguredBindingAdapter(channel: string): {
-  channel: ConfiguredBindingChannel;
-  provider: ChannelConfiguredBindingProvider;
-} | null {
-  const normalized = normalizeOptionalLowercaseString(channel);
-  if (!normalized) {
-    return null;
-  }
-  const plugin = resolveLoadedChannelPlugin(normalized);
-  const provider = resolveChannelConfiguredBindingProvider(plugin);
-  if (
-    !plugin ||
-    !provider ||
-    !provider.compileConfiguredBinding ||
-    !provider.matchInboundConversation
-  ) {
-    return null;
-  }
-  return {
-    channel: plugin.id,
-    provider,
-  };
-}
-
-function resolveBindingConversationId(binding: {
-  match?: { peer?: { id?: string } };
-}): string | null {
-  return normalizeOptionalString(binding.match?.peer?.id) ?? null;
-}
-
-function compileConfiguredBindingTarget(params: {
-  provider: ChannelConfiguredBindingProvider;
-  binding: CompiledConfiguredBinding["binding"];
-  conversationId: string;
-}): ChannelConfiguredBindingConversationRef | null {
-  return params.provider.compileConfiguredBinding({
-    binding: params.binding,
-    conversationId: params.conversationId,
-  });
-}
-
-function compileConfiguredBindingRule(params: {
-  cfg: OpenClawConfig;
-  channel: ConfiguredBindingChannel;
-  binding: CompiledConfiguredBinding["binding"];
-  target: ChannelConfiguredBindingConversationRef;
-  bindingConversationId: string;
-  provider: ChannelConfiguredBindingProvider;
-}): CompiledConfiguredBinding | null {
-  const agentId = pickFirstExistingAgentId(params.cfg, params.binding.agentId ?? "main");
-  const consumer = resolveConfiguredBindingConsumer(params.binding);
-  if (!consumer) {
-    return null;
-  }
-  const targetFactory = consumer.buildTargetFactory({
-    cfg: params.cfg,
-    binding: params.binding,
-    channel: params.channel,
-    agentId,
-    target: params.target,
-    bindingConversationId: params.bindingConversationId,
-  });
-  if (!targetFactory) {
-    return null;
-  }
-  return {
-    channel: params.channel,
-    accountPattern: normalizeOptionalString(params.binding.match.accountId),
-    binding: params.binding,
-    bindingConversationId: params.bindingConversationId,
-    target: params.target,
-    agentId,
-    provider: params.provider,
-    targetFactory,
-  };
-}
-
-function pushCompiledRule(
-  target: Map<ConfiguredBindingChannel, CompiledConfiguredBinding[]>,
-  rule: CompiledConfiguredBinding,
-) {
-  const existing = target.get(rule.channel);
-  if (existing) {
-    existing.push(rule);
-    return;
-  }
-  target.set(rule.channel, [rule]);
-}
-
-function compileConfiguredBindingRegistry(params: {
-  cfg: OpenClawConfig;
-}): CompiledConfiguredBindingRegistry {
-  const rulesByChannel = new Map<ConfiguredBindingChannel, CompiledConfiguredBinding[]>();
-
-  for (const binding of listConfiguredBindings(params.cfg)) {
-    const bindingConversationId = resolveBindingConversationId(binding);
+  for (const binding of listConfiguredBindings(cfg)) {
+    if (binding.type !== "acp") {
+      continue;
+    }
+    const bindingConversationId = normalizeOptionalString(binding.match?.peer?.id);
     if (!bindingConversationId) {
       continue;
     }
 
-    const resolvedChannel = resolveConfiguredBindingAdapter(binding.match.channel);
-    if (!resolvedChannel) {
+    const channel = normalizeOptionalLowercaseString(binding.match.channel);
+    if (!channel) {
       continue;
     }
-
-    const target = compileConfiguredBindingTarget({
-      provider: resolvedChannel.provider,
+    const plugin = getLoadedChannelPluginEntryById(
+      channel,
+      getPluginRegistryForContext() ?? undefined,
+    )?.plugin;
+    const provider = plugin?.bindings;
+    if (!plugin || !provider?.compileConfiguredBinding || !provider.matchInboundConversation) {
+      continue;
+    }
+    const channelId = plugin.id;
+    const target = provider.compileConfiguredBinding({
       binding,
       conversationId: bindingConversationId,
     });
@@ -145,46 +48,45 @@ function compileConfiguredBindingRegistry(params: {
       continue;
     }
 
-    const rule = compileConfiguredBindingRule({
-      cfg: params.cfg,
-      channel: resolvedChannel.channel,
+    const agentId = pickFirstExistingAgentId(cfg, binding.agentId ?? "main");
+    const bindingOverrides = normalizeBindingConfig(binding.acp);
+    const acpTarget = resolveConfiguredAcpAgentTarget(cfg, agentId, bindingOverrides);
+    const rule: CompiledConfiguredBinding = {
+      channel: channelId,
+      accountPattern: normalizeOptionalString(binding.match.accountId),
       binding,
-      target,
       bindingConversationId,
-      provider: resolvedChannel.provider,
-    });
-    if (!rule) {
-      continue;
-    }
-    pushCompiledRule(rulesByChannel, rule);
+      target,
+      agentId,
+      provider,
+      targetFactory: {
+        driverId: "acp",
+        materialize: ({ accountId, conversation }) => {
+          const record = toConfiguredAcpBindingRecord({
+            ...acpTarget,
+            channel: channelId,
+            accountId,
+            conversationId: conversation.conversationId,
+            parentConversationId: conversation.parentConversationId,
+            label: bindingOverrides.label,
+          });
+          return {
+            record,
+            statefulTarget: {
+              kind: "stateful",
+              driverId: "acp",
+              sessionKey: record.targetSessionKey,
+              agentId,
+              ...(bindingOverrides.label ? { label: bindingOverrides.label } : {}),
+            },
+          };
+        },
+      },
+    };
+    const rules = rulesByChannel.get(rule.channel) ?? [];
+    rules.push(rule);
+    rulesByChannel.set(rule.channel, rules);
   }
 
-  return {
-    rulesByChannel,
-  };
-}
-
-export function resolveCompiledBindingRegistry(
-  cfg: OpenClawConfig,
-): CompiledConfiguredBindingRegistry {
-  return compileConfiguredBindingRegistry({ cfg });
-}
-
-export function primeCompiledBindingRegistry(
-  cfg: OpenClawConfig,
-): CompiledConfiguredBindingRegistry {
-  return compileConfiguredBindingRegistry({ cfg });
-}
-
-export function countCompiledBindingRegistry(registry: CompiledConfiguredBindingRegistry): {
-  bindingCount: number;
-  channelCount: number;
-} {
-  return {
-    bindingCount: [...registry.rulesByChannel.values()].reduce(
-      (sum, rules) => sum + rules.length,
-      0,
-    ),
-    channelCount: registry.rulesByChannel.size,
-  };
+  return rulesByChannel;
 }

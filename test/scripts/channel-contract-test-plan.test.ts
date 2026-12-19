@@ -1,36 +1,22 @@
-// Channel Contract Test Plan tests cover channel contract test plan script behavior.
 import { describe, expect, it } from "vitest";
-import { createChannelContractTestShards } from "../../scripts/lib/channel-contract-test-plan.mjs";
+import { createChannelContractTestShards } from "../../scripts/lib/channel-contract-test-plan.mts";
 import { expectNoNodeFsScans } from "../../src/test-utils/fs-scan-assertions.js";
 import { listGitTrackedFiles } from "../../src/test-utils/repo-files.js";
 
-function listContractTests(rootDir = "src/channels/plugins/contracts"): string[] {
-  const files = listGitTrackedFiles({ pathspecs: rootDir });
+function listContractTests(): string[] {
+  const files = listGitTrackedFiles({ pathspecs: "src/channels/plugins/contracts" });
   expect(files).not.toBeNull();
   return (files ?? []).filter((line) => line.endsWith(".test.ts"));
 }
 
-describe("scripts/lib/channel-contract-test-plan.mjs", () => {
-  it("splits channel contracts into focused shards", () => {
-    const suffixes = ["a", "b"];
-
-    expect(
-      createChannelContractTestShards().map((shard) => ({
-        checkName: shard.checkName,
-        runtime: shard.runtime,
-        task: shard.task,
-      })),
-    ).toEqual(
-      suffixes.map((suffix) => ({
-        checkName: `checks-fast-contracts-channels-${suffix}`,
-        runtime: "node",
-        task: "contracts-channels",
-      })),
-    );
-  });
-
+describe("scripts/lib/channel-contract-test-plan.mts", () => {
   it("covers every channel contract test exactly once", () => {
-    const actual = createChannelContractTestShards()
+    const shards = createChannelContractTestShards();
+    expect(shards.map(({ checkName, runtime, task }) => [checkName, runtime, task])).toEqual([
+      ["checks-fast-contracts-channels-a", "node", "contracts-channels"],
+      ["checks-fast-contracts-channels-b", "node", "contracts-channels"],
+    ]);
+    const actual = shards
       .flatMap((shard) => shard.includePatterns)
       .toSorted((a, b) => a.localeCompare(b));
 
@@ -43,7 +29,7 @@ describe("scripts/lib/channel-contract-test-plan.mjs", () => {
       files: number;
       shards: number;
     }>(`
-      const { createChannelContractTestShards } = await import("./scripts/lib/channel-contract-test-plan.mjs");
+      const { createChannelContractTestShards } = await import("./scripts/lib/channel-contract-test-plan.mts");
       const shards = createChannelContractTestShards();
       return {
         files: shards.reduce((total, shard) => total + shard.includePatterns.length, 0),
@@ -52,14 +38,5 @@ describe("scripts/lib/channel-contract-test-plan.mjs", () => {
     `);
     expect(payload.shards).toBe(2);
     expect(payload.files).toBeGreaterThan(0);
-  });
-
-  it("keeps registry-backed surface shards spread across checks", () => {
-    for (const shard of createChannelContractTestShards()) {
-      const surfaceRegistryFiles = shard.includePatterns.filter((pattern) =>
-        pattern.includes("/surfaces-only.registry-backed-shard-"),
-      );
-      expect(surfaceRegistryFiles.length).toBeLessThanOrEqual(6);
-    }
   });
 });

@@ -1,42 +1,133 @@
-// Delivery result types define the normalized channel send contract plus
-// partial-failure metadata for multi-payload outbound sends.
-import type { MessageReceipt } from "../../channels/message/types.js";
+import type {
+  AuditMessageDeliveryKind,
+  AuditMessageFailureStage,
+  AuditOutboundMessageSuppressedReasonCode,
+} from "../../audit/audit-event-types.js";
+import type { MessageReceipt, MessageReceiptSourceResult } from "../../channels/message/types.js";
 import type { ChannelId } from "../../channels/plugins/channel-id.types.js";
+import type { DeliveryPlacementEvidence } from "./delivery-placement-evidence.types.js";
 
-/** Successful channel send result normalized for core delivery accounting. */
+export type OutboundDeliveryQueuePolicy = "required" | "best_effort";
+
+export type OutboundDeliveryBatch = {
+  results: readonly OutboundDeliveryResult[];
+  payloadCount: number;
+  payloadOutcomes: readonly OutboundPayloadDeliveryOutcome[];
+};
+
+export type PlatformSendRoute = {
+  replyToId?: string | null;
+  threadId?: string | number | null;
+};
+
 export type OutboundDeliveryResult = {
-  channel: Exclude<ChannelId, "none">;
+  outcome?: MessageReceiptSourceResult["outcome"];
+  channel: ChannelId;
   messageId: string;
-  chatId?: string;
-  channelId?: string;
-  roomId?: string;
-  conversationId?: string;
+  target?: NonNullable<MessageReceiptSourceResult["target"]>;
   timestamp?: number;
   toJid?: string;
   pollId?: string;
   receipt?: MessageReceipt;
-  // Channel docking: stash channel-specific fields here to avoid core type churn.
   meta?: Record<string, unknown>;
 };
 
-/** Reason a payload was intentionally not sent after normalization or hooks. */
+export type OutboundAuditTerminal =
+  | {
+      outcome: "sent";
+      results: readonly OutboundDeliveryResult[];
+      deliveryKind?: AuditMessageDeliveryKind;
+    }
+  | {
+      outcome: "suppressed";
+      reasonCode: AuditOutboundMessageSuppressedReasonCode;
+      results?: readonly OutboundDeliveryResult[];
+    }
+  | {
+      outcome: "failed";
+      failureStage: AuditMessageFailureStage;
+      results?: readonly OutboundDeliveryResult[];
+      sentBeforeError?: boolean;
+      deliveryKind?: AuditMessageDeliveryKind;
+    }
+  | {
+      outcome: "unknown";
+      failureStage: AuditMessageFailureStage;
+      results?: readonly OutboundDeliveryResult[];
+      sentBeforeError?: boolean;
+    };
+
+export type IndexedOutboundAuditTerminal = {
+  payloadIndex: number;
+  terminal: OutboundAuditTerminal;
+};
+
+export function countPhysicalOutboundSends(results: readonly OutboundDeliveryResult[]): number {
+  return results.reduce((count, result) => {
+    if (result.outcome === "not_sent") {
+      return count;
+    }
+    const receipt = result.receipt;
+    const receiptCount = receipt ? receipt.parts.length || receipt.platformMessageIds.length : 0;
+    return count + Math.max(1, receiptCount);
+  }, 0);
+}
+
 export type OutboundPayloadDeliverySuppressionReason =
   | "cancelled_by_message_sending_hook"
   | "cancelled_by_reply_payload_sending_hook"
   | "empty_after_message_sending_hook"
   | "empty_after_reply_payload_sending_hook"
   | "no_visible_payload"
+  | "adapter_returned_no_send"
   | "adapter_returned_no_identity";
 
-/** Delivery phase where a failure occurred. */
-export type OutboundDeliveryFailureStage = "platform_send" | "queue" | "unknown";
+export type OutboundDeliveryFailureStage = AuditMessageFailureStage;
+export type OutboundPayloadDeliveryKind = AuditMessageDeliveryKind;
 
-/** Per-payload delivery status emitted to callers and channel send summaries. */
+const PLATFORM_MESSAGE_NOT_DISPATCHED_ERROR_CODE = "OPENCLAW_PLATFORM_MESSAGE_NOT_DISPATCHED";
+
+export class PlatformMessageNotDispatchedError extends Error {
+  readonly code = PLATFORM_MESSAGE_NOT_DISPATCHED_ERROR_CODE;
+  readonly retryable: boolean;
+  readonly retryWhenConnected?: true;
+
+  constructor(
+    message: string,
+    options: { cause: unknown; retryable?: boolean | "when_connected" },
+  ) {
+    const retryable = options.retryable !== false;
+    super(retryable ? message : message.trim() || "Platform rejected the message before dispatch", {
+      cause: options.cause,
+    });
+    this.name = "PlatformMessageNotDispatchedError";
+    this.retryable = retryable;
+    if (options.retryable === "when_connected") {
+      this.retryWhenConnected = true;
+    }
+  }
+}
+
+export function isPlatformMessageNotDispatchedError(
+  error: unknown,
+): error is PlatformMessageNotDispatchedError {
+  return error instanceof PlatformMessageNotDispatchedError;
+}
+
+export function isPlatformMessageRejectedError(
+  error: unknown,
+): error is PlatformMessageNotDispatchedError & { readonly retryable: false } {
+  return error instanceof PlatformMessageNotDispatchedError && !error.retryable;
+}
+
 export type OutboundPayloadDeliveryOutcome =
   | {
       index: number;
       status: "sent";
       results: OutboundDeliveryResult[];
+      incompleteReason?: "adapter_returned_no_send" | "adapter_returned_no_identity";
+      reportedPlacement?: DeliveryPlacementEvidence;
+      deliveryKind?: OutboundPayloadDeliveryKind;
     }
   | {
       index: number;
@@ -53,14 +144,35 @@ export type OutboundPayloadDeliveryOutcome =
       error: unknown;
       sentBeforeError: boolean;
       stage: OutboundDeliveryFailureStage;
+      results?: OutboundDeliveryResult[];
+      deliveryKind?: OutboundPayloadDeliveryKind;
     };
 
-/** Error carrying partial delivery results when an outbound send fails mid-batch. */
+export function hasMissingDeliveryIdentity(outcome: OutboundPayloadDeliveryOutcome): boolean {
+  return (
+    (outcome.status === "suppressed" && outcome.reason === "adapter_returned_no_identity") ||
+    (outcome.status === "sent" && outcome.incompleteReason === "adapter_returned_no_identity")
+  );
+}
+
+export function areOutboundPayloadsIntentionallySuppressed(
+  outcomes: readonly OutboundPayloadDeliveryOutcome[],
+): boolean {
+  return (
+    outcomes.length > 0 &&
+    outcomes.every(
+      (outcome) =>
+        outcome.status === "suppressed" && outcome.reason !== "adapter_returned_no_identity",
+    )
+  );
+}
+
 export class OutboundDeliveryError extends Error {
   readonly results: OutboundDeliveryResult[];
   readonly payloadOutcomes: OutboundPayloadDeliveryOutcome[];
   readonly sentBeforeError: boolean;
   readonly stage: OutboundDeliveryFailureStage;
+  queueCustody?: "held" | "released";
 
   constructor(
     message: string,
@@ -68,6 +180,7 @@ export class OutboundDeliveryError extends Error {
       cause: unknown;
       results?: readonly OutboundDeliveryResult[];
       payloadOutcomes?: readonly OutboundPayloadDeliveryOutcome[];
+      sentBeforeError?: boolean;
       stage?: OutboundDeliveryFailureStage;
     },
   ) {
@@ -75,12 +188,27 @@ export class OutboundDeliveryError extends Error {
     this.name = "OutboundDeliveryError";
     this.results = [...(options.results ?? [])];
     this.payloadOutcomes = [...(options.payloadOutcomes ?? [])];
-    this.sentBeforeError = this.results.length > 0;
+    this.sentBeforeError =
+      options.sentBeforeError === true ||
+      this.results.length > 0 ||
+      this.payloadOutcomes.some((outcome) =>
+        outcome.status === "failed"
+          ? outcome.sentBeforeError
+          : outcome.status === "suppressed" && outcome.reason === "adapter_returned_no_identity",
+      );
     this.stage = options.stage ?? "unknown";
   }
 }
 
-/** Narrows unknown failures to outbound delivery errors with partial-send metadata. */
+export class OutboundDeliveryQueueStartError extends Error {}
+
+export class OutboundDeliveryAdmissionClosedError extends Error {}
+
+export const isOutboundDeliveryAdmissionClosedError = (error: unknown): boolean =>
+  error instanceof OutboundDeliveryAdmissionClosedError ||
+  (error instanceof OutboundDeliveryError &&
+    error.cause instanceof OutboundDeliveryAdmissionClosedError);
+
 export function isOutboundDeliveryError(error: unknown): error is OutboundDeliveryError {
   return error instanceof OutboundDeliveryError;
 }

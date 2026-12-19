@@ -1,233 +1,156 @@
-// Covers channel/target inference, legacy target rewrite, target validation,
-// and plugin alias-aware message-action normalization.
 import { describe, expect, it, vi } from "vitest";
 import { normalizeMessageActionInput } from "./message-action-normalization.js";
 
 vi.mock("../../channels/plugins/bootstrap-registry.js", async () => ({
   getBootstrapChannelPlugin: (
-    await import("./message-action-test-fixtures.js")
+    await import("./message-action-runner.test-support.js")
   ).createPinboardMessageActionBootstrapRegistryMock(),
 }));
 
-vi.mock("../../utils/message-channel.js", () => ({
+vi.mock("../../utils/message-channel.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../utils/message-channel.js")>()),
   isDeliverableMessageChannel: (value: string) => ["workspace", "forum"].includes(value),
   normalizeMessageChannel: (value?: string | null) =>
     typeof value === "string" ? value.trim().toLowerCase() : undefined,
 }));
 
 describe("normalizeMessageActionInput", () => {
-  type NormalizeMessageActionInputCase = {
-    input: Parameters<typeof normalizeMessageActionInput>[0];
-    expectedFields?: Record<string, unknown>;
-    absentFields?: string[];
+  type Input = Parameters<typeof normalizeMessageActionInput>[0];
+  const makeInput = (
+    action: Input["action"],
+    args: Input["args"],
+    extra: Partial<Input> = {},
+  ): Input => ({ action, args, ...extra });
+  const context = (currentChannelId: string, currentChannelProvider: string) => ({
+    toolContext: { currentChannelId, currentChannelProvider },
+  });
+  const routedThreadContext = {
+    currentChannelProvider: "discord",
+    currentChatType: "channel" as const,
+    currentChannelId: "channel:parent",
+    currentMessagingTarget: "channel:thread",
+    currentMessageId: "thread",
   };
 
-  it.each([
-    {
-      input: {
+  it("normalizes destination spellings with the same precedence as parameter readers", () => {
+    const normalize = (args: Record<string, unknown>) =>
+      normalizeMessageActionInput({
         action: "send",
-        args: {
-          target: "channel:C1",
-          to: "legacy",
-          channelId: "legacy-channel",
-        },
-      },
-      expectedFields: { target: "channel:C1", to: "channel:C1" },
-      absentFields: ["channelId"],
-    },
-    {
-      input: {
-        action: "send",
-        args: {
-          target: "1214056829",
-          channelId: "",
-          to: "   ",
-        },
-      },
-      expectedFields: { target: "1214056829", to: "1214056829" },
-      absentFields: ["channelId"],
-    },
-    {
-      input: {
-        action: "send",
-        args: {
-          to: "channel:C1",
-        },
-      },
-      expectedFields: { target: "channel:C1", to: "channel:C1" },
-    },
-    {
-      input: {
-        action: "send",
-        args: {},
-        toolContext: {
-          currentChannelId: "channel:C1",
-        },
-      },
-      expectedFields: { target: "channel:C1", to: "channel:C1" },
-    },
-    {
-      input: {
-        action: "send",
-        args: {},
-        toolContext: {
-          currentChannelId: "user:U1",
-          currentChannelProvider: "slack",
-        },
-      },
-      expectedFields: { target: "user:U1", to: "user:U1" },
-    },
-    {
-      input: {
-        action: "send",
-        args: {},
-        toolContext: {
-          currentMessagingTarget: "user:U1",
-          currentChannelProvider: "slack",
-        },
-      },
-      expectedFields: { target: "user:U1", to: "user:U1" },
-    },
-    {
-      input: {
-        action: "send",
-        args: {
-          target: "channel:C1",
-        },
-        toolContext: {
-          currentChannelId: "C1",
-          currentChannelProvider: "workspace",
-        },
-      },
-      expectedFields: { channel: "workspace" },
-    },
-    {
-      input: {
-        action: "broadcast",
-        args: {},
-        toolContext: {
-          currentChannelId: "channel:C1",
-        },
-      },
-      absentFields: ["target", "to"],
-    },
-    {
-      input: {
-        action: "send",
-        args: {
-          target: "channel:C1",
-        },
-        toolContext: {
-          currentChannelProvider: "webchat",
-        },
-      },
-      absentFields: ["channel"],
-    },
-    {
-      input: {
-        action: "edit",
-        args: {
-          messageId: "msg_123",
-        },
-        toolContext: {
-          currentChannelId: "channel:C1",
-        },
-      },
-      expectedFields: { messageId: "msg_123" },
-      absentFields: ["target", "to"],
-    },
-    {
-      input: {
-        action: "pin",
-        args: {
-          channel: "pinboard",
-          messageId: "om_123",
-        },
-      },
-      expectedFields: { messageId: "om_123" },
-      absentFields: ["target", "to"],
-    },
-    {
-      input: {
-        action: "list-pins",
-        args: {
-          channel: "pinboard",
-          chatId: "oc_123",
-        },
-      },
-      expectedFields: { chatId: "oc_123" },
-      absentFields: ["target", "to"],
-    },
-    {
-      input: {
-        action: "poll",
-        args: {
-          channel: "imessage",
-          chatGuid: "iMessage;+;chat0000",
-        },
-      },
-      expectedFields: {
-        target: "chat_guid:iMessage;+;chat0000",
-        to: "chat_guid:iMessage;+;chat0000",
-        chatGuid: "iMessage;+;chat0000",
-      },
-    },
-    {
-      input: {
-        action: "poll-vote",
-        args: {
-          channel: "imessage",
-          chatId: 42,
-        },
-      },
-      expectedFields: { target: "chat_id:42", to: "chat_id:42", chatId: 42 },
-    },
-    {
-      input: {
-        action: "read",
-        args: {
-          channel: "workspace",
-          messageId: "123.456",
-        },
-        toolContext: {
-          currentChannelId: "C12345678",
-          currentChannelProvider: "workspace",
-        },
-      },
-      expectedFields: { target: "C12345678", messageId: "123.456" },
-    },
-    {
-      input: {
-        action: "channel-info",
-        args: {
-          channelId: "C123",
-        },
-      },
-      expectedFields: { target: "C123", channelId: "C123" },
-      absentFields: ["to"],
-    },
-  ] satisfies NormalizeMessageActionInputCase[])(
-    "normalizes message action input for %j",
-    ({ input, expectedFields, absentFields }) => {
-      const normalized = normalizeMessageActionInput(input);
-      if (expectedFields) {
-        for (const [field, value] of Object.entries(expectedFields)) {
-          expect(normalized[field]).toBe(value);
-        }
-      }
-      for (const field of absentFields ?? []) {
-        expect(field in normalized).toBe(false);
-      }
+        args: { channel: "workspace", ...args },
+        ...context("C1", "workspace"),
+      });
+    expect(normalize({ channel_id: "C2", thread_id: "T2" })).toMatchObject({
+      target: "C2",
+      to: "C2",
+      threadId: "T2",
+    });
+    const canonical = normalize({
+      target: "C1",
+      channelId: "C2",
+      channel_id: "C3",
+      threadId: null,
+      thread_id: "T3",
+    });
+    expect(canonical).toMatchObject({ target: "C1", to: "C1", threadId: null });
+    expect(canonical).not.toHaveProperty("channelId");
+    expect(canonical).not.toHaveProperty("channel_id");
+    expect(canonical).not.toHaveProperty("thread_id");
+  });
+
+  it.each(["read", "react", "edit", "delete"] as const)(
+    "keeps the native message conversation for an implicit %s",
+    (action) => {
+      expect(
+        normalizeMessageActionInput({
+          action,
+          args: { channel: "discord", messageId: "thread" },
+          toolContext: routedThreadContext,
+          targetAliasSpec: { aliases: ["messageId"], deliveryTargetAliases: [] },
+        }),
+      ).toMatchObject({ target: "channel:parent", to: "channel:parent", messageId: "thread" });
     },
   );
 
-  it("throws when required target remains unresolved", () => {
-    expect(() =>
-      normalizeMessageActionInput({
+  it.each<[Input, Record<string, unknown>, string[]]>([
+    [makeInput("send", { target: "  channel:C1  " }), { to: "channel:C1" }, []],
+    [makeInput("channel-info", { target: "  C123  " }), { channelId: "C123" }, []],
+    [
+      makeInput("send", { target: "channel:C1", to: "legacy", channelId: "legacy-channel" }),
+      { target: "channel:C1", to: "channel:C1" },
+      ["channelId"],
+    ],
+    [
+      makeInput("broadcast", {}, { toolContext: { currentChannelId: "channel:C1" } }),
+      {},
+      ["target", "to"],
+    ],
+    [
+      makeInput(
+        "unsend",
+        { channel: "imessage", messageId: "msg_123" },
+        context("chat_guid:iMessage;+;chat0000", "imessage"),
+      ),
+      {
+        target: "chat_guid:iMessage;+;chat0000",
+        to: "chat_guid:iMessage;+;chat0000",
+        messageId: "msg_123",
+      },
+      [],
+    ],
+    [
+      makeInput("pin", { channel: "pinboard", messageId: "om_123" }),
+      { messageId: "om_123" },
+      ["target", "to"],
+    ],
+    [
+      makeInput("poll-vote", { channel: "imessage", chatId: 42 }),
+      { target: "chat_id:42", to: "chat_id:42", chatId: 42 },
+      [],
+    ],
+  ])("normalizes message action input for %j", (input, expected, absent) => {
+    const normalized = normalizeMessageActionInput(input);
+    expect(normalized).toMatchObject(expected);
+    for (const field of absent) {
+      expect(field in normalized).toBe(false);
+    }
+  });
+  it.each<[string, Input]>([
+    ["blank target", makeInput("send", { target: "   " })],
+    ["heartbeat sentinel", makeInput("send", {}, context("heartbeat", "telegram"))],
+    [
+      "internal session",
+      {
         action: "send",
-        args: {},
-      }),
-    ).toThrow(/requires a target/);
+        args: { channel: "discord" },
+        toolContext: {
+          currentChannelId: "channel:agent:main:subagent:worker",
+          currentChannelProvider: "discord",
+        },
+      },
+    ],
+    [
+      "explicit empty targets",
+      makeInput("read", { targets: [] }, context("C_CURRENT", "workspace")),
+    ],
+    [
+      "resource without conversation",
+      makeInput("poll-vote", { channel: "imessage", pollId: "poll_123" }),
+    ],
+  ])("rejects %s as a target", (_name, input) => {
+    expect(() => normalizeMessageActionInput(input)).toThrow(/requires a target/);
+  });
+
+  it.each<[Input, string]>([
+    [
+      makeInput("broadcast", { to: "legacy" }),
+      "Use `target` for actions that accept a destination.",
+    ],
+    [
+      makeInput("broadcast", { target: "channel:C1" }),
+      "Action broadcast does not accept a target.",
+    ],
+  ])("rejects a destination for no-target action %j", (input, message) => {
+    expect(() => normalizeMessageActionInput(input)).toThrow(message);
   });
 
   it("rejects conflicting canonical and plugin delivery targets", () => {
@@ -241,5 +164,19 @@ describe("normalizeMessageActionInput", () => {
         },
       }),
     ).toThrow(/conflicting target and delivery alias/);
+  });
+
+  it("allows a trusted direct operator to use an opaque resource without a conversation", () => {
+    expect(
+      normalizeMessageActionInput({
+        action: "unpin",
+        args: { channel: "pinboard", postId: "post_123" },
+        targetAliasSpec: {
+          aliases: ["postId", "roomId"],
+          deliveryTargetAliases: ["roomId"],
+        },
+        allowResourceOnly: true,
+      }),
+    ).toEqual({ channel: "pinboard", postId: "post_123" });
   });
 });

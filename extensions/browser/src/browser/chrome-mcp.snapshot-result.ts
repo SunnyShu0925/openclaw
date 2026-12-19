@@ -1,0 +1,19 @@
+import {
+  buildAiSnapshotFromChromeMcpSnapshot,
+  type ChromeMcpSnapshotNode,
+} from "./chrome-mcp.snapshot.js";
+import type { RoleRefMap, RoleSnapshotOptions } from "./pw-role-snapshot.js";
+import { appendRoleSnapshotDepthTruncationMarker } from "./snapshot-depth-limit.js";
+
+export function buildChromeMcpRouteSnapshot(params: {
+  root: ChromeMcpSnapshotNode;
+  options?: RoleSnapshotOptions;
+}): { snapshot: string; refs: RoleRefMap; truncated?: true } {
+  const built = buildAiSnapshotFromChromeMcpSnapshot(params);
+  return built.truncated
+    ? {
+        ...built,
+        snapshot: appendRoleSnapshotDepthTruncationMarker(built.snapshot),
+      }
+    : built;
+}

@@ -1,290 +1,339 @@
-// Agent Core module implements session behavior.
-import type { ImageContent, TextContent } from "../../../../llm-core/src/index.js";
+import {
+  getOpenClawSystemUpdateKind,
+  isSystemPromptUpdateBoundary,
+  retireRuntimeContextPromptUpdate,
+} from "../../operator-messages.js";
 import type { AgentMessage } from "../../types.js";
 import {
-  asAgentMessage,
   createBranchSummaryMessage,
   createCompactionSummaryMessage,
   createCustomMessage,
 } from "../messages.js";
-import type {
-  BranchSummaryEntry,
-  CompactionEntry,
-  CustomEntry,
-  CustomMessageEntry,
-  LabelEntry,
-  MessageEntry,
-  ModelChangeEntry,
-  SessionContext,
-  SessionInfoEntry,
-  SessionMetadata,
-  SessionStorage,
-  SessionTreeEntry,
-  ThinkingLevelChangeEntry,
-} from "../types.js";
-import { SessionError } from "../types.js";
+import type { SessionContext, SessionTreeEntry } from "../types.js";
+import {
+  isPendingBackgroundResultMessage,
+  projectPlacedBackgroundResultMessage,
+  readBackgroundResultPlacement,
+} from "./background-result-placement.js";
+import { selectResetKeptMessageFacts, type ToolPairingMessageFact } from "./tool-pairing-facts.js";
+import { collectToolPairingMessageFact, selectResetKeptEntries } from "./tool-result-pairing.js";
+import { isTranscriptArtifactProvider } from "./transcript-model.js";
 
-/** Build model context from the active session branch and its latest state markers. */
-export function buildSessionContext(pathEntries: SessionTreeEntry[]): SessionContext {
+const SESSION_HISTORY_PRELUDE = Symbol.for("openclaw.sessionHistoryPrelude");
+
+function isExcludedCustomMessage(entry: Extract<SessionTreeEntry, { type: "custom_message" }>) {
+  return entry.excludeFromContext === true || entry.customType === "run-failed-before-reply";
+}
+
+function resolveSessionContextWindow(
+  entries: readonly { id: string; type: string; firstKeptEntryId?: string }[],
+): { boundaryIndex: number; firstKeptIndex: number } {
+  const boundaryIndex = entries.findLastIndex(
+    (entry) => entry.type === "reset" || entry.type === "compaction",
+  );
+  const firstKeptIndex = entries.findIndex(
+    (entry) => entry.id === entries[boundaryIndex]?.firstKeptEntryId,
+  );
+  return {
+    boundaryIndex,
+    firstKeptIndex:
+      firstKeptIndex >= 0 && firstKeptIndex < boundaryIndex ? firstKeptIndex : boundaryIndex,
+  };
+}
+
+export function projectSessionEntryMessage(entry: SessionTreeEntry): AgentMessage | undefined {
+  switch (entry.type) {
+    case "message":
+      return "excludeFromContext" in entry.message && entry.message.excludeFromContext === true
+        ? undefined
+        : entry.message;
+    case "custom_message":
+      if (isExcludedCustomMessage(entry)) {
+        return undefined;
+      }
+      return createCustomMessage(
+        entry.customType,
+        entry.content,
+        entry.display,
+        entry.details,
+        entry.timestamp,
+      );
+    case "branch_summary":
+      return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
+    case "compaction":
+      return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+    default:
+      return undefined;
+  }
+}
+
+export type SessionContextEntryFact = {
+  id: string;
+  type: SessionTreeEntry["type"];
+  firstKeptEntryId?: string;
+  role?: AgentMessage["role"];
+  pairing?: ToolPairingMessageFact;
+  pendingBackground: boolean;
+  excluded: boolean;
+  promptBoundary: boolean;
+  promptUpdate: boolean;
+  placementResultIds?: readonly string[] | { invalid: string };
+};
+
+export function collectSessionContextEntryFact(entry: SessionTreeEntry): SessionContextEntryFact {
+  let placementResultIds: SessionContextEntryFact["placementResultIds"];
+  try {
+    placementResultIds = readBackgroundResultPlacement(entry)?.resultEntryIds.slice();
+  } catch (error) {
+    placementResultIds = { invalid: error instanceof Error ? error.message : String(error) };
+  }
+  const message = entry.type === "message" ? entry.message : undefined;
+  return {
+    id: entry.id,
+    type: entry.type,
+    firstKeptEntryId:
+      entry.type === "compaction" || entry.type === "reset" ? entry.firstKeptEntryId : undefined,
+    role: message?.role,
+    pairing: message ? collectToolPairingMessageFact(message) : undefined,
+    pendingBackground: isPendingBackgroundResultMessage(message),
+    excluded:
+      entry.type === "custom_message"
+        ? isExcludedCustomMessage(entry)
+        : Boolean(
+            message && "excludeFromContext" in message && message.excludeFromContext === true,
+          ),
+    promptBoundary: isSystemPromptUpdateBoundary(entry),
+    promptUpdate: getOpenClawSystemUpdateKind(entry) === "prompt-update",
+    placementResultIds,
+  };
+}
+
+export function selectResetKeptContextEntryFacts<T extends SessionContextEntryFact>(
+  entries: readonly T[],
+  identity: (entry: T) => unknown = (entry) => entry,
+): T[] {
+  return selectResetKeptMessageFacts(
+    entries.flatMap((entry) =>
+      entry.type === "message" && entry.role
+        ? [
+            {
+              entry,
+              role: entry.role,
+              pairing: entry.pairing,
+              identity: identity(entry),
+            },
+          ]
+        : [],
+    ),
+  ).map(({ entry }) => entry);
+}
+
+type ContextEntry = Pick<SessionContextEntryFact, "id" | "type" | "firstKeptEntryId">;
+type ContextSelectionSource<T> = {
+  promptBoundary: (entry: T) => boolean;
+  placement: (entry: T) => readonly string[] | undefined;
+  pending: (entry: T) => boolean;
+  resetKept: (entries: T[]) => ReadonlySet<ContextEntry>;
+  promptUpdate: (entry: T) => boolean;
+  excluded: (entry: T) => boolean;
+};
+
+export function* iterateSessionContextEntries<T extends SessionTreeEntry>(
+  pathEntries: readonly T[],
+) {
+  yield* iterateContextSource(pathEntries, {
+    promptBoundary: isSystemPromptUpdateBoundary,
+    placement: (entry) => readBackgroundResultPlacement(entry)?.resultEntryIds,
+    pending: (entry) => entry.type === "message" && isPendingBackgroundResultMessage(entry.message),
+    resetKept: (entries) => new Set(selectResetKeptEntries(entries)),
+    promptUpdate: (entry) => getOpenClawSystemUpdateKind(entry) === "prompt-update",
+    excluded: (entry) =>
+      entry.type === "custom_message"
+        ? isExcludedCustomMessage(entry)
+        : entry.type === "message" &&
+          "excludeFromContext" in entry.message &&
+          entry.message.excludeFromContext === true,
+  });
+}
+
+export function* iterateSessionContextEntryFacts<T extends SessionContextEntryFact>(
+  pathEntries: readonly T[],
+) {
+  yield* iterateContextSource(pathEntries, {
+    promptBoundary: (entry) => entry.promptBoundary,
+    placement: (entry) => {
+      if (entry.placementResultIds && "invalid" in entry.placementResultIds) {
+        throw new Error(entry.placementResultIds.invalid);
+      }
+      return entry.placementResultIds;
+    },
+    pending: (entry) => entry.pendingBackground,
+    resetKept: (entries) => new Set(selectResetKeptContextEntryFacts(entries)),
+    promptUpdate: (entry) => entry.promptUpdate,
+    excluded: (entry) => entry.excluded,
+  });
+}
+
+function* iterateContextSource<T extends ContextEntry>(
+  pathEntries: readonly T[],
+  source: ContextSelectionSource<T>,
+): Generator<{
+  entry: T;
+  placement?: T;
+  context: "current" | "retained" | "reset-retained";
+  beforePromptBoundary?: true;
+}> {
+  const { boundaryIndex, firstKeptIndex } = resolveSessionContextWindow(pathEntries);
+  const operatorBoundaryIndex = pathEntries.findLastIndex(source.promptBoundary);
+  const boundary = pathEntries[boundaryIndex];
+  let byId: Map<string, T> | undefined;
+  const placedEntries = (entry: T) => {
+    const placement = source.placement(entry);
+    if (!placement) {
+      return undefined;
+    }
+    const sourcesById = (byId ??= new Map(
+      pathEntries.map((candidate) => [candidate.id, candidate]),
+    ));
+    return placement.map((id) => {
+      const result = sourcesById.get(id);
+      if (result?.type !== "message" || !source.pending(result)) {
+        throw new Error(`Background result placement payload is unavailable: ${id}`);
+      }
+      return result;
+    });
+  };
+  const resetKept =
+    boundary?.type === "reset"
+      ? source.resetKept(
+          pathEntries
+            .slice(firstKeptIndex, boundaryIndex)
+            .flatMap(
+              (entry) =>
+                placedEntries(entry) ??
+                (entry.type === "message" && source.pending(entry) ? [] : [entry]),
+            ),
+        )
+      : undefined;
+  if (boundary) {
+    yield { entry: boundary, context: "current" };
+  }
+  let index = -1;
+  const placed = new Set<string>();
+  for (const entry of pathEntries) {
+    index += 1;
+    const retained = index < boundaryIndex;
+    if (index === boundaryIndex || (retained && index < firstKeptIndex)) {
+      continue;
+    }
+    const context = retained ? (resetKept ? "reset-retained" : "retained") : "current";
+    const results = placedEntries(entry);
+    if (results) {
+      for (const result of results) {
+        if ((!retained || !resetKept || resetKept.has(result)) && !placed.has(result.id)) {
+          placed.add(result.id);
+          yield { entry: result, placement: entry, context };
+        }
+      }
+      continue;
+    }
+    if (
+      (retained && resetKept && !resetKept.has(entry)) ||
+      (entry.type === "message" && source.pending(entry))
+    ) {
+      continue;
+    }
+    if (index < operatorBoundaryIndex && source.promptUpdate(entry)) {
+      continue;
+    }
+    const hasMessage =
+      entry.type === "message" ||
+      entry.type === "custom_message" ||
+      entry.type === "branch_summary";
+    if (
+      !hasMessage ||
+      (entry.type === "custom_message" && source.excluded(entry)) ||
+      (!resetKept?.has(entry) && entry.type === "message" && source.excluded(entry))
+    ) {
+      continue;
+    }
+    yield index < operatorBoundaryIndex
+      ? { entry, context, beforePromptBoundary: true }
+      : { entry, context };
+  }
+}
+
+export function* iterateSessionContextMessages<T extends SessionTreeEntry>(
+  pathEntries: readonly T[],
+  readEntry: (entry: T) => SessionTreeEntry = (entry) => entry,
+): Generator<AgentMessage> {
+  for (const selected of iterateSessionContextEntries(pathEntries)) {
+    const message = projectSessionContextMessage(selected, readEntry);
+    if (message) {
+      yield message;
+    }
+  }
+}
+
+export function projectSessionContextMessage<T extends SessionTreeEntry>(
+  {
+    entry,
+    placement,
+    context,
+    beforePromptBoundary,
+  }: {
+    entry: T;
+    placement?: T;
+    context: "current" | "retained" | "reset-retained";
+    beforePromptBoundary?: true;
+  },
+  readEntry: (entry: T) => SessionTreeEntry = (selected) => selected,
+): AgentMessage | undefined {
+  if (entry.type === "reset") {
+    return undefined;
+  }
+  const hydrated = readEntry(entry);
+  if (hydrated.type === "branch_summary" && !hydrated.summary) {
+    return undefined;
+  }
+  let message =
+    placement && hydrated.type === "message"
+      ? projectPlacedBackgroundResultMessage(hydrated.message)
+      : context === "reset-retained" && hydrated.type === "message"
+        ? hydrated.message
+        : projectSessionEntryMessage(hydrated);
+  if (message && beforePromptBoundary && message.role === "custom") {
+    message = retireRuntimeContextPromptUpdate(message);
+  }
+  if (!message) {
+    return undefined;
+  }
+  if (context === "reset-retained" && (message.role === "user" || message.role === "assistant")) {
+    message = { ...message };
+    Object.defineProperty(message, SESSION_HISTORY_PRELUDE, {
+      configurable: true,
+      enumerable: false,
+      value: true,
+    });
+  }
+  return message;
+}
+
+export function buildSessionContext(pathEntries: readonly SessionTreeEntry[]): SessionContext {
   let thinkingLevel = "off";
   let model: { provider: string; modelId: string } | null = null;
-  let compaction: CompactionEntry | null = null;
-
   for (const entry of pathEntries) {
     if (entry.type === "thinking_level_change") {
       thinkingLevel = entry.thinkingLevel;
-    } else if (entry.type === "model_change") {
+    } else if (entry.type === "model_change" && !isTranscriptArtifactProvider(entry.provider)) {
       model = { provider: entry.provider, modelId: entry.modelId };
-    } else if (entry.type === "message" && entry.message.role === "assistant") {
+    } else if (
+      entry.type === "message" &&
+      entry.message.role === "assistant" &&
+      !isTranscriptArtifactProvider(entry.message.provider)
+    ) {
       model = { provider: entry.message.provider, modelId: entry.message.model };
-    } else if (entry.type === "compaction") {
-      compaction = entry;
     }
   }
-
-  const messages: AgentMessage[] = [];
-  const appendMessage = (entry: SessionTreeEntry) => {
-    if (entry.type === "message") {
-      messages.push(entry.message);
-    } else if (entry.type === "custom_message") {
-      messages.push(
-        asAgentMessage(
-          createCustomMessage(
-            entry.customType,
-            entry.content,
-            entry.display,
-            entry.details,
-            entry.timestamp,
-          ),
-        ),
-      );
-    } else if (entry.type === "branch_summary" && entry.summary) {
-      messages.push(
-        asAgentMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)),
-      );
-    }
-  };
-
-  if (compaction) {
-    messages.push(
-      asAgentMessage(
-        createCompactionSummaryMessage(
-          compaction.summary,
-          compaction.tokensBefore,
-          compaction.timestamp,
-        ),
-      ),
-    );
-    const compactionIdx = pathEntries.findIndex(
-      (e) => e.type === "compaction" && e.id === compaction.id,
-    );
-    // Replay only the compacted entry's retained tail plus newer branch entries; older
-    // transcript content is represented by the synthetic compaction summary above.
-    let foundFirstKept = false;
-    for (let i = 0; i < compactionIdx; i++) {
-      const entry = pathEntries[i];
-      if (entry.id === compaction.firstKeptEntryId) {
-        foundFirstKept = true;
-      }
-      if (foundFirstKept) {
-        appendMessage(entry);
-      }
-    }
-    for (let i = compactionIdx + 1; i < pathEntries.length; i++) {
-      appendMessage(pathEntries[i]);
-    }
-  } else {
-    for (const entry of pathEntries) {
-      appendMessage(entry);
-    }
-  }
-
-  return { messages, thinkingLevel, model };
-}
-
-/** High-level session API backed by pluggable tree storage. */
-export class Session<TMetadata extends SessionMetadata = SessionMetadata> {
-  private storage: SessionStorage<TMetadata>;
-
-  constructor(storage: SessionStorage<TMetadata>) {
-    this.storage = storage;
-  }
-
-  getMetadata(): Promise<TMetadata> {
-    return this.storage.getMetadata();
-  }
-
-  getStorage(): SessionStorage<TMetadata> {
-    return this.storage;
-  }
-
-  getLeafId(): Promise<string | null> {
-    return this.storage.getLeafId();
-  }
-
-  private getAppendParentId(): Promise<string | null> {
-    return this.storage.getAppendParentId?.() ?? this.storage.getLeafId();
-  }
-
-  getEntry(id: string): Promise<SessionTreeEntry | undefined> {
-    return this.storage.getEntry(id);
-  }
-
-  getEntries(): Promise<SessionTreeEntry[]> {
-    return this.storage.getEntries();
-  }
-
-  async getBranch(fromId?: string): Promise<SessionTreeEntry[]> {
-    const leafId = fromId ?? (await this.storage.getLeafId());
-    return this.storage.getPathToRoot(leafId);
-  }
-
-  async buildContext(): Promise<SessionContext> {
-    return buildSessionContext(await this.getBranch());
-  }
-
-  getLabel(id: string): Promise<string | undefined> {
-    return this.storage.getLabel(id);
-  }
-
-  async getSessionName(): Promise<string | undefined> {
-    const entries = await this.storage.findEntries("session_info");
-    return entries[entries.length - 1]?.name?.trim() || undefined;
-  }
-
-  private async appendTypedEntry(entry: SessionTreeEntry): Promise<string> {
-    await this.storage.appendEntry(entry);
-    return entry.id;
-  }
-
-  async appendMessage(message: AgentMessage): Promise<string> {
-    return this.appendTypedEntry({
-      type: "message",
-      id: await this.storage.createEntryId(),
-      parentId: await this.getAppendParentId(),
-      timestamp: new Date().toISOString(),
-      message,
-    } satisfies MessageEntry);
-  }
-
-  async appendThinkingLevelChange(thinkingLevel: string): Promise<string> {
-    return this.appendTypedEntry({
-      type: "thinking_level_change",
-      id: await this.storage.createEntryId(),
-      parentId: await this.getAppendParentId(),
-      timestamp: new Date().toISOString(),
-      thinkingLevel,
-    } satisfies ThinkingLevelChangeEntry);
-  }
-
-  async appendModelChange(provider: string, modelId: string): Promise<string> {
-    return this.appendTypedEntry({
-      type: "model_change",
-      id: await this.storage.createEntryId(),
-      parentId: await this.getAppendParentId(),
-      timestamp: new Date().toISOString(),
-      provider,
-      modelId,
-    } satisfies ModelChangeEntry);
-  }
-
-  async appendCompaction(
-    summary: string,
-    firstKeptEntryId: string,
-    tokensBefore: number,
-    details?: unknown,
-    fromHook?: boolean,
-  ): Promise<string> {
-    return this.appendTypedEntry({
-      type: "compaction",
-      id: await this.storage.createEntryId(),
-      parentId: await this.getAppendParentId(),
-      timestamp: new Date().toISOString(),
-      summary,
-      firstKeptEntryId,
-      tokensBefore,
-      details,
-      fromHook,
-    } satisfies CompactionEntry);
-  }
-
-  /** Append a non-LLM transcript marker for harness-specific state. */
-  async appendCustomEntry(customType: string, data?: unknown): Promise<string> {
-    return this.appendTypedEntry({
-      type: "custom",
-      id: await this.storage.createEntryId(),
-      parentId: await this.getAppendParentId(),
-      timestamp: new Date().toISOString(),
-      customType,
-      data,
-    } satisfies CustomEntry);
-  }
-
-  /** Append harness-specific content that can also be replayed into model context. */
-  async appendCustomMessageEntry(
-    customType: string,
-    content: string | (TextContent | ImageContent)[],
-    display: boolean,
-    details?: unknown,
-  ): Promise<string> {
-    return this.appendTypedEntry({
-      type: "custom_message",
-      id: await this.storage.createEntryId(),
-      parentId: await this.getAppendParentId(),
-      timestamp: new Date().toISOString(),
-      customType,
-      content,
-      display,
-      details,
-    } satisfies CustomMessageEntry);
-  }
-
-  /** Record or clear the display label for an existing session entry. */
-  async appendLabel(targetId: string, label: string | undefined): Promise<string> {
-    if (!(await this.storage.getEntry(targetId))) {
-      throw new SessionError("not_found", `Entry ${targetId} not found`);
-    }
-    return this.appendTypedEntry({
-      type: "label",
-      id: await this.storage.createEntryId(),
-      parentId: await this.getAppendParentId(),
-      timestamp: new Date().toISOString(),
-      targetId,
-      label,
-    } satisfies LabelEntry);
-  }
-
-  async appendSessionName(name: string): Promise<string> {
-    return this.appendTypedEntry({
-      type: "session_info",
-      id: await this.storage.createEntryId(),
-      parentId: await this.getAppendParentId(),
-      timestamp: new Date().toISOString(),
-      name: name.trim(),
-    } satisfies SessionInfoEntry);
-  }
-
-  /** Move the visible branch leaf and optionally attach a summary of the abandoned branch. */
-  async moveTo(
-    entryId: string | null,
-    summary?: { summary: string; details?: unknown; fromHook?: boolean },
-  ): Promise<string | undefined> {
-    if (entryId !== null && !(await this.storage.getEntry(entryId))) {
-      throw new SessionError("not_found", `Entry ${entryId} not found`);
-    }
-    await this.storage.setLeafId(entryId);
-    if (!summary) {
-      return undefined;
-    }
-    return this.appendTypedEntry({
-      type: "branch_summary",
-      id: await this.storage.createEntryId(),
-      parentId: entryId,
-      timestamp: new Date().toISOString(),
-      fromId: entryId ?? "root",
-      summary: summary.summary,
-      details: summary.details,
-      fromHook: summary.fromHook,
-    } satisfies BranchSummaryEntry);
-  }
+  return { messages: Array.from(iterateSessionContextMessages(pathEntries)), thinkingLevel, model };
 }

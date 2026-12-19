@@ -1,487 +1,707 @@
-// Plugin state store exposes persisted per-plugin state operations.
+import { toUSVString } from "node:util";
+import type { Result } from "@openclaw/normalization-core/result";
+import type {
+  SessionEntryCurrentCheck,
+  SessionEntriesCurrentCheck,
+} from "../config/sessions/session-entry-current.types.js";
+import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
 import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import type { OpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.types.js";
+import { validatePluginStateComparison } from "./plugin-state-observation.js";
+import { createPluginStateOperation, deletePluginStateKeys } from "./plugin-state-operation.js";
 import {
-  clearPluginStateDatabaseForTests,
+  assertPluginStatePublicationSettled,
+  isPluginStatePublicationUnavailable,
+  reconcilePluginStatePublication,
+} from "./plugin-state-publication.js";
+import {
+  preparePluginStateJournalValue,
+  type PluginStateSequencedJournalParams,
+} from "./plugin-state-store.journal.js";
+import { isRetainedPluginStateNamespace } from "./plugin-state-store.kernel.js";
+import {
+  createSyncKeyedStore,
+  createSyncKeyedStoreForPluginId,
+} from "./plugin-state-store.legacy.js";
+import {
+  bindPluginStateNativeBindingStore,
+  type PluginStateOperationModuleSource,
+} from "./plugin-state-store.native-binding.js";
+import { validatePluginStateKeyRange } from "./plugin-state-store.reads.js";
+import {
   closePluginStateDatabase,
   MAX_PLUGIN_STATE_VALUE_BYTES,
-  pluginStateClear,
-  pluginStateConsume,
-  pluginStateDelete,
-  pluginStateEntries,
-  pluginStateLookup,
-  pluginStateRegister,
-  pluginStateRegisterIfAbsent,
-  pluginStateUpdate,
 } from "./plugin-state-store.sqlite.js";
 import type {
+  OpenAsyncKeyedStoreOptions,
   OpenKeyedStoreOptions,
+  PluginStateActionAuthority,
+  PluginStateCompareResult,
   PluginStateEntry,
+  PluginStateKeyRangeParams,
   PluginStateKeyedStore,
+  PluginStateObservation,
+  PluginStateStoreError,
   PluginStateSyncKeyedStore,
-  PluginStateStoreOperation,
 } from "./plugin-state-store.types.js";
-import { PluginStateStoreError } from "./plugin-state-store.types.js";
+import {
+  invalidInput,
+  optionPolicy,
+  prepareKeyedStoreOptions,
+  prepareLookupKeys,
+  prepareRegisterParams,
+  requireBoundedOptions,
+  validateNamespace,
+  validateKey,
+  validateMaxEntries,
+  validateOptionalTtlMs,
+  type PreparedKeyedStoreOptions,
+  type PreparedRegisterParams,
+} from "./plugin-state-store.validation.js";
+import {
+  comparePluginStateDeleteInWorker,
+  comparePluginStateUpdateInWorker,
+  confirmPluginStateCommittedInWorker,
+  observePluginStateInWorker,
+  clearPluginStateInWorker,
+  consumePluginStateInWorker,
+  countPluginStateInWorker,
+  deletePluginStateIfEqualInWorker,
+  deletePluginStateInWorker,
+  listPluginStateInWorker,
+  listPluginStateInKeyRangeInWorker,
+  movePluginStateEntriesInWorker,
+  registerPluginStateJournalInWorker,
+  lookupManyPluginStateInWorker,
+  lookupPluginStateInWorker,
+  registerPluginStateIfAbsentInWorker,
+  registerPluginStateInWorker,
+  replacePluginStateInWorker,
+  replacePluginStateEntryInWorker,
+} from "./plugin-state-worker-client.js";
+import type { PluginStateWorkerRequests } from "./plugin-state-worker-contract.js";
+import { serializePluginStoreJson } from "./plugin-store-validation.js";
 
-// Public plugin-state facade over the sqlite-backed store. It validates plugin
-// ids, namespaces, JSON values, TTLs, and per-plugin limits before persistence.
 export type {
+  OpenAsyncKeyedStoreOptions,
+  OpenRetainedKeyedStoreOptions,
   OpenKeyedStoreOptions,
+  PluginStateActionAuthority,
+  PluginStateComparisonCondition,
+  PluginStateCompareIntent,
+  PluginStateCompareResult,
   PluginStateEntry,
+  PluginStateKeyRange,
   PluginStateKeyedStore,
+  PluginStateObservation,
+  PluginStateMoveEntries,
   PluginStateSyncKeyedStore,
-  PluginStateStoreErrorCode,
-  PluginStateStoreOperation,
-  PluginStateStoreProbeResult,
-  PluginStateStoreProbeStep,
 } from "./plugin-state-store.types.js";
-export { PluginStateStoreError } from "./plugin-state-store.types.js";
+
 export {
-  closePluginStateDatabase,
-  countPluginStateLiveEntries,
-  isPluginStateDatabaseOpen,
-  MAX_PLUGIN_STATE_ENTRIES_PER_PLUGIN,
-  probePluginStateStore,
-  setMaxPluginStateEntriesPerPluginForTests,
-  sweepExpiredPluginStateEntries,
+  importPluginStateEntriesForDoctor,
+  registerMigratedPluginStateEntry,
+} from "./plugin-state-store.migration.js";
+
+export type { PluginDoctorRawStateEntry } from "./plugin-state-store.sqlite.js";
+
+export {
+  getPluginStateCapacity,
+  MAX_PLUGIN_STATE_BULK_DELETE_ENTRIES,
+  pluginStateDeleteEntriesIfUnchanged,
+  pluginStateDoctorEntriesInKeyRange,
 } from "./plugin-state-store.sqlite.js";
 
-const NAMESPACE_PATTERN = /^[a-z0-9][a-z0-9._-]*$/iu;
-const MAX_NAMESPACE_BYTES = 128;
-const MAX_KEY_BYTES = 512;
-const MAX_JSON_DEPTH = 64;
-
-type StoreOptionSignature = {
-  maxEntries: number;
-  defaultTtlMs?: number;
-};
-
-type PreparedRegisterParams = {
-  key: string;
-  valueJson: string;
-  ttlMs?: number;
-};
-
-const namespaceOptionSignatures = new Map<string, StoreOptionSignature>();
-const textEncoder = new TextEncoder();
-
-function invalidInput(
-  message: string,
-  operation: PluginStateStoreOperation = "register",
-): PluginStateStoreError {
-  return new PluginStateStoreError(message, {
-    code: "PLUGIN_STATE_INVALID_INPUT",
-    operation,
-  });
-}
-
-function assertMaxBytes(
-  label: string,
-  value: string,
-  max: number,
-  operation: PluginStateStoreOperation = "register",
-): void {
-  if (textEncoder.encode(value).byteLength > max) {
-    throw invalidInput(`plugin state ${label} must be <= ${max} bytes`, operation);
-  }
-}
-
-function validateNamespace(value: string, operation: PluginStateStoreOperation = "open"): string {
-  const trimmed = value.trim();
-  if (!NAMESPACE_PATTERN.test(trimmed)) {
-    throw invalidInput(`plugin state namespace must be a safe path segment: ${value}`, operation);
-  }
-  assertMaxBytes("namespace", trimmed, MAX_NAMESPACE_BYTES, operation);
-  return trimmed;
-}
-
-function validateKey(value: string, operation: PluginStateStoreOperation = "register"): string {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    throw invalidInput("plugin state entry key must not be empty", operation);
-  }
-  assertMaxBytes("entry key", trimmed, MAX_KEY_BYTES, operation);
-  return trimmed;
-}
-
-function validateMaxEntries(value: number): number {
-  if (!Number.isInteger(value) || value < 1) {
-    throw invalidInput("plugin state maxEntries must be an integer >= 1", "open");
-  }
-  return value;
-}
-
-function validateOptionalTtlMs(
-  value: number | undefined,
-  operation: PluginStateStoreOperation = "register",
-): number | undefined {
-  if (value == null) {
-    return undefined;
-  }
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw invalidInput("plugin state ttlMs must be a positive integer", operation);
-  }
-  return value;
-}
-
-function assertPlainJsonValue(
-  value: unknown,
-  seen: WeakSet<object>,
-  path: string,
-  depth = 0,
-): void {
-  if (depth > MAX_JSON_DEPTH) {
-    throw new PluginStateStoreError(
-      `plugin state value nesting exceeds maximum depth of ${MAX_JSON_DEPTH}`,
-      { code: "PLUGIN_STATE_LIMIT_EXCEEDED", operation: "register" },
-    );
-  }
-  if (value === null) {
-    return;
-  }
-  const valueType = typeof value;
-  if (valueType === "string" || valueType === "boolean") {
-    return;
-  }
-  if (valueType === "number") {
-    if (!Number.isFinite(value)) {
-      throw invalidInput(`plugin state value at ${path} must be a finite number`);
+function createReadAvailabilityAssertion(
+  options: PreparedKeyedStoreOptions,
+  assertCurrent?: () => void,
+) {
+  let context: ReturnType<typeof captureOpenClawStateWorkerContext> | undefined;
+  return () => {
+    assertCurrent?.();
+    context ??= captureOpenClawStateWorkerContext({ env: options.env });
+    (context.assertPublicationCurrent ?? context.admission.assertCurrent)();
+    const identity = context.admission.identity.key;
+    if (isPluginStatePublicationUnavailable(identity)) {
+      const captured = context;
+      void reconcilePluginStatePublication(identity, () =>
+        confirmPluginStateCommittedInWorker(captured, options),
+      );
     }
-    return;
-  }
-  if (valueType !== "object") {
-    throw invalidInput(`plugin state value at ${path} must be JSON-serializable`);
-  }
-
-  const objectValue = value as object;
-  if (seen.has(objectValue)) {
-    throw invalidInput(`plugin state value at ${path} must not contain circular references`);
-  }
-  seen.add(objectValue);
-  try {
-    if (Array.isArray(value)) {
-      for (let index = 0; index < value.length; index += 1) {
-        if (!(index in value)) {
-          throw invalidInput(`plugin state array at ${path} must not be sparse`);
-        }
-        assertPlainJsonValue(value[index], seen, `${path}[${index}]`, depth + 1);
-      }
-      return;
-    }
-
-    if (Object.getPrototypeOf(objectValue) !== Object.prototype) {
-      throw invalidInput(`plugin state object at ${path} must be a plain object`);
-    }
-
-    // Reject accessors, symbols, sparse arrays, and non-enumerable state so stored
-    // values cannot execute code or round-trip differently through JSON.
-    const descriptorEntries = Object.entries(Object.getOwnPropertyDescriptors(objectValue));
-    const enumerableKeys = Object.keys(objectValue);
-    if (Object.getOwnPropertySymbols(objectValue).length > 0) {
-      throw invalidInput(`plugin state object at ${path} must not use symbol keys`);
-    }
-    if (descriptorEntries.length !== enumerableKeys.length) {
-      throw invalidInput(`plugin state object at ${path} must not use non-enumerable properties`);
-    }
-    for (const [key, descriptor] of descriptorEntries) {
-      if (descriptor.get || descriptor.set || !("value" in descriptor)) {
-        throw invalidInput(`plugin state object at ${path}.${key} must use data properties`);
-      }
-      assertPlainJsonValue(descriptor.value, seen, `${path}.${key}`, depth + 1);
-    }
-  } finally {
-    seen.delete(objectValue);
-  }
-}
-
-function assertJsonSerializable(value: unknown): void {
-  assertPlainJsonValue(value, new WeakSet<object>(), "value");
-}
-
-function assertValueSize(json: string): void {
-  if (textEncoder.encode(json).byteLength > MAX_PLUGIN_STATE_VALUE_BYTES) {
-    throw new PluginStateStoreError("plugin state value exceeds 64KB limit", {
-      code: "PLUGIN_STATE_LIMIT_EXCEEDED",
-      operation: "register",
-    });
-  }
-}
-
-function prepareRegisterParams(
-  key: string,
-  value: unknown,
-  defaultTtlMs?: number,
-  opts?: { ttlMs?: number },
-): PreparedRegisterParams {
-  const normalizedKey = validateKey(key, "register");
-  assertJsonSerializable(value);
-  const json = JSON.stringify(value);
-  if (json === undefined) {
-    throw invalidInput("plugin state value must be JSON-serializable", "register");
-  }
-  assertValueSize(json);
-  const ttlMs = validateOptionalTtlMs(opts?.ttlMs, "register") ?? defaultTtlMs;
-  return {
-    key: normalizedKey,
-    valueJson: json,
-    ...(ttlMs != null ? { ttlMs } : {}),
+    assertPluginStatePublicationSettled(identity, options);
   };
-}
-
-function prepareUpdateValueJson<T>(
-  key: string,
-  updateValue: (current: T | undefined) => T | undefined,
-  defaultTtlMs?: number,
-  opts?: { ttlMs?: number },
-): (current: unknown) => { valueJson: string; ttlMs?: number } | undefined {
-  return (current) => {
-    const next = updateValue(current as T | undefined);
-    if (next === undefined) {
-      return undefined;
-    }
-    const prepared = prepareRegisterParams(key, next, defaultTtlMs, opts);
-    return {
-      valueJson: prepared.valueJson,
-      ...(prepared.ttlMs != null ? { ttlMs: prepared.ttlMs } : {}),
-    };
-  };
-}
-
-function assertConsistentOptions(
-  pluginId: string,
-  namespace: string,
-  signature: StoreOptionSignature,
-): void {
-  const key = `${pluginId}\0${namespace}`;
-  const existing = namespaceOptionSignatures.get(key);
-  if (!existing) {
-    namespaceOptionSignatures.set(key, signature);
-    return;
-  }
-  if (
-    existing.maxEntries !== signature.maxEntries ||
-    existing.defaultTtlMs !== signature.defaultTtlMs
-  ) {
-    // A namespace is a shared storage contract. Reopening it with different
-    // limits would make eviction/TTL behavior depend on call order.
-    throw invalidInput(
-      `plugin state namespace ${namespace} for ${pluginId} was reopened with incompatible options`,
-      "open",
-    );
-  }
 }
 
 function createKeyedStoreForPluginId<T>(
   pluginId: string,
-  options: OpenKeyedStoreOptions,
-): PluginStateKeyedStore<T> {
-  const namespace = validateNamespace(options.namespace);
-  const maxEntries = validateMaxEntries(options.maxEntries);
-  const defaultTtlMs = validateOptionalTtlMs(options.defaultTtlMs);
-  const env = options.env;
-  assertConsistentOptions(pluginId, namespace, { maxEntries, defaultTtlMs });
-
-  return {
-    async register(key, value, opts) {
-      const params = prepareRegisterParams(key, value, defaultTtlMs, opts);
-      pluginStateRegister({
-        pluginId,
-        namespace,
-        key: params.key,
-        valueJson: params.valueJson,
-        maxEntries,
-        ...(env ? { env } : {}),
-        ...(params.ttlMs != null ? { ttlMs: params.ttlMs } : {}),
-      });
+  options: OpenAsyncKeyedStoreOptions,
+  assertActive?: () => void,
+  moduleSource?: PluginStateOperationModuleSource,
+  warningPluginId?: string,
+): Required<PluginStateKeyedStore<T>> {
+  const prepared = prepareKeyedStoreOptions(pluginId, options);
+  const assertRetainedActive = options.retention === "retained" ? assertActive : undefined;
+  let legacyStore: Required<PluginStateSyncKeyedStore<T>> | undefined;
+  const getLegacyStore = () =>
+    (legacyStore ??= createSyncKeyedStore<T>(
+      prepared,
+      assertRetainedActive,
+      "PluginStateKeyedStore",
+      warningPluginId,
+    ));
+  const asyncStore: Required<PluginStateKeyedStore<T>> = {
+    ...createAsyncKeyedStore<T>(
+      prepared,
+      assertRetainedActive,
+      assertActive,
+      undefined,
+      moduleSource,
+    ),
+    withCurrent: ({ assertCurrent, sessionEntryCurrent }) => {
+      if (typeof assertCurrent !== "function") {
+        throw invalidInput("Plugin state action authority requires assertCurrent.");
+      }
+      const assertBoundCurrent = () => {
+        assertActive?.();
+        assertCurrent();
+      };
+      assertBoundCurrent();
+      return createAsyncKeyedStore<T>(
+        prepared,
+        assertBoundCurrent,
+        assertBoundCurrent,
+        sessionEntryCurrent,
+        moduleSource,
+      );
     },
-    async registerIfAbsent(key, value, opts) {
-      const params = prepareRegisterParams(key, value, defaultTtlMs, opts);
-      return pluginStateRegisterIfAbsent({
-        pluginId,
-        namespace,
-        key: params.key,
-        valueJson: params.valueJson,
-        maxEntries,
-        ...(env ? { env } : {}),
-        ...(params.ttlMs != null ? { ttlMs: params.ttlMs } : {}),
-      });
-    },
-    async update(key, updateValue, opts) {
-      const normalizedKey = validateKey(key, "register");
-      return pluginStateUpdate({
-        pluginId,
-        namespace,
-        key: normalizedKey,
-        maxEntries,
-        updateValueJson: prepareUpdateValueJson(normalizedKey, updateValue, defaultTtlMs, opts),
-        ...(env ? { env } : {}),
-      });
-    },
-    async lookup(key) {
-      const normalizedKey = validateKey(key, "lookup");
-      return pluginStateLookup({
-        pluginId,
-        namespace,
-        key: normalizedKey,
-        ...(env ? { env } : {}),
-      }) as T | undefined;
-    },
-    async consume(key) {
-      const normalizedKey = validateKey(key, "consume");
-      return pluginStateConsume({
-        pluginId,
-        namespace,
-        key: normalizedKey,
-        ...(env ? { env } : {}),
-      }) as T | undefined;
-    },
-    async delete(key) {
-      const normalizedKey = validateKey(key, "delete");
-      return pluginStateDelete({
-        pluginId,
-        namespace,
-        key: normalizedKey,
-        ...(env ? { env } : {}),
-      });
-    },
-    async entries() {
-      return pluginStateEntries({
-        pluginId,
-        namespace,
-        ...(env ? { env } : {}),
-      }) as PluginStateEntry<T>[];
-    },
-    async clear() {
-      pluginStateClear({ pluginId, namespace, ...(env ? { env } : {}) });
-    },
+    /** @deprecated Use observe and compareAndApply; final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
+    update: async (...args) => getLegacyStore().update(...args),
+    /** @deprecated Use observe and compareAndApply; final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
+    deleteIf: async (...args) => getLegacyStore().deleteIf(...args),
   };
+  return bindPluginStateNativeBindingStore(
+    asyncStore,
+    prepared,
+    createReadAvailabilityAssertion(prepared, assertActive),
+    assertActive,
+    undefined,
+    moduleSource,
+  );
 }
 
-function createSyncKeyedStoreForPluginId<T>(
-  pluginId: string,
-  options: OpenKeyedStoreOptions,
-): PluginStateSyncKeyedStore<T> {
-  const namespace = validateNamespace(options.namespace);
-  const maxEntries = validateMaxEntries(options.maxEntries);
-  const defaultTtlMs = validateOptionalTtlMs(options.defaultTtlMs);
-  const env = options.env;
-  assertConsistentOptions(pluginId, namespace, { maxEntries, defaultTtlMs });
+function createAsyncKeyedStore<T>(
+  prepared: PreparedKeyedStoreOptions,
+  assertActive?: () => void,
+  assertRangeActive = assertActive,
+  sessionEntryCurrent?: SessionEntryCurrentCheck | SessionEntriesCurrentCheck,
+  moduleSource?: PluginStateOperationModuleSource,
+): Required<PluginStateKeyedStore<T, 2>> {
+  const scope = {
+    pluginId: prepared.pluginId,
+    namespace: prepared.namespace,
+    env: prepared.env,
+    assertActive,
+    sessionEntryCurrent,
+  };
 
-  return {
-    register(key, value, opts) {
-      const params = prepareRegisterParams(key, value, defaultTtlMs, opts);
-      pluginStateRegister({
-        pluginId,
-        namespace,
-        key: params.key,
-        valueJson: params.valueJson,
-        maxEntries,
-        ...(env ? { env } : {}),
-        ...(params.ttlMs != null ? { ttlMs: params.ttlMs } : {}),
+  const store: Required<PluginStateKeyedStore<T, 2>> = {
+    createOperation: (stores, handler, authority) =>
+      createPluginStateOperation(store, stores, handler, authority),
+    deleteKeys: (keys, options) => deletePluginStateKeys(store, keys, options?.alsoFrom),
+    observe: async (key) => {
+      const observation = await observePluginStateInWorker({
+        ...scope,
+        key: validateKey(key, "lookup"),
+      });
+      // SAFETY: The namespace's JSON value type is caller-owned, as with lookup.
+      return observation as PluginStateObservation<T>;
+    },
+    compareAndApply: async (key, comparison, intent, options) => {
+      if (intent?.operation !== "update" && intent?.operation !== "delete") {
+        throw invalidInput("Plugin state comparison requires an update or delete intent.");
+      }
+      const operation = intent.operation === "update" ? "register" : "delete";
+      const normalizedKey = validateKey(key, operation);
+      validatePluginStateComparison(comparison, operation);
+      if (options && options.conditions.length > 100) {
+        throw invalidInput("Plugin state comparisons accept at most 100 conditions.", operation);
+      }
+      const conditions = options?.conditions.map((condition) => {
+        validatePluginStateComparison(condition.comparison, operation);
+        return {
+          namespace: validateNamespace(condition.namespace, operation),
+          key: validateKey(condition.key, operation),
+          comparison: condition.comparison,
+        };
+      });
+      const common = {
+        ...scope,
+        key: normalizedKey,
+        comparison,
+        conditions,
+        maxEntries: prepared.maxEntries,
+        overflowPolicy: prepared.overflowPolicy,
+      };
+      let result: PluginStateCompareResult<unknown>;
+      if (intent.operation === "update" && intent.action === "set") {
+        const next = prepareRegisterParams(
+          normalizedKey,
+          intent.value,
+          prepared.defaultTtlMs,
+          { ttlMs: intent.ttlMs },
+          prepared.namespace,
+        );
+        result = await comparePluginStateUpdateInWorker({
+          ...common,
+          ...next,
+          operation: "update",
+          action: "set",
+        });
+      } else if (intent.operation === "update" && intent.action === "keep") {
+        result = await comparePluginStateUpdateInWorker({
+          ...common,
+          operation: "update",
+          action: "keep",
+        });
+      } else if (
+        intent.operation === "delete" &&
+        (intent.action === "delete" || intent.action === "keep")
+      ) {
+        result = await comparePluginStateDeleteInWorker({
+          ...common,
+          operation: "delete",
+          action: intent.action,
+        });
+      } else {
+        throw invalidInput("Plugin state comparison has an invalid mutation action.", operation);
+      }
+      // SAFETY: Conflicts return the same namespace JSON type exposed by observe and lookup.
+      return result as PluginStateCompareResult<T>;
+    },
+    register: async (key, value, opts) => {
+      const entry = prepareRegisterParams(
+        key,
+        value,
+        prepared.defaultTtlMs,
+        opts,
+        prepared.namespace,
+      );
+      await registerPluginStateInWorker({
+        ...scope,
+        ...entry,
+        assertCurrent: opts?.assertCurrent,
+        maxEntries: prepared.maxEntries,
+        overflowPolicy: prepared.overflowPolicy,
       });
     },
-    registerIfAbsent(key, value, opts) {
-      const params = prepareRegisterParams(key, value, defaultTtlMs, opts);
-      return pluginStateRegisterIfAbsent({
-        pluginId,
-        namespace,
-        key: params.key,
-        valueJson: params.valueJson,
-        maxEntries,
-        ...(env ? { env } : {}),
-        ...(params.ttlMs != null ? { ttlMs: params.ttlMs } : {}),
+    registerIfAbsent: async (key, value, opts) => {
+      const entry = prepareRegisterParams(
+        key,
+        value,
+        prepared.defaultTtlMs,
+        opts,
+        prepared.namespace,
+      );
+      return await registerPluginStateIfAbsentInWorker({
+        ...scope,
+        maxEntries: prepared.maxEntries,
+        overflowPolicy: prepared.overflowPolicy,
+        ...entry,
       });
     },
-    update(key, updateValue, opts) {
-      const normalizedKey = validateKey(key, "register");
-      return pluginStateUpdate({
-        pluginId,
-        namespace,
-        key: normalizedKey,
-        maxEntries,
-        updateValueJson: prepareUpdateValueJson(normalizedKey, updateValue, defaultTtlMs, opts),
-        ...(env ? { env } : {}),
-      });
-    },
-    lookup(key) {
-      const normalizedKey = validateKey(key, "lookup");
-      return pluginStateLookup({
-        pluginId,
-        namespace,
-        key: normalizedKey,
-        ...(env ? { env } : {}),
-      }) as T | undefined;
-    },
-    consume(key) {
-      const normalizedKey = validateKey(key, "consume");
-      return pluginStateConsume({
-        pluginId,
-        namespace,
-        key: normalizedKey,
-        ...(env ? { env } : {}),
-      }) as T | undefined;
-    },
-    delete(key) {
+    deleteIfEqual: async (key, expected) => {
       const normalizedKey = validateKey(key, "delete");
-      return pluginStateDelete({
-        pluginId,
-        namespace,
+      if (expected !== null && !["string", "number", "boolean"].includes(typeof expected)) {
+        throw invalidInput("plugin state conditional deletion requires a JSON scalar", "delete");
+      }
+      serializePluginStoreJson({
+        value: expected,
+        label: "plugin state comparison value",
+        maxBytes: MAX_PLUGIN_STATE_VALUE_BYTES,
+        errors: {
+          invalid: (message) => invalidInput(message, "delete"),
+          limit: (message) => invalidInput(message, "delete"),
+        },
+      });
+      return await deletePluginStateIfEqualInWorker({
+        ...scope,
         key: normalizedKey,
-        ...(env ? { env } : {}),
+        expected,
       });
     },
-    entries() {
-      return pluginStateEntries({
-        pluginId,
-        namespace,
-        ...(env ? { env } : {}),
-      }) as PluginStateEntry<T>[];
+    lookup: async (key) => {
+      const normalizedKey = validateKey(key, "lookup");
+      // SAFETY: This namespace stores the caller's serialized JSON value type.
+      return (await lookupPluginStateInWorker({ ...scope, key: normalizedKey })) as T | undefined;
     },
-    clear() {
-      pluginStateClear({ pluginId, namespace, ...(env ? { env } : {}) });
+    lookupMany: async (keys) => {
+      const normalizedKeys = prepareLookupKeys(keys);
+      // SAFETY: Successful slots carry this namespace's caller-selected JSON value type.
+      return (await lookupManyPluginStateInWorker({ ...scope, keys: normalizedKeys })) as Array<
+        Result<T | undefined, PluginStateStoreError>
+      >;
+    },
+    consume: async (key) => {
+      const normalizedKey = validateKey(key, "consume");
+      // SAFETY: The atomically consumed value has this namespace's caller-selected JSON type.
+      return (await consumePluginStateInWorker({ ...scope, key: normalizedKey })) as T | undefined;
+    },
+    delete: async (key, opts) => {
+      const normalizedKey = validateKey(key, "delete");
+      return await deletePluginStateInWorker({
+        ...scope,
+        key: normalizedKey,
+        assertCurrent: opts?.assertCurrent,
+        signal: opts?.signal,
+      });
+    },
+    entries: async () => {
+      const entries = await listPluginStateInWorker({
+        ...scope,
+        signal: getAsyncWorkSignal(),
+      });
+      // SAFETY: Entries come from this namespace and retain the caller's JSON value type.
+      return entries as PluginStateEntry<T>[];
+    },
+    entriesInKeyRange: async (range) => {
+      const params = {
+        ...scope,
+        keyStartInclusive: range.keyStartInclusive,
+        keyEndExclusive: range.keyEndExclusive,
+        limit: range.limit,
+        order: range.order,
+        exclusiveStart: range.exclusiveStart,
+        valueFilter: range.valueFilter,
+        assertActive: assertRangeActive,
+      };
+      validatePluginStateKeyRange(params);
+      // SAFETY: The range remains bound to this store's namespace and JSON value type.
+      return (await listPluginStateInKeyRangeInWorker(params)) as PluginStateEntry<T>[];
+    },
+    moveEntriesFrom: async (source) => {
+      assertActive?.();
+      if (!isRetainedPluginStateNamespace(prepared.namespace)) {
+        throw invalidInput("Plugin state moves require a retained destination.");
+      }
+      const sourceNamespace = validateNamespace(source.namespace, "register");
+      if (source.entries.length > 10_000) {
+        throw invalidInput("Plugin state moves accept at most 10000 entries.");
+      }
+      const targets = new Set<string>();
+      const sources = new Set<string>();
+      const entries = source.entries.map(({ sourceKey, targetKey }) => {
+        const entry = {
+          sourceKey: toUSVString(validateKey(sourceKey)),
+          targetKey: toUSVString(validateKey(targetKey)),
+        };
+        if (targets.has(entry.targetKey) || sources.has(entry.sourceKey)) {
+          throw invalidInput("Plugin state moves require unique source and target keys.");
+        }
+        targets.add(entry.targetKey);
+        sources.add(entry.sourceKey);
+        return entry;
+      });
+      return movePluginStateEntriesInWorker({
+        ...scope,
+        sourceNamespace,
+        entries,
+        assertActive,
+      });
+    },
+    count: async () => await countPluginStateInWorker(scope),
+    clear: async () => {
+      await clearPluginStateInWorker(scope);
     },
   };
+  return bindPluginStateNativeBindingStore(
+    store,
+    prepared,
+    createReadAvailabilityAssertion(prepared, assertRangeActive),
+    assertRangeActive,
+    sessionEntryCurrent,
+    moduleSource,
+  );
 }
 
-/** Opens an async plugin-state namespace for a non-core plugin id. */
 export function createPluginStateKeyedStore<T>(
   pluginId: string,
-  options: OpenKeyedStoreOptions,
-): PluginStateKeyedStore<T> {
+  options: OpenAsyncKeyedStoreOptions,
+  assertActive?: () => void,
+  moduleSource?: PluginStateOperationModuleSource,
+): Required<PluginStateKeyedStore<T>> {
   if (pluginId.startsWith("core:")) {
     throw invalidInput("Plugin ids starting with 'core:' are reserved for core consumers.", "open");
   }
-  return createKeyedStoreForPluginId<T>(pluginId, options);
+  return createKeyedStoreForPluginId<T>(pluginId, options, assertActive, moduleSource, pluginId);
 }
 
-/** Opens a sync plugin-state namespace for a non-core plugin id. */
+export function createPluginStateKeyedStoreV2<T>(
+  pluginId: string,
+  options: OpenAsyncKeyedStoreOptions,
+  authority: PluginStateActionAuthority,
+  moduleSource?: PluginStateOperationModuleSource,
+): PluginStateKeyedStore<T, 2> {
+  if (pluginId.startsWith("core:")) {
+    throw invalidInput("Plugin ids starting with 'core:' are reserved for core consumers.", "open");
+  }
+  if (typeof authority.assertCurrent !== "function") {
+    throw invalidInput("Plugin state action authority requires assertCurrent.");
+  }
+  authority.assertCurrent();
+  return createAsyncKeyedStore<T>(
+    prepareKeyedStoreOptions(pluginId, options),
+    authority.assertCurrent,
+    authority.assertCurrent,
+    authority.sessionEntryCurrent,
+    moduleSource,
+  );
+}
+
+export function createPluginStateRuntimeStores(
+  pluginId: string,
+  assertRuntimeCurrent: () => void,
+  captureModuleSource?: () => PluginStateOperationModuleSource | undefined,
+) {
+  if (pluginId.startsWith("core:")) {
+    throw invalidInput("Plugin ids starting with 'core:' are reserved for core consumers.", "open");
+  }
+  return {
+    openKeyedStore: <T>(options: OpenAsyncKeyedStoreOptions) => {
+      if (options.retention === "retained") {
+        assertRuntimeCurrent();
+      }
+      return createKeyedStoreForPluginId<T>(
+        pluginId,
+        options,
+        assertRuntimeCurrent,
+        captureModuleSource?.(),
+        pluginId,
+      );
+    },
+    openKeyedStoreV2: <T>(
+      options: OpenAsyncKeyedStoreOptions,
+      authority?: PluginStateActionAuthority,
+    ) =>
+      createPluginStateKeyedStoreV2<T>(
+        pluginId,
+        options,
+        {
+          assertCurrent: () => {
+            assertRuntimeCurrent();
+            authority?.assertCurrent();
+          },
+          sessionEntryCurrent: authority?.sessionEntryCurrent,
+        },
+        captureModuleSource?.(),
+      ),
+    openSyncKeyedStore: <T>(options: OpenKeyedStoreOptions) => {
+      warnPluginSdkDeprecation({
+        pluginId,
+        family: "plugin-state-keyed-store",
+        method: "api.runtime.state.openSyncKeyedStore",
+        replacement: "api.runtime.state.openKeyedStoreV2 and await its operations",
+      });
+      return createSyncKeyedStoreForPluginId<T>(pluginId, options, true, pluginId);
+    },
+  };
+}
+
+/**
+ * Named adapter for the plugin-state-sync-keyed-store compatibility contract.
+ * @deprecated Use createPluginStateKeyedStoreV2 or api.runtime.state.openKeyedStoreV2
+ * and await its operations. This adapter will be removed in the first January 2027 stable release, after the final compatibility day 2026-12-31.
+ */
 export function createPluginStateSyncKeyedStore<T>(
   pluginId: string,
   options: OpenKeyedStoreOptions,
-): PluginStateSyncKeyedStore<T> {
+): Required<PluginStateSyncKeyedStore<T>> {
+  warnPluginSdkDeprecation({
+    pluginId,
+    family: "plugin-state-keyed-store",
+    method: "createPluginStateSyncKeyedStore",
+    replacement: "createPluginStateKeyedStoreV2 and await its operations",
+  });
   if (pluginId.startsWith("core:")) {
     throw invalidInput("Plugin ids starting with 'core:' are reserved for core consumers.", "open");
   }
   return createSyncKeyedStoreForPluginId<T>(pluginId, options);
 }
 
-/** Opens a sync plugin-state namespace for a trusted core owner id. */
+export async function registerPluginStateSequencedJournalEntry(params: {
+  pluginId: string;
+  cursorOptions: OpenKeyedStoreOptions;
+  cursorKey: string;
+  journalOptions: OpenKeyedStoreOptions;
+  journalKeyPrefix: string;
+  journalKeyRange: PluginStateSequencedJournalParams["journalKeyRange"];
+  journalValue: Record<string, unknown>;
+}): Promise<number> {
+  if (params.pluginId.startsWith("core:")) {
+    throw invalidInput("Plugin ids starting with 'core:' are reserved for core consumers.", "open");
+  }
+  const journalKeyPrefix = validateKey(params.journalKeyPrefix);
+  if (params.journalKeyRange.keyStartInclusive >= params.journalKeyRange.keyEndExclusive) {
+    throw invalidInput("Plugin state key range must have an increasing exclusive upper bound.");
+  }
+  requireBoundedOptions(params.cursorOptions);
+  requireBoundedOptions(params.journalOptions);
+  const cursorNamespace = validateNamespace(params.cursorOptions.namespace);
+  const cursorMaxEntries = validateMaxEntries(params.cursorOptions.maxEntries);
+  const cursorOverflowPolicy = optionPolicy.resolveOverflowPolicy(
+    params.cursorOptions.overflowPolicy,
+  );
+  const cursorDefaultTtlMs = validateOptionalTtlMs(params.cursorOptions.defaultTtlMs);
+  const journalNamespace = validateNamespace(params.journalOptions.namespace);
+  const journalMaxEntries = validateMaxEntries(params.journalOptions.maxEntries);
+  const journalOverflowPolicy = optionPolicy.resolveOverflowPolicy(
+    params.journalOptions.overflowPolicy,
+  );
+  const journalDefaultTtlMs = validateOptionalTtlMs(params.journalOptions.defaultTtlMs);
+  if (
+    cursorOverflowPolicy !== "evict-oldest" ||
+    journalOverflowPolicy !== "evict-oldest" ||
+    cursorDefaultTtlMs !== undefined ||
+    journalDefaultTtlMs !== undefined
+  ) {
+    throw invalidInput("sequenced plugin state journals require non-expiring evict-oldest stores");
+  }
+  if (params.cursorOptions.env !== params.journalOptions.env) {
+    throw invalidInput("sequenced plugin state journal stores must share one environment");
+  }
+  const cursorKey = validateKey(params.cursorKey);
+  optionPolicy.assertConsistent(params.pluginId, cursorNamespace, {
+    maxEntries: cursorMaxEntries,
+    overflowPolicy: cursorOverflowPolicy,
+    defaultTtlMs: cursorDefaultTtlMs,
+  });
+  optionPolicy.assertConsistent(params.pluginId, journalNamespace, {
+    maxEntries: journalMaxEntries,
+    overflowPolicy: journalOverflowPolicy,
+    defaultTtlMs: journalDefaultTtlMs,
+  });
+  const journalValueJson = preparePluginStateJournalValue(params.journalValue);
+  return registerPluginStateJournalInWorker({
+    pluginId: params.pluginId,
+    cursorNamespace,
+    cursorKey,
+    cursorMaxEntries,
+    journalNamespace,
+    journalMaxEntries,
+    journalKeyRange: {
+      keyStartInclusive: params.journalKeyRange.keyStartInclusive,
+      keyEndExclusive: params.journalKeyRange.keyEndExclusive,
+      ...(params.journalKeyRange.valueKind === undefined
+        ? {}
+        : { valueKind: params.journalKeyRange.valueKind }),
+    },
+    journalKeyPrefix,
+    journalValueJson,
+    ...(params.cursorOptions.env ? { env: params.cursorOptions.env } : {}),
+  });
+}
+
+export async function pluginStateEntriesInKeyRange(
+  params: PluginStateKeyRangeParams & { env?: NodeJS.ProcessEnv },
+): Promise<PluginStateEntry<unknown>[]> {
+  validatePluginStateKeyRange(params);
+  return listPluginStateInKeyRangeInWorker(params);
+}
+
+export function createCorePluginStateKeyedStore<T>(
+  options: OpenAsyncKeyedStoreOptions & { ownerId: `core:${string}` },
+): Required<PluginStateKeyedStore<T>> {
+  return createKeyedStoreForPluginId<T>(options.ownerId, options);
+}
+
+export function createCorePluginStateKeyedStoreV2<T>(
+  options: OpenAsyncKeyedStoreOptions & { ownerId: `core:${string}` },
+  authority: PluginStateActionAuthority,
+): PluginStateKeyedStore<T, 2> {
+  if (typeof authority.assertCurrent !== "function") {
+    throw invalidInput("Plugin state action authority requires assertCurrent.");
+  }
+  authority.assertCurrent();
+  return createAsyncKeyedStore<T>(
+    prepareKeyedStoreOptions(options.ownerId, options),
+    authority.assertCurrent,
+    authority.assertCurrent,
+    authority.sessionEntryCurrent,
+  );
+}
+
+export type PreparedCorePluginStateReplacement = {
+  context: OpenClawStateWorkerContext;
+  input: PluginStateWorkerRequests["pluginState.replace"]["input"];
+};
+
+export function prepareCorePluginStateReplacement<T>(
+  options: OpenAsyncKeyedStoreOptions & { ownerId: `core:${string}` },
+) {
+  const prepared = prepareKeyedStoreOptions(options.ownerId, options);
+  const context = captureOpenClawStateWorkerContext({ env: prepared.env });
+  const scope = { ...prepared, context };
+  const prepare = (entries: ReadonlyMap<string, T>): PreparedCorePluginStateReplacement => ({
+    context,
+    input: {
+      pluginId: prepared.pluginId,
+      namespace: prepared.namespace,
+      maxEntries: prepared.maxEntries,
+      overflowPolicy: prepared.overflowPolicy,
+      entries: Array.from(entries, ([key, value]) =>
+        prepareRegisterParams(key, value, prepared.defaultTtlMs, undefined, prepared.namespace),
+      ),
+    },
+  });
+  return {
+    prepare,
+    async entries(): Promise<PluginStateEntry<T>[]> {
+      // SAFETY: This namespace stores the core caller's serialized JSON value type.
+      return (await listPluginStateInWorker(scope)) as PluginStateEntry<T>[];
+    },
+    async replace(entries: ReadonlyMap<string, T>, assertCurrent?: () => void): Promise<void> {
+      await replacePluginStateInWorker({ ...prepare(entries).input, context, assertCurrent });
+    },
+  };
+}
+
+export async function replaceCorePluginStateEntry(
+  options: OpenKeyedStoreOptions & { ownerId: `core:${string}` },
+  key: string,
+  value: unknown,
+  opts?: { ttlMs?: number; assertCurrent?: () => void },
+): Promise<void> {
+  const prepared = prepareKeyedStoreOptions(options.ownerId, options);
+  const context = captureOpenClawStateWorkerContext({ env: prepared.env });
+  const normalizedKey = validateKey(key);
+  const scope = { ...prepared, context, assertCurrent: opts?.assertCurrent };
+  let entry: PreparedRegisterParams;
+  try {
+    entry = prepareRegisterParams(
+      normalizedKey,
+      value,
+      prepared.defaultTtlMs,
+      opts,
+      prepared.namespace,
+    );
+  } catch (error) {
+    await deletePluginStateInWorker({ ...scope, key: normalizedKey });
+    throw error;
+  }
+  await replacePluginStateEntryInWorker({ ...scope, ...entry });
+}
+
 export function createCorePluginStateSyncKeyedStore<T>(
   options: OpenKeyedStoreOptions & { ownerId: `core:${string}` },
-): PluginStateSyncKeyedStore<T> {
-  return createSyncKeyedStoreForPluginId<T>(options.ownerId, options);
+): Required<PluginStateSyncKeyedStore<T>> {
+  return createSyncKeyedStoreForPluginId<T>(options.ownerId, options, false);
 }
 
-/** Clears plugin-state rows and option signatures for tests. */
-export function clearPluginStateStoreForTests(): void {
-  clearPluginStateDatabaseForTests();
-  namespaceOptionSignatures.clear();
-}
-
-/** Resets plugin-state module/database state for isolated tests. */
 export function resetPluginStateStoreForTests(options: { closeDatabase?: boolean } = {}): void {
   if (options.closeDatabase !== false) {
     closePluginStateDatabase();
     closeOpenClawStateDatabaseForTest();
   }
-  namespaceOptionSignatures.clear();
+  optionPolicy.clear();
 }

@@ -1,54 +1,86 @@
-// Round-trips each CronSchedule kind through the SQLite column codec so the
-// on-exit command/cwd persistence (v1 reuses schedule_expr/schedule_tz) is
-// covered alongside the existing kinds.
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
+import { makeCronJob } from "../delivery.test-helpers.js";
+import { makeCronStreamSandboxTarget } from "../stream-sandbox.test-support.js";
 import type { CronSchedule } from "../types.js";
-import { bindScheduleColumns, scheduleFromRow } from "./row-codec.js";
-import type { CronJobRow } from "./schema.js";
+import { projectCronJobThroughStorageCodec as project, rowToCronJob } from "./row-codec.js";
 
-function roundTrip(schedule: CronSchedule): CronSchedule | null {
-  const cols = bindScheduleColumns(schedule);
-  // scheduleFromRow only reads the schedule_* / at / every_ms / anchor_ms /
-  // stagger_ms columns; the rest of the row is irrelevant here.
-  return scheduleFromRow(cols as unknown as CronJobRow);
+const stream: CronSchedule = {
+  kind: "stream",
+  command: ["node", "events.mjs"],
+  cwd: "/repo",
+  mode: "match",
+  match: "^ready:",
+  batchMs: 100,
+  maxBatchBytes: 2_048,
+};
+const operator = { profileId: "profile-ada", scopes: ["operator.write"], assignedRole: null };
+const target = makeCronStreamSandboxTarget();
+
+function decode(job: Record<string, unknown> & { id: string }) {
+  return rowToCronJob(
+    { job_id: job.id, state_json: "{}", updated_at: 1, runtime_updated_at_ms: 1 },
+    job,
+  );
 }
 
-describe("schedule column codec round-trip", () => {
-  it("round-trips an on-exit schedule with command + cwd", () => {
-    expect(roundTrip({ kind: "on-exit", command: "make build", cwd: "/repo" })).toEqual({
-      kind: "on-exit",
-      command: "make build",
-      cwd: "/repo",
-    });
-  });
+it.each([
+  ["missing target", undefined],
+  ["unsupported backend", { ...target, backendId: "ssh" }],
+  ["missing session identity", { ...target, sessionId: "" }],
+  [
+    "missing grant observation",
+    { ...target, operatorSource: { kind: "gateway", snapshot: operator } },
+  ],
+  [
+    "malformed grant",
+    { ...target, operatorSource: { kind: "gateway", snapshot: { ...operator, grant: {} } } },
+  ],
+])("rejects a persisted sandbox stream with %s", (_, streamSandbox) => {
+  expect(
+    decode({ ...makeCronJob({}), schedule: { ...stream, kind: "sandbox-stream" }, streamSandbox }),
+  ).toBeNull();
+});
 
-  it("round-trips an on-exit schedule without cwd", () => {
-    expect(roundTrip({ kind: "on-exit", command: "./watch.sh" })).toEqual({
-      kind: "on-exit",
-      command: "./watch.sh",
-    });
+it("requires the persisted sandbox discriminator and preserves the private target", () => {
+  const job = { ...makeCronJob({ schedule: structuredClone(stream) }), streamSandbox: target };
+  expect(decode(job)).toBeNull();
+  expect(decode({ ...job, schedule: { ...job.schedule, kind: "sandbox-stream" } })).toMatchObject({
+    schedule: job.schedule,
+    streamSandbox: target,
   });
+  const projected = project(job);
+  expect(projected.streamSandbox).toEqual(target);
+  expect(projected.streamSandbox).not.toBe(target);
+  expect(projected.streamSandbox?.operatorSource).not.toBe(target.operatorSource);
+});
 
-  it("keeps existing kinds intact (no cross-talk from on-exit column reuse)", () => {
-    expect(roundTrip({ kind: "every", everyMs: 60_000 })).toEqual({
-      kind: "every",
-      everyMs: 60_000,
-    });
-    expect(roundTrip({ kind: "cron", expr: "0 9 * * *", tz: "Asia/Shanghai" })).toEqual({
-      kind: "cron",
-      expr: "0 9 * * *",
-      tz: "Asia/Shanghai",
-    });
-    expect(roundTrip({ kind: "at", at: "2026-01-01T00:00:00.000Z" })).toEqual({
-      kind: "at",
-      at: "2026-01-01T00:00:00.000Z",
-    });
+it("round-trips a paced stream without aliasing input config or runtime state", () => {
+  const triggerState = { cursor: { position: 7 }, items: ["first"] };
+  const input = makeCronJob({
+    schedule: structuredClone(stream),
+    pacing: { min: "15m", max: "4h" },
+    state: { lastStatus: "ok", triggerState, nextRunAtMs: 123_000 },
   });
+  const before = structuredClone(input);
+  const projected = project(input);
 
-  it("an on-exit row is decoded as on-exit, not cron (schedule_kind disambiguates)", () => {
-    const cols = bindScheduleColumns({ kind: "on-exit", command: "sleep 5" });
-    expect(cols.schedule_kind).toBe("on-exit");
-    const decoded = scheduleFromRow(cols as unknown as CronJobRow);
-    expect(decoded?.kind).toBe("on-exit");
-  });
+  expect(projected.schedule).toStrictEqual(stream);
+  expect(projected.pacing).toStrictEqual(input.pacing);
+  expect(projected.state).toStrictEqual({ ...input.state, lastRunStatus: "ok" });
+  expect(input).toStrictEqual(before);
+  expect(Object.is(projected.schedule, input.schedule)).toBe(false);
+  expect(Object.is(projected.pacing, input.pacing)).toBe(false);
+  expect(Object.is(projected.state, input.state)).toBe(false);
+  expect(Object.is(projected.state.triggerState, triggerState)).toBe(false);
+  triggerState.cursor.position = 9;
+  triggerState.items.push("second");
+  expect(projected.state.triggerState).toStrictEqual(before.state.triggerState);
+});
+
+it("quarantines malformed native process authority rather than dropping its private fence", () => {
+  const native = {
+    ...makeCronJob({ schedule: structuredClone(stream) }),
+    streamOperatorSource: {},
+  };
+  expect(decode(native)).toBeNull();
 });

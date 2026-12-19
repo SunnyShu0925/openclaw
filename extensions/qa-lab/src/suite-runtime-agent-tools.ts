@@ -1,15 +1,15 @@
-// Qa Lab plugin module implements suite runtime agent tools behavior.
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { canAccess } from "openclaw/plugin-sdk/path-existence-runtime";
+import { extractToolPayload as extractQaToolPayload } from "openclaw/plugin-sdk/tool-payload";
 import {
   appendQaChildOutputTail,
   createQaChildOutputTail,
   formatQaChildOutputTail,
 } from "./child-output.js";
-import { extractQaToolPayload } from "./extract-tool-payload.js";
 import { resolveQaNodeExecPath } from "./node-exec.js";
 import type {
   QaRuntimeActionHandlerEnv,
@@ -21,6 +21,18 @@ import type {
 const requireFromHere = createRequire(import.meta.url);
 const MCP_STDERR_TAIL_LIMIT = 8_192;
 const MCP_REQUEST_TIMEOUT_MS = 180_000;
+
+async function resolvePluginToolsMcpArgs(repoRoot: string) {
+  const distEntry = path.join(repoRoot, "dist", "mcp", "plugin-tools-serve.js");
+  if (await canAccess(distEntry)) {
+    return [distEntry];
+  }
+  return [
+    "--import",
+    requireFromHere.resolve("tsx"),
+    path.join(repoRoot, "src", "mcp", "plugin-tools-serve.ts"),
+  ];
+}
 
 function findSkill(skills: QaSkillStatusEntry[], name: string) {
   return skills.find((skill) => skill.name === name);
@@ -61,7 +73,9 @@ async function writeWorkspaceSkill(params: {
 }
 
 async function callPluginToolsMcp(params: {
-  env: Pick<QaSuiteRuntimeEnv, "gateway" | "repoRoot">;
+  env: Pick<QaSuiteRuntimeEnv, "repoRoot"> & {
+    gateway: Pick<QaSuiteRuntimeEnv["gateway"], "runtimeEnv">;
+  };
   toolName: string;
   args: Record<string, unknown>;
 }) {
@@ -73,26 +87,25 @@ async function callPluginToolsMcp(params: {
   const nodeExecPath = await resolveQaNodeExecPath();
   const transport = new StdioClientTransport({
     command: nodeExecPath,
-    args: [
-      "--import",
-      requireFromHere.resolve("tsx"),
-      path.join(params.env.repoRoot, "src/mcp/plugin-tools-serve.ts"),
-    ],
+    args: await resolvePluginToolsMcpArgs(params.env.repoRoot),
     stderr: "pipe",
     cwd: params.env.repoRoot,
     env: transportEnv,
   });
   const stderrTail = createQaChildOutputTail(MCP_STDERR_TAIL_LIMIT);
-  const stderr = transport.stderr;
-  if (stderr && typeof stderr.on === "function") {
-    stderr.on("data", (chunk: unknown) => {
-      appendQaChildOutputTail(stderrTail, chunk);
-    });
-  }
-  const client = new Client({ name: "openclaw-qa-suite", version: "0.0.0" }, {});
+  transport.stderr?.on("data", (chunk: unknown) => {
+    appendQaChildOutputTail(stderrTail, chunk);
+  });
+  const client = new Client(
+    { name: "openclaw-qa-suite", version: "0.0.0" },
+    { versionNegotiation: { mode: "legacy" } },
+  );
   try {
     await client.connect(transport, { timeout: MCP_REQUEST_TIMEOUT_MS });
-    const listed = await client.listTools({}, { timeout: MCP_REQUEST_TIMEOUT_MS });
+    const listed = await client.request(
+      { method: "tools/list", params: {} },
+      { timeout: MCP_REQUEST_TIMEOUT_MS },
+    );
     const tool = listed.tools.find((entry) => entry.name === params.toolName);
     if (!tool) {
       const availableTools = listed.tools
@@ -108,8 +121,7 @@ async function callPluginToolsMcp(params: {
         name: params.toolName,
         arguments: params.args,
       },
-      undefined,
-      { timeout: MCP_REQUEST_TIMEOUT_MS },
+      { timeout: MCP_REQUEST_TIMEOUT_MS, toolDefinition: tool },
     );
   } catch (error) {
     const tail = formatQaChildOutputTail(stderrTail, "MCP stderr").trim();
@@ -135,10 +147,4 @@ async function handleQaAction(params: {
   return extractQaToolPayload(result as Parameters<typeof extractQaToolPayload>[0]);
 }
 
-export {
-  callPluginToolsMcp,
-  findSkill,
-  handleQaAction,
-  resolveWorkspaceSkillPath,
-  writeWorkspaceSkill,
-};
+export { callPluginToolsMcp, findSkill, handleQaAction, writeWorkspaceSkill };

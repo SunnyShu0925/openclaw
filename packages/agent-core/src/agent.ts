@@ -1,28 +1,42 @@
-// Agent Core module implements agent behavior.
+import { prepareSystemPrompt, providerToolResultObserver } from "@openclaw/ai/internal/shared";
 import type {
   ImageContent,
   Message,
   Model,
+  PreparedSystemPrompt,
   SimpleStreamOptions,
   TextContent,
   ThinkingBudgets,
   Transport,
-} from "../../llm-core/src/index.js";
-import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.js";
+} from "@openclaw/llm-core";
+import { runAgentLoop } from "./agent-loop.js";
+import { TranscriptNotContinuableError } from "./errors.js";
+import {
+  attachInternalSyncSteeringGetter,
+  getInternalBeforeRequest,
+  getInternalToolRepeatPolicy,
+  getInternalToolTurnCompletion,
+  setInternalBeforeRequest,
+} from "./internal-hooks.js";
+import { isOpenClawSystemUpdateMessage } from "./operator-messages.js";
+import { PendingMessageQueue } from "./pending-message-queue.js";
 import { resolveAgentReasoningOption } from "./reasoning.js";
 import { type AgentCoreStreamRuntimeDeps, resolveAgentCoreStreamFn } from "./runtime-deps.js";
+import { ToolInterruptions, type ToolInterruptionResult } from "./tool-interruption.js";
+import { createToolRepeatState, type ToolRepeatState } from "./tool-repeat-guard.js";
+import {
+  appendInterruptedTurnMessage,
+  createFailureMessage,
+  isTurnHandoffAbort,
+} from "./turn-interruption.js";
 import type {
-  AfterToolCallContext,
-  AfterToolCallResult,
-  AgentContext,
   AgentEvent,
   AgentLoopConfig,
   AgentLoopTurnUpdate,
   AgentMessage,
   AgentState,
   AgentTool,
-  BeforeToolCallContext,
-  BeforeToolCallResult,
+  PrepareNextTurnContext,
   QueueMode,
   StreamFn,
   ToolExecutionMode,
@@ -36,15 +50,6 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
       message.role === "user" || message.role === "assistant" || message.role === "toolResult",
   );
 }
-
-const EMPTY_USAGE = {
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-  totalTokens: 0,
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
 
 const DEFAULT_MODEL = {
   id: "unknown",
@@ -69,195 +74,125 @@ type MutableAgentState = Omit<
   errorMessage?: string;
 };
 
-function createMutableAgentState(
-  initialState?: Partial<
-    Omit<AgentState, "pendingToolCalls" | "isStreaming" | "streamingMessage" | "errorMessage">
-  >,
-): MutableAgentState {
-  let tools = initialState?.tools?.slice() ?? [];
-  let messages = initialState?.messages?.slice() ?? [];
-
-  return {
-    systemPrompt: initialState?.systemPrompt ?? "",
-    model: initialState?.model ?? DEFAULT_MODEL,
-    thinkingLevel: initialState?.thinkingLevel ?? "off",
-    get tools() {
-      return tools;
-    },
-    set tools(nextTools: AgentTool[]) {
-      tools = nextTools.slice();
-    },
-    get messages() {
-      return messages;
-    },
-    set messages(nextMessages: AgentMessage[]) {
-      messages = nextMessages.slice();
-    },
-    isStreaming: false,
-    streamingMessage: undefined,
-    pendingToolCalls: new Set<string>(),
-    errorMessage: undefined,
-  };
-}
-
-/** Options for constructing an {@link Agent}. */
 export interface AgentOptions {
-  /** Initial transcript, tools, model, and prompt state. */
+  repetitionGuard?: AgentLoopConfig["repetitionGuard"];
   initialState?: Partial<
     Omit<AgentState, "pendingToolCalls" | "isStreaming" | "streamingMessage" | "errorMessage">
   >;
-  /** Convert agent-owned transcript messages into provider-facing messages. */
-  convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
-  /** Optionally rewrite context before each provider request. */
-  transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
-  /** Injected stream runtime used when streamFn is not supplied. */
+  convertToLlm?: AgentLoopConfig["convertToLlm"];
+  transformContext?: NonNullable<AgentLoopConfig["transformContext"]>;
   runtime?: AgentCoreStreamRuntimeDeps;
-  /** Explicit stream implementation, preferred over runtime.streamSimple. */
   streamFn?: StreamFn;
-  /** Resolve provider API keys at request time. */
-  getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
-  /** Inspect the provider payload before it is sent. */
+  getApiKey?: NonNullable<AgentLoopConfig["getApiKey"]>;
   onPayload?: SimpleStreamOptions["onPayload"];
-  /** Inspect the provider response after it returns. */
   onResponse?: SimpleStreamOptions["onResponse"];
-  /** Hook that may short-circuit or alter a tool call before execution. */
-  beforeToolCall?: (
-    context: BeforeToolCallContext,
-    signal?: AbortSignal,
-  ) => Promise<BeforeToolCallResult | undefined>;
-  /** Hook that may hydrate a deferred authorized tool call into an executable tool. */
+  beforeToolCall?: NonNullable<AgentLoopConfig["beforeToolCall"]>;
   resolveDeferredTool?: AgentLoopConfig["resolveDeferredTool"];
-  /** Hook that may alter a tool result after execution. */
-  afterToolCall?: (
-    context: AfterToolCallContext,
-    signal?: AbortSignal,
-  ) => Promise<AfterToolCallResult | undefined>;
-  /** Hook that may update model, reasoning, or context after a turn. */
+  afterToolCall?: NonNullable<AgentLoopConfig["afterToolCall"]>;
+  afterToolOutcome?: NonNullable<AgentLoopConfig["afterToolOutcome"]>;
   prepareNextTurn?: (
     signal?: AbortSignal,
   ) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
-  /** Queue drain mode for steering messages injected before the next assistant response. */
+  prepareNextTurnWithContext?: (
+    context: PrepareNextTurnContext,
+    signal?: AbortSignal,
+  ) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
   steeringMode?: QueueMode;
-  /** Queue drain mode for follow-up messages injected after the agent would otherwise stop. */
   followUpMode?: QueueMode;
-  /** Session identifier forwarded to cache-aware providers. */
   sessionId?: string;
-  /** Optional per-thinking-level token budgets forwarded to providers. */
   thinkingBudgets?: ThinkingBudgets;
-  /** Preferred provider transport. */
   transport?: Transport;
-  /** Optional cap for provider-requested retry delays. */
   maxRetryDelayMs?: number;
-  /** Default strategy for executing multiple tool calls in one assistant message. */
   toolExecution?: ToolExecutionMode;
 }
 
-class PendingMessageQueue {
-  private messages: AgentMessage[] = [];
-  public mode: QueueMode;
-
-  constructor(mode: QueueMode) {
-    this.mode = mode;
-  }
-
-  enqueue(message: AgentMessage): void {
-    this.messages.push(message);
-  }
-
-  hasItems(): boolean {
-    return this.messages.length > 0;
-  }
-
-  drain(): AgentMessage[] {
-    if (this.mode === "all") {
-      const drained = this.messages.slice();
-      this.messages = [];
-      return drained;
-    }
-
-    // one-at-a-time preserves later queued messages for subsequent loop turns.
-    const first = this.messages[0];
-    if (!first) {
-      return [];
-    }
-    this.messages = this.messages.slice(1);
-    return [first];
-  }
-
-  clear(): void {
-    this.messages = [];
-  }
-}
-
-type ActiveRun = {
-  promise: Promise<void>;
-  resolve: () => void;
-  abortController: AbortController;
-};
-
-/**
- * Stateful wrapper around the low-level agent loop.
- *
- * `Agent` owns the current transcript, emits lifecycle events, executes tools,
- * and exposes queueing APIs for steering and follow-up messages.
- */
 export class Agent {
   private mutableState: MutableAgentState;
+  private preparedSystemPrompt?: PreparedSystemPrompt;
   private readonly listeners = new Set<
     (event: AgentEvent, signal: AbortSignal) => Promise<void> | void
   >();
   private readonly steeringQueue: PendingMessageQueue;
   private readonly followUpQueue: PendingMessageQueue;
+  private toolRepeatState: ToolRepeatState = createToolRepeatState();
+  private readonly toolInterruptions = new ToolInterruptions();
 
-  public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
-  public transformContext?: (
-    messages: AgentMessage[],
-    signal?: AbortSignal,
-  ) => Promise<AgentMessage[]>;
+  public convertToLlm: NonNullable<AgentOptions["convertToLlm"]>;
+  public transformContext?: NonNullable<AgentOptions["transformContext"]>;
   public runtime?: AgentCoreStreamRuntimeDeps;
   public streamFn: StreamFn;
-  public getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
-  public onPayload?: SimpleStreamOptions["onPayload"];
-  public onResponse?: SimpleStreamOptions["onResponse"];
-  public beforeToolCall?: (
-    context: BeforeToolCallContext,
-    signal?: AbortSignal,
-  ) => Promise<BeforeToolCallResult | undefined>;
-  public resolveDeferredTool?: AgentLoopConfig["resolveDeferredTool"];
-  public afterToolCall?: (
-    context: AfterToolCallContext,
-    signal?: AbortSignal,
-  ) => Promise<AfterToolCallResult | undefined>;
-  public prepareNextTurn?: (
-    signal?: AbortSignal,
-  ) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
-  private activeRun?: ActiveRun;
-  /** Session identifier forwarded to providers for cache-aware backends. */
+  public repetitionGuard?: AgentLoopConfig["repetitionGuard"];
+  public getApiKey?: NonNullable<AgentOptions["getApiKey"]>;
+  public onPayload?: AgentOptions["onPayload"];
+  public onResponse?: AgentOptions["onResponse"];
+  public beforeToolCall?: NonNullable<AgentOptions["beforeToolCall"]>;
+  public resolveDeferredTool?: AgentOptions["resolveDeferredTool"];
+  public afterToolCall?: NonNullable<AgentOptions["afterToolCall"]>;
+  public afterToolOutcome?: NonNullable<AgentOptions["afterToolOutcome"]>;
+  public prepareNextTurn?: NonNullable<AgentOptions["prepareNextTurn"]>;
+  public prepareNextTurnWithContext?: NonNullable<AgentOptions["prepareNextTurnWithContext"]>;
+  private activeRun?: {
+    promise: Promise<void>;
+    resolve: () => void;
+    abortController: AbortController;
+  };
   public sessionId?: string;
-  /** Optional per-level thinking token budgets forwarded to the stream function. */
   public thinkingBudgets?: ThinkingBudgets;
-  /** Preferred transport forwarded to the stream function. */
   public transport: Transport;
-  /** Optional cap for provider-requested retry delays. */
   public maxRetryDelayMs?: number;
-  /** Tool execution strategy for assistant messages that contain multiple tool calls. */
   public toolExecution: ToolExecutionMode;
 
   constructor(options: AgentOptions = {}) {
-    this.mutableState = createMutableAgentState(options.initialState);
+    const initialState = options.initialState;
+    let tools = initialState?.tools?.slice() ?? [];
+    let messages = initialState?.messages?.slice() ?? [];
+
+    this.mutableState = {
+      systemPrompt: initialState?.systemPrompt ?? "",
+      model: initialState?.model ?? DEFAULT_MODEL,
+      thinkingLevel: initialState?.thinkingLevel ?? "off",
+      get tools() {
+        return tools;
+      },
+      set tools(nextTools: AgentTool[]) {
+        tools = nextTools.slice();
+      },
+      get messages() {
+        return messages;
+      },
+      set messages(nextMessages: AgentMessage[]) {
+        messages = nextMessages.slice();
+      },
+      isStreaming: false,
+      streamingMessage: undefined,
+      pendingToolCalls: new Set<string>(),
+      errorMessage: undefined,
+    };
     this.convertToLlm = options.convertToLlm ?? defaultConvertToLlm;
     this.transformContext = options.transformContext;
     this.runtime = options.runtime;
     this.streamFn = resolveAgentCoreStreamFn(options.runtime, options.streamFn);
+    this.repetitionGuard = options.repetitionGuard;
     this.getApiKey = options.getApiKey;
     this.onPayload = options.onPayload;
     this.onResponse = options.onResponse;
+    providerToolResultObserver.copy(options, this);
     this.beforeToolCall = options.beforeToolCall;
     this.resolveDeferredTool = options.resolveDeferredTool;
     this.afterToolCall = options.afterToolCall;
+    this.afterToolOutcome = options.afterToolOutcome;
     this.prepareNextTurn = options.prepareNextTurn;
+    this.prepareNextTurnWithContext = options.prepareNextTurnWithContext;
     this.steeringQueue = new PendingMessageQueue(options.steeringMode ?? "one-at-a-time");
     this.followUpQueue = new PendingMessageQueue(options.followUpMode ?? "one-at-a-time");
+    this.steeringQueue.subscribe((message, timing) => {
+      if (
+        !isOpenClawSystemUpdateMessage(message) &&
+        this.steeringQueue.hasPending((pending) => pending === message)
+      ) {
+        this.toolInterruptions.interrupt(timing);
+      }
+    });
     this.sessionId = options.sessionId;
     this.thinkingBudgets = options.thinkingBudgets;
     this.transport = options.transport ?? "auto";
@@ -265,16 +200,6 @@ export class Agent {
     this.toolExecution = options.toolExecution ?? "parallel";
   }
 
-  /**
-   * Subscribe to agent lifecycle events.
-   *
-   * Listener promises are awaited in subscription order and are included in
-   * the current run's settlement. Listeners also receive the active abort
-   * signal for the current run.
-   *
-   * `agent_end` is the final emitted event for a run, but the agent does not
-   * become idle until all awaited listeners for that event have settled.
-   */
   subscribe(
     listener: (event: AgentEvent, signal: AbortSignal) => Promise<void> | void,
   ): () => void {
@@ -282,16 +207,10 @@ export class Agent {
     return () => this.listeners.delete(listener);
   }
 
-  /**
-   * Current agent state.
-   *
-   * Assigning `state.tools` or `state.messages` copies the provided top-level array.
-   */
   get state(): AgentState {
     return this.mutableState;
   }
 
-  /** Controls how queued steering messages are drained. */
   set steeringMode(mode: QueueMode) {
     this.steeringQueue.mode = mode;
   }
@@ -300,7 +219,6 @@ export class Agent {
     return this.steeringQueue.mode;
   }
 
-  /** Controls how queued follow-up messages are drained. */
   set followUpMode(mode: QueueMode) {
     this.followUpQueue.mode = mode;
   }
@@ -309,68 +227,80 @@ export class Agent {
     return this.followUpQueue.mode;
   }
 
-  /** Queue a message to be injected after the current assistant turn finishes. */
   steer(message: AgentMessage): void {
-    this.steeringQueue.enqueue(message);
+    this.admitSteeringMessage(message)();
   }
 
-  /** Queue a message to run only after the agent would otherwise stop. */
+  admitSteeringMessage(message: AgentMessage, timing?: "after-tool"): () => void {
+    return this.steeringQueue.admit(message, timing);
+  }
+
+  cancelSteeringMessage(predicate: (message: AgentMessage) => boolean): AgentMessage | undefined {
+    return this.steeringQueue.cancelFirst(predicate);
+  }
+
   followUp(message: AgentMessage): void {
     this.followUpQueue.enqueue(message);
   }
 
-  /** Remove all queued steering messages. */
   clearSteeringQueue(): void {
     this.steeringQueue.clear();
   }
 
-  /** Remove all queued follow-up messages. */
   clearFollowUpQueue(): void {
     this.followUpQueue.clear();
   }
 
-  /** Remove all queued steering and follow-up messages. */
   clearAllQueues(): void {
     this.clearSteeringQueue();
     this.clearFollowUpQueue();
   }
 
-  /** Returns true when either queue still contains pending messages. */
   hasQueuedMessages(): boolean {
     return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
   }
 
-  /** Active abort signal for the current run, if any. */
+  hasPendingSteeringMessage(predicate: (message: AgentMessage) => boolean): boolean {
+    return this.steeringQueue.hasPending(predicate);
+  }
+
   get signal(): AbortSignal | undefined {
     return this.activeRun?.abortController.signal;
   }
 
-  /** Abort the current run, if one is active. */
-  abort(): void {
-    this.activeRun?.abortController.abort();
+  abort(reason?: unknown): void {
+    this.activeRun?.abortController.abort(reason);
   }
 
-  /**
-   * Resolve when the current run and all awaited event listeners have finished.
-   *
-   * This resolves after `agent_end` listeners settle.
-   */
+  getToolInterruptionStatus() {
+    return this.toolInterruptions.status();
+  }
+
+  subscribeToolInterruptionStatus(listener: () => void): () => void {
+    return this.toolInterruptions.subscribe(listener);
+  }
+
+  interruptTools(): ToolInterruptionResult {
+    const { blocked } = this.toolInterruptions.status();
+    return blocked.length > 0
+      ? { status: "blocked", tools: blocked }
+      : this.toolInterruptions.interrupt();
+  }
+
   waitForIdle(): Promise<void> {
     return this.activeRun?.promise ?? Promise.resolve();
   }
 
-  /** Clear transcript state, runtime state, and queued messages. */
   reset(): void {
     this.mutableState.messages = [];
     this.mutableState.isStreaming = false;
     this.mutableState.streamingMessage = undefined;
     this.mutableState.pendingToolCalls = new Set<string>();
     this.mutableState.errorMessage = undefined;
-    this.clearFollowUpQueue();
-    this.clearSteeringQueue();
+    this.toolRepeatState = createToolRepeatState();
+    this.clearAllQueues();
   }
 
-  /** Start a new prompt from text, a single message, or a batch of messages. */
   async prompt(message: AgentMessage | AgentMessage[]): Promise<void>;
   async prompt(input: string, images?: ImageContent[]): Promise<void>;
   async prompt(
@@ -382,11 +312,21 @@ export class Agent {
         "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.",
       );
     }
-    const messages = this.normalizePromptInput(input, images);
+    let messages: AgentMessage[];
+    if (Array.isArray(input)) {
+      messages = input;
+    } else if (typeof input !== "string") {
+      messages = [input];
+    } else {
+      const content: Array<TextContent | ImageContent> = [{ type: "text", text: input }];
+      if (images && images.length > 0) {
+        content.push(...images);
+      }
+      messages = [{ role: "user", content, timestamp: Date.now() }];
+    }
     await this.runPromptMessages(messages);
   }
 
-  /** Continue from the current transcript. The last message must be a user or tool-result message. */
   async continue(): Promise<void> {
     if (this.activeRun) {
       throw new Error("Agent is already processing. Wait for completion before continuing.");
@@ -397,7 +337,7 @@ export class Agent {
       throw new Error("No messages to continue from");
     }
 
-    if (lastMessage.role === "assistant") {
+    if (lastMessage.role === "assistant" || lastMessage.role === "toolResult") {
       const queuedSteering = this.steeringQueue.drain();
       if (queuedSteering.length > 0) {
         await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
@@ -409,105 +349,23 @@ export class Agent {
         await this.runPromptMessages(queuedFollowUps);
         return;
       }
-
-      throw new Error("Cannot continue from message role: assistant");
     }
 
-    await this.runContinuation();
-  }
-
-  private normalizePromptInput(
-    input: string | AgentMessage | AgentMessage[],
-    images?: ImageContent[],
-  ): AgentMessage[] {
-    if (Array.isArray(input)) {
-      return input;
+    if (
+      lastMessage.role === "assistant" &&
+      lastMessage.stopReason !== "error" &&
+      lastMessage.stopReason !== "aborted"
+    ) {
+      throw new TranscriptNotContinuableError(lastMessage.role);
     }
 
-    if (typeof input !== "string") {
-      return [input];
-    }
-
-    const content: Array<TextContent | ImageContent> = [{ type: "text", text: input }];
-    if (images && images.length > 0) {
-      content.push(...images);
-    }
-    return [{ role: "user", content, timestamp: Date.now() }];
+    await this.runPromptMessages([]);
   }
 
   private async runPromptMessages(
     messages: AgentMessage[],
     options: { skipInitialSteeringPoll?: boolean } = {},
   ): Promise<void> {
-    await this.runWithLifecycle(async (signal) => {
-      await runAgentLoop(
-        messages,
-        this.createContextSnapshot(),
-        this.createLoopConfig(options),
-        (event) => this.processEvents(event),
-        signal,
-        this.streamFn,
-      );
-    });
-  }
-
-  private async runContinuation(): Promise<void> {
-    await this.runWithLifecycle(async (signal) => {
-      await runAgentLoopContinue(
-        this.createContextSnapshot(),
-        this.createLoopConfig(),
-        (event) => this.processEvents(event),
-        signal,
-        this.streamFn,
-      );
-    });
-  }
-
-  private createContextSnapshot(): AgentContext {
-    return {
-      systemPrompt: this.mutableState.systemPrompt,
-      messages: this.mutableState.messages.slice(),
-      tools: this.mutableState.tools.slice(),
-    };
-  }
-
-  private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
-    let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
-    return {
-      model: this.mutableState.model,
-      thinkingLevel: this.mutableState.thinkingLevel,
-      reasoning: resolveAgentReasoningOption(
-        this.mutableState.model,
-        this.mutableState.thinkingLevel,
-      ),
-      sessionId: this.sessionId,
-      onPayload: this.onPayload,
-      onResponse: this.onResponse,
-      transport: this.transport,
-      thinkingBudgets: this.thinkingBudgets,
-      maxRetryDelayMs: this.maxRetryDelayMs,
-      toolExecution: this.toolExecution,
-      beforeToolCall: this.beforeToolCall,
-      resolveDeferredTool: this.resolveDeferredTool,
-      afterToolCall: this.afterToolCall,
-      prepareNextTurn: this.prepareNextTurn
-        ? async () => await this.prepareNextTurn?.(this.signal)
-        : undefined,
-      convertToLlm: this.convertToLlm,
-      transformContext: this.transformContext,
-      getApiKey: this.getApiKey,
-      getSteeringMessages: async () => {
-        if (skipInitialSteeringPoll) {
-          skipInitialSteeringPoll = false;
-          return [];
-        }
-        return this.steeringQueue.drain();
-      },
-      getFollowUpMessages: async () => this.followUpQueue.drain(),
-    };
-  }
-
-  private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
     if (this.activeRun) {
       throw new Error("Agent is already processing.");
     }
@@ -524,48 +382,139 @@ export class Agent {
     this.mutableState.errorMessage = undefined;
 
     try {
-      await executor(abortController.signal);
+      const signal = abortController.signal;
+      this.preparedSystemPrompt = prepareSystemPrompt(
+        this.mutableState.systemPrompt,
+        this.preparedSystemPrompt,
+      );
+      await runAgentLoop(
+        messages,
+        {
+          systemPrompt: this.mutableState.systemPrompt,
+          preparedSystemPrompt: this.preparedSystemPrompt,
+          messages: this.mutableState.messages,
+          tools: this.mutableState.tools.slice(),
+        },
+        this.createLoopConfig(options),
+        (event) => this.processEvents(event),
+        signal,
+        this.streamFn,
+        this.runtime,
+      );
     } catch (error) {
-      await this.handleRunFailure(error, abortController.signal.aborted);
+      if (this.runtime?.isLocalError?.(error)) {
+        throw error;
+      }
+      const aborted = abortController.signal.aborted;
+      const failureMessage = createFailureMessage(this.mutableState.model, error, aborted);
+      await this.processEvents({ type: "message_start", message: failureMessage });
+      await this.processEvents({ type: "message_end", message: failureMessage });
+      await this.processEvents({ type: "turn_end", message: failureMessage, toolResults: [] });
+      const failureMessages: AgentMessage[] = [failureMessage];
+      if (aborted && !isTurnHandoffAbort(this.signal)) {
+        await appendInterruptedTurnMessage(failureMessages, (event) => this.processEvents(event));
+      }
+      await this.processEvents({ type: "agent_end", messages: failureMessages });
     } finally {
-      this.finishRun();
+      this.steeringQueue.restore();
+      this.followUpQueue.restore();
+      this.mutableState.isStreaming = false;
+      this.mutableState.streamingMessage = undefined;
+      this.mutableState.pendingToolCalls = new Set<string>();
+      this.activeRun?.resolve();
+      this.activeRun = undefined;
     }
   }
 
-  private async handleRunFailure(error: unknown, aborted: boolean): Promise<void> {
-    const failureMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "" }],
-      api: this.mutableState.model.api,
-      provider: this.mutableState.model.provider,
-      model: this.mutableState.model.id,
-      usage: EMPTY_USAGE,
-      stopReason: aborted ? "aborted" : "error",
-      errorMessage: error instanceof Error ? error.message : String(error),
-      timestamp: Date.now(),
-    } satisfies AgentMessage;
-    await this.processEvents({ type: "message_start", message: failureMessage });
-    await this.processEvents({ type: "message_end", message: failureMessage });
-    await this.processEvents({ type: "turn_end", message: failureMessage, toolResults: [] });
-    await this.processEvents({ type: "agent_end", messages: [failureMessage] });
+  private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
+    const steeringQueue = this.steeringQueue;
+    let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
+    const drainSteeringMessages = () => {
+      if (skipInitialSteeringPoll) {
+        skipInitialSteeringPoll = false;
+        return [];
+      }
+      return this.steeringQueue.drain();
+    };
+    const getSteeringMessages = attachInternalSyncSteeringGetter(
+      async () => drainSteeringMessages(),
+      drainSteeringMessages,
+      {
+        peek: () => this.steeringQueue.peek(),
+        hasPendingInput: () => this.steeringQueue.hasUndeliveredInput(),
+        subscribe: (listener) => this.steeringQueue.subscribe(listener),
+        drainContext: () => [
+          ...this.steeringQueue.drainContext(),
+          ...this.followUpQueue.drainContext(),
+        ],
+        reserve: (messages) => this.steeringQueue.reserve(messages),
+        set onChange(callback: (() => void) | undefined) {
+          steeringQueue.onChange = callback;
+        },
+      },
+    );
+    const config: AgentLoopConfig = {
+      toolInterruptions: this.toolInterruptions,
+      model: this.mutableState.model,
+      repetitionGuard: this.repetitionGuard,
+      thinkingLevel: this.mutableState.thinkingLevel,
+      reasoning: resolveAgentReasoningOption(
+        this.mutableState.model,
+        this.mutableState.thinkingLevel,
+      ),
+      sessionId: this.sessionId,
+      onPayload: this.onPayload,
+      onResponse: this.onResponse,
+      transport: this.transport,
+      thinkingBudgets: this.thinkingBudgets,
+      maxRetryDelayMs: this.maxRetryDelayMs,
+      toolExecution: this.toolExecution,
+      beforeToolCall: this.beforeToolCall,
+      toolRepeatGuard: getInternalToolRepeatPolicy(this)?.enabled,
+      onToolRepeat: getInternalToolRepeatPolicy(this)?.onVerdict,
+      completesToolTurn: getInternalToolTurnCompletion(this),
+      toolRepeatState: this.toolRepeatState,
+      resolveDeferredTool: this.resolveDeferredTool,
+      afterToolCall: this.afterToolCall,
+      afterToolOutcome: this.afterToolOutcome,
+      prepareNextTurn:
+        this.prepareNextTurnWithContext || this.prepareNextTurn
+          ? async (context) => {
+              if (this.prepareNextTurnWithContext) {
+                return await this.prepareNextTurnWithContext(context, this.signal);
+              }
+              return await this.prepareNextTurn?.(this.signal);
+            }
+          : undefined,
+      convertToLlm: this.convertToLlm,
+      transformContext: this.transformContext,
+      getApiKey: this.getApiKey,
+      getSteeringMessages,
+      getFollowUpMessages: async () => this.followUpQueue.drain(),
+      consumeQueuedMessageCancellation: (message) =>
+        this.steeringQueue.consumeCancellation(message) ||
+        this.followUpQueue.consumeCancellation(message),
+    };
+    providerToolResultObserver.copy(this, config);
+    const beforeRequest = getInternalBeforeRequest(this);
+    if (beforeRequest) {
+      setInternalBeforeRequest(config, async (signal) => {
+        const messages = await beforeRequest(signal);
+        if (messages?.length) {
+          this.mutableState.messages.push(...messages);
+        }
+        return messages;
+      });
+    }
+    return config;
   }
 
-  private finishRun(): void {
-    this.mutableState.isStreaming = false;
-    this.mutableState.streamingMessage = undefined;
-    this.mutableState.pendingToolCalls = new Set<string>();
-    this.activeRun?.resolve();
-    this.activeRun = undefined;
-  }
-
-  /**
-   * Reduce internal state for a loop event, then await listeners.
-   *
-   * `agent_end` only means no further loop events will be emitted. The run is
-   * considered idle later, after all awaited listeners for `agent_end` finish
-   * and `finishRun()` clears runtime-owned state.
-   */
   private async processEvents(event: AgentEvent): Promise<void> {
+    let publishedToolResult =
+      event.type === "message_end" && event.message.role === "toolResult"
+        ? event.message
+        : undefined;
+    const messageIndex = this.mutableState.messages.length;
     switch (event.type) {
       case "agent_start":
       case "turn_start":
@@ -573,7 +522,12 @@ export class Agent {
         break;
 
       case "message_start":
-        this.mutableState.streamingMessage = event.message;
+        if (
+          event.message.role !== "toolResult" ||
+          this.mutableState.streamingMessage?.role !== "assistant"
+        ) {
+          this.mutableState.streamingMessage = event.message;
+        }
         break;
 
       case "message_update":
@@ -581,20 +535,25 @@ export class Agent {
         break;
 
       case "message_end":
-        this.mutableState.streamingMessage = undefined;
+        if (
+          event.message.role !== "toolResult" ||
+          this.mutableState.streamingMessage?.role !== "assistant"
+        ) {
+          this.mutableState.streamingMessage = undefined;
+        }
         this.mutableState.messages.push(event.message);
+        this.steeringQueue.commit(event.message);
+        this.followUpQueue.commit(event.message);
         break;
 
-      case "tool_execution_start": {
-        const pendingToolCalls = new Set(this.mutableState.pendingToolCalls);
-        pendingToolCalls.add(event.toolCallId);
-        this.mutableState.pendingToolCalls = pendingToolCalls;
-        break;
-      }
-
+      case "tool_execution_start":
       case "tool_execution_end": {
         const pendingToolCalls = new Set(this.mutableState.pendingToolCalls);
-        pendingToolCalls.delete(event.toolCallId);
+        if (event.type === "tool_execution_start") {
+          pendingToolCalls.add(event.toolCallId);
+        } else {
+          pendingToolCalls.delete(event.toolCallId);
+        }
         this.mutableState.pendingToolCalls = pendingToolCalls;
         break;
       }
@@ -615,7 +574,20 @@ export class Agent {
       throw new Error("Agent listener invoked outside active run");
     }
     for (const listener of this.listeners) {
-      await listener(event, signal);
+      try {
+        await listener(event, signal);
+      } finally {
+        if (
+          publishedToolResult &&
+          event.type === "message_end" &&
+          event.message.role === "toolResult" &&
+          event.message !== publishedToolResult &&
+          this.mutableState.messages[messageIndex] === publishedToolResult
+        ) {
+          publishedToolResult = event.message;
+          this.mutableState.messages[messageIndex] = publishedToolResult;
+        }
+      }
     }
   }
 }

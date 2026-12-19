@@ -1,293 +1,279 @@
-// Agent command tests cover local agent runs, session routing, and command runtime behavior.
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { withTempHome as withTempHomeBase } from "openclaw/plugin-sdk/test-env";
-import { beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core";
+import { beforeEach, describe, expect, it as baseIt, vi } from "vitest";
 import "./agent-command.test-mocks.js";
+import "./agent-command-attempt.test-mocks.js";
 import { testing as acpManagerTesting } from "../acp/control-plane/manager.js";
-import * as authProfileStoreModule from "../agents/auth-profiles/store.js";
+import { readRunExecutionGrant } from "../agents/admitted-run-context.js";
+import { executionIdentity } from "../agents/agent-command-execution-identity.js";
+import { createHostWorkspaceWriteTool } from "../agents/agent-tools.read.js";
+import * as authProfileStoreModule from "../agents/auth-profiles/store-runtime.js";
 import * as attemptExecutionRuntime from "../agents/command/attempt-execution.runtime.js";
 import { deliverAgentCommandResult } from "../agents/command/delivery.runtime.js";
+import { prepareAgentCommandExecution } from "../agents/command/prepare.js";
 import { runEmbeddedAgent } from "../agents/embedded-agent.js";
-import { loadManifestModelCatalog, loadModelCatalog } from "../agents/model-catalog.js";
+import { loadManifestModelCatalog } from "../agents/model-catalog.js";
 import * as modelSelectionModule from "../agents/model-selection.js";
-import { isAgentRunRestartAbortReason } from "../agents/run-termination.js";
+import {
+  loadProviderScopedThinkingCatalog,
+  readPreparedModelCatalog,
+} from "../agents/prepared-model-catalog.js";
+import {
+  createAgentRunDirectAbortError,
+  createAgentRunRestartAbortError,
+  isAgentRunDirectAbortReason,
+  isAgentRunRestartAbortReason,
+} from "../agents/run-termination.js";
+import { resolveEffectiveAgentRuntime } from "../agents/thinking-runtime.js";
+import { callInProcessGatewayTool } from "../agents/tools/in-process-gateway.js";
+import type * as AgentWorkspaceModule from "../agents/workspace.js";
 import { ensureAgentWorkspace } from "../agents/workspace.js";
 import { BASE_THINKING_LEVELS } from "../auto-reply/thinking.shared.js";
-import * as runtimeSnapshotModule from "../config/runtime-snapshot.js";
-import { loadSessionStore } from "../config/sessions/store-load.js";
-import { clearSessionStoreCacheForTest } from "../config/sessions/store.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
-  emitAgentEvent,
-  onAgentEvent,
-  resetAgentEventsForTest,
-  resetAgentRunContextForTest,
-} from "../infra/agent-events.js";
-import type { PluginProviderRegistration } from "../plugins/registry.js";
+  readAgentRunTerminalError,
+  readAgentRunTerminalOutcome,
+} from "../channels/turn/agent-run-terminal-outcome.js";
+import * as runtimeSnapshotModule from "../config/runtime-snapshot.js";
+import { buildCreatedSessionGoal } from "../config/sessions/goals-transitions.js";
+import {
+  listSessionEntriesCore,
+  loadSessionEntry,
+  loadTranscriptEvents,
+  replaceSessionEntry,
+} from "../config/sessions/session-accessor.js";
+import { applySessionEntryOperation } from "../config/sessions/session-accessor.sqlite-entry.js";
+import { replaceTranscriptEvents } from "../config/sessions/session-accessor.sqlite-transcript-write.test-support.js";
+import {
+  addSessionMember,
+  readSessionMembersInWorker,
+} from "../config/sessions/session-sharing-store.js";
+import { clearSessionStoreCacheForTest } from "../config/sessions/store-writer-state.js";
+import type { InternalSessionEntry as SessionEntry } from "../config/sessions/types.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { getBootEchoContextForSession } from "../gateway/boot-echo-guard.js";
+import { runBootOnce } from "../gateway/boot.js";
+import { emitAgentEvent, onAgentEvent, resetAgentEventsForTest } from "../infra/agent-events.js";
+import { useBundledProviderPolicyArtifactsForTest } from "../plugin-sdk/test-helpers/provider-policy-artifacts.test-support.js";
+import { clearPluginMetadataLifecycleCaches } from "../plugins/plugin-metadata-lifecycle.js";
+import type { PluginProviderRegistration } from "../plugins/provider-plugin.types.js";
 import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../plugins/runtime.js";
-import type { RuntimeEnv } from "../runtime.js";
-import { interruptSessionWorkAdmissions } from "../sessions/session-lifecycle-admission.js";
+import { AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE } from "../sessions/agent-harness-session-key.js";
+import * as sessionTurnAdmission from "../sessions/session-controller.admission.js";
+import { interruptSessionControllerEffects } from "../sessions/session-controller.lifecycle.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import {
+  loadVisibleSkills,
+  loadWorkspaceSkills,
+} from "../skills/loading/workspace-skill-loader.js";
+import { resolveReusableWorkspaceSkillSnapshot } from "../skills/runtime/session-snapshot.js";
+import type { SkillEntry } from "../skills/types.js";
 import {
   createDirectOutboundTestAdapter,
   createOutboundTestPlugin,
   createTestRegistry,
 } from "../test-utils/channel-plugins.js";
-import { agentCommand, agentCommandFromIngress, testing as agentCommandTesting } from "./agent.js";
+import { deliveryContextFromSession } from "../utils/delivery-context.read.js";
+import { normalizeSessionDeliveryState } from "../utils/delivery-context.shared.js";
+import { getAgentAttemptExecutionMocks } from "./agent-command-state.test-mocks.js";
+import {
+  createDefaultAgentResult,
+  createOutboundSessionRouteFixture,
+  expectOwnedCommandSession,
+  readSessionStore,
+  useRealCommandSessionPersistence,
+  withAgentCommandTestHome as withTempHome,
+  writeSessionStoreSeed,
+} from "./agent-session.test-support.js";
+import { agentCommand, agentCommandFromIngress } from "./agent.js";
+import { registerAgentManagedWorktreeTests } from "./agent.managed-worktree.test-support.js";
+import { registerAgentReplyPolicyTests } from "./agent.reply-policy.test-support.js";
+import { registerAgentStoredOverrideTests } from "./agent.stored-override.test-support.js";
+import { registerAgentThinkingTests } from "./agent.thinking.test-support.js";
 import { createThrowingTestRuntime } from "./test-runtime-config-helpers.js";
 
 const configIoMocks = vi.hoisted(() => ({
   loadConfig: vi.fn(),
   readConfigFileSnapshotForWrite: vi.fn(),
 }));
-const pluginRegistryMocks = vi.hoisted(() => ({
-  ensurePluginRegistryLoaded: vi.fn(),
-}));
 
+// mock-isolation: Command fixtures supply in-memory runtime/source config instead of persisted config.
 vi.mock("../config/io.js", () => ({
+  captureRuntimeConfigAsyncReader: () => async () => configIoMocks.loadConfig(),
   getRuntimeConfig: configIoMocks.loadConfig,
   loadConfig: configIoMocks.loadConfig,
   readConfigFileSnapshotForWrite: configIoMocks.readConfigFileSnapshotForWrite,
 }));
 
-vi.mock("../plugins/runtime/runtime-registry-loader.js", () => ({
-  ensurePluginRegistryLoaded: pluginRegistryMocks.ensurePluginRegistryLoaded,
-}));
-
-vi.mock("../agents/auth-profiles/store.js", () => {
+// mock-isolation: Command fixtures use an empty credential map instead of host auth state.
+vi.mock("../agents/auth-profiles/store-runtime.js", () => {
   const createEmptyStore = () => ({ version: 1, profiles: {} });
   return {
-    clearRuntimeAuthProfileStoreSnapshots: vi.fn(),
     ensureAuthProfileStore: vi.fn(createEmptyStore),
+    ensureAuthProfileStoreAsync: vi.fn(async () => createEmptyStore()),
+    ensureAuthProfileStoreForLocalUpdateAsync: vi.fn(async () => createEmptyStore()),
+    ensureAuthProfileStoreWithoutExternalProfilesAsync: vi.fn(async () => createEmptyStore()),
     ensureAuthProfileStoreForLocalUpdate: vi.fn(createEmptyStore),
-    hasAnyAuthProfileStoreSource: vi.fn(() => false),
     loadAuthProfileStore: vi.fn(createEmptyStore),
     loadAuthProfileStoreForRuntime: vi.fn(createEmptyStore),
+    loadAuthProfileStoreForRuntimeAsync: vi.fn(async () => createEmptyStore()),
     loadAuthProfileStoreForSecretsRuntime: vi.fn(createEmptyStore),
-    replaceRuntimeAuthProfileStoreSnapshots: vi.fn(),
+    loadAuthProfileStoreWithoutExternalProfiles: vi.fn(createEmptyStore),
+    loadAuthProfileStoreWithoutExternalProfilesAsync: vi.fn(async () => createEmptyStore()),
     saveAuthProfileStore: vi.fn(),
     updateAuthProfileStoreWithLock: vi.fn(async () => createEmptyStore()),
   };
 });
 
+// mock-isolation: Command fixtures supply an empty auth store; source discovery must not read host credentials.
 vi.mock("../agents/auth-profiles/source-check.js", () => ({
-  hasAnyAuthProfileStoreSource: vi.fn(() => false),
+  hasAnyAuthProfileStoreSourceAsync: vi.fn(() => false),
 }));
 
-vi.mock("../agents/command/session-store.runtime.js", () => {
-  return {
-    loadSessionEntry: ({ storePath, sessionKey }: { storePath: string; sessionKey: string }) =>
-      loadSessionStore(storePath, { skipCache: true })[sessionKey],
-    updateSessionStoreAfterAgentRun: vi.fn(async () => undefined),
-  };
-});
+// mock-isolation: ordinary command fixtures forward a prepared reply mode without loading session and harness policy state.
+vi.mock("../auto-reply/reply/session-stable-reply-mode.js", () => ({
+  resolveSessionStableReplyMode: vi.fn(async () => "automatic"),
+}));
 
-vi.mock("../agents/command/cli-compaction.js", () => {
-  return {
-    runCliTurnCompactionLifecycle: vi.fn(
-      async (params: { sessionEntry?: unknown }) => params.sessionEntry,
-    ),
-  };
-});
+vi.mock("../agents/harness/selection.js", () => ({
+  resolveAvailableAgentHarnessPolicy: vi.fn(() => ({
+    runtime: "openclaw",
+    runtimeSource: "implicit",
+  })),
+}));
 
-vi.mock("../agents/command/attempt-execution.runtime.js", () => {
-  return {
-    buildAcpResult: vi.fn(),
-    createAcpVisibleTextAccumulator: vi.fn(),
-    emitAcpAssistantDelta: vi.fn(),
-    emitAcpLifecycleEnd: vi.fn(),
-    emitAcpLifecycleError: vi.fn(),
-    emitAcpLifecycleStart: vi.fn(),
-    persistAcpTurnTranscript: vi.fn(async (params: { sessionEntry?: unknown }) => ({
-      kind: "persisted",
-      sessionEntry: params.sessionEntry,
-    })),
-    persistCliTurnTranscript: vi.fn(async (params: { sessionEntry?: unknown }) => ({
-      kind: "persisted",
-      sessionEntry: params.sessionEntry,
-    })),
-    runAgentAttempt: vi.fn(async (params: Record<string, unknown>) => {
-      const opts = params.opts as Record<string, unknown>;
-      const runContext = params.runContext as Record<string, unknown>;
-      const sessionEntry = params.sessionEntry as
-        | {
-            authProfileOverride?: string;
-            authProfileOverrideSource?: string;
-          }
-        | undefined;
-      const providerOverride = params.providerOverride as string;
-      const authProfileProvider = params.authProfileProvider as string;
-      const authProfileId =
-        providerOverride === authProfileProvider ? sessionEntry?.authProfileOverride : undefined;
+vi.mock("../agents/harness/hook-helpers.js", () => ({
+  runAgentHarnessAfterToolCallHook: vi.fn(async () => undefined),
+  runAgentHarnessBeforeMessageWriteHook: ({ message }: { message: unknown }) => message,
+}));
 
-      return await runEmbeddedAgent({
-        sessionId: params.sessionId,
-        sessionKey: params.sessionKey,
-        agentId: params.sessionAgentId,
-        trigger: "user",
-        messageChannel: params.messageChannel,
-        agentAccountId: runContext.accountId,
-        messageTo: opts.replyTo ?? opts.to,
-        messageThreadId: opts.threadId,
-        sessionFile: params.sessionFile,
-        workspaceDir: params.workspaceDir,
-        config: params.cfg,
-        skillsSnapshot: params.skillsSnapshot,
-        prompt: params.body,
-        images: opts.images,
-        imageOrder: opts.imageOrder,
-        clientTools: opts.clientTools,
-        provider: providerOverride,
-        model: params.modelOverride,
-        authProfileId,
-        authProfileIdSource: authProfileId ? sessionEntry?.authProfileOverrideSource : undefined,
-        thinkLevel: params.resolvedThinkLevel,
-        fastMode: params.fastMode,
-        verboseLevel: params.resolvedVerboseLevel,
-        timeoutMs: params.timeoutMs,
-        runId: params.runId,
-        lane: opts.lane,
-        abortSignal: opts.abortSignal,
-        extraSystemPrompt: opts.extraSystemPrompt,
-        bootstrapContextMode: opts.bootstrapContextMode,
-        bootstrapContextRunKind: opts.bootstrapContextRunKind,
-        internalEvents: opts.internalEvents,
-        inputProvenance: opts.inputProvenance,
-        streamParams: opts.streamParams,
-        agentDir: params.agentDir,
-        allowTransientCooldownProbe: params.allowTransientCooldownProbe,
-        cleanupBundleMcpOnRunEnd: opts.cleanupBundleMcpOnRunEnd,
-        cleanupCliLiveSessionOnRunEnd: opts.cleanupCliLiveSessionOnRunEnd,
-        modelRun: opts.modelRun,
-        promptMode: opts.promptMode,
-        disableTools: opts.modelRun === true,
-        onAgentEvent: params.onAgentEvent,
-      } as never);
-    }),
-    sessionFileHasContent: vi.fn(async () => false),
-  };
-});
+const fixtureRuntime = vi.hoisted(() => vi.fn(() => "openclaw"));
+vi.mock("../agents/harness/availability.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agents/harness/availability.js")>()),
+  resolveAvailableAgentHarnessPolicy: () => ({ runtime: fixtureRuntime(), runtimeSource: "model" }),
+}));
+vi.mock("../agents/thinking-runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agents/thinking-runtime.js")>()),
+  resolveEffectiveAgentRuntime: fixtureRuntime,
+}));
 
-vi.mock("../agents/command/delivery.runtime.js", () => {
-  return {
-    deliverAgentCommandResult: vi.fn(
-      async (params: {
-        cfg: OpenClawConfig;
+vi.mock("../cli/command-secret-targets.js", () => ({
+  getAgentRuntimeCommandSecretTargetIds: () => new Set<string>(),
+  getAgentRuntimeOptionalCommandSecretPaths: () => new Set<string>(),
+  getScopedChannelsCommandSecretTargets: () => ({ targetIds: new Set<string>() }),
+}));
+
+vi.mock("../infra/outbound/channel-bootstrap.runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../infra/outbound/channel-bootstrap.runtime.js")>()),
+  bootstrapOutboundChannelPlugin: vi.fn(() => undefined),
+  bootstrapOutboundChannelPluginAsync: vi.fn(() => undefined),
+}));
+
+vi.mock("../config/sessions/inbound.runtime.js", () => ({
+  resolveSessionStorePathCore: vi.fn(() => ""),
+  updateSessionLastRoute: vi.fn(async () => null),
+}));
+
+vi.mock("../agents/command/assistant-transcript-repair.js", () => ({
+  persistAssistantTranscriptRepairRecord: vi.fn(async () => undefined),
+  repairPendingAssistantTranscriptTurns: vi.fn(async () => undefined),
+}));
+
+// mock-isolation: Command delivery fixtures record payloads without using live channel transports.
+vi.mock("../agents/command/delivery.runtime.js", () => ({
+  deliverAgentCommandResult: vi.fn(
+    async (
+      params: Pick<
+        Parameters<typeof deliverAgentCommandResult>[0],
+        "runtime" | "opts" | "result" | "payloads"
+      > & {
         deps: {
-          sendMessageTelegram?: (
-            to: string,
-            text: string,
-            opts: Record<string, unknown>,
-          ) => Promise<unknown>;
+          telegram?: (to: string, text: string, opts: Record<string, unknown>) => Promise<unknown>;
         };
-        runtime: RuntimeEnv;
-        opts: {
-          channel?: string;
-          deliver?: boolean;
-          json?: boolean;
-          to?: string;
-        };
-        result: { meta?: Record<string, unknown> };
-        payloads?: Array<{ text?: string; mediaUrl?: string | null }>;
-      }) => {
-        const payloads = params.payloads ?? [];
-        if (params.opts.json) {
-          params.runtime.log(JSON.stringify({ payloads, meta: params.result.meta ?? {} }));
-          return;
-        }
-        if (params.opts.deliver && params.opts.channel === "telegram" && params.opts.to) {
-          for (const payload of payloads) {
-            await params.deps.sendMessageTelegram?.(params.opts.to, payload.text ?? "", {
-              ...(payload.mediaUrl ? { mediaUrl: payload.mediaUrl } : {}),
-              accountId: undefined,
-              verbose: false,
-            });
-          }
-          return;
-        }
-        for (const payload of payloads) {
-          if (payload.text) {
-            params.runtime.log(payload.text);
-          }
-        }
       },
-    ),
-  };
-});
-
-vi.mock("../config/sessions/transcript-resolve.runtime.js", () => {
-  const dirname = (filePath: string): string => {
-    const lastSlash = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
-    return lastSlash >= 0 ? filePath.slice(0, lastSlash) : ".";
-  };
-  const joinPath = (...parts: string[]): string => {
-    const separator = parts.some((part) => part.includes("\\")) ? "\\" : "/";
-    const normalizedParts: string[] = [];
-    for (const [index, part] of parts.entries()) {
-      const normalized =
-        index === 0 ? part.replace(/[\\/]+$/u, "") : part.replace(/^[\\/]+|[\\/]+$/gu, "");
-      if (normalized.length > 0) {
-        normalizedParts.push(normalized);
+    ) => {
+      const payloads = params.payloads ?? [];
+      const deliveryResult = { payloads, meta: params.result.meta ?? {} };
+      if (params.opts.json) {
+        params.runtime.log(JSON.stringify(deliveryResult));
+        return deliveryResult;
       }
-    }
-    return normalizedParts.join(separator);
-  };
-  const resolveSessionFile = (sessionId: string, agentId: string, sessionsDir?: string): string =>
-    joinPath(sessionsDir ?? ".openclaw", "agents", agentId, "sessions", `${sessionId}.jsonl`);
-
-  return {
-    resolveSessionTranscriptFile: vi.fn(
-      async (params: {
-        sessionId: string;
-        sessionKey: string;
-        sessionEntry?: { sessionFile?: string; sessionId?: string };
-        sessionStore?: Record<string, { sessionFile?: string; sessionId?: string }>;
-        storePath?: string;
-        agentId: string;
-        threadId?: string | number;
-      }) => {
-        const sessionsDir = params.storePath ? dirname(params.storePath) : undefined;
-        const sessionFileFromStorePath =
-          params.sessionEntry?.sessionFile ??
-          resolveSessionFile(params.sessionId, params.agentId, sessionsDir);
-        const sessionFile = params.sessionEntry?.sessionFile
-          ? sessionFileFromStorePath
-          : resolveSessionFile(params.sessionId, params.agentId, sessionsDir);
-        let sessionEntry = params.sessionEntry;
-        if (params.sessionStore && params.storePath && params.sessionKey) {
-          const existingEntry = params.sessionStore[params.sessionKey] ?? {};
-          sessionEntry = {
-            ...existingEntry,
-            sessionId: params.sessionId,
-            sessionFile,
-          };
-          params.sessionStore[params.sessionKey] = sessionEntry;
-          fs.writeFileSync(params.storePath, JSON.stringify(params.sessionStore));
+      if (params.opts.deliver && params.opts.channel === "telegram" && params.opts.to) {
+        for (const payload of payloads) {
+          await params.deps.telegram?.(params.opts.to, payload.text ?? "", {
+            ...(payload.mediaUrl ? { mediaUrl: payload.mediaUrl } : {}),
+            accountId: undefined,
+            verbose: false,
+          });
         }
-        return { sessionFile, sessionEntry };
-      },
-    ),
-  };
+        return deliveryResult;
+      }
+      for (const payload of payloads) {
+        if (payload.text) {
+          params.runtime.log(payload.text);
+        }
+      }
+      return deliveryResult;
+    },
+  ),
+}));
+
+const attemptExecutionMocks = getAgentAttemptExecutionMocks();
+
+const it = baseIt.extend<{ home: string; store: string; cfg: OpenClawConfig }>({
+  home: async ({ task: _task }, use) => {
+    await withTempHome(use);
+  },
+  store: async ({ home }, use) => {
+    await use(path.join(home, "sessions.json"));
+  },
+  cfg: async ({ home, store }, use) => {
+    await use(mockConfig(home, store));
+  },
 });
-
 const runtime = createThrowingTestRuntime();
+type CommandOpts = Parameters<typeof agentCommand>[0];
+type IngressOpts = Parameters<typeof agentCommandFromIngress>[0];
+const runCommand = (opts: Omit<CommandOpts, "message"> & { message?: string }) =>
+  agentCommand({ message: "hi", ...opts }, runtime);
+const runIngress = (
+  opts: Omit<IngressOpts, "message" | "allowModelOverride"> &
+    Partial<Pick<IngressOpts, "message" | "allowModelOverride">>,
+) => agentCommandFromIngress({ message: "hi", allowModelOverride: false, ...opts }, runtime);
 
-async function withTempHome<T>(fn: (home: string) => Promise<T>): Promise<T> {
-  return withTempHomeBase(fn, {
-    prefix: "openclaw-agent-",
-    skipHomeCleanup: true,
-    skipSessionCleanup: true,
-  });
+async function seedSession(
+  store: string,
+  key: string,
+  entry: Parameters<typeof writeSessionStoreSeed>[1][string],
+) {
+  await writeSessionStoreSeed(store, { [key]: entry });
+}
+
+async function useRealDelivery() {
+  const { deliverAgentCommandResult: deliver } = await vi.importActual<
+    typeof import("../agents/command/delivery.js")
+  >("../agents/command/delivery.js");
+  vi.mocked(deliverAgentCommandResult).mockImplementationOnce(deliver);
+}
+
+async function useRealWorkspace() {
+  const actual = await vi.importActual<typeof AgentWorkspaceModule>("../agents/workspace.js");
+  vi.mocked(ensureAgentWorkspace).mockImplementationOnce(actual.ensureAgentWorkspace);
+}
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync("git", ["-C", cwd, ...args]);
 }
 
 function mockConfig(
   home: string,
   storePath: string,
   agentOverrides?: Partial<NonNullable<NonNullable<OpenClawConfig["agents"]>["defaults"]>>,
-  telegramOverrides?: Partial<NonNullable<NonNullable<OpenClawConfig["channels"]>["telegram"]>>,
-  agentsList?: NonNullable<NonNullable<OpenClawConfig["agents"]>["list"]>,
+  agentEntries?: NonNullable<NonNullable<OpenClawConfig["agents"]>["entries"]>,
 ) {
   const cfg = {
+    meta: { migrations: { modelPolicyAllowlist: true } },
     agents: {
       defaults: {
         model: { primary: "anthropic/claude-opus-4-6" },
@@ -295,60 +281,94 @@ function mockConfig(
         workspace: path.join(home, "openclaw"),
         ...agentOverrides,
       },
-      list: agentsList,
+      entries: agentEntries,
+      ...(Object.keys(agentEntries ?? {}).length > 1 ? { ownership: "explicit" as const } : {}),
     },
     session: { store: storePath, mainKey: "main" },
-    channels: {
-      telegram: telegramOverrides ? { ...telegramOverrides } : undefined,
-    },
+    channels: { telegram: undefined },
   } as OpenClawConfig;
   configIoMocks.loadConfig.mockReturnValue(cfg);
   return cfg;
 }
 
-function writeSessionStoreSeed(
-  storePath: string,
-  sessions: Record<string, Record<string, unknown>>,
-) {
-  fs.mkdirSync(path.dirname(storePath), { recursive: true });
-  fs.writeFileSync(storePath, JSON.stringify(sessions));
-}
-
-function createDefaultAgentResult(params?: {
-  payloads?: Array<Record<string, unknown>>;
-  durationMs?: number;
-}) {
-  return {
-    payloads: params?.payloads ?? [{ text: "ok" }],
-    meta: {
-      durationMs: params?.durationMs ?? 5,
-      agentMeta: { sessionId: "s", provider: "p", model: "m" },
-    },
-  };
+function mockUserInvocableSkills(home: string, names: string[]) {
+  const entries = names.map((name) => {
+    const baseDir = path.join(home, "openclaw", "skills", name);
+    const filePath = path.join(baseDir, "SKILL.md");
+    return {
+      skill: {
+        name,
+        description: `${name} instructions`,
+        filePath,
+        baseDir,
+        source: "openclaw-workspace",
+        sourceInfo: {
+          path: filePath,
+          source: "openclaw-workspace",
+          scope: "project",
+          origin: "top-level",
+        },
+        disableModelInvocation: false,
+      },
+      frontmatter: {},
+      invocation: { userInvocable: true, disableModelInvocation: false },
+      exposure: {
+        includeInRuntimeRegistry: true,
+        includeInAvailableSkillsPrompt: true,
+        userInvocable: true,
+      },
+    } satisfies SkillEntry;
+  });
+  vi.mocked(loadVisibleSkills).mockImplementation((_workspaceDir, opts) => {
+    const filter = opts?.skillFilter;
+    return filter === undefined
+      ? entries
+      : entries.filter((entry) => filter.includes(entry.skill.name));
+  });
+  vi.mocked(loadWorkspaceSkills).mockReturnValue(entries);
 }
 
 function getLastEmbeddedCall() {
-  const calls = vi.mocked(runEmbeddedAgent).mock.calls;
-  return calls[calls.length - 1]?.[0];
+  return vi.mocked(runEmbeddedAgent).mock.calls.at(-1)?.[0];
+}
+
+function expectSessionTarget(storePath: string, sessionKey: string, agentId = "ops") {
+  const call = getLastEmbeddedCall();
+  const sessionId = expectDefined(call?.sessionId, "embedded session id");
+  expect(sessionId).toBeTruthy();
+  expect(call).toMatchObject({ agentId, sessionKey, sessionFile: sessionKey });
+  expect(
+    vi.mocked(attemptExecutionRuntime.runAgentAttempt).mock.calls.at(-1)?.[0].sessionTarget,
+  ).toEqual({ agentId, sessionId, sessionKey, storePath });
+  return sessionId;
+}
+
+function expectOpsSession(storePath: string, sessionKey: string, sessionId: string) {
+  expectOwnedCommandSession({
+    agentId: "ops",
+    excludedAgentId: "main",
+    sessionKey,
+    sessionId,
+    storePath,
+  });
 }
 
 function expectLastRunProviderModel(provider: string, model: string): void {
-  const callArgs = getLastEmbeddedCall();
-  expect(callArgs?.provider).toBe(provider);
-  expect(callArgs?.model).toBe(model);
+  expect(getLastEmbeddedCall()).toMatchObject({ provider, model });
 }
 
-function readSessionStore<T>(storePath: string): Record<string, T> {
-  return JSON.parse(fs.readFileSync(storePath, "utf-8")) as Record<string, T>;
-}
-
-async function runAgentWithSessionKey(sessionKey: string): Promise<void> {
-  await agentCommand({ message: "hi", sessionKey }, runtime);
+function expectModelAttempts(expected: Array<{ provider: string; model: string }>) {
+  expect(
+    vi.mocked(runEmbeddedAgent).mock.calls.map(([call]) => ({
+      provider: call.provider,
+      model: call.model,
+    })),
+  ).toEqual(expected);
 }
 
 function mockModelCatalogOnce(entries: ReturnType<typeof loadManifestModelCatalog>): void {
-  vi.mocked(loadManifestModelCatalog).mockReturnValueOnce(entries);
-  vi.mocked(loadModelCatalog).mockResolvedValueOnce(entries);
+  vi.mocked(loadManifestModelCatalog).mockReturnValue(entries);
+  vi.mocked(readPreparedModelCatalog).mockResolvedValueOnce(entries);
 }
 
 function installThinkingTestProviders(channels: Parameters<typeof createTestRegistry>[0] = []) {
@@ -371,18 +391,22 @@ function installThinkingTestProviders(channels: Parameters<typeof createTestRegi
   setActivePluginRegistry(registry);
 }
 
+useBundledProviderPolicyArtifactsForTest(["openai", "anthropic", "xai"]);
+
 beforeEach(() => {
   vi.clearAllMocks();
+  attemptExecutionMocks.useRealRunAgentAttempt = false;
   resetPluginRuntimeStateForTest();
   installThinkingTestProviders();
   clearSessionStoreCacheForTest();
   resetAgentEventsForTest();
-  resetAgentRunContextForTest();
   acpManagerTesting.resetAcpSessionManagerForTests();
   runtimeSnapshotModule.clearRuntimeConfigSnapshot();
   vi.mocked(runEmbeddedAgent).mockResolvedValue(createDefaultAgentResult());
   vi.mocked(loadManifestModelCatalog).mockReturnValue([]);
-  vi.mocked(loadModelCatalog).mockResolvedValue([]);
+  vi.mocked(loadProviderScopedThinkingCatalog).mockResolvedValue([]);
+  vi.mocked(readPreparedModelCatalog).mockResolvedValue([]);
+  vi.mocked(resolveEffectiveAgentRuntime).mockReturnValue("openclaw");
   vi.mocked(modelSelectionModule.isCliProvider).mockImplementation(() => false);
   configIoMocks.readConfigFileSnapshotForWrite.mockResolvedValue({
     snapshot: { valid: false, resolved: {} as OpenClawConfig },
@@ -391,65 +415,540 @@ beforeEach(() => {
 });
 
 describe("agentCommand", () => {
-  it("enables Codex, provider owner, and memory slot plugins for one-shot OpenAI model overrides", async () => {
-    await withTempHome(async (home) => {
-      const storePath = path.join(home, "sessions.json");
-      mockConfig(home, storePath, { models: undefined });
-
-      await agentCommand(
-        {
-          message: "hi",
-          agentId: "main",
-          model: "openai/gpt-5.2",
-          allowModelOverride: true,
-        },
-        runtime,
-      );
-
-      expect(pluginRegistryMocks.ensurePluginRegistryLoaded).toHaveBeenCalledTimes(1);
-      for (const [registryLoad] of pluginRegistryMocks.ensurePluginRegistryLoaded.mock.calls) {
-        expect(registryLoad?.scope).toBe("all");
-        expect(registryLoad?.config).toBeTypeOf("object");
-        expect(registryLoad?.activationSourceConfig).toBeTypeOf("object");
-        expect(registryLoad?.workspaceDir).toBe(path.join(home, "openclaw"));
-        expect(registryLoad?.onlyPluginIds).toEqual(["codex", "openai", "memory-core"]);
-      }
-      expectLastRunProviderModel("openai", "gpt-5.2");
-    });
-  });
-
-  it("does not enable Codex for one-shot OpenAI overrides when the provider forces OpenClaw", async () => {
-    await withTempHome(async (home) => {
-      const storePath = path.join(home, "sessions.json");
-      const cfg = mockConfig(home, storePath, { models: undefined });
-      cfg.models = {
-        providers: {
-          openai: {
-            baseUrl: "https://api.openai.com/v1",
-            agentRuntime: { id: "openclaw" },
-            models: [],
+  it.for(["openclaw", "cli", "internal", "queued"] as const)(
+    "meters an existing Goal for a visible direct %s command",
+    async (kind, { store, cfg: _cfg }) => {
+      await useRealCommandSessionPersistence();
+      attemptExecutionMocks.useRealRunAgentAttempt = true;
+      const sessionKey = "agent:main:main";
+      const entry = { sessionId: "direct-goal", updatedAt: Date.now() };
+      const goal = buildCreatedSessionGoal(entry, { objective: "Index poems", tokenBudget: 40 }, 1);
+      await seedSession(store, sessionKey, { ...entry, goal });
+      const runId = "direct-goal-writer";
+      if (kind === "queued") {
+        const withTurn = sessionTurnAdmission.withSessionTurn;
+        vi.spyOn(sessionTurnAdmission, "withSessionTurn").mockImplementationOnce(
+          async (params, run) => {
+            // The previous turn settles after preparation but before this turn owns the session.
+            await replaceSessionEntry(
+              { storePath: store, sessionKey },
+              {
+                ...loadSessionEntry({ storePath: store, sessionKey })!,
+                goal: { ...goal, tokensUsed: 15 },
+              },
+            );
+            return withTurn(params, run);
           },
+        );
+      }
+      const result = createDefaultAgentResult({ sessionId: entry.sessionId });
+      const returned = {
+        ...result,
+        meta: {
+          ...result.meta,
+          agentMeta: {
+            ...result.meta.agentMeta,
+            agentHarnessId: kind === "cli" ? undefined : "openclaw",
+            usage: { input: kind === "cli" ? 2 : 40, output: 5 },
+            ...(kind === "cli" ? { diagnosticUsage: { input: 40, output: 5 } } : {}),
+          },
+          ...(kind === "cli"
+            ? { executionTrace: { runner: "cli" as const, fallbackUsed: false } }
+            : {}),
         },
       };
+      const returnCandidate = async (
+        params: Pick<Parameters<typeof runEmbeddedAgent>[0], "runId" | "onCompactionAccounting">,
+      ) => {
+        if (kind !== "internal") {
+          const current = loadSessionEntry({ storePath: store, sessionKey })!;
+          const claimed = await applySessionEntryOperation(
+            { storePath: store, sessionKey },
+            {
+              kind: "writer-claim",
+              expected: {
+                sessionId: current.sessionId,
+                lifecycleRevision: current.lifecycleRevision,
+              },
+              runId: params.runId,
+            },
+            { skipMaintenance: true, preserveActivity: true },
+          );
+          expect(claimed?.activeWriterRunId).toBe(params.runId);
+          params.onCompactionAccounting?.({
+            kind: "durable",
+            count: 0,
+            currentContextSnapshot: { tokens: 45 },
+            target: {
+              agentId: "main",
+              sessionId: current.sessionId,
+              sessionKey,
+              storePath: store,
+              lifecycleRevision: current.lifecycleRevision,
+              activeWriterRunId: params.runId,
+            },
+          });
+        }
+        return returned;
+      };
+      if (kind === "cli") {
+        vi.mocked(modelSelectionModule.isCliProvider).mockImplementation(
+          (provider) => provider === "anthropic",
+        );
+        vi.mocked(attemptExecutionRuntime.runAgentAttempt).mockImplementationOnce(
+          async (params) => {
+            expect(params.route).toEqual({ kind: "cli", backend: "anthropic" });
+            return returnCandidate(params);
+          },
+        );
+      } else {
+        vi.mocked(runEmbeddedAgent).mockImplementationOnce(returnCandidate);
+      }
+      await runCommand({
+        sessionKey,
+        runId,
+        ...(kind === "internal" ? { sessionEffects: "internal" as const } : {}),
+      });
+      expect(loadSessionEntry({ storePath: store, sessionKey })?.goal).toMatchObject({
+        id: goal.id,
+        tokensUsed: kind === "internal" ? 0 : kind === "queued" ? 60 : 45,
+        status: kind === "internal" ? "active" : "budget_limited",
+      });
+    },
+  );
 
-      await agentCommand(
+  it.for(["model_call_started", "process_spawned", "stopped"] as const)(
+    "settles direct hard throws only after confirmed work: %s",
+    async (phase, { store, cfg: _cfg }) => {
+      await useRealCommandSessionPersistence();
+      attemptExecutionMocks.useRealRunAgentAttempt = true;
+      const sessionKey = "agent:main:main";
+      const entry = { sessionId: "direct-goal-failure", updatedAt: Date.now() };
+      const goal = buildCreatedSessionGoal(entry, { objective: "Index poems", tokenBudget: 40 }, 1);
+      await seedSession(store, sessionKey, { ...entry, goal });
+      const signal = new AbortController();
+      const error =
+        phase === "stopped"
+          ? createAgentRunDirectAbortError("rpc")
+          : new Error("unrecoverable private metering test");
+      vi.mocked(runEmbeddedAgent).mockImplementationOnce(async (params) => {
+        params.onExecutionPhase?.({ phase: phase === "stopped" ? "model_call_started" : phase });
+        if (phase === "stopped") {
+          signal.abort(error);
+        }
+        throw error;
+      });
+      await expect(
+        runCommand({ sessionKey, runId: "direct-goal-failure", abortSignal: signal.signal }),
+      ).rejects.toBe(error);
+      expect(loadSessionEntry({ storePath: store, sessionKey })?.goal).toMatchObject({
+        id: goal.id,
+        tokensUsed: 0,
+        status: phase === "model_call_started" ? "usage_limited" : "active",
+      });
+    },
+  );
+
+  it("delivers a real local Gateway tool result through the normal CLI admission", async ({
+    cfg: _cfg,
+  }) => {
+    vi.mocked(runEmbeddedAgent).mockImplementationOnce(async () => {
+      const identity = await callInProcessGatewayTool<{ agentId: string }>("agent.identity.get", {
+        agentId: "main",
+      });
+      expect(identity).toMatchObject({ agentId: "main" });
+      return createDefaultAgentResult({
+        payloads: [{ text: `Local agent: ${identity.agentId}` }],
+      });
+    });
+    await useRealDelivery();
+
+    const result = await runCommand({ message: "Identify this local agent", agentId: "main" });
+
+    expect(result?.payloads).toEqual([{ text: "Local agent: main", mediaUrl: null }]);
+    expect(runtime.log).toHaveBeenCalledWith("Local agent: main");
+    expect(readAgentRunTerminalOutcome(result)).toBe("completed");
+  });
+
+  it.for([false, true])(
+    "runs BOOT.md with an existing SQLite boot session and cleans up after failure=%s",
+    async (fail, { home, store: storePath }) => {
+      const cfg = mockConfig(home, storePath, undefined, { main: {} });
+      const workspaceDir = path.join(home, "openclaw");
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.writeFileSync(path.join(workspaceDir, "BOOT.md"), "Check status.");
+      const priorScope = { storePath, sessionKey: "agent:main:boot", sessionId: "previous-boot" };
+      await replaceSessionEntry(priorScope, {
+        sessionId: priorScope.sessionId,
+        updatedAt: Date.now(),
+        label: "Previous boot",
+        visibility: "read-only",
+      });
+      const transcript = [
+        { type: "session", id: priorScope.sessionId, cwd: workspaceDir },
         {
-          message: "hi",
+          type: "message",
+          id: "old-message",
+          parentId: null,
+          message: { role: "user", content: "Keep this history." },
+        },
+      ];
+      await replaceTranscriptEvents(priorScope, transcript);
+      const priorEntry = loadSessionEntry(priorScope);
+      const { member } = await addSessionMember(priorScope, {
+        identityId: "boot-history-reader",
+        addedBy: "operator",
+      });
+      const bootSessions = new Map<string, string>();
+      vi.mocked(runEmbeddedAgent).mockImplementation(async (params) => {
+        const sessionKey = expectDefined(params.sessionKey, "boot session key");
+        expect(params.sessionId).not.toBe(priorScope.sessionId);
+        expect(getBootEchoContextForSession(sessionKey)).toContain("Check status.");
+        bootSessions.set(sessionKey, params.sessionId);
+        await replaceTranscriptEvents({ storePath, sessionKey, sessionId: params.sessionId }, [
+          { type: "session", id: params.sessionId, cwd: workspaceDir },
+        ]);
+        if (fail) {
+          throw new Error("boot runtime failed");
+        }
+        return createDefaultAgentResult();
+      });
+
+      for (let restart = 0; restart < 2; restart++) {
+        const result = await runBootOnce({ cfg, deps: {}, workspaceDir });
+        expect(result).toEqual(
+          fail
+            ? { status: "failed", reason: "agent run failed: boot runtime failed" }
+            : { status: "ran" },
+        );
+        expect(vi.mocked(runEmbeddedAgent).mock.calls).toHaveLength(restart + 1);
+        expect(loadSessionEntry(priorScope)).toEqual(priorEntry);
+        expect(await loadTranscriptEvents(priorScope)).toEqual(transcript);
+        expect((await readSessionMembersInWorker(priorScope)).members).toEqual([member]);
+        expect(listSessionEntriesCore({ storePath }).map(({ sessionKey }) => sessionKey)).toEqual([
+          priorScope.sessionKey,
+        ]);
+        for (const [sessionKey, sessionId] of bootSessions) {
+          expect(getBootEchoContextForSession(sessionKey)).toBeUndefined();
+          expect(await loadTranscriptEvents({ storePath, sessionKey, sessionId })).toEqual([]);
+        }
+      }
+      expect(bootSessions.size).toBe(2);
+    },
+  );
+
+  it.for([
+    {
+      name: "completed stop",
+      meta: {
+        stopReason: "stop",
+        finalAssistantVisibleText: "ok",
+        finalAssistantRawText: "ok",
+        terminalReply: { disposition: "visible" as const, text: "ok" },
+      },
+      outcome: "completed",
+    },
+    {
+      name: "structured blocked result",
+      meta: {
+        replayInvalid: true,
+        livenessState: "blocked" as const,
+        finalAssistantVisibleText: "Prompt exceeds model context",
+        finalAssistantRawText: "Prompt exceeds model context",
+        error: { kind: "context_overflow" as const, message: "Prompt exceeds model context" },
+      },
+      outcome: "failed",
+    },
+    {
+      name: "provider timeout",
+      meta: { aborted: true, stopReason: "timeout", timeoutPhase: "provider" as const },
+      outcome: "failed",
+    },
+    { name: "yielded turn", meta: { yielded: true }, outcome: "completed" },
+    {
+      name: "exhausted fallback",
+      meta: {
+        error: {
+          kind: "incomplete_turn" as const,
+          message: "Incomplete terminal response",
+          fallbackSafe: true,
+          terminalPresentation: true,
+        },
+      },
+      outcome: "failed",
+    },
+    { name: "callback error", meta: {}, outcome: "failed", fault: "callback" },
+    { name: "late cancellation", meta: {}, outcome: "failed", fault: "abort" },
+  ])(
+    "hands off the terminal outcome after real delivery projection: $name",
+    async ({ meta, outcome, fault }, { cfg: _cfg }) => {
+      const controller = new AbortController();
+      const secret = ["sk", "abcdefghijklmnopqrstuv"].join("-");
+      const text = meta.error?.message ?? "ok";
+      const rawResult = {
+        ...createDefaultAgentResult(),
+        payloads: [{ text, ...(meta.error ? { isError: true } : {}) }],
+        meta: { ...createDefaultAgentResult().meta, ...meta },
+      };
+      vi.mocked(runEmbeddedAgent).mockImplementationOnce(async (params) => {
+        if (fault === "callback") {
+          await params.onAgentEvent?.({
+            stream: "lifecycle",
+            data: {
+              phase: "finishing",
+              error: `Deferred provider failure. Authorization: Bearer ${secret}`,
+            },
+          });
+        }
+        return rawResult;
+      });
+      const actualDelivery = await vi.importActual<typeof import("../agents/command/delivery.js")>(
+        "../agents/command/delivery.js",
+      );
+      vi.mocked(deliverAgentCommandResult).mockImplementationOnce(async (params) => {
+        const projected = await actualDelivery.deliverAgentCommandResult(params);
+        if (fault === "abort") {
+          controller.abort();
+        }
+        return projected;
+      });
+
+      const result = await runCommand({
+        message: "probe",
+        agentId: "main",
+        json: true,
+        abortSignal: controller.signal,
+      });
+
+      expect(runEmbeddedAgent).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(attemptExecutionRuntime.persistCliTurnTranscript)).not.toHaveBeenCalled();
+      expect(result?.payloads).toEqual([
+        { text, mediaUrl: null, ...(meta.error ? { isError: true } : {}) },
+      ]);
+      if (outcome === "completed" && !meta.yielded) {
+        expect(result?.meta.terminalReply).toEqual({ disposition: "visible", text });
+      }
+      expect(readAgentRunTerminalOutcome(rawResult)).toBeUndefined();
+      expect(readAgentRunTerminalError(rawResult)).toBeUndefined();
+      expect(readAgentRunTerminalOutcome(result)).toBe(outcome);
+      if (fault === "callback") {
+        expect(readAgentRunTerminalError(result)).toContain("Deferred provider failure.");
+        expect(readAgentRunTerminalError(result)).not.toContain(secret);
+      } else if (outcome === "completed") {
+        expect(readAgentRunTerminalError(result)).toBeUndefined();
+      }
+    },
+  );
+
+  it("keeps best-effort delivery failure separate from the completed run outcome", async ({
+    cfg: _cfg,
+  }) => {
+    await useRealDelivery();
+
+    const result = await runCommand({
+      message: "probe",
+      agentId: "main",
+      json: true,
+      deliver: true,
+      channel: "webchat",
+      bestEffortDeliver: true,
+    });
+
+    expect(runEmbeddedAgent).toHaveBeenCalledOnce();
+    expect(result?.deliveryStatus).toMatchObject({ status: "failed", succeeded: false });
+    expect(readAgentRunTerminalOutcome(result)).toBe("completed");
+  });
+
+  it.for(["rejection", "cancellation"] as const)(
+    "settles deferred cleanup %s before handing off the reply",
+    async (fault, { cfg: _cfg }) => {
+      const controller = new AbortController();
+      const failure = new Error("Deferred cleanup failed");
+      vi.mocked(attemptExecutionRuntime.runAgentAttempt).mockImplementationOnce(async (params) => {
+        params.deferredLifecycle?.adopt({
+          beginRetryWait: () => undefined,
+          complete: async () => {
+            if (fault === "rejection") {
+              throw failure;
+            }
+            controller.abort();
+          },
+          discard: () => {},
+        });
+        return createDefaultAgentResult();
+      });
+
+      const command = runCommand({
+        message: "probe",
+        agentId: "main",
+        abortSignal: controller.signal,
+      });
+      if (fault === "rejection") {
+        await expect(command).rejects.toBe(failure);
+      } else {
+        expect(readAgentRunTerminalOutcome(await command)).toBe("failed");
+      }
+      expect(runtime.log).toHaveBeenCalledWith("ok");
+    },
+  );
+
+  it.for(["text", "nested", "json"])(
+    "returns ingress %s replies without writing them to Gateway logs",
+    async (mode, { cfg: _cfg }) => {
+      const text = "synthetic private ingress reply";
+      vi.mocked(runEmbeddedAgent).mockResolvedValueOnce({
+        ...createDefaultAgentResult(),
+        payloads: [{ text }],
+      });
+      await useRealDelivery();
+      const ingressRuntime = { ...runtime, writeStdout: vi.fn(), writeJson: vi.fn() };
+
+      const result = await agentCommandFromIngress(
+        {
+          message: "probe",
           agentId: "main",
-          model: "openai/gpt-5.2",
-          allowModelOverride: true,
+          allowModelOverride: false,
+          ...(mode === "nested" ? { lane: "nested" } : {}),
+          ...(mode === "json" ? { json: true } : {}),
+        },
+        ingressRuntime,
+      );
+
+      expect(result?.payloads).toEqual([expect.objectContaining({ text })]);
+      expect(JSON.stringify(vi.mocked(runtime.log).mock.calls)).not.toContain(text);
+      expect(JSON.stringify(vi.mocked(runtime.error).mock.calls)).not.toContain(text);
+      expect(ingressRuntime.writeStdout).not.toHaveBeenCalled();
+      expect(ingressRuntime.writeJson).not.toHaveBeenCalled();
+    },
+  );
+
+  it("owns skill watching for ingress runs with oneShotCliRun=true", async ({ cfg: _cfg }) => {
+    await runIngress({ message: "inspect skills", agentId: "main", oneShotCliRun: true });
+
+    expect(resolveReusableWorkspaceSkillSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({ watch: false }),
+    );
+  });
+
+  it.for(["agent:main:dashboard:parent"])(
+    "seeds only the configured workspace when a project run is spawned by %s",
+    async (spawnedBy, { home }) => {
+      const project = path.join(home, "project");
+      const workspace = path.join(home, "openclaw");
+      fs.mkdirSync(project);
+      fs.writeFileSync(path.join(project, "AGENTS.md"), "# Project instructions\n");
+      mockConfig(home, path.join(home, "sessions.json"));
+      await useRealWorkspace();
+
+      const prepared = await prepareAgentCommandExecution(
+        {
+          message: "inspect this project",
+          agentId: "main",
+          sessionId: "project-bootstrap",
+          workspaceDir: project,
+          cwd: project,
+          spawnedBy,
         },
         runtime,
       );
 
-      expect(pluginRegistryMocks.ensurePluginRegistryLoaded).not.toHaveBeenCalled();
-      expectLastRunProviderModel("openai", "gpt-5.2");
-    });
+      expect(prepared.workspaceDir).toBe(project);
+      expect(fs.readdirSync(project)).toEqual(["AGENTS.md"]);
+      expect(fs.readFileSync(path.join(project, "AGENTS.md"), "utf8")).toBe(
+        "# Project instructions\n",
+      );
+      for (const name of ["AGENTS.md", "SOUL.md", "IDENTITY.md", "USER.md"]) {
+        expect(fs.existsSync(path.join(workspace, name)), name).toBe(true);
+      }
+    },
+  );
+
+  it("does not scaffold an implicit ACP workspace when the command supplies cwd", async ({
+    home,
+    store,
+  }) => {
+    const repository = path.join(home, "repository");
+    const configuredWorkspace = path.join(repository, ".openclaw", "workspace");
+    fs.mkdirSync(repository, { recursive: true });
+    git(repository, "init", "-b", "main");
+    fs.writeFileSync(path.join(repository, "README.md"), "base\n");
+    git(repository, "add", "README.md");
+    mockConfig(
+      home,
+      store,
+      { workspace: configuredWorkspace },
+      {
+        codex: { runtime: { type: "acp", acp: { agent: "codex" } } },
+      },
+    );
+    await useRealWorkspace();
+
+    const prepared = await prepareAgentCommandExecution(
+      {
+        message: "inspect this repo",
+        agentId: "codex",
+        sessionId: "explicit-cwd-acp",
+        cwd: repository,
+      },
+      runtime,
+    );
+    expect(prepared.workspaceDir).toBe(configuredWorkspace);
+
+    expect(fs.existsSync(configuredWorkspace)).toBe(true);
+    expect(fs.existsSync(path.join(configuredWorkspace, "AGENTS.md"))).toBe(false);
+    expect(fs.existsSync(path.join(configuredWorkspace, ".git"))).toBe(false);
+    expect(() => git(repository, "add", "-A")).not.toThrow();
+  });
+
+  registerAgentManagedWorktreeTests({ withTempHome, mockConfig, runIngress, seedSession });
+
+  it("renders a Claude bundle command template on Gateway ingress", async ({ home, cfg }) => {
+    const pluginRoot = path.join(home, "openclaw", ".openclaw", "extensions", "test-bundle");
+    fs.mkdirSync(path.join(pluginRoot, ".claude-plugin"), { recursive: true });
+    fs.mkdirSync(path.join(pluginRoot, "commands"), { recursive: true });
+    fs.writeFileSync(path.join(pluginRoot, ".claude-plugin/plugin.json"), '{"name":"test-bundle"}');
+    fs.writeFileSync(
+      path.join(pluginRoot, "commands", "workflows-review.md"),
+      "---\nname: workflows-review\ndescription: Review a workflow\n---\nReview this workflow carefully.\n\nFocus on:\n$ARGUMENTS\n",
+    );
+    cfg.plugins = { entries: { "test-bundle": { enabled: true } } };
+    clearPluginMetadataLifecycleCaches();
+
+    await runIngress({ message: "/workflows_review retries and cleanup", agentId: "main" });
+
+    expect(getLastEmbeddedCall()?.prompt).toBe(
+      "Review this workflow carefully.\n\nFocus on:\nretries and cleanup",
+    );
+  });
+
+  it("rejects an explicitly referenced skill hidden by the agent allowlist", async ({
+    home,
+    cfg,
+  }) => {
+    cfg.agents!.defaults!.skills = ["allowed-skill"];
+    mockUserInvocableSkills(home, ["hidden-skill"]);
+
+    await expect(runIngress({ message: "$hidden_skill", agentId: "main" })).rejects.toThrow(
+      'Skill "hidden-skill" is not available for this agent. Update the skill allowlist or choose an allowed skill.',
+    );
+    expect(runEmbeddedAgent).not.toHaveBeenCalled();
+  });
+
+  it("expands an explicit reference when the skills prompt catalog is unavailable", async ({
+    home,
+    cfg,
+  }) => {
+    cfg.skills = { limits: { maxSkillsPromptChars: 1 } };
+    mockUserInvocableSkills(home, ["release-notes"]);
+
+    await runIngress({ message: "Use $release_notes despite the catalog cap.", agentId: "main" });
+
+    expect(getLastEmbeddedCall()?.skillsSnapshot?.prompt).toBe("");
+    expect(getLastEmbeddedCall()?.prompt).toContain("- release-notes");
   });
 
   it("enforces ingress model override authorization", async () => {
     await expect(
-      // Runtime guard for non-TS callers; TS callsites are statically typed.
       agentCommandFromIngress(
         {
           message: "hi",
@@ -460,203 +959,240 @@ describe("agentCommand", () => {
     ).rejects.toThrow("allowModelOverride must be explicitly set for ingress agent runs.");
   });
 
-  it("reuses a Discord voice session after one stale-session rollover", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      const sessionKey = "agent:main:discord:channel:voice-1";
-      const staleStartedAt = Date.now() - 2 * 24 * 60 * 60_000;
-      mockConfig(home, store);
-      writeSessionStoreSeed(store, {
-        [sessionKey]: {
-          sessionId: "stale-voice-session",
-          updatedAt: staleStartedAt,
-          sessionStartedAt: staleStartedAt,
-        },
-      });
-
-      const runVoiceTurn = async (message: string) =>
-        await agentCommandFromIngress(
-          {
-            message,
-            sessionKey,
-            agentId: "main",
-            messageChannel: "discord",
-            messageProvider: "discord-voice",
-            allowModelOverride: false,
-            deliver: false,
-          },
-          runtime,
-        );
-
-      await runVoiceTurn("remember 42");
-      const firstSessionId = getLastEmbeddedCall()?.sessionId;
-      expect(firstSessionId).toBeTruthy();
-      expect(firstSessionId).not.toBe("stale-voice-session");
-      const firstPersisted = readSessionStore<{
-        sessionId: string;
-        sessionStartedAt?: number;
-      }>(store)[sessionKey];
-      expect(firstPersisted?.sessionId).toBe(firstSessionId);
-      expect(firstPersisted?.sessionStartedAt).toBeGreaterThan(staleStartedAt);
-
-      await runVoiceTurn("what number?");
-      expect(getLastEmbeddedCall()?.sessionId).toBe(firstSessionId);
-
-      const persisted = readSessionStore<{ sessionId: string; sessionStartedAt?: number }>(store)[
-        sessionKey
-      ];
-      expect(persisted?.sessionId).toBe(firstSessionId);
-      expect(persisted?.sessionStartedAt).toBeGreaterThan(staleStartedAt);
+  it("strips private execution identity from runtime-shaped public ingress", async ({
+    cfg: _cfg,
+  }) => {
+    const prepare = vi.spyOn(executionIdentity, "prepare");
+    const inheritedInstance = {
+      instanceId: "inherited-instance",
+      runId: "public-ingress-run",
+    };
+    const forgedInstance = {
+      instanceId: "forged-instance",
+      runId: "public-ingress-run",
+    };
+    const priorDescriptor = Object.getOwnPropertyDescriptor(
+      Object.prototype,
+      "operationalRunInstance",
+    );
+    // oxlint-disable-next-line no-extend-native -- Simulate a hostile JS plugin's prototype pollution.
+    Object.defineProperty(Object.prototype, "operationalRunInstance", {
+      configurable: true,
+      value: inheritedInstance,
     });
-  });
 
-  it("rejects archived sessions selected by session id", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store);
-      writeSessionStoreSeed(store, {
-        "agent:main:subagent:archived": {
-          sessionId: "archived-session-id",
-          archivedAt: Date.now(),
-          updatedAt: Date.now(),
-        },
-      });
-      vi.mocked(runEmbeddedAgent).mockClear();
-
-      await expect(
-        agentCommandFromIngress(
-          {
-            message: "blocked while archived",
-            sessionId: "archived-session-id",
-            allowModelOverride: false,
-          },
-          runtime,
-        ),
-      ).rejects.toThrow(
-        'Session "agent:main:subagent:archived" is archived. Restore it before starting new work.',
+    try {
+      await agentCommandFromIngress(
+        {
+          message: "public plugin turn",
+          agentId: "main",
+          runId: "public-ingress-run",
+          allowModelOverride: false,
+          senderIsOwner: true,
+          operationalRunInstance: forgedInstance,
+        } as never,
+        runtime,
       );
-      expect(runEmbeddedAgent).not.toHaveBeenCalled();
-    });
+
+      expect(prepare).toHaveBeenCalledWith(
+        expect.objectContaining({ runId: "public-ingress-run", operatorAuthority: undefined }),
+      );
+      const instance = expectDefined(
+        prepare.mock.calls.at(-1)?.[0].operationalRunInstance,
+        "host-issued public ingress instance",
+      );
+      expect(instance.runId).toBe("public-ingress-run");
+      expect(instance.instanceId).toBeTruthy();
+      expect(instance).not.toEqual(forgedInstance);
+      expect(instance).not.toEqual(inheritedInstance);
+      expect(
+        vi.mocked(attemptExecutionRuntime.runAgentAttempt).mock.calls.at(-1)?.[0].opts,
+      ).toMatchObject({ senderIsOwner: false });
+    } finally {
+      prepare.mockRestore();
+      if (priorDescriptor) {
+        // oxlint-disable-next-line no-extend-native -- Restore the exact pre-test prototype descriptor.
+        Object.defineProperty(Object.prototype, "operationalRunInstance", priorDescriptor);
+      } else {
+        delete (Object.prototype as Record<string, unknown>).operationalRunInstance;
+      }
+    }
   });
 
-  it("reloads archive state after asynchronous command preparation", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
+  it("rejects a missing harness-owned session through embedded ingress", async ({ cfg: _cfg }) => {
+    await expect(
+      runIngress({
+        message: "do not squat",
+        sessionKey: "agent:main:harness:codex:supervision:missing-ingress",
+      }),
+    ).rejects.toThrow(AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE);
+
+    expect(runEmbeddedAgent).not.toHaveBeenCalled();
+  });
+
+  it("enforces stored workspace permissions through public agent ingress", async ({
+    home,
+    store,
+  }) => {
+    const sessionKey = "agent:main:dashboard:workspace-permission";
+    const sessionRoot = path.join(home, "worktree");
+    const outsidePath = path.join(home, "outside.txt");
+    const insidePath = path.join(sessionRoot, "inside.txt");
+    fs.mkdirSync(sessionRoot, { recursive: true });
+    mockConfig(home, store);
+    await seedSession(store, sessionKey, {
+      sessionId: "workspace-permission-session",
+      spawnedCwd: sessionRoot,
+      permissionMode: "workspace",
+      sessionRoot,
+    });
+    attemptExecutionMocks.useRealRunAgentAttempt = true;
+
+    let outsideWriteError: unknown;
+    vi.mocked(runEmbeddedAgent).mockImplementationOnce(async (opts) => {
+      const codingRoot = opts.cwd ?? opts.workspaceDir;
+      const grant = readRunExecutionGrant(opts);
+      const writeTool = createHostWorkspaceWriteTool(codingRoot, {
+        containmentRoot: grant?.sessionRoot ?? codingRoot,
+        workspaceOnly: grant?.permissionMode !== undefined && grant.permissionMode !== "full",
+      });
+      try {
+        await writeTool.execute("outside-write", {
+          path: outsidePath,
+          content: "outside",
+        });
+      } catch (error) {
+        outsideWriteError = error;
+      }
+      await writeTool.execute("inside-write", {
+        path: insidePath,
+        content: "inside",
+      });
+      return createDefaultAgentResult();
+    });
+
+    await runIngress({ message: "write inside the session worktree", sessionKey });
+
+    expect(outsideWriteError).toBeInstanceOf(Error);
+    expect(String(outsideWriteError)).toMatch(/(?:sandbox|workspace) root/i);
+    expect(fs.existsSync(outsidePath)).toBe(false);
+    expect(fs.readFileSync(insidePath, "utf8")).toBe("inside");
+  });
+
+  it("preserves a Discord voice transcript across one automatic reset", async ({ home, store }) => {
+    const sessionKey = "agent:main:discord:channel:voice-1";
+    const staleStartedAt = Date.now() - 2 * 24 * 60 * 60_000;
+    const cfg = mockConfig(home, store);
+    cfg.session = { ...cfg.session, reset: { mode: "daily" } };
+    await seedSession(store, sessionKey, {
+      sessionId: "stale-voice-session",
+      updatedAt: staleStartedAt,
+      sessionStartedAt: staleStartedAt,
+    });
+
+    const runVoiceTurn = async (message: string) =>
+      await runIngress({
+        message,
+        sessionKey,
+        agentId: "main",
+        messageChannel: "discord",
+        messageProvider: "discord-voice",
+        deliver: false,
+      });
+
+    await runVoiceTurn("remember 42");
+    const firstSessionId = getLastEmbeddedCall()?.sessionId;
+    expect(firstSessionId).toBe("stale-voice-session");
+    const firstPersisted = readSessionStore<SessionEntry>(store)[sessionKey];
+    expect(firstPersisted?.sessionId).toBe(firstSessionId);
+    expect(firstPersisted?.sessionStartedAt).toBeGreaterThan(staleStartedAt);
+
+    await runVoiceTurn("what number?");
+    expect(getLastEmbeddedCall()?.sessionId).toBe(firstSessionId);
+
+    const persisted = readSessionStore<SessionEntry>(store)[sessionKey];
+    expect(persisted?.sessionId).toBe(firstSessionId);
+    expect(persisted?.sessionStartedAt).toBeGreaterThan(staleStartedAt);
+  });
+
+  it.for([false, true])(
+    "observes archive state changed during preparation: archived=%s",
+    async (archived, { home, store }) => {
       const sessionKey = "agent:main:subagent:archive-race";
       const sessionId = "archive-race-session-id";
       mockConfig(home, store);
-      writeSessionStoreSeed(store, {
-        [sessionKey]: { sessionId, updatedAt: Date.now() },
+      await seedSession(store, sessionKey, {
+        sessionId,
+        ...(!archived && { archivedAt: Date.now() }),
       });
       vi.mocked(ensureAgentWorkspace).mockImplementationOnce(async (params) => {
-        writeSessionStoreSeed(store, {
-          [sessionKey]: {
-            sessionId,
-            archivedAt: Date.now(),
-            updatedAt: Date.now(),
-          },
+        await seedSession(store, sessionKey, {
+          sessionId,
+          ...(archived && { archivedAt: Date.now() }),
         });
         return { dir: params?.dir ?? "/tmp/openclaw-workspace" };
       });
+      const command = runIngress({
+        message: archived ? "blocked after preparation" : "run after restore",
+        sessionId,
+      });
+      if (archived) {
+        await expect(command).rejects.toThrow(
+          `Session "${sessionKey}" is archived. Restore it before starting new work.`,
+        );
+        expect(runEmbeddedAgent).not.toHaveBeenCalled();
+      } else {
+        await command;
+        expect(runEmbeddedAgent).toHaveBeenCalled();
+        expect(readSessionStore<SessionEntry>(store)[sessionKey]?.archivedAt).toBeUndefined();
+      }
+    },
+  );
 
+  it("excludes an initiating agent turn from its own lifecycle interruption", async ({
+    home,
+    store,
+  }) => {
+    const sessionKey = "agent:main:subagent:in-band-lifecycle";
+    const sessionId = "in-band-lifecycle-session-id";
+    mockConfig(home, store);
+    await seedSession(store, sessionKey, { sessionId });
+    vi.mocked(runEmbeddedAgent).mockImplementationOnce(async () => {
       await expect(
-        agentCommandFromIngress(
-          {
-            message: "blocked after preparation",
-            sessionId,
-            allowModelOverride: false,
-          },
-          runtime,
-        ),
-      ).rejects.toThrow(
-        `Session "${sessionKey}" is archived. Restore it before starting new work.`,
-      );
-      expect(runEmbeddedAgent).not.toHaveBeenCalled();
+        interruptSessionControllerEffects({
+          scope: store,
+          identities: [sessionKey, sessionId],
+          timeoutMs: 5,
+        }),
+      ).resolves.toBe(true);
+      return createDefaultAgentResult();
     });
+
+    await runIngress({ message: "run an in-band lifecycle command", sessionId });
+
+    expect(runEmbeddedAgent).toHaveBeenCalledOnce();
   });
 
-  it("keeps a restored session restored after asynchronous command preparation", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      const sessionKey = "agent:main:subagent:restore-race";
-      const sessionId = "restore-race-session-id";
-      mockConfig(home, store);
-      writeSessionStoreSeed(store, {
-        [sessionKey]: {
-          sessionId,
-          archivedAt: Date.now(),
-          updatedAt: Date.now(),
-        },
-      });
-      vi.mocked(ensureAgentWorkspace).mockImplementationOnce(async (params) => {
-        writeSessionStoreSeed(store, {
-          [sessionKey]: { sessionId, updatedAt: Date.now() },
-        });
-        return { dir: params?.dir ?? "/tmp/openclaw-workspace" };
-      });
-
-      await agentCommandFromIngress(
-        {
-          message: "run after restore",
-          sessionId,
-          allowModelOverride: false,
-        },
-        runtime,
-      );
-
-      expect(runEmbeddedAgent).toHaveBeenCalled();
-      expect(
-        readSessionStore<{ archivedAt?: number }>(store)[sessionKey]?.archivedAt,
-      ).toBeUndefined();
-    });
-  });
-
-  it("excludes an initiating agent turn from its own lifecycle interruption", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      const sessionKey = "agent:main:subagent:in-band-lifecycle";
-      const sessionId = "in-band-lifecycle-session-id";
-      mockConfig(home, store);
-      writeSessionStoreSeed(store, {
-        [sessionKey]: { sessionId, updatedAt: Date.now() },
-      });
-      vi.mocked(runEmbeddedAgent).mockImplementationOnce(async () => {
-        await expect(
-          interruptSessionWorkAdmissions({
-            scope: store,
-            identities: [sessionKey, sessionId],
-            timeoutMs: 5,
-          }),
-        ).resolves.toBe(true);
-        return createDefaultAgentResult();
-      });
-
-      await agentCommandFromIngress(
-        {
-          message: "run an in-band lifecycle command",
-          sessionId,
-          allowModelOverride: false,
-        },
-        runtime,
-      );
-
-      expect(runEmbeddedAgent).toHaveBeenCalledOnce();
-    });
-  });
-
-  it("classifies lifecycle interruption as a restart abort", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
+  it.for(["generic", "explicit restart", "terminal Stop"] as const)(
+    "preserves lifecycle interruption semantics: %s",
+    async (interruption, { home, store }) => {
       const sessionKey = "agent:main:subagent:lifecycle-restart";
       const sessionId = "lifecycle-restart-session-id";
       mockConfig(home, store);
-      writeSessionStoreSeed(store, {
-        [sessionKey]: { sessionId, updatedAt: Date.now() },
-      });
+      await seedSession(store, sessionKey, { sessionId });
       let observedAbortReason: unknown;
+      const entered = createDeferredCore();
+      const cleanup = new AbortController();
+      const reason =
+        interruption === "terminal Stop"
+          ? createAgentRunDirectAbortError("rpc")
+          : interruption === "explicit restart"
+            ? createAgentRunRestartAbortError()
+            : undefined;
       vi.mocked(runEmbeddedAgent).mockImplementationOnce(
         async (opts) =>
           await new Promise((resolve) => {
+            entered.resolve();
             const finish = () => {
               observedAbortReason = opts.abortSignal?.reason;
               resolve(createDefaultAgentResult());
@@ -669,966 +1205,453 @@ describe("agentCommand", () => {
           }),
       );
 
-      const command = agentCommandFromIngress(
-        {
-          message: "interrupt this lifecycle run",
-          sessionId,
-          allowModelOverride: false,
-        },
-        runtime,
-      ).catch((error: unknown) => error);
-      await vi.waitFor(() => {
+      const command = runIngress({
+        message: "interrupt this lifecycle run",
+        sessionId,
+        abortSignal: cleanup.signal,
+      }).catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          entered.promise,
+          command.then((result) => {
+            throw new Error("Command settled before embedded entry", { cause: result });
+          }),
+        ]);
         expect(runEmbeddedAgent).toHaveBeenCalledOnce();
-      });
-      await interruptSessionWorkAdmissions({
-        scope: store,
-        identities: [sessionKey, sessionId],
-      });
-      const commandError = await command;
+        await interruptSessionControllerEffects({
+          scope: store,
+          identities: [sessionKey, sessionId],
+          reason,
+        });
+        const commandResult = await command;
+        if (reason) {
+          expect(observedAbortReason).toBe(reason);
+        }
+        expect(isAgentRunDirectAbortReason(observedAbortReason)).toBe(
+          interruption === "terminal Stop",
+        );
+        expect(isAgentRunRestartAbortReason(observedAbortReason)).toBe(
+          interruption === "explicit restart",
+        );
+        expect(isAgentRunRestartAbortReason(commandResult)).toBe(
+          interruption === "explicit restart",
+        );
+      } finally {
+        cleanup.abort(createAgentRunDirectAbortError("rpc"));
+        await command;
+      }
+    },
+  );
 
-      expect(isAgentRunRestartAbortReason(observedAbortReason)).toBe(true);
-      expect(isAgentRunRestartAbortReason(commandError)).toBe(true);
+  it("rejects a stale requested session id after command preparation", async ({ home, store }) => {
+    const sessionKey = "agent:main:subagent:stale-request";
+    mockConfig(home, store);
+    await seedSession(store, sessionKey, { sessionId: "current-session-id" });
+
+    await expect(
+      runIngress({
+        message: "do not enter the replacement session",
+        sessionKey,
+        sessionId: "stale-session-id",
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_WORK_START_CHANGED" });
+    expect(runEmbeddedAgent).not.toHaveBeenCalled();
+  });
+
+  it("persists local overrides", async ({ store, cfg: _cfg }) => {
+    vi.mocked(runEmbeddedAgent).mockResolvedValue(
+      createDefaultAgentResult({
+        payloads: [{ text: "json-reply", mediaUrl: "http://x.test/a.jpg" }],
+        durationMs: 42,
+      }),
+    );
+
+    await runCommand({
+      message: "ping",
+      to: "+1222",
+      accountId: "kev",
+      thinking: "high",
+      verbose: "on",
+      json: true,
+    });
+
+    const saved = readSessionStore<SessionEntry>(store);
+    const entry = expectDefined(Object.values(saved)[0], "Object.values(saved)[0] test invariant");
+    expect(entry).toMatchObject({ thinkingLevel: "high", verboseLevel: "on" });
+    expect(getLastEmbeddedCall()).toMatchObject({
+      thinkLevel: "high",
+      verboseLevel: "on",
+      prompt: "ping",
+      agentAccountId: "kev",
+    });
+
+    const parsed: unknown = JSON.parse(String(vi.mocked(runtime.log).mock.calls.at(-1)?.[0]));
+    expect(parsed).toMatchObject({
+      payloads: [{ text: "json-reply", mediaUrl: "http://x.test/a.jpg" }],
+      meta: { durationMs: 42 },
     });
   });
 
-  it("rejects a stale requested session id after command preparation", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      const sessionKey = "agent:main:subagent:stale-request";
-      mockConfig(home, store);
-      writeSessionStoreSeed(store, {
-        [sessionKey]: { sessionId: "current-session-id", updatedAt: Date.now() },
-      });
+  registerAgentThinkingTests({ withTempHome, mockConfig, getLastEmbeddedCall, runtime });
 
+  it("bypasses ACP sessions for one-shot model runs", async ({ home, store }) => {
+    const sessionKey = "agent:main:main";
+    mockConfig(home, store, { models: {} });
+    await seedSession(store, sessionKey, { sessionId: "acp-backed-session" });
+    const runTurn = vi.fn();
+    acpManagerTesting.setAcpSessionManagerForTests({
+      resolveSessionAsync: vi.fn(async () => ({
+        kind: "ready",
+        sessionKey,
+        meta: {
+          backend: "acpx",
+          agent: "codex",
+          runtimeSessionName: "runtime-1",
+          mode: "persistent",
+          state: "idle",
+          lastActivityAt: Date.now(),
+        },
+      })),
+      runTurn,
+    });
+
+    await runCommand({
+      message: "Reply with exactly OPENCLAW-MODEL-OK",
+      sessionKey,
+      model: "openrouter/auto",
+      modelRun: true,
+      promptMode: "none",
+    });
+
+    expect(runTurn).not.toHaveBeenCalled();
+    expect(getLastEmbeddedCall()).toMatchObject({
+      provider: "openrouter",
+      model: "openrouter/auto",
+      prompt: "Reply with exactly OPENCLAW-MODEL-OK",
+      modelRun: true,
+      promptMode: "none",
+      disableTools: true,
+    });
+  });
+
+  registerAgentReplyPolicyTests({ withTempHome, mockConfig, runtime });
+  registerAgentStoredOverrideTests({
+    withTempHome,
+    mockConfig,
+    mockModelCatalogOnce,
+    expectLastRunProviderModel,
+    expectModelAttempts,
+    runtime,
+  });
+
+  it("does not duplicate agent events from embedded runs", async ({ cfg: _cfg }) => {
+    const assistantEvents: Array<{ runId: string; text?: string }> = [];
+    const stop = onAgentEvent((evt) => {
+      if (evt.stream !== "assistant") {
+        return;
+      }
+      assistantEvents.push({
+        runId: evt.runId,
+        text: typeof evt.data?.text === "string" ? evt.data.text : undefined,
+      });
+    });
+
+    vi.mocked(runEmbeddedAgent).mockImplementationOnce(async (params) => {
+      const runId = params.runId ?? "run";
+      const data = { text: "hello", delta: "hello" };
+      await params.onAgentEvent?.({ stream: "assistant", data });
+      emitAgentEvent({ runId, stream: "assistant", data });
+      return {
+        payloads: [{ text: "hello" }],
+        meta: { agentMeta: { provider: "p", model: "m" } },
+      } as never;
+    });
+
+    await runCommand({ to: "+1555", thinking: "low" });
+    stop();
+
+    const matching = assistantEvents.filter((evt) => evt.text === "hello");
+    expect(matching).toHaveLength(1);
+  });
+
+  it("handles one-off provider/model overrides and validates override values", async ({
+    home,
+    store,
+  }) => {
+    mockConfig(home, store, {
+      models: {
+        "anthropic/claude-opus-4-6": {},
+        "openai/gpt-4.1-mini": {},
+      },
+    });
+
+    await runCommand({
+      message: "use the override",
+      sessionKey: "agent:main:subagent:run-override",
+      provider: "openai",
+      model: "gpt-4.1-mini",
+    });
+
+    expectLastRunProviderModel("openai", "gpt-4.1-mini");
+
+    const saved = readSessionStore<SessionEntry>(store);
+    expect(saved["agent:main:subagent:run-override"]?.providerOverride).toBeUndefined();
+    expect(saved["agent:main:subagent:run-override"]?.modelOverride).toBeUndefined();
+
+    await seedSession(store, "agent:main:subagent:temp-openai-run", {
+      sessionId: "session-temp-openai-run",
+      authProfileOverride: "anthropic:work",
+      authProfileOverrideSource: "user",
+      authProfileOverrideCompactionCount: 2,
+    });
+    vi.mocked(authProfileStoreModule.ensureAuthProfileStore).mockReturnValue({
+      version: 1,
+      profiles: {
+        "anthropic:work": {
+          provider: "anthropic",
+        },
+      },
+    } as never);
+
+    await runCommand({
+      message: "use a different provider once",
+      sessionKey: "agent:main:subagent:temp-openai-run",
+      provider: "openai",
+      model: "gpt-4.1-mini",
+    });
+
+    expectLastRunProviderModel("openai", "gpt-4.1-mini");
+    expect(getLastEmbeddedCall()?.authProfileId).toBeUndefined();
+
+    const savedAuth = readSessionStore<SessionEntry>(store);
+    expect(savedAuth["agent:main:subagent:temp-openai-run"]).toMatchObject({
+      authProfileOverride: "anthropic:work",
+      authProfileOverrideSource: "user",
+      authProfileOverrideCompactionCount: 2,
+    });
+
+    await expect(
+      runCommand({
+        message: "use an invalid override",
+        sessionKey: "agent:main:subagent:invalid-override",
+        provider: "openai\u001b[31m",
+        model: "gpt-4.1-mini",
+      }),
+    ).rejects.toThrow("Provider override contains invalid control characters.");
+
+    const parseModelRefSpy = vi.spyOn(modelSelectionModule, "parseModelRef");
+    parseModelRefSpy.mockImplementationOnce(() => ({
+      provider: "anthropic\u001b[31m",
+      model: "claude-haiku-4-5\u001b[32m",
+    }));
+    mockConfig(home, store, {
+      model: {
+        primary: "openai/gpt-4.1-mini",
+        fallbacks: ["anthropic/claude-haiku-4-5"],
+      },
+      models: {
+        "openai/gpt-4.1-mini": {},
+      },
+      modelPolicy: { allow: ["openai/gpt-4.1-mini"] },
+    });
+    try {
       await expect(
-        agentCommandFromIngress(
-          {
-            message: "do not enter the replacement session",
-            sessionKey,
-            sessionId: "stale-session-id",
-            allowModelOverride: false,
-          },
-          runtime,
-        ),
-      ).rejects.toThrow(`Session "${sessionKey}" changed while starting work. Retry.`);
-      expect(runEmbeddedAgent).not.toHaveBeenCalled();
+        runCommand({
+          message: "use disallowed override",
+          sessionKey: "agent:main:subagent:sanitized-override-error",
+          model: "claude-haiku-4-5",
+        }),
+      ).rejects.toThrow(
+        'Model override "anthropic/claude-haiku-4-5" is not allowed for agent "main" by agents.defaults.modelPolicy.allow. Add "anthropic/claude-haiku-4-5" or "anthropic/*" to agents.defaults.modelPolicy.allow, or remove/empty the list to allow any model.',
+      );
+    } finally {
+      parseModelRefSpy.mockRestore();
+    }
+
+    const legacyCfg = mockConfig(home, store, {
+      model: {
+        primary: "openai/gpt-4.1-mini",
+        fallbacks: ["external/sensitive"],
+      },
+      models: {
+        "openai/gpt-4.1-mini": {},
+      },
     });
+    delete (legacyCfg as { meta?: unknown }).meta;
+    await expect(
+      runCommand({
+        message: "use the configured fallback directly",
+        sessionKey: "agent:main:subagent:legacy-fallback-override",
+        model: "external/sensitive",
+      }),
+    ).rejects.toThrow(
+      'Model override "external/sensitive" is not allowed for agent "main" by agents.defaults.models. Add "external/sensitive" or "external/*" to agents.defaults.modelPolicy.allow, or remove/empty the list to allow any model.',
+    );
   });
 
-  it("uses the selected agent thinkingDefault for fresh ingress runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
+  it("passes routing context to embedded runs", async ({ home, store }) => {
+    mockConfig(home, store, undefined, { ops: {} });
+
+    await runCommand({ agentId: "ops", replyChannel: "slack", thinking: "low" });
+    expectSessionTarget(store, "agent:ops:main");
+    expect(getLastEmbeddedCall()?.messageChannel).toBe("slack");
+    expect(runtime.log).toHaveBeenCalledWith("ok");
+
+    await runCommand({
+      to: "+1555",
+      channel: "whatsapp",
+      thinking: "low",
+      runContext: { messageChannel: "slack", accountId: "acct-2" },
+    });
+    expect(getLastEmbeddedCall()).toMatchObject({
+      messageChannel: "slack",
+      agentAccountId: "acct-2",
+    });
+
+    await expect(runCommand({ agentId: "ghost" })).rejects.toThrow('Unknown agent id "ghost"');
+  });
+
+  it("routes explicit agent recipients through channel session contracts", async ({
+    home,
+    store,
+  }) => {
+    const cfg = mockConfig(home, store, undefined, { ops: {} });
+
+    installThinkingTestProviders([
+      {
+        pluginId: "whatsapp",
+        source: "test",
+        plugin: createOutboundTestPlugin({
+          id: "whatsapp",
+          outbound: createDirectOutboundTestAdapter({ channel: "whatsapp" }),
+          messaging: {
+            resolveOutboundSessionRoute: (params) => {
+              const chatType = params.target.endsWith("@g.us") ? "group" : "direct";
+              return createOutboundSessionRouteFixture({
+                cfg: params.cfg,
+                agentId: params.agentId,
+                channel: "whatsapp",
+                accountId: params.accountId,
+                peer: { kind: chatType, id: params.target },
+                chatType,
+                from: params.target,
+                to: params.target,
+              });
+            },
+          },
+        }),
+      },
+    ]);
+    cfg.session = { ...cfg.session, dmScope: "per-account-channel-peer" };
+    await runCommand({
+      agentId: "ops",
+      channel: "whatsapp",
+      to: "+15551234567",
+      accountId: "work",
+      thinking: "low",
+    });
+    let callArgs = getLastEmbeddedCall();
+    expect(callArgs?.sessionKey).toBe("agent:ops:whatsapp:work:direct:+15551234567");
+
+    await runCommand({
+      agentId: "ops",
+      channel: "whatsapp",
+      to: "120363040000000000@g.us",
+      thinking: "low",
+    });
+    callArgs = getLastEmbeddedCall();
+    expect(callArgs?.sessionKey).toBe("agent:ops:whatsapp:group:120363040000000000@g.us");
+
+    cfg.session = { ...cfg.session, dmScope: "main", mainKey: "work" };
+    await runCommand({ agentId: "ops", channel: "webchat", to: "+15551234567", thinking: "low" });
+    callArgs = getLastEmbeddedCall();
+    expect(callArgs?.sessionKey).toBe("agent:ops:work");
+  });
+
+  it.for(["explicit", "default"] as const)(
+    "routes and reuses keys for the %s agent",
+    async (mode, { home, store }) => {
+      await useRealCommandSessionPersistence();
+      vi.mocked(runEmbeddedAgent).mockImplementation(async ({ sessionId }) =>
+        createDefaultAgentResult({ sessionId }),
+      );
+
+      const explicit = mode === "explicit";
       mockConfig(
         home,
         store,
-        {
-          thinkingDefault: "high",
-        },
-        undefined,
-        [{ id: "main", default: true, thinkingDefault: "off" }],
+        explicit
+          ? undefined
+          : { systemAgent: { agentId: "ops" }, sessionStore: { agentId: "ops" } },
+        { main: {}, ops: {} },
       );
-
-      await agentCommandFromIngress(
-        {
-          message: "ping",
-          agentId: "main",
-          allowModelOverride: false,
-        },
-        runtime,
-      );
-
-      expect(getLastEmbeddedCall()?.thinkLevel).toBe("off");
-    });
-  });
-
-  it("installs a local gateway request scope for embedded agent dispatch", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store);
-      const { getPluginRuntimeGatewayRequestScope } =
-        await import("../plugins/runtime/gateway-request-scope.js");
-      vi.mocked(attemptExecutionRuntime.runAgentAttempt).mockImplementationOnce(async () => {
-        const scope = getPluginRuntimeGatewayRequestScope();
-        expect(scope?.context?.getRuntimeConfig()).toMatchObject({
-          session: { store },
-        });
-        return createDefaultAgentResult();
-      });
-
-      await agentCommand({ message: "ping", agentId: "main" }, runtime);
-
-      expect(getPluginRuntimeGatewayRequestScope()).toBeUndefined();
-    });
-  });
-
-  it("persists local overrides", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store);
-      vi.mocked(runEmbeddedAgent).mockResolvedValue(
-        createDefaultAgentResult({
-          payloads: [{ text: "json-reply", mediaUrl: "http://x.test/a.jpg" }],
-          durationMs: 42,
-        }),
-      );
-
-      await agentCommand(
-        {
-          message: "ping",
-          to: "+1222",
-          accountId: "kev",
-          thinking: "high",
-          verbose: "on",
-          json: true,
-        },
-        runtime,
-      );
-
-      const saved = JSON.parse(fs.readFileSync(store, "utf-8")) as Record<
-        string,
-        { thinkingLevel?: string; verboseLevel?: string }
-      >;
-      const entry = Object.values(saved)[0];
-      expect(entry.thinkingLevel).toBe("high");
-      expect(entry.verboseLevel).toBe("on");
-
-      const callArgs = getLastEmbeddedCall();
-      expect(callArgs?.thinkLevel).toBe("high");
-      expect(callArgs?.verboseLevel).toBe("on");
-      expect(callArgs?.prompt).toBe("ping");
-      expect(callArgs?.agentAccountId).toBe("kev");
-
-      const logCalls = (runtime.log as unknown as MockInstance).mock.calls;
-      const logged = logCalls[logCalls.length - 1]?.[0] as string;
-      const parsed = JSON.parse(logged) as {
-        payloads: Array<{ text: string; mediaUrl?: string | null }>;
-        meta: { durationMs: number };
-      };
-      expect(parsed.payloads[0].text).toBe("json-reply");
-      expect(parsed.payloads[0].mediaUrl).toBe("http://x.test/a.jpg");
-      expect(parsed.meta.durationMs).toBe(42);
-    });
-  });
-
-  it("persists embedded-runner turns to the session transcript", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store);
-      const base = createDefaultAgentResult({ payloads: [{ text: "assistant-visible" }] });
-      vi.mocked(runEmbeddedAgent).mockResolvedValueOnce({
-        ...base,
-        meta: {
-          ...base.meta,
-          executionTrace: { runner: "embedded" },
-        },
-      });
-
-      await agentCommand({ message: "hello from user", agentId: "main" }, runtime);
-
-      expect(vi.mocked(attemptExecutionRuntime.persistCliTurnTranscript)).toHaveBeenCalledTimes(1);
-      const persistArgs = vi.mocked(attemptExecutionRuntime.persistCliTurnTranscript).mock
-        .calls[0]?.[0];
-      expect(persistArgs?.embeddedAssistantGapFill).toBe(true);
-      expect(persistArgs?.body).toBe("hello from user");
-      expect(persistArgs?.result.meta?.executionTrace?.runner).toBe("embedded");
-    });
-  });
-
-  it("gap-fills Telegram-visible embedded replies without a runner trace", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store);
-      const sendMessageTelegram = vi.fn(async () => undefined);
-      const base = createDefaultAgentResult({ payloads: [{ text: "assistant-visible" }] });
-      vi.mocked(runEmbeddedAgent).mockResolvedValueOnce({
-        ...base,
-        meta: {
-          ...base.meta,
-          finalAssistantVisibleText: "assistant-visible",
-        },
-      });
-
-      await agentCommandFromIngress(
-        {
-          message: "call a tool then answer",
-          agentId: "main",
-          to: "+1222",
-          channel: "telegram",
-          messageChannel: "telegram",
-          deliver: true,
-          allowModelOverride: false,
-          sessionEffects: "internal",
-        },
-        runtime,
-        { sendMessageTelegram },
-      );
-
-      expect(sendMessageTelegram).toHaveBeenCalledWith("+1222", "assistant-visible", {
-        verbose: false,
-      });
-      expect(vi.mocked(attemptExecutionRuntime.persistCliTurnTranscript)).toHaveBeenCalledTimes(1);
-      const persistArgs = vi.mocked(attemptExecutionRuntime.persistCliTurnTranscript).mock
-        .calls[0]?.[0];
-      expect(persistArgs?.embeddedAssistantGapFill).toBe(true);
-      expect(persistArgs?.body).toBe("call a tool then answer");
-    });
-  });
-
-  it("passes configured fast mode to embedded runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store, {
-        model: "openai/gpt-5.5",
-        models: {
-          "openai/gpt-5.5": { params: { fastMode: true } },
-        },
-      });
-
-      await agentCommand({ message: "ping", agentId: "main" }, runtime);
-
-      const callArgs = getLastEmbeddedCall();
-      expect(callArgs?.provider).toBe("openai");
-      expect(callArgs?.model).toBe("gpt-5.5");
-      expect(callArgs?.fastMode).toBe(true);
-    });
-  });
-
-  it("does not load the full model catalog for trusted explicit overrides without an allowlist", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store, { models: {} });
-
-      await agentCommand(
-        {
-          message: "ping",
-          to: "+1222",
-          model: "openrouter/auto",
-        },
-        runtime,
-      );
-
-      expect(loadModelCatalog).not.toHaveBeenCalled();
-      expectLastRunProviderModel("openrouter", "openrouter/auto");
-      const thinkingDefaultCall = vi.mocked(modelSelectionModule.resolveThinkingDefault).mock
-        .calls[0]?.[0];
-      expect(thinkingDefaultCall?.provider).toBe("openrouter");
-      expect(thinkingDefaultCall?.model).toBe("openrouter/auto");
-      expect(thinkingDefaultCall?.catalog).toBeUndefined();
-    });
-  });
-
-  it("uses no-tools plain prompt mode for one-shot model runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store, { models: {} });
-
-      await agentCommand(
-        {
-          message: "Reply with exactly OPENCLAW-MODEL-OK",
-          agentId: "main",
-          model: "openrouter/auto",
-          modelRun: true,
-          promptMode: "none",
-        },
-        runtime,
-      );
-
-      const callArgs = getLastEmbeddedCall();
-      expect(callArgs?.provider).toBe("openrouter");
-      expect(callArgs?.model).toBe("openrouter/auto");
-      expect(callArgs?.modelRun).toBe(true);
-      expect(callArgs?.promptMode).toBe("none");
-      expect(callArgs?.disableTools).toBe(true);
-    });
-  });
-
-  it("bypasses ACP sessions for one-shot model runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      const sessionKey = "agent:main:main";
-      mockConfig(home, store, { models: {} });
-      writeSessionStoreSeed(store, {
-        [sessionKey]: {
-          sessionId: "acp-backed-session",
-          updatedAt: Date.now(),
-        },
-      });
-      const runTurn = vi.fn();
-      acpManagerTesting.setAcpSessionManagerForTests({
-        resolveSession: vi.fn(() => ({
-          kind: "ready",
-          sessionKey,
-          meta: {
-            backend: "acpx",
-            agent: "codex",
-            runtimeSessionName: "runtime-1",
-            mode: "persistent",
-            state: "idle",
-            lastActivityAt: Date.now(),
-          },
-        })),
-        runTurn,
-      });
-
-      await agentCommand(
-        {
-          message: "Reply with exactly OPENCLAW-MODEL-OK",
-          sessionKey,
-          model: "openrouter/auto",
-          modelRun: true,
-          promptMode: "none",
-        },
-        runtime,
-      );
-
-      expect(runTurn).not.toHaveBeenCalled();
-      const callArgs = getLastEmbeddedCall();
-      expect(callArgs?.provider).toBe("openrouter");
-      expect(callArgs?.model).toBe("openrouter/auto");
-      expect(callArgs?.prompt).toBe("Reply with exactly OPENCLAW-MODEL-OK");
-      expect(callArgs?.modelRun).toBe(true);
-      expect(callArgs?.promptMode).toBe("none");
-      expect(callArgs?.disableTools).toBe(true);
-    });
-  });
-
-  it("borrows session lookup data without returning cached mutable store objects", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      const sessionKey = "agent:main:cache-borrow";
-      writeSessionStoreSeed(store, {
-        [sessionKey]: {
-          sessionId: "session-cache-borrow",
-          updatedAt: Date.now(),
-          thinkingLevel: "low",
-        },
-        "agent:main:other": {
-          sessionId: "session-other",
-          updatedAt: Date.now(),
-        },
-      });
-      mockConfig(home, store, { models: {} });
-
-      const prepared = await agentCommandTesting.prepareAgentCommandExecution(
-        {
-          message: "prepare only",
-          sessionKey,
-        },
-        runtime,
-      );
-      const cached = loadSessionStore(store, { clone: false });
-
-      expect(prepared.sessionStore).not.toBe(cached);
-      expect(prepared.sessionEntry).not.toBe(cached[sessionKey]);
-      expect(prepared.sessionStore?.[sessionKey]).toBe(prepared.sessionEntry);
-      expect(prepared.sessionStore?.["agent:main:other"]).toBeUndefined();
-    });
-  });
-
-  it("passes resolved session-id resume files to embedded runs", async () => {
-    await withTempHome(async (home) => {
-      const resumeStore = path.join(home, "sessions-resume.json");
-      writeSessionStoreSeed(resumeStore, {
-        foo: {
-          sessionId: "session-123",
-          updatedAt: Date.now(),
-          systemSent: true,
-        },
-      });
-      mockConfig(home, resumeStore);
-
-      await agentCommand(
-        { message: "resume me", sessionId: "session-123", thinking: "low" },
-        runtime,
-      );
-
-      const callArgs = getLastEmbeddedCall();
-      expect(callArgs?.sessionId).toBe("session-123");
-      expect(callArgs?.sessionFile).toContain(
-        `${path.dirname(resumeStore)}${path.sep}agents${path.sep}main${path.sep}sessions${path.sep}session-123.jsonl`,
-      );
-    });
-  });
-
-  it("does not duplicate agent events from embedded runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store);
-
-      const assistantEvents: Array<{ runId: string; text?: string }> = [];
-      const stop = onAgentEvent((evt) => {
-        if (evt.stream !== "assistant") {
-          return;
-        }
-        assistantEvents.push({
-          runId: evt.runId,
-          text: typeof evt.data?.text === "string" ? evt.data.text : undefined,
-        });
-      });
-
-      vi.mocked(runEmbeddedAgent).mockImplementationOnce(async (params) => {
-        const runId = (params as { runId?: string } | undefined)?.runId ?? "run";
-        const data = { text: "hello", delta: "hello" };
-        (
-          params as {
-            onAgentEvent?: (evt: { stream: string; data: Record<string, unknown> }) => void;
-          }
-        ).onAgentEvent?.({ stream: "assistant", data });
-        emitAgentEvent({ runId, stream: "assistant", data });
-        return {
-          payloads: [{ text: "hello" }],
-          meta: { agentMeta: { provider: "p", model: "m" } },
-        } as never;
-      });
-
-      await agentCommand({ message: "hi", to: "+1555", thinking: "low" }, runtime);
-      stop();
-
-      const matching = assistantEvents.filter((evt) => evt.text === "hello");
-      expect(matching).toHaveLength(1);
-    });
-  });
-
-  it("does not publish Codex app-server events from the core command callback", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store);
-
-      const codexEvents: Array<{ runId: string; phase?: string }> = [];
-      const stop = onAgentEvent((evt) => {
-        if (evt.stream !== "codex_app_server.lifecycle") {
-          return;
-        }
-        codexEvents.push({
-          runId: evt.runId,
-          phase: typeof evt.data?.phase === "string" ? evt.data.phase : undefined,
-        });
-      });
-
-      vi.mocked(runEmbeddedAgent).mockImplementationOnce(async (params) => {
-        (
-          params as {
-            onAgentEvent?: (evt: { stream: string; data: Record<string, unknown> }) => void;
-          }
-        ).onAgentEvent?.({
-          stream: "codex_app_server.lifecycle",
-          data: { phase: "startup" },
-        });
-        return {
-          payloads: [{ text: "hello" }],
-          meta: { agentMeta: { provider: "p", model: "m" } },
-        } as never;
-      });
-
-      await agentCommand({ message: "hi", to: "+1555", thinking: "low" }, runtime);
-      stop();
-
-      expect(codexEvents).toHaveLength(0);
-    });
-  });
-
-  it("probes the configured primary first for origin-backed auto session model overrides", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      writeSessionStoreSeed(store, {
-        "agent:main:subagent:test": {
-          sessionId: "session-subagent",
-          updatedAt: Date.now(),
-          providerOverride: "anthropic",
-          modelOverride: "claude-opus-4-6",
-          modelOverrideSource: "auto",
-          modelOverrideFallbackOriginProvider: "openai",
-          modelOverrideFallbackOriginModel: "gpt-4.1-mini",
-        },
-      });
-
-      mockConfig(home, store, {
-        model: {
-          primary: "openai/gpt-4.1-mini",
-          fallbacks: ["openai/gpt-5.4"],
-        },
-        models: {
-          "anthropic/claude-opus-4-6": {},
-          "openai/gpt-4.1-mini": {},
-          "openai/gpt-5.4": {},
-        },
-      });
-
-      mockModelCatalogOnce([
-        { id: "claude-opus-4-6", name: "Opus", provider: "anthropic" },
-        { id: "gpt-4.1-mini", name: "GPT-4.1 Mini", provider: "openai" },
-        { id: "gpt-5.4", name: "GPT-5.2", provider: "openai" },
-      ]);
-      vi.mocked(runEmbeddedAgent)
-        .mockRejectedValueOnce(Object.assign(new Error("rate limited"), { status: 429 }))
-        .mockResolvedValueOnce({
-          payloads: [{ text: "ok" }],
-          meta: {
-            durationMs: 5,
-            agentMeta: { sessionId: "session-subagent", provider: "openai", model: "gpt-5.4" },
-          },
-        });
-
-      await agentCommand(
-        {
-          message: "hi",
-          sessionKey: "agent:main:subagent:test",
-        },
-        runtime,
-      );
-
-      const attempts = vi
-        .mocked(runEmbeddedAgent)
-        .mock.calls.map((call) => ({ provider: call[0]?.provider, model: call[0]?.model }));
-      expect(attempts).toEqual([
-        { provider: "openai", model: "gpt-4.1-mini" },
-        { provider: "openai", model: "gpt-5.4" },
-      ]);
-    });
-  });
-
-  it("clears legacy auto session model overrides without origin metadata", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions-legacy-auto-override.json");
-      writeSessionStoreSeed(store, {
-        "agent:main:subagent:legacy-auto": {
-          sessionId: "session-legacy-auto",
-          updatedAt: Date.now(),
-          providerOverride: "anthropic",
-          modelOverride: "claude-opus-4-6",
-          modelOverrideSource: "auto",
-        },
-      });
-
-      mockConfig(home, store, {
-        model: {
-          primary: "openai/gpt-4.1-mini",
-          fallbacks: ["openai/gpt-5.4"],
-        },
-        models: {
-          "anthropic/claude-opus-4-6": {},
-          "openai/gpt-4.1-mini": {},
-          "openai/gpt-5.4": {},
-        },
-      });
-
-      mockModelCatalogOnce([
-        { id: "claude-opus-4-6", name: "Opus", provider: "anthropic" },
-        { id: "gpt-4.1-mini", name: "GPT-4.1 Mini", provider: "openai" },
-        { id: "gpt-5.4", name: "GPT-5.4", provider: "openai" },
-      ]);
-
-      await agentCommand(
-        {
-          message: "hi",
-          sessionKey: "agent:main:subagent:legacy-auto",
-        },
-        runtime,
-      );
-
-      const attempts = vi
-        .mocked(runEmbeddedAgent)
-        .mock.calls.map((call) => ({ provider: call[0]?.provider, model: call[0]?.model }));
-      expect(attempts).toEqual([{ provider: "openai", model: "gpt-4.1-mini" }]);
-
-      const cleared = readSessionStore<{
-        providerOverride?: string;
-        modelOverride?: string;
-        modelOverrideSource?: string;
-      }>(store);
-      const entry = cleared["agent:main:subagent:legacy-auto"];
-      expect(entry?.providerOverride).toBeUndefined();
-      expect(entry?.modelOverride).toBeUndefined();
-      expect(entry?.modelOverrideSource).toBeUndefined();
-    });
-  });
-
-  it("does not use fallback list for user session model overrides", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions-user-override.json");
-      writeSessionStoreSeed(store, {
-        "agent:main:subagent:user-override": {
-          sessionId: "session-user-override",
-          updatedAt: Date.now(),
-          providerOverride: "ollama",
-          modelOverride: "qwen3.5:27b",
-          modelOverrideSource: "user",
-        },
-      });
-
-      mockConfig(home, store, {
-        model: {
-          primary: "openai/gpt-4.1-mini",
-          fallbacks: ["openai/gpt-5.4"],
-        },
-        models: {
-          "ollama/qwen3.5:27b": {},
-          "openai/gpt-4.1-mini": {},
-          "openai/gpt-5.4": {},
-        },
-      });
-
-      mockModelCatalogOnce([
-        { id: "qwen3.5:27b", name: "Qwen 3.5", provider: "ollama" },
-        { id: "gpt-4.1-mini", name: "GPT-4.1 Mini", provider: "openai" },
-        { id: "gpt-5.4", name: "GPT-5.4", provider: "openai" },
-      ]);
-      vi.mocked(runEmbeddedAgent).mockRejectedValueOnce(new Error("connect ECONNREFUSED"));
-
-      await expect(
-        agentCommand(
-          {
-            message: "hi",
-            sessionKey: "agent:main:subagent:user-override",
-          },
-          runtime,
-        ),
-      ).rejects.toThrow("connect ECONNREFUSED");
-
-      const attempts = vi
-        .mocked(runEmbeddedAgent)
-        .mock.calls.map((call) => ({ provider: call[0]?.provider, model: call[0]?.model }));
-      expect(attempts).toEqual([{ provider: "ollama", model: "qwen3.5:27b" }]);
-    });
-  });
-
-  it("clears disallowed stored override fields", async () => {
-    await withTempHome(async (home) => {
-      const clearStore = path.join(home, "sessions-clear-overrides.json");
-      writeSessionStoreSeed(clearStore, {
-        "agent:main:subagent:clear-overrides": {
-          sessionId: "session-clear-overrides",
-          updatedAt: Date.now(),
-          providerOverride: "anthropic",
-          modelOverride: "claude-opus-4-6",
-          authProfileOverride: "profile-legacy",
-          authProfileOverrideSource: "user",
-          authProfileOverrideCompactionCount: 2,
-          fallbackNoticeSelectedModel: "anthropic/claude-opus-4-6",
-          fallbackNoticeActiveModel: "openai/gpt-4.1-mini",
-          fallbackNoticeReason: "fallback",
-        },
-      });
-
-      mockConfig(home, clearStore, {
-        model: { primary: "openai/gpt-4.1-mini" },
-        models: {
-          "openai/gpt-4.1-mini": {},
-        },
-      });
-
-      mockModelCatalogOnce([
-        { id: "claude-opus-4-6", name: "Opus", provider: "anthropic" },
-        { id: "gpt-4.1-mini", name: "GPT-4.1 Mini", provider: "openai" },
-      ]);
-
-      await runAgentWithSessionKey("agent:main:subagent:clear-overrides");
-
-      expectLastRunProviderModel("openai", "gpt-4.1-mini");
-
-      const cleared = readSessionStore<{
-        providerOverride?: string;
-        modelOverride?: string;
-        authProfileOverride?: string;
-        authProfileOverrideSource?: string;
-        authProfileOverrideCompactionCount?: number;
-        fallbackNoticeSelectedModel?: string;
-        fallbackNoticeActiveModel?: string;
-        fallbackNoticeReason?: string;
-      }>(clearStore);
-      const entry = cleared["agent:main:subagent:clear-overrides"];
-      expect(entry?.providerOverride).toBeUndefined();
-      expect(entry?.modelOverride).toBeUndefined();
-      expect(entry?.authProfileOverride).toBeUndefined();
-      expect(entry?.authProfileOverrideSource).toBeUndefined();
-      expect(entry?.authProfileOverrideCompactionCount).toBeUndefined();
-      expect(entry?.fallbackNoticeSelectedModel).toBeUndefined();
-      expect(entry?.fallbackNoticeActiveModel).toBeUndefined();
-      expect(entry?.fallbackNoticeReason).toBeUndefined();
-    });
-  });
-
-  it("handles one-off provider/model overrides and validates override values", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store, {
-        models: {
-          "anthropic/claude-opus-4-6": {},
-          "openai/gpt-4.1-mini": {},
-        },
-      });
-
-      await agentCommand(
-        {
-          message: "use the override",
-          sessionKey: "agent:main:subagent:run-override",
-          provider: "openai",
-          model: "gpt-4.1-mini",
-        },
-        runtime,
-      );
-
-      expectLastRunProviderModel("openai", "gpt-4.1-mini");
-
-      const saved = readSessionStore<{
-        providerOverride?: string;
-        modelOverride?: string;
-      }>(store);
-      expect(saved["agent:main:subagent:run-override"]?.providerOverride).toBeUndefined();
-      expect(saved["agent:main:subagent:run-override"]?.modelOverride).toBeUndefined();
-
-      writeSessionStoreSeed(store, {
-        "agent:main:subagent:temp-openai-run": {
-          sessionId: "session-temp-openai-run",
-          updatedAt: Date.now(),
-          authProfileOverride: "anthropic:work",
-          authProfileOverrideSource: "user",
-          authProfileOverrideCompactionCount: 2,
-        },
-      });
-      vi.mocked(authProfileStoreModule.ensureAuthProfileStore).mockReturnValue({
-        version: 1,
-        profiles: {
-          "anthropic:work": {
-            provider: "anthropic",
-          },
-        },
-      } as never);
-
-      await agentCommand(
-        {
-          message: "use a different provider once",
-          sessionKey: "agent:main:subagent:temp-openai-run",
-          provider: "openai",
-          model: "gpt-4.1-mini",
-        },
-        runtime,
-      );
-
-      expectLastRunProviderModel("openai", "gpt-4.1-mini");
-      expect(getLastEmbeddedCall()?.authProfileId).toBeUndefined();
-
-      const savedAuth = readSessionStore<{
-        authProfileOverride?: string;
-        authProfileOverrideSource?: string;
-        authProfileOverrideCompactionCount?: number;
-      }>(store);
-      expect(savedAuth["agent:main:subagent:temp-openai-run"]?.authProfileOverride).toBe(
-        "anthropic:work",
-      );
-      expect(savedAuth["agent:main:subagent:temp-openai-run"]?.authProfileOverrideSource).toBe(
-        "user",
-      );
-      expect(
-        savedAuth["agent:main:subagent:temp-openai-run"]?.authProfileOverrideCompactionCount,
-      ).toBe(2);
-
-      await expect(
-        agentCommand(
-          {
-            message: "use an invalid override",
-            sessionKey: "agent:main:subagent:invalid-override",
-            provider: "openai\u001b[31m",
-            model: "gpt-4.1-mini",
-          },
-          runtime,
-        ),
-      ).rejects.toThrow("Provider override contains invalid control characters.");
-
-      const parseModelRefSpy = vi.spyOn(modelSelectionModule, "parseModelRef");
-      parseModelRefSpy.mockImplementationOnce(() => ({
-        provider: "anthropic\u001b[31m",
-        model: "claude-haiku-4-5\u001b[32m",
-      }));
-      mockConfig(home, store, {
-        models: {
-          "openai/gpt-4.1-mini": {},
-        },
-      });
-      try {
-        await expect(
-          agentCommand(
-            {
-              message: "use disallowed override",
-              sessionKey: "agent:main:subagent:sanitized-override-error",
-              model: "claude-haiku-4-5",
-            },
-            runtime,
-          ),
-        ).rejects.toThrow(
-          'Model override "anthropic/claude-haiku-4-5" is not allowed for agent "main".',
-        );
-      } finally {
-        parseModelRefSpy.mockRestore();
+      const agent = explicit ? { agentId: "ops" } : {};
+      if (explicit) {
+        await runCommand({ sessionKey: "agent:ops:incident-42" });
+        expectSessionTarget(store, "agent:ops:incident-42");
       }
-    });
-  });
-
-  it("passes resolved default thinking level to embedded runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store, {
-        model: { primary: "openai/gpt-4.1-mini" },
-        models: {
-          "anthropic/claude-opus-4-6": {},
-          "openai/gpt-4.1-mini": {},
-        },
+      await runCommand({ ...agent, sessionKey: "incident-42" });
+      expect(getLastEmbeddedCall()).toMatchObject({
+        agentId: "ops",
+        sessionKey: "agent:ops:incident-42",
       });
-      mockModelCatalogOnce([
-        {
-          id: "gpt-4.1-mini",
-          name: "GPT-4.1 Mini",
-          provider: "openai",
-          reasoning: true,
-        },
-      ]);
+      for (const sessionKey of ["global", "unknown"]) {
+        await runCommand({ ...agent, sessionKey });
+        const sessionId = expectSessionTarget(store, sessionKey);
+        expectOpsSession(store, sessionKey, sessionId);
+        await runCommand({ message: "again", ...(explicit ? { sessionId } : { sessionKey }) });
+        if (explicit) {
+          expect(getLastEmbeddedCall()).toMatchObject({ agentId: "ops", sessionKey, sessionId });
+        } else {
+          expect(getLastEmbeddedCall()?.sessionId).toBe(sessionId);
+        }
+        expectOpsSession(store, sessionKey, sessionId);
+      }
+    },
+  );
 
-      await agentCommand({ message: "hi", to: "+1555" }, runtime);
+  it("rejects agent-scoped to session selectors that conflict with the requested agent", async ({
+    home,
+    store,
+  }) => {
+    const sessionKey = "agent:main:openclaw-weixin:direct:o9cq802hhmfc@im.wechat";
+    await seedSession(store, sessionKey, { sessionId: "wechat-session" });
+    mockConfig(home, store, undefined, { main: {}, work: {} });
 
-      expect(getLastEmbeddedCall()?.thinkLevel).toBe("low");
-      expectLastRunProviderModel("openai", "gpt-4.1-mini");
-    });
+    await expect(runCommand({ agentId: "work", to: sessionKey })).rejects.toThrow(
+      'Agent id "work" does not match session key agent "main".',
+    );
+    expect(runEmbeddedAgent).not.toHaveBeenCalled();
   });
 
-  it("passes routing context to embedded runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store, undefined, undefined, [{ id: "ops" }]);
-
-      await agentCommand(
-        { message: "hi", agentId: "ops", replyChannel: "slack", thinking: "low" },
-        runtime,
-      );
-      let callArgs = getLastEmbeddedCall();
-      expect(callArgs?.sessionKey).toBe("agent:ops:main");
-      expect(callArgs?.sessionFile).toContain(`${path.sep}agents${path.sep}ops${path.sep}sessions`);
-      expect(callArgs?.messageChannel).toBe("slack");
-      expect(runtime.log).toHaveBeenCalledWith("ok");
-
-      await agentCommand(
-        {
-          message: "hi",
-          to: "+1555",
-          channel: "whatsapp",
-          thinking: "low",
-          runContext: { messageChannel: "slack", accountId: "acct-2" },
-        },
-        runtime,
-      );
-      callArgs = getLastEmbeddedCall();
-      expect(callArgs?.messageChannel).toBe("slack");
-      expect(callArgs?.agentAccountId).toBe("acct-2");
-
-      await expect(agentCommand({ message: "hi", agentId: "ghost" }, runtime)).rejects.toThrow(
-        'Unknown agent id "ghost"',
-      );
+  it("does not forward agent-scoped to session selectors as delivery targets", async ({
+    home,
+    store,
+  }) => {
+    const sessionKey = "agent:main:openclaw-weixin:direct:o9cq802hhmfc@im.wechat";
+    await seedSession(store, sessionKey, {
+      sessionId: "wechat-session",
+      delivery: normalizeSessionDeliveryState({
+        context: { channel: "telegram", to: "+1555" },
+      }),
     });
-  });
+    mockConfig(home, store);
+    installThinkingTestProviders([
+      {
+        pluginId: "telegram",
+        source: "test",
+        plugin: createOutboundTestPlugin({
+          id: "telegram",
+          outbound: createDirectOutboundTestAdapter({ channel: "telegram" }),
+        }),
+      },
+    ]);
+    await runCommand({ to: sessionKey, deliver: true, channel: "telegram" });
 
-  it("uses explicit session keys for embedded runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store, undefined, undefined, [{ id: "main" }, { id: "ops" }]);
-
-      await agentCommand({ message: "hi", sessionKey: "agent:ops:incident-42" }, runtime);
-
-      let callArgs = getLastEmbeddedCall();
-      expect(callArgs?.agentId).toBe("ops");
-      expect(callArgs?.sessionKey).toBe("agent:ops:incident-42");
-      expect(callArgs?.sessionFile).toContain(`${path.sep}agents${path.sep}ops${path.sep}sessions`);
-
-      await agentCommand({ message: "hi", agentId: "ops", sessionKey: "incident-42" }, runtime);
-
-      callArgs = getLastEmbeddedCall();
-      expect(callArgs?.agentId).toBe("ops");
-      expect(callArgs?.sessionKey).toBe("agent:ops:incident-42");
-
-      await agentCommand({ message: "hi", agentId: "ops", sessionKey: "global" }, runtime);
-
-      callArgs = getLastEmbeddedCall();
-      expect(callArgs?.agentId).toBe("ops");
-      expect(callArgs?.sessionKey).toBe("agent:ops:global");
-      expect(callArgs?.sessionFile).toContain(`${path.sep}agents${path.sep}ops${path.sep}sessions`);
-    });
-  });
-
-  it("rejects agent-scoped to session selectors that conflict with the requested agent", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      const sessionKey = "agent:main:openclaw-weixin:direct:o9cq802hhmfc@im.wechat";
-      writeSessionStoreSeed(store, {
-        [sessionKey]: { sessionId: "wechat-session", updatedAt: Date.now() },
-      });
-      mockConfig(home, store, undefined, undefined, [{ id: "main" }, { id: "work" }]);
-
-      await expect(
-        agentCommand({ message: "hi", agentId: "work", to: sessionKey }, runtime),
-      ).rejects.toThrow('Agent id "work" does not match session key agent "main".');
-      expect(runEmbeddedAgent).not.toHaveBeenCalled();
-    });
-  });
-
-  it("does not forward agent-scoped to session selectors as delivery targets", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      const sessionKey = "agent:main:openclaw-weixin:direct:o9cq802hhmfc@im.wechat";
-      writeSessionStoreSeed(store, {
-        [sessionKey]: {
-          sessionId: "wechat-session",
-          updatedAt: Date.now(),
-          lastChannel: "telegram",
-          lastTo: "+1555",
-        },
-      });
-      mockConfig(home, store);
-      installThinkingTestProviders([
-        {
-          pluginId: "telegram",
-          source: "test",
-          plugin: createOutboundTestPlugin({
-            id: "telegram",
-            outbound: createDirectOutboundTestAdapter({ channel: "telegram" }),
-          }),
-        },
-      ]);
-
-      await agentCommand(
-        { message: "hi", to: sessionKey, deliver: true, channel: "telegram" },
-        runtime,
-      );
-
-      const deliveryCall = vi.mocked(deliverAgentCommandResult).mock.calls.at(-1)?.[0] as
-        | { opts?: { to?: string }; sessionEntry?: { lastTo?: string } }
-        | undefined;
-      expect(deliveryCall?.opts?.to).toBeUndefined();
-      expect(deliveryCall?.sessionEntry?.lastTo).toBe("+1555");
-    });
-  });
-
-  it("scopes bare explicit session keys to the default agent for embedded runs", async () => {
-    await withTempHome(async (home) => {
-      const store = path.join(home, "sessions.json");
-      mockConfig(home, store, undefined, undefined, [{ id: "ops", default: true }, { id: "main" }]);
-
-      await agentCommand({ message: "hi", sessionKey: "incident-42" }, runtime);
-
-      let callArgs = getLastEmbeddedCall();
-      expect(callArgs?.agentId).toBe("ops");
-      expect(callArgs?.sessionKey).toBe("agent:ops:incident-42");
-
-      await agentCommand({ message: "hi", sessionKey: "global" }, runtime);
-
-      callArgs = getLastEmbeddedCall();
-      expect(callArgs?.agentId).toBe("ops");
-      expect(callArgs?.sessionKey).toBe("global");
-      expect(callArgs?.sessionFile).toContain(`${path.sep}agents${path.sep}ops${path.sep}sessions`);
-
-      await agentCommand({ message: "hi", sessionKey: "unknown" }, runtime);
-
-      callArgs = getLastEmbeddedCall();
-      expect(callArgs?.agentId).toBe("ops");
-      expect(callArgs?.sessionKey).toBe("unknown");
-      expect(callArgs?.sessionFile).toContain(`${path.sep}agents${path.sep}ops${path.sep}sessions`);
-    });
+    const deliveryCall = vi.mocked(deliverAgentCommandResult).mock.calls.at(-1)?.[0] as
+      | { opts?: { to?: string }; sessionEntry?: Pick<SessionEntry, "delivery"> }
+      | undefined;
+    expect(deliveryCall?.opts?.to).toBeUndefined();
+    expect(deliveryContextFromSession(deliveryCall?.sessionEntry)?.to).toBe("+1555");
   });
 });

@@ -1,85 +1,106 @@
-// Model Catalog Core tests cover configured model refs behavior.
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import {
+  type ConfiguredModelRef,
   collectConfiguredModelRefs,
   collectConfiguredModelRefValues,
-  extractProviderFromModelRef,
+  listModelRefsFromConfigValue as listRefs,
 } from "./configured-model-refs.js";
 
-describe("configured model refs", () => {
-  it("collects agent, hook, message, and channel model refs with config paths", () => {
-    expect(
-      collectConfiguredModelRefs({
-        agents: {
-          defaults: {
-            model: { primary: "openai/gpt-5.5", fallbacks: ["anthropic/claude-sonnet-4-6"] },
-            utilityModel: "google/gemini-3.1-flash-lite-preview",
-            compaction: { memoryFlush: { model: "openai/gpt-5.5-mini" } },
-          },
-          list: [
-            {
-              id: "custom",
-              model: "xai/grok-4-fast",
-              utilityModel: "openai/gpt-5.5-nano",
-            },
-          ],
+function ref(path: string, value: string, kind: ConfiguredModelRef["kind"] = "selector") {
+  return { path, value, kind };
+}
+
+function nested(path: string, value: unknown) {
+  return path
+    .split(".")
+    .reduceRight<unknown>((child, key) => (key === "0" ? [child] : { [key]: child }), value);
+}
+
+it("collects string Decision roles without changing profile suffixes", () => {
+  expect(
+    collectConfiguredModelRefs({
+      agents: {
+        defaults: { decisionModel: "p/decision@p:key" },
+        entries: {
+          worker: { decisionModel: "fixture/other" },
+          disabled: { decisionModel: "" },
+          invalid: { decisionModel: { primary: "fixture/not-a-selector" } },
         },
-        hooks: {
-          mappings: [{ model: "openai/gpt-5.5-nano" }],
-        },
-        messages: {
-          tts: { summaryModel: "openai/gpt-5.5-mini" },
-        },
-        channels: {
-          modelByChannel: {
-            discord: {
-              guild: "anthropic/claude-opus-4-8",
-            },
-          },
-        },
-      }),
-    ).toEqual([
-      { path: "agents.defaults.model.primary", value: "openai/gpt-5.5" },
-      { path: "agents.defaults.model.fallbacks.0", value: "anthropic/claude-sonnet-4-6" },
-      {
-        path: "agents.defaults.utilityModel",
-        value: "google/gemini-3.1-flash-lite-preview",
       },
-      { path: "agents.defaults.compaction.memoryFlush.model", value: "openai/gpt-5.5-mini" },
-      { path: "agents.list.0.model", value: "xai/grok-4-fast" },
-      { path: "agents.list.0.utilityModel", value: "openai/gpt-5.5-nano" },
-      { path: "channels.modelByChannel.discord.guild", value: "anthropic/claude-opus-4-8" },
-      { path: "hooks.mappings.0.model", value: "openai/gpt-5.5-nano" },
-      { path: "messages.tts.summaryModel", value: "openai/gpt-5.5-mini" },
-    ]);
-  });
-
-  it("can exclude channel model overrides from configured refs", () => {
-    expect(
-      collectConfiguredModelRefValues(
-        {
-          agents: { defaults: { model: "openai/gpt-5.5" } },
-          channels: { modelByChannel: { discord: { guild: "anthropic/claude-sonnet-4-6" } } },
-        },
-        { includeChannelModelOverrides: false },
-      ),
-    ).toEqual(["openai/gpt-5.5"]);
-  });
-
-  it("ignores array-shaped malformed records", () => {
-    expect(
-      collectConfiguredModelRefs({
-        agents: {
-          defaults: {
-            models: ["openai/gpt-5.5"],
-          },
-        },
-      }),
-    ).toEqual([]);
-  });
-
-  it("extracts normalized providers from provider-prefixed refs", () => {
-    expect(extractProviderFromModelRef(" OpenAI/gpt-5.5 ")).toBe("openai");
-    expect(extractProviderFromModelRef("gpt-5.5")).toBeNull();
-  });
+      channels: { modelByChannel: { fixture: { decisionModel: "fixture/chat@profile" } } },
+    }),
+  ).toEqual([
+    { ...ref("agents.defaults.decisionModel", "p/decision@p:key"), capability: "decision" },
+    { ...ref("agents.entries.worker.decisionModel", "fixture/other"), capability: "decision" },
+    ref("channels.modelByChannel.fixture.decisionModel", "fixture/chat@profile"),
+  ]);
 });
+
+it("lists raw refs from one model selector without normalizing them", () => {
+  expect(listRefs("  p/model  ")).toEqual(["  p/model  "]);
+  const selector = Object.freeze({
+    primary: " p/main ",
+    fallbacks: Object.freeze(["", "p/fallback", 42, "p/fallback"]),
+  });
+  expect(listRefs(selector)).toEqual([" p/main ", "", "p/fallback", "p/fallback"]);
+  expect(collectConfiguredModelRefs({ agents: { defaults: { model: selector } } })).toEqual([
+    ref("agents.defaults.model.primary", "p/main"),
+    ref("agents.defaults.model.fallbacks.1", "p/fallback"),
+    ref("agents.defaults.model.fallbacks.3", "p/fallback"),
+  ]);
+  expect(listRefs(["openai/gpt-5.5"])).toEqual([]);
+  expect(listRefs({ primary: 42, fallbacks: "openai/gpt-5.5" })).toEqual([]);
+});
+
+it("can exclude channel model overrides from configured refs", () => {
+  expect(
+    collectConfiguredModelRefValues(
+      {
+        agents: { defaults: { model: "p/chat" } },
+        channels: {
+          modelByChannel: { discord: { guild: "p/channel" } },
+          discord: { voice: { tts: { summaryModel: "discord-tts/model" } } },
+        },
+      },
+      { includeChannelModelOverrides: false },
+    ),
+  ).toEqual(["p/chat", "discord-tts/model"]);
+});
+
+it("collects media refs in capability order", () => {
+  const media = ["image", "audio", "video"];
+  const config = nested(
+    "tools.media",
+    Object.fromEntries(media.map((kind) => [kind, { preferredModel: `p/${kind}` }])),
+  );
+  expect(collectConfiguredModelRefs(config)).toEqual(
+    media.map((kind) => ref(`tools.media.${kind}.preferredModel`, `p/${kind}`, "literal")),
+  );
+});
+
+it.each<[string]>([
+  ["agents.defaults.utilityModel"],
+  ["agents.entries.custom.model"],
+  ["agents.entries.custom.utilityModel"],
+  ["channels.modelByChannel.discord.guild"],
+  ["hooks.mappings.0.model"],
+  ["tts.summaryModel"],
+  ["agents.list.0.tools.exec.reviewer.model"],
+  ["agents.entries.worker.tts.summaryModel"],
+  ["channels.discord.accounts.work.voice.tts.summaryModel"],
+])("collects %s with its field-owned syntax", (path) => {
+  expect(collectConfiguredModelRefs(nested(path, "p/model"))).toEqual([ref(path, "p/model")]);
+});
+
+it.each(["image", "video", "music"])(
+  "marks mediaModels.%s refs as media generation selections",
+  (kind) => {
+    const path = `agents.defaults.mediaModels.${kind}`;
+    expect(
+      collectConfiguredModelRefs(nested(path, { primary: "p/a", fallbacks: ["p/b"] })),
+    ).toEqual([
+      { ...ref(`${path}.primary`, "p/a", "literal"), capability: "media" },
+      { ...ref(`${path}.fallbacks.0`, "p/b", "literal"), capability: "media" },
+    ]);
+  },
+);

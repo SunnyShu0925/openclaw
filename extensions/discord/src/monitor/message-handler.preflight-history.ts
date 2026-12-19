@@ -1,24 +1,31 @@
-// Discord plugin module implements message handler.preflight history behavior.
-import type { HistoryEntry } from "openclaw/plugin-sdk/reply-history";
-import { resolveTimestampMs } from "./format.js";
+import { parseDateStringTimestampMs } from "openclaw/plugin-sdk/number-runtime";
+import {
+  createDiscordHistorySenderProvenance,
+  resolveDiscordHistoryMediaIds,
+  type DiscordHistoryEntry,
+} from "./message-handler.history.js";
 import type { DiscordMessagePreflightContext } from "./message-handler.preflight.types.js";
-import { resolveDiscordMessageText } from "./message-utils.js";
+import { formatDiscordMessageHistoryText } from "./message-text.js";
+import type { DiscordSenderIdentity } from "./sender-identity.js";
 
 export function buildDiscordPreflightHistoryEntry(params: {
   isGuildMessage: boolean;
   historyLimit: number;
   message: DiscordMessagePreflightContext["message"];
+  messageText: string;
   senderLabel: string;
-}): HistoryEntry | undefined {
-  const textForHistory = resolveDiscordMessageText(params.message, {
-    includeForwarded: true,
-  });
+  sender: Pick<DiscordSenderIdentity, "id" | "name" | "tag">;
+  memberRoleIds: readonly string[];
+}): DiscordHistoryEntry | undefined {
+  const textForHistory = formatDiscordMessageHistoryText(params.message, params.messageText);
   return params.isGuildMessage && params.historyLimit > 0 && textForHistory
     ? {
         sender: params.senderLabel,
         body: textForHistory,
-        timestamp: resolveTimestampMs(params.message.timestamp),
+        timestamp: parseDateStringTimestampMs(params.message.timestamp),
         messageId: params.message.id,
+        mediaIds: resolveDiscordHistoryMediaIds(params.message),
+        senderProvenance: createDiscordHistorySenderProvenance(params),
       }
     : undefined;
 }

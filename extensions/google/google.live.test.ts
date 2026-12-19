@@ -1,13 +1,31 @@
-import { resolveFfmpegBin } from "openclaw/plugin-sdk/media-runtime";
-// Google tests cover google plugin behavior.
+import { toErrorObject as toLintErrorObject } from "openclaw/plugin-sdk/error-runtime";
 import {
+  completeSimple,
+  type Model,
+  type ProviderContext,
+  type ProviderModel,
+  type ProviderStreamFunction,
+  type SimpleStreamOptions,
+} from "openclaw/plugin-sdk/llm";
+import {
+  createCapturedPluginRegistration,
   registerProviderPlugin,
   requireRegisteredProvider,
 } from "openclaw/plugin-sdk/plugin-test-runtime";
 import { normalizeTranscriptForMatch } from "openclaw/plugin-sdk/provider-test-contracts";
-import { isLiveTestEnabled } from "openclaw/plugin-sdk/test-env";
+import type { RealtimeVoiceBridge } from "openclaw/plugin-sdk/realtime-voice";
+import { isLiveTestEnabled } from "openclaw/plugin-sdk/test-live";
 import { describe, expect, it } from "vitest";
+import { hasTrustedFfmpegForLiveVoiceNote } from "../test-support/generation-live-test-helpers.js";
+import { createLiveValueTool } from "../test-support/live-value-tool.test-support.js";
+import {
+  makeTextToolResult,
+  makeUserMessage,
+} from "../test-support/message-fixtures.test-support.js";
+import { RED_H264_VIDEO_BASE64 as GOOGLE_LIVE_RED_VIDEO_BASE64 } from "../test-support/native-video-fixture.test-support.js";
 import plugin from "./index.js";
+import { loadGoogleLiveCatalog } from "./provider-catalog-runtime.js";
+import { buildGoogleRealtimeVoiceProvider } from "./realtime-voice-provider.js";
 import { createGeminiWebSearchProvider } from "./src/gemini-web-search-provider.js";
 
 const GOOGLE_API_KEY =
@@ -50,18 +68,31 @@ function isTransientGeminiSearchError(error: unknown): boolean {
   return message.includes("timeout") || message.includes("aborted");
 }
 
-function hasTrustedFfmpegForLiveVoiceNote(): boolean {
-  try {
-    resolveFfmpegBin();
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes("ffmpeg not found in trusted system directories")) {
-      console.warn("[google:live] skip voice-note transcode: ffmpeg unavailable");
-      return false;
+async function waitForGoogleLive(
+  label: string,
+  predicate: () => boolean,
+  timeoutMs = 45_000,
+  describeState?: () => unknown,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      const state = describeState?.();
+      throw new Error(
+        `Google live timeout waiting for ${label}${state === undefined ? "" : ` (${JSON.stringify(state)})`}`,
+      );
     }
-    throw error;
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
   }
+}
+
+function shortGoogleLiveError(error: Error): string {
+  return error.message
+    .replace(/https?:\/\/\S+/giu, "<url>")
+    .replace(/\b[A-Za-z0-9_-]{24,}\b/gu, "<id>")
+    .slice(0, 200);
 }
 
 const registerGooglePlugin = () =>
@@ -71,7 +102,197 @@ const registerGooglePlugin = () =>
     name: "Google Provider",
   });
 
+function registerGoogleRealtimeVoiceProvider() {
+  const captured = createCapturedPluginRegistration({
+    id: "google",
+    name: "Google Provider",
+    source: "test",
+  });
+  plugin.register(captured.api);
+  return requireRegisteredProvider(captured.realtimeVoiceProviders, "google");
+}
+
 describeLive("google plugin live", () => {
+  it.each(["gemini-4-carbon", "gemini-3.8-flash", "gemini-3.5-flash-lite"])(
+    "discovers and completes through %s",
+    async (modelId) => {
+      const { provider } = await loadGoogleLiveCatalog({
+        apiKey: "GEMINI_API_KEY",
+        discoveryApiKey: GOOGLE_API_KEY,
+      });
+      const definition = provider.models.find((model) => model.id === modelId);
+      expect(definition, `${modelId} missing from Google models.list`).toBeDefined();
+
+      const response = await completeSimple(
+        {
+          ...definition!,
+          provider: "google",
+          baseUrl: provider.baseUrl,
+          api: "google-generative-ai",
+        } as Model<"google-generative-ai">,
+        {
+          messages: [makeUserMessage("Reply with exactly: OpenClaw live catalog OK", Date.now())],
+        },
+        { apiKey: GOOGLE_API_KEY, maxTokens: 64 },
+      );
+
+      expect(response.stopReason, response.errorMessage).not.toBe("error");
+      expect(response.content.some((block) => block.type === "text" && block.text.trim())).toBe(
+        true,
+      );
+    },
+    90_000,
+  );
+
+  it("completes a Gemini 4 tool-call round trip with unsigned replay through the registered transport", async () => {
+    const { provider: catalog } = await loadGoogleLiveCatalog({
+      apiKey: "GEMINI_API_KEY",
+      discoveryApiKey: GOOGLE_API_KEY,
+    });
+    const definition = catalog.models.find((model) => model.id === "gemini-4-carbon");
+    expect(definition, "gemini-4-carbon missing from Google models.list").toBeDefined();
+    const model = {
+      ...definition!,
+      provider: "google",
+      baseUrl: catalog.baseUrl,
+      api: "google-generative-ai",
+    } as ProviderModel<"google-generative-ai">;
+    const { providers } = await registerGooglePlugin();
+    const provider = requireRegisteredProvider(providers, "google");
+    const streamFn = provider.createStreamFn?.({
+      provider: "google",
+      modelId: model.id,
+      model: model as never,
+    }) as
+      | ProviderStreamFunction<
+          "google-generative-ai",
+          SimpleStreamOptions & { toolChoice: "required" | "none" }
+        >
+      | undefined;
+    if (!streamFn) {
+      throw new Error("registered Google provider did not create its chat transport");
+    }
+    const tool = createLiveValueTool("live_echo");
+    const userPrompt = makeUserMessage(
+      "Call live_echo with value carbon. Do not answer directly.",
+      Date.now(),
+    );
+    const firstStream = await Promise.resolve(
+      streamFn(
+        model,
+        { messages: [userPrompt], tools: [tool] },
+        { apiKey: GOOGLE_API_KEY, reasoning: "low", maxTokens: 2048, toolChoice: "required" },
+      ),
+    );
+    const first = await firstStream.result();
+    expect(first.stopReason, first.errorMessage).toBe("toolUse");
+    const call = first.content.find((block) => block.type === "toolCall");
+    if (!call || call.type !== "toolCall") {
+      throw new Error("Gemini 4 did not return the requested tool call");
+    }
+    expect(call.name).toBe("live_echo");
+    expect(call.arguments).toEqual({ value: "carbon" });
+    expect(call.thoughtSignature).toBeTruthy();
+
+    const unsignedCall = {
+      type: "toolCall" as const,
+      id: call.id,
+      name: call.name,
+      arguments: call.arguments,
+    };
+    const secondStream = await Promise.resolve(
+      streamFn(
+        model,
+        {
+          messages: [
+            userPrompt,
+            { ...first, content: [unsignedCall] },
+            makeTextToolResult(call.id, call.name, "carbon", false, Date.now()),
+            { role: "user", content: "Reply with exactly: carbon", timestamp: Date.now() },
+          ],
+          tools: [tool],
+        },
+        { apiKey: GOOGLE_API_KEY, reasoning: "low", maxTokens: 2048, toolChoice: "none" },
+      ),
+    );
+    const second = await secondStream.result();
+    expect(second.stopReason, second.errorMessage).toBe("stop");
+    const answer = second.content
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join(" ")
+      .trim();
+    expect(answer).toMatch(/^carbon[.!]?$/iu);
+  }, 180_000);
+
+  it("understands native video through the registered Google chat transport", async () => {
+    const { provider: catalog } = await loadGoogleLiveCatalog({
+      apiKey: "GEMINI_API_KEY",
+      discoveryApiKey: GOOGLE_API_KEY,
+    });
+    const definition = catalog.models.find((candidate) => candidate.id === "gemini-3.5-flash-lite");
+    expect(definition, "gemini-3.5-flash-lite missing from Google models.list").toBeDefined();
+    expect(definition?.input).toContain("video");
+
+    const catalogModel = {
+      ...definition!,
+      provider: "google",
+      baseUrl: catalog.baseUrl,
+      api: "google-generative-ai",
+    } as ProviderModel<"google-generative-ai">;
+    const { providers } = await registerGooglePlugin();
+    const provider = requireRegisteredProvider(providers, "google");
+    const model = provider.normalizeResolvedModel?.({
+      provider: "google",
+      modelId: catalogModel.id,
+      model: catalogModel,
+    } as never) as ProviderModel<"google-generative-ai"> | undefined;
+    expect(model?.input).toContain("video");
+    if (!model) {
+      throw new Error("registered Google provider did not prepare its native video model");
+    }
+
+    const registeredStream = provider.createStreamFn?.({
+      provider: "google",
+      modelId: model.id,
+      model: model as never,
+    });
+    const streamFn = registeredStream as ProviderStreamFunction<"google-generative-ai"> | undefined;
+    if (!streamFn) {
+      throw new Error("registered Google provider did not create its native chat transport");
+    }
+    const context: ProviderContext = {
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "What single color fills this video? Reply with exactly RED, BLUE, or GREEN.",
+            },
+            {
+              type: "video",
+              mimeType: "video/mp4",
+              data: GOOGLE_LIVE_RED_VIDEO_BASE64,
+            },
+          ],
+          timestamp: Date.now(),
+        },
+      ],
+    };
+
+    const stream = await Promise.resolve(
+      streamFn(model, context, { apiKey: GOOGLE_API_KEY, maxTokens: 16 }),
+    );
+    const response = await stream.result();
+    expect(response.stopReason, response.errorMessage).not.toBe("error");
+    const answer = response.content
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join(" ");
+    expect(answer).toMatch(/\bRED\b/iu);
+  }, 90_000);
+
   it("synthesizes speech through the registered provider", async () => {
     const { speechProviders } = await registerGooglePlugin();
     const provider = requireRegisteredProvider(speechProviders, "google");
@@ -90,7 +311,7 @@ describeLive("google plugin live", () => {
   }, 120_000);
 
   it("transcodes speech to Opus for voice-note targets", async () => {
-    if (!hasTrustedFfmpegForLiveVoiceNote()) {
+    if (!hasTrustedFfmpegForLiveVoiceNote("google")) {
       return;
     }
 
@@ -138,36 +359,219 @@ describeLive("google plugin live", () => {
     expect(normalized).toContain("pineapple");
   }, 180_000);
 
-  it("runs Gemini web search through the registered provider tool", async () => {
-    const provider = createGeminiWebSearchProvider();
-    const tool = provider.createTool?.({
-      config: {},
-      searchConfig: { gemini: { apiKey: GOOGLE_API_KEY }, cacheTtlMinutes: 0, timeoutSeconds: 90 },
-    } as never);
+  it("talks back when ready owns the realtime session", async () => {
+    const provider = buildGoogleRealtimeVoiceProvider();
+    const finalAssistantTranscripts: string[] = [];
+    const errors: Error[] = [];
+    const closeReasons: string[] = [];
+    const eventTypeCounts = new Map<string, number>();
+    let outputAudioBytes = 0;
+    let assistantPartialCount = 0;
+    let lastAssistantOutputAt = 0;
+    let readyCount = 0;
+    const bridge: RealtimeVoiceBridge = provider.createBridge({
+      providerConfig: { apiKey: GOOGLE_API_KEY },
+      instructions: "Reply briefly and plainly.",
+      onAudio: (audio) => {
+        outputAudioBytes += audio.byteLength;
+        lastAssistantOutputAt = Date.now();
+      },
+      onClearAudio: () => {},
+      onTranscript: (role, text, isFinal) => {
+        if (role !== "assistant") {
+          return;
+        }
+        if (isFinal) {
+          finalAssistantTranscripts.push(text);
+        } else {
+          assistantPartialCount += 1;
+        }
+        lastAssistantOutputAt = Date.now();
+      },
+      onEvent: (event) => {
+        eventTypeCounts.set(event.type, (eventTypeCounts.get(event.type) ?? 0) + 1);
+      },
+      onReady: () => {
+        readyCount += 1;
+        bridge.triggerGreeting?.("Reply with exactly: OpenClaw Google realtime ready.");
+      },
+      onError: (error) => errors.push(error),
+      onClose: (reason) => closeReasons.push(reason),
+    });
+    const describeState = () => ({
+      readyCount,
+      connected: bridge.isConnected(),
+      outputAudioBytes,
+      assistantPartialCount,
+      assistantIdleMs: lastAssistantOutputAt === 0 ? 0 : Date.now() - lastAssistantOutputAt,
+      assistantFinalCount: finalAssistantTranscripts.length,
+      errors: errors.map(shortGoogleLiveError),
+      closeReasons,
+      eventTypeCounts: Object.fromEntries(
+        [...eventTypeCounts.entries()].toSorted(([left], [right]) => left.localeCompare(right)),
+      ),
+    });
 
-    let result: { provider?: string; content?: unknown; citations?: unknown } | undefined;
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        result = await tool?.execute({ query: "OpenClaw GitHub", count: 1 });
-        lastError = undefined;
-        break;
-      } catch (error) {
-        lastError = error;
-        if (!isTransientGeminiSearchError(error) || attempt === 1) {
-          throw error;
+    try {
+      await bridge.connect();
+      await waitForGoogleLive(
+        "assistant response drain",
+        () =>
+          outputAudioBytes > 0 &&
+          assistantPartialCount > 0 &&
+          Date.now() - lastAssistantOutputAt >= 1_000,
+        45_000,
+        describeState,
+      );
+      expect(readyCount).toBe(1);
+      expect(bridge.isConnected()).toBe(true);
+      expect(outputAudioBytes).toBeGreaterThan(0);
+      expect(assistantPartialCount).toBeGreaterThan(0);
+      expect(errors).toStrictEqual([]);
+    } finally {
+      await bridge.close();
+    }
+
+    await waitForGoogleLive(
+      "final transcript and clean close",
+      () => finalAssistantTranscripts.length > 0 && closeReasons.length === 1,
+      5_000,
+      describeState,
+    );
+    expect(finalAssistantTranscripts.some((text) => text.trim().length > 0)).toBe(true);
+    expect(closeReasons).toEqual(["completed"]);
+  }, 120_000);
+
+  it("delivers a queued prompt through the registered lazy realtime bridge", async () => {
+    const provider = registerGoogleRealtimeVoiceProvider();
+    const finalAssistantTranscripts: string[] = [];
+    const errors: Error[] = [];
+    const closeReasons: string[] = [];
+    let outputAudioBytes = 0;
+    let assistantPartialCount = 0;
+    let lastAssistantOutputAt = 0;
+    let readyCount = 0;
+    const bridge: RealtimeVoiceBridge = provider.createBridge({
+      providerConfig: { apiKey: GOOGLE_API_KEY },
+      instructions: "Reply briefly and plainly.",
+      onAudio: (audio) => {
+        outputAudioBytes += audio.byteLength;
+        lastAssistantOutputAt = Date.now();
+      },
+      onClearAudio: () => {},
+      onTranscript: (role, text, isFinal) => {
+        if (role !== "assistant") {
+          return;
+        }
+        if (isFinal) {
+          finalAssistantTranscripts.push(text);
+        } else {
+          assistantPartialCount += 1;
+        }
+        lastAssistantOutputAt = Date.now();
+      },
+      onReady: () => {
+        readyCount += 1;
+      },
+      onError: (error) => errors.push(error),
+      onClose: (reason) => closeReasons.push(reason),
+    });
+    const describeState = () => ({
+      readyCount,
+      connected: bridge.isConnected(),
+      outputAudioBytes,
+      assistantPartialCount,
+      assistantIdleMs: lastAssistantOutputAt === 0 ? 0 : Date.now() - lastAssistantOutputAt,
+      assistantFinalCount: finalAssistantTranscripts.length,
+      errors: errors.map(shortGoogleLiveError),
+      closeReasons,
+    });
+
+    bridge.sendUserMessage?.("Reply with exactly: OpenClaw lazy bridge ready.");
+    try {
+      await bridge.connect();
+      await waitForGoogleLive(
+        "queued assistant response drain",
+        () =>
+          outputAudioBytes > 0 &&
+          assistantPartialCount > 0 &&
+          Date.now() - lastAssistantOutputAt >= 1_000,
+        45_000,
+        describeState,
+      );
+      expect(readyCount).toBe(1);
+      expect(bridge.isConnected()).toBe(true);
+      expect(outputAudioBytes).toBeGreaterThan(0);
+      expect(assistantPartialCount).toBeGreaterThan(0);
+      expect(errors).toStrictEqual([]);
+    } finally {
+      await bridge.close();
+      await bridge.close();
+    }
+
+    await waitForGoogleLive(
+      "queued final transcript and clean close",
+      () => finalAssistantTranscripts.length > 0 && closeReasons.length === 1,
+      5_000,
+      describeState,
+    );
+    expect(
+      finalAssistantTranscripts.some((text) => {
+        const normalized = normalizeTranscriptForMatch(text);
+        return (
+          normalized.includes("openclaw") &&
+          normalized.includes("lazy") &&
+          normalized.includes("bridge")
+        );
+      }),
+    ).toBe(true);
+    expect(closeReasons).toEqual(["completed"]);
+  }, 120_000);
+
+  it.each([undefined, "gemini-3.5-flash"])(
+    "runs Gemini web search with model %j",
+    async (model) => {
+      const provider = createGeminiWebSearchProvider();
+      const tool = provider.createTool?.({
+        config: {
+          plugins: {
+            entries: {
+              google: { config: { webSearch: { apiKey: GOOGLE_API_KEY, model } } },
+            },
+          },
+        },
+        searchConfig: { provider: "gemini", cacheTtlMinutes: 0, timeoutSeconds: 90 },
+      } as never);
+
+      let result:
+        | { provider?: string; model?: string; content?: unknown; citations?: unknown }
+        | undefined;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          result = await tool?.execute({ query: "OpenClaw GitHub", count: 1 });
+          lastError = undefined;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (!isTransientGeminiSearchError(error) || attempt === 1) {
+            throw error;
+          }
         }
       }
-    }
-    if (lastError) {
-      throw toLintErrorObject(lastError, "Non-Error thrown");
-    }
+      if (lastError) {
+        throw toLintErrorObject(lastError, "Non-Error thrown");
+      }
 
-    expect(result?.provider).toBe("gemini");
-    expect(typeof result?.content).toBe("string");
-    expect((result!.content as string).length).toBeGreaterThan(20);
-    expect(Array.isArray(result?.citations)).toBe(true);
-  }, 120_000);
+      expect(result?.provider).toBe("gemini");
+      expect(result?.model).toBe(model ?? "gemini-3.6-flash");
+      expect(typeof result?.content).toBe("string");
+      expect((result!.content as string).length).toBeGreaterThan(20);
+      expect(Array.isArray(result?.citations)).toBe(true);
+      expect((result!.citations as unknown[]).length).toBeGreaterThan(0);
+    },
+    120_000,
+  );
 
   it("runs Gemini web search through the Google model provider config fallback", async () => {
     await withGoogleApiEnvUnset(async () => {
@@ -190,6 +594,7 @@ describeLive("google plugin live", () => {
       expect(process.env.GEMINI_API_KEY).toBeUndefined();
       expect(process.env.GOOGLE_API_KEY).toBeUndefined();
       expect(result?.provider).toBe("gemini");
+      expect(result?.model).toBe("gemini-3.6-flash");
       expect(typeof result?.content).toBe("string");
       expect((result!.content as string).length).toBeGreaterThan(20);
       expect(Array.isArray(result?.citations)).toBe(true);
@@ -197,17 +602,3 @@ describeLive("google plugin live", () => {
     });
   }, 120_000);
 });
-
-function toLintErrorObject(value: unknown, fallbackMessage: string): Error {
-  if (value instanceof Error) {
-    return value;
-  }
-  if (typeof value === "string") {
-    return new Error(value);
-  }
-  const error = new Error(fallbackMessage, { cause: value });
-  if ((typeof value === "object" && value !== null) || typeof value === "function") {
-    Object.assign(error, value);
-  }
-  return error;
-}

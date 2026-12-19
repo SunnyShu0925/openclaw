@@ -1,7 +1,29 @@
-// Handles TUI input submission and command dispatch.
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import type {
+  TuiChatSubmitAdmission,
+  TuiChatSubmitBlock,
+  TuiChatSubmitSnapshot,
+  TuiEditorSubmit,
+} from "./tui-submit-state.js";
 
 export type TuiSubmitAction = "local shell" | "command" | "message";
+
+function isBrowserSetupInput(text: string): boolean {
+  return /^\/browser-setup(?:\s|$)/i.test(text.trimStart());
+}
+
+function resolveEditorSubmitAction(text: string): TuiSubmitAction {
+  if (isBrowserSetupInput(text)) {
+    return "command";
+  }
+  if (text.includes("\n")) {
+    return "message";
+  }
+  if (text.startsWith("!") && text.trimEnd() !== "!") {
+    return "local shell";
+  }
+  return text.trimStart().startsWith("/") ? "command" : "message";
+}
 
 function runSubmitAction(
   action: TuiSubmitAction,
@@ -19,80 +41,90 @@ function runSubmitAction(
 
 export function createEditorSubmitHandler(params: {
   editor: {
+    getText?: () => string;
+    getExpandedText: () => string;
     setText: (value: string) => void;
     addToHistory: (value: string) => void;
   };
-  handleCommand: (value: string) => Promise<void> | void;
+  handleCommand: (value: string, input: TuiEditorSubmit) => Promise<void> | void;
   sendMessage: (value: string) => Promise<void> | void;
   handleBangLine: (value: string) => Promise<void> | void;
   onSubmitError: (action: TuiSubmitAction, error: unknown) => void;
-  canSubmitMessage?: (value: string) => boolean;
-  onBlockedMessageSubmit?: (value: string) => void;
+  admitMessage?: (value: string, snapshot?: TuiChatSubmitSnapshot) => TuiChatSubmitAdmission;
+  onBlockedMessageSubmit?: (admission: TuiChatSubmitBlock) => void;
 }) {
-  return (text: string) => {
+  const clearEditorIfEmpty = () => {
+    if (!params.editor.getText?.()) {
+      params.editor.setText("");
+    }
+  };
+
+  const restoreBlockedEditor = (value: string) => {
+    const newerDraft = params.editor.getExpandedText();
+    params.editor.setText(newerDraft ? `${value}\n${newerDraft}` : value);
+  };
+
+  return (text: string, snapshot?: TuiChatSubmitSnapshot) => {
     const raw = text;
     const value = raw.trim();
+    const action = resolveEditorSubmitAction(raw);
+    const trimChangesAction = resolveEditorSubmitAction(value) !== action;
 
-    // Keep previous behavior: ignore empty/whitespace-only submissions.
     if (!value) {
-      params.editor.setText("");
+      clearEditorIfEmpty();
       return;
     }
 
-    // Bash mode: only if the very first character is '!' and it's not just '!'.
-    // IMPORTANT: use the raw (untrimmed) text so leading spaces do NOT trigger.
-    // Per requirement: a lone '!' should be treated as a normal message.
-    if (raw.startsWith("!") && raw !== "!") {
-      params.editor.setText("");
-      params.editor.addToHistory(raw);
-      runSubmitAction("local shell", () => params.handleBangLine(raw), params.onSubmitError);
+    if (action !== "message") {
+      clearEditorIfEmpty();
+      const command = action === "local shell" ? raw : value;
+      if (!isBrowserSetupInput(command)) {
+        params.editor.addToHistory(command);
+      }
+      runSubmitAction(
+        action,
+        () =>
+          action === "local shell"
+            ? params.handleBangLine(command)
+            : params.handleCommand(command, {
+                snapshot,
+                restoreDraft: () => restoreBlockedEditor(command),
+              }),
+        params.onSubmitError,
+      );
       return;
     }
 
-    if (value.startsWith("/")) {
-      params.editor.setText("");
-      // Enable built-in editor prompt history navigation (up/down).
+    const admission: TuiChatSubmitAdmission = (snapshot
+      ? params.admitMessage?.(value, snapshot)
+      : params.admitMessage?.(value)) ?? { status: "allowed" };
+    if (admission.status === "blocked") {
+      restoreBlockedEditor(trimChangesAction ? raw : value);
+      params.onBlockedMessageSubmit?.(admission);
+      return;
+    }
+
+    clearEditorIfEmpty();
+    if (!trimChangesAction) {
       params.editor.addToHistory(value);
-      runSubmitAction("command", () => params.handleCommand(value), params.onSubmitError);
-      return;
     }
-
-    if (params.canSubmitMessage && !params.canSubmitMessage(value)) {
-      params.editor.setText(value);
-      params.onBlockedMessageSubmit?.(value);
-      return;
-    }
-
-    params.editor.setText("");
-    // Enable built-in editor prompt history navigation (up/down).
-    params.editor.addToHistory(value);
     runSubmitAction("message", () => params.sendMessage(value), params.onSubmitError);
   };
 }
 
-export function shouldEnableWindowsGitBashPasteFallback(params?: {
-  platform?: string;
-  env?: NodeJS.ProcessEnv;
-}): boolean {
-  const platform = params?.platform ?? process.platform;
-  const env = params?.env ?? process.env;
-  const termProgram = normalizeLowercaseStringOrEmpty(env.TERM_PROGRAM);
+export function shouldEnableWindowsGitBashPasteFallback(): boolean {
+  const termProgram = normalizeLowercaseStringOrEmpty(process.env.TERM_PROGRAM);
 
-  // Some macOS terminals emit multiline paste as rapid single-line submits.
-  // Enable burst coalescing so pasted blocks stay as one user message.
-  if (platform === "darwin") {
-    if (termProgram.includes("iterm") || termProgram.includes("apple_terminal")) {
-      return true;
-    }
+  if (process.platform === "darwin") {
+    return termProgram.includes("iterm") || termProgram.includes("apple_terminal");
+  }
+
+  if (process.platform !== "win32") {
     return false;
   }
 
-  if (platform !== "win32") {
-    return false;
-  }
-
-  const msystem = (env.MSYSTEM ?? "").toUpperCase();
-  const shell = env.SHELL ?? "";
+  const msystem = (process.env.MSYSTEM ?? "").toUpperCase();
+  const shell = process.env.SHELL ?? "";
   if (msystem.startsWith("MINGW") || msystem.startsWith("MSYS")) {
     return true;
   }
@@ -103,73 +135,77 @@ export function shouldEnableWindowsGitBashPasteFallback(params?: {
 }
 
 export function createSubmitBurstCoalescer(params: {
-  submit: (value: string) => void;
+  submit: (value: string, snapshot?: TuiChatSubmitSnapshot) => void;
+  captureSnapshot?: () => TuiChatSubmitSnapshot;
   enabled: boolean;
   burstWindowMs?: number;
-  now?: () => number;
-  setTimer?: typeof setTimeout;
-  clearTimer?: typeof clearTimeout;
+  onCapture?: (value: string, snapshot?: TuiChatSubmitSnapshot) => void;
 }) {
   const windowMs = Math.max(1, params.burstWindowMs ?? 50);
-  const now = params.now ?? (() => Date.now());
-  const setTimer = params.setTimer ?? setTimeout;
-  const clearTimer = params.clearTimer ?? clearTimeout;
-  let pending: string | null = null;
+  let pending: { value: string; snapshot?: TuiChatSubmitSnapshot } | null = null;
   let pendingAt = 0;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
 
   const clearFlushTimer = () => {
-    if (!flushTimer) {
-      return;
-    }
-    clearTimer(flushTimer);
+    clearTimeout(flushTimer ?? undefined);
     flushTimer = null;
   };
 
+  const submit = (value: string, snapshot?: TuiChatSubmitSnapshot) => {
+    if (snapshot) {
+      params.submit(value, snapshot);
+    } else {
+      params.submit(value);
+    }
+  };
+
   const flushPending = () => {
-    if (pending === null) {
+    if (disposed || !pending) {
       return;
     }
-    const value = pending;
+    const { value, snapshot } = pending;
     pending = null;
     pendingAt = 0;
     clearFlushTimer();
-    params.submit(value);
+    submit(value, snapshot);
   };
 
-  const scheduleFlush = () => {
-    clearFlushTimer();
-    flushTimer = setTimer(() => {
-      flushPending();
-    }, windowMs);
-  };
-
-  return (value: string) => {
+  const submitBurst = (value: string) => {
+    if (disposed) {
+      return;
+    }
     if (!params.enabled) {
-      params.submit(value);
+      submit(value, params.captureSnapshot?.());
       return;
     }
     if (value.includes("\n")) {
       flushPending();
-      params.submit(value);
+      submit(value, params.captureSnapshot?.());
       return;
     }
-    const ts = now();
-    if (pending === null) {
-      pending = value;
-      pendingAt = ts;
-      scheduleFlush();
-      return;
+    const ts = Date.now();
+    const snapshot = params.captureSnapshot?.();
+    params.onCapture?.(value, snapshot);
+    if (pending && ts - pendingAt <= windowMs) {
+      pending = {
+        value: `${pending.value}\n${value}`,
+        ...(pending.snapshot || snapshot ? { snapshot: pending.snapshot ?? snapshot } : {}),
+      };
+    } else {
+      flushPending();
+      pending = { value, ...(snapshot ? { snapshot } : {}) };
     }
-    if (ts - pendingAt <= windowMs) {
-      pending = `${pending}\n${value}`;
-      pendingAt = ts;
-      scheduleFlush();
-      return;
-    }
-    flushPending();
-    pending = value;
     pendingAt = ts;
-    scheduleFlush();
+    clearFlushTimer();
+    flushTimer = setTimeout(flushPending, windowMs);
   };
+
+  const dispose = () => {
+    disposed = true;
+    pending = null;
+    clearFlushTimer();
+  };
+
+  return Object.assign(submitBurst, { dispose, flush: flushPending });
 }

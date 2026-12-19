@@ -1,364 +1,522 @@
-// Cron service timer tests cover timer scheduling, cancellation, and wakeups.
-import fs from "node:fs/promises";
-import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement, createDeferred } from "../../../test/helpers/promise.js";
 import { setupCronServiceSuite, writeCronStoreSnapshot } from "../../cron/service.test-harness.js";
-import { createCronServiceState } from "../../cron/service/state.js";
-import { executeJobCore, onTimer } from "../../cron/service/timer.js";
+import { createCronServiceState as createCronServiceStateBase } from "../../cron/service/state.js";
+import { onTimer } from "../../cron/service/timer.test-support.js";
 import { loadCronStore } from "../../cron/store.js";
+import { cronStoreKey } from "../../cron/store/key.js";
 import type { CronJob } from "../../cron/types.js";
-import * as detachedTaskRuntime from "../../tasks/detached-task-runtime.js";
-import { findTaskByRunId, resetTaskRegistryForTests } from "../../tasks/task-registry.js";
-import { formatTaskStatusDetail } from "../../tasks/task-status.js";
+import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
+import { createTestGatewayScheduler } from "../../test-utils/gateway-scheduler-clock.js";
+import { advanceCronActiveJobGeneration } from "../active-jobs.js";
+import { start, stop } from "./ops-lifecycle.js";
+import { add as addJob, update as updateJob } from "./ops-mutations.js";
+import { status as cronStatus } from "./ops-read.js";
+import { run } from "./ops-run.js";
+import { executeJobCore } from "./timer-execution.js";
+import {
+  createDueCommandJob,
+  createDueIsolatedAgentJob,
+  createDueMainJob,
+  createDueScriptJob,
+  findCronRunByBaseRunId,
+} from "./timer.seam.test-support.js";
+
+const now = Date.parse("2026-03-23T12:00:00.000Z");
 
 const { logger, makeStorePath } = setupCronServiceSuite({
   prefix: "cron-service-timer-seam",
 });
-
-function createDueMainJob(params: { now: number; wakeMode: CronJob["wakeMode"] }): CronJob {
-  return {
-    id: "main-heartbeat-job",
-    name: "main heartbeat job",
-    enabled: true,
-    createdAtMs: params.now - 60_000,
-    updatedAtMs: params.now - 60_000,
-    schedule: { kind: "every", everyMs: 60_000, anchorMs: params.now - 60_000 },
-    sessionTarget: "main",
-    wakeMode: params.wakeMode,
-    payload: { kind: "systemEvent", text: "heartbeat seam tick" },
-    sessionKey: "agent:main:main",
-    state: { nextRunAtMs: params.now - 1 },
-  };
-}
-
-function createDueIsolatedAgentJob(params: { now: number }): CronJob {
-  return {
-    id: "isolated-agent-job",
-    agentId: "finn",
-    name: "isolated agent job",
-    enabled: true,
-    createdAtMs: params.now - 60_000,
-    updatedAtMs: params.now - 60_000,
-    schedule: { kind: "every", everyMs: 60_000, anchorMs: params.now - 60_000 },
-    sessionTarget: "isolated",
-    wakeMode: "now",
-    payload: { kind: "agentTurn", message: "run isolated cron" },
-    state: { nextRunAtMs: params.now - 1 },
-  };
-}
-
-function createDueCommandJob(params: { now: number }): CronJob {
-  return {
-    id: "command-job",
-    agentId: "finn",
-    name: "command job",
-    enabled: true,
-    createdAtMs: params.now - 60_000,
-    updatedAtMs: params.now - 60_000,
-    schedule: { kind: "every", everyMs: 60_000, anchorMs: params.now - 60_000 },
-    sessionTarget: "isolated",
-    wakeMode: "now",
-    payload: { kind: "command", argv: ["sh", "-lc", "echo ok"] },
-    state: { nextRunAtMs: params.now - 1 },
-  };
-}
-
-afterEach(() => {
-  resetTaskRegistryForTests();
+let storePath: string;
+let enqueueSystemEvent = vi.fn();
+let runSessionEvent = vi.fn<NonNullable<StateDeps["runSessionEvent"]>>(async () => ({
+  status: "ok",
+}));
+let states: ReturnType<typeof createCronServiceStateBase>[];
+const ok = { status: "ok" } as const;
+beforeEach(async () => {
+  ({ storePath } = await makeStorePath());
+  enqueueSystemEvent = vi.fn();
+  runSessionEvent = vi.fn<NonNullable<StateDeps["runSessionEvent"]>>(async () => ({
+    status: "ok",
+  }));
+  states = [];
 });
 
+type StateDeps = Parameters<typeof createCronServiceStateBase>[0];
+function createCronServiceState(
+  params: Partial<Omit<StateDeps, "storePath">> = {},
+): ReturnType<typeof createCronServiceStateBase> {
+  const state = createCronServiceStateBase({
+    storePath,
+    defaultAgentId: "main",
+    nowMs: () => now,
+    scheduler: createTestGatewayScheduler(),
+    enqueueSystemEvent,
+    runSessionEvent,
+    runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+    cronEnabled: true,
+    log: logger,
+    ...params,
+  });
+  states.push(state);
+  return state;
+}
+
+const readJob = async () => (await loadCronStore(storePath)).jobs[0]!;
+const writeJobs = (...jobs: CronJob[]) => writeCronStoreSnapshot({ storePath, jobs });
+const findRun = (jobId: string) => findCronRunByBaseRunId(storePath, `cron:${jobId}:${now}`);
+const noRun = { ok: true, ran: false, reason: "not-due" };
+const ran = { ok: true, ran: true };
+
+function scriptFixture(
+  outcome: Awaited<ReturnType<NonNullable<StateDeps["runScriptJob"]>>>,
+  deps: Parameters<typeof createCronServiceState>[0] = {},
+) {
+  const runScriptJob = vi.fn(async () => outcome);
+  const state = createCronServiceState({
+    cronConfig: { triggers: { enabled: true } },
+    runScriptJob,
+    ...deps,
+  });
+  return { state, runScriptJob };
+}
+
 describe("cron service timer seam coverage", () => {
-  it("routes main cron jobs onto a cron run lane derived from the target agent", async () => {
-    const { storePath } = await makeStorePath();
-    const now = Date.parse("2026-03-23T12:00:00.000Z");
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeat = vi.fn();
-    const runHeartbeatOnce = vi.fn(async () => ({ status: "ran" as const, durationMs: 1 }));
-    const job = {
-      ...createDueMainJob({ now, wakeMode: "now" }),
-      sessionKey: "agent:main-pr-router:main",
-      state: { runningAtMs: now },
-    };
-    const cronRunSessionKey = `agent:main-pr-router:cron:main-heartbeat-job:run:${now}`;
-    const sessionStorePath = path.join(path.dirname(path.dirname(storePath)), "sessions.json");
-    await fs.writeFile(
-      sessionStorePath,
-      JSON.stringify({
-        "agent:main-pr-router:main": {
-          lastChannel: "discord",
-          lastTo: "channel-1",
-          lastAccountId: "default",
-        },
-      }),
-      "utf8",
-    );
-
-    const state = createCronServiceState({
-      storePath,
-      cronEnabled: true,
-      log: logger,
-      nowMs: () => now,
-      resolveSessionStorePath: () => sessionStorePath,
-      enqueueSystemEvent,
-      requestHeartbeat,
-      runHeartbeatOnce,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+  afterEach(() => states.forEach(stop));
+  it("startup ignores stale event schedule slots", async () => {
+    const schedules: CronJob["schedule"][] = [
+      { kind: "on-exit", command: "true" },
+      { kind: "stream", command: ["true"], mode: "line" },
+    ];
+    const jobs = schedules.map((schedule) => {
+      const job = createDueMainJob({ now, wakeMode: "next-heartbeat" });
+      job.id = `stale-${schedule.kind}`;
+      job.schedule = schedule;
+      job.state = {
+        nextRunAtMs: now - 1,
+        startupCatchupAtMs: now - 1,
+        pacedNextRunAtMs: now - 1,
+        forcePreservedNextRunAtMs: now - 1,
+      };
+      return job;
     });
+    await writeJobs(...jobs);
+    const state = createCronServiceState();
 
-    const result = await executeJobCore(state, job);
-
-    expect(result).toMatchObject({ status: "ok", sessionKey: cronRunSessionKey });
-    expect(enqueueSystemEvent).toHaveBeenCalledWith("heartbeat seam tick", {
-      agentId: undefined,
-      sessionKey: cronRunSessionKey,
-      contextKey: "cron:main-heartbeat-job",
-      deliveryContext: { channel: "discord", to: "channel-1", accountId: "default" },
-    });
-    expect(runHeartbeatOnce).toHaveBeenCalledWith({
-      source: "cron",
-      intent: "immediate",
-      reason: "cron:main-heartbeat-job",
-      agentId: undefined,
-      sessionKey: cronRunSessionKey,
-      heartbeat: { target: "last" },
-    });
+    await start(state);
+    expect(runSessionEvent).not.toHaveBeenCalled();
+    const stored = await loadCronStore(storePath);
+    expect(stored.jobs).toHaveLength(2);
+    for (const job of stored.jobs) {
+      expect(job.enabled).toBe(true);
+      expect(job.state.nextRunAtMs).toBeUndefined();
+      expect(job.state.startupCatchupAtMs).toBeUndefined();
+      expect(job.state.pacedNextRunAtMs).toBeUndefined();
+      expect(job.state.forcePreservedNextRunAtMs).toBeUndefined();
+      await expect(run(state, job.id, "due")).resolves.toEqual(noRun);
+      await expect(run(state, job.id, "force")).resolves.toEqual(ran);
+    }
+    expect(runSessionEvent).toHaveBeenCalledTimes(2);
   });
 
-  it("persists the next schedule and hands off next-heartbeat main jobs", async () => {
-    const { storePath } = await makeStorePath();
-    const now = Date.parse("2026-03-23T12:00:00.000Z");
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeat = vi.fn();
-    const timeoutSpy = vi.spyOn(globalThis, "setTimeout");
-
-    await writeCronStoreSnapshot({
-      storePath,
-      jobs: [createDueMainJob({ now, wakeMode: "next-heartbeat" })],
-    });
+  it("persists the next schedule after the main-session run settles", async () => {
+    const jobWithoutExplicitOwner = createDueMainJob({ now, wakeMode: "next-heartbeat" });
+    delete jobWithoutExplicitOwner.sessionKey;
+    await writeJobs(jobWithoutExplicitOwner);
 
     const state = createCronServiceState({
-      storePath,
-      cronEnabled: true,
-      log: logger,
-      nowMs: () => now,
-      enqueueSystemEvent,
-      requestHeartbeat,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+      defaultAgentId: "stale-default",
+      resolveDefaultAgentId: () => "ops",
     });
 
     await onTimer(state);
 
-    const cronRunSessionKey = `agent:main:cron:main-heartbeat-job:run:${now}`;
-    expect(enqueueSystemEvent).toHaveBeenCalledWith("heartbeat seam tick", {
-      agentId: undefined,
-      sessionKey: cronRunSessionKey,
-      contextKey: "cron:main-heartbeat-job",
+    expect(runSessionEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: "heartbeat seam tick",
+        job: expect.objectContaining({ id: "main-heartbeat-job", sessionTarget: "main" }),
+      }),
+    );
+    expect(enqueueSystemEvent).not.toHaveBeenCalled();
+
+    const persistedState = (await readJob()).state;
+    expect(persistedState).toMatchObject({
+      lastStatus: "ok",
+      nextRunAtMs: now + 60_000,
     });
-    expect(requestHeartbeat).toHaveBeenCalledWith({
-      source: "cron",
-      intent: "event",
-      reason: "cron:main-heartbeat-job",
-      agentId: undefined,
-      sessionKey: cronRunSessionKey,
-      heartbeat: { target: "last" },
+    expect(persistedState.runningAtMs).toBeUndefined();
+    const task = findRun("main-heartbeat-job");
+    expect(task).toMatchObject({
+      jobId: "main-heartbeat-job",
+      agentId: "ops",
+      status: "succeeded",
     });
+    expect(task?.sessionKey).toBeUndefined();
 
-    const persisted = await loadCronStore(storePath);
-    const job = persisted.jobs[0];
-    if (!job) {
-      throw new Error("expected persisted heartbeat cron job");
-    }
-    expect(job.state.lastStatus).toBe("ok");
-    expect(job.state.runningAtMs).toBeUndefined();
-    expect(job.state.nextRunAtMs).toBe(now + 60_000);
-    const task = findTaskByRunId(`cron:main-heartbeat-job:${now}`);
-    if (!task) {
-      throw new Error("expected cron task ledger record");
-    }
-    expect(task.runtime).toBe("cron");
-    expect(task.sourceId).toBe("main-heartbeat-job");
-    expect(task.ownerKey).toBe("");
-    expect(task.scopeKind).toBe("system");
-    expect(task.childSessionKey).toBe(cronRunSessionKey);
-    expect(task.runId).toBe(`cron:main-heartbeat-job:${now}`);
-    expect(task.label).toBe("main heartbeat job");
-    expect(task.task).toBe("main heartbeat job");
-    expect(task.status).toBe("succeeded");
-    expect(task.deliveryStatus).toBe("not_applicable");
-    expect(task.notifyPolicy).toBe("silent");
-    expect(task.startedAt).toBe(now);
-    expect(task.lastEventAt).toBe(now);
-    expect(task.endedAt).toBe(now);
-    expect(task?.cleanupAfter).toBe(now + 7 * 24 * 60 * 60_000);
-
-    const delays = timeoutSpy.mock.calls
-      .map(([, delay]) => delay)
-      .filter((delay): delay is number => typeof delay === "number");
-    const positiveDelays = delays.filter((delay) => delay > 0);
-    expect(positiveDelays.length).toBeGreaterThan(0);
-
-    timeoutSpy.mockRestore();
+    expect((await cronStatus(state)).nextWakeAtMs).toBe(now + 60_000);
   });
 
-  it("runs command cron jobs without isolated agent setup", async () => {
-    const { storePath } = await makeStorePath();
-    const now = Date.parse("2026-03-23T12:00:00.000Z");
-    const runIsolatedAgentJob = vi.fn(async () => ({ status: "ok" as const }));
-    const runCommandJob = vi.fn(async () => ({
-      status: "ok" as const,
-      summary: "command ok",
-    }));
+  it("does not dispatch payload work when trigger evaluation resolves after cancellation", async () => {
+    const evaluation = createDeferred<{
+      kind: "evaluated";
+      fire: true;
+      state: { revision: number };
+    }>();
+    const evaluationEntered = createDeferred();
+    const evaluateCronTrigger = vi.fn(() => {
+      evaluationEntered.resolve();
+      return evaluation.promise;
+    });
+    const runCommandJob = vi.fn(async () => ok);
+    const runScriptJob = vi.fn(async () => ok);
+    const runIsolatedAgentJob = vi.fn(async () => ok);
     const state = createCronServiceState({
-      storePath,
-      cronEnabled: true,
-      log: logger,
-      nowMs: () => now,
-      enqueueSystemEvent: vi.fn(),
-      requestHeartbeat: vi.fn(),
-      runIsolatedAgentJob,
+      cronConfig: { triggers: { enabled: true } },
+      evaluateCronTrigger,
       runCommandJob,
+      runScriptJob,
+      runIsolatedAgentJob,
     });
-    const job = createDueCommandJob({ now });
+    const job: CronJob = {
+      ...createDueCommandJob({ now }),
+      trigger: { script: "json({ fire: true })" },
+    };
+    const controller = new AbortController();
 
-    const result = await executeJobCore(state, job);
+    const result = executeJobCore(state, job, controller.signal);
+    try {
+      await awaitGateBeforeSettlement(
+        evaluationEntered.promise,
+        result,
+        "Cron did not enter trigger evaluation",
+      );
+      expect(evaluateCronTrigger).toHaveBeenCalledOnce();
+      controller.abort(new Error("operator cancelled the scheduled run"));
+      evaluation.resolve({ kind: "evaluated", fire: true, state: { revision: 2 } });
 
-    expect(result).toMatchObject({ status: "ok", summary: "command ok" });
-    expect(runCommandJob).toHaveBeenCalledWith({
-      job,
-      abortSignal: undefined,
-    });
-    expect(runIsolatedAgentJob).not.toHaveBeenCalled();
+      await expect(result).resolves.toMatchObject({ status: "error" });
+      expect(enqueueSystemEvent).not.toHaveBeenCalled();
+      expect(runCommandJob).not.toHaveBeenCalled();
+      expect(runScriptJob).not.toHaveBeenCalled();
+      expect(runIsolatedAgentJob).not.toHaveBeenCalled();
+    } finally {
+      controller.abort(new Error("operator cancelled the scheduled run"));
+      evaluation.resolve({ kind: "evaluated", fire: true, state: { revision: 2 } });
+      await result.catch(() => undefined);
+    }
   });
 
-  it("records isolated cron task runs against the backing cron session", async () => {
-    const { storePath } = await makeStorePath();
-    const now = Date.parse("2026-03-23T12:00:00.000Z");
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeat = vi.fn();
+  it("keeps stream jobs event-driven after a next-run state update", async () => {
+    const runPayload = vi.fn(async () => ({ status: "ok" as const }));
+    const state = createCronServiceState({
+      runIsolatedAgentJob: runPayload,
+      runCommandJob: runPayload,
+    });
+
+    const job = await addJob(state, {
+      agentId: "finn",
+      name: "event command",
+      enabled: true,
+      schedule: { kind: "stream", command: ["true"] },
+      sessionTarget: "isolated",
+      wakeMode: "now",
+      payload: { kind: "agentTurn", message: "Handle stream events" },
+    });
+    await updateJob(state, job.id, { state: { nextRunAtMs: now - 1 } });
+    await onTimer(state);
+    expect(runPayload).not.toHaveBeenCalled();
+    await expect(cronStatus(state)).resolves.toMatchObject({
+      enabled: true,
+      jobs: 1,
+      nextWakeAtMs: null,
+    });
+    await expect(run(state, job.id, "due")).resolves.toEqual(noRun);
+    await expect(run(state, job.id, "force")).resolves.toEqual(ran);
+    expect(runPayload).toHaveBeenCalledOnce();
+  });
+
+  it("records an execution error when script payloads are disabled", async () => {
+    const { state, runScriptJob } = scriptFixture(
+      { status: "ok" },
+      { cronConfig: { triggers: { enabled: false } } },
+    );
+
+    await expect(executeJobCore(state, createDueScriptJob({ now }))).resolves.toMatchObject({
+      status: "error",
+      error: expect.stringContaining("the operator set cron.triggers.enabled: false"),
+    });
+    expect(runScriptJob).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { target: "isolated", notify: "queue changed", wake: "now" },
+    { target: "main", notify: undefined, wake: "now" },
+  ] as const)(
+    "routes $target script side effects (notify=$notify, wake=$wake)",
+    async ({ target, notify, wake }) => {
+      const sessionKey = "agent:ops:telegram:group:42:topic:77";
+      const deliveryContext = {
+        channel: "telegram",
+        to: "telegram:42",
+        accountId: "ops-bot",
+        threadId: 77,
+      };
+      const enqueueSessionEvent = vi.fn();
+      const expectedTarget = {
+        agentId: "ops",
+        sessionKey,
+        sessionId: "ops-telegram-session",
+        generation: "original",
+        deliveryContext,
+      };
+      const { state } = scriptFixture(
+        { status: "ok", notify, wake },
+        {
+          resolveDefaultAgentId: () => "other",
+          captureSessionEventTarget: async () => expectedTarget,
+          enqueueSessionEvent,
+        },
+      );
+      const job = {
+        ...createDueScriptJob({ now, sessionTarget: target }),
+        scheduledToolPolicy: { version: 1, mode: "trusted" } as const,
+        agentId: undefined,
+        sessionKey,
+      };
+      await expect(executeJobCore(state, job)).resolves.toMatchObject({ status: "ok" });
+      expect(enqueueSessionEvent).toHaveBeenCalledExactlyOnceWith(
+        notify ?? "script job script job completed",
+        expect.objectContaining({ agentId: "ops", sessionKey, expectedTarget, deliveryContext }),
+      );
+      expect(enqueueSystemEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("delivers nothing and enqueues nothing when notify and wake are absent", async () => {
+    const enqueueSessionEvent = vi.fn<NonNullable<StateDeps["enqueueSessionEvent"]>>();
+    const { state, runScriptJob } = scriptFixture(
+      {
+        status: "ok",
+        stateChanged: true,
+        state: { revision: 2 },
+        delivered: false,
+        deliveryAttempted: false,
+      },
+      { defaultAgentId: undefined, resolveDefaultAgentId: () => undefined, enqueueSessionEvent },
+    );
+
+    await expect(
+      executeJobCore(state, {
+        ...createDueScriptJob({ now, sessionTarget: "main" }),
+        agentId: undefined,
+      }),
+    ).resolves.toMatchObject({
+      status: "ok",
+      scriptStateChanged: true,
+      scriptState: { revision: 2 },
+      delivered: false,
+      deliveryAttempted: false,
+    });
+    expect(runScriptJob).toHaveBeenCalledOnce();
+    expect(runSessionEvent).not.toHaveBeenCalled();
+    expect(enqueueSessionEvent).not.toHaveBeenCalled();
+    expect(enqueueSystemEvent).not.toHaveBeenCalled();
+  });
+
+  it("rejects nextCheck without pacing before applying state", async () => {
+    const { state } = scriptFixture({
+      status: "ok",
+      stateChanged: true,
+      state: { revision: 2 },
+      nextCheck: { delayMs: 5_000 },
+    });
+
+    await expect(executeJobCore(state, createDueScriptJob({ now }))).resolves.toEqual({
+      status: "error",
+      error: "cron script payload returned nextCheck, but this job has no pacing bounds",
+      failureNotificationDetail: {
+        kind: "script-failure",
+        source: "payload",
+        code: "invalid_input",
+      },
+    });
+  });
+
+  it.each([
+    { bestEffort: false, revision: 1 },
+    { bestEffort: true, revision: 2 },
+  ])(
+    "checkpoints a script according to webhook completion (bestEffort=$bestEffort)",
+    async ({ bestEffort, revision }) => {
+      const { state } = scriptFixture(
+        { status: "ok", notify: "report", stateChanged: true, state: { revision: 2 } },
+        { sendCronWebhook: async () => ({ status: "not-delivered", error: "HTTP 503" }) },
+      );
+      await writeJobs({
+        ...createDueScriptJob({ now }),
+        delivery: { mode: "webhook", to: "https://example.test/report", bestEffort },
+      });
+
+      await onTimer(state);
+
+      expect((await readJob()).state).toMatchObject({
+        lastRunStatus: "ok",
+        lastDeliveryStatus: "not-delivered",
+        triggerState: { revision },
+      });
+    },
+  );
+
+  it("does not persist script state from a failed run", async () => {
+    const { state } = scriptFixture({
+      status: "error",
+      error: "script threw",
+      stateChanged: true,
+      state: { revision: 2 },
+    });
+    await writeJobs(createDueScriptJob({ now }));
+    await onTimer(state);
+    const job = await readJob();
+    expect(job?.state.triggerState).toEqual({ revision: 1 });
+    expect(job?.state.consecutiveErrors ?? 0).toBe(1);
+  });
+
+  it("records current-bound cron metadata against the backing cron session", async () => {
+    const metadata = {
+      sessionId: "session-run-1",
+      delivery: { intended: { channel: "telegram", to: "42" } },
+      model: "gpt-test",
+      provider: "openai",
+      usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+    };
     const runIsolatedAgentJob = vi.fn(async () => ({
+      ...structuredClone(metadata),
       status: "ok" as const,
       summary: "done",
+      delivered: true,
       sessionKey: "agent:finn:cron:isolated-agent-job:run:run-1",
     }));
 
-    await writeCronStoreSnapshot({
-      storePath,
-      jobs: [createDueIsolatedAgentJob({ now })],
+    await writeJobs({
+      ...createDueIsolatedAgentJob({ now }),
+      sessionTarget: "current",
+      sessionKey: "agent:finn:telegram:direct:42",
     });
 
-    const state = createCronServiceState({
-      storePath,
-      cronEnabled: true,
-      log: logger,
-      nowMs: () => now,
-      enqueueSystemEvent,
-      requestHeartbeat,
-      runIsolatedAgentJob,
-    });
+    const state = createCronServiceState({ runIsolatedAgentJob });
 
     await onTimer(state);
 
-    expect(runIsolatedAgentJob).toHaveBeenCalledWith(
-      expect.objectContaining({
-        job: expect.objectContaining({ id: "isolated-agent-job" }),
-        message: "run isolated cron",
-      }),
-    );
-    const task = findTaskByRunId(`cron:isolated-agent-job:${now}`);
-    if (!task) {
-      throw new Error("expected isolated cron task ledger record");
-    }
-    expect(task.childSessionKey).toBe("agent:finn:cron:isolated-agent-job");
-    expect(task.status).toBe("succeeded");
-    expect(task.terminalSummary).toBe("done");
+    expect(findRun("isolated-agent-job")).toMatchObject({
+      sessionKey: "agent:finn:cron:isolated-agent-job:run:run-1",
+      status: "succeeded",
+      summary: "done",
+      detail: {
+        ...metadata,
+        kind: "cron-run",
+        status: "ok",
+        durationMs: 0,
+        nextRunAtMs: now + 60_000,
+      },
+    });
   });
+});
 
-  it("seeds active scheduled cron task progress for status surfaces", async () => {
-    const { storePath } = await makeStorePath();
-    const now = Date.parse("2026-03-23T12:00:00.000Z");
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeat = vi.fn();
-    let resolveRun: ((value: { status: "ok"; summary: string }) => void) | undefined;
-    const runIsolatedAgentJob = vi.fn(
-      () =>
-        new Promise<{ status: "ok"; summary: string }>((resolve) => {
-          resolveRun = resolve;
+describe("cron quiet outcome finalization", () => {
+  afterEach(() => states.forEach(stop));
+  it.each([
+    { mode: "retired-timer", failWrite: false },
+    { mode: "timer", failWrite: true },
+    { mode: "retired-manual", failWrite: true },
+    { mode: "manual-force", failWrite: false },
+  ])(
+    "commits quiet trigger history with cron state ($mode, failWrite=$failWrite)",
+    async ({ mode, failWrite }) => {
+      const job = {
+        ...createDueIsolatedAgentJob({ now }),
+        trigger: { script: "json({ fire: false })" },
+      };
+      const force = mode === "manual-force";
+      const pendingSlot = now + 30 * 60_000;
+      if (force) {
+        job.pacing = { min: "15m", max: "4h" };
+        job.state = {
+          ...job.state,
+          nextRunAtMs: pendingSlot,
+          pacedNextRunAtMs: pendingSlot,
+          startupCatchupAtMs: pendingSlot,
+          forcePreservedNextRunAtMs: now + 15 * 60_000,
+        };
+      } else {
+        job.state.pacedNextRunAtMs = job.state.nextRunAtMs;
+      }
+      await writeJobs(job);
+      const database = openOpenClawStateDatabase().db;
+      const state = createCronServiceState({
+        cronConfig: { triggers: { enabled: true } },
+        evaluateCronTrigger: vi.fn(async () => {
+          if (mode.startsWith("retired")) {
+            advanceCronActiveJobGeneration();
+          }
+          return { kind: "evaluated" as const, fire: false };
         }),
-    );
-
-    await writeCronStoreSnapshot({
-      storePath,
-      jobs: [createDueIsolatedAgentJob({ now })],
-    });
-
-    const state = createCronServiceState({
-      storePath,
-      cronEnabled: true,
-      log: logger,
-      nowMs: () => now,
-      enqueueSystemEvent,
-      requestHeartbeat,
-      runIsolatedAgentJob,
-    });
-
-    const timerRun = onTimer(state);
-    await vi.waitFor(() => {
-      expect(runIsolatedAgentJob).toHaveBeenCalledTimes(1);
-    });
-
-    const task = findTaskByRunId(`cron:isolated-agent-job:${now}`);
-    if (!task) {
-      throw new Error("expected active cron task ledger record");
-    }
-    expect(task.status).toBe("running");
-    expect(task.progressSummary).toBe("Running cron job.");
-    expect(formatTaskStatusDetail(task)).toBe("Running cron job.");
-
-    resolveRun?.({ status: "ok", summary: "done" });
-    await timerRun;
-  });
-
-  it("keeps scheduler progress when task ledger creation fails", async () => {
-    const { storePath } = await makeStorePath();
-    const now = Date.parse("2026-03-23T12:00:00.000Z");
-    const enqueueSystemEvent = vi.fn();
-    const requestHeartbeat = vi.fn();
-    const ledgerError = new Error("disk full");
-
-    await writeCronStoreSnapshot({
-      storePath,
-      jobs: [createDueMainJob({ now, wakeMode: "next-heartbeat" })],
-    });
-
-    const createTaskRecordSpy = vi
-      .spyOn(detachedTaskRuntime, "createRunningTaskRun")
-      .mockImplementation(() => {
-        throw ledgerError;
       });
 
-    const state = createCronServiceState({
-      storePath,
-      cronEnabled: true,
-      log: logger,
-      nowMs: () => now,
-      enqueueSystemEvent,
-      requestHeartbeat,
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
-    });
-
-    await onTimer(state);
-
-    expect(logger.warn).toHaveBeenCalledWith(
-      { jobId: "main-heartbeat-job", error: ledgerError },
-      "cron: failed to create task ledger record",
-    );
-    const cronRunSessionKey = `agent:main:cron:main-heartbeat-job:run:${now}`;
-    expect(enqueueSystemEvent).toHaveBeenCalledWith("heartbeat seam tick", {
-      agentId: undefined,
-      sessionKey: cronRunSessionKey,
-      contextKey: "cron:main-heartbeat-job",
-    });
-
-    createTaskRecordSpy.mockRestore();
-  });
+      if (failWrite) {
+        database.exec(`
+        CREATE TRIGGER reject_quiet_terminal_row
+        BEFORE UPDATE ON cron_jobs
+        WHEN NEW.job_id = 'isolated-agent-job'
+          AND json_extract(OLD.state_json, '$.runningAtMs') IS NOT NULL
+          AND json_extract(NEW.state_json, '$.runningAtMs') IS NULL
+        BEGIN
+          SELECT RAISE(ABORT, 'quiet row unavailable');
+        END;
+      `);
+      }
+      try {
+        const execution = mode.includes("manual")
+          ? run(state, job.id, force ? "force" : "due")
+          : onTimer(state);
+        if (failWrite) {
+          await expect(execution).rejects.toThrow("quiet row unavailable");
+          expect(findRun(job.id)).toBeUndefined();
+          expect((await readJob()).state.runningAtMs).toBe(now);
+          return;
+        }
+        await execution;
+        expect(state.deps.runIsolatedAgentJob).not.toHaveBeenCalled();
+        expect(
+          database
+            .prepare(
+              "SELECT status FROM cron_run_receipts WHERE store_key = ? AND job_id = ? ORDER BY started_at_ms DESC LIMIT 1",
+            )
+            .get(cronStoreKey(storePath), job.id),
+        ).toEqual({ status: "skipped" });
+        const persistedJob = await readJob();
+        expect(persistedJob.state.runningAtMs).toBeUndefined();
+        expect(persistedJob.state.nextRunAtMs).toBeGreaterThan(now);
+        if (force) {
+          expect(persistedJob.state).toMatchObject({
+            nextRunAtMs: pendingSlot,
+            pacedNextRunAtMs: pendingSlot,
+            startupCatchupAtMs: pendingSlot,
+            forcePreservedNextRunAtMs: pendingSlot,
+          });
+        } else {
+          expect(persistedJob.state.pacedNextRunAtMs).toBeUndefined();
+        }
+        const task = findRun(job.id);
+        expect(task).toMatchObject({ status: "succeeded" });
+        expect(task?.detail).toEqual({
+          storeKey: cronStoreKey(storePath),
+          triggerFired: false,
+          triggerStateChanged: false,
+        });
+      } finally {
+        database.exec("DROP TRIGGER IF EXISTS reject_quiet_terminal_row");
+      }
+    },
+  );
 });

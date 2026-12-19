@@ -1,192 +1,166 @@
+import os from "node:os";
+import path from "node:path";
+import { resolveAgentConfig } from "../agents/agent-scope-config.js";
 import {
-  readClaudeCliCredentialsCached,
-  readCodexCliCredentialsCached,
+  hasCodexCliAuthFile,
   readGeminiCliCredentialsCached,
+  resolveCodexCliHomePath,
 } from "../agents/cli-credentials.js";
-// Inference backend detection shared by onboarding bootstrap and Crestodian setup.
-import { DEFAULT_MODEL, DEFAULT_PROVIDER } from "../agents/defaults.js";
+import { splitTrailingAuthProfile } from "../agents/model-ref-profile.js";
+import {
+  resolveConfiguredRouteModelLabel,
+  resolveDefaultModelForAgent,
+} from "../agents/model-selection.js";
+import { tryResolveLegacyCompatibilityAgentId } from "../config/legacy.default-agent-owner.js";
 import { resolveAgentModelPrimaryValue } from "../config/model-input.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { probeLocalCommand, type LocalCommandProbe } from "../crestodian/probes.js";
+import { formatErrorMessage } from "../infra/errors.js";
+import { resolveOsHomeDir } from "../infra/home-dir.js";
+import { probeLocalCommand, type LocalCommandProbe } from "../system-agent/probes.js";
+import {
+  CLAUDE_CLI_DEFAULT_MODEL_REF,
+  CODEX_APP_SERVER_DEFAULT_MODEL_REF,
+  GEMINI_CLI_DEFAULT_MODEL_REF,
+  detectAmbientInferenceBackends,
+  type InferenceBackendCandidate,
+} from "./onboard-inference-ambient.js";
 
-/**
- * Onboarding treats inference as the one required step: reuse whatever the
- * machine already has (env API keys, Claude Code login, Codex login) before
- * asking the user anything. The ladder order is a documented contract
- * (docs/cli/crestodian.md "Setup bootstrap") — change docs when changing it.
- */
-export const OPENAI_API_DEFAULT_MODEL_REF = `${DEFAULT_PROVIDER}/${DEFAULT_MODEL}`;
-export const ANTHROPIC_API_DEFAULT_MODEL_REF = "anthropic/claude-opus-4-8";
-export const CLAUDE_CLI_DEFAULT_MODEL_REF = "claude-cli/claude-opus-4-8";
-export const CODEX_APP_SERVER_DEFAULT_MODEL_REF = OPENAI_API_DEFAULT_MODEL_REF;
-export const GEMINI_CLI_DEFAULT_MODEL_REF = "google-gemini-cli/gemini-3.1-pro-preview";
+export {
+  ANTHROPIC_API_DEFAULT_MODEL_REF,
+  CLAUDE_CLI_DEFAULT_MODEL_REF,
+  CODEX_APP_SERVER_DEFAULT_MODEL_REF,
+  GEMINI_CLI_DEFAULT_MODEL_REF,
+  OPENAI_API_DEFAULT_MODEL_REF,
+  type InferenceBackendKind,
+} from "./onboard-inference-ambient.js";
 
-export type InferenceBackendKind =
-  | "existing-model"
-  | "openai-api-key"
-  | "anthropic-api-key"
-  | "claude-cli"
-  | "codex-cli"
-  | "gemini-cli";
+const CODEX_MACOS_APP_NAMES = ["ChatGPT.app", "Codex.app", "Codex Beta.app"] as const;
+const CODEX_MACOS_APP_PROBE_TIMEOUT_MS = 3_000;
 
-export type InferenceBackendCandidate = {
-  kind: InferenceBackendKind;
-  modelRef: string;
-  /** Short human label, e.g. "Claude Code CLI". */
-  label: string;
-  /** One-line provenance, e.g. "logged in", "ANTHROPIC_API_KEY set". */
-  detail: string;
-  /**
-   * true: credentials verified; false: definitively logged out; undefined:
-   * unknown (e.g. macOS keychain-backed logins we must not prompt for here).
-   */
-  credentials?: boolean;
-};
-
-export type DetectInferenceBackendsDeps = {
-  probeLocalCommand?: typeof probeLocalCommand;
-  readClaudeCliCredentials?: () => { type: string } | null;
-  readCodexCliCredentials?: () => { type: string } | null;
-  readGeminiCliCredentials?: () => { type: string } | null;
-};
-
-export type DetectInferenceBackendsOptions = {
-  config?: OpenClawConfig;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  deps?: DetectInferenceBackendsDeps;
-};
-
-function detectCliCredentialState(params: {
-  probe: LocalCommandProbe;
-  hasStoredCredentials: boolean;
-  platform: NodeJS.Platform;
-}): boolean | undefined {
-  if (!params.probe.found) {
+async function probeCodexCommand(): Promise<LocalCommandProbe> {
+  const pathProbe = await probeLocalCommand("codex");
+  if (pathProbe.found || pathProbe.failure === "error" || process.platform !== "darwin") {
+    return pathProbe;
+  }
+  const home = process.env.HOME?.trim() || os.homedir();
+  const appExecutables = new Set(
+    CODEX_MACOS_APP_NAMES.flatMap((appName) => [
+      path.join("/Applications", appName, "Contents", "Resources", "codex"),
+      path.join(home, "Applications", appName, "Contents", "Resources", "codex"),
+    ]),
+  );
+  for (const executable of appExecutables) {
+    const appProbe = await probeLocalCommand(executable, ["--version"], {
+      timeoutMs: CODEX_MACOS_APP_PROBE_TIMEOUT_MS,
+    });
+    if (appProbe.found || appProbe.failure === "error") {
+      return appProbe;
+    }
+  }
+  return pathProbe;
+}
+export function resolveConfiguredModelCandidate(
+  options: {
+    config?: OpenClawConfig;
+    agentId?: string;
+  } = {},
+): InferenceBackendCandidate | undefined {
+  const defaultAgentId = options.config
+    ? options.agentId?.trim() || tryResolveLegacyCompatibilityAgentId(options.config)
+    : undefined;
+  const defaultAgentModel =
+    options.config && defaultAgentId
+      ? resolveAgentConfig(options.config, defaultAgentId)?.model
+      : undefined;
+  const existingModel =
+    resolveAgentModelPrimaryValue(defaultAgentModel) ??
+    resolveAgentModelPrimaryValue(options.config?.agents?.defaults?.model);
+  if (!existingModel) {
     return undefined;
   }
-  if (params.hasStoredCredentials) {
-    return true;
-  }
-  // On macOS both CLIs may keep their login in the keychain, which we must not
-  // read here (it can trigger a password prompt). Missing file creds is only a
-  // definitive logout signal elsewhere.
-  return params.platform === "darwin" ? undefined : false;
+  const resolved = resolveDefaultModelForAgent({
+    cfg: options.config ?? {},
+    ...(defaultAgentId ? { agentId: defaultAgentId } : {}),
+  });
+  const profileId = splitTrailingAuthProfile(existingModel).profile;
+  const modelRef = resolved
+    ? resolveConfiguredRouteModelLabel({
+        configuredRef: existingModel,
+        resolved,
+        ...(profileId ? { profileId } : {}),
+      })
+    : existingModel;
+  return {
+    kind: "existing-model",
+    modelRef,
+    label: "Current model",
+    detail: `${modelRef} — already configured`,
+    credentials: true,
+  };
 }
 
-function describeCliDetail(credentials: boolean | undefined): string {
-  if (credentials === true) {
-    return "logged in";
-  }
-  if (credentials === false) {
-    return "installed, not logged in";
-  }
-  return "installed";
-}
-
-/**
- * Detect usable inference backends in ladder order. Returns candidates only
- * for backends that exist on this machine; the first entry is the bootstrap
- * default. Backends that are definitively logged out sink below logged-in and
- * unknown ones so a stale install never outranks a working login.
- */
 export async function detectInferenceBackends(
-  options: DetectInferenceBackendsOptions = {},
+  options: {
+    config?: OpenClawConfig;
+    agentId?: string;
+  } = {},
 ): Promise<InferenceBackendCandidate[]> {
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
-  const probe = options.deps?.probeLocalCommand ?? probeLocalCommand;
-  const readClaude =
-    options.deps?.readClaudeCliCredentials ??
-    (() => readClaudeCliCredentialsCached({ allowKeychainPrompt: false, ttlMs: 60_000 }));
-  const readCodex =
-    options.deps?.readCodexCliCredentials ??
-    (() => readCodexCliCredentialsCached({ allowKeychainPrompt: false, ttlMs: 60_000 }));
-  const readGemini =
-    options.deps?.readGeminiCliCredentials ??
-    (() => readGeminiCliCredentialsCached({ ttlMs: 60_000 }));
-
-  const candidates: InferenceBackendCandidate[] = [];
-  const existingModel = resolveAgentModelPrimaryValue(options.config?.agents?.defaults?.model);
-  if (existingModel) {
-    candidates.push({
-      kind: "existing-model",
-      modelRef: existingModel,
-      label: "Current model",
-      detail: "already configured",
-      credentials: true,
-    });
-  }
-  if (env.OPENAI_API_KEY?.trim()) {
-    candidates.push({
-      kind: "openai-api-key",
-      modelRef: OPENAI_API_DEFAULT_MODEL_REF,
-      label: "OpenAI API key",
-      detail: "OPENAI_API_KEY set",
-      credentials: true,
-    });
-  }
-  if (env.ANTHROPIC_API_KEY?.trim()) {
-    candidates.push({
-      kind: "anthropic-api-key",
-      modelRef: ANTHROPIC_API_DEFAULT_MODEL_REF,
-      label: "Anthropic API key",
-      detail: "ANTHROPIC_API_KEY set",
-      credentials: true,
-    });
-  }
+  const configured = resolveConfiguredModelCandidate(options);
+  const candidates: InferenceBackendCandidate[] = configured ? [configured] : [];
+  const envCandidates = detectAmbientInferenceBackends();
 
   const [claudeProbe, codexProbe, geminiProbe] = await Promise.all([
-    probe("claude"),
-    probe("codex"),
-    probe("gemini"),
+    probeLocalCommand("claude"),
+    probeCodexCommand(),
+    probeLocalCommand("gemini"),
   ]);
+  if (codexProbe.failure === "error" || codexProbe.timedOut) {
+    throw new Error(
+      `Codex detection failed (${codexProbe.command}): ${codexProbe.error ?? "version probe failed"}. Check the Codex installation and execution permissions, then retry setup.`,
+    );
+  }
   const cliCandidates: InferenceBackendCandidate[] = [];
-  if (claudeProbe.found) {
-    const credentials = detectCliCredentialState({
-      probe: claudeProbe,
-      hasStoredCredentials: readClaude() !== null,
-      platform,
-    });
+  if (claudeProbe.found && !claudeProbe.timedOut) {
     cliCandidates.push({
       kind: "claude-cli",
       modelRef: CLAUDE_CLI_DEFAULT_MODEL_REF,
       label: "Claude Code",
-      detail: describeCliDetail(credentials),
-      ...(credentials === undefined ? {} : { credentials }),
+      detail: "installed; login status unverified",
     });
   }
-  if (codexProbe.found) {
-    const credentials = detectCliCredentialState({
-      probe: codexProbe,
-      hasStoredCredentials: readCodex() !== null,
-      platform,
-    });
+  let storedCodexCredentials: boolean;
+  try {
+    const home = resolveOsHomeDir(process.env) || process.env.CODEX_HOME?.trim();
+    storedCodexCredentials = Boolean(home) && hasCodexCliAuthFile(resolveCodexCliHomePath());
+  } catch (error) {
+    throw new Error(
+      `Codex sign-in detection failed: ${formatErrorMessage(error)}. Check access to the Codex home, then retry setup.`,
+      { cause: error },
+    );
+  }
+  if (codexProbe.found || storedCodexCredentials) {
     cliCandidates.push({
       kind: "codex-cli",
       modelRef: CODEX_APP_SERVER_DEFAULT_MODEL_REF,
       label: "Codex",
-      detail: describeCliDetail(credentials),
-      ...(credentials === undefined ? {} : { credentials }),
+      detail: storedCodexCredentials
+        ? codexProbe.found
+          ? "installed; stored credentials found; login status unverified"
+          : "stored credentials found; runtime installation required"
+        : "installed; login status unverified",
+      credentials: storedCodexCredentials,
     });
   }
-  if (geminiProbe.found) {
-    // Gemini CLI stores its OAuth login in a plain file on every platform (no
-    // keychain), so a missing credential file is a definitive logout signal.
-    const credentials = readGemini() !== null;
+  if (geminiProbe.found && !geminiProbe.timedOut) {
+    const credentials =
+      readGeminiCliCredentialsCached({ ttlMs: 60_000 }) !== null ? true : undefined;
     cliCandidates.push({
       kind: "gemini-cli",
       modelRef: GEMINI_CLI_DEFAULT_MODEL_REF,
       label: "Gemini CLI",
-      detail: describeCliDetail(credentials),
-      credentials,
+      detail: credentials ? "installed; credentials found" : "installed; login status unavailable",
+      ...(credentials === undefined ? {} : { credentials }),
     });
   }
-  // Stable partition: logged-out installs sink, ladder order preserved inside
-  // each partition (claude before codex before gemini per the documented ladder).
-  candidates.push(
-    ...cliCandidates.filter((candidate) => candidate.credentials !== false),
-    ...cliCandidates.filter((candidate) => candidate.credentials === false),
-  );
-  return candidates;
+  return [...candidates, ...envCandidates, ...cliCandidates];
 }

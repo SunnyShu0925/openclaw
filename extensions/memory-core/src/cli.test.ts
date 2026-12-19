@@ -1,26 +1,39 @@
-// Memory Core tests cover cli plugin behavior.
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { stripVTControlCharacters } from "node:util";
 import { Command } from "commander";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
+import { resolveSessionTranscriptsDirForAgent as resolveTestSessionTranscriptsDirForAgent } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
 import {
-  firstWrittenJsonArg,
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "openclaw/plugin-sdk/runtime-config-snapshot";
+import {
+  normalizeSessionDeliveryState,
+  upsertSessionEntry,
+} from "openclaw/plugin-sdk/session-store-runtime";
+import { appendSessionTranscriptMessageByIdentity } from "openclaw/plugin-sdk/session-transcript-runtime";
+import { resolveOpenClawAgentSqlitePath } from "openclaw/plugin-sdk/sqlite-runtime";
+import { closeOpenClawAgentDatabasesForTest } from "openclaw/plugin-sdk/sqlite-runtime-testing";
+import {
+  firstWrittenJsonArg as jsonValue,
   spyRuntimeErrors,
   spyRuntimeJson,
   spyRuntimeLogs,
 } from "openclaw/plugin-sdk/test-fixtures";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { openMemoryCoreStateStore } from "./memory-core-state-store.js";
+import type { MemoryForgetReport } from "./memory-forget-report.js";
+import { MemorySyncOutcomeLedger } from "./memory/manager-sync-outcome.js";
 import {
-  configureMemoryCoreDreamingStateForTests,
-  resetMemoryCoreDreamingStateForTests,
-} from "./dreaming-state.js";
-import {
-  readShortTermRecallEntries,
-  recordShortTermRecalls,
-  testing as shortTermTesting,
-} from "./short-term-promotion.js";
+  configureMemoryCoreStateForTests,
+  createMemoryCoreTestHarness,
+  resetMemoryCoreStateForTests,
+} from "./test-helpers.js";
 
 const getMemorySearchManager = vi.hoisted(() => vi.fn());
+const forgetMemoryEntries = vi.hoisted(() => vi.fn());
 const getRuntimeConfig = vi.hoisted(() => vi.fn(() => ({})));
 const resolveDefaultAgentId = vi.hoisted(() => vi.fn(() => "main"));
 const resolveCommandSecretRefsViaGateway = vi.hoisted(() =>
@@ -31,69 +44,81 @@ const resolveCommandSecretRefsViaGateway = vi.hoisted(() =>
 );
 
 async function expectPathMissing(targetPath: string): Promise<void> {
-  let error: unknown;
-  try {
-    await fs.stat(targetPath);
-  } catch (caught) {
-    error = caught;
-  }
-  expect(error).toBeInstanceOf(Error);
-  expect((error as NodeJS.ErrnoException).code).toBe("ENOENT");
+  await expect(fs.stat(targetPath)).rejects.toMatchObject({ code: "ENOENT" });
 }
 
-vi.mock("./cli.host.runtime.js", async () => {
-  const [runtimeCli, runtimeCore, runtimeFiles] = await Promise.all([
-    import("openclaw/plugin-sdk/memory-core-host-runtime-cli"),
-    import("openclaw/plugin-sdk/memory-core-host-runtime-core"),
-    import("openclaw/plugin-sdk/memory-core-host-runtime-files"),
-  ]);
-  return {
-    colorize: runtimeCli.colorize,
-    defaultRuntime: runtimeCli.defaultRuntime,
-    formatErrorMessage: runtimeCli.formatErrorMessage,
-    getMemorySearchManager,
-    isRich: runtimeCli.isRich,
-    listMemoryFiles: runtimeFiles.listMemoryFiles,
-    getRuntimeConfig,
-    normalizeExtraMemoryPaths: runtimeFiles.normalizeExtraMemoryPaths,
-    resolveCommandSecretRefsViaGateway,
-    resolveDefaultAgentId,
-    resolveSessionTranscriptsDirForAgent: runtimeCore.resolveSessionTranscriptsDirForAgent,
-    resolveStateDir: runtimeCore.resolveStateDir,
-    setVerbose: runtimeCli.setVerbose,
-    shortenHomeInString: runtimeCli.shortenHomeInString,
-    shortenHomePath: runtimeCli.shortenHomePath,
-    theme: runtimeCli.theme,
-    withManager: runtimeCli.withManager,
-    withProgress: runtimeCli.withProgress,
-    withProgressTotals: runtimeCli.withProgressTotals,
-  };
-});
+async function seedCliBackfillTranscript(
+  sessionId: string,
+  days: string[],
+  metadata: Partial<Parameters<typeof upsertSessionEntry>[0]["entry"]> = {},
+): Promise<void> {
+  setRuntimeConfigSnapshot(getRuntimeConfig());
+  const agentId = "main";
+  const sessionsDir = resolveTestSessionTranscriptsDirForAgent(agentId);
+  const storePath = path.join(sessionsDir, "sessions.json");
+  const sessionKey = `agent:${agentId}:cli-session-backfill:${sessionId}`;
+  const entry = { ...metadata, sessionId, updatedAt: Date.now() };
+  await fs.mkdir(sessionsDir, { recursive: true });
+  await upsertSessionEntry({ agentId, sessionKey, storePath, entry });
+  for (const day of days) {
+    await appendSessionTranscriptMessageByIdentity({
+      agentId,
+      sessionId,
+      sessionKey,
+      storePath,
+      message: {
+        role: "user",
+        content: `CLI lifecycle note for ${day}`,
+        timestamp: `${day}T12:00:00.000Z`,
+        __openclaw: { senderIsOwner: true },
+      },
+    });
+  }
+  await upsertSessionEntry({ agentId, sessionKey, storePath, entry });
+}
+
+vi.mock("./memory-forget.js", () => ({ forgetMemoryEntries }));
+
+vi.mock("./memory/index.js", () => ({ getMemorySearchManager }));
+vi.mock("openclaw/plugin-sdk/memory-core-host-runtime-cli", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/memory-core-host-runtime-cli")>()),
+  resolveCommandSecretRefsViaGateway,
+}));
+vi.mock("openclaw/plugin-sdk/memory-core-host-runtime-core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/memory-core-host-runtime-core")>()),
+  resolveDefaultAgentId,
+}));
+vi.mock("openclaw/plugin-sdk/runtime-config-snapshot", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/runtime-config-snapshot")>()),
+  captureRuntimeConfigAsyncReader: () => async () => {
+    const cfg = getRuntimeConfig();
+    setRuntimeConfigSnapshot(cfg);
+    return cfg;
+  },
+}));
 
 let registerMemoryCli: typeof import("./cli.js").registerMemoryCli;
 let defaultRuntime: typeof import("openclaw/plugin-sdk/memory-core-host-runtime-cli").defaultRuntime;
-let isVerbose: typeof import("openclaw/plugin-sdk/memory-core-host-runtime-cli").isVerbose;
 let setVerbose: typeof import("openclaw/plugin-sdk/memory-core-host-runtime-cli").setVerbose;
 let fixtureRoot = "";
 let workspaceFixtureRoot = "";
-let qmdFixtureRoot = "";
 let workspaceCaseId = 0;
-let qmdCaseId = 0;
+
+const { createTempWorkspace } = createMemoryCoreTestHarness();
 
 beforeAll(async () => {
-  await configureMemoryCoreDreamingStateForTests();
   ({ registerMemoryCli } = await import("./cli.js"));
-  ({ defaultRuntime, isVerbose, setVerbose } =
+  ({ defaultRuntime, setVerbose } =
     await import("openclaw/plugin-sdk/memory-core-host-runtime-cli"));
-  fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "memory-cli-fixtures-"));
+  fixtureRoot = await createTempWorkspace("memory-cli-fixtures-");
   workspaceFixtureRoot = path.join(fixtureRoot, "workspace");
-  qmdFixtureRoot = path.join(fixtureRoot, "qmd");
   await fs.mkdir(workspaceFixtureRoot, { recursive: true });
-  await fs.mkdir(qmdFixtureRoot, { recursive: true });
 });
 
 beforeEach(() => {
+  process.exitCode = 0;
   getMemorySearchManager.mockReset();
+  forgetMemoryEntries.mockReset();
   getRuntimeConfig.mockReset().mockReturnValue({});
   resolveDefaultAgentId.mockReset().mockReturnValue("main");
   resolveCommandSecretRefsViaGateway.mockReset().mockImplementation(async ({ config }) => ({
@@ -103,1074 +128,704 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeOpenClawAgentDatabasesForTest();
+  clearRuntimeConfigSnapshot();
   vi.restoreAllMocks();
-  process.exitCode = undefined;
+  vi.unstubAllEnvs();
+  process.exitCode = 0;
   setVerbose(false);
 });
 
-afterAll(async () => {
-  if (!fixtureRoot) {
-    return;
+const inactiveMemorySecretDiagnostic = "memory.search.remote.apiKey inactive"; // pragma: allowlist secret
+
+function memoryCoreConfig(config: Record<string, unknown>) {
+  return { plugins: { entries: { "memory-core": { config } } } };
+}
+
+function memoryStatus(overrides: Record<string, unknown> = {}) {
+  return {
+    backend: "builtin" as const,
+    files: 0,
+    chunks: 0,
+    dirty: false,
+    workspaceDir: "/tmp/openclaw",
+    dbPath: "/tmp/memory.sqlite",
+    provider: "openai",
+    model: "text-embedding-3-small",
+    requestedProvider: "openai",
+    vector: { enabled: true, storeAvailable: true, semanticAvailable: true, available: true },
+    ...overrides,
+  };
+}
+
+function mockManager(manager: Record<string, unknown>) {
+  getMemorySearchManager.mockResolvedValueOnce({ manager });
+}
+
+function mockStatus(
+  overrides: Record<string, unknown> | (() => Record<string, unknown>),
+  methods: Record<string, unknown> = {},
+) {
+  mockManager({
+    status: () => memoryStatus(typeof overrides === "function" ? overrides() : overrides),
+    close: vi.fn(async () => {}),
+    ...methods,
+  });
+}
+
+function loggedOutput(spy: ReturnType<typeof vi.spyOn>): string {
+  return stripVTControlCharacters(
+    spy.mock.calls
+      .map((call: unknown[]) => (typeof call[0] === "string" ? call[0] : ""))
+      .join("\n"),
+  );
+}
+
+function expectLogged(spy: ReturnType<typeof vi.spyOn>, ...expected: string[]) {
+  const output = loggedOutput(spy);
+  for (const text of expected) {
+    expect(output).toContain(text);
   }
-  await fs.rm(fixtureRoot, { recursive: true, force: true });
-  resetMemoryCoreDreamingStateForTests();
+}
+
+function expectNotLogged(spy: ReturnType<typeof vi.spyOn>, expected: string) {
+  expect(loggedOutput(spy)).not.toContain(expected);
+}
+
+function captureOutput() {
+  return {
+    json: spyRuntimeJson(defaultRuntime),
+    log: spyRuntimeLogs(defaultRuntime),
+  };
+}
+
+async function run(args: string[] | string, hostOptions?: Parameters<typeof registerMemoryCli>[1]) {
+  const program = new Command().name("test");
+  registerMemoryCli(program, hostOptions);
+  const argv = typeof args === "string" ? args.split(" ") : args;
+  await program.parseAsync(["memory", ...argv], { from: "user" });
+}
+
+const configuredAgents = {
+  agents: { ownership: "explicit" as const, entries: { main: {}, ops: {} } },
+};
+
+function indexConfig(workspace: string, search: Record<string, unknown> = {}): OpenClawConfig {
+  return {
+    agents: { defaults: { workspace }, entries: { main: {} } },
+    memory: {
+      search: {
+        provider: "none",
+        sources: ["memory"],
+        store: { vector: { enabled: false } },
+        ...search,
+      },
+    },
+    plugins: { enabled: false },
+  };
+}
+
+async function useRealManager() {
+  const memory = await vi.importActual<typeof import("./memory/index.js")>("./memory/index.js");
+  getMemorySearchManager.mockImplementation(memory.getMemorySearchManager);
+  return memory;
+}
+
+function setMemorySecret(id: string) {
+  getRuntimeConfig.mockReturnValue({
+    memory: { search: { remote: { apiKey: { source: "env", provider: "default", id } } } },
+  });
+}
+
+it("resets and rebuilds the real index without changing canonical session bytes or other owners", async () => {
+  const stateDir = path.join(fixtureRoot, `reset-state-${workspaceCaseId++}`);
+  const workspaceDir = path.join(fixtureRoot, `reset-workspace-${workspaceCaseId++}`);
+  await fs.mkdir(workspaceDir, { recursive: true });
+  await fs.writeFile(
+    path.join(workspaceDir, "MEMORY.md"),
+    "# Memory\nThe observatory uses a copper telescope.\n",
+  );
+  vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+  const cfg = indexConfig(workspaceDir);
+  getRuntimeConfig.mockReturnValue(cfg);
+  await seedCliBackfillTranscript("reset-survivor", ["2026-01-01"]);
+  const actualMemory = await useRealManager();
+  await run("index --agent main");
+  const db = new DatabaseSync(resolveOpenClawAgentSqlitePath({ agentId: "main" }));
+  try {
+    db.exec("ALTER TABLE session_pending_inputs DROP COLUMN consumed_event_id");
+    const pendingInputSchema = () =>
+      db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'session_pending_inputs'").get();
+    const beforePendingInputSchema = pendingInputSchema();
+    const nonMemoryTables = (
+      db
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .all() as Array<{ name: string }>
+    ).filter(({ name }) => !name.startsWith("memory_index_") && name !== "memory_embedding_cache");
+    const snapshot = () =>
+      nonMemoryTables.map(({ name }) => ({
+        name,
+        rows: db
+          .prepare(`SELECT * FROM "${name}"`)
+          .all()
+          .map((row) => JSON.stringify(row))
+          .toSorted(),
+      }));
+    const before = snapshot();
+    expect(db.prepare("SELECT COUNT(*) AS count FROM transcript_events").get()).toEqual({
+      count: 2,
+    });
+    const indexedContent = () =>
+      db
+        .prepare("SELECT path, text, embedding FROM memory_index_chunks ORDER BY path, start_line")
+        .all();
+    const beforeIndex = indexedContent();
+    expect(beforeIndex.some((row) => String(row.text).includes("copper telescope"))).toBe(true);
+    await run("reset --agent main --yes");
+    expect(pendingInputSchema()).toEqual(beforePendingInputSchema);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM memory_index_chunks").get()).toEqual({
+      count: 0,
+    });
+    expect(snapshot()).toEqual(before);
+    await run("index --agent main");
+    expect(indexedContent()).toEqual(beforeIndex);
+    expect(snapshot()).toEqual(before);
+  } finally {
+    db.close();
+    await actualMemory.closeAllMemorySearchManagers();
+  }
 });
 
-describe("memory cli", () => {
-  const inactiveMemorySecretDiagnostic = "agents.defaults.memorySearch.remote.apiKey inactive"; // pragma: allowlist secret
-
-  function firstMockCallArg(mock: { mock: { calls: unknown[][] } }, label: string): unknown {
-    const call = mock.mock.calls[0];
-    if (!call) {
-      throw new Error(`expected ${label} call`);
-    }
-    return call[0];
+it("requires reset confirmation and does not create missing agent databases", async () => {
+  const stateDir = path.join(fixtureRoot, `missing-reset-${workspaceCaseId++}`);
+  vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+  getRuntimeConfig.mockReturnValue(configuredAgents);
+  await expect(run("reset")).rejects.toThrow("--yes");
+  const log = spyRuntimeLogs(defaultRuntime);
+  await run("reset --yes");
+  for (const agentId of ["main", "ops"]) {
+    expect(log).toHaveBeenCalledWith(`No memory index to reset (${agentId}).`);
+    await expectPathMissing(resolveOpenClawAgentSqlitePath({ agentId }));
   }
+  expect(getMemorySearchManager).not.toHaveBeenCalled();
+  expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
+});
 
-  function expectCliSync(sync: ReturnType<typeof vi.fn>) {
-    const syncCall = firstMockCallArg(sync, "sync") as {
-      reason?: unknown;
-      force?: unknown;
-      progress?: unknown;
-    };
-    expect(syncCall.reason).toBe("cli");
-    expect(syncCall.force).toBe(false);
-    expect(typeof syncCall.progress).toBe("function");
-  }
-
-  function makeMemoryStatus(overrides: Record<string, unknown> = {}) {
-    return {
-      backend: "builtin",
-      files: 0,
-      chunks: 0,
-      dirty: false,
-      workspaceDir: "/tmp/openclaw",
-      dbPath: "/tmp/memory.sqlite",
-      provider: "openai",
-      model: "text-embedding-3-small",
-      requestedProvider: "openai",
-      vector: { enabled: true, storeAvailable: true, semanticAvailable: true, available: true },
-      ...overrides,
-    };
-  }
-
-  function mockManager(manager: Record<string, unknown>) {
-    getMemorySearchManager.mockResolvedValueOnce({ manager });
-  }
-
-  function setupMemoryStatusWithInactiveSecretDiagnostics(close: ReturnType<typeof vi.fn>) {
-    resolveCommandSecretRefsViaGateway.mockResolvedValueOnce({
-      resolvedConfig: {},
-      diagnostics: [inactiveMemorySecretDiagnostic] as string[],
-    });
-    mockManager({
-      probeVectorAvailability: vi.fn(async () => true),
-      status: () => makeMemoryStatus({ workspaceDir: undefined }),
-      close,
-    });
-  }
-
-  function hasLoggedInactiveSecretDiagnostic(spy: ReturnType<typeof vi.spyOn>) {
-    return spy.mock.calls.some(
-      (call: unknown[]) =>
-        typeof call[0] === "string" && call[0].includes(inactiveMemorySecretDiagnostic),
-    );
-  }
-
-  function stripAnsi(value: string) {
-    let output = "";
-    for (let index = 0; index < value.length; index += 1) {
-      if (value.charCodeAt(index) !== 0x1b) {
-        output += value[index] ?? "";
-        continue;
-      }
-      if (value[index + 1] !== "[") {
-        continue;
-      }
-      index += 2;
-      while (index < value.length) {
-        const code = value.charCodeAt(index);
-        if (code >= 0x40 && code <= 0x7e) {
-          break;
-        }
-        index += 1;
-      }
-    }
-    return output;
-  }
-
-  function loggedOutput(spy: ReturnType<typeof vi.spyOn>) {
-    return spy.mock.calls
-      .map((call: unknown[]) => (typeof call[0] === "string" ? call[0] : ""))
-      .join("\n")
-      .split("\n")
-      .map(stripAnsi)
-      .join("\n");
-  }
-
-  function expectLogged(spy: ReturnType<typeof vi.spyOn>, expected: string) {
-    expect(loggedOutput(spy)).toContain(expected);
-  }
-
-  function expectNotLogged(spy: ReturnType<typeof vi.spyOn>, expected: string) {
-    expect(loggedOutput(spy)).not.toContain(expected);
-  }
-
-  async function runMemoryCli(args: string[]) {
-    const program = new Command();
-    program.name("test");
-    registerMemoryCli(program);
-    await program.parseAsync(["memory", ...args], { from: "user" });
-  }
-
-  it("rejects invalid memory search numeric options before running the command", async () => {
-    const program = new Command();
-    program.name("test");
-    program.exitOverride();
-    program.configureOutput({
-      writeErr: () => {},
-      writeOut: () => {},
-    });
-    registerMemoryCli(program);
-
-    await expect(
-      program.parseAsync(["memory", "search", "hello", "--max-results", "nope"], {
-        from: "user",
-      }),
-    ).rejects.toThrow("--max-results must be a positive integer.");
-    expect(getMemorySearchManager).not.toHaveBeenCalled();
-  });
-
-  it("rejects fractional memory search result limits before running the command", async () => {
-    const program = new Command();
-    program.name("test");
-    program.exitOverride();
-    program.configureOutput({
-      writeErr: () => {},
-      writeOut: () => {},
-    });
-    registerMemoryCli(program);
-
-    await expect(
-      program.parseAsync(["memory", "search", "hello", "--max-results", "2.5"], {
-        from: "user",
-      }),
-    ).rejects.toThrow("--max-results must be a positive integer.");
-    expect(getMemorySearchManager).not.toHaveBeenCalled();
-  });
-
-  it("rejects invalid memory promote numeric options before running the command", async () => {
-    const program = new Command();
-    program.name("test");
-    program.exitOverride();
-    program.configureOutput({
-      writeErr: () => {},
-      writeOut: () => {},
-    });
-    registerMemoryCli(program);
-
-    await expect(
-      program.parseAsync(["memory", "promote", "--limit", "Infinity"], { from: "user" }),
-    ).rejects.toThrow("--limit must be a positive integer.");
-    expect(getMemorySearchManager).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [["search", "hello", "--max-results", "0x10"], "--max-results must be a positive integer."],
-    [["search", "hello", "--max-results", "1e2"], "--max-results must be a positive integer."],
-    [["search", "hello", "--min-score", "0x1"], "--min-score must be a finite number."],
-    [["search", "hello", "--min-score", "1e-1"], "--min-score must be a finite number."],
-    [
-      ["promote", "--min-recall-count", "0x1"],
-      "--min-recall-count must be a non-negative integer.",
-    ],
-    [
-      ["promote", "--min-unique-queries", "1e2"],
-      "--min-unique-queries must be a non-negative integer.",
-    ],
-  ])("rejects non-decimal memory numeric option %j", async (args, message) => {
-    const program = new Command();
-    program.name("test");
-    program.exitOverride();
-    program.configureOutput({
-      writeErr: () => {},
-      writeOut: () => {},
-    });
-    registerMemoryCli(program);
-
-    await expect(program.parseAsync(["memory", ...args], { from: "user" })).rejects.toThrow(
-      message,
-    );
-    expect(getMemorySearchManager).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["--limit", "1.5", "--limit must be a positive integer."],
-    ["--min-recall-count", "1.5", "--min-recall-count must be a non-negative integer."],
-    ["--min-unique-queries", "1.5", "--min-unique-queries must be a non-negative integer."],
-  ])(
-    "rejects fractional memory promote %s values before running the command",
-    async (flag, value, message) => {
-      const program = new Command();
-      program.name("test");
-      program.exitOverride();
-      program.configureOutput({
-        writeErr: () => {},
-        writeOut: () => {},
-      });
-      registerMemoryCli(program);
-
-      await expect(
-        program.parseAsync(["memory", "promote", flag, value], { from: "user" }),
-      ).rejects.toThrow(message);
-      expect(getMemorySearchManager).not.toHaveBeenCalled();
-    },
-  );
-
-  function captureHelpOutput(command: Command | undefined) {
-    let output = "";
-    const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(((
-      chunk: string | Uint8Array,
-    ) => {
-      output += String(chunk);
-      return true;
-    }) as typeof process.stdout.write);
-    try {
-      command?.outputHelp();
-      return output;
-    } finally {
-      writeSpy.mockRestore();
-    }
-  }
-
-  function getMemoryHelpText() {
-    const program = new Command();
-    registerMemoryCli(program);
-    const memoryCommand = program.commands.find((command) => command.name() === "memory");
-    return captureHelpOutput(memoryCommand);
-  }
-
-  async function withQmdIndexDb(content: string, run: (dbPath: string) => Promise<void>) {
-    const dbPath = path.join(qmdFixtureRoot, `case-${qmdCaseId++}.sqlite`);
-    await fs.writeFile(dbPath, content, "utf-8");
-    await run(dbPath);
-  }
-
-  async function withTempWorkspace(run: (workspaceDir: string) => Promise<void>) {
-    const workspaceDir = path.join(workspaceFixtureRoot, `case-${workspaceCaseId++}`);
-    await fs.mkdir(path.join(workspaceDir, "memory", ".dreams"), { recursive: true });
-    await run(workspaceDir);
-  }
-
-  async function writeDailyMemoryNote(
-    workspaceDir: string,
-    date: string,
-    lines: string[],
-  ): Promise<void> {
-    const notePath = path.join(workspaceDir, "memory", `${date}.md`);
-    await fs.writeFile(notePath, `${lines.join("\n")}\n`, "utf-8");
-  }
-
-  async function expectCloseFailureAfterCommand(params: {
-    args: string[];
-    manager: Record<string, unknown>;
-    beforeExpect?: () => void;
-  }) {
-    const close = vi.fn(async () => {
-      throw new Error("close boom");
-    });
-    mockManager({ ...params.manager, close });
-
-    const error = spyRuntimeErrors(defaultRuntime);
-    await runMemoryCli(params.args);
-
-    params.beforeExpect?.();
-    expect(close).toHaveBeenCalled();
-    expect(error).toHaveBeenCalledWith("Memory manager close failed: close boom");
-    expect(process.exitCode).toBeUndefined();
-  }
-
-  it("prints vector status when available", async () => {
-    const close = vi.fn(async () => {});
-    const probeVectorAvailability = vi.fn(async () => true);
-    mockManager({
-      probeVectorAvailability,
-      status: () =>
-        makeMemoryStatus({
-          files: 2,
-          chunks: 5,
-          cache: { enabled: true, entries: 123, maxEntries: 50000 },
-          fts: { enabled: true, available: true },
-          vector: {
-            enabled: true,
-            storeAvailable: true,
-            semanticAvailable: true,
-            available: true,
-            extensionPath: "/opt/sqlite-vec.dylib",
-            dims: 1024,
-          },
-        }),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
-    expect(probeVectorAvailability).not.toHaveBeenCalled();
-    expectLogged(log, "Vector store: ready");
-    expectLogged(log, "Semantic vectors: ready");
-    expectLogged(log, "Vector dims: 1024");
-    expectLogged(log, "Vector path: /opt/sqlite-vec.dylib");
-    expectLogged(log, "FTS: ready");
-    expectLogged(log, "Embedding cache: enabled (123 entries)");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("prints index identity mismatch reasons", async () => {
-    const close = vi.fn(async () => {});
-    mockManager({
-      status: () =>
-        makeMemoryStatus({
-          dirty: true,
-          provider: "ollama",
-          model: "nomic-embed-text",
-          requestedProvider: "ollama",
-          custom: {
-            indexIdentity: {
-              status: "mismatched",
-              reason: "index was built for provider openai, expected ollama",
-            },
-          },
-        }),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
-    expectLogged(log, "Provider: ollama (requested: ollama)");
-    expectLogged(log, "Dirty: yes");
-    expectLogged(log, "Index identity: index was built for provider openai, expected ollama");
-    expectLogged(log, "Vector search: paused until memory is rebuilt");
-    expectLogged(log, "Fix: Run: openclaw memory status --index --agent main");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("keeps plain status from probing vector or embeddings", async () => {
-    const close = vi.fn(async () => {});
-    const probeVectorAvailability = vi.fn(async () => {
-      throw new Error("unexpected vector probe");
-    });
-    const probeEmbeddingAvailability = vi.fn(async () => {
-      throw new Error("unexpected embedding probe");
-    });
-    mockManager({
-      probeVectorAvailability,
-      probeEmbeddingAvailability,
-      status: () =>
-        makeMemoryStatus({
-          provider: "auto",
-          requestedProvider: "auto",
-          vector: { enabled: true },
-        }),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
-    expect(probeVectorAvailability).not.toHaveBeenCalled();
-    expect(probeEmbeddingAvailability).not.toHaveBeenCalled();
-    expectLogged(log, "Provider: auto");
-    expectLogged(log, "Vector store: unknown");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("resolves configured memory SecretRefs through gateway snapshot", async () => {
-    const config = {
-      agents: {
-        defaults: {
-          memorySearch: {
-            remote: {
-              apiKey: { source: "env", provider: "default", id: "MEMORY_REMOTE_API_KEY" },
-            },
-          },
-        },
-      },
-    };
-    getRuntimeConfig.mockReturnValue(config);
-    const close = vi.fn(async () => {});
-    mockManager({
-      probeVectorAvailability: vi.fn(async () => true),
-      status: () => makeMemoryStatus(),
-      close,
-    });
-
-    await runMemoryCli(["status"]);
-
-    const secretRefsCall = firstMockCallArg(
-      resolveCommandSecretRefsViaGateway,
-      "resolve command secret refs",
-    ) as { config?: unknown; commandName?: unknown; targetIds?: unknown };
-    expect(secretRefsCall.config).toBe(config);
-    expect(secretRefsCall.commandName).toBe("memory status");
-    expect(secretRefsCall.targetIds).toStrictEqual(
-      new Set([
-        "agents.defaults.memorySearch.remote.apiKey",
-        "agents.list[].memorySearch.remote.apiKey",
-      ]),
-    );
-  });
-
-  it("logs gateway secret diagnostics for non-json status output", async () => {
-    const close = vi.fn(async () => {});
-    setupMemoryStatusWithInactiveSecretDiagnostics(close);
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
-    expect(hasLoggedInactiveSecretDiagnostic(log)).toBe(true);
-  });
-
-  it("documents memory help examples", () => {
-    const helpText = getMemoryHelpText();
-
-    expect(helpText).toContain("openclaw memory status --fix");
-    expect(helpText).toContain("Repair stale recall locks and normalize promotion metadata.");
-    expect(helpText).toContain("openclaw memory status --deep");
-    expect(helpText).toContain("Probe embedding provider readiness.");
-    expect(helpText).toContain('openclaw memory search "meeting notes"');
-    expect(helpText).toContain("Quick search using positional query.");
-    expect(helpText).toContain('openclaw memory search --query "deployment" --max-results 20');
-    expect(helpText).toContain("Limit results for focused troubleshooting.");
-    expect(helpText).toContain("openclaw memory promote --apply");
-    expect(helpText).toContain("Append top-ranked short-term candidates into MEMORY.md.");
-    expect(helpText).toContain('openclaw memory promote-explain "router vlan"');
-    expect(helpText).toContain("Explain why a specific candidate would or would not promote.");
-    expect(helpText).toContain("openclaw memory rem-harness --json");
-    expect(helpText).toContain(
-      "Preview REM reflections, candidate truths, and deep promotion output.",
-    );
-  });
-
-  it("prints vector error when unavailable", async () => {
-    const close = vi.fn(async () => {});
-    mockManager({
-      probeVectorAvailability: vi.fn(async () => false),
-      status: () =>
-        makeMemoryStatus({
-          dirty: true,
-          vector: {
-            enabled: true,
-            storeAvailable: false,
-            semanticAvailable: false,
-            available: false,
-            loadError: "load failed",
-          },
-        }),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status", "--agent", "main"]);
-
-    expectLogged(log, "Vector store: unavailable");
-    expectLogged(log, "Semantic vectors: unavailable");
-    expectLogged(log, "Vector error: load failed");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("prints embeddings status when deep", async () => {
-    const close = vi.fn(async () => {});
-    const probeVectorStoreAvailability = vi.fn(async () => true);
-    const probeVectorAvailability = vi.fn(async () => true);
-    const probeEmbeddingAvailability = vi.fn(async () => ({ ok: true }));
-    mockManager({
-      probeVectorStoreAvailability,
-      probeVectorAvailability,
-      probeEmbeddingAvailability,
-      status: () => makeMemoryStatus({ files: 1, chunks: 1 }),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status", "--deep"]);
-
-    expect(probeVectorStoreAvailability).toHaveBeenCalled();
-    expect(probeVectorAvailability).toHaveBeenCalled();
-    expect(probeEmbeddingAvailability).toHaveBeenCalled();
-    expectLogged(log, "Embeddings: ready");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("prints vector store separately from embedding readiness when deep", async () => {
-    const close = vi.fn(async () => {});
-    const probeVectorStoreAvailability = vi.fn(async () => true);
-    const probeVectorAvailability = vi.fn(async () => false);
-    const probeEmbeddingAvailability = vi.fn(async () => ({
-      ok: false,
-      error: "No embedding provider available",
-    }));
-    mockManager({
-      probeVectorStoreAvailability,
-      probeVectorAvailability,
-      probeEmbeddingAvailability,
-      status: () =>
-        makeMemoryStatus({
-          provider: "none",
-          requestedProvider: "auto",
-          vector: {
-            enabled: true,
-            storeAvailable: true,
-            semanticAvailable: false,
-            available: false,
-          },
-        }),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status", "--deep"]);
-
-    expect(probeVectorStoreAvailability).toHaveBeenCalled();
-    expect(probeEmbeddingAvailability).toHaveBeenCalled();
-    expect(probeVectorAvailability).toHaveBeenCalled();
-    expectLogged(log, "Vector store: ready");
-    expectLogged(log, "Semantic vectors: unavailable");
-    expectLogged(log, "Embeddings: unavailable");
-    expectLogged(log, "Embeddings error: No embedding provider available");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("keeps non-builtin deep status on the semantic vector probe", async () => {
-    const close = vi.fn(async () => {});
-    const probeVectorStoreAvailability = vi.fn(async () => true);
-    const probeVectorAvailability = vi.fn(async () => true);
-    const probeEmbeddingAvailability = vi.fn(async () => ({ ok: true }));
-    mockManager({
-      probeVectorStoreAvailability,
-      probeVectorAvailability,
-      probeEmbeddingAvailability,
-      status: () =>
-        makeMemoryStatus({
-          backend: "qmd",
-          provider: "qmd",
-          model: "qmd",
-          requestedProvider: "qmd",
-          vector: {
-            enabled: true,
-            semanticAvailable: true,
-            available: true,
-          },
-        }),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status", "--deep"]);
-
-    expect(probeVectorStoreAvailability).not.toHaveBeenCalled();
-    expect(probeVectorAvailability).toHaveBeenCalled();
-    expect(probeEmbeddingAvailability).toHaveBeenCalled();
-    expectLogged(log, "Vector: ready");
-    expectNotLogged(log, "Vector store:");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("does not report qmd lexical search mode as embedding unavailable", async () => {
-    const close = vi.fn(async () => {});
-    const probeVectorStoreAvailability = vi.fn(async () => true);
-    const probeVectorAvailability = vi.fn(async () => false);
-    const probeEmbeddingAvailability = vi.fn(async () => ({ ok: true, checked: false }));
-    mockManager({
-      probeVectorStoreAvailability,
-      probeVectorAvailability,
-      probeEmbeddingAvailability,
-      status: () =>
-        makeMemoryStatus({
-          backend: "qmd",
-          provider: "qmd",
-          model: "qmd",
-          requestedProvider: "qmd",
-          vector: {
-            enabled: false,
-            semanticAvailable: false,
-            available: false,
-          },
-        }),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status", "--deep"]);
-
-    expect(probeVectorStoreAvailability).not.toHaveBeenCalled();
-    expect(probeVectorAvailability).toHaveBeenCalled();
-    expect(probeEmbeddingAvailability).toHaveBeenCalled();
-    expectLogged(log, "Vector: disabled");
-    expectLogged(log, "Embeddings: skipped");
-    expectNotLogged(log, "Embeddings error:");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("prints recall-store audit details during status", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      await recordShortTermRecalls({
-        workspaceDir,
-        query: "router vlan",
-        results: [
-          {
-            path: "memory/2026-04-03.md",
-            startLine: 1,
-            endLine: 3,
-            score: 0.93,
-            snippet: "Configured router VLAN 10 for IoT clients.",
-            source: "memory",
-          },
+it("forwards repeated forget selectors and reports quoted lines and curated writes in both output formats", async () => {
+  getRuntimeConfig.mockReturnValue(configuredAgents);
+  const report: MemoryForgetReport = {
+    participantMatches: [
+      {
+        actorId: "person-one",
+        identities: [
+          { type: "profile", id: "person-one" },
+          { type: "agent", id: "person-one" },
         ],
-      });
+      },
+    ],
+    agentId: "ops",
+    dryRun: true,
+    sessionIds: ["session-one", "session-two"],
+    sessionResolutions: [
+      { sessionId: "session-one", sessionKey: "agent:ops:one", source: "live" },
+      { sessionId: "session-two", source: "unresolved" },
+    ],
+    entryKeys: ["mixed-entry"],
+    mixedLineageEntryKeys: ["mixed-entry"],
+    untargetableEntryKeys: ["curated-entry"],
+    curatedWrites: [{ relativePath: "MEMORY.md", observedAt: Date.parse("2026-08-25T12:00:00Z") }],
+    artifacts: {
+      memoryFiles: 1,
+      memoryEntries: 1,
+      memoryLines: 2,
+      sessionCorpusFiles: 1,
+      sessionCorpusLines: 2,
+      indexChunks: 1,
+      indexSources: 0,
+      ftsRows: 1,
+      vectorRows: 1,
+      embeddingCacheRows: 1,
+      shortTermEntries: 1,
+      seenHashScopes: 2,
+      backups: 1,
+      originRows: 2,
+    },
+    refusals: [],
+  };
+  forgetMemoryEntries.mockResolvedValueOnce(report);
+  const json = spyRuntimeJson(defaultRuntime);
+  await run(
+    "forget --session session-one --session session-two --hook-source gmail --hook-source email --participant person-one --participant person-two --since 2026-01-01 --agent ops --dry-run --json",
+  );
+  expect(forgetMemoryEntries).toHaveBeenCalledWith({
+    cfg: configuredAgents,
+    agentId: "ops",
+    sessionIds: ["session-one", "session-two"],
+    hookSources: ["gmail", "email"],
+    participants: ["person-one", "person-two"],
+    since: "2026-01-01",
+    dryRun: true,
+  });
+  expect(jsonValue(json)).toEqual(report);
+  forgetMemoryEntries.mockResolvedValueOnce(report);
+  const logs = spyRuntimeLogs(defaultRuntime);
+  await run("forget --session session-one --agent ops --dry-run");
+  const output = loggedOutput(logs);
+  expect(output).toContain("Source transcripts retained: 2");
+  expect(output).toContain(
+    'Raw participant selector: person-one: {"type":"profile","id":"person-one"}, {"type":"agent","id":"person-one"}',
+  );
+  expect(output).toContain("Matches select whole sessions across identity namespaces.");
+  expect(output).toContain("Session resolution: session-one (live)");
+  expect(output).toContain("Session resolution: session-two (unresolved)");
+  expect(output).toContain("Memory artifacts: 1 files, 1 entries, 2 quoted lines");
+  expect(output).toContain("Curated write retained: MEMORY.md (2026-08-25T12:00:00.000Z)");
+  expect(getMemorySearchManager).not.toHaveBeenCalled();
+  expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
+});
 
-      const close = vi.fn(async () => {});
-      mockManager({
+it.each([
+  ["nope-zzz", 'Unknown agent id "nope-zzz". Run openclaw agents list to see configured agents.'],
+  ["", "--agent must not be blank"],
+])("rejects invalid explicit agent %j before acquisition", async (agentId, message) => {
+  getRuntimeConfig.mockReturnValue(configuredAgents);
+  await expect(run(["status", "--agent", agentId])).rejects.toThrow(message);
+  expect(getMemorySearchManager).not.toHaveBeenCalled();
+});
+
+it("drains admitted session backfill in one apply command with search disabled", async () => {
+  const workspaceDir = path.join(workspaceFixtureRoot, `session-backfill-${workspaceCaseId++}`);
+  vi.stubEnv("OPENCLAW_STATE_DIR", path.join(workspaceDir, "state"));
+  vi.stubEnv("OPENCLAW_CONFIG_PATH", path.join(workspaceDir, "openclaw.json"));
+  await fs.mkdir(workspaceDir, { recursive: true });
+  await useRealManager();
+  getRuntimeConfig.mockReturnValue({
+    ...indexConfig(workspaceDir, { enabled: false }),
+    ...memoryCoreConfig({
+      memoryPolicy: { excludeSessions: { channels: ["discord"] } },
+    }),
+  });
+  await seedCliBackfillTranscript("drain", ["2026-01-01", "2026-01-02", "2026-01-03"]);
+  await seedCliBackfillTranscript("excluded", ["2026-01-04"], {
+    delivery: normalizeSessionDeliveryState({
+      context: { channel: "discord", to: "channel:admission-fixture" },
+      origin: { provider: "discord", to: "channel:admission-fixture" },
+    }),
+  });
+  const applyJson = spyRuntimeJson(defaultRuntime);
+  await run("session-backfill --agent main --limit-days 1 --apply --json");
+  const legacyCounters = { rem: false, writtenDiaryEntries: 0, replacedDiaryEntries: 0 };
+  expect(jsonValue(applyJson)).toMatchObject({
+    ...legacyCounters,
+    batchCount: 3,
+    candidateCount: 3,
+    batches: [{ candidates: 1 }, { candidates: 1 }, { candidates: 1 }],
+  });
+  applyJson.mockClear();
+  await run("session-backfill --agent main --limit-days 1 --json");
+  expect(jsonValue(applyJson)).toMatchObject({
+    ...legacyCounters,
+    candidateCount: 0,
+  });
+});
+
+it("rejects local session rollback with archive input", async () => {
+  const { runMemorySessionBackfill } = await import("./cli-session-backfill.runtime.js");
+  const json = spyRuntimeJson(defaultRuntime);
+  await expect(
+    runMemorySessionBackfill({ rollback: true, archiveFiles: ["archive.jsonl"], json: true }),
+  ).rejects.toThrow(
+    "Memory session-backfill --rollback cannot be combined with input, range, or --apply options.",
+  );
+  expect(json).not.toHaveBeenCalled();
+});
+
+it("allows local session rollback with an empty archive list and a limit", async () => {
+  const { runMemorySessionBackfill } = await import("./cli-session-backfill.runtime.js");
+  getRuntimeConfig.mockReturnValue(indexConfig(await createWorkspace(), { enabled: false }));
+  await useRealManager();
+  const json = spyRuntimeJson(defaultRuntime);
+
+  await runMemorySessionBackfill({ rollback: true, archiveFiles: [], limitDays: 1, json: true });
+
+  expect(jsonValue(json)).toMatchObject({
+    rollback: { removedStagedEntries: 0, removedDiaryEntries: 0 },
+  });
+});
+
+it("rejects invalid memory numeric options before acquisition", async () => {
+  const program = new Command().exitOverride();
+  program.configureOutput({ writeErr: () => {}, writeOut: () => {} });
+  registerMemoryCli(program);
+  await expect(
+    program.parseAsync(["memory", "search", "hello", "--min-score", "0x1"], { from: "user" }),
+  ).rejects.toThrow("--min-score must be a finite number.");
+  expect(getMemorySearchManager).not.toHaveBeenCalled();
+});
+
+async function createWorkspace() {
+  const workspaceDir = path.join(workspaceFixtureRoot, `case-${workspaceCaseId++}`);
+  await fs.mkdir(path.join(workspaceDir, "memory", ".dreams"), { recursive: true });
+  return workspaceDir;
+}
+
+it.each([true, false])(
+  "handles degraded secrets according to memory ownership (own=%s)",
+  async (own) => {
+    setMemorySecret(own ? "MISSING_MEMORY_API_KEY" : "HEALTHY_MEMORY_API_KEY");
+    const owner = own ? "capability:memory-provider:main" : "agent:main:openai:manual";
+    resolveCommandSecretRefsViaGateway.mockRejectedValueOnce(
+      Object.assign(
+        new Error(
+          `Secret owner ${owner} is configured but unavailable: code=SECRET_SURFACE_UNAVAILABLE`,
+        ),
+        {
+          code: "SECRET_SURFACE_UNAVAILABLE",
+          ...(own
+            ? {
+                ownerKind: "capability",
+                ownerId: "memory-provider:main",
+                paths: ["memory.search.remote.apiKey"],
+              }
+            : {}),
+        },
+      ),
+    );
+    if (own) {
+      await expect(run("status --deep")).rejects.toThrow("SECRET_SURFACE_UNAVAILABLE");
+      expect(getMemorySearchManager).not.toHaveBeenCalled();
+      return;
+    }
+    mockStatus(
+      {
+        workspaceDir: undefined,
+        vector: {
+          enabled: true,
+          index: { state: "complete" },
+          storeAvailable: false,
+          semanticAvailable: false,
+          available: false,
+          loadError: "load failed",
+        },
+      },
+      {
         probeVectorAvailability: vi.fn(async () => true),
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli(["status"]);
-
-      expectLogged(log, "Recall store: 1 entries");
-      expectLogged(log, "Dreaming: off");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("reports light-only dreaming as active during status", async () => {
-    getRuntimeConfig.mockReturnValue({
-      plugins: {
-        entries: {
-          "memory-core": {
-            config: {
-              dreaming: {
-                enabled: true,
-                frequency: "5 * * * *",
-                timezone: "UTC",
-                phases: {
-                  light: {
-                    enabled: true,
-                    limit: 4,
-                    lookbackDays: 2,
-                  },
-                  deep: {
-                    enabled: false,
-                  },
-                  rem: {
-                    enabled: false,
-                  },
-                },
-              },
-            },
-          },
-        },
+        probeEmbeddingAvailability: vi.fn(async () => ({
+          ok: false,
+          error: "embedding provider unavailable",
+        })),
       },
-    });
-    const close = vi.fn(async () => {});
-    mockManager({
-      probeVectorAvailability: vi.fn(async () => true),
-      status: () => makeMemoryStatus(),
-      close,
-    });
-
+    );
     const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
-    expectLogged(log, "Dreaming: light=5 * * * * (UTC) · limit=4 · lookbackDays=2");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("reports rem-only dreaming as active during status", async () => {
-    getRuntimeConfig.mockReturnValue({
-      plugins: {
-        entries: {
-          "memory-core": {
-            config: {
-              dreaming: {
-                enabled: true,
-                frequency: "0 6 * * 0",
-                timezone: "UTC",
-                phases: {
-                  light: {
-                    enabled: false,
-                  },
-                  deep: {
-                    enabled: false,
-                  },
-                  rem: {
-                    enabled: true,
-                    limit: 3,
-                    lookbackDays: 9,
-                    minPatternStrength: 0.81,
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-    const close = vi.fn(async () => {});
-    mockManager({
-      probeVectorAvailability: vi.fn(async () => true),
-      status: () => makeMemoryStatus(),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
+    await run("status --deep");
     expectLogged(
       log,
-      "Dreaming: rem=0 6 * * 0 (UTC) · limit=3 · lookbackDays=9 · minPatternStrength=0.81",
+      "agent:main:openai:manual",
+      "healthy memory surfaces remain visible",
+      "Embeddings: unavailable",
+      "Vector store: unavailable",
+      "Semantic vectors: unavailable",
+      "Vector error: load failed",
     );
-    expect(close).toHaveBeenCalled();
-  });
+  },
+);
 
-  it("labels deep dreaming when multiple phases are active during status", async () => {
-    getRuntimeConfig.mockReturnValue({
-      plugins: {
-        entries: {
-          "memory-core": {
-            config: {
-              dreaming: {
-                enabled: true,
-                frequency: "15 2 * * *",
-                timezone: "UTC",
-                phases: {
-                  light: {
-                    enabled: true,
-                    limit: 5,
-                    lookbackDays: 1,
-                  },
-                  deep: {
-                    enabled: true,
-                    limit: 7,
-                    minScore: 0.72,
-                    minRecallCount: 4,
-                    minUniqueQueries: 2,
-                    recencyHalfLifeDays: 10,
-                    maxAgeDays: 45,
-                    maxPromotedSnippetTokens: 512,
-                  },
-                  rem: {
-                    enabled: true,
-                    limit: 2,
-                    lookbackDays: 14,
-                    minPatternStrength: 0.67,
-                  },
-                },
-              },
-            },
-          },
+it("keeps newer-index upgrade advice in registered deep status without reindexing", async () => {
+  const sync = vi.fn();
+  const probeEmbeddingAvailability = vi.fn(async () => ({ ok: true }));
+  mockStatus(
+    {
+      workspaceDir: undefined,
+      custom: {
+        indexIdentity: {
+          status: "mismatched",
+          reason:
+            "the index was written by a newer OpenClaw version; upgrade OpenClaw or reindex explicitly",
+          code: "provenance_version",
+          owner: "openclaw",
+          versionOrder: "newer",
         },
       },
-    });
-    const close = vi.fn(async () => {});
-    mockManager({
-      probeVectorAvailability: vi.fn(async () => true),
-      status: () => makeMemoryStatus(),
-      close,
-    });
+    },
+    { sync, probeVectorAvailability: vi.fn(async () => false), probeEmbeddingAvailability },
+  );
+  const log = spyRuntimeLogs(defaultRuntime);
+  await run("status --deep");
+  expectLogged(log, "upgrade OpenClaw or reindex explicitly", "Vector search: paused");
+  expectNotLogged(log, "paused until memory is rebuilt");
+  expectLogged(log, "openclaw memory status --index --agent main", "provider cost");
+  expect(probeEmbeddingAvailability).toHaveBeenCalledOnce();
+  expect(sync).not.toHaveBeenCalled();
+});
 
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
-    expectLogged(log, "Dreaming: light=15 2 * * * (UTC) · limit=5 · lookbackDays=1");
-    expectLogged(log, "rem=15 2 * * * (UTC) · limit=2 · lookbackDays=14 · minPatternStrength=0.67");
-    expectLogged(log, "deep=15 2 * * * (UTC) · limit=7 · minScore=0.72");
-    expectLogged(log, "minRecallCount=4");
-    expectLogged(log, "maxPromotedSnippetTokens=512");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("preserves deep dreaming diagnostics during status", async () => {
-    getRuntimeConfig.mockReturnValue({
-      plugins: {
-        entries: {
-          "memory-core": {
-            config: {
-              dreaming: {
-                enabled: true,
-                frequency: "0 4 * * *",
-                timezone: "UTC",
-                phases: {
-                  light: {
-                    enabled: false,
-                  },
-                  deep: {
-                    enabled: true,
-                    limit: 6,
-                    minScore: 0.88,
-                    minRecallCount: 5,
-                    minUniqueQueries: 3,
-                    recencyHalfLifeDays: 12,
-                    maxAgeDays: 30,
-                    maxPromotedSnippetTokens: 640,
-                  },
-                  rem: {
-                    enabled: false,
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-    const close = vi.fn(async () => {});
-    mockManager({
-      probeVectorAvailability: vi.fn(async () => true),
-      status: () => makeMemoryStatus(),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
-    expectLogged(log, "Dreaming: 0 4 * * * (UTC) · limit=6 · minScore=0.88");
-    expectLogged(log, "minRecallCount=5");
-    expectLogged(log, "minUniqueQueries=3");
-    expectLogged(log, "recencyHalfLifeDays=12");
-    expectLogged(log, "maxAgeDays=30");
-    expectLogged(log, "maxPromotedSnippetTokens=640");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("repairs invalid recall metadata and stale locks with status --fix", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      await shortTermTesting.writeRawRecallStore(workspaceDir, {
-        version: 1,
-        updatedAt: "2026-04-04T00:00:00.000Z",
-        entries: {
-          good: {
-            key: "good",
-            path: "memory/2026-04-03.md",
-            startLine: 1,
-            endLine: 2,
-            source: "memory",
-            snippet: "QMD router cache note",
-            recallCount: 1,
-            totalScore: 0.8,
-            maxScore: 0.8,
-            firstRecalledAt: "2026-04-04T00:00:00.000Z",
-            lastRecalledAt: "2026-04-04T00:00:00.000Z",
-            queryHashes: ["a"],
-          },
-          bad: {
-            path: "",
-          },
-        },
+it.each([false, true])(
+  "probes persisted vector state only with --index (index=%s)",
+  async (index) => {
+    const probe = <T>(value: T) =>
+      vi.fn(async () => {
+        if (!index) {
+          throw new Error("unexpected status probe");
+        }
+        return value;
       });
-      await shortTermTesting.writeShortTermLock(workspaceDir, {
-        owner: "999999:0",
-        acquiredAt: Date.now() - 120_000,
-      });
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        probeVectorAvailability: vi.fn(async () => true),
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli(["status", "--fix"]);
-
-      expectLogged(log, "Repair: rewrote store");
-      const audit = await shortTermTesting.readRecallStore(workspaceDir, new Date().toISOString());
-      const repaired = audit as {
-        entries: Record<string, { conceptTags?: string[] }>;
-      };
-      expect(repaired.entries.good?.conceptTags).toContain("router");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("shows the fix hint only before --fix has been run", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      await shortTermTesting.writeRawRecallStore(workspaceDir, {
-        version: 1,
-        updatedAt: "2026-04-04T00:00:00.000Z",
-        entries: {
-          bad: {
-            path: "",
-          },
-        },
-      });
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        probeVectorAvailability: vi.fn(async () => true),
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli(["status"]);
-      expectLogged(log, "Fix: openclaw memory status --fix --agent main");
-
-      log.mockClear();
-      mockManager({
-        probeVectorAvailability: vi.fn(async () => true),
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-      await runMemoryCli(["status", "--fix"]);
-      expectNotLogged(log, "Fix: openclaw memory status --fix --agent main");
-    });
-  });
-
-  it("repairs contaminated dreaming artifacts during status --fix", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const sessionCorpusDir = path.join(workspaceDir, "memory", ".dreams", "session-corpus");
-      await fs.mkdir(sessionCorpusDir, { recursive: true });
-      await fs.writeFile(
-        path.join(sessionCorpusDir, "2026-04-11.txt"),
-        [
-          "[main/dreaming-main.jsonl#L3] ordinary session line",
-          "[main/dreaming-narrative-light.jsonl#L1] Write a dream diary entry from these memory fragments:",
-        ].join("\n"),
-        "utf-8",
-      );
-      await fs.writeFile(
-        path.join(workspaceDir, "memory", ".dreams", "session-ingestion.json"),
-        JSON.stringify({ version: 3, files: {}, seenMessages: {} }, null, 2),
-        "utf-8",
-      );
-      await fs.writeFile(path.join(workspaceDir, "DREAMS.md"), "# Dream Diary\n", "utf-8");
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        probeVectorAvailability: vi.fn(async () => true),
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli(["status", "--fix"]);
-
-      expectLogged(log, "Dream repair: archived session corpus");
-      expectLogged(log, "Dream archive:");
-      await expectPathMissing(sessionCorpusDir);
-      await expectPathMissing(
-        path.join(workspaceDir, "memory", ".dreams", "session-ingestion.json"),
-      );
-      await expect(fs.readFile(path.join(workspaceDir, "DREAMS.md"), "utf-8")).resolves.toContain(
-        "# Dream Diary",
-      );
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("enables verbose logging with --verbose", async () => {
-    const close = vi.fn(async () => {});
-    mockManager({
-      probeVectorAvailability: vi.fn(async () => true),
-      status: () => makeMemoryStatus(),
-      close,
-    });
-
-    await runMemoryCli(["status", "--verbose"]);
-
-    expect(isVerbose()).toBe(true);
-  });
-
-  it("logs close failure after status", async () => {
-    await expectCloseFailureAfterCommand({
-      args: ["status"],
-      manager: {
-        probeVectorAvailability: vi.fn(async () => true),
-        status: () => makeMemoryStatus({ files: 1, chunks: 1 }),
-      },
-    });
-  });
-
-  it("reindexes on status --index", async () => {
-    const close = vi.fn(async () => {});
     const sync = vi.fn(async () => {});
-    const probeVectorStoreAvailability = vi.fn(async () => true);
-    const probeVectorAvailability = vi.fn(async () => true);
-    const probeEmbeddingAvailability = vi.fn(async () => ({ ok: true }));
-    mockManager({
+    const probeVectorStoreAvailability = probe(true);
+    const probeVectorAvailability = probe(true);
+    const probeEmbeddingAvailability = probe({ ok: true });
+    mockStatus(
+      {
+        files: index ? 1 : 0,
+        chunks: index ? 1 : 5,
+        provider: index ? "openai" : "auto",
+        requestedProvider: index ? "openai" : "auto",
+        custom: {
+          llamaCppRuntime: {
+            engine: "llama.cpp",
+            state: "ready",
+            backend: "metal",
+            buildInfo: "b10357 (689e227db)",
+            ...(index
+              ? {
+                  model: { id: "embeddinggemma-300m-qat-q8_0", path: "/models/embedding.gguf" },
+                  capabilities: { vision: false, draft: false },
+                  endpoints: { health: "ready", models: "ready", props: "ready", metrics: "ready" },
+                }
+              : {}),
+          },
+        },
+        vector: index ? memoryStatus().vector : { enabled: true, index: { state: "complete" } },
+      },
+      {
+        probeVectorStoreAvailability,
+        probeVectorAvailability,
+        probeEmbeddingAvailability,
+        ...(index ? { sync } : {}),
+      },
+    );
+    const log = spyRuntimeLogs(defaultRuntime);
+    await run(["status", ...(index ? ["--index"] : [])]);
+    for (const method of [
       probeVectorStoreAvailability,
       probeVectorAvailability,
       probeEmbeddingAvailability,
-      sync,
-      status: () => makeMemoryStatus({ files: 1, chunks: 1 }),
-      close,
-    });
+    ]) {
+      if (index) {
+        expect(method).toHaveBeenCalled();
+      } else {
+        expect(method).not.toHaveBeenCalled();
+      }
+    }
+    if (index) {
+      expect(sync).toHaveBeenCalled();
+      expectLogged(
+        log,
+        "Embeddings before indexing: ready",
+        "llama.cpp server: metal (b10357 (689e227db))",
+      );
+    } else {
+      expectLogged(log, "Vector store: indexed (unprobed)", "Provider: auto");
+      expectNotLogged(log, "Vector store: unknown");
+      expectNotLogged(log, "llama.cpp server:");
+    }
+  },
+);
 
-    spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status", "--index"]);
-
-    expectCliSync(sync);
-    expect(probeVectorStoreAvailability).toHaveBeenCalled();
-    expect(probeVectorAvailability).toHaveBeenCalled();
-    expect(probeEmbeddingAvailability).toHaveBeenCalled();
-    expect(getMemorySearchManager).toHaveBeenCalledWith({
-      cfg: {},
-      agentId: "main",
-      purpose: "cli",
-    });
-    expect(close).toHaveBeenCalled();
+it("fans JSON status out to every keyed agent entry", async () => {
+  const agentIds = ["main", ...Array.from({ length: 21 }, (_, index) => `agent-${index + 1}`)];
+  getRuntimeConfig.mockReturnValue({
+    agents: {
+      entries: Object.fromEntries(agentIds.map((agentId) => [agentId, {}])),
+    },
   });
-
-  it("closes manager after index", async () => {
-    const close = vi.fn(async () => {});
-    const sync = vi.fn(async () => {});
-    mockManager({ sync, status: () => makeMemoryStatus(), close });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["index"]);
-
-    expectCliSync(sync);
-    expect(getMemorySearchManager).toHaveBeenCalledWith({
-      cfg: {},
-      agentId: "main",
-      purpose: "cli",
-    });
-    expect(close).toHaveBeenCalled();
-    expect(log).toHaveBeenCalledWith("Memory index updated (main).");
-  });
-
-  it("warns on stderr when index completes without sqlite-vec embeddings", async () => {
-    const close = vi.fn(async () => {});
-    const sync = vi.fn(async () => {});
-    mockManager({
-      sync,
+  getMemorySearchManager.mockImplementation(async ({ agentId }: { agentId: string }) => ({
+    manager: {
       status: () =>
-        makeMemoryStatus({
-          vector: {
-            enabled: true,
-            available: false,
-            loadError: "load failed",
-          },
+        memoryStatus({
+          workspaceDir: undefined,
+          dbPath: `/state/agents/${agentId}/agent/openclaw-agent.sqlite`,
         }),
-      close,
-    });
+      close: vi.fn(async () => {}),
+    },
+  }));
+  const json = spyRuntimeJson(defaultRuntime);
+  const keyedStore = {};
+  const openKeyedStore = vi.fn(() => keyedStore);
+  resetMemoryCoreStateForTests();
+  try {
+    await run(["status", "--json"], { openKeyedStore: openKeyedStore as never });
 
-    const error = spyRuntimeErrors(defaultRuntime);
-    await runMemoryCli(["index"]);
-
-    expectCliSync(sync);
-    expect(error).toHaveBeenCalledWith(
-      "Memory index WARNING (main): chunks_vec not updated — sqlite-vec unavailable: load failed. Vector recall degraded.",
+    const payload = jsonValue<Array<{ agentId: string; status: { dbPath: string } }>>(json);
+    expect(payload?.map(({ agentId }) => agentId)).toEqual(agentIds);
+    expect(payload?.map(({ status }) => status.dbPath)).toEqual(
+      agentIds.map((agentId) => `/state/agents/${agentId}/agent/openclaw-agent.sqlite`),
     );
-    expect(close).toHaveBeenCalled();
-    expect(process.exitCode).toBeUndefined();
-  });
+    const storeOptions = { namespace: "cli-status-regression", maxEntries: 1 };
+    expect(openMemoryCoreStateStore(storeOptions)).toBe(keyedStore);
+    expect(openKeyedStore).toHaveBeenCalledWith(storeOptions);
+  } finally {
+    await configureMemoryCoreStateForTests();
+  }
+});
 
-  it("warns on stderr when index has vector store but no semantic vectors", async () => {
+it.each(["missing-directory", "sessions", "unsupported"] as const)(
+  "reports the index outcome for %s",
+  async (source) => {
+    const workspaceDir =
+      source === "missing-directory"
+        ? path.join(workspaceFixtureRoot, `case-${workspaceCaseId++}`)
+        : await createWorkspace();
+    if (source === "missing-directory") {
+      await fs.mkdir(workspaceDir, { recursive: true });
+    }
+    const sync = vi.fn(async () => {});
+    mockStatus(
+      source === "missing-directory"
+        ? {
+            workspaceDir,
+            sources: ["memory"],
+            sourceCounts: [
+              {
+                source: "memory",
+                files: 0,
+                chunks: 0,
+                eligible: 0,
+                issues: ["no eligible memory files found"],
+              },
+            ],
+          }
+        : source === "sessions"
+          ? { workspaceDir, sources: ["sessions"], files: 1 }
+          : {},
+      source === "unsupported" ? {} : { sync },
+    );
+    const log = spyRuntimeLogs(defaultRuntime);
+    await run(["index", ...(source === "sessions" ? ["--verbose"] : [])]);
+    if (source === "unsupported") {
+      expect(log).toHaveBeenCalledWith("Memory backend does not support manual reindex.");
+      expect(sync).not.toHaveBeenCalled();
+    } else {
+      expect(sync).toHaveBeenCalled();
+      if (source === "missing-directory") {
+        expectLogged(log, `No memory files found in ${workspaceDir}; nothing indexed (main).`);
+        expectNotLogged(log, "Memory index updated");
+        await expectPathMissing(path.join(workspaceDir, "memory"));
+        expect(process.exitCode).toBe(0);
+      } else {
+        expectLogged(log, "sessions (current transcripts + retained transcript artifacts)");
+        expectNotLogged(log, "*.jsonl");
+        expectLogged(log, "Memory index updated (main): 1 file indexed.");
+      }
+    }
+  },
+);
+
+it.each([
+  ["index", "rejected"],
+  ["index", "fulfilled"],
+  ["status --index", "rejected"],
+] as const)(
+  "stops interrupted %s after sync %s without starting the next agent or reporting success",
+  async (command, settlement) => {
+    getRuntimeConfig.mockReturnValue(configuredAgents);
+    const controller = new AbortController();
+    const close = vi.fn(async () => {});
+    const postSyncWork: string[] = [];
+    const visit = (phase: string) => {
+      if (controller.signal.aborted) {
+        postSyncWork.push(phase);
+      }
+    };
+    getMemorySearchManager.mockImplementation(async ({ signal }: { signal?: AbortSignal }) => ({
+      manager: {
+        status: () => {
+          visit("status");
+          return memoryStatus({ files: 1 });
+        },
+        probeVectorAvailability: async () => {
+          visit("vector probe");
+          return true;
+        },
+        probeEmbeddingAvailability: async () => ({ ok: true }),
+        sync: async () => {
+          controller.abort();
+          if (settlement === "rejected") {
+            signal?.throwIfAborted();
+          }
+        },
+        close,
+      },
+    }));
+    const log = spyRuntimeLogs(defaultRuntime);
+    const error = spyRuntimeErrors(defaultRuntime);
+    const owner = await import("openclaw/plugin-sdk/cli-state-owner");
+    const runWithOwner = owner.runWithLocalStateOwner;
+    vi.spyOn(owner, "runWithLocalStateOwner").mockImplementationOnce((options) =>
+      runWithOwner({
+        ...options,
+        runLocal: (scope) => options.runLocal({ ...scope, signal: controller.signal }),
+      }),
+    );
+    await run(command);
+    expect(getMemorySearchManager.mock.calls.map(([options]) => options.agentId)).toEqual(["main"]);
+    expect(close).toHaveBeenCalledOnce();
+    expect(postSyncWork).toEqual([]);
+    expectNotLogged(log, "Memory index updated");
+    expectNotLogged(error, "Memory index failed");
+  },
+);
+
+it.each(["index", "status --index", "status --index --json"])(
+  "reports a recorded sync failure through %s",
+  async (command) => {
+    const outcomes = new MemorySyncOutcomeLedger();
+    const reason = "Local embeddings expected 2048 dimensions, got 768";
+    mockStatus(() => ({ lastSyncError: outcomes.lastError }), {
+      sync: () => outcomes.track(async () => outcomes.recordFailure(new Error(reason))),
+      probeVectorAvailability: async () => true,
+      probeEmbeddingAvailability: async () => ({ ok: true }),
+    });
+    const { log, json } = captureOutput();
+    const error = spyRuntimeErrors(defaultRuntime);
+    await run(command);
+    expectLogged(
+      error,
+      command === "index"
+        ? `Memory index failed (main): ${reason}`
+        : `Memory index failed: ${reason}`,
+    );
+    expect(process.exitCode).toBe(1);
+    expectNotLogged(log, "Memory index updated");
+    if (command.endsWith("--json")) {
+      expect(jsonValue(json)).toEqual([
+        expect.objectContaining({ agentId: "main", indexError: reason }),
+      ]);
+    }
+  },
+);
+
+it.each(["index --verbose", "status --index"])(
+  "does not report an earlier sync failure after %s succeeds",
+  async (command) => {
+    const outcomes = new MemorySyncOutcomeLedger();
+    outcomes.recordFailure(new Error("earlier sync failed"));
+    mockStatus(() => ({ files: 1, lastSyncError: outcomes.lastError }), {
+      sync: () => outcomes.track(async () => {}),
+      probeVectorAvailability: async () => true,
+      probeEmbeddingAvailability: async () => ({ ok: true }),
+    });
+    const log = spyRuntimeLogs(defaultRuntime);
+    const error = spyRuntimeErrors(defaultRuntime);
+    await run(command);
+    expect(outcomes.lastError).toBeUndefined();
+    expectLogged(log, "Memory index updated (main): 1 file indexed.");
+    expect(error).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(0);
+  },
+);
+
+it.each([false, true])(
+  "warns without failing when vector store availability is %s but semantic vectors are missing",
+  async (storeAvailable) => {
     const close = vi.fn(async () => {});
     const sync = vi.fn(async () => {});
     let semanticAvailable: boolean | undefined;
@@ -1178,1219 +833,144 @@ describe("memory cli", () => {
       semanticAvailable = false;
       return false;
     });
-    mockManager({
-      probeVectorAvailability,
-      sync,
-      status: () =>
-        makeMemoryStatus({
-          vector: {
-            enabled: true,
-            storeAvailable: true,
-            semanticAvailable,
-            available: semanticAvailable,
-          },
-        }),
-      close,
-    });
-
+    mockStatus(
+      () => ({
+        files: 1,
+        vector: {
+          enabled: true,
+          storeAvailable,
+          semanticAvailable,
+          available: semanticAvailable,
+        },
+      }),
+      { close, sync, probeVectorAvailability },
+    );
+    const log = spyRuntimeLogs(defaultRuntime);
     const error = spyRuntimeErrors(defaultRuntime);
-    await runMemoryCli(["index"]);
-
-    expectCliSync(sync);
-    expect(probeVectorAvailability).toHaveBeenCalledTimes(1);
+    await run("index");
+    expect(sync).toHaveBeenCalled();
+    expectLogged(log, "Memory index updated (main): 1 file indexed.");
     expect(error).toHaveBeenCalledWith(
       "Memory index WARNING (main): chunks_vec not updated — semantic vector embeddings unavailable — no vector dimensions resolved. Vector recall degraded.",
     );
-    expect(close).toHaveBeenCalled();
-    expect(process.exitCode).toBeUndefined();
+    expect(process.exitCode).toBe(0);
+  },
+);
+
+it("propagates search failure and rebuild notice after closing the manager", async () => {
+  const warning = "Memory index rebuilt; embedding provider cost may apply.";
+  const notice: { sequence: number; warning?: string } = { sequence: 0 };
+  const close = vi.fn(async () => {});
+  const search = vi.fn(async () => {
+    notice.sequence += 1;
+    notice.warning = warning;
+    throw new Error("boom");
   });
+  mockStatus({ custom: { automaticRebuildNotice: notice } }, { search, close });
+  const error = spyRuntimeErrors(defaultRuntime);
+  const writeJson = spyRuntimeJson(defaultRuntime);
+  await expect(run("search oops --json")).rejects.toThrow(`Memory search failed: boom ${warning}`);
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(writeJson).not.toHaveBeenCalled();
+  expect(error.mock.calls).toEqual([]);
+});
 
-  it("logs qmd index file path and size after index", async () => {
-    const close = vi.fn(async () => {});
-    const sync = vi.fn(async () => {});
-    await withQmdIndexDb("sqlite-bytes", async (dbPath) => {
-      mockManager({ sync, status: () => ({ backend: "qmd", dbPath }), close });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli(["index"]);
-
-      expectCliSync(sync);
-      expectLogged(log, "QMD index: ");
-      expect(log).toHaveBeenCalledWith("Memory index updated (main).");
-      expect(close).toHaveBeenCalled();
-    });
+it("routes gateway secret diagnostics to stderr for json status output", async () => {
+  resolveCommandSecretRefsViaGateway.mockResolvedValueOnce({
+    resolvedConfig: {},
+    diagnostics: [inactiveMemorySecretDiagnostic],
   });
+  mockStatus({ workspaceDir: undefined });
+  const writeJson = spyRuntimeJson(defaultRuntime);
+  const error = spyRuntimeErrors(defaultRuntime);
+  await run("status --json");
+  expect(Array.isArray(jsonValue(writeJson))).toBe(true);
+  expect(error).toHaveBeenCalledWith(expect.stringContaining(inactiveMemorySecretDiagnostic));
+});
 
-  it("surfaces qmd audit details in status output", async () => {
-    const close = vi.fn(async () => {});
-    await withQmdIndexDb("sqlite-bytes", async (dbPath) => {
-      mockManager({
-        probeVectorAvailability: vi.fn(async () => true),
-        status: () =>
-          makeMemoryStatus({
-            backend: "qmd",
-            provider: "qmd",
-            model: "qmd",
-            requestedProvider: "qmd",
-            dbPath,
-            custom: {
-              qmd: {
-                collections: 2,
-              },
-            },
-          }),
-        close,
-      });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli(["status"]);
-
-      expectLogged(log, "QMD audit:");
-      expectLogged(log, "2 collections");
-      expect(close).toHaveBeenCalled();
+it.each([
+  { availability: "disabled", managerError: undefined, expectedExitCode: 0 },
+  {
+    availability: "failed",
+    managerError: "fixture memory acquisition failed",
+    expectedExitCode: 1,
+  },
+])(
+  "reports unavailable search once ($availability)",
+  async ({ managerError, expectedExitCode }) => {
+    getMemorySearchManager.mockResolvedValueOnce({
+      manager: null,
+      ...(managerError ? { error: managerError } : {}),
     });
-  });
-
-  it("fails index when qmd db file is empty", async () => {
-    const close = vi.fn(async () => {});
-    const sync = vi.fn(async () => {});
-    await withQmdIndexDb("", async (dbPath) => {
-      mockManager({ sync, status: () => ({ backend: "qmd", dbPath }), close });
-
-      const error = spyRuntimeErrors(defaultRuntime);
-      await runMemoryCli(["index"]);
-
-      expectCliSync(sync);
-      expect(error).toHaveBeenCalledWith(
-        `Memory index failed (main): QMD index file is empty: ${dbPath}`,
-      );
-      expect(close).toHaveBeenCalled();
-      expect(process.exitCode).toBe(1);
-    });
-  });
-
-  it("logs close failures without failing the command", async () => {
-    const sync = vi.fn(async () => {});
-    await expectCloseFailureAfterCommand({
-      args: ["index"],
-      manager: { sync, status: () => makeMemoryStatus() },
-      beforeExpect: () => {
-        expectCliSync(sync);
-      },
-    });
-  });
-
-  it("logs close failure after search", async () => {
-    const search = vi.fn(async () => [
-      {
-        path: "memory/2026-01-12.md",
-        startLine: 1,
-        endLine: 2,
-        score: 0.5,
-        snippet: "Hello",
-      },
-    ]);
-    await expectCloseFailureAfterCommand({
-      args: ["search", "hello"],
-      manager: { search },
-      beforeExpect: () => {
-        expect(search).toHaveBeenCalled();
-      },
-    });
-  });
-
-  it("closes manager after search error", async () => {
-    const close = vi.fn(async () => {});
-    const search = vi.fn(async () => {
-      throw new Error("boom");
-    });
-    mockManager({ search, close });
-
-    const error = spyRuntimeErrors(defaultRuntime);
-    await runMemoryCli(["search", "oops"]);
-
-    expect(search).toHaveBeenCalled();
-    expect(close).toHaveBeenCalled();
-    expect(error).toHaveBeenCalledWith("Memory search failed: boom");
-    expect(process.exitCode).toBe(1);
-  });
-
-  it("prints status json output when requested", async () => {
-    const close = vi.fn(async () => {});
-    const probeVectorAvailability = vi.fn(async () => {
-      throw new Error("unexpected vector probe");
-    });
-    const probeEmbeddingAvailability = vi.fn(async () => {
-      throw new Error("unexpected embedding probe");
-    });
-    mockManager({
-      probeVectorAvailability,
-      probeEmbeddingAvailability,
-      status: () => makeMemoryStatus({ workspaceDir: undefined }),
-      close,
-    });
-
     const writeJson = spyRuntimeJson(defaultRuntime);
-    await runMemoryCli(["status", "--json"]);
-
-    const payload = firstWrittenJsonArg<unknown[]>(writeJson);
-    expect(Array.isArray(payload)).toBe(true);
-    expect((payload?.[0] as Record<string, unknown>)?.agentId).toBe("main");
-    expect(probeVectorAvailability).not.toHaveBeenCalled();
-    expect(probeEmbeddingAvailability).not.toHaveBeenCalled();
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("routes gateway secret diagnostics to stderr for json status output", async () => {
-    const close = vi.fn(async () => {});
-    setupMemoryStatusWithInactiveSecretDiagnostics(close);
-
-    const writeJson = spyRuntimeJson(defaultRuntime);
-    const error = spyRuntimeErrors(defaultRuntime);
-    await runMemoryCli(["status", "--json"]);
-
-    const payload = firstWrittenJsonArg<unknown[]>(writeJson);
-    expect(Array.isArray(payload)).toBe(true);
-    expect(hasLoggedInactiveSecretDiagnostic(error)).toBe(true);
-  });
-
-  it("logs default message when memory manager is missing", async () => {
-    getMemorySearchManager.mockResolvedValueOnce({ manager: null });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["status"]);
-
-    expect(log).toHaveBeenCalledWith("Memory search disabled.");
-  });
-
-  it("logs backend unsupported message when index has no sync", async () => {
-    const close = vi.fn(async () => {});
-    mockManager({
-      status: () => makeMemoryStatus(),
-      close,
-    });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["index"]);
-
-    expect(log).toHaveBeenCalledWith("Memory backend does not support manual reindex.");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("prints no matches for empty search results", async () => {
-    const close = vi.fn(async () => {});
-    const search = vi.fn(async () => []);
-    mockManager({ search, close });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["search", "hello", "--max-results", "+02"]);
-
-    expect(search).toHaveBeenCalledWith("hello", {
-      maxResults: 2,
-      minScore: undefined,
-      sessionKey: "agent:main:cli:direct:memory-search",
-    });
-    expect(getMemorySearchManager).toHaveBeenCalledWith({
-      cfg: {},
-      agentId: "main",
-      purpose: "cli",
-    });
-    expect(log).toHaveBeenCalledWith("No matches.");
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("accepts --query for memory search", async () => {
-    const close = vi.fn(async () => {});
-    const search = vi.fn(async () => []);
-    mockManager({ search, close });
-
-    const log = spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["search", "--query", "deployment notes"]);
-
-    expect(search).toHaveBeenCalledWith("deployment notes", {
-      maxResults: undefined,
-      minScore: undefined,
-      sessionKey: "agent:main:cli:direct:memory-search",
-    });
-    expect(log).toHaveBeenCalledWith("No matches.");
-    expect(close).toHaveBeenCalled();
-    expect(process.exitCode).toBeUndefined();
-  });
-
-  it("prefers --query when positional and flag are both provided", async () => {
-    const close = vi.fn(async () => {});
-    const search = vi.fn(async () => []);
-    mockManager({ search, close });
-
+    const errors = spyRuntimeErrors(defaultRuntime);
     spyRuntimeLogs(defaultRuntime);
-    await runMemoryCli(["search", "positional", "--query", "flagged"]);
-
-    expect(search).toHaveBeenCalledWith("flagged", {
-      maxResults: undefined,
-      minScore: undefined,
-      sessionKey: "agent:main:cli:direct:memory-search",
-    });
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("fails when neither positional query nor --query is provided", async () => {
-    const error = spyRuntimeErrors(defaultRuntime);
-    await runMemoryCli(["search"]);
-
-    expect(error).toHaveBeenCalledWith(
-      "Missing search query. Provide a positional query or use --query <text>.",
+    await run(["search", "--query", "fixture query", "--json"]);
+    expect(writeJson).toHaveBeenCalledTimes(1);
+    expect(jsonValue(writeJson)).toEqual(
+      managerError
+        ? {
+            agentId: "main",
+            ok: false,
+            error: {
+              type: "cli_error",
+              message: "memory search failed (main): fixture memory acquisition failed",
+            },
+          }
+        : { agentId: "main", status: "disabled" },
     );
-    expect(getMemorySearchManager).not.toHaveBeenCalled();
-    expect(process.exitCode).toBe(1);
-  });
+    expect(process.exitCode).toBe(expectedExitCode);
+    expect(errors.mock.calls).toEqual(
+      managerError ? [["memory search failed (main): fixture memory acquisition failed"]] : [],
+    );
+  },
+);
 
-  it("prints search results as json when requested", async () => {
-    const close = vi.fn(async () => {});
-    const search = vi.fn(async () => [
-      {
-        path: "memory/2026-01-12.md",
-        startLine: 1,
-        endLine: 2,
-        score: 0.5,
-        snippet: "Hello",
-      },
-    ]);
-    mockManager({ search, close });
-
+it.each([
+  [
+    ["search", "positional", "--query", ""],
+    "Missing search query. Provide a positional query or use --query <text>.",
+  ],
+  [["forget", "--dry-run"], "Memory forget requires --session"],
+] as const)(
+  "propagates invalid memory input without a success report: %j",
+  async (args, message) => {
     const writeJson = spyRuntimeJson(defaultRuntime);
-    await runMemoryCli(["search", "hello", "--json"]);
-
-    const payload = firstWrittenJsonArg<{ results: unknown[] }>(writeJson);
-    expect(Array.isArray(payload?.results)).toBe(true);
-    expect(payload?.results).toHaveLength(1);
-    expect(close).toHaveBeenCalled();
-  });
-
-  it("prints no candidates when promote has no short-term recall data", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli(["promote"]);
-
-      expect(log).toHaveBeenCalledWith("No short-term recall candidates.");
-      expect(close).toHaveBeenCalled();
-      expect(process.exitCode).toBeUndefined();
-    });
-  });
-
-  it("prints promote candidates as json", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      await recordShortTermRecalls({
-        workspaceDir,
-        query: "router notes",
-        results: [
-          {
-            path: "memory/2026-04-03.md",
-            startLine: 4,
-            endLine: 8,
-            score: 0.86,
-            snippet: "Configured VLAN 10 for IoT on router",
-            source: "memory",
-          },
-        ],
-      });
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli([
-        "promote",
-        "--json",
-        "--limit",
-        "+01",
-        "--min-score",
-        "0",
-        "--min-recall-count",
-        "+0",
-        "--min-unique-queries",
-        "00",
-      ]);
-
-      const payload = firstWrittenJsonArg<{ candidates: unknown[] }>(writeJson);
-      expect(Array.isArray(payload?.candidates)).toBe(true);
-      expect(payload?.candidates).toHaveLength(1);
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("explains a specific promote candidate as json", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      await recordShortTermRecalls({
-        workspaceDir,
-        query: "router notes",
-        results: [
-          {
-            path: "memory/2026-04-03.md",
-            startLine: 4,
-            endLine: 8,
-            score: 0.86,
-            snippet: "Configured VLAN 10 for IoT on router",
-            source: "memory",
-          },
-        ],
-      });
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["promote-explain", "router", "--json", "--include-promoted"]);
-
-      const payload = firstWrittenJsonArg<{ candidate?: { snippet?: string } }>(writeJson);
-      expect(payload?.candidate?.snippet).toContain("Configured VLAN 10");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("previews rem harness output as json", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const nowMs = Date.now();
-      const isoDay = new Date(nowMs).toISOString().slice(0, 10);
-      await fs.mkdir(path.join(workspaceDir, "memory"), { recursive: true });
-      await fs.writeFile(
-        path.join(workspaceDir, "memory", `${isoDay}.md`),
-        "Always check weather before suggesting outdoor plans.\n",
-        "utf-8",
-      );
-      await recordShortTermRecalls({
-        workspaceDir,
-        query: "weather plans",
-        nowMs,
-        results: [
-          {
-            path: `memory/${isoDay}.md`,
-            startLine: 2,
-            endLine: 3,
-            score: 0.92,
-            snippet: "Always check weather before suggesting outdoor plans.",
-            source: "memory",
-          },
-        ],
-      });
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["rem-harness", "--json"]);
-
-      const payload = firstWrittenJsonArg<{
-        rem?: { candidateTruths?: Array<{ snippet?: string }> };
-        deep?: { candidates?: Array<{ snippet?: string }> };
-      }>(writeJson);
-      expect(payload?.rem?.candidateTruths?.[0]?.snippet).toContain("Always check weather");
-      expect(payload?.deep?.candidates?.[0]?.snippet).toContain("Always check weather");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("previews rem harness output from a historical daily file path", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-01-01.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "# Preferences Learned",
-          '- Always use "Happy Together" calendar for flights and reservations.',
-          "- Calendar ID: udolnrooml2f2ha8jaio24v1r8@group.calendar.google.com",
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["rem-harness", "--json", "--path", historyPath]);
-
-      const payload = firstWrittenJsonArg<{
-        sourcePath?: string | null;
-        sourceFiles?: string[];
-        historicalImport?: { importedFileCount?: number; importedSignalCount?: number } | null;
-        rem?: { candidateTruths?: Array<{ snippet?: string }> };
-        deep?: { candidates?: Array<{ snippet?: string; path?: string }> };
-      }>(writeJson);
-      expect(payload?.sourcePath).toBe(historyPath);
-      expect(payload?.sourceFiles).toEqual([historyPath]);
-      expect(payload?.historicalImport?.importedFileCount).toBe(1);
-      expect(payload?.historicalImport?.importedSignalCount).toBeGreaterThan(0);
-      expect(Array.isArray(payload?.rem?.candidateTruths)).toBe(true);
-      expect(payload?.deep?.candidates?.[0]?.snippet).toContain("Happy Together");
-      expect(payload?.deep?.candidates?.[0]?.path).toBe("memory/2025-01-01.md");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("previews rem harness output from a slugged historical daily file path (#69536)", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-01-01-vendor-pitch.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## Preferences Learned",
-          '- Always use "Happy Together" calendar for flights and reservations.',
-          "- Calendar ID: udolnrooml2f2ha8jaio24v1r8@group.calendar.google.com",
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["rem-harness", "--json", "--path", historyPath]);
-
-      const payload = firstWrittenJsonArg<{
-        sourceFiles?: string[];
-        historicalImport?: { importedFileCount?: number; importedSignalCount?: number } | null;
-        deep?: { candidates?: Array<{ snippet?: string; path?: string }> };
-      }>(writeJson);
-      expect(payload?.sourceFiles).toEqual([historyPath]);
-      expect(payload?.historicalImport?.importedFileCount).toBe(1);
-      expect(payload?.historicalImport?.importedSignalCount).toBeGreaterThan(0);
-      expect(payload?.deep?.candidates?.[0]?.snippet).toContain("Happy Together");
-      expect(payload?.deep?.candidates?.[0]?.path).toBe("memory/2025-01-01-vendor-pitch.md");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("previews grounded rem output from a historical daily file path", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-01-01.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## Preferences Learned",
-          '- Always use "Happy Together" calendar for flights and reservations.',
-          "- Calendar ID: udolnrooml2f2ha8jaio24v1r8@group.calendar.google.com",
-          "",
-          "## Setup",
-          "- Set up Gmail access via gog.",
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["rem-harness", "--json", "--grounded", "--path", historyPath]);
-
-      const payload = firstWrittenJsonArg<{
-        grounded?: {
-          scannedFiles?: number;
-          files?: Array<{
-            path?: string;
-            renderedMarkdown?: string;
-            memoryImplications?: Array<{ text?: string }>;
-          }>;
-        } | null;
-      }>(writeJson);
-      expect(payload?.grounded?.scannedFiles).toBe(1);
-      expect(payload?.grounded?.files?.[0]?.path).toBe("memory/2025-01-01.md");
-      expect(payload?.grounded?.files?.[0]?.renderedMarkdown).toContain("## What Happened");
-      expect(payload?.grounded?.files?.[0]?.renderedMarkdown).toContain("## Reflections");
-      expect(payload?.grounded?.files?.[0]?.renderedMarkdown).toContain(
-        "## Possible Lasting Updates",
-      );
-      expect(payload?.grounded?.files?.[0]?.memoryImplications?.[0]?.text).toContain(
-        'Always use "Happy Together" calendar for flights and reservations',
-      );
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("writes grounded rem backfill entries into DREAMS.md", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-01-01.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## Preferences Learned",
-          '- Always use "Happy Together" calendar for flights and reservations.',
-          "- Calendar ID: udolnrooml2f2ha8jaio24v1r8@group.calendar.google.com",
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      await runMemoryCli(["rem-backfill", "--path", historyPath]);
-
-      const dreams = await fs.readFile(path.join(workspaceDir, "DREAMS.md"), "utf-8");
-      expect(dreams).toContain("openclaw:dreaming:backfill-entry");
-      expect(dreams).toContain(`source=${historyPath}`);
-      expect(dreams).toContain("January 1, 2025");
-      expect(dreams).toContain("What Happened");
-      expect(dreams).toContain("Possible Lasting Updates");
-      expect(dreams).toContain("Happy Together");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("picks up slugged daily memory files for rem-backfill (#69536)", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const sluggedPath = path.join(historyDir, "2025-01-01-vendor-pitch.md");
-      const secondSluggedPath = path.join(historyDir, "2025-01-01-travel-rule.md");
-      await fs.writeFile(
-        sluggedPath,
-        [
-          "## Preferences Learned",
-          '- Always use "Happy Together" calendar for flights and reservations.',
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-      await fs.writeFile(
-        secondSluggedPath,
-        ["## Preferences Learned", "- Always book aisle seats for red-eye flights."].join("\n") +
-          "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const errors = spyRuntimeErrors(defaultRuntime);
-      await runMemoryCli(["rem-backfill", "--path", historyDir]);
-
-      expect(
-        errors.mock.calls.some((call) => String(call[0]).includes("found no YYYY-MM-DD.md files")),
-      ).toBe(false);
-      const dreams = await fs.readFile(path.join(workspaceDir, "DREAMS.md"), "utf-8");
-      expect(dreams).toContain(`source=${sluggedPath}`);
-      expect(dreams).toContain(`source=${secondSluggedPath}`);
-      expect(dreams).toContain("Happy Together");
-      expect(dreams).toContain("aisle seats");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("treats a missing historical path as a controlled empty-source error", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const errors = spyRuntimeErrors(defaultRuntime);
-      await runMemoryCli(["rem-backfill", "--path", path.join(workspaceDir, "missing-history")]);
-
-      expect(
-        errors.mock.calls.some((call) => String(call[0]).includes("found no YYYY-MM-DD.md files")),
-      ).toBe(true);
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("stages grounded durable candidates into the live short-term store", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-01-01.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## Preferences Learned",
-          '- Always use "Happy Together" calendar for flights and reservations.',
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      await runMemoryCli(["rem-backfill", "--path", historyPath, "--stage-short-term"]);
-
-      const entries = await readShortTermRecallEntries({ workspaceDir });
-      expect(entries).toHaveLength(1);
-      expect(entries[0]?.snippet).toContain("Happy Together");
-      expect(entries[0]?.groundedCount).toBe(3);
-      expect(entries[0]?.queryHashes).toHaveLength(2);
-      expect(entries[0]?.recallCount).toBe(0);
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("rolls back grounded staged short-term entries without touching diary rollback", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-01-01.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## Preferences Learned",
-          '- Always use "Happy Together" calendar for flights and reservations.',
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      await runMemoryCli(["rem-backfill", "--path", historyPath, "--stage-short-term"]);
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-      await runMemoryCli(["rem-backfill", "--rollback-short-term"]);
-
-      const entries = await readShortTermRecallEntries({ workspaceDir });
-      expect(entries).toHaveLength(0);
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("prefers persistence-relevant evidence over narrated operational logs in grounded what happened", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-03-30.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## OpenClaw / runtime / workflow preferences and corrections",
-          "- Mariano explicitly said that when he tells Razor there has been an error, the default interpretation should be that he wants it fixed, not merely diagnosed or acknowledged.",
-          "- Mariano clarified that the problem with cron output is overlapping, independently unreasonable crons converging into dumb sludge.",
-          "",
-          "## Versions / machine state and update work",
-          "- MB Server repo updated but the active installed runtime is still old.",
-          "- jpclawhq updated and running.",
-          "",
-          "## Other context and user preferences reinforced in this session",
-          "- Mariano prefers short, punk, high-signal copy for social posts.",
-          "- He explicitly wants the assistant to treat ADHD as a reason to reduce clutter and noise, not to produce more summaries.",
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["rem-harness", "--json", "--grounded", "--path", historyPath]);
-
-      const payload = firstWrittenJsonArg<{
-        grounded?: {
-          files?: Array<{
-            renderedMarkdown?: string;
-            reflections?: Array<{ text: string }>;
-          }>;
-        } | null;
-      }>(writeJson);
-      const rendered = payload?.grounded?.files?.[0]?.renderedMarkdown ?? "";
-      expect(rendered).toContain("prefers short, punk, high-signal copy");
-      expect(rendered).not.toContain(
-        "MB Server repo updated but the active installed runtime is still old",
-      );
-      expect(rendered).not.toContain("jpclawhq updated and running");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("suppresses monitoring-heavy operational days instead of promoting alert sludge", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-02-17.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## Heartbeat checks",
-          "- 04:17 (Europe/Madrid) heartbeat run.",
-          "- Ariston check returned warning/error:",
-          "  - Pressure LOW: 1.1 bar",
-          "- Action: alert Mariano on this heartbeat.",
-          "",
-          "## 07:15 life-context sync (travel + now)",
-          "- mariano@tpmcap.com calendar access failed (invalid_grant: token expired/revoked).",
-          "- memory/email-tracker.json checkpoint at 2025-02-17T07:03:53+01:00.",
-          "- memory/travel.md updated.",
-          "",
-          "## Heartbeat checks (07:18)",
-          "- Ariston check again reports low pressure: 1.1 bar.",
-          "- collect-temps.sh completed OK (exit 0).",
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["rem-harness", "--json", "--grounded", "--path", historyPath]);
-
-      const payload = firstWrittenJsonArg<{
-        grounded?: {
-          files?: Array<{
-            renderedMarkdown?: string;
-            reflections?: Array<{ text: string }>;
-          }>;
-        } | null;
-      }>(writeJson);
-      const rendered = payload?.grounded?.files?.[0]?.renderedMarkdown ?? "";
-      expect(rendered).toContain("No grounded facts were extracted.");
-      expect(rendered).toContain("mostly as monitoring and operational state");
-      expect(rendered).not.toContain("Pressure LOW");
-      expect(rendered).not.toContain("invalid_grant");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("splits multi-fact person lines into atomic grounded candidates", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-02-19.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## People mentioned with context",
-          "- Bunji — partner, Surrealist Ball Sat 28 Feb w/ Maga",
-          "- Bex — girlfriend, date weekend Fri-Sun London, Chateau Denmark",
-          "",
-          "## Process improvements",
-          "- Routed several inbound requests into different workflows.",
-          "- Important context was written into notes and memory surfaces.",
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["rem-harness", "--json", "--grounded", "--path", historyPath]);
-
-      const payload = firstWrittenJsonArg<{
-        grounded?: {
-          files?: Array<{
-            renderedMarkdown?: string;
-            reflections?: Array<{ text: string }>;
-          }>;
-        } | null;
-      }>(writeJson);
-      const file = payload?.grounded?.files?.[0];
-      const rendered = file?.renderedMarkdown ?? "";
-      expect(rendered).toContain(
-        "People mentioned with context: Bunji — partner, Surrealist Ball Sat 28 Feb w/ Maga",
-      );
-      expect(rendered).toContain("Bex — girlfriend, date weekend Fri-Sun London, Chateau Denmark");
-      expect(rendered).toContain("Bunji — partner");
-      expect(rendered).toContain("Bex — girlfriend");
-      expect(rendered).not.toContain("Bunji — Surrealist Ball Sat 28 Feb w/ Maga [");
-      expect(rendered).not.toContain("Bex — date weekend Fri-Sun London, Chateau Denmark");
-      expect(
-        file?.reflections?.some((item) =>
-          item.text.includes("More than one active relationship thread"),
-        ),
-      ).toBe(true);
-      expect(
-        file?.reflections?.some((item) =>
-          item.text.includes("converting messy inbound information into routed workflows"),
-        ),
-      ).toBe(false);
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("does not split hyphenated words into malformed grounded candidates", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const historyDir = path.join(workspaceDir, "history");
-      await fs.mkdir(historyDir, { recursive: true });
-      const historyPath = path.join(historyDir, "2025-02-20.md");
-      await fs.writeFile(
-        historyPath,
-        [
-          "## Preferences Learned",
-          "- Use long-term plans, avoid reactive task switching.",
-          "- A self-aware workflow note should stay intact.",
-        ].join("\n") + "\n",
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["rem-harness", "--json", "--grounded", "--path", historyPath]);
-
-      const payload = firstWrittenJsonArg<{
-        grounded?: {
-          files?: Array<{
-            renderedMarkdown?: string;
-          }>;
-        } | null;
-      }>(writeJson);
-      const rendered = payload?.grounded?.files?.[0]?.renderedMarkdown ?? "";
-      expect(rendered).not.toContain("Use long- term plans");
-      expect(rendered).not.toContain("A self- aware workflow note");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("rolls back grounded rem backfill entries from DREAMS.md", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const dreamsPath = path.join(workspaceDir, "DREAMS.md");
-      await fs.writeFile(
-        dreamsPath,
-        [
-          "# Dream Diary",
-          "",
-          "<!-- openclaw:dreaming:diary:start -->",
-          "---",
-          "",
-          "*April 5, 2026, 3:00 AM*",
-          "",
-          "Keep this normal dream.",
-          "",
-          "---",
-          "",
-          "*January 1, 2025*",
-          "",
-          "<!-- openclaw:dreaming:backfill-entry day=2025-01-01 source=memory/2025-01-01.md -->",
-          "",
-          "What Happened",
-          "1. Remove this entry.",
-          "",
-          "<!-- openclaw:dreaming:diary:end -->",
-          "",
-        ].join("\n"),
-        "utf-8",
-      );
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      await runMemoryCli(["rem-backfill", "--rollback"]);
-
-      const dreams = await fs.readFile(dreamsPath, "utf-8");
-      expect(dreams).toContain("Keep this normal dream.");
-      expect(dreams).not.toContain("Remove this entry.");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("applies top promote candidates into MEMORY.md", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      await writeDailyMemoryNote(workspaceDir, "2026-04-01", [
-        "line 1",
-        "line 2",
-        "line 3",
-        "line 4",
-        "line 5",
-        "line 6",
-        "line 7",
-        "line 8",
-        "line 9",
-        "Gateway host uses local mode and binds loopback port 18789",
-        "Keep agent gateway local",
-        "Expose healthcheck only on loopback",
-        "Monitor restart policy",
-        "Review proxy config",
-      ]);
-      await recordShortTermRecalls({
-        workspaceDir,
-        query: "network setup",
-        results: [
-          {
-            path: "memory/2026-04-01.md",
-            startLine: 10,
-            endLine: 14,
-            score: 0.91,
-            snippet: "Gateway host uses local mode and binds loopback port 18789",
-            source: "memory",
-          },
-        ],
-      });
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli([
-        "promote",
-        "--apply",
-        "--min-score",
-        "0",
-        "--min-recall-count",
-        "0",
-        "--min-unique-queries",
-        "0",
-      ]);
-
-      const memoryPath = path.join(workspaceDir, "MEMORY.md");
-      const memoryText = await fs.readFile(memoryPath, "utf-8");
-      expect(memoryText).toContain("Promoted From Short-Term Memory");
-      expect(memoryText).toContain("openclaw-memory-promotion:");
-      expect(memoryText).toContain("memory/2026-04-01.md:10-10");
-      expectLogged(log, `Processed 1 candidate(s) for ${memoryPath}.`);
-      expectLogged(log, "appended=1 reconciledExisting=0");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("prints conceptual promotion signals", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const dayMs = 24 * 60 * 60 * 1000;
-      const nowMs = Date.now();
-      await recordShortTermRecalls({
-        workspaceDir,
-        query: "router vlan",
-        nowMs: nowMs - 2 * dayMs,
-        results: [
-          {
-            path: "memory/2026-04-01.md",
-            startLine: 4,
-            endLine: 8,
-            score: 0.9,
-            snippet: "Configured router VLAN 10 and Glacier backup notes for QMD.",
-            source: "memory",
-          },
-        ],
-      });
-      await recordShortTermRecalls({
-        workspaceDir,
-        query: "glacier backup",
-        nowMs: nowMs - dayMs,
-        results: [
-          {
-            path: "memory/2026-04-01.md",
-            startLine: 4,
-            endLine: 8,
-            score: 0.88,
-            snippet: "Configured router VLAN 10 and Glacier backup notes for QMD.",
-            source: "memory",
-          },
-        ],
-      });
-
-      const close = vi.fn(async () => {});
-      mockManager({
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const log = spyRuntimeLogs(defaultRuntime);
-      await runMemoryCli([
-        "promote",
-        "--min-score",
-        "0",
-        "--min-recall-count",
-        "0",
-        "--min-unique-queries",
-        "0",
-      ]);
-
-      expectLogged(log, "recalls=2 avg=0.890 queries=2 age=1.0d consolidate=0.30 conceptual=1.00");
-      expectLogged(log, "concepts=backup, glacier, qmd, router, vlan, configured");
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  async function waitFor<T>(task: () => Promise<T>, timeoutMs = 1500): Promise<T> {
-    let value: T | undefined;
-    await vi.waitFor(
-      async () => {
-        value = await task();
+    await expect(run([...args, "--json"])).rejects.toThrow(message);
+    expect(writeJson).not.toHaveBeenCalled();
+    expect(getMemorySearchManager).not.toHaveBeenCalled();
+    expect(forgetMemoryEntries).not.toHaveBeenCalled();
+  },
+);
+
+it("propagates forget failures without a success report", async () => {
+  forgetMemoryEntries.mockRejectedValueOnce(new Error("fixture operation rejected"));
+  const writeJson = spyRuntimeJson(defaultRuntime);
+  await expect(
+    run(["forget", "--session", "fixture-session", "--dry-run", "--json"]),
+  ).rejects.toThrow("Memory forget failed: fixture operation rejected");
+  expect(writeJson).not.toHaveBeenCalled();
+});
+
+it("qualifies json search results when the index remains stale", async () => {
+  const reason = "index was built for model old-embed, expected new-embed";
+  mockStatus(
+    {
+      dirty: true,
+      custom: {
+        indexIdentity: { status: "mismatched", reason, code: "model", owner: "configuration" },
       },
-      { interval: 1, timeout: timeoutMs },
-    );
-    return value as T;
-  }
-
-  it("records short-term recall entries from memory search hits", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const close = vi.fn(async () => {});
-      const search = vi.fn(async () => [
-        {
-          path: "memory/2026-04-03.md",
-          startLine: 1,
-          endLine: 2,
-          score: 0.91,
-          snippet: "Move backups to S3 Glacier.",
-          source: "memory",
-        },
-      ]);
-      getRuntimeConfig.mockReturnValue({
-        plugins: {
-          entries: {
-            "memory-core": {
-              config: {
-                dreaming: {
-                  enabled: true,
-                },
-              },
-            },
-          },
-        },
-      });
-      mockManager({
-        search,
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      await runMemoryCli(["search", "glacier", "--json"]);
-
-      const entries = await waitFor(async () => {
-        const recalled = await readShortTermRecallEntries({ workspaceDir });
-        expect(recalled).toHaveLength(1);
-        return recalled;
-      });
-      expect(entries).toHaveLength(1);
-      const entry = entries[0];
-      if (!entry) {
-        throw new Error("Expected short-term recall entry");
-      }
-      expect(entry.firstRecalledAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-      expect(entry.lastRecalledAt).toBe(entry.firstRecalledAt);
-      expect(entry.recallDays).toHaveLength(1);
-      expect(entry.recallDays[0]).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-      expect(entry.queryHashes).toHaveLength(1);
-      expect(entry.queryHashes[0]).toMatch(/^[0-9a-f]{12}$/);
-      expect({
-        ...entry,
-        firstRecalledAt: "<now>",
-        lastRecalledAt: "<now>",
-        recallDays: ["<today>"],
-        queryHashes: ["<hash>"],
-      }).toEqual({
-        key: "memory:memory/2026-04-03.md:1:2",
-        path: "memory/2026-04-03.md",
-        startLine: 1,
-        endLine: 2,
-        source: "memory",
-        snippet: "Move backups to S3 Glacier.",
-        recallCount: 1,
-        dailyCount: 0,
-        groundedCount: 0,
-        totalScore: 0.91,
-        maxScore: 0.91,
-        firstRecalledAt: "<now>",
-        lastRecalledAt: "<now>",
-        queryHashes: ["<hash>"],
-        recallDays: ["<today>"],
-        conceptTags: ["backup", "backups", "glacier", "s3"],
-      });
-      expect(close).toHaveBeenCalled();
-    });
-  });
-
-  it("does not record short-term recall entries from memory search when dreaming is disabled", async () => {
-    await withTempWorkspace(async (workspaceDir) => {
-      const close = vi.fn(async () => {});
-      const search = vi.fn(async () => [
-        {
-          path: "memory/2026-04-03.md",
-          startLine: 1,
-          endLine: 2,
-          score: 0.91,
-          snippet: "Move backups to S3 Glacier.",
-          source: "memory",
-        },
-      ]);
-      getRuntimeConfig.mockReturnValue({
-        plugins: {
-          entries: {
-            "memory-core": {
-              config: {
-                dreaming: {
-                  enabled: false,
-                },
-              },
-            },
-          },
-        },
-      });
-      mockManager({
-        search,
-        status: () => makeMemoryStatus({ workspaceDir }),
-        close,
-      });
-
-      const writeJson = spyRuntimeJson(defaultRuntime);
-      await runMemoryCli(["search", "glacier", "--json"]);
-
-      const payload = firstWrittenJsonArg<{ results: Array<{ path: string }> }>(writeJson);
-      if (!payload) {
-        throw new Error("Expected memory search JSON payload");
-      }
-      expect(payload.results).toHaveLength(1);
-      expect(payload.results[0]?.path).toBe("memory/2026-04-03.md");
-      expect(await readShortTermRecallEntries({ workspaceDir })).toHaveLength(0);
-      expect(close).toHaveBeenCalled();
-    });
+    },
+    { search: vi.fn(async () => []) },
+  );
+  const writeJson = spyRuntimeJson(defaultRuntime);
+  await run(["search", "hidden codeword", "--agent", "main", "--json"]);
+  expect(jsonValue(writeJson)).toEqual({
+    results: [],
+    stale: true,
+    warning: `Memory index is stale: ${reason} (owner: configuration, code: model). Search results may be incomplete.`,
+    action:
+      "Run: openclaw memory status --index --agent main. Rebuilding may call the configured embedding provider and can incur provider cost.",
   });
 });

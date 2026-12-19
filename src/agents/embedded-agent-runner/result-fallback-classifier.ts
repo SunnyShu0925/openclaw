@@ -1,41 +1,29 @@
-/**
- * Classifies embedded-agent run results for model fallback decisions.
- */
-import { GENERIC_EXTERNAL_RUN_FAILURE_TEXT } from "../../auto-reply/reply/agent-runner-failure-copy.js";
-import { isSilentReplyPayloadText } from "../../auto-reply/tokens.js";
-import { classifyFailoverReason } from "../embedded-agent-helpers/errors.js";
-import type { FailoverReason } from "../embedded-agent-helpers/types.js";
-import { isGpt5ModelId } from "../gpt5-prompt-overlay.js";
-import type { ModelFallbackResultClassification } from "../model-fallback.js";
+import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import { getReplyPayloadMetadata } from "../../auto-reply/reply-payload.js";
+import { readAgentTerminalPayloadSnapshot } from "../agent-terminal-snapshot.js";
+import { classifyFailoverReason, isProviderRequestSizeCeilingError } from "../failover/classify.js";
+import type { FailoverReason } from "../failover/signal.js";
+import { GENERIC_EXTERNAL_RUN_FAILURE_TEXT } from "../failover/user-copy.js";
+import {
+  PROVIDER_REFUSAL_FAILOVER_CODE,
+  type ModelFallbackResultClassification,
+} from "../model-fallback.types.js";
+import { resolveReplyExpectation } from "../reply-completion.js";
 import {
   hasCommittedOutboundDeliveryEvidence,
   hasVisibleAgentPayload,
 } from "./delivery-evidence.js";
+import {
+  EMBEDDED_CYBER_FAILOVER_TRIGGER_CODE,
+  isReplaySafeEmbeddedOpenAiCyberRefusal,
+  isReplaySafeEmbeddedProviderRefusal,
+} from "./embedded-cyber-failover.js";
 import type { EmbeddedAgentRunResult } from "./types.js";
 
-type ProviderErrorPayloadFailoverReason = Extract<
-  FailoverReason,
-  "auth" | "auth_permanent" | "billing" | "rate_limit" | "server_error" | "overloaded"
->;
-
-/**
- * Classifies embedded-agent terminal results for model fallback decisions.
- *
- * The classifier only flags failed invisible outcomes or exact generic external-runner failure
- * copy; delivered messages, deliberate silent replies, hook blocks, and aborts must not trigger
- * another model attempt.
- */
 function isEmbeddedAgentRunResult(value: unknown): value is EmbeddedAgentRunResult {
-  return Boolean(
-    value &&
-    typeof value === "object" &&
-    "meta" in value &&
-    (value as { meta?: unknown }).meta &&
-    typeof (value as { meta?: unknown }).meta === "object",
-  );
+  return asOptionalObjectRecord(asOptionalObjectRecord(value)?.meta) !== undefined;
 }
 
-/** Keeps final-candidate bookkeeping while surfacing the best trusted terminal payload. */
 export function mergeEmbeddedAgentRunResultForModelFallbackExhaustion(params: {
   latestResult: EmbeddedAgentRunResult;
   preferredResult: EmbeddedAgentRunResult;
@@ -58,6 +46,11 @@ export function mergeEmbeddedAgentRunResultForModelFallbackExhaustion(params: {
     meta: {
       ...params.latestResult.meta,
       error: params.preferredResult.meta.error,
+      agentTerminal: params.preferredResult.meta.agentTerminal,
+      suppressErrorNotice: params.preferredResult.meta.suppressErrorNotice,
+      terminalReply: params.preferredResult.meta.terminalReply,
+      finalAssistantRawText: params.preferredResult.meta.finalAssistantRawText,
+      finalAssistantVisibleText: params.preferredResult.meta.finalAssistantVisibleText,
       ...(traceNeedsNormalization
         ? {
             executionTrace: {
@@ -72,118 +65,100 @@ export function mergeEmbeddedAgentRunResultForModelFallbackExhaustion(params: {
   };
 }
 
-export function hasDeliberateSilentTerminalReply(result: EmbeddedAgentRunResult): boolean {
-  if (result.meta.error?.kind === "hook_block") {
-    return true;
-  }
-  return [result.meta.finalAssistantRawText, result.meta.finalAssistantVisibleText].some(
-    (text) => typeof text === "string" && isSilentReplyPayloadText(text),
+function hasDeliverableAssistantPayload(result: {
+  payloads?: unknown;
+  meta?: EmbeddedAgentRunResult["meta"];
+}): boolean {
+  const finalVisibleText = result.meta?.finalAssistantVisibleText;
+  return (
+    (result.meta?.terminalReply?.disposition !== "silent" &&
+      typeof finalVisibleText === "string" &&
+      finalVisibleText.trim().length > 0) ||
+    hasVisibleAgentPayload(result, {
+      includeErrorPayloads: false,
+      includeReasoningPayloads: false,
+      requireTerminalContent: true,
+    })
   );
 }
 
 function hasNonTextVisiblePayloadContent(
   payload: NonNullable<EmbeddedAgentRunResult["payloads"]>[number],
 ): boolean {
-  const { text: _text, ...payloadWithoutText } = payload;
-  return hasVisibleAgentPayload(
-    { payloads: [payloadWithoutText] },
-    {
-      includeErrorPayloads: false,
-      includeReasoningPayloads: false,
-    },
-  );
+  const { isError: _isError, text: _text, ...payloadWithoutText } = payload;
+  return hasDeliverableAssistantPayload({ payloads: [payloadWithoutText] });
 }
 
-function classifyGenericExternalRunFailurePayload(params: {
-  provider: string;
-  model: string;
-  result: EmbeddedAgentRunResult;
-}): ModelFallbackResultClassification {
-  const payloads = params.result.payloads;
-  if (!Array.isArray(payloads) || payloads.length !== 1) {
-    return null;
-  }
-  const [payload] = payloads;
-  const text = payload?.text;
-  if (
-    payload?.isError === true ||
-    payload?.isReasoning === true ||
-    typeof text !== "string" ||
-    text.trim() !== GENERIC_EXTERNAL_RUN_FAILURE_TEXT ||
-    hasNonTextVisiblePayloadContent(payload)
-  ) {
-    return null;
-  }
-  return {
-    message: `${params.provider}/${params.model} ended with a generic external runner failure: ${text}`,
-    reason: "format",
-    code: "generic_external_run_failure",
-    rawError: text,
-  };
+const HARNESS_RESULT_FAILURES = new Map<string, readonly [description: string, code: string]>([
+  ["empty", ["without a visible assistant reply", "empty_result"]],
+  ["reasoning-only", ["with reasoning only", "reasoning_only_result"]],
+  ["planning-only", ["with a structured plan but no final answer", "planning_only_result"]],
+]);
+
+function classifyHarnessResult(
+  params: { provider: string; model: string },
+  classification: EmbeddedAgentRunResult["meta"]["agentHarnessResultClassification"],
+): ModelFallbackResultClassification {
+  const failure = classification && HARNESS_RESULT_FAILURES.get(classification);
+  return failure
+    ? {
+        message: `${params.provider}/${params.model} ended ${failure[0]}`,
+        reason: "format",
+        code: failure[1],
+      }
+    : null;
 }
 
-function classifyHarnessResult(params: {
-  provider: string;
-  model: string;
-  result: EmbeddedAgentRunResult;
-}): ModelFallbackResultClassification {
-  switch (params.result.meta.agentHarnessResultClassification) {
-    case "empty":
-      return {
-        message: `${params.provider}/${params.model} ended without a visible assistant reply`,
-        reason: "format",
-        code: "empty_result",
-      };
-    case "reasoning-only":
-      return {
-        message: `${params.provider}/${params.model} ended with reasoning only`,
-        reason: "format",
-        code: "reasoning_only_result",
-      };
-    case "planning-only":
-      return {
-        message: `${params.provider}/${params.model} ended with a structured plan but no final answer`,
-        reason: "format",
-        code: "planning_only_result",
-      };
-    default:
-      return null;
-  }
-}
-
-function classifyProviderErrorPayloadReason(
-  errorText: string,
-  provider: string,
-): ProviderErrorPayloadFailoverReason | null {
-  if (!errorText.trim()) {
-    return null;
-  }
-  const failoverReason = classifyFailoverReason(errorText, { provider });
+function providerErrorPayloadReason(failoverReason: FailoverReason | null) {
   switch (failoverReason) {
     case "auth":
     case "auth_permanent":
     case "billing":
     case "rate_limit":
     case "server_error":
+    case "route_unavailable":
     case "overloaded":
+    case "timeout":
       return failoverReason;
     default:
       return null;
   }
 }
 
-/** Returns a fallback classification when an embedded run failed without user-visible output. */
-export function classifyEmbeddedAgentRunResultForModelFallback(params: {
+type ModelFallbackResultParams = {
   provider: string;
   model: string;
   result: unknown;
   hasDirectlySentBlockReply?: boolean;
   hasBlockReplyPipelineOutput?: boolean;
-}): ModelFallbackResultClassification {
+};
+
+export function classifyEmbeddedAgentRunResultForModelFallback(
+  params: ModelFallbackResultParams,
+): ModelFallbackResultClassification {
+  return classifyResultUnderPolicy(params, false);
+}
+
+/** The embedded runner's policy: any replay-safe safety refusal also goes to the configured fallback. */
+export function classifyEmbeddedRunnerResultForModelFallback(
+  params: ModelFallbackResultParams,
+): ModelFallbackResultClassification {
+  return classifyResultUnderPolicy(params, true);
+}
+
+function classifyResultUnderPolicy(
+  params: ModelFallbackResultParams,
+  providerRefusals: boolean,
+): ModelFallbackResultClassification {
   if (!isEmbeddedAgentRunResult(params.result)) {
     return null;
   }
+  if (params.result.meta.agentMeta?.providerRefusal?.category === "misalignment") {
+    return null;
+  }
   if (
+    params.result.meta.yielded === true ||
+    params.result.meta.intentionalTerminalCompletion === "tool-batch" ||
     params.result.meta.aborted ||
     params.hasDirectlySentBlockReply === true ||
     params.hasBlockReplyPipelineOutput === true
@@ -191,10 +166,8 @@ export function classifyEmbeddedAgentRunResultForModelFallback(params: {
     return null;
   }
   const incompleteTurn = params.result.meta.error?.kind === "incomplete_turn";
-  if (incompleteTurn && params.result.meta.error?.fallbackSafe !== true) {
-    return null;
-  }
-  const fallbackSafeIncompleteTurn = incompleteTurn;
+  const fallbackSafeIncompleteTurn =
+    incompleteTurn && params.result.meta.error?.fallbackSafe === true;
   if (params.result.meta.replayInvalid === true && !fallbackSafeIncompleteTurn) {
     return null;
   }
@@ -202,96 +175,153 @@ export function classifyEmbeddedAgentRunResultForModelFallback(params: {
     return null;
   }
   if (params.result.meta.error?.kind === "hook_block") {
-    // Hook blocks intentionally suppress normal agent output. Retrying on another model would
-    // bypass a policy decision rather than recover a malformed model result.
+    return null;
+  }
+  const terminalError = params.result.meta.error;
+  if (terminalError?.kind === "context_overflow" || terminalError?.kind === "compaction_failure") {
+    if (isProviderRequestSizeCeilingError(terminalError.message)) {
+      return null;
+    }
+    return {
+      message: terminalError.message,
+      reason: "context_overflow",
+      rawError: terminalError.message,
+      preserveResultOnExhaustion: true,
+    };
+  }
+  if (
+    isReplaySafeEmbeddedOpenAiCyberRefusal({
+      provider: params.provider,
+      result: params.result,
+    })
+  ) {
+    return {
+      message: `${params.provider}/${params.model} was refused by OpenAI cyber policy`,
+      reason: "unknown",
+      code: EMBEDDED_CYBER_FAILOVER_TRIGGER_CODE,
+      preserveResultOnExhaustion: true,
+      preserveResultPriority: 100,
+    };
+  }
+  if (providerRefusals && isReplaySafeEmbeddedProviderRefusal(params.result)) {
+    const category = params.result.meta.agentMeta?.providerRefusal?.category;
+    return {
+      message: `${params.provider}/${params.model} was refused by the provider safety filter${category ? ` (category: ${category})` : ""}`,
+      reason: "unknown",
+      code: PROVIDER_REFUSAL_FAILOVER_CODE,
+      preserveResultOnExhaustion: true,
+      preserveResultPriority: 100,
+    };
+  }
+  if (incompleteTurn && !fallbackSafeIncompleteTurn) {
     return null;
   }
   const payloads = params.result.payloads ?? [];
-  const genericExternalFailureClassification = classifyGenericExternalRunFailurePayload({
-    provider: params.provider,
-    model: params.model,
-    result: params.result,
-  });
-  if (genericExternalFailureClassification) {
-    return genericExternalFailureClassification;
-  }
+  const singlePayload = Array.isArray(payloads) && payloads.length === 1 ? payloads[0] : undefined;
+  const singlePayloadText = singlePayload?.text;
   if (
-    typeof params.result.meta.finalAssistantVisibleText === "string" &&
-    params.result.meta.finalAssistantVisibleText.trim().length > 0 &&
-    !isSilentReplyPayloadText(params.result.meta.finalAssistantVisibleText)
+    singlePayload &&
+    singlePayload.isError !== true &&
+    singlePayload.isReasoning !== true &&
+    typeof singlePayloadText === "string" &&
+    singlePayloadText.trim() === GENERIC_EXTERNAL_RUN_FAILURE_TEXT &&
+    !hasNonTextVisiblePayloadContent(singlePayload)
   ) {
+    return {
+      message: `${params.provider}/${params.model} ended with a generic external runner failure: ${singlePayloadText}`,
+      reason: "format",
+      code: "generic_external_run_failure",
+      rawError: singlePayloadText,
+    };
+  }
+  if (!fallbackSafeIncompleteTurn && hasDeliverableAssistantPayload(params.result)) {
     return null;
   }
-  if (
-    hasVisibleAgentPayload(params.result, {
-      includeErrorPayloads: false,
-      includeReasoningPayloads: false,
-    })
-  ) {
-    return null;
+  const errorPayloads = payloads.filter((payload) => payload?.isError === true);
+  const errorText = errorPayloads
+    .map((payload) => (typeof payload.text === "string" ? payload.text : ""))
+    .join("\n");
+  const providerFailure = errorPayloads
+    .map((payload) => getReplyPayloadMetadata(payload)?.providerFailure)
+    .find((failure) => failure && providerErrorPayloadReason(failure.reason));
+  const unclassifiedErrorText = errorPayloads
+    .filter((payload) => !getReplyPayloadMetadata(payload)?.providerFailure)
+    .map((payload) => (typeof payload.text === "string" ? payload.text : ""))
+    .join("\n");
+  const failoverReason = providerErrorPayloadReason(
+    providerFailure?.reason ??
+      (unclassifiedErrorText.trim()
+        ? classifyFailoverReason(unclassifiedErrorText, { provider: params.provider })
+        : null),
+  );
+  if (failoverReason) {
+    const rawError = providerFailure?.rawError ?? unclassifiedErrorText;
+    return {
+      message: `${params.provider}/${params.model} ended with a provider error: ${rawError}`,
+      reason: failoverReason,
+      code: "embedded_error_payload",
+      rawError,
+      rateLimitRetriesExhausted: providerFailure?.rateLimitRetriesExhausted,
+      rateLimitResetAt: providerFailure?.rateLimitResetAt,
+    };
   }
   if (fallbackSafeIncompleteTurn) {
-    const terminalErrorText = payloads.find(
+    const terminalErrorPayload = payloads.find(
       (payload) => payload.isError === true && typeof payload.text === "string",
-    )?.text;
+    );
+    const terminalErrorText = terminalErrorPayload?.text;
+    const agentTerminal =
+      !params.result.meta.failureSignal &&
+      !params.result.meta.terminalToolFailure &&
+      !params.result.meta.error?.terminalPresentation
+        ? terminalErrorPayload
+          ? readAgentTerminalPayloadSnapshot(terminalErrorPayload)
+          : !payloads.some((payload) => payload.isError === true)
+            ? params.result.meta.agentTerminal
+            : undefined
+        : undefined;
     return {
       message:
         terminalErrorText ??
         `${params.provider}/${params.model} ended with an incomplete terminal response`,
+      ...(agentTerminal ? { agentTerminal } : {}),
       reason: "format",
       code: "incomplete_result",
       preserveResultOnExhaustion: true,
       preserveResultPriority: params.result.meta.error?.terminalPresentation === true ? 1 : 0,
     };
   }
-  const harnessClassification = classifyHarnessResult({
-    provider: params.provider,
-    model: params.model,
-    result: params.result,
-  });
+
+  if (
+    params.result.meta.terminalReply?.disposition === "silent" ||
+    (params.result.meta.terminalReply?.disposition === "empty" &&
+      resolveReplyExpectation(params.result.meta) === "optional" &&
+      !terminalError)
+  ) {
+    return null;
+  }
+  const harnessClassification = classifyHarnessResult(
+    params,
+    params.result.meta.agentHarnessResultClassification,
+  );
   if (harnessClassification) {
     return harnessClassification;
   }
 
-  const errorText = payloads
-    .filter((payload) => payload?.isError === true)
-    .map((payload) => (typeof payload.text === "string" ? payload.text : ""))
-    .join("\n");
-  // Provider error payloads are auth/profile health signals even when they arrive as an
-  // embedded result rather than a transport exception.
-  const failoverReason = classifyProviderErrorPayloadReason(errorText, params.provider);
-  if (failoverReason) {
-    return {
-      message: `${params.provider}/${params.model} ended with a provider error: ${errorText}`,
-      reason: failoverReason,
-      code: "embedded_error_payload",
-      rawError: errorText,
-    };
-  }
-
-  if (!isGpt5ModelId(params.model)) {
+  if (errorText.trim()) {
     return null;
   }
-
-  // Legacy GPT-5 handling treats empty/reasoning-only payloads as fallback
-  // candidates, while deliberate silent replies remain successful terminal work.
-  if (payloads.length === 0 && hasDeliberateSilentTerminalReply(params.result)) {
+  if (
+    payloads.some((payload) => payload.isError === true && hasNonTextVisiblePayloadContent(payload))
+  ) {
     return null;
   }
-  if (payloads.length === 0) {
-    return {
-      message: `${params.provider}/${params.model} ended without a visible assistant reply`,
-      reason: "format",
-      code: "empty_result",
-    };
-  }
-  if (payloads.every((payload) => payload.isReasoning === true)) {
-    return {
-      message: `${params.provider}/${params.model} ended with reasoning only`,
-      reason: "format",
-      code: "reasoning_only_result",
-    };
-  }
-
-  return null;
+  const assistantPayloads = payloads.filter((payload) => payload.isError !== true);
+  return classifyHarnessResult(
+    params,
+    assistantPayloads.length > 0 &&
+      assistantPayloads.every((payload) => payload.isReasoning === true)
+      ? "reasoning-only"
+      : "empty",
+  );
 }

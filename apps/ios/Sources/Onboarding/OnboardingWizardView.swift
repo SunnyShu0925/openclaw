@@ -1,64 +1,7 @@
-import Combine
-import CoreImage
 import OpenClawKit
 import PhotosUI
 import SwiftUI
 import UIKit
-
-private enum OnboardingStep: Int, CaseIterable {
-    case intro
-    case welcome
-    case mode
-    case connect
-    case auth
-    case success
-
-    var previous: Self? {
-        Self(rawValue: rawValue - 1)
-    }
-
-    /// Progress label for the manual setup flow (mode → connect → auth → success).
-    var manualProgressTitle: String {
-        let manualSteps: [OnboardingStep] = [.mode, .connect, .auth, .success]
-        guard let idx = manualSteps.firstIndex(of: self) else { return "" }
-        return "Step \(idx + 1) of \(manualSteps.count)"
-    }
-
-    var title: LocalizedStringKey {
-        switch self {
-        case .intro: "Welcome"
-        case .welcome: "Connect Gateway"
-        case .mode: "Gateway Setup"
-        case .connect: "Gateway Details"
-        case .auth: "Gateway Status"
-        case .success: "Connected"
-        }
-    }
-
-    var canGoBack: Bool {
-        self != .intro && self != .welcome && self != .success
-    }
-}
-
-struct GatewaySetupLinkStaging {
-    private(set) var link: GatewayConnectDeepLink?
-
-    mutating func stage(_ link: GatewayConnectDeepLink) {
-        self.link = link
-    }
-
-    mutating func take() -> GatewayConnectDeepLink? {
-        defer { self.link = nil }
-        return self.link
-    }
-
-    @discardableResult
-    mutating func cancel() -> Bool {
-        guard self.link != nil else { return false }
-        self.link = nil
-        return true
-    }
-}
 
 private enum OnboardingFocusedField: Hashable {
     case setupCode
@@ -73,6 +16,7 @@ struct OnboardingWizardView: View {
     @Environment(NodeAppModel.self) private var appModel: NodeAppModel
     @Environment(GatewayConnectionController.self) private var gatewayController: GatewayConnectionController
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("node.instanceId") private var instanceId: String = UUID().uuidString
     @AppStorage("gateway.discovery.domain") private var discoveryDomain: String = ""
     @AppStorage("onboarding.developerMode") private var developerModeEnabled: Bool = false
@@ -82,12 +26,13 @@ struct OnboardingWizardView: View {
     @State private var manualPort: Int = 18789
     @State private var manualPortText: String = "18789"
     @State private var manualTLS: Bool = true
-    @State private var gatewayToken: String = ""
-    @State private var gatewayPassword: String = ""
-    @State private var gatewayCredentialFieldStableID: String?
+    @State private var manualContextPath: String?
+    @State private var proxyLoginTarget: GatewayProxyLoginDestination?
+    @State private var gatewayAuthFields = GatewayConnectionController.ManualAuthOverride.Fields()
     @State private var connectMessage: String?
+    @State private var localConnectionFailure: String?
     @State private var statusLine: String = ""
-    @State private var connectingGatewayID: String?
+    @State private var connectingGateway: OnboardingGatewayConnectionAttempt?
     @State private var issue: GatewayConnectionIssue = .none
     @State private var didMarkCompleted = false
     @State private var pairingRequestId: String?
@@ -99,27 +44,30 @@ struct OnboardingWizardView: View {
     @State private var pendingTargetSuppression = GatewayPendingTargetSuppression()
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var showGatewayProblemDetails: Bool = false
-    @State private var lastPairingAutoResumeAttemptAt: Date?
-    @State private var pendingManualAuthOverride: GatewayConnectionController.ManualAuthOverride?
-    @State private var setupLinkStaging = GatewaySetupLinkStaging()
+    @State private var stagedGatewaySetupLink: GatewayConnectDeepLink?
+    @State private var qrCodeCompletion = OnboardingQRCodeCompletion()
     @State private var setupCode: String = ""
     @State private var setupCodeStatus: String?
-    @State private var setupAttemptID: UUID?
+    @State private var setupAttemptID: GatewaySetupAttempt?
+    @State private var manualConnectGeneration: UInt64 = 0
     @FocusState private var focusedField: OnboardingFocusedField?
-    private static let pairingAutoResumeTicker = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
 
+    @State private var showNewUserGuide: Bool = false
     let allowSkip: Bool
+    let offersNewUserGuide: Bool
     let onRequestLocalNetworkAccess: (String) -> Void
     let onClose: () -> Void
     let onComplete: () -> Void
 
     init(
         allowSkip: Bool,
+        offersNewUserGuide: Bool,
         onRequestLocalNetworkAccess: @escaping (String) -> Void,
         onClose: @escaping () -> Void,
         onComplete: @escaping () -> Void)
     {
         self.allowSkip = allowSkip
+        self.offersNewUserGuide = offersNewUserGuide
         self.onRequestLocalNetworkAccess = onRequestLocalNetworkAccess
         self.onClose = onClose
         self.onComplete = onComplete
@@ -127,12 +75,48 @@ struct OnboardingWizardView: View {
             initialValue: OnboardingStateStore.shouldPresentFirstRunIntro() ? .intro : .welcome)
     }
 
-    private var isFullScreenStep: Bool {
-        self.step == .intro || self.step == .welcome || self.step == .success
-    }
-
     private var currentProblem: GatewayConnectionProblem? {
         self.appModel.lastGatewayProblem
+    }
+
+    private var connectPhase: OnboardingConnectPhase {
+        let connectingDetail = self.connectingGateway == nil
+            ? nil
+            : (self.statusLine.isEmpty ? "Connecting…" : self.statusLine)
+        let retryableFailure = self.issue == .none
+            ? nil
+            : self.connectMessage
+            ?? (self.statusLine.isEmpty ? nil : self.statusLine)
+            ?? self.issueFallbackMessage
+        return OnboardingConnectPhase.resolve(
+            problem: self.currentProblem,
+            connectingDetail: connectingDetail,
+            localFailure: self.localConnectionFailure,
+            retryableFailure: retryableFailure)
+    }
+
+    private var issueFallbackMessage: String {
+        switch self.issue {
+        case .none:
+            ""
+        case .tokenMissing:
+            "Gateway auth token is missing."
+        case .passwordMissing:
+            self.connectMessage ?? self.statusLine
+        case .unauthorized:
+            "Gateway rejected credentials."
+        case let .pairingRequired(requestId):
+            requestId.map { "Pairing required (request \($0))." } ?? "Pairing required."
+        case .network:
+            "Could not reach the gateway."
+        case let .unknown(message):
+            message
+        }
+    }
+
+    private func setConnectionFailure(_ message: String) {
+        self.localConnectionFailure = message
+        self.statusLine = message
     }
 
     var body: some View {
@@ -140,154 +124,163 @@ struct OnboardingWizardView: View {
             .onChange(of: self.scenePhase) { _, newValue in
                 guard newValue == ScenePhase.active else { return }
                 self.applyPendingGatewaySetupLinkIfNeeded()
-                self.attemptAutomaticPairingResumeIfNeeded()
-            }
-            .onReceive(Self.pairingAutoResumeTicker) { _ in
-                self.attemptAutomaticPairingResumeIfNeeded()
             }
     }
 
     private var lifecycleContent: some View {
-        NavigationStack {
+        NavigationStack(path: self.pushedSteps) {
             Group {
                 switch self.step {
                 case .intro:
-                    self.introStep
-                case .welcome:
-                    self.welcomeStep
+                    OnboardingIntroStep(onContinue: self.advanceFromIntro)
                 case .success:
                     self.successStep
                 default:
-                    Form {
-                        switch self.step {
-                        case .mode:
-                            self.modeStep
-                        case .connect:
-                            self.connectStep
-                        case .auth:
-                            self.authStep
-                        default:
-                            EmptyView()
-                        }
-                    }
-                    .formStyle(.grouped)
-                    .scrollContentBackground(.hidden)
-                    .background(Color(uiColor: .systemGroupedBackground))
-                    .scrollDismissesKeyboard(.interactively)
+                    // Also under the manual steps: a back swipe reveals it.
+                    self.welcomeStep
                 }
             }
-            .navigationTitle(self.isFullScreenStep ? "" : self.step.title)
+            .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .tint(OpenClawBrand.activationPrimaryAction)
-            .toolbar {
-                if !self.isFullScreenStep {
-                    ToolbarItem(placement: .principal) {
-                        VStack(spacing: 2) {
-                            Text(self.step.title)
-                                .font(OpenClawType.headline)
-                            Text(self.step.manualProgressTitle)
-                                .font(OpenClawType.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
+            .navigationDestination(for: OnboardingStep.self) { step in
+                self.manualStep(step)
             }
         }
         .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
             self.keyboardDismissControl
         }
-        .overlay(alignment: .topLeading) {
-            self.leadingChromeButton
-                .padding(.leading, 16)
-                .padding(.top, 10)
+        // A toolbar item would give these screens a navigation bar and push the hero down; the
+        // overlay sits where a sheet's close button does.
+        .overlay(alignment: .topTrailing) {
+            if self.allowSkip, self.step.pushedSteps.isEmpty {
+                Button {
+                    self.invalidateSetupAttempt()
+                    self.onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 18, weight: .medium))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.primary)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .accessibilityLabel("Close")
+                .padding(.trailing, 16)
+            }
         }
         .gatewayTrustPromptAlert()
         .alert("QR Scanner Unavailable", isPresented: Binding(
             get: { self.scannerError != nil },
-            set: { if !$0 { self.scannerError = nil } }))
-        {
-            Button(role: .cancel) {} label: {
-                Text("OK")
-                    .font(OpenClawType.subheadSemiBold)
-            }
+            set: {
+                if !$0 { self.scannerError = nil }
+            })) {
+                Button(role: .cancel) {} label: {
+                    Text("OK")
+                        .font(OpenClawType.subheadSemiBold)
+                }
         } message: {
             Text(self.scannerError ?? "")
                 .font(OpenClawType.subhead)
         }
         .sheet(
-                isPresented: self.$showQRScanner,
-                onDismiss: {
-                    self.processQueuedScannerResult()
-                },
-                content: {
-                    self.qrScannerSheet
-                })
-            .sheet(isPresented: self.$showGatewayProblemDetails) {
-                if let currentProblem = self.currentProblem {
-                    GatewayProblemDetailsSheet(
-                        problem: currentProblem,
-                        primaryActionTitle: self.gatewayProblemPrimaryActionTitle(currentProblem),
-                        onPrimaryAction: {
-                            Task { await self.handleGatewayProblemPrimaryAction(currentProblem) }
-                        })
-                }
+            isPresented: self.$showQRScanner,
+            onDismiss: {
+                self.processQueuedScannerResult()
+            },
+            content: {
+                self.qrScannerSheet
+            })
+        .sheet(item: self.$proxyLoginTarget) { destination in
+            NavigationStack {
+                GatewayProxyLoginSettingsView(destination: destination)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button { self.proxyLoginTarget = nil } label: {
+                                Text("Close").font(OpenClawType.body)
+                            }
+                        }
+                    }
             }
-            .onAppear {
-                self.initializeState()
-                self.applyPendingGatewaySetupLinkIfNeeded()
-                self.requestLocalNetworkAccessIfPastIntro(reason: "onboarding_appear")
+        }
+        .sheet(isPresented: self.$showNewUserGuide) {
+            OnboardingNewUserGuideSheet()
+        }
+        .sheet(isPresented: self.$showGatewayProblemDetails) {
+            if let currentProblem = self.currentProblem {
+                GatewayProblemDetailsSheet(
+                    problem: currentProblem,
+                    primaryActionTitle: self.gatewayProblemPrimaryActionTitle(currentProblem),
+                    onPrimaryAction: {
+                        Task { await self.handleGatewayProblemPrimaryAction(currentProblem) }
+                    })
             }
-            .onDisappear {
-                self.invalidateSetupAttempt()
-                self.discoveryRestartTask?.cancel()
-                self.discoveryRestartTask = nil
-                self.scannerResultHandoff.cancel()
-                self.pendingTargetSuppression.resumeAutoConnect(controller: self.gatewayController)
+        }
+        .onAppear {
+            self.initializeState()
+            self.applyPendingGatewaySetupLinkIfNeeded()
+            self.requestLocalNetworkAccessIfPastIntro(reason: "onboarding_appear")
+        }
+        .onDisappear {
+            self.invalidateSetupAttempt()
+            self.qrCodeCompletion.cancel()
+            self.discoveryRestartTask?.cancel()
+            self.discoveryRestartTask = nil
+            self.scannerResultHandoff.cancel()
+            self.pendingTargetSuppression.resumeAutoConnect(controller: self.gatewayController)
+        }
+        .onChange(of: self.discoveryDomain) { _, _ in
+            self.scheduleDiscoveryRestart()
+        }
+        .onChange(of: self.manualPortText) { _, newValue in
+            let digits = newValue.filter(\.isNumber)
+            if digits != newValue {
+                self.manualPortText = digits
+                return
             }
-            .onChange(of: self.discoveryDomain) { _, _ in
-                self.scheduleDiscoveryRestart()
+            guard let parsed = Int(digits), parsed > 0 else {
+                self.manualPort = 0
+                return
             }
-            .onChange(of: self.manualPortText) { _, newValue in
-                let digits = newValue.filter(\.isNumber)
-                if digits != newValue {
-                    self.manualPortText = digits
-                    return
-                }
-                guard let parsed = Int(digits), parsed > 0 else {
-                    self.manualPort = 0
-                    return
-                }
-                self.manualPort = min(parsed, 65535)
+            self.manualPort = min(parsed, 65535)
+        }
+        .onChange(of: self.manualPort) { _, newValue in
+            let normalized = newValue > 0 ? String(newValue) : ""
+            if self.manualPortText != normalized {
+                self.manualPortText = normalized
             }
-            .onChange(of: self.manualPort) { _, newValue in
-                let normalized = newValue > 0 ? String(newValue) : ""
-                if self.manualPortText != normalized {
-                    self.manualPortText = normalized
-                }
+        }
+        .onChange(of: self.setupCode) { _, newValue in
+            guard !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            self.qrCodeCompletion.cancel()
+            self.clearStagedGatewaySetupLink()
+        }
+        .onChange(of: self.appModel.lastGatewayProblem) { _, newValue in
+            self.updateConnectionIssue(problem: newValue, statusText: self.appModel.gatewayDisplayStatusText)
+        }
+        .onChange(of: self.appModel.gatewayDisplayStatusText) { _, newValue in
+            self.updateConnectionIssue(problem: self.appModel.lastGatewayProblem, statusText: newValue)
+        }
+        .onChange(of: self.appModel.gatewaySetupRequestID) { _, _ in
+            self.applyPendingGatewaySetupLinkIfNeeded()
+        }
+        .onChange(of: self.appModel.gatewayServerName) { _, newValue in
+            guard newValue != nil, self.stagedGatewaySetupLink == nil else { return }
+            let destination = self.qrCodeCompletion.destination(
+                connectedStableID: self.appModel.activeGatewayConnectConfig?.effectiveStableID)
+            self.showQRScanner = false
+            self.statusLine = "Connected."
+            if !self.didMarkCompleted, let selectedMode {
+                OnboardingStateStore.markCompleted(mode: selectedMode)
+                self.didMarkCompleted = true
             }
-            .onChange(of: self.setupCode) { _, newValue in
-                guard !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                self.clearStagedGatewaySetupLink()
-            }
-            .onChange(of: self.appModel.lastGatewayProblem) { _, newValue in
-                self.updateConnectionIssue(problem: newValue, statusText: self.appModel.gatewayStatusText)
-            }
-            .onChange(of: self.appModel.gatewayStatusText) { _, newValue in
-                self.updateConnectionIssue(problem: self.appModel.lastGatewayProblem, statusText: newValue)
-            }
-            .onChange(of: self.appModel.gatewaySetupRequestID) { _, _ in
-                self.applyPendingGatewaySetupLinkIfNeeded()
-            }
-            .onChange(of: self.appModel.gatewayServerName) { _, newValue in
-                guard newValue != nil, self.setupLinkStaging.link == nil else { return }
-                self.showQRScanner = false
-                self.statusLine = "Connected."
-                if !self.didMarkCompleted, let selectedMode {
-                    OnboardingStateStore.markCompleted(mode: selectedMode)
-                    self.didMarkCompleted = true
-                }
+            switch destination {
+            case .mainUI:
+                self.onComplete()
+            case .successScreen:
                 self.navigate(to: .success)
             }
+        }
     }
 
     private var qrScannerSheet: some View {
@@ -360,26 +353,51 @@ struct OnboardingWizardView: View {
         }
     }
 
-    @ViewBuilder
-    private var leadingChromeButton: some View {
-        if self.step.canGoBack {
-            Button {
-                self.navigateBack()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(OpenClawType.subheadSemiBold)
-                    .accessibilityLabel("Back")
+    /// The path is derived from `step`. Only the system back button and the back swipe write
+    /// it, and they pop one step at a time.
+    private var pushedSteps: Binding<[OnboardingStep]> {
+        Binding(
+            get: { self.step.pushedSteps },
+            set: { path in
+                guard path.count < self.step.pushedSteps.count else { return }
+                self.navigateBack(to: path.last ?? .welcome)
+            })
+    }
+
+    private func manualStep(_ step: OnboardingStep) -> some View {
+        Form {
+            if self.dynamicTypeSize.isAccessibilitySize {
+                Section {
+                    self.stepHeading(step)
+                        .frame(maxWidth: .infinity)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .listRowBackground(Color.clear)
+                }
             }
-            .buttonStyle(OpenClawCloseButtonStyle())
-        } else if self.allowSkip {
-            Button {
-                self.invalidateSetupAttempt()
-                self.onClose()
-            } label: {
-                Text("Close")
-                    .font(OpenClawType.subheadSemiBold)
+            switch step {
+            case .mode:
+                self.modeStep
+            case .connect:
+                self.connectStep
+            case .auth:
+                self.authStep
+            default:
+                EmptyView()
             }
-            .buttonStyle(OpenClawCloseButtonStyle())
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(Color(uiColor: .systemGroupedBackground))
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle(self.dynamicTypeSize.isAccessibilitySize ? "" : step.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !self.dynamicTypeSize.isAccessibilitySize {
+                ToolbarItem(placement: .principal) {
+                    self.stepHeading(step)
+                }
+            }
         }
     }
 
@@ -395,7 +413,7 @@ struct OnboardingWizardView: View {
                     .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(OpenClawBrand.activationPrimaryAction)
+            .foregroundStyle(.primary)
             .background(.ultraThinMaterial, in: Capsule(style: .continuous))
             .overlay {
                 Capsule(style: .continuous)
@@ -410,14 +428,10 @@ struct OnboardingWizardView: View {
         }
     }
 
-    private var introStep: some View {
-        OnboardingIntroStep(onContinue: self.advanceFromIntro)
-    }
-
     private var welcomeStep: some View {
         OnboardingWelcomeStep(
             statusLine: self.statusLine,
-            isConnecting: self.connectingGatewayID != nil,
+            isConnecting: self.connectingGateway != nil,
             onScanQRCode: {
                 self.openQRScannerFromOnboarding()
             },
@@ -425,138 +439,50 @@ struct OnboardingWizardView: View {
                 self.invalidateSetupAttempt()
                 self.statusLine = ""
                 self.navigate(to: .mode)
-            })
+            },
+            onShowNewUserGuide: self.offersNewUserGuide ? { self.showNewUserGuide = true } : nil)
     }
 
     @ViewBuilder
     private var modeStep: some View {
         self.setupCodeSection
-
-        Section {
-            OnboardingModeRow(
-                title: "Home Network",
-                subtitle: "LAN or Tailscale host",
-                symbol: "house.and.flag",
-                selected: self.selectedMode == .homeNetwork)
-            {
-                self.selectMode(.homeNetwork)
-            }
-
-            OnboardingModeRow(
-                title: "Remote Domain",
-                subtitle: "VPS with domain",
-                symbol: "globe",
-                selected: self.selectedMode == .remoteDomain)
-            {
-                self.selectMode(.remoteDomain)
-            }
-
-            if self.developerModeEnabled {
-                self.developerModeToggleRow
-
-                OnboardingModeRow(
-                    title: "Same Machine (Dev)",
-                    subtitle: "For local iOS app development",
-                    symbol: "wrench.and.screwdriver",
-                    selected: self.selectedMode == .developerLocal)
-                {
-                    self.selectMode(.developerLocal)
-                }
-            }
-        } header: {
-            Text("Manual Connection")
-                .font(OpenClawType.footnoteSemiBold)
-                .padding(.top, 12)
-        }
-        .disabled(self.connectingGatewayID != nil)
-
-        Section {
-            Button {
-                self.navigate(to: .connect)
-            } label: {
-                Text("Continue")
-                    .font(OpenClawType.subheadSemiBold)
-            }
-            .disabled(self.selectedMode == nil || self.connectingGatewayID != nil)
-            .buttonStyle(OpenClawPrimaryActionButtonStyle(height: 48, cornerRadius: 16))
-            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        }
-    }
-
-    private var developerModeToggleRow: some View {
-        self.onboardingButtonToggle(
-            "Developer mode",
-            symbol: "wrench.and.screwdriver",
-            isOn: Binding(
+        OnboardingModeSelectionSections(
+            selectedMode: self.selectedMode,
+            developerModeEnabled: Binding(
                 get: { self.developerModeEnabled },
                 set: { enabled in
                     self.developerModeEnabled = enabled
                     if !enabled, self.selectedMode == .developerLocal {
                         self.selectedMode = nil
                     }
-                }))
-    }
-
-    private func onboardingButtonToggle(
-        _ title: LocalizedStringKey,
-        symbol: String? = nil,
-        isOn: Binding<Bool>) -> some View
-    {
-        Toggle(isOn: isOn) {
-            HStack(spacing: 12) {
-                if let symbol {
-                    OnboardingModeIcon(symbol: symbol, selected: false)
-                }
-
-                Text(title)
-                    .font(OpenClawType.subheadSemiBold)
-                    .foregroundStyle(.primary)
-            }
-            .frame(minHeight: 52)
-        }
-        .tint(OpenClawBrand.activationPrimaryAction)
-        .contentShape(Rectangle())
-        .overlay {
-            Button {
-                isOn.wrappedValue.toggle()
-            } label: {
-                Rectangle()
-                    .fill(.clear)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHidden(true)
-        }
+                }),
+            isConnecting: self.connectingGateway != nil,
+            onSelectMode: self.selectMode,
+            onContinue: {
+                self.navigate(to: .connect)
+            })
     }
 
     @ViewBuilder
     private var connectStep: some View {
         if let selectedMode {
             Section {
+                self.connectPhaseView
                 self.onboardingLabeledContent("Mode", value: selectedMode.title)
                 self.onboardingLabeledContent("Discovery", value: self.gatewayController.discoveryStatusText)
-                self.onboardingLabeledContent("Status", value: self.appModel.gatewayDisplayStatusText)
-                self.onboardingLabeledContent("Progress", value: self.statusLine.isEmpty ? "Ready" : self.statusLine)
             } header: {
                 Text("Status")
                     .font(OpenClawType.footnoteSemiBold)
-            } footer: {
-                if let connectMessage {
-                    Text(connectMessage)
-                        .font(OpenClawType.footnote)
-                }
             }
 
-            if let stagedLink = self.setupLinkStaging.link {
+            if let stagedLink = self.stagedGatewaySetupLink {
                 self.stagedGatewaySetupSection(stagedLink)
             } else {
                 switch selectedMode {
                 case .homeNetwork:
                     self.homeNetworkConnectSection
                 case .remoteDomain:
-                    self.remoteDomainConnectSection
+                    self.manualConnectionFieldsSection(title: "Domain Settings")
                 case .developerLocal:
                     self.developerConnectSection
                 }
@@ -575,119 +501,54 @@ struct OnboardingWizardView: View {
         }
     }
 
+    private var connectPhaseView: some View {
+        OnboardingConnectPhaseView(
+            phase: self.connectPhase,
+            primaryActionTitle: self.gatewayProblemPrimaryActionTitle,
+            onHandleProblem: { problem in
+                Task { await self.handleGatewayProblemPrimaryAction(problem) }
+            },
+            onRetry: {
+                Task { await self.retryLastAttempt() }
+            },
+            onShowDetails: {
+                self.showGatewayProblemDetails = true
+            })
+    }
+
     private func stagedGatewaySetupSection(_ link: GatewayConnectDeepLink) -> some View {
-        Section {
-            self.onboardingLabeledContent("Host", value: link.host)
-            self.onboardingLabeledContent("Port", value: String(link.port))
-            self.onboardingLabeledContent("Security", value: link.tls ? "TLS" : "Plaintext (local network)")
-
-            Button {
+        OnboardingStagedGatewaySetupSection(
+            link: link,
+            isConnecting: self.connectingGateway == .manual,
+            isBusy: self.connectingGateway != nil,
+            onConnect: {
                 Task { await self.connectStagedGatewaySetupLink() }
-            } label: {
-                if self.connectingGatewayID == "manual" {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .progressViewStyle(.circular)
-                        Text("Connecting…")
-                            .font(OpenClawType.subheadSemiBold)
-                    }
-                } else {
-                    Text("Connect")
-                        .font(OpenClawType.subheadSemiBold)
-                }
-            }
-            .font(OpenClawType.subheadSemiBold)
-            .disabled(self.connectingGatewayID != nil)
-
-            Button {
-                self.clearStagedGatewaySetupLink()
-            } label: {
-                Text("Use Manual Setup")
-                    .font(OpenClawType.subheadSemiBold)
-            }
-            .font(OpenClawType.subheadSemiBold)
-            .disabled(self.connectingGatewayID != nil)
-        } header: {
-            Text("Setup Link")
-                .font(OpenClawType.footnoteSemiBold)
-        } footer: {
-            Text(link.tls
-                ? "Review this endpoint. Credentials are applied only after you tap Connect."
-                :
-                "Plaintext may expose credentials. Continue only if you trust this local network and host.")
-                .font(OpenClawType.footnote)
-        }
+            },
+            onUseManualSetup: self.clearStagedGatewaySetupLink,
+            onProxyLogin: link.tls ? { self.proxyLoginTarget = GatewayProxyLoginDestination(link: link) } : nil)
     }
 
+    @ViewBuilder
     private var homeNetworkConnectSection: some View {
-        Group {
-            Section {
-                if self.gatewayController.gateways.isEmpty {
-                    Text("No gateways found yet.")
-                        .font(OpenClawType.body)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(self.gatewayController.gateways) { gateway in
-                        let hasHost = self.gatewayHasResolvableHost(gateway)
+        OnboardingDiscoveredGatewaysSection(
+            gateways: self.gatewayController.gateways,
+            gatewayController: self.gatewayController,
+            connectingGateway: self.connectingGateway,
+            onConnect: { gateway in
+                Task { await self.connectDiscoveredGateway(gateway) }
+            },
+            onRestartDiscovery: self.gatewayController.restartDiscovery)
 
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(gateway.name)
-                                    .font(OpenClawType.body)
-                                if let host = gateway.lanHost ?? gateway.tailnetDns {
-                                    Text(host)
-                                        .font(OpenClawType.footnote)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            Button {
-                                Task { await self.connectDiscoveredGateway(gateway) }
-                            } label: {
-                                if self.connectingGatewayID == gateway.id {
-                                    ProgressView()
-                                        .progressViewStyle(.circular)
-                                } else if !hasHost {
-                                    Text("Resolving…")
-                                        .font(OpenClawType.subheadSemiBold)
-                                } else {
-                                    Text("Connect")
-                                        .font(OpenClawType.subheadSemiBold)
-                                }
-                            }
-                            .font(OpenClawType.subheadSemiBold)
-                            .disabled(self.connectingGatewayID != nil || !hasHost)
-                        }
-                    }
-                }
-
-                Button {
-                    self.gatewayController.restartDiscovery()
-                } label: {
-                    Text("Restart Discovery")
-                        .font(OpenClawType.subheadSemiBold)
-                }
-                .font(OpenClawType.subheadSemiBold)
-                .disabled(self.connectingGatewayID != nil)
-            } header: {
-                Text("Discovered Gateways")
-                    .font(OpenClawType.footnoteSemiBold)
-            }
-
-            self.manualConnectionFieldsSection(title: "Manual Fallback")
-        }
-    }
-
-    private var remoteDomainConnectSection: some View {
-        self.manualConnectionFieldsSection(title: "Domain Settings")
+        self.manualConnectionFieldsSection(title: "Manual Fallback")
     }
 
     private var developerConnectSection: some View {
         Section {
-            self.onboardingTextField("Host", text: self.manualHostBinding, focusedField: .manualHost)
+            self.manualHostFieldRows
             self.onboardingTextField("Port", text: self.manualPortTextBinding, focusedField: .manualPort)
                 .keyboardType(.numberPad)
-            self.onboardingButtonToggle("Use TLS", isOn: self.$manualTLS)
+            ManualGatewaySecurityRows(presentation: self.manualTransport, useTLS: self.manualTLSBinding)
+            self.manualProxyLoginButton
             self.manualConnectButton
         } header: {
             Text("Developer Local")
@@ -698,97 +559,106 @@ struct OnboardingWizardView: View {
         }
     }
 
+    @ViewBuilder
     private var authStep: some View {
-        Group {
-            Section {
-                self.onboardingSecureField(
-                    "Gateway Auth Token",
-                    text: self.gatewayTokenBinding,
-                    focusedField: .gatewayToken)
-                self.onboardingSecureField(
-                    "Gateway Password",
-                    text: self.gatewayPasswordBinding,
-                    focusedField: .gatewayPassword)
+        Section {
+            self.onboardingSecureField(
+                "Gateway Auth Token",
+                text: self.gatewayCredentialBinding(\.token),
+                focusedField: .gatewayToken)
+            self.onboardingSecureField(
+                "Gateway Password",
+                text: self.gatewayCredentialBinding(\.password),
+                focusedField: .gatewayPassword)
 
-                if let problem = self.currentProblem {
-                    GatewayProblemBanner(
-                        problem: problem,
-                        primaryActionTitle: self.gatewayProblemPrimaryActionTitle(problem),
-                        onPrimaryAction: {
-                            Task { await self.handleGatewayProblemPrimaryAction(problem) }
-                        },
-                        onShowDetails: {
-                            self.showGatewayProblemDetails = true
-                        })
-                } else if self.issue.needsAuthToken {
-                    Text("Gateway rejected credentials. Scan a fresh setup code or update token/password.")
-                        .font(OpenClawType.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("OpenClaw is checking gateway and node access.")
-                        .font(OpenClawType.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text(self.gatewayStatusSectionTitle)
-                    .font(OpenClawType.footnoteSemiBold)
+            if let problem = self.currentProblem {
+                GatewayProblemBanner(
+                    problem: problem,
+                    primaryActionTitle: self.gatewayProblemPrimaryActionTitle(problem),
+                    onPrimaryAction: {
+                        Task { await self.handleGatewayProblemPrimaryAction(problem) }
+                    },
+                    onShowDetails: {
+                        self.showGatewayProblemDetails = true
+                    })
+            } else if self.issue == .unauthorized {
+                Text("Gateway rejected credentials. Scan a fresh setup code or update token/password.")
+                    .font(OpenClawType.footnote)
+                    .foregroundStyle(.secondary)
+            } else if self.issue.needsAuthCredentials {
+                Text(verbatim: self.connectMessage ?? self.statusLine)
+                    .font(OpenClawType.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("OpenClaw is checking gateway and node access.")
+                    .font(OpenClawType.footnote)
+                    .foregroundStyle(.secondary)
             }
+        } header: {
+            Text(self.gatewayStatusSectionTitle)
+                .font(OpenClawType.footnoteSemiBold)
+        }
 
-            if self.issue.needsPairing {
-                Section {
-                    Button {
-                        self.resumeAfterPairingApproval()
-                    } label: {
-                        Label("Resume After Approval", systemImage: "arrow.clockwise")
-                            .font(OpenClawType.subheadSemiBold)
-                    }
-                    .font(OpenClawType.subheadSemiBold)
-                    .disabled(self.connectingGatewayID != nil)
-                } header: {
-                    Text("Pairing Approval")
-                        .font(OpenClawType.footnoteSemiBold)
-                } footer: {
-                    let requestLine: String = {
-                        if let id = self.currentProblem?.requestId ?? self.issue.requestId, !id.isEmpty {
-                            return "Request ID: \(id)"
-                        }
-                        return "Request ID: check `openclaw devices list`."
-                    }()
-                    let commandLine = self.currentProblem?.actionCommand ?? "openclaw devices approve <requestId>"
-                    Text(
-                        "Approve this device on the gateway.\n"
-                            + "1) `\(commandLine)`\n"
-                            + "2) `/pair approve` in your OpenClaw chat\n"
-                            + "\(requestLine)\n"
-                            + "OpenClaw will also retry automatically when you return to this app.")
-                        .font(OpenClawType.caption)
-                }
-            }
-
+        if self.issue.needsPairing {
             Section {
                 Button {
-                    self.openQRScannerFromOnboarding()
+                    self.resumeAfterPairingApproval()
                 } label: {
-                    Label("Scan Setup Code Again", systemImage: "qrcode.viewfinder")
+                    Label("Resume After Approval", systemImage: "arrow.clockwise")
                         .font(OpenClawType.subheadSemiBold)
                 }
                 .font(OpenClawType.subheadSemiBold)
-                .disabled(self.connectingGatewayID != nil)
-
-                Button {
-                    Task { await self.retryLastAttempt() }
-                } label: {
-                    if self.connectingGatewayID == "retry" {
-                        ProgressView()
-                            .progressViewStyle(.circular)
-                    } else {
-                        Text("Retry Connection")
-                            .font(OpenClawType.subheadSemiBold)
+                .disabled(self.connectingGateway != nil)
+            } header: {
+                Text("Pairing Approval")
+                    .font(OpenClawType.footnoteSemiBold)
+            } footer: {
+                let requestLine: String = {
+                    if let id = self.currentProblem?.requestId ?? self.issue.requestId, !id.isEmpty {
+                        return String(
+                            format: String(localized: "Request ID: %@"),
+                            id)
                     }
-                }
-                .font(OpenClawType.subheadSemiBold)
-                .disabled(self.connectingGatewayID != nil)
+                    return String(localized: "Request ID: check `openclaw devices list`.")
+                }()
+                let commandLine = self.currentProblem?.actionCommand ?? "openclaw devices approve <requestId>"
+                Text(verbatim: String(
+                    format: String(localized: """
+                    Approve this device on the gateway.
+                    1) `%1$@`
+                    2) `/pair approve` in your OpenClaw chat
+                    %2$@
+                    OpenClaw will also retry automatically when you return to this app.
+                    """),
+                    commandLine,
+                    requestLine))
+                    .font(OpenClawType.caption)
             }
+        }
+
+        Section {
+            Button {
+                self.openQRScannerFromOnboarding()
+            } label: {
+                Label("Scan Setup Code Again", systemImage: "qrcode.viewfinder")
+                    .font(OpenClawType.subheadSemiBold)
+            }
+            .font(OpenClawType.subheadSemiBold)
+            .disabled(self.connectingGateway != nil)
+
+            Button {
+                Task { await self.retryLastAttempt() }
+            } label: {
+                if self.connectingGateway == .retry {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                } else {
+                    Text("Retry Connection")
+                        .font(OpenClawType.subheadSemiBold)
+                }
+            }
+            .font(OpenClawType.subheadSemiBold)
+            .disabled(self.connectingGateway != nil)
         }
     }
 
@@ -805,15 +675,32 @@ extension OnboardingWizardView {
         if self.issue.needsPairing || self.currentProblem?.needsPairingApproval == true {
             return "Gateway Approval"
         }
-        if self.issue.needsAuthToken || self.currentProblem != nil {
+        if self.issue.needsAuthCredentials || self.currentProblem != nil {
             return "Authentication"
         }
         return "Gateway Status"
     }
 
+    private func stepHeading(_ step: OnboardingStep) -> some View {
+        VStack(spacing: 2) {
+            Text(step.title)
+                .font(OpenClawType.headline)
+                .accessibilityAddTraits(.isHeader)
+            Text(step.manualProgressTitle)
+                .font(OpenClawType.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var setupCodeLayout: AnyLayout {
+        self.dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 12))
+    }
+
     private var setupCodeSection: some View {
         Section {
-            HStack(spacing: 12) {
+            self.setupCodeLayout {
                 self.onboardingTextField("Enter setup code", text: self.$setupCode, focusedField: .setupCode)
                     .lineLimit(1)
                     .submitLabel(.go)
@@ -825,7 +712,7 @@ extension OnboardingWizardView {
                 Button {
                     Task { await self.applySetupCodeAndConnect() }
                 } label: {
-                    if self.connectingGatewayID == "setup-code" {
+                    if self.connectingGateway == .setupCode {
                         ProgressView()
                             .progressViewStyle(.circular)
                             .controlSize(.small)
@@ -837,7 +724,7 @@ extension OnboardingWizardView {
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
                 .controlSize(.regular)
-                .tint(OpenClawBrand.activationPrimaryAction)
+                .tint(.primary)
                 .disabled(!self.canApplySetupCode)
             }
             .frame(minHeight: 50)
@@ -858,15 +745,15 @@ extension OnboardingWizardView {
 
     private var canApplySetupCode: Bool {
         !self.setupCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && self.connectingGatewayID == nil
+            && self.connectingGateway == nil
     }
 
     private func manualConnectionFieldsSection(title: LocalizedStringKey) -> some View {
         Section {
-            self.onboardingTextField("Host", text: self.manualHostBinding, focusedField: .manualHost)
+            self.manualHostFieldRows
             self.onboardingTextField("Port", text: self.manualPortTextBinding, focusedField: .manualPort)
                 .keyboardType(.numberPad)
-            self.onboardingButtonToggle("Use TLS", isOn: self.$manualTLS)
+            ManualGatewaySecurityRows(presentation: self.manualTransport, useTLS: self.manualTLSBinding)
             self.onboardingTextField(
                 "Discovery Domain (optional)",
                 text: self.$discoveryDomain,
@@ -874,18 +761,55 @@ extension OnboardingWizardView {
             if self.selectedMode == .remoteDomain {
                 self.onboardingSecureField(
                     "Gateway Auth Token",
-                    text: self.gatewayTokenBinding,
+                    text: self.gatewayCredentialBinding(\.token),
                     focusedField: .gatewayToken)
                 self.onboardingSecureField(
                     "Gateway Password",
-                    text: self.gatewayPasswordBinding,
+                    text: self.gatewayCredentialBinding(\.password),
                     focusedField: .gatewayPassword)
             }
+            self.manualProxyLoginButton
             self.manualConnectButton
         } header: {
             Text(title)
                 .font(OpenClawType.footnoteSemiBold)
         }
+    }
+
+    @ViewBuilder
+    private var manualProxyLoginButton: some View {
+        if let destination = self.manualProxyLoginDestination {
+            Button { self.proxyLoginTarget = destination } label: {
+                Text("Proxy login").font(OpenClawType.subheadSemiBold)
+            }
+            .accessibilityIdentifier("Onboarding.ProxyLogin")
+        }
+    }
+
+    @ViewBuilder
+    private var manualHostFieldRows: some View {
+        self.onboardingTextField("Host", text: self.manualHostBinding, focusedField: .manualHost)
+        if let hostIssue = self.manualHostIssue {
+            Text(hostIssue)
+                .font(OpenClawType.footnote)
+                .foregroundStyle(OpenClawBrand.warn)
+        }
+    }
+
+    private var manualTransport: GatewayManualTransportPresentation {
+        GatewayConnectionController.manualTransportPresentation(
+            host: self.manualHost,
+            requestedTLS: self.manualTLS)
+    }
+
+    private var manualTLSBinding: Binding<Bool> {
+        Binding(
+            get: { self.manualTransport.effectiveTLS },
+            set: { enabled in
+                guard !self.manualTransport.requiresTLS else { return }
+                self.manualContextPath = nil
+                self.manualTLS = enabled
+            })
     }
 
     private func onboardingLabeledContent(_ title: LocalizedStringKey, value: String) -> some View {
@@ -907,8 +831,7 @@ extension OnboardingWizardView {
             "",
             text: text,
             prompt: Text(placeholder)
-                .font(OpenClawType.subhead)
-                .foregroundStyle(.tertiary))
+                .font(OpenClawType.subhead))
             .font(OpenClawType.subhead)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
@@ -941,7 +864,7 @@ extension OnboardingWizardView {
         Button {
             Task { await self.connectManual() }
         } label: {
-            if self.connectingGatewayID == "manual" {
+            if self.connectingGateway == .manual {
                 HStack(spacing: 8) {
                     ProgressView()
                         .progressViewStyle(.circular)
@@ -953,11 +876,12 @@ extension OnboardingWizardView {
                     .font(OpenClawType.subheadSemiBold)
             }
         }
-        .font(OpenClawType.subheadSemiBold)
-        .disabled(!self.canConnectManual || self.connectingGatewayID != nil)
+        .buttonStyle(OpenClawPrimaryActionButtonStyle())
+        .disabled(!self.canConnectManual || self.connectingGateway != nil)
     }
 
     private func applySetupCodeAndConnect() async {
+        self.qrCodeCompletion.cancel()
         self.setupCodeStatus = nil
         let raw = self.setupCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else {
@@ -983,14 +907,9 @@ extension OnboardingWizardView {
         let link = await self.gatewayController.selectReachableSetupLink(parsedLink)
         guard self.setupAttemptID == attemptID else { return }
 
-        await self.applyGatewayLink(link)
         self.setupCode = ""
-        self.setupCodeStatus = "Setup code applied. Connecting…"
-        self.connectMessage = "Connecting via setup code…"
-        self.statusLine = "Setup code loaded. Connecting to \(link.host):\(link.port)…"
         await self.prepareFocusedFieldForStepTransition()
-        self.navigate(to: .connect)
-        await self.connectManual(setupAttemptID: attemptID)
+        self.stageGatewaySetupLink(link)
     }
 
     private func queueScannedResult(_ result: QRScannerResult, scanID: UInt64) {
@@ -1006,6 +925,8 @@ extension OnboardingWizardView {
                 self.handleScannedLink(link)
             case let .setupCode(code):
                 self.handleScannedSetupCode(code)
+            case .espDevice:
+                return
             }
         }
         if delivery == nil {
@@ -1020,22 +941,23 @@ extension OnboardingWizardView {
         Task { await self.connectScannedLink(link, attemptID: attemptID) }
     }
 
-    private func connectScannedLink(_ parsedLink: GatewayConnectDeepLink, attemptID: UUID) async {
+    private func connectScannedLink(_ parsedLink: GatewayConnectDeepLink, attemptID: GatewaySetupAttempt) async {
         defer {
             self.finishSetupAttempt(attemptID)
             self.pendingTargetSuppression.resumeAutoConnect(.qrScanner, controller: self.gatewayController)
         }
         let link = await self.gatewayController.selectReachableSetupLink(parsedLink)
         guard self.setupAttemptID == attemptID else { return }
-        await self.applyGatewayLink(link)
-        self.connectMessage = "Connecting via setup code…"
-        self.statusLine = "Setup code loaded. Connecting to \(link.host):\(link.port)…"
-        self.navigate(to: .connect)
-        await self.connectManual(setupAttemptID: attemptID)
+        self.stageGatewaySetupLink(link)
     }
 
     private func applyPendingGatewaySetupLinkIfNeeded() {
         guard let link = self.appModel.consumePendingGatewaySetupLink() else { return }
+        self.stageGatewaySetupLink(link)
+    }
+
+    private func stageGatewaySetupLink(_ link: GatewayConnectDeepLink) {
+        self.qrCodeCompletion.cancel()
         self.showQRScanner = false
         self.scannerResultHandoff.cancel()
         self.showGatewayProblemDetails = false
@@ -1044,7 +966,8 @@ extension OnboardingWizardView {
         if self.selectedMode == nil {
             self.selectedMode = link.tls ? .remoteDomain : .homeNetwork
         }
-        self.setupLinkStaging.stage(link)
+        self.stagedGatewaySetupLink = link
+        self.localConnectionFailure = nil
         self.setupCodeStatus = "Setup link loaded for \(link.host):\(link.port). Tap Connect to apply."
         self.connectMessage = nil
         self.statusLine = self.setupCodeStatus ?? ""
@@ -1052,58 +975,75 @@ extension OnboardingWizardView {
     }
 
     private func connectStagedGatewaySetupLink() async {
-        guard self.connectingGatewayID == nil else { return }
-        guard let link = self.setupLinkStaging.link else { return }
+        let admissionCheckpoint = self.gatewayController.ingress.admissionCheckpoint()
+        guard self.connectingGateway == nil else { return }
+        guard let link = self.stagedGatewaySetupLink else { return }
         guard link.isValidEndpoint else {
             let message = "Setup link has an invalid gateway endpoint."
             self.setupCodeStatus = message
-            self.statusLine = message
+            self.setConnectionFailure(message)
             return
         }
-        self.connectingGatewayID = "manual"
-        defer { self.connectingGatewayID = nil }
+        self.connectingGateway = .manual
+        self.localConnectionFailure = nil
+        defer { self.connectingGateway = nil }
         let lease = self.gatewayController.cancelPendingConnectionAttempts()
         self.pendingTargetSuppression.replace(owner: .setupLink, lease: lease)
         defer { self.pendingTargetSuppression.resumeAutoConnect(.setupLink, controller: self.gatewayController) }
         await self.appModel.resetGatewaySessionsForTargetSwitch()
-        guard self.setupLinkStaging.link == link else { return }
-        _ = self.setupLinkStaging.take()
-        await self.applyGatewayLink(link, disconnectExistingGatewayForBootstrap: false)
+        guard self.stagedGatewaySetupLink == link else { return }
+        guard await self.applyGatewayLink(link, disconnectExistingGatewayForBootstrap: false) else { return }
+        self.qrCodeCompletion.stage(link)
+        self.stagedGatewaySetupLink = nil
         self.setupCodeStatus = "Setup link applied. Connecting…"
         self.issue = .none
         self.connectMessage = "Connecting to \(link.host)…"
         self.statusLine = "Connecting to \(link.host):\(link.port)…"
-        await self.connectCurrentManualGateway(host: link.host, port: link.port, forceReconnect: false)
+        await self.connectCurrentManualGateway(
+            host: link.host,
+            port: link.port,
+            forceReconnect: false,
+            admissionCheckpoint: admissionCheckpoint)
     }
 
     private func clearStagedGatewaySetupLink() {
-        guard self.setupLinkStaging.cancel() else { return }
+        guard self.stagedGatewaySetupLink != nil else { return }
+        self.stagedGatewaySetupLink = nil
         self.pendingTargetSuppression.resumeAutoConnect(.setupLink, controller: self.gatewayController)
         let message = "Setup link cleared."
+        self.localConnectionFailure = nil
         self.setupCodeStatus = message
         self.statusLine = message
     }
 
     private func applyGatewayLink(
         _ link: GatewayConnectDeepLink,
-        disconnectExistingGatewayForBootstrap: Bool = true) async
+        disconnectExistingGatewayForBootstrap: Bool = true) async -> Bool
     {
-        self.manualHost = link.host
-        self.manualPort = link.port
-        self.manualPortText = String(link.port)
-        self.manualTLS = link.tls
         let setupAuth = GatewayConnectionController.ManualAuthOverride.setupAuth(from: link)
-        self.gatewayCredentialFieldStableID = setupAuth.targetStableID
         if setupAuth.hasBootstrapToken {
-            await GatewayOnboardingReset.prepareForBootstrapPairing(
+            guard await GatewayOnboardingReset.prepareForBootstrapPairing(
                 appModel: self.appModel,
                 instanceId: GatewaySettingsStore.currentInstanceID(),
                 gatewayStableID: setupAuth.targetStableID,
                 disconnectGateway: disconnectExistingGatewayForBootstrap)
+            else {
+                let message = "Could not safely replace the gateway's offline data. Try again."
+                self.setupCodeStatus = message
+                self.connectMessage = message
+                self.setConnectionFailure(message)
+                return false
+            }
         }
-        self.gatewayToken = setupAuth.token
-        self.gatewayPassword = setupAuth.password
-        self.pendingManualAuthOverride = setupAuth.manualAuthOverride
+        self.manualHost = link.host
+        self.manualPort = link.port
+        self.manualPortText = String(link.port)
+        self.manualTLS = link.tls
+        self.manualContextPath = link.contextPath
+        self.gatewayAuthFields.targetStableID = setupAuth.targetStableID
+        self.gatewayAuthFields.token = setupAuth.token
+        self.gatewayAuthFields.password = setupAuth.password
+        self.gatewayAuthFields.pendingOverride = setupAuth.manualAuthOverride
         let instanceId = GatewaySettingsStore.currentInstanceID()
         if !instanceId.isEmpty {
             GatewaySettingsStore.saveGatewayCredentials(
@@ -1117,10 +1057,12 @@ extension OnboardingWizardView {
         if self.selectedMode == nil {
             self.selectedMode = link.tls ? .remoteDomain : .homeNetwork
         }
+        return true
     }
 
     private func handleScannedSetupCode(_ code: String) {
         guard AppleReviewDemoMode.isSetupCode(code) else { return }
+        self.qrCodeCompletion.cancel()
         self.showQRScanner = false
         self.invalidateSetupAttempt()
         self.connectMessage = "Apple Review demo mode enabled."
@@ -1130,14 +1072,17 @@ extension OnboardingWizardView {
         self.pendingTargetSuppression.releaseAutoConnect(.qrScanner, controller: self.gatewayController)
     }
 
-    private func openQRScannerFromOnboarding(status: String = "Opening QR scanner…") {
+    private func openQRScannerFromOnboarding(status: String = "") {
+        // The scanner sheet provides opening feedback; keep the parent neutral when it is canceled.
         // Stop active reconnect loops before scanning new credentials.
+        self.qrCodeCompletion.cancel()
         self.invalidateSetupAttempt()
         let lease = self.gatewayController.cancelPendingConnectionAttempts(suspendCurrentGateway: true)
-        _ = self.setupLinkStaging.cancel()
+        self.stagedGatewaySetupLink = nil
         self.pendingTargetSuppression.replace(owner: .qrScanner, lease: lease)
         self.scannerScanID = self.scannerResultHandoff.beginScan()
-        self.connectingGatewayID = nil
+        self.connectingGateway = nil
+        self.localConnectionFailure = nil
         self.connectMessage = nil
         self.issue = .none
         self.pairingRequestId = nil
@@ -1146,70 +1091,52 @@ extension OnboardingWizardView {
     }
 
     private func resumeAfterPairingApproval() {
-        // We intentionally stop reconnect churn while unpaired to avoid generating multiple pending requests.
-        self.appModel.gatewayAutoReconnectEnabled = true
-        self.appModel.gatewayPairingPaused = false
-        self.appModel.gatewayPairingRequestId = nil
-        // Pairing state is sticky to prevent UI flip-flop during reconnect churn.
-        // Once the user explicitly resumes after approving, clear the sticky issue
-        // so new status/auth errors can surface instead of being masked as pairing.
         self.issue = .none
         self.connectMessage = "Retrying after approval…"
         self.statusLine = "Retrying after approval…"
         Task { await self.retryLastAttempt() }
     }
 
-    private func resumeAfterPairingApprovalInBackground() {
-        // Keep the pairing issue sticky to avoid visual flicker while we probe for approval.
-        self.appModel.gatewayAutoReconnectEnabled = true
-        self.appModel.gatewayPairingPaused = false
-        self.appModel.gatewayPairingRequestId = nil
-        Task { await self.retryLastAttempt(silent: true) }
-    }
-
-    private func attemptAutomaticPairingResumeIfNeeded() {
-        guard self.scenePhase == .active else { return }
-        guard self.step == .auth else { return }
-        guard self.issue.needsPairing else { return }
-        guard self.connectingGatewayID == nil else { return }
-
-        let now = Date()
-        if let last = lastPairingAutoResumeAttemptAt, now.timeIntervalSince(last) < 6 {
-            return
-        }
-        self.lastPairingAutoResumeAttemptAt = now
-        self.resumeAfterPairingApprovalInBackground()
-    }
-
     private func updateConnectionIssue(problem: GatewayConnectionProblem?, statusText: String) {
+        let wasOnAuthStep = self.step == .auth
         let next = GatewayConnectionIssue.detect(problem: problem)
-        let fallback = next == .none ? GatewayConnectionIssue.detect(from: statusText) : next
 
         // Avoid "flip-flopping" the UI by clearing actionable issues when the underlying connection
         // transitions through intermediate statuses (e.g. Offline/Connecting while reconnect churns).
-        if self.issue.needsPairing, fallback.needsPairing {
-            let mergedRequestId = fallback.requestId ?? self.issue.requestId ?? self.pairingRequestId
+        if self.issue.needsPairing, next.needsPairing {
+            let mergedRequestId = next.requestId ?? self.issue.requestId ?? self.pairingRequestId
             self.issue = .pairingRequired(requestId: mergedRequestId)
-        } else if self.issue.needsPairing, !fallback.needsPairing {
+        } else if self.issue.needsPairing, !next.needsPairing {
             // Ignore non-pairing statuses until the user explicitly retries/scans again, or we connect.
-        } else if self.issue.needsAuthToken, !fallback.needsAuthToken, !fallback.needsPairing {
+        } else if self.issue.needsAuthCredentials, !next.needsAuthCredentials, !next.needsPairing {
             // Same idea for auth: once we learn credentials are missing/rejected, keep that sticky until
             // the user retries/scans again or we successfully connect.
         } else {
-            self.issue = fallback
+            self.issue = next
         }
 
-        if let requestId = problem?.requestId ?? fallback.requestId, !requestId.isEmpty {
+        if let requestId = problem?.requestId ?? next.requestId, !requestId.isEmpty {
             self.pairingRequestId = requestId
         }
 
-        if self.issue.needsAuthToken || self.issue.needsPairing || problem?.pauseReconnect == true {
+        if self.issue.needsAuthCredentials || self.issue.needsPairing || problem?.pauseReconnect == true {
             self.step = .auth
+            // Focus only on the transition; repeated status updates must not steal an edited field.
+            if !wasOnAuthStep {
+                switch self.issue {
+                case .passwordMissing:
+                    self.focusedField = .gatewayPassword
+                case .tokenMissing:
+                    self.focusedField = .gatewayToken
+                default:
+                    break
+                }
+            }
         }
 
         if let problem {
-            self.connectMessage = problem.message
-            self.statusLine = problem.message
+            self.connectMessage = problem.localizedMessage
+            self.statusLine = problem.localizedMessage
             return
         }
 
@@ -1220,40 +1147,24 @@ extension OnboardingWizardView {
         }
     }
 
-    private func detectQRCode(from data: Data) -> String? {
-        guard let ciImage = CIImage(data: data) else { return nil }
-        let detector = CIDetector(
-            ofType: CIDetectorTypeQRCode,
-            context: nil,
-            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
-        let features = detector?.features(in: ciImage) ?? []
-        for feature in features {
-            if let qr = feature as? CIQRCodeFeature, let message = qr.messageString {
-                return message
-            }
-        }
-        return nil
-    }
-
     private func advanceFromIntro() {
+        // An interrupted first run replays the intro until the user explicitly continues.
         OnboardingStateStore.markFirstRunIntroSeen()
-        self.requestLocalNetworkAccess(reason: "onboarding_continue")
+        self.onRequestLocalNetworkAccess("onboarding_continue")
         self.statusLine = ""
         self.navigate(to: .welcome)
     }
 
     private func requestLocalNetworkAccessIfPastIntro(reason: String) {
+        // Keep the first-run intro focused; request local-network access when pairing starts.
         guard self.step != .intro else { return }
-        self.requestLocalNetworkAccess(reason: reason)
-    }
-
-    private func requestLocalNetworkAccess(reason: String) {
         self.onRequestLocalNetworkAccess(reason)
     }
 
-    private func navigateBack() {
-        guard let target = step.previous else { return }
+    private func navigateBack(to target: OnboardingStep) {
         self.invalidateSetupAttempt()
+        self.qrCodeCompletion.cancel()
+        self.localConnectionFailure = nil
         self.connectMessage = nil
         self.navigate(to: target)
     }
@@ -1276,45 +1187,56 @@ extension OnboardingWizardView {
 
     private func navigate(to target: OnboardingStep) {
         self.focusedField = nil
-        self.step = target
+        guard target == .success else {
+            self.step = target
+            return
+        }
+        // Success replaces the manual steps; popping them animated would read as going back.
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { self.step = target }
     }
 
-    private func beginSetupAttempt() -> UUID? {
-        guard self.connectingGatewayID == nil else { return nil }
-        let attemptID = UUID()
+    private func beginSetupAttempt() -> GatewaySetupAttempt? {
+        guard self.connectingGateway == nil else { return nil }
+        self.manualConnectGeneration &+= 1
+        let attemptID = GatewaySetupAttempt(admissionCheckpoint: gatewayController.ingress.admissionCheckpoint())
         self.setupAttemptID = attemptID
-        self.connectingGatewayID = "setup-code"
+        self.connectingGateway = .setupCode
         return attemptID
     }
 
-    private func finishSetupAttempt(_ attemptID: UUID) {
+    private func finishSetupAttempt(_ attemptID: GatewaySetupAttempt) {
         guard self.setupAttemptID == attemptID else { return }
         self.invalidateSetupAttempt()
     }
 
     private func invalidateSetupAttempt() {
+        self.manualConnectGeneration &+= 1
         self.setupAttemptID = nil
-        self.connectingGatewayID = nil
+        self.connectingGateway = nil
     }
 
     private var canConnectManual: Bool {
         let host = self.manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !host.isEmpty && self.resolvedManualPort(host: host) != nil
+        return !host.isEmpty && self.manualHostIssue == nil && self.resolvedManualPort(host: host) != nil
+    }
+
+    private var manualHostIssue: String? {
+        GatewayConnectionController.manualHostValidationMessage(host: self.manualHost)
     }
 
     private func initializeState() {
         if self.manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let last = GatewaySettingsStore.loadLastGatewayConnection() {
-                switch last {
-                case let .manual(host, port, useTLS, _):
-                    self.manualHost = host
-                    self.manualPort = port
-                    self.manualTLS = useTLS
-                case .discovered:
-                    self.manualHost = "openclaw.local"
-                    self.manualPort = 18789
-                    self.manualTLS = true
-                }
+            if let active = GatewaySettingsStore.activeGatewayEntry(),
+               active.kind == .manual,
+               let host = active.host,
+               let port = active.port
+            {
+                self.manualHost = host
+                self.manualPort = port
+                self.manualTLS = active.useTLS
+                self.manualContextPath = active.contextPath
             } else {
                 self.manualHost = "openclaw.local"
                 self.manualPort = 18789
@@ -1327,9 +1249,7 @@ extension OnboardingWizardView {
             if lastMode == .developerLocal {
                 self.developerModeEnabled = true
             }
-            if self.developerModeEnabled || lastMode != .developerLocal {
-                self.selectedMode = lastMode
-            }
+            self.selectedMode = lastMode
         }
         if self.selectedMode == .developerLocal, self.manualHost == "openclaw.local" {
             self.manualHost = "localhost"
@@ -1340,21 +1260,14 @@ extension OnboardingWizardView {
         if !trimmedInstanceId.isEmpty,
            let stableID = self.currentManualGatewayStableID
         {
-            let credentials = GatewaySettingsStore.loadGatewayCredentials(
-                instanceId: trimmedInstanceId,
-                gatewayStableID: stableID)
-            let ownsFields = credentials.hasCredentials || credentials.suppressStoredDeviceAuth
-            self.gatewayCredentialFieldStableID = ownsFields ? stableID : nil
-            self.gatewayToken = credentials.token ?? ""
-            self.gatewayPassword = credentials.password ?? ""
-            self.pendingManualAuthOverride = GatewayConnectionController.ManualAuthOverride.persisted(
+            self.gatewayAuthFields.load(
                 instanceId: trimmedInstanceId,
                 targetStableID: stableID)
         }
 
-        let hasSavedGateway = GatewaySettingsStore.loadLastGatewayConnection() != nil
-        let hasToken = !self.gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasPassword = !self.gatewayPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasSavedGateway = GatewaySettingsStore.activeGatewayEntry() != nil
+        let hasToken = !self.gatewayAuthFields.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasPassword = !self.gatewayAuthFields.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if !hasSavedGateway, !hasToken, !hasPassword {
             self.statusLine = ""
         }
@@ -1369,18 +1282,31 @@ extension OnboardingWizardView {
         }
     }
 
+    private var manualProxyLoginDestination: GatewayProxyLoginDestination? {
+        guard let stableID = self.currentManualGatewayStableID,
+              let port = self.resolvedManualPort(host: self.manualHost),
+              let url = self.gatewayController.buildGatewayURL(
+                  host: self.manualHost,
+                  port: port,
+                  useTLS: self.manualTransport.effectiveTLS,
+                  contextPath: self.manualContextPath)
+        else { return nil }
+        return GatewayProxyLoginDestination(url: url, stableID: stableID)
+    }
+
     private var currentManualGatewayStableID: String? {
         let host = self.manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty, let port = self.resolvedManualPort(host: host) else { return nil }
         return GatewayConnectionController.ManualAuthOverride.manualStableID(
             host: host,
-            port: port)
+            port: port,
+            contextPath: self.manualContextPath)
     }
 
     private var gatewayCredentialTargetStableID: String? {
         // Auth fields follow the selected route. Otherwise a discovered-gateway retry can save
         // credentials under the unrelated manual endpoint and immediately reload an empty bundle.
-        self.gatewayCredentialFieldStableID ?? self.currentManualGatewayStableID
+        self.gatewayAuthFields.targetStableID ?? self.currentManualGatewayStableID
     }
 
     private func resolvedManualPort(host: String) -> Int? {
@@ -1390,26 +1316,25 @@ extension OnboardingWizardView {
             port: self.manualPort)
     }
 
-    private var gatewayTokenBinding: Binding<String> {
+    private func gatewayCredentialBinding(
+        _ field: WritableKeyPath<GatewayConnectionController.ManualAuthOverride.Fields, String>) -> Binding<String>
+    {
         Binding(
-            get: { self.gatewayToken },
-            set: { self.persistGatewayToken($0) })
-    }
-
-    private var gatewayPasswordBinding: Binding<String> {
-        Binding(
-            get: { self.gatewayPassword },
-            set: { self.persistGatewayPassword($0) })
+            get: { self.gatewayAuthFields[keyPath: field] },
+            set: { value in
+                self.gatewayAuthFields[keyPath: field] = value
+                self.gatewayAuthFields.persist(
+                    instanceId: GatewaySettingsStore.currentInstanceID(),
+                    targetStableID: self.gatewayCredentialTargetStableID)
+            })
     }
 
     private var manualHostBinding: Binding<String> {
         Binding(
             get: { self.manualHost },
             set: { value in
-                let previousStableID = self.currentManualGatewayStableID
-                self.manualHost = value
-                if previousStableID != self.currentManualGatewayStableID {
-                    self.clearManualCredentialFields()
+                self.updateManualTarget {
+                    self.manualHost = value
                 }
             })
     }
@@ -1418,86 +1343,29 @@ extension OnboardingWizardView {
         Binding(
             get: { self.manualPortText },
             set: { value in
-                let previousStableID = self.currentManualGatewayStableID
-                let digits = value.filter(\.isNumber)
-                self.manualPortText = digits
-                self.manualPort = min(Int(digits) ?? 0, 65535)
-                if previousStableID != self.currentManualGatewayStableID {
-                    self.clearManualCredentialFields()
+                self.updateManualTarget {
+                    let digits = value.filter(\.isNumber)
+                    self.manualPortText = digits
+                    self.manualPort = min(Int(digits) ?? 0, 65535)
                 }
             })
     }
 
-    private func persistGatewayToken(_ value: String) {
-        self.gatewayToken = value
-        let instanceId = GatewaySettingsStore.currentInstanceID()
-        guard !instanceId.isEmpty, let stableID = self.gatewayCredentialTargetStableID else { return }
-        self.gatewayCredentialFieldStableID = stableID
-        let saved = GatewaySettingsStore.updateGatewayCredentials(
-            token: value,
-            password: self.gatewayPassword,
-            gatewayStableID: stableID,
-            instanceId: instanceId)
-        self.pendingManualAuthOverride = saved
-            ? GatewayConnectionController.ManualAuthOverride.persisted(
-                instanceId: instanceId,
-                targetStableID: stableID)
-            : nil
-    }
-
-    private func persistGatewayPassword(_ value: String) {
-        self.gatewayPassword = value
-        let instanceId = GatewaySettingsStore.currentInstanceID()
-        guard !instanceId.isEmpty, let stableID = self.gatewayCredentialTargetStableID else { return }
-        self.gatewayCredentialFieldStableID = stableID
-        let saved = GatewaySettingsStore.updateGatewayCredentials(
-            token: self.gatewayToken,
-            password: value,
-            gatewayStableID: stableID,
-            instanceId: instanceId)
-        self.pendingManualAuthOverride = saved
-            ? GatewayConnectionController.ManualAuthOverride.persisted(
-                instanceId: instanceId,
-                targetStableID: stableID)
-            : nil
-    }
-
-    private func clearManualCredentialFields() {
-        self.gatewayToken = ""
-        self.gatewayPassword = ""
-        self.gatewayCredentialFieldStableID = nil
-        self.pendingManualAuthOverride = nil
-    }
-
-    private func selectGatewayCredentialTarget(_ stableID: String, allowManualOverride: Bool) {
-        let instanceId = GatewaySettingsStore.currentInstanceID()
-        if self.gatewayCredentialFieldStableID != stableID {
-            let credentials = GatewaySettingsStore.loadGatewayCredentials(
-                instanceId: instanceId,
-                gatewayStableID: stableID)
-            self.gatewayCredentialFieldStableID = stableID
-            self.gatewayToken = credentials.token ?? ""
-            self.gatewayPassword = credentials.password ?? ""
-        }
-        guard allowManualOverride else {
-            self.pendingManualAuthOverride = nil
-            return
-        }
-        // Each attempt consumes the in-memory override. Reload durable bootstrap auth even
-        // when the endpoint fields did not change so retry never erases a one-time token.
-        self.pendingManualAuthOverride = GatewayConnectionController.ManualAuthOverride.persisted(
-            instanceId: instanceId,
-            targetStableID: stableID)
-    }
-
     private func connectDiscoveredGateway(_ gateway: GatewayDiscoveryModel.DiscoveredGateway) async {
-        self.selectGatewayCredentialTarget(gateway.stableID, allowManualOverride: false)
-        self.connectingGatewayID = gateway.id
+        self.qrCodeCompletion.cancel()
+        self.gatewayAuthFields.selectTarget(
+            gateway.stableID,
+            instanceId: GatewaySettingsStore.currentInstanceID(),
+            allowManualOverride: false)
+        self.connectingGateway = .gateway(gateway.id)
+        self.localConnectionFailure = nil
         self.issue = .none
         self.connectMessage = "Connecting to \(gateway.name)…"
         self.statusLine = "Connecting to \(gateway.name)…"
-        defer { self.connectingGatewayID = nil }
-        await self.gatewayController.connect(gateway)
+        defer { self.connectingGateway = nil }
+        if let message = await self.gatewayController.connectWithDiagnostics(gateway) {
+            self.setConnectionFailure(message)
+        }
     }
 
     private func selectMode(_ mode: OnboardingConnectionMode) {
@@ -1505,109 +1373,112 @@ extension OnboardingWizardView {
         self.applyModeDefaults(mode)
     }
 
-    private func applyModeDefaults(_ mode: OnboardingConnectionMode) {
+    private func updateManualTarget(_ update: () -> Void) {
         let previousStableID = self.currentManualGatewayStableID
-        defer {
-            if previousStableID != self.currentManualGatewayStableID {
-                self.clearManualCredentialFields()
+        self.manualContextPath = nil
+        update()
+        if GatewayStableIdentifier.key(previousStableID) !=
+            GatewayStableIdentifier.key(self.currentManualGatewayStableID)
+        {
+            self.gatewayAuthFields = .init()
+        }
+    }
+
+    private func applyModeDefaults(_ mode: OnboardingConnectionMode) {
+        self.updateManualTarget {
+            let host = self.manualHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let hostIsDefaultLike = host.isEmpty || host == "openclaw.local" || host == "localhost"
+            switch mode {
+            case .homeNetwork:
+                if hostIsDefaultLike { self.manualHost = "openclaw.local" }
+            case .remoteDomain:
+                if host == "openclaw.local" || host == "localhost" { self.manualHost = "" }
+            case .developerLocal:
+                if hostIsDefaultLike { self.manualHost = "localhost" }
             }
-        }
-        let host = self.manualHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let hostIsDefaultLike = host.isEmpty || host == "openclaw.local" || host == "localhost"
-
-        switch mode {
-        case .homeNetwork:
-            if hostIsDefaultLike { self.manualHost = "openclaw.local" }
-            self.manualTLS = true
-            if self.manualPort <= 0 || self.manualPort > 65535 { self.manualPort = 18789 }
-        case .remoteDomain:
-            if host == "openclaw.local" || host == "localhost" { self.manualHost = "" }
-            self.manualTLS = true
-            if self.manualPort <= 0 || self.manualPort > 65535 { self.manualPort = 18789 }
-        case .developerLocal:
-            if hostIsDefaultLike { self.manualHost = "localhost" }
-            self.manualTLS = false
+            self.manualTLS = mode != .developerLocal
             if self.manualPort <= 0 || self.manualPort > 65535 { self.manualPort = 18789 }
         }
     }
 
-    private func gatewayHasResolvableHost(_ gateway: GatewayDiscoveryModel.DiscoveredGateway) -> Bool {
-        let lanHost = gateway.lanHost?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !lanHost.isEmpty { return true }
-        let tailnetDns = gateway.tailnetDns?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return !tailnetDns.isEmpty
-    }
-
-    private func connectManual(setupAttemptID: UUID? = nil) async {
+    private func connectManual(setupAttemptID: GatewaySetupAttempt? = nil) async {
+        let admissionCheckpoint = setupAttemptID?.admissionCheckpoint ?? self.gatewayController.ingress
+            .admissionCheckpoint()
         if let setupAttemptID {
             guard self.setupAttemptID == setupAttemptID else { return }
         } else {
+            self.qrCodeCompletion.cancel()
             self.invalidateSetupAttempt()
         }
         let host = self.manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty, let port = self.resolvedManualPort(host: host) else { return }
-        self.connectingGatewayID = "manual"
+        self.connectingGateway = .manual
+        self.localConnectionFailure = nil
         self.issue = .none
         self.connectMessage = "Connecting to \(host)…"
         self.statusLine = "Connecting to \(host):\(port)…"
-        defer { self.connectingGatewayID = nil }
-        await self.connectCurrentManualGateway(host: host, port: port, forceReconnect: false)
+        defer { self.connectingGateway = nil }
+        await self.connectCurrentManualGateway(
+            host: host,
+            port: port,
+            forceReconnect: false,
+            admissionCheckpoint: admissionCheckpoint)
     }
 
-    private func connectCurrentManualGateway(host: String, port: Int, forceReconnect: Bool) async {
+    private func connectCurrentManualGateway(
+        host: String, port: Int, forceReconnect: Bool, admissionCheckpoint: UInt64? = nil) async
+    {
+        let admissionCheckpoint = admissionCheckpoint ?? self.gatewayController.ingress.admissionCheckpoint()
         let stableID = GatewayConnectionController.ManualAuthOverride.manualStableID(
             host: host,
-            port: port)
-        self.selectGatewayCredentialTarget(stableID, allowManualOverride: true)
-        if self.appModel.activeGatewayConnectConfig?.effectiveStableID == stableID,
-           self.appModel.activeGatewayConnectConfig?.nodeOptions.allowStoredDeviceAuth == true
-        {
-            self.pendingManualAuthOverride = nil
-        }
-        let fieldsMatchTarget = self.gatewayCredentialFieldStableID == stableID
-        let pendingOverride = self.pendingManualAuthOverride?.targetStableID == stableID
-            ? self.pendingManualAuthOverride
-            : nil
-        let authOverride = GatewayConnectionController.ManualAuthOverride.currentManualInput(
-            token: fieldsMatchTarget ? self.gatewayToken : nil,
-            pendingOverride: pendingOverride,
-            password: fieldsMatchTarget ? self.gatewayPassword : nil,
+            port: port,
+            contextPath: self.manualContextPath)
+        self.gatewayAuthFields.selectTarget(
+            stableID,
+            instanceId: GatewaySettingsStore.currentInstanceID(),
+            allowManualOverride: true)
+        self.manualConnectGeneration &+= 1
+        let generation = self.manualConnectGeneration
+        let authOverride = self.gatewayAuthFields.prepareManualConnection(
+            instanceId: GatewaySettingsStore.currentInstanceID(),
             targetStableID: stableID)
-        let instanceId = GatewaySettingsStore.currentInstanceID()
-        if !instanceId.isEmpty, fieldsMatchTarget || pendingOverride != nil {
-            GatewaySettingsStore.saveGatewayCredentials(
-                token: authOverride?.token,
-                bootstrapToken: authOverride?.bootstrapToken,
-                password: authOverride?.password,
-                gatewayStableID: stableID,
-                suppressStoredDeviceAuth: authOverride?.suppressStoredDeviceAuth == true,
-                instanceId: instanceId)
-        }
-        await self.gatewayController.connectManual(
+        let result = await self.gatewayController.connectManual(
             host: host,
             port: port,
             useTLS: self.manualTLS,
+            contextPath: self.manualContextPath,
             authOverride: authOverride,
-            forceReconnect: forceReconnect)
-        // The controller now owns this attempt's immutable override. A later retry must reload
-        // durable state so a spent bootstrap token cannot be resurrected from the live view.
-        self.pendingManualAuthOverride = nil
+            forceReconnect: forceReconnect,
+            admissionCheckpoint: admissionCheckpoint)
+        guard !Task.isCancelled,
+              generation == self.manualConnectGeneration,
+              GatewayStableIdentifier.matches(self.currentManualGatewayStableID, stableID)
+        else { return }
+        self.gatewayAuthFields.pendingOverride = authOverride?.unconsumed
+        if case let .failed(message) = result,
+           !self.appModel.hasGatewayPreconnectProblem(for: stableID)
+        {
+            self.setConnectionFailure(message)
+        }
     }
 
-    private func retryLastAttempt(silent: Bool = false) async {
-        self.connectingGatewayID = silent ? "retry-auto" : "retry"
+    private func retryLastAttempt() async {
+        self.connectingGateway = .retry
+        self.localConnectionFailure = nil
         // Keep current auth/pairing issue sticky while retrying to avoid Step 3 UI flip-flop.
-        if !silent {
-            self.connectMessage = "Retrying…"
-            self.statusLine = "Retrying last connection…"
-        }
-        defer { self.connectingGatewayID = nil }
+        self.connectMessage = "Retrying…"
+        self.statusLine = "Retrying last connection…"
+        defer { self.connectingGateway = nil }
 
-        switch GatewaySettingsStore.loadLastGatewayConnection() {
-        case .some(.discovered):
-            await self.gatewayController.connectLastKnown()
-        case .some(.manual), .none:
-            // connectLastKnown() replays the persisted endpoint and credentials,
+        switch self.gatewayController.pendingGatewayRetryKind ?? GatewaySettingsStore.activeGatewayEntry()?.kind {
+        case .discovered:
+            if case let .failed(message) = await self.gatewayController.retryGatewayConnection() {
+                if self.gatewayController.pendingGatewayRetryKind == nil {
+                    self.setConnectionFailure(message)
+                }
+            }
+        case .manual, .none:
+            // connectActiveGateway() replays the persisted endpoint and credentials,
             // so token/host/port edits made on this screen would be ignored and
             // a missing stored connection would silently do nothing. Manual
             // retries must dial the current form input instead.
@@ -1616,28 +1487,31 @@ extension OnboardingWizardView {
                 await self.connectCurrentManualGateway(host: host, port: port, forceReconnect: true)
                 return
             }
-            if !silent {
-                self.connectMessage = nil
-                self.statusLine = "No connection to retry. Check the gateway host and port."
-            }
+            self.setConnectionFailure("No connection to retry. Check the gateway host and port.")
         }
     }
 
     private func gatewayProblemPrimaryActionTitle(_ problem: GatewayConnectionProblem) -> String? {
-        GatewayProblemPrimaryAction.title(
+        if problem.kind == .proxyLoginRequired || problem.kind == .proxyAccessRejected {
+            return String(localized: "Edit proxy login")
+        }
+        return GatewayProblemPrimaryAction.title(
             for: problem,
             retryTitle: "Retry connection",
             resetTitle: "Scan QR again")
     }
 
     private func handleGatewayProblemPrimaryAction(_ problem: GatewayConnectionProblem) async {
+        if problem.kind == .proxyLoginRequired || problem.kind == .proxyAccessRejected {
+            self.showGatewayProblemDetails = false
+            self.proxyLoginTarget = self.stagedGatewaySetupLink.flatMap(GatewayProxyLoginDestination.init(link:))
+                ?? self.manualProxyLoginDestination
+            return
+        }
         if problem.suggestsOnboardingReset {
             await GatewayOnboardingReset.reset(appModel: self.appModel, instanceId: self.instanceId)
-            self.gatewayToken = ""
-            self.gatewayPassword = ""
-            self.gatewayCredentialFieldStableID = nil
-            self.pendingManualAuthOverride = nil
-            self.connectingGatewayID = nil
+            self.gatewayAuthFields = .init()
+            self.connectingGateway = nil
             self.connectMessage = nil
             self.issue = .none
             self.pairingRequestId = nil
@@ -1646,14 +1520,14 @@ extension OnboardingWizardView {
             return
         }
         if problem.canTrustRotatedCertificate {
-            self.connectingGatewayID = "trust-certificate"
+            self.connectingGateway = .trustCertificate
             self.connectMessage = "Updating gateway certificate…"
             self.statusLine = "Updating gateway certificate…"
-            defer { self.connectingGatewayID = nil }
+            defer { self.connectingGateway = nil }
             _ = await self.gatewayController.trustRotatedGatewayCertificate(from: problem)
             return
         }
-        if GatewayProblemPrimaryAction.openProtocolMismatchHelpIfNeeded(problem) {
+        if GatewayProblemPrimaryAction.handleProtocolMismatchIfNeeded(problem, toasts: self.appModel.toasts) {
             return
         }
         guard problem.retryable else { return }

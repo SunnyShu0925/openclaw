@@ -1,41 +1,37 @@
-/**
- * Browser server lifecycle helpers for profile shutdown.
- */
+import { raceWithTimeout } from "openclaw/plugin-sdk/time-runtime";
 import { stopOpenClawChrome } from "./chrome.js";
-import {
-  type BrowserServerState,
-  createBrowserRouteContext,
-  listKnownProfileNames,
-} from "./server-context.js";
+import type { BrowserServerState } from "./server-context.js";
+import { beginProfileTransition } from "./server-context.lifecycle.js";
 
-/** Stops every known Browser profile during runtime shutdown. */
+const PROFILE_SHUTDOWN_GRACE_MS = 5_000;
+
 export async function stopKnownBrowserProfiles(params: {
-  getState: () => BrowserServerState | null;
+  current: BrowserServerState;
+  closeSharedAdapters: boolean;
   onWarn: (message: string) => void;
 }) {
-  const current = params.getState();
-  if (!current) {
-    return;
-  }
-  const ctx = createBrowserRouteContext({
-    getState: params.getState,
-    refreshConfigFromDisk: true,
-  });
-  try {
-    for (const name of listKnownProfileNames(current)) {
-      try {
-        const runtime = current.profiles.get(name);
-        if (runtime?.running) {
-          await stopOpenClawChrome(runtime.running);
-          runtime.running = null;
-          continue;
-        }
-        await ctx.forProfile(name).stopRunningBrowser();
-      } catch {
-        // ignore
+  const drains = [...params.current.profiles.values()].map(async (runtime) => {
+    const drain = beginProfileTransition({
+      state: params.current,
+      runtime,
+      reason: "Browser runtime shutdown",
+      closeSharedAdapters: params.closeSharedAdapters,
+    });
+    if (await raceWithTimeout(drain, PROFILE_SHUTDOWN_GRACE_MS, () => null, { ref: false })) {
+      return;
+    }
+    if (runtime.running) {
+      await stopOpenClawChrome(runtime.running);
+      if (await raceWithTimeout(drain, PROFILE_SHUTDOWN_GRACE_MS, () => null, { ref: false })) {
+        return;
       }
     }
-  } catch (err) {
-    params.onWarn(`openclaw browser stop failed: ${String(err)}`);
+    throw new Error(`Browser profile "${runtime.profile.name}" shutdown timed out.`);
+  });
+  const settled = await Promise.allSettled(drains);
+  const failed = settled.find((result) => result.status === "rejected");
+  if (failed?.status === "rejected") {
+    params.onWarn(`openclaw browser stop failed: ${String(failed.reason)}`);
+    throw failed.reason;
   }
 }

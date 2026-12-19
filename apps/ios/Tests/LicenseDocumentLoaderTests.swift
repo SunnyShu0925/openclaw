@@ -38,12 +38,39 @@ struct LicenseDocumentLoaderTests {
         #expect(LicenseDocumentLoader.title(from: "010-WebRTC.txt") == "010 WebRTC")
     }
 
-    @Test func `bundles the waveform attribution`() {
-        let waveform = LicenseDocumentLoader.bundledDocuments()
-            .first { $0.filename == "SwiftUI Siri Waveform.txt" }
+    @Test func `bundled licenses match the files on reopening`() throws {
+        let resources = try #require(Bundle.main.resourceURL)
+        let directory = resources.appendingPathComponent(LicenseDocumentLoader.directoryName, isDirectory: true)
+        let expected = LicenseDocumentLoader.documents(in: directory)
+        try #require(!expected.isEmpty)
+        for _ in 0..<2 {
+            let documents = LicenseDocumentLoader.bundledDocuments()
+            #expect(documents.map(\.filename) == expected.map(\.filename))
+            #expect(documents.map(\.title) == expected.map(\.title))
+            #expect(documents.map(\.body) == expected.map(\.body))
+        }
+    }
 
-        #expect(waveform?.body.contains("Copyright (c) 2019 Noah Chalifour") == true)
-        #expect(waveform?.body.contains("MIT License") == true)
+    @Test func `bundles third party attributions`() throws {
+        let documents = LicenseDocumentLoader.bundledDocuments()
+        let expected = [
+            ("GitHub Octicons.txt", "GitHub Inc.", "MIT License"),
+            ("llama.cpp.txt", "The ggml authors", "MIT License"),
+            ("Lobe Icons.txt", "LobeHub", "MIT License"),
+            ("Lucide.txt", "Lucide Icons and Contributors", "ISC License"),
+            ("SwiftUI Siri Waveform.txt", "Copyright (c) 2019 Noah Chalifour", "MIT License"),
+            ("Pele.txt", "Copyright (c) 2026 kepano", "MIT License"),
+            ("DOMPurify.txt", "Mozilla Public License Version 2.0", "Apache License"),
+            (
+                "Pele.txt",
+                "Copyright (c) 2026 Lucide Icons and Contributors",
+                "Permission to use, copy, modify, and/or distribute"),
+        ]
+        for (filename, attribution, license) in expected {
+            let document = try #require(documents.first { $0.filename == filename })
+            #expect(document.body.contains(attribution))
+            #expect(document.body.contains(license))
+        }
     }
 
     private static func makeTemporaryDirectory() throws -> URL {

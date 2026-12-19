@@ -1,506 +1,1157 @@
-import { randomUUID } from "node:crypto";
-import {
-  normalizeOptionalLowercaseString,
-  normalizeOptionalString,
-} from "@openclaw/normalization-core/string-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import {
   ErrorCodes,
   type ErrorShape,
   errorShape,
+  normalizeSessionColorValue,
 } from "../../packages/gateway-protocol/src/index.js";
-import {
-  listAgentIds,
-  resolveAgentWorkspaceDir,
-  resolveDefaultAgentId,
-} from "../agents/agent-scope.js";
-import { isEmbeddedAgentRunActive } from "../agents/embedded-agent.js";
-import type { ModelCatalogEntry } from "../agents/model-catalog.types.js";
-import type { SessionEntry } from "../config/sessions.js";
+import type { AdmittedRunOperatorAuthority } from "../agents/admitted-run-context.js";
+import { normalizeOptionalAgentRuntimeId } from "../agents/agent-runtime-id.js";
+import { resolveAgentWorkspaceDir } from "../agents/agent-scope.js";
+import type { ModelCatalogSnapshot } from "../agents/model-catalog.types.js";
+import { resolveSessionModelRef } from "../agents/session-model-ref.js";
+import { MODEL_SELECTION_LOCKED_PARENT_FORK_MESSAGE } from "../auto-reply/reply/session-fork.js";
+import type { InternalSessionEntry, SessionEntry } from "../config/sessions.js";
 import { resolveAgentMainSessionKey } from "../config/sessions/main-session.js";
-import { createSessionEntryWithTranscript } from "../config/sessions/session-accessor.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
+import {
+  createSessionEntryWithTranscript,
+  type SessionEntryCreateWithTranscriptOptions,
+} from "../config/sessions/session-accessor.js";
+import type { SessionEntryCreationOperation } from "../config/sessions/session-accessor.sqlite-entry-cache.types.js";
+import { SessionEntryCreationNotCommittedError } from "../config/sessions/session-creation-operation.js";
+import { createSessionDiffBaselineCaptureClaim } from "../config/sessions/session-diff-baseline-capture.js";
+import { buildSessionParentLink } from "../config/sessions/session-entry-lineage.js";
+import { projectPublicSessionEntry } from "../config/sessions/session-entry-projection.js";
+import { buildSessionCreationStamp } from "../config/sessions/session-entry-provenance.js";
 import {
   createInternalHookEvent,
   hasInternalHookListeners,
   triggerInternalHook,
 } from "../hooks/internal-hooks.js";
+import { formatErrorMessage } from "../infra/errors.js";
+import { hasSqliteWorkerOutcomeUnknown } from "../infra/sqlite-worker-contract.js";
 import {
+  isIncognitoSessionKey,
   normalizeAgentId,
   parseAgentSessionKey,
   resolveAgentIdFromSessionKey,
-  toAgentStoreSessionKey,
 } from "../routing/session-key.js";
+import { isModelSelectionLocked } from "../sessions/model-overrides.js";
+import { runSessionMutation } from "../sessions/session-controller.lifecycle.js";
+import { recordSessionCreated } from "../sessions/session-created.js";
+import { normalizeSessionDeliveryState } from "../utils/delivery-context.shared.js";
+import { authorizeGatewaySessionCreation, resolveCreatorSandbox } from "./operator-role-policy.js";
 import {
-  isSessionWorkAdmissionActive,
-  runExclusiveSessionLifecycleMutation,
-} from "../sessions/session-lifecycle-admission.js";
-import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
-import { resolveSessionStoreAgentId, resolveSessionStoreKey } from "./session-store-key.js";
-import { loadSessionEntry, resolveGatewaySessionStoreTarget } from "./session-utils.js";
-import { applySessionsPatchToStore } from "./sessions-patch.js";
+  prepareSessionCreateFilesystemRoot,
+  prepareSessionForkFilesystemRoot,
+} from "./server-methods/session-create-root.js";
+import {
+  createSessionAccessProgramValidation,
+  refreshSessionPatchQueuedSelection,
+} from "./server-methods/sessions-patch-model-selection.js";
+import { resolveActiveParentSessionCreate } from "./session-create-active-parent.js";
+import {
+  completeGatewaySessionCreation,
+  projectPendingSessionInitialization,
+  rollbackAtomicGatewaySessionCreation,
+} from "./session-create-completion.js";
+import {
+  buildSessionCreateSettingsPatch,
+  prepareSessionCreatePermissionSelection,
+  validateExistingSessionCreateSelection,
+  sessionCreatePolicyAdoptionError,
+} from "./session-create-existing-selection.js";
+import { prepareGatewaySessionFork } from "./session-create-fork.js";
+import {
+  inheritSessionCreateParentFields,
+  isStandaloneSessionCreate,
+  prepareSessionCreateParent,
+  resolveSessionCreateInheritance,
+  resolveSpawnPolicy,
+} from "./session-create-inheritance.js";
+import {
+  resolveSessionCreateTrustedOwners,
+  validateFreshSessionConstraints,
+  validateSessionCreateTarget,
+  withInitialSessionTranscript,
+} from "./session-create-initial-assistant.js";
+import { buildDashboardSessionKey, resolveSessionCreateTargetKey } from "./session-create-key.js";
+import { buildSessionCreateLifecycleTargets } from "./session-create-lifecycle-targets.js";
+import {
+  prepareSessionCreateRuntimeSelection,
+  resolveSessionCreationCommitGuard,
+  prepareSessionCreateDefaultAccount,
+  prepareSessionCreateModelSelection,
+  projectSessionCreateSpawnModelSelection,
+  resolveSessionCreateModelInputError,
+} from "./session-create-model-selection.js";
+import { tryResetGatewaySessionForCreation } from "./session-create-reset.js";
+import type {
+  CreatedGatewaySession,
+  CreateGatewaySessionParams,
+  CreateGatewaySessionResult,
+  GatewaySessionCommitResult,
+  PreparedGatewaySessionLifecycle,
+} from "./session-create-service.types.js";
+import {
+  readRequestedSessionCreateTarget,
+  readSessionCreateTarget,
+  withSessionCreateAdmission,
+  validateSessionCreateIncognitoTarget,
+} from "./session-create-target.js";
+import { resolveSessionCreateVisibility } from "./session-create-visibility.js";
+import {
+  prepareGatewaySessionLifecycleTargets,
+  projectPreparedSessionWorkspace,
+  resolveSessionCreateLifecycleIntentError,
+  resolveSessionCreateIncognitoIntentError,
+  resolveSessionCreateChildIntentError,
+  rollbackGatewaySessionPreparation,
+} from "./session-lifecycle-preparation.js";
+import { loadSessionLifecycleRuntime } from "./session-lifecycle-runtime-loader.js";
+import { resolvePluginSessionOwnershipError } from "./session-plugin-ownership.js";
+import { prepareSessionPublicShareGrant } from "./session-publication-grant.js";
+import * as sessionAgent from "./session-request-agent.js";
+import {
+  invalidSessionRequest,
+  sessionCreationFailure,
+  unavailableSessionRequest,
+} from "./session-request-error.js";
+import {
+  loadGatewaySessionEntryReadOnlyInWorker,
+  resolveGatewaySessionStoreTargetInWorker,
+} from "./session-utils-store-worker.js";
+import type { GatewaySessionStoreTarget } from "./session-utils-store.types.js";
+import { projectSessionsPatchEntry } from "./sessions-patch.js";
 
-const loadSessionLifecycleRuntime = createLazyRuntimeModule(
-  () => import("./server-methods/sessions.runtime.js"),
-);
-
-type RequestedSessionAgentIdResolution =
-  | { ok: true; agentId?: string }
-  | { ok: false; error: ErrorShape };
-
-export function resolveRequestedSessionAgentId(
-  cfg: OpenClawConfig,
-  key: string,
-  explicitAgentId?: string,
-): RequestedSessionAgentIdResolution {
-  const canonicalKey = resolveSessionStoreKey({ cfg, sessionKey: key });
-  const parsed = parseAgentSessionKey(key);
-  const requestedAgentId = normalizeOptionalString(explicitAgentId);
-  if (requestedAgentId) {
-    const agentId = normalizeAgentId(requestedAgentId);
-    if (!listAgentIds(cfg).includes(agentId)) {
-      return {
-        ok: false,
-        error: errorShape(ErrorCodes.INVALID_REQUEST, `Unknown agent id "${explicitAgentId}"`),
-      };
-    }
-    if (parsed?.agentId && normalizeAgentId(parsed.agentId) !== agentId) {
-      return {
-        ok: false,
-        error: errorShape(ErrorCodes.INVALID_REQUEST, "session key agent does not match agentId"),
-      };
-    }
-    if (canonicalKey !== "global") {
-      const keyAgentId = parsed?.agentId
-        ? normalizeAgentId(parsed.agentId)
-        : normalizeAgentId(resolveSessionStoreAgentId(cfg, canonicalKey));
-      if (keyAgentId !== agentId) {
-        return {
-          ok: false,
-          error: errorShape(ErrorCodes.INVALID_REQUEST, "session key agent does not match agentId"),
-        };
-      }
-    }
-    return { ok: true, agentId };
+export class SessionCreationNotCommittedError extends Error {
+  constructor(cause: unknown) {
+    super("session creation failed before write admission", { cause });
   }
-  if (!parsed?.agentId) {
-    return { ok: true };
-  }
-  const inferredAgentId = normalizeAgentId(parsed.agentId);
-  if (canonicalKey === "global" && !listAgentIds(cfg).includes(inferredAgentId)) {
-    return {
-      ok: false,
-      error: errorShape(ErrorCodes.INVALID_REQUEST, `Unknown agent id "${parsed.agentId}"`),
-    };
-  }
-  return {
-    ok: true,
-    agentId: canonicalKey === "global" ? inferredAgentId : undefined,
-  };
 }
 
-export function buildDashboardSessionKey(agentId: string): string {
-  return `agent:${agentId}:dashboard:${randomUUID()}`;
-}
-
-function inheritSessionRuntimeSelection(
-  parentEntry: SessionEntry | undefined,
-): Partial<SessionEntry> {
-  if (!parentEntry) {
-    return {};
-  }
-  return {
-    ...(parentEntry.providerOverride ? { providerOverride: parentEntry.providerOverride } : {}),
-    ...(parentEntry.modelOverride ? { modelOverride: parentEntry.modelOverride } : {}),
-    ...(parentEntry.modelOverrideSource
-      ? { modelOverrideSource: parentEntry.modelOverrideSource }
-      : {}),
-    ...(parentEntry.agentRuntimeOverride
-      ? { agentRuntimeOverride: parentEntry.agentRuntimeOverride }
-      : {}),
-    ...(parentEntry.modelProvider ? { modelProvider: parentEntry.modelProvider } : {}),
-    ...(parentEntry.model ? { model: parentEntry.model } : {}),
-    ...(parentEntry.thinkingLevel ? { thinkingLevel: parentEntry.thinkingLevel } : {}),
-    ...(parentEntry.fastMode !== undefined ? { fastMode: parentEntry.fastMode } : {}),
-    ...(parentEntry.verboseLevel ? { verboseLevel: parentEntry.verboseLevel } : {}),
-    ...(parentEntry.traceLevel ? { traceLevel: parentEntry.traceLevel } : {}),
-    ...(parentEntry.reasoningLevel ? { reasoningLevel: parentEntry.reasoningLevel } : {}),
-    ...(parentEntry.elevatedLevel ? { elevatedLevel: parentEntry.elevatedLevel } : {}),
-    ...(parentEntry.authProfileOverride
-      ? { authProfileOverride: parentEntry.authProfileOverride }
-      : {}),
-    ...(parentEntry.authProfileOverrideSource
-      ? { authProfileOverrideSource: parentEntry.authProfileOverrideSource }
-      : {}),
-  };
-}
-
-type CreatedGatewaySession = {
-  key: string;
-  agentId: string;
-  entry: SessionEntry;
-  storePath: string;
-};
-
-type CreateGatewaySessionResult =
-  | {
-      ok: true;
-      key: string;
-      agentId: string;
-      entry: SessionEntry;
-      resetExisting: boolean;
-    }
-  | { ok: false; error: ErrorShape };
-
-export async function createGatewaySession(params: {
-  cfg: OpenClawConfig;
-  key?: string;
-  agentId?: string;
-  label?: string;
-  model?: string;
-  parentSessionKey?: string;
-  spawnedCwd?: string;
-  clearSpawnedCwd?: boolean;
-  emitCommandHooks?: boolean;
-  resetMainWhenUnspecified?: boolean;
-  commandSource: string;
-  loadGatewayModelCatalog?: () => Promise<ModelCatalogEntry[]>;
-  afterCreate?: (created: CreatedGatewaySession) => Promise<void>;
-}): Promise<CreateGatewaySessionResult> {
-  const requestedKey = normalizeOptionalString(params.key);
-  const agentId = normalizeAgentId(
-    normalizeOptionalString(params.agentId) ?? resolveDefaultAgentId(params.cfg),
-  );
-  if (requestedKey) {
-    const requestedAgentId = parseAgentSessionKey(requestedKey)?.agentId;
+export async function createGatewaySession(
+  params: CreateGatewaySessionParams,
+): Promise<CreateGatewaySessionResult> {
+  let storageStarted = false;
+  const catalogInitialization = params.initialCatalogContinuation && params.atomicInitialization;
+  try {
+    const result = await withSessionCreateAdmission(params, (admitted, agentId, generatedKey) =>
+      createGatewaySessionInScope(admitted, agentId, generatedKey, () => {
+        storageStarted = true;
+      }),
+    );
+    return !result.ok && !storageStarted && catalogInitialization
+      ? { ...result, initializationNotCommitted: true }
+      : result;
+  } catch (error) {
     if (
-      requestedAgentId &&
-      requestedAgentId !== agentId &&
-      normalizeOptionalString(params.agentId)
+      catalogInitialization &&
+      !hasSqliteWorkerOutcomeUnknown(error) &&
+      (!storageStarted || error instanceof SessionEntryCreationNotCommittedError)
     ) {
-      return {
-        ok: false,
-        error: errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          `sessions.create key agent (${requestedAgentId}) does not match agentId (${agentId})`,
-        ),
-      };
+      throw new SessionCreationNotCommittedError(
+        error instanceof SessionEntryCreationNotCommittedError ? error.cause : error,
+      );
+    }
+    throw error;
+  }
+}
+
+async function createGatewaySessionInScope(
+  params: CreateGatewaySessionParams,
+  agentId: string,
+  generatedKey?: string,
+  startStorage?: () => void,
+): Promise<CreateGatewaySessionResult> {
+  const { personalAccountDefaults, onPhase } = params;
+  let operatorAuthority: AdmittedRunOperatorAuthority | undefined;
+  let assertPreparedTargetCurrent: (() => void) | undefined;
+  let creationOperation: SessionEntryCreationOperation | undefined;
+  let createdTargetCommitted = false;
+  let assertPermissionDefaultCurrent: (() => void) | undefined;
+  let bindPreparedCreation: SessionEntryCreateWithTranscriptOptions["bindCreation"];
+  const modelInputError = resolveSessionCreateModelInputError(params);
+  if (modelInputError) {
+    return { ok: false, error: modelInputError };
+  }
+  let validateRuntimeSelection: (() => ErrorShape | undefined) | undefined;
+  let validateVisibility: (() => ErrorShape | undefined) | undefined;
+  let releaseRuntimeSelection: (() => void) | undefined;
+  const commitGuard = resolveSessionCreationCommitGuard(params, {
+    readOperatorAuthority: () => operatorAuthority,
+    assertPreparedTargetCurrent: () => assertPreparedTargetCurrent?.(),
+    validateSelection: () => validateRuntimeSelection?.(),
+    isCreationCommitted: () => createdTargetCommitted,
+    assertPermissionDefaultCurrent: () => assertPermissionDefaultCurrent?.(),
+    validateVisibility: () => validateVisibility?.(),
+  });
+  commitGuard?.();
+  const displayName = truncateUtf16Safe(params.displayName?.trim() ?? "", 500).trimEnd();
+  const label = normalizeOptionalString(params.label);
+  const requestedKey = normalizeOptionalString(params.key);
+  const parentSessionKey = normalizeOptionalString(params.parentSessionKey);
+  const projectId = normalizeOptionalString(params.projectId);
+  const pendingProjectGitUrl = normalizeOptionalString(params.pendingProjectGitUrl);
+  const requestedToolOverrides = params.toolOverrides !== undefined;
+  const catalogModel = normalizeOptionalString(params.catalogTarget?.model);
+  const catalogAgentRuntime = normalizeOptionalAgentRuntimeId(params.catalogTarget?.agentRuntime);
+  const catalogPluginOwnerId = normalizeOptionalString(params.catalogTarget?.pluginOwnerId);
+  if (params.catalogTarget && (!catalogModel || !catalogAgentRuntime || !catalogPluginOwnerId)) {
+    return invalidSessionRequest("invalid catalog session target");
+  }
+  const lifecycleIntentError = resolveSessionCreateLifecycleIntentError(params, parentSessionKey);
+  if (lifecycleIntentError) {
+    return { ok: false, error: lifecycleIntentError };
+  }
+  const explicitTargetKey = resolveSessionCreateTargetKey({
+    cfg: params.cfg,
+    agentId,
+    requestedKey,
+  });
+  const explicitIncognito = isIncognitoSessionKey(explicitTargetKey);
+  if (explicitIncognito || params.incognito === true) {
+    const incognitoTarget = await validateSessionCreateIncognitoTarget(
+      params,
+      agentId,
+      explicitTargetKey,
+      commitGuard,
+    );
+    if (!incognitoTarget.ok) {
+      return incognitoTarget;
     }
   }
-  const loweredRequestedKey = normalizeOptionalLowercaseString(requestedKey);
-  const explicitTargetKey = requestedKey
-    ? loweredRequestedKey === "global" || loweredRequestedKey === "unknown"
-      ? loweredRequestedKey
-      : toAgentStoreSessionKey({
-          agentId,
-          requestKey: requestedKey,
-          mainKey: params.cfg.session?.mainKey,
-        })
-    : undefined;
+  if (
+    params.catalogTarget &&
+    explicitTargetKey &&
+    !explicitTargetKey.startsWith(`agent:${agentId}:dashboard:`)
+  ) {
+    return invalidSessionRequest("catalog sessions require a generated dashboard key");
+  }
 
-  const parentSessionKey = normalizeOptionalString(params.parentSessionKey);
+  const { authorizedHarnessCreation, authorizedPluginCreation } = resolveSessionCreateTrustedOwners(
+    params,
+    explicitTargetKey,
+  );
+  if (params.initialEntry?.pluginOwnerId && !authorizedPluginCreation) {
+    return invalidSessionRequest("trusted plugin session owner is not authorized");
+  }
+  const explicitTarget = await readRequestedSessionCreateTarget(params, agentId, explicitTargetKey);
+  const initialTargetEntry = explicitTarget?.entry;
+  if (params.deferInitialization && initialTargetEntry) {
+    return invalidSessionRequest("deferred initialization requires a new ordinary session");
+  }
+  const initialTargetError = validateSessionCreateTarget(
+    explicitTargetKey,
+    initialTargetEntry,
+    authorizedHarnessCreation,
+  );
+  if (initialTargetError) {
+    return initialTargetError;
+  }
+
+  const childIntentError = resolveSessionCreateChildIntentError(params, parentSessionKey);
+  if (childIntentError) {
+    return { ok: false, error: childIntentError };
+  }
   let canonicalParentSessionKey: string | undefined;
   let parentSessionEntry: SessionEntry | undefined;
   let parentSelectedAgentId: string | undefined;
+  let parentSessionTarget: GatewaySessionStoreTarget | undefined;
   if (parentSessionKey) {
-    const parentCanonicalKey = resolveSessionStoreKey({
-      cfg: params.cfg,
-      sessionKey: parentSessionKey,
-    });
-    if (parentCanonicalKey === "global") {
-      const parentRequestedAgent = resolveRequestedSessionAgentId(
-        params.cfg,
-        parentSessionKey,
-        params.agentId,
-      );
-      if (!parentRequestedAgent.ok) {
-        return parentRequestedAgent;
-      }
-      parentSelectedAgentId = parentRequestedAgent.agentId;
-    }
-    const parent = loadSessionEntry(
+    const parentRequestedAgent = sessionAgent.resolveRequestedSessionAgentId(
+      params.cfg,
       parentSessionKey,
-      parentSelectedAgentId ? { agentId: parentSelectedAgentId } : undefined,
+      !parseAgentSessionKey(parentSessionKey) &&
+        ["global", "unknown"].includes(parentSessionKey.toLowerCase())
+        ? params.agentId
+        : undefined,
     );
-    if (!parent.entry?.sessionId) {
-      return {
-        ok: false,
-        error: errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          `unknown parent session: ${parentSessionKey}`,
-        ),
-      };
+    if (!parentRequestedAgent.ok) {
+      return parentRequestedAgent;
+    }
+    parentSelectedAgentId = parentRequestedAgent.agentId;
+    const parent = await prepareSessionCreateParent({
+      params,
+      key: parentSessionKey,
+      agentId: parentSelectedAgentId,
+      assertCurrent: commitGuard,
+    });
+    if (!parent.ok) {
+      return parent;
     }
     canonicalParentSessionKey = parent.canonicalKey;
     parentSessionEntry = parent.entry;
+    parentSessionTarget = parent.target;
   }
   if (
-    canonicalParentSessionKey &&
-    explicitTargetKey &&
-    resolveGatewaySessionStoreTarget({ cfg: params.cfg, key: explicitTargetKey, agentId })
-      .canonicalKey === canonicalParentSessionKey
+    params.activeParentFork &&
+    (params.fork !== true ||
+      parentSelectedAgentId !== agentId ||
+      (
+        await resolveGatewaySessionStoreTargetInWorker({
+          cfg: params.cfg,
+          key: params.activeParentFork.requesterSessionKey,
+          agentId,
+          assertActive: commitGuard,
+        })
+      ).canonicalKey !== canonicalParentSessionKey)
   ) {
-    return {
-      ok: false,
-      error: errorShape(
-        ErrorCodes.INVALID_REQUEST,
-        "sessions.create key must differ from parentSessionKey",
-      ),
-    };
+    return invalidSessionRequest("active fork parent must match the same-agent requester");
+  }
+  const parentIncognito =
+    parentSessionEntry?.incognito === true || isIncognitoSessionKey(canonicalParentSessionKey);
+  const incognito = params.incognito === true || parentIncognito;
+  const incognitoIntentError = resolveSessionCreateIncognitoIntentError({
+    incognito,
+    parentIncognito,
+    parentSessionKey: canonicalParentSessionKey,
+    targetKey: explicitTargetKey,
+    requestingOperatorScopes: params.requestingOperatorScopes,
+  });
+  if (incognitoIntentError) {
+    return { ok: false, error: incognitoIntentError };
   }
 
-  if (
-    canonicalParentSessionKey &&
-    params.emitCommandHooks === true &&
-    !requestedKey &&
-    params.resetMainWhenUnspecified === true &&
-    params.cfg.session?.dmScope === "main"
-  ) {
-    const parentAgentId = normalizeAgentId(
-      parentSelectedAgentId ??
-        resolveAgentIdFromSessionKey(canonicalParentSessionKey) ??
-        resolveDefaultAgentId(params.cfg),
+  const targetSessionKey =
+    explicitTargetKey ?? generatedKey ?? buildDashboardSessionKey(agentId, { incognito });
+  const target =
+    explicitTarget ??
+    (await resolveGatewaySessionStoreTargetInWorker({
+      cfg: params.cfg,
+      key: targetSessionKey,
+      agentId,
+      assertActive: commitGuard,
+    }));
+  const followRegistration: SessionEntryCreateWithTranscriptOptions["followRegistration"] = (
+    change,
+  ) =>
+    params.followSharingRegistration?.(
+      { agentId: target.agentId, sessionKey: target.canonicalKey },
+      change,
     );
-    const parentMainKey = resolveAgentMainSessionKey({ cfg: params.cfg, agentId: parentAgentId });
-    if (canonicalParentSessionKey === parentMainKey) {
-      const { performGatewaySessionReset } = await loadSessionLifecycleRuntime();
-      const spawnedCwd = normalizeOptionalString(params.spawnedCwd);
-      const resetResult = await performGatewaySessionReset({
-        key: canonicalParentSessionKey,
-        ...(canonicalParentSessionKey === "global" && parentSelectedAgentId
-          ? { agentId: parentSelectedAgentId }
-          : {}),
-        reason: "new",
-        commandSource: params.commandSource,
-        ...(spawnedCwd ? { spawnedCwd } : {}),
-        ...(params.clearSpawnedCwd && !spawnedCwd ? { clearSpawnedCwd: true } : {}),
-      });
-      if (!resetResult.ok) {
-        return resetResult;
-      }
-      return {
-        ok: true,
-        key: resetResult.key,
-        agentId: resetResult.agentId,
-        entry: resetResult.entry,
-        resetExisting: true,
-      };
+  const initializingSessionFailure = () =>
+    unavailableSessionRequest(
+      `Session ${target.canonicalKey} is still initializing; retry creation later.`,
+    );
+  if (explicitTargetKey && target.canonicalKey === canonicalParentSessionKey) {
+    return invalidSessionRequest("sessions.create key must differ from parentSessionKey");
+  }
+  if (explicitTargetKey && !params.initialEntry) {
+    if (initialTargetEntry?.initializationPending === true) {
+      return initializingSessionFailure();
     }
+  }
+  const standaloneRoot = isStandaloneSessionCreate(params, {
+    parentSessionKey,
+    incognito,
+    targetSessionKey,
+    mainSessionKey: resolveAgentMainSessionKey({ cfg: params.cfg, agentId }),
+  });
+
+  const authorityTargets = params.operatorAuthority
+    ? [
+        { target, entry: initialTargetEntry },
+        ...(parentSessionTarget
+          ? [{ target: parentSessionTarget, entry: parentSessionEntry }]
+          : []),
+      ]
+    : [];
+  const operatorReady = params.operatorAuthority?.then((captured) => {
+    operatorAuthority = captured?.authority;
+  });
+  onPhase?.("admission");
+  await using targetCustody = prepareGatewaySessionLifecycleTargets({
+    cfg: params.cfg,
+    targets: authorityTargets,
+    getCurrentConfig: params.getCurrentConfig,
+    ...(operatorReady && !incognito
+      ? {
+          creation: {
+            ready: operatorReady,
+            assertCurrent: () => commitGuard?.(),
+            followRegistration,
+            selectTargetInLifecycle: Boolean(
+              explicitTargetKey && !initialTargetEntry && !params.initialEntry,
+            ),
+          },
+        }
+      : {}),
+  });
+  let preparedCreation:
+    | Awaited<ReturnType<typeof targetCustody.prepareCreationTargets>>
+    | undefined;
+  if (operatorReady) {
+    assertPreparedTargetCurrent = targetCustody.assertCurrent;
+    try {
+      await operatorReady;
+    } catch (error) {
+      return { ok: false, error: errorShape(ErrorCodes.FORBIDDEN, formatErrorMessage(error)) };
+    }
+    preparedCreation = await targetCustody.prepareCreationTargets(() => createdTargetCommitted);
+    bindPreparedCreation = preparedCreation.bindCreation;
+    assertPreparedTargetCurrent = preparedCreation.assertCurrent;
+    commitGuard?.();
+  }
+
+  const reset = tryResetGatewaySessionForCreation(params, {
+    parentSessionKey: canonicalParentSessionKey,
+    parentSelectedAgentId,
+    agentId,
+    parentIncognito,
+    requestedKey,
+    requestedToolOverrides,
+    commitGuard,
+  });
+  if (reset) {
+    return await reset;
   }
 
   let createdContext: CreatedGatewaySession | undefined;
-  const createChildSession = async (): Promise<CreateGatewaySessionResult> => {
+  let atomicTarget:
+    | { session: CreatedGatewaySession; expectedEntry: InternalSessionEntry }
+    | undefined;
+  let createdNewEntry = false;
+  let preparedLifecycle: PreparedGatewaySessionLifecycle | undefined;
+  let lifecyclePreparationCommitted = false;
+  const holdParentLifecycle =
+    params.creation?.via === "spawn" ||
+    params.emitCommandHooks === true ||
+    params.fork === true ||
+    params.authorizedPluginId !== undefined;
+  const spawnToolPolicy = resolveSpawnPolicy(params, canonicalParentSessionKey, parentSessionEntry);
+  const createChildSession = async (): Promise<GatewaySessionCommitResult> => {
+    commitGuard?.();
+    if (preparedCreation) {
+      onPhase?.("targetPreparation");
+      await preparedCreation.enterCreationLifecycle();
+      commitGuard?.();
+    }
+    onPhase?.("entry");
     let currentParentSessionEntry = parentSessionEntry;
-    if (canonicalParentSessionKey && params.emitCommandHooks === true) {
-      const currentParent = loadSessionEntry(
-        canonicalParentSessionKey,
-        parentSelectedAgentId ? { agentId: parentSelectedAgentId } : undefined,
-      );
+    let emitParentResetHooks = params.emitCommandHooks === true;
+    if (canonicalParentSessionKey && parentSessionTarget && holdParentLifecycle) {
+      const currentParent = await loadGatewaySessionEntryReadOnlyInWorker({
+        cfg: params.cfg,
+        key: canonicalParentSessionKey,
+        ...(parentSelectedAgentId ? { agentId: parentSelectedAgentId } : {}),
+        assertActive: commitGuard,
+      });
       const currentParentEntry = currentParent.entry;
       if (
         !currentParentEntry?.sessionId ||
-        currentParentEntry.sessionId !== parentSessionEntry?.sessionId
+        currentParentEntry.sessionId !== parentSessionEntry?.sessionId ||
+        currentParentEntry.lifecycleRevision !== parentSessionEntry?.lifecycleRevision
       ) {
-        return {
-          ok: false,
-          error: errorShape(
-            ErrorCodes.INVALID_REQUEST,
-            `Parent session ${parentSessionKey} changed before /new; retry.`,
-          ),
-        };
+        return invalidSessionRequest(
+          `Parent session ${parentSessionKey} changed before child creation; retry.`,
+        );
       }
       currentParentSessionEntry = currentParentEntry;
-      const parentTarget = resolveGatewaySessionStoreTarget({
-        cfg: params.cfg,
+      const parentOwnershipError = resolvePluginSessionOwnershipError({
+        action: params.fork === true ? "fork" : "link",
+        entry: currentParentEntry,
         key: canonicalParentSessionKey,
-        ...(canonicalParentSessionKey === "global" && parentSelectedAgentId
-          ? { agentId: parentSelectedAgentId }
-          : {}),
+        pluginOwnerId: params.authorizedPluginId,
       });
-      const parentHasActiveWork =
-        isEmbeddedAgentRunActive(currentParentEntry.sessionId) ||
-        isSessionWorkAdmissionActive(parentTarget.storePath, [
-          canonicalParentSessionKey,
-          currentParentEntry.sessionId,
-        ]);
-      if (parentHasActiveWork) {
-        return {
-          ok: false,
-          error: errorShape(
-            ErrorCodes.UNAVAILABLE,
-            `Parent session ${parentSessionKey} is still active; try again in a moment.`,
-          ),
-        };
+      if (parentOwnershipError) {
+        return { ok: false, error: parentOwnershipError };
+      }
+      if (
+        (params.emitCommandHooks === true || params.fork === true) &&
+        isModelSelectionLocked(currentParentEntry)
+      ) {
+        return invalidSessionRequest(MODEL_SELECTION_LOCKED_PARENT_FORK_MESSAGE);
+      }
+      const activeParent = resolveActiveParentSessionCreate(params, {
+        storePath: parentSessionTarget.storePath,
+        sessionKey: canonicalParentSessionKey,
+        sessionId: currentParentEntry.sessionId,
+        agentId: parentSessionTarget.agentId,
+      });
+      emitParentResetHooks = activeParent.emitParentResetHooks;
+      if (activeParent.blocked) {
+        return unavailableSessionRequest(
+          `Parent session ${parentSessionKey} is still active; try again in a moment.`,
+        );
       }
     }
 
-    if (canonicalParentSessionKey && params.emitCommandHooks === true) {
+    if (canonicalParentSessionKey && parentSessionTarget && emitParentResetHooks) {
       const parentEntry = currentParentSessionEntry;
       const parentAgentId = normalizeAgentId(
-        parentSelectedAgentId ??
-          resolveAgentIdFromSessionKey(canonicalParentSessionKey) ??
-          resolveDefaultAgentId(params.cfg),
+        parentSelectedAgentId ?? resolveAgentIdFromSessionKey(canonicalParentSessionKey) ?? agentId,
       );
       const workspaceDir = resolveAgentWorkspaceDir(params.cfg, parentAgentId);
       if (hasInternalHookListeners("command", "new")) {
         await triggerInternalHook(
           createInternalHookEvent("command", "new", canonicalParentSessionKey, {
+            agentId: parentAgentId,
             sessionEntry: parentEntry,
             previousSessionEntry: parentEntry,
             commandSource: params.commandSource,
             cfg: params.cfg,
+            storePath: parentSessionTarget.storePath,
             workspaceDir,
           }),
         );
       }
-      const parentTarget = resolveGatewaySessionStoreTarget({
-        cfg: params.cfg,
-        key: canonicalParentSessionKey,
-        ...(canonicalParentSessionKey === "global" && parentSelectedAgentId
-          ? { agentId: parentSelectedAgentId }
-          : {}),
-      });
       const { emitGatewayBeforeResetPluginHook } = await loadSessionLifecycleRuntime();
       await emitGatewayBeforeResetPluginHook({
         cfg: params.cfg,
         key: canonicalParentSessionKey,
-        target: parentTarget,
-        storePath: parentTarget.storePath,
+        target: parentSessionTarget,
+        storePath: parentSessionTarget.storePath,
         entry: parentEntry,
         reason: "new",
       });
     }
 
-    const key = explicitTargetKey ?? buildDashboardSessionKey(agentId);
-    const target = resolveGatewaySessionStoreTarget({ cfg: params.cfg, key, agentId });
+    const { creation, ownerAssignment: inheritedSpawnOwner } = resolveSessionCreateInheritance({
+      request: params,
+      parent: { entry: currentParentSessionEntry, target: parentSessionTarget },
+    });
+    const targetRead = await readSessionCreateTarget(
+      { ...params, commitGuard },
+      target,
+      initialTargetEntry?.sessionId,
+      targetLifecycleIdentities,
+      operatorAuthority,
+    );
+    commitGuard?.();
+    if (!targetRead.ok) {
+      return targetRead;
+    }
+    const currentTargetEntry = targetRead.value;
+    const visibilityAdmission = resolveSessionCreateVisibility(
+      params,
+      currentTargetEntry,
+      currentParentSessionEntry,
+    );
+    if (!visibilityAdmission.ok) {
+      return visibilityAdmission;
+    }
+    const permission = prepareSessionCreatePermissionSelection(params, {
+      agentId: target.agentId,
+      existingEntry: currentTargetEntry,
+      creation,
+      operatorAuthority,
+    });
+    if (!permission.ok) {
+      return permission;
+    }
+    assertPermissionDefaultCurrent = permission.assertCurrent;
+    const creationSandbox =
+      creation?.sandbox ?? (creation ? resolveCreatorSandbox(params.cfg, creation) : undefined);
+    const sandboxRequired =
+      currentTargetEntry?.sandbox === "required" || creationSandbox === "required";
+    const forkWorkspace =
+      params.fork === true &&
+      currentParentSessionEntry &&
+      !currentTargetEntry &&
+      parentSessionTarget?.agentId === target.agentId &&
+      !projectId &&
+      !params.spawnedCwd &&
+      !params.sessionRoot &&
+      !params.execNode &&
+      !params.deviceFolder &&
+      !params.prepareLifecycle &&
+      !params.pendingWorktree &&
+      !params.pendingProjectGitUrl
+        ? await prepareSessionForkFilesystemRoot({
+            cfg: params.cfg,
+            parent: currentParentSessionEntry,
+            targetAgentId: target.agentId,
+            sessionKey: target.canonicalKey,
+            sandboxRequired,
+          })
+        : undefined;
+    commitGuard();
+    if (forkWorkspace && !forkWorkspace.ok) {
+      return { ok: false, error: forkWorkspace.error };
+    }
+    const inheritedWorkspace = forkWorkspace?.value;
+    const requestedRoot = normalizeOptionalString(params.spawnedCwd ?? params.sessionRoot);
+    if (sandboxRequired && requestedRoot && !params.execNode) {
+      const root = await prepareSessionCreateFilesystemRoot({
+        cfg: params.cfg,
+        enforceSandboxContainment: true,
+        sandboxRequired,
+        requestedProjectId: projectId,
+        sessionCwd: requestedRoot,
+        sessionKey: target.canonicalKey,
+        targetAgentId: target.agentId,
+      });
+      commitGuard();
+      if (!root.ok) {
+        return { ok: false, error: root.error };
+      }
+    }
+    const modelSelection = prepareSessionCreateModelSelection({
+      cfg: params.cfg,
+      agentId: target.agentId,
+      input:
+        params.catalogTarget ??
+        (params.model ? { model: params.model, agentRuntime: params.agentRuntime } : undefined),
+      parentEntry: currentParentSessionEntry,
+      preparedModelSelection: params.preparedModelSelection?.ref,
+      operatorAuthority,
+    });
+    if (!modelSelection.ok) {
+      return modelSelection;
+    }
+    validateRuntimeSelection = modelSelection.validate;
+    commitGuard?.();
+    onPhase?.("worktree");
+    const preparationResult = params.prepareLifecycle
+      ? await params.prepareLifecycle({
+          agentId: target.agentId,
+          entry: currentTargetEntry,
+          key: target.canonicalKey,
+          storePath: target.storePath,
+          titleModelSelection: modelSelection.selection,
+          projectId,
+          sandboxRequired,
+        })
+      : undefined;
+    if (preparationResult && !preparationResult.ok) {
+      return { ok: false, error: preparationResult.error };
+    }
+    preparedLifecycle = preparationResult?.value;
+    const pendingWorktree = preparedLifecycle?.pendingWorktree ?? params.pendingWorktree;
+    const spawnedCwd = normalizeOptionalString(
+      preparedLifecycle?.spawnedCwd ?? params.spawnedCwd ?? inheritedWorkspace?.spawnedCwd,
+    );
+    const sessionRoot = normalizeOptionalString(
+      preparedLifecycle?.sessionRoot ??
+        params.sessionRoot ??
+        inheritedWorkspace?.sessionRoot ??
+        params.defaultSessionRoot,
+    );
+    const runtimeCwd = spawnedCwd ?? sessionRoot;
+
+    const loadModelCatalog = params.loadGatewayModelCatalogSnapshot;
+    let preparedModelCatalog: ModelCatalogSnapshot | undefined;
+    onPhase?.("snapshot");
+    startStorage?.();
     const created = await createSessionEntryWithTranscript<ErrorShape>(
       {
         agentId: target.agentId,
         sessionKey: target.canonicalKey,
         storePath: target.storePath,
       },
-      async ({ sessionEntries }) => {
-        const patched = await applySessionsPatchToStore({
+      async ({ existingEntry, targetEntry, labelInUse }) => {
+        if (!existingEntry) {
+          const creationError = authorizeGatewaySessionCreation({
+            cfg: params.cfg,
+            agentId: target.agentId,
+            ...(operatorAuthority
+              ? { authority: operatorAuthority }
+              : params.operatorRoleActor
+                ? { actor: params.operatorRoleActor }
+                : { profileId: params.requestingOperatorProfileId }),
+          });
+          if (creationError) {
+            return { ok: false, error: creationError };
+          }
+        }
+        const targetError = validateSessionCreateTarget(
+          target.canonicalKey,
+          existingEntry,
+          authorizedHarnessCreation,
+        );
+        if (targetError) {
+          return targetError;
+        }
+        const freshSessionError = validateFreshSessionConstraints({
+          params,
+          existingEntry,
+          sessionKey: target.canonicalKey,
+          hasWorkspacePreparation: Boolean(pendingProjectGitUrl || pendingWorktree),
+          hasSpawnToolPolicy: Boolean(spawnToolPolicy),
+        });
+        if (freshSessionError) {
+          return freshSessionError;
+        }
+        const visibility = resolveSessionCreateVisibility(
+          params,
+          existingEntry,
+          currentParentSessionEntry,
+        );
+        if (!visibility.ok) {
+          return visibility;
+        }
+        if (!existingEntry && visibility.value) {
+          validateVisibility = () => {
+            const current = resolveSessionCreateVisibility(
+              params,
+              undefined,
+              currentParentSessionEntry,
+            );
+            return current.ok ? undefined : current.error;
+          };
+        }
+        createdNewEntry = existingEntry === undefined;
+        const requestedModel = normalizeOptionalString(params.model);
+        const requestedContextWindow = normalizeOptionalString(params.contextWindow);
+        const requestedThinkingLevel = normalizeOptionalString(params.thinkingLevel);
+        const requestedFastMode = params.fastMode;
+        if (existingEntry?.sessionId && params.allowExistingModelSelection !== true) {
+          const selectionError = await validateExistingSessionCreateSelection(params, {
+            agentId: target.agentId,
+            sessionKey: target.canonicalKey,
+            existingEntry,
+          });
+          if (selectionError) {
+            return { ok: false, error: selectionError };
+          }
+        }
+        const patched = await projectSessionsPatchEntry({
           cfg: params.cfg,
-          store: sessionEntries,
+          existingEntry: targetEntry,
+          isLabelInUse: () => labelInUse,
           storeKey: target.canonicalKey,
           agentId: target.agentId,
-          patch: {
-            key: target.canonicalKey,
-            label: normalizeOptionalString(params.label),
-            model: normalizeOptionalString(params.model),
-          },
-          loadGatewayModelCatalog: params.loadGatewayModelCatalog,
+          recordFullAccessConsent:
+            params.recordFullAccessConsent === true && params.permissionMode === "full",
+          preparedSessionRoot: sessionRoot,
+          preparedAgentRuntime: catalogAgentRuntime,
+          patch: buildSessionCreateSettingsPatch(
+            { ...params, permissionMode: permission.mode },
+            {
+              key: target.canonicalKey,
+              label,
+              model: catalogModel ?? requestedModel,
+              contextWindow: requestedContextWindow,
+              thinkingLevel: requestedThinkingLevel,
+              fastMode: requestedFastMode,
+            },
+          ),
+          loadGatewayModelCatalogSnapshot: loadModelCatalog
+            ? async () => {
+                preparedModelCatalog = await loadModelCatalog();
+                return preparedModelCatalog;
+              }
+            : undefined,
+          authorizedAgentHarnessId: params.authorizedAgentHarnessId,
+          personalModelSelection: params.personalModelSelection,
+          operatorAuthority,
+          preparedModelSelection: params.preparedModelSelection?.ref,
         });
-        const spawnedCwd = normalizeOptionalString(params.spawnedCwd);
-        if (patched.ok && spawnedCwd) {
-          // Session worktrees adopt cwd only during admin-gated creation; public patching stays
-          // restricted to spawned subagent and ACP lineage.
-          patched.entry.spawnedCwd = spawnedCwd;
-          sessionEntries[target.canonicalKey] = patched.entry;
-        }
-        if (!patched.ok || !canonicalParentSessionKey) {
+        if (!patched.ok) {
           return patched;
         }
-        const inheritedSelection = normalizeOptionalString(params.model)
-          ? {}
-          : inheritSessionRuntimeSelection(currentParentSessionEntry);
-        return {
-          ...patched,
-          entry: {
-            ...patched.entry,
-            ...inheritedSelection,
-            parentSessionKey: canonicalParentSessionKey,
-          },
+        const adoptionError = sessionCreatePolicyAdoptionError(
+          existingEntry,
+          patched.entry,
+          params,
+        );
+        if (adoptionError) {
+          return invalidSessionRequest(adoptionError);
+        }
+        const execNode = normalizeOptionalString(params.execNode);
+        const execCwd = normalizeOptionalString(params.execCwd);
+        const initialAgentHarnessId = params.initialEntry
+          ? normalizeOptionalString(params.initialEntry.agentHarnessId)
+          : undefined;
+        const initialColor = params.initialEntry?.color
+          ? normalizeSessionColorValue(params.initialEntry.color)
+          : null;
+        if (params.initialEntry && !initialAgentHarnessId && !authorizedPluginCreation) {
+          return invalidSessionRequest(
+            params.initialEntry?.agentHarnessId !== undefined
+              ? "initial agentHarnessId must be non-empty"
+              : "trusted initial session state requires an authorized owner",
+          );
+        }
+        const catalogResolvedModel = params.catalogTarget
+          ? resolveSessionModelRef(params.cfg, patched.entry, target.agentId)
+          : undefined;
+        const initializedEntry: InternalSessionEntry = {
+          ...patched.entry,
+          ...inheritedWorkspace,
+          ...(createdNewEntry && displayName ? { displayName } : {}),
+          ...(createdNewEntry && params.firstRunWelcome
+            ? { pendingFirstRunWelcome: params.firstRunWelcome }
+            : {}),
+          ...projectSessionCreateSpawnModelSelection({
+            entry: patched.entry,
+            creation: params.creation,
+            requestedModel,
+            createdNewEntry,
+          }),
+          ...(existingEntry === undefined && patched.entry.delivery === undefined
+            ? { delivery: normalizeSessionDeliveryState() }
+            : {}),
+          ...(creation && createdNewEntry
+            ? buildSessionCreationStamp({ ...creation, sandbox: creationSandbox, incognito })
+            : {}),
+          ...(createdNewEntry && inheritedSpawnOwner ? { owner: inheritedSpawnOwner } : {}),
+          ...(visibility.value && createdNewEntry ? { visibility: visibility.value } : {}),
+          ...projectPreparedSessionWorkspace(existingEntry, {
+            projectId,
+            pendingProjectGitUrl,
+            pendingWorktree,
+            spawnedCwd,
+            preparedLifecycle,
+          }),
+          ...(catalogResolvedModel && catalogAgentRuntime
+            ? {
+                providerOverride: catalogResolvedModel.provider,
+                modelOverride: catalogResolvedModel.model,
+                modelOverrideSource: "user" as const,
+                modelOverrideRouteResolution: "resolved" as const,
+                agentRuntimeOverride: catalogAgentRuntime,
+                modelSelectionLocked: true,
+                pluginOwnerId: catalogPluginOwnerId,
+              }
+            : {}),
+          ...(params.deviceFolder ? { deviceFolder: { ...params.deviceFolder } } : {}),
+          ...(execNode ? { execHost: "node", execNode, ...(execCwd ? { execCwd } : {}) } : {}),
+          ...(createdNewEntry &&
+          params.armSessionDiffBaselineCapture &&
+          !execNode &&
+          !params.deviceFolder
+            ? {
+                sessionDiffBaselineCapture: createSessionDiffBaselineCaptureClaim(),
+              }
+            : {}),
+          ...(initialAgentHarnessId ? { agentHarnessId: initialAgentHarnessId } : {}),
+          ...(initialColor ? { color: initialColor } : {}),
+          ...(createdNewEntry && params.authorizedPluginId && !params.catalogTarget
+            ? { pluginOwnerId: params.authorizedPluginId }
+            : {}),
+          ...(authorizedPluginCreation && params.initialEntry?.providerOverride
+            ? { providerOverride: params.initialEntry.providerOverride }
+            : {}),
+          ...(authorizedPluginCreation && params.initialEntry?.modelOverride
+            ? { modelOverride: params.initialEntry.modelOverride }
+            : {}),
+          ...(authorizedPluginCreation && params.initialEntry?.modelOverrideRouteResolution
+            ? { modelOverrideRouteResolution: params.initialEntry.modelOverrideRouteResolution }
+            : {}),
+          ...(authorizedPluginCreation && params.initialEntry?.cliSessionBindings
+            ? { cliSessionBindings: structuredClone(params.initialEntry.cliSessionBindings) }
+            : {}),
+          ...projectPendingSessionInitialization(params),
+          ...(params.initialEntry?.modelSelectionLocked === true
+            ? { modelSelectionLocked: true }
+            : {}),
+          ...(params.initialEntry?.pluginExtensions !== undefined
+            ? { pluginExtensions: structuredClone(params.initialEntry.pluginExtensions) }
+            : {}),
+          ...(createdNewEntry && params.initialCatalogContinuation
+            ? {
+                pluginExtensions: {
+                  ...params.initialEntry?.pluginExtensions,
+                  [params.initialCatalogContinuation.catalogId]: {
+                    catalogContinuation: structuredClone(params.initialCatalogContinuation),
+                  },
+                },
+              }
+            : {}),
+          ...(existingEntry === undefined ? { spawnDepth: params.spawnDepth ?? 0 } : {}),
+          ...(existingEntry === undefined ? spawnToolPolicy : {}),
+          ...(existingEntry === undefined && incognito ? { incognito: true as const } : {}),
         };
+        const explicitParentSessionKey =
+          canonicalParentSessionKey ?? normalizeOptionalString(initializedEntry.parentSessionKey);
+        const newStandaloneRoot = createdNewEntry && standaloneRoot && !explicitParentSessionKey;
+        const entry: InternalSessionEntry = {
+          ...initializedEntry,
+          ...inheritSessionCreateParentFields({
+            parent: currentParentSessionEntry,
+            overrides: params,
+            newExplicitChild: createdNewEntry && Boolean(canonicalParentSessionKey),
+            newStandaloneRoot,
+            newOperatorRoot: newStandaloneRoot && creation?.via === "operator",
+            selectedModel: initializedEntry.modelOverride,
+          }),
+          ...buildSessionParentLink({
+            parentSessionKey: explicitParentSessionKey,
+            parent: canonicalParentSessionKey ? currentParentSessionEntry : undefined,
+            captureSpawnAuthority:
+              createdNewEntry && params.creation?.via === "spawn" && Boolean(spawnToolPolicy),
+            requesterSenderIsOwner: params.creation?.requesterSenderIsOwner,
+          }),
+        };
+        let validateAccountModel: (() => ErrorShape | undefined) | undefined;
+        if (params.fork !== true) {
+          if (createdNewEntry && !entry.authProfileOverride && personalAccountDefaults) {
+            const account = await prepareSessionCreateDefaultAccount({
+              cfg: params.cfg,
+              agentId: target.agentId,
+              entry,
+              defaults: personalAccountDefaults,
+              operatorAuthority,
+              resetToDefault: params.model === undefined && !params.catalogTarget,
+              assertCurrent: commitGuard,
+            });
+            if (!account.ok) {
+              return account;
+            }
+            validateAccountModel = account.validate;
+            validateRuntimeSelection = account.validate;
+            commitGuard?.();
+            if (account.profileId) {
+              entry.authProfileOverride = account.profileId;
+              entry.authProfileOverrideSource = "user-link";
+              delete entry.authProfileOverrideCompactionCount;
+            }
+          }
+        }
+        const validateSelection = createSessionAccessProgramValidation({
+          operatorAuthority,
+          entry,
+          validateModelSelection:
+            validateAccountModel ?? patched.validateModelSelection ?? modelSelection.validate,
+        });
+        const runtimeSelection = await prepareSessionCreateRuntimeSelection({
+          request: params,
+          operatorAuthority,
+          agentId: target.agentId,
+          sessionKey: target.canonicalKey,
+          storePath: target.storePath,
+          existingEntry,
+          entry,
+          catalog: preparedModelCatalog,
+          validateModelSelection: validateSelection,
+        });
+        if (!runtimeSelection.ok) {
+          return runtimeSelection;
+        }
+        releaseRuntimeSelection?.();
+        releaseRuntimeSelection = runtimeSelection.release;
+        validateRuntimeSelection = runtimeSelection.validate;
+        if (params.childSessionPublication) {
+          params.childSessionPublication.claim({
+            sessionKey: target.canonicalKey,
+            entry,
+            parentSessionKey: canonicalParentSessionKey,
+            parent: currentParentSessionEntry,
+            isNew: createdNewEntry,
+            fork: params.fork,
+          });
+          entry.publicShare = prepareSessionPublicShareGrant(entry, target.canonicalKey);
+        }
+        if (params.fork !== true) {
+          const prepared = withInitialSessionTranscript(patched, entry, params, {
+            cwd: runtimeCwd,
+            isNew: createdNewEntry,
+          });
+          if (params.beforeCreateCommit) {
+            await params.beforeCreateCommit(prepared.entry, createdNewEntry);
+          }
+          return prepared;
+        }
+        if (!canonicalParentSessionKey || !currentParentSessionEntry || !parentSessionTarget) {
+          return unavailableSessionRequest("failed to resolve parent session for fork");
+        }
+        const forkResult = await prepareGatewaySessionFork({
+          request: params,
+          target,
+          entry,
+          existingEntry,
+          parent: { entry: currentParentSessionEntry, target: parentSessionTarget },
+          commitGuard,
+          withCommit: preparedLifecycle?.withCommit,
+          creationOperation,
+        });
+        return forkResult.ok ? { ...patched, ...forkResult } : forkResult;
       },
-    );
+      {
+        onPhase,
+        ...(params.initialCatalogContinuation && params.atomicInitialization
+          ? { certifyNotCommitted: true as const }
+          : {}),
+        creationOperation: params.creationOperation,
+        label: creation?.via === "spawn" && creation.unclaimedLabel ? undefined : label,
+        ...(params.initialEntry
+          ? {
+              activeSessionKey: target.canonicalKey,
+              requireWriteSuccess: true,
+            }
+          : {}),
+        commitGuard,
+        followRegistration,
+        ...(bindPreparedCreation || params.bindSharingCreation
+          ? {
+              bindCreation: (operation) => {
+                commitGuard?.();
+                bindPreparedCreation?.(operation);
+                params.bindSharingCreation?.(operation);
+                creationOperation = operation;
+              },
+            }
+          : {}),
+        ...(preparedLifecycle?.withCommit ? { withCommit: preparedLifecycle.withCommit } : {}),
+        ...(inheritedSpawnOwner
+          ? {
+              resolveOwnerAssignment: () => (createdNewEntry ? inheritedSpawnOwner : undefined),
+            }
+          : {}),
+        afterCommitted: params.afterSessionCommitted,
+        onLifecycleCommitted: (entry) => {
+          lifecyclePreparationCommitted = true;
+          createdTargetCommitted = true;
+          if (createdNewEntry && params.atomicInitialization) {
+            atomicTarget = {
+              session: {
+                key: target.canonicalKey,
+                agentId: target.agentId,
+                storePath: target.storePath,
+                entry: projectPublicSessionEntry(entry),
+                isNew: true,
+              },
+              expectedEntry: structuredClone(entry),
+            };
+          }
+          onPhase?.("publication");
+          if (createdNewEntry) {
+            params.onCreatedSessionCommitted?.({
+              key: target.canonicalKey,
+              agentId: target.agentId,
+              storePath: target.storePath,
+              entry,
+              isNew: true,
+            });
+          }
+        },
+        ...(runtimeCwd ? { cwd: runtimeCwd } : {}),
+      },
+    ).catch((error: unknown) => {
+      if (error instanceof Error && error.name === "SessionLabelConflictError") {
+        return { ...invalidSessionRequest(error.message), phase: "entry" as const };
+      }
+      throw error;
+    });
     if (!created.ok) {
-      return {
-        ok: false,
-        error:
-          created.phase === "transcript"
-            ? errorShape(
-                ErrorCodes.UNAVAILABLE,
-                `failed to create session transcript: ${created.error}`,
-              )
-            : created.error,
-      };
+      const failure = sessionCreationFailure(created);
+      return params.initialCatalogContinuation && params.atomicInitialization
+        ? { ...failure, initializationNotCommitted: true }
+        : failure;
     }
-
+    onPhase?.("effects");
     createdContext = {
       key: target.canonicalKey,
       agentId: target.agentId,
-      entry: created.entry,
+      entry: projectPublicSessionEntry(created.entry),
       storePath: target.storePath,
+      isNew: createdNewEntry,
     };
-
-    if (canonicalParentSessionKey && params.emitCommandHooks === true) {
-      const parentEntry = currentParentSessionEntry;
-      const parentTarget = resolveGatewaySessionStoreTarget({
+    if (!createdNewEntry && (params.agentRuntime !== undefined || params.model !== undefined)) {
+      refreshSessionPatchQueuedSelection({
         cfg: params.cfg,
-        key: canonicalParentSessionKey,
-        ...(canonicalParentSessionKey === "global" && parentSelectedAgentId
-          ? { agentId: parentSelectedAgentId }
-          : {}),
+        entry: created.entry,
+        patch: { key: target.canonicalKey, agentRuntime: params.agentRuntime, model: params.model },
+        target: lifecycle.child,
+        agentId: target.agentId,
+        catalog: preparedModelCatalog?.entries,
       });
+    }
+    if (createdNewEntry) {
+      await recordSessionCreated(params.cfg, {
+        sessionKey: createdContext.key,
+        agentId: createdContext.agentId,
+        entry: createdContext.entry,
+      });
+    }
+
+    if (canonicalParentSessionKey && parentSessionTarget && params.emitCommandHooks === true) {
+      const parentEntry = currentParentSessionEntry;
       const { emitGatewaySessionEndPluginHook, emitGatewaySessionStartPluginHook } =
         await loadSessionLifecycleRuntime();
-      emitGatewaySessionEndPluginHook({
-        cfg: params.cfg,
-        sessionKey: canonicalParentSessionKey,
-        sessionId: parentEntry?.sessionId,
-        storePath: parentTarget.storePath,
-        sessionFile: parentEntry?.sessionFile,
-        agentId: parentTarget.agentId,
-        reason: "new",
-        nextSessionId: created.entry.sessionId,
-        nextSessionKey: target.canonicalKey,
-      });
+      if (params.succeedsParent !== false) {
+        emitGatewaySessionEndPluginHook({
+          cfg: params.cfg,
+          sessionKey: canonicalParentSessionKey,
+          sessionId: parentEntry?.sessionId,
+          storePath: parentSessionTarget.storePath,
+          sessionFile: canonicalParentSessionKey,
+          agentId: parentSessionTarget.agentId,
+          reason: "new",
+          nextSessionId: created.entry.sessionId,
+          nextSessionKey: target.canonicalKey,
+        });
+      }
       emitGatewaySessionStartPluginHook({
-        cfg: params.cfg,
         sessionKey: target.canonicalKey,
         sessionId: created.entry.sessionId,
         resumedFrom: parentEntry?.sessionId,
         storePath: target.storePath,
-        sessionFile: created.entry.sessionFile,
+        sessionFile: target.canonicalKey,
         agentId: target.agentId,
       });
     }
+
+    const selectedModel = resolveSessionModelRef(params.cfg, created.entry, target.agentId);
 
     return {
       ok: true,
       key: target.canonicalKey,
       agentId: target.agentId,
-      entry: created.entry,
+      entry: projectPublicSessionEntry(created.entry),
+      resolved: {
+        modelProvider: selectedModel?.provider,
+        model: selectedModel?.model,
+      },
       resetExisting: false,
     };
   };
 
-  if (
-    canonicalParentSessionKey &&
-    parentSessionEntry?.sessionId &&
-    params.emitCommandHooks === true
-  ) {
-    const parentTarget = resolveGatewaySessionStoreTarget({
-      cfg: params.cfg,
-      key: canonicalParentSessionKey,
-      ...(canonicalParentSessionKey === "global" && parentSelectedAgentId
-        ? { agentId: parentSelectedAgentId }
-        : {}),
-    });
-    const result = await runExclusiveSessionLifecycleMutation({
-      scope: parentTarget.storePath,
-      identities: [canonicalParentSessionKey, parentSessionEntry.sessionId],
+  const targetLifecycleIdentities = [
+    target.canonicalKey,
+    ...target.storeKeys,
+    ...(requestedKey ? [requestedKey] : []),
+    ...(initialTargetEntry?.sessionId ? [initialTargetEntry.sessionId] : []),
+  ];
+  const lifecycle = buildSessionCreateLifecycleTargets({
+    target,
+    targetSessionId: initialTargetEntry?.sessionId,
+    targetLifecycleIdentities,
+    canonicalParentSessionKey,
+    parentSessionEntry,
+    parentSessionTarget,
+    holdParentLifecycle,
+  });
+  onPhase?.("lifecycleAdmission");
+  try {
+    const result = await runSessionMutation({
+      diagnosticLabel: "create",
+      policy: "allow-live",
+      targets: lifecycle.targets,
       run: createChildSession,
+      finalize: async () => {
+        if (!lifecyclePreparationCommitted) {
+          await rollbackGatewaySessionPreparation({
+            prepared: preparedLifecycle,
+            onError: params.onLifecycleCleanupError,
+          });
+        }
+      },
     });
-    if (result.ok && !result.resetExisting && createdContext) {
-      await params.afterCreate?.(createdContext);
+    if (!result.ok) {
+      return result;
     }
-    return result;
+    onPhase?.("initialTurn");
+    return await completeGatewaySessionCreation(
+      params,
+      result,
+      createdContext,
+      commitGuard,
+      atomicTarget?.expectedEntry,
+    );
+  } catch (error) {
+    if (atomicTarget) {
+      return rollbackAtomicGatewaySessionCreation(
+        atomicTarget.session,
+        atomicTarget.expectedEntry,
+        error,
+      );
+    }
+    throw error;
+  } finally {
+    releaseRuntimeSelection?.();
   }
-  const result = await createChildSession();
-  if (result.ok && !result.resetExisting && createdContext) {
-    await params.afterCreate?.(createdContext);
-  }
-  return result;
 }

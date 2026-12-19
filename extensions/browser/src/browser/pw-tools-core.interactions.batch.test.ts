@@ -1,39 +1,81 @@
-// Browser tests cover pw tools core.interactions.batch plugin behavior.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { SsrFBlockedError } from "openclaw/plugin-sdk/security-runtime";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BrowserActRequest } from "./client-actions.types.js";
+import {
+  BrowserObservedDialogBlockedError,
+  isBrowserObservedDialogBlockedError,
+} from "./pw-session-contracts.js";
+import { isPolicyDenyNavigationError } from "./pw-session-navigation.js";
 
-let page: {
-  evaluate: ReturnType<typeof vi.fn>;
-  url: ReturnType<typeof vi.fn>;
-} | null = null;
+function createPage() {
+  let currentUrl = "https://example.com";
+  let closed = false;
+  const events = new EventEmitter();
+  const mainFrame = { url: () => currentUrl };
+  return {
+    page: {
+      evaluate: vi.fn(async () => {}),
+      isClosed: vi.fn(() => closed),
+      keyboard: { press: vi.fn(async () => {}), insertText: vi.fn(async () => {}) },
+      mainFrame: vi.fn(() => mainFrame),
+      mouse: { click: vi.fn(async () => {}), up: vi.fn(async () => {}) },
+      on: vi.fn(events.on.bind(events)),
+      off: vi.fn(events.off.bind(events)),
+      url: vi.fn(() => currentUrl),
+    },
+    setPageUrl: (url: string) => {
+      currentUrl = url;
+      events.emit("framenavigated", mainFrame);
+    },
+    setPageClosed: (value: boolean) => {
+      closed = value;
+    },
+  };
+}
+let { page, setPageUrl, setPageClosed } = createPage();
+const locator = {
+  click: vi.fn(async () => {}),
+  dragTo: vi.fn(async () => {}),
+  fill: vi.fn(async () => {}),
+  hover: vi.fn(async () => {}),
+  press: vi.fn(async () => {}),
+  scrollIntoViewIfNeeded: vi.fn(async () => {}),
+  selectOption: vi.fn(async () => {}),
+  setChecked: vi.fn(async () => {}),
+};
 
-const getPageForTargetId = vi.fn(async () => {
-  if (!page) {
-    throw new Error("test: page not set");
-  }
-  return page;
+const session = await vi.hoisted(async () => {
+  const { createGuardSession } = await import("./pw-tools-core.guard-test-support.js");
+  return createGuardSession(
+    () => page,
+    () => locator,
+  );
 });
-const ensurePageState = vi.fn(() => {});
-const assertPageNavigationCompletedSafely = vi.fn(async () => {});
-const forceDisconnectPlaywrightForTarget = vi.fn(async () => {});
-const isBrowserObservedDialogBlockedError = vi.fn(() => false);
-const markObservedDialogsHandledRemotelyForPage = vi.fn(() => ({}));
-const refLocator = vi.fn(() => {
-  throw new Error("test: refLocator should not be called");
-});
-const restoreRoleRefsForTarget = vi.fn(() => {});
+const { assertPageNavigationCompletedSafely, withPageNavigationRequestGuard } = session;
 
 const closePageViaPlaywright = vi.fn(async () => {});
 const resizeViewportViaPlaywright = vi.fn(async () => {});
+const drainDownloads = vi.fn(async () => undefined);
+const disposeDownloads = vi.fn();
+const cleanupDialogAbort = vi.fn();
 
+// mock-isolation: Exercise synthetic page actions without connecting to a live browser session.
 vi.mock("./pw-session.js", () => ({
-  assertPageNavigationCompletedSafely,
-  ensurePageState,
-  forceDisconnectPlaywrightForTarget,
-  getPageForTargetId,
+  ...session,
+  beginActionDownloadCaptureOnPage: vi.fn(() => ({
+    drain: drainDownloads,
+    dispose: disposeDownloads,
+  })),
+  createObservedDialogAbortSignalForPage: vi.fn(
+    ({ parentSignal }: { parentSignal?: AbortSignal }) => ({
+      signal: parentSignal ?? new AbortController().signal,
+      cleanup: cleanupDialogAbort,
+    }),
+  ),
+  ensurePageState: vi.fn(() => {}),
   isBrowserObservedDialogBlockedError,
-  markObservedDialogsHandledRemotelyForPage,
-  refLocator,
-  restoreRoleRefsForTarget,
+  isPolicyDenyNavigationError,
 }));
 
 vi.mock("./pw-tools-core.snapshot.js", () => ({
@@ -41,60 +83,249 @@ vi.mock("./pw-tools-core.snapshot.js", () => ({
   resizeViewportViaPlaywright,
 }));
 
-const { batchViaPlaywright } = await import("./pw-tools-core.interactions.js");
+vi.mock("./pw-session-connection.js", () => ({
+  pageTargetInfo: vi.fn(async () => ({ targetId: "tab-1" })),
+}));
 
-function firstEvaluateCall(): [unknown, { fnSource?: string; timeoutMs?: number }] {
-  if (!page) {
-    throw new Error("expected test page");
-  }
-  const [call] = page.evaluate.mock.calls;
-  if (!call) {
-    throw new Error("expected page.evaluate call");
-  }
-  return call as [unknown, { fnSource?: string; timeoutMs?: number }];
+const { executeActViaPlaywright } = await import("./pw-tools-core.interactions.execution.js");
+
+const target = { cdpPolicy: {}, cdpUrl: "http://127.0.0.1:9222", targetId: "tab-1" };
+const click = { kind: "click", ref: "1" } as const;
+const hover = { kind: "hover", ref: "2" } as const;
+const type = { kind: "type", ref: "1", text: "value" } as const;
+const press = { kind: "press", key: "Enter" } as const;
+const proxyPolicy = {
+  ssrfPolicy: { dangerouslyAllowPrivateNetwork: false },
+  browserProxyMode: "explicit-browser-proxy",
+} as const;
+function nested(actions: BrowserActRequest[]): BrowserActRequest {
+  return { kind: "batch", actions, stopOnError: false };
+}
+function batch(
+  actions: BrowserActRequest[],
+  {
+    stopOnError,
+    ...options
+  }: Omit<Parameters<typeof executeActViaPlaywright>[0], "cdpUrl" | "action" | "cdpPolicy"> & {
+    stopOnError?: boolean;
+  } = {},
+) {
+  return executeActViaPlaywright({
+    ...target,
+    ...options,
+    action: { kind: "batch", actions, stopOnError },
+  });
 }
 
-describe("batchViaPlaywright", () => {
+describe("executeActViaPlaywright batches", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    page = {
-      evaluate: vi.fn(async () => "ok"),
-      url: vi.fn(() => "about:blank"),
-    };
+    ({ page, setPageUrl, setPageClosed } = createPage());
+    for (const mock of Object.values(locator)) {
+      mock.mockReset();
+    }
+    closePageViaPlaywright.mockImplementation(async () => setPageClosed(true));
   });
 
-  it("propagates evaluate timeouts through batched execution", async () => {
-    const result = await batchViaPlaywright({
-      cdpUrl: "http://127.0.0.1:9222",
-      targetId: "tab-1",
-      evaluateEnabled: true,
-      actions: [{ kind: "evaluate", fn: "() => 1", timeoutMs: 5000 }],
+  afterEach(() => {
+    expect(drainDownloads).toHaveBeenCalledOnce();
+    expect(disposeDownloads).toHaveBeenCalledOnce();
+    expect(cleanupDialogAbort).toHaveBeenCalledOnce();
+  });
+
+  it("releases a failed drag before the next action without hiding its error", async () => {
+    let pressed = false;
+    locator.dragTo.mockImplementationOnce(async () => {
+      pressed = true;
+      throw new Error("drop target disappeared");
+    });
+    page.mouse.up.mockImplementationOnce(async () => {
+      pressed = false;
+    });
+    locator.hover.mockImplementationOnce(async () => {
+      if (pressed) {
+        throw new Error("still dragging");
+      }
     });
 
-    expect(result).toEqual({ results: [{ ok: true }] });
-    const [evaluateFn, evaluateOptions] = firstEvaluateCall();
-    expect(typeof evaluateFn).toBe("function");
-    expect(evaluateOptions?.fnSource).toBe("() => 1");
-    expect(evaluateOptions?.timeoutMs).toBe(4500);
+    const result = await batch([{ kind: "drag", startRef: "1", endRef: "2" }, hover], {
+      stopOnError: false,
+    });
+
+    expect(result.results).toEqual([{ ok: false, error: "drop target disappeared" }, { ok: true }]);
+  });
+
+  it("does not expose pasted text when native insertion fails", async () => {
+    const text = "synthetic-password-paste";
+    page.keyboard.insertText.mockRejectedValueOnce(new Error(`Insert "${text}" failed`));
+    const result = await batch([{ kind: "insertText", text }]);
+    expect(result.results).toEqual([
+      {
+        ok: false,
+        error: "Unable to paste text into the browser. Focus an editable field and try again.",
+      },
+    ]);
+    expect(page.keyboard.insertText).toHaveBeenCalledWith(text);
+    expect(JSON.stringify(result)).not.toContain(text);
+  });
+
+  it("aborts when a navigation commits after an action settles but before the next dispatch", async () => {
+    let closedChecks = 0;
+    page.isClosed.mockImplementation(() => {
+      closedChecks += 1;
+      if (closedChecks === 2) {
+        setPageUrl("https://example.com/late");
+      }
+      return false;
+    });
+
+    const result = await batch([click, hover]);
+
+    expect(result).toEqual({
+      targetId: "tab-1",
+      results: [{ ok: true, navigated: true, url: "https://example.com/late" }],
+      aborted: {
+        reason: "navigation",
+        afterAction: 1,
+        url: "https://example.com/late",
+        skipped: 1,
+      },
+    });
+    expect(locator.hover).not.toHaveBeenCalled();
   });
 
   it("supports resize and close inside a batch", async () => {
-    const result = await batchViaPlaywright({
-      cdpUrl: "http://127.0.0.1:9222",
-      targetId: "tab-1",
-      actions: [{ kind: "resize", width: 800, height: 600 }, { kind: "close" }],
-    });
+    const result = await batch([{ kind: "resize", width: 800, height: 600 }, { kind: "close" }]);
 
-    expect(result).toEqual({ results: [{ ok: true }, { ok: true }] });
+    expect(result).toEqual({ targetId: "tab-1", results: [{ ok: true }, { ok: true }] });
     expect(resizeViewportViaPlaywright).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:9222",
-      targetId: "tab-1",
+      ...target,
       width: 800,
       height: 600,
+      signal: expect.any(AbortSignal),
     });
-    expect(closePageViaPlaywright).toHaveBeenCalledWith({
-      cdpUrl: "http://127.0.0.1:9222",
+    expect(closePageViaPlaywright).toHaveBeenCalledWith(target);
+  });
+
+  it.each([
+    { kind: "scrollIntoView", ref: "1" },
+    { kind: "drag", startRef: "1", endRef: "2" },
+    { kind: "clickCoords", x: 10, y: 20 },
+    { kind: "insertText", text: "  pasted 🦞\n" },
+    { kind: "select", ref: "1", values: ["one"] },
+    { kind: "fill", fields: [{ ref: "1", type: "text", value: "value" }] },
+    { kind: "evaluate", fn: "() => true" },
+    { kind: "batch", actions: [click] },
+  ] satisfies BrowserActRequest[])(
+    "guards batched $kind document requests with the proxy policy",
+    async (action) => {
+      const result = await batch([action], {
+        evaluateEnabled: true,
+        ...proxyPolicy,
+      });
+
+      expect(result).toEqual({ targetId: "tab-1", results: [{ ok: true }] });
+      const guard = { page, signal: expect.any(AbortSignal), ...proxyPolicy };
+      expect(withPageNavigationRequestGuard).toHaveBeenCalledWith({
+        ...guard,
+        action: expect.any(Function),
+        onPolicyCheckStarted: expect.any(Function),
+        onPolicyDenied: expect.any(Function),
+      });
+      expect(assertPageNavigationCompletedSafely).toHaveBeenLastCalledWith({
+        cdpUrl: target.cdpUrl,
+        targetId: target.targetId,
+        ...guard,
+        response: null,
+      });
+    },
+  );
+
+  it.each([false, true])("reports the first nested failure (multiple=%s)", async (multiple) => {
+    const error = multiple ? "first failure" : "not editable";
+    locator.fill.mockRejectedValueOnce(new Error(error));
+    if (multiple) {
+      locator.hover.mockRejectedValueOnce(new Error("second failure"));
+    }
+    const actions = nested([type, hover, ...(multiple ? [{ ...press, delayMs: 0 }] : [])]);
+    const result = await batch([actions, ...(!multiple ? [press] : [])]);
+    expect(result).toEqual({
       targetId: "tab-1",
+      results: [{ ok: false, error }],
+    });
+    expect(locator.hover).toHaveBeenCalledOnce();
+    if (multiple) {
+      expect(page.keyboard.press).toHaveBeenCalledExactlyOnceWith("Enter", { delay: 0 });
+    } else {
+      expect(page.keyboard.press).not.toHaveBeenCalled();
+    }
+  });
+
+  it("preserves failure and aborts after a same-URL reload", async () => {
+    locator.click.mockImplementationOnce(async () => {
+      setPageUrl("https://example.com");
+      throw new Error("action failed");
+    });
+    const result = await batch([click, press], { stopOnError: false });
+    expect(result).toEqual({
+      targetId: "tab-1",
+      results: [{ ok: false, error: "action failed", navigated: true, url: "https://example.com" }],
+      aborted: { reason: "navigation", afterAction: 1, url: "https://example.com", skipped: 1 },
+    });
+    expect(locator.hover).not.toHaveBeenCalled();
+    expect(page.keyboard.press).not.toHaveBeenCalled();
+    expect(page.off).toHaveBeenCalledWith("framenavigated", expect.any(Function));
+  });
+
+  it.each([
+    new SsrFBlockedError("browser navigation blocked by policy"),
+    new BrowserObservedDialogBlockedError({ dialogs: { pending: [], recent: [] } }),
+  ])("stops permissive nested batches on $name", async (error) => {
+    locator.fill.mockRejectedValueOnce(error);
+
+    const result = batch([nested([type, hover]), press], { stopOnError: false });
+    if (error instanceof BrowserObservedDialogBlockedError) {
+      await expect(result).resolves.toEqual({
+        targetId: "tab-1",
+        blockedByDialog: true,
+        browserState: error.browserState,
+      });
+    } else {
+      await expect(result).rejects.toBe(error);
+    }
+    expect(locator.hover).not.toHaveBeenCalled();
+    expect(page.keyboard.press).not.toHaveBeenCalled();
+  });
+
+  it("filters retained dialog details from an interrupted action", async () => {
+    const permitted = {
+      id: "d1",
+      type: "alert",
+      message: "allowed dialog",
+      openedAt: "1",
+      observationSource: ["https://93.184.215.14"],
+    };
+    const blocked = {
+      id: "d2",
+      type: "alert",
+      message: "denied dialog",
+      openedAt: "2",
+      observationSource: ["http://127.0.0.1:8080"],
+    };
+    locator.fill.mockRejectedValueOnce(
+      new BrowserObservedDialogBlockedError({
+        dialogs: { pending: [blocked], recent: [permitted] },
+      }),
+    );
+    expect(await batch([type], { ssrfPolicy: {} })).toEqual({
+      targetId: "tab-1",
+      blockedByDialog: true,
+      browserState: {
+        dialogs: {
+          pending: [],
+          recent: [{ id: "d1", type: "alert", message: "allowed dialog", openedAt: "1" }],
+        },
+      },
     });
   });
 });

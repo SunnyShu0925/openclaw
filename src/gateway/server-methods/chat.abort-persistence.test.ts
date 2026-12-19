@@ -1,191 +1,294 @@
-/**
- * Tests persistence effects when chat abort requests complete.
- */
-import fs from "node:fs/promises";
 import path from "node:path";
-import { CURRENT_SESSION_VERSION } from "openclaw/plugin-sdk/agent-sessions";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { cleanupTempDirs, makeTempDir } from "../../../test/helpers/temp-dir.js";
-import { onAgentEvent, resetAgentEventsForTest } from "../../infra/agent-events.js";
+import { makeUserMessage } from "../../../test/helpers/user-message.js";
+import { formatSqliteSessionFileMarker } from "../../config/sessions/legacy-sqlite-marker.js";
 import {
-  createActiveRun,
-  createChatAbortContext,
+  appendTranscriptMessageSync,
+  loadTranscriptEvents,
+  replaceSessionEntry,
+} from "../../config/sessions/session-accessor.js";
+import { onAgentEvent, resetAgentEventsForTest } from "../../infra/agent-events.js";
+import type { RpcSourceRef } from "../../sessions/session-controller.rpc-sources.js";
+import { rpcSourceTesting } from "../../sessions/session-lifecycle-admission.test-support.js";
+import { createCanonicalAgentConfigFixture } from "../../test-utils/config-roster.js";
+import { useSessionStoreTempDirs } from "../../test-utils/session-state-cleanup.js";
+import * as sessionUtils from "../session-utils.js";
+import { handleChatAbortRequest } from "./chat-abort-handler.js";
+import {
+  captureAbortedPartial,
+  prepareChatAbortSessionSnapshot,
+  persistAbortedPartials,
+} from "./chat-transcript-persistence.runtime.js";
+import {
+  collectMessagesWithIdempotencyKey,
+  findMessageWithIdempotencyKey,
+  collectAssistantRowsWithText,
+  expectRecord,
+  expectAbortPayload,
+  expectAbortPayloadContainsRunIds,
+  requireLastRespondCall,
+  expectPersistedAbortMessage,
+  type TranscriptLine,
+} from "./chat.abort-persistence.test-helpers.js";
+import {
+  armTestProducer,
+  createAbortTestRunState,
+  createActiveRun as createUnscopedRun,
+  createChatAbortContext as createUnarmedContext,
   invokeChatAbortHandler,
 } from "./chat.abort.test-helpers.js";
 
-type TranscriptLine = {
-  message?: Record<string, unknown>;
-};
-
 const sessionEntryState = vi.hoisted(() => ({
   transcriptPath: "",
+  storePath: "",
   sessionId: "",
   hasEntry: true,
+  lifecycleRevision: undefined as string | undefined,
   canonicalKey: "main",
   cfg: {} as Record<string, unknown>,
-  loadCalls: [] as Array<{ sessionKey: string; opts?: { agentId?: string } }>,
 }));
+
+function createActiveRun(...[sessionKey, options]: Parameters<typeof createUnscopedRun>) {
+  return createUnscopedRun(sessionKey, {
+    ...(sessionKey === "main" ? { agentId: "main" } : {}),
+    storeScope: sessionEntryState.storePath || "/synthetic/chat-abort-persistence/sessions.db",
+    ...options,
+  });
+}
+
+const armedRuns = new WeakMap<object, RpcSourceRef[]>();
+function createChatAbortContext(overrides: Parameters<typeof createUnarmedContext>[0] = {}) {
+  const context = createUnarmedContext(overrides);
+  const started = [...(overrides.sources ?? [])].filter(([, entry]) => entry.input.claim);
+  for (const [runId, entry] of started) {
+    armTestProducer(context, runId, entry);
+  }
+  armedRuns.set(
+    context,
+    started.map(([, entry]) => entry),
+  );
+  return context;
+}
+
+async function settleSaves(context: object) {
+  await Promise.all(
+    (armedRuns.get(context) ?? []).flatMap((entry) => entry.adapter.abortedPartialSave ?? []),
+  );
+}
+
+function loadAbortSessionFixture(opts?: { agentId?: string }) {
+  return {
+    cfg: sessionEntryState.cfg,
+    agentId: opts?.agentId ?? "main",
+    storePath: sessionEntryState.storePath,
+    entry: sessionEntryState.hasEntry
+      ? {
+          sessionId: sessionEntryState.sessionId,
+          lifecycleRevision: sessionEntryState.lifecycleRevision,
+          sessionFile: sessionEntryState.transcriptPath,
+        }
+      : undefined,
+    canonicalKey: sessionEntryState.canonicalKey,
+  };
+}
 
 vi.mock("../session-utils.js", async () => {
   const original =
     await vi.importActual<typeof import("../session-utils.js")>("../session-utils.js");
   return {
     ...original,
-    loadSessionEntry: (sessionKey: string, opts?: { agentId?: string }) => {
-      sessionEntryState.loadCalls.push({ sessionKey, opts });
-      return {
-        cfg: sessionEntryState.cfg,
-        storePath: path.join(path.dirname(sessionEntryState.transcriptPath), "sessions.json"),
-        entry: sessionEntryState.hasEntry
-          ? {
-              sessionId: sessionEntryState.sessionId,
-              sessionFile: sessionEntryState.transcriptPath,
-            }
-          : undefined,
-        canonicalKey: sessionEntryState.canonicalKey,
-      };
-    },
+    loadGatewaySessionEntryReadOnlyInWorker: async (params: { key: string; agentId?: string }) =>
+      loadAbortSessionFixture({ agentId: params.agentId }),
   };
 });
 
-const { chatHandlers } = await import("./chat.js");
+const { handleDirectExternalChatSend } = await import("./chat-send-external-entry.js");
 
-async function writeTranscriptHeader(transcriptPath: string, sessionId: string) {
-  const header = {
-    type: "session",
-    version: CURRENT_SESSION_VERSION,
-    id: sessionId,
-    timestamp: new Date(0).toISOString(),
-    cwd: "/tmp",
-  };
-  await fs.writeFile(transcriptPath, `${JSON.stringify(header)}\n`, "utf-8");
+type AbortOptions = Parameters<typeof invokeChatAbortHandler>[0];
+
+function expectAborted(respond: ReturnType<typeof vi.fn>, runIds: string[]) {
+  const [ok, payload] = requireLastRespondCall(respond);
+  expect(ok).toBe(true);
+  expectAbortPayload(payload, { runIds });
 }
 
-async function readTranscriptLines(transcriptPath: string): Promise<TranscriptLine[]> {
-  const raw = await fs.readFile(transcriptPath, "utf-8");
-  const lines: TranscriptLine[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (line.trim().length === 0) {
-      continue;
-    }
-    try {
-      lines.push(JSON.parse(line) as TranscriptLine);
-    } catch {
-      lines.push({});
-    }
-  }
-  return lines;
+function expectPartial(message: unknown, runId: string, stopReason?: string) {
+  expectPersistedAbortMessage(message, {
+    idempotencyKey: `${runId}:assistant`,
+    origin: "rpc",
+    runId,
+    ...(stopReason ? { stopReason } : {}),
+  });
 }
 
-function collectMessagesWithIdempotencyKey(
-  lines: TranscriptLine[],
-  idempotencyKey: string,
-): Record<string, unknown>[] {
-  const messages: Record<string, unknown>[] = [];
-  for (const line of lines) {
-    if (line.message?.idempotencyKey === idempotencyKey) {
-      messages.push(line.message);
-    }
-  }
-  return messages;
-}
-
-function findMessageWithIdempotencyKey(
-  lines: TranscriptLine[],
-  idempotencyKey: string,
-): Record<string, unknown> | undefined {
-  for (const line of lines) {
-    if (line.message?.idempotencyKey === idempotencyKey) {
-      return line.message;
-    }
-  }
-  return undefined;
-}
-
-function expectRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object") {
-    throw new Error(`expected ${label}`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function expectAbortPayload(payload: unknown, expected?: { runIds?: string[] }) {
-  const actual = expectRecord(payload, "abort payload");
-  expect(actual.aborted).toBe(true);
-  if (expected?.runIds) {
-    expect(actual.runIds).toEqual(expected.runIds);
-  }
-  return actual;
-}
-
-function expectAbortPayloadContainsRunIds(payload: unknown, runIds: string[]) {
-  const actual = expectAbortPayload(payload);
-  expect(Array.isArray(actual.runIds)).toBe(true);
-  for (const runId of runIds) {
-    expect(actual.runIds as unknown[]).toContain(runId);
-  }
-}
-
-function requireLastRespondCall(respond: ReturnType<typeof vi.fn>): unknown[] {
-  const calls = respond.mock.calls;
-  const call = calls[calls.length - 1];
-  if (!call) {
-    throw new Error("expected respond call");
-  }
-  return call;
-}
-
-function expectPersistedAbortMessage(
-  message: unknown,
-  expected: {
-    idempotencyKey: string;
-    origin: string;
-    runId: string;
-    stopReason?: string;
-  },
+async function abort(
+  context: AbortOptions["context"],
+  request: AbortOptions["request"],
+  respond = vi.fn(),
+  client?: AbortOptions["client"],
 ) {
-  const actual = expectRecord(message, "persisted abort message");
-  expect(actual.idempotencyKey).toBe(expected.idempotencyKey);
-  if (expected.stopReason) {
-    expect(actual.stopReason).toBe(expected.stopReason);
-  }
-  const abort = expectRecord(actual.openclawAbort, "persisted abort metadata");
-  expect(abort.aborted).toBe(true);
-  expect(abort.origin).toBe(expected.origin);
-  expect(abort.runId).toBe(expected.runId);
+  await invokeChatAbortHandler({
+    handler: handleChatAbortRequest,
+    context,
+    request,
+    respond,
+    client,
+  });
+  await settleSaves(context);
+  return respond;
 }
 
-function setMockSessionEntry(transcriptPath: string, sessionId: string, hasEntry = true) {
-  sessionEntryState.transcriptPath = transcriptPath;
-  sessionEntryState.sessionId = sessionId;
-  sessionEntryState.hasEntry = hasEntry;
-  sessionEntryState.canonicalKey = "main";
+async function stop(
+  context: AbortOptions["context"],
+  params: Omit<
+    Parameters<typeof handleDirectExternalChatSend>[0]["params"],
+    "message" | "idempotencyKey"
+  >,
+) {
+  const respond = vi.fn();
+  await handleDirectExternalChatSend({
+    params: { message: "/stop", idempotencyKey: "stop", ...params },
+    respond,
+    context: context as never,
+    req: {} as never,
+    client: null,
+    isWebchatConnect: () => false,
+  });
+  await settleSaves(context);
+  return respond;
+}
+
+function globalConfig() {
+  return createCanonicalAgentConfigFixture({
+    agents: { list: [{ id: "main", default: true }, { id: "work" }] },
+    session: { scope: "global" },
+  }).config;
+}
+
+function globalRuns(selectedAgentId?: string, sessionId?: string) {
+  const run = (agentId: string) =>
+    createActiveRun("global", {
+      sessionId: selectedAgentId === agentId ? sessionId : `sess-${agentId}-global`,
+      agentId,
+    });
+  const mainActive = run("main");
+  const workActive = run("work");
+  return {
+    mainActive,
+    workActive,
+    sources: [
+      ["run-main-global", mainActive],
+      ["run-work-global", workActive],
+    ] as const,
+  };
+}
+
+function bufferedContext(
+  sessionId: string,
+  runs: Array<[runId: string, buffer: string, options?: Parameters<typeof createActiveRun>[1]]>,
+  overrides: Parameters<typeof createChatAbortContext>[0] = {},
+) {
+  return createChatAbortContext({
+    sources: new Map(
+      runs.map(([runId, , options]) => [runId, createActiveRun("main", { sessionId, ...options })]),
+    ),
+    chatRunState: createAbortTestRunState(
+      runs.map(([runId, buffer]) => [runId, { buffer, deltaSentAt: Date.now() }]),
+    ),
+    ...overrides,
+  });
+}
+
+async function partialSnapshot(
+  params: Omit<Parameters<typeof captureAbortedPartial>[0], "session" | "sessionKey">,
+) {
+  return captureAbortedPartial({
+    session: await prepareChatAbortSessionSnapshot({
+      cfg: sessionEntryState.cfg,
+      key: "main",
+      agentId: "main",
+    }),
+    sessionKey: "main",
+    ...params,
+  });
+}
+
+function persistPartial(snapshot: Awaited<ReturnType<typeof partialSnapshot>>, warn = vi.fn()) {
+  return persistAbortedPartials({ context: { logGateway: { warn } }, snapshots: [snapshot] });
+}
+
+const sessionDirs = useSessionStoreTempDirs(afterAll, "openclaw-chat-abort-");
+
+function setMockSessionEntry(params: {
+  sessionId: string;
+  storePath: string;
+  transcriptPath: string;
+  hasEntry?: boolean;
+}) {
+  sessionEntryState.transcriptPath = params.transcriptPath;
+  sessionEntryState.storePath = params.storePath || "/synthetic/chat-abort-persistence/sessions.db";
+  sessionEntryState.sessionId = params.sessionId;
+  sessionEntryState.hasEntry = params.hasEntry ?? true;
+  sessionEntryState.lifecycleRevision = undefined;
+  sessionEntryState.canonicalKey = "agent:main:main";
   sessionEntryState.cfg = {};
-  sessionEntryState.loadCalls = [];
 }
 
-const abortTempDirs: string[] = [];
-
-async function createTranscriptFixture(prefix: string) {
-  const dir = makeTempDir(abortTempDirs, prefix);
-  const sessionId = "sess-main";
-  const transcriptPath = path.join(dir, `${sessionId}.jsonl`);
-  await writeTranscriptHeader(transcriptPath, sessionId);
-  setMockSessionEntry(transcriptPath, sessionId);
-  return { transcriptPath, sessionId };
+async function createTranscriptFixture(
+  owner = { agentId: "main", sessionKey: "main" },
+  { sessionId = "sess-main", hasEntry = true } = {},
+) {
+  const dir = sessionDirs.make();
+  const storePath = path.join(dir, "sessions.json");
+  const transcriptPath = formatSqliteSessionFileMarker({
+    agentId: owner.agentId,
+    sessionId,
+    storePath,
+  });
+  const writeEntry = (entry: Partial<Parameters<typeof replaceSessionEntry>[1]>) =>
+    replaceSessionEntry({ ...owner, storePath }, { sessionId, updatedAt: Date.now(), ...entry });
+  if (hasEntry) {
+    await writeEntry({ sessionFile: transcriptPath });
+  }
+  setMockSessionEntry({ transcriptPath, storePath, sessionId, hasEntry });
+  return {
+    sessionId,
+    storePath,
+    writeEntry,
+    readTranscript: async () =>
+      (await loadTranscriptEvents({ ...owner, sessionId, storePath })) as TranscriptLine[],
+  };
 }
 
-async function createMissingEntryFixture(prefix: string) {
-  const dir = makeTempDir(abortTempDirs, prefix);
-  const transcriptPath = path.join(dir, "missing.jsonl");
-  const sessionId = "client-supplied-session";
-  setMockSessionEntry(transcriptPath, sessionId, false);
-  return { sessionId };
+function appendTranscriptMessage(
+  { sessionId, storePath }: { sessionId: string; storePath: string },
+  message: Record<string, unknown>,
+) {
+  const seeded = appendTranscriptMessageSync(
+    {
+      agentId: "main",
+      sessionId,
+      sessionKey: "main",
+      storePath,
+    },
+    {
+      idempotencyLookup: "caller-checked",
+      message,
+      now: 1,
+    },
+  );
+  expect(seeded).toMatchObject({ ok: true, value: { messageId: expect.any(String) } });
 }
 
-afterAll(() => {
-  cleanupTempDirs(abortTempDirs);
-});
+function seedCommittedReply(params: { sessionId: string; storePath: string; runId?: string }) {
+  appendTranscriptMessage(params, {
+    role: "assistant",
+    content: [{ type: "text", text: "Completed reply" }],
+    timestamp: Date.now(),
+    stopReason: "stop",
+    ...(params.runId ? { __openclaw: { runId: params.runId } } : {}),
+  });
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -193,14 +296,70 @@ afterEach(() => {
 });
 
 describe("chat abort transcript persistence", () => {
+  it.each([
+    { origin: "placement-abandon" as const, rejects: true },
+    { origin: "rpc" as const, rejects: false },
+  ])("keeps $origin append failure at its owning abort boundary", async ({ origin, rejects }) => {
+    const { sessionId } = await createTranscriptFixture();
+    sessionEntryState.storePath = "";
+    const warn = vi.fn();
+    const persistence = persistPartial(
+      await partialSnapshot({
+        sessionId,
+        runId: "failed-abort-run",
+        text: "partial that cannot be persisted",
+        abortOrigin: origin,
+      }),
+      warn,
+    );
+
+    if (rejects) {
+      await expect(persistence).rejects.toThrow("transcript identity not resolved");
+    } else {
+      await expect(persistence).resolves.toContain("could not be saved to history");
+    }
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("transcript identity not resolved"));
+  });
+
+  it("rejects an abandoned partial after its exact transcript session is replaced", async () => {
+    const { sessionId } = await createTranscriptFixture();
+
+    await expect(
+      persistPartial(
+        await partialSnapshot({
+          sessionId: `${sessionId}-stale`,
+          runId: "stale-placement-run",
+          text: "partial from the former session",
+          abortOrigin: "placement-abandon",
+        }),
+      ),
+    ).rejects.toThrow("transcript session changed");
+  });
+
+  it.each([undefined, "original-revision"])(
+    "rejects placement partials when captured revision %s changes without SID rotation",
+    async (lifecycleRevision) => {
+      const { readTranscript, sessionId, writeEntry } = await createTranscriptFixture();
+      await writeEntry({ lifecycleRevision });
+      sessionEntryState.lifecycleRevision = lifecycleRevision;
+      const snapshot = await partialSnapshot({
+        sessionId,
+        runId: "placement-revision",
+        text: "obsolete placement partial",
+        abortOrigin: "placement-abandon",
+      });
+      await writeEntry({ lifecycleRevision: "next-revision" });
+      const before = await readTranscript();
+      await expect(persistPartial(snapshot)).rejects.toThrow("session-rebound");
+      expect(await readTranscript()).toEqual(before);
+    },
+  );
+
   it("persists run-scoped abort partial with rpc metadata and idempotency", async () => {
-    const { transcriptPath, sessionId } = await createTranscriptFixture("openclaw-chat-abort-run-");
+    const { readTranscript, sessionId } = await createTranscriptFixture();
     const runId = "idem-abort-run-1";
     const respond = vi.fn();
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([[runId, createActiveRun("main", { sessionId })]]),
-      chatRunBuffers: new Map([[runId, "Partial from run abort"]]),
-      chatDeltaSentAt: new Map([[runId, Date.now()]]),
+    const context = bufferedContext(sessionId, [[runId, "Partial from run abort"]], {
       removeChatRun: vi
         .fn()
         .mockReturnValue({ sessionKey: "main", clientRunId: "client-idem-abort-run-1" }),
@@ -208,1051 +367,372 @@ describe("chat abort transcript persistence", () => {
         [runId, 2],
         ["client-idem-abort-run-1", 3],
       ]),
-      broadcast: vi.fn(),
-      nodeSendToSession: vi.fn(),
-      logGateway: { warn: vi.fn() },
     });
 
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: { sessionKey: "main", runId },
-      respond,
-    });
+    await abort(context, { sessionKey: "main", runId }, respond);
 
-    const [ok1, payload1] = requireLastRespondCall(respond);
-    expect(ok1).toBe(true);
-    expectAbortPayload(payload1, { runIds: [runId] });
+    expectAborted(respond, [runId]);
 
-    context.chatAbortControllers.set(runId, createActiveRun("main", { sessionId }));
-    context.chatRunBuffers.set(runId, "Partial from run abort");
-    context.chatDeltaSentAt.set(runId, Date.now());
+    rpcSourceTesting.set(runId, createActiveRun("main", { sessionId }));
+    const retryRun = context.chatRunState.getOrCreate(runId);
+    retryRun.buffer = "Partial from run abort";
+    retryRun.deltaSentAt = Date.now();
 
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: { sessionKey: "main", runId },
-      respond,
-    });
+    await abort(context, { sessionKey: "main", runId }, respond);
 
-    const lines = await readTranscriptLines(transcriptPath);
+    const lines = await readTranscript();
     const persisted = collectMessagesWithIdempotencyKey(lines, `${runId}:assistant`);
 
     expect(persisted).toHaveLength(1);
-    expectPersistedAbortMessage(persisted[0], {
-      idempotencyKey: `${runId}:assistant`,
-      origin: "rpc",
-      runId,
-      stopReason: "stop",
-    });
+    expectPartial(persisted[0], runId, "stop");
   });
+
+  it("saves an exact-run partial in its own session when the paired device stops it from another session", async () => {
+    const targetKey = "agent:main:target";
+    const requestedKey = "agent:main:requested";
+    const { readTranscript, sessionId, storePath } = await createTranscriptFixture({
+      agentId: "main",
+      sessionKey: targetKey,
+    });
+    const requestedScope = {
+      agentId: "main",
+      sessionKey: requestedKey,
+      sessionId: "requested-session",
+      storePath,
+    };
+    await replaceSessionEntry(requestedScope, {
+      sessionId: requestedScope.sessionId,
+      updatedAt: Date.now(),
+    });
+    const before = await loadTranscriptEvents(requestedScope);
+    const cfg = createCanonicalAgentConfigFixture({ session: { store: storePath } }).config;
+    const actualSessionUtils =
+      await vi.importActual<typeof import("../session-utils.js")>("../session-utils.js");
+    vi.spyOn(sessionUtils, "loadGatewaySessionEntryReadOnlyInWorker").mockImplementation(
+      actualSessionUtils.loadGatewaySessionEntryReadOnlyInWorker,
+    );
+    const runId = "cross-session-partial";
+    const partial = "Buffered reply from the target session";
+    const active = createActiveRun(targetKey, {
+      sessionId,
+      owner: { connId: "original-connection", deviceId: "paired-device" },
+    });
+    const context = createChatAbortContext({
+      getRuntimeConfig: () => cfg,
+      sources: [[runId, active]],
+      chatRunState: createAbortTestRunState([[runId, { buffer: partial }]]),
+    });
+    const respond = vi.fn();
+
+    await abort(context, { sessionKey: requestedKey, runId }, respond, {
+      connId: "reconnected-connection",
+      connect: { device: { id: "paired-device" }, scopes: ["operator.write"] },
+    });
+
+    expectAborted(respond, [runId]);
+    expect(active.input.abortSignal.aborted).toBe(true);
+    expect(rpcSourceTesting.has(runId)).toBe(false);
+    const persisted = collectAssistantRowsWithText(await readTranscript(), partial);
+    expect(persisted).toHaveLength(1);
+    expectPartial(persisted[0], runId, "stop");
+    expect(await loadTranscriptEvents(requestedScope)).toEqual(before);
+  });
+
+  it.each([
+    { sameRun: false, origin: "rpc" as const, count: 2 },
+    { sameRun: true, origin: "placement-abandon" as const, count: 1 },
+  ])(
+    "deduplicates committed replies by run, not text (sameRun=$sameRun)",
+    async ({ sameRun, origin, count }) => {
+      const { readTranscript, sessionId, storePath } = await createTranscriptFixture();
+      const runId = "aborted-run";
+      seedCommittedReply({ sessionId, storePath, runId: sameRun ? runId : "other-run" });
+      await persistPartial(
+        await partialSnapshot({ runId, sessionId, text: "Completed reply", abortOrigin: origin }),
+      );
+      const rows = collectAssistantRowsWithText(await readTranscript(), "Completed reply");
+      expect(rows).toHaveLength(count);
+      if (sameRun) {
+        expect(rows[0]?.openclawAbort).toBeUndefined();
+      } else {
+        expectPartial(rows[1], runId);
+      }
+    },
+  );
 
   it("does not let non-assistant idempotency collisions suppress abort partial persistence", async () => {
-    const { transcriptPath, sessionId } = await createTranscriptFixture(
-      "openclaw-chat-abort-idempotency-collision-",
-    );
+    const { readTranscript, sessionId, storePath } = await createTranscriptFixture();
     const runId = "idem-abort-collision";
     const idempotencyKey = `${runId}:assistant`;
-    await fs.appendFile(
-      transcriptPath,
-      `${JSON.stringify({
-        type: "message",
-        id: "user-message-with-colliding-key",
-        parentId: null,
-        timestamp: new Date(0).toISOString(),
-        message: {
-          role: "user",
-          content: "colliding user key",
-          timestamp: 1,
-          idempotencyKey,
-        },
-      })}\n`,
-      "utf-8",
+    appendTranscriptMessage(
+      { sessionId, storePath },
+      {
+        ...makeUserMessage("colliding user key", 1),
+        idempotencyKey,
+      },
     );
 
     const respond = vi.fn();
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([[runId, createActiveRun("main", { sessionId })]]),
-      chatRunBuffers: new Map([[runId, "Partial after collision"]]),
-      chatDeltaSentAt: new Map([[runId, Date.now()]]),
-      logGateway: { warn: vi.fn() },
-    });
+    const context = bufferedContext(sessionId, [[runId, "Partial after collision"]]);
 
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: { sessionKey: "main", runId },
-      respond,
-    });
+    await abort(context, { sessionKey: "main", runId }, respond);
 
-    const lines = await readTranscriptLines(transcriptPath);
+    const lines = await readTranscript();
     const assistantMessages = collectMessagesWithIdempotencyKey(lines, idempotencyKey).filter(
       (message) => message.role === "assistant",
     );
 
     expect(assistantMessages).toHaveLength(1);
-    expectPersistedAbortMessage(assistantMessages[0], {
-      idempotencyKey,
-      origin: "rpc",
-      runId,
-      stopReason: "stop",
-    });
+    expectPartial(assistantMessages[0], runId, "stop");
   });
 
-  it("dedupes legacy assistant transcript entries without top-level ids", async () => {
-    const { transcriptPath, sessionId } = await createTranscriptFixture(
-      "openclaw-chat-abort-legacy-idempotency-",
-    );
-    const runId = "idem-abort-legacy";
-    const idempotencyKey = `${runId}:assistant`;
-    await fs.appendFile(
-      transcriptPath,
-      `${JSON.stringify({
-        type: "message",
-        timestamp: new Date(0).toISOString(),
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "legacy partial" }],
-          timestamp: 1,
-          stopReason: "stop",
-          api: "openai-responses",
-          provider: "openclaw",
-          model: "gateway-injected",
-          idempotencyKey,
-          openclawAbort: {
-            aborted: true,
-            origin: "rpc",
-            runId,
-          },
-        },
-      })}\n`,
-      "utf-8",
-    );
-
+  it("persists a session-scoped active partial while cancelling queued input", async () => {
+    const { readTranscript, sessionId } = await createTranscriptFixture();
     const respond = vi.fn();
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([[runId, createActiveRun("main", { sessionId })]]),
-      chatRunBuffers: new Map([[runId, "Duplicate partial"]]),
-      chatDeltaSentAt: new Map([[runId, Date.now()]]),
-      logGateway: { warn: vi.fn() },
-    });
+    const context = bufferedContext(sessionId, [
+      ["run-a", "Session abort partial"],
+      ["run-b", "   ", { queued: true }],
+    ]);
 
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: { sessionKey: "main", runId },
-      respond,
-    });
-
-    const lines = await readTranscriptLines(transcriptPath);
-    const assistantMessages = collectMessagesWithIdempotencyKey(lines, idempotencyKey).filter(
-      (message) => message.role === "assistant",
-    );
-
-    expect(assistantMessages).toHaveLength(1);
-    expectPersistedAbortMessage(assistantMessages[0], {
-      idempotencyKey,
-      origin: "rpc",
-      runId,
-      stopReason: "stop",
-    });
-  });
-
-  it("persists session-scoped abort partials with rpc metadata", async () => {
-    const { transcriptPath, sessionId } = await createTranscriptFixture(
-      "openclaw-chat-abort-session-",
-    );
-    const respond = vi.fn();
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        ["run-a", createActiveRun("main", { sessionId })],
-        ["run-b", createActiveRun("main", { sessionId })],
-      ]),
-      chatRunBuffers: new Map([
-        ["run-a", "Session abort partial"],
-        ["run-b", "   "],
-      ]),
-      chatDeltaSentAt: new Map([
-        ["run-a", Date.now()],
-        ["run-b", Date.now()],
-      ]),
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: { sessionKey: "main" },
-      respond,
-    });
+    await abort(context, { sessionKey: "main" }, respond);
 
     const [ok, payload] = requireLastRespondCall(respond);
     expect(ok).toBe(true);
     expectAbortPayloadContainsRunIds(payload, ["run-a", "run-b"]);
 
-    const lines = await readTranscriptLines(transcriptPath);
+    const lines = await readTranscript();
     const runAPersisted = findMessageWithIdempotencyKey(lines, "run-a:assistant");
     const runBPersisted = findMessageWithIdempotencyKey(lines, "run-b:assistant");
 
-    expectPersistedAbortMessage(runAPersisted, {
-      idempotencyKey: "run-a:assistant",
-      origin: "rpc",
-      runId: "run-a",
-    });
+    expectPartial(runAPersisted, "run-a");
     expect(runBPersisted).toBeUndefined();
   });
 
   it("does not persist partials from finalizing runs that reject a session abort", async () => {
-    const { transcriptPath, sessionId } = await createTranscriptFixture(
-      "openclaw-chat-abort-finalizing-",
-    );
+    const { readTranscript, sessionId } = await createTranscriptFixture();
     const respond = vi.fn();
-    const finalizingRun = {
-      ...createActiveRun("main", { sessionId }),
-      isAbortable: () => false,
-    };
+    const finalizingRun = createActiveRun("main", { sessionId });
+    const operation = finalizingRun.input.claim?.operation;
+    if (!operation) {
+      throw new Error("Expected an admitted finalizing turn");
+    }
+    operation.freezeAbort();
+    const pending = createActiveRun("main", { sessionId, queued: true });
     const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        ["run-aborted", createActiveRun("main", { sessionId })],
+      sources: [
+        ["run-pending", pending],
         ["run-finalizing", finalizingRun],
-      ]),
-      chatRunBuffers: new Map([
-        ["run-aborted", "Aborted partial"],
-        ["run-finalizing", "Completed reply"],
+      ],
+      chatRunState: createAbortTestRunState([
+        ["run-pending", { buffer: "Unexecuted input must not become an abort partial" }],
+        ["run-finalizing", { buffer: "Completed reply" }],
       ]),
     });
 
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: { sessionKey: "main" },
-      respond,
-    });
+    await abort(context, { sessionKey: "main" }, respond);
 
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-aborted"] });
-    expect(finalizingRun.controller.signal.aborted).toBe(false);
-    expect(context.chatAbortControllers.get("run-finalizing")).toBe(finalizingRun);
+    expectAborted(respond, ["run-pending"]);
+    expect(pending.input.abortSignal.aborted).toBe(true);
+    expect(finalizingRun.input.abortSignal.aborted).toBe(false);
+    expect(rpcSourceTesting.get("run-finalizing")).toBe(finalizingRun);
 
-    const lines = await readTranscriptLines(transcriptPath);
-    expect(findMessageWithIdempotencyKey(lines, "run-aborted:assistant")).toBeDefined();
+    const lines = await readTranscript();
+    expect(findMessageWithIdempotencyKey(lines, "run-pending:assistant")).toBeUndefined();
     expect(findMessageWithIdempotencyKey(lines, "run-finalizing:assistant")).toBeUndefined();
   });
 
-  it("persists /stop partials with stop-command metadata", async () => {
-    const { transcriptPath, sessionId } = await createTranscriptFixture("openclaw-chat-stop-");
-    const respond = vi.fn();
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([["run-stop-1", createActiveRun("main", { sessionId })]]),
-      chatRunBuffers: new Map([["run-stop-1", "Partial from /stop"]]),
-      chatDeltaSentAt: new Map([["run-stop-1", Date.now()]]),
-      removeChatRun: vi.fn().mockReturnValue({ sessionKey: "main", clientRunId: "client-stop-1" }),
-      agentRunSeq: new Map<string, number>([["run-stop-1", 1]]),
-    });
-
-    await chatHandlers["chat.send"]({
-      params: {
-        sessionKey: "main",
-        message: "/stop",
-        idempotencyKey: "idem-stop-req",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-stop-1"] });
-
-    const lines = await readTranscriptLines(transcriptPath);
-    const persisted = findMessageWithIdempotencyKey(lines, "run-stop-1:assistant");
-
-    expectPersistedAbortMessage(persisted, {
-      idempotencyKey: "run-stop-1:assistant",
-      origin: "stop-command",
-      runId: "run-stop-1",
-    });
-  });
-
-  it("plain stop aborts runs tracked under the canonical session key", async () => {
-    const { sessionId } = await createTranscriptFixture("openclaw-chat-stop-canonical-");
-    const respond = vi.fn();
-    const active = createActiveRun("main", { sessionId });
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([["run-stop-canonical", active]]),
-      removeChatRun: vi.fn().mockReturnValue({
-        sessionKey: "main",
-        clientRunId: "run-stop-canonical",
-      }),
-    });
-
-    await chatHandlers["chat.send"]({
-      params: {
-        sessionKey: "alias-main",
-        message: "stop",
-        idempotencyKey: "idem-stop-canonical",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-stop-canonical"] });
-    expect(active.controller.signal.aborted).toBe(true);
-    expect(context.chatAbortControllers.has("run-stop-canonical")).toBe(false);
-  });
-
-  it("plain stop aborts raw-alias runs for the same backing session", async () => {
-    const { sessionId } = await createTranscriptFixture("openclaw-chat-stop-raw-alias-");
-    const respond = vi.fn();
+  it("explicit stop aborts raw-alias runs for the same backing session", async () => {
+    const { sessionId } = await createTranscriptFixture();
+    const runId = "run-stop-raw-alias";
     const active = createActiveRun("alias-main", { sessionId });
     const context = createChatAbortContext({
-      chatAbortControllers: new Map([["run-stop-raw-alias", active]]),
-      removeChatRun: vi.fn().mockReturnValue({
-        sessionKey: "alias-main",
-        clientRunId: "run-stop-raw-alias",
-      }),
+      sources: [[runId, active]],
+      removeChatRun: vi.fn().mockReturnValue({ sessionKey: "alias-main", clientRunId: runId }),
     });
 
-    await chatHandlers["chat.send"]({
-      params: {
-        sessionKey: "main",
-        message: "stop",
-        idempotencyKey: "idem-stop-raw-alias",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-stop-raw-alias"] });
-    expect(active.controller.signal.aborted).toBe(true);
-    expect(context.chatAbortControllers.has("run-stop-raw-alias")).toBe(false);
+    const respond = await stop(context, { sessionKey: "main" });
+    expectAborted(respond, [runId]);
+    expect(active.input.abortSignal.aborted).toBe(true);
   });
 
-  it("scopes global stop commands to the selected agent", async () => {
-    const { sessionId } = await createTranscriptFixture("openclaw-chat-stop-global-agent-");
-    sessionEntryState.canonicalKey = "global";
-    sessionEntryState.cfg = {
-      agents: {
-        list: [{ id: "main", default: true }, { id: "work" }],
-      },
-    };
-    const respond = vi.fn();
-    const mainActive = createActiveRun("global", {
-      sessionId: "sess-main-global",
-      agentId: "main",
-    });
-    const workActive = createActiveRun("global", {
-      sessionId,
-      agentId: "work",
-    });
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        ["run-main-global", mainActive],
-        ["run-work-global", workActive],
-      ]),
-      chatRunBuffers: new Map([["run-work-global", "partial work response"]]),
-      removeChatRun: vi.fn().mockReturnValue({
-        sessionKey: "global",
-        agentId: "work",
-        clientRunId: "run-work-global",
-      }),
-    });
-
-    await chatHandlers["chat.send"]({
-      params: {
-        sessionKey: "global",
-        agentId: "work",
-        message: "stop",
-        idempotencyKey: "idem-stop-work-global",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-work-global"] });
-    expect(mainActive.controller.signal.aborted).toBe(false);
-    expect(workActive.controller.signal.aborted).toBe(true);
-    expect(sessionEntryState.loadCalls).toContainEqual({
+  it.each([
+    ["scopes global stop commands to the selected agent", "work"],
+    ["scopes bare global stop commands to the migrated default agent", "main"],
+  ])("%s", async (_name, selectedAgentId) => {
+    const { sessionId, readTranscript } = await createTranscriptFixture({
+      agentId: selectedAgentId,
       sessionKey: "global",
-      opts: { agentId: "work" },
     });
-  });
-
-  it("scopes bare global stop commands to the default agent", async () => {
-    const { sessionId } = await createTranscriptFixture("openclaw-chat-stop-global-default-");
+    const cfg = globalConfig();
     sessionEntryState.canonicalKey = "global";
-    sessionEntryState.cfg = {
-      agents: {
-        list: [{ id: "main", default: true }, { id: "work" }],
-      },
-    };
-    const respond = vi.fn();
-    const mainActive = createActiveRun("global", {
-      sessionId,
-      agentId: "main",
-    });
-    const workActive = createActiveRun("global", {
-      sessionId: "sess-work-global",
-      agentId: "work",
-    });
+    sessionEntryState.cfg = cfg;
+    const { mainActive, workActive, sources } = globalRuns(selectedAgentId, sessionId);
+    const runId = `run-${selectedAgentId}-global`;
     const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        ["run-main-global", mainActive],
-        ["run-work-global", workActive],
+      sources,
+      chatRunState: createAbortTestRunState([
+        [runId, { buffer: `partial ${selectedAgentId} response` }],
       ]),
-      chatRunBuffers: new Map([["run-main-global", "partial main response"]]),
       removeChatRun: vi.fn().mockReturnValue({
         sessionKey: "global",
-        agentId: "main",
-        clientRunId: "run-main-global",
+        agentId: selectedAgentId,
+        clientRunId: runId,
       }),
+      getRuntimeConfig: () => cfg,
     });
 
-    await chatHandlers["chat.send"]({
-      params: {
-        sessionKey: "global",
-        message: "stop",
-        idempotencyKey: "idem-stop-default-global",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
+    const respond = await stop(context, {
+      sessionKey: "global",
+      ...(selectedAgentId === "work" ? { agentId: selectedAgentId } : {}),
     });
 
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-main-global"] });
-    expect(mainActive.controller.signal.aborted).toBe(true);
-    expect(workActive.controller.signal.aborted).toBe(false);
+    expectAborted(respond, [runId]);
+    expect(mainActive.input.abortSignal.aborted).toBe(selectedAgentId === "main");
+    expect(workActive.input.abortSignal.aborted).toBe(selectedAgentId === "work");
+    expect(
+      findMessageWithIdempotencyKey(await readTranscript(), `${runId}:assistant`),
+    ).toBeDefined();
   });
 
-  it("scopes global chat.abort requests to the selected agent", async () => {
-    const respond = vi.fn();
-    const mainActive = createActiveRun("global", {
-      sessionId: "sess-main-global",
-      agentId: "main",
-    });
-    const workActive = createActiveRun("global", {
-      sessionId: "sess-work-global",
-      agentId: "work",
-    });
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        ["run-main-global", mainActive],
-        ["run-work-global", workActive],
-      ]),
-    });
-    const agentEvents: Array<{ runId: string; sessionKey?: string; agentId?: string }> = [];
-    const unsubscribe = onAgentEvent((event) => {
-      agentEvents.push({
-        runId: event.runId,
-        sessionKey: event.sessionKey,
-        agentId: event.agentId,
+  it.each([
+    { sessionKey: "global", agentId: "work", exact: false, legacy: false },
+    { sessionKey: "global", agentId: undefined, exact: false, legacy: false },
+    { sessionKey: "agent:work:main", agentId: undefined, exact: false, legacy: false },
+    { sessionKey: "agent:work:main", agentId: undefined, exact: true, legacy: false },
+    { sessionKey: "global", agentId: "work", exact: true, legacy: true },
+  ])(
+    "scopes global chat.abort to its selected owner: %j",
+    async ({ sessionKey, agentId, exact, legacy }) => {
+      const expectedAgentId = agentId ?? (sessionKey.startsWith("agent:work:") ? "work" : "main");
+      const cfg = legacy ? { agents: { list: [{ id: "work", default: true }] } } : globalConfig();
+      const respond = vi.fn();
+      const runs = exact
+        ? [
+            [
+              "run-work-global",
+              createActiveRun("global", {
+                sessionId: "sess-work-global",
+                ...(legacy ? {} : { agentId: "work" }),
+              }),
+            ] as const,
+          ]
+        : globalRuns().sources;
+      const context = createChatAbortContext({
+        sources: runs,
+        getRuntimeConfig: () => cfg,
       });
-    });
+      const agentEvents: Array<{ runId: string; sessionKey?: string; agentId?: string }> = [];
+      const unsubscribe = onAgentEvent((event) => {
+        agentEvents.push({
+          runId: event.runId,
+          sessionKey: event.sessionKey,
+          agentId: event.agentId,
+        });
+      });
 
-    try {
-      await chatHandlers["chat.abort"]({
-        params: {
+      try {
+        await abort(
+          context,
+          {
+            sessionKey,
+            ...(agentId ? { agentId } : {}),
+            ...(exact && !legacy ? { runId: "run-work-global" } : {}),
+          },
+          respond,
+          { connect: { scopes: ["operator.admin"] } } as never,
+        );
+      } finally {
+        unsubscribe();
+      }
+
+      expectAborted(respond, [`run-${expectedAgentId}-global`]);
+      for (const [runId, active] of runs) {
+        expect(active.input.abortSignal.aborted).toBe(runId === `run-${expectedAgentId}-global`);
+      }
+      if (!exact && agentId) {
+        expect(agentEvents).toContainEqual({
+          runId: "run-work-global",
           sessionKey: "global",
           agentId: "work",
-        },
-        respond,
-        context: context as never,
-        req: {} as never,
-        client: null,
-        isWebchatConnect: () => false,
-      });
-    } finally {
-      unsubscribe();
-    }
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-work-global"] });
-    expect(mainActive.controller.signal.aborted).toBe(false);
-    expect(workActive.controller.signal.aborted).toBe(true);
-    expect(agentEvents).toContainEqual({
-      runId: "run-work-global",
-      sessionKey: "global",
-      agentId: "work",
-    });
-  });
-
-  it("scopes bare global chat.abort requests to the default agent", async () => {
-    const respond = vi.fn();
-    const mainActive = createActiveRun("global", {
-      sessionId: "sess-main-global",
-      agentId: "main",
-    });
-    const workActive = createActiveRun("global", {
-      sessionId: "sess-work-global",
-      agentId: "work",
-    });
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        ["run-main-global", mainActive],
-        ["run-work-global", workActive],
-      ]),
-      getRuntimeConfig: () => ({
-        agents: { list: [{ id: "main", default: true }, { id: "work" }] },
-        session: { scope: "global" },
-      }),
-    });
-
-    await chatHandlers["chat.abort"]({
-      params: {
-        sessionKey: "global",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-main-global"] });
-    expect(mainActive.controller.signal.aborted).toBe(true);
-    expect(workActive.controller.signal.aborted).toBe(false);
-  });
-
-  it("infers selected global chat.abort scope from agent-prefixed aliases", async () => {
-    const respond = vi.fn();
-    const mainActive = createActiveRun("global", {
-      sessionId: "sess-main-global",
-      agentId: "main",
-    });
-    const workActive = createActiveRun("global", {
-      sessionId: "sess-work-global",
-      agentId: "work",
-    });
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        ["run-main-global", mainActive],
-        ["run-work-global", workActive],
-      ]),
-      getRuntimeConfig: () => ({
-        agents: { list: [{ id: "main", default: true }, { id: "work" }] },
-        session: { scope: "global" },
-      }),
-    });
-
-    await chatHandlers["chat.abort"]({
-      params: {
-        sessionKey: "agent:work:main",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-work-global"] });
-    expect(mainActive.controller.signal.aborted).toBe(false);
-    expect(workActive.controller.signal.aborted).toBe(true);
-  });
+        });
+      }
+    },
+  );
 
   it("rejects selected global chat.abort when agentId conflicts with the key agent", async () => {
     const respond = vi.fn();
-    const context = createChatAbortContext({
-      getRuntimeConfig: () => ({
-        agents: { list: [{ id: "main", default: true }, { id: "work" }] },
-        session: { scope: "global" },
-      }),
-    });
+    const context = createChatAbortContext({ getRuntimeConfig: globalConfig });
 
-    await chatHandlers["chat.abort"]({
-      params: {
+    await abort(
+      context,
+      {
         sessionKey: "agent:main:main",
         agentId: "work",
       },
       respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
+    );
 
     const [ok, , error] = requireLastRespondCall(respond);
     expect(ok).toBe(false);
-    expect(error).toEqual(
-      expect.objectContaining({
-        message: 'agentId "work" does not match session key "agent:main:main"',
-      }),
-    );
-  });
-
-  it("accepts selected global chat.abort run ids with agent-prefixed aliases", async () => {
-    const respond = vi.fn();
-    const workActive = createActiveRun("global", {
-      sessionId: "sess-work-global",
-      agentId: "work",
+    expect(error).toMatchObject({
+      message: 'agentId "work" does not match session key "agent:main:main"',
     });
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([["run-work-global", workActive]]),
-      getRuntimeConfig: () => ({
-        agents: { list: [{ id: "main", default: true }, { id: "work" }] },
-        session: { scope: "global" },
-      }),
-    });
-
-    await chatHandlers["chat.abort"]({
-      params: {
-        sessionKey: "agent:work:main",
-        runId: "run-work-global",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-work-global"] });
-    expect(workActive.controller.signal.aborted).toBe(true);
-  });
-
-  it("aborts pending selected global agent runs stored under agent-prefixed aliases", async () => {
-    const respond = vi.fn();
-    const context = createChatAbortContext({
-      getRuntimeConfig: () => ({
-        agents: { list: [{ id: "main", default: true }, { id: "work" }] },
-        session: { scope: "global" },
-      }),
-    });
-    context.dedupe.set("agent:run-work-global", {
-      ts: Date.now(),
-      ok: true,
-      payload: {
-        runId: "run-work-global",
-        sessionKey: "agent:work:main",
-        agentId: "work",
-        status: "accepted",
-        ownerConnId: "conn-work",
-      },
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "agent:work:main",
-        runId: "run-work-global",
-      },
-      client: { connId: "conn-work" },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-work-global"] });
-    expect(context.dedupe.get("agent:run-work-global")).toEqual(
-      expect.objectContaining({
-        payload: expect.objectContaining({
-          sessionKey: "agent:work:main",
-          status: "timeout",
-          stopReason: "rpc",
-        }),
-      }),
-    );
-  });
-
-  it("does not abort hidden pending internal agent runs by visible session key", async () => {
-    const respond = vi.fn();
-    const context = createChatAbortContext();
-    context.dedupe.set("agent:run-hidden", {
-      ts: Date.now(),
-      ok: true,
-      payload: {
-        runId: "run-hidden",
-        sessionKey: "main",
-        status: "accepted",
-        controlUiVisible: false,
-        ownerConnId: "conn-hidden",
-      },
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "main",
-      },
-      client: { connId: "conn-hidden" },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    const actual = expectRecord(payload, "abort payload");
-    expect(actual.aborted).toBe(false);
-    expect(actual.runIds).toEqual([]);
-    expect(context.dedupe.get("agent:run-hidden")).toEqual(
-      expect.objectContaining({
-        payload: expect.objectContaining({
-          status: "accepted",
-          controlUiVisible: false,
-        }),
-      }),
-    );
-  });
-
-  it("aborts hidden pending internal agent runs by explicit owner run id", async () => {
-    const respond = vi.fn();
-    const context = createChatAbortContext();
-    context.dedupe.set("agent:run-hidden", {
-      ts: Date.now(),
-      ok: true,
-      payload: {
-        runId: "run-hidden",
-        sessionKey: "main",
-        status: "accepted",
-        controlUiVisible: false,
-        ownerConnId: "conn-hidden",
-      },
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "main",
-        runId: "run-hidden",
-      },
-      client: { connId: "conn-hidden" },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-hidden"] });
-    expect(context.dedupe.get("agent:run-hidden")).toEqual(
-      expect.objectContaining({
-        payload: expect.objectContaining({
-          status: "timeout",
-          controlUiVisible: false,
-          stopReason: "rpc",
-        }),
-      }),
-    );
-  });
-
-  it("does not abort pending agent-prefixed global aliases for another selected agent", async () => {
-    const respond = vi.fn();
-    const context = createChatAbortContext({
-      getRuntimeConfig: () => ({
-        agents: { list: [{ id: "main", default: true }, { id: "work" }] },
-        session: { scope: "global" },
-      }),
-    });
-    context.dedupe.set("agent:run-main-global", {
-      ts: Date.now(),
-      ok: true,
-      payload: {
-        runId: "run-main-global",
-        sessionKey: "agent:main:main",
-        agentId: "main",
-        status: "accepted",
-        ownerConnId: "conn-main",
-      },
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "agent:work:main",
-        runId: "run-main-global",
-      },
-      client: { connId: "conn-main" },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    const actual = expectRecord(payload, "abort payload");
-    expect(actual.aborted).toBe(false);
-    expect(actual.runIds).toEqual([]);
-    expect(context.dedupe.get("agent:run-main-global")).toEqual(
-      expect.objectContaining({
-        payload: expect.objectContaining({
-          sessionKey: "agent:main:main",
-          status: "accepted",
-        }),
-      }),
-    );
-  });
-
-  it("treats unscoped global runs as default-agent abort targets", async () => {
-    const respond = vi.fn();
-    const mainActive = createActiveRun("global", {
-      sessionId: "sess-main-global",
-    });
-    const workActive = createActiveRun("global", {
-      sessionId: "sess-work-global",
-      agentId: "work",
-    });
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        ["run-main-global", mainActive],
-        ["run-work-global", workActive],
-      ]),
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "global",
-        agentId: "main",
-      },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-main-global"] });
-    expect(mainActive.controller.signal.aborted).toBe(true);
-    expect(workActive.controller.signal.aborted).toBe(false);
-  });
-
-  it("accepts default-agent runId aborts for legacy unscoped global runs", async () => {
-    const respond = vi.fn();
-    const active = createActiveRun("global", {
-      sessionId: "sess-main-global",
-    });
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([["run-main-global", active]]),
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "global",
-        agentId: "main",
-        runId: "run-main-global",
-      },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-main-global"] });
-    expect(active.controller.signal.aborted).toBe(true);
-  });
-
-  it("uses the configured default agent for legacy unscoped global aborts", async () => {
-    const respond = vi.fn();
-    const active = createActiveRun("global", {
-      sessionId: "sess-work-global",
-    });
-    const context = createChatAbortContext({
-      getRuntimeConfig: () => ({ agents: { list: [{ id: "work", default: true }] } }),
-      chatAbortControllers: new Map([["run-work-global", active]]),
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "global",
-        agentId: "work",
-      },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-work-global"] });
-    expect(active.controller.signal.aborted).toBe(true);
-  });
-
-  it("does not abort pending default global agent runs for another selected agent", async () => {
-    const respond = vi.fn();
-    const context = createChatAbortContext();
-    context.dedupe.set("agent:run-main-global", {
-      ts: Date.now(),
-      ok: true,
-      payload: {
-        runId: "run-main-global",
-        sessionKey: "global",
-        status: "accepted",
-        ownerConnId: "conn-main",
-      },
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "global",
-        agentId: "work",
-        runId: "run-main-global",
-      },
-      client: { connId: "conn-main" },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    const actual = expectRecord(payload, "abort payload");
-    expect(actual.aborted).toBe(false);
-    expect(actual.runIds).toEqual([]);
-    expect(context.dedupe.get("agent:run-main-global")).toEqual(
-      expect.objectContaining({
-        payload: expect.objectContaining({ status: "accepted" }),
-      }),
-    );
-  });
-
-  it("aborts pending default global agent runs for the default selected agent", async () => {
-    const respond = vi.fn();
-    const context = createChatAbortContext();
-    context.dedupe.set("agent:run-main-global", {
-      ts: Date.now(),
-      ok: true,
-      payload: {
-        runId: "run-main-global",
-        sessionKey: "global",
-        status: "accepted",
-        ownerConnId: "conn-main",
-      },
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: {
-        sessionKey: "global",
-        agentId: "main",
-        runId: "run-main-global",
-      },
-      client: { connId: "conn-main" },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: ["run-main-global"] });
-    expect(context.dedupe.get("agent:run-main-global")).toEqual(
-      expect.objectContaining({
-        payload: expect.objectContaining({ status: "timeout", stopReason: "rpc" }),
-      }),
-    );
   });
 
   it("does not match stop targets by client-supplied session id without a stored entry", async () => {
-    const { sessionId } = await createMissingEntryFixture("openclaw-chat-stop-client-session-");
-    const respond = vi.fn();
+    const { sessionId } = await createTranscriptFixture(undefined, {
+      sessionId: "client-supplied-session",
+      hasEntry: false,
+    });
     const active = createActiveRun("third-session", { sessionId });
     const context = createChatAbortContext({
-      chatAbortControllers: new Map([["run-stop-client-session", active]]),
+      sources: [["run-stop-client-session", active]],
     });
 
-    await chatHandlers["chat.send"]({
-      params: {
-        sessionKey: "other-session",
-        sessionId,
-        message: "stop",
-        idempotencyKey: "idem-stop-client-session",
-      },
-      respond,
-      context: context as never,
-      req: {} as never,
-      client: null,
-      isWebchatConnect: () => false,
-    });
+    const respond = await stop(context, { sessionKey: "other-session", sessionId });
 
     const [ok, payload] = requireLastRespondCall(respond);
     expect(ok).toBe(true);
     expect(expectRecord(payload, "abort payload").aborted).toBe(false);
-    expect(active.controller.signal.aborted).toBe(false);
-    expect(context.chatAbortControllers.has("run-stop-client-session")).toBe(true);
-  });
-
-  it("skips run-scoped transcript persistence when partial text is blank", async () => {
-    const { transcriptPath, sessionId } = await createTranscriptFixture(
-      "openclaw-chat-abort-run-blank-",
-    );
-    const runId = "idem-abort-run-blank";
-    const respond = vi.fn();
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([[runId, createActiveRun("main", { sessionId })]]),
-      chatRunBuffers: new Map([[runId, "  \n\t  "]]),
-      chatDeltaSentAt: new Map([[runId, Date.now()]]),
-    });
-
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: { sessionKey: "main", runId },
-      respond,
-    });
-
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: [runId] });
-
-    const lines = await readTranscriptLines(transcriptPath);
-    const persisted = findMessageWithIdempotencyKey(lines, `${runId}:assistant`);
-    expect(persisted).toBeUndefined();
+    expect(active.input.abortSignal.aborted).toBe(false);
+    expect(rpcSourceTesting.has("run-stop-client-session")).toBe(true);
   });
 
   it("skips run-scoped transcript persistence for hidden internal runs", async () => {
-    const { transcriptPath, sessionId } = await createTranscriptFixture(
-      "openclaw-chat-abort-run-hidden-",
-    );
+    const { readTranscript, sessionId } = await createTranscriptFixture();
     const runId = "idem-abort-run-hidden";
     const respond = vi.fn();
-    const context = createChatAbortContext({
-      chatAbortControllers: new Map([
-        [runId, createActiveRun("main", { sessionId, controlUiVisible: false })],
-      ]),
-      chatRunBuffers: new Map([[runId, "Hidden partial"]]),
-      chatDeltaSentAt: new Map([[runId, Date.now()]]),
-    });
+    const context = bufferedContext(sessionId, [
+      [runId, "Hidden partial", { controlUiVisible: false }],
+    ]);
 
-    await invokeChatAbortHandler({
-      handler: chatHandlers["chat.abort"],
-      context,
-      request: { sessionKey: "main", runId },
-      respond,
-    });
+    await abort(context, { sessionKey: "main", runId }, respond);
 
-    const [ok, payload] = requireLastRespondCall(respond);
-    expect(ok).toBe(true);
-    expectAbortPayload(payload, { runIds: [runId] });
+    expectAborted(respond, [runId]);
 
-    const lines = await readTranscriptLines(transcriptPath);
+    const lines = await readTranscript();
     const persisted = findMessageWithIdempotencyKey(lines, `${runId}:assistant`);
     expect(persisted).toBeUndefined();
   });
+});
+
+describe("chat.abort session identity matching", () => {
+  it.each([true, false])(
+    "does not stop another chat's run that shares the stored session id (shared=%s)",
+    async (shared) => {
+      const sessionId = "stored-session";
+      setMockSessionEntry({ transcriptPath: "", storePath: "", sessionId });
+      const runId = "embedded-run";
+      const active = createActiveRun("agent:main:other-key", {
+        sessionId: shared ? sessionId : "different-session",
+      });
+      const context = createChatAbortContext({ sources: [[runId, active]] });
+      const respond = vi.fn();
+      await abort(context, { sessionKey: "main" }, respond);
+      const [ok, payload] = requireLastRespondCall(respond);
+      expect(ok).toBe(true);
+      expect(payload).toEqual({ ok: true, aborted: false, runIds: [] });
+      expect(active.input.abortSignal.aborted).toBe(false);
+    },
+  );
 });

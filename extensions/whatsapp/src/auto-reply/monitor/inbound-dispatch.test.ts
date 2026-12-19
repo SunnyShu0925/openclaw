@@ -1,152 +1,51 @@
-// Whatsapp tests cover inbound dispatch plugin behavior.
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import { createTestWebInboundMessage } from "../../inbound/test-message.test-helper.js";
-
-let capturedDispatchParams: unknown;
-
-type CapturedReplyPayload = {
-  text?: string;
-  isReasoning?: boolean;
-  isCompactionNotice?: boolean;
-  isError?: boolean;
-  mediaUrl?: string;
-  mediaUrls?: string[];
-  replyToId?: string | null;
-};
-
-type CapturedDispatchParams = {
-  ctx?: unknown;
-  dispatcherOptions?: {
-    deliver?: (
-      payload: CapturedReplyPayload,
-      info: { kind: "tool" | "block" | "final" },
-    ) => Promise<unknown>;
-    onError?: (err: unknown, info: { kind: "tool" | "block" | "final" }) => void;
-    onSettled?: () => Promise<unknown>;
-  };
-  replyOptions?: {
-    disableBlockStreaming?: boolean;
-    sourceReplyDeliveryMode?: "automatic" | "message_tool_only";
-    suppressTyping?: boolean;
-  };
-};
-
-const {
-  dispatchReplyWithBufferedBlockDispatcherMock,
-  deliverInboundReplyWithMessageSendContextMock,
-} = vi.hoisted(() => ({
-  dispatchReplyWithBufferedBlockDispatcherMock: vi.fn(async (params: CapturedDispatchParams) => {
-    capturedDispatchParams = params;
-    return { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 } };
-  }),
-  deliverInboundReplyWithMessageSendContextMock: vi.fn<(...args: unknown[]) => Promise<unknown>>(
-    async () => null,
-  ),
-}));
-
-vi.mock("openclaw/plugin-sdk/channel-outbound", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/channel-outbound")>();
-  return {
-    ...actual,
-    deliverInboundReplyWithMessageSendContext: deliverInboundReplyWithMessageSendContextMock,
-  };
-});
-
-vi.mock("./runtime-api.js", async () => {
-  const { finalizeInboundContext } = await vi.importActual<
-    typeof import("openclaw/plugin-sdk/reply-runtime")
-  >("openclaw/plugin-sdk/reply-runtime");
-  return {
-    dispatchReplyWithBufferedBlockDispatcher: dispatchReplyWithBufferedBlockDispatcherMock,
-    finalizeInboundContext,
-    getAgentScopedMediaLocalRoots: () => [],
-    jidToE164: (value: string) => {
-      const phone = value.split("@")[0]?.replace(/[^\d]/g, "");
-      return phone ? `+${phone}` : null;
-    },
-    logVerbose: () => {},
-    resolveChannelMessageSourceReplyDeliveryMode: ({
-      cfg,
-      ctx,
-    }: {
-      cfg: {
-        messages?: {
-          visibleReplies?: "automatic" | "message_tool";
-          groupChat?: { visibleReplies?: "automatic" | "message_tool" };
-        };
-      };
-      ctx: { ChatType?: string; CommandSource?: "native" | "text"; CommandAuthorized?: boolean };
-    }) => {
-      if (
-        ctx.CommandSource === "native" ||
-        (ctx.CommandSource === "text" && ctx.CommandAuthorized === true)
-      ) {
-        return "automatic";
-      }
-      if (ctx.ChatType === "group" || ctx.ChatType === "channel") {
-        const configuredMode =
-          cfg.messages?.groupChat?.visibleReplies ?? cfg.messages?.visibleReplies;
-        return configuredMode === "automatic" ? "automatic" : "message_tool_only";
-      }
-      return cfg.messages?.visibleReplies === "message_tool" ? "message_tool_only" : "automatic";
-    },
-    resolveChunkMode: () => "length",
-    resolveIdentityNamePrefix: (cfg: {
-      agents?: { list?: Array<{ id?: string; default?: boolean; identity?: { name?: string } }> };
-    }) => {
-      const agent = cfg.agents?.list?.find((entry) => entry.default) ?? cfg.agents?.list?.[0];
-      const name = agent?.identity?.name?.trim();
-      return name ? `[${name}]` : undefined;
-    },
-    resolveInboundLastRouteSessionKey: (params: { sessionKey: string }) => params.sessionKey,
-    resolveMarkdownTableMode: () => undefined,
-    resolveSendableOutboundReplyParts: (payload: {
-      text?: string;
-      mediaUrls?: string[];
-      mediaUrl?: string;
-    }) => {
-      const urls = [
-        ...(Array.isArray(payload.mediaUrls) ? payload.mediaUrls : []),
-        ...(payload.mediaUrl ? [payload.mediaUrl] : []),
-      ];
-      return {
-        text: payload.text ?? "",
-        hasMedia: urls.length > 0,
-      };
-    },
-    resolveTextChunkLimit: () => 4000,
-    shouldLogVerbose: () => false,
-    toLocationContext: () => ({}),
-  };
-});
-
+import { createReadStream } from "node:fs";
+import { createStatusReactionController } from "openclaw/plugin-sdk/channel-feedback";
 import {
-  buildWhatsAppInboundContext,
-  dispatchWhatsAppBufferedReply,
+  buildChannelInboundEventContext,
+  createChannelPartialDeliveryError,
+} from "openclaw/plugin-sdk/channel-inbound";
+import { saveMediaStream } from "openclaw/plugin-sdk/media-store";
+import { withTempHome } from "openclaw/plugin-sdk/test-env";
+import { loadWebMedia } from "openclaw/plugin-sdk/web-media";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createAcceptedWhatsAppSendResult } from "../../inbound/send-result.test-helper.js";
+import { createTestWebInboundMessage } from "../../inbound/test-message.test-helper.js";
+import { deliverWebReply } from "../deliver-reply.js";
+import {
+  buildWhatsAppInboundTransportContext,
+  createWhatsAppReplyPlan,
+  prepareWhatsAppInboundContext,
   resolveWhatsAppDmRouteTarget,
-  resolveWhatsAppResponsePrefix,
   updateWhatsAppMainLastRoute,
 } from "./inbound-dispatch.js";
 
-type TestRoute = Parameters<typeof buildWhatsAppInboundContext>[0]["route"];
-type TestMsg = Parameters<typeof buildWhatsAppInboundContext>[0]["msg"];
-type TestMsgOverrides = NonNullable<Parameters<typeof createTestWebInboundMessage>[0]>;
-type TestAdmissionOverride = NonNullable<TestMsgOverrides["admission"]>;
+const { readAgentRunTerminalOutcome, verboseLog } = vi.hoisted(() => ({
+  readAgentRunTerminalOutcome: vi.fn(),
+  verboseLog: vi.fn(),
+}));
+vi.mock("openclaw/plugin-sdk/channel-inbound", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/channel-inbound")>()),
+  readAgentRunTerminalOutcome,
+}));
+vi.mock("./runtime-api.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./runtime-api.js")>()),
+  getAgentScopedMediaLocalRoots: () => [],
+  logVerbose: verboseLog,
+  shouldLogVerbose: () => true,
+}));
+vi.mock("openclaw/plugin-sdk/web-media", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/web-media")>()),
+  loadWebMedia: vi.fn(),
+}));
 
-function testReceipt(messageIds: string[]) {
-  return {
-    ...(messageIds[0] ? { primaryPlatformMessageId: messageIds[0] } : {}),
-    platformMessageIds: messageIds,
-    parts: messageIds.map((messageId, index) => ({
-      platformMessageId: messageId,
-      kind: "text" as const,
-      index,
-    })),
-    sentAt: 123,
-  };
-}
+type Params = Parameters<typeof createWhatsAppReplyPlan>[0];
+type PrepareParams = Parameters<typeof prepareWhatsAppInboundContext>[0];
+type Message = PrepareParams["msg"];
+type MessageOverrides = NonNullable<Parameters<typeof createTestWebInboundMessage>[0]>;
+type Payload = Parameters<ReturnType<typeof createWhatsAppReplyPlan>["delivery"]["deliver"]>[0];
+type Kind = "tool" | "block" | "final";
 
-function makeRoute(overrides: Partial<TestRoute> = {}): TestRoute {
+function route(overrides: Partial<Params["route"]> = {}): Params["route"] {
   return {
     agentId: "main",
     channel: "whatsapp",
@@ -158,1473 +57,650 @@ function makeRoute(overrides: Partial<TestRoute> = {}): TestRoute {
     ...overrides,
   };
 }
-
-function makeMsg(overrides: TestMsgOverrides = {}): TestMsg {
-  const { admission, event, payload, platform, ...messageOverrides } = overrides;
+function message(overrides: MessageOverrides = {}): Message {
   return createTestWebInboundMessage({
-    event: {
-      id: "msg1",
-      ...event,
-    },
-    payload: {
-      body: "hi",
-      ...payload,
-    },
-    platform: {
-      chatJid: "+1000",
-      recipientJid: "+2000",
-      ...platform,
-    },
+    ...overrides,
+    event: { id: "msg1", ...overrides.event },
+    payload: { body: "hi", ...overrides.payload },
+    platform: { chatJid: "+1000", recipientJid: "+2000", ...overrides.platform },
     admission: {
       accountId: "default",
-      conversation: {
-        kind: "direct",
-        id: "+1000",
-      },
-      ...admission,
+      conversation: { kind: "direct", id: "+1000" },
+      ...overrides.admission,
     },
-    ...messageOverrides,
   });
 }
-
-function directAdmission(conversationId: string): TestAdmissionOverride {
-  return {
-    conversation: {
-      kind: "direct",
-      id: conversationId,
-    },
-    sender: {
-      id: conversationId,
-    },
-  };
+function prepare(overrides: Partial<PrepareParams> = {}) {
+  return prepareWhatsAppInboundContext({
+    buildContext: buildChannelInboundEventContext,
+    combinedBody: "hi",
+    msg: message(),
+    route: route(),
+    sender: { e164: "+1000" },
+    ...overrides,
+  });
 }
-
-function groupAdmission(conversationId: string): TestAdmissionOverride {
-  return {
-    conversation: {
-      kind: "group",
-      id: conversationId,
-    },
-    senderAccess: {
-      reasonCode: "group_policy_allowed",
-    },
-  };
+function accepted() {
+  const result = createAcceptedWhatsAppSendResult("text", "wa-sent-1");
+  return { results: [result], receipt: result.receipt!, providerAccepted: true };
 }
-
-function getCapturedDeliver() {
-  return (capturedDispatchParams as CapturedDispatchParams)?.dispatcherOptions?.deliver;
-}
-
-function getCapturedOnError() {
-  return (capturedDispatchParams as CapturedDispatchParams)?.dispatcherOptions?.onError;
-}
-
-function getCapturedOnSettled() {
-  return (capturedDispatchParams as CapturedDispatchParams)?.dispatcherOptions?.onSettled;
-}
-
-function getCapturedReplyOptions() {
-  return (capturedDispatchParams as CapturedDispatchParams)?.replyOptions;
-}
-
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (typeof value !== "object" || value === null) {
-    throw new Error(`${label} was not an object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function expectRecordFields(record: Record<string, unknown>, fields: Record<string, unknown>) {
-  for (const [key, value] of Object.entries(fields)) {
-    expect(record[key]).toEqual(value);
-  }
-}
-
-function requireMockArg(
-  mock: { mock: { calls: unknown[][] } },
-  callIndex: number,
-  argIndex: number,
-  label: string,
-) {
-  return requireRecord(mock.mock.calls[callIndex]?.[argIndex], label);
-}
-
-function requireLastMockArg(
-  mock: { mock: { calls: unknown[][] } },
-  argIndex: number,
-  label: string,
-) {
-  const callIndex = mock.mock.calls.length - 1;
-  return requireMockArg(mock, callIndex, argIndex, label);
-}
-
-function expectReplyResultFields(
-  deliverReply: { mock: { calls: unknown[][] } },
-  fields: Record<string, unknown>,
-) {
-  const params = requireLastMockArg(deliverReply, 0, "deliver reply params");
-  expectRecordFields(requireRecord(params.replyResult, "reply result"), fields);
-}
-
-function expectRememberSentContextFields(
-  rememberSentText: { mock: { calls: unknown[][] } },
-  text: unknown,
-  fields: Record<string, unknown>,
-) {
-  const call = rememberSentText.mock.calls.at(-1);
-  expect(call?.[0]).toBe(text);
-  expectRecordFields(requireRecord(call?.[1], "remember sent context"), fields);
-}
-
-type BufferedReplyParams = Parameters<typeof dispatchWhatsAppBufferedReply>[0];
-
-function makeReplyLogger(): BufferedReplyParams["replyLogger"] {
-  return {
-    info: () => {},
-    warn: () => {},
-    error: () => {},
-    debug: () => {},
-  } as never;
-}
-
-function acceptedDeliveryResult() {
-  return {
-    results: [
-      {
-        kind: "text" as const,
-        messageId: "wa-sent-1",
-        keys: [{ id: "wa-sent-1" }],
-        providerAccepted: true,
-      },
-    ],
-    receipt: testReceipt(["wa-sent-1"]),
-    providerAccepted: true,
-  };
-}
-
-function unacceptedDeliveryResult() {
-  return {
-    results: [],
-    receipt: testReceipt([]),
-    providerAccepted: false,
-  };
-}
-
-async function dispatchBufferedReply(overrides: Partial<BufferedReplyParams> = {}) {
-  const params: BufferedReplyParams = {
-    cfg: { channels: { whatsapp: { blockStreaming: true } } } as never,
+async function fixture(overrides: Partial<Params> & { msg?: Message } = {}) {
+  const { msg = message(), ...params } = overrides;
+  const deliverReply = vi.fn<Params["deliverReply"]>(async () => accepted());
+  const replyLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+  const { inbound } = await prepare({ msg });
+  const plan = createWhatsAppReplyPlan({
+    cfg: { channels: { whatsapp: { streaming: { block: { enabled: true } } } } },
     connectionId: "conn",
-    context: { Body: "hi" },
-    deliverReply: async () => acceptedDeliveryResult(),
-    groupHistories: new Map(),
-    groupHistoryKey: "+1000",
+    context: { Body: "hi", CommandAuthorized: false },
+    deliverReply,
     maxMediaBytes: 1,
-    msg: makeMsg(),
-    rememberSentText: () => {},
-    replyLogger: makeReplyLogger(),
-    replyPipeline: {} as never,
-    replyResolver: (async () => undefined) as never,
-    route: makeRoute(),
-    shouldClearGroupHistory: false,
+    conversationId: inbound.conversation.id,
+    replyLogger: replyLogger as never,
+    replyPipeline: {},
+    replyResolver: async () => undefined,
+    route: route(),
+    transport: buildWhatsAppInboundTransportContext(msg),
+    ...params,
+  });
+  const preparePayload = async (payload: Payload, kind: Kind) =>
+    plan.delivery.preparePayload ? plan.delivery.preparePayload(payload, { kind }) : payload;
+  const deliver = async (
+    payload: Payload,
+    kind: Kind = "final",
+  ): Promise<Awaited<ReturnType<typeof plan.delivery.deliver>>> => {
+    const prepared = await preparePayload(payload, kind);
+    if (prepared === null) {
+      return { visibleReplySent: false };
+    }
+    const result = await plan.delivery.deliver(prepared, { kind });
+    void result?.finalization?.catch(() => undefined);
+    await plan.delivery.onDelivered?.(prepared, { kind }, result);
+    return result;
   };
-
-  return dispatchWhatsAppBufferedReply({ ...params, ...overrides });
+  return { plan, deliver, preparePayload, deliverReply, replyLogger };
 }
+function statusReactionFixture() {
+  const reactions: string[] = [];
+  const controller = createStatusReactionController({
+    enabled: true,
+    adapter: {
+      setReaction: async (emoji) => void reactions.push(emoji),
+      clearReaction: async () => void reactions.push(""),
+    },
+    initialEmoji: "👀",
+    timing: { doneHoldMs: 0, errorHoldMs: 0 },
+  });
+  let restored = Promise.withResolvers<void>();
+  const restoration = restored.promise;
+  const nextRestoration = () => (restored = Promise.withResolvers<void>()).promise;
+  const restoreInitial = controller.restoreInitial;
+  vi.spyOn(controller, "restoreInitial").mockImplementation(async () => {
+    await restoreInitial();
+    restored.resolve();
+  });
+  return { controller, reactions, restoration, nextRestoration };
+}
+async function reactionPlan(queued = false) {
+  const status = statusReactionFixture();
+  const reply = await fixture({ statusReactionController: status.controller });
+  if (queued) {
+    reply.plan.finalize({ deferredToActiveRun: "followup", counts: {} });
+    await status.restoration;
+  }
+  return { ...status, ...reply };
+}
+function beginQueuedDelivery(plan: ReturnType<typeof createWhatsAppReplyPlan>) {
+  const settle = plan.replyOptions.queuedDeliveryCorrelations?.[0]?.begin();
+  if (typeof settle !== "function") {
+    throw new Error("Expected a source-bound queued delivery correlation");
+  }
+  return settle;
+}
+function expectPortable(value: unknown, seen = new Set<object>()) {
+  expect(typeof value).not.toBe("function");
+  if (typeof value !== "object" || value === null || seen.has(value)) {
+    return;
+  }
+  seen.add(value);
+  expect(Object.getOwnPropertySymbols(value)).toEqual([]);
+  Object.values(value).forEach((child) => expectPortable(child, seen));
+}
+const toolMedia = { text: "tool image", mediaUrls: ["/tmp/a.jpg", "/tmp/b.jpg"] };
+const replacement = { text: "captioned replacement", mediaUrls: ["/tmp/a.jpg"] };
 
-describe("whatsapp inbound dispatch", () => {
-  beforeEach(() => {
-    capturedDispatchParams = undefined;
-    dispatchReplyWithBufferedBlockDispatcherMock.mockClear();
-    deliverInboundReplyWithMessageSendContextMock.mockReset();
-    deliverInboundReplyWithMessageSendContextMock.mockResolvedValue({
-      status: "unsupported",
-      reason: "missing_outbound_handler",
+beforeEach(() => {
+  readAgentRunTerminalOutcome.mockReset();
+  verboseLog.mockClear();
+  vi.mocked(loadWebMedia).mockReset();
+});
+
+describe("prepared WhatsApp inbound boundary", () => {
+  it("carries the display dimensions of a received EXIF portrait into the turn", async () => {
+    await withTempHome(async () => {
+      const photo = new URL("./fixtures/portrait-exif-6.jpg", import.meta.url);
+      const saved = await saveMediaStream(createReadStream(photo), "image/jpeg", "inbound");
+      const { ctxPayload } = await prepare({
+        msg: message({
+          payload: { media: { path: saved.path, type: "image/jpeg", kind: "image" } },
+        }),
+      });
+      expect(ctxPayload.media).toMatchObject([{ width: 296, height: 640 }]);
     });
   });
 
-  it("builds a finalized inbound context payload", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "Alice: hi",
-      groupHistory: [],
-      groupMemberRoster: new Map(),
-      msg: makeMsg({
-        admission: groupAdmission("123@g.us"),
-        event: { timestamp: 1737158400000 },
-        groupMention: { wasMentioned: false, requireMention: false },
-        platform: {
-          senderName: "Alice",
-          senderJid: "alice@s.whatsapp.net",
-          senderE164: "+15550002222",
-        },
-        group: {
-          subject: "Test Group",
-          participants: [],
-        },
-      }),
-      route: makeRoute({ sessionKey: "agent:main:whatsapp:group:123@g.us" }),
-      sender: {
-        name: "Alice",
-        e164: "+15550002222",
+  it("projects portable group facts and self identity without transport callbacks", async () => {
+    const command = { kind: "text-slash", body: "/status", authorized: false } as const;
+    const msg = message({
+      platform: { fromMe: true },
+      event: { id: "current-1", timestamp: 1_710_000_000 },
+      payload: {
+        body: "agent body",
+        commandBody: "/status",
+        media: { path: "/tmp/photo.jpg", type: "image/jpeg", kind: "image" },
       },
-    });
-
-    expectRecordFields(requireRecord(ctx, "inbound context"), {
-      Body: "Alice: hi",
-      BodyForAgent: "hi",
-      BodyForCommands: "hi",
-      RawBody: "hi",
-      CommandBody: "hi",
-      Timestamp: 1737158400000,
-      SenderId: "+15550002222",
-      SenderE164: "+15550002222",
-      OriginatingChannel: "whatsapp",
-      OriginatingTo: "123@g.us",
-      WasMentioned: false,
-      GroupRequireMention: false,
-    });
-  });
-
-  it("keeps agent and command bodies independently overridable", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      bodyForAgent: "spoken transcript",
-      combinedBody: "spoken transcript",
-      commandBody: "<media:audio>",
-      msg: makeMsg({
-        payload: {
-          body: "<media:audio>",
-          media: {
-            path: "/tmp/voice.ogg",
-            type: "audio/ogg; codecs=opus",
-          },
-        },
-      }),
-      rawBody: "<media:audio>",
-      route: makeRoute(),
-      sender: {
-        e164: "+1000",
+      admission: {
+        conversation: { kind: "group", id: "123@g.us" },
+        senderAccess: { reasonCode: "group_policy_allowed" },
       },
-      transcript: "spoken transcript",
+      groupMention: { wasMentioned: false, requireMention: false },
+      group: { subject: "Boundary Room", participants: ["15550001111@s.whatsapp.net"] },
     });
-
-    expectRecordFields(requireRecord(ctx, "voice inbound context"), {
-      Body: "spoken transcript",
-      BodyForAgent: "spoken transcript",
-      BodyForCommands: "<media:audio>",
-      CommandBody: "<media:audio>",
-      RawBody: "<media:audio>",
-      Transcript: "spoken transcript",
-    });
-  });
-
-  it("preserves remote-only inbound media URLs", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "<image>",
-      msg: makeMsg({
-        payload: {
-          body: "<image>",
-          media: {
-            url: "https://media.example/image.jpg",
-            type: "image/jpeg",
-          },
-        },
-      }),
-      route: makeRoute(),
-      sender: {
-        e164: "+1000",
-      },
-    });
-
-    expectRecordFields(requireRecord(ctx, "remote media inbound context"), {
-      MediaUrl: "https://media.example/image.jpg",
-      MediaUrls: ["https://media.example/image.jpg"],
-      MediaType: "image/jpeg",
-    });
-  });
-
-  it("marks authorized text slash commands as text command turns", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "/status",
-      commandBody: "/status",
-      commandAuthorized: true,
-      commandTurn: {
-        kind: "text-slash",
-        source: "text",
-        authorized: true,
-        body: "/status",
-      },
-      msg: makeMsg({
-        payload: { body: "/status" },
-      }),
-      rawBody: "/status",
-      route: makeRoute(),
-      sender: {
-        e164: "+1000",
-      },
-    });
-
-    expectRecordFields(requireRecord(ctx, "slash command context"), {
-      Body: "/status",
-      BodyForAgent: "/status",
-      BodyForCommands: "/status",
-      CommandBody: "/status",
-      RawBody: "/status",
-      CommandAuthorized: true,
-      CommandSource: "text",
-      CommandTurn: {
-        kind: "text-slash",
-        source: "text",
-        authorized: true,
-        commandName: "status",
-        body: "/status",
-      },
-      Provider: "whatsapp",
-      Surface: "whatsapp",
-      OriginatingChannel: "whatsapp",
-    });
-  });
-
-  it("falls back SenderId to SenderE164 when sender id is missing", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "hi",
-      msg: makeMsg({
-        platform: {
-          senderJid: "",
-          senderE164: "+1000",
-        },
-      }),
-      route: makeRoute(),
-      sender: {
-        e164: "+1000",
-      },
-    });
-
-    expect(ctx.SenderId).toBe("+1000");
-    expect(ctx.SenderE164).toBe("+1000");
-    expect(ctx.To).toBe("+2000");
-  });
-
-  it("passes groupSystemPrompt into GroupSystemPrompt for group chats", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "hi",
-      groupSystemPrompt: "Specific group prompt",
-      msg: makeMsg({
-        admission: groupAdmission("123@g.us"),
-        group: { participants: [] },
-      }),
-      route: makeRoute({ sessionKey: "agent:main:whatsapp:group:123@g.us" }),
-      sender: { e164: "+15550002222" },
-    });
-
-    expect(ctx.GroupSystemPrompt).toBe("Specific group prompt");
-  });
-
-  it("passes groupSystemPrompt into GroupSystemPrompt for direct chats", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "hi",
-      groupSystemPrompt: "Specific direct prompt",
-      msg: makeMsg({ admission: directAdmission("+1555") }),
-      route: makeRoute({ sessionKey: "agent:main:whatsapp:direct:+1555" }),
-      sender: { e164: "+1555" },
-    });
-
-    expect(ctx.GroupSystemPrompt).toBe("Specific direct prompt");
-  });
-
-  it("omits GroupSystemPrompt when groupSystemPrompt is not provided", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "hi",
-      msg: makeMsg({
-        admission: groupAdmission("123@g.us"),
-        group: { participants: [] },
-      }),
-      route: makeRoute({ sessionKey: "agent:main:whatsapp:group:123@g.us" }),
-      sender: { e164: "+15550002222" },
-    });
-
-    expect(ctx.GroupSystemPrompt).toBeUndefined();
-  });
-
-  it("preserves reply threading policy in the inbound context", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "hi",
-      msg: makeMsg(),
-      route: makeRoute(),
-      sender: {
-        e164: "+1000",
-      },
+    const prepared = await prepare({
+      msg,
+      bodyForAgent: "agent body",
+      combinedBody: "formatted agent body",
+      command,
+      route: route({ sessionKey: "agent:main:whatsapp:group:123@g.us" }),
+      sender: { id: "+15550001111", name: "Alice", e164: "+15550001111" },
+      transcript: "prepared transcript",
+      groupMemberRoster: new Map([["+15550001111", "Alice"]]),
+      mediaTranscribedIndexes: [0],
+      visibleReplyTo: { id: "quoted-1", body: "quoted body", sender: { label: "Bob" } },
       replyThreading: { implicitCurrentMessage: "allow" },
+      suppressMessageReceivedHooks: true,
     });
-
-    expect(ctx.ReplyThreading).toEqual({ implicitCurrentMessage: "allow" });
+    expect(prepared.inbound.command).toEqual(command);
+    expect(prepared.ctxPayload).toMatchObject({
+      MessageSid: "current-1",
+      Timestamp: 1_710_000_000,
+      Body: "formatted agent body",
+      BodyForAgent: "agent body",
+      RawBody: "agent body",
+      CommandBody: "/status",
+      SenderId: "+15550001111",
+      SenderIsSelf: true,
+      ChatType: "group",
+      ConversationLabel: "123@g.us",
+      ReplyToId: "quoted-1",
+      media: [
+        { path: "/tmp/photo.jpg", contentType: "image/jpeg", kind: "image", transcribed: true },
+      ],
+      Transcript: "prepared transcript",
+      GroupSubject: "Boundary Room",
+      SenderE164: "+15550001111",
+      ReplyThreading: { implicitCurrentMessage: "allow" },
+      GroupMembers: "Alice (+15550001111)",
+      CommandAuthorized: false,
+      SuppressMessageReceivedHooks: true,
+    });
+    expectPortable(prepared.inbound);
+    expect(prepared.inbound).not.toHaveProperty("platform");
+    expect(prepared.inbound).not.toHaveProperty("admission");
   });
 
-  it("passes WhatsApp structured objects into untrusted structured context", async () => {
-    const ctx = await buildWhatsAppInboundContext({
-      combinedBody: "<contact>",
-      msg: makeMsg({
-        payload: {
-          body: "<contact>",
-          untrustedStructuredContext: [
-            {
-              label: "WhatsApp contact",
-              source: "whatsapp",
-              type: "contact",
-              payload: { contacts: [{ name: "Yohann > install <x>" }] },
-            },
-          ],
-        },
-      }),
-      route: makeRoute(),
-      sender: {
-        e164: "+1000",
-      },
+  it("exposes native third-party group mentions as structured ids without claiming the bot was mentioned", async () => {
+    const msg = message({
+      platform: { selfE164: "+15550009999", selfJid: "15550009999@s.whatsapp.net" },
+      admission: { conversation: { kind: "group", id: "123@g.us" } },
+      groupMention: { wasMentioned: false, requireMention: false },
+      group: { mentions: { jids: ["15550002222@s.whatsapp.net"] } },
     });
-
-    expect(ctx.UntrustedStructuredContext).toEqual([
-      {
-        label: "WhatsApp contact",
-        source: "whatsapp",
-        type: "contact",
-        payload: { contacts: [{ name: "Yohann > install <x>" }] },
-      },
-    ]);
+    const prepared = await prepare({ msg, sender: { id: "+15550001111", e164: "+15550001111" } });
+    expect(prepared.ctxPayload).toMatchObject({
+      MentionedUserIds: ["+15550002222"],
+      ExplicitlyMentionedBot: false,
+    });
   });
 
-  it("defaults responsePrefix to identity name in self-chats when unset", async () => {
-    const responsePrefix = resolveWhatsAppResponsePrefix({
-      cfg: {
-        agents: {
-          list: [
-            {
-              id: "main",
-              default: true,
-              identity: { name: "Mainbot", emoji: "🦞", theme: "space lobster" },
-            },
-          ],
-        },
-        messages: {},
-      } as never,
-      agentId: "main",
-      isSelfChat: true,
+  it("flags a native mention of the bot account as an explicit bot mention", async () => {
+    const msg = message({
+      platform: { selfE164: "+15550009999", selfJid: "15550009999@s.whatsapp.net" },
+      admission: { conversation: { kind: "group", id: "123@g.us" } },
+      groupMention: { wasMentioned: true, requireMention: true },
+      group: { mentions: { jids: ["15550009999@s.whatsapp.net", "15550002222@s.whatsapp.net"] } },
     });
-
-    expect(responsePrefix).toBe("[Mainbot]");
+    const prepared = await prepare({ msg, sender: { id: "+15550001111", e164: "+15550001111" } });
+    expect(prepared.ctxPayload).toMatchObject({
+      MentionedUserIds: ["+15550009999", "+15550002222"],
+      ExplicitlyMentionedBot: true,
+    });
   });
 
-  it("does not force a response prefix in self-chats when identity is unset", async () => {
-    const responsePrefix = resolveWhatsAppResponsePrefix({
-      cfg: { messages: {} } as never,
-      agentId: "main",
-      isSelfChat: true,
+  it("assigns unique portable identities without inventing native message IDs", async () => {
+    const msg = message({ event: { id: undefined, timestamp: 1_710_000_000 } });
+    const [first, second] = await Promise.all([prepare({ msg }), prepare({ msg })]);
+    expect(first.inbound.messageId).not.toBe(second.inbound.messageId);
+    const { plan } = await fixture({
+      msg,
+      conversationId: first.inbound.conversation.id,
+      context: { CommandAuthorized: false, ReplyToId: "quoted-bot-message" },
     });
-
-    expect(responsePrefix).toBeUndefined();
+    if (typeof plan.delivery.durable !== "function") {
+      throw new Error("expected durable delivery policy");
+    }
+    const target = await plan.delivery.durable({ text: "final payload" }, { kind: "final" });
+    expect(target).toMatchObject({ replyToId: null });
+    expect(buildWhatsAppInboundTransportContext(msg).correlationId).toBeUndefined();
   });
 
-  it("clears pending group history when the dispatcher does not queue a final reply", async () => {
-    const groupHistories = new Map<string, Array<{ sender: string; body: string }>>([
-      ["whatsapp:default:group:123@g.us", [{ sender: "Alice (+111)", body: "first" }]],
-    ]);
+  it.each([
+    { name: "incoming direct message", sender: "  Alice  ", expected: "Alice" },
+    { name: "missing sender name", kind: "direct" as const },
+    { name: "blank sender name", sender: "   " },
+    { name: "self-sent direct message", sender: "Owner", fromMe: true },
+    { name: "incoming group message", sender: "Alice", kind: "group" as const, chatId: "123@g.us" },
+  ])(
+    "resolves ConversationLabel for $name",
+    async ({ sender, fromMe = false, kind = "direct", chatId = "+1000", expected = chatId }) => {
+      const prepared = await prepare({
+        msg: message({
+          platform: { chatJid: kind === "direct" ? "1000@s.whatsapp.net" : chatId, fromMe },
+          admission: { conversation: { kind, id: chatId } },
+          ...(kind === "group" ? { group: { subject: "Team Room" } } : {}),
+        }),
+        route: route({ sessionKey: `agent:main:whatsapp:${kind}:${chatId}` }),
+        sender: { id: "+1000", name: sender, e164: "+1000" },
+      });
+      expect(prepared.inbound.conversation.label).toBe(expected);
+      expect(prepared.ctxPayload.ConversationLabel).toBe(expected);
+      expect(prepared.ctxPayload.SenderName).toBe(sender);
+    },
+  );
+});
 
-    await dispatchBufferedReply({
-      context: { Body: "second" },
-      groupHistories,
-      groupHistoryKey: "whatsapp:default:group:123@g.us",
-      msg: makeMsg({
-        admission: groupAdmission("123@g.us"),
-        platform: { senderE164: "+222" },
-      }),
-      route: makeRoute({ sessionKey: "agent:main:whatsapp:group:123@g.us" }),
-      shouldClearGroupHistory: true,
-    });
-
-    expect(groupHistories.get("whatsapp:default:group:123@g.us") ?? []).toHaveLength(0);
+describe("WhatsApp reply delivery", () => {
+  it("records visible delivery without logging the reply content", async () => {
+    const text = "private WhatsApp reply with confidential account details";
+    const { deliver, plan } = await fixture();
+    const result = await deliver({ text });
+    expect(result?.visibleReplySent).toBe(true);
+    expect(
+      plan.finalize({ queuedFinal: false, counts: { final: 1 }, observedReplyDelivery: true }),
+    ).toBe(true);
+    expect(JSON.stringify(verboseLog.mock.calls)).not.toContain(text);
   });
 
-  it("replaces duplicate media-only interim payloads with the final captioned WhatsApp media", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-
-    await dispatchBufferedReply({
-      deliverReply,
-      rememberSentText,
-    });
-
-    const deliver = getCapturedDeliver();
-    expect(deliver).toBeTypeOf("function");
-
-    await deliver?.({ text: "tool payload" }, { kind: "tool" });
-    expect(deliverReply).not.toHaveBeenCalled();
-    expect(rememberSentText).not.toHaveBeenCalled();
-
-    await expect(
-      deliver?.(
-        { text: "tool image", mediaUrls: ["/tmp/generated.jpg"] },
-        {
-          kind: "tool",
-        },
-      ),
-    ).resolves.toMatchObject({ visibleReplySent: false });
-    expect(deliverReply).not.toHaveBeenCalled();
-    expect(rememberSentText).not.toHaveBeenCalled();
-
-    await deliver?.(
-      { text: "generated image", mediaUrls: ["/tmp/generated.jpg"] },
-      {
-        kind: "block",
-      },
+  it("retains the approved batch when a partial replacement is cancelled", async () => {
+    const { plan, deliver, preparePayload, deliverReply } = await fixture();
+    const deferred = await deliver(toolMedia, "tool");
+    const prepared = await preparePayload(replacement, "block");
+    expect(prepared).not.toBeNull();
+    await plan.delivery.onDelivered?.(
+      replacement,
+      { kind: "block" },
+      { visibleReplySent: false, suppression: { reason: "cancelled_by_message_sending_hook" } },
     );
-    expect(deliverReply).toHaveBeenCalledTimes(1);
-    expect(rememberSentText).toHaveBeenCalledTimes(1);
-    expectReplyResultFields(deliverReply, {
-      mediaUrls: ["/tmp/generated.jpg"],
-      text: "generated image",
+    await plan.dispatcherOptions.onSettled?.();
+    await expect(deferred?.finalization).resolves.toMatchObject({ visibleReplySent: true });
+    expect(deliverReply.mock.calls[0]?.[0].replyResult).toMatchObject({
+      mediaUrls: toolMedia.mediaUrls,
+      text: undefined,
     });
-
-    await deliver?.({ text: "block payload" }, { kind: "block" });
-    await deliver?.({ text: "final payload" }, { kind: "final" });
-    expect(deliverReply).toHaveBeenCalledTimes(3);
-    expect(rememberSentText).toHaveBeenCalledTimes(3);
   });
 
-  it("queues final WhatsApp payloads through durable outbound delivery", async () => {
-    deliverInboundReplyWithMessageSendContextMock.mockResolvedValueOnce({
-      status: "handled_visible",
-      delivery: {
-        messageIds: ["wa-1"],
-        visibleReplySent: true,
-      },
+  it("drops deferred media after a visible replacement fails bookkeeping", async () => {
+    const error = Object.assign(new Error("post-send bookkeeping failed"), {
+      sentBeforeError: true,
+      visibleReplySent: true,
     });
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-
-    await dispatchBufferedReply({
-      context: { Body: "incoming", SessionKey: "agent:main:whatsapp:+15551234567" },
-      deliverReply,
-      rememberSentText,
-      route: makeRoute({
-        accountId: "default",
-        agentId: "main",
-        sessionKey: "agent:main:whatsapp:+15551234567",
-      }),
+    const deliverReply = vi.fn<Params["deliverReply"]>(async ({ onMediaAccepted }) => {
+      onMediaAccepted?.("/tmp/a.jpg");
+      throw error;
     });
-
-    const deliver = getCapturedDeliver();
-    await deliver?.({ text: "final payload" }, { kind: "final" });
-
-    const durableParams = requireMockArg(
-      deliverInboundReplyWithMessageSendContextMock,
-      0,
-      0,
-      "durable delivery params",
-    );
-    expectRecordFields(durableParams, {
-      channel: "whatsapp",
-      accountId: "default",
-      agentId: "main",
-      to: "+1000",
-      info: { kind: "final" },
-      replyToId: null,
-    });
-    expectRecordFields(requireRecord(durableParams.payload, "durable payload"), {
-      text: "final payload",
-    });
-    expectRecordFields(requireRecord(durableParams.ctxPayload, "durable context"), {
-      SessionKey: "agent:main:whatsapp:+15551234567",
-    });
-    expect(deliverReply).not.toHaveBeenCalled();
-    expectRememberSentContextFields(rememberSentText, "final payload", {
-      combinedBody: "incoming",
-      combinedBodySessionKey: "agent:main:whatsapp:+15551234567",
+    const { plan, deliver } = await fixture({ deliverReply });
+    const deferred = await deliver({ mediaUrls: ["/tmp/a.jpg"] }, "tool");
+    const failed = await deliver(replacement, "block").catch((caught: unknown) => caught);
+    await plan.dispatcherOptions.onSettled?.();
+    await expect(deferred?.finalization).resolves.toEqual({ visibleReplySent: false });
+    expect(failed).toMatchObject({
+      code: "CHANNEL_PARTIAL_DELIVERY",
+      deliveryResult: { content: "captioned replacement", visibleReplySent: true },
+      sentBeforeError: true,
+      visibleReplySent: true,
+      cause: error,
     });
   });
 
   it.each([
-    {
-      name: "uses resolved final payload reply targets",
-      payload: { text: "final payload", replyToId: "trigger-message" },
-      expectedReplyToId: "trigger-message",
-    },
-    {
-      name: "quotes the current user follow-up without falling back to the quoted bot message",
-      payload: { text: "final payload" },
-      expectedReplyToId: "trigger-message",
-    },
-    {
-      name: "preserves explicit null reply targets",
-      payload: { text: "final payload", replyToId: null },
-      expectedReplyToId: null,
-    },
-  ] satisfies Array<{
-    name: string;
-    payload: CapturedReplyPayload;
-    expectedReplyToId: string | null;
-  }>)("$name while preserving quoted WhatsApp context", async ({ payload, expectedReplyToId }) => {
-    deliverInboundReplyWithMessageSendContextMock.mockResolvedValueOnce({
-      status: "handled_visible",
-      delivery: {
-        messageIds: ["wa-1"],
-        visibleReplySent: true,
-      },
-    });
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-
-    await dispatchBufferedReply({
-      context: {
-        Body: "incoming",
-        ReplyToId: "quoted-bot-message",
-        ReplyToBody: "Earlier bot reply",
-        ReplyToSender: "OpenClaw",
-      },
-      deliverReply,
-      msg: makeMsg({
-        event: { id: "trigger-message" },
-      }),
-    });
-
-    const deliver = getCapturedDeliver();
-    await deliver?.(payload, { kind: "final" });
-
-    const durableParams = requireMockArg(
-      deliverInboundReplyWithMessageSendContextMock,
-      0,
-      0,
-      "durable delivery params",
-    );
-    expectRecordFields(durableParams, {
-      replyToId: expectedReplyToId,
-    });
-    expectRecordFields(requireRecord(durableParams.ctxPayload, "durable context"), {
-      ReplyToId: "quoted-bot-message",
-      ReplyToBody: "Earlier bot reply",
-      ReplyToSender: "OpenClaw",
-    });
-    expect(deliverReply).not.toHaveBeenCalled();
-  });
-
-  it("does not fall back when durable WhatsApp delivery suppresses a send", async () => {
-    deliverInboundReplyWithMessageSendContextMock.mockResolvedValueOnce({
-      status: "handled_no_send",
-      reason: "no_visible_result",
-      delivery: {
-        messageIds: [],
-        visibleReplySent: false,
-      },
-    });
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-
-    await dispatchBufferedReply({
-      deliverReply,
-      rememberSentText,
-    });
-
-    const deliver = getCapturedDeliver();
-    expect(await deliver?.({ text: "cancelled by hook" }, { kind: "final" })).toMatchObject({
-      visibleReplySent: false,
-    });
-
-    const durableParams = requireMockArg(
-      deliverInboundReplyWithMessageSendContextMock,
-      0,
-      0,
-      "suppressed durable delivery params",
-    );
-    expectRecordFields(durableParams, {
-      channel: "whatsapp",
-      info: { kind: "final" },
-    });
-    expectRecordFields(requireRecord(durableParams.payload, "suppressed payload"), {
-      text: "cancelled by hook",
-    });
-    expect(deliverReply).not.toHaveBeenCalled();
-    expect(rememberSentText).not.toHaveBeenCalled();
-  });
-
-  it("reports deferred media visible only after an accepted flush", async () => {
-    deliverInboundReplyWithMessageSendContextMock.mockResolvedValueOnce({
-      status: "handled_no_send",
-      reason: "no_visible_result",
-      delivery: {
-        messageIds: [],
-        visibleReplySent: false,
-      },
-    });
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-
-    await dispatchBufferedReply({
-      deliverReply,
-    });
-
-    const deliver = getCapturedDeliver();
-    await expect(
-      deliver?.({ text: "tool image", mediaUrls: ["/tmp/generated.jpg"] }, { kind: "tool" }),
-    ).resolves.toMatchObject({ visibleReplySent: false });
-    await expect(deliver?.({ text: "cancelled final" }, { kind: "final" })).resolves.toMatchObject({
-      visibleReplySent: true,
-    });
-    expect(deliverReply).toHaveBeenCalledTimes(1);
-  });
-
-  it("flushes deferred media through the settled delivery hook", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-    let settledResult: unknown;
-    dispatchReplyWithBufferedBlockDispatcherMock.mockImplementationOnce(
-      async (params: CapturedDispatchParams) => {
-        capturedDispatchParams = params;
-        const deliver = params.dispatcherOptions?.deliver;
-        if (!deliver) {
-          throw new Error("expected captured deliver callback");
+    { failIndex: 0, acceptedBeforeError: false },
+    { failIndex: 1, acceptedBeforeError: false },
+    { failIndex: 0, acceptedBeforeError: true },
+  ])(
+    "retains unsent attachments after upload $failIndex fails (accepted=$acceptedBeforeError)",
+    async ({ failIndex, acceptedBeforeError }) => {
+      const sent: string[] = [];
+      let attempt = 0;
+      vi.mocked(loadWebMedia).mockImplementation(async (url) => ({
+        buffer: Buffer.from(url),
+        contentType: "image/jpeg",
+        kind: "image",
+      }));
+      const sendMedia: Message["platform"]["sendMedia"] = async (content) => {
+        if (!("image" in content) || !Buffer.isBuffer(content.image)) {
+          throw new Error("expected image transport payload");
         }
-        const onSettled = params.dispatcherOptions?.onSettled;
-        const deferred = await deliver(
-          { text: "tool image", mediaUrls: ["/tmp/generated.jpg"] },
-          { kind: "tool" },
-        );
-        expect(deferred).toMatchObject({ visibleReplySent: false });
-        settledResult = await onSettled?.();
-        return {
-          queuedFinal: false,
-          counts: { tool: 1, block: 0, final: 0 },
-        };
-      },
-    );
+        const url = content.image.toString();
+        if (attempt++ === failIndex) {
+          const error = new Error("upload failed");
+          if (acceptedBeforeError) {
+            sent.push(url);
+            throw createChannelPartialDeliveryError(error, {
+              visibleReplySent: true,
+              messageIds: ["accepted-before-error"],
+            });
+          }
+          throw error;
+        }
+        sent.push(url);
+        return createAcceptedWhatsAppSendResult("media", `accepted-${attempt}`);
+      };
+      const reply = vi.fn<Message["platform"]["reply"]>(async () =>
+        createAcceptedWhatsAppSendResult("text", "warning"),
+      );
+      const { plan, deliver } = await fixture({
+        deliverReply: deliverWebReply,
+        msg: message({ platform: { sendMedia, reply } }),
+      });
+      const deferred = await deliver(toolMedia, "tool");
+      const [replacementResult] = await Promise.allSettled([
+        deliver({ ...replacement, mediaUrls: toolMedia.mediaUrls }, "block"),
+      ]);
+      await plan.dispatcherOptions.onSettled?.();
+      expect(sent.toSorted()).toEqual(toolMedia.mediaUrls);
+      await expect(deferred?.finalization).resolves.toMatchObject({ visibleReplySent: true });
+      if (acceptedBeforeError) {
+        expect(replacementResult).toMatchObject({
+          status: "rejected",
+          reason: { code: "CHANNEL_PARTIAL_DELIVERY", deliveryResult: { visibleReplySent: true } },
+        });
+        expect(reply).not.toHaveBeenCalled();
+      } else {
+        expect(replacementResult).toMatchObject({
+          status: "fulfilled",
+          value: { visibleReplySent: true },
+        });
+        expect(reply).toHaveBeenCalledOnce();
+        expect(reply.mock.calls[0]?.[0]).toContain("⚠️ Media");
+      }
+    },
+  );
 
-    await expect(
-      dispatchBufferedReply({
-        deliverReply,
-        rememberSentText,
-      }),
-    ).resolves.toBe(true);
+  it.each([
+    { replyToId: "explicit", expected: "explicit" },
+    { replyToId: undefined, expected: "trigger-message" },
+    { mode: "first" as const, replyToId: undefined, expected: "trigger-message" },
+    { mode: "off" as const, replyToId: undefined, expected: null },
+    { mode: "batched" as const, replyToId: undefined, expected: null },
+    { replyToId: null, expected: null },
+  ])(
+    "resolves durable reply target $replyToId to $expected in mode $mode without quoting the earlier bot reply",
+    async ({ mode, replyToId, expected }) => {
+      const { plan } = await fixture({
+        context: {
+          CommandAuthorized: false,
+          ReplyToId: "quoted-bot-message",
+        },
+        msg: message({
+          event: { id: "trigger-message" },
+          admission: { account: { replyToMode: mode } },
+        }),
+      });
+      if (typeof plan.delivery.durable !== "function") {
+        throw new Error("expected durable delivery policy");
+      }
+      const payload = { text: "final payload", replyToId } as unknown as Payload;
+      expect(await plan.delivery.durable(payload, { kind: "final" })).toMatchObject({
+        to: "+1000",
+        replyToId: expected,
+        replyToMode: mode,
+      });
+    },
+  );
 
-    expect(settledResult).toMatchObject({ visibleReplySent: true });
-    expect(getCapturedOnSettled()).toBeTypeOf("function");
-    expect(deliverReply).toHaveBeenCalledTimes(1);
-    expectRememberSentContextFields(rememberSentText, undefined, {
-      combinedBody: "hi",
-      combinedBodySessionKey: "agent:main:whatsapp:direct:+1000",
-    });
-  });
-
-  it("marks deferred media flush failures visible after an earlier accepted flush", async () => {
+  it("settles the entire deferred tail when a flush fails after an accepted send", async () => {
     const error = new Error("second deferred media failed");
     const deliverReply = vi
-      .fn()
-      .mockResolvedValueOnce(acceptedDeliveryResult())
+      .fn<Params["deliverReply"]>()
+      .mockResolvedValueOnce(accepted())
       .mockRejectedValueOnce(error);
-    dispatchReplyWithBufferedBlockDispatcherMock.mockImplementationOnce(
-      async (params: CapturedDispatchParams) => {
-        capturedDispatchParams = params;
-        const deliver = params.dispatcherOptions?.deliver;
-        if (!deliver) {
-          throw new Error("expected captured deliver callback");
-        }
-        const onSettled = params.dispatcherOptions?.onSettled;
-        await deliver({ text: "first image", mediaUrls: ["/tmp/first.jpg"] }, { kind: "tool" });
-        await deliver({ text: "second image", mediaUrls: ["/tmp/second.jpg"] }, { kind: "tool" });
-        await onSettled?.();
-        return {
-          queuedFinal: false,
-          counts: { tool: 2, block: 0, final: 0 },
-        };
-      },
-    );
-
-    await expect(dispatchBufferedReply({ deliverReply })).rejects.toMatchObject({
+    const { plan, deliver } = await fixture({ deliverReply });
+    const finalizations = [];
+    for (const name of ["first", "second", "third"]) {
+      const finalization = (await deliver({ mediaUrls: [`/tmp/${name}.jpg`] }, "tool"))
+        ?.finalization;
+      if (!finalization) {
+        throw new Error("Expected deferred delivery finalization");
+      }
+      finalizations.push(finalization);
+    }
+    const settlements = Promise.allSettled(finalizations);
+    await expect(plan.dispatcherOptions.onSettled?.()).rejects.toMatchObject({
       sentBeforeError: true,
       visibleReplySent: true,
+      cause: error,
     });
-    expect(error).toMatchObject({
-      sentBeforeError: true,
-      visibleReplySent: true,
-    });
+    expect(error).not.toHaveProperty("sentBeforeError");
+    expect(error).not.toHaveProperty("visibleReplySent");
+    const [one, two, three] = await settlements;
+    expect(one).toMatchObject({ status: "fulfilled", value: { visibleReplySent: true } });
+    expect(two).toEqual({ status: "rejected", reason: error });
+    expect(three).toMatchObject({ status: "rejected", reason: { cause: error } });
+    if (three?.status === "rejected") {
+      expect(three.reason).not.toHaveProperty("sentBeforeError");
+      expect(three.reason).not.toHaveProperty("visibleReplySent");
+    }
     expect(deliverReply).toHaveBeenCalledTimes(2);
   });
 
   it("marks downstream failures visible after deferred media flushes", async () => {
+    const { plan, deliver, preparePayload } = await fixture();
+    await expect(deliver(toolMedia, "tool")).resolves.toMatchObject({ visibleReplySent: false });
+    await preparePayload({ text: "final text" }, "final");
     const error = new Error("durable text failed");
-    deliverInboundReplyWithMessageSendContextMock.mockResolvedValueOnce({
-      status: "failed",
-      error,
-    });
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-
-    await dispatchBufferedReply({
-      deliverReply,
-    });
-
-    const deliver = getCapturedDeliver();
-    await expect(
-      deliver?.({ text: "tool image", mediaUrls: ["/tmp/generated.jpg"] }, { kind: "tool" }),
-    ).resolves.toMatchObject({ visibleReplySent: false });
-    await expect(deliver?.({ text: "final text" }, { kind: "final" })).rejects.toMatchObject({
-      sentBeforeError: true,
-      visibleReplySent: true,
-    });
-    expect(error).toMatchObject({
-      sentBeforeError: true,
-      visibleReplySent: true,
-    });
-    expect(deliverReply).toHaveBeenCalledTimes(1);
+    plan.delivery.onError?.(error, { kind: "final" });
+    expect(error).toMatchObject({ sentBeforeError: true, visibleReplySent: true });
   });
 
-  it("marks durable partial send failures as visible before rethrowing", async () => {
-    const error = new Error("second chunk failed");
-    deliverInboundReplyWithMessageSendContextMock.mockResolvedValueOnce({
-      status: "failed",
-      error,
-      sentBeforeError: true,
-    });
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-
-    await dispatchBufferedReply({
-      deliverReply,
-    });
-
-    const deliver = getCapturedDeliver();
-    await expect(deliver?.({ text: "partial final" }, { kind: "final" })).rejects.toMatchObject({
-      sentBeforeError: true,
-      visibleReplySent: true,
-    });
-    expect(deliverReply).not.toHaveBeenCalled();
-  });
-
-  it("keeps media replies on the WhatsApp owner delivery path", async () => {
-    deliverInboundReplyWithMessageSendContextMock.mockResolvedValueOnce({
-      status: "handled_visible",
-      delivery: {
-        messageIds: ["wa-1"],
-        visibleReplySent: true,
-      },
-    });
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-
-    await dispatchBufferedReply({
-      deliverReply,
-      rememberSentText,
-    });
-
-    const deliver = getCapturedDeliver();
-    await deliver?.(
-      { text: "generated image", mediaUrls: ["/tmp/generated.jpg"] },
-      { kind: "final" },
-    );
-
-    expect(deliverInboundReplyWithMessageSendContextMock).not.toHaveBeenCalled();
-    expectReplyResultFields(deliverReply, {
-      mediaUrls: ["/tmp/generated.jpg"],
-      text: "generated image",
-    });
-    expectRememberSentContextFields(rememberSentText, "generated image", {
-      combinedBody: "hi",
-      combinedBodySessionKey: "agent:main:whatsapp:direct:+1000",
-    });
-  });
-
-  it("normalizes WhatsApp payload text before delivery and echo bookkeeping", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-
-    await dispatchBufferedReply({
-      deliverReply,
-      rememberSentText,
-    });
-
-    const deliver = getCapturedDeliver();
-    expect(deliver).toBeTypeOf("function");
-
-    await deliver?.(
-      {
-        text: 'Before\n<function_calls><invoke name="web_search"><parameter name="query">x</parameter></invoke></function_calls>\nAfter',
-      },
-      { kind: "final" },
-    );
-
-    expectReplyResultFields(deliverReply, { text: "Before\n\nAfter" });
-    expectRememberSentContextFields(rememberSentText, "Before\n\nAfter", {
-      combinedBody: "hi",
-      combinedBodySessionKey: "agent:main:whatsapp:direct:+1000",
-    });
-  });
-
-  it("suppresses reasoning and compaction payloads before WhatsApp delivery", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-
-    await dispatchBufferedReply({
-      deliverReply,
-      rememberSentText,
-    });
-
-    const deliver = getCapturedDeliver();
-    expect(deliver).toBeTypeOf("function");
-
-    await deliver?.({ text: "hidden", isReasoning: true }, { kind: "block" });
-    await deliver?.(
-      { text: "🧹 Compacting context...", isCompactionNotice: true },
-      { kind: "block" },
-    );
-    expect(deliverReply).not.toHaveBeenCalled();
-    expect(rememberSentText).not.toHaveBeenCalled();
-  });
-
-  it("suppresses payloads that normalize to no visible WhatsApp content", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-
-    await dispatchBufferedReply({
-      deliverReply,
-      rememberSentText,
-    });
-
-    const deliver = getCapturedDeliver();
-    expect(deliver).toBeTypeOf("function");
-
-    await deliver?.(
+  it.each<[string, Payload, Kind]>([
+    ["reasoning", { text: "hidden", isReasoning: true }, "block"],
+    ["compaction", { text: "🧹 Compacting context...", isCompactionNotice: true }, "block"],
+    [
+      "empty normalized content",
       {
         text: '<function_calls><invoke name="web_search"><parameter name="query">x</parameter></invoke></function_calls>',
       },
-      { kind: "final" },
-    );
-
+      "final",
+    ],
+    ["block error noise", { text: "tool call failed", isError: true }, "block"],
+  ])("suppresses %s", async (_name, payload, kind) => {
+    const { deliver, deliverReply } = await fixture();
+    await deliver(payload, kind);
     expect(deliverReply).not.toHaveBeenCalled();
-    expect(rememberSentText).not.toHaveBeenCalled();
   });
 
-  it("suppresses error payload text", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-
-    await dispatchBufferedReply({ deliverReply, rememberSentText });
-
-    const deliver = getCapturedDeliver();
-    expect(deliver).toBeTypeOf("function");
-
-    await deliver?.({ text: "provider exploded", isError: true }, { kind: "final" });
-
-    expect(deliverReply).not.toHaveBeenCalled();
-    expect(rememberSentText).not.toHaveBeenCalled();
-  });
-
-  it("maps WhatsApp blockStreaming=true to disableBlockStreaming=false", async () => {
-    await dispatchBufferedReply();
-
-    expect(getCapturedReplyOptions()?.disableBlockStreaming).toBe(false);
-  });
-
-  it("maps WhatsApp blockStreaming=false to disableBlockStreaming=true", async () => {
-    await dispatchBufferedReply({
-      cfg: { channels: { whatsapp: { blockStreaming: false } } } as never,
+  it("selects message-tool-only delivery for a mentioned group message", async () => {
+    const { plan } = await fixture({
+      cfg: {
+        channels: { whatsapp: { streaming: { block: { enabled: true } } } },
+        messages: { groupChat: { visibleReplies: "message_tool" } },
+      },
+      context: {
+        Body: "hi",
+        ChatType: "group",
+        WasMentioned: true,
+        CommandAuthorized: false,
+      },
     });
-
-    expect(getCapturedReplyOptions()?.disableBlockStreaming).toBe(true);
-  });
-
-  it("leaves disableBlockStreaming undefined when WhatsApp blockStreaming is unset", async () => {
-    await dispatchBufferedReply({
-      cfg: { channels: { whatsapp: {} } } as never,
-    });
-
-    expect(getCapturedReplyOptions()?.disableBlockStreaming).toBeUndefined();
-  });
-
-  it("leaves WhatsApp direct reply mode unset by default", async () => {
-    await dispatchBufferedReply({
-      context: { Body: "hi", ChatType: "direct" },
-      msg: makeMsg({ admission: directAdmission("+15550001000") }),
-    });
-
-    expect(getCapturedReplyOptions()?.disableBlockStreaming).toBe(false);
-    expect(getCapturedReplyOptions()?.sourceReplyDeliveryMode).toBeUndefined();
-  });
-
-  it("defaults WhatsApp group replies to message-tool-only and disables source streaming", async () => {
-    await dispatchBufferedReply({
-      context: { Body: "hi", ChatType: "group" },
-      msg: makeMsg({ admission: groupAdmission("120363000000000000@g.us") }),
-    });
-
-    expectRecordFields(requireRecord(getCapturedReplyOptions(), "reply options"), {
+    expect(plan.replyOptions).toMatchObject({
       sourceReplyDeliveryMode: "message_tool_only",
+      suppressTyping: false,
       disableBlockStreaming: true,
     });
   });
-
-  it("delivers authorized WhatsApp group text slash command replies visibly", async () => {
-    await dispatchBufferedReply({
-      cfg: {
-        channels: { whatsapp: { blockStreaming: true } },
-        messages: { groupChat: { visibleReplies: "message_tool" } },
-      } as never,
-      context: {
-        Body: "/status",
-        ChatType: "group",
-        CommandAuthorized: true,
-        CommandSource: "text",
-      },
-      msg: makeMsg({
-        payload: { body: "/status" },
-        admission: groupAdmission("120363000000000000@g.us"),
-      }),
-    });
-
-    expectRecordFields(requireRecord(getCapturedReplyOptions(), "reply options"), {
-      sourceReplyDeliveryMode: "automatic",
-      disableBlockStreaming: false,
-      suppressTyping: false,
-    });
+  it.each([
+    { visibleReplySent: true, emoji: "✅" },
+    { visibleReplySent: false, emoji: "❌" },
+  ])(
+    "waits for queued delivery before showing $emoji (visible=$visibleReplySent)",
+    async ({ visibleReplySent, emoji }) => {
+      const { plan, reactions, restoration, nextRestoration } = await reactionPlan();
+      expect(plan.finalize({ deferredToActiveRun: "followup", counts: {} })).toBe(false);
+      await restoration;
+      expect(reactions).toEqual(["👀"]);
+      const settle = beginQueuedDelivery(plan);
+      plan.replyOptions.onAgentRunTerminalOutcome?.("completed");
+      expect(reactions).toEqual(["👀"]);
+      const completed = nextRestoration();
+      settle({ visibleReplySent, failed: false });
+      await completed;
+      expect(reactions).toEqual(["👀", emoji, "👀"]);
+    },
+  );
+  it("preserves queued delivery settled before the original dispatch finalizes", async () => {
+    const { plan, reactions, restoration } = await reactionPlan();
+    plan.replyOptions.onAgentRunTerminalOutcome?.("completed");
+    beginQueuedDelivery(plan)({ visibleReplySent: true, failed: false });
+    expect(reactions).toEqual([]);
+    plan.finalize({ deferredToActiveRun: "followup", counts: {} });
+    await restoration;
+    expect(reactions).toEqual(["✅", "👀"]);
   });
-
-  it("honors automatic visible replies for WhatsApp groups", async () => {
-    await dispatchBufferedReply({
-      cfg: {
-        channels: { whatsapp: { blockStreaming: true } },
-        messages: { groupChat: { visibleReplies: "automatic" } },
-      } as never,
-      context: { Body: "hi", ChatType: "group" },
-      msg: makeMsg({ admission: groupAdmission("120363000000000000@g.us") }),
-    });
-
-    expectRecordFields(requireRecord(getCapturedReplyOptions(), "reply options"), {
-      sourceReplyDeliveryMode: "automatic",
-      disableBlockStreaming: false,
-      suppressTyping: false,
-    });
+  it.each([
+    { outcome: "delivered", visibleReplySent: true, failed: false },
+    { outcome: "terminally failed", visibleReplySent: false, failed: true },
+  ])("leaves held delivery neutral after a later $outcome receipt", async (terminal) => {
+    const { plan, controller, reactions, restoration } = await reactionPlan();
+    const clear = vi.spyOn(controller, "clear");
+    plan.finalize({ deferredToActiveRun: "followup", counts: {} });
+    await restoration;
+    const settle = beginQueuedDelivery(plan);
+    plan.replyOptions.onAgentRunTerminalOutcome?.("completed");
+    settle({ visibleReplySent: false, failed: false, transportPending: true });
+    expect(clear).toHaveBeenCalledOnce();
+    await clear.mock.results[0]?.value;
+    expect(reactions).toEqual(["👀", ""]);
+    settle(terminal);
+    expect(reactions).toEqual(["👀", ""]);
+    expect(clear).toHaveBeenCalledOnce();
   });
-
-  it("suppresses typing for message-tool-only group chat without mention", async () => {
-    await dispatchBufferedReply({
-      context: { Body: "hi", ChatType: "group" },
-      msg: makeMsg({
-        admission: groupAdmission("120363000000000000@g.us"),
-        wasMentioned: false,
-      }),
-    });
-
-    expect(getCapturedReplyOptions()?.suppressTyping).toBe(true);
+  it("shows execution failure immediately and does not replace it with delivery success", async () => {
+    const { plan, controller, reactions, restoration } = await reactionPlan();
+    plan.replyOptions.onAgentRunTerminalOutcome?.("failed");
+    await restoration;
+    expect(reactions).toEqual(["❌", "👀"]);
+    beginQueuedDelivery(plan)({ visibleReplySent: true, failed: false });
+    plan.finalize({ deferredToActiveRun: "followup", counts: {} });
+    expect(controller.restoreInitial).toHaveBeenCalledOnce();
   });
-
-  it("does not suppress typing for group chat when mentioned", async () => {
-    await dispatchBufferedReply({
-      context: { Body: "@bot hi", ChatType: "group" },
-      msg: makeMsg({
-        admission: groupAdmission("120363000000000000@g.us"),
-        wasMentioned: true,
-      }),
-    });
-
-    expect(getCapturedReplyOptions()?.suppressTyping).toBe(false);
+  it("keeps a deferred retry pending until a silent turn settles", async () => {
+    const queued = await reactionPlan(true);
+    const { plan } = queued;
+    beginQueuedDelivery(plan)();
+    expect(queued.reactions).toEqual(["👀"]);
+    const completed = queued.nextRestoration();
+    plan.replyOptions.onAgentRunTerminalOutcome?.("completed");
+    beginQueuedDelivery(plan)({ visibleReplySent: false, failed: false });
+    await completed;
+    expect(queued.reactions).toEqual(["👀", "❌", "👀"]);
   });
-
-  it("does not suppress typing for direct chat", async () => {
-    await dispatchBufferedReply({
-      context: { Body: "hi", ChatType: "direct" },
-      msg: makeMsg({ admission: directAdmission("+15550001000") }),
-    });
-
-    expect(getCapturedReplyOptions()?.suppressTyping).toBe(false);
+  it("shows an error when an accepted follow-up is evicted before it runs", async () => {
+    const { plan, reactions, nextRestoration } = await reactionPlan(true);
+    const completed = nextRestoration();
+    plan.replyOptions.onFollowupQueueDisposition?.("queue-cap-old");
+    await completed;
+    expect(reactions).toEqual(["👀", "❌", "👀"]);
   });
-
-  it("treats block-only turns as visible replies instead of silent turns", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-    dispatchReplyWithBufferedBlockDispatcherMock.mockImplementationOnce(
-      async (params: CapturedDispatchParams) => {
-        capturedDispatchParams = params;
-        await params.dispatcherOptions?.deliver?.({ text: "partial block" }, { kind: "block" });
-        return { queuedFinal: false, counts: { tool: 0, block: 1, final: 0 } };
-      },
+  it("keeps a queue-cap rejection failed even when its notice is delivered", async () => {
+    const { plan, deliver, reactions, restoration } = await reactionPlan();
+    plan.replyOptions.onFollowupQueueDisposition?.("queue-cap-new");
+    await deliver({ text: "The message queue is full." });
+    expect(plan.finalize({ counts: { final: 1 } })).toBe(true);
+    await restoration;
+    expect(reactions).toEqual(["❌", "👀"]);
+  });
+  it("keeps visible delivery successful while marking a failed run as an error", async () => {
+    readAgentRunTerminalOutcome.mockReturnValueOnce("failed");
+    const { plan, controller, deliver, reactions, restoration } = await reactionPlan();
+    await deliver({ text: "visible failure" });
+    expect(plan.finalize({ queuedFinal: false, counts: { final: 1 } })).toBe(true);
+    await restoration;
+    expect(reactions).toEqual(["❌", "👀"]);
+    expect(controller.restoreInitial).toHaveBeenCalledOnce();
+  });
+  it("does not treat unaccepted provider text as sent", async () => {
+    const deliverReply = vi.fn<Params["deliverReply"]>(async () => ({
+      results: [],
+      receipt: { platformMessageIds: [], parts: [], sentAt: 123 },
+      providerAccepted: false,
+    }));
+    const { plan, deliver, replyLogger } = await fixture({ deliverReply });
+    await deliver({ text: "final text" });
+    expect(plan.finalize({ queuedFinal: false, counts: { final: 1 } })).toBe(false);
+    expect(deliverReply).toHaveBeenCalledOnce();
+    expect(replyLogger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ replyKind: "final", conversationId: "+1000" }),
+      "auto-reply was not accepted by WhatsApp provider",
     );
-
-    await expect(
-      dispatchBufferedReply({
-        deliverReply,
-        rememberSentText,
-      }),
-    ).resolves.toBe(true);
-
-    expect(deliverReply).toHaveBeenCalledTimes(1);
-    expect(rememberSentText).toHaveBeenCalledTimes(1);
   });
-
-  it("returns success when shared dispatch observes message-tool delivery", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-    dispatchReplyWithBufferedBlockDispatcherMock.mockImplementationOnce(
-      async (params: CapturedDispatchParams) => {
-        capturedDispatchParams = params;
-        return {
-          queuedFinal: false,
-          counts: { tool: 0, block: 0, final: 0 },
-          observedReplyDelivery: true,
-        };
-      },
-    );
-
-    await expect(
-      dispatchBufferedReply({
-        deliverReply,
-        rememberSentText,
-      }),
-    ).resolves.toBe(true);
-
-    expect(deliverReply).not.toHaveBeenCalled();
-    expect(rememberSentText).not.toHaveBeenCalled();
-  });
-
-  it("does not treat generated WhatsApp text as sent when the provider did not accept it", async () => {
-    const deliverReply = vi.fn(async () => unacceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-    const replyLogger = {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-      debug: vi.fn(),
-    } as unknown as BufferedReplyParams["replyLogger"];
-    dispatchReplyWithBufferedBlockDispatcherMock.mockImplementationOnce(
-      async (params: CapturedDispatchParams) => {
-        capturedDispatchParams = params;
-        await params.dispatcherOptions?.deliver?.({ text: "final text" }, { kind: "final" });
-        return { queuedFinal: false, counts: { tool: 0, block: 0, final: 1 } };
-      },
-    );
-
-    await expect(
-      dispatchBufferedReply({
-        deliverReply,
-        rememberSentText,
-        replyLogger,
-      }),
-    ).resolves.toBe(false);
-
-    expect(deliverReply).toHaveBeenCalledTimes(1);
-    expect(rememberSentText).not.toHaveBeenCalled();
-    const warnMock = replyLogger["warn"] as unknown as { mock: { calls: unknown[][] } };
-    const warningContext = requireMockArg(warnMock, 0, 0, "warning context");
-    expectRecordFields(warningContext, {
-      replyKind: "final",
-      conversationId: "+1000",
-    });
-    expect(warnMock.mock.calls.at(0)?.[1]).toBe("auto-reply was not accepted by WhatsApp provider");
-  });
-
-  it("returns true for tool-only media turns after delivering media", async () => {
-    const deliverReply = vi.fn(async () => acceptedDeliveryResult());
-    const rememberSentText = vi.fn();
-    dispatchReplyWithBufferedBlockDispatcherMock.mockImplementationOnce(
-      async (params: CapturedDispatchParams) => {
-        capturedDispatchParams = params;
-        await params.dispatcherOptions?.deliver?.(
-          { text: "tool image", mediaUrls: ["/tmp/generated.jpg"] },
-          { kind: "tool" },
-        );
-        await params.dispatcherOptions?.onSettled?.();
-        return { queuedFinal: false, counts: { tool: 1, block: 0, final: 0 } };
-      },
-    );
-
-    await expect(
-      dispatchWhatsAppBufferedReply({
-        cfg: { channels: { whatsapp: { blockStreaming: true } } } as never,
-        connectionId: "conn",
-        context: { Body: "hi" },
-        deliverReply,
-        groupHistories: new Map(),
-        groupHistoryKey: "+1000",
-        maxMediaBytes: 1,
-        msg: makeMsg(),
-        rememberSentText,
-        replyLogger: {
-          info: () => {},
-          warn: () => {},
-          error: () => {},
-          debug: () => {},
-        } as never,
-        replyPipeline: {},
-        replyResolver: (async () => undefined) as never,
-        route: makeRoute(),
-        shouldClearGroupHistory: false,
-      }),
-    ).resolves.toBe(true);
-
-    expect(deliverReply).toHaveBeenCalledTimes(1);
-    expectReplyResultFields(deliverReply, {
-      mediaUrls: ["/tmp/generated.jpg"],
-      text: undefined,
-    });
-    expectRememberSentContextFields(rememberSentText, undefined, {});
-  });
-
-  it("passes sendComposing through as the reply typing callback", async () => {
-    const sendComposing = vi.fn(async () => undefined);
-
-    await dispatchBufferedReply({
-      msg: makeMsg({ platform: { sendComposing } }),
-    });
-
-    expect(
-      (
-        capturedDispatchParams as {
-          dispatcherOptions?: { onReplyStart?: unknown };
-        }
-      )?.dispatcherOptions?.onReplyStart,
-    ).toBe(sendComposing);
-  });
-
-  it("logs delivery failures from the shared dispatcher with WhatsApp context", async () => {
-    const replyLogger = {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-      debug: vi.fn(),
-    } as unknown as BufferedReplyParams["replyLogger"];
-    const error = new Error("send failed");
-
-    await dispatchBufferedReply({
-      connectionId: "conn-1",
-      msg: makeMsg({
-        admission: directAdmission("+15550001000"),
-        event: { id: "msg-1" },
-        platform: {
-          recipientJid: "+15550002000",
-          chatJid: "15550001000@s.whatsapp.net",
-        },
-      }),
-      replyLogger,
-    });
-
-    getCapturedOnError()?.(error, { kind: "final" });
-
-    expect(replyLogger["error"]).toHaveBeenCalledWith(
-      {
-        err: { type: "Error", message: "send failed", stack: error.stack },
-        replyKind: "final",
-        correlationId: "msg-1",
-        connectionId: "conn-1",
-        conversationId: "+15550001000",
-        chatId: "15550001000@s.whatsapp.net",
-        to: "+15550001000",
-        from: "+15550002000",
-      },
+  it("preserves structured object rejections", async () => {
+    const rejection = { error: { message: "wrapped failure", code: "BAILEYS_NACK" }, attempt: 2 };
+    const { plan, replyLogger } = await fixture();
+    plan.delivery.onError?.(rejection, { kind: "tool" });
+    expect(replyLogger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ err: rejection, replyKind: "tool", correlationId: "msg1" }),
       "auto-reply delivery failed",
     );
   });
+});
 
-  it("preserves Error subclass own-enumerable fields (e.g. Boom output) in the logged err", async () => {
-    const replyLogger = {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-      debug: vi.fn(),
-    } as unknown as BufferedReplyParams["replyLogger"];
-
-    class BoomLikeError extends Error {
-      output: { statusCode: number; payload: { error: string } };
-      data: { reason: string };
-      constructor(message: string) {
-        super(message);
-        this.name = "BoomLikeError";
-        this.output = { statusCode: 408, payload: { error: "Request Time-out" } };
-        this.data = { reason: "transport-stale" };
-      }
-    }
-    const error = new BoomLikeError("send timed out");
-
-    await dispatchBufferedReply({
-      connectionId: "conn-boom",
-      msg: makeMsg({
-        admission: directAdmission("+15550020000"),
-        event: { id: "msg-boom" },
-        platform: {
-          recipientJid: "+15550021000",
-          chatJid: "15550020000@s.whatsapp.net",
-        },
-      }),
-      replyLogger,
-    });
-
-    getCapturedOnError()?.(error, { kind: "final" });
-
-    expect(replyLogger["error"]).toHaveBeenCalledWith(
-      expect.objectContaining({
-        err: expect.objectContaining({
-          type: "BoomLikeError",
-          message: "send timed out",
-          stack: error.stack,
-          output: { statusCode: 408, payload: { error: "Request Time-out" } },
-          data: { reason: "transport-stale" },
+describe("WhatsApp main route", () => {
+  it.each([
+    { target: "+3000", pinned: null, sessionKey: "agent:main:isolated", expected: 0 },
+    { target: "+3000", pinned: "+1000", sessionKey: "agent:main:main", expected: 0 },
+    { target: "+1000", pinned: "+1000", sessionKey: "agent:main:main", expected: 1 },
+  ])(
+    "updates only the owner's main route: $target / $sessionKey",
+    ({ target, pinned, sessionKey, expected }) => {
+      const updateLastRoute = vi.fn();
+      updateWhatsAppMainLastRoute({
+        backgroundTasks: new Set(),
+        cfg: {},
+        ctx: { Body: "hello" },
+        dmRouteTarget: target,
+        pinnedMainDmRecipient: pinned,
+        route: route({
+          sessionKey,
+          mainSessionKey: "agent:main:main",
+          lastRoutePolicy: sessionKey === "agent:main:main" ? "main" : "session",
         }),
-        replyKind: "final",
-        correlationId: "msg-boom",
-      }),
-      "auto-reply delivery failed",
-    );
-  });
-
-  it("logs delivery failures with non-Error rejection values via pass-through", async () => {
-    const replyLogger = {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-      debug: vi.fn(),
-    } as unknown as BufferedReplyParams["replyLogger"];
-
-    await dispatchBufferedReply({
-      connectionId: "conn-2",
-      msg: makeMsg({
-        admission: directAdmission("+15550003000"),
-        event: { id: "msg-2" },
-        platform: {
-          recipientJid: "+15550004000",
-          chatJid: "15550003000@s.whatsapp.net",
-        },
-      }),
-      replyLogger,
+        updateLastRoute,
+        warn: () => {},
+      });
+      expect(updateLastRoute).toHaveBeenCalledTimes(expected);
+    },
+  );
+  it("uses the DM sender before falling back to the chat JID", () => {
+    const msg = message({
+      admission: { conversation: { kind: "direct", id: "15550003333@s.whatsapp.net" } },
     });
-
-    getCapturedOnError()?.("plain string rejection", { kind: "block" });
-
-    expect(replyLogger["error"]).toHaveBeenCalledWith(
-      expect.objectContaining({
-        err: "plain string rejection",
-        replyKind: "block",
-        correlationId: "msg-2",
-      }),
-      "auto-reply delivery failed",
-    );
-  });
-
-  it("preserves structured object rejections so diagnostic fields stay queryable", async () => {
-    const replyLogger = {
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-      debug: vi.fn(),
-    } as unknown as BufferedReplyParams["replyLogger"];
-
-    await dispatchBufferedReply({
-      connectionId: "conn-3",
-      msg: makeMsg({
-        admission: directAdmission("+15550005000"),
-        event: { id: "msg-3" },
-        platform: {
-          recipientJid: "+15550006000",
-          chatJid: "15550005000@s.whatsapp.net",
-        },
-      }),
-      replyLogger,
-    });
-
-    const objectRejection = {
-      error: { message: "wrapped failure", code: "BAILEYS_NACK" },
-      attempt: 2,
-    };
-
-    getCapturedOnError()?.(objectRejection, { kind: "tool" });
-
-    expect(replyLogger["error"]).toHaveBeenCalledWith(
-      expect.objectContaining({
-        err: objectRejection,
-        replyKind: "tool",
-        correlationId: "msg-3",
-      }),
-      "auto-reply delivery failed",
-    );
-  });
-
-  it("updates main last route for DM when session key matches main session key", async () => {
-    const updateLastRoute = vi.fn();
-
-    updateWhatsAppMainLastRoute({
-      backgroundTasks: new Set(),
-      cfg: {} as never,
-      ctx: { Body: "hello" },
-      dmRouteTarget: "+1000",
-      pinnedMainDmRecipient: null,
-      route: makeRoute(),
-      updateLastRoute,
-      warn: () => {},
-    });
-
-    expect(updateLastRoute).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not update main last route for isolated DM scope sessions", async () => {
-    const updateLastRoute = vi.fn();
-
-    updateWhatsAppMainLastRoute({
-      backgroundTasks: new Set(),
-      cfg: {} as never,
-      ctx: { Body: "hello" },
-      dmRouteTarget: "+3000",
-      pinnedMainDmRecipient: null,
-      route: makeRoute({
-        sessionKey: "agent:main:whatsapp:dm:+1000:peer:+3000",
-        mainSessionKey: "agent:main:whatsapp:direct:+1000",
-      }),
-      updateLastRoute,
-      warn: () => {},
-    });
-
-    expect(updateLastRoute).not.toHaveBeenCalled();
-  });
-
-  it("does not update main last route for non-owner sender when main DM scope is pinned", async () => {
-    const updateLastRoute = vi.fn();
-
-    updateWhatsAppMainLastRoute({
-      backgroundTasks: new Set(),
-      cfg: {} as never,
-      ctx: { Body: "hello" },
-      dmRouteTarget: "+3000",
-      pinnedMainDmRecipient: "+1000",
-      route: makeRoute({
-        sessionKey: "agent:main:main",
-        mainSessionKey: "agent:main:main",
-      }),
-      updateLastRoute,
-      warn: () => {},
-    });
-
-    expect(updateLastRoute).not.toHaveBeenCalled();
-  });
-
-  it("updates main last route for owner sender when main DM scope is pinned", async () => {
-    const updateLastRoute = vi.fn();
-
-    updateWhatsAppMainLastRoute({
-      backgroundTasks: new Set(),
-      cfg: {} as never,
-      ctx: { Body: "hello" },
-      dmRouteTarget: "+1000",
-      pinnedMainDmRecipient: "+1000",
-      route: makeRoute({
-        sessionKey: "agent:main:main",
-        mainSessionKey: "agent:main:main",
-      }),
-      updateLastRoute,
-      warn: () => {},
-    });
-
-    expect(updateLastRoute).toHaveBeenCalledTimes(1);
-  });
-
-  it("resolves DM route targets from the sender first and the chat JID second", async () => {
     expect(
       resolveWhatsAppDmRouteTarget({
-        msg: makeMsg({ admission: directAdmission("15550003333@s.whatsapp.net") }),
+        msg,
         senderE164: "+15550002222",
         normalizeE164: (value) => value,
       }),
     ).toBe("+15550002222");
-
-    expect(
-      resolveWhatsAppDmRouteTarget({
-        msg: makeMsg({ admission: directAdmission("15550003333@s.whatsapp.net") }),
-        normalizeE164: () => null,
-      }),
-    ).toBe("+15550003333");
+    expect(resolveWhatsAppDmRouteTarget({ msg, normalizeE164: () => null })).toBe("+15550003333");
   });
 });

@@ -1,9 +1,6 @@
-/**
- * Public runtime API barrel for ACPX. Core and plugin consumers import these
- * SDK-facing ACP runtime contracts instead of reaching into ACPX internals.
- */
 export type { AcpRuntimeErrorCode } from "openclaw/plugin-sdk/acp-runtime-backend";
 export {
+  ACPX_STALE_HANDLE,
   AcpRuntimeError,
   getAcpRuntimeBackend,
   tryDispatchAcpReplyHook,
@@ -13,6 +10,7 @@ export {
 export type {
   AcpRuntime,
   AcpRuntimeCapabilities,
+  AcpRuntimeConfigOptionResult,
   AcpRuntimeDoctorReport,
   AcpRuntimeEnsureInput,
   AcpRuntimeEvent,

@@ -1,3 +1,2 @@
-// Runtime facade for inbound session store updates.
-export { resolveStorePath } from "./paths.js";
-export { recordSessionMetaFromInbound, updateLastRoute } from "./store.js";
+export { resolveSessionStorePathCore } from "./paths.js";
+export { recordInboundSessionMeta, updateSessionLastRoute } from "./session-accessor.js";

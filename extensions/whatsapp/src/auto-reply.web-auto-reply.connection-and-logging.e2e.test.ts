@@ -1,13 +1,19 @@
-// Whatsapp tests cover auto reply.web auto reply.connection and logging plugin behavior.
+import assert from "node:assert/strict";
 import "./test-helpers.js";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { escapeRegExp, formatEnvelopeTimestamp } from "openclaw/plugin-sdk/channel-test-helpers";
+import { setTimeout as waitForLogTick } from "node:timers/promises";
+import {
+  createPluginRuntimeMock,
+  formatEnvelopeTimestamp,
+} from "openclaw/plugin-sdk/channel-test-helpers";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { setLoggerOverride } from "openclaw/plugin-sdk/runtime-env";
-import { withEnvAsync } from "openclaw/plugin-sdk/test-env";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { extractErrorCode, toErrorObject } from "openclaw/plugin-sdk/error-runtime";
+import { getChildLogger, setLoggerOverride } from "openclaw/plugin-sdk/runtime-env";
+import { enqueueSystemEvent, peekSystemEvents } from "openclaw/plugin-sdk/system-event-runtime";
+import { resetSystemEventsForTest, withinTest } from "openclaw/plugin-sdk/test-fixtures";
+import { beforeAll, expect, it, vi } from "vitest";
 import { getActiveWebListener } from "./active-listener.js";
 import { WhatsAppAuthUnstableError, resolveWebCredsPath } from "./auth-store.js";
 import { resolveOAuthDir } from "./auth-store.runtime.js";
@@ -19,33 +25,41 @@ import {
   getLastWebAutoReplySessionSocket,
   installWebAutoReplyTestHomeHooks,
   installWebAutoReplyUnitTestHooks,
-  makeSessionStore,
   resetLoadConfigMock,
-  sendWebDirectInboundMessage,
   setLoadConfigMock,
-  setRuntimeConfigSourceSnapshotMock,
   startWebAutoReplyMonitor,
 } from "./auto-reply.test-harness.js";
 import {
-  createTestLegacyFlatWebInboundMessage,
-  createTestWebInboundMessage,
-} from "./inbound/test-message.test-helper.js";
-import type { WebInboundMessageInput } from "./inbound/types.js";
+  createWhatsAppReplyTransportContext,
+  deliverWebReply,
+} from "./auto-reply/deliver-reply.js";
+import { whatsappLog } from "./auto-reply/loggers.js";
+import type { WebChannelStatus } from "./auto-reply/types.js";
+import { createTestWebInboundMessage } from "./inbound/test-message.test-helper.js";
 import { waitForWaConnection } from "./session.js";
+import { collectWhatsAppStatusIssues } from "./status-issues.js";
 
 type DrainSelectionEntry = {
   channel: string;
   accountId?: string | null;
   lastError?: string;
+  connectionRetryAt?: number;
 };
 type DrainPendingDeliveriesCall = {
   drainKey: string;
   logLabel: string;
   selectEntry: (entry: DrainSelectionEntry) => { match: boolean; bypassBackoff: boolean };
 };
+type Monitor = typeof import("./auto-reply/monitor.js").monitorWebChannel;
+type ListenerOptions = Parameters<NonNullable<Parameters<Monitor>[1]>>[0];
+type MonitorOptions = Omit<
+  Parameters<typeof startWebAutoReplyMonitor>[0],
+  "monitorWebChannelFn" | "listenerFactory" | "sleep"
+>;
+const polling = { timeout: 250, interval: 2 };
 
 const deliveryQueueMocks = vi.hoisted(() => ({
-  drainPendingDeliveries: vi.fn(async (_opts: unknown) => undefined),
+  drainPendingDeliveries: vi.fn(async (_opts: DrainPendingDeliveriesCall) => undefined),
 }));
 
 vi.mock("openclaw/plugin-sdk/delivery-queue-runtime", () => ({
@@ -54,62 +68,13 @@ vi.mock("openclaw/plugin-sdk/delivery-queue-runtime", () => ({
 
 installWebAutoReplyTestHomeHooks();
 
-function requireOnMessage(
-  value: unknown,
-): Parameters<typeof sendWebDirectInboundMessage>[0]["onMessage"] {
-  if (typeof value !== "function") {
-    throw new Error("expected web listener onMessage callback");
-  }
-  return value as Parameters<typeof sendWebDirectInboundMessage>[0]["onMessage"];
-}
-
-async function startWatchdogScenario(params: {
-  monitorWebChannel: typeof import("./auto-reply/monitor.js").monitorWebChannel;
-  statusSink?: Parameters<typeof startWebAutoReplyMonitor>[0]["statusSink"];
-}) {
-  const sleep = vi.fn(async () => {});
-  const scripted = createScriptedWebListenerFactory();
-  const started = startWebAutoReplyMonitor({
-    monitorWebChannelFn: params.monitorWebChannel as never,
-    listenerFactory: scripted.listenerFactory,
-    sleep,
-    heartbeatSeconds: 60,
-    messageTimeoutMs: 30,
-    watchdogCheckMs: 5,
-    statusSink: params.statusSink,
-  });
-
-  await vi.waitFor(
-    () => {
-      expect(scripted.getListenerCount()).toBe(1);
-    },
-    { timeout: 250, interval: 2 },
-  );
-  await vi.waitFor(
-    () => {
-      expect(scripted.getOnMessage()).toBeTypeOf("function");
-    },
-    { timeout: 250, interval: 2 },
-  );
-
-  const spies = createWebInboundDeliverySpies();
-  await sendWebDirectInboundMessage({
-    onMessage: scripted.getOnMessage()!,
-    body: "hi",
-    from: "+1",
-    to: "+2",
-    id: "m1",
-    spies,
-  });
-
-  return { scripted, sleep, spies, ...started };
+function requireOnMessage(value: unknown): ListenerOptions["onMessage"] {
+  assert(typeof value === "function", "expected web listener onMessage callback");
+  return value as ListenerOptions["onMessage"];
 }
 
 function expectErrorContaining(errorFn: unknown, text: string): void {
-  const messages = ((errorFn as { mock?: { calls?: unknown[][] } }).mock?.calls ?? []).map((call) =>
-    typeof call[0] === "string" ? call[0] : call[0] instanceof Error ? call[0].message : "",
-  );
-  expect(messages.join("\n")).toContain(text);
+  expect(mockStringMessages(errorFn).join("\n")).toContain(text);
 }
 
 function mockStringMessages(mocked: unknown): string[] {
@@ -118,1212 +83,606 @@ function mockStringMessages(mocked: unknown): string[] {
   );
 }
 
-function mockCallArg(mocked: unknown, callIndex: number, argIndex: number): unknown {
-  const calls = (mocked as { mock?: { calls?: unknown[][] } }).mock?.calls;
-  const call = calls?.[callIndex];
-  if (!call) {
-    throw new Error(`Expected mock call at index ${callIndex}`);
-  }
-  return call[argIndex];
+async function waitForScriptedListeners(
+  scripted: ReturnType<typeof createScriptedWebListenerFactory>,
+  count: number,
+  atLeast = false,
+) {
+  await vi.waitFor(() => {
+    const actual = scripted.getListenerCount();
+    expect(atLeast ? Math.min(actual, count) : actual).toBe(count);
+  }, polling);
 }
 
-describe("web auto-reply connection", () => {
-  installWebAutoReplyUnitTestHooks();
-
-  let monitorWebChannel: typeof import("./auto-reply/monitor.js").monitorWebChannel;
-  beforeAll(async () => {
-    ({ monitorWebChannel } = await import("./auto-reply/monitor.js"));
-  });
-
-  it("handles helper envelope timestamps with trimmed timezones (regression)", () => {
-    const d = new Date("2025-01-01T00:00:00.000Z");
-    expect(formatEnvelopeTimestamp(d, " America/Los_Angeles ")).toBe("Tue 2024-12-31 16:00:00 PST");
-  });
-
-  it("does not publish running status when config loading fails", async () => {
-    setLoadConfigMock(() => {
-      throw new Error("config snapshot failed");
-    });
-
-    const statuses: Array<{ running?: boolean }> = [];
-    const listenerFactory = vi.fn(async () => createMockWebListener());
-    const { run } = startWebAutoReplyMonitor({
-      monitorWebChannelFn: monitorWebChannel as never,
-      listenerFactory,
-      sleep: vi.fn(async () => {}),
-      statusSink: (next) => statuses.push({ ...next }),
-    });
-
-    await expect(run).rejects.toThrow("config snapshot failed");
-
-    expect(listenerFactory).not.toHaveBeenCalled();
-    expect(statuses.some((status) => status.running === true)).toBe(false);
-  });
-
-  it("handles reconnect progress and max-attempt stop behavior", async () => {
-    for (const scenario of [
-      {
-        reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 3, factor: 1.1 },
-        expectedCallsAfterFirstClose: 2,
-        closeTwiceAndFinish: false,
-        expectedError: "Retry 1",
-      },
-      {
-        reconnect: { initialMs: 5, maxMs: 5, maxAttempts: 2, factor: 1.1 },
-        expectedCallsAfterFirstClose: 2,
-        closeTwiceAndFinish: true,
-        expectedError: "max attempts reached",
-      },
-    ]) {
-      const sleep = vi.fn(async () => {});
-      const scripted = createScriptedWebListenerFactory();
-      const { runtime, controller, run } = startWebAutoReplyMonitor({
-        monitorWebChannelFn: monitorWebChannel as never,
-        listenerFactory: scripted.listenerFactory,
-        sleep,
-        reconnect: scenario.reconnect,
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(1);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      scripted.resolveClose(0);
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(scenario.expectedCallsAfterFirstClose);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      if (scenario.closeTwiceAndFinish) {
-        scripted.resolveClose(1);
-        await run;
-      } else {
-        controller.abort();
-        scripted.resolveClose(1);
-        await Promise.resolve();
-        await run;
-      }
-
-      expectErrorContaining(runtime.error, scenario.expectedError);
-    }
-  });
-
-  it("widens append catch-up only after reconnecting a recently active listener", async () => {
-    const scripted = createScriptedWebListenerFactory();
-    const { controller, run } = startWebAutoReplyMonitor({
-      monitorWebChannelFn: monitorWebChannel as never,
-      listenerFactory: scripted.listenerFactory,
-      sleep: vi.fn(async () => {}),
-      messageTimeoutMs: 30 * 60_000,
-    });
-
-    await vi.waitFor(() => expect(scripted.getListenerCount()).toBe(1));
-    expect(
-      (
-        mockCallArg(scripted.listenerFactory, 0, 0) as {
-          appendReplyWindow?: { afterMs: number; untilMs: number; maxAgeMs: number };
-        }
-      ).appendReplyWindow,
-    ).toBeUndefined();
-
-    await sendWebDirectInboundMessage({
-      onMessage: requireOnMessage(scripted.getOnMessage()),
-      body: "hi before reconnect",
-      from: "+1",
-      to: "+2",
-      id: "active-before-reconnect",
-      spies: createWebInboundDeliverySpies(),
-    });
-
-    const reconnectStartedAt = Date.now();
-    scripted.resolveClose(0, { status: 408, isLoggedOut: false, error: new Error("timeout") });
-    await vi.waitFor(() => expect(scripted.getListenerCount()).toBe(2));
-
-    const appendReplyWindow = (
-      mockCallArg(scripted.listenerFactory, 1, 0) as {
-        appendReplyWindow?: { afterMs: number; untilMs: number; maxAgeMs: number };
-      }
-    ).appendReplyWindow;
-    expect(appendReplyWindow?.afterMs).toBeGreaterThanOrEqual(reconnectStartedAt - 20 * 60_000);
-    expect(appendReplyWindow?.afterMs).toBeLessThanOrEqual(Date.now() - 20 * 60_000);
-    expect(appendReplyWindow?.untilMs).toBeGreaterThanOrEqual(reconnectStartedAt + 20 * 60_000);
-    expect(appendReplyWindow?.maxAgeMs).toBe(20 * 60_000);
-
-    controller.abort();
-    scripted.resolveClose(1, { status: 499, isLoggedOut: false, error: "aborted" });
-    await run;
-  });
-
-  it("retries opening-phase Boom 428 through the reconnect policy", async () => {
-    const boom428 = {
-      output: {
-        statusCode: 428,
-        payload: { error: "Precondition Required", message: "Connection Terminated" },
-      },
-    };
-    const listenerFactory = vi.fn(async () => {
-      throw toLintErrorObject(boom428, "Non-Error thrown");
-    });
-
-    const sleep = vi.fn(async () => {});
-    const { runtime, run } = startWebAutoReplyMonitor({
-      monitorWebChannelFn: monitorWebChannel as never,
-      listenerFactory,
-      sleep,
-      reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 2, factor: 1.1 },
-    });
-
-    await run;
-
-    expect(listenerFactory).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenCalled();
-    expectErrorContaining(runtime.error, "status 428");
-    expectErrorContaining(runtime.error, "Retry 1/2");
-    expectErrorContaining(runtime.error, "2/2 attempts");
-  });
-
-  it("retries opening-phase connection wait timeouts through the reconnect policy", async () => {
-    vi.mocked(waitForWaConnection).mockRejectedValueOnce({ output: { statusCode: 408 } });
-    const listenerFactory = vi.fn(async () => createMockWebListener());
-    const sleep = vi.fn(async () => {});
-    const { runtime, controller, run } = startWebAutoReplyMonitor({
-      monitorWebChannelFn: monitorWebChannel as never,
-      listenerFactory,
-      sleep,
-      reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 2, factor: 1.1 },
-    });
-
-    await vi.waitFor(
-      () => {
-        expect(listenerFactory).toHaveBeenCalledTimes(1);
-      },
-      { timeout: 250, interval: 2 },
-    );
-    controller.abort();
-    await run;
-
-    expect(waitForWaConnection).toHaveBeenCalledTimes(2);
-    expect(listenerFactory).toHaveBeenCalledTimes(1);
-    expect(sleep).toHaveBeenCalled();
-    expectErrorContaining(runtime.error, "status 408");
-    expectErrorContaining(runtime.error, "Retry 1/2");
-  });
-
-  it("keeps post-open Baileys 428 on the reconnect path", async () => {
-    const sleep = vi.fn(async () => {});
-    const scripted = createScriptedWebListenerFactory();
-    const { controller, run } = startWebAutoReplyMonitor({
-      monitorWebChannelFn: monitorWebChannel as never,
-      listenerFactory: scripted.listenerFactory,
-      sleep,
-      reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 3, factor: 1.1 },
-    });
-
-    await vi.waitFor(
-      () => {
-        expect(scripted.getListenerCount()).toBe(1);
-      },
-      { timeout: 250, interval: 2 },
-    );
-    scripted.resolveClose(0, {
-      status: 428,
-      isLoggedOut: false,
-      error: "Connection Terminated",
-    });
-
-    await vi.waitFor(
-      () => {
-        expect(scripted.getListenerCount()).toBeGreaterThanOrEqual(2);
-      },
-      { timeout: 250, interval: 2 },
-    );
-
-    controller.abort();
-    scripted.resolveClose(scripted.getListenerCount() - 1, {
-      status: 499,
-      isLoggedOut: false,
-      error: "aborted",
-    });
-    await run;
-
-    expect(scripted.getListenerCount()).toBeGreaterThanOrEqual(2);
-    expect(sleep).toHaveBeenCalled();
-  });
-
-  it("drains pending deliveries while connected and stops after close", async () => {
-    vi.useFakeTimers();
-    try {
-      const sleep = vi.fn(async () => {});
-      const scripted = createScriptedWebListenerFactory();
-      const { controller, run } = startWebAutoReplyMonitor({
-        monitorWebChannelFn: monitorWebChannel as never,
-        listenerFactory: scripted.listenerFactory,
-        sleep,
-        accountId: "work",
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(1);
-        },
-        { timeout: 250, interval: 2 },
-      );
-      expect(deliveryQueueMocks.drainPendingDeliveries).toHaveBeenCalledWith(
-        expect.objectContaining({
-          drainKey: "whatsapp:work",
-          logLabel: "WhatsApp reconnect drain",
-        }),
-      );
-
-      deliveryQueueMocks.drainPendingDeliveries.mockClear();
-      await vi.advanceTimersByTimeAsync(30_000);
-      await vi.waitFor(() => {
-        expect(deliveryQueueMocks.drainPendingDeliveries).toHaveBeenCalledTimes(1);
-      });
-
-      const periodicCall = deliveryQueueMocks.drainPendingDeliveries.mock.calls.at(-1)?.[0] as
-        | DrainPendingDeliveriesCall
-        | undefined;
-      expect(periodicCall).toBeDefined();
-      if (!periodicCall) {
-        throw new Error("Expected WhatsApp periodic drain call");
-      }
-      expect(periodicCall.drainKey).toBe("whatsapp:work");
-      expect(periodicCall.logLabel).toBe("WhatsApp periodic drain");
-      expect(
-        periodicCall.selectEntry({
-          channel: "whatsapp",
-          accountId: "work",
-        }),
-      ).toEqual({ match: true, bypassBackoff: false });
-      expect(
-        periodicCall.selectEntry({
-          channel: "whatsapp",
-          accountId: "default",
-        }),
-      ).toEqual({ match: false, bypassBackoff: false });
-      expect(
-        periodicCall.selectEntry({
-          channel: "telegram",
-          accountId: "work",
-        }),
-      ).toEqual({ match: false, bypassBackoff: false });
-
-      controller.abort();
-      scripted.resolveClose(0, { status: 499, isLoggedOut: false, error: "aborted" });
-      await Promise.resolve();
-      await run;
-
-      deliveryQueueMocks.drainPendingDeliveries.mockClear();
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(deliveryQueueMocks.drainPendingDeliveries).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("treats status 440 as non-retryable and stops without retrying", async () => {
-    const sleep = vi.fn(async () => {});
-    const scripted = createScriptedWebListenerFactory();
-    const { runtime, controller, run } = startWebAutoReplyMonitor({
-      monitorWebChannelFn: monitorWebChannel as never,
-      listenerFactory: scripted.listenerFactory,
-      sleep,
-      reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 3, factor: 1.1 },
-    });
-
-    await vi.waitFor(
-      () => {
-        expect(scripted.getListenerCount()).toBe(1);
-      },
-      { timeout: 250, interval: 2 },
-    );
-    scripted.resolveClose(0, {
-      status: 440,
-      isLoggedOut: false,
-      error: "Unknown Stream Errored (conflict)",
-    });
-
-    const completedQuickly = await Promise.race([
-      run.then(() => true),
-      new Promise<boolean>((resolve) => {
-        setTimeout(() => resolve(false), 60);
-      }),
-    ]);
-
-    if (!completedQuickly) {
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBeGreaterThanOrEqual(2);
-        },
-        { timeout: 250, interval: 2 },
-      );
-      controller.abort();
-      scripted.resolveClose(1, { status: 499, isLoggedOut: false, error: "aborted" });
-      await run;
-    }
-
-    expect(completedQuickly).toBe(true);
-    expect(scripted.getListenerCount()).toBe(1);
-    expect(sleep).not.toHaveBeenCalled();
-    expectErrorContaining(runtime.error, "status 440");
-    expectErrorContaining(runtime.error, "session conflict");
-    expectErrorContaining(runtime.error, "openclaw channels logout --channel whatsapp");
-    expectErrorContaining(runtime.error, "Stopping web monitoring");
-  });
-
-  it.each([
-    {
-      status: 440,
-      isLoggedOut: false,
-      healthState: "conflict",
-      error: "Unknown Stream Errored (conflict)",
-    },
-    {
-      status: 401,
-      isLoggedOut: true,
-      healthState: "logged-out",
-      error: "Stream Errored (logged out)",
-    },
-  ] as const)(
-    "stops active listener and preserves auth after terminal status $status",
-    async ({ status, isLoggedOut, healthState, error }) => {
-      const accountId = `terminal-${status}`;
-      const authDir = path.join(resolveOAuthDir(), "whatsapp", accountId);
-      const credsPath = resolveWebCredsPath(authDir);
-      const credsJson = JSON.stringify({ me: { id: "123@s.whatsapp.net" } });
-      await fs.mkdir(authDir, { recursive: true });
-      await fs.writeFile(credsPath, credsJson);
-      setLoadConfigMock({
-        channels: {
-          whatsapp: {
-            allowFrom: ["*"],
-            accounts: {
-              [accountId]: {
-                authDir,
-              },
-            },
-          },
-        },
-        messages: {
-          messagePrefix: undefined,
-          responsePrefix: undefined,
-        },
-      });
-
-      const sleep = vi.fn(async () => {});
-      const statuses: Array<{ healthState?: string; running?: boolean; connected?: boolean }> = [];
-      const scripted = createScriptedWebListenerFactory();
-      const { run } = startWebAutoReplyMonitor({
-        monitorWebChannelFn: monitorWebChannel as never,
-        listenerFactory: scripted.listenerFactory,
-        sleep,
-        accountId,
-        statusSink: (next) => statuses.push(next),
-        reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 3, factor: 1.1 },
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(1);
-          const activeListener = getActiveWebListener(accountId);
-          if (!activeListener) {
-            throw new Error("expected active WhatsApp web listener");
+async function waitForLogText(
+  filePath: string,
+  text: string,
+  signal: AbortSignal,
+): Promise<string> {
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const content = await withinTest(
+        fs.readFile(filePath, "utf8").catch((error: unknown) => {
+          if (extractErrorCode(error) === "ENOENT") {
+            return "";
           }
-        },
-        { timeout: 250, interval: 2 },
+          throw error;
+        }),
+        signal,
       );
-
-      scripted.resolveClose(0, { status, isLoggedOut, error });
-      await run;
-
-      expect(scripted.getListenerCount()).toBe(1);
-      expect(sleep).not.toHaveBeenCalled();
-      expect(getActiveWebListener(accountId)).toBeNull();
-      await expect(fs.readFile(credsPath, "utf8")).resolves.toBe(credsJson);
-      expect(
-        statuses.filter((entry) => entry.connected === false && entry.healthState === healthState),
-      ).not.toEqual([]);
-      const finalStatus = statuses.at(-1);
-      expect(finalStatus?.running).toBe(false);
-      expect(finalStatus?.connected).toBe(false);
-      expect(finalStatus?.healthState).toBe(healthState);
-    },
-  );
-
-  it("retries inbox attach when auth state is still stabilizing", async () => {
-    const sleep = vi.fn(async () => {});
-    const listenerFactory = vi.fn(async () => {
-      if (listenerFactory.mock.calls.length === 1) {
-        throw new WhatsAppAuthUnstableError(
-          "WhatsApp auth state is still stabilizing; retrying inbox attach.",
-        );
+      if (content.includes(text)) {
+        return content;
       }
-      return createMockWebListener();
-    });
-    const { runtime, controller, run } = startWebAutoReplyMonitor({
-      monitorWebChannelFn: monitorWebChannel as never,
-      listenerFactory,
-      sleep,
-      reconnect: { initialMs: 5, maxMs: 5, maxAttempts: 3, factor: 1.1 },
-    });
+      await waitForLogTick(10, undefined, { signal });
+    }
+  } catch (error) {
+    if (signal.aborted) {
+      throw new Error(`Timed out waiting for ${text} in ${filePath}`, { cause: error });
+    }
+    throw error;
+  }
+}
 
-    await vi.waitFor(
-      () => {
-        expect(listenerFactory).toHaveBeenCalledTimes(2);
+installWebAutoReplyUnitTestHooks();
+
+let monitorWebChannel: Monitor;
+beforeAll(async () => {
+  ({ monitorWebChannel } = await import("./auto-reply/monitor.js"));
+});
+
+function startMonitor(options: Partial<MonitorOptions> & { listenerFactory?: unknown } = {}) {
+  const scripted = createScriptedWebListenerFactory();
+  const sleep = vi.fn(async () => {});
+  const statuses: Array<Partial<WebChannelStatus>> = [];
+  const listenerFactory = options.listenerFactory ?? scripted.listenerFactory;
+  const started = startWebAutoReplyMonitor({
+    monitorWebChannelFn: monitorWebChannel as never,
+    listenerFactory,
+    sleep,
+    statusSink: (next) => statuses.push({ ...next }),
+    ...options,
+  });
+  return { ...started, scripted, listenerFactory, sleep, statuses };
+}
+
+async function stopMonitor(monitor: ReturnType<typeof startMonitor>, withoutError = false) {
+  monitor.controller.abort();
+  monitor.scripted.resolveClose(monitor.scripted.getListenerCount() - 1, {
+    status: 499,
+    isLoggedOut: false,
+    ...(withoutError ? {} : { error: "aborted" }),
+  });
+  await Promise.resolve();
+  await monitor.run;
+}
+
+function droppedMessage(id: string) {
+  return createTestWebInboundMessage({
+    event: { id },
+    payload: { body: "ignored" },
+    admission: {
+      conversation: { kind: "direct", id: "+1" },
+      ingress: {
+        admission: "drop",
+        decision: "block",
+        decisiveGateId: "sender",
+        reasonCode: "no_policy_match",
       },
-      { timeout: 250, interval: 2 },
-    );
+    },
+  });
+}
 
-    controller.abort();
-    await run;
+async function openOnce(
+  tuning?: Parameters<Monitor>[6],
+  resolver: Parameters<Monitor>[3] = async () => undefined,
+): Promise<ListenerOptions | undefined> {
+  const capture = createWebListenerFactoryCapture();
+  await monitorWebChannel(
+    false,
+    capture.listenerFactory as never,
+    false,
+    resolver,
+    undefined,
+    undefined,
+    { channelRuntime: createPluginRuntimeMock().channel, ...tuning },
+  );
+  return capture.getLastOptions();
+}
 
-    expect(typeof mockCallArg(sleep, 0, 0)).toBe("number");
-    expect(mockCallArg(sleep, 0, 1)).toBeInstanceOf(AbortSignal);
-    expectErrorContaining(runtime.error, "inbox attach");
+function expectStatus(statuses: Partial<WebChannelStatus>[], expected: Partial<WebChannelStatus>) {
+  expect(statuses).toContainEqual(expect.objectContaining(expected));
+}
+
+function blockedStatus(healthState: WebChannelStatus["healthState"]) {
+  return { running: false, connected: false, healthState, lifecycle: "blocked" };
+}
+
+it.each([
+  ["open", false, "all groups; no group allowlist configured", undefined],
+  ["disabled", true, "groups disabled by groupPolicy", undefined],
+  ["allowlist", false, "group inbound blocked by empty groupPolicy allowlist", undefined],
+  ["allowlist", true, "all groups; sender allowlist configured", undefined],
+  ["allowlist", true, "all groups; wildcard configured", { "123@g.us": {}, "*": {} }],
+  ["allowlist", true, "2 configured groups", { "123@g.us": {}, "456@g.us": {} }],
+] as const)(
+  "logs listener scope for %s policy: %s, %s",
+  async (groupPolicy, hasGroupAllowFrom, scope, groups) => {
+    setLoadConfigMock({
+      channels: {
+        whatsapp: {
+          groupPolicy,
+          allowFrom: [],
+          groupAllowFrom: hasGroupAllowFrom ? ["+111"] : [],
+          groups,
+        },
+      },
+    });
+    const info = vi.spyOn(whatsappLog, "info").mockImplementation(() => {});
+    try {
+      await openOnce();
+      expect(info).toHaveBeenCalledWith(`Listening for WhatsApp inbound messages (DM + ${scope}).`);
+    } finally {
+      info.mockRestore();
+    }
+  },
+);
+
+it("handles helper envelope timestamps with trimmed timezones (regression)", () => {
+  const d = new Date("2025-01-01T00:00:00.000Z");
+  expect(formatEnvelopeTimestamp(d, " America/Los_Angeles ")).toBe("Tue 2024-12-31 16:00:00 PST");
+});
+
+it("does not publish running status when config loading fails", async () => {
+  setLoadConfigMock(() => {
+    throw new Error("config snapshot failed");
   });
 
-  it("stops retrying inbox attach when auth stays unstable past max attempts", async () => {
-    const sleep = vi.fn(async () => {});
-    const listenerFactory = vi.fn(async () => {
-      throw new WhatsAppAuthUnstableError(
-        "WhatsApp auth state is still stabilizing; retrying inbox attach.",
-      );
+  const { run, listenerFactory, statuses } = startMonitor({
+    listenerFactory: vi.fn(async () => createMockWebListener()),
+  });
+
+  await expect(run).rejects.toThrow("config snapshot failed");
+
+  expect(listenerFactory).not.toHaveBeenCalled();
+  expect(statuses.some((status) => status.running === true)).toBe(false);
+});
+
+it.each([
+  [10, 3, false, "Retry 1"],
+  [5, 2, true, "max attempts reached"],
+] as const)(
+  "handles reconnect progress with %i ms delay and %i max attempts",
+  async (initialMs, maxAttempts, finish, error) => {
+    const { runtime, controller, run, scripted } = startMonitor({
+      reconnect: { initialMs, maxMs: initialMs, maxAttempts, factor: 1.1 },
     });
-    const { runtime, run } = startWebAutoReplyMonitor({
-      monitorWebChannelFn: monitorWebChannel as never,
+    await waitForScriptedListeners(scripted, 1);
+    scripted.resolveClose(0);
+    await waitForScriptedListeners(scripted, 2);
+    if (!finish) {
+      controller.abort();
+    }
+    scripted.resolveClose(1);
+    if (!finish) {
+      await Promise.resolve();
+    }
+    await run;
+    expectErrorContaining(runtime.error, error);
+  },
+);
+
+it.each([
+  [30 * 60_000, 20 * 60_000],
+  [5 * 60_000, 5 * 60_000],
+  [1, 60_000],
+])("bounds offline catch-up for a %i ms message timeout", async (messageTimeoutMs, expected) => {
+  const options = await openOnce({ messageTimeoutMs });
+  expect(options?.appendReplyMaxAgeMs).toBe(expected);
+});
+
+it.each([
+  [
+    "Boom 428",
+    () => toErrorObject({ output: { statusCode: 428 } }, "Non-Error thrown"),
+    10,
+    ["status 428", "Retry 1/2", "2/2 attempts"],
+  ],
+  [
+    "unstable auth",
+    () => new WhatsAppAuthUnstableError(),
+    5,
+    ["Retry 1/2", "Stopping web monitoring"],
+  ],
+] as const)(
+  "retries opening-phase %s through the reconnect policy",
+  async (_name, makeError, initialMs, messages) => {
+    const listenerFactory = vi.fn(async () => {
+      throw makeError();
+    });
+
+    const { runtime, run, sleep } = startMonitor({
       listenerFactory,
-      sleep,
-      reconnect: { initialMs: 5, maxMs: 5, maxAttempts: 2, factor: 1.1 },
+      reconnect: { initialMs, maxMs: initialMs, maxAttempts: 2, factor: 1.1 },
     });
 
     await run;
 
     expect(listenerFactory).toHaveBeenCalledTimes(2);
     expect(sleep).toHaveBeenCalledTimes(1);
-    expectErrorContaining(runtime.error, "Retry 1/2");
-    expectErrorContaining(runtime.error, "Stopping web monitoring");
+    for (const message of messages) {
+      expectErrorContaining(runtime.error, message);
+    }
+  },
+);
+
+it("retries opening-phase connection wait timeouts through the reconnect policy", async () => {
+  vi.mocked(waitForWaConnection).mockRejectedValueOnce({ output: { statusCode: 408 } });
+  const { runtime, controller, run, listenerFactory, sleep } = startMonitor({
+    listenerFactory: vi.fn(async () => createMockWebListener()),
+    reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 2, factor: 1.1 },
   });
 
-  it("forces reconnect when watchdog closes without onClose", async () => {
-    vi.useFakeTimers();
-    try {
-      const statuses: Array<Record<string, unknown>> = [];
-      const { scripted, controller, run, runtime } = await startWatchdogScenario({
-        monitorWebChannel,
-        statusSink: (status) => statuses.push({ ...status }),
-      });
+  await vi.waitFor(() => expect(listenerFactory).toHaveBeenCalledTimes(1), polling);
+  controller.abort();
+  await run;
 
+  expect(waitForWaConnection).toHaveBeenCalledTimes(2);
+  expect(listenerFactory).toHaveBeenCalledTimes(1);
+  expect(sleep).toHaveBeenCalled();
+  expectErrorContaining(runtime.error, "status 408");
+  expectErrorContaining(runtime.error, "Retry 1/2");
+});
+
+it("reports WhatsApp setup server failures without suggesting a new link", async () => {
+  const failure = Object.assign(new Error("Connection Failure"), {
+    output: { statusCode: 500 },
+    data: { reason: "500", message: "biz vname fetch error", location: "odn", extra: "private" },
+  });
+  vi.mocked(waitForWaConnection).mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+  const { runtime, run, statuses } = startMonitor({
+    reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 2, factor: 1.1 },
+  });
+  await run;
+  const status = statuses.at(-1);
+  expect(status?.lastDisconnect).toMatchObject({
+    status: 500,
+    error: expect.stringContaining("biz vname fetch error (odn)"),
+  });
+  const logs = mockStringMessages(runtime.error);
+  expect(logs).toHaveLength(2);
+  for (const log of logs) {
+    expect(log).toContain("biz vname fetch error (odn)");
+    expect(log).not.toMatch(/private|relink/i);
+  }
+  const [issue] = collectWhatsAppStatusIssues([
+    { ...status, accountId: "default", enabled: true, linked: true },
+  ]);
+  expect(issue?.message).toContain("biz vname fetch error (odn)");
+  expect(issue?.fix).not.toMatch(/relink/i);
+});
+
+it.each([500, 515])(
+  "does not diagnose an outage from a setup stream error %i",
+  async (statusCode) => {
+    vi.mocked(waitForWaConnection).mockRejectedValueOnce(
+      Object.assign(new Error("Stream Errored (unknown)"), { output: { statusCode } }),
+    );
+    const { runtime, run, statuses } = startMonitor({
+      reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 1, factor: 1.1 },
+    });
+    await run;
+    const [issue] = collectWhatsAppStatusIssues([
+      { ...statuses.at(-1), accountId: "default", enabled: true, linked: true },
+    ]);
+    expect(issue?.message).toContain("Stream Errored (unknown)");
+    for (const guidance of [issue?.fix, mockStringMessages(runtime.error).at(-1)]) {
+      expect(guidance).toMatch(/restart/i);
+      expect(guidance).not.toMatch(/service|outage|relink/i);
+    }
+  },
+);
+
+it("marks an opening-phase remote logout as a terminal disconnect", async () => {
+  vi.mocked(waitForWaConnection).mockRejectedValueOnce({ output: { statusCode: 401 } });
+  const { runtime, run, listenerFactory, sleep, statuses } = startMonitor({
+    listenerFactory: vi.fn(async () => createMockWebListener()),
+  });
+
+  await expect(run).resolves.toBeUndefined();
+
+  expect(waitForWaConnection).toHaveBeenCalledOnce();
+  expect(listenerFactory).not.toHaveBeenCalled();
+  expect(sleep).not.toHaveBeenCalled();
+  expect(statuses.at(-1)).toMatchObject({
+    ...blockedStatus("logged-out"),
+    terminalDisconnect: true,
+  });
+  expectErrorContaining(runtime.error, "openclaw channels login --channel whatsapp");
+});
+
+it("drains pending deliveries while connected and stops after close", async () => {
+  vi.useFakeTimers();
+  try {
+    const monitor = startMonitor({ accountId: "work" });
+    const { scripted } = monitor;
+
+    await waitForScriptedListeners(scripted, 1);
+    expect(deliveryQueueMocks.drainPendingDeliveries).toHaveBeenCalledWith(
+      expect.objectContaining({
+        drainKey: "whatsapp:work",
+        logLabel: "WhatsApp reconnect drain",
+      }),
+    );
+    const reconnectCall = deliveryQueueMocks.drainPendingDeliveries.mock.calls.at(-1)?.[0];
+    assert(reconnectCall, "Expected WhatsApp reconnect drain call");
+    const waiting = {
+      channel: "whatsapp",
+      accountId: "work",
+      lastError: "first failure",
+      connectionRetryAt: Date.now() + 30_000,
+    };
+    expect(reconnectCall.selectEntry(waiting)).toEqual({ match: true, bypassBackoff: true });
+    expect(reconnectCall.selectEntry({ channel: "whatsapp", accountId: "work" })).toEqual({
+      match: true,
+      bypassBackoff: false,
+    });
+
+    deliveryQueueMocks.drainPendingDeliveries.mockClear();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(() => {
+      expect(deliveryQueueMocks.drainPendingDeliveries).toHaveBeenCalledTimes(1);
+    });
+
+    const periodicCall = deliveryQueueMocks.drainPendingDeliveries.mock.calls.at(-1)?.[0];
+    assert(periodicCall, "Expected WhatsApp periodic drain call");
+    expect(periodicCall.selectEntry(waiting)).toEqual({ match: true, bypassBackoff: false });
+    expect(periodicCall).toMatchObject({
+      drainKey: "whatsapp:work",
+      logLabel: "WhatsApp periodic drain",
+    });
+    const select = (channel: string, accountId: string) =>
+      periodicCall.selectEntry({ channel, accountId });
+    expect(select("whatsapp", "work")).toEqual({ match: true, bypassBackoff: false });
+    expect(select("whatsapp", "default")).toEqual({ match: false, bypassBackoff: false });
+    expect(select("telegram", "work")).toEqual({ match: false, bypassBackoff: false });
+
+    await stopMonitor(monitor);
+
+    deliveryQueueMocks.drainPendingDeliveries.mockClear();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(deliveryQueueMocks.drainPendingDeliveries).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  [440, false, "conflict", "Unknown Stream Errored (conflict)"],
+  [401, true, "logged-out", "Stream Errored (logged out)"],
+] as const)(
+  "stops active listener and preserves auth after terminal status %i",
+  async (status, isLoggedOut, healthState, error) => {
+    const accountId = `terminal-${status}`;
+    const authDir = path.join(resolveOAuthDir(), "whatsapp", accountId);
+    const credsPath = resolveWebCredsPath(authDir);
+    const credsJson = JSON.stringify({ me: { id: "123@s.whatsapp.net" } });
+    await fs.mkdir(authDir, { recursive: true });
+    await fs.writeFile(credsPath, credsJson);
+    setLoadConfigMock({
+      channels: {
+        whatsapp: {
+          allowFrom: ["*"],
+          accounts: { [accountId]: { authDir } },
+        },
+      },
+      messages: { messagePrefix: undefined, responsePrefix: undefined },
+    });
+
+    const { run, scripted, sleep, statuses } = startMonitor({
+      accountId,
+      reconnect: { initialMs: 10, maxMs: 10, maxAttempts: 3, factor: 1.1 },
+    });
+
+    await vi.waitFor(() => {
+      expect(scripted.getListenerCount()).toBe(1);
+      assert(getActiveWebListener(accountId), "expected active WhatsApp web listener");
+    }, polling);
+
+    scripted.resolveClose(0, { status, isLoggedOut, error });
+    await run;
+
+    expect(scripted.getListenerCount()).toBe(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(getActiveWebListener(accountId)).toBeNull();
+    await expect(fs.readFile(credsPath, "utf8")).resolves.toBe(credsJson);
+    expectStatus(statuses, { connected: false, healthState });
+    expect(statuses.at(-1)).toMatchObject(blockedStatus(healthState));
+  },
+);
+
+type WatchdogOptions = Partial<MonitorOptions> & {
+  seedInbound?: boolean;
+  cleanupWithoutError?: boolean;
+};
+async function withWatchdog(
+  options: WatchdogOptions,
+  exercise: (context: ReturnType<typeof startMonitor>) => Promise<void>,
+) {
+  vi.useFakeTimers();
+  const { seedInbound, cleanupWithoutError, ...tuning } = options;
+  const monitor = startMonitor({
+    heartbeatSeconds: 60,
+    messageTimeoutMs: 30,
+    watchdogCheckMs: 5,
+    ...tuning,
+  });
+  const { scripted } = monitor;
+  try {
+    await waitForScriptedListeners(scripted, 1);
+    if (seedInbound) {
+      await vi.waitFor(() => expect(scripted.getOnMessage()).toBeTypeOf("function"), polling);
+      await requireOnMessage(scripted.getOnMessage())(droppedMessage("m1"));
+    }
+    await exercise(monitor);
+  } finally {
+    try {
+      await stopMonitor(monitor, cleanupWithoutError);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+  return monitor;
+}
+
+it("forces reconnect when watchdog closes without onClose", async () => {
+  const { runtime, statuses } = await withWatchdog(
+    { seedInbound: true, cleanupWithoutError: true },
+    async ({ scripted }) => {
       await vi.advanceTimersByTimeAsync(200);
       await Promise.resolve();
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBeGreaterThanOrEqual(2);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      controller.abort();
-      scripted.resolveClose(1, { status: 499, isLoggedOut: false });
-      await Promise.resolve();
-      await run;
-
-      expect(mockStringMessages(runtime.log).join("\n")).toContain(
-        "WhatsApp Web watchdog is recovering a stale connection",
-      );
-      expect(mockStringMessages(runtime.error).join("\n")).not.toContain("status 499");
-      expect(
-        statuses.filter(
-          (status) =>
-            status.healthState === "reconnecting" &&
-            status.reconnectAttempts === 1 &&
-            (status.lastDisconnect as { status?: number } | null)?.status === 499,
-        ),
-      ).not.toEqual([]);
-      expect(
-        statuses.filter(
-          (status) =>
-            status.lastDisconnect &&
-            typeof status.lastDisconnect === "object" &&
-            "expected" in status.lastDisconnect,
-        ),
-      ).toEqual([]);
-      expect(
-        statuses.filter(
-          (status) =>
-            status.connected === true &&
-            status.healthState === "healthy" &&
-            status.reconnectAttempts === 0 &&
-            status.lastDisconnect === null,
-        ),
-      ).not.toEqual([]);
-    } finally {
-      vi.useRealTimers();
-    }
+      await waitForScriptedListeners(scripted, 2, true);
+    },
+  );
+  expectErrorContaining(runtime.log, "WhatsApp Web watchdog is recovering a stale connection");
+  expect(mockStringMessages(runtime.error).join("\n")).not.toContain("status 499");
+  expectStatus(statuses, {
+    healthState: "reconnecting",
+    lifecycle: "recovering",
+    reconnectAttempts: 1,
+    lastDisconnect: expect.objectContaining({ status: 499 }),
   });
-
-  it("keeps quiet linked-device sessions open when transport frames keep arriving", async () => {
-    vi.useFakeTimers();
-    try {
-      const sleep = vi.fn(async () => {});
-      const scripted = createScriptedWebListenerFactory();
-      const { controller, run } = startWebAutoReplyMonitor({
-        monitorWebChannelFn: monitorWebChannel as never,
-        listenerFactory: scripted.listenerFactory,
-        sleep,
-        heartbeatSeconds: 60,
-        messageTimeoutMs: 30,
-        watchdogCheckMs: 5,
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(1);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      const socket = getLastWebAutoReplySessionSocket();
-      await vi.advanceTimersByTimeAsync(20);
-      socket.ws.emit("frame");
-      await vi.advanceTimersByTimeAsync(20);
-      socket.ws.emit("frame");
-      await vi.advanceTimersByTimeAsync(20);
-
-      expect(scripted.getListenerCount()).toBe(1);
-
-      controller.abort();
-      scripted.resolveClose(0, { status: 499, isLoggedOut: false });
-      await Promise.resolve();
-      await run;
-    } finally {
-      vi.useRealTimers();
-    }
+  expectStatus(statuses, {
+    connected: true,
+    healthState: "healthy",
+    lifecycle: "ready",
+    reconnectAttempts: 0,
+    lastDisconnect: null,
   });
-
-  it("does not let transport frames mask application silence forever", async () => {
-    vi.useFakeTimers();
-    try {
-      const sleep = vi.fn(async () => {});
-      const scripted = createScriptedWebListenerFactory();
-      const { controller, run } = startWebAutoReplyMonitor({
-        monitorWebChannelFn: monitorWebChannel as never,
-        listenerFactory: scripted.listenerFactory,
-        sleep,
-        heartbeatSeconds: 60,
-        messageTimeoutMs: 30,
-        watchdogCheckMs: 5,
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(1);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      const socket = getLastWebAutoReplySessionSocket();
-      for (let elapsedMs = 0; elapsedMs < 140; elapsedMs += 20) {
-        socket.ws.emit("frame");
-        await vi.advanceTimersByTimeAsync(20);
-      }
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBeGreaterThanOrEqual(2);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      controller.abort();
-      scripted.resolveClose(scripted.getListenerCount() - 1, {
-        status: 499,
-        isLoggedOut: false,
-        error: "aborted",
-      });
-      await Promise.resolve();
-      await run;
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("publishes frame-driven transport activity for quiet sessions", async () => {
-    vi.useFakeTimers();
-    try {
-      const sleep = vi.fn(async () => {});
-      const statuses: Array<Record<string, unknown>> = [];
-      const scripted = createScriptedWebListenerFactory();
-      const { controller, run } = startWebAutoReplyMonitor({
-        monitorWebChannelFn: monitorWebChannel as never,
-        listenerFactory: scripted.listenerFactory,
-        sleep,
-        heartbeatSeconds: 1,
-        transportTimeoutMs: 60_000,
-        messageTimeoutMs: 60_000,
-        watchdogCheckMs: 5,
-        statusSink: (next) => statuses.push({ ...next }),
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(1);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      const initialTransportAt = Number(statuses.at(-1)?.lastTransportActivityAt ?? 0);
-      const socket = getLastWebAutoReplySessionSocket();
-      await vi.advanceTimersByTimeAsync(250);
-      socket.ws.emit("frame");
-      await vi.advanceTimersByTimeAsync(1_000);
-
-      const lastTransportAt = Number(statuses.at(-1)?.lastTransportActivityAt ?? 0);
-      expect(lastTransportAt).toBeGreaterThan(initialTransportAt);
-
-      controller.abort();
-      scripted.resolveClose(0, { status: 499, isLoggedOut: false, error: "aborted" });
-      await Promise.resolve();
-      await run;
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("reconnects on transport stall before the long app-silence window", async () => {
-    vi.useFakeTimers();
-    try {
-      const sleep = vi.fn(async () => {});
-      const scripted = createScriptedWebListenerFactory();
-      const { controller, run } = startWebAutoReplyMonitor({
-        monitorWebChannelFn: monitorWebChannel as never,
-        listenerFactory: scripted.listenerFactory,
-        sleep,
-        heartbeatSeconds: 1,
-        transportTimeoutMs: 30,
-        messageTimeoutMs: 3_000,
-        watchdogCheckMs: 5,
-      });
-
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(1);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      await vi.advanceTimersByTimeAsync(36);
-      await Promise.resolve();
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBeGreaterThanOrEqual(2);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      controller.abort();
-      scripted.resolveClose(scripted.getListenerCount() - 1, {
-        status: 499,
-        isLoggedOut: false,
-        error: "aborted",
-      });
-      await Promise.resolve();
-      await run;
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("recovers a post-408 listener when transport frames continue but app delivery stays silent", async () => {
-    vi.useFakeTimers();
-    try {
-      const { scripted, controller, run } = await startWatchdogScenario({
-        monitorWebChannel,
-      });
-
-      scripted.resolveClose(0, {
-        status: 408,
-        isLoggedOut: false,
-        error: "status=408 Request Time-out",
-      });
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(2);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      const reconnectedSocket = getLastWebAutoReplySessionSocket();
-      for (let elapsedMs = 0; elapsedMs < 45; elapsedMs += 5) {
-        reconnectedSocket.ws.emit("frame");
-        await vi.advanceTimersByTimeAsync(5);
-      }
-
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBeGreaterThanOrEqual(3);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      controller.abort();
-      scripted.resolveClose(scripted.getListenerCount() - 1, {
-        status: 499,
-        isLoggedOut: false,
-        error: "aborted",
-      });
-      await Promise.resolve();
-      await run;
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("gives a reconnected listener a fresh watchdog window", async () => {
-    vi.useFakeTimers();
-    try {
-      const { scripted, controller, run } = await startWatchdogScenario({
-        monitorWebChannel,
-      });
-
-      scripted.resolveClose(0, { status: 499, isLoggedOut: false, error: "first-close" });
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBe(2);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      await vi.advanceTimersByTimeAsync(20);
-      await Promise.resolve();
-      expect(scripted.getListenerCount()).toBe(2);
-
-      await vi.advanceTimersByTimeAsync(20);
-      await Promise.resolve();
-      await vi.waitFor(
-        () => {
-          expect(scripted.getListenerCount()).toBeGreaterThanOrEqual(3);
-        },
-        { timeout: 250, interval: 2 },
-      );
-
-      controller.abort();
-      scripted.resolveClose(scripted.getListenerCount() - 1, {
-        status: 499,
-        isLoggedOut: false,
-        error: "aborted",
-      });
-      await Promise.resolve();
-      await run;
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("passes accounts.default debounceMs into the live listener for named accounts", async () => {
-    const capture = createWebListenerFactoryCapture();
-
-    setLoadConfigMock({
-      channels: {
-        whatsapp: {
-          accounts: {
-            default: {
-              debounceMs: 250,
-            },
-            work: {
-              authDir: "/tmp/work",
-            },
-          },
-        },
-      },
-    } as OpenClawConfig);
-
-    await monitorWebChannel(
-      false,
-      capture.listenerFactory as never,
-      false,
-      async () => ({ text: "ok" }),
-      undefined,
-      undefined,
-      {
-        accountId: "work",
-      },
-    );
-
-    resetLoadConfigMock();
-    expect(capture.getLastOptions()?.debounceMs).toBe(250);
-  });
-
-  it("matches per-account debounce overrides case-insensitively", async () => {
-    const capture = createWebListenerFactoryCapture();
-
-    setLoadConfigMock({
-      channels: {
-        whatsapp: {
-          accounts: {
-            work: {
-              authDir: "/tmp/work",
-              debounceMs: 250,
-            },
-          },
-        },
-      },
-    } as OpenClawConfig);
-
-    await monitorWebChannel(
-      false,
-      capture.listenerFactory as never,
-      false,
-      async () => ({ text: "ok" }),
-      undefined,
-      undefined,
-      {
-        accountId: "Work",
-      },
-    );
-
-    resetLoadConfigMock();
-    expect(capture.getLastOptions()?.debounceMs).toBe(250);
-  });
-
-  it("keeps the global inbound debounce fallback when WhatsApp debounceMs is only the schema default", async () => {
-    const capture = createWebListenerFactoryCapture();
-
-    setLoadConfigMock({
-      messages: {
-        inbound: {
-          debounceMs: 250,
-        },
-      },
-      channels: {
-        whatsapp: {
-          accounts: {
-            work: {
-              authDir: "/tmp/work",
-            },
-          },
-        },
-      },
-    } as OpenClawConfig);
-    setRuntimeConfigSourceSnapshotMock(null);
-
-    await monitorWebChannel(
-      false,
-      capture.listenerFactory as never,
-      false,
-      async () => ({ text: "ok" }),
-      undefined,
-      undefined,
-      {
-        accountId: "work",
-      },
-    );
-
-    resetLoadConfigMock();
-    expect(capture.getLastOptions()?.debounceMs).toBe(250);
-  });
-
-  it("normalizes legacy flat listener messages and rejects partial nested input", async () => {
-    const capture = createWebListenerFactoryCapture();
-    const { sendMedia, sendComposing, reply } = createWebInboundDeliverySpies();
-
-    await monitorWebChannel(false, capture.listenerFactory as never, false, async () => ({
-      text: "ok",
-    }));
-    const onMessage = requireOnMessage(capture.getOnMessage());
-    const msg = createTestLegacyFlatWebInboundMessage({
-      from: "+1",
-      conversationId: "+1",
-      chatId: "+1",
-      to: "+2",
-      reply,
-    });
-
-    expect(capture.getLastOptions()?.shouldDebounce?.(msg)).toBe(true);
-    expect(
-      capture.getLastOptions()?.shouldDebounce?.(
-        createTestWebInboundMessage({
-          payload: {
-            body: "/stop\n\n[whatsapp attachment unavailable]",
-            commandBody: "/stop",
-          },
-          platform: { sendComposing, reply, sendMedia },
-        }),
-      ),
-    ).toBe(false);
-    await onMessage(msg);
-
-    expect(reply).toHaveBeenCalledWith("ok", undefined);
-    await expect(
-      onMessage({
-        event: { id: "canonical-no-admission" },
-        payload: { body: "canonical" },
-        platform: {
-          chatJid: "+3",
-          recipientJid: "+4",
-          sendComposing,
-          reply,
-          sendMedia,
-        },
-        from: "+3",
-        conversationId: "+3",
-        accountId: "default",
-        chatType: "direct",
-      }),
-    ).rejects.toThrow(/missing admission facts/);
-
-    expect(reply).toHaveBeenCalledWith("ok", undefined);
-    expect(reply).toHaveBeenCalledTimes(1);
-    await expect(
-      onMessage({
-        ...msg,
-        id: "partial-msg",
-        payload: { body: "partial nested" },
-      } as unknown as WebInboundMessageInput),
-    ).rejects.toThrow(/legacy flat or canonical nested/);
-  });
-
-  it("processes inbound messages without batching and preserves timestamps", async () => {
-    await withEnvAsync({ TZ: "Europe/Vienna" }, async () => {
-      const originalMax = process.getMaxListeners();
-      process.setMaxListeners?.(1);
-
-      const store = await makeSessionStore({
-        main: { sessionId: "sid", updatedAt: Date.now() },
-      });
-
-      try {
-        const { sendMedia, reply, sendComposing } = createWebInboundDeliverySpies();
-        const resolver = vi.fn().mockResolvedValue({ text: "ok" });
-
-        const capture = createWebListenerFactoryCapture();
-
-        setLoadConfigMock(() => ({
-          agents: {
-            defaults: {
-              envelopeTimezone: "utc",
-            },
-          },
-          session: { store: store.storePath },
-        }));
-
-        await monitorWebChannel(false, capture.listenerFactory as never, false, resolver);
-        const capturedOnMessage = requireOnMessage(capture.getOnMessage());
-
-        const spies = { sendMedia, reply, sendComposing };
-        await sendWebDirectInboundMessage({
-          onMessage: capturedOnMessage,
-          body: "first",
-          from: "+1",
-          to: "+2",
-          id: "m1",
-          timestamp: 1735689600000,
-          spies,
-        });
-        if (!capturedOnMessage) {
-          throw new Error("Expected WhatsApp web runtime to register onMessage.");
-        }
-        await sendWebDirectInboundMessage({
-          onMessage: capturedOnMessage,
-          body: "second",
-          from: "+1",
-          to: "+2",
-          id: "m2",
-          timestamp: 1735693200000,
-          spies,
-        });
-
-        expect(resolver).toHaveBeenCalledTimes(2);
-        const firstArgs = resolver.mock.calls.at(0)?.[0];
-        const secondArgs = resolver.mock.calls.at(1)?.[0];
-        const firstTimestamp = formatEnvelopeTimestamp(new Date("2025-01-01T00:00:00Z"));
-        const secondTimestamp = formatEnvelopeTimestamp(new Date("2025-01-01T01:00:00Z"));
-        const firstPattern = escapeRegExp(firstTimestamp);
-        const secondPattern = escapeRegExp(secondTimestamp);
-        expect(firstArgs.Body).toMatch(
-          new RegExp(
-            `\\[WhatsApp \\+1 (\\+\\d+[smhd] )?${firstPattern}\\] \\+1: \\[openclaw\\] first`,
-          ),
-        );
-        expect(firstArgs.Body).not.toContain("second");
-        expect(secondArgs.Body).toMatch(
-          new RegExp(
-            `\\[WhatsApp \\+1 (\\+\\d+[smhd] )?${secondPattern}\\] \\+1: \\[openclaw\\] second`,
-          ),
-        );
-        expect(secondArgs.Body).not.toContain("first");
-        expect(process.getMaxListeners?.()).toBeGreaterThanOrEqual(50);
-      } finally {
-        process.setMaxListeners?.(originalMax);
-        await store.cleanup();
-        resetLoadConfigMock();
-      }
-    });
-  });
-
-  it("emits heartbeat logs with connection metadata", async () => {
-    vi.useFakeTimers();
-    const logPath = `/tmp/openclaw-heartbeat-${crypto.randomUUID()}.log`;
-    setLoggerOverride({ level: "trace", file: logPath });
-
-    const runtime = {
-      log: vi.fn(),
-      error: vi.fn(),
-      exit: vi.fn(),
-    };
-
-    const controller = new AbortController();
-    const listenerFactory = vi.fn(async () => {
-      const onClose = new Promise<void>(() => {
-        // never resolves; abort will short-circuit
-      });
-      return { close: vi.fn(), onClose };
-    });
-
-    const run = monitorWebChannel(
-      false,
-      listenerFactory as never,
-      true,
-      async () => ({ text: "ok" }),
-      runtime as never,
-      controller.signal,
-      {
-        heartbeatSeconds: 1,
-        reconnect: { initialMs: 5, maxMs: 5, maxAttempts: 1, factor: 1.1 },
-      },
-    );
-
-    await vi.advanceTimersByTimeAsync(1_000);
-    controller.abort();
-    await vi.runAllTimersAsync();
-    await run.catch(() => {});
-
-    const content = await fs.readFile(logPath, "utf-8");
-    expect(content).toMatch(/web-heartbeat/);
-    expect(content).toMatch(/connectionId/);
-    expect(content).toMatch(/messagesHandled/);
-  });
-
-  it("logs outbound replies to file", async () => {
-    const logPath = `/tmp/openclaw-log-test-${crypto.randomUUID()}.log`;
-    setLoggerOverride({ level: "trace", file: logPath });
-
-    const capture = createWebListenerFactoryCapture();
-
-    const resolver = vi.fn().mockResolvedValue({ text: "auto" });
-    await monitorWebChannel(false, capture.listenerFactory as never, false, resolver as never);
-    const capturedOnMessage = requireOnMessage(capture.getOnMessage());
-
-    await capturedOnMessage(
-      createTestWebInboundMessage({
-        event: {
-          id: "msg1",
-        },
-        payload: {
-          body: "hello",
-        },
-        platform: {
-          chatJid: "+1",
-          recipientJid: "+2",
-          sendComposing: vi.fn(),
-          reply: vi.fn(),
-          sendMedia: vi.fn(),
-        },
-        admission: {
-          accountId: "default",
-          conversation: {
-            kind: "direct",
-            id: "+1",
-          },
-        },
-      }),
-    );
-
-    const content = await fs.readFile(logPath, "utf-8");
-    expect(content).toMatch(/web-auto-reply/);
-    expect(content).toMatch(/auto/);
-  });
-
-  it("marks dispatch idle after replies flush", async () => {
-    const markDispatchIdle = vi.fn();
-    const typingMock = {
-      onReplyStart: vi.fn(async () => {}),
-      startTypingLoop: vi.fn(async () => {}),
-      startTypingOnText: vi.fn(async () => {}),
-      refreshTypingTtl: vi.fn(),
-      isActive: vi.fn(() => false),
-      markRunComplete: vi.fn(),
-      markDispatchIdle,
-      cleanup: vi.fn(),
-    };
-    const { reply, sendComposing, sendMedia } = createWebInboundDeliverySpies();
-
-    const replyResolver = vi.fn().mockImplementation(async (ctx, opts) => {
-      void ctx;
-      opts?.onTypingController?.(typingMock);
-      return { text: "final reply" };
-    });
-
-    const mockConfig: OpenClawConfig = {
-      channels: { whatsapp: { allowFrom: ["*"] } },
-    };
-
-    setLoadConfigMock(mockConfig);
-
-    await monitorWebChannel(
-      false,
-      async ({ onMessage }) => {
-        await onMessage(
-          createTestWebInboundMessage({
-            event: {
-              id: "m1",
-              timestamp: Date.now(),
-            },
-            payload: {
-              body: "hello",
-            },
-            platform: {
-              chatJid: "direct:+1000",
-              recipientJid: "+2000",
-              sendComposing,
-              reply,
-              sendMedia,
-            },
-            admission: {
-              accountId: "default",
-              conversation: {
-                kind: "direct",
-                id: "+1000",
-              },
-            },
-          }),
-        );
-        return createMockWebListener();
-      },
-      false,
-      replyResolver,
-    );
-
-    resetLoadConfigMock();
-
-    expect(markDispatchIdle).toHaveBeenCalled();
+  expect(
+    statuses.some(
+      ({ lastDisconnect }) =>
+        lastDisconnect && typeof lastDisconnect === "object" && "expected" in lastDisconnect,
+    ),
+  ).toBe(false);
+});
+
+it("keeps quiet linked-device sessions open when transport frames keep arriving", async () => {
+  await withWatchdog({ cleanupWithoutError: true }, async ({ scripted }) => {
+    const socket = getLastWebAutoReplySessionSocket();
+    await vi.advanceTimersByTimeAsync(20);
+    socket.ws.emit("frame");
+    await vi.advanceTimersByTimeAsync(20);
+    socket.ws.emit("frame");
+    await vi.advanceTimersByTimeAsync(20);
+    expect(scripted.getListenerCount()).toBe(1);
   });
 });
 
-function toLintErrorObject(value: unknown, fallbackMessage: string): Error {
-  if (value instanceof Error) {
-    return value;
+it("reconnects on transport stall before the long app-silence window", async () => {
+  await withWatchdog(
+    { heartbeatSeconds: 1, transportTimeoutMs: 30, messageTimeoutMs: 3_000 },
+    async ({ scripted }) => {
+      await vi.advanceTimersByTimeAsync(36);
+      await Promise.resolve();
+      await waitForScriptedListeners(scripted, 2, true);
+    },
+  );
+});
+
+it("recovers a post-408 listener when transport frames continue but app delivery stays silent", async () => {
+  await withWatchdog({ seedInbound: true }, async ({ scripted }) => {
+    scripted.resolveClose(0, {
+      status: 408,
+      isLoggedOut: false,
+      error: "status=408 Request Time-out",
+    });
+    await waitForScriptedListeners(scripted, 2);
+    const reconnectedSocket = getLastWebAutoReplySessionSocket();
+    for (let elapsedMs = 0; elapsedMs < 45; elapsedMs += 5) {
+      reconnectedSocket.ws.emit("frame");
+      await vi.advanceTimersByTimeAsync(5);
+    }
+    await waitForScriptedListeners(scripted, 3, true);
+  });
+});
+
+it("gives a reconnected listener a fresh watchdog window", async () => {
+  await withWatchdog({ seedInbound: true }, async ({ scripted }) => {
+    scripted.resolveClose(0, { status: 499, isLoggedOut: false, error: "first-close" });
+    await waitForScriptedListeners(scripted, 2);
+    await vi.advanceTimersByTimeAsync(20);
+    await Promise.resolve();
+    expect(scripted.getListenerCount()).toBe(2);
+    await vi.advanceTimersByTimeAsync(20);
+    await Promise.resolve();
+    await waitForScriptedListeners(scripted, 3, true);
+  });
+});
+
+it("keeps one connection notice queued across reconnects", async () => {
+  resetSystemEventsForTest();
+  const sessionKey = "agent:main:main";
+  const monitor = startMonitor({
+    reconnect: { initialMs: 1, maxMs: 1, maxAttempts: 50, factor: 1 },
+  });
+  const { scripted } = monitor;
+  await waitForScriptedListeners(scripted, 1);
+  for (let i = 0; i < 12; i++) {
+    scripted.resolveClose(i, { status: 499, isLoggedOut: false, error: "watchdog" });
+    await waitForScriptedListeners(scripted, i + 2);
   }
-  if (typeof value === "string") {
-    return new Error(value);
+  expect(peekSystemEvents(sessionKey)).toEqual(["WhatsApp gateway connected."]);
+  expect(enqueueSystemEvent("hook finished", { sessionKey })).toBe(true);
+  await stopMonitor(monitor);
+});
+
+it("passes live debounce config to the listener", async () => {
+  setLoadConfigMock({
+    messages: { inbound: { debounceMs: 250 } },
+    channels: { whatsapp: { accounts: { work: { authDir: "/tmp/work" } } } },
+  } as OpenClawConfig);
+  const options = await openOnce({ accountId: "work" }, async () => ({ text: "ok" }));
+
+  resetLoadConfigMock();
+  expect(options).toMatchObject({
+    debounceMs: undefined,
+    cfg: { messages: { inbound: { debounceMs: 250 } } },
+    loadConfig: expect.any(Function),
+  });
+});
+
+it("raises the process listener budget before opening the web listener", async () => {
+  const originalMax = process.getMaxListeners();
+  process.setMaxListeners?.(1);
+  try {
+    await openOnce();
+    expect(process.getMaxListeners?.()).toBeGreaterThanOrEqual(50);
+  } finally {
+    process.setMaxListeners?.(originalMax);
   }
-  const error = new Error(fallbackMessage, { cause: value });
-  if ((typeof value === "object" && value !== null) || typeof value === "function") {
-    Object.assign(error, value);
-  }
-  return error;
-}
+});
+
+it("logs outbound delivery metadata without reply content", async ({ signal }) => {
+  const logPath = `/tmp/openclaw-log-test-${crypto.randomUUID()}.log`;
+  setLoggerOverride({ level: "trace", file: logPath });
+  const spies = createWebInboundDeliverySpies();
+  const msg = createTestWebInboundMessage({
+    platform: { reply: spies.reply, sendMedia: spies.sendMedia },
+  });
+
+  const text = "private WhatsApp reply with confidential account details";
+  await deliverWebReply({
+    replyResult: { text },
+    transport: createWhatsAppReplyTransportContext(msg),
+    maxMediaBytes: 5 * 1024 * 1024,
+    textLimit: 64_000,
+    replyLogger: getChildLogger({ module: "web-auto-reply", runId: "file-log-test" }),
+    connectionId: "conn-file-log",
+  });
+
+  const content = await waitForLogText(logPath, "auto-reply sent (text)", signal);
+  expect(content).toMatch(/web-auto-reply/);
+  expect(content).toContain(`"textLength":${text.length}`);
+  expect(content).not.toContain(text);
+});

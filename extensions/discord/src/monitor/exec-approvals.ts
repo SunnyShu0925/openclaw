@@ -1,56 +1,86 @@
-// Discord plugin module implements exec approvals behavior.
-import { ButtonStyle } from "discord-api-types/v10";
-import { resolveApprovalOverGateway } from "openclaw/plugin-sdk/approval-gateway-runtime";
-import type { ExecApprovalDecision } from "openclaw/plugin-sdk/approval-runtime";
+import { ComponentType } from "discord-api-types/v10";
+import {
+  resolveApprovalOverGateway,
+  type ApprovalResolveResult,
+} from "openclaw/plugin-sdk/approval-gateway-runtime";
+import type { PendingApprovalView } from "openclaw/plugin-sdk/approval-handler-runtime";
+import {
+  formatApprovalDecisionLabel,
+  type ExecApprovalDecision,
+} from "openclaw/plugin-sdk/approval-runtime";
 import type {
   DiscordExecApprovalConfig,
   OpenClawConfig,
 } from "openclaw/plugin-sdk/config-contracts";
-import { Button, type ButtonInteraction, type ComponentData } from "../internal/discord.js";
-export { buildExecApprovalCustomId } from "../approval-handler.runtime.js";
+import { DISCORD_APPROVAL_DECISIONS, parseExecApprovalData } from "../approval-custom-id.js";
+import {
+  DISCORD_APPROVAL_ALLOWED_MENTIONS,
+  formatDiscordApprovalDisplayValue,
+} from "../approval-message-safety.js";
+import {
+  discordApprovalMessageUpdates,
+  hasDiscordApprovalControl,
+} from "../approval-message-updates.js";
 import { getDiscordExecApprovalApprovers } from "../exec-approvals.js";
-
-export { extractDiscordChannelId } from "../approval-native.js";
-function decodeCustomIdValue(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-}
-
-export function parseExecApprovalData(
-  data: ComponentData,
-): { approvalId: string; action: ExecApprovalDecision } | null {
-  if (!data || typeof data !== "object") {
-    return null;
-  }
-  const coerce = (value: unknown) =>
-    typeof value === "string" || typeof value === "number" ? String(value) : "";
-  const rawId = coerce(data.id);
-  const rawAction = coerce(data.action);
-  if (!rawId || !rawAction) {
-    return null;
-  }
-  const action = rawAction as ExecApprovalDecision;
-  if (action !== "allow-once" && action !== "allow-always" && action !== "deny") {
-    return null;
-  }
-  return {
-    approvalId: decodeCustomIdValue(rawId),
-    action,
-  };
-}
+import type {
+  BaseMessageInteractiveComponent,
+  BaseComponentInteraction,
+  ComponentData,
+  MessagePayloadObject,
+} from "../internal/discord.js";
+import { replySilently } from "./agent-components-reply.js";
 
 type ExecApprovalButtonContext = {
   getApprovers: () => string[];
   resolveApproval: (
     approvalId: string,
+    approvalKind: PendingApprovalView["approvalKind"],
     decision: ExecApprovalDecision,
+    senderId: string,
   ) => Promise<ExecApprovalResolveResult>;
 };
 
-type ExecApprovalResolveResult = { ok: true } | { ok: false; reason: "error" | "not-found" };
+type ExecApprovalResolveResult =
+  | { ok: true; resolution: ApprovalResolveResult }
+  | { ok: false; reason: "error" | "not-found" };
+
+function resolveTerminalLabel(approval: ApprovalResolveResult["approval"]): string {
+  if (approval.status === "allowed" || approval.status === "denied") {
+    return formatApprovalDecisionLabel(approval.decision);
+  }
+  return approval.status === "expired" ? "Expired" : "Cancelled";
+}
+
+function buildTerminalPayload(params: {
+  approval: ApprovalResolveResult["approval"];
+  applied: boolean;
+}): MessagePayloadObject {
+  const { approval } = params;
+  const label = resolveTerminalLabel(approval);
+  const accentColor =
+    approval.status === "denied" ? 0xed4245 : approval.status === "allowed" ? 0x57f287 : 0x99aab5;
+  return {
+    allowed_mentions: DISCORD_APPROVAL_ALLOWED_MENTIONS,
+    components: [
+      {
+        type: ComponentType.Container,
+        accent_color: accentColor,
+        components: [
+          {
+            type: ComponentType.TextDisplay,
+            content: params.applied ? "## Approval resolved" : "## Approval already resolved",
+          },
+          { type: ComponentType.TextDisplay, content: `Recorded result: **${label}**` },
+          { type: ComponentType.Separator, divider: false, spacing: 1 },
+          {
+            type: ComponentType.TextDisplay,
+            content: `-# ID: ${formatDiscordApprovalDisplayValue(approval.id)}`,
+          },
+        ],
+      },
+    ],
+  };
+}
 
 function isStructuredApprovalNotFoundError(err: unknown): boolean {
   if (!err || typeof err !== "object") {
@@ -68,74 +98,95 @@ function isStructuredApprovalNotFoundError(err: unknown): boolean {
   );
 }
 
-export class ExecApprovalButton extends Button {
-  override label = "execapproval";
-  customId = "execapproval:seed=1";
-  override style = ButtonStyle.Primary;
-
-  constructor(private readonly ctx: ExecApprovalButtonContext) {
-    super();
-  }
-
-  override async run(interaction: ButtonInteraction, data: ComponentData): Promise<void> {
-    const parsed = parseExecApprovalData(data);
-    if (!parsed) {
-      try {
-        await interaction.reply({
+export function createExecApprovalButton(
+  ctx: ExecApprovalButtonContext,
+): BaseMessageInteractiveComponent {
+  return {
+    type: ComponentType.Button,
+    customId: "execapproval:seed=1",
+    async run(interaction: BaseComponentInteraction, data: ComponentData): Promise<void> {
+      const parsed = parseExecApprovalData(data);
+      if (!parsed) {
+        await replySilently(interaction, {
           content: "This approval is no longer valid.",
           ephemeral: true,
         });
-      } catch {}
-      return;
-    }
+        return;
+      }
 
-    const approvers = this.ctx.getApprovers();
-    const userId = interaction.userId;
-    if (!approvers.some((id) => id === userId)) {
-      try {
-        await interaction.reply({
-          content: "⛔ You are not authorized to approve exec requests.",
+      const approvers = ctx.getApprovers();
+      const userId = interaction.userId;
+      if (!approvers.some((id) => id === userId)) {
+        await replySilently(interaction, {
+          content: "⛔ You are not authorized to approve requests.",
           ephemeral: true,
         });
-      } catch {}
-      return;
-    }
+        return;
+      }
 
-    const decisionLabel =
-      parsed.action === "allow-once"
-        ? "Allowed (once)"
-        : parsed.action === "allow-always"
-          ? "Allowed (always)"
-          : "Denied";
+      const decisionLabel = DISCORD_APPROVAL_DECISIONS[parsed.action].label;
 
-    try {
-      await interaction.acknowledge();
-    } catch {}
-
-    const result = await this.ctx.resolveApproval(parsed.approvalId, parsed.action);
-    if (!result.ok) {
       try {
-        await interaction.followUp({
-          content:
-            result.reason === "not-found"
-              ? `That approval request is no longer pending. It may have expired or already been resolved.`
-              : `Failed to submit approval decision for **${decisionLabel}**. The request may have expired or already been resolved.`,
-          ephemeral: true,
-        });
+        await interaction.acknowledge();
       } catch {}
-    }
-  }
-}
 
-export function createExecApprovalButton(ctx: ExecApprovalButtonContext): Button {
-  return new ExecApprovalButton(ctx);
+      const result = await ctx.resolveApproval(
+        parsed.approvalId,
+        parsed.approvalKind,
+        parsed.action,
+        userId,
+      );
+      if (!result.ok) {
+        try {
+          await interaction.followUp({
+            content:
+              result.reason === "not-found"
+                ? "OpenClaw couldn't apply this decision. Open the Control UI to see pending approvals."
+                : `Failed to submit approval decision for **${decisionLabel}**. The request may have expired or already been resolved.`,
+            ephemeral: true,
+          });
+        } catch {}
+        return;
+      }
+      const terminalLabel = resolveTerminalLabel(result.resolution.approval);
+      let terminalized = false;
+      try {
+        if (interaction.message) {
+          terminalized = await discordApprovalMessageUpdates.enqueue(
+            interaction.message.id,
+            async () => {
+              if (!hasDiscordApprovalControl(await interaction.fetchReply(), parsed)) {
+                return false;
+              }
+              await interaction.editReply(
+                buildTerminalPayload({
+                  approval: result.resolution.approval,
+                  applied: result.resolution.applied,
+                }),
+              );
+              return true;
+            },
+          );
+        }
+      } catch {}
+      if (!terminalized || !result.resolution.applied) {
+        try {
+          await interaction.followUp({
+            content: result.resolution.applied
+              ? `Approval resolved: ${terminalLabel}.`
+              : `This approval was already resolved: ${terminalLabel}.`,
+            ephemeral: true,
+          });
+        } catch {}
+      }
+    },
+  };
 }
 
 export function createDiscordExecApprovalButtonContext(params: {
   cfg: OpenClawConfig;
   accountId: string;
   config: DiscordExecApprovalConfig;
-  gatewayUrl?: string;
 }): ExecApprovalButtonContext {
   return {
     getApprovers: () =>
@@ -144,16 +195,18 @@ export function createDiscordExecApprovalButtonContext(params: {
         accountId: params.accountId,
         configOverride: params.config,
       }),
-    resolveApproval: async (approvalId, decision) => {
+    resolveApproval: async (approvalId, approvalKind, decision, senderId) => {
       try {
-        await resolveApprovalOverGateway({
+        const resolution = await resolveApprovalOverGateway({
           cfg: params.cfg,
           approvalId,
+          approvalKind,
           decision,
-          gatewayUrl: params.gatewayUrl,
-          clientDisplayName: `Discord approval (${params.accountId})`,
+          channel: "discord",
+          accountId: params.accountId,
+          senderId,
         });
-        return { ok: true };
+        return { ok: true, resolution };
       } catch (err) {
         return {
           ok: false,

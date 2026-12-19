@@ -1,102 +1,239 @@
-// Chat command invocation helpers execute skill-provided chat command handlers.
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalLowercaseString,
 } from "@openclaw/normalization-core/string-coerce";
-import { getChatCommands } from "../../auto-reply/commands-registry.data.js";
-import type { SkillCommandSpec } from "../types.js";
+import type { ExplicitSkillSelection, SkillCommandSpec } from "../types.js";
+import { resolveSkillReadPath } from "../workspace-skill-read-path.js";
+import {
+  recordExplicitSkillSelectionFileHost,
+  resolveExplicitSkillSelectionFileHost,
+  resolveSkillCommandFileHost,
+  skillCommandTargetKey,
+} from "./skill-command-provenance.js";
 
-/** Lists slash command names reserved by built-in chat commands and callers. */
-export function listReservedChatSlashCommandNames(extraNames: string[] = []): Set<string> {
-  const reserved = new Set<string>();
-  for (const command of getChatCommands()) {
-    if (command.nativeName) {
-      reserved.add(normalizeOptionalLowercaseString(command.nativeName) ?? "");
+const MAX_EXPLICIT_SKILL_REFERENCES = 8;
+const MAX_EXPLICIT_SKILL_REFERENCE_CHARS = 512;
+const MAX_EXPLICIT_SKILL_INSTRUCTION_CHARS = 1_000;
+
+export function skillCommandsToExplicitSelections(
+  skills: readonly SkillCommandSpec[],
+): ExplicitSkillSelection[] {
+  return skills.flatMap((skill) => {
+    if (!skill.skillFile) {
+      return [];
     }
-    for (const alias of command.textAliases) {
-      const trimmed = alias.trim();
-      if (!trimmed.startsWith("/")) {
-        continue;
-      }
-      reserved.add(normalizeLowercaseStringOrEmpty(trimmed.slice(1)));
-    }
-  }
-  for (const name of extraNames) {
-    const trimmed = normalizeOptionalLowercaseString(name);
-    if (trimmed) {
-      reserved.add(trimmed);
-    }
-  }
-  return reserved;
+    const fileHost = resolveSkillCommandFileHost(skill);
+    const selection = { name: skill.name, path: skill.skillFile };
+    return [fileHost ? recordExplicitSkillSelectionFileHost(selection, fileHost) : selection];
+  });
 }
 
-// Skill commands allow spaces/underscores in names but compare through dash-normalized lookup.
+export function mergeExplicitSkillSelections(
+  ...groups: ReadonlyArray<readonly ExplicitSkillSelection[] | undefined>
+): ExplicitSkillSelection[] | undefined {
+  const merged = new Map<string, ExplicitSkillSelection>();
+  for (const selection of groups.flatMap((group) => group ?? [])) {
+    merged.set(
+      `${selection.name}\0${selection.path}\0${resolveExplicitSkillSelectionFileHost(selection) ?? ""}`,
+      selection,
+    );
+  }
+  return merged.size > 0 ? [...merged.values()] : undefined;
+}
+
 function normalizeSkillCommandLookup(value: string): string {
-  return (normalizeOptionalLowercaseString(value) ?? "").replace(/[\s_]+/g, "-");
+  return normalizeLowercaseStringOrEmpty(value).replace(/[\s_]+/g, "-");
 }
 
 function findSkillCommand(
   skillCommands: SkillCommandSpec[],
   rawName: string,
 ): SkillCommandSpec | undefined {
-  const trimmed = rawName.trim();
-  if (!trimmed) {
+  const normalized = normalizeSkillCommandLookup(rawName);
+  if (!normalized) {
     return undefined;
   }
-  const lowered = normalizeOptionalLowercaseString(trimmed) ?? "";
-  const normalized = normalizeSkillCommandLookup(trimmed);
-  return skillCommands.find((entry) => {
-    if (normalizeOptionalLowercaseString(entry.name) === lowered) {
-      return true;
-    }
-    if (normalizeOptionalLowercaseString(entry.skillName) === lowered) {
-      return true;
-    }
-    return (
+  const exact = skillCommands.find(
+    (entry) =>
       normalizeSkillCommandLookup(entry.name) === normalized ||
-      normalizeSkillCommandLookup(entry.skillName) === normalized
-    );
-  });
+      normalizeSkillCommandLookup(entry.skillName) === normalized,
+  );
+  if (exact) {
+    return exact;
+  }
+  const slugMatches = skillCommands.filter(
+    (entry) =>
+      entry.librarySlug !== undefined &&
+      normalizeSkillCommandLookup(entry.librarySlug) === normalized,
+  );
+  return slugMatches.length === 1 ? slugMatches[0] : undefined;
+}
+
+function isEscapedReference(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let cursor = index - 1; cursor >= 0 && text[cursor] === "\\"; cursor -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function* skillReferenceNames(text: string): IterableIterator<string> {
+  for (const match of text.matchAll(/\$([-a-zA-Z0-9_:]+)/gu)) {
+    const name = match[1]?.replace(/:+$/gu, "");
+    const index = match.index;
+    if (name && index !== undefined && !isEscapedReference(text, index) && /[a-z]/u.test(name)) {
+      yield name;
+    }
+  }
+}
+
+export function hasSkillReferenceCandidate(text: string): boolean {
+  return !skillReferenceNames(text).next().done;
 }
 
 export function resolveSkillCommandInvocation(params: {
   commandBodyNormalized: string;
   skillCommands: SkillCommandSpec[];
 }): { command: SkillCommandSpec; args?: string } | null {
-  const trimmed = params.commandBodyNormalized.trim();
-  if (!trimmed.startsWith("/")) {
-    return null;
-  }
-  const match = trimmed.match(/^\/([^\s]+)(?:\s+([\s\S]+))?$/);
+  const match = params.commandBodyNormalized.trim().match(/^\/([^\s]+)(?:\s+([\s\S]+))?$/);
   if (!match) {
     return null;
   }
   const commandName = normalizeOptionalLowercaseString(match[1]);
-  if (!commandName) {
+  const invocation =
+    commandName === "skill" ? match[2]?.trim().match(/^([^\s]+)(?:\s+([\s\S]+))?$/) : match;
+  if (!commandName || !invocation) {
     return null;
   }
-  if (commandName === "skill") {
-    const remainder = match[2]?.trim();
-    if (!remainder) {
-      return null;
-    }
-    const skillMatch = remainder.match(/^([^\s]+)(?:\s+([\s\S]+))?$/);
-    if (!skillMatch) {
-      return null;
-    }
-    const skillCommand = findSkillCommand(params.skillCommands, skillMatch[1] ?? "");
-    if (!skillCommand) {
-      return null;
-    }
-    const args = skillMatch[2]?.trim();
-    return { command: skillCommand, args: args || undefined };
+  const command =
+    commandName === "skill"
+      ? findSkillCommand(params.skillCommands, invocation[1] ?? "")
+      : params.skillCommands.find(
+          (entry) => normalizeOptionalLowercaseString(entry.name) === commandName,
+        );
+  return command ? { command, args: invocation[2]?.trim() || undefined } : null;
+}
+
+export function expandBundleCommandPromptTemplate(template: string, args?: string): string {
+  const normalizedArgs = args?.trim() ?? "";
+  if (template.includes("$ARGUMENTS")) {
+    return template.replaceAll("$ARGUMENTS", () => normalizedArgs).trim();
   }
-  const command = params.skillCommands.find(
-    (entry) => normalizeOptionalLowercaseString(entry.name) === commandName,
-  );
-  if (!command) {
-    return null;
+  const rendered = template.trim();
+  return normalizedArgs ? `${rendered}\n\nUser input:\n${normalizedArgs}` : rendered;
+}
+
+export function expandExplicitSkillReferences(params: {
+  text: string;
+  skillCommands: SkillCommandSpec[];
+  allSkillCommands?: SkillCommandSpec[];
+}): { body: string; error?: string; skills: SkillCommandSpec[] } {
+  const leadingSlash = params.text.trimStart().startsWith("/");
+  const leadingInvocation = leadingSlash
+    ? resolveSkillCommandInvocation({
+        commandBodyNormalized: params.text,
+        skillCommands: params.skillCommands,
+      })
+    : null;
+  if (leadingInvocation?.command.promptTemplate) {
+    return {
+      body: expandBundleCommandPromptTemplate(
+        leadingInvocation.command.promptTemplate,
+        leadingInvocation.args,
+      ),
+      skills: [leadingInvocation.command],
+    };
   }
-  const args = match[2]?.trim();
-  return { command, args: args || undefined };
+  const available: SkillCommandSpec[] = [];
+  const allCommands = params.allSkillCommands ?? params.skillCommands;
+  const isUnavailable = (candidate: SkillCommandSpec) => {
+    const target = skillCommandTargetKey(candidate);
+    return !params.skillCommands.some((cmd) => skillCommandTargetKey(cmd) === target);
+  };
+  let unavailable: SkillCommandSpec | undefined;
+  if (leadingSlash) {
+    if (leadingInvocation) {
+      available.push(leadingInvocation.command);
+    } else if (allCommands !== params.skillCommands) {
+      const hidden = resolveSkillCommandInvocation({
+        commandBodyNormalized: params.text,
+        skillCommands: allCommands,
+      })?.command;
+      if (hidden && isUnavailable(hidden)) {
+        unavailable = hidden;
+      }
+    }
+  } else {
+    const referenceable = params.skillCommands.filter((entry) => !entry.promptTemplate);
+    const allReferenceable =
+      allCommands !== params.skillCommands
+        ? allCommands.filter((entry) => !entry.promptTemplate)
+        : referenceable;
+    const seen = new Set<string>();
+    for (const name of skillReferenceNames(params.text)) {
+      const command = findSkillCommand(referenceable, name);
+      if (command) {
+        if (!seen.has(command.name)) {
+          seen.add(command.name);
+          available.push(command);
+        }
+      } else if (allReferenceable !== referenceable) {
+        const hidden = findSkillCommand(allReferenceable, name);
+        if (hidden && isUnavailable(hidden)) {
+          unavailable = hidden;
+          break;
+        }
+      }
+    }
+  }
+  const error = unavailable
+    ? `Skill "${unavailable.skillName}" is not available for this agent. Update the skill allowlist or choose an allowed skill.`
+    : available.length > MAX_EXPLICIT_SKILL_REFERENCES
+      ? `Too many skill references. Use at most ${MAX_EXPLICIT_SKILL_REFERENCES} skills in one message.`
+      : undefined;
+  if (error) {
+    return { body: params.text, error, skills: [] };
+  }
+  if (available.length === 0) {
+    return { body: params.text, skills: [] };
+  }
+  const referenceLines = available.map((skill) => {
+    if (skill.modelVisible !== false || !skill.skillFile) {
+      return `- ${skill.skillName}`;
+    }
+    const readPath = resolveSkillReadPath(
+      {
+        name: skill.skillName,
+        filePath: skill.skillFile,
+      },
+      resolveSkillCommandFileHost(skill),
+    );
+    return `- ${skill.skillName} (SKILL.md: ${readPath})`;
+  });
+  if (referenceLines.some((line) => line.length > MAX_EXPLICIT_SKILL_REFERENCE_CHARS)) {
+    return {
+      body: params.text,
+      error: `Skill reference metadata is too long. Keep each rendered reference at ${MAX_EXPLICIT_SKILL_REFERENCE_CHARS} characters or less.`,
+      skills: [],
+    };
+  }
+  const instructionPrefix = [
+    "Use the following explicitly referenced skills for this request. Read each skill's SKILL.md before acting:",
+    ...referenceLines,
+    "",
+    "User request:",
+    "",
+  ].join("\n");
+  if (instructionPrefix.length > MAX_EXPLICIT_SKILL_INSTRUCTION_CHARS) {
+    return {
+      body: params.text,
+      error:
+        "Combined skill reference metadata is too long. Use fewer or shorter skill references.",
+      skills: [],
+    };
+  }
+  return {
+    body: `${instructionPrefix}${params.text}`,
+    skills: available,
+  };
 }

@@ -1,192 +1,126 @@
-// Github Copilot plugin entrypoint registers its OpenClaw integration.
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { resolvePluginConfigObject } from "openclaw/plugin-sdk/plugin-config-runtime";
 import {
   definePluginEntry,
-  type ProviderCatalogContext,
-  type ProviderCatalogResult,
   type ProviderAuthContext,
   type ProviderAuthResult,
   type ProviderAuthMethodNonInteractiveContext,
-  type UnifiedModelCatalogEntry,
-  type UnifiedModelCatalogProviderContext,
 } from "openclaw/plugin-sdk/plugin-entry";
 import {
   applyAuthProfileConfig,
+  applyProviderAuthConfigPatch,
   coerceSecretRef,
-  ensureAuthProfileStore,
+  ensureAuthProfileStoreAsync,
   listProfilesForProvider,
   normalizeOptionalSecretInput,
   resolveDefaultSecretProviderAlias,
   upsertAuthProfileWithLock,
 } from "openclaw/plugin-sdk/provider-auth";
-import { getCachedLiveCatalogValue } from "openclaw/plugin-sdk/provider-catalog-shared";
+import { resolveAgentModelPrimaryValue } from "openclaw/plugin-sdk/provider-onboard";
+import { resolveRequiredConfiguredSecretRefInputString } from "openclaw/plugin-sdk/secret-input-runtime";
 import { resolveFirstGithubToken } from "./auth.js";
-import { githubCopilotMemoryEmbeddingProviderAdapter } from "./embeddings.js";
-import { resolveCopilotExtendedThinkingLevels } from "./model-metadata.js";
 import {
-  PROVIDER_ID,
-  fetchCopilotModelCatalog,
-  resolveCopilotForwardCompatModel,
-} from "./models.js";
+  normalizeGithubCopilotDomain,
+  PUBLIC_GITHUB_COPILOT_DOMAIN,
+  resolveGithubCopilotDomain,
+} from "./domain.js";
+import { createGithubCopilotDynamicModelHooks } from "./dynamic-models.js";
+import { githubCopilotMemoryEmbeddingProviderAdapter } from "./embeddings.js";
+import { DEFAULT_COPILOT_MODEL } from "./model-metadata.js";
+import { PROVIDER_ID } from "./models.js";
+import {
+  buildGithubCopilotAuthDoctorHint,
+  formatGithubCopilotApiKey,
+  loginGithubCopilotOAuth,
+  parseGithubCopilotApiKey,
+  refreshGithubCopilotOAuth,
+} from "./oauth.js";
+import { resolveThinkingProfile } from "./provider-policy-api.js";
 import {
   buildGithubCopilotReplayPolicy,
-  sanitizeGithubCopilotReplayHistory,
+  stripCopilotAssistantThinkingMessages,
 } from "./replay-policy.js";
-import { wrapCopilotProviderStream } from "./stream.js";
+import { wrapCopilotProviderStream, wrapCopilotSimpleCompletionStream } from "./stream.js";
 
-const COPILOT_ENV_VARS = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
-const DEFAULT_COPILOT_MODEL = "github-copilot/claude-opus-4.7";
+const COPILOT_ENV_VAR = "COPILOT_GITHUB_TOKEN";
 const DEFAULT_COPILOT_PROFILE_ID = "github-copilot:github";
+const COPILOT_SECRET_STORE_NAME_PREFIX = "GITHUB_COPILOT_TOKEN";
 
-type GithubCopilotPluginConfig = {
-  discovery?: {
-    enabled?: boolean;
+function buildCopilotTokenProfile(
+  ctx: ProviderAuthContext,
+  token: string,
+): ProviderAuthResult["profiles"][number] {
+  return {
+    profileId: DEFAULT_COPILOT_PROFILE_ID,
+    credential: { type: "token", provider: PROVIDER_ID, token },
+    ...(ctx.secretInputMode === "plaintext"
+      ? {}
+      : { secretStorage: { kind: "store", namePrefix: COPILOT_SECRET_STORE_NAME_PREFIX } }),
   };
-};
+}
 
 async function loadGithubCopilotRuntime() {
   return await import("./register.runtime.js");
 }
 
-function applyCopilotDefaultModel(cfg: OpenClawConfig): OpenClawConfig {
-  const defaults = cfg.agents?.defaults;
-  const existingModel = defaults?.model;
-  const existingPrimary =
-    typeof existingModel === "string"
-      ? existingModel.trim()
-      : typeof existingModel === "object" && typeof existingModel?.primary === "string"
-        ? existingModel.primary.trim()
-        : "";
-  if (existingPrimary) {
-    return cfg;
-  }
-  const fallbacks =
-    typeof existingModel === "object" && existingModel !== null && "fallbacks" in existingModel
-      ? (existingModel as { fallbacks?: string[] }).fallbacks
-      : undefined;
-  return {
-    ...cfg,
-    agents: {
-      ...cfg.agents,
-      defaults: {
-        ...defaults,
-        model: {
-          ...(fallbacks ? { fallbacks } : undefined),
-          primary: DEFAULT_COPILOT_MODEL,
-        },
-        models: {
-          ...defaults?.models,
-          [DEFAULT_COPILOT_MODEL]: defaults?.models?.[DEFAULT_COPILOT_MODEL] ?? {},
-        },
-      },
-    },
-  };
-}
-
-function resolveExistingCopilotTokenProfileId(agentDir?: string): string | undefined {
-  const authStore = ensureAuthProfileStore(agentDir, {
-    allowKeychainPrompt: false,
-  });
-  return listProfilesForProvider(authStore, PROVIDER_ID).find((profileId) => {
-    const profile = authStore.profiles[profileId];
-    if (profile?.type !== "token") {
-      return false;
-    }
-    return Boolean(
-      normalizeOptionalSecretInput(profile.token) || coerceSecretRef(profile.tokenRef)?.id.trim(),
-    );
-  });
-}
-
-function resolveExistingCopilotAuthResult(agentDir?: string): ProviderAuthResult | null {
-  const profileId = resolveExistingCopilotTokenProfileId(agentDir);
-  if (!profileId) {
-    return null;
-  }
-  const authStore = ensureAuthProfileStore(agentDir, {
-    allowKeychainPrompt: false,
-  });
-  const credential = authStore.profiles[profileId];
-  if (!credential || credential.type !== "token") {
-    return null;
-  }
-  return {
-    profiles: [
-      {
-        profileId,
-        credential,
-      },
-    ],
-    defaultModel: DEFAULT_COPILOT_MODEL,
-  };
-}
-
-async function resolveCopilotNonInteractiveToken(
-  ctx: ProviderAuthMethodNonInteractiveContext,
-  flagValue: string | undefined,
-) {
-  const resolveFromEnvChain = async () => {
-    for (const envVar of COPILOT_ENV_VARS) {
-      const resolved = await ctx.resolveApiKey({
-        provider: PROVIDER_ID,
-        flagName: "--github-copilot-token",
-        envVar,
-        envVarName: envVar,
-        allowProfile: false,
-        required: false,
-      });
-      if (resolved) {
-        return resolved;
-      }
-    }
-    return null;
-  };
-
-  if (ctx.opts.secretInputMode === "ref") {
-    const resolved = await resolveFromEnvChain();
-    if (resolved) {
-      return resolved;
-    }
-    if (flagValue) {
-      ctx.runtime.error(
-        [
-          "--github-copilot-token cannot be used with --secret-input-mode ref unless COPILOT_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN is set in env.",
-          "Set one of those env vars and omit --github-copilot-token, or use --secret-input-mode plaintext.",
-        ].join("\n"),
-      );
-      ctx.runtime.exit(1);
-    }
-    return null;
-  }
-
-  const primary = await ctx.resolveApiKey({
-    provider: PROVIDER_ID,
-    flagValue,
-    flagName: "--github-copilot-token",
-    envVar: COPILOT_ENV_VARS[0],
-    envVarName: COPILOT_ENV_VARS[0],
-    allowProfile: false,
-    required: false,
-  });
-  if (primary || flagValue) {
-    return primary;
-  }
-
-  for (const envVar of COPILOT_ENV_VARS.slice(1)) {
-    const resolved = await ctx.resolveApiKey({
-      provider: PROVIDER_ID,
-      flagName: "--github-copilot-token",
-      envVar,
-      envVarName: envVar,
-      allowProfile: false,
-      required: false,
-    });
-    if (resolved) {
-      return resolved;
+function resolveExistingCopilotAuthProfile(profiles: ProviderAuthContext["existingProfiles"]) {
+  for (const profile of profiles ?? []) {
+    const { credential } = profile;
+    if (
+      credential.type === "token" &&
+      credential.provider === PROVIDER_ID &&
+      (normalizeOptionalSecretInput(credential.token) ||
+        coerceSecretRef(credential.tokenRef)?.id.trim())
+    ) {
+      return { ...profile, credential };
     }
   }
   return null;
+}
+
+async function resolveInteractiveCopilotStarterModel(params: {
+  ctx: ProviderAuthContext;
+  githubToken: string;
+  githubDomain: string;
+}): Promise<Pick<ProviderAuthResult, "defaultModel" | "notes">> {
+  if (params.ctx.credentialOnly) {
+    return {};
+  }
+  try {
+    const { resolveCopilotStarterModel } = await loadGithubCopilotRuntime();
+    return {
+      defaultModel: await resolveCopilotStarterModel({
+        githubToken: params.githubToken,
+        env: params.ctx.env ?? process.env,
+        githubDomain: params.githubDomain,
+        config: params.ctx.config,
+      }),
+    };
+  } catch {
+    return {
+      notes: [
+        "GitHub Copilot authentication succeeded, but no eligible live model could be selected. Choose a model after checking your Copilot plan and organization policy.",
+      ],
+    };
+  }
+}
+
+function buildGithubCopilotDomainConfigPatch(
+  domain: string,
+  previousDomain: string,
+): Partial<OpenClawConfig> | undefined {
+  const isEnterprise = domain !== PUBLIC_GITHUB_COPILOT_DOMAIN;
+  if (!isEnterprise && previousDomain === PUBLIC_GITHUB_COPILOT_DOMAIN) {
+    return undefined;
+  }
+  return {
+    models: {
+      providers: {
+        [PROVIDER_ID]: {
+          params: { githubDomain: isEnterprise ? normalizeGithubCopilotDomain(domain) : undefined },
+        },
+      },
+    },
+  } as unknown as Partial<OpenClawConfig>;
 }
 
 async function runGitHubCopilotNonInteractiveAuth(
@@ -194,21 +128,90 @@ async function runGitHubCopilotNonInteractiveAuth(
 ): Promise<OpenClawConfig | null> {
   const opts = ctx.opts as Record<string, unknown> | undefined;
   const flagValue = normalizeOptionalSecretInput(opts?.githubCopilotToken);
-  const resolved = await resolveCopilotNonInteractiveToken(ctx, flagValue);
+  const referenceMode = ctx.opts.secretInputMode === "ref";
+  const resolved = await ctx.resolveApiKey({
+    provider: PROVIDER_ID,
+    ...(referenceMode ? {} : { flagValue }),
+    flagName: "--github-copilot-token",
+    envVar: COPILOT_ENV_VAR,
+    envVarName: COPILOT_ENV_VAR,
+    allowProfile: false,
+    required: false,
+  });
+  if (!resolved && referenceMode && flagValue) {
+    throw new Error(
+      "--github-copilot-token cannot be used with --secret-input-mode ref unless COPILOT_GITHUB_TOKEN is set in env. Set COPILOT_GITHUB_TOKEN and omit --github-copilot-token, or use --secret-input-mode plaintext.",
+    );
+  }
 
   let profileId = DEFAULT_COPILOT_PROFILE_ID;
+  let githubToken = resolved?.key ?? "";
   if (resolved) {
     const useTokenRef = ctx.opts.secretInputMode === "ref" && resolved.source === "env";
     if (useTokenRef && !resolved.envVarName) {
-      ctx.runtime.error(
+      throw new Error(
         [
           '--secret-input-mode ref requires an explicit environment variable for provider "github-copilot".',
           "Set COPILOT_GITHUB_TOKEN in env and retry, or use --secret-input-mode plaintext.",
         ].join("\n"),
       );
-      ctx.runtime.exit(1);
-      return null;
     }
+  } else {
+    const authStore = await ensureAuthProfileStoreAsync(ctx.agentDir, {
+      allowKeychainPrompt: false,
+    });
+    const existingProfileId = listProfilesForProvider(authStore, PROVIDER_ID).find((candidate) => {
+      const profile = authStore.profiles[candidate];
+      if (profile?.type !== "token") {
+        return false;
+      }
+      return Boolean(
+        normalizeOptionalSecretInput(profile.token) || coerceSecretRef(profile.tokenRef)?.id.trim(),
+      );
+    });
+    if (!existingProfileId) {
+      throw new Error(
+        "Missing --github-copilot-token (or COPILOT_GITHUB_TOKEN env var) for --auth-choice github-copilot.",
+      );
+    }
+    profileId = existingProfileId;
+    const existing = await resolveFirstGithubToken({
+      agentDir: ctx.agentDir,
+      config: ctx.config,
+      env: process.env,
+      profileId,
+    });
+    githubToken = existing.githubToken;
+  }
+
+  const resolvedDomain = resolveGithubCopilotDomain({ config: ctx.config });
+  const previousDomain = resolveGithubCopilotDomain({ env: {}, config: ctx.config });
+  const domainPatch = buildGithubCopilotDomainConfigPatch(resolvedDomain, previousDomain);
+  const configWithDomain = domainPatch
+    ? applyProviderAuthConfigPatch(ctx.config, domainPatch)
+    : ctx.config;
+
+  let starterModel: string | undefined;
+  if (!resolveAgentModelPrimaryValue(configWithDomain.agents?.defaults?.model)) {
+    const { resolveCopilotStarterModel } = await loadGithubCopilotRuntime();
+    starterModel = await resolveCopilotStarterModel({
+      githubToken,
+      env: process.env,
+      githubDomain: resolvedDomain,
+      config: configWithDomain,
+    });
+  } else if (resolved) {
+    const { resolveCopilotRuntimeAuth } = await loadGithubCopilotRuntime();
+    await resolveCopilotRuntimeAuth({
+      githubToken,
+      env: process.env,
+      githubDomain: resolvedDomain,
+      config: configWithDomain,
+    });
+  }
+
+  if (resolved) {
+    const useTokenRef = ctx.opts.secretInputMode === "ref" && resolved.source === "env";
     await upsertAuthProfileWithLock({
       profileId,
       credential: {
@@ -228,28 +231,42 @@ async function runGitHubCopilotNonInteractiveAuth(
       },
       agentDir: ctx.agentDir,
     });
-  } else {
-    if (flagValue && ctx.opts.secretInputMode === "ref") {
-      return null;
-    }
-    const existingProfileId = resolveExistingCopilotTokenProfileId(ctx.agentDir);
-    if (!existingProfileId) {
-      ctx.runtime.error(
-        "Missing --github-copilot-token (or COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN env var) for --auth-choice github-copilot.",
-      );
-      ctx.runtime.exit(1);
-      return null;
-    }
-    profileId = existingProfileId;
   }
 
-  return applyCopilotDefaultModel(
-    applyAuthProfileConfig(ctx.config, {
-      profileId,
-      provider: PROVIDER_ID,
-      mode: "token",
-    }),
-  );
+  const configWithAuth = applyAuthProfileConfig(configWithDomain, {
+    profileId,
+    provider: PROVIDER_ID,
+    mode: "token",
+  });
+  if (!starterModel) {
+    return configWithAuth;
+  }
+  if (resolveAgentModelPrimaryValue(configWithAuth.agents?.defaults?.model)) {
+    return configWithAuth;
+  }
+  const defaults = configWithAuth.agents?.defaults;
+  const existingModel = defaults?.model;
+  const fallbacks =
+    typeof existingModel === "object" && existingModel !== null && "fallbacks" in existingModel
+      ? (existingModel as { fallbacks?: string[] }).fallbacks
+      : undefined;
+  return {
+    ...configWithAuth,
+    agents: {
+      ...configWithAuth.agents,
+      defaults: {
+        ...defaults,
+        model: {
+          ...(fallbacks ? { fallbacks } : undefined),
+          primary: starterModel,
+        },
+        models: {
+          ...defaults?.models,
+          [starterModel]: defaults?.models?.[starterModel] ?? {},
+        },
+      },
+    },
+  };
 }
 
 export default definePluginEntry({
@@ -257,112 +274,106 @@ export default definePluginEntry({
   name: "GitHub Copilot Provider",
   description: "Bundled GitHub Copilot provider plugin",
   register(api) {
-    const startupPluginConfig = (api.pluginConfig ?? {}) as GithubCopilotPluginConfig;
+    const dynamicModels = createGithubCopilotDynamicModelHooks();
 
-    function resolveCurrentPluginConfig(config?: OpenClawConfig): GithubCopilotPluginConfig {
-      const runtimePluginConfig = resolvePluginConfigObject(config, "github-copilot");
-      if (runtimePluginConfig) {
-        return runtimePluginConfig as GithubCopilotPluginConfig;
+    async function promptForEnterpriseDomain(ctx: ProviderAuthContext): Promise<string> {
+      const envDomain = ctx.env?.COPILOT_GITHUB_DOMAIN?.trim();
+      if (envDomain) {
+        const normalizedEnv = normalizeGithubCopilotDomain(envDomain);
+        await ctx.prompter.note(
+          `Using the GitHub Enterprise domain from COPILOT_GITHUB_DOMAIN (${normalizedEnv}). Unset it to enter a different domain interactively.`,
+          "GitHub Copilot",
+        );
+        return normalizedEnv;
       }
-      return config ? {} : startupPluginConfig;
-    }
-
-    async function runGithubCopilotCatalog(
-      ctx: ProviderCatalogContext,
-    ): Promise<ProviderCatalogResult> {
-      const pluginConfig = resolveCurrentPluginConfig(ctx.config);
-      const discoveryEnabled = pluginConfig.discovery?.enabled;
-      if (discoveryEnabled === false) {
-        return null;
-      }
-      const { DEFAULT_COPILOT_API_BASE_URL, resolveCopilotApiToken } =
-        await loadGithubCopilotRuntime();
-      const { githubToken, hasProfile } = await resolveFirstGithubToken({
-        agentDir: ctx.agentDir,
-        config: ctx.config,
-        env: ctx.env,
-      });
-      if (!hasProfile && !githubToken) {
-        return null;
-      }
-      let baseUrl = DEFAULT_COPILOT_API_BASE_URL;
-      let copilotApiToken: string | undefined;
-      if (githubToken) {
-        try {
-          const token = await resolveCopilotApiToken({
-            githubToken,
-            env: ctx.env,
-          });
-          baseUrl = token.baseUrl;
-          copilotApiToken = token.token;
-        } catch {
-          baseUrl = DEFAULT_COPILOT_API_BASE_URL;
-        }
-      }
-      // Try to fetch the live model catalog from Copilot's /models endpoint so
-      // the runtime tracks per-account entitlements and accurate context
-      // windows (max_context_window_tokens) without manifest churn. On any
-      // failure we return an empty model list, which lets the static manifest
-      // catalog continue to be the visible fallback for users.
-      let discoveredModels: Awaited<ReturnType<typeof fetchCopilotModelCatalog>> = [];
-      if (copilotApiToken) {
-        try {
-          discoveredModels = await getCachedLiveCatalogValue({
-            keyParts: [PROVIDER_ID, "models", baseUrl, copilotApiToken],
-            load: async () =>
-              await fetchCopilotModelCatalog({
-                copilotApiToken,
-                baseUrl,
-              }),
-          });
-        } catch {
-          discoveredModels = [];
-        }
-      }
-      return {
-        provider: {
-          baseUrl,
-          models: discoveredModels,
+      const current = resolveGithubCopilotDomain({ env: ctx.env, config: ctx.config });
+      const value = await ctx.prompter.text({
+        message: "GitHub Enterprise domain (data residency)",
+        placeholder: "your-org.ghe.com",
+        initialValue: current === PUBLIC_GITHUB_COPILOT_DOMAIN ? "" : current,
+        validate: (raw) => {
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            return "Enter your GitHub Enterprise domain (for example your-org.ghe.com).";
+          }
+          if (normalizeGithubCopilotDomain(trimmed) === PUBLIC_GITHUB_COPILOT_DOMAIN) {
+            if (trimmed.toLowerCase() === PUBLIC_GITHUB_COPILOT_DOMAIN) {
+              return "github.com is the default — use the standard GitHub Copilot login instead of the enterprise (data residency) option.";
+            }
+            if (trimmed.toLowerCase().endsWith(".ghe.com")) {
+              return "Enter your tenant root (for example your-org.ghe.com), not a service host like api.your-org.ghe.com — service endpoints are derived automatically.";
+            }
+            return "Enter a *.ghe.com hostname without scheme or path (for example your-org.ghe.com).";
+          }
+          return undefined;
         },
-      };
-    }
-
-    async function runGithubCopilotUnifiedLiveCatalog(
-      ctx: UnifiedModelCatalogProviderContext,
-    ): Promise<UnifiedModelCatalogEntry[] | null> {
-      const result = await runGithubCopilotCatalog(ctx);
-      if (!result || !("provider" in result)) {
-        return null;
-      }
-      return (result.provider.models ?? []).map((model) => {
-        const entry: UnifiedModelCatalogEntry = {
-          kind: "text",
-          provider: PROVIDER_ID,
-          model: model.id,
-          source: "live",
-        };
-        if (model.name) {
-          entry.label = model.name;
-        }
-        return entry;
       });
+      return normalizeGithubCopilotDomain(value);
     }
 
-    async function runGitHubCopilotAuth(ctx: ProviderAuthContext) {
-      const existing = resolveExistingCopilotAuthResult(ctx.agentDir);
-      if (existing) {
+    async function runGitHubCopilotDeviceAuth(
+      ctx: ProviderAuthContext,
+      domain: string,
+    ): Promise<ProviderAuthResult> {
+      const normalizedDomain = normalizeGithubCopilotDomain(domain);
+      const isEnterprise = normalizedDomain !== PUBLIC_GITHUB_COPILOT_DOMAIN;
+      const previousDomain = resolveGithubCopilotDomain({ env: {}, config: ctx.config });
+      const domainChanged = previousDomain !== normalizedDomain;
+      const configPatch = buildGithubCopilotDomainConfigPatch(normalizedDomain, previousDomain);
+
+      const suppliedToken =
+        ctx.opts?.tokenProvider === PROVIDER_ID
+          ? normalizeOptionalSecretInput(ctx.opts.token)
+          : undefined;
+      if (suppliedToken) {
+        return {
+          profiles: [buildCopilotTokenProfile(ctx, suppliedToken)],
+          ...(!ctx.credentialOnly ? { defaultModel: DEFAULT_COPILOT_MODEL } : {}),
+          ...(configPatch ? { configPatch } : {}),
+        };
+      }
+
+      const existing = ctx.credentialOnly
+        ? null
+        : resolveExistingCopilotAuthProfile(ctx.existingProfiles);
+      if (existing && !domainChanged) {
         const runLogin = await ctx.prompter.confirm({
           message: "GitHub Copilot auth already exists. Re-run login?",
           initialValue: false,
         });
         if (!runLogin) {
-          return existing;
+          ctx.signal?.throwIfAborted();
+          ctx.assertCurrent?.();
+          const { profileId, credential } = existing;
+          const resolved = await resolveRequiredConfiguredSecretRefInputString({
+            config: ctx.config,
+            env: ctx.env ?? process.env,
+            value: credential.tokenRef,
+            path: `providers.github-copilot.authProfiles.${profileId}.tokenRef`,
+          });
+          ctx.signal?.throwIfAborted();
+          ctx.assertCurrent?.();
+          const starter = await resolveInteractiveCopilotStarterModel({
+            ctx,
+            githubToken: (resolved ?? credential.token ?? "").trim(),
+            githubDomain: normalizedDomain,
+          });
+          return { profiles: [existing], ...starter, ...(configPatch ? { configPatch } : {}) };
         }
+      } else if (existing && domainChanged) {
+        await ctx.prompter.note(
+          isEnterprise
+            ? `Switching to ${normalizedDomain} requires a new tenant login to authorize Copilot for that domain.`
+            : "Switching back to github.com requires a new login to authorize Copilot for the public domain.",
+          "GitHub Copilot",
+        );
       }
 
       await ctx.prompter.note(
         [
-          "This will open a GitHub device login to authorize Copilot.",
+          isEnterprise
+            ? `This will open a GitHub Enterprise device login (${normalizedDomain}) to authorize Copilot.`
+            : "This will open a GitHub device login to authorize Copilot.",
           "Requires an active GitHub Copilot subscription.",
         ].join("\n"),
         "GitHub Copilot",
@@ -370,69 +381,102 @@ export default definePluginEntry({
 
       const { runGitHubCopilotDeviceFlow } = await import("./login.js");
 
-      const result = await runGitHubCopilotDeviceFlow({
-        showCode: async ({ verificationUrl, userCode, expiresInMs }) => {
-          const expiresInMinutes = Math.max(1, Math.round(expiresInMs / 60_000));
-          await ctx.prompter.note(
-            [
-              "Open this URL in your browser and enter the code below.",
-              `URL: ${verificationUrl}`,
-              `Code: ${userCode}`,
-              `Code expires in ${expiresInMinutes} minutes. Never share it.`,
-              "",
-              "If a browser does not open automatically after you continue, copy the URL manually.",
-            ].join("\n"),
-            "Authorize GitHub Copilot",
-          );
-        },
-        openUrl: async (url) => {
-          await ctx.openUrl(url);
-        },
-      });
-
-      if (result.status === "access_denied") {
-        await ctx.prompter.note("GitHub Copilot login was cancelled.", "GitHub Copilot");
-        return { profiles: [] };
-      }
-
-      if (result.status === "expired") {
-        await ctx.prompter.note(
-          "The GitHub device code expired. Retry login to get a new code.",
-          "GitHub Copilot",
-        );
-        return { profiles: [] };
-      }
-
-      return {
-        profiles: [
-          {
-            profileId: DEFAULT_COPILOT_PROFILE_ID,
-            credential: {
-              type: "token" as const,
-              provider: PROVIDER_ID,
-              token: result.accessToken,
-            },
+      const accessToken = await runGitHubCopilotDeviceFlow(
+        {
+          showCode: async ({ verificationUrl, userCode, expiresInMs }) => {
+            const expiresInMinutes = Math.max(1, Math.round(expiresInMs / 60_000));
+            if (ctx.isRemote) {
+              await ctx.openUrl(verificationUrl);
+            }
+            if (ctx.prompter.deviceCode) {
+              await ctx.prompter.deviceCode({
+                title: "Authorize GitHub Copilot",
+                code: userCode,
+                expiresInMinutes,
+                message: "Enter this one-time code to authorize Copilot.",
+              });
+              return;
+            }
+            await ctx.prompter.note(
+              [
+                "Open this URL in your browser and enter the code below.",
+                `URL: <${verificationUrl}>`,
+                `Code: ${userCode}`,
+                `Code expires in ${expiresInMinutes} minutes. Never share it.`,
+                "",
+                "If a browser does not open automatically after you continue, copy the URL manually.",
+              ].join("\n"),
+              "Authorize GitHub Copilot",
+            );
           },
-        ],
-        defaultModel: DEFAULT_COPILOT_MODEL,
+          ...(ctx.isRemote
+            ? {}
+            : {
+                openUrl: async (url: string) => {
+                  await ctx.openUrl(url);
+                },
+              }),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(ctx.assertCurrent ? { assertCurrent: ctx.assertCurrent } : {}),
+        },
+        normalizedDomain,
+      );
+
+      const starter = await resolveInteractiveCopilotStarterModel({
+        ctx,
+        githubToken: accessToken,
+        githubDomain: normalizedDomain,
+      });
+      const persistInline = ctx.secretInputMode === "plaintext";
+      const notes = [
+        ...(starter.notes ?? []),
+        ...(persistInline
+          ? [
+              "Plaintext secret input mode was selected, so the GitHub Copilot token will remain inline in the auth profile and openclaw secrets audit --check will report it.",
+            ]
+          : []),
+      ];
+      return {
+        profiles: [buildCopilotTokenProfile(ctx, accessToken)],
+        ...(starter.defaultModel ? { defaultModel: starter.defaultModel } : {}),
+        ...(notes.length > 0 ? { notes } : {}),
+        ...(configPatch ? { configPatch } : {}),
       };
     }
 
-    api.registerMemoryEmbeddingProvider(githubCopilotMemoryEmbeddingProviderAdapter);
+    api.registerEmbeddingProvider(githubCopilotMemoryEmbeddingProviderAdapter);
 
     api.registerProvider({
       id: PROVIDER_ID,
       label: "GitHub Copilot",
       docsPath: "/providers/models",
-      envVars: COPILOT_ENV_VARS,
+      envVars: [COPILOT_ENV_VAR],
       auth: [
         {
           id: "device",
           label: "GitHub device login",
           hint: "Browser device-code flow",
           kind: "device_code",
-          run: async (ctx) => await runGitHubCopilotAuth(ctx),
-          runNonInteractive: async (ctx) => await runGitHubCopilotNonInteractiveAuth(ctx),
+          starterModel: DEFAULT_COPILOT_MODEL,
+          run: (ctx) => runGitHubCopilotDeviceAuth(ctx, PUBLIC_GITHUB_COPILOT_DOMAIN),
+          runNonInteractive: runGitHubCopilotNonInteractiveAuth,
+        },
+        {
+          id: "device-enterprise",
+          label: "GitHub Enterprise device login (data residency)",
+          hint: "Device-code flow against your *.ghe.com tenant",
+          kind: "device_code",
+          run: async (ctx) => runGitHubCopilotDeviceAuth(ctx, await promptForEnterpriseDomain(ctx)),
+          wizard: {
+            choiceId: "github-copilot-enterprise",
+            choiceLabel: "GitHub Copilot (Enterprise / data residency)",
+            choiceHint: "Device login against your GitHub Enterprise (*.ghe.com) tenant",
+            methodId: "device-enterprise",
+            assistantPriority: 2,
+            modelSelection: {
+              promptWhenAuthChoiceProvided: true,
+            },
+          },
         },
       ],
       wizard: {
@@ -441,6 +485,7 @@ export default definePluginEntry({
           choiceLabel: "GitHub Copilot",
           choiceHint: "Device login with your GitHub account",
           methodId: "device",
+          assistantPriority: 1,
           modelSelection: {
             promptWhenAuthChoiceProvided: true,
           },
@@ -448,47 +493,56 @@ export default definePluginEntry({
       },
       catalog: {
         order: "late",
-        run: runGithubCopilotCatalog,
+        run: dynamicModels.runCatalog,
       },
-      resolveDynamicModel: (ctx) => resolveCopilotForwardCompatModel(ctx),
+      prepareDynamicModel: dynamicModels.prepareDynamicModel,
+      resolveDynamicModel: dynamicModels.resolveDynamicModel,
+      preferRuntimeResolvedModel: dynamicModels.preferRuntimeResolvedModel,
+      formatApiKey: formatGithubCopilotApiKey,
+      loginOAuth: loginGithubCopilotOAuth,
+      refreshOAuth: async (credential) => refreshGithubCopilotOAuth(credential),
+      buildAuthDoctorHint: buildGithubCopilotAuthDoctorHint,
       wrapStreamFn: wrapCopilotProviderStream,
-      buildReplayPolicy: ({ modelId }) => buildGithubCopilotReplayPolicy(modelId),
-      sanitizeReplayHistory: sanitizeGithubCopilotReplayHistory,
-      resolveThinkingProfile: ({ modelId, compat }) => {
-        const extendedLevels = resolveCopilotExtendedThinkingLevels(modelId, compat);
-        return {
-          levels: [
-            { id: "off" },
-            { id: "minimal" },
-            { id: "low" },
-            { id: "medium" },
-            { id: "high" },
-            ...extendedLevels.map((id) => ({ id })),
-          ],
-        };
-      },
-      prepareRuntimeAuth: async (ctx) => {
-        const { resolveCopilotApiToken } = await loadGithubCopilotRuntime();
-        const token = await resolveCopilotApiToken({
-          githubToken: ctx.apiKey,
+      wrapSimpleCompletionStreamFn: wrapCopilotSimpleCompletionStream,
+      buildReplayPolicy: buildGithubCopilotReplayPolicy,
+      sanitizeReplayHistoryAsync: (ctx) =>
+        ctx.modelApi === "openai-responses" || ctx.modelApi === "anthropic-messages"
+          ? stripCopilotAssistantThinkingMessages(ctx.messages)
+          : ctx.messages,
+      resolveThinkingProfile,
+      prepareRuntimeAuthV2: async (ctx) => {
+        const source = parseGithubCopilotApiKey(ctx.apiKey);
+        const { resolveCopilotRuntimeAuth } = await loadGithubCopilotRuntime();
+        const auth = await resolveCopilotRuntimeAuth({
+          githubToken: source.githubToken,
           env: ctx.env,
+          githubDomain: resolveGithubCopilotDomain({
+            env: ctx.env,
+            explicit: source.githubDomain,
+            config: ctx.config,
+          }),
         });
         return {
-          apiKey: token.token,
-          baseUrl: token.baseUrl,
-          expiresAt: token.expiresAt,
+          apiKey: auth.apiKey,
+          baseUrl: auth.baseUrl,
+          ...(ctx.model.headers ? { request: { headers: ctx.model.headers } } : {}),
         };
       },
       resolveUsageAuth: async (ctx) => await ctx.resolveOAuthToken(),
       fetchUsageSnapshot: async (ctx) => {
+        const source = parseGithubCopilotApiKey(ctx.token);
         const { fetchCopilotUsage } = await loadGithubCopilotRuntime();
-        return await fetchCopilotUsage(ctx.token, ctx.timeoutMs, ctx.fetchFn);
+        return await fetchCopilotUsage(
+          source.githubToken,
+          ctx.timeoutMs,
+          ctx.fetchFn,
+          resolveGithubCopilotDomain({
+            env: ctx.env,
+            explicit: source.githubDomain,
+            config: ctx.config,
+          }),
+        );
       },
-    });
-    api.registerModelCatalogProvider({
-      provider: PROVIDER_ID,
-      kinds: ["text"],
-      liveCatalog: runGithubCopilotUnifiedLiveCatalog,
     });
   },
 });

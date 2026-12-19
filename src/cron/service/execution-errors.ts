@@ -1,73 +1,80 @@
-/** Formats stable cron timeout and execution error messages. */
 import { formatEmbeddedAgentExecutionPhase } from "../../agents/embedded-agent-runner/execution-phase.js";
-import type { CronAgentExecutionStarted } from "../types.js";
+import {
+  appendFailoverErrorDetail,
+  renderStorageFailureSummary,
+} from "../../agents/failover/assistant-request-failure-copy.js";
+import { extractErrorCode, formatErrorMessageWithCode } from "../../infra/errors.js";
+import { classifyGatewayStorageFailure } from "../../infra/sqlite-error-diagnostics.js";
+import {
+  CRON_JOB_EXECUTION_TIMEOUT_ERROR,
+  CRON_PRE_EXECUTION_TIMEOUT_ERROR,
+  CRON_SETUP_TIMEOUT_ERROR,
+  isCronTimeoutErrorText,
+} from "../execution-error-constants.js";
+import type { CronAgentExecutionStarted, CronRunErrorClassification } from "../types.js";
 
-function formatCronAgentExecutionPhase(execution?: CronAgentExecutionStarted): string | undefined {
-  return formatEmbeddedAgentExecutionPhase(execution?.phase);
+const STARTUP_TIMEOUT_RECOVERY =
+  "check this automation's run history for a later attempt before retrying.";
+
+function formatCronTimeoutMessage(message: string, execution?: CronAgentExecutionStarted): string {
+  const phase = formatEmbeddedAgentExecutionPhase(execution?.phase);
+  return phase ? `${message} (last phase: ${phase})` : message;
 }
 
-/** Formats the generic cron execution timeout message with last-known phase context when available. */
+export function isCronTerminalAbortReasonText(error: string): boolean {
+  return isCronTimeoutErrorText(error);
+}
+
 export function timeoutErrorMessage(execution?: CronAgentExecutionStarted): string {
-  const phase = formatCronAgentExecutionPhase(execution);
-  if (!phase) {
-    return "cron: job execution timed out";
-  }
-  return `cron: job execution timed out (last phase: ${phase})`;
+  return formatCronTimeoutMessage(CRON_JOB_EXECUTION_TIMEOUT_ERROR, execution);
 }
 
-/** Formats timeout text for runs that stalled before the isolated runner started. */
 export function setupTimeoutErrorMessage(execution?: CronAgentExecutionStarted): string {
-  const phase = formatCronAgentExecutionPhase(execution);
-  if (!phase) {
-    return "cron: isolated agent setup timed out before runner start";
-  }
-  return `cron: isolated agent setup timed out before runner start (last phase: ${phase})`;
+  return `${formatCronTimeoutMessage(CRON_SETUP_TIMEOUT_ERROR, execution)} — ${STARTUP_TIMEOUT_RECOVERY}`;
 }
 
-/** Returns true for the setup-timeout class that fires before the isolated runner starts. */
 export function isSetupTimeoutErrorText(error: string): boolean {
-  return error.startsWith("cron: isolated agent setup timed out before runner start");
+  return error === CRON_SETUP_TIMEOUT_ERROR || error.startsWith(CRON_SETUP_TIMEOUT_ERROR + " ");
 }
 
-/** Formats timeout text for runs that stalled after setup but before execution start. */
 export function preExecutionTimeoutErrorMessage(execution?: CronAgentExecutionStarted): string {
-  const phase = formatCronAgentExecutionPhase(execution);
-  if (!phase) {
-    return "cron: isolated agent run stalled before execution start";
-  }
-  return `cron: isolated agent run stalled before execution start (last phase: ${phase})`;
+  return `${formatCronTimeoutMessage(CRON_PRE_EXECUTION_TIMEOUT_ERROR, execution)} — ${STARTUP_TIMEOUT_RECOVERY}`;
 }
 
-/** Extracts a human timeout/abort reason, falling back to the canonical cron timeout text. */
 export function resolveCronAbortReasonText(reason: unknown): string | undefined {
   if (typeof reason === "string" && reason.trim()) {
     return reason.trim();
   }
-  if (reason instanceof Error && reason.message.trim()) {
-    return reason.message.trim();
+  if (reason instanceof Error) {
+    const message = reason.message.trim();
+    if (extractErrorCode(reason) === undefined && (!message || message === timeoutErrorMessage())) {
+      return undefined;
+    }
+    return formatErrorMessageWithCode(reason);
   }
   return undefined;
 }
 
-/** Extracts a human timeout/abort reason, falling back to the canonical cron timeout text. */
 export function abortErrorMessage(signal?: AbortSignal): string {
   return resolveCronAbortReasonText(signal?.reason) ?? timeoutErrorMessage();
 }
 
-function isAbortError(err: unknown): boolean {
-  if (!(err instanceof Error)) {
-    return false;
-  }
-  return err.name === "AbortError" || err.message === timeoutErrorMessage();
+export function cronAbortErrorClassification(signal?: AbortSignal): CronRunErrorClassification {
+  return !signal || (signal.reason instanceof Error && signal.reason.name === "TimeoutError")
+    ? { kind: "reason", reason: "timeout" }
+    : { kind: "aborted" };
 }
 
-/** Normalizes thrown cron run failures into stable log/run-log text. */
 export function normalizeCronRunErrorText(err: unknown): string {
-  if (isAbortError(err)) {
-    return timeoutErrorMessage();
+  const storageMessage = renderStorageFailureSummary(classifyGatewayStorageFailure(err));
+  if (storageMessage) {
+    return storageMessage;
   }
-  if (typeof err === "string") {
-    return err === `Error: ${timeoutErrorMessage()}` ? timeoutErrorMessage() : err;
+  if (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.message.trim() === timeoutErrorMessage())
+  ) {
+    return resolveCronAbortReasonText(err) ?? timeoutErrorMessage();
   }
-  return String(err);
+  return appendFailoverErrorDetail(formatErrorMessageWithCode(err), err);
 }

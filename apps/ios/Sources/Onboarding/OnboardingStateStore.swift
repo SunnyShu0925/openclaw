@@ -31,8 +31,7 @@ enum OnboardingStateStore {
         -> Bool
     {
         if defaults.bool(forKey: self.completedDefaultsKey) { return false }
-        let hasSavedGatewayConnection =
-            hasSavedGatewayConnection ?? (GatewaySettingsStore.loadLastGatewayConnection() != nil)
+        let hasSavedGatewayConnection = hasSavedGatewayConnection ?? appModel.hasSavedActiveGateway
         if hasSavedGatewayConnection { return false }
         return appModel.gatewayServerName == nil
     }

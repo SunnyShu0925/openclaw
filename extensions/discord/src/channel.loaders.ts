@@ -1,5 +1,5 @@
-// Discord plugin module implements channel.loaders behavior.
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+import type { DiscordProbe } from "./probe.js";
 
 export const loadDiscordDirectoryConfigModule = createLazyRuntimeModule(
   () => import("./directory-config.js"),
@@ -13,6 +13,9 @@ export const loadDiscordResolveUsersModule = createLazyRuntimeModule(
 export const loadDiscordThreadBindingsManagerModule = createLazyRuntimeModule(
   () => import("./monitor/thread-bindings.manager.js"),
 );
+export const loadDiscordConversationForkModule = createLazyRuntimeModule(
+  () => import("./conversation-fork.js"),
+);
 export const loadDiscordTargetResolverModule = createLazyRuntimeModule(
   () => import("./target-resolver.js"),
 );
@@ -21,7 +24,17 @@ export const loadDiscordProviderRuntime = createLazyRuntimeModule(
   () => import("./monitor/provider.runtime.js"),
 );
 
-export const loadDiscordProbeRuntime = createLazyRuntimeModule(() => import("./probe.runtime.js"));
+export const loadDiscordProbeRuntime = createLazyRuntimeModule(() => import("./probe.js"));
+
+export async function probeDiscordStatusAccount(params: {
+  token: string;
+  timeoutMs: number;
+}): Promise<DiscordProbe> {
+  const startedAtMs = Date.now();
+  const runtime = await loadDiscordProbeRuntime();
+  const remainingMs = Math.max(1, params.timeoutMs - Math.max(0, Date.now() - startedAtMs));
+  return await runtime.probeDiscord(params.token, remainingMs, { includeApplication: true });
+}
 
 export const loadDiscordAuditModule = createLazyRuntimeModule(() => import("./audit.js"));
 

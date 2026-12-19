@@ -1,2 +1,7 @@
-// Slack plugin module implements limits behavior.
 export const SLACK_TEXT_LIMIT = 8000;
+
+export const SLACK_MESSAGE_TEXT_RECOMMENDED_LIMIT = 4_000;
+
+export const SLACK_EDIT_TEXT_MAX_BYTES = 4_000;
+
+export const SLACK_MESSAGE_TEXT_HARD_LIMIT = 40_000;

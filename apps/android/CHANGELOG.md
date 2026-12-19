@@ -2,19 +2,59 @@
 
 ## Unreleased
 
-The OpenClaw mascot now comes alive across onboarding and the app headers with the same float, blink, antenna-wiggle, and claw-snap animation as openclaw.ai.
+Chat has a simpler composer and attachment menu, adjustable text size, and message details. Completed work is easier to scan, with tool errors still visible. Setup and permissions are clearer. Fixes improve Talk startup, camera responsiveness, transcript refresh, and long replies on Wear OS.
 
-Adds read-only Cron Job details in Settings, including schedule, payload and delivery state, job ID copy, refresh, and nested back navigation.
+## 2026.8.2 - 2026-08-31
 
-Gateway sessions now retry immediately when Android regains a validated network, without waiting for the current reconnect backoff.
+View your connected machine's desktop from your phone, and follow live subagent progress in chat.
 
-Canvas main-frame navigation now blocks device-local loopback and unspecified web targets while preserving remote, LAN, emulator-host, and bundled canvases.
+Organize conversations with session groups, nested threads, and colors. Switch agents more easily and receive reply notifications.
 
-Voice settings now stay within their intended width instead of overflowing or clipping on constrained screens.
+Keeps queued messages and offline history intact across reconnects, recovers truncated replies, and preserves shared attachments.
 
-Camera clip capture no longer emits release-path diagnostics containing temporary file details.
+Improves Talk playback, photo orientation, notification consent, and connections through Gateway proxy paths.
 
-Push-to-talk now waits for realtime input and output to stop, keeps finishing turns serialized, and safely resumes the matching relay capture.
+## 2026.7.4 - 2026-07-30
+
+Adds inline audio/video playback and uploads, session dashboards, run telemetry, chat rewind/fork, a Settings repair assistant, and Wear instant Talk.
+
+Improves the working claw, collapsible details, Skill Workshop flows, and generated images.
+
+Fixes reconnect/session state, Talk transcripts, manual gateway ports, large-text onboarding, reduced motion, and Wear pairing/reply reliability.
+
+Thanks @IWhatsskill, @NianJiuZst, @masatohoshino, @cygnostik, @licheer-zte, and @metaforismo.
+
+## 2026.7.3 - 2026-07-20
+
+Adds a Wear OS companion for sessions, transcripts, text and voice replies, realtime Talk, Gateway controls, notifications, settings, and a launch Tile.
+
+Adds foreground, on-device Voice Wake with editable Gateway-synced wake words, plus copy and save-as-PNG actions for rendered chat widgets.
+
+Fixes composer media leaking across chats and malformed agent or profile initials when display names begin with emoji.
+
+Thanks @sibbl, @IWhatsskill, and @Leon-SK668.
+
+## 2026.7.2 - 2026-07-13
+
+Adds Automations and Skills management with search, filters, editing, run tracking, install safety, and ClawHub risk review.
+
+Improves chat with per-device history, durable approval status, session search, sharing, and agent avatars.
+
+Adds provider model details, build identity, safer permission recovery, fresh Installed Apps consent, and Gateway protocol v3/v4 support.
+
+Thanks @snowzlmbot, @IWhatsskill, @NianJiuZst, and @guarismo.
+
+## 2026.7.1 - 2026-07-08
+
+Adds multi-gateway switching with isolated credentials, history, queues, and notification routing.
+
+Upgrades chat with offline recovery, session search and groups, model and agent pickers, voice notes, actions, link previews, code and math rendering.
+
+Adds workspace files, Cron details, terminal access, and Listen playback.
+
+Improves onboarding, reconnects, keyboards, notification filtering, location, canvas safety, and voice reliability.
+
+Thanks @IWhatsskill, @ioridev, and @narcissus0702.
 
 ## 2026.6.11 - 2026-07-01
 

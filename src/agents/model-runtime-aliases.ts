@@ -1,38 +1,69 @@
-/**
- * Resolves CLI runtime aliases to provider/model auth labels and execution ids.
- */
 import { parseModelCatalogRef } from "@openclaw/model-catalog-core/model-catalog-refs";
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { resolveProviderModelCatalogId } from "../plugins/provider-model-routes.js";
+import { normalizeOptionalAgentRuntimeId } from "./agent-runtime-id.js";
+import { resolveAgentDir } from "./agent-scope-config.js";
+import { resolveExplicitAuthOrderSelection } from "./auth-profiles/order.js";
+import { getPreparedRuntimeAuthProfileStoreSnapshotCore } from "./auth-profiles/runtime-snapshots.js";
+import type { AuthProfileStore } from "./auth-profiles/types.js";
 import {
   isCliRuntimeModelBackendForProvider,
   listCliRuntimeModelBackendBindings,
   listCliRuntimeProviderIds,
   resolveCliRuntimeCanonicalProvider,
   resolveCliRuntimeModelBackendBinding,
+  resolveCliRuntimeProfileAlias,
 } from "./cli-backends.js";
+import { resolveLegacyInheritedAuthDir } from "./legacy-inherited-auth-dir.js";
 import { resolveModelRuntimePolicy } from "./model-runtime-policy.js";
-import { resolveProviderIdForAuth } from "./provider-auth-aliases.js";
+import {
+  resolveProviderIdForAuth,
+  type ProviderAuthAliasLookupParams,
+} from "./provider-auth-aliases.js";
 
-/** True for CLI runtime provider ids such as `claude-cli` and `google-gemini-cli`. */
+const RETIRED_MODEL_PICKER_PROVIDERS = new Set(["codex", "codex-cli"]);
+
+export function isRetiredModelPickerProvider(provider: string): boolean {
+  return RETIRED_MODEL_PICKER_PROVIDERS.has(normalizeProviderId(provider));
+}
+
+export function createModelPickerVisibleProviderPredicate(
+  params: { config?: OpenClawConfig; env?: NodeJS.ProcessEnv; includeSetupRegistry?: boolean } = {},
+): (provider: string) => boolean {
+  const cliRuntimeProviders = new Set(
+    listCliRuntimeProviderIds({
+      config: params.config,
+      env: params.env,
+      includeSetupRegistry: params.includeSetupRegistry ?? false,
+    }),
+  );
+  return (provider: string): boolean => {
+    const normalized = normalizeProviderId(provider);
+    return !isRetiredModelPickerProvider(normalized) && !cliRuntimeProviders.has(normalized);
+  };
+}
+
 export function isCliRuntimeProvider(
   provider: string,
-  params: { config?: OpenClawConfig; env?: NodeJS.ProcessEnv; includeSetupRegistry?: boolean } = {},
+  params: { config?: OpenClawConfig } = {},
 ): boolean {
-  const normalized = normalizeProviderId(provider);
-  return listCliRuntimeProviderIds({
-    config: params.config,
-    env: params.env,
-    includeSetupRegistry:
-      params.includeSetupRegistry ?? (params.config !== undefined || params.env !== undefined),
-  }).includes(normalized);
+  return (
+    resolveCliRuntimeCanonicalProvider({
+      runtime: provider,
+      config: params.config,
+      includeSetupRegistry: params.config !== undefined,
+    }) !== undefined
+  );
 }
 
 export function isCliRuntimeAlias(runtime: string | undefined): boolean {
   const normalized = normalizeProviderId(runtime ?? "");
   return normalized
-    ? listCliRuntimeModelBackendBindings().some((binding) => binding.runtime === normalized)
+    ? listCliRuntimeModelBackendBindings().some(
+        (binding) => binding.runtime === normalized && binding.provider !== normalized,
+      )
     : false;
 }
 
@@ -50,8 +81,6 @@ export function isCliRuntimeAliasForProvider(params: {
 
 type RuntimeAliasComparisonOptions = {
   config?: OpenClawConfig;
-  env?: NodeJS.ProcessEnv;
-  includeSetupRegistry?: boolean;
 };
 
 function canonicalizeRuntimeAliasProvider(
@@ -62,9 +91,7 @@ function canonicalizeRuntimeAliasProvider(
     resolveCliRuntimeCanonicalProvider({
       runtime: provider,
       config: options.config,
-      env: options.env,
-      includeSetupRegistry:
-        options.includeSetupRegistry ?? (options.config !== undefined || options.env !== undefined),
+      includeSetupRegistry: options.config !== undefined,
     }) ?? provider
   );
 }
@@ -81,7 +108,10 @@ function normalizeRuntimeModelRefForComparison(
   const canonicalProvider = normalizeProviderId(
     canonicalizeRuntimeAliasProvider(parsed.provider, options),
   );
-  return `${canonicalProvider}/${parsed.modelId}`;
+  const modelId =
+    resolveProviderModelCatalogId({ provider: canonicalProvider, modelId: parsed.modelId }) ??
+    parsed.modelId;
+  return `${canonicalProvider}/${modelId}`;
 }
 
 function normalizeRuntimeModelRefWithoutAlias(raw: string): string {
@@ -107,6 +137,64 @@ export function areRuntimeModelRefsEquivalent(
   );
 }
 
+export type CliRuntimeTwinRoute = { key: string; runtime: string; alias: boolean };
+
+export function resolveCliRuntimeTwinRoute(
+  entry: { provider: string; id: string },
+  scope: {
+    config: OpenClawConfig;
+    agentId: string;
+    cliRuntimeBindings: readonly { provider: string; runtime: string }[];
+  },
+): CliRuntimeTwinRoute | undefined {
+  const provider = normalizeProviderId(entry.provider);
+  const aliasOf = scope.cliRuntimeBindings.find(
+    (binding) => binding.runtime === provider && binding.provider !== provider,
+  )?.provider;
+  const runtime = aliasOf
+    ? provider
+    : normalizeOptionalAgentRuntimeId(
+        resolveModelRuntimePolicy({
+          config: scope.config,
+          agentId: scope.agentId,
+          provider: entry.provider,
+          modelId: entry.id,
+        }).policy?.id,
+      );
+  if (!runtime || !scope.cliRuntimeBindings.some((binding) => binding.runtime === runtime)) {
+    return undefined;
+  }
+  const canonical = aliasOf ?? provider;
+  const modelId =
+    resolveProviderModelCatalogId({ provider: canonical, modelId: entry.id }) ?? entry.id;
+  return { key: `${canonical}/${modelId}\0${runtime}`, runtime, alias: aliasOf !== undefined };
+}
+
+export function omitCliRuntimeAliasTwins<
+  T extends { provider: string; id: string; agentRuntime?: { id: string } },
+>(
+  rows: readonly { row: T; twin?: CliRuntimeTwinRoute }[],
+  selectionPolicies: readonly { allows: (ref: { provider: string; model: string }) => boolean }[],
+): T[] {
+  const canonicalRows = new Map<string, T>();
+  for (const { row, twin } of rows) {
+    if (twin && !twin.alias && row.agentRuntime?.id === twin.runtime) {
+      canonicalRows.set(twin.key, row);
+    }
+  }
+  return rows.flatMap(({ row, twin }) => {
+    const canonical = twin?.alias ? canonicalRows.get(twin.key) : undefined;
+    const replaced =
+      canonical &&
+      selectionPolicies.every(
+        (policy) =>
+          !policy.allows({ provider: row.provider, model: row.id }) ||
+          policy.allows({ provider: canonical.provider, model: canonical.id }),
+      );
+    return replaced ? [] : [row];
+  });
+}
+
 export function shouldPreferActiveRuntimeAliasAuthLabel(params: {
   runtimeAliasModelEquivalent: boolean;
   selectedAuthLabel?: string;
@@ -123,97 +211,112 @@ export function shouldPreferActiveRuntimeAliasAuthLabel(params: {
   return (
     selectedAuth === "unknown" ||
     (Boolean(selectedAuth?.startsWith("api-key")) &&
-      (activeAuth.startsWith("oauth") || activeAuth.startsWith("token")))
+      (activeAuth.startsWith("oauth") ||
+        activeAuth.startsWith("token") ||
+        activeAuth.startsWith("native")))
   );
 }
 
-function resolveConfiguredRuntime(params: {
+export type CliRuntimeAuthDirectories = {
+  agentDir: string;
+  inheritedAuthDir?: string;
+  env?: NodeJS.ProcessEnv;
+};
+
+type RuntimeAuthAliasParams = {
   cfg?: OpenClawConfig;
-  provider: string;
-  agentId?: string;
-  modelId?: string;
-}): { runtime?: string; matchedProvider?: string } {
-  const policy = resolveModelRuntimePolicy({
+  preparedAuthStore?: AuthProfileStore;
+  readPreparedAuthStore?: (
+    agentId: string,
+    directories: CliRuntimeAuthDirectories,
+  ) => AuthProfileStore | undefined;
+  preparedAuthDirectories?: CliRuntimeAuthDirectories;
+  metadataSnapshot?: ProviderAuthAliasLookupParams["metadataSnapshot"];
+};
+
+function resolveRuntimeAuthProvider(
+  provider: string,
+  params: RuntimeAuthAliasParams,
+  storedCredential = false,
+): string {
+  return resolveProviderIdForAuth(provider, {
     config: params.cfg,
-    provider: params.provider,
-    modelId: params.modelId,
-    agentId: params.agentId,
+    storedCredential,
+    ...(params.metadataSnapshot ? { metadataSnapshot: params.metadataSnapshot } : {}),
   });
-  return {
-    runtime: policy.policy?.id?.trim() || undefined,
-    matchedProvider: policy.matchedProvider,
-  };
 }
 
-function resolveProfileRuntimeAlias(params: {
-  cfg?: OpenClawConfig;
-  provider: string;
-  profileId: string;
-}): string | undefined {
-  const profile = params.cfg?.auth?.profiles?.[params.profileId];
-  if (!profile?.provider) {
-    return undefined;
-  }
-  const provider = normalizeProviderId(params.provider);
-  const profileProvider = normalizeProviderId(profile.provider);
-  if (!provider || !profileProvider) {
-    return undefined;
-  }
-  const providerAuthKey = resolveProviderIdForAuth(provider, { config: params.cfg });
-  const profileAuthKey = resolveProviderIdForAuth(profileProvider, { config: params.cfg });
-  if (providerAuthKey !== profileAuthKey) {
-    return undefined;
-  }
-  if (profileProvider === provider) {
-    return undefined;
-  }
-  return resolveCliRuntimeModelBackendBinding({
-    config: params.cfg,
-    provider,
-    runtime: profileProvider,
-  })?.runtime;
-}
-
-function resolveCliRuntimeFromAuthProfile(params: {
-  cfg?: OpenClawConfig;
-  provider: string;
-  authProfileId?: string;
-}): string | undefined {
-  if (!params.cfg?.auth?.profiles) {
-    return undefined;
-  }
+function resolveCliRuntimeFromAuthProfile(
+  params: RuntimeAuthAliasParams & {
+    provider: string;
+    authProfileId?: string;
+    agentId?: string;
+  },
+): string | undefined {
+  const configuredProfiles = params.cfg?.auth?.profiles ?? {};
+  const { agentId, preparedAuthDirectories, readPreparedAuthStore } = params;
+  const env = preparedAuthDirectories?.env ?? process.env;
+  const store =
+    params.preparedAuthStore ??
+    (readPreparedAuthStore && agentId && preparedAuthDirectories
+      ? readPreparedAuthStore(agentId, preparedAuthDirectories)
+      : getPreparedRuntimeAuthProfileStoreSnapshotCore(
+          preparedAuthDirectories?.agentDir ??
+            (agentId ? resolveAgentDir(params.cfg ?? {}, agentId) : undefined),
+          resolveLegacyInheritedAuthDir(
+            params.cfg ?? {},
+            env,
+            () => preparedAuthDirectories?.inheritedAuthDir,
+          ),
+          env,
+        ));
   if (params.authProfileId?.trim()) {
-    return resolveProfileRuntimeAlias({
-      cfg: params.cfg,
+    const profileId = params.authProfileId.trim();
+    return resolveCliRuntimeProfileAlias({
+      ...params,
       provider: params.provider,
-      profileId: params.authProfileId.trim(),
+      profileProvider: (configuredProfiles[profileId] ?? store?.profiles[profileId])?.provider,
     });
   }
 
   const provider = normalizeProviderId(params.provider);
-  const providerAuthKey = resolveProviderIdForAuth(provider, { config: params.cfg });
-  const orderedProfileIds = [
-    ...(params.cfg.auth.order?.[providerAuthKey] ?? []),
-    ...(providerAuthKey === provider ? [] : (params.cfg.auth.order?.[provider] ?? [])),
-  ];
-  for (const profileId of orderedProfileIds) {
-    const profile = params.cfg.auth.profiles[profileId];
+  const providerAuthKey = resolveRuntimeAuthProvider(provider, params);
+  const selection = resolveExplicitAuthOrderSelection({
+    storeOrder: store?.order,
+    configuredOrder: params.cfg?.auth?.order,
+    providerKey: provider,
+    providerAuthKey,
+  });
+  for (const profileId of selection.order ?? []) {
+    const profile = configuredProfiles[profileId] ?? store?.profiles[profileId];
     if (!profile?.provider) {
       continue;
     }
-    const profileAuthKey = resolveProviderIdForAuth(profile.provider, { config: params.cfg });
+    const profileAuthKey = resolveRuntimeAuthProvider(profile.provider, params, true);
     if (profileAuthKey !== providerAuthKey) {
       continue;
     }
-    return resolveProfileRuntimeAlias({ cfg: params.cfg, provider, profileId });
+    return resolveCliRuntimeProfileAlias({
+      ...params,
+      provider,
+      profileProvider: profile.provider,
+    });
   }
 
-  const compatibleProfileIds = Object.entries(params.cfg.auth.profiles)
+  if (
+    selection.order !== undefined &&
+    (selection.order.length === 0 ||
+      selection.order.some((profileId) => store?.profiles[profileId] !== undefined))
+  ) {
+    return undefined;
+  }
+
+  const compatibleProfileIds = Object.entries(configuredProfiles)
     .filter(([, profile]) => {
       if (!profile?.provider) {
         return false;
       }
-      return resolveProviderIdForAuth(profile.provider, { config: params.cfg }) === providerAuthKey;
+      return resolveRuntimeAuthProvider(profile.provider, params) === providerAuthKey;
     })
     .map(([profileId]) => profileId);
   if (compatibleProfileIds.length !== 1) {
@@ -221,19 +324,33 @@ function resolveCliRuntimeFromAuthProfile(params: {
   }
   const [profileId] = compatibleProfileIds;
   return profileId
-    ? resolveProfileRuntimeAlias({ cfg: params.cfg, provider, profileId })
+    ? resolveCliRuntimeProfileAlias({
+        ...params,
+        provider,
+        profileProvider: configuredProfiles[profileId]?.provider,
+      })
     : undefined;
 }
 
-export function resolveCliRuntimeExecutionProvider(params: {
-  provider: string;
-  cfg?: OpenClawConfig;
-  agentId?: string;
-  modelId?: string;
-  authProfileId?: string;
-}): string | undefined {
+export function resolveCliRuntimeExecutionProvider(
+  params: RuntimeAuthAliasParams & {
+    provider: string;
+    agentId?: string;
+    modelId?: string;
+    authProfileId?: string;
+  },
+  configuredRuntimePolicy?: ReturnType<typeof resolveModelRuntimePolicy>,
+): string | undefined {
   const provider = normalizeProviderId(params.provider);
-  const { runtime, matchedProvider } = resolveConfiguredRuntime({ ...params, provider });
+  const { policy, matchedProvider } =
+    configuredRuntimePolicy ??
+    resolveModelRuntimePolicy({
+      config: params.cfg,
+      provider,
+      modelId: params.modelId,
+      agentId: params.agentId,
+    });
+  const runtime = policy?.id?.trim() || undefined;
   if (runtime === "openclaw") {
     return undefined;
   }

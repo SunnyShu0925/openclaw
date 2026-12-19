@@ -1,5 +1,4 @@
-// Matrix plugin module implements draft stream behavior.
-import { createDraftStreamLoop } from "openclaw/plugin-sdk/channel-outbound";
+import { createFinalizableDraftLifecycle } from "openclaw/plugin-sdk/channel-outbound";
 import type { CoreConfig } from "../types.js";
 import type { MatrixClient } from "./sdk.js";
 import { editMessageMatrix, prepareMatrixSingleText, sendSingleTextMessageMatrix } from "./send.js";
@@ -8,45 +7,6 @@ import { MsgType } from "./send/types.js";
 const DEFAULT_THROTTLE_MS = 1000;
 type MatrixDraftPreviewMode = "partial" | "quiet";
 
-function resolveDraftPreviewOptions(mode: MatrixDraftPreviewMode): {
-  msgtype: typeof MsgType.Text | typeof MsgType.Notice;
-  includeMentions?: boolean;
-} {
-  if (mode === "quiet") {
-    return {
-      msgtype: MsgType.Notice,
-      includeMentions: false,
-    };
-  }
-  // Drafts can contain partial model text and raw tool-progress paths; keep
-  // Matrix mentions inert until callers send a normal final message.
-  return {
-    msgtype: MsgType.Text,
-    includeMentions: false,
-  };
-}
-
-export type MatrixDraftStream = {
-  /** Update the draft with the latest accumulated text for the current block. */
-  update: (text: string) => void;
-  /** Ensure the last pending update has been sent. */
-  flush: () => Promise<void>;
-  /** Flush and mark this block as done. Returns the event ID if a message was sent. */
-  stop: () => Promise<string | undefined>;
-  /** Cancel pending draft updates without creating a new preview event. */
-  discardPending: () => Promise<void>;
-  /** Clear the MSC4357 live marker in place when the draft is kept as final text. */
-  finalizeLive: () => Promise<boolean>;
-  /** Reset state for the next text block (after tool calls). */
-  reset: () => void;
-  /** The event ID of the current draft message, if any. */
-  eventId: () => string | undefined;
-  /** True when the provided text matches the last rendered draft payload. */
-  matchesPreparedText: (text: string) => boolean;
-  /** True when preview streaming must fall back to normal final delivery. */
-  mustDeliverFinalNormally: () => boolean;
-};
-
 export function createMatrixDraftStream(params: {
   roomId: string;
   client: MatrixClient;
@@ -54,21 +14,25 @@ export function createMatrixDraftStream(params: {
   mode?: MatrixDraftPreviewMode;
   threadId?: string;
   replyToId?: string;
-  /** When true, reset() restores the original replyToId instead of clearing it. */
   preserveReplyId?: boolean;
   accountId?: string;
   log?: (message: string) => void;
-}): MatrixDraftStream {
+}) {
   const { roomId, client, cfg, threadId, accountId, log } = params;
-  const preview = resolveDraftPreviewOptions(params.mode ?? "partial");
-  // MSC4357 live markers are only useful for "partial" mode where users see
-  // the draft evolve. "quiet" mode uses m.notice for background previews
-  // where a streaming animation would be unexpected.
   const useLive = params.mode !== "quiet";
+  const previewOptions = {
+    client,
+    cfg,
+    threadId,
+    accountId,
+    msgtype: useLive ? MsgType.Text : MsgType.Notice,
+    includeMentions: false,
+  };
 
   let currentEventId: string | undefined;
   let lastSentText = "";
-  let stopped = false;
+  let lastSentContent = "";
+  const streamState = { stopped: false, final: false };
   let sendFailed = false;
   let finalizeInPlaceBlocked = false;
   let liveFinalized = false;
@@ -76,22 +40,22 @@ export function createMatrixDraftStream(params: {
 
   const sendOrEdit = async (text: string): Promise<boolean> => {
     const trimmed = text.trimEnd();
-    if (!trimmed) {
+    if (!trimmed.trim()) {
       return false;
     }
-    const preparedText = prepareMatrixSingleText(trimmed, { cfg, accountId });
+    const preparedText = prepareMatrixSingleText(trimmed, {
+      cfg,
+      accountId,
+    });
     if (!preparedText.fitsInSingleEvent) {
       finalizeInPlaceBlocked = true;
       if (!currentEventId) {
         sendFailed = true;
       }
-      stopped = true;
+      streamState.stopped = true;
       log?.(
         `draft-stream: preview exceeded single-event limit (${preparedText.convertedText.length} > ${preparedText.singleEventLimit})`,
       );
-      return false;
-    }
-    if (sendFailed) {
       return false;
     }
     if (preparedText.trimmedText === lastSentText) {
@@ -100,30 +64,20 @@ export function createMatrixDraftStream(params: {
     try {
       if (!currentEventId) {
         const result = await sendSingleTextMessageMatrix(roomId, preparedText.trimmedText, {
-          client,
-          cfg,
+          ...previewOptions,
           replyToId,
-          threadId,
-          accountId,
-          msgtype: preview.msgtype,
-          includeMentions: preview.includeMentions,
           live: useLive,
         });
         currentEventId = result.messageId;
-        lastSentText = preparedText.trimmedText;
         log?.(`draft-stream: created message ${currentEventId}${useLive ? " (MSC4357 live)" : ""}`);
       } else {
         await editMessageMatrix(roomId, currentEventId, preparedText.trimmedText, {
-          client,
-          cfg,
-          threadId,
-          accountId,
-          msgtype: preview.msgtype,
-          includeMentions: preview.includeMentions,
+          ...previewOptions,
           live: useLive,
         });
-        lastSentText = preparedText.trimmedText;
       }
+      lastSentText = preparedText.trimmedText;
+      lastSentContent = preparedText.convertedText;
       return true;
     } catch (err) {
       log?.(`draft-stream: send/edit failed: ${String(err)}`);
@@ -135,43 +89,54 @@ export function createMatrixDraftStream(params: {
       if (!currentEventId) {
         sendFailed = true;
       }
-      stopped = true;
+      streamState.stopped = true;
       return false;
     }
   };
 
-  const loop = createDraftStreamLoop({
+  const {
+    loop,
+    update,
+    stop: stopDraft,
+    discardPending,
+    seal,
+    clear,
+    retire,
+    cleanupPending,
+    resetMessage,
+  } = createFinalizableDraftLifecycle({
     throttleMs: DEFAULT_THROTTLE_MS,
-    isStopped: () => stopped,
+    coalesceInFlight: true,
+    state: streamState,
     sendOrEditStreamMessage: sendOrEdit,
+    readMessageId: () => currentEventId,
+    clearMessageId: () => {
+      currentEventId = undefined;
+      lastSentText = "";
+      lastSentContent = "";
+    },
+    isValidMessageId: (id): id is string => typeof id === "string" && id.length > 0,
+    deleteMessage: async (id) => {
+      await client.redactEvent(roomId, id);
+    },
+    warn: log,
+    warnPrefix: "matrix draft preview cleanup failed",
   });
 
   log?.(`draft-stream: ready (throttleMs=${DEFAULT_THROTTLE_MS})`);
 
   const finalizeLive = async (): Promise<boolean> => {
-    // Send a final edit without the MSC4357 live marker to signal that
-    // the stream is complete. Supporting clients will stop the streaming
-    // animation and display the final content.
     if (useLive && !liveFinalized && currentEventId && lastSentText) {
       liveFinalized = true;
       try {
         await editMessageMatrix(roomId, currentEventId, lastSentText, {
-          client,
-          cfg,
-          threadId,
-          accountId,
-          msgtype: preview.msgtype,
-          includeMentions: preview.includeMentions,
+          ...previewOptions,
           live: false,
         });
         log?.(`draft-stream: finalized ${currentEventId} (MSC4357 stream ended)`);
         return true;
       } catch (err) {
         log?.(`draft-stream: finalize edit failed: ${String(err)}`);
-        // If the finalize edit fails, the live marker remains on the last
-        // successful edit. Flag the stream so callers can fall back to
-        // normal final delivery or redaction instead of leaving the message
-        // stuck in a "still streaming" state for MSC4357 clients.
         finalizeInPlaceBlocked = true;
         return false;
       }
@@ -180,47 +145,47 @@ export function createMatrixDraftStream(params: {
   };
 
   const stop = async (): Promise<string | undefined> => {
-    // Flush before marking stopped so the loop can drain pending text.
-    await loop.flush();
-    stopped = true;
+    await stopDraft();
     return currentEventId;
   };
 
-  const discardPending = async (): Promise<void> => {
-    stopped = true;
-    loop.stop();
-    await loop.waitForInFlight();
-  };
-
-  const reset = (): void => {
-    // Clear reply context unless preserveReplyId is set (replyToMode "all"),
-    // in which case subsequent blocks should keep replying to the original.
-    replyToId = params.preserveReplyId ? params.replyToId : undefined;
-    currentEventId = undefined;
-    lastSentText = "";
-    stopped = false;
+  const resetCurrentMessage = (): void => {
+    resetMessage();
     sendFailed = false;
     finalizeInPlaceBlocked = false;
     liveFinalized = false;
+  };
+  const reset = (): void => {
+    replyToId = params.preserveReplyId ? params.replyToId : undefined;
+    streamState.stopped = false;
+    streamState.final = false;
+    resetCurrentMessage();
+  };
+  const deleteCurrentMessage = async () => {
     loop.resetPending();
-    loop.resetThrottleWindow();
+    await loop.waitForInFlight();
+    const retiredEventId = currentEventId;
+    resetCurrentMessage();
+    if (retiredEventId) {
+      await retire(retiredEventId);
+    }
   };
 
   return {
-    update: (text: string) => {
-      if (stopped) {
-        return;
-      }
-      loop.update(text);
-    },
+    update,
     flush: loop.flush,
     stop,
     discardPending,
+    seal,
+    clear,
+    cleanupPending,
+    deleteCurrentMessage,
     finalizeLive,
     reset,
     eventId: () => currentEventId,
+    content: () => lastSentContent || undefined,
     matchesPreparedText: (text: string) =>
-      prepareMatrixSingleText(text, {
+      prepareMatrixSingleText(text.trimEnd(), {
         cfg,
         accountId,
       }).trimmedText === lastSentText,

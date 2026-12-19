@@ -1,4 +1,3 @@
-// Memory Core tests cover config plugin behavior.
 import fs from "node:fs";
 import {
   type JsonSchemaObject,
@@ -11,46 +10,13 @@ const manifest = JSON.parse(
 ) as { configSchema: JsonSchemaObject };
 
 describe("memory-core manifest config schema", () => {
-  it("accepts dreaming phase thresholds used by QA and runtime", () => {
+  it("rejects unsupported session admission chat types", () => {
     const result = validateJsonSchemaValue({
       schema: manifest.configSchema,
-      cacheKey: "memory-core.manifest.dreaming-phase-thresholds",
-      value: {
-        dreaming: {
-          enabled: true,
-          timezone: "Europe/London",
-          verboseLogging: true,
-          storage: {
-            mode: "inline",
-            separateReports: false,
-          },
-          phases: {
-            light: {
-              enabled: true,
-              lookbackDays: 2,
-              limit: 20,
-              dedupeSimilarity: 0.9,
-            },
-            deep: {
-              enabled: true,
-              limit: 10,
-              minScore: 0,
-              minRecallCount: 3,
-              minUniqueQueries: 3,
-              recencyHalfLifeDays: 14,
-              maxAgeDays: 30,
-            },
-            rem: {
-              enabled: true,
-              lookbackDays: 7,
-              limit: 10,
-              minPatternStrength: 0.75,
-            },
-          },
-        },
-      },
+      cacheKey: "memory-core.manifest.session-admission-chat-types",
+      value: { memoryPolicy: { excludeSessions: { chatTypes: ["broadcast"] } } },
     });
 
-    expect(result.ok).toBe(true);
+    expect(result.ok).toBe(false);
   });
 });

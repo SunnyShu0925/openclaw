@@ -1,717 +1,511 @@
-// Exercises the fake-backend TUI PTY harness and visible terminal output.
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { sleep, startPty, type PtyRun } from "./tui-pty-test-support.js";
-
-type FixtureLogEntry = {
-  method: string;
-  payload?: unknown;
-};
-
-const activeRuns: PtyRun[] = [];
+import { exerciseTuiCommandSurface } from "./tui-pty-command-surfaces-test-support.js";
+import {
+  approveWorkspaceSkill,
+  COMPACT_TERMINAL_SIZES,
+  disposeActiveTuiFixtures,
+  exerciseFragmentedUnicodePrompt,
+  exerciseNarrowTerminalRendering,
+  exerciseTerminalOutputSafety,
+  objectFieldEquals,
+  readFixtureLog,
+  startTuiFixture,
+  type FixtureLogEntry,
+} from "./tui-pty-harness-fixture-test-support.js";
+import {
+  registerTuiDisconnectedDraftTests,
+  registerTuiReconnectTests,
+} from "./tui-pty-reconnect-test-support.js";
+import {
+  exerciseStreamingRendering,
+  registerToolCardRenderingTests,
+  streamingPrefixFrame,
+  toolFrame,
+} from "./tui-pty-rendering-test-support.js";
+import { exerciseStartupHistoryRendering } from "./tui-pty-startup-session-fixture-test-support.js";
 const STARTUP_TIMEOUT_MS = 20_000;
-const OUTPUT_TIMEOUT_MS = 2_000;
-const EXIT_TIMEOUT_MS = 4_000;
 const TEST_TIMEOUT_MS = 5_000;
 const STARTUP_TEST_TIMEOUT_MS = 25_000;
 
-async function readFixtureLog(logPath: string): Promise<FixtureLogEntry[]> {
-  try {
-    const text = await readFile(logPath, "utf8");
-    return text
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as FixtureLogEntry);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return [];
-    }
-    throw error;
-  }
-}
+const fixtureEntry =
+  (method: string, fields: Record<string, unknown> = {}) =>
+  (entry: FixtureLogEntry) =>
+    entry.method === method &&
+    Object.entries(fields).every(([key, value]) => objectFieldEquals(entry, key, value));
 
-async function waitForFixtureLogEntry(
-  logPath: string,
-  predicate: (entry: FixtureLogEntry) => boolean,
-  timeoutMs = OUTPUT_TIMEOUT_MS,
-) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const entries = await readFixtureLog(logPath);
-    const match = entries.find(predicate);
-    if (match) {
-      return match;
-    }
-    await sleep(25);
-  }
-  const entries = await readFixtureLog(logPath);
-  throw new Error(`timed out waiting for fixture log entry\n${JSON.stringify(entries, null, 2)}`);
-}
-
-function objectFieldEquals(entry: FixtureLogEntry, field: string, value: unknown) {
-  if (typeof entry.payload !== "object" || entry.payload === null) {
-    return false;
-  }
-  const payload = entry.payload as Record<string, unknown>;
-  return Object.hasOwn(payload, field) && payload[field] === value;
-}
-
-async function writeTuiPtyFixtureScript(dir: string) {
-  const scriptPath = path.join(dir, "run-tui-pty-fixture.ts");
-  const tuiModuleUrl = pathToFileURL(path.join(process.cwd(), "src/tui/tui.ts")).href;
-  const payloadsModuleUrl = pathToFileURL(
-    path.join(process.cwd(), "src/agents/embedded-agent-runner/run/payloads.ts"),
-  ).href;
-  const replyPayloadModuleUrl = pathToFileURL(
-    path.join(process.cwd(), "src/auto-reply/reply-payload.ts"),
-  ).href;
-  const outboundPayloadsModuleUrl = pathToFileURL(
-    path.join(process.cwd(), "src/infra/outbound/payloads.ts"),
-  ).href;
-  await writeFile(
-    scriptPath,
-    `
-      import { appendFileSync } from "node:fs";
-      import { buildEmbeddedRunPayloads } from ${JSON.stringify(payloadsModuleUrl)};
-      import { getReplyPayloadMetadata } from ${JSON.stringify(replyPayloadModuleUrl)};
-      import { normalizeReplyPayloadsForDelivery } from ${JSON.stringify(outboundPayloadsModuleUrl)};
-      import type { TuiBackend } from ${JSON.stringify(tuiModuleUrl.replace("/tui.ts", "/tui-backend.ts"))};
-      import { runTui } from ${JSON.stringify(tuiModuleUrl)};
-
-      const actionLogPath = process.env.OPENCLAW_TUI_PTY_LOG_PATH;
-      const gatewayStatus = process.env.OPENCLAW_TUI_PTY_GATEWAY_STATUS ?? "fixture gateway ok";
-      const startupDelayMs = Number(process.env.OPENCLAW_TUI_PTY_STARTUP_DELAY_MS ?? 0);
-      const xaiLimitError = '403 {"code":"The caller does not have permission to execute the specified operation","error":"Your team team-redacted has either used all available credits or reached its monthly spending limit. To continue making API requests, please purchase more credits or raise your spending limit."}';
-      let currentModel = "fixture-provider/fixture-model";
-      let fastMode = process.env.OPENCLAW_TUI_PTY_FAST_MODE === "true";
-      let pendingPluginApproval: {
-        id: string;
-        request: {
-          title: string;
-          description: string;
-          toolName: string;
-          allowedDecisions: string[];
-          sessionKey: string;
-        };
-        createdAtMs: number;
-        expiresAtMs: number;
-      } | null = null;
-      let pendingPluginApprovalRun: { runId: string; sessionKey: string } | null = null;
-
-      function record(method: string, payload?: unknown) {
-        if (!actionLogPath) {
-          return;
-        }
-        appendFileSync(actionLogPath, JSON.stringify({ method, payload }) + "\\n", "utf8");
-      }
-
-      function sessionEntry(key = "main") {
-        return {
-          key,
-          displayName: "Main",
-          model: currentModel,
-          modelProvider: "fixture-provider",
-          contextTokens: 128,
-          fastMode,
-          thinkingLevels: [],
-        };
-      }
-
-      function assistantMessageFromSourceReplyPayloads(payloads: ReturnType<typeof buildEmbeddedRunPayloads>) {
-        if (payloads.length === 0) {
-          throw new Error("expected source reply payload");
-        }
-        for (const payload of payloads) {
-          const metadata = getReplyPayloadMetadata(payload);
-          if (!metadata?.sourceReplyTranscriptMirror) {
-            throw new Error("expected source reply transcript mirror metadata");
-          }
-          record("sourceReplyMetadata", metadata.sourceReplyTranscriptMirror);
-        }
-        const normalized = normalizeReplyPayloadsForDelivery(payloads);
-        const content = normalized.flatMap((payload) => {
-          const text = payload.text?.trim();
-          return text ? [{ type: "text", text }] : [];
-        });
-        if (content.length === 0) {
-          throw new Error("expected displayable source reply content");
-        }
-        return {
-          role: "assistant",
-          content,
-          timestamp: Date.now(),
-        };
-      }
-
-      class FixtureBackend implements TuiBackend {
-        connection = { url: "pty-fixture://local" };
-        onEvent?: TuiBackend["onEvent"];
-        onConnected?: TuiBackend["onConnected"];
-        onDisconnected?: TuiBackend["onDisconnected"];
-        onGap?: TuiBackend["onGap"];
-
-        start() {
-          queueMicrotask(() => this.onConnected?.());
-        }
-
-        stop() {}
-
-        async sendChat(opts: Parameters<TuiBackend["sendChat"]>[0]) {
-          record("sendChat", {
-            sessionKey: opts.sessionKey,
-            message: opts.message,
-            deliver: opts.deliver,
-            thinking: opts.thinking,
-          });
-          const runId = opts.runId ?? "run-pty-fixture";
-          if (opts.message === "skill approval proof" || opts.message === "skill approval gap proof") {
-            pendingPluginApproval = {
-              id: "plugin:skill-pty",
-              request: {
-                title: "Apply workspace skill proposal",
-                description: "Apply a pending workspace skill proposal into live workspace skills.",
-                pluginId: "workspace-skills",
-                severity: "warning",
-                toolName: "skill_workshop",
-                allowedDecisions: ["allow-once", "deny"],
-                sessionKey: opts.sessionKey,
-              },
-              createdAtMs: Date.now(),
-              expiresAtMs: Date.now() + 120_000,
-            };
-            pendingPluginApprovalRun = { runId, sessionKey: opts.sessionKey };
-            queueMicrotask(() => {
-              if (opts.message === "skill approval gap proof") {
-                this.onGap?.({ expected: 4, received: 5 });
-              } else {
-                this.onEvent?.({
-                  event: "plugin.approval.requested",
-                  payload: pendingPluginApproval,
-                });
-              }
-            });
-            return { runId };
-          }
-          const responseDelayMs =
-            opts.message === "slow prompt" || opts.message === "streaming prompt" ? 500 : 20;
-          if (opts.message === "streaming prompt") {
-            setTimeout(() => {
-              this.onEvent?.({
-                event: "chat",
-                payload: {
-                  runId,
-                  sessionKey: opts.sessionKey,
-                  state: "delta",
-                  message: {
-                    role: "assistant",
-                    content: [{ type: "text", text: "PTY_STREAMING: streaming prompt" }],
-                    timestamp: Date.now(),
-                  },
-                },
-              });
-            }, 5);
-          }
-          const isSourceReplyProof = opts.message === "message tool only source reply proof";
-          const isXaiLimitProof = opts.message === "xai limit proof";
-          setTimeout(() => {
-            if (isXaiLimitProof) {
-              this.onEvent?.({
-                event: "chat",
-                payload: {
-                  runId,
-                  sessionKey: opts.sessionKey,
-                  state: "error",
-                  errorMessage: xaiLimitError,
-                },
-              });
-              return;
-            }
-            const sourceReplyPayloads = isSourceReplyProof
-              ? buildEmbeddedRunPayloads({
-                  assistantTexts: [],
-                  toolMetas: [],
-                  lastAssistant: undefined,
-                  inlineToolResultsAllowed: false,
-                  sessionKey: opts.sessionKey,
-                  sourceReplyDeliveryMode: "message_tool_only",
-                  messagingToolSourceReplyPayloads: [
-                    {
-                      text: "VISIBLE_TUI_SOURCE_REPLY_PROOF",
-                    },
-                  ],
-                  runId,
-                })
-              : [];
-            const message = isSourceReplyProof
-              ? assistantMessageFromSourceReplyPayloads(sourceReplyPayloads)
-              : {
-                  role: "assistant",
-                  content: [{ type: "text", text: "PTY_RESPONSE: " + opts.message }],
-                  timestamp: Date.now(),
-                };
-            this.onEvent?.({
-              event: "chat",
-              payload: {
-                runId,
-                sessionKey: opts.sessionKey,
-                state: "final",
-                message,
-              },
-            });
-          }, responseDelayMs);
-          return { runId };
-        }
-
-        async abortChat() {
-          record("abortChat");
-          return { ok: true, aborted: true };
-        }
-
-        async loadHistory() {
-          record("loadHistory");
-          if (startupDelayMs > 0) {
-            await new Promise((resolve) => setTimeout(resolve, startupDelayMs));
-          }
-          return { messages: [], fastMode };
-        }
-
-        async listSessions() {
-          return {
-            ts: Date.now(),
-            path: "",
-            count: 0,
-            sessions: [],
-            defaults: {
-              model: currentModel,
-              modelProvider: "fixture-provider",
-              contextTokens: 128,
-              thinkingLevels: [],
-            },
-          };
-        }
-
-        async listAgents() {
-          return {
-            defaultId: "main",
-            mainKey: "main",
-            scope: "per-sender",
-            agents: [{ id: "main", name: "Main" }],
-          };
-        }
-
-        async patchSession(opts: Parameters<TuiBackend["patchSession"]>[0]) {
-          record("patchSession", opts);
-          if (opts.model) {
-            currentModel = opts.model;
-          }
-          if (typeof opts.fastMode === "boolean") {
-            fastMode = opts.fastMode;
-          }
-          return {
-            ok: true,
-            path: "",
-            key: opts.key,
-            entry: sessionEntry(opts.key),
-            resolved: {
-              modelProvider: "fixture-provider",
-              model: currentModel,
-            },
-          };
-        }
-
-        async createSession(opts: Parameters<TuiBackend["createSession"]>[0]) {
-          record("createSession", opts);
-          const key = "agent:main:" + opts.key;
-          return { ok: true, key, entry: { ...sessionEntry(key), sessionId: "created-session" } };
-        }
-
-        async resetSession(key: string, reason?: "new" | "reset") {
-          record("resetSession", { key, reason });
-          return {};
-        }
-
-        async getGatewayStatus() {
-          record("getGatewayStatus");
-          return gatewayStatus;
-        }
-
-        async listModels() {
-          return [
-            { id: "fixture-provider/fixture-model", name: "Fixture", provider: "fixture-provider" },
-            { id: "fixture-provider/fixture-model-2", name: "Fixture 2", provider: "fixture-provider" },
-          ];
-        }
-
-        async listPluginApprovals() {
-          record("listPluginApprovals", { pending: Boolean(pendingPluginApproval) });
-          return pendingPluginApproval ? [pendingPluginApproval] : [];
-        }
-
-        async resolvePluginApproval(id: string, decision: "allow-once" | "allow-always" | "deny") {
-          record("resolvePluginApproval", { id, decision });
-          const pendingRun = pendingPluginApprovalRun;
-          pendingPluginApproval = null;
-          pendingPluginApprovalRun = null;
-          this.onEvent?.({
-            event: "plugin.approval.resolved",
-            payload: { id, decision },
-          });
-          this.onEvent?.({
-            event: "chat",
-            payload: {
-              runId: pendingRun?.runId ?? "run-pty-fixture",
-              sessionKey: pendingRun?.sessionKey ?? "agent:main:main",
-              state: "final",
-              message: {
-                role: "assistant",
-                content: [{ type: "text", text: "PTY_SKILL_APPROVAL_RESOLVED: " + decision }],
-                timestamp: Date.now(),
-              },
-            },
-          });
-          return { ok: true };
-        }
-      }
-
-      async function main() {
-        await runTui({
-          backend: new FixtureBackend(),
-          config: {
-            agents: { defaults: { model: "fixture-provider/fixture-model" } },
-            session: { scope: "per-sender", mainKey: "main" },
-          },
-          deliver: false,
-          historyLimit: 5,
-          title: "openclaw tui pty fixture",
-        });
-      }
-
-      main().catch((error) => {
-        console.error(error);
-        process.exitCode = 1;
-      });
-    `,
-    "utf8",
-  );
-  return scriptPath;
-}
-
-async function startTuiFixture(opts: { env?: NodeJS.ProcessEnv } = {}) {
-  const tempDir = await mkdtemp(path.join(tmpdir(), "openclaw-tui-pty-"));
-  const scriptPath = await writeTuiPtyFixtureScript(tempDir);
-  const logPath = path.join(tempDir, "fixture-log.jsonl");
-  const run = startPty(process.execPath, ["--import", "tsx", scriptPath], {
-    activeRuns,
-    cwd: process.cwd(),
-    env: {
-      OPENCLAW_THEME: "dark",
-      OPENCLAW_TUI_PTY_LOG_PATH: logPath,
-      NO_COLOR: undefined,
-      ...opts.env,
-    },
-    exitTimeoutMs: EXIT_TIMEOUT_MS,
-    outputTimeoutMs: OUTPUT_TIMEOUT_MS,
-  });
-
+async function startHarness(options: Parameters<typeof startTuiFixture>[0] = {}) {
+  const fixture = await startTuiFixture(options);
+  const records = () => readFixtureLog(fixture.logPath);
   return {
-    run,
-    logPath,
-    waitForLogEntry: async (predicate: (entry: FixtureLogEntry) => boolean, timeoutMs?: number) =>
-      await waitForFixtureLogEntry(logPath, predicate, timeoutMs),
-    cleanup: async () => {
-      run.dispose();
-      await rm(tempDir, { recursive: true, force: true });
-    },
+    ...fixture,
+    records,
+    write: fixture.run.write,
+    wait: fixture.run.waitForOutput,
+    output: fixture.run.visibleOutput,
+    call: (signal: AbortSignal, method: string, fields: Record<string, unknown> = {}) =>
+      fixture.waitForLogEntry(fixtureEntry(method, fields), signal),
+    hasCall: async (method: string, fields: Record<string, unknown> = {}) =>
+      (await records()).some(fixtureEntry(method, fields)),
   };
 }
 
-describe.sequential("TUI PTY harness", () => {
-  let fixture: Awaited<ReturnType<typeof startTuiFixture>>;
+async function withFixture(
+  env: NodeJS.ProcessEnv | undefined,
+  exercise: (fixture: Awaited<ReturnType<typeof startHarness>>) => Promise<void>,
+) {
+  const fixture = await startHarness({ env });
+  try {
+    await exercise(fixture);
+  } finally {
+    await fixture.cleanup();
+  }
+}
+
+const countFixtureCalls = (entries: FixtureLogEntry[], method: string) =>
+  entries.filter((entry) => entry.method === method).length;
+
+const countFixtureMessages = (entries: FixtureLogEntry[], message: string) =>
+  entries.filter(fixtureEntry("sendChat", { message })).length;
+
+it("rejects rendering oracle false positives", () => {
+  const tokens = Array.from({ length: 64 }, (_, i) => `T${String(i).padStart(3, "0")}`);
+  const promptFrame = [`burst streaming proof ${tokens.join(" ")}`, "local ready | idle"];
+  const reversedTool = ["PTY_BEFORE_TOOL PTY_TOOL_PARTIAL Read File (running)"];
+  expect(streamingPrefixFrame(promptFrame)).toBe(false);
+  expect(toolFrame(reversedTool, false)).toBe(false);
+});
+
+registerTuiDisconnectedDraftTests(STARTUP_TIMEOUT_MS, STARTUP_TEST_TIMEOUT_MS);
+
+describe("TUI PTY harness", { concurrent: false }, () => {
+  let fixture: Awaited<ReturnType<typeof startHarness>>;
+  let thinkingOverride: Awaited<ReturnType<typeof startHarness>>;
+  let slowStartup: Awaited<ReturnType<typeof startHarness>>;
 
   beforeAll(async () => {
-    fixture = await startTuiFixture();
-    await fixture.run.waitForOutput("local ready", STARTUP_TIMEOUT_MS);
+    const boots = await Promise.allSettled([
+      startHarness(),
+      startHarness({
+        env: {
+          OPENCLAW_TUI_PTY_MODEL: "fixture-provider/fixture-model",
+          OPENCLAW_TUI_PTY_THINKING_LEVEL: "medium",
+          OPENCLAW_TUI_PTY_LAUNCH_THINKING: "high",
+          OPENCLAW_TUI_PTY_INITIAL_MESSAGE: "thinking override proof",
+        },
+      }),
+      startHarness({
+        holdStartupHistory: true,
+      }),
+    ]);
+    const [mainBoot, thinkingOverrideBoot, slowBoot] = boots;
+    if (mainBoot.status === "fulfilled") {
+      fixture = mainBoot.value;
+    }
+    if (thinkingOverrideBoot.status === "fulfilled") {
+      thinkingOverride = thinkingOverrideBoot.value;
+    }
+    if (slowBoot.status === "fulfilled") {
+      slowStartup = slowBoot.value;
+    }
+    const failedBoot = boots.find((boot) => boot.status === "rejected");
+    if (failedBoot) {
+      throw failedBoot.reason;
+    }
+    await fixture.wait("local ready", STARTUP_TIMEOUT_MS);
   }, STARTUP_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
-    for (const run of activeRuns.splice(0)) {
-      run.dispose();
+    await disposeActiveTuiFixtures();
+    for (const started of [fixture, thinkingOverride, slowStartup]) {
+      await (started as Awaited<ReturnType<typeof startHarness>> | undefined)?.cleanup();
     }
-    const startedFixture = fixture as Awaited<ReturnType<typeof startTuiFixture>> | undefined;
-    await startedFixture?.cleanup();
-  });
+  }, STARTUP_TEST_TIMEOUT_MS);
 
-  it("renders local ready on startup", () => {
-    expect(fixture.run.output()).toContain("local ready");
-    expect(fixture.run.output()).not.toContain("host local");
-  });
+  it(
+    "keeps the launch thinking override active across session-level changes",
+    async ({ signal }) => {
+      const footerNeedle = "fixture-provider/fixture-model high | deliver:off | tokens";
+      await thinkingOverride.wait(footerNeedle, STARTUP_TIMEOUT_MS);
+      await thinkingOverride.wait("PTY_RESPONSE: thinking override proof", STARTUP_TIMEOUT_MS);
+      expect(
+        await thinkingOverride.hasCall("sendChat", {
+          message: "thinking override proof",
+          thinking: "high",
+        }),
+      ).toBe(true);
+      await thinkingOverride.write("/think low\r");
+      await thinkingOverride.call(signal, "patchSession", { thinkingLevel: "low" });
+      const sessionChangeOutputOffset = thinkingOverride.output().length;
+      await thinkingOverride.write("second thinking override proof\r");
+      await thinkingOverride.wait(
+        "PTY_RESPONSE: second thinking override proof",
+        STARTUP_TIMEOUT_MS,
+      );
+      expect(
+        await thinkingOverride.hasCall("sendChat", {
+          message: "second thinking override proof",
+          thinking: "high",
+        }),
+      ).toBe(true);
+      const outputAfterSessionChange = thinkingOverride.output().slice(sessionChangeOutputOffset);
+      expect(outputAfterSessionChange).toContain(footerNeedle);
+      expect(outputAfterSessionChange).not.toContain(
+        "fixture-provider/fixture-model low | deliver:off | tokens",
+      );
+      expect(outputAfterSessionChange).not.toContain(
+        "fixture-provider/fixture-model medium | deliver:off | tokens",
+      );
+    },
+    STARTUP_TEST_TIMEOUT_MS,
+  );
 
   it(
     "shows startup activity while post-connect initialization is pending",
-    async () => {
-      const slow = await startTuiFixture({
-        env: { OPENCLAW_TUI_PTY_STARTUP_DELAY_MS: "400" },
-      });
-      try {
-        await slow.run.waitForOutput("starting up", STARTUP_TIMEOUT_MS);
-        await slow.run.waitForOutput("local ready | idle", STARTUP_TIMEOUT_MS);
-      } finally {
-        await slow.cleanup();
-      }
+    async ({ signal }) => {
+      await exerciseStartupHistoryRendering(slowStartup, STARTUP_TIMEOUT_MS, signal);
+    },
+    STARTUP_TEST_TIMEOUT_MS,
+  );
+
+  registerTuiReconnectTests({
+    startupTimeoutMs: STARTUP_TIMEOUT_MS,
+    testTimeoutMs: TEST_TIMEOUT_MS,
+    startupTestTimeoutMs: STARTUP_TEST_TIMEOUT_MS,
+  });
+
+  it.each([{ failures: 4 }])(
+    "recovers session subscription after $failures startup failures",
+    async ({ failures }) => {
+      await withFixture(
+        { OPENCLAW_TUI_PTY_SUBSCRIBE_FAILURES: String(failures) },
+        async (subscription) => {
+          await subscription.wait("local ready | idle", STARTUP_TIMEOUT_MS);
+          const entries = await subscription.records();
+          expect(countFixtureCalls(entries, "subscribeSessionEvents")).toBe(failures + 1);
+          expect(countFixtureCalls(entries, "subscribeSessionFailure")).toBe(failures);
+
+          await subscription.write("after subscription recovery proof\r");
+          await subscription.wait(
+            "PTY_RESPONSE: after subscription recovery proof",
+            STARTUP_TIMEOUT_MS,
+          );
+        },
+      );
+    },
+    STARTUP_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "blocks submits after subscription exhaustion until reconnect succeeds",
+    async ({ signal }) => {
+      await withFixture(
+        {
+          OPENCLAW_TUI_PTY_SUBSCRIBE_FAILURES: "5",
+          OPENCLAW_TUI_PTY_SUBSCRIBE_RECONNECT: "1",
+        },
+        async (subscription) => {
+          await subscription.wait("session event subscribe failed", STARTUP_TIMEOUT_MS);
+          const entries = await subscription.records();
+          expect(countFixtureCalls(entries, "subscribeSessionEvents")).toBe(5);
+          expect(countFixtureCalls(entries, "subscribeSessionFailure")).toBe(5);
+          expect(entries.some(fixtureEntry("loadHistory"))).toBe(false);
+          expect(subscription.output()).not.toContain("local ready | idle");
+
+          const message = "after subscription reconnect proof";
+          await subscription.write(`${message}\r`, { delay: false });
+          await subscription.wait("local runtime not ready — message not sent", STARTUP_TIMEOUT_MS);
+          const blockedEntries = await subscription.records();
+          expect(countFixtureMessages(blockedEntries, message)).toBe(0);
+
+          await subscription.write("\x03", { delay: false });
+          await subscription.wait("cleared input", STARTUP_TIMEOUT_MS);
+          await subscription.write("/gateway-status\r", { delay: false });
+          await subscription.call(signal, "subscriptionReconnect");
+          await subscription.wait("local ready | idle", STARTUP_TIMEOUT_MS);
+          await subscription.write(`${message}\r`, { delay: false });
+          await subscription.wait(`PTY_RESPONSE: ${message}`, STARTUP_TIMEOUT_MS);
+          const reconnectedEntries = await subscription.records();
+          expect(countFixtureMessages(reconnectedEntries, message)).toBe(1);
+        },
+      );
     },
     STARTUP_TEST_TIMEOUT_MS,
   );
 
   it("refreshes pending approvals before loading history", async () => {
-    await fixture.waitForLogEntry((entry) => entry.method === "listPluginApprovals");
-    await fixture.waitForLogEntry((entry) => entry.method === "loadHistory");
-
-    const entries = await readFixtureLog(fixture.logPath);
-    const approvalRefreshIndex = entries.findIndex(
-      (entry) => entry.method === "listPluginApprovals",
-    );
-    const historyLoadIndex = entries.findIndex((entry) => entry.method === "loadHistory");
+    const entries = await fixture.records();
+    const approvalRefreshIndex = entries.findIndex(fixtureEntry("listPluginApprovals"));
+    const historyLoadIndex = entries.findIndex(fixtureEntry("loadHistory"));
+    const taskRefreshIndex = entries.findIndex(fixtureEntry("listTaskSuggestions"));
 
     expect(approvalRefreshIndex).toBeGreaterThanOrEqual(0);
     expect(approvalRefreshIndex).toBeLessThan(historyLoadIndex);
+    expect(taskRefreshIndex).toBeGreaterThanOrEqual(0);
+    expect(taskRefreshIndex).toBeLessThan(historyLoadIndex);
   });
 
   it(
-    "drives the real TUI terminal loop through typed input",
+    "drives the real TUI terminal loop through fragmented Unicode input",
     async () => {
-      await fixture.run.write("hello from pty\r");
-      await fixture.run.waitForOutput("PTY_RESPONSE: hello from pty");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "sendChat" && objectFieldEquals(entry, "message", "hello from pty"),
-      );
+      await exerciseFragmentedUnicodePrompt(startTuiFixture, STARTUP_TIMEOUT_MS);
     },
-    TEST_TIMEOUT_MS,
+    STARTUP_TEST_TIMEOUT_MS,
   );
-
-  it(
-    "presents and resolves workspace skill approval in the TUI",
-    async () => {
-      await fixture.run.write("skill approval proof\r");
-      await fixture.run.waitForOutput("workspace skill approval: Apply workspace skill proposal");
-      await fixture.run.waitForOutput("Plugin: workspace-skills");
-      await fixture.run.waitForOutput(
-        "Apply a pending workspace skill proposal into live workspace skills.",
-      );
-
-      await fixture.run.write("\x1b[A", { delay: false });
-      await fixture.run.write("\r");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "resolvePluginApproval" &&
-          objectFieldEquals(entry, "decision", "allow-once"),
-      );
-      await fixture.run.waitForOutput("PTY_SKILL_APPROVAL_RESOLVED: allow-once");
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "refreshes pending workspace skill approvals after an event gap",
-    async () => {
-      await fixture.run.write("skill approval gap proof\r");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "listPluginApprovals" && objectFieldEquals(entry, "pending", true),
-      );
-      await fixture.run.waitForOutput("workspace skill approval: Apply workspace skill proposal");
-
-      await fixture.run.write("\x1b[A", { delay: false });
-      await fixture.run.write("\r");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "resolvePluginApproval" &&
-          objectFieldEquals(entry, "decision", "allow-once"),
-      );
-      await fixture.run.waitForOutput("PTY_SKILL_APPROVAL_RESOLVED: allow-once");
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "sends multiple prompts in order",
-    async () => {
-      await fixture.run.write("first prompt\r");
-      await fixture.run.waitForOutput("PTY_RESPONSE: first prompt");
-      await fixture.run.write("second prompt\r");
-      await fixture.run.waitForOutput("PTY_RESPONSE: second prompt");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "sendChat" && objectFieldEquals(entry, "message", "second prompt"),
-      );
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "renders message-tool-only internal ui source replies in the terminal",
-    async () => {
-      await fixture.run.write("message tool only source reply proof\r");
-      await fixture.run.waitForOutput("VISIBLE_TUI_SOURCE_REPLY_PROOF");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "sendChat" &&
-          objectFieldEquals(entry, "message", "message tool only source reply proof"),
-      );
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "sourceReplyMetadata" &&
-          objectFieldEquals(entry, "text", "VISIBLE_TUI_SOURCE_REPLY_PROOF"),
-      );
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "preserves xAI account limit errors in terminal output",
-    async () => {
-      await fixture.run.write("xai limit proof\r");
-      await fixture.run.waitForOutput("monthly spending limit");
-      expect(fixture.run.output()).not.toContain("Run /auth");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "sendChat" && objectFieldEquals(entry, "message", "xai limit proof"),
-      );
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "blocks overlapping normal messages while a run is busy",
-    async () => {
-      await fixture.run.write("slow prompt\r");
-      await sleep(50);
-      await fixture.run.write("second prompt\r");
-      await fixture.run.waitForOutput("agent is busy");
-      await fixture.run.waitForOutput("PTY_RESPONSE: slow prompt");
-      const sendCalls = (await readFixtureLog(fixture.logPath)).filter(
-        (entry) => entry.method === "sendChat",
-      );
-      const slowPromptCalls = sendCalls.filter((entry) =>
-        objectFieldEquals(entry, "message", "slow prompt"),
-      );
-      expect(slowPromptCalls).toHaveLength(1);
-      expect(slowPromptCalls[0]?.payload).toMatchObject({ message: "slow prompt" });
-      await fixture.run.write("\x15", { delay: false });
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "submits a follow-up prompt while a run is streaming",
-    async () => {
-      await fixture.run.write("\x15", { delay: false });
-      await fixture.run.write("streaming prompt\r");
-      await fixture.run.waitForOutput("PTY_STREAMING: streaming prompt");
-      await fixture.run.write("queued while streaming\r");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "sendChat" &&
-          objectFieldEquals(entry, "message", "queued while streaming"),
-      );
-      await fixture.run.waitForOutput("PTY_RESPONSE: streaming prompt");
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "renders slash command help",
-    async () => {
-      await fixture.run.write("/help\r", { delay: false });
-      await fixture.run.waitForOutput("Slash commands:");
-      await fixture.run.waitForOutput("/help");
-      await fixture.run.waitForOutput("/exit");
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "renders gateway status from the backend",
-    async () => {
-      await fixture.run.write("/gateway-status\r", { delay: false });
-      await fixture.run.waitForOutput("fixture gateway ok");
-      await fixture.waitForLogEntry((entry) => entry.method === "getGatewayStatus");
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "patches the session model from /model",
-    async () => {
-      await fixture.run.write("/model fixture-provider/fixture-model-2\r", { delay: false });
-      await fixture.run.waitForOutput("model set to fixture-provider/fixture-model-2");
-      await fixture.waitForLogEntry(
-        (entry) =>
-          entry.method === "patchSession" &&
-          objectFieldEquals(entry, "model", "fixture-provider/fixture-model-2"),
-      );
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "shows fast mode status",
-    async () => {
-      await fixture.run.write("/fast status\r", { delay: false });
-      await fixture.run.waitForOutput("fast mode: off");
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "creates a backend session from /new and adopts its canonical key",
-    async () => {
-      await fixture.run.write("/new\r", { delay: false });
-      await fixture.run.waitForOutput("new session: agent:main:tui-");
-      const created = await fixture.waitForLogEntry((entry) => entry.method === "createSession");
-      expect(created.payload).toMatchObject({ agentId: "main" });
-      expect(created.payload).not.toHaveProperty("parentSessionKey");
-
-      await fixture.run.write("after new\r", { delay: false });
-      const sent = await fixture.waitForLogEntry(
-        (entry) => entry.method === "sendChat" && objectFieldEquals(entry, "message", "after new"),
-      );
-      expect(sent.payload).toMatchObject({ sessionKey: expect.stringMatching(/^agent:main:tui-/) });
-    },
-    TEST_TIMEOUT_MS,
-  );
-
-  it(
-    "resets the current session from /reset",
-    async () => {
-      await fixture.run.write("/reset\r", { delay: false });
-      await fixture.waitForLogEntry((entry) => {
-        if (
-          entry.method !== "resetSession" ||
-          !objectFieldEquals(entry, "reason", "reset") ||
-          typeof entry.payload !== "object" ||
-          entry.payload === null
-        ) {
-          return false;
+  // prettier-ignore
+  const editorInputCases = [
+    ["recalls submitted input history through literal terminal navigation", [["w", "history recall proof\r"], ["s", "history recall proof"], ["o", "PTY_RESPONSE: history recall proof"], ["w", "\u001b[A\u0005 edited\r"], ["s", "history recall proof edited"]]],
+    ["applies literal terminal shortcuts before submitting editor input",
+      [["w", "discard this input"], ["w", "\u0003"], ["o", "cleared input; press ctrl+c again to exit"], ["w", "shortcut kept input\r"], ["s", "shortcut kept input"], ["n", "discard this input"]]],
+    ["handles bracketed paste and rejects the pasted submit while busy",
+      [["w", "\u001b[200~bracketed paste proof\u001b[201~\r"], ["s", "bracketed paste proof"], ["o", "PTY_RESPONSE: bracketed paste proof"], ["w", "slow prompt\r"], ["s", "slow prompt"],
+        ["w", "\u001b[200~busy pasted prompt\u001b[201~\r"], ["o", "agent is busy"], ["o", "PTY_RESPONSE: slow prompt"], ["n", "busy pasted prompt"]]],
+    ["submits fragmented IME text and Kitty AltGr printable bytes", [["w", "日本"], ["w", "語 "], ["w", "\u001b[64::113;7u\u001b[8364::101;7u\r"], ["s", "日本語 @€"], ["o", "PTY_RESPONSE: 日本語 @€"]]],
+  ] as const;
+  it.for(editorInputCases)(
+    "%s",
+    { timeout: STARTUP_TEST_TIMEOUT_MS },
+    async ([_name, steps], { signal }) => {
+      const tui = await startHarness();
+      try {
+        await tui.wait("local ready", STARTUP_TIMEOUT_MS);
+        for (const [action, value] of steps) {
+          // prettier-ignore
+          const sent = (entry: FixtureLogEntry) => entry.method === "sendChat" && objectFieldEquals(entry, "message", value);
+          // prettier-ignore
+          await { w: () => tui.write(value, { delay: false }), o: () => tui.wait(value), s: () => tui.waitForLogEntry(sent, signal), n: async () => expect((await tui.records()).some(sent)).toBe(false) }[action]();
         }
-        const key = (entry.payload as Record<string, unknown>).key;
-        return typeof key === "string" && (key === "main" || key.startsWith("agent:main:"));
+      } finally {
+        await tui.cleanup();
+      }
+    },
+  );
+  it.for([
+    {
+      name: "preserves consecutive backspaces received in the same terminal input chunk",
+      chunks: ["abc\x7f\x7f\r"],
+      message: "a",
+      rejected: "ab",
+    },
+    {
+      name: "deletes forward with Ctrl+D without exiting a nonempty terminal editor",
+      chunks: ["keepXword", "\u001b[D".repeat(5), "\u0004", "\r"],
+      message: "keepword",
+      rejected: undefined,
+    },
+  ])("$name", { timeout: TEST_TIMEOUT_MS }, async ({ chunks, message, rejected }, { signal }) => {
+    for (const chunk of chunks) {
+      await fixture.write(chunk, { delay: false });
+    }
+    const sent = await fixture.waitForLogEntry(
+      (entry) =>
+        entry.method === "sendChat" &&
+        (objectFieldEquals(entry, "message", message) ||
+          (rejected !== undefined && objectFieldEquals(entry, "message", rejected))),
+      signal,
+    );
+    expect(sent.payload).toMatchObject({ message });
+    await fixture.wait(`PTY_RESPONSE: ${message}`);
+  });
+
+  it(
+    "cancels a buffered submit before Ctrl+D shutdown",
+    async ({ signal }) => {
+      await withFixture({ OPENCLAW_TUI_PTY_SUBMIT_BURST_WINDOW_MS: "500" }, async (buffered) => {
+        const message = "buffered shutdown proof";
+        await buffered.wait("local ready", STARTUP_TIMEOUT_MS);
+        await buffered.write(`${message}\r`, { delay: false });
+        await buffered.call(signal, "submitBurstCaptured", { value: message });
+
+        await buffered.write("\u0004", { delay: false });
+        expect((await buffered.run.waitForExit()).exitCode).toBe(0);
+
+        const entries = await buffered.records();
+        expect(entries).toEqual(
+          expect.arrayContaining([expect.objectContaining({ method: "stop" })]),
+        );
+        expect(entries.some(fixtureEntry("sendChat", { message }))).toBe(false);
       });
     },
+    STARTUP_TEST_TIMEOUT_MS,
+  );
+
+  it.for([
+    { name: "Ctrl+D", input: "\u0004" },
+    { name: "/exit", input: "/exit\r" },
+  ])(
+    "stops the real terminal cleanly when $name interrupts an active run",
+    { timeout: STARTUP_TEST_TIMEOUT_MS },
+    async ({ input }, { signal }) => {
+      await withFixture(undefined, async (busy) => {
+        await busy.wait("local ready", STARTUP_TIMEOUT_MS);
+        await busy.write("slow prompt\r", { delay: false });
+        await busy.call(signal, "sendChat", { message: "slow prompt" });
+
+        await busy.write(input, { delay: false });
+
+        expect((await busy.run.waitForExit()).exitCode).toBe(0);
+        expect(await busy.records()).toEqual(
+          expect.arrayContaining([expect.objectContaining({ method: "stop" })]),
+        );
+      });
+    },
+  );
+
+  it.for(COMPACT_TERMINAL_SIZES)(
+    "presents and resolves plugin approval in a %i×%i terminal",
+    { timeout: STARTUP_TEST_TIMEOUT_MS },
+    async ([cols, rows], { signal }) => {
+      await withFixture(
+        {
+          OPENCLAW_TUI_PTY_COLS: String(cols),
+          OPENCLAW_TUI_PTY_ROWS: String(rows),
+        },
+        async (compact) => {
+          await compact.wait("local ready", STARTUP_TIMEOUT_MS);
+          await approveWorkspaceSkill(compact, "skill approval proof", signal);
+        },
+      );
+    },
+  );
+
+  it(
+    "keeps Enter focused on model and session pickers beside a side result in a 20×18 terminal",
+    async ({ signal }) => {
+      await withFixture(
+        {
+          OPENCLAW_TUI_PTY_COLS: "20",
+          OPENCLAW_TUI_PTY_ROWS: "18",
+          OPENCLAW_TUI_PTY_PICKER_FIXTURE: "1",
+        },
+        async (picker) => {
+          await picker.wait("local ready", STARTUP_TIMEOUT_MS);
+          await picker.write("/btw picker focus proof\r", { delay: false });
+          await picker.call(signal, "pickerSideResult");
+
+          await picker.write("\u000c", { delay: false });
+          await picker.call(signal, "listModels");
+          await picker.write("\u001b[B", { delay: false });
+          await picker.write("\r", { delay: false });
+          await picker.call(signal, "patchSession", { model: "fixture-provider/fixture-model-2" });
+
+          await picker.write("\u0010", { delay: false });
+          await picker.call(signal, "listSessions", { purpose: "picker" });
+          await picker.write("\u001b[B", { delay: false });
+          await picker.write("\r", { delay: false });
+          await picker.call(signal, "loadHistory", { sessionKey: "agent:main:picker-target" });
+
+          await picker.write("picker target proof\r", { delay: false });
+          const sent = await picker.call(signal, "sendChat", { message: "picker target proof" });
+          expect(sent.payload).toMatchObject({ sessionKey: "agent:main:picker-target" });
+        },
+      );
+    },
+    STARTUP_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "recovers the visible conversation from session history after a Gateway event gap",
+    async ({ signal }) => {
+      await withFixture(undefined, async (gap) => {
+        await gap.wait("local ready", STARTUP_TIMEOUT_MS);
+        await gap.write("history gap proof\r");
+        await gap.call(signal, "gapHistoryRecovered");
+        await gap.wait("PTY_GAP_RECOVERED");
+        const gapNotice = "gateway event gap: expected 4, got 5";
+        await gap.wait(gapNotice);
+        const recoveredOutput = gap.output();
+        expect(recoveredOutput.lastIndexOf(gapNotice)).toBeGreaterThan(
+          recoveredOutput.lastIndexOf("PTY_GAP_RECOVERED"),
+        );
+
+        await gap.write("after gap recovery proof\r");
+        await gap.call(signal, "sendChat", { message: "after gap recovery proof" });
+        await gap.wait("PTY_RESPONSE: after gap recovery proof");
+      });
+    },
+    STARTUP_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "refreshes pending plugin approvals after an event gap",
+    async ({ signal }) => {
+      await fixture.write("skill approval gap proof\r");
+      await fixture.call(signal, "listPluginApprovals", { pending: true });
+      await fixture.wait("plugin approval: Apply workspace skill proposal");
+
+      await fixture.write("\x1b[A", { delay: false });
+      await fixture.write("\r");
+      await fixture.call(signal, "resolvePluginApproval", { decision: "allow-once" });
+      await fixture.wait("PTY_SKILL_APPROVAL_RESOLVED: allow-once");
+    },
     TEST_TIMEOUT_MS,
   );
 
   it(
-    "exits cleanly from /exit",
-    async () => {
-      await fixture.run.write("/exit\r", { delay: false });
+    "renders an attachment-only assistant reply without exposing its source",
+    async ({ signal }) => {
+      await fixture.write("attachment-only assistant proof\r");
+      await fixture.call(signal, "attachmentOnlyComplete");
+      await fixture.wait("Attached image");
 
-      const exit = await fixture.run.waitForExit();
-      expect(exit.exitCode).toBe(0);
+      const rendered = fixture.output();
+      expect(rendered).not.toContain("SECRET_PTY_IMAGE_BYTES");
+      expect(rendered).not.toContain("SECRET_PTY_ARTIFACT");
+      expect(rendered).not.toContain("/Users/operator/private");
     },
     TEST_TIMEOUT_MS,
+  );
+
+  // prettier-ignore
+  const terminalSafetyCases = [
+    ["renders long Unicode output and copy-safe URLs in narrow real PTY frames", () => exerciseNarrowTerminalRendering(startTuiFixture, STARTUP_TIMEOUT_MS)],
+    ["sanitizes ANSI OSC and C1 payloads across real PTY display boundaries", (signal: AbortSignal) => exerciseTerminalOutputSafety(startTuiFixture, STARTUP_TIMEOUT_MS, signal)],
+  ] as const;
+  it.for(terminalSafetyCases)(
+    "%s",
+    { timeout: STARTUP_TEST_TIMEOUT_MS },
+    async ([_name, runCase], { signal }) => runCase(signal),
+  );
+
+  it.for([
+    {
+      name: "preserves xAI account limit errors in terminal output",
+      message: "xai limit proof",
+      output: ["monthly spending limit"],
+      hidden: "Run /auth",
+    },
+    {
+      name: "renders redacted, cause-aware send failures in the real terminal loop",
+      message: "tui error redaction proof",
+      output: ["send failed: gateway down", "Authorization: Bearer"],
+      hidden: "sk-abcdefghijklmnopqrstuv",
+    },
+  ])("$name", { timeout: TEST_TIMEOUT_MS }, async ({ message, output, hidden }, { signal }) => {
+    await fixture.write(`${message}\r`);
+    await fixture.call(signal, "sendChat", { message });
+    for (const text of output) {
+      await fixture.wait(text);
+    }
+    expect(fixture.output()).not.toContain(hidden);
+  });
+
+  registerToolCardRenderingTests(startTuiFixture, STARTUP_TIMEOUT_MS, STARTUP_TEST_TIMEOUT_MS);
+
+  it.each([
+    ["authenticates a streamed prefix before the complete ordered final frame", undefined],
+    ["preserves streaming activity when Ctrl+C selects clear", "clear"],
+    ["preserves streaming activity when Ctrl+C selects warn", "warn"],
+  ] as const)(
+    "%s",
+    (_name, ctrlC) => exerciseStreamingRendering(startTuiFixture, STARTUP_TIMEOUT_MS, ctrlC),
+    STARTUP_TEST_TIMEOUT_MS,
+  );
+
+  it.for([
+    ["lists and executes slash commands through authenticated real PTY frames", "slash-commands"],
+    ["selects model and session pickers through authenticated real PTY frames", "pickers"],
+    ["updates settings through an authenticated real PTY overlay", "settings"],
+  ] as const)("%s", { timeout: STARTUP_TEST_TIMEOUT_MS }, ([_name, surface], { signal }) =>
+    exerciseTuiCommandSurface(startTuiFixture, surface, STARTUP_TIMEOUT_MS, signal),
   );
 });

@@ -1,19 +1,502 @@
-/**
- * Generated plugin model catalog discovery.
- *
- * Catalog files live under agent profiles and let provider discovery reuse plugin-owned catalogs without loading runtimes.
- */
-import { existsSync, readdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { linkSync, renameSync, unlinkSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import path from "node:path";
-import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import {
+  findNormalizedProviderValue,
+  normalizeProviderId,
+} from "@openclaw/model-catalog-core/provider-id";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { cloneEnvWithPlatformSemantics } from "../config/config-env-vars.js";
+import { resolveStateDir } from "../config/state-dir.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { hasErrnoCode } from "../infra/errno.js";
+import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
+import { resolveIdentityPathViaExistingAncestor } from "../infra/path-existence.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
+import { isProviderCatalogSourceAllowed } from "../plugins/provider-config-owner.js";
+import { withOpenClawAgentDatabaseReadOnly } from "../state/openclaw-agent-db-readonly.js";
+import type { DB as OpenClawAgentKyselyDatabase } from "../state/openclaw-agent-db.generated.js";
+import { runOpenClawAgentWriteTransaction } from "../state/openclaw-agent-db.js";
+import {
+  resolveAuthProfileDatabaseOwnerId,
+  resolveAuthProfileDatabasePath,
+} from "./auth-profiles/sqlite.js";
+import { supportsExplicitNoAuthApi } from "./model-auth-markers.js";
+import { modelTransportRoutesMatch } from "./model-compat-catalog.js";
+import { MODELS_JSON_STATE } from "./models-config-state.js";
+import type { PluginModelCatalogAuthSnapshot } from "./plugin-model-catalog-auth.js";
+import { withPluginModelCatalogWorker } from "./plugin-model-catalog-execution.js";
+import {
+  readLegacyPluginModelCatalog,
+  inspectLegacyPluginModelCatalogs,
+  decodePluginModelCatalogRelativePathPluginId,
+  recordCatalogMigrationIssue,
+  type PluginModelCatalogMigrationIssue,
+} from "./plugin-model-catalog-legacy-source.js";
+import {
+  isGeneratedPluginModelCatalog,
+  repairPluginModelCatalogTransportMetadata,
+} from "./plugin-model-catalog-repair.js";
+import {
+  PLUGIN_MODEL_CATALOG_CACHE_SCOPE,
+  PLUGIN_MODEL_CATALOG_MIGRATION_SCOPE,
+  readPluginModelCatalogEntries,
+  replacePluginModelCatalogEntriesInDatabase,
+  type PersistedPluginModelCatalog,
+  type PluginModelCatalogReplacement,
+} from "./plugin-model-catalog.kernel.js";
 
-// Generated catalog files live under each agent profile so provider model
-// discovery can reuse plugin-owned catalogs without loading plugin runtimes.
-export const PLUGIN_MODEL_CATALOG_FILE = "catalog.json";
-export const PLUGIN_MODEL_CATALOG_GENERATED_BY = "openclaw-plugin-model-catalog-v1";
+export {
+  encodePluginModelCatalogRelativePath,
+  decodePluginModelCatalogRelativePathPluginId,
+} from "./plugin-model-catalog-legacy-source.js";
+export type { PluginModelCatalogMigrationIssue } from "./plugin-model-catalog-legacy-source.js";
+
+export { isGeneratedPluginModelCatalog };
+export { PLUGIN_MODEL_CATALOG_GENERATED_BY } from "./plugin-model-catalog-repair.js";
+export type { PersistedPluginModelCatalog } from "./plugin-model-catalog.kernel.js";
+
+type PluginModelCatalogDatabase = Pick<OpenClawAgentKyselyDatabase, "cache_entries">;
+
+function pluginModelCatalogDatabaseOptions(agentDir: string) {
+  return {
+    agentId: resolveAuthProfileDatabaseOwnerId(agentDir),
+    path: resolveAuthProfileDatabasePath(agentDir),
+  };
+}
+
+function readPersistedPluginModelCatalogEntries(
+  agentDir: string,
+  scope: string,
+  pluginIds?: readonly string[],
+): PersistedPluginModelCatalog[] {
+  const result = withOpenClawAgentDatabaseReadOnly(
+    ({ db }) => readPluginModelCatalogEntries(db, scope, pluginIds),
+    pluginModelCatalogDatabaseOptions(agentDir),
+  );
+  return result.found ? result.value : [];
+}
+
+export function loadPersistedPluginModelCatalogsReadOnly(
+  agentDir: string,
+  pluginIds?: readonly string[],
+): PersistedPluginModelCatalog[] {
+  if (pluginIds?.length === 0) {
+    return [];
+  }
+  return readPersistedPluginModelCatalogEntries(
+    agentDir,
+    PLUGIN_MODEL_CATALOG_CACHE_SCOPE,
+    pluginIds,
+  );
+}
+
+export function repairPersistedPluginModelCatalogs(params: {
+  agentDir: string;
+  catalogs: readonly PersistedPluginModelCatalog[];
+}): Array<{ pluginId: string; removedModelCount: number; completedCostModelCount: number }> {
+  const repairs = params.catalogs.flatMap((catalog) => {
+    const repaired = repairPluginModelCatalogTransportMetadata(catalog.contents);
+    return repaired.contents !== catalog.contents
+      ? [
+          {
+            ...catalog,
+            repairedContents: repaired.contents,
+            removedModelCount: repaired.removedModelCount,
+            completedCostModelCount: repaired.completedCostModelCount,
+          },
+        ]
+      : [];
+  });
+  if (repairs.length === 0) {
+    return [];
+  }
+
+  const updatedAt = Date.now();
+  const applied = runOpenClawAgentWriteTransaction(
+    (database) => {
+      const kysely = getNodeSqliteKysely<PluginModelCatalogDatabase>(database.db);
+      return repairs.flatMap((repair) => {
+        const result = executeSqliteQuerySync(
+          database.db,
+          kysely
+            .updateTable("cache_entries")
+            .set({ value_json: repair.repairedContents, updated_at: updatedAt })
+            .where("scope", "=", PLUGIN_MODEL_CATALOG_CACHE_SCOPE)
+            .where("key", "=", repair.pluginId)
+            .where("value_json", "=", repair.contents),
+        );
+        return result.numAffectedRows === 1n ? [repair] : [];
+      });
+    },
+    pluginModelCatalogDatabaseOptions(params.agentDir),
+    { operationLabel: "plugin-model-catalog.repair" },
+  );
+  return applied.map(({ pluginId, removedModelCount, completedCostModelCount }) => ({
+    pluginId,
+    removedModelCount,
+    completedCostModelCount,
+  }));
+}
+
+function readPersistedPluginModelCatalogMigrationPayloads(
+  agentDir: string,
+): ReadonlyMap<string, string> {
+  return new Map(
+    readPersistedPluginModelCatalogEntries(agentDir, PLUGIN_MODEL_CATALOG_MIGRATION_SCOPE).map(
+      (catalog) => [catalog.pluginId, catalog.contents],
+    ),
+  );
+}
+
+function replacePersistedPluginModelCatalogEntries(
+  agentDir: string,
+  catalog: PersistedPluginModelCatalog,
+): boolean {
+  const migrationPayloads = new Map([[catalog.pluginId, catalog.contents]]);
+  return runOpenClawAgentWriteTransaction(
+    ({ db }) =>
+      replacePluginModelCatalogEntriesInDatabase({
+        database: db,
+        planned: migrationPayloads,
+        migrationPayloads,
+        deleteMissing: false,
+        updatedAt: Date.now(),
+      }).changed,
+    pluginModelCatalogDatabaseOptions(agentDir),
+    { operationLabel: "plugin-model-catalog.migrate" },
+  );
+}
+
+type PluginModelCatalogMigrationResult = {
+  migrated: number;
+  warnings: string[];
+  issues: PluginModelCatalogMigrationIssue[];
+};
+
+function hasCommittedExpectedPluginModelCatalogs(
+  agentDir: string,
+  expectedContents: ReadonlyMap<string, string>,
+): boolean {
+  const committed = new Map(
+    loadPersistedPluginModelCatalogsReadOnly(agentDir).map((catalog) => [
+      catalog.pluginId,
+      catalog.contents,
+    ]),
+  );
+  const migrationPayloads = readPersistedPluginModelCatalogMigrationPayloads(agentDir);
+  for (const [pluginId, contents] of expectedContents) {
+    if (committed.get(pluginId) !== contents && migrationPayloads.get(pluginId) !== contents) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasCommittedMigratedPluginModelCatalog(
+  agentDir: string,
+  pluginId: string,
+  contents: string,
+): boolean {
+  const committed = loadPersistedPluginModelCatalogsReadOnly(agentDir).find(
+    (catalog) => catalog.pluginId === pluginId,
+  );
+  return (
+    committed?.contents === contents &&
+    readPersistedPluginModelCatalogMigrationPayloads(agentDir).get(pluginId) === contents
+  );
+}
+
+function retireCommittedPluginModelCatalogMigration(params: {
+  agentDir: string;
+  pluginId: string;
+  contents: string;
+}): boolean {
+  return runOpenClawAgentWriteTransaction(
+    (database) => {
+      const kysely = getNodeSqliteKysely<PluginModelCatalogDatabase>(database.db);
+      const committed = executeSqliteQuerySync(
+        database.db,
+        kysely
+          .selectFrom("cache_entries")
+          .select(["scope", "value_json"])
+          .where("key", "=", params.pluginId)
+          .where("scope", "in", [
+            PLUGIN_MODEL_CATALOG_CACHE_SCOPE,
+            PLUGIN_MODEL_CATALOG_MIGRATION_SCOPE,
+          ]),
+      ).rows;
+      const contentsByScope = new Map(committed.map((row) => [row.scope, row.value_json]));
+      if (
+        contentsByScope.get(PLUGIN_MODEL_CATALOG_CACHE_SCOPE) !== params.contents ||
+        contentsByScope.get(PLUGIN_MODEL_CATALOG_MIGRATION_SCOPE) !== params.contents
+      ) {
+        return false;
+      }
+      executeSqliteQuerySync(
+        database.db,
+        kysely
+          .deleteFrom("cache_entries")
+          .where("scope", "=", PLUGIN_MODEL_CATALOG_MIGRATION_SCOPE)
+          .where("key", "=", params.pluginId),
+      );
+      return true;
+    },
+    pluginModelCatalogDatabaseOptions(params.agentDir),
+    { operationLabel: "plugin-model-catalog.retire-migration" },
+  );
+}
+
+function retireOrphanedPluginModelCatalogMigrations(params: {
+  agentDir: string;
+  protectedPluginIds?: ReadonlySet<string>;
+}): void {
+  for (const [pluginId, contents] of readPersistedPluginModelCatalogMigrationPayloads(
+    params.agentDir,
+  )) {
+    if (params.protectedPluginIds?.has(pluginId)) {
+      continue;
+    }
+    retireCommittedPluginModelCatalogMigration({
+      agentDir: params.agentDir,
+      pluginId,
+      contents,
+    });
+  }
+}
+
+export function migrateLegacyPluginModelCatalogs(params: {
+  agentDir: string;
+  expectedContents?: ReadonlyMap<string, string>;
+  beforeLegacyCatalogClaim?: (pathname: string) => void;
+}): PluginModelCatalogMigrationResult {
+  const agentDir = path.resolve(params.agentDir);
+  const {
+    catalogs: legacyCatalogs,
+    warnings,
+    issues,
+    protectedPluginIds: protectedMigrationPluginIds,
+    directoryError,
+  } = inspectLegacyPluginModelCatalogs(agentDir);
+  if (directoryError) {
+    if (!hasErrnoCode(directoryError, "ENOENT")) {
+      if (
+        params.expectedContents &&
+        !hasCommittedExpectedPluginModelCatalogs(agentDir, params.expectedContents)
+      ) {
+        throw new Error("Could not inspect expected legacy provider catalogs", {
+          cause: directoryError,
+        });
+      }
+      return { migrated: 0, warnings, issues };
+    }
+    if (
+      params.expectedContents &&
+      params.expectedContents.size > 0 &&
+      !hasCommittedExpectedPluginModelCatalogs(agentDir, params.expectedContents)
+    ) {
+      throw new Error("Legacy provider catalogs disappeared before migration", {
+        cause: directoryError,
+      });
+    }
+    retireOrphanedPluginModelCatalogMigrations({ agentDir });
+    return { migrated: 0, warnings: [], issues: [] };
+  }
+
+  retireOrphanedPluginModelCatalogMigrations({
+    agentDir,
+    protectedPluginIds: protectedMigrationPluginIds,
+  });
+
+  if (params.expectedContents) {
+    const observed = new Map(legacyCatalogs.map((catalog) => [catalog.pluginId, catalog.contents]));
+    for (const [pluginId, contents] of params.expectedContents) {
+      const observedContents = observed.get(pluginId);
+      if (observedContents === contents) {
+        continue;
+      }
+      if (
+        observedContents === undefined &&
+        hasCommittedExpectedPluginModelCatalogs(agentDir, new Map([[pluginId, contents]]))
+      ) {
+        continue;
+      }
+      if (observedContents !== contents) {
+        throw new Error(`Legacy provider catalog changed before migration: ${pluginId}`);
+      }
+    }
+  }
+
+  if (legacyCatalogs.length === 0) {
+    return { migrated: 0, warnings, issues };
+  }
+
+  let migrated = 0;
+  for (const catalog of legacyCatalogs) {
+    if (
+      readPersistedPluginModelCatalogMigrationPayloads(agentDir).get(catalog.pluginId) ===
+        catalog.contents &&
+      !hasCommittedMigratedPluginModelCatalog(agentDir, catalog.pluginId, catalog.contents)
+    ) {
+      recordCatalogMigrationIssue(
+        warnings,
+        issues,
+        "superseded-source",
+        catalog.pathname,
+        `Left superseded legacy provider catalog in place: ${catalog.pathname}`,
+      );
+      continue;
+    }
+    params.beforeLegacyCatalogClaim?.(catalog.pathname);
+    const claimPath = `${catalog.pathname}.doctor-importing-${process.pid}-${randomUUID()}`;
+    try {
+      renameSync(catalog.pathname, claimPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        if (
+          hasCommittedExpectedPluginModelCatalogs(
+            agentDir,
+            new Map([[catalog.pluginId, catalog.contents]]),
+          )
+        ) {
+          migrated += 1;
+        } else {
+          recordCatalogMigrationIssue(
+            warnings,
+            issues,
+            "claim-uncommitted",
+            catalog.pathname,
+            `Legacy provider catalog was claimed before its migration was committed: ${catalog.pathname}`,
+          );
+        }
+      } else {
+        let published = false;
+        try {
+          if (readLegacyPluginModelCatalog(catalog.pathname) === catalog.contents) {
+            replacePersistedPluginModelCatalogEntries(agentDir, catalog);
+            published = true;
+          }
+        } catch {}
+        recordCatalogMigrationIssue(
+          warnings,
+          issues,
+          published ? "cleanup-failed" : "import-failed",
+          catalog.pathname,
+          `Could not remove migrated legacy provider catalog: ${catalog.pathname}`,
+        );
+      }
+      continue;
+    }
+
+    try {
+      if (readLegacyPluginModelCatalog(claimPath) !== catalog.contents) {
+        throw new Error("legacy provider catalog changed before migration could claim it");
+      }
+      replacePersistedPluginModelCatalogEntries(agentDir, catalog);
+      if (!hasCommittedMigratedPluginModelCatalog(agentDir, catalog.pluginId, catalog.contents)) {
+        throw new Error("committed provider catalog changed before migration could remove it");
+      }
+      unlinkSync(claimPath);
+    } catch {
+      let retainedPath = claimPath;
+      try {
+        linkSync(claimPath, catalog.pathname);
+        retainedPath = catalog.pathname;
+        unlinkSync(claimPath);
+      } catch {}
+      recordCatalogMigrationIssue(
+        warnings,
+        issues,
+        "source-changed",
+        retainedPath,
+        `Left changed legacy provider catalog in place: ${retainedPath}`,
+      );
+      continue;
+    }
+    retireCommittedPluginModelCatalogMigration({
+      agentDir,
+      pluginId: catalog.pluginId,
+      contents: catalog.contents,
+    });
+    migrated += 1;
+  }
+  return { migrated, warnings, issues };
+}
+
+export async function replacePersistedPluginModelCatalogs(params: {
+  agentDir: string;
+  pluginCatalogWrites: Readonly<Record<string, string>>;
+  authSnapshot?: PluginModelCatalogAuthSnapshot;
+  env?: NodeJS.ProcessEnv;
+}): Promise<PluginModelCatalogReplacement> {
+  const options = {
+    ...pluginModelCatalogDatabaseOptions(params.agentDir),
+    env: cloneEnvWithPlatformSemantics(params.env ?? process.env),
+  };
+  options.path = await resolveIdentityPathViaExistingAncestor(options.path);
+  const planned = new Map<string, string>();
+  for (const [relativePath, contents] of Object.entries(params.pluginCatalogWrites)) {
+    const pluginId = decodePluginModelCatalogRelativePathPluginId(relativePath);
+    if (!pluginId) {
+      throw new Error(`Invalid generated plugin model catalog key: ${relativePath}`);
+    }
+    planned.set(pluginId, repairPluginModelCatalogTransportMetadata(contents).contents);
+  }
+  if (planned.size === 0) {
+    try {
+      await stat(options.path);
+    } catch (error) {
+      if (hasErrnoCode(error, "ENOENT")) {
+        return { changed: false, catalogs: [] };
+      }
+      throw error;
+    }
+  }
+  return await withPluginModelCatalogWorker(options, planned.size > 0, (scope) =>
+    scope.execute({
+      type: "catalog.replace",
+      input: {
+        planned: [...planned],
+        authSnapshot: params.authSnapshot,
+        env: { ...options.env, OPENCLAW_STATE_DIR: resolveStateDir(options.env) },
+      },
+    }),
+  );
+}
+
+export async function pruneRemovedProviderPluginModelCatalogs(params: {
+  agentDir: string;
+  removedProviderBaseUrls: Readonly<Record<string, string>>;
+}): Promise<boolean> {
+  if (Object.keys(params.removedProviderBaseUrls).length === 0) {
+    return false;
+  }
+  return await MODELS_JSON_STATE.writeQueue.enqueue(
+    path.join(params.agentDir, "models.json"),
+    async () => {
+      const options = pluginModelCatalogDatabaseOptions(params.agentDir);
+      options.path = await resolveIdentityPathViaExistingAncestor(options.path);
+      try {
+        await stat(options.path);
+      } catch (error) {
+        if (hasErrnoCode(error, "ENOENT")) {
+          return false;
+        }
+        throw error;
+      }
+      return await withPluginModelCatalogWorker(options, false, (scope) =>
+        scope.execute({
+          type: "catalog.pruneRemovedProviders",
+          input: { removedProviderBaseUrls: { ...params.removedProviderBaseUrls } },
+        }),
+      );
+    },
+  );
+}
 
 export type PluginModelCatalogMetadataSnapshot = Pick<PluginMetadataSnapshot, "owners"> & {
+  manifestRegistry?: Pick<PluginMetadataSnapshot["manifestRegistry"], "plugins">;
   index?: {
     plugins: ReadonlyArray<{
       enabled: boolean;
@@ -23,93 +506,10 @@ export type PluginModelCatalogMetadataSnapshot = Pick<PluginMetadataSnapshot, "o
   normalizePluginId?: (pluginId: string) => string;
 };
 
-type PluginModelCatalogFile = {
-  path: string;
-  pluginId: string;
-  relativePath: string;
-};
-
-/** Encodes the profile-relative path for a plugin-owned generated model catalog. */
-export function encodePluginModelCatalogRelativePath(pluginId: string): string {
-  return `plugins/${encodeURIComponent(pluginId)}/${PLUGIN_MODEL_CATALOG_FILE}`;
-}
-
-/** Returns true only for canonical profile-relative generated catalog paths. */
-export function isPluginModelCatalogRelativePath(relativePath: string): boolean {
-  const parts = relativePath.split(/[\\/]/);
-  return (
-    !path.isAbsolute(relativePath) &&
-    parts.length === 3 &&
-    parts[0] === "plugins" &&
-    parts[1] !== "" &&
-    parts[1] !== "." &&
-    parts[1] !== ".." &&
-    parts[2] === PLUGIN_MODEL_CATALOG_FILE
-  );
-}
-
-/** Decodes the plugin id from a canonical generated catalog path. */
-export function decodePluginModelCatalogRelativePathPluginId(
-  relativePath: string,
-): string | undefined {
-  if (!isPluginModelCatalogRelativePath(relativePath)) {
-    return undefined;
-  }
-  const encodedPluginId = relativePath.split(/[\\/]/)[1];
-  try {
-    return decodeURIComponent(encodedPluginId);
-  } catch {
-    return undefined;
-  }
-}
-
-/** Lists deterministic generated catalog paths present in an agent profile. */
-export function listPluginModelCatalogRelativePaths(agentDir: string): string[] {
-  const pluginsDir = path.join(agentDir, "plugins");
-  let pluginDirs: Array<import("node:fs").Dirent>;
-  try {
-    pluginDirs = readdirSync(pluginsDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return pluginDirs
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join("plugins", entry.name, PLUGIN_MODEL_CATALOG_FILE))
-    .filter(isPluginModelCatalogRelativePath)
-    .toSorted((left, right) => left.localeCompare(right));
-}
-
-/** Lists existing generated catalog files with decoded plugin ownership. */
-export function listPluginModelCatalogFiles(agentDir: string): PluginModelCatalogFile[] {
-  return listPluginModelCatalogRelativePaths(agentDir)
-    .map((relativePath) => {
-      const pluginId = decodePluginModelCatalogRelativePathPluginId(relativePath);
-      return pluginId
-        ? {
-            path: path.join(agentDir, relativePath),
-            pluginId,
-            relativePath,
-          }
-        : undefined;
-    })
-    .filter((entry): entry is PluginModelCatalogFile => entry !== undefined)
-    .filter((entry) => existsSync(entry.path));
-}
-
-/** Detects model catalogs generated by OpenClaw rather than user-authored JSON. */
-export function isGeneratedPluginModelCatalog(value: unknown): boolean {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    (value as { generatedBy?: unknown }).generatedBy === PLUGIN_MODEL_CATALOG_GENERATED_BY
-  );
-}
-
-/** Resolves the sole enabled plugin that owns a provider's model catalog. */
 export function resolvePluginModelCatalogOwnerPluginId(params: {
   providerId: string;
   pluginMetadataSnapshot?: PluginModelCatalogMetadataSnapshot;
+  includeCliBackends?: boolean;
 }): string | undefined {
   const snapshot = params.pluginMetadataSnapshot;
   const owners = snapshot?.owners;
@@ -121,7 +521,8 @@ export function resolvePluginModelCatalogOwnerPluginId(params: {
     owners.modelCatalogProviders.get(providerId),
     owners.providers.get(providerId),
     owners.setupProviders.get(providerId),
-  ].find((entry): entry is readonly string[] => Array.isArray(entry) && entry.length > 0);
+    params.includeCliBackends ? owners.cliBackends.get(providerId) : undefined,
+  ].find((entry): entry is readonly string[] => Boolean(entry?.length));
   const pluginId = candidates?.length === 1 ? candidates[0] : undefined;
   if (!pluginId) {
     return undefined;
@@ -137,9 +538,10 @@ export function resolvePluginModelCatalogOwnerPluginId(params: {
     : undefined;
 }
 
-/** Keeps generated catalog providers only when the catalog plugin still owns them. */
 export function filterGeneratedPluginModelCatalogProviders<T>(params: {
   catalogPluginId?: string;
+  isProviderAvailable?: (providerId: string) => boolean;
+  config?: OpenClawConfig;
   parsedCatalog?: unknown;
   pluginMetadataSnapshot?: PluginModelCatalogMetadataSnapshot;
   providers: Record<string, T>;
@@ -151,13 +553,44 @@ export function filterGeneratedPluginModelCatalogProviders<T>(params: {
   ) {
     return {};
   }
-  return Object.fromEntries(
-    Object.entries(params.providers).filter(([providerId]) => {
-      return (
+  const plugin = params.pluginMetadataSnapshot.manifestRegistry?.plugins.find(
+    (candidate) => candidate.id === params.catalogPluginId,
+  );
+  const providers = Object.fromEntries(
+    Object.entries(params.providers).filter(
+      ([providerId, provider]) =>
         resolvePluginModelCatalogOwnerPluginId({
           providerId,
           pluginMetadataSnapshot: params.pluginMetadataSnapshot,
-        }) === params.catalogPluginId
+          includeCliBackends: true,
+        }) === params.catalogPluginId &&
+        isProviderCatalogSourceAllowed({
+          provider: providerId,
+          config: params.config,
+          plugin,
+          sourceBaseUrl: asOptionalRecord(provider)?.baseUrl,
+        }),
+    ),
+  );
+  if (
+    plugin?.activation?.onStartup !== false ||
+    !params.isProviderAvailable ||
+    Object.keys(providers).some(params.isProviderAvailable)
+  ) {
+    return providers;
+  }
+  return Object.fromEntries(
+    Object.entries(providers).filter(([id, source]) => {
+      const configured = findNormalizedProviderValue(params.config?.models?.providers, id);
+      const route = asOptionalRecord(source);
+      const target = findNormalizedProviderValue(plugin.modelCatalog?.aliases, id)?.provider ?? id;
+      return (
+        configured?.auth === "none" &&
+        findNormalizedProviderValue(plugin.modelCatalog?.providers, target)?.authScope !==
+          "plugin" &&
+        typeof route?.api === "string" &&
+        supportsExplicitNoAuthApi(route.api) &&
+        modelTransportRoutesMatch(route, configured)
       );
     }),
   );

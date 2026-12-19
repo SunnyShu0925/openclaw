@@ -1,10 +1,8 @@
-// Mattermost plugin module implements doctor contract behavior.
-import { createLegacyPrivateNetworkDoctorContract } from "openclaw/plugin-sdk/ssrf-runtime";
+import { defineChannelAliasMigration } from "openclaw/plugin-sdk/runtime-doctor-migrations";
 
-const contract = createLegacyPrivateNetworkDoctorContract({
-  channelKey: "mattermost",
-});
-
-export const legacyConfigRules = contract.legacyConfigRules;
-
-export const normalizeCompatibilityConfig = contract.normalizeCompatibilityConfig;
+export const { legacyConfigRules, normalizeChannelConfig: normalizeCompatibilityConfig } =
+  defineChannelAliasMigration({
+    channelId: "mattermost",
+    streaming: { defaultMode: "partial" },
+    accountStreamingReplacesRoot: true,
+  });

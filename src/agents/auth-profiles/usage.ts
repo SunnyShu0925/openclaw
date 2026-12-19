@@ -1,125 +1,206 @@
-/**
- * Auth profile usage accounting and cooldown mutation.
- * Records failures under the store lock, applies WHAM usage probes for OpenAI
- * OAuth profiles, and exposes display helpers for unavailable profiles.
- */
+import { isDeepStrictEqual } from "node:util";
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import {
   asDateTimestampMs,
   isFutureDateTimestampMs,
-  positiveSecondsToSafeMilliseconds,
-  resolveExpiresAtMsFromDurationMs,
-  resolveExpiresAtMsFromEpochSeconds,
 } from "@openclaw/normalization-core/number-coercion";
+import { asNonArrayRecord } from "@openclaw/normalization-core/record-coerce";
+import { omitNullRequestHeaders } from "../../../packages/llm-core/src/utils/request-headers.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import { cancelUnreadResponseBody } from "../../infra/http-body.js";
+import { sqlitePrimaryResultCode } from "../../infra/sqlite-error-diagnostics.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import {
+  decodeOpenAICodexJwtPayload,
+  resolveOpenAICodexAuthIdentity,
+} from "../../plugin-sdk/provider-openai-chatgpt-auth.js";
+import { resolveProviderManagesOwnAvailability } from "../../plugins/provider-availability-policy.js";
+import { isUserModelAuthProfileId } from "../../state/user-model-account-id.js";
+import { fingerprintResolvedProviderAuth } from "../execution-auth-binding.js";
+import { hasSharedRateLimitEvidence } from "../failover/retry-evidence.js";
+import type { FailoverSignal } from "../failover/signal.js";
+import { resolveProviderModelAuthPolicy } from "../model-auth-policy.js";
 import { readProviderJsonResponse } from "../provider-http-errors.js";
 import { resolveProviderRequestHeaders } from "../provider-request-config.js";
-import { notifyAuthProfileFailureHook, setAuthProfileFailureHook } from "./failure-hook.js";
-import { logAuthProfileFailureStateChange } from "./state-observation.js";
-
-const authProfileUsageLog = createSubsystemLogger("agent/embedded");
-import { saveAuthProfileStore, updateAuthProfileStoreWithLock } from "./store.js";
+import { persistInlineAuthFailure } from "./inline-usage.js";
+import { isSettledOAuthRefreshFailure } from "./oauth-refresh-failure.js";
+import { resolveAuthProfileOrder } from "./order.js";
+import { resolveSharedAuthStorePath } from "./path-resolve.js";
+import { serializeAuthProfileCredential } from "./persisted-credential.js";
+import { preparePersonalAuthProfileUsage } from "./personal-usage.js";
+import { resolveAuthProfileDatabasePath } from "./sqlite.js";
+import { logDroppedAuthProfileBookkeeping } from "./state-observation.js";
+import {
+  loadAuthProfileStoreWithoutExternalProfilesAsync,
+  resolvePersistedAuthProfileOwnerAgentDirAsync,
+  updateAuthProfileStoreWithLock,
+} from "./store-runtime.js";
+import { applyScopedAuthReadThrough } from "./store.js";
 import type {
   AuthProfileBlockedSource,
   AuthProfileCredential,
   AuthProfileFailureReason,
   AuthProfileStore,
+  OAuthCredential,
   ProfileUsageStats,
 } from "./types.js";
+import { runAuthProfileUsage } from "./usage-lifecycle.js";
 import {
+  isSameWhamCredential,
+  reconcileWhamBlock,
+  resolveActiveWindowUntil,
+  type WhamCooldownProbeResult,
+} from "./usage-reduction.js";
+import {
+  hasPermanentSignInFailure,
   isActiveUnusableWindow,
   isAuthCooldownBypassedForProvider,
-  isModelScopedCooldownReason,
-  resolveProfileUnusableUntil,
+  isBlockedWindowActiveForModel,
+  isCooldownScopedToDifferentModel,
+  projectVerifiedModelCooldownRecovery,
+  releaseModelCooldown,
+  resolveInlineProviderApiKeyUsageId,
 } from "./usage-state.js";
+import {
+  classifyWhamUsage,
+  WHAM_PROBE_FAILURE_COOLDOWN_MS,
+  whamUsageSchema,
+} from "./usage-wham.js";
+import { withAuthProfileUsage } from "./usage-write.js";
+
+const authProfileUsageLog = createSubsystemLogger("agent/embedded");
 export {
   clearExpiredCooldowns,
   getSoonestCooldownExpiry,
   isProfileInCooldown,
-  resolveProfileUnusableUntil,
+  resolveInlineProviderApiKeyUsageId,
+  resolveProfilesUnavailableReason,
+  resolveProfileUnusableUntilForDisplay,
 } from "./usage-state.js";
 
-const authProfileUsageDeps = {
-  saveAuthProfileStore,
-  updateAuthProfileStoreWithLock,
-};
-
-export { setAuthProfileFailureHook };
-
-/** Test-only dependency injection for usage persistence hooks. */
-export const testing = {
-  setDepsForTest(
-    overrides: Partial<{
-      saveAuthProfileStore: typeof saveAuthProfileStore;
-      updateAuthProfileStoreWithLock: typeof updateAuthProfileStoreWithLock;
-    }> | null,
-  ) {
-    authProfileUsageDeps.saveAuthProfileStore =
-      overrides?.saveAuthProfileStore ?? saveAuthProfileStore;
-    authProfileUsageDeps.updateAuthProfileStoreWithLock =
-      overrides?.updateAuthProfileStoreWithLock ?? updateAuthProfileStoreWithLock;
+const testing = {
+  resetWhamReprobeStateForTest() {
+    whamReprobesInFlight.clear();
   },
 };
+if (process.env.VITEST || process.env.NODE_ENV === "test") {
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("openclaw.authProfileUsageTestApi")] =
+    testing;
+}
 
-const FAILURE_REASON_PRIORITY: AuthProfileFailureReason[] = [
-  "auth_permanent",
-  "auth",
-  "billing",
-  "format",
-  "model_not_found",
-  "overloaded",
-  "timeout",
-  "rate_limit",
-  "empty_response",
-  "no_error_details",
-  "unclassified",
-  "unknown",
-];
-const FAILURE_REASON_SET = new Set<AuthProfileFailureReason>(FAILURE_REASON_PRIORITY);
-const FAILURE_REASON_ORDER = new Map<AuthProfileFailureReason, number>(
-  FAILURE_REASON_PRIORITY.map((reason, index) => [reason, index]),
-);
+async function updateOwnedAuthProfileUsage(
+  store: AuthProfileStore,
+  profileId: string,
+  update: Parameters<typeof updateAuthProfileStoreWithLock>[0],
+) {
+  let changed = false;
+  const updated = await updateAuthProfileStoreWithLock({
+    ...update,
+    profileId,
+    agentDir: await resolvePersistedAuthProfileOwnerAgentDirAsync({
+      agentDir: update.agentDir,
+      profileId,
+    }),
+    updater: (freshStore) => {
+      changed = update.updater(freshStore);
+      return changed;
+    },
+  });
+  const usage = changed ? updated?.usageStats?.[profileId] : undefined;
+  if (usage) {
+    store.usageStats = { ...store.usageStats, [profileId]: usage };
+  }
+  return updated;
+}
+
+export function prepareAuthProfileModelProbe(params: {
+  store: AuthProfileStore;
+  profileId: string;
+  modelId: string;
+  agentDir?: string;
+}) {
+  const { store, profileId, modelId, agentDir } = params;
+  const stats = store.usageStats?.[profileId];
+  const recovered = projectVerifiedModelCooldownRecovery(stats, modelId);
+  const profile = store.profiles[profileId];
+  const fingerprint = (apiKey?: string) =>
+    fingerprintResolvedProviderAuth({ mode: "token", source: profileId, apiKey });
+  const saved = fingerprint(
+    profile?.type === "oauth"
+      ? profile.access
+      : profile?.type === "token"
+        ? profile.token
+        : undefined,
+  );
+  const binding = {
+    matchesBearer: (sent: string) => saved !== undefined && fingerprint(sent) === saved,
+    async recordSharedLimit({ message, retryAfterMs }: FailoverSignal) {
+      if (retryAfterMs && hasSharedRateLimitEvidence(message)) {
+        await markAuthProfileFailure({ ...params, reason: "rate_limit", message, retryAfterMs });
+      }
+    },
+  };
+  if (!recovered || !profile) {
+    return { ...binding, authStore: store };
+  }
+  const credential = serializeAuthProfileCredential(profile);
+  return {
+    ...binding,
+    authStore: { ...store, usageStats: { ...store.usageStats, [profileId]: recovered } },
+    async settle() {
+      const updated = await updateOwnedAuthProfileUsage(store, profileId, {
+        agentDir,
+        updater(current) {
+          if (
+            !isDeepStrictEqual(current.profiles[profileId], credential) ||
+            !isDeepStrictEqual(current.usageStats?.[profileId], stats)
+          ) {
+            throw new Error("The checked account or its cooldown changed during the check.");
+          }
+          current.usageStats = { ...current.usageStats, [profileId]: recovered };
+          return true;
+        },
+      });
+      if (!updated) {
+        throw new Error("Could not save the checked account's recovery.");
+      }
+    },
+  };
+}
 
 const WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const WHAM_TIMEOUT_MS = 3_000;
-const WHAM_BURST_COOLDOWN_MS = 15_000;
-const WHAM_PROBE_FAILURE_COOLDOWN_MS = 30_000;
 const WHAM_HTTP_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
 const WHAM_TOKEN_EXPIRED_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const WHAM_DEAD_ACCOUNT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const WHAM_HALF_OPEN_REPROBE_INTERVAL_MS = 5 * 60 * 1000;
+type WhamReprobeResult = { requiresAuthPreparation: true } | undefined;
 
-type WhamUsageWindow = {
-  limit_window_seconds?: number;
-  used_percent?: number;
-  reset_at?: number;
-  reset_after_seconds?: number;
-};
+const whamReprobesInFlight = new Map<string, Promise<WhamReprobeResult>>();
 
-type WhamUsageResponse = {
-  rate_limit?: {
-    limit_reached?: boolean;
-    primary_window?: WhamUsageWindow;
-    secondary_window?: WhamUsageWindow;
-  };
-};
-
-type WhamCooldownProbeResult = {
-  cooldownMs: number;
-  reason: string;
-  blockedUntil?: number;
-  blockedSource?: AuthProfileBlockedSource;
-};
+function isWhamOAuthProfile(
+  profile: AuthProfileCredential | undefined,
+): profile is OAuthCredential {
+  return (
+    profile?.type === "oauth" &&
+    Boolean(profile.access) &&
+    normalizeProviderId(profile.provider) === "openai" &&
+    resolveProviderModelAuthPolicy({
+      provider: profile.provider,
+      mode: profile.type,
+      authFlow: profile.authFlow,
+    }).authRequirement === "subscription"
+  );
+}
 
 function shouldProbeWhamForFailure(
   profile: AuthProfileCredential | undefined,
   reason: AuthProfileFailureReason,
-): boolean {
-  const normalizedProvider = normalizeProviderId(profile?.provider ?? "");
+): profile is OAuthCredential {
   return (
-    profile?.type === "oauth" &&
-    Boolean(profile.access) &&
-    normalizedProvider === "openai" &&
+    isWhamOAuthProfile(profile) &&
+    isFutureDateTimestampMs(profile.expires) &&
     (reason === "rate_limit" ||
       reason === "empty_response" ||
       reason === "no_error_details" ||
@@ -128,122 +209,10 @@ function shouldProbeWhamForFailure(
   );
 }
 
-function isSameWhamCredential(
-  expected: AuthProfileCredential,
-  current: AuthProfileCredential | undefined,
-): boolean {
-  return (
-    expected.type === "oauth" &&
-    current?.type === "oauth" &&
-    normalizeProviderId(expected.provider) === normalizeProviderId(current.provider) &&
-    expected.access === current.access &&
-    expected.accountId === current.accountId
-  );
-}
-
-function resolveActiveWindowUntil(value: unknown, now: number): number {
-  const timestampMs = asDateTimestampMs(value);
-  return timestampMs !== undefined && timestampMs > now ? timestampMs : 0;
-}
-
-function resolveUsageWindowUntil(now: number, durationMs: number): number {
-  if (!Number.isFinite(durationMs) || durationMs <= 0) {
-    return now;
-  }
-  return (
-    resolveExpiresAtMsFromDurationMs(Math.max(1, Math.floor(durationMs)), { nowMs: now }) ?? now
-  );
-}
-
-function resolveWhamResetMs(window: WhamUsageWindow | undefined, now: number): number | null {
-  if (!window) {
-    return null;
-  }
-  if (
-    typeof window.reset_after_seconds === "number" &&
-    Number.isFinite(window.reset_after_seconds) &&
-    window.reset_after_seconds > 0
-  ) {
-    return positiveSecondsToSafeMilliseconds(window.reset_after_seconds) ?? null;
-  }
-  if (
-    typeof window.reset_at === "number" &&
-    Number.isFinite(window.reset_at) &&
-    window.reset_at > 0
-  ) {
-    const resetAtMs = resolveExpiresAtMsFromEpochSeconds(window.reset_at);
-    return resetAtMs === undefined ? null : Math.max(0, resetAtMs - now);
-  }
-  return null;
-}
-
-function isWhamWindowExhausted(window: WhamUsageWindow | undefined): boolean {
-  return Boolean(
-    window &&
-    typeof window.used_percent === "number" &&
-    Number.isFinite(window.used_percent) &&
-    window.used_percent >= 100,
-  );
-}
-
-function applyWhamCooldownResult(params: {
-  existing: ProfileUsageStats;
-  computed: ProfileUsageStats;
-  now: number;
-  whamResult: WhamCooldownProbeResult;
-}): ProfileUsageStats {
-  const existingCooldownUntil = params.existing.cooldownUntil;
-  const existingBlockedUntil = params.existing.blockedUntil;
-  const existingActiveCooldownUntil =
-    typeof existingCooldownUntil === "number" &&
-    Number.isFinite(existingCooldownUntil) &&
-    existingCooldownUntil > params.now
-      ? existingCooldownUntil
-      : 0;
-  const existingActiveBlockedUntil =
-    typeof existingBlockedUntil === "number" &&
-    Number.isFinite(existingBlockedUntil) &&
-    existingBlockedUntil > params.now
-      ? existingBlockedUntil
-      : 0;
-  if (params.whamResult.blockedUntil) {
-    return {
-      ...params.computed,
-      blockedUntil: Math.max(existingActiveBlockedUntil, params.whamResult.blockedUntil),
-      blockedReason: "subscription_limit",
-      blockedSource: params.whamResult.blockedSource ?? "wham",
-      blockedModel: undefined,
-      cooldownUntil: undefined,
-      cooldownReason: undefined,
-      cooldownModel: undefined,
-    };
-  }
-  return {
-    ...params.computed,
-    cooldownUntil: Math.max(
-      existingActiveCooldownUntil,
-      resolveUsageWindowUntil(params.now, params.whamResult.cooldownMs),
-    ),
-  };
-}
-
-async function cancelUnreadResponseBody(response: Response): Promise<void> {
-  if (!response.bodyUsed) {
-    await response.body?.cancel().catch(() => undefined);
-  }
-}
-
 async function probeWhamForCooldown(
-  store: AuthProfileStore,
+  profile: OAuthCredential,
   profileId: string,
-): Promise<WhamCooldownProbeResult | null> {
-  const profile = store.profiles[profileId];
-  if (profile?.type !== "oauth" || !profile.access) {
-    return null;
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), WHAM_TIMEOUT_MS);
+): Promise<WhamCooldownProbeResult> {
   try {
     const version = process.env.OPENCLAW_VERSION?.trim();
     const defaultHeaders: Record<string, string> = {
@@ -267,639 +236,368 @@ async function probeWhamForCooldown(
 
     const res = await fetch(WHAM_USAGE_URL, {
       method: "GET",
-      headers,
-      signal: controller.signal,
+      headers: omitNullRequestHeaders(headers),
+      signal: AbortSignal.timeout(WHAM_TIMEOUT_MS),
     });
 
     if (!res.ok) {
       await cancelUnreadResponseBody(res);
-      if (res.status === 401) {
-        return { cooldownMs: WHAM_TOKEN_EXPIRED_COOLDOWN_MS, reason: "wham_token_expired" };
+      if (res.status === 401 || res.status === 403) {
+        const tokenExpired = res.status === 401;
+        const result: WhamCooldownProbeResult = {
+          cooldownMs: tokenExpired ? WHAM_TOKEN_EXPIRED_COOLDOWN_MS : WHAM_DEAD_ACCOUNT_COOLDOWN_MS,
+          cooldownClassification: tokenExpired ? "wham_token_expired" : "wham_account_dead",
+        };
+        authProfileUsageLog.warn("WHAM check classified auth profile unavailable", {
+          event: "auth_profile_wham_auth_classification",
+          profileId,
+          status: res.status,
+          cooldownClassification: result.cooldownClassification,
+          cooldownMs: result.cooldownMs,
+          tags: ["auth_profiles", "provider_probe"],
+        });
+        return result;
       }
-      if (res.status === 403) {
-        return { cooldownMs: WHAM_DEAD_ACCOUNT_COOLDOWN_MS, reason: "wham_account_dead" };
+      return { cooldownMs: WHAM_HTTP_ERROR_COOLDOWN_MS };
+    }
+
+    const parsed = whamUsageSchema.safeParse(
+      await readProviderJsonResponse<unknown>(res, "WHAM usage check"),
+    );
+    if (!parsed.success) {
+      return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS };
+    }
+    const usage = parsed.data;
+    if (usage.account_id != null || usage.user_id != null) {
+      const identity = asNonArrayRecord(
+        decodeOpenAICodexJwtPayload(profile.idToken ?? profile.access)?.[
+          "https://api.openai.com/auth"
+        ],
+      );
+      const accountId = profile.accountId ?? resolveOpenAICodexAuthIdentity(profile).accountId;
+      if (
+        (usage.account_id != null && usage.account_id !== accountId) ||
+        (usage.user_id != null && usage.user_id !== (identity.chatgpt_user_id ?? identity.user_id))
+      ) {
+        return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS };
       }
-      return { cooldownMs: WHAM_HTTP_ERROR_COOLDOWN_MS, reason: "wham_http_error" };
     }
-
-    const data = await readProviderJsonResponse<WhamUsageResponse>(res, "WHAM usage probe");
-    if (!data.rate_limit) {
-      return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS, reason: "wham_probe_failed" };
-    }
-
-    if (data.rate_limit.limit_reached === false) {
-      return { cooldownMs: WHAM_BURST_COOLDOWN_MS, reason: "wham_burst_contention" };
-    }
-
-    const now = Date.now();
-    const primaryResetMs = resolveWhamResetMs(data.rate_limit.primary_window, now);
-    const secondaryResetMs = resolveWhamResetMs(data.rate_limit.secondary_window, now);
-
-    if (!data.rate_limit.secondary_window) {
-      if (primaryResetMs === null) {
-        return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS, reason: "wham_probe_failed" };
-      }
-      return {
-        cooldownMs: WHAM_BURST_COOLDOWN_MS,
-        blockedUntil: resolveUsageWindowUntil(now, primaryResetMs),
-        blockedSource: "wham",
-        reason: "wham_personal_rolling",
-      };
-    }
-
-    if (isWhamWindowExhausted(data.rate_limit.secondary_window)) {
-      if (secondaryResetMs === null) {
-        return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS, reason: "wham_probe_failed" };
-      }
-      return {
-        cooldownMs: WHAM_BURST_COOLDOWN_MS,
-        blockedUntil: resolveUsageWindowUntil(now, secondaryResetMs),
-        blockedSource: "wham",
-        reason: "wham_team_weekly",
-      };
-    }
-
-    if (isWhamWindowExhausted(data.rate_limit.primary_window)) {
-      if (primaryResetMs === null) {
-        return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS, reason: "wham_probe_failed" };
-      }
-      return {
-        cooldownMs: WHAM_BURST_COOLDOWN_MS,
-        blockedUntil: resolveUsageWindowUntil(now, primaryResetMs),
-        blockedSource: "wham",
-        reason: "wham_team_rolling",
-      };
-    }
-
-    return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS, reason: "wham_probe_failed" };
+    const result = classifyWhamUsage(usage, Date.now());
+    return result.available && (!usage.account_id || !usage.user_id)
+      ? { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS }
+      : result;
   } catch {
-    return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS, reason: "wham_probe_failed" };
-  } finally {
-    clearTimeout(timeout);
+    return { cooldownMs: WHAM_PROBE_FAILURE_COOLDOWN_MS };
   }
 }
 
-/**
- * Infer the most likely reason all candidate profiles are currently unavailable.
- *
- * We prefer explicit active `disabledReason` values (for example billing/auth)
- * over generic cooldown buckets, then fall back to failure-count signals.
- */
-export function resolveProfilesUnavailableReason(params: {
+function shouldHalfOpenProbeWhamBlock(params: {
+  store: AuthProfileStore;
+  profileId: string;
+  forModel?: string;
+  now: number;
+}): boolean {
+  const profile = params.store.profiles[params.profileId];
+  const stats = params.store.usageStats?.[params.profileId];
+  if (
+    !stats ||
+    stats.blockedReason !== "subscription_limit" ||
+    !isBlockedWindowActiveForModel(stats, params.now, params.forModel) ||
+    (isActiveUnusableWindow(stats.cooldownUntil, params.now) &&
+      !isCooldownScopedToDifferentModel(stats, params.forModel) &&
+      !(
+        stats.cooldownReason === "rate_limit" &&
+        isBlockedWindowActiveForModel(stats, params.now, stats.cooldownModel ?? null)
+      )) ||
+    isActiveUnusableWindow(stats.disabledUntil, params.now) ||
+    !isWhamOAuthProfile(profile)
+  ) {
+    return false;
+  }
+  const sinceLastProbeMs = params.now - (stats.lastProbeAt ?? 0);
+  return sinceLastProbeMs >= WHAM_HALF_OPEN_REPROBE_INTERVAL_MS;
+}
+
+async function runWhamHalfOpenReprobe(params: {
+  store: AuthProfileStore;
+  profileId: string;
+  agentDir?: string;
+  cfg?: OpenClawConfig;
+  forModel?: string;
+  expectedProfile: OAuthCredential;
+  startedAt: number;
+}): Promise<WhamReprobeResult> {
+  let expectedProfile = params.expectedProfile;
+  if (!isFutureDateTimestampMs(expectedProfile.expires)) {
+    const { resolveApiKeyForProfile } = await import("./oauth.js");
+    const resolved = await resolveApiKeyForProfile({
+      store: params.store,
+      profileId: params.profileId,
+      agentDir: params.agentDir,
+      cfg: params.cfg,
+      allowProfileFallback: false,
+    });
+    if (!shouldProbeWhamForFailure(resolved?.credential, "rate_limit")) {
+      return { requiresAuthPreparation: true };
+    }
+    expectedProfile = resolved.credential;
+  }
+  let didClaim = false;
+  const claimed = await updateOwnedAuthProfileUsage(params.store, params.profileId, {
+    agentDir: params.agentDir,
+    updater: (freshStore) => {
+      const currentProfile = freshStore.profiles[params.profileId];
+      const currentStats = freshStore.usageStats?.[params.profileId];
+      if (
+        !currentStats ||
+        !isSameWhamCredential(expectedProfile, currentProfile) ||
+        !shouldProbeWhamForFailure(currentProfile, "rate_limit") ||
+        !shouldHalfOpenProbeWhamBlock({
+          store: freshStore,
+          profileId: params.profileId,
+          forModel: params.forModel,
+          now: params.startedAt,
+        })
+      ) {
+        return false;
+      }
+      currentStats.lastProbeAt = params.startedAt;
+      didClaim = true;
+      return true;
+    },
+  });
+  if (claimed === null) {
+    logDroppedAuthProfileBookkeeping("wham_half_open_claim", params.profileId);
+  }
+  const claimedStats = claimed?.usageStats?.[params.profileId];
+  if (!didClaim || !claimedStats) {
+    return undefined;
+  }
+  const result = await probeWhamForCooldown(expectedProfile, params.profileId);
+  if (!result.available && !result.blockedUntil) {
+    return undefined;
+  }
+  const updated = await updateOwnedAuthProfileUsage(params.store, params.profileId, {
+    agentDir: params.agentDir,
+    updater: (freshStore) => {
+      const currentProfile = freshStore.profiles[params.profileId];
+      const currentStats = freshStore.usageStats?.[params.profileId];
+      if (
+        !currentStats ||
+        currentStats.blockedReason !== "subscription_limit" ||
+        !isSameWhamCredential(expectedProfile, currentProfile)
+      ) {
+        return false;
+      }
+      Object.assign(currentStats, reconcileWhamBlock(currentStats, result, params.startedAt));
+      return true;
+    },
+  });
+  if (updated === null) {
+    logDroppedAuthProfileBookkeeping("wham_half_open_reprobe", params.profileId);
+  }
+  return undefined;
+}
+
+export async function maybeReprobeWhamBlockedProfiles(params: {
   store: AuthProfileStore;
   profileIds: string[];
-  now?: number;
-}): AuthProfileFailureReason | null {
-  const now = params.now ?? Date.now();
-  const scores = new Map<AuthProfileFailureReason, number>();
-  const addScore = (reason: AuthProfileFailureReason, value: number) => {
-    if (!FAILURE_REASON_SET.has(reason) || value <= 0 || !Number.isFinite(value)) {
-      return;
-    }
-    scores.set(reason, (scores.get(reason) ?? 0) + value);
-  };
-
-  for (const profileId of params.profileIds) {
-    const stats = params.store.usageStats?.[profileId];
-    if (!stats) {
-      continue;
-    }
-
-    const disabledActive = isActiveUnusableWindow(stats.disabledUntil, now);
-    if (disabledActive && stats.disabledReason && FAILURE_REASON_SET.has(stats.disabledReason)) {
-      // Disabled reasons are explicit and high-signal; weight heavily.
-      addScore(stats.disabledReason, 1_000);
-      continue;
-    }
-
-    if (isActiveUnusableWindow(stats.blockedUntil, now)) {
-      addScore("rate_limit", 1_000);
-      continue;
-    }
-
-    const cooldownActive = isActiveUnusableWindow(stats.cooldownUntil, now);
-    if (!cooldownActive) {
-      continue;
-    }
-
-    let recordedReason = false;
-    for (const [rawReason, rawCount] of Object.entries(stats.failureCounts ?? {})) {
-      const reason = rawReason as AuthProfileFailureReason;
-      const count = typeof rawCount === "number" ? rawCount : 0;
-      if (!FAILURE_REASON_SET.has(reason) || count <= 0) {
-        continue;
-      }
-      addScore(reason, count);
-      recordedReason = true;
-    }
-    if (!recordedReason) {
-      // No failure counts recorded for this cooldown window. Previously this
-      // defaulted to "rate_limit", which caused false "rate limit reached"
-      // warnings when the actual reason was unknown (e.g. transient network
-      // blip or server error without a classified failure count).
-      addScore("unknown", 1);
-    }
-  }
-
-  if (scores.size === 0) {
-    return null;
-  }
-
-  let best: AuthProfileFailureReason | null = null;
-  let bestScore = -1;
-  let bestPriority = Number.MAX_SAFE_INTEGER;
-  for (const reason of FAILURE_REASON_PRIORITY) {
-    const score = scores.get(reason);
-    if (typeof score !== "number") {
-      continue;
-    }
-    const priority = FAILURE_REASON_ORDER.get(reason) ?? Number.MAX_SAFE_INTEGER;
-    if (score > bestScore || (score === bestScore && priority < bestPriority)) {
-      best = reason;
-      bestScore = score;
-      bestPriority = priority;
-    }
-  }
-  return best;
-}
-
-/** Returns the regular transient-failure cooldown duration for an error count. */
-export function calculateAuthProfileCooldownMs(errorCount: number): number {
-  const normalized = Math.max(1, errorCount);
-  if (normalized <= 1) {
-    return 30_000; // 30 seconds
-  }
-  if (normalized <= 2) {
-    return 60_000; // 1 minute
-  }
-  return 5 * 60_000; // 5 minutes max
-}
-
-type ResolvedAuthCooldownConfig = {
-  billingBackoffMs: number;
-  billingMaxMs: number;
-  authPermanentBackoffMs: number;
-  authPermanentMaxMs: number;
-  failureWindowMs: number;
-};
-
-type DisabledFailureReason = Extract<AuthProfileFailureReason, "billing" | "auth_permanent">;
-
-type DisabledFailureBackoffPolicy = {
-  baseMs: (cfg: ResolvedAuthCooldownConfig) => number;
-  maxMs: (cfg: ResolvedAuthCooldownConfig) => number;
-};
-
-const DISABLED_FAILURE_BACKOFF_POLICIES = {
-  billing: {
-    baseMs: (cfg) => cfg.billingBackoffMs,
-    maxMs: (cfg) => cfg.billingMaxMs,
-  },
-  auth_permanent: {
-    // Keep high-confidence permanent-auth failures in the disabled lane, but
-    // recover much sooner than billing because some providers surface
-    // auth-looking payloads transiently during incidents.
-    baseMs: (cfg) => cfg.authPermanentBackoffMs,
-    maxMs: (cfg) => cfg.authPermanentMaxMs,
-  },
-} as const satisfies Record<DisabledFailureReason, DisabledFailureBackoffPolicy>;
-
-function resolveAuthCooldownConfig(params: {
+  agentDir?: string;
   cfg?: OpenClawConfig;
-  providerId: string;
-}): ResolvedAuthCooldownConfig {
-  const defaults = {
-    billingBackoffHours: 5,
-    billingMaxHours: 24,
-    authPermanentBackoffMinutes: 10,
-    authPermanentMaxMinutes: 60,
-    failureWindowHours: 24,
-  } as const;
-
-  const resolvePositiveNumber = (value: unknown, fallback: number) =>
-    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
-
-  const cooldowns = params.cfg?.auth?.cooldowns;
-  const billingOverride = (() => {
-    const map = cooldowns?.billingBackoffHoursByProvider;
-    if (!map) {
-      return undefined;
-    }
-    for (const [key, value] of Object.entries(map)) {
-      if (normalizeProviderId(key) === params.providerId) {
-        return value;
+  forModel?: string;
+  now?: number;
+}): Promise<WhamReprobeResult> {
+  const now = params.now ?? Date.now();
+  const results = await Promise.allSettled(
+    params.profileIds.map(async (profileId) => {
+      const shouldProbe = shouldHalfOpenProbeWhamBlock({ ...params, profileId, now });
+      if (!shouldProbe && whamReprobesInFlight.size === 0) {
+        return undefined;
       }
-    }
-    return undefined;
-  })();
-
-  const billingBackoffHours = resolvePositiveNumber(
-    billingOverride ?? cooldowns?.billingBackoffHours,
-    defaults.billingBackoffHours,
+      const profile = params.store.profiles[profileId];
+      if (!isWhamOAuthProfile(profile)) {
+        return undefined;
+      }
+      const ownerAgentDir = await resolvePersistedAuthProfileOwnerAgentDirAsync({
+        agentDir: params.agentDir,
+        profileId,
+      });
+      const ownerPath = ownerAgentDir
+        ? resolveAuthProfileDatabasePath(ownerAgentDir)
+        : resolveSharedAuthStorePath();
+      const probeKey = `${ownerPath}\u0000${profileId}`;
+      let task = whamReprobesInFlight.get(probeKey);
+      if (!task) {
+        if (!shouldProbe) {
+          return undefined;
+        }
+        task = runWhamHalfOpenReprobe({
+          ...params,
+          profileId,
+          expectedProfile: profile,
+          startedAt: now,
+        })
+          .catch((error: unknown) => {
+            const code = sqlitePrimaryResultCode(error);
+            if (code !== 8 && code !== 10 && code !== 13) {
+              throw error;
+            }
+            return undefined;
+          })
+          .finally(() => {
+            whamReprobesInFlight.delete(probeKey);
+          });
+        whamReprobesInFlight.set(probeKey, task);
+      }
+      let outcome: WhamReprobeResult;
+      try {
+        outcome = await task;
+      } catch (error) {
+        if (!isSettledOAuthRefreshFailure(error)) {
+          throw error;
+        }
+        authProfileUsageLog.debug("Quota credential refresh failed before auth preparation", {
+          error: formatErrorMessage(error),
+        });
+        outcome = { requiresAuthPreparation: true };
+      }
+      const settled = await loadAuthProfileStoreWithoutExternalProfilesAsync(params.agentDir, {
+        profileId,
+      });
+      const credential = settled.profiles[profileId];
+      if (credential) {
+        params.store.profiles[profileId] = credential;
+      } else {
+        delete params.store.profiles[profileId];
+      }
+      const usage = settled.usageStats?.[profileId];
+      if (usage) {
+        params.store.usageStats = { ...params.store.usageStats, [profileId]: usage };
+      } else {
+        delete params.store.usageStats?.[profileId];
+      }
+      return outcome;
+    }),
   );
-  const billingMaxHours = resolvePositiveNumber(
-    cooldowns?.billingMaxHours,
-    defaults.billingMaxHours,
+  const failures = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason] : [],
   );
-  const authPermanentBackoffMinutes = resolvePositiveNumber(
-    cooldowns?.authPermanentBackoffMinutes,
-    defaults.authPermanentBackoffMinutes,
-  );
-  const authPermanentMaxMinutes = resolvePositiveNumber(
-    cooldowns?.authPermanentMaxMinutes,
-    defaults.authPermanentMaxMinutes,
-  );
-  const failureWindowHours = resolvePositiveNumber(
-    cooldowns?.failureWindowHours,
-    defaults.failureWindowHours,
-  );
-
-  return {
-    billingBackoffMs: billingBackoffHours * 60 * 60 * 1000,
-    billingMaxMs: billingMaxHours * 60 * 60 * 1000,
-    authPermanentBackoffMs: authPermanentBackoffMinutes * 60 * 1000,
-    authPermanentMaxMs: authPermanentMaxMinutes * 60 * 1000,
-    failureWindowMs: failureWindowHours * 60 * 60 * 1000,
-  };
+  if (failures.length > 0) {
+    throw failures.length === 1
+      ? failures[0]
+      : new AggregateError(failures, "Quota reconciliation failed", { cause: failures[0] });
+  }
+  return results.some((result) => result.status === "fulfilled" && result.value)
+    ? { requiresAuthPreparation: true }
+    : undefined;
 }
 
-function calculateDisabledLaneBackoffMs(params: {
-  errorCount: number;
-  baseMs: number;
-  maxMs: number;
-}): number {
-  const normalized = Math.max(1, params.errorCount);
-  const baseMs = Math.max(60_000, params.baseMs);
-  const maxMs = Math.max(baseMs, params.maxMs);
-  const exponent = Math.min(normalized - 1, 10);
-  const raw = baseMs * 2 ** exponent;
-  return Math.min(maxMs, raw);
-}
-
-function resolveDisabledFailureBackoffMs(params: {
-  reason: DisabledFailureReason;
-  errorCount: number;
-  cfgResolved: ResolvedAuthCooldownConfig;
-}): number {
-  const policy = DISABLED_FAILURE_BACKOFF_POLICIES[params.reason];
-  return calculateDisabledLaneBackoffMs({
-    errorCount: params.errorCount,
-    baseMs: policy.baseMs(params.cfgResolved),
-    maxMs: policy.maxMs(params.cfgResolved),
+export async function reconcileAuthProfileQuotaBlocks(params: {
+  authProfileStore?: AuthProfileStore;
+  provider: string;
+  config?: OpenClawConfig;
+  agentDir?: string;
+  modelId: string;
+  sessionAuthProfileId?: string;
+  sessionAuthProfileSource?: "auto" | "user" | "user-link";
+}): Promise<void> {
+  const store = params.authProfileStore;
+  if (!store || normalizeProviderId(params.provider) !== "openai") {
+    return;
+  }
+  const lockedProfileId =
+    params.sessionAuthProfileSource === "user" || params.sessionAuthProfileSource === "user-link"
+      ? params.sessionAuthProfileId
+      : undefined;
+  await maybeReprobeWhamBlockedProfiles({
+    store,
+    agentDir: params.agentDir,
+    cfg: params.config,
+    forModel: params.modelId,
+    profileIds: lockedProfileId
+      ? [lockedProfileId]
+      : resolveAuthProfileOrder({
+          store,
+          cfg: params.config,
+          provider: params.provider,
+          preferredProfile: params.sessionAuthProfileId,
+          forModel: params.modelId,
+          includePendingOAuthRefresh: true,
+        }),
   });
 }
 
-/** Resolves the display-facing unusable timestamp, honoring provider bypasses. */
-export function resolveProfileUnusableUntilForDisplay(
-  store: AuthProfileStore,
-  profileId: string,
-): number | null {
-  if (isAuthCooldownBypassedForProvider(store.profiles[profileId]?.provider)) {
-    return null;
-  }
-  const stats = store.usageStats?.[profileId];
-  if (!stats) {
-    return null;
-  }
-  return resolveProfileUnusableUntil(stats);
-}
-
-function resetUsageStats(
-  existing: ProfileUsageStats | undefined,
-  overrides?: Partial<ProfileUsageStats>,
-): ProfileUsageStats {
-  return {
-    ...existing,
-    errorCount: 0,
-    blockedUntil: undefined,
-    blockedReason: undefined,
-    blockedSource: undefined,
-    blockedModel: undefined,
-    cooldownUntil: undefined,
-    cooldownReason: undefined,
-    cooldownModel: undefined,
-    disabledUntil: undefined,
-    disabledReason: undefined,
-    failureCounts: undefined,
-    ...overrides,
-  };
-}
-
-function updateUsageStatsEntry(
-  store: AuthProfileStore,
-  profileId: string,
-  updater: (existing: ProfileUsageStats | undefined) => ProfileUsageStats,
-): void {
-  store.usageStats = store.usageStats ?? {};
-  store.usageStats[profileId] = updater(store.usageStats[profileId]);
-}
-
-function keepActiveWindowOrRecompute(params: {
-  existingUntil: number | undefined;
-  now: number;
-  recomputedUntil: number;
-}): number {
-  const { existingUntil, now, recomputedUntil } = params;
-  const hasActiveWindow =
-    typeof existingUntil === "number" && Number.isFinite(existingUntil) && existingUntil > now;
-  return hasActiveWindow ? existingUntil : recomputedUntil;
-}
-
-function computeNextProfileUsageStats(params: {
-  existing: ProfileUsageStats;
-  now: number;
-  reason: AuthProfileFailureReason;
-  cfgResolved: ResolvedAuthCooldownConfig;
-  modelId?: string;
-}): ProfileUsageStats {
-  const windowMs = params.cfgResolved.failureWindowMs;
-  const windowExpired =
-    typeof params.existing.lastFailureAt === "number" &&
-    params.existing.lastFailureAt > 0 &&
-    params.now - params.existing.lastFailureAt > windowMs;
-
-  // If the previous cooldown has already expired, reset error counters so the
-  // profile gets a fresh backoff window. clearExpiredCooldowns() does this
-  // in-memory during profile ordering, but the on-disk state may still carry
-  // the old counters when the lock-based updater reads a fresh store. Without
-  // this check, stale error counts from an expired cooldown cause the next
-  // failure to escalate to a much longer cooldown (e.g. 1 min → 25 min).
-  const unusableUntil = resolveProfileUnusableUntil(params.existing);
-  const previousCooldownExpired = typeof unusableUntil === "number" && params.now >= unusableUntil;
-
-  const shouldResetCounters = windowExpired || previousCooldownExpired;
-  const baseErrorCount = shouldResetCounters ? 0 : (params.existing.errorCount ?? 0);
-  const nextErrorCount = baseErrorCount + 1;
-  const failureCounts = shouldResetCounters ? {} : { ...params.existing.failureCounts };
-  failureCounts[params.reason] = (failureCounts[params.reason] ?? 0) + 1;
-
-  const updatedStats: ProfileUsageStats = {
-    ...params.existing,
-    errorCount: nextErrorCount,
-    failureCounts,
-    lastFailureAt: params.now,
-  };
-
-  const disabledFailureReason =
-    params.reason === "billing" || params.reason === "auth_permanent" ? params.reason : null;
-
-  if (disabledFailureReason) {
-    const disableCount = failureCounts[disabledFailureReason] ?? 1;
-    const backoffMs = resolveDisabledFailureBackoffMs({
-      reason: disabledFailureReason,
-      errorCount: disableCount,
-      cfgResolved: params.cfgResolved,
-    });
-    // Keep active disable windows immutable so retries within the window cannot
-    // extend recovery time indefinitely.
-    updatedStats.disabledUntil = keepActiveWindowOrRecompute({
-      existingUntil: params.existing.disabledUntil,
-      now: params.now,
-      recomputedUntil: resolveUsageWindowUntil(params.now, backoffMs),
-    });
-    updatedStats.disabledReason = disabledFailureReason;
-  } else {
-    const backoffMs = calculateAuthProfileCooldownMs(nextErrorCount);
-    // Keep active cooldown windows immutable so retries within the window
-    // cannot push recovery further out.
-    updatedStats.cooldownUntil = keepActiveWindowOrRecompute({
-      existingUntil: params.existing.cooldownUntil,
-      now: params.now,
-      recomputedUntil: resolveUsageWindowUntil(params.now, backoffMs),
-    });
-    // Update cooldown metadata based on whether the window is still active
-    // and whether the same or a different model is failing.
-    const existingCooldownActive =
-      typeof params.existing.cooldownUntil === "number" &&
-      params.existing.cooldownUntil > params.now;
-    if (existingCooldownActive) {
-      // Always use the latest failure reason so that downstream consumers
-      // (e.g. isProfileInCooldown model-bypass) see the most recent signal.
-      // A non-rate_limit failure (auth, billing, …) is profile-wide, so
-      // upgrading from rate_limit → auth correctly blocks all models.
-      updatedStats.cooldownReason = params.reason;
-      // If a different model fails during an active window, widen the scope
-      // to all models (undefined) so neither model bypasses the cooldown.
-      if (
-        params.existing.cooldownModel &&
-        params.modelId &&
-        params.existing.cooldownModel !== params.modelId
-      ) {
-        updatedStats.cooldownModel = undefined;
-      } else if (
-        isModelScopedCooldownReason(params.reason) &&
-        !params.modelId &&
-        params.existing.cooldownModel
-      ) {
-        // Unknown originating model during an active model-scoped cooldown:
-        // widen scope conservatively so no model can bypass on stale metadata.
-        updatedStats.cooldownModel = undefined;
-      } else if (!isModelScopedCooldownReason(params.reason)) {
-        // Profile-wide failures (auth, billing, format, server_error, ...) —
-        // clear model scope so that no model can bypass.
-        updatedStats.cooldownModel = undefined;
-      } else {
-        updatedStats.cooldownModel = params.existing.cooldownModel;
-      }
-    } else {
-      updatedStats.cooldownReason = params.reason;
-      updatedStats.cooldownModel = isModelScopedCooldownReason(params.reason)
-        ? params.modelId
-        : undefined;
-    }
-  }
-
-  return updatedStats;
-}
-
-/**
- * Mark a profile as failed for a specific reason. Billing and permanent-auth
- * failures are treated as "disabled" (longer backoff) vs the regular cooldown
- * window.
- */
 export async function markAuthProfileFailure(params: {
   store: AuthProfileStore;
   profileId: string;
   reason: AuthProfileFailureReason;
+  rejectedOAuthAccessHash?: string;
   cfg?: OpenClawConfig;
   agentDir?: string;
   runId?: string;
   modelId?: string;
+  message?: string;
+  retryAfterMs?: number;
 }): Promise<void> {
-  const { store, profileId, reason, agentDir, cfg, runId, modelId } = params;
+  const { store, profileId, reason, agentDir, modelId } = params;
   const profile = store.profiles[profileId];
-  if (!profile || isAuthCooldownBypassedForProvider(profile.provider)) {
+  if (
+    !profile ||
+    profile.setup?.replacement ||
+    isAuthCooldownBypassedForProvider(profile.provider, reason)
+  ) {
     return;
   }
 
   const shouldProbeWham = shouldProbeWhamForFailure(profile, reason);
-  // A detail-less provider failure carries no credential-health evidence.
-  // Only OpenAI OAuth can disambiguate it with the canonical WHAM probe.
   if (reason === "no_error_details" && !shouldProbeWham) {
     return;
   }
+  const providerManagesAvailability = resolveProviderManagesOwnAvailability(profile.provider);
 
-  const whamResult = shouldProbeWham ? await probeWhamForCooldown(store, profileId) : null;
-
-  let nextStats: ProfileUsageStats | undefined;
-  let previousStats: ProfileUsageStats | undefined;
-  let updateTime = 0;
-  const updated = await authProfileUsageDeps.updateAuthProfileStoreWithLock({
-    agentDir,
-    updater: (freshStore) => {
-      const profileValue = freshStore.profiles[profileId];
-      if (!profileValue || isAuthCooldownBypassedForProvider(profileValue.provider)) {
-        return false;
-      }
-      const currentWhamResult =
-        whamResult &&
-        shouldProbeWhamForFailure(profileValue, reason) &&
-        isSameWhamCredential(profile, profileValue)
-          ? whamResult
-          : null;
-      // The WHAM response belongs to the credential snapshot used for the
-      // probe. A concurrent profile replacement must not inherit its result.
-      if (reason === "no_error_details" && !currentWhamResult) {
-        return false;
-      }
-      const now = Date.now();
-      const providerKey = normalizeProviderId(profileValue.provider);
-      const cfgResolved = resolveAuthCooldownConfig({
-        cfg,
-        providerId: providerKey,
-      });
-
-      previousStats = freshStore.usageStats?.[profileId];
-      updateTime = now;
-      const computed = computeNextProfileUsageStats({
-        existing: previousStats ?? {},
-        now,
+  const result = await runAuthProfileUsage(async () => {
+    const personal = isUserModelAuthProfileId(profileId)
+      ? preparePersonalAuthProfileUsage(store, profileId)
+      : undefined;
+    const record = async (
+      persist: (
+        reduction: import("./usage-reduction.js").PersonalAuthProfileUsageReduction,
+      ) => Promise<ProfileUsageStats | null | undefined>,
+    ) => {
+      const observedAt = Date.now();
+      const whamResult = shouldProbeWham ? await probeWhamForCooldown(profile, profileId) : null;
+      return persist({
+        kind: "failure",
+        expectedProfile: profile,
+        rejectedOAuthAccessHash: params.rejectedOAuthAccessHash,
+        observedAt,
         reason,
-        cfgResolved,
         modelId,
+        sharedRateLimit:
+          reason === "rate_limit" && profile.provider === "anthropic"
+            ? hasSharedRateLimitEvidence(params.message)
+            : undefined,
+        retryAfterMs: params.retryAfterMs,
+        whamResult,
+        probeEligible: shouldProbeWham,
+        providerManagesAvailability,
       });
-      nextStats = currentWhamResult
-        ? applyWhamCooldownResult({
-            existing: previousStats ?? {},
-            computed,
-            now,
-            whamResult: currentWhamResult,
-          })
-        : computed;
-      updateUsageStatsEntry(freshStore, profileId, () => nextStats ?? computed);
-      return true;
-    },
-  });
-  if (updated) {
-    store.usageStats = updated.usageStats;
-    if (nextStats) {
-      logAuthProfileFailureStateChange({
-        runId,
-        profileId,
-        provider: profile.provider,
-        reason,
-        previous: previousStats,
-        next: nextStats,
-        now: updateTime,
-      });
+    };
+    if (personal) {
+      return record((reduction) => personal.record(reduction));
     }
-    try {
-      notifyAuthProfileFailureHook();
-    } catch (err) {
-      // Hook errors must not break failure recording; log and continue.
-      authProfileUsageLog.warn("auth profile failure hook threw", {
-        event: "auth_profile_failure_hook_error",
-        tags: ["error_handling", "auth_profiles"],
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    return;
-  }
-  if (!store.profiles[profileId]) {
-    return;
-  }
-
-  const currentWhamResult =
-    whamResult && isSameWhamCredential(profile, store.profiles[profileId]) ? whamResult : null;
-  if (reason === "no_error_details" && !currentWhamResult) {
-    return;
-  }
-
-  const now = Date.now();
-  const providerKey = normalizeProviderId(store.profiles[profileId]?.provider ?? "");
-  const cfgResolved = resolveAuthCooldownConfig({
-    cfg,
-    providerId: providerKey,
+    return withAuthProfileUsage(store, profileId, agentDir, (usage) =>
+      record(async (reduction) => {
+        const receipt = await usage.record(reduction);
+        return receipt === null ? null : receipt.result;
+      }),
+    );
   });
-
-  previousStats = store.usageStats?.[profileId];
-  const computed = computeNextProfileUsageStats({
-    existing: previousStats ?? {},
-    now,
-    reason,
-    cfgResolved,
-    modelId,
-  });
-  nextStats = currentWhamResult
-    ? applyWhamCooldownResult({
-        existing: previousStats ?? {},
-        computed,
-        now,
-        whamResult: currentWhamResult,
-      })
-    : computed;
-  updateUsageStatsEntry(store, profileId, () => nextStats ?? computed);
-  authProfileUsageDeps.saveAuthProfileStore(store, agentDir);
-  logAuthProfileFailureStateChange({
-    runId,
-    profileId,
-    provider: store.profiles[profileId]?.provider ?? profile.provider,
-    reason,
-    previous: previousStats,
-    next: nextStats,
-    now,
-  });
-  try {
-    notifyAuthProfileFailureHook();
-  } catch (err) {
-    // Hook errors must not break failure recording; log and continue.
-    authProfileUsageLog.warn("auth profile failure hook threw", {
-      event: "auth_profile_failure_hook_error",
-      tags: ["error_handling", "auth_profiles"],
-      error: err instanceof Error ? err.message : String(err),
-    });
+  if (result === null) {
+    logDroppedAuthProfileBookkeeping("failure", profileId);
   }
 }
 
-function buildBlockedProfileUsageStats(params: {
-  previousStats: ProfileUsageStats | undefined;
-  blockedUntil: number;
-  source: AuthProfileBlockedSource;
-  modelId: string | undefined;
-  now: number;
-}): ProfileUsageStats {
-  const activeBlockedUntil = resolveActiveWindowUntil(
-    params.previousStats?.blockedUntil,
-    params.now,
-  );
-  return {
-    ...params.previousStats,
-    blockedUntil: Math.max(activeBlockedUntil, params.blockedUntil),
-    blockedReason: "subscription_limit",
-    blockedSource: params.source,
-    blockedModel: params.modelId,
-    cooldownUntil: undefined,
-    cooldownReason: undefined,
-    cooldownModel: undefined,
-    lastFailureAt: params.now,
-    failureCounts: {
-      ...params.previousStats?.failureCounts,
-      rate_limit: (params.previousStats?.failureCounts?.rate_limit ?? 0) + 1,
-    },
-  };
-}
-
-/** Marks a profile blocked until a provider-reported reset timestamp. */
 export async function markAuthProfileBlockedUntil(params: {
   store: AuthProfileStore;
   profileId: string;
@@ -909,137 +607,75 @@ export async function markAuthProfileBlockedUntil(params: {
   runId?: string;
   modelId?: string;
 }): Promise<void> {
-  const { store, profileId, blockedUntil, agentDir, runId, modelId, source } = params;
+  const { store, profileId, blockedUntil, agentDir, modelId, source } = params;
   const profile = store.profiles[profileId];
-  if (
-    !profile ||
-    isAuthCooldownBypassedForProvider(profile.provider) ||
-    !isFutureDateTimestampMs(blockedUntil)
-  ) {
+  if (!profile || !isFutureDateTimestampMs(blockedUntil)) {
     return;
   }
 
-  let nextStats: ProfileUsageStats | undefined;
-  let previousStats: ProfileUsageStats | undefined;
-  let updateTime = 0;
-  const updated = await authProfileUsageDeps.updateAuthProfileStoreWithLock({
+  const updated = await updateOwnedAuthProfileUsage(store, profileId, {
     agentDir,
     updater: (freshStore) => {
       const profileLocal = freshStore.profiles[profileId];
-      if (!profileLocal || isAuthCooldownBypassedForProvider(profileLocal.provider)) {
+      if (!profileLocal) {
         return false;
       }
       const now = asDateTimestampMs(Date.now());
       if (now === undefined) {
         return false;
       }
-      previousStats = freshStore.usageStats?.[profileId];
-      updateTime = now;
-      nextStats = buildBlockedProfileUsageStats({
-        previousStats,
-        blockedUntil,
-        source,
-        modelId,
-        now,
-      });
-      updateUsageStatsEntry(freshStore, profileId, () => nextStats as ProfileUsageStats);
+      const previousStats = freshStore.usageStats?.[profileId];
+      const activeBlockedUntil = resolveActiveWindowUntil(previousStats?.blockedUntil, now);
+      const blockedModel =
+        activeBlockedUntil === 0
+          ? modelId
+          : previousStats?.blockedScope === "model" &&
+              previousStats.blockedModel === modelId &&
+              modelId
+            ? modelId
+            : undefined;
+      const nextStats: ProfileUsageStats = {
+        ...previousStats,
+        blockedUntil: Math.max(activeBlockedUntil, blockedUntil),
+        blockedReason: "subscription_limit",
+        blockedSource: source,
+        blockedModel,
+        blockedScope: blockedModel ? "model" : undefined,
+        ...releaseModelCooldown(previousStats, blockedModel),
+        ...(hasPermanentSignInFailure(previousStats) && { signInRejected: true }),
+        lastFailureAt: now,
+        lastRateLimitAt: now,
+      };
+      freshStore.usageStats ??= {};
+      freshStore.usageStats[profileId] = nextStats;
       return true;
     },
   });
-  if (updated) {
-    store.usageStats = updated.usageStats;
-    if (nextStats) {
-      logAuthProfileFailureStateChange({
-        runId,
-        profileId,
-        provider: profile.provider,
-        reason: "rate_limit",
-        previous: previousStats,
-        next: nextStats,
-        now: updateTime,
-      });
-    }
-    return;
+  if (updated === null) {
+    logDroppedAuthProfileBookkeeping("blocked_until", profileId);
   }
-  if (!store.profiles[profileId]) {
-    return;
-  }
-
-  const now = asDateTimestampMs(Date.now());
-  if (now === undefined) {
-    return;
-  }
-  previousStats = store.usageStats?.[profileId];
-  nextStats = buildBlockedProfileUsageStats({
-    previousStats,
-    blockedUntil,
-    source,
-    modelId,
-    now,
-  });
-  updateUsageStatsEntry(store, profileId, () => nextStats as ProfileUsageStats);
-  authProfileUsageDeps.saveAuthProfileStore(store, agentDir);
-  logAuthProfileFailureStateChange({
-    runId,
-    profileId,
-    provider: store.profiles[profileId]?.provider ?? profile.provider,
-    reason: "rate_limit",
-    previous: previousStats,
-    next: nextStats,
-    now,
-  });
 }
 
-/**
- * Mark a profile as transiently failed. Applies stepped backoff cooldown.
- * Cooldown times: 30s, 1min, 5min (capped).
- * Uses store lock to avoid overwriting concurrent usage updates.
- */
-export async function markAuthProfileCooldown(params: {
+export async function markInlineProviderApiKeyFailure(params: {
   store: AuthProfileStore;
-  profileId: string;
-  agentDir?: string;
+  provider: string;
+  reason: AuthProfileFailureReason;
+  cfg?: OpenClawConfig;
+  agentDir: string;
   runId?: string;
+  modelId?: string;
 }): Promise<void> {
-  await markAuthProfileFailure({
-    store: params.store,
-    profileId: params.profileId,
-    reason: "unknown",
-    agentDir: params.agentDir,
-    runId: params.runId,
-  });
-}
-
-/**
- * Clear cooldown for a profile (e.g., manual reset).
- * Uses store lock to avoid overwriting concurrent usage updates.
- */
-export async function clearAuthProfileCooldown(params: {
-  store: AuthProfileStore;
-  profileId: string;
-  agentDir?: string;
-}): Promise<void> {
-  const { store, profileId, agentDir } = params;
-  const updated = await authProfileUsageDeps.updateAuthProfileStoreWithLock({
-    agentDir,
-    updater: (freshStore) => {
-      if (!freshStore.usageStats?.[profileId]) {
-        return false;
-      }
-
-      updateUsageStatsEntry(freshStore, profileId, (existing) => resetUsageStats(existing));
-      return true;
-    },
-  });
-  if (updated) {
-    store.usageStats = updated.usageStats;
-    return;
-  }
-  if (!store.usageStats?.[profileId]) {
+  const { store, provider, reason, agentDir, modelId } = params;
+  if (reason !== "auth" && reason !== "auth_permanent" && reason !== "billing") {
     return;
   }
 
-  updateUsageStatsEntry(store, profileId, (existing) => resetUsageStats(existing));
-  authProfileUsageDeps.saveAuthProfileStore(store, agentDir);
+  const usageId = resolveInlineProviderApiKeyUsageId(provider);
+
+  const receipt = await persistInlineAuthFailure(agentDir, { provider, reason, modelId });
+  if (receipt) {
+    store.usageStats = applyScopedAuthReadThrough(receipt.store).usageStats;
+    return;
+  }
+  logDroppedAuthProfileBookkeeping("inline_api_key_failure", usageId);
 }
-export { testing as __testing };

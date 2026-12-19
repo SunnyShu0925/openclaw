@@ -1,79 +1,41 @@
-// Runtime bridge for web-search providers supplied by plugins.
-import { loadOpenClawPlugins } from "./loader.js";
-import type { PluginLoadOptions } from "./loader.js";
-import type { PluginManifestRecord } from "./manifest-registry.js";
 import type { PluginWebSearchProviderEntry } from "./types.js";
 import { resolveBundledWebSearchProvidersFromPublicArtifacts } from "./web-provider-public-artifacts.js";
 import {
   mapRegistryProviders,
+  resolveBundledWebProviderResolutionConfig,
   resolveManifestDeclaredWebProviderCandidatePluginIds,
 } from "./web-provider-resolution-shared.js";
 import {
   resolvePluginWebProviders,
-  resolveRuntimeWebProviders,
+  resolvePluginWebProvidersAsync,
+  type ResolvePluginWebProvidersParams,
+  type ResolveRuntimeWebProvidersParams,
+  type WebProviderRuntimeResolution,
 } from "./web-provider-runtime-shared.js";
-import {
-  resolveBundledWebSearchResolutionConfig,
-  sortWebSearchProviders,
-} from "./web-search-providers.shared.js";
 
-function resolveWebSearchCandidatePluginIds(params: {
-  config?: PluginLoadOptions["config"];
-  workspaceDir?: string;
-  env?: PluginLoadOptions["env"];
-  onlyPluginIds?: readonly string[];
-  origin?: PluginManifestRecord["origin"];
-}): string[] | undefined {
-  return resolveManifestDeclaredWebProviderCandidatePluginIds({
-    contract: "webSearchProviders",
-    configKey: "webSearch",
-    config: params.config,
-    workspaceDir: params.workspaceDir,
-    env: params.env,
-    onlyPluginIds: params.onlyPluginIds,
-    origin: params.origin,
-  });
+const providerResolution = {
+  contract: "webSearchProviders",
+  resolveBundledResolutionConfig: (params) =>
+    resolveBundledWebProviderResolutionConfig({ ...params, contract: "webSearchProviders" }),
+  resolveCandidatePluginIds: (params) =>
+    resolveManifestDeclaredWebProviderCandidatePluginIds({
+      ...params,
+      contract: "webSearchProviders",
+      configKey: "webSearch",
+    }),
+  mapRegistryProviders: ({ registry, onlyPluginIds }) =>
+    mapRegistryProviders({ registry, entries: registry.webSearchProviders, onlyPluginIds }),
+  resolveBundledPublicArtifactProviders: resolveBundledWebSearchProvidersFromPublicArtifacts,
+} satisfies WebProviderRuntimeResolution<PluginWebSearchProviderEntry>;
+
+export function resolvePluginWebSearchProviders(
+  params: ResolvePluginWebProvidersParams,
+): PluginWebSearchProviderEntry[] {
+  return resolvePluginWebProviders(params, providerResolution);
 }
 
-function mapRegistryWebSearchProviders(params: {
-  registry: ReturnType<typeof loadOpenClawPlugins>;
-  onlyPluginIds?: readonly string[];
-}): PluginWebSearchProviderEntry[] {
-  return mapRegistryProviders({
-    entries: params.registry.webSearchProviders,
-    onlyPluginIds: params.onlyPluginIds,
-    sortProviders: sortWebSearchProviders,
-  });
-}
-
-export function resolvePluginWebSearchProviders(params: {
-  config?: PluginLoadOptions["config"];
-  workspaceDir?: string;
-  env?: PluginLoadOptions["env"];
-  onlyPluginIds?: readonly string[];
-  activate?: boolean;
-  cache?: boolean;
-  mode?: "runtime" | "setup";
-  origin?: PluginManifestRecord["origin"];
-}): PluginWebSearchProviderEntry[] {
-  return resolvePluginWebProviders(params, {
-    resolveBundledResolutionConfig: resolveBundledWebSearchResolutionConfig,
-    resolveCandidatePluginIds: resolveWebSearchCandidatePluginIds,
-    mapRegistryProviders: mapRegistryWebSearchProviders,
-    resolveBundledPublicArtifactProviders: resolveBundledWebSearchProvidersFromPublicArtifacts,
-  });
-}
-
-export function resolveRuntimeWebSearchProviders(params: {
-  config?: PluginLoadOptions["config"];
-  workspaceDir?: string;
-  env?: PluginLoadOptions["env"];
-  onlyPluginIds?: readonly string[];
-  origin?: PluginManifestRecord["origin"];
-}): PluginWebSearchProviderEntry[] {
-  return resolveRuntimeWebProviders(params, {
-    resolveBundledResolutionConfig: resolveBundledWebSearchResolutionConfig,
-    resolveCandidatePluginIds: resolveWebSearchCandidatePluginIds,
-    mapRegistryProviders: mapRegistryWebSearchProviders,
-  });
+export function resolvePluginWebSearchProvidersAsync(
+  params: ResolveRuntimeWebProvidersParams,
+): Promise<PluginWebSearchProviderEntry[]> {
+  return resolvePluginWebProvidersAsync(params, providerResolution);
 }

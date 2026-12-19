@@ -1,624 +1,1279 @@
-// Session file method tests cover transcript-linked files plus the workspace browser.
+import "./sessions-files.mocks.test-support.js";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement, createDeferred } from "../../../test/helpers/promise.js";
+import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import * as identityFile from "../../agents/identity-file.js";
+import { registerAgentWorkspaceAccess } from "../../agents/workspace-access.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
+import * as transcriptAnchors from "../../config/sessions/session-transcript-anchor-read.js";
+import * as filesystemWorker from "../../infra/fs-safe-filesystem-worker.js";
+import { root as openSafeRoot } from "../../infra/fs-safe.js";
+import { WorkerTaskPool } from "../../infra/worker-task-pool.js";
+import { withEnvAsync } from "../../test-utils/env.js";
+import { sessionMutationForbiddenError } from "../session-mutation-authorization-error.js";
 import { sessionsFilesHandlers } from "./sessions-files.js";
+import {
+  assistantToolCall,
+  TEXT_PREVIEW_FIXTURES,
+  useSqliteSession,
+  visibleMessageEvent,
+  createSessionFilesHandlerInvoker,
+  createSessionFilesClient,
+  createSessionFileDownloadClient,
+  createVisibleMessagesMock,
+  expectError,
+  expectOkPayload,
+  hashContent,
+  prepareSessionFilesTest,
+  removeWorkspaceFixture,
+  writeWorkspaceFile,
+} from "./sessions-files.test-support.js";
+import * as workspaceFs from "./workspace-fs.js";
 
-const hoisted = vi.hoisted(() => ({
-  loadSessionEntry: vi.fn(),
-  resolveAgentWorkspaceDir: vi.fn(),
-  resolveDefaultAgentId: vi.fn(),
-  visitSessionMessagesAsync: vi.fn(),
+const { sessionFilesMocks } = await import("./sessions-files.mocks.test-support.js");
+
+const openPathMocks = vi.hoisted(() => ({
+  execOpenPath: vi.fn(),
 }));
+const hoisted = { ...sessionFilesMocks, ...openPathMocks };
 
-vi.mock("../../agents/agent-scope.js", () => ({
-  resolveAgentWorkspaceDir: hoisted.resolveAgentWorkspaceDir,
-  resolveDefaultAgentId: hoisted.resolveDefaultAgentId,
-}));
-
-vi.mock("../session-utils.js", async () => {
-  const actual = await vi.importActual<typeof import("../session-utils.js")>("../session-utils.js");
-  return {
-    ...actual,
-    loadSessionEntry: hoisted.loadSessionEntry,
-  };
+vi.mock("./open-path.js", async () => {
+  const actual = await vi.importActual<typeof import("./open-path.js")>("./open-path.js");
+  return { ...actual, execOpenPath: openPathMocks.execOpenPath };
 });
 
-vi.mock("../session-transcript-readers.js", async () => {
-  const actual = await vi.importActual<typeof import("../session-transcript-readers.js")>(
-    "../session-transcript-readers.js",
-  );
-  return {
-    ...actual,
-    visitSessionMessagesAsync: hoisted.visitSessionMessagesAsync,
-  };
-});
-
-function createResponder() {
-  const calls: Array<{ ok: boolean; payload?: unknown; error?: unknown }> = [];
-  return {
-    calls,
-    respond: (ok: boolean, payload?: unknown, error?: unknown) => {
-      calls.push({ ok, payload, error });
+const sessionKey = "agent:main:main";
+const invoke = createSessionFilesHandlerInvoker(sessionsFilesHandlers);
+const files = createSessionFilesClient(invoke, () => ({ sessionKey }));
+const saveFile = (
+  name: string,
+  content: string,
+  original: string | Buffer,
+  context?: Record<string, unknown>,
+) =>
+  files.request(
+    "set",
+    {
+      path: name,
+      content,
+      expectedHash: createHash("sha256").update(original).digest("hex"),
     },
-  };
+    context,
+  );
+const workspacePath = (...parts: string[]) => path.join(workspaceRoot, ...parts);
+const readWorkspace = (...parts: string[]) => fs.readFileSync(workspacePath(...parts), "utf8");
+const writeWorkspace = (name: string, content: string) =>
+  writeWorkspaceFile(workspaceRoot, name, content);
+async function expectFile(name: string, expected: Record<string, unknown>) {
+  expect((await files.ok("get", name)).file).toMatchObject(expected);
 }
-
-type SessionFilesMethod = "sessions.files.list" | "sessions.files.get";
-
-async function invokeSessionFilesHandler(
-  method: SessionFilesMethod,
-  params: Record<string, unknown>,
-) {
-  const responder = createResponder();
-  await sessionsFilesHandlers[method]?.({
-    req: { type: "req", id: method, method, params: {} },
-    params,
-    client: null,
-    isWebchatConnect: () => false,
-    respond: responder.respond,
-    context: {} as never,
+const expectText = (name: string, content: string, extra: Record<string, unknown> = {}) =>
+  expectFile(name, {
+    content,
+    contentEncoding: "utf8",
+    hash: hashContent(content),
+    mimeType: "text/plain",
+    path: name,
+    previewKind: "text",
+    ...extra,
   });
-  return responder.calls;
-}
+const browserKinds = (entries: Record<string, unknown>[]) =>
+  entries.map((entry) => [entry.path, entry.kind, entry.sessionKind]);
+const errorType = async (operation: Parameters<typeof files.error>[0], name: string) =>
+  (await files.error(operation, name)).details.type;
+const inspectsWorkspaceDirectory = ({ type }: { type: string }) =>
+  type === "inspect-workspace-directory";
 
-function expectOkPayload(calls: ReturnType<typeof createResponder>["calls"]): Record<string, any> {
-  expect(calls).toHaveLength(1);
-  expect(calls[0]?.ok).toBe(true);
-  return calls[0]?.payload as Record<string, any>;
-}
+const outsideDirs = useAutoCleanupTempDirTracker(afterEach);
+const outsideFile = () => path.join(outsideDirs.make("session-files-outside-"), "outside.txt");
 
-function expectError(calls: ReturnType<typeof createResponder>["calls"]): Record<string, any> {
-  expect(calls).toHaveLength(1);
-  expect(calls[0]?.ok).toBe(false);
-  return calls[0]?.error as Record<string, any>;
-}
+const mockVisibleMessages = createVisibleMessagesMock(hoisted.readDelta);
 
-function assistantToolCall(name: string, args: Record<string, unknown>) {
-  return {
-    role: "assistant",
-    content: [
-      {
-        type: "toolCall",
-        name,
-        arguments: args,
-      },
-    ],
-  };
-}
+let workspaceRoot: string;
+beforeEach(() => {
+  workspaceRoot = prepareSessionFilesTest(hoisted, mockVisibleMessages);
+  setRuntimeConfigSnapshot({ agents: { entries: { main: {} } } });
+});
 
-function writeWorkspaceFile(root: string, filePath: string, content: string) {
-  const resolved = path.join(root, filePath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  fs.writeFileSync(resolved, content, "utf8");
-}
+afterEach(() => {
+  clearRuntimeConfigSnapshot();
+  removeWorkspaceFixture(workspaceRoot);
+});
 
 describe("sessions.files RPC handlers", () => {
-  let workspaceRoot: string;
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-session-files-test-"));
-    hoisted.resolveDefaultAgentId.mockReturnValue("main");
-    hoisted.resolveAgentWorkspaceDir.mockReturnValue(workspaceRoot);
-    writeWorkspaceFile(workspaceRoot, "package.json", '{"name":"openclaw-test"}\n');
-    writeWorkspaceFile(workspaceRoot, "src/readme.md", "# Read me\n");
-    writeWorkspaceFile(workspaceRoot, "ui/chat.ts", "export const chat = true;\n");
-    writeWorkspaceFile(workspaceRoot, "ui/vite.config.ts", "export default {};\n");
-
+  function mockSession(
+    entry: Record<string, unknown>,
+    agentId = "main",
+    storePath = workspacePath(".sessions.json"),
+  ) {
     hoisted.loadSessionEntry.mockReturnValue({
-      canonicalKey: "agent:main:main",
+      agentId,
+      canonicalKey: `agent:${agentId}:main`,
       cfg: {},
-      storePath: path.join(workspaceRoot, ".sessions.json"),
-      entry: {
-        sessionId: "sess-main",
-        sessionFile: "sess-main.jsonl",
-        spawnedCwd: workspaceRoot,
+      storePath,
+      entry,
+    });
+  }
+
+  function mockDeviceFolderSession() {
+    const deviceRoot = outsideDirs.make("session-files-device-");
+    writeWorkspace("notes.txt", "GATEWAY");
+    fs.writeFileSync(path.join(deviceRoot, "notes.txt"), "DEVICE");
+    mockSession({
+      sessionId: "device-session",
+      deviceFolder: { deviceId: "paired-device", path: deviceRoot },
+      spawnedCwd: workspaceRoot,
+      spawnedWorkspaceDir: workspaceRoot,
+    });
+    return deviceRoot;
+  }
+
+  it("stats bare filenames by exact match and preserves request order", async () => {
+    writeWorkspace("src/duplicate.txt", "one");
+    writeWorkspace("ui/duplicate.txt", "two");
+    writeWorkspace(".git/unique.txt", "ignored");
+    writeWorkspace("src/unique.txt", "visible");
+    writeWorkspace("src/original.txt", "linked");
+    fs.linkSync(workspacePath("src/original.txt"), workspacePath("ui/hardlink.txt"));
+    await filesystemWorker.resolveFilesystemPathPair([workspaceRoot, workspaceRoot]);
+    const paths = [
+      "unique.txt",
+      "missing.txt",
+      "duplicate.txt",
+      "package.json",
+      "unique.txt",
+      "hardlink.txt",
+    ];
+    expect(
+      await files.ok("stat", { files: paths.map((filePath) => ({ path: filePath })) }),
+    ).toEqual({
+      sessionKey,
+      files: paths.map((filePath, index) => ({
+        path: filePath,
+        status: ["file", "missing", "missing", "file", "file", "missing"][index],
+      })),
+    });
+  });
+
+  it("keeps an unresolved bare link unknown when vendored directories are skipped", async () => {
+    writeWorkspace("src/report.txt", "visible match");
+    writeWorkspace("node_modules/demo/report.txt", "excluded match");
+    expect(await files.ok("stat", { files: [{ path: "report.txt" }] })).toEqual({
+      sessionKey,
+      files: [{ path: "report.txt", status: "unknown" }],
+    });
+  });
+
+  it("leaves bare names unknown when a directory reply exceeds the search deadline", async () => {
+    const run = filesystemWorker.runFsSafeFilesystemTask;
+    const release = createDeferred();
+    using worker = vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask");
+    worker.mockImplementation(async (command, options) => {
+      if (inspectsWorkspaceDirectory(command)) {
+        await release.promise;
+        throw new Error("Directory observation failed after the search deadline");
+      }
+      return run(command, options);
+    });
+    try {
+      expect(await files.ok("stat", { files: [{ path: "readme.md" }] })).toEqual({
+        sessionKey,
+        files: [{ path: "readme.md", status: "unknown" }],
+      });
+      expect(
+        worker.mock.calls.filter(([command]) => inspectsWorkspaceDirectory(command)),
+      ).toHaveLength(1);
+    } finally {
+      release.resolve();
+    }
+  });
+
+  it("bounds directory reads and keeps synchronous workspace I/O off the Gateway thread", async () => {
+    const stateDir = outsideDirs.make("session-files-state-");
+    mockSession(
+      { sessionId: "bounded-stat", spawnedCwd: workspaceRoot },
+      "main",
+      path.join(stateDir, "sessions.sqlite"),
+    );
+    for (let index = 0; index < 80; index++) {
+      writeWorkspace(`tree-${index}/report.txt`, "entry");
+    }
+    using worker = vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask");
+    using lstat = vi.spyOn(fs, "lstatSync");
+    using stat = vi.spyOn(fs, "statSync");
+    using readdir = vi.spyOn(fs, "readdirSync");
+    using open = vi.spyOn(fs, "openSync");
+    using realpath = vi.spyOn(fs.realpathSync, "native");
+    expect(
+      await files.ok("stat", {
+        files: [{ path: "absent.txt" }, { path: "package.json" }],
+      }),
+    ).toEqual({
+      sessionKey,
+      files: [
+        { path: "absent.txt", status: "unknown" },
+        { path: "package.json", status: "file" },
+      ],
+    });
+    const directories = worker.mock.calls.filter(([command]) =>
+      inspectsWorkspaceDirectory(command),
+    );
+    expect(directories.length).toBeGreaterThan(0);
+    expect(directories.length).toBeLessThanOrEqual(32);
+    for (const calls of [
+      lstat.mock.calls,
+      stat.mock.calls,
+      readdir.mock.calls,
+      open.mock.calls,
+      realpath.mock.calls,
+    ]) {
+      expect(calls.filter(([file]) => String(file).startsWith(workspaceRoot))).toEqual([]);
+    }
+  });
+
+  it("leaves historical bare-name misses unknown without searching either workspace", async () => {
+    const priorRoot = outsideDirs.make("session-files-prior-");
+    writeWorkspaceFile(priorRoot, "prior.txt", "historical");
+    writeWorkspaceFile(priorRoot, "nested/name.txt", "historical nested");
+    writeWorkspace("name.txt", "current");
+    const storePath = workspacePath(".sessions.json");
+    mockSession({
+      sessionId: "historical-stat",
+      spawnedCwd: workspaceRoot,
+      worktree: { id: "checkout" },
+      priorWorkspace: {
+        sessionId: "historical-stat",
+        worktreeId: "checkout",
+        workspaceDir: priorRoot,
+        fileRoot: priorRoot,
+        through: { generation: "before-checkout", maxSeq: 1 },
       },
     });
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      [
-        assistantToolCall("edit", { path: "ui/chat.ts" }),
-        assistantToolCall("read", { path: "src/readme.md" }),
-        assistantToolCall("apply_patch", {
-          input: "*** Begin Patch\n*** Update File: package.json\n*** End Patch\n",
-        }),
-      ].forEach((message, index) => visit(message, index + 1));
-      return 3;
-    });
-  });
-
-  afterEach(() => {
-    fs.rmSync(workspaceRoot, { recursive: true, force: true });
-  });
-
-  it("lists session-touched files with a browser rooted at the session workspace", async () => {
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-      }),
-    );
-
-    expect(payload.root).toBe(workspaceRoot);
-    expect(payload.files.map((file: Record<string, unknown>) => [file.path, file.kind])).toEqual([
-      ["package.json", "modified"],
-      ["ui/chat.ts", "modified"],
-      ["src/readme.md", "read"],
-    ]);
-    expect(payload.browser.path).toBe("");
-    expect(
-      payload.browser.entries.map((entry: Record<string, unknown>) => [
-        entry.path,
-        entry.kind,
-        entry.sessionKind,
-      ]),
-    ).toEqual([
-      ["src", "directory", "read"],
-      ["ui", "directory", "modified"],
-      ["package.json", "file", "modified"],
-    ]);
-  });
-
-  it("collects touched files from existing transcript tool-call spellings", async () => {
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      visit(
+    using anchors = vi.spyOn(transcriptAnchors, "readSessionTranscriptAnchorsAsync");
+    anchors.mockResolvedValue({
+      anchors: [
         {
-          role: "assistant",
-          content: [
-            { type: "tool_use", name: "read", input: { path: "src/readme.md" } },
-            { type: "toolcall", name: "edit", arguments: { path: "ui/vite.config.ts" } },
-            { type: "tool_use", name: "read", args: { path: "ui/chat.ts" } },
-            {
-              type: "tool_call",
-              name: "apply_patch",
-              input: {
-                input: "*** Begin Patch\n*** Update File: package.json\n*** End Patch\n",
-              },
-            },
-          ],
+          agentId: "main",
+          sessionKey,
+          sessionId: "historical-stat",
+          storePath,
+          entryId: "old",
+          rawSeq: 1,
+          generation: "before-checkout",
+          effectiveParentId: null,
+          activeMessagePosition: 0,
         },
-        1,
-      );
-      return 1;
+      ],
     });
-
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
+    using worker = vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask");
+    expect(
+      await files.ok("stat", {
+        files: [
+          { path: "prior.txt", messageEntryId: "old" },
+          { path: "name.txt", messageEntryId: "old" },
+        ],
       }),
-    );
-
-    expect(payload.files.map((file: Record<string, unknown>) => [file.path, file.kind])).toEqual([
-      ["package.json", "modified"],
-      ["ui/vite.config.ts", "modified"],
-      ["src/readme.md", "read"],
-      ["ui/chat.ts", "read"],
-    ]);
+    ).toEqual({
+      sessionKey,
+      files: [
+        { path: "prior.txt", status: "file" },
+        { path: "name.txt", status: "unknown" },
+      ],
+    });
+    expect(worker.mock.calls.some(([command]) => inspectsWorkspaceDirectory(command))).toBe(false);
   });
 
-  it("collects changed files from structured apply_patch changes", async () => {
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      visit(
-        assistantToolCall("apply_patch", {
-          changes: [
-            { path: "ui/chat.ts", kind: "update" },
-            { path: "src/readme.md", kind: "delete" },
-            { path: "old-name.md", kind: { type: "update", move_path: "package.json" } },
-          ],
-        }),
-        1,
-      );
-      return 1;
+  it("stops the bare-name search when authority changes after the first directory read", async () => {
+    await filesystemWorker.resolveFilesystemPathPair([workspaceRoot, workspaceRoot]);
+    const run = filesystemWorker.runFsSafeFilesystemTask;
+    let directories = 0;
+    using worker = vi.spyOn(filesystemWorker, "runFsSafeFilesystemTask");
+    worker.mockImplementation(async (command, options) => {
+      const result = await run(command, options);
+      if (inspectsWorkspaceDirectory(command)) {
+        directories++;
+      }
+      return result;
     });
-
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
+    expect(
+      await files.error("stat", { files: [{ path: "readme.md" }] }, undefined, {
+        sessionMutationCommitGuard: () => {
+          if (directories) {
+            throw sessionMutationForbiddenError("Reader lost access");
+          }
+        },
       }),
+    ).toMatchObject({ code: "FORBIDDEN", message: "Reader lost access" });
+    expect(directories).toBe(1);
+  });
+
+  it.each(["set", "reveal"] as const)(
+    "refuses device-folder %s without touching either host's files",
+    async (operation) => {
+      const deviceRoot = mockDeviceFolderSession();
+      const request = {
+        set: { path: "notes.txt", content: "WRONG HOST", expectedHash: hashContent("GATEWAY") },
+        reveal: {},
+      }[operation];
+      const error = await files.error(operation, request);
+      expect(error.details).toMatchObject({ type: "device_folder_files_unavailable" });
+      expect(readWorkspace("notes.txt")).toBe("GATEWAY");
+      expect(fs.readFileSync(path.join(deviceRoot, "notes.txt"), "utf8")).toBe("DEVICE");
+    },
+  );
+
+  it.each(["list", "get", "assets"] as const)(
+    "reads device-folder %s only on the device, never the Gateway copy",
+    async (operation) => {
+      mockDeviceFolderSession();
+      const request = {
+        list: { path: "notes.txt" },
+        get: { path: "notes.txt" },
+        assets: { path: "notes.txt", refs: [] },
+      }[operation];
+      // No device runs this session here, so the read fails instead of falling back.
+      await expect(files.request(operation, request)).rejects.toThrow("offline");
+      expect(readWorkspace("notes.txt")).toBe("GATEWAY");
+    },
+  );
+
+  function fixedStoreConfig() {
+    return {
+      session: { store: path.join(workspaceRoot, "shared.sqlite"), scope: "global" },
+      agents: {
+        ownership: "explicit",
+        defaults: { sessionStore: { agentId: "ops" } },
+        entries: { ops: {}, research: {} },
+      },
+    } as const;
+  }
+
+  it("returns no workspace listing while the session checkout is pending", async () => {
+    mockSession({ sessionId: "sess-pending", pendingWorktree: { titleSource: "New checkout" } });
+    mockVisibleMessages([]);
+
+    expect(await files.ok("list")).toEqual({
+      sessionKey,
+      files: [],
+    });
+  });
+
+  it("uses the persisted fixed-store owner for a bare session workspace", async () => {
+    const cfg = fixedStoreConfig();
+    setRuntimeConfigSnapshot(cfg);
+    hoisted.loadSessionEntry.mockReturnValue({
+      agentId: "ops",
+      canonicalKey: "global",
+      cfg,
+      storePath: cfg.session.store,
+      entry: { sessionId: "sess-owned-global" },
+    });
+    hoisted.resolveAgentWorkspaceDir.mockImplementation((_cfg: unknown, agentId: string) =>
+      agentId === "ops" ? workspaceRoot : path.join(workspaceRoot, "wrong-research"),
     );
 
-    expect(payload.files.map((file: Record<string, unknown>) => [file.path, file.kind])).toEqual([
-      ["old-name.md", "modified"],
-      ["package.json", "modified"],
-      ["src/readme.md", "modified"],
-      ["ui/chat.ts", "modified"],
-    ]);
+    const payload = await files.ok(
+      "list",
+      { sessionKey: "global" },
+      { getRuntimeConfig: () => cfg },
+    );
+    expect(payload.root).toBe(workspaceRoot);
+  });
+
+  it("rejects a foreign agent before a bare fixed-store workspace write", async () => {
+    const cfg = fixedStoreConfig();
+    setRuntimeConfigSnapshot(cfg);
+
+    const error = await files.error(
+      "set",
+      {
+        sessionKey: "global",
+        agentId: "research",
+        path: "ui/chat.ts",
+        content: "foreign write\n",
+        expectedHash: hashContent("export const chat = true;\n"),
+      },
+      { getRuntimeConfig: () => cfg },
+    );
+
+    expect(error).toMatchObject({
+      code: "INVALID_REQUEST",
+      message: 'agent "research" does not match session key agent "ops"',
+    });
+    expect(readWorkspace("ui/chat.ts")).toBe("export const chat = true;\n");
+  });
+
+  it.each(["runs remotely", "exec node", "No workspace root"])(
+    "refuses to reveal: %s",
+    async (reason) => {
+      if (reason === "No workspace root") {
+        hoisted.resolveAgentWorkspaceDir.mockReturnValue(undefined);
+        mockSession({ sessionId: "sess-main", sessionFile: "sess-main.jsonl" });
+      } else if (reason === "exec node") {
+        mockSession({ sessionId: "sess-main", spawnedCwd: workspaceRoot, execNode: "build-mac" });
+      }
+      const context =
+        reason === "runs remotely"
+          ? {
+              workerSessionPlacementService: {
+                getMany: () => new Map([["sess-main", { state: "active" }]]),
+              },
+            }
+          : {};
+      const payload = await files.ok("reveal", {}, context);
+      if (reason === "No workspace root") {
+        expect(payload).toEqual({
+          ok: false,
+          error: "No workspace root is available for this session.",
+        });
+      } else {
+        expect(payload).toMatchObject({
+          ok: false,
+          path: workspaceRoot,
+          error: expect.stringContaining(reason),
+        });
+      }
+      expect(hoisted.execOpenPath).not.toHaveBeenCalled();
+    },
+  );
+
+  it("returns opener failures as successful RPC results", async () => {
+    hoisted.execOpenPath.mockRejectedValueOnce(new Error("xdg-open: no method available"));
+    const payload = await files.ok("reveal", {}, { logGateway: { warn: vi.fn() } });
+
+    expect(payload).toMatchObject({
+      ok: false,
+      path: workspaceRoot,
+      error: expect.stringContaining("headless environment"),
+    });
   });
 
   it("prefers the spawned workspace root over a nested spawned cwd", async () => {
-    const nestedCwd = path.join(workspaceRoot, "packages/app");
-    fs.mkdirSync(nestedCwd, { recursive: true });
-    writeWorkspaceFile(workspaceRoot, "packages/app/src/readme.md", "# Nested read me\n");
-    writeWorkspaceFile(workspaceRoot, "packages/shared/config.ts", "export const shared = true;\n");
-    hoisted.loadSessionEntry.mockReturnValue({
-      canonicalKey: "agent:main:main",
-      cfg: {},
-      storePath: path.join(workspaceRoot, ".sessions.json"),
-      entry: {
-        sessionId: "sess-main",
-        sessionFile: "sess-main.jsonl",
-        spawnedCwd: nestedCwd,
-        spawnedWorkspaceDir: workspaceRoot,
-      },
+    writeWorkspace("packages/app/src/readme.md", "# Nested read me\n");
+    writeWorkspace("packages/shared/config.ts", "export const shared = true;\n");
+    mockSession({
+      sessionId: "sess-main",
+      sessionFile: "sess-main.jsonl",
+      spawnedCwd: workspacePath("packages/app"),
+      spawnedWorkspaceDir: workspaceRoot,
     });
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      visit(assistantToolCall("read", { path: "src/readme.md" }), 1);
-      visit(assistantToolCall("read", { path: "../shared/config.ts" }), 2);
-      return 2;
-    });
-
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-      }),
-    );
-
-    expect(payload.root).toBe(workspaceRoot);
-    expect(payload.files).toEqual([
-      expect.objectContaining({
-        missing: false,
-        path: "../shared/config.ts",
-      }),
-      expect.objectContaining({
-        missing: false,
-        path: "src/readme.md",
-      }),
+    mockVisibleMessages([
+      assistantToolCall("read", { path: "src/readme.md" }),
+      assistantToolCall("read", { path: "../shared/config.ts" }),
     ]);
-    expect(
-      payload.browser.entries.map((entry: Record<string, unknown>) => [
-        entry.path,
-        entry.kind,
-        entry.sessionKind,
-      ]),
-    ).toEqual([
+
+    const payload = await files.ok("list");
+
+    expect(payload).toMatchObject({
+      root: workspaceRoot,
+      files: [
+        { missing: false, path: "../shared/config.ts" },
+        { missing: false, path: "src/readme.md" },
+      ],
+    });
+    expect(browserKinds(payload.browser.entries)).toEqual([
       ["packages", "directory", "read"],
       ["src", "directory", undefined],
       ["ui", "directory", undefined],
       ["package.json", "file", undefined],
     ]);
 
-    const preview = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.get", {
-        sessionKey: "agent:main:main",
-        path: "src/readme.md",
-      }),
-    );
-    expect(preview.file.content).toBe("# Nested read me\n");
-
-    const browserPreview = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.get", {
-        sessionKey: "agent:main:main",
-        path: "packages/app/src/readme.md",
-      }),
-    );
-    expect(browserPreview.file.content).toBe("# Nested read me\n");
-
-    const parentRelativePreview = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.get", {
-        sessionKey: "agent:main:main",
-        path: "../shared/config.ts",
-      }),
-    );
-    expect(parentRelativePreview.file.content).toBe("export const shared = true;\n");
-
-    const parentRelativeBrowserPreview = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.get", {
-        sessionKey: "agent:main:main",
-        path: "packages/shared/config.ts",
-      }),
-    );
-    expect(parentRelativeBrowserPreview.file.content).toBe("export const shared = true;\n");
+    for (const [name, expected] of [
+      [
+        "src/readme.md",
+        { content: "# Nested read me\n", workspacePath: "packages/app/src/readme.md" },
+      ],
+      [workspacePath("src/readme.md"), { content: "# Read me\n", workspacePath: "src/readme.md" }],
+      ["packages/app/src/readme.md", { content: "# Nested read me\n" }],
+      ["packages//app/src/readme.md", { workspacePath: "packages/app/src/readme.md" }],
+      ["../shared/config.ts", { content: "export const shared = true;\n" }],
+      ["packages/shared/config.ts", { content: "export const shared = true;\n" }],
+    ] as const) {
+      await expectFile(name, expected);
+    }
   });
 
-  it("falls back to the configured agent workspace for sessions without spawned metadata", async () => {
-    hoisted.loadSessionEntry.mockReturnValue({
-      canonicalKey: "agent:main:main",
-      cfg: {},
-      storePath: path.join(workspaceRoot, ".sessions.json"),
-      entry: {
-        sessionId: "sess-main",
-        sessionFile: "sess-main.jsonl",
-      },
+  it("round-trips listed folders beginning with two dots", async () => {
+    writeWorkspace("..notes/readme.md", "# Notes\n");
+    const root = await files.ok("list");
+    const selected = root.browser.entries.find(
+      (entry: Record<string, unknown>) => entry.name === "..notes",
+    );
+    const folder = await files.ok("list", { path: selected.path });
+    expect(folder.browser).toMatchObject({
+      path: "..notes",
+      parentPath: "",
+      entries: [{ path: "..notes/readme.md", kind: "file" }],
     });
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      visit(assistantToolCall("read", { path: "src/readme.md" }), 1);
-      return 1;
-    });
+    await expectFile(folder.browser.entries[0].path, { content: "# Notes\n" });
+  });
 
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-      }),
+  it("lists the admitted local root without a separate metadata probe", async () => {
+    mockVisibleMessages([]);
+    const stat = vi.spyOn(workspaceFs, "statWorkspacePath");
+    try {
+      const payload = await files.ok("list");
+      expect(browserKinds(payload.browser.entries)).toEqual([
+        ["src", "directory", undefined],
+        ["ui", "directory", undefined],
+        ["package.json", "file", undefined],
+      ]);
+      expect(stat).not.toHaveBeenCalled();
+    } finally {
+      stat.mockRestore();
+    }
+  });
+
+  it.each([
+    { cwd: "", prefix: "" },
+    { cwd: "ui", prefix: "../" },
+  ])("omits existing directories from file activity with cwd '$cwd'", async ({ cwd, prefix }) => {
+    writeWorkspace(".cache/note.txt", "cached note\n");
+    fs.symlinkSync(
+      outsideDirs.make("session-files-directory-"),
+      workspacePath("cache-link"),
+      "dir",
+    );
+    mockSession({
+      sessionId: "sess-directories",
+      spawnedCwd: workspacePath(cwd),
+      spawnedWorkspaceDir: workspaceRoot,
+    });
+    mockVisibleMessages(
+      [
+        prefix || ".",
+        `${prefix}.cache`,
+        `${prefix}ui`,
+        workspacePath("src"),
+        `${prefix}src/readme.md`,
+        `${prefix}missing.txt`,
+        `${prefix}cache-link`,
+      ].map((filePath) => assistantToolCall("read", { path: filePath })),
     );
 
-    expect(hoisted.resolveAgentWorkspaceDir).toHaveBeenCalledWith(expect.any(Object), "main");
-    expect(payload.root).toBe(workspaceRoot);
+    const payload = await files.ok("list");
     expect(payload.files).toEqual([
-      expect.objectContaining({
-        missing: false,
-        path: "src/readme.md",
-      }),
+      expect.objectContaining({ path: `${prefix}cache-link`, kind: "read", missing: true }),
+      expect.objectContaining({ path: `${prefix}missing.txt`, kind: "read", missing: true }),
+      expect.objectContaining({ path: `${prefix}src/readme.md`, kind: "read", missing: false }),
     ]);
-    expect(payload.browser).toBeDefined();
-  });
-
-  it("uses the canonical session owner for configured workspace fallback", async () => {
-    hoisted.loadSessionEntry.mockReturnValue({
-      canonicalKey: "agent:aiden:main",
-      cfg: {},
-      storePath: path.join(workspaceRoot, ".sessions.json"),
-      entry: {
-        sessionId: "sess-main",
-        sessionFile: "sess-main.jsonl",
-      },
-    });
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      visit(assistantToolCall("read", { path: "src/readme.md" }), 1);
-      return 1;
-    });
-
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-      }),
-    );
-
-    expect(hoisted.resolveAgentWorkspaceDir).toHaveBeenCalledWith(expect.any(Object), "aiden");
-    expect(payload.root).toBe(workspaceRoot);
-    expect(payload.files).toEqual([
-      expect.objectContaining({
-        missing: false,
-        path: "src/readme.md",
-      }),
-    ]);
-  });
-
-  it("browses and searches workspace files without previewing browser-only files", async () => {
-    const folderPayload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-        path: "ui",
-      }),
-    );
-
-    expect(folderPayload.browser.parentPath).toBe("");
-    expect(
-      folderPayload.browser.entries.map((entry: Record<string, unknown>) => [
-        entry.path,
-        entry.kind,
-        entry.sessionKind,
+    expect(payload.browser.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: ".cache", kind: "directory" }),
+        expect.objectContaining({ path: "src", kind: "directory" }),
+        expect.objectContaining({ path: "ui", kind: "directory" }),
       ]),
-    ).toEqual([
-      ["ui/chat.ts", "file", "modified"],
-      ["ui/vite.config.ts", "file", undefined],
-    ]);
-
-    const searchPayload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-        search: "vite",
-      }),
     );
-
-    expect(searchPayload.browser.search).toBe("vite");
-    expect(
-      searchPayload.browser.entries.map((entry: Record<string, unknown>) => entry.path),
-    ).toEqual(["ui/vite.config.ts"]);
-
-    const error = expectError(
-      await invokeSessionFilesHandler("sessions.files.get", {
-        sessionKey: "agent:main:main",
-        path: "ui/vite.config.ts",
-      }),
-    );
-
-    expect(error.details).toMatchObject({
-      path: "ui/vite.config.ts",
-      type: "session_file_not_found",
+    expect((await files.ok("list", { path: ".cache" })).browser).toMatchObject({
+      path: ".cache",
+      entries: [{ path: ".cache/note.txt", kind: "file" }],
     });
+    expect(await errorType("get", `${prefix}.cache`)).toBe("session_file_not_found");
+  });
+
+  it("keeps directories first and excludes symlinks from the browser entry cap", async () => {
+    for (let index = 0; index < 250; index += 1) {
+      const name = `a-${String(index).padStart(3, "0")}.txt`;
+      writeWorkspace(`exact/${name}`, "");
+      writeWorkspace(`mixed/${name}`, "");
+    }
+    writeWorkspace("mixed/zzz-dir/note.txt", "nested\n");
+    for (const dir of ["exact", "mixed"]) {
+      fs.symlinkSync(workspacePath("package.json"), workspacePath(dir, "00-link-file"));
+      fs.symlinkSync(workspacePath("src"), workspacePath(dir, "00-link-dir"), "dir");
+    }
+
+    const exact = await files.ok("list", { path: "exact" });
+    expect(exact.browser.entries).toHaveLength(250);
+    expect(exact.browser).not.toHaveProperty("truncated");
+    expect(exact.browser.entries.at(-1)).toMatchObject({ path: "exact/a-249.txt", kind: "file" });
+
+    const mixed = await files.ok("list", { path: "mixed" });
+    expect(mixed.browser).toMatchObject({ truncated: true });
+    expect(mixed.browser.entries).toHaveLength(250);
+    expect(mixed.browser.entries[0]).toMatchObject({ path: "mixed/zzz-dir", kind: "directory" });
+    expect(mixed.browser.entries).not.toContainEqual(
+      expect.objectContaining({ name: expect.stringMatching(/^00-link-/) }),
+    );
   });
 
   it("truncates broad workspace searches by visited entries, not only by matches", async () => {
     for (let index = 0; index < 5_025; index += 1) {
-      writeWorkspaceFile(workspaceRoot, `bulk-${String(index).padStart(4, "0")}.txt`, "");
+      writeWorkspace(`bulk-${String(index).padStart(4, "0")}.txt`, "");
     }
-    writeWorkspaceFile(workspaceRoot, "zz-tail-needle.ts", "export const needle = true;\n");
+    writeWorkspace("zz-tail-needle.ts", "");
 
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-        search: "needle",
-      }),
-    );
+    const payload = await files.ok("list", { search: "needle" });
 
-    expect(payload.browser).toMatchObject({
-      search: "needle",
-      truncated: true,
-    });
-    expect(payload.browser.entries).toEqual([]);
+    expect(payload.browser).toMatchObject({ search: "needle", truncated: true, entries: [] });
   });
 
-  it("does not read absolute paths outside the configured workspace", async () => {
-    const outsidePath = path.join(os.tmpdir(), `openclaw-outside-${Date.now()}.txt`);
-    fs.writeFileSync(outsidePath, "outside\n", "utf8");
-    hoisted.loadSessionEntry.mockReturnValue({
-      canonicalKey: "agent:main:main",
-      cfg: {},
-      storePath: path.join(workspaceRoot, ".sessions.json"),
-      entry: {
-        sessionId: "sess-main",
-        sessionFile: "missing-session.jsonl",
-      },
-    });
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      visit(assistantToolCall("read", { path: outsidePath }), 1);
-      return 1;
-    });
+  it.each(["dist", ".git/objects"])(
+    "marks excluded content, but not repository metadata, incomplete (%s)",
+    async (excluded) => {
+      writeWorkspace("src/REPORT.md", "# Source report\n");
+      writeWorkspace(`${excluded}/REPORT.md`, "# Excluded report\n");
+      const { browser } = await files.ok("list", { search: "REPORT.md" });
+      expect(browser).toMatchObject({ search: "REPORT.md", entries: [{ path: "src/REPORT.md" }] });
+      if (excluded === "dist") {
+        expect(browser.truncated).toBe(true);
+      } else {
+        expect(browser).not.toHaveProperty("truncated");
+      }
+    },
+  );
 
-    try {
-      const error = expectError(
-        await invokeSessionFilesHandler("sessions.files.get", {
-          sessionKey: "agent:main:main",
-          path: outsidePath,
-        }),
+  it.each([
+    ["München", "Mu\u0308nchen.md"],
+    ["Mu\u0308nchen", "München.md"],
+    ["Σ", "ΕΛΕΓΧΟΣ/README.md"],
+    ["σ", "ΕΛΕΓΧΟΣ/README.md"],
+    ["ς", "ΕΛΕΓΧΟΣ/README.md"],
+    ["ς", "σ/README.md"],
+  ])(
+    "finds case- and canonically equivalent workspace paths without rewriting them (%s)",
+    async (query, filename) => {
+      writeWorkspace(filename, "# Canonically equivalent filename\n");
+
+      const { browser } = await files.ok("list", { search: query });
+
+      expect(browser.entries).toEqual(
+        expect.arrayContaining([expect.objectContaining({ path: filename })]),
       );
+    },
+  );
 
-      expect(error.details).toMatchObject({
-        path: outsidePath,
-        type: "session_file_not_found",
+  it.runIf(process.platform === "linux")(
+    "reports non-UTF-8 filenames during workspace browse",
+    async () => {
+      const invalidPath = Buffer.concat([
+        Buffer.from(path.join(workspaceRoot, "ui") + path.sep),
+        Buffer.from([0xff]),
+      ]);
+      fs.writeFileSync(invalidPath, "unaddressable file");
+
+      await expect(files.request("list", { path: "ui" })).rejects.toMatchObject({
+        code: "invalid-path",
+        message: 'Cannot list workspace directory "ui": directory entry name is not valid UTF-8',
       });
-    } finally {
-      fs.rmSync(outsidePath, { force: true });
-    }
-  });
-
-  it("does not follow workspace symlinks for file previews", async () => {
-    const outsidePath = path.join(os.tmpdir(), `openclaw-linked-${Date.now()}.txt`);
-    fs.writeFileSync(outsidePath, "linked outside\n", "utf8");
-    fs.symlinkSync(outsidePath, path.join(workspaceRoot, "linked.txt"));
-
-    try {
-      const error = expectError(
-        await invokeSessionFilesHandler("sessions.files.get", {
-          sessionKey: "agent:main:main",
-          path: "linked.txt",
-        }),
-      );
-
-      expect(error.details).toMatchObject({
-        path: "linked.txt",
-        type: "session_file_not_found",
-      });
-    } finally {
-      fs.rmSync(outsidePath, { force: true });
-    }
-  });
+      expect(readWorkspace("ui/vite.config.ts")).toBe("export default {};\n");
+      expect(fs.readFileSync(invalidPath, "utf8")).toBe("unaddressable file");
+    },
+  );
 
   it("does not follow symlinked parent directories for file previews", async () => {
-    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-linked-parent-"));
+    const outsideDir = outsideDirs.make("session-files-parent-");
     writeWorkspaceFile(outsideDir, "secret.txt", "linked parent outside\n");
     fs.symlinkSync(outsideDir, path.join(workspaceRoot, "linked-dir"), "dir");
 
-    try {
-      const error = expectError(
-        await invokeSessionFilesHandler("sessions.files.get", {
-          sessionKey: "agent:main:main",
-          path: "linked-dir/secret.txt",
-        }),
-      );
-
-      expect(error.details).toMatchObject({
-        path: "linked-dir/secret.txt",
-        type: "session_file_not_found",
-      });
-    } finally {
-      fs.rmSync(outsideDir, { recursive: true, force: true });
-    }
-  });
-
-  it("returns integer file timestamps for protocol responses", async () => {
-    const datedPath = path.join(workspaceRoot, "dated.txt");
-    writeWorkspaceFile(workspaceRoot, "dated.txt", "dated\n");
-    fs.utimesSync(datedPath, 1_700_000_000.123, 1_700_000_000.123);
-
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-      }),
-    );
-    const entry = payload.browser.entries.find(
-      (browserEntry: Record<string, unknown>) => browserEntry.path === "dated.txt",
-    );
-
-    expect(Number.isInteger(entry.updatedAtMs)).toBe(true);
+    expect(await errorType("get", "linked-dir/secret.txt")).toBe("session_file_not_found");
   });
 
   it("does not browse paths outside the session workspace root", async () => {
-    const payload = expectOkPayload(
-      await invokeSessionFilesHandler("sessions.files.list", {
-        sessionKey: "agent:main:main",
-        path: "../",
-      }),
-    );
+    const payload = await files.ok("list", { path: "../" });
 
     expect(payload.root).toBe(workspaceRoot);
     expect(payload.browser).toBeUndefined();
   });
 
   it("does not derive a workspace root from transcript cwd", async () => {
-    const sessionsDir = path.join(workspaceRoot, "custom-sessions");
-    const transcriptCwd = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-transcript-cwd-"));
+    const transcriptCwd = outsideDirs.make("session-files-transcript-");
     writeWorkspaceFile(transcriptCwd, "secret.txt", "transcript cwd secret\n");
-    fs.mkdirSync(sessionsDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(sessionsDir, "sess-main.jsonl"),
+    writeWorkspace(
+      "custom-sessions/sess-main.jsonl",
       `${JSON.stringify({ cwd: transcriptCwd })}\n`,
-      "utf8",
     );
-    hoisted.loadSessionEntry.mockReturnValue({
-      canonicalKey: "agent:main:main",
-      cfg: {},
-      storePath: path.join(sessionsDir, "sessions.json"),
-      entry: {
-        sessionId: "sess-main",
-        sessionFile: "sess-main.jsonl",
-      },
-    });
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      visit(assistantToolCall("read", { path: "secret.txt" }), 1);
-      return 1;
-    });
-    try {
-      const listPayload = expectOkPayload(
-        await invokeSessionFilesHandler("sessions.files.list", {
-          sessionKey: "agent:main:main",
-        }),
-      );
+    mockSession(
+      { sessionId: "sess-main", sessionFile: "sess-main.jsonl" },
+      "main",
+      workspacePath("custom-sessions/sessions.json"),
+    );
+    mockVisibleMessages([assistantToolCall("read", { path: "secret.txt" })]);
+    const listPayload = await files.ok("list");
 
-      expect(listPayload.root).toBe(workspaceRoot);
-      expect(listPayload.browser).toBeDefined();
-      expect(listPayload.files).toMatchObject([
-        {
-          missing: true,
-          path: "secret.txt",
-        },
-      ]);
+    expect(listPayload).toMatchObject({
+      root: workspaceRoot,
+      browser: expect.any(Object),
+      files: [{ missing: true, path: "secret.txt" }],
+    });
+    expect(await errorType("get", "secret.txt")).toBe("session_file_not_found");
+  });
 
-      const error = expectError(
-        await invokeSessionFilesHandler("sessions.files.get", {
-          sessionKey: "agent:main:main",
-          path: "secret.txt",
-        }),
-      );
-      expect(error.details).toMatchObject({
-        path: "secret.txt",
-        type: "session_file_not_found",
+  it("refreshes committed identity bytes after a pending pre-write read", async () => {
+    const identityPath = workspacePath("IDENTITY.md");
+    const original = "- Name: Before\n";
+    const replacement = "- Name: After\n";
+    writeWorkspace("IDENTITY.md", original);
+    const captured = createDeferred();
+    const release = createDeferred();
+    const joined = createDeferred();
+    let firstRead = true;
+    const worker = vi.spyOn(WorkerTaskPool.prototype, "run").mockImplementation(async () => {
+      const snapshot = identityFile.readIdentityFileSnapshot({ identityPath });
+      if (firstRead) {
+        firstRead = false;
+        captured.resolve();
+        await release.promise;
+      }
+      return snapshot;
+    });
+    const loadIdentity = identityFile.loadAgentIdentityFromWorkspaceAsync;
+    let identityLoads = 0;
+    const load = vi
+      .spyOn(identityFile, "loadAgentIdentityFromWorkspaceAsync")
+      .mockImplementation((workspace) => {
+        const pending = loadIdentity(workspace);
+        if (++identityLoads === 2) {
+          joined.resolve();
+        }
+        return pending;
       });
+    const staleRead = identityFile.loadAgentIdentityFromWorkspaceAsync(workspaceRoot);
+    let publication: Promise<identityFile.AgentIdentityFile | null> | undefined;
+    const broadcast = vi.fn(() => {
+      publication = identityFile.loadAgentIdentityFromWorkspaceAsync(workspaceRoot);
+    });
+    let save: ReturnType<typeof invoke> | undefined;
+    try {
+      await awaitGateBeforeSettlement(captured.promise, staleRead, "identity read was not started");
+      save = saveFile(identityPath, replacement, original, { broadcast });
+      await awaitGateBeforeSettlement(joined.promise, save, "identity read was not joined");
+      expect(fs.readFileSync(identityPath, "utf8")).toBe(replacement);
+      expect(broadcast).not.toHaveBeenCalled();
+      release.resolve();
+      expectOkPayload(await save);
+      expect(broadcast).toHaveBeenCalledExactlyOnceWith("agent.identity.changed", {
+        agentId: "main",
+      });
+      expect(await staleRead).toEqual({ name: "Before" });
+      expect(await publication).toEqual({ name: "After" });
     } finally {
-      fs.rmSync(transcriptCwd, { recursive: true, force: true });
+      release.resolve();
+      await Promise.allSettled([staleRead, ...(save ? [save] : [])]);
+      load.mockRestore();
+      worker.mockRestore();
     }
   });
 
-  it("reports oversized existing files without marking them missing", async () => {
-    writeWorkspaceFile(workspaceRoot, "large.log", "x".repeat(260 * 1024));
-    hoisted.visitSessionMessagesAsync.mockImplementation(async (_scope, visit) => {
-      visit(assistantToolCall("read", { path: "large.log" }), 1);
-      return 1;
+  it.each(["nested", "project", "conflict"] as const)(
+    "does not invalidate agent identity for a %s file save",
+    async (variant) => {
+      const name = variant === "nested" ? "ui/IDENTITY.md" : "IDENTITY.md";
+      const original = "- Name: Before\n";
+      writeWorkspace(name, original);
+      if (variant === "project") {
+        hoisted.resolveAgentWorkspaceDir.mockReturnValue(workspacePath("agent"));
+      }
+      const broadcast = vi.fn();
+      const calls = await saveFile(
+        name,
+        "- Name: After\n",
+        variant === "conflict" ? "stale" : original,
+        { broadcast },
+      );
+      if (variant === "conflict") {
+        expect(expectError(calls).details.type).toBe("session_file_conflict");
+        expect(readWorkspace(name)).toBe(original);
+      } else {
+        expectOkPayload(calls);
+        expect(readWorkspace(name)).toBe("- Name: After\n");
+      }
+      expect(broadcast).not.toHaveBeenCalled();
+    },
+  );
+
+  it("allows only one concurrent save across nested workspace aliases", async () => {
+    const original = "export default {};\n";
+    const firstSession = hoisted.loadSessionEntry();
+    const nestedKey = "agent:main:nested";
+    const nestedSession = {
+      ...firstSession,
+      canonicalKey: nestedKey,
+      entry: { ...firstSession.entry, sessionId: "nested", spawnedCwd: workspacePath("ui") },
+    };
+    hoisted.loadSessionEntry.mockImplementation((key: string) =>
+      key === nestedKey ? nestedSession : firstSession,
+    );
+    const [first, second] = await Promise.all([
+      saveFile("ui/vite.config.ts", "export default { first: true };\n", original),
+      files.request("set", {
+        sessionKey: nestedKey,
+        path: "./vite.config.ts",
+        content: "export default { second: true };\n",
+        expectedHash: hashContent(original),
+      }),
+    ]);
+
+    const calls = [...first, ...second];
+    expect(calls.filter((call) => call?.ok)).toHaveLength(1);
+    const conflict = expectError(calls.filter((call) => !call.ok));
+    expect(conflict.details).toMatchObject({ type: "session_file_conflict" });
+    const content = readWorkspace("ui/vite.config.ts");
+    expect(["export default { first: true };\n", "export default { second: true };\n"]).toContain(
+      content,
+    );
+    expect(conflict.details.currentHash).toBe(hashContent(content));
+    const saved = expectOkPayload(calls.filter((call) => call.ok));
+    expect(saved.file.hash).toBe(hashContent(content));
+    expect(saved.file.content).toBeUndefined();
+  });
+
+  it("rejects oversized replacement content before allocating an encoded Buffer", async () => {
+    const content = "é".repeat(128 * 1024 + 1);
+    const bufferFrom = vi.spyOn(Buffer, "from");
+    try {
+      const error = expectError(
+        await saveFile("ui/vite.config.ts", content, "export default {};\n"),
+      );
+
+      expect(error.details).toMatchObject({
+        maxPreviewBytes: 256 * 1024,
+        path: "ui/vite.config.ts",
+        size: 256 * 1024 + 2,
+        type: "session_file_too_large",
+      });
+      expect(error.details).not.toHaveProperty("root");
+      expect(error.details).not.toHaveProperty("source");
+      expect(bufferFrom).not.toHaveBeenCalled();
+    } finally {
+      bufferFrom.mockRestore();
+    }
+  });
+
+  it("round-trips a UTF-8 BOM through get and set", async () => {
+    const original = "\uFEFFexport default {};\n";
+    writeWorkspaceFile(workspaceRoot, "bom.ts", original);
+
+    const preview = await files.ok("get", "bom.ts");
+    expect(preview.file.content).toBe(original);
+    expect(preview.file.hash).toBe(hashContent(original));
+
+    const next = "\uFEFFexport default { bom: true };\n";
+    await files.ok("set", {
+      path: "bom.ts",
+      content: next,
+      expectedHash: preview.file.hash,
+    });
+    const bytes = fs.readFileSync(path.join(workspaceRoot, "bom.ts"));
+    expect([...bytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    expect(bytes.toString("utf8")).toBe(next);
+  });
+
+  it("keeps a missing home reference missing when a literal ~ folder has the same path", async () => {
+    const project = path.basename(workspaceRoot);
+    writeWorkspaceFile(workspaceRoot, `~/${project}/report.txt`, "literal\n");
+    await withEnvAsync(
+      { HOME: path.dirname(workspaceRoot), OPENCLAW_HOME: path.dirname(workspaceRoot) },
+      async () => {
+        expect(await errorType("get", `~/${project}/report.txt`)).toBe("session_file_not_found");
+        expect((await files.ok("get", `./~/${project}/report.txt`)).file.content).toBe("literal\n");
+        writeWorkspaceFile(workspaceRoot, "report.txt", "home\n");
+        expect((await files.ok("get", `~/${project}/report.txt`)).file.content).toBe("home\n");
+      },
+    );
+  });
+
+  it("reads a home document's assets from home, and a literal ~ document's beside it", async () => {
+    const project = path.basename(workspaceRoot);
+    const html = '<link rel="stylesheet" href="style.css">';
+    writeWorkspaceFile(workspaceRoot, "docs/index.html", html);
+    writeWorkspaceFile(workspaceRoot, "docs/style.css", "home\n");
+    writeWorkspaceFile(workspaceRoot, `~/${project}/docs/index.html`, html);
+    writeWorkspaceFile(workspaceRoot, `~/${project}/docs/style.css`, "literal\n");
+    await withEnvAsync(
+      { HOME: path.dirname(workspaceRoot), OPENCLAW_HOME: path.dirname(workspaceRoot) },
+      async () => {
+        const css = async (document: string) =>
+          (await files.ok("assets", { path: document, refs: ["style.css"] })).assets.map(
+            (asset: { content: string }) => Buffer.from(asset.content, "base64").toString(),
+          );
+        expect(await css(`~/${project}/docs/index.html`)).toEqual(["home\n"]);
+        expect(await css(`./~/${project}/docs/index.html`)).toEqual(["literal\n"]);
+      },
+    );
+  });
+
+  it("saves a literal ~ folder file without writing its home sibling", async () => {
+    writeWorkspaceFile(workspaceRoot, "report.txt", "same\n");
+    writeWorkspaceFile(workspaceRoot, "~/report.txt", "same\n");
+    await withEnvAsync({ HOME: workspaceRoot, OPENCLAW_HOME: workspaceRoot }, async () => {
+      const preview = await files.ok("get", "./~/report.txt");
+      expect(preview.file.workspacePath).toBe("./~/report.txt");
+
+      const saved = await files.ok("set", {
+        path: preview.file.workspacePath,
+        content: "edited\n",
+        expectedHash: preview.file.hash,
+      });
+
+      expect(saved.file.workspacePath).toBe("./~/report.txt");
+    });
+    expect(fs.readFileSync(path.join(workspaceRoot, "~", "report.txt"), "utf8")).toBe("edited\n");
+    expect(fs.readFileSync(path.join(workspaceRoot, "report.txt"), "utf8")).toBe("same\n");
+  });
+
+  it.each([
+    ["NUL replacement", "ui/vite.config.ts", "before\0after", "export default {};\n"],
+    [
+      "binary target",
+      "logo.png",
+      "text\n",
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]),
+    ],
+  ] as const)(
+    "rejects an unsafe %s without changing the file",
+    async (_label, name, content, original) => {
+      fs.writeFileSync(workspacePath(name), original);
+      const error = expectError(await saveFile(name, content, original));
+      expect(error.details).toMatchObject({ path: name, type: "session_file_unsafe" });
+      expect(fs.readFileSync(workspacePath(name))).toEqual(Buffer.from(original));
+    },
+  );
+
+  it("registers session assets and rejects more than 64 references before loading files", async () => {
+    const empty = await files.ok("assets", { path: "index.html", refs: [] });
+    expect(empty).toEqual({ assets: [] });
+    const error = await files.error("assets", {
+      path: "index.html",
+      refs: Array.from({ length: 65 }, (_, index) => `image-${index}.png`),
+    });
+    expect(error.code).toBe("INVALID_REQUEST");
+  });
+});
+
+describe("sessions.files preview formats", () => {
+  const remoteDirs = useAutoCleanupTempDirTracker(afterEach);
+  let releaseRemote: (() => void) | undefined;
+
+  afterEach(() => {
+    releaseRemote?.();
+    releaseRemote = undefined;
+  });
+
+  it("browses and previews the workspace owner's files without exposing a local copy or unsafe edits", async () => {
+    const remote = remoteDirs.make("session-remote-preview-");
+    fs.writeFileSync(path.join(workspaceRoot, "result.json"), "Gateway decoy");
+    fs.symlinkSync("result.json", path.join(remote, "result-link.json"));
+    fs.writeFileSync(path.join(remote, "result.json"), '{"total":46}');
+    fs.writeFileSync(path.join(remote, "large.txt"), "x".repeat(256 * 1024 + 1));
+    const owner = await openSafeRoot(remote, { symlinks: "reject" });
+    let includeFileTypes = true;
+    let denyLegacyChild = false;
+    const ownerPath = (filePath: string) => path.relative(workspaceRoot, filePath);
+    const readFile = vi.fn(
+      async ({ filePath, maxBytes }: { filePath: string; maxBytes?: number }) =>
+        (await owner.read(ownerPath(filePath), { maxBytes })).buffer,
+    );
+    releaseRemote = registerAgentWorkspaceAccess(workspaceRoot, {
+      bridge: {
+        readFile,
+        writeFile: async () => {
+          throw new Error("Unexpected non-CAS write");
+        },
+        stat: async ({ filePath }) => {
+          if (denyLegacyChild && ownerPath(filePath) === "result.json") {
+            throw Object.assign(new Error("node denied file stat"), { code: "PERMISSION_DENIED" });
+          }
+          const stat = fs.lstatSync(path.join(remote, ownerPath(filePath)), {
+            throwIfNoEntry: false,
+          });
+          if (!stat) {
+            return null;
+          }
+          if (stat.isSymbolicLink()) {
+            throw Object.assign(new Error("node rejected symlink"), { code: "SYMLINK_REDIRECT" });
+          }
+          return {
+            type: stat.isFile() ? "file" : stat.isDirectory() ? "directory" : "other",
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+          };
+        },
+        readDirectory: async ({ filePath }) =>
+          (await owner.list(ownerPath(filePath), { withFileTypes: true })).map((entry) => ({
+            name: entry.name,
+            isDirectory: entry.isDirectory,
+            isFile: includeFileTypes ? entry.isFile : undefined,
+            size: entry.size,
+            mtimeMs: entry.mtimeMs,
+          })),
+      },
+    });
+    const payload = await files.ok("get", "result.json");
+    expect(payload.file).toMatchObject({
+      content: '{"total":46}',
+      previewKind: "text",
+      missing: false,
+    });
+    expect(payload.file.hash).toBeUndefined();
+    for (includeFileTypes of [true, false]) {
+      const listed = await files.ok("list");
+      expect(listed.browser.entries.map((entry: { name: string }) => entry.name)).toEqual([
+        "large.txt",
+        "result.json",
+      ]);
+      expect(listed.gitCheckout).toBeUndefined();
+    }
+    denyLegacyChild = true;
+    await expect(files.request("list")).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    denyLegacyChild = false;
+    const reveal = await files.ok("reveal");
+    expect(reveal).toMatchObject({ ok: false, error: expect.stringContaining("remote host") });
+    expect((await files.error("get", "large.txt")).details).toMatchObject({
+      type: "session_file_too_large",
+      root: payload.root,
+      size: 256 * 1024 + 1,
+    });
+    await expect(saveFile("result.json", "changed", '{"total":46}')).rejects.toThrow(
+      "conflict-safe editing",
+    );
+    expect(readWorkspace("result.json")).toBe("Gateway decoy");
+    releaseRemote();
+    await expect(files.request("get", "result.json")).rejects.toThrow("stopped or not ready");
+  });
+
+  it("reports the preview limit when a remote file grows between stat and fetch", async () => {
+    releaseRemote = registerAgentWorkspaceAccess(workspaceRoot, {
+      bridge: {
+        stat: async () => ({ type: "file", size: 14, mtimeMs: 1 }),
+        readFile: async () => {
+          throw Object.assign(new Error("node refused oversized file"), { code: "FILE_TOO_LARGE" });
+        },
+        writeFile: async () => {
+          throw new Error("unexpected write");
+        },
+      },
+    });
+    expect((await files.error("get", "growing.txt")).details).toMatchObject({
+      type: "session_file_too_large",
+      root: workspaceRoot,
+    });
+  });
+
+  it.each(TEXT_PREVIEW_FIXTURES)("keeps detected $format text editable", async (fixture) => {
+    const fileName = `detected-${fixture.format.toLowerCase().replaceAll(" ", "-")}.bin`;
+    fs.writeFileSync(path.join(workspaceRoot, fileName), fixture.content, "utf8");
+    await expectText(fileName, fixture.content, { mimeType: fixture.mimeType });
+  });
+});
+
+describe("sessions.files touched-file folds", () => {
+  function page(
+    cursor: string,
+    events: ReturnType<typeof visibleMessageEvent>[] = [],
+    hasMore = false,
+  ) {
+    return { kind: "page", cursor, events, hasMore, serializedBytes: 100 };
+  }
+  const listTouched = () => files.ok("list");
+  const touchedKinds = (payload: Record<string, unknown>[]) =>
+    payload.map((file) => [file.path, file.kind]);
+  const toolPage = (cursor: string, name: string, filePath: string) =>
+    page(cursor, [visibleMessageEvent(assistantToolCall(name, { path: filePath }), 1)]);
+
+  it("retains incremental cursors across more than 16 concurrently viewed sessions", async () => {
+    hoisted.resolveAgentWorkspaceDir.mockReturnValue(undefined);
+    const storePath = path.join(workspaceRoot, "visible-sessions.sqlite");
+    hoisted.loadSessionEntry.mockImplementation((key: string) => {
+      const sessionId = key.split(":").at(-1)!;
+      return {
+        agentId: "main",
+        canonicalKey: key,
+        cfg: {},
+        storePath,
+        entry: { sessionId, sessionFile: `sqlite:main:${sessionId}:${storePath}` },
+      };
+    });
+    hoisted.readDelta.mockImplementation((scope) => page(`${scope.sessionId}-cursor`, [], false));
+
+    const sessionKeys = Array.from({ length: 24 }, (_, index) => `agent:main:visible-${index}`);
+    for (const key of sessionKeys) {
+      expectOkPayload(await invoke("sessions.files.list", { sessionKey: key }));
+    }
+    expectOkPayload(await invoke("sessions.files.list", { sessionKey: sessionKeys[0] }));
+
+    expect(hoisted.readDelta.mock.lastCall?.[1]).toMatchObject({
+      cursor: "visible-0-cursor",
+    });
+  });
+
+  it("yields between SQLite pages and shares one concurrent fold per session", async () => {
+    useSqliteSession(hoisted.loadSessionEntry, workspaceRoot, "sess-touched-singleflight");
+    const firstPageRead = createDeferred();
+    let otherWorkRan = false;
+    setImmediate(() => {
+      otherWorkRan = true;
+    });
+    hoisted.readDelta.mockImplementation((_scope, limits) => {
+      if (limits.cursor !== undefined) {
+        expect(limits.cursor).toBe("singleflight-page-1");
+        expect(otherWorkRan).toBe(true);
+      } else {
+        firstPageRead.resolve();
+      }
+      return page(
+        limits.cursor === undefined ? "singleflight-page-1" : "singleflight-final",
+        [],
+        limits.cursor === undefined,
+      );
     });
 
-    const error = expectError(
-      await invokeSessionFilesHandler("sessions.files.get", {
-        sessionKey: "agent:main:main",
-        path: "large.log",
-      }),
+    const first = files.request("list");
+    const second = files.request("list");
+
+    await firstPageRead.promise;
+    expect(hoisted.readDelta).toHaveBeenCalledTimes(1);
+    for (const result of await Promise.all([first, second])) {
+      expectOkPayload(result);
+    }
+    expect(hoisted.readDelta).toHaveBeenCalledTimes(2);
+  });
+
+  it("isolates touched-file folds for the same session across stores", async () => {
+    const sessionId = "sess-touched-multi-store";
+    const firstStorePath = path.join(workspaceRoot, "store-a.sqlite");
+    const secondStorePath = path.join(workspaceRoot, "store-b.sqlite");
+    hoisted.readDelta.mockImplementation((scope, limits) => {
+      expect(limits.cursor).toBeUndefined();
+      return scope.storePath === firstStorePath
+        ? toolPage("store-a-final", "read", "src/readme.md")
+        : toolPage("store-b-final", "edit", "ui/chat.ts");
+    });
+
+    useSqliteSession(hoisted.loadSessionEntry, workspaceRoot, sessionId, firstStorePath);
+    const first = await listTouched();
+    useSqliteSession(hoisted.loadSessionEntry, workspaceRoot, sessionId, secondStorePath);
+    const second = await listTouched();
+
+    expect(touchedKinds(first.files)).toEqual([["src/readme.md", "read"]]);
+    expect(touchedKinds(second.files)).toEqual([["ui/chat.ts", "modified"]]);
+  });
+
+  it("rebuilds the SQLite fold from the bootstrap cursor after a reset", async () => {
+    useSqliteSession(hoisted.loadSessionEntry, workspaceRoot, "sess-touched-reset");
+    hoisted.readDelta.mockImplementation((_scope, limits) => {
+      if (limits.cursor === undefined) {
+        return toolPage("generation-1", "read", "src/readme.md");
+      }
+      if (limits.cursor === "generation-1") {
+        return { kind: "reset", cursor: "generation-2-bootstrap", reason: "generation_mismatch" };
+      }
+      if (limits.cursor === "generation-2-bootstrap") {
+        return toolPage("generation-2-final", "edit", "ui/chat.ts");
+      }
+      throw new Error(`unexpected cursor: ${String(limits.cursor)}`);
+    });
+
+    const beforeReset = await listTouched();
+    const afterReset = await listTouched();
+
+    expect(touchedKinds(beforeReset.files)).toEqual([["src/readme.md", "read"]]);
+    expect(touchedKinds(afterReset.files)).toEqual([["ui/chat.ts", "modified"]]);
+  });
+
+  it.each([
+    {
+      name: "existing transcript tool-call spellings",
+      content: [
+        { type: "tool_use", name: "read", input: { path: "src/readme.md" } },
+        { type: "toolcall", name: "edit", arguments: { path: "ui/vite.config.ts" } },
+        { type: "tool_use", name: "read", args: { path: "ui/chat.ts" } },
+        {
+          type: "tool_call",
+          name: "apply_patch",
+          input: { input: "*** Begin Patch\n*** Update File: package.json\n*** End Patch\n" },
+        },
+      ],
+      expected: [
+        ["package.json", "modified"],
+        ["ui/vite.config.ts", "modified"],
+        ["src/readme.md", "read"],
+        ["ui/chat.ts", "read"],
+      ],
+    },
+    {
+      name: "structured apply_patch changes",
+      content: assistantToolCall("apply_patch", {
+        changes: [
+          { path: "ui/chat.ts", kind: "update" },
+          { path: "src/readme.md", kind: "delete" },
+          { path: "old-name.md", kind: { type: "update", move_path: "package.json" } },
+        ],
+      }).content,
+      expected: [
+        ["old-name.md", "modified"],
+        ["package.json", "modified"],
+        ["src/readme.md", "modified"],
+        ["ui/chat.ts", "modified"],
+      ],
+    },
+  ])("collects touched files from $name", async ({ content, expected }) => {
+    useSqliteSession(hoisted.loadSessionEntry, workspaceRoot, "sess-touched-spellings");
+    mockVisibleMessages([{ role: "assistant", content }]);
+    expect(touchedKinds((await listTouched()).files)).toEqual(expected);
+  });
+
+  it("omits transcript paths outside the workspace without hiding missing workspace files", async () => {
+    useSqliteSession(hoisted.loadSessionEntry, workspaceRoot, "sess-touched-outside-paths");
+    const outsidePath = outsideFile();
+    fs.writeFileSync(outsidePath, "outside\n", "utf8");
+    mockVisibleMessages(
+      [
+        outsidePath,
+        "../outside.txt",
+        "~/.openclaw-external.txt",
+        pathToFileURL(outsidePath).href,
+        `@${outsidePath}`,
+        "media://inbound/photo---4f2c.png",
+        "..cache/missing.txt",
+        "missing.txt",
+        "src/readme.md",
+      ].map((filePath) => assistantToolCall("read", { path: filePath })),
     );
 
-    expect(error.details).toMatchObject({
-      maxPreviewBytes: 256 * 1024,
-      path: "large.log",
-      size: 260 * 1024,
-      type: "session_file_too_large",
+    const payload = await listTouched();
+
+    expect(payload.files).toHaveLength(3);
+    for (const expected of [
+      { path: "..cache/missing.txt", missing: true },
+      { path: "missing.txt", missing: true },
+      { path: "src/readme.md", missing: false, workspacePath: "src/readme.md" },
+    ]) {
+      expect(payload.files).toContainEqual(expect.objectContaining(expected));
+    }
+  });
+
+  it("labels missing scratch in Files and explains an expired scratch preview", async () => {
+    useSqliteSession(hoisted.loadSessionEntry, workspaceRoot, "sess-expired-scratch");
+    const filePath = ".openclaw/tmp/proof/report.txt";
+    writeWorkspace(filePath, "proof");
+    mockVisibleMessages([assistantToolCall("read", { path: filePath })]);
+    await expectText(filePath, "proof");
+    using connection = createSessionFileDownloadClient();
+    const { url } = await files.ok("download", filePath, undefined, { client: connection.client });
+    fs.unlinkSync(workspacePath(filePath));
+    expect((await listTouched()).files).toContainEqual(
+      expect.objectContaining({
+        path: filePath,
+        name: "file expired (scratch cleaned after 24 h): report.txt",
+        missing: true,
+      }),
+    );
+    expect(await files.error("get", filePath)).toMatchObject({
+      message: "file expired (scratch cleaned after 24 h)",
+      details: { type: "artifact_file_expired" },
     });
+    const download = await connection.fetch(url);
+    expect(download.response.statusCode).toBe(410);
+    expect(Buffer.from(download.body ?? []).toString()).toBe(
+      "file expired (scratch cleaned after 24 h)",
+    );
   });
 });

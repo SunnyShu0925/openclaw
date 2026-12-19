@@ -1,17 +1,22 @@
-/**
- * Tests agent-specific exec defaults in assembled coding tools.
- * Verifies per-agent exec host policy affects lazy exec/process behavior.
- */
 import fs from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "./test-helpers/fast-coding-tools.js";
 import "./test-helpers/fast-openclaw-tools.js";
 import { createTempDirTracker } from "../../test/helpers/temp-dir.js";
 import type { OpenClawConfig } from "../config/config.js";
+import type { ExecAutoReviewer } from "../infra/exec-auto-review.js";
 import { setActivePluginRegistry } from "../plugins/runtime.js";
 import { createSessionConversationTestRegistry } from "../test-utils/session-conversation-registry.js";
+import {
+  finalizeAgentToolAvailability,
+  isAgentToolExecutionAvailable,
+} from "./agent-tool-availability.js";
 import { createOpenClawCodingTools } from "./agent-tools.js";
+import { getFinishedSession } from "./bash-process-registry.js";
+import { resetProcessRegistryForTests } from "./bash-process-registry.test-support.js";
+import { pinExecToolTarget } from "./exec-tool-target-pinning.js";
+import { resolveExecToolConfig } from "./lazy-exec-tool.js";
 
 function createExecHostDefaultsConfig(
   agents: Array<{ id: string; execHost?: "auto" | "gateway" | "sandbox" }>,
@@ -20,23 +25,24 @@ function createExecHostDefaultsConfig(
     tools: {
       exec: {
         host: "auto",
-        security: "full",
-        ask: "off",
+        mode: "full",
       },
     },
     agents: {
-      list: agents.map((agent) => ({
-        id: agent.id,
-        ...(agent.execHost
-          ? {
-              tools: {
-                exec: {
-                  host: agent.execHost,
+      entries: Object.fromEntries(
+        agents.map((agent) => [
+          agent.id,
+          agent.execHost
+            ? {
+                tools: {
+                  exec: {
+                    host: agent.execHost,
+                  },
                 },
-              },
-            }
-          : {}),
-      })),
+              }
+            : {},
+        ]),
+      ),
     },
   };
 }
@@ -47,6 +53,11 @@ function requireExecTool(tools: ReturnType<typeof createOpenClawCodingTools>) {
     throw new Error("expected exec tool");
   }
   return execTool;
+}
+
+function schemaPropertyNames(tool: ReturnType<typeof requireExecTool>): string[] {
+  const schema = tool.parameters as { properties?: Record<string, unknown> };
+  return Object.keys(schema.properties ?? {});
 }
 
 const tempDirs = createTempDirTracker();
@@ -66,35 +77,267 @@ describe("Agent-specific exec tool defaults", () => {
   });
 
   afterEach(() => {
+    resetProcessRegistryForTests();
+    vi.useRealTimers();
     tempDirs.cleanup();
   });
 
-  it("should run exec synchronously when process is denied", async () => {
-    const cfg: OpenClawConfig = {
-      tools: {
-        deny: ["process"],
-        exec: {
-          host: "gateway",
-          security: "full",
-          ask: "off",
+  it.each([
+    { agentId: "main", runtimeTimeoutSec: undefined, expectedMs: 150_000, zeroMs: 130_000 },
+    { agentId: "helper", runtimeTimeoutSec: undefined, expectedMs: 75_000, zeroMs: 55_000 },
+    { agentId: "main", runtimeTimeoutSec: 180, expectedMs: 210_000, zeroMs: 190_000 },
+  ])(
+    "carries $agentId's effective exec timeout through assembled node projection",
+    ({ agentId, runtimeTimeoutSec, expectedMs, zeroMs }) => {
+      const config: OpenClawConfig = {
+        tools: { exec: { timeoutSeconds: 45 } },
+        agents: {
+          entries: { main: { tools: { exec: { timeoutSeconds: 120 } } }, helper: {} },
         },
+      };
+      const tools = createOpenClawCodingTools({
+        config,
+        agentId,
+        exec: { timeoutSec: runtimeTimeoutSec },
+      });
+      const nodeTool = pinExecToolTarget(requireExecTool(tools), { host: "node" });
+      expect(nodeTool.getExecutionTimeoutMs?.({ command: "echo ready" })).toBe(expectedMs);
+      expect(nodeTool.getExecutionTimeoutMs?.({ command: "echo ready", timeoutSeconds: 0 })).toBe(
+        zeroMs,
+      );
+    },
+  );
+
+  it("keeps each actual exec result for its own agent retention after another process tool loads", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    const config: OpenClawConfig = {
+      tools: { exec: { host: "gateway", mode: "full", cleanupMs: 60_000 } },
+      agents: {
+        ownership: "explicit",
+        entries: { main: { tools: { exec: { cleanupMs: 180_000 } } }, helper: {} },
       },
     };
+    const toolsFor = (agentId: string) =>
+      createOpenClawCodingTools({
+        config,
+        sessionKey: `agent:${agentId}:main`,
+        exec: { backgroundMs: 0, notifyOnExit: false },
+        ...createTempAgentDirs(`retention-${agentId}`),
+      });
+    const longTools = toolsFor("main");
+    const shortTools = toolsFor("helper");
+    const start = async (tools: ReturnType<typeof toolsFor>, callId: string) => {
+      const result = await requireExecTool(tools).execute(callId, {
+        command: "echo retention-result",
+        background: true,
+      });
+      const sessionId = (result.details as { sessionId?: string }).sessionId;
+      if (!sessionId) {
+        throw new Error("Expected an actual background process session");
+      }
+      await vi.waitFor(() =>
+        expect(getFinishedSession(sessionId)).toMatchObject({
+          exitCode: 0,
+          terminalStatus: "completed",
+        }),
+      );
+      return sessionId;
+    };
+    const longId = await start(longTools, "long-retention");
+    const shortId = await start(shortTools, "short-retention");
+    const shortProcess = shortTools.find((tool) => tool.name === "process");
+    const longProcess = longTools.find((tool) => tool.name === "process");
+    if (!shortProcess || !longProcess) {
+      throw new Error("Expected process tools for both agents");
+    }
+    await shortProcess.execute("load-short-process", { action: "list" });
+    await vi.advanceTimersByTimeAsync(95_000);
+    const longResult = await longProcess.execute("long-retention-log", {
+      action: "log",
+      sessionId: longId,
+    });
+    const shortResult = await shortProcess.execute("short-retention-log", {
+      action: "log",
+      sessionId: shortId,
+    });
+    expect(shortResult.details).toMatchObject({ status: "failed" });
+    expect(longResult.details).toMatchObject({ status: "completed" });
+    expect(longResult.content[0]).toMatchObject({
+      text: expect.stringContaining("retention-result"),
+    });
+  });
 
+  it.each([0, 3_000])(
+    "inherits the global exec approval running notice delay %i",
+    (approvalRunningNoticeMs) => {
+      expect(
+        resolveExecToolConfig({
+          cfg: {
+            tools: {
+              exec: {
+                approvalRunningNoticeMs,
+              },
+            },
+          },
+          agentId: "main",
+        }).approvalRunningNoticeMs,
+      ).toBe(approvalRunningNoticeMs);
+    },
+  );
+
+  it("lets a per-agent exec approval running notice disable the inherited global delay", () => {
+    expect(
+      resolveExecToolConfig({
+        cfg: {
+          tools: {
+            exec: {
+              approvalRunningNoticeMs: 3_000,
+            },
+          },
+          agents: {
+            entries: {
+              main: {
+                tools: {
+                  exec: {
+                    approvalRunningNoticeMs: 0,
+                  },
+                },
+              },
+            },
+          },
+        },
+        agentId: "main",
+      }).approvalRunningNoticeMs,
+    ).toBe(0);
+  });
+
+  describe("tools.byProvider exec ceiling", () => {
+    const ceilingConfig = (mode: "deny" | "auto"): OpenClawConfig => ({
+      tools: {
+        exec: { host: "gateway", mode: "full" },
+        byProvider: { "local-llm/small": { exec: { mode } } },
+      },
+    });
+    const reviewer = vi.fn<ExecAutoReviewer>(async () => ({
+      decision: "deny",
+      risk: "high",
+      rationale: "fixture denial",
+    }));
+    const toolsForModel = (config: OpenClawConfig, modelProvider: string, modelId: string) =>
+      createOpenClawCodingTools({
+        config,
+        sessionKey: "agent:main:main",
+        modelProvider,
+        modelId,
+        exec: { backgroundMs: 0, notifyOnExit: false, autoReviewer: reviewer },
+        ...createTempAgentDirs(`ceiling-${modelProvider}-${modelId}`),
+      });
+
+    it("denies exec only for the capped model", async () => {
+      const config = ceilingConfig("deny");
+      await expect(
+        requireExecTool(toolsForModel(config, "local-llm", "small")).execute("capped", {
+          command: "echo capped",
+        }),
+      ).rejects.toThrow("exec denied");
+      const other = await requireExecTool(toolsForModel(config, "anthropic", "big")).execute(
+        "uncapped",
+        { command: "echo uncapped", awaitResults: true },
+      );
+      expect(other.details).toMatchObject({ status: "completed" });
+    });
+
+    it("sends only the capped model's exec misses to the reviewer before any process starts", async () => {
+      const config = ceilingConfig("auto");
+      const marker = (name: string) => path.join(tempDirs.make("ceiling-marker-"), name);
+      const capped = marker("capped");
+      const result = await requireExecTool(toolsForModel(config, "local-llm", "small")).execute(
+        "capped-review",
+        { command: `touch ${capped}` },
+      );
+      expect(reviewer).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(result)).toContain("fixture denial");
+      expect(fs.existsSync(capped)).toBe(false);
+      const uncapped = marker("uncapped");
+      await requireExecTool(toolsForModel(config, "anthropic", "big")).execute("uncapped-run", {
+        command: `touch ${uncapped}`,
+        awaitResults: true,
+      });
+      expect(reviewer).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(uncapped)).toBe(true);
+    });
+  });
+
+  it.each(["configuration", "turn"])(
+    "runs exec synchronously when process is denied by %s",
+    async (restriction) => {
+      const cfg: OpenClawConfig = {
+        tools: {
+          deny: restriction === "configuration" ? ["process"] : [],
+          exec: {
+            host: "gateway",
+            mode: "full",
+          },
+        },
+      };
+
+      const tools = createOpenClawCodingTools({
+        config: cfg,
+        sessionKey: "agent:main:main",
+        ...createTempAgentDirs("test-main"),
+      });
+      const offered = requireExecTool(tools).parameters;
+      if (restriction === "turn") {
+        finalizeAgentToolAvailability(tools, { toolExecutionAllow: ["exec"] });
+      }
+      const execTool = requireExecTool(tools);
+      expect(execTool.parameters).toEqual(offered);
+      expect(schemaPropertyNames(execTool).includes("background")).toBe(restriction === "turn");
+
+      const result = await execTool.execute("call1", {
+        command: "echo done",
+        background: true,
+      });
+
+      const resultDetails = result?.details as { status?: string } | undefined;
+      expect(resultDetails?.status).toBe("completed");
+    },
+  );
+
+  it("makes exec completion-only when the final runtime allowlist removes process", async () => {
     const tools = createOpenClawCodingTools({
-      config: cfg,
+      config: {
+        tools: {
+          exec: {
+            host: "gateway",
+            mode: "full",
+          },
+        },
+      },
+      runtimeToolAllowlist: ["exec"],
+      inheritRuntimeToolAllowlist: true,
       sessionKey: "agent:main:main",
-      ...createTempAgentDirs("test-main"),
+      ...createTempAgentDirs("test-main-runtime-exec-only"),
     });
     const execTool = requireExecTool(tools);
 
-    const result = await execTool.execute("call1", {
-      command: "echo done",
+    const processTool = tools.find((tool) => tool.name === "process");
+    expect.soft(processTool && isAgentToolExecutionAvailable(processTool)).toBe(false);
+    expect.soft(schemaPropertyNames(execTool)).not.toContain("security");
+
+    const result = await execTool.execute("call-runtime-exec-only", {
+      command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 250)"`,
+      background: true,
       yieldMs: 10,
+      timeoutSeconds: 0.05,
     });
 
-    const resultDetails = result?.details as { status?: string } | undefined;
-    expect(resultDetails?.status).toBe("completed");
+    expect.soft(result.details).toMatchObject({ status: "failed", timedOut: true });
+    const text = (result.content[0] as { text?: string } | undefined)?.text ?? "";
+    expect.soft(text).toContain("Verify the resulting state before retrying");
+    expect.soft(text).not.toMatch(/process|background|yieldMs|poll|trailing &/i);
   });
 
   it("routes implicit auto exec to gateway without a sandbox runtime", async () => {
@@ -102,8 +345,7 @@ describe("Agent-specific exec tool defaults", () => {
       config: {
         tools: {
           exec: {
-            security: "full",
-            ask: "off",
+            mode: "full",
           },
         },
       },
@@ -111,6 +353,7 @@ describe("Agent-specific exec tool defaults", () => {
       ...createTempAgentDirs("test-main-implicit-gateway"),
     });
     const execTool = requireExecTool(tools);
+    expect.soft(schemaPropertyNames(execTool)).not.toContain("security");
 
     const result = await execTool.execute("call-implicit-auto-default", {
       command: "echo done",
@@ -172,16 +415,15 @@ describe("Agent-specific exec tool defaults", () => {
           },
         },
         agents: {
-          list: [
-            {
-              id: "main",
+          entries: {
+            main: {
               tools: {
                 exec: {
-                  ask: "off",
+                  mode: "allowlist",
                 },
               },
             },
-          ],
+          },
         },
       },
       sessionKey: "agent:main:main",

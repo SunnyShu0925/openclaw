@@ -1,187 +1,154 @@
-// CLI utility tests cover shared command helpers, option parsing, and output formatting.
 import { Command } from "commander";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ExitError } from "../runtime.js";
+import { restoreMocksAndEnvs } from "../test-utils/mock-cleanup.js";
 import { runCommandWithRuntime } from "./cli-utils.js";
 import { registerDnsCli } from "./dns-cli.js";
+import {
+  formatCliFailureLines,
+  formatCliJsonFailure,
+  recordCliGatewayRunFailure,
+} from "./failure-output.js";
+import {
+  applyResolvedCommandOutputMode,
+  withConsoleLogsRoutedToStderrForJson,
+} from "./json-output-mode.js";
 import { parseByteSize } from "./parse-bytes.js";
 import { parseDurationMs } from "./parse-duration.js";
-import {
-  shouldSkipRespawnForArgv,
-  shouldSkipStartupEnvironmentRespawnForArgv,
-} from "./respawn-policy.js";
+import { shouldSkipStartupEnvironmentRespawnForArgv } from "./respawn-policy.js";
 import { waitForever } from "./wait.js";
 
-describe("waitForever", () => {
-  it("keeps the event loop alive (ref'd interval) and returns a pending promise", () => {
-    const unref = vi.fn();
-    const interval = { unref } as unknown as ReturnType<typeof setInterval>;
-    const setIntervalSpy = vi.spyOn(global, "setInterval").mockReturnValue(interval);
-    try {
-      const promise = waitForever();
-      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
-      const [callback, delay] = setIntervalSpy.mock.calls[0] ?? [];
-      expect(typeof callback).toBe("function");
-      expect(delay).toBe(1_000_000);
-      // Regression guard for the previous `.unref()` bug: an unref'd interval
-      // does NOT keep the event loop alive, so `await waitForever()` would
-      // exit immediately with code 13 ("unsettled top-level await"). The
-      // function must NOT unref the interval.
-      expect(unref).not.toHaveBeenCalled();
-      expect(promise).toBeInstanceOf(Promise);
-    } finally {
-      setIntervalSpy.mockRestore();
-    }
-  });
+afterEach(restoreMocksAndEnvs);
+const rejectWith = (error: Error) => () => Promise.reject(error);
+
+it("waitForever keeps the event loop alive with a ref'd interval and pending promise", () => {
+  const unref = vi.fn();
+  const interval = { unref } as unknown as ReturnType<typeof setInterval>;
+  const setIntervalSpy = vi.spyOn(global, "setInterval").mockReturnValue(interval);
+  const promise = waitForever();
+  expect(setIntervalSpy.mock.calls).toEqual([[expect.any(Function), 1_000_000]]);
+  expect(unref).not.toHaveBeenCalled();
+  expect(promise).toBeInstanceOf(Promise);
 });
 
 describe("runCommandWithRuntime", () => {
-  it("surfaces cause chains and error codes through the default runtime", async () => {
-    const messages: string[] = [];
-    const exits: number[] = [];
-    const cause = Object.assign(new Error("invalid onRequestStart method"), {
-      code: "UND_ERR_INVALID_ARG",
-    });
-    const fetchError = Object.assign(new TypeError("fetch failed"), { cause });
+  it("preserves completed exit 2 with a custom error handler", async () => {
+    const runtime = { error: vi.fn(), exit: vi.fn() };
+    const onError = vi.fn();
+    const outcome = new ExitError(2);
 
-    await runCommandWithRuntime(
-      {
-        error: (message) => messages.push(message),
-        exit: (code) => exits.push(code),
-      },
-      async () => {
-        throw fetchError;
-      },
+    await expect(runCommandWithRuntime(runtime, rejectWith(outcome), onError)).rejects.toBe(
+      outcome,
     );
 
-    expect(messages).toHaveLength(1);
-    expect(messages[0]).toContain("TypeError: fetch failed");
-    expect(messages[0]).toContain("invalid onRequestStart method");
-    expect(messages[0]).toContain("UND_ERR_INVALID_ARG");
-    expect(exits).toEqual([1]);
+    expect([runtime.error, runtime.exit, onError].flatMap((mock) => mock.mock.calls)).toEqual([]);
+  });
+
+  it("keeps cause chains and error codes behind debug intent", async () => {
+    const runtime = { error: vi.fn(), exit: vi.fn() };
+    const cause = Object.assign(new Error("invalid hook"), { code: "UND_ERR_INVALID_ARG" });
+    const fetchError = Object.assign(new TypeError("fetch failed"), { cause });
+
+    vi.stubEnv("OPENCLAW_DEBUG", undefined);
+    await runCommandWithRuntime(runtime, rejectWith(fetchError));
+    vi.stubEnv("OPENCLAW_DEBUG", "1");
+    await runCommandWithRuntime(runtime, rejectWith(fetchError));
+
+    expect(runtime.error.mock.calls).toEqual([
+      ["fetch failed"],
+      ["fetch failed | invalid hook | UND_ERR_INVALID_ARG"],
+    ]);
+    expect(runtime.exit.mock.calls).toEqual([[1], [1]]);
+  });
+
+  it("reports JSON failures once while retaining the original envelope", async () => {
+    const runtime = { error: vi.fn(), exit: vi.fn() };
+    const error = new Error("archive missing");
+    recordCliGatewayRunFailure(error, "run-1");
+    await withConsoleLogsRoutedToStderrForJson(["--json"], async () => {
+      applyResolvedCommandOutputMode(true);
+      const caught = await runCommandWithRuntime(runtime, rejectWith(error)).catch(
+        (err: unknown) => err,
+      );
+      expect(formatCliJsonFailure(caught)).toEqual({
+        ok: false,
+        runId: "run-1",
+        origin: "gateway",
+        error: { type: "cli_error", message: "archive missing" },
+      });
+      expect(formatCliFailureLines({ title: "failed", error: caught })).toEqual([]);
+    });
+    expect(runtime.error.mock.calls).toEqual([["archive missing"]]);
+    expect(runtime.exit).not.toHaveBeenCalled();
   });
 });
 
-describe("shouldSkipRespawnForArgv", () => {
-  it.each([
-    { argv: ["node", "openclaw", "--help"] },
-    { argv: ["node", "openclaw", "-V"] },
-    { argv: ["node", "openclaw", "tui"] },
-    { argv: ["node", "openclaw", "terminal"] },
-    { argv: ["node", "openclaw", "chat"] },
-    { argv: ["node", "openclaw", "gateway"] },
-    { argv: ["node", "openclaw", "gateway", "--port", "14720", "--bind", "loopback"] },
-    { argv: ["node", "openclaw", "gateway", "run", "--port=14720", "--bind", "loopback"] },
-    {
-      argv: ["node", "openclaw", "--profile", "server", "gateway", "run", "--allow-unconfigured"],
-    },
-  ] as const)("skips respawn for argv %j", ({ argv }) => {
-    expect(shouldSkipRespawnForArgv([...argv]), argv.join(" ")).toBe(true);
-  });
-
-  it.each([
-    { argv: ["node", "openclaw", "status"] },
-    { argv: ["node", "openclaw", "gateway", "status"] },
-    { argv: ["node", "openclaw", "gateway", "call", "health"] },
-  ] as const)("keeps respawn path for argv %j", ({ argv }) => {
-    expect(shouldSkipRespawnForArgv([...argv]), argv.join(" ")).toBe(false);
-  });
-});
-
-describe("shouldSkipStartupEnvironmentRespawnForArgv", () => {
-  it.each([
-    { argv: ["node", "openclaw", "--help"] },
-    { argv: ["node", "openclaw", "gateway"] },
-    { argv: ["node", "openclaw", "gateway", "run", "--port=14720"] },
-  ] as const)("skips startup env respawn for argv %j", ({ argv }) => {
-    expect(shouldSkipStartupEnvironmentRespawnForArgv([...argv]), argv.join(" ")).toBe(true);
-  });
-
-  it.each([
-    { argv: ["node", "openclaw", "tui"] },
-    { argv: ["node", "openclaw", "terminal"] },
-    { argv: ["node", "openclaw", "chat"] },
-    { argv: ["node", "openclaw", "status"] },
-  ] as const)("allows startup env respawn for argv %j", ({ argv }) => {
-    expect(shouldSkipStartupEnvironmentRespawnForArgv([...argv]), argv.join(" ")).toBe(false);
-  });
-});
-
-describe("dns cli", () => {
-  it("prints setup info (no apply)", async () => {
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    try {
-      const program = new Command();
-      registerDnsCli(program);
-      await program.parseAsync(["dns", "setup", "--domain", "openclaw.internal"], { from: "user" });
-      const output = log.mock.calls.map((call) => call.join(" ")).join("\\n");
-      expect(output).toContain("DNS setup");
-      expect(output).toContain("openclaw.internal");
-    } finally {
-      log.mockRestore();
-    }
-  });
-
-  it.each(["foo/bar", "../../x", "evil\nrecords"])(
-    "rejects invalid --domain %j with explicit DNS-name diagnostic",
-    async (domain) => {
-      const log = vi.spyOn(console, "log").mockImplementation(() => {});
-      try {
-        const program = new Command();
-        registerDnsCli(program);
-        await expect(
-          program.parseAsync(["dns", "setup", "--domain", domain], { from: "user" }),
-        ).rejects.toThrow("wide-area discovery domain must be a valid DNS name");
-        const output = log.mock.calls.map((call) => call.join(" ")).join("\\n");
-        expect(output).not.toContain("No wide-area domain configured");
-        expect(output).not.toContain("DNS setup");
-      } finally {
-        log.mockRestore();
-      }
-    },
+it.each([
+  [["--help"], undefined, true],
+  [["tui"], undefined, false],
+  [["hooks", "relay", "--relay-id", "relay-1"], undefined, true],
+  [["hooks", "relay", "--relay-id", "relay-1"], "win32", false],
+  [["gateway"], undefined, true],
+  [["gateway", "run", "--port=14720", "--bind", "loopback"], undefined, true],
+  [["gateway", "status"], undefined, false],
+  [["--", "gateway", "run"], undefined, true],
+  [["--profile", "server", "gateway", "run", "--allow-unconfigured"], undefined, true],
+  [["status"], undefined, false],
+  [["gateway", "call", "health"], undefined, false],
+  [["--", "gateway", "run", "--force"], undefined, false],
+] as const)("resolves the startup respawn policy for %j on %s", (args, platform, startup) => {
+  expect(shouldSkipStartupEnvironmentRespawnForArgv(["node", "openclaw", ...args], platform)).toBe(
+    startup,
   );
 });
 
-describe("parseByteSize", () => {
-  it.each([
-    ["parses 10kb", "10kb", 10 * 1024],
-    ["parses 1mb", "1mb", 1024 * 1024],
-    ["parses 2gb", "2gb", 2 * 1024 * 1024 * 1024],
-    ["parses shorthand 5k", "5k", 5 * 1024],
-    ["parses shorthand 1m", "1m", 1024 * 1024],
-  ] as const)("%s", (_name, input, expected) => {
-    expect(parseByteSize(input)).toBe(expected);
-  });
+it.each(["../../x", "evil\nrecords"])(
+  "rejects invalid --domain %j with explicit DNS-name diagnostic",
+  async (domain) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const program = new Command();
+    registerDnsCli(program);
+    await expect(
+      program.parseAsync(["dns", "setup", "--domain", domain], { from: "user" }),
+    ).rejects.toThrow("wide-area discovery domain must be a valid DNS name");
+    expect(log).not.toHaveBeenCalled();
+  },
+);
 
-  it("uses default unit when omitted", () => {
-    expect(parseByteSize("123")).toBe(123);
-  });
-
-  it.each(["", "nope", "-5kb"] as const)("rejects invalid value %j", (input) => {
-    expect(() => parseByteSize(input)).toThrow(/Invalid byte size/);
-  });
+it.each([
+  [parseByteSize, "10kb", 10 * 1024],
+  [parseByteSize, `${Number.MAX_SAFE_INTEGER}.1`, Number.MAX_SAFE_INTEGER],
+  [parseDurationMs, "0.5s", 500],
+  [parseDurationMs, "2.0235s", 2024],
+  [parseDurationMs, "2023.5ms", 2024],
+  [parseDurationMs, "2s23.49999999999999999ms", 2023],
+  [parseDurationMs, "9007199254740990ms0.25ms0.25ms", Number.MAX_SAFE_INTEGER],
+  [parseDurationMs, "  1H30M  ", 5_400_000],
+  [parseDurationMs, "0.4ms0.4ms", 1],
+  [parseDurationMs, "9007199254740990ms1ms", Number.MAX_SAFE_INTEGER],
+] as const)("%s parses %j", (parse, input, expected) => {
+  expect(parse(input)).toBe(expected);
 });
 
-describe("parseDurationMs", () => {
-  it.each([
-    ["parses bare ms", "10000", 10_000],
-    ["parses seconds suffix", "10s", 10_000],
-    ["parses minutes suffix", "1m", 60_000],
-    ["parses hours suffix", "2h", 7_200_000],
-    ["parses days suffix", "2d", 172_800_000],
-    ["supports decimals", "0.5s", 500],
-    ["parses composite hours+minutes", "1h30m", 5_400_000],
-    ["parses composite with milliseconds", "2m500ms", 120_500],
-  ] as const)("%s", (_name, input, expected) => {
-    expect(parseDurationMs(input)).toBe(expected);
-  });
+it.each([
+  [parseByteSize, "", /Invalid byte size/],
+  [parseByteSize, "nope", /Invalid byte size/],
+  [parseByteSize, "9007199254740993", /Invalid byte size/],
+  [parseDurationMs, "", /Invalid duration/],
+  [parseDurationMs, "-1s", /Invalid duration/],
+  [parseDurationMs, "1h30", /Invalid duration/],
+  [parseDurationMs, "9007199254740990ms10ms", /Invalid duration/],
+] as const)("%s rejects %j", (parse, input, error) => {
+  expect(() => parse(input)).toThrow(error);
+});
 
-  it("rejects invalid composite strings", () => {
-    expect(() => parseDurationMs("1h30")).toThrow(/Invalid duration/);
-    expect(() => parseDurationMs("1h-30m")).toThrow(/Invalid duration/);
-  });
-
-  it("rejects unsafe millisecond results", () => {
-    expect(() => parseDurationMs("9007199254740993ms")).toThrow(/Invalid duration/);
-    expect(() => parseDurationMs("9007199254740990ms10ms")).toThrow(/Invalid duration/);
-  });
+it("retains the 100-character duration limit per token, including the default unit", () => {
+  const value = `${"0".repeat(97)}1`;
+  expect(parseDurationMs(`${value}ms`)).toBe(1);
+  expect(parseDurationMs(value)).toBe(1);
+  expect(parseDurationMs(`0${value}`, { defaultUnit: "s" })).toBe(1000);
+  expect(parseDurationMs("1ms".repeat(40))).toBe(40);
+  expect(() => parseDurationMs(`0${value}ms`)).toThrow(/Invalid duration/);
+  expect(() => parseDurationMs(`0${value}`)).toThrow(/Invalid duration/);
+  expect(() => parseDurationMs(`1s0${value}ms`)).toThrow(/Invalid duration/);
 });

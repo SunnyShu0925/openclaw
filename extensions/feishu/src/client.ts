@@ -1,108 +1,191 @@
-// Feishu plugin module implements client behavior.
 import type { Agent } from "node:https";
 import { createRequire } from "node:module";
 import * as Lark from "@larksuiteoapi/node-sdk";
+import { bufferToBlobPart } from "openclaw/plugin-sdk/blob-runtime";
+import { isRecord } from "openclaw/plugin-sdk/channel-secret-basic-runtime";
+import { PlatformMessageNotDispatchedError } from "openclaw/plugin-sdk/error-runtime";
 import {
   readPluginPackageVersion,
   resolveAmbientNodeProxyAgent,
 } from "openclaw/plugin-sdk/extension-shared";
 import {
-  FEISHU_HTTP_TIMEOUT_ENV_VAR,
-  FEISHU_HTTP_TIMEOUT_MAX_MS,
-  FEISHU_HTTP_TIMEOUT_MS,
-  resolveConfiguredHttpTimeoutMs,
-} from "./client-timeout.js";
+  captureEffectAuthority,
+  captureChannelReadAuthority,
+} from "openclaw/plugin-sdk/fetch-runtime";
+import { resolveConfiguredHttpTimeoutMs } from "./client-timeout.js";
+import { captureFeishuSendContext } from "./send-context.js";
 import type { FeishuConfig, FeishuDomain, ResolvedFeishuAccount } from "./types.js";
 
 const require = createRequire(import.meta.url);
 const pluginVersion = readPluginPackageVersion({ require });
 
-export { pluginVersion };
-
 const FEISHU_USER_AGENT = `openclaw-feishu-builtin/${pluginVersion}/${process.platform}`;
-export { FEISHU_USER_AGENT };
+const FEISHU_SDK_ORIGIN = "https://open.feishu.cn";
 
 const FEISHU_WS_CONFIG = {
-  PingInterval: 30,
-  PingTimeout: 3,
+  pingTimeout: 3,
 } as const;
 
-/** User-Agent header value for all Feishu API requests. */
 export function getFeishuUserAgent(): string {
   return FEISHU_USER_AGENT;
 }
 
-type FeishuClientSdk = Pick<
-  typeof Lark,
-  | "AppType"
-  | "Client"
-  | "defaultHttpInstance"
-  | "Domain"
-  | "EventDispatcher"
-  | "LoggerLevel"
-  | "WSClient"
->;
-
-const defaultFeishuClientSdk: FeishuClientSdk = {
-  AppType: Lark.AppType,
-  Client: Lark.Client,
-  defaultHttpInstance: Lark.defaultHttpInstance,
-  Domain: Lark.Domain,
-  EventDispatcher: Lark.EventDispatcher,
-  LoggerLevel: Lark.LoggerLevel,
-  WSClient: Lark.WSClient,
-};
-
-let feishuClientSdk: FeishuClientSdk = defaultFeishuClientSdk;
-
-type RequestInterceptorApi = {
-  use: (fn: (req: unknown) => unknown) => unknown;
-};
-
-type FeishuDefaultHttpInstanceWithInterceptors = {
-  interceptors?: {
-    request?: RequestInterceptorApi;
-  };
-};
-
-function setRequestUserAgent(req: unknown) {
-  const request = req as { headers?: unknown };
-  const headers = request.headers;
-  if (!headers) {
-    request.headers = { "User-Agent": getFeishuUserAgent() };
-    return req;
-  }
-
-  const maybeAxiosHeaders = headers as { set?: unknown };
-  if (typeof maybeAxiosHeaders.set === "function") {
-    maybeAxiosHeaders.set("User-Agent", getFeishuUserAgent());
-    return req;
-  }
-
-  (headers as Record<string, string>)["User-Agent"] = getFeishuUserAgent();
+Lark.defaultHttpInstance.interceptors.request.use((req) => {
+  req.headers["User-Agent"] = getFeishuUserAgent();
   return req;
+});
+
+function readHeader(headers: unknown, name: string): string | undefined {
+  if (!isRecord(headers)) {
+    return undefined;
+  }
+  const normalizedName = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== normalizedName) {
+      continue;
+    }
+    if (typeof value === "string") {
+      return value;
+    }
+    if (Array.isArray(value)) {
+      const first = value.find((entry) => typeof entry === "string");
+      return typeof first === "string" ? first : undefined;
+    }
+  }
+  return undefined;
 }
 
-// Override the SDK's default User-Agent through the public interceptor API.
-// The SDK fallback interceptor only fills User-Agent when it is absent, so this
-// interceptor can preserve the rest of the SDK's request interceptor stack.
-{
-  const inst = Lark.defaultHttpInstance as FeishuDefaultHttpInstanceWithInterceptors;
-  inst.interceptors?.request?.use(setRequestUserAgent);
+function isMultipartFormRequest(opts: Lark.HttpRequestOptions<unknown>): boolean {
+  return /^multipart\/form-data(?:;|$)/i.test(readHeader(opts.headers, "content-type") ?? "");
 }
 
-export { FEISHU_HTTP_TIMEOUT_ENV_VAR, FEISHU_HTTP_TIMEOUT_MAX_MS, FEISHU_HTTP_TIMEOUT_MS };
+const FEISHU_MESSAGE_MEDIA_UPLOAD_PATHS = new Set([
+  "/open-apis/im/v1/files",
+  "/open-apis/im/v1/images",
+]);
 
-type FeishuHttpInstanceLike = Pick<
-  typeof feishuClientSdk.defaultHttpInstance,
-  "request" | "get" | "post" | "put" | "patch" | "delete" | "head" | "options"
->;
-
-async function getWsProxyAgent() {
-  return resolveAmbientNodeProxyAgent<Agent>();
+function isFeishuMessageMediaUploadRequest(
+  opts: Lark.HttpRequestOptions<unknown>,
+  data: Record<string, unknown>,
+): boolean {
+  if (typeof opts.url !== "string" || opts.method?.toUpperCase() !== "POST") {
+    return false;
+  }
+  let pathname: string;
+  try {
+    pathname = new URL(opts.url).pathname;
+  } catch {
+    return false;
+  }
+  return (
+    FEISHU_MESSAGE_MEDIA_UPLOAD_PATHS.has(pathname) &&
+    (Buffer.isBuffer(data.file) || Buffer.isBuffer(data.image))
+  );
 }
 
-// Multi-account client cache
+function stringifyMultipartFieldValue(value: unknown): string | undefined {
+  switch (typeof value) {
+    case "string":
+      return value;
+    case "number":
+    case "boolean":
+    case "bigint":
+      return String(value);
+    default:
+      return undefined;
+  }
+}
+
+function normalizeMultipartUploadData<D>(
+  opts: Lark.HttpRequestOptions<D>,
+): Lark.HttpRequestOptions<D> {
+  if (
+    !isMultipartFormRequest(opts) ||
+    !isRecord(opts.data) ||
+    !isFeishuMessageMediaUploadRequest(opts, opts.data)
+  ) {
+    return opts;
+  }
+
+  const form = new FormData();
+  const fileName =
+    typeof opts.data.file_name === "string" && opts.data.file_name
+      ? opts.data.file_name
+      : undefined;
+  for (const [key, value] of Object.entries(opts.data)) {
+    if (value === undefined || value === null) {
+      continue;
+    }
+    if (Buffer.isBuffer(value)) {
+      form.append(
+        key,
+        new Blob([bufferToBlobPart(value)]),
+        key === "file" && fileName ? fileName : `${key}.bin`,
+      );
+      continue;
+    }
+    const fieldValue = stringifyMultipartFieldValue(value);
+    if (fieldValue !== undefined) {
+      form.append(key, fieldValue);
+    }
+  }
+
+  return { ...opts, data: form as D };
+}
+
+function isManagedProxyActive() {
+  return process.env["OPENCLAW_PROXY_ACTIVE"] === "1";
+}
+
+let cachedFeishuProxyAgent: Agent | undefined;
+let pendingFeishuProxyAgent: Promise<Agent | undefined> | undefined;
+
+async function getFeishuProxyAgent(): Promise<Agent | undefined> {
+  if (cachedFeishuProxyAgent) {
+    return cachedFeishuProxyAgent;
+  }
+  if (pendingFeishuProxyAgent) {
+    return pendingFeishuProxyAgent;
+  }
+
+  let resolutionError: unknown;
+  const pending = resolveAmbientNodeProxyAgent<Agent>({
+    onError: (error) => {
+      resolutionError = error;
+    },
+  }).then((agent) => {
+    if (!agent && isManagedProxyActive()) {
+      throw new Error("Feishu managed proxy is active but no proxy agent could be created", {
+        cause: resolutionError,
+      });
+    }
+    cachedFeishuProxyAgent = agent;
+    return agent;
+  });
+  pendingFeishuProxyAgent = pending;
+  try {
+    return await pending;
+  } finally {
+    pendingFeishuProxyAgent = undefined;
+  }
+}
+
+type FeishuProxyAwareHttpRequestOptions<D> = Lark.HttpRequestOptions<D> &
+  Pick<
+    Parameters<typeof Lark.defaultHttpInstance.request>[0],
+    "transformRequest" | "beforeRedirect"
+  > & {
+    httpAgent?: Agent;
+    httpsAgent?: Agent;
+    proxy?: false;
+  };
+
+type FeishuRequestAuthority = {
+  assertCurrent: () => void;
+  assertRedirect: () => void;
+  beforeDispatch?: () => Promise<void>;
+};
+
 const clientCache = new Map<
   string,
   {
@@ -111,44 +194,197 @@ const clientCache = new Map<
   }
 >();
 
-function resolveDomain(domain: FeishuDomain | undefined): Lark.Domain | string {
-  if (domain === "lark") {
-    return feishuClientSdk.Domain.Lark;
-  }
-  if (domain === "feishu" || !domain) {
-    return feishuClientSdk.Domain.Feishu;
-  }
-  return domain.replace(/\/+$/, ""); // Custom URL for private deployment
+function resolveSdkDomain(domain: FeishuDomain | undefined): Lark.Domain {
+  return domain === "lark" ? Lark.Domain.Lark : Lark.Domain.Feishu;
 }
 
-/**
- * Create an HTTP instance that delegates to the Lark SDK's default instance
- * but injects a default request timeout and User-Agent header to prevent
- * indefinite hangs and set a standardized User-Agent per OAPI best practices.
- */
-function createTimeoutHttpInstance(defaultTimeoutMs: number): Lark.HttpInstance {
-  const base: FeishuHttpInstanceLike = feishuClientSdk.defaultHttpInstance;
+function createFeishuHttpInstance(
+  defaultTimeoutMs: number,
+  configuredDomain?: FeishuDomain,
+): Lark.HttpInstance {
+  // SAFETY: The SDK owns this Axios instance and unwraps responses to its HttpInstance contract.
+  const base = Lark.defaultHttpInstance as Lark.HttpInstance;
+  const customDomain =
+    configuredDomain && configuredDomain !== "feishu" && configuredDomain !== "lark"
+      ? new URL(configuredDomain)
+      : undefined;
 
-  function injectTimeout<D>(opts?: Lark.HttpRequestOptions<D>): Lark.HttpRequestOptions<D> {
-    return { timeout: defaultTimeoutMs, ...opts } as Lark.HttpRequestOptions<D>;
+  function resolveRequestUrl(url: string): string {
+    if (!customDomain) {
+      return url;
+    }
+    const requestUrl = new URL(url);
+    if (requestUrl.origin !== FEISHU_SDK_ORIGIN) {
+      return url;
+    }
+    const destination = new URL(customDomain);
+    destination.pathname = `${destination.pathname.replace(/\/+$/, "")}${requestUrl.pathname}`;
+    destination.search = requestUrl.search;
+    destination.hash = requestUrl.hash;
+    return destination.toString();
   }
 
+  async function injectRequestOptions<D>(
+    opts?: Lark.HttpRequestOptions<D>,
+    authority?: FeishuRequestAuthority,
+  ): Promise<FeishuProxyAwareHttpRequestOptions<D>> {
+    const next: FeishuProxyAwareHttpRequestOptions<D> = { timeout: defaultTimeoutMs, ...opts };
+    if (typeof next.url === "string") {
+      next.url = resolveRequestUrl(next.url);
+    }
+    const agent = await getFeishuProxyAgent();
+    authority?.assertCurrent();
+    if (agent) {
+      if (isManagedProxyActive()) {
+        next.httpAgent = agent;
+        next.httpsAgent = agent;
+      } else {
+        next.httpAgent ??= agent;
+        next.httpsAgent ??= agent;
+      }
+      next.proxy = false;
+    }
+    if (authority?.beforeDispatch) {
+      await authority.beforeDispatch();
+    }
+    if (authority) {
+      const defaults = Lark.defaultHttpInstance.defaults;
+      const transforms =
+        next.transformRequest === undefined ? defaults.transformRequest : next.transformRequest;
+      next.transformRequest = [
+        ...(Array.isArray(transforms) ? transforms : transforms ? [transforms] : []),
+        (data: unknown) => {
+          authority.assertCurrent();
+          return data;
+        },
+      ];
+      const beforeRedirect =
+        next.beforeRedirect === undefined ? defaults.beforeRedirect : next.beforeRedirect;
+      next.beforeRedirect = (...args) => {
+        beforeRedirect?.(...args);
+        authority.assertRedirect();
+      };
+    }
+    return next;
+  }
+
+  async function runRequest<T>(
+    request: (authority: FeishuRequestAuthority | undefined) => Promise<T>,
+    sdkMethod?: "request",
+  ): Promise<T> {
+    const assertReadAuthority = captureChannelReadAuthority();
+    const sendContext = captureFeishuSendContext();
+    const recipientVisible = sdkMethod === "request" && sendContext?.recipientVisible === true;
+    const onPlatformSendDispatch = recipientVisible
+      ? sendContext.onPlatformSendDispatch
+      : undefined;
+    let fenceFailure: Error | undefined;
+    const assertCurrent = () => {
+      try {
+        assertReadAuthority?.();
+        sendContext?.assertCurrent();
+      } catch (cause) {
+        fenceFailure =
+          cause instanceof Error ? cause : new Error("Feishu request authority closed", { cause });
+        throw fenceFailure;
+      }
+    };
+    const authority: FeishuRequestAuthority | undefined =
+      assertReadAuthority || sendContext
+        ? {
+            assertCurrent,
+            assertRedirect: recipientVisible
+              ? () => {
+                  try {
+                    assertCurrent();
+                  } catch {
+                    const failure = new Error(
+                      "Feishu sender retired before following a message redirect",
+                    );
+                    fenceFailure = failure;
+                    throw failure;
+                  }
+                }
+              : assertCurrent,
+            ...(onPlatformSendDispatch
+              ? {
+                  beforeDispatch: async () => {
+                    try {
+                      await onPlatformSendDispatch();
+                    } catch (cause) {
+                      assertCurrent();
+                      fenceFailure =
+                        cause instanceof PlatformMessageNotDispatchedError
+                          ? cause
+                          : new PlatformMessageNotDispatchedError(
+                              "Feishu dispatch refresh failed before request",
+                              { cause },
+                            );
+                      throw fenceFailure;
+                    }
+                  },
+                }
+              : {}),
+          }
+        : undefined;
+    try {
+      return await request(authority);
+    } catch (error) {
+      assertReadAuthority?.();
+      if (fenceFailure) {
+        throw fenceFailure;
+      }
+      throw error;
+    }
+  }
+
+  async function dispatch<T, D>(
+    authority: FeishuRequestAuthority | undefined,
+    options: Lark.HttpRequestOptions<D> | undefined,
+    send: (options: FeishuProxyAwareHttpRequestOptions<D>) => Promise<T>,
+  ): Promise<T> {
+    const effect = captureEffectAuthority();
+    const prepared = await injectRequestOptions(options, authority);
+    return effect.initiate(() => {
+      authority?.assertCurrent();
+      return send(prepared);
+    });
+  }
+
+  const createMethod =
+    (method: "get" | "delete" | "head" | "options"): Lark.HttpInstance["get"] =>
+    (url, opts) =>
+      runRequest((authority) =>
+        dispatch(authority, opts, (prepared) => base[method](resolveRequestUrl(url), prepared)),
+      );
+  const createDataMethod =
+    (method: "post" | "put" | "patch"): Lark.HttpInstance["post"] =>
+    (url, data, opts) =>
+      runRequest((authority) =>
+        dispatch(authority, opts, (prepared) =>
+          base[method](resolveRequestUrl(url), data, prepared),
+        ),
+      );
+
   return {
-    request: (opts) => base.request(injectTimeout(opts)),
-    get: (url, opts) => base.get(url, injectTimeout(opts)),
-    post: (url, data, opts) => base.post(url, data, injectTimeout(opts)),
-    put: (url, data, opts) => base.put(url, data, injectTimeout(opts)),
-    patch: (url, data, opts) => base.patch(url, data, injectTimeout(opts)),
-    delete: (url, opts) => base.delete(url, injectTimeout(opts)),
-    head: (url, opts) => base.head(url, injectTimeout(opts)),
-    options: (url, opts) => base.options(url, injectTimeout(opts)),
+    request: (opts) =>
+      runRequest(
+        (authority) =>
+          dispatch(authority, normalizeMultipartUploadData(opts), (prepared) =>
+            base.request(prepared),
+          ),
+        "request",
+      ),
+    get: createMethod("get"),
+    post: createDataMethod("post"),
+    put: createDataMethod("put"),
+    patch: createDataMethod("patch"),
+    delete: createMethod("delete"),
+    head: createMethod("head"),
+    options: createMethod("options"),
   };
 }
 
-/**
- * Credentials needed to create a Feishu client.
- * Both FeishuConfig and ResolvedFeishuAccount satisfy this interface.
- */
 export type FeishuClientCredentials = {
   accountId?: string;
   appId?: string;
@@ -158,10 +394,6 @@ export type FeishuClientCredentials = {
   config?: Pick<FeishuConfig, "httpTimeoutMs">;
 };
 
-/**
- * Create or get a cached Feishu client for an account.
- * Accepts any object with appId, appSecret, and optional domain/accountId.
- */
 export function createFeishuClient(creds: FeishuClientCredentials): Lark.Client {
   const { accountId = "default", appId, appSecret, domain } = creds;
   const defaultHttpTimeoutMs = resolveConfiguredHttpTimeoutMs(creds);
@@ -170,7 +402,6 @@ export function createFeishuClient(creds: FeishuClientCredentials): Lark.Client 
     throw new Error(`Feishu credentials not configured for account "${accountId}"`);
   }
 
-  // Check cache
   const cached = clientCache.get(accountId);
   if (
     cached &&
@@ -182,16 +413,14 @@ export function createFeishuClient(creds: FeishuClientCredentials): Lark.Client 
     return cached.client;
   }
 
-  // Create new client with timeout-aware HTTP instance
-  const client = new feishuClientSdk.Client({
+  const client = new Lark.Client({
     appId,
     appSecret,
-    appType: feishuClientSdk.AppType.SelfBuild,
-    domain: resolveDomain(domain),
-    httpInstance: createTimeoutHttpInstance(defaultHttpTimeoutMs),
+    appType: Lark.AppType.SelfBuild,
+    domain: resolveSdkDomain(domain),
+    httpInstance: createFeishuHttpInstance(defaultHttpTimeoutMs, domain),
   });
 
-  // Cache it
   clientCache.set(accountId, {
     client,
     config: { appId, appSecret, domain, httpTimeoutMs: defaultHttpTimeoutMs },
@@ -200,15 +429,11 @@ export function createFeishuClient(creds: FeishuClientCredentials): Lark.Client 
   return client;
 }
 
-export type FeishuWsClientCallbacks = Pick<
-  ConstructorParameters<typeof feishuClientSdk.WSClient>[0],
+type FeishuWsClientCallbacks = Pick<
+  ConstructorParameters<typeof Lark.WSClient>[0],
   "onError" | "onReady" | "onReconnected" | "onReconnecting"
 >;
 
-/**
- * Create a Feishu WebSocket client for an account.
- * Note: WSClient is not cached since each call creates a new connection.
- */
 export async function createFeishuWSClient(
   account: ResolvedFeishuAccount,
   callbacks: FeishuWsClientCallbacks = {},
@@ -219,46 +444,23 @@ export async function createFeishuWSClient(
     throw new Error(`Feishu credentials not configured for account "${accountId}"`);
   }
 
-  const agent = await getWsProxyAgent();
-  return new feishuClientSdk.WSClient({
+  const agent = await getFeishuProxyAgent();
+  const defaultHttpTimeoutMs = resolveConfiguredHttpTimeoutMs(account);
+  return new Lark.WSClient({
     appId,
     appSecret,
-    domain: resolveDomain(domain),
+    domain: resolveSdkDomain(domain),
+    httpInstance: createFeishuHttpInstance(defaultHttpTimeoutMs, domain),
     ...callbacks,
-    loggerLevel: feishuClientSdk.LoggerLevel.info,
+    loggerLevel: Lark.LoggerLevel.info,
     wsConfig: FEISHU_WS_CONFIG,
     ...(agent ? { agent } : {}),
-  } as ConstructorParameters<typeof feishuClientSdk.WSClient>[0] & {
-    wsConfig: typeof FEISHU_WS_CONFIG;
   });
 }
 
-/**
- * Create an event dispatcher for an account.
- */
 export function createEventDispatcher(account: ResolvedFeishuAccount): Lark.EventDispatcher {
-  return new feishuClientSdk.EventDispatcher({
+  return new Lark.EventDispatcher({
     encryptKey: account.encryptKey,
     verificationToken: account.verificationToken,
   });
-}
-
-/**
- * Clear client cache for a specific account or all accounts.
- */
-export function clearClientCache(accountId?: string): void {
-  if (accountId) {
-    clientCache.delete(accountId);
-  } else {
-    clientCache.clear();
-  }
-}
-
-export function setFeishuClientRuntimeForTest(overrides?: {
-  sdk?: Partial<FeishuClientSdk>;
-}): void {
-  feishuClientSdk = overrides?.sdk
-    ? { ...defaultFeishuClientSdk, ...overrides.sdk }
-    : defaultFeishuClientSdk;
-  clearClientCache();
 }

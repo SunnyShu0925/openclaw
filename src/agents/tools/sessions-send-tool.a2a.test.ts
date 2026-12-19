@@ -1,73 +1,107 @@
-// sessions_send A2A tests cover announce delivery, same-session replies, delayed
-// reply baselines, and channel target/account routing.
+import fs from "node:fs/promises";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { CallGatewayOptions } from "../../gateway/call.js";
 import { setActivePluginRegistry } from "../../plugins/runtime.js";
+import { chatRef } from "../../sessions/chat-ref.js";
 import { createSessionConversationTestRegistry } from "../../test-utils/session-conversation-registry.js";
-import { readLatestAssistantReplySnapshot, waitForAgentRun } from "../run-wait.js";
-import { runAgentStep } from "./agent-step.js";
-import type { SessionListRow } from "./sessions-helpers.js";
-import { runSessionsSendA2AFlow, testing } from "./sessions-send-tool.a2a.js";
+import type { GatewaySessionListRow } from "./sessions-helpers.js";
+import { runSessionsSendA2AFlow } from "./sessions-send-tool.a2a.js";
 
 const callGatewayMock = vi.hoisted(() => vi.fn());
+const agentWaitMock = vi.hoisted(() => vi.fn());
+const runtimeConfig = vi.hoisted(() => ({ current: {} as OpenClawConfig }));
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+const requesterDeliveryGeneration = chatRef({
+  agentId: "main",
+  storePath: "/test/agents/main/sessions/sessions.json",
+  sessionKey: "agent:main:discord:channel:target-room",
+});
 
 vi.mock("../../gateway/call.js", () => ({
   callGateway: (opts: unknown) => callGatewayMock(opts),
 }));
 
-vi.mock("../run-wait.js", async (importOriginal) => {
-  const { isRecoverableAgentWaitError } = await importOriginal<typeof import("../run-wait.js")>();
-  return {
-    isRecoverableAgentWaitError,
-    waitForAgentRun: vi.fn().mockResolvedValue({ status: "ok" }),
-    readLatestAssistantReplySnapshot: vi.fn().mockResolvedValue({
-      text: "Test announce reply",
-      fingerprint: "test-announce-reply",
-    }),
-  };
-});
-
-vi.mock("./agent-step.js", () => ({
-  runAgentStep: vi.fn().mockResolvedValue("Test announce reply"),
+vi.mock("../../config/config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/config.js")>()),
+  getRuntimeConfig: () => runtimeConfig.current,
 }));
 
-function firstMockArg(
-  mock: { mock: { calls: unknown[][] } },
-  label: string,
-): Record<string, unknown> {
-  const call = mock.mock.calls[0];
-  if (!call) {
-    throw new Error(`Expected ${label} to be called`);
-  }
-  return call[0] as Record<string, unknown>;
+function deliveredReceipt(runId: string) {
+  const model = { provider: "openai", model: "gpt-5.6-luna" };
+  return {
+    runId,
+    sessionId: "session-source",
+    turnId: "turn-source",
+    requested: model,
+    effective: { ...model, responseModel: model.model },
+    successfulToolNames: ["message"],
+    rerouted: false,
+    terminalDisposition: "visible",
+    sourceReplyDelivered: true,
+  };
 }
 
-describe("runSessionsSendA2AFlow announce delivery", () => {
+type FlowOptions = Parameters<typeof runSessionsSendA2AFlow>[0];
+function runFlow(options: Partial<FlowOptions>) {
+  const targetSessionKey = options.targetSessionKey ?? requesterDeliveryGeneration.sessionKey;
+  return runSessionsSendA2AFlow({
+    targetAgentId: "main",
+    runId: "run-test",
+    replyTimeoutMs: 10_000,
+    targetSessionKey,
+    displayKey: targetSessionKey,
+    requesterSessionKey: targetSessionKey,
+    ...options,
+  });
+}
+function deliveryTarget(sessionKey: string, agentId = "main") {
+  return {
+    callGateway: callGatewayMock,
+    targetSessionKey: sessionKey,
+    targetAgentId: agentId,
+    requesterDeliveryGeneration: chatRef({ ...requesterDeliveryGeneration, agentId, sessionKey }),
+  };
+}
+function visibleReply(text: string) {
+  return {
+    status: "ok" as const,
+    replyText: text,
+    terminalReply: { disposition: "visible" as const, text },
+  };
+}
+
+describe("runSessionsSendA2AFlow reply delivery", () => {
   let gatewayCalls: CallGatewayOptions[];
-  let sessionListRows: SessionListRow[];
+  let sessionListRows: GatewaySessionListRow[];
 
   beforeEach(() => {
     setActivePluginRegistry(createSessionConversationTestRegistry());
     gatewayCalls = [];
     sessionListRows = [];
     callGatewayMock.mockReset();
-    const callGateway = async <T = Record<string, unknown>>(opts: CallGatewayOptions) => {
-      gatewayCalls.push(opts);
-      if (opts.method === "sessions.list") {
-        return { sessions: sessionListRows } as T;
+    callGatewayMock.mockImplementation(async (opts: CallGatewayOptions) => {
+      if (opts.method === "agent.wait") {
+        return await agentWaitMock(opts);
       }
-      return {} as T;
-    };
-    callGatewayMock.mockImplementation(callGateway);
-    vi.clearAllMocks();
-    vi.mocked(runAgentStep).mockResolvedValue("Test announce reply");
-    vi.mocked(waitForAgentRun).mockResolvedValue({ status: "ok" });
-    vi.mocked(readLatestAssistantReplySnapshot).mockResolvedValue({
-      text: "Test announce reply",
-      fingerprint: "test-announce-reply",
+      gatewayCalls.push(opts);
+      if (opts.method === "sessions.describe") {
+        const params = opts.params as { key: string; agentId?: string };
+        return {
+          session:
+            sessionListRows.find(
+              (row) => row.key === params.key && row.agentId === params.agentId,
+            ) ?? null,
+        };
+      }
+      return {};
     });
-    testing.setDepsForTest({
-      callGateway,
+    vi.clearAllMocks();
+    agentWaitMock.mockReset().mockResolvedValue({
+      status: "ok",
+      terminalReply: { disposition: "visible", text: "Test reply" },
     });
   });
 
@@ -78,418 +112,255 @@ describe("runSessionsSendA2AFlow announce delivery", () => {
     }
     return call;
   }
-
-  afterEach(() => {
-    testing.setDepsForTest();
-    vi.restoreAllMocks();
-  });
-
+  function expectNoSend() {
+    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
+  }
   it("passes threadId through to gateway send for Telegram forum topics", async () => {
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:main:telegram:group:-100123:topic:554",
-      displayKey: "agent:main:telegram:group:-100123:topic:554",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 0,
-      roundOneReply: "Worker completed successfully",
+    await runFlow({
+      ...deliveryTarget("agent:main:telegram:group:-100123:topic:554"),
+      reply: visibleReply("Worker completed successfully"),
     });
 
-    const sendCall = requireGatewayCall("send");
-    const sendParams = sendCall.params as Record<string, unknown>;
-    expect(sendParams.to).toBe("-100123");
-    expect(sendParams.channel).toBe("telegram");
-    expect(sendParams.threadId).toBe("554");
+    expect(requireGatewayCall("send").params).toMatchObject({
+      to: "-100123",
+      channel: "telegram",
+      threadId: "554",
+    });
   });
 
-  it("omits threadId for non-topic sessions", async () => {
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:main:discord:group:dev",
-      displayKey: "agent:main:discord:group:dev",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 0,
-      roundOneReply: "Worker completed successfully",
+  it("posts a failed self-send's notice to its own channel without starting a turn", async () => {
+    await runFlow({
+      ...deliveryTarget("agent:main:telegram:group:-100123:topic:554"),
+      notifyRequesterOnWaitFailure: true,
+      reply: { status: "error", error: "provider refused the request" },
     });
 
-    const sendCall = requireGatewayCall("send");
-    const sendParams = sendCall.params as Record<string, unknown>;
-    expect(sendParams.channel).toBe("discord");
-    expect(sendParams.threadId).toBeUndefined();
-  });
-
-  it("bypasses the announce decider for same-session channel replies", async () => {
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:main:discord:channel:target-room",
-      displayKey: "agent:main:discord:channel:target-room",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:channel:target-room",
-      requesterChannel: "discord",
-      roundOneReply: "Substantive channel reply",
+    expect(requireGatewayCall("send").params).toMatchObject({
+      to: "-100123",
+      channel: "telegram",
+      message: expect.stringContaining("provider refused the request"),
     });
-
-    expect(runAgentStep).not.toHaveBeenCalled();
-    const sendCall = requireGatewayCall("send");
-    const sendParams = sendCall.params as Record<string, unknown>;
-    expect(sendParams.channel).toBe("discord");
-    expect(sendParams.to).toBe("channel:target-room");
-    expect(sendParams.message).toBe("Substantive channel reply");
-  });
-
-  it("bypasses the announce decider for delayed same-session channel replies", async () => {
-    vi.mocked(readLatestAssistantReplySnapshot).mockResolvedValueOnce({
-      text: "Delayed channel reply",
-      fingerprint: "delayed-channel-reply",
-    });
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:main:discord:channel:target-room",
-      displayKey: "agent:main:discord:channel:target-room",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:channel:target-room",
-      requesterChannel: "discord",
-      baseline: {
-        text: "Previous channel reply",
-        fingerprint: "previous-channel-reply",
-      },
-      waitRunId: "run-delayed-channel",
-    });
-
-    expect(firstMockArg(vi.mocked(waitForAgentRun), "agent run wait").runId).toBe(
-      "run-delayed-channel",
-    );
-    expect(
-      firstMockArg(vi.mocked(readLatestAssistantReplySnapshot), "assistant reply snapshot")
-        .sessionKey,
-    ).toBe("agent:main:discord:channel:target-room");
-    expect(runAgentStep).not.toHaveBeenCalled();
-    const sendCall = requireGatewayCall("send");
-    const sendParams = sendCall.params as Record<string, unknown>;
-    expect(sendParams.channel).toBe("discord");
-    expect(sendParams.to).toBe("channel:target-room");
-    expect(sendParams.message).toBe("Delayed channel reply");
-  });
-
-  it("does not direct-deliver a delayed same-session reply that matches the baseline", async () => {
-    vi.mocked(readLatestAssistantReplySnapshot).mockResolvedValueOnce({
-      text: "Previous channel reply",
-      fingerprint: "previous-channel-reply",
-    });
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:main:discord:channel:target-room",
-      displayKey: "agent:main:discord:channel:target-room",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:channel:target-room",
-      requesterChannel: "discord",
-      baseline: {
-        text: "Previous channel reply",
-        fingerprint: "previous-channel-reply",
-      },
-      waitRunId: "run-delayed-channel",
-    });
-
-    expect(firstMockArg(vi.mocked(waitForAgentRun), "agent run wait").runId).toBe(
-      "run-delayed-channel",
-    );
-    expect(runAgentStep).not.toHaveBeenCalled();
-    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-  });
-
-  it("does not direct-deliver a delayed same-session reply without a baseline", async () => {
-    // Without a baseline fingerprint, a delayed assistant reply may be stale;
-    // avoid direct delivery unless freshness is provable.
-    vi.mocked(readLatestAssistantReplySnapshot).mockResolvedValueOnce({
-      text: "Maybe stale channel reply",
-      fingerprint: "maybe-stale-channel-reply",
-    });
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:main:discord:channel:target-room",
-      displayKey: "agent:main:discord:channel:target-room",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:channel:target-room",
-      requesterChannel: "discord",
-      waitRunId: "run-delayed-channel",
-    });
-
-    expect(firstMockArg(vi.mocked(waitForAgentRun), "agent run wait").runId).toBe(
-      "run-delayed-channel",
-    );
-    expect(runAgentStep).not.toHaveBeenCalled();
-    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-  });
-
-  it("keeps the announce decider for same-session sends from a different channel", async () => {
-    vi.mocked(runAgentStep).mockResolvedValueOnce("ANNOUNCE_SKIP");
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:main:discord:channel:target-room",
-      displayKey: "agent:main:discord:channel:target-room",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:channel:target-room",
-      requesterChannel: "webchat",
-      roundOneReply: "Substantive channel reply",
-    });
-
-    expect(runAgentStep).toHaveBeenCalledTimes(1);
-    const stepInput = firstMockArg(vi.mocked(runAgentStep), "agent step");
-    expect(stepInput.message).toBe("Agent-to-agent announce step.");
-    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
+    expect(gatewayCalls.find((call) => call.method === "agent")).toBeUndefined();
   });
 
   it.each([
     {
-      source: "deliveryContext.accountId",
-      accountId: "thinker",
-      session: {
-        key: "agent:main:discord:channel:target-room",
+      name: "visible literal NO_REPLY",
+      reply: "NO_REPLY",
+      expected: { message: "NO_REPLY", agentId: "orion" },
+    },
+    {
+      name: "a generated voice note",
+      reply:
+        'The log says "Agent couldn\'t generate a response", but the retry succeeded.\nMEDIA:./generated.ogg\n[[audio_as_voice]]',
+      expected: {
+        message: 'The log says "Agent couldn\'t generate a response", but the retry succeeded.',
+        mediaUrls: ["./generated.ogg"],
+        agentId: "orion",
+        asVoice: true,
+      },
+    },
+  ])(
+    "projects $name into the same-session source delivery contract",
+    async ({ reply, expected }) => {
+      await runFlow({
+        ...deliveryTarget("agent:orion:discord:channel:target-room", "orion"),
+        requesterChannel: "discord",
+        reply: visibleReply(reply),
+      });
+
+      const sendParams = requireGatewayCall("send").params as Record<string, unknown>;
+      expect(sendParams).toMatchObject(expected);
+      expect(sendParams).not.toHaveProperty("sessionKey");
+    },
+  );
+
+  it.each([
+    { name: "withholds a file the room denies to read", deny: ["read"] },
+    { name: "sends a file the room allows to read", deny: [] },
+  ])(
+    "reads same-session reply media under the requester's room policy: $name",
+    async ({ deny }) => {
+      const workspace = tempDirs.make("a2a-reply-media-workspace-");
+      vi.stubEnv("OPENCLAW_STATE_DIR", tempDirs.make("a2a-reply-media-state-"));
+      await fs.writeFile(path.join(workspace, "plans.txt"), "room plans");
+      runtimeConfig.current = {
+        tools: { allow: ["read"] },
+        agents: { entries: { main: { workspace } } },
+        channels: { requestchat: { groups: { ops: { tools: { deny } } } } },
+      } as OpenClawConfig;
+      const sessionKey = "agent:main:discord:channel:target-room";
+
+      await runFlow({
+        ...deliveryTarget(sessionKey),
+        requesterChannel: "discord",
+        requester: {
+          agentId: "main",
+          sessionKey,
+          requesterOrigin: {
+            sessionKey: "agent:main:main",
+            messageProvider: "requestchat",
+            chatType: "group",
+            groupId: "ops",
+            senderId: "member",
+          },
+        },
+        reply: visibleReply(`Here are the plans.\nMEDIA:${path.join(workspace, "plans.txt")}`),
+      });
+      vi.unstubAllEnvs();
+
+      const sendParams = requireGatewayCall("send").params as {
+        message: string;
+        mediaUrls?: string[];
+      };
+      if (deny.length) {
+        expect(sendParams.message).toBe(
+          "Here are the plans.\n⚠️ plans.txt: Delivery failed. Try sending this file again.",
+        );
+        expect(sendParams.mediaUrls).toBeUndefined();
+      } else {
+        expect(sendParams.message).toBe("Here are the plans.");
+        expect(sendParams.mediaUrls).toHaveLength(1);
+        await expect(fs.readFile(sendParams.mediaUrls?.[0] ?? "", "utf8")).resolves.toBe(
+          "room plans",
+        );
+      }
+    },
+  );
+
+  it.each([
+    { name: "successive wait timeouts", waits: [{ status: "timeout" }, { status: "timeout" }] },
+    { name: "queued execution", waits: [{ status: "pending", timeoutPhase: "queue" }] },
+    {
+      name: "a retried provider error",
+      waits: [{ status: "timeout", pendingError: true, error: "retrying provider" }],
+    },
+  ])("delivers a same-session reply after $name", async ({ waits }) => {
+    for (const wait of waits) {
+      agentWaitMock.mockResolvedValueOnce(wait);
+    }
+    agentWaitMock.mockResolvedValueOnce({
+      status: "ok",
+      terminalReply: { disposition: "visible", text: "Delayed channel reply" },
+    });
+
+    await runFlow({
+      callGateway: callGatewayMock,
+      requesterDeliveryGeneration,
+      requesterChannel: "discord",
+      runId: "run-delayed-channel",
+    });
+
+    expect(agentWaitMock.mock.calls[0]?.[0].params).toMatchObject({
+      runId: "run-delayed-channel",
+    });
+    const sendParams = requireGatewayCall("send").params;
+    expect(sendParams).toMatchObject({
+      channel: "discord",
+      to: "channel:target-room",
+      message: "Delayed channel reply",
+      agentId: "main",
+    });
+    expect(sendParams).not.toHaveProperty("sessionKey");
+  });
+
+  it.each([
+    { terminalReply: { disposition: "silent" as const }, replyText: "stale visible result" },
+    {
+      terminalReply: { disposition: "visible" as const, text: "HEARTBEAT_OK" },
+      replyText: "HEARTBEAT_OK",
+    },
+  ])("does not deliver silent completion or the exact heartbeat acknowledgement", async (reply) => {
+    await runFlow({
+      requesterChannel: "discord",
+      runId: "run-silent",
+      reply: { status: "ok", ...reply },
+    });
+
+    expectNoSend();
+  });
+
+  it.each(["discord", "webchat"])(
+    "does not send an unbound same-session reply to %s",
+    async (requesterChannel) => {
+      await runFlow({ requesterChannel, reply: visibleReply("Task complete") });
+      expectNoSend();
+    },
+  );
+
+  it("routes an already delivered same-session reply nowhere", async () => {
+    agentWaitMock.mockResolvedValueOnce({
+      status: "ok",
+      terminalReply: { disposition: "visible", text: "Already delivered source reply" },
+      terminalReceipt: deliveredReceipt("run-test"),
+    });
+    await runFlow({ requesterChannel: "webchat" });
+    expect(gatewayCalls).toEqual([]);
+  });
+
+  it.each([
+    { captured: false, generation: false },
+    { captured: true, generation: true },
+  ])(
+    "uses a captured route without current route metadata only with generation custody (%j)",
+    async ({ captured, generation }) => {
+      const sessionKey = "agent:main:direct:alice";
+      sessionListRows = [
+        { key: sessionKey, agentId: "main", kind: "direct", classification: "channel" },
+      ];
+      await runFlow({
+        callGateway: callGatewayMock,
+        requesterDeliveryGeneration: generation
+          ? chatRef({ ...requesterDeliveryGeneration, sessionKey })
+          : undefined,
+        targetSessionKey: sessionKey,
+        requesterChannel: "qa-channel",
+        requesterOrigin: captured
+          ? { channel: "qa-channel", to: "dm:alice", accountId: "default" }
+          : undefined,
+        reply: visibleReply("Delayed result for a session with no saved route"),
+      });
+
+      if (generation) {
+        expect(requireGatewayCall("send").params).toMatchObject({
+          channel: "qa-channel",
+          to: "dm:alice",
+          accountId: "default",
+          message: "Delayed result for a session with no saved route",
+        });
+      } else {
+        expectNoSend();
+      }
+    },
+  );
+
+  it("uses the projected delivery context for the Discord source account", async () => {
+    sessionListRows = [
+      {
+        key: requesterDeliveryGeneration.sessionKey,
+        agentId: "main",
         kind: "group",
+        classification: "channel",
         channel: "discord",
         deliveryContext: {
           channel: "discord",
           to: "channel:target-room",
           accountId: "thinker",
         },
-      } satisfies SessionListRow,
-    },
-    {
-      source: "lastAccountId",
-      accountId: "scout",
-      session: {
-        key: "agent:main:discord:channel:target-room",
-        kind: "group",
-        channel: "discord",
-        lastChannel: "discord",
-        lastTo: "channel:target-room",
-        lastAccountId: "scout",
-      } satisfies SessionListRow,
-    },
-  ])("uses Discord session $source for announce accountId", async ({ accountId, session }) => {
-    sessionListRows = [session];
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: session.key,
-      displayKey: session.key,
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 0,
-      roundOneReply: "Worker completed successfully",
-    });
-
-    requireGatewayCall("sessions.list");
-    const sendCall = requireGatewayCall("send");
-    const sendParams = sendCall.params as Record<string, unknown>;
-    expect(sendParams.channel).toBe("discord");
-    expect(sendParams.to).toBe("channel:target-room");
-    expect(sendParams.accountId).toBe(accountId);
-  });
-
-  it.each(["NO_REPLY", "HEARTBEAT_OK", "ANNOUNCE_SKIP", "REPLY_SKIP"])(
-    "does not re-inject exact control reply %s into agent-to-agent flow",
-    async (roundOneReply) => {
-      await runSessionsSendA2AFlow({
-        targetSessionKey: "agent:main:discord:group:dev",
-        displayKey: "agent:main:discord:group:dev",
-        message: "Test message",
-        announceTimeoutMs: 10_000,
-        maxPingPongTurns: 2,
-        requesterSessionKey: "agent:main:discord:group:req",
-        requesterChannel: "discord",
-        roundOneReply,
-      });
-
-      expect(runAgentStep).not.toHaveBeenCalled();
-      expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-    },
-  );
-
-  it("does not inject a delayed reply that matches the baseline", async () => {
-    vi.mocked(readLatestAssistantReplySnapshot).mockResolvedValueOnce({
-      text: "same reply",
-      fingerprint: "same-reply",
-    });
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:main:discord:group:dev",
-      displayKey: "agent:main:discord:group:dev",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:group:req",
-      requesterChannel: "discord",
-      baseline: {
-        text: "same reply",
-        fingerprint: "same-reply",
       },
-      waitRunId: "run-delayed",
+    ];
+
+    await runFlow({
+      callGateway: callGatewayMock,
+      requesterDeliveryGeneration,
+      reply: visibleReply("Worker completed successfully"),
     });
 
-    expect(firstMockArg(vi.mocked(waitForAgentRun), "agent run wait").runId).toBe("run-delayed");
-    expect(
-      firstMockArg(vi.mocked(readLatestAssistantReplySnapshot), "assistant reply snapshot")
-        .sessionKey,
-    ).toBe("agent:main:discord:group:dev");
-    expect(runAgentStep).not.toHaveBeenCalled();
-    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-  });
-
-  it("notifies the requester when delayed target delivery fails after acceptance", async () => {
-    vi.mocked(waitForAgentRun).mockResolvedValueOnce({
-      status: "timeout",
-      error:
-        "SessionWriteLockTimeoutError: session file locked (timeout 60000ms): pid=43 alive=true",
-      pendingError: true,
-    });
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:worker:discord:group:dev",
-      displayKey: "agent:worker:discord:group:dev",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:group:req",
-      requesterChannel: "discord",
-      notifyRequesterOnWaitFailure: true,
-      baseline: {
-        text: "previous reply",
-        fingerprint: "previous-reply",
-      },
-      waitRunId: "run-lock-timeout",
-    });
-
-    expect(readLatestAssistantReplySnapshot).not.toHaveBeenCalled();
-    expect(runAgentStep).toHaveBeenCalledOnce();
-    expect(firstMockArg(vi.mocked(runAgentStep), "agent step")).toMatchObject({
-      sessionKey: "agent:main:discord:group:req",
-      sourceSessionKey: "agent:worker:discord:group:dev",
-      sourceTool: "sessions_send",
-    });
-    const stepInput = firstMockArg(vi.mocked(runAgentStep), "agent step");
-    expect(stepInput.message).toContain("sessions_send delivery to");
-    expect(stepInput.message).toContain("SessionWriteLockTimeoutError");
-    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-  });
-
-  it("does not notify the requester for waited sends that already returned the error inline", async () => {
-    vi.mocked(waitForAgentRun).mockResolvedValueOnce({
-      status: "timeout",
-      error:
-        "SessionWriteLockTimeoutError: session file locked (timeout 60000ms): pid=43 alive=true",
-      pendingError: true,
-    });
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:worker:discord:group:dev",
-      displayKey: "agent:worker:discord:group:dev",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:group:req",
-      requesterChannel: "discord",
-      waitRunId: "run-lock-timeout-inline",
-    });
-
-    expect(readLatestAssistantReplySnapshot).not.toHaveBeenCalled();
-    expect(runAgentStep).not.toHaveBeenCalled();
-    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-  });
-
-  it("keeps ordinary delayed target timeouts silent", async () => {
-    vi.mocked(waitForAgentRun).mockResolvedValueOnce({
-      status: "timeout",
-      timeoutPhase: "provider",
-      providerStarted: true,
-    });
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:worker:discord:group:dev",
-      displayKey: "agent:worker:discord:group:dev",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:group:req",
-      requesterChannel: "discord",
-      notifyRequesterOnWaitFailure: true,
-      waitRunId: "run-still-working",
-    });
-
-    expect(readLatestAssistantReplySnapshot).not.toHaveBeenCalled();
-    expect(runAgentStep).not.toHaveBeenCalled();
-    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-  });
-
-  it("keeps recoverable delayed wait errors silent", async () => {
-    vi.mocked(waitForAgentRun).mockResolvedValueOnce({
-      status: "error",
-      error: "gateway closed (1006)",
-    });
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey: "agent:worker:discord:group:dev",
-      displayKey: "agent:worker:discord:group:dev",
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 2,
-      requesterSessionKey: "agent:main:discord:group:req",
-      requesterChannel: "discord",
-      notifyRequesterOnWaitFailure: true,
-      waitRunId: "run-wait-interrupted",
-    });
-
-    expect(readLatestAssistantReplySnapshot).not.toHaveBeenCalled();
-    expect(runAgentStep).not.toHaveBeenCalled();
-    expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-  });
-
-  it("skips requester steps when ping-pong is disabled but still announces from the target", async () => {
-    const targetSessionKey = "agent:other:discord:group:ops";
-
-    await runSessionsSendA2AFlow({
-      targetSessionKey,
-      displayKey: targetSessionKey,
-      message: "Test message",
-      announceTimeoutMs: 10_000,
-      maxPingPongTurns: 0,
-      requesterSessionKey: "agent:main:cron:job:run:abc",
-      requesterChannel: "telegram",
-      roundOneReply: "Worker completed successfully",
-    });
-
-    expect(runAgentStep).toHaveBeenCalledOnce();
-    expect(firstMockArg(vi.mocked(runAgentStep), "agent step")).toMatchObject({
-      sessionKey: targetSessionKey,
-      message: "Agent-to-agent announce step.",
+    requireGatewayCall("sessions.describe");
+    expect(requireGatewayCall("send").params).toMatchObject({
+      channel: "discord",
+      to: "channel:target-room",
+      accountId: "thinker",
     });
   });
-
-  it.each(["NO_REPLY", "HEARTBEAT_OK", "ANNOUNCE_SKIP"])(
-    "suppresses exact announce control reply %s before channel delivery",
-    async (announceReply) => {
-      vi.mocked(runAgentStep).mockResolvedValueOnce(announceReply);
-
-      await runSessionsSendA2AFlow({
-        targetSessionKey: "agent:main:discord:group:dev",
-        displayKey: "agent:main:discord:group:dev",
-        message: "Test message",
-        announceTimeoutMs: 10_000,
-        maxPingPongTurns: 0,
-        roundOneReply: "Worker completed successfully",
-      });
-
-      const stepInput = firstMockArg(vi.mocked(runAgentStep), "agent step");
-      expect(stepInput.message).toBe("Agent-to-agent announce step.");
-      expect(stepInput.transcriptMessage).toBe("");
-      expect(gatewayCalls.find((call) => call.method === "send")).toBeUndefined();
-    },
-  );
 });

@@ -1,20 +1,17 @@
-// Tlon tests cover media plugin behavior.
-import {
-  readRemoteMediaBuffer,
-  MAX_IMAGE_BYTES,
-  saveRemoteMedia,
-} from "openclaw/plugin-sdk/media-runtime";
+import { MAX_IMAGE_BYTES, saveRemoteMedia } from "openclaw/plugin-sdk/media-runtime";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { downloadMedia, extractImageBlocks } from "./media.js";
+import { buildTlonInboundMediaPrompt, downloadMessageImages } from "./media.js";
 
 vi.mock("openclaw/plugin-sdk/media-runtime", () => ({
   MAX_IMAGE_BYTES: 6 * 1024 * 1024,
-  readRemoteMediaBuffer: vi.fn(),
   saveRemoteMedia: vi.fn(),
 }));
 
-const readRemoteMediaBufferMock = vi.mocked(readRemoteMediaBuffer);
-const saveRemoteMediaMock = vi.mocked(saveRemoteMedia);
+const saveMedia = vi.mocked(saveRemoteMedia);
+const photoUrl = "https://example.com/photo.png";
+const imageBlock = (src: string) => ({ block: { image: { src } } });
+const attachment = { path: "/tmp/photo.png", contentType: "image/png" };
+const savedImage = { ...attachment, id: "photo", size: 10 };
 
 describe("tlon monitor media", () => {
   beforeEach(() => {
@@ -23,59 +20,95 @@ describe("tlon monitor media", () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+  afterEach(() => vi.restoreAllMocks());
 
-  it("caps extracted images at eight per message", () => {
-    const content = Array.from({ length: 10 }, (_, index) => ({
-      block: { image: { src: `https://example.com/${index}.png`, alt: `image-${index}` } },
+  it("caps downloaded images at eight per message", async () => {
+    const urls = Array.from({ length: 10 }, (_, index) => `https://example.com/${index}.png`);
+    saveMedia.mockImplementation(async ({ url }) => ({
+      ...savedImage,
+      id: `photo-${url}.png`,
+      path: `/tmp/openclaw/media/inbound/${url.split("/").pop()}`,
     }));
 
-    const images = extractImageBlocks(content);
+    const result = await downloadMessageImages(urls.map(imageBlock));
 
-    expect(images).toHaveLength(8);
-    expect(images.map((image) => image.url)).toEqual(
-      Array.from({ length: 8 }, (_, index) => `https://example.com/${index}.png`),
-    );
+    expect([result.unavailableCount, result.attachments.length]).toEqual([2, 8]);
+    expect(saveMedia.mock.calls.map(([options]) => options.url)).toEqual(urls.slice(0, 8));
   });
 
-  it("stores fetched media through the shared inbound media store with the image cap", async () => {
-    saveRemoteMediaMock.mockResolvedValue({
-      id: "photo---uuid.png",
-      path: "/tmp/openclaw/media/inbound/photo---uuid.png",
-      size: "image-data".length,
-      contentType: "image/png",
-    });
+  it("keeps the duplicated path projection byte-stable beside ordered facts", () => {
+    const media = [
+      { path: "/tmp/a.png", contentType: "image/png" },
+      { path: "/tmp/b.jpg", contentType: "image/jpeg" },
+    ];
+    const expected = {
+      body: `[media attached: /tmp/a.png (image/png) | /tmp/a.png]
+[media attached: /tmp/b.jpg (image/jpeg) | /tmp/b.jpg]
+caption`,
+      media: structuredClone(media),
+    };
+    expect(buildTlonInboundMediaPrompt("caption", media)).toEqual(expected);
+  });
 
-    const result = await downloadMedia("https://example.com/photo.png");
+  it.each([
+    [undefined, MAX_IMAGE_BYTES],
+    [1024, 1024],
+    [MAX_IMAGE_BYTES * 2, MAX_IMAGE_BYTES],
+  ])("stores fetched media with cap %s as %s bytes", async (maxBytes, expectedMaxBytes) => {
+    saveMedia.mockResolvedValue(savedImage);
+    const result = await downloadMessageImages([imageBlock(photoUrl)], maxBytes);
 
-    expect(readRemoteMediaBufferMock).not.toHaveBeenCalled();
-    expect(saveRemoteMediaMock).toHaveBeenCalledTimes(1);
-    expect(saveRemoteMediaMock).toHaveBeenCalledWith({
-      url: "https://example.com/photo.png",
-      maxBytes: MAX_IMAGE_BYTES,
+    expect(saveMedia).toHaveBeenCalledExactlyOnceWith({
+      url: photoUrl,
+      maxBytes: expectedMaxBytes,
+      timeoutMs: 180_000,
+      responseHeaderTimeoutMs: 120_000,
       readIdleTimeoutMs: 30_000,
       ssrfPolicy: undefined,
       requestInit: { method: "GET" },
     });
     expect(result).toEqual({
-      localPath: "/tmp/openclaw/media/inbound/photo---uuid.png",
-      contentType: "image/png",
-      originalUrl: "https://example.com/photo.png",
+      attachments: [attachment],
+      unavailableCount: 0,
     });
   });
 
-  it("returns null when the fetch exceeds the image cap", async () => {
-    saveRemoteMediaMock.mockRejectedValue(
-      new Error(
-        `Failed to fetch media from https://example.com/photo.png: payload exceeds maxBytes ${MAX_IMAGE_BYTES}`,
-      ),
+  it("cancels in-flight downloads when ingress work is aborted", async () => {
+    saveMedia.mockImplementation(
+      ({ requestInit }) =>
+        new Promise((_, reject) => {
+          const signal = requestInit?.signal;
+          signal?.throwIfAborted();
+          signal?.addEventListener("abort", () => reject(new Error("ingress work aborted")));
+        }),
     );
+    const ingress = new AbortController();
+    const pending = downloadMessageImages(
+      [imageBlock(photoUrl), imageBlock("https://example.com/second.png")],
+      undefined,
+      ingress.signal,
+    );
+    await vi.waitFor(() => expect(saveMedia).toHaveBeenCalledOnce());
+    ingress.abort(new Error("ingress stalled"));
 
-    const result = await downloadMedia("https://example.com/photo.png");
+    await expect(pending).resolves.toEqual({ attachments: [], unavailableCount: 2 });
+  });
 
-    expect(result).toBeNull();
-    expect(readRemoteMediaBufferMock).not.toHaveBeenCalled();
+  it.each([
+    [photoUrl, "error", "Error downloading inbound media"],
+    ["data:image/png;base64,private-inbound-image", "warn", "Rejected non-http(s) media URL"],
+  ] as const)("reports unavailable media without exposing %s", async (url, level, message) => {
+    if (level === "error") {
+      saveMedia.mockRejectedValue(new Error(`${url}: exceeds maxBytes ${MAX_IMAGE_BYTES}`));
+    }
+    expect(await downloadMessageImages([imageBlock(url)])).toEqual({
+      attachments: [],
+      unavailableCount: 1,
+    });
+    if (level === "warn") {
+      expect(saveMedia).not.toHaveBeenCalled();
+    }
+    expect(console[level]).toHaveBeenCalledWith(`[tlon-media] ${message}`);
+    expect(JSON.stringify(vi.mocked(console[level]).mock.calls)).not.toContain(url);
   });
 });

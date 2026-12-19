@@ -1,13 +1,26 @@
-// Whatsapp plugin module implements runtime behavior.
 import type { PluginRuntime } from "openclaw/plugin-sdk/core";
 import { createPluginRuntimeStore } from "openclaw/plugin-sdk/runtime-store";
 
-const {
-  setRuntime: setWhatsAppRuntime,
-  getRuntime: getWhatsAppRuntime,
-  tryGetRuntime: getOptionalWhatsAppRuntime,
-} = createPluginRuntimeStore<PluginRuntime>({
+const runtimeStore = createPluginRuntimeStore<PluginRuntime>({
   pluginId: "whatsapp",
   errorMessage: "WhatsApp runtime not initialized",
 });
-export { getOptionalWhatsAppRuntime, getWhatsAppRuntime, setWhatsAppRuntime };
+const setWhatsAppRuntime = runtimeStore.setRuntime;
+const getWhatsAppRuntime = runtimeStore.getRuntime;
+const getOptionalWhatsAppRuntime = runtimeStore.tryGetRuntime;
+const getOptionalWhatsAppChannelRuntime = () => getOptionalWhatsAppRuntime()?.channel;
+const getWhatsAppChannelRuntime = () => {
+  const channel = getOptionalWhatsAppChannelRuntime();
+  if (!channel) {
+    throw new Error("WhatsApp channel runtime not initialized");
+  }
+  return channel;
+};
+
+export {
+  getOptionalWhatsAppChannelRuntime,
+  getOptionalWhatsAppRuntime,
+  getWhatsAppChannelRuntime,
+  getWhatsAppRuntime,
+  setWhatsAppRuntime,
+};

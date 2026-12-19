@@ -1,5 +1,13 @@
-/**
- * Public SDK subpath for memory host status and dreaming state helpers.
- */
-export * from "../../packages/memory-host-sdk/src/status.js";
-export * from "../memory-host-sdk/dreaming.js";
+export {
+  resolveMemoryCacheSummary,
+  resolveMemoryFtsState,
+  resolveMemoryVectorState,
+} from "../../packages/memory-host-sdk/src/status.js";
+export type { Tone } from "../../packages/memory-host-sdk/src/status.js";
+export {
+  formatMemoryCalendarDay,
+  isSameMemoryCalendarDay,
+  resolveMemoryWorkspace,
+  resolveMemoryWorkspaces,
+} from "../memory-host-sdk/workspace.js";
+export { classifyDreamingCronJob } from "../memory-host-sdk/retired-dreaming-cron.js";

@@ -1,13 +1,14 @@
-/** Verifies bundled channel plugin runtime loading and channel ownership. */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getBundledChannelPlugin } from "../channels/plugins/bundled.js";
 import {
   listBundledChannelPluginMetadata,
   resolveBundledChannelGeneratedPath,
-  resolveBundledChannelWorkspacePath,
 } from "./bundled-channel-runtime.js";
+import * as metadataSnapshot from "./plugin-metadata-snapshot.js";
+import { createPluginMetadataSnapshotFixture } from "./plugin-metadata.test-support.js";
 
 const tempRoots: string[] = [];
 
@@ -24,13 +25,21 @@ afterEach(() => {
 });
 
 describe("bundled channel runtime metadata", () => {
-  it("preserves explicit empty bundled roots", () => {
-    const tempRoot = createTempRoot();
+  it("does not materialize unrelated runtime metadata for a channel miss", () => {
+    const snapshot = createPluginMetadataSnapshotFixture({
+      plugins: [{ id: "alpha", channels: ["alpha"] }],
+    });
+    const manifest = snapshot.plugins[0]!;
+    const root = manifest.rootDir;
+    const readRoot = vi.fn(() => root);
+    Object.defineProperty(manifest, "rootDir", { get: readRoot });
+    using resolveSnapshot = vi
+      .spyOn(metadataSnapshot, "resolvePluginMetadataSnapshot")
+      .mockReturnValue(snapshot);
 
-    expect(listBundledChannelPluginMetadata({ rootDir: tempRoot })).toStrictEqual([]);
-    expect(resolveBundledChannelWorkspacePath({ rootDir: tempRoot, pluginId: "telegram" })).toBe(
-      null,
-    );
+    expect(getBundledChannelPlugin("missing-channel")).toBeUndefined();
+    expect(resolveSnapshot).toHaveBeenCalled();
+    expect(readRoot).not.toHaveBeenCalled();
   });
 
   it("preserves explicit missing bundled scan roots", () => {

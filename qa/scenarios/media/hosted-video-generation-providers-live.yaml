@@ -2,9 +2,8 @@ title: Hosted video generation providers live
 
 scenario:
   id: hosted-video-generation-providers-live
-  surface: long-tail-hosted-providers
-  category: long-tail-hosted-providers.hosted-media-providers
-  runtimeParityTier: live-only
+  surface: hosted-providers
+  category: hosted-providers.hosted-media-providers
   coverage:
     primary:
       - hosted-providers.video-generation-providers
@@ -19,7 +18,7 @@ scenario:
     - Generated video output includes video MIME type with bytes or an HTTP(S) URL.
     - Missing live provider credentials produce blocked evidence rather than false passing primary coverage.
   docsRefs:
-    - docs/help/testing.md
+    - contributing/help/testing.md
     - docs/tools/video-generation.md
     - docs/tools/media-overview.md
   codeRefs:

@@ -1,16 +1,53 @@
-// Control UI module implements cron status behavior.
-import type { CronJob, CronRunStatus } from "../api/types.ts";
+import type { CronCompactJob, CronJob, CronRunStatus } from "../api/types.ts";
 
-export type CronJobLastRunStatus = CronRunStatus | "unknown";
+type CronJobLastRunStatus = CronRunStatus | "unknown";
+type CronStatusJob = {
+  enabled: boolean;
+  state?: Pick<
+    CronJob["state"],
+    "lastRunStatus" | "lastStatus" | "runningAtMs" | "autoDisabled" | "lastMeaningfulResult"
+  >;
+};
 
-export function resolveCronJobLastRunStatus(job: CronJob): CronJobLastRunStatus {
+export function resolveCronJobLastRunStatus(
+  job: Pick<CronStatusJob, "state">,
+): CronJobLastRunStatus {
   return job.state?.lastRunStatus ?? job.state?.lastStatus ?? "unknown";
 }
 
-// Overview "failed cron" surfaces track current actionability, so a failure only
-// counts while the job is still enabled. Disabled jobs keep their historical
-// `lastRunStatus: "error"` for detail views, but a retired job must not be
-// reported as an active operational problem.
-export function isCronJobActiveFailure(job: CronJob): boolean {
-  return job.enabled && resolveCronJobLastRunStatus(job) === "error";
+export function isCronJobRunning(job: Pick<CronStatusJob, "state">): boolean {
+  const runningAtMs = job.state?.runningAtMs;
+  return typeof runningAtMs === "number" && Number.isFinite(runningAtMs);
+}
+
+export function resolveCronJobAttention(
+  job: CronStatusJob,
+): "error" | "blocked" | "needs_attention" | undefined {
+  if (job.state?.autoDisabled) {
+    return "error";
+  }
+  if (!job.enabled) {
+    return undefined;
+  }
+  if (resolveCronJobLastRunStatus(job) === "error") {
+    return "error";
+  }
+  const outcome = job.state?.lastMeaningfulResult?.outcome;
+  return outcome === "blocked" || outcome === "needs_attention" ? outcome : undefined;
+}
+
+export function hasMissedCronDelivery(
+  job: Partial<
+    Pick<
+      CronCompactJob,
+      "lastRunStatus" | "lastDeliveryStatus" | "deliverySuppressionReason" | "lastDeliveryError"
+    >
+  >,
+): boolean {
+  return (
+    job.lastRunStatus === "ok" &&
+    job.lastDeliveryStatus === "not-delivered" &&
+    job.deliverySuppressionReason === undefined &&
+    Boolean(job.lastDeliveryError?.trim())
+  );
 }

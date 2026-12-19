@@ -1,37 +1,30 @@
-// Discord plugin module implements message media behavior.
 import { StickerFormatType, type APIAttachment, type APIStickerItem } from "discord-api-types/v10";
-import { getFileExtension } from "openclaw/plugin-sdk/media-mime";
+import {
+  formatMediaPlaceholderText,
+  type ChannelInboundMediaInput,
+} from "openclaw/plugin-sdk/channel-inbound";
+import { getFileExtension, normalizeMimeType } from "openclaw/plugin-sdk/media-mime";
 import { saveRemoteMedia, type FetchLike } from "openclaw/plugin-sdk/media-runtime";
-import { buildMediaPayload } from "openclaw/plugin-sdk/reply-payload";
-import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
+import { getChildLogger, logVerbose } from "openclaw/plugin-sdk/runtime-env";
 import type { SsrFPolicy } from "openclaw/plugin-sdk/ssrf-runtime";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
-  uniqueStrings,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  getDiscordEndpointRuntime,
+  resolveDiscordEndpointMediaGuard,
+  type DiscordEndpointRuntime,
+} from "../endpoint-runtime.js";
 import type { Message } from "../internal/discord.js";
+import { resolveDiscordCdnPolicy } from "./media-ssrf-policy.js";
 import {
   resolveDiscordMessageSnapshots,
   resolveDiscordMessageStickers,
   resolveDiscordReferencedForwardMessage,
   resolveDiscordReferencedReplyMessage,
-  resolveDiscordSnapshotStickers,
 } from "./message-forwarded.js";
-import { mergeAbortSignals } from "./timeouts.js";
-
-const DISCORD_CDN_HOSTNAMES = [
-  "cdn.discordapp.com",
-  "media.discordapp.net",
-  "*.discordapp.com",
-  "*.discordapp.net",
-];
-
-// Allow Discord CDN downloads when VPN/proxy DNS resolves to RFC2544 benchmark ranges.
-const DISCORD_MEDIA_SSRF_POLICY: SsrFPolicy = {
-  hostnameAllowlist: DISCORD_CDN_HOSTNAMES,
-  allowRfc2544BenchmarkRange: true,
-};
+import { withAbortTimeout } from "./timeouts.js";
 
 const AUDIO_ATTACHMENT_EXTENSIONS = new Set([
   ".aac",
@@ -47,13 +40,12 @@ const AUDIO_ATTACHMENT_EXTENSIONS = new Set([
 
 const DISCORD_STICKER_ASSET_BASE_URL = "https://media.discordapp.net/stickers";
 
-export type DiscordMediaInfo = {
-  path: string;
-  contentType?: string;
-  placeholder: string;
-};
+export type DiscordMediaInfo = Pick<
+  ChannelInboundMediaInput,
+  "contentType" | "fileName" | "kind" | "messageId" | "path"
+>;
 
-export type DiscordMediaResolveOptions = {
+type DiscordMediaResolveOptions = {
   fetchImpl?: FetchLike;
   ssrfPolicy?: SsrFPolicy;
   readIdleTimeoutMs?: number;
@@ -61,148 +53,204 @@ export type DiscordMediaResolveOptions = {
   abortSignal?: AbortSignal;
 };
 
+type DiscordMediaOperation = DiscordMediaResolveOptions & {
+  endpointRuntime: DiscordEndpointRuntime | null;
+  maxBytes: number;
+  out: DiscordMediaInfo[];
+};
+
+type DiscordMediaSource = Parameters<typeof resolveDiscordMessageStickers>[0] & {
+  attachments?: APIAttachment[] | null;
+};
+
+function createDiscordMediaOperation(
+  maxBytes: number,
+  options?: DiscordMediaResolveOptions,
+): DiscordMediaOperation {
+  return {
+    ...options,
+    ssrfPolicy: resolveDiscordCdnPolicy(options?.ssrfPolicy),
+    endpointRuntime: getDiscordEndpointRuntime() ?? null,
+    maxBytes,
+    out: [],
+  };
+}
+
 type DiscordStickerAssetCandidate = {
   url: string;
   fileName: string;
 };
 
-function isDiscordAudioAttachmentFileName(fileName?: string | null): boolean {
-  const ext = getFileExtension(fileName);
-  return Boolean(ext && AUDIO_ATTACHMENT_EXTENSIONS.has(ext));
+const NON_DEFINITIVE_MEDIA_TYPES = new Set([
+  "application/octet-stream",
+  "binary/octet-stream",
+  "application/ogg",
+]);
+
+function isDefinitiveMediaType(contentType: string | null | undefined): boolean {
+  const normalized = normalizeMimeType(contentType);
+  return Boolean(normalized && !NON_DEFINITIVE_MEDIA_TYPES.has(normalized));
 }
 
-function hasDiscordVoiceAttachmentFields(attachment: APIAttachment): boolean {
-  return typeof attachment.duration_secs === "number" || typeof attachment.waveform === "string";
-}
+function resolveDiscordMediaClassification(params: {
+  attachment: APIAttachment;
+  fetchedContentType?: string | null;
+}): Pick<DiscordMediaInfo, "contentType" | "kind"> {
+  const contentTypes = [params.fetchedContentType, params.attachment.content_type];
+  const contentType =
+    contentTypes.find(isDefinitiveMediaType) ??
+    params.fetchedContentType ??
+    params.attachment.content_type ??
+    undefined;
+  const mime = normalizeMimeType(contentType);
+  const definitive = isDefinitiveMediaType(contentType);
+  const definitiveVisual =
+    mime?.startsWith("video/") === true || mime?.startsWith("image/") === true;
+  const audioKind =
+    mime?.startsWith("audio/") ||
+    typeof params.attachment.waveform === "string" ||
+    (!definitiveVisual &&
+      (typeof params.attachment.duration_secs === "number" ||
+        (AUDIO_ATTACHMENT_EXTENSIONS.has(
+          getFileExtension(params.attachment.filename ?? params.attachment.url) ?? "",
+        ) &&
+          !definitive)))
+      ? "audio"
+      : undefined;
+  const kind =
+    audioKind ??
+    (!definitive ? (isImageAttachment(params.attachment) ? "image" : "document") : undefined);
 
-function mergeHostnameList(...lists: Array<string[] | undefined>): string[] | undefined {
-  const merged = lists
-    .flatMap((list) => list ?? [])
-    .map((value) => value.trim())
-    .filter((value) => value.length > 0);
-  if (merged.length === 0) {
-    return undefined;
-  }
-  return uniqueStrings(merged);
-}
-
-function resolveDiscordMediaSsrFPolicy(policy?: SsrFPolicy): SsrFPolicy {
-  if (!policy) {
-    return DISCORD_MEDIA_SSRF_POLICY;
-  }
-  const hostnameAllowlist = mergeHostnameList(
-    DISCORD_MEDIA_SSRF_POLICY.hostnameAllowlist,
-    policy.hostnameAllowlist,
-  );
-  const allowedHostnames = mergeHostnameList(
-    DISCORD_MEDIA_SSRF_POLICY.allowedHostnames,
-    policy.allowedHostnames,
-  );
   return {
-    ...DISCORD_MEDIA_SSRF_POLICY,
-    ...policy,
-    ...(allowedHostnames ? { allowedHostnames } : {}),
-    ...(hostnameAllowlist ? { hostnameAllowlist } : {}),
-    allowRfc2544BenchmarkRange:
-      Boolean(DISCORD_MEDIA_SSRF_POLICY.allowRfc2544BenchmarkRange) ||
-      Boolean(policy.allowRfc2544BenchmarkRange),
+    contentType:
+      (audioKind && !mime?.startsWith("audio/")) || (kind && !definitive) ? undefined : contentType,
+    ...(kind ? { kind } : {}),
   };
 }
 
+async function resolveMessageMedia(
+  message: DiscordMediaSource,
+  operation: DiscordMediaOperation,
+  errorPrefix: string,
+): Promise<DiscordMediaInfo[]> {
+  const attachmentErrorPrefix = `${errorPrefix} attachment`;
+  for (const attachment of message.attachments ?? []) {
+    const attachmentUrl = normalizeOptionalString(attachment.url);
+    if (!attachmentUrl) {
+      logVerbose(`${attachmentErrorPrefix} ${attachment.id ?? "attachment"}: missing url`);
+      operation.out.push(resolveDiscordMediaClassification({ attachment }));
+      continue;
+    }
+    try {
+      const saved = await fetchDiscordMedia(operation, {
+        url: attachmentUrl,
+        filePathHint: attachment.filename ?? attachmentUrl,
+        fallbackContentType: attachment.content_type,
+        originalFilename: attachment.filename,
+      });
+      const classification = resolveDiscordMediaClassification({
+        attachment,
+        fetchedContentType: saved.contentType,
+      });
+      operation.out.push({
+        path: saved.path,
+        fileName: attachment.filename,
+        ...classification,
+      });
+    } catch {
+      const id = attachment.id ?? "attachment";
+      getChildLogger({ module: "discord-media" }).warn(`${attachmentErrorPrefix} ${id}`);
+      operation.out.push(resolveDiscordMediaClassification({ attachment }));
+    }
+  }
+  const stickerErrorPrefix = `${errorPrefix} sticker`;
+  for (const sticker of resolveDiscordMessageStickers(message) ?? []) {
+    const candidates = resolveStickerAssetCandidates(sticker);
+    let downloaded = false;
+    for (const candidate of candidates) {
+      try {
+        const saved = await fetchDiscordMedia(operation, {
+          url: candidate.url,
+          filePathHint: candidate.fileName,
+          fallbackContentType: inferStickerContentType(sticker),
+          originalFilename: candidate.fileName,
+        });
+        operation.out.push({
+          path: saved.path,
+          contentType: saved.contentType,
+          fileName: candidate.fileName,
+          kind: "sticker",
+        });
+        downloaded = true;
+        break;
+      } catch {}
+    }
+    if (!downloaded) {
+      getChildLogger({ module: "discord-media" }).warn(`${stickerErrorPrefix} ${sticker.id}`);
+      operation.out.push({
+        contentType: inferStickerContentType(sticker),
+        kind: "sticker",
+      });
+    }
+  }
+  return operation.out;
+}
+
 export async function resolveMediaList(
-  message: Message,
+  message: DiscordMediaSource,
   maxBytes: number,
   options?: DiscordMediaResolveOptions,
 ): Promise<DiscordMediaInfo[]> {
-  const out: DiscordMediaInfo[] = [];
-  const resolvedSsrFPolicy = resolveDiscordMediaSsrFPolicy(options?.ssrfPolicy);
-  await appendResolvedMediaFromAttachments({
-    attachments: message.attachments ?? [],
-    maxBytes,
-    out,
-    errorPrefix: "discord: failed to download attachment",
-    fetchImpl: options?.fetchImpl,
-    ssrfPolicy: resolvedSsrFPolicy,
-    readIdleTimeoutMs: options?.readIdleTimeoutMs,
-    totalTimeoutMs: options?.totalTimeoutMs,
-    abortSignal: options?.abortSignal,
-  });
-  await appendResolvedMediaFromStickers({
-    stickers: resolveDiscordMessageStickers(message),
-    maxBytes,
-    out,
-    errorPrefix: "discord: failed to download sticker",
-    fetchImpl: options?.fetchImpl,
-    ssrfPolicy: resolvedSsrFPolicy,
-    readIdleTimeoutMs: options?.readIdleTimeoutMs,
-    totalTimeoutMs: options?.totalTimeoutMs,
-    abortSignal: options?.abortSignal,
-  });
-  return out;
+  return resolveMessageMedia(
+    message,
+    createDiscordMediaOperation(maxBytes, options),
+    "discord: failed to download",
+  );
 }
 
-export async function resolveForwardedMediaList(
+async function resolveForwardedMediaList(
   message: Message,
   maxBytes: number,
   options?: DiscordMediaResolveOptions,
 ): Promise<DiscordMediaInfo[]> {
   const snapshots = resolveDiscordMessageSnapshots(message);
-  const out: DiscordMediaInfo[] = [];
-  const resolvedSsrFPolicy = resolveDiscordMediaSsrFPolicy(options?.ssrfPolicy);
+  const operation = createDiscordMediaOperation(maxBytes, options);
   if (snapshots.length > 0) {
     for (const snapshot of snapshots) {
-      await appendResolvedMediaFromAttachments({
-        attachments: snapshot.message?.attachments,
-        maxBytes,
-        out,
-        errorPrefix: "discord: failed to download forwarded attachment",
-        fetchImpl: options?.fetchImpl,
-        ssrfPolicy: resolvedSsrFPolicy,
-        readIdleTimeoutMs: options?.readIdleTimeoutMs,
-        totalTimeoutMs: options?.totalTimeoutMs,
-        abortSignal: options?.abortSignal,
-      });
-      await appendResolvedMediaFromStickers({
-        stickers: snapshot.message ? resolveDiscordSnapshotStickers(snapshot.message) : [],
-        maxBytes,
-        out,
-        errorPrefix: "discord: failed to download forwarded sticker",
-        fetchImpl: options?.fetchImpl,
-        ssrfPolicy: resolvedSsrFPolicy,
-        readIdleTimeoutMs: options?.readIdleTimeoutMs,
-        totalTimeoutMs: options?.totalTimeoutMs,
-        abortSignal: options?.abortSignal,
-      });
+      await resolveMessageMedia(
+        snapshot.message ?? {},
+        operation,
+        "discord: failed to download forwarded",
+      );
     }
-    return out;
+    return operation.out;
   }
   const referencedForward = resolveDiscordReferencedForwardMessage(message);
-  if (!referencedForward) {
-    return out;
+  return referencedForward
+    ? resolveMessageMedia(referencedForward, operation, "discord: failed to download forwarded")
+    : operation.out;
+}
+
+export async function resolveDiscordMessageBatchMedia(
+  messages: readonly Message[],
+  maxBytes: number,
+  options: DiscordMediaResolveOptions,
+): Promise<DiscordMediaInfo[]> {
+  const media: DiscordMediaInfo[] = [];
+  for (const message of messages) {
+    const native = await resolveMediaList(message, maxBytes, options);
+    if (options.abortSignal?.aborted) {
+      return [];
+    }
+    const forwarded = await resolveForwardedMediaList(message, maxBytes, options);
+    if (options.abortSignal?.aborted) {
+      return [];
+    }
+    for (const item of [...native, ...forwarded]) {
+      media.push(messages.length > 1 ? { ...item, messageId: message.id } : item);
+    }
   }
-  await appendResolvedMediaFromAttachments({
-    attachments: referencedForward.attachments,
-    maxBytes,
-    out,
-    errorPrefix: "discord: failed to download forwarded attachment",
-    fetchImpl: options?.fetchImpl,
-    ssrfPolicy: resolvedSsrFPolicy,
-    readIdleTimeoutMs: options?.readIdleTimeoutMs,
-    totalTimeoutMs: options?.totalTimeoutMs,
-    abortSignal: options?.abortSignal,
-  });
-  await appendResolvedMediaFromStickers({
-    stickers: resolveDiscordMessageStickers(referencedForward),
-    maxBytes,
-    out,
-    errorPrefix: "discord: failed to download forwarded sticker",
-    fetchImpl: options?.fetchImpl,
-    ssrfPolicy: resolvedSsrFPolicy,
-    readIdleTimeoutMs: options?.readIdleTimeoutMs,
-    totalTimeoutMs: options?.totalTimeoutMs,
-    abortSignal: options?.abortSignal,
-  });
-  return out;
+  return media;
 }
 
 export async function resolveReferencedReplyMediaList(
@@ -211,180 +259,66 @@ export async function resolveReferencedReplyMediaList(
   options?: DiscordMediaResolveOptions,
 ): Promise<DiscordMediaInfo[]> {
   const referencedReply = resolveDiscordReferencedReplyMessage(message);
-  const out: DiscordMediaInfo[] = [];
   if (!referencedReply) {
-    return out;
+    return [];
   }
-  const resolvedSsrFPolicy = resolveDiscordMediaSsrFPolicy(options?.ssrfPolicy);
-  await appendResolvedMediaFromAttachments({
-    attachments: referencedReply.attachments,
-    maxBytes,
-    out,
-    errorPrefix: "discord: failed to download referenced reply attachment",
-    fetchImpl: options?.fetchImpl,
-    ssrfPolicy: resolvedSsrFPolicy,
-    readIdleTimeoutMs: options?.readIdleTimeoutMs,
-    totalTimeoutMs: options?.totalTimeoutMs,
-    abortSignal: options?.abortSignal,
-  });
-  await appendResolvedMediaFromStickers({
-    stickers: resolveDiscordMessageStickers(referencedReply),
-    maxBytes,
-    out,
-    errorPrefix: "discord: failed to download referenced reply sticker",
-    fetchImpl: options?.fetchImpl,
-    ssrfPolicy: resolvedSsrFPolicy,
-    readIdleTimeoutMs: options?.readIdleTimeoutMs,
-    totalTimeoutMs: options?.totalTimeoutMs,
-    abortSignal: options?.abortSignal,
-  });
-  return out;
+  const operation = createDiscordMediaOperation(maxBytes, options);
+  await resolveMessageMedia(
+    referencedReply,
+    operation,
+    "discord: failed to download referenced reply",
+  );
+  for (const snapshot of resolveDiscordMessageSnapshots(referencedReply)) {
+    await resolveMessageMedia(
+      snapshot.message ?? {},
+      operation,
+      "discord: failed to download referenced reply",
+    );
+  }
+  return operation.out;
 }
 
-async function fetchDiscordMedia(params: {
-  url: string;
-  filePathHint: string;
-  maxBytes: number;
-  fetchImpl?: FetchLike;
-  ssrfPolicy?: SsrFPolicy;
-  readIdleTimeoutMs?: number;
-  totalTimeoutMs?: number;
-  abortSignal?: AbortSignal;
-  fallbackContentType?: string;
-  originalFilename?: string;
-}) {
-  const timeoutAbortController = params.totalTimeoutMs ? new AbortController() : undefined;
-  const signal = mergeAbortSignals([params.abortSignal, timeoutAbortController?.signal]);
-  let timedOut = false;
-  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-
-  const savePromise = saveRemoteMedia({
-    url: params.url,
-    filePathHint: params.filePathHint,
-    maxBytes: params.maxBytes,
-    fetchImpl: params.fetchImpl,
-    ssrfPolicy: params.ssrfPolicy,
-    readIdleTimeoutMs: params.readIdleTimeoutMs,
-    fallbackContentType: params.fallbackContentType,
-    originalFilename: params.originalFilename,
-    ...(signal ? { requestInit: { signal } } : {}),
-  }).catch((error: unknown) => {
-    if (timedOut) {
-      return new Promise<never>(() => {});
-    }
-    throw error;
-  });
-
-  try {
-    if (!params.totalTimeoutMs) {
-      return await savePromise;
-    }
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutHandle = setTimeout(() => {
-        timedOut = true;
-        timeoutAbortController?.abort();
-        reject(new Error(`discord media download timed out after ${params.totalTimeoutMs}ms`));
-      }, params.totalTimeoutMs);
-      timeoutHandle.unref?.();
+async function fetchDiscordMedia(
+  operation: Omit<DiscordMediaOperation, "out">,
+  params: {
+    url: string;
+    filePathHint: string;
+    fallbackContentType?: string;
+    originalFilename?: string;
+  },
+) {
+  const endpointGuard = resolveDiscordEndpointMediaGuard(params.url, operation.endpointRuntime);
+  const save = (signal?: AbortSignal) =>
+    saveRemoteMedia({
+      ...params,
+      maxBytes: operation.maxBytes,
+      fetchImpl: endpointGuard ? undefined : operation.fetchImpl,
+      ssrfPolicy: endpointGuard?.ssrfPolicy ?? operation.ssrfPolicy,
+      ...(endpointGuard ? { maxRedirects: endpointGuard.maxRedirects } : {}),
+      readIdleTimeoutMs: operation.readIdleTimeoutMs,
+      ...(signal ? { requestInit: { signal } } : {}),
     });
-    return await Promise.race([savePromise, timeoutPromise]);
-  } finally {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-    }
-  }
-}
-
-async function appendResolvedMediaFromAttachments(params: {
-  attachments?: APIAttachment[] | null;
-  maxBytes: number;
-  out: DiscordMediaInfo[];
-  errorPrefix: string;
-  fetchImpl?: FetchLike;
-  ssrfPolicy?: SsrFPolicy;
-  readIdleTimeoutMs?: number;
-  totalTimeoutMs?: number;
-  abortSignal?: AbortSignal;
-}) {
-  const attachments = params.attachments;
-  if (!attachments || attachments.length === 0) {
-    return;
-  }
-  for (const attachment of attachments) {
-    const attachmentUrl = normalizeOptionalString(attachment.url);
-    if (!attachmentUrl) {
-      logVerbose(
-        `${params.errorPrefix} ${attachment.id ?? attachment.filename ?? "attachment"}: missing url`,
-      );
-      continue;
-    }
-    try {
-      const saved = await fetchDiscordMedia({
-        url: attachmentUrl,
-        filePathHint: attachment.filename ?? attachmentUrl,
-        maxBytes: params.maxBytes,
-        fetchImpl: params.fetchImpl,
-        ssrfPolicy: params.ssrfPolicy,
-        readIdleTimeoutMs: params.readIdleTimeoutMs,
-        totalTimeoutMs: params.totalTimeoutMs,
-        abortSignal: params.abortSignal,
-        fallbackContentType: attachment.content_type,
-        originalFilename: attachment.filename,
-      });
-      params.out.push({
-        path: saved.path,
-        contentType: saved.contentType,
-        placeholder: inferPlaceholder(attachment),
-      });
-    } catch (err) {
-      const id = attachment.id ?? attachmentUrl;
-      logVerbose(`${params.errorPrefix} ${id}: ${String(err)}`);
-      params.out.push({
-        path: attachmentUrl,
-        contentType: attachment.content_type,
-        placeholder: inferPlaceholder(attachment),
-      });
-    }
-  }
+  return operation.totalTimeoutMs
+    ? withAbortTimeout({
+        timeoutMs: operation.totalTimeoutMs,
+        createTimeoutError: () =>
+          new Error(`discord media download timed out after ${operation.totalTimeoutMs}ms`),
+        run: (signal) =>
+          save(operation.abortSignal ? AbortSignal.any([operation.abortSignal, signal]) : signal),
+      })
+    : save(operation.abortSignal);
 }
 
 function resolveStickerAssetCandidates(sticker: APIStickerItem): DiscordStickerAssetCandidate[] {
   const baseName = sticker.name?.trim() || `sticker-${sticker.id}`;
-  switch (sticker.format_type) {
-    case StickerFormatType.GIF:
-      return [
-        { url: `${DISCORD_STICKER_ASSET_BASE_URL}/${sticker.id}.gif`, fileName: `${baseName}.gif` },
-      ];
-    case StickerFormatType.Lottie:
-      return [
-        {
-          url: `${DISCORD_STICKER_ASSET_BASE_URL}/${sticker.id}.png?size=160`,
-          fileName: `${baseName}.png`,
-        },
-        {
-          url: `${DISCORD_STICKER_ASSET_BASE_URL}/${sticker.id}.json`,
-          fileName: `${baseName}.json`,
-        },
-      ];
-    default:
-      return [
-        { url: `${DISCORD_STICKER_ASSET_BASE_URL}/${sticker.id}.png`, fileName: `${baseName}.png` },
-      ];
-  }
-}
-
-function formatStickerError(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message;
-  }
-  if (typeof err === "string") {
-    return err;
-  }
-  try {
-    return JSON.stringify(err) ?? "unknown error";
-  } catch {
-    return "unknown error";
-  }
+  const isLottie = sticker.format_type === StickerFormatType.Lottie;
+  const extensions = isLottie
+    ? ["png", "json"]
+    : [sticker.format_type === StickerFormatType.GIF ? "gif" : "png"];
+  return extensions.map((extension) => ({
+    url: `${DISCORD_STICKER_ASSET_BASE_URL}/${sticker.id}.${extension}${isLottie && extension === "png" ? "?size=160" : ""}`,
+    fileName: `${baseName}.${extension}`,
+  }));
 }
 
 function inferStickerContentType(sticker: APIStickerItem): string | undefined {
@@ -400,83 +334,6 @@ function inferStickerContentType(sticker: APIStickerItem): string | undefined {
   }
 }
 
-async function appendResolvedMediaFromStickers(params: {
-  stickers?: APIStickerItem[] | null;
-  maxBytes: number;
-  out: DiscordMediaInfo[];
-  errorPrefix: string;
-  fetchImpl?: FetchLike;
-  ssrfPolicy?: SsrFPolicy;
-  readIdleTimeoutMs?: number;
-  totalTimeoutMs?: number;
-  abortSignal?: AbortSignal;
-}) {
-  const stickers = params.stickers;
-  if (!stickers || stickers.length === 0) {
-    return;
-  }
-  for (const sticker of stickers) {
-    const candidates = resolveStickerAssetCandidates(sticker);
-    let lastError: unknown;
-    for (const candidate of candidates) {
-      try {
-        const saved = await fetchDiscordMedia({
-          url: candidate.url,
-          filePathHint: candidate.fileName,
-          maxBytes: params.maxBytes,
-          fetchImpl: params.fetchImpl,
-          ssrfPolicy: params.ssrfPolicy,
-          readIdleTimeoutMs: params.readIdleTimeoutMs,
-          totalTimeoutMs: params.totalTimeoutMs,
-          abortSignal: params.abortSignal,
-          fallbackContentType: inferStickerContentType(sticker),
-          originalFilename: candidate.fileName,
-        });
-        params.out.push({
-          path: saved.path,
-          contentType: saved.contentType,
-          placeholder: "<media:sticker>",
-        });
-        lastError = null;
-        break;
-      } catch (err) {
-        lastError = err;
-      }
-    }
-    if (lastError) {
-      logVerbose(`${params.errorPrefix} ${sticker.id}: ${formatStickerError(lastError)}`);
-      const fallback = candidates[0];
-      if (fallback) {
-        params.out.push({
-          path: fallback.url,
-          contentType: inferStickerContentType(sticker),
-          placeholder: "<media:sticker>",
-        });
-      }
-    }
-  }
-}
-
-function inferPlaceholder(attachment: APIAttachment): string {
-  const mime = attachment.content_type ?? "";
-  if (mime.startsWith("image/")) {
-    return "<media:image>";
-  }
-  if (mime.startsWith("video/")) {
-    return "<media:video>";
-  }
-  if (mime.startsWith("audio/")) {
-    return "<media:audio>";
-  }
-  if (hasDiscordVoiceAttachmentFields(attachment)) {
-    return "<media:audio>";
-  }
-  if (isDiscordAudioAttachmentFileName(attachment.filename ?? attachment.url)) {
-    return "<media:audio>";
-  }
-  return "<media:document>";
-}
-
 function isImageAttachment(attachment: APIAttachment): boolean {
   const mime = attachment.content_type ?? "";
   if (mime.startsWith("image/")) {
@@ -489,48 +346,14 @@ function isImageAttachment(attachment: APIAttachment): boolean {
   return /\.(avif|bmp|gif|heic|heif|jpe?g|png|tiff?|webp)$/.test(name);
 }
 
-function buildDiscordAttachmentPlaceholder(attachments?: APIAttachment[]): string {
-  if (!attachments || attachments.length === 0) {
-    return "";
-  }
-  const count = attachments.length;
-  const allImages = attachments.every(isImageAttachment);
-  const label = allImages ? "image" : "file";
-  const suffix = count === 1 ? label : `${label}s`;
-  const tag = allImages ? "<media:image>" : "<media:document>";
-  return `${tag} (${count} ${suffix})`;
-}
-
-function buildDiscordStickerPlaceholder(stickers?: APIStickerItem[]): string {
-  if (!stickers || stickers.length === 0) {
-    return "";
-  }
-  const count = stickers.length;
-  const label = count === 1 ? "sticker" : "stickers";
-  return `<media:sticker> (${count} ${label})`;
-}
-
-export function buildDiscordMediaPlaceholder(params: {
+export function formatDiscordMediaText(params: {
   attachments?: APIAttachment[];
   stickers?: APIStickerItem[];
 }): string {
-  const attachmentText = buildDiscordAttachmentPlaceholder(params.attachments);
-  const stickerText = buildDiscordStickerPlaceholder(params.stickers);
-  if (attachmentText && stickerText) {
-    return `${attachmentText}\n${stickerText}`;
-  }
-  return attachmentText || stickerText || "";
-}
-
-export function buildDiscordMediaPayload(
-  mediaList: Array<{ path: string; contentType?: string }>,
-): {
-  MediaPath?: string;
-  MediaType?: string;
-  MediaUrl?: string;
-  MediaPaths?: string[];
-  MediaUrls?: string[];
-  MediaTypes?: string[];
-} {
-  return buildMediaPayload(mediaList);
+  return formatMediaPlaceholderText([
+    ...(params.attachments ?? []).map((attachment) =>
+      resolveDiscordMediaClassification({ attachment }),
+    ),
+    ...(params.stickers ?? []).map(() => ({ kind: "sticker" as const })),
+  ]);
 }

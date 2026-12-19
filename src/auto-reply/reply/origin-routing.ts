@@ -1,30 +1,41 @@
-// Normalizes origin route fields from inbound messages and provider context.
-import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { normalizeMessageChannel } from "../../utils/message-channel.js";
 import type { OriginatingChannelType } from "../templating.js";
+import type { FollowupRun } from "./queue/types.js";
 
-/** Resolves the original message provider before reply redirection. */
 export function resolveOriginMessageProvider(params: {
   originatingChannel?: OriginatingChannelType;
   provider?: string;
 }): string | undefined {
   return (
-    normalizeOptionalLowercaseString(params.originatingChannel) ??
-    normalizeOptionalLowercaseString(params.provider)
+    normalizeMessageChannel(params.originatingChannel) ?? normalizeMessageChannel(params.provider)
   );
 }
 
-/** Resolves the original message target before reply redirection. */
-export function resolveOriginMessageTo(params: {
-  originatingTo?: string;
-  to?: string;
-}): string | undefined {
-  return params.originatingTo ?? params.to;
-}
-
-/** Resolves the original account id before reply redirection. */
-export function resolveOriginAccountId(params: {
-  originatingAccountId?: string;
-  accountId?: string;
-}): string | undefined {
-  return params.originatingAccountId ?? params.accountId;
+export function resolveFollowupReplyOrigin(queued: FollowupRun) {
+  const provider = resolveOriginMessageProvider({ provider: queued.run.messageProvider });
+  const origin = resolveOriginMessageProvider({ originatingChannel: queued.originatingChannel });
+  const sameChannelOrigin = Boolean(origin && origin === provider);
+  const provenance = queued.run.inputProvenance;
+  const inboundChannel = resolveOriginMessageProvider({
+    provider:
+      queued.messageIdChannel === undefined
+        ? provenance?.sourceChannel
+        : (queued.messageIdChannel ?? undefined),
+  });
+  const userMessage = provenance?.kind === undefined || provenance.kind === "external_user";
+  const currentMessageId =
+    provenance?.kind === "internal_system" && provenance.sourceTool === "restart-sentinel"
+      ? queued.originatingReplyToId
+      : origin && inboundChannel === origin && userMessage
+        ? queued.messageId
+        : undefined;
+  return {
+    sameChannelOrigin,
+    crossChannelOrigin: Boolean(origin && provider && origin !== provider),
+    currentMessageId,
+    transportCurrentMessageId:
+      queued.messageIdChannel === undefined && !inboundChannel && sameChannelOrigin && userMessage
+        ? queued.messageId
+        : currentMessageId,
+  };
 }

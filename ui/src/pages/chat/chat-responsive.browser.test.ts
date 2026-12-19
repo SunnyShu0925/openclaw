@@ -1,172 +1,99 @@
-// Control UI tests cover chat responsive behavior.
-import { chromium, type Browser, type Page } from "playwright";
+// @vitest-environment node
+
+import { existsSync } from "node:fs";
+import { expectDefined } from "@openclaw/normalization-core";
+import { chromium, webkit, type Browser, type Page } from "playwright";
+import { expect as expectBrowser } from "playwright/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readStyleSheet } from "../../../../test/helpers/ui-style-fixtures.js";
+import { finishElementAnimations } from "../../test-helpers/animations.ts";
+import { closeBrowserPage, withBrowserPage } from "../../test-helpers/browser-page.ts";
 import {
-  canRunPlaywrightChromium,
-  installMockGateway,
-  resolvePlaywrightChromiumExecutablePath,
-  startControlUiE2eServer,
-  type ControlUiE2eServer,
-} from "../../test-helpers/control-ui-e2e.ts";
+  canRunChatLayoutBrowser,
+  chromiumExecutablePath,
+  createChatLayoutBrowser,
+  expectFiniteRect,
+  expectNoHorizontalOverflow,
+  getBoundingBox,
+  getRect,
+  readUiCss,
+  rectsOverlap,
+  waitForLayoutSettled,
+  type ControlRect,
+} from "./chat-layout.browser.test-support.ts";
 
-const VIEWPORTS = [
-  [320, 568],
-  [375, 812],
-  [430, 932],
-  [768, 1024],
-  [1024, 768],
-  [1366, 900],
-  [1440, 900],
-] as const;
 const TOUCH_TARGET_MIN_PX = 43.5;
-const chromiumExecutablePath = resolvePlaywrightChromiumExecutablePath(chromium.executablePath());
-const describeBrowserLayout = canRunPlaywrightChromium(chromiumExecutablePath)
-  ? describe
-  : describe.skip;
+const describeBrowserLayout = canRunChatLayoutBrowser ? describe : describe.skip;
 
-let sharedBrowser: Browser | null = null;
-let realChatServer: ControlUiE2eServer | null = null;
+const layoutBrowser = createChatLayoutBrowser();
+const { openBrowserPage } = layoutBrowser;
 
-type ControlRect = {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  clientHeight?: number;
-  scrollHeight?: number;
-  scrollTop?: number;
-  text?: string;
-  display?: string;
+type ChatFixtureOptions = {
+  composerAttachment?: boolean;
+  goalMode?: boolean;
+  slashMenu?: boolean;
 };
 
-function expectFiniteRect(rect: Pick<ControlRect, "x" | "y" | "width" | "height">) {
-  for (const key of ["x", "y", "width", "height"] as const) {
-    expect(Number.isFinite(rect[key])).toBe(true);
-  }
+function expectControlRect<T extends ControlRect>(rect: T | null, label: string): T {
+  const defined = expectDefined(rect, `${label} control rect`);
+  expectFiniteRect(defined);
+  return defined;
 }
 
-async function getBoundingBox(page: Page, selector: string) {
-  const box = await page.locator(selector).boundingBox();
-  if (box === null) {
-    throw new Error(`Expected bounding box for ${selector}`);
+function composerSnapshot(scrollToEnd: boolean) {
+  const inputSelector = ".agent-chat__composer-shell > .agent-chat__input";
+  if (scrollToEnd) {
+    const input = document.querySelector<HTMLElement>(inputSelector)!;
+    input.scrollTop = input.scrollHeight;
   }
-  expectFiniteRect(box);
-  return box;
-}
-
-function expectControlRect(rect: ControlRect | null, label: string): ControlRect {
-  if (rect === null) {
-    throw new Error(`Expected ${label} control rect`);
-  }
-  expectFiniteRect(rect);
-  return rect;
-}
-
-function readUiCss(): string {
-  const files = [
-    "ui/src/styles/base.css",
-    "ui/src/styles/layout.css",
-    "ui/src/styles/layout.mobile.css",
-    "ui/src/styles/components.css",
-    "ui/src/styles/chat/layout.css",
-    "ui/src/styles/chat/text.css",
-    "ui/src/styles/chat/grouped.css",
-    "ui/src/styles/chat/tool-cards.css",
-    "ui/src/styles/chat/sidebar.css",
-  ];
-  return files.map((file) => readStyleSheet(file)).join("\n");
+  const rectFor = (selector: string) => {
+    const node = document.querySelector(selector);
+    if (!node) {
+      return null;
+    }
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return {
+      x,
+      y,
+      width,
+      height,
+      clientHeight: node.clientHeight,
+      scrollHeight: node.scrollHeight,
+      clientWidth: node.clientWidth,
+      scrollWidth: node.scrollWidth,
+      scrollTop: node.scrollTop,
+    };
+  };
+  return {
+    chat: rectFor(".chat"),
+    shell: rectFor(".agent-chat__composer-shell"),
+    input: rectFor(inputSelector),
+    thread: rectFor(".chat-thread"),
+    footer: rectFor(".agent-chat__composer-footer"),
+    textarea: rectFor(".agent-chat__composer-combobox > textarea"),
+    meta: rectFor(".agent-chat__composer-meta"),
+    model: rectFor(".chat-composer-model-control"),
+    modelTrigger: rectFor(".chat-controls__model-trigger"),
+    modelLabel: rectFor(".chat-controls__model-trigger .chat-controls__inline-select-label"),
+    effortTrigger: rectFor(".chat-controls__effort-trigger"),
+    effortLabel: rectFor(".chat-controls__effort-trigger .chat-controls__inline-select-label"),
+    context: rectFor(".context-ring"),
+    attach: rectFor('.agent-chat__input-btn[aria-label="Add attachment"]'),
+    send: rectFor(".chat-send-btn"),
+    menu: rectFor(".slash-menu"),
+  };
 }
 
 function iconSvg() {
   return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>`;
 }
 
-function activityAlignmentHtml() {
+function chatFooterActionsHtml() {
   return `
-    <div class="chat-thread" role="log">
-      <div class="chat-thread-inner">
-        <div class="chat-group tool chat-group--activity">
-          <div class="chat-avatar tool">A</div>
-          <div class="chat-group-messages">
-            <div class="chat-activity-group is-open">
-              <button class="chat-activity-group__summary chat-activity-group__summary--error" type="button">
-                <span class="chat-activity-group__icon">${iconSvg()}</span>
-                <span class="chat-activity-group__label">Activity: 2 tools</span>
-              </button>
-              <div class="chat-activity-group__body">
-                <div class="chat-bubble chat-bubble--tool-shell" data-activity-call-row>
-                  <div class="chat-tools-inline">
-                    <div class="chat-tool-msg-collapse">
-                      <button class="chat-tool-msg-summary" type="button">
-                        <span class="chat-tool-msg-summary__icon">${iconSvg()}</span>
-                        <span class="chat-tool-msg-summary__label">Bash</span>
-                        <span class="chat-tool-msg-summary__names">search a deliberately long workspace path without extra card chrome</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <div class="chat-bubble chat-bubble--tool-shell">
-                  <div class="chat-tool-msg-collapse">
-                    <button class="chat-tool-msg-summary chat-tool-msg-summary--error" type="button">
-                      <span class="chat-tool-msg-summary__icon">${iconSvg()}</span>
-                      <span class="chat-tool-msg-summary__label">Tool error</span>
-                      <span class="chat-tool-msg-summary__names">Bash</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function chatBubbleActionsHtml() {
-  return `
-    <div class="chat-bubble-actions">
-      <button class="btn btn--xs chat-expand-btn" type="button" aria-label="Open in canvas">
-        <span class="chat-expand-btn__icon" aria-hidden="true">${iconSvg()}</span>
-      </button>
-      <button class="btn btn--xs chat-copy-btn" type="button" aria-label="Copy as markdown">
+    <div class="chat-group-footer-actions">
+      <button class="chat-copy-btn chat-footer-btn" type="button" aria-label="Copy as markdown">
         <span class="chat-copy-btn__icon" aria-hidden="true">${iconSvg()}</span>
       </button>
-    </div>
-  `;
-}
-
-function chatControlsHtml(opts: { agent?: boolean } = {}) {
-  const showAgent = opts.agent !== false;
-  return `
-    <div class="chat-mobile-controls-wrapper">
-      <button class="btn btn--sm btn--icon chat-controls-mobile-toggle" aria-expanded="true" aria-controls="chat-mobile-controls-dropdown">${iconSvg()}</button>
-      <div id="chat-mobile-controls-dropdown" class="chat-controls-dropdown open">
-        <div class="chat-controls">
-          <div class="chat-controls__session-row${showAgent ? "" : " chat-controls__session-row--single-agent"}">
-            ${
-              showAgent
-                ? `<label class="field chat-controls__session chat-controls__agent">
-                    <select data-chat-agent-filter="true" aria-label="Filter sessions by agent"><option>Alpha</option><option>Beta</option></select>
-                  </label>`
-                : ""
-            }
-            <label class="field chat-controls__session chat-controls__session-picker">
-              <select data-chat-session-select="true" aria-label="Chat session"><option>Daily planning</option></select>
-            </label>
-            <details class="chat-controls__session chat-controls__inline-select chat-controls__model">
-              <summary class="chat-controls__inline-select-trigger" data-chat-model-select="true" data-chat-thinking-select="true" data-chat-select-value="" data-chat-thinking-value="" aria-label="Chat model">gpt-5 · High</summary>
-            </details>
-          </div>
-          <div class="chat-controls__thinking">
-            <button class="btn btn--sm btn--icon active">${iconSvg()}</button>
-            <button class="btn btn--sm btn--icon active">${iconSvg()}</button>
-            <button class="btn btn--sm btn--icon">${iconSvg()}</button>
-            <button class="btn btn--sm btn--icon active">${iconSvg()}</button>
-          </div>
-        </div>
-      </div>
     </div>
   `;
 }
@@ -175,176 +102,161 @@ function composerControlsHtml() {
   return `
     <div class="agent-chat__composer-controls">
       <div class="chat-composer-model-control">
-        <details class="chat-controls__session chat-controls__inline-select chat-controls__model">
-          <summary class="chat-controls__inline-select-trigger" data-chat-composer-model="true" aria-label="Chat model">
-            <span class="chat-controls__inline-select-label">Default model</span>
-            <span class="chat-controls__effort-chip">Off</span>
-            <span class="chat-controls__inline-select-icon">${iconSvg()}</span>
+        <div class="chat-controls__session chat-controls__model chat-controls__model-settings">
+          <details class="chat-controls__inline-select chat-controls__model-picker">
+          <summary class="chat-controls__inline-select-trigger chat-controls__model-trigger" data-chat-composer-model="true" aria-label="Chat model: GPT-5.6 Luna">
+            <span class="chat-controls__inline-select-label">GPT-5.6 Luna</span>
           </summary>
-          <div class="chat-controls__inline-select-menu chat-controls__inline-select-menu--combined">
-            <div class="chat-controls__combined-model-list">
-              <button class="chat-controls__inline-select-option chat-controls__combined-model-option chat-controls__inline-select-option--selected">Default model</button>
-              <button class="chat-controls__inline-select-option chat-controls__combined-model-option">gpt-5.5</button>
-              <button class="chat-controls__inline-select-option chat-controls__combined-model-option">claude-sonnet-4-6</button>
-            </div>
-            <div class="chat-controls__reasoning-panel">Reasoning</div>
+          <div class="oc-overlay chat-picker-overlay" popover="manual"></div>
+          </details>
+          <details class="chat-controls__inline-select chat-controls__permission-picker">
+          <summary class="chat-controls__inline-select-trigger chat-controls__permission-trigger" aria-label="Permissions: Guarded">
+            <span class="chat-controls__permission-icon" aria-hidden="true">${iconSvg()}</span>
+          </summary>
+          <div class="chat-controls__inline-select-menu chat-controls__permission-menu">
+            <button class="chat-controls__permission-option">Guarded</button>
           </div>
-        </details>
-      </div>
-      <div class="chat-settings-popover-wrapper">
-        <button class="chat-settings-chip" type="button" aria-label="Chat settings">
-          <span class="chat-settings-chip__icon">${iconSvg()}</span>
-          <span class="chat-settings-chip__text">Chat settings</span>
-          <span class="chat-settings-chip__chevron">${iconSvg()}</span>
-        </button>
+          </details>
+          <details class="chat-controls__inline-select chat-controls__effort-picker">
+          <summary class="chat-controls__inline-select-trigger chat-controls__effort-trigger" data-chat-composer-effort="true" aria-label="Effort">
+            <span class="chat-controls__inline-select-label">Medium</span>
+          </summary>
+          <div class="oc-overlay chat-picker-overlay" popover="manual"></div>
+          </details>
+        </div>
       </div>
     </div>
   `;
 }
 
-function chatHeaderControlsHtml(hidden = false) {
+function chatHtml(opts: ChatFixtureOptions = {}, mobileNavLayout = false) {
   return `
-    <main class="content content--chat" data-chat-header-responsive-fixture>
-      <section class="content-header${hidden ? " content-header--chat-hidden" : ""}"${hidden ? ' inert aria-hidden="true"' : ""}>
-        <div>
-          <div class="chat-controls__session-row">
-            <label class="field chat-controls__session chat-controls__agent">
-              <select data-chat-agent-filter="true" aria-label="Filter sessions by agent"><option>Valentina</option></select>
-            </label>
-            <label class="field chat-controls__session chat-controls__session-picker">
-              <select data-chat-session-select="true" aria-label="Chat session"><option>main</option></select>
-            </label>
-            <details class="chat-controls__session chat-controls__inline-select chat-controls__model">
-              <summary class="chat-controls__inline-select-trigger" data-chat-model-select="true" data-chat-thinking-select="true" data-chat-select-value="gpt-5.5" data-chat-thinking-value="" aria-label="Chat model">gpt-5.5 · High</summary>
-            </details>
-          </div>
-        </div>
-        <div class="page-meta">
-          <div class="chat-controls">
-            <button class="btn btn--sm btn--icon" aria-label="Refresh chat data">${iconSvg()}</button>
-            <span class="chat-controls__separator">|</span>
-            <button class="btn btn--sm btn--icon active" aria-label="Toggle assistant thinking">${iconSvg()}</button>
-            <button class="btn btn--sm btn--icon active" aria-label="Toggle tool calls">${iconSvg()}</button>
-            <button class="btn btn--sm btn--icon active" aria-label="Show cron sessions">${iconSvg()}</button>
-          </div>
-        </div>
-      </section>
-      <section class="card chat"></section>
-    </main>
-  `;
-}
-
-function chatHtml(
-  opts: {
-    composerAttachment?: boolean;
-    sideResult?: boolean;
-    singleAgent?: boolean;
-    slashMenu?: boolean;
-  } = {},
-) {
-  return `
-    <div class="shell shell--chat" data-chat-responsive-fixture>
+    <div class="shell shell--chat${mobileNavLayout ? " shell--mobile-nav" : ""}" data-chat-responsive-fixture>
       <header class="topbar">
         <div class="topnav-shell">
           <div class="topnav-shell__actions">
-            <button class="topbar-search"><span class="topbar-search__label">Search</span><kbd class="topbar-search__kbd">K</kbd></button>
-            <div class="topbar-status">${chatControlsHtml({ agent: !opts.singleAgent })}</div>
+            <button class="topbar-search">${iconSvg()}</button>
           </div>
         </div>
       </header>
       <main class="content content--chat">
-        <section class="card chat">
+        <section class="chat">
           <div class="chat-split-container">
-            <div class="chat-main">
+            <div class="chat-main" style="flex: 1 1 100%">
               <div class="chat-thread" role="log">
                 <div class="chat-thread-inner">
                   <div class="chat-group user">
                     <div class="chat-avatar user">V</div>
                     <div class="chat-group-messages">
-                      <div class="chat-bubble"><div class="chat-text">Please keep every control visible at the smallest viewport.</div></div>
+                      <div class="chat-bubble"><div class="chat-text">Keep this visible.</div></div>
                     </div>
                   </div>
-                  <div class="chat-group assistant">
+                  <div class="chat-group assistant chat-group--with-footer">
                     <div class="chat-avatar assistant">A</div>
                     <div class="chat-group-messages">
-                      <div class="chat-bubble has-copy">
-                        ${chatBubbleActionsHtml()}
+                      <div class="chat-bubble"><div class="chat-text">It stays readable.</div></div>
+                      <div class="chat-bubble">
                         <div class="chat-text">
                           <p>The chat shell should stay compact and readable.</p>
-                          <pre><code>const importantLongIdentifier = "control-ui-chat-responsive-regression-fixture-keeps-code-scrollable"; console.log(importantLongIdentifier);</code></pre>
+                          <div class="code-block-wrapper"><pre><code>const importantLongIdentifier = "control-ui-chat-responsive-regression-fixture-keeps-code-scrollable"; console.log(importantLongIdentifier);</code></pre></div>
                         </div>
                       </div>
                     </div>
+                    <div class="chat-group-footer">
+                      <div class="chat-group-footer__meta">
+                        <span class="chat-sender-name">Assistant</span>
+                        <span class="chat-group-timestamp">9:41 PM</span>
+                      </div>
+                      ${chatFooterActionsHtml()}
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          </div>
-          ${
-            opts.sideResult
-              ? `<section class="chat-side-result" role="status" aria-live="polite">
-                  <div class="chat-side-result__header">
-                    <div class="chat-side-result__label-row"><span class="chat-side-result__label">BTW</span><span class="chat-side-result__meta">Not saved to chat history</span></div>
-                    <button class="btn chat-side-result__dismiss">${iconSvg()}</button>
+              <div class="agent-chat__composer-shell">
+                <div class="agent-chat__input agent-chat__input--chat agent-chat__input--mobile-toolbar" data-composer-layout="multiline">
+                  ${
+                    opts.slashMenu
+                      ? `<div class="slash-menu" role="listbox" aria-label="Command suggestions">
+                      <div class="slash-menu-group">
+                        <div class="slash-menu-group__label">Commands</div>
+                        <div class="slash-menu-item slash-menu-item--active" role="option" aria-selected="true">
+                          <span class="slash-menu-icon">${iconSvg()}</span>
+                          <span class="slash-menu-name">/plan</span>
+                          <span class="slash-menu-desc">Create a plan</span>
+                        </div>
+                        <div class="slash-menu-item" role="option">
+                          <span class="slash-menu-icon">${iconSvg()}</span>
+                          <span class="slash-menu-name">/review</span>
+                          <span class="slash-menu-desc">Review changes</span>
+                        </div>
+                        <div class="slash-menu-item" role="option">
+                          <span class="slash-menu-icon">${iconSvg()}</span>
+                          <span class="slash-menu-name">/fix</span>
+                          <span class="slash-menu-desc">Fix current issue</span>
+                        </div>
+                      </div>
+                    </div>`
+                      : ""
+                  }
+                  <div class="agent-chat__composer-lede">
+                  ${
+                    opts.goalMode
+                      ? `<div class="agent-chat__goal-mode composer-context-strip">
+                        <span class="agent-chat__goal-mode-label composer-context-strip__label"><span class="composer-context-strip__icon">${iconSvg()}</span><span class="composer-context-strip__label-text">Goal</span></span>
+                        <span class="agent-chat__goal-mode-hint composer-context-strip__text">Describe what “done” looks like.</span>
+                      </div>`
+                      : ""
+                  }
+                  ${
+                    opts.composerAttachment
+                      ? `<div class="chat-attachments-preview">
+                      <div class="chat-attachment-thumb chat-attachment-thumb--file">
+                        <div class="chat-attachment-file">
+                          <span class="chat-attachment-file__icon">${iconSvg()}</span>
+                          <span class="chat-attachment-file__name">landscape-proof-attachment.txt</span>
+                        </div>
+                        <button class="chat-attachment-remove" type="button" aria-label="Remove attachment">&times;</button>
+                      </div>
+                    </div>`
+                      : ""
+                  }
                   </div>
-                  <div class="chat-side-result__question">What should I check next?</div>
-                  <div class="chat-side-result__body"><p>Inspect the responsive controls and keep the transcript usable.</p></div>
-                </section>`
-              : ""
-          }
-          <div class="agent-chat__input">
-            ${
-              opts.slashMenu
-                ? `<div class="slash-menu" role="listbox" aria-label="Command suggestions">
-                    <div class="slash-menu-group">
-                      <div class="slash-menu-group__label">Commands</div>
-                      <div class="slash-menu-item slash-menu-item--active" role="option" aria-selected="true">
-                        <span class="slash-menu-icon">${iconSvg()}</span>
-                        <span class="slash-menu-name">/plan</span>
-                        <span class="slash-menu-desc">Create a plan</span>
-                      </div>
-                      <div class="slash-menu-item" role="option">
-                        <span class="slash-menu-icon">${iconSvg()}</span>
-                        <span class="slash-menu-name">/review</span>
-                        <span class="slash-menu-desc">Review changes</span>
-                      </div>
-                      <div class="slash-menu-item" role="option">
-                        <span class="slash-menu-icon">${iconSvg()}</span>
-                        <span class="slash-menu-name">/fix</span>
-                        <span class="slash-menu-desc">Fix current issue</span>
+                  <div class="agent-chat__composer-input-row">
+                    <div class="agent-chat__composer-combobox">
+                      <textarea rows="1">Queued follow-up for the active operator session</textarea>
+                    </div>
+                  </div>
+                  <div class="agent-chat__composer-footer">
+                    <div class="agent-chat__composer-lead">
+                      <details class="agent-chat__attach-menu">
+                        <summary class="agent-chat__input-btn agent-chat__input-btn--attach" aria-label="Add attachment">${iconSvg()}</summary>
+                        <div class="agent-chat__attach-menu-popover" role="menu">
+                          <button class="agent-chat__attach-menu-option" role="menuitem">${iconSvg()}<span>Camera</span></button>
+                          <button class="agent-chat__attach-menu-option" role="menuitem">${iconSvg()}<span>Photo</span></button>
+                          <button class="agent-chat__attach-menu-option" role="menuitem">${iconSvg()}<span>File</span></button>
+                        </div>
+                      </details>
+                    </div>
+                    <div class="agent-chat__composer-trail">
+                    <div class="agent-chat__composer-meta agent-chat__composer-context">
+                      <div class="context-usage">
+                        <details>
+                          <summary class="context-ring" role="status" aria-label="Session context usage: 46k/200k (23%)">
+                            <svg class="context-ring__dial" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                              <circle class="context-ring__track" cx="8" cy="8" r="6.5"></circle>
+                              <circle class="context-ring__fill" cx="8" cy="8" r="6.5"></circle>
+                            </svg>
+                          </summary>
+                        </details>
                       </div>
                     </div>
-                  </div>`
-                : ""
-            }
-            ${
-              opts.composerAttachment
-                ? `<div class="chat-attachments-preview">
-                    <div class="chat-attachment-thumb chat-attachment-thumb--file">
-                      <div class="chat-attachment-file">
-                        <span class="chat-attachment-file__icon">${iconSvg()}</span>
-                        <span class="chat-attachment-file__name">landscape-proof-attachment.txt</span>
+                    ${composerControlsHtml()}
+                      <div class="agent-chat__composer-actions">
+                        <button class="chat-send-btn chat-send-btn--voice" aria-label="Start voice input">${iconSvg()}</button>
                       </div>
-                      <button class="chat-attachment-remove" type="button" aria-label="Remove attachment">&times;</button>
                     </div>
-                  </div>`
-                : ""
-            }
-            <div class="agent-chat__composer-combobox">
-              <textarea rows="1">Queued follow-up for the active operator session</textarea>
-            </div>
-            <div class="agent-chat__toolbar">
-              <div class="agent-chat__toolbar-left">
-                <button class="agent-chat__input-btn">${iconSvg()}</button>
-                <div class="agent-chat__talk-group">
-                  <button class="agent-chat__input-btn agent-chat__talk-toggle">${iconSvg()}</button>
-                  <button class="agent-chat__input-btn agent-chat__talk-caret">${iconSvg()}</button>
+                  </div>
                 </div>
-                <span class="agent-chat__token-count">8</span>
-              </div>
-              ${composerControlsHtml()}
-              <div class="agent-chat__toolbar-right">
-                <button class="chat-send-btn">${iconSvg()}</button>
               </div>
             </div>
           </div>
@@ -354,21 +266,25 @@ function chatHtml(
   `;
 }
 
-async function openFixture(
-  width: number,
-  height: number,
-  opts: {
-    composerAttachment?: boolean;
-    sideResult?: boolean;
-    singleAgent?: boolean;
-    slashMenu?: boolean;
-  } = {},
-) {
+async function syncFixtureComposerPopoverAnchor(page: Page) {
+  await page.locator(".agent-chat__composer-shell > .agent-chat__input").evaluate((node) => {
+    const viewport = window.visualViewport;
+    const viewportTop = viewport?.offsetTop ?? 0;
+    const composerTop = node.getBoundingClientRect().top;
+    node.style.setProperty(
+      "--chat-composer-popover-max-height",
+      `${Math.max(0, composerTop - viewportTop - 28)}px`,
+    );
+  });
+}
+
+async function openFixture(width: number, height: number, opts: ChatFixtureOptions = {}) {
   const page = await openBrowserPage(width, height);
   try {
     await page.setContent(
-      `<!doctype html><html><head><style>${readUiCss()}</style></head><body>${chatHtml(opts)}</body></html>`,
+      `<!doctype html><html><head><style>${readUiCss()}${readStyleSheet("ui/src/components/solid/overlay.css")}</style></head><body>${chatHtml(opts, width <= 1100)}</body></html>`,
     );
+    await syncFixtureComposerPopoverAnchor(page);
     return page;
   } catch (error) {
     await closeBrowserPage(page);
@@ -376,333 +292,59 @@ async function openFixture(
   }
 }
 
-async function openBrowserPage(width: number, height: number): Promise<Page> {
-  sharedBrowser ??= await chromium.launch({
-    executablePath: chromiumExecutablePath,
-    headless: true,
-  });
-  return await sharedBrowser.newPage({ viewport: { width, height } });
-}
-
-async function closeBrowserPage(page: Page): Promise<void> {
-  await page.close().catch(() => {});
-}
-
-async function getRect(page: Page, selector: string) {
-  const rect = await page.locator(selector).evaluate((node) => {
-    const bounds = (node as HTMLElement).getBoundingClientRect();
-    return {
-      left: bounds.left,
-      right: bounds.right,
-      top: bounds.top,
-      bottom: bounds.bottom,
-      width: bounds.width,
-      height: bounds.height,
-    };
-  });
-  expectFiniteRect({ x: rect.left, y: rect.top, width: rect.width, height: rect.height });
-  return rect;
-}
-
-async function getTextContentRect(page: Page, selector: string) {
-  const rect = await page.locator(selector).evaluate((node) => {
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    const bounds = range.getBoundingClientRect();
-    range.detach();
-    return {
-      left: bounds.left,
-      right: bounds.right,
-      top: bounds.top,
-      bottom: bounds.bottom,
-      width: bounds.width,
-      height: bounds.height,
-    };
-  });
-  expectFiniteRect({ x: rect.left, y: rect.top, width: rect.width, height: rect.height });
-  return rect;
-}
-
-function rectsOverlap(
-  first: Pick<ControlRect, "x" | "y" | "width" | "height">,
-  second: Pick<ControlRect, "x" | "y" | "width" | "height">,
-) {
-  return (
-    first.x < second.x + second.width &&
-    first.x + first.width > second.x &&
-    first.y < second.y + second.height &&
-    first.y + first.height > second.y
-  );
-}
-
-async function openHeaderFixture(width: number, height: number, opts: { hidden?: boolean } = {}) {
-  const page = await openBrowserPage(width, height);
-  try {
-    await page.setContent(
-      `<!doctype html><html><head><style>${readUiCss()}</style></head><body>${chatHeaderControlsHtml(Boolean(opts.hidden))}</body></html>`,
-    );
-    return page;
-  } catch (error) {
-    await closeBrowserPage(page);
-    throw error;
-  }
-}
-
-async function expectNoHorizontalOverflow(page: Page) {
-  const metrics = await page.evaluate(() => ({
-    body: document.body.scrollWidth,
-    html: document.documentElement.scrollWidth,
-    viewport: window.innerWidth,
-  }));
-  expect(metrics.html).toBeLessThanOrEqual(metrics.viewport + 1);
-  expect(metrics.body).toBeLessThanOrEqual(metrics.viewport + 1);
-}
-
-describeBrowserLayout("chat responsive browser layout", () => {
+describeBrowserLayout.concurrent("chat responsive browser layout", () => {
   beforeAll(async () => {
-    sharedBrowser = await chromium.launch({
-      executablePath: chromiumExecutablePath,
-      headless: true,
-    });
-    realChatServer = await startControlUiE2eServer();
+    await layoutBrowser.start();
   });
 
   afterAll(async () => {
-    await realChatServer?.close();
-    realChatServer = null;
-    await sharedBrowser?.close();
-    sharedBrowser = null;
+    await layoutBrowser.close();
   });
 
-  it.each([
-    [320, 568],
-    [1366, 900],
-    [1440, 1400],
-  ] as const)("keeps the first message clear of the topbar at %sx%s", async (width, height) => {
-    const page = await openFixture(width, height);
-    try {
-      const spacing = await page.evaluate(() => {
-        const thread = document.querySelector<HTMLElement>(".chat-thread");
-        const firstMessage = document.querySelector<HTMLElement>(
-          ".chat-thread-inner > .chat-group",
-        );
-        if (!thread || !firstMessage) {
-          return null;
-        }
-        return {
-          inset: firstMessage.getBoundingClientRect().top - thread.getBoundingClientRect().top,
-          paddingTop: Number.parseFloat(getComputedStyle(thread).paddingTop),
-        };
-      });
-
-      expect(spacing).not.toBeNull();
-      expect(spacing?.paddingTop).toBeGreaterThanOrEqual(20);
-      expect(spacing?.inset).toBeCloseTo(spacing?.paddingTop ?? 0, 0);
-    } finally {
-      await closeBrowserPage(page);
-    }
+  it("paints a visible outline when a chat image action receives keyboard focus", async () => {
+    await withBrowserPage(openBrowserPage(390, 844), async (page) => {
+      await page.setContent(`<style>${readUiCss()}</style>
+        <button class="chat-tool-card__preview-image-button">Open image</button>`);
+      await page.keyboard.press("Tab");
+      const button = page.locator("button");
+      await expectBrowser(button).toBeFocused();
+      await expectBrowser(button).toHaveCSS("outline-style", "solid");
+      await expectBrowser(button).toHaveCSS("outline-width", "2px");
+    });
   });
 
-  it.each([
-    [430, 720],
-    [1366, 900],
-  ] as const)("right-aligns activity rows with call bubbles at %sx%s", async (width, height) => {
-    const page = await openBrowserPage(width, height);
-    try {
-      await page.setContent(
-        `<!doctype html><html><head><style>${readUiCss()}</style></head><body>${activityAlignmentHtml()}</body></html>`,
-      );
-
-      await expectNoHorizontalOverflow(page);
-      const callRow = await getRect(page, "[data-activity-call-row]");
-      const errorSummary = await getRect(page, ".chat-tool-msg-summary--error");
-      expect(Math.abs(callRow.right - errorSummary.right)).toBeLessThanOrEqual(1);
-      expect(Math.abs(callRow.height - errorSummary.height)).toBeLessThanOrEqual(1);
-      const styles = await page.evaluate(() => {
-        const call = document.querySelector<HTMLElement>("[data-activity-call-row]")!;
-        return {
-          activity: getComputedStyle(
-            document.querySelector<HTMLElement>(".chat-activity-group__summary")!,
-          ).userSelect,
-          callBackground: getComputedStyle(call).backgroundColor,
-          tool: getComputedStyle(document.querySelector<HTMLElement>(".chat-tool-msg-summary")!)
-            .userSelect,
-        };
-      });
-      expect(styles).toEqual({
-        activity: "text",
-        callBackground: "rgba(0, 0, 0, 0)",
-        tool: "text",
-      });
-    } finally {
-      await closeBrowserPage(page);
-    }
-  });
-
-  it("reveals message context on timestamp hover and keeps click-to-open", async () => {
-    if (!realChatServer) {
-      throw new Error("Expected the Control UI server to be ready");
-    }
-    const page = await openBrowserPage(1366, 900);
-    try {
-      await installMockGateway(page, {
-        assistantName: "Claw",
-        historyMessages: [
-          {
-            content: [{ text: "Context hover regression fixture.", type: "text" }],
-            model: "openai/gpt-5.5",
-            role: "assistant",
-            timestamp: Date.UTC(2026, 6, 5, 9, 51),
-            usage: { cacheRead: 2_400, input: 19_600, output: 126 },
-          },
-        ],
-      });
-      await page.goto(`${realChatServer.baseUrl}chat`);
-      await page.getByText("Context hover regression fixture.").waitFor({ timeout: 10_000 });
-
-      const details = page.locator("details.msg-meta");
-      const context = page.locator(".msg-meta__details");
-      expect(await context.isVisible()).toBe(false);
-
-      await page.locator(".msg-meta__summary").hover();
-      expect(await context.isVisible()).toBe(true);
-
-      await page.mouse.move(0, 0);
-      expect(await context.isVisible()).toBe(false);
-
-      await page.locator(".msg-meta__summary").click();
-      await page.mouse.move(0, 0);
-      expect(await details.getAttribute("open")).toBe("");
-      expect(await context.isVisible()).toBe(true);
-    } finally {
-      await closeBrowserPage(page);
-    }
-  });
-
-  it.each([
-    [1120, 740],
-    [1366, 900],
-    [1440, 900],
-  ] as const)("keeps desktop chat controls in one row at %sx%s", async (width, height) => {
-    const page = await openHeaderFixture(width, height);
-    try {
-      await expectNoHorizontalOverflow(page);
-      const controls = await page.evaluate(() => {
-        const rectFor = (selector: string) => {
-          const node = document.querySelector(selector);
-          const rect = node?.getBoundingClientRect();
-          return rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null;
-        };
-        return {
-          session: rectFor('[data-chat-session-select="true"]'),
-          agent: rectFor('[data-chat-agent-filter="true"]'),
-          model: rectFor('[data-chat-model-select="true"]'),
-          action: rectFor(".page-meta .btn--icon"),
-        };
-      });
-      const rowY = [
-        controls.session?.y,
-        controls.agent?.y,
-        controls.model?.y,
-        controls.action?.y,
-      ].filter((value): value is number => typeof value === "number");
-      expect(rowY.length).toBe(4);
-      expect(Math.max(...rowY) - Math.min(...rowY)).toBeLessThanOrEqual(4);
-      const agent = expectControlRect(controls.agent, "agent");
-      const session = expectControlRect(controls.session, "session");
-      expect(agent.x).toBeLessThan(session.x);
-      expect(session.width / agent.width).toBeGreaterThan(1.25);
-      expect(session.width / agent.width).toBeLessThan(1.55);
-    } finally {
-      await closeBrowserPage(page);
-    }
-  });
-
-  it("collapses the desktop chat controls row when scroll state hides it", async () => {
-    const page = await openHeaderFixture(1366, 900, { hidden: true });
-    try {
-      const hiddenState = await page.evaluate(() => {
-        const header = document.querySelector(".content-header") as HTMLElement | null;
-        const rect = header?.getBoundingClientRect();
-        const style = header ? getComputedStyle(header) : null;
-        return {
-          height: rect?.height ?? -1,
-          opacity: style?.opacity ?? "",
-          pointerEvents: style?.pointerEvents ?? "",
-        };
-      });
-      expect(hiddenState.height).toBeLessThanOrEqual(1);
-      expect(hiddenState.opacity).toBe("0");
-      expect(hiddenState.pointerEvents).toBe("none");
-    } finally {
-      await closeBrowserPage(page);
-    }
-  });
-
-  it.each(VIEWPORTS)("keeps the chat shell inside the viewport at %sx%s", async (width, height) => {
-    const page = await openFixture(width, height);
-    try {
-      await expectNoHorizontalOverflow(page);
-      const code = await getBoundingBox(page, ".chat-text pre");
-      expect(code.x + code.width).toBeLessThanOrEqual(width + 1);
-    } finally {
-      await closeBrowserPage(page);
-    }
-  });
-
-  it.each([
-    [320, 568],
-    [1366, 900],
-  ] as const)(
-    "keeps short assistant text clear of bubble actions at %sx%s",
-    async (width, height) => {
-      const page = await openBrowserPage(width, height);
-      try {
-        await page.setContent(
-          `<!doctype html><html><head><style>${readUiCss()}</style></head><body>
-            <div class="chat-thread" role="log">
-              <div class="chat-thread-inner">
-                <div class="chat-group assistant">
-                  <div class="chat-avatar assistant">A</div>
-                  <div class="chat-group-messages">
-                    <div class="chat-bubble has-copy">
-                      ${chatBubbleActionsHtml()}
-                      <div class="chat-text"><p>Done.</p></div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </body></html>`,
-        );
-        await page.locator(".chat-bubble").hover();
-
-        const text = await getTextContentRect(page, ".chat-text p");
-        const actions = await getRect(page, ".chat-bubble-actions");
-        expect(text.right).toBeLessThanOrEqual(actions.left - 1);
-      } finally {
-        await closeBrowserPage(page);
-      }
-    },
-  );
-
-  it.each([
-    [320, 568],
-    [1366, 900],
-  ] as const)("wraps long inline code without clipping at %sx%s", async (width, height) => {
-    const page = await openBrowserPage(width, height);
-    try {
+  it("keeps wrapped message footers inside measured virtual rows", async () => {
+    await withBrowserPage(openBrowserPage(1366, 900), async (page) => {
       await page.setContent(
         `<!doctype html><html><head><style>${readUiCss()}</style></head><body>
-          <div class="chat-thread" role="log">
-            <div class="chat-thread-inner">
-              <div class="chat-group assistant">
-                <div class="chat-avatar assistant">A</div>
-                <div class="chat-group-messages">
-                  <div class="chat-bubble">
-                    <div class="chat-text">
-                      <p><code>openclaw_message_send_channel_webchat_target_example_com_thread_very_long_identifier_without_spaces_1234567890abcdefghijklmnopqrstuvwxyz</code></p>
+          <div class="chat-thread" style="width: 220px; height: 400px;">
+            <div class="chat-thread-inner chat-thread-inner--virtual" style="width: 220px;">
+              <div class="chat-virtual-sizer" style="height: 400px;">
+                <div class="chat-virtual-block">
+                  <div class="chat-virtual-row" data-first-row >
+                    <div
+                      class="chat-group assistant chat-group--with-footer"
+                      style="--chat-message-max-width: 120px;"
+                    >
+                      <div class="chat-avatar assistant">A</div>
+                      <div class="chat-group-messages">
+                        <div class="chat-bubble"><div class="chat-text">A narrow assistant message.</div></div>
+                      </div>
+                      <div class="chat-group-footer">
+                        <div class="chat-group-footer__meta">
+                          <span class="chat-sender-name">Assistant</span>
+                          <span class="chat-group-timestamp">9:41 PM</span>
+                        </div>
+                        <div class="chat-group-footer-actions">
+                          <button type="button">${iconSvg()}</button>
+                          <button type="button">${iconSvg()}</button>
+                          <button type="button">${iconSvg()}</button>
+                        </div>
+                      </div>
                     </div>
+                  </div>
+                  <div class="chat-virtual-row" data-second-row>
+                    <div class="chat-group user"><div class="chat-group-messages">Next row</div></div>
                   </div>
                 </div>
               </div>
@@ -710,495 +352,662 @@ describeBrowserLayout("chat responsive browser layout", () => {
           </div>
         </body></html>`,
       );
+      await waitForLayoutSettled(page, "[data-first-row], .chat-group-footer");
 
-      await expectNoHorizontalOverflow(page);
-      const bubble = await getRect(page, ".chat-bubble");
-      const inlineCode = await getRect(page, ".chat-text p code");
-      expect(inlineCode.right).toBeLessThanOrEqual(bubble.right + 1);
-    } finally {
-      await closeBrowserPage(page);
-    }
+      const layout = await page.evaluate(() => {
+        const first = document.querySelector<HTMLElement>("[data-first-row]")!;
+        const second = document.querySelector<HTMLElement>("[data-second-row]")!;
+        const avatar = first.querySelector<HTMLElement>(".chat-avatar")!;
+        const bubble = first.querySelector<HTMLElement>(".chat-bubble")!;
+        const footer = first.querySelector<HTMLElement>(".chat-group-footer")!;
+        const firstRect = first.getBoundingClientRect();
+        const secondRect = second.getBoundingClientRect();
+        const avatarRect = avatar.getBoundingClientRect();
+        const bubbleRect = bubble.getBoundingClientRect();
+        const footerRect = footer.getBoundingClientRect();
+        return {
+          avatarTop: avatarRect.top,
+          bubbleTop: bubbleRect.top,
+          firstBottom: firstRect.bottom,
+          footerBottom: footerRect.bottom,
+          footerHeight: footerRect.height,
+          secondTop: secondRect.top,
+        };
+      });
+
+      expect(layout.footerHeight).toBeGreaterThan(24);
+      expect(layout.avatarTop - layout.bubbleTop).toBeCloseTo(0, 0);
+      expect(layout.footerBottom).toBeLessThanOrEqual(layout.firstBottom + 1);
+      expect(Math.abs(layout.secondTop - layout.firstBottom)).toBeLessThanOrEqual(1);
+    });
   });
 
-  it.each(["dark", "light"] as const)(
-    "keeps mobile controls inside the viewport with touch targets in %s mode",
-    async (themeMode) => {
-      const page = await openFixture(320, 568);
-      try {
-        await page.evaluate(
-          (mode) => document.documentElement.setAttribute("data-theme-mode", mode),
-          themeMode,
+  it("wraps long question and approval metadata inside narrow cards", async () => {
+    await withBrowserPage(openBrowserPage(320, 568), async (page) => {
+      const longToken = `workspace${"x".repeat(240)}session`;
+      await page.setContent(
+        `<!doctype html><html><head><style>${readUiCss()}</style></head><body>
+          <div data-narrow-card style="width: 220px;">
+            <div class="chat-question-panel__heading">
+              <span class="chat-question-panel__progress">1/1</span>
+              <span class="chat-question-panel__prompt">${longToken}</span>
+            </div>
+            <div class="exec-approval-meta">
+              <div class="exec-approval-meta-row"><span>Session</span><span>${longToken}</span></div>
+            </div>
+          </div>
+        </body></html>`,
+      );
+
+      const metrics = await page.evaluate(() => {
+        const card = document.querySelector<HTMLElement>("[data-narrow-card]")!;
+        const heading = document.querySelector<HTMLElement>(".chat-question-panel__heading")!;
+        const row = document.querySelector<HTMLElement>(".exec-approval-meta-row")!;
+        return {
+          cardRight: card.getBoundingClientRect().right,
+          headingRight: heading.getBoundingClientRect().right,
+          promptRight: document
+            .querySelector<HTMLElement>(".chat-question-panel__prompt")!
+            .getBoundingClientRect().right,
+          rowRight: row.getBoundingClientRect().right,
+          valueRight: row.lastElementChild!.getBoundingClientRect().right,
+        };
+      });
+
+      expect(metrics.promptRight).toBeLessThanOrEqual(metrics.headingRight + 1);
+      expect(metrics.valueRight).toBeLessThanOrEqual(metrics.rowRight + 1);
+      expect(metrics.headingRight).toBeLessThanOrEqual(metrics.cardRight + 1);
+      expect(metrics.rowRight).toBeLessThanOrEqual(metrics.cardRight + 1);
+    });
+  });
+
+  it("reserves command text space for flush tool-card actions", async () => {
+    await withBrowserPage(openBrowserPage(320, 568), async (page) => {
+      await page.setContent(
+        `<!doctype html><html><head><style>${readUiCss()}</style></head><body>
+          <div class="chat-tool-card chat-tool-card--flush" style="width: 220px;">
+            <div class="chat-tool-card__actions">
+              <button class="chat-tool-card__action-btn" type="button">${iconSvg()}</button>
+            </div>
+            <div class="chat-tool-term">
+              <div class="chat-tool-term__cmd"><span class="chat-tool-term__prompt">$</span><code>command with a long first line</code></div>
+            </div>
+          </div>
+        </body></html>`,
+      );
+
+      const layout = await page.evaluate(() => {
+        const command = document.querySelector<HTMLElement>(".chat-tool-term__cmd")!;
+        const actions = document.querySelector<HTMLElement>(".chat-tool-card__actions")!;
+        const commandRect = command.getBoundingClientRect();
+        return {
+          actionLeft: actions.getBoundingClientRect().left,
+          commandContentRight:
+            commandRect.right - Number.parseFloat(getComputedStyle(command).paddingRight),
+        };
+      });
+
+      expect(layout.commandContentRight).toBeLessThanOrEqual(layout.actionLeft + 1);
+    });
+  });
+
+  it("keeps tool-card header actions visible without hover", async () => {
+    await withBrowserPage(openBrowserPage(430, 720), async (page) => {
+      await page.setContent(
+        `<!doctype html><html><head><style>${readUiCss()}</style></head><body>
+          <div class="chat-tool-card">
+            <div class="chat-tool-card__header">
+              <span>ui/src/styles/chat/tool-cards.css</span>
+              <div class="chat-tool-card__actions">
+                <button class="chat-tool-card__action-btn" type="button">${iconSvg()}</button>
+              </div>
+            </div>
+          </div>
+        </body></html>`,
+      );
+
+      expect(
+        await page
+          .locator(".chat-tool-card__header > .chat-tool-card__actions")
+          .evaluate((node) => getComputedStyle(node).opacity),
+      ).toBe("1");
+    });
+  });
+
+  it.each([
+    [320, 568, "dark"],
+    [1366, 900, "light"],
+  ] as const)(
+    "wraps inline code without clipping or detached punctuation at %sx%s in %s",
+    async (width, height, themeMode) => {
+      await withBrowserPage(openBrowserPage(width, height), async (page) => {
+        await page.setContent(
+          `<!doctype html><html data-theme-mode="${themeMode}"><head><style>${readUiCss()}</style></head><body>
+          <div class="chat-thread" role="log">
+            <div class="chat-thread-inner">
+              <div class="chat-group assistant">
+                <div class="chat-avatar assistant">A</div>
+                <div class="chat-group-messages">
+                  <div class="chat-bubble">
+                    <div class="chat-text">
+                      <p><code data-long-code>openclaw_message_send_channel_webchat_target_example_com_thread_very_long_identifier_without_spaces_1234567890abcdefghijklmnopqrstuvwxyz</code></p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="chat-text" data-inline-punctuation><p>Use <code>status</code>; then <code>restart</code>.</p></div>
+        </body></html>`,
         );
-        const dropdown = await getBoundingBox(page, ".chat-controls-dropdown.open");
-        expect(dropdown.x).toBeGreaterThanOrEqual(8);
-        expect(dropdown.x + dropdown.width).toBeLessThanOrEqual(312);
+
         await expectNoHorizontalOverflow(page);
-        const mobileControls = await page.evaluate(() => {
-          const rectFor = (selector: string) => {
-            const node = document.querySelector(selector) as HTMLElement | null;
-            if (!node) {
-              return null;
-            }
-            const rect = node.getBoundingClientRect();
-            return {
-              x: rect.x,
-              y: rect.y,
-              width: rect.width,
-              height: rect.height,
-              text: node.textContent?.trim() ?? "",
-              display: getComputedStyle(node).display,
-            };
-          };
-          return {
-            agent: rectFor('[data-chat-agent-filter="true"]'),
-            session: rectFor('[data-chat-session-select="true"]'),
-            model: rectFor('[data-chat-model-select="true"]'),
-            compactCount: document.querySelectorAll('[data-chat-thinking-select-compact="true"]')
-              .length,
-          };
-        });
-        const agent = expectControlRect(mobileControls.agent, "agent");
-        const session = expectControlRect(mobileControls.session, "session");
-        const model = expectControlRect(mobileControls.model, "model");
-        expect(session.y).toBe(agent.y);
-        expect(agent.x).toBeLessThan(session.x);
-        expect(session.width / agent.width).toBeGreaterThan(1.25);
-        expect(session.width / agent.width).toBeLessThan(1.55);
-        expect(model.display).not.toBe("none");
-        expect(model.text).toBe("gpt-5 · High");
-        expect(mobileControls.compactCount).toBe(0);
-
-        const sizes = await page
-          .locator(".chat-controls-mobile-toggle, .chat-controls-dropdown .btn--icon")
-          .evaluateAll((nodes) =>
-            nodes.map((node) => {
-              const rect = (node as HTMLElement).getBoundingClientRect();
-              return { width: rect.width, height: rect.height };
-            }),
-          );
-        expect(sizes.length).toBeGreaterThan(0);
-        for (const size of sizes) {
-          expect(size.width).toBeGreaterThanOrEqual(TOUCH_TARGET_MIN_PX);
-          expect(size.height).toBeGreaterThanOrEqual(TOUCH_TARGET_MIN_PX);
-        }
-      } finally {
-        await closeBrowserPage(page);
-      }
-    },
-  );
-
-  it("keeps composer actions touch-sized on phones", async () => {
-    const page = await openFixture(320, 568);
-    try {
-      const sizes = await page
-        .locator(".agent-chat__input-btn, .agent-chat__toolbar .btn--ghost, .chat-send-btn")
-        .evaluateAll((nodes) =>
+        const bubble = await getRect(page, ".chat-bubble");
+        const inlineCode = await getRect(page, "[data-long-code]");
+        expect(inlineCode.right).toBeLessThanOrEqual(bubble.right + 1);
+        const spacing = await page.locator("[data-inline-punctuation] code").evaluateAll((nodes) =>
           nodes.map((node) => {
-            const rect = (node as HTMLElement).getBoundingClientRect();
-            return { width: rect.width, height: rect.height };
+            const punctuation = node.nextSibling;
+            if (!(punctuation instanceof Text)) {
+              throw new Error("Expected punctuation text after inline code");
+            }
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const textRect = range.getBoundingClientRect();
+            range.setStart(punctuation, 0);
+            range.setEnd(punctuation, 1);
+            const punctuationRect = range.getBoundingClientRect();
+            range.detach();
+            const chipRect = (node as HTMLElement).getBoundingClientRect();
+            const paragraph = (node as HTMLElement).parentElement;
+            if (!paragraph) {
+              throw new Error("Expected inline code inside a paragraph");
+            }
+            return {
+              horizontalGap: punctuationRect.left - textRect.right,
+              chipHeight: chipRect.height,
+              lineHeight: Number.parseFloat(getComputedStyle(paragraph).lineHeight),
+            };
           }),
         );
-      expect(sizes.length).toBeGreaterThan(0);
-      for (const size of sizes) {
-        expect(size.width).toBeGreaterThanOrEqual(TOUCH_TARGET_MIN_PX);
-        expect(size.height).toBeGreaterThanOrEqual(TOUCH_TARGET_MIN_PX);
-      }
-    } finally {
-      await closeBrowserPage(page);
-    }
-  });
 
-  it.each([
-    [320, 568],
-    [375, 812],
-    [667, 375],
-    [768, 500],
-  ] as const)(
-    "keeps the composer model menu inside the mobile viewport at %sx%s",
-    async (width, height) => {
-      const page = await openFixture(width, height);
-      try {
-        await page.locator('[data-chat-composer-model="true"]').click();
-        const menu = await getBoundingBox(page, ".chat-controls__inline-select-menu--combined");
-        const reasoning = await getBoundingBox(page, ".chat-controls__reasoning-panel");
-        expect(menu.x).toBeGreaterThanOrEqual(0);
-        expect(menu.x + menu.width).toBeLessThanOrEqual(width + 1);
-        expect(reasoning.x).toBeGreaterThanOrEqual(0);
-        expect(reasoning.x + reasoning.width).toBeLessThanOrEqual(width + 1);
-      } finally {
-        await closeBrowserPage(page);
-      }
+        expect(spacing).toHaveLength(2);
+        for (const { horizontalGap, chipHeight, lineHeight } of spacing) {
+          expect(horizontalGap).toBeLessThanOrEqual(3.75);
+          expect(lineHeight).toBeGreaterThan(0);
+          expect(chipHeight).toBeLessThanOrEqual(lineHeight + 1);
+        }
+      });
     },
   );
 
   it.each([
     [320, 568],
-    [393, 852],
+    [430, 932],
+    [768, 1024],
+    [1024, 768],
     [568, 320],
+    [1920, 1080],
   ] as const)(
-    "keeps current composer model, settings, and send controls from overlapping at %sx%s",
+    "keeps the composer bottom controls, attachment, and primary action aligned at %sx%s",
     async (width, height) => {
-      const page = await openFixture(width, height);
-      try {
+      await withBrowserPage(openFixture(width, height), async (page) => {
         await expectNoHorizontalOverflow(page);
-        const controls = await page.evaluate(() => {
-          const rectFor = (selector: string) => {
-            const node = document.querySelector(selector) as HTMLElement | null;
-            if (!node) {
-              return null;
-            }
-            const rect = node.getBoundingClientRect();
-            return {
-              x: rect.x,
-              y: rect.y,
-              width: rect.width,
-              height: rect.height,
-              display: getComputedStyle(node).display,
-            };
-          };
-          return {
-            input: rectFor(".agent-chat__input"),
-            thread: rectFor(".chat-thread"),
-            textarea: rectFor(".agent-chat__composer-combobox > textarea"),
-            left: rectFor(".agent-chat__toolbar-left"),
-            model: rectFor(".chat-composer-model-control"),
-            settings: rectFor(".chat-settings-chip"),
-            settingsLabel: rectFor(".chat-settings-chip__text"),
-            send: rectFor(".chat-send-btn"),
-          };
-        });
-
+        const code = await getBoundingBox(page, ".chat-text pre");
+        expect(code.x + code.width).toBeLessThanOrEqual(width + 1);
+        await page.locator(".context-ring").evaluate(finishElementAnimations);
+        const controls = await page.evaluate(composerSnapshot, false);
+        const chat = expectControlRect(controls.chat, "chat surface");
+        const shell = expectControlRect(controls.shell, "composer shell");
         const input = expectControlRect(controls.input, "composer");
         const thread = expectControlRect(controls.thread, "chat thread");
+        const footer = expectControlRect(controls.footer, "composer footer");
         const textarea = expectControlRect(controls.textarea, "composer textarea");
-        const left = expectControlRect(controls.left, "composer left controls");
+        const meta = expectControlRect(controls.meta, "composer metadata");
         const model = expectControlRect(controls.model, "composer model control");
-        const settings = expectControlRect(controls.settings, "composer settings control");
+        const context = expectControlRect(controls.context, "composer context control");
+        const attach = expectControlRect(controls.attach, "composer attach control");
         const send = expectControlRect(controls.send, "composer send control");
-        const settingsLabel = expectControlRect(controls.settingsLabel, "settings label");
 
-        for (const control of [left, model, settings, send]) {
+        for (const control of [footer, textarea, meta, model, context, attach, send]) {
           expect(control.x).toBeGreaterThanOrEqual(input.x - 1);
           expect(control.x + control.width).toBeLessThanOrEqual(input.x + input.width + 1);
         }
-        expect(rectsOverlap(model, settings)).toBe(false);
+        for (const control of [input, send]) {
+          expect(control.x).toBeGreaterThanOrEqual(shell.x - 1);
+          expect(control.x + control.width).toBeLessThanOrEqual(shell.x + shell.width + 1);
+        }
+        expect(model.y).toBeGreaterThanOrEqual(footer.y - 1);
+        expect(model.y + model.height).toBeLessThanOrEqual(footer.y + footer.height + 1);
+        expect(model.y).toBeGreaterThanOrEqual(textarea.y);
+        expect(context.y).toBeGreaterThanOrEqual(textarea.y);
+        expect(attach.y).toBeGreaterThanOrEqual(footer.y - 1);
+        expect(attach.y + attach.height).toBeLessThanOrEqual(footer.y + footer.height + 1);
+        expect(send.y).toBeGreaterThanOrEqual(footer.y - 1);
+        expect(send.y + send.height).toBeLessThanOrEqual(footer.y + footer.height + 1);
+        expect(attach.y).toBeGreaterThanOrEqual(textarea.y + textarea.height - 1);
+        expect(send.y).toBeGreaterThanOrEqual(textarea.y + textarea.height - 1);
+        expect(attach.x).toBeLessThan(send.x);
+        expect(send.x + send.width).toBeLessThanOrEqual(input.x + input.width + 1);
         expect(rectsOverlap(model, send)).toBe(false);
-        expect(rectsOverlap(settings, send)).toBe(false);
-        expect(settings.width).toBeGreaterThanOrEqual(TOUCH_TARGET_MIN_PX);
-        expect(settings.height).toBeGreaterThanOrEqual(TOUCH_TARGET_MIN_PX);
-        expect(settingsLabel.display).toBe("none");
+        const contextModelGap = model.x - (context.x + context.width);
+        expect(contextModelGap).toBeGreaterThanOrEqual(-1);
+        expect(
+          Math.abs(context.y + context.height / 2 - (model.y + model.height / 2)),
+        ).toBeLessThanOrEqual(2);
+        const composerFontSizes = await page.evaluate(() => {
+          const textareaNode = document.querySelector<HTMLTextAreaElement>(
+            ".agent-chat__composer-combobox > textarea",
+          );
+          const selectors = [
+            ".chat-controls__model-trigger .chat-controls__inline-select-label",
+            ".chat-controls__effort-trigger .chat-controls__inline-select-label",
+          ];
+          if (!textareaNode) {
+            throw new Error("Missing composer textarea");
+          }
+          const fontSize = (node: Element, pseudo?: string) =>
+            Number.parseFloat(getComputedStyle(node, pseudo).fontSize);
+          return {
+            labels: selectors.map((selector) => {
+              const label = document.querySelector(selector);
+              if (!label) {
+                throw new Error(`Missing composer label: ${selector}`);
+              }
+              return fontSize(label);
+            }),
+            placeholder: fontSize(textareaNode, "::placeholder"),
+            textarea: fontSize(textareaNode),
+          };
+        });
+        expect(composerFontSizes).toEqual({
+          labels: [13, 13],
+          placeholder: 14,
+          textarea: 14,
+        });
+        if (width === 320) {
+          expect(attach.width).toBeGreaterThanOrEqual(32);
+          expect(attach.height).toBeGreaterThanOrEqual(32);
+          await page
+            .locator('.agent-chat__input-btn[aria-label="Add attachment"]')
+            .click({ trial: true });
+        }
+        if (width <= 480) {
+          const modelSettings = expectControlRect(controls.modelTrigger, "composer model settings");
+          expect(model.width).toBeGreaterThanOrEqual(40);
+          expect(model.width).toBeLessThanOrEqual(footer.width);
+          expect(modelSettings.width).toBeGreaterThanOrEqual(TOUCH_TARGET_MIN_PX);
+          expect(modelSettings.height).toBeGreaterThanOrEqual(TOUCH_TARGET_MIN_PX);
+          expect(modelSettings.x).toBeGreaterThanOrEqual(context.x + context.width - 1);
+          if (width === 320) {
+            const row = await page.locator(".agent-chat__composer-controls").evaluate((node) => ({
+              width: node.clientWidth,
+              scrollWidth: node.scrollWidth,
+            }));
+            expect(row.scrollWidth).toBeLessThanOrEqual(row.width + 1);
+            expect(modelSettings.x).toBeGreaterThanOrEqual(footer.x - 1);
+            expect(modelSettings.x + modelSettings.width).toBeLessThanOrEqual(
+              footer.x + footer.width + 1,
+            );
+            expect(rectsOverlap(modelSettings, meta)).toBe(false);
+          }
+        } else {
+          const modelTrigger = expectControlRect(controls.modelTrigger, "composer model trigger");
+          const modelLabel = expectControlRect(controls.modelLabel, "composer model label");
+          const effortTrigger = expectControlRect(
+            controls.effortTrigger,
+            "composer thinking trigger",
+          );
+          const effortLabel = expectControlRect(controls.effortLabel, "composer thinking label");
+          for (const label of [modelLabel, effortLabel]) {
+            expect(label.scrollWidth).toBeLessThanOrEqual(label.clientWidth + 1);
+          }
+          expect(modelTrigger.x).toBeGreaterThanOrEqual(model.x - 1);
+          expect(effortTrigger.x).toBeGreaterThanOrEqual(modelTrigger.x + modelTrigger.width - 1);
+        }
+        expect(send.width).toBeGreaterThanOrEqual(32);
+        expect(send.height).toBeGreaterThanOrEqual(32);
+        expect(
+          Math.abs(attach.y + attach.height / 2 - send.y - send.height / 2),
+        ).toBeLessThanOrEqual(1);
+
+        if (width >= 1600) {
+          expect(shell.width).toBeGreaterThanOrEqual(767);
+          expect(shell.width).toBeLessThanOrEqual(769);
+          expect(
+            Math.abs(shell.x + shell.width / 2 - (chat.x + chat.width / 2)),
+          ).toBeLessThanOrEqual(1);
+          expect(input.height).toBeLessThanOrEqual(119);
+        }
 
         if (width > height && height <= 500) {
           expect(input.height).toBeLessThanOrEqual(height * 0.38);
           expect(thread.height).toBeGreaterThanOrEqual(height * 0.4 - 1);
-          expect(textarea.height).toBeLessThanOrEqual(56);
+          expect(textarea.height).toBeLessThanOrEqual(56.1);
         }
-      } finally {
-        await closeBrowserPage(page);
-      }
+      });
+    },
+  );
+
+  it.each([
+    [320, 568],
+    [844, 390],
+    [1440, 1000],
+  ] as const)(
+    "aligns attachment previews with draft text without clipping remove targets at %sx%s",
+    async (width, height) => {
+      await withBrowserPage(
+        openFixture(width, height, { composerAttachment: true }),
+        async (page) => {
+          await expectNoHorizontalOverflow(page);
+          await page.locator(".chat-attachment-remove").focus();
+          await page.locator(".chat-attachment-remove").evaluate(finishElementAnimations);
+          await page.locator(".agent-chat__input").evaluate((node) => {
+            node.scrollTop = 0;
+          });
+          const { input, preview, attachment, remove, topHits, textStart } = await page.evaluate(
+            () => {
+              const elementFor = (selector: string) => {
+                const [element, ...others] = document.querySelectorAll(selector);
+                if (!element || others.length > 0) {
+                  throw new Error(`Expected one layout element: ${selector}`);
+                }
+                return element;
+              };
+              const rectFor = (selector: string) => {
+                const {
+                  x,
+                  y,
+                  width: rectWidth,
+                  height: rectHeight,
+                } = elementFor(selector).getBoundingClientRect();
+                return { x, y, width: rectWidth, height: rectHeight };
+              };
+              const removeNode = elementFor(".chat-attachment-remove");
+              const removeRect = rectFor(".chat-attachment-remove");
+              const textarea = elementFor(".agent-chat__composer-combobox > textarea");
+              return {
+                input: rectFor(".agent-chat__composer-shell > .agent-chat__input"),
+                preview: rectFor(".chat-attachments-preview"),
+                attachment: rectFor(".chat-attachment-thumb"),
+                remove: removeRect,
+                topHits: [1, 3].map(
+                  (offset) =>
+                    document.elementFromPoint(
+                      removeRect.x + removeRect.width / 2,
+                      removeRect.y + offset,
+                    ) === removeNode,
+                ),
+                textStart:
+                  textarea.getBoundingClientRect().x +
+                  Number.parseFloat(getComputedStyle(textarea).paddingLeft),
+              };
+            },
+          );
+          for (const rect of [input, preview, attachment, remove]) {
+            expectFiniteRect(rect);
+          }
+
+          expect(attachment.x - input.x).toBeGreaterThanOrEqual(9.5);
+          expect(Math.abs(attachment.x - textStart)).toBeLessThanOrEqual(0.5);
+          expect(preview.x).toBeGreaterThanOrEqual(input.x);
+          expect(remove.y).toBeGreaterThanOrEqual(preview.y);
+          expect(remove.x + remove.width).toBeLessThanOrEqual(preview.x + preview.width);
+          expect(topHits).toEqual([true, true]);
+
+          await page.locator(".chat-attachments-preview").evaluate((node) => {
+            const firstAttachment = node.querySelector(".chat-attachment-thumb")!;
+            for (let index = 0; index < 7; index++) {
+              node.append(firstAttachment.cloneNode(true));
+            }
+            node.scrollLeft = node.scrollWidth;
+          });
+          const lastRemove = page.locator(".chat-attachment-remove").last();
+          await lastRemove.focus();
+          await lastRemove.evaluate(finishElementAnimations);
+          const rightHits = await lastRemove.evaluate((node) => {
+            const bounds = node.getBoundingClientRect();
+            return [1, 3].map(
+              (offset) =>
+                document.elementFromPoint(bounds.right - offset, bounds.y + bounds.height / 2) ===
+                node,
+            );
+          });
+          expect(rightHits).toEqual([true, true]);
+        },
+      );
+    },
+  );
+
+  it.each([
+    { dock: "narrow", width: 620, height: 600 },
+    { dock: "bottom", width: 900, height: 300 },
+    { dock: "bottom", width: 900, height: 1000 },
+  ])(
+    "keeps both stacked panels usable at $width×$height ($dock)",
+    async ({ dock, width, height }) => {
+      await withBrowserPage(openBrowserPage(1000, 1100), async (page) => {
+        await page.setContent(
+          `<!doctype html><html><head><style>${readUiCss()}</style></head><body>
+          <div style="width: ${width}px; height: ${height}px; display: flex;">
+            <div class="sidebar-region sidebar-region--${dock} sidebar-region--open" style="--side-panel-height: 360px">
+              <main class="sidebar-region__primary" data-region="main">Primary chat</main>
+              <section class="side-panel">
+                <div class="rail-header side-panel__header" data-region-header="side">Details</div>
+                <div class="side-panel__body">
+                  <div class="side-panel__panel" data-region="side">Active detail panel</div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </body></html>`,
+        );
+
+        await expectNoHorizontalOverflow(page);
+        const primary = await getRect(page, ".sidebar-region__primary");
+        const sidebar = await getRect(page, '[data-region="side"]');
+        expect(sidebar.top).toBeGreaterThanOrEqual(primary.bottom - 1);
+        expect(Math.abs(sidebar.width - primary.width)).toBeLessThanOrEqual(1);
+        expect(sidebar.width).toBeGreaterThanOrEqual(width - 2);
+        expect(primary.height).toBeGreaterThan(80);
+        expect(sidebar.height).toBeGreaterThan(80);
+        expect(sidebar.bottom - primary.top).toBe(height);
+        if (dock === "bottom" && height === 1000) {
+          expect(sidebar.height).toBe(360);
+        }
+        expect(await page.locator(".side-panel").count()).toBe(1);
+      });
     },
   );
 
   it("keeps short-landscape composer adjunct rows scroll-reachable", async () => {
-    const page = await openFixture(568, 320, { composerAttachment: true });
-    try {
-      await page
-        .locator(".agent-chat__composer-combobox > textarea")
-        .fill(
-          Array.from(
-            { length: 10 },
-            (_value, index) =>
-              `Landscape proof line ${index + 1}: keep transcript visible while this long draft scrolls inside the bounded composer.`,
-          ).join("\n"),
-        );
+    await withBrowserPage(
+      openFixture(568, 320, { composerAttachment: true, goalMode: true }),
+      async (page) => {
+        await page
+          .locator(".agent-chat__composer-combobox > textarea")
+          .fill(
+            Array.from(
+              { length: 10 },
+              (_value, index) =>
+                `Landscape proof line ${index + 1}: keep transcript visible while this long draft scrolls inside the bounded composer.`,
+            ).join("\n"),
+          );
 
-      const initial = await page.evaluate(() => {
-        const rectFor = (selector: string) => {
-          const node = document.querySelector(selector) as HTMLElement | null;
-          if (!node) {
-            return null;
-          }
-          const rect = node.getBoundingClientRect();
-          return {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            clientHeight: node.clientHeight,
-            scrollHeight: node.scrollHeight,
-            scrollTop: node.scrollTop,
-          };
-        };
-        return {
-          input: rectFor(".agent-chat__input"),
-          thread: rectFor(".chat-thread"),
-          textarea: rectFor(".agent-chat__composer-combobox > textarea"),
-        };
-      });
+        const initial = await page.evaluate(composerSnapshot, false);
 
-      const input = expectControlRect(initial.input, "composer");
-      const thread = expectControlRect(initial.thread, "chat thread");
-      const textarea = expectControlRect(initial.textarea, "composer textarea");
-      expect(input.height).toBeLessThanOrEqual(320 * 0.38);
-      expect(thread.height).toBeGreaterThanOrEqual(320 * 0.4 - 1);
-      if (
-        input.scrollHeight === undefined ||
-        input.clientHeight === undefined ||
-        textarea.scrollHeight === undefined ||
-        textarea.clientHeight === undefined
-      ) {
-        throw new Error("Expected scroll metrics for short-landscape composer");
-      }
-      expect(input.scrollHeight).toBeGreaterThan(input.clientHeight);
-      expect(textarea.scrollHeight).toBeGreaterThan(textarea.clientHeight);
+        const input = expectControlRect(initial.input, "composer");
+        const thread = expectControlRect(initial.thread, "chat thread");
+        const textarea = expectControlRect(initial.textarea, "composer textarea");
+        expect(input.height).toBeLessThanOrEqual(320 * 0.38);
+        expect(thread.height).toBeGreaterThanOrEqual(320 * 0.4 - 1);
+        expect(input.scrollHeight).toBeGreaterThan(input.clientHeight);
+        expect(
+          await page
+            .locator(".agent-chat__input")
+            .evaluate((node) => getComputedStyle(node).overflowY),
+        ).toBe("auto");
+        expect(
+          await page.locator(".agent-chat__goal-mode").evaluate((node) => {
+            const style = getComputedStyle(node);
+            return {
+              borderBottomStyle: style.borderBottomStyle,
+              borderLeftStyle: style.borderLeftStyle,
+              borderRadius: style.borderRadius,
+              marginBottom: style.marginBottom,
+            };
+          }),
+        ).toEqual({
+          borderBottomStyle: "solid",
+          borderLeftStyle: "none",
+          borderRadius: "0px",
+          marginBottom: "0px",
+        });
+        expect(textarea.scrollHeight).toBeGreaterThan(textarea.clientHeight);
 
-      const scrolled = await page.evaluate(() => {
-        const composer = document.querySelector(".agent-chat__input") as HTMLElement | null;
-        if (composer) {
-          composer.scrollTop = composer.scrollHeight;
+        const scrolled = await page.evaluate(composerSnapshot, true);
+
+        const scrolledShell = expectControlRect(scrolled.shell, "scrolled composer shell");
+        const scrolledInput = expectControlRect(scrolled.input, "scrolled composer");
+        expect(scrolledInput.scrollTop).toBeGreaterThan(0);
+        for (const [label, control] of [
+          ["composer metadata", scrolled.meta],
+          ["composer model control", scrolled.model],
+        ] as const) {
+          const rect = expectControlRect(control, label);
+          expect(rect.y).toBeGreaterThanOrEqual(scrolledInput.y - 1);
+          expect(rect.y + rect.height).toBeLessThanOrEqual(
+            scrolledInput.y + scrolledInput.height + 1,
+          );
         }
-        const rectFor = (selector: string) => {
-          const node = document.querySelector(selector) as HTMLElement | null;
-          if (!node) {
-            return null;
-          }
-          const rect = node.getBoundingClientRect();
-          return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-        };
-        return {
-          input: rectFor(".agent-chat__input"),
-          left: rectFor(".agent-chat__toolbar-left"),
-          model: rectFor(".chat-composer-model-control"),
-          settings: rectFor(".chat-settings-chip"),
-          send: rectFor(".chat-send-btn"),
-        };
-      });
-
-      const scrolledInput = expectControlRect(scrolled.input, "scrolled composer");
-      for (const [label, control] of [
-        ["composer left controls", scrolled.left],
-        ["composer model control", scrolled.model],
-        ["composer settings control", scrolled.settings],
-        ["composer send control", scrolled.send],
-      ] as const) {
-        const rect = expectControlRect(control, label);
-        expect(rect.y).toBeGreaterThanOrEqual(scrolledInput.y - 1);
-        expect(rect.y + rect.height).toBeLessThanOrEqual(
-          scrolledInput.y + scrolledInput.height + 1,
+        const send = expectControlRect(scrolled.send, "composer send control");
+        expect(send.y).toBeGreaterThanOrEqual(scrolledShell.y - 1);
+        expect(send.y + send.height).toBeLessThanOrEqual(
+          scrolledShell.y + scrolledShell.height + 1,
         );
-      }
-    } finally {
-      await closeBrowserPage(page);
-    }
+      },
+    );
   });
 
   it("keeps short-landscape slash menu visible inside the bounded composer", async () => {
-    const page = await openFixture(568, 320, {
-      composerAttachment: true,
-      slashMenu: true,
-    });
-    try {
-      await page.locator(".agent-chat__composer-combobox > textarea").fill("/review");
+    await withBrowserPage(
+      openFixture(568, 320, {
+        composerAttachment: true,
+        slashMenu: true,
+      }),
+      async (page) => {
+        await page.locator(".agent-chat__composer-combobox > textarea").fill("/review");
 
-      const initial = await page.evaluate(() => {
-        const rectFor = (selector: string) => {
-          const node = document.querySelector(selector) as HTMLElement | null;
-          if (!node) {
-            return null;
-          }
-          const rect = node.getBoundingClientRect();
-          return {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            clientHeight: node.clientHeight,
-            scrollHeight: node.scrollHeight,
-            scrollTop: node.scrollTop,
-          };
-        };
-        return {
-          input: rectFor(".agent-chat__input"),
-          menu: rectFor(".slash-menu"),
-          textarea: rectFor(".agent-chat__composer-combobox > textarea"),
-          toolbar: rectFor(".agent-chat__toolbar"),
-        };
-      });
+        const initial = await page.evaluate(composerSnapshot, false);
 
-      const input = expectControlRect(initial.input, "composer");
-      const menu = expectControlRect(initial.menu, "slash menu");
-      const textarea = expectControlRect(initial.textarea, "composer textarea");
-      expect(input.height).toBeLessThanOrEqual(320 * 0.38);
-      if (input.scrollHeight === undefined || input.clientHeight === undefined) {
-        throw new Error("Expected scroll metrics for slash-menu composer");
-      }
-      expect(input.scrollHeight).toBeGreaterThan(input.clientHeight);
-      expect(menu.y).toBeGreaterThanOrEqual(input.y - 1);
-      expect(menu.y + menu.height).toBeLessThanOrEqual(input.y + input.height + 1);
-      expect(menu.height).toBeGreaterThanOrEqual(48);
-      expect(menu.height).toBeLessThanOrEqual(89);
-      expect(textarea.y).toBeGreaterThan(menu.y);
+        const input = expectControlRect(initial.input, "composer");
+        const menu = expectControlRect(initial.menu, "slash menu");
+        const textarea = expectControlRect(initial.textarea, "composer textarea");
+        expect(input.height).toBeLessThanOrEqual(320 * 0.38);
+        expect(input.scrollHeight).toBeGreaterThan(input.clientHeight);
+        expect(menu.y).toBeGreaterThanOrEqual(input.y - 1);
+        expect(menu.y + menu.height).toBeLessThanOrEqual(input.y + input.height + 1);
+        expect(menu.height).toBeGreaterThanOrEqual(48);
+        expect(menu.height).toBeLessThanOrEqual(89);
+        expect(textarea.y).toBeGreaterThan(menu.y);
 
-      const scrolled = await page.evaluate(() => {
-        const composer = document.querySelector(".agent-chat__input") as HTMLElement | null;
-        if (composer) {
-          composer.scrollTop = composer.scrollHeight;
-        }
-        const rectFor = (selector: string) => {
-          const node = document.querySelector(selector) as HTMLElement | null;
-          if (!node) {
-            return null;
-          }
-          const rect = node.getBoundingClientRect();
-          return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-        };
-        return {
-          input: rectFor(".agent-chat__input"),
-          toolbar: rectFor(".agent-chat__toolbar"),
-        };
-      });
+        const scrolled = await page.evaluate(composerSnapshot, true);
 
-      const scrolledInput = expectControlRect(scrolled.input, "scrolled composer");
-      const toolbar = expectControlRect(scrolled.toolbar, "composer toolbar");
-      expect(toolbar.y).toBeGreaterThanOrEqual(scrolledInput.y - 1);
-      expect(toolbar.y + toolbar.height).toBeLessThanOrEqual(
-        scrolledInput.y + scrolledInput.height + 1,
-      );
-    } finally {
-      await closeBrowserPage(page);
-    }
-  });
-
-  describe("slash command keyboard navigation", () => {
-    let page: Page;
-
-    beforeAll(async () => {
-      if (!realChatServer) {
-        throw new Error("Expected the Control UI server to be ready");
-      }
-      page = await openBrowserPage(568, 320);
-      await installMockGateway(page, {
-        historyMessages: [
-          {
-            content: [
-              {
-                text: "Short landscape slash command keyboard regression fixture.",
-                type: "text",
-              },
-            ],
-            role: "assistant",
-            timestamp: Date.now(),
-          },
-        ],
-      });
-      await page.goto(`${realChatServer.baseUrl}chat`);
-      await page
-        .getByText("Short landscape slash command keyboard regression fixture.")
-        .waitFor({ timeout: 10_000 });
-      const textarea = page.locator(".agent-chat__composer-combobox > textarea");
-      await textarea.fill("/");
-      await textarea.focus();
-    });
-
-    afterAll(async () => {
-      await closeBrowserPage(page);
-    });
-
-    it("scrolls the keyboard-active slash option into view in short landscape", async () => {
-      const initiallyHidden = await page.evaluate(() => {
-        const menu = document.querySelector<HTMLElement>(".slash-menu");
-        const options = Array.from(
-          document.querySelectorAll<HTMLElement>(".slash-menu-item[role='option']"),
+        const scrolledInput = expectControlRect(scrolled.input, "scrolled composer");
+        const footer = expectControlRect(scrolled.footer, "composer footer");
+        expect(footer.y).toBeGreaterThanOrEqual(scrolledInput.y - 1);
+        expect(footer.y + footer.height).toBeLessThanOrEqual(
+          scrolledInput.y + scrolledInput.height + 1,
         );
-        const hiddenOption = options.find((option) => {
-          const menuRect = menu?.getBoundingClientRect();
-          const optionRect = option.getBoundingClientRect();
-          return Boolean(menuRect && optionRect.bottom > menuRect.bottom + 1);
-        });
-        if (!menu || !hiddenOption) {
-          throw new Error("Expected an initially hidden slash option");
-        }
-        menu.scrollTop = 0;
-        const menuRect = menu.getBoundingClientRect();
-        const itemRect = hiddenOption.getBoundingClientRect();
-        return {
-          id: hiddenOption.id,
-          index: options.indexOf(hiddenOption),
-          visible: itemRect.top >= menuRect.top - 1 && itemRect.bottom <= menuRect.bottom + 1,
-        };
-      });
-      expect(initiallyHidden.visible).toBe(false);
-
-      for (let index = 0; index < initiallyHidden.index; index += 1) {
-        await page.keyboard.press("ArrowDown");
-      }
-      await page.waitForFunction((expectedId) => {
-        const input = document.querySelector<HTMLTextAreaElement>(
-          ".agent-chat__composer-combobox > textarea",
-        );
-        return input?.getAttribute("aria-activedescendant") === expectedId;
-      }, initiallyHidden.id);
-      await page.waitForFunction((expectedId) => {
-        const active = document.getElementById(expectedId);
-        const menu = active?.closest<HTMLElement>(".slash-menu");
-        if (!active || !menu) {
-          return false;
-        }
-        const menuRect = menu.getBoundingClientRect();
-        const activeRect = active.getBoundingClientRect();
-        return activeRect.top >= menuRect.top - 1 && activeRect.bottom <= menuRect.bottom + 1;
-      }, initiallyHidden.id);
-
-      const result = await page.evaluate(() => {
-        const input = document.querySelector<HTMLTextAreaElement>(
-          ".agent-chat__composer-combobox > textarea",
-        );
-        const menu = document.querySelector<HTMLElement>(".slash-menu");
-        const active = document.querySelector<HTMLElement>(".slash-menu-item--active");
-        if (!input || !menu || !active) {
-          throw new Error("Expected active slash option after keyboard navigation");
-        }
-        const menuRect = menu.getBoundingClientRect();
-        const activeRect = active.getBoundingClientRect();
-        return {
-          activeDescendant: input.getAttribute("aria-activedescendant"),
-          focusedTag: document.activeElement?.tagName,
-          scrollTop: menu.scrollTop,
-          visible: activeRect.top >= menuRect.top - 1 && activeRect.bottom <= menuRect.bottom + 1,
-        };
-      });
-
-      expect(result.focusedTag).toBe("TEXTAREA");
-      expect(result.activeDescendant).toBe(initiallyHidden.id);
-      expect(result.scrollTop).toBeGreaterThan(0);
-      expect(result.visible).toBe(true);
-    });
-  });
-
-  it("uses the compact mobile grid when the agent filter is not rendered", async () => {
-    const page = await openFixture(320, 568, { singleAgent: true });
-    try {
-      await expectNoHorizontalOverflow(page);
-      expect(await page.locator('[data-chat-agent-filter="true"]').count()).toBe(0);
-      const session = await getBoundingBox(page, '[data-chat-session-select="true"]');
-      const model = await getBoundingBox(page, '[data-chat-model-select="true"]');
-      expect(model.y).toBeGreaterThan(session.y);
-      expect(model.width).toBe(session.width);
-    } finally {
-      await closeBrowserPage(page);
-    }
-  });
-
-  it("renders BTW side results as a mobile overlay without horizontal overflow", async () => {
-    const page = await openFixture(320, 568, { sideResult: true });
-    try {
-      await expectNoHorizontalOverflow(page);
-      const position = await page
-        .locator(".chat-side-result")
-        .evaluate((node) => getComputedStyle(node).position);
-      expect(position).toBe("fixed");
-    } finally {
-      await closeBrowserPage(page);
-    }
+      },
+    );
   });
 });
+for (const engine of [chromium, webkit]) {
+  const executablePath = engine === chromium ? chromiumExecutablePath : engine.executablePath();
+  describe.skipIf(!existsSync(executablePath))(
+    `${engine.name()} image alignment`,
+    { concurrent: false },
+    () => {
+      let browser: Browser;
+      beforeAll(async () => {
+        browser = await engine.launch({ executablePath });
+      });
+      afterAll(async () => {
+        await browser?.close();
+      });
+      it.each([
+        [1440, 1600, 1200],
+        [1440, 1800, 420],
+        [375, 1800, 420],
+      ])(
+        "keeps %ipx-wide chat image frames on their visible edges (%i×%i)",
+        async (viewportWidth, width, height) => {
+          await withBrowserPage(
+            browser.newPage({ viewport: { width: viewportWidth, height: 900 } }),
+            async (page) => {
+              const source = `data:image/svg+xml,${encodeURIComponent(
+                `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="teal"/></svg>`,
+              )}`;
+              const prompt = `<div class="chat-text"><p>Review this image.</p><p>Keep paragraph spacing.</p></div>`;
+              await page.setContent(`<!doctype html><html style="--chat-text-size: 20px"><head><style>${readUiCss()}</style></head><body>
+                <main style="width: 740px; max-width: 100%; margin: auto">
+                  ${["user", "user chat-group--peer", "assistant"]
+                    .map(
+                      (role) => `<div class="chat-group ${role}">
+                        <div class="chat-group-messages">
+                          <div class="chat-bubble chat-bubble--with-images">
+                            <div class="chat-message-images chat-message-images--single">
+                              <span class="chat-image-frame"><button class="chat-message-image-button" type="button">
+                                <img class="chat-message-image" src="${source}" width="${width}" height="${height}" alt="Large attachment" />
+                              </button></span>
+                            </div>
+                            ${role === "assistant" ? prompt : `<div class="chat-message-avatar-anchor">${prompt}</div>`}
+                          </div>
+                        </div>
+                      </div>`,
+                    )
+                    .join("")}
+                </main></body></html>`);
+              await page
+                .locator("img")
+                .evaluateAll((images: HTMLImageElement[]) =>
+                  Promise.all(images.map((image) => image.decode())),
+                );
+              const rows = await page.locator(".chat-group").evaluateAll((groups) =>
+                groups.map((group) => {
+                  const box = (selector: string) =>
+                    group.querySelector(selector)!.getBoundingClientRect();
+                  const image = box("img");
+                  const frame = box(".chat-image-frame");
+                  const text = box(".chat-text");
+                  const own =
+                    group.classList.contains("user") &&
+                    !group.classList.contains("chat-group--peer");
+                  return {
+                    frameGap: frame.right - image.right,
+                    textGap: own ? text.right - image.right : image.left - text.left,
+                    mediaGap: text.top - image.bottom,
+                    user: group.classList.contains("user"),
+                    paragraphGap: box(".chat-text > p + p").top - box(".chat-text > p").bottom,
+                    width: image.width,
+                    height: image.height,
+                    laneWidth: box(".chat-group-messages").width,
+                  };
+                }),
+              );
+              for (const row of rows) {
+                expect(Math.abs(row.frameGap)).toBeLessThanOrEqual(1);
+                expect(Math.abs(row.textGap)).toBeLessThanOrEqual(1);
+                expect(row.mediaGap).toBe(row.user ? 8 : 20);
+                expect(row.paragraphGap).toBe(20);
+                expect(row.width).toBeLessThanOrEqual(Math.min(400, row.laneWidth) + 1);
+                expect(row.width / row.height).toBeCloseTo(width / height, 1);
+              }
+            },
+          );
+        },
+      );
+    },
+  );
+}

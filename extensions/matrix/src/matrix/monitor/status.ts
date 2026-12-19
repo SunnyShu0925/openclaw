@@ -1,10 +1,12 @@
-// Matrix plugin module implements status behavior.
 import type { ChannelAccountSnapshot } from "openclaw/plugin-sdk/channel-contract";
+import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import {
-  createConnectedChannelStatusPatch,
+  channelBlockedPatch,
+  channelReadyPatch,
+  channelStoppedPatch,
   createTransportActivityStatusPatch,
 } from "openclaw/plugin-sdk/gateway-runtime";
-import { formatMatrixErrorMessage } from "../errors.js";
+import { isMatrixAccessTokenInvalidatedError } from "../sdk/client-support.js";
 import {
   isMatrixDisconnectedSyncState,
   isMatrixReadySyncState,
@@ -13,15 +15,6 @@ import {
 
 type MatrixMonitorStatusSink = (patch: ChannelAccountSnapshot) => void;
 
-function cloneLastDisconnect(
-  value: ChannelAccountSnapshot["lastDisconnect"],
-): ChannelAccountSnapshot["lastDisconnect"] {
-  if (!value || typeof value === "string") {
-    return value ?? null;
-  }
-  return { ...value };
-}
-
 function formatSyncError(error: unknown): string | null {
   if (!error) {
     return null;
@@ -29,10 +22,8 @@ function formatSyncError(error: unknown): string | null {
   if (error instanceof Error) {
     return error.message || error.name || "unknown";
   }
-  return formatMatrixErrorMessage(error);
+  return formatErrorMessage(error);
 }
-
-export type MatrixMonitorStatusController = ReturnType<typeof createMatrixMonitorStatusController>;
 
 export function createMatrixMonitorStatusController(params: {
   accountId: string;
@@ -47,27 +38,38 @@ export function createMatrixMonitorStatusController(params: {
     lastDisconnect: null,
     lastError: null,
     healthState: "starting",
+    lifecycle: "starting",
   };
 
   const emit = () => {
-    params.statusSink?.({
-      ...status,
-      lastDisconnect: cloneLastDisconnect(status.lastDisconnect),
-    });
+    params.statusSink?.({ ...status });
   };
 
+  let startupComplete = false;
+  let pendingReadyAt: number | null = null;
+  let pendingTransportActivity = false;
+
   const noteConnected = (at = Date.now(), options?: { transportActivity?: boolean }) => {
-    if (status.connected === true) {
+    if (!startupComplete) {
+      pendingReadyAt = at;
+      pendingTransportActivity ||= options?.transportActivity === true;
       status.lastEventAt = at;
-    } else {
-      Object.assign(status, createConnectedChannelStatusPatch(at));
+      emit();
+      return;
     }
+    const lastConnectedAt = status.connected === true ? (status.lastConnectedAt ?? at) : at;
+    Object.assign(
+      status,
+      channelReadyPatch({
+        lastConnectedAt,
+        lastEventAt: at,
+        lastDisconnect: null,
+        healthState: "healthy",
+      }),
+    );
     if (options?.transportActivity) {
       Object.assign(status, createTransportActivityStatusPatch(at));
     }
-    status.lastError = null;
-    status.lastDisconnect = null;
-    status.healthState = "healthy";
     emit();
   };
 
@@ -77,6 +79,15 @@ export function createMatrixMonitorStatusController(params: {
     error?: unknown;
   }) => {
     const at = paramsLocal.at ?? Date.now();
+    pendingReadyAt = null;
+    pendingTransportActivity = false;
+    const tokenInvalidated = isMatrixAccessTokenInvalidatedError(paramsLocal.error);
+    if (status.lifecycle === "blocked" && status.terminalDisconnect === true && !tokenInvalidated) {
+      status.connected = false;
+      status.lastEventAt = at;
+      emit();
+      return;
+    }
     const error = formatSyncError(paramsLocal.error);
     status.connected = false;
     status.lastEventAt = at;
@@ -84,19 +95,32 @@ export function createMatrixMonitorStatusController(params: {
       at,
       ...(error ? { error } : {}),
     };
-    status.lastError = error;
     status.healthState = paramsLocal.state.toLowerCase();
+    if (tokenInvalidated) {
+      Object.assign(status, channelBlockedPatch(error ?? "Matrix access token invalidated"));
+    } else {
+      status.lastError = error;
+      status.lifecycle = "recovering";
+      status.terminalDisconnect = undefined;
+    }
     emit();
   };
 
   emit();
 
   return {
+    markStartupComplete(at = Date.now()) {
+      startupComplete = true;
+      if (pendingReadyAt !== null) {
+        const readyAt = Math.max(pendingReadyAt, at);
+        const transportActivity = pendingTransportActivity;
+        pendingReadyAt = null;
+        pendingTransportActivity = false;
+        noteConnected(readyAt, { transportActivity });
+      }
+    },
     noteSyncState(state: MatrixSyncState, error?: unknown, at = Date.now()) {
       if (isMatrixReadySyncState(state)) {
-        // matrix-js-sdk emits SYNCING after each successful /sync response.
-        // PREPARED can be cache-backed and CATCHUP is a lifecycle bridge, so
-        // neither should refresh transport liveness.
         noteConnected(at, { transportActivity: state === "SYNCING" });
         return;
       }
@@ -104,8 +128,6 @@ export function createMatrixMonitorStatusController(params: {
         noteDisconnected({ state, at, error });
         return;
       }
-      // Unknown future SDK states inherit the current connectivity bit until the
-      // SDK classifies them as ready or disconnected. Avoid guessing here.
       status.lastEventAt = at;
       status.healthState = state.toLowerCase();
       emit();
@@ -114,10 +136,11 @@ export function createMatrixMonitorStatusController(params: {
       noteDisconnected({ state: "ERROR", at, error });
     },
     markStopped(at = Date.now()) {
-      status.connected = false;
-      status.lastEventAt = at;
-      if (status.healthState !== "error") {
-        status.healthState = "stopped";
+      if (status.lifecycle !== "blocked" && status.healthState !== "error") {
+        Object.assign(status, channelStoppedPatch({ lastEventAt: at, healthState: "stopped" }));
+      } else {
+        status.connected = false;
+        status.lastEventAt = at;
       }
       emit();
     },

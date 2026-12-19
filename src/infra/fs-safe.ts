@@ -1,37 +1,30 @@
-// Re-exports fs-safe helpers with OpenClaw defaults and wrappers.
-import "./fs-safe-defaults.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
   ensureDirectoryWithinRoot,
   findExistingAncestor,
-  writeViaSiblingTempPath,
+  readLocalFileFromRoots as readFsSafeLocalFileFromRoots,
 } from "@openclaw/fs-safe/advanced";
-import { root as fsSafeRoot, type ReadResult } from "@openclaw/fs-safe/root";
+import "@openclaw/fs-safe/errors";
+import { writeExternalFileWithinRoot as writeExternalFileWithinRootBase } from "@openclaw/fs-safe/output";
+import { root as fsSafeRoot, type ReadResult, type RootDefaults } from "@openclaw/fs-safe/root";
+import type { CompatibleFsSafeRoot, LegacyNonBlockingReadOption } from "./fs-safe-compat.js";
 
 export { FsSafeError, type FsSafeErrorCode } from "@openclaw/fs-safe/errors";
 export {
-  assertAbsolutePathInput,
   canonicalPathFromExistingAncestor,
   findExistingAncestor,
   resolveAbsolutePathForRead,
   resolveAbsolutePathForWrite,
-  type AbsolutePathSymlinkPolicy,
-  type EnsureAbsoluteDirectoryOptions,
-  type EnsureAbsoluteDirectoryResult,
-  type ResolvedAbsolutePath,
-  type ResolvedWritableAbsolutePath,
 } from "@openclaw/fs-safe/advanced";
 export { isPathInside } from "@openclaw/fs-safe/path";
-export { pathExists, pathExistsSync } from "@openclaw/fs-safe/advanced";
-export { movePathToTrash, type MovePathToTrashOptions } from "@openclaw/fs-safe/advanced";
-export { readLocalFileFromRoots, resolveLocalPathFromRootsSync } from "@openclaw/fs-safe/advanced";
+export { pathExistsSync } from "@openclaw/fs-safe/advanced";
+export { movePathToTrash } from "@openclaw/fs-safe/advanced";
+export { resolveLocalPathFromRootsSync } from "@openclaw/fs-safe/advanced";
 export {
   appendRegularFile,
-  appendRegularFileSync,
   readRegularFile,
   readRegularFileSync,
-  resolveRegularFileAppendFlags,
   statRegularFile,
   statRegularFileSync,
 } from "@openclaw/fs-safe/advanced";
@@ -39,25 +32,49 @@ export {
   openLocalFileSafely,
   readLocalFileSafely,
   resolveOpenedFileRealPathForHandle,
-  root,
   type OpenResult,
   type ReadResult,
-  type Root,
 } from "@openclaw/fs-safe/root";
 export { sanitizeUntrustedFileName } from "@openclaw/fs-safe/advanced";
-export {
-  readSecureFile,
-  type SecureFileReadOptions,
-  type SecureFileReadResult,
-} from "@openclaw/fs-safe/secure-file";
-export {
-  walkDirectory,
-  walkDirectorySync,
-  type WalkDirectoryEntry,
-  type WalkDirectoryOptions,
-  type WalkDirectoryResult,
-} from "@openclaw/fs-safe/walk";
+export { readSecureFile } from "@openclaw/fs-safe/secure-file";
+export { walkDirectory, walkDirectorySync } from "@openclaw/fs-safe/walk";
 export { withTimeout } from "@openclaw/fs-safe/advanced";
+
+export async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    let target = filePath;
+    if (process.platform === "win32" && /^[\\/]{2}[?.][\\/][A-Za-z]:[\\/]/.test(filePath)) {
+      if (filePath.length === 7) {
+        target = `${filePath[4]}:\\`;
+      } else {
+        const resolved = path.resolve(filePath);
+        if (/^[\\/]{2}[?.][\\/][A-Za-z]:$/.test(resolved) && !filePath.includes(":", 6)) {
+          target = `${resolved[4]}:\\`;
+        }
+      }
+    }
+    await fs.stat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export type Root = Omit<CompatibleFsSafeRoot, "walk">;
+
+export const readLocalFileFromRoots: (
+  options: Parameters<typeof readFsSafeLocalFileFromRoots>[0] & LegacyNonBlockingReadOption,
+) => ReturnType<typeof readFsSafeLocalFileFromRoots> = readFsSafeLocalFileFromRoots;
+
+export async function root(
+  rootDir: string,
+  defaults?: RootDefaults & LegacyNonBlockingReadOption,
+): Promise<Root> {
+  return await fsSafeRoot(rootDir, {
+    ...defaults,
+    allowDrvfsRenameRecovery: defaults?.allowDrvfsRenameRecovery ?? true,
+  });
+}
 
 export type ExternalFileWriteOptions = {
   rootDir: string;
@@ -78,44 +95,40 @@ export async function ensureAbsoluteDirectory(
   const absolutePath = path.resolve(dirPath);
   const scopeLabel = options?.scopeLabel ?? "directory";
   const existingAncestor = await findExistingAncestor(absolutePath);
-  if (!existingAncestor) {
-    return { ok: false, error: new Error(`Invalid path: must stay within ${scopeLabel}`) };
+  if (existingAncestor && existingAncestor !== absolutePath) {
+    const result = await ensureDirectoryWithinRoot({
+      rootDir: existingAncestor,
+      requestedPath: path.relative(existingAncestor, absolutePath),
+      scopeLabel,
+      mode: options?.mode,
+    });
+    return result.ok ? result : { ok: false, error: new Error(result.error) };
   }
-  if (existingAncestor === absolutePath) {
+  if (existingAncestor) {
     try {
       const stat = await fs.lstat(absolutePath);
       if (!stat.isSymbolicLink() && stat.isDirectory()) {
         return { ok: true, path: absolutePath };
       }
-    } catch {
-      // Fall through to the uniform invalid-path result below.
-    }
-    return { ok: false, error: new Error(`Invalid path: must stay within ${scopeLabel}`) };
+    } catch {}
   }
-  const result = await ensureDirectoryWithinRoot({
-    rootDir: existingAncestor,
-    requestedPath: path.relative(existingAncestor, absolutePath),
-    scopeLabel,
-    mode: options?.mode,
-  });
-  if (result.ok) {
-    return result;
-  }
-  return { ok: false, error: new Error(result.error) };
+  return { ok: false, error: new Error(`Invalid path: must stay within ${scopeLabel}`) };
 }
 
 export async function writeExternalFileWithinRoot(
   options: ExternalFileWriteOptions,
 ): Promise<ExternalFileWriteResult> {
-  const targetPath = path.resolve(options.rootDir, options.path);
-  await writeViaSiblingTempPath({
+  const requestedPath = path.resolve(options.rootDir, options.path);
+  const result = await writeExternalFileWithinRootBase({
     rootDir: options.rootDir,
-    targetPath,
-    writeTemp: options.write,
-    fallbackFileName: options.fallbackFileName,
-    tempPrefix: options.tempPrefix,
+    path: options.path,
+    write: options.write,
+    staging: "sibling",
+    producerIsolation: "private-directory",
+    fallbackFileName: options.fallbackFileName ?? options.tempPrefix,
+    allowDrvfsRenameRecovery: true,
   });
-  return { path: targetPath };
+  return { path: path.join(path.dirname(requestedPath), path.basename(result.path)) };
 }
 
 /** @deprecated Use root(rootDir).read(relativePath, options). */
@@ -123,15 +136,15 @@ export async function readFileWithinRoot(params: {
   rootDir: string;
   relativePath: string;
   rejectHardlinks?: boolean;
+  /** @deprecated Omit this hint; safe reads always use nonblocking admission where supported. */
   nonBlockingRead?: boolean;
   allowSymlinkTargetWithinRoot?: boolean;
   maxBytes?: number;
 }): Promise<ReadResult> {
-  const root = await fsSafeRoot(params.rootDir);
-  return await root.read(params.relativePath, {
+  const fsRoot = await fsSafeRoot(params.rootDir);
+  return await fsRoot.read(params.relativePath, {
     hardlinks: params.rejectHardlinks === false ? "allow" : "reject",
     maxBytes: params.maxBytes,
-    nonBlockingRead: params.nonBlockingRead,
     symlinks: params.allowSymlinkTargetWithinRoot === true ? "follow-within-root" : "reject",
   });
 }
@@ -144,8 +157,8 @@ export async function writeFileWithinRoot(params: {
   encoding?: BufferEncoding;
   mkdir?: boolean;
 }): Promise<void> {
-  const root = await fsSafeRoot(params.rootDir);
-  await root.write(params.relativePath, params.data, {
+  const fsRoot = await root(params.rootDir);
+  await fsRoot.write(params.relativePath, params.data, {
     encoding: params.encoding,
     mkdir: params.mkdir,
   });

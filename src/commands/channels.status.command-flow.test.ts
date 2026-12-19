@@ -1,21 +1,27 @@
-// Channels status command-flow tests cover gateway calls, config fallback, and timeout validation.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { retainGatewayResponsePayload } from "../../packages/gateway-client/src/protocol-request.js";
+import { GatewayClientRequestError } from "../../packages/gateway-client/src/request-error.js";
+
+vi.mock("../cli/daemon-cli/diagnostic-readiness.js", () => ({
+  waitForGatewayDiagnosticReadiness: vi.fn(async () => undefined),
+}));
+import { validateChannelsStatusParams } from "../../packages/gateway-protocol/src/index.js";
+import { waitForGatewayDiagnosticReadiness } from "../cli/daemon-cli/diagnostic-readiness.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { makeMeta } from "../flows/channel-setup.test-helpers.js";
 import { GatewaySecretRefUnavailableError } from "../gateway/credentials.js";
-import { DEFAULT_ACCOUNT_ID } from "../routing/session-key.js";
+import { GatewayTransportError } from "../gateway/transport-error.js";
+import { AsyncWorkScope } from "../shared/async-work-scope.js";
 import { channelsStatusCommand } from "./channels/status.js";
 import { createCapturingTestRuntime } from "./test-runtime-config-helpers.js";
-
-const resolveDefaultAccountId = () => DEFAULT_ACCOUNT_ID;
 
 const mocks = vi.hoisted(() => ({
   callGateway: vi.fn(),
   resolveCommandConfigWithSecrets: vi.fn(),
-  readConfigFileSnapshot: vi.fn(async () => ({ path: "/tmp/openclaw.json" })),
-  requireValidConfigSnapshot: vi.fn(),
+  requireValidConfigFileSnapshot: vi.fn(),
   listChannelPlugins: vi.fn(),
   listConfiguredAnnounceChannelIdsForConfig: vi.fn((_params: unknown) => ["discord"]),
-  missingOfficialExternalChannels: new Set<string>(),
-  withProgress: vi.fn(async (_opts: unknown, run: () => Promise<unknown>) => await run()),
+  repairHints: vi.fn(() => []),
 }));
 
 vi.mock("../gateway/call.js", () => ({
@@ -34,8 +40,10 @@ vi.mock("../cli/command-config-resolution.js", () => ({
   },
 }));
 
-vi.mock("../config/config.js", () => ({
-  readConfigFileSnapshot: () => mocks.readConfigFileSnapshot(),
+vi.mock("./config-validation.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./config-validation.js")>()),
+  requireValidConfigFileSnapshot: (runtime: unknown) =>
+    mocks.requireValidConfigFileSnapshot(runtime),
 }));
 
 vi.mock("../plugins/channel-plugin-ids.js", () => ({
@@ -45,216 +53,185 @@ vi.mock("../plugins/channel-plugin-ids.js", () => ({
     mocks.listConfiguredAnnounceChannelIdsForConfig(params),
 }));
 
-vi.mock("../plugins/official-external-plugin-repair-hints.js", () => ({
-  resolveMissingOfficialExternalChannelPluginRepairHint: ({ channelId }: { channelId: string }) =>
-    mocks.missingOfficialExternalChannels.has(channelId)
-      ? {
-          pluginId: channelId,
-          channelId,
-          label: "Feishu",
-          installSpec: "@openclaw/feishu",
-          installCommand: "openclaw plugins install @openclaw/feishu",
-          doctorFixCommand: "openclaw doctor --fix",
-          repairHint:
-            "Install the official external plugin with: openclaw plugins install @openclaw/feishu, or run: openclaw doctor --fix.",
-        }
-      : null,
+vi.mock("../plugins/official-external-plugin-repair-hints.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugins/official-external-plugin-repair-hints.js")>()),
+  resolveMissingOfficialExternalChannelPluginRepairHints: mocks.repairHints,
 }));
 
-vi.mock("./channels/shared.js", () => ({
-  requireValidConfigSnapshot: (runtime: unknown) => mocks.requireValidConfigSnapshot(runtime),
-  formatChannelAccountLabel: ({
-    channel,
-    accountId,
-  }: {
-    channel: string;
-    accountId: string;
-    name?: string;
-  }) => `${channel} ${accountId}`,
-  appendEnabledConfiguredLinkedBits: (bits: string[], account: Record<string, unknown>) => {
-    if (typeof account.enabled === "boolean") {
-      bits.push(account.enabled ? "enabled" : "disabled");
-    }
-    if (account.configured === true) {
-      bits.push("configured");
-      if (Object.values(account).includes("configured_unavailable")) {
-        bits.push("secret unavailable in this command path");
-      }
-    }
-  },
-  appendModeBit: (bits: string[], account: Record<string, unknown>) => {
-    if (typeof account.mode === "string" && account.mode.length > 0) {
-      bits.push(`mode:${account.mode}`);
-    }
-  },
-  appendTokenSourceBits: (bits: string[], account: Record<string, unknown>) => {
-    if (account.tokenSource === "config") {
-      const unavailable = account.tokenStatus === "configured_unavailable" ? " (unavailable)" : "";
-      bits.push(`token:config${unavailable}`);
-    }
-  },
-  appendBaseUrlBit: (bits: string[], account: Record<string, unknown>) => {
-    if (typeof account.baseUrl === "string" && account.baseUrl) {
-      bits.push(`url:${account.baseUrl}`);
-    }
-  },
-  buildChannelAccountLine: (channel: string, account: Record<string, unknown>, bits: string[]) => {
-    const accountId = typeof account.accountId === "string" ? account.accountId : "default";
-    return `- ${channel} ${accountId}: ${bits.join(", ")}`;
-  },
-}));
-
-vi.mock("../channels/plugins/index.js", () => ({
-  listChannelPlugins: () => mocks.listChannelPlugins(),
-  getChannelPlugin: (channel: string) =>
-    (mocks.listChannelPlugins() as Array<{ id: string }>).find((plugin) => plugin.id === channel),
+vi.mock("../channels/plugins/index.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../channels/plugins/index.js")>()),
   normalizeChannelId: (channel: string) =>
     channel === "clickclack" ? undefined : channel === "imsg" ? "imessage" : channel,
 }));
 
-vi.mock("../channels/plugins/read-only.js", () => ({
-  listReadOnlyChannelPluginsForConfig: () => mocks.listChannelPlugins(),
-}));
-
-vi.mock("../channels/account-snapshot-fields.js", () => ({
-  hasConfiguredUnavailableCredentialStatus: (account: Record<string, unknown>) =>
-    Object.values(account).includes("configured_unavailable"),
-  hasResolvedCredentialValue: (account: Record<string, unknown>) =>
-    ["token", "botToken", "appToken", "signingSecret"].some(
-      (key) => typeof account[key] === "string" && account[key].length > 0,
-    ),
-}));
-
-vi.mock("../channels/plugins/status.js", () => ({
-  buildReadOnlySourceChannelAccountSnapshot: async ({
-    plugin,
-    cfg,
-    accountId,
-  }: {
-    plugin: ReturnType<typeof createTokenOnlyPlugin>;
-    cfg: { secretResolved?: boolean };
-    accountId: string;
-  }) => ({
-    accountId,
-    ...plugin.config.inspectAccount(cfg),
-  }),
-  buildChannelAccountSnapshot: async ({
-    plugin,
-    cfg,
-    accountId,
-  }: {
-    plugin: ReturnType<typeof createTokenOnlyPlugin>;
-    cfg: { secretResolved?: boolean };
-    accountId: string;
-  }) => ({
-    accountId,
-    ...plugin.config.resolveAccount(cfg),
-  }),
+vi.mock("../channels/plugins/read-only.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../channels/plugins/read-only.js")>()),
+  listReadOnlyChannelPluginsForConfigAsync: () => mocks.listChannelPlugins(),
 }));
 
 vi.mock("../cli/command-secret-targets.js", () => ({
   getConfiguredChannelsCommandSecretTargetIds: () => [],
 }));
 
-vi.mock("../infra/channels-status-issues.js", () => ({
-  collectChannelStatusIssues: () => [],
-}));
-
-vi.mock("../cli/progress.js", () => ({
-  withProgress: (opts: unknown, run: () => Promise<unknown>) => mocks.withProgress(opts, run),
-}));
-
-function createTokenAccountSnapshot(cfg: { secretResolved?: boolean }) {
+function unresolvedAccount() {
   return {
-    name: "Primary",
+    accountId: "default",
     enabled: true,
     configured: true,
-    token: cfg.secretResolved ? "resolved-discord-token" : "",
     tokenSource: "config",
-    tokenStatus: cfg.secretResolved ? "available" : "configured_unavailable",
+    tokenStatus: "configured_unavailable",
   };
 }
 
-function createTokenOnlyPlugin() {
-  return {
-    id: "discord",
-    meta: {
-      id: "discord",
-      label: "Discord",
-      selectionLabel: "Discord",
-      docsPath: "/channels/discord",
-      blurb: "test",
+function createGatewayTransportError(message = "Gateway not reachable (ECONNREFUSED).") {
+  return new GatewayTransportError({
+    kind: "closed",
+    message,
+    connectionDetails: {
+      url: "ws://127.0.0.1:18997",
+      urlSource: "local loopback",
+      message: "Gateway target: ws://127.0.0.1:18997",
     },
-    capabilities: { chatTypes: ["direct"] },
-    config: {
-      listAccountIds: () => ["default"],
-      defaultAccountId: resolveDefaultAccountId,
-      inspectAccount: createTokenAccountSnapshot,
-      resolveAccount: createTokenAccountSnapshot,
-      isConfigured: () => true,
-      isEnabled: () => true,
-    },
-    actions: {
-      describeMessageTool: () => ({ actions: ["send"] }),
-    },
-  };
+  });
+}
+
+function fallbackConfig(
+  config: OpenClawConfig & { secretResolved?: boolean },
+  resolved = config,
+  diagnostics: string[] = [],
+) {
+  mocks.requireValidConfigFileSnapshot.mockResolvedValue({ path: "/tmp/openclaw.json", config });
+  mocks.resolveCommandConfigWithSecrets.mockResolvedValue({
+    resolvedConfig: resolved,
+    effectiveConfig: resolved,
+    diagnostics,
+  });
 }
 
 describe("channelsStatusCommand SecretRef fallback flow", () => {
   beforeEach(() => {
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    vi.mocked(waitForGatewayDiagnosticReadiness).mockReset();
+    vi.mocked(waitForGatewayDiagnosticReadiness).mockResolvedValue(undefined);
     mocks.callGateway.mockReset();
     mocks.resolveCommandConfigWithSecrets.mockReset();
-    mocks.readConfigFileSnapshot.mockClear();
-    mocks.requireValidConfigSnapshot.mockReset();
+    mocks.requireValidConfigFileSnapshot.mockReset();
     mocks.listChannelPlugins.mockReset();
-    mocks.missingOfficialExternalChannels.clear();
-    mocks.listConfiguredAnnounceChannelIdsForConfig.mockClear();
-    mocks.listConfiguredAnnounceChannelIdsForConfig.mockReturnValue(["discord"]);
-    mocks.withProgress.mockClear();
-    mocks.listChannelPlugins.mockReturnValue([createTokenOnlyPlugin()]);
+    mocks.repairHints.mockClear();
+    mocks.listConfiguredAnnounceChannelIdsForConfig.mockReset();
+    mocks.listChannelPlugins.mockReturnValue([
+      {
+        id: "discord",
+        meta: makeMeta("discord", "Discord"),
+        config: {
+          listAccountIds: () => ["default"],
+          inspectAccount: unresolvedAccount,
+          resolveAccount: unresolvedAccount,
+        },
+      },
+    ]);
   });
 
-  it("passes a channel filter to the gateway status request", async () => {
-    mocks.callGateway.mockResolvedValue({
-      channelAccounts: { imessage: [] },
-      channels: { imessage: {} },
+  it("preserves a Gateway rejection instead of reporting it unreachable", async () => {
+    const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+    const error = new GatewayClientRequestError({
+      code: "INVALID_REQUEST",
+      message: "unknown channel: missing-channel",
     });
-    const { runtime } = createCapturingTestRuntime();
-
-    await channelsStatusCommand({ channel: "imsg", json: true, probe: true }, runtime as never);
-
-    expect(mocks.callGateway).toHaveBeenCalledWith({
-      method: "channels.status",
-      params: { channel: "imsg", probe: true, timeoutMs: 30000 },
-      timeoutMs: 30000,
-    });
-  });
-
-  it("rejects malformed timeouts before gateway status requests", async () => {
-    const { runtime } = createCapturingTestRuntime();
+    retainGatewayResponsePayload(error, undefined);
+    mocks.callGateway.mockRejectedValueOnce(error);
 
     await expect(
-      channelsStatusCommand({ channel: "imsg", timeout: "10s", probe: true }, runtime as never),
-    ).rejects.toThrow('Received: "10s"');
+      channelsStatusCommand({ channel: "missing-channel", json: false }, runtime),
+    ).rejects.toBe(error);
+    expect(mocks.requireValidConfigFileSnapshot).not.toHaveBeenCalled();
+    expect(mocks.resolveCommandConfigWithSecrets).not.toHaveBeenCalled();
+    expect(runtime.error).not.toHaveBeenCalled();
+  });
 
+  it("does not publish config-only status after cancellation during fallback", async () => {
+    const scope = new AsyncWorkScope();
+    const reason = new Error("Status interrupted");
+    const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+    mocks.callGateway.mockRejectedValueOnce(createGatewayTransportError());
+    fallbackConfig({ channels: {} });
+    mocks.resolveCommandConfigWithSecrets.mockImplementationOnce(async () => {
+      scope.beginClose(reason);
+      return { resolvedConfig: {}, effectiveConfig: {}, diagnostics: [] };
+    });
+
+    await expect(
+      scope.run(() => channelsStatusCommand({ probe: true, json: true }, runtime)),
+    ).rejects.toBe(reason);
+    expect(runtime.log).not.toHaveBeenCalled();
+    expect(runtime.error).not.toHaveBeenCalled();
+    await scope.drain();
+  });
+
+  it("sends valid channel RPC parameters after fractional startup timing", async () => {
+    const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+    vi.mocked(waitForGatewayDiagnosticReadiness).mockImplementationOnce(async () => {
+      vi.spyOn(performance, "now").mockReturnValue(1250.25);
+      return {
+        healthy: true,
+        waitOutcome: "healthy",
+        elapsedMs: 1250.25,
+        runtime: { status: "running", pid: 42 },
+        portUsage: { port: 18789, status: "busy", listeners: [{ pid: 42 }], hints: [] },
+        staleGatewayPids: [],
+      };
+    });
+    mocks.callGateway.mockResolvedValueOnce({});
+
+    await channelsStatusCommand(
+      { channel: "imsg", probe: true, json: true, timeout: "5000" },
+      runtime,
+    );
+
+    expect(mocks.callGateway).toHaveBeenCalledOnce();
+    const request = mocks.callGateway.mock.calls[0]?.[0];
+    expect(validateChannelsStatusParams(request?.params)).toBe(true);
+    expect(request?.params.channel).toBe("imsg");
+    expect(request?.params.timeoutMs).toBe(3750);
+    expect(request?.timeoutMs).toBe(3750);
+    expect(request?.sharedStateMode).toBe("read-only");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("reports pending startup in JSON without falling back to a Gateway error", async () => {
+    const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+    vi.mocked(waitForGatewayDiagnosticReadiness).mockResolvedValueOnce({
+      healthy: false,
+      waitOutcome: "still-starting",
+      startupPhase: "startup-sidecars",
+      elapsedMs: 60_000,
+      runtime: { status: "running", pid: 42 },
+      portUsage: { port: 18789, status: "busy", listeners: [], hints: [] },
+      staleGatewayPids: [],
+    });
+    await channelsStatusCommand({ probe: true, json: true }, runtime);
+    expect(runtime.log.mock.calls.map(([message]) => JSON.parse(message))).toEqual([
+      { status: "starting", startupPhase: "startup-sidecars" },
+    ]);
+    expect(runtime.error).not.toHaveBeenCalled();
     expect(mocks.callGateway).not.toHaveBeenCalled();
+    expect(mocks.requireValidConfigFileSnapshot).not.toHaveBeenCalled();
   });
 
   it("keeps read-only fallback output when SecretRefs are unresolved", async () => {
-    mocks.callGateway.mockRejectedValue(new Error("gateway closed"));
-    mocks.requireValidConfigSnapshot.mockResolvedValue({ secretResolved: false, channels: {} });
-    mocks.resolveCommandConfigWithSecrets.mockResolvedValue({
-      resolvedConfig: { secretResolved: false, channels: {} },
-      effectiveConfig: { secretResolved: false, channels: {} },
-      diagnostics: [
-        "channels status: channels.discord.token is unavailable in this command path; continuing with degraded read-only config.",
-      ],
-    });
+    mocks.callGateway.mockRejectedValue(createGatewayTransportError());
+    fallbackConfig({ secretResolved: false, channels: {} }, undefined, [
+      "channels status: channels.discord.token is unavailable in this command path; continuing with degraded read-only config.",
+    ]);
     const { runtime, logs, errors } = createCapturingTestRuntime();
 
-    await channelsStatusCommand({ probe: false }, runtime as never);
+    await channelsStatusCommand({ probe: false }, runtime);
 
-    expect(errors.join("\n")).toContain("Gateway not reachable");
+    expect(errors.join("\n")).toContain("Couldn't connect to OpenClaw.");
+    expect(errors.join("\n")).not.toContain("Gateway auth unavailable");
     expect(mocks.resolveCommandConfigWithSecrets).toHaveBeenCalledOnce();
     const configResolutionRequest = mocks.resolveCommandConfigWithSecrets.mock.calls[0]?.[0];
     expect(configResolutionRequest?.commandName).toBe("channels status");
@@ -265,6 +242,8 @@ describe("channelsStatusCommand SecretRef fallback flow", () => {
       ),
     ).toBe(true);
     const joined = logs.join("\n");
+    expect(joined).toContain("Gateway not reachable; showing config-only status.");
+    expect(joined).not.toContain("Gateway auth unavailable; showing config-only status.");
     expect(joined).toContain("configured, secret unavailable in this command path");
     expect(joined).toContain("token:config (unavailable)");
   });
@@ -273,15 +252,11 @@ describe("channelsStatusCommand SecretRef fallback flow", () => {
     mocks.callGateway.mockRejectedValue(
       new GatewaySecretRefUnavailableError("gateway.auth.password"),
     );
-    mocks.requireValidConfigSnapshot.mockResolvedValue({ secretResolved: false, channels: {} });
-    mocks.resolveCommandConfigWithSecrets.mockResolvedValue({
-      resolvedConfig: { secretResolved: false, channels: {} },
-      effectiveConfig: { secretResolved: false, channels: {} },
-      diagnostics: [],
-    });
+    fallbackConfig({ secretResolved: false, channels: {} });
+
     const { runtime, logs, errors } = createCapturingTestRuntime();
 
-    await channelsStatusCommand({ probe: false }, runtime as never);
+    await channelsStatusCommand({ probe: false }, runtime);
 
     const errorOutput = errors.join("\n");
     expect(errorOutput).toContain("Gateway auth unavailable");
@@ -290,53 +265,30 @@ describe("channelsStatusCommand SecretRef fallback flow", () => {
     expect(joined).toContain("Gateway auth unavailable; showing config-only status.");
     expect(joined).not.toContain("Gateway not reachable; showing config-only status.");
     expect(joined).toContain("configured, secret unavailable in this command path");
+
+    const { runtime: jsonRuntime, logs: jsonLogs } = createCapturingTestRuntime();
+    await channelsStatusCommand({ json: true, probe: false }, jsonRuntime);
+    expect(JSON.parse(jsonLogs.at(-1) ?? "{}").gatewayAuthUnavailable).toBe(true);
   });
 
-  it("prefers resolved snapshots when command-local SecretRef resolution succeeds", async () => {
+  it("resolves config-only repair hints only for the requested channel", async () => {
     mocks.callGateway.mockRejectedValue(new Error("gateway closed"));
-    mocks.requireValidConfigSnapshot.mockResolvedValue({ secretResolved: false, channels: {} });
-    mocks.resolveCommandConfigWithSecrets.mockResolvedValue({
-      resolvedConfig: { secretResolved: true, channels: {} },
-      effectiveConfig: { secretResolved: true, channels: {} },
-      diagnostics: [],
-    });
-    const { runtime, logs } = createCapturingTestRuntime();
+    const config = { channels: { feishu: { appId: "cli_xxx" }, matrix: { enabled: true } } };
+    fallbackConfig(config);
 
-    await channelsStatusCommand({ probe: false }, runtime as never);
-
-    const joined = logs.join("\n");
-    expect(joined).toContain("configured");
-    expect(joined).toContain("token:config");
-    expect(joined).not.toContain("secret unavailable in this command path");
-    expect(joined).not.toContain("token:config (unavailable)");
-  });
-
-  it("shows missing official external plugin repair hints in config-only output", async () => {
-    mocks.callGateway.mockRejectedValue(new Error("gateway closed"));
-    mocks.requireValidConfigSnapshot.mockResolvedValue({
-      channels: { feishu: { appId: "cli_xxx" } },
-    });
-    mocks.resolveCommandConfigWithSecrets.mockResolvedValue({
-      resolvedConfig: { channels: { feishu: { appId: "cli_xxx" } } },
-      effectiveConfig: { channels: { feishu: { appId: "cli_xxx" } } },
-      diagnostics: [],
-    });
-    mocks.missingOfficialExternalChannels.add("feishu");
     mocks.listChannelPlugins.mockReturnValue([]);
-    const { runtime, logs } = createCapturingTestRuntime();
+    const { runtime } = createCapturingTestRuntime();
 
-    await channelsStatusCommand({ probe: false }, runtime as never);
+    await channelsStatusCommand({ channel: "feishu", probe: false }, runtime);
 
-    const joined = logs.join("\n");
-    expect(joined).toContain("Missing official external plugins:");
-    expect(joined).toContain(
-      "Feishu: Install the official external plugin with: openclaw plugins install @openclaw/feishu, or run: openclaw doctor --fix.",
+    expect(mocks.repairHints).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ channelIds: ["feishu"] }),
     );
   });
 
   it("keeps JSON fallback structured without rendering config-only text", async () => {
     mocks.callGateway.mockRejectedValue(
-      new Error(
+      createGatewayTransportError(
         [
           "gateway timeout after 3000ms",
           "Gateway target: wss://user:pass@gateway.example.com/socket?token=secret-token&keep=visible",
@@ -345,15 +297,11 @@ describe("channelsStatusCommand SecretRef fallback flow", () => {
         ].join("\n"),
       ),
     );
-    mocks.requireValidConfigSnapshot.mockResolvedValue({ secretResolved: false, channels: {} });
-    mocks.resolveCommandConfigWithSecrets.mockResolvedValue({
-      resolvedConfig: { secretResolved: true, channels: {} },
-      effectiveConfig: { secretResolved: true, channels: {} },
-      diagnostics: [],
-    });
+    fallbackConfig({ secretResolved: false, channels: {} }, { secretResolved: true, channels: {} });
+
     const { runtime, logs, errors } = createCapturingTestRuntime();
 
-    await channelsStatusCommand({ channel: "imsg", json: true, probe: false }, runtime as never);
+    await channelsStatusCommand({ channel: "imsg", json: true, probe: false }, runtime);
 
     expect(mocks.listChannelPlugins).not.toHaveBeenCalled();
     expect(mocks.listConfiguredAnnounceChannelIdsForConfig).toHaveBeenCalledOnce();
@@ -366,10 +314,7 @@ describe("channelsStatusCommand SecretRef fallback flow", () => {
     expect(announceRequest?.config?.secretResolved).toBe(true);
     expect(announceRequest?.activationSourceConfig?.secretResolved).toBe(false);
     const payload = JSON.parse(logs.at(-1) ?? "{}");
-    expect(errors.join("\n")).not.toContain("user:pass");
-    expect(errors.join("\n")).not.toContain("secret-token");
-    expect(errors.join("\n")).not.toContain("fallback-user:fallback-pass");
-    expect(errors.join("\n")).not.toContain("fallback-secret");
+    expect(errors).toEqual([]);
     expect(payload.error).toContain("Gateway target:");
     expect(payload.error).not.toContain("user:pass");
     expect(payload.error).not.toContain("secret-token");
@@ -378,64 +323,22 @@ describe("channelsStatusCommand SecretRef fallback flow", () => {
     expect(payload.gatewayReachable).toBe(false);
     expect(payload.gatewayAuthUnavailable).toBe(false);
     expect(payload.configOnly).toBe(true);
+    expect(payload.config).toEqual({ path: "/tmp/openclaw.json", mode: "local" });
     expect(payload.configuredChannels).toStrictEqual([]);
   });
 
-  it("includes explicitly configured channels in JSON config-only fallback", async () => {
+  it.each(["all", "clickclack"])("filters JSON fallback channels (%s)", async (channel) => {
     mocks.callGateway.mockRejectedValue(new Error("gateway closed"));
-    mocks.requireValidConfigSnapshot.mockResolvedValue({
-      channels: { clickclack: { enabled: true } },
-    });
-    mocks.resolveCommandConfigWithSecrets.mockResolvedValue({
-      resolvedConfig: { channels: { clickclack: { enabled: true } } },
-      effectiveConfig: { channels: { clickclack: { enabled: true } } },
-      diagnostics: [],
-    });
-    mocks.listConfiguredAnnounceChannelIdsForConfig.mockReturnValue(["clickclack"]);
+    const channels = channel === "all" ? ["clickclack"] : ["clickclack", "telegram"];
+    fallbackConfig({ channels: Object.fromEntries(channels.map((id) => [id, { enabled: true }])) });
+    mocks.listConfiguredAnnounceChannelIdsForConfig.mockReturnValue(channels);
     const { runtime, logs } = createCapturingTestRuntime();
 
-    await channelsStatusCommand({ json: true, probe: false }, runtime as never);
+    await channelsStatusCommand({ channel, json: true, probe: false }, runtime);
 
     const payload = JSON.parse(logs.at(-1) ?? "{}");
     expect(payload.gatewayReachable).toBe(false);
     expect(payload.configOnly).toBe(true);
     expect(payload.configuredChannels).toStrictEqual(["clickclack"]);
-  });
-
-  it("filters explicitly configured channels in JSON config-only fallback", async () => {
-    mocks.callGateway.mockRejectedValue(new Error("gateway closed"));
-    mocks.requireValidConfigSnapshot.mockResolvedValue({
-      channels: { clickclack: { enabled: true }, telegram: { enabled: true } },
-    });
-    mocks.resolveCommandConfigWithSecrets.mockResolvedValue({
-      resolvedConfig: {
-        channels: { clickclack: { enabled: true }, telegram: { enabled: true } },
-      },
-      effectiveConfig: {
-        channels: { clickclack: { enabled: true }, telegram: { enabled: true } },
-      },
-      diagnostics: [],
-    });
-    mocks.listConfiguredAnnounceChannelIdsForConfig.mockReturnValue(["clickclack", "telegram"]);
-    const { runtime, logs } = createCapturingTestRuntime();
-
-    await channelsStatusCommand(
-      { channel: "clickclack", json: true, probe: false },
-      runtime as never,
-    );
-
-    const payload = JSON.parse(logs.at(-1) ?? "{}");
-    expect(payload.configuredChannels).toStrictEqual(["clickclack"]);
-  });
-
-  it("rejects invalid timeout before falling back to config-only status", async () => {
-    const { runtime } = createCapturingTestRuntime();
-
-    await expect(channelsStatusCommand({ timeout: "1000ms" }, runtime as never)).rejects.toThrow(
-      'Received: "1000ms"',
-    );
-
-    expect(mocks.callGateway).not.toHaveBeenCalled();
-    expect(mocks.requireValidConfigSnapshot).not.toHaveBeenCalled();
   });
 });

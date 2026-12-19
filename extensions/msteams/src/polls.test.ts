@@ -1,234 +1,113 @@
-// Msteams tests cover polls plugin behavior.
 import crypto from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { DatabaseSync, StatementSync } from "node:sqlite";
+import type { OpenAsyncKeyedStoreOptions } from "openclaw/plugin-sdk/plugin-state-runtime";
 import {
   createPluginStateKeyedStoreForTests,
   resetPluginStateStoreForTests,
 } from "openclaw/plugin-sdk/plugin-state-test-runtime";
-import { beforeEach, describe, expect, it } from "vitest";
+import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runtime-testing";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildMSTeamsPollCard,
   createMSTeamsPollStoreState,
   extractMSTeamsPollVote,
-  normalizeMSTeamsPollSelections,
-  type MSTeamsPoll,
   type MSTeamsPollStore,
 } from "./polls.js";
 import { setMSTeamsRuntime } from "./runtime.js";
+import { resolveMSTeamsAccountStateNamespace } from "./sqlite-state.js";
 import { msteamsRuntimeStub } from "./test-support/runtime.js";
+import { useMSTeamsStateTempDirs } from "./test-support/state.js";
+
+const tempDirs = useMSTeamsStateTempDirs();
+let stateDir: string;
+
+afterEach(() => vi.unstubAllEnvs());
+
+type Poll = Parameters<MSTeamsPollStore["createPoll"]>[0];
+type Votes = Record<string, string[]>;
+const pollStateKey = (id: string) => crypto.createHash("sha256").update(id).digest("hex");
+
+function pluginStore<T>(namespace: string, maxEntries: number) {
+  return createPluginStateKeyedStoreForTests<T>("msteams", {
+    namespace,
+    maxEntries,
+    env: process.env,
+  });
+}
+
+async function storedVotes(pollId: string, accountId?: string) {
+  const buckets = pluginStore<{ pollId: string; votes: Votes }>(
+    resolveMSTeamsAccountStateNamespace("poll-vote-buckets", accountId),
+    32_032,
+  );
+  const votes: Votes = {};
+  for (const row of await buckets.entries()) {
+    if (row.value.pollId === pollId) {
+      Object.assign(votes, row.value.votes);
+    }
+  }
+  return votes;
+}
+
+function poll(overrides: Partial<Poll>): Poll {
+  return {
+    id: "poll-1",
+    question: "Pick one",
+    options: ["A", "B"],
+    maxSelections: 1,
+    createdAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  stateDir = tempDirs.make("openclaw-msteams-polls-");
+  vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+  resetPluginStateStoreForTests();
+  setMSTeamsRuntime(msteamsRuntimeStub);
+});
 
 describe("msteams polls", () => {
-  beforeEach(() => {
-    resetPluginStateStoreForTests();
-    setMSTeamsRuntime(msteamsRuntimeStub);
-  });
-
-  it("builds poll cards with fallback text", () => {
-    const card = buildMSTeamsPollCard({
-      question: "Lunch?",
-      options: ["Pizza", "Sushi"],
-    });
+  it("builds poll cards with the question and selectable options", () => {
+    const card = buildMSTeamsPollCard({ question: "Lunch?", options: ["Pizza", "Sushi"] });
 
     expect(card.pollId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     );
-    expect(card.fallbackText).toBe("Poll: Lunch?\n1. Pizza\n2. Sushi");
+    expect(card.card).toMatchObject({
+      type: "AdaptiveCard",
+      body: [
+        { type: "TextBlock", text: "Lunch?" },
+        {
+          type: "Input.ChoiceSet",
+          choices: [
+            { title: "Pizza", value: "0" },
+            { title: "Sushi", value: "1" },
+          ],
+        },
+        { type: "TextBlock", text: "Select one option." },
+      ],
+    });
   });
 
   it("extracts poll votes from activity values", () => {
-    const vote = extractMSTeamsPollVote({
-      value: {
-        openclawPollId: "poll-1",
-        choices: "0,1",
-      },
-    });
-
-    expect(vote).toEqual({
-      pollId: "poll-1",
-      selections: ["0", "1"],
-    });
-  });
-
-  it("stores and records poll votes", async () => {
-    const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-msteams-polls-"));
-    const store = createMSTeamsPollStoreState({ homedir: () => home });
-    await store.createPoll({
-      id: "poll-2",
-      question: "Pick one",
-      options: ["A", "B"],
-      maxSelections: 1,
-      createdAt: new Date().toISOString(),
-      votes: {},
-    });
-    await store.recordVote({
-      pollId: "poll-2",
-      voterId: "user-1",
-      selections: ["0", "1"],
-    });
-    const stored = await store.getPoll("poll-2");
-    if (!stored) {
-      throw new Error("expected stored poll after recordVote");
-    }
-    expect(stored.votes["user-1"]).toEqual(["0"]);
-  });
-
-  it("does not coerce partial poll selections", () => {
-    expect(
-      normalizeMSTeamsPollSelections(
-        {
-          id: "poll-1",
-          question: "Lunch?",
-          options: ["Pizza", "Sushi"],
-          maxSelections: 2,
-          votes: {},
-          createdAt: "2026-03-22T00:00:00.000Z",
-        },
-        ["0", "1x"],
-      ),
-    ).toEqual(["0"]);
-  });
-
-  it("accepts only strict decimal poll selections", () => {
-    expect(
-      normalizeMSTeamsPollSelections(
-        {
-          id: "poll-1",
-          question: "Lunch?",
-          options: ["Pizza", "Sushi"],
-          maxSelections: 2,
-          votes: {},
-          createdAt: "2026-03-22T00:00:00.000Z",
-        },
-        ["+0", "0x1", "1"],
-      ),
-    ).toEqual(["0", "1"]);
-  });
-});
-
-const createStateStore = async () => {
-  const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-msteams-polls-"));
-  return createMSTeamsPollStoreState({ stateDir });
-};
-
-function createMemoryPollStore(initial: MSTeamsPoll[] = []): MSTeamsPollStore {
-  const polls = new Map<string, MSTeamsPoll>();
-  for (const poll of initial) {
-    polls.set(poll.id, { ...poll });
-  }
-
-  return {
-    createPoll: async (poll) => {
-      polls.set(poll.id, { ...poll });
-    },
-    getPoll: async (pollId) => polls.get(pollId) ?? null,
-    recordVote: async ({ pollId, voterId, selections }) => {
-      const poll = polls.get(pollId);
-      if (!poll) {
-        return null;
-      }
-      const normalized = normalizeMSTeamsPollSelections(poll, selections);
-      poll.votes[voterId] = normalized;
-      poll.updatedAt = new Date().toISOString();
-      polls.set(poll.id, poll);
-      return poll;
-    },
-  };
-}
-
-const createMemoryStore = () => createMemoryPollStore();
-
-describe.each([
-  { name: "memory", createStore: createMemoryStore },
-  { name: "state", createStore: createStateStore },
-])("$name poll store", ({ createStore }) => {
-  beforeEach(() => {
-    resetPluginStateStoreForTests();
-    setMSTeamsRuntime(msteamsRuntimeStub);
-  });
-
-  it("stores polls and records normalized votes", async () => {
-    const store = await createStore();
-    await store.createPoll({
-      id: "poll-1",
-      question: "Lunch?",
-      options: ["Pizza", "Sushi"],
-      maxSelections: 1,
-      createdAt: new Date().toISOString(),
-      votes: {},
-    });
-
-    const poll = await store.recordVote({
-      pollId: "poll-1",
-      voterId: "user-1",
-      selections: ["0", "1"],
-    });
-
-    if (!poll) {
-      throw new Error("poll store did not return the updated poll");
-    }
-    expect(poll.votes["user-1"]).toEqual(["0"]);
-  });
-});
-
-describe("state poll store", () => {
-  beforeEach(() => {
-    resetPluginStateStoreForTests();
-    setMSTeamsRuntime(msteamsRuntimeStub);
-  });
-
-  it("ignores legacy JSON polls at runtime", async () => {
-    const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-msteams-polls-"));
-    const filePath = path.join(stateDir, "msteams-polls.json");
-    await fs.promises.writeFile(
-      filePath,
-      `${JSON.stringify({
-        version: 1,
-        polls: {
-          "poll-legacy": {
-            id: "poll-legacy",
-            question: "Legacy?",
-            options: ["A", "B"],
-            maxSelections: 1,
-            createdAt: new Date().toISOString(),
-            votes: {},
-          },
-        },
-      })}\n`,
+    expect(extractMSTeamsPollVote({ value: { openclawPollId: "poll-1", choices: "0,1" } })).toEqual(
+      { pollId: "poll-1", selections: ["0", "1"] },
     );
-
-    const store = createMSTeamsPollStoreState({ stateDir });
-    await expect(store.getPoll("poll-legacy")).resolves.toBeNull();
-    await expect(fs.promises.access(filePath)).resolves.toBeUndefined();
-
-    await store.createPoll({
-      id: "poll-new",
-      question: "New?",
-      options: ["A", "B"],
-      maxSelections: 1,
-      createdAt: new Date().toISOString(),
-      votes: {},
-    });
-    await expect(store.getPoll("poll-new")).resolves.toMatchObject({ id: "poll-new" });
-    await expect(
-      fs.promises.access(path.join(stateDir, "state", "openclaw.sqlite")),
-    ).resolves.toBeUndefined();
   });
 
+  it("deduplicates selections before enforcing maxSelections", async () => {
+    const store = createMSTeamsPollStoreState();
+    await store.createPoll(poll({ options: ["A", "B", "C"], maxSelections: 2 }));
+    await store.recordVote({ pollId: "poll-1", voterId: "user-1", selections: ["0", "0", "1"] });
+    expect((await storedVotes("poll-1"))["user-1"]).toEqual(["0", "1"]);
+  });
   it("hashes external poll ids before using plugin-state keys", async () => {
-    const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-msteams-polls-"));
-    const store = createMSTeamsPollStoreState({ stateDir });
+    const store = createMSTeamsPollStoreState();
     const longPollId = `poll-${"x".repeat(900)}`;
 
-    await store.createPoll({
-      id: longPollId,
-      question: "Long id?",
-      options: ["A", "B"],
-      maxSelections: 1,
-      createdAt: new Date().toISOString(),
-      votes: {},
-    });
+    await store.createPoll(poll({ id: longPollId }));
 
     await expect(store.getPoll(longPollId)).resolves.toMatchObject({ id: longPollId });
     await expect(
@@ -240,195 +119,238 @@ describe("state poll store", () => {
     ).resolves.toBeNull();
   });
 
-  it("serializes concurrent votes for the same poll", async () => {
-    const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-msteams-polls-"));
-    const store = createMSTeamsPollStoreState({ stateDir });
-    await store.createPoll({
-      id: "poll-race",
-      question: "Pick",
-      options: ["A", "B"],
-      maxSelections: 1,
-      createdAt: new Date().toISOString(),
-      votes: {},
+  it("isolates poll metadata and vote buckets between accounts", async () => {
+    const defaultStore = createMSTeamsPollStoreState();
+    const supportStore = createMSTeamsPollStoreState({ accountId: "support" });
+    await defaultStore.createPoll(poll({ question: "Default?" }));
+    await defaultStore.recordVote({ pollId: "poll-1", voterId: "shared", selections: ["0"] });
+    expect(await supportStore.getPoll("poll-1")).toBeNull();
+    await supportStore.createPoll(poll({ question: "Support?" }));
+    await supportStore.recordVote({ pollId: "poll-1", voterId: "shared", selections: ["1"] });
+    await supportStore.recordVote({ pollId: "poll-1", voterId: "new-user", selections: ["1"] });
+    await closeOpenClawStateDatabaseAsync();
+    resetPluginStateStoreForTests();
+    for (const [accountId, question, votes] of [
+      ["default", "Default?", { shared: ["0"] }],
+      ["support", "Support?", { shared: ["1"], "new-user": ["1"] }],
+    ] as const) {
+      expect(await createMSTeamsPollStoreState({ accountId }).getPoll("poll-1")).toMatchObject({
+        question,
+      });
+      expect(await storedVotes("poll-1", accountId)).toEqual(votes);
+    }
+  });
+
+  it("preserves a first vote across publication and disposes only the rejected poll", async () => {
+    const store = createMSTeamsPollStoreState();
+    const conversationId = "fixture-room";
+    for (const id of ["accepted", "rejected"]) {
+      await store.createPoll(poll({ id, conversationId }), { pendingPublication: true });
+      expect(await store.recordVote({ pollId: id, voterId: "first", selections: ["0"] })).toBe(
+        true,
+      );
+    }
+    const firstVoteAt = (await store.getPoll("accepted"))?.updatedAt;
+    expect(firstVoteAt).toEqual(expect.any(String));
+    await store.setPollMessageId("accepted", "activity-id");
+    await store.discardPoll("rejected");
+    await closeOpenClawStateDatabaseAsync();
+    resetPluginStateStoreForTests();
+
+    const reopened = createMSTeamsPollStoreState();
+    expect(await reopened.getPoll("accepted")).toMatchObject({
+      conversationId,
+      messageId: "activity-id",
+      updatedAt: firstVoteAt,
     });
+    expect(await storedVotes("accepted")).toEqual({ first: ["0"] });
+    expect(await reopened.getPoll("rejected")).toBeNull();
+    expect(await storedVotes("rejected")).toEqual({});
+  });
+
+  it("serializes concurrent votes for the same poll", async () => {
+    const store = createMSTeamsPollStoreState();
+    await store.createPoll(poll({ id: "poll-race" }));
 
     await Promise.all([
       store.recordVote({ pollId: "poll-race", voterId: "user-a", selections: ["0"] }),
       store.recordVote({ pollId: "poll-race", voterId: "user-b", selections: ["1"] }),
     ]);
 
-    await expect(store.getPoll("poll-race")).resolves.toMatchObject({
-      votes: {
-        "user-a": ["0"],
-        "user-b": ["1"],
-      },
+    await expect(storedVotes("poll-race")).resolves.toEqual({
+      "user-a": ["0"],
+      "user-b": ["1"],
     });
   });
 
   it("keeps large vote maps split across bounded rows", async () => {
-    const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-msteams-polls-"));
-    const store = createMSTeamsPollStoreState({ stateDir });
-    const votes = Object.fromEntries(
-      Array.from({ length: 500 }, (_, index) => [
-        `user-${String(index).padStart(4, "0")}-${"x".repeat(160)}`,
-        ["0"],
-      ]),
-    );
-
-    await store.createPoll({
-      id: "poll-large",
-      question: "Pick",
-      options: ["A", "B"],
-      maxSelections: 1,
-      createdAt: new Date().toISOString(),
-      votes,
-    });
+    const store = createMSTeamsPollStoreState();
+    await store.createPoll(poll({ id: "poll-large" }));
+    for (let index = 0; index < 500; index++) {
+      const voterId = `user-${String(index).padStart(4, "0")}-${"x".repeat(160)}`;
+      await store.recordVote({ pollId: "poll-large", voterId, selections: ["0"] });
+    }
     await store.recordVote({ pollId: "poll-large", voterId: "user-new", selections: ["1"] });
 
-    const stored = await store.getPoll("poll-large");
-    expect(Object.keys(stored?.votes ?? {})).toHaveLength(501);
-    expect(stored?.votes["user-new"]).toEqual(["1"]);
+    const stored = await storedVotes("poll-large");
+    expect(Object.keys(stored)).toHaveLength(501);
+    expect(stored["user-new"]).toEqual(["1"]);
   });
 
-  it("deletes vote buckets when pruning over the poll cap", async () => {
-    const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-msteams-polls-"));
-    const env = { ...process.env, OPENCLAW_STATE_DIR: stateDir };
-    const metadataStore = createPluginStateKeyedStoreForTests<Omit<MSTeamsPoll, "votes">>(
-      "msteams",
-      {
-        namespace: "polls",
-        maxEntries: 2000,
-        env,
-      },
-    );
-    const voteBucketStore = createPluginStateKeyedStoreForTests<{
-      pollId: string;
-      bucket: string;
-      votes: Record<string, string[]>;
-      updatedAt: string;
-    }>("msteams", {
-      namespace: "poll-vote-buckets",
-      maxEntries: 32_032,
-      env,
-    });
-    const pollStateKey = (pollId: string) =>
-      crypto.createHash("sha256").update(pollId).digest("hex");
-    const voteBucket = (pollId: string, voterId: string) => {
-      const hash = crypto
-        .createHash("sha256")
-        .update(pollId)
-        .update("\0")
-        .update(voterId)
-        .digest("hex");
-      return String(Number.parseInt(hash.slice(0, 8), 16) % 32).padStart(4, "0");
-    };
+  it("bounds vote bucket scans while pruning 1003 existing polls", async () => {
+    const expired = ["poll-expired-a", "poll-expired-b"];
+    const removed = ["poll-old", ...Array.from({ length: 4 }, (_, i) => `poll-existing-${i}`)];
+    const metadataStore = pluginStore<Pick<Poll, "id" | "createdAt">>("polls", 2000);
+    const voteBucketStore = pluginStore<{ pollId: string }>("poll-vote-buckets", 32_032);
     const baseMs = Date.now() - 60_000;
     const oldPollId = "poll-old";
 
     for (const [index, id] of [
       oldPollId,
-      ...Array.from({ length: 999 }, (_, entryIndex) => `poll-existing-${entryIndex}`),
+      ...Array.from({ length: 1003 }, (_, entryIndex) => `poll-existing-${entryIndex}`),
     ].entries()) {
       await metadataStore.register(pollStateKey(id), {
         id,
-        question: "Pick",
-        options: ["A", "B"],
-        maxSelections: 1,
         createdAt: new Date(baseMs + index).toISOString(),
       });
     }
-    const oldBucket = voteBucket(oldPollId, "user-old");
-    await voteBucketStore.register(`${pollStateKey(oldPollId)}:${oldBucket}`, {
-      pollId: oldPollId,
-      bucket: oldBucket,
-      votes: { "user-old": ["0"] },
-      updatedAt: new Date(baseMs).toISOString(),
-    });
-
-    const store = createMSTeamsPollStoreState({ env });
-    await store.createPoll({
-      id: "poll-new",
-      question: "New?",
-      options: ["A", "B"],
-      maxSelections: 1,
-      createdAt: new Date(baseMs + 2_000_000).toISOString(),
-      votes: { "user-new": ["1"] },
-    });
-
-    await expect(store.getPoll(oldPollId)).resolves.toBeNull();
-    const buckets = await voteBucketStore.entries();
-    expect(buckets.some((row) => row.value.pollId === oldPollId)).toBe(false);
-    expect(buckets.some((row) => row.value.pollId === "poll-new")).toBe(true);
-  });
-});
-
-describe("memory poll store", () => {
-  it("reads seeded polls back, updates timestamps, and returns null for missing polls", async () => {
-    const store = createMemoryPollStore([
-      {
-        id: "poll-1",
-        question: "Pick one",
-        options: ["A", "B"],
-        maxSelections: 1,
-        votes: {},
-        createdAt: "2026-03-22T00:00:00.000Z",
-        updatedAt: "2026-03-22T00:00:00.000Z",
-      },
-    ]);
-
-    await expect(store.getPoll("poll-1")).resolves.toEqual({
-      id: "poll-1",
-      question: "Pick one",
-      options: ["A", "B"],
-      maxSelections: 1,
-      votes: {},
-      createdAt: "2026-03-22T00:00:00.000Z",
-      updatedAt: "2026-03-22T00:00:00.000Z",
-    });
-
-    const originalUpdatedAt = "2026-03-22T00:00:00.000Z";
-    const result = await store.recordVote({
-      pollId: "poll-1",
-      voterId: "user-1",
-      selections: ["1", "0", "missing"],
-    });
-
-    expect(result?.votes["user-1"]).toEqual(["1"]);
-    expect(result?.updatedAt).not.toBe(originalUpdatedAt);
-
-    await store.createPoll({
-      id: "poll-2",
-      question: "Pick many",
-      options: ["X", "Y"],
-      maxSelections: 2,
-      votes: {},
-      createdAt: "2026-03-22T00:00:00.000Z",
-      updatedAt: "2026-03-22T00:00:00.000Z",
-    });
-
-    const updatedPoll = await store.recordVote({
-      pollId: "poll-2",
-      voterId: "user-2",
-      selections: ["1", "0", "1"],
-    });
-    if (!updatedPoll?.updatedAt) {
-      throw new Error("expected updated poll timestamp after recordVote");
+    for (const id of expired) {
+      await metadataStore.register(pollStateKey(id), {
+        id,
+        createdAt: new Date(baseMs - 31 * 24 * 60 * 60 * 1000).toISOString(),
+      });
+      await voteBucketStore.register(`${pollStateKey(id)}:0000`, { pollId: id });
     }
-    const { updatedAt, ...stableUpdatedPoll } = updatedPoll;
-    expect(typeof updatedAt).toBe("string");
-    expect(stableUpdatedPoll).toEqual({
-      id: "poll-2",
-      question: "Pick many",
-      options: ["X", "Y"],
-      maxSelections: 2,
-      votes: {
-        "user-2": ["1", "0"],
-      },
-      createdAt: "2026-03-22T00:00:00.000Z",
-    });
+    await voteBucketStore.register(`${pollStateKey(oldPollId)}:0002`, { pollId: oldPollId });
 
-    await expect(
-      store.recordVote({ pollId: "missing", voterId: "nobody", selections: ["x"] }),
-    ).resolves.toBeNull();
+    let bucketScans = 0;
+    // oxlint-disable-next-line typescript/unbound-method -- Preserve the native statement receiver below.
+    const iterate = StatementSync.prototype.iterate;
+    const iterateSpy = vi.spyOn(StatementSync.prototype, "iterate").mockImplementation(function (
+      this: StatementSync,
+      ...bindings
+    ) {
+      if (
+        /^select\b.*\bfrom "plugin_state_entries"/iu.test(this.sourceSQL) &&
+        this.sourceSQL.includes('"value_json"') &&
+        !this.sourceSQL.includes('"entry_key" =') &&
+        bindings.includes("poll-vote-buckets")
+      ) {
+        bucketScans += 1;
+      }
+      return iterate.call(this, ...bindings);
+    });
+    const store = createMSTeamsPollStoreState();
+    try {
+      await store.createPoll(
+        poll({
+          id: "poll-new",
+          createdAt: new Date(baseMs + 2_000_000).toISOString(),
+        }),
+      );
+    } finally {
+      iterateSpy.mockRestore();
+    }
+    await store.recordVote({ pollId: "poll-new", voterId: "user-new", selections: ["1"] });
+    expect(bucketScans).toBeLessThanOrEqual(2);
+    expect(await metadataStore.entries()).toHaveLength(1000);
+    for (const id of [...expired, ...removed]) {
+      await expect(store.getPoll(id)).resolves.toBeNull();
+    }
+    const buckets = await voteBucketStore.entries();
+    expect(buckets.map((row) => row.value.pollId)).toEqual(["poll-new"]);
   });
+  it.each(["delete", "null value", "invalid JSON"])(
+    "preserves partial cleanup before a bucket %s failure",
+    async (failure) => {
+      const metadata = pluginStore<unknown>("polls", 2000);
+      const buckets = pluginStore<unknown>("poll-vote-buckets", 32_032);
+      setMSTeamsRuntime({
+        ...msteamsRuntimeStub,
+        state: {
+          ...msteamsRuntimeStub.state,
+          openKeyedStore: <T>(options: OpenAsyncKeyedStoreOptions) => {
+            const backing = msteamsRuntimeStub.state.openKeyedStore<T>(options);
+            if (options.namespace !== "polls") {
+              return backing;
+            }
+            return {
+              ...backing,
+              async delete(...args: Parameters<typeof backing.delete>) {
+                const deleted = await backing.delete(...args);
+                if (args[0] === "expired-a" && failure !== "delete") {
+                  await closeOpenClawStateDatabaseAsync();
+                }
+                return deleted;
+              },
+            };
+          },
+        },
+      });
+      const store = createMSTeamsPollStoreState();
+      await store.createPoll(poll({ id: "new", question: "Pick" }));
+      const expiredAt = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+      for (const id of ["expired-a", "expired-b"]) {
+        await metadata.register(id, { id, createdAt: expiredAt });
+      }
+      for (const key of ["first", "failing", "later"]) {
+        await buckets.register(key, {
+          pollId: key === "later" ? "expired-b" : "expired-a",
+        });
+      }
+      const database = new DatabaseSync(path.join(stateDir, "state", "openclaw.sqlite"));
+      try {
+        database.exec(`
+          UPDATE plugin_state_entries SET created_at = CASE entry_key
+            WHEN 'first' THEN 1 WHEN 'failing' THEN 2 ELSE 3 END
+          WHERE plugin_id = 'msteams' AND namespace = 'poll-vote-buckets';
+        `);
+        database.exec(
+          failure === "delete"
+            ? `
+          CREATE TRIGGER fail_bucket_delete BEFORE DELETE ON plugin_state_entries
+          WHEN OLD.plugin_id = 'msteams' AND OLD.namespace = 'poll-vote-buckets'
+            AND OLD.entry_key = 'failing'
+          BEGIN SELECT RAISE(ABORT, 'bucket deletion failed'); END;
+        `
+            : `
+          CREATE TRIGGER corrupt_bucket AFTER DELETE ON plugin_state_entries
+          WHEN OLD.plugin_id = 'msteams' AND OLD.namespace = 'polls'
+            AND OLD.entry_key = 'expired-a'
+          BEGIN UPDATE plugin_state_entries SET value_json = '${failure === "null value" ? "null" : "{"}'
+            WHERE plugin_id = 'msteams' AND namespace = 'poll-vote-buckets'
+              AND entry_key = 'failing'; END;
+        `,
+        );
+        await closeOpenClawStateDatabaseAsync();
+        await expect(
+          store.recordVote({ pollId: "new", voterId: "voter", selections: ["1"] }),
+        ).rejects.toThrow(
+          failure === "null value"
+            ? TypeError
+            : failure === "invalid JSON"
+              ? "Plugin state entry contains corrupt JSON."
+              : "Failed to delete plugin state entry.",
+        );
+        const newPollKey = pollStateKey("new");
+        const remaining = database
+          .prepare(
+            "SELECT namespace, entry_key FROM plugin_state_entries WHERE plugin_id = 'msteams' ORDER BY namespace, entry_key",
+          )
+          .all();
+        expect(remaining).toEqual([
+          { namespace: "poll-vote-buckets", entry_key: `${newPollKey}:0008` },
+          { namespace: "poll-vote-buckets", entry_key: "failing" },
+          ...(failure === "invalid JSON"
+            ? [{ namespace: "poll-vote-buckets", entry_key: "first" }]
+            : []),
+          { namespace: "poll-vote-buckets", entry_key: "later" },
+          { namespace: "polls", entry_key: newPollKey },
+          { namespace: "polls", entry_key: "expired-b" },
+        ]);
+      } finally {
+        database.close();
+      }
+    },
+  );
 });

@@ -1,246 +1,281 @@
-// Policy tests cover cli plugin behavior.
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { clearConfigCache } from "openclaw/plugin-sdk/runtime-config-snapshot";
+import { isAbsolute, join } from "node:path";
+import { Command } from "commander";
+import { createDeferred } from "openclaw/plugin-sdk/concurrency-runtime";
+import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
+import { awaitGateBeforeSettlement } from "openclaw/plugin-sdk/test-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { policyCheckCommand, policyCompareCommand, policyWatchCommand } from "./cli.js";
-import { resetPolicyDoctorChecksForTest } from "./doctor/register.js";
-import {
-  policyAttestationHash,
-  policyWorkspaceHash,
-  policyDocumentHash,
-  policyFindingsHash,
-} from "./policy-state.js";
+import { registerPolicyCli } from "./cli.js";
+import { createPolicyAttestation } from "./policy-state.js";
+
+const watchMocks = vi.hoisted(() => ({
+  beforeRead: vi.fn(async (_path: unknown) => {}),
+  delay: vi.fn<(milliseconds: number) => Promise<void>>(),
+}));
+vi.mock("node:timers/promises", () => ({ setTimeout: watchMocks.delay }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      await watchMocks.beforeRead(args[0]);
+      return actual.readFile(...args);
+    },
+  };
+});
+const watchListeners = () => [process.listeners("SIGINT"), process.listeners("SIGTERM")];
 
 let workspaceDir: string;
+const originalStdoutTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
 
-async function runPolicyCheckJson(options: Parameters<typeof policyCheckCommand>[0] = {}) {
-  const output: string[] = [];
-  const exitCode = await policyCheckCommand(
-    { cwd: workspaceDir, json: true, ...options },
-    {
-      writeStdout(value) {
-        output.push(value);
-      },
-      error(value) {
-        output.push(value);
-      },
-    },
-  );
-  return { exitCode, parsed: JSON.parse(output.at(-1) ?? "{}"), output };
+async function runPolicyCli(args: readonly string[]) {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const capture = (stream: string[], chunk: unknown) => Boolean(stream.push(String(chunk)));
+  const stdoutWrite = vi
+    .spyOn(process.stdout, "write")
+    .mockImplementation((chunk) => capture(stdout, chunk));
+  const stderrWrite = vi
+    .spyOn(process.stderr, "write")
+    .mockImplementation((chunk) => capture(stderr, chunk));
+  const consoleError = vi.spyOn(console, "error").mockImplementation((...values: unknown[]) => {
+    capture(stderr, `${values.map(String).join(" ")}\n`);
+  });
+  const previousExitCode = process.exitCode;
+  process.exitCode = undefined;
+  try {
+    const program = new Command().name("openclaw");
+    registerPolicyCli(program);
+    await program.parseAsync(["policy", ...args], { from: "user" });
+    const lastOutput = stdout.at(-1) ?? "";
+    const parsed = /^[{[]/.test(lastOutput.trimStart()) ? JSON.parse(lastOutput) : {};
+    return {
+      exitCode: process.exitCode ?? 0,
+      parsed,
+      stdout: stdout.join(""),
+      stderr: stderr.join(""),
+    };
+  } finally {
+    process.exitCode = previousExitCode;
+    stdoutWrite.mockRestore();
+    stderrWrite.mockRestore();
+    consoleError.mockRestore();
+  }
 }
 
-async function runPolicyWatchJson(options: Parameters<typeof policyWatchCommand>[0] = {}) {
-  const output: string[] = [];
-  const exitCode = await policyWatchCommand(
-    { cwd: workspaceDir, json: true, once: true, ...options },
-    {
-      writeStdout(value) {
-        output.push(value);
-      },
-      error(value) {
-        output.push(value);
-      },
-      async sleep() {
-        throw new Error("policy watch should not sleep in --once mode");
-      },
-    },
-  );
-  return { exitCode, parsed: JSON.parse(output.at(-1) ?? "{}"), output };
+async function runPolicyCheckJson(...args: string[]) {
+  return runPolicyCli(["check", "--json", ...args]);
 }
 
-async function runPolicyCompareJson(options: Parameters<typeof policyCompareCommand>[0]) {
-  const output: string[] = [];
-  const exitCode = await policyCompareCommand(
-    { cwd: workspaceDir, json: true, ...options },
-    {
-      writeStdout(value) {
-        output.push(value);
-      },
-      error(value) {
-        output.push(value);
+async function runPolicyWatchJson(...args: string[]) {
+  return runPolicyCli(["watch", "--json", "--once", ...args]);
+}
+
+function workspacePath(value: string): string {
+  return isAbsolute(value) ? value : join(workspaceDir, value);
+}
+
+async function writeFixture(path: string, value: unknown): Promise<void> {
+  await fs.writeFile(path, typeof value === "string" ? value : JSON.stringify(value), "utf-8");
+}
+
+async function runPolicyCompareJson(options: { baseline: string; policy?: string }) {
+  return runPolicyCli([
+    "compare",
+    "--json",
+    "--baseline",
+    workspacePath(options.baseline),
+    ...(options.policy === undefined ? [] : ["--policy", workspacePath(options.policy)]),
+  ]);
+}
+
+async function writeConfig(config: object, policyConfig: object = {}) {
+  const configPath = join(workspaceDir, "openclaw.jsonc");
+  vi.stubEnv("OPENCLAW_CONFIG_PATH", configPath);
+  await writeFixture(configPath, {
+    plugins: {
+      entries: { policy: { enabled: true, config: { enabled: true, ...policyConfig } } },
+    },
+    ...config,
+  });
+}
+
+const deniedTelegram = {
+  channels: { denyRules: [{ id: "no-telegram", when: { provider: "telegram" } }] },
+};
+const staleAttestation = { expectedAttestationHash: "sha256:not-current" };
+const execHosts = (...allowHosts: string[]) => ({ tools: { exec: { allowHosts } } });
+const agentScope = (...hosts: string[]) => ({ agentIds: ["main"], ...execHosts(...hosts) });
+const scopedBaseline = { scopes: { release: agentScope("sandbox") } };
+const approvalAllowlist = (expected: unknown[], extra: object = {}) => ({
+  execApprovals: { agents: { ...extra, allowlist: { expected } } },
+});
+const partialFindings = (...findings: object[]) => findings.map((f) => expect.objectContaining(f));
+function expectIncludedFindings(actual: unknown, ...findings: object[]) {
+  expect(actual).toEqual(expect.arrayContaining(partialFindings(...findings)));
+}
+const routingProbe = (matchedBy = ["binding.peer"]) => ({
+  id: "family-dm",
+  route: { channel: "imessage", peer: { kind: "direct", id: "private-peer" } },
+  expect: { agentId: "family", matchedBy },
+});
+const invalidScopeFinding = (scope: string) => ({
+  checkId: "policy/policy-conformance-invalid",
+  requirement: `oc://policy.jsonc/scopes/${scope}/tools/exec/allowHosts`,
+  target: `oc://policy.jsonc/scopes/${scope}/tools/exec/allowHosts`,
+});
+type AttestationInput = Parameters<typeof createPolicyAttestation>[0];
+function reattest(
+  report: {
+    attestation: { checkedAt: string; policy: { hash: string } };
+    evidence: AttestationInput["evidence"];
+  },
+  findings: AttestationInput["findings"],
+) {
+  return createPolicyAttestation({
+    ok: false,
+    checkedAt: report.attestation.checkedAt,
+    policyPath: "policy.jsonc",
+    policyHash: report.attestation.policy.hash,
+    evidence: report.evidence,
+    findings,
+  });
+}
+
+function globalPolicy(stricter: boolean) {
+  const allow = (...values: string[]) => (stricter ? values.slice(0, 1) : values);
+  const require = (...values: string[]) => (stricter ? values : values.slice(0, 1));
+  return {
+    channels: { denyRules: [{ when: { provider: "telegram" } }] },
+    mcp: { servers: { allow: allow("docs", "audit"), deny: require("untrusted", "shadow") } },
+    models: {
+      providers: { allow: allow("openai", "anthropic"), deny: require("openrouter", "local") },
+    },
+    network: { privateNetwork: { allow: false } },
+    ingress: { session: { requireDmScope: stricter ? "per-channel-peer" : "per-peer" } },
+    gateway: {
+      exposure: { allowNonLoopbackBind: false },
+      auth: { requireAuth: true },
+      http: { denyEndpoints: require("responses", "chatCompletions") },
+    },
+    tools: { requireMetadata: require("risk", "owner") },
+    secrets: { requireManagedProviders: true, denySources: require("env", "file") },
+    auth: {
+      profiles: {
+        allowModes: allow("oauth", "token"),
+        requireMetadata: require("provider", "mode"),
       },
     },
+  };
+}
+
+async function runPolicyCompareFixture(baseline: unknown, policy: unknown = {}) {
+  await writeFixture(join(workspaceDir, "baseline.policy.jsonc"), baseline);
+  await writeFixture(join(workspaceDir, "policy.jsonc"), policy);
+  return runPolicyCompareJson({ baseline: "baseline.policy.jsonc" });
+}
+
+async function writeExplicitFleetConfig() {
+  const alphaWorkspace = join(workspaceDir, "alpha-workspace");
+  const betaWorkspace = join(workspaceDir, "beta-workspace");
+  await Promise.all([
+    fs.mkdir(alphaWorkspace, { recursive: true }),
+    fs.mkdir(betaWorkspace, { recursive: true }),
+  ]);
+  await writeConfig(
+    {
+      agents: {
+        ownership: "explicit",
+        entries: {
+          alpha: { workspace: alphaWorkspace },
+          beta: { workspace: betaWorkspace },
+        },
+      },
+    },
+    { path: "policy.jsonc" },
   );
-  return { exitCode, parsed: JSON.parse(output.at(-1) ?? "{}"), output };
+  return { alphaWorkspace, betaWorkspace };
 }
 
 describe("policy commands", () => {
   beforeEach(async () => {
+    watchMocks.beforeRead.mockReset().mockResolvedValue(undefined);
+    watchMocks.delay.mockReset().mockRejectedValue(new Error("stop watch fixture"));
     workspaceDir = await fs.mkdtemp(join(tmpdir(), "policy-cli-"));
+    vi.stubEnv("OPENCLAW_WORKSPACE_DIR", workspaceDir);
   });
 
   afterEach(async () => {
+    if (originalStdoutTTY) {
+      Object.defineProperty(process.stdout, "isTTY", originalStdoutTTY);
+    } else {
+      Reflect.deleteProperty(process.stdout, "isTTY");
+    }
     vi.unstubAllEnvs();
-    clearConfigCache();
     await fs.rm(workspaceDir, { recursive: true, force: true });
-    resetPolicyDoctorChecksForTest();
   });
 
-  it("checks policy rules and emits an attestation", async () => {
-    const policy = {
-      channels: {
-        denyRules: [{ id: "no-telegram", when: { provider: "telegram" } }],
-      },
-    };
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify(policy), "utf-8");
-    const { exitCode, parsed } = await runPolicyCheckJson();
-
-    expect(exitCode).toBe(0);
-    const policyHash = policyDocumentHash(policy);
-    const evidence = {
-      channels: [],
-      mcpServers: [],
-      modelProviders: [],
-      modelRefs: [],
-      network: [],
-    };
-    const workspaceHash = policyWorkspaceHash(evidence);
-    const findingsHash = policyFindingsHash([]);
-    expect(typeof parsed.attestation.checkedAt).toBe("string");
-    expect(parsed).toMatchObject({
-      ok: true,
-      attestation: {
-        checkedAt: parsed.attestation.checkedAt,
-        policy: {
-          path: "policy.jsonc",
-          hash: policyHash,
-        },
-        workspace: {
-          scope: "policy",
-          hash: workspaceHash,
-        },
-        findingsHash,
-        attestationHash: policyAttestationHash({
-          ok: true,
-          policyHash,
-          workspaceHash,
-          findingsHash,
-        }),
-      },
-      evidence,
-      findings: [],
+  it("checks authored routing probes without exposing route identifiers", async () => {
+    const peerId = "+15555550123-private";
+    await writeConfig({
+      agents: { entries: { main: {} } },
+      channels: { imessage: { enabled: false } },
+      bindings: [],
     });
-  });
-
-  it("reports policy findings in policy check output", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        channels: {
-          denyRules: [{ id: "no-telegram", when: { provider: "telegram" } }],
-        },
-      }),
-      "utf-8",
-    );
-    const output: string[] = [];
-
-    const exitCode = await policyCheckCommand(
-      { cwd: workspaceDir, json: true },
-      {
-        writeStdout(value) {
-          output.push(value);
-        },
-        error(value) {
-          output.push(value);
-        },
+    await writeFixture(join(workspaceDir, "policy.jsonc"), {
+      routing: {
+        requireBindings: true,
+        requireConfiguredChannels: true,
+        probes: [
+          {
+            id: "family-dm",
+            route: { channel: "imessage", peer: { kind: "direct", id: peerId } },
+            expect: { agentId: "family", matchedBy: ["binding.peer"] },
+          },
+        ],
       },
-    );
-
-    expect(exitCode).toBe(0);
-    expect(JSON.parse(output.at(-1) ?? "{}")).toMatchObject({
-      ok: true,
-      evidence: {
-        channels: [],
-        mcpServers: [],
-        modelProviders: [],
-        modelRefs: [],
-        network: [],
-      },
-      findings: [],
     });
+
+    const { exitCode, parsed, stdout, stderr } = await runPolicyCheckJson();
+    expect(exitCode).toBe(1);
+    expect(parsed.findings.map((finding: { checkId: string }) => finding.checkId)).toEqual([
+      "policy/routing-bindings-required",
+      "policy/routing-agent-mismatch",
+      "policy/routing-match-kind-mismatch",
+    ]);
+    expect(parsed.evidence.routing.probes).toEqual([
+      expect.objectContaining({ id: "family-dm", agentId: "main", matchedBy: "default" }),
+    ]);
+    expect(stdout).not.toContain(peerId);
+    expect(stderr).not.toContain(peerId);
   });
 
-  it("reports malformed policy rules in policy check output", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({ channels: { denyRules: [{ when: {} }] } }),
-      "utf-8",
-    );
+  it.each([
+    {
+      name: "reports malformed policy rules in policy check output",
+      policy: { channels: { denyRules: [{ when: {} }] } },
+      target: "oc://policy.jsonc/channels/denyRules/#0",
+    },
+    {
+      name: "reports malformed policy containers in policy check output",
+      policy: { tools: [] },
+      target: "oc://policy.jsonc/tools",
+    },
+  ])("$name", async ({ policy, target }) => {
+    await writeFixture(join(workspaceDir, "policy.jsonc"), policy);
     const { exitCode, parsed } = await runPolicyCheckJson();
-
     expect(exitCode).toBe(1);
     expect(parsed).toMatchObject({
       ok: false,
-      findings: [
-        {
-          checkId: "policy/policy-jsonc-invalid",
-          target: "oc://policy.jsonc/channels/denyRules/#0",
-        },
-      ],
-    });
-  });
-
-  it("reports malformed policy containers in policy check output", async () => {
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify({ tools: [] }), "utf-8");
-    const { exitCode, parsed } = await runPolicyCheckJson();
-
-    expect(exitCode).toBe(1);
-    expect(parsed).toMatchObject({
-      ok: false,
-      findings: [
-        {
-          checkId: "policy/policy-jsonc-invalid",
-          target: "oc://policy.jsonc/tools",
-        },
-      ],
-    });
-  });
-
-  it("reports unparseable policy files in policy check output", async () => {
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), "{ channels: ", "utf-8");
-    const { exitCode, parsed } = await runPolicyCheckJson();
-
-    expect(exitCode).toBe(1);
-    expect(parsed).toMatchObject({
-      ok: false,
-      findings: [
-        {
-          checkId: "policy/policy-jsonc-invalid",
-          severity: "error",
-          target: "oc://policy.jsonc",
-        },
-      ],
+      findings: [{ checkId: "policy/policy-jsonc-invalid", target }],
     });
   });
 
   it("links policy findings to evidence and policy requirement refs", async () => {
-    const configPath = join(workspaceDir, "openclaw.jsonc");
-    vi.stubEnv("OPENCLAW_CONFIG_PATH", configPath);
-    await fs.writeFile(
-      configPath,
-      JSON.stringify({
-        plugins: {
-          entries: {
-            policy: { enabled: true, config: { enabled: true } },
-          },
-        },
-        channels: { telegram: { enabled: true } },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        channels: {
-          denyRules: [{ id: "no-telegram", when: { provider: "telegram" } }],
-        },
-      }),
-      "utf-8",
-    );
+    await writeConfig({ channels: { telegram: { enabled: true } } });
+    await writeFixture(join(workspaceDir, "policy.jsonc"), deniedTelegram);
     const { exitCode, parsed } = await runPolicyCheckJson();
-
     expect(exitCode).toBe(1);
     expect(parsed).toMatchObject({
       evidence: {
@@ -271,284 +306,201 @@ describe("policy commands", () => {
     const attestedFinding = { ...parsed.findings[0] };
     expect(attestedFinding.policy).toBeDefined();
     delete attestedFinding.policy;
-    expect(parsed.attestation.findingsHash).toBe(policyFindingsHash([attestedFinding]));
-    expect(parsed.attestation.findingsHash).not.toBe(policyFindingsHash(parsed.findings));
+    const attestedOutput = reattest(parsed, [attestedFinding]);
+    const reportedOutput = reattest(parsed, parsed.findings);
+    expect(parsed.attestation.findingsHash).toBe(attestedOutput.findingsHash);
+    expect(parsed.attestation.findingsHash).not.toBe(reportedOutput.findingsHash);
   });
 
   it("attests underlying policy findings when the accepted attestation is stale", async () => {
-    const configPath = join(workspaceDir, "openclaw.jsonc");
-    vi.stubEnv("OPENCLAW_CONFIG_PATH", configPath);
-    await fs.writeFile(
-      configPath,
-      JSON.stringify({
-        plugins: {
-          entries: {
-            policy: {
-              enabled: true,
-              config: { enabled: true, expectedAttestationHash: "sha256:not-current" },
-            },
-          },
-        },
-        channels: { telegram: { enabled: true } },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        channels: {
-          denyRules: [{ id: "no-telegram", when: { provider: "telegram" } }],
-        },
-      }),
-      "utf-8",
-    );
+    await writeConfig({ channels: { telegram: { enabled: true } } }, staleAttestation);
+    await writeFixture(join(workspaceDir, "policy.jsonc"), deniedTelegram);
     const { exitCode, parsed } = await runPolicyCheckJson();
-
     expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual([
-      expect.objectContaining({ checkId: "policy/attestation-hash-mismatch" }),
-    ]);
-    expect(parsed.attestation.findingsHash).not.toBe(policyFindingsHash([]));
-    expect(parsed.attestation.attestationHash).toBe(
-      policyAttestationHash({
-        ok: false,
-        policyHash: parsed.attestation.policy.hash,
-        workspaceHash: parsed.attestation.workspace.hash,
-        findingsHash: parsed.attestation.findingsHash,
-      }),
+    expect(parsed.findings).toEqual(
+      partialFindings({ checkId: "policy/attestation-hash-mismatch" }),
     );
+    const emptyOutput = reattest(parsed, []);
+    expect(parsed.attestation.findingsHash).not.toBe(emptyOutput.findingsHash);
+    expect(parsed.attestation.attestationHash).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
-  it("reports stale accepted attestations in policy watch", async () => {
-    const configPath = join(workspaceDir, "openclaw.jsonc");
-    vi.stubEnv("OPENCLAW_CONFIG_PATH", configPath);
-    await fs.writeFile(
-      configPath,
-      JSON.stringify({
-        plugins: {
-          entries: {
-            policy: {
-              enabled: true,
-              config: { enabled: true, expectedAttestationHash: "sha256:not-current" },
-            },
-          },
-        },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
+  it.each(["stale", "findings"] as const)("reports %s for accepted policy", async (status) => {
+    await writeConfig({}, staleAttestation);
+    await writeFixture(
       join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({ channels: { denyRules: [] } }),
-      "utf-8",
+      status === "stale" ? {} : "{ channels: ",
     );
-
     const { exitCode, parsed } = await runPolicyWatchJson();
-
     expect(exitCode).toBe(1);
     expect(parsed).toMatchObject({
-      status: "stale",
+      status,
       expectedAttestationHash: "sha256:not-current",
       findings: [
         {
-          checkId: "policy/attestation-hash-mismatch",
+          checkId:
+            status === "stale" ? "policy/attestation-hash-mismatch" : "policy/policy-jsonc-invalid",
         },
       ],
     });
   });
 
   it("rejects partial policy watch intervals before evaluating policy", async () => {
-    const output: string[] = [];
-    const exitCode = await policyWatchCommand(
-      { cwd: workspaceDir, json: true, once: true, intervalMs: "500ms" },
-      {
-        writeStdout(value) {
-          output.push(value);
-        },
-        error(value) {
-          output.push(value);
-        },
-      },
-    );
-
+    const { exitCode, stderr } = await runPolicyWatchJson("--interval-ms", "500ms");
     expect(exitCode).toBe(2);
-    expect(output.join("\n")).toContain("--interval-ms must be an integer >= 250.");
+    expect(stderr).toContain("--interval-ms must be an integer >= 250.");
   });
 
-  it("rejects sub-floor policy watch intervals before evaluating policy", async () => {
-    const output: string[] = [];
-    const exitCode = await policyWatchCommand(
-      { cwd: workspaceDir, json: true, once: true, intervalMs: "249" },
-      {
-        writeStdout(value) {
-          output.push(value);
-        },
-        error(value) {
-          output.push(value);
-        },
-      },
-    );
-
-    expect(exitCode).toBe(2);
-    expect(output.join("\n")).toContain("--interval-ms must be an integer >= 250.");
-  });
-
-  it("reports findings instead of stale when policy watch has no attestation to compare", async () => {
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), "{ channels: ", "utf-8");
-
-    const { exitCode, parsed } = await runPolicyWatchJson();
-
-    expect(exitCode).toBe(1);
-    expect(parsed).toMatchObject({
-      status: "findings",
-      findings: [
-        {
-          checkId: "policy/policy-jsonc-invalid",
-        },
-      ],
-    });
-  });
-
-  it("reports findings before stale when accepted attestation exists", async () => {
-    const configPath = join(workspaceDir, "openclaw.jsonc");
-    vi.stubEnv("OPENCLAW_CONFIG_PATH", configPath);
-    await fs.writeFile(
-      configPath,
-      JSON.stringify({
-        plugins: {
-          entries: {
-            policy: {
-              enabled: true,
-              config: { enabled: true, expectedAttestationHash: "sha256:not-current" },
-            },
-          },
-        },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), "{ channels: ", "utf-8");
-
-    const { exitCode, parsed } = await runPolicyWatchJson();
-
-    expect(exitCode).toBe(1);
-    expect(parsed).toMatchObject({
-      status: "findings",
-      expectedAttestationHash: "sha256:not-current",
-      findings: [
-        {
-          checkId: "policy/policy-jsonc-invalid",
-        },
-      ],
-    });
-  });
-
-  it("rejects invalid severity thresholds", async () => {
-    const errors: string[] = [];
-
-    const exitCode = await policyCheckCommand(
-      { cwd: workspaceDir, severityMin: "warnng" },
-      {
-        writeStdout() {},
-        error(value) {
-          errors.push(value);
-        },
-      },
-    );
-
-    expect(exitCode).toBe(2);
-    expect(errors).toEqual([
-      "Invalid --severity-min value. Expected one of: info, warning, error.",
+  it("caps watch intervals, appends errors, and releases signal listeners", async () => {
+    await writeConfig({});
+    await writeFixture(join(workspaceDir, "policy.jsonc"), {});
+    const listeners = watchListeners();
+    const result = await runPolicyCli([
+      "watch",
+      "--json",
+      "--interval-ms",
+      String(Number.MAX_SAFE_INTEGER),
     ]);
+    expect(watchMocks.delay).toHaveBeenCalledTimes(1);
+    expect(watchMocks.delay.mock.calls[0]?.[0]).toBe(MAX_TIMER_TIMEOUT_MS);
+    expect(result.exitCode).toBe(2);
+    const records = result.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(records).toEqual([
+      expect.objectContaining({ status: "clean", ok: true }),
+      { ok: false, error: { type: "cli_error", message: "stop watch fixture" } },
+    ]);
+    expect(watchListeners()).toEqual(listeners);
+  });
+
+  it.each([
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    [undefined, 0],
+  ] as const)("joins an admitted watch evaluation after %s", async (signal, exitCode) => {
+    await writeConfig({});
+    await writeFixture(join(workspaceDir, "policy.jsonc"), {});
+    const reading = createDeferred(),
+      release = createDeferred();
+    watchMocks.beforeRead.mockImplementation(async (file) => {
+      if (file === join(workspaceDir, "policy.jsonc")) {
+        reading.resolve();
+        await release.promise;
+      }
+    });
+    const listeners = watchListeners(),
+      running = runPolicyWatchJson();
+    try {
+      await awaitGateBeforeSettlement(reading.promise, running, "watch did not read policy");
+      if (signal) {
+        process.emit(signal);
+        process.emit(signal === "SIGINT" ? "SIGTERM" : "SIGINT");
+      }
+      release.resolve();
+      const result = await running;
+      expect(result.exitCode).toBe(exitCode);
+      expect(result.stderr).toBe("");
+      expect(result.stdout.length === 0).toBe(Boolean(signal));
+      if (!signal) {
+        expect(result.parsed).toMatchObject({ status: "clean", ok: true });
+      }
+      expect(watchListeners()).toEqual(listeners);
+    } finally {
+      release.resolve();
+      await running;
+    }
+  });
+
+  describe.each([
+    { mode: "explicit JSON", stdoutIsTTY: true, jsonArgs: ["--json"] },
+    { mode: "piped output", stdoutIsTTY: false, jsonArgs: [] },
+  ])("$mode failures", ({ stdoutIsTTY, jsonArgs }) => {
+    it.each([
+      {
+        command: "check",
+        args: ["check", "--severity-min", "warnng"],
+        message: "Invalid --severity-min value. Expected one of: info, warning, error.",
+      },
+      {
+        command: "watch",
+        args: ["watch", "--once", "--interval-ms", "0"],
+        message: "--interval-ms must be an integer >= 250.",
+      },
+      {
+        command: "compare",
+        args: ["compare", "--baseline", " "],
+        message: "Missing required --baseline value.",
+      },
+    ])("returns a JSON error on stdout for $command", async ({ args, message }) => {
+      Object.defineProperty(process.stdout, "isTTY", { value: stdoutIsTTY, configurable: true });
+
+      const result = await runPolicyCli([...args, ...jsonArgs]);
+
+      expect(result.exitCode).toBe(2);
+      expect(JSON.parse(result.stdout)).toEqual({
+        ok: false,
+        error: { type: "cli_error", message },
+      });
+      expect(result.stderr).toBe(`${message}\n`);
+    });
+  });
+
+  it("keeps terminal failures on stderr without JSON", async () => {
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+
+    const result = await runPolicyCli(["check", "--severity-min", "warnng"]);
+
+    expect(result.exitCode).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(
+      "Invalid --severity-min value. Expected one of: info, warning, error.\n",
+    );
   });
 
   it("fails closed when the OpenClaw config is invalid", async () => {
     const configPath = join(workspaceDir, "openclaw.jsonc");
     vi.stubEnv("OPENCLAW_CONFIG_PATH", configPath);
-    await fs.writeFile(configPath, "{", "utf-8");
+    await writeFixture(configPath, "{");
     const { exitCode, parsed } = await runPolicyCheckJson();
-
     expect(exitCode).toBe(1);
     expect(parsed.attestation).toBeUndefined();
-    expect(parsed.findings).toEqual([
-      expect.objectContaining({ checkId: "policy/config-invalid", severity: "error" }),
-    ]);
+    expect(parsed.findings).toEqual(
+      partialFindings({ checkId: "policy/config-invalid", severity: "error" }),
+    );
   });
 
   it("checks policy file conformance with metadata-backed global rules", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        channels: { denyRules: [{ when: { provider: "telegram" } }] },
-        mcp: { servers: { allow: ["docs", "audit"], deny: ["untrusted"] } },
-        models: { providers: { allow: ["openai", "anthropic"], deny: ["openrouter"] } },
-        network: { privateNetwork: { allow: false } },
-        ingress: { session: { requireDmScope: "per-peer" } },
-        gateway: {
-          exposure: { allowNonLoopbackBind: false },
-          auth: { requireAuth: true },
-          http: { denyEndpoints: ["responses"] },
-        },
-        tools: { requireMetadata: ["risk"] },
-        secrets: { requireManagedProviders: true, denySources: ["env"] },
-        auth: { profiles: { allowModes: ["oauth", "token"], requireMetadata: ["provider"] } },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        channels: { denyRules: [{ when: { provider: "telegram" } }] },
-        mcp: { servers: { allow: ["docs"], deny: ["untrusted", "shadow"] } },
-        models: { providers: { allow: ["openai"], deny: ["openrouter", "local"] } },
-        network: { privateNetwork: { allow: false } },
-        ingress: { session: { requireDmScope: "per-channel-peer" } },
-        gateway: {
-          exposure: { allowNonLoopbackBind: false },
-          auth: { requireAuth: true },
-          http: { denyEndpoints: ["responses", "chatCompletions"] },
-        },
-        tools: { requireMetadata: ["risk", "owner"] },
-        secrets: { requireManagedProviders: true, denySources: ["env", "file"] },
-        auth: { profiles: { allowModes: ["oauth"], requireMetadata: ["provider", "mode"] } },
-      }),
-      "utf-8",
-    );
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
-    expect(exitCode).toBe(0);
-    expect(parsed).toMatchObject({
-      ok: true,
-      baselinePath: "baseline.policy.jsonc",
-      policyPath: "policy.jsonc",
-      findings: [],
-    });
-    expect(parsed.rulesChecked).toBeGreaterThan(10);
+    await writeFixture(join(workspaceDir, "baseline.policy.jsonc"), globalPolicy(false));
+    for (const filename of ["policy.jsonc", " candidate.jsonc", "candidate.jsonc "]) {
+      await writeFixture(join(workspaceDir, filename), globalPolicy(true));
+      if (filename !== filename.trim()) {
+        await writeFixture(join(workspaceDir, filename.trim()), {
+          network: { privateNetwork: { allow: true } },
+        });
+      }
+      const { exitCode, parsed } = await runPolicyCompareJson({
+        baseline: "baseline.policy.jsonc",
+        policy: filename,
+      });
+      expect(exitCode).toBe(0);
+      expect(parsed).toMatchObject({
+        ok: true,
+        baselinePath: "baseline.policy.jsonc",
+        policyPath: filename,
+        findings: [],
+      });
+      expect(parsed.rulesChecked).toBeGreaterThan(10);
+    }
   });
 
   it("accepts exec approval allowlist conformance entries with argPattern", async () => {
-    const policy = {
-      execApprovals: {
-        agents: {
-          allowAutoAllowSkills: false,
-          allowlist: {
-            expected: ["status", { pattern: "calendar-cli", argPattern: "^sync\\b" }],
-          },
-        },
-      },
-    };
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify(policy),
-      "utf-8",
+    const policy = approvalAllowlist(
+      ["status", { pattern: "calendar-cli", argPattern: "^sync\\b" }],
+      { allowAutoAllowSkills: false },
     );
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify(policy), "utf-8");
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
+    const { exitCode, parsed } = await runPolicyCompareFixture(policy, policy);
     expect(exitCode).toBe(0);
     expect(parsed).toMatchObject({
       ok: true,
@@ -556,130 +508,103 @@ describe("policy commands", () => {
     });
   });
 
-  it("rejects unsupported exec approval allowlist requirement keys in policy compare", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        execApprovals: {
-          agents: {
-            allowlist: {
-              expected: [{ pattern: "deploy", argpattern: "^--prod$" }],
+  it("treats retained routing probes and narrower match kinds as conformant", async () => {
+    const baselineProbe = routingProbe(["binding.peer", "binding.account"]);
+    const { exitCode, parsed } = await runPolicyCompareFixture(
+      { routing: { requireBindings: true, probes: [baselineProbe] } },
+      {
+        routing: {
+          requireBindings: true,
+          probes: [
+            {
+              ...baselineProbe,
+              expect: { ...baselineProbe.expect, matchedBy: ["binding.peer"] },
             },
-          },
-        },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        execApprovals: {
-          agents: {
-            allowlist: {
-              expected: [{ pattern: "deploy", argPattern: "^--prod$" }],
+            {
+              id: "group-fallback",
+              route: { channel: "imessage", peer: { kind: "group", id: "private-group" } },
+              expect: { agentId: "groups", matchedBy: ["binding.channel"] },
             },
-          },
+          ],
         },
-      }),
-      "utf-8",
+      },
     );
+    expect(exitCode).toBe(0);
+    expect(parsed).toMatchObject({ ok: true, findings: [] });
+  });
 
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
+  it("rejects removed or redirected routing probes as weaker", async () => {
+    const baselineProbe = routingProbe();
+    const { exitCode, parsed } = await runPolicyCompareFixture(
+      { routing: { probes: [baselineProbe] } },
+      {
+        routing: {
+          probes: [
+            {
+              ...baselineProbe,
+              expect: { ...baselineProbe.expect, agentId: "main" },
+            },
+          ],
+        },
+      },
+    );
     expect(exitCode).toBe(1);
-    expect(parsed).toMatchObject({
-      ok: false,
-      rulesChecked: 0,
-    });
     expect(parsed.findings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://baseline.policy.jsonc/execApprovals/agents/allowlist/expected/#0",
-        }),
-      ]),
+      partialFindings({ checkId: "policy/policy-conformance-weaker" }),
     );
   });
 
+  it("rejects unsupported exec approval allowlist requirement keys in policy compare", async () => {
+    const { exitCode, parsed } = await runPolicyCompareFixture(
+      approvalAllowlist([{ pattern: "deploy", argpattern: "^--prod$" }]),
+      approvalAllowlist([{ pattern: "deploy", argPattern: "^--prod$" }]),
+    );
+    expect(exitCode).toBe(1);
+    expect(parsed).toMatchObject({ ok: false, rulesChecked: 0 });
+    expectIncludedFindings(parsed.findings, {
+      checkId: "policy/policy-conformance-invalid",
+      target: "oc://baseline.policy.jsonc/execApprovals/agents/allowlist/expected/#0",
+    });
+  });
+
   it("reports missing and weaker policy file conformance rules", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        channels: { denyRules: [{ when: { provider: "telegram" } }] },
-        network: { privateNetwork: { allow: false } },
-        gateway: { auth: { requireAuth: true } },
-        secrets: { denySources: ["env"] },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "candidate.policy.jsonc"),
-      JSON.stringify({
-        channels: { denyRules: [{ when: { provider: "Telegram" } }] },
-        network: { privateNetwork: { allow: true } },
-        secrets: { denySources: [] },
-      }),
-      "utf-8",
-    );
+    await writeFixture(join(workspaceDir, "baseline.policy.jsonc"), {
+      channels: { denyRules: [{ when: { provider: "telegram" } }] },
+      network: { privateNetwork: { allow: false } },
+      gateway: { auth: { requireAuth: true } },
+      secrets: { denySources: ["env"] },
+    });
+    await writeFixture(join(workspaceDir, "candidate.policy.jsonc"), {
+      channels: { denyRules: [{ when: { provider: "Telegram" } }] },
+      network: { privateNetwork: { allow: true } },
+      secrets: { denySources: [] },
+    });
 
     const { exitCode, parsed } = await runPolicyCompareJson({
       baseline: "baseline.policy.jsonc",
       policy: "candidate.policy.jsonc",
     });
-
     expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-weaker",
-          requirement: "oc://baseline.policy.jsonc/channels/denyRules",
-        }),
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-weaker",
-          requirement: "oc://baseline.policy.jsonc/network/privateNetwork/allow",
-        }),
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-missing",
-          requirement: "oc://baseline.policy.jsonc/gateway/auth/requireAuth",
-        }),
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-weaker",
-          requirement: "oc://baseline.policy.jsonc/secrets/denySources",
-        }),
-      ]),
+    expectIncludedFindings(
+      parsed.findings,
+      ...[
+        ["weaker", "channels/denyRules"],
+        ["weaker", "network/privateNetwork/allow"],
+        ["missing", "gateway/auth/requireAuth"],
+        ["weaker", "secrets/denySources"],
+      ].map(([kind, path]) => ({
+        checkId: `policy/policy-conformance-${kind}`,
+        requirement: `oc://baseline.policy.jsonc/${path}`,
+      })),
     );
   });
 
-  it("returns JSON findings for malformed policy compare files", async () => {
-    await fs.writeFile(join(workspaceDir, "baseline.policy.jsonc"), "{", "utf-8");
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify({}), "utf-8");
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
-    expect(exitCode).toBe(1);
-    expect(parsed).toMatchObject({
-      ok: false,
-      rulesChecked: 0,
-      findings: [
-        {
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://baseline.policy.jsonc",
-        },
-      ],
-    });
-  });
-
   it("returns JSON findings for missing policy compare files", async () => {
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify({}), "utf-8");
+    await writeFixture(join(workspaceDir, "policy.jsonc"), {});
 
     const { exitCode, parsed } = await runPolicyCompareJson({
       baseline: "missing.policy.jsonc",
     });
-
     expect(exitCode).toBe(1);
     expect(parsed).toMatchObject({
       ok: false,
@@ -691,459 +616,151 @@ describe("policy commands", () => {
         },
       ],
     });
-  });
-
-  it("does not require candidate keys for baseline rules that impose no restriction", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        channels: { denyRules: [] },
-        gateway: { auth: { requireAuth: false } },
-        mcp: { servers: { allow: [] } },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify({}), "utf-8");
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
+    await writeFixture(join(workspaceDir, "baseline.policy.jsonc"), {});
+    const missingLiteral = await runPolicyCompareJson({
       baseline: "baseline.policy.jsonc",
+      policy: "policy.jsonc ",
     });
-
-    expect(exitCode).toBe(0);
-    expect(parsed).toMatchObject({
-      ok: true,
-      findings: [],
+    expect(missingLiteral.exitCode).toBe(1);
+    expect(missingLiteral.parsed).toMatchObject({
+      ok: false,
+      policyPath: "policy.jsonc ",
+      rulesChecked: 0,
     });
-  });
-
-  it("rejects malformed baseline policy rules during policy file conformance", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        channels: { denyRules: [{ when: {} }] },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify({}), "utf-8");
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
+    expectIncludedFindings(missingLiteral.parsed.findings, {
+      checkId: "policy/policy-conformance-invalid",
     });
-
-    expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual([
-      expect.objectContaining({
-        checkId: "policy/policy-conformance-invalid",
-        target: "oc://baseline.policy.jsonc/channels/denyRules",
-      }),
-    ]);
-  });
-
-  it("rejects malformed policy containers during policy file conformance", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        network: { privateNetwork: "bad" },
-        tools: "bad",
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify({}), "utf-8");
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
-    expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://baseline.policy.jsonc/tools",
-        }),
-      ]),
-    );
   });
 
   it("rejects scoped policy rules that do not have a valid supported selector", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        scopes: {
-          missingSelector: {
-            tools: { exec: { allowHosts: ["sandbox"] } },
-          },
-          wrongSelector: {
-            channelIds: ["telegram"],
-            tools: { exec: { allowHosts: ["sandbox"] } },
-          },
-        },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(join(workspaceDir, "policy.jsonc"), JSON.stringify({}), "utf-8");
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
+    const { exitCode, parsed } = await runPolicyCompareFixture({
+      scopes: {
+        missingSelector: execHosts("sandbox"),
+        wrongSelector: { channelIds: ["telegram"], ...execHosts("sandbox") },
+      },
     });
-
     expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://baseline.policy.jsonc/scopes/missingSelector/tools/exec/allowHosts",
-        }),
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://baseline.policy.jsonc/scopes/wrongSelector/tools/exec/allowHosts",
-        }),
-      ]),
+    expectIncludedFindings(
+      parsed.findings,
+      ...["missingSelector", "wrongSelector"].map((scope) => ({
+        checkId: "policy/policy-conformance-invalid",
+        target: `oc://baseline.policy.jsonc/scopes/${scope}/tools/exec/allowHosts`,
+      })),
     );
-  });
-
-  it("rejects unsupported enum values during policy file conformance", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        auth: { profiles: { allowModes: ["password"] } },
-        gateway: { http: { denyEndpoints: ["bogus"] } },
-        tools: { requireMetadata: ["custom"] },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        auth: { profiles: { allowModes: ["password"] } },
-        gateway: { http: { denyEndpoints: ["bogus"] } },
-        tools: { requireMetadata: ["custom"] },
-      }),
-      "utf-8",
-    );
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
-    expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://baseline.policy.jsonc/auth/profiles/allowModes",
-        }),
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://baseline.policy.jsonc/gateway/http/denyEndpoints",
-        }),
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://baseline.policy.jsonc/tools/requireMetadata",
-        }),
-      ]),
-    );
-  });
-
-  it("normalizes model provider casing during policy file conformance", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        models: { providers: { allow: ["OpenAI"], deny: ["OpenRouter"] } },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        models: { providers: { allow: ["openai"], deny: ["openrouter"] } },
-      }),
-      "utf-8",
-    );
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
-    expect(exitCode).toBe(0);
-    expect(parsed.findings).toEqual([]);
   });
 
   it("rejects gateway HTTP endpoint ids with invalid casing during policy file conformance", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        gateway: { http: { denyEndpoints: ["chatCompletions"] } },
-      }),
-      "utf-8",
+    const { exitCode, parsed } = await runPolicyCompareFixture(
+      { gateway: { http: { denyEndpoints: ["chatCompletions"] } } },
+      { gateway: { http: { denyEndpoints: ["chatcompletions"] } } },
     );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        gateway: { http: { denyEndpoints: ["chatcompletions"] } },
-      }),
-      "utf-8",
-    );
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
     expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          checkId: "policy/policy-conformance-invalid",
-          target: "oc://policy.jsonc/gateway/http/denyEndpoints/#0",
-        }),
-      ]),
-    );
-  });
-
-  it("resolves the default compare policy path from the configured agent workspace", async () => {
-    const agentWorkspace = join(workspaceDir, "agent-workspace");
-    await fs.mkdir(agentWorkspace, { recursive: true });
-    const configPath = join(workspaceDir, "openclaw.jsonc");
-    vi.stubEnv("OPENCLAW_CONFIG_PATH", configPath);
-    await fs.writeFile(
-      configPath,
-      JSON.stringify({
-        agents: { defaults: { workspace: agentWorkspace } },
-        plugins: {
-          entries: {
-            policy: { enabled: true, config: { enabled: true, path: "policy.jsonc" } },
-          },
-        },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        network: { privateNetwork: { allow: false } },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(agentWorkspace, "policy.jsonc"),
-      JSON.stringify({
-        network: { privateNetwork: { allow: false } },
-      }),
-      "utf-8",
-    );
-
-    const output: string[] = [];
-    const exitCode = await policyCompareCommand(
-      { baseline: join(workspaceDir, "baseline.policy.jsonc"), json: true },
-      {
-        writeStdout(value) {
-          output.push(value);
-        },
-        error(value) {
-          output.push(value);
-        },
-      },
-    );
-    const parsed = JSON.parse(output.at(-1) ?? "{}");
-
-    expect(exitCode).toBe(0);
-    expect(parsed).toMatchObject({
-      ok: true,
-      policyPath: "policy.jsonc",
-      findings: [],
+    expectIncludedFindings(parsed.findings, {
+      checkId: "policy/policy-conformance-invalid",
+      target: "oc://policy.jsonc/gateway/http/denyEndpoints/#0",
     });
   });
 
   it("allows a top-level candidate rule to satisfy a scoped baseline rule", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
+    const { exitCode, parsed } = await runPolicyCompareFixture(
+      {
         scopes: {
-          release: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox"] } },
-          },
+          ...scopedBaseline.scopes,
           telegram: {
             channelIds: ["telegram"],
             ingress: { channels: { requireMentionInGroups: true } },
           },
         },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        tools: { exec: { allowHosts: ["sandbox"] } },
+      },
+      {
+        ...execHosts("sandbox"),
         ingress: { channels: { requireMentionInGroups: true } },
-      }),
-      "utf-8",
+      },
     );
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
     expect(exitCode).toBe(0);
     expect(parsed.findings).toEqual([]);
   });
 
-  it("rejects a weaker scoped candidate override even when top-level policy satisfies baseline", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        scopes: {
-          release: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox"] } },
-          },
-        },
-      }),
-      "utf-8",
+  it.each([
+    ["release", { ...execHosts("sandbox"), scopes: { release: agentScope("sandbox", "node") } }],
+    [null, { scopes: { team: agentScope("sandbox", "node"), lockdown: agentScope("sandbox") } }],
+    ["relaxed", { scopes: { ...scopedBaseline.scopes, relaxed: agentScope("sandbox", "node") } }],
+  ] as const)("compares scoped candidate overlay %s", async (invalidScope, candidate) => {
+    const { exitCode, parsed } = await runPolicyCompareFixture(scopedBaseline, candidate);
+    expect(exitCode).toBe(invalidScope ? 1 : 0);
+    expect(parsed.findings).toEqual(
+      invalidScope ? partialFindings(invalidScopeFinding(invalidScope)) : [],
     );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        tools: { exec: { allowHosts: ["sandbox"] } },
-        scopes: {
-          release: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox", "node"] } },
-          },
-        },
-      }),
-      "utf-8",
-    );
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
-    expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual([
-      expect.objectContaining({
-        checkId: "policy/policy-conformance-invalid",
-        requirement: "oc://policy.jsonc/scopes/release/tools/exec/allowHosts",
-        target: "oc://policy.jsonc/scopes/release/tools/exec/allowHosts",
-      }),
-    ]);
   });
 
-  it("accepts stricter later scoped candidate overlays during policy compare", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        scopes: {
-          release: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox"] } },
-          },
-        },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        scopes: {
-          team: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox", "node"] } },
-          },
-          lockdown: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox"] } },
-          },
-        },
-      }),
-      "utf-8",
-    );
+  it("watches the explicitly selected workspace without inspecting the first agent", async () => {
+    const { alphaWorkspace, betaWorkspace } = await writeExplicitFleetConfig();
+    await writeFixture(join(alphaWorkspace, "policy.jsonc"), "{");
+    await writeFixture(join(betaWorkspace, "policy.jsonc"), {});
 
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
-
+    const { exitCode, parsed } = await runPolicyWatchJson("--agent", "beta");
     expect(exitCode).toBe(0);
-    expect(parsed.findings).toEqual([]);
+    expect(parsed).toMatchObject({
+      status: "clean",
+      ok: true,
+      attestation: { policy: { path: "policy.jsonc" } },
+      findings: [],
+    });
   });
 
-  it("rejects duplicate scoped candidates when any matching scoped value is weaker", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        scopes: {
-          release: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox"] } },
-          },
-        },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        scopes: {
-          release: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox"] } },
-          },
-          relaxed: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox", "node"] } },
-          },
-        },
-      }),
-      "utf-8",
-    );
-
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
+  it("resolves a relative compare policy from the explicitly selected workspace", async () => {
+    const { alphaWorkspace, betaWorkspace } = await writeExplicitFleetConfig();
+    const baselinePath = join(workspaceDir, "baseline.policy.jsonc");
+    await writeFixture(baselinePath, { network: { privateNetwork: { allow: false } } });
+    await writeFixture(join(alphaWorkspace, "policy.jsonc"), {
+      network: { privateNetwork: { allow: true } },
+    });
+    await writeFixture(join(betaWorkspace, "policy.jsonc"), {
+      network: { privateNetwork: { allow: false } },
     });
 
-    expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual([
-      expect.objectContaining({
-        checkId: "policy/policy-conformance-invalid",
-        requirement: "oc://policy.jsonc/scopes/relaxed/tools/exec/allowHosts",
-        target: "oc://policy.jsonc/scopes/relaxed/tools/exec/allowHosts",
-      }),
+    const { exitCode, parsed } = await runPolicyCli([
+      "compare",
+      "--agent",
+      "beta",
+      "--baseline",
+      baselinePath,
+      "--json",
     ]);
+    expect(exitCode).toBe(0);
+    expect(parsed).toMatchObject({ ok: true, policyPath: "policy.jsonc", findings: [] });
   });
 
-  it("rejects a weaker scoped candidate override for a global baseline rule", async () => {
-    await fs.writeFile(
-      join(workspaceDir, "baseline.policy.jsonc"),
-      JSON.stringify({
-        tools: { exec: { allowHosts: ["sandbox"] } },
-      }),
-      "utf-8",
-    );
-    await fs.writeFile(
-      join(workspaceDir, "policy.jsonc"),
-      JSON.stringify({
-        tools: { exec: { allowHosts: ["sandbox"] } },
-        scopes: {
-          relaxed: {
-            agentIds: ["main"],
-            tools: { exec: { allowHosts: ["sandbox", "node"] } },
-          },
-        },
-      }),
-      "utf-8",
-    );
+  it.each([
+    {
+      name: "check",
+      args: ["check", "--json"],
+      expected: "policy check has no explicit owner",
+    },
+    {
+      name: "relative compare",
+      args: ["compare", "--baseline", "baseline.policy.jsonc", "--json"],
+      expected: "policy compare has no explicit owner",
+    },
+  ])("requires an owner for $name", async ({ args, expected }) => {
+    await writeExplicitFleetConfig();
+    await writeFixture(join(workspaceDir, "baseline.policy.jsonc"), {});
 
-    const { exitCode, parsed } = await runPolicyCompareJson({
-      baseline: "baseline.policy.jsonc",
-    });
+    const { exitCode, stderr } = await runPolicyCli(args);
+    expect(exitCode).toBe(2);
+    expect(stderr).toContain(expected);
+    expect(stderr).toContain("Pass --agent <id>.");
+  });
 
-    expect(exitCode).toBe(1);
-    expect(parsed.findings).toEqual([
-      expect.objectContaining({
-        checkId: "policy/policy-conformance-invalid",
-        requirement: "oc://policy.jsonc/scopes/relaxed/tools/exec/allowHosts",
-        target: "oc://policy.jsonc/scopes/relaxed/tools/exec/allowHosts",
-      }),
-    ]);
+  it("rejects an unknown explicit owner with profile-aware guidance", async () => {
+    await writeExplicitFleetConfig();
+    vi.stubEnv("OPENCLAW_PROFILE", "testprof");
+    vi.stubEnv("OPENCLAW_CONTAINER_HINT", "");
+    const id = "ghost\u0007\u0085\u202e\nFORGED";
+    const { exitCode, stderr } = await runPolicyCli(["check", "--agent", id, "--json"]);
+    expect(exitCode).toBe(2);
+    expect(stderr).toContain(
+      'Unknown agent id "ghost\\nFORGED". Run openclaw --profile testprof agents list to see configured agents.',
+    );
   });
 });

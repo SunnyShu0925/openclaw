@@ -1,49 +1,71 @@
-// Discord tests cover capture state plugin behavior.
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  beginVoiceCapture,
   clearVoiceCaptureFinalizeTimer,
-  createVoiceCaptureState,
   finishVoiceCapture,
   scheduleVoiceCaptureFinalize,
+  stopVoiceCaptureState,
+  type VoiceCaptureEntry,
+  type VoiceCaptureState,
 } from "./capture-state.js";
 
 describe("voice capture state", () => {
-  it("increments generations per speaker", () => {
-    const state = createVoiceCaptureState();
-    const first = beginVoiceCapture(state, "u1", { destroy: vi.fn() } as never);
-    finishVoiceCapture(state, "u1", first);
-    const second = beginVoiceCapture(state, "u1", { destroy: vi.fn() } as never);
+  afterEach(() => vi.useRealTimers());
 
-    expect(first).toBe(1);
-    expect(second).toBe(2);
+  function setup() {
+    const state: VoiceCaptureState = new Map();
+    function schedule(destroy: () => void, userId = "u1") {
+      const capture: VoiceCaptureEntry = { stream: { destroy } as never };
+      state.set(userId, capture);
+      scheduleVoiceCaptureFinalize({ state, userId, delayMs: 1_200 });
+      return capture;
+    }
+    return { state, schedule };
+  }
+
+  it("keeps a replacement's finalize timer when an old decode finishes", async () => {
+    vi.useFakeTimers();
+    const { state, schedule } = setup();
+    const first: VoiceCaptureEntry = { stream: { destroy: vi.fn() } as never };
+    state.set("u1", first);
+    finishVoiceCapture(state, "u1", first);
+    const destroy = vi.fn();
+    schedule(destroy);
+
+    expect(finishVoiceCapture(state, "u1", first)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(state.size).toBe(0);
   });
 
   it("clears active speaker state before destroying a finalized capture", async () => {
     vi.useFakeTimers();
-    try {
-      const state = createVoiceCaptureState();
-      const destroy = vi.fn(() => {
-        expect(state.activeSpeakers.has("u1")).toBe(false);
-        expect(state.activeCaptureStreams.has("u1")).toBe(false);
-      });
-      beginVoiceCapture(state, "u1", { destroy } as never);
+    const { state, schedule } = setup();
+    const destroy = vi.fn(() => {
+      expect(state.has("u1")).toBe(false);
+    });
+    schedule(destroy);
+    await vi.advanceTimersByTimeAsync(1_200);
 
-      expect(scheduleVoiceCaptureFinalize({ state, userId: "u1", delayMs: 1_200 })).toBe(true);
-      await vi.advanceTimersByTimeAsync(1_200);
-
-      expect(destroy).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(destroy).toHaveBeenCalledTimes(1);
   });
 
-  it("lets a pending finalize be canceled for the same generation", () => {
-    const state = createVoiceCaptureState();
-    const generation = beginVoiceCapture(state, "u1", { destroy: vi.fn() } as never);
+  it("lets a pending finalize be canceled for the same capture", () => {
+    const capture = setup().schedule(vi.fn());
+    expect(clearVoiceCaptureFinalizeTimer(capture)).toBe(true);
+    expect(clearVoiceCaptureFinalizeTimer(capture)).toBe(false);
+  });
 
-    expect(scheduleVoiceCaptureFinalize({ state, userId: "u1", delayMs: 1_200 })).toBe(true);
-    expect(clearVoiceCaptureFinalizeTimer(state, "u1", generation)).toBe(true);
-    expect(state.captureFinalizeTimers.has("u1")).toBe(false);
+  it("retires every capture and cancels timers before terminal stream teardown", async () => {
+    vi.useFakeTimers();
+    const { state, schedule } = setup();
+    const destroy = vi.fn(() => expect(state.size).toBe(0));
+    for (const userId of ["u1", "u2"]) {
+      schedule(destroy, userId);
+    }
+
+    stopVoiceCaptureState(state);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(destroy).toHaveBeenCalledTimes(2);
   });
 });

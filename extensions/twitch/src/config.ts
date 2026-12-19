@@ -1,37 +1,61 @@
-// Twitch helper module supports config behavior.
+import { createAccountListHelpers } from "openclaw/plugin-sdk/account-helpers";
 import {
-  listCombinedAccountIds,
+  DEFAULT_ACCOUNT_ID,
   normalizeAccountId,
   resolveNormalizedAccountEntry,
 } from "openclaw/plugin-sdk/account-resolution";
+import type { ChannelPlugin } from "openclaw/plugin-sdk/channel-core";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { resolveTwitchToken, type TwitchTokenResolution } from "./token.js";
+import { normalizeStringEntries } from "openclaw/plugin-sdk/string-normalization-runtime";
+import { resolveTwitchToken } from "./token.js";
 import type { TwitchAccountConfig } from "./types.js";
 import { isAccountConfigured } from "./utils/twitch.js";
 
-/**
- * Default account ID for Twitch
- */
-export const DEFAULT_ACCOUNT_ID = "default";
+export { DEFAULT_ACCOUNT_ID };
 
-export type ResolvedTwitchAccountContext = {
-  accountId: string;
-  account: TwitchAccountConfig | null;
-  tokenResolution: TwitchTokenResolution;
-  configured: boolean;
-  availableAccountIds: string[];
-};
+export type ResolvedTwitchAccount = TwitchAccountConfig & { accountId: string };
 
-/**
- * Get account config from core config
- *
- * Handles two patterns:
- * 1. Simplified single-account: base-level properties create implicit "default" account
- * 2. Multi-account: explicit accounts object
- *
- * For "default" account, base-level properties take precedence over accounts.default
- * For other accounts, only the accounts object is checked
- */
+export function resolveTwitchGroupAccess(account: TwitchAccountConfig) {
+  const usesRoles = account.allowFrom === undefined && Boolean(account.allowedRoles?.length);
+  const allowFrom = usesRoles
+    ? account.allowedRoles?.map((role) => (role === "all" ? "*" : role))
+    : account.allowFrom;
+  return { usesRoles, allowFrom };
+}
+
+export const twitchSecurity = {
+  resolveOpenGroupAccess: ({ account }) => {
+    const { allowFrom } = resolveTwitchGroupAccess(account);
+    if (allowFrom !== undefined && !normalizeStringEntries(allowFrom).includes("*")) {
+      return null;
+    }
+    return {
+      detail:
+        account.requireMention === false
+          ? "Any chatter can trigger the bot without a mention."
+          : "Any chatter who mentions the bot can trigger it.",
+      remediation:
+        "Set allowFrom to trusted Twitch user IDs, or restrict allowedRoles if allowFrom is unset.",
+    };
+  },
+} satisfies NonNullable<ChannelPlugin<ResolvedTwitchAccount>["security"]>;
+
+const { listAccountIds, resolveDefaultAccountId: resolveDefaultTwitchAccountId } =
+  createAccountListHelpers("twitch", {
+    normalizeAccountId,
+    fallbackAccountIdWhenEmpty: false,
+    hasImplicitDefaultAccount: (cfg) => {
+      const twitch = cfg.channels?.twitch as Record<string, unknown> | undefined;
+      return (
+        typeof twitch?.username === "string" ||
+        typeof twitch?.accessToken === "string" ||
+        typeof twitch?.channel === "string"
+      );
+    },
+  });
+
+export { resolveDefaultTwitchAccountId };
+
 export function getAccountConfig(
   coreConfig: unknown,
   accountId: string,
@@ -43,11 +67,9 @@ export function getAccountConfig(
   const cfg = coreConfig as OpenClawConfig;
   const normalizedAccountId = normalizeAccountId(accountId);
   const twitch = cfg.channels?.twitch;
-  // Access accounts via unknown to handle union type (single-account vs multi-account)
   const twitchRaw = twitch as Record<string, unknown> | undefined;
   const accounts = twitchRaw?.accounts as Record<string, TwitchAccountConfig> | undefined;
 
-  // For default account, check base-level config first
   if (normalizedAccountId === DEFAULT_ACCOUNT_ID) {
     const accountFromAccounts = resolveNormalizedAccountEntry(
       accounts,
@@ -55,7 +77,6 @@ export function getAccountConfig(
       normalizeAccountId,
     );
 
-    // Base-level properties that can form an implicit default account
     const baseLevel = {
       username: typeof twitchRaw?.username === "string" ? twitchRaw.username : undefined,
       accessToken: typeof twitchRaw?.accessToken === "string" ? twitchRaw.accessToken : undefined,
@@ -77,102 +98,60 @@ export function getAccountConfig(
           : undefined,
     };
 
-    // Merge: base-level takes precedence over accounts.default
     const merged: Partial<TwitchAccountConfig> = {
       ...accountFromAccounts,
       ...baseLevel,
     } as Partial<TwitchAccountConfig>;
 
-    // Only return if we have at least username
     if (merged.username) {
       return merged as TwitchAccountConfig;
     }
 
-    // Fall through to accounts.default if no base-level username
-    if (accountFromAccounts) {
-      return accountFromAccounts;
-    }
-
-    return null;
+    return accountFromAccounts || null;
   }
 
-  // For non-default accounts, only check accounts object
-  const account = resolveNormalizedAccountEntry(accounts, normalizedAccountId, normalizeAccountId);
-  if (!account) {
-    return null;
-  }
-
-  return account;
+  return resolveNormalizedAccountEntry(accounts, normalizedAccountId, normalizeAccountId) || null;
 }
 
-/**
- * List all configured account IDs
- *
- * Includes both explicit accounts and implicit "default" from base-level config
- */
-export function listAccountIds(cfg: OpenClawConfig): string[] {
-  const twitch = cfg.channels?.twitch;
-  // Access accounts via unknown to handle union type (single-account vs multi-account)
-  const twitchRaw = twitch as Record<string, unknown> | undefined;
-  const accountMap = twitchRaw?.accounts as Record<string, unknown> | undefined;
-
-  // Add implicit "default" if base-level config exists and "default" not already present
-  const hasBaseLevelConfig =
-    twitchRaw &&
-    (typeof twitchRaw.username === "string" ||
-      typeof twitchRaw.accessToken === "string" ||
-      typeof twitchRaw.channel === "string");
-
-  return listCombinedAccountIds({
-    configuredAccountIds: Object.keys(accountMap ?? {}).map((accountId) =>
-      normalizeAccountId(accountId),
-    ),
-    implicitAccountId: hasBaseLevelConfig ? DEFAULT_ACCOUNT_ID : undefined,
-  });
-}
-
-export function resolveDefaultTwitchAccountId(cfg: OpenClawConfig): string {
-  const preferredRaw =
-    typeof cfg.channels?.twitch?.defaultAccount === "string"
-      ? cfg.channels.twitch.defaultAccount.trim()
-      : "";
-  const preferred = preferredRaw ? normalizeAccountId(preferredRaw) : "";
-  const ids = listAccountIds(cfg);
-  if (preferred && ids.includes(preferred)) {
-    return preferred;
-  }
-  if (ids.includes(DEFAULT_ACCOUNT_ID)) {
-    return DEFAULT_ACCOUNT_ID;
-  }
-  return ids[0] ?? DEFAULT_ACCOUNT_ID;
-}
-
-export function resolveTwitchAccountContext(
-  cfg: OpenClawConfig,
-  accountId?: string | null,
-): ResolvedTwitchAccountContext {
+export function resolveTwitchAccountContext(cfg: OpenClawConfig, accountId?: string | null) {
   const resolvedAccountId = accountId?.trim()
     ? normalizeAccountId(accountId)
     : resolveDefaultTwitchAccountId(cfg);
   const account = getAccountConfig(cfg, resolvedAccountId);
-  const tokenResolution = resolveTwitchToken(cfg, { accountId: resolvedAccountId });
+  const tokenResolution = resolveTwitchToken(cfg, resolvedAccountId);
   return {
     accountId: resolvedAccountId,
     account,
-    tokenResolution,
     configured: account ? isAccountConfigured(account, tokenResolution.token) : false,
     availableAccountIds: listAccountIds(cfg),
   };
 }
 
-export function resolveTwitchSnapshotAccountId(
+function resolveTwitchAccount(
   cfg: OpenClawConfig,
-  account: TwitchAccountConfig,
-): string {
-  const twitch = (cfg as Record<string, unknown>).channels as Record<string, unknown> | undefined;
-  const twitchCfg = twitch?.twitch as Record<string, unknown> | undefined;
-  const accountMap = (twitchCfg?.accounts as Record<string, unknown> | undefined) ?? {};
-  return (
-    Object.entries(accountMap).find(([, value]) => value === account)?.[0] ?? DEFAULT_ACCOUNT_ID
-  );
+  accountId?: string | null,
+): ResolvedTwitchAccount {
+  const resolvedAccountId = normalizeAccountId(accountId ?? resolveDefaultTwitchAccountId(cfg));
+  const account = getAccountConfig(cfg, resolvedAccountId);
+  return account
+    ? { accountId: resolvedAccountId, ...account }
+    : {
+        accountId: resolvedAccountId,
+        username: "",
+        accessToken: "",
+        clientId: "",
+        channel: "",
+        enabled: false,
+      };
 }
+
+export const twitchConfigAdapter = {
+  listAccountIds,
+  resolveAccount: resolveTwitchAccount,
+  defaultAccountId: resolveDefaultTwitchAccountId,
+  resolveDefaultTo: ({ cfg, accountId }: { cfg: OpenClawConfig; accountId?: string | null }) =>
+    resolveTwitchAccountContext(cfg, accountId).account?.channel,
+  isConfigured: (account: ResolvedTwitchAccount, cfg: OpenClawConfig) =>
+    resolveTwitchAccountContext(cfg, account.accountId).configured,
+  isEnabled: (account: ResolvedTwitchAccount | undefined) => account?.enabled !== false,
+};

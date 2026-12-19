@@ -1,79 +1,104 @@
-/**
- * Limits embedded-agent history length from session-key policy.
- */
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
-import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalLowercaseString,
+} from "@openclaw/normalization-core/string-coerce";
+import { resolveChannelEntryMatchWithFallback } from "../../channels/channel-config.js";
+import { normalizeChatType, type ChatType } from "../../channels/chat-type.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import type { AgentMessage } from "../runtime/index.js";
+import { normalizeAccountId } from "../../routing/account-id.js";
+import { resolveChannelAccountEntry } from "../../routing/account-lookup.js";
+import { resolveLinkedDirectPeerId } from "../../routing/session-key.js";
+import { isSchedulerNoticeContextMessage } from "../../shared/transcript-model-context.js";
 
 const THREAD_SUFFIX_REGEX = /^(.*)(?::(?:thread|topic):\d+)$/i;
+const SESSION_HISTORY_PRELUDE = Symbol.for("openclaw.sessionHistoryPrelude");
 
 function stripThreadSuffix(value: string): string {
-  const match = value.match(THREAD_SUFFIX_REGEX);
-  return match?.[1] ?? value;
+  return value.match(THREAD_SUFFIX_REGEX)?.[1] ?? value;
 }
 
-/**
- * Limits conversation history to the last N user turns (and their associated
- * assistant responses). This reduces token usage for long-running DM sessions.
- *
- * Leading non-conversation messages (e.g. compactionSummary, branchSummary)
- * placed at index 0 by buildSessionContext are always preserved, since they
- * carry summarized pre-compaction context that history limiting must not drop.
- */
-export function limitHistoryTurns(
-  messages: AgentMessage[],
+export function limitHistoryTurns<T extends { role?: string }>(
+  messages: T[],
   limit: number | undefined,
-): AgentMessage[] {
+  options: { groupConsecutiveUserTurns?: boolean } = {},
+): T[] {
   if (!limit || limit <= 0 || messages.length === 0) {
     return messages;
   }
 
-  // Preserve leading non-conversation messages (compactionSummary, branchSummary, etc.)
-  // that buildSessionContext places at index 0 to carry pre-compaction context.
-  let conversationStart = 0;
-  while (conversationStart < messages.length) {
-    const role = messages[conversationStart].role;
-    if (role === "user" || role === "assistant") {
-      break;
-    }
-    conversationStart++;
-  }
-
-  const tail = messages.slice(conversationStart);
-  if (tail.length === 0) {
+  const conversationStart = messages.findIndex(
+    (message) =>
+      !(message as T & { [SESSION_HISTORY_PRELUDE]?: true })?.[SESSION_HISTORY_PRELUDE] &&
+      (message?.role === "user" || message?.role === "assistant"),
+  );
+  if (conversationStart < 0) {
     return messages;
   }
-
-  let userCount = 0;
-  let lastUserIndex = tail.length;
-
-  for (let i = tail.length - 1; i >= 0; i--) {
-    if (tail[i].role === "user") {
-      userCount++;
-      if (userCount > limit) {
-        return [...messages.slice(0, conversationStart), ...tail.slice(lastUserIndex)];
-      }
-      lastUserIndex = i;
+  const userTurnIndexes: number[] = [];
+  const admissionKeys = new Set<unknown>();
+  let previousRole = messages[conversationStart - 1]?.role;
+  let noticeStart: number | undefined;
+  for (let i = conversationStart; i < messages.length; i++) {
+    const message = asOptionalRecord(messages[i]);
+    const key = message?.idempotencyKey;
+    // A late-resolved attachment is its own user row keyed `<admission>:late-media`. It
+    // continues that admission and never starts a turn; a row replay merged it into still does.
+    if (
+      asOptionalRecord(message?.["__openclaw"])?.lateMedia === true &&
+      typeof key === "string" &&
+      key.endsWith(":late-media") &&
+      admissionKeys.has(key.slice(0, -":late-media".length))
+    ) {
+      continue;
     }
+    admissionKeys.add(key);
+    // Quoted scheduler context belongs to the user turn that follows it.
+    if (isSchedulerNoticeContextMessage(message)) {
+      noticeStart ??= i;
+      continue;
+    }
+    if (
+      messages[i]?.role === "user" &&
+      (!options.groupConsecutiveUserTurns || previousRole !== "user")
+    ) {
+      userTurnIndexes.push(noticeStart ?? i);
+    }
+    noticeStart = undefined;
+    previousRole = messages[i]?.role;
   }
-  return messages;
+
+  const targetUserTurns = Math.floor(limit);
+  const maxUserTurns = Math.ceil(targetUserTurns * 1.5);
+  const userCount = userTurnIndexes.length;
+  if (userCount <= maxUserTurns) {
+    return messages;
+  }
+  const evictionBatchSize = maxUserTurns - targetUserTurns + 1;
+  const userTurnsToKeep = targetUserTurns + ((userCount - targetUserTurns) % evictionBatchSize);
+
+  const firstKeptIndex = userTurnIndexes.at(-userTurnsToKeep) ?? messages.length;
+  return [...messages.slice(0, conversationStart), ...messages.slice(firstKeptIndex)];
 }
 
-/**
- * Extract provider + user ID from a session key and look up dmHistoryLimit.
- * Supports per-DM overrides and provider defaults.
- * For channel/group sessions, uses historyLimit from provider config.
- */
+type HistoryLimitChannelConfig = {
+  historyLimit?: number;
+  dmHistoryLimit?: number;
+  dms?: Record<string, { historyLimit?: number }>;
+  accounts?: Record<string, HistoryLimitChannelConfig | undefined>;
+};
+
 export function getHistoryLimitFromSessionKey(
   sessionKey: string | undefined,
   config: OpenClawConfig | undefined,
+  route?: { accountId?: string | null; peerId?: string; chatType?: ChatType },
 ): number | undefined {
   if (!sessionKey || !config) {
     return undefined;
   }
 
-  const parts = sessionKey.split(":").filter(Boolean);
+  const parts = sessionKey.split(":");
   const providerParts = parts.length >= 3 && parts[0] === "agent" ? parts.slice(2) : parts;
 
   const provider = normalizeProviderId(providerParts[0] ?? "");
@@ -81,61 +106,85 @@ export function getHistoryLimitFromSessionKey(
     return undefined;
   }
 
-  const kind = normalizeOptionalLowercaseString(providerParts[1]);
-  const userIdRaw = providerParts.slice(2).join(":");
-  const userId = stripThreadSuffix(userIdRaw);
-
-  const resolveProviderConfig = (
-    cfg: OpenClawConfig | undefined,
-    providerId: string,
-  ):
-    | {
-        historyLimit?: number;
-        dmHistoryLimit?: number;
-        dms?: Record<string, { historyLimit?: number }>;
-      }
-    | undefined => {
-    const channels = cfg?.channels;
-    if (!channels || typeof channels !== "object") {
-      return undefined;
+  const candidates = [0, 1].flatMap((accountSegments) => {
+    const kind = normalizeChatType(providerParts[1 + accountSegments]);
+    const accountId = accountSegments ? providerParts[1] : undefined;
+    if (
+      !kind ||
+      (route?.chatType && kind !== route.chatType) ||
+      (accountSegments && kind !== "direct")
+    ) {
+      return [];
     }
-    for (const [configuredProviderId, value] of Object.entries(
-      channels as Record<string, unknown>,
-    )) {
-      if (normalizeProviderId(configuredProviderId) !== providerId) {
-        continue;
-      }
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
-        return undefined;
-      }
-      return value as {
-        historyLimit?: number;
-        dmHistoryLimit?: number;
-        dms?: Record<string, { historyLimit?: number }>;
-      };
-    }
-    return undefined;
-  };
+    return [
+      {
+        kind,
+        accountId,
+        userId: providerParts.slice(2 + accountSegments).join(":"),
+      },
+    ];
+  });
+  const rawPeerId = route?.peerId?.trim();
+  const logicalPeerId = rawPeerId
+    ? normalizeOptionalLowercaseString(
+        resolveLinkedDirectPeerId({
+          identityLinks: config.session?.identityLinks,
+          channel: provider,
+          peerId: rawPeerId,
+        }) ?? rawPeerId,
+      )
+    : undefined;
+  const matching = logicalPeerId
+    ? candidates.filter(
+        (candidate) =>
+          candidate.kind !== "direct" ||
+          candidate.userId === logicalPeerId ||
+          stripThreadSuffix(candidate.userId) === logicalPeerId,
+      )
+    : candidates;
+  const resolved = matching.length === 1 ? matching[0] : undefined;
+  const kind =
+    resolved?.kind ??
+    (candidates.every((candidate) => candidate.kind === candidates[0]?.kind)
+      ? candidates[0]?.kind
+      : undefined);
+  const userId = resolved && (logicalPeerId ?? stripThreadSuffix(resolved.userId));
+  const routedAccountId =
+    route?.accountId ?? (candidates.length === 1 ? candidates[0]?.accountId : resolved?.accountId);
 
-  const providerConfig = resolveProviderConfig(config, provider);
+  const providerConfig = asOptionalRecord(
+    Object.entries(config.channels ?? {}).find(
+      ([channel]) => normalizeProviderId(channel) === provider,
+    )?.[1],
+  ) as HistoryLimitChannelConfig | undefined;
   if (!providerConfig) {
     return undefined;
   }
 
-  // For DM sessions: per-DM override -> dmHistoryLimit.
-  // Accept both "direct" (new) and "dm" (legacy) for backward compat.
-  if (kind === "dm" || kind === "direct") {
-    if (userId && providerConfig.dms?.[userId]?.historyLimit !== undefined) {
-      return providerConfig.dms[userId].historyLimit;
-    }
-    return providerConfig.dmHistoryLimit;
+  const trimmedAccountId = routedAccountId?.trim();
+  const accountConfig = trimmedAccountId
+    ? resolveChannelAccountEntry(
+        providerConfig.accounts,
+        normalizeAccountId(trimmedAccountId),
+        provider,
+        normalizeAccountId,
+      )
+    : undefined;
+
+  if (kind === "direct") {
+    const perDmLimit = userId
+      ? resolveChannelEntryMatchWithFallback({
+          entries: accountConfig?.dms ?? providerConfig.dms,
+          keys: [userId],
+          normalizeKey: normalizeLowercaseStringOrEmpty,
+        }).entry?.historyLimit
+      : undefined;
+    return perDmLimit !== undefined
+      ? perDmLimit
+      : (accountConfig?.dmHistoryLimit ?? providerConfig.dmHistoryLimit);
   }
 
-  // For channel/group sessions: use historyLimit from provider config
-  // This prevents context overflow in long-running channel sessions
-  if (kind === "channel" || kind === "group") {
-    return providerConfig.historyLimit;
-  }
-
-  return undefined;
+  return kind === "channel" || kind === "group"
+    ? (accountConfig?.historyLimit ?? providerConfig.historyLimit)
+    : undefined;
 }

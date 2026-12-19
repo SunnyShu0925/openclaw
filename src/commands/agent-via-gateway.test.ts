@@ -1,55 +1,62 @@
-// Agent via gateway tests cover gateway-backed agent command dispatch and session loading.
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core";
+import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { GatewayClientRequestError } from "../../packages/gateway-client/src/request-error.js";
+import {
+  configureExecutionIdentityAdmissionSink,
+  hasExecutionIdentityAdmissionSink,
+} from "../audit/execution-identity-admission.js";
+import { recordAgentRunTerminalOutcome } from "../channels/turn/agent-run-terminal-outcome.js";
+import {
+  formatCliFailureLines,
+  formatCliJsonFailure,
+  formatCliOperatorError,
+} from "../cli/failure-output.js";
 import type { OpenClawConfig } from "../config/config.js";
+import { createGatewayUnreachableTransportError } from "../gateway/transport-error.js";
+import * as processSignalBridge from "../infra/process-signal-bridge.js";
+import { captureNativeSignalBridge } from "../infra/process-signal-bridge.test-support.js";
+import { SqliteSchemaVersionError } from "../infra/sqlite-user-version.js";
 import { loggingState } from "../logging/state.js";
 import type { RuntimeEnv } from "../runtime.js";
-import { agentCliCommand, agentViaGatewayTesting } from "./agent-via-gateway.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { createCanonicalAgentConfigFixture } from "../test-utils/config-roster.js";
+import { agentCliCommand } from "./agent-via-gateway.js";
+import {
+  createExplicitSystemAgentConfig,
+  createGatewayNormalCloseError,
+  createGatewayTimeoutError,
+  gatewaySuccessReply,
+  remoteGatewayConfig,
+  settleGatewayAgentRequest,
+} from "./agent-via-gateway.test-support.js";
 import type { agentCommand as AgentCommand } from "./agent.js";
+
+const createNativeBridge = processSignalBridge.createProcessSignalBridge;
 
 const loadConfig = vi.hoisted(() => vi.fn());
 const loadConfigWithShellEnvFallback = vi.hoisted(() => vi.fn());
 const loadRuntimeConfig = vi.hoisted(() => vi.fn());
 const callGateway = vi.hoisted(() => vi.fn());
-const isGatewayCredentialsRequiredError = vi.hoisted(() =>
-  vi.fn(
-    (value: unknown) => value instanceof Error && value.name === "GatewayCredentialsRequiredError",
-  ),
-);
-const isGatewayExplicitAuthRequiredError = vi.hoisted(() =>
-  vi.fn(
-    (value: unknown) => value instanceof Error && value.name === "GatewayExplicitAuthRequiredError",
-  ),
-);
-const isGatewayTransportError = vi.hoisted(() =>
-  vi.fn((value: unknown) => {
-    if (!(value instanceof Error) || value.name !== "GatewayTransportError") {
-      return false;
-    }
-    const kind = (value as { kind?: unknown }).kind;
-    return kind === "closed" || kind === "timeout";
-  }),
-);
 const agentCommand = vi.hoisted(() => vi.fn());
 const agentModuleLoadCount = vi.hoisted(() => vi.fn());
 const loadAgentSessionModuleMock = vi.hoisted(() => vi.fn());
+const startOneShotDiagnosticsExporters = vi.hoisted(() => vi.fn());
+const auditRecorderMocks = vi.hoisted(() => ({
+  create: vi.fn(),
+  recordExecutionIdentity: vi.fn(() => true),
+  stop: vi.fn(async () => {}),
+}));
 
-const runtime: RuntimeEnv = {
-  log: vi.fn(),
-  error: vi.fn(),
-  exit: vi.fn(),
-};
-
-const jsonRuntime = {
-  log: vi.fn(),
-  error: vi.fn(),
-  writeStdout: vi.fn(),
-  writeJson: vi.fn(),
-  exit: vi.fn(),
-};
+function createRuntime() {
+  return { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+}
+const runtime: RuntimeEnv = createRuntime();
+const jsonRuntime = { ...createRuntime(), writeJson: vi.fn(), writeStdout: vi.fn() };
 
 function mockConfig(storePath: string, overrides?: Partial<OpenClawConfig>) {
   const config = {
@@ -58,7 +65,8 @@ function mockConfig(storePath: string, overrides?: Partial<OpenClawConfig>) {
         timeoutSeconds: 600,
         ...overrides?.agents?.defaults,
       },
-      ...(overrides?.agents?.list ? { list: overrides.agents.list } : {}),
+      ...(overrides?.agents?.ownership ? { ownership: overrides.agents.ownership } : {}),
+      ...(overrides?.agents?.entries ? { entries: overrides.agents.entries } : {}),
     },
     session: {
       store: storePath,
@@ -66,93 +74,153 @@ function mockConfig(storePath: string, overrides?: Partial<OpenClawConfig>) {
       ...overrides?.session,
     },
     gateway: overrides?.gateway,
+    logging: overrides?.logging,
   };
   loadConfig.mockReturnValue(config);
   loadConfigWithShellEnvFallback.mockResolvedValue(config);
   loadRuntimeConfig.mockReturnValue(config);
 }
 
-async function withTempStore(
-  fn: (ctx: { dir: string; store: string }) => Promise<void>,
-  overrides?: Partial<OpenClawConfig>,
-) {
+function createTempStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-agent-cli-"));
   const store = path.join(dir, "sessions.json");
-  mockConfig(store, overrides);
-  try {
-    await fn({ dir, store });
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  mockConfig(store);
+  return { dir, store };
+}
+let testStore: ReturnType<typeof createTempStore>;
+
+type CommandOptions = Parameters<typeof agentCliCommand>[0];
+let signalCaptures: ReturnType<typeof captureNativeSignalBridge>[] = [];
+let originalExitCode: NodeJS.Process["exitCode"];
+
+function captureAgentCliSignals() {
+  const signals = captureNativeSignalBridge(createNativeBridge);
+  signalCaptures.push(signals);
+  vi.spyOn(processSignalBridge, "createProcessSignalBridge").mockImplementationOnce(signals.create);
+  return signals;
+}
+
+function runText(options: CommandOptions, output = runtime) {
+  return agentCliCommand({ message: "hi", ...options }, output);
+}
+function runTo(options: CommandOptions = {}) {
+  return runText({ to: "+1555", ...options });
+}
+function runJson(options: CommandOptions) {
+  return runText(options, jsonRuntime);
+}
+function runMessageFile(messageFile: string) {
+  return agentCliCommand({ messageFile, sessionKey: "agent:main:incident-42" }, runtime);
 }
 
 function mockGatewaySuccessReply(text = "hello") {
-  callGateway.mockResolvedValue({
-    runId: "idem-1",
-    status: "ok",
-    result: {
-      payloads: [{ text }],
-      meta: { stub: true },
-    },
+  callGateway.mockResolvedValue(gatewaySuccessReply(text));
+}
+
+function expectUncalled(...mocks: unknown[]) {
+  for (const mock of mocks) {
+    expect(mock).not.toHaveBeenCalled();
+  }
+}
+
+function expectCliError(error: Error, provenance = {}) {
+  expect(formatCliJsonFailure(error, { env: {} })).toEqual({
+    ok: false,
+    error: { type: "cli_error", message: error.message },
+    ...provenance,
   });
+}
+
+function mockRemoteGatewayRoster(ownership: "sole" | "legacy" | "explicit", agents = ["ops"]) {
+  callGateway.mockImplementation(async (requestValue) => {
+    const request = requireRecord(requestValue, "gateway request");
+    return request.method === "agents.list"
+      ? {
+          defaultId: "ops",
+          ownership,
+          selectionRequired: ownership === "explicit",
+          mainKey: "remote-main",
+          scope: "per-sender",
+          agents: agents.map((id) => ({ id })),
+        }
+      : gatewaySuccessReply("remote");
+  });
+}
+
+function localResult(text = "local") {
+  return {
+    payloads: [{ text }],
+    meta: { durationMs: 1, agentMeta: { sessionId: "s", provider: "p", model: "m" } },
+  } as unknown as Awaited<ReturnType<typeof AgentCommand>>;
 }
 
 function mockLocalAgentReply(text = "local") {
   agentCommand.mockImplementationOnce(async (_opts, rt) => {
     rt?.log?.(text);
-    return {
-      payloads: [{ text }],
-      meta: { durationMs: 1, agentMeta: { sessionId: "s", provider: "p", model: "m" } },
-    } as unknown as Awaited<ReturnType<typeof AgentCommand>>;
+    return localResult(text);
   });
 }
 
-function requireFirstCallArg(mock: { mock: { calls: unknown[][] } }, label: string): unknown {
-  const [call] = mock.mock.calls;
-  if (!call) {
-    throw new Error(`expected ${label} call`);
-  }
-  const [arg] = call;
-  if (arg === undefined) {
-    throw new Error(`expected ${label} call`);
-  }
-  return arg;
+const requireRecord = createRequireRecord("record", "expected-label-object-short");
+
+function gatewayRequest(index = 0) {
+  return requireRecord(callGateway.mock.calls[index]?.[0], "gateway request");
 }
 
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`expected ${label} object`);
-  }
-  return value as Record<string, unknown>;
+function gatewayParams(index = 0) {
+  return requireRecord(gatewayRequest(index).params, "gateway request params");
 }
 
-function createSignalProcess() {
-  type SignalName = "SIGINT" | "SIGTERM";
-  const listeners = new Map<SignalName, Set<() => void>>();
-  const processLike = {
-    on(signal: SignalName, handler: () => void) {
-      const current = listeners.get(signal) ?? new Set<() => void>();
-      current.add(handler);
-      listeners.set(signal, current);
-      return processLike;
-    },
-    off(signal: SignalName, handler: () => void) {
-      listeners.get(signal)?.delete(handler);
-      return processLike;
-    },
-  };
-  return {
-    processLike,
-    emit(signal: SignalName) {
-      for (const handler of listeners.get(signal) ?? []) {
-        handler();
-      }
-    },
-    listenerCount(signal: SignalName) {
-      return listeners.get(signal)?.size ?? 0;
-    },
-  };
+const backendAuthority = {
+  clientName: "gateway-client",
+  mode: "backend",
+  scopes: ["operator.admin"],
+};
+
+function mockAbortableAgent(
+  handleAgent: (request: Record<string, unknown>) => Promise<unknown>,
+  handleFallback?: (request: Record<string, unknown>) => unknown,
+) {
+  callGateway.mockImplementation(async (value: unknown) => {
+    const request = requireRecord(value, "gateway request");
+    if (request.method === "agent") {
+      return handleAgent(request);
+    }
+    if (request.method === "chat.abort" && handleFallback) {
+      return handleFallback(request);
+    }
+    throw new Error(`unexpected gateway method ${String(request.method)}`);
+  });
 }
+
+function expectNoSignalListeners(signals: ReturnType<typeof captureAgentCliSignals>) {
+  expect([signals.listenerCount("SIGTERM"), signals.listenerCount("SIGINT")]).toEqual([0, 0]);
+}
+
+function rejectOnGatewayAbort(signal: AbortSignal | undefined, onAbort?: () => Promise<void>) {
+  return new Promise<never>((_, reject) => {
+    signal?.addEventListener(
+      "abort",
+      () => {
+        void (async () => {
+          await onAbort?.();
+          reject(Object.assign(new Error("gateway request aborted"), { name: "AbortError" }));
+        })();
+      },
+      { once: true },
+    );
+  });
+}
+
+type GatewaySignalAbort = (
+  request: (method: string, params?: unknown, opts?: GatewayAbortCall["opts"]) => Promise<unknown>,
+) => Promise<void>;
+
+type GatewayAbortCall = {
+  method: string;
+  params: unknown;
+  opts?: { timeoutMs?: number | null };
+};
 
 async function waitForAgentCommandCall(expectedCalls = 1) {
   await vi.waitFor(() => expect(agentCommand).toHaveBeenCalledTimes(expectedCalls));
@@ -162,1785 +230,1101 @@ async function waitForGatewayCall(expectedCalls = 1) {
   await vi.waitFor(() => expect(callGateway).toHaveBeenCalledTimes(expectedCalls));
 }
 
+async function expectGatewayFailure(error: Error, runId?: string) {
+  const signal = captureAgentCliSignals();
+  const humanBefore = formatCliFailureLines({ title: "failed", error, env: {} });
+  await expect(
+    runJson({ sessionKey: "agent:ops:run-proof", runId: "local-idempotency", json: true }),
+  ).rejects.toBe(error);
+  expectCliError(error, runId ? { runId, origin: "gateway" } : {});
+  expect(formatCliFailureLines({ title: "failed", error, env: {} })).toEqual(humanBefore);
+  expect(callGateway).toHaveBeenCalledOnce();
+  expect(agentCommand).not.toHaveBeenCalled();
+  expect(signal.listenerCount("SIGINT") + signal.listenerCount("SIGTERM")).toBe(0);
+}
+
 function mockMessages(mock: unknown): string[] {
   const calls = (mock as { mock?: { calls?: unknown[][] } }).mock?.calls ?? [];
   return calls.map(([message]) => String(message));
-}
-
-function createGatewayTimeoutError() {
-  const err = new Error("gateway timeout after 90000ms");
-  err.name = "GatewayTransportError";
-  return Object.assign(err, {
-    kind: "timeout",
-    timeoutMs: 90_000,
-    connectionDetails: {
-      url: "ws://127.0.0.1:18789",
-      urlSource: "local loopback",
-      message: "Gateway target: ws://127.0.0.1:18789",
-    },
-  });
-}
-
-function createGatewayClosedError() {
-  const err = new Error("gateway closed before response");
-  err.name = "GatewayTransportError";
-  return Object.assign(err, {
-    kind: "closed",
-    connectionDetails: {
-      url: "ws://127.0.0.1:18789",
-      urlSource: "local loopback",
-      message: "Gateway target: ws://127.0.0.1:18789",
-    },
-  });
-}
-
-function createGatewayNormalCloseError() {
-  const err = new Error("gateway closed (1000 normal closure): no close reason");
-  err.name = "GatewayTransportError";
-  return Object.assign(err, {
-    kind: "closed",
-    code: 1000,
-    reason: "no close reason",
-    connectionDetails: {
-      url: "ws://127.0.0.1:18789",
-      urlSource: "local loopback",
-      message: "Gateway target: ws://127.0.0.1:18789",
-    },
-  });
 }
 
 vi.mock("../config/gateway-dispatch-config.js", () => ({
   readGatewayDispatchConfig: loadConfig,
   readGatewayDispatchConfigWithShellEnvFallback: loadConfigWithShellEnvFallback,
 }));
+// mock-isolation: Gateway dispatch fixtures control runtime config without loading operator state.
 vi.mock("../config/io.js", () => ({
   getRuntimeConfig: loadRuntimeConfig,
+  captureRuntimeConfigAsyncReader: () => async () => loadRuntimeConfig(),
   loadConfig: loadRuntimeConfig,
 }));
+vi.mock("../cli/local-state-owner.js", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  runWithLocalStateOwner: async (params: { runLocal: () => unknown }) => params.runLocal(),
+}));
+// mock-isolation: exercise dispatch without opening a live Gateway connection.
 vi.mock("../gateway/call.js", () => ({
   callGateway,
-  isGatewayCredentialsRequiredError,
-  isGatewayExplicitAuthRequiredError,
-  isGatewayTransportError,
+  isGatewayCredentialsRequiredError: (value: unknown) =>
+    value instanceof Error && value.name === "GatewayCredentialsRequiredError",
+  isGatewayExplicitAuthRequiredError: (value: unknown) =>
+    value instanceof Error && value.name === "GatewayExplicitAuthRequiredError",
+  isGatewayTransportError(value: unknown) {
+    if (!(value instanceof Error) || value.name !== "GatewayTransportError") {
+      return false;
+    }
+    const kind = (value as { kind?: unknown }).kind;
+    return kind === "closed" || kind === "timeout";
+  },
   randomIdempotencyKey: () => "idem-1",
 }));
 vi.mock("./agent.js", () => {
   agentModuleLoadCount();
   return { agentCommand };
 });
+vi.mock("../plugins/one-shot-diagnostics.js", () => ({
+  startOneShotDiagnosticsExporters,
+}));
+vi.mock("../audit/audit-recorder.js", () => ({
+  createAuditEventRecorder: (...args: unknown[]) => {
+    auditRecorderMocks.create(...args);
+    return {
+      recordExecutionIdentity: auditRecorderMocks.recordExecutionIdentity,
+      stop: auditRecorderMocks.stop,
+    };
+  },
+}));
 
 let originalForceConsoleToStderr = false;
-let zeroTimeoutGatewayRequestMs: number | undefined;
-
-function resetAgentCliCommandMocksForTest() {
-  vi.clearAllMocks();
-  agentViaGatewayTesting.resetLazyImportsForTests();
-  agentViaGatewayTesting.setGatewayAbortRetryDelaysMsForTests([0, 0, 0, 0]);
-  loadAgentSessionModuleMock.mockImplementation(async () => await import("./agent/session.js"));
-  agentViaGatewayTesting.setAgentSessionModuleLoaderForTests(loadAgentSessionModuleMock);
-  originalForceConsoleToStderr = loggingState.forceConsoleToStderr;
-  loggingState.forceConsoleToStderr = false;
-}
 
 beforeEach(() => {
-  resetAgentCliCommandMocksForTest();
+  originalExitCode = process.exitCode;
+  process.exitCode = undefined;
+  signalCaptures = [];
+  vi.clearAllMocks();
+  startOneShotDiagnosticsExporters.mockReset();
+  startOneShotDiagnosticsExporters.mockResolvedValue(null);
+  vi.stubEnv("OPENCLAW_GATEWAY_URL", "");
+  vi.doMock("./agent/session.runtime.js", async (importOriginal) => {
+    loadAgentSessionModuleMock();
+    return await importOriginal<typeof import("./agent/session.runtime.js")>();
+  });
+  originalForceConsoleToStderr = loggingState.forceConsoleToStderr;
+  loggingState.forceConsoleToStderr = false;
+  testStore = createTempStore();
 });
 
 afterEach(() => {
-  agentViaGatewayTesting.setGatewayAbortRetryDelaysMsForTests();
-  loggingState.forceConsoleToStderr = originalForceConsoleToStderr;
+  try {
+    for (const capture of signalCaptures) {
+      capture.dispose();
+    }
+    fs.rmSync(testStore.dir, { recursive: true, force: true });
+    vi.doUnmock("./agent/session.runtime.js");
+    vi.unstubAllEnvs();
+    configureExecutionIdentityAdmissionSink(() => false)();
+    vi.useRealTimers();
+    loggingState.forceConsoleToStderr = originalForceConsoleToStderr;
+  } finally {
+    process.exitCode = originalExitCode;
+    vi.restoreAllMocks();
+  }
 });
 
-describe("agentCliCommand", () => {
-  beforeAll(async () => {
-    const restoreForceConsoleToStderr = loggingState.forceConsoleToStderr;
-    resetAgentCliCommandMocksForTest();
-    try {
-      await withTempStore(async () => {
-        mockGatewaySuccessReply();
-
-        await agentCliCommand({ message: "hi", to: "+1555", timeout: "0" }, runtime);
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireFirstCallArg(callGateway, "gateway") as { timeoutMs?: number };
-        zeroTimeoutGatewayRequestMs = request.timeoutMs;
-      });
-    } finally {
-      agentViaGatewayTesting.setGatewayAbortRetryDelaysMsForTests();
-      loggingState.forceConsoleToStderr = restoreForceConsoleToStderr;
-    }
-  });
-
-  it("uses a timer-safe max gateway timeout when --timeout is 0", () => {
-    expect(zeroTimeoutGatewayRequestMs).toBe(2_147_000_000);
-  });
-
-  it("clamps oversized gateway timeout seconds", () => {
-    expect(agentViaGatewayTesting.resolveGatewayAgentTimeoutMs(Number.MAX_SAFE_INTEGER)).toBe(
-      MAX_TIMER_TIMEOUT_MS,
-    );
-  });
-
-  it("rejects partial gateway timeout values", async () => {
-    await withTempStore(async () => {
-      await expect(
-        agentCliCommand({ message: "hi", to: "+1555", timeout: "10s" }, runtime),
-      ).rejects.toThrow("Invalid --timeout");
-      expect(callGateway).not.toHaveBeenCalled();
-    });
-  });
-
-  it("uses gateway by default", async () => {
-    await withTempStore(async () => {
-      mockGatewaySuccessReply();
-
-      await agentCliCommand({ message: "hi", to: "+1555" }, runtime);
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      const request = requireRecord(requireFirstCallArg(callGateway, "gateway"), "gateway request");
-      expect(request.clientName).toBe("cli");
-      expect(request.mode).toBe("cli");
-      expect(request).not.toHaveProperty("scopes");
-      expect(request.params).toHaveProperty("cleanupBundleMcpOnRunEnd", true);
-      expect(agentCommand).not.toHaveBeenCalled();
-      expect(agentModuleLoadCount).not.toHaveBeenCalled();
-      expect(runtime.log).toHaveBeenCalledWith("hello");
-    });
-  });
-
-  it("reads a UTF-8 message file for gateway dispatch", async () => {
-    await withTempStore(async ({ dir }) => {
-      const messageFile = path.join(dir, "task.md");
-      const messageBody = 'first line\n```json\n{"ok":true}\n```\nsecond line\n';
-      fs.writeFileSync(messageFile, `\uFEFF${messageBody}`, "utf8");
-      mockGatewaySuccessReply();
-
-      await agentCliCommand({ messageFile, sessionKey: "agent:main:incident-42" }, runtime);
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      const request = requireRecord(requireFirstCallArg(callGateway, "gateway"), "gateway request");
-      const params = requireRecord(request.params, "gateway request params");
-      expect(params.message).toBe(messageBody);
-    });
-  });
-
-  it("reads a UTF-8 message file for local embedded dispatch", async () => {
-    await withTempStore(async ({ dir }) => {
-      const messageFile = path.join(dir, "task.md");
-      const messageBody = 'first line\n```json\n{"ok":true}\n```\nsecond line\n';
-      fs.writeFileSync(messageFile, `\uFEFF${messageBody}`, "utf8");
-      mockLocalAgentReply();
-
-      await agentCliCommand(
-        { messageFile, sessionKey: "agent:main:incident-42", local: true },
-        runtime,
-      );
-
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const opts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      expect(opts.message).toBe(messageBody);
-      expect(opts).not.toHaveProperty("messageFile");
-    });
-  });
-
-  it("rejects inline and file messages together", async () => {
-    await expect(
-      agentCliCommand(
-        { message: "inline", messageFile: "task.md", sessionKey: "agent:main:incident-42" },
-        runtime,
-      ),
-    ).rejects.toThrow("Use either --message or --message-file, not both");
-    expect(callGateway).not.toHaveBeenCalled();
-  });
-
-  it("reports missing message files before dispatch", async () => {
-    await withTempStore(async ({ dir }) => {
-      const messageFile = path.join(dir, "missing.md");
-
-      await expect(
-        agentCliCommand({ messageFile, sessionKey: "agent:main:incident-42" }, runtime),
-      ).rejects.toThrow("Message file not found");
-      expect(callGateway).not.toHaveBeenCalled();
-    });
-  });
-
-  it("rejects message files that are not valid UTF-8", async () => {
-    await withTempStore(async ({ dir }) => {
-      const messageFile = path.join(dir, "task.bin");
-      fs.writeFileSync(messageFile, Buffer.from([0xff]));
-
-      await expect(
-        agentCliCommand({ messageFile, sessionKey: "agent:main:incident-42" }, runtime),
-      ).rejects.toThrow("Message file must be valid UTF-8");
-      expect(callGateway).not.toHaveBeenCalled();
-    });
-  });
-
-  it.each(["/new", "/RESET", "/reset check status"] as const)(
-    "uses backend admin authority for %s gateway commands",
-    async (message) => {
-      await withTempStore(async () => {
-        mockGatewaySuccessReply();
-
-        await agentCliCommand({ message, sessionKey: "agent:main:main" }, runtime);
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireRecord(
-          requireFirstCallArg(callGateway, "gateway"),
-          "gateway request",
-        );
-        expect(request.clientName).toBe("gateway-client");
-        expect(request.mode).toBe("backend");
-        expect(request.scopes).toEqual(["operator.admin"]);
-        const params = requireRecord(request.params, "gateway request params");
-        expect(params.message).toBe(message);
-      });
-    },
-  );
-
-  it("uses an explicit session key as the gateway session selector", async () => {
-    await withTempStore(async () => {
-      mockGatewaySuccessReply();
-
-      await agentCliCommand({ message: "hi", sessionKey: "agent:main:incident-42" }, runtime);
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      const request = requireRecord(requireFirstCallArg(callGateway, "gateway"), "gateway request");
-      const params = requireRecord(request.params, "gateway request params");
-      expect(params.sessionKey).toBe("agent:main:incident-42");
-      expect(params.sessionId).toBeUndefined();
-      expect(params.to).toBeUndefined();
-      expect(request.config).toBe(loadConfig.mock.results[0]?.value);
-      expect(loadConfig).toHaveBeenCalledWith();
-      expect(agentCommand).not.toHaveBeenCalled();
-      expect(loadAgentSessionModuleMock).not.toHaveBeenCalled();
-    });
-  });
-
-  it("uses an agent-scoped --to value as the gateway session selector", async () => {
-    await withTempStore(async () => {
-      const sessionKey = "agent:main:openclaw-weixin:direct:o9cq802hhmfc@im.wechat";
-      mockGatewaySuccessReply();
-
-      await agentCliCommand({ message: "hi", to: sessionKey }, runtime);
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      const request = requireRecord(requireFirstCallArg(callGateway, "gateway"), "gateway request");
-      const params = requireRecord(request.params, "gateway request params");
-      expect(params.sessionKey).toBe(sessionKey);
-      expect(params.to).toBeUndefined();
-      expect(agentCommand).not.toHaveBeenCalled();
-      expect(loadAgentSessionModuleMock).not.toHaveBeenCalled();
-    });
-  });
-
-  it("retries gateway dispatch with shell env fallback only when credentials need it", async () => {
-    await withTempStore(async ({ store }) => {
-      const fastConfig = {
-        agents: { defaults: { timeoutSeconds: 600 } },
-        session: { store, mainKey: "main" },
-      };
-      const shellEnvConfig = {
-        ...fastConfig,
-        gateway: { auth: { mode: "token" as const } },
-      };
-      loadConfig.mockReset();
-      loadConfig.mockReturnValueOnce(fastConfig);
-      loadConfigWithShellEnvFallback.mockReset();
-      loadConfigWithShellEnvFallback.mockResolvedValueOnce(shellEnvConfig);
-      const authError = new Error("gateway agent requires credentials");
-      authError.name = "GatewayCredentialsRequiredError";
-      callGateway.mockRejectedValueOnce(authError);
-      mockGatewaySuccessReply();
-
-      await agentCliCommand({ message: "hi", sessionKey: "agent:main:incident-42" }, runtime);
-
-      expect(loadConfig).toHaveBeenCalledTimes(1);
-      expect(loadConfig).toHaveBeenCalledWith();
-      expect(loadConfigWithShellEnvFallback).toHaveBeenCalledTimes(1);
-      expect(loadConfigWithShellEnvFallback).toHaveBeenCalledWith();
-      expect(callGateway).toHaveBeenCalledTimes(2);
-      expect(requireRecord(callGateway.mock.calls[0]?.[0], "first gateway request").config).toBe(
-        fastConfig,
-      );
-      expect(requireRecord(callGateway.mock.calls[1]?.[0], "second gateway request").config).toBe(
-        shellEnvConfig,
-      );
-    });
-  });
-
-  it("retries gateway dispatch with shell env fallback for env URL auth", async () => {
-    await withTempStore(async ({ store }) => {
-      const fastConfig = {
-        agents: { defaults: { timeoutSeconds: 600 } },
-        session: { store, mainKey: "main" },
-      };
-      loadConfig.mockReset();
-      loadConfig.mockReturnValueOnce(fastConfig);
-      loadConfigWithShellEnvFallback.mockReset();
-      loadConfigWithShellEnvFallback.mockResolvedValueOnce(fastConfig);
-      const authError = new Error("gateway url override requires explicit credentials");
-      authError.name = "GatewayExplicitAuthRequiredError";
-      callGateway.mockRejectedValueOnce(authError);
-      mockGatewaySuccessReply();
-
-      await agentCliCommand({ message: "hi", sessionKey: "agent:main:incident-42" }, runtime);
-
-      expect(loadConfig).toHaveBeenCalledTimes(1);
-      expect(loadConfig).toHaveBeenCalledWith();
-      expect(loadConfigWithShellEnvFallback).toHaveBeenCalledTimes(1);
-      expect(loadConfigWithShellEnvFallback).toHaveBeenCalledWith();
-      expect(callGateway).toHaveBeenCalledTimes(2);
-    });
-  });
-
-  it("scopes legacy explicit session keys to the requested agent", async () => {
-    await withTempStore(
-      async () => {
-        mockGatewaySuccessReply();
-
-        await agentCliCommand({ message: "hi", agent: "ops", sessionKey: "incident-42" }, runtime);
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireRecord(
-          requireFirstCallArg(callGateway, "gateway"),
-          "gateway request",
-        );
-        const params = requireRecord(request.params, "gateway request params");
-        expect(params.agentId).toBe("ops");
-        expect(params.sessionKey).toBe("agent:ops:incident-42");
-      },
-      { agents: { list: [{ id: "main" }, { id: "ops" }] } },
-    );
-  });
-
-  it("accepts agent-prefixed session keys when only casing differs from --agent", async () => {
-    await withTempStore(
-      async () => {
-        mockGatewaySuccessReply();
-
-        await agentCliCommand(
-          { message: "hi", agent: "OPS", sessionKey: "agent:OPS:incident-42" },
-          runtime,
-        );
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireRecord(
-          requireFirstCallArg(callGateway, "gateway"),
-          "gateway request",
-        );
-        const params = requireRecord(request.params, "gateway request params");
-        expect(params.agentId).toBe("ops");
-        expect(params.sessionKey).toBe("agent:OPS:incident-42");
-      },
-      { agents: { list: [{ id: "main" }, { id: "ops" }] } },
-    );
-  });
-
-  it("scopes legacy explicit session keys to the default agent when no agent is requested", async () => {
-    await withTempStore(
-      async () => {
-        mockGatewaySuccessReply();
-
-        await agentCliCommand({ message: "hi", sessionKey: "incident-42" }, runtime);
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireRecord(
-          requireFirstCallArg(callGateway, "gateway"),
-          "gateway request",
-        );
-        const params = requireRecord(request.params, "gateway request params");
-        expect(params.agentId).toBeUndefined();
-        expect(params.sessionKey).toBe("agent:ops:incident-42");
-      },
-      { agents: { list: [{ id: "ops", default: true }, { id: "main" }] } },
-    );
-  });
-
-  it("prefers explicit session keys when a session id is also supplied", async () => {
-    await withTempStore(
-      async ({ store }) => {
-        fs.writeFileSync(
-          store,
-          JSON.stringify({
-            "agent:main:main": { sessionId: "existing-main-session", updatedAt: 1 },
-          }),
-        );
-        mockGatewaySuccessReply();
-
-        await agentCliCommand(
-          {
-            message: "hi",
-            sessionId: "existing-main-session",
-            sessionKey: "agent:ops:incident-42",
-          },
-          runtime,
-        );
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireRecord(
-          requireFirstCallArg(callGateway, "gateway"),
-          "gateway request",
-        );
-        const params = requireRecord(request.params, "gateway request params");
-        expect(params.sessionId).toBe("existing-main-session");
-        expect(params.sessionKey).toBe("agent:ops:incident-42");
-      },
-      { agents: { list: [{ id: "main" }, { id: "ops" }] } },
-    );
-  });
-
-  it("scopes legacy global session keys to the requested agent before gateway dispatch", async () => {
-    await withTempStore(
-      async () => {
-        mockGatewaySuccessReply();
-
-        await agentCliCommand({ message: "hi", agent: "ops", sessionKey: "global" }, runtime);
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireRecord(
-          requireFirstCallArg(callGateway, "gateway"),
-          "gateway request",
-        );
-        const params = requireRecord(request.params, "gateway request params");
-        expect(params.agentId).toBe("ops");
-        expect(params.sessionKey).toBe("agent:ops:global");
-      },
-      { agents: { list: [{ id: "main" }, { id: "ops" }] } },
-    );
-  });
-
-  it("preserves unscoped global session keys when no agent is requested", async () => {
-    await withTempStore(
-      async () => {
-        mockGatewaySuccessReply();
-
-        await agentCliCommand({ message: "hi", sessionKey: "global" }, runtime);
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireRecord(
-          requireFirstCallArg(callGateway, "gateway"),
-          "gateway request",
-        );
-        const params = requireRecord(request.params, "gateway request params");
-        expect(params.agentId).toBeUndefined();
-        expect(params.sessionKey).toBe("global");
-      },
-      { agents: { list: [{ id: "ops", default: true }, { id: "main" }] } },
-    );
-  });
-
-  it("preserves unscoped unknown session keys when no agent is requested", async () => {
-    await withTempStore(
-      async () => {
-        mockGatewaySuccessReply();
-
-        await agentCliCommand({ message: "hi", sessionKey: "unknown" }, runtime);
-
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        const request = requireRecord(
-          requireFirstCallArg(callGateway, "gateway"),
-          "gateway request",
-        );
-        const params = requireRecord(request.params, "gateway request params");
-        expect(params.agentId).toBeUndefined();
-        expect(params.sessionKey).toBe("unknown");
-      },
-      { agents: { list: [{ id: "ops", default: true }, { id: "main" }] } },
-    );
-  });
-
-  it("does not treat lazy channel deps as the process signal source", async () => {
-    await withTempStore(async () => {
-      mockGatewaySuccessReply();
-      const deps = new Proxy(
-        {},
-        {
-          get(target, property, receiver) {
-            if (property === "process") {
-              return async () => undefined;
-            }
-            return Reflect.get(target, property, receiver);
-          },
-        },
-      );
-
-      await agentCliCommand({ message: "hi", to: "+1555" }, runtime, deps);
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(agentCommand).not.toHaveBeenCalled();
-    });
-  });
-
-  it("exits for successful gateway runs when SIGTERM arrives before return", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      mockGatewaySuccessReply();
-      const signalRuntime: RuntimeEnv = {
-        log: vi.fn(() => {
-          signals.emit("SIGTERM");
-        }),
-        error: vi.fn(),
-        exit: vi.fn(),
-      };
-
-      const result = await agentCliCommand({ message: "hi", to: "+1555" }, signalRuntime, {
-        process: signals.processLike,
-      });
-
-      expect(result).toBeUndefined();
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(agentCommand).not.toHaveBeenCalled();
-      expect(signalRuntime.log).toHaveBeenCalledWith("hello");
-      expect(signalRuntime.exit).toHaveBeenCalledWith(143);
-    });
-  });
-
-  it.each([
-    ["SIGTERM", 143],
-    ["SIGINT", 130],
-  ] as const)(
-    "aborts an accepted gateway run using the accepted session key when %s interrupts the CLI",
-    async (signalName, exitCode) => {
-      await withTempStore(async () => {
-        const signals = createSignalProcess();
-        let sameConnectionAbort:
-          | { method: string; params: unknown; opts?: { timeoutMs?: number | null } }
-          | undefined;
-        callGateway.mockImplementation(async (requestValue: unknown) => {
-          const request = requireRecord(requestValue, "gateway request");
-          if (request.method === "agent") {
-            const onAccepted = request.onAccepted as ((payload: unknown) => void) | undefined;
-            const onSignalAbort = request.onSignalAbort as
-              | ((
-                  request: (
-                    method: string,
-                    params?: unknown,
-                    opts?: { timeoutMs?: number | null },
-                  ) => Promise<unknown>,
-                ) => Promise<void>)
-              | undefined;
-            const signal = request.signal as AbortSignal | undefined;
-            onAccepted?.({
-              status: "accepted",
-              runId: "run-signal",
-              sessionKey: "agent:main:explicit:reset-run",
-            });
-            return await new Promise((_, reject) => {
-              signal?.addEventListener(
-                "abort",
-                () => {
-                  void (async () => {
-                    await onSignalAbort?.(async (method, params, opts) => {
-                      sameConnectionAbort = { method, params, opts };
-                      return { ok: true, aborted: true, runIds: ["run-signal"] };
-                    });
-                    const err = new Error("gateway request aborted for agent");
-                    err.name = "AbortError";
-                    reject(err);
-                  })();
-                },
-                { once: true },
-              );
-            });
-          }
-          throw new Error(`unexpected gateway method ${String(request.method)}`);
-        });
-
-        const run = agentCliCommand({ message: "hi", to: "+1555" }, runtime, {
-          process: signals.processLike,
-        });
-        await waitForGatewayCall();
-        signals.emit(signalName);
-        expect(signals.listenerCount("SIGTERM")).toBe(0);
-        expect(signals.listenerCount("SIGINT")).toBe(0);
-
-        await run;
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        expect(runtime.exit).toHaveBeenCalledWith(exitCode);
-        expect(sameConnectionAbort?.method).toBe("chat.abort");
-        expect(sameConnectionAbort?.opts).toEqual({ timeoutMs: 2_000 });
-        expect(sameConnectionAbort?.params).toEqual({
-          sessionKey: "agent:main:explicit:reset-run",
-          runId: "run-signal",
-        });
-      });
-    },
-  );
-
-  it("aborts a gateway run by idempotency key before the accepted ack", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      let sameConnectionAbort:
-        | { method: string; params: unknown; opts?: { timeoutMs?: number | null } }
-        | undefined;
-      callGateway.mockImplementation(async (requestValue: unknown) => {
-        const request = requireRecord(requestValue, "gateway request");
-        if (request.method === "agent") {
-          const params = requireRecord(request.params, "gateway agent params");
-          expect(params.idempotencyKey).toBe("pre-accepted-run");
-          const onSignalAbort = request.onSignalAbort as
-            | ((
-                request: (
-                  method: string,
-                  params?: unknown,
-                  opts?: { timeoutMs?: number | null },
-                ) => Promise<unknown>,
-              ) => Promise<void>)
-            | undefined;
-          const signal = request.signal as AbortSignal | undefined;
-          return await new Promise((_, reject) => {
-            signal?.addEventListener(
-              "abort",
-              () => {
-                void (async () => {
-                  await onSignalAbort?.(async (method, paramsResult, opts) => {
-                    sameConnectionAbort = { method, params: paramsResult, opts };
-                    return { ok: true, aborted: true, runIds: ["pre-accepted-run"] };
-                  });
-                  const err = new Error("gateway request aborted before accepted ack");
-                  err.name = "AbortError";
-                  reject(err);
-                })();
-              },
-              { once: true },
-            );
-          });
-        }
-        throw new Error(`unexpected gateway method ${String(request.method)}`);
-      });
-
-      const run = agentCliCommand(
-        { message: "hi", sessionId: "pre-session", runId: "pre-accepted-run" },
-        runtime,
-        {
-          process: signals.processLike,
-        },
-      );
-      await waitForGatewayCall();
-      signals.emit("SIGTERM");
-
-      await run;
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-      expect(sameConnectionAbort?.method).toBe("chat.abort");
-      expect(sameConnectionAbort?.opts).toEqual({ timeoutMs: 2_000 });
-      expect(sameConnectionAbort?.params).toEqual({
-        sessionKey: "agent:main:explicit:pre-session",
-        runId: "pre-accepted-run",
-      });
-      expect(signals.listenerCount("SIGTERM")).toBe(0);
-      expect(signals.listenerCount("SIGINT")).toBe(0);
-    });
-  });
-
-  it("skips fallback abort when SIGTERM interrupts before the gateway request starts", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      callGateway.mockImplementation(async (requestValue: unknown) => {
-        const request = requireRecord(requestValue, "gateway request");
-        if (request.method === "agent") {
-          const signal = request.signal as AbortSignal | undefined;
-          return await new Promise((_, reject) => {
-            signal?.addEventListener(
-              "abort",
-              () => {
-                const err = new Error("gateway request aborted before start");
-                err.name = "AbortError";
-                reject(err);
-              },
-              { once: true },
-            );
-          });
-        }
-        throw new Error(`unexpected gateway method ${String(request.method)}`);
-      });
-
-      const run = agentCliCommand({ message: "hi", to: "+1555" }, runtime, {
-        process: signals.processLike,
-      });
-      await waitForGatewayCall();
-      signals.emit("SIGTERM");
-
-      await run;
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-      expect(signals.listenerCount("SIGTERM")).toBe(0);
-      expect(signals.listenerCount("SIGINT")).toBe(0);
-    });
-  });
-
-  it("retries same-connection abort before falling back to a new Gateway call", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      const sameConnectionAborts: Array<{
-        method: string;
-        params: unknown;
-        opts?: { timeoutMs?: number | null };
-      }> = [];
-      callGateway.mockImplementation(async (requestValue: unknown) => {
-        const request = requireRecord(requestValue, "gateway request");
-        if (request.method === "agent") {
-          const params = requireRecord(request.params, "gateway agent params");
-          expect(params.idempotencyKey).toBe("pre-accepted-run");
-          const onSignalAbort = request.onSignalAbort as
-            | ((
-                request: (
-                  method: string,
-                  params?: unknown,
-                  opts?: { timeoutMs?: number | null },
-                ) => Promise<unknown>,
-              ) => Promise<void>)
-            | undefined;
-          const signal = request.signal as AbortSignal | undefined;
-          return await new Promise((_, reject) => {
-            signal?.addEventListener(
-              "abort",
-              () => {
-                void (async () => {
-                  await onSignalAbort?.(async (method, paramsValue, opts) => {
-                    sameConnectionAborts.push({ method, params: paramsValue, opts });
-                    return sameConnectionAborts.length < 3
-                      ? { ok: true, aborted: false, runIds: [] }
-                      : { ok: true, aborted: true, runIds: ["pre-accepted-run"] };
-                  });
-                  const err = new Error("gateway request aborted before registration");
-                  err.name = "AbortError";
-                  reject(err);
-                })();
-              },
-              { once: true },
-            );
-          });
-        }
-        throw new Error(`unexpected gateway method ${String(request.method)}`);
-      });
-
-      const run = agentCliCommand(
-        { message: "hi", to: "+1555", runId: "pre-accepted-run" },
-        runtime,
-        {
-          process: signals.processLike,
-        },
-      );
-      await waitForGatewayCall();
-      signals.emit("SIGTERM");
-
-      await run;
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-      expect(sameConnectionAborts).toHaveLength(3);
-      expect(sameConnectionAborts.at(-1)).toEqual({
-        method: "chat.abort",
-        opts: { timeoutMs: 2_000 },
-        params: {
-          sessionKey: "agent:main:main",
-          runId: "pre-accepted-run",
-        },
-      });
-      expect(signals.listenerCount("SIGTERM")).toBe(0);
-      expect(signals.listenerCount("SIGINT")).toBe(0);
-    });
-  });
-
-  it("falls back to a new Gateway call when the same-connection abort is not confirmed", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      const sameConnectionAborts: Array<{
-        method: string;
-        params: unknown;
-        opts?: { timeoutMs?: number | null };
-      }> = [];
-      let fallbackAbort: Record<string, unknown> | undefined;
-      callGateway.mockImplementation(async (requestValue: unknown) => {
-        const request = requireRecord(requestValue, "gateway request");
-        if (request.method === "agent") {
-          const params = requireRecord(request.params, "gateway agent params");
-          expect(params.idempotencyKey).toBe("pre-accepted-run");
-          const onSignalAbort = request.onSignalAbort as
-            | ((
-                request: (
-                  method: string,
-                  params?: unknown,
-                  opts?: { timeoutMs?: number | null },
-                ) => Promise<unknown>,
-              ) => Promise<void>)
-            | undefined;
-          const signal = request.signal as AbortSignal | undefined;
-          return await new Promise((_, reject) => {
-            signal?.addEventListener(
-              "abort",
-              () => {
-                void (async () => {
-                  await onSignalAbort?.(async (method, paramsLocal, opts) => {
-                    sameConnectionAborts.push({ method, params: paramsLocal, opts });
-                    return { ok: true, aborted: false, runIds: [] };
-                  });
-                  const err = new Error("gateway request aborted before registration");
-                  err.name = "AbortError";
-                  reject(err);
-                })();
-              },
-              { once: true },
-            );
-          });
-        }
-        if (request.method === "chat.abort") {
-          fallbackAbort = request;
-          return { ok: true, aborted: true, runIds: ["pre-accepted-run"] };
-        }
-        throw new Error(`unexpected gateway method ${String(request.method)}`);
-      });
-
-      const run = agentCliCommand(
-        { message: "hi", to: "+1555", runId: "pre-accepted-run" },
-        runtime,
-        {
-          process: signals.processLike,
-        },
-      );
-      await waitForGatewayCall();
-      signals.emit("SIGTERM");
-
-      await run;
-      expect(callGateway).toHaveBeenCalledTimes(2);
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-      expect(sameConnectionAborts).toHaveLength(5);
-      expect(sameConnectionAborts.at(-1)).toEqual({
-        method: "chat.abort",
-        opts: { timeoutMs: 2_000 },
-        params: {
-          sessionKey: "agent:main:main",
-          runId: "pre-accepted-run",
-        },
-      });
-      expect(fallbackAbort?.method).toBe("chat.abort");
-      expect(fallbackAbort?.timeoutMs).toBe(2_000);
-      expect(fallbackAbort?.config).toBe(loadConfig.mock.results[0]?.value);
-      expect(fallbackAbort?.params).toEqual({
-        sessionKey: "agent:main:main",
-        runId: "pre-accepted-run",
-      });
-      expect(signals.listenerCount("SIGTERM")).toBe(0);
-      expect(signals.listenerCount("SIGINT")).toBe(0);
-    });
-  });
-
-  it("preserves backend admin authority when SIGTERM aborts a model override run", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      let sameConnectionAbort:
-        | { method: string; params: unknown; opts?: { timeoutMs?: number | null } }
-        | undefined;
-      callGateway.mockImplementation(async (requestValue: unknown) => {
-        const request = requireRecord(requestValue, "gateway request");
-        if (request.method === "agent") {
-          expect(request.clientName).toBe("gateway-client");
-          expect(request.mode).toBe("backend");
-          expect(request.scopes).toEqual(["operator.admin"]);
-          const onAccepted = request.onAccepted as ((payload: unknown) => void) | undefined;
-          const onSignalAbort = request.onSignalAbort as
-            | ((
-                request: (
-                  method: string,
-                  params?: unknown,
-                  opts?: { timeoutMs?: number | null },
-                ) => Promise<unknown>,
-              ) => Promise<void>)
-            | undefined;
-          const signal = request.signal as AbortSignal | undefined;
-          onAccepted?.({ status: "accepted", runId: "run-model-sigterm" });
-          return await new Promise((_, reject) => {
-            signal?.addEventListener(
-              "abort",
-              () => {
-                void (async () => {
-                  await onSignalAbort?.(async (method, params, opts) => {
-                    sameConnectionAbort = { method, params, opts };
-                    return { ok: true, aborted: true, runIds: ["run-model-sigterm"] };
-                  });
-                  const err = new Error("gateway request aborted for model override agent");
-                  err.name = "AbortError";
-                  reject(err);
-                })();
-              },
-              { once: true },
-            );
-          });
-        }
-        throw new Error(`unexpected gateway method ${String(request.method)}`);
-      });
-
-      const run = agentCliCommand(
-        { message: "hi", to: "+1555", model: "ollama/qwen3.5:9b" },
-        runtime,
-        {
-          process: signals.processLike,
-        },
-      );
-      await waitForGatewayCall();
-      signals.emit("SIGTERM");
-
-      await run;
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-      expect(sameConnectionAbort?.method).toBe("chat.abort");
-      expect(sameConnectionAbort?.opts).toEqual({ timeoutMs: 2_000 });
-      expect(sameConnectionAbort?.params).toEqual({
-        sessionKey: "agent:main:main",
-        runId: "run-model-sigterm",
-      });
-      expect(signals.listenerCount("SIGTERM")).toBe(0);
-      expect(signals.listenerCount("SIGINT")).toBe(0);
-    });
-  });
-
-  it("preserves backend admin authority for model override fallback aborts", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      const sameConnectionAborts: Array<{
-        method: string;
-        params: unknown;
-        opts?: { timeoutMs?: number | null };
-      }> = [];
-      let fallbackAbort: Record<string, unknown> | undefined;
-      callGateway.mockImplementation(async (requestValue: unknown) => {
-        const request = requireRecord(requestValue, "gateway request");
-        if (request.method === "agent") {
-          expect(request.clientName).toBe("gateway-client");
-          expect(request.mode).toBe("backend");
-          expect(request.scopes).toEqual(["operator.admin"]);
-          const onAccepted = request.onAccepted as ((payload: unknown) => void) | undefined;
-          const onSignalAbort = request.onSignalAbort as
-            | ((
-                request: (
-                  method: string,
-                  params?: unknown,
-                  opts?: { timeoutMs?: number | null },
-                ) => Promise<unknown>,
-              ) => Promise<void>)
-            | undefined;
-          const signal = request.signal as AbortSignal | undefined;
-          onAccepted?.({ status: "accepted", runId: "run-model-fallback" });
-          return await new Promise((_, reject) => {
-            signal?.addEventListener(
-              "abort",
-              () => {
-                void (async () => {
-                  await onSignalAbort?.(async (method, params, opts) => {
-                    sameConnectionAborts.push({ method, params, opts });
-                    return { ok: true, aborted: false, runIds: [] };
-                  });
-                  const err = new Error("gateway request aborted for model override agent");
-                  err.name = "AbortError";
-                  reject(err);
-                })();
-              },
-              { once: true },
-            );
-          });
-        }
-        if (request.method === "chat.abort") {
-          fallbackAbort = request;
-          return { ok: true, aborted: true, runIds: ["run-model-fallback"] };
-        }
-        throw new Error(`unexpected gateway method ${String(request.method)}`);
-      });
-
-      const run = agentCliCommand(
-        { message: "hi", to: "+1555", model: "ollama/qwen3.5:9b" },
-        runtime,
-        {
-          process: signals.processLike,
-        },
-      );
-      await waitForGatewayCall();
-      signals.emit("SIGTERM");
-
-      await run;
-      expect(callGateway).toHaveBeenCalledTimes(2);
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-      expect(sameConnectionAborts).toHaveLength(5);
-      expect(fallbackAbort?.method).toBe("chat.abort");
-      expect(fallbackAbort?.timeoutMs).toBe(2_000);
-      expect(fallbackAbort?.clientName).toBe("gateway-client");
-      expect(fallbackAbort?.mode).toBe("backend");
-      expect(fallbackAbort?.scopes).toEqual(["operator.admin"]);
-      expect(fallbackAbort?.config).toBe(loadConfig.mock.results[0]?.value);
-      expect(fallbackAbort?.params).toEqual({
-        sessionKey: "agent:main:main",
-        runId: "run-model-fallback",
-      });
-      expect(signals.listenerCount("SIGTERM")).toBe(0);
-      expect(signals.listenerCount("SIGINT")).toBe(0);
-    });
-  });
-
-  it("passes SIGTERM abort signals into local agent runs", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      agentCommand.mockImplementationOnce(async (opts: { abortSignal?: AbortSignal }) => {
-        expect(opts.abortSignal).toBeInstanceOf(AbortSignal);
-        return await new Promise((_, reject) => {
-          opts.abortSignal?.addEventListener(
-            "abort",
-            () => {
-              const err = new Error("local agent aborted");
-              err.name = "AbortError";
-              reject(err);
-            },
-            { once: true },
-          );
-        });
-      });
-
-      const run = agentCliCommand({ message: "hi", to: "+1555", local: true }, runtime, {
-        process: signals.processLike,
-      });
-      await waitForAgentCommandCall();
-      signals.emit("SIGTERM");
-
-      await run;
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-      expect(signals.listenerCount("SIGTERM")).toBe(0);
-      expect(signals.listenerCount("SIGINT")).toBe(0);
-    });
-  });
-
-  it("exits for local runs that resolve after SIGTERM aborts them", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      agentCommand.mockImplementationOnce(async (opts: { abortSignal?: AbortSignal }) => {
-        return await new Promise((resolve) => {
-          opts.abortSignal?.addEventListener(
-            "abort",
-            () => {
-              resolve({
-                payloads: [],
-                meta: { aborted: true },
-              } as unknown as Awaited<ReturnType<typeof AgentCommand>>);
-            },
-            { once: true },
-          );
-        });
-      });
-
-      const run = agentCliCommand({ message: "hi", to: "+1555", local: true }, runtime, {
-        process: signals.processLike,
-      });
-      await waitForAgentCommandCall();
-      signals.emit("SIGTERM");
-
-      await expect(run).resolves.toBeUndefined();
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-    });
-  });
-
-  it("exits for embedded fallback runs that resolve after SIGTERM aborts them", async () => {
-    await withTempStore(async () => {
-      const signals = createSignalProcess();
-      callGateway.mockRejectedValueOnce(createGatewayClosedError());
-      let resolveFallback: ((value: Awaited<ReturnType<typeof AgentCommand>>) => void) | undefined;
-      agentCommand.mockImplementationOnce(async (_opts: { abortSignal?: AbortSignal }) => {
-        return await new Promise((resolve) => {
-          resolveFallback = resolve;
-        });
-      });
-
-      const run = agentCliCommand({ message: "hi", to: "+1555" }, runtime, {
-        process: signals.processLike,
-      });
-      await waitForAgentCommandCall();
-      signals.emit("SIGTERM");
-      resolveFallback?.({
-        payloads: [],
-        meta: { aborted: true },
-      } as unknown as Awaited<ReturnType<typeof AgentCommand>>);
-
-      await expect(run).resolves.toBeUndefined();
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(runtime.exit).toHaveBeenCalledWith(143);
-    });
-  });
-
-  it("does not route abort errors through embedded gateway fallback classification", async () => {
-    await withTempStore(async () => {
-      const err = new Error("gateway request aborted for agent");
-      err.name = "AbortError";
-      callGateway.mockRejectedValueOnce(err);
-
-      await expect(agentCliCommand({ message: "hi", to: "+1555" }, runtime)).rejects.toThrow(
-        "gateway request aborted for agent",
-      );
-
-      expect(isGatewayTransportError).not.toHaveBeenCalled();
-      expect(agentCommand).not.toHaveBeenCalled();
-    });
-  });
-
-  it("aborts while waiting for a transient gateway retry", async () => {
-    vi.useFakeTimers();
-    try {
-      await withTempStore(async () => {
-        const signals = createSignalProcess();
-        callGateway.mockRejectedValueOnce(createGatewayNormalCloseError());
-
-        const run = agentCliCommand({ message: "hi", to: "+1555" }, runtime, {
-          process: signals.processLike,
-        });
-        for (
-          let attempt = 0;
-          attempt < 10 && mockMessages(runtime.error).length === 0;
-          attempt += 1
-        ) {
-          await Promise.resolve();
-        }
-        signals.emit("SIGTERM");
-
-        await expect(run).resolves.toBeUndefined();
-        expect(callGateway).toHaveBeenCalledTimes(1);
-        expect(agentCommand).not.toHaveBeenCalled();
-        expect(runtime.exit).toHaveBeenCalledWith(143);
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("stays silent when the gateway returns an intentional empty reply", async () => {
-    await withTempStore(async () => {
-      callGateway.mockResolvedValue({
-        runId: "idem-1",
-        status: "ok",
-        summary: "completed",
-        result: {
-          payloads: [],
-          meta: { stub: true },
-        },
-      });
-
-      await agentCliCommand({ message: "hi", to: "+1555" }, runtime);
-
-      expect(runtime.log).not.toHaveBeenCalled();
-    });
-  });
-
-  it("logs non-ok gateway summaries when payloads are empty", async () => {
-    await withTempStore(async () => {
-      callGateway.mockResolvedValue({
-        runId: "idem-1",
-        status: "timeout",
-        summary: "aborted",
-        result: {
-          payloads: [],
-          meta: { aborted: true },
-        },
-      });
-
-      await agentCliCommand({ message: "hi", to: "+1555" }, runtime);
-
-      expect(runtime.log).toHaveBeenCalledWith("aborted");
-    });
-  });
-
-  it("surfaces duplicate in-flight gateway runs without pretending a reply arrived", async () => {
-    await withTempStore(async () => {
-      callGateway.mockResolvedValue({
-        runId: "idem-1",
-        status: "in_flight",
-        sessionKey: "agent:main:main",
-      });
-
-      await agentCliCommand({ message: "hi", to: "+1555", runId: "idem-1" }, runtime);
-
-      expect(runtime.error).toHaveBeenCalledWith(
-        "Agent run idem-1 is already in flight; not starting a duplicate run.",
-      );
-      expect(runtime.log).not.toHaveBeenCalledWith("No reply from agent.");
-    });
-  });
-
-  it("passes model overrides through gateway requests", async () => {
-    await withTempStore(async () => {
-      mockGatewaySuccessReply();
-
-      await agentCliCommand({ message: "hi", to: "+1555", model: "ollama/qwen3.5:9b" }, runtime);
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      const request = requireRecord(requireFirstCallArg(callGateway, "gateway"), "gateway request");
-      expect(request.clientName).toBe("gateway-client");
-      expect(request.mode).toBe("backend");
-      expect(request.scopes).toEqual(["operator.admin"]);
-      const params = requireRecord(request.params, "gateway request params");
-      expect(params.model).toBe("ollama/qwen3.5:9b");
-    });
-  });
-
-  it("routes diagnostics to stderr before JSON gateway execution", async () => {
-    await withTempStore(async () => {
-      const response = {
-        runId: "idem-1",
-        status: "ok",
-        result: {
-          payloads: [{ text: "hello" }],
-          meta: { stub: true },
-        },
-      };
-      callGateway.mockImplementationOnce(async () => {
-        expect(loggingState.forceConsoleToStderr).toBe(true);
-        return response;
-      });
-
-      await agentCliCommand({ message: "hi", to: "+1555", json: true }, jsonRuntime);
-
-      expect(jsonRuntime.writeJson).toHaveBeenCalledWith(response, 2);
-      expect(jsonRuntime.log).not.toHaveBeenCalled();
-    });
-  });
-
-  it("promotes gateway deliveryStatus to the top-level JSON response", async () => {
-    await withTempStore(async () => {
-      const deliveryStatus = {
-        requested: true,
-        attempted: true,
-        status: "sent",
-        succeeded: true,
-        resultCount: 1,
-      };
-      const response = {
-        runId: "idem-1",
-        status: "ok",
-        result: {
-          payloads: [{ text: "hello" }],
-          meta: { stub: true },
-          deliveryStatus,
-        },
-      };
-      callGateway.mockResolvedValue(response);
-
-      await agentCliCommand({ message: "hi", to: "+1555", json: true, deliver: true }, jsonRuntime);
-
-      expect(jsonRuntime.writeJson).toHaveBeenCalledWith(
-        {
-          ...response,
-          deliveryStatus,
-        },
-        2,
-      );
-      expect(jsonRuntime.log).not.toHaveBeenCalled();
-    });
-  });
-
-  it("falls back to embedded agent when gateway fails", async () => {
-    await withTempStore(async () => {
-      callGateway.mockRejectedValue(createGatewayClosedError());
-      mockLocalAgentReply();
-
-      await agentCliCommand({ message: "hi", to: "+1555" }, runtime);
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const fallbackOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      const resultMetaOverrides = requireRecord(
-        fallbackOpts.resultMetaOverrides,
-        "fallback metadata",
-      );
-      expect(resultMetaOverrides.transport).toBe("embedded");
-      expect(resultMetaOverrides.fallbackFrom).toBe("gateway");
-      expect(
-        mockMessages(runtime.error).some((message) =>
-          message.includes("EMBEDDED FALLBACK: Gateway agent failed"),
-        ),
-      ).toBe(true);
-      expect(runtime.log).toHaveBeenCalledWith("local");
-    });
-  });
-
-  it("retries transient normal gateway closes before embedded fallback", async () => {
-    vi.useFakeTimers();
-    try {
-      await withTempStore(async () => {
-        callGateway
-          .mockRejectedValueOnce(createGatewayNormalCloseError())
-          .mockRejectedValueOnce(createGatewayNormalCloseError())
-          .mockResolvedValue({
-            runId: "idem-1",
-            status: "ok",
-            result: {
-              payloads: [{ text: "remote" }],
-              meta: { stub: true },
-            },
-          });
-
-        const command = agentCliCommand({ message: "hi", to: "+1555" }, runtime);
-        await vi.advanceTimersByTimeAsync(1_000);
-        await vi.advanceTimersByTimeAsync(2_000);
-        await command;
-
-        expect(callGateway).toHaveBeenCalledTimes(3);
-        const idempotencyKeys = callGateway.mock.calls.map(
-          ([call]) => (call as { params?: { idempotencyKey?: unknown } }).params?.idempotencyKey,
-        );
-        expect(new Set(idempotencyKeys).size).toBe(1);
-        expect(agentCommand).not.toHaveBeenCalled();
-        expect(
-          mockMessages(runtime.error).filter((message) =>
-            message.includes("Gateway agent connection closed during handshake"),
-          ),
-        ).toHaveLength(2);
-        expect(runtime.log).toHaveBeenCalledWith("remote");
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("preserves explicit session keys for embedded fallback when the gateway closes", async () => {
-    await withTempStore(async () => {
-      callGateway.mockRejectedValue(createGatewayClosedError());
-      mockLocalAgentReply();
-
-      await agentCliCommand({ message: "hi", sessionKey: "agent:main:incident-42" }, runtime);
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const fallbackOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      expect(fallbackOpts.sessionKey).toBe("agent:main:incident-42");
-      expect(fallbackOpts.resultMetaOverrides).toMatchObject({
-        transport: "embedded",
-        fallbackFrom: "gateway",
-      });
-    });
-  });
-
-  it("does not fall back to embedded agent for gateway request errors", async () => {
-    await withTempStore(async () => {
-      callGateway.mockRejectedValue(
-        Object.assign(new Error("missing scope: operator.admin"), {
-          name: "GatewayClientRequestError",
-          gatewayCode: "INVALID_REQUEST",
-        }),
-      );
-
-      await expect(agentCliCommand({ message: "hi", to: "+1555" }, runtime)).rejects.toThrow(
-        "missing scope: operator.admin",
-      );
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(agentCommand).not.toHaveBeenCalled();
-      expect(
-        mockMessages(runtime.error).some((message) => message.includes("EMBEDDED FALLBACK")),
-      ).toBe(false);
-    });
-  });
-
-  it("uses a fresh embedded session when gateway agent times out", async () => {
-    await withTempStore(async () => {
-      callGateway.mockRejectedValue(createGatewayTimeoutError());
-      mockLocalAgentReply();
-
-      await agentCliCommand(
-        {
-          message: "hi",
-          sessionId: "locked-session",
-          runId: "locked-run",
-        },
-        runtime,
-      );
-
-      expect(callGateway).toHaveBeenCalledTimes(1);
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const fallbackOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      const fallbackSessionId = String(fallbackOpts.sessionId);
-      const fallbackSessionKey = String(fallbackOpts.sessionKey);
-      expect(fallbackSessionId).toMatch(/^gateway-fallback-/);
-      expect(fallbackSessionId).not.toBe("locked-session");
-      expect(fallbackSessionKey).toBe(`agent:main:explicit:${fallbackSessionId}`);
-      expect(fallbackOpts.runId).toBe(fallbackSessionId);
-      const resultMetaOverrides = requireRecord(
-        fallbackOpts.resultMetaOverrides,
-        "fallback metadata",
-      );
-      expect(resultMetaOverrides.transport).toBe("embedded");
-      expect(resultMetaOverrides.fallbackFrom).toBe("gateway");
-      expect(resultMetaOverrides.fallbackReason).toBe("gateway_timeout");
-      expect(resultMetaOverrides.fallbackSessionId).toBe(fallbackSessionId);
-      expect(resultMetaOverrides.fallbackSessionKey).toBe(fallbackSessionKey);
-      expect(
-        mockMessages(runtime.error).some((message) =>
-          message.includes("Gateway agent timed out; running embedded agent with fresh session"),
-        ),
-      ).toBe(true);
-      expect(runtime.log).toHaveBeenCalledWith("local");
-    });
-  });
-
-  it("uses the explicit session key agent for timeout fallback sessions", async () => {
-    await withTempStore(async () => {
-      callGateway.mockRejectedValue(createGatewayTimeoutError());
-      mockLocalAgentReply();
-
-      await agentCliCommand({ message: "hi", sessionKey: "agent:ops:incident-42" }, runtime);
-
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const fallbackOpts = requireFirstCallArg(agentCommand, "embedded agent") as {
-        sessionId?: string;
-        sessionKey?: string;
-      };
-      expect(fallbackOpts.sessionId).toMatch(/^gateway-fallback-/);
-      expect(fallbackOpts.sessionKey).toBe(`agent:ops:explicit:${fallbackOpts.sessionId}`);
-    });
-  });
-
-  it("uses the default-scoped legacy session key agent for timeout fallback sessions", async () => {
-    await withTempStore(
-      async () => {
-        callGateway.mockRejectedValue(createGatewayTimeoutError());
-        mockLocalAgentReply();
-
-        await agentCliCommand({ message: "hi", sessionKey: "incident-42" }, runtime);
-
-        expect(agentCommand).toHaveBeenCalledTimes(1);
-        const fallbackOpts = requireFirstCallArg(agentCommand, "embedded agent") as {
-          sessionId?: string;
-          sessionKey?: string;
-        };
-        expect(fallbackOpts.sessionId).toMatch(/^gateway-fallback-/);
-        expect(fallbackOpts.sessionKey).toBe(`agent:ops:explicit:${fallbackOpts.sessionId}`);
-        expect(loadConfig.mock.calls).toEqual([[], []]);
-      },
-      { agents: { list: [{ id: "ops", default: true }, { id: "main" }] } },
-    );
-  });
-
-  it("uses the default agent for timeout fallback with unscoped global session keys", async () => {
-    await withTempStore(
-      async () => {
-        callGateway.mockRejectedValue(createGatewayTimeoutError());
-        mockLocalAgentReply();
-
-        await agentCliCommand({ message: "hi", sessionKey: "global" }, runtime);
-
-        expect(agentCommand).toHaveBeenCalledTimes(1);
-        const fallbackOpts = requireFirstCallArg(agentCommand, "embedded agent") as {
-          sessionId?: string;
-          sessionKey?: string;
-        };
-        expect(fallbackOpts.sessionId).toMatch(/^gateway-fallback-/);
-        expect(fallbackOpts.sessionKey).toBe(`agent:ops:explicit:${fallbackOpts.sessionId}`);
-      },
-      { agents: { list: [{ id: "ops", default: true }, { id: "main" }] } },
-    );
-  });
-
-  it("keeps timeout fallback from replacing the routed conversation session key", async () => {
-    await withTempStore(async () => {
-      callGateway.mockRejectedValue(createGatewayTimeoutError());
-      mockLocalAgentReply();
-
-      await agentCliCommand(
-        {
-          message: "hi",
-          to: "+1555",
-        },
-        runtime,
-      );
-
-      const fallbackOpts = requireFirstCallArg(agentCommand, "embedded agent") as {
-        sessionId?: string;
-        sessionKey?: string;
-        to?: string;
-      };
-      expect(fallbackOpts.to).toBe("+1555");
-      expect(fallbackOpts.sessionId).toMatch(/^gateway-fallback-/);
-      expect(fallbackOpts.sessionKey).toBe(`agent:main:explicit:${fallbackOpts.sessionId}`);
-      expect(fallbackOpts.sessionKey).not.toBe("agent:main:+1555");
-    });
-  });
-
-  it("passes fallback metadata into JSON embedded fallback output", async () => {
-    await withTempStore(async () => {
-      callGateway.mockRejectedValue(createGatewayClosedError());
-      agentCommand.mockImplementationOnce(async (opts, rt) => {
-        expect(loggingState.forceConsoleToStderr).toBe(true);
-        const resultMetaOverrides = (
-          opts as {
-            resultMetaOverrides?: { transport?: string; fallbackFrom?: string };
-          }
-        ).resultMetaOverrides;
-        const meta = {
-          durationMs: 1,
-          agentMeta: { sessionId: "s", provider: "p", model: "m" },
-          ...resultMetaOverrides,
-        };
-        rt?.log?.(
-          JSON.stringify(
-            {
-              payloads: [{ text: "local" }],
-              meta,
-            },
-            null,
-            2,
-          ),
-        );
-        return {
-          payloads: [{ text: "local" }],
-          meta,
-        } as unknown as Awaited<ReturnType<typeof AgentCommand>>;
-      });
-
-      const result = await agentCliCommand({ message: "hi", to: "+1555", json: true }, jsonRuntime);
-
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const fallbackOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      const resultMetaOverrides = requireRecord(
-        fallbackOpts.resultMetaOverrides,
-        "fallback metadata",
-      );
-      expect(resultMetaOverrides.transport).toBe("embedded");
-      expect(resultMetaOverrides.fallbackFrom).toBe("gateway");
-      expect(
-        mockMessages(jsonRuntime.error).some((message) =>
-          message.includes("EMBEDDED FALLBACK: Gateway agent failed"),
-        ),
-      ).toBe(true);
-      expect(loggingState.forceConsoleToStderr).toBe(true);
-      expect(jsonRuntime.log).toHaveBeenCalledTimes(1);
-      const jsonPayload = requireFirstCallArg(jsonRuntime.log, "json runtime log");
-      const payload = requireRecord(JSON.parse(String(jsonPayload)), "json log payload");
-      expect(payload.payloads).toEqual([{ text: "local" }]);
-      const payloadMeta = requireRecord(payload.meta, "json log metadata");
-      expect(payloadMeta.durationMs).toBe(1);
-      expect(payloadMeta.transport).toBe("embedded");
-      expect(payloadMeta.fallbackFrom).toBe("gateway");
-      const resultRecord = requireRecord(result, "command result");
-      const resultMeta = requireRecord(resultRecord.meta, "command result metadata");
-      expect(resultMeta.durationMs).toBe(1);
-      expect(resultMeta.transport).toBe("embedded");
-      expect(resultMeta.fallbackFrom).toBe("gateway");
-    });
-  });
-
-  it("skips gateway when --local is set", async () => {
-    await withTempStore(async () => {
-      mockLocalAgentReply();
-
-      await agentCliCommand(
-        {
-          message: "hi",
-          to: "+1555",
-          local: true,
-        },
-        runtime,
-      );
-
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const localOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      expect(localOpts.cleanupBundleMcpOnRunEnd).toBe(true);
-      expect(localOpts.cleanupCliLiveSessionOnRunEnd).toBe(true);
-      expect(localOpts.oneShotCliRun).toBe(true);
-      expect(localOpts).not.toHaveProperty("resultMetaOverrides");
-      expect(runtime.log).toHaveBeenCalledWith("local");
-    });
-  });
-
-  it("preserves inline message whitespace for local embedded runs", async () => {
-    await withTempStore(async () => {
-      mockLocalAgentReply();
-
-      await agentCliCommand(
-        {
-          message: "  keep spaces  ",
-          to: "+1555",
-          local: true,
-        },
-        runtime,
-      );
-
-      const localOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      expect(localOpts.message).toBe("  keep spaces  ");
-    });
-  });
-
-  it("passes explicit session keys to local embedded runs", async () => {
-    await withTempStore(async () => {
-      mockLocalAgentReply();
-
-      await agentCliCommand(
-        {
-          message: "hi",
-          sessionKey: "agent:main:incident-42",
-          local: true,
-        },
-        runtime,
-      );
-
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const localOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      expect(localOpts.sessionKey).toBe("agent:main:incident-42");
-    });
-  });
-
-  it("scopes legacy explicit session keys before local embedded runs", async () => {
-    await withTempStore(async () => {
-      mockLocalAgentReply();
-
-      await agentCliCommand(
-        {
-          message: "hi",
-          agent: "ops",
-          sessionKey: "incident-42",
-          local: true,
-        },
-        runtime,
-      );
-
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const localOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      expect(localOpts.agentId).toBe("ops");
-      expect(localOpts.sessionKey).toBe("agent:ops:incident-42");
-      expect(loadRuntimeConfig).toHaveBeenCalledWith();
-    });
-  });
-
-  it("rejects malformed agent-prefixed session keys before gateway or local fallback", async () => {
-    await withTempStore(async () => {
-      await expect(
-        agentCliCommand({ message: "hi", sessionKey: "agent:main" }, runtime),
-      ).rejects.toThrow(
-        'Invalid --session-key "agent:main". Agent-prefixed session keys must use agent:<agent-id>:<session-key>.',
-      );
-
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(agentCommand).not.toHaveBeenCalled();
-    });
-  });
-
-  it("rejects explicit session keys whose agent does not match --agent", async () => {
-    await withTempStore(async () => {
-      await expect(
-        agentCliCommand(
-          { message: "hi", agent: "ops", sessionKey: "agent:main:incident-42" },
-          runtime,
-        ),
-      ).rejects.toThrow('Agent id "ops" does not match session key agent "main".');
-
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(agentCommand).not.toHaveBeenCalled();
-    });
-  });
-
-  it("forces bundle MCP cleanup on embedded fallback", async () => {
-    await withTempStore(async () => {
-      callGateway.mockRejectedValue(createGatewayClosedError());
-      mockLocalAgentReply();
-
-      await agentCliCommand({ message: "hi", to: "+1555" }, runtime);
-
-      expect(agentCommand).toHaveBeenCalledTimes(1);
-      const fallbackOpts = requireRecord(
-        requireFirstCallArg(agentCommand, "embedded agent"),
-        "embedded agent options",
-      );
-      expect(fallbackOpts.cleanupBundleMcpOnRunEnd).toBe(true);
-      expect(fallbackOpts.cleanupCliLiveSessionOnRunEnd).toBe(true);
-      expect(fallbackOpts.oneShotCliRun).toBe(false);
-    });
-  });
-
-  for (const message of [
-    "/compact",
-    "/compact Keep recent decisions.",
-    "/compact:Keep recent decisions.",
-    "/COMPACT",
-    "  /Compact  ",
-  ]) {
-    it(`rejects ${JSON.stringify(message)} from the CLI before any gateway or embedded turn`, async () => {
-      await withTempStore(async () => {
-        callGateway.mockRejectedValue(createGatewayTimeoutError());
-
-        await agentCliCommand(
-          { message, sessionId: "locked-session", runId: "locked-run", timeout: "0" },
-          runtime,
-        );
-      });
-
-      // The slash-command handler rejects CLI senders, so a /compact turn would
-      // otherwise fall through to a normal turn and exit 0 without compacting.
-      // It must fail loudly before touching the gateway or a fresh embedded session.
-      expect(callGateway).not.toHaveBeenCalled();
-      expect(agentCommand).not.toHaveBeenCalled();
-      expect(runtime.exit).toHaveBeenCalledWith(1);
-      const errorMessages = mockMessages(runtime.error);
-      expect(errorMessages.some((m) => m.includes("openclaw sessions compact"))).toBe(true);
-      expect(errorMessages.some((m) => m.includes("EMBEDDED FALLBACK"))).toBe(false);
+it.each(["", "   "])("rejects blank --to %j before local or Gateway dispatch", async (to) => {
+  for (const local of [false, true]) {
+    await expect(runText({ local, to })).rejects.toMatchObject({
+      name: "ExpectedCliError",
+      message: "--to must not be blank",
     });
   }
+  expectUncalled(callGateway, agentCommand);
+});
 
-  it("rejects /compact from --message-file before any gateway or embedded turn", async () => {
-    await withTempStore(async ({ dir }) => {
-      const messageFile = path.join(dir, "compact.md");
-      fs.writeFileSync(messageFile, "/compact:Keep recent decisions.", "utf8");
-      callGateway.mockRejectedValue(createGatewayTimeoutError());
-
-      await agentCliCommand(
-        { messageFile, sessionId: "locked-session", runId: "locked-run", timeout: "0" },
-        runtime,
-      );
+it.each([
+  { message: "hi", clientName: "cli", mode: "cli" },
+  { message: "/reset check status", clientName: "gateway-client", mode: "backend" },
+])(
+  "uses $mode authority with the local gateway for $message",
+  async ({ message, clientName, mode }) => {
+    mockConfig(testStore.store, { agents: { ownership: "explicit", entries: { solo: {} } } });
+    const thinkingClamp =
+      "Thinking level clamped to off for ollama/llama3.2 (requested high; preference retained).";
+    callGateway.mockResolvedValue({
+      ...gatewaySuccessReply("hello"),
+      result: {
+        payloads: [{ text: "hello" }],
+        meta: { requestShaping: { thinking: "off", thinkingClamp } },
+      },
     });
 
-    expect(callGateway).not.toHaveBeenCalled();
-    expect(agentCommand).not.toHaveBeenCalled();
-    expect(runtime.exit).toHaveBeenCalledWith(1);
-    const errorMessages = mockMessages(runtime.error);
-    expect(errorMessages.some((m) => m.includes("openclaw sessions compact"))).toBe(true);
-    expect(errorMessages.some((m) => m.includes("EMBEDDED FALLBACK"))).toBe(false);
-  });
-
-  it("does not mistake a /compacting-prefixed message for the /compact control command", async () => {
-    await withTempStore(async () => {
-      mockGatewaySuccessReply();
-
-      await agentCliCommand(
-        { message: "/compacting the report, please", to: "+15555550123", timeout: "0" },
-        runtime,
-      );
-    });
+    await agentCliCommand({ message, to: "+1555", timeout: "20" }, runtime);
 
     expect(callGateway).toHaveBeenCalledTimes(1);
-    expect(runtime.exit).not.toHaveBeenCalledWith(1);
+    const request = gatewayRequest();
+    expect(request).toMatchObject({
+      clientName,
+      mode,
+      scopes: ["operator.admin"],
+      timeoutMs: null,
+      params: { message, agentId: "solo", timeout: 20 },
+    });
+    expect(request.params).not.toHaveProperty("cleanupBundleMcpOnRunEnd");
+    expectUncalled(agentCommand, agentModuleLoadCount);
+    expect(runtime.log).toHaveBeenCalledWith("hello");
+    expect(runtime.log).toHaveBeenCalledWith(thinkingClamp);
+    expectUncalled(startOneShotDiagnosticsExporters, loadRuntimeConfig);
+  },
+);
+
+it("keeps ordinary gateway URL override runs least-privilege", async () => {
+  vi.stubEnv("OPENCLAW_GATEWAY_URL", "wss://gateway-override.example");
+  mockRemoteGatewayRoster("sole");
+
+  await runTo();
+
+  expect(callGateway).toHaveBeenCalledTimes(2);
+  const request = gatewayRequest(1);
+  expect(request).toMatchObject({ clientName: "cli", mode: "cli" });
+  expect(request).not.toHaveProperty("scopes");
+});
+
+it("uses the explicit remote selection and session-id contract", async () => {
+  mockConfig(testStore.store, remoteGatewayConfig);
+  mockRemoteGatewayRoster("explicit", ["ops", "research"]);
+  await expect(runText({})).rejects.toMatchObject({
+    code: "AGENT_SELECTION_REQUIRED",
+    agentIds: ["ops", "research"],
   });
+  expect(callGateway).toHaveBeenCalledOnce();
+
+  mockRemoteGatewayRoster("explicit", ["ops", "research"]);
+  await runText({ sessionId: "remote-session" });
+  const request = requireRecord(callGateway.mock.calls.at(-1)?.[0], "agent request");
+  expect(request.params).toMatchObject({
+    agentId: undefined,
+    sessionId: "remote-session",
+    sessionKey: undefined,
+  });
+  expect(loadAgentSessionModuleMock).not.toHaveBeenCalled();
+});
+
+it("forwards a remote bare key unchanged with an explicit agent", async () => {
+  mockConfig(testStore.store, remoteGatewayConfig);
+  await runText({ agent: "ops", sessionKey: "incident-42" });
+
+  expect(gatewayParams()).toMatchObject({ agentId: "ops", sessionKey: "incident-42" });
+  expect(loadAgentSessionModuleMock).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["retained-owner scoped main", "work", "per-sender", "agent:ops:work"],
+  ["retained-owner global", "main", "global", undefined],
+  ["persisted fixed-store global", "main", "global", "global"],
+] as const)(
+  "dispatches a bare turn to the %s session",
+  async (name, mainKey, scope, sessionKey) => {
+    const agents = {
+      ownership: "explicit" as const,
+      defaults: { sessionStore: { agentId: "ops" } },
+      entries: { ops: {}, research: {} },
+    };
+    const config =
+      name === "persisted fixed-store global"
+        ? { agents, session: { scope } }
+        : createCanonicalAgentConfigFixture({
+            agents: { list: [{ id: "ops", default: true }, { id: "research" }] },
+            session: { mainKey, scope },
+          }).config;
+    mockConfig(testStore.store, config);
+    mockGatewaySuccessReply();
+    await runText({});
+    expect(gatewayRequest().params).toMatchObject({ agentId: undefined, sessionKey });
+  },
+);
+
+it("keeps an ownerless explicit global session fail-closed through --local", async () => {
+  mockConfig(testStore.store, {
+    agents: { entries: { ops: {}, research: {} } },
+    session: { scope: "global" },
+  });
+  const runtimeConfig = loadRuntimeConfig();
+  loadRuntimeConfig.mockReturnValue({
+    ...runtimeConfig,
+    agents: { ...runtimeConfig.agents, ownership: "explicit" },
+  });
+
+  await expect(runText({ local: true, sessionKey: "global" })).rejects.toMatchObject({
+    code: "AGENT_SELECTION_REQUIRED",
+  });
+  expect(agentCommand).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("reads literal UTF-8 files (symlink chain=%s)", async (symlinks) => {
+  const { dir } = testStore;
+  const messageFile = path.join(dir, process.platform === "win32" ? "task.md" : " task.md ");
+  const messageBody = 'first line\n```json\n{"ok":true}\n```\nsecond line\n';
+  fs.writeFileSync(messageFile, `\uFEFF${messageBody}`, "utf8");
+  if (process.platform !== "win32") {
+    fs.writeFileSync(messageFile.trim(), "wrong neighboring prompt", "utf8");
+  }
+  let inputFile = messageFile;
+  if (symlinks) {
+    for (const name of ["link-a.md", "link-b.md", "link-c.md"]) {
+      const link = path.join(dir, name);
+      fs.symlinkSync(inputFile, link);
+      inputFile = link;
+    }
+  }
+  mockGatewaySuccessReply();
+
+  await runMessageFile(inputFile);
+
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(gatewayParams()).toMatchObject({
+    message: messageBody,
+    sessionKey: "agent:main:incident-42",
+  });
+  expect(gatewayRequest().config).toBe(loadConfig.mock.results[0]?.value);
+  expectUncalled(agentCommand, loadAgentSessionModuleMock);
+});
+
+it.each([
+  ["missing", "Message file not found"],
+  ["invalid UTF-8", "Message file must be valid UTF-8"],
+  ["oversized", "File exceeds 4194304 bytes"],
+  ["directory", "Message file is a directory:"],
+])("rejects a %s message file before dispatch", async (kind, error) => {
+  const { dir } = testStore;
+  const messageFile = path.join(dir, "message");
+  if (kind === "invalid UTF-8") {
+    fs.writeFileSync(messageFile, Buffer.from([0xff]));
+  } else if (kind === "oversized") {
+    fs.writeFileSync(messageFile, Buffer.alloc(5 * 1024 * 1024, "x"));
+  } else if (kind === "directory") {
+    fs.mkdirSync(messageFile);
+  }
+  await expect(runMessageFile(messageFile)).rejects.toThrow(error);
+  expect(callGateway).not.toHaveBeenCalled();
+});
+
+it.skipIf(process.platform !== "linux")(
+  "reads a procfs file-descriptor link without resolving it to a pathname",
+  async () => {
+    const { dir } = testStore;
+    const realFile = path.join(dir, "procfs-source.md");
+    fs.writeFileSync(realFile, "hello from procfs descriptor", "utf-8");
+    const sourceHandle = await fs.promises.open(realFile, "r");
+    fs.unlinkSync(realFile);
+    try {
+      await runMessageFile(`/proc/self/fd/${sourceHandle.fd}`);
+    } finally {
+      await sourceHandle.close();
+    }
+
+    expect(callGateway).toHaveBeenCalledTimes(1);
+    expect(gatewayParams().message).toBe("hello from procfs descriptor");
+  },
+);
+
+it.skipIf(process.platform === "win32")("reads a FIFO message file until EOF", async () => {
+  const { dir } = testStore;
+  const messageFile = path.join(dir, "pipe.md");
+  execFileSync("mkfifo", [messageFile]);
+  mockGatewaySuccessReply();
+
+  const dispatch = runMessageFile(messageFile);
+  const writer = (async () => {
+    const handle = await fs.promises.open(messageFile, "w");
+    try {
+      await handle.writeFile("hello from fifo");
+    } finally {
+      await handle.close();
+    }
+  })();
+  await dispatch;
+  await writer;
+
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(gatewayParams().message).toBe("hello from fifo");
+});
+
+it("uses an agent-scoped --to value as the gateway session selector", async () => {
+  const sessionKey = "agent:main:openclaw-weixin:direct:o9cq802hhmfc@im.wechat";
+  mockGatewaySuccessReply();
+
+  await runText({ to: sessionKey });
+
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(gatewayParams()).toMatchObject({ sessionKey, to: undefined });
+  expectUncalled(agentCommand, loadAgentSessionModuleMock);
+});
+
+it("retries gateway dispatch with shell env fallback for env URL auth", async () => {
+  const fastConfig = loadConfig();
+  loadConfig.mockReset();
+  loadConfig.mockReturnValueOnce(fastConfig);
+  loadConfigWithShellEnvFallback.mockReset();
+  loadConfigWithShellEnvFallback.mockResolvedValueOnce(fastConfig);
+  const authError = new Error("gateway url override requires explicit credentials");
+  authError.name = "GatewayExplicitAuthRequiredError";
+  callGateway.mockRejectedValueOnce(authError);
+  mockGatewaySuccessReply();
+
+  await runText({ sessionKey: "agent:main:incident-42" });
+
+  expect(loadConfig).toHaveBeenCalledTimes(1);
+  expect(loadConfig).toHaveBeenCalledWith();
+  expect(loadConfigWithShellEnvFallback).toHaveBeenCalledTimes(1);
+  expect(loadConfigWithShellEnvFallback).toHaveBeenCalledWith();
+  expect(callGateway).toHaveBeenCalledTimes(2);
+});
+
+it("retries gateway dispatch with shell env fallback on a state database schema refusal and preserves it if the retry still refuses", async () => {
+  const fastConfig = loadConfig();
+  const refusal = new SqliteSchemaVersionError("State database uses newer schema version 999.");
+
+  loadConfig.mockReset();
+  loadConfig.mockReturnValueOnce(fastConfig);
+  loadConfigWithShellEnvFallback.mockReset();
+  loadConfigWithShellEnvFallback.mockResolvedValueOnce(fastConfig);
+  callGateway.mockRejectedValueOnce(refusal);
+  mockGatewaySuccessReply();
+
+  await runText({ sessionKey: "agent:main:incident-42" });
+
+  expect(loadConfigWithShellEnvFallback).toHaveBeenCalledTimes(1);
+  expect(callGateway).toHaveBeenCalledTimes(2);
+
+  loadConfig.mockReset();
+  loadConfig.mockReturnValueOnce(fastConfig);
+  loadConfigWithShellEnvFallback.mockReset();
+  loadConfigWithShellEnvFallback.mockResolvedValueOnce(fastConfig);
+  callGateway.mockReset();
+  callGateway.mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal);
+
+  await expect(runText({ sessionKey: "agent:main:incident-42" })).rejects.toBe(refusal);
+  expect(loadConfigWithShellEnvFallback).toHaveBeenCalledTimes(1);
+  expect(callGateway).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["incident-42", "agent:ops:incident-42"],
+  ["unknown", "unknown"],
+])("normalizes the implicit-owner session key %s to %s", async (sessionKey, expected) => {
+  mockConfig(testStore.store, createExplicitSystemAgentConfig("ops", ["ops", "main"]));
+  mockGatewaySuccessReply();
+
+  await runText({ sessionKey });
+
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(gatewayParams()).toMatchObject({ agentId: undefined, sessionKey: expected });
+});
+
+it("exits for successful gateway runs when SIGTERM arrives before return", async () => {
+  const signals = captureAgentCliSignals();
+  mockGatewaySuccessReply();
+  const signalRuntime = { ...createRuntime(), log: vi.fn(() => signals.emit("SIGTERM")) };
+
+  const result = await runText({ to: "+1555" }, signalRuntime);
+
+  expect(result).toBeUndefined();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(agentCommand).not.toHaveBeenCalled();
+  expect(signalRuntime.log).toHaveBeenCalledWith("hello");
+  expect(signalRuntime.exit).toHaveBeenCalledWith(143);
+});
+
+it.each([
+  ["accepted", "run-signal", "agent:main:explicit:reset-run"],
+  ["recipient", "recipient-pre-accepted-run", "agent:ops:main"],
+  ["not-started", "", ""],
+  ["retry", "pre-accepted-run", "agent:main:main"],
+  ["fallback", "pre-accepted-run", "agent:main:main"],
+  ["model-fallback", "run-model-fallback", "agent:main:main"],
+])("settles SIGTERM for %s gateway routing", async (mode, runId, sessionKey) => {
+  const accepted = mode === "accepted",
+    recipient = mode === "recipient";
+  const retry = ["retry", "fallback", "model-fallback"].includes(mode);
+  const fallback = mode.endsWith("fallback");
+  const model = mode === "model-fallback" ? "ollama/qwen3.5:9b" : undefined;
+  if (recipient) {
+    mockConfig(testStore.store, {
+      agents: { entries: { main: {}, ops: {} } },
+      session: { dmScope: "per-channel-peer" },
+    });
+  }
+  const signals = captureAgentCliSignals(),
+    started = createDeferredCore();
+  const aborts: GatewayAbortCall[] = [];
+  let fallbackAbort: Record<string, unknown> | undefined;
+  mockAbortableAgent(
+    async (request) => {
+      const signal = request.signal as AbortSignal | undefined;
+      if (mode === "not-started") {
+        return rejectOnGatewayAbort(signal);
+      }
+      const params = requireRecord(request.params, "gateway agent params");
+      if (recipient) {
+        expect(params).toMatchObject({
+          agentId: "ops",
+          channel: "whatsapp",
+          to: "+15551234567",
+          idempotencyKey: runId,
+        });
+        expect(params.sessionKey).toBeUndefined();
+      } else if (retry) {
+        expect(params.idempotencyKey).toBe(model ? "idem-1" : runId);
+      }
+      if (model) {
+        expect(request).toMatchObject(backendAuthority);
+      }
+      if (accepted || model) {
+        const onAccepted = request.onAccepted as ((payload: unknown) => void) | undefined;
+        onAccepted?.({
+          status: "accepted",
+          runId,
+          ...(accepted ? { sessionKey, agentId: "main" } : {}),
+        });
+      }
+      const onSignalAbort = request.onSignalAbort as GatewaySignalAbort | undefined;
+      started.resolve();
+      return rejectOnGatewayAbort(signal, async () => {
+        await onSignalAbort?.(async (method, abortParams, opts) => {
+          aborts.push({ method, params: abortParams, opts });
+          const aborted = !retry || (!fallback && aborts.length >= 3);
+          return { ok: true, aborted, runIds: aborted ? [runId] : [] };
+        });
+      });
+    },
+    fallback
+      ? (request) => {
+          fallbackAbort = request;
+          return { ok: true, aborted: true, runIds: [runId] };
+        }
+      : undefined,
+  );
+  const run = runTo(
+    recipient
+      ? { agent: "ops", channel: "whatsapp", to: "+15551234567", runId }
+      : retry
+        ? { runId: model ? undefined : runId, model }
+        : {},
+  );
+  if (retry) {
+    await Promise.race([run, started.promise]);
+    expect(callGateway).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+  } else {
+    await waitForGatewayCall();
+  }
+  signals.emit("SIGTERM");
+  if (accepted) {
+    expectNoSignalListeners(signals);
+  }
+  if (retry) {
+    await vi.runAllTimersAsync();
+  }
+  await run;
+  expect(runtime.exit).toHaveBeenCalledWith(143);
+  if (!recipient) {
+    expect(callGateway).toHaveBeenCalledTimes(fallback ? 2 : 1);
+  }
+  if (mode === "not-started") {
+    expectNoSignalListeners(signals);
+    return;
+  }
+  const lastAbort = aborts.at(-1);
+  if (retry) {
+    expect(aborts).toHaveLength(fallback ? 5 : 3);
+    expect(lastAbort).toEqual({
+      method: "chat.abort",
+      opts: { timeoutMs: 2_000 },
+      params: { sessionKey, runId },
+    });
+    expectNoSignalListeners(signals);
+  } else {
+    expect(lastAbort?.method).toBe("chat.abort");
+    expect(lastAbort?.params).toEqual({
+      sessionKey,
+      runId,
+      ...(accepted ? { agentId: "main" } : {}),
+    });
+    if (accepted) {
+      expect(lastAbort?.opts).toEqual({ timeoutMs: 2_000 });
+    }
+  }
+  if (fallback) {
+    expect(fallbackAbort).toMatchObject({ method: "chat.abort", timeoutMs: 2_000 });
+    expect(fallbackAbort?.params).toEqual({ sessionKey, runId });
+    expect(fallbackAbort?.config).toBe(loadConfig.mock.results[0]?.value);
+    if (model) {
+      expect(fallbackAbort).toMatchObject(backendAuthority);
+    }
+  }
+});
+
+it.each([
+  { signal: "SIGTERM", exitCode: 143, outcome: "reject" },
+  { signal: "SIGINT", exitCode: 130, outcome: "failed" },
+] as const)(
+  "releases local state after $signal ($outcome)",
+  async ({ signal, exitCode, outcome }) => {
+    const signals = captureAgentCliSignals();
+    agentCommand.mockImplementationOnce(async (opts: { abortSignal?: AbortSignal }) => {
+      expect(opts.abortSignal).toBeInstanceOf(AbortSignal);
+      return await new Promise((resolve, reject) => {
+        opts.abortSignal?.addEventListener(
+          "abort",
+          () => {
+            if (outcome === "failed") {
+              resolve(
+                recordAgentRunTerminalOutcome(
+                  { payloads: [], meta: { aborted: true } },
+                  "failed",
+                ) as unknown as Awaited<ReturnType<typeof AgentCommand>>,
+              );
+              return;
+            }
+            const err = new Error("local agent aborted");
+            err.name = "AbortError";
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const run = runTo({ local: true });
+    await waitForAgentCommandCall();
+    signals.emit(signal);
+
+    await expect(run).resolves.toBeUndefined();
+    expect(callGateway).not.toHaveBeenCalled();
+    expect(runtime.exit).toHaveBeenCalledWith(exitCode);
+    expectNoSignalListeners(signals);
+  },
+);
+
+function createGatewayRefusedError() {
+  return createGatewayUnreachableTransportError({
+    cause: Object.assign(new AggregateError([], ""), { code: "ECONNREFUSED" }),
+    connectionDetails: {
+      url: "ws://localhost:18789",
+      urlSource: "local loopback",
+      message: "Gateway target: ws://localhost:18789",
+    },
+  });
+}
+
+function createGatewayRestartUpgradeError() {
+  return new GatewayClientRequestError({
+    code: "UNAVAILABLE",
+    message: "gateway rejected websocket upgrade (HTTP 503)",
+    retryable: true,
+    details: { reason: "websocket-upgrade-rejected", httpStatus: 503 },
+  });
+}
+
+it("waits out a Gateway restart of about 16 seconds before the turn is sent", async () => {
+  vi.useFakeTimers();
+  const gatewayStarted = createDeferredCore();
+  callGateway
+    .mockImplementationOnce(async () => {
+      gatewayStarted.resolve();
+      throw createGatewayRefusedError();
+    })
+    .mockRejectedValueOnce(createGatewayRestartUpgradeError())
+    .mockRejectedValueOnce(createGatewayRefusedError())
+    .mockRejectedValueOnce(createGatewayRefusedError())
+    .mockResolvedValueOnce(gatewaySuccessReply("hello"));
+
+  const run = runText({ sessionKey: "agent:main:restart" });
+  await gatewayStarted.promise;
+  await vi.advanceTimersByTimeAsync(18_000);
+  await run;
+
+  expect(callGateway).toHaveBeenCalledTimes(5);
+  expect(mockMessages(runtime.error)).toEqual([
+    "Gateway refused the connection; retrying in 1000ms before failing.",
+    "Gateway is restarting; retrying in 2000ms before failing.",
+    "Gateway refused the connection; retrying in 5000ms before failing.",
+    "Gateway refused the connection; retrying in 10000ms before failing.",
+  ]);
+  expect(runtime.log).toHaveBeenCalledWith("hello");
+});
+
+it.each([
+  { earlier: "unsent", reconnect: createGatewayRefusedError },
+  { earlier: "dispatched", reconnect: createGatewayRefusedError },
+  { earlier: "accepted", reconnect: createGatewayRefusedError },
+  { earlier: "accepted", reconnect: createGatewayRestartUpgradeError },
+] as const)(
+  "stops retrying a $reconnect.name reconnect and never resends a $earlier turn",
+  async ({ earlier, reconnect }) => {
+    vi.useFakeTimers();
+    const error = reconnect();
+    const gatewayStarted = createDeferredCore();
+    callGateway.mockImplementation(async (request: { onAccepted?: (payload: unknown) => void }) => {
+      gatewayStarted.resolve();
+      if (earlier !== "unsent" && callGateway.mock.calls.length === 1) {
+        if (earlier === "accepted") {
+          request.onAccepted?.({ status: "accepted", runId: "gateway-run" });
+        }
+        throw Object.assign(createGatewayNormalCloseError(), { requestDispatched: true });
+      }
+      throw error;
+    });
+
+    const rejection = expect(runText({ sessionKey: "agent:main:restart" })).rejects.toBe(error);
+    await gatewayStarted.promise;
+    await vi.advanceTimersByTimeAsync(18_000);
+    await rejection;
+
+    expect(callGateway).toHaveBeenCalledTimes(earlier === "unsent" ? 5 : 2);
+    expect(mockMessages(runtime.error).join("\n").includes("may still be running")).toBe(
+      earlier !== "unsent",
+    );
+  },
+);
+
+it("aborts while waiting for a transient gateway retry", async () => {
+  vi.useFakeTimers();
+  const signals = captureAgentCliSignals();
+  callGateway.mockRejectedValueOnce(createGatewayNormalCloseError());
+
+  const run = runTo();
+  for (let attempt = 0; attempt < 10 && mockMessages(runtime.error).length === 0; attempt += 1) {
+    await Promise.resolve();
+  }
+  signals.emit("SIGTERM");
+
+  await expect(run).resolves.toBeUndefined();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(agentCommand).not.toHaveBeenCalled();
+  expect(runtime.exit).toHaveBeenCalledWith(143);
+});
+
+it.each([
+  { json: false, ok: true, withdrawn: false },
+  { json: true, ok: false, withdrawn: true },
+  { json: false, ok: false, withdrawn: true },
+])(
+  "renders timeout with json=$json, RPC ok=$ok, withdrawn=$withdrawn",
+  async ({ json, ok, withdrawn }) => {
+    const response = {
+      runId: "idem-1",
+      status: "timeout",
+      summary: withdrawn ? "Input was not delivered. Raise --timeout and retry." : "timeout",
+      ...(withdrawn
+        ? { reason: "input_withdrawn_before_turn", pendingInputId: "withdrawn-input" }
+        : {}),
+      result: { payloads: [], meta: { stopReason: "timeout" } },
+    };
+    callGateway.mockImplementation(() =>
+      settleGatewayAgentRequest({
+        response: {
+          ok,
+          payload: response,
+          ...(ok ? {} : { error: { code: "UNAVAILABLE", message: "deadline elapsed" } }),
+        },
+      }),
+    );
+
+    await runText({ to: "+1555", json }, jsonRuntime);
+
+    expect(process.exitCode).toBe(1);
+    expect(jsonRuntime.exit).not.toHaveBeenCalled();
+    expect(jsonRuntime.log).toHaveBeenCalledTimes(!json && !withdrawn ? 1 : 0);
+    if (json) {
+      expect(jsonRuntime.writeJson).toHaveBeenCalledExactlyOnceWith(
+        { ...response, status: ok ? "timeout" : "cancelled" },
+        2,
+      );
+    } else {
+      expect(withdrawn ? jsonRuntime.error : jsonRuntime.log).toHaveBeenCalledWith(
+        response.summary,
+      );
+    }
+  },
+);
+
+it("surfaces duplicate in-flight gateway runs without pretending a reply arrived", async () => {
+  callGateway.mockResolvedValue({
+    runId: "idem-1",
+    status: "in_flight",
+    sessionKey: "agent:main:main",
+  });
+
+  await runTo({ runId: "idem-1" });
+
+  expect(runtime.error).toHaveBeenCalledWith(
+    "Agent run idem-1 is already in flight; not starting a duplicate run.",
+  );
+  expect(runtime.log).not.toHaveBeenCalledWith("No reply from agent.");
+  expect(runtime.exit).not.toHaveBeenCalled();
+  expect(process.exitCode).toBe(1);
+});
+
+it("promotes gateway deliveryStatus to the top-level JSON response", async () => {
+  const deliveryStatus = {
+    requested: true,
+    attempted: true,
+    status: "sent",
+    succeeded: true,
+    resultCount: 1,
+  };
+  const response = gatewaySuccessReply("hello");
+  const deliveredResponse = { ...response, result: { ...response.result, deliveryStatus } };
+  callGateway.mockImplementationOnce(async () => {
+    expect(loggingState.forceConsoleToStderr).toBe(true);
+    return deliveredResponse;
+  });
+
+  await runJson({ to: "+1555", json: true, deliver: true });
+
+  expect(jsonRuntime.writeJson).toHaveBeenCalledWith(
+    {
+      ...deliveredResponse,
+      deliveryStatus,
+    },
+    2,
+  );
+  expect(jsonRuntime.log).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["accepted negative final", true, "gateway-final", "gateway-final"],
+  ["cached final only", false, "gateway-cached", "gateway-cached"],
+  ["accepted final without ID", true, undefined, "gateway-accepted"],
+  ["non-string final ID", false, 123, undefined],
+] as const)(
+  "reports only observed Gateway run provenance for %s",
+  async (_label, wasAccepted, finalId, runId) => {
+    mockConfig(testStore.store, remoteGatewayConfig);
+    const payload =
+      finalId === undefined
+        ? { status: "error" }
+        : {
+            runId: finalId,
+            ...(typeof finalId === "string" ? { privateResult: "not-for-cli" } : {}),
+          };
+    const error = new GatewayClientRequestError({
+      code: "UNAVAILABLE",
+      message: "turn failed",
+      details: { runId: "not-provenance", privateResult: "not-for-cli" },
+      retryable: true,
+      retryAfterMs: 250,
+    });
+    callGateway.mockImplementation((request: { onAccepted?: (payload: unknown) => void }) =>
+      settleGatewayAgentRequest({
+        accepted: wasAccepted ? { status: "accepted", runId: "gateway-accepted" } : undefined,
+        onAccepted: request.onAccepted,
+        requestError: error,
+        response: {
+          ok: false,
+          payload,
+          error: { code: error.code, message: error.message },
+        },
+      }),
+    );
+    await expectGatewayFailure(error, runId);
+    expect(error).toMatchObject({
+      name: "GatewayClientRequestError",
+      code: "UNAVAILABLE",
+      retryable: true,
+      retryAfterMs: 250,
+      details: { runId: "not-provenance" },
+    });
+  },
+);
+
+it("preserves error identity and uncertainty for an accepted timeout", async () => {
+  mockConfig(testStore.store, remoteGatewayConfig);
+  const error = createGatewayTimeoutError();
+  const runId = "gateway-accepted";
+  callGateway.mockImplementation(async (request: { onAccepted?: (payload: unknown) => void }) => {
+    request.onAccepted?.({ status: "accepted", runId });
+    throw error;
+  });
+  await expectGatewayFailure(error, runId);
+  const hint = mockMessages(jsonRuntime.error).join("\n");
+  expect(hint).toContain("Gateway agent call");
+  expect(hint).toContain("may still be running");
+  expect(hint).toContain("--local");
+  expect(hint).toContain("timed out");
+  expect(hint).toContain(`accepted run ${runId}`);
+  expect(hint).not.toContain("--timeout");
+});
+
+it("does not promote arbitrary thrown object fields into Gateway provenance", async () => {
+  mockConfig(testStore.store, remoteGatewayConfig);
+  const error = Object.assign(new Error("local failure"), {
+    runId: "forged",
+    origin: "gateway",
+    responsePayload: { runId: "forged" },
+    details: { runId: "forged" },
+  });
+  callGateway.mockRejectedValue(error);
+  await expect(runJson({ sessionKey: "agent:ops:run-proof", json: true })).rejects.toBe(error);
+  expectCliError(error);
+});
+
+it.each([false, true])(
+  "owns only the local audit writer it creates (existing sink=%s)",
+  async (existingSink) => {
+    mockConfig(testStore.store, { logging: { audit: { executionIdentity: true } } });
+    const clearSink = existingSink
+      ? configureExecutionIdentityAdmissionSink(() => true)
+      : undefined;
+    try {
+      agentCommand.mockImplementationOnce(async () => {
+        expect(hasExecutionIdentityAdmissionSink()).toBe(true);
+        return localResult();
+      });
+
+      await runTo({ local: true });
+
+      expect(auditRecorderMocks.create).toHaveBeenCalledTimes(existingSink ? 0 : 1);
+      expect(auditRecorderMocks.stop).toHaveBeenCalledTimes(existingSink ? 0 : 1);
+      expect(hasExecutionIdentityAdmissionSink()).toBe(existingSink);
+    } finally {
+      clearSink?.();
+    }
+  },
+);
+
+it("shows the requested model's memory diagnosis in local text and JSON after fallback exhaustion", async () => {
+  const { runWithModelFallback } = await import("../agents/model-fallback-runner.js");
+  const { FailoverError } = await import("../agents/failover/error.js");
+  const { MODEL_MEMORY_FAILURE_NOTICE } =
+    await import("../agents/failover/assistant-request-failure-copy.js");
+  const failure = await runWithModelFallback({
+    cfg: {},
+    provider: "ollama",
+    model: "large",
+    fallbacksOverride: ["ollama/small"],
+    skipAuthProfileRuntime: true,
+    run: async (provider, model) => {
+      if (model === "large") {
+        throw new FailoverError("500 REQUESTED_RAW_CANARY", {
+          provider,
+          model,
+          reason: "route_unavailable",
+          userMessage: MODEL_MEMORY_FAILURE_NOTICE,
+        });
+      }
+      throw new FailoverError("503 FALLBACK_RAW_CANARY", {
+        provider,
+        model,
+        status: 503,
+        reason: "server_error",
+      });
+    },
+  }).catch((err: unknown) => err);
+  expect(failure).toMatchObject({
+    reason: "server_error",
+    requested: { provider: "ollama", model: "large" },
+  });
+  const run = (json = false) => {
+    agentCommand.mockRejectedValueOnce(failure);
+    return runText({ to: "+1555", local: true, json }, json ? jsonRuntime : runtime);
+  };
+  const human = await run().catch((err: unknown) => err);
+  const machine = await run(true).catch((err: unknown) => err);
+  expect.soft(formatCliOperatorError(human)).toBe(MODEL_MEMORY_FAILURE_NOTICE);
+  expect.soft(formatCliJsonFailure(machine).error.message).toBe(MODEL_MEMORY_FAILURE_NOTICE);
+  vi.stubEnv("OPENCLAW_DEBUG", "1");
+  await expect(run()).rejects.toBe(failure);
+});
+
+it.each(["success", "run failure", "exporter failure"])(
+  "handles local diagnostics: %s",
+  async (outcome) => {
+    const stop = vi.fn(async () => {});
+    const error = Object.assign(new Error("embedded run failed"), { runId: "local-run" });
+    if (outcome === "exporter failure") {
+      startOneShotDiagnosticsExporters.mockRejectedValue(new Error("exporter start failed"));
+    } else {
+      startOneShotDiagnosticsExporters.mockResolvedValue({ stop });
+    }
+    if (outcome === "run failure") {
+      agentCommand.mockRejectedValueOnce(error);
+    } else {
+      mockLocalAgentReply();
+    }
+    if (outcome === "run failure") {
+      await expect(runTo({ local: true })).rejects.toThrow("embedded run failed");
+      expectCliError(error);
+      expect(stop).toHaveBeenCalledTimes(1);
+      return;
+    }
+    if (outcome === "exporter failure") {
+      await runTo({ local: true });
+      expect(agentCommand).toHaveBeenCalledTimes(1);
+      expect(runtime.log).toHaveBeenCalledWith("local");
+      expect(
+        mockMessages(runtime.error).some((message) =>
+          message.includes("diagnostics exporter startup failed"),
+        ),
+      ).toBe(true);
+      return;
+    }
+    await runJson({ to: "+1555", local: true, json: true });
+    expect(callGateway).not.toHaveBeenCalled();
+    expect(agentCommand).toHaveBeenCalledTimes(1);
+    expect(startOneShotDiagnosticsExporters).toHaveBeenCalledWith(
+      expect.objectContaining({ suppressStdoutDiagnosticLogs: true }),
+    );
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(loadRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(auditRecorderMocks.create).not.toHaveBeenCalled();
+    expect(agentCommand.mock.calls[0]?.[0]).toMatchObject({
+      cleanupBundleMcpOnRunEnd: true,
+      cleanupCliLiveSessionOnRunEnd: true,
+      oneShotCliRun: true,
+    });
+    const startOrder = expectDefined(
+      startOneShotDiagnosticsExporters.mock.invocationCallOrder[0],
+      "exporter start",
+    );
+    const runOrder = expectDefined(agentCommand.mock.invocationCallOrder[0], "embedded agent");
+    const stopOrder = expectDefined(stop.mock.invocationCallOrder[0], "exporter stop");
+    expect(startOrder).toBeLessThan(runOrder);
+    expect(runOrder).toBeLessThan(stopOrder);
+  },
+);
+
+it.each([false, true])(
+  "retains provenance across transient normal closes (accepted=%s)",
+  async (accepted) => {
+    vi.useFakeTimers();
+    const error = createGatewayNormalCloseError();
+    const gatewayStarted = createDeferredCore();
+    callGateway.mockImplementation(async (request: { onAccepted?: (payload: unknown) => void }) => {
+      gatewayStarted.resolve();
+      if (accepted && callGateway.mock.calls.length === 1) {
+        request.onAccepted?.({ status: "accepted", runId: "gateway-before-retry" });
+        throw createGatewayNormalCloseError();
+      }
+      throw error;
+    });
+
+    const command = runText({ sessionKey: "agent:main:retry-provenance" });
+    const rejection = expect(command).rejects.toBe(error);
+    await gatewayStarted.promise;
+    await vi.advanceTimersByTimeAsync(33_000);
+    await rejection;
+
+    expect(callGateway).toHaveBeenCalledTimes(6);
+    const idempotencyKeys = callGateway.mock.calls.map(
+      ([call]) => (call as { params?: { idempotencyKey?: unknown } }).params?.idempotencyKey,
+    );
+    expect(new Set(idempotencyKeys).size).toBe(1);
+    expectCliError(error, accepted ? { runId: "gateway-before-retry", origin: "gateway" } : {});
+    expect(agentCommand).not.toHaveBeenCalled();
+    expect(
+      mockMessages(runtime.error).filter((message) =>
+        message.includes("Gateway agent connection closed during handshake"),
+      ),
+    ).toHaveLength(5);
+    expect(
+      mockMessages(runtime.error).some(
+        (message) =>
+          message.includes("Gateway agent call connection closed") && message.includes("--local"),
+      ),
+    ).toBe(true);
+  },
+);
+
+it("maps a failed local terminal outcome to exit 1", async () => {
+  agentCommand.mockResolvedValueOnce(
+    recordAgentRunTerminalOutcome(
+      {
+        payloads: [{ text: "provider failed", isError: true }],
+        meta: { error: new Error("provider failed") },
+      },
+      "failed",
+    ),
+  );
+
+  await runTo({ local: true });
+
+  expect(process.exitCode).toBe(1);
+});
+
+it("scopes legacy explicit session keys before local embedded runs", async () => {
+  mockLocalAgentReply();
+
+  await runText({
+    agent: "ops",
+    sessionKey: "incident-42",
+    local: true,
+  });
+
+  expect(callGateway).not.toHaveBeenCalled();
+  expect(agentCommand).toHaveBeenCalledTimes(1);
+  expect(agentCommand.mock.calls[0]?.[0]).toMatchObject({
+    agentId: "ops",
+    sessionKey: "agent:ops:incident-42",
+  });
+  expect(loadRuntimeConfig).toHaveBeenCalledWith();
+});
+
+it("rejects an unrepresentable or partially rewritten --agent instead of dispatching", async () => {
+  mockConfig(testStore.store, {
+    agents: { ownership: "explicit", entries: { main: {}, support: { name: "客服" } } },
+  });
+  mockGatewaySuccessReply();
+  await expect(runText({ agent: "客服" })).rejects.toThrow(/--agent/);
+  await expect(runText({ agent: "support 客服" })).rejects.toThrow(/--agent/);
+  expectUncalled(callGateway, agentCommand);
+  await runText({ agent: "SUPPORT" });
+  expect(gatewayParams().agentId).toBe("support");
+});
+
+it.each([
+  [
+    "malformed agent session key",
+    { sessionKey: "agent:main" },
+    'Invalid --session-key "agent:main". Agent-prefixed session keys must use agent:<agent-id>:<session-key>.',
+  ],
+  [
+    "mismatched session owner",
+    { sessionKey: "agent:main:incident-42", agent: "ops" },
+    'Agent id "ops" does not match session key agent "main".',
+  ],
+  ["partial timeout", { to: "+1555", timeout: "10s" }, "Invalid --timeout"],
+  [
+    "inline and file messages together",
+    { messageFile: "task.md", sessionKey: "agent:main:incident-42" },
+    "Use either --message or --message-file, not both",
+  ],
+] as const)("rejects %s before dispatch", async (_name, options, error) => {
+  await expect(runText({ ...options })).rejects.toThrow(error);
+  expectUncalled(callGateway, agentCommand);
+});
+
+it("does not mistake a /compacting-prefixed message for the /compact control command", async () => {
+  mockGatewaySuccessReply();
+
+  await agentCliCommand(
+    { message: "/compacting the report, please", to: "+15555550123", timeout: "0" },
+    runtime,
+  );
+
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(runtime.exit).not.toHaveBeenCalledWith(1);
+  expect(gatewayRequest().timeoutMs).toBeNull();
+});
+
+it("stops dispatch and releases signal listeners when the session module fails to load", async () => {
+  const failure = new Error("synthetic session module load failure");
+  vi.doMock("./agent/session.runtime.js", () => {
+    throw failure;
+  });
+  const signals = captureAgentCliSignals();
+  await expect(runTo()).rejects.toMatchObject({ cause: failure });
+  expectUncalled(callGateway, agentCommand);
+  expect(signals.listenerCount("SIGINT") + signals.listenerCount("SIGTERM")).toBe(0);
 });

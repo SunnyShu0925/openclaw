@@ -1,21 +1,26 @@
-// Terminal Core module implements safe text behavior.
-import { stripAnsiForSanitization } from "./ansi.js";
+import { stripAnsi } from "./ansi-strip.js";
 
-/**
- * Normalize untrusted text for single-line terminal/log rendering.
- */
+export function hasTerminalControl(input: string): boolean {
+  return input.search(/\p{Cc}/u) !== -1;
+}
+
 export function sanitizeTerminalText(input: string): string {
-  const normalized = stripAnsiForSanitization(input)
-    .replace(/\r/g, "\\r")
-    .replace(/\n/g, "\\n")
-    .replace(/\t/g, "\\t");
-  let sanitized = "";
-  for (const char of normalized) {
-    const code = char.charCodeAt(0);
-    const isControl = (code >= 0x00 && code <= 0x1f) || (code >= 0x7f && code <= 0x9f);
-    if (!isControl) {
-      sanitized += char;
+  return stripAnsi(input).replace(/[\p{Cc}\p{Bidi_Control}]/gu, (control) =>
+    control === "\r" ? "\\r" : control === "\n" ? "\\n" : control === "\t" ? "\\t" : "",
+  );
+}
+
+export function terminalText(
+  literals: TemplateStringsArray,
+  ...values: (string | number | bigint | boolean | null | undefined)[]
+): string {
+  let result = "";
+  let index = 0;
+  for (const literal of literals) {
+    result += literal;
+    if (index < values.length) {
+      result += sanitizeTerminalText(String(values[index++]));
     }
   }
-  return sanitized;
+  return result;
 }

@@ -1,6 +1,5 @@
-// Memory Core plugin module implements cli behavior.
 import type { Command } from "commander";
-import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+import { runWithLocalStateOwner } from "openclaw/plugin-sdk/cli-state-owner";
 import {
   formatDocsLink,
   formatHelpExamples,
@@ -12,95 +11,71 @@ import {
 } from "openclaw/plugin-sdk/number-runtime";
 import type {
   MemoryCommandOptions,
-  MemoryPromoteCommandOptions,
-  MemoryPromoteExplainOptions,
-  MemoryRemBackfillOptions,
-  MemoryRemHarnessOptions,
+  MemoryForgetCommandOptions,
   MemorySearchCommandOptions,
 } from "./cli.types.js";
-import {
-  DEFAULT_PROMOTION_MIN_RECALL_COUNT,
-  DEFAULT_PROMOTION_MIN_SCORE,
-  DEFAULT_PROMOTION_MIN_UNIQUE_QUERIES,
-} from "./short-term-promotion.js";
+import { configureMemoryCoreState } from "./dreaming-state.js";
+import type { MemoryCoreRuntimeHost } from "./memory/runtime-host.js";
+import type { MemorySessionBackfillOptions } from "./session-backfill-contract.js";
 
-const loadMemoryCliRuntime = createLazyRuntimeModule(() => import("./cli.runtime.js"));
-
+const DEFAULT_SESSION_BACKFILL_LIMIT_DAYS = 92;
 const DECIMAL_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 
-export async function runMemoryStatus(opts: MemoryCommandOptions) {
-  const runtime = await loadMemoryCliRuntime();
-  await runtime.runMemoryStatus(opts);
+function memoryCliNumberOption(
+  flag: string,
+  kind: "finite number" | "positive integer" | "non-negative integer",
+): (value: string) => number {
+  return (value) => {
+    const parsed =
+      kind === "positive integer"
+        ? parseStrictPositiveInteger(value)
+        : kind === "non-negative integer"
+          ? parseStrictNonNegativeInteger(value)
+          : DECIMAL_NUMBER_RE.test(value.trim())
+            ? Number(value.trim())
+            : undefined;
+    if (parsed === undefined || !Number.isFinite(parsed)) {
+      throw Object.assign(new Error(`${flag} must be a ${kind}.`), {
+        name: "InvalidArgumentError",
+        code: "commander.invalidArgument",
+        exitCode: 1,
+      });
+    }
+    return parsed;
+  };
 }
 
-async function runMemoryIndex(opts: MemoryCommandOptions) {
-  const runtime = await loadMemoryCliRuntime();
-  await runtime.runMemoryIndex(opts);
+function collectMemoryCliValues(value: string, previous: string[]): string[] {
+  return [...previous, value];
 }
 
-async function runMemorySearch(queryArg: string | undefined, opts: MemorySearchCommandOptions) {
-  const runtime = await loadMemoryCliRuntime();
-  await runtime.runMemorySearch(queryArg, opts);
+function runMemoryCliCommand(run: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  return runWithLocalStateOwner({
+    method: "memory.cli",
+    params: {},
+    target: "memory stores",
+    databaseEngine: "configured",
+    onForeignOwner: "refuse",
+    runLocal: ({ signal }) => run(signal),
+  });
 }
 
-async function runMemoryPromote(opts: MemoryPromoteCommandOptions) {
-  const runtime = await loadMemoryCliRuntime();
-  await runtime.runMemoryPromote(opts);
-}
-
-async function runMemoryPromoteExplain(
-  selectorArg: string | undefined,
-  opts: MemoryPromoteExplainOptions,
-) {
-  const runtime = await loadMemoryCliRuntime();
-  await runtime.runMemoryPromoteExplain(selectorArg, opts);
-}
-
-async function runMemoryRemHarness(opts: MemoryRemHarnessOptions) {
-  const runtime = await loadMemoryCliRuntime();
-  await runtime.runMemoryRemHarness(opts);
-}
-
-async function runMemoryRemBackfill(opts: MemoryRemBackfillOptions) {
-  const runtime = await loadMemoryCliRuntime();
-  await runtime.runMemoryRemBackfill(opts);
-}
-
-function invalidCliArgument(message: string): Error & { code: string; exitCode: number } {
-  const error = new Error(message) as Error & { code: string; exitCode: number };
-  error.name = "InvalidArgumentError";
-  // Commander recognizes parser failures by code; keep the import type-only for bundled plugin deps.
-  error.code = "commander.invalidArgument";
-  error.exitCode = 1;
-  return error;
-}
-
-function parseMemoryCliNumberOption(value: string, flag: string): number {
-  const trimmed = value.trim();
-  const parsed = DECIMAL_NUMBER_RE.test(trimmed) ? Number(trimmed) : Number.NaN;
-  if (!Number.isFinite(parsed)) {
-    throw invalidCliArgument(`${flag} must be a finite number.`);
+export function registerMemoryCli(program: Command, hostOptions?: MemoryCoreRuntimeHost) {
+  if (hostOptions?.openKeyedStore) {
+    configureMemoryCoreState(hostOptions.openKeyedStore);
   }
-  return parsed;
-}
-
-function parseMemoryCliPositiveIntegerOption(value: string, flag: string): number {
-  const parsed = parseStrictPositiveInteger(value);
-  if (parsed === undefined) {
-    throw invalidCliArgument(`${flag} must be a positive integer.`);
-  }
-  return parsed;
-}
-
-function parseMemoryCliNonNegativeIntegerOption(value: string, flag: string): number {
-  const parsed = parseStrictNonNegativeInteger(value);
-  if (parsed === undefined) {
-    throw invalidCliArgument(`${flag} must be a non-negative integer.`);
-  }
-  return parsed;
-}
-
-export function registerMemoryCli(program: Command) {
+  const lazyAction =
+    (name: "runMemoryStatus" | "runMemoryIndex" | "runMemoryReset") =>
+    async (opts: MemoryCommandOptions) => {
+      await runMemoryCliCommand(async (signal) => {
+        const runtime = await import("./cli.runtime.js");
+        if (name === "runMemoryIndex" || name === "runMemoryStatus") {
+          await runtime[name](opts, hostOptions, signal);
+          return;
+        }
+        await runtime[name](opts);
+      });
+    };
   const memory = program
     .command("memory")
     .description("Search, inspect, and reindex memory files")
@@ -109,11 +84,7 @@ export function registerMemoryCli(program: Command) {
       () =>
         `\n${theme.heading("Examples:")}\n${formatHelpExamples([
           ["openclaw memory status", "Show index and provider status."],
-          [
-            "openclaw memory status --fix",
-            "Repair stale recall locks and normalize promotion metadata.",
-          ],
-          ["openclaw memory status --deep", "Probe embedding provider readiness."],
+          ["openclaw memory status --deep", "Check embedding provider readiness."],
           ["openclaw memory index --force", "Force a full reindex."],
           ['openclaw memory search "meeting notes"', "Quick search using positional query."],
           [
@@ -121,55 +92,47 @@ export function registerMemoryCli(program: Command) {
             "Limit results for focused troubleshooting.",
           ],
           [
-            `openclaw memory promote --limit 10 --min-score ${DEFAULT_PROMOTION_MIN_SCORE}`,
-            "Review weighted short-term candidates for long-term memory.",
+            "openclaw memory forget --hook-source gmail --dry-run",
+            "Preview deletion of memories derived from matching sessions.",
           ],
           [
-            "openclaw memory promote --apply",
-            "Append top-ranked short-term candidates into MEMORY.md.",
-          ],
-          [
-            'openclaw memory promote-explain "router vlan"',
-            "Explain why a specific candidate would or would not promote.",
-          ],
-          [
-            "openclaw memory rem-harness --json",
-            "Preview REM reflections, candidate truths, and deep promotion output.",
-          ],
-          [
-            "openclaw memory rem-backfill --path ./memory",
-            "Write grounded historical REM entries into DREAMS.md for UI review.",
-          ],
-          [
-            "openclaw memory rem-backfill --path ./memory --stage-short-term",
-            "Also seed durable grounded candidates into the live short-term promotion store.",
+            "openclaw memory session-backfill --agent main --from 2026-01-01",
+            "Preview trusted session excerpts.",
           ],
           ["openclaw memory status --json", "Output machine-readable JSON (good for scripts)."],
         ])}\n\n${theme.muted("Docs:")} ${formatDocsLink("/cli/memory", "docs.openclaw.ai/cli/memory")}\n`,
     );
 
-  memory
-    .command("status")
-    .description("Show memory search index status")
-    .option("--agent <id>", "Agent id (default: default agent)")
-    .option("--json", "Print JSON")
-    .option("--deep", "Probe embedding provider availability")
-    .option("--index", "Reindex if dirty (implies --deep)")
-    .option("--fix", "Repair stale recall locks and normalize promotion metadata")
-    .option("--verbose", "Verbose logging", false)
-    .action(async (opts: MemoryCommandOptions & { force?: boolean }) => {
-      await runMemoryStatus(opts);
-    });
+  const agentCommand = (name: string, description: string, allAgents = false) =>
+    memory
+      .command(name)
+      .description(description)
+      .option(
+        "--agent <id>",
+        allAgents
+          ? "Agent id (default: all configured agents)"
+          : "Agent id (default: default agent)",
+      );
 
-  memory
-    .command("index")
-    .description("Reindex memory files")
-    .option("--agent <id>", "Agent id (default: default agent)")
+  agentCommand("status", "Show memory search index status", true)
+    .option("--json", "Print JSON")
+    .option("--deep", "Check embedding provider availability")
+    .option("--index", "Reindex if dirty (implies --deep)")
+    .option("--verbose", "Verbose logging", false)
+    .action(lazyAction("runMemoryStatus"));
+
+  agentCommand("index", "Reindex memory files", true)
     .option("--force", "Force full reindex", false)
     .option("--verbose", "Verbose logging", false)
-    .action(async (opts: MemoryCommandOptions) => {
-      await runMemoryIndex(opts);
-    });
+    .action(lazyAction("runMemoryIndex"));
+
+  agentCommand(
+    "reset",
+    "Clear the derived memory index and embedding cache without deleting sessions",
+    true,
+  )
+    .option("--yes", "Skip confirmation", false)
+    .action(lazyAction("runMemoryReset"));
 
   memory
     .command("search")
@@ -177,88 +140,79 @@ export function registerMemoryCli(program: Command) {
     .argument("[query]", "Search query")
     .option("--query <text>", "Search query (alternative to positional argument)")
     .option("--agent <id>", "Agent id (default: default agent)")
-    .option("--max-results <n>", "Max results", (value: string) =>
-      parseMemoryCliPositiveIntegerOption(value, "--max-results"),
-    )
-    .option("--min-score <n>", "Minimum score", (value: string) =>
-      parseMemoryCliNumberOption(value, "--min-score"),
-    )
-    .option("--json", "Print JSON")
-    .action(async (queryArg: string | undefined, opts: MemorySearchCommandOptions) => {
-      await runMemorySearch(queryArg, opts);
-    });
-
-  memory
-    .command("promote")
-    .description("Rank short-term recalls and optionally append top entries to MEMORY.md")
-    .option("--agent <id>", "Agent id (default: default agent)")
-    .option("--limit <n>", "Max candidates", (value: string) =>
-      parseMemoryCliPositiveIntegerOption(value, "--limit"),
+    .option(
+      "--max-results <n>",
+      "Max results",
+      memoryCliNumberOption("--max-results", "positive integer"),
     )
     .option(
       "--min-score <n>",
-      `Minimum weighted score (default: ${DEFAULT_PROMOTION_MIN_SCORE})`,
-      (value: string) => parseMemoryCliNumberOption(value, "--min-score"),
+      "Minimum score",
+      memoryCliNumberOption("--min-score", "finite number"),
     )
-    .option(
-      "--min-recall-count <n>",
-      `Minimum recall count (default: ${DEFAULT_PROMOTION_MIN_RECALL_COUNT})`,
-      (value: string) => parseMemoryCliNonNegativeIntegerOption(value, "--min-recall-count"),
-    )
-    .option(
-      "--min-unique-queries <n>",
-      `Minimum distinct query count (default: ${DEFAULT_PROMOTION_MIN_UNIQUE_QUERIES})`,
-      (value: string) => parseMemoryCliNonNegativeIntegerOption(value, "--min-unique-queries"),
-    )
-    .option("--apply", "Append selected candidates to MEMORY.md", false)
-    .option("--include-promoted", "Include already promoted candidates", false)
     .option("--json", "Print JSON")
-    .action(async (opts: MemoryPromoteCommandOptions) => {
-      await runMemoryPromote(opts);
+    .action(async (queryArg: string | undefined, opts: MemorySearchCommandOptions) => {
+      const query = opts.query ?? queryArg;
+      if (!query?.trim()) {
+        throw new Error("Missing search query. Provide a positional query or use --query <text>.");
+      }
+      const { runMemorySearchWithOwner } = await import("./cli-search-owner.runtime.js");
+      await runMemorySearchWithOwner(query, opts, hostOptions);
     });
 
-  memory
-    .command("promote-explain")
-    .description("Explain a specific promotion candidate and its score breakdown")
-    .argument("<selector>", "Candidate key, path fragment, or snippet fragment")
-    .option("--agent <id>", "Agent id (default: default agent)")
-    .option("--include-promoted", "Include already promoted candidates", false)
-    .option("--json", "Print JSON")
-    .action(async (selectorArg: string | undefined, opts: MemoryPromoteExplainOptions) => {
-      await runMemoryPromoteExplain(selectorArg, opts);
-    });
-
-  memory
-    .command("rem-harness")
-    .description("Preview REM reflections, candidate truths, and deep promotions without writing")
-    .option("--agent <id>", "Agent id (default: default agent)")
-    .option("--path <file-or-dir>", "Seed the harness from historical daily memory file(s)")
-    .option("--grounded", "Also render a grounded day-level REM preview")
-    .option("--include-promoted", "Include already promoted deep candidates", false)
-    .option("--json", "Print JSON")
-    .action(async (opts: MemoryRemHarnessOptions) => {
-      await runMemoryRemHarness(opts);
-    });
-
-  memory
-    .command("rem-backfill")
-    .description("Write grounded historical REM summaries into DREAMS.md for UI review")
-    .option("--agent <id>", "Agent id (default: default agent)")
-    .option("--path <file-or-dir>", "Historical daily memory file(s) or directory")
-    .option("--rollback", "Remove previously written grounded REM backfill entries", false)
+  agentCommand("forget", "Delete memories and derived artifacts from selected sessions")
     .option(
-      "--stage-short-term",
-      "Also seed grounded durable candidates into the short-term promotion store",
-      false,
+      "--session <id-or-key>",
+      "Source session ID or key (repeatable)",
+      collectMemoryCliValues,
+      [],
     )
     .option(
-      "--rollback-short-term",
-      "Remove previously seeded grounded short-term candidates",
-      false,
+      "--hook-source <source>",
+      "External-content hook source (repeatable)",
+      collectMemoryCliValues,
+      [],
+    )
+    .option(
+      "--participant <actor-id>",
+      "Session participant actor ID (repeatable)",
+      collectMemoryCliValues,
+      [],
+    )
+    .option("--since <date>", "Only include sessions observed on or after this date")
+    .option("--dry-run", "Report everything that would be deleted without writing", false)
+    .option("--json", "Print the complete machine-readable deletion report")
+    .action(async (opts: MemoryForgetCommandOptions) => {
+      if (!opts.session?.length && !opts.hookSource?.length && !opts.participant?.length) {
+        throw new Error(
+          "Memory forget requires --session <id-or-key>, --hook-source <source>, or --participant <actor-id>.",
+        );
+      }
+      await runMemoryCliCommand(async () => {
+        const runtime = await import("./cli.runtime.js");
+        await runtime.runMemoryForget(opts);
+      });
+    });
+
+  agentCommand("session-backfill", "Preview or import trusted excerpts from retained sessions")
+    .option("--from <YYYY-MM-DD>", "Oldest transcript day to include")
+    .option("--to <YYYY-MM-DD>", "Newest transcript day to include")
+    .option(
+      "--limit-days <n>",
+      `Maximum unprocessed days (default: ${DEFAULT_SESSION_BACKFILL_LIMIT_DAYS})`,
+      memoryCliNumberOption("--limit-days", "positive integer"),
+      DEFAULT_SESSION_BACKFILL_LIMIT_DAYS,
+    )
+    .option("--apply", "Write trusted session excerpts to workspace memory files", false)
+    .option("--rollback", "Remove unchanged session excerpts imported for this agent", false)
+    .option(
+      "--archive-files <path...>",
+      "Also inspect foreign transcript archive files conservatively",
     )
     .option("--json", "Print JSON")
-    .action(async (opts: MemoryRemBackfillOptions) => {
-      await runMemoryRemBackfill(opts);
+    .action(async (opts: MemorySessionBackfillOptions) => {
+      const { runMemorySessionBackfillCli } = await import("./cli-session-backfill.js");
+      await runMemorySessionBackfillCli(opts);
     });
 
   memory.action(() => {

@@ -1,4 +1,3 @@
-// Matrix plugin module implements session route behavior.
 import { normalizeAccountId } from "openclaw/plugin-sdk/account-id";
 import {
   buildChannelOutboundSessionRoute,
@@ -6,88 +5,62 @@ import {
   type ChannelOutboundSessionRouteParams,
 } from "openclaw/plugin-sdk/channel-core";
 import { parseThreadSessionSuffix } from "openclaw/plugin-sdk/routing";
-import { getSessionEntry, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
+import { getSessionEntryAsync, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
 import { resolveMatrixAccountConfig } from "./matrix/account-config.js";
 import { resolveDefaultMatrixAccountId } from "./matrix/accounts.js";
 import { resolveMatrixStoredSessionMeta } from "./matrix/session-store-metadata.js";
-import { resolveMatrixTargetIdentity } from "./matrix/target-ids.js";
+import {
+  isMatrixQualifiedUserId,
+  isMatrixRoomId,
+  resolveMatrixTargetIdentity,
+} from "./matrix/target-ids.js";
 
-function resolveEffectiveMatrixAccountId(
-  params: Pick<ChannelOutboundSessionRouteParams, "cfg" | "accountId">,
-): string {
-  return normalizeAccountId(params.accountId ?? resolveDefaultMatrixAccountId(params.cfg));
-}
-
-function resolveMatrixDmSessionScope(params: {
-  cfg: ChannelOutboundSessionRouteParams["cfg"];
-  accountId: string;
-}): "per-user" | "per-room" {
-  return (
-    resolveMatrixAccountConfig({
-      cfg: params.cfg,
-      accountId: params.accountId,
-    }).dm?.sessionScope ?? "per-user"
-  );
-}
-
-function resolveMatrixCurrentDmRoomId(params: {
-  cfg: ChannelOutboundSessionRouteParams["cfg"];
-  agentId: string;
-  accountId: string;
-  currentSessionKey?: string;
-  targetUserId: string;
-}): string | undefined {
-  const sessionKey =
-    parseThreadSessionSuffix(params.currentSessionKey).baseSessionKey ??
-    params.currentSessionKey?.trim();
-  if (!sessionKey) {
-    return undefined;
-  }
-  try {
-    const storePath = resolveStorePath(params.cfg.session?.store, {
-      agentId: params.agentId,
-    });
-    const existing = getSessionEntry({
-      storePath,
-      sessionKey,
-    });
-    const currentSession = resolveMatrixStoredSessionMeta(existing);
-    if (!currentSession) {
-      return undefined;
-    }
-    if (currentSession.accountId && currentSession.accountId !== params.accountId) {
-      return undefined;
-    }
-    if (!currentSession.directUserId || currentSession.directUserId !== params.targetUserId) {
-      return undefined;
-    }
-    return currentSession.roomId;
-  } catch {
-    return undefined;
-  }
-}
-
-export function resolveMatrixOutboundSessionRoute(params: ChannelOutboundSessionRouteParams) {
+export async function resolveMatrixOutboundSessionRoute(params: ChannelOutboundSessionRouteParams) {
   const target =
     resolveMatrixTargetIdentity(params.resolvedTarget?.to ?? params.target) ??
     resolveMatrixTargetIdentity(params.target);
   if (!target) {
     return null;
   }
-  const effectiveAccountId = resolveEffectiveMatrixAccountId(params);
+  const effectiveAccountId = normalizeAccountId(
+    params.accountId ?? resolveDefaultMatrixAccountId(params.cfg),
+  );
+  const dmSessionScope =
+    resolveMatrixAccountConfig({ cfg: params.cfg, accountId: effectiveAccountId }).dm
+      ?.sessionScope ?? "per-user";
+  async function resolveMatrixCurrentDmRoomId(targetUserId: string): Promise<string | undefined> {
+    const sessionKey =
+      parseThreadSessionSuffix(params.currentSessionKey).baseSessionKey ??
+      params.currentSessionKey?.trim();
+    if (!sessionKey) {
+      return undefined;
+    }
+    try {
+      const storePath = resolveStorePath(params.cfg.session?.store, {
+        agentId: params.agentId,
+      });
+      const existing = await getSessionEntryAsync({
+        storePath,
+        sessionKey,
+      });
+      const currentSession = resolveMatrixStoredSessionMeta(existing);
+      if (!currentSession) {
+        return undefined;
+      }
+      if (currentSession.accountId && currentSession.accountId !== effectiveAccountId) {
+        return undefined;
+      }
+      if (!currentSession.directUserId || currentSession.directUserId !== targetUserId) {
+        return undefined;
+      }
+      return currentSession.roomId;
+    } catch {
+      return undefined;
+    }
+  }
   const roomScopedDmId =
-    target.kind === "user" &&
-    resolveMatrixDmSessionScope({
-      cfg: params.cfg,
-      accountId: effectiveAccountId,
-    }) === "per-room"
-      ? resolveMatrixCurrentDmRoomId({
-          cfg: params.cfg,
-          agentId: params.agentId,
-          accountId: effectiveAccountId,
-          currentSessionKey: params.currentSessionKey,
-          targetUserId: target.id,
-        })
+    target.kind === "user" && dmSessionScope === "per-room"
+      ? await resolveMatrixCurrentDmRoomId(target.id)
       : undefined;
   const peer =
     roomScopedDmId !== undefined
@@ -105,6 +78,12 @@ export function resolveMatrixOutboundSessionRoute(params: ChannelOutboundSession
     agentId: params.agentId,
     channel: "matrix",
     accountId: effectiveAccountId,
+    recipientSessionExact:
+      target.kind === "room"
+        ? dmSessionScope === "per-room" && isMatrixRoomId(target.id)
+        : dmSessionScope === "per-user"
+          ? isMatrixQualifiedUserId(target.id)
+          : roomScopedDmId !== undefined,
     peer,
     chatType,
     from,
@@ -115,6 +94,7 @@ export function resolveMatrixOutboundSessionRoute(params: ChannelOutboundSession
     replyToId: params.replyToId,
     threadId: params.threadId,
     currentSessionKey: params.currentSessionKey,
+    precedence: ["threadId", "replyToId", "currentSession"],
     normalizeThreadId: (threadId) => threadId,
     canRecoverCurrentThread: ({ route }) =>
       route.peer.kind !== "direct" || (params.cfg.session?.dmScope ?? "main") !== "main",

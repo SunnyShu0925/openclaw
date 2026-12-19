@@ -1,133 +1,71 @@
-/**
- * Git source parsing helpers.
- *
- * Normalizes git-style package references into clone URL, host/path, and optional ref metadata.
- */
 import hostedGitInfo from "hosted-git-info";
 
-/** Parsed git URL information. */
 export type GitSource = {
-  /** Always "git" for git sources */
   type: "git";
-  /** Clone URL (always valid for git clone, without ref suffix) */
-  repo: string;
-  /** Git host domain (e.g., "github.com") */
   host: string;
-  /** Repository path (e.g., "user/repo") */
   path: string;
-  /** Git ref (branch, tag, commit) if specified */
-  ref?: string;
-  /** True if ref was specified (package won't be auto-updated) */
-  pinned: boolean;
 };
 
-function splitPathRef(params: {
-  originalRepo: string;
-  pathWithMaybeRef: string;
-  buildRepo: (repoPath: string) => string;
-}): { repo: string; ref?: string } {
-  const refSeparator = params.pathWithMaybeRef.indexOf("@");
-  if (refSeparator < 0) {
-    return { repo: params.originalRepo };
+function stripRef(url: string): string {
+  const protocolIndex = url.indexOf("://");
+  const pathStart = url.startsWith("git@")
+    ? url.indexOf(":") + 1
+    : url.indexOf("/", protocolIndex < 0 ? 0 : protocolIndex + 3) + 1;
+  if (pathStart <= 0) {
+    return url;
   }
-  const repoPath = params.pathWithMaybeRef.slice(0, refSeparator);
-  const ref = params.pathWithMaybeRef.slice(refSeparator + 1);
-  if (!repoPath || !ref) {
-    return { repo: params.originalRepo };
+  const suffixOffset = url.slice(pathStart).search(/[?#]/);
+  const pathEnd = suffixOffset < 0 ? url.length : pathStart + suffixOffset;
+  let refSeparator = url.indexOf("@", pathStart);
+  if (refSeparator === pathStart) {
+    refSeparator = url.indexOf("@", pathStart + 1);
   }
-  return {
-    repo: params.buildRepo(repoPath),
-    ref,
-  };
+  if (refSeparator <= pathStart || refSeparator === pathEnd - 1 || refSeparator >= pathEnd) {
+    return url;
+  }
+  return protocolIndex < 0
+    ? url.slice(0, refSeparator)
+    : url.slice(0, refSeparator) + url.slice(pathEnd);
 }
 
-function splitRef(url: string): { repo: string; ref?: string } {
-  const scpLikeMatch = url.match(/^git@([^:]+):(.+)$/);
-  if (scpLikeMatch) {
-    return splitPathRef({
-      originalRepo: url,
-      pathWithMaybeRef: scpLikeMatch[2] ?? "",
-      buildRepo: (repoPath) => `git@${scpLikeMatch[1] ?? ""}:${repoPath}`,
-    });
-  }
-
-  if (url.includes("://")) {
-    try {
-      const parsed = new URL(url);
-      return splitPathRef({
-        originalRepo: url,
-        pathWithMaybeRef: parsed.pathname.replace(/^\/+/, ""),
-        buildRepo: (repoPath) => {
-          parsed.pathname = `/${repoPath}`;
-          return parsed.toString().replace(/\/$/, "");
-        },
-      });
-    } catch {
-      return { repo: url };
-    }
-  }
-
-  const slashIndex = url.indexOf("/");
-  if (slashIndex < 0) {
-    return { repo: url };
-  }
-  const host = url.slice(0, slashIndex);
-  return splitPathRef({
-    originalRepo: url,
-    pathWithMaybeRef: url.slice(slashIndex + 1),
-    buildRepo: (repoPath) => `${host}/${repoPath}`,
-  });
+function hasUnsafePathSegments(url: string): boolean {
+  const path = url.split(/[?#]/, 1)[0] ?? "";
+  return path.includes("\\") || /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(path);
 }
 
 function parseGenericGitUrl(url: string): GitSource | null {
-  const { repo: repoWithoutRef, ref } = splitRef(url);
-  let repo = repoWithoutRef;
   let host;
   let path;
 
-  const scpLikeMatch = repoWithoutRef.match(/^git@([^:]+):(.+)$/);
+  const scpLikeMatch = url.match(/^git@([^:]+):(.+)$/);
   if (scpLikeMatch) {
     host = scpLikeMatch[1] ?? "";
     path = scpLikeMatch[2] ?? "";
-  } else if (
-    repoWithoutRef.startsWith("https://") ||
-    repoWithoutRef.startsWith("http://") ||
-    repoWithoutRef.startsWith("ssh://") ||
-    repoWithoutRef.startsWith("git://")
-  ) {
-    try {
-      const parsed = new URL(repoWithoutRef);
-      host = parsed.hostname;
-      path = parsed.pathname.replace(/^\/+/, "");
-    } catch {
+  } else if (/^(?:https?|ssh|git):\/\//.test(url)) {
+    const parsed = URL.parse(url);
+    if (!parsed) {
       return null;
     }
+    host = parsed.hostname;
+    path = parsed.pathname.replace(/^\/+/, "");
   } else {
-    const slashIndex = repoWithoutRef.indexOf("/");
+    const slashIndex = url.indexOf("/");
     if (slashIndex < 0) {
       return null;
     }
-    host = repoWithoutRef.slice(0, slashIndex);
-    path = repoWithoutRef.slice(slashIndex + 1);
+    host = url.slice(0, slashIndex);
+    path = url.slice(slashIndex + 1);
     if (!host.includes(".") && host !== "localhost") {
       return null;
     }
-    repo = `https://${repoWithoutRef}`;
   }
 
+  return normalizeGitSource(host, path);
+}
+
+function normalizeGitSource(host: string, path: string): GitSource | null {
   const normalizedPath = normalizeGitPath(path);
-  if (!isSafeGitHost(host) || !normalizedPath) {
-    return null;
-  }
-
-  return {
-    type: "git",
-    repo,
-    host,
-    path: normalizedPath,
-    ref,
-    pinned: Boolean(ref),
-  };
+  return isSafeGitHost(host) && normalizedPath ? { type: "git", host, path: normalizedPath } : null;
 }
 
 function isSafeGitHost(host: string): boolean {
@@ -152,40 +90,25 @@ function normalizeGitPath(path: string): string | null {
   return segments.join("/");
 }
 
-function resolveHostedGitSource(params: {
-  candidate: string;
-  split: { repo: string; ref?: string };
-  repo: string;
-}): GitSource | null {
-  const info = hostedGitInfo.fromUrl(params.candidate);
-  if (!info) {
-    return null;
+function parseHostedGitUrl(url: string): GitSource | null {
+  const candidates = [url];
+  if (!url.includes("://") && !url.startsWith("git@")) {
+    candidates.push(`https://${url}`);
   }
-  if (params.split.ref && info.project?.includes("@")) {
-    return null;
+
+  for (const candidate of candidates) {
+    const info = hostedGitInfo.fromUrl(candidate);
+    if (!info) {
+      continue;
+    }
+    const source = normalizeGitSource(info.domain || "", `${info.user}/${info.project}`);
+    if (source) {
+      return source;
+    }
   }
-  const host = info.domain || "";
-  const path = normalizeGitPath(`${info.user}/${info.project}`);
-  if (!isSafeGitHost(host) || !path) {
-    return null;
-  }
-  return {
-    type: "git",
-    repo: params.repo,
-    host,
-    path,
-    ref: info.committish || params.split.ref || undefined,
-    pinned: Boolean(info.committish || params.split.ref),
-  };
+  return null;
 }
 
-/**
- * Parse git source into a GitSource.
- *
- * Rules:
- * - With git: prefix, accept all historical shorthand forms.
- * - Without git: prefix, only accept explicit protocol URLs.
- */
 export function parseGitUrl(source: string): GitSource | null {
   const trimmed = source.trim();
   const hasGitPrefix = trimmed.startsWith("git:");
@@ -195,42 +118,9 @@ export function parseGitUrl(source: string): GitSource | null {
     return null;
   }
 
-  const split = splitRef(url);
-
-  const hostedCandidates = [split.ref ? `${split.repo}#${split.ref}` : undefined, url].filter(
-    (value): value is string => Boolean(value),
-  );
-  for (const candidate of hostedCandidates) {
-    const useHttpsPrefix =
-      !split.repo.startsWith("http://") &&
-      !split.repo.startsWith("https://") &&
-      !split.repo.startsWith("ssh://") &&
-      !split.repo.startsWith("git://") &&
-      !split.repo.startsWith("git@");
-    const parsed = resolveHostedGitSource({
-      candidate,
-      split,
-      repo: useHttpsPrefix ? `https://${split.repo}` : split.repo,
-    });
-    if (parsed) {
-      return parsed;
-    }
+  const urlWithoutRef = stripRef(url);
+  if (hasUnsafePathSegments(urlWithoutRef)) {
+    return null;
   }
-
-  const httpsCandidates = [
-    split.ref ? `https://${split.repo}#${split.ref}` : undefined,
-    `https://${url}`,
-  ].filter((value): value is string => Boolean(value));
-  for (const candidate of httpsCandidates) {
-    const parsed = resolveHostedGitSource({
-      candidate,
-      split,
-      repo: `https://${split.repo}`,
-    });
-    if (parsed) {
-      return parsed;
-    }
-  }
-
-  return parseGenericGitUrl(url);
+  return parseHostedGitUrl(urlWithoutRef) ?? parseGenericGitUrl(urlWithoutRef);
 }

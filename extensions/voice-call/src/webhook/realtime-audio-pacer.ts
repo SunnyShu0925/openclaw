@@ -1,81 +1,114 @@
-// Realtime telephony audio pacing and speech-start detection for mulaw streams.
+import { randomUUID } from "node:crypto";
+import type { StreamFrameAdapter } from "./stream-frame-adapter.js";
 
 const TELEPHONY_SAMPLE_RATE = 8_000;
 const TELEPHONY_CHUNK_BYTES = 160;
-const TELEPHONY_CHUNK_MS = 20;
-const DEFAULT_SPEECH_RMS_THRESHOLD = 0.035;
-const DEFAULT_REQUIRED_LOUD_CHUNKS = 4;
-const DEFAULT_REQUIRED_QUIET_CHUNKS = 12;
+const LEAD_MS = 160;
 const DEFAULT_MAX_QUEUED_AUDIO_BYTES = TELEPHONY_SAMPLE_RATE * 120;
-const PCM16_MAX_AMPLITUDE = 32768;
-const MULAW_LINEAR_SAMPLES = new Int16Array(256);
+const QUEUE_COMPACT_HEAD_THRESHOLD = 256;
+const MAX_PLAYBACK_SEGMENTS = 128;
+const MAX_PENDING_MARK_BOUNDARIES = 64;
 
-for (let i = 0; i < MULAW_LINEAR_SAMPLES.length; i += 1) {
-  MULAW_LINEAR_SAMPLES[i] = decodeMulawSample(i);
-}
+type RealtimePlaybackMark = string | (() => string | undefined);
 
-/** Queue item sent over the realtime provider media stream. */
 type RealtimeAudioQueueItem =
   | {
       chunk: Buffer;
       durationMs: number;
+      segment: RealtimePlaybackSegment;
       type: "audio";
     }
   | {
-      name: string;
+      name: RealtimePlaybackMark;
       type: "mark";
     };
 
-/** WebSocket send callback for realtime audio frames. */
-export type RealtimeAudioSend = (message: string) => boolean;
+type RealtimePlaybackSegment = {
+  itemId?: string;
+  totalMs: number;
+  sentMs: number;
+  lastSentEndMs?: number;
+};
 
-/** Provider-specific serializer for media, clear, and mark frames. */
-export interface RealtimeAudioSerializer {
-  media(payloadBase64: string): string;
-  clear(): string;
-  mark(name: string): string;
-}
+type RealtimeMarkBoundary = {
+  name: string;
+  sentMs: number;
+};
 
-/** Paces outgoing mulaw audio frames at telephony cadence. */
 export class RealtimeAudioPacer {
   private queue: RealtimeAudioQueueItem[] = [];
+  private queueHead = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private queuedAudioBytes = 0;
   private closed = false;
+  private streamClockMs: number | null = null;
+  private playbackSegments: RealtimePlaybackSegment[] = [];
+  private sentAudioMs = 0;
+  private carrierAudioEndsAt = 0;
+  private retiredAudioMs = 0;
+  private confirmedPlayedMs = 0;
+  private readonly playbackMarkPrefix = `openclaw-playout-${randomUUID()}`;
+  private playbackMarkSequence = 0;
+  private lastPlaybackMarkMs = 0;
+  private markBoundaries: RealtimeMarkBoundary[] = [];
+  private retiredItemOffsets = new Map<string, number>();
 
   constructor(
     private readonly params: {
-      maxQueuedAudioBytes?: number;
       onBackpressure?: () => void;
-      send: RealtimeAudioSend;
-      serializer: RealtimeAudioSerializer;
+      onPlaybackReset?: () => void;
+      onAudioSent?: (audio: Buffer) => void;
+      send: (message: string) => boolean;
+      serializer: Pick<StreamFrameAdapter, "serializeMedia" | "serializeClear" | "serializeMark">;
     },
   ) {}
 
-  /** Queue mulaw audio and split it into 20ms-ish telephony chunks. */
-  sendAudio(muLaw: Buffer): void {
+  sendAudio(muLaw: Buffer, metadata?: { itemId?: string }): void {
     if (this.closed || muLaw.length === 0) {
       return;
     }
-    const maxQueuedAudioBytes = this.params.maxQueuedAudioBytes ?? DEFAULT_MAX_QUEUED_AUDIO_BYTES;
     for (let offset = 0; offset < muLaw.length; offset += TELEPHONY_CHUNK_BYTES) {
       const chunk = Buffer.from(muLaw.subarray(offset, offset + TELEPHONY_CHUNK_BYTES));
-      if (this.queuedAudioBytes + chunk.length > maxQueuedAudioBytes) {
+      if (this.queuedAudioBytes + chunk.length > DEFAULT_MAX_QUEUED_AUDIO_BYTES) {
+        this.failBackpressure();
+        return;
+      }
+      const durationMs = chunk.length / 8;
+      const segment = this.extendPlaybackSegment(metadata?.itemId, durationMs);
+      if (!segment) {
         this.failBackpressure();
         return;
       }
       this.queue.push({
         type: "audio",
         chunk,
-        durationMs: Math.max(1, Math.round((chunk.length / TELEPHONY_SAMPLE_RATE) * 1000)),
+        durationMs,
+        segment,
       });
       this.queuedAudioBytes += chunk.length;
     }
     this.ensurePump();
   }
 
-  /** Queue a provider mark frame after prior audio frames. */
-  sendMark(name: string): void {
+  getPlaybackState(): { itemId: string; audioEndMs: number }[] {
+    let remaining = Math.max(0, this.confirmedPlayedMs - this.retiredAudioMs);
+    const playedByItem = new Map<string, number>();
+    for (const segment of this.playbackSegments) {
+      const consumed = Math.min(remaining, segment.sentMs);
+      remaining -= consumed;
+      if (segment.itemId !== undefined) {
+        const previousMs =
+          playedByItem.get(segment.itemId) ?? this.retiredItemOffsets.get(segment.itemId) ?? 0;
+        playedByItem.set(segment.itemId, previousMs + consumed);
+      }
+    }
+    return Array.from(playedByItem, ([itemId, audioEndMs]) => ({
+      itemId,
+      audioEndMs: Math.floor(audioEndMs),
+    }));
+  }
+
+  sendMark(name: RealtimePlaybackMark): void {
     if (this.closed || !name) {
       return;
     }
@@ -83,28 +116,104 @@ export class RealtimeAudioPacer {
     this.ensurePump();
   }
 
-  /** Clear queued audio and notify the provider stream. */
+  acknowledgeMark(name?: string): void {
+    if (this.closed || !name) {
+      return;
+    }
+    const boundaryIndex = this.markBoundaries.findIndex((boundary) => boundary.name === name);
+    if (boundaryIndex < 0) {
+      return;
+    }
+    const boundary = this.markBoundaries[boundaryIndex];
+    this.markBoundaries.splice(0, boundaryIndex + 1);
+    if (!boundary) {
+      return;
+    }
+    while (this.playbackSegments.length > 0) {
+      const head = this.playbackSegments[0];
+      if (
+        !head ||
+        head.sentMs < head.totalMs ||
+        head.lastSentEndMs === undefined ||
+        head.lastSentEndMs > boundary.sentMs
+      ) {
+        break;
+      }
+      this.playbackSegments.shift();
+      this.retiredAudioMs += head.sentMs;
+      if (head.itemId !== undefined) {
+        this.retiredItemOffsets.set(
+          head.itemId,
+          (this.retiredItemOffsets.get(head.itemId) ?? 0) + head.sentMs,
+        );
+      }
+    }
+    this.confirmedPlayedMs = Math.max(
+      this.confirmedPlayedMs,
+      Math.min(boundary.sentMs, this.sentAudioMs),
+    );
+  }
+
   clearAudio(): number {
     if (this.closed) {
       return 0;
     }
     const clearedAudioBytes = this.queuedAudioBytes;
-    this.clearTimer();
-    this.queue = [];
-    this.queuedAudioBytes = 0;
-    this.params.send(this.params.serializer.clear());
+    this.resetPlaybackState();
+    this.params.send(this.params.serializer.serializeClear());
     return clearedAudioBytes;
   }
 
-  /** Stop sending and discard queued frames. */
-  close(): void {
-    this.closed = true;
-    this.clearTimer();
-    this.queue = [];
-    this.queuedAudioBytes = 0;
+  hasPendingAudio(matches?: (chunk: Buffer) => boolean): boolean {
+    if (matches) {
+      return this.queue.some(
+        (item, index) => index >= this.queueHead && item.type === "audio" && matches(item.chunk),
+      );
+    }
+    return !this.closed && (this.queuedAudioBytes > 0 || this.timer !== null);
   }
 
-  /** Clear the scheduled pump timer. */
+  hasPlaybackAudio(tailMs: number): boolean {
+    return this.hasPendingAudio() || Date.now() < this.carrierAudioEndsAt + tailMs;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.resetPlaybackState();
+  }
+
+  private extendPlaybackSegment(
+    itemId: string | undefined,
+    durationMs: number,
+  ): RealtimePlaybackSegment | null {
+    let segment = this.playbackSegments.at(-1);
+    if (!segment || segment.itemId !== itemId) {
+      if (this.playbackSegments.length >= MAX_PLAYBACK_SEGMENTS) {
+        return null;
+      }
+      segment = { itemId, totalMs: 0, sentMs: 0 };
+      this.playbackSegments.push(segment);
+    }
+    segment.totalMs += durationMs;
+    return segment;
+  }
+
+  private resetPlaybackState(): void {
+    this.carrierAudioEndsAt = Math.min(this.carrierAudioEndsAt, Date.now());
+    this.clearTimer();
+    this.resetQueue();
+    this.playbackSegments = [];
+    this.queuedAudioBytes = 0;
+    this.sentAudioMs = 0;
+    this.retiredAudioMs = 0;
+    this.confirmedPlayedMs = 0;
+    this.lastPlaybackMarkMs = 0;
+    this.markBoundaries = [];
+    this.retiredItemOffsets.clear();
+    this.streamClockMs = null;
+    this.params.onPlaybackReset?.();
+  }
+
   private clearTimer(): void {
     if (!this.timer) {
       return;
@@ -113,110 +222,108 @@ export class RealtimeAudioPacer {
     this.timer = null;
   }
 
-  /** Start the pump when queued work exists and no timer is active. */
   private ensurePump(): void {
     if (!this.timer) {
       this.pump();
     }
   }
 
-  /** Close the pacer and notify the caller about queued-audio backpressure. */
   private failBackpressure(): void {
     this.close();
     this.params.onBackpressure?.();
   }
 
-  /** Send one queued item and schedule the next send based on audio duration. */
+  private takeNextItem(): RealtimeAudioQueueItem | undefined {
+    const item = this.queue[this.queueHead];
+    this.queueHead += 1;
+    if (this.queueHead >= this.queue.length) {
+      this.resetQueue();
+    } else if (
+      this.queueHead > QUEUE_COMPACT_HEAD_THRESHOLD &&
+      this.queueHead * 2 > this.queue.length
+    ) {
+      this.queue.splice(0, this.queueHead);
+      this.queueHead = 0;
+    }
+    return item;
+  }
+
+  private resetQueue(): void {
+    this.queue.length = 0;
+    this.queueHead = 0;
+  }
+
   private pump(): void {
     this.timer = null;
     if (this.closed) {
       return;
     }
-    const item = this.queue.shift();
-    if (!item) {
-      return;
-    }
+    const now = performance.now();
+    this.streamClockMs ??= now;
 
-    let delayMs = 0;
-    let sent;
-    if (item.type === "audio") {
-      this.queuedAudioBytes = Math.max(0, this.queuedAudioBytes - item.chunk.length);
-      sent = this.params.send(this.params.serializer.media(item.chunk.toString("base64")));
-      delayMs = item.durationMs || TELEPHONY_CHUNK_MS;
-    } else {
-      sent = this.params.send(this.params.serializer.mark(item.name));
-    }
-
-    if (!sent) {
-      this.queue = [];
-      this.queuedAudioBytes = 0;
-      return;
-    }
-    if (this.queue.length > 0) {
-      this.timer = setTimeout(() => this.pump(), delayMs);
-    }
-  }
-}
-
-/** Calculate normalized RMS from mulaw bytes. */
-export function calculateMulawRms(muLaw: Buffer): number {
-  if (muLaw.length === 0) {
-    return 0;
-  }
-  let sum = 0;
-  for (const sample of muLaw) {
-    const normalized = (MULAW_LINEAR_SAMPLES[sample] ?? 0) / PCM16_MAX_AMPLITUDE;
-    sum += normalized * normalized;
-  }
-  return Math.sqrt(sum / muLaw.length);
-}
-
-/** Detect likely speech start from consecutive loud mulaw chunks. */
-export class RealtimeMulawSpeechStartDetector {
-  private loudChunks = 0;
-  private quietChunks = DEFAULT_REQUIRED_QUIET_CHUNKS;
-  private speaking = false;
-
-  constructor(
-    private readonly params: {
-      requiredLoudChunks?: number;
-      requiredQuietChunks?: number;
-      rmsThreshold?: number;
-    } = {},
-  ) {}
-
-  /** Accept one mulaw chunk and return true only on transition into speaking. */
-  accept(muLaw: Buffer): boolean {
-    const rms = calculateMulawRms(muLaw);
-    const threshold = this.params.rmsThreshold ?? DEFAULT_SPEECH_RMS_THRESHOLD;
-    if (rms >= threshold) {
-      this.quietChunks = 0;
-      this.loudChunks += 1;
-      const requiredLoudChunks = this.params.requiredLoudChunks ?? DEFAULT_REQUIRED_LOUD_CHUNKS;
-      if (!this.speaking && this.loudChunks >= requiredLoudChunks) {
-        this.speaking = true;
-        return true;
+    while (this.queueHead < this.queue.length && this.streamClockMs < now + LEAD_MS) {
+      const item = this.takeNextItem();
+      if (!item) {
+        break;
       }
-      return false;
+
+      const sent = item.type === "audio" ? this.sendAudioItem(item) : this.sendMarkItem(item.name);
+      if (!sent) {
+        this.resetQueue();
+        this.queuedAudioBytes = 0;
+        this.streamClockMs = null;
+        return;
+      }
     }
 
-    this.loudChunks = 0;
-    this.quietChunks += 1;
-    const requiredQuietChunks = this.params.requiredQuietChunks ?? DEFAULT_REQUIRED_QUIET_CHUNKS;
-    if (this.quietChunks >= requiredQuietChunks) {
-      this.speaking = false;
+    if (this.queueHead === this.queue.length) {
+      this.streamClockMs = null;
+      return;
     }
-    return false;
+    const delayMs = Math.max(1, this.streamClockMs - LEAD_MS - performance.now());
+    this.timer = setTimeout(() => this.pump(), delayMs);
   }
-}
 
-/** Decode one G.711 mulaw byte to a linear PCM sample. */
-function decodeMulawSample(value: number): number {
-  const muLaw = ~value & 0xff;
-  const sign = muLaw & 0x80;
-  const exponent = (muLaw >> 4) & 0x07;
-  const mantissa = muLaw & 0x0f;
-  let sample = ((mantissa << 3) + 132) << exponent;
-  sample -= 132;
-  return sign ? -sample : sample;
+  private sendAudioItem(item: Extract<RealtimeAudioQueueItem, { type: "audio" }>): boolean {
+    this.queuedAudioBytes = Math.max(0, this.queuedAudioBytes - item.chunk.length);
+    const sent = this.params.send(
+      this.params.serializer.serializeMedia(item.chunk.toString("base64")),
+    );
+    if (sent) {
+      this.carrierAudioEndsAt = Math.max(Date.now(), this.carrierAudioEndsAt) + item.durationMs;
+      this.params.onAudioSent?.(item.chunk);
+      item.segment.sentMs += item.durationMs;
+      this.sentAudioMs += item.durationMs;
+      item.segment.lastSentEndMs = this.sentAudioMs;
+    }
+    this.streamClockMs = (this.streamClockMs ?? performance.now()) + item.durationMs;
+    if (
+      !sent ||
+      item.segment.itemId === undefined ||
+      this.sentAudioMs - this.lastPlaybackMarkMs < LEAD_MS
+    ) {
+      return sent;
+    }
+    this.lastPlaybackMarkMs = this.sentAudioMs;
+    this.playbackMarkSequence += 1;
+    return this.sendMarkItem(`${this.playbackMarkPrefix}-${this.playbackMarkSequence}`);
+  }
+
+  private sendMarkItem(mark: RealtimePlaybackMark): boolean {
+    const name = typeof mark === "string" ? mark : mark();
+    if (!name) {
+      return true;
+    }
+    const sent = this.params.send(this.params.serializer.serializeMark(name));
+    if (sent) {
+      this.markBoundaries.push({
+        name,
+        sentMs: this.sentAudioMs,
+      });
+      if (this.markBoundaries.length > MAX_PENDING_MARK_BOUNDARIES) {
+        this.markBoundaries.shift();
+      }
+    }
+    return sent;
+  }
 }

@@ -1,25 +1,6 @@
-/**
- * Live Twitch IRC verification for the runStoppablePassiveMonitor lifecycle
- * pattern used by the Twitch gateway.
- *
- * This test connects to irc.chat.twitch.tv using the same twurple stack the
- * Twitch plugin uses, then drives that connection through the helper this PR
- * wires into twitchPlugin.gateway.startAccount. It asserts the post-fix
- * invariant — startAccount-shaped task stays pending after a successful
- * connection and only resolves when the abort signal fires — using real
- * network rather than mocks.
- *
- * Skipped by default. Enable with:
- *   TWITCH_LIVE_TEST=1
- *   TWITCH_USERNAME=<bot username>
- *   TWITCH_ACCESS_TOKEN=<oauth:token without the "oauth:" prefix>
- *   TWITCH_CLIENT_ID=<client id>
- *   TWITCH_CHANNEL=<channel name to join>
- */
-
 import { StaticAuthProvider } from "@twurple/auth";
 import { ChatClient } from "@twurple/chat";
-import { runStoppablePassiveMonitor } from "openclaw/plugin-sdk/extension-shared";
+import { runPassiveAccountLifecycle } from "openclaw/plugin-sdk/channel-outbound";
 import { describe, expect, it } from "vitest";
 
 const LIVE = process.env.TWITCH_LIVE_TEST === "1";
@@ -33,7 +14,7 @@ const HAS_CREDS = Boolean(
 const maybeDescribe = LIVE && HAS_CREDS ? describe : describe.skip;
 
 maybeDescribe("twitch live IRC lifecycle (skipped unless TWITCH_LIVE_TEST=1)", () => {
-  it("real twurple connection + runStoppablePassiveMonitor stays pending until abort, then stops cleanly", async () => {
+  it("real twurple connection stays pending until abort, then stops cleanly", async () => {
     const accessTokenRaw = process.env.TWITCH_ACCESS_TOKEN!.replace(/^oauth:/, "");
     const clientId = process.env.TWITCH_CLIENT_ID!;
     const channel = process.env.TWITCH_CHANNEL!;
@@ -56,7 +37,7 @@ maybeDescribe("twitch live IRC lifecycle (skipped unless TWITCH_LIVE_TEST=1)", (
     let settled = false;
     let stopCalled = false;
 
-    const task = runStoppablePassiveMonitor({
+    const task = runPassiveAccountLifecycle({
       abortSignal: abort.signal,
       start: async () => {
         const chat = new ChatClient({
@@ -86,6 +67,9 @@ maybeDescribe("twitch live IRC lifecycle (skipped unless TWITCH_LIVE_TEST=1)", (
           },
         };
       },
+      stop: async (monitor) => {
+        monitor.stop();
+      },
     })
       .then(() => {
         settled = true;
@@ -97,8 +81,6 @@ maybeDescribe("twitch live IRC lifecycle (skipped unless TWITCH_LIVE_TEST=1)", (
         throw err;
       });
 
-    // Wait long enough that the original bug would have manifested.
-    // The reported time-to-restart in #60071 is ~2ms after connect.
     const WATCH_MS = 15_000;
     await new Promise((resolve) => {
       setTimeout(resolve, WATCH_MS);
@@ -115,7 +97,6 @@ maybeDescribe("twitch live IRC lifecycle (skipped unless TWITCH_LIVE_TEST=1)", (
 
     await task;
 
-    expect(settled).toBe(true);
     expect(stopCalled, "stop hook must run on abort").toBe(true);
     log(`PASS — promise pending for ${WATCH_MS}ms after connect, then stopped on abort`);
   }, 60_000);

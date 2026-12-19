@@ -1,17 +1,19 @@
-/**
- * Channel-facing reply payload emitted by embedded agents. Keep this type
- * small: channel adapters decide how to render text, media, and reply targets.
- */
-export type BlockReplyPayload = {
-  text?: string;
-  mediaUrls?: string[];
-  audioAsVoice?: boolean;
-  trustedLocalMedia?: boolean;
-  sensitiveMedia?: boolean;
-  isReasoning?: boolean;
-  /** Marks pre-tool commentary (💬) — a display lane, suppressed unless the channel opts in. */
-  isCommentary?: boolean;
-  replyToId?: string;
-  replyToTag?: boolean;
-  replyToCurrent?: boolean;
-};
+import type { ReplyPayload } from "../auto-reply/reply-payload.js";
+
+export type BlockReplyPayload = Pick<
+  ReplyPayload,
+  | "text"
+  | "mediaUrls"
+  | "attachments"
+  | "audioAsVoice"
+  | "trustedLocalMedia"
+  | "sensitiveMedia"
+  | "isReasoning"
+  | "isCommentary"
+  | "replyToId"
+  | "replyToTag"
+  | "replyToCurrent"
+  | "presentation"
+  | "presentationTextMode"
+  | "channelData"
+>;

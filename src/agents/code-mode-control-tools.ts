@@ -1,77 +1,62 @@
-/**
- * Tags Code Mode exec/wait control tools and normalizes hook params for the
- * exec-compatible before-tool-call surface.
- */
+import { readNonBlankString } from "@openclaw/normalization-core/string-coerce";
 import { isPlainObject } from "../utils.js";
-import { normalizeToolName } from "./tool-policy.js";
+import { normalizeToolPolicyName } from "./tool-policy.js";
 import type { AnyAgentTool } from "./tools/common.js";
 
-/** Model-visible Code Mode exec tool name. */
 export const CODE_MODE_EXEC_TOOL_NAME = "exec";
-/** Model-visible Code Mode wait tool name. */
 export const CODE_MODE_WAIT_TOOL_NAME = "wait";
-/** Hook metadata kind for Code Mode exec tools. */
-export const CODE_MODE_EXEC_TOOL_KIND = "code_mode_exec";
+const CODE_MODE_EXEC_TOOL_KIND = "code_mode_exec";
 
-/** Hook metadata kind type for Code Mode exec tools. */
-export type CodeModeExecToolKind = typeof CODE_MODE_EXEC_TOOL_KIND;
-/** Source language accepted by the Code Mode exec tool. */
-export type CodeModeExecToolInputKind = "javascript" | "typescript";
-/** Metadata attached to before-tool-call events for Code Mode exec. */
-export type CodeModeExecHookMetadata = {
-  toolKind: CodeModeExecToolKind;
+type CodeModeExecToolInputKind = "javascript";
+type CodeModeExecHookMetadata = {
+  toolKind: typeof CODE_MODE_EXEC_TOOL_KIND;
   toolInputKind?: CodeModeExecToolInputKind;
 };
 
-const codeModeControlTools = new WeakSet<AnyAgentTool>();
-
-/** Mark a tool as owned by code mode control flow. */
+const codeModeControlTools = new WeakSet<object>();
 export function markCodeModeControlTool<T extends AnyAgentTool>(tool: T): T {
   codeModeControlTools.add(tool);
   return tool;
 }
 
-/** Return whether a tool was marked as code-mode owned. */
-export function isCodeModeControlTool(tool: AnyAgentTool): boolean {
+export function copyCodeModeControlToolIdentity(original: object, wrapper: object): void {
+  if (codeModeControlTools.has(original)) {
+    codeModeControlTools.add(wrapper);
+  }
+}
+
+export function isCodeModeControlTool(tool: object): boolean {
   return codeModeControlTools.has(tool);
 }
 
-function isCodeModeExecTool(tool: AnyAgentTool): boolean {
-  return isCodeModeControlTool(tool) && normalizeToolName(tool.name) === CODE_MODE_EXEC_TOOL_NAME;
+export function isCodeModeExecTool(tool: AnyAgentTool): boolean {
+  return (
+    isCodeModeControlTool(tool) && normalizeToolPolicyName(tool.name) === CODE_MODE_EXEC_TOOL_NAME
+  );
 }
 
 function resolveCodeModeExecToolInputKind(params: unknown): CodeModeExecToolInputKind | undefined {
   if (!isPlainObject(params)) {
     return undefined;
   }
-  const language = params.language;
-  if (language === undefined || language === "javascript") {
-    return "javascript";
-  }
-  if (language === "typescript") {
-    return "typescript";
-  }
-  return undefined;
+  return params.language === undefined && params.typecheck === undefined ? "javascript" : undefined;
 }
 
 function normalizeCodeModeExecParams(params: unknown): unknown {
   if (!isPlainObject(params)) {
     return params;
   }
-  const code = params.code;
-  const command = params.command;
-  if (typeof code === "string" && typeof command !== "string") {
-    // Code-mode accepts both `code` and generic exec `command`; keep them paired
-    // so downstream hooks can read either shape.
-    return { ...params, command: params.code };
+  const code = readNonBlankString(params.code);
+  const command = readNonBlankString(params.command);
+  if (code !== undefined && command === undefined) {
+    return { ...params, command: code };
   }
-  if (typeof command === "string" && typeof code !== "string") {
-    return { ...params, code: params.command };
+  if (command !== undefined && code === undefined) {
+    return { ...params, code: command };
   }
   return params;
 }
 
-/** Build before-tool-call metadata for a marked code-mode exec tool. */
 export function getCodeModeExecBeforeHookMetadata(params: {
   tool: AnyAgentTool;
   params: unknown;
@@ -79,14 +64,12 @@ export function getCodeModeExecBeforeHookMetadata(params: {
   if (!isCodeModeExecTool(params.tool)) {
     return undefined;
   }
-  const toolInputKind = resolveCodeModeExecToolInputKind(params.params);
-  return {
+  return getCodeModeExecBeforeHookMetadataForToolKind({
     toolKind: CODE_MODE_EXEC_TOOL_KIND,
-    ...(toolInputKind && { toolInputKind }),
-  };
+    params: params.params,
+  });
 }
 
-/** Build before-tool-call metadata when only the tool kind is available. */
 export function getCodeModeExecBeforeHookMetadataForToolKind(params: {
   toolKind: unknown;
   params: unknown;
@@ -101,7 +84,6 @@ export function getCodeModeExecBeforeHookMetadataForToolKind(params: {
   };
 }
 
-/** Normalize before-hook params for a marked code-mode exec tool. */
 export function normalizeCodeModeExecBeforeHookParams(params: {
   tool: AnyAgentTool;
   params: unknown;
@@ -112,26 +94,20 @@ export function normalizeCodeModeExecBeforeHookParams(params: {
   return normalizeCodeModeExecParams(params.params);
 }
 
-/** Normalize before-hook params when only the code-mode tool kind is available. */
-export function normalizeCodeModeExecBeforeHookParamsForToolKind(params: {
-  toolKind: unknown;
-  params: unknown;
-}): unknown {
-  if (params.toolKind !== CODE_MODE_EXEC_TOOL_KIND) {
-    return params.params;
-  }
-  return normalizeCodeModeExecParams(params.params);
-}
+type CodeModeExecReconcileOwner = { tool: AnyAgentTool } | { toolKind: unknown };
 
-/** Reconcile hook-adjusted `code` and `command` fields after code-mode normalization. */
 export function reconcileCodeModeExecBeforeHookParams(params: {
-  tool: AnyAgentTool;
+  owner: CodeModeExecReconcileOwner;
   originalParams: unknown;
   hookParams: unknown;
   adjustedParams: unknown;
 }): unknown {
+  const isCodeModeExecOwner =
+    "tool" in params.owner
+      ? isCodeModeExecTool(params.owner.tool)
+      : params.owner.toolKind === CODE_MODE_EXEC_TOOL_KIND;
   if (
-    !isCodeModeExecTool(params.tool) ||
+    !isCodeModeExecOwner ||
     !isPlainObject(params.originalParams) ||
     !isPlainObject(params.hookParams) ||
     !isPlainObject(params.adjustedParams)
@@ -146,9 +122,16 @@ export function reconcileCodeModeExecBeforeHookParams(params: {
 
   const adjustedCode = params.adjustedParams.code;
   const adjustedCommand = params.adjustedParams.command;
-  const adjustedCodeChanged = typeof adjustedCode === "string" && adjustedCode !== hookCode;
+  const adjustedCodeChanged =
+    Object.hasOwn(params.adjustedParams, "code") && adjustedCode !== hookCode;
   const adjustedCommandChanged =
-    typeof adjustedCommand === "string" && adjustedCommand !== hookCode;
+    Object.hasOwn(params.adjustedParams, "command") && adjustedCommand !== hookCode;
+  if (adjustedCodeChanged && readNonBlankString(adjustedCode) === undefined) {
+    return { ...params.adjustedParams, command: adjustedCode };
+  }
+  if (adjustedCommandChanged && readNonBlankString(adjustedCommand) === undefined) {
+    return { ...params.adjustedParams, code: adjustedCommand };
+  }
   if (adjustedCodeChanged === adjustedCommandChanged) {
     return params.adjustedParams;
   }
@@ -156,8 +139,5 @@ export function reconcileCodeModeExecBeforeHookParams(params: {
   if (adjustedCodeChanged) {
     return { ...params.adjustedParams, command: adjustedCode };
   }
-  if (adjustedCommandChanged) {
-    return { ...params.adjustedParams, code: adjustedCommand };
-  }
-  return params.adjustedParams;
+  return { ...params.adjustedParams, code: adjustedCommand };
 }

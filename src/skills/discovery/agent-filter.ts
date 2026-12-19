@@ -1,27 +1,11 @@
-// Agent skill filter helpers select skills that apply to a configured agent.
+import { resolveAgentEntry } from "../../agents/agent-scope-config.js";
 import type { OpenClawConfig } from "../../config/types.js";
-import { normalizeAgentId } from "../../routing/session-key.js";
 import { normalizeSkillFilter } from "./filter.js";
 
 type AgentSkillsLimits = {
   maxSkillsPromptChars?: number;
 };
 
-function resolveAgentEntry(
-  cfg: OpenClawConfig | undefined,
-  agentId: string | undefined,
-): NonNullable<NonNullable<OpenClawConfig["agents"]>["list"]>[number] | undefined {
-  if (!cfg) {
-    return undefined;
-  }
-  const normalizedAgentId = normalizeAgentId(agentId);
-  return cfg.agents?.list?.find((entry) => normalizeAgentId(entry.id) === normalizedAgentId);
-}
-
-/**
- * Explicit per-agent skills win when present; otherwise fall back to shared defaults.
- * Unknown agent ids also fall back to defaults so legacy/unresolved callers do not widen access.
- */
 export function resolveEffectiveAgentSkillFilter(
   cfg: OpenClawConfig | undefined,
   agentId: string | undefined,
@@ -29,7 +13,7 @@ export function resolveEffectiveAgentSkillFilter(
   if (!cfg) {
     return undefined;
   }
-  const agentEntry = resolveAgentEntry(cfg, agentId);
+  const agentEntry = agentId ? resolveAgentEntry(cfg, agentId) : undefined;
   if (agentEntry && Object.hasOwn(agentEntry, "skills")) {
     return normalizeSkillFilter(agentEntry.skills);
   }
@@ -40,13 +24,20 @@ export function resolveEffectiveAgentSkillsLimits(
   cfg: OpenClawConfig | undefined,
   agentId: string | undefined,
 ): AgentSkillsLimits | undefined {
-  if (!agentId) {
+  if (!cfg || !agentId) {
     return undefined;
   }
-  const agentEntry = resolveAgentEntry(cfg, agentId);
-  if (!agentEntry || !Object.hasOwn(agentEntry, "skillsLimits")) {
-    return undefined;
-  }
-  const { maxSkillsPromptChars } = agentEntry.skillsLimits ?? {};
-  return typeof maxSkillsPromptChars === "number" ? { maxSkillsPromptChars } : undefined;
+  return resolveAgentEntry(cfg, agentId)?.skillsLimits;
+}
+
+export function isSessionSkillEnabled(
+  skillName: string,
+  baseFilter: readonly string[] | undefined,
+  overrides: Readonly<Record<string, boolean>> | undefined,
+  skillKey = skillName,
+): boolean {
+  const override =
+    overrides && Object.hasOwn(overrides, skillKey) ? overrides[skillKey] : undefined;
+  const baseAllows = baseFilter === undefined || baseFilter.includes(skillName);
+  return override === true || (baseAllows && override !== false);
 }

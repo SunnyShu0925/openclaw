@@ -1,4 +1,4 @@
-// Shared delivery context helpers expose route normalization shared by modules.
+import type { SessionDeliveryState, SessionOrigin } from "../config/sessions/types.js";
 import {
   channelRouteCompactKey,
   channelRouteThreadId,
@@ -7,23 +7,15 @@ import {
   normalizeChannelRouteTarget,
   type ChannelRouteRef,
 } from "../plugin-sdk/channel-route.js";
-import { normalizeAccountId } from "./account-id.js";
-import type { DeliveryContext, DeliveryContextSessionSource } from "./delivery-context.types.js";
+import { normalizeOptionalAccountId } from "../routing/account-id.js";
+import type { DeliveryContext } from "./delivery-context.types.js";
 import {
   INTERNAL_MESSAGE_CHANNEL,
   isInternalNonDeliveryChannel,
 } from "./message-channel-constants.js";
-import { isDeliverableMessageChannel, normalizeMessageChannel } from "./message-channel-core.js";
-export type { DeliveryContext, DeliveryContextSessionSource } from "./delivery-context.types.js";
+import { isNormalizedMessageChannel, normalizeMessageChannel } from "./message-channel-core.js";
+export type { DeliveryContext } from "./delivery-context.types.js";
 
-/**
- * Delivery-context normalization and projection helpers.
- *
- * Sessions still carry route metadata plus older `last*` fields; this module
- * keeps those shapes converged on the canonical SDK channel-route contract.
- */
-
-/** Normalizes a delivery context into canonical channel route fields, dropping invalid routes. */
 export function normalizeDeliveryContext(context?: DeliveryContext): DeliveryContext | undefined {
   if (!context) {
     return undefined;
@@ -43,7 +35,7 @@ export function normalizeDeliveryContext(context?: DeliveryContext): DeliveryCon
   const normalized: DeliveryContext = {
     channel: route.channel,
     to: channelRouteTarget(route),
-    accountId: normalizeAccountId(route.accountId),
+    accountId: normalizeOptionalAccountId(route.accountId),
   };
   const threadId = channelRouteThreadId(route);
   if (threadId != null) {
@@ -52,7 +44,12 @@ export function normalizeDeliveryContext(context?: DeliveryContext): DeliveryCon
   return normalized;
 }
 
-/** Normalizes an unknown channel route payload from persisted session/plugin metadata. */
+export function hasDeliveryTargetFields(
+  context?: DeliveryContext,
+): context is DeliveryContext & { channel: string; to: string } {
+  return Boolean(context?.channel && context?.to);
+}
+
 export function normalizeDeliveryChannelRoute(route?: unknown): ChannelRouteRef | undefined {
   if (!route || typeof route !== "object" || Array.isArray(route)) {
     return undefined;
@@ -70,7 +67,6 @@ export function normalizeDeliveryChannelRoute(route?: unknown): ChannelRouteRef 
   });
 }
 
-/** Converts a normalized channel route reference into a delivery context. */
 export function deliveryContextFromChannelRoute(
   route?: ChannelRouteRef,
 ): DeliveryContext | undefined {
@@ -83,56 +79,27 @@ export function deliveryContextFromChannelRoute(
   });
 }
 
-/** Converts delivery context fields into the SDK channel route reference shape. */
-export function channelRouteFromDeliveryContext(
-  context?: DeliveryContext,
-): ChannelRouteRef | undefined {
-  return normalizeChannelRouteTarget(normalizeDeliveryContext(context));
-}
-
-function mergeRouteMetadataWithDeliveryContext(
-  route: ChannelRouteRef | undefined,
-  context: DeliveryContext,
-): ChannelRouteRef | undefined {
-  if (!route) {
-    return channelRouteFromDeliveryContext(context);
-  }
-  return normalizeChannelRouteRef({
-    channel: route.channel ?? context.channel,
-    to: route.target?.to ?? context.to,
-    rawTo: route.target?.rawTo,
-    chatType: route.target?.chatType,
-    accountId: route.accountId ?? context.accountId,
-    threadId: route.thread?.id ?? context.threadId,
-    threadKind: route.thread?.kind,
-    threadSource: route.thread?.source,
-  });
-}
-
-function isInternalRouteContext(context?: DeliveryContext): boolean {
+export function isInternalRouteContext(context?: DeliveryContext): boolean {
   const channel = context?.channel;
   return Boolean(
     channel && (channel === INTERNAL_MESSAGE_CHANNEL || isInternalNonDeliveryChannel(channel)),
   );
 }
 
-function hasExternalDeliveryTarget(context?: DeliveryContext): boolean {
-  const channel = normalizeMessageChannel(context?.channel);
+export function hasExternalDeliveryTarget(context?: DeliveryContext): boolean {
+  const channel = context?.channel;
   return Boolean(
     channel &&
+    isNormalizedMessageChannel(channel) &&
     !isInternalNonDeliveryChannel(channel) &&
-    isDeliverableMessageChannel(channel) &&
     context?.to,
   );
 }
 
-function mergeExternalDeliveryContextOverInternalRoute(
+export function mergeExternalDeliveryContextOverInternalRoute(
   deliveryContext?: DeliveryContext,
   internalContext?: DeliveryContext,
 ): DeliveryContext | undefined {
-  // Internal webchat/heartbeat routes are session plumbing. When a real channel
-  // target is also present, preserve internal account/thread hints but let the
-  // external channel/to pair own delivery.
   return normalizeDeliveryContext({
     channel: deliveryContext?.channel,
     to: deliveryContext?.to,
@@ -141,95 +108,94 @@ function mergeExternalDeliveryContextOverInternalRoute(
   });
 }
 
-/** Reconciles legacy session delivery fields, route metadata, and explicit delivery context. */
-export function normalizeSessionDeliveryFields(source?: DeliveryContextSessionSource): {
+export type SessionDeliveryProjection = {
   route?: ChannelRouteRef;
   deliveryContext?: DeliveryContext;
+  origin?: SessionOrigin;
+  channel?: string;
   lastChannel?: string;
   lastTo?: string;
   lastAccountId?: string;
   lastThreadId?: string | number;
-} {
-  if (!source) {
-    return {
-      route: undefined,
-      deliveryContext: undefined,
-      lastChannel: undefined,
-      lastTo: undefined,
-      lastAccountId: undefined,
-      lastThreadId: undefined,
-    };
+};
+
+export function normalizeSessionDeliveryState(params?: {
+  route?: ChannelRouteRef;
+  context?: DeliveryContext;
+  origin?: SessionOrigin;
+}): SessionDeliveryState {
+  if (!params) {
+    return { kind: "none" };
   }
 
-  const normalizedRoute = normalizeDeliveryChannelRoute(source.route);
+  const normalizedRoute = normalizeDeliveryChannelRoute(params.route);
   const routeContext = deliveryContextFromChannelRoute(normalizedRoute);
-  const legacyContext = normalizeDeliveryContext({
-    channel: source.lastChannel ?? source.channel,
-    to: source.lastTo,
-    accountId: source.lastAccountId,
-    threadId: source.lastThreadId,
+  const originContext = normalizeDeliveryContext({
+    channel: params.origin?.provider,
+    to: params.origin?.to,
+    accountId: params.origin?.accountId,
+    threadId: params.origin?.threadId,
   });
-  const deliveryContext = normalizeDeliveryContext(source.deliveryContext);
-  // Legacy webchat `last*` fields can outlive the external channel that should
-  // receive replies. Prefer an explicit deliverable context when it exists.
-  const sessionContext =
-    isInternalRouteContext(legacyContext) && hasExternalDeliveryTarget(deliveryContext)
-      ? mergeExternalDeliveryContextOverInternalRoute(deliveryContext, legacyContext)
-      : mergeDeliveryContext(legacyContext, deliveryContext);
-  const routeInternalContext = mergeDeliveryContext(routeContext, legacyContext);
-  // Route metadata normally wins, except for internal fallback routes paired
-  // with an explicit external delivery target from newer session state.
+  const context = normalizeDeliveryContext(params.context);
+  const fallbackContext = mergeDeliveryContext(context, originContext);
   const routeIsInternalFallback =
-    isInternalRouteContext(routeContext) && hasExternalDeliveryTarget(deliveryContext);
+    isInternalRouteContext(routeContext) && hasExternalDeliveryTarget(context);
+  const internalContext = routeIsInternalFallback
+    ? mergeDeliveryContext(routeContext, originContext)
+    : undefined;
   const merged = routeIsInternalFallback
-    ? mergeExternalDeliveryContextOverInternalRoute(deliveryContext, routeInternalContext)
-    : mergeDeliveryContext(routeContext, sessionContext);
+    ? mergeExternalDeliveryContextOverInternalRoute(context, internalContext)
+    : mergeDeliveryContext(routeContext, fallbackContext);
 
   if (!merged) {
-    return {
-      route: undefined,
-      deliveryContext: undefined,
-      lastChannel: undefined,
-      lastTo: undefined,
-      lastAccountId: undefined,
-      lastThreadId: undefined,
-    };
+    return { kind: "none" };
   }
+  if (isInternalRouteContext(merged)) {
+    return { kind: "internal" };
+  }
+  const deliveryRoute = routeIsInternalFallback ? undefined : normalizedRoute;
+  const route = deliveryRoute
+    ? normalizeChannelRouteRef({
+        channel: deliveryRoute.channel ?? merged.channel,
+        to: deliveryRoute.target?.to ?? merged.to,
+        rawTo: deliveryRoute.target?.rawTo,
+        chatType: deliveryRoute.target?.chatType,
+        accountId: deliveryRoute.accountId ?? merged.accountId,
+        threadId: deliveryRoute.thread?.id ?? merged.threadId,
+        threadKind: deliveryRoute.thread?.kind,
+        threadSource: deliveryRoute.thread?.source,
+      })
+    : normalizeChannelRouteTarget(normalizeDeliveryContext(merged));
+  if (!route) {
+    return { kind: "none" };
+  }
+  const origin: SessionOrigin = { ...params.origin };
+  origin.provider ??= merged.channel;
+  origin.to ??= merged.to;
+  origin.accountId ??= merged.accountId;
+  origin.threadId ??= merged.threadId;
+  origin.chatType ??= route.target?.chatType;
+  return { kind: "external", route, context: merged, origin };
+}
 
+export function projectSessionDeliveryFields(
+  delivery?: SessionDeliveryState,
+): SessionDeliveryProjection {
+  if (delivery?.kind !== "external") {
+    return {};
+  }
   return {
-    route: mergeRouteMetadataWithDeliveryContext(
-      routeIsInternalFallback ? undefined : normalizedRoute,
-      merged,
-    ),
-    deliveryContext: merged,
-    lastChannel: merged.channel,
-    lastTo: merged.to,
-    lastAccountId: merged.accountId,
-    lastThreadId: merged.threadId,
+    route: delivery.route,
+    deliveryContext: delivery.context,
+    origin: delivery.origin,
+    channel: delivery.context.channel ?? delivery.origin.provider,
+    lastChannel: delivery.context.channel,
+    lastTo: delivery.context.to,
+    lastAccountId: delivery.context.accountId,
+    lastThreadId: delivery.context.threadId,
   };
 }
 
-/** Derives the best delivery context from current and legacy session fields. */
-export function deliveryContextFromSession(
-  entry?: DeliveryContextSessionSource,
-): DeliveryContext | undefined {
-  if (!entry) {
-    return undefined;
-  }
-  const source: DeliveryContextSessionSource = {
-    route: entry.route,
-    channel: entry.channel ?? entry.origin?.provider,
-    lastChannel: entry.lastChannel,
-    lastTo: entry.lastTo,
-    lastAccountId: entry.lastAccountId ?? entry.origin?.accountId,
-    lastThreadId: entry.lastThreadId ?? entry.deliveryContext?.threadId ?? entry.origin?.threadId,
-    origin: entry.origin,
-    deliveryContext: entry.deliveryContext,
-  };
-  return normalizeSessionDeliveryFields(source).deliveryContext;
-}
-
-/** Merges delivery contexts without mixing target/account/thread fields across route owners. */
 export function mergeDeliveryContext(
   primary?: DeliveryContext,
   fallback?: DeliveryContext,
@@ -252,8 +218,6 @@ export function mergeDeliveryContext(
     channel: accountsConflict
       ? normalizedPrimary?.channel
       : (normalizedPrimary?.channel ?? normalizedFallback?.channel),
-    // Keep route fields paired to their channel account; crossing either owner
-    // can address one account's target through another account's credentials.
     to: routesConflict ? normalizedPrimary?.to : (normalizedPrimary?.to ?? normalizedFallback?.to),
     accountId: routesConflict
       ? normalizedPrimary?.accountId
@@ -264,7 +228,6 @@ export function mergeDeliveryContext(
   });
 }
 
-/** Builds a compact stable key for a routable delivery context. */
 export function deliveryContextKey(context?: DeliveryContext): string | undefined {
   return channelRouteCompactKey(normalizeDeliveryContext(context));
 }

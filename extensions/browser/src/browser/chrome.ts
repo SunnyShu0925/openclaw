@@ -1,27 +1,18 @@
-/**
- * OpenClaw-managed Chrome lifecycle and CDP helpers.
- *
- * Builds launch args, starts/stops managed Chrome, probes CDP readiness, and
- * resolves WebSocket endpoints for browser control.
- */
-import {
-  type ChildProcess,
-  type ChildProcessWithoutNullStreams,
-  execFileSync,
-  spawn,
-} from "node:child_process";
-import fs from "node:fs";
+import { type ChildProcess, spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { prepareOomScoreAdjustedSpawn } from "openclaw/plugin-sdk/process-runtime";
+import { setTimeout as delay } from "node:timers/promises";
+import { runInDetachedAsyncContext } from "openclaw/plugin-sdk/concurrency-runtime";
+import { createSubsystemLogger, redactToolPayloadText } from "openclaw/plugin-sdk/logging-core";
+import { canAccess } from "openclaw/plugin-sdk/path-existence-runtime";
+import { isPidAlive, prepareOomScoreAdjustedSpawn } from "openclaw/plugin-sdk/process-runtime";
+import { ensurePortAvailable, type SsrFPolicy } from "openclaw/plugin-sdk/security-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
-import type { SsrFPolicy } from "../infra/net/ssrf.js";
-import { ensurePortAvailable } from "../infra/ports.js";
-import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
-import { redactToolPayloadText } from "../logging/redact.js";
-import { createSubsystemLogger } from "../logging/subsystem.js";
-import { CONFIG_DIR } from "../utils.js";
-import { hasChromeProxyControlArg, omitChromeProxyEnv } from "./browser-proxy-mode.js";
+import { CONFIG_DIR } from "openclaw/plugin-sdk/text-utility-runtime";
+import { prepareProfileFilesystem } from "../../profile-filesystem.js";
+import { hasChromeProxyControlArg } from "./browser-proxy-mode.js";
 import { assertManagedProxyAllowsCdpUrl } from "./cdp-proxy-bypass.js";
 import {
   CHROME_BOOTSTRAP_EXIT_POLL_MS,
@@ -29,405 +20,126 @@ import {
   CHROME_BOOTSTRAP_PREFS_POLL_MS,
   CHROME_BOOTSTRAP_PREFS_TIMEOUT_MS,
   CHROME_LAUNCH_READY_POLL_MS,
-  CHROME_LAUNCH_READY_WINDOW_MS,
   CHROME_REACHABILITY_TIMEOUT_MS,
-  CHROME_STDERR_HINT_MAX_CHARS,
   CHROME_STOP_PROBE_TIMEOUT_MS,
   CHROME_STOP_TIMEOUT_MS,
   CHROME_WS_READY_TIMEOUT_MS,
+  MANAGED_CDP_READY_HTTP_TIMEOUT_MS,
+  resolveCdpReachabilityTimeouts,
 } from "./cdp-timeouts.js";
 import {
   assertCdpEndpointAllowed,
   isDirectCdpWebSocketEndpoint,
   isWebSocketUrl,
   normalizeCdpHttpBaseForJsonEndpoints,
-  openCdpWebSocket,
+  resolveCdpWebSocketDiscovery,
+  scopeCdpPolicyToConfiguredEndpoint,
   withCdpSocket,
+  type CdpEndpointPin,
 } from "./cdp.helpers.js";
-import { normalizeCdpWsUrl } from "./cdp.js";
 import {
   type ChromeCdpDiagnostic,
   diagnoseChromeCdp,
   formatChromeCdpDiagnostic,
   type ChromeVersion,
-  readChromeVersion,
+  readChromeVersionWithCredentialFallback,
   safeChromeCdpErrorMessage,
 } from "./chrome.diagnostics.js";
 import {
   type BrowserExecutable,
+  assertBrowserExecutableSupportsLaunch,
+  processCommandUsesHeadlessChrome,
   resolveBrowserExecutableForPlatform,
 } from "./chrome.executables.js";
+import { buildChromeLaunchEnv } from "./chrome.launch-env.js";
+import { createChromeLaunchStderrDiagnostics } from "./chrome.launch-stderr.js";
 import {
-  decorateOpenClawProfile,
-  ensureProfileCleanExit,
-  isProfileDecorated,
-  usesOpenClawMockKeychain,
-} from "./chrome.profile-decoration.js";
+  headlessShellProfileInUseReason,
+  isHeadlessShellExecutable,
+  pidListensOnPort,
+  processCommandHasFlag,
+  readManagedProcessCommandLine,
+  readOwnedManagedChromeIdentity,
+  readOwnedManagedHeadlessShell,
+  readPortListenerPids,
+  sameManagedChromeIdentity,
+  type ManagedChromeProcessIdentity,
+} from "./chrome.process-ownership.js";
+import { withChromeProfileLifecycleLock } from "./chrome.profile-lifecycle-lock.js";
+import {
+  clearRecoveredChromeSingletonArtifacts,
+  clearStaleChromeSingletonLocks,
+  readSingletonLockTarget,
+  unverifiedSingletonLockReason,
+  type ChromeSingletonLock,
+} from "./chrome.singleton-lock.js";
+import type { BrowserGraphicsDiagnostics } from "./client.types.js";
 import {
   getManagedBrowserMissingDisplayError,
   resolveManagedBrowserHeadlessMode,
   type ManagedBrowserHeadlessOptions,
-  type ManagedBrowserHeadlessSource,
   type ResolvedBrowserConfig,
   type ResolvedBrowserProfile,
 } from "./config.js";
-import {
-  DEFAULT_OPENCLAW_BROWSER_COLOR,
-  DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME,
-} from "./constants.js";
-import { BrowserProfileUnavailableError } from "./errors.js";
-import { ensureOutputDirectory } from "./output-directories.js";
+import { DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME } from "./constants.js";
+import { BROWSER_ERROR_REASONS, BrowserProfileUnavailableError } from "./errors.js";
 import { DEFAULT_DOWNLOAD_DIR } from "./paths.js";
+import type { ManagedBrowserHeadlessSource } from "./profile.types.js";
+import {
+  CDP_READY_AFTER_LAUNCH_MIN_TIMEOUT_MS,
+  CDP_READY_AFTER_LAUNCH_POLL_MS,
+} from "./server-context.constants.js";
+import { withExactHostnamePolicy } from "./ssrf-policy-helpers.js";
 
 const log = createSubsystemLogger("browser").child("chrome");
-const CHROME_SINGLETON_LOCK_PATHS = [
-  "SingletonLock",
-  "SingletonSocket",
-  "SingletonCookie",
-] as const;
-const CHROME_SINGLETON_IN_USE_PATTERN = /profile appears to be in use by another chromium process/i;
-const CHROME_MISSING_DISPLAY_PATTERN = /missing x server|\$DISPLAY/i;
+const MANAGED_CHROME_CDP_POLICY = withExactHostnamePolicy(
+  { allowPrivateNetwork: true },
+  "127.0.0.1",
+);
 const CHROME_GRACEFUL_CLOSE_COMMAND_TIMEOUT_MS = 500;
-const CHROME_HTTP_DISCOVERY_FAILURE_CODES = new Set([
-  "ssrf_blocked",
-  "http_unreachable",
-  "http_status_failed",
-  "invalid_json",
-]);
-const TCP_LISTEN_STATE_HEX = "0A";
 
-export type { BrowserExecutable } from "./chrome.executables.js";
-export {
-  diagnoseChromeCdp,
-  formatChromeCdpDiagnostic,
-  type ChromeCdpDiagnostic,
-  type ChromeCdpDiagnosticCode,
-} from "./chrome.diagnostics.js";
-export {
-  findChromeExecutableLinux,
-  findChromeExecutableMac,
-  findChromeExecutableWindows,
-  resolveBrowserExecutableForPlatform,
-} from "./chrome.executables.js";
-export {
-  decorateOpenClawProfile,
-  ensureProfileCleanExit,
-  isProfileDecorated,
-} from "./chrome.profile-decoration.js";
-
-function exists(filePath: string) {
-  try {
-    return fs.existsSync(filePath);
-  } catch {
-    return false;
-  }
-}
-
-function diagnosticShowsChromeHttpDiscovery(diagnostic: ChromeCdpDiagnostic | null): boolean {
-  if (!diagnostic) {
-    return false;
-  }
-  if (diagnostic.ok) {
-    return true;
-  }
-  return !CHROME_HTTP_DISCOVERY_FAILURE_CODES.has(diagnostic.code);
-}
-
-function processExists(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EPERM") {
-      return true;
-    }
-    return false;
-  }
-}
-
-function readSingletonLockTarget(userDataDir: string): { hostname: string; pid: number } | null {
-  let target: string;
-  try {
-    target = fs.readlinkSync(path.join(userDataDir, "SingletonLock"));
-  } catch {
-    return null;
-  }
-  const match = /^(?<lockHost>.+)-(?<pid>\d+)$/.exec(target);
-  if (!match?.groups) {
-    return null;
-  }
-  const hostname = normalizeOptionalString(match.groups.lockHost) ?? "";
-  const pid = Number.parseInt(match.groups.pid ?? "", 10);
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return null;
-  }
-  return { hostname, pid };
-}
-
-function readLinuxProcessStartTime(pid: number): string | null {
-  let stat: string;
-  try {
-    stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-  } catch {
-    return null;
-  }
-  const afterCommand = stat.slice(stat.lastIndexOf(")") + 2);
-  const fields = afterCommand.split(/\s+/);
-  return normalizeOptionalString(fields[19]) ?? null;
-}
-
-function readLinuxProcessArgv(pid: number): string[] | null {
-  let cmdline: Buffer;
-  try {
-    cmdline = fs.readFileSync(`/proc/${pid}/cmdline`);
-  } catch {
-    return null;
-  }
-  const argv = cmdline
-    .toString("utf8")
-    .split("\0")
-    .filter((arg) => arg.length > 0);
-  return argv.length > 0 ? argv : null;
-}
-
-function readPsCommandLine(pid: number): string | null {
-  try {
-    return (
-      normalizeOptionalString(
-        execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
-          encoding: "utf8",
-          timeout: 1000,
-          maxBuffer: 64 * 1024,
-        }),
-      ) ?? null
-    );
-  } catch {
-    return null;
-  }
-}
-
-function readPsStartTime(pid: number): string | null {
-  try {
-    return (
-      normalizeOptionalString(
-        execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
-          encoding: "utf8",
-          timeout: 1000,
-          maxBuffer: 64 * 1024,
-        }),
-      ) ?? null
-    );
-  } catch {
-    return null;
-  }
-}
-
-function readManagedProcessCommandLine(pid: number): {
-  argv: string[] | null;
-  text: string;
-  startTime: string | null;
-} | null {
-  if (process.platform === "linux") {
-    const argv = readLinuxProcessArgv(pid);
-    if (!argv) {
-      return null;
-    }
-    const startTime = readLinuxProcessStartTime(pid);
-    if (!startTime) {
-      return null;
-    }
-    return {
-      argv,
-      text: argv.join(" "),
-      startTime,
-    };
-  }
-  if (process.platform === "darwin") {
-    const text = readPsCommandLine(pid);
-    const startTime = readPsStartTime(pid);
-    if (!text || !startTime) {
-      return null;
-    }
-    return { argv: null, text, startTime };
-  }
-  return null;
-}
-
-function isChromeExecutableFamilyMatch(commandText: string, exe: BrowserExecutable): boolean {
-  const normalizedCommand = commandText.toLowerCase();
-  const configuredPath = exe.path.toLowerCase();
-  const configuredBase = path.basename(exe.path).toLowerCase();
-  if (
-    normalizedCommand.includes(configuredPath) ||
-    (configuredBase.length > 0 && normalizedCommand.includes(configuredBase))
-  ) {
-    return true;
-  }
-  if (exe.kind === "chrome" || exe.kind === "canary") {
-    return /\b(google chrome|google-chrome|chrome|chromium)\b/i.test(commandText);
-  }
-  if (exe.kind === "chromium") {
-    return /\b(chromium|chromium-browser)\b/i.test(commandText);
-  }
-  if (exe.kind === "brave") {
-    return /\b(brave browser|brave-browser|brave)\b/i.test(commandText);
-  }
-  if (exe.kind === "edge") {
-    return /\b(microsoft edge|microsoft-edge|msedge)\b/i.test(commandText);
-  }
-  return false;
-}
-
-function processCommandHasArg(
-  command: { argv: string[] | null; text: string },
-  expected: string,
-): boolean {
-  if (command.argv) {
-    return command.argv.includes(expected);
-  }
-  return command.text.includes(expected);
-}
-
-function commandLineMatchesManagedChrome(params: {
-  command: { argv: string[] | null; text: string };
-  exe: BrowserExecutable;
+function resolveOwnedManagedChromeIdentity(params: {
+  resolved: ResolvedBrowserConfig;
   profile: ResolvedBrowserProfile;
   userDataDir: string;
-}): boolean {
-  return (
-    isChromeExecutableFamilyMatch(params.command.text, params.exe) &&
-    processCommandHasArg(params.command, `--remote-debugging-port=${params.profile.cdpPort}`) &&
-    processCommandHasArg(params.command, `--user-data-dir=${params.userDataDir}`)
-  );
-}
-
-function parseLinuxTcpListenInodesForPort(table: string, port: number): Set<string> {
-  const expectedPort = port.toString(16).toUpperCase().padStart(4, "0");
-  const inodes = new Set<string>();
-  for (const line of table.split(/\r?\n/).slice(1)) {
-    const fields = line.trim().split(/\s+/);
-    const localAddress = fields[1] ?? "";
-    const state = fields[3] ?? "";
-    const inode = fields[9] ?? "";
-    const localPort = localAddress.split(":").at(-1)?.toUpperCase();
-    if (localPort === expectedPort && state === TCP_LISTEN_STATE_HEX && inode) {
-      inodes.add(inode);
-    }
-  }
-  return inodes;
-}
-
-function readLinuxTcpListenInodesForPort(port: number): Set<string> {
-  const inodes = new Set<string>();
-  for (const tablePath of ["/proc/net/tcp", "/proc/net/tcp6"]) {
-    try {
-      for (const inode of parseLinuxTcpListenInodesForPort(
-        fs.readFileSync(tablePath, "utf8"),
-        port,
-      )) {
-        inodes.add(inode);
-      }
-    } catch {
-      // Missing proc tables mean this platform cannot prove listener ownership.
-    }
-  }
-  return inodes;
-}
-
-function linuxPidOwnsAnySocketInode(pid: number, inodes: Set<string>): boolean {
-  if (inodes.size === 0) {
-    return false;
-  }
-  let descriptors: string[];
-  try {
-    descriptors = fs.readdirSync(`/proc/${pid}/fd`);
-  } catch {
-    return false;
-  }
-  for (const descriptor of descriptors) {
-    let target: string;
-    try {
-      target = fs.readlinkSync(`/proc/${pid}/fd/${descriptor}`);
-    } catch {
-      continue;
-    }
-    const match = /^socket:\[(?<inode>\d+)\]$/.exec(target);
-    if (match?.groups?.inode && inodes.has(match.groups.inode)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function linuxPidListensOnPort(pid: number, port: number): boolean {
-  return linuxPidOwnsAnySocketInode(pid, readLinuxTcpListenInodesForPort(port));
-}
-
-function lsofShowsPidListeningOnPort(pid: number, port: number): boolean {
-  try {
-    const output = execFileSync(
-      "lsof",
-      ["-nP", "-a", "-p", String(pid), `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"],
-      { encoding: "utf8", timeout: 1000, maxBuffer: 64 * 1024 },
-    );
-    return output.split(/\r?\n/).some((line) => line === `p${pid}`);
-  } catch {
-    return false;
-  }
-}
-
-function pidListensOnPort(pid: number, port: number): boolean {
-  if (process.platform === "linux") {
-    return linuxPidListensOnPort(pid, port);
-  }
-  if (process.platform === "darwin") {
-    return lsofShowsPidListeningOnPort(pid, port);
-  }
-  return false;
-}
-
-type ManagedChromeProcessIdentity = {
   pid: number;
-  startTime: string | null;
-  commandLine: string;
-};
-
-function sameManagedChromeIdentity(
-  a: ManagedChromeProcessIdentity,
-  b: ManagedChromeProcessIdentity,
-): boolean {
-  return a.pid === b.pid && a.commandLine === b.commandLine && a.startTime === b.startTime;
+  headlessShellOnly?: boolean;
+}): { exe: BrowserExecutable; identity: ManagedChromeProcessIdentity } | null {
+  const shell = readOwnedManagedHeadlessShell(params);
+  if (shell) {
+    return shell;
+  }
+  const exe = resolveBrowserExecutable(params.resolved, params.profile);
+  const identity = exe && readOwnedManagedChromeIdentity({ ...params, exe });
+  return exe && identity ? { exe, identity } : null;
 }
 
-function readOwnedManagedChromeIdentity(params: {
-  pid: number;
-  exe: BrowserExecutable;
+function resolveOwnedManagedChromeListener(params: {
+  resolved: ResolvedBrowserConfig;
   profile: ResolvedBrowserProfile;
   userDataDir: string;
-}): ManagedChromeProcessIdentity | null {
-  if (!processExists(params.pid) || !pidListensOnPort(params.pid, params.profile.cdpPort)) {
+  lock: ChromeSingletonLock;
+}): ReturnType<typeof resolveOwnedManagedChromeIdentity> {
+  if (params.lock.status === "owner") {
+    if (params.lock.hostname !== os.hostname()) {
+      return null;
+    }
+    if (isPidAlive(params.lock.pid)) {
+      return resolveOwnedManagedChromeIdentity({ ...params, pid: params.lock.pid });
+    }
+  } else if (params.lock.status !== "missing") {
     return null;
   }
-  const command = readManagedProcessCommandLine(params.pid);
-  if (
-    !command ||
-    !commandLineMatchesManagedChrome({
-      command,
-      exe: params.exe,
-      profile: params.profile,
-      userDataDir: params.userDataDir,
-    })
-  ) {
+  const pids = readPortListenerPids(params.profile.cdpPort);
+  const [pid] = pids;
+  if (pids.length !== 1 || pid === undefined) {
     return null;
   }
-  return {
-    pid: params.pid,
-    startTime: command.startTime,
-    commandLine: command.text,
-  };
+  return resolveOwnedManagedChromeIdentity({
+    ...params,
+    pid,
+    headlessShellOnly: true,
+  });
 }
 
 function isPortInUseError(err: unknown): boolean {
@@ -441,92 +153,63 @@ function isPortInUseError(err: unknown): boolean {
   );
 }
 
-function readCurrentHostSingletonPid(userDataDir: string, hostname = os.hostname()): number | null {
-  const lock = readSingletonLockTarget(userDataDir);
-  if (!lock || lock.hostname !== hostname || !processExists(lock.pid)) {
-    return null;
+async function waitForChromeProcessExit(proc: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (proc.exitCode != null || proc.signalCode != null) {
+    return true;
   }
-  return lock.pid;
-}
-
-function clearChromeSingletonArtifacts(userDataDir: string) {
-  for (const basename of CHROME_SINGLETON_LOCK_PATHS) {
-    try {
-      fs.rmSync(path.join(userDataDir, basename), { force: true });
-    } catch {
-      // ignore best-effort cleanup
-    }
-  }
-}
-
-/** Remove stale Chrome singleton lock files from a user-data-dir. */
-export function clearStaleChromeSingletonLocks(
-  userDataDir: string,
-  hostname = os.hostname(),
-): boolean {
-  const lockPath = path.join(userDataDir, "SingletonLock");
-  let target: string;
-  try {
-    target = fs.readlinkSync(lockPath);
-  } catch {
-    return false;
-  }
-
-  const match = /^(?<lockHost>.+)-(?<pid>\d+)$/.exec(target);
-  if (!match?.groups) {
-    return false;
-  }
-
-  const lockHost = normalizeOptionalString(match.groups.lockHost) ?? "";
-  const pid = Number.parseInt(match.groups.pid ?? "", 10);
-  if (lockHost === hostname && processExists(pid)) {
-    return false;
-  }
-
-  clearChromeSingletonArtifacts(userDataDir);
-  return true;
-}
-
-async function waitForChromeProcessExit(proc: ChildProcess, timeoutMs: number): Promise<void> {
-  if (proc.exitCode != null || proc.signalCode != null || proc.killed) {
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
+  return await new Promise<boolean>((resolve) => {
+    const cleanup = () => {
+      clearTimeout(timer);
       proc.off("exit", onExit);
       proc.off("close", onExit);
-      resolve();
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(false);
     }, timeoutMs);
     const onExit = () => {
-      clearTimeout(timer);
-      resolve();
+      cleanup();
+      resolve(true);
     };
     proc.once("exit", onExit);
     proc.once("close", onExit);
+    if (proc.exitCode != null || proc.signalCode != null) {
+      onExit();
+    }
   });
 }
 
-async function terminateChromeForRetry(proc: ChildProcess, userDataDir: string) {
-  try {
-    proc.kill("SIGKILL");
-  } catch {
-    // ignore
+async function signalChromeProcess(
+  proc: ChildProcess,
+  signal: NodeJS.Signals,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (proc.exitCode != null || proc.signalCode != null) {
+    return true;
   }
-  await waitForChromeProcessExit(proc, CHROME_BOOTSTRAP_EXIT_TIMEOUT_MS);
-  clearStaleChromeSingletonLocks(userDataDir);
+  try {
+    proc.kill(signal);
+  } catch {}
+  return await waitForChromeProcessExit(proc, timeoutMs);
+}
+
+async function terminateChromeForRetry(proc: ChildProcess, userDataDir: string): Promise<boolean> {
+  if (!(await signalChromeProcess(proc, "SIGKILL", CHROME_BOOTSTRAP_EXIT_TIMEOUT_MS))) {
+    return false;
+  }
+  await clearStaleChromeSingletonLocks(userDataDir);
+  return true;
 }
 
 async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!processExists(pid)) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    if (!isPidAlive(pid)) {
       return true;
     }
-    await new Promise((resolve) => {
-      setTimeout(resolve, CHROME_BOOTSTRAP_EXIT_POLL_MS);
-    });
+    await delay(CHROME_BOOTSTRAP_EXIT_POLL_MS);
   }
-  return !processExists(pid);
+  return !isPidAlive(pid);
 }
 
 async function terminateOwnedStaleChromeProcess(
@@ -545,49 +228,38 @@ async function terminateOwnedStaleChromeProcess(
       profile: params.profile,
       userDataDir: params.userDataDir,
     });
-  const beforeSigterm = readCurrentIdentity();
-  if (!beforeSigterm || !sameManagedChromeIdentity(params.identity, beforeSigterm)) {
-    return false;
+  for (const [signal, waitMs] of [
+    ["SIGTERM", timeoutMs],
+    ["SIGKILL", CHROME_BOOTSTRAP_EXIT_TIMEOUT_MS],
+  ] as const) {
+    const current = readCurrentIdentity();
+    if (!current || !sameManagedChromeIdentity(params.identity, current)) {
+      return false;
+    }
+    try {
+      process.kill(params.identity.pid, signal);
+    } catch {
+      return false;
+    }
+    if (await waitForPidExit(params.identity.pid, waitMs)) {
+      return true;
+    }
   }
-  try {
-    process.kill(params.identity.pid, "SIGTERM");
-  } catch {
-    return false;
-  }
-  if (await waitForPidExit(params.identity.pid, timeoutMs)) {
-    return true;
-  }
-  const beforeSigkill = readCurrentIdentity();
-  if (!beforeSigkill || !sameManagedChromeIdentity(params.identity, beforeSigkill)) {
-    return false;
-  }
-  try {
-    process.kill(params.identity.pid, "SIGKILL");
-  } catch {
-    return false;
-  }
-  return await waitForPidExit(params.identity.pid, CHROME_BOOTSTRAP_EXIT_TIMEOUT_MS);
-}
-
-function clearRecoveredChromeSingletonArtifacts(userDataDir: string, pid: number): boolean {
-  const lock = readSingletonLockTarget(userDataDir);
-  if (!lock || lock.hostname !== os.hostname() || lock.pid !== pid || processExists(pid)) {
-    return false;
-  }
-  clearChromeSingletonArtifacts(userDataDir);
-  return true;
+  return false;
 }
 
 async function recoverOwnedStaleManagedChromeCdpListener(params: {
-  exe: BrowserExecutable;
+  resolved: ResolvedBrowserConfig;
   profile: ResolvedBrowserProfile;
   userDataDir: string;
+  signal?: AbortSignal;
 }): Promise<boolean> {
+  params.signal?.throwIfAborted();
   if (!params.profile.cdpIsLoopback) {
     return false;
   }
-  const pid = readCurrentHostSingletonPid(params.userDataDir);
-  if (pid == null) {
+  const lock = await readSingletonLockTarget(params.userDataDir);
+  if (unverifiedSingletonLockReason(lock)) {
     return false;
   }
   let diagnostic: ChromeCdpDiagnostic;
@@ -596,33 +268,37 @@ async function recoverOwnedStaleManagedChromeCdpListener(params: {
       params.profile.cdpUrl,
       CHROME_REACHABILITY_TIMEOUT_MS,
       CHROME_WS_READY_TIMEOUT_MS,
+      undefined,
+      params.signal,
     );
   } catch {
+    params.signal?.throwIfAborted();
     return false;
   }
   if (diagnostic.ok || diagnostic.code !== "websocket_health_command_timeout") {
     return false;
   }
-  const identity = readOwnedManagedChromeIdentity({
-    pid,
-    exe: params.exe,
-    profile: params.profile,
-    userDataDir: params.userDataDir,
-  });
-  if (!identity) {
+  const owner = resolveOwnedManagedChromeListener({ ...params, lock });
+  if (!owner) {
     return false;
   }
+  const { exe, identity } = owner;
+  const { pid } = identity;
+  params.signal?.throwIfAborted();
   if (
     !(await terminateOwnedStaleChromeProcess({
       identity,
-      exe: params.exe,
+      exe,
       profile: params.profile,
       userDataDir: params.userDataDir,
     }))
   ) {
     return false;
   }
-  if (!clearRecoveredChromeSingletonArtifacts(params.userDataDir, pid)) {
+  if (
+    !(await clearRecoveredChromeSingletonArtifacts(params.userDataDir, pid, lock)) ||
+    (await managedChromeProfileReleaseReason(params.profile, params.userDataDir))
+  ) {
     return false;
   }
   log.warn(
@@ -631,82 +307,63 @@ async function recoverOwnedStaleManagedChromeCdpListener(params: {
   return true;
 }
 
-async function ensureManagedChromePortAvailable(
-  resolved: ResolvedBrowserConfig,
+async function probeManagedChromePorts(
   profile: ResolvedBrowserProfile,
-  userDataDir: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const configuredHost = new URL(profile.cdpUrl).hostname.replace(/^\[|\]$/g, "");
   const probeHosts =
     configuredHost === "127.0.0.1" ? [configuredHost] : ["127.0.0.1", configuredHost];
-  const ensureProbeHostsAvailable = async () => {
-    for (const host of probeHosts) {
-      await ensurePortAvailable(profile.cdpPort, host);
-    }
-  };
+  for (const host of probeHosts) {
+    signal?.throwIfAborted();
+    await ensurePortAvailable(profile.cdpPort, host);
+  }
+}
 
-  // Chromium tries IPv4 loopback first, while OpenClaw polls the configured endpoint.
-  // Probe both so neither Chrome's bind nor the later readiness check can be captured.
+async function ensureManagedChromePortAvailable(
+  resolved: ResolvedBrowserConfig,
+  profile: ResolvedBrowserProfile,
+  userDataDir: string,
+  signal?: AbortSignal,
+): Promise<void> {
   try {
-    await ensureProbeHostsAvailable();
+    await probeManagedChromePorts(profile, signal);
     return;
   } catch (err) {
-    const exe = resolveBrowserExecutable(resolved, profile);
-    if (!isPortInUseError(err) || !exe) {
+    signal?.throwIfAborted();
+    if (
+      !isPortInUseError(err) ||
+      !(await recoverOwnedStaleManagedChromeCdpListener({ resolved, profile, userDataDir, signal }))
+    ) {
       throw err;
     }
-    if (!(await recoverOwnedStaleManagedChromeCdpListener({ exe, profile, userDataDir }))) {
-      throw err;
-    }
   }
-  await ensureProbeHostsAvailable();
+  await probeManagedChromePorts(profile, signal);
 }
 
-function chromeLaunchHints(params: {
-  stderrOutput: string;
-  resolved: ResolvedBrowserConfig;
-  profile: ResolvedBrowserProfile;
-  launchOptions?: ManagedBrowserHeadlessOptions;
-}): string {
-  const hints: string[] = [];
-  if (process.platform === "linux" && !params.resolved.noSandbox) {
-    hints.push("If running in a container or as root, try setting browser.noSandbox: true.");
-  }
-  const headlessMode = resolveManagedBrowserHeadlessMode(
-    params.resolved,
-    params.profile,
-    params.launchOptions,
-  );
-  if (CHROME_MISSING_DISPLAY_PATTERN.test(params.stderrOutput) && !headlessMode.headless) {
-    hints.push(
-      "No DISPLAY/X server was detected. Set OPENCLAW_BROWSER_HEADLESS=1, remove the headed override, start Xvfb, or run the Gateway in a desktop session.",
-    );
-  }
-  if (CHROME_SINGLETON_IN_USE_PATTERN.test(params.stderrOutput)) {
-    hints.push(
-      `The Chromium profile "${params.profile.name}" is locked. Stop the existing browser or remove stale Singleton* lock files under ~/.openclaw/browser/${params.profile.name}/user-data.`,
-    );
-  }
-  return hints.length > 0 ? `\nHint: ${hints.join("\nHint: ")}` : "";
-}
-
-/** Running managed Chrome process and resolved control metadata. */
 export type RunningChrome = {
   pid: number;
   exe: BrowserExecutable;
   userDataDir: string;
   cdpPort: number;
-  startedAt: number;
   proc: ChildProcess;
   headless?: boolean;
   headlessSource?: ManagedBrowserHeadlessSource;
-  /**
-   * @deprecated CDP managed-proxy bypasses are scoped at exact request URLs.
-   * Kept so older in-memory callers can pass stale RunningChrome objects
-   * through stopOpenClawChrome without type churn.
-   */
-  releaseCdpProxyBypass?: () => void;
+  graphicsDiagnostics?: BrowserGraphicsDiagnostics;
+  graphicsDiagnosticsPending?: Promise<BrowserGraphicsDiagnostics>;
 };
+
+export class ManagedChromeCleanupError extends Error {
+  readonly code = "MANAGED_CHROME_CLEANUP_FAILED";
+
+  constructor(
+    message: string,
+    readonly running: RunningChrome,
+  ) {
+    super(message);
+    this.name = "ManagedChromeCleanupError";
+  }
+}
 
 function resolveBrowserExecutable(
   resolved: ResolvedBrowserConfig,
@@ -718,121 +375,55 @@ function resolveBrowserExecutable(
   );
 }
 
-/** Resolve the user-data-dir path for a managed OpenClaw Chrome profile. */
 export function resolveOpenClawUserDataDir(profileName = DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME) {
   return path.join(CONFIG_DIR, "browser", profileName, "user-data");
 }
 
-function cdpUrlForPort(cdpPort: number) {
-  return `http://127.0.0.1:${cdpPort}`;
-}
+export type ChromeWebSocketEndpoint = {
+  url: string;
+  lookup?: CdpEndpointPin["lookup"];
+};
 
-/** Build Chrome launch arguments for the managed OpenClaw browser. */
-export function buildOpenClawChromeLaunchArgs(params: {
-  resolved: ResolvedBrowserConfig;
-  profile: ResolvedBrowserProfile;
-  userDataDir: string;
-  headlessOverride?: boolean;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  useMockKeychain?: boolean;
-}): string[] {
-  const { resolved, profile, userDataDir } = params;
-  const platform = params.platform ?? process.platform;
-  const headlessMode = resolveManagedBrowserHeadlessMode(resolved, profile, params);
-  const args: string[] = [
-    `--remote-debugging-port=${profile.cdpPort}`,
-    `--user-data-dir=${userDataDir}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-sync",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-features=Translate,MediaRouter",
-    "--disable-session-crashed-bubble",
-    "--hide-crash-restore-bubble",
-    "--password-store=basic",
-  ];
-
-  if (platform === "darwin" && params.useMockKeychain) {
-    // This is an isolated OpenClaw-owned profile, not the user's Chrome profile.
-    // Keep its basic password store non-interactive so headless Chrome can
-    // encrypt and persist cookies without login-keychain prompts.
-    args.push("--use-mock-keychain");
-  }
-  if (headlessMode.headless) {
-    args.push("--headless=new");
-    args.push("--disable-gpu");
-  }
-  if (resolved.noSandbox) {
-    args.push("--no-sandbox");
-  }
-  if (platform === "linux") {
-    args.push("--disable-dev-shm-usage");
-  }
-  if (!hasChromeProxyControlArg(resolved.extraArgs)) {
-    args.push("--no-proxy-server");
-  }
-  if (resolved.extraArgs.length > 0) {
-    args.push(...resolved.extraArgs);
-  }
-
-  return args;
-}
-
-async function canOpenWebSocket(url: string, timeoutMs: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const ws = openCdpWebSocket(url, { handshakeTimeoutMs: timeoutMs });
-    let settled = false;
-    const finish = (value: boolean) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      resolve(value);
-    };
-    ws.once("open", () => {
-      try {
-        ws.close();
-      } catch {
-        // ignore
-      }
-      finish(true);
-    });
-    ws.once("error", () => finish(false));
-    ws.once("close", () => finish(false));
+async function canOpenWebSocket(
+  url: string,
+  timeoutMs: number,
+  lookup?: CdpEndpointPin["lookup"],
+  signal?: AbortSignal,
+): Promise<boolean> {
+  return await withCdpSocket(url, async () => true, {
+    handshakeTimeoutMs: timeoutMs,
+    handshakeRetries: 0,
+    lookup,
+    signal,
   });
 }
 
-/** Return true when a Chrome CDP endpoint is reachable over HTTP. */
 export async function isChromeReachable(
   cdpUrl: string,
   timeoutMs = CHROME_REACHABILITY_TIMEOUT_MS,
   ssrfPolicy?: SsrFPolicy,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  signal?.throwIfAborted();
   try {
-    await assertCdpEndpointAllowed(cdpUrl, ssrfPolicy);
+    const configuredPin = await assertCdpEndpointAllowed(cdpUrl, ssrfPolicy);
+    signal?.throwIfAborted();
     if (isDirectCdpWebSocketEndpoint(cdpUrl)) {
-      // Handshake-ready direct WS endpoint — probe via WS handshake.
-      return await canOpenWebSocket(cdpUrl, timeoutMs);
+      return await canOpenWebSocket(cdpUrl, timeoutMs, configuredPin?.lookup, signal);
     }
-    // Either an http(s) discovery URL or a bare ws/wss root. Try
-    // /json/version discovery first. For bare ws/wss URLs, fall back to a
-    // direct WS handshake when discovery is unavailable — some providers
-    // (e.g. Browserless/Browserbase) expose a direct WebSocket root without
-    // a /json/version endpoint.
     const discoveryUrl = isWebSocketUrl(cdpUrl)
       ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl)
       : cdpUrl;
-    const version = await fetchChromeVersion(discoveryUrl, timeoutMs, ssrfPolicy);
+    const version = await fetchChromeVersion(discoveryUrl, timeoutMs, ssrfPolicy, signal);
     if (version) {
       return true;
     }
     if (isWebSocketUrl(cdpUrl)) {
-      return await canOpenWebSocket(cdpUrl, timeoutMs);
+      return await canOpenWebSocket(cdpUrl, timeoutMs, configuredPin?.lookup, signal);
     }
     return false;
   } catch {
+    signal?.throwIfAborted();
     return false;
   }
 }
@@ -841,86 +432,125 @@ async function fetchChromeVersion(
   cdpUrl: string,
   timeoutMs = CHROME_REACHABILITY_TIMEOUT_MS,
   ssrfPolicy?: SsrFPolicy,
+  signal?: AbortSignal,
 ): Promise<ChromeVersion | null> {
   try {
-    return await readChromeVersion(cdpUrl, timeoutMs, ssrfPolicy);
+    return await readChromeVersionWithCredentialFallback(cdpUrl, timeoutMs, ssrfPolicy, signal);
   } catch {
+    signal?.throwIfAborted();
     return null;
   }
 }
 
-/** Resolve a usable Chrome DevTools WebSocket URL from a CDP endpoint. */
-export async function getChromeWebSocketUrl(
+export async function getChromeWebSocketEndpoint(
   cdpUrl: string,
   timeoutMs = CHROME_REACHABILITY_TIMEOUT_MS,
   ssrfPolicy?: SsrFPolicy,
-): Promise<string | null> {
-  await assertCdpEndpointAllowed(cdpUrl, ssrfPolicy);
-  if (isDirectCdpWebSocketEndpoint(cdpUrl)) {
-    // Handshake-ready direct WebSocket endpoint — the cdpUrl is already
-    // the WebSocket URL.
-    return cdpUrl;
-  }
-  // Either an http(s) endpoint or a bare ws/wss root; discover the
-  // actual WebSocket URL via /json/version. Normalise the scheme so
-  // fetch() can reach the endpoint.
-  const discoveryUrl = isWebSocketUrl(cdpUrl)
-    ? normalizeCdpHttpBaseForJsonEndpoints(cdpUrl)
-    : cdpUrl;
-  const version = await fetchChromeVersion(discoveryUrl, timeoutMs, ssrfPolicy);
-  const wsUrl = normalizeOptionalString(version?.webSocketDebuggerUrl) ?? "";
-  if (!wsUrl) {
-    // /json/version unavailable or returned no WebSocket URL. For bare
-    // ws/wss inputs, the URL itself may be a direct WebSocket endpoint
-    // (e.g. Browserless/Browserbase-style providers without /json/version).
-    // The SSRF check on cdpUrl was already performed at the start of this
-    // function, so we can return it directly.
-    if (isWebSocketUrl(cdpUrl)) {
-      return cdpUrl;
-    }
+  signal?: AbortSignal,
+): Promise<ChromeWebSocketEndpoint | null> {
+  signal?.throwIfAborted();
+  const configuredPin = await assertCdpEndpointAllowed(cdpUrl, ssrfPolicy);
+  signal?.throwIfAborted();
+  const cdpControlPolicy = scopeCdpPolicyToConfiguredEndpoint(cdpUrl, ssrfPolicy);
+  const endpoint = await resolveCdpWebSocketDiscovery(cdpUrl, async (discoveryUrl) =>
+    normalizeOptionalString(
+      (await fetchChromeVersion(discoveryUrl, timeoutMs, cdpControlPolicy, signal))
+        ?.webSocketDebuggerUrl,
+    ),
+  );
+  if (!endpoint) {
     return null;
   }
-  const normalizedWsUrl = normalizeCdpWsUrl(wsUrl, discoveryUrl);
-  await assertCdpEndpointAllowed(normalizedWsUrl, ssrfPolicy);
-  return normalizedWsUrl;
+  if (!endpoint.discovered) {
+    return { url: endpoint.url, lookup: configuredPin?.lookup };
+  }
+  const discoveredPin = await assertCdpEndpointAllowed(endpoint.url, cdpControlPolicy, {
+    source: "discovered",
+    configuredUrl: cdpUrl,
+  });
+  signal?.throwIfAborted();
+  return { url: endpoint.url, lookup: discoveredPin?.lookup };
 }
 
-/** Return true when a Chrome CDP endpoint has a healthy WebSocket command path. */
 export async function isChromeCdpReady(
   cdpUrl: string,
   timeoutMs = CHROME_REACHABILITY_TIMEOUT_MS,
   handshakeTimeoutMs = CHROME_WS_READY_TIMEOUT_MS,
   ssrfPolicy?: SsrFPolicy,
+  options?: {
+    signal?: AbortSignal;
+    onDiagnostic?: (diagnostic: ChromeCdpDiagnostic) => void | Promise<void>;
+  },
 ): Promise<boolean> {
-  const diagnostic = await diagnoseChromeCdp(cdpUrl, timeoutMs, handshakeTimeoutMs, ssrfPolicy);
+  const diagnostic = await diagnoseChromeCdp(
+    cdpUrl,
+    timeoutMs,
+    handshakeTimeoutMs,
+    ssrfPolicy,
+    options?.signal,
+  );
+  options?.signal?.throwIfAborted();
   if (!diagnostic.ok) {
     log.debug(formatChromeCdpDiagnostic(diagnostic));
   }
+  await options?.onDiagnostic?.(diagnostic);
+  options?.signal?.throwIfAborted();
   return diagnostic.ok;
 }
 
-/** Launch or attach to the managed OpenClaw Chrome profile. */
+type ManagedBrowserLaunchOptions = ManagedBrowserHeadlessOptions & { signal?: AbortSignal };
+
+async function waitForManagedLaunchPoll(delayMs: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  try {
+    await delay(delayMs, undefined, signal ? { signal } : undefined);
+  } catch (err) {
+    signal?.throwIfAborted();
+    throw err;
+  }
+}
+
 export async function launchOpenClawChrome(
   resolved: ResolvedBrowserConfig,
   profile: ResolvedBrowserProfile,
-  launchOptions: ManagedBrowserHeadlessOptions = {},
+  launchOptions: ManagedBrowserLaunchOptions = {},
 ): Promise<RunningChrome> {
+  launchOptions.signal?.throwIfAborted();
   if (!profile.cdpIsLoopback) {
     throw new Error(`Profile "${profile.name}" is remote; cannot launch local Chrome.`);
   }
-  const headlessMode = resolveManagedBrowserHeadlessMode(resolved, profile, launchOptions);
+  return await withChromeProfileLifecycleLock(profile.name, () =>
+    runInDetachedAsyncContext(() => launchOpenClawChromeLocked(resolved, profile, launchOptions)),
+  );
+}
+
+async function launchOpenClawChromeLocked(
+  resolved: ResolvedBrowserConfig,
+  profile: ResolvedBrowserProfile,
+  launchOptions: ManagedBrowserLaunchOptions,
+): Promise<RunningChrome> {
+  const { signal, ...headlessOptions } = launchOptions;
+  signal?.throwIfAborted();
+  const headlessMode = resolveManagedBrowserHeadlessMode(resolved, profile, headlessOptions);
   const missingDisplayError = getManagedBrowserMissingDisplayError(
     resolved,
     profile,
-    launchOptions,
+    headlessOptions,
   );
   if (missingDisplayError) {
-    throw new BrowserProfileUnavailableError(missingDisplayError);
+    throw new BrowserProfileUnavailableError(missingDisplayError.message, {
+      metadata: {
+        reason: BROWSER_ERROR_REASONS.noDisplayForHeadedProfile,
+        details: {
+          profile: profile.name,
+          requestedHeadless: false,
+          headlessSource: missingDisplayError.headlessSource,
+          displayPresent: false,
+        },
+      },
+    });
   }
 
-  // Surface `loopbackMode=block` before spawning Chrome. The CDP fetch and
-  // WebSocket helpers install exact-URL bypasses for `/json/version` and
-  // `ws://.../devtools/...`.
   try {
     assertManagedProxyAllowsCdpUrl(profile.cdpUrl);
   } catch (err) {
@@ -932,7 +562,18 @@ export async function launchOpenClawChrome(
   }
 
   const userDataDir = resolveOpenClawUserDataDir(profile.name);
-  await ensureManagedChromePortAvailable(resolved, profile, userDataDir);
+  await ensureManagedChromePortAvailable(resolved, profile, userDataDir, signal);
+  signal?.throwIfAborted();
+
+  const lock = await readSingletonLockTarget(userDataDir);
+  const lockReason =
+    unverifiedSingletonLockReason(lock) ?? headlessShellProfileInUseReason(userDataDir);
+  if (lockReason || (lock.status === "owner" && isPidAlive(lock.pid))) {
+    throw new BrowserProfileUnavailableError(
+      `Cannot start browser profile "${profile.name}": ${lockReason ?? "Chromium still holds its profile lock"}. ` +
+        "Close the browser using this profile and check its lock before retrying.",
+    );
+  }
 
   const exe = resolveBrowserExecutable(resolved, profile);
   if (!exe) {
@@ -941,230 +582,501 @@ export async function launchOpenClawChrome(
     );
   }
 
-  fs.mkdirSync(userDataDir, { recursive: true });
-  await ensureOutputDirectory(DEFAULT_DOWNLOAD_DIR);
+  assertBrowserExecutableSupportsLaunch(exe, headlessMode.headless, process.platform);
+  await fs.mkdir(userDataDir, { recursive: true });
+  await prepareProfileFilesystem({ type: "output-directory", path: DEFAULT_DOWNLOAD_DIR });
 
   const localStatePath = path.join(userDataDir, "Local State");
   const preferencesPath = path.join(userDataDir, "Default", "Preferences");
-  const profileIsNew = !exists(localStatePath);
-  const needsBootstrap = profileIsNew || !exists(preferencesPath);
-  // Never change the encryption key source for an established profile: doing
-  // so would make its existing cookies unreadable. New headless profiles opt in.
+  const profileIsNew = !(await canAccess(localStatePath));
+  const needsBootstrap =
+    !headlessMode.headless && (profileIsNew || !(await canAccess(preferencesPath)));
   const useMockKeychain =
     process.platform === "darwin" &&
-    (usesOpenClawMockKeychain(userDataDir) || (profileIsNew && headlessMode.headless));
+    ((await prepareProfileFilesystem({ type: "mock-keychain", userDataDir })).mockKeychain ||
+      profileIsNew);
 
-  const needsDecorate = !isProfileDecorated(
-    userDataDir,
-    profile.name,
-    (profile.color ?? DEFAULT_OPENCLAW_BROWSER_COLOR).toUpperCase(),
-    DEFAULT_DOWNLOAD_DIR,
-  );
-
-  // First launch to create preference files if missing, then decorate and relaunch.
-  const spawnOnce = () => {
-    const args = buildOpenClawChromeLaunchArgs({
-      resolved,
-      profile,
-      userDataDir,
-      ...launchOptions,
-      useMockKeychain,
-    });
-    const env: NodeJS.ProcessEnv = {
-      ...omitChromeProxyEnv(process.env),
-      // Reduce accidental sharing with the user's env.
-      HOME: os.homedir(),
-    };
-    if (process.platform === "linux") {
-      const chromiumStateDir = path.join(resolvePreferredOpenClawTmpDir(), ".chromium");
-      env.XDG_CONFIG_HOME ??= chromiumStateDir;
-      env.XDG_CACHE_HOME ??= chromiumStateDir;
+  const spawnOnce = async (onStderr?: (chunk: Buffer | string) => void) => {
+    signal?.throwIfAborted();
+    const platform = headlessOptions.platform ?? process.platform;
+    const spawnHeadlessMode = resolveManagedBrowserHeadlessMode(resolved, profile, headlessOptions);
+    const args: string[] = [
+      `--remote-debugging-port=${profile.cdpPort}`,
+      `--user-data-dir=${userDataDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-sync",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-features=Translate,MediaRouter",
+      "--disable-session-crashed-bubble",
+      "--hide-crash-restore-bubble",
+      "--password-store=basic",
+    ];
+    if (platform === "darwin" && useMockKeychain) {
+      args.push("--use-mock-keychain");
     }
-    // stdio tuple: discard stdout to prevent buffer saturation in constrained
-    // environments (e.g. Docker), while keeping stderr piped for diagnostics.
-    // Cast to ChildProcessWithoutNullStreams so callers can use .stderr safely;
-    // the tuple overload resolution varies across @types/node versions.
+    if (spawnHeadlessMode.headless) {
+      args.push("--headless=new");
+      args.push("--disable-gpu");
+    }
+    if (resolved.noSandbox) {
+      args.push("--no-sandbox");
+    }
+    if (platform === "linux") {
+      args.push("--disable-dev-shm-usage");
+    }
+    if (!hasChromeProxyControlArg(resolved.extraArgs)) {
+      args.push("--no-proxy-server");
+    }
+    if (resolved.extraArgs.length > 0) {
+      args.push(...resolved.extraArgs);
+    }
     const preparedSpawn = prepareOomScoreAdjustedSpawn(exe.path, args, {
-      env,
+      env: buildChromeLaunchEnv(),
     });
-    return spawn(preparedSpawn.command, preparedSpawn.args, {
+    const proc = spawn(preparedSpawn.command, preparedSpawn.args, {
       stdio: ["ignore", "ignore", "pipe"],
       env: preparedSpawn.env,
-    }) as unknown as ChildProcessWithoutNullStreams;
+    });
+    const onAbort = () => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+    }
+    proc.on("error", (err) => {
+      log.debug(`managed Chrome process error: ${redactToolPayloadText(String(err))}`);
+    });
+    if (onStderr) {
+      proc.stderr?.on("data", onStderr);
+    }
+    const releaseAbort = () => signal?.removeEventListener("abort", onAbort);
+    try {
+      if (proc.pid == null) {
+        await once(proc, "spawn");
+      }
+      const pid = proc.pid;
+      if (pid == null) {
+        throw new Error("Managed Chrome process spawned without a pid.");
+      }
+      return { pid, proc, releaseAbort };
+    } catch (err) {
+      releaseAbort();
+      if (onStderr) {
+        proc.stderr?.off("data", onStderr);
+      }
+      throw err;
+    }
   };
 
-  const startedAt = Date.now();
+  const runningForProcess = (proc: ChildProcess, pid: number): RunningChrome => ({
+    pid,
+    exe,
+    userDataDir,
+    cdpPort: profile.cdpPort,
+    proc,
+    headless: headlessMode.headless,
+    headlessSource: headlessMode.source,
+  });
 
-  // If the profile doesn't exist yet, bootstrap it once so Chrome creates defaults.
-  // Then decorate (if needed) before the "real" run.
   if (needsBootstrap) {
-    const bootstrap = spawnOnce();
-    const deadline = Date.now() + CHROME_BOOTSTRAP_PREFS_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      if (exists(localStatePath) && exists(preferencesPath)) {
-        break;
-      }
-      await new Promise((r) => {
-        setTimeout(r, CHROME_BOOTSTRAP_PREFS_POLL_MS);
-      });
-    }
+    const { pid: bootstrapPid, proc: bootstrap, releaseAbort } = await spawnOnce();
+    let bootstrapError: Error | undefined;
     try {
-      bootstrap.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-    const exitDeadline = Date.now() + CHROME_BOOTSTRAP_EXIT_TIMEOUT_MS;
-    while (Date.now() < exitDeadline) {
-      if (bootstrap.exitCode != null) {
-        break;
+      const deadline = performance.now() + CHROME_BOOTSTRAP_PREFS_TIMEOUT_MS;
+      while (performance.now() < deadline) {
+        signal?.throwIfAborted();
+        if ((await canAccess(localStatePath)) && (await canAccess(preferencesPath))) {
+          break;
+        }
+        await waitForManagedLaunchPoll(CHROME_BOOTSTRAP_PREFS_POLL_MS, signal);
       }
-      await new Promise((r) => {
-        setTimeout(r, CHROME_BOOTSTRAP_EXIT_POLL_MS);
-      });
+    } catch (err) {
+      bootstrapError =
+        err instanceof Error ? err : new Error("Managed Chrome bootstrap failed.", { cause: err });
+    }
+    let exited = await signalChromeProcess(bootstrap, "SIGTERM", CHROME_BOOTSTRAP_EXIT_TIMEOUT_MS);
+    if (!exited) {
+      exited = await signalChromeProcess(bootstrap, "SIGKILL", CHROME_BOOTSTRAP_EXIT_TIMEOUT_MS);
+    }
+    releaseAbort();
+    if (!exited) {
+      throw new ManagedChromeCleanupError(
+        `Managed Chrome bootstrap ${bootstrapPid} survived cleanup.`,
+        runningForProcess(bootstrap, bootstrapPid),
+      );
+    }
+    if (bootstrapError) {
+      throw bootstrapError;
     }
   }
 
-  if (needsDecorate) {
-    try {
-      decorateOpenClawProfile(userDataDir, {
+  signal?.throwIfAborted();
+
+  try {
+    await prepareProfileFilesystem({
+      type: "decorate",
+      userDataDir,
+      options: {
         name: profile.name,
         color: profile.color,
         downloadDir: DEFAULT_DOWNLOAD_DIR,
         mockKeychain: useMockKeychain,
-      });
-      log.info(`🦞 openclaw browser profile decorated (${profile.color})`);
-    } catch (err) {
-      log.warn(`openclaw browser profile decoration failed: ${String(err)}`);
-    }
-  }
-
-  try {
-    ensureProfileCleanExit(userDataDir);
+      },
+    });
   } catch (err) {
-    log.warn(`openclaw browser clean-exit prefs failed: ${String(err)}`);
+    log.warn(`openclaw browser profile preparation failed: ${String(err)}`);
   }
+  signal?.throwIfAborted();
 
   const launchOnceAndWait = async (allowSingletonRecovery: boolean): Promise<RunningChrome> => {
-    const proc = spawnOnce();
-
-    // Collect stderr for diagnostics in case Chrome fails to start.
-    // The listener is removed on success to avoid unbounded memory growth
-    // from a long-lived Chrome process that emits periodic warnings.
-    const stderrChunks: Buffer[] = [];
-    const onStderr = (chunk: Buffer) => {
-      stderrChunks.push(chunk);
+    const stderrDiagnostics = createChromeLaunchStderrDiagnostics();
+    const onStderr = stderrDiagnostics.append;
+    let proc: ChildProcess | undefined;
+    let releaseSpawnAbort: (() => void) | undefined;
+    let started = false;
+    const detachStderr = () => {
+      proc?.stderr?.off("data", onStderr);
+      stderrDiagnostics.clear();
     };
-    proc.stderr?.on("data", onStderr);
 
     try {
-      const readyDeadline =
-        Date.now() + (resolved.localLaunchTimeoutMs ?? CHROME_LAUNCH_READY_WINDOW_MS);
+      const spawned = await spawnOnce(onStderr);
+      proc = spawned.proc;
+      releaseSpawnAbort = spawned.releaseAbort;
+      const hasExited = () => spawned.proc.exitCode != null || spawned.proc.signalCode != null;
+      const readyDeadline = performance.now() + resolved.localLaunchTimeoutMs;
       let launchHttpReachable = false;
-      // Full CDP WebSocket readiness is handled by the caller's
-      // waitForCdpReadyAfterLaunch() budget; launch only owns process discovery.
-      while (Date.now() < readyDeadline) {
-        if (await isChromeReachable(profile.cdpUrl)) {
+      while (performance.now() < readyDeadline) {
+        signal?.throwIfAborted();
+        if (hasExited()) {
+          break;
+        }
+        const reachable = await isChromeReachable(
+          profile.cdpUrl,
+          MANAGED_CDP_READY_HTTP_TIMEOUT_MS,
+          undefined,
+          signal,
+        );
+        if (hasExited()) {
+          break;
+        }
+        if (reachable) {
           launchHttpReachable = true;
           break;
         }
-        await new Promise((r) => {
-          setTimeout(r, CHROME_LAUNCH_READY_POLL_MS);
-        });
+        await waitForManagedLaunchPoll(CHROME_LAUNCH_READY_POLL_MS, signal);
       }
 
-      if (!launchHttpReachable) {
-        let finalDiagnostic: ChromeCdpDiagnostic | null = null;
-        let diagnosticErrorText: string | null = null;
+      let finalDiagnostic: ChromeCdpDiagnostic | null = null;
+      let diagnosticErrorText: string | null = null;
+      if (!launchHttpReachable && !hasExited()) {
         try {
           finalDiagnostic = await diagnoseChromeCdp(
             profile.cdpUrl,
-            CHROME_REACHABILITY_TIMEOUT_MS,
+            MANAGED_CDP_READY_HTTP_TIMEOUT_MS,
             CHROME_WS_READY_TIMEOUT_MS,
+            undefined,
+            signal,
           );
         } catch (err) {
           diagnosticErrorText = `CDP diagnostic failed: ${safeChromeCdpErrorMessage(err)}.`;
         }
-        if (diagnosticShowsChromeHttpDiscovery(finalDiagnostic)) {
-          launchHttpReachable = true;
+      }
+      signal?.throwIfAborted();
+      launchHttpReachable ||=
+        finalDiagnostic !== null &&
+        (finalDiagnostic.ok ||
+          !["ssrf_blocked", "http_unreachable", "http_status_failed", "invalid_json"].includes(
+            finalDiagnostic.code,
+          ));
+      if (launchHttpReachable) {
+        const cdpDeadline = performance.now() + resolved.localCdpReadyTimeoutMs;
+        while (!finalDiagnostic?.ok && !hasExited() && performance.now() < cdpDeadline) {
+          const timeoutMs = Math.max(
+            CDP_READY_AFTER_LAUNCH_MIN_TIMEOUT_MS,
+            Math.min(MANAGED_CDP_READY_HTTP_TIMEOUT_MS, cdpDeadline - performance.now()),
+          );
+          const { httpTimeoutMs, wsTimeoutMs } = resolveCdpReachabilityTimeouts({
+            profileIsLoopback: profile.cdpIsLoopback,
+            timeoutMs,
+            remoteHttpTimeoutMs: resolved.remoteCdpTimeoutMs,
+            remoteHandshakeTimeoutMs: resolved.remoteCdpHandshakeTimeoutMs,
+          });
+          finalDiagnostic = await diagnoseChromeCdp(
+            profile.cdpUrl,
+            httpTimeoutMs,
+            wsTimeoutMs,
+            undefined,
+            signal,
+          );
+          signal?.throwIfAborted();
+          if (hasExited() || finalDiagnostic.ok) {
+            break;
+          }
+          await waitForManagedLaunchPoll(CDP_READY_AFTER_LAUNCH_POLL_MS, signal);
+        }
+        launchHttpReachable = !hasExited() && finalDiagnostic?.ok === true;
+      }
+
+      if (!launchHttpReachable) {
+        signal?.throwIfAborted();
+        if (hasExited()) {
+          if (proc.stderr && !proc.stderr.destroyed && !proc.stderr.readableEnded) {
+            const drain = new AbortController();
+            const timer = setTimeout(() => drain.abort(), CHROME_LAUNCH_READY_POLL_MS);
+            try {
+              await once(proc.stderr, "close", {
+                signal: signal ? AbortSignal.any([signal, drain.signal]) : drain.signal,
+              });
+            } catch {
+              signal?.throwIfAborted();
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+          signal?.throwIfAborted();
+          finalDiagnostic = null;
+          diagnosticErrorText = `Chrome process exited before CDP became ready (code ${spawned.proc.exitCode}, signal ${spawned.proc.signalCode}).`;
         }
         const diagnosticText = finalDiagnostic
           ? formatChromeCdpDiagnostic(finalDiagnostic)
           : (diagnosticErrorText ?? "CDP diagnostic failed.");
-        if (launchHttpReachable) {
-          log.debug(diagnosticText);
-        } else {
-          const stderrOutput =
-            normalizeOptionalString(Buffer.concat(stderrChunks).toString("utf8")) ?? "";
-          const redactedStderrOutput = redactToolPayloadText(stderrOutput);
-          if (
-            allowSingletonRecovery &&
-            CHROME_SINGLETON_IN_USE_PATTERN.test(stderrOutput) &&
-            clearStaleChromeSingletonLocks(userDataDir)
-          ) {
-            log.warn(
-              `Removed stale Chromium Singleton* locks for profile "${profile.name}" and retrying launch.`,
+        const stderrSignals = stderrDiagnostics.signals();
+        if (
+          allowSingletonRecovery &&
+          stderrSignals.singletonInUse &&
+          (await clearStaleChromeSingletonLocks(userDataDir))
+        ) {
+          log.warn(
+            `Removed stale Chromium Singleton* locks for profile "${profile.name}" and retrying launch.`,
+          );
+          if (!(await terminateChromeForRetry(proc, userDataDir))) {
+            throw new ManagedChromeCleanupError(
+              `Managed Chrome process ${spawned.pid} survived singleton recovery.`,
+              runningForProcess(proc, spawned.pid),
             );
-            await terminateChromeForRetry(proc, userDataDir);
-            return await launchOnceAndWait(false);
           }
-          const stderrHint = redactedStderrOutput
-            ? `\nChrome stderr:\n${redactedStderrOutput.slice(0, CHROME_STDERR_HINT_MAX_CHARS)}`
-            : "";
-          const launchHints = chromeLaunchHints({ stderrOutput, resolved, profile, launchOptions });
-          try {
-            proc.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          throw new Error(
-            `Failed to start Chrome CDP on port ${profile.cdpPort} for profile "${profile.name}". ${diagnosticText}${launchHints}${stderrHint}`,
+          releaseSpawnAbort();
+          releaseSpawnAbort = undefined;
+          return await launchOnceAndWait(false);
+        }
+        const hints: string[] = [
+          "Check the browser executable and browser.extraArgs, then retry. If it still fails, use another browser profile or an alternative tool.",
+        ];
+        if (process.platform === "linux" && !resolved.noSandbox) {
+          hints.push("If running in a container or as root, try setting browser.noSandbox: true.");
+        }
+        const hintHeadlessMode = resolveManagedBrowserHeadlessMode(
+          resolved,
+          profile,
+          headlessOptions,
+        );
+        if (stderrSignals.missingDisplay && !hintHeadlessMode.headless) {
+          hints.push(
+            "No DISPLAY/X server was detected. Set OPENCLAW_BROWSER_HEADLESS=1, remove the headed override, start Xvfb, or run the Gateway in a desktop session.",
           );
         }
+        if (stderrSignals.singletonInUse) {
+          hints.push(
+            `The Chromium profile "${profile.name}" is locked. Stop the existing browser or remove stale Singleton* lock files under ~/.openclaw/browser/${profile.name}/user-data.`,
+          );
+        }
+        const launchHints = `\nHint: ${hints.join("\nHint: ")}`;
+        const errorMessage = `Failed to start Chrome CDP on port ${profile.cdpPort} for profile "${profile.name}". ${diagnosticText}${launchHints}${stderrDiagnostics.hint()}`;
+        log.error(errorMessage);
+        throw new Error(redactToolPayloadText(errorMessage));
       }
 
-      const pid = proc.pid ?? -1;
+      signal?.throwIfAborted();
+      const pid = spawned.pid;
+      started = true;
       log.info(
         `🦞 openclaw browser started (${exe.kind}) profile "${profile.name}" on 127.0.0.1:${profile.cdpPort} (pid ${pid})`,
       );
 
-      return {
-        pid,
-        exe,
-        userDataDir,
-        cdpPort: profile.cdpPort,
-        startedAt,
-        proc,
-        headless: headlessMode.headless,
-        headlessSource: headlessMode.source,
-      };
+      return runningForProcess(proc, pid);
+    } catch (err) {
+      if (proc) {
+        const pid = proc.pid;
+        const exited = await signalChromeProcess(proc, "SIGKILL", CHROME_BOOTSTRAP_EXIT_TIMEOUT_MS);
+        if (!exited && typeof pid === "number") {
+          throw new ManagedChromeCleanupError(
+            `Managed Chrome process ${pid} survived launch cleanup.`,
+            runningForProcess(proc, pid),
+          );
+        }
+      }
+      if (err instanceof ManagedChromeCleanupError) {
+        if (err.running.proc !== proc) {
+          throw err;
+        }
+        throw new Error(`${err.message} Exact child cleanup succeeded on retry.`, { cause: err });
+      }
+      throw err;
     } finally {
-      // Chrome started successfully or launch failed — detach the stderr listener
-      // and release the buffer.
-      proc.stderr?.off("data", onStderr);
-      stderrChunks.length = 0;
+      releaseSpawnAbort?.();
+      if (started && proc) {
+        proc.once("close", (code, exitSignal) => {
+          if (!proc?.killed && (code !== 0 || exitSignal)) {
+            log.error(
+              `Managed Chrome for profile "${profile.name}" exited (code ${code}, signal ${exitSignal}). Check the browser executable and browser.extraArgs before retrying.${stderrDiagnostics.hint()}`,
+            );
+          }
+          detachStderr();
+        });
+      } else {
+        detachStderr();
+      }
     }
   };
 
   return await launchOnceAndWait(true);
 }
 
-async function requestGracefulChromeClose(cdpPort: number, timeoutMs: number): Promise<boolean> {
+function cdpBrowserProcessId(result: unknown): number | null {
+  if (!result || typeof result !== "object" || !("processInfo" in result)) {
+    return null;
+  }
+  const processInfo = (result as { processInfo?: unknown }).processInfo;
+  if (!Array.isArray(processInfo)) {
+    return null;
+  }
+  const browser = processInfo.find((entry) => {
+    const process = entry as { id?: unknown; type?: unknown } | null;
+    return (
+      process?.type === "browser" &&
+      typeof process.id === "number" &&
+      Number.isSafeInteger(process.id) &&
+      process.id > 0
+    );
+  }) as { id?: number } | undefined;
+  return browser?.id ?? null;
+}
+
+export async function inspectLocalChromeHeadlessMode(params: {
+  profile: ResolvedBrowserProfile;
+  browserWebSocketUrl: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  ssrfPolicy?: SsrFPolicy;
+}): Promise<boolean | undefined> {
+  params.signal?.throwIfAborted();
+  if (!params.profile.cdpIsLoopback) {
+    return undefined;
+  }
+  try {
+    const timeoutMs = Math.max(1, Math.min(params.timeoutMs, CHROME_WS_READY_TIMEOUT_MS));
+    const directEndpoint =
+      isDirectCdpWebSocketEndpoint(params.profile.cdpUrl) &&
+      params.browserWebSocketUrl === params.profile.cdpUrl;
+    const policy = directEndpoint
+      ? params.ssrfPolicy
+      : scopeCdpPolicyToConfiguredEndpoint(params.profile.cdpUrl, params.ssrfPolicy);
+    const pin = await assertCdpEndpointAllowed(
+      params.browserWebSocketUrl,
+      policy,
+      directEndpoint ? undefined : { source: "discovered", configuredUrl: params.profile.cdpUrl },
+    );
+    params.signal?.throwIfAborted();
+    const result = await withCdpSocket(
+      params.browserWebSocketUrl,
+      async (send) => await send("SystemInfo.getProcessInfo"),
+      {
+        commandTimeoutMs: timeoutMs,
+        handshakeRetries: 0,
+        handshakeTimeoutMs: timeoutMs,
+        lookup: pin?.lookup,
+        signal: params.signal,
+      },
+    );
+    params.signal?.throwIfAborted();
+    const pid = cdpBrowserProcessId(result);
+    if (!pid || !isPidAlive(pid) || !pidListensOnPort(pid, params.profile.cdpPort)) {
+      return undefined;
+    }
+    const command = readManagedProcessCommandLine(pid);
+    if (
+      !command ||
+      !processCommandHasFlag(command, "remote-debugging-port", String(params.profile.cdpPort))
+    ) {
+      return undefined;
+    }
+    return processCommandUsesHeadlessChrome(command);
+  } catch {
+    params.signal?.throwIfAborted();
+    return undefined;
+  }
+}
+
+export async function isChromeCdpOwnedByPid(
+  cdpUrl: string,
+  pid: number,
+  timeoutMs: number,
+  ssrfPolicy?: SsrFPolicy,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted();
+  try {
+    const endpoint = await getChromeWebSocketEndpoint(cdpUrl, timeoutMs, ssrfPolicy, signal);
+    if (!endpoint) {
+      return false;
+    }
+    const owned = await withCdpSocket(
+      endpoint.url,
+      async (send) => {
+        signal?.throwIfAborted();
+        return cdpBrowserProcessId(await send("SystemInfo.getProcessInfo")) === pid;
+      },
+      {
+        commandTimeoutMs: timeoutMs,
+        handshakeRetries: 0,
+        handshakeTimeoutMs: timeoutMs,
+        lookup: endpoint.lookup,
+        signal,
+      },
+    );
+    signal?.throwIfAborted();
+    return owned;
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
+}
+
+async function requestGracefulChromeClose(
+  running: Pick<RunningChrome, "pid" | "cdpPort">,
+  timeoutMs: number,
+  ownsCurrentProcess?: () => boolean,
+): Promise<boolean> {
   const commandTimeoutMs = Math.max(
     1,
     Math.min(timeoutMs, CHROME_GRACEFUL_CLOSE_COMMAND_TIMEOUT_MS),
   );
   let commandSent = false;
   try {
-    const wsUrl = await getChromeWebSocketUrl(
-      cdpUrlForPort(cdpPort),
+    const endpoint = await getChromeWebSocketEndpoint(
+      `http://127.0.0.1:${running.cdpPort}`,
       Math.min(commandTimeoutMs, CHROME_STOP_PROBE_TIMEOUT_MS),
+      MANAGED_CHROME_CDP_POLICY,
     );
-    if (!wsUrl) {
+    if (!endpoint) {
       return false;
     }
     await withCdpSocket(
-      wsUrl,
+      endpoint.url,
       async (send) => {
+        const processInfo = await send("SystemInfo.getProcessInfo");
+        if (
+          cdpBrowserProcessId(processInfo) !== running.pid ||
+          (ownsCurrentProcess && !ownsCurrentProcess())
+        ) {
+          return;
+        }
         commandSent = true;
         await send("Browser.close");
       },
@@ -1172,78 +1084,146 @@ async function requestGracefulChromeClose(cdpPort: number, timeoutMs: number): P
         commandTimeoutMs,
         handshakeTimeoutMs: commandTimeoutMs,
         handshakeRetries: 0,
+        lookup: endpoint.lookup,
       },
     );
-    return true;
+    return commandSent;
   } catch (err) {
     log.debug(`Chrome graceful close skipped: ${safeChromeCdpErrorMessage(err)}`);
-    // Chrome may close the socket before acknowledging Browser.close. Once the
-    // command was sent, still give it time to flush the profile and exit.
     return commandSent;
   }
 }
 
-async function waitForChromeCdpShutdown(cdpPort: number, timeoutMs: number): Promise<boolean> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    if (!(await isChromeReachable(cdpUrlForPort(cdpPort), CHROME_STOP_PROBE_TIMEOUT_MS))) {
-      return true;
-    }
-    const remainingMs = timeoutMs - (Date.now() - start);
-    await new Promise((resolve) => {
-      setTimeout(resolve, Math.max(1, Math.min(100, remainingMs)));
-    });
+type ManagedChromeStopResult =
+  | { status: "stopped" | "not-running" }
+  | { status: "unverified"; reason: string };
+
+async function managedChromeProfileReleaseReason(
+  profile: ResolvedBrowserProfile,
+  userDataDir: string,
+): Promise<string | undefined> {
+  try {
+    await probeManagedChromePorts(profile);
+  } catch {
+    return "The Chromium CDP port is still occupied or could not be verified free";
   }
-  return !(await isChromeReachable(cdpUrlForPort(cdpPort), CHROME_STOP_PROBE_TIMEOUT_MS));
+  const shellReason = headlessShellProfileInUseReason(userDataDir);
+  if (shellReason) {
+    return shellReason;
+  }
+  const lock = await readSingletonLockTarget(userDataDir);
+  return (
+    unverifiedSingletonLockReason(lock) ??
+    (lock.status === "owner" && isPidAlive(lock.pid)
+      ? "Chromium still holds the profile lock"
+      : undefined)
+  );
 }
 
-/** Stop a managed Chrome process and wait for shutdown. */
+export async function stopOwnedOpenClawChrome(
+  resolved: ResolvedBrowserConfig,
+  profile: ResolvedBrowserProfile,
+  timeoutMs = CHROME_STOP_TIMEOUT_MS,
+): Promise<ManagedChromeStopResult> {
+  if (!profile.cdpIsLoopback || profile.attachOnly || profile.driver !== "openclaw") {
+    return { status: "not-running" };
+  }
+  return await withChromeProfileLifecycleLock(profile.name, async () =>
+    stopOwnedOpenClawChromeLocked(resolved, profile, timeoutMs),
+  );
+}
+
+async function stopOwnedOpenClawChromeLocked(
+  resolved: ResolvedBrowserConfig,
+  profile: ResolvedBrowserProfile,
+  timeoutMs: number,
+): Promise<ManagedChromeStopResult> {
+  const userDataDir = resolveOpenClawUserDataDir(profile.name);
+  const lock = await readSingletonLockTarget(userDataDir);
+  const lockReason = unverifiedSingletonLockReason(lock);
+  if (lockReason) {
+    return { status: "unverified", reason: lockReason };
+  }
+  let owner: ReturnType<typeof resolveOwnedManagedChromeIdentity>;
+  try {
+    const unsupportedPlatformExe =
+      process.platform !== "linux" && process.platform !== "darwin"
+        ? resolveBrowserExecutable(resolved, profile)
+        : null;
+    if (unsupportedPlatformExe && isHeadlessShellExecutable(unsupportedPlatformExe.path)) {
+      return {
+        status: "unverified",
+        reason:
+          "Cross-runtime headless shell cleanup is unsupported on this platform; use full Chromium for managed profiles",
+      };
+    }
+    owner = resolveOwnedManagedChromeListener({ resolved, profile, userDataDir, lock });
+  } catch {
+    return { status: "unverified", reason: "Managed browser executable could not be resolved" };
+  }
+  if (!owner) {
+    if (lock.status !== "owner" || !isPidAlive(lock.pid)) {
+      const reason = await managedChromeProfileReleaseReason(profile, userDataDir);
+      return reason ? { status: "unverified", reason } : { status: "not-running" };
+    }
+    return {
+      status: "unverified",
+      reason: "The active Chromium profile owner could not be verified",
+    };
+  }
+  const { exe, identity } = owner;
+  const { pid } = identity;
+
+  const gracefulCloseRequested = await requestGracefulChromeClose(
+    { pid, cdpPort: profile.cdpPort },
+    timeoutMs,
+    () => {
+      const current = readOwnedManagedChromeIdentity({ pid, exe, profile, userDataDir });
+      return current !== null && sameManagedChromeIdentity(identity, current);
+    },
+  );
+  const stoppedGracefully = gracefulCloseRequested && (await waitForPidExit(pid, timeoutMs));
+  if (
+    !stoppedGracefully &&
+    isPidAlive(pid) &&
+    !(await terminateOwnedStaleChromeProcess({ identity, exe, profile, userDataDir }, timeoutMs))
+  ) {
+    return { status: "unverified", reason: "The Chromium profile owner changed or did not stop" };
+  }
+  if (!(await clearRecoveredChromeSingletonArtifacts(userDataDir, pid, lock))) {
+    return {
+      status: "unverified",
+      reason: "The Chromium profile lock changed or its owner is still running",
+    };
+  }
+  const remainingReason = await managedChromeProfileReleaseReason(profile, userDataDir);
+  if (remainingReason) {
+    return { status: "unverified", reason: remainingReason };
+  }
+  return { status: "stopped" };
+}
+
 export async function stopOpenClawChrome(
   running: RunningChrome,
   timeoutMs = CHROME_STOP_TIMEOUT_MS,
 ) {
   const proc = running.proc;
-  try {
-    // The fixed CDP port may already belong to a replacement. Once the
-    // tracked child exits, never send Browser.close to the current listener.
-    if (proc.killed || proc.exitCode != null || proc.signalCode != null) {
-      return;
-    }
+  if (proc.exitCode != null || proc.signalCode != null) {
+    return;
+  }
 
-    // Gateway shutdown/restart awaits the Browser plugin stop chain into this
-    // method. Browser.close keeps cookies in Chromium's protected profile;
-    // signals remain a bounded fallback without duplicating credentials.
-    const gracefulCloseRequested = await requestGracefulChromeClose(running.cdpPort, timeoutMs);
-    if (gracefulCloseRequested && (await waitForChromeCdpShutdown(running.cdpPort, timeoutMs))) {
-      return;
-    }
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
+  const gracefulCloseRequested = await requestGracefulChromeClose(running, timeoutMs);
+  if (gracefulCloseRequested && (await waitForChromeProcessExit(proc, timeoutMs))) {
+    return;
+  }
+  if (await signalChromeProcess(proc, "SIGTERM", timeoutMs)) {
+    return;
+  }
 
-    if (await waitForChromeCdpShutdown(running.cdpPort, timeoutMs)) {
-      return;
-    }
-
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
-  } finally {
-    // Release the managed-proxy bypass we registered at launch time. Wrapped
-    // in try/catch + nulled out so a double-stop is a no-op and a failing
-    // release does not mask a teardown error.
-    const release = running.releaseCdpProxyBypass;
-    if (release) {
-      running.releaseCdpProxyBypass = undefined;
-      try {
-        release();
-      } catch {
-        // best-effort; the bypass survives until process exit at worst
-      }
-    }
+  if (!(await signalChromeProcess(proc, "SIGKILL", timeoutMs))) {
+    throw new ManagedChromeCleanupError(
+      `Managed Chrome process ${running.pid} survived shutdown.`,
+      running,
+    );
   }
 }

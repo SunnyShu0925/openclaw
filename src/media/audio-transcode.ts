@@ -1,10 +1,9 @@
-// Audio transcode helpers run ffmpeg to convert audio for provider requirements.
-import { spawn } from "node:child_process";
 import path from "node:path";
+import { tempWorkspace, withTempWorkspace } from "@openclaw/fs-safe/temp";
 import { basenameFromAnyPath } from "@openclaw/media-core/file-name";
 import { writeExternalFileWithinRoot } from "../infra/fs-safe.js";
-import { tempWorkspaceSync, withTempWorkspace } from "../infra/private-temp-workspace.js";
 import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
+import { runCommandWithTimeout } from "../process/exec.js";
 import { runFfmpeg } from "./ffmpeg-exec.js";
 
 const DEFAULT_OPUS_SAMPLE_RATE_HZ = 48_000;
@@ -12,20 +11,6 @@ const DEFAULT_OPUS_BITRATE = "64k";
 const DEFAULT_OPUS_CHANNELS = 1;
 const DEFAULT_TEMP_PREFIX = "audio-opus-";
 const DEFAULT_OUTPUT_FILE_NAME = "voice.opus";
-
-function normalizeAudioExtension(params: {
-  inputExtension?: string;
-  inputFileName?: string;
-}): string {
-  const fromExtension = params.inputExtension?.trim();
-  const candidate = fromExtension
-    ? fromExtension.startsWith(".")
-      ? fromExtension
-      : `.${fromExtension}`
-    : path.extname(params.inputFileName ?? "");
-  const normalized = candidate.toLowerCase();
-  return /^\.[a-z0-9]{1,12}$/.test(normalized) ? normalized : ".audio";
-}
 
 function normalizeTempPrefix(value?: string): string {
   const sanitized = value?.trim().replace(/[^a-zA-Z0-9._-]/g, "-");
@@ -43,7 +28,6 @@ function normalizeOutputFileName(value?: string): string {
   return DEFAULT_OUTPUT_FILE_NAME;
 }
 
-/** Transcodes arbitrary audio input into mono Opus using a scoped temp workspace. */
 export async function transcodeAudioBufferToOpus(params: {
   audioBuffer: Buffer;
   inputExtension?: string;
@@ -54,17 +38,32 @@ export async function transcodeAudioBufferToOpus(params: {
   sampleRateHz?: number;
   bitrate?: string;
   channels?: number;
+  maxDurationSeconds?: number;
 }): Promise<Buffer> {
+  const maxDurationSeconds = params.maxDurationSeconds;
+  if (
+    maxDurationSeconds !== undefined &&
+    (!Number.isFinite(maxDurationSeconds) || maxDurationSeconds <= 0)
+  ) {
+    throw new Error("maxDurationSeconds must be a positive finite number");
+  }
   return await withTempWorkspace(
     {
       rootDir: resolvePreferredOpenClawTmpDir(),
       prefix: normalizeTempPrefix(params.tempPrefix),
     },
     async (workspace) => {
-      const inputPath = await workspace.write(
-        `input${normalizeAudioExtension(params)}`,
-        params.audioBuffer,
-      );
+      const fromExtension = params.inputExtension?.trim();
+      const candidate = fromExtension
+        ? fromExtension.startsWith(".")
+          ? fromExtension
+          : `.${fromExtension}`
+        : path.extname(params.inputFileName ?? "");
+      const normalized = candidate.toLowerCase();
+      const inputExtension = /^\.[a-z0-9]{1,12}$/.test(normalized) ? normalized : ".audio";
+      const inputPath = await workspace.store.write(`input${inputExtension}`, params.audioBuffer, {
+        durable: false,
+      });
       const outputFileName = normalizeOutputFileName(params.outputFileName);
       await writeExternalFileWithinRoot({
         rootDir: workspace.dir,
@@ -81,6 +80,7 @@ export async function transcodeAudioBufferToOpus(params: {
               "-vn",
               "-sn",
               "-dn",
+              ...(maxDurationSeconds === undefined ? [] : ["-t", String(maxDurationSeconds)]),
               "-c:a",
               "libopus",
               "-b:a",
@@ -102,8 +102,7 @@ export async function transcodeAudioBufferToOpus(params: {
   );
 }
 
-/** Outcome for lightweight container transcodes that may be unsupported or intentionally skipped. */
-export type AudioContainerTranscodeOutcome =
+type AudioContainerTranscodeOutcome =
   | { ok: true; buffer: Buffer }
   | {
       ok: false;
@@ -116,7 +115,6 @@ export type AudioContainerTranscodeOutcome =
       detail?: string;
     };
 
-/** Transcodes known audio container pairs, currently using macOS afconvert recipes where needed. */
 export async function transcodeAudioBuffer(params: {
   audioBuffer: Buffer;
   sourceExtension: string;
@@ -131,34 +129,32 @@ export async function transcodeAudioBuffer(params: {
   if (source === target) {
     return { ok: false, reason: "noop-same-container" };
   }
-  const recipe = pickAfconvertRecipe(source, target);
-  if (!recipe) {
+  if (target !== "caf") {
     return { ok: false, reason: "no-recipe" };
   }
   if (process.platform !== "darwin") {
     return { ok: false, reason: "platform-unsupported" };
   }
 
-  // afconvert is macOS-only and writes native Messages-compatible voice containers.
-  const tmp = tempWorkspaceSync({
+  const tmp = await tempWorkspace({
     rootDir: resolvePreferredOpenClawTmpDir(),
     prefix: "tts-transcode-",
   });
-  const inPath = tmp.write(`in.${source}`, params.audioBuffer);
-  const outPath = tmp.path(`out.${target}`);
   try {
-    const result = await runAfconvert({
-      args: [...recipe, inPath, outPath],
-      timeoutMs: params.timeoutMs ?? 5000,
-    });
-    if (!result.ok) {
-      return { ok: false, reason: "transcoder-failed", detail: result.detail };
+    const inPath = await tmp.store.write(`in.${source}`, params.audioBuffer, { durable: false });
+    const outPath = tmp.path(`out.${target}`);
+    const failure = await runAfconvert(
+      ["-f", "caff", "-d", "opus@24000", "-c", "1", inPath, outPath],
+      params.timeoutMs ?? 5000,
+    );
+    if (failure !== undefined) {
+      return { ok: false, reason: "transcoder-failed", detail: failure };
     }
-    return { ok: true, buffer: tmp.read(`out.${target}`) };
+    return { ok: true, buffer: await tmp.read(`out.${target}`) };
   } catch (err) {
     return { ok: false, reason: "transcoder-failed", detail: (err as Error).message };
   } finally {
-    tmp.cleanup();
+    await tmp.cleanup();
   }
 }
 
@@ -167,31 +163,17 @@ function normalizeContainerExt(ext: string): string | undefined {
   return /^[a-z0-9]{1,12}$/.test(trimmed) ? trimmed : undefined;
 }
 
-function pickAfconvertRecipe(_source: string, target: string): string[] | undefined {
-  if (target === "caf") {
-    // Opus-in-CAF matches native Messages voice memo attachments.
-    return ["-f", "caff", "-d", "opus@24000", "-c", "1"];
+async function runAfconvert(args: string[], timeoutMs: number): Promise<string | undefined> {
+  try {
+    const result = await runCommandWithTimeout(["/usr/bin/afconvert", ...args], {
+      maxOutputBytes: 1024,
+      timeoutMs,
+    });
+    if (result.termination === "timeout") {
+      return `timeout-${timeoutMs}ms`;
+    }
+    return result.code === 0 ? undefined : `exit-${result.code ?? "unknown"}`;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
   }
-  return undefined;
-}
-
-function runAfconvert(params: {
-  args: string[];
-  timeoutMs: number;
-}): Promise<{ ok: true } | { ok: false; detail: string }> {
-  return new Promise((resolve) => {
-    const child = spawn("/usr/bin/afconvert", params.args, { stdio: "ignore" });
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      resolve({ ok: false, detail: `timeout-${params.timeoutMs}ms` });
-    }, params.timeoutMs);
-    child.once("error", (err) => {
-      clearTimeout(timer);
-      resolve({ ok: false, detail: err.message });
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      resolve(code === 0 ? { ok: true } : { ok: false, detail: `exit-${code ?? "unknown"}` });
-    });
-  });
 }

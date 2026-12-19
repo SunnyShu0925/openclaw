@@ -1,136 +1,157 @@
-// Qa Lab plugin module implements bus state behavior.
 import { randomUUID } from "node:crypto";
-import { sanitizeQaBusToolCalls } from "openclaw/plugin-sdk/qa-channel-protocol";
+import {
+  parseQaTarget,
+  sanitizeQaBusToolCalls,
+  type QaBusConversation,
+  type QaBusCreateThreadInput,
+  type QaBusDeleteMessageInput,
+  type QaBusEditMessageInput,
+  type QaBusEvent,
+  type QaBusInboundMessageInput,
+  type QaBusMessage,
+  type QaBusOutboundMessageInput,
+  type QaBusPollInput,
+  type QaBusReadMessageInput,
+  type QaBusReactToMessageInput,
+  type QaBusSearchMessagesInput,
+  type QaBusSnapshotConversation,
+  type QaBusThread,
+} from "openclaw/plugin-sdk/qa-channel-protocol";
 import {
   buildQaBusSnapshot,
   cloneMessage,
   normalizeAccountId,
-  normalizeConversationFromTarget,
   pollQaBusEvents,
-  readQaBusMessage,
+  requireQaBusMessageForAccount,
   searchQaBusMessages,
 } from "./bus-queries.js";
-import { createQaBusWaiterStore } from "./bus-waiters.js";
-import type {
-  QaBusAttachment,
-  QaBusConversation,
-  QaBusCreateThreadInput,
-  QaBusDeleteMessageInput,
-  QaBusEditMessageInput,
-  QaBusEvent,
-  QaBusInboundMessageInput,
-  QaBusMessage,
-  QaBusOutboundMessageInput,
-  QaBusPollInput,
-  QaBusReadMessageInput,
-  QaBusReactToMessageInput,
-  QaBusSearchMessagesInput,
-  QaBusStateSnapshot,
-  QaBusThread,
-  QaBusToolCall,
-  QaBusWaitForInput,
-} from "./runtime-api.js";
+import { createQaBusWaiterStore, throwQaBusClosed } from "./bus-waiters.js";
 
 const DEFAULT_BOT_ID = "openclaw";
 const DEFAULT_BOT_NAME = "OpenClaw QA";
 
-type QaBusEventSeed =
-  | {
-      kind: "inbound-message";
-      accountId: string;
-      message: QaBusMessage;
-    }
-  | {
-      kind: "outbound-message";
-      accountId: string;
-      message: QaBusMessage;
-    }
-  | {
-      kind: "thread-created";
-      accountId: string;
-      thread: QaBusThread;
-    }
-  | {
-      kind: "message-edited";
-      accountId: string;
-      message: QaBusMessage;
-    }
-  | {
-      kind: "message-deleted";
-      accountId: string;
-      message: QaBusMessage;
-    }
-  | {
-      kind: "reaction-added";
-      accountId: string;
-      message: QaBusMessage;
-      emoji: string;
-      senderId: string;
-    };
+function normalizeInboundConversation(conversation: QaBusConversation): QaBusConversation {
+  const rawKind = (conversation as { kind?: unknown }).kind;
+  const kind = rawKind === "dm" ? "direct" : rawKind;
+  if (kind !== "direct" && kind !== "channel" && kind !== "group") {
+    throw new Error(`invalid qa-channel conversation kind: ${String(rawKind)}`);
+  }
+  return kind === conversation.kind ? conversation : { ...conversation, kind };
+}
+
+type QaBusEventSeed = {
+  [Kind in QaBusEvent["kind"]]: Omit<Extract<QaBusEvent, { kind: Kind }>, "cursor">;
+}[QaBusEvent["kind"]];
 
 export function createQaBusState() {
-  const conversations = new Map<string, QaBusConversation>();
+  const conversations = new Map<string, QaBusSnapshotConversation>();
   const threads = new Map<string, QaBusThread>();
   const messages = new Map<string, QaBusMessage>();
   const events: QaBusEvent[] = [];
+  const observers = new Set<(cursor: number, message: QaBusMessage) => void>();
+  const inboundReceipts = new Map<
+    number,
+    { accountId: string; adopted: boolean; completed: boolean }
+  >();
   let cursor = 0;
-  const waiters = createQaBusWaiterStore(() =>
+  let assertWritable = () => {};
+  const getSnapshot = () =>
     buildQaBusSnapshot({
       cursor,
       conversations,
       threads,
       messages,
       events,
-    }),
-  );
+    });
+  const waiters = createQaBusWaiterStore(getSnapshot);
 
-  const pushEvent = (event: QaBusEventSeed | ((cursor: number) => QaBusEventSeed)): QaBusEvent => {
+  const pushEvent = (event: QaBusEventSeed): void => {
     cursor += 1;
-    const next = typeof event === "function" ? event(cursor) : event;
-    const finalized = { cursor, ...next } as QaBusEvent;
-    events.push(finalized);
+    events.push({ cursor, ...event });
+    if (event.kind === "inbound-message") {
+      inboundReceipts.set(cursor, {
+        accountId: event.accountId,
+        adopted: false,
+        completed: false,
+      });
+    }
     waiters.settle();
-    return finalized;
   };
 
-  const ensureConversation = (conversation: QaBusConversation): QaBusConversation => {
-    const existing = conversations.get(conversation.id);
+  const publishMessage = (
+    kind: "inbound-message" | "outbound-message" | "message-edited" | "message-deleted",
+    message: QaBusMessage,
+  ) => {
+    pushEvent({ kind, accountId: message.accountId, message: cloneMessage(message) });
+    if (kind === "outbound-message" || kind === "message-edited") {
+      for (const observe of observers) {
+        observe(cursor, cloneMessage(message));
+      }
+    }
+    return cloneMessage(message);
+  };
+
+  const ensureConversation = (
+    accountId: string,
+    conversation: QaBusConversation,
+  ): QaBusSnapshotConversation => {
+    const key = JSON.stringify([accountId, conversation.kind, conversation.id]);
+    const existing = conversations.get(key);
     if (existing) {
       if (!existing.title && conversation.title) {
         existing.title = conversation.title;
       }
       return existing;
     }
-    const created = { ...conversation };
-    conversations.set(created.id, created);
+    const created = { ...conversation, accountId };
+    conversations.set(key, created);
     return created;
   };
 
-  const createMessage = (params: {
-    direction: QaBusMessage["direction"];
-    accountId: string;
-    conversation: QaBusConversation;
-    senderId: string;
-    senderName?: string;
-    text: string;
-    timestamp?: number;
-    threadId?: string;
-    threadTitle?: string;
-    replyToId?: string;
-    attachments?: QaBusAttachment[];
-    nativeCommand?: QaBusInboundMessageInput["nativeCommand"];
-    toolCalls?: QaBusToolCall[];
-  }): QaBusMessage => {
-    const conversation = ensureConversation(params.conversation);
+  const requireActiveMessageForAccount = (
+    input: Pick<QaBusReadMessageInput, "accountId" | "messageId">,
+  ): QaBusMessage => {
+    assertWritable();
+    const message = requireQaBusMessageForAccount({ messages, input });
+    if (message.deleted) {
+      throw new Error(`qa-bus message was deleted: ${input.messageId}`);
+    }
+    return message;
+  };
+
+  const createMessage = (
+    params: QaBusInboundMessageInput & {
+      direction: QaBusMessage["direction"];
+      accountId: string;
+      messageId?: string;
+      isError?: boolean;
+    },
+  ): QaBusMessage => {
+    assertWritable();
+    const thread = params.threadId ? threads.get(params.threadId) : undefined;
+    if (
+      thread &&
+      (thread.accountId !== params.accountId ||
+        thread.conversationId !== params.conversation.id ||
+        params.conversation.kind !== "channel")
+    ) {
+      throw new Error("qa-bus thread not found in selected account and conversation");
+    }
+    const storedConversation = ensureConversation(params.accountId, params.conversation);
     const toolCalls = sanitizeQaBusToolCalls(params.toolCalls);
     const message: QaBusMessage = {
-      id: randomUUID(),
+      id: params.messageId ?? randomUUID(),
       accountId: params.accountId,
       direction: params.direction,
-      conversation,
+      conversation: {
+        id: storedConversation.id,
+        kind: storedConversation.kind,
+        ...(storedConversation.title ? { title: storedConversation.title } : {}),
+      },
       senderId: params.senderId,
       senderName: params.senderName,
       text: params.text,
+      ...(params.isError === true ? { isError: true } : {}),
       timestamp: params.timestamp ?? Date.now(),
       threadId: params.threadId,
       threadTitle: params.threadTitle,
@@ -140,35 +161,34 @@ export function createQaBusState() {
       ...(toolCalls ? { toolCalls } : {}),
       reactions: [],
     };
-    messages.set(message.id, message);
+    const { accountId, conversation, id } = message;
+    messages.set(JSON.stringify([accountId, conversation.kind, conversation.id, id]), message);
     return message;
   };
 
   return {
-    reset() {
+    reset(terminal = false) {
+      assertWritable = terminal ? throwQaBusClosed : assertWritable;
       conversations.clear();
       threads.clear();
       messages.clear();
+      observers.clear();
       events.length = 0;
-      // Keep the cursor monotonic across resets so long-poll clients do not
-      // miss fresh events after the bus is cleared mid-session.
-      waiters.reset();
+      inboundReceipts.clear();
+      waiters.reset(undefined, terminal);
     },
-    getSnapshot() {
-      return buildQaBusSnapshot({
-        cursor,
-        conversations,
-        threads,
-        messages,
-        events,
-      });
+    getSnapshot,
+    observeOutbound(observer: (cursor: number, message: QaBusMessage) => void) {
+      observers.add(observer);
+      return () => observers.delete(observer);
     },
-    addInboundMessage(input: QaBusInboundMessageInput) {
+    addInboundMessage(input: QaBusInboundMessageInput, messageId?: string) {
       const accountId = normalizeAccountId(input.accountId);
       const message = createMessage({
         direction: "inbound",
         accountId,
-        conversation: input.conversation,
+        messageId,
+        conversation: normalizeInboundConversation(input.conversation),
         senderId: input.senderId,
         senderName: input.senderName,
         text: input.text,
@@ -180,37 +200,29 @@ export function createQaBusState() {
         nativeCommand: input.nativeCommand,
         toolCalls: input.toolCalls,
       });
-      pushEvent({
-        kind: "inbound-message",
-        accountId,
-        message: cloneMessage(message),
-      });
-      return cloneMessage(message);
+      return publishMessage("inbound-message", message);
     },
     addOutboundMessage(input: QaBusOutboundMessageInput) {
       const accountId = normalizeAccountId(input.accountId);
-      const { conversation, threadId } = normalizeConversationFromTarget(input.to);
+      const { conversationId, chatType, threadId } = parseQaTarget(input.to);
       const message = createMessage({
         direction: "outbound",
         accountId,
-        conversation,
+        conversation: { id: conversationId, kind: chatType },
         senderId: input.senderId?.trim() || DEFAULT_BOT_ID,
         senderName: input.senderName?.trim() || DEFAULT_BOT_NAME,
         text: input.text,
+        isError: input.isError,
         timestamp: input.timestamp,
         threadId: input.threadId ?? threadId,
         replyToId: input.replyToId,
         attachments: input.attachments,
         toolCalls: input.toolCalls,
       });
-      pushEvent({
-        kind: "outbound-message",
-        accountId,
-        message: cloneMessage(message),
-      });
-      return cloneMessage(message);
+      return publishMessage("outbound-message", message);
     },
     createThread(input: QaBusCreateThreadInput) {
+      assertWritable();
       const accountId = normalizeAccountId(input.accountId);
       const thread: QaBusThread = {
         id: `thread-${randomUUID()}`,
@@ -221,7 +233,7 @@ export function createQaBusState() {
         createdBy: input.createdBy?.trim() || DEFAULT_BOT_ID,
       };
       threads.set(thread.id, thread);
-      ensureConversation({
+      ensureConversation(accountId, {
         id: input.conversationId,
         kind: "channel",
       });
@@ -234,15 +246,20 @@ export function createQaBusState() {
     },
     reactToMessage(input: QaBusReactToMessageInput) {
       const accountId = normalizeAccountId(input.accountId);
-      const message = messages.get(input.messageId);
-      if (!message) {
-        throw new Error(`qa-bus message not found: ${input.messageId}`);
-      }
+      const message = requireActiveMessageForAccount(input);
       const reaction = {
         emoji: input.emoji,
         senderId: input.senderId?.trim() || DEFAULT_BOT_ID,
         timestamp: input.timestamp ?? Date.now(),
       };
+      if (
+        message.reactions.some(
+          (existing) =>
+            existing.emoji === reaction.emoji && existing.senderId === reaction.senderId,
+        )
+      ) {
+        return cloneMessage(message);
+      }
       message.reactions.push(reaction);
       pushEvent({
         kind: "reaction-added",
@@ -254,53 +271,59 @@ export function createQaBusState() {
       return cloneMessage(message);
     },
     editMessage(input: QaBusEditMessageInput) {
-      const accountId = normalizeAccountId(input.accountId);
-      const message = messages.get(input.messageId);
-      if (!message) {
-        throw new Error(`qa-bus message not found: ${input.messageId}`);
-      }
+      const message = requireActiveMessageForAccount(input);
       message.text = input.text;
       message.editedAt = input.timestamp ?? Date.now();
-      pushEvent({
-        kind: "message-edited",
-        accountId,
-        message: cloneMessage(message),
-      });
-      return cloneMessage(message);
+      return publishMessage("message-edited", message);
     },
     deleteMessage(input: QaBusDeleteMessageInput) {
-      const accountId = normalizeAccountId(input.accountId);
-      const message = messages.get(input.messageId);
-      if (!message) {
-        throw new Error(`qa-bus message not found: ${input.messageId}`);
-      }
+      const message = requireActiveMessageForAccount(input);
       message.deleted = true;
-      pushEvent({
-        kind: "message-deleted",
-        accountId,
-        message: cloneMessage(message),
-      });
-      return cloneMessage(message);
+      return publishMessage("message-deleted", message);
     },
     readMessage(input: QaBusReadMessageInput) {
-      return readQaBusMessage({ messages, input });
+      return cloneMessage(requireQaBusMessageForAccount({ messages, input }));
     },
     searchMessages(input: QaBusSearchMessagesInput) {
       return searchQaBusMessages({ messages, input });
     },
+    recordPollReceipts(input: QaBusPollInput = {}) {
+      assertWritable();
+      const accountId = normalizeAccountId(input.accountId);
+      const adopted = (input.adoptedEventCursors ?? []).map((eventCursor) => {
+        const receipt = inboundReceipts.get(eventCursor);
+        if (receipt?.accountId !== accountId) {
+          throw new Error(
+            "adopted event must be a retained inbound input for the selected account",
+          );
+        }
+        return receipt;
+      });
+      for (const receipt of adopted) {
+        receipt.adopted = true;
+      }
+      for (const completedCursor of input.completedEventCursors ?? []) {
+        const receipt = inboundReceipts.get(completedCursor);
+        if (receipt?.accountId === accountId) {
+          receipt.adopted = true;
+          receipt.completed = true;
+        }
+      }
+    },
+    hasCompletedInboundEvent(accountId: string | undefined, eventCursor: number) {
+      const completion = inboundReceipts.get(eventCursor);
+      return completion?.accountId === normalizeAccountId(accountId) && completion.completed;
+    },
     poll(input: QaBusPollInput = {}) {
-      return pollQaBusEvents({ events, cursor, input });
+      return pollQaBusEvents({
+        events,
+        cursor,
+        input,
+        isAdoptedInbound: (eventCursor) => inboundReceipts.get(eventCursor)?.adopted === true,
+      });
     },
-    async waitFor(input: QaBusWaitForInput) {
-      return await waiters.waitFor(input);
-    },
-    async waitForCursorAdvance(
-      afterCursor: number,
-      timeoutMs: number,
-      shouldResolve?: (snapshot: QaBusStateSnapshot) => boolean,
-    ) {
-      return await waiters.waitForCursorAdvance(afterCursor, timeoutMs, shouldResolve);
-    },
+    waitFor: waiters.waitFor.bind(waiters),
+    waitForCursorAdvance: waiters.waitForCursorAdvance.bind(waiters),
   };
 }
 

@@ -1,390 +1,730 @@
-import { supportsOpenAIReasoningEffort } from "@openclaw/ai/internal/openai";
-/**
- * Simple completion runtime preparation.
- *
- * Resolves agent model selection, auth, runtime policy, and missing-auth errors before simple completions run.
- */
-import type { ThinkLevel } from "../auto-reply/thinking.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { prepareModelForSimpleCompletion } from "@openclaw/ai/transports";
+import { requiredWorkerHelperError } from "../config/required-worker-profile.js";
 import { formatErrorMessage } from "../infra/errors.js";
-import { completeSimple } from "../llm/stream.js";
-import type {
-  AssistantMessage,
-  Model,
-  ThinkingLevel as SimpleCompletionThinkingLevel,
-} from "../llm/types.js";
+import { bindModelCompletionOwner, bindModelLlmRuntime } from "../llm/model-runtime-binding.js";
+import type { Model } from "../llm/types.js";
+import { resolvePluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.js";
+import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
+import {
+  attachProviderAuthAuthority,
+  getProviderAuthAuthority,
+} from "../plugins/provider-auth-authority.js";
+import { resolveProviderAuthScope } from "../plugins/provider-auth-scope.js";
+import {
+  attachModelProviderRuntimePluginHandle,
+  resolveProviderRuntimePluginHandle,
+} from "../plugins/provider-hook-runtime.js";
 import { prepareProviderRuntimeAuth } from "../plugins/provider-runtime.runtime.js";
 import {
-  resolveAgentConfig,
-  resolveAgentDir,
-  resolveAgentEffectiveModelPrimary,
-} from "./agent-scope.js";
-import { DEFAULT_PROVIDER } from "./defaults.js";
-import { resolveModel, resolveModelAsync } from "./embedded-agent-runner/model.js";
-import { resolveAgentHarnessPolicy } from "./harness/policy.js";
+  runOutsidePluginRuntimeGenerationScope,
+  withPluginRuntimeGenerationScope,
+} from "../plugins/runtime/generation-scope.js";
+import { runWithAsyncWorkResources } from "../shared/async-work-resources.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { captureAgentDatabaseAdmission } from "../state/agent-database-admission.js";
+import { resolveAgentDir, resolveAgentWorkspaceDir, resolveDefaultAgentId } from "./agent-scope.js";
+import type { AuthProfileStore } from "./auth-profiles/types.js";
+import { reconcileAuthProfileQuotaBlocks } from "./auth-profiles/usage.js";
 import {
+  fingerprintAuthProfileCredential,
+  fingerprintResolvedProviderAuth,
+} from "./execution-auth-binding.js";
+import { createAgentRuntimeMetadataPluginIdScope } from "./harness/runtime-plugin-load-plan.js";
+import { resolveProviderModelAuthPolicy } from "./model-auth-policy.js";
+import { resolveSelectedModelCredential } from "./model-auth-selected-credential.js";
+import {
+  applySecretRefHeaderSentinels,
   applyLocalNoAuthHeaderOverride,
   formatMissingAuthError,
-  getApiKeyForModel,
+  getApiKeyForModelCore,
   type ResolvedProviderAuth,
 } from "./model-auth.js";
-import { splitTrailingAuthProfile } from "./model-ref-profile.js";
+import { applyAccountModelServiceTiers } from "./model-catalog-service-tiers.js";
+import { resolveModelRouteIntent } from "./model-runtime-policy.js";
+import { resolveDefaultModelForAgent } from "./model-selection.js";
+import { runOutsidePreparedModelRuntimePluginGenerationScope } from "./prepared-model-runtime-generation-scope.js";
 import {
-  buildModelAliasIndex,
-  resolveDefaultModelForAgent,
-  resolveModelRefFromString,
-} from "./model-selection.js";
-import { OPENAI_PROVIDER_ID, isOpenAIProvider } from "./openai-routing.js";
+  acquireAgentRunPreparedModelRuntime,
+  type PreparedModelRuntimeSnapshot,
+} from "./prepared-model-runtime.js";
+import { resolveProviderModelAuthRoutes } from "./provider-model-route-fence.js";
 import { applyPreparedRuntimeAuthToModel } from "./provider-request-config.js";
-import { prepareModelForSimpleCompletion } from "./simple-completion-transport.js";
+import { protectPreparedProviderRuntimeAuth } from "./provider-runtime-auth-protection.js";
+import { materializePreparedRuntimeModel } from "./runtime-plan/materialize-model.js";
+import { prepareAgentRuntimeAuth } from "./runtime-plan/prepare-auth.js";
+import {
+  resolvePreparedRuntimeAuthAttempts,
+  resolvePreparedRuntimeModelAuth,
+} from "./runtime-plan/resolve-auth.js";
+import type { AgentRuntimeAuthPlan } from "./runtime-plan/types.js";
+import { getModelRegistryRuntime } from "./sessions/model-registry-runtime.js";
+import {
+  resolveModelForSelectedCredential,
+  resolveSimpleCompletionAuthStore,
+} from "./simple-completion-credential-model.js";
+import type { SimpleCompletionAuthProfiles } from "./simple-completion-profile-failover.js";
+import {
+  createPreparedSimpleCompletionResolverContext,
+  type PreparedSimpleCompletionResolverContext,
+} from "./simple-completion-scope.js";
+import { resolveSimpleCompletionSelectionRequest } from "./simple-completion-selection.js";
+import type {
+  AgentSimpleCompletionSelection,
+  PrepareModelWithCredentialsParams,
+  PreparedSimpleCompletionModel,
+  PreparedSimpleCompletionModelForAgent,
+  PrepareSimpleCompletionModelParams,
+  PrepareSimpleCompletionModelForAgentParams,
+} from "./simple-completion.types.js";
+export { resolveSimpleCompletionSelectionForAgent } from "./simple-completion-selection.js";
+export type { PrepareSimpleCompletionModelParams } from "./simple-completion.types.js";
 
-type SimpleCompletionAuthStorage = {
-  setRuntimeApiKey: (provider: string, apiKey: string) => void;
-};
+type PreparedStreamCompletionModel =
+  | (Extract<PreparedSimpleCompletionModel, { model: Model }> & {
+      recordServiceTierObservation?: ReturnType<
+        NonNullable<PreparedModelRuntimeSnapshot["accountCatalog"]>["prepareServiceTierObserver"]
+      >;
+    })
+  | Extract<PreparedSimpleCompletionModel, { error: string }>;
 
-type CompletionRuntimeCredential = {
-  apiKey: string;
-  model: Model;
-};
-
-type AllowedMissingApiKeyMode = ResolvedProviderAuth["mode"];
-
-export type SimpleCompletionModelOptions = {
-  maxTokens?: number;
-  temperature?: number;
-  reasoning?: ThinkLevel | SimpleCompletionThinkingLevel;
-  signal?: AbortSignal;
-};
-
-export type PreparedSimpleCompletionModel =
-  | {
-      model: Model;
-      auth: ResolvedProviderAuth;
-    }
-  | {
-      error: string;
-      auth?: ResolvedProviderAuth;
-    };
-
-export type AgentSimpleCompletionSelection = {
-  provider: string;
-  modelId: string;
-  /** Provider used for auth/transport when runtime policy redirects the logical model ref. */
-  runtimeProvider?: string;
-  profileId?: string;
-  agentDir: string;
-};
-
-export type PreparedSimpleCompletionModelForAgent =
-  | {
-      selection: AgentSimpleCompletionSelection;
-      model: Model;
-      auth: ResolvedProviderAuth;
-    }
-  | {
-      error: string;
-      selection?: AgentSimpleCompletionSelection;
-      auth?: ResolvedProviderAuth;
-    };
-
-export function resolveSimpleCompletionSelectionForAgent(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  agentDir?: string;
-  modelRef?: string;
-  useUtilityModel?: boolean;
-}): AgentSimpleCompletionSelection | null {
-  const fallbackRef = resolveDefaultModelForAgent({
-    cfg: params.cfg,
-    agentId: params.agentId,
-  });
-  const modelRef =
-    params.modelRef?.trim() ||
-    (params.useUtilityModel
-      ? resolveAgentConfig(params.cfg, params.agentId)?.utilityModel?.trim() ||
-        params.cfg.agents?.defaults?.utilityModel?.trim()
-      : undefined) ||
-    resolveAgentEffectiveModelPrimary(params.cfg, params.agentId);
-  const split = modelRef ? splitTrailingAuthProfile(modelRef) : null;
-  const aliasIndex = buildModelAliasIndex({
-    cfg: params.cfg,
-    defaultProvider: fallbackRef.provider || DEFAULT_PROVIDER,
-  });
-  const resolved = split
-    ? resolveModelRefFromString({
-        raw: split.model,
-        defaultProvider: fallbackRef.provider || DEFAULT_PROVIDER,
-        aliasIndex,
-      })
-    : null;
-  const provider = resolved?.ref.provider ?? fallbackRef.provider;
-  const modelId = resolved?.ref.model ?? fallbackRef.model;
-  if (!provider || !modelId) {
-    return null;
-  }
-  return {
-    provider,
-    modelId,
-    ...resolveSimpleCompletionRuntimeProvider({
-      cfg: params.cfg,
-      agentId: params.agentId,
-      provider,
-      modelId,
-    }),
-    profileId: split?.profile || undefined,
-    agentDir: params.agentDir?.trim() || resolveAgentDir(params.cfg, params.agentId),
-  };
+function resolveSimpleCompletionWorkerBlock(
+  params: PrepareSimpleCompletionModelParams,
+  runtime: PreparedModelRuntimeSnapshot,
+) {
+  return (
+    requiredWorkerHelperError(runtime.config, Boolean(params.workerInferenceAuthority)) ??
+    requiredWorkerHelperError(params.cfg ?? {}, Boolean(params.workerInferenceAuthority))
+  );
 }
 
-function resolveSimpleCompletionRuntimeProvider(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  provider: string;
-  modelId: string;
-}): Pick<AgentSimpleCompletionSelection, "runtimeProvider"> {
-  if (!isOpenAIProvider(params.provider)) {
-    return {};
+export async function prepareSimpleCompletionModel(
+  params: PrepareSimpleCompletionModelParams & {
+    preparedModelRuntime: PreparedModelRuntimeSnapshot;
+  },
+  assertCurrent?: () => void,
+): Promise<PreparedStreamCompletionModel> {
+  params.signal?.throwIfAborted();
+  const blocked = resolveSimpleCompletionWorkerBlock(params, params.preparedModelRuntime);
+  if (blocked) {
+    return blocked;
   }
-  const policy = resolveAgentHarnessPolicy({
-    provider: params.provider,
-    modelId: params.modelId,
-    config: params.cfg,
-    agentId: params.agentId,
+  params.workerInferenceAuthority?.assertCurrent();
+  const prepared = await prepareModelWithCredentials(params, () => {
+    assertCurrent?.();
+    params.workerInferenceAuthority?.assertCurrent();
   });
-  return policy.runtime === "codex" ? { runtimeProvider: OPENAI_PROVIDER_ID } : {};
+  params.workerInferenceAuthority?.assertCurrent();
+  params.signal?.throwIfAborted();
+  return prepared;
 }
 
-async function setRuntimeApiKeyForCompletion(params: {
-  authStorage: SimpleCompletionAuthStorage;
-  model: Model;
-  apiKey: string;
-  authMode: ResolvedProviderAuth["mode"];
-  cfg?: OpenClawConfig;
-  workspaceDir?: string;
-  profileId?: string;
-}): Promise<CompletionRuntimeCredential> {
-  if (params.model.provider === "github-copilot") {
-    const { resolveCopilotApiToken } = await import("../plugin-sdk/provider-auth.js");
-    const copilotToken = await resolveCopilotApiToken({
-      githubToken: params.apiKey,
-    });
-    params.authStorage.setRuntimeApiKey(params.model.provider, copilotToken.token);
-    return {
-      apiKey: copilotToken.token,
-      model: { ...params.model, baseUrl: copilotToken.baseUrl },
-    };
+export async function prepareModelWithCredentials(
+  params: PrepareModelWithCredentialsParams & {
+    preparedModelRuntime: PreparedModelRuntimeSnapshot;
+  },
+  assertCurrent?: () => void,
+): Promise<PreparedStreamCompletionModel> {
+  params.signal?.throwIfAborted();
+  const config = params.cfg ?? {};
+  const preparedModelRuntime = params.preparedModelRuntime;
+  const context = createPreparedSimpleCompletionResolverContext({
+    preparedModelRuntime,
+    workspaceDir:
+      params.workspaceDir ??
+      preparedModelRuntime.workspaceDir ??
+      resolveAgentWorkspaceDir(config, params.agentId ?? resolveDefaultAgentId(config)),
+    modelResolver: params.modelResolver,
+    selectedModelStores:
+      params.selectedModelStores ??
+      (params.transport !== "provider-stream" && !params.modelResolver),
+    agentRuntimeId: params.agentRuntimeId,
+  });
+  const prepared = await withPluginRuntimeGenerationScope(preparedModelRuntime, () =>
+    prepareModelWithCredentialsCore(
+      { ...params, agentDir: preparedModelRuntime.agentDir },
+      context,
+      assertCurrent,
+    ),
+  );
+  params.signal?.throwIfAborted();
+  return prepared;
+}
+
+async function prepareSimpleCompletionModelCore(
+  params: PrepareSimpleCompletionModelParams & {
+    onAuthProfiles?: (store: AuthProfileStore, profileIds: string[]) => void;
+  },
+  context: PreparedSimpleCompletionResolverContext,
+  assertCurrent?: () => void,
+): Promise<PreparedStreamCompletionModel> {
+  const blocked = resolveSimpleCompletionWorkerBlock(params, context.preparedModelRuntime);
+  if (blocked) {
+    return blocked;
   }
-  const preparedAuth = await prepareProviderRuntimeAuth({
-    provider: params.model.provider,
-    config: params.cfg,
-    workspaceDir: params.workspaceDir,
-    env: process.env,
-    context: {
-      config: params.cfg,
-      workspaceDir: params.workspaceDir,
-      env: process.env,
-      provider: params.model.provider,
-      modelId: params.model.id,
-      model: params.model,
-      apiKey: params.apiKey,
-      authMode: params.authMode,
-      profileId: params.profileId,
+  params.workerInferenceAuthority?.assertCurrent();
+  return await prepareModelWithCredentialsCore(params, context, assertCurrent);
+}
+
+async function prepareModelWithCredentialsCore(
+  params: PrepareModelWithCredentialsParams & {
+    onAuthProfiles?: (store: AuthProfileStore, profileIds: string[]) => void;
+  },
+  context: PreparedSimpleCompletionResolverContext,
+  assertCurrent?: () => void,
+): Promise<PreparedStreamCompletionModel> {
+  const assertAgentAdmitted = params.agentId
+    ? captureAgentDatabaseAdmission(params.agentId, { access: "read" })
+    : undefined;
+  const { modelResolver, workspaceDir } = context;
+  const resolved = await modelResolver(
+    params.provider,
+    params.modelId,
+    params.agentDir,
+    params.cfg,
+    {
+      abortSignal: params.signal,
+      assertCurrent,
+      modelIdSource: params.modelIdSource,
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+      ...(params.allowBundledStaticCatalogFallback !== undefined
+        ? { allowBundledStaticCatalogFallback: params.allowBundledStaticCatalogFallback }
+        : {}),
+      ...(params.skipAgentDiscovery ? { skipAgentDiscovery: true } : {}),
+      authProfileId: params.profileId,
+      preferredProfile: params.preferredProfile,
     },
-  });
-  const runtimeApiKey = preparedAuth?.apiKey?.trim() || params.apiKey;
-  params.authStorage.setRuntimeApiKey(params.model.provider, runtimeApiKey);
-  return {
-    apiKey: runtimeApiKey,
-    model: applyPreparedRuntimeAuthToModel(params.model, preparedAuth),
-  };
-}
-
-function hasMissingApiKeyAllowance(params: {
-  mode: ResolvedProviderAuth["mode"];
-  allowMissingApiKeyModes?: ReadonlyArray<AllowedMissingApiKeyMode>;
-}): boolean {
-  return Boolean(params.allowMissingApiKeyModes?.includes(params.mode));
-}
-
-export async function prepareSimpleCompletionModel(params: {
-  cfg: OpenClawConfig | undefined;
-  provider: string;
-  modelId: string;
-  agentDir?: string;
-  profileId?: string;
-  preferredProfile?: string;
-  allowMissingApiKeyModes?: ReadonlyArray<AllowedMissingApiKeyMode>;
-  allowBundledStaticCatalogFallback?: boolean;
-  useAsyncModelResolution?: boolean;
-  skipAgentDiscovery?: boolean;
-  modelResolver?: typeof resolveModelAsync;
-}): Promise<PreparedSimpleCompletionModel> {
-  const resolved =
-    params.useAsyncModelResolution || params.skipAgentDiscovery
-      ? await (params.modelResolver ?? resolveModelAsync)(
-          params.provider,
-          params.modelId,
-          params.agentDir,
-          params.cfg,
-          {
-            ...(params.allowBundledStaticCatalogFallback !== undefined
-              ? { allowBundledStaticCatalogFallback: params.allowBundledStaticCatalogFallback }
-              : {}),
-            ...(params.skipAgentDiscovery ? { skipAgentDiscovery: true } : {}),
-            authProfileId: params.profileId,
-            preferredProfile: params.preferredProfile,
-          },
-        )
-      : resolveModel(params.provider, params.modelId, params.agentDir, params.cfg, {
-          authProfileId: params.profileId,
-          preferredProfile: params.preferredProfile,
-        });
+  );
   if (!resolved.model) {
     return {
       error: resolved.error ?? `Unknown model: ${params.provider}/${params.modelId}`,
     };
   }
-
+  assertCurrent?.();
+  params.signal?.throwIfAborted();
+  const initialModel = resolved.model;
+  let resolvedModel = initialModel;
+  let authStore: AuthProfileStore | undefined;
   let auth: ResolvedProviderAuth;
   try {
-    auth = await getApiKeyForModel({
-      model: resolved.model,
-      cfg: params.cfg,
-      agentDir: params.agentDir,
-      profileId: params.profileId,
-      preferredProfile: params.preferredProfile,
+    const pluginOwnedAuth =
+      resolveProviderAuthScope({
+        provider: initialModel.provider,
+        config: params.cfg,
+        workspaceDir,
+        pluginMetadataSnapshot: context.preparedModelRuntime.metadataSnapshot,
+      }) === "plugin";
+    authStore = await resolveSimpleCompletionAuthStore({
+      ...params,
+      pluginOwnedAuth,
+      provider: initialModel.provider,
     });
+
+    const authParams = {
+      provider: initialModel.provider,
+      modelId: initialModel.id,
+      modelApi: initialModel.api,
+      modelBaseUrl: initialModel.baseUrl,
+      config: params.cfg,
+      agentId: params.agentId,
+      agentDir: params.agentDir,
+      workspaceDir,
+      authProfileStore: authStore,
+      metadataSnapshot: context.preparedModelRuntime.metadataSnapshot,
+      sessionAuthProfileId: params.profileId ?? params.preferredProfile,
+      sessionAuthProfileSource: params.profileId ? "user" : "auto",
+      ...((params.onAuthProfiles || params.bindAuthOwner) && params.profileId
+        ? { allowAuthProfileFallback: false }
+        : {}),
+    } satisfies Parameters<typeof prepareAgentRuntimeAuth>[0];
+    if (!pluginOwnedAuth) {
+      await reconcileAuthProfileQuotaBlocks(authParams);
+    }
+    assertCurrent?.();
+    params.signal?.throwIfAborted();
+
+    const primaryModel = params.cfg
+      ? resolveDefaultModelForAgent({
+          cfg: params.cfg,
+          agentId: params.agentId,
+          allowManifestNormalization: false,
+          allowPluginNormalization: false,
+        })
+      : undefined;
+    const resolveProfileAuthMode = (profileId: string) => authStore?.profiles[profileId]?.type;
+    const resolveProfileAuthFlow = (profileId: string) => {
+      const credential = authStore?.profiles[profileId];
+      return credential?.type === "oauth" ? credential.authFlow : undefined;
+    };
+    const routeIntent = params.agentRuntimeId
+      ? { runtimeId: params.agentRuntimeId, source: "explicit" as const }
+      : resolveModelRouteIntent({
+          config: params.cfg,
+          provider: initialModel.provider,
+          modelId: initialModel.id,
+          agentId: params.agentId,
+          primaryModel,
+          resolveProfileAuthMode,
+          resolveProfileAuthFlow,
+        });
+    const routeResolution = resolveProviderModelAuthRoutes({
+      provider: initialModel.provider,
+      modelId: initialModel.id,
+      api: initialModel.api,
+      baseUrl: initialModel.baseUrl,
+      config: params.cfg,
+      agentId: params.agentId,
+      routeIntent,
+      resolveProfileAuthMode,
+      resolveProfileAuthFlow,
+      pinnedAuthRequirement: params.profileId
+        ? (resolveProviderModelAuthPolicy({
+            provider: initialModel.provider,
+            mode: resolveProfileAuthMode(params.profileId),
+            authFlow: resolveProfileAuthFlow(params.profileId),
+          }).authRequirement ?? undefined)
+        : undefined,
+      env: process.env,
+    });
+    const preparedAuth =
+      pluginOwnedAuth || routeResolution?.kind === "routes" || params.onAuthProfiles
+        ? prepareAgentRuntimeAuth({ ...authParams, routeIntent })
+        : undefined;
+    const materializeModel = async ({
+      plan,
+      model,
+      forceResolve,
+    }: {
+      plan: AgentRuntimeAuthPlan;
+      model: Model;
+      forceResolve?: boolean;
+    }) =>
+      (await materializePreparedRuntimeModel({
+        plan,
+        provider: initialModel.provider,
+        modelId: initialModel.id,
+        config: params.cfg,
+        workspaceDir,
+        metadataSnapshot: context.preparedModelRuntime.metadataSnapshot,
+        model,
+        forceResolve,
+        resolveModel: ({ config, authProfileId, authProfileMode }) =>
+          modelResolver(initialModel.provider, initialModel.id, params.agentDir, config, {
+            abortSignal: params.signal,
+            assertCurrent,
+            modelIdSource: "selected",
+            ...(params.agentId ? { agentId: params.agentId } : {}),
+            skipAgentDiscovery: true,
+            allowBundledStaticCatalogFallback: true,
+            authProfileId,
+            authProfileMode,
+          }),
+      })) ?? model;
+    if (preparedAuth && (authStore || pluginOwnedAuth)) {
+      const resolvedAuth = await resolvePreparedRuntimeAuthAttempts({
+        attempts: preparedAuth.attempts,
+        store: authStore,
+        modelId: initialModel.id,
+        model: initialModel,
+        materializeModel,
+        resolveAuth: ({ attempt, model }) =>
+          resolvePreparedRuntimeModelAuth({
+            plan: attempt.plan,
+            model,
+            cfg: params.cfg,
+            agentDir: params.agentDir,
+            workspaceDir,
+            store: authStore,
+            allowAuthProfileFallback: attempt.allowAuthProfileFallback,
+            secretSentinels: true,
+          }),
+        errorMessage: "Simple completion auth attempts could not be resolved.",
+      });
+      auth = resolvedAuth.auth;
+      resolvedModel = await applyAccountModelServiceTiers({
+        model: resolvedAuth.model,
+        runtime: context.preparedModelRuntime,
+        profileId: auth.profileId,
+        credential: auth.profileId ? authStore?.profiles[auth.profileId] : undefined,
+        route: resolvedAuth.plan.modelRoute,
+      });
+      if (authStore) {
+        params.onAuthProfiles?.(authStore, [
+          ...new Set(
+            preparedAuth.attempts.flatMap((attempt) =>
+              attempt.kind === "profile" ? [attempt.profileId] : [],
+            ),
+          ),
+        ]);
+      }
+    } else {
+      auth = await getApiKeyForModelCore({
+        model: initialModel,
+        cfg: params.cfg,
+        agentDir: params.agentDir,
+        workspaceDir,
+        profileId: params.profileId,
+        preferredProfile: params.preferredProfile,
+        ...(authStore ? { store: authStore } : {}),
+        ...(params.bindAuthOwner && params.profileId ? { lockedProfile: true } : {}),
+        secretSentinels: true,
+      });
+      if (params.credentialScopedModelMetadata) {
+        resolvedModel = await resolveModelForSelectedCredential({
+          ...params,
+          model: initialModel,
+          auth,
+          workspaceDir,
+          modelResolver,
+          assertCurrent,
+        });
+      }
+    }
   } catch (err) {
     return {
-      error: `Auth lookup failed for provider "${resolved.model.provider}": ${formatErrorMessage(err)}`,
+      error: `Auth lookup failed for provider "${initialModel.provider}": ${formatErrorMessage(err)}`,
+      cause: err,
     };
   }
+  assertCurrent?.();
+  params.signal?.throwIfAborted();
   const rawApiKey = auth.apiKey?.trim();
-  if (
-    !rawApiKey &&
-    !hasMissingApiKeyAllowance({
-      mode: auth.mode,
-      allowMissingApiKeyModes: params.allowMissingApiKeyModes,
-    })
-  ) {
+  if (!rawApiKey && !params.allowMissingApiKeyModes?.includes(auth.mode)) {
     return {
-      error: formatMissingAuthError(auth, resolved.model.provider),
+      error: formatMissingAuthError(auth, resolvedModel.provider),
       auth,
     };
   }
 
-  let resolvedApiKey = rawApiKey;
-  let resolvedModel = resolved.model;
+  resolvedModel = attachProviderAuthAuthority(resolvedModel, getProviderAuthAuthority(auth));
+  let authValue = rawApiKey;
   if (rawApiKey) {
-    const runtimeCredential = await setRuntimeApiKeyForCompletion({
-      authStorage: resolved.authStorage,
-      model: resolved.model,
-      apiKey: rawApiKey,
-      authMode: auth.mode,
-      cfg: params.cfg,
-      workspaceDir: params.agentDir,
-      profileId: auth.profileId,
+    const runtimeAuth = await prepareProviderRuntimeAuth({
+      provider: resolvedModel.provider,
+      config: params.cfg,
+      workspaceDir,
+      env: process.env,
+      assertCurrent,
+      context: {
+        config: params.cfg,
+        workspaceDir,
+        env: process.env,
+        provider: resolvedModel.provider,
+        modelId: resolvedModel.id,
+        model: resolvedModel,
+        apiKey: rawApiKey,
+        authMode: auth.mode,
+        profileId: auth.profileId,
+      },
     });
-    resolvedApiKey = runtimeCredential.apiKey;
-    resolvedModel = runtimeCredential.model;
+    assertCurrent?.();
+    params.signal?.throwIfAborted();
+    const preparedAuth = protectPreparedProviderRuntimeAuth({
+      provider: resolvedModel.provider,
+      preparedAuth: runtimeAuth,
+    });
+    authValue = preparedAuth?.apiKey?.trim() || rawApiKey;
+    resolved.authStorage.setRuntimeApiKey(resolvedModel.provider, authValue);
+    resolvedModel = applyPreparedRuntimeAuthToModel(resolvedModel, preparedAuth);
   }
 
-  const resolvedAuth: ResolvedProviderAuth = {
+  let resolvedAuth: ResolvedProviderAuth = {
     ...auth,
-    apiKey: resolvedApiKey,
+    apiKey: authValue,
   };
+  if (assertAgentAdmitted) {
+    const assertCredentialCurrent = getProviderAuthAuthority(auth);
+    const assertRuntimeCredentialCurrent = getProviderAuthAuthority(resolvedModel);
+    resolvedAuth = attachProviderAuthAuthority(resolvedAuth, () => {
+      assertAgentAdmitted();
+      assertCredentialCurrent?.();
+      if (assertRuntimeCredentialCurrent !== assertCredentialCurrent) {
+        assertRuntimeCredentialCurrent?.();
+      }
+    });
+    resolvedModel = attachProviderAuthAuthority(
+      resolvedModel,
+      getProviderAuthAuthority(resolvedAuth),
+    );
+  }
+  const profileCredential = params.profileId ? authStore?.profiles[params.profileId] : undefined;
+  const sourceAuthFingerprint = params.bindAuthOwner
+    ? profileCredential?.type === "oauth" && params.profileId
+      ? fingerprintAuthProfileCredential({
+          profileId: params.profileId,
+          credential: profileCredential,
+        })
+      : fingerprintResolvedProviderAuth(auth)
+    : undefined;
+  const { configureAiTransportRuntimeHost } = await import("./ai-transport-runtime-host.js");
+  configureAiTransportRuntimeHost();
+  assertCurrent?.();
+  params.signal?.throwIfAborted();
+  const modelRuntime = getModelRegistryRuntime(resolved.modelRegistry);
+  const model = applySecretRefHeaderSentinels(
+    applyLocalNoAuthHeaderOverride(resolvedModel, resolvedAuth),
+    params.cfg,
+  );
+  const providerRuntimeHandle = resolveProviderRuntimePluginHandle({
+    provider: model.provider,
+    modelId: model.id,
+    config: params.cfg,
+    workspaceDir,
+    env: process.env,
+    pluginMetadataSnapshot: context.preparedModelRuntime.metadataSnapshot,
+  });
+  const preparedModel = attachModelProviderRuntimePluginHandle(model, providerRuntimeHandle);
+  const completionTransport =
+    params.transport === "provider-stream"
+      ? undefined
+      : attachModelProviderRuntimePluginHandle(
+          prepareModelForSimpleCompletion({
+            apiRegistry: modelRuntime.apiRegistry,
+            model: preparedModel,
+            cfg: params.cfg,
+            auth: { mode: resolvedAuth.mode, authFlow: resolvedAuth.authFlow },
+            agentId: params.agentId,
+            agentDir: params.agentDir,
+          }),
+          providerRuntimeHandle,
+        );
+  const selectedCredential = resolveSelectedModelCredential({
+    provider: model.provider,
+    profileId: auth.profileId,
+    mode: auth.mode,
+  });
+  const recordServiceTierObservation =
+    params.transport === "provider-stream" &&
+    selectedCredential &&
+    selectedCredential.source !== "harness" &&
+    selectedCredential.requirement === "api-key" &&
+    model.provider === "openai" &&
+    model.api === "openai-responses"
+      ? context.preparedModelRuntime.accountCatalog?.prepareServiceTierObserver({
+          selectedCredential,
+          credential: auth.profileId ? authStore?.profiles[auth.profileId] : undefined,
+        })
+      : undefined;
 
   return {
-    model: applyLocalNoAuthHeaderOverride(resolvedModel, resolvedAuth),
+    model: bindModelLlmRuntime(preparedModel, modelRuntime.llmRuntime, completionTransport),
     auth: resolvedAuth,
+    ...(sourceAuthFingerprint ? { sourceAuthFingerprint } : {}),
+    ...(recordServiceTierObservation ? { recordServiceTierObservation } : {}),
   };
 }
 
-export async function prepareSimpleCompletionModelForAgent(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  agentDir?: string;
-  modelRef?: string;
-  useUtilityModel?: boolean;
-  preferredProfile?: string;
-  allowMissingApiKeyModes?: ReadonlyArray<AllowedMissingApiKeyMode>;
-  allowBundledStaticCatalogFallback?: boolean;
-  useAsyncModelResolution?: boolean;
-  skipAgentDiscovery?: boolean;
-  modelResolver?: typeof resolveModelAsync;
-}): Promise<PreparedSimpleCompletionModelForAgent> {
-  const selection = resolveSimpleCompletionSelectionForAgent({
-    cfg: params.cfg,
-    agentId: params.agentId,
-    agentDir: params.agentDir,
-    modelRef: params.modelRef,
-    useUtilityModel: params.useUtilityModel,
-  });
-  if (!selection) {
-    return {
-      error: `No model configured for agent ${params.agentId}.`,
-    };
+type AcquiredSimpleCompletionModelForAgent =
+  | (Extract<PreparedSimpleCompletionModelForAgent, { model: Model }> &
+      AsyncDisposable & { authProfiles?: SimpleCompletionAuthProfiles })
+  | Extract<PreparedSimpleCompletionModelForAgent, { error: string }>;
+
+export async function acquireSimpleCompletionModelForAgent(
+  params: PrepareSimpleCompletionModelForAgentParams &
+    Pick<SimpleCompletionAcquisitionParams, "profileFailover" | "assertSelectionAllowed">,
+): Promise<AcquiredSimpleCompletionModelForAgent> {
+  return await acquireSimpleCompletionModelWithSelection(params, (manifestPlugins) =>
+    resolveSimpleCompletionSelectionRequest(
+      { ...params, manifestPlugins },
+      manifestPlugins === undefined ? "tentative" : "selected",
+    ),
+  );
+}
+
+type SimpleCompletionAcquisitionParams = Omit<
+  PrepareSimpleCompletionModelForAgentParams,
+  "agentId" | "modelRef" | "useUtilityModel" | "useAsyncModelResolution"
+> & {
+  agentId?: string;
+  profileFailover?: boolean;
+  assertSelectionAllowed?: (selection: AgentSimpleCompletionSelection) => void;
+};
+
+type SimpleCompletionRequestResolver = (
+  manifestPlugins?: PluginMetadataSnapshot,
+) => ReturnType<typeof resolveSimpleCompletionSelectionRequest>;
+
+export async function acquireSimpleCompletionModelWithSelection(
+  params: SimpleCompletionAcquisitionParams,
+  resolveRequest: SimpleCompletionRequestResolver,
+): Promise<AcquiredSimpleCompletionModelForAgent> {
+  return await runOutsidePreparedModelRuntimePluginGenerationScope(() =>
+    runOutsidePluginRuntimeGenerationScope(() =>
+      acquireCommittedSimpleCompletionModel(params, resolveRequest),
+    ),
+  );
+}
+
+async function acquireCommittedSimpleCompletionModel(
+  params: SimpleCompletionAcquisitionParams,
+  resolveRequest: SimpleCompletionRequestResolver,
+): Promise<AcquiredSimpleCompletionModelForAgent> {
+  const blocked = requiredWorkerHelperError(params.cfg);
+  if (blocked) {
+    return blocked;
   }
-  const prepared = await prepareSimpleCompletionModel({
-    cfg: params.cfg,
-    provider: selection.runtimeProvider ?? selection.provider,
-    modelId: selection.modelId,
-    agentDir: selection.agentDir,
-    profileId: selection.profileId,
-    preferredProfile: params.preferredProfile,
-    allowMissingApiKeyModes: params.allowMissingApiKeyModes,
-    ...(params.allowBundledStaticCatalogFallback !== undefined
-      ? { allowBundledStaticCatalogFallback: params.allowBundledStaticCatalogFallback }
-      : {}),
-    useAsyncModelResolution: params.useAsyncModelResolution,
-    skipAgentDiscovery: params.skipAgentDiscovery,
-    modelResolver: params.modelResolver,
-  });
-  if ("error" in prepared) {
+  const agentId = params.agentId ?? resolveDefaultAgentId(params.cfg);
+  const agentDir = params.agentDir?.trim() || resolveAgentDir(params.cfg, agentId);
+  const tentativeRequest = resolveRequest();
+  if (!tentativeRequest) {
+    return { error: `No model configured for agent ${agentId}.` };
+  }
+  const tentativeSelection = tentativeRequest.selection;
+  const workspaceDir = resolveAgentWorkspaceDir(params.cfg, agentId);
+  const resolvePluginIdScope = (
+    selection: Pick<AgentSimpleCompletionSelection, "provider" | "modelId">,
+    shorthandModelId?: string,
+  ) =>
+    createAgentRuntimeMetadataPluginIdScope({
+      config: params.cfg,
+      workspaceDir,
+      selections: [{ provider: selection.provider, modelId: selection.modelId, agentId }],
+      ...(shorthandModelId ? { shorthandModelIds: [shorthandModelId] } : {}),
+    });
+  const pluginIdScope = resolvePluginIdScope(tentativeSelection, tentativeRequest.shorthandModelId);
+  const resolveMetadata = (scope: ReturnType<typeof createAgentRuntimeMetadataPluginIdScope>) =>
+    resolvePluginMetadataSnapshot({
+      config: params.cfg,
+      env: process.env,
+      workspaceDir,
+      pluginIdScope: scope,
+      allowWorkspaceScopedCurrent: true,
+    });
+  let metadataSnapshot = resolveMetadata(pluginIdScope);
+  const resolveSelection = () => {
+    const request = resolveRequest(metadataSnapshot);
+    return request ? { ...request.selection, agentDir } : null;
+  };
+  let selection = resolveSelection();
+  if (!selection) {
+    return { error: `No model configured for agent ${agentId}.` };
+  }
+  if (
+    selection.provider !== tentativeSelection.provider ||
+    selection.modelId !== tentativeSelection.modelId
+  ) {
+    metadataSnapshot = resolveMetadata(resolvePluginIdScope(selection));
+    selection = resolveSelection();
+    if (!selection) {
+      return { error: `No model configured for agent ${agentId}.` };
+    }
+  }
+  params.assertSelectionAllowed?.(selection);
+  const { cfg: config, signal, modelResolver } = params;
+  let releaseRuntime: (() => Promise<void>) | undefined;
+  let setupSettled = false;
+  let callerReleased = true;
+  let releaseCompletion: Promise<void> | undefined;
+  const setupCompletion = createDeferredCore();
+  const releaseWhenUnused = () => {
+    if (setupSettled && callerReleased) {
+      releaseCompletion ??= Promise.resolve().then(() => releaseRuntime?.());
+    }
+    return releaseCompletion;
+  };
+  const acquired = await runWithAsyncWorkResources(async (onAcquired, captureWorkContext) => {
+    onAcquired({
+      release: () => {
+        setupSettled = true;
+        setupCompletion.resolve();
+        return releaseWhenUnused();
+      },
+    });
+    const lease = await acquireAgentRunPreparedModelRuntime(
+      {
+        config,
+        agentId,
+        agentDir,
+        workspaceDir,
+        loadRuntimePlugins: true,
+        runtimePluginPurpose: "isolated-completion",
+        runtimePluginSelections: [
+          { provider: selection.provider, modelId: selection.modelId, agentId },
+        ],
+      },
+      {
+        catalogMode: "static",
+        abortSignal: signal,
+        pluginMetadataSnapshot: metadataSnapshot,
+      },
+    );
+    releaseRuntime = () => lease[Symbol.asyncDispose]();
+    const runPrepared = <T>(run: () => T): T =>
+      lease.run(() => withPluginRuntimeGenerationScope(lease.snapshot, run));
+    const ownModel = (model: Model) =>
+      bindModelCompletionOwner(model, {
+        run: runPrepared,
+        assertCurrent: () => {
+          if (callerReleased) {
+            throw new Error("Prepared completion model has been released");
+          }
+        },
+      });
+    const context = createPreparedSimpleCompletionResolverContext({
+      preparedModelRuntime: lease.snapshot,
+      workspaceDir: lease.snapshot.workspaceDir ?? workspaceDir,
+      modelResolver,
+      selectedModelStores: !modelResolver,
+    });
+    const preparationParams: PrepareSimpleCompletionModelParams = {
+      ...params,
+      agentId,
+      transport: "simple-completion",
+      provider: selection.provider,
+      modelId: selection.modelId,
+      modelIdSource: "selected",
+      agentDir: selection.agentDir,
+      profileId: selection.profileId,
+    };
+    let authProfiles: SimpleCompletionAuthProfiles | undefined;
+    const prepared = await runPrepared(() => {
+      captureWorkContext();
+      return prepareSimpleCompletionModelCore(
+        {
+          ...preparationParams,
+          onAuthProfiles: params.profileFailover
+            ? (store, profileIds) => {
+                authProfiles = {
+                  store,
+                  profileIds,
+                  prepare: async (profileId, assertCurrent) => {
+                    const next = await runPrepared(() =>
+                      prepareSimpleCompletionModelCore(
+                        {
+                          ...preparationParams,
+                          profileId,
+                          preferredProfile: undefined,
+                          bindAuthOwner: true,
+                        },
+                        context,
+                        assertCurrent,
+                      ),
+                    );
+                    return "model" in next ? { ...next, model: ownModel(next.model) } : next;
+                  },
+                };
+              }
+            : undefined,
+        },
+        context,
+      );
+    });
+    signal?.throwIfAborted();
+    if ("error" in prepared) {
+      return prepared;
+    }
+    callerReleased = false;
     return {
       ...prepared,
-      selection,
+      model: ownModel(prepared.model),
+      ...(authProfiles ? { authProfiles } : {}),
+      async [Symbol.asyncDispose]() {
+        callerReleased = true;
+        await setupCompletion.promise;
+        await releaseWhenUnused();
+      },
     };
-  }
-  return {
-    selection,
-    model: prepared.model,
-    auth: prepared.auth,
-  };
-}
-
-export async function completeWithPreparedSimpleCompletionModel(params: {
-  model: Model;
-  auth: ResolvedProviderAuth;
-  context: Parameters<typeof completeSimple>[1];
-  cfg?: OpenClawConfig;
-  options?: SimpleCompletionModelOptions;
-}): Promise<AssistantMessage> {
-  const completionModel = prepareModelForSimpleCompletion({ model: params.model, cfg: params.cfg });
-  const { reasoning: rawReasoning, ...options } = params.options ?? {};
-  const reasoning = normalizeSimpleCompletionReasoning(rawReasoning, completionModel);
-  return await completeSimple(completionModel, params.context, {
-    ...options,
-    ...(reasoning ? { reasoning } : {}),
-    apiKey: params.auth.apiKey,
   });
+  return { ...acquired, selection };
 }
 
-function normalizeSimpleCompletionReasoning(
-  reasoning: SimpleCompletionModelOptions["reasoning"],
-  model: Model,
-): SimpleCompletionThinkingLevel | undefined {
-  switch (reasoning) {
-    case undefined:
-    case "off":
-      return undefined;
-    case "adaptive":
-      return "medium";
-    case "max":
-      return isOpenAIProvider(model.provider) && supportsOpenAIReasoningEffort(model, "max")
-        ? "max"
-        : "xhigh";
-    default:
-      return reasoning;
-  }
-}
+export { completeWithPreparedSimpleCompletionModel } from "./simple-completion-execution.js";

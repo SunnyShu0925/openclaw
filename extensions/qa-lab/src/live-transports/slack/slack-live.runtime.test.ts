@@ -1,920 +1,699 @@
-// Qa Lab tests cover slack live plugin behavior.
-import fs from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { QA_EVIDENCE_FILENAME, QA_EVIDENCE_SUMMARY_KIND } from "../../evidence-summary.js";
-import { testing, runSlackQaLive } from "./slack-live.runtime.js";
+import assert from "node:assert/strict";
+import { sanitizeAssistantVisibleText } from "openclaw/plugin-sdk/text-chunking";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { testing as adapterTesting } from "./adapter.runtime.js";
+import { quiesceCodexApprovalAgentRun } from "./slack-live.codex-approval.js";
+import {
+  buildSlackQaConfig,
+  parseSlackQaCredentialPayload,
+  resolveSlackQaRuntimeEnv,
+} from "./slack-live.config.js";
+import {
+  type SlackObservedMessage,
+  SLACK_QA_NATIVE_CHART,
+  SLACK_QA_NATIVE_TABLE,
+  assertSlackCodexApprovalModelSupported,
+} from "./slack-live.contracts.js";
+import {
+  observeSlackScenarioMessages,
+  waitForSlackNoReply,
+} from "./slack-live.message-observations.js";
+import { runSlackTableInvalidBlocksFallbackScenario } from "./slack-live.observations.js";
+import { findScenario } from "./slack-live.scenario.test-helpers.js";
+import { loadSlackQaRuntime } from "./slack-plugin.runtime.js";
+
+vi.mock("./slack-plugin.runtime.js", async () => {
+  const runtime = await import("@openclaw/slack/test-api.js");
+  return { loadSlackQaRuntime: () => runtime };
+});
+
+function configFixture(
+  base: Parameters<typeof buildSlackQaConfig>[0],
+  params: Partial<Parameters<typeof buildSlackQaConfig>[1]> = {},
+) {
+  return buildSlackQaConfig(base, {
+    channelId: "C123456789",
+    driverBotUserId: "U999999999",
+    sutAccountId: "sut",
+    sutAppToken: "xapp-sut",
+    sutBotToken: "xoxb-sut",
+    ...params,
+  });
+}
+
+function messageRun(id: string, sutUserId = "U999999999") {
+  const run = findScenario([id])[0]?.buildRun(sutUserId);
+  assert(run && "input" in run, `expected Slack message scenario: ${id}`);
+  return run;
+}
+
+function replyRun(id: string, sutUserId = "U999999999") {
+  const run = messageRun(id, sutUserId);
+  assert(run.afterReply, `missing Slack reply verifier: ${id}`);
+  return { ...run, afterReply: run.afterReply };
+}
+
+function slackMessage(text: string, ts: string, blockText?: string[]) {
+  return { channelId: "C123456789", text, ts, ...(blockText ? { blockText } : {}) };
+}
+function slackRead(text: string, ts: string, user = "U999999999") {
+  return { text, ts, user };
+}
+function contains(text: string | undefined, ...parts: string[]) {
+  for (const part of parts) {
+    expect(text).toContain(part);
+  }
+}
+function readContext(conversations: Record<string, unknown>) {
+  return { ...context, sutReadClient: { conversations } } as never;
+}
+function scenarioConfig(id: string, base: Parameters<typeof configFixture>[0] = {}) {
+  return configFixture(base, { overrides: findScenario([`slack-${id}`])[0]?.configOverrides });
+}
+
+const observationContext = {
+  channelId: "C123456789",
+  matchText: "FINAL_MARKER",
+  sentTs: "1",
+  sutIdentity: { userId: "U999999999" },
+  observationScenarioId: "slack-mention-gating",
+};
+function runFallback(
+  postMessage: (payload: Record<string, unknown>) => Promise<unknown>,
+  history: () => Promise<unknown>,
+) {
+  return runSlackTableInvalidBlocksFallbackScenario({
+    ...observationContext,
+    cfg: configFixture({}, { driverBotUserId: "U111111111" }),
+    sutAccountId: "sut",
+    timeoutMs: 0,
+    sutWriteClient: { chat: { postMessage } } as never,
+    sutReadClient: { conversations: { history } } as never,
+  });
+}
+
+beforeAll(() => loadSlackQaRuntime().preloadSlackActions());
+afterEach(() => vi.useRealTimers());
 
 describe("Slack live QA runtime helpers", () => {
-  beforeEach(() => {
-    vi.useRealTimers();
+  function progress(suffix: string, sutUserId = "U999999999") {
+    const run = messageRun(`slack-progress-commentary-${suffix}`, sutUserId);
+    const marker = (name: string) => {
+      const value = run.input.match(new RegExp(`SLACK-QA-${name}-[0-9A-F]{8}`, "u"))?.[0];
+      assert(value, `missing Slack ${name} marker`);
+      return value;
+    };
+    const commentary = marker("COMMENTARY");
+    const tool = marker("TOOL");
+    const output = marker("OUTPUT");
+    const final = marker("COMMENTARY-DONE");
+    const verifyObserved = run.verifyObserved;
+    assert(verifyObserved, "missing Slack progress verifier");
+    const verify = (messages: SlackObservedMessage[], text = final) =>
+      verifyObserved({
+        finalMessage: { text, ts: "final" },
+        messages: [...messages, slackMessage(final, "final")],
+      });
+    const check = (...args: Parameters<typeof verify>) => expect(() => verify(...args));
+    return {
+      run,
+      commentary,
+      tool,
+      output,
+      final,
+      verifyObserved,
+      verify,
+      check,
+      tools: (...messages: Array<string | [string, string]>) =>
+        check([
+          slackMessage(`💬 ${commentary}`, "commentary"),
+          ...messages.map((message) =>
+            typeof message === "string" ? slackMessage(message, "tool") : slackMessage(...message),
+          ),
+        ]),
+    };
+  }
+
+  it("converts Slack rate-limit retry seconds for the observer backoff", () => {
+    expect(adapterTesting.resolveSlackRateLimitDelayMs({ retryAfter: 10 })).toBe(10_000);
+    expect(adapterTesting.resolveSlackRateLimitDelayMs({ retryAfter: 0 })).toBeUndefined();
+    expect(
+      adapterTesting.resolveSlackRateLimitDelayMs(new Error("network failed")),
+    ).toBeUndefined();
   });
 
-  it("resolves env credential payloads", () => {
-    expect(
-      testing.resolveSlackQaRuntimeEnv({
-        OPENCLAW_QA_SLACK_CHANNEL_ID: "C123456789",
-        OPENCLAW_QA_SLACK_DRIVER_BOT_TOKEN: "xoxb-driver",
-        OPENCLAW_QA_SLACK_SUT_BOT_TOKEN: "xoxb-sut",
-        OPENCLAW_QA_SLACK_SUT_APP_TOKEN: "xapp-sut",
-      }),
-    ).toEqual({
+  it("normalizes credentials from env and Convex and rejects malformed channel ids", () => {
+    const credentials = {
       channelId: "C123456789",
       driverBotToken: "xoxb-driver",
       sutBotToken: "xoxb-sut",
       sutAppToken: "xapp-sut",
-    });
-  });
-
-  it("rejects malformed Slack channel ids", () => {
+    };
+    const env = {
+      OPENCLAW_QA_SLACK_CHANNEL_ID: credentials.channelId,
+      OPENCLAW_QA_SLACK_DRIVER_BOT_TOKEN: credentials.driverBotToken,
+      OPENCLAW_QA_SLACK_SUT_BOT_TOKEN: credentials.sutBotToken,
+      OPENCLAW_QA_SLACK_SUT_APP_TOKEN: credentials.sutAppToken,
+    };
+    expect(resolveSlackQaRuntimeEnv(env)).toEqual(credentials);
+    expect(parseSlackQaCredentialPayload(credentials)).toEqual(credentials);
     expect(() =>
-      testing.resolveSlackQaRuntimeEnv({
-        OPENCLAW_QA_SLACK_CHANNEL_ID: "qa-channel",
-        OPENCLAW_QA_SLACK_DRIVER_BOT_TOKEN: "xoxb-driver",
-        OPENCLAW_QA_SLACK_SUT_BOT_TOKEN: "xoxb-sut",
-        OPENCLAW_QA_SLACK_SUT_APP_TOKEN: "xapp-sut",
-      }),
+      resolveSlackQaRuntimeEnv({ ...env, OPENCLAW_QA_SLACK_CHANNEL_ID: "qa-channel" }),
     ).toThrow("OPENCLAW_QA_SLACK channelId must be a Slack id like C123 or U123.");
   });
 
-  it("canonicalizes the SUT account before config and approval routing", () => {
-    expect(testing.resolveSlackQaSutAccountId(" QA-SUT ")).toBe("qa-sut");
-    expect(testing.resolveSlackQaSutAccountId()).toBe("sut");
-  });
-
-  it("parses Convex credential payloads", () => {
-    expect(
-      testing.parseSlackQaCredentialPayload({
-        channelId: "C123456789",
-        driverBotToken: "xoxb-driver",
-        sutBotToken: "xoxb-sut",
-        sutAppToken: "xapp-sut",
-      }),
-    ).toEqual({
-      channelId: "C123456789",
-      driverBotToken: "xoxb-driver",
-      sutBotToken: "xoxb-sut",
-      sutAppToken: "xapp-sut",
+  it("surfaces MPIM cleanup failures and retains ownership for a retry", async () => {
+    expect(scenarioConfig("mpim-app-mention-dedupe").channels?.slack?.accounts?.sut).toMatchObject({
+      dm: { enabled: true, groupEnabled: true },
+      replyToMode: "all",
+      streaming: { mode: "off" },
     });
+    const run = messageRun("slack-mpim-app-mention-dedupe", "U_SUT");
+    const close = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("close failed"))
+      .mockRejectedValueOnce(new Error("close failed again"))
+      .mockResolvedValueOnce({});
+    const context = {
+      channelId: "C_QA",
+      driverClient: { auth: { test: vi.fn(async () => ({ user_id: "U_DRIVER" })) } },
+      sutIdentity: { userId: "U_SUT" },
+      sutReadClient: {
+        conversations: {
+          close,
+          info: async () => {
+            throw new Error("metadata unavailable");
+          },
+          members: async () => ({ members: ["U_DRIVER", "U_SUT", "U_HUMAN"] }),
+          open: async () => ({ channel: { id: "C_MPIM" } }),
+        },
+        users: { info: async () => ({ user: { id: "U_HUMAN" } }) },
+      },
+    } as never;
+
+    await expect(run.beforeRun?.(context)).rejects.toThrow("metadata unavailable");
+    await expect(run.cleanup?.(context)).rejects.toThrow("close failed again");
+    await expect(run.cleanup?.(context)).resolves.toBeUndefined();
+
+    expect(close.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ channel: "C_MPIM" }]));
   });
 
-  it("reports live transport standard scenario coverage", () => {
-    expect(testing.SLACK_QA_STANDARD_SCENARIO_IDS).toEqual([
-      "canary",
-      "mention-gating",
-      "allowlist-block",
-      "top-level-reply-shape",
-      "restart-resume",
-      "thread-follow-up",
-      "thread-isolation",
-    ]);
-  });
-
-  it("selects Slack scenarios by id", () => {
-    expect(testing.findScenario(["slack-canary"]).map((scenario) => scenario.id)).toEqual([
-      "slack-canary",
-    ]);
-  });
-
-  it("selects opt-in native scenarios by id without changing standard scenario coverage", () => {
-    expect(
-      testing
-        .findScenario([
-          "slack-reaction-glyph-native",
-          "slack-approval-exec-native",
-          "slack-approval-plugin-native",
-          "slack-codex-approval-exec-native",
-          "slack-codex-approval-plugin-native",
-        ])
-        .map((scenario) => scenario.id),
-    ).toEqual([
-      "slack-reaction-glyph-native",
-      "slack-approval-exec-native",
-      "slack-approval-plugin-native",
-      "slack-codex-approval-exec-native",
-      "slack-codex-approval-plugin-native",
-    ]);
-    expect(testing.SLACK_QA_STANDARD_SCENARIO_IDS).not.toContain("slack-approval-exec-native");
-    expect(testing.SLACK_QA_STANDARD_SCENARIO_IDS).not.toContain("slack-reaction-glyph-native");
-    expect(testing.SLACK_QA_STANDARD_SCENARIO_IDS).not.toContain(
-      "slack-codex-approval-exec-native",
+  it("sends an MPIM recall only for a valid threaded seed, without leaking its nonce", async () => {
+    const run = replyRun("slack-mpim-app-mention-dedupe", "U_SUT");
+    const seed = /SLACK_QA_MPIM_SEED_[A-Z0-9]+/u.exec(run.input)?.[0];
+    assert(seed, "missing Slack MPIM seed marker");
+    const recall = seed.replace("SEED", "RECALL");
+    const postMessage = vi.fn(async (_request: { text?: string }) => ({
+      channel: "C_MPIM",
+      ts: "2.000000",
+    }));
+    const reply = { thread_ts: "1.000000", ts: "1.500000", user: "U_SUT" };
+    const context = {
+      channelId: "C_MPIM",
+      sentTs: "1.000000",
+      sutIdentity: { botId: "B_SUT", userId: "U_SUT" },
+      driverClient: { chat: { postMessage } },
+      sutReadClient: {
+        conversations: {
+          history: async () => ({ messages: [] }),
+          replies: async () => ({
+            messages: [{ ...reply, bot_id: "B_SUT", text: `${recall}_TESTNONCE`, ts: "3.000000" }],
+          }),
+        },
+      },
+    } as never;
+    await expect(run.afterReply(reply, context)).rejects.toThrow(
+      "MPIM seed reply did not contain the provider-generated bot nonce",
     );
+    await expect(
+      run.afterReply({ ...reply, text: `${seed}_BOT_TESTNONCE`, thread_ts: undefined }, context),
+    ).rejects.toThrow("MPIM seed reply escaped the native Slack thread");
+    expect(postMessage).not.toHaveBeenCalled();
+    await expect(
+      run.afterReply({ ...reply, text: `${seed}_BOT_TESTNONCE` }, context),
+    ).resolves.toContain("recovered the prior bot reply");
+    expect(postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ channel: "C_MPIM", thread_ts: "1.000000" }),
+    );
+    const text = postMessage.mock.calls[0]?.[0]?.text;
+    contains(text, `previous reply beginning with ${seed}_BOT_`, `exact format: ${recall}_<NONCE>`);
+    expect(text).not.toContain("TESTNONCE");
   });
 
   it("accepts only Codex harness providers for Codex approval scenarios", () => {
-    expect(() => testing.assertSlackCodexApprovalModelSupported("openai/gpt-5.5")).not.toThrow();
-    expect(() => testing.assertSlackCodexApprovalModelSupported("codex/gpt-5.5")).not.toThrow();
-    expect(() =>
-      testing.assertSlackCodexApprovalModelSupported("anthropic/claude-sonnet-4-6"),
-    ).toThrow(
+    expect(() => assertSlackCodexApprovalModelSupported("openai/gpt-5.6-luna")).not.toThrow();
+    expect(() => assertSlackCodexApprovalModelSupported("codex/gpt-5.6-luna")).not.toThrow();
+    expect(() => assertSlackCodexApprovalModelSupported("anthropic/claude-sonnet-4-6")).toThrow(
       'Slack Codex approval scenarios require an openai/* or codex/* model; received "anthropic/claude-sonnet-4-6".',
     );
   });
 
-  it("rejects an incompatible Codex approval model before credential acquisition", async () => {
-    const outputDir = await fs.mkdtemp(path.join(tmpdir(), "openclaw-slack-codex-model-"));
-    await expect(
-      runSlackQaLive({
-        credentialSource: "convex",
-        outputDir,
-        primaryModel: "anthropic/claude-sonnet-4-6",
-        scenarioIds: ["slack-codex-approval-exec-native"],
-      }),
-    ).rejects.toThrow(
-      'Slack Codex approval scenarios require an openai/* or codex/* model; received "anthropic/claude-sonnet-4-6".',
-    );
-  });
-
-  it("enables Slack native exec and plugin approval delivery for approval scenarios", () => {
-    const cfg = testing.buildSlackQaConfig(
+  it("configures native approval forwarding and the guardian runtime", () => {
+    const cfg = configFixture(
       {},
       {
-        channelId: "C123456789",
-        driverBotUserId: "U999999999",
-        overrides: {
-          approvals: {
-            exec: true,
-            plugin: true,
-            target: "channel",
-          },
-        },
-        sutAccountId: "sut",
-        sutAppToken: "xapp-sut",
-        sutBotToken: "xoxb-sut",
+        overrides: findScenario(["slack-codex-approval-exec-native"])[0]?.configOverrides,
+        primaryModel: "openai/gpt-5.6-luna",
       },
     );
-
-    expect(cfg.approvals?.exec).toEqual({ enabled: true, mode: "session" });
-    expect(cfg.approvals?.plugin).toEqual({ enabled: true, mode: "session" });
-    const account = cfg.channels?.slack?.accounts?.sut;
-    expect(account?.allowFrom).toEqual(["U999999999"]);
-    expect(account?.execApprovals).toEqual({
-      enabled: true,
-      approvers: ["U999999999"],
-      target: "channel",
-    });
-    expect(account?.channels?.C123456789?.users).toEqual(["U999999999"]);
-  });
-
-  it("enables Codex guardian runtime and native plugin approval delivery for Codex approval scenarios", () => {
-    const cfg = testing.buildSlackQaConfig(
-      {
-        agents: {
-          defaults: {},
-          list: [
-            {
-              id: "qa",
-              model: { primary: "openai/gpt-5.5" },
-            },
-          ],
-        },
-      },
-      {
-        channelId: "C123456789",
-        driverBotUserId: "U999999999",
-        overrides: {
-          approvals: {
-            exec: true,
-            plugin: true,
-            target: "channel",
-          },
-          codexApproval: true,
-        },
-        primaryModel: "openai/gpt-5.5",
-        sutAccountId: "sut",
-        sutAppToken: "xapp-sut",
-        sutBotToken: "xoxb-sut",
-      },
-    );
-
     expect(cfg.plugins?.allow).toEqual(["slack", "codex"]);
     expect(cfg.plugins?.entries?.codex).toEqual({
       enabled: true,
-      config: {
-        appServer: {
-          mode: "guardian",
-        },
-      },
+      config: { appServer: { mode: "guardian" } },
     });
     expect(cfg.tools?.exec?.mode).toBe("ask");
-    expect(cfg.agents?.defaults?.models?.["openai/gpt-5.5"]?.agentRuntime).toEqual({
+    expect(cfg.agents?.defaults?.models?.["openai/gpt-5.6-luna"]?.agentRuntime).toEqual({
       id: "codex",
     });
-    expect(cfg.approvals?.plugin).toEqual({ enabled: true, mode: "session" });
-    expect(cfg.channels?.slack?.accounts?.sut?.execApprovals).toEqual({
-      enabled: true,
-      approvers: ["U999999999"],
-      target: "channel",
+    expect(cfg.channels?.slack?.accounts?.sut).toMatchObject({
+      allowFrom: ["U999999999"],
+      execApprovals: { enabled: true, approvers: ["U999999999"], target: "channel" },
+      channels: { C123456789: { users: ["U999999999"] } },
     });
   });
 
-  it("overrides both owner and channel allowlists for block scenarios", () => {
-    const cfg = testing.buildSlackQaConfig(
-      {},
-      {
-        channelId: "C123456789",
-        driverBotUserId: "U999999999",
-        overrides: {
-          allowFrom: ["U_NEVER_ALLOWED"],
-          users: ["U_NEVER_ALLOWED"],
-        },
-        sutAccountId: "sut",
-        sutAppToken: "xapp-sut",
-        sutBotToken: "xoxb-sut",
-      },
-    );
-
-    const account = cfg.channels?.slack?.accounts?.sut;
-    expect(account?.allowFrom).toEqual(["U_NEVER_ALLOWED"]);
-    expect(account?.channels?.C123456789?.users).toEqual(["U_NEVER_ALLOWED"]);
-  });
-
-  it("extracts Slack native approval button values from blocks", () => {
-    expect(
-      testing.collectSlackActionValues([
-        {
-          type: "actions",
-          elements: [
-            {
-              type: "button",
-              text: { type: "plain_text", text: "Allow Once" },
-              value: "/approve plugin:abc allow-once",
-            },
-          ],
-        },
-      ]),
-    ).toEqual(["/approve plugin:abc allow-once"]);
-  });
-
-  it("extracts plugin approval ids from native Slack approval action values", () => {
-    expect(
-      testing.extractSlackNativeApprovalId({
-        actionValues: ["/approve plugin:abc123 allow-once", "/approve plugin:abc123 deny"],
-        decision: "allow-once",
-      }),
-    ).toBe("plugin:abc123");
-  });
-
-  it("builds Codex approval instructions for command and file-change routes", () => {
-    expect(
-      testing.buildCodexApprovalInstruction({
-        appServerMethod: "item/commandExecution/requestApproval",
-        token: "SLACK_QA_CODEX_EXEC_APPROVAL_ABC123",
-      }),
-    ).toContain("Use the shell tool exactly once");
-    expect(
-      testing.buildCodexApprovalInstruction({
-        appServerMethod: "item/fileChange/requestApproval",
-        token: "SLACK_QA_CODEX_FILE_APPROVAL_ABC123",
-      }),
-    ).toContain("Do not ask for approval in chat");
-    expect(testing.resolveCodexFileApprovalTargetPath("MARKER")).toMatch(
-      /\.openclaw-qa-codex-file-approval-marker\.txt$/u,
-    );
-  });
-
-  it("instructs the live reaction scenario to preserve the exact emoji glyph", () => {
-    const scenario = testing.findScenario(["slack-reaction-glyph-native"])[0];
-    const run = scenario?.buildRun("U999999999");
-
-    expect(run).toMatchObject({ expectReply: true });
-    expect(run && "input" in run ? run.input : "").toContain('emoji to exactly "✅"');
-    expect(run && "input" in run ? run.input : "").toContain("Do not substitute a shortcode");
-  });
-
-  it("enables the message tool for the live reaction scenario", () => {
-    const scenario = testing.findScenario(["slack-reaction-glyph-native"])[0];
-    const cfg = testing.buildSlackQaConfig(
-      {},
-      {
-        channelId: "C123456789",
-        driverBotUserId: "U999999999",
-        overrides: scenario?.configOverrides,
-        sutAccountId: "sut",
-        sutAppToken: "xapp-sut",
-        sutBotToken: "xoxb-sut",
-      },
-    );
-
-    expect(cfg.tools?.alsoAllow).toContain("message");
-  });
-
-  it("adds the message tool to an explicit allowlist without mixing tool policies", () => {
-    const scenario = testing.findScenario(["slack-reaction-glyph-native"])[0];
-    const cfg = testing.buildSlackQaConfig(
-      { tools: { allow: ["read"] } },
-      {
-        channelId: "C123456789",
-        driverBotUserId: "U999999999",
-        overrides: scenario?.configOverrides,
-        sutAccountId: "sut",
-        sutAppToken: "xapp-sut",
-        sutBotToken: "xoxb-sut",
-      },
-    );
-
-    expect(cfg.tools?.allow).toEqual(["read", "message"]);
-    expect(cfg.tools?.alsoAllow).toBeUndefined();
-  });
-
-  it("preserves an empty allowlist as allow-all when enabling the message tool", () => {
-    const scenario = testing.findScenario(["slack-reaction-glyph-native"])[0];
-    const cfg = testing.buildSlackQaConfig(
-      { tools: { allow: [] } },
-      {
-        channelId: "C123456789",
-        driverBotUserId: "U999999999",
-        overrides: scenario?.configOverrides,
-        sutAccountId: "sut",
-        sutAppToken: "xapp-sut",
-        sutBotToken: "xoxb-sut",
-      },
-    );
-
-    expect(cfg.tools?.allow).toEqual([]);
-    expect(cfg.tools?.alsoAllow).toEqual(["message"]);
-  });
-
-  it("requires the SUT-owned normalized Slack reaction", async () => {
-    const get = vi.fn(async () => ({
-      message: {
-        reactions: [{ count: 1, name: "white_check_mark", users: ["U999999999"] }],
-      },
-    }));
-
-    await expect(
-      testing.waitForSlackReaction({
-        channelId: "C123456789",
-        client: { reactions: { get } } as never,
-        expectedReactionName: "white_check_mark",
-        messageId: "123.456",
-        sutUserId: "U999999999",
-        timeoutMs: 0,
-      }),
-    ).resolves.toMatchObject({ name: "white_check_mark" });
-    expect(get).toHaveBeenCalledWith({
-      channel: "C123456789",
-      full: true,
-      timestamp: "123.456",
-    });
-  });
-
-  it("reads the accepted asynchronous Gateway agent run id", () => {
-    expect(
-      testing.readAcceptedAgentRunId({
-        runId: "run-123",
-        status: "accepted",
-      }),
-    ).toBe("run-123");
-    expect(() =>
-      testing.readAcceptedAgentRunId({
-        runId: "run-123",
-        status: "started",
-      }),
-    ).toThrow("instead of accepted");
-  });
-
-  it("requires the Codex command transcript to prove the approved operation", () => {
-    const run = {
-      approvalKind: "plugin" as const,
-      appServerMethod: "item/commandExecution/requestApproval" as const,
-      decision: "allow-once" as const,
-      kind: "codex-approval" as const,
-      token: "SLACK_QA_CODEX_EXEC_APPROVAL_ABC123",
-    };
-    expect(() =>
-      testing.assertCodexApprovalTranscriptSucceeded(
-        [
-          {
-            role: "toolResult",
-            isError: false,
-            content: [
-              {
-                type: "toolResult",
-                content: "SLACK_QA_CODEX_EXEC_APPROVAL_ABC123",
-              },
-            ],
-          },
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "SLACK_QA_CODEX_EXEC_APPROVAL_ABC123" }],
-          },
-        ],
-        run,
-      ),
-    ).not.toThrow();
-    expect(() =>
-      testing.assertCodexApprovalTranscriptSucceeded(
-        [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "SLACK_QA_CODEX_EXEC_APPROVAL_ABC123" }],
-          },
-        ],
-        run,
-      ),
-    ).toThrow("Codex command result did not contain marker");
-  });
-
-  it("aborts, awaits terminal cleanup, and stops the gateway process tree before cleanup", async () => {
+  it("requires a complete disabled-channel warning after the captured log cursor", async () => {
+    const run = messageRun("slack-channel-disabled-warning");
     const call = vi
       .fn()
-      .mockResolvedValueOnce({ aborted: true, runIds: ["run-123"] })
-      .mockResolvedValueOnce({ endedAt: 123, runId: "run-123", status: "ok" });
-    const stopGateway = vi.fn();
-
-    await testing.quiesceCodexApprovalAgentRun({
-      context: { gateway: { call } } as never,
-      preserveDebugArtifacts: false,
-      runId: "run-123",
-      sessionKey: "agent:qa:approval",
-      stopGateway,
-    });
-
-    expect(call).toHaveBeenNthCalledWith(
-      1,
-      "chat.abort",
-      { runId: "run-123", sessionKey: "agent:qa:approval" },
-      { timeoutMs: 10_000 },
+      .mockResolvedValueOnce({ cursor: 12 })
+      .mockResolvedValueOnce({
+        lines: ["Slack channel denied by configuration channel_not_allowed channel_disabled"],
+      })
+      .mockResolvedValueOnce({
+        lines: ["Slack channel denied by configuration channel_not_allowed", "channel_disabled"],
+      });
+    const context = { gateway: { call } } as never;
+    await run.beforeRun?.(context);
+    await expect(run.afterNoReply?.(context)).resolves.toBe(
+      "structured disabled-channel warning observed",
     );
-    expect(call).toHaveBeenNthCalledWith(
-      2,
-      "agent.wait",
-      { runId: "run-123", timeoutMs: 10_000 },
-      { timeoutMs: 15_000 },
+    expect(call.mock.calls[1]?.slice(0, 2)).toEqual([
+      "logs.tail",
+      expect.objectContaining({ cursor: 12 }),
+    ]);
+    await expect(run.afterNoReply?.(context)).rejects.toThrow(
+      "did not emit the structured warning",
     );
-    expect(stopGateway).toHaveBeenCalledWith(false);
   });
 
-  it("preserves debug artifacts when abort and terminal acknowledgements fail", async () => {
+  it.each([
+    ["true", true, false, "off"],
+    ["false", false, false, "off"],
+    ["omitted", undefined, true, "off"],
+    ["verbose-dedupe", true, false, "on"],
+    ["verbose-full", true, false, "full"],
+  ] as const)(
+    "configures and verifies %s progress from history and captured writes",
+    (suffix, enabled, toolProgress, verboseDefault) => {
+      const cfg = scenarioConfig(`progress-commentary-${suffix}`, {
+        agents: {
+          defaults: { verboseDefault: "off" },
+          entries: { qa: { identity: { name: "C-3PO QA" } } },
+        },
+      });
+      const streaming = cfg.channels?.slack?.accounts?.sut?.streaming;
+      expect(streaming).toMatchObject({
+        nativeTransport: false,
+        progress: { commandText: "raw", toolProgress },
+      });
+      expect(cfg.agents?.defaults?.verboseDefault).toBe(verboseDefault);
+      expect(cfg.agents?.entries?.qa?.identity).toBeUndefined();
+      if (enabled === undefined) {
+        expect(streaming?.progress).toMatchObject({ style: "compact" });
+        expect(Object.hasOwn(streaming?.progress ?? {}, "commentary")).toBe(false);
+      } else {
+        expect(streaming?.progress?.commentary).toBe(enabled);
+      }
+      const { commentary, tool, output, run, verify } = progress(suffix);
+      expect(run.input).toContain(
+        `printf '%s' '${tool}' >/dev/null; sleep 5; printf '%s\\n' '${output}'`,
+      );
+      const messages = [
+        suffix === "true"
+          ? slackMessage("Working…", "1", [`• *Commentary* — _${commentary}_`])
+          : slackMessage(commentary, "1"),
+      ];
+      const extra = {
+        omitted: slackMessage(commentary, "1", ["• *Exec* — sleep 5"]),
+        "verbose-dedupe": slackMessage("Exec", "1.5"),
+        "verbose-full": slackMessage(`Exec\n\`\`\`\n${output}\n\`\`\``, "1.5"),
+      };
+      if (suffix === "omitted" || suffix === "verbose-dedupe" || suffix === "verbose-full") {
+        messages.push(extra[suffix]);
+      }
+      expect(verify(messages)).toContain("verified");
+      if (suffix === "omitted") {
+        for (const row of ["Exec — sleep 5", "Run — `sleep 5`"]) {
+          messages[1] = slackMessage(commentary, "1", [row]);
+          expect(verify(messages)).toContain("verified");
+        }
+      }
+    },
+  );
+
+  it("recognizes exact commentary rows within Slack progress cards", () => {
+    const { commentary: c, check } = progress("true");
+    check([slackMessage(`_${c}_`, "commentary")]).not.toThrow();
+    check([
+      slackMessage("Working…", "commentary", [
+        `✅ *Working*`,
+        `• *Commentary* — _${c}_\n• *Commentary* — _another note_`,
+      ]),
+    ]).not.toThrow();
+    for (const message of [
+      slackMessage(`💬 ${c} extra prose`, "commentary"),
+      slackMessage("Working…", "commentary", [`• *Commentary* — _${c} extra prose_`]),
+    ]) {
+      check([message]).toThrow("expected commentary in the Slack progress commentary lane");
+    }
+  });
+
+  it("rejects commentary when false and mismatched tool progress", () => {
+    const headline = progress("false");
+    headline
+      .check([slackMessage(`💬 ${headline.commentary}`, "commentary")])
+      .toThrow("status headline");
+    const lane = progress("true");
+    for (const text of [lane.tool, lane.output, "Exec", "run sleep → print text"]) {
+      lane.tools(text).toThrow("tool progress to stay out");
+    }
+    const draft = progress("omitted");
+    draft
+      .check([slackMessage(draft.commentary, "commentary")])
+      .toThrow("tool progress on the draft");
+    lane
+      .check(
+        [slackMessage(`💬 ${lane.commentary} ${lane.final}`, "final")],
+        `${lane.commentary} ${lane.final}`,
+      )
+      .toThrow("only the final marker");
+  });
+
+  it("rejects OUTPUT disclosure in the final edit of verbose-on progress", () => {
+    const p = progress("verbose-dedupe");
+    p.tools([`${p.output} ${p.final}`, "final"]).toThrow(
+      "command details and output must stay hidden in verbose-on progress",
+    );
+  });
+
+  it("requires full tool output rather than echoed command metadata", () => {
+    const p = progress("verbose-full");
+    p.tools(`Exec: ${p.output}`).toThrow("expected exact tool output");
+    const summary = `\`sleep 5; printf '%s\\\\n' '${p.output}' # ${p.tool}\``;
+    const delivered = sanitizeAssistantVisibleText(`${summary}\n\`\`\`txt\n${p.output}\n\`\`\``);
+    p.tools(delivered).not.toThrow();
+    p.tools([`Exec\n${p.output}`, "tool-1"], [`Exec\n${p.output}`, "tool-2"]).toThrow(
+      "expected exact tool output in one standalone verbose message",
+    );
+    const start = "run sleep → print text";
+    p.tools([start, "summary"], `${start}\n${p.output}`).not.toThrow();
+    p.tools([start, "summary-1"], [start, "summary-2"], `${start}\n${p.output}`).toThrow(
+      "expected exact tool output in one standalone verbose message and at most one summary",
+    );
+    p.tools("Exec", `Exec\n\`\`\`\n${p.output}\n\`\`\``).not.toThrow();
+  });
+
+  it("rejects verbose-on tool details without protocol markers", () => {
+    const p = progress("verbose-dedupe");
+    p.tools("Exec", "run sleep → print text").toThrow(
+      "command details and output must stay hidden in verbose-on progress",
+    );
+  });
+
+  it("requires a standalone identity for the safe verbose summary", () => {
+    const p = progress("verbose-dedupe");
+    for (const ts of [undefined, "commentary", "final"]) {
+      p.check([
+        slackMessage(`💬 ${p.commentary}`, "commentary"),
+        ...(ts ? [slackMessage("Exec", ts)] : []),
+      ]).toThrow("standalone verbose message");
+    }
+  });
+
+  it("bounds presentation facts and redacts Slack text, identities and command details", () => {
+    const { run, commentary, verifyObserved } = progress("true", "U_SUT");
+    const presentations = [
+      ["", ""],
+      ["**", "**"],
+      ["_", "_"],
+      ["\\_", "\\_"],
+      ["`", "`"],
+      ["> ", ""],
+      ["• ", ""],
+      [":speech_balloon: ", ""],
+    ];
+    const privateText = "private-observation-sentinel";
+    let failure = "";
+    try {
+      verifyObserved({
+        finalMessage: { text: run.matchText, ts: "final" },
+        messages: [
+          ...Array.from({ length: 40 }, (_, index) => {
+            const [prefix, suffix] = presentations[index % presentations.length]!;
+            return slackMessage(
+              `${prefix}${commentary}${suffix}\n${privateText}`,
+              `private-identity-${index}`,
+              [`• *Commentary* — _${commentary}_\n_${commentary}_`, privateText.repeat(1_000)],
+            );
+          }),
+          slackMessage("`sleep 5`", "private-tool-identity"),
+        ],
+      });
+    } catch (error) {
+      failure = String(error);
+    }
+    expect(failure).toContain("exactly one Slack message identity containing commentary");
+    const facts = JSON.parse(failure.split("presentation=")[1] ?? "[]");
+    expect(facts).toHaveLength(16);
+    expect(failure).not.toContain(privateText);
+    expect(failure).not.toContain("private-identity");
+    expect(failure).not.toContain("private-tool-identity");
+    expect(failure).not.toContain(commentary);
+    expect(failure).not.toContain("sleep 5");
+    expect(failure.length).toBeLessThan(4_000);
+  });
+
+  it("settles channel and thread observations after the final reply", async () => {
+    vi.useFakeTimers();
+    let historyCalls = 0;
+    const observedMessages: Array<{ text: string }> = [];
+    const observation = observeSlackScenarioMessages({
+      ...observationContext,
+      observedMessages: observedMessages as never,
+      client: {
+        conversations: {
+          history: async () => ({
+            messages:
+              ++historyCalls === 1
+                ? [slackRead("FINAL_MARKER", "3"), slackRead("EARLIER_COMMENTARY", "2")]
+                : [slackRead("LATE_DUPLICATE", "4"), slackRead("FINAL_MARKER", "3")],
+          }),
+          replies: async () => ({ messages: [slackRead("THREAD_DUPLICATE", "5")] }),
+        },
+      } as never,
+      settleMs: 500,
+      threadTs: "1",
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await observation;
+    expect(new Set(observedMessages.map((observed) => observed.text))).toEqual(
+      new Set(["FINAL_MARKER", "EARLIER_COMMENTARY", "LATE_DUPLICATE", "THREAD_DUPLICATE"]),
+    );
+  });
+
+  it("stores complete ordered invalid_blocks fallback chunks through the public send path", async () => {
+    const stored: Array<Record<string, unknown> & { ts: string }> = [];
+    const postMessage = async (payload: Record<string, unknown>) => {
+      const ts = `2.${String(stored.length + 1).padStart(6, "0")}`;
+      stored.push({ ...payload, ts });
+      return { channel: "C123456789", ok: true, ts };
+    };
+    const history = async () => ({
+      messages: stored.toReversed().map((payload) => ({
+        blocks: payload.blocks,
+        text: typeof payload.text === "string" ? payload.text.replace(/\s+/gu, " ") : payload.text,
+        ts: payload.ts,
+        user: "U999999999",
+      })),
+    });
+    const result = await runFallback(postMessage, history);
+    expect(result.message).toMatchObject({ ts: "2.000003", user: "U999999999" });
+    contains(result.details, "API attempts=4", "complete delivery=true");
+  });
+
+  it("bounds invalid_blocks readback diagnostics", async () => {
+    const malformed = `BROKEN-${"x".repeat(2_000)}`;
+    let count = 0;
+    const postMessage = vi.fn(async () => ({
+      channel: "C123456789",
+      ok: true,
+      ts: `2.00000${++count}`,
+    }));
+    const error = await runFallback(postMessage, async () => ({
+      messages: [3, 2, 1].map((index) =>
+        slackRead(index === 1 ? malformed : "", `2.00000${index}`),
+      ),
+    })).catch((caught: unknown) => caught);
+    assert(error instanceof Error, "expected readback failure");
+    contains(error.message, `${malformed.length} characters`, 'actual="BROKEN-', "…");
+    expect(error.message.length).toBeLessThan(700);
+  });
+
+  it("reports fallback failure at part 1 using only safe error codes", async () => {
+    const postMessage = vi.fn().mockRejectedValueOnce(
+      Object.assign(new Error("private platform detail"), {
+        data: { error: "unsafe private detail", ok: false },
+      }),
+    );
+    await expect(runFallback(postMessage, vi.fn())).rejects.toThrow(
+      "Slack fallback part 1 failed after invalid_blocks; observed no fallback API failure code",
+    );
+  });
+
+  it.each([
+    { allow: ["read"], expected: ["read", "message"], alsoAllow: undefined },
+    { allow: [], expected: [], alsoAllow: ["message"] },
+  ])(
+    "enables the message tool without changing allowlist semantics ($allow)",
+    ({ allow, expected, alsoAllow }) => {
+      const cfg = scenarioConfig("reaction-glyph-native", { tools: { allow } });
+      expect(cfg.tools?.allow).toEqual(expected);
+      expect(cfg.tools?.alsoAllow).toEqual(alsoAllow);
+    },
+  );
+
+  it("verifies the reaction scenario using the SUT-owned normalized glyph", async () => {
+    const run = replyRun("slack-reaction-glyph-native");
+    contains(run.input, 'emoji to exactly "✅"', "Do not substitute a shortcode");
+    const get = vi.fn(async () => ({
+      message: { reactions: [{ count: 1, name: "white_check_mark", users: ["U999999999"] }] },
+    }));
+    await expect(
+      run.afterReply({}, {
+        channelId: "C123456789",
+        sentTs: "123.456",
+        sutIdentity: { userId: "U999999999" },
+        sutReadClient: { reactions: { get } },
+      } as never),
+    ).resolves.toContain("verified SUT white_check_mark reaction");
+    expect(get).toHaveBeenCalledWith({ channel: "C123456789", full: true, timestamp: "123.456" });
+  });
+
+  it("aborts and awaits the agent before stopping even when acknowledgements fail", async () => {
     const call = vi.fn().mockRejectedValue(new Error("gateway unavailable"));
     const stopGateway = vi.fn();
-
-    await testing.quiesceCodexApprovalAgentRun({
+    await quiesceCodexApprovalAgentRun({
       context: { gateway: { call } } as never,
       preserveDebugArtifacts: true,
       runId: "run-123",
       sessionKey: "agent:qa:approval",
       stopGateway,
     });
-
+    expect(call.mock.calls).toEqual([
+      ["chat.abort", { runId: "run-123", sessionKey: "agent:qa:approval" }, { timeoutMs: 10_000 }],
+      ["agent.wait", { runId: "run-123", timeoutMs: 10_000 }, { timeoutMs: 15_000 }],
+    ]);
     expect(stopGateway).toHaveBeenCalledWith(true);
-  });
-
-  it("matches pending Codex plugin approvals by id, route, and Slack turn source", () => {
-    expect(
-      testing.findPendingCodexPluginApprovalRecord({
-        approvalId: "plugin:abc123",
-        appServerMethod: "item/fileChange/requestApproval",
-        channelId: "C123456789",
-        records: [
-          {
-            id: "plugin:abc123",
-            request: {
-              pluginId: "openclaw-codex-app-server",
-              title: "Codex app-server file approval",
-              toolName: "codex_file_approval",
-              sessionKey: "agent:qa:slack-codex-approval-plugin-native-token",
-              turnSourceChannel: "slack",
-              turnSourceTo: "channel:C123456789",
-              turnSourceAccountId: "sut",
-            },
-          },
-        ],
-        sessionKey: "agent:qa:slack-codex-approval-plugin-native-token",
-        sutAccountId: "sut",
-      }),
-    ).toBeDefined();
-    expect(
-      testing.findPendingCodexPluginApprovalRecord({
-        approvalId: "plugin:abc123",
-        appServerMethod: "item/commandExecution/requestApproval",
-        channelId: "C123456789",
-        records: [
-          {
-            id: "plugin:abc123",
-            request: {
-              pluginId: "openclaw-codex-app-server",
-              title: "Codex app-server file approval",
-              toolName: "codex_file_approval",
-              sessionKey: "agent:qa:slack-codex-approval-plugin-native-token",
-              turnSourceChannel: "slack",
-              turnSourceTo: "channel:C123456789",
-              turnSourceAccountId: "sut",
-            },
-          },
-        ],
-        sessionKey: "agent:qa:slack-codex-approval-plugin-native-token",
-        sutAccountId: "sut",
-      }),
-    ).toBeUndefined();
-  });
-
-  it("matches resolved Codex approvals without pending-only marker text", () => {
-    expect(
-      testing.matchesSlackApprovalResolvedUpdate({
-        actionValues: [],
-        approvalKind: "plugin",
-        decision: "allow-once",
-        extraTextMatches: ["openclaw-codex-app-server", "Codex app-server file approval"],
-        text: [
-          "Plugin approval: Allowed once",
-          "Codex app-server file approval",
-          "Plugin: openclaw-codex-app-server",
-        ].join("\n"),
-      }),
-    ).toBe(true);
-    expect(
-      testing.matchesSlackApprovalResolvedUpdate({
-        actionValues: ["/approve plugin:abc allow-once"],
-        approvalKind: "plugin",
-        decision: "allow-once",
-        extraTextMatches: ["Codex app-server file approval"],
-        text: "Plugin approval: Allowed once\nCodex app-server file approval",
-      }),
-    ).toBe(false);
-  });
-
-  it("matches pending Codex approvals by stable renderer fields without marker text", () => {
-    expect(
-      testing.matchesSlackApprovalPromptText({
-        approvalKind: "plugin",
-        extraTextMatches: ["openclaw-codex-app-server", "Codex app-server command approval"],
-        text: [
-          "Plugin approval required",
-          "Codex app-server command approval",
-          "Plugin: openclaw-codex-app-server",
-        ].join("\n"),
-      }),
-    ).toBe(true);
-    expect(
-      testing.matchesSlackApprovalPromptText({
-        approvalKind: "plugin",
-        extraTextMatches: ["Codex app-server file approval"],
-        text: "Plugin approval required\nCodex app-server command approval",
-      }),
-    ).toBe(false);
-  });
-
-  it("builds approval checkpoint message evidence from Slack blocks", () => {
-    expect(
-      testing.buildSlackApprovalCheckpointMessage({
-        blocks: [
-          {
-            type: "section",
-            text: { type: "mrkdwn", text: "Plugin approval required" },
-          },
-          {
-            type: "actions",
-            elements: [
-              {
-                type: "button",
-                text: { type: "plain_text", text: "Allow Once" },
-                value: "/approve plugin:abc allow-once",
-              },
-            ],
-          },
-        ],
-        text: "Plugin approval required",
-      }),
-    ).toEqual({
-      actionLabels: ["Allow Once"],
-      blockText: ["Plugin approval required", "Allow Once"],
-      hasNativeActions: true,
-      text: "Plugin approval required",
-    });
-  });
-
-  it("resolves Slack approval checkpoint configuration from env", () => {
-    expect(
-      testing.resolveSlackApprovalCheckpointConfig({
-        OPENCLAW_QA_SLACK_APPROVAL_CHECKPOINT_DIR: "/tmp/checkpoints",
-        OPENCLAW_QA_SLACK_APPROVAL_CHECKPOINT_TIMEOUT_MS: "5000",
-      }),
-    ).toEqual({
-      checkpointDir: "/tmp/checkpoints",
-      timeoutMs: 5000,
-    });
-    expect(testing.resolveSlackApprovalCheckpointConfig({})).toBeUndefined();
-  });
-
-  it("uses started Slack channel readiness for native approval-only scenarios", () => {
-    const startedStatus = {
-      lastError: null,
-      restartPending: false,
-      running: true,
-    };
-
-    expect(testing.isSlackChannelReadyForQa(startedStatus, "started")).toBe(true);
-    expect(testing.isSlackChannelReadyForQa(startedStatus, "connected")).toBe(false);
-    expect(
-      testing.isSlackChannelReadyForQa(
-        {
-          ...startedStatus,
-          connected: false,
-        },
-        "started",
-      ),
-    ).toBe(false);
-    expect(
-      testing.isSlackChannelReadyForQa(
-        {
-          ...startedStatus,
-          lastError: "socket auth failed",
-        },
-        "started",
-      ),
-    ).toBe(false);
-  });
-
-  it("keeps Slack readiness stability anchored when connectedAt is absent", () => {
-    expect(
-      testing.resolveSlackChannelReadySince({
-        observedAt: 2_000,
-        previousReadySince: undefined,
-        status: {
-          lastError: null,
-          restartPending: false,
-          running: true,
-        },
-      }),
-    ).toBe(2_000);
-    expect(
-      testing.resolveSlackChannelReadySince({
-        observedAt: 3_000,
-        previousReadySince: 2_000,
-        status: {
-          lastError: null,
-          restartPending: false,
-          running: true,
-        },
-      }),
-    ).toBe(2_000);
-    expect(
-      testing.resolveSlackChannelReadySince({
-        observedAt: 4_000,
-        previousReadySince: 2_000,
-        status: {
-          lastConnectedAt: 3_500,
-          lastError: null,
-          restartPending: false,
-          running: true,
-        },
-      }),
-    ).toBe(3_500);
-  });
-
-  it("resolves Slack readiness timeout from the shared transport env", () => {
-    expect(testing.resolveSlackQaReadyTimeoutMs({})).toBe(45_000);
-    expect(
-      testing.resolveSlackQaReadyTimeoutMs({
-        OPENCLAW_QA_TRANSPORT_READY_TIMEOUT_MS: "180000",
-      }),
-    ).toBe(180_000);
-    expect(
-      testing.resolveSlackQaReadyTimeoutMs({
-        OPENCLAW_QA_TRANSPORT_READY_TIMEOUT_MS: "bad",
-      }),
-    ).toBe(45_000);
-  });
-
-  it("allows live approval resolve RPCs to take longer than the generic gateway probe timeout", async () => {
-    const call = vi.fn(async () => ({ decision: "allow-once" }));
-
-    await testing.resolveApprovalDecision({
-      approvalId: "plugin:abc",
-      context: {
-        gateway: { call },
-      } as never,
-      decision: "allow-once",
-      kind: "plugin",
-    });
-
-    expect(call).toHaveBeenCalledWith(
-      "plugin.approval.resolve",
-      { decision: "allow-once", id: "plugin:abc" },
-      {
-        expectFinal: false,
-        timeoutMs: 35_000,
-      },
+    expect(stopGateway.mock.invocationCallOrder[0]).toBeGreaterThan(
+      call.mock.invocationCallOrder[1]!,
     );
   });
 
-  it("preserves sanitized gateway debug artifacts on scenario failure", async () => {
-    const cleanupIssues: string[] = [];
-    const stop = vi.fn(async () => {});
-
-    await testing.preserveSlackGatewayDebugArtifacts({
-      cleanupIssues,
-      gatewayDebugDirPath: ".artifacts/qa-e2e/slack-live-test/gateway-debug",
-      gatewayHarness: { stop } as never,
-    });
-
-    expect(stop).toHaveBeenCalledWith({
-      preserveToDir: ".artifacts/qa-e2e/slack-live-test/gateway-debug",
-    });
-    expect(cleanupIssues).toEqual([]);
-  });
-
-  it("redacts approval artifact content and Slack metadata in summary-shaped results", () => {
-    expect(
-      testing.toSlackQaScenarioArtifactResults({
-        includeContent: false,
-        redactMetadata: true,
-        scenarios: [
-          {
-            approval: {
-              approvalId: "plugin:abc",
-              approvalKind: "plugin",
-              channelId: "C123456789",
-              decision: "allow-once",
-              pendingActionValues: ["/approve plugin:abc allow-once"],
-              pendingMessageTs: "1.000000",
-              pendingText: "Plugin approval required",
-              resolvedActionValues: [],
-              resolvedMessageTs: "1.000000",
-              resolvedText: "Plugin approval: Allowed once",
-              threadTs: "1.000000",
-            },
-            details: "plugin approval resolved",
-            id: "slack-approval-plugin-native",
-            status: "pass",
-            title: "Slack native plugin approval prompt resolves with exec approvals enabled",
-          },
-        ],
-      })[0]?.approval,
-    ).toEqual({
-      approvalId: "<redacted>",
-      approvalKind: "plugin",
-      appServerMethod: undefined,
-      channelId: undefined,
-      codexModelKey: undefined,
-      decision: "allow-once",
-      finalCodexTurnStatus: undefined,
-      operationVerified: undefined,
-      pendingActionValues: undefined,
-      pendingCheckpointPath: undefined,
-      pendingMessageTs: undefined,
-      pendingScreenshotPath: undefined,
-      pendingText: undefined,
-      resolvedActionValues: undefined,
-      resolvedCheckpointPath: undefined,
-      resolvedMessageTs: undefined,
-      resolvedScreenshotPath: undefined,
-      resolvedText: undefined,
-      threadTs: undefined,
-    });
-  });
-
-  it("keeps Codex approval route metadata while redacting Slack metadata", () => {
-    expect(
-      testing.toSlackQaScenarioArtifactResults({
-        includeContent: false,
-        redactMetadata: true,
-        scenarios: [
-          {
-            approval: {
-              approvalId: "plugin:abc",
-              approvalKind: "plugin",
-              appServerMethod: "item/fileChange/requestApproval",
-              channelId: "C123456789",
-              codexModelKey: "openai/gpt-5.5",
-              decision: "allow-once",
-              finalCodexTurnStatus: "ok",
-              operationVerified: true,
-              pendingActionValues: ["/approve plugin:abc allow-once"],
-              pendingMessageTs: "1.000000",
-              pendingText: "Plugin approval required",
-              resolvedActionValues: [],
-              resolvedMessageTs: "1.000000",
-              resolvedText: "Plugin approval: Allowed once",
-              threadTs: "1.000000",
-            },
-            details: "codex plugin approval resolved",
-            id: "slack-codex-approval-plugin-native",
-            status: "pass",
-            title: "Slack native Codex file approval prompt resolves",
-          },
-        ],
-      })[0]?.approval,
-    ).toMatchObject({
-      approvalId: "<redacted>",
-      appServerMethod: "item/fileChange/requestApproval",
-      channelId: undefined,
-      codexModelKey: "openai/gpt-5.5",
-      finalCodexTurnStatus: "ok",
-      operationVerified: true,
-      pendingActionValues: undefined,
-      pendingMessageTs: undefined,
-      pendingText: undefined,
-      resolvedActionValues: undefined,
-      resolvedMessageTs: undefined,
-      resolvedText: undefined,
-      threadTs: undefined,
-    });
-  });
-
-  it("ignores delayed unrelated SUT replies during mention-gating", async () => {
-    const observedMessages: Array<unknown> = [];
-    await expect(
-      testing.waitForSlackNoReply({
-        channelId: "C123456789",
-        client: {
-          conversations: {
-            history: async () => ({
-              messages: [
-                {
-                  text: "I should not have replied",
-                  ts: "2.000000",
-                  user: "U999999999",
-                },
-              ],
-            }),
-          },
-        } as never,
-        matchText: "SLACK_QA_NOMENTION_MARKER",
-        observedMessages: observedMessages as never,
-        observationScenarioId: "slack-mention-gating",
-        observationScenarioTitle: "Slack unmentioned bot message does not trigger",
-        sentTs: "1.000000",
-        sutIdentity: { userId: "U999999999" },
-        timeoutMs: 10,
-      }),
-    ).resolves.toBeUndefined();
-    const typedObservedMessages = observedMessages as Array<{
-      matchedScenario?: boolean;
-      text?: string;
-      ts?: string;
-      userId?: string;
-    }>;
-    expect(typedObservedMessages).toHaveLength(1);
-    expect(typedObservedMessages[0]?.matchedScenario).toBe(false);
-    expect(typedObservedMessages[0]?.text).toBe("I should not have replied");
-    expect(typedObservedMessages[0]?.ts).toBe("2.000000");
-    expect(typedObservedMessages[0]?.userId).toBe("U999999999");
-  });
-
-  it("fails mention-gating when the SUT replies with the marker", async () => {
-    await expect(
-      testing.waitForSlackNoReply({
-        channelId: "C123456789",
-        client: {
-          conversations: {
-            history: async () => ({
-              messages: [
-                {
-                  text: "SLACK_QA_NOMENTION_MARKER",
-                  ts: "2.000000",
-                  user: "U999999999",
-                },
-              ],
-            }),
-          },
-        } as never,
-        matchText: "SLACK_QA_NOMENTION_MARKER",
-        observedMessages: [],
-        observationScenarioId: "slack-mention-gating",
-        observationScenarioTitle: "Slack unmentioned bot message does not trigger",
-        sentTs: "1.000000",
-        sutIdentity: { userId: "U999999999" },
-        timeoutMs: 1_000,
+  it("ignores unrelated SUT replies but rejects the scenario marker during mention-gating", async () => {
+    vi.useFakeTimers();
+    const run = messageRun("slack-mention-gating");
+    const history = vi
+      .fn()
+      .mockResolvedValueOnce({ messages: [slackRead("unrelated reply", "2")] })
+      .mockResolvedValueOnce({ messages: [slackRead(run.matchText, "3")] });
+    const observedMessages: SlackObservedMessage[] = [];
+    const pending = expect(
+      waitForSlackNoReply({
+        ...observationContext,
+        matchText: run.matchText,
+        observedMessages,
+        client: { conversations: { history } } as never,
+        timeoutMs: run.noReplyObservationMs!,
       }),
     ).rejects.toThrow("unexpected Slack SUT reply observed");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await pending;
+    expect(observedMessages).toMatchObject([
+      { text: "unrelated reply", ts: "2" },
+      { text: run.matchText, ts: "3" },
+    ]);
   });
+});
 
-  it("writes artifacts when Convex credential acquisition fails", async () => {
-    const outputDir = await fs.mkdtemp(path.join(tmpdir(), "openclaw-slack-qa-"));
-    const result = await runSlackQaLive({
-      credentialRole: "ci",
-      credentialSource: "convex",
-      outputDir,
-    });
+function nativeDataRun(kind: "chart" | "table") {
+  const run = replyRun(`slack-${kind}-presentation-native`, "U_SUT");
+  assert(run.captureBeforeReply, `missing Slack native ${kind} scenario verifier`);
+  const summary = run.input.match(
+    new RegExp(`SLACK_QA_${kind.toUpperCase()}_SUMMARY_[A-Z0-9]+`, "u"),
+  )?.[0];
+  assert(summary, "missing Slack native summary marker");
+  const accessibleText = `${summary} ${
+    kind === "chart"
+      ? "QA latency trend (line chart) X axis: Percentile Y axis: Milliseconds - Latency: P50: 120; P95: 240"
+      : "QA pipeline report (table) Account Stage ARR Acme Won 125000 Globex Review 82000"
+  }`;
+  return { ...run, captureBeforeReply: run.captureBeforeReply, summary, accessibleText };
+}
+const context = { channelId: "C123456789", sentTs: "1.000000", sutIdentity: { userId: "U_SUT" } };
 
-    expect(result.scenarios).toHaveLength(1);
-    expect(result.scenarios[0]?.id).toBe("slack-canary");
-    expect(result.scenarios[0]?.status).toBe("fail");
-    expect(result.scenarios[0]?.details).toContain("Missing OPENCLAW_QA_CONVEX_SITE_URL");
-    await expect(fs.stat(result.reportPath).then((stats) => stats.isFile())).resolves.toBe(true);
-    expect(path.basename(result.summaryPath)).toBe(QA_EVIDENCE_FILENAME);
-    const summary = JSON.parse(await fs.readFile(result.summaryPath, "utf8")) as {
-      entries: Array<{
-        result: { failure?: { reason?: string }; status: string };
-        test: { id: string };
-      }>;
-      kind: string;
-    };
-    expect(summary.kind).toBe(QA_EVIDENCE_SUMMARY_KIND);
-    expect(summary.entries[0]).toMatchObject({
-      test: {
-        id: "slack-canary",
-      },
-      result: {
-        status: "fail",
-        failure: {
-          reason: expect.stringContaining("Missing OPENCLAW_QA_CONVEX_SITE_URL"),
-        },
-      },
-    });
+describe("Slack native data QA scenarios", () => {
+  it.each(["chart", "table"] as const)(
+    "keeps interleaved native %s identities within their captured runs",
+    async (kind) => {
+      const first = nativeDataRun(kind);
+      const second = nativeDataRun(kind);
+      expect(first.summary).not.toBe(second.summary);
+      expect(first.matchText).not.toBe(second.matchText);
+      const reads = [
+        { ts: "22.000000", run: second },
+        { ts: "11.000000", run: first },
+      ];
+      const history = vi.fn(async (query: unknown) => {
+        const expected = reads.shift();
+        assert(expected, "unexpected Slack history retry");
+        expect(query).toEqual({
+          channel: context.channelId,
+          inclusive: true,
+          latest: expected.ts,
+          limit: 1,
+        });
+        return {
+          messages: [
+            {
+              blocks: [kind === "chart" ? SLACK_QA_NATIVE_CHART : SLACK_QA_NATIVE_TABLE],
+              ...slackRead(expected.run.accessibleText, expected.ts, "U_SUT"),
+            },
+          ],
+        };
+      });
+      const params = readContext({ history });
+      await expect(first.afterReply({}, params)).rejects.toThrow("did not retain its message id");
+      expect(history).not.toHaveBeenCalled();
+      const writes = reads.map(({ ts, run }) => slackMessage(run.summary, ts));
+      expect(first.captureBeforeReply(writes)).toBe(true);
+      expect(second.captureBeforeReply(writes)).toBe(true);
+      await expect(second.afterReply({}, params)).resolves.toContain("verified native");
+      await expect(first.afterReply({}, params)).resolves.toContain("verified native");
+    },
+  );
+
+  it("rejects fallback-only native chart delivery", async () => {
+    vi.useFakeTimers();
+    const run = nativeDataRun("chart");
+    const history = vi.fn(async () => ({
+      messages: [slackRead(run.accessibleText, "2.000000", "U_SUT")],
+    }));
+    expect(run.captureBeforeReply([slackMessage(run.summary, "2.000000")])).toBe(true);
+    const result = expect(run.afterReply({}, readContext({ history }))).rejects.toThrow(
+      "waiting for Slack message",
+    );
+    await vi.advanceTimersByTimeAsync(16_000);
+    await result;
   });
 });

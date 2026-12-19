@@ -1,533 +1,384 @@
-// Control UI tests cover message normalizer behavior.
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { normalizeMessage } from "./message-normalizer.ts";
+// @vitest-environment node
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  isStandaloneToolMessageForDisplay,
+  isToolResultMessage,
+  normalizeMessage,
+} from "./message-normalizer.ts";
 
-const SENDER_METADATA_BLOCK =
-  'Sender (untrusted metadata):\n```json\n{"label":"openclaw-control-ui","id":"openclaw-control-ui"}\n```';
+const canvasPreview = { kind: "canvas", surface: "assistant_message", render: "url" };
+
+function canvas(preview: Record<string, unknown>, rawText: string | null = null) {
+  return { type: "canvas", preview: { ...canvasPreview, ...preview }, rawText };
+}
+
+function attachment(fields: Record<string, unknown>, type = "attachment") {
+  return { type, attachment: fields };
+}
+
+const media = (url: string, kind: string, label: string, mimeType?: string) =>
+  attachment({ url, kind, label, ...(mimeType ? { mimeType } : {}) });
+const text = (value: string) => ({ type: "text", text: value });
+
+function assistant(content: unknown, fields: Record<string, unknown> = {}) {
+  return normalizeMessage({ role: "assistant", content, ...fields });
+}
+
+function user(fields: Record<string, unknown>) {
+  return normalizeMessage({ role: "user", ...fields });
+}
+
+const audioSource = (source: Record<string, unknown>) => ({
+  type: "audio",
+  label: "clip.mp3",
+  source: { media_type: "audio/mpeg", ...source },
+});
+const voice = {
+  url: "/media/voice",
+  artifactId: "audio-artifact",
+  mimeType: "audio/x-caf",
+  playback: "transcode",
+  sizeBytes: 4096,
+  durationMs: 2345,
+  isVoiceNote: true,
+};
+const dimensions = { sizeBytes: Infinity, durationMs: Infinity, width: Infinity, height: Infinity };
+const canvasFields = { url: "/canvas/one", sandbox: "scripts", boardWidgetName: "widget" };
+const image = attachment({
+  url: "~/Pictures/test image.png",
+  kind: "image",
+  label: "test image.png",
+  mimeType: "image/png",
+  width: 1280,
+  height: 720,
+});
+const failures = [
+  media("/media/deploy.yaml", "document", "deploy.yaml", "application/yaml"),
+  ...[
+    ["unsupported-format", "settings.toml", "application/toml"],
+    ["delivery-failed", "bundle.7z", "application/x-7z-compressed"],
+    ["file-too-large", "orders-large.zip", "application/zip"],
+  ].map(([code, label, mimeType]) =>
+    attachment({ code, kind: "document", label, mimeType }, "attachment_error"),
+  ),
+];
 
 describe("message-normalizer", () => {
-  describe("normalizeMessage", () => {
-    beforeEach(() => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date("2024-01-01T00:00:00Z"));
-    });
+  afterEach(() => vi.useRealTimers());
 
-    afterEach(() => {
-      vi.useRealTimers();
-    });
+  it("preserves the sequence and payloads of shuffled assistant text and image blocks", () => {
+    const seed = 0x1ea4fb79;
+    let state = seed;
+    const atlas = "/fixtures/atlas.png";
+    const chart = "/fixtures/chart.png";
+    const captions = [
+      "Here is the comparison.",
+      "Résumé:  two spaces here.\n\nSecond paragraph.",
+      "Chart B follows.",
+      "Same atlas, different caption.",
+    ];
+    const cards = [
+      ...captions.map((caption) => [{ type: "text", text: caption }, ["text", caption]] as const),
+      [{ type: "image", url: atlas }, ["image", [atlas]]],
+      [{ type: "image_url", image_url: { url: atlas } }, ["image", [atlas]]],
+      [{ type: "input_image", image_url: chart }, ["image", [chart]]],
+    ] as const;
 
-    it("normalizes message with string content", () => {
-      const result = normalizeMessage({
-        role: "user",
-        content: "Hello world",
-        timestamp: 1000,
-        id: "msg-1",
-      });
-
-      expect(result).toEqual({
-        role: "user",
-        content: [{ type: "text", text: "Hello world" }],
-        timestamp: 1000,
-        id: "msg-1",
-        senderLabel: null,
-      });
-    });
-
-    it("strips sender metadata blocks before displaying message text", () => {
-      const result = normalizeMessage({
+    for (let sample = 0; sample < 24; sample++) {
+      const shuffled = [...cards];
+      for (let index = shuffled.length - 1; index > 0; index--) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        const other = Math.floor((state / 0x100000000) * (index + 1));
+        const current = shuffled[index];
+        const replacement = shuffled[other];
+        if (current === undefined || replacement === undefined) {
+          throw new Error("Shuffle index is outside the fixture");
+        }
+        shuffled[index] = replacement;
+        shuffled[other] = current;
+      }
+      const normalized = normalizeMessage({
         role: "assistant",
-        content: `${SENDER_METADATA_BLOCK}\n\nVisible reply`,
+        timestamp: 1,
+        content: shuffled.map(([input]) => input),
       });
-
-      expect(result.content).toEqual([{ type: "text", text: "Visible reply" }]);
-    });
-
-    it("drops standalone sender metadata blocks before display", () => {
-      const result = normalizeMessage({
-        role: "system",
-        content: SENDER_METADATA_BLOCK,
+      const sequence = normalized.content.map((block) => {
+        if (block.type === "image") {
+          return [
+            block.type,
+            block.sources?.flatMap((source) => source.url ?? source.dataUrl ?? []),
+          ];
+        }
+        return [block.type, block.type === "text" ? block.text : undefined];
       });
+      expect(sequence, `seed 0x${seed.toString(16)}, sample ${sample}`).toEqual(
+        shuffled.map(([, expected]) => expected),
+      );
+    }
+  });
 
-      expect(result.content).toStrictEqual([]);
-    });
-
-    it("does not reinterpret directive-like user string content", () => {
-      const result = normalizeMessage({
-        role: "user",
-        content: "MEDIA:/tmp/example.png\n[[reply_to_current]]",
-      });
-
-      expect(result.content).toEqual([
-        { type: "text", text: "MEDIA:/tmp/example.png\n[[reply_to_current]]" },
-      ]);
-      expect(result.replyTarget).toBeUndefined();
-      expect(result.audioAsVoice).toBeUndefined();
-    });
-
-    it("normalizes message with array content", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: [
-          { type: "text", text: "Here is the result" },
-          { type: "tool_use", name: "bash", args: { command: "ls" } },
-        ],
-        timestamp: 2000,
-      });
-
-      expect(result.role).toBe("toolResult");
-      expect(result.content).toHaveLength(2);
-      expect(result.content[0]).toEqual({
+  it.each(["assistant", "user"])(
+    "omits only confirmed assistant companion blocks for %s",
+    (role) => {
+      const notice = {
         type: "text",
-        text: "Here is the result",
-        name: undefined,
-        args: undefined,
-      });
-      expect(result.content[1]).toEqual({
-        type: "tool_use",
-        text: undefined,
-        name: "bash",
-        args: { command: "ls" },
-      });
+        text: "Operational status",
+        openclawFallback: true,
+      };
+      const answer = { type: "text", text: "The work continued." };
+      const ordinary = { type: "text", text: "Other status", openclawStatusNotice: true };
+      const source = { role, content: [notice, answer, ordinary] };
+      const normalized = normalizeMessage(source);
+      expect(
+        normalized.content
+          .flatMap((block) => (block.type === "text" ? [block.text] : []))
+          .join("\n"),
+      ).toBe([...(role === "user" ? [notice.text] : []), answer.text, ordinary.text].join("\n"));
+      expect(source.content).toEqual([notice, answer, ordinary]);
+    },
+  );
+
+  it("degrades missing transcript entries to an empty unknown message", () => {
+    expect(normalizeMessage(undefined)).toMatchObject({ role: "unknown", content: [] });
+    expect(isToolResultMessage(undefined)).toBe(false);
+    expect(isStandaloneToolMessageForDisplay(undefined)).toBe(false);
+  });
+
+  it.each([
+    ["TOOL_RESULT", true, true],
+    [" toolResult ", false, false],
+  ])("classifies role %j independently of malformed content", (role, result, standalone) => {
+    const message = { role, content: [null, { text: 7 }] };
+    expect(isToolResultMessage(message)).toBe(result);
+    expect(isStandaloneToolMessageForDisplay(message)).toBe(standalone);
+  });
+
+  it.each([
+    [
+      "Responses text after malformed blocks",
+      [null, { type: "output_text", text: "Visible answer" }],
+      [text("Visible answer")],
+    ],
+    [
+      "base64 audio",
+      [audioSource({ type: "base64", data: "//uQAA==" })],
+      [media("data:audio/mpeg;base64,//uQAA==", "audio", "clip.mp3", "audio/mpeg")],
+    ],
+    [
+      "URL audio",
+      [audioSource({ type: "url", url: "/tmp/clip.mp3" })],
+      [media("/tmp/clip.mp3", "audio", "clip.mp3", "audio/mpeg")],
+    ],
+    [
+      "managed voice metadata",
+      [{ type: "audio", fileName: "voice.caf", ...voice }],
+      [attachment({ ...voice, kind: "audio", label: "voice.caf" })],
+    ],
+    [
+      "embed shortcodes",
+      'Here.\n[embed ref="cv_status" title="Status" height="320" /]',
+      [
+        text("Here."),
+        canvas({
+          viewId: "cv_status",
+          url: "/__openclaw__/canvas/documents/cv_status/index.html",
+          title: "Status",
+          preferredHeight: 320,
+        }),
+      ],
+    ],
+    [
+      "finite dimensions only",
+      [
+        canvas({ ...canvasFields, preferredHeight: Infinity }, "raw"),
+        { type: "video", url: "/media/clip", ...dimensions },
+        attachment({ kind: "document", url: "/media/document", label: "Document", ...dimensions }),
+      ],
+      [
+        canvas(canvasFields, "raw"),
+        media("/media/clip", "video", "Video"),
+        media("/media/document", "document", "Document"),
+      ],
+    ],
+    [
+      "MEDIA paths without filename leakage",
+      "Before\nMEDIA:media://inbound/%E9%9B%AA.pdf\nAfter",
+      [
+        text("Before"),
+        media("media://inbound/%E9%9B%AA.pdf", "document", "雪.pdf", "application/pdf"),
+        text("After"),
+      ],
+    ],
+    ["image dimensions", [image], [image]],
+    ["named failures beside delivered attachments", failures, failures],
+  ])("normalizes %s", (_name, input, expected) => {
+    expect(assistant(structuredClone(input)).content).toEqual(expected);
+  });
+
+  it("keeps structured size failures instead of the text-only client fallback", () => {
+    const failure = attachment(
+      { code: "file-too-large", kind: "document", label: "orders-large.zip" },
+      "attachment_error",
+    );
+    expect(
+      assistant([text("Created the export."), failure], {
+        text: "Created the export.\norders-large.zip is too large to attach.",
+      }).content,
+    ).toEqual([text("Created the export."), failure]);
+  });
+
+  it("normalizes mixed text, thinking, and tool content without a standalone tool envelope", () => {
+    const tool = { type: "tool_use", name: "bash", args: { command: "ls" } };
+    const thinking = { type: "thinking", thinking: "Checking." };
+    const message = {
+      role: "assistant",
+      content: [null, text("Result"), tool, thinking],
+    };
+    expect(isStandaloneToolMessageForDisplay(message)).toBe(false);
+    expect(normalizeMessage(message)).toMatchObject({
+      role: "toolResult",
+      content: [text("Result"), tool, thinking],
     });
+  });
 
-    it("normalizes persisted Responses text blocks as renderable text", () => {
-      const user = normalizeMessage({
-        role: "user",
-        content: [{ type: "input_text", text: "Persisted user question" }],
-      });
-      const assistant = normalizeMessage({
-        role: "assistant",
-        content: [{ type: "output_text", text: "Persisted assistant answer" }],
-      });
+  it("reuses retained messages and normalizes replacement snapshots afresh", () => {
+    const message = { role: "assistant", content: "answer", timestamp: 2 };
+    const initial = normalizeMessage(message);
+    initial.content.forEach(Object.freeze);
+    Object.freeze(initial.content);
+    Object.freeze(initial);
+    expect(normalizeMessage(message)).toBe(initial);
+    const replacement = normalizeMessage({ ...message, content: "finished answer" });
+    expect(replacement.content).toEqual([text("finished answer")]);
+    expect(initial.content).toEqual([text("answer")]);
+  });
 
-      expect(user.content).toEqual([
-        {
-          type: "text",
-          text: "Persisted user question",
-          name: undefined,
-          args: undefined,
-        },
-      ]);
-      expect(assistant.content).toEqual([{ type: "text", text: "Persisted assistant answer" }]);
+  it("does not cache a missing timestamp's clock fallback", () => {
+    vi.useFakeTimers();
+    const message = { role: "assistant", content: "answer" };
+    vi.setSystemTime(100);
+    const first = normalizeMessage(message);
+    vi.setSystemTime(200);
+    const second = normalizeMessage(message);
+    expect([first.timestamp, second.timestamp]).toEqual([100, 200]);
+  });
+
+  it("keeps user directives literal", () => {
+    const literal = "MEDIA:/tmp/example.png\n[[reply_to_current]]";
+    const result = user({ text: literal });
+    expect(result.content).toEqual([text(literal)]);
+    expect([result.replyTarget, result.audioAsVoice]).toEqual([undefined, undefined]);
+  });
+
+  it.each([
+    ["assistant", "input_text", "text"],
+    ["assistant", "output_text", "text"],
+    ["user", "input_text", "text"],
+    ["user", "output_text", "output_text"],
+    ["custom", "input_text", "input_text"],
+    ["custom", "output_text", "output_text"],
+  ])("classifies %s %s as %s", (role, type, expectedType) => {
+    expect(normalizeMessage({ role, content: [{ type, text: "Answer" }] }).content).toMatchObject([
+      { type: expectedType, text: "Answer" },
+    ]);
+  });
+
+  it("does not turn non-assistant structured audio into attachments", () => {
+    expect(user({ content: [audioSource({ type: "base64", data: "//uQAA==" })] }).content).toEqual(
+      [],
+    );
+  });
+
+  it("extracts ordered MEDIA attachments with persisted delivery facts", () => {
+    const result = assistant(
+      "Intro\nMEDIA:https://example.com/image.png\nOutro\nMEDIA:https://example.com/voice.ogg",
+      { openclawDelivery: { audioAsVoice: true, replyToId: "thread-123" } },
+    );
+    expect(result.replyTarget).toEqual({ kind: "id", id: "thread-123" });
+    expect(result.audioAsVoice).toBe(true);
+    expect(result.content).toEqual([
+      text("Intro"),
+      media("https://example.com/image.png", "image", "image.png", "image/png"),
+      text("Outro"),
+      attachment({
+        ...media("https://example.com/voice.ogg", "audio", "voice.ogg", "audio/ogg").attachment,
+        isVoiceNote: true,
+      }),
+    ]);
+  });
+
+  it.each([
+    ["", { replyToCurrent: true }, []],
+    [
+      [{ type: "audio", url: "/media/voice.ogg" }],
+      { replyToCurrent: true, replyToId: "  " },
+      [media("/media/voice.ogg", "audio", "Audio")],
+    ],
+  ])("keeps current reply facts independently of content %j", (input, delivery, content) => {
+    const result = assistant(input, { openclawDelivery: delivery });
+    expect(result.replyTarget).toEqual({ kind: "current" });
+    expect(result.content).toStrictEqual(content);
+  });
+
+  it("prefers trimmed transcript reply metadata over delivery facts", () => {
+    const result = assistant([{ type: "image", url: "/media/image.png" }], {
+      openclawDelivery: { replyToId: "delivery-target", replyToCurrent: true },
+      __openclaw: { replyToId: "  transcript-target  " },
     });
+    expect(result.replyTarget).toEqual({ kind: "id", id: "transcript-target" });
+  });
 
-    it("accepts assistant Responses input blocks but rejects user output blocks", () => {
-      const user = normalizeMessage({
-        role: "user",
-        content: [{ type: "output_text", text: "Assistant-only block" }],
-      });
-      const assistant = normalizeMessage({
-        role: "assistant",
-        content: [{ type: "input_text", text: "User-only block" }],
-      });
+  it.each([
+    [{ __openclaw: { senderId: "alice@example.com" } }, "alice", { id: "alice@example.com" }],
+    [
+      { senderLabel: "steipete (c3e32452-0467-47e5-aafa-233cd5dae29f)" },
+      "steipete",
+      { name: "steipete" },
+    ],
+  ])("formats sender attribution %j without inventing identity", (fields, label, sender) => {
+    const result = user({ content: "Hello", ...fields });
+    expect(result.senderLabel).toBe(label);
+    expect(result.sender).toEqual(sender);
+  });
 
-      expect(user.content).not.toContainEqual({ type: "text", text: "Assistant-only block" });
-      expect(assistant.content).toContainEqual({ type: "text", text: "User-only block" });
+  it("requires typed provenance for a profile avatar", () => {
+    const identity = { type: "profile", id: "shared-id" };
+    const sender = { id: "shared-id", name: "Person" };
+    const url = "/api/users/shared-id/avatar";
+    const metadata = { senderId: sender.id, senderName: sender.name, senderProfileAvatarUrl: url };
+    const attributed = user({
+      content: "hello",
+      __openclaw: { ...metadata, senderIdentity: identity },
     });
+    expect(attributed.senderLabel).toBe("Person");
+    expect(attributed.sender).toEqual({ ...sender, profileAvatarUrl: url, identity });
+    expect(user({ content: "hello", __openclaw: metadata }).sender).toEqual(sender);
+  });
 
-    it("normalizes structured base64 audio content blocks as renderable attachments", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: [
-          {
-            type: "audio",
-            label: "tts.mp3",
-            source: {
-              type: "base64",
-              media_type: "audio/mpeg",
-              data: "//uQAA==",
-            },
-          },
-        ],
-      });
+  it.each([
+    [
+      {
+        sessionKey: " a ",
+        agentId: " b\t",
+        label: " c\t",
+        extra: "discarded",
+      },
+      { sessionKey: "a", agentId: "b", label: "c" },
+    ],
+    [{ agentId: "main" }, { agentId: "main" }],
+    [{ sessionKey: "agent:main:main", label: "  " }, { sessionKey: "agent:main:main" }],
+    [{ sessionKey: "  ", agentId: "\t" }, undefined],
+  ])("normalizes forwarded source attribution %j", (source, expected) => {
+    const result = assistant("Forwarded report", { senderSession: source });
+    expect(result.senderSession).toStrictEqual(expected);
+  });
 
-      expect(result.content).toEqual([
-        {
-          type: "attachment",
-          attachment: {
-            url: "data:audio/mpeg;base64,//uQAA==",
-            kind: "audio",
-            label: "tts.mp3",
-            mimeType: "audio/mpeg",
-          },
-        },
-      ]);
-    });
-
-    it("normalizes structured URL audio content blocks as renderable attachments", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: [
-          {
-            type: "audio",
-            label: "clip.mp3",
-            source: {
-              type: "url",
-              media_type: "audio/mpeg",
-              url: "/tmp/openclaw/clip.mp3",
-            },
-          },
-        ],
-      });
-
-      expect(result.content).toEqual([
-        {
-          type: "attachment",
-          attachment: {
-            url: "/tmp/openclaw/clip.mp3",
-            kind: "audio",
-            label: "clip.mp3",
-            mimeType: "audio/mpeg",
-          },
-        },
-      ]);
-    });
-
-    it("does not normalize non-assistant structured audio blocks as attachments", () => {
-      const result = normalizeMessage({
-        role: "user",
-        content: [
-          {
-            type: "audio",
-            label: "upload.mp3",
-            source: {
-              type: "base64",
-              media_type: "audio/mpeg",
-              data: "//uQAA==",
-            },
-          },
-        ],
-      });
-
-      expect(result.content).toEqual([]);
-    });
-
-    it("does not reinterpret directive-like user text blocks inside array content", () => {
-      const result = normalizeMessage({
-        role: "user",
-        content: [{ type: "text", text: "MEDIA:/tmp/example.png\n[[audio_as_voice]]" }],
-      });
-
-      expect(result.content).toEqual([
-        {
-          type: "text",
-          text: "MEDIA:/tmp/example.png\n[[audio_as_voice]]",
-          name: undefined,
-          args: undefined,
-        },
-      ]);
-      expect(result.audioAsVoice).toBeUndefined();
-    });
-
-    it("normalizes message with text field (alternative format)", () => {
-      const result = normalizeMessage({
-        role: "user",
-        text: "Alternative format",
-      });
-
-      expect(result.content).toEqual([{ type: "text", text: "Alternative format" }]);
-    });
-
-    it("expands [embed] shortcodes into canvas blocks", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: 'Here.\n[embed ref="cv_status" title="Status" height="320" /]',
-      });
-
-      expect(result.content).toEqual([
-        { type: "text", text: "Here." },
-        {
-          type: "canvas",
-          preview: {
-            kind: "canvas",
-            surface: "assistant_message",
-            render: "url",
-            viewId: "cv_status",
-            url: "/__openclaw__/canvas/documents/cv_status/index.html",
-            title: "Status",
-            preferredHeight: 320,
-          },
-          rawText: null,
-        },
-      ]);
-    });
-
-    it("ignores [embed] shortcodes inside fenced code blocks", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: '```text\n[embed ref="cv_status" /]\n```',
-      });
-
-      expect(result.content).toEqual([
-        {
-          type: "text",
-          text: '```text\n[embed ref="cv_status" /]\n```',
-        },
-      ]);
-    });
-
-    it("leaves block-form inline html embed shortcodes as plain text", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: '[embed content_type="html" title="Status"]\n<div>Ready</div>\n[/embed]',
-      });
-
-      expect(result.content).toEqual([
-        {
-          type: "text",
-          text: '[embed content_type="html" title="Status"]\n<div>Ready</div>\n[/embed]',
-        },
-      ]);
-    });
-
-    it("extracts MEDIA attachments and reply metadata from assistant text", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content:
-          "[[reply_to:thread-123]]Intro\nMEDIA:https://example.com/image.png\nOutro\nMEDIA:https://example.com/voice.ogg\n[[audio_as_voice]]",
-      });
-
-      expect(result.replyTarget).toEqual({ kind: "id", id: "thread-123" });
-      expect(result.audioAsVoice).toBe(true);
-      expect(result.content).toEqual([
-        { type: "text", text: "Intro" },
-        {
-          type: "attachment",
-          attachment: {
-            url: "https://example.com/image.png",
-            kind: "image",
-            label: "image.png",
-            mimeType: "image/png",
-          },
-        },
-        { type: "text", text: "Outro" },
-        {
-          type: "attachment",
-          attachment: {
-            url: "https://example.com/voice.ogg",
-            kind: "audio",
-            label: "voice.ogg",
-            mimeType: "audio/ogg",
-            isVoiceNote: true,
-          },
-        },
-      ]);
-    });
-
-    it("marks media-only audio attachments as voice notes when audio_as_voice is present", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: "MEDIA:https://example.com/voice.ogg\n[[audio_as_voice]]",
-      });
-
-      expect(result.audioAsVoice).toBe(true);
-      expect(result.content).toEqual([
-        {
-          type: "attachment",
-          attachment: {
-            url: "https://example.com/voice.ogg",
-            kind: "audio",
-            label: "voice.ogg",
-            mimeType: "audio/ogg",
-            isVoiceNote: true,
-          },
-        },
-      ]);
-    });
-
-    it("keeps valid local MEDIA paths as assistant attachments", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: "Hello\nMEDIA:/tmp/openclaw/test-image.png\nWorld",
-      });
-
-      expect(result.content).toEqual([
-        { type: "text", text: "Hello" },
-        {
-          type: "attachment",
-          attachment: {
-            url: "/tmp/openclaw/test-image.png",
-            kind: "image",
-            label: "test-image.png",
-            mimeType: "image/png",
-          },
-        },
-        { type: "text", text: "World" },
-      ]);
-    });
-
-    it("keeps spaced local filenames together instead of leaking suffix text", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: "MEDIA:/tmp/openclaw/shinkansen kato - Google Shopping.pdf",
-      });
-
-      expect(result.content).toEqual([
-        {
-          type: "attachment",
-          attachment: {
-            url: "/tmp/openclaw/shinkansen kato - Google Shopping.pdf",
-            kind: "document",
-            label: "shinkansen kato - Google Shopping.pdf",
-            mimeType: "application/pdf",
-          },
-        },
-      ]);
-    });
-
-    it("keeps home-relative MEDIA paths as assistant attachments", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: "MEDIA:~/Pictures/My File.png",
-      });
-
-      expect(result.content).toEqual([
-        {
-          type: "attachment",
-          attachment: {
-            url: "~/Pictures/My File.png",
-            kind: "image",
-            label: "My File.png",
-            mimeType: "image/png",
-          },
-        },
-      ]);
-    });
-
-    it("preserves relative MEDIA references as visible text instead of dropping the assistant turn", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: "MEDIA:chart.png",
-      });
-
-      expect(result.content).toEqual([{ type: "text", text: "MEDIA:chart.png" }]);
-    });
-
-    it("strips reply_to_current without rendering a quoted preview", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: "[[reply_to_current]]\nReply body",
-      });
-
-      expect(result.replyTarget).toEqual({ kind: "current" });
-      expect(result.content).toEqual([{ type: "text", text: "Reply body" }]);
-    });
-
-    it("does not restore stripped reply tags when no visible text remains", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: "[[reply_to_current]]",
-      });
-
-      expect(result.replyTarget).toEqual({ kind: "current" });
-      expect(result.content).toStrictEqual([]);
-    });
-
-    it("preserves structured attachment content items", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: [
-          {
-            type: "attachment",
-            attachment: {
-              url: "~/Pictures/test image.png",
-              kind: "image",
-              label: "test image.png",
-              mimeType: "image/png",
-            },
-          },
-        ],
-      });
-
-      expect(result.content).toEqual([
-        {
-          type: "attachment",
-          attachment: {
-            url: "~/Pictures/test image.png",
-            kind: "image",
-            label: "test image.png",
-            mimeType: "image/png",
-          },
-        },
-      ]);
-    });
-
-    it("detects tool result by toolCallId", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        toolCallId: "call-123",
-        content: "Tool output",
-      });
-
-      expect(result.role).toBe("toolResult");
-    });
-
-    it("detects tool result by tool_call_id (snake_case)", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        tool_call_id: "call-456",
-        content: "Tool output",
-      });
-
-      expect(result.role).toBe("toolResult");
-    });
-
-    it("detects tool messages by toolcall content blocks", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: [{ type: "toolcall", name: "Bash", arguments: { command: "pwd" } }],
-      });
-
-      expect(result.role).toBe("toolResult");
-      expect(result.content[0]).toEqual({
-        type: "toolcall",
-        text: undefined,
-        name: "Bash",
-        args: { command: "pwd" },
-      });
-    });
-
-    it("handles missing role", () => {
-      const result = normalizeMessage({ content: "No role" });
-      expect(result.role).toBe("unknown");
-    });
-
-    it("handles missing content", () => {
-      const result = normalizeMessage({ role: "user" });
-      expect(result.content).toStrictEqual([]);
-    });
-
-    it("uses current timestamp when not provided", () => {
-      const result = normalizeMessage({ role: "user", content: "Test" });
-      expect(result.timestamp).toBe(Date.now());
-    });
-
-    it("handles arguments field (alternative to args)", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: [{ type: "tool_use", name: "test", arguments: { foo: "bar" } }],
-      });
-
-      expect((result.content[0] as { args?: unknown }).args).toEqual({ foo: "bar" });
-    });
-
-    it("handles input field for anthropic tool_use blocks", () => {
-      const result = normalizeMessage({
-        role: "assistant",
-        content: [{ type: "tool_use", name: "Bash", input: { command: "pwd" } }],
-      });
-
-      expect((result.content[0] as { args?: unknown }).args).toEqual({ command: "pwd" });
-    });
-
-    it("preserves top-level sender labels", () => {
-      const result = normalizeMessage({
-        role: "user",
-        content: "Hello from QuietChat",
-        senderLabel: "Iris",
-      });
-
-      expect(result.senderLabel).toBe("Iris");
-    });
+  it("treats a prototype-named MEDIA file extension as an unknown document instead of throwing", () => {
+    const result = assistant("Intro\nMEDIA:/tmp/report.constructor\nOutro");
+    expect(result.content).toEqual([
+      text("Intro"),
+      media("/tmp/report.constructor", "document", "report.constructor"),
+      text("Outro"),
+    ]);
   });
 });

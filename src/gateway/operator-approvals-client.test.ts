@@ -1,6 +1,5 @@
-// Operator approvals client tests cover connect lifecycle, request framing,
-// scope-upgrade errors, and graceful shutdown behavior for approval operations.
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { resolveGatewayClientBootstrap } from "./client-bootstrap.js";
 
 const clientState = vi.hoisted(() => ({
   options: null as Record<string, unknown> | null,
@@ -15,6 +14,7 @@ const bootstrapState = vi.hoisted(() => ({
   url: "ws://127.0.0.1:18789",
   urlSource: "local loopback",
   auth: { token: "secret" as string | undefined, password: undefined as string | undefined },
+  tlsFingerprint: undefined as string | undefined,
 }));
 
 class MockGatewayClient {
@@ -56,16 +56,32 @@ class MockGatewayClient {
   }
 }
 
-vi.mock("./client-bootstrap.js", () => ({
-  resolveGatewayClientBootstrap: vi.fn(async () => ({
+const resolveGatewayClientBootstrapMock = vi.hoisted(() =>
+  vi.fn<typeof resolveGatewayClientBootstrap>(async () => ({
     url: bootstrapState.url,
     urlSource: bootstrapState.urlSource,
+    connectionDetails: {
+      url: bootstrapState.url,
+      urlSource: bootstrapState.urlSource,
+      message: `Gateway target: ${bootstrapState.url}`,
+    },
     auth: bootstrapState.auth,
+    tlsFingerprint: bootstrapState.tlsFingerprint,
   })),
+);
+
+vi.mock("./client-bootstrap.js", () => ({
+  resolveGatewayClientBootstrap: resolveGatewayClientBootstrapMock,
 }));
 
 vi.mock("./client.js", () => ({
   GatewayClient: MockGatewayClient,
+}));
+
+// mock-isolation: This transport fixture has no native credential worker broker.
+vi.mock("../infra/exec-approvals-socket.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../infra/exec-approvals-socket.js")>()),
+  readExecApprovalsSocket: vi.fn(async () => null),
 }));
 
 const { withOperatorApprovalsGatewayClient } = await import("./operator-approvals-client.js");
@@ -102,6 +118,7 @@ describe("withOperatorApprovalsGatewayClient", () => {
     bootstrapState.url = "ws://127.0.0.1:18789";
     bootstrapState.urlSource = "local loopback";
     bootstrapState.auth = { token: "secret", password: undefined };
+    bootstrapState.tlsFingerprint = undefined;
   });
 
   it("waits for hello before running the callback and stops cleanly", async () => {
@@ -113,6 +130,7 @@ describe("withOperatorApprovalsGatewayClient", () => {
     });
 
     expect(clientState.options?.scopes).toEqual(["operator.approvals"]);
+    expect(clientState.options?.caps).toEqual(["approvals", "session-scoped-events"]);
     expect(typeof clientState.options?.approvalRuntimeToken).toBe("string");
     expect(clientState.options?.deviceIdentity).toBeNull();
     expect(clientState.requestSpy).toHaveBeenCalledWith("exec.approval.resolve", {
@@ -125,12 +143,14 @@ describe("withOperatorApprovalsGatewayClient", () => {
   it("keeps device identity and omits approval runtime token for remote shared-auth approval clients", async () => {
     bootstrapState.url = "wss://gateway.example/ws";
     bootstrapState.urlSource = "config gateway.remote.url";
+    bootstrapState.tlsFingerprint = "sha256:remote";
 
     await runOperatorApprovalsGatewayClient();
 
     expect(clientState.options).not.toHaveProperty("deviceIdentity", null);
     expect(clientState.options?.deviceIdentity).toBeUndefined();
     expect(clientState.options).not.toHaveProperty("approvalRuntimeToken");
+    expect(clientState.options?.tlsFingerprint).toBe("sha256:remote");
   });
 
   it("keeps device identity for env loopback approval clients without runtime authority", async () => {
@@ -161,11 +181,6 @@ describe("withOperatorApprovalsGatewayClient", () => {
       url: "ws://127.0.0.1:18789",
       urlSource: "config gateway.remote.url",
     },
-    {
-      name: "env loopback gateway URL overrides",
-      url: "ws://127.0.0.1:18789",
-      urlSource: "env OPENCLAW_GATEWAY_URL",
-    },
   ])("omits approval runtime token for $name", async ({ url, urlSource, gatewayUrl }) => {
     bootstrapState.url = url;
     bootstrapState.urlSource = urlSource;
@@ -177,14 +192,6 @@ describe("withOperatorApprovalsGatewayClient", () => {
   it("keeps approval runtime token for local fallback gateway URLs", async () => {
     bootstrapState.url = "ws://127.0.0.1:18789";
     bootstrapState.urlSource = "missing gateway.remote.url (fallback local)";
-
-    await runOperatorApprovalsGatewayClient();
-
-    expectRuntimeTokenApprovalClient();
-  });
-
-  it("omits stored device identity for local runtime-token approval clients without shared auth", async () => {
-    bootstrapState.auth = { token: undefined, password: undefined };
 
     await runOperatorApprovalsGatewayClient();
 

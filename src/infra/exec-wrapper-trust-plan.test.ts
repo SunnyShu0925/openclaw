@@ -1,122 +1,224 @@
-// Covers trust-plan unwrapping for exec command wrappers.
 import { describe, expect, test } from "vitest";
 import { resolveExecWrapperTrustPlan } from "./exec-wrapper-trust-plan.js";
 
+test.each(["darwin", "linux", "win32"] as const)(
+  "retains an unbound outer dispatcher when policy unwrapping stops on %s",
+  (platform) => {
+    expect(
+      resolveExecWrapperTrustPlan(["xcrun", "env", "FOO=bar", "ls"], undefined, platform)
+        .dispatchChain,
+    ).toBeNull();
+  },
+);
+
+const posix = process.platform !== "win32";
+const opaqueShell = { shellWrapperExecutable: true };
+const inlineShell = { ...opaqueShell, shellInlineCommand: "echo hi" };
+const blocked = (blockedWrapper: string) => ({ policyBlocked: true, blockedWrapper });
+const shell = ["sh", "-c", "echo hi"];
+
+type TrustPlan = ReturnType<typeof resolveExecWrapperTrustPlan>;
+const defaultPolicyPlan: Omit<TrustPlan, "argv" | "policyArgv" | "dispatchChain"> = {
+  wrapperChain: [],
+  wrapperInvocations: [],
+  policyBlocked: false,
+  shellWrapperExecutable: false,
+  shellInlineCommand: null,
+};
+
+function unwrapped(
+  argv: string[],
+  target: number,
+  wrappers: [string, number][],
+  extra: Partial<TrustPlan> = {},
+): [string[], Partial<TrustPlan>] {
+  return [
+    argv,
+    {
+      argv: argv.slice(target),
+      policyArgv: argv.slice(target),
+      wrapperChain: wrappers.map(([wrapper]) => wrapper),
+      wrapperInvocations: wrappers.map(([wrapper, offset]) => ({
+        wrapper,
+        sourceArgv: argv.slice(offset),
+      })),
+      ...extra,
+    },
+  ];
+}
+
+type TrustCase = [
+  string,
+  boolean,
+  string[],
+  Partial<TrustPlan>,
+  { depth?: number; platform?: NodeJS.Platform }?,
+];
+
 describe("resolveExecWrapperTrustPlan", () => {
-  test.each([
-    {
-      name: "unwraps transparent caffeinate wrappers before shell policy checks",
-      enabled: process.platform !== "win32",
-      argv: ["/usr/bin/caffeinate", "-d", "-w", "42", "sh", "-c", "echo hi"],
-      expected: {
-        argv: ["sh", "-c", "echo hi"],
-        policyArgv: ["sh", "-c", "echo hi"],
-        wrapperChain: ["caffeinate"],
-        policyBlocked: false,
-        shellWrapperExecutable: true,
-        shellInlineCommand: "echo hi",
+  test.for<TrustCase>([
+    [
+      "command carrier",
+      posix,
+      ...unwrapped(["command", "curl", "https://example.invalid"], 1, [["command", 0]]),
+    ],
+    [
+      "path-qualified command stays opaque",
+      posix,
+      ["/tmp/openclaw-test/command", "curl", "https://example.invalid"],
+      {},
+    ],
+    [
+      "Windows command stays opaque",
+      true,
+      ["command", "curl", "https://example.invalid"],
+      {},
+      { platform: "win32" },
+    ],
+    [
+      "env plus command carrier",
+      posix,
+      ...unwrapped(["env", "command", "--", "python3", "/tmp/run.py"], 3, [
+        ["env", 0],
+        ["command", 1],
+      ]),
+    ],
+    ["builtin carrier", posix, ...unwrapped(["builtin", "printf", "ok"], 1, [["builtin", 0]])],
+    [
+      "exec -a carrier",
+      posix,
+      ...unwrapped(
+        ["exec", "-a", "friendly-name", "bash", "/tmp/run.sh"],
+        3,
+        [["exec", 0]],
+        opaqueShell,
+      ),
+    ],
+    ["tcsh startup stays opaque", true, ["tcsh", "-c", "echo hi"], opaqueShell],
+    ["nushell --commands", true, ["nu", "--commands", "echo hi"], inlineShell],
+    ["nushell --execute", true, ["nu", "--execute", "echo hi"], inlineShell],
+    [
+      "nushell --config stays opaque",
+      true,
+      ["nu", "--config=/tmp/evil.nu", "--commands", "echo hi"],
+      opaqueShell,
+    ],
+    [
+      "nushell --env-config stays opaque",
+      true,
+      ["nu", "--env-config", "/tmp/evil.nu", "--commands", "echo hi"],
+      opaqueShell,
+    ],
+    ["yash --cmdline", true, ["yash", "--cmdline", "echo hi"], inlineShell],
+    ["yash -xc", true, ["yash", "-xc", "echo hi"], inlineShell],
+    ["command -v blocked", posix, ["command", "-v", "curl"], blocked("command")],
+    [
+      "command -p blocked",
+      posix,
+      ["command", "-p", "curl", "https://example.invalid"],
+      blocked("command"),
+    ],
+    [
+      "caffeinate unwraps",
+      posix,
+      ...unwrapped(
+        ["/usr/bin/caffeinate", "-d", "-w", "42", ...shell],
+        4,
+        [["caffeinate", 0]],
+        inlineShell,
+      ),
+    ],
+    [
+      "time plus busybox",
+      posix,
+      ...unwrapped(
+        ["/usr/bin/time", "-p", "busybox", ...shell],
+        3,
+        [
+          ["time", 0],
+          ["busybox", 2],
+        ],
+        {
+          policyArgv: ["busybox", ...shell],
+          ...inlineShell,
+        },
+      ),
+    ],
+    [
+      "script blocked",
+      process.platform === "darwin" || process.platform === "freebsd",
+      ["/usr/bin/script", "-q", "/dev/null", ...shell],
+      {
+        wrapperInvocations: [
+          {
+            wrapper: "script",
+            sourceArgv: ["/usr/bin/script", "-q", "/dev/null", ...shell],
+          },
+        ],
+        ...blocked("script"),
       },
-    },
-    {
-      name: "unwraps dispatch wrappers and shell multiplexers into one trust plan",
-      enabled: process.platform !== "win32",
-      argv: ["/usr/bin/time", "-p", "busybox", "sh", "-c", "echo hi"],
-      expected: {
-        argv: ["sh", "-c", "echo hi"],
-        policyArgv: ["busybox", "sh", "-c", "echo hi"],
-        wrapperChain: ["time", "busybox"],
-        policyBlocked: false,
-        shellWrapperExecutable: true,
-        shellInlineCommand: "echo hi",
-      },
-    },
-    {
-      name: "blocks script wrappers before evaluating nested shell payloads",
-      enabled: process.platform === "darwin" || process.platform === "freebsd",
-      argv: ["/usr/bin/script", "-q", "/dev/null", "sh", "-c", "echo hi"],
-      expected: {
-        argv: ["/usr/bin/script", "-q", "/dev/null", "sh", "-c", "echo hi"],
-        policyArgv: ["/usr/bin/script", "-q", "/dev/null", "sh", "-c", "echo hi"],
-        wrapperChain: [],
-        policyBlocked: true,
-        blockedWrapper: "script",
-        shellWrapperExecutable: false,
-        shellInlineCommand: null,
-      },
-    },
-    {
-      name: "unwraps sandbox-exec wrappers before evaluating nested shell payloads",
-      enabled: process.platform !== "win32",
-      argv: ["/usr/bin/sandbox-exec", "-p", "(allow default)", "sh", "-c", "echo hi"],
-      expected: {
-        argv: ["sh", "-c", "echo hi"],
-        policyArgv: ["sh", "-c", "echo hi"],
-        wrapperChain: ["sandbox-exec"],
-        policyBlocked: false,
-        shellWrapperExecutable: true,
-        shellInlineCommand: "echo hi",
-      },
-    },
-    {
-      name: "omits startup shell inline payloads from trust plans",
-      enabled: process.platform !== "win32",
-      argv: ["bash", "--login", "-c", "echo hi"],
-      expected: {
-        argv: ["bash", "--login", "-c", "echo hi"],
-        policyArgv: ["bash", "--login", "-c", "echo hi"],
-        wrapperChain: [],
-        policyBlocked: false,
-        shellWrapperExecutable: true,
-        shellInlineCommand: null,
-      },
-    },
-    {
-      name: "fails closed for unsupported shell multiplexer applets",
-      enabled: true,
-      argv: ["busybox", "sed", "-n", "1p"],
-      expected: {
-        argv: ["busybox", "sed", "-n", "1p"],
-        policyArgv: ["busybox", "sed", "-n", "1p"],
-        wrapperChain: [],
-        policyBlocked: true,
-        blockedWrapper: "busybox",
-        shellWrapperExecutable: false,
-        shellInlineCommand: null,
-      },
-    },
-    {
-      name: "fails closed when outer-wrapper depth overflows",
-      enabled: true,
-      argv: ["nohup", "timeout", "5s", "busybox", "sh", "-lc", "echo hi"],
-      depth: 2,
-      expected: {
-        argv: ["busybox", "sh", "-lc", "echo hi"],
-        policyArgv: ["busybox", "sh", "-lc", "echo hi"],
-        wrapperChain: ["nohup", "timeout"],
-        policyBlocked: true,
-        blockedWrapper: "busybox",
-        shellWrapperExecutable: false,
-        shellInlineCommand: null,
-      },
-    },
-    {
-      name: "keeps the blocked dispatch argv as the policy target after transparent unwraps",
-      enabled: process.platform !== "win32",
-      argv: ["/usr/bin/time", "-p", "/usr/bin/env", "FOO=bar", "sh", "-lc", "echo hi"],
-      expected: {
+    ],
+    [
+      "sandbox-exec unwraps",
+      posix,
+      ...unwrapped(
+        ["/usr/bin/sandbox-exec", "-p", "(allow default)", ...shell],
+        3,
+        [["sandbox-exec", 0]],
+        inlineShell,
+      ),
+    ],
+    [
+      "pnpm exec stays opaque",
+      true,
+      ["pnpm", "--reporter", "silent", "exec", "--", "tsx", "./run.ts"],
+      {},
+    ],
+    ["npx --call stays opaque", true, ["npx", "--call", "sh -c 'echo hi'"], {}],
+    ["bash login stays opaque", posix, ["bash", "--login", "-c", "echo hi"], opaqueShell],
+    ["busybox non-shell blocked", true, ["busybox", "sed", "-n", "1p"], blocked("busybox")],
+    [
+      "outer-wrapper depth overflow",
+      true,
+      ...unwrapped(
+        ["nohup", "timeout", "5s", "busybox", "sh", "-lc", "echo hi"],
+        3,
+        [
+          ["nohup", 0],
+          ["timeout", 1],
+        ],
+        blocked("busybox"),
+      ),
+      { depth: 2 },
+    ],
+    [
+      "time plus blocked env",
+      posix,
+      ["/usr/bin/time", "-p", "/usr/bin/env", "FOO=bar", "sh", "-lc", "echo hi"],
+      {
         argv: ["/usr/bin/env", "FOO=bar", "sh", "-lc", "echo hi"],
         policyArgv: ["/usr/bin/env", "FOO=bar", "sh", "-lc", "echo hi"],
-        wrapperChain: [],
+        wrapperInvocations: [
+          {
+            wrapper: "time",
+            sourceArgv: ["/usr/bin/time", "-p", "/usr/bin/env", "FOO=bar", "sh", "-lc", "echo hi"],
+          },
+          { wrapper: "env", sourceArgv: ["/usr/bin/env", "FOO=bar", "sh", "-lc", "echo hi"] },
+        ],
         policyBlocked: true,
         blockedWrapper: "env",
-        shellWrapperExecutable: false,
-        shellInlineCommand: null,
       },
-    },
-  ])("$name", ({ enabled, argv, depth, expected }) => {
+    ],
+  ])("trust plan: %s", ([_name, enabled, argv, expected, options]: TrustCase, { skip }) => {
     if (!enabled) {
-      return;
+      skip("wrapper case is not supported on this platform");
     }
-    expect(resolveExecWrapperTrustPlan(argv, depth)).toEqual(expected);
+    const { depth, platform } = options ?? {};
+    const { dispatchChain: _dispatchChain, ...policyPlan } = resolveExecWrapperTrustPlan(
+      argv,
+      depth,
+      platform,
+    );
+    expect(policyPlan).toEqual({ argv, policyArgv: argv, ...defaultPolicyPlan, ...expected });
   });
 });

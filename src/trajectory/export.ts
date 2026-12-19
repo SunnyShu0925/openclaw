@@ -1,12 +1,23 @@
-// Trajectory export helpers package recorded trajectories for diagnostics.
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import { sanitizeDiagnosticPayload } from "../agents/payload-redaction.js";
-import type { AgentMessage } from "../agents/runtime/index.js";
-import { parseSessionFileEntriesWithWarnings } from "../agents/sessions/session-file-parser.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { sanitizeTrajectoryExportPayload } from "../agents/payload-redaction.js";
+import {
+  isSessionFileEntry,
+  parseSessionFileEntriesWithWarnings,
+} from "../agents/sessions/session-file-parser.js";
 import type { FileEntry, SessionEntry, SessionHeader } from "../agents/sessions/session-manager.js";
 import { resolveStateDir } from "../config/paths.js";
+import { parseSqliteSessionFileMarker } from "../config/sessions/legacy-sqlite-marker.js";
+import {
+  listSessionEntriesReadOnly,
+  loadSessionEntryReadOnly,
+  loadTranscriptEvents,
+  type SessionTranscriptRuntimeTarget,
+} from "../config/sessions/session-accessor.js";
+import { resolveSqliteSessionKey } from "../config/sessions/session-accessor.sqlite-scope-helpers.js";
+import { withSessionTranscriptHydrationCaller } from "../config/sessions/session-transcript-hydration-caller.js";
 import {
   isCanonicalSessionTranscriptEntry,
   scanSessionTranscriptTree,
@@ -17,17 +28,27 @@ import {
   supportBundleContents,
   textSupportBundleFile,
   writeSupportBundleDirectory,
-  type DiagnosticSupportBundleContent,
   type DiagnosticSupportBundleFile,
 } from "../logging/diagnostic-support-bundle.js";
 import {
   redactSupportString,
   type SupportRedactionContext,
 } from "../logging/diagnostic-support-redaction.js";
-import { redactSecrets, redactToolPayloadText } from "../logging/redact.js";
+import {
+  redactDiagnosticSupportBundleFile,
+  redactSecrets,
+  redactToolPayloadText,
+} from "../logging/redact.js";
+import {
+  hasMeaningfulRetiredMediaCarrier,
+  PERSISTED_LEGACY_MEDIA_KEYS,
+} from "../media/media-facts.js";
+import { parseAgentSessionKey } from "../routing/session-key.js";
+import { resolvePreferredSessionKeyForSessionIdMatches } from "../sessions/session-id-resolution.js";
 import { safeJsonStringify } from "../utils/safe-json.js";
-import { TRAJECTORY_RUNTIME_FILE_MAX_BYTES, safeTrajectorySessionFileName } from "./paths.js";
-import { isRegularNonSymlinkFile, resolveTrajectoryRuntimeFile } from "./runtime-file.js";
+import { safeTrajectorySessionFileName } from "./paths.js";
+import { loadTrajectoryRuntimeForExport } from "./runtime-export.js";
+import { transcriptMessageEvents } from "./transcript-message-events.js";
 import type {
   TrajectoryBundleManifest,
   TrajectoryBundleWarning,
@@ -35,24 +56,16 @@ import type {
   TrajectoryToolDefinition,
 } from "./types.js";
 
-// Trajectory bundle exporter: joins persisted session JSONL with runtime
-// trace JSONL, redacts local/support-sensitive data, and writes a portable
-// support bundle for debugging agent behavior.
 type BuildTrajectoryBundleParams = {
   outputDir: string;
-  sessionFile: string;
+  sessionFile?: string;
+  sessionTarget?: SessionTranscriptRuntimeTarget;
   sessionId: string;
   sessionKey?: string;
   workspaceDir: string;
-  runtimeFile?: string;
   systemPrompt?: string;
   tools?: TrajectoryToolDefinition[];
   maxTotalEvents?: number;
-};
-
-type RuntimeTrajectoryContext = {
-  systemPrompt?: string;
-  tools?: TrajectoryToolDefinition[];
 };
 
 type JsonRecord = Record<string, unknown>;
@@ -69,67 +82,29 @@ const MAX_TRAJECTORY_TOTAL_EVENTS = 250_000;
 const MAX_TRAJECTORY_SESSION_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_TRAJECTORY_WARNING_ROWS = 20;
 
+function normalizeCompleteSessionTarget(
+  target: SessionTranscriptRuntimeTarget | undefined,
+): SessionTranscriptRuntimeTarget | undefined {
+  if (!target) {
+    return undefined;
+  }
+  const agentId = normalizeOptionalString(target.agentId);
+  const sessionId = normalizeOptionalString(target.sessionId);
+  const sessionKey = normalizeOptionalString(target.sessionKey);
+  const storePath = normalizeOptionalString(target.storePath);
+  return agentId && sessionId && sessionKey && storePath
+    ? { agentId, sessionId, sessionKey, storePath }
+    : undefined;
+}
+
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function migrateLegacySessionEntries(entries: FileEntry[]): void {
-  const header = entries.find((entry): entry is SessionHeader => entry.type === "session");
-  const version = header?.version ?? 1;
-  if (version < 2) {
-    // Older session logs predate entry ids. Synthetic ids preserve branch order
-    // long enough to export the reachable suffix without mutating source files.
-    let previousId: string | null = null;
-    let index = 0;
-    for (const entry of entries) {
-      if (entry.type === "session") {
-        entry.version = 2;
-        continue;
-      }
-      const mutable = entry as unknown as Record<string, unknown>;
-      if (typeof mutable.id !== "string") {
-        mutable.id = `legacy-${index++}`;
-      }
-      mutable.parentId = previousId;
-      const entryId = mutable.id;
-      previousId = typeof entryId === "string" ? entryId : null;
-      if (entry.type === "compaction" && typeof mutable.firstKeptEntryIndex === "number") {
-        const target = entries[mutable.firstKeptEntryIndex];
-        if (target && target.type !== "session") {
-          mutable.firstKeptEntryId = (target as unknown as Record<string, unknown>).id;
-        }
-        delete mutable.firstKeptEntryIndex;
-      }
-    }
-  }
-  if (version < 3) {
-    for (const entry of entries) {
-      if (entry.type === "session") {
-        entry.version = 3;
-        continue;
-      }
-      if (entry.type === "message") {
-        const message = (entry as { message?: { role?: string } }).message;
-        if (message?.role === "hookMessage") {
-          message.role = "custom";
-        }
-      }
-    }
-  }
-}
-
-async function readSessionBranch(filePath: string): Promise<{
-  header: SessionHeader | null;
-  leafId: string | null;
-  branchEntries: SessionEntry[];
-  warnings: JsonlParseWarning[];
-}> {
-  const {
-    entries: fileEntries,
-    warnings: parseWarnings,
-    rowByEntry,
-  } = parseSessionFileEntriesWithWarnings(await fsp.readFile(filePath, "utf8"));
-  const warnings: JsonlParseWarning[] = parseWarnings.map((warning) => ({
+function formatSessionParseWarnings(
+  warnings: ReturnType<typeof parseSessionFileEntriesWithWarnings>["warnings"],
+): JsonlParseWarning[] {
+  return warnings.map((warning) => ({
     source: "session",
     code: warning.code,
     row: warning.row,
@@ -138,14 +113,139 @@ async function readSessionBranch(filePath: string): Promise<{
         ? "Skipped a session JSONL row that is not valid JSON."
         : "Skipped a session JSONL row that is not a session entry object.",
   }));
-  migrateLegacySessionEntries(fileEntries);
+}
+
+function collectSessionEntries(rows: readonly unknown[]) {
+  const entries: FileEntry[] = [];
+  const warnings: JsonlParseWarning[] = [];
+  const rowByEntry = new Map<FileEntry, number>();
+  for (const [index, value] of rows.entries()) {
+    if (!isSessionFileEntry(value)) {
+      warnings.push({
+        source: "session",
+        code: "invalid-session-row",
+        row: index + 1,
+        message: "Skipped a session JSONL row that is not a session entry object.",
+      });
+      continue;
+    }
+    entries.push(value);
+    rowByEntry.set(value, index + 1);
+  }
+  return { entries, warnings, rowByEntry };
+}
+
+async function readSessionEntries(params: {
+  sessionFile?: string;
+  sessionTarget?: SessionTranscriptRuntimeTarget;
+  sessionId: string;
+  sessionKey?: string;
+}) {
+  const completeTarget = normalizeCompleteSessionTarget(params.sessionTarget);
+  if (completeTarget) {
+    const targetKeyAgentId = parseAgentSessionKey(completeTarget.sessionKey)?.agentId;
+    const targetKeyEntry = loadSessionEntryReadOnly({
+      agentId: completeTarget.agentId,
+      sessionKey: completeTarget.sessionKey,
+      storePath: completeTarget.storePath,
+      projection: "list",
+    });
+    if (
+      completeTarget.sessionId !== params.sessionId ||
+      (params.sessionKey !== undefined && completeTarget.sessionKey !== params.sessionKey) ||
+      (targetKeyAgentId && targetKeyAgentId !== completeTarget.agentId) ||
+      (targetKeyEntry && targetKeyEntry.sessionId !== completeTarget.sessionId)
+    ) {
+      throw new Error("Trajectory export transcript target does not match the requested session");
+    }
+    const events = await loadTranscriptEvents({
+      agentId: completeTarget.agentId,
+      sessionId: completeTarget.sessionId,
+      sessionKey: completeTarget.sessionKey,
+      storePath: completeTarget.storePath,
+      maxEventBytes: MAX_TRAJECTORY_SESSION_FILE_BYTES,
+    });
+    return collectSessionEntries(events);
+  }
+  const incompleteTarget = params.sessionTarget
+    ? {
+        agentId: normalizeOptionalString(params.sessionTarget.agentId),
+        sessionId: normalizeOptionalString(params.sessionTarget.sessionId),
+        sessionKey: normalizeOptionalString(params.sessionTarget.sessionKey),
+        storePath: normalizeOptionalString(params.sessionTarget.storePath),
+      }
+    : undefined;
+  if (!params.sessionFile) {
+    throw new Error("Trajectory export requires a transcript identity or artifact file");
+  }
+  const marker = parseSqliteSessionFileMarker(params.sessionFile);
+  if (!marker) {
+    const { entries, warnings, rowByEntry } = parseSessionFileEntriesWithWarnings(
+      await fsp.readFile(params.sessionFile, "utf8"),
+    );
+    return {
+      entries,
+      warnings: formatSessionParseWarnings(warnings),
+      rowByEntry,
+    };
+  }
+  if (marker.sessionId !== params.sessionId) {
+    throw new Error("Trajectory export legacy marker does not match the requested session");
+  }
+  const targetKeyAgentId = parseAgentSessionKey(incompleteTarget?.sessionKey)?.agentId;
+  const markerEntries = new Map(
+    listSessionEntriesReadOnly({
+      agentId: marker.agentId,
+      storePath: marker.storePath,
+      projection: "list",
+    }).map(({ sessionKey, entry }) => [sessionKey, entry]),
+  );
+  const entryForKey = (key = "") => markerEntries.get(resolveSqliteSessionKey(key, marker.agentId));
+  const targetKeyEntry = entryForKey(incompleteTarget?.sessionKey);
+  if (
+    incompleteTarget &&
+    ((incompleteTarget.agentId && incompleteTarget.agentId !== marker.agentId) ||
+      (incompleteTarget.sessionId && incompleteTarget.sessionId !== marker.sessionId) ||
+      (targetKeyAgentId && targetKeyAgentId !== marker.agentId) ||
+      (incompleteTarget.sessionKey && targetKeyEntry?.sessionId !== marker.sessionId) ||
+      (incompleteTarget.storePath &&
+        path.resolve(incompleteTarget.storePath) !== path.resolve(marker.storePath)))
+  ) {
+    throw new Error("Trajectory export transcript target conflicts with the legacy marker");
+  }
+  const suppliedKeyEntry = entryForKey(params.sessionKey);
+  const matches = [...markerEntries].filter(([, entry]) => entry.sessionId === marker.sessionId);
+  if (suppliedKeyEntry && suppliedKeyEntry.sessionId !== marker.sessionId) {
+    throw new Error("Trajectory export session key conflicts with the legacy marker");
+  }
+  if (params.sessionKey && !suppliedKeyEntry && matches.length > 0) {
+    throw new Error("Trajectory export session key is not mapped to the legacy marker");
+  }
+  const markerSessionKey = suppliedKeyEntry
+    ? params.sessionKey
+    : (resolvePreferredSessionKeyForSessionIdMatches(matches, marker.sessionId) ??
+      (matches.length === 0 ? params.sessionKey : undefined));
+  if (!markerSessionKey && matches.length > 0) {
+    throw new Error("Trajectory export legacy marker session key is ambiguous");
+  }
+  return collectSessionEntries(
+    await loadTranscriptEvents({
+      agentId: marker.agentId,
+      sessionId: marker.sessionId,
+      ...(markerSessionKey ? { sessionKey: markerSessionKey } : {}),
+      storePath: marker.storePath,
+      maxEventBytes: MAX_TRAJECTORY_SESSION_FILE_BYTES,
+    }),
+  );
+}
+
+async function readSessionBranch(params: Parameters<typeof readSessionEntries>[0]) {
+  const { entries: fileEntries, warnings, rowByEntry } = await readSessionEntries(params);
   const header =
     fileEntries.find((entry): entry is SessionHeader => entry.type === "session") ?? null;
   const entries = fileEntries.filter(
     (entry): entry is SessionEntry =>
-      entry.type !== "session" &&
-      isCanonicalSessionTranscriptEntry(entry) &&
-      typeof (entry as { id?: unknown }).id === "string",
+      isCanonicalSessionTranscriptEntry(entry) && typeof entry.id === "string",
   );
   const tree = scanSessionTranscriptTree(fileEntries);
   if (!tree.hasLeafUpdate) {
@@ -206,89 +306,6 @@ async function readSessionBranch(filePath: string): Promise<{
   return { header, leafId: tree.leafId, branchEntries, warnings };
 }
 
-async function parseJsonlFile<T>(
-  filePath: string,
-  params: {
-    maxBytes: number;
-    maxEvents: number;
-    include?: (value: T) => boolean;
-    validate?: (value: unknown) => value is T;
-  },
-): Promise<{ events: T[]; warnings: JsonlParseWarning[] }> {
-  let stat;
-  try {
-    stat = await fsp.stat(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { events: [], warnings: [] };
-    }
-    throw error;
-  }
-  if (!stat.isFile()) {
-    return { events: [], warnings: [] };
-  }
-  if (stat.size > params.maxBytes) {
-    throw new Error(
-      `Trajectory runtime file is too large to export (${stat.size} bytes; limit ${params.maxBytes})`,
-    );
-  }
-  const rows = (await fsp.readFile(filePath, "utf8")).split(/\r?\n/u);
-  const parsed: T[] = [];
-  const warnings: JsonlParseWarning[] = [];
-  for (const [index, rawLine] of rows.entries()) {
-    const row = rawLine.trim();
-    if (!row) {
-      continue;
-    }
-    if (parsed.length >= params.maxEvents) {
-      throw new Error(
-        `Trajectory runtime file has too many events to export (limit ${params.maxEvents})`,
-      );
-    }
-    try {
-      const value = JSON.parse(row) as unknown;
-      if (!params.validate || params.validate(value)) {
-        const typedValue = value as T;
-        if (!params.include || params.include(typedValue)) {
-          parsed.push(typedValue);
-        }
-      } else {
-        warnings.push({
-          source: "runtime",
-          code: "invalid-runtime-event",
-          row: index + 1,
-          message: "Skipped a runtime trajectory JSONL row that does not match the session schema.",
-        });
-      }
-    } catch {
-      warnings.push({
-        source: "runtime",
-        code: "invalid-runtime-json",
-        row: index + 1,
-        message: "Skipped a runtime trajectory JSONL row that is not valid JSON.",
-      });
-    }
-  }
-  return { events: parsed, warnings };
-}
-
-function isRuntimeTrajectoryEvent(value: unknown): value is TrajectoryEvent {
-  if (!isRecord(value)) {
-    return false;
-  }
-  return (
-    value.traceSchema === "openclaw-trajectory" &&
-    value.schemaVersion === 1 &&
-    value.source === "runtime" &&
-    typeof value.type === "string" &&
-    typeof value.ts === "string" &&
-    !Number.isNaN(Date.parse(value.ts)) &&
-    isFiniteNumber(value.seq) &&
-    typeof value.sessionId === "string" &&
-    (!("data" in value) || value.data === undefined || isRecord(value.data))
-  );
-}
-
 function summarizeJsonlWarnings(warnings: JsonlParseWarning[]): TrajectoryBundleWarning[] {
   const byKey = new Map<string, TrajectoryBundleWarning>();
   for (const warning of warnings) {
@@ -313,13 +330,7 @@ function summarizeJsonlWarnings(warnings: JsonlParseWarning[]): TrajectoryBundle
 }
 
 function normalizeTimestamp(value: unknown): string {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const parsed = new Date(value);
-    if (!Number.isNaN(parsed.getTime())) {
-      return parsed.toISOString();
-    }
-  }
-  if (typeof value === "string") {
+  if (typeof value === "string" || (typeof value === "number" && Number.isFinite(value))) {
     const parsed = new Date(value);
     if (!Number.isNaN(parsed.getTime())) {
       return parsed.toISOString();
@@ -328,158 +339,29 @@ function normalizeTimestamp(value: unknown): string {
   return new Date(0).toISOString();
 }
 
-function resolveMessageEventType(message: AgentMessage): string {
-  if (message.role === "user") {
-    return "user.message";
+function assertCanonicalTrajectoryInputs(
+  entries: readonly SessionEntry[],
+  runtimeEvents: readonly TrajectoryEvent[],
+): void {
+  const branchHasLegacy = entries.some(
+    (entry) =>
+      entry.type === "message" &&
+      isRecord(entry.message) &&
+      (Object.hasOwn(entry.message, "media") ||
+        PERSISTED_LEGACY_MEDIA_KEYS.some((key) => Object.hasOwn(entry.message, key))),
+  );
+  const runtimeHasLegacy = runtimeEvents.some(
+    (event) =>
+      Array.isArray(event.data?.messagesSnapshot) &&
+      event.data.messagesSnapshot.some(
+        (message) => isRecord(message) && hasMeaningfulRetiredMediaCarrier(message),
+      ),
+  );
+  if (branchHasLegacy || runtimeHasLegacy) {
+    throw new Error(
+      "Trajectory export input contains retired top-level media fields; migrate the source transcript before exporting.",
+    );
   }
-  if (message.role === "assistant") {
-    return "assistant.message";
-  }
-  if (message.role === "toolResult") {
-    return "tool.result";
-  }
-  return `message.${message.role}`;
-}
-
-function extractAssistantToolCalls(
-  message: AgentMessage,
-): Array<{ id?: string; name?: string; arguments?: unknown; index: number }> {
-  if (message.role !== "assistant" || !Array.isArray(message.content)) {
-    return [];
-  }
-  return message.content.flatMap((block, index) => {
-    if (!block || typeof block !== "object") {
-      return [];
-    }
-    const typedBlock = block as {
-      type?: unknown;
-      id?: unknown;
-      name?: unknown;
-      arguments?: unknown;
-      input?: unknown;
-      parameters?: unknown;
-    };
-    const blockType =
-      typeof typedBlock.type === "string" ? typedBlock.type.trim().toLowerCase() : "";
-    if (blockType !== "toolcall" && blockType !== "tooluse" && blockType !== "functioncall") {
-      return [];
-    }
-    return [
-      {
-        id: typeof typedBlock.id === "string" ? typedBlock.id : undefined,
-        name: typeof typedBlock.name === "string" ? typedBlock.name : undefined,
-        arguments: typedBlock.arguments ?? typedBlock.input ?? typedBlock.parameters,
-        index,
-      },
-    ];
-  });
-}
-
-function sanitizeTrajectoryExportValue<T>(value: T): T {
-  return redactSecrets(sanitizeDiagnosticPayload(value)) as T;
-}
-
-function buildTranscriptEvents(params: {
-  entries: SessionEntry[];
-  sessionId: string;
-  sessionKey?: string;
-  workspaceDir: string;
-  traceId: string;
-}): TrajectoryEvent[] {
-  const events: TrajectoryEvent[] = [];
-  let seq = 0;
-  for (const entry of params.entries) {
-    const push = (type: string, data?: Record<string, unknown>) => {
-      events.push({
-        traceSchema: "openclaw-trajectory",
-        schemaVersion: 1,
-        traceId: params.traceId,
-        source: "transcript",
-        type,
-        ts: normalizeTimestamp(entry.timestamp),
-        seq: 0,
-        sourceSeq: (seq += 1),
-        sessionId: params.sessionId,
-        sessionKey: params.sessionKey,
-        workspaceDir: params.workspaceDir,
-        entryId: entry.id,
-        parentEntryId: entry.parentId,
-        data,
-      });
-    };
-
-    switch (entry.type) {
-      case "message": {
-        push(resolveMessageEventType(entry.message), {
-          message: sanitizeDiagnosticPayload(entry.message),
-        });
-        for (const toolCall of extractAssistantToolCalls(entry.message)) {
-          push("tool.call", {
-            toolCallId: toolCall.id,
-            name: toolCall.name,
-            arguments: sanitizeDiagnosticPayload(toolCall.arguments),
-            assistantEntryId: entry.id,
-            blockIndex: toolCall.index,
-          });
-        }
-        break;
-      }
-      case "compaction":
-        push("session.compaction", {
-          summary: entry.summary,
-          firstKeptEntryId: entry.firstKeptEntryId,
-          tokensBefore: entry.tokensBefore,
-          details: sanitizeDiagnosticPayload(entry.details),
-          fromHook: entry.fromHook ?? false,
-        });
-        break;
-      case "branch_summary":
-        push("session.branch_summary", {
-          fromId: entry.fromId,
-          summary: entry.summary,
-          details: sanitizeDiagnosticPayload(entry.details),
-          fromHook: entry.fromHook ?? false,
-        });
-        break;
-      case "custom":
-        push("session.custom", {
-          customType: entry.customType,
-          data: sanitizeDiagnosticPayload(entry.data),
-        });
-        break;
-      case "custom_message":
-        push("session.custom_message", {
-          customType: entry.customType,
-          content: sanitizeDiagnosticPayload(entry.content),
-          details: sanitizeDiagnosticPayload(entry.details),
-          display: entry.display,
-        });
-        break;
-      case "thinking_level_change":
-        push("session.thinking_level_change", {
-          thinkingLevel: entry.thinkingLevel,
-        });
-        break;
-      case "model_change":
-        push("session.model_change", {
-          provider: entry.provider,
-          modelId: entry.modelId,
-        });
-        break;
-      case "label":
-        push("session.label", {
-          targetId: entry.targetId,
-          label: entry.label,
-        });
-        break;
-      case "session_info":
-        push("session.info", {
-          name: entry.name,
-        });
-        break;
-    }
-  }
-  return events;
 }
 
 function sortTrajectoryEvents(events: TrajectoryEvent[]): TrajectoryEvent[] {
@@ -488,17 +370,12 @@ function sortTrajectoryEvents(events: TrajectoryEvent[]): TrajectoryEvent[] {
     transcript: 1,
     export: 2,
   };
-  const sorted = events.toSorted((left, right) => {
-    const byTs = left.ts.localeCompare(right.ts);
-    if (byTs !== 0) {
-      return byTs;
-    }
-    const bySource = sourceOrder[left.source] - sourceOrder[right.source];
-    if (bySource !== 0) {
-      return bySource;
-    }
-    return (left.sourceSeq ?? left.seq) - (right.sourceSeq ?? right.seq);
-  });
+  const sorted = events.toSorted(
+    (left, right) =>
+      left.ts.localeCompare(right.ts) ||
+      sourceOrder[left.source] - sourceOrder[right.source] ||
+      (left.sourceSeq ?? left.seq) - (right.sourceSeq ?? right.seq),
+  );
   for (const [index, event] of sorted.entries()) {
     event.seq = index + 1;
   }
@@ -513,26 +390,6 @@ function trajectoryJsonlFile(
     .map((event) => safeJsonStringify(event))
     .filter((line): line is string => Boolean(line));
   return jsonlSupportBundleFile(pathName, lines);
-}
-
-function redactTrajectoryBundleFileContent(
-  file: DiagnosticSupportBundleFile,
-): DiagnosticSupportBundleFile {
-  return {
-    ...file,
-    content: redactToolPayloadText(file.content),
-  };
-}
-
-function buildTrajectoryExportRedaction(params: {
-  workspaceDir: string;
-}): TrajectoryExportRedaction {
-  const env = process.env;
-  return {
-    env,
-    stateDir: resolveStateDir(env),
-    workspaceDir: path.resolve(params.workspaceDir),
-  };
 }
 
 function redactWorkspacePathString(value: string, redaction: TrajectoryExportRedaction): string {
@@ -554,8 +411,6 @@ function redactWorkspacePathString(value: string, redaction: TrajectoryExportRed
 
 function maybeRedactPathString(value: string, redaction: TrajectoryExportRedaction): string {
   const workspaceRedacted = redactWorkspacePathString(value, redaction);
-  // Redact only strings that look path-like after workspace substitution. This
-  // keeps ordinary model text readable while still removing local host details.
   if (
     workspaceRedacted !== value ||
     path.isAbsolute(workspaceRedacted) ||
@@ -563,7 +418,9 @@ function maybeRedactPathString(value: string, redaction: TrajectoryExportRedacti
     (redaction.env.HOME ? workspaceRedacted.includes(redaction.env.HOME) : false) ||
     (redaction.env.USERPROFILE ? workspaceRedacted.includes(redaction.env.USERPROFILE) : false)
   ) {
-    return redactSupportString(workspaceRedacted, redaction);
+    return redactSupportString(workspaceRedacted, redaction, {
+      maxLength: Number.MAX_SAFE_INTEGER,
+    });
   }
   return workspaceRedacted;
 }
@@ -614,8 +471,6 @@ function redactTrajectoryExportObjectKeys(
   const next: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
     const redactedKey = redactToolPayloadText(maybeRedactPathString(key, redaction));
-    // Object keys can contain file paths or tool payload snippets too. Preserve
-    // all entries even when redaction collapses two original keys together.
     next[uniqueRedactedObjectKey(redactedKey, usedKeys)] = redactTrajectoryExportObjectKeys(
       entry,
       redaction,
@@ -628,41 +483,17 @@ function redactTrajectoryExportValue(
   value: unknown,
   redaction: TrajectoryExportRedaction,
 ): unknown {
-  const redactedValue = sanitizeTrajectoryExportValue(redactLocalPathValues(value, redaction));
+  const redactedValue = redactSecrets(
+    sanitizeTrajectoryExportPayload(redactLocalPathValues(value, redaction)),
+  );
   return redactTrajectoryExportObjectKeys(redactedValue, redaction);
-}
-
-function redactEventForExport(
-  event: TrajectoryEvent,
-  redaction: TrajectoryExportRedaction,
-): TrajectoryEvent {
-  return redactTrajectoryExportValue(event, redaction) as TrajectoryEvent;
-}
-
-function resolveRuntimeContext(runtimeEvents: TrajectoryEvent[]): RuntimeTrajectoryContext {
-  const latestContext = runtimeEvents
-    .slice()
-    .toReversed()
-    .find((event) => event.type === "context.compiled");
-  const runtimeData = latestContext?.data;
-  const toolsValue = Array.isArray(runtimeData?.tools)
-    ? (runtimeData.tools as TrajectoryToolDefinition[])
-    : undefined;
-  return {
-    systemPrompt:
-      typeof runtimeData?.systemPrompt === "string" ? runtimeData.systemPrompt : undefined,
-    tools: toolsValue,
-  };
 }
 
 function resolveLatestRuntimeEventData(
   runtimeEvents: TrajectoryEvent[],
   type: string,
 ): JsonRecord | undefined {
-  const event = runtimeEvents
-    .slice()
-    .toReversed()
-    .find((candidate) => candidate.type === type);
+  const event = runtimeEvents.findLast((candidate) => candidate.type === type);
   return event?.data;
 }
 
@@ -699,203 +530,6 @@ function collectPotentialPathStrings(value: unknown): string[] {
   return [...found];
 }
 
-function markInvokedSkills(params: { skills: unknown; events: TrajectoryEvent[] }): unknown {
-  if (!params.skills || typeof params.skills !== "object") {
-    return params.skills;
-  }
-  const skillsRecord = params.skills as {
-    entries?: Array<Record<string, unknown>>;
-  };
-  if (!Array.isArray(skillsRecord.entries) || skillsRecord.entries.length === 0) {
-    return params.skills;
-  }
-  const invokedPaths = new Set(
-    params.events.flatMap((event) => {
-      if (event.type !== "tool.call") {
-        return [];
-      }
-      return collectPotentialPathStrings(event.data?.arguments);
-    }),
-  );
-  // Skill invocation is inferred from tool-call file paths in captured prompts;
-  // this keeps the export self-contained without re-reading skill state later.
-  const normalizedInvokedPaths = new Set(
-    [...invokedPaths].map((value) => normalizePathForMatch(value)),
-  );
-  const entries = skillsRecord.entries.map((entry) => {
-    const rawPath = typeof entry.filePath === "string" ? entry.filePath : undefined;
-    const normalizedPath = rawPath ? normalizePathForMatch(rawPath) : undefined;
-    const skillDirName =
-      rawPath?.replaceAll("\\", "/").split("/").slice(-2, -1)[0]?.toLowerCase() ?? undefined;
-    const invoked = normalizedPath
-      ? [...normalizedInvokedPaths].some(
-          (candidate) =>
-            candidate === normalizedPath ||
-            candidate.endsWith(normalizedPath) ||
-            (skillDirName ? candidate.endsWith(`/${skillDirName}/skill.md`) : false),
-        )
-      : false;
-    return invoked
-      ? {
-          ...entry,
-          invoked,
-          invocationDetectedBy: "tool-call-file-path",
-        }
-      : {
-          ...entry,
-          invoked: false,
-        };
-  });
-  return {
-    ...skillsRecord,
-    entries,
-  };
-}
-
-function buildMetadataCapture(params: {
-  manifest: TrajectoryBundleManifest;
-  runtimeEvents: TrajectoryEvent[];
-  events: TrajectoryEvent[];
-}): JsonRecord | undefined {
-  const runtimeMetadata = resolveLatestRuntimeEventData(params.runtimeEvents, "trace.metadata");
-  if (!runtimeMetadata) {
-    return undefined;
-  }
-  const modelFallback = (() => {
-    const latest = params.runtimeEvents
-      .slice()
-      .toReversed()
-      .find((event) => event.provider || event.modelId || event.modelApi);
-    if (!latest?.provider && !latest?.modelId && !latest?.modelApi) {
-      return undefined;
-    }
-    return {
-      provider: latest.provider,
-      name: latest.modelId,
-      api: latest.modelApi,
-    };
-  })();
-  return {
-    traceSchema: "openclaw-trajectory",
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    traceId: params.manifest.traceId,
-    sessionId: params.manifest.sessionId,
-    sessionKey: params.manifest.sessionKey,
-    harness: runtimeMetadata.harness,
-    model: runtimeMetadata.model ?? modelFallback,
-    config: runtimeMetadata.config,
-    plugins: runtimeMetadata.plugins,
-    skills: markInvokedSkills({
-      skills: runtimeMetadata.skills,
-      events: params.events,
-    }),
-    prompting: runtimeMetadata.prompting,
-    redaction: runtimeMetadata.redaction,
-    metadata: runtimeMetadata.metadata,
-  };
-}
-
-function buildArtifactsCapture(params: {
-  manifest: TrajectoryBundleManifest;
-  runtimeEvents: TrajectoryEvent[];
-}): JsonRecord | undefined {
-  const runtimeArtifacts = resolveLatestRuntimeEventData(params.runtimeEvents, "trace.artifacts");
-  const runtimeCompletion = resolveLatestRuntimeEventData(params.runtimeEvents, "model.completed");
-  const runtimeEnd = resolveLatestRuntimeEventData(params.runtimeEvents, "session.ended");
-  if (!runtimeArtifacts && !runtimeCompletion && !runtimeEnd) {
-    return undefined;
-  }
-  return {
-    traceSchema: "openclaw-trajectory",
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    traceId: params.manifest.traceId,
-    sessionId: params.manifest.sessionId,
-    sessionKey: params.manifest.sessionKey,
-    finalStatus: runtimeArtifacts?.finalStatus ?? runtimeEnd?.status,
-    aborted: runtimeArtifacts?.aborted ?? runtimeEnd?.aborted,
-    externalAbort: runtimeArtifacts?.externalAbort ?? runtimeEnd?.externalAbort,
-    timedOut: runtimeArtifacts?.timedOut ?? runtimeEnd?.timedOut,
-    idleTimedOut: runtimeArtifacts?.idleTimedOut ?? runtimeEnd?.idleTimedOut,
-    timedOutDuringCompaction:
-      runtimeArtifacts?.timedOutDuringCompaction ?? runtimeEnd?.timedOutDuringCompaction,
-    timedOutDuringToolExecution:
-      runtimeArtifacts?.timedOutDuringToolExecution ?? runtimeEnd?.timedOutDuringToolExecution,
-    promptError:
-      runtimeArtifacts?.promptError ?? runtimeEnd?.promptError ?? runtimeCompletion?.promptError,
-    promptErrorSource: runtimeArtifacts?.promptErrorSource ?? runtimeCompletion?.promptErrorSource,
-    terminalError:
-      runtimeArtifacts?.terminalError ??
-      runtimeEnd?.terminalError ??
-      runtimeCompletion?.terminalError,
-    usage: runtimeArtifacts?.usage ?? runtimeCompletion?.usage,
-    promptCache: runtimeArtifacts?.promptCache ?? runtimeCompletion?.promptCache,
-    compactionCount: runtimeArtifacts?.compactionCount ?? runtimeCompletion?.compactionCount,
-    assistantTexts: runtimeArtifacts?.assistantTexts ?? runtimeCompletion?.assistantTexts,
-    finalPromptText: runtimeArtifacts?.finalPromptText ?? runtimeCompletion?.finalPromptText,
-    itemLifecycle: runtimeArtifacts?.itemLifecycle,
-    toolMetas: runtimeArtifacts?.toolMetas,
-    didSendViaMessagingTool: runtimeArtifacts?.didSendViaMessagingTool,
-    successfulCronAdds: runtimeArtifacts?.successfulCronAdds,
-    messagingToolSentTexts: runtimeArtifacts?.messagingToolSentTexts,
-    messagingToolSentMediaUrls: runtimeArtifacts?.messagingToolSentMediaUrls,
-    messagingToolSentTargets: runtimeArtifacts?.messagingToolSentTargets,
-    lastToolError: runtimeArtifacts?.lastToolError,
-  };
-}
-
-function buildPromptsCapture(params: {
-  manifest: TrajectoryBundleManifest;
-  runtimeEvents: TrajectoryEvent[];
-  runtimeContext: RuntimeTrajectoryContext;
-}): JsonRecord | undefined {
-  const runtimeMetadata = resolveLatestRuntimeEventData(params.runtimeEvents, "trace.metadata");
-  const latestCompiled = resolveLatestRuntimeEventData(params.runtimeEvents, "context.compiled");
-  const submittedPrompts = params.runtimeEvents
-    .filter((event) => event.type === "prompt.submitted")
-    .map((event) => event.data?.prompt)
-    .filter((prompt): prompt is string => typeof prompt === "string");
-  const systemPrompt =
-    (typeof latestCompiled?.systemPrompt === "string" ? latestCompiled.systemPrompt : undefined) ??
-    params.runtimeContext.systemPrompt;
-  const skillsPrompt =
-    runtimeMetadata?.prompting &&
-    typeof runtimeMetadata.prompting === "object" &&
-    typeof (runtimeMetadata.prompting as JsonRecord).skillsPrompt === "string"
-      ? ((runtimeMetadata.prompting as JsonRecord).skillsPrompt as string)
-      : undefined;
-  const userPromptPrefixText =
-    runtimeMetadata?.prompting &&
-    typeof runtimeMetadata.prompting === "object" &&
-    typeof (runtimeMetadata.prompting as JsonRecord).userPromptPrefixText === "string"
-      ? ((runtimeMetadata.prompting as JsonRecord).userPromptPrefixText as string)
-      : undefined;
-  const promptReport =
-    runtimeMetadata?.prompting &&
-    typeof runtimeMetadata.prompting === "object" &&
-    typeof (runtimeMetadata.prompting as JsonRecord).systemPromptReport === "object"
-      ? (runtimeMetadata.prompting as JsonRecord).systemPromptReport
-      : undefined;
-  if (!systemPrompt && submittedPrompts.length === 0 && !skillsPrompt && !userPromptPrefixText) {
-    return undefined;
-  }
-  return {
-    traceSchema: "openclaw-trajectory",
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    traceId: params.manifest.traceId,
-    sessionId: params.manifest.sessionId,
-    sessionKey: params.manifest.sessionKey,
-    system: systemPrompt,
-    submittedPrompts,
-    latestSubmittedPrompt: submittedPrompts.at(-1),
-    skillsPrompt,
-    userPromptPrefixText,
-    systemPromptReport: promptReport,
-  };
-}
-
 export function resolveDefaultTrajectoryExportDir(params: {
   workspaceDir: string;
   sessionId: string;
@@ -911,52 +545,144 @@ export function resolveDefaultTrajectoryExportDir(params: {
   );
 }
 
-// Public export API used by CLI/tests. The bundle is intentionally sanitized
-// before writing so sharing it should not expose credentials or local paths.
-export async function exportTrajectoryBundle(params: BuildTrajectoryBundleParams): Promise<{
-  manifest: TrajectoryBundleManifest;
-  outputDir: string;
-  events: TrajectoryEvent[];
-  header: SessionHeader | null;
-  runtimeFile?: string;
-  supplementalFiles: string[];
-}> {
-  const redaction = buildTrajectoryExportRedaction({
-    workspaceDir: params.workspaceDir,
-  });
-  const sessionStat = await fsp.stat(params.sessionFile);
-  if (sessionStat.size > MAX_TRAJECTORY_SESSION_FILE_BYTES) {
-    throw new Error(
-      `Trajectory session file is too large to export (${sessionStat.size} bytes; limit ${MAX_TRAJECTORY_SESSION_FILE_BYTES})`,
-    );
+export async function exportTrajectoryBundle(params: BuildTrajectoryBundleParams) {
+  const env = process.env;
+  const redaction: TrajectoryExportRedaction = {
+    env,
+    stateDir: resolveStateDir(env),
+    workspaceDir: path.resolve(params.workspaceDir),
+  };
+  const sessionTarget = normalizeCompleteSessionTarget(params.sessionTarget);
+  if (params.sessionFile && !sessionTarget && !parseSqliteSessionFileMarker(params.sessionFile)) {
+    const sessionStat = await fsp.stat(params.sessionFile);
+    if (sessionStat.size > MAX_TRAJECTORY_SESSION_FILE_BYTES) {
+      throw new Error(
+        `Trajectory session file is too large to export (${sessionStat.size} bytes; limit ${MAX_TRAJECTORY_SESSION_FILE_BYTES})`,
+      );
+    }
   }
+
   const {
     header,
     leafId,
     branchEntries,
     warnings: sessionWarnings,
-  } = await readSessionBranch(params.sessionFile);
-  const runtimeFile = await resolveTrajectoryRuntimeFile({
-    runtimeFile: params.runtimeFile,
-    sessionFile: params.sessionFile,
-    sessionId: params.sessionId,
-  });
-  const runtimeParse = runtimeFile
-    ? await parseJsonlFile<TrajectoryEvent>(runtimeFile, {
-        maxBytes: TRAJECTORY_RUNTIME_FILE_MAX_BYTES,
-        maxEvents: MAX_TRAJECTORY_RUNTIME_EVENTS,
-        include: (value) => value.sessionId === params.sessionId,
-        validate: isRuntimeTrajectoryEvent,
-      })
-    : { events: [], warnings: [] };
-  const runtimeEvents = runtimeParse.events;
-  const transcriptEvents = buildTranscriptEvents({
-    entries: branchEntries,
-    sessionId: params.sessionId,
-    sessionKey: params.sessionKey,
-    workspaceDir: params.workspaceDir,
-    traceId: params.sessionId,
-  });
+  } = await withSessionTranscriptHydrationCaller("export", () =>
+    readSessionBranch({
+      sessionFile: params.sessionFile,
+      sessionTarget: params.sessionTarget,
+      sessionId: params.sessionId,
+      ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
+    }),
+  );
+  const marker = sessionTarget ?? parseSqliteSessionFileMarker(params.sessionFile);
+  if (marker && marker.sessionId !== params.sessionId) {
+    throw new Error("Trajectory runtime target does not match the requested session");
+  }
+  const runtimeEvents = await loadTrajectoryRuntimeForExport(marker, MAX_TRAJECTORY_RUNTIME_EVENTS);
+  assertCanonicalTrajectoryInputs(branchEntries, runtimeEvents);
+  const { sessionId, sessionKey, workspaceDir } = params;
+  const transcriptEvents = ((): TrajectoryEvent[] => {
+    const events: TrajectoryEvent[] = [];
+    let seq = 0;
+    const assistantEntryByCallId = new Map<string, string>();
+    for (const entry of branchEntries) {
+      const push = (
+        type: string,
+        data?: Record<string, unknown>,
+        timestamp: string | number = entry.timestamp,
+      ) => {
+        events.push({
+          traceSchema: "openclaw-trajectory",
+          schemaVersion: 1,
+          traceId: sessionId,
+          source: "transcript",
+          type,
+          ts: normalizeTimestamp(timestamp),
+          seq: 0,
+          sourceSeq: (seq += 1),
+          sessionId,
+          sessionKey,
+          workspaceDir,
+          entryId: entry.id,
+          parentEntryId: entry.parentId,
+          data,
+        });
+      };
+
+      switch (entry.type) {
+        case "message":
+          for (const [type, data, timestamp] of transcriptMessageEvents(
+            entry.id,
+            entry.message,
+            assistantEntryByCallId,
+          )) {
+            push(type, data, timestamp);
+          }
+          break;
+        case "compaction":
+          push("session.compaction", {
+            summary: entry.summary,
+            firstKeptEntryId: entry.firstKeptEntryId,
+            tokensBefore: entry.tokensBefore,
+            details: entry.details,
+            fromHook: entry.fromHook ?? false,
+          });
+          break;
+        case "reset":
+          push("session.reset", {
+            reason: entry.reason,
+            firstKeptEntryId: entry.firstKeptEntryId,
+          });
+          break;
+        case "branch_summary":
+          push("session.branch_summary", {
+            fromId: entry.fromId,
+            summary: entry.summary,
+            details: entry.details,
+            fromHook: entry.fromHook ?? false,
+          });
+          break;
+        case "custom":
+          push("session.custom", {
+            customType: entry.customType,
+            data: entry.data,
+          });
+          break;
+        case "custom_message":
+          push("session.custom_message", {
+            customType: entry.customType,
+            content: entry.content,
+            details: entry.details,
+            display: entry.display,
+          });
+          break;
+        case "thinking_level_change":
+          push("session.thinking_level_change", {
+            thinkingLevel: entry.thinkingLevel,
+          });
+          break;
+        case "model_change":
+          push("session.model_change", {
+            provider: entry.provider,
+            modelId: entry.modelId,
+          });
+          break;
+        case "label":
+          push("session.label", {
+            targetId: entry.targetId,
+            label: entry.label,
+          });
+          break;
+        case "session_info":
+          push("session.info", {
+            name: entry.name,
+          });
+          break;
+      }
+    }
+    return events;
+  })();
   const maxTotalEvents = params.maxTotalEvents ?? MAX_TRAJECTORY_TOTAL_EVENTS;
   const totalEventCount = runtimeEvents.length + transcriptEvents.length;
   if (totalEventCount > maxTotalEvents) {
@@ -965,7 +691,9 @@ export async function exportTrajectoryBundle(params: BuildTrajectoryBundleParams
     );
   }
   const rawEvents = sortTrajectoryEvents([...runtimeEvents, ...transcriptEvents]);
-  const events = rawEvents.map((event) => redactEventForExport(event, redaction));
+  const events = rawEvents.map(
+    (event) => redactTrajectoryExportValue(event, redaction) as TrajectoryEvent,
+  );
   const manifest: TrajectoryBundleManifest = {
     traceSchema: "openclaw-trajectory",
     schemaVersion: 1,
@@ -979,58 +707,233 @@ export async function exportTrajectoryBundle(params: BuildTrajectoryBundleParams
     runtimeEventCount: runtimeEvents.length,
     transcriptEventCount: transcriptEvents.length,
     sourceFiles: {
-      session: maybeRedactPathString(params.sessionFile, redaction),
-      runtime:
-        runtimeFile && (await isRegularNonSymlinkFile(runtimeFile))
-          ? maybeRedactPathString(runtimeFile, redaction)
-          : undefined,
+      session: maybeRedactPathString(
+        sessionTarget?.sessionKey ?? params.sessionFile ?? params.sessionId,
+        redaction,
+      ),
     },
   };
-  const warnings = summarizeJsonlWarnings([...sessionWarnings, ...runtimeParse.warnings]);
+  const warnings = summarizeJsonlWarnings(sessionWarnings);
   if (warnings.length > 0) {
     manifest.warnings = warnings;
   }
 
-  const bundleRuntimeContext = resolveRuntimeContext(runtimeEvents);
+  const compiledContext = resolveLatestRuntimeEventData(runtimeEvents, "context.compiled");
+  const systemPrompt =
+    typeof compiledContext?.systemPrompt === "string" ? compiledContext.systemPrompt : undefined;
+  const tools = Array.isArray(compiledContext?.tools) ? compiledContext.tools : undefined;
   const files: DiagnosticSupportBundleFile[] = [];
   const supplementalFiles: string[] = [];
-  const metadataCapture = buildMetadataCapture({
-    manifest,
-    runtimeEvents,
-    events: rawEvents,
+  const captureHeader = () => ({
+    traceSchema: "openclaw-trajectory",
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    traceId: manifest.traceId,
+    sessionId: manifest.sessionId,
+    sessionKey: manifest.sessionKey,
   });
-  const artifactsCapture = buildArtifactsCapture({
-    manifest,
-    runtimeEvents,
-  });
-  const promptsCapture = buildPromptsCapture({
-    manifest,
-    runtimeEvents,
-    runtimeContext: bundleRuntimeContext,
-  });
-  if (metadataCapture) {
-    files.push(
-      jsonSupportBundleFile(
-        "metadata.json",
-        redactTrajectoryExportValue(metadataCapture, redaction),
-      ),
-    );
-    supplementalFiles.push("metadata.json");
-  }
-  if (artifactsCapture) {
-    files.push(
-      jsonSupportBundleFile(
-        "artifacts.json",
-        redactTrajectoryExportValue(artifactsCapture, redaction),
-      ),
-    );
-    supplementalFiles.push("artifacts.json");
-  }
-  if (promptsCapture) {
-    files.push(
-      jsonSupportBundleFile("prompts.json", redactTrajectoryExportValue(promptsCapture, redaction)),
-    );
-    supplementalFiles.push("prompts.json");
+  const captures = {
+    "metadata.json": ((): JsonRecord | undefined => {
+      const runtimeMetadata = resolveLatestRuntimeEventData(runtimeEvents, "trace.metadata");
+      if (!runtimeMetadata) {
+        return undefined;
+      }
+      const latestModelEvent = runtimeEvents.findLast(
+        (event) => event.provider || event.modelId || event.modelApi,
+      );
+      const modelFallback = latestModelEvent
+        ? {
+            provider: latestModelEvent.provider,
+            name: latestModelEvent.modelId,
+            api: latestModelEvent.modelApi,
+          }
+        : undefined;
+      return {
+        ...captureHeader(),
+        harness: runtimeMetadata.harness,
+        model: runtimeMetadata.model ?? modelFallback,
+        config: runtimeMetadata.config,
+        plugins: runtimeMetadata.plugins,
+        skills: ((): unknown => {
+          if (!runtimeMetadata.skills || typeof runtimeMetadata.skills !== "object") {
+            return runtimeMetadata.skills;
+          }
+          const skillsRecord = runtimeMetadata.skills as {
+            entries?: Array<Record<string, unknown>>;
+          };
+          if (!Array.isArray(skillsRecord.entries) || skillsRecord.entries.length === 0) {
+            return runtimeMetadata.skills;
+          }
+          const normalizedInvokedPaths = new Set(
+            rawEvents.flatMap((event) =>
+              event.type === "tool.call"
+                ? collectPotentialPathStrings(event.data?.arguments).map(normalizePathForMatch)
+                : [],
+            ),
+          );
+          const entries = skillsRecord.entries.map((entry) => {
+            const rawPath = typeof entry.filePath === "string" ? entry.filePath : undefined;
+            const normalizedPath = rawPath ? normalizePathForMatch(rawPath) : undefined;
+            const skillDirName =
+              rawPath?.replaceAll("\\", "/").split("/").slice(-2, -1)[0]?.toLowerCase() ??
+              undefined;
+            const invoked = normalizedPath
+              ? [...normalizedInvokedPaths].some(
+                  (candidate) =>
+                    candidate === normalizedPath ||
+                    candidate.endsWith(normalizedPath) ||
+                    (skillDirName ? candidate.endsWith(`/${skillDirName}/skill.md`) : false),
+                )
+              : false;
+            return invoked
+              ? {
+                  ...entry,
+                  invoked,
+                  invocationDetectedBy: "tool-call-file-path",
+                }
+              : {
+                  ...entry,
+                  invoked: false,
+                };
+          });
+          return {
+            ...skillsRecord,
+            entries,
+          };
+        })(),
+        prompting: runtimeMetadata.prompting,
+        redaction: runtimeMetadata.redaction,
+        metadata: runtimeMetadata.metadata,
+      };
+    })(),
+    "artifacts.json": ((): JsonRecord | undefined => {
+      const cohortStart = runtimeEvents.findLastIndex((event) => event.type === "session.started");
+      const latestTimedEnd =
+        cohortStart < 0
+          ? runtimeEvents
+              .filter(
+                (event) => event.type === "session.ended" && isFiniteNumber(event.data?.startedAt),
+              )
+              .toSorted(
+                (left, right) => Number(left.data?.startedAt) - Number(right.data?.startedAt),
+              )
+              .at(-1)
+          : undefined;
+      const selectedEnd =
+        latestTimedEnd ??
+        (cohortStart < 0
+          ? runtimeEvents.findLast((event) => event.type === "session.ended")
+          : undefined);
+      const cohortRunId =
+        runtimeEvents[cohortStart]?.runId ?? selectedEnd?.runId ?? runtimeEvents.at(-1)?.runId;
+      const cohortEnd = selectedEnd
+        ? runtimeEvents.lastIndexOf(selectedEnd) + 1
+        : runtimeEvents.length;
+      const partialStart = selectedEnd
+        ? runtimeEvents.findLastIndex(
+            (event, index) =>
+              index < cohortEnd - 1 &&
+              event.type === "session.ended" &&
+              event.runId === cohortRunId,
+          ) + 1
+        : cohortStart;
+      const cohort = runtimeEvents
+        .slice(Math.max(0, partialStart), cohortEnd)
+        .filter((event) => cohortRunId === undefined || event.runId === cohortRunId);
+      const runtimeArtifacts = resolveLatestRuntimeEventData(cohort, "trace.artifacts");
+      const runtimeCompletion = resolveLatestRuntimeEventData(cohort, "model.completed");
+      const runtimeEnd = resolveLatestRuntimeEventData(cohort, "session.ended");
+      if (!runtimeArtifacts && !runtimeCompletion && !runtimeEnd) {
+        return undefined;
+      }
+      return {
+        ...captureHeader(),
+        finalStatus: runtimeArtifacts?.finalStatus ?? runtimeEnd?.status,
+        aborted: runtimeArtifacts?.aborted ?? runtimeEnd?.aborted,
+        externalAbort: runtimeArtifacts?.externalAbort ?? runtimeEnd?.externalAbort,
+        timedOut: runtimeArtifacts?.timedOut ?? runtimeEnd?.timedOut,
+        idleTimedOut: runtimeArtifacts?.idleTimedOut ?? runtimeEnd?.idleTimedOut,
+        timedOutDuringCompaction:
+          runtimeArtifacts?.timedOutDuringCompaction ?? runtimeEnd?.timedOutDuringCompaction,
+        timedOutDuringToolExecution:
+          runtimeArtifacts?.timedOutDuringToolExecution ?? runtimeEnd?.timedOutDuringToolExecution,
+        timedOutByRunBudget:
+          runtimeArtifacts?.timedOutByRunBudget ?? runtimeEnd?.timedOutByRunBudget,
+        promptError:
+          runtimeArtifacts?.promptError ??
+          runtimeEnd?.promptError ??
+          runtimeCompletion?.promptError,
+        promptErrorSource:
+          runtimeArtifacts?.promptErrorSource ?? runtimeCompletion?.promptErrorSource,
+        terminalError:
+          runtimeArtifacts?.terminalError ??
+          runtimeEnd?.terminalError ??
+          runtimeCompletion?.terminalError,
+        usage: runtimeArtifacts?.usage ?? runtimeCompletion?.usage,
+        promptCache: runtimeArtifacts?.promptCache ?? runtimeCompletion?.promptCache,
+        compactionCount: runtimeArtifacts?.compactionCount ?? runtimeCompletion?.compactionCount,
+        assistantTexts: runtimeArtifacts?.assistantTexts ?? runtimeCompletion?.assistantTexts,
+        stopReason:
+          runtimeArtifacts?.stopReason ?? runtimeCompletion?.stopReason ?? runtimeEnd?.stopReason,
+        finalPromptText: runtimeArtifacts?.finalPromptText ?? runtimeCompletion?.finalPromptText,
+        finalPromptTextOriginalLength:
+          runtimeArtifacts?.finalPromptTextOriginalLength ??
+          runtimeCompletion?.finalPromptTextOriginalLength,
+        itemLifecycle: runtimeArtifacts?.itemLifecycle,
+        toolMetas: runtimeArtifacts?.toolMetas,
+        didSendViaMessagingTool: runtimeArtifacts?.didSendViaMessagingTool,
+        successfulCronAdds: runtimeArtifacts?.successfulCronAdds,
+        messagingToolSentTexts: runtimeArtifacts?.messagingToolSentTexts,
+        messagingToolSentMediaUrls: runtimeArtifacts?.messagingToolSentMediaUrls,
+        messagingToolSentTargets: runtimeArtifacts?.messagingToolSentTargets,
+        lastToolError: runtimeArtifacts?.lastToolError,
+      };
+    })(),
+    "prompts.json": ((): JsonRecord | undefined => {
+      const runtimeMetadata = resolveLatestRuntimeEventData(runtimeEvents, "trace.metadata");
+      const submittedPrompts = runtimeEvents
+        .filter((event) => event.type === "prompt.submitted")
+        .map((event) => event.data?.prompt)
+        .filter((prompt): prompt is string => typeof prompt === "string");
+      const prompting =
+        runtimeMetadata?.prompting && typeof runtimeMetadata.prompting === "object"
+          ? (runtimeMetadata.prompting as JsonRecord)
+          : undefined;
+      const skillsPrompt =
+        typeof prompting?.skillsPrompt === "string" ? prompting.skillsPrompt : undefined;
+      const userPromptPrefixText =
+        typeof prompting?.userPromptPrefixText === "string"
+          ? prompting.userPromptPrefixText
+          : undefined;
+      const promptReport =
+        typeof prompting?.systemPromptReport === "object"
+          ? prompting.systemPromptReport
+          : undefined;
+      if (
+        !systemPrompt &&
+        submittedPrompts.length === 0 &&
+        !skillsPrompt &&
+        !userPromptPrefixText
+      ) {
+        return undefined;
+      }
+      return {
+        ...captureHeader(),
+        system: systemPrompt,
+        submittedPrompts,
+        latestSubmittedPrompt: submittedPrompts.at(-1),
+        skillsPrompt,
+        userPromptPrefixText,
+        systemPromptReport: promptReport,
+      };
+    })(),
+  };
+  for (const [fileName, capture] of Object.entries(captures)) {
+    if (!capture) {
+      continue;
+    }
+    files.push(jsonSupportBundleFile(fileName, redactTrajectoryExportValue(capture, redaction)));
+    supplementalFiles.push(fileName);
   }
   if (supplementalFiles.length > 0) {
     manifest.supplementalFiles = supplementalFiles;
@@ -1050,35 +953,29 @@ export async function exportTrajectoryBundle(params: BuildTrajectoryBundleParams
       ),
     ),
   );
-  if (bundleRuntimeContext.systemPrompt) {
+  if (systemPrompt) {
     files.push(
       textSupportBundleFile(
         "system-prompt.txt",
-        redactTrajectoryExportValue(bundleRuntimeContext.systemPrompt, redaction) as string,
+        redactTrajectoryExportValue(systemPrompt, redaction) as string,
       ),
     );
   }
-  if (bundleRuntimeContext.tools) {
-    files.push(
-      jsonSupportBundleFile(
-        "tools.json",
-        redactTrajectoryExportValue(bundleRuntimeContext.tools, redaction),
-      ),
-    );
+  if (tools) {
+    files.push(jsonSupportBundleFile("tools.json", redactTrajectoryExportValue(tools, redaction)));
   }
 
-  const redactedFiles = files.map(redactTrajectoryBundleFileContent);
-  const contents: DiagnosticSupportBundleContent[] = [...supportBundleContents(redactedFiles)];
-  manifest.contents = contents;
+  const redactedFiles = files.map(redactDiagnosticSupportBundleFile);
+  manifest.contents = supportBundleContents(redactedFiles);
   const redactedManifest = redactTrajectoryExportValue(
     manifest,
     redaction,
   ) as TrajectoryBundleManifest;
-  const manifestFile = redactTrajectoryBundleFileContent(
+  const manifestFile = redactDiagnosticSupportBundleFile(
     jsonSupportBundleFile("manifest.json", redactedManifest),
   );
 
-  await writeSupportBundleDirectory({
+  const writtenFiles = await writeSupportBundleDirectory({
     outputDir: params.outputDir,
     files: [manifestFile, ...redactedFiles],
   });
@@ -1088,8 +985,7 @@ export async function exportTrajectoryBundle(params: BuildTrajectoryBundleParams
     outputDir: params.outputDir,
     events,
     header,
-    runtimeFile:
-      runtimeFile && (await isRegularNonSymlinkFile(runtimeFile)) ? runtimeFile : undefined,
     supplementalFiles,
+    files: writtenFiles.map((file) => file.path),
   };
 }

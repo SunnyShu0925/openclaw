@@ -1,76 +1,150 @@
-/**
- * Reads OpenClaw session history for Codex transcript mirroring and sanitizes
- * image payloads before replaying messages into the app-server projector.
- */
-import fs from "node:fs/promises";
+import { resolveAgentHarnessHistoryLimits } from "openclaw/plugin-sdk/agent-harness-attempt-runtime";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
-import type { SessionEntry } from "openclaw/plugin-sdk/agent-sessions";
 import {
-  buildSessionContext,
-  migrateSessionEntries,
-  parseSessionEntries,
-} from "openclaw/plugin-sdk/agent-sessions";
+  readCodexBoundedSessionHistory,
+  sealCodexPromptHistoryMessage,
+} from "openclaw/plugin-sdk/codex-session-transcript-runtime";
 import {
-  resolveSessionTranscriptTarget,
-  type SessionTranscriptTargetParams,
+  getSessionEntryAsync,
+  parseSqliteSessionFileMarker,
+  type SqliteSessionFileMarker,
+} from "openclaw/plugin-sdk/session-store-runtime";
+import type {
+  TranscriptTurnAdmission,
+  SessionTranscriptTargetParams,
 } from "openclaw/plugin-sdk/session-transcript-runtime";
-import { sanitizeCodexHistoryImagePayloads } from "./image-payload-sanitizer.js";
-
-function isMissingFileError(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
-}
+import { resolveSessionTranscriptIdentity } from "openclaw/plugin-sdk/session-transcript-runtime";
+import {
+  consumeCodexHistory,
+  readCodexNativeHistory,
+  type ResolvedCodexHistoryTarget,
+} from "./session-history-read.js";
 
 export type CodexMirroredSessionHistoryTarget = {
   agentId?: string;
   sessionFile: string;
   sessionId: string;
   sessionKey?: string;
+  sessionTarget?: Partial<SessionTranscriptTargetParams>;
 };
 
-/** Returns sanitized session-context messages for a Codex mirrored session file. */
-export async function readCodexMirroredSessionHistoryMessages(
+export async function resolveCodexHistoryTarget(
   target: CodexMirroredSessionHistoryTarget,
-): Promise<AgentMessage[] | undefined> {
-  try {
-    await resolveSessionTranscriptTarget(resolveCodexHistoryTranscriptTarget(target));
-    const raw = await fs.readFile(target.sessionFile, "utf-8");
-    const entries = parseSessionEntries(raw);
-    if (entries.length === 0) {
-      return [];
+  admission?: TranscriptTurnAdmission,
+): Promise<ResolvedCodexHistoryTarget> {
+  if (target.sessionTarget) {
+    const { agentId, sessionId, sessionKey, storePath } = target.sessionTarget;
+    if (
+      !agentId ||
+      !sessionId ||
+      !sessionKey ||
+      !storePath ||
+      sessionId !== target.sessionId ||
+      (target.agentId !== undefined && agentId !== target.agentId) ||
+      (target.sessionKey !== undefined && sessionKey !== target.sessionKey)
+    ) {
+      return { kind: "empty" };
     }
-    const firstEntry = entries[0] as { type?: unknown; id?: unknown } | undefined;
-    if (firstEntry?.type !== "session" || typeof firstEntry.id !== "string") {
-      return undefined;
-    }
-    migrateSessionEntries(entries as SessionEntry[]);
-    const sessionEntries = entries.filter((entry): entry is SessionEntry => {
-      return (
-        entry !== null &&
-        typeof entry === "object" &&
-        !Array.isArray(entry) &&
-        (entry as { type?: unknown }).type !== "session"
-      );
-    });
-    return sanitizeCodexHistoryImagePayloads(
-      buildSessionContext(sessionEntries).messages,
-      "codex mirrored history",
-    );
-  } catch (error) {
-    // A new Codex session can be read before its transcript exists; other failures still warn.
-    if (isMissingFileError(error)) {
-      return [];
-    }
-    return undefined;
+    return { kind: "sqlite", target: { agentId, sessionId, sessionKey, storePath } };
   }
+  const sqliteMarker = parseSqliteSessionFileMarker(target.sessionFile);
+  if (sqliteMarker) {
+    if (
+      sqliteMarker.sessionId !== target.sessionId ||
+      (target.agentId !== undefined && sqliteMarker.agentId !== target.agentId)
+    ) {
+      return { kind: "empty" };
+    }
+    const sessionKey = await resolveSqliteMarkerSessionKey(target, sqliteMarker);
+    return sessionKey
+      ? {
+          kind: "sqlite",
+          target: {
+            agentId: sqliteMarker.agentId,
+            sessionId: sqliteMarker.sessionId,
+            sessionKey,
+            storePath: sqliteMarker.storePath,
+          },
+        }
+      : { kind: "empty" };
+  }
+  if (admission) {
+    if (
+      admission.sessionId !== target.sessionId ||
+      (target.agentId !== undefined && admission.agentId !== target.agentId) ||
+      (target.sessionKey !== undefined && admission.sessionKey !== target.sessionKey)
+    ) {
+      return { kind: "empty" };
+    }
+    return {
+      kind: "sqlite",
+      target: {
+        agentId: admission.agentId,
+        sessionId: admission.sessionId,
+        sessionKey: admission.sessionKey,
+        storePath: admission.storePath,
+      },
+    };
+  }
+  return { kind: "file", sessionFile: target.sessionFile };
 }
 
-function resolveCodexHistoryTranscriptTarget(
+export async function readCodexMirroredSessionHistoryMessages(
   target: CodexMirroredSessionHistoryTarget,
-): SessionTranscriptTargetParams {
-  return {
-    ...(target.agentId ? { agentId: target.agentId } : {}),
-    sessionFile: target.sessionFile,
-    sessionId: target.sessionId,
-    sessionKey: target.sessionKey ?? "",
-  };
+  admission?: TranscriptTurnAdmission,
+  signal?: AbortSignal,
+  mode: "prompt" | "writable" = "writable",
+): Promise<AgentMessage[] | undefined> {
+  signal?.throwIfAborted();
+  let result: AgentMessage[] | undefined;
+  const resolved = await resolveCodexHistoryTarget(target, admission);
+  const read = (messages: Iterable<AgentMessage>) =>
+    mode === "prompt" ? Array.from(messages, sealCodexPromptHistoryMessage) : Array.from(messages);
+  if (resolved.kind === "sqlite") {
+    result = await readCodexBoundedSessionHistory(
+      resolved.target,
+      { admission, signal, limits: resolveAgentHarnessHistoryLimits() },
+      mode,
+      (messages, header) =>
+        consumeCodexHistory(
+          messages,
+          header,
+          target.sessionId,
+          read,
+          "codex mirrored model context",
+        ),
+    );
+  } else {
+    const history = await readCodexNativeHistory(resolved, target.sessionId, read, admission);
+    result = history.status === "ok" ? history.value : undefined;
+  }
+  signal?.throwIfAborted();
+  return result;
+}
+
+async function resolveSqliteMarkerSessionKey(
+  target: CodexMirroredSessionHistoryTarget,
+  marker: SqliteSessionFileMarker,
+): Promise<string | undefined> {
+  const explicitSessionKey = target.sessionKey?.trim();
+  if (explicitSessionKey) {
+    const explicitEntry = await getSessionEntryAsync({
+      agentId: marker.agentId,
+      sessionKey: explicitSessionKey,
+      storePath: marker.storePath,
+    });
+    if (explicitEntry) {
+      return explicitEntry.sessionId === marker.sessionId ? explicitSessionKey : undefined;
+    }
+  }
+  return (
+    (
+      await resolveSessionTranscriptIdentity({
+        agentId: marker.agentId,
+        sessionId: marker.sessionId,
+        storePath: marker.storePath,
+        sessionKey: "",
+      })
+    ).sessionKey || undefined
+  );
 }

@@ -1,26 +1,24 @@
-/**
- * Tool display metadata registry.
- *
- * Agent UIs use this config to map tool names/actions to stable titles,
- * icons, and detail keys without embedding presentation data in tool handlers.
- */
 import type { ToolDisplaySpec as ToolDisplaySpecBase } from "./tool-display-common.js";
+import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
 
 type ToolDisplaySpec = ToolDisplaySpecBase & {
-  emoji?: string;
+  icon: string;
 };
 
-type ToolDisplayConfig = {
+export type ToolDisplayConfig = {
   version: number;
   fallback: ToolDisplaySpec;
   tools: Record<string, ToolDisplaySpec>;
 };
 
-/** Static display metadata for known tools plus fallback detail-key selection. */
-export const TOOL_DISPLAY_CONFIG: ToolDisplayConfig = {
+function displayTool(icon: string, title: string, detailKeys?: string[]): ToolDisplaySpec {
+  return detailKeys === undefined ? { icon, title } : { icon, title, detailKeys };
+}
+
+export const TOOL_DISPLAY_BASE = {
   version: 1,
   fallback: {
-    emoji: "🧩",
+    icon: "puzzle",
     detailKeys: [
       "command",
       "path",
@@ -44,602 +42,147 @@ export const TOOL_DISPLAY_CONFIG: ToolDisplayConfig = {
     ],
   },
   tools: {
-    bash: {
-      emoji: "🛠️",
-      title: "Bash",
-      detailKeys: ["command"],
+    bash: displayTool("squareTerminal", "Bash", ["command"]),
+    computer: displayTool("monitor", "Computer", [
+      "action",
+      "coordinate",
+      "text",
+      "node",
+      "nodeId",
+      "screenIndex",
+    ]),
+    mobile_ui: displayTool("monitorSmartphone", "Mobile UI", [
+      "action",
+      "mobileAction",
+      "snapshotId",
+      "node",
+      "nodeId",
+    ]),
+    screen: displayTool("monitor", "Screen", ["action", "sessionKey", "dock"]),
+    theme: displayTool("palette", "Theme", ["action", "id", "mode"]),
+    terminal: displayTool("squareTerminal", "Terminal", ["action", "sessionId", "command", "cwd"]),
+    portal: displayTool("globe", "Portal", ["action", "port", "id", "title", "path"]),
+    process: displayTool("squareTerminal", "Process", ["sessionId"]),
+    gateway_process: displayTool("squareTerminal", "Background Shell", ["action", "sessionId"]),
+    read: displayTool("fileText", "Read", ["path"]),
+    write: displayTool("edit", "Write", ["path"]),
+    edit: displayTool("penLine", "Edit", ["path"]),
+    personal_instructions: displayTool("penLine", "Personal Instructions", ["action", "agentId"]),
+    presence: displayTool("radio", "Presence"),
+    attach: displayTool("paperclip", "Attach", ["path", "url", "fileName"]),
+    api: displayTool("globe", "API", ["url", "endpoint", "path", "method", "name"]),
+    browser: displayTool("globe", "Browser"),
+    canvas: displayTool("image", "Canvas"),
+    dashboard: displayTool("layoutDashboard", "Dashboard", ["action", "tabId", "name", "title"]),
+    nodes: displayTool("monitorSmartphone", "Nodes"),
+    cron: displayTool("automations", "Cron"),
+    [AUTOMATIONS_TOOL_NAME]: displayTool("automations", "Automations"),
+    get_goal: displayTool("target", "Get Goal", []),
+    create_goal: displayTool("target", "Create Goal", ["objective", "token_budget"]),
+    update_goal: displayTool("target", "Update Goal", ["status"]),
+    progress_card: displayTool("listChecks", "Progress Card"),
+    ask_user: displayTool("shieldQuestion", "Ask User", ["questions.0.question"]),
+    secrets: displayTool("key", "Secrets", ["action", "name", "kind"]),
+    suggest_task: displayTool("spark", "Suggest Task", ["title", "tldr", "cwd"]),
+    dismiss_task: displayTool("trash", "Dismiss Task", ["task_id", "reason"]),
+    skill_workshop: displayTool("wrench", "Skill Workshop", ["action", "name", "proposal_id"]),
+    skill_library: displayTool("wrench", "Skill Library", ["action", "name", "skill_id"]),
+    openclaw: displayTool("claw", "OpenClaw", ["action", "path", "model"]),
+    gateway: displayTool("plug", "Gateway", ["action", "path"]),
+    plugins: displayTool("puzzle", "Plugins", ["action", "pluginId", "packageName", "query"]),
+    exec: displayTool("squareTerminal", "Exec", ["command"]),
+    tool_call: displayTool("wrench", "Tool Call", []),
+    dispatch_action: displayTool("wrench", "Tool Call", []),
+    tool_call_update: displayTool("wrench", "Tool Call", []),
+    session_status: displayTool("barChart", "Session Status", ["sessionKey", "model"]),
+    github_publish: displayTool("github", "GitHub Publish", ["title"]),
+    github_identity_status: displayTool("settings", "GitHub Identity Status", []),
+    session_project: displayTool("layers", "Session Project", ["action", "projectId"]),
+    sessions: displayTool("layers", "Session Settings"),
+    sessions_create: displayTool("layers", "New session", ["label", "agentId", "cwd", "group"]),
+    sessions_list: displayTool("layers", "Sessions", [
+      "kinds",
+      "label",
+      "agentId",
+      "search",
+      "limit",
+      "activeMinutes",
+      "includeDerivedTitles",
+      "includeLastMessage",
+      "messageLimit",
+    ]),
+    conversations_list: displayTool("messageSquare", "Conversations", ["channel", "limit"]),
+    conversations_send: displayTool("send", "Conversation Send", ["conversationRef"]),
+    conversations_turn: displayTool("arrowLeftRight", "Conversation Turn", [
+      "conversationRef",
+      "timeoutSeconds",
+    ]),
+    knowledge_record: {
+      ...displayTool("fileText", "Knowledge Record"),
+      progress: { label: "Read knowledge record", detailKeys: [] },
     },
-    process: {
-      emoji: "🧰",
-      title: "Process",
-      detailKeys: ["sessionId"],
-    },
-    read: {
-      emoji: "📖",
-      title: "Read",
-      detailKeys: ["path"],
-    },
-    write: {
-      emoji: "✍️",
-      title: "Write",
-      detailKeys: ["path"],
-    },
-    edit: {
-      emoji: "📝",
-      title: "Edit",
-      detailKeys: ["path"],
-    },
-    attach: {
-      emoji: "📎",
-      title: "Attach",
-      detailKeys: ["path", "url", "fileName"],
-    },
-    api: {
-      emoji: "🌐",
-      title: "API",
-      detailKeys: ["url", "endpoint", "path", "method", "name"],
-    },
-    browser: {
-      emoji: "🌐",
-      title: "Browser",
-      actions: {
-        status: {
-          label: "status",
-        },
-        start: {
-          label: "start",
-        },
-        stop: {
-          label: "stop",
-        },
-        tabs: {
-          label: "tabs",
-        },
-        open: {
-          label: "open",
-          detailKeys: ["targetUrl"],
-        },
-        focus: {
-          label: "focus",
-          detailKeys: ["targetId"],
-        },
-        close: {
-          label: "close",
-          detailKeys: ["targetId"],
-        },
-        snapshot: {
-          label: "snapshot",
-          detailKeys: ["targetUrl", "targetId", "ref", "element", "format"],
-        },
-        screenshot: {
-          label: "screenshot",
-          detailKeys: ["targetUrl", "targetId", "ref", "element"],
-        },
-        navigate: {
-          label: "navigate",
-          detailKeys: ["targetUrl", "targetId"],
-        },
-        console: {
-          label: "console",
-          detailKeys: ["level", "targetId"],
-        },
-        pdf: {
-          label: "pdf",
-          detailKeys: ["targetId"],
-        },
-        upload: {
-          label: "upload",
-          detailKeys: ["paths", "ref", "inputRef", "element", "targetId"],
-        },
-        dialog: {
-          label: "dialog",
-          detailKeys: ["accept", "promptText", "targetId"],
-        },
-        act: {
-          label: "act",
-          detailKeys: [
-            "request.kind",
-            "request.ref",
-            "request.selector",
-            "request.text",
-            "request.value",
-          ],
-        },
-      },
-    },
-    canvas: {
-      emoji: "🖼️",
-      title: "Canvas",
-      actions: {
-        present: {
-          label: "present",
-          detailKeys: ["target", "node", "nodeId"],
-        },
-        hide: {
-          label: "hide",
-          detailKeys: ["node", "nodeId"],
-        },
-        navigate: {
-          label: "navigate",
-          detailKeys: ["url", "node", "nodeId"],
-        },
-        eval: {
-          label: "eval",
-          detailKeys: ["javaScript", "node", "nodeId"],
-        },
-        snapshot: {
-          label: "snapshot",
-          detailKeys: ["format", "node", "nodeId"],
-        },
-        a2ui_push: {
-          label: "A2UI push",
-          detailKeys: ["jsonlPath", "node", "nodeId"],
-        },
-        a2ui_reset: {
-          label: "A2UI reset",
-          detailKeys: ["node", "nodeId"],
-        },
-      },
-    },
-    nodes: {
-      emoji: "📱",
-      title: "Nodes",
-      actions: {
-        status: {
-          label: "status",
-        },
-        describe: {
-          label: "describe",
-          detailKeys: ["node", "nodeId"],
-        },
-        pending: {
-          label: "pending",
-        },
-        approve: {
-          label: "approve",
-          detailKeys: ["requestId"],
-        },
-        reject: {
-          label: "reject",
-          detailKeys: ["requestId"],
-        },
-        notify: {
-          label: "notify",
-          detailKeys: ["node", "nodeId", "title", "body"],
-        },
-        camera_snap: {
-          label: "camera snap",
-          detailKeys: ["node", "nodeId", "facing", "deviceId"],
-        },
-        camera_list: {
-          label: "camera list",
-          detailKeys: ["node", "nodeId"],
-        },
-        camera_clip: {
-          label: "camera clip",
-          detailKeys: ["node", "nodeId", "facing", "duration", "durationMs"],
-        },
-        screen_record: {
-          label: "screen record",
-          detailKeys: ["node", "nodeId", "duration", "durationMs", "fps", "screenIndex"],
-        },
-        screen_snapshot: {
-          label: "screen snapshot",
-          detailKeys: ["node", "nodeId", "screenIndex", "maxWidth"],
-        },
-      },
-    },
-    cron: {
-      emoji: "⏰",
-      title: "Cron",
-      actions: {
-        status: {
-          label: "status",
-        },
-        list: {
-          label: "list",
-        },
-        add: {
-          label: "add",
-          detailKeys: ["job.name", "job.id", "job.schedule", "job.cron"],
-        },
-        update: {
-          label: "update",
-          detailKeys: ["id"],
-        },
-        remove: {
-          label: "remove",
-          detailKeys: ["id"],
-        },
-        run: {
-          label: "run",
-          detailKeys: ["id"],
-        },
-        runs: {
-          label: "runs",
-          detailKeys: ["id"],
-        },
-        wake: {
-          label: "wake",
-          detailKeys: ["text", "mode"],
-        },
-      },
-    },
-    get_goal: {
-      emoji: "🎯",
-      title: "Get Goal",
-      detailKeys: [],
-    },
-    create_goal: {
-      emoji: "🎯",
-      title: "Create Goal",
-      detailKeys: ["objective", "token_budget"],
-    },
-    update_goal: {
-      emoji: "🎯",
-      title: "Update Goal",
-      detailKeys: ["status"],
-    },
-    update_plan: {
-      emoji: "🗺️",
-      title: "Update Plan",
-      detailKeys: ["explanation", "plan.0.step"],
-    },
-    skill_workshop: {
-      emoji: "🧰",
-      title: "Skill Workshop",
-      detailKeys: ["action", "name", "proposal_id"],
-    },
-    crestodian: {
-      emoji: "🦀",
-      title: "Crestodian",
-      detailKeys: ["action", "path", "model"],
-    },
-    gateway: {
-      emoji: "🔌",
-      title: "Gateway",
-      actions: {
-        restart: {
-          label: "restart",
-          detailKeys: ["reason", "delayMs"],
-        },
-      },
-    },
-    exec: {
-      emoji: "🛠️",
-      title: "Exec",
-      detailKeys: ["command"],
-    },
-    tool_call: {
-      emoji: "🧰",
-      title: "Tool Call",
-      detailKeys: [],
-    },
-    tool_call_update: {
-      emoji: "🧰",
-      title: "Tool Call",
-      detailKeys: [],
-    },
-    session_status: {
-      emoji: "📊",
-      title: "Session Status",
-      detailKeys: ["sessionKey", "model"],
-    },
-    sessions_list: {
-      emoji: "🗂️",
-      title: "Sessions",
-      detailKeys: [
-        "kinds",
-        "label",
-        "agentId",
-        "search",
-        "limit",
-        "activeMinutes",
-        "includeDerivedTitles",
-        "includeLastMessage",
-        "messageLimit",
-      ],
+    knowledge_remember: {
+      ...displayTool("brain", "Knowledge Remember"),
+      progress: { label: "Remember knowledge", detailKeys: [] },
     },
     sessions_send: {
-      emoji: "📨",
-      title: "Session Send",
-      detailKeys: ["label", "sessionKey", "agentId", "timeoutSeconds"],
+      ...displayTool("send", "Session Send", ["label", "sessionKey", "agentId", "timeoutSeconds"]),
+      progress: { label: "Send to session", detailKeys: ["label"], referenceKey: "sessionKey" },
     },
     sessions_history: {
-      emoji: "🧾",
-      title: "Session History",
-      detailKeys: ["sessionKey", "limit", "includeTools"],
+      ...displayTool("fileText", "Session History", ["sessionKey", "limit", "includeTools"]),
+      progress: { label: "Read session history", detailKeys: [], referenceKey: "sessionKey" },
     },
-    transcripts: {
-      emoji: "🎙️",
-      title: "Transcripts",
-      actions: {
-        start: {
-          label: "start",
-          detailKeys: [
-            "sessionId",
-            "title",
-            "providerId",
-            "accountId",
-            "guildId",
-            "channelId",
-            "meetingUrl",
-          ],
-        },
-        stop: {
-          label: "stop",
-          detailKeys: ["sessionId"],
-        },
-        status: {
-          label: "status",
-        },
-        import: {
-          label: "import",
-          detailKeys: ["sessionId", "title", "providerId", "meetingUrl", "speakerLabel"],
-        },
-        summarize: {
-          label: "summarize",
-          detailKeys: ["sessionId"],
-        },
-      },
-    },
+    sessions_search: displayTool("search", "Session Search", ["query", "sessionKey", "limit"]),
+    transcripts: displayTool("mic", "Transcripts"),
     sessions_spawn: {
-      emoji: "🧑‍🔧",
-      title: "Sub-agent",
-      detailKeys: ["label", "task", "agentId", "model", "thinking", "runTimeoutSeconds", "cleanup"],
+      ...displayTool("bot", "Sub-agent", [
+        "label",
+        "taskName",
+        "agentId",
+        "model",
+        "thinking",
+        "runTimeoutSeconds",
+        "cleanup",
+      ]),
+      progress: { label: "Start subagent", detailKeys: ["label"] },
     },
-    subagents: {
-      emoji: "🤖",
-      title: "Subagents",
-      actions: {
-        list: {
-          label: "list",
-          detailKeys: ["recentMinutes"],
-        },
-        kill: {
-          label: "kill",
-          detailKeys: ["target"],
-        },
-        steer: {
-          label: "steer",
-          detailKeys: ["target"],
-        },
-      },
-    },
-    agents_list: {
-      emoji: "🧭",
-      title: "Agents",
-      detailKeys: [],
-    },
-    memory_search: {
-      emoji: "🧠",
-      title: "Memory Search",
-      detailKeys: ["query"],
-    },
-    memory_get: {
-      emoji: "📓",
-      title: "Memory Get",
-      detailKeys: ["path", "from", "lines"],
-    },
-    web_search: {
-      emoji: "🔎",
-      title: "Web Search",
-      detailKeys: ["query", "count"],
-    },
-    web_fetch: {
-      emoji: "📄",
-      title: "Web Fetch",
-      detailKeys: ["url", "extractMode", "maxChars"],
-    },
-    code_execution: {
-      emoji: "🧮",
-      title: "Code Execution",
-      detailKeys: ["task"],
-    },
-    message: {
-      emoji: "✉️",
-      title: "Message",
-      actions: {
-        send: {
-          label: "send",
-          detailKeys: ["provider", "to", "media", "replyTo", "threadId"],
-        },
-        poll: {
-          label: "poll",
-          detailKeys: ["provider", "to", "pollQuestion"],
-        },
-        react: {
-          label: "react",
-          detailKeys: ["provider", "to", "messageId", "emoji", "remove"],
-        },
-        reactions: {
-          label: "reactions",
-          detailKeys: ["provider", "to", "messageId", "limit"],
-        },
-        read: {
-          label: "read",
-          detailKeys: ["provider", "to", "limit"],
-        },
-        edit: {
-          label: "edit",
-          detailKeys: ["provider", "to", "messageId"],
-        },
-        delete: {
-          label: "delete",
-          detailKeys: ["provider", "to", "messageId"],
-        },
-        pin: {
-          label: "pin",
-          detailKeys: ["provider", "to", "messageId"],
-        },
-        unpin: {
-          label: "unpin",
-          detailKeys: ["provider", "to", "messageId"],
-        },
-        "list-pins": {
-          label: "list pins",
-          detailKeys: ["provider", "to"],
-        },
-        permissions: {
-          label: "permissions",
-          detailKeys: ["provider", "channelId", "to"],
-        },
-        "thread-create": {
-          label: "thread create",
-          detailKeys: ["provider", "channelId", "threadName"],
-        },
-        "thread-list": {
-          label: "thread list",
-          detailKeys: ["provider", "guildId", "channelId"],
-        },
-        "thread-reply": {
-          label: "thread reply",
-          detailKeys: ["provider", "channelId", "messageId"],
-        },
-        search: {
-          label: "search",
-          detailKeys: ["provider", "guildId", "query"],
-        },
-        sticker: {
-          label: "sticker",
-          detailKeys: ["provider", "to", "stickerId"],
-        },
-        "member-info": {
-          label: "member",
-          detailKeys: ["provider", "guildId", "userId"],
-        },
-        "role-info": {
-          label: "roles",
-          detailKeys: ["provider", "guildId"],
-        },
-        "emoji-list": {
-          label: "emoji list",
-          detailKeys: ["provider", "guildId"],
-        },
-        "emoji-upload": {
-          label: "emoji upload",
-          detailKeys: ["provider", "guildId", "emojiName"],
-        },
-        "sticker-upload": {
-          label: "sticker upload",
-          detailKeys: ["provider", "guildId", "stickerName"],
-        },
-        "role-add": {
-          label: "role add",
-          detailKeys: ["provider", "guildId", "userId", "roleId"],
-        },
-        "role-remove": {
-          label: "role remove",
-          detailKeys: ["provider", "guildId", "userId", "roleId"],
-        },
-        "channel-info": {
-          label: "channel",
-          detailKeys: ["provider", "channelId"],
-        },
-        "channel-list": {
-          label: "channels",
-          detailKeys: ["provider", "guildId"],
-        },
-        "voice-status": {
-          label: "voice",
-          detailKeys: ["provider", "guildId", "userId"],
-        },
-        "event-list": {
-          label: "events",
-          detailKeys: ["provider", "guildId"],
-        },
-        "event-create": {
-          label: "event create",
-          detailKeys: ["provider", "guildId", "eventName"],
-        },
-        timeout: {
-          label: "timeout",
-          detailKeys: ["provider", "guildId", "userId"],
-        },
-        kick: {
-          label: "kick",
-          detailKeys: ["provider", "guildId", "userId"],
-        },
-        ban: {
-          label: "ban",
-          detailKeys: ["provider", "guildId", "userId"],
-        },
-      },
-    },
-    apply_patch: {
-      emoji: "🩹",
-      title: "Apply Patch",
-      detailKeys: [],
-    },
-    image: {
-      emoji: "🖼️",
-      title: "Image",
-      detailKeys: ["path", "paths", "url", "urls", "prompt", "model"],
-    },
-    image_generate: {
-      emoji: "🎨",
-      title: "Image Generation",
-      actions: {
-        generate: {
-          label: "generate",
-          detailKeys: ["prompt", "model", "count", "resolution", "aspectRatio"],
-        },
-        list: {
-          label: "list",
-          detailKeys: ["provider", "model"],
-        },
-      },
-    },
-    music_generate: {
-      emoji: "🎵",
-      title: "Music Generation",
-      actions: {
-        generate: {
-          label: "generate",
-          detailKeys: ["prompt", "model", "durationSeconds", "format", "instrumental"],
-        },
-        list: {
-          label: "list",
-          detailKeys: ["provider", "model"],
-        },
-      },
-    },
-    video_generate: {
-      emoji: "🎬",
-      title: "Video Generation",
-      actions: {
-        generate: {
-          label: "generate",
-          detailKeys: [
-            "prompt",
-            "model",
-            "durationSeconds",
-            "resolution",
-            "aspectRatio",
-            "audio",
-            "watermark",
-          ],
-        },
-        list: {
-          label: "list",
-          detailKeys: ["provider", "model"],
-        },
-      },
-    },
-    pdf: {
-      emoji: "📑",
-      title: "PDF",
-      detailKeys: ["path", "paths", "url", "urls", "prompt", "pageRange", "model"],
-    },
-    sessions_yield: {
-      emoji: "⏸️",
-      title: "Yield",
-      detailKeys: ["message"],
-    },
-    tts: {
-      emoji: "🔊",
-      title: "TTS",
-      detailKeys: ["text", "channel"],
-    },
+    agents_wait: displayTool("clock", "Wait for Agents", ["ids", "timeoutSeconds"]),
+    structured_output: displayTool("fileText", "Structured Output", ["result"]),
+    subagents: displayTool("bot", "Subagents"),
+    agents_list: displayTool("users", "Agents", []),
+    memory_search: displayTool("search", "Memory Search", ["query"]),
+    memory_get: displayTool("brain", "Memory Get", ["path", "from", "lines"]),
+    skills_search: displayTool("search", "Skill Search", ["query"]),
+    skills_read: displayTool("fileText", "Skill Read", ["name"]),
+    web_search: displayTool("search", "Web Search", ["query", "count"]),
+    web_fetch: displayTool("globe", "Web Fetch", ["url", "extractMode", "maxChars"]),
+    code_execution: displayTool("braces", "Code Execution", ["task"]),
+    decision_evaluate: displayTool("shieldCheck", "Decision Evaluation", []),
+    message: displayTool("mail", "Message"),
+    apply_patch: displayTool("fileDiff", "Apply Patch", []),
+    image: displayTool("image", "Image", ["path", "paths", "url", "urls", "prompt", "model"]),
+    view_image: displayTool("image", "View Image", [
+      "path",
+      "paths",
+      "url",
+      "urls",
+      "prompt",
+      "model",
+    ]),
+    image_generate: displayTool("image", "Image Generation"),
+    music_generate: displayTool("music", "Music Generation"),
+    video_generate: displayTool("play", "Video Generation"),
+    pdf: displayTool("fileText", "PDF", [
+      "path",
+      "paths",
+      "url",
+      "urls",
+      "prompt",
+      "pageRange",
+      "model",
+    ]),
+    sessions_yield: displayTool("pause", "Yield"),
+    tts: displayTool("audioLines", "TTS", ["text", "channel"]),
   },
-};
+} satisfies ToolDisplayConfig;

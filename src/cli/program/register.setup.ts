@@ -1,59 +1,74 @@
-// Setup command registration: baseline setup by default, onboarding wizard when wizard flags appear.
+import { readStringValue } from "@openclaw/normalization-core/string-coerce";
 import type { Command } from "commander";
 import { formatDocsLink } from "../../../packages/terminal-core/src/links.js";
 import { theme } from "../../../packages/terminal-core/src/theme.js";
-import type { GatewayDaemonRuntime } from "../../commands/daemon-runtime.js";
-import type {
-  GatewayAuthChoice,
-  GatewayBind,
-  NodeManagerChoice,
-  ResetScope,
-  TailscaleMode,
-} from "../../commands/onboard-types.js";
+import type { RuntimeEnv } from "../../runtime.js";
 import { runCommandWithRuntime } from "../cli-utils.js";
-import { parsePort } from "../shared/parse-port.js";
-import { pickOnboardAuthOptionValues, registerOnboardAuthOptions } from "./register.onboard.js";
+import { hasExplicitOptions, listExplicitOptionFlagsExcept } from "../command-options.js";
+import { shouldStartLocalOnboarding } from "../fresh-install-config.js";
+import {
+  registerOnboardAuthOptions,
+  registerOnboardFlowOptions,
+  registerOnboardGatewayOptions,
+  registerOnboardRemoteOptions,
+  registerOnboardRuntimeOptions,
+  runOnboardCommand,
+} from "./register.onboard.js";
 
-function resolveInstallDaemonFlag(
-  command: unknown,
-  opts: { installDaemon?: boolean },
-): boolean | undefined {
-  if (!command || typeof command !== "object") {
-    return undefined;
-  }
-  const getOptionValueSource =
-    "getOptionValueSource" in command ? command.getOptionValueSource : undefined;
-  if (typeof getOptionValueSource !== "function") {
-    return undefined;
-  }
+const SYSTEM_AGENT_OPTION_NAMES = new Set(["message", "yes", "json"]);
+const BASELINE_OPTION_NAMES = new Set(["baseline", "workspace", "skipBootstrap", "json"]);
 
-  if (getOptionValueSource.call(command, "skipDaemon") === "cli") {
-    return false;
-  }
-  if (getOptionValueSource.call(command, "installDaemon") === "cli") {
-    return Boolean(opts.installDaemon);
-  }
-  return undefined;
+async function runSystemAgentEntry(
+  options: Record<string, unknown>,
+  runtime: RuntimeEnv,
+): Promise<void> {
+  const { runSystemAgentWithInference } =
+    await import("../../commands/system-agent-with-inference.js");
+  await runSystemAgentWithInference(
+    {
+      message: readStringValue(options.message),
+      yes: Boolean(options.yes),
+      json: Boolean(options.json),
+    },
+    runtime,
+  );
 }
 
-/** Register the `setup` command as an onboarding alias. */
+function addSystemAgentOptions(command: Command): Command {
+  return command
+    .option("-m, --message <text>", "Run one OpenClaw request")
+    .option("--yes", "Approve persistent config writes for one --message request", false)
+    .option("--json", "Output system overview or onboarding summary as JSON", false);
+}
+
 export function registerSetupCommand(program: Command): void {
   const command = program
     .command("setup")
-    .description("Alias for openclaw onboard")
+    .description("Chat with OpenClaw; onboard when setup is incomplete")
+    .option("--explain-error <text>", "Explain a redacted error locally without a model")
     .addHelpText(
       "after",
       () =>
         `\n${theme.heading("Examples:")}\n` +
         `  ${theme.command("openclaw setup")}\n` +
-        `    ${theme.muted("Run full onboarding for auth, models, Gateway, and channels.")}\n\n` +
+        `    ${theme.muted("Chat with OpenClaw, or onboard when setup is incomplete.")}\n` +
+        `  ${theme.command('openclaw setup -m "status"')}\n` +
+        `    ${theme.muted("Run one system-agent request.")}\n` +
+        `  ${theme.command("openclaw setup --wizard")}\n` +
+        `    ${theme.muted("Run full onboarding.")}\n\n` +
         `${theme.muted("Docs:")} ${formatDocsLink("/cli/setup", "docs.openclaw.ai/cli/setup")}\n`,
     )
     .option(
       "--workspace <dir>",
-      "Agent workspace directory (default: ~/.openclaw/workspace; stored as agents.defaults.workspace)",
+      "Workspace proposal for guided setup; persisted by baseline/classic/non-interactive setup",
     )
+    .option("--agent-name <name>", "Name for the first agent (or team coordinator)")
+    .option("--team", "Create a coordinator with researcher, writer, and reviewer specialists")
     .option("--wizard", "Run interactive onboarding", false)
+    .option(
+      "--terminal-path <launcher>",
+      "Expose an app-managed CLI in new terminals; do not run setup",
+    )
     .option(
       "--baseline",
       "Create baseline config/workspace/session folders without onboarding",
@@ -64,101 +79,102 @@ export function registerSetupCommand(program: Command): void {
       "Reset config + credentials + sessions before running onboarding (workspace only with --reset-scope full)",
     )
     .option("--reset-scope <scope>", "Reset scope: config|config+creds+sessions|full")
-    .option("--non-interactive", "Run onboarding without prompts", false)
-    .option("--classic", "Use the classic multi-step setup wizard", false)
-    .option(
-      "--accept-risk",
-      "Acknowledge that agents are powerful and full system access is risky (required for --non-interactive)",
-      false,
-    )
-    .option("--flow <flow>", "Onboard flow: quickstart|advanced|manual|import")
-    .option("--mode <mode>", "Onboard mode: local|remote");
+    .option("--non-interactive", "Run onboarding without prompts", false);
+  registerOnboardFlowOptions(command);
 
   registerOnboardAuthOptions(command);
+  registerOnboardGatewayOptions(command);
+  registerOnboardRuntimeOptions(command, "setup");
+  registerOnboardRemoteOptions(command);
 
-  command
-    .option("--gateway-port <port>", "Gateway port")
-    .option("--gateway-bind <mode>", "Gateway bind: loopback|tailnet|lan|auto|custom")
-    .option("--gateway-auth <mode>", "Gateway auth: token|password")
-    .option("--gateway-token <token>", "Gateway token (token auth)")
-    .option(
-      "--gateway-token-ref-env <name>",
-      "Gateway token SecretRef env var name (token auth; e.g. OPENCLAW_GATEWAY_TOKEN)",
-    )
-    .option("--gateway-password <password>", "Gateway password (password auth)")
-    .option("--tailscale <mode>", "Tailscale: off|serve|funnel")
-    .option("--tailscale-reset-on-exit", "Reset tailscale serve/funnel on exit")
-    .option("--install-daemon", "Install gateway service")
-    .option("--no-install-daemon", "Skip gateway service install")
-    .option("--skip-daemon", "Skip gateway service install")
-    .option("--daemon-runtime <runtime>", "Daemon runtime: node|bun")
-    .option("--skip-channels", "Skip channel setup")
-    .option("--skip-skills", "Skip skills setup")
-    .option("--skip-bootstrap", "Skip creating default agent workspace files")
-    .option("--skip-search", "Skip search provider setup")
-    .option("--skip-health", "Skip health check")
-    .option("--skip-ui", "Skip Control UI/TUI launch")
-    .option("--suppress-gateway-token-output", "Suppress token-bearing Gateway/UI output")
-    .option("--skip-hooks", "Accepted for onboard compatibility; hooks setup is skipped")
-    .option("--node-manager <name>", "Node manager for skills: npm|pnpm|bun")
-    .option("--import-from <provider>", "Migration provider to run during onboarding")
-    .option("--import-source <path>", "Source agent home for --import-from")
-    .option("--import-secrets", "Import supported secrets during onboarding migration", false)
-    .option("--remote-url <url>", "Remote Gateway WebSocket URL")
-    .option("--remote-token <token>", "Remote Gateway token (optional)")
-    .option("--json", "Output JSON summary", false)
-    .action(async (opts, commandRuntime) => {
-      const { defaultRuntime } = await import("../../runtime.js");
-      await runCommandWithRuntime(defaultRuntime, async () => {
-        if (opts.baseline) {
-          const { setupCommand } = await import("../../commands/setup.js");
-          await setupCommand({ workspace: opts.workspace as string | undefined }, defaultRuntime);
+  addSystemAgentOptions(command).action(async (rawOptions, commandRuntime: Command) => {
+    const { defaultRuntime, writeRuntimeJson } = await import("../../runtime.js");
+    await runCommandWithRuntime(defaultRuntime, async () => {
+      const options = rawOptions as Record<string, unknown>;
+      if (typeof options.explainError === "string") {
+        const unsupported = listExplicitOptionFlagsExcept(
+          commandRuntime,
+          new Set(["explainError", "json"]),
+        );
+        if (unsupported.length > 0) {
+          throw new Error(
+            "--explain-error cannot be combined with: " + unsupported.join(", ") + ".",
+          );
+        }
+        const { explainSystemAgentError } = await import("../../system-agent/error-explanation.js");
+        const reply = explainSystemAgentError(options.explainError);
+        if (options.json) {
+          writeRuntimeJson(defaultRuntime, { reply });
+        } else {
+          defaultRuntime.log(reply);
+        }
+        return;
+      }
+      if (options.terminalPath !== undefined) {
+        if (typeof options.terminalPath !== "string") {
+          throw new Error("--terminal-path requires an app-managed launcher path.");
+        }
+        const unsupported = listExplicitOptionFlagsExcept(
+          commandRuntime,
+          new Set(["terminalPath"]),
+        );
+        if (unsupported.length > 0) {
+          throw new Error(
+            "--terminal-path cannot be combined with: " + unsupported.join(", ") + ".",
+          );
+        }
+        const { installDesktopTerminalPath } = await import("../../daemon/terminal-cli.js");
+        defaultRuntime.log(await installDesktopTerminalPath(options.terminalPath, process.env));
+        return;
+      }
+      const hasOnboardingFlag =
+        listExplicitOptionFlagsExcept(commandRuntime, SYSTEM_AGENT_OPTION_NAMES).length > 0;
+      const hasSystemAgentRequest = hasExplicitOptions(commandRuntime, ["message", "yes"]);
+      let configured = false;
+      if (!hasOnboardingFlag && !hasSystemAgentRequest) {
+        const { readConfigFileSnapshot } = await import("../../config/config.js");
+        configured = !(await shouldStartLocalOnboarding(await readConfigFileSnapshot()));
+      }
+      if (
+        !hasOnboardingFlag &&
+        (hasSystemAgentRequest ||
+          (configured && ((process.stdin.isTTY && process.stdout.isTTY) || Boolean(options.json))))
+      ) {
+        await runSystemAgentEntry(options, defaultRuntime);
+        return;
+      }
+      if (options.baseline) {
+        const unsupportedOptions = listExplicitOptionFlagsExcept(
+          commandRuntime,
+          BASELINE_OPTION_NAMES,
+        );
+        if (unsupportedOptions.length > 0) {
+          const { rejectOnboardingOption } = await import("../../commands/onboard-options.js");
+          const message = `--baseline cannot be combined with: ${unsupportedOptions.join(", ")}.`;
+          rejectOnboardingOption({ json: options.json === true }, defaultRuntime, message);
           return;
         }
-        const installDaemon = resolveInstallDaemonFlag(commandRuntime, {
-          installDaemon: Boolean(opts.installDaemon),
-        });
-        const gatewayPort = parsePort(opts.gatewayPort);
-        const { setupWizardCommand } = await import("../../commands/onboard.js");
-        await setupWizardCommand(
+        const { setupCommand } = await import("../../commands/setup.js");
+        await setupCommand(
           {
-            workspace: opts.workspace as string | undefined,
-            nonInteractive: Boolean(opts.nonInteractive),
-            acceptRisk: Boolean(opts.acceptRisk),
-            classic: Boolean(opts.classic),
-            flow: opts.flow as "quickstart" | "advanced" | "manual" | "import" | undefined,
-            mode: opts.mode as "local" | "remote" | undefined,
-            ...pickOnboardAuthOptionValues(opts as Record<string, unknown>),
-            reset: Boolean(opts.reset),
-            resetScope: opts.resetScope as ResetScope | undefined,
-            gatewayPort: gatewayPort ?? undefined,
-            gatewayBind: opts.gatewayBind as GatewayBind | undefined,
-            gatewayAuth: opts.gatewayAuth as GatewayAuthChoice | undefined,
-            gatewayToken: opts.gatewayToken as string | undefined,
-            gatewayTokenRefEnv: opts.gatewayTokenRefEnv as string | undefined,
-            gatewayPassword: opts.gatewayPassword as string | undefined,
-            tailscale: opts.tailscale as TailscaleMode | undefined,
-            tailscaleResetOnExit: Boolean(opts.tailscaleResetOnExit),
-            installDaemon,
-            daemonRuntime: opts.daemonRuntime as GatewayDaemonRuntime | undefined,
-            skipChannels: Boolean(opts.skipChannels),
-            skipSkills: Boolean(opts.skipSkills),
-            skipBootstrap: Boolean(opts.skipBootstrap),
-            skipSearch: Boolean(opts.skipSearch),
-            skipHealth: Boolean(opts.skipHealth),
-            skipUi: Boolean(opts.skipUi),
-            suppressGatewayTokenOutput: Boolean(opts.suppressGatewayTokenOutput),
-            skipHooks: Boolean(opts.skipHooks),
-            nodeManager: opts.nodeManager as NodeManagerChoice | undefined,
-            importFrom: opts.importFrom as string | undefined,
-            importSource: opts.importSource as string | undefined,
-            importSecrets: Boolean(opts.importSecrets),
-            remoteUrl: opts.remoteUrl as string | undefined,
-            remoteToken: opts.remoteToken as string | undefined,
-            json: Boolean(opts.json),
+            workspace: readStringValue(options.workspace),
+            skipBootstrap: options.skipBootstrap === true,
+            json: Boolean(options.json),
           },
           defaultRuntime,
         );
-      });
+        return;
+      }
+      await runOnboardCommand(options, commandRuntime, defaultRuntime);
     });
+  });
+
+  addSystemAgentOptions(
+    program.command("crestodian", { hidden: true }).description("Deprecated: use openclaw setup"),
+  ).action(async (options) => {
+    const { defaultRuntime } = await import("../../runtime.js");
+    await runCommandWithRuntime(defaultRuntime, async () => {
+      await runSystemAgentEntry(options as Record<string, unknown>, defaultRuntime);
+    });
+  });
 }

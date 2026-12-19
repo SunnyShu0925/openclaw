@@ -1,18 +1,24 @@
-// Check Deadcode Unused Files tests cover check deadcode unused files script behavior.
 import { spawn } from "node:child_process";
-import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as waitForProcessTick } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
-import {
-  checkUnusedFiles,
-  compareUnusedFilesToAllowlist,
-  KNIP_MAX_BUFFER_BYTES,
-  parseKnipCompactUnusedFiles,
-  runKnipUnusedFiles,
-} from "../../scripts/check-deadcode-unused-files.mjs";
+import { expect, it, vi } from "vitest";
+import { checkUnusedFiles } from "../../scripts/check-deadcode-unused-files.mts";
+import { KNIP_MAX_BUFFER_BYTES, runKnip } from "../../scripts/deadcode-knip-runner.mts";
+import { killPidIfAlive } from "../../src/test-utils/process-tree.js";
+import { isProcessAlive } from "../helpers/process-wait.js";
+import { startProcessWatchdogFixture } from "../helpers/process-watchdog.js";
+import { awaitGateBeforeSettlement, createDeferred, withinTest } from "../helpers/promise.js";
+
+const KNIP_UNUSED_FILE_ARGS =
+  "--config config/knip.config.ts --production --no-progress --reporter compact --files --no-config-hints".split(
+    " ",
+  );
+const KNIP_UNUSED_FILE_SCAN_NAME = "production unused-file scan";
+const FAKE_KNIP_KILL_GRACE_MS = 50;
 
 class FakeKnipProcess extends EventEmitter {
   readonly stderr = new EventEmitter();
@@ -20,398 +26,217 @@ class FakeKnipProcess extends EventEmitter {
   pid = 12345;
 }
 
+function runFakeKnip(child: FakeKnipProcess, options: Parameters<typeof runKnip>[1] = {}) {
+  return runKnip(KNIP_UNUSED_FILE_ARGS, {
+    spawnCommand: () => child,
+    writeStatus: () => {},
+    ...options,
+  });
+}
+
+function knipResult(overrides: Partial<Awaited<ReturnType<typeof runKnip>>>) {
+  return {
+    errorCode: undefined,
+    errorMessage: undefined,
+    output: "",
+    stdout: overrides.output ?? "",
+    stderr: "",
+    signal: null,
+    status: 0,
+    ...overrides,
+  };
+}
+
 function finishFakeProcess(
   child: FakeKnipProcess,
   status: number | null,
   signal: NodeJS.Signals | null,
 ): void {
-  child.emit("exit", status, signal);
-  child.emit("close", status, signal);
+  queueMicrotask(() => {
+    child.emit("exit", status, signal);
+    child.emit("close", status, signal);
+  });
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
+type ProcessKillSignal = Parameters<typeof process.kill>[1];
+
+async function withFakeProcessSignals(
+  child: FakeKnipProcess,
+  run: (kills: ProcessKillSignal[]) => Promise<void>,
+) {
+  const originalKill = process.kill.bind(process);
+  const kills: ProcessKillSignal[] = [];
+  const restoredSignals: ProcessKillSignal[] = [];
+  let restored = false;
+  const killSpy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (Math.abs(pid) !== child.pid) {
+      return originalKill(pid, signal);
+    }
+    if (restored) {
+      restoredSignals.push(signal);
+    }
+    if (signal === 0) {
+      throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    }
+    if (!restored) {
+      kills.push(signal);
+      finishFakeProcess(child, null, (signal as NodeJS.Signals | undefined) ?? "SIGTERM");
+    }
     return true;
-  } catch {
-    return false;
-  }
-}
-
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => {
-    setTimeout(resolve, ms);
   });
-}
-
-async function waitForFile(filePath: string, timeoutMs: number): Promise<void> {
-  const deadlineAt = Date.now() + timeoutMs;
-  while (Date.now() < deadlineAt) {
-    if (existsSync(filePath)) {
-      return;
+  try {
+    await run(kills);
+  } finally {
+    restored = true;
+    try {
+      await waitForProcessTick(FAKE_KNIP_KILL_GRACE_MS);
+      expect(restoredSignals, "signaling survived process.kill mock restoration").toEqual([]);
+    } finally {
+      killSpy.mockRestore();
     }
-    await sleep(25);
   }
-  throw new Error(`timeout waiting for ${filePath}`);
 }
 
-async function waitForDead(pid: number, timeoutMs: number): Promise<void> {
-  const deadlineAt = Date.now() + timeoutMs;
-  while (Date.now() < deadlineAt) {
-    if (!isProcessAlive(pid)) {
-      return;
-    }
-    await sleep(25);
-  }
-  throw new Error(`process still alive: ${pid}`);
-}
-
-function waitForChildClose(
-  child: ReturnType<typeof spawn>,
-  timeoutMs = 5_000,
-): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error("child did not close before timeout"));
-    }, timeoutMs);
-    child.once("close", (code, signal) => {
-      clearTimeout(timeout);
-      resolve({ code, signal });
+async function waitForDescendantExit(pid: number, signal: AbortSignal): Promise<void> {
+  while (isProcessAlive(pid)) {
+    await waitForProcessTick(5, undefined, { signal }).catch((cause: unknown) => {
+      throw new Error(`process still alive: ${pid}`, { cause });
     });
-  });
+  }
 }
 
-describe("check-deadcode-unused-files", () => {
-  it("parses the compact Knip unused-file section", () => {
-    expect(
-      parseKnipCompactUnusedFiles(`
+it("rejects every compact Knip unused-file finding without an allowlist", () => {
+  expect(
+    checkUnusedFiles(`
 > openclaw@2026.4.27 deadcode:knip /repo
 > pnpm dlx knip --reporter compact --files
 
 Unused files (2)
 src/b.ts: src/b.ts
 src/a.ts: src/a.ts
+C:\\tmp\\outside.ts: C:\\tmp\\outside.ts
+\\\\server\\share\\outside.ts: \\\\server\\share\\outside.ts
 
 Unused dependencies (1)
 left-pad: package.json
 `),
-    ).toEqual(["src/a.ts", "src/b.ts"]);
+  ).toStrictEqual({
+    files: ["src/a.ts", "src/b.ts"],
+    ok: false,
+    message: `Unused files are not allowed:
+  src/a.ts
+  src/b.ts
+Delete the files or model their real entrypoints in Knip.`,
   });
+});
 
-  it("parses Knip's files-only compact output", () => {
-    expect(parseKnipCompactUnusedFiles("src/b.ts: src/b.ts\nsrc/a.ts: src/a.ts\n")).toEqual([
-      "src/a.ts",
-      "src/b.ts",
-    ]);
-  });
+it("keeps unused-file findings inside their own adjacent compact section", () => {
+  expect(
+    checkUnusedFiles(
+      [
+        "Unused dependencies (1)",
+        "not-a-file: src/dependency.ts",
+        "Unused files (1)",
+        "src/unused.ts",
+        "Unused exports (1)",
+        "src/export.ts: src/not-a-file.ts",
+      ].join("\n"),
+    ).files,
+  ).toEqual(["src/unused.ts"]);
+});
 
-  it("ignores pnpm dlx progress lines in files-only compact output", () => {
-    expect(
-      parseKnipCompactUnusedFiles(`
-Progress: resolved 21, reused 0, downloaded 0, added 0
-src/b.ts: src/b.ts
-Progress: resolved 65, reused 20, downloaded 1, added 21, done
-src/a.ts: src/a.ts
-`),
-    ).toEqual(["src/a.ts", "src/b.ts"]);
-  });
-
-  it("reports unexpected and stale allowlist entries", () => {
-    expect(
-      compareUnusedFilesToAllowlist(["src/a.ts", "src/new.ts"], ["src/a.ts", "src/old.ts"]),
-    ).toStrictEqual({
-      actual: ["src/a.ts", "src/new.ts"],
-      allowed: ["src/a.ts", "src/old.ts"],
-      unexpected: ["src/new.ts"],
-      stale: ["src/old.ts"],
-      duplicateAllowedCount: 0,
-      allowlistIsSorted: true,
-    });
-  });
-
-  it("accepts optional allowlist entries whether Knip reports them or not", () => {
-    expect(
-      compareUnusedFilesToAllowlist(
-        ["src/a.ts", "src/platform.ts"],
-        ["src/a.ts"],
-        ["src/platform.ts"],
-      ),
-    ).toStrictEqual({
-      actual: ["src/a.ts", "src/platform.ts"],
-      allowed: ["src/a.ts"],
-      allowlistIsSorted: true,
-      duplicateAllowedCount: 0,
-      unexpected: [],
-      stale: [],
-    });
-    expect(
-      compareUnusedFilesToAllowlist(["src/a.ts"], ["src/a.ts"], ["src/platform.ts"]),
-    ).toStrictEqual({
-      actual: ["src/a.ts"],
-      allowed: ["src/a.ts"],
-      allowlistIsSorted: true,
-      duplicateAllowedCount: 0,
-      unexpected: [],
-      stale: [],
-    });
-  });
-
-  it("accepts exactly allowlisted unused files", () => {
-    expect(checkUnusedFiles("Unused files (1)\nsrc/a.ts: src/a.ts\n", ["src/a.ts"])).toStrictEqual({
-      comparison: {
-        actual: ["src/a.ts"],
-        allowed: ["src/a.ts"],
-        allowlistIsSorted: true,
-        duplicateAllowedCount: 0,
-        stale: [],
-        unexpected: [],
-      },
-      ok: true,
-      message: "",
-    });
-  });
-
-  it("rejects unsorted allowlists", () => {
-    expect(
-      compareUnusedFilesToAllowlist(["src/a.ts", "src/b.ts"], ["src/b.ts", "src/a.ts"]),
-    ).toStrictEqual({
-      actual: ["src/a.ts", "src/b.ts"],
-      allowed: ["src/a.ts", "src/b.ts"],
-      allowlistIsSorted: false,
-      duplicateAllowedCount: 0,
-      stale: [],
-      unexpected: [],
-    });
-  });
-
-  it("runs Knip through a process-group-aware subprocess", async () => {
-    const calls: unknown[] = [];
-    const root = mkdtempSync(path.join(os.tmpdir(), "openclaw-knip-runner-"));
-    const pnpmExecPath = path.join(root, "pnpm.cjs");
-    writeFileSync(pnpmExecPath, "console.log('pnpm');\n", "utf8");
-
-    try {
-      const resultPromise = runKnipUnusedFiles({
-        nodeExecPath: "/test-node",
-        npmExecPath: pnpmExecPath,
-        spawnCommand(command: string, args: string[], options: unknown) {
-          calls.push({ args, command, options });
-          const child = new FakeKnipProcess();
-          queueMicrotask(() => {
-            child.stdout.emit("data", "partial stdout");
-            child.stderr.emit("data", "partial stderr");
-            finishFakeProcess(child, 0, null);
-          });
-          return child;
-        },
-        writeStatus: () => {},
-      });
-
-      const result = await resultPromise;
-
-      expect(calls).toHaveLength(1);
-      expect(calls[0]).toMatchObject({
-        args: [
-          pnpmExecPath,
-          "--config.minimum-release-age=0",
-          "dlx",
-          "--package",
-          "knip@6.8.0",
-          "knip",
-          "--config",
-          "config/knip.config.ts",
-          "--production",
-          "--no-progress",
-          "--reporter",
-          "compact",
-          "--files",
-          "--no-config-hints",
-        ],
-        command: "/test-node",
-        options: {
-          detached: process.platform !== "win32",
-          shell: false,
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      });
-      expect(result).toStrictEqual({
-        errorCode: undefined,
-        errorMessage: undefined,
-        output: "partial stdoutpartial stderr",
-        signal: null,
-        status: 0,
-      });
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to bare pnpm when no managed pnpm runner is available", async () => {
-    const calls: unknown[] = [];
-
-    const resultPromise = runKnipUnusedFiles({
-      env: { PATH: "" },
-      npmExecPath: "",
-      platform: "linux",
-      spawnCommand(command: string, args: string[], options: unknown) {
-        calls.push({ args, command, options });
-        const child = new FakeKnipProcess();
-        queueMicrotask(() => finishFakeProcess(child, 0, null));
-        return child;
-      },
-      writeStatus: () => {},
-    });
-
-    await resultPromise;
-
-    const call = calls[0] as { command: string };
-    expect(path.basename(call.command)).toBe("pnpm");
-    expect(call).toMatchObject({
-      args: [
-        "--config.minimum-release-age=0",
-        "dlx",
-        "--package",
-        "knip@6.8.0",
-        "knip",
-        "--config",
-        "config/knip.config.ts",
-        "--production",
-        "--no-progress",
-        "--reporter",
-        "compact",
-        "--files",
-        "--no-config-hints",
-      ],
-      options: {
-        detached: process.platform !== "win32",
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    });
-  });
-
-  it("emits heartbeat status and reports Knip timeouts", async () => {
+it.each([
+  ["timeout", "ETIMEDOUT", "", "Knip production unused-file scan timed out"],
+  ["output cap", "ENOBUFS", "too ", "Knip production unused-file scan exceeded 4 output bytes"],
+])(
+  "reports Knip %s and signals its process group",
+  async (kind, errorCode, output, errorMessage) => {
     const statuses: string[] = [];
     const child = new FakeKnipProcess();
-    const originalKill = process.kill.bind(process);
-    const kills: Array<NodeJS.Signals | number | undefined> = [];
-    process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
-      if (Math.abs(pid) === child.pid) {
-        if (signal === 0) {
-          throw Object.assign(new Error("gone"), { code: "ESRCH" });
-        }
-        kills.push(signal);
-        finishFakeProcess(child, null, (signal as NodeJS.Signals | undefined) ?? "SIGTERM");
-        return true;
-      }
-      return originalKill(pid, signal as NodeJS.Signals);
-    }) as typeof process.kill;
-    try {
-      const result = await runKnipUnusedFiles({
-        heartbeatMs: 1,
-        killGraceMs: 50,
-        maxBufferBytes: KNIP_MAX_BUFFER_BYTES,
-        spawnCommand: () => child,
-        timeoutMs: 5,
+    await withFakeProcessSignals(child, async (kills) => {
+      const timeout = kind === "timeout";
+      const result = runFakeKnip(child, {
+        ...(timeout ? { heartbeatMs: 1 } : {}),
+        killGraceMs: FAKE_KNIP_KILL_GRACE_MS,
+        maxBufferBytes: timeout ? KNIP_MAX_BUFFER_BYTES : 4,
+        scanName: KNIP_UNUSED_FILE_SCAN_NAME,
+        timeoutMs: timeout ? 5 : 1000,
         writeStatus: (message: string) => statuses.push(message),
       });
-
-      expect(statuses.some((message) => message.includes("still running"))).toBe(true);
-      expect(statuses.some((message) => message.includes("timed out"))).toBe(true);
-      expect(kills).toContain("SIGTERM");
-      expect(result).toStrictEqual({
-        errorCode: "ETIMEDOUT",
-        errorMessage: expect.stringContaining("Knip unused-file scan timed out"),
-        output: "",
-        signal: "SIGTERM",
-        status: null,
-      });
-    } finally {
-      process.kill = originalKill;
-    }
-  });
-
-  it.skipIf(process.platform === "win32")(
-    "waits for timed-out Knip process groups after the wrapper exits",
-    async () => {
-      const root = mkdtempSync(path.join(os.tmpdir(), "openclaw-knip-timeout-"));
-      const childPidPath = path.join(root, "child.pid");
-      let childPid = 0;
-
-      try {
-        const childScript = [
-          "process.on('SIGTERM', () => {});",
-          "setInterval(() => {}, 1000);",
-        ].join("");
-        const parentScript = [
-          "const { spawn } = require('node:child_process');",
-          "const fs = require('node:fs');",
-          `const child = spawn(process.execPath, ['-e', ${JSON.stringify(childScript)}], { stdio: 'ignore' });`,
-          "fs.writeFileSync(process.env.OPENCLAW_TEST_CHILD_PID, String(child.pid));",
-          "process.on('SIGTERM', () => process.exit(0));",
-          "setInterval(() => {}, 1000);",
-        ].join("");
-
-        const resultPromise = runKnipUnusedFiles({
-          env: { ...process.env, OPENCLAW_TEST_CHILD_PID: childPidPath },
-          killGraceMs: 50,
-          spawnCommand(_command: string, _args: string[], options: unknown) {
-            return spawn(process.execPath, ["-e", parentScript], {
-              ...(options as Parameters<typeof spawn>[2]),
-              env: { ...process.env, OPENCLAW_TEST_CHILD_PID: childPidPath },
-            });
-          },
-          timeoutMs: 100,
-          writeStatus: () => {},
-        });
-
-        await waitForFile(childPidPath, 2_000);
-        childPid = Number.parseInt(readFileSync(childPidPath, "utf8"), 10);
-        expect(isProcessAlive(childPid)).toBe(true);
-
-        await expect(resultPromise).resolves.toMatchObject({
-          errorCode: "ETIMEDOUT",
-        });
-        await waitForDead(childPid, 2_000);
-      } finally {
-        if (childPid && isProcessAlive(childPid)) {
-          process.kill(childPid, "SIGKILL");
-        }
-        rmSync(root, { recursive: true, force: true });
+      if (!timeout) {
+        child.stdout.emit("data", "too much output");
       }
-    },
-  );
+      await expect(result).resolves.toStrictEqual(
+        knipResult({
+          errorCode,
+          errorMessage: timeout ? expect.stringContaining(errorMessage) : errorMessage,
+          output,
+          signal: "SIGTERM",
+          status: null,
+        }),
+      );
+      if (timeout) {
+        expect(statuses.some((message) => message.includes("still running"))).toBe(true);
+        expect(statuses.some((message) => message.includes("timed out"))).toBe(true);
+      }
+      expect(kills).toEqual(["SIGTERM"]);
+    });
+  },
+);
 
-  it.skipIf(process.platform === "win32")(
-    "cleans active Knip descendants before forwarding parent SIGTERM",
-    async () => {
-      const root = mkdtempSync(path.join(os.tmpdir(), "openclaw-knip-parent-signal-"));
-      const childPidPath = path.join(root, "child.pid");
-      const readyPath = path.join(root, "child.ready");
-      const scriptUrl = pathToFileURL(path.resolve("scripts/check-deadcode-unused-files.mjs")).href;
-      let childPid = 0;
-      let runner: ReturnType<typeof spawn> | undefined;
+it.skipIf(process.platform === "win32").for(["timeout", "parent SIGTERM"])(
+  "cleans Knip descendants after %s",
+  async (mode, { signal }) => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "openclaw-knip-group-"));
+    const childPidPath = path.join(root, "child.pid");
+    const scriptUrl = pathToFileURL(path.resolve("scripts/deadcode-knip-runner.mts")).href;
+    let childPid = 0;
+    let runner: ReturnType<typeof spawn> | undefined;
+    const ready = createDeferred<number>();
+    let operation!: Promise<unknown>;
+    let releaseAndWait: (() => ReturnType<typeof runKnip>) | undefined;
 
-      try {
-        const childScript = [
-          "const fs = require('node:fs');",
-          "process.on('SIGTERM', () => {});",
-          `fs.writeFileSync(${JSON.stringify(childPidPath)}, String(process.pid));`,
-          "setInterval(() => {}, 1000);",
-        ].join("");
-        const parentScript = [
-          "const { spawn } = require('node:child_process');",
-          `spawn(process.execPath, ['-e', ${JSON.stringify(childScript)}], { stdio: 'ignore' });`,
-          `require('node:fs').writeFileSync(${JSON.stringify(readyPath)}, 'ready');`,
-          "process.on('SIGTERM', () => process.exit(0));",
-          "setInterval(() => {}, 1000);",
-        ].join("");
+    try {
+      const childScript = [
+        "process.on('SIGTERM', () => {});",
+        "process.send(process.pid);",
+        "setInterval(() => {}, 1000);",
+      ].join("");
+      const parentScript = [
+        "const { spawn } = require('node:child_process');",
+        "const fs = require('node:fs');",
+        `const child = spawn(process.execPath, ['-e', ${JSON.stringify(childScript)}], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });`,
+        `child.once('message', (pid) => { fs.writeFileSync(${JSON.stringify(childPidPath)}, String(pid)); process.send(pid); });`,
+        "process.on('SIGTERM', () => process.exit(0));",
+        "setInterval(() => {}, 1000);",
+      ].join("");
+      if (mode === "timeout") {
+        releaseAndWait = startProcessWatchdogFixture(() => {
+          const result = runKnip(KNIP_UNUSED_FILE_ARGS, {
+            killGraceMs: 50,
+            timeoutMs: 100,
+            writeStatus: () => {},
+            spawnCommand(_command, _args, options) {
+              const parent = spawn(process.execPath, ["-e", parentScript], {
+                ...options,
+                stdio: ["ignore", "pipe", "pipe", "ipc"],
+              });
+              parent.once("message", (pid: number) => ready.resolve(pid));
+              return parent;
+            },
+          });
+          operation = result;
+          return result;
+        });
+      } else {
         const runnerScript = [
           "import { spawn } from 'node:child_process';",
-          `import { runKnipUnusedFiles } from ${JSON.stringify(scriptUrl)};`,
-          "await runKnipUnusedFiles({",
+          `import { runKnip } from ${JSON.stringify(scriptUrl)};`,
+          `await runKnip(${JSON.stringify(KNIP_UNUSED_FILE_ARGS)}, {`,
           "  spawnCommand(_command, _args, options) {",
-          `    return spawn(process.execPath, ['-e', ${JSON.stringify(parentScript)}], options);`,
+          `    const parent = spawn(process.execPath, ['-e', ${JSON.stringify(parentScript)}], { ...options, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });`,
+          "    parent.once('message', (pid) => process.send(pid));",
+          "    return parent;",
           "  },",
           "  timeoutMs: 60_000,",
           "  writeStatus: () => {},",
@@ -420,112 +245,102 @@ src/a.ts: src/a.ts
 
         runner = spawn(process.execPath, ["--input-type=module", "-e", runnerScript], {
           cwd: process.cwd(),
-          stdio: ["ignore", "ignore", "pipe"],
+          stdio: ["ignore", "ignore", "pipe", "ipc"],
         });
-
-        await waitForFile(readyPath, 2_000);
-        await waitForFile(childPidPath, 2_000);
-        childPid = Number.parseInt(readFileSync(childPidPath, "utf8"), 10);
-        expect(isProcessAlive(childPid)).toBe(true);
-
-        runner.kill("SIGTERM");
-
-        await expect(waitForChildClose(runner)).resolves.toEqual({
-          code: null,
-          signal: "SIGTERM",
-        });
-        await waitForDead(childPid, 2_000);
-      } finally {
-        if (runner?.pid && isProcessAlive(runner.pid)) {
-          runner.kill("SIGKILL");
-        }
-        if (childPid && isProcessAlive(childPid)) {
-          process.kill(childPid, "SIGKILL");
-        }
-        rmSync(root, { recursive: true, force: true });
+        operation = once(runner, "close");
+        runner.once("message", (pid: number) => ready.resolve(pid));
       }
-    },
+      childPid = await withinTest(
+        awaitGateBeforeSettlement(
+          ready.promise,
+          operation,
+          `timeout waiting for pid in ${childPidPath}`,
+        ),
+        signal,
+      );
+      expect(isProcessAlive(childPid)).toBe(true);
+      if (releaseAndWait) {
+        await expect(withinTest(releaseAndWait(), signal)).resolves.toMatchObject({
+          errorCode: "ETIMEDOUT",
+        });
+        expect(isProcessAlive(childPid)).toBe(false);
+      } else {
+        runner?.kill("SIGTERM");
+        await expect(withinTest(operation, signal)).resolves.toEqual([null, "SIGTERM"]);
+        await waitForDescendantExit(childPid, signal);
+      }
+    } finally {
+      if (runner?.pid && isProcessAlive(runner.pid)) {
+        runner.kill("SIGTERM");
+      }
+      await releaseAndWait?.();
+      if (!childPid && existsSync(childPidPath)) {
+        childPid = Number(readFileSync(childPidPath, "utf8"));
+      }
+      killPidIfAlive(childPid || undefined);
+      await operation;
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it("keeps output delivered after process exit but before stdio close", async () => {
+  const child = new FakeKnipProcess();
+  const resultPromise = runFakeKnip(child);
+
+  child.stdout.emit("data", "before-exit\n");
+  child.emit("exit", 0, null);
+  child.stdout.emit("data", "after-exit\n");
+  child.emit("close", 0, null);
+
+  await expect(resultPromise).resolves.toStrictEqual(
+    knipResult({ output: "before-exit\nafter-exit\n" }),
+  );
+});
+
+it.each([
+  ["interleaved UTF-8", 8, "🦞", "📦", 1, undefined, "🦞📦"],
+  ["UTF-8 cut by byte cap", 4, "ab🦞", "", 4, "ENOBUFS", "ab"],
+] as const)("preserves %s", async (_name, maxBufferBytes, out, err, split, errorCode, output) => {
+  const child = new FakeKnipProcess();
+  child.pid = 0;
+  const resultPromise = runFakeKnip(child, { maxBufferBytes });
+  const streams = [
+    [child.stdout, Buffer.from(out)],
+    [child.stderr, Buffer.from(err)],
+  ] as const;
+  for (const first of [true, false]) {
+    for (const [stream, bytes] of streams) {
+      if (bytes.length) {
+        stream.emit("data", first ? bytes.subarray(0, split) : bytes.subarray(split));
+      }
+    }
+  }
+  const status = errorCode ? null : 0;
+  const signal = errorCode ? "SIGTERM" : null;
+  finishFakeProcess(child, status, signal);
+  await expect(resultPromise).resolves.toMatchObject({
+    errorCode,
+    output,
+    signal,
+    status,
+    stdout: errorCode ? "ab" : out,
+    stderr: errorCode ? "" : err,
+  });
+});
+
+it("reports spawn errors", async () => {
+  const child = new FakeKnipProcess();
+  const resultPromise = runFakeKnip(child);
+  queueMicrotask(() =>
+    child.emit("error", Object.assign(new Error("spawn pnpm ENOENT"), { code: "ENOENT" })),
   );
 
-  it("keeps output delivered after process exit but before stdio close", async () => {
-    const child = new FakeKnipProcess();
-    const resultPromise = runKnipUnusedFiles({
-      spawnCommand: () => child,
-      writeStatus: () => {},
-    });
-
-    child.stdout.emit("data", "before-exit\n");
-    child.emit("exit", 0, null);
-    child.stdout.emit("data", "after-exit\n");
-    child.emit("close", 0, null);
-
-    await expect(resultPromise).resolves.toStrictEqual({
-      errorCode: undefined,
-      errorMessage: undefined,
-      output: "before-exit\nafter-exit\n",
-      signal: null,
-      status: 0,
-    });
-  });
-
-  it("bounds captured Knip output", async () => {
-    const child = new FakeKnipProcess();
-    const originalKill = process.kill.bind(process);
-    process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
-      if (Math.abs(pid) === child.pid) {
-        if (signal === 0) {
-          throw Object.assign(new Error("gone"), { code: "ESRCH" });
-        }
-        finishFakeProcess(child, null, (signal as NodeJS.Signals | undefined) ?? "SIGTERM");
-        return true;
-      }
-      return originalKill(pid, signal as NodeJS.Signals);
-    }) as typeof process.kill;
-    try {
-      const resultPromise = runKnipUnusedFiles({
-        killGraceMs: 50,
-        maxBufferBytes: 4,
-        spawnCommand: () => child,
-        timeoutMs: 1000,
-        writeStatus: () => {},
-      });
-      child.stdout.emit("data", "too much output");
-
-      await expect(resultPromise).resolves.toStrictEqual({
-        errorCode: "ENOBUFS",
-        errorMessage: "Knip unused-file scan exceeded 4 output bytes",
-        output: "too ",
-        signal: "SIGTERM",
-        status: null,
-      });
-    } finally {
-      process.kill = originalKill;
-    }
-  });
-
-  it("reports spawn errors", async () => {
-    const resultPromise = runKnipUnusedFiles({
-      spawnCommand: () => {
-        const child = new FakeKnipProcess();
-        queueMicrotask(() =>
-          child.emit(
-            "error",
-            Object.assign(new Error("spawn pnpm ENOENT"), {
-              code: "ENOENT",
-            }),
-          ),
-        );
-        return child;
-      },
-      writeStatus: () => {},
-    });
-
-    await expect(resultPromise).resolves.toStrictEqual({
+  await expect(resultPromise).resolves.toStrictEqual(
+    knipResult({
       errorCode: "ENOENT",
       errorMessage: "spawn pnpm ENOENT",
-      output: "",
-      signal: null,
       status: null,
-    });
-  });
+    }),
+  );
 });

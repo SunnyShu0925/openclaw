@@ -1,20 +1,158 @@
-// Qa Lab tests cover QA evidence summary behavior.
 import { execFileSync } from "node:child_process";
+import { expectDefined } from "@openclaw/normalization-core";
 import { describe, expect, it } from "vitest";
 import {
   QA_EVIDENCE_SUMMARY_KIND,
-  QA_EVIDENCE_FILENAME,
-  QA_EVIDENCE_SUMMARY_SCHEMA_VERSION,
-  buildLiveTransportEvidenceSummary,
   buildPlaywrightEvidenceSummary,
+  buildQaOccurrenceEvidenceSummary,
   buildQaSuiteEvidenceSummary,
+  buildScriptEvidenceSummary,
   buildVitestEvidenceSummary,
+  getEffectiveQaEvidenceEntries,
+  mergeQaEvidenceSummaries,
+  projectQaEvidenceScenarioOutcomes,
+  type QaEvidenceIdentity,
+  type QaEvidenceOccurrence,
+  type QaEvidenceSummaryV3Entry,
   validateQaEvidenceSummaryJson,
 } from "./evidence-summary.js";
+import type { QaProviderMode } from "./providers/index.js";
+import { makeQaSuiteTestLaunch } from "./suite-test-helpers.js";
+
+const providerIdentityCases: {
+  name: string;
+  primaryModel: string;
+  providerMode: QaProviderMode;
+  providerId?: string;
+  expectedId: string;
+  expectedName: string | null;
+}[] = [
+  {
+    name: "known live provider with unknown model",
+    primaryModel: "",
+    providerMode: "live-frontier",
+    providerId: "openai",
+    expectedId: "openai",
+    expectedName: null,
+  },
+  {
+    name: "trimmed live fallback",
+    primaryModel: "",
+    providerMode: "live-frontier",
+    providerId: "  custom  ",
+    expectedId: "custom",
+    expectedName: null,
+  },
+  {
+    name: "explicit model wins conflicting fallback",
+    primaryModel: "custom/model",
+    providerMode: "live-frontier",
+    providerId: "openai",
+    expectedId: "custom",
+    expectedName: "model",
+  },
+  {
+    name: "omitted fallback",
+    primaryModel: "",
+    providerMode: "live-frontier",
+    expectedId: "live-frontier",
+    expectedName: null,
+  },
+  {
+    name: "blank fallback",
+    primaryModel: "",
+    providerMode: "live-frontier",
+    providerId: "   ",
+    expectedId: "live-frontier",
+    expectedName: null,
+  },
+  ...(["mock-openai", "aimock"] as const).flatMap((providerMode) => [
+    {
+      name: `${providerMode} ignores fallback with unknown model`,
+      primaryModel: "",
+      providerMode,
+      providerId: "custom",
+      expectedId: providerMode === "mock-openai" ? "openai" : "aimock",
+      expectedName: null,
+    },
+    {
+      name: `${providerMode} preserves model identity`,
+      primaryModel: "custom/model",
+      providerMode,
+      providerId: "openai",
+      expectedId: "custom",
+      expectedName: "model",
+    },
+  ]),
+];
+
+function suiteEvidence(params: Partial<Parameters<typeof buildQaSuiteEvidenceSummary>[0]>) {
+  return buildQaSuiteEvidenceSummary({
+    artifactPaths: [],
+    channelId: "qa-channel",
+    generatedAt: "2026-06-07T12:00:00.000Z",
+    primaryModel: "mock-openai/gpt-5.6-luna",
+    providerMode: "mock-openai",
+    scenarioDefinitions: [{ id: "dm-chat-baseline", title: "DM baseline conversation" }],
+    scenarioResults: [{ name: "DM baseline conversation", status: "pass" }],
+    ...params,
+  });
+}
 
 describe("evidence summary", () => {
+  for (const testCase of providerIdentityCases) {
+    it(`provider identity fallback: ${testCase.name}`, () => {
+      const { primaryModel, providerMode, providerId, expectedId, expectedName } = testCase;
+      const evidence = buildScriptEvidenceSummary({
+        artifactPaths: [],
+        generatedAt: "2026-09-10T00:00:00.000Z",
+        primaryModel,
+        providerMode,
+        providerId,
+        targets: [{ id: "provider-identity", title: "Provider identity", sourcePath: "probe.ts" }],
+        results: [
+          { id: "provider-identity", status: "blocked", failureMessage: "missing candidate" },
+        ],
+      });
+
+      expect(validateQaEvidenceSummaryJson(evidence)).toEqual(evidence);
+      expect(evidence.schemaVersion).toBe(2);
+      expect(evidence.entries[0]?.execution?.provider).toEqual({
+        id: expectedId,
+        model: { name: expectedName, ref: primaryModel || null },
+        ...(providerMode === "live-frontier"
+          ? { live: true, auth: providerMode }
+          : { live: false, fixture: providerMode }),
+      });
+      expect(evidence.entries[0]?.result).toEqual({
+        status: "blocked",
+        failure: { reason: "missing candidate" },
+      });
+    });
+  }
+
+  it("provider identity fallback: slim evidence still omits execution", () => {
+    const evidence = buildScriptEvidenceSummary({
+      artifactPaths: [],
+      evidenceMode: "slim",
+      generatedAt: "2026-09-10T00:00:00.000Z",
+      primaryModel: "",
+      providerMode: "live-frontier",
+      providerId: "openai",
+      targets: [{ id: "provider-identity", title: "Provider identity", sourcePath: "probe.ts" }],
+      results: [
+        { id: "provider-identity", status: "blocked", failureMessage: "missing candidate" },
+      ],
+    });
+
+    expect(validateQaEvidenceSummaryJson(evidence)).toEqual(evidence);
+    expect(evidence.evidenceMode).toBe("slim");
+    expect(evidence.entries[0]).not.toHaveProperty("execution");
+    expect(evidence.entries[0]?.result.status).toBe("blocked");
+  });
+
   it("builds QA suite evidence entries from catalog metadata", () => {
-    const evidence = buildQaSuiteEvidenceSummary({
+    const evidence = suiteEvidence({
       artifactPaths: [
         { kind: "summary", path: "qa-suite-summary.json" },
         { kind: "report", path: "qa-suite-report.md" },
@@ -25,104 +163,189 @@ describe("evidence summary", () => {
           title: "DM baseline conversation",
           sourcePath: "qa/scenarios/channels/dm-chat-baseline.yaml",
           surface: "dm",
-          coverage: {
-            primary: ["channels.dm"],
-            secondary: ["channels.qa-channel"],
-          },
-          runtimeParityTier: "standard",
+          coverage: { primary: ["channels.dm"], secondary: ["channels.qa-channel"] },
+          runtimePairLane: "core",
           docsRefs: ["docs/channels/qa-channel.md"],
           codeRefs: ["extensions/qa-channel/src/gateway.ts"],
         },
       ],
-      channelId: "qa-channel",
+      channelDriver: "local-shim",
       env: {
         OPENCLAW_QA_CHANNEL_DRIVER: "local-shim",
         OPENCLAW_QA_REF: "abc123",
+        OPENCLAW_QA_PROFILE: "experimental-profile",
       } as NodeJS.ProcessEnv,
       generatedAt: "2026-06-07T12:00:00.000Z",
-      primaryModel: "mock-openai/gpt-5.5",
-      providerMode: "mock-openai",
-      scenarioResults: [{ name: "DM baseline conversation", status: "pass" }],
     });
 
     expect(validateQaEvidenceSummaryJson(evidence)).toEqual(evidence);
     expect(evidence.kind).toBe(QA_EVIDENCE_SUMMARY_KIND);
-    expect(evidence.schemaVersion).toBe(QA_EVIDENCE_SUMMARY_SCHEMA_VERSION);
+    expect(evidence.schemaVersion).toBe(2);
     expect(evidence.evidenceMode).toBe("full");
-    expect(evidence.profile).toBeUndefined();
+    expect(evidence.profile).toBe("experimental-profile");
     expect(evidence.entries).toHaveLength(1);
     expect(evidence.entries[0]).toMatchObject({
       test: {
         kind: "qa-scenario",
         id: "dm-chat-baseline",
         title: "DM baseline conversation",
-        source: {
-          path: "qa/scenarios/channels/dm-chat-baseline.yaml",
-        },
+        source: { path: "qa/scenarios/channels/dm-chat-baseline.yaml" },
       },
       coverage: [
-        {
-          id: "channels.dm",
-          role: "primary",
-        },
-        {
-          id: "channels.qa-channel",
-          role: "secondary",
-        },
+        { id: "channels.dm", role: "primary" },
+        { id: "channels.qa-channel", role: "secondary" },
       ],
       refs: [
-        {
-          kind: "docs",
-          path: "docs/channels/qa-channel.md",
-        },
-        {
-          kind: "code",
-          path: "extensions/qa-channel/src/gateway.ts",
-        },
+        { kind: "docs", path: "docs/channels/qa-channel.md" },
+        { kind: "code", path: "extensions/qa-channel/src/gateway.ts" },
       ],
-      runtimeParityTier: "standard",
+      runtimePairLane: "core",
       execution: {
         runner: "host",
         provider: {
           id: "openai",
           live: false,
-          model: {
-            name: "gpt-5.5",
-            ref: "mock-openai/gpt-5.5",
-          },
+          model: { name: "gpt-5.6-luna", ref: "mock-openai/gpt-5.6-luna" },
           fixture: "mock-openai",
         },
-        channel: {
-          id: "qa-channel",
-          live: false,
-          driver: "local-shim",
-        },
-        packageSource: {
-          kind: "source-checkout",
-        },
-        environment: {
-          ref: "abc123",
-          os: process.platform,
-          nodeVersion: process.version,
-        },
+        channel: { id: "qa-channel", live: false, driver: "local-shim" },
+        packageSource: { kind: "source-checkout" },
+        environment: { ref: "abc123", os: process.platform, nodeVersion: process.version },
         artifacts: [
-          {
-            kind: "summary",
-            path: "qa-suite-summary.json",
-            source: "qa-suite",
-          },
-          {
-            kind: "report",
-            path: "qa-suite-report.md",
-            source: "qa-suite",
-          },
+          { kind: "summary", path: "qa-suite-summary.json", source: "qa-suite" },
+          { kind: "report", path: "qa-suite-report.md", source: "qa-suite" },
         ],
       },
-      result: {
-        status: "pass",
-      },
+      result: { status: "pass" },
     });
   });
+
+  it("records complete structured RTT provenance and gives it canonical timing precedence", () => {
+    const rttMeasurement = {
+      finalMatchedReplyRttMs: 1750,
+      requestStartedAt: "2026-09-03T00:00:00.000Z",
+      responseObservedAt: "2026-09-03T00:00:01.750Z",
+      source: "request-to-observed-message",
+    };
+    const evidence = buildQaSuiteEvidenceSummary({
+      artifactPaths: [],
+      channelId: "slack",
+      generatedAt: "2026-09-03T00:00:02.000Z",
+      primaryModel: "mock-openai/gpt-5.6-luna",
+      providerMode: "mock-openai",
+      scenarioDefinitions: [{ id: "slack-canary", title: "Slack canary" }],
+      scenarioResults: [
+        {
+          name: "Slack canary",
+          status: "pass",
+          timing: { rttMs: 999 },
+          rttMeasurement,
+        },
+      ],
+    });
+
+    expect(evidence.schemaVersion).toBe(2);
+    expect(evidence.entries[0]?.result).toMatchObject({
+      status: "pass",
+      timing: { rttMs: 1750 },
+      rttMeasurement,
+    });
+    expect(validateQaEvidenceSummaryJson(evidence)).toEqual(evidence);
+  });
+
+  it.each([
+    ["timing only", { timing: { rttMs: 1750 } }],
+    [
+      "incomplete measurement",
+      { rttMeasurement: { finalMatchedReplyRttMs: 1750, source: "summary-rtt" } },
+    ],
+  ])("does not fabricate structured RTT provenance from %s input", (_label, resultInput) => {
+    const evidence = suiteEvidence({
+      channelId: "slack",
+      generatedAt: "2026-09-03T00:00:02.000Z",
+      scenarioDefinitions: [{ id: "slack-canary", title: "Slack canary" }],
+      scenarioResults: [{ name: "Slack canary", status: "pass", ...resultInput }],
+    });
+
+    expect(evidence.entries[0]?.result.timing).toEqual({ rttMs: 1750 });
+    expect(evidence.entries[0]?.result.rttMeasurement).toBeUndefined();
+  });
+
+  it("validates structured RTT measurements as strict schema-v2 objects", () => {
+    const evidence = suiteEvidence({
+      channelId: "slack",
+      generatedAt: "2026-09-03T00:00:02.000Z",
+      scenarioDefinitions: [{ id: "slack-canary", title: "Slack canary" }],
+      scenarioResults: [
+        {
+          name: "Slack canary",
+          status: "pass",
+          rttMeasurement: {
+            finalMatchedReplyRttMs: 1750,
+            requestStartedAt: "2026-09-03T00:00:00.000Z",
+            responseObservedAt: "2026-09-03T00:00:01.750Z",
+            source: "request-to-observed-message",
+          },
+        },
+      ],
+    });
+    const invalidEvidence = structuredClone(evidence) as unknown as {
+      entries: Array<{ result: { rttMeasurement?: Record<string, unknown> } }>;
+    };
+    const invalidEntry = expectDefined(invalidEvidence.entries[0], "QA evidence entry");
+    const invalidMeasurement = expectDefined(invalidEntry.result.rttMeasurement, "RTT measurement");
+    invalidMeasurement.extra = true;
+
+    expect(() => validateQaEvidenceSummaryJson(invalidEvidence)).toThrow();
+  });
+
+  it.each([
+    ["live Discord transport", "discord", "live", undefined, "live", true],
+    [
+      "live transport without a bundled channel identity",
+      "custom-live-transport",
+      "live",
+      undefined,
+      "live",
+      true,
+    ],
+    [
+      "explicit synthetic driver ignores requested environment metadata",
+      "telegram",
+      "qa-channel",
+      { OPENCLAW_QA_CHANNEL_DRIVER: "live" },
+      "qa-channel",
+      false,
+    ],
+    [
+      "transport without a resolved driver",
+      "custom-live-transport",
+      undefined,
+      undefined,
+      undefined,
+      false,
+    ],
+  ] as const)(
+    "records actual channel liveness for %s independently of model liveness",
+    (_label, channelId, channelDriver, env, expectedDriver, expectedLive) => {
+      const evidence = suiteEvidence({
+        channelId,
+        channelDriver,
+        env,
+        generatedAt: "2026-07-25T00:00:00.000Z",
+        scenarioDefinitions: [{ id: "channel-liveness", title: "Channel liveness" }],
+        scenarioResults: [{ name: "Channel liveness", status: "pass" }],
+      });
+
+      expect(validateQaEvidenceSummaryJson(evidence)).toEqual(evidence);
+      expect(evidence.entries[0]?.execution?.channel).toEqual({
+        id: channelId,
+        live: expectedLive,
+        driver: expectedDriver,
+      });
+      expect(evidence.entries[0]?.execution?.provider.live).toBe(false);
+    },
+  );
 
   it("prefers the checked-out ref over an inherited GitHub event SHA", () => {
     const repoRoot = process.cwd();
@@ -130,148 +353,15 @@ describe("evidence summary", () => {
       cwd: repoRoot,
       encoding: "utf8",
     }).trim();
-    const evidence = buildQaSuiteEvidenceSummary({
-      artifactPaths: [],
-      channelId: "qa-channel",
-      env: {
-        GITHUB_SHA: "bd479958c04a1eadbda8b6105e0722588d71e9ad",
-      } as NodeJS.ProcessEnv,
+    const evidence = suiteEvidence({
+      env: { GITHUB_SHA: "bd479958c04a1eadbda8b6105e0722588d71e9ad" } as NodeJS.ProcessEnv,
       generatedAt: "2026-06-24T12:00:00.000Z",
-      primaryModel: "mock-openai/gpt-5.5",
-      providerMode: "mock-openai",
       repoRoot,
       scenarioDefinitions: [{ id: "ref-probe", title: "Ref probe" }],
       scenarioResults: [{ name: "Ref probe", status: "pass" }],
     });
 
     expect(evidence.entries[0]?.execution?.environment.ref).toBe(checkedOutRef);
-  });
-
-  it("builds Telegram live transport evidence entries", () => {
-    const evidence = buildLiveTransportEvidenceSummary({
-      artifactPaths: [
-        { kind: "summary", path: QA_EVIDENCE_FILENAME },
-        { kind: "report", path: "telegram-qa-report.md" },
-      ],
-      env: {
-        OPENCLAW_QA_RUNNER: "crabbox",
-      } as NodeJS.ProcessEnv,
-      generatedAt: "2026-06-07T12:05:00.000Z",
-      primaryModel: "openai/gpt-5.5",
-      providerMode: "live-frontier",
-      checks: [
-        {
-          id: "telegram-canary",
-          coverageIds: ["channels.telegram.canary"],
-          title: "Telegram canary",
-          status: "fail",
-          details: "timed out waiting for SUT reply",
-          posture: "user-path",
-          rttMs: 4321,
-        },
-      ],
-      transportId: "telegram",
-    });
-
-    expect(validateQaEvidenceSummaryJson(evidence)).toEqual(evidence);
-    expect(evidence.profile).toBeUndefined();
-    expect(evidence.entries).toEqual([
-      expect.objectContaining({
-        test: {
-          kind: "live-transport-check",
-          id: "telegram-canary",
-          title: "Telegram canary",
-        },
-        coverage: [
-          {
-            id: "channels.telegram.live",
-            role: "live-transport",
-          },
-          {
-            id: "channels.telegram.canary",
-            role: "live-transport-coverage",
-          },
-        ],
-        posture: "user-path",
-        execution: expect.objectContaining({
-          runner: "crabbox",
-          provider: {
-            id: "openai",
-            live: true,
-            model: {
-              name: "gpt-5.5",
-              ref: "openai/gpt-5.5",
-            },
-            auth: "live-frontier",
-          },
-          channel: {
-            id: "telegram",
-            live: true,
-            driver: "native",
-          },
-          artifacts: [
-            {
-              kind: "summary",
-              path: QA_EVIDENCE_FILENAME,
-              source: "telegram-live-transport",
-            },
-            {
-              kind: "report",
-              path: "telegram-qa-report.md",
-              source: "telegram-live-transport",
-            },
-          ],
-        }),
-        result: {
-          status: "fail",
-          failure: {
-            reason: "timed out waiting for SUT reply",
-          },
-          timing: {
-            rttMs: 4321,
-          },
-        },
-      }),
-    ]);
-  });
-
-  it("preserves aggregate live transport timing", () => {
-    const evidence = buildLiveTransportEvidenceSummary({
-      artifactPaths: [{ kind: "summary", path: QA_EVIDENCE_FILENAME }],
-      generatedAt: "2026-06-07T12:05:00.000Z",
-      primaryModel: "openai/gpt-5.5",
-      providerMode: "live-frontier",
-      checks: [
-        {
-          id: "telegram-mentioned-message-reply",
-          coverageIds: ["channels.telegram.mention-gating"],
-          title: "Telegram mentioned message gets a reply",
-          status: "pass",
-          details: "5 samples collected.",
-          rttMs: 2000,
-          timing: {
-            rttMs: 1200,
-            avgMs: 1300,
-            p50Ms: 1200,
-            p95Ms: 1800,
-            maxMs: 2200,
-            samples: 5,
-            failedSamples: 1,
-          },
-        },
-      ],
-      transportId: "telegram",
-    });
-
-    expect(evidence.entries[0]?.result.timing).toEqual({
-      rttMs: 1200,
-      avgMs: 1300,
-      p50Ms: 1200,
-      p95Ms: 1800,
-      maxMs: 2200,
-      samples: 5,
-      failedSamples: 1,
-    });
   });
 
   it("builds Vitest runner evidence entries", () => {
@@ -283,7 +373,7 @@ describe("evidence summary", () => {
         OPENCLAW_QA_REF: "abc123",
       } as NodeJS.ProcessEnv,
       generatedAt: "2026-06-07T12:06:00.000Z",
-      primaryModel: "mock-openai/gpt-5.5",
+      primaryModel: "mock-openai/gpt-5.6-luna",
       providerMode: "mock-openai",
       targets: [
         {
@@ -357,16 +447,14 @@ describe("evidence summary", () => {
 
   it("builds Playwright runner evidence entries", () => {
     const evidence = buildPlaywrightEvidenceSummary({
+      primaryModel: "mock-openai/gpt-5.6-luna",
+      providerMode: "mock-openai",
       artifactPaths: [
         { kind: "runner-result", path: "playwright-results/control-ui.json" },
         { kind: "report", path: "playwright-report/index.html" },
       ],
-      env: {
-        GITHUB_SHA: "def456",
-      } as NodeJS.ProcessEnv,
+      env: { GITHUB_SHA: "def456" } as NodeJS.ProcessEnv,
       generatedAt: "2026-06-07T12:07:00.000Z",
-      primaryModel: "mock-openai/gpt-5.5",
-      providerMode: "mock-openai",
       targets: [
         {
           id: "control-ui.browser-run",
@@ -394,25 +482,12 @@ describe("evidence summary", () => {
         kind: "playwright-test",
         id: "control-ui.browser-run",
         title: "Control UI browser workflow",
-        source: {
-          path: "ui/control-ui.e2e.test.ts",
-        },
+        source: { path: "ui/control-ui.e2e.test.ts" },
       },
-      coverage: [
-        {
-          id: "ui.control",
-          role: "primary",
-        },
-      ],
+      coverage: [{ id: "ui.control", role: "primary" }],
       refs: [
-        {
-          kind: "docs",
-          path: "docs/concepts/qa-e2e-automation.md",
-        },
-        {
-          kind: "code",
-          path: "ui/",
-        },
+        { kind: "docs", path: "docs/concepts/qa-e2e-automation.md" },
+        { kind: "code", path: "ui/" },
       ],
       execution: {
         runner: "playwright",
@@ -422,21 +497,13 @@ describe("evidence summary", () => {
             path: "playwright-results/control-ui.json",
             source: "playwright",
           },
-          {
-            kind: "report",
-            path: "playwright-report/index.html",
-            source: "playwright",
-          },
+          { kind: "report", path: "playwright-report/index.html", source: "playwright" },
         ],
       },
       result: {
         status: "fail",
-        failure: {
-          reason: "locator timed out",
-        },
-        timing: {
-          wallMs: 2300,
-        },
+        failure: { reason: "locator timed out" },
+        timing: { wallMs: 2300 },
       },
     });
   });
@@ -459,21 +526,19 @@ describe("evidence summary", () => {
         OPENCLAW_QA_PROFILE: "experimental-profile",
       } as NodeJS.ProcessEnv,
       generatedAt: "2026-06-07T12:09:00.000Z",
-      primaryModel: "mock-openai/gpt-5.5",
+      primaryModel: "mock-openai/gpt-5.6-luna",
       providerMode: "mock-openai",
       scenarioResults: [{ name: "DM baseline conversation", status: "pass" }],
     });
-
     expect(evidence.profile).toBe("experimental-profile");
   });
-
   it.each([
     { evidenceMode: undefined, expectedMode: "slim", hasExecution: false },
     { evidenceMode: "full" as const, expectedMode: "full", hasExecution: true },
   ])(
     "resolves profile evidence mode $expectedMode",
     ({ evidenceMode, expectedMode, hasExecution }) => {
-      const evidence = buildQaSuiteEvidenceSummary({
+      const evidence = suiteEvidence({
         artifactPaths: [{ kind: "summary", path: "qa-suite-summary.json" }],
         ...(evidenceMode ? { evidenceMode } : {}),
         profile: "smoke-ci",
@@ -481,188 +546,350 @@ describe("evidence summary", () => {
           {
             id: "dm-chat-baseline",
             title: "DM baseline conversation",
-            coverage: {
-              primary: ["channels.dm"],
-            },
+            coverage: { primary: ["channels.dm"] },
           },
         ],
-        channelId: "qa-channel",
         generatedAt: "2026-06-07T12:09:00.000Z",
-        primaryModel: "mock-openai/gpt-5.5",
-        providerMode: "mock-openai",
-        scenarioResults: [{ name: "DM baseline conversation", status: "pass" }],
       });
 
       expect(validateQaEvidenceSummaryJson(evidence)).toEqual(evidence);
       expect(evidence.evidenceMode).toBe(expectedMode);
-      expect("execution" in evidence.entries[0]).toBe(hasExecution);
+      expect("execution" in expectDefined(evidence.entries[0], "QA evidence entry")).toBe(
+        hasExecution,
+      );
     },
   );
 
   it("keeps mock non-OpenAI model refs attributed to their model provider", () => {
-    const evidence = buildQaSuiteEvidenceSummary({
+    const evidence = suiteEvidence({
       artifactPaths: [{ kind: "summary", path: "qa-suite-summary.json" }],
       scenarioDefinitions: [
         {
           id: "anthropic-parity",
           title: "Anthropic parity",
           surface: "runtime",
-          coverage: {
-            primary: ["providers.anthropic"],
-          },
+          coverage: { primary: ["providers.anthropic"] },
         },
       ],
-      channelId: "qa-channel",
       generatedAt: "2026-06-07T12:10:00.000Z",
       primaryModel: "anthropic/claude-opus-4-8",
-      providerMode: "mock-openai",
       scenarioResults: [{ name: "Anthropic parity", status: "pass" }],
     });
 
     expect(evidence.entries[0]?.execution).toMatchObject({
       provider: {
         id: "anthropic",
-        model: {
-          name: "claude-opus-4-8",
-          ref: "anthropic/claude-opus-4-8",
-        },
-      },
-    });
-    expect(evidence.entries[0]).toMatchObject({
-      execution: {
-        provider: {
-          live: false,
-          fixture: "mock-openai",
-        },
+        model: { name: "claude-opus-4-8", ref: "anthropic/claude-opus-4-8" },
+        live: false,
+        fixture: "mock-openai",
       },
     });
   });
+});
 
-  it("uses explicit package provenance from package runners", () => {
-    const evidence = buildLiveTransportEvidenceSummary({
-      artifactPaths: [{ kind: "summary", path: QA_EVIDENCE_FILENAME }],
-      generatedAt: "2026-06-07T12:15:00.000Z",
-      packageSource: {
-        kind: "packed-tarball",
-        spec: "/tmp/openclaw.tgz",
-        sha: "abc123",
+const unknownIdentity: QaEvidenceIdentity = makeQaSuiteTestLaunch();
+
+function occurrenceFixture(instanceId = "scheduled-first") {
+  const anchor: QaEvidenceOccurrence = {
+    id: instanceId,
+    parentCell: { scenarioId: "dm", executionKind: "script", channel: "qa-channel" },
+    scenario: { kind: "instance", resultOccurrenceId: `${instanceId}/attempt-1` },
+    retryOf: null,
+    terminalStatus: null,
+    assertions: null,
+    launch: unknownIdentity,
+    receipts: [],
+  };
+  const observation: QaEvidenceOccurrence = {
+    ...anchor,
+    id: `${instanceId}/attempt-1`,
+    scenario: { kind: "observation", instanceOccurrenceId: instanceId },
+    terminalStatus: "pass",
+    assertions: [
+      {
+        id: "delivers-reply",
+        meaning: "An inbound DM produces an outbound reply.",
+        coverage: [{ id: "channels.dm", role: "primary" }],
       },
-      primaryModel: "openai/gpt-5.5",
-      providerMode: "live-frontier",
-      checks: [
+    ],
+  };
+  const entry: QaEvidenceSummaryV3Entry = {
+    test: { kind: "script-test", id: "same-reporter-id", title: "DM reply" },
+    coverage: [{ id: "channels.dm", role: "primary" }],
+    result: { status: "pass" },
+    binding: { occurrenceId: observation.id, assertionId: "delivers-reply", receiptId: null },
+    effective: true,
+  };
+  return { anchor, observation, entry, occurrences: [anchor, observation], entries: [entry] };
+}
+
+function occurrenceSummary(
+  occurrences: QaEvidenceOccurrence[],
+  entries: QaEvidenceSummaryV3Entry[],
+  evidenceMode: "full" | "slim" = "full",
+) {
+  return buildQaOccurrenceEvidenceSummary({
+    generatedAt: "2026-09-13T00:00:00.000Z",
+    evidenceMode,
+    occurrences,
+    entries,
+  });
+}
+
+describe("occurrence evidence", () => {
+  it("retains v2 row order, duplicate IDs and strict serialized shape", () => {
+    const legacy = {
+      kind: QA_EVIDENCE_SUMMARY_KIND,
+      schemaVersion: 2,
+      generatedAt: "2026-09-13T00:00:00.000Z",
+      evidenceMode: "full",
+      entries: [
         {
-          id: "telegram-canary",
-          title: "Telegram canary",
-          details: "Canary passed.",
-          coverageIds: ["channels.telegram.canary"],
-          status: "pass",
+          test: { kind: "script-test", id: "same", title: "first" },
+          coverage: [],
+          result: { status: "fail" },
+        },
+        {
+          test: { kind: "script-test", id: "same", title: "second" },
+          coverage: [],
+          result: { status: "pass" },
         },
       ],
-      transportId: "telegram",
-    });
-
-    expect(evidence.entries[0]?.execution?.packageSource).toEqual({
-      kind: "packed-tarball",
-      spec: "/tmp/openclaw.tgz",
-      sha: "abc123",
-    });
+    };
+    const parsed = validateQaEvidenceSummaryJson(legacy);
+    expect(JSON.stringify(parsed)).toBe(JSON.stringify(legacy));
+    expect(getEffectiveQaEvidenceEntries(parsed)).toBe(parsed.entries);
+    expect(projectQaEvidenceScenarioOutcomes(parsed).map((outcome) => outcome.status)).toEqual([
+      "fail",
+      "pass",
+    ]);
+    expect(() => validateQaEvidenceSummaryJson({ ...legacy, occurrences: [] })).toThrow();
+    expect(() => validateQaEvidenceSummaryJson({ ...legacy, schemaVersion: 4 })).toThrow();
+    expect(
+      mergeQaEvidenceSummaries({ evidenceSummaries: [], generatedAt: legacy.generatedAt }),
+    ).toEqual({ ...legacy, entries: [] });
   });
 
-  it("derives package provenance from generic QA evidence env", () => {
-    const evidence = buildLiveTransportEvidenceSummary({
-      artifactPaths: [{ kind: "summary", path: QA_EVIDENCE_FILENAME }],
-      env: {
-        OPENCLAW_QA_PACKAGE_SOURCE: "openclaw@beta",
-        OPENCLAW_QA_PACKAGE_SOURCE_KIND: "npm-package",
-        OPENCLAW_QA_PACKAGE_SOURCE_SHA: "def456",
-      } as NodeJS.ProcessEnv,
-      generatedAt: "2026-06-07T12:15:00.000Z",
-      primaryModel: "openai/gpt-5.5",
-      providerMode: "live-frontier",
-      checks: [
-        {
-          id: "telegram-canary",
-          title: "Telegram canary",
-          details: "Canary passed.",
-          coverageIds: ["channels.telegram.canary"],
-          status: "pass",
-        },
-      ],
-      transportId: "telegram",
-    });
-
-    expect(evidence.entries[0]?.execution?.packageSource).toEqual({
-      kind: "npm-package",
-      spec: "openclaw@beta",
-      sha: "def456",
-    });
-  });
-
-  it("does not infer package provenance from runner-specific env", () => {
-    const evidence = buildLiveTransportEvidenceSummary({
-      artifactPaths: [{ kind: "summary", path: QA_EVIDENCE_FILENAME }],
-      env: {
-        OPENCLAW_NPM_TELEGRAM_INSTALL_SOURCE: "openclaw@beta",
-      } as NodeJS.ProcessEnv,
-      generatedAt: "2026-06-07T12:16:00.000Z",
-      primaryModel: "openai/gpt-5.5",
-      providerMode: "live-frontier",
-      checks: [
-        {
-          id: "telegram-canary",
-          title: "Telegram canary",
-          details: "Canary passed.",
-          coverageIds: ["channels.telegram.canary"],
-          status: "pass",
-        },
-      ],
-      transportId: "telegram",
-    });
-
-    expect(evidence.entries[0]?.execution?.packageSource).toEqual({
-      kind: "source-checkout",
-      spec: undefined,
-      sha: undefined,
-    });
-  });
-
-  it("keeps live transport check artifacts on the owning entry", () => {
-    const evidence = buildLiveTransportEvidenceSummary({
-      artifactPaths: [
-        { kind: "summary", path: QA_EVIDENCE_FILENAME },
-        { kind: "report", path: "discord-qa-report.md" },
-      ],
-      generatedAt: "2026-06-07T12:20:00.000Z",
-      primaryModel: "openai/gpt-5.5",
-      providerMode: "live-frontier",
-      checks: [
-        {
-          artifactPaths: {
-            screenshot: ".artifacts/discord/status.png",
-            video: ".artifacts/discord/status.mp4",
-          },
-          id: "discord-status-reactions-tool-only",
-          title: "Discord status reactions",
-          details: "Status reaction observed.",
-          status: "pass",
-        },
-      ],
-      transportId: "discord",
-    });
-
-    expect(evidence.entries[0]?.execution?.artifacts).toEqual(
-      expect.arrayContaining([
-        {
-          kind: "screenshot",
-          path: ".artifacts/discord/status.png",
-          source: "discord-live-transport:discord-status-reactions-tool-only",
-        },
-        {
-          kind: "video",
-          path: ".artifacts/discord/status.mp4",
-          source: "discord-live-transport:discord-status-reactions-tool-only",
-        },
-      ]),
+  it("preserves an unresolved first instance and independent duplicate scenario and reporter IDs", () => {
+    const first = occurrenceFixture();
+    first.anchor.scenario = { kind: "instance", resultOccurrenceId: null };
+    const second = occurrenceFixture("scheduled-second");
+    const summary = occurrenceSummary(
+      [first.anchor, second.anchor, second.observation],
+      [second.entry, { ...second.entry, coverage: [] }],
     );
+    expect(projectQaEvidenceScenarioOutcomes(summary)).toEqual([
+      { scenarioId: "dm", scenarioInstanceId: first.anchor.id, occurrenceId: null, status: null },
+      {
+        scenarioId: "dm",
+        scenarioInstanceId: second.anchor.id,
+        occurrenceId: second.observation.id,
+        status: "pass",
+      },
+    ]);
+    expect(getEffectiveQaEvidenceEntries(summary)).toEqual(summary.entries);
+  });
+
+  it.each(["missing rows", "missing terminal"] as const)(
+    "keeps the selected pointer with unknown status for %s",
+    (missing) => {
+      const { anchor, observation, entry } = occurrenceFixture();
+      if (missing === "missing terminal") {
+        observation.terminalStatus = null;
+      }
+      const summary = occurrenceSummary(
+        [anchor, observation],
+        missing === "missing rows" ? [] : [entry],
+      );
+      expect(projectQaEvidenceScenarioOutcomes(summary)[0]).toMatchObject({
+        occurrenceId: observation.id,
+        status: null,
+      });
+    },
+  );
+
+  it("uses the parent-selected failure instead of an independently passing child", () => {
+    const { anchor, observation, entry } = occurrenceFixture();
+    const parent: QaEvidenceOccurrence = {
+      ...observation,
+      id: "parent-roundtrip",
+      terminalStatus: "fail",
+      assertions: null,
+    };
+    anchor.scenario = { kind: "instance", resultOccurrenceId: parent.id };
+    const summary = occurrenceSummary(
+      [anchor, observation, parent],
+      [
+        entry,
+        {
+          ...entry,
+          coverage: [],
+          binding: { occurrenceId: parent.id, assertionId: null, receiptId: null },
+          result: { status: "fail", failure: { reason: "roundtrip probe failed" } },
+        },
+      ],
+    );
+    expect(projectQaEvidenceScenarioOutcomes(summary)[0]?.status).toBe("fail");
+  });
+
+  it.each(["fail", "blocked", "skipped", "pass"] as const)(
+    "applies whole-attempt selection when a retry is %s",
+    (status) => {
+      const { anchor, observation, entry } = occurrenceFixture();
+      observation.terminalStatus = "fail";
+      const retry: QaEvidenceOccurrence = {
+        ...observation,
+        id: "retry-2",
+        retryOf: observation.id,
+        terminalStatus: status,
+      };
+      anchor.scenario = {
+        kind: "instance",
+        resultOccurrenceId: status === "pass" ? retry.id : observation.id,
+      };
+      const initial = {
+        ...entry,
+        result: { status: "fail" as const },
+        effective: status !== "pass",
+      };
+      const retried = {
+        ...entry,
+        binding: { ...entry.binding, occurrenceId: retry.id },
+        result: { status },
+        effective: status === "pass",
+      };
+      const summary = occurrenceSummary([anchor, observation, retry], [initial, retried]);
+      expect(getEffectiveQaEvidenceEntries(summary)).toEqual([
+        status === "pass" ? retried : initial,
+      ]);
+      expect(summary.entries).toHaveLength(2);
+      expect(projectQaEvidenceScenarioOutcomes(summary)[0]?.status).toBe(
+        status === "pass" ? "pass" : "fail",
+      );
+    },
+  );
+
+  it("preserves explicit launch and target identities, digests and bindings in slim output", () => {
+    const { anchor, observation, entry } = occurrenceFixture();
+    observation.launch = {
+      ...unknownIdentity,
+      source: { ref: "source-A", integrity: "source-digest-A" },
+      runtime: { id: "node", version: "26.1.0" },
+      package: {
+        kind: "packed-tarball",
+        spec: "candidate.tgz",
+        version: null,
+        integrity: "sha512-candidate",
+      },
+      protocol: "local-http",
+      accountRef: "synthetic-account",
+      proofClass: "fixture-only",
+    };
+    observation.receipts = [
+      {
+        id: "installed-target",
+        phase: "installed",
+        identity: {
+          ...unknownIdentity,
+          source: { ref: "source-B", integrity: "source-digest-B" },
+          package: {
+            kind: "npm-package",
+            spec: "openclaw",
+            version: "2026.9.1",
+            integrity: "sha512-installed",
+          },
+          protocol: "gateway-v3",
+          accountRef: "synthetic-target",
+          proofClass: "packaged-install/upgrade",
+        },
+        artifact: {
+          kind: "package-identity",
+          path: "attempt-1/identity.json",
+          source: "target",
+          sha256: "a".repeat(64),
+        },
+      },
+    ];
+    entry.binding.receiptId = "installed-target";
+    const full = occurrenceSummary([anchor, observation], [entry]);
+    const slim = occurrenceSummary(full.occurrences, full.entries, "slim");
+    expect(slim.occurrences).toEqual(full.occurrences);
+    expect(slim.entries[0]?.binding).toEqual(entry.binding);
+    expect(slim.occurrences[1]?.launch).not.toEqual(slim.occurrences[1]?.receipts[0]?.identity);
+    expect(slim.entries[0]).not.toHaveProperty("execution");
+    expect(() =>
+      validateQaEvidenceSummaryJson({
+        ...slim,
+        occurrences: [
+          anchor,
+          { ...observation, launch: { ...observation.launch, proofClass: "passed" } },
+        ],
+      }),
+    ).toThrow();
+  });
+
+  it("keeps ownerless diagnostics separate from scheduled outcomes", () => {
+    const { observation, entry } = occurrenceFixture();
+    observation.parentCell = null;
+    observation.scenario = null;
+    observation.assertions = null;
+    entry.binding.assertionId = null;
+    entry.coverage = [];
+    const summary = occurrenceSummary([observation], [entry]);
+    expect(getEffectiveQaEvidenceEntries(summary)).toHaveLength(1);
+    expect(projectQaEvidenceScenarioOutcomes(summary)).toEqual([]);
+  });
+
+  const corruptions: Record<string, (fixture: ReturnType<typeof occurrenceFixture>) => unknown> = {
+    "missing occurrence": ({ entry }) => Object.assign(entry.binding, { occurrenceId: "absent" }),
+    "anchor row": ({ entry, anchor }) => Object.assign(entry.binding, { occurrenceId: anchor.id }),
+    "missing assertion": ({ entry }) => Object.assign(entry.binding, { assertionId: "undeclared" }),
+    "extra coverage": ({ entry }) =>
+      Object.assign(entry, { coverage: [{ id: "channels.rooms", role: "primary" }] }),
+    "unknown receipt": ({ entry }) => Object.assign(entry.binding, { receiptId: "another-target" }),
+    "mixed effectiveness": ({ entries, entry }) => entries.push({ ...entry, effective: false }),
+    "wrong instance": ({ observation }) =>
+      Object.assign(observation, {
+        parentCell: { ...observation.parentCell, scenarioId: "other" },
+      }),
+    "duplicate occurrence": ({ occurrences, observation }) => occurrences.push(observation),
+    "stale selection": ({ anchor }) =>
+      Object.assign(anchor, { scenario: { kind: "instance", resultOccurrenceId: "absent" } }),
+    "retry cycle": ({ observation }) => Object.assign(observation, { retryOf: observation.id }),
+  };
+  it.each(Object.entries(corruptions))("rejects corrupt ownership: %s", (_failure, corrupt) => {
+    const fixture = occurrenceFixture();
+    corrupt(fixture);
+    const { occurrences, entries } = fixture;
+    expect(() => occurrenceSummary(occurrences, entries)).toThrow();
+  });
+
+  it("merges v3 in scheduling order without inventing v2 custody or accepting conflicting anchors", () => {
+    const first = occurrenceFixture();
+    const second = occurrenceFixture("second");
+    const a = occurrenceSummary([first.anchor, first.observation], [first.entry]);
+    const b = occurrenceSummary([second.anchor, second.observation], [second.entry]);
+    const merged = mergeQaEvidenceSummaries({
+      evidenceSummaries: [a, b],
+      generatedAt: a.generatedAt,
+    });
+    expect(
+      projectQaEvidenceScenarioOutcomes(merged).map((outcome) => outcome.scenarioInstanceId),
+    ).toEqual([first.anchor.id, second.anchor.id]);
+    expect(merged.entries.map((entry) => entry.test.id)).toEqual([
+      "same-reporter-id",
+      "same-reporter-id",
+    ]);
+    const unresolved = occurrenceSummary(
+      [{ ...first.anchor, scenario: { kind: "instance", resultOccurrenceId: null } }],
+      [],
+    );
+    expect(() =>
+      mergeQaEvidenceSummaries({ evidenceSummaries: [a, unresolved], generatedAt: a.generatedAt }),
+    ).toThrow(/conflicting/);
+    const legacy = mergeQaEvidenceSummaries({ evidenceSummaries: [], generatedAt: a.generatedAt });
+    expect(() =>
+      mergeQaEvidenceSummaries({ evidenceSummaries: [legacy, a], generatedAt: a.generatedAt }),
+    ).toThrow(/invocation-owned import/);
   });
 });

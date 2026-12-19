@@ -4,7 +4,7 @@ import {
   projectSessionSnapshotChanges,
   sessionSnapshotTouchedFieldsConflict,
 } from "./session-snapshot-merge.js";
-import { mergeSessionEntry, type SessionEntry } from "./types.js";
+import { mergeSessionEntry, type InternalSessionEntry as SessionEntry } from "./types.js";
 
 const initial: SessionEntry = {
   sessionId: "session-1",
@@ -13,7 +13,14 @@ const initial: SessionEntry = {
   model: "claude-opus-4-6",
 };
 
-describe("session snapshot model merge", () => {
+const selectedModel: SessionEntry = {
+  ...initial,
+  providerOverride: "openai",
+  modelOverride: "gpt-5.4",
+  modelOverrideSource: "user",
+};
+
+describe("session snapshot merge", () => {
   it("projects same-provider model changes as an atomic pair", () => {
     const next = { ...initial, model: "claude-sonnet-4-6", updatedAt: 2 };
     const patch = projectSessionSnapshotChanges({ initial, next, current: initial });
@@ -26,6 +33,24 @@ describe("session snapshot model merge", () => {
       modelProvider: "anthropic",
       model: "claude-sonnet-4-6",
     });
+  });
+
+  it.each([undefined, "inherit"] as const)(
+    "preserves a required creation sandbox against a %s patch",
+    (sandbox) => {
+      const existing: SessionEntry = {
+        ...initial,
+        sandbox: "required",
+      };
+      const patch: Partial<SessionEntry> = {};
+      Object.assign(patch, { sandbox });
+
+      expect(mergeSessionEntry(existing, patch)).toMatchObject({ sandbox: "required" });
+    },
+  );
+
+  it("does not add a creation sandbox to an existing unstamped session", () => {
+    expect(mergeSessionEntry(initial, { sandbox: "required" })).not.toHaveProperty("sandbox");
   });
 
   it("keeps a concurrently changed model pair", () => {
@@ -53,7 +78,11 @@ describe("session snapshot model merge", () => {
       modelOverrideFallbackOriginModel: "claude-opus-4-6",
       authProfileOverride: "openai:fallback",
       authProfileOverrideSource: "auto",
-      fallbackNoticeSelectedModel: "openai/gpt-old",
+      fallbackNotice: {
+        kind: "active",
+        selectedModel: "openai/gpt-old",
+        activeModel: "openai/gpt-fallback",
+      },
     };
     const next = {
       ...initialOverride,
@@ -65,7 +94,7 @@ describe("session snapshot model merge", () => {
       modelOverrideFallbackOriginModel: undefined,
       authProfileOverride: undefined,
       authProfileOverrideSource: undefined,
-      fallbackNoticeSelectedModel: undefined,
+      fallbackNotice: undefined,
       liveModelSwitchPending: true,
     };
     const current: SessionEntry = {
@@ -75,7 +104,11 @@ describe("session snapshot model merge", () => {
       modelOverrideSource: "user",
       authProfileOverride: "openai:user",
       authProfileOverrideSource: "user",
-      fallbackNoticeSelectedModel: "openai/gpt-new",
+      fallbackNotice: {
+        kind: "active",
+        selectedModel: "openai/gpt-new",
+        activeModel: "openai/gpt-fallback",
+      },
     };
 
     expect(mergeSessionSnapshotChanges({ initial: initialOverride, next, current })).toEqual(
@@ -83,79 +116,54 @@ describe("session snapshot model merge", () => {
     );
   });
 
-  it("re-arms a winning explicit model switch after the prior signal clears", () => {
-    const initialOverride: SessionEntry = {
-      ...initial,
-      providerOverride: "openai",
-      modelOverride: "gpt-5.4",
-      modelOverrideSource: "user",
-      liveModelSwitchPending: true,
-    };
-    const next: SessionEntry = {
-      ...initialOverride,
-      updatedAt: 2,
-      modelOverride: "gpt-5.5",
-    };
-    const current = { ...initialOverride, updatedAt: 3 };
-    delete current.liveModelSwitchPending;
-
-    expect(
-      mergeSessionSnapshotChanges({
+  it.each([false, true])(
+    "re-arms a consumed model-switch signal only when requested (%s)",
+    (reassert) => {
+      const initialOverride: SessionEntry = {
+        ...selectedModel,
+        liveModelSwitchPending: true,
+        ...(reassert ? {} : { thinkingLevel: "high" }),
+      };
+      const next = { ...initialOverride, updatedAt: 2, modelOverride: "gpt-5.5" };
+      const current = {
+        ...initialOverride,
+        updatedAt: 3,
+        ...(reassert ? {} : { thinkingLevel: "low" }),
+      };
+      delete current.liveModelSwitchPending;
+      const merged = mergeSessionSnapshotChanges({
         initial: initialOverride,
         next,
         current,
-        reassertLiveModelSwitchPending: true,
-      }),
-    ).toMatchObject({
-      providerOverride: "openai",
-      modelOverride: "gpt-5.5",
-      modelOverrideSource: "user",
-      liveModelSwitchPending: true,
-    });
-  });
-
-  it("preserves concurrently consumed unchanged model-dependent state", () => {
-    const initialOverride: SessionEntry = {
-      ...initial,
-      providerOverride: "openai",
-      modelOverride: "gpt-5.4",
-      modelOverrideSource: "user",
-      liveModelSwitchPending: true,
-      thinkingLevel: "high",
-    };
-    const next: SessionEntry = {
-      ...initialOverride,
-      updatedAt: 2,
-      modelOverride: "gpt-5.5",
-    };
-    const current: SessionEntry = {
-      ...initialOverride,
-      updatedAt: 3,
-      thinkingLevel: "low",
-    };
-    delete current.liveModelSwitchPending;
-
-    const merged = mergeSessionSnapshotChanges({ initial: initialOverride, next, current });
-
-    expect(merged).toMatchObject({
-      modelOverride: "gpt-5.5",
-      thinkingLevel: "low",
-    });
-    expect(merged.liveModelSwitchPending).toBeUndefined();
-  });
+        ...(reassert ? { reassertLiveModelSwitchPending: true } : {}),
+      });
+      expect(merged).toMatchObject({
+        providerOverride: "openai",
+        modelOverride: "gpt-5.5",
+        modelOverrideSource: "user",
+      });
+      if (reassert) {
+        expect(merged.liveModelSwitchPending).toBe(true);
+      } else {
+        expect(merged).not.toHaveProperty("liveModelSwitchPending");
+        expect(merged.thinkingLevel).toBe("low");
+      }
+    },
+  );
 
   it("clears stale model-dependent state with the winning model selection", () => {
     const initialOverride: SessionEntry = {
-      ...initial,
-      providerOverride: "openai",
-      modelOverride: "gpt-5.4",
-      modelOverrideSource: "user",
+      ...selectedModel,
       modelProvider: "openai",
       model: "gpt-5.4",
-      fallbackNoticeSelectedModel: "openai/gpt-5.4",
-      fallbackNoticeActiveModel: "openai/gpt-5.4-mini",
-      fallbackNoticeReason: "rate_limit",
+      fallbackNotice: {
+        kind: "active",
+        selectedModel: "openai/gpt-5.4",
+        activeModel: "openai/gpt-5.4-mini",
+        reason: "rate_limit",
+      },
       contextTokens: 100_000,
+      contextTokensSource: "resolved",
       contextBudgetStatus: {
         schemaVersion: 1,
         source: "pre-prompt-estimate",
@@ -182,10 +190,9 @@ describe("session snapshot model merge", () => {
       modelOverride: "gpt-5.5",
       modelProvider: undefined,
       model: undefined,
-      fallbackNoticeSelectedModel: undefined,
-      fallbackNoticeActiveModel: undefined,
-      fallbackNoticeReason: undefined,
+      fallbackNotice: undefined,
       contextTokens: undefined,
+      contextTokensSource: undefined,
       contextBudgetStatus: undefined,
     };
     const current: SessionEntry = {
@@ -193,8 +200,13 @@ describe("session snapshot model merge", () => {
       updatedAt: 3,
       modelProvider: "openai",
       model: "gpt-5.4-mini",
-      fallbackNoticeActiveModel: "openai/gpt-5.4-nano",
+      fallbackNotice: {
+        kind: "active",
+        selectedModel: "openai/gpt-5.4",
+        activeModel: "openai/gpt-5.4-nano",
+      },
       contextTokens: 80_000,
+      contextTokensSource: "runtime",
     };
 
     const merged = mergeSessionSnapshotChanges({ initial: initialOverride, next, current });
@@ -206,108 +218,47 @@ describe("session snapshot model merge", () => {
     });
     expect(merged.modelProvider).toBeUndefined();
     expect(merged.model).toBeUndefined();
-    expect(merged.fallbackNoticeSelectedModel).toBeUndefined();
-    expect(merged.fallbackNoticeActiveModel).toBeUndefined();
-    expect(merged.fallbackNoticeReason).toBeUndefined();
+    expect(merged.fallbackNotice).toBeUndefined();
     expect(merged.contextTokens).toBeUndefined();
+    expect(merged.contextTokensSource).toBeUndefined();
     expect(merged.contextBudgetStatus).toBeUndefined();
   });
 
-  it("clears runtime metadata added concurrently for the previous model", () => {
-    const initialOverride: SessionEntry = {
-      sessionId: "session-1",
-      updatedAt: 1,
-      providerOverride: "openai",
-      modelOverride: "gpt-5.4",
-      modelOverrideSource: "user",
-    };
-    const next: SessionEntry = {
-      ...initialOverride,
-      updatedAt: 2,
-      modelOverride: "gpt-5.5",
-    };
-    const current: SessionEntry = {
-      ...initialOverride,
-      updatedAt: 3,
-      modelProvider: "openai",
-      model: "gpt-5.4",
-      fallbackNoticeActiveModel: "openai/gpt-5.4-mini",
-      contextTokens: 80_000,
-    };
-
-    const merged = mergeSessionSnapshotChanges({ initial: initialOverride, next, current });
-
-    expect(merged).toMatchObject({
-      providerOverride: "openai",
-      modelOverride: "gpt-5.5",
-      modelOverrideSource: "user",
-    });
-    expect(merged.modelProvider).toBeUndefined();
-    expect(merged.model).toBeUndefined();
-    expect(merged.fallbackNoticeActiveModel).toBeUndefined();
-    expect(merged.contextTokens).toBeUndefined();
-  });
-
-  it("does not reject a model switch after concurrent runtime metadata refresh", () => {
-    const initialOverride: SessionEntry = {
-      ...initial,
-      providerOverride: "openai",
-      modelOverride: "gpt-5.4",
-      modelOverrideSource: "user",
-      contextTokens: 100_000,
-    };
-    const next: SessionEntry = {
-      ...initialOverride,
-      modelOverride: "gpt-5.5",
-      modelProvider: undefined,
-      model: undefined,
-      contextTokens: undefined,
-    };
-    const current: SessionEntry = {
-      ...initialOverride,
-      updatedAt: 3,
-      model: "gpt-5.4-mini",
-      contextTokens: 80_000,
-    };
-
-    expect(
-      sessionSnapshotTouchedFieldsConflict({
-        initial: initialOverride,
-        next,
-        current,
-        touchedFields: ["providerOverride", "modelOverride", "modelOverrideSource"],
-      }),
-    ).toBe(false);
-  });
-
-  it("rejects a model switch after a concurrent thinking override", () => {
-    const initialOverride: SessionEntry = {
-      ...initial,
-      providerOverride: "openai",
-      modelOverride: "gpt-5.4",
-      modelOverrideSource: "user",
-      thinkingLevel: "xhigh",
-    };
-    const next: SessionEntry = {
-      ...initialOverride,
-      modelOverride: "gpt-5.5",
-      thinkingLevel: "high",
-    };
-    const current: SessionEntry = {
-      ...initialOverride,
-      updatedAt: 3,
-      thinkingLevel: "low",
-    };
-
-    expect(
-      sessionSnapshotTouchedFieldsConflict({
-        initial: initialOverride,
-        next,
-        current,
-        touchedFields: ["providerOverride", "modelOverride", "modelOverrideSource"],
-      }),
-    ).toBe(true);
-  });
+  it.each<{
+    name: string;
+    initialFields: Partial<SessionEntry>;
+    nextFields: Partial<SessionEntry>;
+    concurrent: Partial<SessionEntry>;
+    conflict: boolean;
+  }>([
+    {
+      name: "runtime metadata refresh",
+      initialFields: { contextTokens: 100_000 },
+      nextFields: { modelProvider: undefined, model: undefined, contextTokens: undefined },
+      concurrent: { model: "gpt-5.4-mini", contextTokens: 80_000 },
+      conflict: false,
+    },
+    {
+      name: "thinking override",
+      initialFields: { thinkingLevel: "xhigh" },
+      nextFields: { thinkingLevel: "high" },
+      concurrent: { thinkingLevel: "low" },
+      conflict: true,
+    },
+  ])(
+    "checks model-selection conflicts after concurrent $name",
+    ({ initialFields, nextFields, concurrent, conflict }) => {
+      const initialOverride = { ...selectedModel, ...initialFields };
+      expect(
+        sessionSnapshotTouchedFieldsConflict({
+          initial: initialOverride,
+          next: { ...initialOverride, modelOverride: "gpt-5.5", ...nextFields },
+          current: { ...initialOverride, updatedAt: 3, ...concurrent },
+          touchedFields: ["providerOverride", "modelOverride", "modelOverrideSource"],
+        }),
+      ).toBe(conflict);
+    },
+  );
 
   it("blocks stale model-dependent state after a concurrent selection", () => {
     const next: SessionEntry = {
@@ -315,7 +266,11 @@ describe("session snapshot model merge", () => {
       updatedAt: 2,
       modelProvider: "openai",
       model: "gpt-5.4",
-      fallbackNoticeSelectedModel: "openai/gpt-5.4",
+      fallbackNotice: {
+        kind: "active",
+        selectedModel: "openai/gpt-5.4",
+        activeModel: "openai/gpt-5.4-mini",
+      },
       contextTokens: 100_000,
       thinkingLevel: "medium",
     };

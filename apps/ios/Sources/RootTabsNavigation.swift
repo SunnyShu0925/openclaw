@@ -1,56 +1,35 @@
 import CoreGraphics
 import Foundation
+import OpenClawChatUI
+import OpenClawKit
 import SwiftUI
 
 extension RootTabs {
-    struct PhoneChatReturn: Equatable {
-        let destination: SidebarDestination
-        let openChatRequestID: Int
-    }
-
-    struct PhoneControlNavigationRequest: Equatable {
-        enum Target: Equatable {
-            case root
-            case detail(SidebarDestination)
-        }
-
-        let id: Int
-        let target: Target
-    }
-
     private static var sidebarPersistentWidthThreshold: CGFloat {
-        980
+        self.sidebarSplitIdealWidth + self.sidebarDetailMinimumWidth
     }
 
-    static let sidebarSplitIdealWidth: CGFloat = 316
-    static let sidebarSplitMaximumWidth: CGFloat = 340
+    static let sidebarSplitIdealWidth: CGFloat = 300
+    static let sidebarSplitMaximumWidth: CGFloat = 320
+    static let sidebarDetailMinimumWidth: CGFloat = 500
+    // Keep the web drawer's 86% reveal while using more of current iPhone widths.
     static let sidebarDrawerMaximumWidth: CGFloat = 340
     static let sidebarShowButtonAccessibilityIdentifier = "RootTabs.Sidebar.Show"
     static let sidebarHideButtonAccessibilityIdentifier = "RootTabs.Sidebar.Hide"
 
-    enum AppTab: Hashable {
-        case control
-        case chat
-        case talk
-        case agent
-        case settings
-    }
-
     enum SidebarDestination: String, CaseIterable, Hashable, Identifiable {
         case chat
-        case talk
-        case overview
         case activity
-        case agents
+        case systems
         case workboard
         case skillWorkshop
         case instances
         case sessions
-        case dreaming
+        case files
         case usage
         case cron
+        case desktop
         case terminal
-        case docs
         case settings
         case gateway
 
@@ -60,28 +39,26 @@ extension RootTabs {
 
         var title: String {
             switch self {
-            case .chat: "Chat"
-            case .talk: "Talk"
-            case .overview: "Overview"
-            case .activity: "Activity"
-            case .agents: "Agents"
-            case .workboard: "Workboard"
-            case .skillWorkshop: "Skill Workshop"
-            case .instances: "Instances"
-            case .sessions: "Sessions"
-            case .dreaming: "Dreaming"
-            case .usage: "Usage"
-            case .cron: "Cron Jobs"
-            case .terminal: "Terminal"
-            case .docs: "Docs"
-            case .settings: "Settings"
-            case .gateway: "Settings / Gateway"
+            case .chat: String(localized: "Chat")
+            case .activity: String(localized: "Activity")
+            case .systems: String(localized: "Systems")
+            case .workboard: String(localized: "Workboard")
+            case .skillWorkshop: String(localized: "Skill Workshop")
+            case .instances: String(localized: "Instances")
+            case .sessions: String(localized: "Sessions")
+            case .files: String(localized: "Files")
+            case .usage: String(localized: "Usage")
+            case .cron: String(localized: "Automations")
+            case .desktop: String(localized: "Desktop")
+            case .terminal: String(localized: "Terminal")
+            case .settings: String(localized: "Settings")
+            case .gateway: String(localized: "Settings / Gateway")
             }
         }
 
         var sidebarTitle: String {
             switch self {
-            case .gateway: "Connection"
+            case .gateway: String(localized: "Connection")
             default: self.title
             }
         }
@@ -89,51 +66,52 @@ extension RootTabs {
         var systemImage: String {
             switch self {
             case .chat: "bubble.left"
-            case .talk: "waveform.circle"
-            case .overview: "chart.bar"
             case .activity: "waveform.path.ecg"
-            case .agents: "person.2"
+            case .systems: "server.rack"
             case .workboard: "folder"
             case .skillWorkshop: "hammer"
             case .instances: "dot.radiowaves.left.and.right"
-            case .sessions: "doc.text"
-            case .dreaming: "moon.stars"
-            case .usage: "chart.bar.xaxis"
-            case .cron: "timer"
+            case .sessions: "bubble.left.and.bubble.right"
+            case .files: "folder.fill"
+            case .usage: "gauge.with.dots.needle.33percent"
+            case .cron: "clock"
+            case .desktop: "display"
             case .terminal: "terminal"
-            case .docs: "book"
             case .settings: "gearshape"
             case .gateway: "gearshape"
             }
         }
 
-        var appTab: AppTab {
+        /// Settings shortcuts present a sheet over the current detail (Chat on a cold launch).
+        var rootScreen: SidebarScreen {
             switch self {
-            case .chat:
-                .chat
-            case .talk:
-                .talk
-            case .agents:
-                .agent
-            case .settings, .gateway:
-                .settings
-            case .overview, .activity, .workboard, .skillWorkshop, .instances, .sessions, .dreaming,
-                 .usage,
-                 .cron, .terminal, .docs:
-                .control
+            case .activity: .dashboard(DashboardRouteMap.activityPagePath)
+            case .systems: .dashboard(DashboardRouteMap.systemsPagePath)
+            case .workboard: .dashboard(DashboardRouteMap.workboardPagePath)
+            case .skillWorkshop: .dashboard(DashboardRouteMap.skillWorkshopPagePath)
+            case .instances: .dashboard(DashboardRouteMap.devicesSettingsPath)
+            case .usage: .usage
+            case .cron: .automations
+            case .chat, .settings, .gateway: .chat
+            case .sessions: .sessions
+            case .files: .files
+            case .desktop: .desktop
+            case .terminal: .terminal
             }
         }
 
-        var settingsRoute: SettingsRoute? {
+        var settingsSheetPath: [SettingsRoute]? {
             switch self {
-            case .gateway:
-                .gateway
-            case .chat, .talk, .overview, .activity, .agents, .workboard, .skillWorkshop, .instances, .sessions,
-                 .dreaming,
-                 .usage, .cron, .terminal, .settings, .docs:
-                nil
+            case .settings: []
+            case .gateway: [.gateway]
+            default: nil
             }
         }
+    }
+
+    enum SidebarScreen: Equatable {
+        case dashboard(String)
+        case chat, sessions, files, desktop, terminal, automations, usage
     }
 
     enum SidebarLayoutMode: Equatable {
@@ -141,83 +119,67 @@ extension RootTabs {
         case split
     }
 
-    static func sidebarLayoutMode(containerSize: CGSize) -> SidebarLayoutMode {
-        containerSize.width < self.sidebarPersistentWidthThreshold || containerSize.height > containerSize.width
-            ? .drawer
-            : .split
+    /// The sidebar needs regular space in both axes and enough usable detail width.
+    /// Keyboard avoidance changes height, not this width budget or the size classes.
+    static func sidebarLayoutMode(
+        containerSize: CGSize,
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        verticalSizeClass: UserInterfaceSizeClass?,
+        usesAccessibilityText: Bool = false) -> SidebarLayoutMode
+    {
+        horizontalSizeClass == .regular && verticalSizeClass == .regular &&
+            !usesAccessibilityText && containerSize.width >= self.sidebarPersistentWidthThreshold
+            ? .split
+            : .drawer
     }
 
-    static func preferredSidebarVisibility(layoutMode: SidebarLayoutMode) -> Bool {
-        layoutMode == .split
-    }
-
-    static func shouldCollapseSidebarAfterSelection(layoutMode: SidebarLayoutMode) -> Bool {
-        layoutMode == .drawer
+    static func sidebarVisibility(layoutMode: SidebarLayoutMode, splitPreference: Bool?) -> Bool {
+        layoutMode == .split ? (splitPreference ?? true) : false
     }
 
     static func sidebarWidth(containerWidth: CGFloat, isDrawerLayout: Bool) -> CGFloat {
         if isDrawerLayout {
-            return min(self.sidebarDrawerMaximumWidth, max(280, containerWidth * 0.86))
+            return min(self.sidebarDrawerMaximumWidth, containerWidth * 0.86)
         }
-        return min(self.sidebarSplitMaximumWidth, max(self.sidebarSplitIdealWidth, containerWidth * 0.25))
+        return min(
+            self.sidebarSplitMaximumWidth,
+            max(self.sidebarSplitIdealWidth, containerWidth * 0.25),
+            max(0, containerWidth - self.sidebarDetailMinimumWidth))
     }
 
-    static func shouldShowSidebarRevealControl(isSidebarVisible: Bool) -> Bool {
-        !isSidebarVisible
+    static func sidebarContentOffset(
+        sidebarWidth: CGFloat,
+        isVisible: Bool,
+        dragOffset: CGFloat,
+        reduceMotion: Bool) -> CGFloat
+    {
+        guard !reduceMotion else { return 0 }
+        if isVisible {
+            return max(0, sidebarWidth + min(0, dragOffset))
+        }
+        // Closed: a positive drag is the interactive edge-open follow.
+        return max(0, min(sidebarWidth, dragOffset))
     }
 
-    static func shouldShowSidebarRevealInDestinationHeader(
+    /// The destination header's sidebar control hides the sidebar only beside a visible
+    /// split sidebar; a drawer is dismissed from its own header, scrim, or swipe.
+    static func sidebarHeaderControlHidesSidebar(
         isSidebarVisible: Bool,
         layoutMode: SidebarLayoutMode) -> Bool
     {
-        switch layoutMode {
-        case .split:
-            true
-        case .drawer:
-            self.shouldShowSidebarRevealControl(isSidebarVisible: isSidebarVisible)
-        }
+        layoutMode == .split && isSidebarVisible
     }
 
     static func requestedInitialSidebarVisibility(arguments: [String]) -> Bool? {
-        guard let flagIndex = arguments.firstIndex(of: "--openclaw-sidebar-visibility") else {
-            return nil
-        }
-        let valueIndex = arguments.index(after: flagIndex)
-        guard arguments.indices.contains(valueIndex) else { return nil }
-
-        switch arguments[valueIndex].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        guard let value = arguments.drop(while: { $0 != "--openclaw-sidebar-visibility" }).dropFirst().first
+        else { return nil }
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "visible", "show", "shown", "open", "true", "1":
             return true
         case "hidden", "hide", "closed", "false", "0":
             return false
         default:
             return nil
-        }
-    }
-
-    static func shouldOpenRootTabFromPhoneHub(_ destination: SidebarDestination) -> Bool {
-        switch destination {
-        case .chat, .talk, .agents, .gateway, .settings:
-            true
-        case .overview, .activity, .workboard, .skillWorkshop, .instances, .sessions, .dreaming,
-             .usage,
-             .cron, .terminal, .docs:
-            false
-        }
-    }
-
-    static func defaultSidebarDestination(for tab: AppTab) -> SidebarDestination {
-        switch tab {
-        case .control:
-            .overview
-        case .chat:
-            .chat
-        case .talk:
-            .talk
-        case .agent:
-            .agents
-        case .settings:
-            .settings
         }
     }
 
@@ -237,13 +199,24 @@ extension RootTabs {
         if gatewayConnected {
             return .none
         }
+        // Saved gateway state survives independently of the onboarding markers.
+        // Explicit resets bypass this route through evaluateOnboardingPresentation(force:).
+        if hasExistingGatewayConfig {
+            return .none
+        }
         if shouldPresentOnLaunch || !hasConnectedOnce || !onboardingComplete {
             return .onboarding
         }
-        if !hasExistingGatewayConfig {
-            return .settings
-        }
-        return .none
+        return .settings
+    }
+
+    /// A pending registry read is not evidence of a fresh install.
+    static func shouldOfferFirstGatewaySetup(
+        hasConnectedOnce: Bool,
+        hasSavedGateway: Bool?,
+        hasRuntimeOrLegacyGatewayConfig: Bool) -> Bool
+    {
+        !hasConnectedOnce && hasSavedGateway == false && !hasRuntimeOrLegacyGatewayConfig
     }
 
     static func shouldPresentQuickSetup(
@@ -262,48 +235,47 @@ extension RootTabs {
         return discoveredGatewayCount > 0
     }
 
-    struct SidebarGroup: Identifiable {
-        let title: String
-        let destinations: [SidebarDestination]
+    static let sidebarDestinations: [SidebarDestination] = [
+        .chat,
+        .workboard,
+        .usage,
+        .cron,
+        .sessions,
+        .activity,
+        .systems,
+        .skillWorkshop,
+        .instances,
+        .files,
+        .desktop,
+        .terminal,
+    ]
 
-        var id: String {
-            self.title
+    /// Home (chat) is a fixed first row like the web sidebar; only these can be
+    /// pinned/unpinned by the user.
+    static let pinnableSidebarPages: [SidebarDestination] = sidebarDestinations.filter { $0 != .chat }
+
+    static let defaultPinnedSidebarPages: [SidebarDestination] = [.sessions, .cron, .usage]
+    static let pinnedSidebarPagesStorageKey = "sidebar.pinnedPages"
+
+    /// "" = never customized (defaults); "none" = user unpinned everything.
+    /// Storage order is the user's pin order (web parity); unknown or
+    /// unpinnable raw values are dropped.
+    static func pinnedSidebarPages(from storage: String) -> [SidebarDestination] {
+        let trimmed = storage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return self.defaultPinnedSidebarPages }
+        if trimmed == "none" { return [] }
+        var seen = Set<String>()
+        return trimmed.split(separator: ",").compactMap { raw in
+            let value = String(raw)
+            guard seen.insert(value).inserted,
+                  let destination = SidebarDestination(rawValue: value),
+                  self.pinnableSidebarPages.contains(destination)
+            else { return nil }
+            return destination
         }
     }
 
-    static let sidebarGroups: [SidebarGroup] = [
-        SidebarGroup(title: "CHAT", destinations: [.chat, .talk]),
-        SidebarGroup(
-            title: "CONTROL",
-            destinations: [
-                .overview,
-                .activity,
-                .agents,
-                .workboard,
-                .skillWorkshop,
-                .instances,
-                .sessions,
-                .dreaming,
-                .usage,
-                .cron,
-                .terminal,
-            ]),
-        SidebarGroup(
-            title: "SETTINGS",
-            destinations: [.settings]),
-        SidebarGroup(title: "REFERENCE", destinations: [.docs]),
-    ]
-
-    static var phoneControlGroups: [SidebarGroup] {
-        // Agents owns a bottom tab and its hub entry duplicated the same destination;
-        // Chat and Talk stay per the tested Control-hub IA contract.
-        let tabOwned: Set<SidebarDestination> = [.agents]
-        return self.sidebarGroups
-            .map { group in
-                SidebarGroup(
-                    title: group.title,
-                    destinations: group.destinations.filter { !tabOwned.contains($0) })
-            }
-            .filter { !$0.destinations.isEmpty }
+    static func pinnedSidebarPagesStorage(_ pages: [SidebarDestination]) -> String {
+        pages.isEmpty ? "none" : pages.map(\.rawValue).joined(separator: ",")
     }
 }

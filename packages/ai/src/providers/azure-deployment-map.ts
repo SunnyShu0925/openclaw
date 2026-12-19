@@ -1,4 +1,3 @@
-/** Parses AZURE_OPENAI_DEPLOYMENT_MAP-style model=deployment entries. */
 export function parseAzureDeploymentNameMap(value: string | undefined): Map<string, string> {
   const map = new Map<string, string>();
   if (!value) {
@@ -23,10 +22,33 @@ export function parseAzureDeploymentNameMap(value: string | undefined): Map<stri
   return map;
 }
 
-/** Resolves the Azure deployment name for a model id, falling back to the model id. */
+interface DeploymentNameLookup {
+  source: string | undefined;
+  exact: Map<string, string>;
+  folded: Map<string, string>;
+}
+
+let cachedDeploymentLookup: DeploymentNameLookup | undefined;
+
+function getDeploymentLookup(source: string | undefined): DeploymentNameLookup {
+  const cached = cachedDeploymentLookup;
+  if (cached && cached.source === source) {
+    return cached;
+  }
+
+  const exact = parseAzureDeploymentNameMap(source);
+  const folded = new Map(
+    [...exact].map(([modelId, deployment]) => [modelId.toLowerCase(), deployment]),
+  );
+
+  cachedDeploymentLookup = { source, exact, folded };
+  return cachedDeploymentLookup;
+}
+
 export function resolveAzureDeploymentNameFromMap(params: {
   modelId: string;
   deploymentMap?: string;
 }): string {
-  return parseAzureDeploymentNameMap(params.deploymentMap).get(params.modelId) || params.modelId;
+  const { exact, folded } = getDeploymentLookup(params.deploymentMap);
+  return exact.get(params.modelId) ?? folded.get(params.modelId.toLowerCase()) ?? params.modelId;
 }

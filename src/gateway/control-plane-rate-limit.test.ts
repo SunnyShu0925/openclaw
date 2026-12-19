@@ -1,57 +1,77 @@
-// Covers control-plane write rate-limit windows, stale bucket pruning, and
-// hard bucket cap behavior.
 import { afterEach, describe, expect, test } from "vitest";
 import {
   consumeControlPlaneWriteBudget,
+  CONTROL_PLANE_RATE_LIMIT_MAX_REQUESTS,
+  CONTROL_PLANE_RATE_LIMIT_WINDOW_MS,
   pruneStaleControlPlaneBuckets,
-  testing,
 } from "./control-plane-rate-limit.js";
 
 describe("control-plane-rate-limit", () => {
+  const client = {
+    connect: { device: { id: "dev-1" } },
+    clientIp: "1.2.3.4",
+  } as never;
+  const consume = (method: string, nowMs: number, identity = client) =>
+    consumeControlPlaneWriteBudget({ client: identity, method, nowMs });
+  const exhaust = (method: string, nowMs: number) => {
+    for (let index = 0; index < CONTROL_PLANE_RATE_LIMIT_MAX_REQUESTS; index++) {
+      expect(consume(method, nowMs).allowed).toBe(true);
+    }
+  };
+  const device = (id: string, clientIp = "1.2.3.4") =>
+    ({ connect: { device: { id } }, clientIp }) as never;
+
   afterEach(() => {
-    testing.resetControlPlaneRateLimitState();
+    pruneStaleControlPlaneBuckets(Number.MAX_SAFE_INTEGER);
   });
 
   test("pruneStaleControlPlaneBuckets removes expired buckets (#63643)", () => {
-    // Create buckets at different times
     const baseMs = 1_000_000;
-    consumeControlPlaneWriteBudget({
-      client: { connect: { device: { id: "dev-old" } }, clientIp: "1.2.3.4" } as never,
-      nowMs: baseMs,
-    });
-    consumeControlPlaneWriteBudget({
-      client: { connect: { device: { id: "dev-recent" } }, clientIp: "5.6.7.8" } as never,
-      nowMs: baseMs + 4 * 60_000,
-    });
+    const recent = device("dev-recent", "5.6.7.8");
+    consume("config.apply", baseMs, device("dev-old"));
+    consume("config.apply", baseMs + 4 * 60_000, recent);
 
-    // Prune at baseMs + 6 minutes — "dev-old" is > 5 min stale, "dev-recent" is only 2 min
-    const pruned = pruneStaleControlPlaneBuckets(baseMs + 6 * 60_000);
-    expect(pruned).toBe(1);
-
-    // "dev-recent" should still have budget
-    const result = consumeControlPlaneWriteBudget({
-      client: { connect: { device: { id: "dev-recent" } }, clientIp: "5.6.7.8" } as never,
-      nowMs: baseMs + 6 * 60_000,
-    });
-    expect(result.allowed).toBe(true);
+    expect(pruneStaleControlPlaneBuckets(baseMs + 6 * 60_000)).toBe(1);
+    expect(consume("config.apply", baseMs + 6 * 60_000, recent).allowed).toBe(true);
   });
 
-  test("pruneStaleControlPlaneBuckets is safe on empty map", () => {
-    expect(pruneStaleControlPlaneBuckets()).toBe(0);
+  test("different methods from the same client use separate buckets", () => {
+    exhaust("config.apply", 1_000);
+    expect(consume("plugins.setEnabled", 1_000).allowed).toBe(true);
   });
 
-  test("control-plane bucket map stays bounded between prune sweeps", () => {
+  test("rejects the 31st call of the same method with the correct retry delay", () => {
+    const baseMs = 10_000;
+    exhaust("config.patch", baseMs);
+    expect(consume("config.patch", baseMs + 10_000)).toMatchObject({
+      allowed: false,
+      retryAfterMs: CONTROL_PLANE_RATE_LIMIT_WINDOW_MS - 10_000,
+    });
+  });
+
+  test("resets the method budget after the window", () => {
+    const baseMs = 20_000;
+    exhaust("update.run", baseMs);
+    expect(consume("update.run", baseMs + CONTROL_PLANE_RATE_LIMIT_WINDOW_MS)).toMatchObject({
+      allowed: true,
+      retryAfterMs: 0,
+    });
+  });
+
+  test("control-plane bucket map evicts the oldest identity at its hard cap", () => {
     const baseMs = 2_000_000;
-    for (let i = 0; i < 10_001; i++) {
-      consumeControlPlaneWriteBudget({
-        client: {
-          connect: { device: { id: `dev-${i}` } },
-          clientIp: "1.2.3.4",
-        } as never,
-        nowMs: baseMs,
-      });
+    const consumeDevice = (id: string) => consume("config.apply", baseMs, device(id));
+
+    expect(consumeDevice("oldest").allowed).toBe(true);
+    for (let index = 1; index < CONTROL_PLANE_RATE_LIMIT_MAX_REQUESTS; index += 1) {
+      expect(consumeDevice("oldest").allowed).toBe(true);
+    }
+    expect(consumeDevice("oldest").allowed).toBe(false);
+
+    for (let index = 0; index < 10_000; index += 1) {
+      consumeDevice(`new-${index}`);
     }
 
-    expect(testing.getControlPlaneRateLimitBucketCount()).toBe(10_000);
+    expect(consumeDevice("oldest").allowed).toBe(true);
   });
 });

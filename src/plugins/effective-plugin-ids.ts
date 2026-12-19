@@ -1,36 +1,123 @@
-/** Resolves effective plugin ids from config, installed records, and activation metadata. */
 import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import { sortUniqueStrings } from "@openclaw/normalization-core/string-normalization";
 import {
   listExplicitlyDisabledChannelIdsForConfig,
   listPotentialConfiguredChannelIds,
 } from "../channels/config-presence.js";
-import { applyPluginAutoEnable } from "../config/plugin-auto-enable.js";
+import { applyPluginAutoEnable, applyPluginAutoEnableAsync } from "../config/plugin-auto-enable.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   listExplicitConfiguredChannelIdsForConfig,
   loadGatewayStartupPluginPlan,
   resolveConfiguredChannelPluginIds,
+  resolveConfiguredChannelPluginIdsAsync,
 } from "./channel-plugin-ids.js";
-import { normalizePluginsConfig } from "./config-state.js";
+import {
+  normalizePluginsConfig,
+  resolveSelectedContextEnginePluginIdFromConfig,
+} from "./config-state.js";
 import { loadManifestMetadataSnapshot } from "./manifest-contract-eligibility.js";
 import { passesManifestOwnerBasePolicy } from "./manifest-owner-policy.js";
-import { defaultSlotIdForKey } from "./slots.js";
+import type { PluginMetadataSnapshot } from "./plugin-metadata-snapshot.types.js";
 
-function collectConfiguredChannelIds(
-  config: OpenClawConfig,
-  activationSourceConfig: OpenClawConfig,
-  env: NodeJS.ProcessEnv,
+type ResolveEffectivePluginIdsParams = {
+  config: OpenClawConfig;
+  env: NodeJS.ProcessEnv;
+  workspaceDir?: string;
+  metadataSnapshot?: PluginMetadataSnapshot;
+};
+
+export function resolveEffectivePluginIds(params: ResolveEffectivePluginIdsParams): string[] {
+  return resolveEffectivePluginIdsWithChannels(params);
+}
+
+export async function resolveEffectivePluginIdsAsync(
+  params: ResolveEffectivePluginIdsParams,
+): Promise<string[]> {
+  const prepared = params.metadataSnapshot?.pluginIds ? undefined : params.metadataSnapshot;
+  const autoEnabled = await applyPluginAutoEnableAsync({
+    config: params.config,
+    env: params.env,
+    ...(prepared ? { manifestRegistry: prepared.manifestRegistry } : {}),
+    ...(prepared?.discovery ? { discovery: prepared.discovery } : {}),
+  });
+  const configuredPluginIds = await resolveConfiguredChannelPluginIdsAsync({
+    config: autoEnabled.config,
+    activationSourceConfig: params.config,
+    workspaceDir: params.workspaceDir,
+    env: params.env,
+    manifestRecords: prepared?.plugins,
+    discovery: prepared?.discovery,
+  });
+  return resolveEffectivePluginIdsWithChannels(params, { autoEnabled, configuredPluginIds });
+}
+
+function resolveEffectivePluginIdsWithChannels(
+  params: ResolveEffectivePluginIdsParams,
+  preparedChannels?: {
+    autoEnabled: ReturnType<typeof applyPluginAutoEnable>;
+    configuredPluginIds: string[];
+  },
 ): string[] {
+  const prepared = params.metadataSnapshot?.pluginIds ? undefined : params.metadataSnapshot;
+  const autoEnabled =
+    preparedChannels?.autoEnabled ??
+    applyPluginAutoEnable({
+      config: params.config,
+      env: params.env,
+      ...(prepared ? { manifestRegistry: prepared.manifestRegistry } : {}),
+      ...(prepared?.discovery ? { discovery: prepared.discovery } : {}),
+    });
+  const effectiveConfig = autoEnabled.config;
+  const plugins = normalizePluginsConfig(effectiveConfig.plugins);
+  const ids = new Set(plugins.enabled ? plugins.allow : []);
+  if (plugins.enabled) {
+    for (const [pluginId, entry] of Object.entries(plugins.entries)) {
+      if (entry?.enabled === false) {
+        ids.delete(pluginId);
+      } else if (
+        entry?.enabled === true &&
+        (plugins.allow.length === 0 || plugins.allow.includes(pluginId))
+      ) {
+        ids.add(pluginId);
+      }
+    }
+    for (const pluginId of plugins.deny) {
+      ids.delete(pluginId);
+    }
+  }
+  const contextEnginePluginId = resolveSelectedContextEnginePluginIdFromConfig(
+    plugins,
+    plugins.slots.contextEngine,
+    plugins.enabled && plugins.slots.contextEngine && plugins.slots.contextEngine !== "legacy"
+      ? (
+          prepared ??
+          loadManifestMetadataSnapshot({
+            config: effectiveConfig,
+            env: params.env,
+            workspaceDir: params.workspaceDir,
+          })
+        ).plugins
+      : [],
+  );
+  if (contextEnginePluginId) {
+    ids.add(contextEnginePluginId);
+  }
+  const activationSourceConfig = params.config;
+  const env = params.env;
+  const discovery = prepared?.discovery;
   const disabled = new Set([
-    ...listExplicitlyDisabledChannelIdsForConfig(config),
+    ...listExplicitlyDisabledChannelIdsForConfig(effectiveConfig),
     ...listExplicitlyDisabledChannelIdsForConfig(activationSourceConfig),
   ]);
-  const ids = new Set([
-    ...listPotentialConfiguredChannelIds(config, env, { includePersistedAuthState: false }),
+  const configuredIds = new Set([
+    ...listPotentialConfiguredChannelIds(effectiveConfig, env, {
+      includePersistedAuthState: false,
+      discovery,
+    }),
     ...listExplicitConfiguredChannelIdsForConfig(activationSourceConfig),
   ]);
-  return [...ids]
+  const configuredChannelIds = [...configuredIds]
     .map((channelId) => normalizeOptionalLowercaseString(channelId))
     .filter((channelId): channelId is string => {
       if (!channelId) {
@@ -39,151 +126,58 @@ function collectConfiguredChannelIds(
       return !disabled.has(channelId);
     })
     .toSorted((left, right) => left.localeCompare(right));
-}
-
-function collectBundledChannelOwnerPluginIds(params: {
-  config: OpenClawConfig;
-  channelIds: readonly string[];
-  env: NodeJS.ProcessEnv;
-  workspaceDir?: string;
-  bundledPluginsDir?: string;
-}): string[] {
-  const plugins = normalizePluginsConfig(params.config.plugins);
-  const channelIds = new Set(
-    params.channelIds
-      .map((channelId) => normalizeOptionalLowercaseString(channelId))
-      .filter((channelId): channelId is string => Boolean(channelId)),
-  );
-  if (channelIds.size === 0) {
-    return [];
+  const configuredPluginIds =
+    preparedChannels?.configuredPluginIds ??
+    resolveConfiguredChannelPluginIds({
+      config: effectiveConfig,
+      activationSourceConfig: params.config,
+      workspaceDir: params.workspaceDir,
+      env: params.env,
+      manifestRecords: prepared?.plugins,
+      discovery: prepared?.discovery,
+    });
+  for (const pluginId of configuredPluginIds) {
+    ids.add(pluginId);
   }
-  const env = params.bundledPluginsDir
-    ? {
-        ...params.env,
-        OPENCLAW_BUNDLED_PLUGINS_DIR: params.bundledPluginsDir,
-        ...(params.env.VITEST || process.env.VITEST
-          ? { OPENCLAW_TEST_TRUST_BUNDLED_PLUGINS_DIR: "1" }
-          : {}),
+  const bundledOwnerPlugins = normalizePluginsConfig(effectiveConfig.plugins);
+  const channelIds = new Set(configuredChannelIds);
+  if (channelIds.size > 0) {
+    const records =
+      prepared?.plugins ??
+      loadManifestMetadataSnapshot({
+        config: effectiveConfig,
+        env: params.env,
+        workspaceDir: params.workspaceDir,
+      }).plugins;
+    for (const plugin of records) {
+      if (plugin.origin !== "bundled") {
+        continue;
       }
-    : params.env;
-  const snapshot = loadManifestMetadataSnapshot({
-    config: params.config,
-    env,
-    workspaceDir: params.workspaceDir,
-  });
-  const pluginIds = new Set<string>();
-  for (const plugin of snapshot.plugins) {
-    if (plugin.origin !== "bundled") {
-      continue;
-    }
-    if (
-      plugin.channels.some((channelId) =>
-        channelIds.has(normalizeOptionalLowercaseString(channelId) ?? ""),
-      )
-    ) {
-      const pluginId = normalizeOptionalLowercaseString(plugin.id);
       if (
-        pluginId &&
-        passesManifestOwnerBasePolicy({
-          plugin: { id: pluginId },
-          normalizedConfig: plugins,
-          allowRestrictiveAllowlistBypass: true,
-        })
+        plugin.channels.some((channelId) =>
+          channelIds.has(normalizeOptionalLowercaseString(channelId) ?? ""),
+        )
       ) {
-        pluginIds.add(pluginId);
+        const pluginId = normalizeOptionalLowercaseString(plugin.id);
+        if (
+          pluginId &&
+          passesManifestOwnerBasePolicy({
+            plugin: { id: pluginId },
+            normalizedConfig: bundledOwnerPlugins,
+            allowRestrictiveAllowlistBypass: true,
+          })
+        ) {
+          ids.add(pluginId);
+        }
       }
     }
-  }
-  return sortUniqueStrings(pluginIds);
-}
-
-function collectExplicitEffectivePluginIds(config: OpenClawConfig): string[] {
-  const plugins = normalizePluginsConfig(config.plugins);
-  if (!plugins.enabled) {
-    return [];
-  }
-
-  const ids = new Set(plugins.allow);
-  for (const [pluginId, entry] of Object.entries(plugins.entries)) {
-    if (
-      entry?.enabled === true &&
-      (plugins.allow.length === 0 || plugins.allow.includes(pluginId))
-    ) {
-      ids.add(pluginId);
-    }
-  }
-  for (const pluginId of plugins.deny) {
-    ids.delete(pluginId);
-  }
-  for (const [pluginId, entry] of Object.entries(plugins.entries)) {
-    if (entry?.enabled === false) {
-      ids.delete(pluginId);
-    }
-  }
-  return sortUniqueStrings(ids);
-}
-
-function collectSelectedContextEnginePluginIds(config: OpenClawConfig): string[] {
-  const plugins = normalizePluginsConfig(config.plugins);
-  if (!plugins.enabled) {
-    return [];
-  }
-  const pluginId = plugins.slots.contextEngine;
-  if (!pluginId || pluginId === defaultSlotIdForKey("contextEngine")) {
-    return [];
-  }
-  if (plugins.deny.includes(pluginId)) {
-    return [];
-  }
-  if (plugins.entries[pluginId]?.enabled === false) {
-    return [];
-  }
-  return [pluginId];
-}
-
-/** Lists plugin ids that are effectively enabled for a config/discovery context. */
-export function resolveEffectivePluginIds(params: {
-  config: OpenClawConfig;
-  env: NodeJS.ProcessEnv;
-  workspaceDir?: string;
-  bundledPluginsDir?: string;
-}): string[] {
-  const autoEnabled = applyPluginAutoEnable({
-    config: params.config,
-    env: params.env,
-  });
-  const effectiveConfig = autoEnabled.config;
-  const ids = new Set(collectExplicitEffectivePluginIds(effectiveConfig));
-  for (const pluginId of collectSelectedContextEnginePluginIds(effectiveConfig)) {
-    ids.add(pluginId);
-  }
-  const configuredChannelIds = collectConfiguredChannelIds(
-    effectiveConfig,
-    params.config,
-    params.env,
-  );
-  for (const pluginId of resolveConfiguredChannelPluginIds({
-    config: effectiveConfig,
-    activationSourceConfig: params.config,
-    workspaceDir: params.workspaceDir,
-    env: params.env,
-  })) {
-    ids.add(pluginId);
-  }
-  for (const pluginId of collectBundledChannelOwnerPluginIds({
-    config: effectiveConfig,
-    channelIds: configuredChannelIds,
-    env: params.env,
-    workspaceDir: params.workspaceDir,
-    ...(params.bundledPluginsDir ? { bundledPluginsDir: params.bundledPluginsDir } : {}),
-  })) {
-    ids.add(pluginId);
   }
   for (const pluginId of loadGatewayStartupPluginPlan({
     config: effectiveConfig,
     activationSourceConfig: params.config,
     workspaceDir: params.workspaceDir,
     env: params.env,
+    ...(prepared ? { metadataSnapshot: prepared } : {}),
   }).pluginIds) {
     ids.add(pluginId);
   }

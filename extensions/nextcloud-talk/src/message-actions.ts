@@ -1,4 +1,3 @@
-// Nextcloud Talk plugin module implements message actions behavior.
 import {
   jsonResult,
   readStringParam,
@@ -41,7 +40,7 @@ export const nextcloudTalkMessageActions: ChannelMessageActionAdapter = {
     return { actions };
   },
 
-  supportsAction: ({ action }) => action !== "send",
+  supportsAction: ({ action }) => action === "react",
 
   handleAction: async ({ action, params, cfg, accountId, toolContext }) => {
     if (action === "send") {
@@ -49,6 +48,13 @@ export const nextcloudTalkMessageActions: ChannelMessageActionAdapter = {
     }
 
     if (action === "react") {
+      const account = resolveNextcloudTalkAccount({ cfg: cfg as CoreConfig, accountId });
+      if (!isAccountConfigured(account)) {
+        throw new Error(
+          `Nextcloud Talk account "${account.accountId}" is disabled or not configured.`,
+        );
+      }
+
       const target = readStringParam(params, "to", {
         required: true,
         label: "to (room token)",
@@ -62,9 +68,6 @@ export const nextcloudTalkMessageActions: ChannelMessageActionAdapter = {
 
       const emoji = readStringParam(params, "emoji", { required: true });
 
-      // Reaction removal is part of the shared `react` tool contract but is not
-      // yet wired through to a Nextcloud Talk DELETE sender. Reject explicitly
-      // so callers do not get the opposite of what they requested.
       if (params.remove === true) {
         throw new Error(
           "Nextcloud Talk reaction removal is not supported yet; only adding reactions is implemented.",

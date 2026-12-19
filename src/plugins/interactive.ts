@@ -1,61 +1,46 @@
-// Resolves interactive plugin entries from registry metadata.
+import { agentControlValue } from "../interactive/agent-control.js";
+import { createInteractiveConversationBindingHelpers } from "./interactive-binding-helpers.js";
 import {
-  resolvePluginInteractiveNamespaceMatch,
   resolvePluginInteractiveRegistrationsMatch,
+  type RegisteredInteractiveHandler,
 } from "./interactive-registry.js";
 import {
   claimPluginInteractiveCallbackDedupe,
   commitPluginInteractiveCallbackDedupe,
   releasePluginInteractiveCallbackDedupe,
-  type RegisteredInteractiveHandler,
 } from "./interactive-state.js";
-import { collectLivePluginRegistries } from "./runtime.js";
-
-type InteractiveDispatchResult<TResult = unknown> =
-  | { matched: false; handled: false; duplicate: false }
-  | { matched: true; handled: boolean; duplicate: boolean; result?: TResult };
+import { getActivePluginRegistry } from "./runtime.js";
+import type { PluginInteractiveRegistration } from "./types.js";
 
 type PluginInteractiveDispatchRegistration = {
   channel: string;
   namespace: string;
 };
 
-/** Resolved interactive handler match passed to plugin callback dispatch. */
-export type PluginInteractiveMatch<TRegistration extends PluginInteractiveDispatchRegistration> = {
+type PluginInteractiveMatch<TRegistration extends PluginInteractiveDispatchRegistration> = {
   registration: RegisteredInteractiveHandler & TRegistration;
+  data: string;
   namespace: string;
   payload: string;
 };
 
+type ChannelInteractivePayload = { data: string; namespace: string; payload: string };
+type ChannelInteractiveDispatchPayload<T> = T extends ChannelInteractivePayload
+  ? Omit<T, keyof ChannelInteractivePayload>
+  : never;
+type ChannelInteractiveDispatchBase = {
+  accountId: string;
+  conversationId: string;
+  parentConversationId?: string;
+  senderId?: string;
+  threadId?: string | number;
+  auth: { isAuthorizedSender: boolean };
+};
 export {
   clearPluginInteractiveHandlers,
-  clearPluginInteractiveHandlersForPlugin,
   registerPluginInteractiveHandler,
 } from "./interactive-registry.js";
-export type { InteractiveRegistrationResult } from "./interactive-registry.js";
 
-function resolveLivePluginInteractiveNamespaceMatch(channel: string, data: string) {
-  const existing = resolvePluginInteractiveNamespaceMatch(channel, data);
-  if (existing && existing.registration.registryOwned !== true) {
-    return existing;
-  }
-
-  // Registry membership is lifecycle-owned. Resolve registry registrations only
-  // through live owners so a replaced or released registry cannot keep executing.
-  for (const registry of collectLivePluginRegistries()) {
-    const match = resolvePluginInteractiveRegistrationsMatch(
-      registry.interactiveHandlers ?? [],
-      channel,
-      data,
-    );
-    if (match) {
-      return match;
-    }
-  }
-  return null;
-}
-
-/** Dispatches one interactive callback payload to a matching plugin handler. */
 export async function dispatchPluginInteractiveHandler<
   TRegistration extends PluginInteractiveDispatchRegistration,
   TResult extends { handled?: boolean } | void = { handled?: boolean } | void,
@@ -65,8 +50,17 @@ export async function dispatchPluginInteractiveHandler<
   dedupeId?: string;
   onMatched?: () => Promise<void> | void;
   invoke: (match: PluginInteractiveMatch<TRegistration>) => Promise<TResult> | TResult;
-}): Promise<InteractiveDispatchResult<TResult>> {
-  const match = resolveLivePluginInteractiveNamespaceMatch(params.channel, params.data);
+  afterInvoke?: (result: TResult) => Promise<void> | void;
+}): Promise<
+  | { matched: false; handled: false; duplicate: false }
+  | { matched: true; handled: boolean; duplicate: boolean; result?: TResult }
+> {
+  const data = agentControlValue(params.data) ?? params.data;
+  const match = resolvePluginInteractiveRegistrationsMatch(
+    getActivePluginRegistry()?.interactiveHandlers ?? [],
+    params.channel,
+    data,
+  );
   if (!match) {
     return { matched: false, handled: false, duplicate: false };
   }
@@ -78,7 +72,11 @@ export async function dispatchPluginInteractiveHandler<
 
   try {
     await params.onMatched?.();
-    const resolved = await params.invoke(match as PluginInteractiveMatch<TRegistration>);
+    const resolved = await params.invoke({
+      ...match,
+      data,
+    } as PluginInteractiveMatch<TRegistration>);
+    await params.afterInvoke?.(resolved);
     if (dedupeKey) {
       commitPluginInteractiveCallbackDedupe(dedupeKey);
     }
@@ -99,4 +97,86 @@ export async function dispatchPluginInteractiveHandler<
     }
     throw error;
   }
+}
+
+export function createChannelInteractiveDispatcher<
+  TChannel extends string,
+  TInteractiveKey extends PropertyKey,
+  TContext extends ChannelInteractiveDispatchBase & {
+    channel: TChannel;
+    respond: unknown;
+  } & Record<TInteractiveKey, ChannelInteractivePayload>,
+  TResult extends { handled?: boolean } | void = { handled?: boolean } | void,
+  TDispatchInteractiveKey extends PropertyKey = TInteractiveKey,
+>(config: {
+  channel: TChannel;
+  interactiveKey: TInteractiveKey;
+  dispatchInteractiveKey?: TDispatchInteractiveKey;
+}) {
+  type Registration = PluginInteractiveRegistration<TContext, TChannel, TResult>;
+  return async (params: {
+    data: string;
+    dedupeId: string;
+    ctx: Omit<
+      TContext,
+      | TInteractiveKey
+      | "respond"
+      | "channel"
+      | "requestConversationBinding"
+      | "detachConversationBinding"
+      | "getCurrentConversationBinding"
+    > &
+      ChannelInteractiveDispatchBase &
+      Record<TDispatchInteractiveKey, ChannelInteractiveDispatchPayload<TContext[TInteractiveKey]>>;
+    respond: TContext["respond"];
+    conversation?: Parameters<
+      typeof createInteractiveConversationBindingHelpers
+    >[0]["conversation"];
+    onMatched?: () => Promise<void> | void;
+    afterInvoke?: (result: TResult) => Promise<void> | void;
+  }) =>
+    await dispatchPluginInteractiveHandler<Registration, TResult>({
+      channel: config.channel,
+      data: params.data,
+      dedupeId: params.dedupeId,
+      onMatched: params.onMatched,
+      afterInvoke: params.afterInvoke,
+      invoke: ({ registration, data, namespace, payload }) => {
+        const dispatchInteractiveKey = config.dispatchInteractiveKey ?? config.interactiveKey;
+        const { [dispatchInteractiveKey]: interactiveContext, ...handlerContext } = params.ctx;
+        const conversation = params.conversation ?? {
+          channel: config.channel,
+          accountId: params.ctx.accountId,
+          conversationId: params.ctx.conversationId,
+          parentConversationId: params.ctx.parentConversationId,
+          threadId: params.ctx.threadId,
+        };
+        const senderId = params.ctx.senderId?.trim();
+        const accountId = params.ctx.accountId.trim();
+        const conversationId = params.ctx.conversationId.trim();
+
+        const bindingRegistration =
+          params.ctx.auth.isAuthorizedSender && senderId && accountId && conversationId
+            ? registration
+            : { ...registration, pluginRoot: undefined };
+        const bindingHelpers = createInteractiveConversationBindingHelpers({
+          registration: bindingRegistration,
+          senderId: params.ctx.senderId,
+          conversation,
+        });
+
+        return (registration as Registration).handler({
+          ...handlerContext,
+          channel: config.channel,
+          [config.interactiveKey]: {
+            ...interactiveContext,
+            data,
+            namespace,
+            payload,
+          },
+          respond: params.respond,
+          ...bindingHelpers,
+        } as unknown as TContext);
+      },
+    });
 }

@@ -1,38 +1,39 @@
-/**
- * Tests for Nostr Profile HTTP Handler
- */
-
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
+import { expectDefined } from "@openclaw/normalization-core";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  clearNostrProfileRateLimitStateForTest,
-  createNostrProfileHttpHandler,
-  getNostrProfileRateLimitStateSizeForTest,
-  isNostrProfileRateLimitedForTest,
-  type NostrProfileHttpContext,
-} from "./nostr-profile-http.js";
+import { createNostrProfileHttpHandler } from "./nostr-profile-http.js";
+
+type NostrProfileHttpContext = Parameters<typeof createNostrProfileHttpHandler>[0];
 
 const runtimeScopeMock = vi.hoisted(() => vi.fn());
+const clearProfileRateLimiterMock = vi.hoisted(() => vi.fn());
 
-vi.mock("./nostr-profile-http-runtime.js", async () => {
-  const webhookIngress = await import("openclaw/plugin-sdk/webhook-ingress");
-  const requestGuards = await import("openclaw/plugin-sdk/webhook-request-guards");
+vi.mock("openclaw/plugin-sdk/webhook-ingress", async (importOriginal) => {
+  const webhookIngress =
+    await importOriginal<typeof import("openclaw/plugin-sdk/webhook-ingress")>();
   return {
-    createFixedWindowRateLimiter: webhookIngress.createFixedWindowRateLimiter,
-    readJsonBodyWithLimit: requestGuards.readJsonBodyWithLimit,
-    requestBodyErrorToText: requestGuards.requestBodyErrorToText,
-    getPluginRuntimeGatewayRequestScope: runtimeScopeMock,
+    ...webhookIngress,
+    createFixedWindowRateLimiter: (
+      ...args: Parameters<typeof webhookIngress.createFixedWindowRateLimiter>
+    ) => {
+      const limiter = webhookIngress.createFixedWindowRateLimiter(...args);
+      clearProfileRateLimiterMock.mockImplementation(() => limiter.clear());
+      return limiter;
+    },
   };
 });
 
-// Mock the channel exports
+vi.mock("openclaw/plugin-sdk/plugin-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/plugin-runtime")>()),
+  getPluginRuntimeGatewayRequestScope: runtimeScopeMock,
+}));
+
 vi.mock("./channel.js", () => ({
   publishNostrProfile: vi.fn(),
   getNostrProfileState: vi.fn(),
 }));
 
-// Mock the import module
 vi.mock("./nostr-profile-import.js", () => ({
   importProfileFromRelays: vi.fn(),
   mergeProfiles: vi.fn((local, imported) => ({ ...imported, ...local })),
@@ -42,11 +43,7 @@ import { publishNostrProfile, getNostrProfileState } from "./channel.js";
 import { importProfileFromRelays } from "./nostr-profile-import.js";
 import { TEST_HEX_PUBLIC_KEY, TEST_SETUP_RELAY_URLS } from "./test-fixtures.js";
 
-// ============================================================================
-// Test Helpers
-// ============================================================================
-
-const TEST_PROFILE_RELAY_URL = TEST_SETUP_RELAY_URLS[0];
+const TEST_PROFILE_RELAY_URL = expectDefined(TEST_SETUP_RELAY_URLS[0], "Nostr profile relay URL");
 
 afterAll(() => {
   runtimeScopeMock.mockReset();
@@ -229,14 +226,10 @@ async function expectAdminScopeRejected(params: {
   expect(ctx.updateConfigProfile).not.toHaveBeenCalled();
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 describe("nostr-profile-http", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    clearNostrProfileRateLimitStateForTest();
+    clearProfileRateLimiterMock();
     setGatewayRuntimeScopes(["operator.admin"]);
   });
 
@@ -253,16 +246,6 @@ describe("nostr-profile-http", () => {
       const result = await run();
 
       expect(result).toBe(false);
-    });
-
-    it("handles /api/channels/nostr/:accountId/profile", async () => {
-      const { run } = createProfileHttpHarness("GET", "/api/channels/nostr/default/profile");
-
-      vi.mocked(getNostrProfileState).mockResolvedValue(null);
-
-      const result = await run();
-
-      expect(result).toBe(true);
     });
   });
 
@@ -311,17 +294,26 @@ describe("nostr-profile-http", () => {
     }
 
     async function expectPrivatePictureRejected(pictureUrl: string) {
-      const { res, run } = createProfileHttpHarness("PUT", "/api/channels/nostr/default/profile", {
-        body: {
-          name: "hacker",
-          picture: pictureUrl,
+      const { ctx, res, run } = createProfileHttpHarness(
+        "PUT",
+        "/api/channels/nostr/default/profile",
+        {
+          body: {
+            name: "Ada Example",
+            picture: pictureUrl,
+          },
         },
-      });
+      );
 
       await run();
 
-      const data = expectBadRequestResponse(res);
-      expect(data.error).toContain("private");
+      expect(expectBadRequestResponse(res)).toEqual({
+        ok: false,
+        error: "Validation failed",
+        details: ["picture: Enter an HTTPS URL on a public host."],
+      });
+      expect(publishNostrProfile).not.toHaveBeenCalled();
+      expect(ctx.updateConfigProfile).not.toHaveBeenCalled();
     }
 
     it("validates profile and publishes", async () => {
@@ -348,59 +340,61 @@ describe("nostr-profile-http", () => {
       expect(ctx.updateConfigProfile).toHaveBeenCalled();
     });
 
-    it("rejects profile mutation from non-loopback remote address", async () => {
+    it.each([
+      [
+        "rejects profile mutation from non-loopback remote address",
+        { remoteAddress: "198.51.100.10" },
+      ],
+      [
+        "rejects cross-origin profile mutation attempts",
+        { headers: { origin: "https://evil.example" } },
+      ],
+      [
+        "rejects profile mutation with cross-site sec-fetch-site header",
+        { headers: { "sec-fetch-site": "cross-site" } },
+      ],
+      [
+        "rejects profile mutation when forwarded client ip is non-loopback",
+        { headers: { "x-forwarded-for": "203.0.113.99, 127.0.0.1" } },
+      ],
+    ] as const)("%s", async (_name, req) => {
       const { res, run } = createProfileHttpHarness("PUT", "/api/channels/nostr/default/profile", {
         body: { name: "attacker" },
-        req: { remoteAddress: "198.51.100.10" },
+        req,
       });
 
       await run();
       expect(res["_getStatusCode"]()).toBe(403);
     });
 
-    it("rejects cross-origin profile mutation attempts", async () => {
+    it.each([
+      ["http://localhost:18789", 200],
+      ["http://127.0.0.1:18789", 200],
+      ["http://127.0.0.2:18789", 200],
+      ["http://127.255.255.254:18789", 200],
+      ["http://[::1]:18789", 200],
+      ["http://[::ffff:127.0.0.2]:18789", 200],
+      ["http://128.0.0.1:18789", 403],
+      ["http://127.0.0.1.evil.com:18789", 403],
+    ] as const)("classifies profile mutation origin %s", async (origin, expectedStatusCode) => {
       const { res, run } = createProfileHttpHarness("PUT", "/api/channels/nostr/default/profile", {
-        body: { name: "attacker" },
-        req: { headers: { origin: "https://evil.example" } },
+        body: { name: "satoshi" },
+        req: { headers: { origin } },
       });
+      if (expectedStatusCode === 200) {
+        mockPublishSuccess();
+      }
 
       await run();
-      expect(res["_getStatusCode"]()).toBe(403);
+      expect(res["_getStatusCode"]()).toBe(expectedStatusCode);
     });
 
-    it("rejects profile mutation with cross-site sec-fetch-site header", async () => {
-      const { res, run } = createProfileHttpHarness("PUT", "/api/channels/nostr/default/profile", {
-        body: { name: "attacker" },
-        req: { headers: { "sec-fetch-site": "cross-site" } },
-      });
-
-      await run();
-      expect(res["_getStatusCode"]()).toBe(403);
-    });
-
-    it("rejects profile mutation when forwarded client ip is non-loopback", async () => {
-      const { res, run } = createProfileHttpHarness("PUT", "/api/channels/nostr/default/profile", {
-        body: { name: "attacker" },
-        req: { headers: { "x-forwarded-for": "203.0.113.99, 127.0.0.1" } },
-      });
-
-      await run();
-      expect(res["_getStatusCode"]()).toBe(403);
-    });
-
-    it("rejects profile mutation when gateway caller is missing operator.admin", async () => {
+    it.each([
+      ["rejects profile mutation when gateway caller is missing operator.admin", ["operator.read"]],
+      ["rejects profile mutation when gateway scope context is missing", undefined],
+    ] as const)("%s", async (_name, scopes) => {
       await expectAdminScopeRejected({
-        scopes: ["operator.read"],
-        method: "PUT",
-        url: "/api/channels/nostr/default/profile",
-        body: { name: "attacker" },
-        expectOperationNotCalled: () => expect(publishNostrProfile).not.toHaveBeenCalled(),
-      });
-    });
-
-    it("rejects profile mutation when gateway scope context is missing", async () => {
-      await expectAdminScopeRejected({
-        scopes: undefined,
+        scopes,
         method: "PUT",
         url: "/api/channels/nostr/default/profile",
         body: { name: "attacker" },
@@ -427,7 +421,6 @@ describe("nostr-profile-http", () => {
       await run();
 
       const data = expectBadRequestResponse(res);
-      // The schema validation catches non-https URLs before SSRF check
       expect(data.error).toBe("Validation failed");
       expect(Array.isArray(data.details)).toBe(true);
       expect(data.details).toEqual(["picture: URL must use https:// protocol"]);
@@ -462,7 +455,6 @@ describe("nostr-profile-http", () => {
     it("enforces rate limiting", async () => {
       mockPublishSuccess();
 
-      // Make 6 requests (limit is 5/min)
       for (let i = 0; i < 6; i++) {
         const { res, run } = createProfileHttpHarness(
           "PUT",
@@ -483,25 +475,6 @@ describe("nostr-profile-http", () => {
           expect(data.error).toContain("Rate limit");
         }
       }
-    });
-
-    it("caps tracked rate-limit keys to prevent unbounded growth", () => {
-      const now = 1_000_000;
-      for (let i = 0; i < 2_500; i += 1) {
-        isNostrProfileRateLimitedForTest(`rate-cap-${i}`, now);
-      }
-      expect(getNostrProfileRateLimitStateSizeForTest()).toBeLessThanOrEqual(2_048);
-    });
-
-    it("prunes stale rate-limit keys after the window elapses", () => {
-      const now = 2_000_000;
-      for (let i = 0; i < 100; i += 1) {
-        isNostrProfileRateLimitedForTest(`rate-stale-${i}`, now);
-      }
-      expect(getNostrProfileRateLimitStateSizeForTest()).toBe(100);
-
-      isNostrProfileRateLimitedForTest("fresh", now + 60_001);
-      expect(getNostrProfileRateLimitStateSizeForTest()).toBe(1);
     });
   });
 
@@ -524,16 +497,29 @@ describe("nostr-profile-http", () => {
       await run();
 
       const data = expectImportSuccessResponse(res);
-      expect(data.saved).toBe(false); // autoMerge not requested
+      expect(data.saved).toBe(false);
     });
 
-    it("rejects import mutation from non-loopback remote address", async () => {
+    it.each([
+      [
+        "rejects import mutation from non-loopback remote address",
+        { remoteAddress: "203.0.113.10" },
+      ],
+      [
+        "rejects cross-origin import mutation attempts",
+        { headers: { origin: "https://evil.example" } },
+      ],
+      [
+        "rejects import mutation when x-real-ip is non-loopback",
+        { headers: { "x-real-ip": "198.51.100.55" } },
+      ],
+    ] as const)("%s", async (_name, req) => {
       const { res, run } = createProfileHttpHarness(
         "POST",
         "/api/channels/nostr/default/profile/import",
         {
           body: {},
-          req: { remoteAddress: "203.0.113.10" },
+          req,
         },
       );
 
@@ -541,47 +527,12 @@ describe("nostr-profile-http", () => {
       expect(res["_getStatusCode"]()).toBe(403);
     });
 
-    it("rejects cross-origin import mutation attempts", async () => {
-      const { res, run } = createProfileHttpHarness(
-        "POST",
-        "/api/channels/nostr/default/profile/import",
-        {
-          body: {},
-          req: { headers: { origin: "https://evil.example" } },
-        },
-      );
-
-      await run();
-      expect(res["_getStatusCode"]()).toBe(403);
-    });
-
-    it("rejects import mutation when x-real-ip is non-loopback", async () => {
-      const { res, run } = createProfileHttpHarness(
-        "POST",
-        "/api/channels/nostr/default/profile/import",
-        {
-          body: {},
-          req: { headers: { "x-real-ip": "198.51.100.55" } },
-        },
-      );
-
-      await run();
-      expect(res["_getStatusCode"]()).toBe(403);
-    });
-
-    it("rejects profile import when gateway caller is missing operator.admin", async () => {
+    it.each([
+      ["rejects profile import when gateway caller is missing operator.admin", ["operator.read"]],
+      ["rejects profile import when gateway scope context is missing", undefined],
+    ] as const)("%s", async (_name, scopes) => {
       await expectAdminScopeRejected({
-        scopes: ["operator.read"],
-        method: "POST",
-        url: "/api/channels/nostr/default/profile/import",
-        body: { autoMerge: true },
-        expectOperationNotCalled: () => expect(importProfileFromRelays).not.toHaveBeenCalled(),
-      });
-    });
-
-    it("rejects profile import when gateway scope context is missing", async () => {
-      await expectAdminScopeRejected({
-        scopes: undefined,
+        scopes,
         method: "POST",
         url: "/api/channels/nostr/default/profile/import",
         body: { autoMerge: true },

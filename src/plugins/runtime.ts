@@ -1,198 +1,302 @@
-// Coordinates active plugin runtime registries and event hooks.
-import { onAgentEvent } from "../infra/agent-events.js";
+import { getRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { onAgentExecAuditEvent } from "../infra/agent-event-routing.js";
+import { onAgentEvent, type AgentEventPayload } from "../infra/agent-events.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import {
+  AsyncWorkScope,
+  isAsyncWorkScopeActiveHere,
+  trackAsyncWork,
+} from "../shared/async-work-scope.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
+import {
+  drainGlobalSingletonLifecycleState,
+  resolveGlobalSingleton,
+} from "../shared/global-singleton.js";
+import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
+import {
+  isPluginCommandExecutionActiveHere,
+  waitForPluginCommandExecutions,
+} from "./command-execution-lock.js";
+import type {
+  PluginHostCleanupResult,
+  PluginHostRegistryRetirement,
+  PluginHostRetirementOptions,
+} from "./host-hook-cleanup.types.js";
 import {
   clearPluginHostRuntimeState,
   dispatchPluginAgentEventSubscriptions,
+  preparePluginRunContextCleanup,
+  publishPluginSessionSchedulerJobs,
 } from "./host-hook-runtime.js";
+import { notifyPluginHttpRoutesChanged } from "./http-route-owner.js";
+import { pluginInstanceInvocation } from "./plugin-instance-invocation.js";
+import { getPluginInstance } from "./plugin-instance-scope.js";
 import { clearPluginMetadataLifecycleCaches } from "./plugin-metadata-lifecycle.js";
+import { settlePreparedMessageToolCatalog } from "./prepared-message-tool-catalog.js";
 import { createEmptyPluginRegistry } from "./registry-empty.js";
-import { markPluginRegistryActive, markPluginRegistryRetired } from "./registry-lifecycle.js";
-import type { PluginRegistry } from "./registry-types.js";
-import { getActivePluginChannelRegistrySnapshotFromState } from "./runtime-channel-state.js";
 import {
-  PLUGIN_REGISTRY_STATE,
-  type RegistryState,
-  type RegistrySurfaceState,
-} from "./runtime-state.js";
+  adoptPluginRegistryRecords,
+  bindPluginRegistryGatewayOwner,
+  getPluginRegistryResourceOwner,
+  markPluginRegistryActive,
+  markPluginRegistryRetired,
+  preparePluginRegistryCacheShutdown,
+  quiescePluginRegistry,
+  supersedePluginRegistry,
+} from "./registry-lifecycle.js";
+import type { PluginRegistry, PluginRegistryGatewayOwner } from "./registry-types.js";
+import { getActivePluginChannelRegistrySnapshotFromState } from "./runtime-channel-state.js";
+import { PluginRuntimeCloseRetainedError } from "./runtime-close-error.js";
+import { PLUGIN_REGISTRY_STATE, type RegistryState } from "./runtime-state.js";
+import { getPluginRegistryForContext } from "./runtime/gateway-request-scope.js";
+export { getPluginRegistryForContext } from "./runtime/gateway-request-scope.js";
 
 const log = createSubsystemLogger("plugins/runtime");
+const retirements = resolveGlobalSingleton(
+  Symbol.for("openclaw.pluginRegistryRetirements"),
+  () => new WeakMap<PluginRegistry, PluginHostRegistryRetirement>(),
+);
+type PluginRegistrySnapshot = ReturnType<typeof captureActivePluginRegistrySnapshot>;
+type RegistryOwnerClose = {
+  preparation: Promise<readonly unknown[]>;
+  promise?: Promise<{
+    memoryErrors: readonly unknown[];
+    pluginFailures: PluginHostCleanupResult["failures"];
+  }>;
+  failure?: PluginRuntimeCloseRetainedError;
+};
+type RegistryOwner = {
+  activeRegistry: PluginRegistry;
+  closing?: RegistryOwnerClose;
+};
+const registryOwner = resolveGlobalSingleton<{ current?: RegistryOwner }>(
+  Symbol.for("openclaw.pluginRegistryOwner"),
+  () => ({}),
+);
+const loadMemoryRuntime = createLazyRuntimeModule(() => import("./memory-runtime.js"));
 
-function asPluginRegistry(registry: RegistryState["activeRegistry"]): PluginRegistry | null {
-  return registry;
-}
+const state = resolveGlobalSingleton<RegistryState>(PLUGIN_REGISTRY_STATE, () => ({
+  activeRegistry: null,
+  activeVersion: 0,
+  key: null,
+  workspaceDir: null,
+  runtimeSubagentMode: "default",
+  importedPluginIds: new Set<string>(),
+}));
 
-const state: RegistryState = (() => {
-  const globalState = globalThis as typeof globalThis & {
-    [PLUGIN_REGISTRY_STATE]?: RegistryState;
-  };
-  let registryState = globalState[PLUGIN_REGISTRY_STATE];
-  if (!registryState) {
-    registryState = {
-      activeRegistry: null,
-      activeVersion: 0,
-      httpRoute: {
-        registry: null,
-        pinned: false,
-        version: 0,
-      },
-      channel: {
-        registry: null,
-        pinned: false,
-        version: 0,
-      },
-      sessionExtension: {
-        registry: null,
-        pinned: false,
-        version: 0,
-      },
-      agentEventBridgeUnsubscribe: undefined,
-      key: null,
-      workspaceDir: null,
-      runtimeSubagentMode: "default",
-      importedPluginIds: new Set<string>(),
-    };
-    globalState[PLUGIN_REGISTRY_STATE] = registryState;
-  }
-  return registryState;
-})();
+const registryVersions = (state.registryVersions ??= new WeakMap());
 
-function registryHasPluginHostCleanupWork(registry: PluginRegistry | null): boolean {
-  if (!registry) {
-    return false;
-  }
+function registryHasPluginHostCleanupWork(registry: PluginRegistry): boolean {
   return (
-    registry.plugins.some((plugin) => plugin.status === "loaded") ||
-    (registry.sessionExtensions?.length ?? 0) > 0 ||
-    (registry.runtimeLifecycles?.length ?? 0) > 0 ||
-    (registry.agentEventSubscriptions?.length ?? 0) > 0 ||
-    (registry.sessionSchedulerJobs?.length ?? 0) > 0
-  );
-}
-
-function isRegistryPinned(registry: PluginRegistry): boolean {
-  return (
-    (state.httpRoute.pinned && state.httpRoute.registry === registry) ||
-    (state.channel.pinned && state.channel.registry === registry) ||
-    (state.sessionExtension.pinned && state.sessionExtension.registry === registry)
+    registry.plugins.some((plugin) => plugin.status === "loaded" || plugin.status === "error") ||
+    registry.sessionExtensions.length > 0 ||
+    registry.runtimeLifecycles.length > 0 ||
+    registry.agentEventSubscriptions.length > 0 ||
+    registry.sessionSchedulerJobs.length > 0
   );
 }
 
 function isRegistryLive(registry: PluginRegistry): boolean {
-  return state.activeRegistry === registry || isRegistryPinned(registry);
+  return state.activeRegistry === registry || registryOwner.current?.activeRegistry === registry;
 }
 
-async function cleanupPreviousPluginHostRegistry(params: {
-  previousRegistry: PluginRegistry;
-}): Promise<void> {
-  const [{ getRuntimeConfig }, { cleanupReplacedPluginHostRegistry }] = await Promise.all([
-    import("../config/config.js"),
-    import("./host-hook-cleanup.js"),
-  ]);
-  const nextRegistry = asPluginRegistry(state.activeRegistry);
-  if (!nextRegistry || nextRegistry === params.previousRegistry) {
-    return;
-  }
-  // Async cleanup must not clear state for a registry that has been restored
-  // active, but later swaps should not strand cleanup for the retiring registry.
-  const shouldCleanup = () => state.activeRegistry !== params.previousRegistry;
-  await cleanupReplacedPluginHostRegistry({
-    cfg: getRuntimeConfig(),
-    previousRegistry: params.previousRegistry,
-    nextRegistry,
-    shouldCleanup,
-  });
+const loadPluginHostCleanupRuntime = createLazyRuntimeModule(
+  () => import("./host-hook-cleanup.js"),
+);
+
+function completedPluginRegistryRetirement(
+  result: PluginHostCleanupResult,
+): PluginHostRegistryRetirement {
+  return async () => ({ ...result, failures: [...result.failures] });
 }
 
-function cleanupRetiredPluginHostRegistry(previousRegistry: PluginRegistry): void {
-  if (!registryHasPluginHostCleanupWork(previousRegistry)) {
-    return;
-  }
-  void cleanupPreviousPluginHostRegistry({
-    previousRegistry,
-  }).catch((error: unknown) => {
-    log.warn(`plugin host registry cleanup failed: ${String(error)}`);
-  });
-}
-
-function retirePluginRegistryIfUnused(registry: PluginRegistry | null): boolean {
-  if (!registry || isRegistryLive(registry)) {
-    return false;
-  }
-  markPluginRegistryRetired(registry);
-  return true;
-}
-
-/**
- * Returns the distinct live plugin registries in precedence order: the active
- * registry first, then the pinned http-route and channel surfaces. Uses the
- * raw pinned registries (not channel-presentation selection) so a pinned
- * registry stays visible to runtime dispatch even with zero channels. Shared
- * by the agent-event bridge and the global hook runner so both dispatch
- * surfaces agree on what "live" means.
- */
-export function collectLivePluginRegistries(): PluginRegistry[] {
-  const registries: PluginRegistry[] = [];
-  const seen = new Set<PluginRegistry>();
-  const addRegistry = (registry: PluginRegistry | null) => {
-    if (!registry || seen.has(registry)) {
-      return;
+export function disposePluginRegistryInstances(
+  registryView: PluginRegistry,
+  retained?: PluginRegistry | (() => PluginRegistry | null),
+  options?: {
+    cleanupPersistentState?: boolean;
+    beforeDispose?: () => Promise<void>;
+    cfg?: OpenClawConfig;
+    runContextCleanup?: ReturnType<typeof preparePluginRunContextCleanup>;
+    superseded?: true;
+  },
+): Promise<PluginHostCleanupResult> {
+  const registry = getPluginRegistryResourceOwner(registryView);
+  let wait = retirements.get(registry);
+  if (!wait) {
+    const cfg = options?.cfg ?? getRuntimeConfigSnapshot() ?? undefined;
+    const runContextCleanup = options?.runContextCleanup ?? preparePluginRunContextCleanup();
+    const holders = options?.superseded
+      ? registry.plugins.flatMap((record) => {
+          const instance = getPluginInstance(record);
+          return instance?.owner?.registry === registry ? [instance] : [];
+        })
+      : [];
+    const initialize = () =>
+      Promise.resolve()
+        .then(() => waitForPluginCommandExecutions(registry))
+        .then(() =>
+          Promise.all(
+            holders.map((instance) => instance.waitForAdmittedWork(instance.lifecycle.signal)),
+          ),
+        )
+        .then(() => options?.beforeDispose?.())
+        .then(loadPluginHostCleanupRuntime)
+        .then(({ createPluginHostRegistryRetirement }) => {
+          if (retirements.get(registry) !== wait) {
+            return undefined;
+          }
+          if (options?.cleanupPersistentState && isRegistryLive(registry)) {
+            retirements.delete(registry);
+            return undefined;
+          }
+          markPluginRegistryRetired(
+            registry,
+            options?.superseded ? { settledConsumers: true } : undefined,
+          );
+          return createPluginHostRegistryRetirement({
+            cfg,
+            previousRegistry: registry,
+            nextRegistry: typeof retained === "function" ? retained() : retained,
+            skipPersistentSessionState: options?.cleanupPersistentState !== true,
+            shouldCleanup: options?.cleanupPersistentState
+              ? () => !isRegistryLive(registry)
+              : undefined,
+          });
+        });
+    const initialized = trackAsyncWork(() => runContextCleanup(initialize));
+    wait = async (observation) => {
+      if (observation?.deferConsumers) {
+        const deferredPluginIds = holders
+          .filter((instance) => instance.admittedWorkCount > 0)
+          .map((instance) => instance.pluginId);
+        if (deferredPluginIds.length > 0) {
+          return { cleanupCount: 0, failures: [], deferredPluginIds };
+        }
+      }
+      return (await (await initialized)?.(observation)) ?? { cleanupCount: 0, failures: [] };
+    };
+    retirements.set(registry, wait);
+    if (options?.superseded) {
+      supersedePluginRegistry(registry);
+    } else {
+      quiescePluginRegistry(registry);
     }
-    seen.add(registry);
-    registries.push(registry);
+    void pluginInstanceInvocation
+      .exit(wait)
+      .then((result) => {
+        if (retirements.get(registry) === wait) {
+          retirements.set(registry, completedPluginRegistryRetirement(result));
+        }
+      })
+      .catch((error: unknown) => log.warn(`plugin host registry cleanup failed: ${String(error)}`));
+  }
+  return wait();
+}
+
+function preparePluginRegistryRetirement(
+  registry: PluginRegistry | null,
+  retained: () => PluginRegistry | null = () => state.activeRegistry,
+  cleanupPersistentState = true,
+  beforeDispose?: () => Promise<void>,
+) {
+  if (!registry) {
+    return undefined;
+  }
+  const work = new AsyncWorkScope();
+  const completion = createDeferredCore();
+  const pending = (state.retiredRegistryCleanups ??= new Map());
+  pending.set(completion.promise, { registry, work });
+  void completion.promise.catch(() => {});
+  const release = () => {
+    pending.delete(completion.promise);
+    completion.resolve();
   };
-  addRegistry(asPluginRegistry(state.activeRegistry));
-  addRegistry(asPluginRegistry(state.httpRoute.registry));
-  addRegistry(asPluginRegistry(state.channel.registry));
-  addRegistry(asPluginRegistry(state.sessionExtension.registry));
-  return registries;
+  const cleanup = async () => {
+    try {
+      await work.track(async () => {
+        if (beforeDispose || registryHasPluginHostCleanupWork(registry)) {
+          await disposePluginRegistryInstances(registry, retained, {
+            cleanupPersistentState,
+            ...(beforeDispose ? { beforeDispose, superseded: true } : {}),
+          });
+        } else {
+          await waitForPluginCommandExecutions(registry);
+          if (!isRegistryLive(registry)) {
+            markPluginRegistryRetired(registry);
+          }
+        }
+      });
+    } finally {
+      await work.drain();
+    }
+  };
+  return {
+    release,
+    retireIfUnused() {
+      if (isRegistryLive(registry)) {
+        release();
+        return;
+      }
+      if (!beforeDispose) {
+        quiescePluginRegistry(registry);
+      }
+      void cleanup().then(release, (error: unknown) => {
+        log.warn(`plugin host registry cleanup failed: ${String(error)}`);
+        completion.reject(new PluginRuntimeCloseRetainedError(error));
+      });
+    },
+  };
+}
+
+function retirePluginRegistryIfUnused(
+  registry: PluginRegistry | null,
+  retained: () => PluginRegistry | null = () => state.activeRegistry,
+  beforeDispose?: () => Promise<void>,
+): void {
+  preparePluginRegistryRetirement(registry, retained, true, beforeDispose)?.retireIfUnused();
+}
+
+export async function waitForPluginRegistryRetirement(
+  registry: PluginRegistry,
+  options?: PluginHostRetirementOptions,
+): Promise<PluginHostCleanupResult> {
+  return (
+    (await retirements.get(getPluginRegistryResourceOwner(registry))?.(options)) ?? {
+      cleanupCount: 0,
+      failures: [],
+    }
+  );
 }
 
 function syncPluginAgentEventBridge(): void {
   state.agentEventBridgeUnsubscribe?.();
   state.agentEventBridgeUnsubscribe = undefined;
-  if (collectLivePluginRegistries().length === 0) {
+  const registry = state.activeRegistry;
+  if (!registry) {
     return;
   }
-  state.agentEventBridgeUnsubscribe = onAgentEvent((event) => {
-    for (const registry of collectLivePluginRegistries()) {
-      dispatchPluginAgentEventSubscriptions({ registry, event });
+  const version = state.activeVersion;
+  const isLive = () => state.activeRegistry === registry && state.activeVersion === version;
+  const deliver = (event: AgentEventPayload) => {
+    if (isLive()) {
+      runInDetachedAsyncContext(() =>
+        dispatchPluginAgentEventSubscriptions({ registry, event, isLive }),
+      );
     }
-  });
+  };
+  const unsubscribeEvents = onAgentEvent(deliver);
+  const unsubscribeExecAudit = onAgentExecAuditEvent(deliver);
+  state.agentEventBridgeUnsubscribe = () => {
+    unsubscribeEvents();
+    unsubscribeExecAudit();
+  };
 }
 
 export function recordImportedPluginId(pluginId: string): void {
   state.importedPluginIds.add(pluginId);
-}
-
-function installSurfaceRegistry(
-  surface: RegistrySurfaceState,
-  registry: RegistryState["activeRegistry"],
-  pinned: boolean,
-) {
-  if (surface.registry === registry && surface.pinned === pinned) {
-    return;
-  }
-  surface.registry = registry;
-  surface.pinned = pinned;
-  surface.version += 1;
-}
-
-function syncTrackedSurface(
-  surface: RegistrySurfaceState,
-  registry: RegistryState["activeRegistry"],
-  refreshVersion = false,
-) {
-  if (surface.pinned) {
-    return;
-  }
-  if (surface.registry === registry && !surface.pinned) {
-    if (refreshVersion) {
-      surface.version += 1;
-    }
-    return;
-  }
-  installSurfaceRegistry(surface, registry, false);
 }
 
 export function setActivePluginRegistry(
@@ -201,28 +305,214 @@ export function setActivePluginRegistry(
   runtimeSubagentMode: "default" | "explicit" | "gateway-bindable" = "default",
   workspaceDir?: string,
 ) {
-  const previousRegistry = asPluginRegistry(state.activeRegistry);
+  installActivePluginRegistry({
+    activeRegistry: registry,
+    key: cacheKey ?? null,
+    runtimeSubagentMode,
+    workspaceDir: workspaceDir ?? null,
+  });
+}
+
+export function stageActivePluginRegistry(
+  registry: PluginRegistry,
+  cacheKey: string | null,
+  runtimeSubagentMode: RegistryState["runtimeSubagentMode"],
+  workspaceDir?: string,
+): number {
+  return installActivePluginRegistry({
+    activeRegistry: registry,
+    key: cacheKey,
+    runtimeSubagentMode,
+    workspaceDir: workspaceDir ?? null,
+    retirePrevious: false,
+  });
+}
+
+export function commitStagedPluginRegistry(
+  previousRegistry: PluginRegistry | null,
+  registry: PluginRegistry,
+): void {
+  if (state.activeRegistry === registry) {
+    retirePluginRegistryIfUnused(previousRegistry);
+  }
+}
+
+export function captureActivePluginRegistrySnapshot() {
+  return {
+    activeRegistry: state.activeRegistry,
+    key: state.key,
+    runtimeSubagentMode: state.runtimeSubagentMode,
+    workspaceDir: state.workspaceDir,
+  };
+}
+
+export function restoreActivePluginRegistrySnapshot(snapshot: PluginRegistrySnapshot): void {
+  installActivePluginRegistry(snapshot);
+}
+
+export function rollbackStagedPluginRegistry(
+  snapshot: PluginRegistrySnapshot,
+  retainedRegistry = snapshot.activeRegistry,
+): number {
+  const candidate = state.activeRegistry;
+  const retirement =
+    candidate !== snapshot.activeRegistry
+      ? preparePluginRegistryRetirement(candidate, () => retainedRegistry, false)
+      : undefined;
+  try {
+    const installedVersion = installActivePluginRegistry({
+      ...snapshot,
+      activateRegistry: false,
+      retirePrevious: false,
+    });
+    adoptPluginRegistryRecords(retainedRegistry);
+    return installedVersion;
+  } finally {
+    retirement?.retireIfUnused();
+  }
+}
+
+function installActivePluginRegistry(
+  params: PluginRegistrySnapshot & {
+    retirePrevious?: boolean;
+    activateRegistry?: boolean;
+  },
+): number {
+  const previousSnapshot = captureActivePluginRegistrySnapshot();
+  const registry = params.activeRegistry;
+  const retirement =
+    previousSnapshot.activeRegistry !== registry
+      ? preparePluginRegistryRetirement(previousSnapshot.activeRegistry)
+      : undefined;
   state.activeRegistry = registry;
-  markPluginRegistryActive(registry);
-  state.activeVersion += 1;
-  syncTrackedSurface(state.httpRoute, registry, true);
-  syncTrackedSurface(state.channel, registry, true);
-  syncTrackedSurface(state.sessionExtension, registry, true);
-  state.key = cacheKey ?? null;
-  state.workspaceDir = workspaceDir ?? null;
-  state.runtimeSubagentMode = runtimeSubagentMode;
-  syncPluginAgentEventBridge();
-  if (!previousRegistry || previousRegistry === registry) {
-    return;
+  const installedVersion = ++state.activeVersion;
+  if (registry) {
+    registryVersions.set(registry, installedVersion);
   }
-  if (!retirePluginRegistryIfUnused(previousRegistry)) {
-    return;
+  state.key = params.key;
+  state.workspaceDir = params.workspaceDir;
+  state.runtimeSubagentMode = params.runtimeSubagentMode;
+  if (registry && previousSnapshot.activeRegistry !== registry) {
+    retirements.delete(registry);
   }
-  cleanupRetiredPluginHostRegistry(previousRegistry);
+  try {
+    if (params.activateRegistry !== false) {
+      markPluginRegistryActive(registry);
+    } else {
+      adoptPluginRegistryRecords(registry);
+    }
+    if (registry) {
+      publishPluginSessionSchedulerJobs(registry);
+      settlePreparedMessageToolCatalog(registry, installedVersion);
+    } else {
+      settlePreparedMessageToolCatalog();
+    }
+    syncPluginAgentEventBridge();
+    notifyPluginHttpRoutesChanged();
+  } catch (error) {
+    if (params.retirePrevious === false) {
+      rollbackStagedPluginRegistry(previousSnapshot);
+    }
+    throw error;
+  } finally {
+    if (params.retirePrevious === false) {
+      retirement?.release();
+    } else {
+      retirement?.retireIfUnused();
+    }
+  }
+  return installedVersion;
+}
+
+export function createPluginRegistryOwner(registry: PluginRegistry, workspaceDir?: string) {
+  void workspaceDir;
+  const owner: RegistryOwner = { activeRegistry: registry };
+  registryOwner.current = owner;
+  const gatewayOwner: PluginRegistryGatewayOwner = {
+    current: () =>
+      registryOwner.current === owner && !owner.closing ? owner.activeRegistry : undefined,
+  };
+  bindPluginRegistryGatewayOwner(registry, gatewayOwner);
+  const beginClose = (): RegistryOwnerClose => {
+    if (owner.closing && !owner.closing.failure) {
+      return owner.closing;
+    }
+    const closing: RegistryOwnerClose = {
+      preparation: Promise.resolve().then(async () => {
+        const previous = owner.activeRegistry;
+        try {
+          if (
+            previous.memoryBackends.length === 0 &&
+            !previous.memoryCapabilities.some(
+              ({ capability }) => capability.runtime || capability.providerRuntime,
+            )
+          ) {
+            return [];
+          }
+          const { prepareMemoryRuntimeReload } = await loadMemoryRuntime();
+          const memory = prepareMemoryRuntimeReload(previous, createEmptyPluginRegistry());
+          const { errors } = await memory.close();
+          memory.commit();
+          return errors;
+        } catch (error) {
+          closing.failure = new PluginRuntimeCloseRetainedError(error);
+          throw closing.failure;
+        }
+      }),
+    };
+    owner.closing = closing;
+    return closing;
+  };
+  return {
+    get registry() {
+      return owner.activeRegistry;
+    },
+    publish(next: PluginRegistry, beforeDispose?: () => Promise<void>) {
+      if (owner.closing || registryOwner.current !== owner || state.activeRegistry !== next) {
+        throw new Error("Plugin registry publication requires a live owner and active candidate");
+      }
+      const previous = owner.activeRegistry;
+      owner.activeRegistry = next;
+      bindPluginRegistryGatewayOwner(next, gatewayOwner);
+      notifyPluginHttpRoutesChanged();
+      retirePluginRegistryIfUnused(
+        previous,
+        () => (registryOwner.current === owner || owner.closing ? owner.activeRegistry : null),
+        beforeDispose,
+      );
+    },
+    prepareClose() {
+      return beginClose().preparation;
+    },
+    close(
+      this: void,
+      onRetirement?: (
+        retire: () => Promise<PluginHostCleanupResult>,
+      ) => Promise<void | PluginHostCleanupResult>,
+    ) {
+      const closing = beginClose();
+      closing.promise ??= closing.preparation.then(async (memoryErrors) => {
+        const previous = owner.activeRegistry;
+        let retirement: Promise<PluginHostCleanupResult> | undefined;
+        const retire = () =>
+          (retirement ??= Promise.resolve().then(async () => {
+            if (registryOwner.current === owner) {
+              registryOwner.current = undefined;
+            }
+            await clearActivePluginRegistry(previous);
+            return await waitForPluginRegistryRetirement(previous);
+          }));
+        const cleanup = await onRetirement?.(retire);
+        const registryCleanup = await retire();
+        return { memoryErrors, pluginFailures: (cleanup ?? registryCleanup).failures };
+      });
+      return closing.promise;
+    },
+  };
 }
 
 export function getActivePluginRegistry(): PluginRegistry | null {
-  return asPluginRegistry(state.activeRegistry);
+  return state.activeRegistry;
 }
 
 export function getActivePluginRegistryWorkspaceDir(): string | undefined {
@@ -230,92 +520,52 @@ export function getActivePluginRegistryWorkspaceDir(): string | undefined {
 }
 
 export function requireActivePluginRegistry(): PluginRegistry {
-  if (!state.activeRegistry) {
-    state.activeRegistry = createEmptyPluginRegistry();
-    markPluginRegistryActive(state.activeRegistry);
-    state.activeVersion += 1;
-    syncTrackedSurface(state.httpRoute, state.activeRegistry);
-    syncTrackedSurface(state.channel, state.activeRegistry);
-    syncTrackedSurface(state.sessionExtension, state.activeRegistry);
+  const registry = getPluginRegistryForContext();
+  if (registry) {
+    return registry;
   }
-  return asPluginRegistry(state.activeRegistry)!;
-}
-
-export function pinActivePluginHttpRouteRegistry(registry: PluginRegistry) {
-  const previousRegistry = asPluginRegistry(state.httpRoute.registry);
-  installSurfaceRegistry(state.httpRoute, registry, true);
-  markPluginRegistryActive(registry);
+  state.activeRegistry = createEmptyPluginRegistry();
+  markPluginRegistryActive(state.activeRegistry);
+  state.activeVersion += 1;
+  registryVersions.set(state.activeRegistry, state.activeVersion);
+  settlePreparedMessageToolCatalog(state.activeRegistry, state.activeVersion);
   syncPluginAgentEventBridge();
-  if (retirePluginRegistryIfUnused(previousRegistry)) {
-    cleanupRetiredPluginHostRegistry(previousRegistry!);
+  return state.activeRegistry;
+}
+
+export function withPluginRegistrationContext<T>(
+  registry: PluginRegistry,
+  pluginId: string,
+  run: () => T,
+  context?: Pick<
+    NonNullable<RegistryState["registrationContext"]>,
+    "registerMemoryCapability" | "instance"
+  >,
+): T {
+  const previous = state.registrationContext;
+  state.registrationContext = { registry, pluginId, ...context };
+  try {
+    return run();
+  } finally {
+    state.registrationContext = previous;
   }
 }
 
-export function releasePinnedPluginHttpRouteRegistry(registry?: PluginRegistry) {
-  if (registry && state.httpRoute.registry !== registry) {
-    return;
-  }
-  const previousRegistry = asPluginRegistry(state.httpRoute.registry);
-  installSurfaceRegistry(state.httpRoute, state.activeRegistry, false);
-  syncPluginAgentEventBridge();
-  if (retirePluginRegistryIfUnused(previousRegistry)) {
-    cleanupRetiredPluginHostRegistry(previousRegistry!);
-  }
+export function getPluginRegistrationContext() {
+  return state.registrationContext;
 }
 
-export function getActivePluginHttpRouteRegistry(): PluginRegistry | null {
-  return asPluginRegistry(state.httpRoute.registry ?? state.activeRegistry);
+export function resolveDirectPluginRegistrationOwner(ownerPluginId?: string): string | undefined {
+  return state.registrationContext?.pluginId ?? ownerPluginId;
 }
 
-export function getActivePluginHttpRouteRegistryVersion(): number {
-  return state.httpRoute.registry ? state.httpRoute.version : state.activeVersion;
-}
-
-export function requireActivePluginHttpRouteRegistry(): PluginRegistry {
-  const existing = getActivePluginHttpRouteRegistry();
-  if (existing) {
-    return existing;
-  }
-  const created = requireActivePluginRegistry();
-  installSurfaceRegistry(state.httpRoute, created, false);
-  return created;
-}
-
-export function resolveActivePluginHttpRouteRegistry(fallback: PluginRegistry): PluginRegistry {
-  const routeRegistry = getActivePluginHttpRouteRegistry();
-  if (!routeRegistry) {
-    return fallback;
-  }
-  if (state.httpRoute.pinned) {
-    return routeRegistry;
-  }
-  const routeCount = routeRegistry.httpRoutes?.length ?? 0;
-  const fallbackRouteCount = fallback.httpRoutes?.length ?? 0;
-  if (routeCount === 0 && fallbackRouteCount > 0) {
-    return fallback;
-  }
-  return routeRegistry;
-}
-
-export function pinActivePluginChannelRegistry(registry: PluginRegistry) {
-  const previousRegistry = asPluginRegistry(state.channel.registry);
-  installSurfaceRegistry(state.channel, registry, true);
-  markPluginRegistryActive(registry);
-  syncPluginAgentEventBridge();
-  if (retirePluginRegistryIfUnused(previousRegistry)) {
-    cleanupRetiredPluginHostRegistry(previousRegistry!);
-  }
-}
-
-export function releasePinnedPluginChannelRegistry(registry?: PluginRegistry) {
-  if (registry && state.channel.registry !== registry) {
-    return;
-  }
-  const previousRegistry = asPluginRegistry(state.channel.registry);
-  installSurfaceRegistry(state.channel, state.activeRegistry, false);
-  syncPluginAgentEventBridge();
-  if (retirePluginRegistryIfUnused(previousRegistry)) {
-    cleanupRetiredPluginHostRegistry(previousRegistry!);
+export function assertDirectPluginRegistrationReplacement(
+  existingOwnerPluginId: string | undefined,
+  capability: string,
+): void {
+  const pluginId = state.registrationContext?.pluginId;
+  if (pluginId && existingOwnerPluginId !== pluginId) {
+    throw new Error(`${capability} already registered by ${existingOwnerPluginId || "core"}`);
   }
 }
 
@@ -327,138 +577,107 @@ export function getActivePluginChannelRegistryVersion(): number {
   return getActivePluginChannelRegistrySnapshotFromState().version;
 }
 
-function countCommandChannelSurface(registry: PluginRegistry | null): number {
-  return (registry?.commands.length ?? 0) + (registry?.channels.length ?? 0);
-}
-
-export function getActivePluginGatewayCommandRegistry(): PluginRegistry | null {
-  const pinnedChannelRegistry = state.channel.pinned
-    ? asPluginRegistry(state.channel.registry)
-    : null;
-  const pinnedHttpRouteRegistry = state.httpRoute.pinned
-    ? asPluginRegistry(state.httpRoute.registry)
-    : null;
-  const activeRegistry = asPluginRegistry(state.activeRegistry);
-  const pinnedRegistry =
-    (countCommandChannelSurface(pinnedChannelRegistry) > 0 ? pinnedChannelRegistry : null) ??
-    (countCommandChannelSurface(pinnedHttpRouteRegistry) > 0 ? pinnedHttpRouteRegistry : null);
-  if (pinnedRegistry) {
-    return pinnedRegistry;
-  }
-  if (activeRegistry && countCommandChannelSurface(activeRegistry) > 0) {
-    return activeRegistry;
-  }
-  return pinnedChannelRegistry ?? pinnedHttpRouteRegistry ?? activeRegistry;
-}
-
-export function getActivePluginGatewayNodePolicyRegistry(): PluginRegistry | null {
-  // Node allowlists and invoke guards are Gateway security policy. Agent-scoped
-  // registry swaps must not add commands or shadow the pinned startup policy.
-  return (
-    (state.channel.pinned ? asPluginRegistry(state.channel.registry) : null) ??
-    (state.httpRoute.pinned ? asPluginRegistry(state.httpRoute.registry) : null) ??
-    (state.sessionExtension.pinned ? asPluginRegistry(state.sessionExtension.registry) : null) ??
-    asPluginRegistry(state.activeRegistry)
-  );
-}
-
 export function requireActivePluginChannelRegistry(): PluginRegistry {
-  const existing = getActivePluginChannelRegistry();
-  if (existing) {
-    return existing;
-  }
-  const created = requireActivePluginRegistry();
-  installSurfaceRegistry(state.channel, created, false);
-  return created;
-}
-
-export function pinActivePluginSessionExtensionRegistry(registry: PluginRegistry) {
-  const previousRegistry = asPluginRegistry(state.sessionExtension.registry);
-  installSurfaceRegistry(state.sessionExtension, registry, true);
-  markPluginRegistryActive(registry);
-  syncPluginAgentEventBridge();
-  if (retirePluginRegistryIfUnused(previousRegistry)) {
-    cleanupRetiredPluginHostRegistry(previousRegistry!);
-  }
-}
-
-export function releasePinnedPluginSessionExtensionRegistry(registry?: PluginRegistry) {
-  if (registry && state.sessionExtension.registry !== registry) {
-    return;
-  }
-  const previousRegistry = asPluginRegistry(state.sessionExtension.registry);
-  installSurfaceRegistry(state.sessionExtension, state.activeRegistry, false);
-  syncPluginAgentEventBridge();
-  if (retirePluginRegistryIfUnused(previousRegistry)) {
-    cleanupRetiredPluginHostRegistry(previousRegistry!);
-  }
-}
-
-export function getActivePluginSessionExtensionRegistry(): PluginRegistry | null {
-  return asPluginRegistry(state.sessionExtension.registry ?? state.activeRegistry);
+  return getActivePluginChannelRegistry() ?? requireActivePluginRegistry();
 }
 
 export function getActivePluginRegistryKey(): string | null {
   return state.key;
 }
 
-export function getActivePluginRuntimeSubagentMode(): "default" | "explicit" | "gateway-bindable" {
-  return state.runtimeSubagentMode;
-}
-
 export function getActivePluginRegistryVersion(): number {
   return state.activeVersion;
 }
 
-function collectLoadedPluginIds(
-  registry: PluginRegistry | null | undefined,
-  ids: Set<string>,
-): void {
-  if (!registry) {
-    return;
-  }
-  for (const plugin of registry.plugins) {
-    if (plugin.status === "loaded" && plugin.format !== "bundle") {
-      ids.add(plugin.id);
-    }
-  }
-}
-
-/**
- * Returns plugin ids that were imported by plugin runtime or registry loading in
- * the current process.
- *
- * This is a process-level view, not a fresh import trace: cached registry reuse
- * still counts because the plugin code was loaded earlier in this process.
- * Explicit loader import tracking covers plugins that were imported but later
- * ended in an error state during registration.
- * Bundle-format plugins are excluded because they can be "loaded" from metadata
- * without importing any JS entrypoint.
- */
 export function listImportedRuntimePluginIds(): string[] {
   const imported = new Set(state.importedPluginIds);
-  collectLoadedPluginIds(asPluginRegistry(state.activeRegistry), imported);
-  collectLoadedPluginIds(asPluginRegistry(state.channel.registry), imported);
-  collectLoadedPluginIds(asPluginRegistry(state.httpRoute.registry), imported);
-  collectLoadedPluginIds(asPluginRegistry(state.sessionExtension.registry), imported);
+  for (const plugin of state.activeRegistry?.plugins ?? []) {
+    if (plugin.status === "loaded" && plugin.format !== "bundle") {
+      imported.add(plugin.id);
+    }
+  }
   return [...imported].toSorted((left, right) => left.localeCompare(right));
 }
 
-export function resetPluginRuntimeStateForTest(): void {
+function clearActivePluginRegistryState(): PluginRegistry | null {
+  const previousRegistry = state.activeRegistry;
   state.activeRegistry = null;
   state.activeVersion += 1;
-  installSurfaceRegistry(state.httpRoute, null, false);
-  installSurfaceRegistry(state.channel, null, false);
-  installSurfaceRegistry(state.sessionExtension, null, false);
   state.key = null;
   state.workspaceDir = null;
   state.runtimeSubagentMode = "default";
-  state.importedPluginIds.clear();
+  settlePreparedMessageToolCatalog();
   syncPluginAgentEventBridge();
-  // Also clear the plugin host-hook runtime singleton (run context map,
-  // scheduler-job records, pending agent-event handlers, closedRunIds set).
-  // Otherwise per-test bleed-over of those globals can cause flaky behavior
-  // since this helper is widely used across plugin/agent tests.
+  return previousRegistry;
+}
+
+export async function clearActivePluginRegistry(
+  previousRegistry: PluginRegistry | null = state.activeRegistry,
+): Promise<void> {
+  const cfg = getRuntimeConfigSnapshot() ?? undefined;
+  if (state.activeRegistry === previousRegistry) {
+    clearActivePluginRegistryState();
+  }
+  const clearVersion = state.activeVersion;
+  const previousTail = state.commandRegistryClearTail ?? Promise.resolve();
+  const completion = previousTail
+    .catch(() => undefined)
+    .then(async () => {
+      const cleanupWork = new AsyncWorkScope();
+      try {
+        if (previousRegistry) {
+          await waitForPluginCommandExecutions(previousRegistry);
+          if (registryHasPluginHostCleanupWork(previousRegistry)) {
+            await cleanupWork.track(() =>
+              disposePluginRegistryInstances(previousRegistry, () => state.activeRegistry, {
+                cfg,
+              }),
+            );
+          }
+        }
+      } finally {
+        await cleanupWork.drain();
+        while (state.retiredRegistryCleanups?.size) {
+          await Promise.all(state.retiredRegistryCleanups.keys());
+        }
+        if (state.activeRegistry === null && state.activeVersion === clearVersion) {
+          try {
+            await drainGlobalSingletonLifecycleState("plugin-registry");
+          } finally {
+            clearPluginHostRuntimeState();
+          }
+        }
+      }
+    });
+  state.commandRegistryClearTail = completion.catch((error: unknown) => {
+    log.warn(`plugin registry clear failed: ${String(error)}`);
+  });
+  quiescePluginRegistry(previousRegistry);
+  if (
+    isPluginCommandExecutionActiveHere() ||
+    [...(state.retiredRegistryCleanups?.values() ?? [])].some(({ work }) =>
+      isAsyncWorkScopeActiveHere(work),
+    )
+  ) {
+    return;
+  }
+  await completion;
+}
+
+export async function prepareActivePluginRegistryShutdown(): Promise<void> {
+  await Promise.all([
+    loadPluginHostCleanupRuntime(),
+    loadMemoryRuntime(),
+    preparePluginRegistryCacheShutdown(),
+  ]);
+}
+
+export function resetPluginRuntimeStateForTest(): void {
+  state.registrationContext = undefined;
+  registryOwner.current = undefined;
+  markPluginRegistryRetired(clearActivePluginRegistryState());
+  state.importedPluginIds.clear();
+  void drainGlobalSingletonLifecycleState("plugin-registry");
   clearPluginHostRuntimeState();
   clearPluginMetadataLifecycleCaches();
 }

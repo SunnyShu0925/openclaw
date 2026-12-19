@@ -1,20 +1,12 @@
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 
-/** Per-field policy for diagnostic traces that may include model-visible content. */
 export type DiagnosticModelContentCapturePolicy = {
-  /** Capture chat/message payloads sent to a model. */
   inputMessages: boolean;
-  /** Capture model response messages. */
   outputMessages: boolean;
-  /** Capture tool invocation arguments. */
   toolInputs: boolean;
-  /** Capture tool result payloads. */
   toolOutputs: boolean;
-  /** Capture the system prompt or instruction block. */
   systemPrompt: boolean;
-  /** Capture tool schemas/definitions presented to a model. */
   toolDefinitions: boolean;
-  /** Whether any model-visible prompt/response/schema content is enabled. */
   anyModelContent: boolean;
 };
 
@@ -28,8 +20,6 @@ const NO_MODEL_CONTENT_CAPTURE: DiagnosticModelContentCapturePolicy = Object.fre
   anyModelContent: false,
 });
 
-// Clone captured content so private diagnostic payloads never alias live runtime
-// objects (tool params/results, model messages) that callers keep mutating.
 export function cloneDiagnosticContentValue(value: unknown): unknown {
   try {
     return structuredClone(value);
@@ -43,20 +33,6 @@ export function cloneDiagnosticContentValue(value: unknown): unknown {
   }
 }
 
-function withDerivedFields(
-  policy: Omit<DiagnosticModelContentCapturePolicy, "anyModelContent">,
-): DiagnosticModelContentCapturePolicy {
-  return {
-    ...policy,
-    anyModelContent:
-      policy.inputMessages ||
-      policy.outputMessages ||
-      policy.systemPrompt ||
-      policy.toolDefinitions,
-  };
-}
-
-/** Resolves model-content diagnostic capture from config, defaulting to no content capture. */
 export function resolveDiagnosticModelContentCapturePolicy(
   config: unknown,
 ): DiagnosticModelContentCapturePolicy {
@@ -74,24 +50,15 @@ export function resolveDiagnosticModelContentCapturePolicy(
 
   const captureContent = otel.captureContent;
   if (captureContent === true) {
-    return withDerivedFields({
+    return {
       inputMessages: true,
       outputMessages: true,
       toolInputs: true,
       toolOutputs: true,
       systemPrompt: false,
       toolDefinitions: true,
-    });
+      anyModelContent: true,
+    };
   }
-  if (!isRecord(captureContent) || captureContent.enabled !== true) {
-    return NO_MODEL_CONTENT_CAPTURE;
-  }
-  return withDerivedFields({
-    inputMessages: captureContent.inputMessages === true,
-    outputMessages: captureContent.outputMessages === true,
-    toolInputs: captureContent.toolInputs === true,
-    toolOutputs: captureContent.toolOutputs === true,
-    systemPrompt: captureContent.systemPrompt === true,
-    toolDefinitions: captureContent.toolDefinitions === true,
-  });
+  return NO_MODEL_CONTENT_CAPTURE;
 }

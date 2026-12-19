@@ -1,286 +1,149 @@
-// Gateway chat runtime projects agent events into chat/session subscriber
-// streams, lifecycle persistence, heartbeat visibility, and live UI updates.
 import { performance } from "node:perf_hooks";
-import { buildAgentRunTerminalOutcome } from "../agents/agent-run-terminal-outcome.js";
-import { resolveDefaultAgentId } from "../agents/agent-scope.js";
-import { resolveToolSearchCodeDisplayTarget } from "../agents/tool-display-common.js";
-import { readToolValidationErrorSummary } from "../agents/tool-error-summary.js";
-import { DEFAULT_HEARTBEAT_ACK_MAX_CHARS, stripHeartbeatToken } from "../auto-reply/heartbeat.js";
-import { normalizeVerboseLevel } from "../auto-reply/thinking.js";
-import { getRuntimeConfig } from "../config/io.js";
-import { type AgentEventPayload, getAgentRunContext } from "../infra/agent-events.js";
-import { detectErrorKind, type ErrorKind } from "../infra/errors.js";
-import { resolveHeartbeatVisibility } from "../infra/heartbeat-visibility.js";
-import { logError } from "../logger.js";
-import { isAcpSessionKey, isSubagentSessionKey } from "../sessions/session-key-utils.js";
-import { resolveAssistantEventPhase } from "../shared/chat-message-content.js";
-import { setSafeTimeout } from "../utils/timer-delay.js";
+import { readStringValue } from "@openclaw/normalization-core/string-coerce";
+import { GATEWAY_CLIENT_CAPS } from "../../packages/gateway-protocol/src/client-info.js";
+import type { ChatEvent } from "../../packages/gateway-protocol/src/schema/logs-chat.js";
+import { isAgentLifecycleYieldedWaiting } from "../agents/agent-lifecycle-parent-state.js";
 import {
-  normalizeLiveAssistantBufferedText,
-  projectLiveAssistantBufferedText,
-  resolveAssistantLiveChatInput,
-  resolveMergedAssistantText,
-  shouldSuppressAssistantEventForLiveChat,
-} from "./live-chat-projector.js";
+  AGENT_RUN_TERMINAL_RETRY_GRACE_MS,
+  buildAgentRunTerminalOutcomeFromLifecycleEvent,
+  classifyAgentRunTerminalOutcome,
+  isDefinitiveRunLifecycle,
+} from "../agents/agent-run-terminal-outcome.js";
+import { normalizeAgentRunTerminalReplySnapshot } from "../agents/agent-run-terminal-reply.js";
+import { isActiveEmbeddedRunId } from "../agents/embedded-agent-runner/runs.js";
+import { renderCodexAppServerFailureCopy } from "../agents/failover/user-copy.js";
+import { readToolValidationErrorSummary } from "../agents/tool-error-summary.js";
+import { normalizeVerboseLevel } from "../auto-reply/thinking.js";
+import { normalizeAgentPlanSteps } from "../channels/streaming.js";
+import { getRuntimeConfig } from "../config/io.js";
+import { getRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
+import type { AgentEventPayload, AgentEventRuntimePayload } from "../infra/agent-events.js";
+import { getAgentRunContext, getAgentRunContextOwnerStatus } from "../infra/agent-run-registry.js";
+import { formatErrorMessage } from "../infra/errors.js";
+import { boundedJsonUtf8Bytes } from "../infra/json-utf8-bytes.js";
+import { logError, logWarn } from "../logger.js";
+import type { InternalSessionTranscriptUpdate } from "../sessions/transcript-events.js";
+import { resolvePublicLifecycleErrorNotice } from "../shared/assistant-error-format.js";
+import {
+  isProviderErrorDetailsEnabled,
+  renderProviderErrorWithoutDetails,
+  stripProviderErrorDetails,
+} from "../shared/provider-run-failure-presentation.js";
+import { setSafeTimeout } from "../utils/timer-delay.js";
+import { resolveAssistantTextInput } from "./agent-event-assistant-text.js";
+import {
+  appendChatCanvasBlocks,
+  appendChatCanvasBlocksToMessage,
+  extractChatToolResultCanvasPreview,
+} from "./chat-display-projection.canvas.js";
+import { shouldSuppressAssistantEventForLiveChat } from "./live-chat-projector.js";
+import { captureNotificationRunFacts, markMediaReply } from "./notification-run-facts.js";
+import type {
+  GatewayBroadcastFn,
+  GatewayBroadcastOpts,
+  GatewayBroadcastToConnIdsFn,
+} from "./server-broadcast-types.js";
+import { createAgentTextDelivery, type LivePayloadOptions } from "./server-chat-agent-text.js";
+import {
+  projectLifecycleChatErrorDetail,
+  readChatErrorKind,
+  resolveChatErrorKindFromError,
+} from "./server-chat-error-kind.js";
+import {
+  createAgentEventAdmission,
+  shouldMirrorAgentEventToHiddenSessionMessages,
+} from "./server-chat-event-admission.js";
+import {
+  createSessionLifecyclePublisher,
+  type SessionEventSnapshotDependencies,
+} from "./server-chat-lifecycle-publication.js";
+import { resolveChatSessionSpawnedBy } from "./server-chat-lineage.js";
+import {
+  mergeChatTextPayload,
+  cancelPendingLiveTextFlush,
+  chatWireProjection,
+  liveTextDelivery,
+  prepareAgentWirePayload,
+  projectChatStatusEvent,
+  projectChatTerminalMessage,
+  scheduleLiveTextFlush,
+} from "./server-chat-live-text.js";
+import { createNodeToolPayloadSender } from "./server-chat-node-tool-payload.js";
 import { isChatAbortMarkerCurrent } from "./server-chat-state.js";
 import type {
-  BufferedAgentEvent,
   ChatRunEntry,
   ChatRunState,
   SessionEventSubscriberRegistry,
   SessionMessageSubscriberRegistry,
-  ToolEventRecipientRegistry,
 } from "./server-chat-state.js";
-import { loadGatewaySessionRow } from "./server-chat.load-gateway-session-row.runtime.js";
-import { persistGatewaySessionLifecycleEvent } from "./server-chat.persist-session-lifecycle.runtime.js";
+import { createAgentToolEventDelivery } from "./server-chat-tool-delivery.js";
+import type { ToolEventRecipientRegistry } from "./server-chat-tool-recipients.js";
+import { createChatTranscriptPublication } from "./server-chat-transcript-publication.js";
+import { roundedChatSendTimingMs } from "./server-methods/chat-server-timing.js";
+import { persistGatewaySessionLifecycleEvent } from "./session-lifecycle-state.js";
 import {
-  deriveGatewaySessionLifecycleProjectionPatch,
-  isRestartRecoveryLifecycleEvent,
-  isStaleLifecycleEventForSession,
-} from "./session-lifecycle-state.js";
-import { loadSessionEntry } from "./session-utils.js";
+  tryResolveRunLookupAgentId,
+  tryResolveSessionCompatibilityOwnerAgentId,
+} from "./session-request-agent.js";
+import type { SessionRowProjection } from "./session-row-projection.js";
+import { resolveSessionSubscriptionKeys } from "./session-subscription-keys.js";
 import { formatForLog } from "./ws-log.js";
 
 export {
   createChatAbortMarker,
-  createChatRunRegistry,
   createChatRunState,
   createSessionEventSubscriberRegistry,
   createSessionMessageSubscriberRegistry,
-  createToolEventRecipientRegistry,
 } from "./server-chat-state.js";
-export type {
-  ChatAbortMarker,
-  ChatRunEntry,
-  ChatRunRegistry,
-  ChatRunRegistration,
-  ChatRunState,
-  SessionEventSubscriberRegistry,
-  SessionMessageSubscriberRegistry,
-  ToolEventRecipientRegistry,
-} from "./server-chat-state.js";
+const CHAT_STATE_BY_TERMINAL_CLASSIFICATION = {
+  success: "done",
+  timeout: "error",
+  cancellation: "aborted",
+  failure: "error",
+} as const;
+const MAX_LIVE_CANVAS_BLOCKS = 32;
+const MAX_LIVE_CANVAS_BYTES = 64 * 1024;
 
-function projectToolSearchCodeEventForChannelPayload<T extends { data?: unknown }>(payload: T): T {
-  const data = payload.data;
-  if (!data || typeof data !== "object") {
-    return payload;
-  }
-  const record = data as Record<string, unknown>;
-  if (record.name !== "tool_search_code") {
-    return payload;
-  }
-  const target = resolveToolSearchCodeDisplayTarget(record.args);
-  if (!target) {
-    return payload;
-  }
-  const projectedName = target.displayToolName ?? target.toolName;
-  if (!projectedName || projectedName === "tool_search_code") {
-    return payload;
-  }
+const LIVE_TEXT_PACING_MS = 75;
 
-  // Channel/node subscribers render from event data, not the richer display
-  // helper used by Control UI. Project obvious bridge calls so verbose
-  // surfaces name the concrete tool while keeping the bridge identity available.
-  const projectedData: Record<string, unknown> = { ...record, name: projectedName };
-  if (target.displayArgs) {
-    projectedData.args = target.displayArgs;
-  } else if (target.detail) {
-    projectedData.args = { detail: target.detail };
-  }
-  if (target.bridgeVerb) {
-    projectedData.bridgeToolName = "tool_search_code";
-    projectedData.bridgeTargetToolName = target.toolName;
-    projectedData.bridgeVerb = target.bridgeVerb;
-  }
-  return { ...payload, data: projectedData };
-}
-
-function resolveHeartbeatAckMaxChars(): number {
-  try {
-    const cfg = getRuntimeConfig();
-    return Math.max(
-      0,
-      cfg.agents?.defaults?.heartbeat?.ackMaxChars ?? DEFAULT_HEARTBEAT_ACK_MAX_CHARS,
-    );
-  } catch {
-    return DEFAULT_HEARTBEAT_ACK_MAX_CHARS;
-  }
-}
-
-function resolveHeartbeatContext(runId: string, sourceRunId?: string) {
-  const primary = getAgentRunContext(runId);
-  if (primary?.isHeartbeat) {
-    return primary;
-  }
-  if (sourceRunId && sourceRunId !== runId) {
-    const source = getAgentRunContext(sourceRunId);
-    if (source?.isHeartbeat) {
-      return source;
-    }
-  }
-  return primary;
-}
-
-/**
- * Check if heartbeat ACK/noise should be hidden from interactive chat surfaces.
- */
-function shouldHideHeartbeatChatOutput(runId: string, sourceRunId?: string): boolean {
-  const runContext = resolveHeartbeatContext(runId, sourceRunId);
-  if (!runContext?.isHeartbeat) {
-    return false;
-  }
-
-  try {
-    const cfg = getRuntimeConfig();
-    const visibility = resolveHeartbeatVisibility({ cfg, channel: "webchat" });
-    return !visibility.showOk;
-  } catch {
-    // Default to suppressing if we can't load config
-    return true;
-  }
-}
-
-function shouldSuppressHeartbeatToolEvents(runId: string, sourceRunId?: string): boolean {
-  return Boolean(resolveHeartbeatContext(runId, sourceRunId)?.isHeartbeat);
-}
-
-function shouldMirrorAssistantEventToHiddenSessionMessages(data: unknown): boolean {
-  if (!data || typeof data !== "object") {
-    return false;
-  }
-  const record = data as { text?: unknown; delta?: unknown };
-  const hasText = typeof record.text === "string" && record.text.length > 0;
-  const hasDelta = typeof record.delta === "string" && record.delta.length > 0;
-  if (!hasText && !hasDelta) {
-    return false;
-  }
-  return resolveAssistantEventPhase(data) === "commentary";
-}
-
-function normalizeHeartbeatChatFinalText(params: {
-  runId: string;
-  sourceRunId?: string;
-  text: string;
-}): { suppress: boolean; text: string } {
-  if (!shouldHideHeartbeatChatOutput(params.runId, params.sourceRunId)) {
-    return { suppress: false, text: params.text };
-  }
-
-  const stripped = stripHeartbeatToken(params.text, {
-    mode: "heartbeat",
-    maxAckChars: resolveHeartbeatAckMaxChars(),
-  });
-  if (!stripped.didStrip) {
-    return { suppress: false, text: params.text };
-  }
-  if (stripped.shouldSkip) {
-    return { suppress: true, text: "" };
-  }
-  return { suppress: false, text: stripped.text };
-}
-
-/**
- * Keep this aligned with the agent.wait lifecycle-error grace so chat surfaces
- * do not finalize a run before fallback or retry reuses the same runId.
- */
-const AGENT_LIFECYCLE_ERROR_RETRY_GRACE_MS = 15_000;
-
-export type ChatEventBroadcast = (
+export type NodeSendToSession = (
+  sessionKey: string,
   event: string,
   payload: unknown,
-  opts?: { dropIfSlow?: boolean },
+  opts?: GatewayBroadcastOpts,
 ) => void;
 
-export type NodeSendToSession = (sessionKey: string, event: string, payload: unknown) => void;
-
-const CHAT_ERROR_KINDS = new Set<ErrorKind>([
-  "refusal",
-  "timeout",
-  "rate_limit",
-  "context_length",
-  "unknown",
-]);
-
-function buildChatErrorMessage(error: unknown): Record<string, unknown> | undefined {
-  const raw = error ? formatForLog(error).trim() : "";
-  if (!raw) {
-    return undefined;
-  }
-  const text = raw.startsWith("⚠️") || raw.startsWith("Error:") ? raw : `Error: ${raw}`;
-  return {
-    role: "assistant",
-    content: [{ type: "text", text }],
-    timestamp: Date.now(),
-  };
-}
-
-function readChatErrorKind(value: unknown): ErrorKind | undefined {
-  return typeof value === "string" && CHAT_ERROR_KINDS.has(value as ErrorKind)
-    ? (value as ErrorKind)
-    : undefined;
-}
-
-function excludeConnIds(
-  connIds: ReadonlySet<string>,
-  excludedConnIds: ReadonlySet<string> | undefined,
-): ReadonlySet<string> {
-  if (!excludedConnIds || excludedConnIds.size === 0 || connIds.size === 0) {
-    return connIds;
-  }
-  const filtered = new Set<string>();
-  for (const connId of connIds) {
-    if (!excludedConnIds.has(connId)) {
-      filtered.add(connId);
-    }
-  }
-  return filtered;
-}
-
-type BroadcastDelta = { deltaText: string; replace?: true };
-
-function resolveBroadcastDelta(params: {
-  text: string;
-  previousBroadcastText: string | undefined;
-}): BroadcastDelta | undefined {
-  if (!params.text) {
-    return undefined;
-  }
-  const previous = params.previousBroadcastText;
-  if (previous === undefined) {
-    return { deltaText: params.text };
-  }
-  if (!params.text.startsWith(previous)) {
-    return { deltaText: params.text, replace: true };
-  }
-  const deltaText = params.text.slice(previous.length);
-  return deltaText ? { deltaText } : undefined;
-}
-
 export type AgentEventHandlerOptions = {
-  broadcast: ChatEventBroadcast;
-  broadcastToConnIds: (
-    event: string,
-    payload: unknown,
-    connIds: ReadonlySet<string>,
-    opts?: { dropIfSlow?: boolean },
-  ) => void;
+  broadcast: GatewayBroadcastFn;
+  broadcastToConnIds: GatewayBroadcastToConnIdsFn;
   nodeSendToSession: NodeSendToSession;
+  nodeHasSessionSubscribers: (sessionKey: string) => boolean;
   agentRunSeq: Map<string, number>;
   chatRunState: ChatRunState;
-  resolveSessionKeyForRun: (runId: string) => string | undefined;
-  clearAgentRunContext: (runId: string) => void;
+  resolveSessionKeyForRun: (runId: string, options?: { agentId?: string }) => string | undefined;
+  clearAgentRunContext: (
+    runId: string,
+    lifecycleGeneration?: string,
+    contextClaimId?: string,
+  ) => void;
   toolEventRecipients: ToolEventRecipientRegistry;
   sessionEventSubscribers: SessionEventSubscriberRegistry;
   sessionMessageSubscribers: SessionMessageSubscriberRegistry;
-  loadGatewaySessionRowForSnapshot?: typeof loadGatewaySessionRow;
+  loadGatewaySessionLifecycleSnapshotForEvent?: SessionEventSnapshotDependencies["loadGatewaySessionLifecycleSnapshotForEvent"];
+  getSessionRowProjection?: () => SessionRowProjection | undefined;
+  persistGatewaySessionLifecycleEventForEvent?: typeof persistGatewaySessionLifecycleEvent;
   lifecycleErrorRetryGraceMs?: number;
-  isChatSendRunActive?: (runId: string) => boolean;
+  delegateChatError?: (
+    runId: string,
+    event: AgentEventRuntimePayload,
+    linked: boolean,
+  ) => boolean | Promise<string | null | undefined>;
   clearTrackedActiveRun?: (params: {
     runId: string;
     clientRunId: string;
     sessionKey: string;
   }) => void;
-  markTrackedRunTerminalPersisted?: (params: {
+  settleTrackedTerminal?: (params: {
     runId: string;
     clientRunId: string;
     sessionKey: string;
@@ -290,7 +153,6 @@ export type AgentEventHandlerOptions = {
     clientRunId: string;
     sessionKey: string;
     sessionId?: string;
-    observedAt: number;
     persistence: Promise<void>;
   }) => void;
   resolveActiveLifecycleGenerationForRun?: (runId: string) => string | undefined;
@@ -299,22 +161,32 @@ export type AgentEventHandlerOptions = {
     clientRunId: string;
     summary: string | undefined;
   }) => void;
-  resolveSessionActiveRunState?: (params: {
-    requestedKey: string;
-    canonicalKey: string;
-    sessionId?: string;
-    agentId?: string;
-  }) => { active: boolean; runIds: string[] };
+  resolveSessionActiveRunState?: SessionEventSnapshotDependencies["resolveSessionActiveRunState"];
 };
 
-function roundedChatSendTimingMs(value: number): number {
-  return Math.max(0, Math.round(value * 1000) / 1000);
-}
+type AgentEventHandler = ((event: AgentEventPayload) => void | Promise<void>) & {
+  retireTranscript: (
+    event: InternalSessionTranscriptUpdate,
+    publication?: Promise<boolean>,
+  ) => void;
+  dispose: () => Promise<void>;
+};
+
+type ChatDelivery = {
+  sessionKey: string;
+  agentId?: string;
+  clientRunId: string;
+  sourceRunId: string;
+  seq: number;
+  controlUiVisible?: boolean;
+  firstAssistantTimingEntry?: ChatRunEntry;
+};
 
 export function createAgentEventHandler({
   broadcast,
   broadcastToConnIds,
   nodeSendToSession,
+  nodeHasSessionSubscribers,
   agentRunSeq,
   chatRunState,
   resolveSessionKeyForRun,
@@ -322,43 +194,96 @@ export function createAgentEventHandler({
   toolEventRecipients,
   sessionEventSubscribers,
   sessionMessageSubscribers,
-  loadGatewaySessionRowForSnapshot = loadGatewaySessionRow,
-  lifecycleErrorRetryGraceMs = AGENT_LIFECYCLE_ERROR_RETRY_GRACE_MS,
-  isChatSendRunActive = () => false,
+  loadGatewaySessionLifecycleSnapshotForEvent = () => ({ row: null }),
+  getSessionRowProjection,
+  persistGatewaySessionLifecycleEventForEvent = persistGatewaySessionLifecycleEvent,
+  lifecycleErrorRetryGraceMs = AGENT_RUN_TERMINAL_RETRY_GRACE_MS,
+  delegateChatError = () => false,
   clearTrackedActiveRun,
-  markTrackedRunTerminalPersisted,
+  settleTrackedTerminal,
   trackTrackedRunTerminalPersistence,
   resolveActiveLifecycleGenerationForRun = () => undefined,
   updateRunToolErrorSummary,
   resolveSessionActiveRunState,
-}: AgentEventHandlerOptions) {
+}: AgentEventHandlerOptions): AgentEventHandler {
+  const shouldProcessOwnedEvent = (
+    runId: string,
+    claimId: string | undefined,
+    lifecycleGeneration: string | undefined,
+  ): boolean =>
+    !claimId ||
+    Boolean(
+      lifecycleGeneration &&
+      getAgentRunContextOwnerStatus(runId, claimId, lifecycleGeneration) === "active",
+    );
+  const resolveEventSession = (evt: AgentEventRuntimePayload) => {
+    const chatLink = evt.contextClaimId ? undefined : chatRunState.registry.peek(evt.runId);
+    const runContext = getAgentRunContext(evt.runId);
+    const sessionAgentId = chatLink?.agentId ?? evt.agentId;
+    let sessionKey =
+      chatLink?.sessionKey ??
+      evt.deliverySessionKey ??
+      (typeof evt.sessionKey === "string" && evt.sessionKey.trim() ? evt.sessionKey : undefined) ??
+      runContext?.sessionKey;
+    const unownedStatus =
+      evt.stream === "run_status" &&
+      sessionKey === undefined &&
+      !sessionAgentId?.trim() &&
+      !runContext &&
+      !tryResolveRunLookupAgentId(getRuntimeConfig());
+    if (sessionKey === undefined && !unownedStatus) {
+      sessionKey = resolveSessionKeyForRun(
+        evt.runId,
+        sessionAgentId ? { agentId: sessionAgentId } : undefined,
+      );
+    }
+    const clientRunId = chatLink?.clientRunId ?? evt.runId;
+    const isControlUiVisible =
+      (evt.controlUiVisible ?? runContext?.isControlUiVisible ?? true) ||
+      (runContext?.projectNodePermissionNotices === true &&
+        evt.stream === "notice" &&
+        evt.data.kind === "permission_missing");
+    const chatDelivery = sessionKey
+      ? {
+          sessionKey,
+          agentId: sessionAgentId,
+          clientRunId,
+          sourceRunId: evt.runId,
+          seq: evt.seq,
+          controlUiVisible: isControlUiVisible,
+        }
+      : undefined;
+    return {
+      chatLink,
+      runContext,
+      sessionAgentId,
+      sessionKey,
+      clientRunId,
+      chatDelivery,
+      isControlUiVisible,
+      unownedStatus,
+      projectSessionLifecycle:
+        evt.projectSessionLifecycle ?? runContext?.projectSessionLifecycle ?? true,
+      projectSessionMessages:
+        evt.projectSessionMessages ?? runContext?.projectSessionMessages ?? true,
+      isAborted:
+        isChatAbortMarkerCurrent(chatRunState.runs.get(clientRunId)?.abortMarker, chatLink) ||
+        isChatAbortMarkerCurrent(chatRunState.runs.get(evt.runId)?.abortMarker, chatLink),
+    };
+  };
+
   type TerminalLifecycleOptions = {
+    publishLifecycle: boolean;
     skipChatErrorFinal?: boolean;
-    suppressRestartRecoveryProjection?: boolean;
-    restartRecoveryState?: { suppress: boolean };
+    failureNotice?: Promise<string | null | undefined>;
   };
   type PendingTerminalLifecycleError = {
     timer: NodeJS.Timeout;
-    event: AgentEventPayload;
-    opts?: TerminalLifecycleOptions;
+    event: AgentEventRuntimePayload;
+    opts: TerminalLifecycleOptions;
   };
 
   const pendingTerminalLifecycleErrors = new Map<string, PendingTerminalLifecycleError>();
-
-  type AgentTextThrottleStream = "assistant" | "thinking";
-
-  const agentTextThrottleKey = (clientRunId: string, stream: AgentTextThrottleStream) =>
-    `${clientRunId}:${stream}`;
-
-  const agentTextThrottleKeys = (clientRunId: string) => [
-    clientRunId,
-    agentTextThrottleKey(clientRunId, "assistant"),
-    agentTextThrottleKey(clientRunId, "thinking"),
-  ];
-
-  const clearBufferedChatState = (clientRunId: string) => {
-    chatRunState.clearRun(clientRunId);
-  };
 
   const clearPendingTerminalLifecycleError = (runId: string, lifecycleGeneration?: string) => {
     const pending = pendingTerminalLifecycleErrors.get(runId);
@@ -376,180 +301,32 @@ export function createAgentEventHandler({
     pendingTerminalLifecycleErrors.delete(runId);
   };
 
-  const resolveRestartRecoveryLifecycleState = (
-    sessionKey: string,
-    agentId: string | undefined,
-    event: AgentEventPayload,
-  ): { suppress: boolean } => {
-    try {
-      const { entry } = loadSessionEntry(sessionKey, {
-        ...(agentId ? { agentId } : {}),
-        clone: false,
-      });
-      return { suppress: isRestartRecoveryLifecycleEvent({ entry, event }) };
-    } catch {
-      return { suppress: false };
-    }
-  };
+  const sessionLifecyclePublisher = createSessionLifecyclePublisher({
+    broadcastToConnIds,
+    sessionEventSubscribers,
+    getSessionRowProjection,
+    persistGatewaySessionLifecycleEventForEvent,
+    loadGatewaySessionLifecycleSnapshotForEvent,
+    resolveSessionActiveRunState,
+  });
 
-  // Only subagent/acp keys can carry spawnedBy (mirrors supportsSpawnLineage in
-  // sessions-patch.ts). Short-circuit everyone else so high-volume chat streams
-  // do not touch the session store. Results are cached per sessionKey because
-  // spawnedBy is immutable once set and resolveSpawnedBy sits on the hot event
-  // path (delta, flush, final, agent, seq-gap).
-  const spawnedByCache = new Map<string, string | null>();
-  const resolveSpawnedBy = (sessionKey: string): string | null => {
-    if (spawnedByCache.has(sessionKey)) {
-      return spawnedByCache.get(sessionKey)!;
-    }
-    // Non-lineage keys return null without polluting the cache; only
-    // subagent/ACP results (positive or null) are worth memoising.
-    if (!isSubagentSessionKey(sessionKey) && !isAcpSessionKey(sessionKey)) {
-      return null;
-    }
-    let result: string | null = null;
-    try {
-      result = loadGatewaySessionRow(sessionKey)?.spawnedBy ?? null;
-    } catch {
-      // result stays null
-    }
-    spawnedByCache.set(sessionKey, result);
-    return result;
-  };
-
-  const buildSessionEventSnapshot = (
-    sessionKey: string,
-    evt?: AgentEventPayload,
-    agentId?: string,
-    includeActiveRunState = false,
-  ) => {
-    const row = loadGatewaySessionRowForSnapshot(sessionKey, agentId ? { agentId } : undefined);
-    const omitUnscopedGlobalGoal = sessionKey === "global" && !agentId;
-    const lifecyclePatch =
-      evt &&
-      !isStaleLifecycleEventForSession({
-        owningSessionId: evt.sessionId,
-        currentSessionId: row?.sessionId,
-      })
-        ? deriveGatewaySessionLifecycleProjectionPatch({
-            entry: row
-              ? {
-                  updatedAt: row.updatedAt ?? undefined,
-                  status: row.status,
-                  startedAt: row.startedAt,
-                  endedAt: row.endedAt,
-                  runtimeMs: row.runtimeMs,
-                  abortedLastRun: row.abortedLastRun,
-                }
-              : undefined,
-            event: evt,
-          })
-        : {};
-    const activeRunState = includeActiveRunState
-      ? resolveSessionActiveRunState?.({
-          requestedKey: sessionKey,
-          canonicalKey: row?.key ?? sessionKey,
-          ...(row?.sessionId ? { sessionId: row.sessionId } : {}),
-          ...(agentId ? { agentId } : {}),
-        })
-      : undefined;
-    // Agent lifecycle broadcasts merge into cached session rows in the UI.
-    // Always replace run identity so a newer start cannot inherit a completed run.
-    const activeRunFields = activeRunState
-      ? { hasActiveRun: activeRunState.active, activeRunIds: activeRunState.runIds }
-      : {};
-    const session = row ? { ...row, ...lifecyclePatch, ...activeRunFields } : undefined;
-    if (session && omitUnscopedGlobalGoal) {
-      delete session.goal;
-    }
-    const snapshotSource = session ?? lifecyclePatch;
-    return {
-      ...(session ? { session } : {}),
-      updatedAt: snapshotSource.updatedAt,
-      sessionId: row?.sessionId,
-      kind: row?.kind,
-      channel: row?.channel,
-      subject: row?.subject,
-      groupChannel: row?.groupChannel,
-      space: row?.space,
-      chatType: row?.chatType,
-      origin: row?.origin,
-      spawnedBy: row?.spawnedBy,
-      spawnedWorkspaceDir: row?.spawnedWorkspaceDir,
-      spawnedCwd: row?.spawnedCwd,
-      forkedFromParent: row?.forkedFromParent,
-      spawnDepth: row?.spawnDepth,
-      subagentRole: row?.subagentRole,
-      subagentControlScope: row?.subagentControlScope,
-      label: row?.label,
-      displayName: row?.displayName,
-      deliveryContext: row?.deliveryContext,
-      parentSessionKey: row?.parentSessionKey,
-      childSessions: row?.childSessions,
-      thinkingLevel: row?.thinkingLevel,
-      fastMode: row?.fastMode,
-      verboseLevel: row?.verboseLevel,
-      traceLevel: row?.traceLevel,
-      reasoningLevel: row?.reasoningLevel,
-      elevatedLevel: row?.elevatedLevel,
-      sendPolicy: row?.sendPolicy,
-      systemSent: row?.systemSent,
-      inputTokens: row?.inputTokens,
-      outputTokens: row?.outputTokens,
-      lastChannel: row?.lastChannel,
-      lastTo: row?.lastTo,
-      lastAccountId: row?.lastAccountId,
-      lastThreadId: row?.lastThreadId,
-      totalTokens: row?.totalTokens,
-      totalTokensFresh: row?.totalTokensFresh,
-      ...(omitUnscopedGlobalGoal ? {} : { goal: row?.goal ?? null }),
-      contextTokens: row?.contextTokens,
-      estimatedCostUsd: row?.estimatedCostUsd,
-      responseUsage: row?.responseUsage,
-      // Carry the row-built channel-aware effective mode so the chat snapshot
-      // matches the session-event/list projections.
-      effectiveResponseUsage: row?.effectiveResponseUsage,
-      modelProvider: row?.modelProvider,
-      model: row?.model,
-      ...activeRunFields,
-      status: snapshotSource.status,
-      startedAt: snapshotSource.startedAt,
-      endedAt: snapshotSource.endedAt,
-      runtimeMs: snapshotSource.runtimeMs,
-      abortedLastRun: snapshotSource.abortedLastRun,
-    };
-  };
-
-  const resolveSessionDeliveryKey = (sessionKey: string, agentId?: string) => {
-    if (sessionKey !== "global") {
-      return sessionKey;
-    }
-    const scopedAgentId = agentId ?? resolveDefaultAgentId(getRuntimeConfig());
-    return `agent:${scopedAgentId}:global`;
-  };
-  const resolveNodeSessionDeliveryKeys = (sessionKey: string, agentId?: string) => {
-    if (sessionKey !== "global") {
+  const resolveSessionDeliveryKeys = (sessionKey: string, agentId?: string) => {
+    if (sessionKey.trim().toLowerCase() !== "global") {
       return [sessionKey];
     }
-    const defaultAgentId = resolveDefaultAgentId(getRuntimeConfig());
-    const scopedAgentId = agentId ?? defaultAgentId;
-    const keys = [`agent:${scopedAgentId}:global`];
-    if (scopedAgentId === defaultAgentId) {
-      keys.push("global");
-    }
-    return keys;
+    const compatibilityOwnerAgentId = tryResolveSessionCompatibilityOwnerAgentId(
+      getRuntimeConfig(),
+      sessionKey,
+    );
+    const deliveryAgentId = agentId ?? compatibilityOwnerAgentId;
+    return deliveryAgentId
+      ? resolveSessionSubscriptionKeys(sessionKey, deliveryAgentId, compatibilityOwnerAgentId)
+      : [];
   };
-  const sendNodeSessionPayloadForAgent = (
-    sessionKey: string,
-    event: string,
-    payload: unknown,
-    agentId?: string,
-  ) => {
-    for (const deliverySessionKey of resolveNodeSessionDeliveryKeys(sessionKey, agentId)) {
-      nodeSendToSession(deliverySessionKey, event, payload);
-    }
-  };
-
+  const hasMessageSubscribers = ({ sessionKey, agentId }: ChatDelivery) =>
+    resolveSessionDeliveryKeys(sessionKey, agentId).some(
+      (key) => sessionMessageSubscribers.get(key).size > 0,
+    );
   const emitFirstAssistantChatSendTiming = (chatLink: ChatRunEntry | undefined) => {
     const timing = chatLink?.chatSendTiming;
     if (!timing || timing.firstAssistantEventSent) {
@@ -577,264 +354,380 @@ export function createAgentEventHandler({
     );
   };
 
-  const finalizeLifecycleEvent = (evt: AgentEventPayload, opts?: TerminalLifecycleOptions) => {
-    const lifecyclePhase =
-      evt.stream === "lifecycle" && typeof evt.data?.phase === "string" ? evt.data.phase : null;
-    if (lifecyclePhase !== "end" && lifecyclePhase !== "error") {
+  const finalizeLifecycleEvent = (
+    evt: AgentEventRuntimePayload,
+    lifecyclePhase: "end" | "error",
+    opts: TerminalLifecycleOptions,
+  ) => {
+    if (!shouldProcessOwnedEvent(evt.runId, evt.contextClaimId, evt.lifecycleGeneration)) {
       return;
     }
-
-    const currentRunContext = getAgentRunContext(evt.runId);
-    const activeLifecycleGeneration = resolveActiveLifecycleGenerationForRun(evt.runId);
+    const {
+      runContext,
+      chatLink,
+      sessionAgentId,
+      sessionKey,
+      clientRunId,
+      chatDelivery,
+      isControlUiVisible,
+      projectSessionLifecycle,
+      projectSessionMessages,
+      isAborted,
+    } = resolveEventSession(evt);
+    const notificationRun = captureNotificationRunFacts(evt.runId);
     const currentLifecycleGeneration =
-      activeLifecycleGeneration ?? currentRunContext?.lifecycleGeneration;
-
-    const chatLink = chatRunState.registry.peek(evt.runId);
-    const sessionAgentId = chatLink?.agentId ?? evt.agentId;
-    const eventSessionKey =
-      typeof evt.sessionKey === "string" && evt.sessionKey.trim() ? evt.sessionKey : undefined;
-    const isControlUiVisible = currentRunContext?.isControlUiVisible ?? true;
-    const sessionKey =
-      chatLink?.sessionKey ?? eventSessionKey ?? resolveSessionKeyForRun(evt.runId);
-    const restartRecoverySessionKey = eventSessionKey ?? sessionKey;
-    const restartRecoveryAgentId = evt.agentId ?? sessionAgentId;
-    const clientRunId = chatLink?.clientRunId ?? evt.runId;
-    const eventRunId = chatLink?.clientRunId ?? evt.runId;
-    const isAborted =
-      isChatAbortMarkerCurrent(chatRunState.abortedRuns.get(clientRunId), chatLink) ||
-      isChatAbortMarkerCurrent(chatRunState.abortedRuns.get(evt.runId), chatLink);
-    const lifecycleAborted = evt.data?.aborted === true;
-    const deliverySessionKey = sessionKey
-      ? resolveSessionDeliveryKey(sessionKey, sessionAgentId)
-      : undefined;
-    const restartRecoveryState =
-      opts?.restartRecoveryState ??
-      (restartRecoverySessionKey
-        ? resolveRestartRecoveryLifecycleState(
-            restartRecoverySessionKey,
-            restartRecoveryAgentId,
-            evt,
-          )
-        : undefined);
-    const suppressRestartRecoveryProjection =
-      opts?.suppressRestartRecoveryProjection === true ||
-      Boolean(
-        evt.lifecycleGeneration &&
-        activeLifecycleGeneration &&
-        evt.lifecycleGeneration !== activeLifecycleGeneration,
-      ) ||
-      restartRecoveryState?.suppress === true;
-    const isSupersededRestartRecoveryEvent =
-      suppressRestartRecoveryProjection &&
-      Boolean(
-        evt.lifecycleGeneration &&
-        currentLifecycleGeneration &&
-        evt.lifecycleGeneration !== currentLifecycleGeneration,
-      );
-    if (isSupersededRestartRecoveryEvent) {
+      resolveActiveLifecycleGenerationForRun(evt.runId) ?? runContext?.lifecycleGeneration;
+    const replyDispatchOwnsCompletion = evt.data.completionSource === "reply-dispatch";
+    if (
+      evt.lifecycleGeneration &&
+      currentLifecycleGeneration &&
+      evt.lifecycleGeneration !== currentLifecycleGeneration
+    ) {
       return;
     }
-
-    if (
-      !suppressRestartRecoveryProjection &&
-      sessionKey &&
-      (isControlUiVisible ||
-        (deliverySessionKey ? sessionMessageSubscribers.get(deliverySessionKey).size > 0 : false))
-    ) {
-      if (!isAborted) {
-        const evtStopReason =
-          typeof evt.data?.stopReason === "string" ? evt.data.stopReason : undefined;
-        const finished = chatLink ? chatRunState.registry.shift(evt.runId) : undefined;
-        if (chatLink && !finished) {
-          clearAgentRunContext(evt.runId);
-          return;
-        }
-
-        const terminalSessionKey = finished?.sessionKey ?? sessionKey;
-        const terminalRunId = finished?.clientRunId ?? eventRunId;
-        const terminalAgentId = finished?.agentId ?? sessionAgentId;
-        // Some local lifecycle sources only carry the aborted flag. Preserve
-        // that terminal state instead of misclassifying the run as a timeout.
-        const terminalStopReason = evtStopReason ?? (lifecycleAborted ? "aborted" : undefined);
-        const terminalOutcome = buildAgentRunTerminalOutcome({
-          status: lifecyclePhase === "error" ? "error" : lifecycleAborted ? "timeout" : "ok",
-          error: evt.data?.error,
-          stopReason: terminalStopReason,
-          livenessState: evt.data?.livenessState,
-          timeoutPhase: evt.data?.timeoutPhase,
-          providerStarted: evt.data?.providerStarted,
-          startedAt: evt.data?.startedAt,
-          endedAt: evt.data?.endedAt ?? evt.ts,
+    clearPendingTerminalLifecycleError(evt.runId, evt.lifecycleGeneration);
+    const terminalPersistence =
+      sessionKey && projectSessionLifecycle
+        ? persistGatewaySessionLifecycleEventForEvent({
+            sessionKey,
+            agentId: sessionAgentId,
+            event: evt,
+            ...(clientRunId !== evt.runId ? { clientRunId } : {}),
+          })
+        : undefined;
+    if (!replyDispatchOwnsCompletion) {
+      if (chatLink) {
+        chatRunState.registry.shift(evt.runId);
+      }
+      if (
+        opts.publishLifecycle &&
+        !isAborted &&
+        chatDelivery &&
+        (isControlUiVisible || (projectSessionMessages && hasMessageSubscribers(chatDelivery)))
+      ) {
+        const {
+          sessionKey: terminalSessionKey,
+          clientRunId: terminalRunId,
+          agentId: terminalAgentId,
+        } = chatDelivery;
+        const terminalOutcome = buildAgentRunTerminalOutcomeFromLifecycleEvent({
+          phase: lifecyclePhase,
+          data: evt.data,
+          endedAt: evt.data.endedAt ?? evt.ts,
         });
-        const terminalState =
-          terminalOutcome.reason === "completed"
-            ? "done"
-            : terminalOutcome.reason === "cancelled" || terminalOutcome.reason === "aborted"
-              ? "aborted"
-              : "error";
-        if (!(opts?.skipChatErrorFinal && terminalState === "error")) {
-          emitChatTerminal(
-            terminalSessionKey,
-            terminalRunId,
-            evt.runId,
-            evt.seq,
-            terminalState,
-            terminalOutcome.error ?? evt.data?.error,
-            terminalOutcome.stopReason,
-            readChatErrorKind(evt.data?.errorKind) ?? detectErrorKind(evt.data?.error),
-            {
-              agentId: terminalAgentId,
-              controlUiVisible: isControlUiVisible,
-              firstAssistantTimingEntry: finished,
-              abortErrorMessage: readToolValidationErrorSummary(evt.data?.toolErrorSummary),
-            },
+        const yieldedWaiting = isAgentLifecycleYieldedWaiting({
+          phase: lifecyclePhase,
+          yielded: evt.data.yielded,
+          livenessState: evt.data.livenessState,
+          stopReason: terminalOutcome.stopReason,
+          aborted: evt.data.aborted === true,
+          status: evt.data.status,
+          timeoutPhase: evt.data.timeoutPhase,
+          error: evt.data.error,
+        });
+        const terminalClassification = classifyAgentRunTerminalOutcome(terminalOutcome);
+        const terminalState = CHAT_STATE_BY_TERMINAL_CLASSIFICATION[terminalClassification];
+        if (!(opts.skipChatErrorFinal && terminalState === "error")) {
+          const terminalDelivery = {
+            ...chatDelivery,
+            firstAssistantTimingEntry: chatLink,
+            ...(notificationRun ? { notificationRun } : {}),
+          };
+          const terminalError = terminalOutcome.error ?? evt.data.error;
+          const terminalStopReason = terminalOutcome.stopReason;
+          const terminalErrorKind =
+            terminalClassification === "timeout"
+              ? "timeout"
+              : (readChatErrorKind(evt.data.errorKind) ??
+                resolveChatErrorKindFromError(evt.data.error));
+          const terminalAbortErrorMessage = readToolValidationErrorSummary(
+            evt.data.toolErrorSummary,
           );
-        }
-      } else {
-        clearBufferedChatState(clientRunId);
-        if (chatLink) {
-          chatRunState.registry.remove(evt.runId, clientRunId, sessionKey);
+          const terminalSuppressErrorNotice = evt.data.suppressErrorNotice === true;
+          const terminalAssistantTranscriptIdempotencyKey = readStringValue(
+            evt.data.assistantTranscriptIdempotencyKey,
+          );
+          const terminalReply = normalizeAgentRunTerminalReplySnapshot(evt.data.terminalReply);
+          const terminalIsCurrent = () =>
+            shouldProcessOwnedEvent(evt.runId, evt.contextClaimId, evt.lifecycleGeneration);
+
+          const earlySenderConnId =
+            terminalState === "error" &&
+            terminalPersistence &&
+            isControlUiVisible &&
+            chatLink?.chatSend &&
+            evt.data.executionSettled === true &&
+            !evt.replayAdmissionConflict &&
+            !opts.failureNotice &&
+            !terminalSuppressErrorNotice
+              ? chatLink.senderConnId
+              : undefined;
+          const publishAfterPersistence = (publish: () => void) => {
+            void terminalPersistence?.then(publish, publish).catch((publicationError: unknown) => {
+              logError(
+                `gateway: terminal chat publication failed: ${formatErrorMessage(publicationError)}`,
+              );
+            });
+          };
+
+          const readBuffer = chatRunState.captureFinalBuffer(terminalRunId);
+          const run = chatRunState.runs.get(terminalRunId);
+          const canvasBlocks = run?.canvasBlocks ?? [];
+          const canvasOnly =
+            terminalState === "done" &&
+            canvasBlocks.length > 0 &&
+            !(run?.rawBuffer ?? run?.buffer ?? "").trim();
+          const timestamp = Date.now();
+          const spawnedBy = resolveChatSessionSpawnedBy(
+            terminalSessionKey,
+            getSessionRowProjection,
+          );
+          broadcastBufferedChatDelta(terminalDelivery);
+          const publishTerminal = (targetConnIds?: ReadonlySet<string>) => {
+            const terminalBuffer = readBuffer();
+            const text = terminalBuffer.text;
+            const shouldSuppressSilent = terminalReply?.disposition === "silent";
+            const hasDisplayContent = Boolean(text || terminalBuffer.displayText);
+            const terminalPayload = {
+              runId: terminalRunId,
+              sessionKey: terminalSessionKey,
+              ...(terminalAgentId ? { agentId: terminalAgentId } : {}),
+              ...(spawnedBy && { spawnedBy }),
+              seq: terminalDelivery.seq,
+            };
+            const message =
+              (hasDisplayContent && !shouldSuppressSilent) || canvasOnly
+                ? projectChatTerminalMessage({
+                    runId: terminalRunId,
+                    text,
+                    displayText: terminalBuffer.displayText,
+                    timestamp,
+                    canvasBlocks,
+                    idempotencyKey: terminalAssistantTranscriptIdempotencyKey,
+                  })
+                : undefined;
+            if (terminalState !== "error") {
+              const payload = {
+                ...terminalPayload,
+                state: terminalState === "done" ? ("final" as const) : ("aborted" as const),
+                ...(terminalState === "aborted" && terminalAbortErrorMessage
+                  ? { errorMessage: terminalAbortErrorMessage }
+                  : {}),
+                ...(terminalStopReason && { stopReason: terminalStopReason }),
+                ...(terminalState === "done" && yieldedWaiting ? { yielded: true as const } : {}),
+                message,
+              };
+              if (payload.message) {
+                emitFirstAssistantChatSendTiming(terminalDelivery.firstAssistantTimingEntry);
+              }
+              sendLivePayload("chat", terminalSessionKey, payload, {
+                ...terminalDelivery,
+                notificationRun: markMediaReply(
+                  notificationRun,
+                  !payload.message &&
+                    terminalState === "done" &&
+                    Boolean(run?.managedMediaUrls?.size),
+                ),
+              });
+              return;
+            }
+            const publicNotice = resolvePublicLifecycleErrorNotice(evt.data);
+            const errorDetail = projectLifecycleChatErrorDetail(evt.data, publicNotice);
+            const errorMessage =
+              publicNotice?.text ?? (terminalError ? formatForLog(terminalError) : undefined);
+            const showProviderDetails = isProviderErrorDetailsEnabled(
+              getRuntimeConfigSnapshot() ?? undefined,
+              "direct",
+            );
+            if (!showProviderDetails && errorDetail) {
+              delete errorDetail.providerErrorMessagePreview;
+            }
+            const payload = {
+              ...terminalPayload,
+              state: "error" as const,
+              ...(terminalAssistantTranscriptIdempotencyKey &&
+              hasDisplayContent &&
+              !shouldSuppressSilent
+                ? {
+                    message,
+                  }
+                : {}),
+              errorMessage: errorMessage
+                ? (renderCodexAppServerFailureCopy(errorMessage) ??
+                  (showProviderDetails
+                    ? errorMessage
+                    : publicNotice
+                      ? stripProviderErrorDetails(errorMessage)
+                      : typeof evt.data.errorNotice === "string"
+                        ? stripProviderErrorDetails(evt.data.errorNotice)
+                        : renderProviderErrorWithoutDetails(errorMessage, errorDetail)))
+                : undefined,
+              ...(terminalErrorKind && { errorKind: terminalErrorKind }),
+              ...(terminalSuppressErrorNotice ? { suppressErrorNotice: true } : {}),
+              ...(errorDetail ? { errorDetail } : {}),
+              ...(terminalStopReason && { stopReason: terminalStopReason }),
+            };
+            const failureNotice = opts.failureNotice;
+            if (!failureNotice) {
+              if (targetConnIds) {
+                sendLivePayload(
+                  "agent",
+                  terminalSessionKey,
+                  {
+                    ...terminalPayload,
+                    ts: timestamp,
+                    stream: "notice",
+                    data: {
+                      phase: "chat_error",
+                      message: payload.errorMessage,
+                      error: {
+                        errorKind: payload.errorKind,
+                        errorDetail: payload.errorDetail,
+                        stopReason: payload.stopReason,
+                      },
+                    },
+                  },
+                  { ...terminalDelivery, targetConnIds },
+                );
+                return;
+              }
+              sendLivePayload("chat", terminalSessionKey, payload, terminalDelivery);
+              return;
+            }
+            void failureNotice.then((notice) => {
+              if (notice === null) {
+                return;
+              }
+              if (notice !== undefined) {
+                payload.errorMessage = showProviderDetails
+                  ? notice
+                  : stripProviderErrorDetails(notice);
+                delete payload.errorDetail?.providerErrorMessagePreview;
+              }
+              sendLivePayload("chat", terminalSessionKey, payload, terminalDelivery);
+            });
+          };
+          const publish = () => {
+            if (
+              terminalIsCurrent() &&
+              !transcriptPublication.holdTerminal(terminalRunId, publishTerminal)
+            ) {
+              publishTerminal();
+            }
+          };
+          const publishReplayConflictEarly =
+            chatLink?.chatSend === true &&
+            evt.replayAdmissionConflict === true &&
+            evt.data.executionSettled === true &&
+            !opts.failureNotice &&
+            !terminalSuppressErrorNotice;
+          if (terminalState === "error" && terminalPersistence && !publishReplayConflictEarly) {
+            if (earlySenderConnId) {
+              publishTerminal(new Set([earlySenderConnId]));
+            }
+            publishAfterPersistence(publish);
+          } else {
+            publish();
+          }
         }
       }
     }
 
     toolEventRecipients.markFinal(evt.runId);
-    clearBufferedChatState(clientRunId);
-    if (suppressRestartRecoveryProjection && chatLink) {
-      chatRunState.registry.remove(evt.runId, clientRunId, sessionKey);
+    if (!replyDispatchOwnsCompletion) {
+      chatRunState.clearRun(clientRunId);
+      if (!evt.contextClaimId) {
+        clearAgentRunContext(evt.runId);
+      }
+      agentRunSeq.delete(evt.runId);
+      agentRunSeq.delete(clientRunId);
     }
-    clearAgentRunContext(evt.runId);
-    agentRunSeq.delete(evt.runId);
-    agentRunSeq.delete(clientRunId);
 
     if (sessionKey) {
       clearTrackedActiveRun?.({ runId: evt.runId, clientRunId, sessionKey });
-      if (!suppressRestartRecoveryProjection) {
-        const persistence = persistGatewaySessionLifecycleEvent({
-          sessionKey,
-          agentId: sessionAgentId,
-          event: evt,
-        });
+      if (terminalPersistence) {
+        const projection = getSessionRowProjection?.();
         trackTrackedRunTerminalPersistence?.({
           runId: evt.runId,
           clientRunId,
           sessionKey,
           sessionId: evt.sessionId,
-          observedAt: evt.ts,
-          persistence,
+          persistence: terminalPersistence,
         });
-        const broadcastSessionChange = (snapshotEvent?: AgentEventPayload) => {
-          const sessionEventConnIds = sessionEventSubscribers.getAll();
-          if (sessionEventConnIds.size === 0) {
-            return;
-          }
-          broadcastToConnIds(
-            "sessions.changed",
-            {
-              sessionKey,
-              ...(sessionAgentId ? { agentId: sessionAgentId } : {}),
-              phase: lifecyclePhase,
-              runId: evt.runId,
-              ...(eventRunId !== evt.runId ? { clientRunId: eventRunId } : {}),
-              ts: evt.ts,
-              ...buildSessionEventSnapshot(sessionKey, snapshotEvent, sessionAgentId, true),
-            },
-            sessionEventConnIds,
-            { dropIfSlow: true },
-          );
-        };
-        const markPersisted = () => {
-          markTrackedRunTerminalPersisted?.({
-            runId: evt.runId,
-            clientRunId,
-            sessionKey,
-          });
-        };
-        // Terminal writes serialize with restart markers. Reload only after the
-        // write so subscribers see the canonical post-race session state.
-        void persistence
-          .then(() => {
-            markPersisted();
-            broadcastSessionChange();
-          })
-          .catch((err: unknown) => {
-            logError(
-              `gateway: terminal session persistence failed session=${formatForLog(sessionKey)} run=${formatForLog(evt.runId)} error=${formatForLog(err)}`,
-            );
-            // Persistence recovery remains tracked by the controller entry, but
-            // subscribers still need a terminal projection instead of hanging.
-            broadcastSessionChange(evt);
-          });
+        sessionLifecyclePublisher.publish({
+          event: evt,
+          phase: lifecyclePhase,
+          sessionKey,
+          agentId: sessionAgentId,
+          clientRunId,
+          persistence: terminalPersistence,
+          projection,
+          publishLifecycle: opts.publishLifecycle,
+        });
+      } else {
+        settleTrackedTerminal?.({
+          runId: evt.runId,
+          clientRunId,
+          sessionKey,
+        });
+      }
+    }
+    if (!replyDispatchOwnsCompletion && evt.contextClaimId) {
+      const clearOwnedRunContext = () =>
+        clearAgentRunContext(evt.runId, evt.lifecycleGeneration, evt.contextClaimId);
+      if (terminalPersistence) {
+        void terminalPersistence.then(clearOwnedRunContext, clearOwnedRunContext);
+      } else {
+        clearOwnedRunContext();
       }
     }
   };
 
   const scheduleTerminalLifecycleError = (
-    evt: AgentEventPayload,
-    opts?: TerminalLifecycleOptions,
+    evt: AgentEventRuntimePayload,
+    opts: TerminalLifecycleOptions,
   ) => {
     clearPendingTerminalLifecycleError(evt.runId);
     const timer = setSafeTimeout(() => {
       const pending = pendingTerminalLifecycleErrors.get(evt.runId);
-      if (!pending || pending.timer !== timer) {
+      if (pending?.timer !== timer) {
         return;
       }
       pendingTerminalLifecycleErrors.delete(evt.runId);
-      finalizeLifecycleEvent(pending.event, pending.opts);
-    }, lifecycleErrorRetryGraceMs);
-    timer.unref?.();
+      finalizeLifecycleEvent(pending.event, "error", pending.opts);
+    }, lifecycleErrorRetryGraceMs).unref();
     pendingTerminalLifecycleErrors.set(evt.runId, { timer, event: evt, opts });
   };
 
-  const emitChatDelta = (
-    sessionKey: string,
-    agentId: string | undefined,
-    clientRunId: string,
-    sourceRunId: string,
-    seq: number,
-    text: string,
-    delta?: unknown,
-    opts?: { controlUiVisible?: boolean },
-  ) => {
-    const previousRawText = chatRunState.rawBuffers.get(clientRunId) ?? "";
-    const mergedRawText = resolveMergedAssistantText({
-      previousText: previousRawText,
-      nextText: text,
-      nextDelta: typeof delta === "string" ? delta : "",
-    });
-    if (!mergedRawText) {
+  const broadcastChatDelta = (delivery: ChatDelivery, text: string) => {
+    const { sessionKey, agentId, clientRunId, sourceRunId, seq } = delivery;
+    cancelPendingLiveTextFlush(chatRunState.runs.get(clientRunId), "chat");
+    const run = chatRunState.getOrCreate(clientRunId);
+    if (
+      transcriptPublication.holdDelta(clientRunId, () =>
+        broadcastBufferedChatDelta({
+          ...delivery,
+          seq: agentRunSeq.get(sourceRunId) ?? seq,
+        }),
+      )
+    ) {
       return;
     }
-    const now = Date.now();
-    chatRunState.rawBuffers.set(clientRunId, mergedRawText);
-    chatRunState.bufferUpdatedAt.set(clientRunId, now);
-    // Sanitize only after merging. Protected blocks and directive tags can span
-    // delta frames; cleaning each frame independently can expose their contents.
-    const normalizedText = normalizeLiveAssistantBufferedText(mergedRawText);
-    const projected = projectLiveAssistantBufferedText(normalizedText);
-    const mergedText = projected.text;
-    chatRunState.buffers.set(clientRunId, mergedText);
-    if (projected.suppress) {
-      return;
-    }
-    if (shouldHideHeartbeatChatOutput(clientRunId, sourceRunId)) {
-      return;
-    }
-    const last = chatRunState.deltaSentAt.get(clientRunId) ?? 0;
-    if (now - last < 150) {
-      return;
-    }
-    const broadcastDelta = resolveBroadcastDelta({
-      text: mergedText,
-      previousBroadcastText: chatRunState.deltaLastBroadcastText.get(clientRunId),
-    });
+    const broadcastDelta = chatRunState.takeBufferDelta(clientRunId, text);
     if (!broadcastDelta) {
       return;
     }
-    chatRunState.deltaSentAt.set(clientRunId, now);
-    chatRunState.deltaLastBroadcastLen.set(clientRunId, mergedText.length);
-    chatRunState.deltaLastBroadcastText.set(clientRunId, mergedText);
-    const spawnedBy = resolveSpawnedBy(sessionKey);
+    const now = Date.now();
+    const first = run.deltaSentAt === undefined;
+    run.deltaSentAt = now;
+    const spawnedBy = resolveChatSessionSpawnedBy(sessionKey, getSessionRowProjection);
+    const deliveryKey = JSON.stringify([
+      "chat",
+      sessionKey,
+      agentId,
+      delivery.controlUiVisible ?? true,
+    ]);
+    const canvasBlocks = run.canvasBlocks;
     const payload = {
       runId: clientRunId,
       sessionKey,
@@ -842,686 +735,510 @@ export function createAgentEventHandler({
       ...(spawnedBy && { spawnedBy }),
       seq,
       state: "delta" as const,
-      deltaText: broadcastDelta.deltaText,
-      ...(broadcastDelta.replace ? { replace: true as const } : {}),
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: mergedText }],
-        timestamp: now,
-      },
-    };
-    emitFirstAssistantChatSendTiming(chatRunState.registry.peek(sourceRunId));
-    sendChatPayload(sessionKey, payload, {
-      agentId,
-      controlUiVisible: opts?.controlUiVisible ?? true,
-      dropIfSlow: true,
-    });
-  };
-
-  const resolveBufferedChatTextState = (
-    clientRunId: string,
-    sourceRunId: string,
-    options?: { suppressLeadFragments?: boolean },
-  ) => {
-    const bufferedText = (chatRunState.buffers.get(clientRunId) ?? "").trim();
-    const normalizedHeartbeatText = normalizeHeartbeatChatFinalText({
-      runId: clientRunId,
-      sourceRunId,
-      text: bufferedText,
-    });
-    const projected = projectLiveAssistantBufferedText(normalizedHeartbeatText.text.trim(), {
-      suppressLeadFragments: options?.suppressLeadFragments,
-    });
-    return {
-      text: projected.text.trim(),
-      shouldSuppressSilent: normalizedHeartbeatText.suppress || projected.suppress,
-    };
-  };
-
-  const flushBufferedChatDeltaIfNeeded = (
-    sessionKey: string,
-    agentId: string | undefined,
-    clientRunId: string,
-    sourceRunId: string,
-    seq: number,
-    opts?: { controlUiVisible?: boolean; firstAssistantTimingEntry?: ChatRunEntry },
-  ) => {
-    const { text, shouldSuppressSilent } = resolveBufferedChatTextState(clientRunId, sourceRunId, {
-      suppressLeadFragments: true,
-    });
-    const shouldSuppressHeartbeatStreaming = shouldHideHeartbeatChatOutput(
-      clientRunId,
-      sourceRunId,
-    );
-    if (!text || shouldSuppressSilent || shouldSuppressHeartbeatStreaming) {
-      return;
-    }
-
-    const now = Date.now();
-    const delta = resolveBroadcastDelta({
-      text,
-      previousBroadcastText: chatRunState.deltaLastBroadcastText.get(clientRunId),
-    });
-    if (!delta) {
-      return;
-    }
-    const spawnedBy = resolveSpawnedBy(sessionKey);
-    const flushPayload = {
-      runId: clientRunId,
-      sessionKey,
-      ...(agentId ? { agentId } : {}),
-      ...(spawnedBy && { spawnedBy }),
-      seq,
-      state: "delta" as const,
-      deltaText: delta.deltaText,
-      ...(delta.replace ? { replace: true as const } : {}),
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text }],
-        timestamp: now,
-      },
+      ...broadcastDelta,
+      message: appendChatCanvasBlocksToMessage(
+        { role: "assistant", content: [{ type: "text", text }], timestamp: now },
+        canvasBlocks ?? [],
+      ),
     };
     emitFirstAssistantChatSendTiming(
-      opts?.firstAssistantTimingEntry ?? chatRunState.registry.peek(sourceRunId),
+      delivery.firstAssistantTimingEntry ?? chatRunState.registry.peek(sourceRunId),
     );
-    sendChatPayload(sessionKey, flushPayload, {
+    sendLivePayload("chat", sessionKey, payload, {
       agentId,
-      controlUiVisible: opts?.controlUiVisible ?? true,
+      controlUiVisible: delivery.controlUiVisible ?? true,
       dropIfSlow: true,
+      liveText: liveTextDelivery(
+        chatRunState,
+        clientRunId,
+        first || !text
+          ? undefined
+          : {
+              key: deliveryKey,
+              merge: mergeChatTextPayload,
+            },
+        run.bufferIsCurrent,
+        chatWireProjection({
+          key: deliveryKey,
+          text,
+          now,
+          canvasBlocks,
+          replace: broadcastDelta.replace,
+        }),
+      ),
     });
-    chatRunState.deltaLastBroadcastLen.set(clientRunId, text.length);
-    chatRunState.deltaLastBroadcastText.set(clientRunId, text);
-    chatRunState.deltaSentAt.set(clientRunId, now);
   };
 
-  const sendChatPayload = (
-    sessionKey: string,
-    payload: unknown,
-    opts?: { agentId?: string; controlUiVisible?: boolean; dropIfSlow?: boolean },
-  ) => {
-    const deliverySessionKey = resolveSessionDeliveryKey(sessionKey, opts?.agentId);
-    if (opts?.controlUiVisible ?? true) {
-      broadcast("chat", payload, { dropIfSlow: opts?.dropIfSlow });
-      sendNodeSessionPayloadForAgent(sessionKey, "chat", payload, opts?.agentId);
-      return;
-    }
-    const recipients = sessionMessageSubscribers.get(deliverySessionKey);
-    if (recipients.size > 0) {
-      broadcastToConnIds("chat", payload, recipients, { dropIfSlow: opts?.dropIfSlow });
-    }
+  const broadcastBufferedChatDelta = (delivery: ChatDelivery) => {
+    const { text, suppress } = chatRunState.resolveBuffer(delivery.clientRunId);
+    broadcastChatDelta(delivery, suppress ? "" : text);
   };
 
-  const emitChatTerminal = (
-    sessionKey: string,
-    clientRunId: string,
-    sourceRunId: string,
-    seq: number,
-    jobState: "done" | "error" | "aborted",
-    error?: unknown,
-    stopReason?: string,
-    errorKind?: ErrorKind,
-    opts?: {
-      agentId?: string;
-      controlUiVisible?: boolean;
-      firstAssistantTimingEntry?: ChatRunEntry;
-      abortErrorMessage?: string;
-    },
-  ) => {
-    const { text, shouldSuppressSilent } = resolveBufferedChatTextState(clientRunId, sourceRunId, {
-      suppressLeadFragments: false,
-    });
-    // Flush any throttled delta so streaming clients receive the complete text
-    // before the final event. The 150 ms throttle in emitChatDelta may have
-    // suppressed the most recent chunk, leaving the client with stale text.
-    // Only flush if the buffered text differs from the last broadcast to avoid duplicates.
-    flushBufferedChatDeltaIfNeeded(sessionKey, opts?.agentId, clientRunId, sourceRunId, seq, opts);
-    chatRunState.clearRun(clientRunId);
-    const spawnedBy = resolveSpawnedBy(sessionKey);
-    if (jobState !== "error") {
-      const payload = {
-        runId: clientRunId,
+  const transcriptPublication = createChatTranscriptPublication({
+    chatRunState,
+    agentRunSeq,
+    flush: (sessionKey, agentId, clientRunId, sourceRunId, seq, options) =>
+      broadcastBufferedChatDelta({
         sessionKey,
-        ...(opts?.agentId ? { agentId: opts.agentId } : {}),
-        ...(spawnedBy && { spawnedBy }),
+        agentId,
+        clientRunId,
+        sourceRunId,
         seq,
-        state: jobState === "done" ? ("final" as const) : ("aborted" as const),
-        ...(jobState === "aborted" && opts?.abortErrorMessage
-          ? { errorMessage: opts.abortErrorMessage }
-          : {}),
-        ...(stopReason && { stopReason }),
-        message:
-          text && !shouldSuppressSilent
-            ? {
-                role: "assistant",
-                content: [{ type: "text", text }],
-                timestamp: Date.now(),
-              }
-            : undefined,
-      };
-      sendChatPayload(sessionKey, payload, opts);
+        ...options,
+      }),
+  });
+
+  const sendLivePayload = (
+    event: "agent" | "chat",
+    sessionKey: string | undefined,
+    payload: ChatEvent | AgentEventPayload,
+    opts?: LivePayloadOptions,
+  ) => {
+    const state = event === "chat" && "state" in payload ? payload.state : undefined;
+    const settle = state === "final" || state === "error";
+    if (
+      (settle || state === "aborted") &&
+      transcriptPublication.holdTerminal(payload.runId, () =>
+        sendLivePayload(event, sessionKey, payload, opts),
+      )
+    ) {
       return;
     }
-    const payload = {
-      runId: clientRunId,
-      sessionKey,
-      ...(opts?.agentId ? { agentId: opts.agentId } : {}),
-      ...(spawnedBy && { spawnedBy }),
-      seq,
-      state: "error" as const,
-      errorMessage: error ? formatForLog(error) : undefined,
-      message: buildChatErrorMessage(error),
-      ...(errorKind && { errorKind }),
-      ...(stopReason && { stopReason }),
+    const visible = opts?.controlUiVisible ?? true;
+    const deliverySessionKeys = sessionKey
+      ? resolveSessionDeliveryKeys(sessionKey, opts?.agentId)
+      : undefined;
+    const liveText = opts?.liveText ?? liveTextDelivery(chatRunState, payload.runId);
+    const broadcastOpts: GatewayBroadcastOpts = {
+      dropIfSlow: event === "agent" && visible ? undefined : opts?.dropIfSlow,
+      excludeClientCapability:
+        event === "agent" &&
+        "stream" in payload &&
+        payload.stream === "assistant" &&
+        (typeof payload.data.text === "string" || typeof payload.data.delta === "string")
+          ? GATEWAY_CLIENT_CAPS.CHAT_ONLY_ASSISTANT_TEXT
+          : undefined,
+      sessionKeys: deliverySessionKeys,
+      ...(opts?.notificationRun ? { notificationRun: opts.notificationRun } : {}),
+      liveText: liveText && settle ? { ...liveText, settle: true } : liveText,
     };
-    sendChatPayload(sessionKey, payload, opts);
-  };
-
-  const sendAgentPayload = (
-    sessionKey: string | undefined,
-    payload: AgentEventPayload & { spawnedBy?: string },
-    opts?: { agentId?: string; controlUiVisible?: boolean; dropIfSlow?: boolean },
-  ) => {
-    if (opts?.controlUiVisible ?? true) {
-      broadcast("agent", payload);
-      if (sessionKey) {
-        sendNodeSessionPayloadForAgent(sessionKey, "agent", payload, opts?.agentId);
+    if (opts?.targetConnIds) {
+      broadcastToConnIds(event, payload, opts.targetConnIds, broadcastOpts);
+      return;
+    }
+    if (visible) {
+      broadcast(event, payload, broadcastOpts);
+      if (deliverySessionKeys?.[0]) {
+        nodeSendToSession(deliverySessionKeys[0], event, payload, broadcastOpts);
       }
       return;
     }
-    if (!sessionKey) {
-      return;
+    const recipients = new Set<string>();
+    for (const deliveryKey of deliverySessionKeys ?? []) {
+      for (const connId of sessionMessageSubscribers.get(deliveryKey)) {
+        recipients.add(connId);
+      }
     }
-    const recipients = sessionMessageSubscribers.get(
-      resolveSessionDeliveryKey(sessionKey, opts?.agentId),
-    );
     if (recipients.size > 0) {
-      broadcastToConnIds("agent", payload, recipients, { dropIfSlow: opts?.dropIfSlow });
+      broadcastToConnIds(event, payload, recipients, {
+        ...broadcastOpts,
+        sessionSubscriptionVerified: true,
+      });
     }
   };
 
-  const sendNodeAgentPayload = (
-    sessionKey: string | undefined,
-    payload: AgentEventPayload & { spawnedBy?: string },
-    agentId?: string,
-  ) => {
-    if (sessionKey) {
-      sendNodeSessionPayloadForAgent(sessionKey, "agent", payload, agentId);
-    }
-  };
-
-  const flushBufferedAgentDeltaIfNeeded = (
-    clientRunId: string,
-    stream?: AgentTextThrottleStream,
-  ) => {
-    const keys = stream
-      ? [agentTextThrottleKey(clientRunId, stream)]
-      : agentTextThrottleKeys(clientRunId);
-    const bufferedEntries = keys.flatMap((key) => {
-      const buffered = chatRunState.bufferedAgentEvents.get(key);
-      if (!buffered) {
-        return [];
-      }
-      return [{ key, buffered }];
+  const { sendAgentPayload, flushBufferedAgentDeltaIfNeeded, sendOrBufferAgentTextEvent } =
+    createAgentTextDelivery({
+      chatRunState,
+      pacingMs: LIVE_TEXT_PACING_MS,
+      send: (sessionKey, payload, opts) => sendLivePayload("agent", sessionKey, payload, opts),
     });
-    bufferedEntries.sort((a, b) => a.buffered.payload.seq - b.buffered.payload.seq);
-    for (const { key, buffered } of bufferedEntries) {
-      sendAgentPayload(buffered.sessionKey, buffered.payload, { agentId: buffered.agentId });
-      chatRunState.bufferedAgentEvents.delete(key);
-      chatRunState.agentDeltaSentAt.set(key, Date.now());
-    }
-    return bufferedEntries.length > 0;
-  };
 
-  const resolveAgentTextThrottleStream = (
-    evt: AgentEventPayload,
-  ): AgentTextThrottleStream | null => {
-    if (evt.stream === "assistant") {
-      return "assistant";
-    }
-    if (evt.stream === "thinking") {
-      return "thinking";
-    }
-    return null;
-  };
+  const deliverToolEvent = createAgentToolEventDelivery({
+    broadcastToConnIds,
+    chatRunState,
+    toolEventRecipients,
+    sessionEventSubscribers,
+    sessionMessageSubscribers,
+    resolveSessionDeliveryKeys,
+    buildSessionEventSnapshot: sessionLifecyclePublisher.buildSnapshot,
+    sendAgentPayload,
+  });
 
-  const isAgentTextThrottleEvent = (evt: AgentEventPayload) =>
-    resolveAgentTextThrottleStream(evt) !== null && typeof evt.data?.text === "string";
-
-  const shouldCoalesceAgentTextEvent = (evt: AgentEventPayload) =>
-    isAgentTextThrottleEvent(evt) &&
-    typeof evt.data.delta === "string" &&
-    evt.data.delta.length > 0 &&
-    !(Array.isArray(evt.data.mediaUrls) && evt.data.mediaUrls.length > 0) &&
-    typeof evt.data.mediaUrl !== "string" &&
-    evt.data.replace !== true &&
-    (evt.stream !== "assistant" || !shouldSuppressAssistantEventForLiveChat(evt.data));
-
-  const shouldAdvanceAgentTextThrottle = (evt: AgentEventPayload) =>
-    isAgentTextThrottleEvent(evt) &&
-    (typeof evt.data.delta === "string" || evt.data.replace === true);
-
-  const buildBufferedAgentEvent = (
-    sessionKey: string | undefined,
+  const resolveToolVerboseLevel = (
+    event: AgentEventRuntimePayload,
+    sessionKey: string,
     agentId: string | undefined,
-    payload: AgentEventPayload & { spawnedBy?: string },
-  ): BufferedAgentEvent => (sessionKey ? { sessionKey, agentId, payload } : { agentId, payload });
-
-  const mergeBufferedAgentPayload = (
-    previous: BufferedAgentEvent,
-    next: BufferedAgentEvent,
-  ): BufferedAgentEvent => {
-    if (previous.payload.stream !== next.payload.stream) {
-      return next;
-    }
-    const previousDelta = previous.payload.data.delta;
-    const nextDelta = next.payload.data.delta;
-    if (typeof previousDelta !== "string" || typeof nextDelta !== "string") {
-      return next;
-    }
-    return {
-      ...next,
-      payload: {
-        ...next.payload,
-        data: {
-          ...next.payload.data,
-          delta: `${previousDelta}${nextDelta}`,
-        },
-      },
-    };
-  };
-
-  const sendOrBufferAgentTextEvent = (
-    clientRunId: string,
-    sessionKey: string | undefined,
-    agentId: string | undefined,
-    payload: AgentEventPayload & { spawnedBy?: string },
   ) => {
-    const stream = resolveAgentTextThrottleStream(payload);
-    if (!stream) {
-      sendAgentPayload(sessionKey, payload, { agentId });
-      return;
-    }
-    const now = Date.now();
-    const key = agentTextThrottleKey(clientRunId, stream);
-    const last = chatRunState.agentDeltaSentAt.get(key);
-    if (last !== undefined && now - last < 150) {
-      const nextBuffered = buildBufferedAgentEvent(sessionKey, agentId, payload);
-      const buffered = chatRunState.bufferedAgentEvents.get(key);
-      chatRunState.bufferedAgentEvents.set(
-        key,
-        buffered ? mergeBufferedAgentPayload(buffered, nextBuffered) : nextBuffered,
-      );
-      return;
-    }
-    flushBufferedAgentDeltaIfNeeded(clientRunId);
-    sendAgentPayload(sessionKey, payload, { agentId });
-    chatRunState.agentDeltaSentAt.set(key, now);
-  };
-
-  const resolveToolVerboseLevel = (runId: string, sessionKey?: string) => {
-    const runContext = getAgentRunContext(runId);
-    const runVerbose = normalizeVerboseLevel(runContext?.verboseLevel);
-    if (!sessionKey) {
-      return runVerbose ?? "off";
-    }
+    const runContext = getAgentRunContext(event.runId);
+    const runVerbose = normalizeVerboseLevel(runContext?.verboseLevel ?? event.verboseLevel);
+    const registeredAt = runContext?.registeredAt ?? event.registeredAt;
     try {
-      const { cfg, entry } = loadSessionEntry(sessionKey);
+      const cfg = getRuntimeConfig();
+      const ownerAgentId = agentId ?? tryResolveSessionCompatibilityOwnerAgentId(cfg, sessionKey);
+      const entry = ownerAgentId
+        ? getSessionRowProjection?.()?.sharingTarget({ key: sessionKey, agentId: ownerAgentId })
+            ?.entry
+        : undefined;
       const sessionVerbose = normalizeVerboseLevel(entry?.verboseLevel);
       const sessionUpdatedAt = typeof entry?.updatedAt === "number" ? entry.updatedAt : undefined;
       const sessionChangedAfterRunStarted =
         sessionUpdatedAt !== undefined &&
-        runContext?.registeredAt !== undefined &&
-        sessionUpdatedAt >= runContext.registeredAt;
+        registeredAt !== undefined &&
+        sessionUpdatedAt >= registeredAt;
       if (sessionVerbose && (!runVerbose || sessionChangedAfterRunStarted)) {
         return sessionVerbose;
       }
-      if (runVerbose) {
-        return runVerbose;
-      }
-      const defaultVerbose = normalizeVerboseLevel(cfg.agents?.defaults?.verboseDefault);
-      return defaultVerbose ?? "off";
+      return runVerbose ?? normalizeVerboseLevel(cfg.agents?.defaults?.verboseDefault) ?? "off";
     } catch {
       return runVerbose ?? "off";
     }
   };
 
-  return (evt: AgentEventPayload) => {
+  const sendNodeToolPayload = createNodeToolPayloadSender({
+    resolveSessionDeliveryKeys,
+    nodeHasSessionSubscribers,
+    resolveToolVerboseLevel,
+    buildSessionEventSnapshot: sessionLifecyclePublisher.buildSnapshot,
+    nodeSendToSession,
+  });
+
+  const handleEvent = (evt: AgentEventRuntimePayload) => {
+    const isCurrent = shouldProcessOwnedEvent.bind(
+      null,
+      evt.runId,
+      evt.contextClaimId,
+      evt.lifecycleGeneration,
+    );
     const lifecyclePhase =
-      evt.stream === "lifecycle" && typeof evt.data?.phase === "string" ? evt.data.phase : null;
+      evt.stream === "lifecycle" && typeof evt.data.phase === "string" ? evt.data.phase : null;
 
-    const chatLink = chatRunState.registry.peek(evt.runId);
-    const sessionAgentId = chatLink?.agentId ?? evt.agentId;
-    const eventSessionKey =
-      typeof evt.sessionKey === "string" && evt.sessionKey.trim() ? evt.sessionKey : undefined;
-    const runContext = getAgentRunContext(evt.runId);
-    const activeLifecycleGeneration = resolveActiveLifecycleGenerationForRun(evt.runId);
-    const isControlUiVisible = runContext?.isControlUiVisible ?? true;
-    const isHeartbeat = runContext?.isHeartbeat;
-    const sessionKey =
-      chatLink?.sessionKey ?? eventSessionKey ?? resolveSessionKeyForRun(evt.runId);
-    const restartRecoverySessionKey = eventSessionKey ?? sessionKey;
-    const restartRecoveryAgentId = evt.agentId ?? sessionAgentId;
-    const clientRunId = chatLink?.clientRunId ?? evt.runId;
-    const eventRunId = chatLink?.clientRunId ?? evt.runId;
-    const eventForClients = chatLink ? { ...evt, runId: eventRunId } : evt;
-    const isAborted =
-      isChatAbortMarkerCurrent(chatRunState.abortedRuns.get(clientRunId), chatLink) ||
-      isChatAbortMarkerCurrent(chatRunState.abortedRuns.get(evt.runId), chatLink);
+    const {
+      runContext,
+      chatLink,
+      sessionAgentId,
+      sessionKey,
+      clientRunId,
+      chatDelivery,
+      isControlUiVisible,
+      projectSessionLifecycle,
+      projectSessionMessages,
+      isAborted,
+      unownedStatus,
+    } = resolveEventSession(evt);
+    const generation = lifecyclePhase !== null && resolveActiveLifecycleGenerationForRun(evt.runId);
+    transcriptPublication.observeAgentEvent(evt, clientRunId, isCurrent);
+    const eventForClients = prepareAgentWirePayload(
+      evt,
+      clientRunId,
+      chatRunState,
+      isCurrent,
+      evt.stream !== "lifecycle" ||
+        isProviderErrorDetailsEnabled(getRuntimeConfigSnapshot() ?? undefined, "direct"),
+    );
+    const recordsInFlightProgress = chatLink
+      ? isControlUiVisible
+      : isActiveEmbeddedRunId(evt.runId);
 
-    const restartRecoveryState = restartRecoverySessionKey
-      ? resolveRestartRecoveryLifecycleState(restartRecoverySessionKey, restartRecoveryAgentId, evt)
-      : undefined;
-    const suppressRestartRecoveryLifecycle =
-      lifecyclePhase !== null &&
-      (Boolean(
-        evt.lifecycleGeneration &&
-        activeLifecycleGeneration &&
-        evt.lifecycleGeneration !== activeLifecycleGeneration,
-      ) ||
-        restartRecoveryState?.suppress === true);
-    if (suppressRestartRecoveryLifecycle) {
+    if (evt.lifecycleGeneration && generation && evt.lifecycleGeneration !== generation) {
       clearPendingTerminalLifecycleError(evt.runId, evt.lifecycleGeneration);
-      if (lifecyclePhase === "end" || lifecyclePhase === "error") {
-        finalizeLifecycleEvent(evt, {
-          suppressRestartRecoveryProjection: true,
-          restartRecoveryState,
-        });
-      }
       return;
     }
     if (lifecyclePhase !== null && lifecyclePhase !== "error") {
       clearPendingTerminalLifecycleError(evt.runId);
     }
-
-    // Include sessionKey so Control UI can filter tool streams per session.
-    const spawnedBy = sessionKey ? resolveSpawnedBy(sessionKey) : null;
-    const agentPayload = sessionKey
-      ? {
-          ...eventForClients,
-          sessionKey,
-          ...(sessionAgentId ? { agentId: sessionAgentId } : {}),
-          ...(spawnedBy && { spawnedBy }),
-          ...(isHeartbeat !== undefined && { isHeartbeat }),
-        }
-      : {
-          ...eventForClients,
-          ...(isHeartbeat !== undefined && { isHeartbeat }),
-        };
-    const hasSessionMessageSubscribers = sessionKey
-      ? sessionMessageSubscribers.get(resolveSessionDeliveryKey(sessionKey, sessionAgentId)).size >
-        0
-      : false;
-    const last = agentRunSeq.get(evt.runId) ?? 0;
+    const publishLifecycle = evt.admitLifecyclePublication?.() ?? true;
+    const last = unownedStatus ? 0 : (agentRunSeq.get(evt.runId) ?? 0);
+    const hasSequenceGap = publishLifecycle && last > 0 && evt.seq !== last + 1;
     const isToolEvent = evt.stream === "tool";
     const isItemEvent = evt.stream === "item";
-    const toolVerbose = isToolEvent ? resolveToolVerboseLevel(evt.runId, sessionKey) : "off";
-    const suppressHeartbeatToolEvents =
-      isToolEvent && shouldSuppressHeartbeatToolEvents(clientRunId, evt.runId);
-    const shouldCoalesceAgentEvent = shouldCoalesceAgentTextEvent(evt);
-    // Channel/node subscribers respect verbose; authenticated Control UI
-    // recipients need tool result payloads to render live tool cards.
-    const channelToolPayload =
-      isToolEvent && toolVerbose !== "full"
-        ? (() => {
-            const data = evt.data ? { ...evt.data } : {};
-            delete data.result;
-            delete data.partialResult;
-            return { ...agentPayload, data };
-          })()
-        : agentPayload;
-    if (last > 0 && evt.seq !== last + 1 && isControlUiVisible) {
+    const outputOnly = isToolEvent && evt.data.phase === "update" && evt.data.outputOnly === true;
+
+    const spawnedBy =
+      sessionKey && (!outputOnly || hasSequenceGap)
+        ? resolveChatSessionSpawnedBy(sessionKey, getSessionRowProjection)
+        : null;
+    const agentPayload = {
+      ...eventForClients,
+      ...(!isControlUiVisible && {
+        sessionId: eventForClients.sessionId ?? runContext?.sessionId,
+      }),
+      ...(sessionKey
+        ? {
+            sessionKey,
+            ...(sessionAgentId ? { agentId: sessionAgentId } : {}),
+            ...(spawnedBy && { spawnedBy }),
+          }
+        : {}),
+    };
+    const hasSessionMessageSubscribers =
+      projectSessionMessages && chatDelivery !== undefined && hasMessageSubscribers(chatDelivery);
+    const hasAudience = isControlUiVisible || hasSessionMessageSubscribers;
+    if (hasSequenceGap) {
       flushBufferedAgentDeltaIfNeeded(clientRunId);
-      broadcast("agent", {
-        runId: eventRunId,
-        stream: "error",
-        ts: Date.now(),
-        sessionKey,
-        ...(spawnedBy && { spawnedBy }),
-        ...(isHeartbeat !== undefined && { isHeartbeat }),
-        data: {
-          reason: "seq gap",
-          expected: last + 1,
-          received: evt.seq,
-        },
-      });
+      if (isControlUiVisible) {
+        broadcast(
+          "agent",
+          {
+            runId: clientRunId,
+            stream: "error",
+            ts: Date.now(),
+            sessionKey,
+            ...(spawnedBy && { spawnedBy }),
+            data: {
+              reason: "seq gap",
+              expected: last + 1,
+              received: evt.seq,
+            },
+          },
+          {
+            sessionKeys: sessionKey
+              ? resolveSessionDeliveryKeys(sessionKey, sessionAgentId)
+              : undefined,
+            liveText: liveTextDelivery(chatRunState, clientRunId),
+          },
+        );
+      }
+      const run = chatRunState.runs.get(clientRunId);
+      if (run) {
+        run.liveTextEpoch = {};
+      }
     }
-    agentRunSeq.set(evt.runId, evt.seq);
+    if (!unownedStatus) {
+      agentRunSeq.set(evt.runId, evt.seq);
+    }
     if (evt.stream === "assistant") {
       updateRunToolErrorSummary?.({ runId: evt.runId, clientRunId, summary: undefined });
     }
+    if (evt.stream === "plan" && evt.data.phase === "update") {
+      const steps = normalizeAgentPlanSteps(evt.data.steps) ?? [];
+      const explanation =
+        typeof evt.data.explanation === "string" ? evt.data.explanation.trim() : "";
+      chatRunState.getOrCreate(clientRunId).planSnapshot = {
+        steps,
+        ...(explanation ? { explanation } : {}),
+      };
+    }
+    if (recordsInFlightProgress && !isAborted && publishLifecycle) {
+      chatRunState.recordProgressEvent(clientRunId, agentPayload, chatLink ? "full" : "summary");
+    }
+    if (evt.stream === "run_status" && chatLink && isControlUiVisible && sessionKey && !isAborted) {
+      const payload = projectChatStatusEvent(evt, {
+        runId: clientRunId,
+        sessionKey,
+        agentId: sessionAgentId,
+        spawnedBy,
+      });
+      if (payload) {
+        sendLivePayload("chat", sessionKey, payload, {
+          agentId: sessionAgentId,
+          controlUiVisible: true,
+          dropIfSlow: true,
+        });
+      }
+    }
+    const emitAssistantChatProjection = () => {
+      if (!chatDelivery || isAborted) {
+        return;
+      }
+      const assistantLiveChatInput = evt.assistantProjection
+        ? resolveAssistantTextInput(evt.assistantProjection, evt.data.managedMediaUrls)
+        : evt.stream === "assistant"
+          ? resolveAssistantTextInput(evt.data)
+          : undefined;
+      if (!assistantLiveChatInput) {
+        return;
+      }
+      const suppressAssistant = shouldSuppressAssistantEventForLiveChat(evt.data);
+      if (suppressAssistant && !assistantLiveChatInput.itemId) {
+        return;
+      }
+      const input = suppressAssistant
+        ? { ...assistantLiveChatInput, text: "", delta: "" }
+        : assistantLiveChatInput;
+      const appendBase =
+        !suppressAssistant && !evt.assistantProjection ? evt.assistantAppendBase : undefined;
+      const run = chatRunState.getOrCreate(clientRunId);
+      const hadRawText = Boolean(run.rawBuffer);
+      const hasRawText =
+        chatRunState.updateBuffer(clientRunId, input, evt.assistantSource, appendBase) > 0;
+      if (!hasAudience) {
+        run.bufferIsCurrent = isCurrent;
+        return;
+      }
+      if (!hasRawText && !hadRawText) {
+        return;
+      }
+      run.bufferIsCurrent = isCurrent;
+      if (!hasRawText) {
+        broadcastChatDelta(chatDelivery, "");
+      } else if (run.deltaSentAt !== undefined && !input.replace) {
+        scheduleLiveTextFlush(
+          run,
+          "chat",
+          LIVE_TEXT_PACING_MS - (Date.now() - run.deltaSentAt),
+          () => {
+            if (run.bufferIsCurrent?.() === false) {
+              chatRunState.clearRun(clientRunId);
+              agentRunSeq.delete(chatDelivery.sourceRunId);
+              return;
+            }
+            broadcastBufferedChatDelta(chatDelivery);
+          },
+        );
+      } else {
+        broadcastBufferedChatDelta(chatDelivery);
+      }
+    };
+    if (isItemEvent) {
+      emitAssistantChatProjection();
+    }
     if (isToolEvent) {
-      const toolPhase = typeof evt.data?.phase === "string" ? evt.data.phase : "";
+      const toolPhase = evt.data.phase;
+      if (toolPhase === "widget_preview" && (isAborted || !isControlUiVisible)) {
+        return;
+      }
       if (toolPhase === "start") {
         updateRunToolErrorSummary?.({ runId: evt.runId, clientRunId, summary: undefined });
       } else if (toolPhase === "result") {
         updateRunToolErrorSummary?.({
           runId: evt.runId,
           clientRunId,
-          summary: readToolValidationErrorSummary(evt.data?.toolErrorSummary),
+          summary: readToolValidationErrorSummary(evt.data.toolErrorSummary),
         });
       }
-      // Flush pending assistant text before tool-start events so clients can
-      // render complete pre-tool text above tool cards (not truncated by delta throttle).
-      if (
-        toolPhase === "start" &&
-        (isControlUiVisible || hasSessionMessageSubscribers) &&
-        sessionKey &&
-        !isAborted &&
-        !suppressHeartbeatToolEvents
-      ) {
-        flushBufferedChatDeltaIfNeeded(
-          sessionKey,
-          sessionAgentId,
-          clientRunId,
-          evt.runId,
-          evt.seq,
-          {
-            controlUiVisible: isControlUiVisible,
-          },
-        );
+      if (toolPhase === "start" && hasAudience && chatDelivery && !isAborted) {
+        broadcastBufferedChatDelta(chatDelivery);
         flushBufferedAgentDeltaIfNeeded(clientRunId);
       }
-      // Always broadcast tool events to registered WS recipients with
-      // tool-events capability, regardless of verboseLevel. The verbose
-      // setting only controls whether tool details are sent as channel
-      // messages to messaging surfaces (Telegram, Discord, etc.).
-      const runToolRecipients = toolEventRecipients.get(evt.runId);
-      if (
-        isControlUiVisible &&
-        !suppressHeartbeatToolEvents &&
-        runToolRecipients &&
-        runToolRecipients.size > 0
-      ) {
-        broadcastToConnIds(
-          "agent",
-          sessionKey
-            ? {
-                ...agentPayload,
-                ...buildSessionEventSnapshot(sessionKey, undefined, sessionAgentId),
-              }
-            : agentPayload,
-          runToolRecipients,
-        );
-      }
-      if (!isControlUiVisible && sessionKey && !suppressHeartbeatToolEvents) {
-        sendAgentPayload(
-          sessionKey,
-          { ...agentPayload, ...buildSessionEventSnapshot(sessionKey, undefined, sessionAgentId) },
-          { agentId: sessionAgentId, controlUiVisible: false, dropIfSlow: true },
-        );
-      }
-      // Session subscribers power operator UIs that attach to an existing
-      // in-flight session after the run has already started. Those clients do
-      // not know the runId in advance, so they cannot register as run-scoped
-      // tool recipients. Mirror tool lifecycle onto a session-scoped event so
-      // they can render live pending tool cards without polling history.
-      if (isControlUiVisible && sessionKey && !suppressHeartbeatToolEvents) {
-        const sessionSubscribers = excludeConnIds(
-          sessionEventSubscribers.getAll(),
-          runToolRecipients,
-        );
-        if (sessionSubscribers.size > 0) {
-          broadcastToConnIds(
-            "session.tool",
-            {
-              ...agentPayload,
-              ...buildSessionEventSnapshot(sessionKey, undefined, sessionAgentId),
-            },
-            sessionSubscribers,
-            { dropIfSlow: true },
-          );
-        }
-      }
-    } else {
-      const itemPhase = isItemEvent && typeof evt.data?.phase === "string" ? evt.data.phase : "";
-      if (
-        itemPhase === "start" &&
-        (isControlUiVisible || hasSessionMessageSubscribers) &&
-        !isAborted
-      ) {
-        if (sessionKey) {
-          flushBufferedChatDeltaIfNeeded(
-            sessionKey,
-            sessionAgentId,
-            clientRunId,
-            evt.runId,
-            evt.seq,
-            {
-              controlUiVisible: isControlUiVisible,
-            },
-          );
-        }
-        flushBufferedAgentDeltaIfNeeded(clientRunId);
-      }
-      if (isControlUiVisible) {
-        if (shouldCoalesceAgentEvent) {
-          sendOrBufferAgentTextEvent(clientRunId, sessionKey, sessionAgentId, agentPayload);
-        } else {
-          flushBufferedAgentDeltaIfNeeded(clientRunId);
-          sendAgentPayload(sessionKey, agentPayload, {
-            agentId: sessionAgentId,
-            controlUiVisible: isControlUiVisible,
-          });
-          const textThrottleStream = resolveAgentTextThrottleStream(evt);
-          if (textThrottleStream && shouldAdvanceAgentTextThrottle(evt)) {
-            chatRunState.agentDeltaSentAt.set(
-              agentTextThrottleKey(clientRunId, textThrottleStream),
-              Date.now(),
+      deliverToolEvent({
+        evt,
+        clientRunId,
+        sessionKey,
+        sessionAgentId,
+        agentPayload,
+        isControlUiVisible,
+        hasSessionMessageSubscribers,
+      });
+      if (hasAudience && sessionKey && toolPhase === "result" && !evt.data.isError && !isAborted) {
+        const result = extractChatToolResultCanvasPreview(evt.data.result);
+        if (result?.preview.surface === "assistant_message") {
+          const blocks = appendChatCanvasBlocks(
+            chatRunState.runs.get(clientRunId)?.canvasBlocks ?? [],
+            [{ preview: result.preview, rawText: null }],
+          ).slice(-MAX_LIVE_CANVAS_BLOCKS);
+          const initialCount = blocks.length;
+          while (
+            blocks.length > 0 &&
+            !boundedJsonUtf8Bytes(blocks, MAX_LIVE_CANVAS_BYTES).complete
+          ) {
+            blocks.shift();
+          }
+          if (blocks.length < initialCount) {
+            logWarn(
+              "Live chat canvas preview omitted: display descriptors exceed the 64 KiB limit.",
             );
           }
+          const run = chatRunState.getOrCreate(clientRunId);
+          run.canvasBlocks = blocks;
+          run.bufferIsCurrent = isCurrent;
         }
-      } else if (
+      }
+      if (isControlUiVisible && sessionKey) {
+        sendNodeToolPayload(evt, sessionKey, sessionAgentId, agentPayload);
+      }
+    } else if (
+      publishLifecycle &&
+      (isControlUiVisible ||
+        (hasSessionMessageSubscribers &&
+          shouldMirrorAgentEventToHiddenSessionMessages(evt, isAborted)))
+    ) {
+      if (
+        chatDelivery &&
         !isAborted &&
-        sessionKey &&
-        hasSessionMessageSubscribers &&
-        evt.stream === "assistant" &&
-        shouldMirrorAssistantEventToHiddenSessionMessages(evt.data)
+        ((isItemEvent && evt.data.phase === "start") ||
+          (lifecyclePhase === "error" && evt.data.completionSource !== "reply-dispatch"))
       ) {
-        sendAgentPayload(
-          sessionKey,
-          { ...agentPayload, ...buildSessionEventSnapshot(sessionKey, undefined, sessionAgentId) },
-          { agentId: sessionAgentId, controlUiVisible: false, dropIfSlow: true },
-        );
+        broadcastBufferedChatDelta(chatDelivery);
       }
-      if (!isControlUiVisible && isItemEvent && sessionKey && hasSessionMessageSubscribers) {
-        sendAgentPayload(
+      sendOrBufferAgentTextEvent(
+        clientRunId,
+        {
           sessionKey,
-          { ...agentPayload, ...buildSessionEventSnapshot(sessionKey, undefined, sessionAgentId) },
-          { agentId: sessionAgentId, controlUiVisible: false, dropIfSlow: true },
-        );
-      }
+          agentId: sessionAgentId,
+          controlUiVisible: isControlUiVisible,
+          payload: agentPayload,
+          isCurrent,
+        },
+        lifecyclePhase === "end" && !isAborted && evt.data.aborted !== true ? true : undefined,
+      );
     }
-
-    if ((isControlUiVisible || hasSessionMessageSubscribers) && sessionKey) {
-      // Send tool events to node/channel subscribers only when verbose is enabled;
-      // WS clients already received the event above via broadcastToConnIds.
-      if (
-        isControlUiVisible &&
-        isToolEvent &&
-        !suppressHeartbeatToolEvents &&
-        toolVerbose !== "off"
-      ) {
-        sendNodeAgentPayload(
-          sessionKey,
-          projectToolSearchCodeEventForChannelPayload({
-            ...channelToolPayload,
-            ...buildSessionEventSnapshot(sessionKey, undefined, sessionAgentId),
-          }),
-          sessionAgentId,
-        );
-      }
-      const assistantLiveChatInput =
-        evt.stream === "assistant" ? resolveAssistantLiveChatInput(evt.data) : undefined;
-      if (
-        !isAborted &&
-        assistantLiveChatInput &&
-        !shouldSuppressAssistantEventForLiveChat(evt.data)
-      ) {
-        emitChatDelta(
-          sessionKey,
-          sessionAgentId,
-          clientRunId,
-          evt.runId,
-          evt.seq,
-          assistantLiveChatInput.text,
-          assistantLiveChatInput.delta,
-          {
-            controlUiVisible: isControlUiVisible,
-          },
-        );
-      }
+    if (!isItemEvent) {
+      emitAssistantChatProjection();
     }
 
     if (lifecyclePhase === "error") {
-      clearBufferedChatState(clientRunId);
-      const skipChatErrorFinal = isChatSendRunActive(evt.runId) && !chatLink;
-      const isFallbackExhaustedFailure = evt.data?.fallbackExhaustedFailure === true;
-      // Per-attempt provider errors keep the retry grace so fallback can reuse
-      // the runId. Once the runner marks fallback as exhausted, clear chat state
-      // immediately so webchat sessions do not stay in progress until the timer.
-      if (isAborted || isFallbackExhaustedFailure || lifecycleErrorRetryGraceMs <= 0) {
-        finalizeLifecycleEvent(evt, { skipChatErrorFinal, restartRecoveryState });
+      const delegate = delegateChatError(evt.runId, evt, Boolean(chatLink));
+      const options = {
+        publishLifecycle,
+        skipChatErrorFinal: !chatLink && delegate === true,
+        failureNotice: typeof delegate === "boolean" ? undefined : delegate,
+      };
+      const definitiveTerminal = isDefinitiveRunLifecycle({
+        phase: lifecyclePhase,
+        data: evt.data,
+      });
+      if (isAborted || definitiveTerminal || lifecycleErrorRetryGraceMs <= 0) {
+        finalizeLifecycleEvent(evt, lifecyclePhase, options);
       } else {
-        scheduleTerminalLifecycleError(evt, { skipChatErrorFinal, restartRecoveryState });
+        if (evt.data.completionSource !== "reply-dispatch") {
+          chatRunState.clearRun(clientRunId);
+        }
+        scheduleTerminalLifecycleError(evt, options);
       }
       return;
     }
 
     if (lifecyclePhase === "end") {
-      finalizeLifecycleEvent(evt, { restartRecoveryState });
+      finalizeLifecycleEvent(evt, lifecyclePhase, { publishLifecycle });
       return;
     }
 
-    if (sessionKey && lifecyclePhase === "start") {
-      void persistGatewaySessionLifecycleEvent({
+    if (
+      publishLifecycle &&
+      projectSessionLifecycle &&
+      sessionKey &&
+      (lifecyclePhase === "start" ||
+        (lifecyclePhase === "model" && runContext && isControlUiVisible))
+    ) {
+      sessionLifecyclePublisher.publish({
+        event: evt,
+        phase: lifecyclePhase,
         sessionKey,
         agentId: sessionAgentId,
-        event: evt,
-      }).catch((err: unknown) => {
-        // Surface the swallowed start-phase persistence failure: a silent write
-        // failure drops the run's start marker from restart-recovery accounting
-        // with no operator trace, matching the terminal-phase log below.
-        logError(
-          `gateway: start session persistence failed session=${formatForLog(sessionKey)} run=${formatForLog(evt.runId)} error=${formatForLog(err)}`,
-        );
+        clientRunId,
+        runContext,
       });
-      const sessionEventConnIds = sessionEventSubscribers.getAll();
-      if (sessionEventConnIds.size > 0) {
-        broadcastToConnIds(
-          "sessions.changed",
-          {
-            sessionKey,
-            ...(sessionAgentId ? { agentId: sessionAgentId } : {}),
-            phase: lifecyclePhase,
-            runId: evt.runId,
-            ...(eventRunId !== evt.runId ? { clientRunId: eventRunId } : {}),
-            ts: evt.ts,
-            ...buildSessionEventSnapshot(sessionKey, evt, sessionAgentId, true),
-          },
-          sessionEventConnIds,
-          { dropIfSlow: true },
-        );
-      }
     }
   };
+
+  const handler = createAgentEventAdmission({
+    handleEvent,
+    isCurrent: (evt) =>
+      shouldProcessOwnedEvent(evt.runId, evt.contextClaimId, evt.lifecycleGeneration),
+    dispose: () => {
+      for (const pending of pendingTerminalLifecycleErrors.values()) {
+        clearTimeout(pending.timer);
+      }
+      pendingTerminalLifecycleErrors.clear();
+    },
+  });
+  const dispose = handler.dispose;
+  return Object.assign(handler, {
+    dispose: async () => {
+      await dispose();
+      await transcriptPublication.drain();
+    },
+    retireTranscript: transcriptPublication.retireTranscript,
+  });
 }

@@ -1,49 +1,41 @@
-/** Formatting helpers for model-list terminal tables. */
-import { isRich as isRichTerminal, theme } from "../../../packages/terminal-core/src/theme.js";
+import { truncateToVisibleWidth, visibleWidth } from "../../../packages/terminal-core/src/ansi.js";
+import { sanitizeTerminalText } from "../../../packages/terminal-core/src/safe-text.js";
+import { isRich as isRichTerminal } from "../../../packages/terminal-core/src/theme.js";
+import { groupPluginRecords as groupRecords } from "../../plugins/record-groups.js";
 
-/** Enables rich formatting only for non-machine-readable output. */
+const TRUNCATED_SUFFIX = "...";
+
+export const formatTokenK = (value?: number | null) => {
+  if (!value || !Number.isFinite(value)) {
+    return "-";
+  }
+  if (value < 1000) {
+    return `${Math.round(value)}`;
+  }
+  return `${Math.round(value / 1000)}k`;
+};
+
 export const isRich = (opts?: { json?: boolean; plain?: boolean }) =>
   isRichTerminal() && !opts?.json && !opts?.plain;
 
-/** Pads a table cell to a fixed width. */
-export const pad = (value: string, size: number) => value.padEnd(size);
-
-/** Applies terminal color based on a model-list tag. */
-export const formatTag = (tag: string, rich: boolean) => {
-  if (!rich) {
-    return tag;
-  }
-  if (tag === "default") {
-    return theme.success(tag);
-  }
-  if (tag === "image") {
-    return theme.accentBright(tag);
-  }
-  if (tag === "configured") {
-    return theme.accent(tag);
-  }
-  if (tag === "missing") {
-    return theme.error(tag);
-  }
-  if (tag.startsWith("fallback#")) {
-    return theme.warn(tag);
-  }
-  if (tag.startsWith("img-fallback#")) {
-    return theme.warn(tag);
-  }
-  if (tag.startsWith("alias:")) {
-    return theme.accentDim(tag);
-  }
-  return theme.muted(tag);
+export const padTerminalCell = (value: string, size: number) => {
+  const remaining = size - visibleWidth(value);
+  return remaining > 0 ? `${value}${" ".repeat(remaining)}` : value;
 };
 
-/** Truncates model-list cells with an ASCII ellipsis. */
 export const truncate = (value: string, max: number) => {
-  if (value.length <= max) {
-    return value;
+  const sanitized = sanitizeTerminalText(value);
+  if (visibleWidth(sanitized) <= max) {
+    return sanitized;
   }
-  if (max <= 3) {
-    return value.slice(0, max);
+  if (max <= TRUNCATED_SUFFIX.length) {
+    return truncateToVisibleWidth(sanitized, max);
   }
-  return `${value.slice(0, max - 3)}...`;
+  return `${truncateToVisibleWidth(sanitized, max - TRUNCATED_SUFFIX.length)}${TRUNCATED_SUFFIX}`;
 };
+
+export function groupByProvider<T extends { provider: string }>(
+  entries: readonly T[],
+): Map<string, T[]> {
+  return groupRecords(entries, (entry) => entry.provider);
+}

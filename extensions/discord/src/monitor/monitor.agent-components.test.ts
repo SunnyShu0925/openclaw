@@ -1,401 +1,472 @@
-// Discord tests cover monitor.agent components plugin behavior.
-import { ChannelType } from "discord-api-types/v10";
-import { expectPairingReplyText } from "openclaw/plugin-sdk/channel-test-helpers";
-import type { DiscordAccountConfig, OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { buildAgentSessionKey } from "openclaw/plugin-sdk/routing";
-import { peekSystemEvents, resetSystemEventsForTest } from "openclaw/plugin-sdk/test-fixtures";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/channel-test-helpers";
+import { installDiscordIngressTestRuntime } from "../test-support/ingress-runtime.js";
+
+installDiscordIngressTestRuntime();
+import { ChannelType, ComponentType } from "discord-api-types/v10";
+import {
+  consumeChannelAdmissionEvidence,
+  readChannelContextAdmissionEvidence,
+  withRegisteredChannelIngress,
+} from "openclaw/plugin-sdk/channel-ingress-test-runtime";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { stampAgentControls } from "openclaw/plugin-sdk/interactive-runtime";
+import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { discordPlugin } from "../../channel-plugin-api.js";
+import { clearDiscordComponentEntriesForTest } from "../components-registry.test-support.js";
+import { parseCustomId } from "../internal/components.base.js";
 import type {
-  ButtonInteraction,
+  BaseComponentInteraction,
+  BaseMessageInteractiveComponent,
   ComponentData,
-  StringSelectMenuInteraction,
 } from "../internal/discord.js";
+import * as discordRuntime from "../runtime.js";
+import { createComponentButtonInteraction } from "../test-support/component-interactions.test-support.js";
 import {
-  enqueueSystemEventMock,
-  readAllowFromStoreMock,
+  dispatchPluginInteractiveHandlerMock,
+  dispatchReplyMock,
+  readSessionUpdatedAtMock,
+  recordInboundSessionMock,
   resetDiscordComponentRuntimeMocks,
-  upsertPairingRequestMock,
+  resolveStorePathMock,
 } from "../test-support/component-runtime.js";
-import { resolveComponentInteractionContext } from "./agent-components-helpers.js";
-import {
-  createAgentComponentButton,
-  createAgentSelectMenu,
-  resolveDiscordComponentOriginatingTo,
-} from "./agent-components.js";
+import type { AgentComponentContext } from "./agent-components.types.js";
 
-describe("agent components", () => {
-  const defaultDmSessionKey = buildAgentSessionKey({
-    agentId: "main",
-    channel: "discord",
+type Controls = typeof import("./agent-components.js");
+let controls: Controls;
+let buildDiscordComponentMessage: typeof import("../components.js").buildDiscordComponentMessage;
+let readDiscordComponentSpec: typeof import("../components.js").readDiscordComponentSpec;
+let buildDiscordPresentationComponents: typeof import("../shared-interactive.js").buildDiscordPresentationComponents;
+let lastBody: unknown;
+
+const context = (allowFrom = ["123456789"]) =>
+  ({
+    cfg: { channels: { discord: {} } } satisfies OpenClawConfig,
     accountId: "default",
-    peer: { kind: "direct", id: "123456789" },
+    dmPolicy: "allowlist",
+    allowFrom,
+    discordConfig: {},
+    token: "token",
+    channelRuntime: {
+      inbound: createPluginRuntimeMock({
+        channel: { inbound: { buildContext: buildChannelInboundEventContext } },
+      }).channel.inbound,
+    },
+  }) as Parameters<Controls["createAgentComponentControls"][number]>[0];
+
+beforeAll(async () => {
+  controls = await import("./agent-components.js");
+  ({ buildDiscordComponentMessage, readDiscordComponentSpec } = await import("../components.js"));
+  ({ buildDiscordPresentationComponents } = await import("../shared-interactive.js"));
+});
+
+beforeEach(() => {
+  clearDiscordComponentEntriesForTest();
+  resetDiscordComponentRuntimeMocks();
+  lastBody = undefined;
+  dispatchReplyMock.mockClear().mockImplementation(async (params) => {
+    lastBody = params.ctx.BodyForAgent;
+    return { queuedFinal: false, counts: { block: 0, final: 0, tool: 0 } };
   });
-  const defaultGroupDmSessionKey = buildAgentSessionKey({
-    agentId: "main",
-    channel: "discord",
-    accountId: "default",
-    peer: { kind: "group", id: "group-dm-channel" },
+  recordInboundSessionMock.mockClear().mockResolvedValue(undefined);
+  readSessionUpdatedAtMock.mockClear().mockReturnValue(undefined);
+  resolveStorePathMock.mockClear().mockReturnValue("/tmp/openclaw-sessions-test.json");
+  dispatchPluginInteractiveHandlerMock.mockReset().mockResolvedValue({
+    matched: false,
+    handled: false,
+    duplicate: false,
   });
+});
 
-  const createCfg = (): OpenClawConfig => ({}) as OpenClawConfig;
-  const createBaseDmInteraction = (overrides: Record<string, unknown> = {}) => {
-    const reply = vi.fn().mockResolvedValue(undefined);
-    const defer = vi.fn().mockResolvedValue(undefined);
-    const interaction = {
-      rawData: { channel_id: "dm-channel" },
-      user: { id: "123456789", username: "Alice", discriminator: "1234" },
-      defer,
-      reply,
-      ...overrides,
-    };
-    return { interaction, defer, reply };
-  };
-
-  const createDmButtonInteraction = (overrides: Partial<ButtonInteraction> = {}) => {
-    const { interaction, defer, reply } = createBaseDmInteraction(
-      overrides as Record<string, unknown>,
-    );
-    return {
-      interaction: interaction as unknown as ButtonInteraction,
-      defer,
-      reply,
-    };
-  };
-
-  const createDmSelectInteraction = (overrides: Partial<StringSelectMenuInteraction> = {}) => {
-    const { interaction, defer, reply } = createBaseDmInteraction({
-      values: ["alpha"],
-      ...(overrides as Record<string, unknown>),
-    });
-    return {
-      interaction: interaction as unknown as StringSelectMenuInteraction,
-      defer,
-      reply,
-    };
-  };
-
-  const firstReplyContent = (reply: ReturnType<typeof vi.fn>): string => {
-    const [call] = reply.mock.calls;
-    if (!call) {
-      throw new Error("expected interaction reply call");
-    }
-    const [payload] = call;
-    if (!payload || typeof payload !== "object" || !("content" in payload)) {
-      throw new Error("expected interaction reply content");
-    }
-    const { content } = payload as { content?: unknown };
-    if (typeof content !== "string") {
-      throw new Error("expected interaction reply content to be a string");
-    }
-    return content;
-  };
-
-  const createBaseGroupDmInteraction = (overrides: Record<string, unknown> = {}) => {
-    const reply = vi.fn().mockResolvedValue(undefined);
-    const defer = vi.fn().mockResolvedValue(undefined);
-    const interaction = {
-      rawData: { channel_id: "group-dm-channel" },
-      channel: {
-        id: "group-dm-channel",
-        type: ChannelType.GroupDM,
-        name: "incident-room",
-      },
-      user: { id: "123456789", username: "Alice", discriminator: "1234" },
-      defer,
-      reply,
-      ...overrides,
-    };
-    return { interaction, defer, reply };
-  };
-
-  const createGroupDmButtonInteraction = (overrides: Partial<ButtonInteraction> = {}) => {
-    const { interaction, defer, reply } = createBaseGroupDmInteraction(
-      overrides as Record<string, unknown>,
-    );
-    return {
-      interaction: interaction as unknown as ButtonInteraction,
-      defer,
-      reply,
-    };
-  };
-
-  async function expectSuccessfulDmButtonInteraction(params: {
-    dmPolicy: "pairing" | "open";
-    expectPairingStoreRead: boolean;
-    allowFrom?: string[];
-  }) {
-    const button = createAgentComponentButton({
-      cfg: createCfg(),
-      accountId: "default",
-      dmPolicy: params.dmPolicy,
-      allowFrom: params.allowFrom,
-    });
-    const { interaction, defer, reply } = createDmButtonInteraction();
-
-    await button.run(interaction, { componentId: "hello" } as ComponentData);
-
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith({ content: "✓", ephemeral: true });
-    expect(enqueueSystemEventMock).toHaveBeenCalledWith(
-      "[Discord component: hello clicked by Alice#1234 (123456789)]",
-      {
-        sessionKey: defaultDmSessionKey,
-        contextKey: "discord:agent-button:dm-channel:hello:123456789",
-      },
-    );
-    if (params.expectPairingStoreRead) {
-      expect(readAllowFromStoreMock).toHaveBeenCalledWith("discord", "default");
-    } else {
-      expect(readAllowFromStoreMock).not.toHaveBeenCalled();
-    }
+function sendMarked(blocks: Record<string, unknown>[]) {
+  const { presentation } = stampAgentControls({ presentation: { blocks } });
+  const spec = readDiscordComponentSpec(
+    buildDiscordPresentationComponents(
+      presentation as Parameters<typeof buildDiscordPresentationComponents>[0],
+    ),
+  );
+  if (!spec) {
+    throw new Error("expected Discord components");
   }
+  const message = buildDiscordComponentMessage({ spec, sessionKey: "sender-session" });
+  return message.components.map((component) => component.serialize()) as Array<{
+    type: number;
+    components?: Array<{ type: number; components?: Array<{ custom_id?: string }> }>;
+  }>;
+}
 
-  beforeEach(() => {
-    resetDiscordComponentRuntimeMocks();
-    resetSystemEventsForTest();
+const controlIds = (components: ReturnType<typeof sendMarked>) =>
+  components.flatMap((top) =>
+    (top.components ?? []).flatMap((row) =>
+      (row.components ?? []).flatMap((control) => (control.custom_id ? [control.custom_id] : [])),
+    ),
+  );
+
+async function tap(params: {
+  components: ReturnType<typeof sendMarked>;
+  customId: string;
+  type: number;
+  values?: string[];
+  allowFrom?: string[];
+  ctx?: AgentComponentContext;
+  thread?: { id: string; parentId: string; guildId: string };
+  update?: ReturnType<typeof vi.fn>;
+  editReply?: ReturnType<typeof vi.fn>;
+}) {
+  const ctx = params.ctx ?? context(params.allowFrom);
+  const registered: BaseMessageInteractiveComponent[] = [
+    ...controls.createAgentComponentControls.map((create) => create(ctx)),
+    ...controls.createDiscordComponentControls.map((create) => create(ctx)),
+  ];
+  const key = (control: BaseMessageInteractiveComponent, id: string) =>
+    (control.customIdParser ?? parseCustomId)(id).key;
+  const control =
+    registered.find(
+      (entry) =>
+        entry.type === params.type && key(entry, entry.customId) === key(entry, params.customId),
+    ) ??
+    registered.find((entry) => entry.type === params.type && key(entry, entry.customId) === "*");
+  const update = params.update ?? vi.fn().mockResolvedValue(undefined);
+  const acknowledge = vi.fn().mockResolvedValue(undefined);
+  const fixture = createComponentButtonInteraction({
+    rawData: {
+      guild_id: params.thread?.guildId,
+      channel_id: params.thread?.id ?? "dm-channel",
+      id: "interaction-1",
+      data: { custom_id: params.customId },
+      message: { id: "msg-1", components: params.components },
+    } as unknown as BaseComponentInteraction["rawData"],
+    channel: params.thread ? { ...params.thread, type: ChannelType.PublicThread } : undefined,
+    values: params.values ?? [],
+    editReply: params.editReply,
+    update,
+    acknowledge,
+  } as unknown as Partial<BaseComponentInteraction>);
+  await control?.run(fixture.interaction, parseCustomId(params.customId).data as ComponentData);
+  return { ...fixture, update, acknowledge };
+}
+
+it.each([
+  ["typed callback", { label: "Pick", action: { type: "callback", value: "pick:a" } }, "pick:a"],
+  ["legacy value", { label: "Pick", value: "/pick a" }, "/pick a"],
+])("delivers a %s button after the component registry is gone", async (_name, button, value) => {
+  const components = sendMarked([
+    { type: "text", text: "Pick one" },
+    { type: "buttons", buttons: [button] },
+  ]);
+  const [customId] = controlIds(components);
+  clearDiscordComponentEntriesForTest();
+
+  const { reply, update } = await tap({
+    components,
+    customId: customId!,
+    type: ComponentType.Button,
   });
 
-  it("sends pairing reply when DM sender is not allowlisted", async () => {
-    const button = createAgentComponentButton({
-      cfg: createCfg(),
-      accountId: "default",
-      dmPolicy: "pairing",
-    });
-    const { interaction, defer, reply } = createDmButtonInteraction();
-
-    await button.run(interaction, { componentId: "hello" } as ComponentData);
-
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledTimes(1);
-    const pairingText = firstReplyContent(reply);
-    const code = expectPairingReplyText(pairingText, {
-      channel: "discord",
-      idLine: "Your Discord user id: 123456789",
-    });
-    expect(pairingText).toContain(`openclaw pairing approve discord ${code}`);
-    expect(peekSystemEvents(defaultDmSessionKey)).toStrictEqual([]);
-    expect(readAllowFromStoreMock).toHaveBeenCalledWith("discord", "default");
+  expect(reply).not.toHaveBeenCalled();
+  expect(lastBody).toBe(`callback_data: ${value}`);
+  expect(update).toHaveBeenCalledExactlyOnceWith({
+    components: [
+      expect.objectContaining({
+        type: ComponentType.Container,
+        components: [
+          expect.objectContaining({ type: ComponentType.TextDisplay }),
+          expect.objectContaining({
+            type: ComponentType.ActionRow,
+            components: [expect.objectContaining({ custom_id: customId, disabled: true })],
+          }),
+        ],
+      }),
+    ],
   });
-
-  it("blocks DM interactions in allowlist mode when sender is not in configured allowFrom", async () => {
-    const button = createAgentComponentButton({
-      cfg: createCfg(),
-      accountId: "default",
-      dmPolicy: "allowlist",
-    });
-    const { interaction, defer, reply } = createDmButtonInteraction();
-
-    await button.run(interaction, { componentId: "hello" } as ComponentData);
-
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith({
-      content: "You are not authorized to use this button.",
-      ephemeral: true,
-    });
-    expect(peekSystemEvents(defaultDmSessionKey)).toStrictEqual([]);
-    expect(readAllowFromStoreMock).not.toHaveBeenCalled();
+  expect(dispatchPluginInteractiveHandlerMock.mock.calls[0]?.[0]).toMatchObject({
+    data: `::${value}`,
   });
+});
 
-  it("classifies Group DM component interactions separately from direct messages", async () => {
-    const { interaction, defer } = createGroupDmButtonInteraction();
-
-    const ctx = await resolveComponentInteractionContext({
-      interaction,
-      label: "group-dm-test",
-      defer: false,
+it("routes the unrouted member's callback to the same bound subagent as text", async () => {
+  const { registerSessionBindingAdapter, unregisterSessionBindingAdapter } =
+    await import("openclaw/plugin-sdk/thread-bindings-session-runtime");
+  const { resolveDiscordPreflightRoute } = await import("./message-handler.routing-preflight.js");
+  const bound = "agent:worker:subagent:bound-thread";
+  const { createThreadBinding } = await import("./message-handler.preflight.test-helpers.js");
+  const record = createThreadBinding({ targetSessionKey: bound, metadata: { agentId: "worker" } });
+  const { conversationId: id, parentConversationId: parentId, ...scope } = record.conversation;
+  const thread = { id, parentId: parentId!, guildId: "guild-1" };
+  const adapter = {
+    ...scope,
+    listBySession: () => [record],
+    resolveByConversation: (ref: { conversationId: string }) =>
+      ref.conversationId === thread.id ? record : null,
+  };
+  const cfg: OpenClawConfig = {
+    agents: { ownership: "explicit", entries: { primary: {}, worker: {} } },
+    channels: { discord: { groupPolicy: "open" } },
+    bindings: [
+      {
+        agentId: "primary",
+        match: { channel: "discord", guildId: thread.guildId, roles: ["role-a"] },
+      },
+    ],
+  };
+  const components = sendMarked([
+    {
+      type: "buttons",
+      buttons: [{ label: "Pick", action: { type: "callback", value: "pick:b" } }],
+    },
+  ]);
+  const update = vi.fn().mockResolvedValue(undefined);
+  const editReply = vi.fn().mockResolvedValue(undefined);
+  const click = () =>
+    tap({
+      ctx: { ...context(), cfg, discordConfig: cfg.channels?.discord },
+      thread,
+      components,
+      customId: controlIds(components)[0]!,
+      type: ComponentType.Button,
+      update,
+      editReply,
     });
-
-    expect(defer).not.toHaveBeenCalled();
-    expect(ctx).toEqual({
-      channelId: "group-dm-channel",
-      user: { id: "123456789", username: "Alice", discriminator: "1234" },
-      username: "Alice#1234",
-      userId: "123456789",
-      replyOpts: { ephemeral: true },
+  registerSessionBindingAdapter(adapter);
+  try {
+    const { interaction } = createComponentButtonInteraction();
+    const typed = await resolveDiscordPreflightRoute({
+      preflight: { cfg, accountId: scope.accountId, data: { guild_id: thread.guildId } },
+      author: interaction.user!,
       isDirectMessage: false,
-      isGroupDm: true,
+      isGroupDm: false,
+      messageChannelId: thread.id,
       memberRoleIds: [],
-      rawGuildId: undefined,
+      earlyThreadParentId: thread.parentId,
     });
+    expect(typed.baseSessionKey).toBe(bound);
+    await click();
+    expect(dispatchReplyMock.mock.calls[0]?.[0].ctx).toMatchObject({
+      SessionKey: bound,
+      BodyForAgent: "callback_data: pick:b",
+    });
+    expect(JSON.stringify(update.mock.calls)).toContain('"disabled":true');
+  } finally {
+    unregisterSessionBindingAdapter({ ...scope, adapter });
+  }
+  update.mockClear();
+  await expect(click()).rejects.toMatchObject({ code: "AGENT_SELECTION_REQUIRED" });
+  expect(update).not.toHaveBeenCalled();
+  dispatchPluginInteractiveHandlerMock.mockImplementationOnce(async (input) => {
+    const { onMatched } = input as Parameters<
+      typeof import("../interactive-dispatch.js").dispatchDiscordPluginInteractiveHandler
+    >[0];
+    await onMatched?.();
+    return { matched: true, handled: false, duplicate: false };
   });
+  await expect(click()).rejects.toMatchObject({ code: "AGENT_SELECTION_REQUIRED" });
+  expect(editReply).toHaveBeenCalledWith({ components });
+});
 
-  it("blocks Group DM interactions that are not allowlisted even when dmPolicy is open", async () => {
-    const button = createAgentComponentButton({
-      cfg: createCfg(),
-      accountId: "default",
-      dmPolicy: "open",
-      discordConfig: {
-        dm: {
-          groupEnabled: true,
-          groupChannels: ["other-group-dm"],
-        },
-      } as DiscordAccountConfig,
-    });
-    const { interaction, defer, reply } = createGroupDmButtonInteraction();
-
-    await button.run(interaction, { componentId: "hello" } as ComponentData);
-
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith({
-      content: "You are not authorized to use this button.",
-      ephemeral: true,
-    });
-    expect(peekSystemEvents(defaultGroupDmSessionKey)).toStrictEqual([]);
-    expect(peekSystemEvents(defaultDmSessionKey)).toStrictEqual([]);
-    expect(readAllowFromStoreMock).not.toHaveBeenCalled();
-  });
-
-  it("routes allowlisted Group DM interactions to the group session without applying DM policy", async () => {
-    const button = createAgentComponentButton({
-      cfg: createCfg(),
-      accountId: "default",
-      dmPolicy: "disabled",
-      discordConfig: {
-        dm: {
-          groupEnabled: true,
-          groupChannels: ["group-dm-channel"],
-        },
-      } as DiscordAccountConfig,
-    });
-    const { interaction, defer, reply } = createGroupDmButtonInteraction();
-
-    await button.run(interaction, { componentId: "hello" } as ComponentData);
-
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith({ content: "✓", ephemeral: true });
-    expect(enqueueSystemEventMock).toHaveBeenCalledWith(
-      "[Discord component: hello clicked by Alice#1234 (123456789)]",
-      {
-        sessionKey: defaultGroupDmSessionKey,
-        contextKey: "discord:agent-button:group-dm-channel:hello:123456789",
+it("starts a tapped turn under the sender's ingress decision bound to it", async () => {
+  const base = context();
+  await withRegisteredChannelIngress(
+    {
+      plugin: discordPlugin,
+      config: base.cfg,
+      setRuntime: (runtime) => {
+        vi.spyOn(discordRuntime, "getDiscordRuntime").mockReturnValue(runtime);
       },
-    );
-    expect(peekSystemEvents(defaultDmSessionKey)).toStrictEqual([]);
-    expect(readAllowFromStoreMock).not.toHaveBeenCalled();
+    },
+    async (runtime) => {
+      const components = sendMarked([{ type: "buttons", buttons: [{ label: "A", value: "a" }] }]);
+      const [customId] = controlIds(components);
+
+      await tap({
+        components,
+        customId: customId!,
+        type: ComponentType.Button,
+        ctx: { ...base, channelRuntime: runtime.channel },
+      });
+
+      const turn = dispatchReplyMock.mock.calls[0]?.[0].ctx;
+      expect(turn).toMatchObject({
+        ChatType: "direct",
+        ConversationRoutePeerId: "123456789",
+        MessageSid: "interaction-1",
+        ReplyThreading: { implicitCurrentMessage: "deny" },
+      });
+      expect(
+        consumeChannelAdmissionEvidence(readChannelContextAdmissionEvidence(turn!)),
+      ).toMatchObject({ ingressState: "present", invoker: { state: "present", kind: "person" } });
+    },
+  );
+});
+
+it("delivers an agent select choice after the component registry is gone", async () => {
+  const components = sendMarked([
+    { type: "select", placeholder: "Size", options: [{ label: "M", value: "size:m" }] },
+  ]);
+  const [customId] = controlIds(components);
+  clearDiscordComponentEntriesForTest();
+
+  await tap({
+    components,
+    customId: customId!,
+    type: ComponentType.StringSelect,
+    values: ["::size:m"],
   });
 
-  it("authorizes DM interactions from pairing-store entries in pairing mode", async () => {
-    readAllowFromStoreMock.mockResolvedValue(["123456789"]);
-    await expectSuccessfulDmButtonInteraction({
-      dmPolicy: "pairing",
-      expectPairingStoreRead: true,
-    });
-    expect(upsertPairingRequestMock).not.toHaveBeenCalled();
-  });
+  expect(lastBody).toBe("callback_data: size:m");
+});
 
-  it("allows DM component interactions in open mode without reading pairing store", async () => {
-    readAllowFromStoreMock.mockResolvedValue(["123456789"]);
-    await expectSuccessfulDmButtonInteraction({
-      dmPolicy: "open",
-      expectPairingStoreRead: false,
-      allowFrom: ["*"],
-    });
-  });
+it("disables only the agent's controls; a reusable tap leaves the message alone", async () => {
+  const components = sendMarked([
+    {
+      type: "buttons",
+      buttons: [
+        { label: "Pick", value: "pick" },
+        { label: "Docs", action: { type: "url", url: "https://example.com/docs" } },
+        { label: "Refresh", value: "refresh", reusable: true },
+      ],
+    },
+  ]);
+  const [pickId, refreshId] = controlIds(components);
 
-  it("uses user conversation ids for direct-message component originating targets", () => {
-    expect(
-      resolveDiscordComponentOriginatingTo({
-        isDirectMessage: true,
-        userId: "123456789",
-        channelId: "dm-channel",
+  const pick = await tap({ components, customId: pickId!, type: ComponentType.Button });
+  expect(pick.update).toHaveBeenCalledExactlyOnceWith({
+    components: [
+      expect.objectContaining({
+        components: [
+          {
+            type: ComponentType.ActionRow,
+            components: [
+              expect.objectContaining({ custom_id: pickId, disabled: true }),
+              expect.not.objectContaining({ disabled: true }),
+              expect.objectContaining({ custom_id: refreshId, disabled: true }),
+            ],
+          },
+        ],
       }),
-    ).toBe("user:123456789");
-    expect(
-      resolveDiscordComponentOriginatingTo({
-        isDirectMessage: false,
-        userId: "123456789",
-        channelId: "guild-channel",
-      }),
-    ).toBe("channel:guild-channel");
+    ],
+  });
+  const docs = pick.update.mock.calls[0]?.[0].components[0].components[0].components[1];
+  expect(docs).toMatchObject({ label: "Docs", url: "https://example.com/docs" });
+
+  const refresh = await tap({ components, customId: refreshId!, type: ComponentType.Button });
+  expect(refresh.update).not.toHaveBeenCalled();
+  expect(lastBody).toBe("callback_data: refresh");
+});
+
+it("disables the controls of a controls-only message so a second tap cannot fire", async () => {
+  const components = sendMarked([{ type: "buttons", buttons: [{ label: "Pick", value: "pick" }] }]);
+  const [customId] = controlIds(components);
+
+  const { update } = await tap({
+    components,
+    customId: customId!,
+    type: ComponentType.Button,
+  });
+  expect(lastBody).toBe("callback_data: pick");
+  const [{ components: updated }] = update.mock.calls[0]!;
+  expect(controlIds(updated)).toEqual([customId]);
+  expect(JSON.stringify(updated)).toContain('"disabled":true');
+});
+
+it("consumes an agent control that a plugin handler claims", async () => {
+  dispatchPluginInteractiveHandlerMock.mockImplementation(async (params: unknown) => {
+    // SAFETY: the Discord plugin dispatcher always passes its respond helpers.
+    const { respond } = params as { respond: { acknowledge: () => Promise<void> } };
+    await respond.acknowledge();
+    return { matched: true, handled: true, duplicate: false };
+  });
+  const components = sendMarked([
+    { type: "buttons", buttons: [{ label: "Confirm", value: "orders:confirm" }] },
+  ]);
+  const [customId] = controlIds(components);
+
+  const { update, acknowledge } = await tap({
+    components,
+    customId: customId!,
+    type: ComponentType.Button,
   });
 
-  it("blocks DM component interactions in disabled mode without reading pairing store", async () => {
-    readAllowFromStoreMock.mockResolvedValue(["123456789"]);
-    const button = createAgentComponentButton({
-      cfg: createCfg(),
-      accountId: "default",
-      dmPolicy: "disabled",
-    });
-    const { interaction, defer, reply } = createDmButtonInteraction();
+  expect(dispatchPluginInteractiveHandlerMock).toHaveBeenCalledOnce();
+  expect(dispatchPluginInteractiveHandlerMock.mock.calls[0]?.[0]).toMatchObject({
+    data: "::orders:confirm",
+  });
+  expect(JSON.stringify(update.mock.calls[0]?.[0])).toContain('"disabled":true');
+  expect(acknowledge).not.toHaveBeenCalled();
+  expect(dispatchReplyMock).not.toHaveBeenCalled();
+});
 
-    await button.run(interaction, { componentId: "hello" } as ComponentData);
+it("gives a plugin handler the selected option labels of a stateless select", async () => {
+  dispatchPluginInteractiveHandlerMock.mockResolvedValue({
+    matched: true,
+    handled: true,
+    duplicate: false,
+  });
+  const components = sendMarked([
+    { type: "select", placeholder: "Size", options: [{ label: "Medium", value: "sizes:m" }] },
+  ]);
+  const [customId] = controlIds(components);
 
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith({
-      content: "DM interactions are disabled.",
-      ephemeral: true,
-    });
-    expect(peekSystemEvents(defaultDmSessionKey)).toStrictEqual([]);
-    expect(readAllowFromStoreMock).not.toHaveBeenCalled();
+  await tap({
+    components,
+    customId: customId!,
+    type: ComponentType.StringSelect,
+    values: ["::sizes:m"],
   });
 
-  it("matches tag-based allowlist entries for DM select menus", async () => {
-    const select = createAgentSelectMenu({
-      cfg: createCfg(),
-      accountId: "default",
-      discordConfig: { dangerouslyAllowNameMatching: true } as DiscordAccountConfig,
-      dmPolicy: "allowlist",
-      allowFrom: ["Alice#1234"],
-    });
-    const { interaction, defer, reply } = createDmSelectInteraction();
+  expect(dispatchPluginInteractiveHandlerMock.mock.calls[0]?.[0]).toMatchObject({
+    data: "::sizes:m",
+    ctx: { interaction: { kind: "select", values: ["Medium"] } },
+  });
+});
 
-    await select.run(interaction, { componentId: "hello" } as ComponentData);
+it.each([
+  ["short first", ["pick", "x".repeat(120)]],
+  ["long first", ["x".repeat(120), "pick"]],
+])(
+  "renders all agent controls through the registry when one value does not fit (%s)",
+  (_name, values) => {
+    const components = sendMarked([
+      { type: "buttons", buttons: values.map((value, index) => ({ label: `${index}`, value })) },
+      { type: "select", placeholder: "Size", options: [{ label: "M", value: "size:m" }] },
+    ]);
+    const ids = controlIds(components);
+    expect(ids).toHaveLength(3);
+    expect(ids.filter((id) => /^agent(?:sel)?:/u.test(id))).toEqual([]);
+  },
+);
 
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith({ content: "✓", ephemeral: true });
-    expect(enqueueSystemEventMock).toHaveBeenCalledWith(
-      "[Discord select menu: hello interacted by Alice#1234 (123456789) (selected: alpha)]",
-      {
-        sessionKey: defaultDmSessionKey,
-        contextKey: "discord:agent-select:dm-channel:hello:123456789",
-      },
-    );
-    expect(readAllowFromStoreMock).not.toHaveBeenCalled();
+it("keeps duplicate agent values distinct in one message", () => {
+  const components = sendMarked([
+    {
+      type: "buttons",
+      buttons: [
+        { label: "A", value: "same" },
+        { label: "B", value: "same" },
+      ],
+    },
+    { type: "select", placeholder: "One", options: [{ label: "X", value: "x" }] },
+    { type: "select", placeholder: "Two", options: [{ label: "X", value: "x" }] },
+  ]);
+  const ids = controlIds(components);
+  expect(ids).toHaveLength(4);
+  expect(new Set(ids).size).toBe(4);
+});
+
+it("rejects an agent control tapped by a sender outside the allowlist", async () => {
+  const components = sendMarked([{ type: "buttons", buttons: [{ label: "A", value: "a" }] }]);
+  const [customId] = controlIds(components);
+
+  const { reply, update } = await tap({
+    components,
+    customId: customId!,
+    type: ComponentType.Button,
+    allowFrom: ["999"],
   });
 
-  it("accepts cid payloads for agent button interactions", async () => {
-    const button = createAgentComponentButton({
-      cfg: createCfg(),
-      accountId: "default",
-      dmPolicy: "allowlist",
-      allowFrom: ["123456789"],
-    });
-    const { interaction, defer, reply } = createDmButtonInteraction();
-
-    await button.run(interaction, { cid: "hello_cid" } as ComponentData);
-
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith({ content: "✓", ephemeral: true });
-    expect(enqueueSystemEventMock).toHaveBeenCalledWith(
-      "[Discord component: hello_cid clicked by Alice#1234 (123456789)]",
-      {
-        sessionKey: defaultDmSessionKey,
-        contextKey: "discord:agent-button:dm-channel:hello_cid:123456789",
-      },
-    );
-    expect(readAllowFromStoreMock).not.toHaveBeenCalled();
+  expect(reply).toHaveBeenCalledWith({
+    content: "You are not authorized to use this button.",
+    ephemeral: true,
   });
-
-  it("keeps malformed percent cid values without throwing", async () => {
-    const button = createAgentComponentButton({
-      cfg: createCfg(),
-      accountId: "default",
-      dmPolicy: "allowlist",
-      allowFrom: ["123456789"],
-    });
-    const { interaction, defer, reply } = createDmButtonInteraction();
-
-    await button.run(interaction, { cid: "hello%2G" } as ComponentData);
-
-    expect(defer).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith({ content: "✓", ephemeral: true });
-    expect(enqueueSystemEventMock).toHaveBeenCalledWith(
-      "[Discord component: hello%2G clicked by Alice#1234 (123456789)]",
-      {
-        sessionKey: defaultDmSessionKey,
-        contextKey: "discord:agent-button:dm-channel:hello%2G:123456789",
-      },
-    );
-    expect(readAllowFromStoreMock).not.toHaveBeenCalled();
-  });
+  expect(update).not.toHaveBeenCalled();
+  expect(dispatchReplyMock).not.toHaveBeenCalled();
 });

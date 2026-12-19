@@ -1,4 +1,3 @@
-/** Coerces arbitrary provider content values into displayable text without throwing. */
 export function coerceChatContentText(value: unknown): string {
   if (typeof value === "string") {
     return value;
@@ -24,7 +23,6 @@ export function coerceChatContentText(value: unknown): string {
   return "";
 }
 
-/** Extracts normalized plain text from string content or OpenAI-style text blocks. */
 export function extractTextFromChatContent(
   content: unknown,
   opts?: {
@@ -33,15 +31,12 @@ export function extractTextFromChatContent(
     normalizeText?: (text: string) => string;
   },
 ): string | null {
-  const normalizeText = opts?.normalizeText ?? ((text: string) => text.replace(/\s+/g, " ").trim());
+  const normalize = opts?.normalizeText ?? ((text: string) => text.replace(/\s+/g, " ").trim());
   const joinWith = opts?.joinWith ?? " ";
   const sanitize = (text: unknown): string => {
     const raw = coerceChatContentText(text);
-    const sanitized = opts?.sanitizeText ? opts.sanitizeText(raw) : raw;
-    return coerceChatContentText(sanitized);
+    return opts?.sanitizeText ? opts.sanitizeText(raw) : raw;
   };
-  const normalize = (text: unknown): string =>
-    coerceChatContentText(normalizeText(coerceChatContentText(text)));
 
   if (typeof content === "string") {
     const value = sanitize(content);
@@ -58,7 +53,6 @@ export function extractTextFromChatContent(
     if (!block || typeof block !== "object") {
       continue;
     }
-    // Non-text blocks can contain media or tool payloads; callers here need visible text only.
     if ((block as { type?: unknown }).type !== "text") {
       continue;
     }

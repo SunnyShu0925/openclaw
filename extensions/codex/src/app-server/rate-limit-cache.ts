@@ -1,55 +1,125 @@
-/**
- * Keeps the latest Codex app-server rate-limit payload in process-global state
- * so failure handling can enrich later usage-limit errors.
- */
-import type { JsonValue } from "./protocol.js";
+import { defineCodexBuildState } from "../build-state.js";
+import type { CodexAppServerClient } from "./client.js";
+import { isJsonObject, type JsonObject, type JsonValue } from "./protocol.js";
 
 const DEFAULT_CODEX_RATE_LIMIT_CACHE_MAX_AGE_MS = 10 * 60_000;
-const CODEX_RATE_LIMIT_CACHE_STATE = Symbol.for("openclaw.codexRateLimitCacheState");
+const SPARSE_ACCOUNT_METADATA_KEYS = ["credits", "individualLimit", "planType"] as const;
 
 type CodexRateLimitCacheState = {
-  value?: JsonValue;
-  updatedAtMs?: number;
+  value: JsonValue;
+  updatedAtMs: number;
+  revision: number;
 };
 
-function getCodexRateLimitCacheState(): CodexRateLimitCacheState {
-  const globalState = globalThis as typeof globalThis & {
-    [CODEX_RATE_LIMIT_CACHE_STATE]?: CodexRateLimitCacheState;
-  };
-  globalState[CODEX_RATE_LIMIT_CACHE_STATE] ??= {};
-  return globalState[CODEX_RATE_LIMIT_CACHE_STATE];
+const rateLimitsByClient = defineCodexBuildState(
+  "openclaw.codexAppServerRateLimits",
+  () => new WeakMap<CodexAppServerClient, CodexRateLimitCacheState>(),
+)();
+
+export function rememberCodexRateLimitsRead(
+  client: CodexAppServerClient,
+  value: JsonValue | undefined,
+): void {
+  if (value !== undefined) {
+    const currentState = rateLimitsByClient.get(client);
+    rateLimitsByClient.set(client, {
+      value,
+      updatedAtMs: Date.now(),
+      revision: (currentState?.revision ?? 0) + Number(hasCodexRateLimit(value)),
+    });
+  }
 }
 
-/** Stores a non-empty Codex rate-limit payload with its observation time. */
-export function rememberCodexRateLimits(value: JsonValue | undefined, nowMs = Date.now()): void {
-  if (value === undefined) {
+export function mergeCodexRateLimitsUpdate(
+  client: CodexAppServerClient,
+  value: JsonValue | undefined,
+): void {
+  const update =
+    isJsonObject(value) && isJsonObject(value.rateLimits) ? value.rateLimits : undefined;
+  if (!update) {
     return;
   }
-  const state = getCodexRateLimitCacheState();
-  state.value = value;
-  state.updatedAtMs = nowMs;
+  const currentState = rateLimitsByClient.get(client);
+  const current = currentState?.value;
+  const limitId = readLimitId(update);
+  rateLimitsByClient.set(client, {
+    value: mergeRateLimitUpdate(current, update),
+    updatedAtMs: Date.now(),
+    revision: (currentState?.revision ?? 0) + Number(limitId === "codex"),
+  });
 }
 
-/** Reads the cached Codex rate-limit payload when it is still within the max-age window. */
-export function readRecentCodexRateLimits(options?: {
-  nowMs?: number;
-  maxAgeMs?: number;
-}): JsonValue | undefined {
-  const state = getCodexRateLimitCacheState();
-  if (state.value === undefined || state.updatedAtMs === undefined) {
-    return undefined;
-  }
-  const nowMs = options?.nowMs ?? Date.now();
-  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_CODEX_RATE_LIMIT_CACHE_MAX_AGE_MS;
-  if (maxAgeMs >= 0 && nowMs - state.updatedAtMs > maxAgeMs) {
-    return undefined;
-  }
-  return state.value;
+export function readCodexRateLimitsRevision(client: CodexAppServerClient): number {
+  return rateLimitsByClient.get(client)?.revision ?? 0;
 }
 
-/** Clears the process-global rate-limit cache for deterministic tests. */
-export function resetCodexRateLimitCacheForTests(): void {
-  const state = getCodexRateLimitCacheState();
-  state.value = undefined;
-  state.updatedAtMs = undefined;
+export function readRecentCodexRateLimits(
+  client: CodexAppServerClient,
+  maxAgeMs = DEFAULT_CODEX_RATE_LIMIT_CACHE_MAX_AGE_MS,
+): JsonValue | undefined {
+  const state = rateLimitsByClient.get(client);
+  if (!state) {
+    return undefined;
+  }
+  return maxAgeMs <= 0 || Date.now() - state.updatedAtMs >= maxAgeMs ? undefined : state.value;
+}
+
+function mergeRateLimitUpdate(current: JsonValue | undefined, update: JsonObject): JsonObject {
+  const currentEnvelope = isJsonObject(current) ? current : undefined;
+  const currentPrimary = readObjectField(currentEnvelope, "rateLimits");
+  const currentByLimitId = readObjectField(currentEnvelope, "rateLimitsByLimitId");
+  const limitId = readLimitId(update);
+  const currentPrimaryLimitId = currentPrimary ? readLimitId(currentPrimary) : undefined;
+  const currentForLimit =
+    readObjectField(currentByLimitId, limitId) ??
+    (currentPrimaryLimitId === limitId ? currentPrimary : undefined);
+  const merged: JsonObject = { ...update, limitId };
+  for (const key of SPARSE_ACCOUNT_METADATA_KEYS) {
+    const previous = currentForLimit?.[key] ?? currentPrimary?.[key];
+    if (merged[key] == null && previous != null) {
+      merged[key] = previous;
+    }
+  }
+  const nextPrimary =
+    !currentPrimary || currentPrimaryLimitId === limitId ? merged : currentPrimary;
+  let nextByLimitId: JsonObject | undefined;
+  if (currentByLimitId) {
+    nextByLimitId = { ...currentByLimitId, [limitId]: merged };
+  } else if (currentPrimary && currentPrimaryLimitId && currentPrimaryLimitId !== limitId) {
+    nextByLimitId = {
+      [currentPrimaryLimitId]: currentPrimary,
+      [limitId]: merged,
+    };
+  }
+  return {
+    ...currentEnvelope,
+    rateLimits: nextPrimary,
+    ...(nextByLimitId ? { rateLimitsByLimitId: nextByLimitId } : {}),
+  };
+}
+
+function hasCodexRateLimit(value: JsonValue): boolean {
+  if (!isJsonObject(value)) {
+    return false;
+  }
+  if (isJsonObject(value.rateLimits) && readLimitId(value.rateLimits) === "codex") {
+    return true;
+  }
+  if (!isJsonObject(value.rateLimitsByLimitId)) {
+    return false;
+  }
+  return Object.entries(value.rateLimitsByLimitId).some(([key, snapshot]) => {
+    const id =
+      isJsonObject(snapshot) && typeof snapshot.limitId === "string" ? snapshot.limitId.trim() : "";
+    return (id || key) === "codex";
+  });
+}
+
+function readLimitId(snapshot: JsonObject): string {
+  const value = snapshot.limitId;
+  return typeof value === "string" && value.trim() ? value.trim() : "codex";
+}
+
+function readObjectField(value: JsonObject | undefined, key: string): JsonObject | undefined {
+  return value && isJsonObject(value[key]) ? value[key] : undefined;
 }

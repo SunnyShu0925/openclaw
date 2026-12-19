@@ -43,7 +43,7 @@ openclaw plugins install @openclaw/zalouser
 }
 ```
 
-4. Restart the Gateway (or finish setup).
+4. Check `openclaw channels status --probe`; start the Gateway if it is offline. Config changes follow [hot reload](/gateway/configuration/hot-reload).
 5. DM access defaults to pairing; approve the pairing code on first contact.
 
 ## What it is
@@ -55,7 +55,7 @@ openclaw plugins install @openclaw/zalouser
 
 ## Naming
 
-Channel id is `zalouser` to make it explicit this automates a **personal Zalo user account** (unofficial). `zalo` is reserved for a potential future official Zalo API integration.
+Channel id is `zalouser` to make it explicit this automates a **personal Zalo user account** (unofficial). `zalo` is the separate [Zalo Bot API](/channels/zalo) integration.
 
 ## Finding IDs (directory)
 
@@ -65,10 +65,30 @@ openclaw directory peers list --channel zalouser --query "name"
 openclaw directory groups list --channel zalouser --query "work"
 ```
 
+Use `zalouser:<id>` or `user:<id>` for a direct chat. For a group, use `group:<id>` as listed by `directory groups list`. Zalo IDs alone do not show the chat kind.
+
+The Zalo User tool calls this destination `threadId`. It identifies the user or group. OpenClaw records it as the conversation ID and leaves the message thread unset.
+
 ## Limits
 
 - Outbound text is chunked to 2000 characters (Zalo client limit).
-- Streaming is not supported.
+- Canceling or replacing a send stops its later requests after preparation. Messages already submitted may still arrive, and previously reported message IDs remain recorded when a later chunk or audio step fails.
+- `channels.zalouser.mediaMaxMb` limits each inbound and outbound attachment in MiB. The selected channel account's `mediaMaxMb` overrides the root, then `agents.defaults.mediaMaxMb` supplies the fallback. Outbound images may be optimized; omitted limits preserve the shared loader defaults.
+- Inbound files, photos, and videos are downloaded from Zalo CDN hosts after sender and mention checks. If a download fails, the agent receives an attachment-unavailable notice with the original message.
+- Block streaming is off by default. Set `agents.defaults.blockStreamingDefault` to `"on"` to send completed reply blocks as separate messages; see [Streaming and chunking](/concepts/streaming).
+- Completed inbound message ids are retained for 30 days, bounded to the 1000 most recent entries per account.
+
+The optional `zalouser` tool selects a credential profile, not a channel account.
+Its image action uses the current delivery account's cap only when that account
+uses the selected profile. Otherwise it uses the channel root and agent fallback;
+it does not search other accounts that happen to share the profile. Profile
+selection and the tool's literal `default` profile remain unchanged.
+
+## Inbound durability
+
+OpenClaw stores each raw `zca-js` message callback before processing it. Pending messages resume from the account queue after a Gateway restart, and processing stays serialized per direct chat or group.
+
+The `zca-js` socket listener does not expose a delivery acknowledgement or automatically replay old messages after reconnect. The durable queue therefore protects the local crash window after a callback reaches OpenClaw; it cannot recover a message the socket never delivered. Replay tombstones are mostly a safeguard against a repeated callback with the same Zalo message id.
 
 ## Access control (DMs)
 
@@ -152,9 +172,10 @@ Accounts map to `zalouser` profiles in OpenClaw state. Example:
   channels: {
     zalouser: {
       enabled: true,
-      defaultAccount: "default",
+      groupPolicy: "allowlist",
+      defaultAccount: "work",
       accounts: {
-        work: { enabled: true, profile: "work" },
+        work: { enabled: true, profile: "work", groupPolicy: "allowlist" },
       },
     },
   },
@@ -202,10 +223,14 @@ For multi-account setups, prefer setting `profile` on each account in config so 
 
 - Remove any external `zca` process assumptions; the channel now runs fully in-process via `zca-js`, with no external CLI binary.
 
+**DM history is missing after an upgrade:**
+
+- Run `openclaw doctor --fix` to repair supported legacy DM session keys. Doctor checks every configured agent, including named agents, and preserves genuine group sessions.
+
 ## Related
 
 - [Channels Overview](/channels) - all supported channels
 - [Pairing](/channels/pairing) - DM authentication and pairing flow
 - [Groups](/channels/groups) - group chat behavior and mention gating
-- [Channel Routing](/channels/channel-routing) - session routing for messages
+- [Channel routing](/channels/channel-routing) - session routing for messages
 - [Security](/gateway/security) - access model and hardening

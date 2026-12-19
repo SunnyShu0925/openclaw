@@ -1,104 +1,156 @@
-// Gateway live chat projector.
-// Converts streaming assistant events into display-safe live chat text.
-import { stripInternalRuntimeContext } from "../agents/internal-runtime-context.js";
+import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import {
-  SILENT_REPLY_TOKEN,
-  startsWithSilentToken,
-  stripLeadingSilentToken,
-} from "../auto-reply/tokens.js";
+  INTERNAL_RUNTIME_CONTEXT_BEGIN,
+  INTERNAL_RUNTIME_CONTEXT_END,
+  stripInternalRuntimeContext,
+} from "../agents/internal-runtime-context.js";
+import { splitTrailingDirective } from "../auto-reply/reply/streaming-directives.js";
+import { isRelativeAssistantMediaReference, splitMediaOutput } from "../media/parse-output.js";
 import { resolveAssistantEventPhase } from "../shared/chat-message-content.js";
-import { stripInlineDirectiveTagsForDisplay } from "../utils/directive-tags.js";
 import {
-  isSuppressedControlReplyLeadFragment,
-  isSuppressedControlReplyText,
-} from "./control-reply-text.js";
+  createConditionalTextProjector,
+  createTextProjection,
+  type TextFilter,
+  type TextProjection,
+} from "../shared/text/text-projection.js";
+import {
+  inlineDirectiveDisplayTextFilter,
+  stripInlineDirectiveTagsForDisplay,
+} from "../utils/directive-tags.js";
+import type { AssistantTextSnapshot } from "./agent-event-assistant-text.js";
+import { stripAssistantMediaDirectivesForDisplay } from "./chat-display-projection.helpers.js";
 
 export const MAX_LIVE_CHAT_BUFFER_CHARS = 500_000;
 
-/** Normalizes assistant event payloads that contain a snapshot, a delta, or both. */
-export function resolveAssistantLiveChatInput(
-  data: unknown,
-): { text: string; delta: string } | undefined {
-  if (!data || typeof data !== "object") {
-    return undefined;
-  }
-  const record = data as { text?: unknown; delta?: unknown };
-  if (typeof record.text !== "string" && typeof record.delta !== "string") {
-    return undefined;
-  }
-  return {
-    text: typeof record.text === "string" ? record.text : "",
-    delta: typeof record.delta === "string" ? record.delta : "",
-  };
-}
-
-function capLiveAssistantBuffer(text: string): string {
+export function capLiveAssistantText(snapshot: AssistantTextSnapshot): string {
+  const { text, scope } = snapshot;
   if (text.length <= MAX_LIVE_CHAT_BUFFER_CHARS) {
     return text;
   }
-  return text.slice(-MAX_LIVE_CHAT_BUFFER_CHARS);
+  const capped = sliceUtf16Safe(text, -MAX_LIVE_CHAT_BUFFER_CHARS);
+  if (scope) {
+    const retired = text.length - capped.length;
+    const retiredAfterPrefix = Math.max(0, retired - scope.prefix.length);
+    scope.boundaryNewlines =
+      retiredAfterPrefix > scope.separatorLength
+        ? 0
+        : Math.max(0, scope.boundaryNewlines - retiredAfterPrefix);
+    scope.separatorLength = Math.max(0, scope.separatorLength - retiredAfterPrefix);
+    scope.prefix = sliceUtf16Safe(scope.prefix, retired);
+  }
+  return capped;
 }
 
-/** Merges assistant full-text and delta events into a capped live buffer. */
-export function resolveMergedAssistantText(params: {
-  previousText: string;
-  nextText: string;
-  nextDelta: string;
-}): string {
-  const { previousText, nextText, nextDelta } = params;
-  if (nextText && previousText) {
-    if (nextText.startsWith(previousText) && nextText.length > previousText.length) {
-      return capLiveAssistantBuffer(nextText);
-    }
-    if (previousText.startsWith(nextText) && !nextDelta) {
-      return capLiveAssistantBuffer(previousText);
-    }
-  }
-  if (nextDelta) {
-    return capLiveAssistantBuffer(previousText + nextDelta);
-  }
-  if (nextText) {
-    return capLiveAssistantBuffer(nextText);
-  }
-  return capLiveAssistantBuffer(previousText);
+export function normalizeLiveAssistantBufferedText(
+  text: string,
+  options?: {
+    final?: boolean;
+    managedMediaUrls?: readonly string[];
+  },
+): string {
+  const normalized = stripInternalRuntimeContext(stripInlineDirectiveTagsForDisplay(text).text);
+  return stripAssistantMediaDirectivesForDisplay(
+    options?.final ? normalized : stripPendingLiveAssistantTail(normalized),
+    options?.managedMediaUrls ?? [],
+  );
 }
 
-/** Removes runtime-only context/directive tags from the merged live assistant buffer. */
-export function normalizeLiveAssistantBufferedText(text: string): string {
-  return stripInternalRuntimeContext(stripInlineDirectiveTagsForDisplay(text).text);
+function stripPendingLiveAssistantTail(text: string): string {
+  const trailing = splitTrailingDirective(text);
+  const parsedTail = trailing.tail
+    ? splitMediaOutput(trailing.tail, {
+        extractAudioDirectives: false,
+      })
+    : undefined;
+  return parsedTail?.mediaUrls?.length &&
+    parsedTail.mediaUrls.every((url) => !isRelativeAssistantMediaReference(url))
+    ? text
+    : trailing.text;
 }
 
-/** Projects buffered assistant text into display text or a suppressed/pending state. */
-export function projectLiveAssistantBufferedText(
-  rawText: string,
-  options?: { suppressLeadFragments?: boolean },
-): {
+const pendingLiveAssistantTailFilter: TextFilter = {
+  transform: stripPendingLiveAssistantTail,
+  create: () => {
+    let previousChar = "";
+    let openBrackets = false;
+    let possibleMediaLine = true;
+    let mediaPrefixLength = 0;
+    return createConditionalTextProjector(stripPendingLiveAssistantTail, (input) => {
+      for (const char of input.delta ?? input.text) {
+        if (previousChar === "[" && char === "[") {
+          openBrackets = true;
+        } else if (previousChar === "]" && char === "]") {
+          openBrackets = false;
+        }
+        previousChar = char;
+        if (char === "\n") {
+          possibleMediaLine = true;
+          mediaPrefixLength = 0;
+        } else if (possibleMediaLine && mediaPrefixLength < 5) {
+          if (mediaPrefixLength === 0 && /\s/u.test(char)) {
+            continue;
+          }
+          possibleMediaLine = char.toUpperCase() === "MEDIA"[mediaPrefixLength];
+          if (possibleMediaLine) {
+            mediaPrefixLength += 1;
+          }
+        }
+      }
+      return openBrackets || previousChar === "[" || (possibleMediaLine && mediaPrefixLength > 0);
+    });
+  },
+};
+
+export function createLiveAssistantTextProjection(options?: {
+  managedMediaUrls?: readonly string[];
+  final?: boolean;
+}) {
+  const managedMediaUrls = [...(options?.managedMediaUrls ?? [])];
+  const projection = createTextProjection([
+    inlineDirectiveDisplayTextFilter,
+    {
+      activationTokens: [
+        INTERNAL_RUNTIME_CONTEXT_BEGIN,
+        INTERNAL_RUNTIME_CONTEXT_END,
+        "runtime-generated",
+      ],
+      transform: stripInternalRuntimeContext,
+    },
+    ...(options?.final ? [] : [pendingLiveAssistantTailFilter]),
+    ...(managedMediaUrls.length
+      ? [
+          {
+            activationTokens: ["MEDIA:"],
+            transform: (text: string) =>
+              stripAssistantMediaDirectivesForDisplay(text, managedMediaUrls),
+          },
+        ]
+      : []),
+  ]);
+  const present = (result: TextProjection, replace = false) => {
+    return {
+      text: result.text,
+      suppress: !result.text,
+      delta: replace ? null : result.delta,
+    };
+  };
+  return {
+    get source() {
+      return projection.source;
+    },
+    append: (delta: string, preparedSource?: string) =>
+      present(projection.append(delta, preparedSource)),
+    replace: (text: string) => present(projection.replace(text), true),
+  };
+}
+
+export function projectLiveAssistantBufferedText(rawText: string): {
   text: string;
   suppress: boolean;
-  pendingLeadFragment: boolean;
 } {
-  if (!rawText) {
-    return { text: "", suppress: true, pendingLeadFragment: false };
-  }
-  if (isSuppressedControlReplyText(rawText)) {
-    return { text: "", suppress: true, pendingLeadFragment: false };
-  }
-  if (options?.suppressLeadFragments !== false && isSuppressedControlReplyLeadFragment(rawText)) {
-    return { text: rawText, suppress: true, pendingLeadFragment: true };
-  }
-  const text = startsWithSilentToken(rawText, SILENT_REPLY_TOKEN)
-    ? stripLeadingSilentToken(rawText, SILENT_REPLY_TOKEN)
-    : rawText;
-  if (!text || isSuppressedControlReplyText(text)) {
-    return { text: "", suppress: true, pendingLeadFragment: false };
-  }
-  if (options?.suppressLeadFragments !== false && isSuppressedControlReplyLeadFragment(text)) {
-    return { text, suppress: true, pendingLeadFragment: true };
-  }
-  return { text, suppress: false, pendingLeadFragment: false };
+  return { text: rawText, suppress: !rawText };
 }
 
-/** Returns true when an assistant event phase should not appear in live chat. */
 export function shouldSuppressAssistantEventForLiveChat(data: unknown): boolean {
   return resolveAssistantEventPhase(data) === "commentary";
 }

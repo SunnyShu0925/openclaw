@@ -1,9 +1,9 @@
-// Env log level helpers normalize log level values from environment variables.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { writeConsoleDiagnosticWarning } from "./json-console-line.js";
 import { ALLOWED_LOG_LEVELS, type LogLevel, tryParseLogLevel } from "./levels.js";
+import { redactToolPayloadText } from "./redact.js";
 import { loggingState } from "./state.js";
 
-/** Resolves OPENCLAW_LOG_LEVEL once per value, warning only when the invalid value changes. */
 export function resolveEnvLogLevelOverride(): LogLevel | undefined {
   const trimmed = normalizeOptionalString(process.env.OPENCLAW_LOG_LEVEL) ?? "";
   if (!trimmed) {
@@ -17,9 +17,8 @@ export function resolveEnvLogLevelOverride(): LogLevel | undefined {
   }
   if (loggingState.invalidEnvLogLevelValue !== trimmed) {
     loggingState.invalidEnvLogLevelValue = trimmed;
-    process.stderr.write(
-      `[openclaw] Ignoring invalid OPENCLAW_LOG_LEVEL="${trimmed}" (allowed: ${ALLOWED_LOG_LEVELS.join("|")}).\n`,
-    );
+    const message = `[openclaw] Ignoring invalid OPENCLAW_LOG_LEVEL="${redactToolPayloadText(trimmed)}" (allowed: ${ALLOWED_LOG_LEVELS.join("|")}).`;
+    writeConsoleDiagnosticWarning(message);
   }
   return undefined;
 }

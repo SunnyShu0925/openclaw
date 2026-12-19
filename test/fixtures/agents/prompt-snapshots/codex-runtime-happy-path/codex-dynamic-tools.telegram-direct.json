@@ -1,24 +1,44 @@
 [
   {
-    "description": "Send/delete/manage channel messages. Supports actions: send.",
+    "description": "List configured agent ids with name/model/runtime metadata, allowed as `sessions_spawn(runtime:\"subagent\")` targets.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "name": "agents_list",
+    "type": "function"
+  },
+  {
+    "description": "Send/manage channel messages. Supports actions: react, send.",
     "inputSchema": {
       "properties": {
         "accountId": {
           "type": "string"
         },
         "action": {
-          "enum": ["send"],
+          "description": "Select one action. For action=\"send\", provide message or another send payload; fields for other actions do not count as send content.",
+          "enum": [
+            "react",
+            "send"
+          ],
           "type": "string"
         },
         "asDocument": {
           "description": "Alias for forceDocument.",
           "type": "boolean"
         },
+        "asVideoNote": {
+          "description": "Send one video attachment as a round Telegram video note. Captions are delivered separately.",
+          "type": "boolean"
+        },
         "asVoice": {
+          "description": "Send audio as a voice note; combines with voiceText.",
           "type": "boolean"
         },
         "attachments": {
-          "description": "Structured attachments; each entry uses media.",
+          "description": "Attachments; each uses media.",
           "items": {
             "properties": {
               "media": {
@@ -31,7 +51,12 @@
                 "type": "string"
               },
               "type": {
-                "enum": ["image", "audio", "video", "file"],
+                "enum": [
+                  "image",
+                  "audio",
+                  "video",
+                  "file"
+                ],
                 "type": "string"
               }
             },
@@ -40,7 +65,7 @@
           "type": "array"
         },
         "buffer": {
-          "description": "Base64 attachment payload; data URL ok.",
+          "description": "Base64/data-URL attachment.",
           "type": "string"
         },
         "caption": {
@@ -52,6 +77,36 @@
         "contentType": {
           "type": "string"
         },
+        "delivery": {
+          "description": "Delivery prefs; pin when supported.",
+          "properties": {
+            "pin": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "notify": {
+                      "type": "boolean"
+                    },
+                    "required": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "enabled"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
         "dryRun": {
           "type": "boolean"
         },
@@ -60,41 +115,453 @@
           "type": "string"
         },
         "effectId": {
-          "description": "Effect id/name for sendWithEffect.",
+          "description": "Numeric Telegram message effect id; private chats only.",
+          "type": "string"
+        },
+        "emoji": {
+          "description": "Telegram reaction emoji: use a supported Unicode reaction, or pass the numeric custom_emoji_id identifier returned by action:\"emoji-list\" directly as emoji. Use action:\"emoji-list\" to inspect reactions allowed in the current chat; arbitrary Unicode may be rejected by Telegram.",
           "type": "string"
         },
         "filename": {
           "type": "string"
         },
+        "final": {
+          "description": "Source sends: false for progress, true when complete. A solo send is normally final; a direct embedded send with a non-message tool is progress if omitted. For react, use true when it is the whole reply, false or omit otherwise. A confirmed final reply ends the turn.",
+          "type": "boolean"
+        },
         "forceDocument": {
-          "description": "Send image/GIF/video as document; avoids compression.",
+          "description": "Send media as document; no compression.",
           "type": "boolean"
         },
-        "gatewayToken": {
+        "groupId": {
           "type": "string"
         },
-        "gatewayUrl": {
-          "type": "string"
-        },
-        "gifPlayback": {
-          "type": "boolean"
+        "location": {
+          "description": "Standalone Telegram location. Coordinates send a pin; name plus address sends a venue. Do not combine with message or media.",
+          "properties": {
+            "accuracy": {
+              "description": "Pin uncertainty radius in meters.",
+              "maximum": 1500,
+              "minimum": 0,
+              "type": "number"
+            },
+            "address": {
+              "description": "Venue address; requires name.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "latitude": {
+              "maximum": 90,
+              "minimum": -90,
+              "type": "number"
+            },
+            "longitude": {
+              "maximum": 180,
+              "minimum": -180,
+              "type": "number"
+            },
+            "name": {
+              "description": "Venue name; requires address.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "latitude",
+            "longitude"
+          ],
+          "type": "object"
         },
         "media": {
           "description": "Media URL/path. data: use buffer.",
           "type": "string"
         },
         "message": {
+          "description": "Text for action=\"send\". A send needs message or another send payload such as media, attachments, or presentation.",
+          "type": "string"
+        },
+        "message_id": {
+          "description": "snake_case alias of messageId; same defaults.",
+          "type": "string"
+        },
+        "messageId": {
+          "description": "Target read/react/edit/delete/pin/unpin id; reactions default current inbound.",
           "type": "string"
         },
         "mimeType": {
           "type": "string"
         },
+        "pollAnonymous": {
+          "description": "Send a display-only anonymous poll. Anonymous votes do not create agent turns. This is the default unless pollPublic is true.",
+          "type": "boolean"
+        },
+        "pollDurationSeconds": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pollPublic": {
+          "description": "Send a public poll whose votes route into the originating agent conversation. Voter identities are visible.",
+          "type": "boolean"
+        },
+        "presentation": {
+          "description": "Rich text/chart/table/button/select/context; unsupported degrades to text.",
+          "properties": {
+            "blocks": {
+              "items": {
+                "properties": {
+                  "buttons": {
+                    "items": {
+                      "properties": {
+                        "action": {
+                          "anyOf": [
+                            {
+                              "properties": {
+                                "command": {
+                                  "type": "string"
+                                },
+                                "type": {
+                                  "const": "command",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "command"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "properties": {
+                                "type": {
+                                  "const": "callback",
+                                  "type": "string"
+                                },
+                                "value": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "value"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "properties": {
+                                "type": {
+                                  "const": "url",
+                                  "type": "string"
+                                },
+                                "url": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "url"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "properties": {
+                                "type": {
+                                  "const": "web-app",
+                                  "type": "string"
+                                },
+                                "url": {
+                                  "type": "string"
+                                },
+                                "widgetId": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "url"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "properties": {
+                                "type": {
+                                  "const": "web-app",
+                                  "type": "string"
+                                },
+                                "url": {
+                                  "type": "string"
+                                },
+                                "widgetId": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "widgetId"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "disabled": {
+                          "type": "boolean"
+                        },
+                        "label": {
+                          "type": "string"
+                        },
+                        "reusable": {
+                          "type": "boolean"
+                        },
+                        "style": {
+                          "enum": [
+                            "primary",
+                            "secondary",
+                            "success",
+                            "danger"
+                          ],
+                          "type": "string"
+                        },
+                        "url": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "string"
+                        },
+                        "web_app": {
+                          "properties": {
+                            "url": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "url"
+                          ],
+                          "type": "object"
+                        },
+                        "webApp": {
+                          "properties": {
+                            "url": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "url"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "label"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "caption": {
+                    "type": "string"
+                  },
+                  "categories": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "chartType": {
+                    "enum": [
+                      "pie",
+                      "bar",
+                      "area",
+                      "line"
+                    ],
+                    "type": "string"
+                  },
+                  "headers": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "options": {
+                    "items": {
+                      "properties": {
+                        "action": {
+                          "anyOf": [
+                            {
+                              "properties": {
+                                "command": {
+                                  "type": "string"
+                                },
+                                "type": {
+                                  "const": "command",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "command"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "properties": {
+                                "type": {
+                                  "const": "callback",
+                                  "type": "string"
+                                },
+                                "value": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "value"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "label": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "label"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "placeholder": {
+                    "type": "string"
+                  },
+                  "rowHeaderColumnIndex": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "rows": {
+                    "items": {
+                      "items": {
+                        "type": [
+                          "string",
+                          "number"
+                        ]
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "segments": {
+                    "items": {
+                      "properties": {
+                        "label": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "value"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "series": {
+                    "items": {
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "values": {
+                          "items": {
+                            "type": "number"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "values"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "text",
+                      "context",
+                      "divider",
+                      "buttons",
+                      "select",
+                      "chart",
+                      "table"
+                    ],
+                    "type": "string"
+                  },
+                  "xLabel": {
+                    "type": "string"
+                  },
+                  "yLabel": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            },
+            "tone": {
+              "enum": [
+                "info",
+                "success",
+                "warning",
+                "danger",
+                "neutral"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "blocks"
+          ],
+          "type": "object"
+        },
         "quoteText": {
           "description": "Telegram reply quote text.",
           "type": "string"
         },
+        "remove": {
+          "type": "boolean"
+        },
         "replyTo": {
           "type": "string"
+        },
+        "run": {
+          "description": "Text send to another existing conversation only: also start its session with this text; the answer posts there. Needs sessions_send.",
+          "type": "boolean"
         },
         "silent": {
           "type": "boolean"
@@ -116,31 +583,45 @@
         "timeoutMs": {
           "minimum": 1,
           "type": "integer"
+        },
+        "track_tool_calls": {
+          "description": "snake_case alias of trackToolCalls.",
+          "type": "boolean"
+        },
+        "trackToolCalls": {
+          "description": "Use the reacted message for this turn's status reaction lifecycle.",
+          "type": "boolean"
+        },
+        "voiceId": {
+          "description": "Per-send speech voice override.",
+          "type": "string"
+        },
+        "voiceProvider": {
+          "description": "Per-send speech provider override.",
+          "type": "string"
+        },
+        "voiceText": {
+          "description": "Text to synthesize; message remains visible.",
+          "type": "string"
         }
       },
-      "required": ["action"],
+      "required": [
+        "action"
+      ],
       "type": "object"
     },
     "name": "message",
     "type": "function"
   },
   {
-    "description": "List agent ids allowed for `sessions_spawn runtime=\"subagent\"`.",
-    "inputSchema": {
-      "properties": {},
-      "type": "object"
-    },
-    "name": "agents_list",
-    "type": "function"
-  },
-  {
-    "description": "Spawn clean child session; default `runtime=\"subagent\"`. `mode=\"run\"` one-shot background work. Subagents inherit parent workspace. Native subagents get task in first visible `[Subagent Task]` message. Native only: `context=\"fork\"` only when child needs current transcript; else omit or `isolated`. Use for fresh child-session work. Delegate sidecar/parallel tasks: batch file reads, multi-step searches, data collection. Avoid delegating quick lookups or single-file reads unless policy prefers delegation. After spawning, do non-overlapping work while run-mode results return.",
+    "description": "Spawn child session; default `runtime=\"subagent\"`. `mode=\"run\"` one-shot background. `agentId` targets a configured agent (see agents_list); `model` overrides its model; `cleanup` delete|keep hidden child session; `sandbox` inherit|require. Execute work directly by default. Delegate a bounded task only when you lack the tool or when parallel execution or an independent review clearly helps. Keep dependent steps you can run yourself. Once delegation is appropriate, use a hidden subagent unless the user needs to revisit or steer deliberately supervised child work. This includes substantial, bounded API/service investigations that can be handed off with the needed context and capabilities. For hidden subagents, omit `visible` or set it false, and report results through the parent. Native hidden or visible children support `worktree=true` with optional `projectId`, `worktreeName`, and `worktreeBaseRef`. Hidden `projectId` requires `worktree=true`; name/base always require it. Preparation is asynchronous; the first turn waits for the managed checkout. Hidden `cleanup=delete` uses session snapshot/removal; `keep` retains it. ACP does not support managed-worktree parameters. `group`, `projectGitUrl`, cloud profiles, and paired devices require `visible=true`. `visible=true`: durable visible supervised child session. Use when the user needs to revisit or steer delegated child work; an explicit request for a new independent session is not child delegation. Shows in web UI sidebar; works without UI: announcing runs report back, progress checkable. `group` places it in a custom sidebar group (a new name creates the group); omission or an empty string leaves it ungrouped. Subagent only; omit `mode` (`mode=\"run\"` is also accepted), `thread`, `thinking`, and `lightContext`; `attachments=[]` and omitted/blank `attachAs.mountPath` are accepted, but nonempty attachment staging is unsupported; inherits the caller tool-policy ceiling except for configured deny-only `delegateToolsTo` grants (not tool arguments); select a registered project with `projectId` or a managed GitHub clone with `projectGitUrl` (mutually exclusive with each other and `cwd`); may check out a git worktree via `worktree`/`worktreeName`/`worktreeBaseRef`. When its accepted result includes `sessionUrl`, channel acknowledgements put the session URL on the first line and `Owner: <label>` on the second line. Omit `placement` or use `{kind:\"local\"}` for local execution. `{kind:\"profile\",profileId,os?,machineClass?}` selects a configured cloud profile; `{kind:\"device\",deviceId}` selects one paired device by node ID. Both require `visible=true` and `worktree=true`. Placement creates first, dispatches, then starts the task; an unavailable or incompatible target fails, retains the child for inspection, and never falls back locally. Session listing/addressing obeys `tools.sessions.visibility` (all: all sessions, cross-agent per tools.agentToAgent).  Inherits parent workspace. Native task arrives in the child's initial `[Subagent Task]` message. Native: explicit context=\"isolated\" starts clean; context=\"fork\" copies requester transcript and requires the same agent. Omitted context is isolated. A PR/report, long runtime, or isolated worktree alone does not justify a sidebar session. A request for a subagent does not request a separate session. No spawn for quick lookup/single read. Check spawns via `subagents`/`sessions_history`. Brief each child with objective, output, write scope, and verification. taskName is a stable handle; label is for UI. Synthesize child outputs. Follow the receipt's accepted completion mode: collectors require explicit collection, not completion events; announcing children use sessions_yield when available, otherwise runtime completion events. Never loop-poll subagents list or sessions_list; check status only on demand, debug, or intervention. After spawn, do non-overlap work; follow the receipt's completion mode. When diagnosing a missing result from an announcing child, use `subagents` to inspect execution and delivery status. Recover existing results or follow up within the still-authorized task; respect intentional cancellation and never loop-poll.",
     "inputSchema": {
       "properties": {
         "agentId": {
           "type": "string"
         },
         "attachAs": {
+          "description": "Attachment mount hint; visible=true accepts only an omitted or blank mountPath.",
           "properties": {
             "mountPath": {
               "type": "string"
@@ -149,13 +630,17 @@
           "type": "object"
         },
         "attachments": {
+          "description": "Inline snapshots; visible=true accepts only an empty array.",
           "items": {
             "properties": {
               "content": {
                 "type": "string"
               },
               "encoding": {
-                "enum": ["utf8", "base64"],
+                "enum": [
+                  "utf8",
+                  "base64"
+                ],
                 "type": "string"
               },
               "mimeType": {
@@ -165,74 +650,233 @@
                 "type": "string"
               }
             },
-            "required": ["name", "content"],
+            "required": [
+              "name",
+              "content"
+            ],
             "type": "object"
           },
           "maxItems": 50,
           "type": "array"
         },
+        "blind": {
+          "description": "Blind trial: child prompt omits its model, session ids and workspace path. Hidden subagent, context=\"isolated\".",
+          "type": "boolean"
+        },
         "cleanup": {
-          "enum": ["delete", "keep"],
+          "description": "Hidden session cleanup; delete snapshots and removes its managed worktree through session cleanup. visible=true always keeps the session.",
+          "enum": [
+            "delete",
+            "keep"
+          ],
+          "type": "string"
+        },
+        "completionTarget": {
+          "description": "parent: return substantive results in a private requester turn; no automatic channel delivery. After sessions_yield, the parent must receive the internal result even when no external reply is needed. For external replies only, exactly NO_REPLY as the entire final answer stays silent; a literal leading NO_REPLY newline suppresses that line only. NO_REPLY discards anything written this turn that was not sent, so send confirmations before ending silently. Native hidden run only; unavailable with ACP, collect, visible, thread, session mode, or expectsCompletionMessage=false.",
+          "enum": [
+            "parent"
+          ],
           "type": "string"
         },
         "context": {
-          "description": "Native context. Omit/\"isolated\" for clean child; \"fork\" only when child needs requester transcript.",
-          "enum": ["isolated", "fork"],
+          "description": "Native: explicit context=\"isolated\" starts clean; context=\"fork\" copies requester transcript and requires the same agent. Omitted context is isolated.",
+          "enum": [
+            "isolated",
+            "fork"
+          ],
           "type": "string"
         },
         "cwd": {
+          "description": "Child working directory. File tools resolve relative paths against cwd. With configuration-only containment, cwd also binds their workspace root. With an explicit restricted permission mode, a hidden native child keeps its inherited recorded root; changing cwd cannot widen it. Required roots, sender restrictions, and sandbox boundaries still apply. Visible paths outside configured agent workspaces require operator.admin. Mutually exclusive with projectId/projectGitUrl. With no source selector and worktree=true: inherit the same-agent parent managed repository; otherwise use the target agent workspace.",
+          "type": "string"
+        },
+        "cyberAccessProgram": {
+          "description": "Child OpenAI cyber Access (Blue=daybreak_blue, Red=daybreak_red). Omit: same-agent, same-model child keeps requester Access. Child run fails if its account/model lacks the program. Subagent only.",
+          "enum": [
+            "standard",
+            "daybreak_blue",
+            "daybreak_red"
+          ],
+          "type": "string"
+        },
+        "expectsCompletionMessage": {
+          "description": "false: fire-and-forget; requester gets no completion handoff when the child finishes.",
+          "type": "boolean"
+        },
+        "fastMode": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "const": "auto",
+              "type": "string"
+            },
+            {
+              "const": "ultrafast",
+              "type": "string"
+            }
+          ]
+        },
+        "group": {
+          "description": "Custom sidebar group; requires visible=true when nonempty. A new name creates the group. Omit or pass an empty string to leave it ungrouped.",
           "type": "string"
         },
         "label": {
+          "description": "Short task title shown in UI lists; name the work, not the agent.",
           "type": "string"
         },
         "lightContext": {
-          "description": "Light bootstrap context; runtime=\"subagent\" only.",
+          "description": "Light bootstrap; subagent only; unavailable with visible=true.",
           "type": "boolean"
         },
         "mode": {
-          "enum": ["run"],
+          "description": "\"run\" one-shot. Visible sessions accept omitted/default \"run\" and remain persistent.",
+          "enum": [
+            "run"
+          ],
           "type": "string"
         },
         "model": {
           "type": "string"
         },
-        "runtime": {
-          "enum": ["subagent"],
+        "placement": {
+          "~optional": true,
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "local",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "profile",
+                  "type": "string"
+                },
+                "machineClass": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "os": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "profileId": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "pattern": "^\\S(?:.*\\S)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "profileId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "deviceId": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "pattern": "^\\S(?:.*\\S)?$",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "device",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "deviceId"
+              ],
+              "type": "object"
+            }
+          ],
+          "description": "Execution placement: omitted or {kind: \"local\"} uses local execution for native and ACP runs. {kind: \"profile\", profileId, os?, machineClass?} selects a configured cloud profile; {kind: \"device\", deviceId} selects one paired device by its node ID. Both require visible=true and worktree=true. Never supply placeholder selectors. Omitted cloud selectors use profile defaults; the first task starts only after dispatch, and an unavailable or incompatible device fails without running elsewhere."
+        },
+        "projectGitUrl": {
+          "description": "GitHub HTTPS or git@github.com repository URL for a visible session's managed clone; mutually exclusive with projectId and cwd. Local paths and file URLs are not accepted.",
+          "maxLength": 2048,
           "type": "string"
         },
+        "projectId": {
+          "description": "Registered project for a native subagent; hidden children require worktree=true. Mutually exclusive with projectGitUrl and cwd.",
+          "type": "string"
+        },
+        "runtime": {
+          "description": "Runtime; visible=true and managed worktrees require \"subagent\".",
+          "enum": [
+            "subagent"
+          ],
+          "type": "string"
+        },
+        "runTimeoutSeconds": {
+          "description": "Child run timeout in seconds; overrides the configured subagent default and is preserved on native continuations. Zero disables the timeout; requester wake turns use their own budget.",
+          "minimum": 0,
+          "type": "integer"
+        },
         "sandbox": {
-          "enum": ["inherit", "require"],
+          "description": "\"inherit\" parent sandbox policy; \"require\" fails unless child is sandboxed.",
+          "enum": [
+            "inherit",
+            "require"
+          ],
           "type": "string"
         },
         "task": {
           "type": "string"
         },
         "taskName": {
-          "description": "Stable alias for later targeting; lowercase letters/digits/underscores/hyphens, starts letter.",
+          "description": "Stable later-target alias; starts lowercase letter; then lowercase/digit/_/-.",
           "type": "string"
         },
         "thinking": {
+          "description": "Thinking override.",
+          "type": "string"
+        },
+        "user": {
+          "description": "An admitted participant's requester_profile.id. Omit to use the turn's original requester; selection does not establish human intent or approval.",
+          "type": "string"
+        },
+        "visible": {
+          "description": "Persistent sidebar session only when the user requests a separate session or needs to revisit and steer it independently. Internal QA/coding/review/test workers: omit or false. Subagent runtime only; default run mode and empty attachments accepted; no thread/lightContext or attachment staging.",
+          "type": "boolean"
+        },
+        "worktree": {
+          "description": "Managed checkout for hidden or visible runtime=\"subagent\"; first turn waits for preparation. ACP unsupported.",
+          "type": "boolean"
+        },
+        "worktreeBaseRef": {
+          "description": "Managed worktree base ref; requires worktree=true.",
+          "type": "string"
+        },
+        "worktreeName": {
+          "description": "Managed worktree lowercase slug, 1–64 letters/digits/hyphens, starting with a letter or digit. Do not include a branch prefix such as codex/; OpenClaw supplies openclaw/. Requires worktree=true.",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
           "type": "string"
         }
       },
-      "required": ["task"],
+      "required": [
+        "task"
+      ],
       "type": "object"
     },
     "name": "sessions_spawn",
-    "type": "function"
-  },
-  {
-    "description": "End current turn. Use after spawning subagents; results arrive as next message.",
-    "inputSchema": {
-      "properties": {
-        "message": {
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
-    "name": "sessions_yield",
     "type": "function"
   },
   {
@@ -241,463 +885,96 @@
     "tools": [
       {
         "deferLoading": true,
-        "description": "Discover/control paired nodes: status, describe, pairing, notify, camera/photos/screen/location/notifications/invoke. Use file_fetch for files.",
-        "inputSchema": {
-          "properties": {
-            "action": {
-              "enum": [
-                "status",
-                "describe",
-                "pending",
-                "approve",
-                "reject",
-                "notify",
-                "camera_snap",
-                "camera_list",
-                "camera_clip",
-                "photos_latest",
-                "screen_record",
-                "screen_snapshot",
-                "location_get",
-                "notifications_list",
-                "notifications_action",
-                "device_status",
-                "device_info",
-                "device_permissions",
-                "device_health",
-                "invoke"
-              ],
-              "type": "string"
-            },
-            "body": {
-              "type": "string"
-            },
-            "delayMs": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "delivery": {
-              "enum": ["system", "overlay", "auto"],
-              "type": "string"
-            },
-            "desiredAccuracy": {
-              "enum": ["coarse", "balanced", "precise"],
-              "type": "string"
-            },
-            "deviceId": {
-              "type": "string"
-            },
-            "duration": {
-              "type": "string"
-            },
-            "durationMs": {
-              "maximum": 300000,
-              "minimum": 1,
-              "type": "integer"
-            },
-            "facing": {
-              "description": "camera_snap: front/back/both; camera_clip: front/back only.",
-              "enum": ["front", "back", "both"],
-              "type": "string"
-            },
-            "fps": {
-              "exclusiveMinimum": 0,
-              "type": "number"
-            },
-            "gatewayToken": {
-              "type": "string"
-            },
-            "gatewayUrl": {
-              "type": "string"
-            },
-            "includeAudio": {
-              "type": "boolean"
-            },
-            "invokeCommand": {
-              "type": "string"
-            },
-            "invokeParamsJson": {
-              "type": "string"
-            },
-            "invokeTimeoutMs": {
-              "minimum": 1,
-              "type": "integer"
-            },
-            "limit": {
-              "maximum": 20,
-              "minimum": 1,
-              "type": "integer"
-            },
-            "locationTimeoutMs": {
-              "minimum": 1,
-              "type": "integer"
-            },
-            "maxAgeMs": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "maxWidth": {
-              "minimum": 1,
-              "type": "integer"
-            },
-            "node": {
-              "type": "string"
-            },
-            "notificationAction": {
-              "enum": ["open", "dismiss", "reply"],
-              "type": "string"
-            },
-            "notificationKey": {
-              "type": "string"
-            },
-            "notificationReplyText": {
-              "type": "string"
-            },
-            "outPath": {
-              "type": "string"
-            },
-            "priority": {
-              "enum": ["passive", "active", "timeSensitive"],
-              "type": "string"
-            },
-            "quality": {
-              "maximum": 1,
-              "minimum": 0,
-              "type": "number"
-            },
-            "requestId": {
-              "type": "string"
-            },
-            "screenIndex": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "sound": {
-              "type": "string"
-            },
-            "timeoutMs": {
-              "minimum": 1,
-              "type": "integer"
-            },
-            "title": {
-              "type": "string"
-            }
-          },
-          "required": ["action"],
-          "type": "object"
-        },
-        "name": "nodes",
-        "type": "function"
-      },
-      {
-        "deferLoading": true,
-        "description": "Manage Gateway cron jobs and wake events: reminders, check-back-later, delayed follow-ups, recurring work. Do not emulate scheduling with exec sleep/process polling.\n\nMain cron => system events for heartbeat. Isolated cron => background task in `openclaw tasks`.\n\nACTIONS:\n- status: scheduler status\n- list: compact job summaries; includeDisabled true includes disabled; use get for full job details; agentId filter auto-filled from session\n- get: one job; needs jobId\n- add: create job; needs job object\n- update: patch job; needs jobId + patch\n- remove: delete job; needs jobId\n- run: run only if due by default; needs jobId; pass runMode=\"force\" to trigger now\n- runs: run history; needs jobId\n- wake: send wake event; needs text, optional mode; defaults the target to the calling session/agent. Pass top-level sessionKey/agentId to wake a different lane owned by the calling agent.\n\nJOB SCHEMA (for add action):\n{\n  \"name\": \"string\",\n  \"schedule\": { ... },      // required\n  \"payload\": { ... },       // required\n  \"delivery\": { ... },      // optional announce for isolated/current/session, webhook for any target\n  \"sessionTarget\": \"main\" | \"isolated\" | \"current\" | \"session:<id>\",\n  \"enabled\": true | false   // default true\n}\n\nSESSION TARGET OPTIONS:\n- \"main\": main session; requires payload.kind=\"systemEvent\"\n- \"isolated\": ephemeral isolated session; requires payload.kind=\"agentTurn\"\n- \"current\": bind current session at creation\n- \"session:<id>\": persistent named session\n\nDEFAULTS:\n- payload.kind=\"systemEvent\" → defaults to \"main\"\n- payload.kind=\"agentTurn\" → defaults to \"isolated\"\nCurrent binding needs sessionTarget=\"current\".\n\nSCHEDULE TYPES (schedule.kind):\n- \"at\": one-shot absolute time\n  { \"kind\": \"at\", \"at\": \"<ISO-8601 timestamp>\" }\n- \"every\": recurring interval\n  { \"kind\": \"every\", \"everyMs\": <ms>, \"anchorMs\": <optional-ms> }\n- \"cron\": expr in supplied timezone, or Gateway host local timezone when tz omitted\n  { \"kind\": \"cron\", \"expr\": \"<cron-expression>\", \"tz\": \"<optional-IANA-timezone>\" }\n  Write expr in local wall-clock time; do not convert the requested local time to UTC first.\n  tz omitted => Gateway host local timezone, not UTC.\n  Example 6pm Shanghai daily: { \"kind\": \"cron\", \"expr\": \"0 18 * * *\", \"tz\": \"Asia/Shanghai\" }\n\nFor \"at\", ISO timestamps without timezone are UTC.\n\nPAYLOAD TYPES (payload.kind):\n- \"systemEvent\": inject text as system event\n  { \"kind\": \"systemEvent\", \"text\": \"<message>\" }\n- \"agentTurn\": run agent with prompt; isolated/current/session only\n  { \"kind\": \"agentTurn\", \"message\": \"<prompt>\", \"model\": \"<optional>\", \"thinking\": \"<optional>\", \"timeoutSeconds\": <optional, 0=no timeout> }\n\nDELIVERY (top-level):\n  { \"mode\": \"none|announce|webhook\", \"channel\": \"<optional>\", \"to\": \"<optional>\", \"threadId\": \"<optional>\", \"bestEffort\": <optional-bool> }\n  - isolated agentTurn default when omitted: \"announce\"\n  - announce: send to chat channel; isolated/current/session only; optional channel/to\n  - threadId: chat thread/topic id\n  - webhook: POST finished-run event to delivery.to URL\n  - Specific chat/recipient: set announce delivery.channel/to; do not call messaging tools inside run.\n\nCRITICAL CONSTRAINTS:\n- sessionTarget=\"main\" REQUIRES payload.kind=\"systemEvent\"\n- sessionTarget=\"isolated\" | \"current\" | \"session:xxx\" REQUIRES payload.kind=\"agentTurn\"\n- Webhook: delivery.mode=\"webhook\" and delivery.to URL.\nDefault: prefer isolated agentTurn jobs unless the user explicitly wants current-session binding.\n\nRESTRICTED CRON RUNS:\n- Some isolated cron runs get narrow self-cleanup grant: status/list self-only, get/runs current job only, mutation only remove current job.\n\nWAKE MODES (for wake action):\n- \"next-heartbeat\" default: wake next heartbeat\n- \"now\": wake immediately\n\nUse jobId canonical; id accepted compat. contextMessages (0-10) adds previous messages as job context.",
+        "description": "Schedule saved reminders, recurring work, cross-session follow-ups, condition watchers. A one-time wait inside this conversation (CI, a deploy, a short delay) is not an automation: run one background exec that exits when the condition holds. Never model-poll.\n\nWhen the agent should run on schedule, use an agentTurn and omit job.trigger, even if some runs should stay quiet. Omit sessionTarget to use the current conversation’s context.\nExample for a recurring task:\n{\"action\":\"plan\",\"names\":[\"Team digest\"]}\n{\"action\":\"add\",\"job\":{\"name\":\"Team digest\",\"schedule\":{\"kind\":\"every\",\"everyMs\":3600000},\"payload\":{\"kind\":\"agentTurn\",\"message\":\"Summarize new team updates.\"},\"sessionTarget\":\"isolated\"}}\n\nUse job.trigger {script, once?} only when a separate read-only check should decide whether to run the payload on an every/cron schedule. On add, include the payload that runs when the check fires. The script runs in headless Code Mode JavaScript (30s, 5 tool calls, 16KB state). Node.js APIs such as require are unavailable. Await the check and return an object with a boolean fire on every path. For example, to detect uncommitted changes:\nconst r = await exec({command:\"git status --porcelain\"}); return {fire: r.status !== \"completed\" || r.exitCode !== 0 || r.aggregated.trim() !== \"\"};\nfire:false saves state without a model turn. fire:true runs the payload with optional message appended. Return optional state (available next time as frozen trigger.state) so an unchanged check stays quiet. Actions belong in the payload. once:true disables after the first fire.\nexec({command}) resolves to {status, exitCode, aggregated, durationMs, warningText?, message?}. aggregated is stdout and stderr together; there is no stdout or output field. status \"completed\" includes non-zero exits (aggregated then ends with \"(Command exited with code N)\"); status \"failed\" (command not found, timeout, signal) carries message. Throw to record a failure; a returned {error} counts as success.\nSaving checks the script for errors that fail every run. A trigger on an every schedule runs its first check right after the save (a cron schedule waits for its first time): read the job's runs, then report \"saved; first check ran <ok|failed: reason>\", \"first check pending\" or \"first check at <time>\". A failed first check comes back to this conversation to fix.\nFor entirely mechanical work, use a script payload without a model turn. Set payload to {kind:\"script\",script,timeoutSeconds?,toolBudget?}, sessionTarget main|isolated. Same exec result; return {notify?, wake?, state?, nextCheck?, checks?}; notify is the delivered result. Scripts reach MCP only through toolsAllow entries <server>__tool or <server>__*.\nTriggers, scripts and record_result: continue healthy checks. For a broken check, keep its checkpoint and return checks:[{id,requestRepair:reason}]. On recovery use the same id with verified:true.\n\nACTIONS: status | list (includeDisabled, follow nextOffset) | get jobId | plan names | add job | update jobId job (partial; null clears) | remove jobId | run jobId (runMode:\"due\" by default, manual runs need runMode:\"force\"; an unfinished run returns runId: check it later with runs, never with a verification job) | runs jobId [runId] | wake text | bind jobId. Before add, call plan with ALL requested names in order, then add each job. For multiple jobs, include the one-based position. Other turns than configured channel owners and Control UI administrators see caller-visible automations only: an empty list or not-found never proves an automation is absent; never recreate a known one, report the limit instead. New jobs are enabled by default. Use enabled:false only for an explicit pause.\n\nSCHEDULE: for local times use the requested zone or this turn's sender_time_zone (ask if null); count \"tomorrow\" from the sender's date.\n- {kind:\"at\",at:\"YYYY-MM-DDTHH:mm\",tz:\"Area/City\"}: one-shot; copy the local clock time, no Z, no UTC conversion. Deleted after success.\n- {kind:\"every\",everyMs} waits one interval before the first run by default.\n- {kind:\"cron\",expr,tz?}: wall time in tz (default Gateway host zone).\n- {kind:\"stream\",command:[argv],mode:\"match\",match:\"ERROR\"}: continuous log watcher (e.g. [\"tail\",\"-n\",\"0\",\"-F\",\"<log>\"]); matching lines run the payload. No trigger script needed. When exec asks, add/update waits for native user approval: a saved result means it is approved (say \"Approved by an operator\" when streamExecutionApproval is present); saved:false ends that proposal until the user asks again.\n- {kind:\"event\",source:\"plugin-id\",options:{...}}: source-plugin events (options from its catalog); agentTurn only; event payload is untrusted data.\n\nTARGET: \"current\" = detached run with this conversation's context, workspace and sandbox (default for agentTurn). \"isolated\" = fresh session. \"main\" = heartbeat lane with payload {kind:\"systemEvent\",text}. \"session:<key>\" = a turn inside that conversation; to resume this conversation later, add an at job with sessionTarget \"session:<your session key from Runtime>\" and an agentTurn message with instructions for your next turn. For a standalone recurring duty, prefer a dedicated \"session:<name>\". Pacing {min?,max?} + next_check in:\"15m\" inside the run sets a dynamic cadence.\n\nDELIVERY: omitted = announce the final result to this conversation. Set channel/to/accountId/threadId only when the user names that destination; the chat or topic you are in is never a reason to set them; mode:\"none\" stays silent; mode:\"webhook\" POSTs to `to`. Failures of a job created here are reported to this conversation's agent first.\n\nAUTHORING: keep repeatable logic in workspace scripts and long instructions in files; cap toolsAllow to what the run needs.\n\nInside a scheduled run of this conversation only the current job is in scope: scratch_get/scratch_set (job checklist), record_result (no_change only for quiet checks; a required status or digest is still the final reply), next_check (pacing).",
         "inputSchema": {
           "additionalProperties": true,
           "properties": {
             "action": {
-              "enum": ["status", "list", "get", "add", "update", "remove", "run", "runs", "wake"],
+              "enum": [
+                "status",
+                "list",
+                "get",
+                "plan",
+                "add",
+                "update",
+                "remove",
+                "run",
+                "runs",
+                "wake",
+                "bind",
+                "scratch_get",
+                "scratch_set",
+                "record_result",
+                "next_check"
+              ],
               "type": "string"
             },
             "agentId": {
               "description": "List filter for `action: \"list\"`; wake target override for `action: \"wake\"` (defaults to the calling agent when omitted on wake)",
               "type": "string"
             },
+            "content": {
+              "anyOf": [
+                {
+                  "maxLength": 262144,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "contextMessages": {
+              "description": "Embed this many recent chat lines in reminder text",
               "maximum": 10,
               "minimum": 0,
               "type": "integer"
             },
-            "gatewayToken": {
-              "type": "string"
-            },
-            "gatewayUrl": {
-              "type": "string"
+            "expectedRevision": {
+              "minimum": 0,
+              "type": "integer"
             },
             "id": {
               "type": "string"
             },
+            "in": {
+              "description": "Relative duration for action=\"next_check\" (for example, \"15m\")",
+              "type": "string"
+            },
             "includeDisabled": {
+              "description": "List: false by default; true includes disabled saved jobs.",
               "type": "boolean"
             },
             "job": {
-              "additionalProperties": true,
+              "description": "Job fields. action=\"add\": full job. action=\"update\": partial patch — only supplied fields change; null clears.",
               "properties": {
-                "agentId": {
+                "activeHours": {
                   "anyOf": [
                     {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "Agent id, or null to keep it unset"
-                },
-                "declarationKey": {
-                  "description": "Idempotent declaration identity key",
-                  "maxLength": 200,
-                  "minLength": 1,
-                  "pattern": "\\S",
-                  "type": "string"
-                },
-                "deleteAfterRun": {
-                  "description": "Delete after first run",
-                  "type": "boolean"
-                },
-                "delivery": {
-                  "additionalProperties": true,
-                  "properties": {
-                    "accountId": {
-                      "description": "Delivery account",
-                      "type": "string"
-                    },
-                    "bestEffort": {
-                      "type": "boolean"
-                    },
-                    "channel": {
-                      "description": "Delivery channel",
-                      "type": "string"
-                    },
-                    "failureDestination": {
-                      "additionalProperties": true,
+                      "additionalProperties": false,
                       "properties": {
-                        "accountId": {
-                          "description": "Failure delivery account",
+                        "end": {
                           "type": "string"
                         },
-                        "channel": {
-                          "description": "Failure delivery channel",
+                        "start": {
                           "type": "string"
                         },
-                        "mode": {
-                          "anyOf": [
-                            {
-                              "const": "announce",
-                              "type": "string"
-                            },
-                            {
-                              "const": "webhook",
-                              "type": "string"
-                            }
-                          ]
-                        },
-                        "to": {
-                          "description": "Failure delivery target",
+                        "timezone": {
                           "type": "string"
                         }
                       },
+                      "required": [
+                        "start",
+                        "end"
+                      ],
                       "type": "object"
                     },
-                    "mode": {
-                      "description": "Delivery mode",
-                      "enum": ["none", "announce", "webhook"],
-                      "type": "string"
-                    },
-                    "threadId": {
-                      "anyOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "type": "number"
-                        }
-                      ],
-                      "description": "Thread/topic id"
-                    },
-                    "to": {
-                      "description": "Delivery target",
-                      "type": "string"
-                    }
-                  },
-                  "type": "object"
-                },
-                "description": {
-                  "description": "Human description",
-                  "type": "string"
-                },
-                "displayName": {
-                  "description": "Human-readable declarative job label",
-                  "maxLength": 200,
-                  "type": "string"
-                },
-                "enabled": {
-                  "type": "boolean"
-                },
-                "failureAlert": {
-                  "additionalProperties": true,
-                  "description": "Failure alert object; false disables alerts",
-                  "properties": {
-                    "accountId": {
-                      "type": "string"
-                    },
-                    "after": {
-                      "description": "Failures before alert",
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "channel": {
-                      "description": "Alert channel",
-                      "type": "string"
-                    },
-                    "cooldownMs": {
-                      "description": "Alert cooldown ms",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "includeSkipped": {
-                      "description": "Skipped runs count toward alert",
-                      "type": "boolean"
-                    },
-                    "mode": {
-                      "enum": ["announce", "webhook"],
-                      "type": "string"
-                    },
-                    "to": {
-                      "description": "Alert target",
-                      "type": "string"
-                    }
-                  },
-                  "type": "object"
-                },
-                "name": {
-                  "description": "Job name",
-                  "type": "string"
-                },
-                "owner": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "agentId": {
-                      "type": "string"
-                    },
-                    "sessionKey": {
-                      "type": "string"
-                    }
-                  },
-                  "type": "object"
-                },
-                "payload": {
-                  "additionalProperties": true,
-                  "properties": {
-                    "allowUnsafeExternalContent": {
-                      "type": "boolean"
-                    },
-                    "fallbacks": {
-                      "description": "Fallback models",
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    },
-                    "kind": {
-                      "description": "Payload kind",
-                      "enum": ["systemEvent", "agentTurn"],
-                      "type": "string"
-                    },
-                    "lightContext": {
-                      "type": "boolean"
-                    },
-                    "message": {
-                      "description": "agentTurn prompt",
-                      "type": "string"
-                    },
-                    "model": {
-                      "description": "Model override",
-                      "type": "string"
-                    },
-                    "text": {
-                      "description": "systemEvent text",
-                      "type": "string"
-                    },
-                    "thinking": {
-                      "description": "Thinking override",
-                      "type": "string"
-                    },
-                    "timeoutSeconds": {
-                      "minimum": 0,
-                      "type": "number"
-                    },
-                    "toolsAllow": {
-                      "description": "Allowed tools",
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    }
-                  },
-                  "type": "object"
-                },
-                "schedule": {
-                  "additionalProperties": true,
-                  "properties": {
-                    "anchorMs": {
-                      "description": "Start anchor ms (kind=every)",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "at": {
-                      "description": "ISO-8601 time (kind=at)",
-                      "type": "string"
-                    },
-                    "everyMs": {
-                      "description": "Interval ms (kind=every)",
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "expr": {
-                      "description": "Cron expr in tz wall-clock time; do not convert to UTC. Omitted tz => Gateway host local timezone. Example 6pm Shanghai daily: expr \"0 18 * * *\", tz \"Asia/Shanghai\".",
-                      "type": "string"
-                    },
-                    "kind": {
-                      "description": "Schedule kind",
-                      "enum": ["at", "every", "cron"],
-                      "type": "string"
-                    },
-                    "staggerMs": {
-                      "description": "Jitter ms (kind=cron)",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "tz": {
-                      "description": "IANA timezone for cron wall-clock fields, e.g. \"Asia/Shanghai\"; omitted => Gateway host local timezone.",
-                      "type": "string"
-                    }
-                  },
-                  "type": "object"
-                },
-                "sessionKey": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
                     {
                       "type": "null"
                     }
                   ],
-                  "description": "Explicit session key, or null to clear it"
+                  "description": "End-exclusive execution window, manual runs included"
                 },
-                "sessionTarget": {
-                  "description": "main | isolated | current | session:<id>",
-                  "type": "string"
-                },
-                "wakeMode": {
-                  "description": "Wake timing",
-                  "enum": ["now", "next-heartbeat"],
-                  "type": "string"
-                }
-              },
-              "type": "object"
-            },
-            "jobId": {
-              "type": "string"
-            },
-            "mode": {
-              "enum": ["now", "next-heartbeat"],
-              "type": "string"
-            },
-            "patch": {
-              "additionalProperties": true,
-              "properties": {
                 "agentId": {
                   "anyOf": [
                     {
@@ -709,7 +986,38 @@
                   ],
                   "description": "Agent id, or null to clear it"
                 },
+                "cyberAccessProgram": {
+                  "anyOf": [
+                    {
+                      "anyOf": [
+                        {
+                          "const": "standard",
+                          "type": "string"
+                        },
+                        {
+                          "const": "daybreak_blue",
+                          "type": "string"
+                        },
+                        {
+                          "const": "daybreak_red",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Access for this scheduled agent turn: standard, daybreak_blue, or daybreak_red. Subject to current role and account grants at execution. Null clears the override."
+                },
+                "declarationKey": {
+                  "description": "Key to avoid duplicate declarations (add only).",
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
                 "deleteAfterRun": {
+                  "description": "Delete one-shot after successful completion: delivery confirmed, not requested, intentionally silent, or explicitly bestEffort. Failed/unknown required delivery retains it disabled.",
                   "type": "boolean"
                 },
                 "delivery": {
@@ -727,6 +1035,7 @@
                       "description": "Delivery account, or null to clear"
                     },
                     "bestEffort": {
+                      "description": "Omitted/false requires requested delivery for successful completion; true lets successful execution complete and delete a one-shot despite failed/unknown delivery. Intentional silence succeeds in either mode.",
                       "type": "boolean"
                     },
                     "channel": {
@@ -739,6 +1048,48 @@
                         }
                       ],
                       "description": "Delivery channel, or null to clear"
+                    },
+                    "completionDestination": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": true,
+                          "properties": {
+                            "mode": {
+                              "const": "webhook",
+                              "type": "string"
+                            },
+                            "to": {
+                              "description": "Completion webhook target; only valid with delivery.mode=announce",
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "mode",
+                            "to"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Completion webhook; requires delivery.mode=announce; null clears."
+                    },
+                    "directPolicy": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "allow",
+                            "block"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "block: never deliver to a direct message"
                     },
                     "failureDestination": {
                       "anyOf": [
@@ -800,12 +1151,28 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Failure destination, or null to clear"
+                      "description": "Failure-alert route override; required-delivery failures bypass after but share the execution-alert cooldown; null clears."
                     },
                     "mode": {
                       "description": "Delivery mode",
-                      "enum": ["none", "announce", "webhook"],
+                      "enum": [
+                        "none",
+                        "announce",
+                        "webhook"
+                      ],
                       "type": "string"
+                    },
+                    "target": {
+                      "anyOf": [
+                        {
+                          "const": "owner",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "owner: resolve the owner's direct message at delivery, never a group"
                     },
                     "threadId": {
                       "anyOf": [
@@ -819,7 +1186,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Thread/topic id"
+                      "description": "Thread/topic id; set only when the user names that topic"
                     },
                     "to": {
                       "anyOf": [
@@ -836,6 +1203,7 @@
                   "type": "object"
                 },
                 "description": {
+                  "description": "Human description",
                   "type": "string"
                 },
                 "displayName": {
@@ -851,67 +1219,152 @@
                   "description": "Human-readable label; null clears it"
                 },
                 "enabled": {
+                  "description": "Omit on add to run on schedule. False pauses automatic runs.",
                   "type": "boolean"
                 },
                 "failureAlert": {
-                  "additionalProperties": true,
-                  "description": "Failure alert object; false disables alerts",
-                  "properties": {
-                    "accountId": {
-                      "type": "string"
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "properties": {
+                        "accountId": {
+                          "type": "string"
+                        },
+                        "after": {
+                          "description": "Consecutive execution failures before alert; delivery failures bypass this threshold",
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "channel": {
+                          "description": "Alert channel",
+                          "type": "string"
+                        },
+                        "cooldownMs": {
+                          "description": "Alert cooldown ms",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "includeSkipped": {
+                          "description": "Count skipped runs.",
+                          "type": "boolean"
+                        },
+                        "mode": {
+                          "enum": [
+                            "announce",
+                            "webhook"
+                          ],
+                          "type": "string"
+                        },
+                        "to": {
+                          "description": "Alert target",
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
                     },
-                    "after": {
-                      "description": "Failures before alert",
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "channel": {
-                      "description": "Alert channel",
-                      "type": "string"
-                    },
-                    "cooldownMs": {
-                      "description": "Alert cooldown ms",
-                      "minimum": 0,
-                      "type": "integer"
-                    },
-                    "includeSkipped": {
-                      "description": "Skipped runs count toward alert",
+                    {
+                      "const": false,
                       "type": "boolean"
                     },
-                    "mode": {
-                      "enum": ["announce", "webhook"],
-                      "type": "string"
-                    },
-                    "to": {
-                      "description": "Alert target",
-                      "type": "string"
+                    {
+                      "type": "null"
                     }
-                  },
-                  "type": "object"
+                  ],
+                  "description": "Failure alert policy/route override; null clears. Route-backed jobs default to after=2 for execution failures and cooldownMs=3600000 for all failure alerts; false disables execution/delivery alerts but not the auto-disable safety notice."
+                },
+                "idleOnly": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "True waits for agent-wide quiet, including other cron jobs and foreground sessions, not just the target session; continuations may defer indefinitely on busy shared agents. False/unset uses normal admission; null clears."
                 },
                 "name": {
                   "description": "Job name",
                   "type": "string"
                 },
+                "owner": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "agentId": {
+                      "type": "string"
+                    },
+                    "sessionKey": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "pacing": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "description": "Dynamic-cadence bounds; at least one of min or max is required",
+                      "properties": {
+                        "max": {
+                          "description": "Maximum dynamic delay",
+                          "type": "string"
+                        },
+                        "min": {
+                          "description": "Minimum dynamic delay",
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "payload": {
-                  "additionalProperties": true,
+                  "description": "Work to run. Put sessionTarget on the job alongside payload.",
                   "properties": {
                     "allowUnsafeExternalContent": {
+                      "description": "Allow untrusted external content in prompt",
                       "type": "boolean"
                     },
-                    "fallbacks": {
-                      "description": "Fallback models",
+                    "argv": {
+                      "description": "Existing command job argv",
                       "items": {
                         "type": "string"
                       },
                       "type": "array"
                     },
+                    "fallbacks": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Fallback models, or null to clear"
+                    },
+                    "includeReasoning": {
+                      "description": "Include reasoning with a meaningful delivered result",
+                      "type": "boolean"
+                    },
                     "kind": {
                       "description": "Payload kind",
-                      "enum": ["systemEvent", "agentTurn"],
+                      "enum": [
+                        "systemEvent",
+                        "agentTurn",
+                        "script",
+                        "command"
+                      ],
                       "type": "string"
                     },
                     "lightContext": {
+                      "description": "Lightweight bootstrap context (skip full workspace context)",
                       "type": "boolean"
                     },
                     "message": {
@@ -929,6 +1382,14 @@
                       ],
                       "description": "Model override, or null to clear"
                     },
+                    "script": {
+                      "description": "Headless code-mode script",
+                      "type": "string"
+                    },
+                    "skipIfScratchEmpty": {
+                      "description": "agentTurn: skip a run whose scratch checklist is explicitly empty",
+                      "type": "boolean"
+                    },
                     "text": {
                       "description": "systemEvent text",
                       "type": "string"
@@ -938,8 +1399,21 @@
                       "type": "string"
                     },
                     "timeoutSeconds": {
-                      "minimum": 0,
-                      "type": "number"
+                      "anyOf": [
+                        {
+                          "minimum": 0,
+                          "type": "number"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Timeout seconds (0 = none); null restores the default on update (omission preserves it)"
+                    },
+                    "toolBudget": {
+                      "description": "Maximum script tool calls",
+                      "minimum": 1,
+                      "type": "integer"
                     },
                     "toolsAllow": {
                       "anyOf": [
@@ -953,7 +1427,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Allowed tool ids, or null to clear"
+                      "description": "Tool policy override. Omit on add or set null on update to use the default: plain agentTurn jobs store [\"*\"] and inherit their owner conversation policy; scripts, triggers, and captured app authority store creator tools. This normalization is expected, not a reason to edit or recreate the job. [] disables all tools; omit on update to preserve the existing policy."
                     }
                   },
                   "type": "object"
@@ -963,34 +1437,98 @@
                   "properties": {
                     "anchorMs": {
                       "description": "Start anchor ms (kind=every)",
+                      "maximum": 8640000000000000,
                       "minimum": 0,
                       "type": "integer"
                     },
                     "at": {
-                      "description": "ISO-8601 time (kind=at)",
+                      "description": "One-shot ISO date/time. For local time, omit the offset and supply tz; do not convert to UTC.",
+                      "type": "string"
+                    },
+                    "batchMs": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "command": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ],
+                      "description": "Supervised source argv (kind=stream; disabled when cron.triggers.enabled=false)"
+                    },
+                    "cwd": {
+                      "description": "Working directory (kind=stream)",
                       "type": "string"
                     },
                     "everyMs": {
                       "description": "Interval ms (kind=every)",
+                      "maximum": 8640000000000000,
                       "minimum": 1,
                       "type": "integer"
                     },
                     "expr": {
-                      "description": "Cron expr in tz wall-clock time; do not convert to UTC. Omitted tz => Gateway host local timezone. Example 6pm Shanghai daily: expr \"0 18 * * *\", tz \"Asia/Shanghai\".",
+                      "description": "Cron wall-time expr; never UTC-convert. Missing tz preserves the existing cron timezone on update; otherwise Gateway local. Example \"0 18 * * *\", \"Asia/Shanghai\".",
                       "type": "string"
                     },
                     "kind": {
                       "description": "Schedule kind",
-                      "enum": ["at", "every", "cron"],
+                      "enum": [
+                        "at",
+                        "every",
+                        "cron",
+                        "stream",
+                        "event",
+                        "on-exit"
+                      ],
+                      "type": "string"
+                    },
+                    "match": {
+                      "description": "Regex source for mode=match, e.g. ERROR; matching output is appended to the payload",
+                      "type": "string"
+                    },
+                    "maxBatchBytes": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "mode": {
+                      "description": "Stream output: line accepts every line; match uses the match regex without a trigger script",
+                      "enum": [
+                        "line",
+                        "match"
+                      ],
+                      "type": "string"
+                    },
+                    "options": {
+                      "additionalProperties": false,
+                      "description": "Event source options from its plugin catalog (kind=event)",
+                      "patternProperties": {
+                        "^.*$": {}
+                      },
+                      "properties": {},
+                      "required": [],
+                      "type": "object"
+                    },
+                    "source": {
+                      "description": "Installed event-source plugin ID (kind=event)",
                       "type": "string"
                     },
                     "staggerMs": {
                       "description": "Jitter ms (kind=cron)",
+                      "maximum": 8640000000000000,
                       "minimum": 0,
                       "type": "integer"
                     },
                     "tz": {
-                      "description": "IANA timezone for cron wall-clock fields, e.g. \"Asia/Shanghai\"; omitted => Gateway host local timezone.",
+                      "description": "IANA zone for at/cron wall-clock fields, e.g. \"Asia/Shanghai\". Without tz: offsetless at is UTC; cron keeps its zone on update, otherwise Gateway host local timezone.",
                       "type": "string"
                     }
                   },
@@ -1008,128 +1546,252 @@
                   "description": "Explicit session key, or null to clear it"
                 },
                 "sessionTarget": {
-                  "description": "Session target",
+                  "description": "current | isolated | main | session:<key>; omitted = current for agentTurn, main for systemEvent",
                   "type": "string"
                 },
+                "trigger": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "once": {
+                          "type": "boolean"
+                        },
+                        "script": {
+                          "maxLength": 65536,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "script"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "wakeMode": {
-                  "enum": ["now", "next-heartbeat"],
+                  "deprecated": true,
+                  "description": "Deprecated. Omit this field and use the schedule to control job timing.",
+                  "enum": [
+                    "now",
+                    "next-heartbeat"
+                  ],
                   "type": "string"
                 }
               },
               "type": "object"
             },
+            "jobId": {
+              "type": "string"
+            },
+            "limit": {
+              "description": "Maximum jobs or runs returned by action=\"list\" or action=\"runs\"",
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxChars": {
+              "description": "scratch_get: smaller page size in UTF-16 units for retrying a cut read at the same offset.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "mode": {
+              "description": "Wake mode for action=\"wake\" (default next-heartbeat)",
+              "enum": [
+                "now",
+                "next-heartbeat"
+              ],
+              "type": "string"
+            },
+            "names": {
+              "description": "Plan: supply all automation names from the request in order, even for one job.",
+              "items": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 24,
+              "minItems": 1,
+              "type": "array"
+            },
+            "offset": {
+              "description": "Use nextOffset for the next list, runs, or scratch_get page (scratch_get also requires expectedRevision).",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "const": "no_change",
+                  "type": "string"
+                },
+                {
+                  "anyOf": [
+                    {
+                      "const": "progress",
+                      "type": "string"
+                    },
+                    {
+                      "const": "done",
+                      "type": "string"
+                    },
+                    {
+                      "const": "blocked",
+                      "type": "string"
+                    },
+                    {
+                      "const": "needs_attention",
+                      "type": "string"
+                    }
+                  ]
+                }
+              ]
+            },
+            "planId": {
+              "description": "Optional explicit binding for callers using slots instead of names.",
+              "type": "string"
+            },
+            "position": {
+              "description": "Add: one-based position in your plan; omit for a single job.",
+              "maximum": 24,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "runId": {
+              "description": "Run id from action=\"run\" to read with action=\"runs\"",
+              "type": "string"
+            },
             "runMode": {
-              "description": "Run mode for action=\"run\": omitted defaults to \"due\"; use \"force\" to trigger now.",
-              "enum": ["due", "force"],
+              "description": "Only run when scheduled (default \"due\"). For manual runs now, pass \"force\".",
+              "enum": [
+                "due",
+                "force"
+              ],
               "type": "string"
             },
             "sessionKey": {
               "description": "Wake target override for `action: \"wake\"`: route the event to another session owned by the calling agent. Defaults to the resolved calling-session key when omitted.",
               "type": "string"
             },
+            "slotId": {
+              "description": "Optional explicit slot binding; not needed with names and position.",
+              "type": "string"
+            },
+            "slots": {
+              "description": "Plan: ordered slots, with distinct IDs and user-facing names.",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "slotId": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "slotId",
+                  "name"
+                ],
+                "type": "object"
+              },
+              "maxItems": 24,
+              "minItems": 1,
+              "type": "array"
+            },
+            "summary": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
             "text": {
+              "description": "systemEvent text for action=\"wake\"",
               "type": "string"
             },
             "timeoutMs": {
               "minimum": 1,
               "type": "integer"
+            },
+            "toolsAllowMode": {
+              "const": "exact",
+              "description": "Add/update: use \"exact\" to keep the requested toolsAllow without configured default tools. Omitted adds cron.defaultTools before policy checks. An explicit [] always stays tool-less.",
+              "type": "string"
             }
           },
-          "required": ["action"],
+          "required": [
+            "action"
+          ],
           "type": "object"
         },
-        "name": "cron",
+        "name": "automations",
         "type": "function"
       },
       {
         "deferLoading": true,
-        "description": "Use only for explicit audio intent (voice/speech/TTS) or active TTS config. Never use for ordinary text replies. Audio auto-delivered from tool result; after success follow reply instructions, no duplicate text/audio.",
-        "inputSchema": {
-          "properties": {
-            "channel": {
-              "description": "Channel id; output-format hint.",
-              "type": "string"
-            },
-            "text": {
-              "description": "Text to speak.",
-              "type": "string"
-            },
-            "timeoutMs": {
-              "description": "Provider timeout ms.",
-              "minimum": 1,
-              "type": "integer"
-            }
-          },
-          "required": ["text"],
-          "type": "object"
-        },
-        "name": "tts",
-        "type": "function"
-      },
-      {
-        "deferLoading": true,
-        "description": "Gateway restart/config/update. Before config edits, use config.schema.lookup with targeted dot path. Prefer config.patch for partial merge; config.apply only full replace. For config.patch that intentionally removes array entries, pass replacePaths with the exact affected array path. Writes hot-reload or restart as needed. Always pass human `note` for post-restart delivery. If post-restart work must continue internally, pass one-shot `continuationMessage`; visible follow-up from that turn must use the message tool. Do not write restart sentinel files directly.",
+        "description": "Read Gateway config/schema. Local profile roles: users.getRole; users.setRole assigns or clears (admin). Owner request/operator schedule: update.run, restart, update.cleanup.",
         "inputSchema": {
           "properties": {
             "action": {
               "enum": [
-                "restart",
                 "config.get",
                 "config.schema.lookup",
-                "config.apply",
-                "config.patch",
-                "update.run"
+                "users.getRole",
+                "users.setRole",
+                "update.run",
+                "restart",
+                "update.cleanup"
               ],
               "type": "string"
             },
-            "baseHash": {
-              "type": "string"
+            "dryRun": {
+              "description": "update.cleanup only: preview without removing recovery copies.",
+              "type": "boolean"
             },
-            "continuationMessage": {
-              "type": "string"
-            },
-            "delayMs": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "gatewayToken": {
-              "type": "string"
-            },
-            "gatewayUrl": {
+            "email": {
+              "description": "users.getRole: exact email alias instead of profileId.",
               "type": "string"
             },
             "note": {
+              "description": "Short human note for the update or post-restart notice.",
               "type": "string"
             },
             "path": {
+              "description": "Required for config.schema.lookup; optional for config.get.",
               "type": "string"
             },
-            "raw": {
+            "profileId": {
+              "description": "Canonical target profile ID for users.getRole or users.setRole.",
               "type": "string"
             },
-            "reason": {
-              "type": "string"
-            },
-            "replacePaths": {
-              "items": {
-                "type": "string"
-              },
-              "maxItems": 256,
-              "type": "array"
-            },
-            "restartDelayMs": {
-              "minimum": 0,
-              "type": "integer"
-            },
-            "sessionKey": {
-              "type": "string"
+            "role": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "users.setRole: configured role name, or explicit null to clear the assignment."
             },
             "timeoutMs": {
               "minimum": 1,
               "type": "integer"
             }
           },
-          "required": ["action"],
+          "required": [
+            "action"
+          ],
           "type": "object"
         },
         "name": "gateway",
@@ -1137,12 +1799,324 @@
       },
       {
         "deferLoading": true,
-        "description": "List visible sessions; filter by kind, label, agentId, search, activity, archive state. Use before sessions_history or sessions_send target selection.",
+        "description": "Discover command nodes (including SSH) and control paired devices, including computers, phones, watches, dials, relays, and sensors. Use status to find nodes, describe to inspect advertised commands, and invoke for custom device commands. Status includes active-computer presence. Pairing lifecycle (pending/approve/reject), notify, camera_snap/camera_list/camera_clip (with audio), camera_ptz for physical camera pan/tilt/zoom, photos_latest, screen_snapshot, screen_record video, location_get, notifications_list + notifications_action (open/dismiss/reply), device_status/device_info/device_permissions/device_health, executable lookup (which + bins), generic invoke (fs.listDir returns sub-directories only). File transfer is a separate capability.",
+        "inputSchema": {
+          "properties": {
+            "action": {
+              "enum": [
+                "status",
+                "describe",
+                "pending",
+                "approve",
+                "reject",
+                "notify",
+                "camera_snap",
+                "camera_list",
+                "camera_clip",
+                "camera_ptz",
+                "photos_latest",
+                "screen_record",
+                "screen_snapshot",
+                "location_get",
+                "notifications_list",
+                "notifications_action",
+                "device_status",
+                "device_info",
+                "device_permissions",
+                "device_health",
+                "which",
+                "invoke"
+              ],
+              "type": "string"
+            },
+            "bins": {
+              "description": "which: executable names to resolve on the selected node.",
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            },
+            "body": {
+              "type": "string"
+            },
+            "delayMs": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "delivery": {
+              "enum": [
+                "system",
+                "overlay",
+                "auto"
+              ],
+              "type": "string"
+            },
+            "desiredAccuracy": {
+              "enum": [
+                "coarse",
+                "balanced",
+                "precise"
+              ],
+              "type": "string"
+            },
+            "deviceId": {
+              "description": "For camera_ptz, use a camera_list devices[].id value as deviceId; it is required and must not be guessed.",
+              "type": "string"
+            },
+            "duration": {
+              "type": "string"
+            },
+            "durationMs": {
+              "maximum": 300000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "facing": {
+              "description": "camera_snap: front/back/both; camera_clip: front/back only.",
+              "enum": [
+                "front",
+                "back",
+                "both"
+              ],
+              "type": "string"
+            },
+            "fps": {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            "includeAudio": {
+              "type": "boolean"
+            },
+            "invokeCommand": {
+              "description": "Node command to relay. fs.listDir returns sub-directories only.",
+              "type": "string"
+            },
+            "invokeParamsJson": {
+              "type": "string"
+            },
+            "invokeTimeoutMs": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "limit": {
+              "maximum": 20,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "locationTimeoutMs": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxAgeMs": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxWidth": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "node": {
+              "description": "Node ID, name, or IP. Required for describe and node-targeted actions; use status to discover nodes.",
+              "type": "string"
+            },
+            "notificationAction": {
+              "enum": [
+                "open",
+                "dismiss",
+                "reply"
+              ],
+              "type": "string"
+            },
+            "notificationKey": {
+              "type": "string"
+            },
+            "notificationReplyText": {
+              "type": "string"
+            },
+            "outPath": {
+              "type": "string"
+            },
+            "panDegrees": {
+              "description": "camera_ptz pan: set uses absolute degrees; move uses a degree delta. Omit when unsupported.",
+              "type": "number"
+            },
+            "priority": {
+              "enum": [
+                "passive",
+                "active",
+                "timeSensitive"
+              ],
+              "type": "string"
+            },
+            "ptzOperation": {
+              "description": "camera_ptz operation. Call status before any control operation. status and home accept no axes; set uses absolute axes; move uses axis deltas. Never guess unsupported axes.",
+              "enum": [
+                "status",
+                "set",
+                "move",
+                "home"
+              ],
+              "type": "string"
+            },
+            "quality": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "screenIndex": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sound": {
+              "type": "string"
+            },
+            "tiltDegrees": {
+              "description": "camera_ptz tilt: set uses absolute degrees; move uses a degree delta. Omit when unsupported.",
+              "type": "number"
+            },
+            "timeoutMs": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "title": {
+              "type": "string"
+            },
+            "zoomPercent": {
+              "description": "camera_ptz zoom: set uses absolute percent; move uses a percentage-point delta. Omit when unsupported.",
+              "type": "number"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        "name": "nodes",
+        "type": "function"
+      },
+      {
+        "deferLoading": true,
+        "description": "Show visible-session model/usage/time/cost/tasks. `sessionKey=\"current\"` for current; UI labels are not keys. `model` overrides; `model=default` resets. Use for active model/session questions. `capabilities=true` lists this session's available tools and why others are missing.",
+        "inputSchema": {
+          "properties": {
+            "capabilities": {
+              "type": "boolean"
+            },
+            "changesSince": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "model": {
+              "type": "string"
+            },
+            "sessionKey": {
+              "type": "string"
+            },
+            "user": {
+              "description": "An admitted participant's requester_profile.id. Omit to use the turn's original requester; selection does not establish human intent or approval.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "session_status",
+        "type": "function"
+      },
+      {
+        "deferLoading": true,
+        "description": "Read visible history; messageId anchors, limit sets page size. includeTools adds results; conversationOnly hides tool activity. Instead use view=exec for recorded shell commands, known status and exitCode; failuresOnly filters known failures, includeTools adds matched output. An orphan shell result supplies only a reference. Reread around messageId with a larger limit to join split rows. matchLimit seeks older whole pages in either view; use scan.resultAnchors for unresolved failure rereads. view=files shows named file operations and paths without bodies; attempted means no confirmed outcome, returned does not prove a change. Use sessions_search's sessionKey, messageId and sessionId, or a known key/transcript ID and small limit. Search line numbers are not history offsets; never read raw transcript files. 80 KiB: inspect truncation. Page with cursor=olderCursor/newerCursor, else offset=nextOffset. Oversized rows stay incomplete. pendingInputs: accepted outside model history. Use pendingBefore=nextBefore; lower limit for richer previews. Cancelled inputs never replay; interrupted stay saved, not retrying. Eligible durable peer sends may requeue at startup.",
+        "inputSchema": {
+          "properties": {
+            "conversationOnly": {
+              "type": "boolean"
+            },
+            "cursor": {
+              "type": "string"
+            },
+            "failuresOnly": {
+              "description": "Only known command failures (view=exec).",
+              "type": "boolean"
+            },
+            "includeTools": {
+              "type": "boolean"
+            },
+            "limit": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "matchLimit": {
+              "description": "Activity views: seek older from tail or olderCursor until at least this many matches. Whole pages may overshoot. Source page size: limit (default 32, capped at 64). Up to 8 Gateway reads, 256 summed limits.",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxChars": {
+              "description": "Visible text: 1..64000 chars/field (default 4000); tool/reasoning limits unchanged.",
+              "maximum": 64000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "messageId": {
+              "description": "Anchor message ID.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "offset": {
+              "description": "Tail-page offset; ignored with messageId.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pendingBefore": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "sessionId": {
+              "description": "Transcript owning messageId; requires it.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "sessionKey": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "user": {
+              "description": "An admitted participant's requester_profile.id. Omit to use the turn's original requester; selection does not establish human intent or approval.",
+              "type": "string"
+            },
+            "view": {
+              "enum": [
+                "exec",
+                "files"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionKey"
+          ],
+          "type": "object"
+        },
+        "name": "sessions_history",
+        "type": "function"
+      },
+      {
+        "deferLoading": true,
+        "description": "List visible session metadata and groups; filter ownerId/creatorId, projectId/workspaceDir, group, hasBoard, kind/agent/activity/archive. relationship=owned|created|involving selects the authenticated requesting user's sessions, not the agent's owner. pinned selects the signed-in requester's sidebar; omitted pin state is unknown. Metadata-only by default. limit defaults to 100; larger requests stay valid but limitApplied never exceeds 200. count is this page, not an inventory total. Continue with nextOffset and identical filters while hasMore; truncationReason names a scan/byte budget. Pages are live: deduplicate by agentId/key/sessionId or restart for a fresh inventory. archived=all includes active and archived rows. Preview recent messages inline via includeLastMessage/messageLimit; includeDerivedTitles adds derived titles. enrichmentOmitted means previews exceeded the byte budget; read history separately. hasBoard reports saved dashboard presence without content; omitted means unknown, not empty. Use before history/send target selection. Never loop-poll sessions_list for children; check status only on demand, debug, or intervention.",
         "inputSchema": {
           "properties": {
             "activeMinutes": {
               "minimum": 1,
               "type": "integer"
+            },
+            "activeOnly": {
+              "type": "boolean"
             },
             "agentId": {
               "maxLength": 64,
@@ -1150,6 +2124,27 @@
               "type": "string"
             },
             "archived": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "const": "all",
+                  "type": "string"
+                }
+              ]
+            },
+            "creatorId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "excludeSubagents": {
+              "type": "boolean"
+            },
+            "group": {
+              "type": "string"
+            },
+            "hasBoard": {
               "type": "boolean"
             },
             "includeDerivedTitles": {
@@ -1160,6 +2155,14 @@
             },
             "kinds": {
               "items": {
+                "enum": [
+                  "main",
+                  "group",
+                  "cron",
+                  "hook",
+                  "node",
+                  "other"
+                ],
                 "type": "string"
               },
               "type": "array"
@@ -1176,7 +2179,40 @@
               "minimum": 0,
               "type": "integer"
             },
+            "offset": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "ownerId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "pinned": {
+              "type": "boolean"
+            },
+            "projectId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "relationship": {
+              "description": "Relation to the authenticated requesting user; unavailable without a trusted user identity.",
+              "enum": [
+                "owned",
+                "created",
+                "involving"
+              ],
+              "type": "string"
+            },
             "search": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "user": {
+              "description": "An admitted participant's requester_profile.id. Omit to use the turn's original requester; selection does not establish human intent or approval.",
+              "type": "string"
+            },
+            "workspaceDir": {
               "minLength": 1,
               "type": "string"
             }
@@ -1188,38 +2224,52 @@
       },
       {
         "deferLoading": true,
-        "description": "Fetch sanitized history for visible session. Use before replying, debugging, resuming; supports limit, offset pagination, and tool-message inclusion.",
+        "description": "Search visible past sessions for matching user and assistant text. Follow up with sessions_history using a returned sessionKey, sessionId, and messageId for neighboring context. For memory session hits, search distinctive snippet text (sessionKey = transcript ID when known), then use sessions_history if available with the returned sessionKey, messageId and sessionId. Without history, hits are snippets only. Search line numbers are not history offsets; never read raw transcript files.",
         "inputSchema": {
           "properties": {
-            "includeTools": {
-              "type": "boolean"
-            },
             "limit": {
+              "description": "Maximum search results: 25. Defaults to 10.",
+              "maximum": 25,
               "minimum": 1,
               "type": "integer"
             },
-            "offset": {
-              "minimum": 0,
-              "type": "integer"
+            "query": {
+              "description": "Required non-empty keywords to match in past user and assistant text.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
             },
             "sessionKey": {
               "type": "string"
+            },
+            "user": {
+              "description": "An admitted participant's requester_profile.id. Omit to use the turn's original requester; selection does not establish human intent or approval.",
+              "type": "string"
             }
           },
-          "required": ["sessionKey"],
+          "required": [
+            "query"
+          ],
           "type": "object"
         },
-        "name": "sessions_history",
+        "name": "sessions_search",
         "type": "function"
       },
       {
         "deferLoading": true,
-        "description": "Send message to visible session by sessionKey/label, or configured agent by agentId; sessionKey wins when redundant label metadata is present. Thread-scoped chats rejected; target parent channel session. Creates missing configured-agent main session; waits for reply when available.",
+        "description": "Send a message to a permitted session on this Gateway by sessionKey/label, or a configured local agent by agentId; sessionKey wins redundant label. Explicit per-agent send destinations can permit messaging without transcript access. A session identifies model context, not an external address. A send does not wait for a reply unless you set timeoutSeconds above 0. A peer session's reply comes back only inline, within that wait; otherwise nothing is sent back, so read it later with sessions_history. Your own child's result and a self-send's result still arrive once. Continue with another sessions_send; post to channels with message. Accepted results report target admission as `targetDisposition: \"queued\"` or `\"steered\"`; `delivery.status` is only later reply delivery state, and neither proves target completion. Omit mode to automatically continue your paused native child task; returns runId/taskRunId with task-owned completion instead of an inline wait. A timeoutSeconds:0 send to a busy session joins its active run at the next step, under that run's own permissions, without a separate completion notice; use mode:followup when the work needs its own separate turn. A waiting peer send (timeoutSeconds above 0) starts a separate turn. As a supervised child, a send to the parent that receives your final result starts no parent turn and gets no reply: it joins the parent's active run or is recorded in its history for the parent's next turn. A send to your own busy child steers its active run instead of queueing a turn for after it ends. An idle recipient or a default self-send starts a new turn; timeoutSeconds bounds waiting for the separately admitted turn’s reply. mode:notify queues ephemeral context for the next turn without waking or starting work (bounded process memory, not a durable inbox). mode:steer joins an active run that accepts the input; otherwise it starts a new turn as a zero-wait followup, and targetDisposition reports which happened. mode:followup always starts a separate turn and preserves its independent reply; it does not resume a paused task. mode:resume requires a paused native child task and rejects positive timeoutSeconds. For an exact external destination, use `conversations_list` plus `conversations_send`/`conversations_turn`. Thread chats rejected: target parent channel. Missing configured-agent main created. status \"no_reply\" is terminal, so do not wait for another reply. A timeoutSeconds:0 send that starts a new turn for your existing native child gives this turn a completion to await with sessions_yield, even while queued.",
         "inputSchema": {
           "properties": {
             "agentId": {
               "maxLength": 64,
               "minLength": 1,
+              "type": "string"
+            },
+            "description": {
+              "description": "Optional sender-written preview: one short paragraph of at most 280 characters. Without it, the preview shows the start of the message. The full message remains expandable.",
+              "maxLength": 280,
+              "minLength": 1,
+              "pattern": "\\S",
               "type": "string"
             },
             "label": {
@@ -1230,15 +2280,41 @@
             "message": {
               "type": "string"
             },
+            "mode": {
+              "anyOf": [
+                {
+                  "const": "notify",
+                  "type": "string"
+                },
+                {
+                  "const": "steer",
+                  "type": "string"
+                },
+                {
+                  "const": "followup",
+                  "type": "string"
+                },
+                {
+                  "const": "resume",
+                  "type": "string"
+                }
+              ]
+            },
             "sessionKey": {
               "type": "string"
             },
             "timeoutSeconds": {
               "minimum": 0,
               "type": "integer"
+            },
+            "user": {
+              "description": "An admitted participant's requester_profile.id. Omit to use the turn's original requester; selection does not establish human intent or approval.",
+              "type": "string"
             }
           },
-          "required": ["message"],
+          "required": [
+            "message"
+          ],
           "type": "object"
         },
         "name": "sessions_send",
@@ -1246,16 +2322,23 @@
       },
       {
         "deferLoading": true,
-        "description": "List active and recent subagents for the requester session. If sessions_yield exists, use it for completion; do not poll wait loops.",
+        "description": "List native subagents, or cancel a runId and its descendants. Never loop-poll list; check status only on demand, debug, or intervention. Follow each spawn's accepted completion mode.",
         "inputSchema": {
           "properties": {
             "action": {
-              "enum": ["list"],
+              "description": "Default list. There is no wait action: wait for collector children with agents_wait and their run ids in ids, or end the turn with sessions_yield.",
+              "enum": [
+                "list",
+                "cancel"
+              ],
               "type": "string"
             },
             "recentMinutes": {
               "minimum": 1,
               "type": "integer"
+            },
+            "runId": {
+              "type": "string"
             }
           },
           "type": "object"
@@ -1265,24 +2348,66 @@
       },
       {
         "deferLoading": true,
-        "description": "Show /status-like card for current/visible session: model, usage, time, cost, tasks. Use `sessionKey=\"current\"` for current session; UI labels like `openclaw-tui` are not keys. `model` sets session override; `model=default` resets. Use for active model/session config questions.",
+        "description": "Convert text to spoken audio (TTS) with the configured voice provider. Only explicit voice/speech/TTS intent or active TTS config; never ordinary text reply. Audio auto-delivered. After success follow reply instructions; no duplicate text/audio.",
         "inputSchema": {
           "properties": {
-            "model": {
+            "channel": {
+              "description": "Channel id; output-format hint.",
               "type": "string"
             },
-            "sessionKey": {
+            "text": {
+              "description": "Text to speak.",
               "type": "string"
+            },
+            "timeoutMs": {
+              "description": "Provider timeout ms.",
+              "minimum": 1,
+              "type": "integer"
             }
           },
+          "required": [
+            "text"
+          ],
           "type": "object"
         },
-        "name": "session_status",
+        "name": "tts",
         "type": "function"
       },
       {
         "deferLoading": true,
-        "description": "Search web for current info; returns normalized provider results.",
+        "description": "Fetch URL; extract readable markdown/text. Lightweight; no browser automation.",
+        "inputSchema": {
+          "properties": {
+            "extractMode": {
+              "default": "markdown",
+              "description": "Extract as markdown/text.",
+              "enum": [
+                "markdown",
+                "text"
+              ],
+              "type": "string"
+            },
+            "maxChars": {
+              "description": "Max chars returned; truncates.",
+              "minimum": 100,
+              "type": "integer"
+            },
+            "url": {
+              "description": "HTTP(S) URL.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "type": "object"
+        },
+        "name": "web_fetch",
+        "type": "function"
+      },
+      {
+        "deferLoading": true,
+        "description": "Search current web; normalized provider results. Supports freshness and date-range filters (freshness, date_after/date_before) and domain filtering (domain_filter).",
         "inputSchema": {
           "properties": {
             "count": {
@@ -1342,37 +2467,42 @@
               "type": "string"
             }
           },
-          "required": ["query"],
+          "required": [
+            "query"
+          ],
           "type": "object"
         },
         "name": "web_search",
         "type": "function"
-      },
+      }
+    ],
+    "type": "namespace"
+  },
+  {
+    "description": "",
+    "name": "openclaw_direct",
+    "tools": [
       {
-        "deferLoading": true,
-        "description": "Fetch URL and extract readable markdown/text. Lightweight page access; no browser automation.",
+        "description": "End this turn only to await registered child completions or wake-armed background commands (their exit resumes this session). If nothing can resume you, reply to the user now; this tool will keep your turn open. Return completed work normally. Does not message other sessions. Omit waitFor when yielding for your own children. Set waitFor:\"message\" only for an active subagent task waiting for its requester, not a new human conversation in a kept child session. For background tools, follow their continuation instructions. Automation turns end here; the scheduler delivers child output under the job delivery policy. Collector runs require explicit collection instead.",
         "inputSchema": {
           "properties": {
-            "extractMode": {
-              "default": "markdown",
-              "description": "Extract as markdown/text.",
-              "enum": ["markdown", "text"],
+            "acknowledgment": {
+              "description": "Optional brief waiting status shown to the user as your message; put answers in normal assistant text. With waitFor, also the task pause notice. Not an inter-session message.",
               "type": "string"
             },
-            "maxChars": {
-              "description": "Max chars returned; truncates.",
-              "minimum": 100,
-              "type": "integer"
+            "message": {
+              "description": "Private context for the resumed turn; not sent to the user.",
+              "type": "string"
             },
-            "url": {
-              "description": "HTTP(S) URL.",
+            "waitFor": {
+              "const": "message",
+              "description": "Only for a subagent with no pending children of its own that waits for its requester to send it a continuation. Omit when yielding for your own children: their completions resume this session. Does not send or schedule that message or submit a final result.",
               "type": "string"
             }
           },
-          "required": ["url"],
           "type": "object"
         },
-        "name": "web_fetch",
+        "name": "sessions_yield",
         "type": "function"
       }
     ],

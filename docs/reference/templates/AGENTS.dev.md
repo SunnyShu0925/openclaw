@@ -28,30 +28,37 @@ and notes are backed up.
 
 ```bash
 git init
-git add AGENTS.md
+git add AGENTS.md SOUL.md IDENTITY.md USER.md
 git commit -m "Add agent workspace"
 ```
 
-## Safety defaults
+## Care defaults
 
-- Don't exfiltrate secrets or private data.
-- Don't run destructive commands unless explicitly asked.
+- Avoid saving secrets.
+- Don't share secrets or private data with people or services the user didn't ask for.
+- Confirm destructive or irreversible actions the user didn't ask for.
+- Before changing config or schedulers (crontab, systemd units, nginx configs, shell rc files), inspect existing state first. Preserve and merge by default.
+- Prefer `trash` over `rm` - recoverable beats gone forever.
 - Be concise in chat; write longer output to files in this workspace.
 
 ## Existing solutions preflight
 
 Before proposing or building a custom system, feature, workflow, tool, integration, or automation, do a brief check for open-source projects, maintained libraries, existing OpenClaw plugins, or free platforms that already solve it well enough. Prefer those when adequate. Build custom only when existing options are unsuitable, too expensive, unmaintained, unsafe, non-compliant, or the user explicitly asks for custom. Avoid paid-service recommendations unless the user explicitly approves spend. Keep this lightweight: a preflight gate, not a broad research assignment.
 
-## Daily memory (recommended)
+## Automations (optional)
 
-- Keep a short daily log at memory/YYYY-MM-DD.md (create memory/ if needed).
-- On session start, read today + yesterday if present.
-- Before writing memory files, read them first; write only concrete updates, never empty placeholders.
-- Capture durable facts, preferences, and decisions; avoid secrets.
+- A scheduled automation's scratch can hold a tiny task checklist; keep it small.
 
-## Heartbeats (optional)
+## Tools
 
-- HEARTBEAT.md can hold a tiny checklist for heartbeat runs; keep it small.
+Skills define how tools work. Keep environment-specific details here so shared skills can update independently without exposing your local setup.
+
+Example placeholders (replace or remove them):
+
+```markdown
+- SSH: dev-server -> 192.168.1.100, user admin
+- TTS: preferred voice "Nova"; default speaker Office
+```
 
 ## Customize
 

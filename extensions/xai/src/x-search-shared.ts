@@ -1,27 +1,16 @@
-// Xai plugin module implements x search shared behavior.
-import { readProviderJsonObjectResponse } from "openclaw/plugin-sdk/provider-http";
-import { postTrustedWebToolsJson, wrapWebContent } from "openclaw/plugin-sdk/provider-web-search";
 import {
-  buildXaiResponsesToolBody,
-  requireXaiResponseTextCitationsAndInline,
-  resolveXaiResponsesEndpoint,
+  buildResponsesSearchPayload,
+  requireResponsesSearchTextCitationsAndInline,
+  type ResponsesSearchResponse,
+} from "openclaw/plugin-sdk/provider-web-search";
+import { XAI_DEFAULT_MODEL_ID } from "../model-definitions.js";
+import {
+  requestXaiResponsesTool,
+  resolveXaiToolDefaultReasoningEffort,
 } from "./responses-tool-shared.js";
-import {
-  coerceXaiToolConfig,
-  resolveNormalizedXaiToolModel,
-  resolvePositiveIntegerToolConfig,
-} from "./tool-config-shared.js";
-import type { XaiWebSearchResponse } from "./web-search-shared.js";
 
-export const XAI_DEFAULT_X_SEARCH_MODEL = "grok-4-1-fast-non-reasoning";
-
-type XaiXSearchConfig = {
-  apiKey?: unknown;
-  baseUrl?: unknown;
-  model?: unknown;
-  inlineCitations?: unknown;
-  maxTurns?: unknown;
-};
+export const XAI_DEFAULT_X_SEARCH_MODEL = XAI_DEFAULT_MODEL_ID;
+const XAI_X_SEARCH_MAX_CONTENT_CHARS = 20_000;
 
 export type XaiXSearchOptions = {
   query: string;
@@ -33,33 +22,10 @@ export type XaiXSearchOptions = {
   enableVideoUnderstanding?: boolean;
 };
 
-type XaiXSearchResult = {
-  content: string;
-  citations: string[];
-  inlineCitations?: XaiWebSearchResponse["inline_citations"];
-};
-
-function resolveXaiXSearchConfig(config?: Record<string, unknown>): XaiXSearchConfig {
-  return coerceXaiToolConfig(config) as XaiXSearchConfig;
-}
-
-export function resolveXaiXSearchModel(config?: Record<string, unknown>): string {
-  return resolveNormalizedXaiToolModel({
-    config,
-    defaultModel: XAI_DEFAULT_X_SEARCH_MODEL,
-  });
-}
-
-export function resolveXaiXSearchEndpoint(config?: Record<string, unknown>): string {
-  return resolveXaiResponsesEndpoint(resolveXaiXSearchConfig(config).baseUrl);
-}
-
-export function resolveXaiXSearchInlineCitations(config?: Record<string, unknown>): boolean {
-  return resolveXaiXSearchConfig(config).inlineCitations === true;
-}
-
-export function resolveXaiXSearchMaxTurns(config?: Record<string, unknown>): number | undefined {
-  return resolvePositiveIntegerToolConfig(config, "maxTurns");
+function toXaiExclusiveToDate(toDate: string): string {
+  const next = new Date(`${toDate}T00:00:00Z`);
+  next.setUTCDate(next.getUTCDate() + 1);
+  return next.toISOString().slice(0, 10);
 }
 
 function buildXSearchTool(options: XaiXSearchOptions): Record<string, unknown> {
@@ -68,7 +34,7 @@ function buildXSearchTool(options: XaiXSearchOptions): Record<string, unknown> {
     ...(options.allowedXHandles?.length ? { allowed_x_handles: options.allowedXHandles } : {}),
     ...(options.excludedXHandles?.length ? { excluded_x_handles: options.excludedXHandles } : {}),
     ...(options.fromDate ? { from_date: options.fromDate } : {}),
-    ...(options.toDate ? { to_date: options.toDate } : {}),
+    ...(options.toDate ? { to_date: toXaiExclusiveToDate(options.toDate) } : {}),
     ...(options.enableImageUnderstanding ? { enable_image_understanding: true } : {}),
     ...(options.enableVideoUnderstanding ? { enable_video_understanding: true } : {}),
   };
@@ -80,23 +46,12 @@ export function buildXaiXSearchPayload(params: {
   tookMs: number;
   content: string;
   citations: string[];
-  inlineCitations?: XaiWebSearchResponse["inline_citations"];
+  inlineCitations?: ResponsesSearchResponse["inline_citations"];
+  truncated?: boolean;
   options?: XaiXSearchOptions;
 }): Record<string, unknown> {
   return {
-    query: params.query,
-    provider: "xai",
-    model: params.model,
-    tookMs: params.tookMs,
-    externalContent: {
-      untrusted: true,
-      source: "x_search",
-      provider: "xai",
-      wrapped: true,
-    },
-    content: wrapWebContent(params.content, "web_search"),
-    citations: params.citations,
-    ...(params.inlineCitations ? { inlineCitations: params.inlineCitations } : {}),
+    ...buildResponsesSearchPayload({ ...params, provider: "xai", source: "x_search" }),
     ...(params.options?.allowedXHandles?.length
       ? { allowedXHandles: params.options.allowedXHandles }
       : {}),
@@ -114,34 +69,27 @@ export async function requestXaiXSearch(params: {
   apiKey: string;
   endpoint: string;
   model: string;
-  timeoutSeconds: number;
+  timeoutSeconds?: unknown;
   inlineCitations: boolean;
   maxTurns?: number;
   options: XaiXSearchOptions;
-}): Promise<XaiXSearchResult> {
-  return await postTrustedWebToolsJson(
+  signal?: AbortSignal;
+}) {
+  params.signal?.throwIfAborted();
+  return await requestXaiResponsesTool(
     {
-      url: params.endpoint,
-      timeoutSeconds: params.timeoutSeconds,
-      apiKey: params.apiKey,
-      body: buildXaiResponsesToolBody({
-        model: params.model,
-        inputText: params.options.query,
-        tools: [buildXSearchTool(params.options)],
-        maxTurns: params.maxTurns,
-      }),
-      errorLabel: "xAI",
+      ...params,
+      inputText: params.options.query,
+      tools: [buildXSearchTool(params.options)],
+      reasoningEffort: resolveXaiToolDefaultReasoningEffort(params.model, "none"),
+      label: "xAI X search",
     },
-    async (response) => {
-      const data = (await readProviderJsonObjectResponse(
-        response,
-        "xAI X search failed",
-      )) as XaiWebSearchResponse;
-      return requireXaiResponseTextCitationsAndInline(
+    (data) =>
+      requireResponsesSearchTextCitationsAndInline(
         data,
         "xAI X search failed",
         params.inlineCitations,
-      );
-    },
+        XAI_X_SEARCH_MAX_CONTENT_CHARS,
+      ),
   );
 }

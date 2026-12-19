@@ -1,5 +1,10 @@
 import CryptoKit
 import Foundation
+import OpenClawNativeState
+import Synchronization
+#if canImport(Security)
+import Security
+#endif
 
 public enum GatewayDeviceIdentityProfile: String, Sendable {
     case primary
@@ -18,24 +23,17 @@ public enum GatewayDeviceIdentityProfile: String, Sendable {
     }
 
     var authFileName: String {
-        switch self {
-        case .primary:
-            "device-auth.json"
-        case .node:
-            "node-device-auth.json"
-        case .shareExtension:
-            "share-device-auth.json"
-        }
+        self.identityFileName.replacingOccurrences(of: ".json", with: "-auth.json")
     }
 }
 
-public struct DeviceIdentity: Codable, Sendable {
+public struct DeviceIdentity: Codable, Sendable, Equatable {
     public var deviceId: String
     public var publicKey: String
     public var privateKey: String
-    public var createdAtMs: Int
+    public var createdAtMs: Int64
 
-    public init(deviceId: String, publicKey: String, privateKey: String, createdAtMs: Int) {
+    public init(deviceId: String, publicKey: String, privateKey: String, createdAtMs: Int64) {
         self.deviceId = deviceId
         self.publicKey = publicKey
         self.privateKey = privateKey
@@ -43,27 +41,57 @@ public struct DeviceIdentity: Codable, Sendable {
     }
 }
 
+struct DeviceIdentityStateRootState {
+    private(set) var url: URL?
+    private(set) var used = false
+
+    mutating func configure(_ url: URL) -> Bool {
+        let normalized = url.standardizedFileURL
+        if let configured = self.url {
+            return configured == normalized
+        }
+        guard !self.used else { return false }
+        self.url = normalized
+        return true
+    }
+
+    mutating func resolve() -> URL? {
+        self.used = true
+        return self.url
+    }
+}
+
 enum DeviceIdentityPaths {
-    private static let stateDirEnv = ["OPENCLAW_STATE_DIR"]
+    @TaskLocal static var scopedStateDirURL: URL?
+    private static let configuredState = Mutex(DeviceIdentityStateRootState())
+
+    private static let appGroupStateDirAvailable =
+        DeviceIdentityPaths.hasAppGroupEntitlement(OpenClawAppGroup.identifier)
 
     static func stateDirURL() -> URL {
         self.stateDirURL(
             overrideURL: self.stateDirOverrideURL(),
             legacyStateDirURL: self.legacyStateDirURL(),
             appGroupStateDirURL: self.appGroupStateDirURL(),
+            appGroupStateDirAvailable: self.appGroupStateDirAvailable,
             temporaryDirectory: FileManager.default.temporaryDirectory)
+    }
+
+    static func configureStateDirURL(_ url: URL) -> Bool {
+        self.configuredState.withLock { $0.configure(url) }
     }
 
     static func stateDirURL(
         overrideURL: URL?,
         legacyStateDirURL: URL?,
         appGroupStateDirURL: URL?,
+        appGroupStateDirAvailable: Bool = true,
         temporaryDirectory: URL) -> URL
     {
         if let overrideURL {
             return overrideURL
         }
-        if let appGroupStateDirURL {
+        if appGroupStateDirAvailable, let appGroupStateDirURL {
             return appGroupStateDirURL
         }
         if let legacyStateDirURL {
@@ -73,25 +101,49 @@ enum DeviceIdentityPaths {
     }
 
     private static func stateDirOverrideURL() -> URL? {
-        for key in self.stateDirEnv {
-            if let raw = getenv(key) {
-                let value = String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !value.isEmpty {
-                    return URL(fileURLWithPath: value, isDirectory: true)
-                }
+        if let scopedStateDirURL {
+            return scopedStateDirURL
+        }
+        if let configured = configuredState.withLock({ $0.resolve() }) {
+            return configured
+        }
+        if let raw = getenv("OPENCLAW_STATE_DIR") {
+            let value = String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty {
+                return URL(fileURLWithPath: value, isDirectory: true)
             }
         }
         return nil
     }
 
-    private static func legacyStateDirURL() -> URL? {
+    static func legacyStateDirURL() -> URL? {
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             return appSupport.appendingPathComponent("OpenClaw", isDirectory: true)
         }
         return nil
     }
 
-    private static func appGroupStateDirURL() -> URL? {
+    private static func hasAppGroupEntitlement(_ identifier: String) -> Bool {
+        #if os(macOS) && canImport(Security)
+        guard
+            let task = SecTaskCreateFromSelf(nil),
+            let value = SecTaskCopyValueForEntitlement(
+                task,
+                "com.apple.security.application-groups" as CFString,
+                nil)
+        else {
+            return false
+        }
+        guard let groups = value as? [String] else {
+            return false
+        }
+        return groups.contains(identifier)
+        #else
+        return true
+        #endif
+    }
+
+    static func appGroupStateDirURL() -> URL? {
         guard
             let containerURL = FileManager.default
                 .containerURL(forSecurityApplicationGroupIdentifier: OpenClawAppGroup.identifier)
@@ -100,97 +152,163 @@ enum DeviceIdentityPaths {
         }
         return containerURL.appendingPathComponent("OpenClaw", isDirectory: true)
     }
+
+    struct LegacyIdentitySource: Equatable {
+        let stateDirURL: URL
+        let identityURL: URL
+        let authURL: URL
+    }
+
+    static func legacyIdentitySources(
+        profile: GatewayDeviceIdentityProfile) -> [LegacyIdentitySource]
+    {
+        let selectedStateDirURL = self.stateDirURL()
+        let roots: [URL] = if self.scopedStateDirURL != nil || self.stateDirOverrideURL() != nil {
+            [selectedStateDirURL]
+        } else {
+            [selectedStateDirURL, self.appGroupStateDirURL(), self.legacyStateDirURL()]
+                .compactMap(\.self)
+        }
+
+        var seen = Set<String>()
+        return roots.compactMap { root in
+            let standardizedRoot = root.standardizedFileURL
+            guard seen.insert(standardizedRoot.path).inserted else { return nil }
+            let identityDirURL = standardizedRoot.appendingPathComponent("identity", isDirectory: true)
+            return LegacyIdentitySource(
+                stateDirURL: standardizedRoot,
+                identityURL: identityDirURL.appendingPathComponent(profile.identityFileName, isDirectory: false),
+                authURL: identityDirURL.appendingPathComponent(profile.authFileName, isDirectory: false))
+        }
+    }
+}
+
+struct DeviceIdentityMaterial: Equatable {
+    let identity: DeviceIdentity
+    let publicKeyPEM: String
+    let privateKeyPEM: String
 }
 
 public enum DeviceIdentityStore {
-    private static let ed25519SPKIPrefix = Data([
+    static let ed25519SPKIPrefix = Data([
         0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65,
         0x70, 0x03, 0x21, 0x00,
     ])
-    private static let ed25519PKCS8PrivatePrefix = Data([
+    static let ed25519PKCS8PrivatePrefix = Data([
         0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
         0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
     ])
 
-    public static func loadOrCreate() -> DeviceIdentity {
-        self.loadOrCreate(profile: .primary)
+    static func storageError(_ message: String) -> NSError {
+        NSError(
+            domain: "ai.openclaw.device-identity-store",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    public static func loadOrCreate(profile: GatewayDeviceIdentityProfile) -> DeviceIdentity {
-        self.loadOrCreate(fileURL: self.fileURL(profile: profile))
+    public static var stateDirectoryURL: URL {
+        DeviceIdentityPaths.stateDirURL()
     }
 
-    static func loadOrCreate(fileURL url: URL) -> DeviceIdentity {
-        if let data = try? Data(contentsOf: url) {
-            switch self.decodeStoredIdentity(data) {
-            case let .identity(decoded):
-                return decoded
-            case .recognizedInvalid:
-                return self.generate()
-            case .unknown:
-                break
-            }
+    @discardableResult
+    public static func configureStateDirectory(_ url: URL) -> Bool {
+        DeviceIdentityPaths.configureStateDirURL(url)
+    }
+
+    #if compiler(>=6.4)
+    nonisolated(nonsending) static func withStateDirectory<T>(
+        _ url: URL,
+        operation: () async throws -> T) async rethrows -> T
+    {
+        try await DeviceIdentityPaths.$scopedStateDirURL.withValue(url) {
+            try await operation()
         }
-        let identity = self.generate()
-        self.save(identity, to: url)
-        return identity
+    }
+    #else
+    static func withStateDirectory<T>(
+        _ url: URL,
+        operation: () async throws -> T,
+        isolation: isolated (any Actor)? = #isolation) async rethrows -> T
+    {
+        try await DeviceIdentityPaths.$scopedStateDirURL.withValue(
+            url,
+            operation: operation,
+            isolation: isolation)
+    }
+    #endif
+
+    public static func loadOrCreate(profile: GatewayDeviceIdentityProfile = .primary) -> DeviceIdentity {
+        do {
+            return try self.loadOrCreatePersistedOrThrow(profile: profile)
+        } catch {
+            preconditionFailure("Could not persist the OpenClaw device identity: \(error.localizedDescription)")
+        }
     }
 
-    private enum DecodeResult {
-        case identity(DeviceIdentity)
-        case recognizedInvalid
-        case unknown
+    public static func loadOrCreatePersisted(
+        profile: GatewayDeviceIdentityProfile = .primary) -> DeviceIdentity?
+    {
+        try? self.loadOrCreatePersistedOrThrow(profile: profile)
     }
 
-    private static func decodeStoredIdentity(_ data: Data) -> DecodeResult {
-        let decoder = JSONDecoder()
-        if let decoded = try? decoder.decode(DeviceIdentity.self, from: data) {
-            guard let identity = self.normalizedRawIdentity(decoded) else {
-                return .recognizedInvalid
+    static func loadOrCreatePersistedOrThrow(
+        profile: GatewayDeviceIdentityProfile = .primary) throws -> DeviceIdentity
+    {
+        let stateDirURL = DeviceIdentityPaths.stateDirURL()
+        do {
+            if DeviceCredentialAccess.isRemote {
+                let candidate = self.generateMaterial()
+                var create = ClientCredentialOperation(kind: .identityCreate)
+                create.identity = .init(
+                    key: profile.rawValue,
+                    deviceID: candidate.identity.deviceId,
+                    publicKeyPEM: candidate.publicKeyPEM,
+                    privateKeyPEM: candidate.privateKeyPEM,
+                    createdAtMs: candidate.identity.createdAtMs,
+                    updatedAtMs: candidate.identity.createdAtMs)
+                guard let row = try DeviceCredentialAccess.execute(root: stateDirURL, operation: create).identity else {
+                    throw self.storageError("The credential owner did not persist an identity")
+                }
+                return try self.material(
+                    deviceId: row.deviceID,
+                    publicKeyPEM: row.publicKeyPEM,
+                    privateKeyPEM: row.privateKeyPEM,
+                    createdAtMs: row.createdAtMs).identity
             }
-            return .identity(identity)
+            return try DeviceIdentitySQLiteStore.loadOrCreate(
+                destinationStateDirURL: stateDirURL,
+                profile: profile,
+                legacySources: DeviceIdentityPaths.legacyIdentitySources(profile: profile))
+        } catch let error as OpenClawNativeStateError {
+            throw OpenClawNativeStateError(
+                "Could not access the persisted device identity: \(error.localizedDescription)",
+                code: error.code)
+        } catch {
+            throw NSError(
+                domain: "ai.openclaw.device-identity-store",
+                code: 2,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Could not access the persisted device identity: \(error.localizedDescription)",
+                    NSUnderlyingErrorKey: error,
+                ])
         }
-
-        if let decoded = try? decoder.decode(PemDeviceIdentity.self, from: data) {
-            guard decoded.version == 1,
-                  let publicKeyData = self.rawPublicKey(fromPEM: decoded.publicKeyPem),
-                  let privateKeyData = self.rawPrivateKey(fromPEM: decoded.privateKeyPem),
-                  self.keyPairMatches(publicKeyData: publicKeyData, privateKeyData: privateKeyData)
-            else {
-                return .recognizedInvalid
-            }
-            return .identity(DeviceIdentity(
-                deviceId: self.deviceId(publicKeyData: publicKeyData),
-                publicKey: publicKeyData.base64EncodedString(),
-                privateKey: privateKeyData.base64EncodedString(),
-                createdAtMs: decoded.createdAtMs))
-        }
-
-        return self.hasRecognizedIdentityShape(data) ? .recognizedInvalid : .unknown
     }
 
     public static func signPayload(_ payload: String, identity: DeviceIdentity) -> String? {
-        guard let privateKeyData = Data(base64Encoded: identity.privateKey) else { return nil }
-        do {
-            let privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: privateKeyData)
-            let signature = try privateKey.signature(for: Data(payload.utf8))
-            return self.base64UrlEncode(signature)
-        } catch {
-            return nil
-        }
+        guard let privateKeyData = Data(base64Encoded: identity.privateKey),
+              let privateKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: privateKeyData),
+              let signature = try? privateKey.signature(for: Data(payload.utf8))
+        else { return nil }
+        return self.base64UrlEncode(signature)
     }
 
-    private static func generate() -> DeviceIdentity {
+    static func generateMaterial() -> DeviceIdentityMaterial {
         let privateKey = Curve25519.Signing.PrivateKey()
-        let publicKey = privateKey.publicKey
-        let publicKeyData = publicKey.rawRepresentation
-        let privateKeyData = privateKey.rawRepresentation
-        let deviceId = self.deviceId(publicKeyData: publicKeyData)
-        return DeviceIdentity(
-            deviceId: deviceId,
-            publicKey: publicKeyData.base64EncodedString(),
-            privateKey: privateKeyData.base64EncodedString(),
-            createdAtMs: Int(Date().timeIntervalSince1970 * 1000))
+        return self.material(
+            publicKeyData: privateKey.publicKey.rawRepresentation,
+            privateKeyData: privateKey.rawRepresentation,
+            createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))
     }
 
     private static func base64UrlEncode(_ data: Data) -> String {
@@ -206,39 +324,95 @@ public enum DeviceIdentityStore {
         return self.base64UrlEncode(data)
     }
 
-    private static func normalizedRawIdentity(_ identity: DeviceIdentity) -> DeviceIdentity? {
-        guard !identity.deviceId.isEmpty,
-              let publicKeyData = Data(base64Encoded: identity.publicKey),
-              let privateKeyData = Data(base64Encoded: identity.privateKey)
-        else { return nil }
-
-        guard publicKeyData.count == 32, privateKeyData.count == 32,
-              self.keyPairMatches(publicKeyData: publicKeyData, privateKeyData: privateKeyData)
-        else { return nil }
-        return DeviceIdentity(
-            deviceId: self.deviceId(publicKeyData: publicKeyData),
-            publicKey: identity.publicKey,
-            privateKey: identity.privateKey,
-            createdAtMs: identity.createdAtMs)
+    static func material(fromLegacyData data: Data) throws -> DeviceIdentityMaterial {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DeviceIdentityStore.storageError("Legacy device identity is not a JSON object")
+        }
+        let keys = Set(object.keys)
+        let decoder = JSONDecoder()
+        if keys == ["deviceId", "publicKey", "privateKey", "createdAtMs"],
+           let decoded = try? decoder.decode(DeviceIdentity.self, from: data),
+           decoded.createdAtMs >= 0
+        {
+            guard !decoded.deviceId.isEmpty,
+                  let publicKeyData = Data(base64Encoded: decoded.publicKey),
+                  let privateKeyData = Data(base64Encoded: decoded.privateKey),
+                  publicKeyData.count == 32, privateKeyData.count == 32,
+                  keyPairMatches(publicKeyData: publicKeyData, privateKeyData: privateKeyData)
+            else {
+                throw DeviceIdentityStore
+                    .storageError("Legacy raw device identity has invalid key material or deviceId")
+            }
+            return DeviceIdentityMaterial(
+                identity: DeviceIdentity(
+                    deviceId: self.deviceId(publicKeyData: publicKeyData),
+                    publicKey: decoded.publicKey,
+                    privateKey: decoded.privateKey,
+                    createdAtMs: decoded.createdAtMs),
+                publicKeyPEM: self.pem(label: "PUBLIC KEY", der: self.ed25519SPKIPrefix + publicKeyData),
+                privateKeyPEM: self.pem(label: "PRIVATE KEY", der: self.ed25519PKCS8PrivatePrefix + privateKeyData))
+        }
+        if keys == ["version", "deviceId", "publicKeyPem", "privateKeyPem", "createdAtMs"],
+           let decoded = try? decoder.decode(PemDeviceIdentity.self, from: data)
+        {
+            guard decoded.version == 1, decoded.createdAtMs >= 0,
+                  let publicKeyData = rawPublicKey(fromPEM: decoded.publicKeyPem),
+                  let privateKeyData = rawPrivateKey(fromPEM: decoded.privateKeyPem),
+                  keyPairMatches(publicKeyData: publicKeyData, privateKeyData: privateKeyData)
+            else {
+                throw DeviceIdentityStore.storageError("Legacy PEM device identity has invalid key material")
+            }
+            return self.material(
+                publicKeyData: publicKeyData,
+                privateKeyData: privateKeyData,
+                createdAtMs: decoded.createdAtMs)
+        }
+        throw DeviceIdentityStore.storageError("Legacy device identity has an unsupported shape")
     }
 
-    private static func rawPublicKey(fromPEM pem: String) -> Data? {
-        guard let der = self.derData(fromPEM: pem),
+    static func material(
+        deviceId: String,
+        publicKeyPEM: String,
+        privateKeyPEM: String,
+        createdAtMs: Int64) throws -> DeviceIdentityMaterial
+    {
+        guard createdAtMs >= 0,
+              let publicKeyData = rawPublicKey(fromPEM: publicKeyPEM),
+              let privateKeyData = rawPrivateKey(fromPEM: privateKeyPEM),
+              keyPairMatches(publicKeyData: publicKeyData, privateKeyData: privateKeyData)
+        else {
+            throw DeviceIdentityStore.storageError("SQLite device identity has invalid key material")
+        }
+        let canonical = self.material(
+            publicKeyData: publicKeyData,
+            privateKeyData: privateKeyData,
+            createdAtMs: createdAtMs)
+        guard canonical.identity.deviceId == deviceId else {
+            throw DeviceIdentityStore.storageError("SQLite device identity deviceId does not match its public key")
+        }
+        guard canonical.publicKeyPEM == publicKeyPEM, canonical.privateKeyPEM == privateKeyPEM else {
+            throw DeviceIdentityStore.storageError("SQLite device identity PEM is not canonical")
+        }
+        return canonical
+    }
+
+    static func rawPublicKey(fromPEM pem: String) -> Data? {
+        guard let der = derData(fromPEM: pem, label: "PUBLIC KEY"),
               der.count == self.ed25519SPKIPrefix.count + 32,
               der.prefix(self.ed25519SPKIPrefix.count) == self.ed25519SPKIPrefix
         else { return nil }
         return der.suffix(32)
     }
 
-    private static func rawPrivateKey(fromPEM pem: String) -> Data? {
-        guard let der = self.derData(fromPEM: pem),
+    static func rawPrivateKey(fromPEM pem: String) -> Data? {
+        guard let der = derData(fromPEM: pem, label: "PRIVATE KEY"),
               der.count == self.ed25519PKCS8PrivatePrefix.count + 32,
               der.prefix(self.ed25519PKCS8PrivatePrefix.count) == self.ed25519PKCS8PrivatePrefix
         else { return nil }
         return der.suffix(32)
     }
 
-    private static func keyPairMatches(publicKeyData: Data, privateKeyData: Data) -> Bool {
+    static func keyPairMatches(publicKeyData: Data, privateKeyData: Data) -> Bool {
         guard let privateKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: privateKeyData)
         else {
             return false
@@ -246,45 +420,47 @@ public enum DeviceIdentityStore {
         return privateKey.publicKey.rawRepresentation == publicKeyData
     }
 
-    private static func derData(fromPEM pem: String) -> Data? {
-        let body = pem
-            .split(whereSeparator: \.isNewline)
-            .filter { !$0.hasPrefix("-----") }
-            .joined()
-        return Data(base64Encoded: body)
+    private static func derData(fromPEM pem: String, label: String) -> Data? {
+        let lines = pem.split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count >= 4,
+              lines.first == "-----BEGIN \(label)-----",
+              lines[lines.count - 2] == "-----END \(label)-----",
+              lines.last?.isEmpty == true
+        else { return nil }
+        let body = lines.dropFirst().dropLast(2)
+        guard !body.isEmpty, body.allSatisfy({ !$0.isEmpty && $0.count <= 64 }) else { return nil }
+        return Data(base64Encoded: body.joined())
     }
 
-    private static func hasRecognizedIdentityShape(_ data: Data) -> Bool {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return false
-        }
-        return object.keys.contains("publicKeyPem")
-            || object.keys.contains("privateKeyPem")
-            || object.keys.contains("publicKey")
-            || object.keys.contains("privateKey")
-    }
-
-    private static func deviceId(publicKeyData: Data) -> String {
+    static func deviceId(publicKeyData: Data) -> String {
         SHA256.hash(data: publicKeyData).compactMap { String(format: "%02x", $0) }.joined()
     }
 
-    private static func save(_ identity: DeviceIdentity, to url: URL) {
-        do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(identity)
-            try data.write(to: url, options: [.atomic])
-        } catch {
-            // best-effort only
-        }
+    static func material(
+        publicKeyData: Data,
+        privateKeyData: Data,
+        createdAtMs: Int64) -> DeviceIdentityMaterial
+    {
+        let identity = DeviceIdentity(
+            deviceId: deviceId(publicKeyData: publicKeyData),
+            publicKey: publicKeyData.base64EncodedString(),
+            privateKey: privateKeyData.base64EncodedString(),
+            createdAtMs: createdAtMs)
+        return DeviceIdentityMaterial(
+            identity: identity,
+            publicKeyPEM: self.pem(label: "PUBLIC KEY", der: self.ed25519SPKIPrefix + publicKeyData),
+            privateKeyPEM: self.pem(label: "PRIVATE KEY", der: self.ed25519PKCS8PrivatePrefix + privateKeyData))
     }
 
-    private static func fileURL(profile: GatewayDeviceIdentityProfile) -> URL {
-        let base = DeviceIdentityPaths.stateDirURL()
-        return base
-            .appendingPathComponent("identity", isDirectory: true)
-            .appendingPathComponent(profile.identityFileName, isDirectory: false)
+    private static func pem(label: String, der: Data) -> String {
+        let base64 = der.base64EncodedString()
+        let fence = String(repeating: "-", count: 5)
+        let lines = stride(from: 0, to: base64.count, by: 64).map { offset -> String in
+            let start = base64.index(base64.startIndex, offsetBy: offset)
+            let end = base64.index(start, offsetBy: min(64, base64.distance(from: start, to: base64.endIndex)))
+            return String(base64[start..<end])
+        }
+        return "\(fence)BEGIN \(label)\(fence)\n\(lines.joined(separator: "\n"))\n\(fence)END \(label)\(fence)\n"
     }
 }
 
@@ -293,5 +469,5 @@ private struct PemDeviceIdentity: Codable {
     var deviceId: String
     var publicKeyPem: String
     var privateKeyPem: String
-    var createdAtMs: Int
+    var createdAtMs: Int64
 }

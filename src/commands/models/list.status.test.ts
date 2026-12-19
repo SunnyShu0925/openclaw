@@ -1,1896 +1,899 @@
-// Model list status tests cover status column construction and auth/probe summaries.
-import { describe, expect, it, type Mock, vi } from "vitest";
+import chalk from "chalk";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as terminalTable from "../../../packages/terminal-core/src/table.js";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import {
+  createApiKeyCredential,
+  createOAuthRefreshCredential,
+} from "../../agents/auth-profiles/credential-fixtures.test-support.js";
+import {
+  createFailedOAuthRefreshFence,
+  createOAuthRefreshFence,
+} from "../../agents/auth-profiles/oauth-refresh-marker.js";
+import type { AuthProfileStore } from "../../agents/auth-profiles/types.js";
+import { model as createModel, row } from "../../agents/model-catalog-fixtures.test-support.js";
+import * as openAIModelRoutes from "../../agents/openai-model-routes.js";
+import type { AgentModelConfig } from "../../config/types.agents-shared.js";
+import type { ModelDefinitionConfig, OpenClawConfig } from "../../config/types.js";
+import * as gateway from "../../gateway/call.js";
+import * as gatewayLock from "../../infra/gateway-lock.js";
+import { getCurrentPluginMetadataSnapshot } from "../../plugins/current-plugin-metadata-snapshot.js";
+import { setCurrentPluginMetadataSnapshot } from "../../plugins/current-plugin-metadata.test-support.js";
+import { clearPluginMetadataLifecycleCaches } from "../../plugins/plugin-metadata-lifecycle.js";
 import { withEnvAsync } from "../../test-utils/env.js";
+import { createTestRuntime } from "../test-runtime-config-helpers.js";
 
 const mocks = vi.hoisted(() => {
-  type MockAuthProfile = { provider: string; [key: string]: unknown };
-  const store = {
-    version: 1,
-    profiles: {
-      "anthropic:default": {
-        type: "oauth",
-        provider: "anthropic",
-        access: "sk-ant-oat01-ACCESS-TOKEN-1234567890",
-        refresh: "sk-ant-ort01-REFRESH-TOKEN-1234567890", // pragma: allowlist secret
-        expires: Date.now() + 60_000,
-        email: "peter@example.com",
-      },
-      "anthropic:work": {
-        type: "api_key",
-        provider: "anthropic",
-        key: "sk-ant-api-0123456789abcdefghijklmnopqrstuvwxyz", // pragma: allowlist secret
-      },
-      "openai:default": {
-        type: "oauth",
-        provider: "openai",
-        access: "eyJhbGciOi-ACCESS",
-        refresh: "oai-refresh-1234567890",
-        expires: Date.now() + 60_000,
-      },
-      "openai:api-key": {
-        type: "api_key",
-        provider: "openai",
-        key: "abc123", // pragma: allowlist secret
-      },
-    } as Record<string, MockAuthProfile>,
-    order: undefined as Record<string, string[]> | undefined,
+  const store: AuthProfileStore = { version: 1, profiles: {} };
+  const envCandidateMap = {
+    anthropic: ["ANTHROPIC_API_KEY"],
+    google: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    openai: ["OPENAI_OAUTH_TOKEN", "OPENAI_API_KEY"],
   };
-
   return {
     store,
     resolveAgentDir: vi.fn().mockReturnValue("/tmp/openclaw-agent"),
     resolveAgentWorkspaceDir: vi.fn().mockReturnValue("/tmp/openclaw-agent/workspace"),
-    resolveDefaultAgentId: vi.fn().mockReturnValue("main"),
-    resolveSessionAgentIds: vi.fn(({ agentId }: { agentId?: string } = {}) => ({
-      defaultAgentId: "main",
-      sessionAgentId: agentId ?? "main",
-    })),
-    resolveAgentExplicitModelPrimary: vi.fn().mockReturnValue(undefined),
-    resolveAgentEffectiveModelPrimary: vi.fn().mockReturnValue(undefined),
-    resolveAgentModelFallbacksOverride: vi.fn().mockReturnValue(undefined),
-    listAgentIds: vi.fn().mockReturnValue(["main", "jeremiah"]),
-    listAgentEntries: vi.fn().mockReturnValue([{ id: "main" }, { id: "jeremiah" }]),
     ensureAuthProfileStore: vi.fn().mockReturnValue(store),
-    listProfilesForProvider: vi.fn((s: typeof store, provider: string) => {
-      return Object.entries(s.profiles)
-        .filter(([, cred]) => cred.provider === provider)
-        .map(([id]) => id);
-    }),
+    getRuntimeAuthProfileStoreSnapshot: vi.fn(),
     loadPersistedAuthProfileStore: vi.fn().mockReturnValue(store),
-    resolveAuthProfileDisplayLabel: vi.fn(({ profileId }: { profileId: string }) => profileId),
-    resolveAuthStorePathForDisplay: vi.fn(
-      (agentDir?: string) => `${agentDir ?? "/tmp/openclaw-agent"}/auth-profiles.json`,
+    resolveAuthStorePathForDisplayAsync: vi.fn(
+      async (agentDir?: string) => `${agentDir ?? "/tmp/openclaw-agent"}/auth-profiles.json`,
     ),
-    resolveProfileUnusableUntilForDisplay: vi.fn().mockReturnValue(undefined),
-    resolveEnvApiKey: vi.fn((provider: string) => {
-      if (provider === "openai") {
-        return {
-          apiKey: "sk-openai-0123456789abcdefghijklmnopqrstuvwxyz", // pragma: allowlist secret
-          source: "shell env: OPENAI_API_KEY",
-        };
-      }
-      if (provider === "anthropic") {
-        return {
-          apiKey: "sk-ant-oat01-ACCESS-TOKEN-1234567890", // pragma: allowlist secret
-          source: "env: ANTHROPIC_OAUTH_TOKEN",
-        };
-      }
-      if (provider === "minimax") {
-        return {
-          apiKey: "sk-minimax-0123456789abcdefghijklmnopqrstuvwxyz", // pragma: allowlist secret
-          source: "env: MINIMAX_API_KEY",
-        };
-      }
-      if (provider === "fal") {
-        return {
-          apiKey: "fal_test_0123456789abcdefghijklmnopqrstuvwxyz", // pragma: allowlist secret
-          source: "env: FAL_KEY",
-        };
-      }
-      return null;
-    }),
+    resolveEnvApiKey: vi.fn((_provider: string): { apiKey: string; source: string } | null => null),
     resolveProviderEnvAuthLookupMaps: vi.fn().mockReturnValue({
       aliasMap: { "codex-cli": "openai" },
-      envCandidateMap: {
-        anthropic: ["ANTHROPIC_API_KEY"],
-        google: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        minimax: ["MINIMAX_API_KEY"],
-        "minimax-portal": ["MINIMAX_OAUTH_TOKEN", "MINIMAX_API_KEY"],
-        openai: ["OPENAI_OAUTH_TOKEN", "OPENAI_API_KEY"],
-        fal: ["FAL_KEY"],
-      },
+      envCandidateMap,
       authEvidenceMap: {},
     }),
-    listProviderEnvAuthLookupKeys: vi
-      .fn()
-      .mockImplementation(() => [
-        "anthropic",
-        "google",
-        "minimax",
-        "minimax-portal",
-        "openai",
-        "openai",
-        "fal",
-      ]),
-    listKnownProviderEnvApiKeyNames: vi
-      .fn()
-      .mockReturnValue([
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "MINIMAX_API_KEY",
-        "MINIMAX_OAUTH_TOKEN",
-        "OPENAI_API_KEY",
-        "OPENAI_OAUTH_TOKEN",
-        "FAL_KEY",
-      ]),
-    hasUsableCustomProviderApiKey: vi.fn().mockReturnValue(false),
-    resolveUsableCustomProviderApiKey: vi.fn().mockReturnValue(null),
-    getCustomProviderApiKey: vi.fn().mockReturnValue(undefined),
-    getShellEnvAppliedKeys: vi.fn().mockReturnValue(["OPENAI_API_KEY", "ANTHROPIC_OAUTH_TOKEN"]),
-    shouldEnableShellEnvFallback: vi.fn().mockReturnValue(true),
-    createConfigIO: vi.fn().mockReturnValue({
-      configPath: "/tmp/openclaw-dev/openclaw.json",
-    }),
-    loadConfig: vi.fn().mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "anthropic/claude-opus-4-6", fallbacks: [] },
-          models: { "anthropic/claude-opus-4-6": { alias: "Opus" } },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    }),
+    listProviderEnvAuthLookupKeys: vi.fn(() => ["anthropic", "google", "openai", "openai"]),
+    listKnownProviderEnvApiKeyNames: vi.fn(() => Object.values(envCandidateMap).flat().toSorted()),
+    createConfigIO: vi.fn(() => ({ configPath: "/tmp/openclaw-dev/openclaw.json" })),
+    loadConfig: vi.fn(),
     loadProviderUsageSummary: vi.fn().mockResolvedValue(undefined),
+    runAuthProbes: vi
+      .fn<typeof import("./list.probe.js").runAuthProbes>()
+      .mockImplementation(async ({ options }) => ({
+        startedAt: 0,
+        finishedAt: 0,
+        durationMs: 0,
+        totalTargets: 0,
+        options,
+        results: [],
+      })),
     resolveRuntimeSyntheticAuthProviderRefs: vi.fn().mockReturnValue([]),
-    resolveProviderSyntheticAuthWithPlugin: vi.fn().mockReturnValue(undefined),
+    resolveProviderSyntheticAuthWithPlugin: vi.fn(),
+    resolveAgentHarnessOwnerPluginIds: vi.fn().mockReturnValue(["codex"]),
+    runPluginPayloadSmokeCheckForManifestRecords: vi
+      .fn()
+      .mockResolvedValue({ checked: ["codex"], failures: [] }),
+    resolveAgentHarnessRuntimeAvailability: vi.fn().mockReturnValue({
+      status: "available",
+      ownerPluginIds: ["codex"],
+    }),
+    loadModelCatalog: vi.fn().mockResolvedValue([]),
+    modelCatalogRouteVariants: undefined as unknown[] | undefined,
   };
 });
 
-vi.mock("../../agents/agent-scope.js", () => ({
+vi.mock("../../agents/agent-scope.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../agents/agent-scope.js")>()),
   resolveAgentDir: mocks.resolveAgentDir,
   resolveAgentWorkspaceDir: mocks.resolveAgentWorkspaceDir,
-  resolveDefaultAgentId: mocks.resolveDefaultAgentId,
-  resolveSessionAgentIds: mocks.resolveSessionAgentIds,
-  resolveAgentExplicitModelPrimary: mocks.resolveAgentExplicitModelPrimary,
-  resolveAgentEffectiveModelPrimary: mocks.resolveAgentEffectiveModelPrimary,
-  resolveAgentModelFallbacksOverride: mocks.resolveAgentModelFallbacksOverride,
-  listAgentIds: mocks.listAgentIds,
-  listAgentEntries: mocks.listAgentEntries,
 }));
 vi.mock("../../agents/workspace.js", () => ({
   resolveDefaultAgentWorkspaceDir: vi.fn().mockReturnValue("/tmp/openclaw-agent/workspace"),
 }));
-vi.mock("../../agents/auth-profiles/display.js", () => ({
-  resolveAuthProfileDisplayLabel: mocks.resolveAuthProfileDisplayLabel,
-}));
-vi.mock("../../agents/auth-profiles/paths.js", () => ({
-  resolveAuthStorePathForDisplay: mocks.resolveAuthStorePathForDisplay,
+vi.mock("../../agents/auth-profiles/paths.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../agents/auth-profiles/paths.js")>()),
+  resolveAuthStorePathForDisplayAsync: mocks.resolveAuthStorePathForDisplayAsync,
 }));
 vi.mock("../../agents/auth-profiles/persisted.js", () => ({
   loadPersistedAuthProfileStore: mocks.loadPersistedAuthProfileStore,
 }));
-vi.mock("../../agents/auth-profiles/profiles.js", () => ({
-  listProfilesForProvider: mocks.listProfilesForProvider,
+vi.mock("../../agents/auth-profiles/store.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../agents/auth-profiles/store.js")>()),
+  getRuntimeAuthProfileStoreSnapshot: mocks.getRuntimeAuthProfileStoreSnapshot,
 }));
-vi.mock("../../agents/auth-profiles/store.js", () => ({
-  ensureAuthProfileStore: mocks.ensureAuthProfileStore,
-  ensureAuthProfileStoreWithoutExternalProfiles: mocks.ensureAuthProfileStore,
+vi.mock("../../agents/auth-profiles/store-runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../agents/auth-profiles/store-runtime.js")>()),
+  ensureAuthProfileStoreAsync: async (...args: unknown[]) => mocks.ensureAuthProfileStore(...args),
+  ensureAuthProfileStoreWithoutExternalProfilesAsync: async (...args: unknown[]) =>
+    mocks.ensureAuthProfileStore(...args),
 }));
-vi.mock("../../agents/auth-profiles/usage.js", () => ({
-  resolveProfileUnusableUntilForDisplay: mocks.resolveProfileUnusableUntilForDisplay,
-}));
-vi.mock("../../agents/auth-health.js", () => ({
-  DEFAULT_OAUTH_WARN_MS: 86_400_000,
-  buildAuthHealthSummary: vi.fn(
-    ({ store, warnAfterMs }: { store: typeof mocks.store; warnAfterMs: number }) => {
-      const profiles = Object.entries(store.profiles).map(([profileId, profile]) => ({
-        profileId,
-        provider: profile.provider,
-        type: profile.type ?? "api_key",
-        status: profile.type === "api_key" ? "static" : "ok",
-        source: "store",
-        label: profileId,
-      }));
-      return {
-        now: Date.now(),
-        warnAfterMs,
-        profiles,
-        providers: profiles.map((profile) => ({
-          provider: profile.provider,
-          status: profile.status,
-          profiles: [profile],
-        })),
-      };
-    },
-  ),
-  formatRemainingShort: vi.fn(() => "1h"),
-}));
-vi.mock("../../agents/model-auth.js", () => ({
+vi.mock("../../agents/model-auth-env.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../agents/model-auth-env.js")>()),
   resolveEnvApiKey: mocks.resolveEnvApiKey,
-  hasUsableCustomProviderApiKey: mocks.hasUsableCustomProviderApiKey,
-  resolveUsableCustomProviderApiKey: mocks.resolveUsableCustomProviderApiKey,
-  getCustomProviderApiKey: mocks.getCustomProviderApiKey,
 }));
 vi.mock("../../agents/model-auth-env-vars.js", () => ({
   listProviderEnvAuthLookupKeys: mocks.listProviderEnvAuthLookupKeys,
   resolveProviderEnvAuthLookupMaps: mocks.resolveProviderEnvAuthLookupMaps,
   listKnownProviderEnvApiKeyNames: mocks.listKnownProviderEnvApiKeyNames,
 }));
-vi.mock("../../agents/provider-auth-aliases.js", () => ({
-  resolveProviderAuthAliasMap: vi.fn(() => ({ "codex-cli": "openai" })),
-  resolveProviderIdForAuth: vi.fn((provider: string) =>
-    provider === "codex-cli" ? "openai" : provider,
-  ),
-}));
 vi.mock("../../agents/model-selection-cli.js", () => ({
-  isCliProvider: vi.fn(
-    (provider: string, cfg?: { agents?: { defaults?: { cliBackends?: object } } }) =>
-      Object.hasOwn(cfg?.agents?.defaults?.cliBackends ?? {}, provider),
-  ),
+  isCliProvider: vi.fn((provider: string) => provider === "claude-cli"),
 }));
-vi.mock("../../infra/shell-env.js", () => ({
-  getShellEnvAppliedKeys: mocks.getShellEnvAppliedKeys,
-  shouldEnableShellEnvFallback: mocks.shouldEnableShellEnvFallback,
-}));
-vi.mock("../../config/config.js", () => ({
+vi.mock("../../config/config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/config.js")>()),
   createConfigIO: mocks.createConfigIO,
 }));
+vi.mock("./list.probe.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./list.probe.js")>()),
+  runAuthProbes: mocks.runAuthProbes,
+}));
 vi.mock("./load-config.js", () => ({
-  loadModelsConfig: vi.fn(async () => mocks.loadConfig()),
+  loadModelsConfig: async () => mocks.loadConfig(),
 }));
 vi.mock("../../infra/provider-usage.js", () => ({
   formatUsageWindowSummary: vi.fn().mockReturnValue("-"),
   loadProviderUsageSummary: mocks.loadProviderUsageSummary,
   resolveUsageProviderId: vi.fn((providerId: string) => providerId),
 }));
-vi.mock("../../plugins/synthetic-auth.runtime.js", () => ({
+vi.mock("../../plugins/synthetic-auth.runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../plugins/synthetic-auth.runtime.js")>()),
   resolveRuntimeSyntheticAuthProviderRefs: mocks.resolveRuntimeSyntheticAuthProviderRefs,
 }));
 vi.mock("../../plugins/provider-runtime.js", () => ({
-  resolveProviderSyntheticAuthWithPlugin: mocks.resolveProviderSyntheticAuthWithPlugin,
+  prepareProviderSyntheticAuthWithPlugin: mocks.resolveProviderSyntheticAuthWithPlugin,
+}));
+vi.mock("../../agents/harness/runtime-plugin.js", () => ({
+  resolveAgentHarnessOwnerPluginIds: mocks.resolveAgentHarnessOwnerPluginIds,
+  resolveAgentHarnessRuntimeAvailability: mocks.resolveAgentHarnessRuntimeAvailability,
+}));
+vi.mock("../../plugins/payload-verification.js", () => ({
+  runPluginPayloadSmokeCheckForManifestRecords: mocks.runPluginPayloadSmokeCheckForManifestRecords,
+}));
+vi.mock("../../agents/prepared-model-catalog.js", () => ({
+  loadProviderScopedThinkingCatalog: vi.fn(async () => []),
+  loadPreparedModelCatalogSnapshot: async (...args: unknown[]) => {
+    const entries = await mocks.loadModelCatalog(...args);
+    return { entries, routeVariants: mocks.modelCatalogRouteVariants ?? entries };
+  },
 }));
 
-import { buildAuthHealthSummary } from "../../agents/auth-health.js";
 import { modelsStatusCommand } from "./list.status-command.js";
 
-const defaultResolveEnvApiKeyImpl:
-  | ((provider: string) => { apiKey: string; source: string } | null)
-  | undefined = mocks.resolveEnvApiKey.getMockImplementation();
-const buildAuthHealthSummaryMock = vi.mocked(buildAuthHealthSummary);
-
-const runtime = {
-  log: vi.fn(),
-  error: vi.fn(),
-  exit: vi.fn(),
+mocks.loadConfig.mockReturnValue(
+  statusConfig("anthropic/claude-opus-4-6", [], true, {
+    models: { "anthropic/claude-opus-4-6": { alias: "Opus" } },
+  }),
+);
+const defaultStore: AuthProfileStore = {
+  version: 1,
+  profiles: {
+    "anthropic:default": createOAuthRefreshCredential({
+      provider: "anthropic",
+      email: "peter@example.com",
+    }),
+    "anthropic:work": createApiKeyCredential("anthropic", "test-key"),
+    "openai:default": createOAuthRefreshCredential(),
+    "openai:api-key": createApiKeyCredential("openai", "abc123"),
+  },
 };
+Object.assign(mocks.store, structuredClone(defaultStore));
+const restoreMocks = Object.values(mocks).flatMap((mock) => {
+  if (!vi.isMockFunction(mock)) {
+    return [];
+  }
+  const implementation = mock.getMockImplementation();
+  return [
+    () => {
+      mock.mockReset();
+      if (implementation) {
+        mock.mockImplementation(implementation);
+      }
+    },
+  ];
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const restore of restoreMocks) {
+    restore();
+  }
+  for (const key of Object.keys(mocks.store)) {
+    Reflect.deleteProperty(mocks.store, key);
+  }
+  Object.assign(mocks.store, structuredClone(defaultStore));
+  mocks.modelCatalogRouteVariants = undefined;
+});
 
-function createRuntime() {
+type StatusOptions = Parameters<typeof modelsStatusCommand>[0];
+async function jsonStatus(options: StatusOptions = {}) {
+  const runtime = createTestRuntime();
+  await modelsStatusCommand({ json: true, ...options }, runtime);
+  return { runtime, payload: JSON.parse(String(runtime.log.mock.calls[0]?.[0])) };
+}
+async function textStatus(options: StatusOptions = {}) {
+  const runtime = createTestRuntime();
+  await modelsStatusCommand(options, runtime);
+  return { runtime, text: runtime.log.mock.calls.flat().join("\n") };
+}
+async function failingStatus() {
+  const json = await jsonStatus({ check: true });
+  const text = await textStatus({ check: true });
+  for (const { runtime } of [json, text]) {
+    expect(runtime.exit).toHaveBeenCalledWith(1);
+  }
+  return { payload: json.payload, text: text.text };
+}
+function expectText(text: string, ...parts: string[]) {
+  for (const part of parts) {
+    expect(text).toContain(part);
+  }
+}
+
+it.each([false, true])("keeps exact configured aliases (reverse=%s)", async (reverse) => {
+  const flat = "custom/model";
+  const nested = "custom/custom/model";
+  const ids = reverse ? ["custom/model", "model"] : ["model", "custom/model"];
+  const models = Object.fromEntries(
+    ids.map((id) => [`custom/${id}`, { alias: id === "model" ? "flat" : "nested" }]),
+  );
+  const cfg: OpenClawConfig = {
+    ...statusConfig(nested, [flat], false, {
+      models,
+      utilityModel: "nested",
+      modelPolicy: { allow: [flat, nested] },
+    }),
+    models: {
+      providers: {
+        custom: {
+          api: "openai-completions",
+          baseUrl: "https://custom.example/v1",
+          models: ids.map((id) => createModel(id)),
+        },
+      },
+    },
+  };
+  mocks.loadConfig.mockReturnValue(cfg);
+  const { payload } = await jsonStatus();
+  expect.soft(payload.resolvedDefault).toBe(nested);
+  expect.soft(payload.aliases).toEqual({ flat, nested });
+  expect.soft(payload.allowed).toEqual([nested, flat]);
+  expect.soft(payload.utilityModel.ref).toBe(nested);
+});
+
+it("keeps configured model controls out of text status while preserving JSON", async () => {
+  const primary = "anthropic/claude-sonnet-4-6";
+  const alias = "café\u001b[2J\nforged";
+  const fallback = "anthropic/fallback\u001b[2J\nforged";
+  mocks.loadConfig.mockReturnValue(
+    statusConfig(primary, [fallback], false, {
+      models: { [primary]: { alias }, [fallback]: {} },
+      imageModel: { primary: "openai/image", fallbacks: [fallback] },
+      utilityModel: "",
+    }),
+  );
+  const { text } = await textStatus();
+  expectText(text, "café\\nforged", "anthropic/fallback\\nforged");
+  expect(text).not.toContain("\u001b[2J");
+  expect(text).not.toContain("\nforged");
+  const { payload } = await jsonStatus();
+  expect(payload.aliases[alias]).toBe(primary);
+  expect(payload.fallbacks).toEqual([fallback]);
+});
+
+function codexRoute(
+  status: string,
+  effective = { kind: "profiles", detail: "/tmp/openclaw-agent/auth-profiles.json" },
+) {
+  return { provider: "openai", runtime: "codex", authProvider: "openai", status, effective };
+}
+
+function configureAgents(
+  defaults: AgentDefaults,
+  entries: NonNullable<OpenClawConfig["agents"]>["entries"],
+  ownership?: "explicit",
+) {
+  mocks.loadConfig.mockReturnValue({ agents: { defaults, entries, ownership } });
+}
+
+type AgentDefaults = NonNullable<NonNullable<OpenClawConfig["agents"]>["defaults"]>;
+function statusConfig(
+  primary: string,
+  fallbacks: string[] = [],
+  shellEnv = false,
+  defaults: Partial<AgentDefaults> = {},
+) {
   return {
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: vi.fn(),
+    agents: {
+      defaults: {
+        model: { primary, fallbacks },
+        models: Object.fromEntries([primary, ...fallbacks].map((model) => [model, {}])),
+        ...defaults,
+      },
+    },
+    models: { providers: {} },
+    env: { shellEnv: { enabled: shellEnv } },
   };
 }
 
-function parseFirstJsonLog(runtimeLike: { log: Mock }) {
-  return JSON.parse(String(runtimeLike.log.mock.calls[0]?.[0]));
-}
-
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (typeof value !== "object" || value === null) {
-    throw new Error(`${label} was not an object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function expectRecordFields(record: Record<string, unknown>, fields: Record<string, unknown>) {
-  for (const [key, value] of Object.entries(fields)) {
-    expect(record[key]).toEqual(value);
-  }
-}
-
-function requireArray(value: unknown, label: string): unknown[] {
-  expect(Array.isArray(value)).toBe(true);
-  if (!Array.isArray(value)) {
-    throw new Error(`${label} was not an array`);
-  }
-  return value;
-}
-
-function requireProvider(providers: unknown, provider: string) {
-  const entry = requireArray(providers, "auth providers").find(
-    (candidate) => requireRecord(candidate, "auth provider").provider === provider,
-  );
-  if (!entry) {
-    throw new Error(`missing provider ${provider}`);
-  }
-  return requireRecord(entry, `provider ${provider}`);
-}
-
-function requireProfile(profiles: unknown, profileId: string) {
-  const entry = requireArray(profiles, "auth profiles").find(
-    (candidate) => requireRecord(candidate, "auth profile").profileId === profileId,
-  );
-  if (!entry) {
-    throw new Error(`missing profile ${profileId}`);
-  }
-  return requireRecord(entry, `profile ${profileId}`);
-}
-
-function expectResolveAgentDirCalledFor(agentId: string) {
-  const hasCall = mocks.resolveAgentDir.mock.calls.some((call) => call[1] === agentId);
-  expect(hasCall).toBe(true);
-}
-
-async function withAgentScopeOverrides<T>(
-  overrides: {
-    primary?: string;
-    fallbacks?: string[];
-    agentDir?: string;
-  },
-  run: () => Promise<T>,
-) {
-  const originalPrimary = mocks.resolveAgentExplicitModelPrimary.getMockImplementation();
-  const originalEffectivePrimary = mocks.resolveAgentEffectiveModelPrimary.getMockImplementation();
-  const originalFallbacks = mocks.resolveAgentModelFallbacksOverride.getMockImplementation();
-  const originalAgentDir = mocks.resolveAgentDir.getMockImplementation();
-
-  mocks.resolveAgentExplicitModelPrimary.mockReturnValue(overrides.primary);
-  mocks.resolveAgentEffectiveModelPrimary.mockReturnValue(overrides.primary);
-  mocks.resolveAgentModelFallbacksOverride.mockReturnValue(overrides.fallbacks);
-  if (overrides.agentDir) {
-    mocks.resolveAgentDir.mockReturnValue(overrides.agentDir);
-  }
-
-  try {
-    return await run();
-  } finally {
-    if (originalPrimary) {
-      mocks.resolveAgentExplicitModelPrimary.mockImplementation(originalPrimary);
-    } else {
-      mocks.resolveAgentExplicitModelPrimary.mockReturnValue(undefined);
-    }
-    if (originalEffectivePrimary) {
-      mocks.resolveAgentEffectiveModelPrimary.mockImplementation(originalEffectivePrimary);
-    } else {
-      mocks.resolveAgentEffectiveModelPrimary.mockReturnValue(undefined);
-    }
-    if (originalFallbacks) {
-      mocks.resolveAgentModelFallbacksOverride.mockImplementation(originalFallbacks);
-    } else {
-      mocks.resolveAgentModelFallbacksOverride.mockReturnValue(undefined);
-    }
-    if (originalAgentDir) {
-      mocks.resolveAgentDir.mockImplementation(originalAgentDir);
-    } else {
-      mocks.resolveAgentDir.mockReturnValue("/tmp/openclaw-agent");
-    }
-  }
+function configureStatus(params: {
+  primary: string;
+  fallbacks?: string[];
+  profiles?: typeof mocks.store.profiles;
+  authOrder?: string[];
+  providerBaseUrl?: string;
+  providerModels?: ModelDefinitionConfig[];
+  catalog?: unknown[];
+  routeVariants?: unknown[];
+  utilityModel?: AgentModelConfig;
+  modelPolicyAllow?: string[];
+}) {
+  mocks.loadConfig.mockReturnValue({
+    ...statusConfig(params.primary, params.fallbacks, false, {
+      ...(params.modelPolicyAllow ? { modelPolicy: { allow: params.modelPolicyAllow } } : {}),
+      utilityModel: params.utilityModel ?? "",
+    }),
+    ...(params.authOrder ? { auth: { order: { openai: params.authOrder } } } : {}),
+    models: {
+      providers: params.providerBaseUrl
+        ? { openai: { baseUrl: params.providerBaseUrl, models: params.providerModels ?? [] } }
+        : {},
+    },
+  });
+  mocks.store.profiles = params.profiles ?? {};
+  mocks.store.order = undefined;
+  mocks.loadModelCatalog.mockResolvedValue(params.catalog ?? []);
+  mocks.modelCatalogRouteVariants = params.routeVariants;
 }
 
 describe("modelsStatusCommand auth overview", () => {
-  it.each([
-    [{ probeTimeout: "5000ms" }, "--probe-timeout"],
-    [{ probeConcurrency: "2.5" }, "--probe-concurrency"],
-    [{ probeMaxTokens: "64x" }, "--probe-max-tokens"],
-  ])("rejects partial probe numeric option %s", async (opts, label) => {
-    await expect(
-      modelsStatusCommand({ json: true, ...opts }, createRuntime() as never),
-    ).rejects.toThrow(label);
+  it("checks the native login for routed and direct Claude CLI models", async () => {
+    const primary = "anthropic/claude-sonnet-4-6";
+    mocks.loadConfig.mockReturnValue(
+      statusConfig(primary, ["claude-cli/claude-opus-4-6"], false, {
+        models: { [primary]: { agentRuntime: { id: "claude-cli" } } },
+        utilityModel: "",
+      }),
+    );
+    mocks.store.profiles = {};
+    mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue(["claude-cli"]);
+    mocks.resolveProviderSyntheticAuthWithPlugin.mockReturnValue({
+      apiKey: "openclaw:claude-cli-native-auth",
+      source: "Claude CLI native auth",
+      mode: "oauth",
+      nativeAuth: { runtime: "claude-cli", mode: "oauth", display: { kind: "subscription" } },
+    });
+
+    const { payload, runtime } = await jsonStatus({ check: true });
+
+    expect(payload.auth.runtimeAuthRoutes).toMatchObject([
+      { provider: "anthropic", runtime: "claude-cli", status: "usable" },
+    ]);
+    expect(runtime.exit).toHaveBeenCalledWith(0);
   });
 
-  it("includes masked auth sources in JSON output", async () => {
-    await modelsStatusCommand({ json: true }, runtime as never);
-    const payload = parseFirstJsonLog(runtime);
+  it.each([
+    ["anthropic:default", "session_expired", undefined],
+    ["openai:default", "auth", "wham_token_expired"],
+  ] as const)(
+    "reports cooldown diagnostics and recovery for %s",
+    async (profileId, reason, classification) => {
+      const until = Date.now() + 60_000;
+      mocks.store.usageStats = {
+        [profileId]: {
+          cooldownUntil: until,
+          cooldownReason: reason,
+          cooldownClassification: classification,
+        },
+      };
+      const { payload } = await jsonStatus();
+      expect(payload.auth.unusableProfiles).toEqual([
+        expect.objectContaining({
+          profileId,
+          kind: "cooldown",
+          reason,
+          ...(classification ? { classification } : {}),
+        }),
+      ]);
+      const { text } = await textStatus();
+      expectText(text, "Unavailable auth profiles", `cooldown:${classification ?? reason}`);
+      if (!classification) {
+        expect(payload.auth.unusableProfiles[0].recoveryHint).toBe(
+          "Re-authenticate with `openclaw models auth login --provider anthropic --profile-id 'anthropic:default'`.",
+        );
+        expectText(
+          text,
+          "anthropic:default (anthropic) cooldown:session_expired",
+          "openclaw models auth login --provider anthropic",
+        );
+      }
+    },
+  );
 
-    expectResolveAgentDirCalledFor("main");
-    expect(mocks.ensureAuthProfileStore).toHaveBeenCalled();
-    expect(payload.defaultModel).toBe("anthropic/claude-opus-4-6");
-    expect(payload.configPath).toBe("/tmp/openclaw-dev/openclaw.json");
-    expect(payload.auth.storePath).toBe("/tmp/openclaw-agent/auth-profiles.json");
-    expect(payload.auth.shellEnvFallback.enabled).toBe(true);
-    expect(payload.auth.shellEnvFallback.appliedKeys).toContain("OPENAI_API_KEY");
-    expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
-    expect(payload.auth.oauth.warnAfterMs).toBeGreaterThan(0);
-    expect(payload.auth.oauth.profiles.length).toBeGreaterThan(0);
+  it("keeps status metadata scoped while another operation publishes metadata", async () => {
+    const scope = {
+      config: mocks.loadConfig(),
+      workspaceDir: "/tmp/openclaw-agent/workspace",
+      env: process.env,
+    };
+    const catalogStarted = createDeferred();
+    const releaseCatalog = createDeferred();
+    let replacement: ReturnType<typeof getCurrentPluginMetadataSnapshot> = undefined;
+    clearPluginMetadataLifecycleCaches();
+    mocks.loadModelCatalog.mockImplementationOnce(async () => {
+      replacement = getCurrentPluginMetadataSnapshot(scope);
+      catalogStarted.resolve();
+      await releaseCatalog.promise;
+      return [];
+    });
+    const commandPromise = modelsStatusCommand({ json: true }, createTestRuntime());
 
-    const providers = payload.auth.providers as Array<{
-      provider: string;
-      profiles: { labels: string[] };
-      env?: { value: string; source: string };
-    }>;
-    const anthropic = providers.find((p) => p.provider === "anthropic");
-    if (anthropic === undefined) {
-      throw new Error("expected anthropic provider status");
+    try {
+      await catalogStarted.promise;
+      expect(replacement).toBeDefined();
+      expect(getCurrentPluginMetadataSnapshot(scope)).toBeUndefined();
+      clearPluginMetadataLifecycleCaches();
+      setCurrentPluginMetadataSnapshot(replacement!, scope);
+      releaseCatalog.resolve();
+      await commandPromise;
+
+      expect(getCurrentPluginMetadataSnapshot(scope)).toBe(replacement);
+    } finally {
+      releaseCatalog.resolve();
+      await commandPromise.catch(() => {});
+      clearPluginMetadataLifecycleCaches();
     }
-    expect(anthropic.profiles.labels.join(" ")).toContain("OAuth");
-    expect(anthropic.profiles.labels.join(" ")).toContain("...");
+  });
 
-    const openai = providers.find((p) => p.provider === "openai");
-    expect(openai?.env?.source).toContain("OPENAI_API_KEY");
-    expect(openai?.env?.value).toContain("...");
-    expect(openai?.profiles.labels.join(" ")).toContain("...");
-    expect(openai?.profiles.labels.join(" ")).not.toContain("abc123");
-    expect(payload.auth.providersWithOAuth).toContain("openai (1)");
-    expect(
-      requireRecord(requireProvider(providers, "minimax").effective, "minimax effective").kind,
-    ).toBe("env");
-    expect(requireRecord(requireProvider(providers, "fal").effective, "fal effective").kind).toBe(
-      "env",
-    );
+  it.each([
+    [{ probeConcurrency: "2.5" }, "--probe-concurrency must be a positive integer."],
+    [{ probeTimeout: "abc" }, "--probe-timeout must be a positive number."],
+    [{ json: false, plain: true }, "--probe cannot be used with --plain output."],
+  ])("rejects invalid options %j", async (opts, message) => {
+    const localRuntime = createTestRuntime();
+    await expect(
+      modelsStatusCommand({ json: true, probe: true, ...opts }, localRuntime),
+    ).rejects.toMatchObject({ name: "ExpectedCliError", message });
+    expect(mocks.runAuthProbes).not.toHaveBeenCalled();
+    expect(localRuntime.log).not.toHaveBeenCalled();
+  });
 
-    expect(
-      (payload.auth.providersWithOAuth as string[]).some((e) => e.startsWith("anthropic")),
-    ).toBe(true);
-    expect((payload.auth.providersWithOAuth as string[]).some((e) => e.startsWith("openai"))).toBe(
-      true,
-    );
+  it.each([
+    {
+      name: "expands nested wildcard matches",
+      primary: "clawrouter/anthropic/claude-haiku-4-5",
+      catalog: [
+        "clawrouter/anthropic/claude-haiku-4-5",
+        "clawrouter/google/gemini-3.5-flash",
+        "openai/gpt-5.6-sol",
+      ],
+      allowed: ["clawrouter/anthropic/claude-haiku-4-5"],
+    },
+    {
+      name: "preserves restrictive wildcards without a catalog match",
+      primary: "openai/gpt-5.6-sol",
+      catalog: ["openai/gpt-5.6-sol"],
+      allowed: ["clawrouter/anthropic/*"],
+    },
+  ])("$name", async ({ primary, catalog, allowed }) => {
+    configureStatus({
+      primary,
+      modelPolicyAllow: ["clawrouter/anthropic/*"],
+      catalog: catalog.map((ref) => {
+        const slash = ref.indexOf("/");
+        return { provider: ref.slice(0, slash), id: ref.slice(slash + 1), name: ref };
+      }),
+    });
+    const { payload } = await jsonStatus();
+    expect(JSON.stringify(payload.auth)).not.toContain("abc123");
+    expect(payload.allowed).toEqual(allowed);
   });
 
   it("honors OPENCLAW_AGENT_DIR when no --agent override is provided", async () => {
-    const localRuntime = createRuntime();
-    mocks.resolveAgentDir.mockClear();
-    await withEnvAsync({ OPENCLAW_AGENT_DIR: "/tmp/openclaw-isolated-agent" }, async () => {
-      await modelsStatusCommand({ json: true }, localRuntime as never);
-    });
-
-    expect(mocks.resolveAgentDir).not.toHaveBeenCalled();
-    expect(mocks.ensureAuthProfileStore).toHaveBeenCalledWith("/tmp/openclaw-isolated-agent");
-    const payload = parseFirstJsonLog(localRuntime);
-    expect(payload.agentDir).toBe("/tmp/openclaw-isolated-agent");
-    expect(payload.auth.storePath).toBe("/tmp/openclaw-isolated-agent/auth-profiles.json");
-  });
-
-  it("honors deprecated PI_CODING_AGENT_DIR when OPENCLAW_AGENT_DIR is unset", async () => {
-    const localRuntime = createRuntime();
-    mocks.resolveAgentDir.mockClear();
-    await withEnvAsync(
-      {
-        OPENCLAW_AGENT_DIR: undefined,
-        PI_CODING_AGENT_DIR: "/tmp/openclaw-legacy-agent",
-      },
-      async () => {
-        await modelsStatusCommand({ json: true }, localRuntime as never);
-      },
+    const { payload } = await withEnvAsync(
+      { OPENCLAW_AGENT_DIR: "/tmp/openclaw-isolated-agent" },
+      () => jsonStatus(),
     );
 
-    expect(mocks.resolveAgentDir).not.toHaveBeenCalled();
-    expect(mocks.ensureAuthProfileStore).toHaveBeenCalledWith("/tmp/openclaw-legacy-agent");
-    const payload = parseFirstJsonLog(localRuntime);
-    expect(payload.agentDir).toBe("/tmp/openclaw-legacy-agent");
+    expect(mocks.ensureAuthProfileStore).toHaveBeenCalledWith("/tmp/openclaw-isolated-agent");
+    expect(payload).toMatchObject({
+      agentDir: "/tmp/openclaw-isolated-agent",
+      auth: { storePath: "/tmp/openclaw-isolated-agent/auth-profiles.json" },
+    });
   });
 
   it("uses agent overrides and reports sources", async () => {
-    const localRuntime = createRuntime();
-    await withAgentScopeOverrides(
+    configureAgents(
+      {},
+      { jeremiah: { model: { primary: "openai/gpt-4", fallbacks: ["openai/gpt-3.5"] } } },
+    );
+    mocks.resolveAgentDir.mockReturnValue("/tmp/openclaw-agent-custom");
+    mocks.resolveEnvApiKey.mockImplementation((provider) =>
+      provider === "openai"
+        ? { apiKey: "synthetic-openai-key", source: "shell env: OPENAI_API_KEY" }
+        : null,
+    );
+
+    const { payload } = await jsonStatus({ agent: "Jeremiah" });
+    expect(payload).toMatchObject({
+      agentId: "jeremiah",
+      agentDir: "/tmp/openclaw-agent-custom",
+      defaultModel: "openai/gpt-4",
+      fallbacks: ["openai/gpt-3.5"],
+      modelConfig: { defaultSource: "agent", fallbacksSource: "agent" },
+    });
+    expect(payload.auth.providers).toContainEqual(
+      expect.objectContaining({
+        provider: "openai",
+        effective: { kind: "profiles", detail: "/tmp/openclaw-agent-custom/auth-profiles.json" },
+      }),
+    );
+  });
+
+  it("resolves model aliases in the selected agent scope", async () => {
+    configureAgents(
       {
-        primary: "openai/gpt-4",
-        fallbacks: ["openai/gpt-3.5"],
-        agentDir: "/tmp/openclaw-agent-custom",
+        model: { primary: "openai/gpt-default", fallbacks: [] },
+        models: { "openai/gpt-shared": { alias: "shared" } },
       },
-      async () => {
-        await modelsStatusCommand({ json: true, agent: "Jeremiah" }, localRuntime as never);
-        expectResolveAgentDirCalledFor("jeremiah");
-        const payload = parseFirstJsonLog(localRuntime);
-        expect(payload.agentId).toBe("jeremiah");
-        expect(payload.agentDir).toBe("/tmp/openclaw-agent-custom");
-        expect(payload.defaultModel).toBe("openai/gpt-4");
-        expect(payload.fallbacks).toEqual(["openai/gpt-3.5"]);
-        expect(payload.modelConfig).toEqual({
-          defaultSource: "agent",
-          fallbacksSource: "agent",
-        });
-        const openAiCodex = (
-          payload.auth.providers as Array<{
-            provider: string;
-            effective?: { kind: string; detail?: string };
-          }>
-        ).find((provider) => provider.provider === "openai");
-        expect(openAiCodex?.effective).toEqual({
-          kind: "profiles",
-          detail: "/tmp/openclaw-agent-custom/auth-profiles.json",
-        });
+      {
+        jeremiah: {
+          model: { primary: "shared" },
+          models: { "anthropic/claude-sonnet-4-6": { alias: "shared" } },
+        },
       },
     );
+
+    const { payload } = await jsonStatus({ agent: "jeremiah" });
+    expect(payload).toMatchObject({
+      defaultModel: "shared",
+      resolvedDefault: "anthropic/claude-sonnet-4-6",
+      aliases: { shared: "anthropic/claude-sonnet-4-6" },
+    });
   });
 
-  it("does not report canonical OpenAI agent routes missing when Codex auth is present", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
+  it("uses system-agent storage without changing unscoped model output", async () => {
+    configureAgents(
+      {
+        model: { primary: "anthropic/claude-opus-4-6", fallbacks: [] },
+        systemAgent: { agentId: "jeremiah" },
       },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    });
-    mocks.store.profiles = {
-      "openai:default": originalProfiles["openai:default"],
-    };
-    mocks.resolveEnvApiKey.mockImplementation((provider: string) =>
-      provider === "openai"
-        ? {
-            apiKey: "oauth-token",
-            source: "env: OPENAI_OAUTH_TOKEN",
-          }
-        : null,
+      {
+        main: {},
+        jeremiah: { model: { primary: "openai/gpt-5.6-luna", fallbacks: ["openai/gpt-5.6-sol"] } },
+      },
+      "explicit",
     );
 
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
-      expect(localRuntime.exit).not.toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
+    const { payload } = await jsonStatus();
+    expect(mocks.loadModelCatalog).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: "jeremiah", readOnly: true }),
+    );
+    expect(payload).toMatchObject({
+      defaultModel: "anthropic/claude-opus-4-6",
+      fallbacks: [],
+    });
   });
 
-  it("keeps delegated OAuth marker display separate from runtime route usability", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalCustomKeyImpl = mocks.getCustomProviderApiKey.getMockImplementation();
-    const originalUsableCustomKeyImpl =
-      mocks.resolveUsableCustomProviderApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
+  it("rejects API-key auth for subscription-only Codex Spark", async () => {
+    configureStatus({
+      primary: "openai/gpt-5.3-codex-spark",
+      profiles: {
+        "openai:api-key": createApiKeyCredential("openai", "sk-openai-platform-only"),
       },
-      models: {
-        providers: {
-          openai: {
-            apiKey: "oauth:openai",
-          },
-        },
-      },
-      env: { shellEnv: { enabled: false } },
     });
+
+    const { payload, text } = await failingStatus();
+    expect(payload.auth.missingProvidersInUse).toEqual(["openai"]);
+    expect(payload.auth.runtimeAuthRoutes).toEqual([
+      codexRoute("missing", { kind: "missing", detail: "missing" }),
+    ]);
+    expect(text).not.toContain("set an API key env var");
+  });
+
+  it.each([
+    ["native-command", "https://inference.example.com/v1", true],
+    ["native-command", "http://inference.example.com/v1", false],
+    ["api-key", "https://inference.example.com/v1", false],
+  ] as const)("checks custom Codex %s eligibility at %s", async (auth, baseUrl, supported) => {
     mocks.store.profiles = {};
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-    mocks.getCustomProviderApiKey.mockImplementation((_cfg: unknown, provider: string) =>
-      provider === "openai" ? "oauth:openai" : undefined,
-    );
-    mocks.resolveUsableCustomProviderApiKey.mockImplementation(() => null);
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      const openai = requireProvider(payload.auth.providers, "openai");
-      expect(openai.effective).toEqual({
-        kind: "models.json",
-        detail: "marker(oauth:openai)",
-      });
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "missing",
-          effective: {
-            kind: "models.json",
-            detail: "marker(oauth:openai)",
-          },
-        },
-      ]);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual(["openai"]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalCustomKeyImpl) {
-        mocks.getCustomProviderApiKey.mockImplementation(originalCustomKeyImpl);
-      } else {
-        mocks.getCustomProviderApiKey.mockReturnValue(undefined);
-      }
-      if (originalUsableCustomKeyImpl) {
-        mocks.resolveUsableCustomProviderApiKey.mockImplementation(originalUsableCustomKeyImpl);
-      } else {
-        mocks.resolveUsableCustomProviderApiKey.mockReturnValue(null);
-      }
-    }
-  });
-
-  it("reports unresolved Codex OAuth sidecars as missing for OpenAI Codex runtime routes", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalHealthImpl = buildAuthHealthSummaryMock.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {
-      "openai-codex:default": {
-        type: "oauth",
-        provider: "openai-codex",
-        expires: Date.now() + 60_000,
-        oauthRef: {
-          source: "openclaw-credentials",
-          provider: "openai-codex",
-          id: "0123456789abcdef0123456789abcdef",
-        },
-      },
-    };
-    mocks.store.order = {
-      "openai-codex": ["openai-codex:default"],
-    };
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-    buildAuthHealthSummaryMock.mockReturnValue({
-      now: Date.now(),
-      warnAfterMs: 86_400_000,
-      profiles: [
-        {
-          profileId: "openai-codex:default",
-          provider: "openai-codex",
-          type: "oauth",
-          status: "missing",
-          reasonCode: "unresolved_ref",
-          source: "store",
-          label: "openai-codex:default",
-        },
-      ],
-      providers: [
-        {
-          provider: "openai-codex",
-          status: "missing",
-          profiles: [],
-        },
-      ],
-    });
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual(["openai"]);
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "missing",
-          effective: {
-            kind: "missing",
-            detail: "missing",
-          },
-        },
-      ]);
-      expect(requireProfile(payload.auth.oauth.profiles, "openai-codex:default").reasonCode).toBe(
-        "unresolved_ref",
-      );
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalHealthImpl) {
-        buildAuthHealthSummaryMock.mockImplementation(originalHealthImpl);
-      }
-    }
-  });
-
-  it("reports Gemini CLI OAuth for canonical Google text routed through the CLI runtime", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "google/gemini-3-flash-preview", fallbacks: [] },
-          models: {
-            "google/*": { agentRuntime: { id: "google-gemini-cli" } },
-          },
-          cliBackends: { "google-gemini-cli": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    });
-    mocks.store.profiles = {
-      "google-gemini-cli:user@example.test": {
-        type: "oauth",
-        provider: "google-gemini-cli",
-        access: "gemini-cli-access-token",
-        refresh: "gemini-cli-refresh-token",
-        expires: Date.now() + 60_000,
-      },
-    };
-    mocks.resolveEnvApiKey.mockImplementation((provider: string) =>
-      provider === "google"
-        ? {
-            apiKey: "AIzaSyD-google-env-key-0123456789",
-            source: "env: GEMINI_API_KEY",
-          }
-        : null,
-    );
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
-      expect(
-        requireRecord(
-          requireProvider(payload.auth.providers, "google").effective,
-          "google effective",
-        ),
-      ).toEqual(expect.objectContaining({ kind: "env" }));
-      expect(
-        requireRecord(
-          requireProvider(payload.auth.providers, "google-gemini-cli").effective,
-          "google-gemini-cli effective",
-        ),
-      ).toEqual({
-        kind: "profiles",
-        detail: "/tmp/openclaw-agent/auth-profiles.json",
-      });
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "google",
-          runtime: "google-gemini-cli",
-          authProvider: "google-gemini-cli",
-          status: "usable",
-          effective: {
-            kind: "profiles",
-            detail: "/tmp/openclaw-agent/auth-profiles.json",
-          },
-        },
-      ]);
-      expect(localRuntime.exit).not.toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
-  });
-
-  it("uses Codex synthetic auth for canonical OpenAI text routes", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalSyntheticImpl =
-      mocks.resolveRuntimeSyntheticAuthProviderRefs.getMockImplementation();
-    const originalResolveSyntheticAuthImpl =
-      mocks.resolveProviderSyntheticAuthWithPlugin.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {};
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
     mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue(["codex"]);
-    mocks.resolveProviderSyntheticAuthWithPlugin.mockImplementation(
-      ({ provider }: { provider: string }) =>
-        provider === "codex"
-          ? {
-              apiKey: "codex-runtime-token",
-              source: "codex-app-server",
-              mode: "token",
-              expiresAt: Date.now() + 60_000,
-            }
-          : undefined,
-    );
-
-    try {
-      const syntheticProbeStart = mocks.resolveProviderSyntheticAuthWithPlugin.mock.calls.length;
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      const syntheticProbeProviders = mocks.resolveProviderSyntheticAuthWithPlugin.mock.calls
-        .slice(syntheticProbeStart)
-        .map(([arg]) => (arg as { provider: string }).provider);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "usable",
-          effective: {
-            kind: "synthetic",
-            detail: "codex-app-server",
-          },
-        },
-      ]);
-      expect(localRuntime.exit).not.toHaveBeenCalledWith(1);
-      expect(syntheticProbeProviders).toContain("codex");
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalSyntheticImpl) {
-        mocks.resolveRuntimeSyntheticAuthProviderRefs.mockImplementation(originalSyntheticImpl);
-      } else {
-        mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue([]);
-      }
-      if (originalResolveSyntheticAuthImpl) {
-        mocks.resolveProviderSyntheticAuthWithPlugin.mockImplementation(
-          originalResolveSyntheticAuthImpl,
-        );
-      } else {
-        mocks.resolveProviderSyntheticAuthWithPlugin.mockReturnValue(undefined);
-      }
-    }
-  });
-
-  it("shows compatible OpenAI API-key profiles for Codex runtime auth routes", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
     mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {
-      "openai:default": {
-        type: "api_key",
-        provider: "openai",
-        key: "sk-openai-compatible-profile", // pragma: allowlist secret
-      },
-    };
-    mocks.store.order = undefined;
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "usable",
-          effective: {
-            kind: "profiles",
-            detail: "/tmp/openclaw-agent/auth-profiles.json",
-          },
-        },
-      ]);
-      expect(localRuntime.exit).not.toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
-  });
-
-  it("uses effective OAuth health for Codex runtime route usability", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {
-      "openai:default": {
-        type: "oauth",
-        provider: "openai",
-      },
-    };
-    mocks.store.order = undefined;
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "usable",
-          effective: {
-            kind: "profiles",
-            detail: "/tmp/openclaw-agent/auth-profiles.json",
-          },
-        },
-      ]);
-      expect(localRuntime.exit).not.toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
-  });
-
-  it("does not bypass configured auth profiles with unrelated stored profiles", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalHealthImpl = buildAuthHealthSummaryMock.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      auth: {
-        profiles: {
-          "openai:default": { provider: "openai", mode: "oauth" },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {
-      "openai:default": {
-        type: "oauth",
-        provider: "openai",
-        access: "expired-access",
-        refresh: "expired-refresh",
-        expires: Date.now() - 60_000,
-      },
-      "openai:api-key": {
-        type: "api_key",
-        provider: "openai",
-        key: "sk-openai-unconfigured-profile", // pragma: allowlist secret
-      },
-    };
-    mocks.store.order = undefined;
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-    buildAuthHealthSummaryMock.mockReturnValue({
-      now: Date.now(),
-      warnAfterMs: 86_400_000,
-      profiles: [
-        {
-          profileId: "openai:default",
-          provider: "openai",
-          type: "oauth",
-          status: "expired",
-          source: "store",
-          label: "openai:default",
-        },
-        {
-          profileId: "openai:api-key",
-          provider: "openai",
-          type: "api_key",
-          status: "static",
-          source: "store",
-          label: "openai:api-key",
-        },
-      ],
-      providers: [],
-    });
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual(["openai"]);
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "missing",
-          effective: {
-            kind: "missing",
-            detail: "missing",
-          },
-        },
-      ]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalHealthImpl) {
-        buildAuthHealthSummaryMock.mockImplementation(originalHealthImpl);
-      }
-    }
-  });
-
-  it("does not report configured profiles usable when stored credential mode mismatches", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      auth: {
-        profiles: {
-          "openai:default": { provider: "openai", mode: "oauth" },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {
-      "openai:default": {
-        type: "api_key",
-        provider: "openai",
-        key: "sk-openai-mode-mismatch", // pragma: allowlist secret
-      },
-    };
-    mocks.store.order = undefined;
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual(["openai"]);
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "missing",
-          effective: {
-            kind: "missing",
-            detail: "missing",
-          },
-        },
-      ]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
-  });
-
-  it("does not use stored profiles made ineligible by profile config", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      auth: {
-        profiles: {
-          "openai:default": { provider: "anthropic", mode: "oauth" },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {
-      "openai:default": {
-        type: "oauth",
-        provider: "openai",
-        access: "fresh-access",
-        refresh: "fresh-refresh",
-        expires: Date.now() + 60_000,
-      },
-    };
-    mocks.store.order = undefined;
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual(["openai"]);
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "missing",
-          effective: {
-            kind: "missing",
-            detail: "missing",
-          },
-        },
-      ]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
-  });
-
-  it("does not treat API-key profiles without key material as usable", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {
-      "openai:api-key": {
-        type: "api_key",
-        provider: "openai",
-      },
-    };
-    mocks.store.order = undefined;
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual(["openai"]);
-      expect(payload.auth.runtimeAuthRoutes).toEqual([
-        {
-          provider: "openai",
-          runtime: "codex",
-          authProvider: "openai",
-          status: "missing",
-          effective: {
-            kind: "missing",
-            detail: "missing",
-          },
-        },
-      ]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
-  });
-
-  it("does not fail --check for stale Codex inventory when ordered provider health is usable", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalHealthImpl = buildAuthHealthSummaryMock.getMockImplementation();
-    const expiredProfile = {
-      type: "oauth",
-      provider: "openai",
-      access: "expired-access",
-      refresh: "expired-refresh",
-      expires: Date.now() - 60_000,
-    };
-    const usableProfile = {
-      type: "oauth",
-      provider: "openai",
-      access: "usable-access",
-      refresh: "usable-refresh",
-      expires: Date.now() + 60_000,
-    };
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openai/gpt-5.5", fallbacks: [] },
-          models: { "openai/gpt-5.5": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    });
-    mocks.store.profiles = {
-      "openai:default": expiredProfile,
-      "openai:named": usableProfile,
-    };
-    mocks.store.order = {
-      openai: ["openai:named"],
-    };
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-    buildAuthHealthSummaryMock.mockReturnValue({
-      now: Date.now(),
-      warnAfterMs: 86_400_000,
-      profiles: [
-        {
-          profileId: "openai:default",
-          provider: "openai",
-          type: "oauth",
-          status: "expired",
-          source: "store",
-          label: "openai:default",
-        },
-        {
-          profileId: "openai:named",
-          provider: "openai",
-          type: "oauth",
-          status: "ok",
-          expiresAt: Date.now() + 60_000,
-          remainingMs: 60_000,
-          source: "store",
-          label: "openai:named",
-        },
-      ],
-      providers: [
-        {
-          provider: "openai",
-          status: "ok",
-          expiresAt: Date.now() + 60_000,
-          remainingMs: 60_000,
-          profiles: [],
-        },
-      ],
-    });
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toEqual([]);
-      expect(requireProfile(payload.auth.oauth.profiles, "openai:default").status).toBe("expired");
-      expect(requireProfile(payload.auth.oauth.profiles, "openai:named").status).toBe("ok");
-      expect(requireProvider(payload.auth.oauth.providers, "openai").status).toBe("ok");
-      expect(localRuntime.exit).not.toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalHealthImpl) {
-        buildAuthHealthSummaryMock.mockImplementation(originalHealthImpl);
-      }
-    }
-  });
-
-  it("fails --check when an in-use provider alias has expired canonical auth health", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalHealthImpl = buildAuthHealthSummaryMock.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "codex-cli/gpt-5.5", fallbacks: [] },
-          models: { "codex-cli/gpt-5.5": {} },
-          cliBackends: { "codex-cli": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    });
-    mocks.store.profiles = {
-      "openai:default": {
-        type: "oauth",
-        provider: "openai",
-        access: "expired-access",
-        refresh: "expired-refresh",
-        expires: Date.now() - 60_000,
-      },
-    };
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-    buildAuthHealthSummaryMock.mockReturnValue({
-      now: Date.now(),
-      warnAfterMs: 86_400_000,
-      profiles: [
-        {
-          profileId: "openai:default",
-          provider: "openai",
-          type: "oauth",
-          status: "expired",
-          source: "store",
-          label: "openai:default",
-        },
-      ],
-      providers: [
-        {
-          provider: "openai",
-          status: "expired",
-          expiresAt: Date.now() - 60_000,
-          remainingMs: -60_000,
-          profiles: [],
-        },
-      ],
-    });
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toEqual([]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalHealthImpl) {
-        buildAuthHealthSummaryMock.mockImplementation(originalHealthImpl);
-      }
-    }
-  });
-
-  it("uses resolved configured model aliases when filtering provider health", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalHealthImpl = buildAuthHealthSummaryMock.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "Opus", fallbacks: [] },
-          models: { "anthropic/claude-opus-4-6": { alias: "Opus" } },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    });
-    mocks.store.profiles = {
-      "anthropic:default": {
-        type: "oauth",
-        provider: "anthropic",
-        access: "expired-access",
-        refresh: "expired-refresh",
-        expires: Date.now() - 60_000,
-      },
-      "openai:default": {
-        type: "api_key",
-        provider: "openai",
-        key: "abc123",
-      },
-    };
-    mocks.resolveEnvApiKey.mockImplementation((provider: string) =>
-      provider === "openai"
-        ? {
-            apiKey: "sk-openai-0123456789abcdefghijklmnopqrstuvwxyz",
-            source: "shell env: OPENAI_API_KEY",
-          }
-        : null,
-    );
-    buildAuthHealthSummaryMock.mockReturnValue({
-      now: Date.now(),
-      warnAfterMs: 86_400_000,
-      profiles: [
-        {
-          profileId: "anthropic:default",
-          provider: "anthropic",
-          type: "oauth",
-          status: "expired",
-          source: "store",
-          label: "anthropic:default",
-        },
-      ],
-      providers: [
-        {
-          provider: "anthropic",
-          status: "expired",
-          expiresAt: Date.now() - 60_000,
-          remainingMs: -60_000,
-          profiles: [],
-        },
-      ],
-    });
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.resolvedDefault).toBe("anthropic/claude-opus-4-6");
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalHealthImpl) {
-        buildAuthHealthSummaryMock.mockImplementation(originalHealthImpl);
-      }
-    }
-  });
-
-  it("does not fail --check when profile health is missing but non-profile auth is usable", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalHealthImpl = buildAuthHealthSummaryMock.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "anthropic/claude-opus-4-6", fallbacks: [] },
-          models: { "anthropic/claude-opus-4-6": {} },
-        },
-      },
-      auth: {
-        order: {
-          anthropic: [],
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    });
-    mocks.store.profiles = {};
-    mocks.store.order = {
-      anthropic: [],
-    };
-    buildAuthHealthSummaryMock.mockReturnValue({
-      now: Date.now(),
-      warnAfterMs: 86_400_000,
-      profiles: [
-        {
-          profileId: "anthropic:default",
-          provider: "anthropic",
-          type: "oauth",
-          status: "ok",
-          source: "store",
-          label: "anthropic:default",
-        },
-      ],
-      providers: [
-        {
-          provider: "anthropic",
-          status: "missing",
-          profiles: [],
-        },
-      ],
-    });
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(
-        requireRecord(requireProvider(payload.auth.providers, "anthropic").env, "anthropic env")
-          .source,
-      ).toBe("env: ANTHROPIC_OAUTH_TOKEN");
-      expect(localRuntime.exit).not.toHaveBeenCalledWith(1);
-      expect(localRuntime.exit).not.toHaveBeenCalledWith(2);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalHealthImpl) {
-        buildAuthHealthSummaryMock.mockImplementation(originalHealthImpl);
-      }
-    }
-  });
-
-  it("reports missing auth when explicit auth order disables stored profiles", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalOrder = mocks.store.order ? { ...mocks.store.order } : undefined;
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "anthropic/claude-opus-4-6", fallbacks: [] },
-          models: { "anthropic/claude-opus-4-6": {} },
-        },
-      },
-      auth: {
-        order: {
-          anthropic: [],
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    });
-    mocks.store.profiles = {
-      "anthropic:default": {
-        type: "oauth",
-        provider: "anthropic",
-        access: "usable-access",
-        refresh: "usable-refresh",
-        expires: Date.now() + 60_000,
-      },
-    };
-    mocks.store.order = undefined;
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toEqual(["anthropic"]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      mocks.store.order = originalOrder;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
-  });
-
-  it("does fail --check when the only models.json auth is not resolvable", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalCustomKeyImpl = mocks.getCustomProviderApiKey.getMockImplementation();
-    const originalUsableCustomKeyImpl =
-      mocks.resolveUsableCustomProviderApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "anthropic/claude-opus-4-6", fallbacks: [] },
-          models: { "anthropic/claude-opus-4-6": {} },
-        },
-      },
+      ...statusConfig("company-inference/status-model"),
       models: {
         providers: {
-          anthropic: {
-            apiKey: "ANTHROPIC_API_KEY",
+          "company-inference": {
+            baseUrl,
+            api: "openai-responses",
+            auth,
+            agentRuntime: { id: "codex" },
+            models: [{ id: "status-model", name: "Status model" }],
           },
         },
       },
-      env: { shellEnv: { enabled: true } },
     });
-    mocks.store.profiles = {};
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-    mocks.getCustomProviderApiKey.mockImplementation((provider: string) =>
-      provider === "anthropic" ? "ANTHROPIC_API_KEY" : undefined,
-    );
-    mocks.resolveUsableCustomProviderApiKey.mockImplementation(() => null);
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toEqual(["anthropic"]);
-      expect(
-        mocks.resolveUsableCustomProviderApiKey.mock.calls.some(
-          ([params]) =>
-            requireRecord(params, "custom provider key params").provider === "anthropic",
-        ),
-      ).toBe(true);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalCustomKeyImpl) {
-        mocks.getCustomProviderApiKey.mockImplementation(originalCustomKeyImpl);
-      } else {
-        mocks.getCustomProviderApiKey.mockReturnValue(undefined);
-      }
-      if (originalUsableCustomKeyImpl) {
-        mocks.resolveUsableCustomProviderApiKey.mockImplementation(originalUsableCustomKeyImpl);
-      } else {
-        mocks.resolveUsableCustomProviderApiKey.mockReturnValue(null);
-      }
-    }
-  });
 
-  it("uses unified OpenAI auth for OpenAI image routes", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "anthropic/claude-sonnet-4.6", fallbacks: [] },
-          imageModel: { primary: "openai/gpt-image-2", fallbacks: [] },
-          models: { "anthropic/claude-sonnet-4.6": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
-    });
-    mocks.store.profiles = {
-      "anthropic:default": originalProfiles["anthropic:default"],
-      "openai:default": originalProfiles["openai:default"],
-    };
-    mocks.resolveEnvApiKey.mockImplementation((provider: string) =>
-      provider === "openai"
-        ? {
-            apiKey: "oauth-token",
-            source: "env: OPENAI_OAUTH_TOKEN",
-          }
-        : null,
-    );
-
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
+    const { payload, runtime } = await jsonStatus({ check: true });
+    const { text, runtime: textRuntime } = await textStatus({ check: true });
+    expect(runtime.exit).toHaveBeenCalledWith(supported ? 0 : 1);
+    expect(textRuntime.exit).toHaveBeenCalledWith(supported ? 0 : 1);
+    if (supported) {
+      expect(payload.auth.modelRouteIssues).toEqual([]);
       expect(payload.auth.missingProvidersInUse).toEqual([]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(0);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
+      expect(payload.auth.runtimeAuthRoutes).toEqual([
+        expect.objectContaining({
+          provider: "company-inference",
+          runtime: "codex",
+          authProvider: "company-inference",
+          status: "usable",
+          effective: { kind: "synthetic", detail: "native command" },
+        }),
+      ]);
+      expect(text).not.toContain("unsupported-codex-runtime-provider");
+      expectText(text, "uses company-inference", "synthetic:native command");
+    } else {
+      expect(payload.auth.modelRouteIssues).toEqual([
+        expect.objectContaining({ code: "unsupported-codex-runtime-provider" }),
+      ]);
+      expect(text).toContain("unsupported-codex-runtime-provider");
     }
   });
 
-  it("does not double-prefix provider-qualified resolved default models", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "openrouter/auto", fallbacks: [] },
-          models: { "openrouter/auto": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
+  it("reports usable Codex auth as unavailable when its harness plugin is quarantined", async () => {
+    const payloadFailure = {
+      pluginId: "codex",
+      installPath: "/private/plugin",
+      reason: "missing-package-dir" as const,
+      detail: "missing",
+    };
+    mocks.runPluginPayloadSmokeCheckForManifestRecords
+      .mockResolvedValueOnce({ checked: ["codex"], failures: [payloadFailure] })
+      .mockResolvedValueOnce({ checked: ["codex"], failures: [payloadFailure] });
+    const resolveAvailability = (params: {
+      payloadFailures: Array<{ pluginId: string; reason: string }>;
+    }) =>
+      params.payloadFailures.some((failure) => failure.pluginId === "codex")
+        ? {
+            status: "unavailable",
+            ownerPluginIds: ["codex", "openai"],
+            reason: "owner-plugin-degraded",
+            detail:
+              'Agent harness "codex" owner plugin "codex" is unavailable (missing-package-dir).',
+          }
+        : { status: "available", ownerPluginIds: ["codex", "openai"] };
+    mocks.resolveAgentHarnessRuntimeAvailability
+      .mockImplementationOnce(resolveAvailability)
+      .mockImplementationOnce(resolveAvailability);
+    configureStatus({
+      primary: "openai/gpt-5.5",
+      profiles: { "openai:default": createOAuthRefreshCredential() },
     });
 
-    try {
-      await modelsStatusCommand({ json: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
+    const { payload, text } = await failingStatus();
 
-      expect(payload.defaultModel).toBe("openrouter/auto");
-      expect(payload.resolvedDefault).toBe("openrouter/auto");
-    } finally {
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
+    expect(payload.auth.runtimeAuthRoutes).toEqual([
+      {
+        ...codexRoute("unavailable"),
+        authStatus: "usable",
+        runtimeStatus: "unavailable",
+        runtimeReason: "owner-plugin-degraded",
+        runtimeDetail:
+          'Agent harness "codex" owner plugin "codex" is unavailable (missing-package-dir).',
+        runtimePluginIds: ["codex", "openai"],
+      },
+    ]);
+    expectText(text, "status=unavailable", "auth=usable", "runtime=unavailable");
+  });
+
+  it("flags a utility fallback whose route needs api-key auth despite an OAuth-healthy primary", async () => {
+    configureStatus({
+      primary: "openai/gpt-5.5",
+      utilityModel: { primary: "openai/gpt-5.5", fallbacks: ["openai/gpt-5.6"] },
+      profiles: { "openai:default": createOAuthRefreshCredential() },
+    });
+
+    const { payload } = await jsonStatus({ check: true });
+    expect(payload.utilityModel).toEqual({ ref: "openai/gpt-5.5", source: "config" });
+    expect(payload.utilityFallbacks).toEqual(["openai/gpt-5.6"]);
+    expect(payload.auth.modelRouteIssues).toEqual([
+      {
+        kind: "missing-auth",
+        provider: "openai",
+        model: "gpt-5.6",
+        authRequirement: "api-key",
+        message: "No usable api-key authentication is available for openai/gpt-5.6.",
+      },
+    ]);
+  });
+
+  it.each([
+    { name: "automatic renewal", remainingMs: undefined, status: "ok" },
+    { name: "healthy grant", remainingMs: 2 * 86_400_000, status: "ok" },
+    { name: "ending grant", remainingMs: 3_600_000, status: "expiring" },
+    { name: "ended grant", remainingMs: -1, status: "expired" },
+  ])("reports $name consistently in JSON and text", async ({ remainingMs, status }) => {
+    const refreshExpiresAt = remainingMs === undefined ? undefined : Date.now() + remainingMs;
+    configureStatus({
+      primary: "xai/grok-4",
+      profiles: {
+        "xai:work": createOAuthRefreshCredential({
+          provider: "xai",
+          expires: Date.now() + 3_600_000,
+          refreshExpiresAt,
+        }),
+      },
+    });
+    expect((await jsonStatus()).payload.auth.oauth.profiles).toEqual([
+      expect.objectContaining({ profileId: "xai:work", status }),
+    ]);
+    const { text } = await textStatus();
+    if (refreshExpiresAt !== undefined && refreshExpiresAt > Date.now()) {
+      expect(text).toContain(
+        `xai:work ${status} Sign in again by ${new Date(refreshExpiresAt).toISOString()}.`,
+      );
+    } else if (status === "ok") {
+      expect(text).toContain("xai:work ok (auto-refresh configured)");
+    } else {
+      expect(text).toContain("xai:work Sign-in expired. Sign in again.");
     }
+  });
+
+  it.each([
+    { remainingMs: 3_600_000, status: "expiring" },
+    { remainingMs: -60_000, status: "expired" },
+  ])("keeps MiniMax access $status without a refresh endpoint", async ({ remainingMs, status }) => {
+    const expires = Date.now() + remainingMs;
+    configureStatus({
+      primary: "minimax-portal/MiniMax-M2.7",
+      profiles: {
+        "minimax-portal:legacy": createOAuthRefreshCredential({
+          provider: "minimax-portal",
+          expires,
+        }),
+        "minimax-portal:configured": createOAuthRefreshCredential({
+          provider: "minimax-portal",
+          expires,
+          tokenEndpoint: "https://account.minimax.io/oauth2/token",
+        }),
+      },
+    });
+    expect((await jsonStatus()).payload.auth.oauth.profiles).toEqual([
+      expect.objectContaining({ profileId: "minimax-portal:configured", status: "ok" }),
+      expect.objectContaining({ profileId: "minimax-portal:legacy", status, expiresAt: expires }),
+    ]);
+  });
+
+  it("explains a failed OAuth refresh and prints a shared model warning once", async () => {
+    const primary = "openai/gpt-6.2-astra";
+    const profileId = "openai:work";
+    configureStatus({
+      primary,
+      utilityModel: primary,
+      profiles: {
+        [profileId]: createFailedOAuthRefreshFence(
+          createOAuthRefreshFence({ profileId, credential: createOAuthRefreshCredential() }),
+        ),
+      },
+    });
+    mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue(["codex"]);
+
+    const { text } = await textStatus();
+    expect.soft(text).toContain("openai:work OAuth refresh failed. Sign in again.");
+    const warning = `- ${primary} [indeterminate] Auth readiness could not be confirmed for ${primary}.`;
+    expect(text.split("\n").filter((line) => line === warning)).toHaveLength(1);
+  });
+
+  it("reports incompatible model routes separately in JSON and text", async () => {
+    const incompatibility = {
+      kind: "incompatible" as const,
+      code: "platform-only-model-on-chatgpt",
+      message: "gpt-5.6 is available only through OpenAI Platform API-key authentication.",
+    };
+    vi.spyOn(openAIModelRoutes, "resolveOpenAIModelRoutes").mockReturnValue(incompatibility);
+    vi.spyOn(openAIModelRoutes, "createOpenAIModelRoutesResolver").mockReturnValue(
+      () => incompatibility,
+    );
+    configureStatus({ primary: "openai/gpt-5.6" });
+
+    const { payload, text } = await failingStatus();
+    expect(payload.auth.missingProvidersInUse).toEqual([]);
+    expect(payload.auth.modelRouteIssues).toEqual([
+      {
+        ...incompatibility,
+        provider: "openai",
+        model: "gpt-5.6",
+      },
+    ]);
+    expectText(
+      text,
+      "openai/gpt-5.6",
+      "platform-only-model-on-chatgpt",
+      "available only through OpenAI Platform API-key authentication",
+    );
+  });
+
+  it("selects ChatGPT nano when grouped physical routes put Platform first", async () => {
+    const platform = {
+      ...row("openai", "gpt-5.4-nano"),
+      api: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+    };
+    const chatGPT = {
+      ...row("openai", "openai/gpt-5.4-nano"),
+      api: "openai-chatgpt-responses",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+    };
+    configureStatus({
+      primary: "openai/gpt-5.4-nano",
+      profiles: {
+        "openai:subscription": createOAuthRefreshCredential({ expires: Date.now() + 10 * 60_000 }),
+      },
+      authOrder: ["openai:subscription"],
+      catalog: [platform],
+      routeVariants: [platform, chatGPT],
+    });
+
+    const { runtime: localRuntime, payload } = await jsonStatus({ check: true });
+
+    expect(payload.auth.missingProvidersInUse).toEqual([]);
+    expect(payload.auth.modelRouteIssues).toEqual([]);
+    expect(localRuntime.exit).not.toHaveBeenCalledWith(1);
+  });
+
+  it("keeps model status independent of differently cased routes", async () => {
+    const responsesId = "rEaDeR";
+    const baseUrl = "https://models.example.test/v1";
+    const providerModels = [
+      createModel("Reader", undefined, { api: "openai-completions", contextWindow: 8192 }),
+      createModel(responsesId, undefined, { api: "openai-responses", contextWindow: 8192 }),
+      createModel("reader", undefined, { contextWindow: 8192 }),
+    ];
+    const catalog = providerModels.map((entry) => ({ ...entry, provider: "openai", baseUrl }));
+    const fallbacks = [`openai/${responsesId}`, "openai/reader"];
+    configureStatus({
+      primary: "openai/Reader",
+      fallbacks,
+      profiles: {
+        "openai:default": createApiKeyCredential("openai", "status-proof"),
+      },
+      providerBaseUrl: baseUrl,
+      providerModels,
+      catalog,
+      routeVariants: catalog,
+    });
+
+    const { runtime: localRuntime, payload } = await jsonStatus({ check: true });
+
+    expect(payload).toMatchObject({
+      defaultModel: "openai/Reader",
+      fallbacks,
+      auth: { modelRouteIssues: [], missingProvidersInUse: [], runtimeAuthRoutes: [] },
+    });
+    expect(localRuntime.exit).toHaveBeenCalledWith(0);
   });
 
   it("handles cli backend and exact provider auth summaries", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
+    mocks.loadConfig.mockReturnValue(statusConfig("claude-cli/claude-sonnet-4-6", [], true));
+
+    const { payload } = await jsonStatus();
+    expect(payload.defaultModel).toBe("claude-cli/claude-sonnet-4-6");
+    expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
+
     mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "claude-cli/claude-sonnet-4-6", fallbacks: [] },
-          models: { "claude-cli/claude-sonnet-4-6": {} },
-          cliBackends: { "claude-cli": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: true } },
+      ...statusConfig("z.ai/glm-4.7", [], true),
+      models: { providers: { "z.ai": {} } },
     });
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-
-    try {
-      await modelsStatusCommand({ json: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.defaultModel).toBe("claude-cli/claude-sonnet-4-6");
-      expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
-
-      const aliasRuntime = createRuntime();
-      mocks.loadConfig.mockReturnValue({
-        agents: {
-          defaults: {
-            model: { primary: "z.ai/glm-4.7", fallbacks: [] },
-            models: { "z.ai/glm-4.7": {} },
-          },
-        },
-        models: { providers: { "z.ai": {} } },
-        env: { shellEnv: { enabled: true } },
-      });
-      mocks.resolveEnvApiKey.mockImplementation((provider: string) => {
-        if (provider === "zai" || provider === "z.ai" || provider === "z-ai") {
-          return {
-            apiKey: "sk-zai-0123456789abcdefghijklmnopqrstuvwxyz", // pragma: allowlist secret
-            source: "shell env: ZAI_API_KEY",
-          };
-        }
-        return null;
-      });
-      await modelsStatusCommand({ json: true }, aliasRuntime as never);
-      const aliasPayload = parseFirstJsonLog(aliasRuntime);
-      const providers = aliasPayload.auth.providers as Array<{ provider: string }>;
-      expect(
-        providers.reduce((count, provider) => count + (provider.provider === "z.ai" ? 1 : 0), 0),
-      ).toBe(1);
-      expect(providers.map((provider) => provider.provider)).not.toContain("zai");
-    } finally {
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
+    mocks.resolveEnvApiKey.mockImplementation((provider: string) => {
+      if (provider === "zai" || provider === "z.ai" || provider === "z-ai") {
+        return {
+          apiKey: "sk-zai-0123456789abcdefghijklmnopqrstuvwxyz", // pragma: allowlist secret
+          source: "shell env: ZAI_API_KEY",
+        };
       }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
+      return null;
+    });
+    const { payload: aliasPayload } = await jsonStatus();
+    const providers = aliasPayload.auth.providers as Array<{ provider: string }>;
+    expect(
+      providers.reduce((count, provider) => count + (provider.provider === "z.ai" ? 1 : 0), 0),
+    ).toBe(1);
+    expect(providers.map((provider) => provider.provider)).not.toContain("zai");
   });
 
   it("treats plugin-owned synthetic auth as usable for models in use", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalSyntheticImpl =
-      mocks.resolveRuntimeSyntheticAuthProviderRefs.getMockImplementation();
-    const originalResolveSyntheticAuthImpl =
-      mocks.resolveProviderSyntheticAuthWithPlugin.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "codex/gpt-5.5", fallbacks: [] },
-          models: { "codex/gpt-5.5": {} },
-        },
-      },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
+    mocks.loadConfig.mockReturnValue(statusConfig("codex/gpt-5.5"));
     mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue(["codex", "unused-synthetic"]);
     mocks.resolveProviderSyntheticAuthWithPlugin.mockImplementation(
       ({ provider }: { provider: string }) =>
@@ -1904,220 +907,221 @@ describe("modelsStatusCommand auth overview", () => {
           : undefined,
     );
 
-    try {
-      const syntheticProbeStart = mocks.resolveProviderSyntheticAuthWithPlugin.mock.calls.length;
-      await modelsStatusCommand({ json: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      const providers = payload.auth.providers as Array<{
-        provider: string;
-        syntheticAuth?: { value: string; source: string };
-        effective?: { kind: string; detail?: string };
-      }>;
-      const syntheticProbeProviders = mocks.resolveProviderSyntheticAuthWithPlugin.mock.calls
-        .slice(syntheticProbeStart)
-        .map(([arg]) => (arg as { provider: string }).provider);
-      expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
-      const codexProvider = requireProvider(providers, "codex");
-      expectRecordFields(requireRecord(codexProvider.syntheticAuth, "codex synthetic auth"), {
-        value: "plugin-owned",
-        source: "codex-app-server",
-      });
-      expectRecordFields(requireRecord(codexProvider.effective, "codex effective auth"), {
-        kind: "synthetic",
-        detail: "codex-app-server",
-      });
-      expect(syntheticProbeProviders).toStrictEqual(["codex"]);
-      expect(providers.map((entry) => entry.provider)).not.toContain("unused-synthetic");
-    } finally {
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalSyntheticImpl) {
-        mocks.resolveRuntimeSyntheticAuthProviderRefs.mockImplementation(originalSyntheticImpl);
-      } else {
-        mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue([]);
-      }
-      if (originalResolveSyntheticAuthImpl) {
-        mocks.resolveProviderSyntheticAuthWithPlugin.mockImplementation(
-          originalResolveSyntheticAuthImpl,
-        );
-      } else {
-        mocks.resolveProviderSyntheticAuthWithPlugin.mockReturnValue(undefined);
-      }
-    }
+    const { payload } = await jsonStatus();
+    expect(payload.auth.missingProvidersInUse).toStrictEqual([]);
+    expect(payload.auth.providers).toContainEqual(
+      expect.objectContaining({
+        provider: "codex",
+        syntheticAuth: { value: "plugin-owned", source: "codex-app-server" },
+        effective: { kind: "synthetic", detail: "codex-app-server" },
+      }),
+    );
+    expect(JSON.stringify(payload)).not.toContain("codex-runtime-token");
+    expect(
+      mocks.resolveProviderSyntheticAuthWithPlugin.mock.calls.map(([arg]) => arg.provider),
+    ).toStrictEqual(["codex"]);
+    expect(payload.auth.providers).not.toContainEqual(
+      expect.objectContaining({ provider: "unused-synthetic" }),
+    );
   });
 
   it("does not treat declared but unresolved synthetic auth as usable", async () => {
-    const localRuntime = createRuntime();
-    const originalLoadConfig = mocks.loadConfig.getMockImplementation();
-    const originalProfiles = { ...mocks.store.profiles };
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    const originalSyntheticImpl =
-      mocks.resolveRuntimeSyntheticAuthProviderRefs.getMockImplementation();
-    const originalResolveSyntheticAuthImpl =
-      mocks.resolveProviderSyntheticAuthWithPlugin.getMockImplementation();
-    mocks.loadConfig.mockReturnValue({
-      agents: {
-        defaults: {
-          model: { primary: "codex/gpt-5.5", fallbacks: [] },
-          models: { "codex/gpt-5.5": {} },
+    mocks.loadConfig.mockReturnValue(statusConfig("codex/gpt-5.5"));
+    mocks.store.profiles = {};
+    mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue(["codex"]);
+
+    const { runtime: localRuntime, payload } = await jsonStatus({ check: true });
+    expect(payload.auth.missingProvidersInUse).toEqual([]);
+    expect(payload.auth.modelRouteIssues).toEqual([
+      expect.objectContaining({ kind: "indeterminate", provider: "codex" }),
+    ]);
+    expect(localRuntime.exit).toHaveBeenCalledWith(1);
+  });
+
+  it("reports and probes native defaults with a separate harness model", async () => {
+    const primary = "anthropic/claude-opus-4-6";
+    const fallbacks = ["anthropic/claude-sonnet-4-6"];
+    configureAgents(
+      { model: { primary, fallbacks }, utilityModel: "" },
+      {
+        main: {
+          model: "openai/gpt-5.4",
+          runtime: { type: "acp", acp: { agent: "cursor" } },
         },
       },
-      models: { providers: {} },
-      env: { shellEnv: { enabled: false } },
-    });
-    mocks.store.profiles = {};
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
-    mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue(["codex"]);
-    mocks.resolveProviderSyntheticAuthWithPlugin.mockReturnValue(undefined);
+    );
 
-    try {
-      await modelsStatusCommand({ json: true, check: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      expect(payload.auth.missingProvidersInUse).toEqual(["codex"]);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalLoadConfig) {
-        mocks.loadConfig.mockImplementation(originalLoadConfig);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-      if (originalSyntheticImpl) {
-        mocks.resolveRuntimeSyntheticAuthProviderRefs.mockImplementation(originalSyntheticImpl);
-      } else {
-        mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue([]);
-      }
-      if (originalResolveSyntheticAuthImpl) {
-        mocks.resolveProviderSyntheticAuthWithPlugin.mockImplementation(
-          originalResolveSyntheticAuthImpl,
-        );
-      } else {
-        mocks.resolveProviderSyntheticAuthWithPlugin.mockReturnValue(undefined);
-      }
-    }
+    const { text: output } = await textStatus({ agent: "main" });
+
+    const { payload } = await jsonStatus({
+      probe: true,
+      agent: "main",
+      probeTimeout: "1.5",
+      probeConcurrency: "1",
+      probeMaxTokens: "1",
+    });
+    expect(mocks.runAuthProbes).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        modelCandidates: [primary, ...fallbacks],
+        options: expect.objectContaining({ timeoutMs: 1.5, concurrency: 1, maxTokens: 1 }),
+      }),
+    );
+    expect(payload).toMatchObject({
+      defaultModel: primary,
+      resolvedDefault: primary,
+      fallbacks,
+      modelConfig: { defaultSource: "defaults", fallbacksSource: "defaults" },
+    });
+    expectText(output, "Default (defaults)", `Fallbacks (${fallbacks.length}) (defaults)`);
+    expect(mocks.ensureAuthProfileStore).toHaveBeenLastCalledWith("/tmp/openclaw-agent");
   });
 
-  it("includes auth-evidence-only providers in the auth overview", async () => {
-    const localRuntime = createRuntime();
-    const originalKeysImpl = mocks.listProviderEnvAuthLookupKeys.getMockImplementation();
-    const originalLookupImpl = mocks.resolveProviderEnvAuthLookupMaps.getMockImplementation();
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-
-    mocks.listProviderEnvAuthLookupKeys.mockReturnValue(["workspace-cloud"]);
-    mocks.resolveProviderEnvAuthLookupMaps.mockReturnValue({
-      aliasMap: { "codex-cli": "openai" },
-      envCandidateMap: {},
-      authEvidenceMap: {
-        "workspace-cloud": [
-          {
-            type: "local-file-with-env",
-            credentialMarker: "workspace-cloud-local-credentials",
-            source: "workspace cloud credentials",
-          },
-        ],
+  it("reports rejected and unavailable provider catalog outcomes", async () => {
+    mocks.loadConfig.mockReturnValue({
+      ...statusConfig("anthropic/claude-opus-4-6"),
+      gateway: { mode: "remote", remote: { url: "wss://selected-gateway.example" } },
+      models: {
+        providers: {
+          ollama: { baseUrl: "http://127.0.0.1:11599", models: [] },
+          xai: { baseUrl: "https://api.x.ai/v1", models: [] },
+        },
       },
     });
-    mocks.resolveEnvApiKey.mockImplementation(
-      (provider: string, _env?: NodeJS.ProcessEnv, options?: { workspaceDir?: string }) =>
-        provider === "workspace-cloud" && options?.workspaceDir === "/tmp/openclaw-agent/workspace"
-          ? {
-              apiKey: "workspace-cloud-local-credentials",
-              source: "workspace cloud credentials",
-            }
-          : null,
-    );
+    vi.spyOn(gateway, "isImplicitLocalGatewayTarget").mockResolvedValue(false);
+    vi.spyOn(gatewayLock, "readActiveGatewayLockIdentity").mockResolvedValue({
+      pid: 123,
+      port: 19568,
+      createdAt: "fixture",
+    });
+    vi.spyOn(gateway, "callGateway").mockResolvedValue({
+      models: [],
+      providerOutcomes: [
+        { provider: "xai", profileId: "xai:work", status: "auth-rejected" },
+        { provider: "offline", status: "unavailable" },
+        { provider: "ollama", status: "unavailable" },
+      ],
+    });
 
-    try {
-      await modelsStatusCommand({ json: true }, localRuntime as never);
-      const payload = parseFirstJsonLog(localRuntime);
-      const workspaceProvider = requireProvider(payload.auth.providers, "workspace-cloud");
-      expect(requireRecord(workspaceProvider.effective, "workspace effective auth").kind).toBe(
-        "env",
-      );
-      expect(requireRecord(workspaceProvider.env, "workspace env auth").source).toBe(
-        "workspace cloud credentials",
-      );
-    } finally {
-      if (originalKeysImpl) {
-        mocks.listProviderEnvAuthLookupKeys.mockImplementation(originalKeysImpl);
-      }
-      if (originalLookupImpl) {
-        mocks.resolveProviderEnvAuthLookupMaps.mockImplementation(originalLookupImpl);
-      }
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
+    const { runtime: localRuntime, payload } = await jsonStatus();
+    expect(localRuntime.error.mock.calls.flat()).toEqual([
+      "Model discovery authentication was rejected for xai (profile xai:work). Open Models in the Control UI to check sign-in and catalog access, then run openclaw models list --refresh.",
+      "Model discovery is unavailable for offline. Check provider credentials and models.providers.offline.baseUrl on the selected Gateway, then run openclaw models list --refresh.",
+      "Model discovery is unavailable for ollama. Check provider credentials and models.providers.ollama.baseUrl on the selected Gateway, then run openclaw models list --refresh.",
+    ]);
+    expect(localRuntime.log).toHaveBeenCalledOnce();
+    expect(payload).not.toHaveProperty("providerOutcomes");
+    expect(String(localRuntime.log.mock.calls[0]?.[0])).not.toContain("Model discovery");
   });
 
-  it("reports defaults source when --agent has no overrides", async () => {
-    await withAgentScopeOverrides(
-      {
-        primary: undefined,
-        fallbacks: undefined,
-      },
-      async () => {
-        const textRuntime = createRuntime();
-        await modelsStatusCommand({ agent: "main" }, textRuntime as never);
-        const output = (textRuntime.log as Mock).mock.calls
-          .map((call: unknown[]) => String(call[0]))
-          .join("\n");
-        expect(output).toContain("Default (defaults)");
-        expect(output).toContain("Fallbacks (0) (defaults)");
-
-        const jsonRuntime = createRuntime();
-        await modelsStatusCommand({ json: true, agent: "main" }, jsonRuntime as never);
-        const payload = parseFirstJsonLog(jsonRuntime);
-        expect(payload.modelConfig).toEqual({
-          defaultSource: "defaults",
-          fallbacksSource: "defaults",
-        });
-      },
-    );
-  });
-
-  it("throws when agent id is unknown", async () => {
-    const localRuntime = createRuntime();
-    await expect(modelsStatusCommand({ agent: "unknown" }, localRuntime as never)).rejects.toThrow(
-      'Unknown agent id "unknown".',
-    );
-  });
   it("exits non-zero when auth is missing", async () => {
-    const originalProfiles = { ...mocks.store.profiles };
     mocks.store.profiles = {};
-    const localRuntime = createRuntime();
-    const originalEnvImpl = mocks.resolveEnvApiKey.getMockImplementation();
-    mocks.resolveEnvApiKey.mockImplementation(() => null);
+    const localRuntime = {
+      ...createTestRuntime(),
+      writeStdout: vi.fn(),
+      writeJson: vi.fn(),
+    };
 
-    try {
-      await modelsStatusCommand({ check: true, plain: true }, localRuntime as never);
-      expect(localRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      mocks.store.profiles = originalProfiles;
-      if (originalEnvImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(originalEnvImpl);
-      } else if (defaultResolveEnvApiKeyImpl) {
-        mocks.resolveEnvApiKey.mockImplementation(defaultResolveEnvApiKeyImpl);
-      } else {
-        mocks.resolveEnvApiKey.mockImplementation(() => null);
-      }
-    }
+    await modelsStatusCommand({ check: true, plain: true }, localRuntime);
+    expect(localRuntime.writeStdout).toHaveBeenCalledOnce();
+    expect(localRuntime.log).not.toHaveBeenCalled();
+    expect(localRuntime.exit).toHaveBeenCalledWith(1);
   });
+});
+
+describe("models status output snapshots", () => {
+  it.each(["configured", "missing", "native", "probe"] as const)(
+    "preserves %s JSON, plain and terminal output",
+    async (scenario) =>
+      withEnvAsync({ TERM: "xterm" }, async () => {
+        const colorLevel = chalk.level;
+        chalk.level = 0;
+        try {
+          vi.spyOn(terminalTable, "getTerminalTableWidth").mockReturnValue(120);
+          vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+          configureStatus({
+            primary: "anthropic/status-primary",
+            fallbacks: ["anthropic/status-fallback"],
+            utilityModel: "",
+            profiles: {},
+          });
+          if (scenario === "configured") {
+            mocks.loadConfig.mockReturnValue(
+              statusConfig("status", ["anthropic/status-fallback"], false, {
+                models: { "anthropic/status-primary": { alias: "status" } },
+                imageModel: {
+                  primary: "google/status-image",
+                  fallbacks: ["google/status-image-fallback"],
+                },
+                utilityModel: {
+                  primary: "anthropic/status-utility",
+                  fallbacks: ["anthropic/status-secondary"],
+                },
+              }),
+            );
+            mocks.store.profiles = {
+              "anthropic:work": createApiKeyCredential("anthropic", "synthetic-status-key"),
+              "google:work": createApiKeyCredential("google", "synthetic-image-key"),
+            };
+          }
+          if (scenario === "native") {
+            configureStatus({
+              primary: "openai/gpt-5.5",
+              profiles: {
+                "openai:work": createOAuthRefreshCredential({ expires: Date.now() + 86_400_000 }),
+              },
+            });
+            mocks.resolveRuntimeSyntheticAuthProviderRefs.mockReturnValue(["codex"]);
+            mocks.resolveProviderSyntheticAuthWithPlugin.mockResolvedValue({
+              apiKey: "synthetic-native-status",
+              source: "native fixture",
+              mode: "token",
+              expiresAt: Date.now() + 86_400_000,
+            });
+          }
+          if (scenario === "probe") {
+            mocks.runAuthProbes.mockImplementation(async ({ options }) => ({
+              startedAt: 0,
+              finishedAt: 0,
+              durationMs: 0,
+              totalTargets: 1,
+              options,
+              results: [
+                {
+                  provider: "anthropic",
+                  model: "anthropic/status-primary",
+                  profileId: "anthropic:work",
+                  label: "work",
+                  source: "profile",
+                  mode: "api_key",
+                  status: "ok",
+                  latencyMs: 12,
+                },
+              ],
+            }));
+          }
+          const captured = [];
+          for (const mode of ["json", "plain", "text"] as const) {
+            const runtime = createTestRuntime();
+            await modelsStatusCommand(
+              {
+                check: true,
+                json: mode === "json",
+                plain: mode === "plain",
+                ...(scenario === "probe" && mode !== "plain" ? { probe: true } : {}),
+              },
+              runtime,
+            );
+            captured.push({
+              mode,
+              stdout: runtime.log.mock.calls,
+              stderr: runtime.error.mock.calls,
+              exit: runtime.exit.mock.calls,
+            });
+          }
+          expect(captured).toMatchSnapshot();
+        } finally {
+          chalk.level = colorLevel;
+        }
+      }),
+  );
 });

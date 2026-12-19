@@ -1,4 +1,3 @@
-// Zalouser tests cover probe plugin behavior.
 import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { probeZalouser } from "./probe.js";
@@ -19,24 +18,15 @@ describe("probeZalouser", () => {
     vi.useRealTimers();
   });
 
-  it("returns ok=true with user when authenticated", async () => {
-    mockGetUserInfo.mockResolvedValueOnce({
-      userId: "123",
-      displayName: "Alice",
-    });
-
-    await expect(probeZalouser("default")).resolves.toEqual({
-      ok: true,
-      user: { userId: "123", displayName: "Alice" },
-    });
-  });
-
-  it("returns not authenticated when no user info is returned", async () => {
+  it("returns not authenticated when no user info is returned before the timeout", async () => {
+    vi.useFakeTimers();
     mockGetUserInfo.mockResolvedValueOnce(null);
-    await expect(probeZalouser("default")).resolves.toEqual({
+    await expect(probeZalouser("default", 10)).resolves.toEqual({
       ok: false,
       error: "Not authenticated",
+      elapsedMs: expect.any(Number),
     });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("returns error when user lookup throws", async () => {
@@ -44,6 +34,7 @@ describe("probeZalouser", () => {
     await expect(probeZalouser("default")).resolves.toEqual({
       ok: false,
       error: "network down",
+      elapsedMs: expect.any(Number),
     });
   });
 
@@ -56,8 +47,27 @@ describe("probeZalouser", () => {
 
     await expect(pending).resolves.toEqual({
       ok: false,
-      error: "Not authenticated",
+      error: "timeout",
+      elapsedMs: expect.any(Number),
     });
+  });
+
+  it("clears the probe timeout after auth resolves", async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+    mockGetUserInfo.mockResolvedValueOnce({
+      userId: "123",
+      displayName: "Alice",
+    });
+
+    await expect(probeZalouser("default", 10)).resolves.toEqual({
+      ok: true,
+      user: { userId: "123", displayName: "Alice" },
+      elapsedMs: expect.any(Number),
+    });
+
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("caps oversized lookup timeout before scheduling", async () => {

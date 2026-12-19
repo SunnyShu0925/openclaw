@@ -53,13 +53,15 @@ If the work is vendor-only and no shared contract exists yet, define the contrac
 | **Vendor plugin**          | Vendor API calls, vendor auth handling, vendor-specific request normalization, and registration of the capability implementation.                                                                                                     |
 | **Feature/channel plugin** | Calls `api.runtime.*` or the matching `plugin-sdk/*-runtime` helper. Never calls a vendor implementation directly.                                                                                                                    |
 
-## Provider and harness seams
+<a id="provider-and-harness-seams" />
+
+## Provider and harness hooks
 
 Use **provider hooks** when the behavior belongs to the model provider contract rather than the generic agent loop. Examples include provider-specific request params after transport selection, auth-profile preference, prompt overlays, and follow-up fallback routing after model/profile failover.
 
 Use **agent harness hooks** when the behavior belongs to the runtime that is executing a turn. Harnesses can classify explicit protocol outcomes such as empty output, reasoning without visible output, or a structured plan without a final answer so the outer model fallback policy can make the retry decision.
 
-Keep both seams narrow:
+Keep both hooks narrow:
 
 - Core owns the retry/fallback policy.
 - Provider plugins own provider-specific request/auth/routing hints.
@@ -96,7 +98,7 @@ Image generation follows the standard shape:
 The config key is intentionally separate from vision-analysis routing:
 
 - `agents.defaults.imageModel` analyzes images.
-- `agents.defaults.imageGenerationModel` generates images.
+- `agents.defaults.mediaModels.image` generates images.
 
 Keep those separate so fallback and policy remain explicit.
 
@@ -109,8 +111,9 @@ can consume embeddings without depending on the memory engine. Memory search
 also consumes generic `embeddingProviders`.
 
 The older memory-specific registration API and `memoryEmbeddingProviders`
-contract are deprecated. Use `registerEmbeddingProvider` and
-`embeddingProviders` for all new embedding providers.
+contract were removed after their August 2026 migration window. Use
+`registerEmbeddingProvider` and `embeddingProviders` for every embedding
+provider.
 
 ## Review checklist
 
@@ -129,4 +132,5 @@ If a PR skips the capability layer and hardcodes vendor behavior into a channel/
 - [Plugin internals](/plugins/architecture) — capability model, ownership, load pipeline, runtime helpers.
 - [Building plugins](/plugins/building-plugins) — first-plugin tutorial.
 - [SDK overview](/plugins/sdk-overview) — import map and registration API reference.
-- [Creating skills](/tools/creating-skills) — companion contributor surface.
+- [Creating skills](/tools/skills#create-a-skill) — companion contributor surface.
+- [Plugin architecture internals](/plugins/architecture-internals) — load pipeline, registry model, and the guide to adding a capability.

@@ -1,23 +1,52 @@
-/**
- * Session message event indexing and broadcast tests.
- */
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { rawDataToString } from "@openclaw/gateway-client/websocket-data";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
-import { appendAssistantMessageToSessionTranscript } from "../config/sessions/transcript.js";
-import { emitSessionLifecycleEvent } from "../sessions/session-lifecycle-events.js";
-import * as transcriptEvents from "../sessions/transcript-events.js";
+import type { RawData } from "ws";
 import {
-  emitInternalSessionTranscriptUpdate,
-  emitSessionTranscriptUpdate,
-} from "../sessions/transcript-events.js";
+  GATEWAY_CLIENT_CAPS,
+  GATEWAY_CLIENT_IDS,
+  GATEWAY_CLIENT_MODES,
+} from "../../packages/gateway-protocol/src/client-info.js";
+import {
+  loadTranscriptEvents,
+  persistSessionTranscriptTurn,
+} from "../config/sessions/session-accessor.js";
+import { appendAssistantMessageToSessionTranscript } from "../config/sessions/transcript.js";
+import { emitAgentEvent } from "../infra/agent-events.js";
+import { claimAgentRunContext, clearAgentRunContext } from "../infra/agent-run-registry.js";
+import * as secureRandom from "../infra/secure-random.js";
+import { emitSessionTranscriptUpdate } from "../sessions/transcript-events.js";
+import { persistUserTurnTranscript } from "../sessions/user-turn-transcript.test-support.js";
+import { prepareUserProfileCatalog } from "../state/user-profile-list.js";
+import { setAvatar } from "../state/user-profile-writes.worker.js";
+import { ensureProfileForEmail } from "../state/user-profiles.js";
+import {
+  createOpenClawTestState,
+  type OpenClawTestState,
+} from "../test-utils/openclaw-test-state.js";
+import { resolveCurrentUserProfileDisplay } from "./current-user-profile-display.js";
+import {
+  connectSessionClient,
+  sessionClientCredentialPath,
+} from "./session-message-client.test-support.js";
+import { registerCronSessionCompletionEventTests } from "./session-message-cron.test-support.js";
+import { findWatchedPresenceEntry, getConnId } from "./session-message-presence.test-support.js";
+import { expectSessionStreamFanout } from "./session-message-stream.test-support.js";
+import { registerTerminalSubagentSessionEventTest } from "./session-message-subagent.test-support.js";
+import { createWorkerFanoutFixture } from "./session-message-worker.test-support.js";
+import { removeSessionTestDirectories } from "./session-test-directories.test-support.js";
 import { testState } from "./test-helpers.runtime-state.js";
 import {
   connectOk,
+  connectReq,
   createGatewaySuiteHarness,
   installGatewayTestHooks,
   onceMessage,
+  prepareGatewayReplyRuntimeForTest,
   rpcReq,
   writeSessionStore,
 } from "./test-helpers.server.js";
@@ -25,11 +54,10 @@ import {
 installGatewayTestHooks({ scope: "suite" });
 
 const cleanupDirs: string[] = [];
+const cleanupTestStates: OpenClawTestState[] = [];
 const SETUP_RPC_TIMEOUT_MS = 30_000;
 let harness: Awaited<ReturnType<typeof createGatewaySuiteHarness>>;
-let subscribedOperatorWs:
-  | Awaited<ReturnType<Awaited<ReturnType<typeof createGatewaySuiteHarness>>["openWs"]>>
-  | undefined;
+let subscribedOperatorWs: GatewayWs | undefined;
 
 beforeAll(async () => {
   harness = await createGatewaySuiteHarness();
@@ -39,19 +67,18 @@ beforeAll(async () => {
     timeoutMs: SETUP_RPC_TIMEOUT_MS,
   });
   await rpcReq(subscribedOperatorWs, "sessions.subscribe", undefined, SETUP_RPC_TIMEOUT_MS);
-}, 60_000);
+});
 
 afterAll(async () => {
   subscribedOperatorWs?.close();
-  if (harness) {
-    await harness.close();
-  }
+  await harness?.close();
 });
 
 afterEach(async () => {
-  await Promise.all(
-    cleanupDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
+  for (const state of cleanupTestStates.splice(0).toReversed()) {
+    await state.cleanup();
+  }
+  await removeSessionTestDirectories(cleanupDirs.splice(0));
 });
 
 async function createSessionStoreFile(): Promise<string> {
@@ -60,6 +87,133 @@ async function createSessionStoreFile(): Promise<string> {
   const storePath = path.join(dir, "sessions.json");
   testState.sessionStorePath = storePath;
   return storePath;
+}
+
+async function createMainSessionStore(entry: StoreEntries[string] = {}): Promise<string> {
+  return createSessionStore({ main: { sessionId: "sess-main", ...entry } });
+}
+
+type GatewayWs = Awaited<ReturnType<typeof harness.openWs>>;
+type StoreEntries = Parameters<typeof writeSessionStore>[0]["entries"];
+
+async function openTestSocket(options?: Parameters<typeof harness.openWs>[0]) {
+  const ws = await harness.openWs(options);
+  return Object.assign(ws, { [Symbol.dispose]: () => ws.close() });
+}
+
+async function createSessionStore(entries: StoreEntries, agentId?: string) {
+  const updatedAt = Date.now();
+  const storePath = await createSessionStoreFile();
+  await writeSessionStore({
+    storePath,
+    entries: Object.fromEntries(
+      Object.entries(entries).map(([key, entry]) => [key, { updatedAt, ...entry }]),
+    ),
+    ...(agentId ? { agentId } : {}),
+  });
+  return storePath;
+}
+
+async function appendAssistant(storePath: string, sessionKey: string, text: string) {
+  const appended = await appendAssistantMessageToSessionTranscript({ storePath, sessionKey, text });
+  expect(appended.ok).toBe(true);
+  if (!appended.ok) {
+    throw new Error(`append failed: ${appended.reason}`);
+  }
+  return appended;
+}
+
+function messageMetadata(message: unknown) {
+  return requireRecord(requireRecord(message, "message")["__openclaw"], "metadata");
+}
+
+function eventMessage(frame: { payload?: unknown }) {
+  return requireRecord(requireRecord(frame.payload, "event payload").message, "event message");
+}
+
+function expectNoSessionMessage(
+  ws: GatewayWs,
+  sessionKey: string,
+  action: () => Promise<unknown> | void,
+) {
+  return expectNoMessageWithin({
+    watch: (timeoutMs) => waitForSessionMessageEvent(ws, sessionKey, timeoutMs),
+    action: async () => {
+      await action();
+    },
+  });
+}
+
+function textMessage(text: string, role = "assistant", timestamp = Date.now()) {
+  return { role, content: [{ type: "text", text }], timestamp };
+}
+
+function userTurn(id: string, text: string, timestamp = Date.now()) {
+  return {
+    eventId: id,
+    message: { ...textMessage(text, "user", timestamp), idempotencyKey: `${id}:user` },
+  };
+}
+
+function expectedUserMessage(id: string, text: string, seq: number) {
+  return {
+    __openclaw: { id, idempotencyKey: `${id}:user`, seq },
+    content: [{ type: "text", text }],
+    role: "user",
+  };
+}
+
+function activeGoal(id: string, objective: string, tokensUsed: number) {
+  return {
+    schemaVersion: 1 as const,
+    id,
+    objective,
+    status: "active" as const,
+    createdAt: 1,
+    updatedAt: 2,
+    tokenStart: 0,
+    tokensUsed,
+    continuationTurns: 0,
+  };
+}
+
+const spawnMetadata = {
+  spawnedWorkspaceDir: "/tmp/subagent-workspace",
+  forkedFromParent: true,
+  spawnDepth: 2,
+  subagentRole: "orchestrator" as const,
+  subagentControlScope: "children" as const,
+};
+
+const copilotOrigin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+const copilotClient = {
+  id: GATEWAY_CLIENT_IDS.BROWSER_COPILOT,
+  version: "test",
+  platform: "chrome",
+  deviceFamily: "extension",
+  mode: GATEWAY_CLIENT_MODES.UI,
+};
+const copilotOptions = {
+  caps: [GATEWAY_CLIENT_CAPS.RUN_TOOL_BINDINGS, GATEWAY_CLIENT_CAPS.SESSION_SCOPED_EVENTS],
+  client: copilotClient,
+  scopes: ["operator.read", "operator.write"],
+};
+
+async function rejectCopilot(
+  deviceIdentityPath: string,
+  options: Parameters<typeof connectReq>[1],
+  error: { code?: string; message?: string },
+  origin: string | undefined = copilotOrigin,
+) {
+  using ws = await openTestSocket({ origin });
+  const response = await connectReq(ws, { ...copilotOptions, deviceIdentityPath, ...options });
+  expect(response.ok).toBe(false);
+  if (error.code) {
+    expect(response.error?.code).toBe(error.code);
+  }
+  if (error.message) {
+    expect(response.error?.message).toContain(error.message);
+  }
 }
 
 async function withOperatorSessionSubscriber<T>(
@@ -71,58 +225,48 @@ async function withOperatorSessionSubscriber<T>(
   return await run(subscribedOperatorWs);
 }
 
-function waitForSessionMessageEvent(
-  ws: Awaited<ReturnType<Awaited<ReturnType<typeof createGatewaySuiteHarness>>["openWs"]>>,
-  sessionKey: string,
-  timeoutMs?: number,
-) {
-  return onceMessage(
-    ws,
-    (message) =>
-      message.type === "event" &&
-      message.event === "session.message" &&
-      (message.payload as { sessionKey?: string } | undefined)?.sessionKey === sessionKey,
-    timeoutMs,
-  );
+function matchingEvent(event: string, fields: Record<string, unknown> = {}) {
+  return (frame: { type?: string; event?: string; payload?: unknown }) => {
+    const payload = asOptionalRecord(frame.payload);
+    return (
+      frame.type === "event" &&
+      frame.event === event &&
+      Object.entries(fields).every(([key, value]) => payload?.[key] === value)
+    );
+  };
 }
 
-function waitForSessionsChangedMessagePhase(
-  ws: Awaited<ReturnType<Awaited<ReturnType<typeof createGatewaySuiteHarness>>["openWs"]>>,
-  sessionKey: string,
-) {
-  return onceMessage(
-    ws,
-    (message) =>
-      message.type === "event" &&
-      message.event === "sessions.changed" &&
-      (message.payload as { phase?: string; sessionKey?: string } | undefined)?.phase ===
-        "message" &&
-      (message.payload as { sessionKey?: string } | undefined)?.sessionKey === sessionKey,
-  );
+function collectEventPayloads(ws: GatewayWs, event: string, fields: Record<string, unknown> = {}) {
+  const messages: Record<string, unknown>[] = [];
+  const matches = matchingEvent(event, fields);
+  const listener = (data: RawData) => {
+    const frame = JSON.parse(rawDataToString(data));
+    if (matches(frame)) {
+      messages.push(requireRecord(frame.payload, "event payload"));
+    }
+  };
+  ws.on("message", listener);
+  return { messages, [Symbol.dispose]: () => ws.off("message", listener) };
 }
 
-async function emitTranscriptUpdateAndCollectMessageEvent(params: {
-  ws: Awaited<ReturnType<Awaited<ReturnType<typeof createGatewaySuiteHarness>>["openWs"]>>;
-  sessionKey: string;
-  sessionFile: string;
-  message: Record<string, unknown>;
-  messageId: string;
-  agentId?: string;
-  messageSeq?: number;
-}) {
-  const messageEventPromise = waitForSessionMessageEvent(params.ws, params.sessionKey);
+function waitForSessionMessageEvent(ws: GatewayWs, sessionKey: string, timeoutMs?: number) {
+  return onceMessage(ws, matchingEvent("session.message", { sessionKey }), timeoutMs);
+}
 
-  emitSessionTranscriptUpdate({
-    sessionFile: params.sessionFile,
-    sessionKey: params.sessionKey,
-    ...(params.agentId ? { agentId: params.agentId } : {}),
-    message: params.message,
-    messageId: params.messageId,
-    ...(typeof params.messageSeq === "number" ? { messageSeq: params.messageSeq } : {}),
+async function subscribeMessages(ws: GatewayWs, key: string) {
+  const response = await rpcReq(ws, "sessions.messages.subscribe", { key });
+  expect(response, JSON.stringify(response)).toMatchObject({
+    ok: true,
+    payload: { key, subscribed: true },
   });
+}
 
-  const messageEvent = await messageEventPromise;
-  return { messageEvent };
+function waitForSessionObserverEvent(ws: GatewayWs, runId: string, timeoutMs?: number) {
+  return onceMessage(ws, matchingEvent("session.observer", { runId }), timeoutMs);
+}
+
+function waitForSessionsChangedMessagePhase(ws: GatewayWs, sessionKey: string) {
+  return onceMessage(ws, matchingEvent("sessions.changed", { phase: "message", sessionKey }));
 }
 
 async function expectNoMessageWithin(params: {
@@ -139,12 +283,7 @@ async function expectNoMessageWithin(params: {
   await expect(received).resolves.toBe(false);
 }
 
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object") {
-    throw new Error(`expected ${label} to be an object`);
-  }
-  return value as Record<string, unknown>;
-}
+const requireRecord = createRequireRecord("object", "expected-label-object");
 
 function expectRecordFields(value: unknown, expected: Record<string, unknown>): void {
   const record = requireRecord(value, "record");
@@ -153,283 +292,531 @@ function expectRecordFields(value: unknown, expected: Record<string, unknown>): 
   }
 }
 
+function withMockedDateNow<T>(now: number, run: () => T): T {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    return run();
+  } finally {
+    clock.mockRestore();
+  }
+}
+
+function currentProfileAvatarUrl(profileId: string): string {
+  const display = resolveCurrentUserProfileDisplay(profileId);
+  expect(display.kind).toBe("resolved");
+  if (display.kind !== "resolved") {
+    throw new Error("expected a resolved current profile display");
+  }
+  return display.avatarUrl;
+}
+
 describe("session.message websocket events", () => {
-  test("includes spawned session ownership metadata on lifecycle sessions.changed events", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        child: {
-          sessionId: "sess-child",
-          updatedAt: Date.now(),
-          goal: {
-            schemaVersion: 1,
-            id: "goal-child",
-            objective: "Finish child work",
-            status: "active",
-            createdAt: 1,
-            updatedAt: 2,
-            tokenStart: 0,
-            tokensUsed: 42,
-            continuationTurns: 0,
-          },
-          spawnedBy: "agent:main:parent",
-          spawnedWorkspaceDir: "/tmp/subagent-workspace",
-          spawnedCwd: "/tmp/task-repo",
-          forkedFromParent: true,
-          spawnDepth: 2,
-          subagentRole: "orchestrator",
-          subagentControlScope: "children",
-          displayName: "Ops Child",
-        },
+  test("message subscriptions preserve declared viewers and disconnect removes only that connection", async () => {
+    using observerWs = await openTestSocket();
+    using watchedWs = await openTestSocket();
+    const instanceId = "presence-watched-sessions";
+    const observerConnId = getConnId(await connectOk(observerWs, { scopes: ["operator.read"] }));
+    await connectOk(watchedWs, {
+      scopes: ["operator.read"],
+      client: {
+        id: GATEWAY_CLIENT_IDS.TEST,
+        version: "1.0.0",
+        platform: "test",
+        mode: GATEWAY_CLIENT_MODES.TEST,
+        instanceId,
       },
-      storePath,
     });
+    const keys = ["agent:main:watch-00", "agent:main:watch-01"];
+    await createSessionStore(Object.fromEntries(keys.map((key) => [key, { sessionId: key }])));
+    const findWatched = (message: unknown) => findWatchedPresenceEntry(message, instanceId);
+    const declared = onceMessage(
+      observerWs,
+      (message) => JSON.stringify(findWatched(message)?.watchedSessions) === JSON.stringify(keys),
+    );
+    await rpcReq(watchedWs, "sessions.viewers.set", { sessionKeys: keys });
+    const declaration = await declared;
+    const watched = findWatched(declaration);
+    const readWatched = async () => {
+      const response = await rpcReq(observerWs, "system-presence", {});
+      const payload: unknown = response.payload;
+      const entries: unknown[] = Array.isArray(payload) ? payload : [];
+      return asOptionalRecord(
+        entries.find((entry) => asOptionalRecord(entry)?.instanceId === instanceId),
+      )?.watchedSessions;
+    };
 
-    await withOperatorSessionSubscriber(async (ws) => {
-      const changedEvent = onceMessage(
+    for (const key of ["agent:main:narration-0", "agent:main:narration-1"]) {
+      expect((await rpcReq(watchedWs, "sessions.messages.subscribe", { key })).ok).toBe(true);
+    }
+    expect(await readWatched()).toEqual(keys);
+    expect((await rpcReq(watchedWs, "sessions.messages.unsubscribe", { key: "" })).ok).toBe(false);
+    expect(await readWatched()).toEqual(keys);
+
+    const disconnected = onceMessage(
+      observerWs,
+      (message) =>
+        message.type === "event" &&
+        message.event === "presence" &&
+        findWatched(message) === undefined,
+    );
+    watchedWs.close();
+    const event = await disconnected;
+    expect(requireRecord(event.payload, "presence payload").presence).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          connectionId: observerConnId,
+          deviceId: watched?.deviceId,
+          reason: "connect",
+        }),
+      ]),
+    );
+    const declaredPresenceVersion = declaration.stateVersion?.presence ?? 0;
+    if (typeof declaredPresenceVersion !== "number") {
+      throw new Error("Expected a numeric declared presence version");
+    }
+    expect(event.stateVersion?.presence).toBeGreaterThan(declaredPresenceVersion);
+  });
+
+  test("enforces session-scoped chat delivery on real gateway connections", async () => {
+    const storePath = await createSessionStore({
+      main: { sessionId: "sess-main" },
+      other: { sessionId: "sess-other" },
+    });
+    const copilotIdentityPath = sessionClientCredentialPath(storePath, "copilot-device");
+    using pairingWs = await openTestSocket({ origin: copilotOrigin });
+    using mainWs = await openTestSocket({ origin: copilotOrigin });
+    using otherWs = await openTestSocket();
+    using legacyWs = await openTestSocket();
+    const scopedCaps = [GATEWAY_CLIENT_CAPS.SESSION_SCOPED_EVENTS];
+    await rejectCopilot(
+      sessionClientCredentialPath(storePath, "unpaired-copilot-device"),
+      { prePairDevice: false },
+      { code: "NOT_PAIRED" },
+    );
+
+    const pairedHello = await connectOk(pairingWs, {
+      ...copilotOptions,
+      deviceIdentityPath: copilotIdentityPath,
+      prePairDevice: true,
+      browserOrigin: copilotOrigin,
+    });
+    const deviceToken = (pairedHello as { auth?: { deviceToken?: string } }).auth?.deviceToken;
+    expect(deviceToken).toBeTruthy();
+    pairingWs.close();
+    await rejectCopilot(
+      copilotIdentityPath,
+      { deviceToken, skipDefaultAuth: true },
+      { code: "NOT_PAIRED", message: "dedicated paired device identity" },
+      "chrome-extension://bcdefghijklmnopabcdefghijklmnopa",
+    );
+
+    await connectOk(mainWs, {
+      ...copilotOptions,
+      deviceIdentityPath: copilotIdentityPath,
+      deviceToken,
+      skipDefaultAuth: true,
+    });
+    await connectOk(otherWs, { scopes: ["operator.read"], caps: scopedCaps });
+    await connectOk(legacyWs, { scopes: ["operator.read"] });
+    await rpcReq(mainWs, "sessions.messages.subscribe", { key: "main" });
+    await rpcReq(otherWs, "sessions.messages.subscribe", { key: "other" });
+
+    await prepareGatewayReplyRuntimeForTest();
+    const runId = "scoped-delivery-proof";
+    const admissionTimeoutMs = 45_000;
+    const deliveryTimeoutMs = admissionTimeoutMs + 30_000;
+    using otherChats = collectEventPayloads(otherWs, "chat");
+    const chatEvents = [mainWs, legacyWs].map((ws) =>
+      onceMessage(
         ws,
-        (message) =>
-          message.type === "event" &&
-          message.event === "sessions.changed" &&
-          (message.payload as { sessionKey?: string } | undefined)?.sessionKey ===
-            "agent:main:child",
-      );
+        matchingEvent("chat", { sessionKey: "agent:main:main", runId }),
+        deliveryTimeoutMs,
+      ),
+    );
 
-      emitSessionLifecycleEvent({
-        sessionKey: "agent:main:child",
-        reason: "reactivated",
-      });
-
-      const event = await changedEvent;
-      expectRecordFields(event.payload, {
-        sessionKey: "agent:main:child",
-        reason: "reactivated",
-        spawnedBy: "agent:main:parent",
-        spawnedWorkspaceDir: "/tmp/subagent-workspace",
-        spawnedCwd: "/tmp/task-repo",
-        forkedFromParent: true,
-        spawnDepth: 2,
-        subagentRole: "orchestrator",
-        subagentControlScope: "children",
-        displayName: "Ops Child",
-        goal: {
-          schemaVersion: 1,
-          id: "goal-child",
-          objective: "Finish child work",
-          status: "active",
-          createdAt: 1,
-          updatedAt: 2,
-          tokenStart: 0,
-          tokenStartFresh: true,
-          tokensUsed: 42,
-          continuationTurns: 0,
+    const [send, ...delivered] = await Promise.all([
+      rpcReq(
+        mainWs,
+        "chat.send",
+        {
+          sessionKey: "main",
+          message: "/status",
+          toolBindings: {
+            browser: {
+              kind: "tab",
+              tabId: 7,
+              target: "host",
+              profile: "chrome",
+              targetId: "target-7",
+            },
+          },
+          idempotencyKey: runId,
         },
-      });
+        admissionTimeoutMs,
+      ),
+      ...chatEvents,
+    ]);
+    expect(send.ok, JSON.stringify(send)).toBe(true);
+    expect(delivered).toHaveLength(2);
+    const barrier = rpcReq(otherWs, "sessions.messages.subscribe", { key: "other" });
+    await expect(barrier).resolves.toMatchObject({ ok: true });
+    expect(otherChats.messages).toHaveLength(0);
+  });
+
+  test("scopes operator agent and chat frames to the selected session without sequence gaps", async () => {
+    const a = "agent:main:fanout-a";
+    const b = "agent:main:fanout-b";
+    await createSessionStore({ [a]: { sessionId: "fanout-a" }, [b]: { sessionId: "fanout-b" } });
+    using scoped = await openTestSocket();
+    using streamScoped = await openTestSocket();
+    using legacy = await openTestSocket();
+    await expectSessionStreamFanout({
+      a,
+      b,
+      scoped,
+      streamScoped,
+      legacy,
+      subscribeMessages,
+      timeoutMs: SETUP_RPC_TIMEOUT_MS,
     });
+  });
+
+  test("rejects client identity changes across a dedicated copilot pairing", async () => {
+    const storePath = await createSessionStoreFile();
+    const identityPath = sessionClientCredentialPath(storePath, "other-client-device");
+    const copilotIdentityPath = sessionClientCredentialPath(storePath, "copilot-paired-device");
+    using controlWs = await openTestSocket({ origin: `http://127.0.0.1:${harness.port}` });
+    using pairingWs = await openTestSocket({ origin: copilotOrigin });
+    using downgradeWs = await openTestSocket();
+    const invalidConnections = [
+      {
+        name: "wrong-mode",
+        options: { client: { ...copilotClient, mode: GATEWAY_CLIENT_MODES.WEBCHAT } },
+        message: "requires ui mode",
+      },
+      {
+        name: "missing-caps",
+        options: { caps: [GATEWAY_CLIENT_CAPS.RUN_TOOL_BINDINGS] },
+        message: "session-scoped-events",
+      },
+      {
+        name: "web-origin",
+        options: {},
+        origin: `http://127.0.0.1:${harness.port}`,
+        message: "canonical Chrome extension origin",
+      },
+    ];
+    for (const invalid of invalidConnections) {
+      await rejectCopilot(
+        sessionClientCredentialPath(storePath, `${invalid.name}-device`),
+        { prePairDevice: false, ...invalid.options },
+        { message: invalid.message },
+        invalid.origin,
+      );
+    }
+
+    await connectOk(controlWs, {
+      client: { ...copilotClient, id: GATEWAY_CLIENT_IDS.CONTROL_UI },
+      deviceIdentityPath: identityPath,
+      prePairDevice: true,
+      scopes: ["operator.read", "operator.write"],
+    });
+    controlWs.close();
+
+    await rejectCopilot(
+      identityPath,
+      { prePairDevice: false },
+      { code: "NOT_PAIRED", message: "dedicated paired device identity" },
+    );
+
+    await connectOk(pairingWs, {
+      ...copilotOptions,
+      deviceIdentityPath: copilotIdentityPath,
+      prePairDevice: true,
+      browserOrigin: copilotOrigin,
+    });
+    pairingWs.close();
+
+    const downgrade = await connectReq(downgradeWs, {
+      client: {
+        ...copilotClient,
+        id: GATEWAY_CLIENT_IDS.TEST,
+        mode: GATEWAY_CLIENT_MODES.TEST,
+      },
+      deviceIdentityPath: copilotIdentityPath,
+      prePairDevice: false,
+      scopes: ["operator.read", "operator.write"],
+    });
+    expect(downgrade.ok).toBe(false);
+    expect(downgrade.error?.code).toBe("NOT_PAIRED");
+    expect(downgrade.error?.message).toContain("dedicated paired device identity");
+  });
+
+  registerTerminalSubagentSessionEventTest({
+    createSessionStoreFile,
+    withOperatorSessionSubscriber,
+    expectNoMessageWithin,
+    expectRecordFields,
   });
 
   test("only sends transcript events to subscribed operator clients", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
+    const storePath = await createMainSessionStore();
+
+    using subscribedWs = await openTestSocket();
+    using unsubscribedWs = await openTestSocket();
+    using nodeWs = await openTestSocket();
+    await connectOk(subscribedWs, { scopes: ["operator.read"] });
+    await rpcReq(subscribedWs, "sessions.subscribe");
+    await connectOk(unsubscribedWs, { scopes: ["operator.read"] });
+    await connectOk(nodeWs, { role: "node", scopes: [] });
+
+    const subscribedEvent = waitForSessionMessageEvent(subscribedWs, "agent:main:main");
+    const appended = await appendAssistant(storePath, "agent:main:main", "subscribed only");
+    const event = await subscribedEvent;
+    expectRecordFields(event, {
+      type: "event",
+      event: "session.message",
     });
-
-    const subscribedWs = await harness.openWs();
-    const unsubscribedWs = await harness.openWs();
-    const nodeWs = await harness.openWs();
-    try {
-      await connectOk(subscribedWs, { scopes: ["operator.read"] });
-      await rpcReq(subscribedWs, "sessions.subscribe");
-      await connectOk(unsubscribedWs, { scopes: ["operator.read"] });
-      await connectOk(nodeWs, { role: "node", scopes: [] });
-
-      const subscribedEvent = onceMessage(
-        subscribedWs,
-        (message) =>
-          message.type === "event" &&
-          message.event === "session.message" &&
-          (message.payload as { sessionKey?: string } | undefined)?.sessionKey ===
-            "agent:main:main",
-      );
-      const appended = await appendAssistantMessageToSessionTranscript({
+    expectRecordFields(event.payload, {
+      agentId: "main",
+      sessionId: "sess-main",
+      sessionKey: "agent:main:main",
+      messageId: appended.messageId,
+    });
+    expectRecordFields(requireRecord(event.payload, "payload").message, {
+      role: "assistant",
+      content: [{ type: "text", text: "subscribed only" }],
+    });
+    await expect(
+      loadTranscriptEvents({
+        agentId: "main",
+        sessionId: "sess-main",
         sessionKey: "agent:main:main",
-        text: "subscribed only",
         storePath,
-      });
-      expect(appended.ok).toBe(true);
-      const event = await subscribedEvent;
-      expectRecordFields(event, {
-        type: "event",
-        event: "session.message",
-      });
-      await expectNoMessageWithin({
-        watch: (timeoutMs) =>
-          onceMessage(
-            unsubscribedWs,
-            (message) => message.type === "event" && message.event === "session.message",
-            timeoutMs,
-          ),
-      });
-      await expectNoMessageWithin({
-        watch: (timeoutMs) =>
-          onceMessage(
-            nodeWs,
-            (message) => message.type === "event" && message.event === "session.message",
-            timeoutMs,
-          ),
-      });
-    } finally {
-      subscribedWs.close();
-      unsubscribedWs.close();
-      nodeWs.close();
-    }
+      }),
+    ).resolves.toContainEqual(
+      expect.objectContaining({
+        type: "message",
+        message: expect.objectContaining({
+          content: [{ type: "text", text: "subscribed only" }],
+        }),
+      }),
+    );
+    await expectNoMessageWithin({
+      watch: (timeoutMs) =>
+        onceMessage(unsubscribedWs, matchingEvent("session.message"), timeoutMs),
+    });
+    await expectNoMessageWithin({
+      watch: (timeoutMs) => onceMessage(nodeWs, matchingEvent("session.message"), timeoutMs),
+    });
   });
 
-  test("broadcasts appended transcript messages with the session key", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
-    });
+  registerCronSessionCompletionEventTests({
+    getHarness: () => harness,
+    createSessionStoreFile,
+    connectSessionClient,
+    waitForSessionMessageEvent,
+  });
 
-    const emitSpy = vi.spyOn(transcriptEvents, "emitSessionTranscriptUpdate");
-    try {
-      const appended = await appendAssistantMessageToSessionTranscript({
-        sessionKey: "agent:main:main",
-        text: "live websocket message",
-        storePath,
-      });
-      expect(appended.ok).toBe(true);
-      if (!appended.ok) {
-        throw new Error(`append failed: ${appended.reason}`);
+  test("projects same-clock avatar revisions across socket, history, and message reads", async () => {
+    const profileState = await createOpenClawTestState({
+      label: "session-message-current-profile-display",
+      layout: "state-only",
+      prepareProfileCatalog: true,
+    });
+    cleanupTestStates.push(profileState);
+    const sessionId = "sess-current-profile-display";
+    const sessionKey = "agent:main:current-profile-display";
+    const sessionEntry = { sessionId, updatedAt: 1 };
+    const storePath = await createSessionStore({ "current-profile-display": sessionEntry });
+    const uuid = vi
+      .spyOn(secureRandom, "generateSecureUuid")
+      .mockReturnValue("00000000-0000-4000-8000-000000000001");
+    const profile = (() => {
+      try {
+        return ensureProfileForEmail("current-profile-display@example.com");
+      } finally {
+        uuid.mockRestore();
       }
-      const emitParams = requireRecord(emitSpy.mock.calls.at(0)?.[0], "transcript update params");
-      expect(emitParams.sessionFile).toBe(appended.sessionFile);
-      expect(emitParams.sessionKey).toBe("agent:main:main");
-      expect(emitParams.messageId).toBe(appended.messageId);
-      expectRecordFields(emitParams.message, {
-        role: "assistant",
-        content: [{ type: "text", text: "live websocket message" }],
+    })();
+    using _ = { [Symbol.dispose]: (await prepareUserProfileCatalog()).release };
+    using ws = await openTestSocket();
+    await connectOk(ws, {
+      caps: [GATEWAY_CLIENT_CAPS.SESSION_SCOPED_EVENTS],
+      scopes: ["operator.read"],
+    });
+    await subscribeMessages(ws, sessionKey);
+    const avatar = (message: unknown) => messageMetadata(message).senderProfileAvatarUrl;
+    const checkReads = async (messageId: string, expected: string) => {
+      const history = await rpcReq<{ messages?: unknown[] }>(ws, "chat.history", { sessionKey });
+      const direct = await rpcReq<{ ok?: boolean; message?: unknown }>(ws, "chat.message.get", {
+        sessionKey,
+        messageId,
       });
-      const transcript = await fs.readFile(appended.sessionFile, "utf-8");
-      expect(transcript).toContain('"live websocket message"');
-    } finally {
-      emitSpy.mockRestore();
+      expect(history.ok).toBe(true);
+      expect(direct).toMatchObject({ ok: true, payload: { ok: true } });
+      const row = history.payload?.messages?.find(
+        (message) => messageMetadata(message).id === messageId,
+      );
+      expect([avatar(row), avatar(direct.payload?.message)]).toEqual([expected, expected]);
+    };
+    let previousAvatar: string | undefined;
+    let previousMessageId: string | undefined;
+    for (const [index, bytes] of [
+      [1, 2, 3],
+      [4, 5, 6],
+    ].entries()) {
+      withMockedDateNow(1_800_000_000_000, () => {
+        expect(setAvatar(profile.id, new Uint8Array(bytes), "image/png").ok).toBe(true);
+      });
+      const currentAvatar = currentProfileAvatarUrl(profile.id);
+      expect(currentAvatar).not.toBe(previousAvatar);
+      const delivered = waitForSessionMessageEvent(ws, sessionKey);
+      const persisted = await persistUserTurnTranscript({
+        agentId: "main",
+        sessionEntry,
+        sessionId,
+        sessionKey,
+        storePath,
+        input: {
+          idempotencyKey: `current-profile-display:${index}`,
+          sender: {
+            id: profile.id,
+            identity: { type: "profile", id: profile.id },
+            name: "Ada",
+            username: "ada",
+          },
+          text: `attributed turn ${index}`,
+        },
+      });
+      expect(persisted).toBeDefined();
+      expect(avatar(eventMessage(await delivered))).toBe(currentAvatar);
+      await checkReads(persisted!.messageId, currentAvatar);
+      if (previousMessageId) {
+        await checkReads(previousMessageId, currentAvatar);
+      }
+      previousAvatar = currentAvatar;
+      previousMessageId = persisted!.messageId;
     }
   });
 
-  test("strips blocked original content from live session.message events", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
+  test("delivers every message from one committed turn to web and TUI in transcript order", async () => {
+    const sessionId = "sess-web-tui-committed-turn";
+    const sessionKey = "agent:main:web-tui-committed-turn";
+    const storePath = await createSessionStore({ "web-tui-committed-turn": { sessionId } });
+    const target = { agentId: "main", sessionId, sessionKey, storePath };
+
+    const earlierMessage = {
+      id: "committed-existing-turn",
+      text: "An existing message establishes the active-branch sequence.",
+    };
+    const seeded = await persistSessionTranscriptTurn(target, {
+      messages: [userTurn(earlierMessage.id, earlierMessage.text, 1_699_999_999_999)],
     });
-    const transcriptPath = path.join(path.dirname(storePath), "sess-main.jsonl");
-    await fs.writeFile(
-      transcriptPath,
-      JSON.stringify({ type: "session", version: 1, id: "sess-main" }) + "\n",
-      "utf-8",
+    expect(seeded.messages.filter((m) => m.appended)).toHaveLength(1);
+
+    using webWs = await openTestSocket({ origin: `http://127.0.0.1:${harness.port}` });
+    using tuiWs = await openTestSocket();
+    const committedMessages = [
+      { id: "committed-web-turn", text: "The same prompt from either client." },
+      { id: "committed-tui-turn", text: "The same prompt from either client." },
+      { id: "committed-final-turn", text: "The third message in the same transaction." },
+    ];
+
+    await connectSessionClient(webWs, storePath, "committed-web-device", "web");
+    await connectSessionClient(tuiWs, storePath, "committed-tui-device", "tui");
+    for (const ws of [webWs, tuiWs]) {
+      await subscribeMessages(ws, sessionKey);
+    }
+
+    using webEvents = collectEventPayloads(webWs, "session.message", { sessionKey });
+    using tuiEvents = collectEventPayloads(tuiWs, "session.message", { sessionKey });
+    const deliveriesByClient = [webWs, tuiWs].map((ws) =>
+      onceMessage(ws, matchingEvent("session.message", { messageId: "committed-final-turn" })),
+    );
+    const committedTurn = {
+      messages: committedMessages.map(({ id, text }, index) =>
+        userTurn(id, text, 1_700_000_000_000 + index),
+      ),
+    };
+    const persisted = await persistSessionTranscriptTurn(target, committedTurn);
+    expect(persisted.messages.filter((m) => m.appended)).toHaveLength(committedMessages.length);
+
+    await Promise.all(deliveriesByClient);
+    for (const { messages } of [webEvents, tuiEvents]) {
+      expect(messages).toMatchObject(
+        committedMessages.map(({ id, text }, index) => ({
+          messageId: id,
+          messageSeq: index + 2,
+          sessionKey,
+          message: expectedUserMessage(id, text, index + 2),
+        })),
+      );
+    }
+
+    using reconnectedTuiWs = await openTestSocket();
+    await connectOk(reconnectedTuiWs, { scopes: ["operator.read"] });
+    const history = await rpcReq<{ messages?: unknown[] }>(reconnectedTuiWs, "chat.history", {
+      sessionKey,
+    });
+    reconnectedTuiWs.close();
+    expect(history.ok).toBe(true);
+    expect(history.payload?.messages).toMatchObject(
+      [earlierMessage, ...committedMessages].map(({ id, text }, index) =>
+        expectedUserMessage(id, text, index + 1),
+      ),
     );
 
-    await withOperatorSessionSubscriber(async (ws) => {
-      const { messageEvent } = await emitTranscriptUpdateAndCollectMessageEvent({
-        ws,
-        sessionKey: "agent:main:main",
-        sessionFile: transcriptPath,
-        messageId: "blocked-1",
-        message: {
-          role: "user",
-          content: [{ type: "text", text: "The agent cannot read this message." }],
-          __openclaw: {
-            beforeAgentRunBlocked: { blockedBy: "policy-plugin", blockedAt: 1 },
-          },
-        },
-      });
-
-      const payload = messageEvent.payload as {
-        message?: { content?: unknown; __openclaw?: { beforeAgentRunBlocked?: unknown } };
-      };
-      expect(payload.message?.content).toEqual([
-        { type: "text", text: "The agent cannot read this message." },
-      ]);
-      expect(JSON.stringify(payload.message)).not.toContain("secret blocked prompt");
-      expect(JSON.stringify(payload.message)).not.toContain("contains protected content");
-    });
+    const duplicateDeliveries = [webWs, tuiWs].map((ws) =>
+      onceMessage(ws, matchingEvent("session.message", { sessionKey }), 300).then(
+        () => true,
+        () => false,
+      ),
+    );
+    const replayed = await persistSessionTranscriptTurn(target, committedTurn);
+    expect(replayed.messages.filter((m) => m.appended)).toHaveLength(0);
+    await expect(Promise.all(duplicateDeliveries)).resolves.toEqual([false, false]);
   });
 
-  test("broadcasts redacted blocked user appends to live session listeners", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
-    });
-
+  test("forwards blocked placeholders without requiring a transcript file", async () => {
+    const storePath = await createMainSessionStore();
+    const blocked = { blockedBy: "policy-plugin", blockedAt: 1 };
     await withOperatorSessionSubscriber(async (ws) => {
       const messageEventPromise = waitForSessionMessageEvent(ws, "agent:main:main");
-      emitSessionTranscriptUpdate({
-        sessionFile: path.join(path.dirname(storePath), "sess-main.jsonl"),
-        sessionKey: "agent:main:main",
-        messageId: "blocked-message",
-        message: {
-          role: "user",
-          content: [{ type: "text", text: "The agent cannot read this message." }],
-          __openclaw: {
-            beforeAgentRunBlocked: {
-              blockedBy: "policy-plugin",
-              blockedAt: Date.now(),
-            },
+      const [, messageEvent] = await Promise.all([
+        persistSessionTranscriptTurn(
+          { agentId: "main", sessionId: "sess-main", sessionKey: "agent:main:main", storePath },
+          {
+            messages: [
+              {
+                eventId: "blocked-message",
+                message: {
+                  ...textMessage("The agent cannot read this message.", "user"),
+                  idempotencyKey: "hook-block:before_agent_run:user:blocked-run",
+                  __openclaw: { beforeAgentRunBlocked: blocked },
+                },
+              },
+            ],
           },
-        },
-      });
-
-      const messageEvent = await messageEventPromise;
-      const payload = messageEvent.payload as {
-        message?: {
-          role?: unknown;
-          content?: unknown;
-          __openclaw?: { beforeAgentRunBlocked?: unknown };
-        };
-      };
-      expect(payload.message?.role).toBe("user");
-      expect(payload.message?.content).toEqual([
-        { type: "text", text: "The agent cannot read this message." },
+        ),
+        messageEventPromise,
       ]);
-      expect(JSON.stringify(payload.message)).not.toContain("secret blocked prompt");
-      expect(JSON.stringify(payload.message)).not.toContain("contains protected content");
+      expectRecordFields(messageEvent.payload, { messageId: "blocked-message" });
+      await expect(
+        fs.access(path.join(path.dirname(storePath), "sess-main.jsonl")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      const message = eventMessage(messageEvent);
+      expectRecordFields(message, {
+        role: "user",
+        content: [{ type: "text", text: "The agent cannot read this message." }],
+      });
+      expect(messageMetadata(message).beforeAgentRunBlocked).toEqual(blocked);
     });
   });
 
   test("does not broadcast hidden runtime-context custom messages as live chat messages", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        "hidden-runtime": {
-          sessionId: "sess-hidden-runtime",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
+    const storePath = await createSessionStore({
+      "hidden-runtime": { sessionId: "sess-hidden-runtime" },
     });
 
     await withOperatorSessionSubscriber(async (ws) => {
@@ -437,31 +824,19 @@ describe("session.message websocket events", () => {
         ws,
         "agent:main:hidden-runtime",
       );
-      await expectNoMessageWithin({
-        watch: (timeoutMs) =>
-          onceMessage(
-            ws,
-            (message) =>
-              message.type === "event" &&
-              message.event === "session.message" &&
-              (message.payload as { sessionKey?: string } | undefined)?.sessionKey ===
-                "agent:main:hidden-runtime",
-            timeoutMs,
-          ),
-        action: () => {
-          emitSessionTranscriptUpdate({
-            sessionFile: path.join(path.dirname(storePath), "sess-hidden-runtime.jsonl"),
-            sessionKey: "agent:main:hidden-runtime",
-            messageId: "runtime-context-1",
-            messageSeq: 1,
-            message: {
-              role: "custom",
-              customType: "openclaw.runtime-context",
-              content: "secret runtime context",
-              display: false,
-            },
-          });
-        },
+      await expectNoSessionMessage(ws, "agent:main:hidden-runtime", () => {
+        emitSessionTranscriptUpdate({
+          sessionFile: path.join(path.dirname(storePath), "sess-hidden-runtime.jsonl"),
+          sessionKey: "agent:main:hidden-runtime",
+          messageId: "runtime-context-1",
+          messageSeq: 1,
+          message: {
+            role: "custom",
+            customType: "openclaw.runtime-context",
+            content: "secret runtime context",
+            display: false,
+          },
+        });
       });
 
       const changedEvent = await changedEventPromise;
@@ -473,774 +848,219 @@ describe("session.message websocket events", () => {
     });
   });
 
-  test("does not duplicate displayable transcript updates with sessions.changed", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
-    });
-
-    await withOperatorSessionSubscriber(async (ws) => {
-      const messageEventPromise = waitForSessionMessageEvent(ws, "agent:main:main");
-      await expectNoMessageWithin({
-        action: () => {
-          emitSessionTranscriptUpdate({
-            sessionFile: path.join(path.dirname(storePath), "sess-main.jsonl"),
-            sessionKey: "agent:main:main",
-            message: {
-              role: "assistant",
-              content: [{ type: "text", text: "single frame" }],
-              timestamp: Date.now(),
-            },
-            messageId: "msg-single-frame",
-            messageSeq: 1,
-          });
-        },
-        watch: (timeoutMs) =>
-          onceMessage(
-            ws,
-            (message) =>
-              message.type === "event" &&
-              message.event === "sessions.changed" &&
-              (message.payload as { phase?: string; sessionKey?: string } | undefined)?.phase ===
-                "message" &&
-              (message.payload as { sessionKey?: string } | undefined)?.sessionKey ===
-                "agent:main:main",
-            timeoutMs,
-          ),
-      });
-      const messageEvent = await messageEventPromise;
-      expectRecordFields(messageEvent.payload, {
-        sessionKey: "agent:main:main",
-        messageId: "msg-single-frame",
-        messageSeq: 1,
-      });
-    });
-  });
-
-  test("broadcasts identity-only transcript updates to live session listeners", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
-    });
-
-    await withOperatorSessionSubscriber(async (ws) => {
-      const messageEventPromise = waitForSessionMessageEvent(ws, "agent:main:main");
-      emitInternalSessionTranscriptUpdate({
-        target: {
-          agentId: "main",
-          sessionId: "sess-main",
-          sessionKey: "agent:main:main",
-        },
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "identity frame" }],
-          timestamp: Date.now(),
-        },
-        messageId: "msg-identity-frame",
-        messageSeq: 1,
-      });
-
-      const messageEvent = await messageEventPromise;
-      expectRecordFields(messageEvent.payload, {
-        sessionKey: "agent:main:main",
-        messageId: "msg-identity-frame",
-        messageSeq: 1,
-      });
-    });
-  });
-
-  test("includes live usage metadata on session.message transcript events", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-          modelProvider: "openai",
-          model: "gpt-5.4",
-          contextTokens: 123_456,
-          totalTokens: 0,
-          totalTokensFresh: false,
-        },
-      },
-      storePath,
-    });
-    const transcriptPath = path.join(path.dirname(storePath), "sess-main.jsonl");
-    const transcriptMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "usage snapshot" }],
-      provider: "openai",
-      model: "gpt-5.4",
-      usage: {
-        input: 2_000,
-        output: 400,
-        cacheRead: 300,
-        cacheWrite: 100,
-        cost: { total: 0.0042 },
-      },
-      timestamp: Date.now(),
-    };
-    await fs.writeFile(
-      transcriptPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: "sess-main" }),
-        JSON.stringify({ id: "msg-usage", message: transcriptMessage }),
-      ].join("\n"),
-      "utf-8",
-    );
-
-    await withOperatorSessionSubscriber(async (ws) => {
-      const { messageEvent } = await emitTranscriptUpdateAndCollectMessageEvent({
-        ws,
-        sessionKey: "agent:main:main",
-        sessionFile: transcriptPath,
-        message: transcriptMessage,
-        messageId: "msg-usage",
-      });
-      expectRecordFields(messageEvent.payload, {
-        sessionKey: "agent:main:main",
-        messageId: "msg-usage",
-        messageSeq: 1,
-        totalTokens: 2_400,
-        totalTokensFresh: true,
-        contextTokens: 123_456,
-        estimatedCostUsd: 0.0042,
-        modelProvider: "openai",
-        model: "gpt-5.4",
-      });
-    });
-  });
-
-  test("prefers carried transcript sequence for live session events", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
-    });
-
-    await withOperatorSessionSubscriber(async (ws) => {
-      const { messageEvent } = await emitTranscriptUpdateAndCollectMessageEvent({
-        ws,
-        sessionKey: "agent:main:main",
-        sessionFile: path.join(path.dirname(storePath), "missing-transcript.jsonl"),
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "carried sequence" }],
-          timestamp: Date.now(),
-        },
-        messageId: "msg-carried-seq",
-        messageSeq: 7,
-      });
-      expectRecordFields(messageEvent.payload, {
-        sessionKey: "agent:main:main",
-        messageId: "msg-carried-seq",
-        messageSeq: 7,
-      });
-      const payload = requireRecord(messageEvent.payload, "session.message payload");
-      const message = requireRecord(payload.message, "session.message payload message");
-      expect((message["__openclaw"] as { seq?: unknown } | undefined)?.seq).toBe(7);
-    });
-  });
-
-  test("derives message sequence for selected-session transcript subscribers", async () => {
-    const storePath = await createSessionStoreFile();
-    const transcriptPath = path.join(path.dirname(storePath), "selected-session.jsonl");
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
-    });
-    const transcriptMessage = {
-      role: "user",
-      content: [{ type: "text", text: "early selected prompt" }],
-      timestamp: Date.now(),
-    };
-    await fs.writeFile(
-      transcriptPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: "sess-main" }),
-        JSON.stringify({ id: "msg-selected", message: transcriptMessage }),
-      ].join("\n"),
-      "utf-8",
-    );
-
-    const ws = await harness.openWs();
+  test("routes a subscribed global observer event through the real gateway socket once", async () => {
+    testState.agentsConfig = { ownership: "explicit", entries: { main: {}, work: {} } };
+    testState.agentConfig = { sessionStore: { agentId: "work" } };
+    await createSessionStore({ global: { sessionId: "sess-work-observer" } }, "work");
+    using workWs = await openTestSocket();
+    using mainWs = await openTestSocket();
+    const runId = "run-work-global-observer";
+    using workEvents = collectEventPayloads(workWs, "session.observer");
+    using mainEvents = collectEventPayloads(mainWs, "session.observer");
     try {
-      await connectOk(ws, { scopes: ["operator.read"] });
-      const subscribeRes = await rpcReq(ws, "sessions.messages.subscribe", {
-        key: "main",
-      });
-      expect(subscribeRes.ok).toBe(true);
-      expect(subscribeRes.payload?.key).toBe("agent:main:main");
+      const caps = [GATEWAY_CLIENT_CAPS.SESSION_SCOPED_EVENTS];
+      await connectOk(workWs, { scopes: ["operator.read"], caps });
+      await connectOk(mainWs, { scopes: ["operator.read"], caps });
+      expect(
+        await rpcReq(workWs, "sessions.messages.subscribe", {
+          key: " GLOBAL ",
+          agentId: " WORK ",
+        }),
+      ).toMatchObject({ ok: true, payload: { key: "global", subscribed: true } });
+      expect(
+        await rpcReq(mainWs, "sessions.messages.subscribe", { key: "global", agentId: "main" }),
+      ).toMatchObject({ ok: false });
+      await rpcReq(workWs, "sessions.observer.visibility", { visible: true });
+      await rpcReq(mainWs, "sessions.observer.visibility", { visible: true });
 
-      const messageEventPromise = waitForSessionMessageEvent(ws, "agent:main:main");
-      emitSessionTranscriptUpdate({
-        sessionFile: transcriptPath,
-        sessionKey: "agent:main:main",
-        message: transcriptMessage,
-        messageId: "msg-selected",
-      });
-
-      const messageEvent = await messageEventPromise;
-      expectRecordFields(messageEvent.payload, {
-        sessionKey: "agent:main:main",
-        messageId: "msg-selected",
-        messageSeq: 1,
-      });
-    } finally {
-      ws.close();
-    }
-  });
-
-  test("routes selected-agent global transcript updates to matching message subscribers", async () => {
-    const storePath = await createSessionStoreFile();
-    testState.agentsConfig = { list: [{ id: "main", default: true }, { id: "work" }] };
-    const transcriptPath = path.join(path.dirname(storePath), "global-work.jsonl");
-    await writeSessionStore({
-      entries: {
-        global: {
-          sessionId: "sess-work-global",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now(),
-          goal: {
-            schemaVersion: 1,
-            id: "goal-work-global",
-            objective: "Finish work global task",
-            status: "active",
-            createdAt: 1,
-            updatedAt: 2,
-            tokenStart: 0,
-            tokensUsed: 5,
-            continuationTurns: 0,
-          },
-        },
-      },
-      storePath,
-      agentId: "work",
-    });
-    const transcriptMessage = {
-      role: "user",
-      content: [{ type: "text", text: "work selected global prompt" }],
-      timestamp: Date.now(),
-    };
-    await fs.writeFile(
-      transcriptPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: "sess-work-global" }),
-        JSON.stringify({ id: "msg-work-global", message: transcriptMessage }),
-      ].join("\n"),
-      "utf-8",
-    );
-
-    const workWs = await harness.openWs();
-    const mainWs = await harness.openWs();
-    const bareWs = await harness.openWs();
-    try {
-      await connectOk(workWs, { scopes: ["operator.read"] });
-      await connectOk(mainWs, { scopes: ["operator.read"] });
-      await connectOk(bareWs, { scopes: ["operator.read"] });
-      await rpcReq(workWs, "sessions.messages.subscribe", {
-        key: "global",
-        agentId: "work",
-      });
-      await rpcReq(mainWs, "sessions.messages.subscribe", {
-        key: "global",
-        agentId: "main",
-      });
-      await rpcReq(bareWs, "sessions.messages.subscribe", {
-        key: "global",
-      });
-
-      const workMessagePromise = waitForSessionMessageEvent(workWs, "global");
-      const mainMessagePromise = expectNoMessageWithin({
-        watch: (timeoutMs) => waitForSessionMessageEvent(mainWs, "global", timeoutMs),
+      const workEvent = waitForSessionObserverEvent(workWs, runId);
+      const noMainEvent = expectNoMessageWithin({
+        watch: (timeoutMs) => waitForSessionObserverEvent(mainWs, runId, timeoutMs),
         timeoutMs: 250,
       });
-      const bareMessagePromise = expectNoMessageWithin({
-        watch: (timeoutMs) => waitForSessionMessageEvent(bareWs, "global", timeoutMs),
-        timeoutMs: 250,
-      });
-      emitSessionTranscriptUpdate({
-        sessionFile: transcriptPath,
+      emitAgentEvent({
+        runId,
         sessionKey: "global",
         agentId: "work",
-        message: transcriptMessage,
-        messageId: "msg-work-global",
-      });
-
-      const workMessage = await workMessagePromise;
-      await mainMessagePromise;
-      await bareMessagePromise;
-      expectRecordFields(workMessage.payload, {
-        sessionKey: "global",
-        agentId: "work",
-        messageId: "msg-work-global",
-        goal: {
-          schemaVersion: 1,
-          id: "goal-work-global",
-          objective: "Finish work global task",
-          status: "active",
-          createdAt: 1,
-          updatedAt: 2,
-          tokenStart: 0,
-          tokenStartFresh: true,
-          tokensUsed: 5,
-          continuationTurns: 0,
+        stream: "item",
+        data: {
+          kind: "preamble",
+          phase: "update",
+          progressText: "Inspecting the work session",
         },
       });
+
+      await workEvent;
+      await noMainEvent;
+      await expect(
+        rpcReq(workWs, "sessions.messages.subscribe", { key: "global", agentId: "work" }),
+      ).resolves.toMatchObject({ ok: true });
+      await expect(
+        rpcReq(mainWs, "sessions.observer.visibility", { visible: true }),
+      ).resolves.toMatchObject({ ok: true });
+      expect(workEvents.messages).toHaveLength(1);
+      expect(mainEvents.messages).toHaveLength(0);
     } finally {
-      workWs.close();
-      mainWs.close();
-      bareWs.close();
       testState.agentsConfig = undefined;
+      testState.agentConfig = undefined;
       testState.sessionStorePath = undefined;
     }
   });
 
-  test("routes unscoped global transcript events to default-agent global subscribers", async () => {
-    const storePath = await createSessionStoreFile();
-    const transcriptPath = path.join(path.dirname(storePath), "sess-default-global.jsonl");
-    await writeSessionStore({
-      entries: {
-        global: {
-          sessionId: "sess-default-global",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
-    });
-    const transcriptMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "default global prompt" }],
-      timestamp: Date.now(),
+  test("includes spawn and route metadata on session.message transcript events", async () => {
+    const goal = activeGoal("goal-child", "Finish child work", 42);
+    const metadata = {
+      spawnedBy: "agent:main:main",
+      ...spawnMetadata,
+      spawnedCwd: "/tmp/task-repo",
+      displayName: "Ops Child",
+      goal,
+      parentSessionKey: "agent:main:main",
+      lastChannel: "telegram",
+      lastTo: "-100123",
+      lastAccountId: "acct-1",
+      lastThreadId: 42,
     };
-    await fs.writeFile(
-      transcriptPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: "sess-default-global" }),
-        JSON.stringify({ id: "msg-default-global", message: transcriptMessage }),
-      ].join("\n"),
-      "utf-8",
-    );
-
-    const workWs = await harness.openWs();
-    const mainWs = await harness.openWs();
-    const bareWs = await harness.openWs();
-    try {
-      await connectOk(workWs, { scopes: ["operator.read"] });
-      await connectOk(mainWs, { scopes: ["operator.read"] });
-      await connectOk(bareWs, { scopes: ["operator.read"] });
-      await rpcReq(workWs, "sessions.messages.subscribe", {
-        key: "global",
-        agentId: "work",
-      });
-      await rpcReq(mainWs, "sessions.messages.subscribe", {
-        key: "global",
-        agentId: "main",
-      });
-      await rpcReq(bareWs, "sessions.messages.subscribe", {
-        key: "global",
-      });
-
-      const mainMessagePromise = waitForSessionMessageEvent(mainWs, "global");
-      const bareMessagePromise = waitForSessionMessageEvent(bareWs, "global");
-      const workMessagePromise = expectNoMessageWithin({
-        watch: (timeoutMs) => waitForSessionMessageEvent(workWs, "global", timeoutMs),
-        timeoutMs: 250,
-      });
-      emitSessionTranscriptUpdate({
-        sessionFile: transcriptPath,
-        sessionKey: "global",
-        message: transcriptMessage,
-        messageId: "msg-default-global",
-      });
-
-      const mainMessage = await mainMessagePromise;
-      const bareMessage = await bareMessagePromise;
-      await workMessagePromise;
-      expectRecordFields(mainMessage.payload, {
-        sessionKey: "global",
-        messageId: "msg-default-global",
-      });
-      expectRecordFields(bareMessage.payload, {
-        sessionKey: "global",
-        messageId: "msg-default-global",
-      });
-      expect((mainMessage.payload as { agentId?: unknown }).agentId).toBeUndefined();
-      expect((bareMessage.payload as { agentId?: unknown }).agentId).toBeUndefined();
-    } finally {
-      workWs.close();
-      mainWs.close();
-      bareWs.close();
-    }
-  });
-
-  test("routes default-agent scoped global transcript events to legacy global subscribers", async () => {
-    const storePath = await createSessionStoreFile();
-    const transcriptPath = path.join(path.dirname(storePath), "sess-default-scoped-global.jsonl");
-    await writeSessionStore({
-      entries: {
-        global: {
-          sessionId: "sess-default-scoped-global",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
-      agentId: "main",
-    });
-    const transcriptMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "default scoped global prompt" }],
-      timestamp: Date.now(),
-    };
-    await fs.writeFile(
-      transcriptPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: "sess-default-scoped-global" }),
-        JSON.stringify({ id: "msg-default-scoped-global", message: transcriptMessage }),
-      ].join("\n"),
-      "utf-8",
-    );
-
-    const workWs = await harness.openWs();
-    const mainWs = await harness.openWs();
-    const bareWs = await harness.openWs();
-    try {
-      await connectOk(workWs, { scopes: ["operator.read"] });
-      await connectOk(mainWs, { scopes: ["operator.read"] });
-      await connectOk(bareWs, { scopes: ["operator.read"] });
-      await rpcReq(workWs, "sessions.messages.subscribe", {
-        key: "global",
-        agentId: "work",
-      });
-      await rpcReq(mainWs, "sessions.messages.subscribe", {
-        key: "global",
-        agentId: "main",
-      });
-      await rpcReq(bareWs, "sessions.messages.subscribe", {
-        key: "global",
-      });
-
-      const mainMessagePromise = waitForSessionMessageEvent(mainWs, "global");
-      const bareMessagePromise = waitForSessionMessageEvent(bareWs, "global");
-      const workMessagePromise = expectNoMessageWithin({
-        watch: (timeoutMs) => waitForSessionMessageEvent(workWs, "global", timeoutMs),
-        timeoutMs: 250,
-      });
-      emitSessionTranscriptUpdate({
-        sessionFile: transcriptPath,
-        sessionKey: "global",
-        agentId: "main",
-        message: transcriptMessage,
-        messageId: "msg-default-scoped-global",
-      });
-
-      const mainMessage = await mainMessagePromise;
-      const bareMessage = await bareMessagePromise;
-      await workMessagePromise;
-      expectRecordFields(mainMessage.payload, {
-        sessionKey: "global",
-        agentId: "main",
-        messageId: "msg-default-scoped-global",
-      });
-      expectRecordFields(bareMessage.payload, {
-        sessionKey: "global",
-        agentId: "main",
-        messageId: "msg-default-scoped-global",
-      });
-    } finally {
-      workWs.close();
-      mainWs.close();
-      bareWs.close();
-    }
-  });
-
-  test("includes spawnedBy metadata on session.message transcript events", async () => {
-    const storePath = await createSessionStoreFile();
-    const transcriptPath = path.join(path.dirname(storePath), "sess-child.jsonl");
-    await writeSessionStore({
-      entries: {
-        child: {
-          sessionId: "sess-child",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now(),
-          spawnedBy: "agent:main:main",
-          spawnedWorkspaceDir: "/tmp/subagent-workspace",
-          forkedFromParent: true,
-          spawnDepth: 2,
-          subagentRole: "orchestrator",
-          subagentControlScope: "children",
-          parentSessionKey: "agent:main:main",
-        },
-      },
-      storePath,
-    });
-    const transcriptMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "spawn metadata snapshot" }],
-      timestamp: Date.now(),
-    };
-    await fs.writeFile(
-      transcriptPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: "sess-child" }),
-        JSON.stringify({ id: "msg-spawn", message: transcriptMessage }),
-      ].join("\n"),
-      "utf-8",
-    );
-
-    const ws = await harness.openWs();
-    try {
-      await connectOk(ws, { scopes: ["operator.read"] });
-      await rpcReq(ws, "sessions.subscribe");
-
-      const messageEventPromise = onceMessage(
-        ws,
-        (message) =>
-          message.type === "event" &&
-          message.event === "session.message" &&
-          (message.payload as { sessionKey?: string } | undefined)?.sessionKey ===
-            "agent:main:child",
-      );
-
-      emitSessionTranscriptUpdate({
-        sessionFile: transcriptPath,
-        sessionKey: "agent:main:child",
-        message: transcriptMessage,
-        messageId: "msg-spawn",
-      });
-
-      const messageEvent = await messageEventPromise;
-      expectRecordFields(messageEvent.payload, {
-        sessionKey: "agent:main:child",
-        spawnedBy: "agent:main:main",
-        spawnedWorkspaceDir: "/tmp/subagent-workspace",
-        forkedFromParent: true,
-        spawnDepth: 2,
-        subagentRole: "orchestrator",
-        subagentControlScope: "children",
-        parentSessionKey: "agent:main:main",
-      });
-    } finally {
-      ws.close();
-    }
-  });
-
-  test("includes route thread metadata on session.message transcript events", async () => {
-    const storePath = await createSessionStoreFile();
-    const transcriptPath = path.join(path.dirname(storePath), "sess-thread.jsonl");
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-thread",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now(),
-          lastChannel: "telegram",
-          lastTo: "-100123",
-          lastAccountId: "acct-1",
-          lastThreadId: 42,
-        },
-      },
-      storePath,
-    });
-    const transcriptMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "thread route snapshot" }],
-      timestamp: Date.now(),
-    };
-    await fs.writeFile(
-      transcriptPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: "sess-thread" }),
-        JSON.stringify({ id: "msg-thread", message: transcriptMessage }),
-      ].join("\n"),
-      "utf-8",
-    );
-
+    const storePath = await createSessionStore({ child: { sessionId: "sess-child", ...metadata } });
     await withOperatorSessionSubscriber(async (ws) => {
-      const { messageEvent } = await emitTranscriptUpdateAndCollectMessageEvent({
-        ws,
-        sessionKey: "agent:main:main",
-        sessionFile: transcriptPath,
-        message: transcriptMessage,
-        messageId: "msg-thread",
-      });
+      const messageEventPromise = waitForSessionMessageEvent(ws, "agent:main:child");
+      const [appended, messageEvent] = await Promise.all([
+        appendAssistant(storePath, "agent:main:child", "spawn and thread route snapshot"),
+        messageEventPromise,
+      ]);
       expectRecordFields(messageEvent.payload, {
-        sessionKey: "agent:main:main",
-        lastChannel: "telegram",
-        lastTo: "-100123",
-        lastAccountId: "acct-1",
-        lastThreadId: 42,
+        sessionKey: "agent:main:child",
+        messageId: appended.messageId,
+        ...metadata,
+        goal: { ...goal, tokenStartFresh: true },
       });
     });
   });
 
   test("sessions.messages.subscribe only delivers transcript events for the requested session", async () => {
-    const storePath = await createSessionStoreFile();
-    await writeSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main",
-          updatedAt: Date.now(),
-        },
-        worker: {
-          sessionId: "sess-worker",
-          updatedAt: Date.now(),
-        },
-      },
-      storePath,
+    const storePath = await createSessionStore({
+      main: { sessionId: "sess-main" },
+      worker: { sessionId: "sess-worker" },
     });
+    using ws = await openTestSocket();
+    await connectOk(ws, { scopes: ["operator.read"] });
+    await subscribeMessages(ws, "agent:main:main");
 
-    const ws = await harness.openWs();
+    const mainEvent = waitForSessionMessageEvent(ws, "agent:main:main");
+    await Promise.all([appendAssistant(storePath, "agent:main:main", "main only"), mainEvent]);
+    await expectNoSessionMessage(ws, "agent:main:worker", () =>
+      appendAssistant(storePath, "agent:main:worker", "worker hidden"),
+    );
+
+    const unsubscribeRes = await rpcReq(ws, "sessions.messages.unsubscribe", {
+      key: "agent:main:main",
+    });
+    expect(unsubscribeRes.ok).toBe(true);
+    expect(unsubscribeRes.payload?.subscribed).toBe(false);
+
+    await expectNoSessionMessage(ws, "agent:main:main", () =>
+      appendAssistant(storePath, "agent:main:main", "hidden after unsubscribe"),
+    );
+  });
+
+  test("streams worker commits and local-equivalent live events to the selected session", async () => {
+    const sessionId = "sess-worker-commit-fanout";
+    const sessionKey = "agent:main:worker";
+    const storePath = await createSessionStore({ worker: { sessionId } });
+    const { committer, identity, receiver, push, sessionTarget, source } =
+      await createWorkerFanoutFixture({
+        storePath,
+        sessionId,
+        sessionKey,
+      });
+    using ws = await openTestSocket();
+    using workerChats = collectEventPayloads(ws, "chat", { runId: "worker" });
     try {
       await connectOk(ws, { scopes: ["operator.read"] });
-      const subscribeRes = await rpcReq(ws, "sessions.messages.subscribe", {
-        key: "agent:main:main",
-      });
-      expect(subscribeRes.ok).toBe(true);
-      expect(subscribeRes.payload?.subscribed).toBe(true);
-      expect(subscribeRes.payload?.key).toBe("agent:main:main");
+      await subscribeMessages(ws, sessionKey);
 
-      const mainEvent = waitForSessionMessageEvent(ws, "agent:main:main");
-      const [mainAppend] = await Promise.all([
-        appendAssistantMessageToSessionTranscript({
-          sessionKey: "agent:main:main",
-          text: "main only",
-          storePath,
-        }),
-        mainEvent,
-      ]);
-      expect(mainAppend.ok).toBe(true);
-
-      await expectNoMessageWithin({
-        watch: (timeoutMs) =>
-          onceMessage(
-            ws,
-            (message) =>
-              message.type === "event" &&
-              message.event === "session.message" &&
-              (message.payload as { sessionKey?: string } | undefined)?.sessionKey ===
-                "agent:main:worker",
-            timeoutMs,
-          ),
-        action: async () => {
-          const workerAppend = await appendAssistantMessageToSessionTranscript({
-            sessionKey: "agent:main:worker",
-            text: "worker hidden",
-            storePath,
-          });
-          expect(workerAppend.ok).toBe(true);
+      const eventPromises = [1, 2, 3].map((messageSeq) =>
+        onceMessage(ws, matchingEvent("session.message", { sessionKey, messageSeq })),
+      );
+      const outcome = await committer.commit({
+        assertCurrent: () => {
+          source.receiptAuthority();
+          return undefined;
+        },
+        sessionTarget,
+        identity,
+        request: {
+          runEpoch: identity.ownerEpoch,
+          seq: 1,
+          baseLeafId: null,
+          messages: ["first", "second", "third"].map((text, index) => ({
+            role: "user" as const,
+            content: [{ type: "text" as const, text }],
+            timestamp: 100 + index,
+          })),
         },
       });
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) {
+        throw new Error(`expected worker transcript commit, received ${outcome.reason}`);
+      }
+      const events = await Promise.all(eventPromises);
+      const payloads = events.map((event) =>
+        requireRecord(event.payload, "session.message payload"),
+      );
+      expect(
+        payloads.map((payload) => {
+          const metadata = messageMetadata(payload.message);
+          return [payload.messageId, payload.messageSeq, metadata.id, metadata.seq];
+        }),
+      ).toEqual(outcome.result.entryIds.map((id, index) => [id, index + 1, id, index + 1]));
 
-      const unsubscribeRes = await rpcReq(ws, "sessions.messages.unsubscribe", {
-        key: "agent:main:main",
-      });
-      expect(unsubscribeRes.ok).toBe(true);
-      expect(unsubscribeRes.payload?.subscribed).toBe(false);
-
+      const waitForChat = (runId: string, timeoutMs?: number) =>
+        onceMessage(ws, matchingEvent("chat", { runId }), timeoutMs);
+      const [workerEvent] = await Promise.all([
+        waitForChat("worker"),
+        expectNoSessionMessage(ws, sessionKey, async () => {
+          expect((await push()).ok).toBe(true);
+        }),
+      ]);
+      const workerChat = requireRecord(workerEvent.payload, "worker chat");
       await expectNoMessageWithin({
-        watch: (timeoutMs) =>
-          onceMessage(
-            ws,
-            (message) =>
-              message.type === "event" &&
-              message.event === "session.message" &&
-              (message.payload as { sessionKey?: string } | undefined)?.sessionKey ===
-                "agent:main:main",
-            timeoutMs,
-          ),
+        watch: (timeoutMs) => waitForChat("worker", timeoutMs),
         action: async () => {
-          const hiddenAppend = await appendAssistantMessageToSessionTranscript({
-            sessionKey: "agent:main:main",
-            text: "hidden after unsubscribe",
-            storePath,
-          });
-          expect(hiddenAppend.ok).toBe(true);
+          expect(await push()).toEqual({ ok: true, result: { ackedSeq: 1 } });
+        },
+      });
+      expect(workerChats.messages).toHaveLength(1);
+
+      claimAgentRunContext("local", {
+        sessionKey,
+        sessionId,
+        agentId: "main",
+        isControlUiVisible: false,
+      });
+      const localEvent = waitForChat("local");
+      emitAgentEvent({
+        runId: "local",
+        stream: "assistant",
+        data: { text: "hello", delta: "hello" },
+      });
+      const localChat = requireRecord((await localEvent).payload, "local chat");
+      for (const payload of [workerChat, localChat]) {
+        payload.runId = "normalized";
+        requireRecord(payload.message, "chat message").timestamp = 0;
+      }
+      expect(workerChat).toEqual(localChat);
+      await expectNoMessageWithin({
+        watch: (timeoutMs) => waitForChat("stale", timeoutMs),
+        action: async () => {
+          expect((await push(3, "stale")).ok).toBe(false);
         },
       });
     } finally {
+      receiver.clear();
+      clearAgentRunContext("local");
       ws.close();
+      await source.release();
     }
-  });
-
-  test("routes transcript-only updates to the freshest session owner when different sessionIds share a transcript path", async () => {
-    const storePath = await createSessionStoreFile();
-    const transcriptPath = path.join(path.dirname(storePath), "shared.jsonl");
-    await writeSessionStore({
-      entries: {
-        older: {
-          sessionId: "sess-old",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now(),
-        },
-        newer: {
-          sessionId: "sess-new",
-          sessionFile: transcriptPath,
-          updatedAt: Date.now() + 10,
-        },
-      },
-      storePath,
-    });
-    await fs.writeFile(
-      transcriptPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: "sess-new" }),
-        JSON.stringify({
-          id: "msg-shared",
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "shared transcript update" }],
-            timestamp: Date.now(),
-          },
-        }),
-      ].join("\n"),
-      "utf-8",
-    );
-
-    await withOperatorSessionSubscriber(async (ws) => {
-      const messageEventPromise = waitForSessionMessageEvent(ws, "agent:main:newer");
-
-      emitSessionTranscriptUpdate({
-        sessionFile: transcriptPath,
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "shared transcript update" }],
-          timestamp: Date.now(),
-        },
-        messageId: "msg-shared",
-      });
-
-      const messageEvent = await messageEventPromise;
-      expectRecordFields(messageEvent.payload, {
-        sessionKey: "agent:main:newer",
-        messageId: "msg-shared",
-        messageSeq: 1,
-      });
-    });
   });
 });

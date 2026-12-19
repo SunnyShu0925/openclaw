@@ -1,119 +1,115 @@
-/**
- * Node-host exec orchestration.
- * Combines local policy, remote node policy, auto-review, approval follow-ups,
- * and `node.invoke system.run` execution for host=node calls.
- */
 import { randomUUID } from "node:crypto";
 import { APPROVALS_SCOPE, WRITE_SCOPE } from "../gateway/operator-scopes.js";
-import type { InterpreterInlineEvalHit } from "../infra/command-analysis/inline-eval.js";
 import {
   type ExecSecurity,
   maxAsk,
+  minSecurity,
   requiresExecApproval,
   resolveExecApprovalAllowedDecisions,
   resolveExecApprovalUnavailableDecisions,
 } from "../infra/exec-approvals.js";
-import { defaultExecAutoReviewer, type ExecAutoReviewInput } from "../infra/exec-auto-review.js";
 import {
-  buildExecApprovalRequesterContext,
+  defaultExecAutoReviewer,
+  EXEC_AUTO_REVIEW_SHELL_STARTUP_WARNING,
+  formatExecAutoReviewAssessment,
+  resolveExecAutoReviewDecision,
+} from "../infra/exec-auto-review.js";
+import { rejectUnsafeExecControlShellCommand } from "../infra/exec-control-command-guard.js";
+import {
+  buildExecApprovalFollowupTarget,
+  buildExecApprovalDeniedToolResult,
+  buildExecAutoReviewDeniedToolResult,
+  beginExecAutoReview,
+  recordExecAutoReview,
+  formatExecApprovalContinuationSourceOutput,
+} from "./bash-tools.exec-approval-output.js";
+import {
   buildExecApprovalTurnSourceContext,
+  isExecApprovalRunAbortedError,
   registerExecApprovalRequestForHostOrThrow,
 } from "./bash-tools.exec-approval-request.js";
 import {
+  formatNodeInvokeFailureFollowup,
+  invokeNodeSystemRun,
+} from "./bash-tools.exec-host-node-failure.js";
+import {
   analyzeNodeApprovalRequirement,
   buildNodeSystemRunInvoke,
-  formatNodeRunToolResult,
-  invokeNodeSystemRunDirect,
+  dispatchNodeSystemRun,
   prepareNodeSystemRun,
   resolveNodeExecutionTarget,
-  shouldSkipNodeApprovalPrepare,
 } from "./bash-tools.exec-host-node-phases.js";
-import type { ExecuteNodeHostCommandParams } from "./bash-tools.exec-host-node.types.js";
-import { tail } from "./bash-process-registry.js";
-import * as execHostShared from "./bash-tools.exec-host-shared.js";
 import {
-  DEFAULT_NOTIFY_TAIL_CHARS,
-  createApprovalSlug,
-  normalizeNotifyOutput,
-} from "./bash-tools.exec-runtime.js";
-import type { ExecToolDetails } from "./bash-tools.exec-types.js";
+  assertCurrentNodeGatewayPolicyAllowsDispatch,
+  type NodeGatewayDispatchAuthority,
+  type NodeGatewayPolicyCheckpoint,
+} from "./bash-tools.exec-host-node-policy.js";
+import type { ExecuteNodeHostCommandParams } from "./bash-tools.exec-host-node.types.js";
+import * as execHostShared from "./bash-tools.exec-host-shared.js";
+import type { ExecToolDetails } from "./bash-tools.exec-result.types.js";
+import { createApprovalSlug } from "./bash-tools.exec-runtime.js";
+import { abortable } from "./embedded-agent-runner/run/abortable.js";
+import { formatExecDeniedReasonMessage } from "./exec-approval-result.js";
+import {
+  EXEC_NODE_PATH_PREPEND_WARNING,
+  withNodePathPrependWarning,
+} from "./exec-node-path-prepend.js";
 import type { AgentToolResult } from "./runtime/index.js";
+import { hasObservedExit } from "./shell-call-receipt.js";
 import { callGatewayTool } from "./tools/gateway.js";
 
 const APPROVED_NODE_INVOKE_SCOPES = [WRITE_SCOPE, APPROVALS_SCOPE];
 
-function resolveNodeAutoReviewReason(params: {
-  inlineEvalHit: InterpreterInlineEvalHit | null;
-  hostSecurity: ExecSecurity;
-  analysisOk: boolean;
-  allowlistSatisfied: boolean;
-  durableApprovalSatisfied: boolean;
-}): ExecAutoReviewInput["reason"] {
-  if (params.inlineEvalHit !== null) {
-    return "strict-inline-eval";
-  }
-  if (
-    params.hostSecurity === "allowlist" &&
-    (!params.analysisOk || !params.allowlistSatisfied) &&
-    !params.durableApprovalSatisfied
-  ) {
-    return "allowlist-miss";
-  }
-  return "approval-required";
-}
-
-function execSecurityFloorRank(security: ExecSecurity): number {
-  switch (security) {
-    case "full":
-      return 0;
-    case "allowlist":
-      return 1;
-    case "deny":
-      return 2;
-  }
-  throw new Error("Unsupported exec security floor");
-}
-
-function nodePolicyBlocksAutoReview(params: {
-  hostSecurity: ExecSecurity;
-  nodeApprovalPolicyKnown: boolean;
-  nodeSecurity?: ExecSecurity;
-  nodeAsk?: "off" | "on-miss" | "always";
-}): boolean {
-  // Remote node policy can be stricter than local host policy; do not auto-approve across that gap.
-  return (
-    !params.nodeApprovalPolicyKnown ||
-    params.nodeAsk === "always" ||
-    (params.nodeSecurity !== undefined &&
-      execSecurityFloorRank(params.nodeSecurity) > execSecurityFloorRank(params.hostSecurity))
-  );
-}
-
-/**
- * Executes a command on a remote node, requesting approval when policy requires it.
- * Node-host approval combines caller policy and remote node approval snapshots.
- */
 export async function executeNodeHostCommand(
   params: ExecuteNodeHostCommandParams,
 ): Promise<AgentToolResult<ExecToolDetails>> {
-  const { hostSecurity, hostAsk, askFallback } = execHostShared.resolveExecHostApprovalContext({
-    agentId: params.agentId,
-    security: params.security,
-    ask: params.ask,
-    host: "node",
-  });
-  const target = await resolveNodeExecutionTarget(params);
-  if (
-    shouldSkipNodeApprovalPrepare({
-      hostSecurity,
-      hostAsk,
-      strictInlineEval: params.strictInlineEval,
-    })
-  ) {
-    return await invokeNodeSystemRunDirect({ request: params, target });
+  const result = await reviewNodeHostCommand(params);
+  if (!result) {
+    throw new Error("exec internal error: node command was not dispatched");
   }
+  return result;
+}
 
-  const prepared = await prepareNodeSystemRun({ request: params, target });
+/**
+ * Reviews a placed session's command with the hosting device's host=node review
+ * (allowlist resolved on the device, the same approval owner and decisions).
+ * Resolves with null when the caller may run it in the placement sandbox now.
+ */
+export async function reviewPlacedNodeCommand(
+  params: ExecuteNodeHostCommandParams & {
+    placementDispatch: NonNullable<ExecuteNodeHostCommandParams["placementDispatch"]>;
+  },
+): Promise<AgentToolResult<ExecToolDetails> | null> {
+  return await reviewNodeHostCommand(params);
+}
+
+async function reviewNodeHostCommand(
+  params: ExecuteNodeHostCommandParams,
+): Promise<AgentToolResult<ExecToolDetails> | null> {
+  const placed = params.placementDispatch;
+  const target = await resolveNodeExecutionTarget(params);
+  params.signal?.throwIfAborted();
+  await rejectUnsafeExecControlShellCommand(params.command, {
+    platform: target.platform,
+  });
+  const { hostSecurity, hostAsk, askFallback } = params.bypassHostApprovalFloors
+    ? { hostSecurity: params.security, hostAsk: params.ask, askFallback: "deny" as const }
+    : await execHostShared.resolveExecHostApprovalContext({
+        agentId: params.agentId,
+        security: params.security,
+        ask: params.ask,
+        host: "node",
+      });
+
+  // A placed command runs in the placement sandbox, never through this node's
+  // system.run, so the device returns its policy and an unbound plan. Review
+  // below still applies the session's policy and the device's approvals.
+  const prepared = await prepareNodeSystemRun({
+    request: placed
+      ? { ...params, security: "full", ask: "off" }
+      : { ...params, security: hostSecurity, ask: hostAsk },
+    target,
+  });
   const approvalAnalysis = await analyzeNodeApprovalRequirement({
     request: params,
     target,
@@ -121,48 +117,71 @@ export async function executeNodeHostCommand(
     hostSecurity,
     hostAsk,
   });
+  params.signal?.throwIfAborted();
   const {
     analysisOk,
     allowlistSatisfied,
+    remoteAllowlistSatisfied,
     durableApprovalSatisfied,
     nodeApprovalPolicyKnown,
     nodeSecurity,
     nodeAsk,
     inlineEvalHit,
-    requiresSecurityAuditSuppressionApproval,
+    autoReviewBlockedByShellStartup,
+    autoReviewEligibility,
     autoReviewArgv,
     allowAlwaysPersistence,
   } = approvalAnalysis;
   const approvalDecisionAsk =
     nodeApprovalPolicyKnown && nodeAsk !== undefined ? maxAsk(hostAsk, nodeAsk) : "always";
+  // A placed command never reaches node system.run, which is what records an
+  // allow-always decision, so placed reviews offer one-time decisions only.
+  const allowAlways = placed ? false : prepared.plan.policySnapshot?.allowAlways;
   const allowedDecisions = resolveExecApprovalAllowedDecisions({
     ask: approvalDecisionAsk,
+    allowAlways,
     allowAlwaysPersistence,
   });
   const unavailableDecisions = resolveExecApprovalUnavailableDecisions({
     ask: approvalDecisionAsk,
+    allowAlways,
     allowAlwaysPersistence,
   });
   const unavailableDecisionRequestParams =
     unavailableDecisions.length > 0 ? { unavailableDecisions } : {};
+  const effectiveSecurity =
+    nodeSecurity === undefined ? hostSecurity : minSecurity(hostSecurity, nodeSecurity);
+  const effectiveAsk = nodeAsk === undefined ? hostAsk : maxAsk(hostAsk, nodeAsk);
+  if (effectiveSecurity === "deny") {
+    throw execHostShared.execDeniedError("exec denied: host=node security=deny");
+  }
+  const nodeAllowlistSatisfied = allowlistSatisfied || remoteAllowlistSatisfied;
   const requiresAsk =
     requiresExecApproval({
-      ask: hostAsk,
-      security: hostSecurity,
+      ask: effectiveAsk,
+      security: effectiveSecurity,
       analysisOk,
-      allowlistSatisfied,
+      allowlistSatisfied: nodeAllowlistSatisfied,
       durableApprovalSatisfied,
-    }) ||
-    inlineEvalHit !== null ||
-    requiresSecurityAuditSuppressionApproval;
-  if (requiresSecurityAuditSuppressionApproval) {
-    params.warnings.push(
-      "Warning: security audit suppression changes require explicit approval unless exec is running in yolo mode.",
-    );
+    }) || inlineEvalHit !== null;
+  if (
+    !requiresAsk &&
+    effectiveSecurity === "allowlist" &&
+    !(durableApprovalSatisfied || (analysisOk && nodeAllowlistSatisfied))
+  ) {
+    throw execHostShared.execDeniedError("exec denied: host=node allowlist miss (ask=off)");
+  }
+  if (requiresAsk && params.nonInteractiveApproval) {
+    const text = `Exec denied (approval_required): ${params.command}`;
+    return buildExecApprovalDeniedToolResult(text, prepared.cwd, "approval_required");
   }
   const registerNodeApproval = async (
     approvalId: string,
-    options: { requireDeliveryRoute?: boolean; suppressDelivery?: boolean } = {},
+    options: {
+      requireDeliveryRoute?: boolean;
+      suppressDelivery?: boolean;
+      approvalDetails?: ExecuteNodeHostCommandParams["approvalDetails"];
+    } = {},
   ) =>
     await registerExecApprovalRequestForHostOrThrow({
       approvalId,
@@ -171,65 +190,133 @@ export async function executeNodeHostCommand(
       workdir: prepared.cwd,
       host: "node",
       nodeId: target.nodeId,
+      ...(target.machine ? { warningText: `Run on SSH machine ${target.machine.name}` } : {}),
+      trigger: params.trigger,
+      toolCallId: params.toolCallId,
       security: hostSecurity,
       ask: hostAsk,
       ...unavailableDecisionRequestParams,
       commandHighlighting: params.commandHighlighting,
-      ...buildExecApprovalRequesterContext({
-        agentId: prepared.agentId,
-        sessionKey: prepared.sessionKey,
-      }),
+      agentId: prepared.agentId,
+      sessionKey: prepared.sessionKey,
       approvalReviewerDeviceIds: params.approvalReviewerDeviceId
         ? [params.approvalReviewerDeviceId]
         : undefined,
-      ...(options.requireDeliveryRoute !== undefined
-        ? { requireDeliveryRoute: options.requireDeliveryRoute }
-        : {}),
-      ...(options.suppressDelivery !== undefined
-        ? { suppressDelivery: options.suppressDelivery }
-        : {}),
+      ...options,
       ...buildExecApprovalTurnSourceContext(params),
     });
 
+  const resolveCurrentTimeoutFallback = async (): Promise<{
+    approvedByAsk: boolean;
+    deniedReason: string | null;
+    hostSecurity: ExecSecurity;
+    hostAsk: typeof hostAsk;
+    askFallback: ExecSecurity;
+    requiresExplicitApproval: boolean;
+  }> => {
+    try {
+      const current = await execHostShared.resolveExecHostApprovalContext({
+        agentId: params.agentId,
+        security: params.security,
+        ask: params.ask,
+        host: "node",
+      });
+      if (current.askFallback === "deny") {
+        return {
+          approvedByAsk: false,
+          deniedReason: "approval-timeout",
+          hostSecurity: current.hostSecurity,
+          hostAsk: current.hostAsk,
+          askFallback: current.askFallback,
+          requiresExplicitApproval: false,
+        };
+      }
+      const currentAnalysis = await analyzeNodeApprovalRequirement({
+        request: { ...params, warnings: [] },
+        target,
+        prepared,
+        hostSecurity: current.hostSecurity,
+        hostAsk: current.hostAsk,
+      });
+      const authorizationSatisfied =
+        current.askFallback === "full" ||
+        currentAnalysis.durableApprovalSatisfied ||
+        (currentAnalysis.analysisOk && currentAnalysis.allowlistSatisfied);
+      return {
+        approvedByAsk: authorizationSatisfied,
+        deniedReason: authorizationSatisfied ? null : "approval-timeout: allowlist-miss",
+        hostSecurity: current.hostSecurity,
+        hostAsk: current.hostAsk,
+        askFallback: current.askFallback,
+        requiresExplicitApproval: currentAnalysis.inlineEvalHit !== null,
+      };
+    } catch {
+      return {
+        approvedByAsk: false,
+        deniedReason: "approval-timeout: policy-unavailable",
+        hostSecurity: "deny",
+        hostAsk,
+        askFallback: "deny",
+        requiresExplicitApproval: false,
+      };
+    }
+  };
+
   let inlineApprovedByAsk = false;
   let inlineApprovalDecision: "allow-once" | "allow-always" | null = null;
+  let inlineApprovalSource: "ask-fallback" | undefined;
   let inlineApprovalId: string | undefined;
+  let inlineDispatchAuthority: NodeGatewayDispatchAuthority = "current-policy";
+  let inlineFallbackPolicy: NodeGatewayPolicyCheckpoint | undefined;
   if (requiresAsk) {
+    if (params.autoReview === true && hostAsk !== "always" && autoReviewBlockedByShellStartup) {
+      params.warnings.push(EXEC_AUTO_REVIEW_SHELL_STARTUP_WARNING);
+    }
+    if (
+      params.autoReview === true &&
+      hostAsk !== "always" &&
+      !autoReviewBlockedByShellStartup &&
+      !autoReviewEligibility.eligible
+    ) {
+      params.warnings.push(autoReviewEligibility.reason);
+    }
     const autoReviewHasBoundCommand = analysisOk && autoReviewArgv !== undefined;
     const autoReviewBlockedByNodePolicy =
       params.autoReview === true &&
       hostAsk !== "always" &&
-      nodePolicyBlocksAutoReview({
-        hostSecurity,
-        nodeApprovalPolicyKnown,
-        nodeSecurity,
-        nodeAsk,
-      });
+      (!nodeApprovalPolicyKnown ||
+        nodeAsk === "always" ||
+        (nodeSecurity !== undefined && minSecurity(hostSecurity, nodeSecurity) !== hostSecurity));
     let autoReviewRequiresHumanApproval =
       autoReviewBlockedByNodePolicy ||
-      (params.autoReview === true && hostAsk !== "always" && !autoReviewHasBoundCommand) ||
-      requiresSecurityAuditSuppressionApproval;
+      (params.autoReview === true && autoReviewBlockedByShellStartup) ||
+      (params.autoReview === true && !autoReviewEligibility.eligible) ||
+      (params.autoReview === true && hostAsk !== "always" && !autoReviewHasBoundCommand);
     if (
       params.autoReview === true &&
       hostAsk !== "always" &&
       autoReviewHasBoundCommand &&
       !autoReviewBlockedByNodePolicy &&
-      !requiresSecurityAuditSuppressionApproval
+      !autoReviewBlockedByShellStartup &&
+      autoReviewEligibility.eligible
     ) {
       const reviewer = params.autoReviewer ?? defaultExecAutoReviewer;
-      const decision = await reviewer({
+      const autoReviewReason =
+        inlineEvalHit !== null
+          ? "strict-inline-eval"
+          : hostSecurity === "allowlist" &&
+              (!analysisOk || !allowlistSatisfied) &&
+              !durableApprovalSatisfied
+            ? "allowlist-miss"
+            : "approval-required";
+      const startedReview = beginExecAutoReview(params);
+      const pendingDecision = resolveExecAutoReviewDecision(reviewer, {
         command: prepared.rawCommand,
         argv: autoReviewArgv,
         cwd: prepared.cwd,
-        envKeys: Object.keys(params.requestedEnv ?? {}).toSorted(),
+        envKeys: Object.keys(target.env ?? {}).toSorted(),
         host: "node",
-        reason: resolveNodeAutoReviewReason({
-          inlineEvalHit,
-          hostSecurity,
-          analysisOk,
-          allowlistSatisfied,
-          durableApprovalSatisfied,
-        }),
+        reason: autoReviewReason,
         analysis: {
           parsed: analysisOk,
           allowlistMatched: allowlistSatisfied,
@@ -241,38 +328,83 @@ export async function executeNodeHostCommand(
           sessionKey: prepared.sessionKey,
         },
       });
-      if (decision.decision === "allow-once") {
-        const approvalId = randomUUID();
-        await registerNodeApproval(approvalId, {
-          requireDeliveryRoute: false,
-          suppressDelivery: true,
-        });
-        await callGatewayTool(
-          "exec.approval.resolve",
-          { timeoutMs: 15_000 },
-          { id: approvalId, decision: "allow-once" },
-          { scopes: [APPROVALS_SCOPE] },
-        );
-        inlineApprovedByAsk = true;
-        inlineApprovalDecision = "allow-once";
-        inlineApprovalId = approvalId;
+      const decision = params.signal
+        ? await abortable(params.signal, pendingDecision)
+        : await pendingDecision;
+      params.signal?.throwIfAborted();
+      const review = recordExecAutoReview(params, startedReview, autoReviewReason, decision);
+      switch (decision.decision) {
+        case "deny":
+          return buildExecAutoReviewDeniedToolResult({
+            command: prepared.rawCommand,
+            cwd: prepared.cwd,
+            decision,
+            review,
+          });
+        case "ask":
+          break;
+        case "allow-once": {
+          if (decision.risk !== "low" && decision.risk !== "medium") {
+            break;
+          }
+          const approvalId = randomUUID();
+          await registerNodeApproval(approvalId, {
+            requireDeliveryRoute: false,
+            suppressDelivery: true,
+          });
+          await callGatewayTool(
+            "exec.approval.resolve",
+            { timeoutMs: 15_000 },
+            { id: approvalId, decision: "allow-once" },
+            { scopes: [APPROVALS_SCOPE], requireAgentRuntimeIdentity: true },
+          );
+          inlineApprovedByAsk = true;
+          inlineApprovalDecision = "allow-once";
+          inlineApprovalId = approvalId;
+          inlineDispatchAuthority = "auto-review";
+          break;
+        }
+        default:
+          throw new Error("Unsupported exec auto-review decision", {
+            cause: decision satisfies never,
+          });
       }
-      if (decision.decision !== "allow-once") {
+      if (!inlineApprovedByAsk) {
         autoReviewRequiresHumanApproval = true;
         params.warnings.push(
-          `Exec auto-review deferred to human approval (risk=${decision.risk}): ${decision.rationale}`,
+          `Exec auto-review deferred to human approval (${formatExecAutoReviewAssessment(decision)}): ${decision.rationale}`,
         );
       }
     }
 
     if (!inlineApprovedByAsk) {
-      // Human approval may complete after this tool call returns, so follow-up delivery owns invocation.
-      const requestArgs = execHostShared.buildDefaultExecApprovalRequestArgs({
+      const approvalDecisionPolicy = {
+        askFallback,
+        resolveTimedOut: async () => {
+          const fallback = await resolveCurrentTimeoutFallback();
+          return {
+            approvedByAsk: fallback.approvedByAsk,
+            deniedReason: fallback.deniedReason,
+            context: fallback,
+          };
+        },
+        requiresExplicitApproval: (
+          fallback: Awaited<ReturnType<typeof resolveCurrentTimeoutFallback>> | undefined,
+        ) =>
+          Boolean(target.machine) || (fallback?.requiresExplicitApproval ?? inlineEvalHit !== null),
+        requiresAutoReviewHumanApproval: autoReviewRequiresHumanApproval,
+      };
+      const approvalRoute = await execHostShared.createExecApprovalRequestRoute({
         warnings: params.warnings,
         approvalRunningNoticeMs: params.approvalRunningNoticeMs,
         createApprovalSlug,
         turnSourceChannel: params.turnSourceChannel,
         turnSourceAccountId: params.turnSourceAccountId,
+        register: (id, surface) =>
+          registerNodeApproval(id, {
+            approvalDetails: surface.kind === "enabled" ? params.approvalDetails : undefined,
+          }),
+        ...approvalDecisionPolicy,
       });
       const {
         approvalId,
@@ -283,141 +415,172 @@ export async function executeNodeHostCommand(
         initiatingSurface,
         sentApproverDms,
         unavailableReason,
-      } = await execHostShared.createAndRegisterDefaultExecApprovalRequest({
-        ...requestArgs,
-        register: registerNodeApproval,
-      });
-      if (
-        execHostShared.shouldResolveExecApprovalUnavailableInline({
-          trigger: params.trigger,
-          unavailableReason,
-          preResolvedDecision,
-        })
-      ) {
-        const { baseDecision, approvedByAsk, deniedReason } =
-          execHostShared.createExecApprovalDecisionState({
-            decision: preResolvedDecision,
-            askFallback,
-          });
-        const strictInlineEvalDecision = execHostShared.enforceStrictInlineEvalApprovalBoundary({
-          baseDecision,
-          approvedByAsk,
-          deniedReason,
-          requiresInlineEvalApproval: inlineEvalHit !== null,
-          requiresAutoReviewHumanApproval: autoReviewRequiresHumanApproval,
-        });
-        if (strictInlineEvalDecision.deniedReason || !strictInlineEvalDecision.approvedByAsk) {
-          throw new Error(
+      } = approvalRoute;
+      if (approvalRoute.kind === "inline") {
+        const inlineDecision = approvalRoute.state;
+        const currentFallback = inlineDecision.timeoutContext;
+        if (inlineDecision.deniedReason || !inlineDecision.approvedByAsk) {
+          throw execHostShared.execDeniedError(
             execHostShared.buildHeadlessExecApprovalDeniedMessage({
               trigger: params.trigger,
               host: "node",
-              security: hostSecurity,
-              ask: hostAsk,
-              askFallback,
+              security: currentFallback?.hostSecurity ?? hostSecurity,
+              ask: currentFallback?.hostAsk ?? hostAsk,
+              askFallback: currentFallback?.askFallback ?? askFallback,
             }),
           );
         }
-        inlineApprovedByAsk = strictInlineEvalDecision.approvedByAsk;
-        inlineApprovalDecision = strictInlineEvalDecision.approvedByAsk ? "allow-once" : null;
+        inlineApprovedByAsk = inlineDecision.approvedByAsk;
+        inlineApprovalSource = "ask-fallback";
+        inlineDispatchAuthority = "ask-fallback";
+        inlineFallbackPolicy = currentFallback;
+        inlineApprovalDecision = null;
         inlineApprovalId = approvalId;
-      } else {
-        const followupTarget = execHostShared.buildExecApprovalFollowupTarget({
+      } else if (unavailableReason === null && params.approvalFollowupMode === undefined) {
+        const outcome = await execHostShared.resolveExecApprovalWaitOutcome({
+          approvalDetails: params.approvalDetails,
           approvalId,
-          sessionKey: params.notifySessionKey ?? params.sessionKey,
-          expectedSessionId: params.sessionId,
-          sessionStore: params.sessionStore,
-          bashElevated: params.bashElevated,
-          turnSourceChannel: params.turnSourceChannel,
-          turnSourceTo: params.turnSourceTo,
-          turnSourceAccountId: params.turnSourceAccountId,
-          turnSourceThreadId: params.turnSourceThreadId,
+          expiresAtMs,
+          preResolvedDecision,
+          signal: params.signal,
+          ...approvalDecisionPolicy,
         });
+        params.signal?.throwIfAborted();
+        if (outcome.kind !== "resolved") {
+          throw new Error(
+            `exec denied: ${outcome.kind}\n${formatExecDeniedReasonMessage(outcome.kind)}`,
+          );
+        }
+        if (outcome.state.deniedReason || !outcome.state.approvedByAsk) {
+          const reason = outcome.state.deniedReason ?? "approval-required";
+          const message = `exec denied: ${reason}\n${formatExecDeniedReasonMessage(reason)}`;
+          if (params.approvalDetails?.approvalNote) {
+            return buildExecApprovalDeniedToolResult(message, prepared.cwd, "approval_required");
+          }
+          throw execHostShared.execDeniedError(message);
+        }
+        inlineApprovedByAsk = true;
+        inlineApprovalId = approvalId;
+        inlineApprovalDecision =
+          outcome.decision === "allow-always" &&
+          inlineEvalHit === null &&
+          allowAlwaysPersistence.kind !== "one-shot"
+            ? "allow-always"
+            : outcome.decision === "allow-once" || outcome.decision === "allow-always"
+              ? "allow-once"
+              : null;
+        inlineApprovalSource = outcome.decision === null ? "ask-fallback" : undefined;
+        inlineDispatchAuthority = inlineApprovalSource ?? "human-approval";
+        inlineFallbackPolicy = outcome.state.timeoutContext;
+      } else {
+        const followupTarget = buildExecApprovalFollowupTarget(params, approvalId);
+        const warnNodePath = params.warnings.includes(EXEC_NODE_PATH_PREPEND_WARNING);
+        const recordOutcome = await params.admitShellDispatch?.();
+        let nodeInvocationStarted = false;
+        const sendDeniedFollowup = async (reason: string) => {
+          if (!nodeInvocationStarted) {
+            await recordOutcome?.({ kind: "not-dispatched" });
+          }
+          return execHostShared.sendExecApprovalFollowupResult(
+            followupTarget,
+            `Exec denied (node=${target.nodeId} id=${approvalId}, ${reason}): ${params.command}`,
+          );
+        };
+        const sendApprovalRequestFailedFollowup = async (): Promise<void> => {
+          if (!params.signal?.aborted) {
+            await sendDeniedFollowup("approval-request-failed");
+          }
+        };
+        let nodeInvocationCompleted = false;
 
         void (async () => {
-          const decision = await execHostShared.resolveApprovalDecisionOrUndefined({
+          const approvalOutcome = await execHostShared.resolveExecApprovalWaitOutcome({
             approvalId,
+            expiresAtMs,
             preResolvedDecision,
-            onFailure: () =>
-              void execHostShared.sendExecApprovalFollowupResult(
-                followupTarget,
-                `Exec denied (node=${target.nodeId} id=${approvalId}, approval-request-failed): ${params.command}`,
-              ),
+            signal: params.signal,
+            ...approvalDecisionPolicy,
           });
-          if (decision === undefined) {
+          if (approvalOutcome.kind !== "resolved") {
+            if (approvalOutcome.kind === "request-failed") {
+              await sendApprovalRequestFailedFollowup();
+            }
             return;
           }
 
-          const {
-            baseDecision,
-            approvedByAsk: initialApprovedByAsk,
-            deniedReason: baseDeniedReason,
-          } = execHostShared.createExecApprovalDecisionState({
-            decision,
-            askFallback,
-          });
-          let approvedByAsk = initialApprovedByAsk;
-          let approvalDecision: "allow-once" | "allow-always" | null = null;
-          let deniedReason = baseDeniedReason;
-
-          if (baseDecision.timedOut && askFallback === "full" && approvedByAsk) {
-            approvalDecision = "allow-once";
-          } else if (decision === "allow-once") {
-            approvedByAsk = true;
-            approvalDecision = "allow-once";
-          } else if (decision === "allow-always") {
-            approvedByAsk = true;
-            approvalDecision = "allow-always";
-          }
-
-          const strictBoundaryDecision = execHostShared.enforceStrictInlineEvalApprovalBoundary({
-            baseDecision,
-            approvedByAsk,
-            deniedReason,
-            requiresInlineEvalApproval: inlineEvalHit !== null,
-            requiresAutoReviewHumanApproval: autoReviewRequiresHumanApproval,
-          });
-          approvedByAsk = strictBoundaryDecision.approvedByAsk;
-          deniedReason = strictBoundaryDecision.deniedReason;
-          if (deniedReason) {
-            approvalDecision = null;
-          }
+          const { decision, state: resolvedDecision } = approvalOutcome;
+          const { approvedByAsk, deniedReason } = resolvedDecision;
+          const currentFallback = resolvedDecision.timeoutContext;
+          const approvalSource = decision === null ? "ask-fallback" : undefined;
+          const approvalDecision: "allow-once" | "allow-always" | null = deniedReason
+            ? null
+            : currentFallback
+              ? approvedByAsk
+                ? "allow-once"
+                : null
+              : decision === "allow-once" || decision === "allow-always"
+                ? decision
+                : null;
 
           if (deniedReason) {
-            await execHostShared.sendExecApprovalFollowupResult(
-              followupTarget,
-              `Exec denied (node=${target.nodeId} id=${approvalId}, ${deniedReason}): ${params.command}`,
-            );
+            await sendDeniedFollowup(deniedReason);
             return;
           }
 
           try {
-            // Approved follow-up invocations need approval scopes because they mutate remote node state.
-            const raw = await callGatewayTool(
-              "node.invoke",
-              { timeoutMs: target.invokeTimeoutMs },
-              buildNodeSystemRunInvoke({
-                target,
-                command: prepared.argv,
-                rawCommand: prepared.rawCommand,
-                cwd: prepared.cwd,
-                agentId: prepared.agentId,
-                sessionKey: prepared.sessionKey,
-                turnSourceChannel: params.turnSourceChannel,
-                turnSourceTo: params.turnSourceTo,
-                turnSourceAccountId: params.turnSourceAccountId,
-                turnSourceThreadId: params.turnSourceThreadId,
-                approved: approvedByAsk,
-                approvalDecision:
-                  approvalDecision === "allow-always" && inlineEvalHit !== null
-                    ? "allow-once"
-                    : approvalDecision,
-                runId: approvalId,
-                suppressNotifyOnExit: true,
-                notifyOnExit: params.notifyOnExit,
-                systemRunPlan: prepared.plan,
-              }),
-              { scopes: APPROVED_NODE_INVOKE_SCOPES },
-            );
+            await assertCurrentNodeGatewayPolicyAllowsDispatch({
+              machine: target.machine,
+              request: params,
+              authority: approvalSource ? "ask-fallback" : "human-approval",
+              fallbackPolicy: currentFallback ?? undefined,
+            });
+            if (params.signal?.aborted) {
+              return;
+            }
+            nodeInvocationStarted = true;
+            const invocation = placed
+              ? {
+                  ok: true as const,
+                  raw: { payload: await placed.deferred() },
+                  ptyWarning: undefined,
+                }
+              : await invokeNodeSystemRun({
+                  invokeWaitMs: prepared.invokeWaitMs,
+                  invoke: buildNodeSystemRunInvoke({
+                    target,
+                    prepared,
+                    request: params,
+                    approved: approvalSource ? undefined : approvedByAsk,
+                    approvalDecision: approvalSource
+                      ? null
+                      : approvalDecision === "allow-always" &&
+                          (inlineEvalHit !== null || allowAlwaysPersistence.kind === "one-shot")
+                        ? "allow-once"
+                        : approvalDecision,
+                    approvalSource,
+                    runId: approvalId,
+                    suppressNotifyOnExit: true,
+                  }),
+                  scopes: APPROVED_NODE_INVOKE_SCOPES,
+                  signal: params.signal,
+                });
+            nodeInvocationCompleted = true;
+            if (!invocation.ok) {
+              if (invocation.failure.reason !== "outcome-unknown") {
+                await recordOutcome?.({ kind: "not-dispatched" });
+              }
+              await execHostShared.sendExecApprovalFollowupResult(
+                followupTarget,
+                formatNodeInvokeFailureFollowup({
+                  failure: invocation.failure,
+                  nodeId: target.nodeId,
+                  approvalId,
+                  command: params.command,
+                }),
+              );
+              return;
+            }
+            const raw = invocation.raw as { payload?: unknown };
             const payload =
               raw?.payload && typeof raw.payload === "object"
                 ? (raw.payload as {
@@ -426,24 +589,47 @@ export async function executeNodeHostCommand(
                     error?: string | null;
                     exitCode?: number | null;
                     timedOut?: boolean;
+                    exitSignal?: string | number | null;
+                    signal?: string | number | null;
                   })
                 : {};
-            const combined = [payload.stdout, payload.stderr, payload.error]
-              .filter(Boolean)
-              .join("\n");
-            const output = normalizeNotifyOutput(tail(combined, DEFAULT_NOTIFY_TAIL_CHARS));
+            if (!payload.timedOut && !payload.signal && hasObservedExit(payload)) {
+              await recordOutcome?.({ kind: "exited", exitCode: payload.exitCode });
+            }
+            const output = formatExecApprovalContinuationSourceOutput([
+              { label: "stdout", value: payload.stdout },
+              { label: "stderr", value: payload.stderr },
+              { label: "error", value: payload.error },
+            ]);
             const exitLabel = payload.timedOut ? "timeout" : `code ${payload.exitCode ?? "?"}`;
             const summary = output
               ? `Exec finished (node=${target.nodeId} id=${approvalId}, ${exitLabel})\n${output}`
               : `Exec finished (node=${target.nodeId} id=${approvalId}, ${exitLabel})`;
-            await execHostShared.sendExecApprovalFollowupResult(followupTarget, summary);
-          } catch {
             await execHostShared.sendExecApprovalFollowupResult(
               followupTarget,
-              `Exec denied (node=${target.nodeId} id=${approvalId}, invoke-failed): ${params.command}`,
+              withNodePathPrependWarning(
+                [summary, invocation.ptyWarning].filter(Boolean).join("\n\n"),
+                warnNodePath,
+              ),
             );
+          } catch {
+            if (params.signal?.aborted || nodeInvocationCompleted) {
+              return;
+            }
+            await sendDeniedFollowup("invoke-failed");
           }
-        })();
+        })()
+          .catch(async (error: unknown): Promise<void> => {
+            if (
+              nodeInvocationStarted ||
+              params.signal?.aborted ||
+              isExecApprovalRunAbortedError(error)
+            ) {
+              return;
+            }
+            await sendApprovalRequestFailedFollowup();
+          })
+          .catch(() => undefined);
 
         return execHostShared.buildExecApprovalPendingToolResult({
           host: "node",
@@ -458,30 +644,56 @@ export async function executeNodeHostCommand(
           unavailableReason,
           allowedDecisions,
           nodeId: target.nodeId,
+          processContinuationAvailable: params.processContinuationAvailable,
         });
       }
     }
   }
 
-  const startedAt = Date.now();
-  const invoke = buildNodeSystemRunInvoke({
-    target,
-    command: prepared.argv,
-    rawCommand: prepared.rawCommand,
-    cwd: prepared.cwd,
-    agentId: prepared.agentId,
-    sessionKey: prepared.sessionKey,
-    approved: inlineApprovedByAsk,
-    approvalDecision: inlineApprovalDecision,
-    runId: inlineApprovalId,
-    notifyOnExit: params.notifyOnExit,
-    systemRunPlan: prepared.plan,
+  params.signal?.throwIfAborted();
+  const invoke = placed
+    ? undefined
+    : buildNodeSystemRunInvoke({
+        target,
+        prepared,
+        request: params,
+        approved: inlineApprovalSource ? undefined : inlineApprovedByAsk,
+        approvalDecision: inlineApprovalSource ? null : inlineApprovalDecision,
+        approvalSource: inlineApprovalSource,
+        runId: inlineApprovalId,
+      });
+  await assertCurrentNodeGatewayPolicyAllowsDispatch({
+    machine: target.machine,
+    request: params,
+    authority: inlineDispatchAuthority,
+    fallbackPolicy: inlineFallbackPolicy,
+    currentPolicyAllows: (current) =>
+      !requiresExecApproval({
+        ask: current.hostAsk,
+        security: current.hostSecurity,
+        analysisOk,
+        allowlistSatisfied,
+        durableApprovalSatisfied,
+      }) &&
+      (current.hostSecurity !== "allowlist" ||
+        durableApprovalSatisfied ||
+        (analysisOk && allowlistSatisfied)) &&
+      inlineEvalHit === null,
   });
-  const raw =
-    inlineApprovedByAsk && inlineApprovalId
-      ? await callGatewayTool("node.invoke", { timeoutMs: target.invokeTimeoutMs }, invoke, {
-          scopes: APPROVED_NODE_INVOKE_SCOPES,
-        })
-      : await callGatewayTool("node.invoke", { timeoutMs: target.invokeTimeoutMs }, invoke);
-  return formatNodeRunToolResult({ raw, startedAt, cwd: params.workdir });
+  params.signal?.throwIfAborted();
+  if (!invoke) {
+    // Reviewed: the caller runs it in the placement sandbox.
+    return null;
+  }
+  await params.admitShellDispatch?.();
+  params.signal?.throwIfAborted();
+  return dispatchNodeSystemRun({
+    request: params,
+    target,
+    invoke,
+    invokeWaitMs: prepared.invokeWaitMs,
+    ...((inlineApprovedByAsk || inlineApprovalSource) && inlineApprovalId
+      ? { scopes: APPROVED_NODE_INVOKE_SCOPES }
+      : {}),
+  });
 }

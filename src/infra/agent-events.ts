@@ -1,545 +1,711 @@
-// Stores and broadcasts agent lifecycle and streaming events.
-import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
-import type { VerboseLevel } from "../auto-reply/thinking.js";
-import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { isDefinitiveRunLifecycle } from "@openclaw/normalization-core/agent-run-terminal-outcome";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { notifyListeners, registerListener } from "../shared/listeners.js";
-import { createAbortError } from "./abort-signal.js";
+import {
+  getAgentEventExecutionContext,
+  recordAgentEventRouting,
+} from "./agent-event-execution-context.js";
+import { hasInvalidLifecycleStartTimestamp } from "./agent-event-lifecycle.js";
+import { getAgentEventState, resolveAgentEventRouting } from "./agent-event-routing.js";
+import type {
+  AgentAssistantProjection,
+  AgentAssistantSourceReceipt,
+  AgentEventPayload,
+  AgentEventRuntimePayload,
+  AgentEventListener,
+  AgentEventRegistration,
+  AgentEventState,
+  CaptureAgentEventDelivery,
+  AgentTerminalEventData,
+  AgentTerminalEventReservation,
+} from "./agent-events.types.js";
+import { createAgentRunStaleLifecycleError } from "./agent-lifecycle-error.js";
+import {
+  getAgentRunContext,
+  getAgentRunLifecycleGeneration,
+  listAgentRunsForSession,
+  recordAgentRunModel,
+  registerAgentRunSequenceResetHandler,
+  resetAgentRunRegistryForTest,
+  rotateAgentRunRegistryLifecycleGeneration,
+} from "./agent-run-registry.js";
+import type { AgentRunContext } from "./agent-run-registry.types.js";
+import { captureAgentRunTerminalPersistence } from "./agent-run-terminal-writes.js";
+import { recordAgentRunOutputTokens } from "./agent-run-usage.js";
 
-/** Stream name for agent events delivered to gateway listeners and plugin host hooks. */
-export type AgentEventStream =
-  | "lifecycle"
-  | "tool"
-  | "assistant"
-  | "error"
-  | "item"
-  | "plan"
-  | "approval"
-  | "command_output"
-  | "patch"
-  | "compaction"
-  | "thinking"
-  | (string & {});
+export type {
+  AgentApprovalEventData,
+  AgentAssistantProjection,
+  AgentAssistantSourceReceipt,
+  AgentEventPayload,
+  AgentEventRuntimePayload,
+  AgentEventStream,
+} from "./agent-events.types.js";
 
-/** Lifecycle phase for a visible item in the agent activity feed. */
-export type AgentItemEventPhase = "start" | "update" | "end";
-/** Status rendered for an item-level agent activity event. */
-export type AgentItemEventStatus = "running" | "completed" | "failed" | "blocked";
-/** Item category used by channels and Control UI to choose progress presentation. */
-export type AgentItemEventKind =
-  | "tool"
-  | "command"
-  | "patch"
-  | "search"
-  | "analysis"
-  | (string & {});
+const AGENT_EVENT_ROUTING_FIELDS = [
+  ["controlUiVisible", "isControlUiVisible"],
+  ["projectSessionLifecycle", "projectSessionLifecycle"],
+  ["preserveSessionActivity", "preserveSessionActivity"],
+  ["projectSessionMessages", "projectSessionMessages"],
+  ["mainSessionRestartRecovery", "mainSessionRestartRecovery"],
+  ["verboseLevel", "verboseLevel"],
+  ["registeredAt", "registeredAt"],
+] as const;
 
-/** Payload for a single item shown in the agent activity stream. */
-export type AgentItemEventData = {
-  itemId: string;
-  phase: AgentItemEventPhase;
-  kind: AgentItemEventKind;
-  title: string;
-  status: AgentItemEventStatus;
-  name?: string;
-  meta?: string;
-  toolCallId?: string;
-  startedAt?: number;
-  endedAt?: number;
-  error?: string;
-  summary?: string;
-  progressText?: string;
-  /** Preserve item telemetry while letting channel progress render a sibling tool event instead. */
-  suppressChannelProgress?: boolean;
-  /** Preserve activity telemetry without rendering this internal item in channel progress. */
-  hideFromChannelProgress?: boolean;
-  approvalId?: string;
-  approvalSlug?: string;
-};
-
-/** Approval event phase for request/resolution transitions. */
-export type AgentApprovalEventPhase = "requested" | "resolved";
-/** Approval status after routing, user action, or delivery failure. */
-export type AgentApprovalEventStatus = "pending" | "unavailable" | "approved" | "denied" | "failed";
-/** Approval family used by renderers and host hooks. */
-export type AgentApprovalEventKind = "exec" | "plugin" | "unknown";
-
-/** Payload for approval requests and their later resolution events. */
-export type AgentApprovalEventData = {
-  phase: AgentApprovalEventPhase;
-  kind: AgentApprovalEventKind;
-  status: AgentApprovalEventStatus;
-  title: string;
-  itemId?: string;
-  toolCallId?: string;
-  approvalId?: string;
-  approvalSlug?: string;
-  command?: string;
-  host?: string;
-  reason?: string;
-  scope?: "turn" | "session";
-  message?: string;
-};
-
-/** Incremental command output payload associated with an item/tool call. */
-export type AgentCommandOutputEventData = {
-  itemId: string;
-  phase: "delta" | "end";
-  title: string;
-  toolCallId: string;
-  name?: string;
-  output?: string;
-  status?: AgentItemEventStatus | "running";
-  exitCode?: number | null;
-  durationMs?: number;
-  cwd?: string;
-};
-
-/** Patch summary payload emitted after an agent applies file changes. */
-export type AgentPatchSummaryEventData = {
-  itemId: string;
-  phase: "end";
-  title: string;
-  toolCallId: string;
-  name?: string;
-  added: string[];
-  modified: string[];
-  deleted: string[];
-  summary: string;
-};
-
-/** Enriched event delivered to subscribers after sequencing and context stamping. */
-export type AgentEventPayload = {
-  runId: string;
-  seq: number;
-  stream: AgentEventStream;
-  ts: number;
-  data: Record<string, unknown>;
-  /** Internal, non-enumerable gateway lifecycle generation that owns this run. */
-  lifecycleGeneration?: string;
-  sessionKey?: string;
-  /**
-   * sessionId the run was bound to when it started. Lifecycle persistence uses
-   * this to reject terminal events from a pre-`sessions.reset` run that would
-   * otherwise clobber the rotated session row resolved by the shared sessionKey.
-   */
-  sessionId?: string;
-  agentId?: string;
-};
-
-/** Per-run metadata used to stamp events and gate Control UI visibility. */
-export type AgentRunContext = {
-  sessionKey?: string;
-  /** Owning run's sessionId; stamped onto lifecycle events (see AgentEventPayload.sessionId). */
-  sessionId?: string;
-  /** Gateway lifecycle generation captured when the run was registered. */
-  lifecycleGeneration?: string;
-  verboseLevel?: VerboseLevel;
-  isHeartbeat?: boolean;
-  /** Whether control UI clients should receive chat/agent updates for this run. */
-  isControlUiVisible?: boolean;
-  /** Timestamp when this context was first registered (for TTL-based cleanup). */
-  registeredAt?: number;
-  /** Timestamp of last activity (updated on every emitAgentEvent). */
-  lastActiveAt?: number;
-};
-
-type AgentEventState = {
-  seqByRun: Map<string, number>;
-  listeners: Set<(evt: AgentEventPayload) => void>;
-  runContextById: Map<string, AgentRunContext>;
-  runContextOwnersById?: Map<
-    string,
-    {
-      lifecycleGeneration: string;
-      ownerTokens: Set<string>;
-      preserveAfterRelease: boolean;
-      clearRequested: boolean;
-    }
-  >;
-  lifecycleGeneration: string;
-};
-
-const AGENT_EVENT_STATE_KEY = Symbol.for("openclaw.agentEvents.state");
-const AGENT_EVENT_EXECUTION_CONTEXT_KEY = Symbol.for("openclaw.agentEvents.executionContext");
-
-type AgentEventExecutionContext = {
-  lifecycleGeneration: string;
-};
-
-function getAgentEventState(): AgentEventState {
-  return resolveGlobalSingleton<AgentEventState>(AGENT_EVENT_STATE_KEY, () => ({
-    seqByRun: new Map<string, number>(),
-    listeners: new Set<(evt: AgentEventPayload) => void>(),
-    runContextById: new Map<string, AgentRunContext>(),
-    lifecycleGeneration: randomUUID(),
-  }));
+export function bindAgentAssistantSource(
+  message: object,
+  source: AgentAssistantSourceReceipt,
+): void {
+  (getAgentEventState().assistantSources ??= new WeakMap()).set(message, source);
 }
 
-function getAgentEventExecutionContext() {
-  return resolveGlobalSingleton<AsyncLocalStorage<AgentEventExecutionContext>>(
-    AGENT_EVENT_EXECUTION_CONTEXT_KEY,
-    () => new AsyncLocalStorage<AgentEventExecutionContext>(),
-  );
+export function readAgentAssistantSource(
+  message: unknown,
+): AgentAssistantSourceReceipt | undefined {
+  return message && typeof message === "object"
+    ? getAgentEventState().assistantSources?.get(message)
+    : undefined;
 }
 
-/** Runs one execution with immutable ownership inherited by every emitted stream event. */
+registerAgentRunSequenceResetHandler((runId) => {
+  const state = getAgentEventState();
+  state.runs.delete(runId);
+  state.execAuditSequences?.delete(runId);
+});
+
 export function withAgentRunLifecycleGeneration<T>(lifecycleGeneration: string, run: () => T): T {
-  return getAgentEventExecutionContext().run({ lifecycleGeneration }, run);
+  const storage = getAgentEventExecutionContext();
+  const parent = storage.getStore();
+  const onceByRun =
+    parent?.lifecycleGeneration === lifecycleGeneration ? parent.onceByRun : new Map();
+  const routingByRun = new Map(parent?.routingByRun);
+  return storage.run({ lifecycleGeneration, onceByRun, routingByRun }, run);
+}
+
+export function reserveAgentTerminalEvent(
+  identity: Omit<AgentEventPayload, "seq" | "ts" | "stream" | "data">,
+): AgentTerminalEventReservation {
+  const { runId } = identity;
+  const context = getAgentRunContext(runId);
+  const terminalPersistence = captureAgentRunTerminalPersistence(runId);
+  return withAgentRunLifecycleGeneration(captureAgentRunLifecycleGeneration(runId), () => {
+    if (context) {
+      recordAgentEventRouting(runId, context);
+    }
+    const resolved = resolveAgentEventRouting(identity);
+    if (!resolved) {
+      return { publish: () => {}, release: () => {} };
+    }
+    const state = getAgentEventState();
+    const runState = resolved.routing?.eventState ?? state.runs.get(runId) ?? { seq: 0 };
+    const publication = Symbol("agent terminal publication");
+    runState.terminalPublication ??= publication;
+    if (!state.runs.has(runId)) {
+      state.runs.set(runId, runState);
+    }
+    const storage = getAgentEventExecutionContext();
+    const scope = storage.getStore()!;
+    let pending = true;
+    return {
+      publish: (data: AgentTerminalEventData) => {
+        if (pending) {
+          pending = false;
+          storage.run(scope, () =>
+            dispatchAgentEvent(
+              { ...identity, stream: "lifecycle", data },
+              undefined,
+              undefined,
+              publication,
+              undefined,
+              undefined,
+              terminalPersistence,
+            ),
+          );
+        }
+      },
+      release: () => {
+        if (!pending) {
+          return;
+        }
+        pending = false;
+        if (runState.terminalPublication === publication) {
+          delete runState.terminalPublication;
+        }
+      },
+    };
+  });
+}
+
+export function runOncePerAgentRun<T>(runId: string, operation: string, run: () => Promise<T>) {
+  const context = getAgentEventExecutionContext().getStore();
+  if (!context) {
+    return run();
+  }
+  const key = `${operation}:${runId}`;
+  const existing = context.onceByRun.get(key);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const pending = Promise.resolve().then(run);
+  context.onceByRun.set(key, pending);
+  return pending;
 }
 
 export function getAgentEventLifecycleGeneration(): string {
-  return getAgentEventState().lifecycleGeneration;
+  return getAgentRunLifecycleGeneration();
 }
 
-/** Rejects work that no longer belongs to the active gateway lifecycle. */
+export function isAgentEventLifecycleGenerationCurrent(lifecycleGeneration: string): boolean {
+  return lifecycleGeneration === getAgentRunLifecycleGeneration();
+}
+
+export function registerAgentEventLifecycleRotationHandler(
+  key: string,
+  handler: (lifecycleGeneration: string) => void,
+): () => void {
+  const state = getAgentEventState();
+  const handlers =
+    state.lifecycleRotationHandlers ??
+    (state.lifecycleRotationHandlers = new Map<string, (lifecycleGeneration: string) => void>());
+  handlers.set(key, handler);
+  return () => {
+    if (handlers.get(key) === handler) {
+      handlers.delete(key);
+    }
+  };
+}
+
 export function assertAgentRunLifecycleGenerationCurrent(lifecycleGeneration: string): void {
-  if (lifecycleGeneration === getAgentEventState().lifecycleGeneration) {
+  if (isAgentEventLifecycleGenerationCurrent(lifecycleGeneration)) {
     return;
   }
-  throw createAbortError("Agent run belongs to a stale gateway lifecycle");
+  throw createAgentRunStaleLifecycleError();
 }
 
-/** Captures immutable lifecycle ownership for one admitted execution. */
 export function captureAgentRunLifecycleGeneration(runId: string): string {
   return (
     getAgentEventExecutionContext().getStore()?.lifecycleGeneration ??
-    getAgentEventState().runContextById.get(runId)?.lifecycleGeneration ??
-    getAgentEventState().lifecycleGeneration
+    getAgentRunContext(runId)?.lifecycleGeneration ??
+    getAgentRunLifecycleGeneration()
   );
 }
 
-/** Starts a new ownership generation before an in-process gateway restart. */
 export function rotateAgentEventLifecycleGeneration(): string {
   const state = getAgentEventState();
-  state.lifecycleGeneration = randomUUID();
-  return state.lifecycleGeneration;
+  const lifecycleGeneration = rotateAgentRunRegistryLifecycleGeneration();
+  const errors: unknown[] = [];
+  notifyListeners(state.lifecycleRotationHandlers?.values() ?? [], lifecycleGeneration, (error) =>
+    errors.push(error),
+  );
+  if (errors.length > 0) {
+    throw new AggregateError(errors, "Failed to retire stale agent lifecycle owners");
+  }
+  return lifecycleGeneration;
 }
 
-/** Registers or merges per-run context used by later agent event emissions. */
-export function registerAgentRunContext(runId: string, context: AgentRunContext) {
-  if (!runId) {
-    return;
-  }
-  const state = getAgentEventState();
-  const existing = state.runContextById.get(runId);
-  if (!existing) {
-    state.runContextById.set(runId, {
-      ...context,
-      lifecycleGeneration: context.lifecycleGeneration ?? state.lifecycleGeneration,
-      registeredAt: context.registeredAt ?? Date.now(),
-    });
-    return;
-  }
-  if (
-    context.lifecycleGeneration &&
-    existing.lifecycleGeneration &&
-    context.lifecycleGeneration !== existing.lifecycleGeneration
-  ) {
-    return;
-  }
-  if (context.sessionKey && existing.sessionKey !== context.sessionKey) {
-    existing.sessionKey = context.sessionKey;
-  }
-  if (context.sessionId && existing.sessionId !== context.sessionId) {
-    existing.sessionId = context.sessionId;
-  }
-  if (context.verboseLevel && existing.verboseLevel !== context.verboseLevel) {
-    existing.verboseLevel = context.verboseLevel;
-  }
-  if (context.isControlUiVisible !== undefined) {
-    existing.isControlUiVisible = context.isControlUiVisible;
-  }
-  if (context.isHeartbeat !== undefined && existing.isHeartbeat !== context.isHeartbeat) {
-    existing.isHeartbeat = context.isHeartbeat;
-  }
-  if (context.registeredAt !== undefined) {
-    existing.registeredAt = context.registeredAt;
-  }
-  if (context.lastActiveAt !== undefined) {
-    existing.lastActiveAt = context.lastActiveAt;
-  }
-}
+const MAX_EXECUTION_ACTIVITY_ITEMS = 64;
+const MAX_EXECUTION_ACTIVITY_ID_LENGTH = 256;
+const MAX_EXECUTION_TOOL_NAME_LENGTH = 120;
 
-function getAgentRunContextOwners(state = getAgentEventState()) {
-  state.runContextOwnersById ??= new Map();
-  return state.runContextOwnersById;
-}
-
-/** Claims a run id for a newly admitted execution, replacing stale ownership. */
-export function claimAgentRunContext(
-  runId: string,
-  context: AgentRunContext,
-  options: { trackOwner?: boolean; ownsContext?: boolean } = {},
-): string | undefined {
-  if (!runId) {
+function activityId(value: unknown): string | undefined {
+  if (typeof value !== "string") {
     return undefined;
   }
-  const state = getAgentEventState();
-  const lifecycleGeneration = context.lifecycleGeneration ?? state.lifecycleGeneration;
-  const existing = state.runContextById.get(runId);
-  const ownersById = getAgentRunContextOwners(state);
-  const existingOwners = ownersById.get(runId);
-  let ownerToken: string | undefined;
-  if (options.trackOwner) {
-    ownerToken = randomUUID();
-    if (existingOwners?.lifecycleGeneration === lifecycleGeneration) {
-      existingOwners.ownerTokens.add(ownerToken);
-      if (options.ownsContext) {
-        existingOwners.preserveAfterRelease = false;
-      }
-    } else {
-      ownersById.set(runId, {
-        lifecycleGeneration,
-        ownerTokens: new Set([ownerToken]),
-        preserveAfterRelease:
-          options.ownsContext !== true && existing?.lifecycleGeneration === lifecycleGeneration,
-        clearRequested: false,
-      });
-    }
-  } else if (existingOwners?.lifecycleGeneration !== lifecycleGeneration) {
-    // Same-generation untracked claims refresh metadata inside the tracked
-    // execution. A new lifecycle replaces that ownership outright.
-    ownersById.delete(runId);
-  }
-  if (existing?.lifecycleGeneration === lifecycleGeneration) {
-    registerAgentRunContext(runId, {
-      ...context,
-      lifecycleGeneration,
-    });
-    return ownerToken;
-  }
-  state.runContextById.set(runId, {
-    ...context,
-    lifecycleGeneration,
-    registeredAt: context.registeredAt ?? Date.now(),
-  });
-  state.seqByRun.delete(runId);
-  return ownerToken;
+  const id = value.trim();
+  return id && id.length <= MAX_EXECUTION_ACTIVITY_ID_LENGTH ? id : undefined;
 }
 
-/** Returns the currently registered context for a run, if it has not been cleared or swept. */
-export function getAgentRunContext(runId: string) {
-  return getAgentEventState().runContextById.get(runId);
-}
-
-/** Lists active runs bound to one current session identity. */
-export function listAgentRunsForSession(params: {
-  sessionKey: string;
-  sessionId?: string;
-}): Array<{ runId: string; lifecycleGeneration: string }> {
-  const currentLifecycleGeneration = getAgentEventState().lifecycleGeneration;
-  const runs: Array<{ runId: string; lifecycleGeneration: string }> = [];
-  for (const [runId, context] of getAgentEventState().runContextById) {
-    const matches = context.sessionId
-      ? context.sessionId === params.sessionId
-      : context.sessionKey === params.sessionKey;
-    if (matches && context.lifecycleGeneration === currentLifecycleGeneration) {
-      runs.push({ runId, lifecycleGeneration: context.lifecycleGeneration });
-    }
-  }
-  return runs.toSorted((a, b) =>
-    a.runId === b.runId
-      ? a.lifecycleGeneration.localeCompare(b.lifecycleGeneration)
-      : a.runId.localeCompare(b.runId),
-  );
-}
-
-/** Clears context and sequence state for a run that has ended or been discarded. */
-export function clearAgentRunContext(runId: string, lifecycleGeneration?: string) {
-  const state = getAgentEventState();
-  const existing = state.runContextById.get(runId);
-  if (lifecycleGeneration && existing && existing.lifecycleGeneration !== lifecycleGeneration) {
-    return;
-  }
-  const owners = getAgentRunContextOwners(state).get(runId);
-  if (owners?.ownerTokens.size) {
-    if (!lifecycleGeneration || owners.lifecycleGeneration === lifecycleGeneration) {
-      owners.clearRequested = true;
-    }
-    return;
-  }
-  state.runContextById.delete(runId);
-  state.seqByRun.delete(runId);
-}
-
-/** Releases one tracked owner and clears its context after the final owner exits. */
-export function releaseAgentRunContext(runId: string, ownerToken: string | undefined) {
-  if (!runId || !ownerToken) {
-    return;
-  }
-  const state = getAgentEventState();
-  const ownersById = getAgentRunContextOwners(state);
-  const owners = ownersById.get(runId);
-  if (!owners?.ownerTokens.delete(ownerToken)) {
-    return;
-  }
-  if (owners.ownerTokens.size > 0) {
-    return;
-  }
-  ownersById.delete(runId);
-  if (owners.clearRequested || !owners.preserveAfterRelease) {
-    clearAgentRunContext(runId, owners.lifecycleGeneration);
-  }
-}
-
-/**
- * Sweep stale run contexts that exceeded the given TTL.
- * Guards against orphaned entries when lifecycle "end"/"error" events are missed.
- */
-export function sweepStaleRunContexts(maxAgeMs = 30 * 60 * 1000): number {
-  const state = getAgentEventState();
-  const now = Date.now();
-  let swept = 0;
-  for (const [runId, ctx] of state.runContextById.entries()) {
-    // Use lastActiveAt (refreshed on every event) to avoid sweeping active runs.
-    // Fall back to registeredAt, then treat missing timestamps as infinitely old.
-    const lastSeen = ctx.lastActiveAt ?? ctx.registeredAt;
-    const age = lastSeen ? now - lastSeen : Infinity;
-    if (age > maxAgeMs) {
-      state.runContextById.delete(runId);
-      state.seqByRun.delete(runId);
-      getAgentRunContextOwners(state).delete(runId);
-      swept++;
-    }
-  }
-  return swept;
-}
-
-/** Clears run context state without removing event listeners; test-only helper. */
-export function resetAgentRunContextForTest() {
-  const state = getAgentEventState();
-  state.runContextById.clear();
-  state.seqByRun.clear();
-  getAgentRunContextOwners(state).clear();
-}
-
-/** Emits an agent event after assigning per-run sequence, timestamp, and context metadata. */
-export function emitAgentEvent(event: Omit<AgentEventPayload, "seq" | "ts">) {
-  const state = getAgentEventState();
-  const context = state.runContextById.get(event.runId);
-  const executionLifecycleGeneration =
-    event.lifecycleGeneration ?? getAgentEventExecutionContext().getStore()?.lifecycleGeneration;
-  const ownedLifecycleGeneration = executionLifecycleGeneration ?? context?.lifecycleGeneration;
+function recordExecutionActivity(
+  context: AgentRunContext,
+  event: Omit<AgentEventPayload, "seq" | "ts">,
+): void {
   if (
-    executionLifecycleGeneration &&
-    context?.lifecycleGeneration &&
-    executionLifecycleGeneration !== context.lifecycleGeneration
+    (event.sessionKey && context.sessionKey && event.sessionKey !== context.sessionKey) ||
+    (event.sessionId && context.sessionId && event.sessionId !== context.sessionId)
   ) {
     return;
   }
-  if (ownedLifecycleGeneration && ownedLifecycleGeneration !== state.lifecycleGeneration) {
+  const { stream, data } = event;
+  if (stream === "lifecycle" && (data.phase === "end" || data.phase === "error")) {
+    context.executionActivity = undefined;
     return;
   }
-  const nextSeq = (state.seqByRun.get(event.runId) ?? 0) + 1;
-  state.seqByRun.set(event.runId, nextSeq);
-  if (context) {
-    context.lastActiveAt = Date.now();
+  const approval = stream === "execution" && isRecord(data.approval) ? data.approval : undefined;
+  const approvalId = activityId(
+    approval?.id ?? (stream === "lifecycle" ? data.approvalId : undefined),
+  );
+  const approvalState =
+    approval?.state ??
+    (data.phase === "waiting-approval"
+      ? "pending"
+      : data.phase === "approval-resolved"
+        ? "resolved"
+        : undefined);
+  if (approvalId && (approvalState === "pending" || approvalState === "resolved")) {
+    const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
+    if (approvalState === "pending" && !activity.pendingApprovalIds.includes(approvalId)) {
+      if (activity.pendingApprovalIds.length < MAX_EXECUTION_ACTIVITY_ITEMS) {
+        activity.pendingApprovalIds.push(approvalId);
+      } else {
+        activity.approvalOverflow = true;
+      }
+    } else if (approvalState === "resolved") {
+      activity.pendingApprovalIds = activity.pendingApprovalIds.filter((id) => id !== approvalId);
+    }
+    return;
   }
-  const isControlUiVisible = context?.isControlUiVisible ?? true;
+  if (
+    stream === "execution" &&
+    (data.state === "running" || data.state === "waiting" || data.state === "unknown")
+  ) {
+    const sourceId = activityId(data.sourceId);
+    const previous = context.executionActivity?.execution;
+    if (data.invalidate === true && (!sourceId || previous?.sourceId !== sourceId)) {
+      return;
+    }
+    const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
+    const id = activityId(data.executionId);
+    if (
+      data.state === "unknown" ||
+      (sourceId && previous?.sourceId !== sourceId) ||
+      (id && previous?.id !== id)
+    ) {
+      activity.tools = [];
+    }
+    const kind = isRecord(data.wait) ? data.wait.kind : undefined;
+    const wait =
+      kind === "approval" ||
+      kind === "user_input" ||
+      kind === "agent_messages" ||
+      kind === "children"
+        ? kind
+        : "external";
+    activity.execution = {
+      state: data.state,
+      sourceId: sourceId ?? previous?.sourceId,
+      id: id ?? previous?.id,
+      ...(data.state === "waiting" ? { wait } : {}),
+    };
+    return;
+  }
+  if (stream !== "tool") {
+    return;
+  }
+  const toolCallId = activityId(data.toolCallId);
+  if (!toolCallId) {
+    return;
+  }
+  const existing = context.executionActivity;
+  if (data.phase === "result" || data.phase === "end") {
+    if (existing) {
+      existing.tools = existing.tools.filter((tool) => tool.id !== toolCallId);
+    }
+    return;
+  }
+  if (data.phase !== "start" || typeof data.name !== "string" || !data.name.trim()) {
+    return;
+  }
+  const activity = (context.executionActivity ??= { tools: [], pendingApprovalIds: [] });
+  const tool = {
+    id: toolCallId,
+    name: truncateUtf16Safe(data.name.trim(), MAX_EXECUTION_TOOL_NAME_LENGTH),
+  };
+  const index = activity.tools.findIndex((current) => current.id === toolCallId);
+  if (index >= 0) {
+    activity.tools[index] = tool;
+  } else if (activity.tools.length < MAX_EXECUTION_ACTIVITY_ITEMS) {
+    activity.tools.push(tool);
+  }
+}
+
+type AgentEventInput = Omit<AgentEventPayload, "seq" | "ts"> &
+  Pick<AgentEventRuntimePayload, "assistantAppendBase" | "replayAdmissionConflict">;
+
+function enrichAgentEvent(
+  state: AgentEventState,
+  event: AgentEventInput,
+  claimId?: string,
+  expectedContext?: AgentRunContext,
+  reservedPublication?: symbol,
+  assistantSource?: AgentAssistantSourceReceipt,
+  assistantProjection?: AgentAssistantProjection,
+  terminalPersistence?: AgentEventRuntimePayload["terminalPersistence"],
+): AgentEventRuntimePayload | undefined {
+  const resolved = resolveAgentEventRouting(event, claimId, expectedContext);
+  if (!resolved || hasInvalidLifecycleStartTimestamp(event.stream, event.data)) {
+    return undefined;
+  }
+  const { context, routing, capturedOwner, ownedLifecycleGeneration, currentLifecycleGeneration } =
+    resolved;
+  if (event.stream === "lifecycle" && event.data.phase === "model") {
+    if (!context || (claimId === undefined && (expectedContext ?? capturedOwner) !== context)) {
+      return undefined;
+    }
+    const { provider, model } = event.data;
+    if (provider === null && model === null) {
+      recordAgentRunModel(event.runId, undefined);
+    } else if (
+      typeof provider === "string" &&
+      provider.trim() &&
+      typeof model === "string" &&
+      model.trim()
+    ) {
+      recordAgentRunModel(event.runId, { provider, model });
+    } else {
+      return undefined;
+    }
+  }
+  const runState = routing?.eventState ?? state.runs.get(event.runId) ?? { seq: 0 };
+  let data = event.data;
+  if (routing && event.stream === "lifecycle") {
+    if (routing.completionSource) {
+      data = { ...data, completionSource: routing.completionSource };
+    }
+    if (data.phase === "start") {
+      if (context) {
+        context.lifecycleStartedAt = data.startedAt as number;
+      }
+    } else if (
+      (data.phase === "end" || data.phase === "error") &&
+      data.startedAt === undefined &&
+      routing.lifecycleStartedAt !== undefined
+    ) {
+      data = { ...data, startedAt: routing.lifecycleStartedAt };
+    }
+  }
+  let nextSeq: number;
+  if (event.stream === "exec_audit") {
+    const sequences = (state.execAuditSequences ??= new Map());
+    nextSeq = (sequences.get(event.runId) ?? 0) + 1;
+    sequences.set(event.runId, nextSeq);
+  } else {
+    if (context) {
+      recordAgentEventRouting(event.runId, context);
+    }
+    nextSeq = Math.max(runState.seq, state.runs.get(event.runId)?.seq ?? 0) + 1;
+    runState.seq = nextSeq;
+    state.runs.set(event.runId, runState);
+    if (context) {
+      context.lastActiveAt = Date.now();
+      recordExecutionActivity(context, event);
+    }
+  }
+  const isControlUiVisible = routing?.isControlUiVisible ?? true;
   const eventSessionKey =
     typeof event.sessionKey === "string" && event.sessionKey.trim() ? event.sessionKey : undefined;
-  // Hidden channel-routed runs should not leak live assistant/tool traffic into
-  // Control UI, but lifecycle events still need the session key so gateway
-  // listeners can persist terminal session state even if run-context lookup is
-  // unavailable by the time the terminal event arrives. Terminal failures are
-  // emitted on the lifecycle stream with `phase: "error"`; the separate error
-  // stream remains redacted for hidden runs because it is observational only.
+  const deliverySessionKey =
+    claimId !== undefined
+      ? (eventSessionKey ?? routing?.sessionKey)
+      : !isControlUiVisible && event.stream !== "lifecycle"
+        ? routing?.sessionKey
+        : undefined;
   const preserveSessionKey = isControlUiVisible || event.stream === "lifecycle";
-  const sessionKey = preserveSessionKey ? (eventSessionKey ?? context?.sessionKey) : undefined;
-  // Stamp lifecycle events with the owning sessionId (see AgentEventPayload) at
-  // emit time, since the run context can be cleared before the terminal persists.
+  const sessionKey = preserveSessionKey ? (eventSessionKey ?? routing?.sessionKey) : undefined;
   const sessionId =
-    event.stream === "lifecycle" ? (event.sessionId ?? context?.sessionId) : event.sessionId;
+    event.stream === "lifecycle" ? (event.sessionId ?? routing?.sessionId) : event.sessionId;
   const lifecycleGeneration =
     event.stream === "lifecycle"
-      ? (ownedLifecycleGeneration ?? state.lifecycleGeneration)
+      ? (ownedLifecycleGeneration ?? currentLifecycleGeneration)
       : ownedLifecycleGeneration;
-  const enriched: AgentEventPayload = {
+  const agentId = event.agentId ?? routing?.agentId;
+  const enriched: AgentEventRuntimePayload = {
     ...event,
+    data,
     sessionKey,
     ...(sessionId ? { sessionId } : {}),
+    ...(agentId ? { agentId } : {}),
     seq: nextSeq,
     ts: Date.now(),
   };
-  if (lifecycleGeneration) {
-    // Persistence needs restart ownership, but agent events are also spread into
-    // public payloads. Keep the internal generation readable without serializing it.
-    Object.defineProperty(enriched, "lifecycleGeneration", {
-      value: lifecycleGeneration,
-      enumerable: false,
+  Reflect.deleteProperty(enriched, "execSourceRunId");
+  if (event.stream === "lifecycle") {
+    const publication = reservedPublication ?? Symbol("agent lifecycle publication");
+    let consumed = false;
+    Object.defineProperty(enriched, "admitLifecyclePublication", {
+      value: () => {
+        if (
+          consumed ||
+          (runState.terminalPublication && runState.terminalPublication !== publication)
+        ) {
+          return false;
+        }
+        consumed = true;
+        if (isDefinitiveRunLifecycle({ phase: data.phase, data })) {
+          runState.terminalPublication = publication;
+        }
+        return true;
+      },
     });
   }
-  notifyListeners(state.listeners, enriched);
+  const metadata: PropertyDescriptor = {
+    value:
+      terminalPersistence ??
+      (event.stream === "lifecycle" && isDefinitiveRunLifecycle({ phase: data.phase, data })
+        ? captureAgentRunTerminalPersistence(event.runId, context ?? capturedOwner)
+        : undefined),
+    enumerable: false,
+  };
+  Object.defineProperty(enriched, "terminalPersistence", metadata);
+  if (event.replayAdmissionConflict) {
+    metadata.value = true;
+    Object.defineProperty(enriched, "replayAdmissionConflict", metadata);
+  }
+  metadata.value = assistantSource;
+  Object.defineProperty(enriched, "assistantSource", metadata);
+  metadata.value = assistantProjection;
+  Object.defineProperty(enriched, "assistantProjection", metadata);
+  if ("assistantAppendBase" in event) {
+    metadata.value = event.assistantAppendBase;
+    metadata.writable = metadata.configurable = false;
+    Object.defineProperty(enriched, "assistantAppendBase", metadata);
+  }
+  if (
+    context?.execSourceRunId &&
+    event.stream === "lifecycle" &&
+    data.phase === "start" &&
+    sessionKey &&
+    agentId === context.agentId &&
+    listAgentRunsForSession({ sessionKey, sessionId }).some(
+      ({ runId }) => getAgentRunContext(runId) === context,
+    )
+  ) {
+    metadata.value = context.execSourceRunId;
+    Object.defineProperty(enriched, "execSourceRunId", metadata);
+  }
+  if (lifecycleGeneration) {
+    metadata.value = lifecycleGeneration;
+    Object.defineProperty(enriched, "lifecycleGeneration", metadata);
+  }
+  for (const [key, source] of AGENT_EVENT_ROUTING_FIELDS) {
+    const value = routing?.[source];
+    if (value !== undefined) {
+      metadata.value = value;
+      Object.defineProperty(enriched, key, metadata);
+    }
+  }
+  if (claimId !== undefined) {
+    metadata.value = claimId;
+    Object.defineProperty(enriched, "contextClaimId", metadata);
+  }
+  if (deliverySessionKey) {
+    metadata.value = deliverySessionKey;
+    Object.defineProperty(enriched, "deliverySessionKey", metadata);
+  }
+  return enriched;
 }
 
-/** Emits an item activity event on the shared agent event bus. */
-export function emitAgentItemEvent(params: {
+function dispatchAgentEvent(
+  event: AgentEventInput,
+  claimId?: string,
+  expectedContext?: AgentRunContext,
+  reservedPublication?: symbol,
+  assistantSource?: AgentAssistantSourceReceipt,
+  assistantProjection?: AgentAssistantProjection,
+  terminalPersistence?: AgentEventRuntimePayload["terminalPersistence"],
+): boolean {
+  const state = getAgentEventState();
+  const enriched = enrichAgentEvent(
+    state,
+    event,
+    claimId,
+    expectedContext,
+    reservedPublication,
+    assistantSource,
+    assistantProjection,
+    terminalPersistence,
+  );
+  if (!enriched) {
+    return false;
+  }
+  if (enriched.stream === "exec_audit") {
+    notifyListeners([...state.auditListeners.exec], enriched);
+    return true;
+  }
+  const global = state.listeners.registrations;
+  const run = state.runListeners.get(enriched.runId)?.registrations;
+  let deliveries: Map<AgentEventRegistration, () => boolean> | undefined;
+  for (const registration of global) {
+    try {
+      if (registration.captureDelivery) {
+        const isDeliveryCurrent = registration.captureDelivery(enriched);
+        (deliveries ??= new Map()).set(registration, isDeliveryCurrent);
+      }
+    } catch {}
+  }
+  let globalIndex = 0;
+  let runIndex = 0;
+  while (true) {
+    const globalRegistration = global[globalIndex];
+    const runRegistration = run?.[runIndex];
+    const registration =
+      globalRegistration && (!runRegistration || globalRegistration.id < runRegistration.id)
+        ? globalRegistration
+        : runRegistration;
+    if (!registration) {
+      break;
+    }
+    if (registration === globalRegistration) {
+      globalIndex++;
+    } else {
+      runIndex++;
+    }
+    try {
+      if (!registration.active) {
+        continue;
+      }
+      const isDeliveryCurrent = deliveries?.get(registration);
+      if (!registration.captureDelivery) {
+        registration.listener(enriched);
+      } else if (isDeliveryCurrent?.()) {
+        registration.listener(enriched, isDeliveryCurrent);
+      }
+    } catch {}
+  }
+  return true;
+}
+
+export function emitAgentEventIfCurrent(event: AgentEventInput): boolean {
+  return dispatchAgentEvent(event);
+}
+
+export function emitAgentEventWithAssistantSourceIfCurrent(
+  event: Omit<AgentEventPayload, "seq" | "ts">,
+  assistantSource: AgentAssistantSourceReceipt | undefined,
+  assistantProjection?: AgentAssistantProjection,
+): boolean {
+  return dispatchAgentEvent(
+    event,
+    undefined,
+    undefined,
+    undefined,
+    assistantSource,
+    assistantProjection,
+  );
+}
+
+export function emitAgentRunOutputTokens(params: {
   runId: string;
-  data: AgentItemEventData;
+  lifecycleGeneration: string;
+  outputTokens: number;
+  usageReport?: { state: "available" | "unavailable" };
   sessionKey?: string;
-}) {
-  emitAgentEvent({
-    runId: params.runId,
-    stream: "item",
-    data: params.data as unknown as Record<string, unknown>,
-    ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
+}): { outputTokens: number; usageReport?: { state: "available" | "unavailable" } } | undefined {
+  return recordAgentRunOutputTokens({
+    ...params,
+    emit: (data) =>
+      emitAgentEventIfCurrent({
+        runId: params.runId,
+        lifecycleGeneration: params.lifecycleGeneration,
+        sessionKey: params.sessionKey,
+        stream: "usage",
+        data,
+      }),
   });
 }
 
-/** Emits an approval event on the shared agent event bus. */
-export function emitAgentApprovalEvent(params: {
-  runId: string;
-  data: AgentApprovalEventData;
-  sessionKey?: string;
-}) {
-  emitAgentEvent({
-    runId: params.runId,
-    stream: "approval",
-    data: params.data as unknown as Record<string, unknown>,
-    ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
-  });
+export function emitAgentEvent(event: AgentEventInput) {
+  emitAgentEventIfCurrent(event);
 }
 
-/** Emits command output for a running or completed item/tool call. */
-export function emitAgentCommandOutputEvent(params: {
-  runId: string;
-  data: AgentCommandOutputEventData;
-  sessionKey?: string;
-}) {
-  emitAgentEvent({
-    runId: params.runId,
-    stream: "command_output",
-    data: params.data as unknown as Record<string, unknown>,
-    ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
-  });
+export function emitAgentEventForOwner(
+  event: Omit<AgentEventPayload, "seq" | "ts">,
+  claimId: string,
+): boolean {
+  return dispatchAgentEvent(event, claimId);
 }
 
-/** Emits a patch summary for a completed file-editing item/tool call. */
-export function emitAgentPatchSummaryEvent(params: {
-  runId: string;
-  data: AgentPatchSummaryEventData;
-  sessionKey?: string;
-}) {
-  emitAgentEvent({
-    runId: params.runId,
-    stream: "patch",
-    data: params.data as unknown as Record<string, unknown>,
-    ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
-  });
+export function emitAgentEventForRunContext(
+  event: Omit<AgentEventPayload, "seq" | "ts">,
+  context: AgentRunContext,
+): boolean {
+  return dispatchAgentEvent(event, undefined, context);
 }
 
-/** Subscribes to sequenced agent events; returns an unsubscribe callback. */
+export function emitAgentAuditEvent(
+  event: Omit<AgentEventPayload, "seq" | "ts" | "stream"> & { stream: "lifecycle" },
+) {
+  const state = getAgentEventState();
+  const enriched = enrichAgentEvent(state, event);
+  if (enriched) {
+    notifyListeners(state.auditListeners.lifecycle, enriched);
+    const phase = event.data.phase;
+    if ((phase === "end" || phase === "error") && !getAgentRunContext(event.runId)) {
+      state.runs.delete(event.runId);
+    }
+  }
+}
+
 export function onAgentEvent(listener: (evt: AgentEventPayload) => void) {
-  const state = getAgentEventState();
-  return registerListener(state.listeners, listener);
+  return registerAgentEventListener(listener);
 }
 
-/** Clears all agent event state, including listeners; test-only helper. */
-export function resetAgentEventsForTest() {
+export function onAgentRuntimeEvent(
+  listener: AgentEventListener,
+  captureDelivery?: CaptureAgentEventDelivery,
+) {
+  return registerAgentEventListener(listener, undefined, captureDelivery);
+}
+
+export function onAgentEventForRun(runId: string, listener: (evt: AgentEventPayload) => void) {
+  return registerAgentEventListener(listener, runId);
+}
+
+function registerAgentEventListener(
+  listener: AgentEventListener,
+  runId?: string,
+  captureDelivery?: CaptureAgentEventDelivery,
+) {
   const state = getAgentEventState();
-  state.seqByRun.clear();
-  state.listeners.clear();
-  state.runContextById.clear();
-  getAgentRunContextOwners(state).clear();
+  const bucket =
+    runId === undefined
+      ? state.listeners
+      : (state.runListeners.get(runId) ?? { registrations: [] });
+  if (!bucket.registrations.some((registration) => registration.listener === listener)) {
+    bucket.registrations = [
+      ...bucket.registrations,
+      { listener, id: state.nextListenerId++, captureDelivery, active: true },
+    ];
+    if (runId !== undefined) {
+      state.runListeners.set(runId, bucket);
+    }
+  }
+  return () => {
+    bucket.registrations = bucket.registrations.filter((registration) => {
+      if (registration.listener !== listener) {
+        return true;
+      }
+      registration.active = false;
+      return false;
+    });
+    if (
+      runId !== undefined &&
+      bucket.registrations.length === 0 &&
+      state.runListeners.get(runId) === bucket
+    ) {
+      state.runListeners.delete(runId);
+    }
+  };
+}
+
+export function onAgentAuditEvent(listener: (evt: AgentEventPayload) => void) {
+  return registerListener(getAgentEventState().auditListeners.lifecycle, listener);
+}
+
+export function resetAgentEventsForTest(options?: { preserveListeners?: boolean }) {
+  const state = getAgentEventState();
+  state.runs.clear();
+  state.execAuditSequences?.clear();
+  resetAgentRunRegistryForTest();
+  if (!options?.preserveListeners) {
+    for (const bucket of [state.listeners, ...state.runListeners.values()]) {
+      for (const registration of bucket.registrations) {
+        registration.active = false;
+      }
+      bucket.registrations = [];
+    }
+    state.runListeners.clear();
+    state.auditListeners.lifecycle.clear();
+    state.auditListeners.exec.clear();
+  }
 }

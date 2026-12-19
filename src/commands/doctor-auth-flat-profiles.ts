@@ -1,57 +1,181 @@
-/** Doctor repairs for legacy auth profile JSON stores and OpenAI provider-id migrations. */
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { collectConfiguredModelRefs } from "@openclaw/model-catalog-core/configured-model-refs";
+import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { readNonBlankString as readNonEmptyString } from "@openclaw/normalization-core/string-coerce";
 import { note } from "../../packages/terminal-core/src/note.js";
-import { resolveAgentDir, resolveDefaultAgentDir, listAgentIds } from "../agents/agent-scope.js";
 import { AUTH_STORE_VERSION } from "../agents/auth-profiles/constants.js";
 import {
-  resolveAuthStatePath,
-  resolveAuthStorePath,
-  resolveLegacyAuthStorePath,
-} from "../agents/auth-profiles/paths.js";
-import {
   applyLegacyAuthStore,
-  coercePersistedAuthProfileStore,
-  loadLegacyAuthProfileStore,
-  loadPersistedAuthProfileStore,
-} from "../agents/auth-profiles/persisted.js";
-import { coerceAuthProfileState } from "../agents/auth-profiles/state.js";
+  coerceLegacyAuthStore,
+  coerceLegacyAuthProfileStore,
+  normalizeLegacyAuthProfileFields,
+  parseLegacyCredentialEntry,
+  hasUsableAuthProfileCredential,
+} from "../agents/auth-profiles/legacy-flat-credential.js";
 import {
-  clearRuntimeAuthProfileStoreSnapshots,
-  saveAuthProfileStore,
-} from "../agents/auth-profiles/store.js";
-import type {
-  AuthProfileCredential,
-  AuthProfileState,
-  AuthProfileStore,
-} from "../agents/auth-profiles/types.js";
-import { splitTrailingAuthProfile } from "../agents/model-ref-profile.js";
+  clearAuthProfileMigrationDiagnostics,
+  listLegacyAuthProfileArchives,
+  readLegacyAuthProfileProviders,
+  resolveLegacyOAuthPath,
+} from "../agents/auth-profiles/legacy-source-diagnostic.js";
+import {
+  areOAuthCredentialsEquivalent,
+  hasMatchingOAuthIdentity,
+} from "../agents/auth-profiles/oauth-shared.js";
+import { isInheritedMainOAuthCredentialFromStores } from "../agents/auth-profiles/ownership.js";
+import {
+  prepareSharedAuthStoreOwnershipForNative as resolveSharedAuthStoreOwnership,
+  resolveNativeSharedAuthStorePath as resolveSharedAuthStorePath,
+} from "../agents/auth-profiles/path-resolve.native.js";
+import {
+  loadPersistedAuthProfileStore,
+  loadPersistedSharedAuthProfileStore,
+} from "../agents/auth-profiles/persisted.js";
+import { clearRuntimeAuthProfileStoreSnapshots } from "../agents/auth-profiles/runtime-snapshots.js";
+import { resolveSharedMainAuthAgentDir } from "../agents/auth-profiles/shared-main-dir.js";
+import {
+  inspectAuthProfileJsonCell,
+  readAuthProfileJsonCellText,
+} from "../agents/auth-profiles/sqlite-json.js";
+import {
+  inspectPersistedAuthProfileStateRaw,
+  inspectPersistedAuthProfileStoreRaw,
+  inspectPersistedSharedAuthProfileStateRaw,
+  inspectPersistedSharedAuthProfileStoreRaw,
+  readAuthProfileStateJsonTextReadOnly,
+  readPersistedAuthProfileStateRaw,
+  readPersistedAuthProfileStoreRaw,
+  readPersistedSharedAuthProfileStateRaw,
+  readPersistedSharedAuthProfileStoreRaw,
+  resolveAuthProfileDatabasePath,
+  runAuthProfileWriteTransaction,
+  writePersistedAuthProfileStateRaw,
+  writePersistedAuthProfileStoreRaw,
+  type AuthProfileDatabase,
+} from "../agents/auth-profiles/sqlite.js";
+import { coerceAuthProfileState } from "../agents/auth-profiles/state.js";
+import { saveAuthProfileStoreWithPreparedOwner } from "../agents/auth-profiles/store-runtime.js";
+import type { AuthProfileState, AuthProfileStore } from "../agents/auth-profiles/types.js";
+import { resolveLegacyInheritedAuthAgentDir } from "../agents/legacy-inherited-auth-dir.js";
+import { OPENAI_PROVIDER_ID } from "../agents/openai-routing.js";
 import { formatCliCommand } from "../cli/command-format.js";
-import { resolveStateDir } from "../config/paths.js";
-import type { AuthProfileConfig } from "../config/types.auth.js";
+import { createConfigRuntimeEnv } from "../config/config-env-vars.js";
+import { copyConfigResolutionFactsThroughRewrite } from "../config/resolution-facts.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { coerceSecretRef } from "../config/types.secrets.js";
-import { loadJsonFile } from "../infra/json-file.js";
+import type { HealthFinding } from "../flows/health-checks.js";
+import { loadJsonFileThroughSymlink } from "../infra/json-file.js";
+import {
+  assertExistingDatabaseIdentity,
+  readDatabasePathIdentitySync,
+  type DatabasePathIdentity,
+} from "../infra/sqlite-worker-identity.js";
+import { readLegacyMigrationReceipt } from "../infra/state-migrations.receipts.js";
+import { rewritePluginAuthProfileRefs } from "../plugins/auth-profile-config-refs.js";
+import { createVerifiedDatabaseMigrationBackup } from "../snapshot/database-backup.js";
+import { readOpenClawAgentDatabaseIdentity } from "../state/openclaw-agent-db-identity.js";
+import { getOpenClawDatabaseMaintenanceScope } from "../state/openclaw-state-db-async-lifecycle.js";
+import { requireOpenClawStateDatabaseIdentity } from "../state/openclaw-state-db-cache.js";
+import type { OpenClawStateDatabase } from "../state/openclaw-state-db.js";
+import { renameUserProfileAuthLinks } from "../state/user-model-accounts.js";
 import { shortenHomePath } from "../utils.js";
+import { normalizeSecretInput } from "../utils/normalize-secret-input.js";
+import {
+  listAuthProfileRepairCandidates,
+  listReferencedLegacyOAuthSidecarPaths,
+  resolveLegacyAuthStatePath as resolveAuthStatePath,
+  resolveLegacyFlatAuthPath as resolveLegacyAuthStorePath,
+  type AuthProfileRepairCandidate,
+} from "./doctor-auth-legacy-paths.js";
+import {
+  acquireAuthProfileMigrationSourceLocks,
+  archivePreviouslyMigratedAuthProfileSource,
+  prepareAuthProfileSourceReceipt,
+  parseAuthProfileMigrationSource,
+  assertAuthProfileMigrationSourcesUnchanged,
+  digestAuthProfileMigrationValue,
+  finalizeAuthProfileMigrationSource,
+  resumePendingAuthProfileMigrationArchives,
+  type AuthProfileMigrationSourceReceipt,
+} from "./doctor-auth-migration-receipts.js";
+import {
+  ensureConfigAuthProfiles,
+  stripImportedConfigAuthProfileCredentials,
+} from "./doctor-auth-profile-config.js";
 import type { DoctorPrompter } from "./doctor-prompter.js";
-
-type AuthProfileRepairCandidate = {
-  agentDir?: string;
-  authPath: string;
-};
-
-type LegacyFlatAuthProfileStore = {
-  agentDir?: string;
-  authPath: string;
-  store: AuthProfileStore;
-};
+import {
+  runWithAuthAliasMigrationReceipt,
+  recordAuthAliasMigration,
+  recoverAuthAliasMigration,
+  type AuthAliasArchiveMapping,
+  type AuthAliasStoreSnapshot,
+} from "./doctor/auth-alias-receipt.js";
+import {
+  isLegacyOpenAICodexProvider,
+  isLegacyOpenAICodexProfileId,
+  canonicalLegacyAuthProvider,
+  legacyAuthProfileTarget,
+  isLegacyAuthProfileId,
+  collectRawAuthRotationProfileIds,
+  isReadableAuthAliasState,
+  isReadableAuthAliasStore,
+  allocateLegacyAuthProfileId,
+  canonicalizeLegacyAuthProfileEntries,
+  canonicalizeLegacyAuthOrder,
+  canonicalizeLegacyAuthStore,
+} from "./doctor/auth-alias-transforms.js";
+import {
+  coerceLegacyConfigAuthProfileStore,
+  coerceLegacyFlatAuthProfileStore,
+  extractProviderPrefix,
+  isSafeLegacyProviderKey,
+} from "./doctor/auth-legacy-config-coercion.js";
+import { createAuthMigrationWarningRecorder } from "./doctor/auth-migration-findings.js";
+import { listMutableCodexRouteAgentEntries } from "./doctor/shared/codex-route-agent-entries.js";
+import {
+  collectUnresolvedLegacyOAuthSidecarProfileIds,
+  prepareLegacyOAuthSidecarImport,
+  parseLegacyOAuthFile,
+  finalizeLegacyOAuthSidecarImports,
+  resolveLegacyOAuthSecretKeyFiles,
+} from "./doctor/shared/legacy-oauth-sidecar.js";
+import {
+  repairModelRefAuthProfile,
+  repairRetiredConfigModelRefs,
+} from "./doctor/shared/retired-model-ref-repair.js";
+import { inspectAuthDatabaseFiles } from "./doctor/shared/stale-auth-order-store.js";
 
 type AuthProfileSqliteMigrationCandidate = AuthProfileRepairCandidate & {
   statePath: string;
   legacyPath: string;
 };
+
+function resolveMigrationTargetDatabasePath(
+  agentDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return agentDir ? resolveAuthProfileDatabasePath(agentDir) : resolveSharedAuthStorePath(env);
+}
+
+function listAuthProfileMigrationTargets(
+  candidates: readonly AuthProfileRepairCandidate[],
+  env: NodeJS.ProcessEnv,
+): Map<string, string | undefined> {
+  const targets = new Map<string, string | undefined>([
+    [resolveSharedAuthStorePath(env), undefined],
+  ]);
+  for (const agentDir of [
+    resolveSharedMainAuthAgentDir(env),
+    ...candidates.flatMap((candidate) => (candidate.agentDir ? [candidate.agentDir] : [])),
+  ]) {
+    const databasePath = resolveAuthProfileDatabasePath(agentDir);
+    if (!targets.has(databasePath)) {
+      targets.set(databasePath, agentDir);
+    }
+  }
+  return targets;
+}
 
 type AwsSdkProfileMarker = {
   profileId: string;
@@ -60,431 +184,57 @@ type AwsSdkProfileMarker = {
   displayName?: string;
 };
 
-type AwsSdkAuthProfileMarkerStore = {
-  agentDir?: string;
-  authPath: string;
-  raw: Record<string, unknown>;
-  profiles: AwsSdkProfileMarker[];
-};
-
-type RawAuthProfileImportStore = {
-  version: number;
-  profiles: Record<string, Record<string, unknown>>;
-  order?: Record<string, string[]>;
-};
+class AuthProfileMigrationVerificationError extends Error {
+  constructor(readonly detail: string | null) {
+    super("auth profile SQLite verification failed");
+    this.name = "AuthProfileMigrationVerificationError";
+  }
+}
 
 type LegacyFlatAuthProfileRepairResult = {
   detected: string[];
   changes: string[];
   configChanged?: boolean;
+  migratedProfileIds: Set<string>;
+  blockedProfileIds: Set<string>;
   warnings: string[];
+  findings: HealthFinding[];
+  aliasFindings: readonly HealthFinding[];
 };
-
-const UNSAFE_LEGACY_AUTH_PROFILE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-function readNonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-function isSafeLegacyProviderKey(key: string): boolean {
-  return key.trim().length > 0 && !UNSAFE_LEGACY_AUTH_PROFILE_KEYS.has(key);
-}
-
-function extractProviderFromProfileId(profileId: string): string | undefined {
-  const colon = profileId.indexOf(":");
-  if (colon <= 0) {
-    return undefined;
-  }
-  return readNonEmptyString(profileId.slice(0, colon));
-}
-
-function extractProviderFromModelRef(modelRef: string): string | undefined {
-  const { model } = splitTrailingAuthProfile(modelRef);
-  const slash = model.indexOf("/");
-  if (slash <= 0) {
-    return undefined;
-  }
-  return readNonEmptyString(model.slice(0, slash));
-}
-
-function collectLegacyConfigAuthProfileProviderHints(
-  cfg: OpenClawConfig,
-): ReadonlyMap<string, string> {
-  const hints = new Map<string, string>();
-  const conflicted = new Set<string>();
-  const addHint = (profileId: string, provider: string): void => {
-    const existing = hints.get(profileId);
-    if (existing && existing !== provider) {
-      hints.delete(profileId);
-      conflicted.add(profileId);
-      return;
-    }
-    if (!conflicted.has(profileId)) {
-      hints.set(profileId, provider);
-    }
-  };
-  const addModelHints = (models: unknown): void => {
-    if (!isRecord(models)) {
-      return;
-    }
-    for (const [modelRef, rawModel] of Object.entries(models)) {
-      const provider = extractProviderFromModelRef(modelRef);
-      if (!provider || !isSafeLegacyProviderKey(provider) || !isRecord(rawModel)) {
-        continue;
-      }
-      const agentRuntime = isRecord(rawModel.agentRuntime) ? rawModel.agentRuntime : null;
-      const authProfileId = agentRuntime
-        ? readNonEmptyString(agentRuntime.authProfileId)
-        : undefined;
-      if (authProfileId) {
-        addHint(authProfileId, provider);
-      }
-    }
-  };
-
-  for (const { value } of collectConfiguredModelRefs(cfg)) {
-    const { profile } = splitTrailingAuthProfile(value);
-    const provider = extractProviderFromModelRef(value);
-    if (profile && provider && isSafeLegacyProviderKey(provider)) {
-      addHint(profile, provider);
-    }
-  }
-
-  const root: Record<string, unknown> = cfg;
-  const auth = isRecord(root.auth) ? root.auth : null;
-  const order = auth && isRecord(auth.order) ? auth.order : null;
-  if (order) {
-    for (const [provider, profileIds] of Object.entries(order)) {
-      if (!isSafeLegacyProviderKey(provider) || !Array.isArray(profileIds)) {
-        continue;
-      }
-      for (const profileId of profileIds) {
-        const normalizedProfileId = readNonEmptyString(profileId);
-        if (normalizedProfileId) {
-          addHint(normalizedProfileId, provider);
-        }
-      }
-    }
-  }
-  const agents = isRecord(root.agents) ? root.agents : null;
-  const defaults = agents && isRecord(agents.defaults) ? agents.defaults : null;
-  addModelHints(defaults?.models);
-  const agentList = agents && Array.isArray(agents.list) ? agents.list : [];
-  for (const agent of agentList) {
-    if (isRecord(agent)) {
-      addModelHints(agent.models);
-    }
-  }
-  return hints;
-}
-
-function inferLegacyCredentialType(
-  record: Record<string, unknown>,
-): AuthProfileCredential["type"] | undefined {
-  const explicit = readNonEmptyString(record.type) ?? readNonEmptyString(record.mode);
-  if (explicit === "api_key" || explicit === "token" || explicit === "oauth") {
-    return explicit;
-  }
-  if (readNonEmptyString(record.key) ?? readNonEmptyString(record.apiKey)) {
-    return "api_key";
-  }
-  if (readNonEmptyString(record.token)) {
-    return "token";
-  }
-  if (
-    readNonEmptyString(record.access) &&
-    readNonEmptyString(record.refresh) &&
-    typeof record.expires === "number"
-  ) {
-    return "oauth";
-  }
-  return undefined;
-}
-
-function coerceLegacyFlatCredential(
-  providerId: string,
-  raw: unknown,
-): AuthProfileCredential | null {
-  if (!isRecord(raw)) {
-    return null;
-  }
-  const provider = readNonEmptyString(raw.provider) ?? providerId;
-  const type = inferLegacyCredentialType(raw);
-  const email = readNonEmptyString(raw.email);
-  if (type === "api_key") {
-    const key = readNonEmptyString(raw.key) ?? readNonEmptyString(raw.apiKey);
-    return key ? { type, provider, key, ...(email ? { email } : {}) } : null;
-  }
-  if (type === "token") {
-    const token = readNonEmptyString(raw.token);
-    return token
-      ? {
-          type,
-          provider,
-          token,
-          ...(typeof raw.expires === "number" ? { expires: raw.expires } : {}),
-          ...(email ? { email } : {}),
-        }
-      : null;
-  }
-  if (type === "oauth") {
-    const access = readNonEmptyString(raw.access);
-    const refresh = readNonEmptyString(raw.refresh);
-    if (!access || !refresh || typeof raw.expires !== "number") {
-      return null;
-    }
-    return {
-      type,
-      provider,
-      access,
-      refresh,
-      expires: raw.expires,
-      ...(readNonEmptyString(raw.enterpriseUrl)
-        ? { enterpriseUrl: readNonEmptyString(raw.enterpriseUrl) }
-        : {}),
-      ...(readNonEmptyString(raw.projectId)
-        ? { projectId: readNonEmptyString(raw.projectId) }
-        : {}),
-      ...(readNonEmptyString(raw.accountId)
-        ? { accountId: readNonEmptyString(raw.accountId) }
-        : {}),
-      ...(email ? { email } : {}),
-    };
-  }
-  return null;
-}
-
-function coerceLegacyFlatAuthProfileStore(raw: unknown): AuthProfileStore | null {
-  if (!isRecord(raw) || "profiles" in raw) {
-    return null;
-  }
-  const store: AuthProfileStore = {
-    version: AUTH_STORE_VERSION,
-    profiles: {},
-  };
-  for (const [key, value] of Object.entries(raw)) {
-    const providerId = key.trim();
-    if (!isSafeLegacyProviderKey(providerId)) {
-      continue;
-    }
-    const credential = coerceLegacyFlatCredential(providerId, value);
-    if (!credential) {
-      continue;
-    }
-    store.profiles[`${providerId}:default`] = credential;
-  }
-  return Object.keys(store.profiles).length > 0 ? store : null;
-}
-
-function addCandidate(
-  candidates: Map<string, AuthProfileRepairCandidate>,
-  agentDir: string | undefined,
-): void {
-  const authPath = resolveAuthStorePath(agentDir);
-  candidates.set(path.resolve(authPath), { agentDir, authPath });
-}
-
-function listExistingAgentDirsFromState(env: NodeJS.ProcessEnv): string[] {
-  const root = path.join(resolveStateDir(env), "agents");
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(root, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(root, entry.name, "agent"))
-    .filter((agentDir) => {
-      try {
-        return fs.statSync(agentDir).isDirectory();
-      } catch {
-        return false;
-      }
-    });
-}
-
-function listAuthProfileRepairCandidates(
-  cfg: OpenClawConfig,
-  env: NodeJS.ProcessEnv,
-): AuthProfileRepairCandidate[] {
-  const candidates = new Map<string, AuthProfileRepairCandidate>();
-  addCandidate(candidates, resolveDefaultAgentDir(cfg, env));
-  const envAgentDir =
-    readNonEmptyString(env.OPENCLAW_AGENT_DIR) ?? readNonEmptyString(env.PI_CODING_AGENT_DIR);
-  if (envAgentDir) {
-    addCandidate(candidates, envAgentDir);
-  }
-  for (const agentId of listAgentIds(cfg)) {
-    addCandidate(candidates, resolveAgentDir(cfg, agentId, env));
-  }
-  for (const agentDir of listExistingAgentDirsFromState(env)) {
-    addCandidate(candidates, agentDir);
-  }
-  return [...candidates.values()];
-}
 
 function listAuthProfileSqliteMigrationCandidates(
   cfg: OpenClawConfig,
   env: NodeJS.ProcessEnv,
 ): AuthProfileSqliteMigrationCandidate[] {
-  const candidates: AuthProfileSqliteMigrationCandidate[] = [];
-  for (const candidate of listAuthProfileRepairCandidates(cfg, env)) {
-    candidates.push({
-      agentDir: candidate.agentDir,
-      authPath: candidate.authPath,
-      statePath: resolveAuthStatePath(candidate.agentDir),
-      legacyPath: resolveLegacyAuthStorePath(candidate.agentDir),
-    });
-  }
-  return candidates;
+  return listAuthProfileRepairCandidates(cfg, env).map((candidate) => ({
+    agentDir: candidate.agentDir,
+    authPath: candidate.authPath,
+    statePath: resolveAuthStatePath(path.dirname(candidate.authPath)),
+    legacyPath: resolveLegacyAuthStorePath(path.dirname(candidate.authPath)),
+  }));
 }
 
 function hasAuthProfileState(state: AuthProfileState): boolean {
   return Boolean(state.order || state.lastGood || state.usageStats);
 }
 
-function normalizeLegacyApiKeyAliasesForImport(raw: unknown): void {
-  if (!isRecord(raw) || !isRecord(raw.profiles)) {
-    return;
-  }
-  for (const profile of Object.values(raw.profiles)) {
-    if (!isRecord(profile)) {
-      continue;
-    }
-    const type = readNonEmptyString(profile.type) ?? readNonEmptyString(profile.mode);
-    if (type !== "api_key") {
-      continue;
-    }
-    const hasCanonicalCredential =
-      readNonEmptyString(profile.key) !== undefined || coerceSecretRef(profile.keyRef) !== null;
-    if (hasCanonicalCredential || profile["api_key"] === undefined) {
-      continue;
-    }
-    profile.key = profile["api_key"];
-  }
-}
-
 function collectAuthProfileStateProfileIds(state: AuthProfileState): string[] {
-  const profileIds = new Set<string>();
-  for (const entries of Object.values(state.order ?? {})) {
-    for (const profileId of entries) {
-      profileIds.add(profileId);
-    }
-  }
-  for (const profileId of Object.values(state.lastGood ?? {})) {
-    profileIds.add(profileId);
-  }
-  for (const profileId of Object.keys(state.usageStats ?? {})) {
-    profileIds.add(profileId);
-  }
-  return [...profileIds];
+  return [
+    ...new Set([
+      ...Object.values(state.order ?? {}).flat(),
+      ...Object.values(state.lastGood ?? {}),
+      ...Object.keys(state.usageStats ?? {}),
+    ]),
+  ];
 }
 
-function inferLegacyConfigAuthProfileMode(
-  raw: Record<string, unknown>,
-): AuthProfileCredential["type"] | undefined {
-  const explicit = readNonEmptyString(raw.mode) ?? readNonEmptyString(raw.type);
-  if (explicit === "api_key" || explicit === "token" || explicit === "oauth") {
-    return explicit;
-  }
-  if (
-    readNonEmptyString(raw.key) ||
-    readNonEmptyString(raw.apiKey) ||
-    readNonEmptyString(raw["api_key"]) ||
-    coerceSecretRef(raw.keyRef) ||
-    coerceSecretRef(raw.key) ||
-    coerceSecretRef(raw.apiKey) ||
-    coerceSecretRef(raw["api_key"])
-  ) {
-    return "api_key";
-  }
-  if (
-    readNonEmptyString(raw.token) ||
-    coerceSecretRef(raw.tokenRef) ||
-    coerceSecretRef(raw.token)
-  ) {
-    return "token";
-  }
-  if (
-    readNonEmptyString(raw.access) &&
-    readNonEmptyString(raw.refresh) &&
-    typeof raw.expires === "number"
-  ) {
-    return "oauth";
-  }
-  return undefined;
-}
-
-function coerceLegacyConfigAuthProfileStore(cfg: OpenClawConfig): AuthProfileStore | null {
-  const cfgRecord: Record<string, unknown> = cfg;
-  const auth = isRecord(cfgRecord.auth) ? cfgRecord.auth : null;
-  const profiles = auth && isRecord(auth.profiles) ? auth.profiles : null;
-  if (!profiles) {
-    return null;
-  }
-  const providerHints = collectLegacyConfigAuthProfileProviderHints(cfg);
-  const store: RawAuthProfileImportStore = { version: AUTH_STORE_VERSION, profiles: {} };
-  for (const [profileId, raw] of Object.entries(profiles)) {
-    if (!isRecord(raw)) {
-      continue;
-    }
-    const mode = inferLegacyConfigAuthProfileMode(raw);
-    if (mode !== "api_key" && mode !== "token" && mode !== "oauth") {
-      continue;
-    }
-    const provider =
-      readNonEmptyString(raw.provider) ??
-      extractProviderFromProfileId(profileId) ??
-      providerHints.get(profileId);
-    if (!provider || !isSafeLegacyProviderKey(provider)) {
-      continue;
-    }
-    const next: Record<string, unknown> = { ...raw, provider, mode };
-    if (mode === "api_key") {
-      const keyRef =
-        coerceSecretRef(raw.keyRef) ??
-        coerceSecretRef(raw.key) ??
-        coerceSecretRef(raw.apiKey) ??
-        coerceSecretRef(raw["api_key"]);
-      const key =
-        readNonEmptyString(raw.key) ??
-        readNonEmptyString(raw.apiKey) ??
-        readNonEmptyString(raw["api_key"]);
-      if (keyRef) {
-        next.keyRef = keyRef;
-        delete next.key;
-        delete next.apiKey;
-        delete next["api_key"];
-      } else if (key) {
-        next.key = key;
-        delete next.keyRef;
-      } else {
-        continue;
-      }
-    } else if (mode === "token") {
-      const tokenRef = coerceSecretRef(raw.tokenRef) ?? coerceSecretRef(raw.token);
-      const token = readNonEmptyString(raw.token);
-      if (tokenRef) {
-        next.tokenRef = tokenRef;
-        delete next.token;
-      } else if (token) {
-        next.token = token;
-        delete next.tokenRef;
-      } else {
-        continue;
-      }
-    } else if (
-      !readNonEmptyString(raw.access) ||
-      !readNonEmptyString(raw.refresh) ||
-      typeof raw.expires !== "number"
-    ) {
-      continue;
-    }
-    store.profiles[profileId] = next;
-  }
-  const canonicalStore = coercePersistedAuthProfileStore(store);
-  return canonicalStore && Object.keys(canonicalStore.profiles).length > 0 ? canonicalStore : null;
+function collectAuthOwnerProfileIds(store: unknown, state: unknown): Set<string> {
+  const profiles = isRecord(store) && isRecord(store.profiles) ? store.profiles : {};
+  return new Set([
+    ...Object.keys(profiles),
+    ...collectRawAuthRotationProfileIds(store),
+    ...collectRawAuthRotationProfileIds(state),
+  ]);
 }
 
 function isDefaultAgentCandidate(
@@ -492,43 +242,9 @@ function isDefaultAgentCandidate(
   cfg: OpenClawConfig,
   env: NodeJS.ProcessEnv,
 ): boolean {
-  return path.resolve(candidate.agentDir ?? "") === path.resolve(resolveDefaultAgentDir(cfg, env));
-}
-
-function stripImportedConfigAuthProfileCredentials(
-  cfg: OpenClawConfig,
-  store: AuthProfileStore,
-): boolean {
-  const profiles = ensureConfigAuthProfiles(cfg);
-  let changed = false;
-  for (const [profileId, credential] of Object.entries(store.profiles)) {
-    const current = profiles[profileId];
-    if (!current) {
-      continue;
-    }
-    const metadata: AuthProfileConfig = {
-      provider: current.provider || credential.provider,
-      mode: credential.type,
-      ...(current.email ? { email: current.email } : {}),
-      ...(current.displayName ? { displayName: current.displayName } : {}),
-    };
-    profiles[profileId] = metadata;
-    changed = true;
-  }
-  return changed;
-}
-
-function hasUsableAuthProfileCredential(credential: AuthProfileCredential): boolean {
-  if (credential.type === "api_key") {
-    return Boolean(readNonEmptyString(credential.key) || credential.keyRef);
-  }
-  if (credential.type === "token") {
-    return Boolean(readNonEmptyString(credential.token) || credential.tokenRef);
-  }
   return (
-    Boolean(readNonEmptyString(credential.access)) &&
-    Boolean(readNonEmptyString(credential.refresh)) &&
-    typeof credential.expires === "number"
+    candidate.agentDir === undefined ||
+    path.resolve(candidate.agentDir) === path.resolve(resolveLegacyInheritedAuthAgentDir(cfg, env))
   );
 }
 
@@ -540,16 +256,13 @@ function mergeImportedAuthProfiles(params: {
 }): AuthProfileStore {
   const profiles = { ...params.store.profiles };
   for (const [profileId, credential] of Object.entries(params.profiles)) {
-    if (!params.existingProfileIds.has(profileId)) {
-      profiles[profileId] = credential;
-      continue;
-    }
     const existing = profiles[profileId];
     if (
-      params.replaceExistingWithoutCredential &&
-      existing &&
-      !hasUsableAuthProfileCredential(existing) &&
-      hasUsableAuthProfileCredential(credential)
+      !params.existingProfileIds.has(profileId) ||
+      (params.replaceExistingWithoutCredential &&
+        existing &&
+        !hasUsableAuthProfileCredential(existing) &&
+        hasUsableAuthProfileCredential(credential))
     ) {
       profiles[profileId] = credential;
     }
@@ -562,46 +275,23 @@ function mergeImportedAuthProfileState(params: {
   state: AuthProfileState;
   existingState: AuthProfileState;
 }): AuthProfileStore {
-  // Preserve current SQLite state over imported JSON state; old files are backup-only after import.
-  return {
-    ...params.store,
-    ...(params.state.order
-      ? {
-          order: {
-            ...params.store.order,
-            ...Object.fromEntries(
-              Object.entries(params.state.order).filter(
-                ([provider]) => !params.existingState.order?.[provider],
-              ),
-            ),
-          },
-        }
-      : {}),
-    ...(params.state.lastGood
-      ? {
-          lastGood: {
-            ...params.store.lastGood,
-            ...Object.fromEntries(
-              Object.entries(params.state.lastGood).filter(
-                ([provider]) => !params.existingState.lastGood?.[provider],
-              ),
-            ),
-          },
-        }
-      : {}),
-    ...(params.state.usageStats
-      ? {
-          usageStats: {
-            ...params.store.usageStats,
-            ...Object.fromEntries(
-              Object.entries(params.state.usageStats).filter(
-                ([profileId]) => !params.existingState.usageStats?.[profileId],
-              ),
-            ),
-          },
-        }
-      : {}),
-  };
+  const next = { ...params.store };
+  for (const field of ["order", "lastGood", "usageStats"] as const) {
+    const incoming = params.state[field];
+    if (!incoming) {
+      continue;
+    }
+    const existing = params.existingState[field] ?? {};
+    Object.assign(next, {
+      [field]: {
+        ...params.store[field],
+        ...Object.fromEntries(
+          Object.entries(incoming).filter(([key]) => !Object.hasOwn(existing, key)),
+        ),
+      },
+    });
+  }
+  return next;
 }
 
 function formatMissingAuthProfileSqliteVerification(params: {
@@ -613,19 +303,11 @@ function formatMissingAuthProfileSqliteVerification(params: {
     (profileId) => !params.loaded?.profiles[profileId],
   );
   const missingStateFields: string[] = [];
-  for (const [provider, profileIds] of Object.entries(params.expected.order ?? {})) {
-    const loadedProfileIds = params.loaded?.order?.[provider];
-    if (
-      !loadedProfileIds ||
-      loadedProfileIds.length !== profileIds.length ||
-      loadedProfileIds.some((profileId, index) => profileId !== profileIds[index])
-    ) {
-      missingStateFields.push(`order.${provider}`);
-    }
-  }
-  for (const [provider, profileId] of Object.entries(params.expected.lastGood ?? {})) {
-    if (params.loaded?.lastGood?.[provider] !== profileId) {
-      missingStateFields.push(`lastGood.${provider}`);
+  for (const field of ["order", "lastGood"] as const) {
+    for (const [provider, expected] of Object.entries(params.expected[field] ?? {})) {
+      if (!isDeepStrictEqual(params.loaded?.[field]?.[provider], expected)) {
+        missingStateFields.push(`${field}.${provider}`);
+      }
     }
   }
   for (const profileId of Object.keys(params.expected.usageStats ?? {})) {
@@ -644,191 +326,169 @@ function formatMissingAuthProfileSqliteVerification(params: {
   return parts.length > 0 ? parts.join("; ") : null;
 }
 
-function filterRawAuthProfileState(
-  raw: Record<string, unknown>,
-  shouldKeepProfileId: (profileId: string) => boolean,
-): void {
-  if (isRecord(raw.order)) {
-    for (const [provider, profileIds] of Object.entries(raw.order)) {
-      if (!Array.isArray(profileIds)) {
-        continue;
-      }
-      const kept = profileIds.filter(
-        (profileId): profileId is string =>
-          typeof profileId === "string" && shouldKeepProfileId(profileId),
-      );
-      if (kept.length > 0) {
-        raw.order[provider] = kept;
-      } else {
-        delete raw.order[provider];
-      }
-    }
-    if (Object.keys(raw.order).length === 0) {
-      delete raw.order;
-    }
-  }
-  if (isRecord(raw.lastGood)) {
-    for (const [provider, profileId] of Object.entries(raw.lastGood)) {
-      if (typeof profileId !== "string" || !shouldKeepProfileId(profileId)) {
-        delete raw.lastGood[provider];
-      }
-    }
-    if (Object.keys(raw.lastGood).length === 0) {
-      delete raw.lastGood;
-    }
-  }
-  if (isRecord(raw.usageStats)) {
-    for (const profileId of Object.keys(raw.usageStats)) {
-      if (!shouldKeepProfileId(profileId)) {
-        delete raw.usageStats[profileId];
-      }
-    }
-    if (Object.keys(raw.usageStats).length === 0) {
-      delete raw.usageStats;
-    }
-  }
-}
-
-function pruneRawAuthProfileIds(raw: unknown, profileIds: ReadonlySet<string>): void {
-  if (!isRecord(raw) || !isRecord(raw.profiles)) {
-    return;
-  }
-  for (const profileId of profileIds) {
-    delete raw.profiles[profileId];
-  }
-  filterRawAuthProfileState(raw, (profileId) => !profileIds.has(profileId));
-}
-
-function pickRawAuthProfileIds(
-  raw: unknown,
-  profileIds: ReadonlySet<string>,
-): Record<string, unknown> | null {
-  if (!isRecord(raw) || !isRecord(raw.profiles)) {
-    return null;
-  }
-  const profiles = Object.fromEntries(
-    Object.entries(raw.profiles).filter(([profileId]) => profileIds.has(profileId)),
-  );
-  if (Object.keys(profiles).length === 0) {
-    return null;
-  }
-  const next = structuredClone(raw);
-  next.profiles = profiles;
-  filterRawAuthProfileState(next, (profileId) => profileIds.has(profileId));
-  return next;
-}
-
-function collectUnresolvedLegacyOAuthSidecarProfileIds(raw: unknown): string[] {
-  if (!isRecord(raw) || !isRecord(raw.profiles)) {
-    return [];
-  }
-  const profileIds: string[] = [];
-  for (const [profileId, profile] of Object.entries(raw.profiles)) {
-    if (!isRecord(profile) || profile.type !== "oauth" || !isRecord(profile.oauthRef)) {
-      continue;
-    }
-    if (
-      readNonEmptyString(profile.oauthRef.id) &&
-      readNonEmptyString(profile.oauthRef.provider) &&
-      (!readNonEmptyString(profile.access) || !readNonEmptyString(profile.refresh))
-    ) {
-      profileIds.push(profileId);
-    }
-  }
-  return profileIds;
-}
-
 function hasImportableAuthProfileStore(store: AuthProfileStore | null): store is AuthProfileStore {
   return Boolean(store && (Object.keys(store.profiles).length > 0 || hasAuthProfileState(store)));
 }
 
-function hasLegacyAuthProfileSource(candidate: AuthProfileSqliteMigrationCandidate): boolean {
-  return (
-    fs.existsSync(candidate.authPath) ||
-    fs.existsSync(candidate.statePath) ||
-    fs.existsSync(candidate.legacyPath)
-  );
+function loadAuthProfileMigrationTargetStore(
+  agentDir: string | undefined,
+  database?: AuthProfileDatabase,
+  env: NodeJS.ProcessEnv = process.env,
+): AuthProfileStore {
+  const explicitSharedRead = agentDir === undefined && database === undefined;
+  const inspection = explicitSharedRead
+    ? inspectPersistedSharedAuthProfileStoreRaw(env)
+    : inspectPersistedAuthProfileStoreRaw(agentDir, database);
+  const store = explicitSharedRead
+    ? loadPersistedSharedAuthProfileStore(env)
+    : loadPersistedAuthProfileStore(agentDir, database ? { database } : undefined);
+  if (store) {
+    return store;
+  }
+  if (inspection.status !== "missing") {
+    throw new Error("current auth profile store is unreadable; legacy source left in place");
+  }
+  const stateInspection = explicitSharedRead
+    ? inspectPersistedSharedAuthProfileStateRaw(env)
+    : inspectPersistedAuthProfileStateRaw(agentDir, database);
+  if (stateInspection.status === "unreadable") {
+    throw new Error("current auth profile state is unreadable; legacy source left in place");
+  }
+  return {
+    version: AUTH_STORE_VERSION,
+    profiles: {},
+    ...coerceAuthProfileState(
+      explicitSharedRead
+        ? readPersistedSharedAuthProfileStateRaw(env)
+        : readPersistedAuthProfileStateRaw(agentDir, database),
+    ),
+  };
 }
 
-function backupAuthProfileJson(pathname: string, suffix: string, now: () => number): string {
-  const backupPath = `${pathname}.${suffix}.${now()}.bak`;
-  fs.copyFileSync(pathname, backupPath);
-  return backupPath;
-}
-
-function backupAndRemoveAuthProfileJson(
-  pathname: string,
-  suffix: string,
-  now: () => number,
-): string {
-  const backupPath = backupAuthProfileJson(pathname, suffix, now);
-  fs.unlinkSync(pathname);
-  return backupPath;
-}
-
-function writeJsonFile(pathname: string, value: unknown): void {
-  fs.writeFileSync(pathname, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-}
-
-/**
- * Imports legacy auth profile JSON and state files into the per-agent SQLite store.
- *
- * JSON files are backed up and removed only after import. OAuth profiles that still depend on
- * unresolved sidecar secrets are kept in JSON so the sidecar migration can run first.
- */
 export async function maybeMigrateAuthProfileJsonStoresToSqlite(params: {
   cfg: OpenClawConfig;
   prompter: Pick<DoctorPrompter, "confirmAutoFix">;
   now?: () => number;
   env?: NodeJS.ProcessEnv;
-  deps?: {
-    loadPersistedAuthProfileStore?: typeof loadPersistedAuthProfileStore;
-  };
+  openAICodexAuthProfileIdMap?: ReadonlyMap<string, string>;
 }): Promise<LegacyFlatAuthProfileRepairResult> {
   const now = params.now ?? Date.now;
   const env = params.env ?? process.env;
-  const loadMigratedStore =
-    params.deps?.loadPersistedAuthProfileStore ?? loadPersistedAuthProfileStore;
   const candidates = listAuthProfileSqliteMigrationCandidates(params.cfg, env);
-  const configStore = coerceLegacyConfigAuthProfileStore(params.cfg);
-  const detected = candidates.filter(
-    (candidate) =>
-      hasLegacyAuthProfileSource(candidate) ||
-      (configStore && isDefaultAgentCandidate(candidate, params.cfg, env)),
-  );
-  const result: LegacyFlatAuthProfileRepairResult = {
-    detected: detected.flatMap((candidate) =>
-      [
-        candidate.authPath,
-        candidate.statePath,
-        candidate.legacyPath,
-        ...(configStore && isDefaultAgentCandidate(candidate, params.cfg, env)
-          ? [candidate.authPath]
-          : []),
-      ]
-        .filter((pathname, index, entries) => entries.indexOf(pathname) === index)
-        .filter(
-          (pathname) =>
-            fs.existsSync(pathname) ||
-            (configStore &&
-              isDefaultAgentCandidate(candidate, params.cfg, env) &&
-              pathname === candidate.authPath),
-        ),
-    ),
-    changes: [],
-    warnings: [],
+  const oauthEnv = createConfigRuntimeEnv(params.cfg, env);
+  const oauthPath = resolveLegacyOAuthPath(oauthEnv);
+  const recoverableSources = new Set<string>();
+  let recoveryApproved = false;
+  const recoverCompleted = (receipt: AuthProfileMigrationSourceReceipt): boolean => {
+    const candidate = candidates.find((entry) =>
+      [entry.authPath, entry.legacyPath].includes(receipt.sourcePath),
+    );
+    if (!candidate) {
+      return false;
+    }
+    const raw = parseAuthProfileMigrationSource(receipt);
+    normalizeLegacyAuthProfileFields(raw);
+    const imported = coerceLegacyAuthProfileStore(raw) ?? coerceLegacyFlatAuthProfileStore(raw);
+    if (!imported || !Object.values(imported.profiles).some(hasUsableAuthProfileCredential)) {
+      return false;
+    }
+    const inspection = candidate.agentDir
+      ? inspectPersistedAuthProfileStoreRaw(candidate.agentDir)
+      : inspectPersistedSharedAuthProfileStoreRaw(env);
+    const rawTarget =
+      inspection.status === "missing"
+        ? { profiles: {} }
+        : inspection.status === "readable"
+          ? inspection.raw
+          : null;
+    if (!isRecord(rawTarget) || !isRecord(rawTarget.profiles)) {
+      return false;
+    }
+    const existing = rawTarget.profiles;
+    if (
+      Object.entries(imported.profiles).some(
+        ([id, credential]) =>
+          Object.hasOwn(existing, id) ||
+          ((isLegacyOpenAICodexProfileId(id) || isLegacyOpenAICodexProvider(credential.provider)) &&
+            Object.entries(existing).some(
+              ([key, entry]) =>
+                key.startsWith("openai:") ||
+                (isRecord(entry) && entry.provider === OPENAI_PROVIDER_ID),
+            )),
+      )
+    ) {
+      return false;
+    }
+    recoverableSources.add(receipt.sourcePath);
+    return recoveryApproved;
   };
+  const warnings: string[] = [];
+  const findings: HealthFinding[] = [];
+  const reportWarning = createAuthMigrationWarningRecorder(warnings, findings);
+  const migratedProfileIds = new Set<string>();
+  const blockedProfileIds = new Set<string>();
+  const resume = () => {
+    try {
+      return resumePendingAuthProfileMigrationArchives(env, recoverCompleted);
+    } catch (err) {
+      params.openAICodexAuthProfileIdMap?.forEach((_target, id) => blockedProfileIds.add(id));
+      reportWarning(
+        `Could not finalize an interrupted auth profile archive; legacy sources were left for recovery: ${String(err)}`,
+        "archive-finalization",
+        "Keep the retained sources and archives. Check the reported filesystem error and access permissions, then rerun openclaw doctor --fix to finish archival. Verify current auth separately with openclaw models status.",
+        undefined,
+        "historical",
+      );
+      return [];
+    }
+  };
+  const resumedChanges = resume();
+  const configStore = coerceLegacyConfigAuthProfileStore(params.cfg);
+  const candidateSources = (candidate: AuthProfileSqliteMigrationCandidate) =>
+    [
+      candidate.authPath,
+      candidate.statePath,
+      candidate.legacyPath,
+      ...(isDefaultAgentCandidate(candidate, params.cfg, env) ? [oauthPath] : []),
+    ].filter(
+      (pathname) =>
+        fs.existsSync(pathname) ||
+        recoverableSources.has(pathname) ||
+        (configStore &&
+          isDefaultAgentCandidate(candidate, params.cfg, env) &&
+          pathname === candidate.authPath),
+    );
+  const detected = candidates.filter((candidate) => candidateSources(candidate).length > 0);
+  const result: LegacyFlatAuthProfileRepairResult = {
+    detected: detected.flatMap(candidateSources),
+    changes: resumedChanges,
+    migratedProfileIds,
+    blockedProfileIds,
+    warnings,
+    findings,
+    aliasFindings: [],
+  };
+  if (warnings.length > 0) {
+    return result;
+  }
   if (detected.length === 0) {
     return result;
   }
 
   note(
     [
-      ...detected.map(
-        (candidate) =>
-          `- ${shortenHomePath(candidate.authPath)} / ${shortenHomePath(candidate.statePath)}`,
-      ),
-      `- ${formatCliCommand("openclaw doctor --fix")} imports legacy auth profile JSON into the per-agent SQLite database and removes the old files after backup.`,
+      ...detected.map((candidate) => {
+        const hasCredentials =
+          fs.existsSync(candidate.authPath) || fs.existsSync(candidate.legacyPath);
+        const providers = readLegacyAuthProfileProviders([
+          { kind: "auth-profiles", path: candidate.authPath },
+          ...(fs.existsSync(candidate.legacyPath)
+            ? [{ kind: "legacy-auth" as const, path: candidate.legacyPath }]
+            : []),
+        ]);
+        return `- ${shortenHomePath(candidate.authPath)} / ${shortenHomePath(candidate.statePath)}${hasCredentials ? ` (affected providers: ${providers?.join(", ") ?? "unknown; provider scope unavailable"})` : ""}`;
+      }),
+      `- ${formatCliCommand("openclaw doctor --fix")} imports legacy auth profile JSON into SQLite, verifies it, records a receipt, and archives the original bytes.`,
     ].join("\n"),
     "Auth profile SQLite migration",
   );
@@ -840,31 +500,398 @@ export async function maybeMigrateAuthProfileJsonStoresToSqlite(params: {
   if (!shouldRepair) {
     return result;
   }
+  if (recoverableSources.size > 0) {
+    recoveryApproved = true;
+    const warningCount = warnings.length;
+    result.changes.push(...resume());
+    if (warnings.length > warningCount) {
+      return result;
+    }
+  }
 
+  const requestedProfileIdMap =
+    params.openAICodexAuthProfileIdMap ??
+    collectOpenAICodexAuthProfileStoreIdMap({ cfg: params.cfg, env });
+  const repairedFields = await maybeRepairLegacyAuthProfileStores({
+    cfg: params.cfg,
+    env,
+    profileIdMap: requestedProfileIdMap,
+    renameProfileIds: false,
+  });
+  result.changes.push(...repairedFields.changes);
+  warnings.push(...repairedFields.warnings);
+  result.aliasFindings = repairedFields.findings;
+  const openAIProfileIdMap = repairedFields.profileIdMap;
+  for (const [from, to] of requestedProfileIdMap) {
+    if (openAIProfileIdMap.get(from) !== to) {
+      blockedProfileIds.add(from);
+      blockedProfileIds.add(to);
+    }
+  }
+  const sidecarPaths = listReferencedLegacyOAuthSidecarPaths(env, params.cfg);
+  const pendingSidecarArchives = new Map<string, AuthProfileMigrationSourceReceipt>();
   for (const candidate of detected) {
+    const configOwnerCandidate = isDefaultAgentCandidate(candidate, params.cfg, env);
+    const candidateProfileIds = new Set<string>();
+    let completed = false;
+    let releaseSources: (() => void) | undefined;
     try {
-      const rawStore = fs.existsSync(candidate.authPath) ? loadJsonFile(candidate.authPath) : null;
+      const candidateSourcePaths = [
+        candidate.authPath,
+        candidate.statePath,
+        candidate.legacyPath,
+        ...(configOwnerCandidate ? [oauthPath] : []),
+      ];
+      for (const pathname of candidateSourcePaths) {
+        fs.mkdirSync(path.dirname(pathname), { recursive: true });
+      }
+      releaseSources = acquireAuthProfileMigrationSourceLocks([
+        ...candidateSourcePaths,
+        ...sidecarPaths,
+      ]);
+      const targetDatabasePath = resolveMigrationTargetDatabasePath(candidate.agentDir, env);
+      const sharedStateTarget =
+        candidate.agentDir === undefined &&
+        resolveSharedAuthStoreOwnership(env).location === "state-db";
+      const transactionAgentDir =
+        sharedStateTarget || candidate.agentDir !== undefined
+          ? candidate.agentDir
+          : resolveSharedMainAuthAgentDir(env);
+      let sourceReceipts = candidateSourcePaths.filter(fs.existsSync).map((pathname) =>
+        prepareAuthProfileSourceReceipt({
+          pathname,
+          targetDatabasePath,
+          targetTable:
+            pathname === candidate.statePath
+              ? "auth_profile_state"
+              : sharedStateTarget
+                ? "auth_profile_stores"
+                : "auth_profile_store",
+          targetStoreKey: sharedStateTarget ? "shared" : "primary",
+          now,
+          env,
+        }),
+      );
+      sourceReceipts = sourceReceipts.filter((receipt) => {
+        const archivePath = archivePreviouslyMigratedAuthProfileSource(receipt);
+        if (!archivePath) {
+          return true;
+        }
+        result.changes.push(
+          `Preserved a previously migrated legacy auth source without replaying credentials (${shortenHomePath(archivePath)}).`,
+        );
+        return false;
+      });
+      assertAuthProfileMigrationSourcesUnchanged(candidateSourcePaths, sourceReceipts);
+      if (sourceReceipts.length === 0 && !configStore) {
+        continue;
+      }
+      const receiptByPath = new Map(
+        sourceReceipts.map((receipt) => [receipt.sourcePath, receipt] as const),
+      );
+      const rawStore = parseAuthProfileMigrationSource(
+        receiptByPath.get(path.resolve(candidate.authPath)),
+      );
+      const sidecarReceipts = prepareLegacyOAuthSidecarImport({
+        rawStore,
+        env,
+        oauthEnv,
+        targetDatabasePath,
+        targetStoreKey: sharedStateTarget ? "shared" : "primary",
+        now,
+      });
+      const importedAliasProfileIds = new Set(
+        isRecord(rawStore) && isRecord(rawStore.profiles) ? Object.keys(rawStore.profiles) : [],
+      );
+      const rawState = parseAuthProfileMigrationSource(
+        receiptByPath.get(path.resolve(candidate.statePath)),
+      );
+      for (const id of [
+        ...importedAliasProfileIds,
+        ...collectRawAuthRotationProfileIds(rawStore),
+        ...collectRawAuthRotationProfileIds(rawState),
+        ...(configOwnerCandidate && configStore ? Object.keys(configStore.profiles) : []),
+      ]) {
+        candidateProfileIds.add(id);
+      }
+      const openAIProviderRepair = canonicalizeLegacyAuthStore(
+        rawStore,
+        rawState,
+        openAIProfileIdMap,
+      );
       const unresolvedSidecarProfileIds = new Set(
         collectUnresolvedLegacyOAuthSidecarProfileIds(rawStore),
       );
-      const unresolvedSidecarRawStore =
+      const unresolvedSidecarWarning =
         unresolvedSidecarProfileIds.size > 0
-          ? pickRawAuthProfileIds(rawStore, unresolvedSidecarProfileIds)
-          : null;
-      if (unresolvedSidecarProfileIds.size > 0) {
-        // Sidecar-backed OAuth entries cannot move into SQLite until their secret material exists.
-        pruneRawAuthProfileIds(rawStore, unresolvedSidecarProfileIds);
-        result.warnings.push(
-          `Left ${unresolvedSidecarProfileIds.size} legacy OAuth sidecar profile${unresolvedSidecarProfileIds.size === 1 ? "" : "s"} in ${shortenHomePath(candidate.authPath)}; rerun ${formatCliCommand("openclaw doctor --fix")} after sidecar migration or re-authenticate those profiles.`,
-        );
+          ? `Migrated ${unresolvedSidecarProfileIds.size} legacy OAuth sidecar profile${unresolvedSidecarProfileIds.size === 1 ? "" : "s"} from ${shortenHomePath(candidate.authPath)} into SQLite as configured-unavailable without credentials (archives: ${[...sourceReceipts, ...sidecarReceipts].map((receipt) => shortenHomePath(receipt.archivePath)).join(", ")}). Doctor could not recover credentials using the historical key files (${resolveLegacyOAuthSecretKeyFiles(
+              oauthEnv,
+            )
+              .map((filePath) => shortenHomePath(filePath))
+              .join(
+                ", ",
+              )}) or macOS Keychain. The archives preserve the original material; sign in again with ${formatCliCommand("openclaw models auth login --provider openai")}.`
+          : undefined;
+      const rawProfiles =
+        isRecord(rawStore) && isRecord(rawStore.profiles) ? rawStore.profiles : undefined;
+      const awsSdkMarkers = rawProfiles ? readAwsSdkAuthProfileMarkers(candidate) : null;
+      if (rawProfiles && awsSdkMarkers) {
+        for (const { profileId } of awsSdkMarkers) {
+          delete rawProfiles[profileId];
+        }
       }
-      const awsSdkMarkerStore =
-        isRecord(rawStore) && isRecord(rawStore.profiles)
-          ? resolveAwsSdkAuthProfileMarkerStore(candidate)
-          : null;
-      if (awsSdkMarkerStore && isRecord(rawStore)) {
+      const canonicalizedSecretRefs = normalizeLegacyAuthProfileFields(rawStore);
+      const maybeCanonicalStore =
+        coerceLegacyAuthProfileStore(rawStore) ??
+        coerceLegacyFlatAuthProfileStore(rawStore) ??
+        null;
+      const canonicalStore = hasImportableAuthProfileStore(maybeCanonicalStore)
+        ? maybeCanonicalStore
+        : null;
+      const configCanonicalStore =
+        configStore && configOwnerCandidate ? structuredClone(configStore) : null;
+      if (configCanonicalStore) {
+        Object.keys(configCanonicalStore.profiles).forEach((id) => importedAliasProfileIds.add(id));
+        canonicalizeLegacyAuthStore(configCanonicalStore, null, openAIProfileIdMap);
+      }
+      const oauthSource = receiptByPath.get(path.resolve(oauthPath));
+      const { store: oldOAuthStore, rejectedEntries: rejectedOAuthEntries } = parseLegacyOAuthFile(
+        oauthSource ? parseAuthProfileMigrationSource(oauthSource) : undefined,
+      );
+      const legacyStore = {
+        ...oldOAuthStore,
+        ...coerceLegacyAuthStore(
+          parseAuthProfileMigrationSource(receiptByPath.get(path.resolve(candidate.legacyPath))),
+        ),
+      };
+      const hasLegacyStore = Object.keys(legacyStore).length > 0;
+      const state = coerceAuthProfileState(rawState);
+      if (
+        !canonicalStore &&
+        !configCanonicalStore &&
+        !hasLegacyStore &&
+        !hasAuthProfileState(state) &&
+        !awsSdkMarkers
+      ) {
+        if (sourceReceipts.length > 0) {
+          const archived = sourceReceipts.map((receipt) => {
+            finalizeAuthProfileMigrationSource(receipt, "archived-unparsed");
+            return receipt.archivePath;
+          });
+          reportWarning(
+            unresolvedSidecarWarning ??
+              `Archived unparseable auth profile input without import for ${shortenHomePath(candidate.authPath)} (${archived.map(shortenHomePath).join(", ")}).`,
+            unresolvedSidecarWarning ? "missing-oauth-sidecar" : "archived-unparsed",
+            unresolvedSidecarWarning
+              ? "Run openclaw models status to identify the unavailable profiles, then openclaw models auth login --provider <provider-id> for their configured providers. Keep the archived sources."
+              : "Keep the listed archives. Compare openclaw models status with your expected accounts; if credentials are missing, inspect the archive for manual recovery or sign in with openclaw models auth login --provider <provider-id>.",
+            candidate.authPath,
+            unresolvedSidecarWarning ? "fix-now" : "historical",
+          );
+          continue;
+        }
+        reportWarning(
+          `Left auth profile JSON in place for ${shortenHomePath(candidate.authPath)} because no importable auth profiles or state were found.`,
+          "unimportable-source",
+          "Inspect the retained source and compare openclaw models status with the accounts you expect. If credentials are unavailable, use openclaw models auth login --provider <provider-id>; keep the source for manual recovery.",
+          candidate.authPath,
+          "recommended",
+        );
+        continue;
+      }
+
+      const existing = loadAuthProfileMigrationTargetStore(candidate.agentDir, undefined, env);
+      const existingProfileIds = new Set(Object.keys(existing.profiles));
+      const existingState = coerceAuthProfileState(existing);
+      let next: AuthProfileStore = { ...existing };
+      let verifiedStore = existing;
+      const importedProfileIds = new Set<string>();
+      const legacyAsStore: AuthProfileStore = { version: AUTH_STORE_VERSION, profiles: {} };
+      if (hasLegacyStore) {
+        applyLegacyAuthStore(legacyAsStore, legacyStore);
+        Object.keys(legacyAsStore.profiles).forEach((id) => importedAliasProfileIds.add(id));
+        Object.keys(legacyAsStore.profiles).forEach((id) => candidateProfileIds.add(id));
+        canonicalizeLegacyAuthStore(legacyAsStore, null, openAIProfileIdMap);
+      }
+      for (const imported of [legacyAsStore, canonicalStore, configCanonicalStore]) {
+        if (!imported) {
+          continue;
+        }
+        Object.keys(imported.profiles).forEach((id) => importedProfileIds.add(id));
+        const fromConfig = imported === configCanonicalStore;
+        next = mergeImportedAuthProfiles({
+          store: next,
+          profiles: imported.profiles,
+          existingProfileIds: fromConfig ? new Set(Object.keys(next.profiles)) : existingProfileIds,
+          replaceExistingWithoutCredential: fromConfig,
+        });
+        if (imported === canonicalStore) {
+          next.version = Math.max(next.version, imported.version);
+          next = mergeImportedAuthProfileState({
+            store: next,
+            state: coerceAuthProfileState(imported),
+            existingState,
+          });
+        }
+      }
+      if (hasAuthProfileState(state)) {
+        next = mergeImportedAuthProfileState({ store: next, state, existingState });
+      }
+
+      if (canonicalStore || configCanonicalStore || hasLegacyStore || hasAuthProfileState(state)) {
+        const stateProfileIds = [state, canonicalStore, configCanonicalStore].flatMap((store) =>
+          store ? collectAuthProfileStateProfileIds(coerceAuthProfileState(store)) : [],
+        );
+        try {
+          assertAuthProfileMigrationSourcesUnchanged(candidateSourcePaths, [
+            ...sourceReceipts,
+            ...sidecarReceipts,
+          ]);
+          const aliasReceiptSha256 = recordAuthAliasMigration({
+            profileIdMap: openAIProfileIdMap,
+            stores: [{ databasePath: targetDatabasePath, store: existing, migratedStore: next }],
+            importedProfileIds: importedAliasProfileIds,
+            sources: sourceReceipts
+              .filter((receipt) => receipt.sourcePath !== path.resolve(candidate.statePath))
+              .map((receipt) => ({ path: receipt.sourcePath, sha256: receipt.sourceSha256 })),
+            env,
+          });
+          verifiedStore = runWithAuthAliasMigrationReceipt(aliasReceiptSha256, env, () =>
+            runAuthProfileWriteTransaction(
+              transactionAgentDir,
+              (database, owner) => {
+                const authoritative = loadAuthProfileMigrationTargetStore(
+                  candidate.agentDir,
+                  database,
+                );
+                if (!isDeepStrictEqual(authoritative, existing)) {
+                  throw new Error("current auth profile store changed during legacy migration");
+                }
+                saveAuthProfileStoreWithPreparedOwner(
+                  next,
+                  candidate.agentDir,
+                  {
+                    filterExternalAuthProfiles: false,
+                    preserveStateProfileIds: stateProfileIds,
+                    syncExternalCli: false,
+                  },
+                  database,
+                  owner,
+                );
+                const loaded = loadPersistedAuthProfileStore(candidate.agentDir, { database });
+                const isMainStore =
+                  resolveMigrationTargetDatabasePath(candidate.agentDir, env) ===
+                  resolveSharedAuthStorePath(env);
+                const persistedStores = {
+                  isMainStore,
+                  localStore: loaded,
+                  mainStore: isMainStore ? loaded : loadPersistedSharedAuthProfileStore(env),
+                };
+                const verifiableProfileIds = new Set(
+                  [...importedProfileIds].filter((profileId) => {
+                    const credential = next.profiles[profileId];
+                    return !(
+                      credential !== undefined &&
+                      !loaded?.profiles[profileId] &&
+                      isInheritedMainOAuthCredentialFromStores({
+                        profileId,
+                        credential,
+                        persistedStores,
+                      })
+                    );
+                  }),
+                );
+                const verificationFailure = formatMissingAuthProfileSqliteVerification({
+                  expected: next,
+                  importedProfileIds: verifiableProfileIds,
+                  loaded,
+                });
+                const mismatchedCredential = [...verifiableProfileIds].some((profileId) => {
+                  if (existingProfileIds.has(profileId)) {
+                    return false;
+                  }
+                  return !isDeepStrictEqual(loaded?.profiles[profileId], next.profiles[profileId]);
+                });
+                if (verificationFailure || mismatchedCredential || !loaded) {
+                  throw new AuthProfileMigrationVerificationError(verificationFailure);
+                }
+                return loaded;
+              },
+              { env },
+            ),
+          );
+        } catch (error) {
+          if (!(error instanceof AuthProfileMigrationVerificationError)) {
+            throw error;
+          }
+          reportWarning(
+            `Left auth profile JSON in place for ${shortenHomePath(candidate.authPath)} because SQLite verification failed${error.detail ? ` (${error.detail})` : ""}.`,
+            "verification-failed",
+            "Keep the original JSON and recovery copy. Inspect the reported SQLite verification error and filesystem permissions; rerun openclaw doctor --fix after correcting the cause. Do not delete the credential database.",
+            candidate.authPath,
+          );
+          continue;
+        }
+      }
+
+      const expectedProfileSha256 = Object.fromEntries(
+        [...importedProfileIds].flatMap((profileId) => {
+          const profileValue = verifiedStore.profiles[profileId];
+          return profileValue
+            ? [[profileId, digestAuthProfileMigrationValue(profileValue)] as const]
+            : [];
+        }),
+      );
+      const expectedStateSha256 = digestAuthProfileMigrationValue(
+        candidate.agentDir
+          ? readPersistedAuthProfileStateRaw(candidate.agentDir)
+          : readPersistedSharedAuthProfileStateRaw(env),
+      );
+      const canonicalSourceCarriesState = canonicalStore
+        ? hasAuthProfileState(coerceAuthProfileState(canonicalStore))
+        : false;
+      for (const receipt of sourceReceipts) {
+        if (receipt.targetTable !== "auth_profile_state") {
+          receipt.expectedProfileSha256 = expectedProfileSha256;
+        }
+        if (
+          receipt.targetTable === "auth_profile_state" ||
+          (receipt.sourcePath === candidate.authPath && canonicalSourceCarriesState)
+        ) {
+          receipt.expectedStateSha256 = expectedStateSha256;
+        }
+      }
+      assertAuthProfileMigrationSourcesUnchanged(candidateSourcePaths, [
+        ...sourceReceipts,
+        ...sidecarReceipts,
+      ]);
+      for (const receipt of sidecarReceipts) {
+        receipt.expectedProfileSha256 = expectedProfileSha256;
+        pendingSidecarArchives.set(receipt.sourcePath, receipt);
+      }
+      const archives = sourceReceipts.map((receipt) => {
+        finalizeAuthProfileMigrationSource(receipt, "completed");
+        return receipt.archivePath;
+      });
+      for (const id of [
+        ...importedAliasProfileIds,
+        ...importedProfileIds,
+        ...collectAuthProfileStateProfileIds(state),
+        ...collectAuthProfileStateProfileIds(coerceAuthProfileState(canonicalStore)),
+        ...collectAuthProfileStateProfileIds(coerceAuthProfileState(configCanonicalStore)),
+      ]) {
+        migratedProfileIds.add(id);
+      }
+      if (
+        configStore &&
+        configOwnerCandidate &&
+        stripImportedConfigAuthProfileCredentials(params.cfg, configStore)
+      ) {
+        result.configChanged = true;
+      }
+      if (awsSdkMarkers) {
         const configProfiles = ensureConfigAuthProfiles(params.cfg);
-        for (const marker of awsSdkMarkerStore.profiles) {
+        for (const marker of awsSdkMarkers) {
           configProfiles[marker.profileId] = {
             provider: marker.provider,
             mode: "aws-sdk",
@@ -872,213 +899,81 @@ export async function maybeMigrateAuthProfileJsonStoresToSqlite(params: {
             ...(marker.displayName ? { displayName: marker.displayName } : {}),
           };
         }
-        removeAwsSdkProfileMarkers(
-          rawStore,
-          awsSdkMarkerStore.profiles.map((profile) => profile.profileId),
-        );
         result.configChanged = true;
       }
-      normalizeLegacyApiKeyAliasesForImport(rawStore);
-      const maybeCanonicalStore =
-        coercePersistedAuthProfileStore(rawStore) ??
-        coerceLegacyFlatAuthProfileStore(rawStore) ??
-        null;
-      const canonicalStore = hasImportableAuthProfileStore(maybeCanonicalStore)
-        ? maybeCanonicalStore
-        : null;
-      const configCanonicalStore =
-        configStore && isDefaultAgentCandidate(candidate, params.cfg, env) ? configStore : null;
-      const legacyStore = loadLegacyAuthProfileStore(candidate.agentDir);
-      const rawState = fs.existsSync(candidate.statePath)
-        ? loadJsonFile(candidate.statePath)
-        : null;
-      const state = coerceAuthProfileState(rawState);
-      if (
-        !canonicalStore &&
-        !configCanonicalStore &&
-        !legacyStore &&
-        !hasAuthProfileState(state) &&
-        !awsSdkMarkerStore
-      ) {
-        result.warnings.push(
-          `Left auth profile JSON in place for ${shortenHomePath(candidate.authPath)} because no importable auth profiles or state were found.`,
-        );
-        continue;
-      }
-
-      const existing = loadMigratedStore(candidate.agentDir) ?? {
-        version: AUTH_STORE_VERSION,
-        profiles: {},
-      };
-      const existingProfileIds = new Set(Object.keys(existing.profiles));
-      const existingState = coerceAuthProfileState(existing);
-      let next: AuthProfileStore = { ...existing };
-      const importedProfileIds = new Set<string>();
-      if (legacyStore) {
-        const legacyAsStore: AuthProfileStore = { version: AUTH_STORE_VERSION, profiles: {} };
-        applyLegacyAuthStore(legacyAsStore, legacyStore);
-        for (const profileId of Object.keys(legacyAsStore.profiles)) {
-          importedProfileIds.add(profileId);
-        }
-        next = mergeImportedAuthProfiles({
-          store: next,
-          profiles: legacyAsStore.profiles,
-          existingProfileIds,
-        });
-      }
-      if (canonicalStore) {
-        for (const profileId of Object.keys(canonicalStore.profiles)) {
-          importedProfileIds.add(profileId);
-        }
-        next = {
-          ...next,
-          version: Math.max(next.version, canonicalStore.version),
-        };
-        next = mergeImportedAuthProfiles({
-          store: next,
-          profiles: canonicalStore.profiles,
-          existingProfileIds,
-        });
-        next = mergeImportedAuthProfileState({
-          store: next,
-          state: coerceAuthProfileState(canonicalStore),
-          existingState,
-        });
-      }
-      if (configCanonicalStore) {
-        for (const profileId of Object.keys(configCanonicalStore.profiles)) {
-          importedProfileIds.add(profileId);
-        }
-        // Config imports fill missing SQLite credentials only; when both exist,
-        // the canonical per-agent SQLite store wins over legacy config secrets.
-        next = mergeImportedAuthProfiles({
-          store: next,
-          profiles: configCanonicalStore.profiles,
-          existingProfileIds: new Set(Object.keys(next.profiles)),
-          replaceExistingWithoutCredential: true,
-        });
-      }
-      if (hasAuthProfileState(state)) {
-        next = mergeImportedAuthProfileState({ store: next, state, existingState });
-      }
-
-      if (canonicalStore || configCanonicalStore || legacyStore || hasAuthProfileState(state)) {
-        const stateProfileIds = [
-          ...collectAuthProfileStateProfileIds(state),
-          ...(canonicalStore
-            ? collectAuthProfileStateProfileIds(coerceAuthProfileState(canonicalStore))
-            : []),
-          ...(configCanonicalStore
-            ? collectAuthProfileStateProfileIds(coerceAuthProfileState(configCanonicalStore))
-            : []),
-        ];
-        saveAuthProfileStore(next, candidate.agentDir, {
-          filterExternalAuthProfiles: false,
-          // Imported order/usage state may mention externally-backed profiles not in this store.
-          preserveStateProfileIds: stateProfileIds,
-          syncExternalCli: false,
-        });
-        const verificationFailure = formatMissingAuthProfileSqliteVerification({
-          expected: next,
-          importedProfileIds,
-          loaded: loadMigratedStore(candidate.agentDir),
-        });
-        if (verificationFailure) {
-          result.warnings.push(
-            `Left auth profile JSON in place for ${shortenHomePath(candidate.authPath)} because SQLite verification did not find ${verificationFailure}.`,
-          );
-          continue;
-        }
-        if (
-          configCanonicalStore &&
-          stripImportedConfigAuthProfileCredentials(params.cfg, configCanonicalStore)
-        ) {
-          result.configChanged = true;
-        }
-      }
-
-      const backups: string[] = [];
-      if (fs.existsSync(candidate.authPath)) {
-        if (unresolvedSidecarRawStore) {
-          backups.push(backupAuthProfileJson(candidate.authPath, "sqlite-import", now));
-          writeJsonFile(candidate.authPath, unresolvedSidecarRawStore);
-        } else {
-          backups.push(backupAndRemoveAuthProfileJson(candidate.authPath, "sqlite-import", now));
-        }
-      }
-      if (fs.existsSync(candidate.statePath)) {
-        backups.push(backupAndRemoveAuthProfileJson(candidate.statePath, "sqlite-import", now));
-      }
-      if (fs.existsSync(candidate.legacyPath)) {
-        backups.push(backupAndRemoveAuthProfileJson(candidate.legacyPath, "sqlite-import", now));
-      }
-      const backupText =
-        backups.length > 0
-          ? `backup${backups.length === 1 ? "" : "s"}: ${backups.map(shortenHomePath).join(", ")}`
+      const archiveText =
+        archives.length > 0
+          ? `archive${archives.length === 1 ? "" : "s"}: ${archives.map(shortenHomePath).join(", ")}`
           : "no legacy JSON backup needed";
       result.changes.push(
-        `Migrated auth profile JSON for ${shortenHomePath(candidate.authPath)} into SQLite (${backupText}).`,
+        `Migrated auth profile JSON for ${shortenHomePath(candidate.authPath)} into SQLite (${archiveText}).`,
       );
-      if (awsSdkMarkerStore) {
+      if (canonicalizedSecretRefs > 0) {
+        result.changes.push(
+          `Canonicalized ${canonicalizedSecretRefs} auth SecretRef(s) to source/provider/id; unsupported fields are preserved in the verified source archives (${archiveText}).`,
+        );
+      }
+      completed = true;
+      if (rejectedOAuthEntries > 0) {
+        const oauthArchive = receiptByPath.get(path.resolve(oauthPath))?.archivePath;
+        result.warnings.push(
+          `Could not import ${rejectedOAuthEntries} legacy OAuth credential entries; original bytes are preserved in ${shortenHomePath(oauthArchive ?? oauthPath)}. Restore that archive to ${shortenHomePath(oauthPath)}, correct the entries, and rerun ${formatCliCommand("openclaw doctor --fix")}; alternatively re-authenticate with ${formatCliCommand("openclaw models auth login --provider <provider>")}.`,
+        );
+      }
+      if (unresolvedSidecarWarning) {
+        reportWarning(
+          unresolvedSidecarWarning,
+          "missing-oauth-sidecar",
+          "Run openclaw models status to identify the unavailable profiles, then openclaw models auth login --provider <provider-id> for their configured providers. Keep the archived sources.",
+          candidate.authPath,
+        );
+      }
+      if (openAIProviderRepair !== null) {
+        result.changes.push(
+          `Migrated retired auth profile identifiers in ${shortenHomePath(candidate.authPath)}.`,
+        );
+      }
+      if (awsSdkMarkers) {
         result.changes.push(
           `Moved aws-sdk profile metadata from ${shortenHomePath(candidate.authPath)} to auth.profiles before removing the legacy auth profile JSON.`,
         );
       }
     } catch (err) {
-      result.warnings.push(
+      if (candidateProfileIds.size === 0) {
+        openAIProfileIdMap.forEach((_target, id) => blockedProfileIds.add(id));
+      }
+      reportWarning(
         `Failed to migrate auth profile JSON for ${shortenHomePath(candidate.authPath)}: ${String(err)}`,
+        "import-failed",
+        `Preserve the source and recovery copy. Restore valid UTF-8 JSON from a verified backup if unreadable; otherwise correct the reported source or database access error, then rerun ${formatCliCommand("openclaw doctor --fix")}. Use openclaw models status to identify credentials still requiring login.`,
+        candidate.authPath,
       );
+    } finally {
+      if (!completed) {
+        candidateProfileIds.forEach((id) => blockedProfileIds.add(id));
+      }
+      releaseSources?.();
     }
   }
+  const sidecarArchives = finalizeLegacyOAuthSidecarImports({
+    cfg: params.cfg,
+    env,
+    receipts: pendingSidecarArchives.values(),
+  });
+  result.changes.push(...sidecarArchives.changes);
+  result.warnings.push(...sidecarArchives.warnings);
   clearRuntimeAuthProfileStoreSnapshots();
-  if (result.changes.length > 0) {
-    note(result.changes.map((change) => `- ${change}`).join("\n"), "Doctor changes");
-  }
-  if (result.warnings.length > 0) {
-    note(result.warnings.map((warning) => `- ${warning}`).join("\n"), "Doctor warnings");
-  }
+  clearAuthProfileMigrationDiagnostics();
   return result;
 }
 
-function resolveLegacyFlatStore(
+function readAwsSdkAuthProfileMarkers(
   candidate: AuthProfileRepairCandidate,
-): LegacyFlatAuthProfileStore | null {
+): AwsSdkProfileMarker[] | null {
   if (!fs.existsSync(candidate.authPath)) {
     return null;
   }
-  const raw = loadJsonFile(candidate.authPath);
-  if (!raw || typeof raw !== "object" || "profiles" in raw) {
-    return null;
-  }
-  const store = coerceLegacyFlatAuthProfileStore(raw);
-  if (!store || Object.keys(store.profiles).length === 0) {
-    return null;
-  }
-  return {
-    ...candidate,
-    store,
-  };
-}
-
-function backupAuthProfileStore(authPath: string, now: () => number): string {
-  const backupPath = `${authPath}.legacy-flat.${now()}.bak`;
-  fs.copyFileSync(authPath, backupPath);
-  return backupPath;
-}
-
-function backupAwsSdkProfileMarkerStore(authPath: string, now: () => number): string {
-  const backupPath = `${authPath}.aws-sdk-profile.${now()}.bak`;
-  fs.copyFileSync(authPath, backupPath);
-  return backupPath;
-}
-
-function resolveAwsSdkAuthProfileMarkerStore(
-  candidate: AuthProfileRepairCandidate,
-): AwsSdkAuthProfileMarkerStore | null {
-  if (!fs.existsSync(candidate.authPath)) {
-    return null;
-  }
-  const raw = loadJsonFile(candidate.authPath);
+  const raw = loadJsonFileThroughSymlink(candidate.authPath);
   if (!isRecord(raw) || !isRecord(raw.profiles)) {
     return null;
   }
@@ -1091,7 +986,7 @@ function resolveAwsSdkAuthProfileMarkerStore(
     if (mode !== "aws-sdk") {
       continue;
     }
-    const provider = readNonEmptyString(value.provider) ?? extractProviderFromProfileId(profileId);
+    const provider = readNonEmptyString(value.provider) ?? extractProviderPrefix(profileId, ":");
     if (!provider || !isSafeLegacyProviderKey(provider)) {
       continue;
     }
@@ -1104,508 +999,55 @@ function resolveAwsSdkAuthProfileMarkerStore(
         : {}),
     });
   }
-  return markers.length > 0
-    ? {
-        ...candidate,
-        raw,
-        profiles: markers,
-      }
-    : null;
+  return markers.length > 0 ? markers : null;
 }
-
-function ensureConfigAuthProfiles(config: OpenClawConfig): Record<string, AuthProfileConfig> {
-  const root = config as Record<string, unknown>;
-  const auth = isRecord(root.auth) ? root.auth : {};
-  if (root.auth !== auth) {
-    root.auth = auth;
-  }
-  if (!isRecord(auth.profiles)) {
-    auth.profiles = {};
-  }
-  return auth.profiles as Record<string, AuthProfileConfig>;
-}
-
-function removeAwsSdkProfileMarkers(raw: Record<string, unknown>, profileIds: string[]): void {
-  if (!isRecord(raw.profiles)) {
-    return;
-  }
-  for (const profileId of profileIds) {
-    delete raw.profiles[profileId];
-  }
-}
-
-/**
- * Rewrites pre-versioned flat auth profile JSON into canonical profile stores.
- *
- * Also lifts aws-sdk profile markers into config because those entries are routing metadata, not
- * credentials, and the runtime no longer treats them as stored secrets.
- */
-export async function maybeRepairLegacyFlatAuthProfileStores(params: {
-  cfg: OpenClawConfig;
-  prompter: DoctorPrompter;
-  now?: () => number;
-  env?: NodeJS.ProcessEnv;
-}): Promise<LegacyFlatAuthProfileRepairResult> {
-  const now = params.now ?? Date.now;
-  const env = params.env ?? process.env;
-  const legacyStores = listAuthProfileRepairCandidates(params.cfg, env)
-    .map(resolveLegacyFlatStore)
-    .filter((entry): entry is LegacyFlatAuthProfileStore => entry !== null);
-  const awsSdkMarkerStores = listAuthProfileRepairCandidates(params.cfg, env)
-    .map(resolveAwsSdkAuthProfileMarkerStore)
-    .filter((entry): entry is AwsSdkAuthProfileMarkerStore => entry !== null);
-
-  const result: LegacyFlatAuthProfileRepairResult = {
-    detected: [
-      ...legacyStores.map((entry) => entry.authPath),
-      ...awsSdkMarkerStores.map((entry) => entry.authPath),
-    ],
-    changes: [],
-    warnings: [],
-  };
-  if (legacyStores.length === 0 && awsSdkMarkerStores.length === 0) {
-    return result;
-  }
-
-  const noteLines = [
-    ...legacyStores.map(
-      (entry) => `- ${shortenHomePath(entry.authPath)} uses the legacy flat auth profile format.`,
-    ),
-    ...awsSdkMarkerStores.map(
-      (entry) =>
-        `- ${shortenHomePath(entry.authPath)} contains aws-sdk profile markers that belong in openclaw.json auth.profiles.`,
-    ),
-  ];
-  if (legacyStores.length > 0) {
-    noteLines.push(
-      `- The gateway expects the canonical version/profiles store; ${formatCliCommand("openclaw doctor --fix")} rewrites this legacy shape with a backup.`,
-    );
-  }
-  if (awsSdkMarkerStores.length > 0) {
-    noteLines.push(
-      `- AWS SDK profile markers are routing metadata, not stored credentials; ${formatCliCommand("openclaw doctor --fix")} moves them to config with a backup.`,
-    );
-  }
-  note(noteLines.join("\n"), "Auth profiles");
-
-  const shouldRepair = await params.prompter.confirmAutoFix({
-    message: "Repair legacy auth-profiles.json files now?",
-    initialValue: true,
-  });
-  if (!shouldRepair) {
-    return result;
-  }
-
-  for (const entry of legacyStores) {
-    try {
-      const backupPath = backupAuthProfileStore(entry.authPath, now);
-      saveAuthProfileStore(entry.store, entry.agentDir, { syncExternalCli: false });
-      fs.unlinkSync(entry.authPath);
-      result.changes.push(
-        `Migrated ${shortenHomePath(entry.authPath)} to the SQLite auth profile store (backup: ${shortenHomePath(backupPath)}).`,
-      );
-    } catch (err) {
-      result.warnings.push(`Failed to rewrite ${shortenHomePath(entry.authPath)}: ${String(err)}`);
-    }
-  }
-  for (const entry of awsSdkMarkerStores) {
-    try {
-      const backupPath = backupAwsSdkProfileMarkerStore(entry.authPath, now);
-      const configProfiles = ensureConfigAuthProfiles(params.cfg);
-      for (const marker of entry.profiles) {
-        configProfiles[marker.profileId] = {
-          provider: marker.provider,
-          mode: "aws-sdk",
-          ...(marker.email ? { email: marker.email } : {}),
-          ...(marker.displayName ? { displayName: marker.displayName } : {}),
-        };
-      }
-      removeAwsSdkProfileMarkers(
-        entry.raw,
-        entry.profiles.map((profile) => profile.profileId),
-      );
-      fs.writeFileSync(entry.authPath, `${JSON.stringify(entry.raw, null, 2)}\n`);
-      result.changes.push(
-        `Moved aws-sdk profile metadata from ${shortenHomePath(entry.authPath)} to auth.profiles (backup: ${shortenHomePath(backupPath)}).`,
-      );
-    } catch (err) {
-      result.warnings.push(
-        `Failed to migrate aws-sdk profile markers from ${shortenHomePath(entry.authPath)}: ${String(err)}`,
-      );
-    }
-  }
-  clearRuntimeAuthProfileStoreSnapshots();
-  if (result.changes.length > 0) {
-    note(result.changes.map((change) => `- ${change}`).join("\n"), "Doctor changes");
-  }
-  if (result.warnings.length > 0) {
-    note(result.warnings.map((warning) => `- ${warning}`).join("\n"), "Doctor warnings");
-  }
-  return result;
-}
-
-type CanonicalApiKeyAliasRepair = {
-  authPath: string;
-  raw: Record<string, unknown>;
-  profileIds: string[];
-};
-
-function resolveCanonicalApiKeyAliasRepair(
-  candidate: AuthProfileRepairCandidate,
-): CanonicalApiKeyAliasRepair | null {
-  if (!fs.existsSync(candidate.authPath)) {
-    return null;
-  }
-  const raw = loadJsonFile(candidate.authPath);
-  if (!isRecord(raw) || !isRecord(raw.profiles)) {
-    return null;
-  }
-  const profileIds: string[] = [];
-  for (const [profileId, value] of Object.entries(raw.profiles)) {
-    if (!isRecord(value)) {
-      continue;
-    }
-    const type = readNonEmptyString(value.type) ?? readNonEmptyString(value.mode);
-    const hasApiKeyField =
-      readNonEmptyString(value["api_key"]) !== undefined ||
-      coerceSecretRef(value["api_key"]) !== null;
-    const hasCanonicalKey =
-      readNonEmptyString(value.key) !== undefined || coerceSecretRef(value.key) !== null;
-    const hasCanonicalKeyRef = coerceSecretRef(value.keyRef) !== null;
-    if (type === "api_key" && hasApiKeyField && !hasCanonicalKey && !hasCanonicalKeyRef) {
-      profileIds.push(profileId);
-    }
-  }
-  return profileIds.length > 0 ? { authPath: candidate.authPath, raw, profileIds } : null;
-}
-
-function backupCanonicalApiKeyAlias(authPath: string, now: () => number): string {
-  const backupPath = `${authPath}.api-key-alias.${now()}.bak`;
-  fs.copyFileSync(authPath, backupPath);
-  return backupPath;
-}
-
-/**
- * Repairs auth profile JSON that used the historical "api_key" credential field.
- *
- * Runtime parsing reads "key" or "keyRef"; doctor preserves the original file as a backup before
- * moving the alias into the canonical key slot.
- */
-export async function maybeRepairCanonicalApiKeyFieldAlias(params: {
-  cfg: OpenClawConfig;
-  prompter: DoctorPrompter;
-  now?: () => number;
-  env?: NodeJS.ProcessEnv;
-}): Promise<LegacyFlatAuthProfileRepairResult> {
-  const now = params.now ?? Date.now;
-  const env = params.env ?? process.env;
-  const repairs = listAuthProfileRepairCandidates(params.cfg, env)
-    .map(resolveCanonicalApiKeyAliasRepair)
-    .filter((entry): entry is CanonicalApiKeyAliasRepair => entry !== null);
-
-  const result: LegacyFlatAuthProfileRepairResult = {
-    detected: repairs.map((entry) => entry.authPath),
-    changes: [],
-    warnings: [],
-  };
-  if (repairs.length === 0) {
-    return result;
-  }
-
-  const noteLines = repairs.map(
-    (entry) =>
-      `- ${shortenHomePath(entry.authPath)} has ${entry.profileIds.length} profile(s) using the non-canonical "api_key" field; the canonical field is "key".`,
-  );
-  noteLines.push(
-    `- Runtime auth parsing only reads canonical "key" and "keyRef" fields, so these profiles are silently skipped; ${formatCliCommand("openclaw doctor --fix")} rewrites "api_key" to "key" with a backup.`,
-  );
-  note(noteLines.join("\n"), "Auth profiles");
-
-  const shouldRepair = await params.prompter.confirmAutoFix({
-    message: 'Rewrite non-canonical "api_key" fields to "key" now?',
-    initialValue: true,
-  });
-  if (!shouldRepair) {
-    return result;
-  }
-
-  for (const entry of repairs) {
-    try {
-      const backupPath = backupCanonicalApiKeyAlias(entry.authPath, now);
-      const profiles = entry.raw.profiles as Record<string, Record<string, unknown>>;
-      for (const profileId of entry.profileIds) {
-        const profile = profiles[profileId];
-        if (!isRecord(profile)) {
-          continue;
-        }
-        profile.key = profile["api_key"];
-        delete profile["api_key"];
-      }
-      fs.writeFileSync(entry.authPath, `${JSON.stringify(entry.raw, null, 2)}\n`);
-      result.changes.push(
-        `Rewrote ${entry.profileIds.length} "api_key" field(s) to "key" in ${shortenHomePath(entry.authPath)} (backup: ${shortenHomePath(backupPath)}).`,
-      );
-    } catch (err) {
-      result.warnings.push(
-        `Failed to rewrite "api_key" fields in ${shortenHomePath(entry.authPath)}: ${String(err)}`,
-      );
-    }
-  }
-  clearRuntimeAuthProfileStoreSnapshots();
-  if (result.changes.length > 0) {
-    note(result.changes.map((change) => `- ${change}`).join("\n"), "Doctor changes");
-  }
-  if (result.warnings.length > 0) {
-    note(result.warnings.map((warning) => `- ${warning}`).join("\n"), "Doctor warnings");
-  }
-  return result;
-}
-
-const LEGACY_OPENAI_CODEX_PROVIDER_ID = "openai-codex";
-const OPENAI_PROVIDER_ID = "openai";
-
-function isLegacyOpenAICodexProvider(value: unknown): boolean {
-  return (
-    typeof value === "string" && value.trim().toLowerCase() === LEGACY_OPENAI_CODEX_PROVIDER_ID
-  );
-}
-
-function isLegacyOpenAICodexProfileId(profileId: string): boolean {
-  return profileId.trim().toLowerCase().startsWith(`${LEGACY_OPENAI_CODEX_PROVIDER_ID}:`);
-}
-
-function canonicalOpenAIProfileSuffix(profileId: string): string {
-  return profileId.slice(profileId.indexOf(":") + 1).trim() || "default";
-}
-
-function allocateOpenAIProfileId(legacyProfileId: string, occupied: Set<string>): string {
-  const suffix = canonicalOpenAIProfileSuffix(legacyProfileId);
-  const direct = `${OPENAI_PROVIDER_ID}:${suffix}`;
-  if (!occupied.has(direct)) {
-    occupied.add(direct);
-    return direct;
-  }
-  const chatgpt = `${OPENAI_PROVIDER_ID}:chatgpt-${suffix}`;
-  if (!occupied.has(chatgpt)) {
-    occupied.add(chatgpt);
-    return chatgpt;
-  }
-  for (let index = 2; ; index += 1) {
-    const candidate = `${chatgpt}-${index}`;
-    if (!occupied.has(candidate)) {
-      occupied.add(candidate);
-      return candidate;
-    }
-  }
-}
-
-function canonicalizeOpenAIProfileEntries(
-  profiles: Record<string, unknown>,
-  options?: { profileIdMap?: ReadonlyMap<string, string> },
-): {
-  profileIdMap: Map<string, string>;
-  changed: boolean;
-} {
-  const occupied = new Set(Object.keys(profiles).filter((id) => !isLegacyOpenAICodexProfileId(id)));
-  const reservedMappedIds = new Set(options?.profileIdMap?.values() ?? []);
-  const profileIdMap = new Map<string, string>();
-  let changed = false;
-
-  for (const [profileId, rawProfile] of Object.entries({ ...profiles })) {
-    if (!isRecord(rawProfile)) {
-      continue;
-    }
-    const legacyId = isLegacyOpenAICodexProfileId(profileId);
-    const legacyProvider = isLegacyOpenAICodexProvider(rawProfile.provider);
-    if (!legacyId && !legacyProvider) {
-      continue;
-    }
-    const mappedProfileId = legacyId ? options?.profileIdMap?.get(profileId) : undefined;
-    const nextProfileId =
-      mappedProfileId && !occupied.has(mappedProfileId)
-        ? mappedProfileId
-        : legacyId
-          ? allocateOpenAIProfileId(profileId, new Set([...occupied, ...reservedMappedIds]))
-          : profileId;
-    // Keep ids deterministic across config and store rewrites so references can be updated once.
-    occupied.add(nextProfileId);
-    const nextProfile = {
-      ...rawProfile,
-      provider: OPENAI_PROVIDER_ID,
-    };
-    if (nextProfileId !== profileId) {
-      delete profiles[profileId];
-      profileIdMap.set(profileId, nextProfileId);
-    }
-    profiles[nextProfileId] = nextProfile;
-    changed = true;
-  }
-
-  return { profileIdMap, changed };
-}
-
-function replaceMappedProfileId(value: unknown, profileIdMap: Map<string, string>): unknown {
-  if (typeof value === "string") {
-    return profileIdMap.get(value) ?? value;
-  }
-  if (Array.isArray(value)) {
-    let changed = false;
-    const next = value.map((entry) => {
-      const replaced = replaceMappedProfileId(entry, profileIdMap);
-      changed ||= replaced !== entry;
-      return replaced;
-    });
-    return changed ? next : value;
-  }
-  if (!isRecord(value)) {
-    return value;
-  }
-  let changed = false;
-  for (const [key, entry] of Object.entries(value)) {
-    const replaced = replaceMappedProfileId(entry, profileIdMap);
-    if (replaced !== entry) {
-      value[key] = replaced;
-      changed = true;
-    }
-  }
-  return changed ? value : value;
-}
-
-const AUTH_PROFILE_REF_KEYS = new Set(["authProfileId"]);
 
 function rewriteMappedAuthProfileRefs(
-  value: unknown,
+  config: OpenClawConfig,
   profileIdMap: ReadonlyMap<string, string>,
 ): boolean {
-  if (Array.isArray(value)) {
-    return value.reduce(
-      (changed, entry) => rewriteMappedAuthProfileRefs(entry, profileIdMap) || changed,
-      false,
-    );
-  }
-  if (!isRecord(value)) {
-    return false;
-  }
-
   let changed = false;
-  for (const [key, entry] of Object.entries(value)) {
-    if (AUTH_PROFILE_REF_KEYS.has(key) && typeof entry === "string") {
-      const replaced = profileIdMap.get(entry);
-      if (replaced && replaced !== entry) {
-        value[key] = replaced;
-        changed = true;
-      }
-      continue;
+  const rewrite = (owner: unknown, key: string) => {
+    if (!isRecord(owner) || typeof owner[key] !== "string") {
+      return;
     }
-    changed = rewriteMappedAuthProfileRefs(entry, profileIdMap) || changed;
-  }
-  return changed;
-}
-
-function canonicalizeOpenAIAuthOrder(
-  auth: Record<string, unknown>,
-  profileIdMap: Map<string, string>,
-): boolean {
-  if (!isRecord(auth.order)) {
-    return false;
-  }
-  const order = auth.order;
-  let changed = false;
-  const existingCanonicalOrder = Array.isArray(order[OPENAI_PROVIDER_ID])
-    ? [...(order[OPENAI_PROVIDER_ID] as unknown[])]
-    : [];
-  const legacyOrder = Array.isArray(order[LEGACY_OPENAI_CODEX_PROVIDER_ID])
-    ? (order[LEGACY_OPENAI_CODEX_PROVIDER_ID] as unknown[])
-    : [];
-  const canonicalOrder = [...legacyOrder, ...existingCanonicalOrder];
-  const occupiedProfileIds = new Set(
-    canonicalOrder.filter(
-      (entry): entry is string => typeof entry === "string" && !isLegacyOpenAICodexProfileId(entry),
-    ),
-  );
-  for (const profileId of profileIdMap.values()) {
-    occupiedProfileIds.add(profileId);
-  }
-
-  if (legacyOrder.length > 0) {
-    delete order[LEGACY_OPENAI_CODEX_PROVIDER_ID];
-    changed = true;
-  }
-
-  const rewritten = canonicalOrder
-    .map((entry) => {
-      if (typeof entry !== "string") {
-        return entry;
-      }
-      const mapped = profileIdMap.get(entry);
-      if (mapped) {
-        return mapped;
-      }
-      if (!isLegacyOpenAICodexProfileId(entry)) {
-        return entry;
-      }
-      const canonicalProfileId = allocateOpenAIProfileId(entry, occupiedProfileIds);
-      profileIdMap.set(entry, canonicalProfileId);
-      return canonicalProfileId;
-    })
-    .filter(
-      (entry, index, entries) => typeof entry !== "string" || entries.indexOf(entry) === index,
-    );
-  if (rewritten.length > 0) {
-    order[OPENAI_PROVIDER_ID] = rewritten;
-  } else if (OPENAI_PROVIDER_ID in order) {
-    delete order[OPENAI_PROVIDER_ID];
-  }
-  return changed || rewritten.some((entry, index) => entry !== canonicalOrder[index]);
-}
-
-function renameMappedProfileIdKeys(
-  record: Record<string, unknown>,
-  profileIdMap: Map<string, string>,
-): boolean {
-  let changed = false;
-  for (const [key, value] of Object.entries({ ...record })) {
-    const nextKey = profileIdMap.get(key);
-    if (!nextKey || nextKey === key) {
-      continue;
+    let profileId = owner[key];
+    if (key === "apiKey") {
+      profileId = normalizeSecretInput(profileId);
+    } else if (key === "authProfileId") {
+      profileId = profileId.trim();
     }
-    delete record[key];
-    record[nextKey] = value;
-    changed = true;
-  }
-  return changed;
-}
-
-function canonicalizeOpenAILastGood(
-  record: Record<string, unknown>,
-  profileIdMap: Map<string, string>,
-): boolean {
-  let changed = false;
-  const legacyValue = record[LEGACY_OPENAI_CODEX_PROVIDER_ID];
-  const canonicalValue = record[OPENAI_PROVIDER_ID];
-  if (legacyValue !== undefined) {
-    delete record[LEGACY_OPENAI_CODEX_PROVIDER_ID];
-    changed = true;
-    if (canonicalValue === undefined && typeof legacyValue === "string") {
-      record[OPENAI_PROVIDER_ID] = profileIdMap.get(legacyValue) ?? legacyValue;
-    }
-  }
-  if (typeof record[OPENAI_PROVIDER_ID] === "string") {
-    const mapped = profileIdMap.get(record[OPENAI_PROVIDER_ID]);
-    if (mapped) {
-      record[OPENAI_PROVIDER_ID] = mapped;
+    const replacement = profileIdMap.get(profileId);
+    if (replacement && replacement !== owner[key]) {
+      owner[key] = replacement;
       changed = true;
     }
+  };
+  for (const provider of Object.values(config.models?.providers ?? {})) {
+    rewrite(provider, "apiKey");
+  }
+  for (const model of config.tools?.media?.models ?? []) {
+    rewrite(model, "profile");
+    rewrite(model, "preferredProfile");
+  }
+  for (const server of Object.values(config.mcp?.servers ?? {})) {
+    rewrite(server.oauth, "authProfileId");
+  }
+  const agents = [
+    config.agents?.defaults,
+    ...listMutableCodexRouteAgentEntries(config).map(({ agent }) => agent),
+  ];
+  for (const agent of agents) {
+    if (!isRecord(agent) || !isRecord(agent.models)) {
+      continue;
+    }
+    for (const model of Object.values(agent.models)) {
+      rewrite(isRecord(model) ? model.agentRuntime : undefined, "authProfileId");
+    }
   }
   return changed;
 }
 
-/**
- * Canonicalizes config references from the legacy OpenAI Codex provider id to OpenAI.
- *
- * The optional map lets config and store repairs share deterministic profile ids when both surfaces
- * contain the same legacy profile.
- */
 export function maybeRepairOpenAICodexAuthConfig(
   cfg: OpenClawConfig,
   options?: { profileIdMap?: ReadonlyMap<string, string> },
@@ -1614,148 +1056,741 @@ export function maybeRepairOpenAICodexAuthConfig(
   changes: string[];
   warnings: string[];
 } {
-  const config = structuredClone(cfg);
-  const root = config as Record<string, unknown>;
-  const auth = isRecord(root.auth) ? root.auth : undefined;
+  let config = structuredClone(cfg);
+  const auth = isRecord(config.auth) ? config.auth : undefined;
   const profileIdMap = new Map<string, string>(options?.profileIdMap);
   let changed = false;
   if (isRecord(auth?.profiles)) {
-    const rewrite = canonicalizeOpenAIProfileEntries(auth.profiles, { profileIdMap });
-    for (const [from, to] of rewrite.profileIdMap) {
-      profileIdMap.set(from, to);
-    }
+    const rewrite = canonicalizeLegacyAuthProfileEntries(auth.profiles, {
+      profileIdMap,
+      preserveUnmappedLegacyIds: options?.profileIdMap !== undefined,
+    });
+    rewrite.profileIdMap.forEach((to, from) => profileIdMap.set(from, to));
     changed ||= rewrite.changed;
   }
   if (auth) {
-    const orderChanged = canonicalizeOpenAIAuthOrder(auth, profileIdMap);
+    const orderChanged = canonicalizeLegacyAuthOrder(auth, profileIdMap, {
+      preserveUnmappedLegacyIds: options?.profileIdMap !== undefined,
+    });
     changed ||= orderChanged;
   }
   if (profileIdMap.size > 0 && rewriteMappedAuthProfileRefs(config, profileIdMap)) {
     changed = true;
   }
-  if (!changed) {
-    return { config, changes: [], warnings: [] };
+  if (profileIdMap.size > 0) {
+    const models = repairRetiredConfigModelRefs(config, ({ modelRef }) =>
+      repairModelRefAuthProfile(modelRef, profileIdMap),
+    );
+    config = models.config;
+    changed ||= models.changes.length > 0;
+    changed = rewritePluginAuthProfileRefs(config, profileIdMap) || changed;
+  }
+  if (changed) {
+    copyConfigResolutionFactsThroughRewrite(cfg, config);
   }
   return {
-    config,
-    changes: ["Migrated legacy OpenAI Codex auth profile config to the canonical OpenAI provider."],
+    config: changed ? config : cfg,
+    changes: changed ? ["Migrated legacy auth profile config to current providers."] : [],
     warnings: [],
   };
 }
 
-type OpenAICodexAuthStoreRepair = {
-  authPath: string;
-  raw: Record<string, unknown>;
-  profileIdMap: Map<string, string>;
-  changed: boolean;
-};
-
-function resolveOpenAICodexAuthStoreRepair(
-  candidate: AuthProfileRepairCandidate,
-  profileIdMap?: ReadonlyMap<string, string>,
-): OpenAICodexAuthStoreRepair | null {
-  if (!fs.existsSync(candidate.authPath)) {
-    return null;
-  }
-  const raw = loadJsonFile(candidate.authPath);
-  if (!isRecord(raw) || !isRecord(raw.profiles)) {
-    return null;
-  }
-  const rewrite = canonicalizeOpenAIProfileEntries(raw.profiles, { profileIdMap });
-  const orderChanged = canonicalizeOpenAIAuthOrder(raw, rewrite.profileIdMap);
-  const usageChanged = isRecord(raw.usageStats)
-    ? renameMappedProfileIdKeys(raw.usageStats, rewrite.profileIdMap)
-    : false;
-  const lastGoodChanged = isRecord(raw.lastGood)
-    ? canonicalizeOpenAILastGood(raw.lastGood, rewrite.profileIdMap)
-    : false;
-  if (rewrite.profileIdMap.size > 0) {
-    replaceMappedProfileId(raw, rewrite.profileIdMap);
-  }
-  const changed = rewrite.changed || orderChanged || usageChanged || lastGoodChanged;
-  return changed
-    ? {
-        authPath: candidate.authPath,
-        raw,
-        profileIdMap: rewrite.profileIdMap,
-        changed,
+export async function maybeRepairLegacyAuthProfileStores(params: {
+  cfg: OpenClawConfig;
+  env?: NodeJS.ProcessEnv;
+  profileIdMap: ReadonlyMap<string, string>;
+  renameProfileIds?: boolean;
+}): Promise<{
+  changes: string[];
+  warnings: string[];
+  profileIdMap: ReadonlyMap<string, string>;
+  findings: HealthFinding[];
+}> {
+  const env = params.env ?? process.env;
+  const warnings: string[] = [];
+  const findings: HealthFinding[] = [];
+  const reportWarning = createAuthMigrationWarningRecorder(warnings, findings);
+  let incompleteCensus = false;
+  const warnUnavailable = (pathname: string) => {
+    incompleteCensus = true;
+    reportWarning(
+      `Skipped auth-profile alias migration because ${shortenHomePath(pathname)} is unavailable.`,
+      "owner-unavailable",
+      "Check that the credential owner path exists and is readable by the OpenClaw user, then rerun openclaw doctor --fix. Keep existing credentials and archives.",
+      pathname,
+    );
+  };
+  const candidates = listAuthProfileRepairCandidates(params.cfg, env, warnUnavailable);
+  const stores: AuthAliasStoreSnapshot[] = [];
+  const planned: Array<{
+    databasePath: string;
+    identity: DatabasePathIdentity;
+    canRenameAliases: boolean;
+    canReadRotationState: boolean;
+    agentDir?: string;
+    store: unknown;
+    state: unknown;
+    unreadableStateJson?: string;
+  }> = [];
+  for (const [databasePath, agentDir] of listAuthProfileMigrationTargets(candidates, env)) {
+    let identity: DatabasePathIdentity;
+    try {
+      identity = readDatabasePathIdentitySync(databasePath);
+    } catch {
+      warnUnavailable(databasePath);
+      continue;
+    }
+    const store = agentDir
+      ? inspectPersistedAuthProfileStoreRaw(agentDir)
+      : inspectPersistedSharedAuthProfileStoreRaw(env);
+    const state = agentDir
+      ? inspectPersistedAuthProfileStateRaw(agentDir)
+      : inspectPersistedSharedAuthProfileStateRaw(env);
+    if (
+      store.status === "unreadable" ||
+      (agentDir !== undefined && inspectAuthDatabaseFiles(agentDir) === "unreadable") ||
+      (store.status === "readable" && (!isRecord(store.raw) || !isRecord(store.raw.profiles)))
+    ) {
+      incompleteCensus = true;
+      reportWarning(
+        `Skipped auth-profile alias migration because ${shortenHomePath(databasePath)} is unreadable or invalid.`,
+        "owner-invalid",
+        "Keep the database and recovery copy. Correct access permissions or recover the credential store from a verified backup before rerunning openclaw doctor --fix; do not delete the database.",
+        databasePath,
+      );
+      continue;
+    }
+    stores.push({ databasePath, store: store.status === "readable" ? store.raw : null });
+    if (
+      store.status === "readable" ||
+      state.status === "readable" ||
+      state.status === "unreadable"
+    ) {
+      assertExistingDatabaseIdentity(databasePath, identity.key, identity.birthtime);
+      const canReadRotationState =
+        state.status === "missing" ||
+        (state.status === "readable" && isReadableAuthAliasState(state.raw));
+      const canRenameAliases =
+        (store.status !== "readable" || isReadableAuthAliasStore(store.raw)) &&
+        canReadRotationState;
+      if (!canRenameAliases) {
+        reportWarning(
+          `Skipped auth-profile alias renames because ${shortenHomePath(databasePath)} is unreadable or invalid; supported credential fields can still be repaired.`,
+          "alias-state-invalid",
+          "Keep the credential database and recovery copy. Inspect the invalid auth or rotation state and restore a verified backup if needed, then rerun openclaw doctor --fix.",
+          databasePath,
+        );
       }
-    : null;
+      const unreadableStateJson =
+        state.status === "unreadable"
+          ? readAuthProfileStateJsonTextReadOnly({
+              path: databasePath,
+              kind:
+                agentDir === undefined &&
+                resolveSharedAuthStoreOwnership(env).location === "state-db"
+                  ? "shared-state"
+                  : "agent",
+              env,
+            })
+          : undefined;
+      assertExistingDatabaseIdentity(databasePath, identity.key, identity.birthtime);
+      if (state.status === "unreadable" && unreadableStateJson === undefined) {
+        incompleteCensus = true;
+        reportWarning(
+          `Skipped auth-profile field repair because ${shortenHomePath(databasePath)} has no stable rotation-state source.`,
+          "rotation-source-unavailable",
+          "Keep the database and recovery copy. Restore readable rotation state from a verified backup or correct the reported access problem before rerunning openclaw doctor --fix.",
+          databasePath,
+        );
+        continue;
+      }
+      planned.push({
+        databasePath,
+        identity,
+        canRenameAliases,
+        canReadRotationState,
+        agentDir,
+        store: store.status === "readable" ? store.raw : null,
+        state: state.status === "readable" ? state.raw : null,
+        ...(unreadableStateJson !== undefined ? { unreadableStateJson } : {}),
+      });
+    }
+  }
+  const profileIdMap = new Map(incompleteCensus ? [] : params.profileIdMap);
+  if (incompleteCensus && params.profileIdMap.size > 0) {
+    reportWarning(
+      "Deferred auth profile aliases because an owner could not be inspected; repair that owner and rerun Doctor.",
+      "owner-inspection-incomplete",
+      "Resolve the credential-owner path or database finding shown above, then rerun openclaw doctor --fix. Keep all account credentials until every owner can be inspected.",
+    );
+  }
+  for (const target of planned) {
+    if (target.canRenameAliases) {
+      continue;
+    }
+    const references = collectAuthOwnerProfileIds(target.store, target.state);
+    for (const [from, to] of profileIdMap) {
+      if (!target.canReadRotationState || references.has(from) || references.has(to)) {
+        profileIdMap.delete(from);
+        reportWarning(
+          `Deferred auth profile alias ${from} because ${shortenHomePath(target.databasePath)} cannot safely rename its credential owner.`,
+          "alias-owner-unsafe",
+          "Keep this profile and its credential owner. Repair the reported unreadable auth or rotation state from a verified backup, then rerun openclaw doctor --fix.",
+          from,
+        );
+      }
+    }
+  }
+  const recovery = recoverAuthAliasMigration({
+    stores,
+    env,
+    archivedMappings: recoverArchivedAuthProfileMappings({ candidates, env }),
+  });
+  const migrationMap = params.renameProfileIds === false ? new Map<string, string>() : profileIdMap;
+  const unresolvedProfileIds = new Set(
+    Object.entries(params.cfg.auth?.profiles ?? {})
+      .filter(
+        ([id, profile]) =>
+          !profileIdMap.has(id) &&
+          (isLegacyAuthProfileId(id) ||
+            (typeof profile.provider === "string" &&
+              canonicalLegacyAuthProvider(profile.provider) !== profile.provider)),
+      )
+      .map(([id]) => id),
+  );
+  for (const target of planned) {
+    for (const id of [
+      ...collectRawAuthRotationProfileIds(target.store),
+      ...collectRawAuthRotationProfileIds(target.state),
+    ]) {
+      if (isLegacyAuthProfileId(id) && !profileIdMap.has(id)) {
+        unresolvedProfileIds.add(id);
+      }
+    }
+    if (!isRecord(target.store) || !isRecord(target.store.profiles)) {
+      continue;
+    }
+    for (const [profileId, profile] of Object.entries(target.store.profiles)) {
+      const provider =
+        isRecord(profile) && typeof profile.provider === "string"
+          ? profile.provider.trim().toLowerCase()
+          : undefined;
+      if (
+        !profileIdMap.has(profileId) &&
+        (isLegacyAuthProfileId(profileId) ||
+          (provider !== undefined && canonicalLegacyAuthProvider(provider) !== provider))
+      ) {
+        unresolvedProfileIds.add(profileId);
+      }
+    }
+  }
+  for (const profileId of unresolvedProfileIds) {
+    reportWarning(
+      `Kept auth profile ${profileId} unchanged because its provider realm or identity is unresolved.`,
+      "identity-unresolved",
+      "Compare this profile and its configured provider realm with openclaw models status. Correct the provider/account selection before retrying openclaw doctor --fix; do not overwrite another account to force migration.",
+      profileId,
+    );
+  }
+  for (const target of planned) {
+    const occupied = collectAuthOwnerProfileIds(target.store, target.state);
+    for (const [from, to] of profileIdMap) {
+      if (
+        from !== to &&
+        occupied.has(to) &&
+        (occupied.has(from) || recovery.recovered.get(from) !== to)
+      ) {
+        profileIdMap.delete(from);
+        reportWarning(
+          `Deferred stale auth profile alias ${from}; the target is occupied.`,
+          "alias-target-occupied",
+          "Compare the source and target accounts with openclaw models status; preserve both credential profiles and choose the intended account in auth.profiles/auth.order before rerunning openclaw doctor --fix.",
+          from,
+        );
+      }
+    }
+  }
+  for (const from of profileIdMap.keys()) {
+    if (recovery.blocked.has(from)) {
+      profileIdMap.delete(from);
+      reportWarning(
+        `Kept auth profile ${from} unchanged because its recorded account changed; reconcile the migration before retrying.`,
+        "recorded-account-changed",
+        "Compare the retained migration archive with the current account shown by openclaw models status. Preserve both accounts and recovery data; reconcile the intended account and its config references before rerunning openclaw doctor --fix.",
+        from,
+        "historical",
+      );
+    }
+  }
+  const migrated = planned.map((target) => {
+    const migratedStore = structuredClone(target.store);
+    const migratedState = structuredClone(target.state);
+    if (target.canRenameAliases) {
+      canonicalizeLegacyAuthStore(migratedStore, migratedState, migrationMap);
+    }
+    const canonicalizedSecretRefs = normalizeLegacyAuthProfileFields(migratedStore);
+    return Object.assign(target, { migratedStore, migratedState, canonicalizedSecretRefs });
+  });
+  const changed = migrated.filter(
+    (target) =>
+      !isDeepStrictEqual(target.store, target.migratedStore) ||
+      !isDeepStrictEqual(target.state, target.migratedState),
+  );
+  if (changed.length === 0 && migrationMap.size === 0) {
+    return { changes: [], warnings, findings, profileIdMap };
+  }
+  const maintenance = getOpenClawDatabaseMaintenanceScope();
+  const assertTargetCurrent = (
+    target: (typeof migrated)[number],
+    database?: AuthProfileDatabase,
+  ) => {
+    maintenance?.assertOwnerCurrent();
+    assertExistingDatabaseIdentity(
+      target.databasePath,
+      target.identity.key,
+      target.identity.birthtime,
+    );
+    if (database) {
+      const native =
+        "agentId" in database ? readOpenClawAgentDatabaseIdentity(database) : undefined;
+      const identity = native
+        ? { key: `file:${native.identity}`, birthtime: native.birthtime }
+        : requireOpenClawStateDatabaseIdentity(database);
+      if (identity.key !== target.identity.key) {
+        throw new Error("Auth profile database generation changed after backup; retry Doctor.");
+      }
+      assertExistingDatabaseIdentity(database.path, identity.key, identity.birthtime);
+    }
+  };
+  const changes: string[] = [];
+  const backupId = randomUUID();
+  const sharedAuth = resolveSharedAuthStoreOwnership(env).location === "state-db";
+  for (const target of changed) {
+    assertTargetCurrent(target);
+    const kind = target.agentDir === undefined && sharedAuth ? "shared-state" : "agent";
+    const backup = await createVerifiedDatabaseMigrationBackup({
+      sourcePath: target.databasePath,
+      targetPath: `${target.databasePath}.auth-profile-migration-${backupId}.bak`,
+      config: params.cfg,
+      assertCurrent: () => assertTargetCurrent(target),
+      validate: (database) => {
+        for (const field of ["store", "state"] as const) {
+          if (field === "state" && target.unreadableStateJson !== undefined) {
+            if (
+              readAuthProfileJsonCellText(database, "state", kind) !== target.unreadableStateJson
+            ) {
+              throw new Error(
+                "Auth profile backup differs from the planned rotation-state source; retry Doctor.",
+              );
+            }
+            continue;
+          }
+          const row = inspectAuthProfileJsonCell(database, field, kind);
+          if (
+            row.status === "unreadable" ||
+            !isDeepStrictEqual(row.status === "readable" ? row.raw : null, target[field])
+          ) {
+            throw new Error("Auth profile backup differs from the planned source; retry Doctor.");
+          }
+        }
+      },
+    });
+    assertTargetCurrent(target);
+    changes.push(`Saved auth profile migration backup: ${shortenHomePath(backup.path)}.`);
+  }
+  const assertSourceCurrent = (
+    target: (typeof migrated)[number],
+    database: AuthProfileDatabase,
+  ) => {
+    assertTargetCurrent(target, database);
+    if (
+      target.unreadableStateJson !== undefined &&
+      readAuthProfileJsonCellText(
+        database.db,
+        "state",
+        "agentId" in database ? "agent" : "shared-state",
+      ) !== target.unreadableStateJson
+    ) {
+      throw new Error("Auth profile rotation-state source changed during migration; retry Doctor.");
+    }
+    if (
+      !isDeepStrictEqual(
+        readPersistedAuthProfileStoreRaw(target.agentDir, database),
+        target.store,
+      ) ||
+      !isDeepStrictEqual(readPersistedAuthProfileStateRaw(target.agentDir, database), target.state)
+    ) {
+      throw new Error("auth profile store or rotation state changed during alias migration");
+    }
+  };
+  for (const target of migrated) {
+    runAuthProfileWriteTransaction(
+      target.agentDir,
+      (database) => assertSourceCurrent(target, database),
+      { env },
+    );
+  }
+  maintenance?.assertOwnerCurrent();
+  const receiptSha256 = recordAuthAliasMigration({
+    profileIdMap: migrationMap,
+    stores: migrated,
+    env,
+    normalizeCredentialFields: true,
+  });
+  const locked: Array<{ database: AuthProfileDatabase; target: (typeof migrated)[number] }> = [];
+  const migrate = (index: number, sharedDatabase?: OpenClawStateDatabase): void => {
+    const nextTarget = migrated[index];
+    if (nextTarget) {
+      runAuthProfileWriteTransaction(
+        nextTarget.agentDir,
+        (database) => {
+          assertSourceCurrent(nextTarget, database);
+          locked.push({ database, target: nextTarget });
+          migrate(index + 1, sharedDatabase);
+        },
+        { env },
+      );
+      return;
+    }
+    maintenance?.assertOwnerCurrent();
+    const renamedLinks = renameUserProfileAuthLinks(migrationMap, {
+      env,
+      database: sharedDatabase,
+    });
+    if (renamedLinks > 0) {
+      changes.push(
+        `Updated renamed auth profiles in ${renamedLinks} personal account selection record(s).`,
+      );
+    }
+    for (const { database, target } of locked) {
+      const store = target.migratedStore;
+      const state = target.migratedState;
+      const storeChanged = !isDeepStrictEqual(store, target.store);
+      const stateChanged = !isDeepStrictEqual(state, target.state);
+      if (storeChanged) {
+        writePersistedAuthProfileStoreRaw(store, target.agentDir, database);
+        if (target.canonicalizedSecretRefs > 0) {
+          changes.push(
+            `Canonicalized ${target.canonicalizedSecretRefs} auth SecretRef(s) in ${shortenHomePath(target.databasePath)} to source/provider/id; unsupported fields are preserved in the verified migration backup.`,
+          );
+        }
+      }
+      if (stateChanged) {
+        writePersistedAuthProfileStateRaw(state, target.agentDir, database);
+      }
+      if (storeChanged || stateChanged) {
+        changes.push(
+          `Migrated stored auth profile aliases in ${shortenHomePath(target.databasePath)}.`,
+        );
+      }
+    }
+  };
+  runWithAuthAliasMigrationReceipt(receiptSha256, env, (database) => migrate(0, database));
+  if (changes.length > 0) {
+    clearRuntimeAuthProfileStoreSnapshots();
+  }
+  return { changes, warnings, findings, profileIdMap };
 }
 
-/** Collects deterministic legacy-to-canonical OpenAI profile ids across all agent stores. */
+function recoverArchivedAuthProfileMappings(params: {
+  candidates: readonly AuthProfileRepairCandidate[];
+  env: NodeJS.ProcessEnv;
+}): Map<string, AuthAliasArchiveMapping> {
+  const recovered = new Map<string, AuthAliasArchiveMapping>();
+  const ambiguous = new Set<string>();
+  const agentDirs = [
+    resolveSharedMainAuthAgentDir(params.env),
+    ...params.candidates.flatMap((candidate) => (candidate.agentDir ? [candidate.agentDir] : [])),
+  ];
+  const archives = listLegacyAuthProfileArchives({ agentDirs, env: params.env }).filter(
+    (archive) => archive.kind === "auth-profiles" || archive.kind === "legacy-auth",
+  );
+  for (const candidate of params.candidates) {
+    const canonicalProfiles = coerceLegacyAuthProfileStore(
+      candidate.agentDir
+        ? readPersistedAuthProfileStoreRaw(candidate.agentDir)
+        : readPersistedSharedAuthProfileStoreRaw(params.env),
+    )?.profiles;
+    if (!canonicalProfiles) {
+      continue;
+    }
+    const sourcePaths = [
+      candidate.authPath,
+      resolveLegacyAuthStorePath(path.dirname(candidate.authPath)),
+    ];
+    for (const archive of archives) {
+      const sourcePath = sourcePaths.find((source) =>
+        archive.path.startsWith(`${source}.migrated-`),
+      );
+      if (!sourcePath) {
+        continue;
+      }
+      try {
+        const sourceBytes = fs.readFileSync(archive.path);
+        const sourceSha256 = createHash("sha256").update(sourceBytes).digest("hex");
+        const sourceKey = `auth-profile-v2:${createHash("sha256")
+          .update(`${path.resolve(sourcePath)}\0${sourceSha256}`)
+          .digest("hex")}`;
+        const receipt = readLegacyMigrationReceipt(sourceKey, params.env);
+        if (!receipt?.removedSource || receipt.sourceSha256 !== sourceSha256) {
+          continue;
+        }
+        const report = JSON.parse(receipt.reportJson) as unknown;
+        const sharedStateTarget =
+          candidate.agentDir === undefined &&
+          resolveSharedAuthStoreOwnership(params.env).location === "state-db";
+        if (
+          !isRecord(report) ||
+          report.format !== "auth-profile-json-to-sqlite-v2" ||
+          report.completionStatus !== "completed" ||
+          report.targetTable !==
+            (sharedStateTarget ? "auth_profile_stores" : "auth_profile_store") ||
+          typeof report.archivePath !== "string" ||
+          path.resolve(report.archivePath) !== path.resolve(archive.path) ||
+          typeof report.targetDatabasePath !== "string" ||
+          path.resolve(report.targetDatabasePath) !==
+            path.resolve(resolveMigrationTargetDatabasePath(candidate.agentDir, params.env)) ||
+          !isRecord(report.expectedProfileSha256)
+        ) {
+          continue;
+        }
+        const archivedStore = parseAuthProfileMigrationSource({ sourceBytes, sourcePath });
+        const sourceStore =
+          coerceLegacyAuthProfileStore(archivedStore) ??
+          coerceLegacyFlatAuthProfileStore(archivedStore);
+        if (!sourceStore) {
+          continue;
+        }
+        for (const [legacyProfileId, rawCredential] of Object.entries(sourceStore.profiles)) {
+          const target = legacyAuthProfileTarget(legacyProfileId);
+          if (!target) {
+            continue;
+          }
+          const archivedCredential = parseLegacyCredentialEntry(
+            { ...rawCredential, provider: target.provider },
+            target.provider,
+          );
+          if (!archivedCredential) {
+            continue;
+          }
+          const matches = Object.entries(report.expectedProfileSha256).flatMap(
+            ([canonicalProfileId, expectedSha256]) => {
+              const credential = canonicalProfiles[canonicalProfileId];
+              return typeof expectedSha256 === "string" &&
+                credential?.provider === target.provider &&
+                (archivedCredential.type === "oauth" && credential.type === "oauth"
+                  ? hasMatchingOAuthIdentity(archivedCredential, credential) ||
+                    areOAuthCredentialsEquivalent(archivedCredential, credential)
+                  : isDeepStrictEqual(archivedCredential, credential))
+                ? [canonicalProfileId]
+                : [];
+            },
+          );
+          if (matches.length !== 1) {
+            continue;
+          }
+          const canonicalProfileId = matches[0]!;
+          const previous = recovered.get(legacyProfileId);
+          if (previous && previous.profileId !== canonicalProfileId) {
+            recovered.delete(legacyProfileId);
+            ambiguous.add(legacyProfileId);
+          } else if (!ambiguous.has(legacyProfileId)) {
+            recovered.set(legacyProfileId, {
+              profileId: canonicalProfileId,
+              origins: [
+                ...(previous?.origins ?? []),
+                {
+                  sourcePath: path.resolve(sourcePath),
+                  sourceSha256,
+                  databasePath: resolveMigrationTargetDatabasePath(candidate.agentDir, params.env),
+                },
+              ],
+            });
+          }
+        }
+      } catch {}
+    }
+  }
+  return recovered;
+}
+
 export function collectOpenAICodexAuthProfileStoreIdMap(params: {
   cfg: OpenClawConfig;
   env?: NodeJS.ProcessEnv;
+  recoveredProfileIds?: Set<string>;
 }): Map<string, string> {
   const env = params.env ?? process.env;
-  const occupiedProfileIds = new Set<string>();
-  const legacyProfileIds = new Set<string>();
+  const occupied = new Set<string>(["openai:codex-cli"]);
+  const eligible = new Set<string>();
+  const blocked = new Set<string>();
   const profileIdMap = new Map<string, string>();
-  for (const candidate of listAuthProfileRepairCandidates(params.cfg, env)) {
-    if (!fs.existsSync(candidate.authPath)) {
-      continue;
+  const sqliteStores: AuthAliasStoreSnapshot[] = [];
+  let incompleteCensus = false;
+  const candidates = listAuthProfileRepairCandidates(params.cfg, env, () => {
+    incompleteCensus = true;
+  });
+  if (incompleteCensus) {
+    return profileIdMap;
+  }
+  const configuredProviders = new Set(
+    Object.keys(params.cfg.models?.providers ?? {}).map((provider) =>
+      provider.trim().toLowerCase(),
+    ),
+  );
+  const collectReferences = (raw: unknown): void => {
+    for (const id of collectRawAuthRotationProfileIds(raw)) {
+      occupied.add(id);
     }
-    const raw = loadJsonFile(candidate.authPath);
+  };
+  const collectProfiles = (raw: unknown): boolean => {
     if (!isRecord(raw) || !isRecord(raw.profiles)) {
-      continue;
+      return false;
     }
-    for (const profileId of Object.keys(raw.profiles)) {
-      if (isLegacyOpenAICodexProfileId(profileId)) {
-        legacyProfileIds.add(profileId);
+    for (const [profileId, value] of Object.entries(raw.profiles)) {
+      occupied.add(profileId);
+      const target = legacyAuthProfileTarget(profileId);
+      const provider =
+        isRecord(value) && typeof value.provider === "string"
+          ? value.provider.trim().toLowerCase()
+          : undefined;
+      const canonical = provider === undefined ? undefined : canonicalLegacyAuthProvider(provider);
+      if (!target && canonical === provider) {
+        continue;
+      }
+      const legacyPrefix = profileId.slice(0, profileId.indexOf(":")).trim().toLowerCase();
+      const changesRealm = provider !== canonical;
+      const explicitRealm =
+        isRecord(value) &&
+        changesRealm &&
+        ["enterpriseUrl", "tokenEndpoint", "deviceAuthorizationEndpoint", "issuer"].some(
+          (field) => value[field] !== undefined,
+        );
+      if (
+        provider === undefined ||
+        canonical === undefined ||
+        (target !== null && target.provider !== canonical) ||
+        (target !== null && configuredProviders.has(legacyPrefix)) ||
+        (changesRealm && configuredProviders.has(provider)) ||
+        explicitRealm
+      ) {
+        blocked.add(profileId);
       } else {
-        occupiedProfileIds.add(profileId);
+        eligible.add(profileId);
+      }
+    }
+    collectReferences(raw);
+    return true;
+  };
+  collectProfiles({ profiles: params.cfg.auth?.profiles ?? {}, order: params.cfg.auth?.order });
+  for (const [databasePath, agentDir] of listAuthProfileMigrationTargets(candidates, env)) {
+    if (agentDir && inspectAuthDatabaseFiles(agentDir) === "unreadable") {
+      return profileIdMap;
+    }
+    const inspection = agentDir
+      ? inspectPersistedAuthProfileStoreRaw(agentDir)
+      : inspectPersistedSharedAuthProfileStoreRaw(env);
+    const state = agentDir
+      ? inspectPersistedAuthProfileStateRaw(agentDir)
+      : inspectPersistedSharedAuthProfileStateRaw(env);
+    if (inspection.status === "unreadable" || state.status === "unreadable") {
+      return profileIdMap;
+    }
+    sqliteStores.push({
+      databasePath,
+      store: inspection.status === "readable" ? inspection.raw : null,
+    });
+    if (inspection.status === "readable") {
+      if (!collectProfiles(inspection.raw)) {
+        return profileIdMap;
+      }
+      if (
+        !isReadableAuthAliasStore(inspection.raw) &&
+        isRecord(inspection.raw) &&
+        isRecord(inspection.raw.profiles)
+      ) {
+        Object.keys(inspection.raw.profiles).forEach((id) => blocked.add(id));
+      }
+    }
+    if (state.status === "readable") {
+      if (!isRecord(state.raw)) {
+        return profileIdMap;
+      }
+      collectReferences(state.raw);
+      if (
+        !isReadableAuthAliasState(state.raw) &&
+        inspection.status === "readable" &&
+        isRecord(inspection.raw) &&
+        isRecord(inspection.raw.profiles)
+      ) {
+        Object.keys(inspection.raw.profiles).forEach((id) => blocked.add(id));
       }
     }
   }
-  for (const profileId of [...legacyProfileIds].toSorted((a, b) => a.localeCompare(b))) {
-    profileIdMap.set(profileId, allocateOpenAIProfileId(profileId, occupiedProfileIds));
+  for (const candidate of candidates) {
+    if (
+      fs.existsSync(candidate.authPath) &&
+      !collectProfiles(loadJsonFileThroughSymlink(candidate.authPath))
+    ) {
+      return profileIdMap;
+    }
+    const legacyPath = resolveLegacyAuthStorePath(path.dirname(candidate.authPath));
+    if (fs.existsSync(legacyPath)) {
+      const legacy = coerceLegacyAuthStore(loadJsonFileThroughSymlink(legacyPath));
+      if (!legacy) {
+        return profileIdMap;
+      }
+      const store: AuthProfileStore = { version: AUTH_STORE_VERSION, profiles: {} };
+      applyLegacyAuthStore(store, legacy);
+      collectProfiles(store);
+    }
+    const statePath = resolveAuthStatePath(path.dirname(candidate.authPath));
+    if (fs.existsSync(statePath)) {
+      const raw = loadJsonFileThroughSymlink(statePath);
+      if (!isRecord(raw)) {
+        return profileIdMap;
+      }
+      collectReferences(raw);
+    }
   }
-  return profileIdMap;
-}
-
-function backupOpenAIProviderUnification(authPath: string, now: () => number): string {
-  const backupPath = `${authPath}.openai-provider-unification.${now()}.bak`;
-  fs.copyFileSync(authPath, backupPath);
-  return backupPath;
-}
-
-/**
- * Rewrites legacy OpenAI Codex auth profiles in JSON stores to the canonical OpenAI provider id.
- */
-export async function maybeRepairOpenAICodexAuthProfileStores(params: {
-  cfg: OpenClawConfig;
-  now?: () => number;
-  env?: NodeJS.ProcessEnv;
-}): Promise<LegacyFlatAuthProfileRepairResult> {
-  const now = params.now ?? Date.now;
-  const env = params.env ?? process.env;
-  const profileIdMap = collectOpenAICodexAuthProfileStoreIdMap({ cfg: params.cfg, env });
-  const repairs = listAuthProfileRepairCandidates(params.cfg, env)
-    .map((candidate) => resolveOpenAICodexAuthStoreRepair(candidate, profileIdMap))
-    .filter((entry): entry is OpenAICodexAuthStoreRepair => entry !== null);
-  const result: LegacyFlatAuthProfileRepairResult = {
-    detected: repairs.map((entry) => entry.authPath),
-    changes: [],
-    warnings: [],
-  };
-  if (repairs.length === 0) {
-    return result;
+  const archivedMappings = recoverArchivedAuthProfileMappings({ candidates, env });
+  const recovery = recoverAuthAliasMigration({ stores: sqliteStores, env, archivedMappings });
+  for (const profileId of recovery.blocked) {
+    blocked.add(profileId);
   }
-  for (const entry of repairs) {
-    try {
-      const backupPath = backupOpenAIProviderUnification(entry.authPath, now);
-      fs.writeFileSync(entry.authPath, `${JSON.stringify(entry.raw, null, 2)}\n`);
-      const movedCount = entry.profileIdMap.size;
-      result.changes.push(
-        `Migrated ${movedCount} OpenAI Codex auth profile(s) in ${shortenHomePath(entry.authPath)} to provider "openai" (backup: ${shortenHomePath(backupPath)}).`,
-      );
-    } catch (err) {
-      result.warnings.push(
-        `Failed to migrate OpenAI Codex auth profiles in ${shortenHomePath(entry.authPath)}: ${String(err)}`,
+  for (const [from, to] of recovery.recovered) {
+    if (!blocked.has(from)) {
+      profileIdMap.set(from, to);
+      if (archivedMappings.get(from)?.profileId === to) {
+        params.recoveredProfileIds?.add(from);
+      }
+    }
+  }
+  for (const profileId of [...eligible].toSorted((left, right) => left.localeCompare(right))) {
+    if (!blocked.has(profileId) && !profileIdMap.has(profileId)) {
+      profileIdMap.set(
+        profileId,
+        isLegacyAuthProfileId(profileId)
+          ? allocateLegacyAuthProfileId(profileId, occupied)
+          : profileId,
       );
     }
   }
-  clearRuntimeAuthProfileStoreSnapshots();
-  return result;
+  for (const [legacyProfileId, archive] of archivedMappings) {
+    const destinationIsVerified = sqliteStores.every(
+      ({ databasePath, store }) =>
+        !isRecord(store) ||
+        !isRecord(store.profiles) ||
+        store.profiles[archive.profileId] === undefined ||
+        archive.origins.some((origin) => origin.databasePath === databasePath),
+    );
+    if (
+      destinationIsVerified &&
+      !profileIdMap.has(legacyProfileId) &&
+      !blocked.has(legacyProfileId)
+    ) {
+      profileIdMap.set(legacyProfileId, archive.profileId);
+      params.recoveredProfileIds?.add(legacyProfileId);
+    }
+  }
+  return profileIdMap;
 }

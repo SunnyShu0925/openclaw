@@ -1,12 +1,14 @@
-// Vitest agents embedded agent config wires the agents embedded agent test shard.
-import { agentsEmbeddedTestPatterns } from "./vitest.agents-paths.mjs";
+import { agentVitestProjectOwners } from "./vitest.agents-paths.mjs";
 import { createScopedVitestConfig } from "./vitest.scoped-config.ts";
 
 export function createAgentsEmbeddedVitestConfig(env?: Record<string, string | undefined>) {
-  return createScopedVitestConfig(agentsEmbeddedTestPatterns, {
-    dir: "src/agents",
+  const owner = agentVitestProjectOwners.embedded;
+  return createScopedVitestConfig(owner.include, {
+    dir: owner.dir,
     env,
-    name: "agents-embedded-agent",
+    exclude: owner.exclude,
+    hookTimeout: 600_000,
+    name: owner.name,
   });
 }
 

@@ -1,4 +1,3 @@
-// Matrix plugin module implements target ids behavior.
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
 
 type MatrixTarget = { kind: "room"; id: string } | { kind: "user"; id: string };
@@ -47,6 +46,23 @@ export function resolveMatrixTargetIdentity(raw: string): MatrixTarget | null {
 export function isMatrixQualifiedUserId(raw: string): boolean {
   const trimmed = raw.trim();
   return trimmed.startsWith("@") && trimmed.includes(":");
+}
+
+export function isMatrixRoomId(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.startsWith("!") && trimmed.length > 1;
+}
+
+export function isMatrixInviteAutoJoinTarget(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed === "*" || isMatrixRoomId(trimmed)) {
+    return true;
+  }
+  if (!trimmed.startsWith("#")) {
+    return false;
+  }
+  const [localPart, serverName] = trimmed.slice(1).split(":", 2);
+  return Boolean(localPart) && Boolean(serverName);
 }
 
 export function normalizeMatrixResolvableTarget(raw: string): string {

@@ -1,46 +1,26 @@
-// Googlechat plugin module implements google auth behavior.
 import fs from "node:fs/promises";
 import type { ConnectionOptions } from "node:tls";
+import { extractErrorCode } from "openclaw/plugin-sdk/error-runtime";
+import { readFileHandleBounded } from "openclaw/plugin-sdk/file-access-runtime";
 import { parseMediaContentLength } from "openclaw/plugin-sdk/media-runtime";
+import { readResponseWithLimit } from "openclaw/plugin-sdk/response-limit-runtime";
 import type { PinnedDispatcherPolicy } from "openclaw/plugin-sdk/ssrf-dispatcher";
 import {
   buildHostnameAllowlistPolicyFromSuffixAllowlist,
   fetchWithSsrFGuard,
 } from "openclaw/plugin-sdk/ssrf-runtime";
+import { asNullableObjectRecord, isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { resolveUserPath } from "openclaw/plugin-sdk/text-utility-runtime";
 import type { ResolvedGoogleChatAccount } from "./accounts.js";
+import { MAX_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE_BYTES } from "./google-auth-limits.js";
 
-type ProxyRule = RegExp | URL | string;
-type TlsCert = ConnectionOptions["cert"];
-type TlsKey = ConnectionOptions["key"];
-type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
-type GoogleAuthModule = typeof import("google-auth-library");
-type GaxiosModule = typeof import("gaxios");
-type GoogleAuthRuntime = {
-  Gaxios: GaxiosModule["Gaxios"];
-  GoogleAuth: GoogleAuthModule["GoogleAuth"];
-  OAuth2Client: GoogleAuthModule["OAuth2Client"];
-};
-type GoogleAuthTransport = InstanceType<GaxiosModule["Gaxios"]>;
-type GoogleAuthRequestWithUnknownHeaders = RequestInit & {
-  headers?: unknown;
-};
-type GoogleAuthResponseWithUnknownHeaders = {
-  headers?: unknown;
-};
-type GuardedGoogleAuthRequestInit = RequestInit & {
-  agent?: unknown;
-  cert?: unknown;
-  dispatcher?: unknown;
-  fetchImplementation?: unknown;
-  key?: unknown;
-  noProxy?: unknown;
-  proxy?: unknown;
-};
-type TlsOptions = {
-  cert?: TlsCert;
-  key?: TlsKey;
-};
+type GoogleAuthRuntime = typeof import("google-auth-library");
+type GoogleAuthTransport = InstanceType<GoogleAuthRuntime["gaxios"]["Gaxios"]>;
+type GoogleAuthTransportOptions = NonNullable<
+  ConstructorParameters<GoogleAuthRuntime["gaxios"]["Gaxios"]>[0]
+>;
+type GoogleAuthTransportInit = GoogleAuthTransportOptions & { dispatcher?: unknown };
+type TlsOptions = Pick<ConnectionOptions, "cert" | "key">;
 type ProxyAgentLike = {
   connectOpts?: TlsOptions;
   proxy: URL;
@@ -48,65 +28,24 @@ type ProxyAgentLike = {
 type TlsAgentLike = {
   options?: TlsOptions;
 };
-type GoogleChatServiceAccountCredentials = Record<string, unknown> & {
-  auth_provider_x509_cert_url?: string;
-  auth_uri?: string;
-  client_email: string;
-  client_x509_cert_url?: string;
-  private_key: string;
-  token_uri?: string;
-  type?: string;
-  universe_domain?: string;
-};
+type GoogleChatServiceAccountCredentials = Record<string, unknown> &
+  import("google-auth-library").JWTInput & {
+    client_email: string;
+    private_key: string;
+  };
 
 const GOOGLE_AUTH_ALLOWED_HOST_SUFFIXES = ["accounts.google.com", "googleapis.com"];
 const GOOGLE_AUTH_POLICY = buildHostnameAllowlistPolicyFromSuffixAllowlist(
   GOOGLE_AUTH_ALLOWED_HOST_SUFFIXES,
 );
-const GOOGLE_AUTH_AUDIT_CONTEXT = "googlechat.auth.google-auth";
+const GOOGLE_AUTH_FETCH_TIMEOUT_MS = 30_000;
 const GOOGLE_AUTH_URI = "https://accounts.google.com/o/oauth2/auth";
 const GOOGLE_AUTH_PROVIDER_CERTS_URL = "https://www.googleapis.com/oauth2/v1/certs";
 const GOOGLE_AUTH_TOKEN_URI = "https://oauth2.googleapis.com/token";
 const GOOGLE_AUTH_UNIVERSE_DOMAIN = "googleapis.com";
 const GOOGLE_CLIENT_CERTS_URL_PREFIX = "https://www.googleapis.com/robot/v1/metadata/x509/";
 const MAX_GOOGLE_AUTH_RESPONSE_BYTES = 1024 * 1024;
-const MAX_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE_BYTES = 64 * 1024;
-
 let googleAuthRuntimePromise: Promise<GoogleAuthRuntime> | null = null;
-
-function normalizeGoogleAuthPreparedRequestHeaders<T extends GoogleAuthRequestWithUnknownHeaders>(
-  config: T,
-): T & { headers: Headers } {
-  if (!(config.headers instanceof Headers)) {
-    config.headers = new Headers(config.headers as HeadersInit | undefined);
-  }
-  return config as T & { headers: Headers };
-}
-
-function normalizeGoogleAuthResponseHeaders<T extends GoogleAuthResponseWithUnknownHeaders>(
-  response: T,
-): T & { headers: Headers } {
-  if (!(response.headers instanceof Headers)) {
-    response.headers = new Headers(response.headers as HeadersInit | undefined);
-  }
-  return response as T & { headers: Headers };
-}
-
-function installGoogleAuthHeaderCompatibilityInterceptor(
-  transport: GoogleAuthTransport,
-): GoogleAuthTransport {
-  transport.interceptors.request.add({
-    resolved: async (config) => normalizeGoogleAuthPreparedRequestHeaders(config),
-  });
-  transport.interceptors.response.add({
-    resolved: async (response) => normalizeGoogleAuthResponseHeaders(response),
-  });
-  return transport;
-}
-
-function asNullableObjectRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : null;
-}
 
 function hasProxyAgentShape(value: unknown): value is ProxyAgentLike {
   const record = asNullableObjectRecord(value);
@@ -118,24 +57,19 @@ function hasTlsAgentShape(value: unknown): value is TlsAgentLike {
   return record !== null && asNullableObjectRecord(record.options) !== null;
 }
 
-function resolveGoogleAuthAgent(init: GuardedGoogleAuthRequestInit, url: URL): unknown {
-  return typeof init.agent === "function" ? init.agent(url) : init.agent;
-}
-
 function hasTlsOptions(options: TlsOptions): boolean {
   return options.cert !== undefined || options.key !== undefined;
 }
 
-function resolveGoogleAuthTlsOptions(init: GuardedGoogleAuthRequestInit, url: URL): TlsOptions {
+function resolveGoogleAuthTlsOptions(init: GoogleAuthTransportOptions, agent: unknown): TlsOptions {
   const explicit = {
-    cert: init.cert as TlsCert | undefined,
-    key: init.key as TlsKey | undefined,
+    cert: init.cert,
+    key: init.key,
   };
   if (hasTlsOptions(explicit)) {
     return explicit;
   }
 
-  const agent = resolveGoogleAuthAgent(init, url);
   if (hasProxyAgentShape(agent)) {
     return {
       cert: agent.connectOpts?.cert,
@@ -149,78 +83,6 @@ function resolveGoogleAuthTlsOptions(init: GuardedGoogleAuthRequestInit, url: UR
     };
   }
   return {};
-}
-
-function normalizeGoogleAuthProxyEnvValue(value: string | undefined): string | null | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function resolveGoogleAuthEnvProxyUrl(protocol: "http" | "https"): string | undefined {
-  const httpProxy =
-    normalizeGoogleAuthProxyEnvValue(process.env.HTTP_PROXY) ??
-    normalizeGoogleAuthProxyEnvValue(process.env.http_proxy);
-  const httpsProxy =
-    normalizeGoogleAuthProxyEnvValue(process.env.HTTPS_PROXY) ??
-    normalizeGoogleAuthProxyEnvValue(process.env.https_proxy);
-  if (protocol === "https") {
-    return httpsProxy ?? httpProxy ?? undefined;
-  }
-  return httpProxy ?? undefined;
-}
-
-function collectGoogleAuthNoProxyRules(noProxy: ProxyRule[] = []): ProxyRule[] {
-  const rules = [...noProxy];
-  const envRules = (process.env.NO_PROXY ?? process.env.no_proxy)?.split(",") ?? [];
-  for (const rule of envRules) {
-    const trimmed = rule.trim();
-    if (trimmed.length > 0) {
-      rules.push(trimmed);
-    }
-  }
-  return rules;
-}
-
-function shouldBypassGoogleAuthProxy(url: URL, noProxy: ProxyRule[] = []): boolean {
-  for (const rule of collectGoogleAuthNoProxyRules(noProxy)) {
-    if (rule instanceof RegExp) {
-      if (rule.test(url.toString())) {
-        return true;
-      }
-      continue;
-    }
-    if (rule instanceof URL) {
-      if (rule.origin === url.origin) {
-        return true;
-      }
-      continue;
-    }
-    if (rule.startsWith("*.") || rule.startsWith(".")) {
-      const cleanedRule = rule.replace(/^\*\./, ".");
-      if (url.hostname.endsWith(cleanedRule)) {
-        return true;
-      }
-      continue;
-    }
-    if (rule === url.origin || rule === url.hostname || rule === url.href) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function readGoogleAuthProxyUrl(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
-  }
-  if (value instanceof URL) {
-    return value.toString();
-  }
-  return undefined;
 }
 
 function readOptionalTrimmedString(
@@ -242,15 +104,14 @@ function readOptionalTrimmedString(
 }
 
 function readRequiredTrimmedString(record: Record<string, unknown>, fieldName: string): string {
-  return (
-    readOptionalTrimmedString(record, fieldName) ??
-    (() => {
-      throw new Error(`Google Chat service account is missing "${fieldName}"`);
-    })()
-  );
+  const value = readOptionalTrimmedString(record, fieldName);
+  if (value === undefined) {
+    throw new Error(`Google Chat service account is missing "${fieldName}"`);
+  }
+  return value;
 }
 
-function assertExactUrlField(
+function assertExactField(
   record: Record<string, unknown>,
   fieldName: string,
   expectedUrl: string,
@@ -266,22 +127,6 @@ function assertExactUrlField(
   }
 }
 
-function assertUrlPrefixField(
-  record: Record<string, unknown>,
-  fieldName: string,
-  expectedPrefix: string,
-): void {
-  const value = readOptionalTrimmedString(record, fieldName);
-  if (!value) {
-    return;
-  }
-  if (!value.startsWith(expectedPrefix)) {
-    throw new Error(
-      `Google Chat service account field "${fieldName}" must start with ${expectedPrefix}, got ${value}`,
-    );
-  }
-}
-
 function validateGoogleChatServiceAccountCredentials(
   credentials: Record<string, unknown>,
 ): GoogleChatServiceAccountCredentials {
@@ -290,22 +135,33 @@ function validateGoogleChatServiceAccountCredentials(
     throw new Error(`Google Chat credentials must use service_account auth, got "${type}" instead`);
   }
 
-  readRequiredTrimmedString(credentials, "client_email");
-  readRequiredTrimmedString(credentials, "private_key");
+  const clientEmail = readRequiredTrimmedString(credentials, "client_email");
+  const privateKey = readRequiredTrimmedString(credentials, "private_key");
 
-  const universeDomain = readOptionalTrimmedString(credentials, "universe_domain");
-  if (universeDomain && universeDomain !== GOOGLE_AUTH_UNIVERSE_DOMAIN) {
+  assertExactField(credentials, "universe_domain", GOOGLE_AUTH_UNIVERSE_DOMAIN);
+  assertExactField(credentials, "auth_uri", GOOGLE_AUTH_URI);
+  assertExactField(credentials, "auth_provider_x509_cert_url", GOOGLE_AUTH_PROVIDER_CERTS_URL);
+  assertExactField(credentials, "token_uri", GOOGLE_AUTH_TOKEN_URI);
+  const certUrl = readOptionalTrimmedString(credentials, "client_x509_cert_url");
+  if (certUrl && !certUrl.startsWith(GOOGLE_CLIENT_CERTS_URL_PREFIX)) {
     throw new Error(
-      `Google Chat service account field "universe_domain" must be ${GOOGLE_AUTH_UNIVERSE_DOMAIN}, got ${universeDomain}`,
+      `Google Chat service account field "client_x509_cert_url" must start with ${GOOGLE_CLIENT_CERTS_URL_PREFIX}, got ${certUrl}`,
     );
   }
 
-  assertExactUrlField(credentials, "auth_uri", GOOGLE_AUTH_URI);
-  assertExactUrlField(credentials, "auth_provider_x509_cert_url", GOOGLE_AUTH_PROVIDER_CERTS_URL);
-  assertExactUrlField(credentials, "token_uri", GOOGLE_AUTH_TOKEN_URI);
-  assertUrlPrefixField(credentials, "client_x509_cert_url", GOOGLE_CLIENT_CERTS_URL_PREFIX);
+  return {
+    ...credentials,
+    client_email: clientEmail,
+    private_key: privateKey,
+  };
+}
 
-  return credentials as GoogleChatServiceAccountCredentials;
+function sanitizeCredentialFileReadError(error: unknown): Error {
+  return new Error(
+    extractErrorCode(error) === "too-large"
+      ? `Google Chat service account file exceeds ${MAX_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE_BYTES} bytes.`
+      : "Failed to load Google Chat service account file.",
+  );
 }
 
 async function readCredentialsFile(filePath: string): Promise<Record<string, unknown>> {
@@ -317,8 +173,8 @@ async function readCredentialsFile(filePath: string): Promise<Record<string, unk
   let handle: Awaited<ReturnType<typeof fs.open>> | null;
   try {
     handle = await fs.open(resolvedPath, "r");
-  } catch {
-    throw new Error("Failed to load Google Chat service account file.");
+  } catch (error) {
+    throw sanitizeCredentialFileReadError(error);
   }
 
   try {
@@ -326,22 +182,13 @@ async function readCredentialsFile(filePath: string): Promise<Record<string, unk
     if (!stat.isFile()) {
       throw new Error("Google Chat service account file must be a regular file.");
     }
-    if (stat.size > MAX_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE_BYTES) {
-      throw new Error(
-        `Google Chat service account file exceeds ${MAX_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE_BYTES} bytes.`,
-      );
-    }
-
     let raw: string;
     try {
-      raw = await handle.readFile({ encoding: "utf8" });
-    } catch {
-      throw new Error("Failed to load Google Chat service account file.");
-    }
-    if (Buffer.byteLength(raw, "utf8") > MAX_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE_BYTES) {
-      throw new Error(
-        `Google Chat service account file exceeds ${MAX_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE_BYTES} bytes.`,
-      );
+      raw = (
+        await readFileHandleBounded(handle, MAX_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE_BYTES)
+      ).toString("utf8");
+    } catch (error) {
+      throw sanitizeCredentialFileReadError(error);
     }
 
     let parsed: unknown;
@@ -351,20 +198,20 @@ async function readCredentialsFile(filePath: string): Promise<Record<string, unk
       throw new Error("Invalid Google Chat service account JSON.");
     }
 
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    if (!isRecord(parsed)) {
       throw new Error("Google Chat service account file must contain a JSON object.");
     }
-    return parsed as Record<string, unknown>;
+    return parsed;
   } finally {
     await handle.close().catch(() => {});
   }
 }
 
-function sanitizeGoogleAuthInit(init?: RequestInit): RequestInit | undefined {
+function sanitizeGoogleAuthInit(init?: GoogleAuthTransportInit): RequestInit | undefined {
   if (!init) {
     return undefined;
   }
-  const nextInit = { ...(init as GuardedGoogleAuthRequestInit) };
+  const nextInit = { ...init };
   delete nextInit.agent;
   delete nextInit.cert;
   delete nextInit.dispatcher;
@@ -379,7 +226,7 @@ function resolveGoogleAuthDispatcherPolicy(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): {
-  dispatcherPolicy?: PinnedDispatcherPolicy;
+  dispatcherPolicy: PinnedDispatcherPolicy;
   init?: RequestInit;
 } {
   const requestUrl =
@@ -387,79 +234,57 @@ function resolveGoogleAuthDispatcherPolicy(
       ? new URL(input.url)
       : new URL(typeof input === "string" ? input : input.toString());
   const nextInit = sanitizeGoogleAuthInit(init);
-  const googleAuthInit = (init ?? {}) as GuardedGoogleAuthRequestInit;
-  const tlsOptions = resolveGoogleAuthTlsOptions(googleAuthInit, requestUrl);
-  const proxyBypassed = shouldBypassGoogleAuthProxy(
-    requestUrl,
-    Array.isArray(googleAuthInit.noProxy) ? (googleAuthInit.noProxy as ProxyRule[]) : [],
-  );
-  const agent = resolveGoogleAuthAgent(googleAuthInit, requestUrl);
-  const explicitProxy =
-    readGoogleAuthProxyUrl(googleAuthInit.proxy) ??
-    (hasProxyAgentShape(agent) ? agent.proxy.toString() : undefined);
-
-  if (!proxyBypassed && explicitProxy) {
+  const googleAuthInit = (init ?? {}) as GoogleAuthTransportInit;
+  const agent =
+    typeof googleAuthInit.agent === "function"
+      ? googleAuthInit.agent(requestUrl)
+      : googleAuthInit.agent;
+  const tlsOptions = resolveGoogleAuthTlsOptions(googleAuthInit, agent);
+  if (hasProxyAgentShape(agent)) {
     return {
       dispatcherPolicy: {
         allowPrivateProxy: true,
         mode: "explicit-proxy",
-        ...(hasTlsOptions(tlsOptions) ? { proxyTls: { ...tlsOptions } } : {}),
-        proxyUrl: explicitProxy,
+        proxyUrl: agent.proxy.toString(),
+        ...(hasTlsOptions(tlsOptions) ? { proxyTls: tlsOptions } : {}),
       },
       init: nextInit,
     };
   }
 
-  const envProxyUrl = proxyBypassed
-    ? undefined
-    : resolveGoogleAuthEnvProxyUrl(requestUrl.protocol === "http:" ? "http" : "https");
-  if (envProxyUrl) {
-    return {
-      dispatcherPolicy: {
-        mode: "env-proxy",
-        ...(hasTlsOptions(tlsOptions) ? { proxyTls: { ...tlsOptions } } : {}),
-      },
-      init: nextInit,
-    };
-  }
-
-  if (hasTlsOptions(tlsOptions)) {
-    return {
-      dispatcherPolicy: {
-        connect: { ...tlsOptions },
-        mode: "direct",
-      },
-      init: nextInit,
-    };
-  }
-
-  return { init: nextInit };
+  return {
+    dispatcherPolicy: {
+      mode: "direct",
+      ...(hasTlsOptions(tlsOptions) ? { connect: tlsOptions } : {}),
+    },
+    init: nextInit,
+  };
 }
 
-export function createGoogleAuthFetch(baseFetch?: FetchLike): FetchLike {
-  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const url = input instanceof Request ? input.url : String(input);
-    const guardedOptions = resolveGoogleAuthDispatcherPolicy(input, init);
-    const { response, release } = await fetchWithSsrFGuard({
-      auditContext: GOOGLE_AUTH_AUDIT_CONTEXT,
-      dispatcherPolicy: guardedOptions.dispatcherPolicy,
-      init: guardedOptions.init,
-      policy: GOOGLE_AUTH_POLICY,
-      url,
-      ...(baseFetch ? { fetchImpl: baseFetch } : {}),
+async function googleAuthFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const url = input instanceof Request ? input.url : String(input);
+  const guardedOptions = resolveGoogleAuthDispatcherPolicy(input, init);
+  const { response, release } = await fetchWithSsrFGuard({
+    auditContext: "googlechat.auth.google-auth",
+    dispatcherPolicy: guardedOptions.dispatcherPolicy,
+    init: guardedOptions.init,
+    policy: GOOGLE_AUTH_POLICY,
+    signal: guardedOptions.init?.signal ?? undefined,
+    timeoutMs: GOOGLE_AUTH_FETCH_TIMEOUT_MS,
+    url,
+  });
+  try {
+    const body = await readGoogleAuthResponseBytes(response);
+    const bufferedBody = Uint8Array.from(body);
+    return new Response(bufferedBody.buffer, {
+      headers: response.headers,
+      status: response.status,
+      statusText: response.statusText,
     });
-    try {
-      const body = await readGoogleAuthResponseBytes(response);
-      const bufferedBody = Uint8Array.from(body);
-      return new Response(bufferedBody.buffer, {
-        headers: response.headers,
-        status: response.status,
-        statusText: response.statusText,
-      });
-    } finally {
-      await release();
-    }
-  };
+  } finally {
+    void response.body?.cancel().catch(() => undefined);
+    await release();
+  }
 }
 
 async function readGoogleAuthResponseBytes(response: Response): Promise<Uint8Array> {
@@ -471,78 +296,29 @@ async function readGoogleAuthResponseBytes(response: Response): Promise<Uint8Arr
     }
   }
 
-  const reader = response.body?.getReader();
-  if (!reader) {
+  if (!response.body) {
     throw new Error(
       "Google auth response body stream unavailable; refusing to buffer unbounded response.",
     );
   }
 
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (!value) {
-        continue;
-      }
-      total += value.byteLength;
-      if (total > MAX_GOOGLE_AUTH_RESPONSE_BYTES) {
-        try {
-          await reader.cancel("Google auth response exceeded buffer limit");
-        } catch {
-          // Ignore cancellation errors; the caller still releases the dispatcher.
-        }
-        throw new Error(`Google auth response exceeds ${MAX_GOOGLE_AUTH_RESPONSE_BYTES} bytes.`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
+  return await readResponseWithLimit(response, MAX_GOOGLE_AUTH_RESPONSE_BYTES, {
+    onOverflow: () =>
+      new Error(`Google auth response exceeds ${MAX_GOOGLE_AUTH_RESPONSE_BYTES} bytes.`),
+  });
 }
 
 export async function loadGoogleAuthRuntime(): Promise<GoogleAuthRuntime> {
-  if (!googleAuthRuntimePromise) {
-    googleAuthRuntimePromise = (async () => {
-      try {
-        const [googleAuthModule, gaxiosModule] = await Promise.all([
-          import("google-auth-library"),
-          import("gaxios"),
-        ]);
-        return {
-          Gaxios: gaxiosModule.Gaxios,
-          GoogleAuth: googleAuthModule.GoogleAuth,
-          OAuth2Client: googleAuthModule.OAuth2Client,
-        };
-      } catch (error) {
-        googleAuthRuntimePromise = null;
-        throw error;
-      }
-    })();
-  }
+  googleAuthRuntimePromise ??= import("google-auth-library").catch((error: unknown) => {
+    googleAuthRuntimePromise = null;
+    throw error;
+  });
   return await googleAuthRuntimePromise;
 }
 
 export async function getGoogleAuthTransport(): Promise<GoogleAuthTransport> {
-  const { Gaxios } = await loadGoogleAuthRuntime();
-  return installGoogleAuthHeaderCompatibilityInterceptor(
-    new Gaxios({
-      fetchImplementation: createGoogleAuthFetch(),
-    }),
-  );
+  const { gaxios } = await loadGoogleAuthRuntime();
+  return new gaxios.Gaxios({ fetchImplementation: googleAuthFetch });
 }
 
 export async function resolveValidatedGoogleChatCredentials(
@@ -557,14 +333,3 @@ export async function resolveValidatedGoogleChatCredentials(
   }
   return null;
 }
-
-export const testing = {
-  resetGoogleAuthRuntimeForTests(): void {
-    googleAuthRuntimePromise = null;
-  },
-  normalizeGoogleAuthPreparedRequestHeaders,
-  normalizeGoogleAuthResponseHeaders,
-  resolveGoogleAuthEnvProxyUrl,
-  validateGoogleChatServiceAccountCredentials,
-};
-export { testing as __testing };

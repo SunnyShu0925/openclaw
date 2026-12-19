@@ -1,48 +1,96 @@
+import { MAX_DATE_TIMESTAMP_MS } from "@openclaw/normalization-core/number-coercion";
 import { describe, expect, it, vi } from "vitest";
+import { createCronRegressionState } from "../../test/helpers/cron/service-regression-fixtures.js";
+import { openOpenClawStateDatabase } from "../state/openclaw-state-db.js";
+import { makeCronJob } from "./delivery.test-helpers.js";
 import { setupCronServiceSuite } from "./service.test-harness.js";
-import { start, status } from "./service/ops.js";
-import { createCronServiceState } from "./service/state.js";
-import { onTimer } from "./service/timer.js";
-import { saveCronStore } from "./store.js";
-import type { CronJob } from "./types.js";
+import { start } from "./service/ops-lifecycle.js";
+import { status } from "./service/ops-read.js";
+import type { CronServiceDeps } from "./service/state.js";
+import { onTimer, runMissedJobs } from "./service/timer.test-support.js";
+import { loadCronStore, saveCronStore } from "./store.js";
+import { cronStoreKey } from "./store/key.js";
+import type { CronJob, CronStoredJob } from "./types.js";
 
 const { logger: noopLogger, makeStorePath } = setupCronServiceSuite({
   prefix: "openclaw-cron-overflow-",
   baseTimeIso: "2025-12-13T17:00:00.000Z",
 });
 
+function makeState(storePath: string, overrides: Partial<CronServiceDeps>) {
+  return createCronRegressionState({
+    storePath,
+    log: noopLogger,
+    runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+    ...overrides,
+  });
+}
+
 describe("CronService startup catch-up repair scoping", () => {
-  function createHourlyCronJob(id: string, nextRunAtMs: number): CronJob {
-    return {
+  function createJob(id: string, nextRunAtMs: number, schedule: CronJob["schedule"]): CronJob {
+    return makeCronJob({
       id,
-      name: `job-${id}`,
-      enabled: true,
-      createdAtMs: nextRunAtMs - 60_000,
-      updatedAtMs: nextRunAtMs - 60_000,
-      schedule: { kind: "cron", expr: "0 * * * *", tz: "UTC" },
+      schedule,
       sessionTarget: "main",
-      wakeMode: "next-heartbeat",
       payload: { kind: "systemEvent", text: `tick-${id}` },
       state: { nextRunAtMs },
-    };
+    });
   }
-
-  function createDailyCronJob(id: string, nextRunAtMs: number): CronJob {
-    return {
-      id,
-      name: `job-${id}`,
-      enabled: true,
-      createdAtMs: nextRunAtMs - 60_000,
-      updatedAtMs: nextRunAtMs - 60_000,
-      schedule: { kind: "cron", expr: "0 9 * * *", tz: "UTC" },
-      sessionTarget: "main",
-      wakeMode: "next-heartbeat",
-      payload: { kind: "systemEvent", text: `tick-${id}` },
-      state: { nextRunAtMs },
+  const createHourlyCronJob = (id: string, next: number) =>
+    createJob(id, next, { kind: "cron", expr: "0 * * * *", tz: "UTC" });
+  const createDailyCronJob = (id: string, next: number) =>
+    createJob(id, next, { kind: "cron", expr: "0 9 * * *", tz: "UTC" });
+  it("persists skipped recurring slots before the first tick even with an empty startup plan", async () => {
+    const store = await makeStorePath();
+    const now = Date.now();
+    const dueAt = now - 60_000;
+    const tomorrow = Date.parse("2025-12-14T09:00:00.000Z");
+    const daily = createDailyCronJob("missed-daily", dueAt);
+    daily.state.lastRunAtMs = Date.parse("2025-12-12T09:00:00.000Z");
+    const every: CronJob = {
+      ...createJob("missed-every", dueAt, { kind: "every", everyMs: 60_000, anchorMs: dueAt }),
+      sessionTarget: "isolated",
+      payload: { kind: "agentTurn", message: "interval reminder" },
     };
-  }
+    const jobs = [
+      daily,
+      every,
+      { ...daily, id: "history-only-miss", state: { ...daily.state, nextRunAtMs: tomorrow } },
+      createDailyCronJob("future-daily", tomorrow),
+      { ...every, id: "future-every", state: { nextRunAtMs: now + 30_000 } },
+    ];
+    await saveCronStore(store.storePath, { version: 1, jobs });
+    const before = await loadCronStore(store.storePath);
+    const state = makeState(store.storePath, {
+      cronConfig: { skipMissedJobs: true },
+      nowMs: () => now,
+    });
+    const expectNoExecution = () => {
+      expect(state.deps.runSessionEvent).not.toHaveBeenCalled();
+      expect(state.deps.runIsolatedAgentJob).not.toHaveBeenCalled();
+    };
 
-  it("keeps the overflow daily-cron catch-up deferral after start()'s maintenance pass", async () => {
+    await runMissedJobs(state, { deferAgentWork: true });
+
+    const persisted = await loadCronStore(store.storePath);
+    for (const job of persisted.jobs) {
+      expect(job.state.nextRunAtMs).toBeGreaterThan(now);
+      expect(job.state.lastRunAtMs).toBe(
+        before.jobs.find((original) => original.id === job.id)?.state.lastRunAtMs,
+      );
+      if (job.id.startsWith("future-")) {
+        expect(job).toEqual(before.jobs.find((original) => original.id === job.id));
+      }
+    }
+    expect(persisted.jobs.find((job) => job.id === daily.id)?.state.nextRunAtMs).toBe(tomorrow);
+    expect(persisted.jobs.find((job) => job.id === every.id)?.state.nextRunAtMs).toBe(now + 60_000);
+    expectNoExecution();
+
+    await onTimer(state);
+    expectNoExecution();
+  });
+
+  it("keeps the overflow daily-cron catch-up deferral across a second restart", async () => {
     const store = await makeStorePath();
     const startNow = Date.parse("2025-12-13T17:00:00.000Z");
     let now = startNow;
@@ -51,77 +99,115 @@ describe("CronService startup catch-up repair scoping", () => {
     await saveCronStore(store.storePath, {
       version: 1,
       jobs: [
-        createHourlyCronJob("hourly-0", Date.parse("2025-12-13T03:00:00.000Z")),
-        createHourlyCronJob("hourly-1", Date.parse("2025-12-13T04:00:00.000Z")),
-        createHourlyCronJob("hourly-2", Date.parse("2025-12-13T05:00:00.000Z")),
-        createHourlyCronJob("hourly-3", Date.parse("2025-12-13T06:00:00.000Z")),
-        createHourlyCronJob("hourly-4", Date.parse("2025-12-13T07:00:00.000Z")),
-        createDailyCronJob("daily-overflow", Date.parse("2025-12-13T09:00:00.000Z")),
+        ...Array.from({ length: 5 }, (_, i) =>
+          createHourlyCronJob(`hourly-${i}`, startNow - (14 - i) * 3_600_000),
+        ),
+        {
+          ...createDailyCronJob("daily-overflow", Date.parse("2025-12-13T09:00:00.000Z")),
+          runtimeAuthorityRecoveryRequired: true,
+        },
       ],
     });
 
-    const state = createCronServiceState({
-      cronEnabled: true,
-      storePath: store.storePath,
-      log: noopLogger,
-      nowMs: () => now,
-      enqueueSystemEvent: vi.fn(),
-      requestHeartbeat: vi.fn(),
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
-    });
+    const createState = () => makeState(store.storePath, { nowMs: () => now });
+    const state = createState();
 
     await start(state);
 
     const deferred = state.store?.jobs.find((job) => job.id === "daily-overflow");
-
-    expect(deferred?.state.nextRunAtMs).toBe(startNow + 5_000);
-    expect(deferred?.state.nextRunAtMs).not.toBe(tomorrowNaturalSlot);
-    expect(state.pendingCatchupDeferralJobIds.has("daily-overflow")).toBe(true);
-
+    const expectDeferred = (job: CronStoredJob | undefined) =>
+      expect(job).toMatchObject({
+        runtimeAuthorityRecoveryRequired: true,
+        state: { nextRunAtMs: startNow + 145_000, startupCatchupAtMs: startNow + 145_000 },
+      });
+    expectDeferred(deferred);
     await status(state);
-    expect(deferred?.state.nextRunAtMs).toBe(startNow + 5_000);
+    expect(deferred?.state.nextRunAtMs).toBe(startNow + 145_000);
+    state.stopped = true;
+    now = startNow + 3_000;
 
-    now = startNow + 5_005;
-    await onTimer(state);
+    const restartedState = createState();
+    await start(restartedState);
 
-    const completed = state.store?.jobs.find((job) => job.id === "daily-overflow");
+    const restarted = restartedState.store?.jobs.find((job) => job.id === "daily-overflow");
+    expectDeferred(restarted);
+
+    now = startNow + 145_005;
+    await onTimer(restartedState);
+
+    const completed = restartedState.store?.jobs.find((job) => job.id === "daily-overflow");
     expect(completed?.state.lastRunStatus).toBe("ok");
     expect(completed?.state.nextRunAtMs).toBe(tomorrowNaturalSlot);
-    expect(state.pendingCatchupDeferralJobIds.has("daily-overflow")).toBe(false);
+    expect(completed?.state.startupCatchupAtMs).toBeUndefined();
 
-    state.stopped = true;
-    await store.cleanup();
+    restartedState.stopped = true;
   });
 
-  it("still repairs a stale future cron slot on start() when no jobs were deferred", async () => {
+  it("disables startup catch-up deferrals that exceed the Date range", async () => {
     const store = await makeStorePath();
-    const startNow = Date.parse("2025-12-13T17:00:00.000Z");
-    const staleFutureSlot = Date.parse("2025-12-13T18:00:00.000Z");
-    const naturalSlot = Date.parse("2025-12-14T09:00:00.000Z");
-
+    const now = MAX_DATE_TIMESTAMP_MS - 2_000;
     await saveCronStore(store.storePath, {
       version: 1,
-      jobs: [createDailyCronJob("daily-stale-future", staleFutureSlot)],
+      jobs: [60_000, 50_000, 40_000].map((offset, i) =>
+        createJob(`date-limit-${i}`, now - offset, {
+          kind: "every",
+          everyMs: MAX_DATE_TIMESTAMP_MS,
+          anchorMs: 0,
+        }),
+      ),
     });
-
-    const state = createCronServiceState({
-      cronEnabled: true,
-      storePath: store.storePath,
-      log: noopLogger,
-      nowMs: () => startNow,
-      enqueueSystemEvent: vi.fn(),
-      requestHeartbeat: vi.fn(),
-      runIsolatedAgentJob: vi.fn(async () => ({ status: "ok" as const })),
+    const order: string[] = [];
+    const deferredAutoDisableReasons = new Set([
+      "cron:date-limit-1:auto-disabled",
+      "cron:date-limit-2:auto-disabled",
+    ]);
+    const enqueueSessionEvent = vi.fn((_text: string, context?: { contextKey?: string }) => {
+      if (context?.contextKey && deferredAutoDisableReasons.has(context.contextKey)) {
+        if (!order.includes("persist")) {
+          const rows = openOpenClawStateDatabase()
+            .db.prepare(
+              "SELECT state_json AS stateJson FROM cron_jobs WHERE store_key = ? AND job_id IN (?, ?) ORDER BY job_id",
+            )
+            .all(cronStoreKey(store.storePath), "date-limit-1", "date-limit-2") as {
+            stateJson: string;
+          }[];
+          expect(rows).toHaveLength(2);
+          for (const row of rows) {
+            expect(JSON.parse(row.stateJson)).toMatchObject({
+              autoDisabled: { reason: "schedule-errors" },
+            });
+          }
+          order.push("persist");
+        }
+        order.push("notify");
+      }
     });
+    const state = makeState(store.storePath, {
+      nowMs: () => now,
+      enqueueSessionEvent,
+      maxMissedJobsPerRestart: 1,
+      missedJobStaggerMs: 5_000,
+    });
+    await runMissedJobs(state);
 
-    await start(state);
-
-    const repaired = state.store?.jobs.find((job) => job.id === "daily-stale-future");
-
-    expect(repaired?.state.nextRunAtMs).toBe(naturalSlot);
-    expect(repaired?.state.nextRunAtMs).not.toBe(staleFutureSlot);
-
-    state.stopped = true;
-    await store.cleanup();
+    const expectDisabled = (jobs: CronJob[]) => {
+      const deferred = jobs.filter((job) => job.id !== "date-limit-0");
+      expect(deferred).toHaveLength(2);
+      for (const { enabled, state: jobState } of deferred) {
+        expect([enabled, jobState.nextRunAtMs, jobState.startupCatchupAtMs]).toEqual([
+          false,
+          undefined,
+          undefined,
+        ]);
+        expect(jobState.autoDisabled).toEqual({
+          reason: "schedule-errors",
+          atMs: now,
+          consecutiveErrors: 1,
+        });
+      }
+    };
+    expectDisabled(state.store?.jobs ?? []);
+    expect(order).toEqual(["persist", "notify", "notify"]);
+    expectDisabled((await loadCronStore(store.storePath)).jobs);
   });
 });

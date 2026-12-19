@@ -1,68 +1,60 @@
-// Agent delivery planning resolves final reply destinations from explicit
-// options, session history, turn source, bindings, and channel route hooks.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-import type { ChannelOutboundTargetMode } from "../../channels/plugins/types.public.js";
-import type { ChannelId } from "../../channels/plugins/types.public.js";
+import { resolveChannelDefaultAccountId } from "../../channels/plugins/helpers.js";
+import type { AnyChannelPlugin as ChannelPlugin } from "../../channels/plugins/types.plugin.js";
+import type { ChannelId, ChannelOutboundTargetMode } from "../../channels/plugins/types.public.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { normalizeAccountId } from "../../utils/account-id.js";
+import { normalizeOptionalAccountId } from "../../routing/account-id.js";
+import { buildAgentMainSessionKey, normalizeAgentId } from "../../routing/session-key.js";
+import { assertAgentDatabaseAdmitted } from "../../state/agent-database-admission.js";
+import { waitForAgentDatabaseWriteAdmission } from "../../state/agent-database-preparation-context.js";
 import {
   INTERNAL_MESSAGE_CHANNEL,
   isDeliverableMessageChannel,
   isGatewayMessageChannel,
   normalizeMessageChannel,
-  type GatewayMessageChannel,
 } from "../../utils/message-channel.js";
 import { resolveOutboundChannelPlugin } from "./channel-resolution.js";
 import { resolveOutboundSessionRoute } from "./outbound-session.js";
-import { isReservedTargetLiteralError } from "./target-errors.js";
+import { isSharedMainDirectAlias } from "./shared-main-direct-alias.js";
 import { resolveChannelTarget, type ResolvedMessagingTarget } from "./target-resolver.js";
-import type { OutboundTargetResolution } from "./targets.js";
 import {
+  type OutboundTargetResolution,
   resolveOutboundTarget,
   resolveSessionDeliveryTarget,
   type SessionDeliveryTarget,
 } from "./targets.js";
 
-export type AgentDeliveryPlan = {
+type AgentDeliveryPlan = {
   baseDelivery: SessionDeliveryTarget;
-  resolvedChannel: GatewayMessageChannel;
+  resolvedChannel: string;
+  plugin?: ChannelPlugin;
   resolvedTo?: string;
   resolvedAccountId?: string;
   resolvedThreadId?: string | number;
   deliveryTargetMode?: ChannelOutboundTargetMode;
+  resolvedSessionKey?: string;
   targetResolutionError?: Error;
 };
 
-export function resolveAgentDeliveryPlan(params: {
+function resolveAgentDeliveryPlan(params: {
   sessionEntry?: SessionEntry;
   requestedChannel?: string;
   explicitTo?: string;
   explicitThreadId?: string | number;
   accountId?: string;
   wantsDelivery: boolean;
-  /**
-   * The channel that originated the current agent turn.  When provided,
-   * overrides session-level `lastChannel` to prevent cross-channel reply
-   * routing in shared sessions (dmScope="main").
-   *
-   * @see https://github.com/openclaw/openclaw/issues/24152
-   */
   turnSourceChannel?: string;
-  /** Turn-source `to` — paired with `turnSourceChannel`. */
   turnSourceTo?: string;
-  /** Turn-source `accountId` — paired with `turnSourceChannel`. */
   turnSourceAccountId?: string;
-  /** Turn-source `threadId` — paired with `turnSourceChannel`. */
   turnSourceThreadId?: string | number;
 }): AgentDeliveryPlan {
   const requestedRaw = normalizeOptionalString(params.requestedChannel) ?? "";
   const normalizedRequested = requestedRaw ? normalizeMessageChannel(requestedRaw) : undefined;
   const requestedChannel = normalizedRequested || "last";
 
-  const explicitTo = normalizeOptionalString(params.explicitTo) ?? undefined;
+  const explicitTo = normalizeOptionalString(params.explicitTo);
 
-  // Resolve turn-source channel for cross-channel safety.
   const normalizedTurnSource = params.turnSourceChannel
     ? normalizeMessageChannel(params.turnSourceChannel)
     : undefined;
@@ -70,8 +62,8 @@ export function resolveAgentDeliveryPlan(params: {
     normalizedTurnSource && isDeliverableMessageChannel(normalizedTurnSource)
       ? normalizedTurnSource
       : undefined;
-  const turnSourceTo = normalizeOptionalString(params.turnSourceTo) ?? undefined;
-  const turnSourceAccountId = normalizeAccountId(params.turnSourceAccountId);
+  const turnSourceTo = normalizeOptionalString(params.turnSourceTo);
+  const turnSourceAccountId = normalizeOptionalAccountId(params.turnSourceAccountId);
   const turnSourceThreadId =
     params.turnSourceThreadId != null && params.turnSourceThreadId !== ""
       ? params.turnSourceThreadId
@@ -88,26 +80,12 @@ export function resolveAgentDeliveryPlan(params: {
     turnSourceThreadId,
   });
 
-  const resolvedChannel = (() => {
-    if (requestedChannel === INTERNAL_MESSAGE_CHANNEL) {
-      return INTERNAL_MESSAGE_CHANNEL;
-    }
-    if (requestedChannel === "last") {
-      if (baseDelivery.channel && baseDelivery.channel !== INTERNAL_MESSAGE_CHANNEL) {
-        return baseDelivery.channel;
-      }
-      return INTERNAL_MESSAGE_CHANNEL;
-    }
-
-    if (isGatewayMessageChannel(requestedChannel)) {
-      return requestedChannel;
-    }
-
-    if (baseDelivery.channel && baseDelivery.channel !== INTERNAL_MESSAGE_CHANNEL) {
-      return baseDelivery.channel;
-    }
-    return INTERNAL_MESSAGE_CHANNEL;
-  })();
+  const resolvedChannel =
+    requestedChannel === INTERNAL_MESSAGE_CHANNEL
+      ? INTERNAL_MESSAGE_CHANNEL
+      : requestedChannel !== "last" && isGatewayMessageChannel(requestedChannel)
+        ? requestedChannel
+        : baseDelivery.channel || INTERNAL_MESSAGE_CHANNEL;
 
   const deliveryTargetMode = explicitTo
     ? "explicit"
@@ -116,7 +94,7 @@ export function resolveAgentDeliveryPlan(params: {
       : undefined;
 
   const resolvedAccountId =
-    normalizeAccountId(params.accountId) ??
+    normalizeOptionalAccountId(params.accountId) ??
     (deliveryTargetMode === "implicit" ? baseDelivery.accountId : undefined);
 
   let resolvedTo = explicitTo;
@@ -143,100 +121,186 @@ export async function resolveAgentDeliveryPlanWithSessionRoute(
     cfg: OpenClawConfig;
     agentId: string;
     currentSessionKey?: string;
+    sessionRouteMode?: "plugin-only" | "allow-fallback";
+    preparedPlugin?: ChannelPlugin;
   },
 ): Promise<AgentDeliveryPlan> {
+  await waitForAgentDatabaseWriteAdmission(params.agentId);
+  assertAgentDatabaseAdmitted(params.agentId);
   const plan = resolveAgentDeliveryPlan(params);
-  const { resolvedChannel, resolvedTo } = plan;
-  if (!params.wantsDelivery || !resolvedTo || !isDeliverableMessageChannel(resolvedChannel)) {
+  const { resolvedChannel } = plan;
+  if (!params.wantsDelivery || !isDeliverableMessageChannel(resolvedChannel)) {
     return plan;
   }
-  const plugin = resolveOutboundChannelPlugin({
-    channel: resolvedChannel,
-    cfg: params.cfg,
-    allowBootstrap: true,
-  });
-  if (!plugin?.messaging?.resolveOutboundSessionRoute) {
+  const plugin =
+    params.preparedPlugin ??
+    resolveOutboundChannelPlugin({
+      channel: resolvedChannel,
+      cfg: params.cfg,
+      agentId: params.agentId,
+      allowBootstrap: true,
+    });
+  if (!plugin) {
     return plan;
   }
-  const normalizedTarget = resolveOutboundTarget({
+  plan.plugin = plugin;
+  const hasPluginSessionRoute = Boolean(plugin.messaging?.resolveOutboundSessionRoute);
+  const hasPluginTargetResolver = Boolean(plugin.messaging?.targetResolver);
+  const hasPluginConcreteTargetResolver = Boolean(plugin.messaging?.targetResolver?.resolveTarget);
+  if (
+    !hasPluginSessionRoute &&
+    !hasPluginTargetResolver &&
+    params.sessionRouteMode !== "allow-fallback"
+  ) {
+    return plan;
+  }
+  plan.resolvedAccountId ??=
+    params.sessionRouteMode === "allow-fallback"
+      ? resolveChannelDefaultAccountId({ plugin, cfg: params.cfg })
+      : undefined;
+  const normalizedTarget = await resolveOutboundTarget({
     channel: resolvedChannel,
-    to: resolvedTo,
+    plugin,
+    to: plan.resolvedTo,
     cfg: params.cfg,
     accountId: plan.resolvedAccountId,
     mode: plan.deliveryTargetMode ?? "explicit",
   });
-  let sessionRouteTarget: string;
-  let resolvedSessionRouteTarget: ResolvedMessagingTarget | undefined;
-  if (normalizedTarget.ok) {
-    sessionRouteTarget = normalizedTarget.to;
-  } else {
-    if (!isReservedTargetLiteralError(normalizedTarget.error)) {
-      return { ...plan, targetResolutionError: normalizedTarget.error };
-    }
-    const resolvedTarget = await resolveChannelTarget({
-      cfg: params.cfg,
-      channel: resolvedChannel as ChannelId,
-      input: resolvedTo,
-      accountId: plan.resolvedAccountId,
-      unknownTargetMode: "normalized",
-      plugin,
-    });
-    if (!resolvedTarget.ok) {
-      return { ...plan, targetResolutionError: resolvedTarget.error };
-    }
-    sessionRouteTarget = resolvedTarget.target.to;
-    resolvedSessionRouteTarget = resolvedTarget.target;
+  const targetInput = normalizedTarget.ok ? normalizedTarget.to : plan.resolvedTo;
+  if (!targetInput) {
+    return normalizedTarget.ok ? plan : { ...plan, targetResolutionError: normalizedTarget.error };
+  }
+  const resolvedTarget = await resolveChannelTarget({
+    cfg: params.cfg,
+    channel: resolvedChannel as ChannelId,
+    input: targetInput,
+    accountId: plan.resolvedAccountId,
+    unknownTargetMode: hasPluginConcreteTargetResolver ? "error" : "normalized",
+    plugin,
+  });
+  if (!resolvedTarget.ok) {
+    return { ...plan, targetResolutionError: resolvedTarget.error };
+  }
+  if (!normalizedTarget.ok && resolvedTarget.target.resolutionSource === "normalized") {
+    return { ...plan, targetResolutionError: normalizedTarget.error };
+  }
+  const sessionRouteTarget = resolvedTarget.target.to;
+  const resolvedSessionRouteTarget: ResolvedMessagingTarget | undefined =
+    !normalizedTarget.ok ||
+    normalizedTarget.to !== resolvedTarget.target.to ||
+    resolvedTarget.target.resolutionSource === "directory"
+      ? resolvedTarget.target
+      : undefined;
+  plan.resolvedTo = sessionRouteTarget;
+  if (!hasPluginSessionRoute && params.sessionRouteMode !== "allow-fallback") {
+    return plan;
   }
   const explicitThreadId =
     params.explicitThreadId != null && params.explicitThreadId !== ""
       ? params.explicitThreadId
       : undefined;
-  const route = await (async () => {
-    try {
-      return await resolveOutboundSessionRoute({
-        cfg: params.cfg,
-        channel: resolvedChannel as ChannelId,
-        agentId: params.agentId,
-        accountId: plan.resolvedAccountId,
-        target: sessionRouteTarget,
-        ...(resolvedSessionRouteTarget ? { resolvedTarget: resolvedSessionRouteTarget } : {}),
-        currentSessionKey: params.currentSessionKey,
-        threadId: plan.deliveryTargetMode === "explicit" ? explicitThreadId : plan.resolvedThreadId,
-      });
-    } catch {
-      return null;
-    }
-  })();
-  if (!route) {
-    if (resolvedSessionRouteTarget) {
-      return {
-        ...plan,
-        resolvedTo: resolvedSessionRouteTarget.to,
-        resolvedThreadId:
-          plan.deliveryTargetMode === "explicit" ? explicitThreadId : plan.resolvedThreadId,
-      };
-    }
-    return plan;
+  const requestedThreadId =
+    plan.deliveryTargetMode === "explicit" ? explicitThreadId : plan.resolvedThreadId;
+  const route = await resolveOutboundSessionRoute({
+    cfg: params.cfg,
+    channel: resolvedChannel as ChannelId,
+    plugin,
+    agentId: params.agentId,
+    accountId: plan.resolvedAccountId,
+    target: sessionRouteTarget,
+    ...(resolvedSessionRouteTarget ? { resolvedTarget: resolvedSessionRouteTarget } : {}),
+    currentSessionKey: params.currentSessionKey,
+    threadId: requestedThreadId,
+  }).catch(() => null);
+  const knownNonExactRoute =
+    params.sessionRouteMode === "allow-fallback" &&
+    (route?.recipientSessionExact === false || route?.recipientSessionExact === "direct-alias");
+  const usesIsolatedDeliveryIdentity =
+    route?.recipientSessionExact === "delivery-identity" &&
+    route.baseSessionKey !==
+      buildAgentMainSessionKey({ agentId: params.agentId, mainKey: params.cfg.session?.mainKey }) &&
+    route.baseSessionKey.startsWith(
+      `agent:${normalizeAgentId(params.agentId)}:${resolvedChannel}:`,
+    ) &&
+    (route.sessionKey === route.baseSessionKey ||
+      route.sessionKey.startsWith(`${route.baseSessionKey}:`));
+  const selectedRoute =
+    route &&
+    (route.recipientSessionExact === "delivery-identity"
+      ? usesIsolatedDeliveryIdentity
+      : !knownNonExactRoute ||
+        isSharedMainDirectAlias({
+          cfg: params.cfg,
+          agentId: params.agentId,
+          channel: resolvedChannel,
+          route,
+        }))
+      ? route
+      : null;
+  if (!selectedRoute) {
+    return resolvedSessionRouteTarget
+      ? { ...plan, resolvedTo: resolvedSessionRouteTarget.to, resolvedThreadId: requestedThreadId }
+      : plan;
   }
   return {
     ...plan,
-    resolvedTo: route.to,
-    resolvedThreadId:
-      route.threadId ??
-      (plan.deliveryTargetMode === "explicit" ? explicitThreadId : plan.resolvedThreadId),
+    resolvedSessionKey: selectedRoute.sessionKey,
+    resolvedTo: hasPluginSessionRoute
+      ? selectedRoute.to
+      : (resolvedSessionRouteTarget?.to ?? sessionRouteTarget),
+    resolvedThreadId: selectedRoute.threadId ?? requestedThreadId,
   };
 }
 
-export function resolveAgentOutboundTarget(params: {
+export async function resolveAgentExplicitRecipientSession(params: {
+  cfg: OpenClawConfig;
+  agentId: string;
+  channel: string;
+  to: string;
+  accountId?: string;
+  threadId?: string | number;
+}): Promise<{
+  sessionKey?: string;
+  channel?: string;
+  to?: string;
+  accountId?: string;
+  threadId?: string | number;
+  error?: Error;
+}> {
+  const plan = await resolveAgentDeliveryPlanWithSessionRoute({
+    cfg: params.cfg,
+    agentId: params.agentId,
+    requestedChannel: params.channel,
+    explicitTo: params.to,
+    explicitThreadId: params.threadId,
+    accountId: params.accountId,
+    wantsDelivery: true,
+    sessionRouteMode: "allow-fallback",
+  });
+  if (!plan.resolvedSessionKey && !plan.targetResolutionError) {
+    return {
+      error: new Error(`Unable to resolve a session route for channel "${params.channel}"`),
+    };
+  }
+  return {
+    sessionKey: plan.resolvedSessionKey,
+    channel: plan.resolvedChannel,
+    to: plan.resolvedTo,
+    accountId: plan.resolvedAccountId,
+    threadId: plan.resolvedThreadId,
+    error: plan.targetResolutionError,
+  };
+}
+
+export async function resolveAgentOutboundTarget(params: {
   cfg: OpenClawConfig;
   plan: AgentDeliveryPlan;
   targetMode?: ChannelOutboundTargetMode;
   validateExplicitTarget?: boolean;
-}): {
+}): Promise<{
   resolvedTarget: OutboundTargetResolution | null;
   resolvedTo?: string;
-  targetMode: ChannelOutboundTargetMode;
-} {
+}> {
   const targetMode =
     params.targetMode ??
     params.plan.deliveryTargetMode ??
@@ -245,25 +309,20 @@ export function resolveAgentOutboundTarget(params: {
     return {
       resolvedTarget: { ok: false, error: params.plan.targetResolutionError },
       resolvedTo: undefined,
-      targetMode,
     };
   }
-  if (!isDeliverableMessageChannel(params.plan.resolvedChannel)) {
+  if (
+    !isDeliverableMessageChannel(params.plan.resolvedChannel) ||
+    (params.validateExplicitTarget !== true && params.plan.resolvedTo)
+  ) {
     return {
       resolvedTarget: null,
       resolvedTo: params.plan.resolvedTo,
-      targetMode,
     };
   }
-  if (params.validateExplicitTarget !== true && params.plan.resolvedTo) {
-    return {
-      resolvedTarget: null,
-      resolvedTo: params.plan.resolvedTo,
-      targetMode,
-    };
-  }
-  const resolvedTarget = resolveOutboundTarget({
+  const resolvedTarget = await resolveOutboundTarget({
     channel: params.plan.resolvedChannel,
+    ...(params.plan.plugin ? { plugin: params.plan.plugin } : {}),
     to: params.plan.resolvedTo,
     cfg: params.cfg,
     accountId: params.plan.resolvedAccountId,
@@ -272,6 +331,5 @@ export function resolveAgentOutboundTarget(params: {
   return {
     resolvedTarget,
     resolvedTo: resolvedTarget.ok ? resolvedTarget.to : params.plan.resolvedTo,
-    targetMode,
   };
 }

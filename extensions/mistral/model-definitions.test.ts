@@ -1,79 +1,62 @@
-// Mistral tests cover model definitions plugin behavior.
 import { describe, expect, it } from "vitest";
-import {
-  buildMistralCatalogModels,
-  buildMistralModelDefinition,
-  MISTRAL_DEFAULT_MODEL_ID,
-} from "./model-definitions.js";
-
-function catalogModelById(models: ReturnType<typeof buildMistralCatalogModels>, id: string) {
-  const model = models.find((candidate) => candidate.id === id);
-  if (!model) {
-    throw new Error(`expected Mistral catalog model ${id}`);
-  }
-  return model;
-}
+import { buildMistralModelDefinition, MISTRAL_DEFAULT_MODEL_ID } from "./model-definitions.js";
+import { buildMistralProvider } from "./provider-catalog.js";
 
 describe("mistral model definitions", () => {
-  it("uses current OpenClaw pricing for the bundled default model", () => {
+  it("uses current OpenClaw pricing for the default model", () => {
     const model = buildMistralModelDefinition();
+    expect(model.name).toBe("Mistral Large 4 (latest)");
+    expect(model.reasoning).toBe(true);
     expect(model.id).toBe(MISTRAL_DEFAULT_MODEL_ID);
-    expect(model.contextWindow).toBe(262144);
+    expect(model.contextWindow).toBe(1_048_576);
     expect(model.maxTokens).toBe(16384);
     expect(model.cost).toEqual({
-      input: 0.5,
-      output: 1.5,
-      cacheRead: 0.05,
+      input: 0.7,
+      output: 2.1,
+      cacheRead: 0.07,
       cacheWrite: 0,
     });
   });
 
-  it("prices cached Mistral input tokens at ten percent of standard input tokens", () => {
-    const models = buildMistralCatalogModels();
+  it.each([
+    ["zai-glm-5-4", ["text", "image"], 1.4, 4.4, 0.14],
+    ["zai-glm-5-3", ["text"], 1.4, 4.4, 0.14],
+    ["zai-glm-5-3-flash", ["text", "image"], 0.15, 0.5, 0.03],
+    ["deepseek-v4-1-flash-1017", ["text", "image"], 0.3, 1.2, 0.007],
+  ] as const)(
+    "uses Mistral's modalities and rates for %s",
+    (id, input, prompt, output, cacheRead) => {
+      expect(buildMistralProvider().models.find((model) => model.id === id)).toMatchObject({
+        input,
+        reasoning: true,
+        contextWindow: 1_048_576,
+        cost: { input: prompt, output, cacheRead, cacheWrite: 0 },
+      });
+    },
+  );
 
-    for (const model of models) {
-      expect(model.cost.cacheRead).toBeCloseTo(model.cost.input * 0.1, 10);
-      expect(model.cost.cacheWrite).toBe(0);
+  it.each([
+    ["3b", 0.1, 131_072],
+    ["8b", 0.15, 262_144],
+    ["14b", 0.2, 262_144],
+  ] as const)("includes both Ministral 3 %s IDs", (size, price, contextWindow) => {
+    const models = buildMistralProvider().models;
+    for (const suffix of ["latest", "2512"]) {
+      expect(models.find((model) => model.id === `ministral-${size}-${suffix}`)).toMatchObject({
+        input: ["text", "image"],
+        reasoning: false,
+        contextWindow,
+        cost: { input: price, output: price },
+      });
     }
   });
 
-  it("charges nonzero cost for cached-token usage on the default model", () => {
-    const model = buildMistralModelDefinition();
-    const cacheReadTokens = 20_000;
-    const cacheReadCost = (model.cost.cacheRead / 1_000_000) * cacheReadTokens;
-
-    expect(cacheReadCost).toBeCloseTo(0.001, 10);
-    expect(cacheReadCost).toBeGreaterThan(0);
-  });
-
-  it("publishes a curated set of current Mistral catalog models", () => {
-    const models = buildMistralCatalogModels();
-    const codestral = catalogModelById(models, "codestral-latest");
-    expect(codestral.input).toEqual(["text"]);
-    expect(codestral.contextWindow).toBe(256000);
-    expect(codestral.maxTokens).toBe(4096);
-
-    const magistralSmall = catalogModelById(models, "magistral-small");
-    expect(magistralSmall.reasoning).toBe(true);
-    expect(magistralSmall.input).toEqual(["text"]);
-    expect(magistralSmall.contextWindow).toBe(128000);
-    expect(magistralSmall.maxTokens).toBe(40000);
-
-    const medium = catalogModelById(models, "mistral-medium-3-5");
-    expect(medium.reasoning).toBe(true);
-    expect(medium.input).toEqual(["text", "image"]);
-    expect(medium.contextWindow).toBe(262144);
-    expect(medium.maxTokens).toBe(8192);
-
-    const smallLatest = catalogModelById(models, "mistral-small-latest");
-    expect(smallLatest.reasoning).toBe(true);
-    expect(smallLatest.input).toEqual(["text", "image"]);
-    expect(smallLatest.contextWindow).toBe(128000);
-    expect(smallLatest.maxTokens).toBe(16384);
-
-    const pixtralLarge = catalogModelById(models, "pixtral-large-latest");
-    expect(pixtralLarge.input).toEqual(["text", "image"]);
-    expect(pixtralLarge.contextWindow).toBe(128000);
-    expect(pixtralLarge.maxTokens).toBe(32768);
+  it("prices cached input for Mistral and Ministral families at ten percent", () => {
+    for (const model of buildMistralProvider().models) {
+      if (/^(ministral|mistral|codestral|devstral)-/.test(model.id)) {
+        expect(model.cost.cacheRead).toBeCloseTo(model.cost.input * 0.1, 10);
+        expect(model.cost.cacheWrite).toBe(0);
+      }
+    }
   });
 });

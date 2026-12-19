@@ -1,123 +1,207 @@
-/**
- * Creates and configures stdio-backed Codex app-server transports, including
- * Windows spawn normalization and environment filtering.
- */
-import { spawn } from "node:child_process";
+import path from "node:path";
+import { embeddedAgentLog } from "openclaw/plugin-sdk/agent-harness-registration";
+import {
+  resolveLaunchableNodePath,
+  trySpawnDetachedBrokerStdio,
+} from "openclaw/plugin-sdk/process-runtime";
 import {
   materializeWindowsSpawnProgram,
   resolveWindowsSpawnProgram,
+  type WindowsSpawnInvocation,
 } from "openclaw/plugin-sdk/windows-spawn";
+import { appendCodexGitConfigParameters } from "./config-utils.js";
 import type { CodexAppServerStartOptions } from "./config.js";
-import type { CodexAppServerTransport } from "./transport.js";
+import { normalizeCodexAppServerArgs } from "./launch-args.js";
+import { resolveManagedCodexNativeCommand } from "./managed-binary.js";
+import { observeManagedCodexLauncherFailure } from "./managed-launcher-failure.js";
+import { getCodexAppServerSpawnFailure, recordCodexAppServerSpawnFailure } from "./spawn-error.js";
+import { spawnCodexStdio, type CodexStdioChild } from "./stdio-worker.js";
+import { prepareCodexAppServerProcessRegistration } from "./transport-process-registration.js";
+import { closeCodexAppServerTransportAndWait, type CodexAppServerTransport } from "./transport.js";
 
 const UNSAFE_ENVIRONMENT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const QA_PARENT_PID_ENV = "OPENCLAW_QA_PARENT_PID";
+const RUNTIME_INJECTION_ENVIRONMENT_KEYS = new Set([
+  "NODE_PATH",
+  "LD_AUDIT",
+  "LD_LIBRARY_PATH",
+  "LD_PRELOAD",
+]);
+let reportedMissingBroker = false;
 
-type CodexAppServerSpawnRuntime = {
-  platform: NodeJS.Platform;
-  env: NodeJS.ProcessEnv;
-  execPath: string;
-};
-
-const DEFAULT_SPAWN_RUNTIME: CodexAppServerSpawnRuntime = {
-  platform: process.platform,
-  env: process.env,
-  execPath: process.execPath,
-};
-
-/** Resolves the concrete command/argv/shell settings used to spawn Codex app-server. */
 export function resolveCodexAppServerSpawnInvocation(
   options: CodexAppServerStartOptions,
-  runtime: CodexAppServerSpawnRuntime = DEFAULT_SPAWN_RUNTIME,
-): { command: string; args: string[]; shell?: boolean; windowsHide?: boolean } {
+  env: NodeJS.ProcessEnv,
+): WindowsSpawnInvocation {
   if (options.commandSource === "managed") {
     throw new Error("Managed Codex app-server start options must be resolved before spawn.");
   }
   const program = resolveWindowsSpawnProgram({
     command: options.command,
-    platform: runtime.platform,
-    env: runtime.env,
-    execPath: runtime.execPath,
+    platform: process.platform,
+    env,
+    execPath: process.execPath,
     packageName: "@openai/codex",
   });
-  const resolved = materializeWindowsSpawnProgram(program, options.args);
-  return {
-    command: resolved.command,
-    args: resolved.argv,
-    shell: resolved.shell,
-    windowsHide: resolved.windowsHide,
-  };
+  const args = normalizeCodexAppServerArgs(options.args);
+  const resolved = materializeWindowsSpawnProgram(program, args);
+  if (
+    options.commandSource === "resolved-managed" &&
+    resolved.resolution === "direct" &&
+    [".cjs", ".js", ".mjs"].includes(path.extname(resolved.command).toLowerCase())
+  ) {
+    return {
+      ...resolved,
+      command: resolveLaunchableNodePath(),
+      argv: [resolved.command, ...resolved.argv],
+      resolution: "node-entrypoint",
+    };
+  }
+  return resolved;
 }
 
-/** Merges app-server environment overrides while honoring clearEnv and unsafe key filtering. */
 export function resolveCodexAppServerSpawnEnv(
-  options: Pick<CodexAppServerStartOptions, "env" | "clearEnv">,
+  options: Pick<CodexAppServerStartOptions, "env" | "clearEnv" | "managedGitConfigParameters">,
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const env = Object.create(null) as NodeJS.ProcessEnv;
-  copySafeEnvironmentEntries(env, baseEnv);
-  copySafeEnvironmentEntries(env, options.env ?? {});
-  const keysToClear = normalizedEnvironmentKeys(options.clearEnv ?? []);
-  if (platform === "win32") {
-    const lowerCaseKeysToClear = new Set(keysToClear.map((key) => key.toLowerCase()));
-    for (const candidate of Object.keys(env)) {
-      if (lowerCaseKeysToClear.has(candidate.toLowerCase())) {
-        delete env[candidate];
+  for (const source of [baseEnv, options.env ?? {}]) {
+    for (const [key, value] of Object.entries(source)) {
+      if (!UNSAFE_ENVIRONMENT_KEYS.has(key)) {
+        env[key] = value;
       }
     }
-  } else {
-    for (const key of keysToClear) {
+  }
+  const normalizeKey = (key: string) => (platform === "win32" ? key.toLowerCase() : key);
+  const keysToClear = new Set(
+    (options.clearEnv ?? []).map((key) => normalizeKey(key.trim())).filter(Boolean),
+  );
+  for (const key of Object.keys(env)) {
+    const upperKey = key.toUpperCase();
+    const runtimeInjection =
+      RUNTIME_INJECTION_ENVIRONMENT_KEYS.has(upperKey) || upperKey.startsWith("DYLD_");
+    if (keysToClear.has(normalizeKey(key)) || runtimeInjection) {
       delete env[key];
     }
+  }
+  if (options.managedGitConfigParameters !== undefined) {
+    env.GIT_CONFIG_PARAMETERS = options.managedGitConfigParameters;
   }
   return env;
 }
 
-/** Keeps QA-owned app-server processes inside the gateway process-group cleanup boundary. */
-export function resolveCodexAppServerDetachedMode(
-  env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  return platform !== "win32" && !env[QA_PARENT_PID_ENV]?.trim();
-}
-
-function normalizedEnvironmentKeys(rawKeys: readonly string[]): string[] {
-  const keys: string[] = [];
-  for (const rawKey of rawKeys) {
-    const key = rawKey.trim();
-    if (key.length > 0) {
-      keys.push(key);
-    }
-  }
-  return keys;
-}
-
-function copySafeEnvironmentEntries(
-  target: NodeJS.ProcessEnv,
-  source: NodeJS.ProcessEnv | Record<string, string | undefined>,
-): void {
-  for (const [key, value] of Object.entries(source)) {
-    if (UNSAFE_ENVIRONMENT_KEYS.has(key)) {
-      continue;
-    }
-    target[key] = value;
-  }
-}
-
-/** Spawns the Codex app-server process and returns the shared transport interface. */
-export function createStdioTransport(options: CodexAppServerStartOptions): CodexAppServerTransport {
+export function withCodexAppServerGitConfig(
+  options: CodexAppServerStartOptions,
+  parameters: string,
+): CodexAppServerStartOptions {
   const env = resolveCodexAppServerSpawnEnv(options);
-  const invocation = resolveCodexAppServerSpawnInvocation(options, {
+  const key =
+    process.platform === "win32"
+      ? Object.keys(env)
+          .toSorted()
+          .find((name) => name.toUpperCase() === "GIT_CONFIG_PARAMETERS")
+      : "GIT_CONFIG_PARAMETERS";
+  const inherited = key === undefined ? undefined : env[key];
+  return {
+    ...options,
+    managedGitConfigParameters: appendCodexGitConfigParameters(inherited, parameters),
+  };
+}
+
+export async function createStdioTransport(
+  options: CodexAppServerStartOptions,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  assertCurrent?: () => void | Promise<void>,
+  onSpawn?: (child: CodexStdioChild) => void,
+): Promise<CodexStdioChild> {
+  const isHostedGateway = baseEnv.OPENCLAW_GATEWAY_HOST_LIFELINE?.trim() === "stdin";
+  const env = resolveCodexAppServerSpawnEnv(options, baseEnv);
+  const invocation = resolveCodexAppServerSpawnInvocation(options, env);
+  const nativeCommand =
+    options.commandSource === "resolved-managed"
+      ? resolveManagedCodexNativeCommand(options.command, { pathExists: () => true })
+      : undefined;
+  const launchKey = JSON.stringify([
+    invocation.command,
+    options.cwd ?? process.cwd(),
+    nativeCommand ?? null,
+    path.isAbsolute(invocation.command) ? null : (env.PATH ?? env.Path),
+  ]);
+  const previousFailure =
+    getCodexAppServerSpawnFailure(launchKey) ??
+    (nativeCommand ? getCodexAppServerSpawnFailure(nativeCommand) : undefined);
+  if (previousFailure) {
+    throw previousFailure;
+  }
+  const register = await prepareCodexAppServerProcessRegistration();
+  await assertCurrent?.();
+  const reason = options.launchReason ?? "direct";
+  embeddedAgentLog.debug("Codex app-server spawn", {
+    reason,
+    command: invocation.command,
+    launcher: options.command,
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    ...(nativeCommand ? { nativeCommand } : {}),
     platform: process.platform,
-    env,
-    execPath: process.execPath,
+    arch: process.arch,
   });
-  return spawn(invocation.command, invocation.args, {
-    env,
-    detached: resolveCodexAppServerDetachedMode(env),
-    shell: invocation.shell,
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: invocation.windowsHide,
-  });
+  let child: CodexStdioChild & Pick<CodexAppServerTransport, "startupFailure">;
+  try {
+    const spawnOptions = {
+      ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      env,
+    };
+    const brokerEligible = process.platform === "linux" && !isHostedGateway;
+    const brokerChild = brokerEligible
+      ? await trySpawnDetachedBrokerStdio(
+          invocation.command,
+          invocation.argv,
+          spawnOptions,
+          assertCurrent,
+        )
+      : undefined;
+    if (brokerEligible && !brokerChild && !reportedMissingBroker) {
+      reportedMissingBroker = true;
+      embeddedAgentLog.warn("Codex app-server spawn broker unavailable; using the stdio worker.");
+    }
+    child =
+      brokerChild ??
+      spawnCodexStdio(
+        invocation.command,
+        invocation.argv,
+        {
+          ...spawnOptions,
+          detached: process.platform !== "win32" && !isHostedGateway,
+          shell: invocation.shell,
+          windowsHide: invocation.windowsHide,
+        },
+        assertCurrent,
+      );
+  } catch (error) {
+    throw recordCodexAppServerSpawnFailure(error, invocation.command, launchKey);
+  }
+  try {
+    const admission = options.boundedTurnAdmission;
+    if (admission) {
+      child.once("spawn", () => {
+        embeddedAgentLog.info(
+          `Codex bounded app-server started purpose=${reason} admission=${admission}`,
+        );
+      });
+    }
+    if (nativeCommand && invocation.resolution === "node-entrypoint") {
+      observeManagedCodexLauncherFailure(child, nativeCommand);
+    }
+    onSpawn?.(child);
+    await register(child);
+    await assertCurrent?.();
+    return child;
+  } catch (error) {
+    await closeCodexAppServerTransportAndWait(child, { drainStdio: true });
+    await assertCurrent?.();
+    throw (
+      child.startupFailure?.error ??
+      recordCodexAppServerSpawnFailure(error, invocation.command, launchKey)
+    );
+  }
 }

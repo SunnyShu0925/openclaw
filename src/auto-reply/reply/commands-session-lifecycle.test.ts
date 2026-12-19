@@ -1,55 +1,37 @@
-// Tests session lifecycle commands for fork, reset, restart, and cleanup.
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import type { ChannelConversationBindingSupport } from "../../channels/plugins/types.adapters.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import type { SessionBindingRecord } from "../../infra/outbound/session-binding-service.js";
+import { buildSessionCommandTestParams } from "./commands-session-params.test-support.js";
+import { handleSessionCommand } from "./commands-session.js";
 import type { HandleCommandsParams } from "./commands-types.js";
-import { parseInlineDirectives } from "./directive-handling.parse.js";
+import { parseInlineSessionDirectives } from "./directive-handling.parse.js";
 
 const THREAD_CHANNEL = "thread-chat";
 const ROOM_CHANNEL = "room-chat";
-const TOPIC_CHANNEL = "topic-chat";
-
 type ResolveCommandConversationParams = {
   threadId?: string;
   threadParentId?: string;
-  parentSessionKey?: string;
   originatingTo?: string;
   commandTo?: string;
   fallbackTo?: string;
 };
 
-function firstText(values: Array<string | undefined>): string | undefined {
-  return values.map((value) => value?.trim() ?? "").find(Boolean) || undefined;
-}
-
-function normalizeCommandContextText(value: unknown): string {
-  if (typeof value === "string") {
-    return value.trim().toLowerCase();
-  }
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
-    return String(value).trim().toLowerCase();
-  }
-  return "";
-}
-
-function resolveThreadTargetId(raw?: string): string | undefined {
-  const trimmed = raw?.trim() ?? "";
-  if (!trimmed) {
-    return undefined;
-  }
-  return trimmed
-    .replace(/^thread-chat:/i, "")
-    .replace(/^channel:/i, "")
-    .trim();
-}
-
-function resolveThreadCommandConversation(params: ResolveCommandConversationParams) {
-  const parentConversationId = firstText([
-    resolveThreadTargetId(params.threadParentId),
-    resolveThreadTargetId(params.originatingTo),
-    resolveThreadTargetId(params.commandTo),
-    resolveThreadTargetId(params.fallbackTo),
-  ]);
+function resolveCommandConversation(params: ResolveCommandConversationParams, room = false) {
+  const target = (raw?: string) =>
+    raw
+      ?.trim()
+      .replace(room ? /^room-chat:/i : /^thread-chat:/i, "")
+      .replace(room ? /^(room|channel):/i : /^channel:/i, "")
+      .trim();
+  const parentConversationId = [
+    room ? undefined : target(params.threadParentId),
+    target(params.originatingTo),
+    target(params.commandTo),
+    target(params.fallbackTo),
+  ].find(Boolean);
   if (params.threadId) {
     return {
       conversationId: params.threadId,
@@ -57,258 +39,106 @@ function resolveThreadCommandConversation(params: ResolveCommandConversationPara
     };
   }
   return parentConversationId ? { conversationId: parentConversationId } : null;
-}
-
-function resolveRoomId(raw?: string): string | undefined {
-  const trimmed = raw?.trim() ?? "";
-  if (!trimmed) {
-    return undefined;
-  }
-  return trimmed
-    .replace(/^room-chat:/i, "")
-    .replace(/^(room|channel):/i, "")
-    .trim();
-}
-
-function resolveRoomCommandConversation(params: ResolveCommandConversationParams) {
-  const parentConversationId = firstText([
-    resolveRoomId(params.originatingTo),
-    resolveRoomId(params.commandTo),
-    resolveRoomId(params.fallbackTo),
-  ]);
-  if (params.threadId) {
-    return {
-      conversationId: params.threadId,
-      ...(parentConversationId ? { parentConversationId } : {}),
-    };
-  }
-  return parentConversationId ? { conversationId: parentConversationId } : null;
-}
-
-function resolveTopicCommandConversation(params: ResolveCommandConversationParams) {
-  const chatId = firstText([params.originatingTo, params.commandTo, params.fallbackTo])
-    ?.replace(/^topic-chat:/i, "")
-    .trim();
-  if (!chatId) {
-    return null;
-  }
-  if (params.threadId) {
-    return {
-      conversationId: `${chatId}:topic:${params.threadId}`,
-      parentConversationId: chatId,
-    };
-  }
-  if (chatId.startsWith("-")) {
-    return null;
-  }
-  return {
-    conversationId: chatId,
-    parentConversationId: chatId,
-  };
 }
 
 const hoisted = vi.hoisted(() => {
-  const threadChannel = "thread-chat";
-  const roomChannel = "room-chat";
-  const topicChannel = "topic-chat";
-  const setThreadBindingIdleTimeoutBySessionKeyMock = vi.fn();
-  const setThreadBindingMaxAgeBySessionKeyMock = vi.fn();
-  const setMatrixThreadBindingIdleTimeoutBySessionKeyMock = vi.fn();
-  const setMatrixThreadBindingMaxAgeBySessionKeyMock = vi.fn();
-  const setTelegramThreadBindingIdleTimeoutBySessionKeyMock = vi.fn();
-  const setTelegramThreadBindingMaxAgeBySessionKeyMock = vi.fn();
-  const sessionBindingResolveByConversationMock = vi.fn();
-  const runtimeChannelRegistry = {
-    channels: [
-      {
+  const setThreadIdle = vi.fn();
+  const setThreadMaxAge = vi.fn();
+  const setRoomIdle = vi.fn();
+  const setRoomMaxAge = vi.fn();
+  const resolveBinding = vi.fn();
+  const unbind = vi.fn();
+  const registry = {
+    channels: (
+      [
+        ["thread-chat", setThreadIdle, setThreadMaxAge],
+        ["room-chat", setRoomIdle, setRoomMaxAge],
+      ] as const
+    ).map(([id, setIdleTimeoutBySessionKey, setMaxAgeBySessionKey]) => {
+      const conversationBindings: ChannelConversationBindingSupport = {
+        supportsCurrentConversationBinding: true,
+        setIdleTimeoutBySessionKey,
+        setMaxAgeBySessionKey,
+      };
+      return {
         plugin: {
-          id: threadChannel,
+          id,
           meta: {},
-          config: {
-            hasPersistedAuthState: () => false,
-          },
+          config: { hasPersistedAuthState: () => false },
           bindings: {
-            resolveCommandConversation: resolveThreadCommandConversation,
+            resolveCommandConversation: (params: ResolveCommandConversationParams) =>
+              resolveCommandConversation(params, id === "room-chat"),
           },
-          conversationBindings: {
-            supportsCurrentConversationBinding: true,
-            setIdleTimeoutBySessionKey: setThreadBindingIdleTimeoutBySessionKeyMock,
-            setMaxAgeBySessionKey: setThreadBindingMaxAgeBySessionKeyMock,
-          },
+          conversationBindings,
         },
-      },
-      {
-        plugin: {
-          id: roomChannel,
-          meta: {},
-          config: {
-            hasPersistedAuthState: () => false,
-          },
-          bindings: {
-            resolveCommandConversation: resolveRoomCommandConversation,
-          },
-          conversationBindings: {
-            supportsCurrentConversationBinding: true,
-            setIdleTimeoutBySessionKey: setMatrixThreadBindingIdleTimeoutBySessionKeyMock,
-            setMaxAgeBySessionKey: setMatrixThreadBindingMaxAgeBySessionKeyMock,
-          },
-        },
-      },
-      {
-        plugin: {
-          id: topicChannel,
-          meta: {},
-          config: {
-            hasPersistedAuthState: () => false,
-          },
-          bindings: {
-            resolveCommandConversation: resolveTopicCommandConversation,
-          },
-          conversationBindings: {
-            supportsCurrentConversationBinding: true,
-            setIdleTimeoutBySessionKey: setTelegramThreadBindingIdleTimeoutBySessionKeyMock,
-            setMaxAgeBySessionKey: setTelegramThreadBindingMaxAgeBySessionKeyMock,
-          },
-        },
-      },
-    ],
-  };
-  return {
-    setThreadBindingIdleTimeoutBySessionKeyMock,
-    setThreadBindingMaxAgeBySessionKeyMock,
-    setMatrixThreadBindingIdleTimeoutBySessionKeyMock,
-    setMatrixThreadBindingMaxAgeBySessionKeyMock,
-    setTelegramThreadBindingIdleTimeoutBySessionKeyMock,
-    setTelegramThreadBindingMaxAgeBySessionKeyMock,
-    sessionBindingResolveByConversationMock,
-    runtimeChannelRegistry,
-  };
-});
-
-vi.mock("../../plugins/runtime.js", () => {
-  return {
-    getActivePluginRegistry: () => hoisted.runtimeChannelRegistry,
-    requireActivePluginRegistry: () => hoisted.runtimeChannelRegistry,
-    getActivePluginChannelRegistry: () => hoisted.runtimeChannelRegistry,
-    requireActivePluginChannelRegistry: () => hoisted.runtimeChannelRegistry,
-    getActivePluginRegistryVersion: () => 1,
-    getActivePluginChannelRegistryVersion: () => 1,
-  };
-});
-
-vi.mock("../../channels/plugins/index.js", () => ({
-  getChannelPlugin: (channelId: string) =>
-    hoisted.runtimeChannelRegistry.channels.find((entry) => entry.plugin.id === channelId)?.plugin,
-  getLoadedChannelPlugin: (channelId: string) =>
-    hoisted.runtimeChannelRegistry.channels.find((entry) => entry.plugin.id === channelId)?.plugin,
-  normalizeChannelId: (raw?: string | null) => {
-    const normalized = raw?.trim().toLowerCase();
-    return normalized || null;
-  },
-}));
-
-vi.mock("../../channels/plugins/conversation-bindings.js", () => ({
-  setChannelConversationBindingIdleTimeoutBySessionKey: (params: {
-    channelId: string;
-    targetSessionKey: string;
-    accountId?: string | null;
-    idleTimeoutMs: number;
-  }) => {
-    if (params.channelId === THREAD_CHANNEL) {
-      return hoisted.setThreadBindingIdleTimeoutBySessionKeyMock({
-        targetSessionKey: params.targetSessionKey,
-        accountId: params.accountId,
-        idleTimeoutMs: params.idleTimeoutMs,
-      });
-    }
-    if (params.channelId === ROOM_CHANNEL) {
-      return hoisted.setMatrixThreadBindingIdleTimeoutBySessionKeyMock({
-        targetSessionKey: params.targetSessionKey,
-        accountId: params.accountId,
-        idleTimeoutMs: params.idleTimeoutMs,
-      });
-    }
-    if (params.channelId === TOPIC_CHANNEL) {
-      return hoisted.setTelegramThreadBindingIdleTimeoutBySessionKeyMock({
-        targetSessionKey: params.targetSessionKey,
-        accountId: params.accountId,
-        idleTimeoutMs: params.idleTimeoutMs,
-      });
-    }
-    return [];
-  },
-  setChannelConversationBindingMaxAgeBySessionKey: (params: {
-    channelId: string;
-    targetSessionKey: string;
-    accountId?: string | null;
-    maxAgeMs: number;
-  }) => {
-    if (params.channelId === THREAD_CHANNEL) {
-      return hoisted.setThreadBindingMaxAgeBySessionKeyMock({
-        targetSessionKey: params.targetSessionKey,
-        accountId: params.accountId,
-        maxAgeMs: params.maxAgeMs,
-      });
-    }
-    if (params.channelId === ROOM_CHANNEL) {
-      return hoisted.setMatrixThreadBindingMaxAgeBySessionKeyMock({
-        targetSessionKey: params.targetSessionKey,
-        accountId: params.accountId,
-        maxAgeMs: params.maxAgeMs,
-      });
-    }
-    if (params.channelId === TOPIC_CHANNEL) {
-      return hoisted.setTelegramThreadBindingMaxAgeBySessionKeyMock({
-        targetSessionKey: params.targetSessionKey,
-        accountId: params.accountId,
-        maxAgeMs: params.maxAgeMs,
-      });
-    }
-    return [];
-  },
-}));
-
-vi.mock("../../infra/outbound/session-binding-service.js", () => {
-  return {
-    getSessionBindingService: () => ({
-      bind: vi.fn(),
-      getCapabilities: vi.fn(),
-      listBySession: vi.fn(),
-      resolveByConversation: (ref: unknown) => hoisted.sessionBindingResolveByConversationMock(ref),
-      touch: vi.fn(),
-      unbind: vi.fn(),
+      };
     }),
   };
+  return {
+    setThreadIdle,
+    setThreadMaxAge,
+    setRoomIdle,
+    setRoomMaxAge,
+    resolveBinding,
+    unbind,
+    registry,
+  };
 });
 
-let handleSessionCommand: (typeof import("./commands-session.js"))["handleSessionCommand"];
+// mock-isolation: Keep lifecycle resolution on this fixture's registry, not process-global plugins.
+vi.mock("../../plugins/runtime.js", () => ({
+  getActivePluginRegistry: () => hoisted.registry,
+  requireActivePluginRegistry: () => hoisted.registry,
+  getActivePluginChannelRegistry: () => hoisted.registry,
+  requireActivePluginChannelRegistry: () => hoisted.registry,
+  getActivePluginRegistryVersion: () => 1,
+  getActivePluginChannelRegistryVersion: () => 1,
+}));
+// mock-isolation: Resolve only the fixture channels without loading bundled channel runtimes.
+vi.mock("../../channels/plugins/index.js", () => ({
+  getChannelPlugin: (channelId: string) =>
+    hoisted.registry.channels.find((entry) => entry.plugin.id === channelId)?.plugin,
+  getLoadedChannelPlugin: (channelId: string) =>
+    hoisted.registry.channels.find((entry) => entry.plugin.id === channelId)?.plugin,
+  normalizeChannelId: (raw?: string | null) => raw?.trim().toLowerCase() || null,
+}));
+// mock-isolation: Registry lookups must observe the same fixture-owned channel instances.
+vi.mock("../../channels/plugins/registry.js", () => ({
+  getChannelPlugin: (channelId: string) =>
+    hoisted.registry.channels.find((entry) => entry.plugin.id === channelId)?.plugin,
+  getLoadedChannelPlugin: (channelId: string) =>
+    hoisted.registry.channels.find((entry) => entry.plugin.id === channelId)?.plugin,
+  normalizeChannelId: (raw?: string | null) => raw?.trim().toLowerCase() || null,
+}));
+// mock-isolation: Observe binding effects without opening the live outbound binding store.
+vi.mock("../../infra/outbound/session-binding-service.js", () => ({
+  getSessionBindingService: () => ({
+    resolveByConversationAsync: async (ref: unknown) => hoisted.resolveBinding(ref),
+    unbind: hoisted.unbind,
+  }),
+}));
+
 const baseCfg = {
   session: { mainKey: "main", scope: "per-sender" },
 } satisfies OpenClawConfig;
-
-function buildSessionCommandParams(
+function commandParams(
   commandBody: string,
   ctxOverrides?: Record<string, unknown>,
 ): HandleCommandsParams {
   const ctx = {
-    Body: commandBody,
-    CommandBody: commandBody,
     CommandSource: "text",
     CommandAuthorized: true,
     Provider: "quietchat",
     Surface: "quietchat",
-    From: "+1222",
     To: "+1222",
     SenderId: "user-1",
     ...ctxOverrides,
   } as HandleCommandsParams["ctx"];
-  const channel = normalizeCommandContextText(ctx.Provider ?? ctx.Surface);
+  const channel = normalizeLowercaseStringOrEmpty(ctx.Provider ?? ctx.Surface);
   const senderId = typeof ctx.SenderId === "string" ? ctx.SenderId : undefined;
-  return {
-    ctx,
-    cfg: baseCfg,
-    command: {
-      surface: normalizeCommandContextText(ctx.Surface ?? ctx.Provider),
+  return buildSessionCommandTestParams(
+    {
+      surface: normalizeLowercaseStringOrEmpty(ctx.Surface ?? ctx.Provider),
       channel,
       channelId: channel,
       ownerList: [],
@@ -318,97 +148,50 @@ function buildSessionCommandParams(
       abortKey: senderId,
       rawBodyNormalized: commandBody.trim(),
       commandBodyNormalized: commandBody.trim().toLowerCase(),
-      from: typeof ctx.From === "string" ? ctx.From : undefined,
       to: typeof ctx.To === "string" ? ctx.To : undefined,
     },
-    directives: parseInlineDirectives(commandBody),
-    elevated: { enabled: true, allowed: true, failures: [] },
-    sessionKey: "agent:main:main",
-    workspaceDir: "/tmp",
-    defaultGroupActivation: () => "mention",
-    resolvedVerboseLevel: "off",
-    resolvedReasoningLevel: "off",
-    resolveDefaultThinkingLevel: async () => undefined,
-    provider: channel,
-    model: "test-model",
-    contextTokens: 0,
-    isGroup: false,
-  };
+    {
+      ctx,
+      cfg: baseCfg,
+      directives: parseInlineSessionDirectives(commandBody),
+      provider: channel,
+      model: "test-model",
+    },
+  );
 }
 
-function createThreadCommandParams(commandBody: string, overrides?: Record<string, unknown>) {
-  return buildSessionCommandParams(commandBody, {
-    Provider: THREAD_CHANNEL,
-    Surface: THREAD_CHANNEL,
-    OriginatingChannel: THREAD_CHANNEL,
-    OriginatingTo: "channel:thread-1",
-    AccountId: "default",
-    MessageThreadId: "thread-1",
-    ...overrides,
-  });
-}
-
-function createTopicCommandParams(commandBody: string, overrides?: Record<string, unknown>) {
-  return buildSessionCommandParams(commandBody, {
-    Provider: TOPIC_CHANNEL,
-    Surface: TOPIC_CHANNEL,
-    OriginatingChannel: TOPIC_CHANNEL,
-    OriginatingTo: "-100200300:topic:77",
-    AccountId: "default",
-    MessageThreadId: "77",
-    ...overrides,
-  });
-}
-
-function createRoomThreadCommandParams(commandBody: string, overrides?: Record<string, unknown>) {
-  return buildSessionCommandParams(commandBody, {
-    Provider: ROOM_CHANNEL,
-    Surface: ROOM_CHANNEL,
-    OriginatingChannel: ROOM_CHANNEL,
-    OriginatingTo: "room:!room:example.org",
-    AccountId: "default",
-    MessageThreadId: "$thread-1",
-    ...overrides,
-  });
-}
-
-function createRoomTriggerThreadCommandParams(
+function channelCommandParams(
   commandBody: string,
+  channel: string,
+  threadId?: string,
   overrides?: Record<string, unknown>,
 ) {
-  return buildSessionCommandParams(commandBody, {
-    Provider: ROOM_CHANNEL,
-    Surface: ROOM_CHANNEL,
-    OriginatingChannel: ROOM_CHANNEL,
-    OriginatingTo: "room:!room:example.org",
+  return commandParams(commandBody, {
+    Provider: channel,
+    Surface: channel,
+    OriginatingChannel: channel,
+    OriginatingTo: channel === THREAD_CHANNEL ? "channel:thread-1" : "room:!room:example.org",
     AccountId: "default",
-    MessageThreadId: "$root",
+    ...(threadId ? { MessageThreadId: threadId } : {}),
     ...overrides,
   });
 }
 
-function createRoomCommandParams(commandBody: string, overrides?: Record<string, unknown>) {
-  return buildSessionCommandParams(commandBody, {
-    Provider: ROOM_CHANNEL,
-    Surface: ROOM_CHANNEL,
-    OriginatingChannel: ROOM_CHANNEL,
-    OriginatingTo: "room:!room:example.org",
-    AccountId: "default",
-    ...overrides,
-  });
-}
+const threadParams = (body: string, overrides?: Record<string, unknown>) =>
+  channelCommandParams(body, THREAD_CHANNEL, "thread-1", overrides);
+const roomThreadParams = (body: string) => channelCommandParams(body, ROOM_CHANNEL, "$thread-1");
+const rootParams = (body: string) => channelCommandParams(body, ROOM_CHANNEL, "$root");
+const roomParams = (body: string) => channelCommandParams(body, ROOM_CHANNEL);
 
-function createThreadBinding(overrides?: Partial<SessionBindingRecord>): SessionBindingRecord {
+function createLifecycleBinding(
+  conversation: SessionBindingRecord["conversation"],
+  overrides?: Partial<SessionBindingRecord>,
+): SessionBindingRecord {
   return {
-    bindingId: "default:thread-1",
+    bindingId: `default:${conversation.conversationId}`,
     targetSessionKey: "agent:main:subagent:child",
     targetKind: "subagent",
-    conversation: {
-      channel: THREAD_CHANNEL,
-      accountId: "default",
-      conversationId: "thread-1",
-      parentConversationId: "thread-1",
-    },
+    conversation,
     status: "active",
     boundAt: Date.now(),
     metadata: {
@@ -421,439 +204,295 @@ function createThreadBinding(overrides?: Partial<SessionBindingRecord>): Session
   };
 }
 
-function createTopicBinding(overrides?: Partial<SessionBindingRecord>): SessionBindingRecord {
-  return {
-    bindingId: "default:-100200300:topic:77",
-    targetSessionKey: "agent:main:subagent:child",
-    targetKind: "subagent",
-    conversation: {
-      channel: TOPIC_CHANNEL,
-      accountId: "default",
-      conversationId: "-100200300:topic:77",
-    },
-    status: "active",
-    boundAt: Date.now(),
-    metadata: {
-      boundBy: "user-1",
-      lastActivityAt: Date.now(),
-      idleTimeoutMs: 24 * 60 * 60 * 1000,
-      maxAgeMs: 0,
-    },
-    ...overrides,
-  };
+function bindingFor(channel: string, conversationId: string) {
+  return (overrides?: Partial<SessionBindingRecord>) =>
+    createLifecycleBinding(
+      {
+        channel,
+        accountId: "default",
+        conversationId,
+        parentConversationId: channel === THREAD_CHANNEL ? "thread-1" : "!room:example.org",
+      },
+      overrides,
+    );
+}
+const threadBinding = bindingFor(THREAD_CHANNEL, "thread-1");
+const roomBinding = bindingFor(ROOM_CHANNEL, "$thread-1");
+const rootBinding = bindingFor(ROOM_CHANNEL, "$root");
+const lifecycleUpdates = [
+  hoisted.setThreadIdle,
+  hoisted.setThreadMaxAge,
+  hoisted.setRoomIdle,
+  hoisted.setRoomMaxAge,
+];
+const now = Date.parse("2026-02-20T00:00:00.000Z");
+const hour = 60 * 60 * 1000;
+
+function freezeTime() {
+  vi.useFakeTimers();
+  vi.setSystemTime(now);
 }
 
-function createRoomBinding(overrides?: Partial<SessionBindingRecord>): SessionBindingRecord {
-  return {
-    bindingId: "default:$thread-1",
-    targetSessionKey: "agent:main:subagent:child",
-    targetKind: "subagent",
-    conversation: {
-      channel: ROOM_CHANNEL,
-      accountId: "default",
-      conversationId: "$thread-1",
-      parentConversationId: "!room:example.org",
-    },
-    status: "active",
-    boundAt: Date.now(),
-    metadata: {
-      boundBy: "user-1",
-      lastActivityAt: Date.now(),
-      idleTimeoutMs: 24 * 60 * 60 * 1000,
-      maxAgeMs: 0,
-    },
-    ...overrides,
-  };
-}
-
-function createRoomTriggerBinding(overrides?: Partial<SessionBindingRecord>): SessionBindingRecord {
-  return createRoomBinding({
-    bindingId: "default:$root",
-    conversation: {
-      channel: ROOM_CHANNEL,
-      accountId: "default",
-      conversationId: "$root",
-      parentConversationId: "!room:example.org",
-    },
-    ...overrides,
-  });
-}
-
-function expectIdleTimeoutSetReply(
-  mock: ReturnType<typeof vi.fn>,
-  text: string,
-  idleTimeoutMs: number,
-  idleTimeoutLabel: string,
-) {
-  expect(mock).toHaveBeenCalledWith({
-    targetSessionKey: "agent:main:subagent:child",
-    accountId: "default",
-    idleTimeoutMs,
-  });
-  expect(text).toContain(`Idle timeout set to ${idleTimeoutLabel}`);
-  expect(text).toContain("2026-02-20T02:00:00.000Z");
-}
-
-describe("/session idle and /session max-age", () => {
-  beforeAll(async () => {
-    ({ handleSessionCommand } = await import("./commands-session.js"));
-  });
-
+describe("/session conversation bindings", () => {
   beforeEach(() => {
-    hoisted.setThreadBindingIdleTimeoutBySessionKeyMock.mockReset();
-    hoisted.setThreadBindingMaxAgeBySessionKeyMock.mockReset();
-    hoisted.setMatrixThreadBindingIdleTimeoutBySessionKeyMock.mockReset();
-    hoisted.setMatrixThreadBindingMaxAgeBySessionKeyMock.mockReset();
-    hoisted.setTelegramThreadBindingIdleTimeoutBySessionKeyMock.mockReset();
-    hoisted.setTelegramThreadBindingMaxAgeBySessionKeyMock.mockReset();
-    hoisted.sessionBindingResolveByConversationMock.mockReset().mockReturnValue(null);
+    for (const mock of lifecycleUpdates) {
+      mock.mockReset();
+    }
+    hoisted.resolveBinding.mockReset().mockReturnValue(null);
+    hoisted.unbind.mockReset().mockResolvedValue([]);
+    for (const { plugin } of hoisted.registry.channels) {
+      delete plugin.conversationBindings.setIdleTimeoutBySessionKeyAsync;
+      delete plugin.conversationBindings.setMaxAgeBySessionKeyAsync;
+    }
     vi.useRealTimers();
   });
 
-  it("sets idle timeout for the focused thread-chat session", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(createThreadBinding());
-    hoisted.setThreadBindingIdleTimeoutBySessionKeyMock.mockReturnValue([
-      {
-        targetSessionKey: "agent:main:subagent:child",
-        boundAt: Date.now(),
-        lastActivityAt: Date.now(),
-        idleTimeoutMs: 2 * 60 * 60 * 1000,
-      },
-    ]);
-
-    const result = await handleSessionCommand(createThreadCommandParams("/session idle 2h"), true);
-    const text = result?.reply?.text ?? "";
-
-    expectIdleTimeoutSetReply(
-      hoisted.setThreadBindingIdleTimeoutBySessionKeyMock,
-      text,
-      2 * 60 * 60 * 1000,
-      "2h",
-    );
+  it.each([
+    { name: "thread", createParams: threadParams, createBinding: threadBinding },
+    {
+      name: "triggering thread",
+      createParams: rootParams,
+      createBinding: rootBinding,
+    },
+    {
+      name: "generic conversation without lifecycle support",
+      createParams: (body: string) =>
+        channelCommandParams(body, "webchat", undefined, { OriginatingTo: "chat-1" }),
+      createBinding: () =>
+        createLifecycleBinding({
+          channel: "webchat",
+          accountId: "default",
+          conversationId: "chat-1",
+        }),
+    },
+  ])("unbinds only the current $name conversation", async ({ createParams, createBinding }) => {
+    const binding = createBinding();
+    hoisted.resolveBinding.mockReturnValue(binding);
+    hoisted.unbind.mockResolvedValue([binding]);
+    const result = await handleSessionCommand(createParams("/session unbind"), true);
+    expect(result?.reply?.text).toBe("✅ Conversation unbound.");
+    expect(hoisted.unbind).toHaveBeenCalledExactlyOnceWith({
+      bindingId: binding.bindingId,
+      scope: binding.conversation,
+      reason: "manual",
+    });
   });
 
-  it("rejects unsafe bare-hour lifecycle durations", async () => {
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(createThreadBinding());
-
-    const result = await handleSessionCommand(
-      createThreadCommandParams("/session idle 9999999999999"),
-      true,
-    );
-
-    expect(hoisted.setThreadBindingIdleTimeoutBySessionKeyMock).not.toHaveBeenCalled();
+  it("reports an unbind that removed no binding", async () => {
+    hoisted.resolveBinding.mockReturnValue(threadBinding());
+    const result = await handleSessionCommand(threadParams("/session unbind"), true);
     expect(result?.reply?.text).toBe(
-      "Usage: /session idle <duration|off> | /session max-age <duration|off> (example: /session idle 24h)",
+      "OpenClaw couldn’t confirm that this chat is unlinked from its session.",
     );
+    expect(hoisted.unbind).toHaveBeenCalledOnce();
   });
 
-  it("shows active idle timeout when no value is provided", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(
-      createThreadBinding({
-        metadata: {
-          boundBy: "user-1",
-          lastActivityAt: Date.now(),
-          idleTimeoutMs: 2 * 60 * 60 * 1000,
-          maxAgeMs: 0,
-        },
-      }),
+  it.each([
+    ["unbind", "user-1", "Only user-1 can unlink this chat from its session."],
+    ["idle 2h", "owner-1", "Only owner-1 can change when this chat unlinks from its session."],
+  ])("requires the binding owner for %s", async (action, boundBy, message) => {
+    const binding = threadBinding();
+    binding.metadata = { ...binding.metadata, boundBy };
+    hoisted.resolveBinding.mockReturnValue(binding);
+    const result = await handleSessionCommand(
+      threadParams(`/session ${action}`, { SenderId: "other-user" }),
+      true,
     );
-
-    const result = await handleSessionCommand(createThreadCommandParams("/session idle"), true);
-    expect(result?.reply?.text).toContain("Idle timeout active (2h");
-    expect(result?.reply?.text).toContain("2026-02-20T02:00:00.000Z");
+    expect(result?.reply?.text).toContain(message);
+    expect(hoisted.unbind).not.toHaveBeenCalled();
+    expect(hoisted.setThreadIdle).not.toHaveBeenCalled();
   });
 
-  it("falls back to bind time when idle activity timestamp is out of range", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(
-      createThreadBinding({
-        metadata: {
-          boundBy: "user-1",
-          lastActivityAt: 8_700_000_000_000_000,
-          idleTimeoutMs: 2 * 60 * 60 * 1000,
-          maxAgeMs: 0,
-        },
-      }),
-    );
-
-    const result = await handleSessionCommand(createThreadCommandParams("/session idle"), true);
-    expect(result?.reply?.text).toContain("Idle timeout active (2h");
-    expect(result?.reply?.text).toContain("2026-02-20T02:00:00.000Z");
-  });
-
-  it("treats overflowed idle timeout metadata as disabled", async () => {
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(
-      createThreadBinding({
-        metadata: {
-          boundBy: "user-1",
-          lastActivityAt: Date.now(),
-          idleTimeoutMs: Number.MAX_SAFE_INTEGER,
-          maxAgeMs: 0,
-        },
-      }),
-    );
-
-    const result = await handleSessionCommand(createThreadCommandParams("/session idle"), true);
+  it.each(["unbind all", "idle 9999999999999"])("rejects invalid /session %s", async (action) => {
+    hoisted.resolveBinding.mockReturnValue(threadBinding());
+    const result = await handleSessionCommand(threadParams(`/session ${action}`), true);
     expect(result?.reply?.text).toBe(
-      "ℹ️ Idle timeout is currently disabled for this focused session.",
+      "Usage: /session idle <duration|off> | /session max-age <duration|off> | /session unbind (example: /session idle 24h)",
     );
+    expect(hoisted.unbind).not.toHaveBeenCalled();
+    expect(hoisted.setThreadIdle).not.toHaveBeenCalled();
   });
 
-  it("sets max age for the focused thread-chat session", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(createThreadBinding());
-    hoisted.setThreadBindingMaxAgeBySessionKeyMock.mockReturnValue([
+  it.each([
+    {
+      action: "idle",
+      value: "2h",
+      durationMs: 2 * 60 * 60 * 1000,
+      durationKey: "idleTimeoutMs",
+      label: "Idle timeout set to 2h",
+      expiry: "2026-02-20T02:00:00.000Z",
+      boundAgeMs: 0,
+      createParams: rootParams,
+      createBinding: rootBinding,
+      update: hoisted.setRoomIdle,
+    },
+    {
+      action: "max-age",
+      value: "3h",
+      durationMs: 3 * 60 * 60 * 1000,
+      durationKey: "maxAgeMs",
+      label: "Max age set to 3h",
+      expiry: "2026-02-20T01:00:00.000Z",
+      boundAgeMs: 2 * 60 * 60 * 1000,
+      createParams: roomThreadParams,
+      createBinding: roomBinding,
+      update: hoisted.setRoomMaxAge,
+    },
+    {
+      action: "max-age",
+      value: "off",
+      durationMs: 0,
+      durationKey: "maxAgeMs",
+      label: "Max age disabled",
+      expiry: undefined,
+      boundAgeMs: 0,
+      createParams: threadParams,
+      createBinding: threadBinding,
+      update: hoisted.setThreadMaxAge,
+    },
+  ])("sets /session $action $value using the binding lifecycle", async (scenario) => {
+    freezeTime();
+    const binding = scenario.createBinding({ boundAt: Date.now() - scenario.boundAgeMs });
+    if (scenario.value === "off") {
+      binding.metadata = { ...binding.metadata, maxAgeMs: 2 * 60 * 60 * 1000 };
+    }
+    hoisted.resolveBinding.mockReturnValue(binding);
+    scenario.update.mockReturnValue([
       {
-        targetSessionKey: "agent:main:subagent:child",
-        boundAt: Date.now(),
+        targetSessionKey: binding.targetSessionKey,
+        boundAt: binding.boundAt,
         lastActivityAt: Date.now(),
-        maxAgeMs: 3 * 60 * 60 * 1000,
+        [scenario.durationKey]: scenario.durationMs,
       },
     ]);
-
     const result = await handleSessionCommand(
-      createThreadCommandParams("/session max-age 3h"),
+      scenario.createParams(`/session ${scenario.action} ${scenario.value}`),
       true,
     );
-    const text = result?.reply?.text ?? "";
-
-    expect(hoisted.setThreadBindingMaxAgeBySessionKeyMock).toHaveBeenCalledWith({
+    if (scenario.action === "idle") {
+      expect(hoisted.resolveBinding).toHaveBeenCalledWith({
+        channel: ROOM_CHANNEL,
+        accountId: "default",
+        conversationId: "$root",
+        parentConversationId: "!room:example.org",
+        threadId: "$root",
+      });
+    }
+    expect(scenario.update).toHaveBeenCalledWith({
       targetSessionKey: "agent:main:subagent:child",
       accountId: "default",
-      maxAgeMs: 3 * 60 * 60 * 1000,
+      [scenario.durationKey]: scenario.durationMs,
     });
-    expect(text).toContain("Max age set to 3h");
-    expect(text).toContain("2026-02-20T03:00:00.000Z");
+    expect(result?.reply?.text).toContain(scenario.label);
+    if (scenario.expiry) {
+      expect(result?.reply?.text).toContain(scenario.expiry);
+    }
   });
 
-  it("sets idle timeout for focused topic-chat conversations", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(createTopicBinding());
-    hoisted.setTelegramThreadBindingIdleTimeoutBySessionKeyMock.mockReturnValue([
-      {
-        targetSessionKey: "agent:main:subagent:child",
-        boundAt: Date.now(),
-        lastActivityAt: Date.now(),
-        idleTimeoutMs: 2 * 60 * 60 * 1000,
-      },
-    ]);
-
-    const result = await handleSessionCommand(createTopicCommandParams("/session idle 2h"), true);
-    const text = result?.reply?.text ?? "";
-
-    expectIdleTimeoutSetReply(
-      hoisted.setTelegramThreadBindingIdleTimeoutBySessionKeyMock,
-      text,
-      2 * 60 * 60 * 1000,
-      "2h",
-    );
-  });
-
-  it("sets idle timeout for focused room-chat threads", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(createRoomBinding());
-    hoisted.setMatrixThreadBindingIdleTimeoutBySessionKeyMock.mockReturnValue([
-      {
-        targetSessionKey: "agent:main:subagent:child",
-        boundAt: Date.now(),
-        lastActivityAt: Date.now(),
-        idleTimeoutMs: 2 * 60 * 60 * 1000,
-      },
-    ]);
-
-    const result = await handleSessionCommand(
-      createRoomThreadCommandParams("/session idle 2h"),
-      true,
-    );
-    const text = result?.reply?.text ?? "";
-
-    expectIdleTimeoutSetReply(
-      hoisted.setMatrixThreadBindingIdleTimeoutBySessionKeyMock,
-      text,
-      2 * 60 * 60 * 1000,
-      "2h",
-    );
-  });
-
-  it("sets idle timeout for the triggering room-chat always-thread turn", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(createRoomTriggerBinding());
-    hoisted.setMatrixThreadBindingIdleTimeoutBySessionKeyMock.mockReturnValue([
-      {
-        targetSessionKey: "agent:main:subagent:child",
-        boundAt: Date.now(),
-        lastActivityAt: Date.now(),
-        idleTimeoutMs: 2 * 60 * 60 * 1000,
-      },
-    ]);
-
-    const result = await handleSessionCommand(
-      createRoomTriggerThreadCommandParams("/session idle 2h"),
-      true,
-    );
-    const text = result?.reply?.text ?? "";
-
-    expect(hoisted.sessionBindingResolveByConversationMock).toHaveBeenCalledWith({
-      channel: ROOM_CHANNEL,
-      accountId: "default",
-      conversationId: "$root",
-      parentConversationId: "!room:example.org",
-      threadId: "$root",
-    });
-    expectIdleTimeoutSetReply(
-      hoisted.setMatrixThreadBindingIdleTimeoutBySessionKeyMock,
-      text,
-      2 * 60 * 60 * 1000,
-      "2h",
-    );
-  });
-
-  it("sets max age for focused room-chat threads", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    const boundAt = Date.parse("2026-02-19T22:00:00.000Z");
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(createRoomBinding({ boundAt }));
-    hoisted.setMatrixThreadBindingMaxAgeBySessionKeyMock.mockReturnValue([
-      {
-        targetSessionKey: "agent:main:subagent:child",
-        boundAt,
-        lastActivityAt: Date.now(),
-        maxAgeMs: 3 * 60 * 60 * 1000,
-      },
-    ]);
-
-    const result = await handleSessionCommand(
-      createRoomThreadCommandParams("/session max-age 3h"),
-      true,
-    );
-    const text = result?.reply?.text ?? "";
-
-    expect(hoisted.setMatrixThreadBindingMaxAgeBySessionKeyMock).toHaveBeenCalledWith({
-      targetSessionKey: "agent:main:subagent:child",
-      accountId: "default",
-      maxAgeMs: 3 * 60 * 60 * 1000,
-    });
-    expect(text).toContain("Max age set to 3h");
-    expect(text).toContain("2026-02-20T01:00:00.000Z");
-  });
-
-  it("reports topic-chat max-age expiry from the original bind time", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-02-20T00:00:00.000Z"));
-
-    const boundAt = Date.parse("2026-02-19T22:00:00.000Z");
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(
-      createTopicBinding({ boundAt }),
-    );
-    hoisted.setTelegramThreadBindingMaxAgeBySessionKeyMock.mockReturnValue([
-      {
-        targetSessionKey: "agent:main:subagent:child",
-        boundAt,
-        lastActivityAt: Date.now(),
-        maxAgeMs: 3 * 60 * 60 * 1000,
-      },
-    ]);
-
-    const result = await handleSessionCommand(
-      createTopicCommandParams("/session max-age 3h"),
-      true,
-    );
-    const text = result?.reply?.text ?? "";
-
-    expect(hoisted.setTelegramThreadBindingMaxAgeBySessionKeyMock).toHaveBeenCalledWith({
-      targetSessionKey: "agent:main:subagent:child",
-      accountId: "default",
-      maxAgeMs: 3 * 60 * 60 * 1000,
-    });
-    expect(text).toContain("Max age set to 3h");
-    expect(text).toContain("2026-02-20T01:00:00.000Z");
-  });
-
-  it("disables max age when set to off", async () => {
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(
-      createThreadBinding({
-        metadata: {
-          boundBy: "user-1",
-          lastActivityAt: Date.now(),
-          idleTimeoutMs: 24 * 60 * 60 * 1000,
-          maxAgeMs: 2 * 60 * 60 * 1000,
-        },
+  it.each([
+    ["active", now, 2 * hour],
+    ["out-of-range activity", 8_700_000_000_000_000, 2 * hour],
+    ["overflowed timeout", now, Number.MAX_SAFE_INTEGER],
+  ] as const)("reports %s idle timeout metadata", async (_name, lastActivityAt, idleTimeoutMs) => {
+    freezeTime();
+    hoisted.resolveBinding.mockReturnValue(
+      threadBinding({
+        metadata: { boundBy: "user-1", lastActivityAt, idleTimeoutMs, maxAgeMs: 0 },
       }),
     );
-    hoisted.setThreadBindingMaxAgeBySessionKeyMock.mockReturnValue([
-      {
-        targetSessionKey: "agent:main:subagent:child",
-        boundAt: Date.now(),
-        lastActivityAt: Date.now(),
-        maxAgeMs: 0,
-      },
-    ]);
+    const result = await handleSessionCommand(threadParams("/session idle"), true);
+    if (idleTimeoutMs === Number.MAX_SAFE_INTEGER) {
+      expect(result?.reply?.text).toBe(
+        "ℹ️ Idle timeout is currently disabled for this bound session.",
+      );
+    } else {
+      expect(result?.reply?.text).toContain("Idle timeout active (2h");
+      expect(result?.reply?.text).toContain("2026-02-20T02:00:00.000Z");
+    }
+  });
 
-    const result = await handleSessionCommand(
-      createThreadCommandParams("/session max-age off"),
-      true,
-    );
-
-    expect(hoisted.setThreadBindingMaxAgeBySessionKeyMock).toHaveBeenCalledWith({
-      targetSessionKey: "agent:main:subagent:child",
-      accountId: "default",
-      maxAgeMs: 0,
+  it("does not mutate a binding after cancellation during lookup", async () => {
+    const lookup = createDeferred<SessionBindingRecord>();
+    const started = createDeferred();
+    const controller = new AbortController();
+    const reason = new Error("command canceled during binding lookup");
+    hoisted.resolveBinding.mockImplementationOnce(() => {
+      started.resolve();
+      return lookup.promise;
     });
-    expect(result?.reply?.text).toContain("Max age disabled");
+    const params = threadParams("/session idle off");
+    params.opts = { abortSignal: controller.signal };
+    const result = handleSessionCommand(params, true);
+    const failure = expect(result).rejects.toBe(reason);
+    await started.promise;
+    controller.abort(reason);
+    lookup.resolve(threadBinding());
+    await failure;
+    expect(hoisted.setThreadIdle).not.toHaveBeenCalled();
+    expect(hoisted.setThreadMaxAge).not.toHaveBeenCalled();
+    expect(hoisted.unbind).not.toHaveBeenCalled();
   });
 
-  it("is unavailable outside bindable channels", async () => {
-    const params = buildSessionCommandParams("/session idle 2h");
-    const result = await handleSessionCommand(params, true);
-    expect(result?.reply?.text).toContain(
-      "currently available only on channels that support focused conversation bindings",
-    );
-  });
+  it.each([
+    { action: "idle", method: "setIdleTimeoutBySessionKeyAsync", outcome: "success" },
+    { action: "max-age", method: "setMaxAgeBySessionKeyAsync", outcome: "success" },
+    { action: "idle", method: "setIdleTimeoutBySessionKeyAsync", outcome: "failure" },
+    { action: "max-age", method: "setMaxAgeBySessionKeyAsync", outcome: "failure" },
+  ] as const)(
+    "settles $action persistence before reporting $outcome",
+    async ({ action, method, outcome }) => {
+      const mutation = createDeferred<Array<{ boundAt: number; lastActivityAt: number }>>();
+      const started = createDeferred();
+      hoisted.registry.channels[0]!.plugin.conversationBindings[method] = () => {
+        started.resolve();
+        return mutation.promise;
+      };
+      hoisted.resolveBinding.mockReturnValue(threadBinding());
+      let settled = false;
+      const result = handleSessionCommand(threadParams(`/session ${action} off`), true);
+      const onSettled = () => {
+        settled = true;
+      };
+      void result.then(onSettled, onSettled);
+      const failure =
+        outcome === "failure"
+          ? expect(result).rejects.toThrow("binding persistence failed")
+          : undefined;
+      await started.promise;
+      expect(settled).toBe(false);
+      if (outcome === "failure") {
+        mutation.reject(new Error("binding persistence failed"));
+        await failure;
+      } else {
+        mutation.resolve([{ boundAt: 1, lastActivityAt: 1 }]);
+        expect((await result)?.reply?.text).toContain(
+          action === "idle" ? "Idle timeout disabled" : "Max age disabled",
+        );
+        expect(hoisted.setThreadIdle).not.toHaveBeenCalled();
+        expect(hoisted.setThreadMaxAge).not.toHaveBeenCalled();
+      }
+    },
+  );
 
-  it("requires a focused room-chat thread for lifecycle updates", async () => {
-    const result = await handleSessionCommand(createRoomCommandParams("/session idle 2h"), true);
-
-    expect(result?.reply?.text).toContain("This conversation is not currently focused.");
-    expect(hoisted.setMatrixThreadBindingIdleTimeoutBySessionKeyMock).not.toHaveBeenCalled();
-  });
-
-  it("requires binding owner for lifecycle updates", async () => {
-    hoisted.sessionBindingResolveByConversationMock.mockReturnValue(
-      createThreadBinding({
-        metadata: {
-          boundBy: "owner-1",
-          lastActivityAt: Date.now(),
-          idleTimeoutMs: 24 * 60 * 60 * 1000,
-          maxAgeMs: 0,
-        },
-      }),
-    );
-
-    const result = await handleSessionCommand(
-      createThreadCommandParams("/session idle 2h", {
-        SenderId: "other-user",
-      }),
-      true,
-    );
-
-    expect(hoisted.setThreadBindingIdleTimeoutBySessionKeyMock).not.toHaveBeenCalled();
-    expect(result?.reply?.text).toContain("Only owner-1 can update session lifecycle settings");
+  it.each([
+    {
+      name: "channels without lifecycle support",
+      createParams: commandParams,
+      message: "This channel doesn’t support /session idle.",
+    },
+    {
+      name: "unbound room-chat threads",
+      createParams: roomParams,
+      message: "This chat isn’t linked to a session.",
+    },
+    {
+      name: "chats without a conversation target",
+      createParams: (body: string) => commandParams(body, { To: undefined, SenderId: undefined }),
+      message: "OpenClaw can’t use /session in this chat.",
+    },
+  ])("rejects lifecycle updates for $name", async ({ createParams, message }) => {
+    const result = await handleSessionCommand(createParams("/session idle 2h"), true);
+    expect(result?.reply?.text).toContain(message);
+    expect(hoisted.setRoomIdle).not.toHaveBeenCalled();
   });
 });

@@ -1,23 +1,99 @@
-// Workboard plugin module implements gateway behavior.
+import { createHash } from "node:crypto";
+import type {
+  WorkboardCard,
+  WorkboardSessionsBoardRead,
+  WorkboardSessionsBoardView,
+} from "@openclaw/workboard-contract";
+import { readStringParam } from "openclaw/plugin-sdk/core";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import {
+  captureLocalStateMutationGuard,
+  ErrorCodes,
+  errorShape,
+} from "openclaw/plugin-sdk/gateway-runtime";
+import { parseStrictPositiveInteger } from "openclaw/plugin-sdk/number-runtime";
+import {
+  isRecord,
+  asRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { z } from "zod";
 import type { OpenClawPluginApi } from "../api.js";
+import { redactClaimToken, redactDispatchResult } from "./card-redaction.js";
 import { dispatchAndStartWorkboardCards } from "./dispatcher.js";
-import { WorkboardStore } from "./store.js";
-import { WORKBOARD_STATUSES, type WorkboardCard } from "./types.js";
-
-const READ_SCOPE = "operator.read" as const;
-const WRITE_SCOPE = "operator.write" as const;
+import {
+  presentWorkboardBoard,
+  presentWorkboardBoards,
+  requireReadableSessionReferences,
+  sessionReferenceKeys,
+} from "./sessions-board-references.js";
+import type { WorkboardSessionsBoardService } from "./sessions-board.js";
+import { resolveWorkboardSqliteWorkerModuleUrl } from "./sqlite-store-paths.js";
+import { WorkboardBoardNotEmptyError } from "./store-boards.js";
+import { registerWorkboardStoreLifecycle } from "./store-lifecycle.js";
+import { assertSupportedMetadataKeys } from "./store-metadata-keys.js";
+import { WorkboardCardConflictError, WorkboardStore } from "./store.js";
+import {
+  assertWorkboardWorkspaceMutationAccess,
+  canonicalizeWorkboardWorkspaceAccess,
+  resolveAgentWorkboardWorkspaceRuntime,
+  resolveConfiguredWorkboardWorkspaceAccess,
+  resolveWorkboardAgentWorkspace,
+  type WorkboardWorkspaceAccess,
+  containsWorkboardWorkspaceMutation,
+  withWorkboardDecomposeWorkspaceAccess,
+  withWorkboardWorkspaceAccess,
+  withoutWorkboardWorkspaceAccess,
+} from "./workspace-access.js";
 
 type GatewayMethodContext = Parameters<
   Parameters<OpenClawPluginApi["registerGatewayMethod"]>[1]
 >[0];
+
 type GatewayRespond = GatewayMethodContext["respond"];
 
+class WorkboardUploadsDisabledError extends Error {
+  constructor() {
+    super("File and image uploads are disabled by gateway.uploads.enabled");
+    this.name = "WorkboardUploadsDisabledError";
+  }
+}
+
 function respondError(respond: GatewayRespond, error: unknown) {
+  if (error instanceof WorkboardUploadsDisabledError) {
+    respond(
+      false,
+      undefined,
+      errorShape(ErrorCodes.FORBIDDEN, error.message, { details: { code: "UPLOADS_DISABLED" } }),
+    );
+    return;
+  }
+  if (error instanceof WorkboardCardConflictError) {
+    respond(false, undefined, {
+      code: "workboard_conflict",
+      message: error.message,
+      details: {
+        type: "workboard_card_conflict",
+        card: redactClaimToken(error.current),
+      },
+    });
+    return;
+  }
   respond(false, undefined, {
     code: "workboard_error",
     message: formatErrorMessage(error),
+    ...(error instanceof WorkboardBoardNotEmptyError
+      ? { details: { type: "workboard_board_not_empty" } }
+      : {}),
   });
+}
+
+function readExpectedUpdatedAt(params: Record<string, unknown>): number | undefined {
+  const value = params.expectedUpdatedAt;
+  if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
+    throw new Error("expectedUpdatedAt must be a finite number.");
+  }
+  return value;
 }
 
 function readId(params: Record<string, unknown>): string {
@@ -28,12 +104,19 @@ function readId(params: Record<string, unknown>): string {
   throw new Error("id is required.");
 }
 
-function readPatch(params: Record<string, unknown>): Record<string, unknown> {
-  const patch = params.patch;
-  if (patch && typeof patch === "object" && !Array.isArray(patch)) {
-    return patch as Record<string, unknown>;
+function readOptionalPositiveInteger(value: unknown, fieldName: string): number | undefined {
+  if (value === undefined) {
+    return undefined;
   }
-  return params;
+  const parsed = parseStrictPositiveInteger(value);
+  if (typeof value !== "number" || parsed === undefined) {
+    throw new Error(`${fieldName} must be a positive integer.`);
+  }
+  return parsed;
+}
+
+function readPatch(params: Record<string, unknown>): Record<string, unknown> {
+  return isRecord(params.patch) ? params.patch : params;
 }
 
 function assertNoCursorAdvance(params: Record<string, unknown>) {
@@ -42,16 +125,132 @@ function assertNoCursorAdvance(params: Record<string, unknown>) {
   }
 }
 
-function redactClaimToken(card: WorkboardCard): WorkboardCard {
-  const claim = card.metadata?.claim;
-  if (!claim) {
-    return card;
+function resolveGatewayWorkboardWorkspaceAccess(params: {
+  context: GatewayMethodContext["context"];
+  client: GatewayMethodContext["client"];
+}): WorkboardWorkspaceAccess {
+  if (!params.client) {
+    return { unrestricted: true };
   }
+  const scopes = Array.isArray(params.client?.connect?.scopes) ? params.client.connect.scopes : [];
+  if (scopes.includes("operator.admin")) {
+    return { unrestricted: true };
+  }
+  return resolveConfiguredWorkboardWorkspaceAccess({
+    config: params.context.getRuntimeConfig(),
+    unrestricted: false,
+  });
+}
+
+async function resolveGatewayWorkspaceMutationAccess(
+  request: GatewayMethodContext,
+  value: unknown,
+): Promise<WorkboardWorkspaceAccess> {
+  const access = await canonicalizeWorkboardWorkspaceAccess(
+    resolveGatewayWorkboardWorkspaceAccess(request),
+  );
+  await assertWorkboardWorkspaceMutationAccess(value, access);
+  return access;
+}
+
+const READ_SCOPE = "operator.read" as const;
+const WRITE_SCOPE = "operator.write" as const;
+const cardsListFilterSchema = z.object({
+  sessionKey: z.string().trim().min(1).optional(),
+  after: z
+    .object({
+      position: z.number().finite(),
+      createdAt: z.number().finite(),
+      id: z.string().min(1),
+    })
+    .optional(),
+});
+const CLI_OWNER_METHODS = new Set([
+  "workboard.cards.list",
+  "workboard.cards.create",
+  "workboard.cards.move",
+  "workboard.cards.dispatch",
+  "workboard.cards.dispatchWithOptions",
+]);
+
+function sessionsBoardView(input: Record<string, unknown>): WorkboardSessionsBoardView | undefined {
+  const unknownParam = Object.keys(input).find(
+    (key) => key !== "boardId" && key !== "view" && key !== "sinceRevision" && key !== "after",
+  );
+  if (unknownParam) {
+    throw new Error(`Unknown Sessions board read field: ${unknownParam}.`);
+  }
+  if (input.view === undefined) {
+    return undefined;
+  }
+  if (!isRecord(input.view)) {
+    throw new Error("view must be an object.");
+  }
+  const view: WorkboardSessionsBoardView = {};
+  for (const [key, value] of Object.entries(input.view)) {
+    switch (key) {
+      case "agentId":
+        if (typeof value !== "string" || !value.trim()) {
+          throw new Error("view.agentId must be a non-empty string.");
+        }
+        view.agentId = value.trim();
+        break;
+      case "involvingMe":
+      case "includePeople":
+        if (typeof value !== "boolean") {
+          throw new Error(`view.${key} must be a boolean.`);
+        }
+        view[key] = value;
+        break;
+      case "involvingProfileId":
+        if (typeof value !== "string") {
+          throw new Error("view.involvingProfileId must be a string.");
+        }
+        view.involvingProfileId = value;
+        break;
+      default:
+        throw new Error(`Unknown Sessions board view field: ${key}.`);
+    }
+  }
+  return view;
+}
+
+function sessionsBoardPage(
+  result: WorkboardSessionsBoardRead,
+  after?: string,
+): WorkboardSessionsBoardRead {
+  const previous =
+    after === undefined ? -1 : result.sessions.findIndex((session) => session.key === after);
+  if (after !== undefined && previous < 0) {
+    throw new Error("This Sessions board page has changed. Refresh the board to continue.");
+  }
+  const start = previous + 1;
+  const sessions = result.sessions.slice(start, start + 100);
   return {
-    ...card,
-    metadata: {
-      ...card.metadata,
-      claim: { ...claim, token: "[redacted]" },
+    ...result,
+    sessions,
+    total: result.sessions.length,
+    ...(start + sessions.length < result.sessions.length
+      ? { nextCursor: sessions.at(-1)!.key }
+      : {}),
+  };
+}
+
+function sessionsBoardCaller(
+  context: Pick<
+    GatewayMethodContext,
+    | "sessionMutationAuthorization"
+    | "sessionAccessAuthority"
+    | "sessionMutationCommitGuard"
+    | "signal"
+  >,
+) {
+  return {
+    assertCurrent() {
+      context.signal?.throwIfAborted();
+      context.sessionAccessAuthority?.assertCurrent();
+      context.sessionMutationAuthorization?.assertCurrent();
+      context.sessionMutationCommitGuard?.();
     },
   };
 }
@@ -66,639 +265,428 @@ function redactDiagnosticsRows(result: Awaited<ReturnType<WorkboardStore["diagno
   };
 }
 
+async function redactCardResult(card: Promise<WorkboardCard>) {
+  return { card: redactClaimToken(await card) };
+}
+
 export function registerWorkboardGatewayMethods(params: {
   api: OpenClawPluginApi;
   store?: WorkboardStore;
+  sessionsBoard?: Pick<WorkboardSessionsBoardService, "read" | "update" | "move">;
 }) {
   const { api } = params;
-  const store = params.store ?? WorkboardStore.openSqlite();
-
-  api.registerGatewayMethod(
-    "workboard.cards.list",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          cards: (await store.list({ boardId: requestParams.boardId })).map(redactClaimToken),
-          statuses: WORKBOARD_STATUSES,
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.create",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, { card: redactClaimToken(await store.create(requestParams)) });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.update",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(
-            await store.update(readId(requestParams), readPatch(requestParams)),
-          ),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.move",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(
-            await store.move(readId(requestParams), requestParams.status, requestParams.position),
-          ),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.delete",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, await store.delete(readId(requestParams)));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.comment",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.addComment(readId(requestParams), requestParams)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.link",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.addLink(readId(requestParams), requestParams)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.linkDependency",
-    async ({ params: requestParams, respond }) => {
-      try {
-        const parentId = requestParams.parentId;
-        const childId = requestParams.childId;
-        if (typeof parentId !== "string" || typeof childId !== "string") {
-          throw new Error("parentId and childId are required.");
+  const assertUploadsAllowed = (client: GatewayMethodContext["client"]) => {
+    if (
+      !client?.internal?.syntheticClient &&
+      !client?.internal?.agentRuntimeIdentity &&
+      api.runtime.config.current().gateway?.uploads?.enabled === false
+    ) {
+      throw new WorkboardUploadsDisabledError();
+    }
+  };
+  const store =
+    params.store ??
+    WorkboardStore.openSqlite(resolveWorkboardSqliteWorkerModuleUrl(api.runtimeSource));
+  if (!params.store) {
+    registerWorkboardStoreLifecycle(api, store);
+  }
+  const register = (
+    method: string,
+    scope: typeof READ_SCOPE | typeof WRITE_SCOPE,
+    handler: (request: GatewayMethodContext) => unknown,
+  ) => {
+    const requestHandler: Parameters<OpenClawPluginApi["registerGatewayMethod"]>[1] = async (
+      initialRequest,
+    ) => {
+      let request = initialRequest;
+      let assertOwnerCurrent: (() => void) | undefined;
+      if (request.params?.expectedOwnerId !== undefined) {
+        try {
+          const expectedOwnerId = readStringParam(request.params, "expectedOwnerId", {
+            required: true,
+          });
+          assertOwnerCurrent = captureLocalStateMutationGuard(expectedOwnerId, request);
+        } catch (error) {
+          request.respond(false, undefined, {
+            code: "UNAVAILABLE",
+            message: String(error),
+            details: { mutationAccepted: false },
+          });
+          return;
         }
-        respond(true, {
-          card: redactClaimToken(await store.linkCards(parentId, childId)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.proof",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.addProof(readId(requestParams), requestParams)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.artifact",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.addArtifact(readId(requestParams), requestParams)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.claim",
-    async ({ params: requestParams, respond }) => {
-      try {
-        const claimed = await store.claim(readId(requestParams), requestParams);
-        respond(true, { ...claimed, card: redactClaimToken(claimed.card) });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.heartbeat",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.heartbeat(readId(requestParams), requestParams)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.release",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.releaseClaim(readId(requestParams), requestParams)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.promote",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.promote(readId(requestParams), requestParams, null)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.reassign",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.reassign(readId(requestParams), requestParams, null)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.reclaim",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.reclaim(readId(requestParams), requestParams, null)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.complete",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.complete(readId(requestParams), requestParams, null)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.block",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.block(readId(requestParams), requestParams, null)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.unblock",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.unblock(readId(requestParams))),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.bulk",
-    async ({ params: requestParams, respond }) => {
-      try {
-        const result = await store.bulkUpdate(requestParams);
-        respond(true, { cards: result.cards.map(redactClaimToken) });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.diagnostics",
-    async ({ respond }) => {
-      try {
-        respond(true, redactDiagnosticsRows(await store.diagnostics()));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.diagnostics.refresh",
-    async ({ respond }) => {
-      try {
-        respond(true, redactDiagnosticsRows(await store.refreshDiagnostics()));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.dispatch",
-    async ({ params: requestParams, respond, client }) => {
-      try {
-        const boardId =
-          requestParams && typeof requestParams === "object" && "boardId" in requestParams
-            ? requestParams.boardId
-            : undefined;
-        const result = await dispatchAndStartWorkboardCards({
-          store,
-          subagent: api.runtime.subagent,
-          worktrees: api.runtime.worktrees,
-          options: {
-            boardId: typeof boardId === "string" ? boardId : undefined,
-            allowManagedWorktrees:
-              Array.isArray(client?.connect?.scopes) &&
-              client.connect.scopes.includes("operator.admin"),
+        const { expectedOwnerId: _expectedOwnerId, ...input } = request.params;
+        const previousGuard = request.sessionMutationCommitGuard;
+        request = {
+          ...request,
+          params: input,
+          sessionMutationCommitGuard: () => {
+            previousGuard?.();
+            assertOwnerCurrent?.();
           },
-        });
-        respond(true, {
-          ...result,
-          promoted: result.promoted.map(redactClaimToken),
-          reclaimed: result.reclaimed.map(redactClaimToken),
-          blocked: result.blocked.map(redactClaimToken),
-          orchestrated: result.orchestrated.map(redactClaimToken),
-        });
-      } catch (error) {
-        respondError(respond, error);
+        };
       }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.boards.list",
-    async ({ respond }) => {
       try {
-        respond(true, await store.listBoards());
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.boards.upsert",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, { board: await store.upsertBoard(requestParams) });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.boards.archive",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          board: await store.archiveBoard(requestParams.id, requestParams.archived),
+        await store.runOperation(async () => {
+          assertOwnerCurrent?.();
+          if (method === "workboard.cards.attachments.add") {
+            assertUploadsAllowed(request.client);
+          }
+          request.respond(true, await handler(request));
         });
       } catch (error) {
-        respondError(respond, error);
+        respondError(request.respond, error);
       }
-    },
-    { scope: WRITE_SCOPE },
-  );
+    };
+    api.registerGatewayMethod(method, requestHandler, { scope });
+    if (CLI_OWNER_METHODS.has(method)) {
+      api.registerGatewayMethod(
+        `${method}.owner`,
+        async (request) => {
+          if (
+            typeof request.params?.expectedOwnerId !== "string" ||
+            !request.params.expectedOwnerId.trim()
+          ) {
+            request.respond(false, undefined, {
+              code: "INVALID_REQUEST",
+              message: "expectedOwnerId is required",
+              details: { mutationAccepted: false },
+            });
+            return;
+          }
+          await requestHandler(request);
+        },
+        { scope },
+      );
+    }
+  };
+  const cardMutation = (
+    method: string,
+    mutate: (id: string, input: Record<string, unknown>) => Promise<WorkboardCard>,
+  ) =>
+    register(`workboard.cards.${method}`, WRITE_SCOPE, ({ params: input }) =>
+      redactCardResult(mutate(readId(input), input)),
+    );
+  const prepareWorkspaceInput = async (
+    request: GatewayMethodContext,
+    value: unknown,
+    kind: "create" | "patch" | "decompose",
+  ) => {
+    const input = withoutWorkboardWorkspaceAccess(value);
+    const access = await resolveGatewayWorkspaceMutationAccess(request, input);
+    return kind === "decompose"
+      ? withWorkboardDecomposeWorkspaceAccess(input, access)
+      : kind === "create" || containsWorkboardWorkspaceMutation(input)
+        ? withWorkboardWorkspaceAccess(input, access)
+        : input;
+  };
+  const dispatchCards = async (
+    { params: requestParams, client, context, sessionMutationCommitGuard }: GatewayMethodContext,
+    options: { supportsMaxStarts: boolean; directCard?: boolean },
+  ) => {
+    const cardId = options.directCard ? readId(requestParams) : undefined;
+    const { boardId, maxStarts: rawMaxStarts } = asRecord(requestParams);
+    if (!options.supportsMaxStarts && rawMaxStarts !== undefined) {
+      throw new Error("maxStarts requires workboard.cards.dispatchWithOptions.");
+    }
+    const maxStarts = options.supportsMaxStarts
+      ? readOptionalPositiveInteger(rawMaxStarts, "maxStarts")
+      : undefined;
+    const provider = options.directCard
+      ? normalizeOptionalString(requestParams.provider)
+      : undefined;
+    const model = options.directCard ? normalizeOptionalString(requestParams.model) : undefined;
+    const result = await dispatchAndStartWorkboardCards({
+      store,
+      subagent: api.runtime.subagent,
+      worktrees: api.runtime.worktrees,
+      options: {
+        ...(cardId ? { cardId, maxStarts: 1 } : {}),
+        boardId: typeof boardId === "string" ? boardId : undefined,
+        ...(maxStarts !== undefined ? { maxStarts } : {}),
+        ...(provider ? { provider } : {}),
+        ...(model ? { model } : {}),
+        materializeWorktree: true,
+        assertOwnerCurrent: sessionMutationCommitGuard,
+        resolveAgentWorkspace: (agentId) =>
+          resolveWorkboardAgentWorkspace(context.getRuntimeConfig(), agentId),
+        resolveAgentWorkspaceRuntime: (
+          agentId,
+          sessionKey,
+          workspaceDir,
+          modelProvider,
+          modelId,
+        ) => {
+          const config = context.getRuntimeConfig();
+          return resolveAgentWorkboardWorkspaceRuntime({
+            config,
+            agentId,
+            sessionKey,
+            workspaceDir,
+            modelProvider,
+            modelId,
+            prepareSandboxWorkspaceAuthority: api.runtime.sandbox.prepareWorkspaceAuthority,
+          });
+        },
+        workspaceAccess: resolveGatewayWorkboardWorkspaceAccess({ context, client }),
+      },
+    });
+    if (cardId) {
+      const started = result.started[0];
+      if (!started?.card) {
+        throw new Error(result.startFailures[0]?.error ?? "Workboard card did not start.");
+      }
+      return { ...started, card: redactClaimToken(started.card) };
+    }
+    return redactDispatchResult(result);
+  };
 
-  api.registerGatewayMethod(
-    "workboard.boards.delete",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, await store.deleteBoard(requestParams.id));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
+  register("workboard.cards.list", READ_SCOPE, async ({ params: input }) => {
+    const { sessionKey, after } = cardsListFilterSchema.parse(input);
+    const result = await store.listCards(input.boardId, sessionKey, after);
+    const since = input.sinceRevision;
+    const boards = await presentWorkboardBoards(api.runtime.gateway, result.boards);
+    const references = boards.some((board) => sessionReferenceKeys(board).length)
+      ? createHash("sha256")
+          .update(JSON.stringify(boards.map(({ id, sessions }) => [id, sessions?.scope])))
+          .digest("base64url")
+      : undefined;
+    const revision = references ? { ...result.revision, references } : result.revision;
+    return after === undefined &&
+      isRecord(since) &&
+      since.epoch === revision.epoch &&
+      since.revision === revision.revision &&
+      since.boardId === revision.boardId &&
+      since.sessionKey === revision.sessionKey &&
+      since.references === references
+      ? { unchanged: true, revision }
+      : boards === result.boards
+        ? result
+        : { ...result, boards, revision };
+  });
+  for (const method of ["create", "captureSession"] as const) {
+    register(`workboard.cards.${method}`, WRITE_SCOPE, async (request) => {
+      const prepared = await prepareWorkspaceInput(request, request.params, "create");
+      assertSupportedMetadataKeys(prepared.metadata);
+      return redactCardResult(
+        method === "create"
+          ? store.create(prepared, undefined, request.sessionMutationCommitGuard)
+          : store.captureSession(prepared),
+      );
+    });
+  }
+  register("workboard.cards.update", WRITE_SCOPE, async (request) => {
+    const patch = await prepareWorkspaceInput(request, readPatch(request.params), "patch");
+    assertSupportedMetadataKeys(patch.metadata);
+    const expectedUpdatedAt = readExpectedUpdatedAt(request.params);
+    return redactCardResult(store.update(readId(request.params), patch, { expectedUpdatedAt }));
+  });
+  register("workboard.cards.start", WRITE_SCOPE, (request) =>
+    dispatchCards(request, { supportsMaxStarts: false, directCard: true }),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.stats",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, await store.stats({ boardId: requestParams.boardId }));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
+  register("workboard.cards.move", WRITE_SCOPE, ({ params: input, sessionMutationCommitGuard }) =>
+    redactCardResult(
+      store.move(readId(input), input.status, input.position, undefined, {
+        expectedUpdatedAt: readExpectedUpdatedAt(input),
+        assertOwnerCurrent: sessionMutationCommitGuard,
+      }),
+    ),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.runs",
-    async ({ params: requestParams, respond }) => {
-      try {
-        const result = await store.runs(readId(requestParams));
-        respond(true, { ...result, card: redactClaimToken(result.card) });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
+  register("workboard.cards.delete", WRITE_SCOPE, ({ params: input }) =>
+    store.delete(readId(input), { expectedUpdatedAt: readExpectedUpdatedAt(input) }),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.specify",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.specify(readId(requestParams), requestParams, null)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
+  cardMutation("comment", (id, input) => store.addComment(id, input));
+  cardMutation("link", (id, input) => store.addLink(id, input));
+  register("workboard.cards.linkDependency", WRITE_SCOPE, ({ params: input }) => {
+    const { parentId, childId } = input;
+    if (typeof parentId !== "string" || typeof childId !== "string") {
+      throw new Error("parentId and childId are required.");
+    }
+    return redactCardResult(store.linkCards(parentId, childId));
+  });
+  cardMutation("proof", (id, input) => store.addProof(id, input));
+  cardMutation("artifact", (id, input) => store.addArtifact(id, input));
+  register("workboard.cards.claim", WRITE_SCOPE, async ({ params: input }) => {
+    const claimed = await store.claim(readId(input), input);
+    return { ...claimed, card: redactClaimToken(claimed.card) };
+  });
+  cardMutation("heartbeat", (id, input) => store.heartbeat(id, input));
+  cardMutation("release", (id, input) => store.releaseClaim(id, input));
+  cardMutation("promote", (id, input) => store.promote(id, input, null));
+  cardMutation("reassign", (id, input) => store.reassign(id, input, null));
+  cardMutation("reclaim", (id, input) => store.reclaim(id, input, null));
+  cardMutation("complete", (id, input) => store.complete(id, input, null));
+  cardMutation("block", (id, input) => store.block(id, input, null));
+  cardMutation("unblock", (id) => store.unblock(id));
+  register("workboard.cards.bulk", WRITE_SCOPE, async (request) => {
+    const input = withoutWorkboardWorkspaceAccess(request.params);
+    const result = await store.bulkUpdate({
+      ...input,
+      patch: await prepareWorkspaceInput(request, readPatch(request.params), "patch"),
+    });
+    return { cards: result.cards.map(redactClaimToken) };
+  });
+  register("workboard.cards.diagnostics", READ_SCOPE, async () =>
+    redactDiagnosticsRows(await store.diagnostics()),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.decompose",
-    async ({ params: requestParams, respond }) => {
-      try {
-        const result = await store.decompose(readId(requestParams), requestParams, null);
-        respond(true, {
-          parent: redactClaimToken(result.parent),
-          children: result.children.map(redactClaimToken),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
+  register("workboard.cards.diagnostics.refresh", WRITE_SCOPE, async () =>
+    redactDiagnosticsRows(await store.refreshDiagnostics()),
   );
-
-  api.registerGatewayMethod(
-    "workboard.notifications.subscribe",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, { subscription: await store.subscribeNotifications(requestParams) });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
+  register("workboard.cards.dispatch", WRITE_SCOPE, (request) =>
+    dispatchCards(request, { supportsMaxStarts: false }),
   );
-
-  api.registerGatewayMethod(
-    "workboard.notifications.list",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, await store.listNotificationSubscriptions(requestParams));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
+  register("workboard.cards.dispatchWithOptions", WRITE_SCOPE, (request) =>
+    dispatchCards(request, { supportsMaxStarts: true }),
   );
-
-  api.registerGatewayMethod(
-    "workboard.notifications.delete",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, await store.deleteNotificationSubscription(readId(requestParams)));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
+  register("workboard.boards.list", READ_SCOPE, async () => ({
+    boards: await presentWorkboardBoards(api.runtime.gateway, (await store.listBoards()).boards),
+  }));
+  register("workboard.boards.upsert", WRITE_SCOPE, async (request) => {
+    await resolveGatewayWorkspaceMutationAccess(request, request.params);
+    return {
+      board: await presentWorkboardBoard(
+        api.runtime.gateway,
+        await store.upsertBoard(request.params, (keys) =>
+          requireReadableSessionReferences(api.runtime.gateway, keys),
+        ),
+      ),
+    };
+  });
+  const sessionsBoard = () => {
+    if (!params.sessionsBoard) {
+      throw new Error("Sessions board service is unavailable.");
+    }
+    return params.sessionsBoard;
+  };
+  register("workboard.sessionsBoard.read", READ_SCOPE, async (request) => {
+    const after =
+      request.params.after === undefined
+        ? undefined
+        : readStringParam(request.params, "after", { required: true });
+    const result = await sessionsBoard().read(
+      readStringParam(request.params, "boardId", { required: true }),
+      sessionsBoardView(request.params),
+      sessionsBoardCaller(request),
+    );
+    const since = request.params.sinceRevision;
+    return after === undefined &&
+      isRecord(since) &&
+      result.revision &&
+      since.epoch === result.revision.epoch &&
+      since.revision === result.revision.revision &&
+      since.boardId === result.revision.boardId &&
+      since.scope === result.revision.scope
+      ? { unchanged: true, revision: result.revision }
+      : sessionsBoardPage(result, after);
+  });
+  register("workboard.sessionsBoard.update", WRITE_SCOPE, async (request) => {
+    const input = request.params;
+    const boardId = readStringParam(input, "boardId", { required: true });
+    if (!isRecord(input.patch)) {
+      throw new Error("patch must be an object.");
+    }
+    return {
+      board: await sessionsBoard().update(boardId, input.patch, sessionsBoardCaller(request)),
+    };
+  });
+  register("workboard.sessionsBoard.move", WRITE_SCOPE, async (request) => {
+    const boardId = readStringParam(request.params, "boardId", { required: true });
+    const sessionKey = readStringParam(request.params, "sessionKey", { required: true });
+    const columnId = readStringParam(request.params, "columnId", { required: true });
+    const { placement, ...result } = await sessionsBoard().move(
+      boardId,
+      sessionKey,
+      columnId,
+      sessionsBoardCaller(request),
+    );
+    const page = sessionsBoardPage(result);
+    return placement ? { ...page, placement } : page;
+  });
+  register("workboard.boards.archive", WRITE_SCOPE, async ({ params: input }) => ({
+    board: await presentWorkboardBoard(
+      api.runtime.gateway,
+      await store.archiveBoard(input.id, input.archived),
+    ),
+  }));
+  register("workboard.boards.delete", WRITE_SCOPE, ({ params: input }) =>
+    store.deleteBoard(input.id),
   );
-
-  api.registerGatewayMethod(
-    "workboard.notifications.events",
-    async ({ params: requestParams, respond }) => {
-      try {
-        assertNoCursorAdvance(requestParams);
-        respond(true, await store.notificationEvents(requestParams));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
+  register("workboard.cards.stats", READ_SCOPE, ({ params: input }) =>
+    store.stats({ boardId: input.boardId }),
   );
-
-  api.registerGatewayMethod(
-    "workboard.notifications.advance",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, await store.advanceNotificationEvents(requestParams));
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
+  register("workboard.cards.runs", READ_SCOPE, async ({ params: input }) => {
+    const result = await store.runs(readId(input));
+    return { ...result, card: redactClaimToken(result.card) };
+  });
+  register("workboard.cards.specify", WRITE_SCOPE, async (request) => {
+    return redactCardResult(
+      store.specify(
+        readId(request.params),
+        await prepareWorkspaceInput(request, request.params, "patch"),
+        null,
+      ),
+    );
+  });
+  register("workboard.cards.decompose", WRITE_SCOPE, async (request) => {
+    const result = await store.decompose(
+      readId(request.params),
+      await prepareWorkspaceInput(request, request.params, "decompose"),
+      null,
+    );
+    return {
+      parent: redactClaimToken(result.parent),
+      children: result.children.map(redactClaimToken),
+    };
+  });
+  register("workboard.notifications.subscribe", WRITE_SCOPE, async ({ params: input }) => ({
+    subscription: await store.subscribeNotifications(input),
+  }));
+  register("workboard.notifications.list", READ_SCOPE, ({ params: input }) =>
+    store.listNotificationSubscriptions(input),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.attachments.list",
-    async ({ params: requestParams, respond }) => {
-      try {
-        const result = await store.listAttachments(readId(requestParams));
-        respond(true, { ...result, card: redactClaimToken(result.card) });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
+  register("workboard.notifications.delete", WRITE_SCOPE, ({ params: input }) =>
+    store.deleteNotificationSubscription(readId(input)),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.attachments.get",
-    async ({ params: requestParams, respond }) => {
-      try {
-        const attachment = await store.getAttachment(readId(requestParams));
-        if (!attachment) {
-          throw new Error(`attachment not found: ${readId(requestParams)}`);
-        }
-        respond(true, attachment);
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
+  register("workboard.notifications.events", READ_SCOPE, ({ params: input }) => {
+    assertNoCursorAdvance(input);
+    return store.notificationEvents(input);
+  });
+  register("workboard.notifications.advance", WRITE_SCOPE, ({ params: input }) =>
+    store.advanceNotificationEvents(input),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.attachments.add",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.addAttachment(readId(requestParams), requestParams)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
+  register("workboard.cards.attachments.list", READ_SCOPE, async ({ params: input }) => {
+    const result = await store.listAttachments(readId(input));
+    return { ...result, card: redactClaimToken(result.card) };
+  });
+  register("workboard.cards.attachments.get", READ_SCOPE, async ({ params: input }) => {
+    const attachment = await store.getAttachment(readId(input));
+    if (!attachment) {
+      throw new Error(`attachment not found: ${readId(input)}`);
+    }
+    return attachment;
+  });
+  register("workboard.cards.attachments.add", WRITE_SCOPE, ({ params: input, client }) =>
+    redactCardResult(
+      store.addAttachment(readId(input), input, undefined, () => assertUploadsAllowed(client)),
+    ),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.attachments.delete",
-    async ({ params: requestParams, respond }) => {
-      try {
-        const attachmentId = requestParams.attachmentId;
-        if (typeof attachmentId !== "string" || !attachmentId.trim()) {
-          throw new Error("attachmentId is required.");
-        }
-        respond(true, {
-          card: redactClaimToken(
-            await store.deleteAttachment(readId(requestParams), attachmentId.trim()),
-          ),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
+  register("workboard.cards.attachments.delete", WRITE_SCOPE, ({ params: input }) => {
+    const attachmentId = input.attachmentId;
+    if (typeof attachmentId !== "string" || !attachmentId.trim()) {
+      throw new Error("attachmentId is required.");
+    }
+    return redactCardResult(store.deleteAttachment(readId(input), attachmentId.trim()));
+  });
+  cardMutation("workerLog", (id, input) => store.addWorkerLog(id, input));
+  cardMutation("protocolViolation", (id, input) => store.recordProtocolViolation(id, input));
+  register("workboard.cards.archive", WRITE_SCOPE, ({ params: input }) =>
+    redactCardResult(
+      store.archive(readId(input), input.archived, {
+        expectedUpdatedAt: readExpectedUpdatedAt(input),
+      }),
+    ),
   );
-
-  api.registerGatewayMethod(
-    "workboard.cards.workerLog",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(await store.addWorkerLog(readId(requestParams), requestParams)),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.protocolViolation",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(
-            await store.recordProtocolViolation(readId(requestParams), requestParams),
-          ),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.archive",
-    async ({ params: requestParams, respond }) => {
-      try {
-        respond(true, {
-          card: redactClaimToken(
-            await store.archive(readId(requestParams), requestParams.archived),
-          ),
-        });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: WRITE_SCOPE },
-  );
-
-  api.registerGatewayMethod(
-    "workboard.cards.export",
-    async ({ respond }) => {
-      try {
-        const exported = await store.exportCards();
-        respond(true, { ...exported, cards: exported.cards.map(redactClaimToken) });
-      } catch (error) {
-        respondError(respond, error);
-      }
-    },
-    { scope: READ_SCOPE },
-  );
+  register("workboard.cards.export", READ_SCOPE, async () => {
+    const exported = await store.exportCards();
+    return { ...exported, cards: exported.cards.map(redactClaimToken) };
+  });
 }

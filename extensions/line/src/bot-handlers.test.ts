@@ -1,29 +1,69 @@
-// Line tests cover bot handlers plugin behavior.
 import type { webhook } from "@line/bot-sdk";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/channel-test-helpers";
+import { MediaFetchError } from "openclaw/plugin-sdk/media-runtime";
 import type { HistoryEntry } from "openclaw/plugin-sdk/reply-history";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { setLineRuntime } from "./runtime.js";
 import type { LineAccountConfig } from "./types.js";
+import { createTestMessageEvent } from "./webhook-spool.test-support.js";
 
 type MessageEvent = webhook.MessageEvent;
-type PostbackEvent = webhook.PostbackEvent;
 
-// Avoid pulling in globals/pairing/media dependencies; this suite only asserts
-// allowlist/groupPolicy gating and message-context wiring.
-vi.mock("openclaw/plugin-sdk/channel-inbound", () => ({
+const pairingDeliveryMocks = vi.hoisted(() => ({
+  invokePairingReply: false,
+  pushMessageLine: vi.fn<
+    (...args: Parameters<typeof import("./send.js").pushMessageLine>) => Promise<void>
+  >(async () => {
+    throw new Error("pushMessageLine should not be called from bot-handlers tests");
+  }),
+  replyMessageLine: vi.fn<
+    (...args: Parameters<typeof import("./send.js").replyMessageLine>) => Promise<void>
+  >(async () => {
+    throw new Error("replyMessageLine should not be called from bot-handlers tests");
+  }),
+}));
+
+vi.mock("openclaw/plugin-sdk/channel-inbound", async (importOriginal) => ({
+  implicitMentionKindWhen: (await import("openclaw/plugin-sdk/channel-mention-gating"))
+    .implicitMentionKindWhen,
+  logInboundDrop: (await importOriginal<typeof import("openclaw/plugin-sdk/channel-inbound")>())
+    .logInboundDrop,
   buildMentionRegexes: () => [],
+  isChannelPartialDeliveryError: (error: unknown) =>
+    Boolean(
+      error &&
+      typeof error === "object" &&
+      (error as { code?: unknown }).code === "CHANNEL_PARTIAL_DELIVERY",
+    ),
   matchesMentionPatterns: () => false,
 }));
+const { buildChannelInboundEventContext } = await vi.importActual<
+  typeof import("openclaw/plugin-sdk/channel-inbound")
+>("openclaw/plugin-sdk/channel-inbound");
 vi.mock("openclaw/plugin-sdk/channel-pairing", () => ({
   createChannelPairingChallengeIssuer:
     ({ upsertPairingRequest }: { upsertPairingRequest: (args: unknown) => Promise<unknown> }) =>
-    async ({ senderId, onCreated }: { senderId: string; onCreated?: () => void }) => {
+    async ({
+      senderId,
+      onCreated,
+      sendPairingReply,
+    }: {
+      senderId: string;
+      onCreated?: () => void;
+      sendPairingReply?: (text: string) => Promise<void>;
+    }) => {
       await upsertPairingRequest({ id: senderId, meta: {} });
       onCreated?.();
+      if (pairingDeliveryMocks.invokePairingReply) {
+        await sendPairingReply?.("Pairing challenge");
+      }
     },
 }));
 vi.mock("openclaw/plugin-sdk/command-auth-native", () => ({
-  hasControlCommand: (text: string) => text.trim().startsWith("!"),
-  shouldComputeCommandAuthorized: (text: string) => text.trim().startsWith("!"),
+  hasControlCommand: (text: string) => {
+    const body = text.trim().toLowerCase();
+    return body === "/status" || body.startsWith("/status ");
+  },
   resolveControlCommandGate: ({
     hasControlCommand,
     authorizers,
@@ -50,82 +90,18 @@ vi.mock("openclaw/plugin-sdk/runtime-group-policy", () => ({
     cfg.channels?.line?.groupPolicy ?? "open",
   warnMissingProviderGroupPolicyFallbackOnce: () => {},
 }));
-vi.mock("openclaw/plugin-sdk/runtime-env", () => ({
+const logVerboseMock = vi.hoisted(() => vi.fn());
+vi.mock("openclaw/plugin-sdk/runtime-env", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/runtime-env")>()),
   danger: (text: string) => text,
-  logVerbose: () => {},
+  logVerbose: logVerboseMock,
 }));
-vi.mock("openclaw/plugin-sdk/reply-history", () => ({
-  DEFAULT_GROUP_HISTORY_LIMIT: 20,
-  createChannelHistoryWindow: ({ historyMap }: { historyMap: Map<string, HistoryEntry[]> }) => ({
-    record: ({
-      historyKey,
-      limit,
-      entry,
-    }: {
-      historyKey: string;
-      limit: number;
-      entry: HistoryEntry;
-    }) => {
-      const existing = historyMap.get(historyKey) ?? [];
-      historyMap.set(historyKey, [...existing, entry].slice(-limit));
-    },
-    buildInboundHistory: ({ historyKey, limit }: { historyKey: string; limit: number }) => {
-      if (limit <= 0) {
-        return undefined;
-      }
-      return (historyMap.get(historyKey) ?? []).slice(-limit);
-    },
-    clear: ({ historyKey }: { historyKey: string }) => {
-      historyMap.delete(historyKey);
-    },
-  }),
-  buildInboundHistoryFromMap: ({
-    historyMap,
-    historyKey,
-    limit,
-  }: {
-    historyMap: Map<string, HistoryEntry[]>;
-    historyKey: string;
-    limit: number;
-  }) => {
-    if (limit <= 0) {
-      return undefined;
-    }
-    return (historyMap.get(historyKey) ?? []).slice(-limit);
-  },
-  clearHistoryEntriesIfEnabled: ({
-    historyMap,
-    historyKey,
-  }: {
-    historyMap: Map<string, HistoryEntry[]>;
-    historyKey: string;
-  }) => {
-    historyMap.delete(historyKey);
-  },
-  recordPendingHistoryEntryIfEnabled: ({
-    historyMap,
-    historyKey,
-    limit,
-    entry,
-  }: {
-    historyMap: Map<string, HistoryEntry[]>;
-    historyKey: string;
-    limit: number;
-    entry: HistoryEntry;
-  }) => {
-    const existing = historyMap.get(historyKey) ?? [];
-    historyMap.set(historyKey, [...existing, entry].slice(-limit));
-  },
-}));
-vi.mock("openclaw/plugin-sdk/routing", () => ({
-  resolveAgentRoute: () => ({ agentId: "default" }),
-}));
-
 const { readAllowFromStoreMock, upsertPairingRequestMock } = vi.hoisted(() => ({
   readAllowFromStoreMock: vi.fn(async () => [] as string[]),
   upsertPairingRequestMock: vi.fn(async (_args: unknown) => ({ code: "CODE", created: true })),
 }));
 const downloadLineMediaMock = vi.hoisted(() => vi.fn());
+const getUserDisplayNameMock = vi.hoisted(() => vi.fn(async (userId: string) => userId));
 
 vi.mock("openclaw/plugin-sdk/conversation-runtime", () => ({
   resolvePairingIdLabel: () => "lineUserId",
@@ -133,103 +109,189 @@ vi.mock("openclaw/plugin-sdk/conversation-runtime", () => ({
   upsertChannelPairingRequest: upsertPairingRequestMock,
 }));
 
-vi.mock("./download.js", () => ({
+vi.mock("./download.js", async (importActual) => ({
+  ...(await importActual<typeof import("./download.js")>()),
   downloadLineMedia: downloadLineMediaMock,
 }));
 
 vi.mock("./send.js", () => ({
-  pushMessageLine: async () => {
-    throw new Error("pushMessageLine should not be called from bot-handlers tests");
-  },
-  replyMessageLine: async () => {
-    throw new Error("replyMessageLine should not be called from bot-handlers tests");
-  },
+  getLineGroupName: vi.fn(),
+  getUserDisplayName: getUserDisplayNameMock,
+  pushMessageLine: pairingDeliveryMocks.pushMessageLine,
+  replyMessageLine: pairingDeliveryMocks.replyMessageLine,
 }));
 
-const { buildLineMessageContextMock, buildLinePostbackContextMock } = vi.hoisted(() => ({
-  buildLineMessageContextMock: vi.fn(async () => ({
-    ctxPayload: { From: "line:group:group-1" },
-    replyToken: "reply-token",
-    route: { agentId: "default" },
-    isGroup: true,
-    accountId: "default",
-  })),
+const {
+  buildLineMessageContextMock,
+  buildLinePostbackContextMock,
+  resolveLineQuestionPostbackMock,
+} = vi.hoisted(() => ({
+  buildLineMessageContextMock: vi.fn(
+    async (_params: {
+      allMedia?: { path: string }[];
+      event?: { replyToken?: string };
+      inboundHistory?: HistoryEntry[];
+    }) => ({
+      ctxPayload: { From: "line:group:group-1" },
+      replyToken: "reply-token",
+      route: { agentId: "default" },
+      isGroup: true,
+      accountId: "default",
+    }),
+  ),
   buildLinePostbackContextMock: vi.fn(async () => null as unknown),
+  resolveLineQuestionPostbackMock: vi.fn<
+    typeof import("./question-postback.js").resolveLineQuestionPostback
+  >(async () => ({ status: "answered" as const })),
 }));
 
-vi.mock("./bot-message-context.js", () => ({
+vi.mock("./question-postback.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./question-postback.js")>()),
+  resolveLineQuestionPostback: resolveLineQuestionPostbackMock,
+}));
+
+vi.mock("./bot-message-context.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./bot-message-context.js")>()),
   buildLineMessageContext: buildLineMessageContextMock,
   buildLinePostbackContext: buildLinePostbackContextMock,
-  getLineSourceInfo: (source: {
-    type?: string;
-    userId?: string;
-    groupId?: string;
-    roomId?: string;
-  }) => ({
-    userId: source.userId,
-    groupId: source.type === "group" ? source.groupId : undefined,
-    roomId: source.type === "room" ? source.roomId : undefined,
-    isGroup: source.type === "group" || source.type === "room",
-  }),
+  prepareLineInboundRoute: async () => ({ mentionAgentId: "default" }),
 }));
 
-let handleLineWebhookEvents: typeof import("./bot-handlers.js").handleLineWebhookEvents;
-let createLineWebhookReplayCache: typeof import("./bot-handlers.js").createLineWebhookReplayCache;
-let LineRetryableWebhookError: typeof import("./bot-handlers.js").LineRetryableWebhookError;
+const { handleLineWebhookEvents } = await import("./bot-handlers.js");
 type LineWebhookContext = Parameters<typeof import("./bot-handlers.js").handleLineWebhookEvents>[1];
 
-const createRuntime = () => ({ log: vi.fn(), error: vi.fn(), exit: vi.fn() });
-
-function createReplayMessageEvent(params: {
-  messageId: string;
-  groupId: string;
-  userId: string;
-  webhookEventId: string;
-  isRedelivery: boolean;
-}) {
+function postbackEvent(
+  webhookEventId: string,
+  data: string,
+  source: webhook.Source = { type: "user", userId: "user-one" },
+): webhook.PostbackEvent {
   return {
-    type: "message",
-    message: { id: params.messageId, type: "text", text: "hello", quoteToken: "quote-token" },
+    type: "postback",
     replyToken: "reply-token",
     timestamp: Date.now(),
-    source: { type: "group", groupId: params.groupId, userId: params.userId },
+    source,
     mode: "active",
-    webhookEventId: params.webhookEventId,
-    deliveryContext: { isRedelivery: params.isRedelivery },
-  } as MessageEvent;
+    webhookEventId,
+    deliveryContext: { isRedelivery: false },
+    postback: { data },
+  };
 }
 
-function createTestMessageEvent(params: {
-  message: MessageEvent["message"];
-  source: MessageEvent["source"];
-  webhookEventId: string;
-  timestamp?: number;
-  replyToken?: string;
-  isRedelivery?: boolean;
-}) {
-  return {
-    type: "message",
-    message: params.message,
-    replyToken: params.replyToken ?? "reply-token",
-    timestamp: params.timestamp ?? Date.now(),
-    source: params.source,
-    mode: "active",
-    webhookEventId: params.webhookEventId,
-    deliveryContext: { isRedelivery: params.isRedelivery ?? false },
-  } as MessageEvent;
+function imageEvent(id: string, userId: string): MessageEvent {
+  return createTestMessageEvent({
+    message: { id, type: "image", contentProvider: { type: "line" }, quoteToken: "quote-token" },
+    source: { type: "user", userId },
+    webhookEventId: `evt-${id}`,
+  });
 }
 
-function createLineWebhookTestContext(params: {
-  processMessage: LineWebhookContext["processMessage"];
-  groupPolicy?: LineAccountConfig["groupPolicy"];
-  dmPolicy?: LineAccountConfig["dmPolicy"];
-  allowFrom?: LineAccountConfig["allowFrom"];
-  groupAllowFrom?: LineAccountConfig["groupAllowFrom"];
-  requireMention?: boolean;
-  groupHistories?: Map<string, HistoryEntry[]>;
-  replayCache?: ReturnType<typeof createLineWebhookReplayCache>;
-  accessGroups?: Record<string, { type: "message.senders"; members: Record<string, string[]> }>;
-}): Parameters<typeof handleLineWebhookEvents>[1] {
+function textEvent(
+  id: string,
+  userId: string,
+  webhookEventId: string,
+  text = "hello",
+): MessageEvent {
+  return createTestMessageEvent({
+    message: { id, type: "text", text, quoteToken: `${id}-quote` },
+    source: { type: "user", userId },
+    webhookEventId,
+  });
+}
+
+const questionUser = "U0123456789abcdef0123456789abcdef";
+function questionEvent(
+  id: string,
+  option = "1",
+  source: webhook.Source = { type: "user", userId: "user-one" },
+) {
+  return postbackEvent(
+    id,
+    `line.question=ask_3d8dbe55be452a9a39add7c909beb119&line.option=${option}`,
+    source,
+  );
+}
+
+function expectHistory(inboundHistory: unknown[], call?: number) {
+  const expected = expect.objectContaining({ inboundHistory });
+  if (call === undefined) {
+    expect(buildLineMessageContextMock).toHaveBeenCalledWith(expected);
+  } else {
+    expect(buildLineMessageContextMock).toHaveBeenNthCalledWith(call, expected);
+  }
+}
+
+function noticeEvent(id: string) {
+  return postbackEvent(id, "line.question=ask_0123456789abcdef0123456789abcdef&line.option=1", {
+    type: "user",
+    userId: questionUser,
+  });
+}
+
+function imageSetPart(messageId: string, timestamp: number, index?: number) {
+  return createTestMessageEvent({
+    message: {
+      id: messageId,
+      type: "image",
+      contentProvider: { type: "line" },
+      imageSet:
+        index === undefined
+          ? { id: "image-set-unindexed" }
+          : { id: "image-set-fresh", index, total: 3 },
+    } as MessageEvent["message"],
+    source: { type: "user", userId: "U1" },
+    webhookEventId: `evt-${index ?? messageId}`,
+    replyToken: `reply-${index ?? messageId}`,
+    timestamp,
+  });
+}
+
+function mockImageDownloads() {
+  downloadLineMediaMock.mockImplementation(async (messageId: string) => ({
+    path: `/media/${messageId}.png`,
+    contentType: "image/png",
+    size: 10,
+  }));
+}
+
+function createHistoryEvent(
+  groupId: string,
+  userId: string,
+  id: string,
+  text: string,
+  timestamp: number,
+  mentioned = false,
+): MessageEvent {
+  return createTestMessageEvent({
+    message: {
+      id,
+      type: "text",
+      text,
+      quoteToken: "test-token-placeholder",
+      ...(mentioned
+        ? {
+            mention: { mentionees: [{ index: 0, length: 4, type: "user" as const, isSelf: true }] },
+          }
+        : {}),
+    },
+    source: { type: "group", groupId, userId },
+    webhookEventId: id.replace(/^m-/, "evt-"),
+    timestamp,
+  });
+}
+
+function createHarness(
+  params: {
+    processMessage?: LineWebhookContext["processMessage"];
+    groupPolicy?: LineAccountConfig["groupPolicy"];
+    dmPolicy?: LineAccountConfig["dmPolicy"];
+    allowFrom?: LineAccountConfig["allowFrom"];
+    groupAllowFrom?: LineAccountConfig["groupAllowFrom"];
+    requireMention?: boolean;
+    groupHistories?: Map<string, HistoryEntry[]>;
+    turnAdoptionLifecycle?: LineWebhookContext["turnAdoptionLifecycle"];
+  } = {},
+) {
+  const processMessage = vi.fn(params.processMessage);
   const allowFrom = params.allowFrom ?? (params.dmPolicy === "open" ? ["*"] : undefined);
   const lineConfig = {
     ...(params.groupPolicy ? { groupPolicy: params.groupPolicy } : {}),
@@ -237,11 +299,8 @@ function createLineWebhookTestContext(params: {
     ...(allowFrom ? { allowFrom } : {}),
     ...(params.groupAllowFrom ? { groupAllowFrom: params.groupAllowFrom } : {}),
   };
-  return {
-    cfg: {
-      ...(params.accessGroups ? { accessGroups: params.accessGroups } : {}),
-      channels: { line: lineConfig },
-    },
+  const context: LineWebhookContext = {
+    cfg: { channels: { line: lineConfig } },
     account: {
       accountId: "default",
       enabled: true,
@@ -255,78 +314,54 @@ function createLineWebhookTestContext(params: {
           : { groups: { "*": { requireMention: params.requireMention } } }),
       },
     },
-    runtime: createRuntime(),
+    runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
     mediaMaxBytes: 1,
-    processMessage: params.processMessage,
+    processMessage,
     ...(params.groupHistories ? { groupHistories: params.groupHistories } : {}),
-    ...(params.replayCache ? { replayCache: params.replayCache } : {}),
+    ...(params.turnAdoptionLifecycle
+      ? { turnAdoptionLifecycle: params.turnAdoptionLifecycle }
+      : {}),
+  };
+  return {
+    processMessage,
+    context,
+    receive: (...events: webhook.Event[]) => handleLineWebhookEvents(events, context),
   };
 }
 
-function createOpenGroupReplayContext(
-  processMessage: LineWebhookContext["processMessage"],
-  replayCache: ReturnType<typeof createLineWebhookReplayCache>,
-): Parameters<typeof handleLineWebhookEvents>[1] {
-  return createLineWebhookTestContext({
-    processMessage,
+function createTurnAdoptionLifecycleSpy() {
+  return {
+    admission: "exclusive" as const,
+    onAdopted: vi.fn(async () => {}),
+    onDeferred: vi.fn(() => {}),
+    onAbandoned: vi.fn(async () => {}),
+    abortSignal: new AbortController().signal,
+  };
+}
+
+function createHistoryHarness(groupId: string, process?: LineWebhookContext["processMessage"]) {
+  const groupHistories = new Map<string, HistoryEntry[]>();
+  const harness = createHarness({
     groupPolicy: "open",
-    requireMention: false,
-    replayCache,
+    requireMention: true,
+    groupHistories,
+    processMessage: process,
   });
-}
-
-async function expectGroupMessageBlocked(params: {
-  processMessage: LineWebhookContext["processMessage"];
-  event: MessageEvent;
-  context: Parameters<typeof handleLineWebhookEvents>[1];
-}) {
-  await handleLineWebhookEvents([params.event], params.context);
-  expect(params.processMessage).not.toHaveBeenCalled();
-  expect(buildLineMessageContextMock).not.toHaveBeenCalled();
-}
-
-async function expectRequireMentionGroupMessageProcessed(event: MessageEvent) {
-  const processMessage = vi.fn();
-  await handleLineWebhookEvents(
-    [event],
-    createLineWebhookTestContext({
-      processMessage,
-      groupPolicy: "open",
-      requireMention: true,
-    }),
-  );
-  expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
-  expect(processMessage).toHaveBeenCalledTimes(1);
-}
-
-async function startInflightReplayDuplicate(params: {
-  event: MessageEvent;
-  processMessage: LineWebhookContext["processMessage"];
-}) {
-  const context = createOpenGroupReplayContext(
-    params.processMessage,
-    createLineWebhookReplayCache(),
-  );
-  const firstRun = handleLineWebhookEvents([params.event], context);
-  await Promise.resolve();
-  const secondRun = handleLineWebhookEvents([params.event], context);
-  return { firstRun, secondRun };
+  return {
+    ...harness,
+    groupHistories,
+    send: (user: string, id: string, text: string, time: number, mentioned = false) =>
+      harness.receive(createHistoryEvent(groupId, user, id, text, time, mentioned)),
+  };
 }
 
 describe("handleLineWebhookEvents", () => {
-  beforeAll(async () => {
-    ({ handleLineWebhookEvents, createLineWebhookReplayCache, LineRetryableWebhookError } =
-      await import("./bot-handlers.js"));
-  });
-
   afterAll(() => {
     vi.doUnmock("openclaw/plugin-sdk/channel-inbound");
     vi.doUnmock("openclaw/plugin-sdk/channel-pairing");
     vi.doUnmock("openclaw/plugin-sdk/command-auth-native");
     vi.doUnmock("openclaw/plugin-sdk/runtime-group-policy");
     vi.doUnmock("openclaw/plugin-sdk/runtime-env");
-    vi.doUnmock("openclaw/plugin-sdk/reply-history");
-    vi.doUnmock("openclaw/plugin-sdk/routing");
     vi.doUnmock("openclaw/plugin-sdk/conversation-runtime");
     vi.doUnmock("./download.js");
     vi.doUnmock("./send.js");
@@ -335,332 +370,78 @@ describe("handleLineWebhookEvents", () => {
   });
 
   beforeEach(() => {
-    buildLineMessageContextMock.mockReset();
-    buildLineMessageContextMock.mockImplementation(async () => ({
+    logVerboseMock.mockClear();
+    setLineRuntime(
+      createPluginRuntimeMock({
+        channel: { inbound: { buildContext: buildChannelInboundEventContext } },
+      }),
+    );
+    pairingDeliveryMocks.invokePairingReply = false;
+    pairingDeliveryMocks.pushMessageLine.mockReset().mockImplementation(async () => {
+      throw new Error("pushMessageLine should not be called from bot-handlers tests");
+    });
+    pairingDeliveryMocks.replyMessageLine.mockReset().mockImplementation(async () => {
+      throw new Error("replyMessageLine should not be called from bot-handlers tests");
+    });
+    buildLineMessageContextMock.mockReset().mockImplementation(async () => ({
       ctxPayload: { From: "line:group:group-1" },
       replyToken: "reply-token",
       route: { agentId: "default" },
       isGroup: true,
       accountId: "default",
     }));
-    buildLinePostbackContextMock.mockReset();
-    buildLinePostbackContextMock.mockImplementation(async () => null as unknown);
-    readAllowFromStoreMock.mockReset();
-    readAllowFromStoreMock.mockImplementation(async () => [] as string[]);
-    upsertPairingRequestMock.mockReset();
-    upsertPairingRequestMock.mockImplementation(async () => ({ code: "CODE", created: true }));
-    downloadLineMediaMock.mockReset();
-    downloadLineMediaMock.mockImplementation(async () => {
+    buildLinePostbackContextMock.mockReset().mockImplementation(async () => null as unknown);
+    readAllowFromStoreMock.mockReset().mockImplementation(async () => [] as string[]);
+    upsertPairingRequestMock
+      .mockReset()
+      .mockImplementation(async () => ({ code: "CODE", created: true }));
+    downloadLineMediaMock.mockReset().mockImplementation(async () => {
       throw new Error("downloadLineMedia should not be called from bot-handlers tests");
     });
+    getUserDisplayNameMock.mockReset().mockImplementation(async (userId: string) => userId);
   });
-  it("blocks group messages when groupPolicy is disabled", async () => {
-    const processMessage = vi.fn();
-    const event = {
-      type: "message",
-      message: { id: "m1", type: "text", text: "hi" },
-      replyToken: "reply-token",
-      timestamp: Date.now(),
-      source: { type: "group", groupId: "group-1", userId: "user-1" },
-      mode: "active",
-      webhookEventId: "evt-1",
-      deliveryContext: { isRedelivery: false },
-    } as MessageEvent;
-
-    await handleLineWebhookEvents([event], {
-      cfg: { channels: { line: { groupPolicy: "disabled" } } },
-      account: {
-        accountId: "default",
-        enabled: true,
-        channelAccessToken: "token",
-        channelSecret: "secret",
-        tokenSource: "config",
-        config: { groupPolicy: "disabled" },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
+  it.each([
+    ["inline slash token cannot bypass mention gating", "cd /home", "allowlist", ["user-cmd"]],
+    ["open-group permission cannot authorize a control command", "/status", "open", undefined],
+  ] as const)("%s", async (_label, text, groupPolicy, groupAllowFrom) => {
+    const { receive, processMessage } = createHarness({
+      groupPolicy,
+      groupAllowFrom: groupAllowFrom && [...groupAllowFrom],
+      requireMention: true,
     });
-
-    expect(processMessage).not.toHaveBeenCalled();
-    expect(buildLineMessageContextMock).not.toHaveBeenCalled();
-  });
-
-  it("blocks group messages when allowlist is empty", async () => {
-    const processMessage = vi.fn();
-    await expectGroupMessageBlocked({
-      processMessage,
-      event: createTestMessageEvent({
-        message: { id: "m2", type: "text", text: "hi", quoteToken: "quote-token" },
-        source: { type: "group", groupId: "group-1", userId: "user-2" },
-        webhookEventId: "evt-2",
-      }),
-      context: createLineWebhookTestContext({
-        processMessage,
-        groupPolicy: "allowlist",
-      }),
-    });
-  });
-
-  it("allows group messages when sender is in groupAllowFrom", async () => {
-    const processMessage = vi.fn();
-    const event = {
-      type: "message",
-      message: { id: "m3", type: "text", text: "hi" },
-      replyToken: "reply-token",
-      timestamp: Date.now(),
-      source: { type: "group", groupId: "group-1", userId: "user-3" },
-      mode: "active",
-      webhookEventId: "evt-3",
-      deliveryContext: { isRedelivery: false },
-    } as MessageEvent;
-
-    await handleLineWebhookEvents([event], {
-      cfg: {
-        channels: { line: { groupPolicy: "allowlist", groupAllowFrom: ["user-3"] } },
-      },
-      account: {
-        accountId: "default",
-        enabled: true,
-        channelAccessToken: "token",
-        channelSecret: "secret",
-        tokenSource: "config",
-        config: {
-          groupPolicy: "allowlist",
-          groupAllowFrom: ["user-3"],
-          groups: { "*": { requireMention: false } },
-        },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
-    });
-
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
-    expect(processMessage).toHaveBeenCalledTimes(1);
-  });
-
-  it("authorizes group control commands through shared access groups", async () => {
-    const processMessage = vi.fn();
-    await handleLineWebhookEvents(
-      [
-        createTestMessageEvent({
-          message: { id: "m3a", type: "text", text: "!status", quoteToken: "quote-token" },
-          source: { type: "group", groupId: "group-1", userId: "user-ag" },
-          webhookEventId: "evt-3a",
-        }),
-      ],
-      createLineWebhookTestContext({
-        processMessage,
-        groupPolicy: "allowlist",
-        groupAllowFrom: ["accessGroup:line-operators"],
-        requireMention: true,
-        accessGroups: {
-          "line-operators": {
-            type: "message.senders",
-            members: { line: ["user-ag"] },
-          },
-        },
-      }),
-    );
-
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
-    expect(processMessage).toHaveBeenCalledTimes(1);
-  });
-
-  it("blocks unauthorized group control commands even when an open group sender is allowed", async () => {
-    const processMessage = vi.fn();
-    await handleLineWebhookEvents(
-      [
-        createTestMessageEvent({
-          message: { id: "m3b", type: "text", text: "!status", quoteToken: "quote-token" },
-          source: { type: "group", groupId: "group-1", userId: "user-open" },
-          webhookEventId: "evt-3b",
-        }),
-      ],
-      createLineWebhookTestContext({
-        processMessage,
-        groupPolicy: "open",
-        requireMention: true,
-      }),
-    );
-
+    await receive(createHistoryEvent("group-1", "user-cmd", "m-gate", text, 1000));
     expect(buildLineMessageContextMock).not.toHaveBeenCalled();
     expect(processMessage).not.toHaveBeenCalled();
   });
 
-  it("blocks group sender not in groupAllowFrom without consulting the DM pairing store", async () => {
-    const processMessage = vi.fn();
-    const event = {
-      type: "message",
-      message: { id: "m5", type: "text", text: "hi" },
-      replyToken: "reply-token",
-      timestamp: Date.now(),
-      source: { type: "group", groupId: "group-1", userId: "user-store" },
-      mode: "active",
-      webhookEventId: "evt-5",
-      deliveryContext: { isRedelivery: false },
-    } as MessageEvent;
-
-    await handleLineWebhookEvents([event], {
-      cfg: {
-        channels: { line: { groupPolicy: "allowlist", groupAllowFrom: ["user-group"] } },
-      },
-      account: {
-        accountId: "default",
-        enabled: true,
-        channelAccessToken: "token",
-        channelSecret: "secret",
-        tokenSource: "config",
-        config: { groupPolicy: "allowlist", groupAllowFrom: ["user-group"] },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
+  it("does not use the DM allowlist when group allowlist policy has no group entries", async () => {
+    const { receive, processMessage } = createHarness({
+      dmPolicy: "open",
+      allowFrom: ["*"],
+      groupPolicy: "allowlist",
+      requireMention: false,
     });
-
+    await receive(createHistoryEvent("group-1", "user-open-dm", "m5c", "hello", 1000));
     expect(processMessage).not.toHaveBeenCalled();
     expect(buildLineMessageContextMock).not.toHaveBeenCalled();
     expect(readAllowFromStoreMock).not.toHaveBeenCalled();
   });
 
-  it("blocks group messages without sender id when groupPolicy is allowlist", async () => {
-    const processMessage = vi.fn();
-    const event = {
-      type: "message",
-      message: { id: "m5a", type: "text", text: "hi" },
-      replyToken: "reply-token",
-      timestamp: Date.now(),
-      source: { type: "group", groupId: "group-1" },
-      mode: "active",
-      webhookEventId: "evt-5a",
-      deliveryContext: { isRedelivery: false },
-    } as MessageEvent;
+  it("falls back to push when the pairing reply was not delivered", async () => {
+    pairingDeliveryMocks.invokePairingReply = true;
+    pairingDeliveryMocks.replyMessageLine.mockRejectedValueOnce(
+      new Error("provider delivery rejected"),
+    );
+    await createHarness({ dmPolicy: "pairing" }).receive(
+      textEvent("pairing-final", "pairing-user", "pairing-final-event"),
+    );
 
-    await handleLineWebhookEvents([event], {
-      cfg: {
-        channels: { line: { groupPolicy: "allowlist", groupAllowFrom: ["user-5"] } },
-      },
-      account: {
-        accountId: "default",
-        enabled: true,
-        channelAccessToken: "token",
-        channelSecret: "secret",
-        tokenSource: "config",
-        config: { groupPolicy: "allowlist", groupAllowFrom: ["user-5"] },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
-    });
-
-    expect(processMessage).not.toHaveBeenCalled();
-    expect(buildLineMessageContextMock).not.toHaveBeenCalled();
-  });
-
-  it("does not authorize group messages from DM pairing-store entries when group allowlist is empty", async () => {
-    const processMessage = vi.fn();
-    await expectGroupMessageBlocked({
-      processMessage,
-      event: createTestMessageEvent({
-        message: { id: "m5b", type: "text", text: "hi", quoteToken: "quote-token" },
-        source: { type: "group", groupId: "group-1", userId: "user-5" },
-        webhookEventId: "evt-5b",
-      }),
-      context: {
-        cfg: { channels: { line: { groupPolicy: "allowlist" } } },
-        account: {
-          accountId: "default",
-          enabled: true,
-          channelAccessToken: "token",
-          channelSecret: "secret",
-          tokenSource: "config",
-          config: {
-            dmPolicy: "pairing",
-            allowFrom: [],
-            groupPolicy: "allowlist",
-            groupAllowFrom: [],
-          },
-        },
-        runtime: createRuntime(),
-        mediaMaxBytes: 1,
-        processMessage,
-      },
-    });
-    expect(readAllowFromStoreMock).not.toHaveBeenCalled();
-  });
-
-  it("blocks group messages when wildcard group config disables groups", async () => {
-    const processMessage = vi.fn();
-    const event = {
-      type: "message",
-      message: { id: "m4", type: "text", text: "hi" },
-      replyToken: "reply-token",
-      timestamp: Date.now(),
-      source: { type: "group", groupId: "group-2", userId: "user-4" },
-      mode: "active",
-      webhookEventId: "evt-4",
-      deliveryContext: { isRedelivery: false },
-    } as MessageEvent;
-
-    await handleLineWebhookEvents([event], {
-      cfg: { channels: { line: { groupPolicy: "open" } } },
-      account: {
-        accountId: "default",
-        enabled: true,
-        channelAccessToken: "token",
-        channelSecret: "secret",
-        tokenSource: "config",
-        config: { groupPolicy: "open", groups: { "*": { enabled: false } } },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
-    });
-
-    expect(processMessage).not.toHaveBeenCalled();
-    expect(buildLineMessageContextMock).not.toHaveBeenCalled();
-  });
-
-  it("scopes DM pairing requests to accountId", async () => {
-    const processMessage = vi.fn();
-    const event = {
-      type: "message",
-      message: { id: "m5", type: "text", text: "hi" },
-      replyToken: "reply-token",
-      timestamp: Date.now(),
-      source: { type: "user", userId: "user-5" },
-      mode: "active",
-      webhookEventId: "evt-5",
-      deliveryContext: { isRedelivery: false },
-    } as MessageEvent;
-
-    await handleLineWebhookEvents([event], {
-      cfg: { channels: { line: { dmPolicy: "pairing" } } },
-      account: {
-        accountId: "default",
-        enabled: true,
-        channelAccessToken: "token",
-        channelSecret: "secret",
-        tokenSource: "config",
-        config: { dmPolicy: "pairing", allowFrom: ["user-owner"] },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
-    });
-
-    expect(processMessage).not.toHaveBeenCalled();
-    const pairingRequest = (upsertPairingRequestMock.mock.calls as unknown[][])[0]?.[0] as
-      | { accountId?: string; channel?: string; id?: string }
-      | undefined;
-    expect(pairingRequest?.channel).toBe("line");
-    expect(pairingRequest?.id).toBe("user-5");
-    expect(pairingRequest?.accountId).toBe("default");
+    expect(pairingDeliveryMocks.replyMessageLine).toHaveBeenCalledOnce();
+    expect(pairingDeliveryMocks.pushMessageLine).toHaveBeenCalledTimes(1);
   });
 
   it("does not authorize DM senders from another account's pairing-store entries", async () => {
-    const processMessage = vi.fn();
+    const { receive, processMessage, context } = createHarness({ dmPolicy: "pairing" });
     readAllowFromStoreMock.mockImplementation(async (...args: unknown[]) => {
       const accountId = args[2] as string | undefined;
       if (accountId === "work") {
@@ -670,347 +451,260 @@ describe("handleLineWebhookEvents", () => {
     });
     upsertPairingRequestMock.mockResolvedValue({ code: "CODE", created: false });
 
-    const event = {
-      type: "message",
-      message: { id: "m6", type: "text", text: "hi" },
-      replyToken: "reply-token",
-      timestamp: Date.now(),
-      source: { type: "user", userId: "cross-account-user" },
-      mode: "active",
-      webhookEventId: "evt-6",
-      deliveryContext: { isRedelivery: false },
-    } as MessageEvent;
-
-    await handleLineWebhookEvents([event], {
-      cfg: { channels: { line: { dmPolicy: "pairing" } } },
-      account: {
-        accountId: "work",
-        enabled: true,
-        channelAccessToken: "token-work", // pragma: allowlist secret
-        channelSecret: "secret-work", // pragma: allowlist secret
-        tokenSource: "config",
-        config: { dmPolicy: "pairing" },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
+    Object.assign(context.account, {
+      accountId: "work",
+      channelAccessToken: "token-work",
+      channelSecret: "secret-work",
     });
+    await receive(textEvent("m6", "cross-account-user", "evt-6", "hi"));
 
     expect(readAllowFromStoreMock).toHaveBeenCalledWith("line", undefined, "work");
     expect(processMessage).not.toHaveBeenCalled();
-    const pairingRequest = (upsertPairingRequestMock.mock.calls as unknown[][])[0]?.[0] as
-      | { accountId?: string; channel?: string; id?: string }
-      | undefined;
-    expect(pairingRequest?.channel).toBe("line");
-    expect(pairingRequest?.id).toBe("cross-account-user");
-    expect(pairingRequest?.accountId).toBe("work");
+    expect(upsertPairingRequestMock.mock.calls[0]?.[0]).toMatchObject({
+      channel: "line",
+      id: "cross-account-user",
+      accountId: "work",
+    });
   });
 
-  it("deduplicates replayed webhook events by webhookEventId before processing", async () => {
-    const processMessage = vi.fn();
-    const event = createReplayMessageEvent({
-      messageId: "m-replay",
-      groupId: "group-replay",
-      userId: "user-replay",
-      webhookEventId: "evt-replay-1",
-      isRedelivery: true,
-    });
-    const context = createOpenGroupReplayContext(processMessage, createLineWebhookReplayCache());
-
-    await handleLineWebhookEvents([event], context);
-    await handleLineWebhookEvents([event], context);
-
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
+  it("uses only the original sender's latest edit when submitting queued group history", async () => {
+    const { context, send, processMessage } = createHistoryHarness("G");
+    const edit = (user: string, text: string, time: number) =>
+      handleLineWebhookEvents(
+        [{ ...createHistoryEvent("G", user, "m-day", text, time), type: "messageEdited" }],
+        context,
+      );
+    await send("one", "m-day", "Wednesday", 1);
+    await edit("one", "Thursday", 2);
+    await send("two", "m-ask", "@Bot which day?", 3, true);
+    expectHistory([expect.objectContaining({ body: "Thursday" })]);
+    const entry = buildLineMessageContextMock.mock.calls[0]![0].inboundHistory![0]!;
+    const pending = processMessage.mock.calls[0]![1].pendingGroupHistory;
+    const controller = new AbortController();
+    const read = pending?.retainQueuedRows?.(() => [entry], controller.signal);
+    await edit("one", "Friday", 5);
+    await edit("two", "Saturday", 6);
+    await edit("one", "Thursday", 4);
+    expect(read?.(entry)).toBe("Friday");
+    controller.abort();
     expect(processMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("skips concurrent redeliveries while the first event is still processing", async () => {
-    let resolveFirst: (() => void) | undefined;
-    const firstDone = new Promise<void>((resolve) => {
-      resolveFirst = resolve;
-    });
-    const processMessage = vi.fn(async () => {
-      await firstDone;
-    });
-    const event = createReplayMessageEvent({
-      messageId: "m-inflight",
-      groupId: "group-inflight",
-      userId: "user-inflight",
-      webhookEventId: "evt-inflight-1",
-      isRedelivery: true,
-    });
-    const { firstRun, secondRun } = await startInflightReplayDuplicate({ event, processMessage });
-    resolveFirst?.();
-    await Promise.all([firstRun, secondRun]);
+  it("keeps matching display names distinct in pending group history", async () => {
+    const { receive, send, processMessage, groupHistories } = createHistoryHarness("group-hist-1");
+    getUserDisplayNameMock.mockResolvedValue("Sora");
 
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
-    expect(processMessage).toHaveBeenCalledTimes(1);
+    await receive(
+      createTestMessageEvent({
+        message: {
+          id: "m-hist-1",
+          type: "text",
+          text: "() (hello)",
+          quoteToken: "q-hist-1",
+          emojis: [
+            { index: 0, length: 2, productId: "emoji-set", emojiId: "1" },
+            { index: 3, length: 7, productId: "emoji-set", emojiId: "2" },
+          ],
+        },
+        timestamp: 1700000000000,
+        source: { type: "group", groupId: "group-hist-1", userId: "user-one" },
+        webhookEventId: "evt-hist-1",
+      }),
+    );
+    await send("user-two", "m-hist-2", "second", 1700000001000);
+
+    expect(processMessage).not.toHaveBeenCalled();
+    const history = [
+      expect.objectContaining({ sender: "Sora (user-one)", body: "[emoji] (hello)" }),
+      expect.objectContaining({ sender: "Sora (user-two)", body: "second" }),
+    ];
+    expect(groupHistories.get("group-hist-1")).toEqual(history);
+
+    await send("user-three", "m-hist-mention", "@Bot summarize", 1700000002000, true);
+
+    expectHistory(history);
   });
 
-  it("mirrors in-flight retryable replay failures so concurrent duplicates also fail", async () => {
-    let rejectFirst: ((err: Error) => void) | undefined;
-    const firstDone = new Promise<void>((_, reject) => {
-      rejectFirst = reject;
-    });
-    const processMessage = vi.fn(async () => {
-      await firstDone;
-    });
-    const event = createReplayMessageEvent({
-      messageId: "m-inflight-fail",
-      groupId: "group-inflight",
-      userId: "user-inflight",
-      webhookEventId: "evt-inflight-fail-1",
-      isRedelivery: true,
-    });
-    const { firstRun, secondRun } = await startInflightReplayDuplicate({ event, processMessage });
-    const firstFailure = expect(firstRun).rejects.toThrow("transient inflight failure");
-    const secondFailure = expect(secondRun).rejects.toThrow("transient inflight failure");
-    rejectFirst?.(new LineRetryableWebhookError("transient inflight failure"));
+  it("consumes malformed question callbacks without starting an agent turn", async () => {
+    resolveLineQuestionPostbackMock.mockClear();
+    const { receive, processMessage } = createHarness({ dmPolicy: "open" });
+    await receive(questionEvent("evt-question-malformed", "9007199254740992"));
 
-    await Promise.all([firstFailure, secondFailure]);
-    expect(processMessage).toHaveBeenCalledTimes(1);
+    expect(resolveLineQuestionPostbackMock).not.toHaveBeenCalled();
+    expect(buildLinePostbackContextMock).not.toHaveBeenCalled();
+    expect(processMessage).not.toHaveBeenCalled();
   });
 
-  it("deduplicates redeliveries by LINE message id when webhookEventId changes", async () => {
-    const processMessage = vi.fn();
-    const event = {
-      type: "message",
-      message: { id: "m-dup-1", type: "text", text: "hello" },
-      replyToken: "reply-token",
-      timestamp: Date.now(),
-      source: { type: "group", groupId: "group-dup", userId: "user-dup" },
-      mode: "active",
-      webhookEventId: "evt-dup-1",
-      deliveryContext: { isRedelivery: false },
-    } as MessageEvent;
+  it("does not resolve allowlisted group question taps without a user ID", async () => {
+    resolveLineQuestionPostbackMock.mockClear();
+    const { receive, processMessage } = createHarness({
+      groupPolicy: "allowlist",
+      groupAllowFrom: ["user-allowed"],
+    });
+    await receive(
+      questionEvent("evt-question-denied-allowlist", "1", { type: "group", groupId: "group-1" }),
+    );
 
-    const context: Parameters<typeof handleLineWebhookEvents>[1] = {
-      cfg: {
-        channels: { line: { groupPolicy: "allowlist", groupAllowFrom: ["user-dup"] } },
-      },
-      account: {
+    expect(resolveLineQuestionPostbackMock).not.toHaveBeenCalled();
+    expect(buildLinePostbackContextMock).not.toHaveBeenCalled();
+    expect(processMessage).not.toHaveBeenCalled();
+  });
+
+  it("rechecks paired access without another pairing challenge or answer notice", async () => {
+    const { receive, processMessage } = createHarness({ dmPolicy: "pairing" });
+    readAllowFromStoreMock.mockResolvedValue([questionUser]);
+    let admittedBeforeWrite = true;
+    resolveLineQuestionPostbackMock.mockImplementationOnce(async ({ authorize }) => {
+      readAllowFromStoreMock.mockResolvedValue([]);
+      admittedBeforeWrite = await authorize();
+      return { status: admittedBeforeWrite ? "answered" : "denied" };
+    });
+    await receive(
+      questionEvent("evt-question-revoked", "1", { type: "user", userId: questionUser }),
+    );
+
+    expect(readAllowFromStoreMock).toHaveBeenCalledTimes(2);
+    expect(admittedBeforeWrite).toBe(false);
+    expect(upsertPairingRequestMock).not.toHaveBeenCalled();
+    expect(pairingDeliveryMocks.replyMessageLine).not.toHaveBeenCalled();
+    expect(pairingDeliveryMocks.pushMessageLine).not.toHaveBeenCalled();
+    expect(buildLinePostbackContextMock).not.toHaveBeenCalled();
+    expect(processMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "rechecks failed notice admission for revoked=%s over reply",
+    async (revoked) => {
+      const { receive, processMessage } = createHarness({ dmPolicy: "pairing" });
+      readAllowFromStoreMock.mockResolvedValue([questionUser]);
+      resolveLineQuestionPostbackMock.mockImplementationOnce(async () => {
+        if (revoked) {
+          readAllowFromStoreMock.mockResolvedValue([]);
+        }
+        return { status: "failed" };
+      });
+      pairingDeliveryMocks.replyMessageLine.mockResolvedValueOnce(undefined);
+      pairingDeliveryMocks.pushMessageLine.mockResolvedValueOnce(undefined);
+      await receive(noticeEvent(`notice-failed-${revoked}-reply`));
+      expect(pairingDeliveryMocks.replyMessageLine).toHaveBeenCalledTimes(revoked ? 0 : 1);
+      expect(pairingDeliveryMocks.pushMessageLine).not.toHaveBeenCalled();
+      expect(upsertPairingRequestMock).not.toHaveBeenCalled();
+      expect(processMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { revoked: false, partial: false, pushed: true },
+    { revoked: true, partial: false, pushed: false },
+    { revoked: false, partial: true, pushed: false },
+  ])(
+    "rechecks notice fallback after reply failure revoked=$revoked partial=$partial",
+    async ({ revoked, partial, pushed }) => {
+      const { receive, processMessage } = createHarness({ dmPolicy: "pairing" });
+      readAllowFromStoreMock.mockResolvedValue([questionUser]);
+      resolveLineQuestionPostbackMock.mockResolvedValueOnce({ status: "already-terminal" });
+      pairingDeliveryMocks.replyMessageLine.mockImplementationOnce(async () => {
+        if (revoked) {
+          readAllowFromStoreMock.mockResolvedValue([]);
+        }
+        throw Object.assign(
+          new Error("reply failed"),
+          partial ? { code: "CHANNEL_PARTIAL_DELIVERY" } : {},
+        );
+      });
+      pairingDeliveryMocks.pushMessageLine.mockResolvedValueOnce(undefined);
+      await receive(noticeEvent(`notice-fallback-${revoked}-${partial}`));
+      expect(pairingDeliveryMocks.replyMessageLine).toHaveBeenCalledOnce();
+      expect(pairingDeliveryMocks.pushMessageLine).toHaveBeenCalledTimes(pushed ? 1 : 0);
+      expect(upsertPairingRequestMock).not.toHaveBeenCalled();
+      expect(processMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it("routes an ordinary postback without logging its content", async () => {
+    resolveLineQuestionPostbackMock.mockClear();
+    const { receive } = createHarness({ dmPolicy: "open" });
+    await receive(postbackEvent("evt-plain-postback", "line.action=play&line.device=tv"));
+
+    expect(resolveLineQuestionPostbackMock).not.toHaveBeenCalled();
+    expect(buildLinePostbackContextMock).toHaveBeenCalled();
+    expect(logVerboseMock.mock.calls.join(",")).not.toContain("line.action=play&line.device=tv");
+  });
+
+  it("keeps a group message recorded during a mention turn instead of clearing it", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { send, processMessage, groupHistories } = createHistoryHarness(
+      "grp-race",
+      () => gate.promise,
+    );
+
+    await send("user-b", "m-past", "earlier chatter", 1000);
+    expect(groupHistories.get("grp-race")).toHaveLength(1);
+
+    const mentionRun = send("user-a", "m-mention", "@Bot summarize", 2000, true);
+    await vi.waitFor(() => expect(processMessage).toHaveBeenCalledTimes(1));
+
+    await send("user-c", "m-concurrent", "ping", 3000);
+    expect(groupHistories.get("grp-race")).toHaveLength(2);
+
+    gate.resolve();
+    await mentionRun;
+
+    expectHistory([expect.objectContaining({ body: "earlier chatter" })]);
+    expect(groupHistories.get("grp-race")).toEqual([expect.objectContaining({ body: "ping" })]);
+  });
+
+  it("keeps a message arriving between the history snapshot and context construction for the next mention", async () => {
+    const contextGate = Promise.withResolvers<void>();
+    const { send, groupHistories } = createHistoryHarness("grp-mid");
+
+    await send("user-b", "m-past", "earlier chatter", 1000);
+
+    buildLineMessageContextMock.mockImplementationOnce(async () => {
+      await contextGate.promise;
+      return {
+        ctxPayload: { From: "line:group:grp-mid" },
+        replyToken: "test-auth-token",
+        route: { agentId: "default" },
+        isGroup: true,
         accountId: "default",
-        enabled: true,
-        channelAccessToken: "token",
-        channelSecret: "secret",
-        tokenSource: "config",
-        config: {
-          groupPolicy: "allowlist",
-          groupAllowFrom: ["user-dup"],
-          groups: { "*": { requireMention: false } },
-        },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
-      replayCache: createLineWebhookReplayCache(),
-    };
+      };
+    });
+    const mentionRun = send("user-a", "m-mention", "@Bot summarize", 2000, true);
+    await vi.waitFor(() => expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1));
 
-    await handleLineWebhookEvents([event], context);
-    await handleLineWebhookEvents(
-      [
-        {
-          ...event,
-          webhookEventId: "evt-dup-redelivery",
-          deliveryContext: { isRedelivery: true },
-        } as MessageEvent,
-      ],
-      context,
+    await send("user-c", "m-mid", "ping", 3000);
+
+    expectHistory([expect.objectContaining({ body: "earlier chatter" })], 1);
+
+    contextGate.resolve();
+    await mentionRun;
+
+    expect(groupHistories.get("grp-mid")).toEqual([expect.objectContaining({ body: "ping" })]);
+
+    await send("user-a", "m-mention-2", "@Bot again", 4000, true);
+    expectHistory([expect.objectContaining({ body: "ping" })], 2);
+    expect(groupHistories.has("grp-mid")).toBe(false);
+  });
+
+  it("keeps group history intact when a mention turn fails, so the retry still has context", async () => {
+    const { send, processMessage, groupHistories } = createHistoryHarness("grp-fail", async () => {
+      throw new Error("agent failure");
+    });
+
+    await send("user-b", "m-ambient", "context", 1000);
+    expect(groupHistories.get("grp-fail")).toHaveLength(1);
+
+    await expect(send("user-a", "m-mention-fail", "@Bot help", 2000, true)).rejects.toThrow(
+      /agent failure/,
     );
 
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
     expect(processMessage).toHaveBeenCalledTimes(1);
+    expect(groupHistories.get("grp-fail")).toHaveLength(1);
   });
 
-  it("deduplicates postback redeliveries by webhookEventId when replyToken changes", async () => {
-    const processMessage = vi.fn();
-    buildLinePostbackContextMock.mockResolvedValue({
-      ctxPayload: { From: "line:user:user-postback" },
-      route: { agentId: "default" },
-      isGroup: false,
-      accountId: "default",
-    });
-    const event = {
-      type: "postback",
-      postback: { data: "action=confirm" },
-      replyToken: "reply-token-1",
-      timestamp: Date.now(),
-      source: { type: "user", userId: "user-postback" },
-      mode: "active",
-      webhookEventId: "evt-postback-1",
-      deliveryContext: { isRedelivery: false },
-    } as PostbackEvent;
-
-    const context: Parameters<typeof handleLineWebhookEvents>[1] = {
-      cfg: { channels: { line: { dmPolicy: "open", allowFrom: ["*"] } } },
-      account: {
-        accountId: "default",
-        enabled: true,
-        channelAccessToken: "token",
-        channelSecret: "secret",
-        tokenSource: "config",
-        config: { dmPolicy: "open", allowFrom: ["*"] },
-      },
-      runtime: createRuntime(),
-      mediaMaxBytes: 1,
-      processMessage,
-      replayCache: createLineWebhookReplayCache(),
-    };
-
-    await handleLineWebhookEvents([event], context);
-    await handleLineWebhookEvents(
-      [
-        {
-          ...event,
-          replyToken: "reply-token-2",
-          deliveryContext: { isRedelivery: true },
-        } as PostbackEvent,
-      ],
-      context,
-    );
-
-    expect(buildLinePostbackContextMock).toHaveBeenCalledTimes(1);
-    expect(processMessage).toHaveBeenCalledTimes(1);
-  });
-
-  it("skips group messages by default when requireMention is not configured", async () => {
-    const processMessage = vi.fn();
-    const event = createTestMessageEvent({
-      message: { id: "m-default-skip", type: "text", text: "hi there", quoteToken: "q-default" },
-      source: { type: "group", groupId: "group-default", userId: "user-default" },
-      webhookEventId: "evt-default-skip",
-    });
-
-    await handleLineWebhookEvents(
-      [event],
-      createLineWebhookTestContext({
-        processMessage,
-        groupPolicy: "open",
-      }),
-    );
-
-    expect(processMessage).not.toHaveBeenCalled();
-    expect(buildLineMessageContextMock).not.toHaveBeenCalled();
-  });
-
-  it("records unmentioned group messages as pending history", async () => {
-    const processMessage = vi.fn();
-    const groupHistories = new Map<string, HistoryEntry[]>();
-    const event = createTestMessageEvent({
-      message: { id: "m-hist-1", type: "text", text: "hello history", quoteToken: "q-hist-1" },
-      timestamp: 1700000000000,
-      source: { type: "group", groupId: "group-hist-1", userId: "user-hist" },
-      webhookEventId: "evt-hist-1",
-    });
-
-    await handleLineWebhookEvents(
-      [event],
-      createLineWebhookTestContext({
-        processMessage,
-        groupPolicy: "open",
-        groupHistories,
-      }),
-    );
-
-    expect(processMessage).not.toHaveBeenCalled();
-    const entries = groupHistories.get("group-hist-1");
-    expect(entries).toHaveLength(1);
-    const entry = entries?.[0];
-    expect(entry?.sender).toBe("user:user-hist");
-    expect(entry?.body).toBe("hello history");
-    expect(entry?.timestamp).toBe(1700000000000);
-  });
-
-  it("skips group messages without mention when requireMention is set", async () => {
-    const processMessage = vi.fn();
-    const event = createTestMessageEvent({
-      message: { id: "m-mention-1", type: "text", text: "hi there", quoteToken: "q-mention-1" },
-      source: { type: "group", groupId: "group-mention", userId: "user-mention" },
-      webhookEventId: "evt-mention-1",
-    });
-
-    await handleLineWebhookEvents(
-      [event],
-      createLineWebhookTestContext({
-        processMessage,
-        groupPolicy: "open",
-        requireMention: true,
-      }),
-    );
-
-    expect(processMessage).not.toHaveBeenCalled();
-    expect(buildLineMessageContextMock).not.toHaveBeenCalled();
-  });
-
-  it("processes group messages with bot mention when requireMention is set", async () => {
-    const processMessage = vi.fn();
-    // Simulate a LINE text message with mention.mentionees containing isSelf=true
-    const event = createTestMessageEvent({
-      message: {
-        id: "m-mention-2",
-        type: "text",
-        text: "@Bot hi there",
-        mention: {
-          mentionees: [{ index: 0, length: 4, type: "user", isSelf: true }],
-        },
-      } as unknown as MessageEvent["message"],
-      source: { type: "group", groupId: "group-mention", userId: "user-mention" },
-      webhookEventId: "evt-mention-2",
-    });
-
-    await handleLineWebhookEvents(
-      [event],
-      createLineWebhookTestContext({
-        processMessage,
-        groupPolicy: "open",
-        requireMention: true,
-      }),
-    );
-
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
-    expect(processMessage).toHaveBeenCalledTimes(1);
-  });
-
-  it("processes group messages with @all mention when requireMention is set", async () => {
-    const event = createTestMessageEvent({
-      message: {
-        id: "m-mention-3",
-        type: "text",
-        text: "@All hi there",
-        mention: {
-          mentionees: [{ index: 0, length: 4, type: "all" }],
-        },
-      } as MessageEvent["message"],
-      source: { type: "group", groupId: "group-mention", userId: "user-mention" },
-      webhookEventId: "evt-mention-3",
-    });
-
-    await expectRequireMentionGroupMessageProcessed(event);
-  });
-
-  it("does not apply requireMention gating to DM messages", async () => {
-    const processMessage = vi.fn();
-    const event = createTestMessageEvent({
-      message: { id: "m-mention-dm", type: "text", text: "hi", quoteToken: "q-mention-dm" },
-      source: { type: "user", userId: "user-dm" },
-      webhookEventId: "evt-mention-dm",
-    });
-
-    await handleLineWebhookEvents(
-      [event],
-      createLineWebhookTestContext({
-        processMessage,
-        dmPolicy: "open",
-        requireMention: true,
-      }),
-    );
-
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
-    expect(processMessage).toHaveBeenCalledTimes(1);
-  });
-
-  it("forwards LINE file names to media downloads", async () => {
-    const processMessage = vi.fn();
+  it("forwards LINE file names to media downloads and to the message context", async () => {
+    const { receive, processMessage } = createHarness({ dmPolicy: "open" });
     downloadLineMediaMock.mockResolvedValueOnce({
       path: "/tmp/line-media/voice-note.m4a",
       contentType: "audio/x-m4a",
@@ -1027,13 +721,7 @@ describe("handleLineWebhookEvents", () => {
       webhookEventId: "evt-file-audio",
     });
 
-    await handleLineWebhookEvents(
-      [event],
-      createLineWebhookTestContext({
-        processMessage,
-        dmPolicy: "open",
-      }),
-    );
+    await receive(event);
 
     expect(downloadLineMediaMock).toHaveBeenCalledWith("file-audio-1", "token", 1, {
       originalFilename: "voice-note.m4a",
@@ -1044,6 +732,7 @@ describe("handleLineWebhookEvents", () => {
           {
             path: "/tmp/line-media/voice-note.m4a",
             contentType: "audio/x-m4a",
+            fileName: "voice-note.m4a",
           },
         ],
       }),
@@ -1053,22 +742,10 @@ describe("handleLineWebhookEvents", () => {
 
   it("reports failed media materialization to the message-context owner", async () => {
     downloadLineMediaMock.mockRejectedValueOnce(new Error("expired content"));
-    const processMessage = vi.fn();
-    const event = createTestMessageEvent({
-      message: {
-        id: "image-failed-1",
-        type: "image",
-        contentProvider: { type: "line" },
-        quoteToken: "q-image-failed",
-      },
-      source: { type: "user", userId: "user-image-failed" },
-      webhookEventId: "evt-image-failed",
-    });
+    const { receive, processMessage } = createHarness({ dmPolicy: "open" });
+    const event = imageEvent("image-failed-1", "user-image-failed");
 
-    await handleLineWebhookEvents(
-      [event],
-      createLineWebhookTestContext({ processMessage, dmPolicy: "open" }),
-    );
+    await receive(event);
 
     expect(buildLineMessageContextMock).toHaveBeenCalledWith(
       expect.objectContaining({ allMedia: [], mediaUnavailable: true }),
@@ -1076,91 +753,69 @@ describe("handleLineWebhookEvents", () => {
     expect(processMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("allows non-text group messages through when requireMention is set (cannot detect mention)", async () => {
-    // Image message -- LINE only carries mention metadata on text messages.
-    const event = createTestMessageEvent({
-      message: {
-        id: "m-mention-img",
-        type: "image",
-        contentProvider: { type: "line" },
-        quoteToken: "q-mention-img",
-      },
-      source: { type: "group", groupId: "group-1", userId: "user-img" },
-      webhookEventId: "evt-mention-img",
-    });
-
-    await expectRequireMentionGroupMessageProcessed(event);
-  });
-
-  it("does not bypass mention gating when non-bot mention is present with control command", async () => {
-    const processMessage = vi.fn();
-    // Text message mentions another user (not bot) together with a control command.
-    const event = createTestMessageEvent({
-      message: {
-        id: "m-mention-other",
-        type: "text",
-        text: "@other !status",
-        mention: { mentionees: [{ index: 0, length: 6, type: "user", isSelf: false }] },
-      } as unknown as MessageEvent["message"],
-      source: { type: "group", groupId: "group-1", userId: "user-other" },
-      webhookEventId: "evt-mention-other",
-    });
-
-    await handleLineWebhookEvents(
-      [event],
-      createLineWebhookTestContext({
-        processMessage,
-        groupPolicy: "open",
-        requireMention: true,
-      }),
+  it("rejects the event for retry instead of degrading when preparation media fails transiently", async () => {
+    downloadLineMediaMock.mockRejectedValueOnce(
+      new MediaFetchError("http_error", "still preparing (HTTP 202)", { status: 202 }),
     );
+    const { receive, processMessage } = createHarness({ dmPolicy: "open" });
+    const event = imageEvent("image-preparing-1", "user-image-preparing");
 
-    // Should be skipped because there is a non-bot mention and the bot was not mentioned.
+    await expect(receive(event)).rejects.toBeInstanceOf(MediaFetchError);
+
+    expect(buildLineMessageContextMock).not.toHaveBeenCalled();
     expect(processMessage).not.toHaveBeenCalled();
   });
 
-  it("keeps replay cache committed after a non-retryable event failure", async () => {
-    const processMessage = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("transient failure"))
-      .mockResolvedValueOnce(undefined);
-    const event = createReplayMessageEvent({
-      messageId: "m-fail-then-retry",
-      groupId: "group-retry",
-      userId: "user-retry",
-      webhookEventId: "evt-fail-then-retry",
-      isRedelivery: false,
+  it("does not materialize or dispatch media after ingress cancellation", async () => {
+    const cancellation = new Error("LINE webhook spool stopped");
+    const abort = new AbortController();
+    const { receive, processMessage } = createHarness({
+      dmPolicy: "open",
+      turnAdoptionLifecycle: { ...createTurnAdoptionLifecycleSpy(), abortSignal: abort.signal },
     });
-    const context = createOpenGroupReplayContext(processMessage, createLineWebhookReplayCache());
-
-    await expect(handleLineWebhookEvents([event], context)).rejects.toThrow("transient failure");
-    await handleLineWebhookEvents([event], context);
-
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(1);
-    expect(processMessage).toHaveBeenCalledTimes(1);
-    expect(context.runtime.error).toHaveBeenCalledWith(
-      "line: event handler failed: Error: transient failure",
+    downloadLineMediaMock.mockImplementationOnce(
+      async (
+        _messageId: string,
+        _token: string,
+        _maxBytes: number,
+        options?: { signal?: AbortSignal },
+      ) => {
+        options?.signal?.throwIfAborted();
+        throw new Error("download did not receive ingress cancellation");
+      },
     );
+    const event = imageEvent("image-cancelled-1", "user-image-cancelled");
+    abort.abort(cancellation);
+
+    await expect(receive(event)).rejects.toBe(cancellation);
+
+    expect(buildLineMessageContextMock).not.toHaveBeenCalled();
+    expect(processMessage).not.toHaveBeenCalled();
   });
 
-  it("reopens replay after an explicit retryable event failure", async () => {
-    const processMessage = vi
-      .fn()
-      .mockRejectedValueOnce(new LineRetryableWebhookError("retry me"))
-      .mockResolvedValueOnce(undefined);
-    const event = createReplayMessageEvent({
-      messageId: "m-fail-then-retryable",
-      groupId: "group-retry",
-      userId: "user-retry",
-      webhookEventId: "evt-fail-then-retryable",
-      isRedelivery: false,
-    });
-    const context = createOpenGroupReplayContext(processMessage, createLineWebhookReplayCache());
+  it.each([true, false])(
+    "keeps media order and the freshest reply token (indexed=%s)",
+    async (indexed) => {
+      mockImageDownloads();
+      const { receive } = createHarness({
+        dmPolicy: "open",
+        turnAdoptionLifecycle: createTurnAdoptionLifecycleSpy(),
+      });
+      const base = 1_700_000_000_000;
+      const order = indexed ? [2, 1, 3] : [1, 2, 3];
+      await receive(
+        ...order.map((part) =>
+          imageSetPart(`m${part}`, base + part * 100, indexed ? part : undefined),
+        ),
+      );
 
-    await expect(handleLineWebhookEvents([event], context)).rejects.toThrow("retry me");
-    await handleLineWebhookEvents([event], context);
-
-    expect(buildLineMessageContextMock).toHaveBeenCalledTimes(2);
-    expect(processMessage).toHaveBeenCalledTimes(2);
-  });
+      const built = buildLineMessageContextMock.mock.calls[0]?.[0];
+      expect(built?.allMedia?.map((media) => media.path)).toEqual([
+        "/media/m1.png",
+        "/media/m2.png",
+        "/media/m3.png",
+      ]);
+      expect(built?.event?.replyToken).toBe(indexed ? "reply-3" : "reply-m3");
+    },
+  );
 });

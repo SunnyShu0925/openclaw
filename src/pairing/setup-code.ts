@@ -1,4 +1,3 @@
-// Generates setup codes used to pair external channels with OpenClaw.
 import os from "node:os";
 import {
   isCarrierGradeNatIpv4Address,
@@ -12,71 +11,77 @@ import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
 } from "@openclaw/normalization-core/string-coerce";
+import { normalizeTlsFingerprint } from "../../packages/gateway-client/src/client-address-utils.js";
 import { resolveGatewayPort } from "../config/paths.js";
 import type { OpenClawConfig } from "../config/types.js";
 import { normalizeSecretInputString, resolveSecretInputRef } from "../config/types.secrets.js";
 import { materializeGatewayAuthSecretRefs } from "../gateway/auth-config-utils.js";
 import { assertExplicitGatewayAuthModeWhenBothConfigured } from "../gateway/auth-mode-policy.js";
-import { resolveAdvertisedLanHost } from "../infra/advertised-lan-host.js";
-import { issueDeviceBootstrapToken } from "../infra/device-bootstrap.js";
+import { normalizeControlUiBasePath } from "../gateway/control-ui-shared.js";
+import { isNamedOperatorRoleEnforcementEnabled } from "../gateway/operator-role-enforcement.js";
+import { normalizeWebSocketProtocol } from "../gateway/websocket-protocol.js";
+import { resolveAdvertisedLanHostCore } from "../infra/advertised-lan-host.js";
+import { issueDevicePairSetupBootstrapToken } from "../infra/device-bootstrap.js";
 import {
   pickMatchingExternalInterfaceAddress,
   safeNetworkInterfaces,
 } from "../infra/network-interfaces.js";
-import { PAIRING_SETUP_BOOTSTRAP_PROFILE } from "../shared/device-bootstrap-profile.js";
+import {
+  deviceBootstrapProfilesEqual,
+  FULL_ACCESS_PAIRING_SETUP_BOOTSTRAP_PROFILE,
+  isMobilePairingSetupBootstrapProfile,
+  PAIRING_SETUP_BOOTSTRAP_PROFILE,
+  resolvePairingSetupAccess,
+  type DeviceBootstrapProfileInput,
+  type PairingSetupAccess,
+} from "../shared/device-bootstrap-profile.js";
 import { resolveGatewayBindUrl } from "../shared/gateway-bind-url.js";
 import {
   resolveTailnetHostWithRunner,
-  resolveTailscaleServeGatewayUrlsWithRunner,
   resolveTailscalePublishedHost,
 } from "../shared/tailscale-status.js";
+import {
+  normalizePairingGatewayUrl as normalizeUrl,
+  type PairingSetupPayload,
+  type PairingUrlPathMode,
+} from "./setup-code-payload.js";
 
-export type PairingSetupPayload = {
-  url: string;
-  urls?: string[];
-  bootstrapToken: string;
-};
+export { decodePairingSetupCode, encodePairingSetupCode } from "./setup-code-payload.js";
 
-const PAIRING_SETUP_MAX_URLS = 8;
+export const PAIRING_GATEWAY_LOOPBACK_ERROR =
+  "Gateway is only bound to loopback. Set gateway.publicOrigin to your public HTTPS origin, configure plugins.entries.device-pair.config.publicUrl, enable tailscale serve, or set gateway.bind=lan.";
 
-export type PairingSetupCommandResult = {
+type PairingSetupCommandRunner = (
+  argv: string[],
+  opts: { timeoutMs: number; maxOutputBytes?: number },
+) => Promise<{
   code: number | null;
   stdout: string;
   stderr?: string;
-};
+}>;
 
-export type PairingSetupCommandRunner = (
-  argv: string[],
-  opts: { timeoutMs: number; maxOutputBytes?: number },
-) => Promise<PairingSetupCommandResult>;
+type PairingPublicOriginPreference = "fallback" | "prefer" | "mobile";
 
-export type ResolvePairingSetupOptions = {
-  env?: NodeJS.ProcessEnv;
-  publicUrl?: string;
-  preferRemoteUrl?: boolean;
-  forceSecure?: boolean;
-  pairingBaseDir?: string;
-  runCommandWithTimeout?: PairingSetupCommandRunner;
-  networkInterfaces?: () => ReturnType<typeof os.networkInterfaces>;
-};
+export function resolveConfiguredPairingPublicUrl(config: OpenClawConfig): string | undefined {
+  const value = config.plugins?.entries?.["device-pair"]?.config?.["publicUrl"];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
 
-export type PairingSetupResolution =
+type PairingSetupResolution =
   | {
       ok: true;
       payload: PairingSetupPayload;
-      authLabel: "token" | "password";
+      authLabel: "token" | "password" | "trusted-proxy";
       urlSource: string;
+      access: PairingSetupAccess;
+      accessDowngraded: boolean;
+      setupId: string;
+      expiresAtMs: number;
     }
   | {
       ok: false;
       error: string;
     };
-
-type ResolveUrlResult = {
-  url?: string;
-  source?: string;
-  error?: string;
-};
 
 function describeSecureMobilePairingFix(source?: string): string {
   const sourceNote = source ? ` Resolved source: ${source}.` : "";
@@ -102,6 +107,11 @@ function normalizeMobilePairingHost(host: string): string {
     normalized = normalized.slice(0, zoneIndex);
   }
   return normalized;
+}
+
+function isLoopbackPairingOrigin(url: string): boolean {
+  const host = normalizeMobilePairingHost(new URL(url).hostname);
+  return host === "localhost" || host.endsWith(".localhost") || isLoopbackIpAddress(host);
 }
 
 function isPrivateLanHost(host: string): boolean {
@@ -141,6 +151,19 @@ function isMobilePairingCleartextAllowedHost(host: string): boolean {
   );
 }
 
+function isFullAccessMobilePairingUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "wss:") {
+      return true;
+    }
+    const host = normalizeMobilePairingHost(parsed.hostname);
+    return parsed.protocol === "ws:" && (host === "localhost" || isLoopbackIpAddress(host));
+  } catch {
+    return false;
+  }
+}
+
 function validateMobilePairingUrl(url: string, source?: string): string | null {
   let parsed: URL;
   try {
@@ -148,8 +171,7 @@ function validateMobilePairingUrl(url: string, source?: string): string | null {
   } catch {
     return "Resolved mobile pairing URL is invalid.";
   }
-  const protocol =
-    parsed.protocol === "https:" ? "wss:" : parsed.protocol === "http:" ? "ws:" : parsed.protocol;
+  const protocol = normalizeWebSocketProtocol(parsed.protocol);
   if (protocol === "wss:") {
     return null;
   }
@@ -159,91 +181,7 @@ function validateMobilePairingUrl(url: string, source?: string): string | null {
   return describeSecureMobilePairingFix(source);
 }
 
-type ResolveAuthLabelResult = {
-  label?: "token" | "password";
-  error?: string;
-};
-
-const GATEWAY_SCHEME_WITHOUT_AUTHORITY_RE = /^(?:https?|wss?):(?!\/\/)/i;
-const SCHEME_LIKE_PATH_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\//;
-
-function normalizeUrl(raw: string, schemeFallback: "ws" | "wss"): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return null;
-  }
-  if (GATEWAY_SCHEME_WITHOUT_AUTHORITY_RE.test(trimmed)) {
-    return null;
-  }
-  const parsedUrl = parseNormalizedGatewayUrl(trimmed);
-  if (parsedUrl) {
-    return parsedUrl;
-  }
-  if (trimmed.includes("://") || SCHEME_LIKE_PATH_RE.test(trimmed)) {
-    return null;
-  }
-  const withoutPath = normalizeOptionalString(trimmed.split("/", 1)[0]) ?? "";
-  return withoutPath ? parseNormalizedGatewayUrl(`${schemeFallback}://${withoutPath}`) : null;
-}
-
-function parseNormalizedGatewayUrl(raw: string): string | null {
-  try {
-    const parsed = new URL(raw);
-    if (parsed.username || parsed.password) {
-      return null;
-    }
-    const scheme = parsed.protocol.replace(":", "");
-    if (!scheme) {
-      return null;
-    }
-    const resolvedScheme = scheme === "http" ? "ws" : scheme === "https" ? "wss" : scheme;
-    if (resolvedScheme !== "ws" && resolvedScheme !== "wss") {
-      return null;
-    }
-    const host = parsed.hostname;
-    if (!host) {
-      return null;
-    }
-    const port = parsed.port ? `:${parsed.port}` : "";
-    return `${resolvedScheme}://${host}${port}`;
-  } catch {
-    return null;
-  }
-}
-
-function resolveScheme(
-  cfg: OpenClawConfig,
-  opts?: {
-    forceSecure?: boolean;
-  },
-): "ws" | "wss" {
-  if (opts?.forceSecure) {
-    return "wss";
-  }
-  return cfg.gateway?.tls?.enabled === true ? "wss" : "ws";
-}
-
-function isTailnetIPv4(address: string): boolean {
-  return isCarrierGradeNatIpv4Address(address);
-}
-
-function pickIPv4Matching(
-  networkInterfaces: () => ReturnType<typeof os.networkInterfaces>,
-  matches: (address: string) => boolean,
-): string | null {
-  return (
-    pickMatchingExternalInterfaceAddress(safeNetworkInterfaces(networkInterfaces), {
-      family: "IPv4",
-      matches,
-    }) ?? null
-  );
-}
-
-function pickTailnetIPv4(
-  networkInterfaces: () => ReturnType<typeof os.networkInterfaces>,
-): string | null {
-  return pickIPv4Matching(networkInterfaces, isTailnetIPv4);
-}
+type ResolveAuthLabelResult = { label: "token" | "password" | "trusted-proxy" } | { error: string };
 
 function resolvePairingSetupAuthLabel(
   cfg: OpenClawConfig,
@@ -267,17 +205,14 @@ function resolvePairingSetupAuthLabel(
     envPassword ||
     (passwordRef ? undefined : normalizeSecretInputString(cfg.gateway?.auth?.password));
 
-  if (mode === "password") {
-    if (!password) {
-      return { error: "Gateway auth is set to password, but no password is configured." };
+  if (mode === "password" || mode === "token") {
+    if (!(mode === "password" ? password : token)) {
+      return { error: `Gateway auth is set to ${mode}, but no ${mode} is configured.` };
     }
-    return { label: "password" };
+    return { label: mode };
   }
-  if (mode === "token") {
-    if (!token) {
-      return { error: "Gateway auth is set to token, but no token is configured." };
-    }
-    return { label: "token" };
+  if (mode === "trusted-proxy") {
+    return { label: "trusted-proxy" };
   }
   if (token) {
     return { label: "token" };
@@ -285,34 +220,66 @@ function resolvePairingSetupAuthLabel(
   if (password) {
     return { label: "password" };
   }
+  if (mode === "none") {
+    return {
+      error: `Pairing setup requires gateway.auth.mode "token" or "password"; current mode is "${mode}".`,
+    };
+  }
   return { error: "Gateway auth is not configured (no token or password)." };
 }
 
-async function resolveGatewayUrl(
+export async function resolvePairingGatewayUrl(
   cfg: OpenClawConfig,
   opts: {
     env: NodeJS.ProcessEnv;
     publicUrl?: string;
+    publicOriginPreference?: PairingPublicOriginPreference;
+    urlPathMode?: PairingUrlPathMode;
     preferRemoteUrl?: boolean;
+    useLocalGateway?: boolean;
     forceSecure?: boolean;
     runCommandWithTimeout?: PairingSetupCommandRunner;
     networkInterfaces: () => ReturnType<typeof os.networkInterfaces>;
   },
-): Promise<ResolveUrlResult> {
-  const scheme = resolveScheme(cfg, { forceSecure: opts.forceSecure });
+): Promise<{
+  url?: string;
+  source?: string;
+  error?: string;
+}> {
+  const scheme = opts.forceSecure || cfg.gateway?.tls?.enabled === true ? "wss" : "ws";
   const port = resolveGatewayPort(cfg, opts.env);
 
+  const publicOrigin = cfg.gateway?.publicOrigin?.trim();
+  const publicOriginUrl = publicOrigin
+    ? normalizeUrl(publicOrigin, scheme, opts.urlPathMode)
+    : null;
+  const publicOriginResult = publicOrigin
+    ? publicOriginUrl
+      ? { url: publicOriginUrl, source: "gateway.publicOrigin" }
+      : { error: "Configured gateway.publicOrigin is invalid." }
+    : undefined;
+  if (
+    publicOriginResult &&
+    opts.publicOriginPreference === "mobile" &&
+    isNamedOperatorRoleEnforcementEnabled(cfg) &&
+    (!publicOriginUrl || !isLoopbackPairingOrigin(publicOriginUrl))
+  ) {
+    return publicOriginResult;
+  }
   if (typeof opts.publicUrl === "string" && opts.publicUrl.trim()) {
-    const url = normalizeUrl(opts.publicUrl, scheme);
+    const url = normalizeUrl(opts.publicUrl, scheme, opts.urlPathMode);
     if (url) {
       return { url, source: "plugins.entries.device-pair.config.publicUrl" };
     }
     return { error: "Configured publicUrl is invalid." };
   }
+  if (opts.publicOriginPreference === "prefer" && publicOriginResult) {
+    return publicOriginResult;
+  }
 
-  const remoteUrlRaw = cfg.gateway?.remote?.url;
+  const remoteUrlRaw = opts.useLocalGateway ? undefined : cfg.gateway?.remote?.url;
   const hasRemoteUrl = typeof remoteUrlRaw === "string" && remoteUrlRaw.trim();
-  const remoteUrl = hasRemoteUrl ? normalizeUrl(remoteUrlRaw, scheme) : null;
+  const remoteUrl = hasRemoteUrl ? normalizeUrl(remoteUrlRaw, scheme, opts.urlPathMode) : null;
   if (hasRemoteUrl && !remoteUrl) {
     return { error: "Configured gateway.remote.url is invalid." };
   }
@@ -329,14 +296,7 @@ async function resolveGatewayUrl(
     const publishedHost = resolveTailscalePublishedHost({
       tailscaleMode,
       tailnetHost: host,
-      serviceName: cfg.gateway?.tailscale?.serviceName,
     });
-    if (!publishedHost) {
-      return {
-        error:
-          "Tailscale Serve serviceName is configured, but Service MagicDNS could not be derived.",
-      };
-    }
     return { url: `wss://${publishedHost}`, source: `gateway.tailscale.mode=${tailscaleMode}` };
   }
 
@@ -346,7 +306,7 @@ async function resolveGatewayUrl(
 
   const advertisedLanHost =
     cfg.gateway?.bind === "lan"
-      ? await resolveAdvertisedLanHost({
+      ? await resolveAdvertisedLanHostCore({
           networkInterfaces: opts.networkInterfaces,
           runCommandWithTimeout: opts.runCommandWithTimeout,
         })
@@ -356,28 +316,37 @@ async function resolveGatewayUrl(
     customBindHost: cfg.gateway?.customBindHost,
     scheme,
     port,
-    pickTailnetHost: () => pickTailnetIPv4(opts.networkInterfaces),
+    pickTailnetHost: () =>
+      pickMatchingExternalInterfaceAddress(safeNetworkInterfaces(opts.networkInterfaces), {
+        family: "IPv4",
+        matches: isCarrierGradeNatIpv4Address,
+      }) ?? null,
     pickLanHost: () => advertisedLanHost,
   });
-  if (bindResult) {
-    return bindResult;
+  if (bindResult && "url" in bindResult) {
+    const url = normalizeUrl(bindResult.url, scheme, opts.urlPathMode);
+    return url ? { ...bindResult, url } : { error: "Resolved pairing URL is invalid." };
   }
 
-  return {
-    error:
-      "Gateway is only bound to loopback. Set gateway.bind=lan, enable tailscale serve, or configure plugins.entries.device-pair.config.publicUrl.",
-  };
-}
-
-export function encodePairingSetupCode(payload: PairingSetupPayload): string {
-  const json = JSON.stringify(payload);
-  const base64 = Buffer.from(json, "utf8").toString("base64");
-  return base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return bindResult ?? publicOriginResult ?? { error: PAIRING_GATEWAY_LOOPBACK_ERROR };
 }
 
 export async function resolvePairingSetupFromConfig(
   cfg: OpenClawConfig,
-  options: ResolvePairingSetupOptions = {},
+  options: {
+    env?: NodeJS.ProcessEnv;
+    publicUrl?: string;
+    publicOriginPreference?: PairingPublicOriginPreference;
+    preferRemoteUrl?: boolean;
+    useLocalGateway?: boolean;
+    forceSecure?: boolean;
+    bootstrapProfile?: DeviceBootstrapProfileInput;
+    issuedBootstrap?: { token: string; expiresAtMs: number; setupId: string };
+    runCommandWithTimeout?: PairingSetupCommandRunner;
+    networkInterfaces?: () => ReturnType<typeof os.networkInterfaces>;
+    localTlsFingerprint?: string;
+    loadLocalTlsFingerprint?: () => Promise<string | undefined>;
+  } = {},
 ): Promise<PairingSetupResolution> {
   assertExplicitGatewayAuthModeWhenBothConfigured(cfg);
   const env = options.env ?? process.env;
@@ -385,17 +354,31 @@ export async function resolvePairingSetupFromConfig(
     cfg,
     env,
     mode: cfg.gateway?.auth?.mode,
-    hasTokenCandidate: Boolean(normalizeOptionalString(env.OPENCLAW_GATEWAY_TOKEN)),
-    hasPasswordCandidate: Boolean(normalizeOptionalString(env.OPENCLAW_GATEWAY_PASSWORD)),
+    hasTokenOverride: false,
+    hasPasswordOverride: false,
+    hasTokenFallback: Boolean(normalizeOptionalString(env.OPENCLAW_GATEWAY_TOKEN)),
+    hasPasswordFallback: Boolean(normalizeOptionalString(env.OPENCLAW_GATEWAY_PASSWORD)),
   });
   const authLabel = resolvePairingSetupAuthLabel(cfgForAuth, env);
-  if (authLabel.error) {
+  if ("error" in authLabel) {
     return { ok: false, error: authLabel.error };
   }
-  const urlResult = await resolveGatewayUrl(cfgForAuth, {
+  const explicitPublicUrl = normalizeOptionalString(options.publicUrl);
+  const requestedBootstrapProfile =
+    options.bootstrapProfile ?? FULL_ACCESS_PAIRING_SETUP_BOOTSTRAP_PROFILE;
+  const automaticMobileSetup =
+    !explicitPublicUrl &&
+    !options.preferRemoteUrl &&
+    isMobilePairingSetupBootstrapProfile(requestedBootstrapProfile);
+  const urlResult = await resolvePairingGatewayUrl(cfgForAuth, {
     env,
-    publicUrl: options.publicUrl,
+    publicUrl:
+      explicitPublicUrl ??
+      (options.preferRemoteUrl ? undefined : resolveConfiguredPairingPublicUrl(cfgForAuth)),
+    publicOriginPreference:
+      options.publicOriginPreference ?? (automaticMobileSetup ? "mobile" : "fallback"),
     preferRemoteUrl: options.preferRemoteUrl,
+    useLocalGateway: options.useLocalGateway,
     forceSecure: options.forceSecure,
     runCommandWithTimeout: options.runCommandWithTimeout,
     networkInterfaces: options.networkInterfaces ?? os.networkInterfaces,
@@ -404,42 +387,58 @@ export async function resolvePairingSetupFromConfig(
   if (!urlResult.url) {
     return { ok: false, error: urlResult.error ?? "Gateway URL unavailable." };
   }
+  const basePath = normalizeControlUiBasePath(cfgForAuth.gateway?.controlUi?.basePath);
+  if (basePath && !explicitPublicUrl && urlResult.source !== "gateway.remote.url") {
+    const url = new URL(urlResult.url);
+    if (url.pathname === "/") {
+      url.pathname = basePath;
+      urlResult.url = url.toString();
+    }
+  }
   const mobilePairingUrlError = validateMobilePairingUrl(urlResult.url, urlResult.source);
   if (mobilePairingUrlError) {
     return { ok: false, error: mobilePairingUrlError };
   }
 
-  if (!authLabel.label) {
-    return { ok: false, error: "Gateway auth is not configured (no token or password)." };
+  const accessDowngraded =
+    deviceBootstrapProfilesEqual(
+      requestedBootstrapProfile,
+      FULL_ACCESS_PAIRING_SETUP_BOOTSTRAP_PROFILE,
+    ) && !isFullAccessMobilePairingUrl(urlResult.url);
+  const issuedBootstrapProfile = accessDowngraded
+    ? PAIRING_SETUP_BOOTSTRAP_PROFILE
+    : requestedBootstrapProfile;
+  const directGatewayTlsFingerprintRaw =
+    urlResult.url.startsWith("wss://") && urlResult.source?.startsWith("gateway.bind=")
+      ? (options.localTlsFingerprint ?? (await options.loadLocalTlsFingerprint?.()))
+      : urlResult.url.startsWith("wss://") && urlResult.source === "gateway.remote.url"
+        ? cfgForAuth.gateway?.remote?.tlsFingerprint
+        : undefined;
+  const directGatewayTlsFingerprint = directGatewayTlsFingerprintRaw
+    ? normalizeTlsFingerprint(directGatewayTlsFingerprintRaw)
+    : undefined;
+  if (directGatewayTlsFingerprintRaw !== undefined && !directGatewayTlsFingerprint) {
+    return { ok: false, error: "Gateway TLS fingerprint is invalid." };
   }
-
-  const urls = [urlResult.url];
-  if (urlResult.source === "gateway.bind=lan") {
-    const serveUrls = await resolveTailscaleServeGatewayUrlsWithRunner(
-      resolveGatewayPort(cfgForAuth, env),
-      options.runCommandWithTimeout,
-    );
-    for (const serveUrl of serveUrls) {
-      if (!validateMobilePairingUrl(serveUrl, "tailscale serve status")) {
-        urls.push(serveUrl);
-      }
-    }
-  }
-  const uniqueUrls = [...new Set(urls)].slice(0, PAIRING_SETUP_MAX_URLS);
+  const issued =
+    options.issuedBootstrap ??
+    (await issueDevicePairSetupBootstrapToken({
+      profile: issuedBootstrapProfile,
+    }));
 
   return {
     ok: true,
     payload: {
       url: urlResult.url,
-      ...(uniqueUrls.length > 1 ? { urls: uniqueUrls } : {}),
-      bootstrapToken: (
-        await issueDeviceBootstrapToken({
-          baseDir: options.pairingBaseDir,
-          profile: PAIRING_SETUP_BOOTSTRAP_PROFILE,
-        })
-      ).token,
+      bootstrapToken: issued.token,
+      expiresAtMs: issued.expiresAtMs,
+      ...(directGatewayTlsFingerprint ? { tlsFingerprint: directGatewayTlsFingerprint } : {}),
     },
     authLabel: authLabel.label,
     urlSource: urlResult.source ?? "unknown",
+    access: resolvePairingSetupAccess(issuedBootstrapProfile),
+    accessDowngraded,
+    setupId: issued.setupId,
+    expiresAtMs: issued.expiresAtMs,
   };
 }

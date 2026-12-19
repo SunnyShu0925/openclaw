@@ -1,15 +1,13 @@
-// Covers durable JSON read/write helpers, parse failures, and atomic update behavior.
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { withTempDir } from "../test-helpers/temp-dir.js";
+import { withTestDir } from "../test-helpers/temp-dir.js";
 import {
   JsonFileReadError,
   createAsyncLock,
   readDurableJsonFile,
-  readJson,
   readJsonFile,
-  tryReadJson,
+  tryReadJsonObjectSync,
   writeJsonAtomic,
   writeTextAtomic,
 } from "./json-files.js";
@@ -24,6 +22,24 @@ afterEach(() => {
 });
 
 describe("json file helpers", () => {
+  it.each([
+    { content: '{"ok":true}', expected: { ok: true } },
+    { content: "[]", expected: null },
+    { content: '"text"', expected: null },
+    { content: "1", expected: null },
+    { content: "null", expected: null },
+    { content: "{not-json}", expected: null },
+    { content: undefined, expected: null },
+  ])("reads only JSON objects synchronously from $content", async ({ content, expected }) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "object.json");
+      if (content !== undefined) {
+        await fsPromises.writeFile(filePath, content);
+      }
+      expect(tryReadJsonObjectSync(filePath)).toEqual(expected);
+    });
+  });
+
   it.each([
     {
       name: "reads valid json",
@@ -49,13 +65,13 @@ describe("json file helpers", () => {
       expected: null,
     },
   ])("$name", async ({ setup, expected }) => {
-    await withTempDir({ prefix: "openclaw-json-files-" }, async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       await expect(readJsonFile(await setup(base))).resolves.toEqual(expected);
     });
   });
 
   it("reads durable json strictly while allowing missing files", async () => {
-    await withTempDir({ prefix: "openclaw-json-files-" }, async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const validPath = path.join(base, "valid.json");
       const invalidPath = path.join(base, "invalid.json");
       const missingPath = path.join(base, "missing.json");
@@ -76,7 +92,7 @@ describe("json file helpers", () => {
   });
 
   it("writes json atomically with pretty formatting and optional trailing newline", async () => {
-    await withTempDir({ prefix: "openclaw-json-files-" }, async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const filePath = path.join(base, "nested", "config.json");
 
       await writeJsonAtomic(
@@ -95,7 +111,7 @@ describe("json file helpers", () => {
     { input: "hello", expected: "hello\n" },
     { input: "hello\n", expected: "hello\n" },
   ])("writes text atomically for %j", async ({ input, expected }) => {
-    await withTempDir({ prefix: "openclaw-json-files-" }, async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const filePath = path.join(base, "nested", "note.txt");
       await writeTextAtomic(filePath, input, { trailingNewline: true });
       await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe(expected);
@@ -103,19 +119,30 @@ describe("json file helpers", () => {
   });
 
   it("can skip durable fsync work for hot state writes", async () => {
-    await withTempDir({ prefix: "openclaw-json-files-" }, async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const filePath = path.join(base, "state.json");
-      const openSpy = vi.spyOn(fsPromises, "open");
+
+      const sync = vi.fn();
+      const open = fsPromises.open;
+      vi.spyOn(fsPromises, "open").mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        const originalSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          sync();
+          await originalSync();
+        };
+        return handle;
+      });
 
       await writeTextAtomic(filePath, "new", { durable: false });
 
-      expect(openSpy).not.toHaveBeenCalled();
       await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("new");
+      expect(sync).not.toHaveBeenCalled();
     });
   });
 
   it("preserves text when Windows rename reports EPERM", async () => {
-    await withTempDir({ prefix: "openclaw-json-files-" }, async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const filePath = path.join(base, "state.json");
       await fsPromises.writeFile(filePath, "old", "utf8");
 
@@ -131,17 +158,14 @@ describe("json file helpers", () => {
   });
 
   it("stages the atomic temp with a caller-provided prefix (#56827)", async () => {
-    await withTempDir({ prefix: "openclaw-json-files-" }, async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const filePath = path.join(base, "sessions.json");
-      // Spy without mocking: rename is still performed, but we capture the staged
-      // temp path (its source) to confirm the prefix is applied.
       const renameSpy = vi.spyOn(fsPromises, "rename");
 
       await writeTextAtomic(filePath, "new", { tempPrefix: path.basename(filePath) });
 
       await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("new");
       const stagedTemps = renameSpy.mock.calls.map((call) => path.basename(String(call[0])));
-      // The orphan a crash would leave is now identifiable as a session-store temp.
       expect(
         stagedTemps.some((name) =>
           /^sessions\.json\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i.test(
@@ -153,8 +177,46 @@ describe("json file helpers", () => {
     });
   });
 
+  it("keeps empty stage prefixes as the default and ignores unrelated options", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "note.txt");
+      const options = {
+        tempPrefix: "",
+        beforeRename: undefined,
+        get encoding() {
+          throw new Error("unrelated options must not be read");
+        },
+      };
+
+      await writeTextAtomic(filePath, "café", options);
+
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("café");
+      await expect(fsPromises.readdir(base)).resolves.toEqual(["note.txt"]);
+    });
+  });
+
+  it("preserves the destination when the pre-publication hook rejects", async () => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
+      const filePath = path.join(base, "note.txt");
+      const refusal = new Error("publication refused");
+      await fsPromises.writeFile(filePath, "old");
+
+      await expect(
+        writeTextAtomic(filePath, "new", {
+          beforeRename: async ({ tempPath }) => {
+            await expect(fsPromises.readFile(tempPath, "utf8")).resolves.toBe("new");
+            throw refusal;
+          },
+        }),
+      ).rejects.toBe(refusal);
+
+      await expect(fsPromises.readFile(filePath, "utf8")).resolves.toBe("old");
+      await expect(fsPromises.readdir(base)).resolves.toEqual(["note.txt"]);
+    });
+  });
+
   it("refuses Windows copy fallback through symlink destinations", async () => {
-    await withTempDir({ prefix: "openclaw-json-files-" }, async (base) => {
+    await withTestDir({ prefix: "openclaw-json-files-" }, async (base) => {
       const filePath = path.join(base, "state.json");
       const outsidePath = path.join(base, "outside.json");
       await fsPromises.writeFile(outsidePath, "outside", "utf8");
@@ -188,7 +250,7 @@ describe("json file helpers", () => {
     },
     {
       name: "releases the async lock after synchronous throws",
-      firstTask: async (events: string[]) => {
+      firstTask: (events: string[]) => {
         events.push("first:start");
         throw new Error("sync boom");
       },
@@ -210,78 +272,5 @@ describe("json file helpers", () => {
     await expect(first).rejects.toThrow(expectedFirstError);
     await expect(second).resolves.toBe("ok");
     expect(events).toEqual(expectedEvents);
-  });
-
-  describe("retry behaviors on 'File changed during read'", () => {
-    /**
-     * Helper: spy on fsPromises.lstat for our target file path.
-     * Returns a real Stats object with a modified ino to trigger
-     * verifyStableReadTarget in @openclaw/fs-safe.
-     * Object.assign + Object.create preserves the Stats prototype.
-     */
-    function setupLstatSpy(targetPath: string, targetCallCount: number): () => number {
-      const origLstat = fsPromises.lstat.bind(fsPromises);
-      let callCount = 0;
-
-      vi.spyOn(fsPromises, "lstat").mockImplementation(async (p, ...args) => {
-        const stat = await origLstat(p, ...args);
-        const pathStr = typeof p === "string" ? p : String(p);
-        if (pathStr === targetPath) {
-          callCount++;
-          if (callCount <= targetCallCount) {
-            // Modify ino: for BigInt ino add 100n, for number ino add 100
-            const modifiedIno = typeof stat.ino === "bigint" ? stat.ino + 100n : stat.ino + 100;
-
-            // Clone stat preserving prototype, override ino
-            return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
-              ino: modifiedIno,
-            });
-          }
-        }
-        return stat;
-      });
-
-      return () => callCount;
-    }
-
-    it("retries on transient File changed during read and succeeds", async () => {
-      await withTempDir({ prefix: "openclaw-json-files-retry-" }, async (base) => {
-        const filePath = path.join(base, "config.json");
-        await fsPromises.writeFile(filePath, '{"ok":true}', "utf8");
-
-        // Only fail lstat once (first call) — retry should succeed on 2nd attempt
-        const getCalls = setupLstatSpy(filePath, 1);
-
-        const result = await readJson<{ ok: boolean }>(filePath);
-        expect(result).toEqual({ ok: true });
-        // Should have at least 2 lstat calls: one failed, one successful
-        expect(getCalls()).toBeGreaterThanOrEqual(2);
-      });
-    });
-
-    it("throws JsonFileReadError after exhausting retries on persistent race", async () => {
-      await withTempDir({ prefix: "openclaw-json-files-exhaust-" }, async (base) => {
-        const filePath = path.join(base, "config.json");
-        await fsPromises.writeFile(filePath, '{"ok":true}', "utf8");
-
-        // Always fail lstat — all 3 retries should exhaust
-        setupLstatSpy(filePath, Infinity);
-
-        await expect(readJson(filePath)).rejects.toThrow(JsonFileReadError);
-      });
-    });
-
-    it("tryReadJson returns null after exhausting retries", async () => {
-      await withTempDir({ prefix: "openclaw-json-files-try-" }, async (base) => {
-        const filePath = path.join(base, "config.json");
-        await fsPromises.writeFile(filePath, '{"ok":true}', "utf8");
-
-        // Always fail lstat — tryReadJson catches and returns null
-        setupLstatSpy(filePath, Infinity);
-
-        const result = await tryReadJson(filePath);
-        expect(result).toBeNull();
-      });
-    });
   });
 });

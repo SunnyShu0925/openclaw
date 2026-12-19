@@ -1,12 +1,15 @@
-/** Structured ClawHub trust details carried in gateway error payloads. */
+import { readNonBlankString } from "@openclaw/normalization-core/string-coerce";
+import { ErrorCodes } from "./gateway-error-codes.js";
+import { asProtocolRecord, isProtocolRecord } from "./protocol-value-normalization.js";
+
+export const CLAWHUB_RISK_ACKNOWLEDGEMENT_REQUIRED = "CLAWHUB_RISK_ACKNOWLEDGEMENT_REQUIRED";
+
 export const ClawHubTrustErrorCodes = {
   SECURITY_UNAVAILABLE: "clawhub_security_unavailable",
-  RISK_ACKNOWLEDGEMENT_REQUIRED: "clawhub_risk_acknowledgement_required",
   DOWNLOAD_BLOCKED: "clawhub_download_blocked",
 } as const;
 
-export type ClawHubTrustErrorCode =
-  (typeof ClawHubTrustErrorCodes)[keyof typeof ClawHubTrustErrorCodes];
+type ClawHubTrustErrorCode = (typeof ClawHubTrustErrorCodes)[keyof typeof ClawHubTrustErrorCodes];
 
 export type ClawHubTrustErrorDetails = {
   clawhubTrustCode?: ClawHubTrustErrorCode;
@@ -14,14 +17,9 @@ export type ClawHubTrustErrorDetails = {
   warning?: string;
 };
 
-function normalizeNonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
-}
-
 export function isClawHubTrustErrorCode(value: unknown): value is ClawHubTrustErrorCode {
   return (
     value === ClawHubTrustErrorCodes.SECURITY_UNAVAILABLE ||
-    value === ClawHubTrustErrorCodes.RISK_ACKNOWLEDGEMENT_REQUIRED ||
     value === ClawHubTrustErrorCodes.DOWNLOAD_BLOCKED
   );
 }
@@ -44,23 +42,30 @@ export function buildClawHubTrustErrorDetails(params: {
 export function readClawHubTrustErrorDetails(
   details: unknown,
 ): ClawHubTrustErrorDetails | undefined {
-  if (!details || typeof details !== "object" || Array.isArray(details)) {
+  if (!isProtocolRecord(details)) {
     return undefined;
   }
-  const raw = details as {
-    clawhubTrustCode?: unknown;
-    version?: unknown;
-    warning?: unknown;
-  };
-  const code = isClawHubTrustErrorCode(raw.clawhubTrustCode) ? raw.clawhubTrustCode : undefined;
-  const version = normalizeNonEmptyString(raw.version);
-  const warning = normalizeNonEmptyString(raw.warning);
-  if (!code && !version && !warning) {
-    return undefined;
-  }
-  return {
-    ...(code ? { clawhubTrustCode: code } : {}),
-    ...(version ? { version } : {}),
-    ...(warning ? { warning } : {}),
-  };
+  return buildClawHubTrustErrorDetails({
+    code: isClawHubTrustErrorCode(details.clawhubTrustCode) ? details.clawhubTrustCode : undefined,
+    version: readNonBlankString(details.version),
+    warning: readNonBlankString(details.warning),
+  });
+}
+
+export type ClawHubRiskAcknowledgementRequiredErrorDetails = {
+  code: typeof CLAWHUB_RISK_ACKNOWLEDGEMENT_REQUIRED;
+  warning: string;
+};
+
+export function readClawHubRiskAcknowledgementRequiredError(
+  error: unknown,
+): ClawHubRiskAcknowledgementRequiredErrorDetails | null {
+  const record = asProtocolRecord(error);
+  const details = asProtocolRecord(record?.details);
+  const warning = typeof details?.warning === "string" ? details.warning.trim() : "";
+  return record?.code === ErrorCodes.INVALID_REQUEST &&
+    details?.code === CLAWHUB_RISK_ACKNOWLEDGEMENT_REQUIRED &&
+    warning
+    ? { code: CLAWHUB_RISK_ACKNOWLEDGEMENT_REQUIRED, warning }
+    : null;
 }

@@ -1,1034 +1,763 @@
-import type { GatewayBrowserClient, GatewayEventFrame, GatewayHelloOk } from "../../api/gateway.ts";
-import type {
-  FastMode,
-  GatewaySessionRow,
-  SessionCompactionCheckpoint,
-  SessionsCompactionBranchResult,
-  SessionsCompactionListResult,
-  SessionsCompactionRestoreResult,
-  SessionsListResult,
-  SessionsPatchResult,
-  SessionWorkspaceGetResult,
-  SessionWorkspaceListResult,
-} from "../../api/types.ts";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import type { SessionCatalogPullRequestSummary } from "../../../../packages/gateway-protocol/src/schema/sessions-catalog.js";
+import { CONTROL_UI_SESSION_PULL_REQUESTS_CHANGED_EVENT } from "../../../../src/gateway/control-ui-contract.js";
+import { registerListener } from "../../../../src/shared/listeners.js";
+import type { SessionsListResult } from "../../api/types.ts";
+import { gatewayPresentationScope } from "../../app/gateway-presentation-scope.ts";
+import { type SelectedAgentSource, watchSelectedAgent } from "../agents/watch-selected-agent.ts";
+import { createGatewayConnectionLifecycle } from "../gateway-connection-lifecycle.ts";
+import { isSessionRunStateActive } from "../session-run-state.ts";
+import type { SessionCreateOutcome } from "./create.ts";
+import { captureBootRoster } from "./session-boot-roster.ts";
+import { createSessionBootSnapshot } from "./session-boot-snapshot.ts";
 import {
-  requestSessionCreate,
-  resolveSessionCreateParams,
-  type SessionCreateParams,
-} from "./create.ts";
-import { scopedAgentListParamsForSession } from "./navigation.ts";
+  createSessionState,
+  type SessionCacheOptions,
+  type SessionCapability,
+  type SessionGateway,
+  type SessionState,
+} from "./session-capability.ts";
+import { createSessionDeletions } from "./session-deletions.ts";
+import { createSessionEventSubscriptionOwner } from "./session-event-subscription.ts";
+import { createSessionGitHubPublication } from "./session-github-publication.ts";
+import { createSessionGroupCatalog } from "./session-group-catalog.ts";
+import { normalizeAgentId, parseAgentSessionKey } from "./session-key.ts";
 import {
-  reconcileSessionChanged,
-  reconcileSessionHistory,
-  type SessionChangedResult,
-  type SessionReconcileOptions,
-} from "./reconcile.ts";
-import {
-  areUiSessionKeysEquivalent,
-  normalizeAgentId,
-  parseAgentSessionKey,
-  resolveUiSelectedGlobalAgentId,
-  uiSessionRowMatchesSelectedChat,
-} from "./session-key.ts";
-export {
-  buildSessionUsageDateParams,
-  requestSessionUsage,
-  requestSessionUsageLogs,
-  requestSessionUsageTimeSeries,
-} from "./usage.ts";
-export type { SessionUsageQuery } from "./usage.ts";
+  agentActivityKeys,
+  isPrimarySessionListQuery,
+  isSessionListInvalidation,
+} from "./session-list-query.ts";
+import { createSessionMutations } from "./session-mutations.ts";
+import { createSessionPermissionProjection } from "./session-permission-projection.ts";
+import { createSessionReconciliation } from "./session-reconciliation.ts";
+import { sessionRetryDelayMs } from "./session-retry.ts";
+import { createSessionRosterRefresh } from "./session-roster-refresh.ts";
+import { sanitizeSessionRow } from "./session-row-reconcile.ts";
+import type { SessionRunTerminal } from "./session-run-terminal.ts";
+import { createSessionScopedOperations } from "./session-scoped-operations.ts";
+import { createSessionThinkingClaims } from "./session-thinking-claims.ts";
 
-export type SessionState = {
-  result: SessionsListResult | null;
-  agentId: string | null;
-  modelOverrides: Readonly<Record<string, string | null>>;
-  loading: boolean;
-  error: string | null;
-  deletedSessions: readonly SessionDeleteTarget[];
-};
-
-export type SessionListOptions = {
-  agentId?: string;
-  activeMinutes?: number;
-  search?: string;
-  offset?: number;
-  limit?: number;
-  includeGlobal?: boolean;
-  includeUnknown?: boolean;
-  configuredAgentsOnly?: boolean;
-  showArchived?: boolean;
-  append?: boolean;
-};
-
-export type SessionRefreshOptions = SessionListOptions & {
-  force?: boolean;
-  // Sidebar startup hydration must not block session creation or drop the open session.
-  backgroundHydrate?: boolean;
-};
-
-export type SessionPatch = {
-  label?: string | null;
-  category?: string | null;
-  model?: string | null;
-  thinkingLevel?: string | null;
-  fastMode?: FastMode | null;
-  verboseLevel?: string | null;
-  reasoningLevel?: string | null;
-  archived?: boolean;
-  pinned?: boolean;
-};
-
-export type SessionDeleteOptions = {
-  agentId?: string;
-  deleteTranscript?: boolean;
-};
-
-export type SessionDeleteTarget = {
-  key: string;
-  agentId?: string;
-};
-
-export type SessionDeleteBatchResult = {
-  deleted: string[];
-  errors: string[];
-};
-
-export type SessionCompactResult = {
-  ok?: boolean;
-  compacted?: boolean;
-  reason?: string;
-  result?: { tokensBefore?: number; tokensAfter?: number };
-};
-
-export type SessionSteerResult = {
-  runId?: string;
-  status?: unknown;
-};
-
-export type SessionResetOptions = {
-  agentId?: string | null;
-};
-
-export type SessionGateway = {
-  readonly snapshot: {
-    client: GatewayBrowserClient | null;
-    connected: boolean;
-    hello: GatewayHelloOk | null;
-    assistantAgentId?: string | null;
-    sessionKey?: string;
-  };
-  subscribe: (listener: (snapshot: SessionGateway["snapshot"]) => void) => () => void;
-  subscribeEvents: (listener: (event: GatewayEventFrame) => void) => () => void;
-};
-
-type SessionRequestClient = Pick<GatewayBrowserClient, "request">;
-
-export type SessionMessageSubscription = {
-  key: string;
-  agentId?: string | null;
-};
-
-export type SessionCapability = {
-  readonly state: SessionState;
-  list: (options?: SessionListOptions) => Promise<SessionsListResult | null>;
-  reconcile: (
-    row: GatewaySessionRow | undefined,
-    defaults?: SessionsListResult["defaults"],
-    options?: SessionReconcileOptions,
-  ) => boolean;
-  reconcileChanged: (payload: unknown, options?: SessionReconcileOptions) => SessionChangedResult;
-  refresh: (options?: SessionRefreshOptions) => Promise<void>;
-  create: (params?: SessionCreateParams) => Promise<string | null>;
-  patch: (
-    key: string,
-    patch: SessionPatch,
-    options?: { agentId?: string },
-  ) => Promise<SessionsPatchResult | null>;
-  setModelOverride: (key: string, value: string | null | undefined) => void;
-  delete: (key: string, options?: SessionDeleteOptions) => Promise<boolean>;
-  deleteMany: (targets: readonly SessionDeleteTarget[]) => Promise<SessionDeleteBatchResult>;
-  reset: (key: string, options?: SessionResetOptions) => Promise<void>;
-  compact: (key: string, options?: { agentId?: string | null }) => Promise<SessionCompactResult>;
-  steer: (
-    key: string,
-    message: string,
-    options?: { agentId?: string | null },
-  ) => Promise<SessionSteerResult>;
-  listFiles: (
-    key: string,
-    options?: { agentId?: string | null; path?: string; search?: string },
-  ) => Promise<SessionWorkspaceListResult | null>;
-  getFile: (
-    key: string,
-    path: string,
-    options?: { agentId?: string | null },
-  ) => Promise<SessionWorkspaceGetResult | null>;
-  subscribeMessages: (
-    key: string,
-    options?: { agentId?: string | null },
-  ) => Promise<SessionMessageSubscription>;
-  unsubscribeMessages: (subscription: SessionMessageSubscription) => Promise<void>;
-  listCheckpoints: (
-    key: string,
-    options?: { agentId?: string | null },
-  ) => Promise<SessionCompactionCheckpoint[]>;
-  branchCheckpoint: (
-    key: string,
-    checkpointId: string,
-    options?: { agentId?: string | null },
-  ) => Promise<SessionsCompactionBranchResult>;
-  restoreCheckpoint: (
-    key: string,
-    checkpointId: string,
-    options?: { agentId?: string | null },
-  ) => Promise<SessionsCompactionRestoreResult>;
-  subscribe: (listener: (state: SessionState) => void) => () => void;
-  dispose: () => void;
-};
-
-export { requestSessionCreate } from "./create.ts";
-export type { SessionCreateParams } from "./create.ts";
+export type { SessionArchivedFilter } from "./navigation.ts";
+export type {
+  SessionCapability,
+  SessionListOptions,
+  SessionListSnapshot,
+  SessionRowObservation,
+  SessionRowTarget,
+  SessionMessageSubscription,
+} from "./session-capability.ts";
+export type { SessionPatch, SessionPatchResult } from "./patch.ts";
+export { DEFAULT_SESSION_LIST_QUERY, SESSIONS_PAGE_DEFAULT_LIMIT } from "./session-requests.ts";
+export { reconcileSessionRunTerminal, type SessionRunTerminal } from "./session-run-terminal.ts";
 export { resolveSessionKey } from "./navigation.ts";
 export {
   compareSessionRowsByUpdatedAt,
   filterSessionRows,
-  getVisibleSessionRows,
+  filterVisibleSessionRows,
   resolveSessionNavigation,
+  sessionMatchesArchivedFilter,
+  sessionMatchesVisibleSessionScope,
   scopedAgentIdForSession,
   scopedAgentListParamsForRefreshTarget,
   scopedAgentListParamsForSession,
   scopedAgentParamsForSession,
-  searchForSession,
   visibleSessionMatches,
 } from "./navigation.ts";
-export { reconcileSessionHistory } from "./reconcile.ts";
-export type { SessionChangedResult, SessionReconcileOptions } from "./reconcile.ts";
 export type {
-  SessionNavigation,
-  SessionNavigationInput,
   SessionRefreshTarget,
   SessionScopeHost,
   SessionScopeHostWithKey,
 } from "./navigation.ts";
 
-const SESSION_LIST_PARAMS = {
-  includeGlobal: true,
-  includeUnknown: true,
-  configuredAgentsOnly: true,
-} as const;
-
-function buildSessionRequestParams(
-  key: string,
-  agentId?: string | null,
-): { key: string; agentId?: string } {
-  const normalizedKey = key.trim();
-  const normalizedAgentId = agentId?.trim();
-  return {
-    key: normalizedKey,
-    ...(normalizedAgentId ? { agentId: normalizedAgentId } : {}),
-  };
-}
-
-function buildSessionListParams(options: SessionListOptions = {}): Record<string, unknown> {
-  const params: Record<string, unknown> = {
-    ...SESSION_LIST_PARAMS,
-  };
-  if (options.limit === undefined) {
-    params.limit = 50;
-  } else if (options.limit > 0) {
-    params.limit = Math.floor(options.limit);
-  }
-  if (options.includeGlobal !== undefined) {
-    params.includeGlobal = options.includeGlobal;
-  }
-  if (options.includeUnknown !== undefined) {
-    params.includeUnknown = options.includeUnknown;
-  }
-  if (options.configuredAgentsOnly !== undefined) {
-    params.configuredAgentsOnly = options.configuredAgentsOnly;
-  }
-  if (options.showArchived === true) {
-    params.archived = true;
-  }
-  const activeMinutes =
-    options.showArchived === true
-      ? 0
-      : typeof options.activeMinutes === "number" && options.activeMinutes > 0
-        ? Math.floor(options.activeMinutes)
-        : 0;
-  if (activeMinutes > 0) {
-    params.activeMinutes = activeMinutes;
-  }
-  const agentId = options.agentId?.trim();
-  const search = options.search?.trim();
-  if (agentId) {
-    params.agentId = agentId;
-  }
-  if (search) {
-    params.search = search;
-  }
-  if (typeof options.offset === "number" && options.offset > 0) {
-    params.offset = Math.floor(options.offset);
-  }
-  return params;
-}
-
-export async function requestSessionList(
-  client: SessionRequestClient,
-  options: SessionListOptions = {},
-): Promise<SessionsListResult | null> {
-  const result = await client.request<SessionsListResult | undefined>(
-    "sessions.list",
-    buildSessionListParams(options),
-  );
-  return result ?? null;
-}
-
-export function requestSessionPatch(
-  client: SessionRequestClient,
-  key: string,
-  patch: SessionPatch,
-  options: { agentId?: string | null } = {},
-): Promise<SessionsPatchResult> {
-  return client.request<SessionsPatchResult>("sessions.patch", {
-    ...buildSessionRequestParams(key, options.agentId),
-    ...patch,
-  });
-}
-
-export function requestSessionDelete(
-  client: SessionRequestClient,
-  key: string,
-  options: SessionDeleteOptions = {},
-): Promise<{ deleted?: boolean }> {
-  return client.request<{ deleted?: boolean }>("sessions.delete", {
-    ...buildSessionRequestParams(key, options.agentId),
-    deleteTranscript: options.deleteTranscript ?? true,
-  });
-}
-
-export function requestSessionReset(
-  client: SessionRequestClient,
-  key: string,
-  options: SessionResetOptions = {},
-): Promise<void> {
-  return client
-    .request("sessions.reset", {
-      ...buildSessionRequestParams(key, options.agentId),
-    })
-    .then(() => undefined);
-}
-
-export function requestSessionCompact(
-  client: SessionRequestClient,
-  key: string,
-  options: { agentId?: string | null } = {},
-): Promise<SessionCompactResult> {
-  return client.request<SessionCompactResult>("sessions.compact", {
-    ...buildSessionRequestParams(key, options.agentId),
-  });
-}
-
-export function requestSessionSteer(
-  client: SessionRequestClient,
-  key: string,
-  message: string,
-  options: { agentId?: string | null } = {},
-): Promise<SessionSteerResult> {
-  return client.request<SessionSteerResult>("sessions.steer", {
-    ...buildSessionRequestParams(key, options.agentId),
-    message,
-  });
-}
-
-export function requestSessionFilesList(
-  client: SessionRequestClient,
-  key: string,
-  options: { agentId?: string | null; path?: string; search?: string } = {},
-): Promise<SessionWorkspaceListResult | null> {
-  return client.request<SessionWorkspaceListResult | null>("sessions.files.list", {
-    sessionKey: key,
-    path: options.path ?? "",
-    search: options.search ?? "",
-    ...(options.agentId?.trim() ? { agentId: options.agentId.trim() } : {}),
-  });
-}
-
-export function requestSessionFile(
-  client: SessionRequestClient,
-  key: string,
-  path: string,
-  options: { agentId?: string | null } = {},
-): Promise<SessionWorkspaceGetResult | null> {
-  return client.request<SessionWorkspaceGetResult | null>("sessions.files.get", {
-    sessionKey: key,
-    path,
-    ...(options.agentId?.trim() ? { agentId: options.agentId.trim() } : {}),
-  });
-}
-
-export function subscribeSessionGateway(client: SessionRequestClient): Promise<void> {
-  return client.request("sessions.subscribe", {}).then(() => undefined);
-}
-
-export async function subscribeSessionMessages(
-  client: SessionRequestClient,
-  key: string,
-  options: { agentId?: string | null } = {},
-): Promise<SessionMessageSubscription> {
-  const result = await client.request("sessions.messages.subscribe", {
-    ...buildSessionRequestParams(key, options.agentId),
-  });
-  const subscribedKey =
-    result && typeof result === "object" && typeof (result as { key?: unknown }).key === "string"
-      ? (result as { key: string }).key.trim()
-      : "";
-  return {
-    key: subscribedKey || key.trim(),
-    agentId: options.agentId?.trim() || null,
-  };
-}
-
-export function unsubscribeSessionMessages(
-  client: SessionRequestClient,
-  subscription: SessionMessageSubscription,
-): Promise<void> {
-  return client
-    .request(
-      "sessions.messages.unsubscribe",
-      buildSessionRequestParams(subscription.key, subscription.agentId),
-    )
-    .then(() => undefined);
-}
-
-export async function listSessionCheckpoints(
-  client: SessionRequestClient,
-  key: string,
-  options: { agentId?: string | null } = {},
-): Promise<SessionsCompactionListResult> {
-  return client.request<SessionsCompactionListResult>(
-    "sessions.compaction.list",
-    buildSessionRequestParams(key, options.agentId),
-  );
-}
-
-export function branchSessionCheckpoint(
-  client: SessionRequestClient,
-  key: string,
-  checkpointId: string,
-  options: { agentId?: string | null } = {},
-): Promise<SessionsCompactionBranchResult> {
-  return client.request<SessionsCompactionBranchResult>("sessions.compaction.branch", {
-    ...buildSessionRequestParams(key, options.agentId),
-    checkpointId,
-  });
-}
-
-export function restoreSessionCheckpoint(
-  client: SessionRequestClient,
-  key: string,
-  checkpointId: string,
-  options: { agentId?: string | null } = {},
-): Promise<SessionsCompactionRestoreResult> {
-  return client.request<SessionsCompactionRestoreResult>("sessions.compaction.restore", {
-    ...buildSessionRequestParams(key, options.agentId),
-    checkpointId,
-  });
-}
-
-function appendSessionResults(
-  previous: SessionsListResult,
-  page: SessionsListResult,
-): SessionsListResult {
-  const seen = new Set<string>();
-  const sessions = [...previous.sessions, ...page.sessions].filter((row) => {
-    if (!row.key || seen.has(row.key)) {
-      return false;
+export function createSessionCapability(
+  gateway: SessionGateway,
+  agentSelection: SelectedAgentSource,
+  cacheOptions: SessionCacheOptions = {},
+): SessionCapability {
+  let state = createSessionState(cacheOptions.bootRecord);
+  let presentation: SessionCapability["presentation"] = { result: null, agentId: null };
+  let reconnectListRevision: number | null = null;
+  let presentationProfileId =
+    gateway.snapshot.phase === "connected"
+      ? (gateway.snapshot.selfUser?.id.trim() ?? null)
+      : cacheOptions.bootRecord?.profileId;
+  const retirePresentation = () => {
+    if (presentation.result || state.result || reconnectListRevision !== null) {
+      reconnectListRevision = canonicalListRevision + 1;
     }
-    seen.add(row.key);
-    return true;
+    presentation = { result: null, agentId: null };
+  };
+  const cacheLifecycle = createSessionBootSnapshot(gateway, agentSelection, cacheOptions, {
+    readState: () => state,
+    publish: (next) => {
+      roster.retireWarmLists();
+      retirePresentation();
+      if (next.resultCached) {
+        presentation = {
+          result: next.result,
+          agentId: next.agentId,
+          resultCached: true,
+          profileId: presentationProfileId,
+        };
+      }
+      publish(next);
+    },
   });
-  const totalCount = page.totalCount ?? previous.totalCount;
-  const hasMore =
-    page.hasMore ??
-    (typeof totalCount === "number" && Number.isFinite(totalCount)
-      ? sessions.length < totalCount
-      : false);
-  return {
-    ...page,
-    count: sessions.length,
-    totalCount,
-    hasMore,
-    nextOffset: page.nextOffset ?? (hasMore ? sessions.length : null),
-    sessions,
+
+  const connection = createGatewayConnectionLifecycle(gateway.snapshot);
+  let presentationKey = gatewayPresentationScope(gateway).key;
+  const background = async (key: string | object, task: () => Promise<unknown>): Promise<void> => {
+    const scope = connection.capture();
+    const run = async () => {
+      if (scope && connection.isCurrent(scope) && gateway.snapshot.client === scope.client) {
+        await task();
+      }
+    };
+    await (cacheOptions.connectionBootstrap?.run(key, run, { background: true }) ?? run());
   };
-}
-
-function isSessionEvent(event: GatewayEventFrame): boolean {
-  return event.event === "sessions.changed";
-}
-
-function canReconcileSessionEvent(options: SessionListOptions): boolean {
-  return (
-    options.activeMinutes === undefined &&
-    options.search === undefined &&
-    options.offset === undefined &&
-    options.limit === undefined &&
-    options.includeGlobal !== false &&
-    options.includeUnknown !== false &&
-    options.configuredAgentsOnly !== true
-  );
-}
-
-export function createSessionCapability(gateway: SessionGateway): SessionCapability {
-  let state: SessionState = {
-    result: null,
-    agentId: null,
-    modelOverrides: {},
-    loading: false,
-    error: null,
-    deletedSessions: [],
-  };
-  let inFlight: Promise<void> | null = null;
-  let queuedRefresh: SessionRefreshOptions | null = null;
-  let disposed = false;
-  let subscribedClient: GatewayBrowserClient | null = null;
-  let lastListOptions: SessionListOptions = {};
+  const githubPublication = createSessionGitHubPublication({
+    connection,
+    snapshot: () => gateway.snapshot,
+    deletionState: (row) => deletions.deletionState(row.key, row.agentId, row.sessionId),
+  });
+  const pullRequestSummaries = new Map<string, SessionCatalogPullRequestSummary>();
+  const pullRequestEpochs = new Map<string, object>();
   const listeners = new Set<(next: SessionState) => void>();
+  const createdListeners = new Set<(key: string) => void>();
+  const thinkingClaims = createSessionThinkingClaims(gateway, () => roster.requestRevision);
+  let publicationRevision = 0;
+  let canonicalListRevision = 0;
+  let canonicalListScopeKey: number | undefined;
+  let hydratedClient: SessionGateway["snapshot"]["client"] = null;
+  let hydratedSelfUserId: string | null = null;
+  let connectionClient = gateway.snapshot.client;
+  let sessionEventSubscriptionError: string | null = null;
+  let publishedErrorSource: "session-observer" | "operation" | "list" | null = null;
 
-  const requestList = async (
-    options: SessionListOptions = {},
-  ): Promise<SessionsListResult | null> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return null;
-    }
-    const result = await requestSessionList(client, options);
-    return disposed || gateway.snapshot.client !== client ? null : (result ?? null);
-  };
-
-  const publish = (next: SessionState) => {
-    state = next;
+  const notifySubscribers = () => {
+    publicationRevision += 1;
     for (const listener of listeners) {
       listener(state);
     }
   };
 
-  const setModelOverride = (key: string, value: string | null | undefined) => {
-    const normalizedKey = key.trim();
-    if (!normalizedKey) {
-      return;
+  const publish = (next: SessionState, errorSource?: "session-observer" | "operation" | "list") => {
+    if (next.error === null) {
+      publishedErrorSource = null;
+    } else if (errorSource || next.error !== state.error) {
+      publishedErrorSource = errorSource ?? "operation";
     }
-    const modelOverrides = { ...state.modelOverrides };
-    if (value === undefined) {
-      if (!Object.hasOwn(state.modelOverrides, normalizedKey)) {
-        return;
+    roster.observations.bindOwner(next.result, next.agentId);
+    state = next;
+    if (reconnectListRevision === null || canonicalListRevision >= reconnectListRevision) {
+      presentation = {
+        result: next.result,
+        agentId: next.agentId,
+        resultCached: next.resultCached,
+        profileId: presentationProfileId,
+      };
+      if (!next.resultCached) {
+        reconnectListRevision = null;
       }
-      delete modelOverrides[normalizedKey];
-    } else {
-      const normalizedValue = value === null ? null : value.trim();
-      if (
-        modelOverrides[normalizedKey] === normalizedValue &&
-        Object.hasOwn(modelOverrides, normalizedKey)
-      ) {
-        return;
-      }
-      modelOverrides[normalizedKey] = normalizedValue;
     }
-    publish({ ...state, modelOverrides });
+    githubPublication.observeRows(next.result?.sessions ?? [], next.agentId);
+    notifySubscribers();
   };
 
-  const load = async (options: SessionRefreshOptions) => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return;
-    }
-    const { append = false, force: _force, backgroundHydrate = false, ...requestOptions } = options;
-    lastListOptions = requestOptions;
-    if (!backgroundHydrate) {
-      publish({ ...state, loading: true, error: null, deletedSessions: [] });
-    }
-    try {
-      const result = await requestList(requestOptions);
-      if (disposed || gateway.snapshot.client !== client) {
-        return;
-      }
-      let nextResult =
-        result && append && requestOptions.offset && state.result
-          ? appendSessionResults(state.result, result)
-          : result;
-      if (backgroundHydrate && nextResult) {
-        const currentKey = gateway.snapshot.sessionKey?.trim();
-        if (currentKey) {
-          const currentAgentId = normalizeAgentId(
-            parseAgentSessionKey(currentKey)?.agentId ??
-              resolveUiSelectedGlobalAgentId(gateway.snapshot),
-          );
-          const previousCurrentRow =
-            state.result?.sessions.find((row) => areUiSessionKeysEquivalent(row.key, currentKey)) ??
-            (state.agentId === currentAgentId
-              ? state.result?.sessions.find((row) =>
-                  uiSessionRowMatchesSelectedChat(gateway.snapshot, row.key, currentKey),
-                )
-              : undefined);
-          if (
-            previousCurrentRow &&
-            !nextResult.sessions.some((row) =>
-              uiSessionRowMatchesSelectedChat(gateway.snapshot, row.key, currentKey),
-            )
-          ) {
-            const sessions = [...nextResult.sessions, previousCurrentRow];
-            nextResult = { ...nextResult, count: sessions.length, sessions };
+  const retirePullRequestSummary = (key: string) => {
+    const normalizedKey = key.trim();
+    pullRequestEpochs.delete(normalizedKey);
+    pullRequestSummaries.delete(normalizedKey);
+  };
+
+  const decorateRows = (
+    result: SessionsListResult | null,
+    owner = roster.primaryList(),
+  ): SessionsListResult | null => {
+    const projected = permissions.apply(
+      result,
+      roster.observations.rowRevision,
+      owner.scope.agentId,
+    );
+    let decorated = deletions.apply(mutations.applyRows(projected, owner.scope.agentId), owner);
+    if (decorated?.agentActivity) {
+      const previous = decorated.activityExclusions;
+      const excluded = new Map<string, "hidden" | "removed">();
+      for (const item of decorated.agentActivity) {
+        const { agentId } = item;
+        for (const key of agentActivityKeys(item)) {
+          if (!key || excluded.has(key)) {
+            continue;
+          }
+          const involvement = owner.scope.involvingMe && mutations.pendingInvolvement(key, agentId);
+          if (involvement ? involvement.next : previous?.get(key) === "hidden") {
+            excluded.set(key, "hidden");
+          } else if (deletions.deletionState(key, agentId) || mutations.archiveVisibility(key)) {
+            excluded.set(key, "removed");
           }
         }
       }
-      publish({
-        result: nextResult,
-        agentId: requestOptions.agentId?.trim() ? normalizeAgentId(requestOptions.agentId) : null,
-        modelOverrides: state.modelOverrides,
-        loading: backgroundHydrate ? state.loading : false,
-        error: null,
-        deletedSessions: [],
-      });
-    } catch (error) {
-      if (!disposed && gateway.snapshot.client === client) {
-        publish({
-          ...state,
-          loading: backgroundHydrate ? state.loading : false,
-          error: String(error),
-          deletedSessions: [],
+      if (
+        (previous?.size ?? 0) !== excluded.size ||
+        ![...excluded].every(([key, reason]) => previous?.get(key) === reason)
+      ) {
+        decorated = { ...decorated, activityExclusions: excluded };
+      }
+    }
+    roster.observations.inherit(decorated, result);
+    return decorated;
+  };
+
+  const sessionEventSubscription = createSessionEventSubscriptionOwner({
+    isCurrent: connection.isCurrent,
+    retryDelayMs: sessionRetryDelayMs,
+    onError: (scope, error) => {
+      if (!connection.isCurrent(scope)) {
+        return;
+      }
+      const previousError = sessionEventSubscriptionError;
+      sessionEventSubscriptionError = error;
+      if (error !== null) {
+        roster.retireWarmLists();
+        roster.observations.descriptions.clear();
+      }
+      const observerOwnsVisibleError = publishedErrorSource === "session-observer";
+      if (error !== null && (state.error === null || observerOwnsVisibleError)) {
+        publish({ ...state, error }, "session-observer");
+      } else if (error === null && observerOwnsVisibleError) {
+        publish({ ...state, error: null });
+      } else if (previousError !== error) {
+        notifySubscribers();
+      }
+      if (previousError !== null && error === null) {
+        githubPublication.invalidate();
+        void roster.refreshAutomatic({
+          ...roster.lastOptions(),
+          backgroundHydrate: true,
+          force: true,
+        });
+        roster.invalidateManagedLists();
+      }
+    },
+  });
+
+  const permissions = createSessionPermissionProjection(gateway, () => roster);
+
+  const roster = createSessionRosterRefresh({
+    initialRosterVisible: cacheOptions.initialRosterVisible,
+    background,
+    connection,
+    snapshot: () => gateway.snapshot,
+    readState: () => state,
+    publish,
+    onWarmListsRetired: (agentIds) => {
+      const selectedId = agentSelection.state.selectedId;
+      if (!presentation.result && selectedId && agentIds.has(normalizeAgentId(selectedId))) {
+        notifySubscribers();
+      }
+    },
+    observerError: () => sessionEventSubscriptionError,
+    decorate: decorateRows,
+    reconcileList: (result, revision, agentId, archived = false) => {
+      const admitted = deletions.reconcileList(
+        result ? { ...result, sessions: result.sessions.map(sanitizeSessionRow) } : result,
+        revision,
+        agentId,
+      );
+      roster.observations.observeReadRows(admitted?.sessions ?? [], revision, agentId, archived);
+      for (const row of admitted?.sessions ?? []) {
+        mutations.observeArchiveRead(row);
+      }
+      const projected = permissions.reconcileList(admitted, revision, agentId);
+      roster.observations.inherit(projected, admitted);
+      for (const row of admitted?.sessions ?? []) {
+        mutations.observePendingFields(row, agentId);
+      }
+      return projected;
+    },
+    onCanonicalList(result, requestRevision, agentId, observed) {
+      githubPublication.observeRows(observed?.sessions ?? result?.sessions ?? [], agentId);
+      mutations.settlePrepared(result);
+      for (const row of observed?.sessions ?? []) {
+        thinkingClaims.settle(row, requestRevision, agentId);
+      }
+      canonicalListRevision += 1;
+      canonicalListScopeKey = gatewayPresentationScope(gateway).key;
+    },
+  });
+
+  const groups = createSessionGroupCatalog({
+    connection,
+    notify: notifySubscribers,
+    snapshot: () => gateway.snapshot,
+    readState: () => state,
+    publish,
+    refreshRows: () => roster.refresh({ ...roster.lastOptions(), force: true }),
+    retryDelayMs: sessionRetryDelayMs,
+  });
+
+  const notifyCreated = (key: string, entry?: SessionCreateOutcome["entry"], agentId?: string) => {
+    roster.retireWarmLists();
+    thinkingClaims.recordCreated(key, entry, agentId);
+    for (const listener of createdListeners) {
+      listener(key);
+    }
+  };
+
+  const publishMutation: typeof publish = (next, errorSource) => {
+    roster.retireWarmLists();
+    roster.observations.descriptions.clear();
+    publish(next, errorSource);
+  };
+
+  const publishedRow: typeof roster.observations.publishedRow = (matches) =>
+    roster.observations.publishedRow(matches) ??
+    presentation.result?.sessions.find((row) => matches(row, presentation.agentId));
+  const redecorateLists = () => {
+    const result = deletions.applyRetained(
+      mutations.applyRows(presentation.result, presentation.agentId),
+      presentation.agentId,
+    );
+    roster.redecorateLists();
+    if (result !== presentation.result) {
+      presentation = { ...presentation, result };
+      notifySubscribers();
+    }
+  };
+  const mutations = createSessionMutations({
+    connection,
+    defer: (intent) => gateway.defer?.(intent) ?? false,
+    snapshot: () => gateway.snapshot,
+    findRow: (matches) => {
+      const row = publishedRow(matches);
+      return row ? roster.observations.projectFields(row) : undefined;
+    },
+    readState: () => state,
+    publish: publishMutation,
+    copyRow: roster.observations.copyRow,
+    stageManagedResults: roster.observations.stageManagedResults,
+    reconcileMutation: roster.reconcileMutation,
+    publishedRow: (key) => roster.observations.publishedRow((row) => row.key === key),
+    archiveFields: roster.observations,
+    readRevision: () => roster.requestRevision,
+    redecorateLists,
+    notifyPendingChange: notifySubscribers,
+    notifyCreated,
+    clearThink: thinkingClaims.clear,
+    suspendThink: thinkingClaims.suspend,
+    claimPermissionProjection: permissions.claim,
+    capturePatchFields: (target) => capturePatchFields(target),
+    retirePullRequestSummary,
+  });
+
+  const deletions = createSessionDeletions({
+    connection,
+    patchNow: mutations.patchNow,
+    defer: (intent) => gateway.defer?.(intent) ?? false,
+    snapshot: () => gateway.snapshot,
+    requestRevision: () => roster.requestRevision,
+    readState: () => state,
+    publish: publishMutation,
+    publishedRow,
+    redecorateLists,
+    invalidateLists: roster.scheduleEvent,
+    reconcileMutation: roster.reconcileMutation,
+    reconcilePreviousConnection: mutations.reconcileConfirmedPreviousConnection,
+    retire: mutations.retireDeletedSession,
+  });
+
+  const { dispose, retireConnection, ...operations } = createSessionScopedOperations({
+    connection,
+    gateway,
+    reconcileMutation: roster.reconcileMutation,
+  });
+
+  const capturePullRequestEpoch = (key: string): object => {
+    const epoch = {};
+    pullRequestEpochs.set(key.trim(), epoch);
+    return epoch;
+  };
+
+  const { reconcile, captureReconcile, capturePatchFields, reconcileChangedEvent, observeRow } =
+    createSessionReconciliation({
+      readState: () => state,
+      publish,
+      connection,
+      snapshot: () => gateway.snapshot,
+      permissions,
+      mutations,
+      thinkingClaims,
+      decorate: decorateRows,
+      deletions,
+      githubPublication,
+      roster,
+    });
+
+  const publishReconciledState = (next: SessionState) => {
+    const source = publishedErrorSource ?? "session-observer";
+    const error = source === "session-observer" ? sessionEventSubscriptionError : state.error;
+    publish({ ...next, error }, source);
+  };
+
+  const reconcileRunTerminal = (terminal: SessionRunTerminal): boolean => {
+    const captured = roster.captureReconciliation();
+    if (captured.scope && !connection.isCurrent(captured.scope)) {
+      return false;
+    }
+    for (const key of terminal.sessionKeys) {
+      if (key.trim()) {
+        roster.invalidateManagedLists(parseAgentSessionKey(key)?.agentId ?? terminal.agentId, {
+          key,
         });
       }
     }
-  };
-
-  const drainRefreshQueue = async (options: SessionRefreshOptions) => {
-    let next: SessionRefreshOptions | null = options;
-    while (next) {
-      await load(next);
-      next = queuedRefresh;
-      queuedRefresh = null;
+    const previous = state.result;
+    const { result, changed, notify } = roster.observations.stageRunTerminal(terminal, captured);
+    if (result !== previous) {
+      publishReconciledState({ ...state, result });
     }
-  };
-
-  const refresh = (options: SessionRefreshOptions = {}) => {
-    if (!gateway.snapshot.connected || !gateway.snapshot.client || disposed) {
-      return Promise.resolve();
+    notify();
+    if (terminal.runId && !isSessionRunStateActive(terminal)) {
+      cacheOptions.connectionBootstrap?.completeReply(terminal.sessionKeys, terminal.runId);
     }
-    if (inFlight) {
-      queuedRefresh = options;
-      return inFlight;
-    }
-    const hasListOverrides = Object.entries(options).some(
-      ([key, value]) => key !== "force" && key !== "backgroundHydrate" && value !== undefined,
-    );
-    if (state.result && !options.force && !hasListOverrides) {
-      return Promise.resolve();
-    }
-    const request = drainRefreshQueue(options).finally(() => {
-      inFlight = null;
-    });
-    inFlight = request;
-    return request;
-  };
-
-  const create = async (params: SessionCreateParams = {}) => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || state.loading || disposed) {
-      return null;
-    }
-    try {
-      const { currentSessionKey, ...requestParams } = params;
-      const key = await requestSessionCreate(client, {
-        ...requestParams,
-        ...resolveSessionCreateParams(currentSessionKey, params.agentId),
-      });
-      if (disposed || gateway.snapshot.client !== client) {
-        return null;
-      }
-      await refresh({ agentId: params.agentId, force: true });
-      return key;
-    } catch (error) {
-      publish({ ...state, error: String(error) });
-      return null;
-    }
-  };
-
-  const patch = async (
-    key: string,
-    patchParams: SessionPatch,
-    options: { agentId?: string } = {},
-  ): Promise<SessionsPatchResult | null> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return null;
-    }
-    const hasModelPatch = Object.hasOwn(patchParams, "model");
-    const previousModelOverride = state.modelOverrides[key.trim()];
-    if (hasModelPatch) {
-      setModelOverride(key, patchParams.model);
-    }
-    try {
-      const result = await requestSessionPatch(client, key, patchParams, options);
-      if (disposed || gateway.snapshot.client !== client) {
-        if (hasModelPatch) {
-          setModelOverride(key, previousModelOverride);
-        }
-        return null;
-      }
-      await refresh({ agentId: options.agentId, force: true });
-      if (hasModelPatch) {
-        setModelOverride(key, patchParams.model);
-      }
-      return result;
-    } catch (error) {
-      if (hasModelPatch) {
-        setModelOverride(key, previousModelOverride);
-      }
-      publish({ ...state, error: String(error) });
-      throw error;
-    }
-  };
-
-  const reconcile = (
-    row: GatewaySessionRow | undefined,
-    defaults?: SessionsListResult["defaults"],
-    options?: SessionReconcileOptions,
-  ): boolean => {
-    const result = reconcileSessionHistory(state.result, row, defaults, options);
-    if (result === state.result) {
-      return false;
-    }
-    publish({
-      ...state,
-      result,
-      agentId: options?.resultAgentId?.trim()
-        ? normalizeAgentId(options.resultAgentId)
-        : state.agentId,
-    });
-    return true;
-  };
-
-  const reconcileChanged = (
-    payload: unknown,
-    options?: SessionReconcileOptions,
-  ): SessionChangedResult => {
-    const reconciled = reconcileSessionChanged(state.result, payload, options);
-    if (reconciled.applied && (reconciled.result !== state.result || reconciled.deletedKey)) {
-      publish({
-        ...state,
-        result: reconciled.result,
-        agentId: options?.resultAgentId?.trim()
-          ? normalizeAgentId(options.resultAgentId)
-          : state.agentId,
-        error: null,
-        deletedSessions: reconciled.deletedKey
-          ? [{ key: reconciled.deletedKey, agentId: reconciled.agentId ?? undefined }]
-          : [],
-      });
-    }
-    return reconciled;
-  };
-
-  const remove = async (key: string, options: SessionDeleteOptions = {}): Promise<boolean> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return false;
-    }
-    try {
-      await requestSessionDelete(client, key, options);
-      if (disposed || gateway.snapshot.client !== client) {
-        return false;
-      }
-      publish({ ...state, deletedSessions: [{ key, agentId: options.agentId }] });
-      setModelOverride(key, undefined);
-      await refresh({ agentId: options.agentId, force: true });
-      return true;
-    } catch (error) {
-      publish({ ...state, error: String(error) });
-      throw error;
-    }
-  };
-
-  const removeMany = async (
-    targets: readonly SessionDeleteTarget[],
-  ): Promise<SessionDeleteBatchResult> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed || targets.length === 0) {
-      return { deleted: [], errors: [] };
-    }
-    const deleted: string[] = [];
-    const errors: string[] = [];
-    for (const target of targets) {
-      if (disposed || gateway.snapshot.client !== client) {
-        break;
-      }
-      try {
-        await requestSessionDelete(client, target.key, target);
-        if (disposed || gateway.snapshot.client !== client) {
-          break;
-        }
-        deleted.push(target.key);
-      } catch (error) {
-        errors.push(String(error));
-      }
-    }
-    if (deleted.length > 0 && !disposed && gateway.snapshot.client === client) {
-      publish({
-        ...state,
-        deletedSessions: targets.filter((target) => deleted.includes(target.key)),
-      });
-      for (const key of deleted) {
-        setModelOverride(key, undefined);
-      }
-      await refresh({ force: true });
-    }
-    return { deleted, errors };
-  };
-
-  const reset = async (key: string, options: SessionResetOptions = {}): Promise<void> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return;
-    }
-    try {
-      await requestSessionReset(client, key, options);
-    } catch (error) {
-      publish({ ...state, error: String(error) });
-      throw error;
-    }
-  };
-
-  const compact = async (
-    key: string,
-    options: { agentId?: string | null } = {},
-  ): Promise<SessionCompactResult> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      throw new Error("Session compaction requires an active Gateway connection");
-    }
-    const result = await requestSessionCompact(client, key, options);
-    if (disposed || gateway.snapshot.client !== client) {
-      throw new Error("Session compaction completed on a replaced Gateway client");
-    }
-    return result;
-  };
-
-  const steer = async (
-    key: string,
-    message: string,
-    options: { agentId?: string | null } = {},
-  ): Promise<SessionSteerResult> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      throw new Error("Session steering requires an active Gateway connection");
-    }
-    const result = await requestSessionSteer(client, key, message, options);
-    if (disposed || gateway.snapshot.client !== client) {
-      throw new Error("Session steering completed on a replaced Gateway client");
-    }
-    return result;
-  };
-
-  const listFiles = async (
-    key: string,
-    options: { agentId?: string | null; path?: string; search?: string } = {},
-  ): Promise<SessionWorkspaceListResult | null> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return null;
-    }
-    const result = await requestSessionFilesList(client, key, options);
-    return disposed || gateway.snapshot.client !== client ? null : result;
-  };
-
-  const getFile = async (
-    key: string,
-    path: string,
-    options: { agentId?: string | null } = {},
-  ): Promise<SessionWorkspaceGetResult | null> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return null;
-    }
-    const result = await requestSessionFile(client, key, path, options);
-    return disposed || gateway.snapshot.client !== client ? null : result;
-  };
-
-  const subscribeMessages = async (
-    key: string,
-    options: { agentId?: string | null } = {},
-  ): Promise<SessionMessageSubscription> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      throw new Error("Session message subscription requires an active Gateway connection");
-    }
-    const subscription = await subscribeSessionMessages(client, key, options);
-    if (disposed || gateway.snapshot.client !== client) {
-      throw new Error("Session message subscription completed on a replaced Gateway client");
-    }
-    return subscription;
-  };
-
-  const unsubscribeMessages = async (subscription: SessionMessageSubscription) => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return;
-    }
-    await unsubscribeSessionMessages(client, subscription);
-  };
-
-  const listCheckpoints = async (
-    key: string,
-    options: { agentId?: string | null } = {},
-  ): Promise<SessionCompactionCheckpoint[]> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      return [];
-    }
-    const result = await listSessionCheckpoints(client, key, options);
-    return disposed || gateway.snapshot.client !== client ? [] : (result.checkpoints ?? []);
-  };
-
-  const branchCheckpoint = async (
-    key: string,
-    checkpointId: string,
-    options: { agentId?: string | null } = {},
-  ): Promise<SessionsCompactionBranchResult> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      throw new Error("Session checkpoint operation requires an active Gateway connection");
-    }
-    const result = await branchSessionCheckpoint(client, key, checkpointId, options);
-    if (disposed || gateway.snapshot.client !== client) {
-      throw new Error("Session checkpoint operation completed on a replaced Gateway client");
-    }
-    await refresh({
-      agentId: options.agentId ?? state.agentId ?? undefined,
-      force: true,
-    });
-    return result;
-  };
-
-  const restoreCheckpoint = async (
-    key: string,
-    checkpointId: string,
-    options: { agentId?: string | null } = {},
-  ): Promise<SessionsCompactionRestoreResult> => {
-    const client = gateway.snapshot.client;
-    if (!client || !gateway.snapshot.connected || disposed) {
-      throw new Error("Session checkpoint operation requires an active Gateway connection");
-    }
-    const result = await restoreSessionCheckpoint(client, key, checkpointId, options);
-    if (disposed || gateway.snapshot.client !== client) {
-      throw new Error("Session checkpoint operation completed on a replaced Gateway client");
-    }
-    await refresh({
-      agentId: options.agentId ?? state.agentId ?? undefined,
-      force: true,
-    });
-    return result;
+    return changed;
   };
 
   const stopGateway = gateway.subscribe((next) => {
-    if (!next.connected || !next.client) {
-      subscribedClient = null;
+    const previousClient = connectionClient;
+    const connected = next.phase === "connected";
+    const presentationScope = gatewayPresentationScope(gateway);
+    const selfUserId = presentationScope.displayUser?.id.trim() || null;
+    const samePresentationScope = presentationKey === presentationScope.key;
+    const retainDeferredIntents =
+      samePresentationScope && Boolean(next.deferredIntentCount || next.deferredIntentDraining);
+    const identityChanged =
+      (previousClient !== null && previousClient !== next.client) || !samePresentationScope;
+    presentationKey = presentationScope.key;
+    const wasConnected = connection.capture() !== null;
+    const transportChanged = connection.transition(next);
+    if (identityChanged && !transportChanged) {
+      connection.invalidate();
+    }
+    const connectionChanged = transportChanged || identityChanged;
+    if (connected && next.selfUser !== undefined) {
+      if (presentationProfileId !== undefined && presentationProfileId !== selfUserId) {
+        roster.retireWarmLists();
+        retirePresentation();
+        notifySubscribers();
+      }
+      presentationProfileId = selfUserId;
+    } else if (!connected && !next.client) {
+      retirePresentation();
+    } else if (!connected && presentation.result && reconnectListRevision === null) {
+      reconnectListRevision = canonicalListRevision + 1;
+    }
+    roster.observeGateway(next, connectionChanged);
+    cacheLifecycle.synchronize(next);
+    connectionClient = next.client;
+    githubPublication.observeRows([]);
+    if (connectionChanged) {
+      if (identityChanged) {
+        deletions.retireConnection(retainDeferredIntents);
+      }
+      const hadPullRequestSummaries = pullRequestSummaries.size > 0;
+      const hadSubscriptionError = sessionEventSubscriptionError !== null;
+      thinkingClaims.reset();
+      permissions.clear();
+      roster.reset(identityChanged && !retainDeferredIntents);
+      sessionEventSubscription.reset();
+      sessionEventSubscriptionError = null;
+      if (!connected || previousClient !== next.client || wasConnected) {
+        retireConnection(previousClient);
+      }
+      groups.invalidate();
+      mutations.retireConnection(retainDeferredIntents);
+      pullRequestSummaries.clear();
+      pullRequestEpochs.clear();
+      if (identityChanged && !retainDeferredIntents) {
+        hydratedClient = null;
+        hydratedSelfUserId = null;
+        presentationProfileId = selfUserId;
+        retirePresentation();
+        publish({ ...createSessionState(), resultCached: false, startupPending: false });
+      }
+      if ((hadPullRequestSummaries || hadSubscriptionError) && connected && next.client) {
+        publish({ ...state });
+      }
+    }
+    if (!connected || !next.client) {
+      hydratedClient = null;
+      hydratedSelfUserId = null;
       publish({
-        result: null,
-        agentId: null,
-        modelOverrides: state.modelOverrides,
+        ...state,
+        result: state.resultCached ? state.result : null,
+        agentId: state.resultCached ? state.agentId : null,
         loading: false,
         error: null,
+        startupPending: false,
         deletedSessions: [],
       });
       return;
     }
-    if (subscribedClient !== next.client) {
-      const client = next.client;
-      subscribedClient = client;
-      void (async () => {
-        try {
-          await subscribeSessionGateway(client);
-        } catch (error) {
-          if (!disposed && gateway.snapshot.client === client) {
-            publish({ ...state, error: String(error) });
-          }
-        } finally {
-          if (!disposed && gateway.snapshot.client === client) {
-            const sessionKey = gateway.snapshot.sessionKey?.trim();
-            await refresh({
-              ...(sessionKey ? scopedAgentListParamsForSession(gateway.snapshot, sessionKey) : {}),
-              backgroundHydrate: true,
-              force: true,
-            });
-          }
-        }
-      })();
-      return;
-    }
-    void refresh();
-  });
-  const stopEvents = gateway.subscribeEvents((event) => {
-    if (isSessionEvent(event)) {
-      if (!canReconcileSessionEvent(lastListOptions)) {
-        void refresh({ ...lastListOptions, force: true });
+    const hydrateConnection = hydratedClient !== next.client;
+    if (hydrateConnection || hydratedSelfUserId !== selfUserId) {
+      const scope = connection.capture();
+      if (!scope) {
         return;
       }
-      const reconciled = reconcileSessionChanged(state.result, event.payload, {
-        resultAgentId: state.agentId,
-        showArchived: lastListOptions.showArchived,
-      });
-      if (reconciled.applied) {
-        if (reconciled.result !== state.result || reconciled.deletedKey) {
-          publish({
-            ...state,
-            result: reconciled.result,
-            error: null,
-            deletedSessions: reconciled.deletedKey
-              ? [{ key: reconciled.deletedKey, agentId: reconciled.agentId ?? undefined }]
-              : [],
-          });
-        }
+      hydratedClient = scope.client;
+      hydratedSelfUserId = selfUserId;
+      if (!hydrateConnection) {
+        roster.scheduleEvent();
         return;
       }
-      void refresh({ ...lastListOptions, force: true });
+      void sessionEventSubscription.ensure(scope);
+      void roster
+        .bootstrap(
+          {
+            ...roster.lastOptions(),
+            agentId: agentSelection.state.selectedId ?? undefined,
+          },
+          canonicalListScopeKey === presentationScope.key,
+        )
+        .then(() => {
+          if (connection.isCurrent(scope)) {
+            void roster.refreshManagedLists();
+          }
+        })
+        .catch(() => undefined);
     }
   });
 
+  const stopSelection = watchSelectedAgent(agentSelection, (nextAgentId, foreground) => {
+    retirePresentation();
+    notifySubscribers();
+    if (nextAgentId && hydratedClient === gateway.snapshot.client) {
+      void roster.refreshSelection(() => agentSelection.state.selectedId, foreground);
+    }
+  });
+
+  const stopEvents = gateway.subscribeEvents((event) => {
+    if (event.event === CONTROL_UI_SESSION_PULL_REQUESTS_CHANGED_EVENT) {
+      githubPublication.observePullRequests(event.payload);
+      return;
+    }
+    const listInvalidated = isSessionListInvalidation(event);
+    if (event.event === "chat.metadata.changed" || listInvalidated) {
+      roster.observations.descriptions.clear();
+      if (listInvalidated) {
+        roster.scheduleEvent();
+      }
+      return;
+    }
+    if (event.event !== "sessions.changed" && event.event !== "session.message") {
+      return;
+    }
+    roster.observations.descriptions.invalidateEvent(event.payload);
+    const payload = event.payload as {
+      agentId?: unknown;
+      reason?: unknown;
+      session?: unknown;
+    } | null;
+    if (event.event === "sessions.changed" && payload?.reason === "activity-summary") {
+      roster.observations.captureEventDelivery(connection.capture()).deliver(event);
+      return;
+    }
+    const canApplySnapshot = roster.canApplyPrimarySnapshot(event.payload);
+    const eventObservation = roster.captureEvent(event.payload);
+    const { eventInfo, reconciled, claimChanged, notifyManaged, notifyEvent } =
+      reconcileChangedEvent(event.payload, eventObservation, roster.lastOptions().archivedFilter);
+    if (eventObservation.scope && !connection.isCurrent(eventObservation.scope)) {
+      return;
+    }
+    const status = eventInfo?.status;
+    const runEnded = eventInfo?.hasActiveRun === false || (status != null && status !== "running");
+    const isTerminalMessage = event.event === "session.message" && runEnded;
+    const primarySnapshotApplied = reconciled.applied && canApplySnapshot;
+    if (
+      claimChanged ||
+      (eventInfo?.archived !== null && !isTerminalMessage) ||
+      (!isTerminalMessage &&
+        reconciled.applied &&
+        (reconciled.result !== state.result || reconciled.deletedKey)) ||
+      primarySnapshotApplied
+    ) {
+      const result = decorateRows(reconciled.result);
+      if (claimChanged || result !== state.result) {
+        publishReconciledState({ ...state, result });
+      }
+    }
+    notifyManaged?.();
+    if (eventObservation.scope && !connection.isCurrent(eventObservation.scope)) {
+      return;
+    }
+    if (payload?.reason === "groups") {
+      groups.invalidate();
+      void background(groups.load, () => groups.load());
+    }
+    if (event.event === "session.message" && !runEnded) {
+      notifyEvent?.(event);
+      return;
+    }
+    const session = asOptionalRecord(payload?.session);
+    roster.scheduleEvent({
+      agentId:
+        eventInfo?.agentId ??
+        parseAgentSessionKey(eventInfo?.key)?.agentId ??
+        (typeof payload?.agentId === "string" ? payload.agentId : undefined),
+      primarySnapshotApplied,
+      affectsPrimary: eventObservation.affectsPrimary,
+      affectedLists: eventObservation.lists,
+      readAt:
+        session?.unread === false &&
+        payload?.reason === "patch" &&
+        typeof session.lastReadAt === "number"
+          ? session.lastReadAt
+          : undefined,
+    });
+    notifyEvent?.(event);
+  });
+
   return {
+    get revision() {
+      return publicationRevision;
+    },
     get state() {
       return state;
     },
-    list: requestList,
-    reconcile,
-    reconcileChanged,
-    refresh,
-    create,
-    patch,
-    setModelOverride,
-    delete: remove,
-    deleteMany: removeMany,
-    reset,
-    compact,
-    steer,
-    listFiles,
-    getFile,
-    subscribeMessages,
-    unsubscribeMessages,
-    listCheckpoints,
-    branchCheckpoint,
-    restoreCheckpoint,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+    get eventSubscriptionError() {
+      return sessionEventSubscriptionError;
     },
+    get canonicalListError() {
+      return publishedErrorSource === "list" ? state.error : null;
+    },
+    get presentation() {
+      return presentation.result
+        ? presentation
+        : (roster.selectionPresentation(agentSelection.state.selectedId) ?? presentation);
+    },
+    get canonicalListRevision() {
+      return canonicalListRevision;
+    },
+    get canonicalListReady() {
+      return canonicalListRevision > 0 && reconnectListRevision === null;
+    },
+    githubPublication,
+    get cachedRoutingDefaults() {
+      return cacheLifecycle.routingDefaults;
+    },
+    whenCachedRosterSettled: () => cacheLifecycle.settled,
+    captureBootRoster: () =>
+      connection.capture() &&
+      reconnectListRevision === null &&
+      isPrimarySessionListQuery(roster.lastOptions())
+        ? captureBootRoster(state)
+        : null,
+    captureConnectionScope: connection.capture,
+    isConnectionScopeCurrent: connection.isCurrent,
+    describe: roster.observations.descriptions.describe,
+    list: roster.list,
+    observeList: roster.observeList,
+    listSnapshot: roster.listSnapshot,
+    setNavigationRosterVisible: roster.setNavigationRosterVisible,
+    subscribeList: (scope, listener) => {
+      if (!roster.isPrimaryList(scope)) {
+        return roster.subscribeList(scope, listener);
+      }
+      const notify = () => listener(roster.listSnapshot(scope));
+      const stop = registerListener(listeners, notify);
+      roster.setPrimaryDemand(notify, true);
+      return () => {
+        stop();
+        roster.setPrimaryDemand(notify, false);
+      };
+    },
+    refreshList: roster.refreshList,
+    wakeList: roster.wakeList,
+    reconcile,
+    captureReconcile,
+    observeRow,
+    inheritRow: roster.observations.inheritRow,
+    projectRows: roster.observations.projectRows,
+    isRunVisuallyActive: isSessionRunStateActive,
+    reconcileRunTerminal,
+    refresh: roster.refresh,
+    invalidate: roster.scheduleEvent,
+    refreshReplacement: roster.refreshReplacement,
+    reconcileMutation: roster.reconcileMutation,
+    capturePermissionObservation: permissions.capture,
+    createResult: mutations.createResult,
+    create: mutations.create,
+    ...operations,
+    patch: mutations.patch,
+    sidebarRootPreview: mutations.sidebarRootPreview,
+    patchMany: mutations.patchMany,
+    acknowledgeHiddenRuns: mutations.acknowledgeHiddenRuns,
+    archiveVisibility: mutations.archiveVisibility,
+    beginArchive: mutations.beginArchive,
+    assignOwner: mutations.assignOwner,
+    setInvolvement: mutations.setInvolvement,
+    isModelPatchPending: mutations.isModelPatchPending,
+    retireModelOverride: mutations.retireModelOverride,
+    think: thinkingClaims.get,
+    settingsPreview: mutations.settingsPreview,
+    patchRowLocal: mutations.patchRowLocal,
+    isPreparedWorkSession: mutations.isPreparedWorkSession,
+    pullRequestSummary: (key) => pullRequestSummaries.get(key.trim()),
+    capturePullRequestEpoch,
+    setPullRequestSummary(key, summary, epoch) {
+      const normalizedKey = key.trim();
+      if (!normalizedKey || pullRequestSummaries.get(normalizedKey) === summary) {
+        return;
+      }
+      if (epoch !== undefined && pullRequestEpochs.get(normalizedKey) !== epoch) {
+        return;
+      }
+      if (summary) {
+        pullRequestSummaries.set(normalizedKey, summary);
+      } else {
+        pullRequestSummaries.delete(normalizedKey);
+      }
+      publish({ ...state });
+    },
+    delete: deletions.delete,
+    deleteMany: deletions.deleteMany,
+    deletionState: deletions.deletionState,
+    reset: mutations.reset,
+    groupsLoad: groups.load,
+    get pendingSectionOrder() {
+      return groups.pendingSectionOrder;
+    },
+    groupsStatus: groups.status,
+    groupsInvalidate: groups.invalidate,
+    groupsCreate: groups.create,
+    groupsPut: groups.put,
+    groupsRename: groups.rename,
+    groupsUpdate: groups.update,
+    groupsDelete: groups.delete,
+    subscribeCreated: (listener) => registerListener(createdListeners, listener),
+    subscribe: (listener) => registerListener(listeners, listener),
     dispose() {
-      disposed = true;
+      retirePresentation();
+      cacheLifecycle.dispose();
+      githubPublication.clear();
+      roster.dispose();
+      dispose();
+      connection.dispose();
+      groups.dispose();
+      hydratedClient = null;
+      hydratedSelfUserId = null;
+      mutations.dispose();
+      permissions.clear();
+      deletions.clear();
+      pullRequestSummaries.clear();
+      pullRequestEpochs.clear();
+      sessionEventSubscription.dispose();
       stopGateway();
+      stopSelection();
       stopEvents();
+      createdListeners.clear();
       listeners.clear();
-      inFlight = null;
-      queuedRefresh = null;
     },
   };
 }

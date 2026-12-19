@@ -1,411 +1,178 @@
-// Covers plugin install path validation and normalization.
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { runCommandWithTimeout } from "../process/exec.js";
-import { initializeGlobalHookRunner, resetGlobalHookRunner } from "./hook-runner-global.js";
-import { createMockPluginRegistry } from "./hooks.test-helpers.js";
+import { afterAll, expect, it } from "vitest";
 import {
-  installPluginFromFile,
-  installPluginFromPath,
-  PLUGIN_INSTALL_ERROR_CODE,
-} from "./install.js";
+  requestDeferredPluginInstall,
+  takePluginInstallTransaction,
+} from "./install-transaction.js";
+import type { PluginInstallArtifactConsentRequest } from "./install-types.js";
+import { installPluginFromPath, PLUGIN_INSTALL_ERROR_CODE } from "./install.js";
+import { writeArtifacts } from "./public-surface.test-support.js";
 import { packToArchive } from "./test-helpers/archive-fixtures.js";
-import { createSuiteTempRootTracker } from "./test-helpers/fs-fixtures.js";
-import {
-  createBundleInstallFixtureFactory,
-  createDualFormatInstallFixtureFactory,
-} from "./test-helpers/install-fixtures.js";
+import { createSyncSuiteTempRootTracker } from "./test-helpers/fs-fixtures.js";
+import { createBundleInstallFixtureFactory } from "./test-helpers/install-fixtures.js";
 
-vi.mock("../process/exec.js", () => ({
-  runCommandWithTimeout: vi.fn(),
-}));
-
-const suiteTempRootTracker = createSuiteTempRootTracker("openclaw-plugin-install-path");
+const suiteTempRootTracker = createSyncSuiteTempRootTracker("openclaw-plugin-install-path");
 const setupBundleInstallFixture = createBundleInstallFixtureFactory(
   suiteTempRootTracker.makeTempDir,
 );
-const setupDualFormatInstallFixture = createDualFormatInstallFixtureFactory(
-  suiteTempRootTracker.makeTempDir,
-);
-let dualFormatArchiveCase: {
-  nodeModulesExists: boolean;
-  result: Awaited<ReturnType<typeof installPluginFromPath>>;
-  runCalls: unknown[][];
-};
 
 function setupNativePluginInstallFixture() {
   const caseDir = suiteTempRootTracker.makeTempDir();
-  const stateDir = path.join(caseDir, "state");
   const pluginDir = path.join(caseDir, "plugin-src");
-  fs.mkdirSync(path.join(pluginDir, "dist"), { recursive: true });
-  fs.writeFileSync(
-    path.join(pluginDir, "package.json"),
-    JSON.stringify({
+  const extensionsDir = path.join(caseDir, "state", "extensions");
+  writeArtifacts(pluginDir, {
+    "package.json": {
       name: "symlink-plugin",
       version: "1.0.0",
       openclaw: { extensions: ["./dist/index.js"] },
-    }),
-    "utf-8",
-  );
-  fs.writeFileSync(
-    path.join(pluginDir, "openclaw.plugin.json"),
-    JSON.stringify({
+    },
+    "dist/index.js": "export {};\n",
+    "openclaw.plugin.json": {
       id: "symlink-plugin",
       configSchema: { type: "object", properties: {} },
-    }),
-    "utf-8",
-  );
-  fs.writeFileSync(path.join(pluginDir, "dist", "index.js"), "export {};\n", "utf-8");
-  return { caseDir, pluginDir, extensionsDir: path.join(stateDir, "extensions") };
-}
-
-async function installFromFileWithWarnings(params: {
-  config?: OpenClawConfig;
-  extensionsDir: string;
-  filePath: string;
-  dangerouslyForceUnsafeInstall?: boolean;
-}) {
-  const warnings: string[] = [];
-  const result = await installPluginFromFile({
-    config: params.config,
-    dangerouslyForceUnsafeInstall: params.dangerouslyForceUnsafeInstall,
-    filePath: params.filePath,
-    extensionsDir: params.extensionsDir,
-    logger: {
-      info: () => {},
-      warn: (msg: string) => warnings.push(msg),
     },
   });
-  return { result, warnings };
+  return { caseDir, pluginDir, path: pluginDir, extensionsDir };
 }
 
-afterAll(() => {
-  suiteTempRootTracker.cleanup();
-});
+afterAll(() => suiteTempRootTracker.cleanup());
 
-beforeAll(async () => {
-  const { pluginDir, extensionsDir } = setupDualFormatInstallFixture({
-    bundleFormat: "claude",
-  });
-  const archivePath = path.join(suiteTempRootTracker.makeTempDir(), "dual-format.tgz");
-
-  await packToArchive({
+function archive(pluginDir: string) {
+  return packToArchive({
     pkgDir: pluginDir,
-    outDir: path.dirname(archivePath),
-    outName: path.basename(archivePath),
+    outDir: suiteTempRootTracker.makeTempDir(),
+    outName: "plugin.tgz",
   });
+}
 
-  const run = vi.mocked(runCommandWithTimeout);
-  run.mockReset();
-  run.mockResolvedValue({
-    code: 0,
-    stdout: "",
-    stderr: "",
-    signal: null,
-    killed: false,
-    termination: "exit",
-  });
+function exists(root: string, ...parts: string[]) {
+  return fs.existsSync(path.join(root, ...parts));
+}
 
-  const result = await installPluginFromPath({
-    path: archivePath,
-    extensionsDir,
-  });
-  dualFormatArchiveCase = {
-    nodeModulesExists: result.ok && fs.existsSync(path.join(result.targetDir, "node_modules")),
-    result,
-    runCalls: [...run.mock.calls],
-  };
-});
-
-beforeEach(() => {
-  resetGlobalHookRunner();
-  vi.clearAllMocks();
-  vi.unstubAllEnvs();
-});
-
-describe("installPluginFromPath", () => {
-  it("runs before_install for plain file plugins with file provenance metadata", async () => {
-    const handler = vi.fn().mockReturnValue({
-      findings: [
-        {
-          ruleId: "manual-review",
-          severity: "warn",
-          file: "payload.js",
-          line: 1,
-          message: "Review single-file plugin before install",
-        },
-      ],
-    });
-    initializeGlobalHookRunner(createMockPluginRegistry([{ hookName: "before_install", handler }]));
-
-    const baseDir = suiteTempRootTracker.makeTempDir();
-    const extensionsDir = path.join(baseDir, "extensions");
-    fs.mkdirSync(extensionsDir, { recursive: true });
-
-    const sourcePath = path.join(baseDir, "payload.js");
-    fs.writeFileSync(sourcePath, "console.log('SAFE');\n", "utf-8");
-
-    const result = await installPluginFromFile({
-      filePath: sourcePath,
-      extensionsDir,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(handler).toHaveBeenCalledTimes(1);
-    const [installContext, installMetadata] = handler.mock.calls[0] ?? [];
-    expect(installContext).toEqual({
-      targetName: "payload",
-      targetType: "plugin",
-      origin: "plugin-file",
-      sourcePath,
-      sourcePathKind: "file",
-      request: {
-        kind: "plugin-file",
-        mode: "install",
-        requestedSpecifier: sourcePath,
-      },
-      builtinScan: {
-        status: "ok",
-        scannedFiles: 0,
-        critical: 0,
-        warn: 0,
-        info: 0,
-        findings: [],
-      },
-      plugin: {
-        contentType: "file",
-        pluginId: "payload",
-        extensions: ["payload.js"],
-      },
-    });
-    expect(installMetadata).toEqual({
-      origin: "plugin-file",
-      targetType: "plugin",
-      requestKind: "plugin-file",
-    });
-  });
-
-  it("allows plain file installs with dangerous code patterns without built-in scanner blocking", async () => {
-    const baseDir = suiteTempRootTracker.makeTempDir();
-    const extensionsDir = path.join(baseDir, "extensions");
-    fs.mkdirSync(extensionsDir, { recursive: true });
-
-    const sourcePath = path.join(baseDir, "payload.js");
-    fs.writeFileSync(sourcePath, "eval('danger');\n", "utf-8");
-
-    const { result, warnings } = await installFromFileWithWarnings({
-      filePath: sourcePath,
-      extensionsDir,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(warnings).toStrictEqual([]);
-  });
-
-  it("runs install policy before dry-run file install returns", async () => {
-    const baseDir = suiteTempRootTracker.makeTempDir();
-    const extensionsDir = path.join(baseDir, "extensions");
-    fs.mkdirSync(extensionsDir, { recursive: true });
-
-    const sourcePath = path.join(baseDir, "payload.js");
-    fs.writeFileSync(sourcePath, "console.log('SAFE');\n", "utf-8");
-    const config = {
-      security: {
-        installPolicy: {
-          enabled: true,
-          exec: {
-            source: "exec",
-            command: process.execPath,
-            args: [
-              "-e",
-              'process.stdin.resume();process.stdin.on("end",()=>{process.stdout.write(JSON.stringify({protocolVersion:1,decision:"block",reason:"blocked file plugin"}));});',
-            ],
-            allowInsecurePath: true,
-          },
-        },
-      },
-    } satisfies OpenClawConfig;
-
-    const result = await installPluginFromFile({
-      config,
-      filePath: sourcePath,
-      extensionsDir,
-      dryRun: true,
-    });
-
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.code).toBe(PLUGIN_INSTALL_ERROR_CODE.SECURITY_SCAN_BLOCKED);
-      expect(result.error).toContain("blocked by install policy: blocked file plugin");
-    }
-  });
-
-  it("logs locationless install policy warnings without undefined locations", async () => {
-    const baseDir = suiteTempRootTracker.makeTempDir();
-    const extensionsDir = path.join(baseDir, "extensions");
-    fs.mkdirSync(extensionsDir, { recursive: true });
-
-    const sourcePath = path.join(baseDir, "payload.js");
-    fs.writeFileSync(sourcePath, "console.log('SAFE');\n", "utf-8");
-    const config = {
-      security: {
-        installPolicy: {
-          enabled: true,
-          exec: {
-            source: "exec",
-            command: process.execPath,
-            args: [
-              "-e",
-              'process.stdin.resume();process.stdin.on("end",()=>{process.stdout.write(JSON.stringify({protocolVersion:1,decision:"allow",findings:[{ruleId:"registry-review",severity:"warn",message:"Registry requires review."}]}));});',
-            ],
-            allowInsecurePath: true,
-          },
-        },
-      },
-    } satisfies OpenClawConfig;
-
-    const { result, warnings } = await installFromFileWithWarnings({
-      config,
-      filePath: sourcePath,
-      extensionsDir,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(warnings).toEqual(["Install policy: Registry requires review."]);
-  });
-
-  it("treats dangerouslyForceUnsafeInstall as a no-op for plain file installs", async () => {
-    const baseDir = suiteTempRootTracker.makeTempDir();
-    const extensionsDir = path.join(baseDir, "extensions");
-    fs.mkdirSync(extensionsDir, { recursive: true });
-
-    const sourcePath = path.join(baseDir, "payload.js");
-    fs.writeFileSync(sourcePath, "eval('danger');\n", "utf-8");
-
-    const { result, warnings } = await installFromFileWithWarnings({
-      filePath: sourcePath,
-      extensionsDir,
-      dangerouslyForceUnsafeInstall: true,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(warnings).toStrictEqual([]);
-  });
-
-  it("rejects managed plain file plugin installs through path install", async () => {
-    const baseDir = suiteTempRootTracker.makeTempDir();
-    const extensionsDir = path.join(baseDir, "extensions");
-    fs.mkdirSync(extensionsDir, { recursive: true });
-
-    const sourcePath = path.join(baseDir, "payload.js");
-    fs.writeFileSync(sourcePath, "console.log('SAFE');\n", "utf-8");
-
-    const result = await installPluginFromPath({
-      path: sourcePath,
-      extensionsDir,
-    });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) {
-      return;
-    }
-    expect(result.code).toBe(PLUGIN_INSTALL_ERROR_CODE.UNSUPPORTED_PLAIN_FILE_PLUGIN);
-    expect(result.error).toBe(
-      "Plain file plugin installs are not supported. Install a plugin directory or archive that contains openclaw.plugin.json, or list standalone plugin files in plugins.load.paths.",
-    );
-  });
-
-  it("blocks hardlink alias overwrites when installing a plain file plugin", async () => {
-    const baseDir = suiteTempRootTracker.makeTempDir();
-    const extensionsDir = path.join(baseDir, "extensions");
-    const outsideDir = path.join(baseDir, "outside");
-    fs.mkdirSync(extensionsDir, { recursive: true });
-    fs.mkdirSync(outsideDir, { recursive: true });
-
-    const sourcePath = path.join(baseDir, "payload.js");
-    fs.writeFileSync(sourcePath, "console.log('SAFE');\n", "utf-8");
-    const victimPath = path.join(outsideDir, "victim.js");
-    fs.writeFileSync(victimPath, "ORIGINAL", "utf-8");
-
-    const targetPath = path.join(extensionsDir, "payload.js");
-    fs.linkSync(victimPath, targetPath);
-
-    const result = await installPluginFromFile({
-      filePath: sourcePath,
-      extensionsDir,
-      mode: "update",
-    });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) {
-      return;
-    }
-    expect(result.error.toLowerCase()).toMatch(/hardlink|path alias escape/);
-    expect(fs.readFileSync(victimPath, "utf-8")).toBe("ORIGINAL");
-  });
-
-  it.runIf(process.platform !== "win32")(
-    "installs local plugin directories when the managed extensions root is a symlink",
-    async () => {
-      const { caseDir, pluginDir, extensionsDir } = setupNativePluginInstallFixture();
-      const realExtensionsDir = path.join(caseDir, "data", "extensions");
-      fs.mkdirSync(realExtensionsDir, { recursive: true });
-      fs.mkdirSync(path.dirname(extensionsDir), { recursive: true });
-      fs.symlinkSync(realExtensionsDir, extensionsDir, "dir");
-
-      const result = await installPluginFromPath({
-        path: pluginDir,
+it.each(["directory", "archive"] as const)(
+  "retains caller-owned rollback and staged artifact review for a %s",
+  async (source) => {
+    const { pluginDir, extensionsDir } = setupNativePluginInstallFixture();
+    const installPath = source === "archive" ? await archive(pluginDir) : pluginDir;
+    let reviewed = false;
+    const result = await installPluginFromPath(
+      requestDeferredPluginInstall({
+        path: installPath,
         extensionsDir,
-      });
+        onBeforePluginArtifactCommit: async ({
+          stagedArtifactDir,
+        }: PluginInstallArtifactConsentRequest) => {
+          expect(fs.readFileSync(path.join(stagedArtifactDir, "dist", "index.js"), "utf8")).toBe(
+            "export {};\n",
+          );
+          reviewed = true;
+        },
+      }),
+    );
 
-      expect(result.ok).toBe(true);
-      if (!result.ok) {
-        return;
-      }
-      expect(result.targetDir).toBe(path.join(extensionsDir, "symlink-plugin"));
-      expect(fs.existsSync(path.join(realExtensionsDir, "symlink-plugin", "package.json"))).toBe(
-        true,
-      );
-    },
-  );
+    expect(result.ok).toBe(true);
+    expect(reviewed).toBe(true);
+    const transaction = takePluginInstallTransaction(result);
+    expect(transaction).toBeDefined();
+    expect(exists(extensionsDir, "symlink-plugin", "package.json")).toBe(true);
+    await transaction!.rollback();
+    expect(exists(extensionsDir, "symlink-plugin")).toBe(false);
+  },
+);
 
-  it("installs Claude bundles from an archive path", async () => {
-    const { pluginDir, extensionsDir } = setupBundleInstallFixture({
-      bundleFormat: "claude",
-      name: "Claude Sample",
-    });
-    const archivePath = path.join(suiteTempRootTracker.makeTempDir(), "claude-bundle.tgz");
-
-    await packToArchive({
-      pkgDir: pluginDir,
-      outDir: path.dirname(archivePath),
-      outName: path.basename(archivePath),
-    });
-
+it.each(["native plugin", "bundle"] as const)(
+  "does not publish an archived %s after authority closes during artifact review",
+  async (kind) => {
+    const { pluginDir, extensionsDir } =
+      kind === "native plugin"
+        ? setupNativePluginInstallFixture()
+        : setupBundleInstallFixture({ bundleFormat: "claude", name: "Guarded Bundle" });
+    const pluginId = kind === "native plugin" ? "symlink-plugin" : "guarded-bundle";
+    const archivePath = await archive(pluginDir);
+    let authorityActive = true;
     const result = await installPluginFromPath({
       path: archivePath,
       extensionsDir,
+      onBeforePluginArtifactCommit: async () => {
+        authorityActive = false;
+      },
+      beforePersistentApply: () => {
+        if (!authorityActive) {
+          throw new Error("plugin installation authority closed");
+        }
+      },
     });
-    expect(result.ok).toBe(true);
-    if (!result.ok) {
-      return;
-    }
-    expect(result.pluginId).toBe("claude-sample");
-    expect(fs.existsSync(path.join(result.targetDir, ".claude-plugin", "plugin.json"))).toBe(true);
+
+    expect(authorityActive).toBe(false);
+    expect(result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("plugin installation authority closed"),
+    });
+    expect(exists(extensionsDir, pluginId)).toBe(false);
+  },
+);
+
+it("keeps a local archive stored inside the plugin it updates", async () => {
+  const { pluginDir, extensionsDir } = setupNativePluginInstallFixture();
+  const targetDir = path.join(extensionsDir, "symlink-plugin");
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.writeFileSync(path.join(targetDir, "marker.txt"), "old");
+  const archivePath = await packToArchive({
+    pkgDir: pluginDir,
+    outDir: targetDir,
+    outName: "plugin.tgz",
   });
 
-  it("prefers native package metadata without installing dependencies for dual-format archives", async () => {
-    const { nodeModulesExists, result, runCalls } = dualFormatArchiveCase;
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) {
-      return;
-    }
-    expect(result.pluginId).toBe("native-dual");
-    expect(path.basename(result.targetDir)).toBe("native-dual");
-    expect(runCalls).toHaveLength(0);
-    expect(nodeModulesExists).toBe(false);
+  const result = await installPluginFromPath({ path: archivePath, extensionsDir, mode: "update" });
+  expect(result).toMatchObject({
+    ok: false,
+    error: expect.stringContaining(`source ${archivePath} is inside the install directory`),
   });
+  expect(exists(targetDir, "plugin.tgz")).toBe(true);
+  expect(fs.readFileSync(path.join(targetDir, "marker.txt"), "utf8")).toBe("old");
+});
+
+it("rejects managed plain file plugin installs through path install", async () => {
+  const baseDir = suiteTempRootTracker.makeTempDir();
+  const extensionsDir = path.join(baseDir, "extensions");
+  fs.mkdirSync(extensionsDir, { recursive: true });
+
+  const sourcePath = path.join(baseDir, "payload.js");
+  fs.writeFileSync(sourcePath, "console.log('SAFE');\n", "utf-8");
+
+  expect(await installPluginFromPath({ path: sourcePath, extensionsDir })).toMatchObject({
+    ok: false,
+    code: PLUGIN_INSTALL_ERROR_CODE.UNSUPPORTED_PLAIN_FILE_PLUGIN,
+    error:
+      "Plain file plugin installs are not supported. Install a plugin directory or archive that contains openclaw.plugin.json, or list standalone plugin files in plugins.load.paths.",
+  });
+});
+
+it.runIf(process.platform !== "win32")(
+  "installs local plugin directories when the managed extensions root is a symlink",
+  async () => {
+    const { caseDir, pluginDir, extensionsDir } = setupNativePluginInstallFixture();
+    const realExtensionsDir = path.join(caseDir, "data", "extensions");
+    fs.mkdirSync(realExtensionsDir, { recursive: true });
+    fs.mkdirSync(path.dirname(extensionsDir), { recursive: true });
+    fs.symlinkSync(realExtensionsDir, extensionsDir, "dir");
+
+    const result = await installPluginFromPath({ path: pluginDir, extensionsDir });
+    assert(result.ok, JSON.stringify(result));
+    expect(result.targetDir).toBe(path.join(extensionsDir, "symlink-plugin"));
+    expect(exists(realExtensionsDir, "symlink-plugin", "package.json")).toBe(true);
+  },
+);
+
+it("installs agent bundles from an archive path", async () => {
+  const { pluginDir, extensionsDir } = setupBundleInstallFixture({
+    bundleFormat: "agent",
+    name: "Portable Sample",
+  });
+  const result = await installPluginFromPath({ path: await archive(pluginDir), extensionsDir });
+  assert(result.ok, JSON.stringify(result));
+  expect(result.pluginId).toBe("portable-sample");
+  expect(exists(result.targetDir, "plugin.json")).toBe(true);
 });

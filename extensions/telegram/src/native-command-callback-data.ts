@@ -1,17 +1,16 @@
-// Telegram plugin module implements native command callback data behavior.
+import { stampAgentControlValue } from "openclaw/plugin-sdk/interactive-runtime";
+
 const TELEGRAM_NATIVE_COMMAND_CALLBACK_PREFIX = "tgcmd:";
 const TELEGRAM_OPAQUE_CALLBACK_PREFIX = "tgcb1:";
+const TELEGRAM_AGENT_CALLBACK_PREFIX = "tgac1:";
 
 export function buildTelegramNativeCommandCallbackData(commandText: string): string {
   return `${TELEGRAM_NATIVE_COMMAND_CALLBACK_PREFIX}${commandText}`;
 }
 
 export function parseTelegramNativeCommandCallbackData(data?: string | null): string | null {
-  if (!data) {
-    return null;
-  }
-  const trimmed = data.trim();
-  if (!trimmed.startsWith(TELEGRAM_NATIVE_COMMAND_CALLBACK_PREFIX)) {
+  const trimmed = data?.trim();
+  if (!trimmed?.startsWith(TELEGRAM_NATIVE_COMMAND_CALLBACK_PREFIX)) {
     return null;
   }
   const commandText = trimmed.slice(TELEGRAM_NATIVE_COMMAND_CALLBACK_PREFIX.length).trim();
@@ -22,24 +21,31 @@ export function buildTelegramOpaqueCallbackData(value: string): string {
   return `${TELEGRAM_OPAQUE_CALLBACK_PREFIX}${checksumTelegramOpaqueCallbackValue(value)}:${value}`;
 }
 
+export function hasTelegramOpaqueCallbackPrefix(data?: string | null): boolean {
+  return data?.startsWith(TELEGRAM_OPAQUE_CALLBACK_PREFIX) === true;
+}
+
 export function parseTelegramOpaqueCallbackData(data?: string | null): string | null {
-  if (!data) {
+  return parseTelegramTypedCallbackEnvelope(TELEGRAM_OPAQUE_CALLBACK_PREFIX, data);
+}
+
+export function parseTelegramAgentCallbackData(data?: string | null): string | null {
+  const value = parseTelegramTypedCallbackEnvelope(TELEGRAM_AGENT_CALLBACK_PREFIX, data);
+  return value ? stampAgentControlValue(value) : null;
+}
+
+function parseTelegramTypedCallbackEnvelope(prefix: string, data?: string | null): string | null {
+  if (!data?.startsWith(prefix)) {
     return null;
   }
-  if (!data.startsWith(TELEGRAM_OPAQUE_CALLBACK_PREFIX)) {
-    return null;
-  }
-  const encoded = data.slice(TELEGRAM_OPAQUE_CALLBACK_PREFIX.length);
+  const encoded = data.slice(prefix.length);
   const separatorIndex = encoded.indexOf(":");
-  if (separatorIndex <= 0) {
-    return null;
-  }
-  const checksum = encoded.slice(0, separatorIndex);
   const value = encoded.slice(separatorIndex + 1);
-  if (!value || checksum !== checksumTelegramOpaqueCallbackValue(value)) {
-    return null;
-  }
-  return value;
+  return separatorIndex > 0 &&
+    value &&
+    encoded.slice(0, separatorIndex) === checksumTelegramOpaqueCallbackValue(value)
+    ? value
+    : null;
 }
 
 function checksumTelegramOpaqueCallbackValue(value: string): string {

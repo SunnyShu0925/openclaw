@@ -1,124 +1,267 @@
-// Control UI module implements session display behavior.
-import { normalizeLowercaseStringOrEmpty, normalizeOptionalString } from "./string-coerce.ts";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
+import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { isCronSessionDisplayKey } from "../../../src/shared/session-list-visibility.ts";
+import type { GatewaySessionRow } from "../api/types.ts";
+import { t } from "../i18n/index.ts";
+import { pathDisplayName } from "./path-display.ts";
+import { isDashboardSessionKey } from "./sessions/session-key.ts";
 
-const CHANNEL_LABELS: Record<string, string> = {
-  imessage: "iMessage",
-  telegram: "Telegram",
-  discord: "Discord",
-  signal: "Signal",
-  slack: "Slack",
-  whatsapp: "WhatsApp",
-  matrix: "Matrix",
-  email: "Email",
-  sms: "SMS",
+const CHANNEL_LABELS = new Map<string, string>([
+  ["imessage", "iMessage"],
+  ["telegram", "Telegram"],
+  ["discord", "Discord"],
+  ["signal", "Signal"],
+  ["slack", "Slack"],
+  ["whatsapp", "WhatsApp"],
+  ["matrix", "Matrix"],
+  ["msteams", "Microsoft Teams"],
+  ["bluebubbles", "BlueBubbles"],
+  ["googlechat", "Google Chat"],
+  ["mattermost", "Mattermost"],
+  ["irc", "IRC"],
+  ["email", "Email"],
+  ["sms", "SMS"],
+]);
+
+const OPAQUE_ID_RUN_RE =
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{10,}/gi;
+
+export function shortenOpaqueIdRuns(text: string): string {
+  return text.replace(OPAQUE_ID_RUN_RE, (match) => `…${match.slice(-4)}`);
+}
+
+const WORKTREE_BRANCH_PREFIX = "openclaw/";
+
+const CHANNEL_SESSION_KEY_RE =
+  /^agent:[^:]+:([^:]+)(?:(?::[^:]+)?:(?:direct|dm)|:(?:group|channel)):/;
+const PEER_SESSION_KEY_RE = /:(?:direct|dm|group|channel|thread):/;
+
+export function resolveChannelSessionInfo(
+  key: string,
+  rowChannel?: string,
+): { channel?: string; channelSession: boolean } {
+  if (!PEER_SESSION_KEY_RE.test(key)) {
+    return { channelSession: false };
+  }
+  const keyChannel = key.match(CHANNEL_SESSION_KEY_RE)?.[1];
+  const channel = normalizeOptionalString(keyChannel) ?? normalizeOptionalString(rowChannel);
+  return { channel, channelSession: Boolean(channel) };
+}
+
+type SessionWorktreeDisplayRow = {
+  worktree?: { branch?: string; repoRoot?: string };
+  repository?: { url: string; branch: string };
+  placement?: GatewaySessionRow["placement"];
+  execNode?: string;
+  execCwd?: string;
+  deviceFolder?: { deviceId: string; path: string };
+  spawnedWorkspaceDir?: string;
+  spawnedCwd?: string;
 };
 
-const KNOWN_CHANNEL_KEYS = Object.keys(CHANNEL_LABELS);
+function resolveWorktreeBranch(row: SessionWorktreeDisplayRow): string | undefined {
+  const branch =
+    normalizeOptionalString(row.repository?.branch) ??
+    normalizeOptionalString(row.worktree?.branch);
+  return !row.repository && branch?.startsWith(WORKTREE_BRANCH_PREFIX)
+    ? branch.slice(WORKTREE_BRANCH_PREFIX.length)
+    : branch;
+}
 
-/** Parsed type / context extracted from a session key. */
-export type SessionKeyInfo = {
-  /** Prefix for typed sessions (Subagent:/Cron:). Empty for others. */
-  prefix: string;
-  /** Human-readable fallback when no label / displayName is available. */
-  fallbackName: string;
-};
+export type SessionWorkContext =
+  | { kind: "project"; name: string; path: string; cwd?: string; branch?: string }
+  | { kind: "workspace"; name: string; path: string };
+
+export function resolveSessionWorkContext(
+  row: SessionWorktreeDisplayRow,
+): SessionWorkContext | undefined {
+  if (row.deviceFolder) {
+    return {
+      kind: "workspace",
+      name: pathDisplayName(row.deviceFolder.path),
+      path: row.deviceFolder.path,
+    };
+  }
+  const repoRoot =
+    normalizeOptionalString(row.repository?.url.replace(/\.git$/u, "")) ??
+    (row.execNode ? undefined : normalizeOptionalString(row.worktree?.repoRoot));
+  if (repoRoot) {
+    const remoteDirectory =
+      row.placement && "remoteWorkspaceDir" in row.placement
+        ? normalizeOptionalString(row.placement.remoteWorkspaceDir)
+        : undefined;
+    const repositoryDirectory =
+      remoteDirectory ?? (row.execNode ? normalizeOptionalString(row.execCwd) : undefined);
+    return {
+      kind: "project",
+      name: pathDisplayName(repoRoot),
+      path: repoRoot,
+      cwd: row.repository ? repositoryDirectory : normalizeOptionalString(row.spawnedCwd),
+      branch: resolveWorktreeBranch(row),
+    };
+  }
+
+  const workspacePath = row.execNode
+    ? normalizeOptionalString(row.execCwd)
+    : (normalizeOptionalString(row.spawnedWorkspaceDir) ?? normalizeOptionalString(row.spawnedCwd));
+  return workspacePath
+    ? { kind: "workspace", name: pathDisplayName(workspacePath), path: workspacePath }
+    : undefined;
+}
+
+export function resolveSessionWorkSubtitle(row: SessionWorktreeDisplayRow): string | undefined {
+  if (row.deviceFolder) {
+    return `${row.deviceFolder.path} · ${shortenOpaqueIdRuns(row.deviceFolder.deviceId)}`;
+  }
+  const rawNode = normalizeOptionalString(row.execNode);
+  const node = rawNode ? shortenOpaqueIdRuns(rawNode) : undefined;
+  const repoRoot =
+    normalizeOptionalString(row.repository?.url.replace(/\.git$/u, "")) ??
+    normalizeOptionalString(row.worktree?.repoRoot);
+  const branch = resolveWorktreeBranch(row);
+  const checkout = repoRoot
+    ? branch
+      ? `${pathDisplayName(repoRoot)} · ${branch}`
+      : pathDisplayName(repoRoot)
+    : undefined;
+  if (checkout && node) {
+    return `${checkout} · ${node}`;
+  }
+  return checkout ?? node;
+}
 
 type SessionDisplayRow = {
   label?: string;
   displayName?: string;
-};
+  derivedTitle?: string;
+  titlePending?: boolean;
+  accountId?: string;
+} & SessionWorktreeDisplayRow;
 
-function capitalize(s: string): string {
-  return s.charAt(0).toUpperCase() + s.slice(1);
+function usableTitle(value: string | undefined, key: string): string | undefined {
+  const title = normalizeOptionalString(value);
+  return title === key ? undefined : title;
 }
 
-/**
- * Parse a session key to extract type information and a human-readable
- * fallback display name. Exported for testing.
- */
-export function parseSessionKey(key: string): SessionKeyInfo {
+function explicitTitle(key: string, row: SessionDisplayRow) {
+  return usableTitle(row.label, key) ?? usableTitle(row.displayName, key);
+}
+
+export function isSessionTitlePending(key: string, row?: SessionDisplayRow): boolean {
+  return Boolean(row?.titlePending && isDashboardSessionKey(key) && !explicitTitle(key, row));
+}
+
+export function resolveSessionTitleText(key: string, row?: SessionDisplayRow): string | undefined {
+  return (
+    row &&
+    (explicitTitle(key, row) ??
+      (row.titlePending && isDashboardSessionKey(key)
+        ? undefined
+        : usableTitle(row.derivedTitle, key)))
+  );
+}
+
+export function formatSessionChannelLabel(channel: string): string {
+  return CHANNEL_LABELS.get(channel) ?? channel.charAt(0).toUpperCase() + channel.slice(1);
+}
+
+function parseSessionKey(key: string): {
+  kind?: "subagent" | "automation";
+  prefix: string;
+  fallbackName: string;
+  accountId?: string;
+} {
   const normalized = normalizeLowercaseStringOrEmpty(key);
 
-  // Main session.
-  if (key === "main" || key === "agent:main:main") {
-    return { prefix: "", fallbackName: "Main Session" };
+  if (key === "main" || /^agent:[^:]+:main$/u.test(key)) {
+    return { prefix: "", fallbackName: "Main session" };
   }
 
-  // Subagent.
   if (key.includes(":subagent:")) {
-    return { prefix: "Subagent:", fallbackName: "Subagent:" };
+    const prefix = t("sessionsView.subagentPrefix");
+    return { kind: "subagent", prefix, fallbackName: prefix.replace(/:\s*$/u, "") };
   }
 
-  // Cron job.
   if (normalized.startsWith("cron:") || key.includes(":cron:")) {
-    return { prefix: "Cron:", fallbackName: "Cron Job:" };
+    const prefix = t("sessionsView.automationPrefix");
+    return { kind: "automation", prefix, fallbackName: prefix };
   }
 
-  // Direct chat: agent:<x>:<channel>:direct:<id>.
-  const directMatch = key.match(/^agent:[^:]+:([^:]+):direct:(.+)$/);
+  const directMatch = key.match(/^agent:[^:]+:([^:]+)(?::([^:]+))?:(?:direct|dm):(.+)$/);
   if (directMatch) {
     const channel = directMatch[1];
-    const identifier = directMatch[2];
-    const channelLabel = CHANNEL_LABELS[channel] ?? capitalize(channel);
-    return { prefix: "", fallbackName: `${channelLabel} · ${identifier}` };
+    const accountId = directMatch[2];
+    const identifier = directMatch[3];
+    if (!channel || !identifier) {
+      return { prefix: "", fallbackName: key, accountId };
+    }
+    const channelLabel = formatSessionChannelLabel(channel);
+    const peerId = identifier.trim();
+    const peerLabel = peerId.length <= 10 ? peerId : `…${sliceUtf16Safe(peerId, -6)}`;
+    return {
+      prefix: "",
+      fallbackName: `${channelLabel} · ${peerLabel}`,
+      accountId,
+    };
   }
 
-  // Group chat: agent:<x>:<channel>:group:<id>.
   const groupMatch = key.match(/^agent:[^:]+:([^:]+):group:(.+)$/);
   if (groupMatch) {
     const channel = groupMatch[1];
-    const channelLabel = CHANNEL_LABELS[channel] ?? capitalize(channel);
+    if (!channel) {
+      return { prefix: "", fallbackName: key };
+    }
+    const channelLabel = formatSessionChannelLabel(channel);
     return { prefix: "", fallbackName: `${channelLabel} Group` };
   }
 
-  // Channel-prefixed legacy keys, for example "imessage:g-...".
-  for (const ch of KNOWN_CHANNEL_KEYS) {
+  for (const [ch, label] of CHANNEL_LABELS) {
     if (key === ch || key.startsWith(`${ch}:`)) {
-      return { prefix: "", fallbackName: `${CHANNEL_LABELS[ch]} Session` };
+      return { prefix: "", fallbackName: `${label} Session` };
     }
   }
 
-  // Unknown: return key as-is.
+  if (isDashboardSessionKey(key)) {
+    return { prefix: "", fallbackName: "New session" };
+  }
+
+  const agentKeyMatch = key.match(/^agent:[^:]+:(?:explicit:)?(.+)$/);
+  const agentKeyName = agentKeyMatch?.[1];
+  if (agentKeyName) {
+    return { prefix: "", fallbackName: shortenOpaqueIdRuns(agentKeyName) };
+  }
+
   return { prefix: "", fallbackName: key };
 }
 
 export function resolveSessionDisplayName(key: string, row?: SessionDisplayRow): string {
-  const label = normalizeOptionalString(row?.label) ?? "";
-  const displayName = normalizeOptionalString(row?.displayName) ?? "";
-  const { prefix, fallbackName } = parseSessionKey(key);
+  const { kind, prefix, fallbackName, accountId: keyAccountId } = parseSessionKey(key);
+  const accountId = normalizeOptionalString(row?.accountId) ?? keyAccountId;
 
-  const applyTypedPrefix = (name: string): string => {
-    if (!prefix) {
-      return name;
+  const title =
+    resolveSessionTitleText(key, row) ?? (row?.worktree && resolveSessionWorkSubtitle(row));
+  let name = title || fallbackName;
+  if (title && kind && prefix) {
+    const pattern = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*`, "i");
+    if (kind === "subagent") {
+      name = title.replace(pattern, "").trim() || fallbackName;
+    } else {
+      const automation = title.replace(/^cron(\s+job)?:\s*/i, "").trim() || title;
+      name = pattern.test(automation) ? automation : `${prefix} ${automation}`;
     }
-    const prefixPattern = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}\\s*`, "i");
-    return prefixPattern.test(name) ? name : `${prefix} ${name}`;
-  };
-
-  if (label && label !== key) {
-    return applyTypedPrefix(label);
   }
-  if (displayName && displayName !== key) {
-    return applyTypedPrefix(displayName);
+  if (!accountId || accountId === "default") {
+    return name;
   }
-  return fallbackName;
+  const suffix = ` · ${accountId}`;
+  return name.endsWith(suffix) ? name : `${name}${suffix}`;
 }
 
-export function isCronSessionKey(key: string): boolean {
-  const normalized = normalizeLowercaseStringOrEmpty(key);
-  if (!normalized) {
-    return false;
-  }
-  if (normalized.startsWith("cron:")) {
-    return true;
-  }
-  if (!normalized.startsWith("agent:")) {
-    return false;
-  }
-  const parts = normalized.split(":").filter(Boolean);
-  if (parts.length < 3) {
-    return false;
-  }
-  const rest = parts.slice(2).join(":");
-  return rest.startsWith("cron:");
+export function resolveSessionDisplayKind(
+  row: GatewaySessionRow,
+): GatewaySessionRow["kind"] | "cron" {
+  return isCronSessionDisplayKey(row.key) ? "cron" : row.kind;
 }

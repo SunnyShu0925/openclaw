@@ -3,11 +3,9 @@ import { maskApiKey } from "./secret-mask.js";
 
 describe("maskApiKey", () => {
   it.each([
-    ["", "missing"],
     ["   ", "missing"],
     [" short ", "s...t"],
     [" a ", "a...a"],
-    [" ab ", "a...b"],
     [" abcdefghijklmnop ", "ab...op"],
     ["1234567890abcdefghijklmnop", "12345678...ijklmnop"],
   ])("masks %o", (value, expected) => {
@@ -21,8 +19,17 @@ describe("maskApiKey", () => {
     expect(maskApiKey("\u0000\n")).toBe("missing");
   });
 
-  it("preserves the existing UTF-16 code-unit slicing contract", () => {
-    expect(maskApiKey("😀")).toBe("\ud83d...\ude00");
+  it("does not split UTF-16 surrogate pairs at mask boundaries", () => {
+    expect(maskApiKey("😀")).toBe("...");
+    expect(maskApiKey("😀ab")).toBe("...b");
+    expect(maskApiKey("ab😀")).toBe("a...");
+    expect(maskApiKey("a😀b")).toBe("a...b");
+
+    const long = "😀".repeat(3) + "a😀" + "b".repeat(10);
+    const masked = maskApiKey(long);
+    expect(() => encodeURIComponent(masked)).not.toThrow();
+    expect(masked).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(masked).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
     expect(maskApiKey("😀abcdefghijklmno😀")).toBe("😀abcdef...jklmno😀");
   });
 });

@@ -1,4 +1,3 @@
-// Matrix tests cover client plugin behavior.
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createMockMatrixClient,
@@ -6,19 +5,13 @@ import {
   expectOneOffSharedMatrixClient,
   matrixClientResolverMocks,
   primeMatrixClientResolverMocks,
+  setAcquiredMatrixClient,
 } from "../client-resolver.test-helpers.js";
 
 const resolveMatrixRoomIdMock = vi.fn();
 
-const {
-  loadConfigMock,
-  getMatrixRuntimeMock,
-  getActiveMatrixClientMock,
-  acquireSharedMatrixClientMock,
-  releaseSharedClientInstanceMock,
-  isBunRuntimeMock,
-  resolveMatrixAuthContextMock,
-} = matrixClientResolverMocks;
+const { getMatrixRuntimeMock, acquireSharedMatrixClientMock, sharedLeaseReleaseMock } =
+  matrixClientResolverMocks;
 
 const TEST_CFG = {};
 
@@ -26,18 +19,9 @@ vi.mock("../../runtime.js", () => ({
   getMatrixRuntime: () => getMatrixRuntimeMock(),
 }));
 
-vi.mock("../active-client.js", () => ({
-  getActiveMatrixClient: getActiveMatrixClientMock,
-}));
-
+// mock-isolation: Lease fixtures replace shared network/crypto client ownership.
 vi.mock("../client.js", () => ({
   acquireSharedMatrixClient: acquireSharedMatrixClientMock,
-  isBunRuntime: () => isBunRuntimeMock(),
-  resolveMatrixAuthContext: resolveMatrixAuthContextMock,
-}));
-
-vi.mock("../client/shared.js", () => ({
-  releaseSharedClientInstance: (...args: unknown[]) => releaseSharedClientInstanceMock(...args),
 }));
 
 vi.mock("../send.js", () => ({
@@ -47,6 +31,41 @@ vi.mock("../send.js", () => ({
 let withResolvedActionClient: typeof import("./client.js").withResolvedActionClient;
 let withResolvedRoomAction: typeof import("./client.js").withResolvedRoomAction;
 let withStartedActionClient: typeof import("./client.js").withStartedActionClient;
+
+describe("action client lazy loading", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.doUnmock("../client-bootstrap.js");
+    vi.resetModules();
+  });
+
+  it("defers bootstrap evaluation until action work starts", async () => {
+    const evaluateBootstrap = vi.fn(async () =>
+      vi.importActual<typeof import("../client-bootstrap.js")>("../client-bootstrap.js"),
+    );
+    vi.doMock("../client-bootstrap.js", evaluateBootstrap);
+
+    const { withResolvedActionClient: runAction } = await import("./client.js");
+    expect(evaluateBootstrap).not.toHaveBeenCalled();
+
+    const client = createMockMatrixClient();
+    const run = vi.fn(async () => "first result");
+    await expect(runAction({ client }, run)).resolves.toBe("first result");
+    expect(run).toHaveBeenCalledWith(client, undefined);
+    expect(evaluateBootstrap).toHaveBeenCalledTimes(1);
+
+    const failure = new Error("action failed");
+    await expect(
+      runAction({ client }, async () => {
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    expect(evaluateBootstrap).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("action client helpers", () => {
   beforeAll(async () => {
@@ -58,108 +77,31 @@ describe("action client helpers", () => {
     primeMatrixClientResolverMocks();
     resolveMatrixRoomIdMock
       .mockReset()
-      .mockImplementation(async (clientForTest, roomId: string) => roomId);
+      .mockImplementation(async (_client, roomId: string) => roomId);
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
   });
 
-  it("stops one-off shared clients when no active monitor client is registered", async () => {
-    vi.stubEnv("OPENCLAW_GATEWAY_PORT", "18799");
-
-    const result = await withResolvedActionClient(
-      { cfg: TEST_CFG, accountId: "default" },
-      async () => "ok",
-    );
-
-    await expectOneOffSharedMatrixClient();
-    expect(result).toBe("ok");
-  });
-
-  it("skips one-off room preparation when readiness is disabled", async () => {
-    await withResolvedActionClient(
-      { cfg: TEST_CFG, accountId: "default", readiness: "none" },
-      async () => {},
-    );
-
-    const sharedClient = await acquireSharedMatrixClientMock.mock.results[0]?.value;
-    expect(sharedClient.prepareForOneOff).not.toHaveBeenCalled();
-    expect(sharedClient.start).not.toHaveBeenCalled();
-    expect(releaseSharedClientInstanceMock).toHaveBeenCalledWith(sharedClient, "stop");
-  });
-
-  it("starts one-off clients when started readiness is required", async () => {
+  it("starts through the lease and persists started action clients", async () => {
     await withStartedActionClient({ cfg: TEST_CFG, accountId: "default" }, async () => {});
 
-    const sharedClient = await acquireSharedMatrixClientMock.mock.results[0]?.value;
-    expect(sharedClient.start).toHaveBeenCalledTimes(1);
-    expect(sharedClient.prepareForOneOff).not.toHaveBeenCalled();
-    expect(releaseSharedClientInstanceMock).toHaveBeenCalledWith(sharedClient, "persist");
-  });
-
-  it("reuses active monitor client when available", async () => {
-    const activeClient = createMockMatrixClient();
-    getActiveMatrixClientMock.mockReturnValue(activeClient);
-
-    const result = await withResolvedActionClient(
-      { cfg: TEST_CFG, accountId: "default" },
-      async (client) => {
-        expect(client).toBe(activeClient);
-        return "ok";
-      },
-    );
-
-    expect(result).toBe("ok");
-    expect(acquireSharedMatrixClientMock).not.toHaveBeenCalled();
-    expect(activeClient["stop"]).not.toHaveBeenCalled();
-  });
-
-  it("starts active clients when started readiness is required", async () => {
-    const activeClient = createMockMatrixClient();
-    getActiveMatrixClientMock.mockReturnValue(activeClient);
-
-    await withStartedActionClient({ cfg: TEST_CFG, accountId: "default" }, async (client) => {
-      expect(client).toBe(activeClient);
-    });
-
-    expect(activeClient["start"]).toHaveBeenCalledTimes(1);
-    expect(activeClient["prepareForOneOff"]).not.toHaveBeenCalled();
-    expect(activeClient["stop"]).not.toHaveBeenCalled();
-    expect(activeClient["stopAndPersist"]).not.toHaveBeenCalled();
-  });
-
-  it("uses the implicit resolved account id for active client lookup and storage", async () => {
-    loadConfigMock.mockReturnValue({
-      channels: {
-        matrix: {
-          accounts: {
-            ops: {
-              homeserver: "https://ops.example.org",
-              userId: "@ops:example.org",
-              accessToken: "ops-token",
-            },
-          },
-        },
-      },
-    });
-    resolveMatrixAuthContextMock.mockReturnValue({
-      cfg: loadConfigMock(),
-      env: process.env,
-      accountId: "ops",
-      resolved: {
-        homeserver: "https://ops.example.org",
-        userId: "@ops:example.org",
-        accessToken: "ops-token",
-        deviceId: "OPSDEVICE",
-        encryption: true,
-      },
-    });
-    await withResolvedActionClient({ cfg: loadConfigMock() as never }, async () => {});
-
     await expectOneOffSharedMatrixClient({
-      cfg: loadConfigMock(),
-      accountId: "ops",
+      prepareForOneOffCalls: 0,
+      startCalls: 1,
+      releaseMode: "persist",
+    });
+  });
+
+  it("leaves implicit account selection to the shared client owner", async () => {
+    await withResolvedActionClient({ cfg: TEST_CFG }, async () => {});
+
+    expect(acquireSharedMatrixClientMock).toHaveBeenCalledExactlyOnceWith({
+      cfg: TEST_CFG,
+      timeoutMs: undefined,
+      accountId: undefined,
+      role: "transient",
     });
   });
 
@@ -180,42 +122,9 @@ describe("action client helpers", () => {
     });
   });
 
-  it("stops shared action clients after wrapped calls succeed", async () => {
+  it("releases shared action clients when the wrapped call throws", async () => {
     const sharedClient = createMockMatrixClient();
-    acquireSharedMatrixClientMock.mockResolvedValue(sharedClient);
-
-    const result = await withResolvedActionClient(
-      { cfg: TEST_CFG, accountId: "default" },
-      async (client) => {
-        expect(client).toBe(sharedClient);
-        return "ok";
-      },
-    );
-
-    expect(result).toBe("ok");
-    expect(releaseSharedClientInstanceMock).toHaveBeenCalledWith(sharedClient, "stop");
-  });
-
-  it("can discard read-only shared action clients without persisting crypto state", async () => {
-    const sharedClient = createMockMatrixClient();
-    acquireSharedMatrixClientMock.mockResolvedValue(sharedClient);
-
-    const result = await withResolvedActionClient(
-      { cfg: TEST_CFG, accountId: "default" },
-      async (client) => {
-        expect(client).toBe(sharedClient);
-        return "ok";
-      },
-      "discard",
-    );
-
-    expect(result).toBe("ok");
-    expect(releaseSharedClientInstanceMock).toHaveBeenCalledWith(sharedClient, "discard");
-  });
-
-  it("stops shared action clients when the wrapped call throws", async () => {
-    const sharedClient = createMockMatrixClient();
-    acquireSharedMatrixClientMock.mockResolvedValue(sharedClient);
+    setAcquiredMatrixClient(sharedClient);
 
     await expect(
       withResolvedActionClient({ cfg: TEST_CFG, accountId: "default" }, async () => {
@@ -223,25 +132,26 @@ describe("action client helpers", () => {
       }),
     ).rejects.toThrow("boom");
 
-    expect(releaseSharedClientInstanceMock).toHaveBeenCalledWith(sharedClient, "stop");
+    expect(sharedLeaseReleaseMock).toHaveBeenCalledWith({ mode: "persist" });
   });
 
   it("resolves room ids before running wrapped room actions", async () => {
     const sharedClient = createMockMatrixClient();
-    acquireSharedMatrixClientMock.mockResolvedValue(sharedClient);
+    const lease = setAcquiredMatrixClient(sharedClient);
     resolveMatrixRoomIdMock.mockResolvedValue("!room:example.org");
 
     const result = await withResolvedRoomAction(
       "room:#ops:example.org",
       { cfg: TEST_CFG, accountId: "default" },
-      async (client, resolvedRoom) => {
+      async (client, resolvedRoom, abortSignal) => {
         expect(client).toBe(sharedClient);
+        expect(abortSignal).toBe(lease.abortSignal);
         return resolvedRoom;
       },
     );
 
     expect(resolveMatrixRoomIdMock).toHaveBeenCalledWith(sharedClient, "room:#ops:example.org");
     expect(result).toBe("!room:example.org");
-    expect(releaseSharedClientInstanceMock).toHaveBeenCalledWith(sharedClient, "stop");
+    expect(sharedLeaseReleaseMock).toHaveBeenCalledWith({ mode: "persist" });
   });
 });

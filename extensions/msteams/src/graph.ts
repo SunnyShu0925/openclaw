@@ -1,16 +1,45 @@
-// Msteams plugin module implements graph behavior.
-import { readProviderJsonResponse } from "openclaw/plugin-sdk/provider-http";
-import { fetchWithSsrFGuard, type MSTeamsConfig } from "../runtime-api.js";
-import { GRAPH_ROOT } from "./attachments/shared.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  captureChannelReadAuthority,
+  responseWithRelease,
+} from "openclaw/plugin-sdk/fetch-runtime";
+import {
+  createProviderHttpError,
+  readProviderJsonResponse,
+} from "openclaw/plugin-sdk/provider-http";
+import { fetchWithSsrFGuard, type OpenClawConfig } from "../runtime-api.js";
+import { resolveMSTeamsRuntimeAccount } from "./accounts.js";
+import { PUBLIC_GRAPH_ORIGIN, resolveGraphOrigin } from "./attachments/shared.js";
 import { resolveMSTeamsSdkCloudOptions } from "./cloud.js";
-import { createMSTeamsHttpError } from "./http-error.js";
-import { responseWithRelease } from "./response-with-release.js";
+import {
+  resolveMSTeamsRequestTimeoutMs,
+  type MSTeamsRequestDeadline,
+  withMSTeamsRequestDeadline,
+} from "./request-timeout.js";
 import { createMSTeamsTokenProvider, loadMSTeamsSdkWithAuth } from "./sdk.js";
-import { readAccessToken } from "./token-response.js";
-import { resolveDelegatedAccessToken, resolveMSTeamsCredentials } from "./token.js";
+import { resolveDelegatedAccessToken } from "./token.js";
 import { buildUserAgent } from "./user-agent.js";
 
-const GRAPH_BETA = "https://graph.microsoft.com/beta";
+const graphRequestCurrentness = new AsyncLocalStorage<(() => void) | undefined>();
+
+export function runWithMSTeamsGraphRequestCurrentness<T>(
+  assertCurrent: (() => void) | undefined,
+  work: () => T,
+): T {
+  assertCurrent?.();
+  return graphRequestCurrentness.run(assertCurrent, work);
+}
+
+function captureGraphRequestCurrentness(assertReadAuthority: (() => void) | undefined) {
+  const assertCurrent = graphRequestCurrentness.getStore();
+  if (!assertCurrent) {
+    return assertReadAuthority;
+  }
+  return () => {
+    assertReadAuthority?.();
+    assertCurrent();
+  };
+}
 
 export type GraphUser = {
   id?: string;
@@ -19,57 +48,56 @@ export type GraphUser = {
   mail?: string;
 };
 
-type GraphGroup = {
-  id?: string;
-  displayName?: string;
-};
+export type GraphGroup = Pick<GraphUser, "id" | "displayName">;
 
-type GraphChannel = {
-  id?: string;
-  displayName?: string;
-};
+export type GraphChannel = Pick<GraphUser, "id" | "displayName">;
 
-export type GraphResponse<T> = { value?: T[] };
+export type GraphResponse<T> = { value?: T[]; "@odata.nextLink"?: string };
 
-export function normalizeQuery(value?: string | null): string {
-  return value?.trim() ?? "";
-}
+export type MSTeamsGraphToken = { accessToken: string; origin: string };
 
 export function escapeOData(value: string): string {
   return value.replace(/'/g, "''");
 }
 
 async function requestGraph(params: {
-  token: string;
+  token: MSTeamsGraphToken;
   path: string;
   method?: "GET" | "POST" | "PATCH" | "DELETE";
-  root?: string;
+  beta?: boolean;
+  absoluteUrl?: string;
   headers?: Record<string, string>;
   body?: unknown;
   errorPrefix?: string;
+  deadline?: MSTeamsRequestDeadline;
 }): Promise<Response> {
+  const assertReadAuthority = captureChannelReadAuthority();
+  const assertRequestCurrent = captureGraphRequestCurrentness(assertReadAuthority);
+  assertRequestCurrent?.();
   const hasBody = params.body !== undefined;
-  const url = `${params.root ?? GRAPH_ROOT}${params.path}`;
-  const currentFetch = globalThis.fetch;
+  const url =
+    params.absoluteUrl ?? `${params.token.origin}/${params.beta ? "beta" : "v1.0"}${params.path}`;
   const { response, release } = await fetchWithSsrFGuard({
     url,
-    fetchImpl: async (input, guardedInit) => await currentFetch(input, guardedInit),
     init: {
       method: params.method,
       headers: {
         "User-Agent": buildUserAgent(),
-        Authorization: `Bearer ${params.token}`,
+        Authorization: `Bearer ${params.token.accessToken}`,
         ...(hasBody ? { "Content-Type": "application/json" } : {}),
         ...params.headers,
       },
       body: hasBody ? JSON.stringify(params.body) : undefined,
     },
-    auditContext: "msteams.graph",
+    auditContext: params.absoluteUrl ? "msteams.graph.absolute" : "msteams.graph",
+    timeoutMs: resolveMSTeamsRequestTimeoutMs(params.deadline),
+    beforeRequest: assertRequestCurrent,
   });
   let releaseInFinally = true;
   try {
+    assertReadAuthority?.();
     if (!response.ok) {
-      throw await createMSTeamsHttpError(
+      throw await createProviderHttpError(
         response,
         `${params.errorPrefix ?? "Graph"} ${params.path} failed`,
       );
@@ -84,118 +112,110 @@ async function requestGraph(params: {
 }
 
 async function readOptionalGraphJson<T>(res: Response, label: string): Promise<T> {
-  // Use optional chaining to stay resilient to partial test mocks that do not
-  // provide a status or Headers instance (they only shim `ok` + `json()`).
-  if (res.status === 204 || res.headers?.get?.("content-length") === "0") {
+  if (res.status === 204 || res.headers.get("content-length") === "0") {
     return undefined as T;
   }
   return await readProviderJsonResponse<T>(res, label);
 }
 
-export async function fetchGraphJson<T>(params: {
-  token: string;
+export async function mutateGraphJson<T>(params: {
+  token: MSTeamsGraphToken;
   path: string;
-  headers?: Record<string, string>;
-  /** HTTP method; defaults to "GET" */
-  method?: string;
-  /** Request body (serialized as JSON). Only used for non-GET methods. */
+  method: "POST" | "PATCH";
   body?: unknown;
+  beta?: boolean;
 }): Promise<T> {
-  const res = await requestGraph({
+  const errorPrefix = `Graph${params.beta ? " beta" : ""} ${params.method}`;
+  const response = await requestGraph({
     token: params.token,
     path: params.path,
-    method: params.method as "GET" | "POST" | "DELETE" | undefined,
+    method: params.method,
     body: params.body,
-    headers: params.headers,
+    beta: params.beta,
+    errorPrefix,
   });
-  return await readOptionalGraphJson<T>(res, `Graph ${params.path} failed`);
+  return readOptionalGraphJson<T>(response, `${errorPrefix} ${params.path} failed`);
 }
 
-/**
- * Fetch JSON from an absolute Graph API URL (for example @odata.nextLink
- * pagination URLs) without prepending GRAPH_ROOT.
- */
-export async function fetchGraphAbsoluteUrl<T>(params: {
-  token: string;
-  url: string;
+export async function fetchGraphJson<T>(params: {
+  token: MSTeamsGraphToken;
+  path: string;
   headers?: Record<string, string>;
+  deadline?: MSTeamsRequestDeadline;
 }): Promise<T> {
-  const { response, release } = await fetchWithSsrFGuard({
-    url: params.url,
-    init: {
-      headers: {
-        "User-Agent": buildUserAgent(),
-        Authorization: `Bearer ${params.token}`,
-        ...params.headers,
-      },
-    },
-    auditContext: "msteams.graph.absolute",
-  });
+  const assertReadAuthority = captureChannelReadAuthority();
   try {
-    if (!response.ok) {
-      throw await createMSTeamsHttpError(response, `Graph ${params.url} failed`);
-    }
-    return await readProviderJsonResponse<T>(response, `Graph ${params.url} failed`);
+    const res = await requestGraph({
+      token: params.token,
+      path: params.path,
+      headers: params.headers,
+      deadline: params.deadline,
+    });
+    return await readOptionalGraphJson<T>(res, `Graph ${params.path} failed`);
   } finally {
-    await release();
+    assertReadAuthority?.();
   }
 }
 
-/** Graph collection response with optional pagination link. */
-type GraphPagedResponse<T> = {
-  value?: T[];
-  "@odata.nextLink"?: string;
-};
+export async function fetchGraphAbsoluteUrl<T>(params: {
+  token: MSTeamsGraphToken;
+  url: string;
+}): Promise<T> {
+  const assertReadAuthority = captureChannelReadAuthority();
+  try {
+    const response = await requestGraph({
+      token: params.token,
+      path: params.url,
+      absoluteUrl: params.url,
+    });
+    return await readProviderJsonResponse<T>(response, `Graph ${params.url} failed`);
+  } finally {
+    assertReadAuthority?.();
+  }
+}
 
-/** Result of a paginated Graph API fetch. */
-type PaginatedResult<T> = {
+export type PaginatedResult<T> = {
   items: T[];
   truncated: boolean;
   found?: T;
 };
 
-/**
- * Fetch all pages of a Graph API collection, following @odata.nextLink.
- * Optionally stop early when `findOne` matches an item.
- */
 export async function fetchAllGraphPages<T>(params: {
-  token: string;
+  token: MSTeamsGraphToken;
   path: string;
   headers?: Record<string, string>;
-  /** Max pages to fetch before stopping. Default: 50. */
+  deadline?: MSTeamsRequestDeadline;
   maxPages?: number;
-  /** Stop pagination early when this predicate returns true. */
   findOne?: (item: T) => boolean;
+  collectItems?: boolean;
 }): Promise<PaginatedResult<T>> {
   const maxPages = params.maxPages ?? 50;
   const items: T[] = [];
   let nextPath: string | undefined = params.path;
 
   for (let page = 0; page < maxPages && nextPath; page++) {
-    const res: GraphPagedResponse<T> = await fetchGraphJson<GraphPagedResponse<T>>({
+    const res: GraphResponse<T> = await fetchGraphJson<GraphResponse<T>>({
       token: params.token,
       path: nextPath,
       headers: params.headers,
+      ...(params.deadline ? { deadline: params.deadline } : {}),
     });
 
     const pageItems = res.value ?? [];
 
-    if (params.findOne) {
-      const match = pageItems.find(params.findOne);
-      if (match) {
-        items.push(...pageItems);
-        return { items, truncated: false, found: match };
-      }
+    const match = params.findOne ? pageItems.find(params.findOne) : undefined;
+    if (params.collectItems !== false) {
+      items.push(...pageItems);
+    }
+    if (match) {
+      return { items, truncated: false, found: match };
     }
 
-    items.push(...pageItems);
-
-    // @odata.nextLink is an absolute URL; strip the Graph root to get a relative path
     const rawNext: string | undefined = res["@odata.nextLink"];
     if (rawNext) {
       nextPath = rawNext
-        .replace("https://graph.microsoft.com/v1.0", "")
-        .replace("https://graph.microsoft.com/beta", "");
+        .replace(`${params.token.origin}/v1.0`, "")
+        .replace(`${params.token.origin}/beta`, "");
     } else {
       nextPath = undefined;
     }
@@ -206,10 +226,22 @@ export async function fetchAllGraphPages<T>(params: {
 
 export async function resolveGraphToken(
   cfg: unknown,
-  options?: { preferDelegated?: boolean },
-): Promise<string> {
-  const msteamsCfg = (cfg as { channels?: { msteams?: MSTeamsConfig } })?.channels?.msteams;
-  const creds = resolveMSTeamsCredentials(msteamsCfg);
+  options?: { accountId?: string | null; preferDelegated?: boolean },
+): Promise<MSTeamsGraphToken> {
+  const assertRequestCurrent = captureGraphRequestCurrentness(captureChannelReadAuthority());
+  assertRequestCurrent?.();
+  const openClawCfg = cfg as OpenClawConfig;
+  const {
+    accountId,
+    config: msteamsCfg,
+    credentials: creds,
+  } = resolveMSTeamsRuntimeAccount({
+    cfg: openClawCfg,
+    accountId: options?.accountId,
+  });
+  if (openClawCfg.channels?.msteams?.enabled === false || msteamsCfg.enabled === false) {
+    throw new Error("MS Teams account disabled: " + accountId);
+  }
   if (!creds) {
     throw new Error("MS Teams credentials missing");
   }
@@ -219,94 +251,60 @@ export async function resolveGraphToken(
     );
   }
 
-  // Try delegated token if requested and configured
   if (options?.preferDelegated && msteamsCfg?.delegatedAuth?.enabled && creds.type === "secret") {
     const delegated = await resolveDelegatedAccessToken({
       tenantId: creds.tenantId,
       clientId: creds.appId,
       clientSecret: creds.appPassword,
+      accountId,
     });
+    assertRequestCurrent?.();
     if (delegated) {
-      return delegated;
+      return { accessToken: delegated, origin: PUBLIC_GRAPH_ORIGIN };
     }
-    // Fall through to app-only token
   }
 
   const { app } = await loadMSTeamsSdkWithAuth(creds, resolveMSTeamsSdkCloudOptions(msteamsCfg));
+  assertRequestCurrent?.();
   const tokenProvider = createMSTeamsTokenProvider(app);
-  const graphTokenValue = await tokenProvider.getAccessToken("https://graph.microsoft.com");
-  const accessToken = readAccessToken(graphTokenValue);
+  const accessToken = await withMSTeamsRequestDeadline({
+    label: "MS Teams Graph token",
+    work: () => tokenProvider.getAccessToken("https://graph.microsoft.com"),
+  });
+  assertRequestCurrent?.();
   if (!accessToken) {
     throw new Error("MS Teams graph token unavailable");
   }
-  return accessToken;
+  return { accessToken, origin: resolveGraphOrigin(tokenProvider) };
 }
 
-export async function listTeamsByName(token: string, query: string): Promise<GraphGroup[]> {
+export async function listTeamsByNameWithPageInfo(
+  token: MSTeamsGraphToken,
+  query: string,
+): Promise<PaginatedResult<GraphGroup>> {
   const escaped = escapeOData(query);
   const filter = `resourceProvisioningOptions/Any(x:x eq 'Team') and startsWith(displayName,'${escaped}')`;
   const path = `/groups?$filter=${encodeURIComponent(filter)}&$select=id,displayName`;
-  const { items } = await fetchAllGraphPages<GraphGroup>({ token, path, maxPages: 5 });
-  return items;
+  return await fetchAllGraphPages<GraphGroup>({ token, path });
 }
 
-export async function postGraphJson<T>(params: {
-  token: string;
+export async function deleteGraphRequest(params: {
+  token: MSTeamsGraphToken;
   path: string;
-  body?: unknown;
-}): Promise<T> {
-  const res = await requestGraph({
-    token: params.token,
-    path: params.path,
-    method: "POST",
-    body: params.body,
-    errorPrefix: "Graph POST",
-  });
-  return readOptionalGraphJson<T>(res, `Graph POST ${params.path} failed`);
-}
-
-export async function postGraphBetaJson<T>(params: {
-  token: string;
-  path: string;
-  body?: unknown;
-}): Promise<T> {
-  const res = await requestGraph({
-    token: params.token,
-    path: params.path,
-    method: "POST",
-    root: GRAPH_BETA,
-    body: params.body,
-    errorPrefix: "Graph beta POST",
-  });
-  return readOptionalGraphJson<T>(res, `Graph beta POST ${params.path} failed`);
-}
-
-export async function deleteGraphRequest(params: { token: string; path: string }): Promise<void> {
-  await requestGraph({
+}): Promise<void> {
+  const response = await requestGraph({
     token: params.token,
     path: params.path,
     method: "DELETE",
     errorPrefix: "Graph DELETE",
   });
+  await response.body?.cancel().catch(() => undefined);
 }
 
-export async function patchGraphJson<T>(params: {
-  token: string;
-  path: string;
-  body?: unknown;
-}): Promise<T> {
-  const res = await requestGraph({
-    token: params.token,
-    path: params.path,
-    method: "PATCH",
-    body: params.body,
-    errorPrefix: "Graph PATCH",
-  });
-  return readOptionalGraphJson<T>(res, `Graph PATCH ${params.path} failed`);
-}
-
-export async function listChannelsForTeam(token: string, teamId: string): Promise<GraphChannel[]> {
+export async function listChannelsForTeamWithPageInfo(
+  token: MSTeamsGraphToken,
+  teamId: string,
+): Promise<PaginatedResult<GraphChannel>> {
   const path = `/teams/${encodeURIComponent(teamId)}/channels?$select=id,displayName`;
-  const { items } = await fetchAllGraphPages<GraphChannel>({ token, path, maxPages: 10 });
-  return items;
+  return await fetchAllGraphPages<GraphChannel>({ token, path });
 }

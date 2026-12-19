@@ -1,7 +1,9 @@
-// Env path guidance tests cover user-facing guidance for skill path environment config.
 import fs from "node:fs";
 import path from "node:path";
+import JSON5 from "json5";
 import { describe, expect, it } from "vitest";
+import { validateConfigObjectRaw } from "../../config/validation-core.js";
+import { resolveSkillConfig } from "./config.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
 
@@ -13,23 +15,18 @@ type GuidanceCase = {
 
 const CASES: GuidanceCase[] = [
   {
-    file: "skills/session-logs/SKILL.md",
-    required: ["OPENCLAW_STATE_DIR"],
-    forbidden: [
-      "for f in ~/.openclaw/agents/<agentId>/sessions/*.jsonl",
-      'rg -l "phrase" ~/.openclaw/agents/<agentId>/sessions/*.jsonl',
-      "~/.openclaw/agents/<agentId>/sessions/<id>.jsonl",
-    ],
-  },
-  {
     file: "skills/gh-issues/SKILL.md",
     required: ["OPENCLAW_CONFIG_PATH"],
     forbidden: ["cat ~/.openclaw/openclaw.json"],
   },
   {
     file: "extensions/canvas/skills/canvas/SKILL.md",
-    required: ["OPENCLAW_CONFIG_PATH"],
-    forbidden: ["cat ~/.openclaw/openclaw.json"],
+    forbidden: [
+      "OPENCLAW_CONFIG_PATH",
+      "OPENCLAW_STATE_DIR",
+      "~/.openclaw/canvas",
+      "cat ~/.openclaw/openclaw.json",
+    ],
   },
   {
     file: "skills/openai-whisper-api/SKILL.md",
@@ -50,12 +47,35 @@ const CASES: GuidanceCase[] = [
   },
   {
     file: "skills/coding-agent/SKILL.md",
-    required: ["OPENCLAW_STATE_DIR"],
-    forbidden: ["NEVER start Codex in ~/.openclaw/"],
+    required: [
+      "OPENCLAW_STATE_DIR",
+      "CODEX_WORKER_HOME",
+      'CODEX_HOME="$CODEX_WORKER_HOME" codex login status',
+      "env -u CODEX_API_KEY -u CODEX_ACCESS_TOKEN -u OPENAI_API_KEY",
+    ],
+    forbidden: [
+      "NEVER start Codex in ~/.openclaw/",
+      'command:"codex exec - < \\"$PROMPT\\""',
+      "CODEX_HOME=~/.codex",
+      "CODEX_HOME=/absolute/codex-worker-home",
+    ],
   },
 ];
 
 describe("bundled skill env-path guidance", () => {
+  it("loads the API key from the Whisper configuration example", () => {
+    const guide = fs.readFileSync(
+      path.join(REPO_ROOT, "skills/openai-whisper-api/SKILL.md"),
+      "utf8",
+    );
+    const example = guide.match(/```json5\s+([\s\S]*?)```/u)?.[1];
+    const result = validateConfigObjectRaw(JSON5.parse(example ?? ""));
+    if (!result.ok) {
+      throw new Error(JSON.stringify(result.issues));
+    }
+    expect(resolveSkillConfig(result.config, "openai-whisper-api")?.apiKey).toBe("OPENAI_KEY_HERE");
+  });
+
   it.each(CASES)(
     "keeps $file aligned with OPENCLAW env overrides",
     ({ file, required, forbidden }) => {
@@ -68,4 +88,14 @@ describe("bundled skill env-path guidance", () => {
       }
     },
   );
+  it("isolates every bundled Codex worker launch from ambient auth", () => {
+    const content = fs.readFileSync(path.join(REPO_ROOT, "skills/coding-agent/SKILL.md"), "utf8");
+    const launches = content.split("\n").filter((line) => line.includes("codex exec -"));
+
+    expect(launches).toHaveLength(2);
+    for (const launch of launches) {
+      expect(launch).toContain("env -u CODEX_API_KEY -u CODEX_ACCESS_TOKEN -u OPENAI_API_KEY");
+      expect(launch).toContain('CODEX_HOME=\\"$HOME/.codex-coding-agent\\"');
+    }
+  });
 });

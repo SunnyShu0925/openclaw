@@ -1,4 +1,3 @@
-// Slack plugin module implements doctor contract behavior.
 import type {
   ChannelDoctorConfigMutation,
   ChannelDoctorLegacyConfigRule,
@@ -6,86 +5,106 @@ import type {
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import {
   asObjectRecord,
+  defineChannelAliasMigration,
+  defineKeyMoveMigration,
   hasLegacyAccountStreamingAliases,
-  hasLegacyStreamingAliases,
-  normalizeLegacyChannelAliases,
-} from "openclaw/plugin-sdk/runtime-doctor";
+  normalizeChannelConfigEntries,
+  stripRetiredChannelKeys,
+} from "openclaw/plugin-sdk/runtime-doctor-migrations";
 import { resolveSlackNativeStreaming, resolveSlackStreamingMode } from "./streaming-compat.js";
 
-function hasLegacySlackStreamingAliases(value: unknown): boolean {
-  return hasLegacyStreamingAliases(value, { includeNativeTransport: true });
-}
+const streamingAliasMigration = defineChannelAliasMigration({
+  channelId: "slack",
+  streaming: {
+    defaultMode: "partial",
+    resolveMode: resolveSlackStreamingMode,
+    resolveNativeTransport: resolveSlackNativeStreaming,
+  },
+  dm: { root: true, accounts: true },
+});
 
-function hasLegacySlackChannelAllowAlias(value: unknown): boolean {
-  const channels = asObjectRecord(asObjectRecord(value)?.channels);
-  if (!channels) {
-    return false;
+const dmReplyModeMigration = defineKeyMoveMigration({
+  from: ["dm", "replyToMode"],
+  to: ["replyToModeByChatType", "direct"],
+});
+
+const threadMentionPolicyMigration = defineKeyMoveMigration({
+  from: ["thread", "requireExplicitMention"],
+  to: ["implicitMentions", "threadParticipation"],
+  map: (value) => (typeof value === "boolean" ? { value: !value } : null),
+  pruneEmptySource: true,
+  movedMessage: ({ sourcePath, targetPath, mappedValue }) =>
+    `Moved ${sourcePath} → ${targetPath} (${String(mappedValue)}).`,
+});
+
+function hasInteractiveRepliesCapability(value: unknown): boolean {
+  const capabilities = asObjectRecord(value)?.capabilities;
+  if (Array.isArray(capabilities)) {
+    return capabilities.some(
+      (entry) => typeof entry === "string" && entry.trim().toLowerCase() === "interactivereplies",
+    );
   }
-  return Object.values(channels).some((channel) =>
-    Object.hasOwn(asObjectRecord(channel) ?? {}, "allow"),
+  const capabilitiesRecord = asObjectRecord(capabilities);
+  return Boolean(
+    capabilitiesRecord &&
+    (Object.keys(capabilitiesRecord).length === 0 ||
+      Object.hasOwn(capabilitiesRecord, "interactiveReplies")),
   );
 }
 
-function normalizeSlackChannelAllowAliases(params: {
-  channels: Record<string, unknown>;
-  pathPrefix: string;
-  changes: string[];
-}): { channels: Record<string, unknown>; changed: boolean } {
-  let changed = false;
-  const nextChannels = { ...params.channels };
-  for (const [channelId, channelValue] of Object.entries(params.channels)) {
-    const channel = asObjectRecord(channelValue);
-    if (!channel || !Object.hasOwn(channel, "allow")) {
-      continue;
-    }
-    const nextChannel = { ...channel };
-    if (nextChannel.enabled === undefined) {
-      nextChannel.enabled = channel.allow;
-      params.changes.push(
-        `Moved ${params.pathPrefix}.${channelId}.allow → ${params.pathPrefix}.${channelId}.enabled.`,
-      );
-    } else {
-      params.changes.push(
-        `Removed ${params.pathPrefix}.${channelId}.allow (${params.pathPrefix}.${channelId}.enabled already set).`,
-      );
-    }
-    delete nextChannel.allow;
-    nextChannels[channelId] = nextChannel;
-    changed = true;
-  }
-  return { channels: nextChannels, changed };
+function hasEnterpriseOrgInstall(value: unknown): boolean {
+  return Object.hasOwn(asObjectRecord(value) ?? {}, "enterpriseOrgInstall");
 }
 
 export const legacyConfigRules: ChannelDoctorLegacyConfigRule[] = [
+  ...streamingAliasMigration.legacyConfigRules,
   {
-    path: ["channels", "slack"],
+    path: ["channels", "slack", "enterpriseOrgInstall"],
     message:
-      "channels.slack.streamMode, channels.slack.streaming (scalar), chunkMode, blockStreaming, blockStreamingCoalesce, and nativeStreaming are legacy; use channels.slack.streaming.{mode,chunkMode,block.enabled,block.coalesce,nativeTransport}.",
-    match: hasLegacySlackStreamingAliases,
+      'channels.slack.enterpriseOrgInstall is retired; Slack now detects org-wide installations automatically. Run "openclaw doctor --fix".',
   },
   {
     path: ["channels", "slack", "accounts"],
     message:
-      "channels.slack.accounts.<id>.streamMode, streaming (scalar), chunkMode, blockStreaming, blockStreamingCoalesce, and nativeStreaming are legacy; use channels.slack.accounts.<id>.streaming.{mode,chunkMode,block.enabled,block.coalesce,nativeTransport}.",
-    match: (value) => hasLegacyAccountStreamingAliases(value, hasLegacySlackStreamingAliases),
+      'channels.slack.accounts.<id>.enterpriseOrgInstall is retired; Slack now detects org-wide installations automatically. Run "openclaw doctor --fix".',
+    match: (value) => hasLegacyAccountStreamingAliases(value, hasEnterpriseOrgInstall),
   },
   {
     path: ["channels", "slack"],
     message:
-      'channels.slack.channels.<id>.allow is legacy; use channels.slack.channels.<id>.enabled instead. Run "openclaw doctor --fix".',
-    match: hasLegacySlackChannelAllowAlias,
+      'channels.slack.capabilities.interactiveReplies is retired; use typed presentation actions instead. Run "openclaw doctor --fix".',
+    match: hasInteractiveRepliesCapability,
   },
   {
     path: ["channels", "slack", "accounts"],
     message:
-      'channels.slack.accounts.<id>.channels.<id>.allow is legacy; use channels.slack.accounts.<id>.channels.<id>.enabled instead. Run "openclaw doctor --fix".',
-    match: (value) => {
-      const accounts = asObjectRecord(value);
-      if (!accounts) {
-        return false;
-      }
-      return Object.values(accounts).some((account) => hasLegacySlackChannelAllowAlias(account));
-    },
+      'channels.slack.accounts.<id>.capabilities.interactiveReplies is retired; use typed presentation actions instead. Run "openclaw doctor --fix".',
+    match: (value) => hasLegacyAccountStreamingAliases(value, hasInteractiveRepliesCapability),
+  },
+  {
+    path: ["channels", "slack"],
+    message:
+      'channels.slack.dm.replyToMode moved to replyToModeByChatType.direct. Run "openclaw doctor --fix".',
+    match: dmReplyModeMigration.hasLegacy,
+  },
+  {
+    path: ["channels", "slack", "accounts"],
+    message:
+      'channels.slack.accounts.<id>.dm.replyToMode moved to replyToModeByChatType.direct. Run "openclaw doctor --fix".',
+    match: (value) => hasLegacyAccountStreamingAliases(value, dmReplyModeMigration.hasLegacy),
+  },
+  {
+    path: ["channels", "slack"],
+    message:
+      'channels.slack.thread.requireExplicitMention is legacy; use channels.slack.implicitMentions.threadParticipation instead. Run "openclaw doctor --fix".',
+    match: threadMentionPolicyMigration.hasLegacy,
+  },
+  {
+    path: ["channels", "slack", "accounts"],
+    message:
+      'channels.slack.accounts.<id>.thread.requireExplicitMention is legacy; use channels.slack.accounts.<id>.implicitMentions.threadParticipation instead. Run "openclaw doctor --fix".',
+    match: (value) =>
+      hasLegacyAccountStreamingAliases(value, threadMentionPolicyMigration.hasLegacy),
   },
 ];
 
@@ -94,80 +113,74 @@ export function normalizeCompatibilityConfig({
 }: {
   cfg: OpenClawConfig;
 }): ChannelDoctorConfigMutation {
-  const rawEntry = asObjectRecord((cfg.channels as Record<string, unknown> | undefined)?.slack);
-  if (!rawEntry) {
-    return { config: cfg, changes: [] };
-  }
-
   const changes: string[] = [];
-  let updated;
-  let changed;
-
-  const aliases = normalizeLegacyChannelAliases({
-    entry: rawEntry,
-    pathPrefix: "channels.slack",
-    changes,
-    normalizeDm: true,
-    normalizeAccountDm: true,
-    resolveStreamingOptions: (entry) => ({
-      resolvedMode: resolveSlackStreamingMode(entry),
-      resolvedNativeTransport: resolveSlackNativeStreaming(entry),
-    }),
+  const retired = stripRetiredChannelKeys({
+    cfg,
+    channelId: "slack",
+    keys: new Set(["enterpriseOrgInstall"]),
+    scope: "root-and-accounts",
+    onRemove: ({ key, pathPrefix }) =>
+      changes.push(
+        `Removed retired ${pathPrefix}.${key}; Slack detects org-wide installations automatically.`,
+      ),
   });
-  updated = aliases.entry;
-  changed = aliases.changed;
-
-  const channels = asObjectRecord(updated.channels);
-  if (channels) {
-    const normalized = normalizeSlackChannelAllowAliases({
-      channels,
-      pathPrefix: "channels.slack.channels",
-      changes,
-    });
-    if (normalized.changed) {
-      updated = { ...updated, channels: normalized.channels };
-      changed = true;
-    }
-  }
-
-  const accounts = asObjectRecord(updated.accounts);
-  if (accounts) {
-    let accountsChanged = false;
-    const nextAccounts = { ...accounts };
-    for (const [accountId, accountValue] of Object.entries(accounts)) {
-      const account = asObjectRecord(accountValue);
-      const channelEntries = asObjectRecord(account?.channels);
-      if (!account || !channelEntries) {
-        continue;
-      }
-      const normalized = normalizeSlackChannelAllowAliases({
-        channels: channelEntries,
-        pathPrefix: `channels.slack.accounts.${accountId}.channels`,
-        changes,
-      });
-      if (!normalized.changed) {
-        continue;
-      }
-      nextAccounts[accountId] = { ...account, channels: normalized.channels };
-      accountsChanged = true;
-    }
-    if (accountsChanged) {
-      updated = { ...updated, accounts: nextAccounts };
-      changed = true;
-    }
-  }
-
-  if (!changed) {
-    return { config: cfg, changes: [] };
-  }
-  return {
-    config: {
-      ...cfg,
-      channels: {
-        ...cfg.channels,
-        slack: updated as unknown as NonNullable<OpenClawConfig["channels"]>["slack"],
-      } as OpenClawConfig["channels"],
-    },
+  const aliases = streamingAliasMigration.normalizeChannelConfig({
+    cfg: retired.config,
     changes,
-  };
+  });
+  return normalizeChannelConfigEntries({
+    cfg: aliases.config,
+    channelId: "slack",
+    changes,
+    normalizeEntry: (params) => {
+      let { entry } = params;
+      let changed = false;
+      const capabilities = entry.capabilities;
+      let nextCapabilities: unknown[] | Record<string, unknown> | undefined;
+      let removedEmptyObject = false;
+      if (Array.isArray(capabilities)) {
+        const filtered = capabilities.filter(
+          (capability) =>
+            !(
+              typeof capability === "string" &&
+              capability.trim().toLowerCase() === "interactivereplies"
+            ),
+        );
+        if (filtered.length !== capabilities.length) {
+          nextCapabilities = filtered;
+        }
+      } else {
+        const capabilitiesRecord = asObjectRecord(capabilities);
+        if (
+          capabilitiesRecord &&
+          (Object.keys(capabilitiesRecord).length === 0 ||
+            Object.hasOwn(capabilitiesRecord, "interactiveReplies"))
+        ) {
+          removedEmptyObject = Object.keys(capabilitiesRecord).length === 0;
+          const { interactiveReplies: _retired, ...rest } = capabilitiesRecord;
+          nextCapabilities = rest;
+        }
+      }
+      if (nextCapabilities !== undefined) {
+        entry = { ...entry };
+        const isEmpty = Array.isArray(nextCapabilities)
+          ? nextCapabilities.length === 0
+          : Object.keys(nextCapabilities).length === 0;
+        if (isEmpty) {
+          delete entry.capabilities;
+        } else {
+          entry.capabilities = nextCapabilities;
+        }
+        params.changes.push(
+          removedEmptyObject
+            ? `Removed retired empty ${params.pathPrefix}.capabilities object; use typed presentation actions instead.`
+            : `Removed retired ${params.pathPrefix}.capabilities.interactiveReplies; use typed presentation actions instead.`,
+        );
+        changed = true;
+      }
+      const dm = dmReplyModeMigration.normalize({ ...params, entry });
+      const thread = threadMentionPolicyMigration.normalize({ ...params, entry: dm.entry });
+      return { entry: thread.entry, changed: changed || dm.changed || thread.changed };
+    },
+  });
 }

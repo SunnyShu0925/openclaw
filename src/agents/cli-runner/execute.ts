@@ -1,1538 +1,856 @@
-/**
- * Executes prepared CLI backend runs, including env isolation, streaming parse,
- * live-session routing, and diagnostics.
- */
 import crypto from "node:crypto";
-import {
-  beginMcpLoopbackToolCallCapture,
-  clearMcpLoopbackToolCallCapture,
-  type McpLoopbackToolCallStart,
-  waitForMcpLoopbackToolCallCaptureIdle,
-} from "../../gateway/mcp-http.loopback-runtime.js";
-import { shouldLogVerbose } from "../../globals.js";
-import { createAbortError } from "../../infra/abort-signal.js";
-import {
-  assertAgentRunLifecycleGenerationCurrent,
-  emitAgentEvent,
-} from "../../infra/agent-events.js";
+import { parse as parseSemver } from "semver";
+import { assertAgentRunLifecycleGenerationCurrent } from "../../infra/agent-events.js";
 import { isTruthyEnvValue } from "../../infra/env.js";
-import { formatErrorMessage } from "../../infra/errors.js";
+import { formatErrorMessage, toErrorObject } from "../../infra/errors.js";
 import {
-  resolveEventSessionKeyForPolicy,
-  resolveEventSessionRoutingPolicy,
-  scopedHeartbeatWakeOptionsForPolicy,
-} from "../../infra/event-session-routing.js";
-import { requestHeartbeat as requestHeartbeatImpl } from "../../infra/heartbeat-wake.js";
-import { sanitizeHostExecEnv } from "../../infra/host-env-security.js";
-import { shouldUseInternalSourceReplySink } from "../../infra/outbound/internal-source-reply.js";
-import { enqueueSystemEvent as enqueueSystemEventImpl } from "../../infra/system-events.js";
-import { getProcessSupervisor as getProcessSupervisorImpl } from "../../process/supervisor/index.js";
+  getInstallationTarget,
+  installationTargetEnv,
+  LOCAL_INSTALLATION_TARGET_UNSUPPORTED,
+} from "../../infra/installation-target-context.js";
+import { compareValidSemver } from "../../infra/semver.js";
+import type { ImageContent } from "../../llm/types.js";
+import { readRuntimePromptImageFactIndexes } from "../../media/runtime-prompt-image-provenance.js";
+import { enqueueCommandInLane } from "../../process/command-queue.js";
 import { applySkillEnvOverridesFromSnapshot } from "../../skills/runtime/env-overrides.js";
-import { appendBootstrapPromptWarning } from "../bootstrap-budget.js";
+import { resolveAdmittedRunActiveAssertion } from "../admitted-run-context.js";
 import {
-  createCliJsonlStreamingParser,
-  extractCliErrorMessage,
-  parseCliOutput,
-  type CliOutput,
-  type CliStreamingDelta,
-  type CliThinkingDelta,
-  type CliThinkingProgress,
-} from "../cli-output.js";
-import { classifyFailoverReason } from "../embedded-agent-helpers.js";
+  fingerprintCliRuntimeArtifact,
+  resolveCliRuntimeOwnerFingerprint,
+} from "../cli-auth-epoch.js";
+import { resolveCliExecutableIdentity } from "../cli-executable-identity.js";
+import { openingCliForks, type LiveCliForkRequester } from "../cli-fork-requester.js";
+import { hashCliImageTurnEntryId } from "../cli-image-turn-correlation.js";
+import type { CliNativeReplyCallbacks, CliOutput } from "../cli-output-contracts.js";
 import {
-  isDeliveredMessageToolOnlySourceReplyResult,
-  isDeliveredMessagingToolResult,
-} from "../embedded-agent-message-tool-source-reply.js";
-import {
-  isMessagingTool,
-  isMessagingToolDeliveryAction,
-  isMessagingToolSendAction,
-  isMessagingToolTargetEvidenceAction,
-} from "../embedded-agent-messaging.js";
-import type {
-  MessagingToolSend,
-  MessagingToolSourceReplyPayload,
-} from "../embedded-agent-messaging.types.js";
-import {
-  collectMessagingMediaUrlsFromRecord,
-  collectMessagingMediaUrlsFromToolResult,
-  extractMessagingToolSend,
-  extractMessagingToolSendResult,
-  extractMessagingToolSourceReplyPayload,
-  sanitizeToolArgs,
-  sanitizeToolResult,
-} from "../embedded-agent-subscribe.tools.js";
-import { FailoverError, resolveFailoverStatus } from "../failover-error.js";
+  detectImageReferences,
+  hasHydratableMediaImages,
+  buildPromptImageFailureNotice,
+} from "../embedded-agent-runner/run/images.js";
+import { prepareAgentExecScratch } from "../exec-scratch.js";
+import { findCliTimeoutError, recordModelFallbackStop } from "../failover-error.js";
+import { resolveFastModeForElapsed } from "../fast-mode.js";
+import { emitContextHandoff } from "../harness/context-handoff.js";
 import { applyPluginTextReplacements } from "../plugin-text-transforms.js";
 import { prepareCliBundleMcpCaptureAttempt } from "./bundle-mcp.js";
+import { runCliCleanup } from "./cleanup.js";
 import {
-  rotateClaudeLiveMcpCaptureKeyForContext,
-  runClaudeLiveSessionTurn,
-  shouldUseClaudeLiveSession,
-} from "./claude-live-session.js";
-import { prepareClaudeCliSkillsPlugin } from "./claude-skills-plugin.js";
-import { attachCliMessagingDeliveryEvidence } from "./delivery-evidence.js";
+  acceptsCliLiveSession,
+  buildCliLiveOwnerKey,
+  restartCliLiveSession,
+} from "./cli-live-session-registry.js";
+import { resolveCliSessionId } from "./cli-run-recovery.js";
+import { cliMcpCatalogDigest } from "./completion-mcp-startup.js";
 import {
-  buildCliSupervisorScopeKey,
-  buildClaudeOwnerKey,
+  attachCliMessagingDeliveryEvidence,
+  getCliMessagingDeliveryEvidence,
+} from "./delivery-evidence.js";
+import { createCliEventHandlers } from "./execute-events.js";
+import { NODE_CLAUDE_FORWARD_ENV_KEYS, resolveNodeClaudeAuthEnv } from "./execute-logging.js";
+import { stripGatewayLocalClaudeArgs } from "./execute-node-claude.js";
+import { executeCliProcess } from "./execute-process.js";
+import { createCliToolTracking } from "./execute-tool-tracking.js";
+import {
+  resolveCliExecutionInvocation,
+  resolveCliValidationLeadingArgv,
+} from "./execution-command.js";
+import { resolveCliChildEnv } from "./execution-env.js";
+import { readCliStreamRefusalOutput, recordCliStreamRefusalToolEffects } from "./exit-error.js";
+import {
   buildCliArgs,
-  resolveCliRunQueueKey,
-  enqueueCliRun,
+  isClaudeCliBackendId,
   prepareCliPromptImagePayload,
-  resolveCliNoOutputTimeoutMs,
-  resolveCliRunTimeoutOverrideMs,
+  resolveCliRunQueueKey,
   resolvePromptInput,
   resolveSessionIdToSend,
   resolveSystemPromptUsage,
+  selectCliForkImages,
   writeCliSystemPromptFile,
 } from "./helpers.js";
+import { cliBackendLog, CLI_BACKEND_LOG_OUTPUT_ENV } from "./log.js";
+import { createClaudeCliModelCallDiagnostics } from "./model-call-diagnostics.js";
+import { readCliPromptContext, toCliModelRequestPayload } from "./model-request-hook.js";
 import {
-  cliBackendLog,
-  CLI_BACKEND_LOG_OUTPUT_ENV,
-  formatCliBackendOutputDigest,
-  LEGACY_CLAUDE_CLI_LOG_OUTPUT_ENV,
-} from "./log.js";
-import type { CliReusableSession, PreparedCliRunContext } from "./types.js";
+  recallNativeSessionSystemPrompt,
+  rememberNativeReplyPrompt,
+  rememberNativeSessionSystemPrompt,
+} from "./native-session-system-prompt.js";
+import { composeCliPromptContext } from "./prompt-context.js";
+import { resolveCliNoOutputTimeoutMs, resolveCliRunTimeoutOverrideMs } from "./reliability.js";
+import { recordCliModelCompleted, recordCliTrajectoryEvent } from "./trajectory.js";
+import type { PreparedCliRunContext } from "./types.js";
 
-const executeDeps = {
-  getProcessSupervisor: getProcessSupervisorImpl,
-  enqueueSystemEvent: enqueueSystemEventImpl,
-  requestHeartbeat: requestHeartbeatImpl,
-  writeCliSystemPromptFile,
+function exactToolAvailabilityError(params: {
+  code: "unsupported" | "runtime-unavailable";
+  isolatedCompletion: boolean;
+  message: string;
+}): Error {
+  if (!params.isolatedCompletion) {
+    return new Error(params.message);
+  }
+  return Object.assign(new Error(params.message), {
+    name: "IsolatedCompletionRuntimeError",
+    code: params.code,
+  });
+}
+
+type ExecutePreparedCliRunOptions = CliNativeReplyCallbacks & {
+  promptImages?: ImageContent[];
+  promptImageFailedCount?: number;
+  forkImages?: ImageContent[];
+  onPhase?: (phase: "send" | "resolve" | "cleanup") => void;
+  onPromptPrepared?: (prompt: string) => void;
 };
 
-const CLI_RUNNER_OUTPUT_TAIL_BYTES = 64 * 1024;
-const CLI_RUNNER_OUTPUT_PARSE_BYTES = 1024 * 1024;
-const CLI_MESSAGING_EVIDENCE_MAX_CALLS = 64;
-const CLI_MCP_DELIVERY_DRAIN_GRACE_MS = 5_000;
-const CLI_MCP_REQUEST_ADMISSION_GRACE_MS = 250;
-const OPENCLAW_MCP_TOOL_PREFIX = "mcp__openclaw__";
-
-function normalizeCliMessagingToolName(toolName: string): string {
-  return toolName.startsWith(OPENCLAW_MCP_TOOL_PREFIX)
-    ? toolName.slice(OPENCLAW_MCP_TOOL_PREFIX.length)
-    : toolName;
-}
-
-function extractCliMessagingTarget(
-  context: PreparedCliRunContext,
-  toolName: string,
-  args: Record<string, unknown>,
-): MessagingToolSend | undefined {
-  const normalizedToolName = normalizeCliMessagingToolName(toolName);
-  const currentProvider = context.params.messageChannel ?? context.params.messageProvider;
-  const hasExplicitProvider =
-    (typeof args.provider === "string" && args.provider.trim().length > 0) ||
-    (typeof args.channel === "string" && args.channel.trim().length > 0);
-  const targetArgs =
-    normalizedToolName === "message" && currentProvider && !hasExplicitProvider
-      ? { ...args, provider: currentProvider }
-      : args;
-  if (!isMessagingToolTargetEvidenceAction(normalizedToolName, targetArgs)) {
-    return undefined;
-  }
-  return extractMessagingToolSend(normalizedToolName, targetArgs, {
-    config: context.params.config,
-    currentChannelId: context.params.currentChannelId,
-    currentThreadId: context.params.currentThreadTs,
-    currentMessageId: context.params.currentMessageId,
-  });
-}
-
-function buildMessagingToolSendEvidenceKey(send: MessagingToolSend): string {
-  return crypto
-    .createHash("sha256")
-    .update(
-      JSON.stringify([
-        send.tool,
-        send.provider,
-        send.accountId,
-        send.to,
-        send.threadId,
-        send.threadImplicit,
-        send.threadSuppressed,
-        send.text,
-        send.mediaUrls,
-      ]),
-    )
-    .digest("hex");
-}
-
-function buildCliMcpCaptureKey(context: PreparedCliRunContext): string | undefined {
-  if (!context.mcpDeliveryCapture) {
-    return undefined;
-  }
-  return crypto.randomUUID();
-}
-
-function extractCliMessagingContent(
-  args: Record<string, unknown>,
-  result: unknown,
-): Pick<MessagingToolSend, "text" | "mediaUrls"> {
-  const text = ["message", "SendMessage", "content", "text", "caption"]
-    .map((key) => args[key])
-    .find((value): value is string => typeof value === "string" && value.trim().length > 0);
-  const mediaUrls = [
-    ...collectMessagingMediaUrlsFromRecord(args),
-    ...collectMessagingMediaUrlsFromToolResult(result),
-  ].filter((url, index, all) => all.indexOf(url) === index);
-  return {
-    ...(text ? { text } : {}),
-    ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
-  };
-}
-
-function appendUniqueCliMessagingEvidence(
-  values: string[],
-  valueKeys: Set<string>,
-  additions: readonly string[],
-): void {
-  for (const addition of additions) {
-    if (!addition || valueKeys.has(addition)) {
-      continue;
-    }
-    if (values.length >= CLI_MESSAGING_EVIDENCE_MAX_CALLS) {
-      const removed = values.shift();
-      if (removed) {
-        valueKeys.delete(removed);
-      }
-    }
-    values.push(addition);
-    valueKeys.add(addition);
-  }
-}
-
-function appendCliOutputTail(tail: Buffer, chunk: string): Buffer {
-  if (!chunk) {
-    return tail;
-  }
-  const chunkBuffer = Buffer.from(chunk);
-  if (chunkBuffer.byteLength >= CLI_RUNNER_OUTPUT_TAIL_BYTES) {
-    return Buffer.from(chunkBuffer.subarray(chunkBuffer.byteLength - CLI_RUNNER_OUTPUT_TAIL_BYTES));
-  }
-  const next = Buffer.concat([tail, chunkBuffer], tail.byteLength + chunkBuffer.byteLength);
-  if (next.byteLength <= CLI_RUNNER_OUTPUT_TAIL_BYTES) {
-    return next;
-  }
-  return Buffer.from(next.subarray(next.byteLength - CLI_RUNNER_OUTPUT_TAIL_BYTES));
-}
-
-function appendCliOutputParseBuffer(
-  buffer: Buffer,
-  chunk: string,
-): { buffer: Buffer; exceeded: boolean } {
-  if (!chunk) {
-    return { buffer, exceeded: false };
-  }
-  const chunkBuffer = Buffer.from(chunk);
-  if (buffer.byteLength + chunkBuffer.byteLength > CLI_RUNNER_OUTPUT_PARSE_BYTES) {
-    const remainingBytes = CLI_RUNNER_OUTPUT_PARSE_BYTES - buffer.byteLength;
-    if (remainingBytes <= 0) {
-      return { buffer, exceeded: true };
-    }
-    return {
-      buffer: Buffer.concat(
-        [buffer, chunkBuffer.subarray(0, remainingBytes)],
-        CLI_RUNNER_OUTPUT_PARSE_BYTES,
-      ),
-      exceeded: true,
-    };
-  }
-  return {
-    buffer: Buffer.concat([buffer, chunkBuffer], buffer.byteLength + chunkBuffer.byteLength),
-    exceeded: false,
-  };
-}
-
-/** Overrides process/event dependencies for CLI runner execution tests. */
-export function setCliRunnerExecuteTestDeps(overrides: Partial<typeof executeDeps>): void {
-  Object.assign(executeDeps, overrides);
-}
-
-function createCliAbortError(): Error {
-  return createAbortError("CLI run aborted");
-}
-
-function buildCliLogArgs(params: {
-  args: string[];
-  systemPromptArg?: string;
-  sessionArg?: string;
-  modelArg?: string;
-  imageArg?: string;
-  argsPrompt?: string;
-}): string[] {
-  const logArgs: string[] = [];
-  for (let i = 0; i < params.args.length; i += 1) {
-    const arg = params.args[i] ?? "";
-    if (arg === params.systemPromptArg) {
-      const systemPromptValue = params.args[i + 1] ?? "";
-      logArgs.push(arg, `<systemPrompt:${systemPromptValue.length} chars>`);
-      i += 1;
-      continue;
-    }
-    if (arg === params.sessionArg) {
-      logArgs.push(arg, params.args[i + 1] ?? "");
-      i += 1;
-      continue;
-    }
-    if (arg === params.modelArg) {
-      logArgs.push(arg, params.args[i + 1] ?? "");
-      i += 1;
-      continue;
-    }
-    if (arg === params.imageArg) {
-      logArgs.push(arg, "<image>");
-      i += 1;
-      continue;
-    }
-    logArgs.push(arg);
-  }
-  if (params.argsPrompt) {
-    const promptIndex = logArgs.indexOf(params.argsPrompt);
-    if (promptIndex >= 0) {
-      logArgs[promptIndex] = `<prompt:${params.argsPrompt.length} chars>`;
-    }
-  }
-  return logArgs;
-}
-
-const CLI_ENV_AUTH_LOG_KEYS = [
-  "AI_GATEWAY_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_API_KEY_OLD",
-  "ANTHROPIC_API_TOKEN",
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_BASE_URL",
-  "ANTHROPIC_CUSTOM_HEADERS",
-  "ANTHROPIC_OAUTH_TOKEN",
-  "ANTHROPIC_UNIX_SOCKET",
-  "AZURE_OPENAI_API_KEY",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
-  "OPENAI_API_KEY",
-  "OPENAI_STEIPETE_API_KEY",
-  "OPENROUTER_API_KEY",
-] as const;
-
-const CLI_ENV_RUNTIME_LOG_KEYS = ["GEMINI_CLI_HOME", "GEMINI_CLI_SYSTEM_SETTINGS_PATH"] as const;
-
-const CLI_BACKEND_PRESERVE_ENV = "OPENCLAW_LIVE_CLI_BACKEND_PRESERVE_ENV";
-
-function parseCliBackendPreserveEnv(raw: string | undefined): Set<string> {
-  const trimmed = raw?.trim();
-  if (!trimmed) {
-    return new Set();
-  }
-  if (trimmed.startsWith("[")) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      return new Set(
-        Array.isArray(parsed)
-          ? parsed.filter((entry): entry is string => typeof entry === "string")
-          : [],
-      );
-    } catch {
-      return new Set();
-    }
-  }
-  return new Set(
-    trimmed
-      .split(/[,\s]+/)
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0),
-  );
-}
-
-function listPresentCliAuthEnvKeys(env: Record<string, string | undefined>): string[] {
-  return CLI_ENV_AUTH_LOG_KEYS.filter((key) => {
-    const value = env[key];
-    return typeof value === "string" && value.length > 0;
-  });
-}
-
-function listPresentCliRuntimeEnvKeys(env: Record<string, string | undefined>): string[] {
-  return CLI_ENV_RUNTIME_LOG_KEYS.filter((key) => {
-    const value = env[key];
-    return typeof value === "string" && value.length > 0;
-  });
-}
-
-function formatCliEnvKeyList(keys: readonly string[]): string {
-  return keys.length > 0 ? keys.join(",") : "none";
-}
-
-function buildCliEnvMcpLog(childEnv: Record<string, string>): string {
-  return [
-    `token=${childEnv.OPENCLAW_MCP_TOKEN ? "set" : "missing"}`,
-    `sessionKey=${childEnv.OPENCLAW_MCP_SESSION_KEY ? "set" : "<empty>"}`,
-    `agentId=${childEnv.OPENCLAW_MCP_AGENT_ID || "<empty>"}`,
-    `accountId=${childEnv.OPENCLAW_MCP_ACCOUNT_ID || "<empty>"}`,
-    `messageChannel=${childEnv.OPENCLAW_MCP_MESSAGE_CHANNEL || "<empty>"}`,
-  ].join(" ");
-}
-
-function fingerprintCliSessionId(sessionId?: string): string {
-  const trimmed = sessionId?.trim();
-  if (!trimmed) {
-    return "none";
-  }
-  return crypto.createHash("sha256").update(trimmed).digest("hex").slice(0, 12);
-}
-
-function formatCliSessionReuseLogState(reusableSession: CliReusableSession): string {
-  switch (reusableSession.mode) {
-    case "reuse":
-      return "reusable";
-    case "reuse-with-drift":
-      return `reusable-drift:${reusableSession.drift.reasons.join(",")}`;
-    case "invalidate":
-      return `invalidated:${reusableSession.invalidatedReason}`;
-    case "none":
-      return "none";
-  }
-  const exhaustive: never = reusableSession;
-  return exhaustive;
-}
-
-/** Builds the compact execution summary logged before a CLI backend run. */
-export function buildCliExecLogLine(params: {
-  provider: string;
-  model: string;
-  promptChars: number;
-  trigger?: string;
-  useResume: boolean;
-  cliSessionId?: string;
-  resolvedSessionId?: string;
-  reusableSession: CliReusableSession;
-  hasHistoryPrompt: boolean;
-}): string {
-  return [
-    `cli exec: provider=${params.provider}`,
-    `model=${params.model}`,
-    `promptChars=${params.promptChars}`,
-    `trigger=${params.trigger ?? "unknown"}`,
-    `useResume=${params.useResume ? "true" : "false"}`,
-    `session=${params.cliSessionId ? "present" : "none"}`,
-    `resumeSession=${params.useResume ? fingerprintCliSessionId(params.resolvedSessionId) : "none"}`,
-    `reuse=${formatCliSessionReuseLogState(params.reusableSession)}`,
-    `historyPrompt=${params.hasHistoryPrompt ? "present" : "none"}`,
-  ].join(" ");
-}
-
-/** Summarizes auth-related env keys preserved or cleared for a CLI child process. */
-export function buildCliEnvAuthLog(childEnv: Record<string, string>): string {
-  const hostKeys = listPresentCliAuthEnvKeys(process.env);
-  const childKeys = listPresentCliAuthEnvKeys(childEnv);
-  const childKeySet = new Set(childKeys);
-  const clearedKeys = hostKeys.filter((key) => !childKeySet.has(key));
-  const runtimeHostKeys = listPresentCliRuntimeEnvKeys(process.env);
-  const runtimeChildKeys = listPresentCliRuntimeEnvKeys(childEnv);
-  const runtimeChildKeySet = new Set(runtimeChildKeys);
-  const runtimeClearedKeys = runtimeHostKeys.filter((key) => !runtimeChildKeySet.has(key));
-  return [
-    `host=${formatCliEnvKeyList(hostKeys)}`,
-    `child=${formatCliEnvKeyList(childKeys)}`,
-    `cleared=${formatCliEnvKeyList(clearedKeys)}`,
-    `runtimeHost=${formatCliEnvKeyList(runtimeHostKeys)}`,
-    `runtimeChild=${formatCliEnvKeyList(runtimeChildKeys)}`,
-    `runtimeCleared=${formatCliEnvKeyList(runtimeClearedKeys)}`,
-  ].join(" ");
-}
-
-/** Executes a prepared CLI run context and returns normalized CLI output. */
 export async function executePreparedCliRun(
   context: PreparedCliRunContext,
   cliSessionIdToUse?: string,
+  options?: ExecutePreparedCliRunOptions,
 ): Promise<CliOutput> {
-  const params = context.params;
-  if (params.abortSignal?.aborted) {
-    throw createCliAbortError();
+  const { params, executionTarget, backendResolved } = context;
+  const { backend } = context.preparedBackend;
+  const cwd = context.cwd ?? context.workspaceDir;
+  const isClaudeCli = isClaudeCliBackendId(backendResolved.id);
+  const localProcess = executionTarget.kind === "process";
+  const localProcessEnv = installationTargetEnv(getInstallationTarget());
+  const nodePlacement = executionTarget.kind === "node" ? executionTarget.placement : null;
+  if (localProcessEnv && nodePlacement) {
+    throw new Error(LOCAL_INSTALLATION_TARGET_UNSUPPORTED);
   }
-  const backend = context.preparedBackend.backend;
+  const usePluginOwnedExecution = executionTarget.kind === "plugin";
   const { sessionId: resolvedSessionId, isNew } = resolveSessionIdToSend({
     backend,
     cliSessionId: cliSessionIdToUse,
   });
-  const useResume = Boolean(
-    cliSessionIdToUse && resolvedSessionId && backend.resumeArgs && backend.resumeArgs.length > 0,
-  );
-  const resendSystemPromptForSoftResume = context.reusableCliSession.mode === "reuse-with-drift";
-  const systemPromptArg = resolveSystemPromptUsage({
-    backend,
-    isNewSession: isNew || resendSystemPromptForSoftResume,
-    systemPrompt: context.systemPrompt,
-  });
-  const systemPromptFile =
-    systemPromptArg &&
-    (!useResume || backend.systemPromptWhen === "always" || resendSystemPromptForSoftResume)
-      ? await executeDeps.writeCliSystemPromptFile({
-          backend,
-          systemPrompt: systemPromptArg,
-        })
+  const resumeArgs =
+    cliSessionIdToUse && resolvedSessionId && backend.resumeArgs?.length
+      ? backend.resumeArgs.map((entry) => entry.replaceAll("{sessionId}", resolvedSessionId))
       : undefined;
+  const useResume = resumeArgs !== undefined;
+  if (
+    params.cliMcpStartup &&
+    (!useResume ||
+      params.forkCliSessionOnResume ||
+      !localProcess ||
+      cliMcpCatalogDigest(resolvedSessionId, context.systemPromptReport) !==
+        params.cliMcpStartup.digest)
+  ) {
+    throw new Error("Cannot resume the CLI requester in its original native session");
+  }
+  const resendSystemPromptForSoftResume = context.reusableCliSession.mode === "reuse-with-drift";
+  let systemPromptFile: Awaited<ReturnType<typeof writeCliSystemPromptFile>> | undefined;
 
-  const basePrompt = cliSessionIdToUse
+  const attemptPrompt = cliSessionIdToUse
     ? params.prompt
     : (context.openClawHistoryPrompt ?? params.prompt);
-  let prompt = applyPluginTextReplacements(
-    appendBootstrapPromptWarning(basePrompt, context.bootstrapPromptWarningLines, {
-      preserveExactPrompt: context.heartbeatPrompt,
-    }),
-    context.backendResolved.textTransforms?.input,
-  );
-  const {
-    prompt: promptWithImages,
-    imagePaths,
-    cleanupImages,
-  } = await prepareCliPromptImagePayload({
-    backend,
-    prompt,
-    imagePrompt: params.imagePrompt,
-    workspaceDir: context.workspaceDir,
-    images: params.images,
-    imageOrder: params.imageOrder,
-  });
-  prompt = promptWithImages;
-
-  const { argsPrompt, stdin } = resolvePromptInput({
-    backend,
-    prompt,
-  });
-  const stdinPayload = stdin ?? "";
-  const baseArgs = useResume ? (backend.resumeArgs ?? backend.args ?? []) : (backend.args ?? []);
-  const resolvedArgs = useResume
-    ? baseArgs.map((entry) => entry.replaceAll("{sessionId}", resolvedSessionId ?? ""))
-    : baseArgs;
-  const fallbackClaudeSkillsPlugin =
-    context.claudeSkillsPluginArgs === undefined
-      ? await prepareClaudeCliSkillsPlugin({
-          backendId: context.backendResolved.id,
-          skillsSnapshot: params.skillsSnapshot,
-        })
+  const preparedSessionId = resolveCliSessionId(context.reusableCliSession);
+  const preparedResume =
+    useResume &&
+    cliSessionIdToUse === preparedSessionId &&
+    (params.forkCliSessionOnResume
+      ? params.cliSessionBinding?.forkNextResume &&
+        params.cliSessionResumeAt === params.cliSessionBinding.resumeCheckpointId
+      : !params.cliSessionBinding?.forkNextResume);
+  const preparedFresh = !cliSessionIdToUse && !preparedSessionId;
+  const historyImages = cliSessionIdToUse ? undefined : context.historyImages;
+  const handoff = historyImages
+    ? "Screenshots refer to the numbered attachments in the recovered history."
+    : preparedResume || preparedFresh
+      ? context.resumeContext
+      : context.freshForkImageContext;
+  const { contextEngineSystemPromptAddition, promptContext: privateContext } = context;
+  let prompt = attemptPrompt;
+  let prependContext = privateContext?.prependContext;
+  if (usePluginOwnedExecution) {
+    prependContext = [contextEngineSystemPromptAddition, prependContext, handoff]
+      .filter(Boolean)
+      .join("\n\n");
+  } else {
+    prompt = composeCliPromptContext(prompt, {
+      prependContext: [contextEngineSystemPromptAddition, handoff].filter(Boolean).join("\n\n"),
+    });
+  }
+  const transformInput = (text: string) =>
+    applyPluginTextReplacements(text, backendResolved.textTransforms?.input);
+  if (params.controlOperation === undefined) {
+    prompt = transformInput(prompt);
+  }
+  let promptContext: PreparedCliRunContext["promptContext"];
+  if (prependContext) {
+    promptContext = { prependContext: transformInput(prependContext) };
+  }
+  if (privateContext?.appendContext) {
+    promptContext = {
+      ...promptContext,
+      appendContext: transformInput(privateContext.appendContext),
+    };
+  }
+  if (context.beforeModelRequest) {
+    const request = await context.beforeModelRequest(
+      toCliModelRequestPayload(prompt, promptContext),
+    );
+    prompt = request.prompt;
+    promptContext = readCliPromptContext(request);
+  }
+  const sentForkHandoff =
+    handoff &&
+    (usePluginOwnedExecution ? promptContext?.prependContext : prompt)?.includes(handoff);
+  if (
+    nodePlacement &&
+    (params.images?.length ||
+      (params.mediaImageLayout
+        ? params.mediaImageLayout.slots.length > 0
+        : hasHydratableMediaImages(params.media)) ||
+      (params.imagePrompt && detectImageReferences(params.imagePrompt).length > 0))
+  ) {
+    throw new Error("paired-node Claude CLI sessions do not support attachments or images");
+  }
+  const imageTurnEntryId = isClaudeCli
+    ? params.userTurnTranscriptRecorder?.getAdmissionReceipt()?.entryId
+    : undefined;
+  const imagePayload: Awaited<ReturnType<typeof prepareCliPromptImagePayload>> = nodePlacement
+    ? { prompt, imagePaths: [] }
+    : await prepareCliPromptImagePayload({
+        backend,
+        prompt,
+        imagePrompt: params.imagePrompt,
+        workspaceDir: context.workspaceDir,
+        agentId: params.agentId,
+        config: params.config,
+        images: params.images,
+        imageOrder: params.imageOrder,
+        mediaImageLayout: params.mediaImageLayout,
+        media: params.media,
+        preparedImages: options?.promptImages,
+        structuredImages: Boolean(backendResolved.encodeInput),
+        ...(imageTurnEntryId ? { imageTurnKey: hashCliImageTurnEntryId(imageTurnEntryId) } : {}),
+      });
+  prompt = imagePayload.prompt;
+  let sentImages: LiveCliForkRequester["sentImages"] =
+    preparedFresh && usePluginOwnedExecution && isClaudeCli ? [] : undefined;
+  const forkImages = params.controlOperation === "fork" ? historyImages : options?.forkImages;
+  if (sentForkHandoff && forkImages) {
+    const current = imagePayload.images ?? options?.promptImages ?? [];
+    const inherited = selectCliForkImages(prompt, current, forkImages);
+    promptContext ??= {};
+    let notice: string | undefined;
+    const numberedImages = historyImages ?? context.forkImages ?? forkImages;
+    const imageFactIndexes = readRuntimePromptImageFactIndexes(numberedImages);
+    if (historyImages || imageFactIndexes || !numberedImages.length) {
+      const numbers = (imageFactIndexes ?? []).flatMap((index, i) =>
+        index !== null && inherited.includes(numberedImages[i]!) ? [index + 1] : [],
+      );
+      notice = `Attached screenshots in order: ${numbers.join(", ") || "none"}. Other numbered screenshots are unavailable.`;
+    } else if (inherited.length < (context.forkImages?.length ?? 0)) {
+      notice = "[Some requester images exceeded the fork image budget.]";
+    }
+    if (notice) {
+      promptContext.appendContext = [promptContext.appendContext, notice]
+        .filter(Boolean)
+        .join("\n\n");
+    }
+    if (inherited.length) {
+      promptContext.forkInputImages = [...inherited, ...current];
+      sentImages = inherited.flatMap((image) => context.forkImageSources?.get(image) ?? []);
+    }
+  }
+  if (options?.promptImageFailedCount) {
+    prompt = `${prompt.trimEnd()}\n\n${buildPromptImageFailureNotice(options.promptImageFailedCount)}`;
+  }
+  const manualCompaction =
+    params.controlOperation === "compact" ? backendResolved.manualCompaction : undefined;
+  const invocationBackend = manualCompaction
+    ? {
+        ...backend,
+        input: manualCompaction.input,
+        systemPromptFileArg: manualCompaction.systemPromptFileArg ?? backend.systemPromptFileArg,
+      }
+    : backend;
+  const inputImages = promptContext?.forkInputImages ?? imagePayload.images ?? [];
+  if (params.beforePrompt && !nodePlacement && !manualCompaction && backendResolved.encodeInput) {
+    await params.beforePrompt();
+  }
+  const encodedInput =
+    !nodePlacement && !manualCompaction
+      ? backendResolved.encodeInput?.({ prompt, images: inputImages })
       : undefined;
-  let fallbackClaudeSkillsPluginCleanupOwned = false;
-  const claudeSkillsPluginArgs =
-    context.claudeSkillsPluginArgs ?? fallbackClaudeSkillsPlugin?.args ?? [];
+  // The node accepts only flags in argv. Even native commands like /compact
+  // travel through its stdin field, regardless of the local backend's input mode.
+  const { argsPrompt, stdin } = nodePlacement
+    ? { argsPrompt: undefined, stdin: prompt }
+    : encodedInput
+      ? { argsPrompt: undefined, stdin: encodedInput.stdin }
+      : resolvePromptInput({ backend: invocationBackend, prompt });
+  const resolvedArgs = resumeArgs ?? backend.args ?? [];
   const baseArgsWithSkills =
-    claudeSkillsPluginArgs.length > 0 ? [...resolvedArgs, ...claudeSkillsPluginArgs] : resolvedArgs;
-  const executionBaseArgs =
-    context.backendResolved.resolveExecutionArgs?.({
-      config: params.config,
-      workspaceDir: context.workspaceDir,
-      provider: params.provider,
-      modelId: context.modelId,
-      authProfileId: context.effectiveAuthProfileId,
-      thinkingLevel: params.thinkLevel,
-      executionMode: params.executionMode ?? "agent",
-      useResume,
-      baseArgs: baseArgsWithSkills,
-    }) ?? baseArgsWithSkills;
-  const args = buildCliArgs({
-    backend,
-    baseArgs: Array.from(executionBaseArgs),
-    modelId: context.normalizedModel,
-    sessionId: resolvedSessionId,
-    systemPrompt: systemPromptArg,
-    systemPromptFilePath: systemPromptFile?.filePath,
-    imagePaths,
-    promptArg: argsPrompt,
-    useResume,
-    sendSystemPromptOnResume: resendSystemPromptForSoftResume,
-  });
+    !nodePlacement && context.claudeSkillsPlugin.args.length > 0
+      ? [...resolvedArgs, ...context.claudeSkillsPlugin.args]
+      : resolvedArgs;
 
-  const claudeOwnerKey = buildClaudeOwnerKey({
-    agentAccountId: params.agentAccountId,
-    agentId: params.agentId,
-    authProfileId: context.effectiveAuthProfileId,
-    sessionId: params.sessionId,
-    sessionKey: params.sessionKey,
-  });
+  const cliLiveOwnerKey = buildCliLiveOwnerKey(params);
   const queueKey = resolveCliRunQueueKey({
-    backendId: context.backendResolved.id,
+    backendId: backendResolved.id,
     liveSession: backend.liveSession,
     serialize: backend.serialize,
     runId: params.runId,
     workspaceDir: context.workspaceDir,
     cliSessionId: useResume ? resolvedSessionId : undefined,
-    ownerKey: claudeOwnerKey,
+    ownerKey: cliLiveOwnerKey,
   });
-
+  const useManagedClaudeLiveSession =
+    acceptsCliLiveSession(context) && !params.onSuccessfulAuthBinding;
+  const sentPrompt = composeCliPromptContext(prompt, promptContext);
+  options?.onPromptPrepared?.(sentPrompt);
+  let diagnostics: ReturnType<typeof createClaudeCliModelCallDiagnostics>;
+  const assertAdmitted = () => {
+    const assertActive = resolveAdmittedRunActiveAssertion(
+      params.admittedRunContext,
+      params.abortSignal,
+    );
+    if (!assertActive) {
+      throw new Error("CLI run admission is closed");
+    }
+    assertActive();
+  };
   let completedOutput: CliOutput | undefined;
   let executionError: unknown;
-  const cleanupOuterResource = async (cleanup: (() => Promise<void>) | undefined) => {
-    try {
-      await cleanup?.();
-    } catch (error) {
-      if (completedOutput?.didSendViaMessagingTool === true) {
-        cliBackendLog.warn(
-          `CLI outer resource cleanup failed after confirmed message delivery: ${formatErrorMessage(error)}`,
-        );
-        return;
-      }
-      if (executionError !== undefined) {
-        cliBackendLog.warn(
-          `CLI outer resource cleanup also failed after run error: ${formatErrorMessage(error)}`,
-        );
-        return;
-      }
-      throw error;
+  let outerCleanupError: Error | undefined;
+  let forkResumeClaimed = false;
+  let forkSuccessorSessionId: string | undefined;
+  let openingFork: LiveCliForkRequester["opening"];
+  const run = params.admittedRunContext.operationalRunInstance;
+  let forkSuccessorPersistence: Promise<void> | undefined;
+  const resolveForkSuccessor = (sessionId?: string) =>
+    forkResumeClaimed && resolvedSessionId && sessionId !== resolvedSessionId
+      ? sessionId
+      : undefined;
+  const observeForkSuccessor = (sessionId: string) => {
+    if (forkSuccessorSessionId || !resolveForkSuccessor(sessionId)) {
+      return;
     }
+    forkSuccessorSessionId = sessionId;
+    if (openingFork) {
+      openingFork.successorSessionId = sessionId;
+    }
+    forkSuccessorPersistence = params.persistCliSessionForkSuccessor?.(sessionId);
+    void forkSuccessorPersistence?.catch(() => undefined);
   };
-  try {
-    completedOutput = await enqueueCliRun(queueKey, async () => {
-      if (params.lifecycleGeneration) {
-        assertAgentRunLifecycleGenerationCurrent(params.lifecycleGeneration);
-      }
-      await context.preparedBackend.beforeExecution?.();
-      const cliTurnStartedAt = Date.now();
-      const restoreSkillEnv = params.skillsSnapshot
+  const takeForkSuccessorPersistence = () => {
+    const pending = forkSuccessorPersistence;
+    forkSuccessorPersistence = undefined;
+    return pending;
+  };
+  const executeAttempt = async (systemPromptArg: string | null): Promise<CliOutput> => {
+    const sendSystemPrompt =
+      !useResume || backend.systemPromptWhen === "always" || resendSystemPromptForSoftResume
+        ? systemPromptArg
+        : null;
+    await context.preparedBackend.beforeExecution?.();
+    if (localProcess && sendSystemPrompt) {
+      systemPromptFile = await writeCliSystemPromptFile({
+        backend,
+        systemPrompt: sendSystemPrompt,
+      });
+    }
+    const cliTurnStartedAt = Date.now();
+    const restoreSkillEnv =
+      params.skillsSnapshot && !params.controlOperation
         ? applySkillEnvOverridesFromSnapshot({
             snapshot: params.skillsSnapshot,
             config: params.config,
           })
         : undefined;
-      let gatewayCaptureKey: string | undefined;
-      let cleanupMcpCaptureAttempt: (() => Promise<void>) | undefined;
-      let yielded = false;
-      let didSendViaMessagingTool = false;
-      let didDeliverSourceReplyViaMessageTool = false;
-      let inFlightUnclassifiedMcpRequests = 0;
-      let inFlightMessagingToolCalls = 0;
-      const inFlightPreparedMessagingCalls = new Set<McpLoopbackToolCallStart>();
-      const pendingMessagingCalls = new Map<
-        string,
-        { toolName: string; args: Record<string, unknown>; target?: MessagingToolSend }
-      >();
-      const messagingToolSentTexts: string[] = [];
-      const messagingToolSentTextKeys = new Set<string>();
-      const messagingToolSentMediaUrls: string[] = [];
-      const messagingToolSentMediaUrlKeys = new Set<string>();
-      const messagingToolSentTargets: MessagingToolSend[] = [];
-      const messagingToolSentTargetKeys = new Set<string>();
-      const messagingToolSourceReplyPayloads: MessagingToolSourceReplyPayload[] = [];
-      const isPreparedInternalSourceReply = async (call: McpLoopbackToolCallStart) => {
-        if (
-          context.params.sourceReplyDeliveryMode !== "message_tool_only" ||
-          normalizeCliMessagingToolName(call.toolName) !== "message" ||
-          call.args.action !== "send" ||
-          !context.params.config
-        ) {
-          return false;
-        }
-        return await shouldUseInternalSourceReplySink(
-          {
-            cfg: context.params.config,
-            action: "send",
-            sessionKey: context.params.sessionKey,
-            sourceReplyDeliveryMode: context.params.sourceReplyDeliveryMode,
-            toolContext: {
-              currentChannelProvider:
-                context.params.messageChannel ?? context.params.messageProvider,
-              currentChannelId: context.params.currentChannelId,
-              currentThreadTs: context.params.currentThreadTs,
-              currentMessageId: context.params.currentMessageId,
-            },
-          },
-          call.args,
-        );
-      };
-      let runOutput: CliOutput | undefined;
-      let runError: unknown;
-      let runFailed = false;
-      const recordRunError = (error: unknown) => {
-        if (runFailed) {
-          return;
-        }
+    let cleanupMcpCaptureAttempt: (() => Promise<void>) | undefined;
+    let runOutput: CliOutput | undefined;
+    let replySessionId: string | undefined;
+    let runError: unknown;
+    let runFailed = false;
+    const recordRunError = (error: unknown) => {
+      if (!runFailed) {
         runFailed = true;
         runError = error;
-      };
-      const withExecutionEvidence = (output: CliOutput): CliOutput => {
-        return {
-          ...output,
-          ...(yielded ? { yielded: true as const } : {}),
-          ...(didSendViaMessagingTool ? { didSendViaMessagingTool: true } : {}),
-          ...(didDeliverSourceReplyViaMessageTool
-            ? { didDeliverSourceReplyViaMessageTool: true }
-            : {}),
-          ...(messagingToolSentTexts.length > 0
-            ? { messagingToolSentTexts: messagingToolSentTexts.slice() }
-            : {}),
-          ...(messagingToolSentMediaUrls.length > 0
-            ? { messagingToolSentMediaUrls: messagingToolSentMediaUrls.slice() }
-            : {}),
-          ...(messagingToolSentTargets.length > 0
-            ? { messagingToolSentTargets: messagingToolSentTargets.slice() }
-            : {}),
-          ...(messagingToolSourceReplyPayloads.length > 0
-            ? { messagingToolSourceReplyPayloads: messagingToolSourceReplyPayloads.slice() }
-            : {}),
-        };
-      };
-      try {
-        cliBackendLog.info(
-          buildCliExecLogLine({
-            provider: params.provider,
-            model: context.normalizedModel,
-            promptChars: basePrompt.length,
-            trigger: params.trigger,
-            useResume,
-            cliSessionId: cliSessionIdToUse,
-            resolvedSessionId,
-            reusableSession: context.reusableCliSession,
-            hasHistoryPrompt: Boolean(context.openClawHistoryPrompt),
-          }),
-        );
-        const logOutputText =
-          isTruthyEnvValue(process.env[CLI_BACKEND_LOG_OUTPUT_ENV]) ||
-          isTruthyEnvValue(process.env[LEGACY_CLAUDE_CLI_LOG_OUTPUT_ENV]);
-        const outputMode = useResume ? (backend.resumeOutput ?? backend.output) : backend.output;
-        const hasJsonlOutput = outputMode === "jsonl";
-        const initialGatewayCaptureKey = shouldUseClaudeLiveSession(context)
-          ? undefined
-          : buildCliMcpCaptureKey(context);
-        const mcpCaptureAttempt = await prepareCliBundleMcpCaptureAttempt({
-          mode: context.backendResolved.bundleMcpMode,
-          backend,
-          env: context.preparedBackend.env,
-          captureKey: initialGatewayCaptureKey,
-        });
-        cleanupMcpCaptureAttempt = mcpCaptureAttempt.cleanup;
-        const env = (() => {
-          const next = sanitizeHostExecEnv({
-            baseEnv: process.env,
-            blockPathOverrides: true,
-          });
-          const preservedEnv = parseCliBackendPreserveEnv(process.env[CLI_BACKEND_PRESERVE_ENV]);
-          for (const key of backend.clearEnv ?? []) {
-            if (preservedEnv.has(key)) {
-              continue;
-            }
-            delete next[key];
-          }
-          const backendEnv = {
-            ...backend.env,
-            ...context.preparedBackend.env,
-          };
-          if (Object.keys(backendEnv).length > 0) {
-            Object.assign(
-              next,
-              sanitizeHostExecEnv({
-                baseEnv: {},
-                overrides: backendEnv,
-                blockPathOverrides: true,
-              }),
-            );
-          }
-          Object.assign(next, mcpCaptureAttempt.env);
-
-          // Never mark Claude CLI as host-managed. That marker routes runs into
-          // Anthropic's separate host-managed usage tier instead of normal CLI
-          // subscription behavior.
-          delete next["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"];
-
-          return next;
-        })();
-        if (logOutputText) {
-          const logArgs = buildCliLogArgs({
-            args,
-            systemPromptArg: backend.systemPromptArg,
-            sessionArg: backend.sessionArg,
-            modelArg: backend.modelArg,
-            imageArg: backend.imageArg,
-            argsPrompt,
-          });
-          cliBackendLog.info(`cli argv: ${backend.command} ${logArgs.join(" ")}`);
-          cliBackendLog.info(`cli env auth: ${buildCliEnvAuthLog(env)}`);
-          if (env.OPENCLAW_MCP_TOKEN || env.OPENCLAW_MCP_SESSION_KEY || env.OPENCLAW_MCP_AGENT_ID) {
-            cliBackendLog.info(`cli env mcp: ${buildCliEnvMcpLog(env)}`);
-          }
-        }
-
-        const runTimeoutOverrideMs = resolveCliRunTimeoutOverrideMs({
-          config: params.config,
-          lane: params.lane,
-          timeoutMs: params.timeoutMs,
-          runTimeoutOverrideMs: params.runTimeoutOverrideMs,
-        });
-        const noOutputTimeoutMs = resolveCliNoOutputTimeoutMs({
-          backend,
-          timeoutMs: params.timeoutMs,
-          runTimeoutOverrideMs,
-          useResume,
-          trigger: params.trigger,
-        });
-        const commitMessagingToolResult = (paramsLocal: {
-          toolName: string;
-          target?: MessagingToolSend;
-          args?: Record<string, unknown>;
-          result?: unknown;
-          isError?: boolean;
-        }) => {
-          if (!isDeliveredMessagingToolResult(paramsLocal)) {
-            return;
-          }
-          didSendViaMessagingTool = true;
-          const toolArgs = paramsLocal.args ?? {};
-          const isMessagingSend = isMessagingToolSendAction(paramsLocal.toolName, toolArgs);
-          const content = isMessagingSend
-            ? extractCliMessagingContent(toolArgs, paramsLocal.result)
-            : {};
-          if (isMessagingSend) {
-            appendUniqueCliMessagingEvidence(
-              messagingToolSentTexts,
-              messagingToolSentTextKeys,
-              content.text ? [content.text] : [],
-            );
-            appendUniqueCliMessagingEvidence(
-              messagingToolSentMediaUrls,
-              messagingToolSentMediaUrlKeys,
-              content.mediaUrls ?? [],
-            );
-            if (
-              isDeliveredMessageToolOnlySourceReplyResult({
-                sourceReplyDeliveryMode: context.params.sourceReplyDeliveryMode,
-                toolName: paramsLocal.toolName,
-                args: paramsLocal.args,
-                result: paramsLocal.result,
-                isError: paramsLocal.isError,
-              })
-            ) {
-              didDeliverSourceReplyViaMessageTool = true;
-              const sourceReplyPayload = extractMessagingToolSourceReplyPayload(paramsLocal.result);
-              if (sourceReplyPayload) {
-                if (messagingToolSourceReplyPayloads.length >= CLI_MESSAGING_EVIDENCE_MAX_CALLS) {
-                  messagingToolSourceReplyPayloads.shift();
-                }
-                // Each internal source-reply send is a distinct delivery, even when
-                // two intentional sends have identical text or media.
-                messagingToolSourceReplyPayloads.push(sourceReplyPayload);
-              }
-            }
-          }
-          if (paramsLocal.target) {
-            const confirmedTarget = extractMessagingToolSendResult(
-              paramsLocal.target,
-              paramsLocal.result,
-            );
-            const targetWithContent = {
-              ...confirmedTarget,
-              ...content,
-            };
-            const evidenceKey = buildMessagingToolSendEvidenceKey(targetWithContent);
-            if (messagingToolSentTargetKeys.has(evidenceKey)) {
-              return;
-            }
-            if (messagingToolSentTargets.length >= CLI_MESSAGING_EVIDENCE_MAX_CALLS) {
-              const removed = messagingToolSentTargets.shift();
-              if (removed) {
-                messagingToolSentTargetKeys.delete(buildMessagingToolSendEvidenceKey(removed));
-              }
-            }
-            messagingToolSentTargets.push(targetWithContent);
-            messagingToolSentTargetKeys.add(evidenceKey);
-          }
-        };
-        const beginGatewayCapture = (captureKey: string | undefined) => {
-          if (!captureKey) {
-            return;
-          }
-          if (gatewayCaptureKey === captureKey) {
-            return;
-          }
-          if (gatewayCaptureKey) {
-            throw new Error("CLI MCP capture key changed during an active attempt");
-          }
-          gatewayCaptureKey = captureKey;
-          const isAdmittedPotentialMessagingDelivery = (toolName: string) => {
-            return isMessagingTool(normalizeCliMessagingToolName(toolName));
-          };
-          const isPreparedMessagingDelivery = (
-            toolName: string,
-            toolArgs: Record<string, unknown>,
-          ) => {
-            return (
-              toolArgs.dryRun !== true &&
-              isMessagingToolDeliveryAction(normalizeCliMessagingToolName(toolName), toolArgs)
-            );
-          };
-          beginMcpLoopbackToolCallCapture({
-            captureKey: gatewayCaptureKey,
-            onYield: () => {
-              yielded = true;
-            },
-            onRequestStart: () => {
-              inFlightUnclassifiedMcpRequests += 1;
-            },
-            onRequestClassified: () => {
-              inFlightUnclassifiedMcpRequests = Math.max(0, inFlightUnclassifiedMcpRequests - 1);
-            },
-            onToolCallStart: (call) => {
-              if (isAdmittedPotentialMessagingDelivery(call.toolName)) {
-                inFlightMessagingToolCalls += 1;
-              }
-            },
-            onToolCallUpdate: ({ previous, current }) => {
-              inFlightPreparedMessagingCalls.delete(previous);
-              const wasMessagingSend = isAdmittedPotentialMessagingDelivery(previous.toolName);
-              const isMessagingSend = isPreparedMessagingDelivery(current.toolName, current.args);
-              if (wasMessagingSend !== isMessagingSend) {
-                inFlightMessagingToolCalls = Math.max(
-                  0,
-                  inFlightMessagingToolCalls + (isMessagingSend ? 1 : -1),
-                );
-              }
-              if (isMessagingSend) {
-                inFlightPreparedMessagingCalls.add(current);
-              }
-            },
-            onToolCallFinish: (call, { prepared }) => {
-              const isMessagingSend = prepared
-                ? isPreparedMessagingDelivery(call.toolName, call.args)
-                : isAdmittedPotentialMessagingDelivery(call.toolName);
-              if (isMessagingSend) {
-                inFlightMessagingToolCalls = Math.max(0, inFlightMessagingToolCalls - 1);
-              }
-              inFlightPreparedMessagingCalls.delete(call);
-            },
-            onToolCallResult: ({ toolName, args: toolArgs, result, isError }) => {
-              const normalizedToolName = normalizeCliMessagingToolName(toolName);
-              if (!isMessagingToolDeliveryAction(normalizedToolName, toolArgs)) {
-                return;
-              }
-              commitMessagingToolResult({
-                toolName: normalizedToolName,
-                target: extractCliMessagingTarget(context, normalizedToolName, toolArgs),
-                args: toolArgs,
-                result,
-                isError,
-              });
-            },
-          });
-        };
-        beginGatewayCapture(initialGatewayCaptureKey);
-        let observedCliActivity = false;
-        const emitLiveEvents = params.executionMode !== "side-question";
-        const emitCliToolUseStart = (event: {
-          toolCallId: string;
-          name: string;
-          args: Record<string, unknown>;
-        }) => {
-          observedCliActivity = true;
-          const toolName = normalizeCliMessagingToolName(event.name);
-          if (
-            !gatewayCaptureKey &&
-            event.args.dryRun !== true &&
-            isMessagingToolDeliveryAction(toolName, event.args)
-          ) {
-            if (pendingMessagingCalls.size >= CLI_MESSAGING_EVIDENCE_MAX_CALLS) {
-              const oldestToolCallId = pendingMessagingCalls.keys().next().value;
-              if (oldestToolCallId !== undefined) {
-                pendingMessagingCalls.delete(oldestToolCallId);
-                // Once an unresolved send is evicted, its later result cannot be
-                // correlated. Fail closed so a failed turn cannot duplicate it.
-                didSendViaMessagingTool = true;
-              }
-            }
-            pendingMessagingCalls.set(event.toolCallId, {
-              toolName,
-              args: event.args,
-              target: extractCliMessagingTarget(context, toolName, event.args),
-            });
-          }
-          if (!emitLiveEvents) {
-            return;
-          }
-          emitAgentEvent({
-            runId: params.runId,
-            stream: "tool",
-            data: {
-              phase: "start",
-              name: event.name,
-              toolCallId: event.toolCallId,
-              args: sanitizeToolArgs(event.args),
-            },
-          });
-        };
-        const emitCliToolResult = (event: {
-          toolCallId: string;
-          name: string;
-          isError: boolean;
-          result?: unknown;
-        }) => {
-          observedCliActivity = true;
-          const pending = pendingMessagingCalls.get(event.toolCallId);
-          if (pending) {
-            pendingMessagingCalls.delete(event.toolCallId);
-            commitMessagingToolResult({
-              toolName: pending.toolName,
-              target: pending.target,
-              args: pending.args,
-              result: event.result,
-              isError: event.isError,
-            });
-          }
-          if (!emitLiveEvents) {
-            return;
-          }
-          emitAgentEvent({
-            runId: params.runId,
-            stream: "tool",
-            data: {
-              phase: "result",
-              name: event.name,
-              toolCallId: event.toolCallId,
-              isError: event.isError,
-              result: sanitizeToolResult(event.result),
-            },
-          });
-        };
-        let commentaryCounter = 0;
-        const emitCliCommentaryText = (text: string) => {
-          if (!emitLiveEvents) {
-            return;
-          }
-          commentaryCounter += 1;
-          const transformedText = applyPluginTextReplacements(
-            text,
-            context.backendResolved.textTransforms?.output,
-          );
-          emitAgentEvent({
-            runId: params.runId,
-            stream: "item",
-            data: {
-              kind: "preamble",
-              itemId: `commentary-${params.runId}-${commentaryCounter}`,
-              phase: "update",
-              title: "commentary",
-              status: "running",
-              progressText: transformedText,
-            },
-          });
-        };
-        const emitCliAssistantDelta = ({ text, delta }: CliStreamingDelta) => {
-          if (text || delta) {
-            observedCliActivity = true;
-          }
-          if (!emitLiveEvents) {
-            return;
-          }
-          emitAgentEvent({
-            runId: params.runId,
-            stream: "assistant",
-            data: {
-              text: applyPluginTextReplacements(
-                text,
-                context.backendResolved.textTransforms?.output,
-              ),
-              delta: applyPluginTextReplacements(
-                delta,
-                context.backendResolved.textTransforms?.output,
-              ),
-            },
-          });
-        };
-        // Emit-always: thinking reaches the agent-event bus and session archive
-        // like the embedded reasoning stream; /reasoning and /verbose gate only
-        // presentation. Text stays raw here to match the thinking-stream contract
-        // shared with embedded-agent-subscribe, which archives untransformed
-        // reasoning regardless of source.
-        const emitCliThinkingDelta = ({ text, delta, isReasoningSnapshot }: CliThinkingDelta) => {
-          if (text || delta) {
-            observedCliActivity = true;
-          }
-          if (!emitLiveEvents) {
-            return;
-          }
-          emitAgentEvent({
-            runId: params.runId,
-            stream: "thinking",
-            data: { text, delta, ...(isReasoningSnapshot ? { isReasoningSnapshot } : {}) },
-          });
-        };
-        const emitCliThinkingProgress = ({ progressTokens }: CliThinkingProgress) => {
-          observedCliActivity = true;
-          if (!emitLiveEvents) {
-            return;
-          }
-          emitAgentEvent({
-            runId: params.runId,
-            stream: "thinking",
-            data: { progressTokens },
-          });
-        };
-        if (shouldUseClaudeLiveSession(context)) {
-          if (!hasJsonlOutput) {
-            throw new Error("Claude live session requires JSONL streaming parser");
-          }
-          params.onExecutionPhase?.({
-            phase: "process_spawned",
-            provider: params.provider,
-            model: context.modelId,
-            backend: context.backendResolved.id,
-          });
-          fallbackClaudeSkillsPluginCleanupOwned = fallbackClaudeSkillsPlugin !== undefined;
-          const liveResult = await runClaudeLiveSessionTurn({
-            context,
-            args,
-            env,
-            prompt,
-            useResume,
-            noOutputTimeoutMs,
-            getProcessSupervisor: executeDeps.getProcessSupervisor,
-            onAssistantDelta: emitCliAssistantDelta,
-            onThinkingDelta: emitCliThinkingDelta,
-            onThinkingProgress: emitCliThinkingProgress,
-            onToolUseStart: emitCliToolUseStart,
-            onToolResult: emitCliToolResult,
-            onCommentaryText:
-              emitLiveEvents && context.params.emitCommentaryText
-                ? emitCliCommentaryText
-                : undefined,
-            onMcpCaptureReady: beginGatewayCapture,
-            cleanup: async () => {
-              await fallbackClaudeSkillsPlugin?.cleanup();
-            },
-          });
-          const rawText = liveResult.output.text;
-          runOutput = {
-            ...liveResult.output,
-            rawText,
-            finalPromptText: prompt,
-            text: applyPluginTextReplacements(
-              rawText,
-              context.backendResolved.textTransforms?.output,
-            ),
-          };
-        } else {
-          const streamingParser = hasJsonlOutput
-            ? createCliJsonlStreamingParser({
-                backend,
-                providerId: context.backendResolved.id,
-                onAssistantDelta: emitCliAssistantDelta,
-                onThinkingDelta: emitCliThinkingDelta,
-                onThinkingProgress: emitCliThinkingProgress,
-                onToolUseStart: emitCliToolUseStart,
-                onToolResult: emitCliToolResult,
-                onCommentaryText:
-                  emitLiveEvents && context.params.emitCommentaryText
-                    ? emitCliCommentaryText
-                    : undefined,
-              })
-            : null;
-          const supervisor = executeDeps.getProcessSupervisor();
-          const scopeKey = buildCliSupervisorScopeKey({
-            backend,
-            backendId: context.backendResolved.id,
-            cliSessionId: useResume ? resolvedSessionId : undefined,
-          });
-          let stdoutTail: Buffer = Buffer.alloc(0);
-          let stdoutParseBuffer: Buffer = Buffer.alloc(0);
-          let stdoutBytes = 0;
-          const stdoutHash = crypto.createHash("sha256");
-          let stdoutParseExceeded = false;
-          let stderrTail: Buffer = Buffer.alloc(0);
-          let stderrParseBuffer: Buffer = Buffer.alloc(0);
-          let stderrBytes = 0;
-          const stderrHash = crypto.createHash("sha256");
-          let stderrParseExceeded = false;
-
-          params.onExecutionPhase?.({
-            phase: "process_spawned",
-            provider: params.provider,
-            model: context.modelId,
-            backend: context.backendResolved.id,
-          });
-          const managedRun = await supervisor.spawn({
-            sessionId: params.sessionId,
-            backendId: context.backendResolved.id,
-            scopeKey,
-            replaceExistingScope: Boolean(useResume && scopeKey),
-            mode: "child",
-            argv: [backend.command, ...args],
-            timeoutMs: params.timeoutMs,
-            noOutputTimeoutMs,
-            cwd: context.cwd ?? context.workspaceDir,
-            env,
-            input: stdinPayload,
-            captureOutput: false,
-            onStdout: (chunk: string) => {
-              stdoutBytes += Buffer.byteLength(chunk);
-              stdoutHash.update(chunk);
-              stdoutTail = appendCliOutputTail(stdoutTail, chunk);
-              if (!stdoutParseExceeded) {
-                const nextStdoutParse = appendCliOutputParseBuffer(stdoutParseBuffer, chunk);
-                stdoutParseBuffer = nextStdoutParse.buffer;
-                stdoutParseExceeded = nextStdoutParse.exceeded;
-              }
-              streamingParser?.push(chunk);
-            },
-            onStderr: (chunk: string) => {
-              stderrBytes += Buffer.byteLength(chunk);
-              stderrHash.update(chunk);
-              stderrTail = appendCliOutputTail(stderrTail, chunk);
-              if (!stderrParseExceeded) {
-                const nextStderrParse = appendCliOutputParseBuffer(stderrParseBuffer, chunk);
-                stderrParseBuffer = nextStderrParse.buffer;
-                stderrParseExceeded = nextStderrParse.exceeded;
-              }
-            },
-          });
-          let replyBackendCompleted = false;
-          const replyBackendHandle = params.replyOperation
-            ? {
-                kind: "cli" as const,
-                cancel: () => {
-                  managedRun.cancel("manual-cancel");
-                },
-                isStreaming: () => !replyBackendCompleted,
-              }
-            : undefined;
-          if (replyBackendHandle) {
-            params.replyOperation?.attachBackend(replyBackendHandle);
-          }
-          const abortManagedRun = () => {
-            managedRun.cancel("manual-cancel");
-          };
-          params.abortSignal?.addEventListener("abort", abortManagedRun, { once: true });
-          if (params.abortSignal?.aborted) {
-            abortManagedRun();
-          }
-          let result: Awaited<ReturnType<typeof managedRun.wait>>;
-          try {
-            result = await managedRun.wait();
-          } finally {
-            replyBackendCompleted = true;
-            if (replyBackendHandle) {
-              params.replyOperation?.detachBackend(replyBackendHandle);
-            }
-            params.abortSignal?.removeEventListener("abort", abortManagedRun);
-          }
-          streamingParser?.finish();
-          if (params.abortSignal?.aborted && result.reason === "manual-cancel") {
-            throw createCliAbortError();
-          }
-          const streamingParserErrorText =
-            outputMode === "jsonl" ? (streamingParser?.getErrorText() ?? null) : null;
-          if (streamingParserErrorText) {
-            throw new FailoverError(streamingParserErrorText, {
-              reason: "format",
-              provider: params.provider,
-              model: context.modelId,
-              sessionId: params.sessionId,
-              lane: params.lane,
-              status: resolveFailoverStatus("format"),
-            });
-          }
-
-          const stdout = stdoutParseBuffer.toString("utf8").trim();
-          const stdoutDiagnostic = stdoutTail.toString("utf8").trim();
-          const stderr = stderrParseBuffer.toString("utf8").trim();
-          const stderrDiagnostic = stderrTail.toString("utf8").trim();
-          const processDiagnostics = {
-            backendId: context.backendResolved.id,
-            processReason: result.reason,
-            exitCode: result.exitCode,
-            exitSignal: result.exitSignal,
-            durationMs: result.durationMs,
-            stdoutBytes,
-            stdoutHash: stdoutHash.digest("hex").slice(0, 12),
-            stderrBytes,
-            stderrHash: stderrHash.digest("hex").slice(0, 12),
-            useResume,
-          };
-          if (logOutputText) {
-            if (stdoutDiagnostic) {
-              cliBackendLog.info(`cli stdout:\n${stdoutDiagnostic}`);
-            }
-            if (stderrDiagnostic) {
-              cliBackendLog.info(`cli stderr:\n${stderrDiagnostic}`);
-            }
-          }
-          if (shouldLogVerbose()) {
-            if (stdoutDiagnostic) {
-              cliBackendLog.debug(`cli stdout:\n${stdoutDiagnostic}`);
-            }
-            if (stderrDiagnostic) {
-              cliBackendLog.debug(`cli stderr:\n${stderrDiagnostic}`);
-            }
-          }
-
-          if (result.exitCode !== 0 || result.reason !== "exit") {
-            if (result.reason === "no-output-timeout" || result.noOutputTimedOut) {
-              const timeoutReason = `CLI produced no output for ${Math.round(noOutputTimeoutMs / 1000)}s and was terminated.`;
-              cliBackendLog.warn(
-                `cli watchdog timeout: provider=${params.provider} model=${context.modelId} session=${resolvedSessionId ?? params.sessionId} noOutputTimeoutMs=${noOutputTimeoutMs} pid=${managedRun.pid ?? "unknown"}`,
-              );
-              const retryableNoOutputTimeout =
-                !observedCliActivity &&
-                stdoutDiagnostic.length === 0 &&
-                stderrDiagnostic.length === 0;
-              const deferWatchdogNoticeForFreshRetry =
-                retryableNoOutputTimeout &&
-                Boolean(cliSessionIdToUse) &&
-                Boolean(resolvedSessionId) &&
-                Boolean(context.openClawHistoryPrompt) &&
-                Boolean(params.sessionKey) &&
-                params.timeoutMs - (Date.now() - context.started) > 0;
-              if (params.sessionKey && emitLiveEvents && !deferWatchdogNoticeForFreshRetry) {
-                const stallNotice = [
-                  `CLI agent (${params.provider}) produced no output for ${Math.round(noOutputTimeoutMs / 1000)}s and was terminated.`,
-                  "It may have been waiting for interactive input or an approval prompt.",
-                  "For Claude Code, prefer --permission-mode bypassPermissions --print.",
-                ].join(" ");
-                const eventRouting = resolveEventSessionRoutingPolicy({
-                  cfg: params.config,
-                  sessionKey: params.sessionKey,
-                  channel: params.messageProvider,
-                  accountId: params.agentAccountId,
-                });
-                executeDeps.enqueueSystemEvent(stallNotice, {
-                  sessionKey: resolveEventSessionKeyForPolicy(params.sessionKey, eventRouting),
-                });
-                executeDeps.requestHeartbeat(
-                  scopedHeartbeatWakeOptionsForPolicy(
-                    params.sessionKey,
-                    {
-                      source: "cli-watchdog",
-                      intent: "event",
-                      reason: "cli:watchdog:stall",
-                    },
-                    eventRouting,
-                  ),
-                );
-              }
-              throw new FailoverError(timeoutReason, {
-                reason: "timeout",
-                provider: params.provider,
-                model: context.modelId,
-                sessionId: params.sessionId,
-                lane: params.lane,
-                status: resolveFailoverStatus("timeout"),
-                code: retryableNoOutputTimeout ? "cli_no_output_timeout" : undefined,
-              });
-            }
-            if (result.reason === "overall-timeout") {
-              const timeoutReason = `CLI exceeded timeout (${Math.round(params.timeoutMs / 1000)}s) and was terminated.`;
-              throw new FailoverError(timeoutReason, {
-                reason: "timeout",
-                provider: params.provider,
-                model: context.modelId,
-                sessionId: params.sessionId,
-                lane: params.lane,
-                status: resolveFailoverStatus("timeout"),
-                code: "cli_overall_timeout",
-              });
-            }
-            const errorCandidates = [stderr, stdout, stderrDiagnostic, stdoutDiagnostic].filter(
-              (candidate) => candidate.length > 0,
-            );
-            const structuredError =
-              errorCandidates.map((candidate) => extractCliErrorMessage(candidate)).find(Boolean) ??
-              null;
-            let classifiedErrorText = structuredError;
-            let reason = structuredError
-              ? classifyFailoverReason(structuredError, { provider: params.provider })
-              : null;
-            if (!reason) {
-              for (const candidate of errorCandidates) {
-                reason = classifyFailoverReason(candidate, { provider: params.provider });
-                if (reason) {
-                  classifiedErrorText = candidate;
-                  break;
-                }
-              }
-            }
-            const err =
-              structuredError || classifiedErrorText || errorCandidates[0] || "CLI failed.";
-            reason = reason ?? "unknown";
-            const status = resolveFailoverStatus(reason);
-            const retryCode =
-              reason === "context_overflow"
-                ? "cli_context_overflow"
-                : reason === "unknown" &&
-                    result.reason === "exit" &&
-                    errorCandidates.length === 0 &&
-                    !observedCliActivity
-                  ? "cli_unknown_empty_failure"
-                  : undefined;
-            throw new FailoverError(err, {
-              reason,
-              provider: params.provider,
-              model: context.modelId,
-              sessionId: params.sessionId,
-              lane: params.lane,
-              status,
-              code: retryCode,
-            });
-          }
-
-          const streamedJsonlOutput =
-            outputMode === "jsonl" ? (streamingParser?.getOutput() ?? null) : null;
-
-          if (stdoutParseExceeded && !streamedJsonlOutput) {
-            throw new FailoverError(
-              `CLI stdout exceeded ${CLI_RUNNER_OUTPUT_PARSE_BYTES} bytes; refusing to parse truncated output.`,
-              {
-                reason: "format",
-                provider: params.provider,
-                model: context.modelId,
-                sessionId: params.sessionId,
-                lane: params.lane,
-                status: resolveFailoverStatus("format"),
-              },
-            );
-          }
-
-          const parsed =
-            streamedJsonlOutput ??
-            parseCliOutput({
-              raw: stdout,
-              backend,
-              providerId: context.backendResolved.id,
-              outputMode,
-              fallbackSessionId: resolvedSessionId,
-            });
-          if (parsed.errorText) {
-            const reason =
-              classifyFailoverReason(parsed.errorText, { provider: params.provider }) ?? "unknown";
-            const code = reason === "context_overflow" ? "cli_context_overflow" : undefined;
-            throw new FailoverError(parsed.errorText, {
-              reason,
-              provider: params.provider,
-              model: context.modelId,
-              sessionId: params.sessionId,
-              lane: params.lane,
-              status: resolveFailoverStatus(reason),
-              code,
-            });
-          }
-          const rawText = parsed.text;
-          cliBackendLog.info(
-            `cli turn: provider=${params.provider} model=${context.modelId} durationMs=${Date.now() - cliTurnStartedAt} ${formatCliBackendOutputDigest(rawText)}`,
-          );
-          runOutput = {
-            ...parsed,
-            diagnostics: {
-              ...parsed.diagnostics,
-              process: processDiagnostics,
-            },
-            rawText,
-            finalPromptText: prompt,
-            text: applyPluginTextReplacements(
-              rawText,
-              context.backendResolved.textTransforms?.output,
-            ),
-          };
-        }
-      } catch (error) {
-        recordRunError(error);
-      } finally {
-        try {
-          if (!gatewayCaptureKey && pendingMessagingCalls.size > 0) {
-            const unresolvedJsonlMessagingCalls = Array.from(pendingMessagingCalls.values());
-            const internalSourceReplyStates = await Promise.all(
-              unresolvedJsonlMessagingCalls.map(isPreparedInternalSourceReply),
-            );
-            const hasPotentialVisibleSend = internalSourceReplyStates.some(
-              (isInternalSourceReply) => !isInternalSourceReply,
-            );
-            if (hasPotentialVisibleSend) {
-              // A JSONL start without a result may have delivered before the CLI exited.
-              // Fail closed so retry/failover cannot duplicate a late visible send.
-              didSendViaMessagingTool = true;
-              recordRunError(
-                new Error("CLI JSONL message tool call remained unresolved after exit"),
-              );
-            } else {
-              recordRunError(
-                new Error("CLI JSONL source reply call remained unresolved after exit"),
-              );
-            }
-          }
-          if (gatewayCaptureKey) {
-            const captureBecameIdle = await waitForMcpLoopbackToolCallCaptureIdle(
-              gatewayCaptureKey,
-              {
-                timeoutMs: CLI_MCP_DELIVERY_DRAIN_GRACE_MS,
-                admissionGraceMs: CLI_MCP_REQUEST_ADMISSION_GRACE_MS,
-              },
-            );
-            if (!captureBecameIdle) {
-              if (shouldUseClaudeLiveSession(context)) {
-                await rotateClaudeLiveMcpCaptureKeyForContext(context);
-              }
-              const unresolvedPreparedMessagingCalls = Array.from(inFlightPreparedMessagingCalls);
-              const internalSourceReplyStates = await Promise.all(
-                unresolvedPreparedMessagingCalls.map(isPreparedInternalSourceReply),
-              );
-              const internalSourceReplyCount = internalSourceReplyStates.filter(Boolean).length;
-              const hasPotentialVisibleSend = inFlightMessagingToolCalls > internalSourceReplyCount;
-              if (inFlightUnclassifiedMcpRequests > 0 || hasPotentialVisibleSend) {
-                // An admitted request or send may complete after its CLI process exits.
-                // Fail closed so retry/failover cannot duplicate a late visible send.
-                didSendViaMessagingTool = true;
-                recordRunError(new Error("CLI message tool call remained in flight after exit"));
-              } else if (inFlightMessagingToolCalls > 0) {
-                // Internal source replies are only result payloads; they have no external
-                // side effect, so keep the failed turn retryable instead of dropping them.
-                recordRunError(new Error("CLI source reply call remained in flight after exit"));
-              }
-            }
-          }
-        } catch (error) {
-          if (
-            pendingMessagingCalls.size > 0 ||
-            inFlightUnclassifiedMcpRequests > 0 ||
-            inFlightMessagingToolCalls > 0
-          ) {
-            // A failed drain/classification cannot prove an admitted messaging request harmless.
-            didSendViaMessagingTool = true;
-          }
-          recordRunError(error);
-        } finally {
-          if (gatewayCaptureKey) {
-            clearMcpLoopbackToolCallCapture(gatewayCaptureKey);
-          }
-        }
-        try {
-          await cleanupMcpCaptureAttempt?.();
-        } catch (error) {
-          recordRunError(error);
-        }
-        try {
-          restoreSkillEnv?.();
-        } catch (error) {
-          recordRunError(error);
-        }
       }
-      if (runFailed) {
-        throw attachCliMessagingDeliveryEvidence(runError, {
-          didSendViaMessagingTool,
-          didDeliverSourceReplyViaMessageTool,
-          messagingToolSentTexts,
-          messagingToolSentMediaUrls,
-          messagingToolSentTargets,
-          messagingToolSourceReplyPayloads,
-        });
-      }
-      if (!runOutput) {
-        throw new Error("CLI run completed without output");
-      }
-      return withExecutionEvidence(runOutput);
+    };
+    const toolTracking = createCliToolTracking(context);
+    const events = createCliEventHandlers({
+      context,
+      toolTracking,
+      getRunState: () => ({ failed: runFailed, error: runError }),
     });
-    return completedOutput;
+    try {
+      const logOutputText = isTruthyEnvValue(process.env[CLI_BACKEND_LOG_OUTPUT_ENV]);
+      const outputMode =
+        encodedInput?.output ?? (useResume ? backend.resumeOutput : undefined) ?? backend.output;
+      const initialGatewayCaptureKey =
+        nodePlacement || !context.mcpDeliveryCapture ? undefined : crypto.randomUUID();
+      const mcpCaptureAttempt = nodePlacement
+        ? { env: {}, cleanup: undefined }
+        : await prepareCliBundleMcpCaptureAttempt({
+            preparedBackend: context.preparedBackend,
+            captureKey: initialGatewayCaptureKey,
+          });
+      cleanupMcpCaptureAttempt = mcpCaptureAttempt.cleanup;
+      const { env, selectedClaudeClearEnv } = resolveCliChildEnv(
+        context.preparedBackend,
+        { ...mcpCaptureAttempt.env, ...localProcessEnv },
+        !nodePlacement
+          ? await prepareAgentExecScratch(params.sessionEntry?.sessionRoot ?? cwd)
+          : undefined,
+      );
+      let nodeEnv: Record<string, string> | undefined;
+      let nodeClearEnv: string[] | undefined;
+      if (nodePlacement) {
+        const forwarded = Object.entries(context.preparedBackend.env ?? {}).filter(([key]) =>
+          NODE_CLAUDE_FORWARD_ENV_KEYS.has(key),
+        );
+        const overrides = {
+          ...Object.fromEntries(forwarded),
+          ...resolveNodeClaudeAuthEnv(context),
+        };
+        const clear = selectedClaudeClearEnv
+          ? [...selectedClaudeClearEnv]
+          : [...NODE_CLAUDE_FORWARD_ENV_KEYS].filter((key) => backend.clearEnv?.includes(key));
+        nodeEnv = Object.keys(overrides).length ? overrides : undefined;
+        nodeClearEnv = clear.length ? clear : undefined;
+      }
+
+      let executionCommand = backend.command;
+      let executionArgv0: string | undefined;
+      let executionLeadingArgv: readonly string[] = [];
+      context.runtimeOwnerFingerprint = undefined;
+      context.runtimeArtifactFingerprint = undefined;
+      const exactToolAvailabilityVersionPolicy = params.cliToolAvailability
+        ? backendResolved.runtimeArtifact?.exactToolAvailabilityVersionPolicy
+        : undefined;
+      if (exactToolAvailabilityVersionPolicy && nodePlacement) {
+        throw exactToolAvailabilityError({
+          code: "unsupported",
+          isolatedCompletion: params.isolatedCompletion === true,
+          message: `CLI backend ${backendResolved.id} cannot verify its exact tool-availability runtime on a paired node`,
+        });
+      }
+      if (
+        (params.onSuccessfulAuthBinding || exactToolAvailabilityVersionPolicy) &&
+        !nodePlacement
+      ) {
+        const executableIdentity = await resolveCliExecutableIdentity({
+          command: backend.command,
+          cwd,
+          env,
+          runtimeArtifact: backendResolved.runtimeArtifact,
+        });
+        if (!executableIdentity) {
+          throw exactToolAvailabilityError({
+            code: "runtime-unavailable",
+            isolatedCompletion:
+              params.isolatedCompletion === true &&
+              exactToolAvailabilityVersionPolicy !== undefined,
+            message: `CLI backend ${backendResolved.id} executable cannot be bound to one durable absolute owner`,
+          });
+        }
+        if (exactToolAvailabilityVersionPolicy) {
+          const artifact = executableIdentity.runtimeArtifact;
+          const packageVersion =
+            artifact?.kind === "package-tree" ? artifact.packageVersion : undefined;
+          const parsedVersion = packageVersion ? parseSemver(packageVersion) : null;
+          const prereleaseChannel = parsedVersion?.prerelease[0];
+          const minimumVersion =
+            parsedVersion?.prerelease.length === 0
+              ? exactToolAvailabilityVersionPolicy.stableMinimum
+              : typeof prereleaseChannel === "string"
+                ? exactToolAvailabilityVersionPolicy.prereleaseMinimums?.[prereleaseChannel]
+                : undefined;
+          const comparison =
+            packageVersion && minimumVersion
+              ? compareValidSemver(packageVersion, minimumVersion)
+              : null;
+          if (comparison === null || comparison < 0) {
+            throw exactToolAvailabilityError({
+              code: "unsupported",
+              isolatedCompletion: params.isolatedCompletion === true,
+              message: `CLI backend ${backendResolved.id} requires a supported package version for exact per-run tool availability${minimumVersion ? ` (requires >=${minimumVersion}` : " (unsupported release line"}${packageVersion ? `; found ${packageVersion})` : ")"}`,
+            });
+          }
+        }
+        executionCommand = executableIdentity.invocation.command;
+        executionArgv0 = executableIdentity.invocation.argv0;
+        executionLeadingArgv = executableIdentity.invocation.leadingArgv;
+        context.runtimeArtifactFingerprint = fingerprintCliRuntimeArtifact({
+          provider: params.provider,
+          backendId: backendResolved.id,
+          executableIdentity,
+        });
+        if (params.onSuccessfulAuthBinding && !context.authBindingFingerprint) {
+          context.runtimeOwnerFingerprint = await resolveCliRuntimeOwnerFingerprint({
+            provider: params.provider,
+            config: params.config ?? context.contextEngineConfig,
+            agentDir: context.agentDir,
+            agentId: params.agentId,
+            runtimeOwnerId: backendResolved.id,
+            authProfileId: context.effectiveAuthProfileId,
+            skipLocalCredential: context.authBindingSkipsLocalCredential,
+            runtimeArtifactFingerprint: context.runtimeArtifactFingerprint,
+          });
+        }
+      }
+      const prepareUserSettingsAttempt = context.preparedBackend.prepareUserSettingsAttempt;
+      const restricted = params.cliToolAvailability !== undefined;
+      if (
+        prepareUserSettingsAttempt &&
+        !nodePlacement &&
+        (restricted || params.isolatedCompletion !== true)
+      ) {
+        const userSettingsAttempt = await prepareUserSettingsAttempt({
+          backendPreparedEnv: context.preparedBackend.backendPreparedEnv,
+          restricted,
+          resolvePackageVersion: async () => {
+            const identity = await resolveCliExecutableIdentity({
+              command: backend.command,
+              cwd,
+              env,
+              runtimeArtifact: backendResolved.runtimeArtifact,
+            });
+            const artifact = identity?.runtimeArtifact;
+            return artifact?.kind === "package-tree" ? artifact.packageVersion : undefined;
+          },
+          ...(initialGatewayCaptureKey ? { captureKey: initialGatewayCaptureKey } : {}),
+        });
+        if (userSettingsAttempt) {
+          const cleanupCaptureFiles = cleanupMcpCaptureAttempt;
+          cleanupMcpCaptureAttempt = async () => {
+            await Promise.all([cleanupCaptureFiles?.(), userSettingsAttempt.cleanup()]);
+          };
+          Object.assign(env, userSettingsAttempt.env);
+        }
+      }
+      if (!nodePlacement && backendResolved.validateExecution) {
+        const invocation = resolveCliExecutionInvocation({ command: executionCommand, cwd, env });
+        executionCommand = invocation.command;
+        executionLeadingArgv = [...invocation.leadingArgv, ...executionLeadingArgv];
+        assertAdmitted();
+        try {
+          await backendResolved.validateExecution({
+            command: executionCommand,
+            leadingArgv: resolveCliValidationLeadingArgv({
+              command: executionCommand,
+              leadingArgv: executionLeadingArgv,
+              args: resolvedArgs,
+            }),
+            args: resolvedArgs,
+            cwd,
+            env,
+            abortSignal: params.abortSignal,
+          });
+        } catch (error) {
+          params.abortSignal?.throwIfAborted();
+          throw exactToolAvailabilityError({
+            code: "unsupported",
+            isolatedCompletion: params.isolatedCompletion === true,
+            message: formatErrorMessage(error),
+          });
+        }
+      }
+      const resolveExecutionArgs = () => {
+        const resolvedExecutionArgs = backendResolved.resolveExecutionArgs?.({
+          config: params.config,
+          agentId: params.agentId,
+          workspaceDir: context.workspaceDir,
+          provider: params.provider,
+          modelId: context.modelId,
+          authProfileId: context.effectiveAuthProfileId,
+          thinkingLevel:
+            params.thinkLevel === "ultra" || params.thinkLevel === "persistent"
+              ? context.providerThinkingLevel
+              : params.thinkLevel,
+          fastMode:
+            params.fastMode === undefined
+              ? undefined
+              : resolveFastModeForElapsed({
+                  mode: params.fastMode,
+                  startedAtMs: params.fastModeStartedAtMs ?? context.started,
+                  fastAutoOnSeconds: params.fastModeAutoOnSeconds,
+                }).enabled,
+          executionMode: params.executionMode ?? "agent",
+          toolAvailability:
+            params.cliToolAvailability && nodePlacement
+              ? { native: params.cliToolAvailability.native, openClaw: [] }
+              : params.cliToolAvailability,
+          hostOwnedTools: context.hostOwnedTools,
+          useResume,
+          ...(params.controlOperation === "compact" ? { controlOperation: "compact" } : {}),
+          baseArgs: baseArgsWithSkills,
+        });
+        if (
+          params.cliToolAvailability &&
+          backendResolved.toolAvailabilityEnforcement === "execution-args" &&
+          !resolvedExecutionArgs
+        ) {
+          throw new Error(
+            `CLI backend ${backendResolved.id} did not enforce exact per-run tool availability`,
+          );
+        }
+        const args = resolvedExecutionArgs ?? baseArgsWithSkills;
+        return buildCliArgs({
+          backend: invocationBackend,
+          baseArgs: [
+            ...(nodePlacement ? stripGatewayLocalClaudeArgs(args) : args),
+            ...(encodedInput?.args ?? []),
+          ],
+          modelId: context.normalizedModel,
+          sessionId: resolvedSessionId,
+          systemPrompt: localProcess ? systemPromptArg : undefined,
+          systemPromptFilePath: systemPromptFile?.filePath,
+          imagePaths: imagePayload.imagePaths,
+          promptArg: argsPrompt,
+          useResume,
+          forkResume: params.forkCliSessionOnResume,
+          resumeAt: params.cliSessionResumeAt,
+          sendSystemPromptOnResume: resendSystemPromptForSoftResume,
+        });
+      };
+      const runTimeoutOverrideMs = resolveCliRunTimeoutOverrideMs(params);
+      const noOutputTimeoutMs = resolveCliNoOutputTimeoutMs({
+        backend,
+        timeoutMs: params.timeoutMs,
+        expectedQuiet: params.controlOperation === "compact",
+        runTimeoutOverrideMs,
+        useResume,
+        trigger: params.trigger,
+      });
+      if (context.trajectoryRecorder) {
+        recordCliTrajectoryEvent(context.trajectoryRecorder, "prompt.submitted", {
+          prompt: sentPrompt,
+          ...(systemPromptArg ? { systemPrompt: systemPromptArg } : {}),
+          imagesCount: inputImages.length || imagePayload.imagePaths?.length || 0,
+        });
+      }
+      const handoffRecord =
+        !cliSessionIdToUse && context.openClawHistoryPrompt !== undefined
+          ? context.contextHandoff
+          : undefined;
+      runOutput = await executeCliProcess({
+        ...(handoffRecord && {
+          onPromptSubmitted: () =>
+            emitContextHandoff({
+              runId: params.runId,
+              sessionKey: params.sessionKey,
+              provider: params.provider,
+              model: context.modelId,
+              record: handoffRecord,
+            }),
+        }),
+        context,
+        backend,
+        events,
+        toolTracking,
+        diagnostics,
+        nodePlacement,
+        nodeSystemPrompt: nodePlacement ? (sendSystemPrompt ?? undefined) : undefined,
+        nodeEnv,
+        nodeClearEnv,
+        useManagedClaudeLiveSession,
+        initialGatewayCaptureKey,
+        useResume,
+        cliSessionIdToUse,
+        resolvedSessionId,
+        executionCommand,
+        executionArgv0,
+        executionLeadingArgv,
+        resolveExecutionArgs,
+        env,
+        prompt,
+        images: inputImages,
+        ...(promptContext ? { promptContext } : {}),
+        argsPrompt,
+        stdin,
+        noOutputTimeoutMs,
+        outputMode,
+        logOutputText,
+        cliTurnStartedAt,
+        observeForkSuccessor,
+        onNativeReplySession: (id) => {
+          replySessionId = id;
+        },
+        options,
+      });
+    } catch (error) {
+      recordRunError(error);
+    } finally {
+      // Output can reach a resumed session before its stream fails. Keep that
+      // prefix, but never replace one for a rejected launch or a fork parent.
+      if (
+        !nodePlacement &&
+        sendSystemPrompt &&
+        !params.controlOperation &&
+        (runOutput || replySessionId || events.hasObservedCliActivity())
+      ) {
+        const outputSessionId = runOutput?.sessionId ?? replySessionId;
+        const sessionId = forkResumeClaimed
+          ? (forkSuccessorSessionId ?? resolveForkSuccessor(outputSessionId))
+          : (outputSessionId ?? resolvedSessionId);
+        if (sessionId) {
+          rememberNativeSessionSystemPrompt(backendResolved.id, sessionId, sendSystemPrompt);
+        }
+      }
+      await toolTracking.finishDeliveryTracking({
+        useManagedClaudeLiveSession,
+        recordRunError,
+      });
+      toolTracking.finalizeCapture(events.finalizeParsedTools);
+      await runCliCleanup(params, "cli-mcp-capture", async () => {
+        await cleanupMcpCaptureAttempt?.();
+      }).catch(recordRunError);
+      await runCliCleanup(params, "cli-skill-env", async () => {
+        restoreSkillEnv?.();
+      }).catch(recordRunError);
+    }
+    const toolSummary = events.getToolSummary();
+    if (runFailed) {
+      const refused = readCliStreamRefusalOutput(runError);
+      if (refused) {
+        const { acceptedSessionSpawns } = toolTracking.withExecutionEvidence(refused);
+        recordCliStreamRefusalToolEffects(runError, {
+          toolSummary,
+          ...(acceptedSessionSpawns ? { acceptedSessionSpawns } : {}),
+        });
+      }
+      const timeoutError = findCliTimeoutError(runError);
+      if (timeoutError && toolSummary.calls > 0) {
+        recordModelFallbackStop(timeoutError);
+      }
+      throw toolTracking.attachDeliveryEvidence(runError);
+    }
+    if (!runOutput) {
+      throw new Error("CLI run completed without output");
+    }
+    const nativeCompaction = events.getNativeCompaction();
+    return toolTracking.withExecutionEvidence({
+      ...runOutput,
+      toolSummary,
+      ...(nativeCompaction ? { nativeCompaction } : {}),
+    });
+  };
+  try {
+    completedOutput = await enqueueCommandInLane(
+      `cli:${queueKey}`,
+      () => {
+        const runQueuedAttempt = async () => {
+          params.assertCurrent?.();
+          assertAdmitted();
+          if (params.lifecycleGeneration) {
+            assertAgentRunLifecycleGenerationCurrent(params.lifecycleGeneration);
+          }
+          // Compaction may be queued behind a turn that replaces the prefix.
+          const systemPromptArg = resolveSystemPromptUsage({
+            backend,
+            isNewSession: isNew || resendSystemPromptForSoftResume,
+            systemPrompt:
+              // The cached prefix belongs to a local process. A paired session may share its ID.
+              (!nodePlacement &&
+                params.controlOperation === "compact" &&
+                resolvedSessionId &&
+                recallNativeSessionSystemPrompt(backendResolved.id, resolvedSessionId)) ||
+              context.systemPrompt,
+          });
+          diagnostics = createClaudeCliModelCallDiagnostics({
+            context,
+            prompt: sentPrompt,
+            systemPrompt: systemPromptArg ?? undefined,
+            transport: nodePlacement
+              ? "paired-node-cli"
+              : useManagedClaudeLiveSession
+                ? "stdio-live"
+                : "stdio",
+          });
+          diagnostics?.emitStarted();
+          if (params.controlOperation === "compact") {
+            await restartCliLiveSession(context);
+          }
+          if (params.forkCliSessionOnResume && useResume) {
+            const hiddenFork = params.controlOperation === "fork";
+            if (!hiddenFork && !params.persistCliSessionForkSuccessor) {
+              throw new Error("CLI session fork successor persistence is unavailable");
+            }
+            forkResumeClaimed = hiddenFork || (await params.claimCliSessionFork?.()) === true;
+            if (!forkResumeClaimed) {
+              throw new Error("CLI session fork marker is no longer available");
+            }
+            await restartCliLiveSession(context);
+            if (preparedResume && context.forkReplay && resolvedSessionId) {
+              openingFork = {
+                ...context.forkReplay,
+                sourceSessionId: resolvedSessionId,
+                userEntryIds: sentForkHandoff ? context.forkReplay.userEntryIds : new Set(),
+              };
+            }
+          }
+          if (openingFork || sentImages) {
+            openingCliForks.set(run, { opening: openingFork, sentImages });
+          }
+          return await executeAttempt(systemPromptArg);
+        };
+        const consumer = context.pluginExecutionConsumer;
+        return consumer ? consumer.run(runQueuedAttempt) : runQueuedAttempt();
+      },
+      { abortSignal: params.abortSignal },
+    );
+    const checkpointId =
+      completedOutput.sourceReplyCheckpoint?.resultId ?? completedOutput.resumeCheckpointId;
+    if (!params.controlOperation && !nodePlacement && completedOutput.sessionId && checkpointId) {
+      rememberNativeReplyPrompt(context, completedOutput.sessionId, checkpointId);
+    }
+    if (completedOutput.sessionId) {
+      observeForkSuccessor(completedOutput.sessionId);
+    }
+    await takeForkSuccessorPersistence();
+    if (forkResumeClaimed && !forkSuccessorSessionId) {
+      throw new Error("forked CLI session did not report a successor session id");
+    }
   } catch (error) {
     executionError = error;
-    throw error;
+    diagnostics?.emitError(error);
+    let failure = error;
+    try {
+      await takeForkSuccessorPersistence();
+    } catch (persistenceError) {
+      failure = new AggregateError(
+        [error, persistenceError],
+        "CLI turn failed and its fork successor could not be persisted",
+        { cause: error },
+      );
+    }
+    const delivery = completedOutput ?? getCliMessagingDeliveryEvidence(error);
+    throw delivery ? attachCliMessagingDeliveryEvidence(failure, delivery) : failure;
   } finally {
-    if (!fallbackClaudeSkillsPluginCleanupOwned) {
-      await cleanupOuterResource(fallbackClaudeSkillsPlugin?.cleanup);
+    if (openingFork || sentImages) {
+      openingCliForks.delete(run);
     }
-    if (systemPromptFile) {
-      await cleanupOuterResource(systemPromptFile.cleanup);
-    }
-    if (cleanupImages) {
-      await cleanupOuterResource(cleanupImages);
+    try {
+      await runCliCleanup(params, "cli-outer-resource", async () => {
+        await systemPromptFile?.cleanup();
+      });
+    } catch (error) {
+      if (completedOutput?.didSendViaMessagingTool) {
+        cliBackendLog.warn(
+          `CLI outer resource cleanup failed after confirmed message delivery: ${formatErrorMessage(error)}`,
+        );
+      } else if (executionError !== undefined) {
+        cliBackendLog.warn(
+          `CLI outer resource cleanup also failed after run error: ${formatErrorMessage(error)}`,
+        );
+      } else {
+        outerCleanupError = toErrorObject(error, "CLI outer resource cleanup failed");
+      }
     }
   }
+  if (outerCleanupError) {
+    options?.onPhase?.("cleanup");
+    diagnostics?.emitError(outerCleanupError);
+    throw outerCleanupError;
+  }
+  diagnostics?.emitCompleted(completedOutput);
+  if (context.trajectoryRecorder) {
+    recordCliModelCompleted(context.trajectoryRecorder, completedOutput);
+  }
+  return completedOutput;
 }

@@ -1,45 +1,72 @@
-// Opencode tests cover media understanding provider plugin behavior.
-import { describe, expect, it } from "vitest";
-import {
-  opencodeMediaUnderstandingProvider,
-  stripOpencodeDisabledResponsesReasoningPayload,
-} from "./media-understanding-provider.js";
+import { registerProviderPlugin } from "openclaw/plugin-sdk/plugin-test-runtime";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-describe("opencode media understanding provider", () => {
-  it("strips disabled Responses reasoning payloads", () => {
-    const payload = {
-      reasoning: { effort: "none" },
-      include: ["reasoning.encrypted_content"],
-      store: false,
-    };
+const mocks = vi.hoisted(() => {
+  const transform = () =>
+    vi.fn<
+      (request: unknown, onPayload: (payload: unknown) => unknown) => Promise<{ text: string }>
+    >();
+  return { describeImage: transform(), describeImages: transform() };
+});
 
-    stripOpencodeDisabledResponsesReasoningPayload(payload);
+vi.mock("openclaw/plugin-sdk/provider-http", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/provider-http")>()),
+  describeImageWithModelPayloadTransform: mocks.describeImage,
+  describeImagesWithModelPayloadTransform: mocks.describeImages,
+}));
 
-    expect(payload).toEqual({
-      include: ["reasoning.encrypted_content"],
-      store: false,
-    });
+import plugin from "./index.js";
+
+describe.each(["describeImage", "describeImages"] as const)("opencode %s", (method) => {
+  beforeEach(() => {
+    mocks[method].mockReset();
   });
+  async function applyImagePayloadTransform(payload: Record<string, unknown>): Promise<void> {
+    mocks[method].mockImplementationOnce(async (_request, onPayload) => {
+      await onPayload(payload);
+      return { text: "ok" };
+    });
+    const { mediaProviders } = await registerProviderPlugin({
+      plugin,
+      id: "opencode",
+      name: "OpenCode Zen Provider",
+    });
+    const mediaProvider = mediaProviders.find((provider) => provider.id === "opencode");
+    if (!mediaProvider) {
+      throw new Error("OpenCode media understanding provider registration missing");
+    }
+    await mediaProvider[method]?.({} as never);
+    expect(mocks[method]).toHaveBeenCalledOnce();
+  }
 
-  it("keeps supported Responses reasoning payloads", () => {
+  it.each(["none", { effort: "none" }])(
+    "strips disabled Responses reasoning %j",
+    async (reasoning) => {
+      const payload = {
+        reasoning,
+        include: ["reasoning.encrypted_content"],
+        store: false,
+      };
+
+      await applyImagePayloadTransform(payload);
+
+      expect(JSON.stringify(payload)).toBe(
+        '{"include":["reasoning.encrypted_content"],"store":false}',
+      );
+    },
+  );
+
+  it("keeps supported Responses reasoning payloads", async () => {
     const payload = {
       reasoning: { effort: "low" },
       store: false,
     };
 
-    stripOpencodeDisabledResponsesReasoningPayload(payload);
+    await applyImagePayloadTransform(payload);
 
     expect(payload).toEqual({
       reasoning: { effort: "low" },
       store: false,
     });
-  });
-
-  it("declares OpenCode image understanding support", () => {
-    expect(opencodeMediaUnderstandingProvider.id).toBe("opencode");
-    expect(opencodeMediaUnderstandingProvider.capabilities).toEqual(["image"]);
-    expect(opencodeMediaUnderstandingProvider.defaultModels).toEqual({ image: "gpt-5-nano" });
-    expect(typeof opencodeMediaUnderstandingProvider.describeImage).toBe("function");
-    expect(typeof opencodeMediaUnderstandingProvider.describeImages).toBe("function");
   });
 });

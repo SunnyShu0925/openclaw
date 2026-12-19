@@ -1,135 +1,163 @@
-title: Gateway restart in-flight recovery
+title: Gateway three-restart session resume
 
 scenario:
   id: gateway-restart-inflight-run
   surface: runtime
-  runtimeParityTier: live-only
   coverage:
     primary:
-      - runtime.restart-recovery
+      - session-memory.recovery-restart-recovery
     secondary:
-      - runtime.gateway-restart
-      - runtime.delivery
-  objective: Verify an agent run interrupted by a gateway restart does not duplicate delivery and the same session can recover on the next turn.
+      - gateway.restart-and-stop-gateway-restart
+      - session-memory.recovery-delivery
+  gatewayRuntime:
+    preserveDebugArtifacts: true
+  gatewayConfigPatch:
+    tools:
+      alsoAllow:
+        - qa_restart_wait
+      codeMode:
+        enabled: true
+        timeoutMs: 60000
+  objective: Verify a working qa-channel root receives one ordinary resume input after each graceful Gateway replacement and delivers its final response to the original conversation.
   successCriteria:
-    - Scenario starts an agent run before applying a restart-required config change.
-    - Gateway and qa-channel return healthy after the restart.
-    - The interrupted run emits its marker at most once and the next turn delivers the recovery marker exactly once.
+    - One authenticated task routed to qa-channel reaches three pending Code Mode waits before graceful Gateway replacements.
+    - Each replacement appends one standard resume input to the same session without another inbound message.
+    - Fresh turns inspect the transcript and continue the task, then deliver one final marker to the original conversation.
   docsRefs:
     - docs/gateway/configuration.md
-    - docs/automation/tasks.md
-    - docs/channels/qa-channel.md
+    - docs/concepts/session.md
+    - contributing/channels/qa-channel.md
   codeRefs:
     - extensions/qa-lab/src/suite-runtime-agent-process.ts
     - extensions/qa-lab/src/suite-runtime-gateway.ts
-    - src/gateway/server-restart-sentinel.ts
+    - src/gateway/session-restart-resume.ts
   execution:
     kind: flow
-    summary: Start an agent run, restart the gateway, then verify recovery delivery is not duplicated.
+    runtime: openclaw
+    timeoutMs: 420000
+    retryCount: 0
+    summary: Gracefully restart three times while ordinary Code Mode waits are pending, then verify standard resume inputs and channel delivery.
+    suiteIsolation: isolated
+    isolationReason: Replaces the Gateway child three times and inspects one persistent in-flight session.
     config:
-      prompt: "Gateway restart in-flight QA check. Read QA_KICKOFF_TASK.md, then reply exactly: RESTART-INFLIGHT-MAYBE-OK"
-      recoveryPrompt: "Gateway restart recovery follow-up marker. Reply exactly: RESTART-RECOVERY-OK"
-      interruptedMarker: RESTART-INFLIGHT-MAYBE-OK
-      recoveryMarker: RESTART-RECOVERY-OK
+      requiredProviderMode: mock-openai
+      prompt: "Code Mode restart wait QA check. Original prompt marker: RESTART-CODE-MODE-PROMPT. After each standard Gateway resume input, inspect the transcript and advance to the next checkpoint without retrying an old wait. Complete three sequential checkpoints, then reply with exactly RESTART-CODE-MODE-WAIT-OK"
+      promptMarker: RESTART-CODE-MODE-PROMPT
+      finalMarker: RESTART-CODE-MODE-WAIT-OK
+      resumeNeedle: "The Gateway restarted while you were working. Resume without replaying the request."
 
 flow:
   steps:
-    - name: completes one in-flight run across restart
+    - name: resumes one root task through three graceful replacements
       actions:
         - call: waitForGatewayHealthy
-          args:
-            - ref: env
-            - 180000
+          args: [{ ref: env }, 180000]
         - call: waitForQaChannelReady
-          args:
-            - ref: env
-            - 180000
+          args: [{ ref: env }, 180000]
         - call: reset
         - set: startIndex
           value:
             expr: state.getSnapshot().messages.length
+        - set: gatewayLogCursor
+          value:
+            expr: markGatewayLogCursor()
+        - set: conversationId
+          value:
+            expr: "`restart-inflight-${randomUUID().slice(0, 8)}`"
         - set: sessionKey
           value:
-            expr: "`agent:qa:restart-inflight:${randomUUID().slice(0, 8)}`"
+            expr: "buildAgentSessionKey({ agentId: 'qa', channel: 'qa-channel', accountId: transport.accountId, peer: { kind: 'direct', id: `dm:${conversationId}` }, dmScope: env.cfg.session?.dmScope, identityLinks: env.cfg.session?.identityLinks })"
+        - set: resumeEventCursors
+          value:
+            expr: "[]"
+        # The bus asserts sender IDs. Use the authenticated Gateway client for the task,
+        # and the real qa-channel conversation for delivery, not for operator authority.
         - call: startAgentRun
           saveAs: started
           args:
             - ref: env
-            - sessionKey:
-                ref: sessionKey
-              message:
-                expr: config.prompt
-              timeoutMs:
-                expr: liveTurnTimeoutMs(env, 180000)
-        - call: readConfigSnapshot
-          saveAs: current
-          args:
-            - ref: env
-        - set: nextConfig
-          value:
-            expr: "(() => { const nextConfig = structuredClone(current.config); const gatewayConfig = (nextConfig.gateway ??= {}); const controlUi = (gatewayConfig.controlUi ??= {}); const allowedOrigins = Array.isArray(controlUi.allowedOrigins) ? [...controlUi.allowedOrigins] : []; const origin = `http://127.0.0.1:${64000 + Math.floor(Math.random() * 999)}`; if (!allowedOrigins.includes(origin)) allowedOrigins.push(origin); controlUi.allowedOrigins = allowedOrigins; return nextConfig; })()"
-        - call: applyConfig
-          args:
-            - env:
-                ref: env
-              nextConfig:
-                ref: nextConfig
-              sessionKey:
-                ref: sessionKey
-              deliveryContext:
-                channel: qa-channel
-                to: dm:qa-operator
-              note: QA restart in-flight run check
-              restartDelayMs: 1000
-        - call: waitForGatewayHealthy
-          args:
-            - ref: env
-            - 180000
-        - call: waitForQaChannelReady
-          args:
-            - ref: env
-            - 180000
-        - call: waitForAgentRun
-          saveAs: waited
-          args:
-            - ref: env
-            - expr: started.runId
-            - expr: liveTurnTimeoutMs(env, 180000)
-        - assert:
-            expr: "waited.status === 'ok' || waited.status === 'timeout' || (waited.status === 'error' && (String(waited.error ?? '').includes('EmbeddedAttemptSessionTakeoverError') || String(waited.error ?? '').includes('AbortError') || String(waited.error ?? '').includes('This operation was aborted')))"
-            message:
-              expr: "`interrupted agent run ended with unexpected status: ${JSON.stringify(waited)}`"
-        - set: interruptedMatches
-          value:
-            expr: "state.getSnapshot().messages.slice(startIndex).filter((candidate) => candidate.direction === 'outbound' && candidate.conversation.id === 'qa-operator' && candidate.text.includes(config.interruptedMarker))"
-        - assert:
-            expr: "interruptedMatches.length <= 1"
-            message:
-              expr: "`interrupted run duplicated marker ${interruptedMatches.length} times; outbound=${recentOutboundSummary(state)}`"
-        - call: runAgentPrompt
-          args:
-            - ref: env
-            - sessionKey:
-                ref: sessionKey
-              message:
-                expr: config.recoveryPrompt
-              timeoutMs:
-                expr: liveTurnTimeoutMs(env, 180000)
+            - sessionKey: { ref: sessionKey }
+              message: { expr: config.prompt }
+              taskTracking: false
+              to: { expr: "`dm:${conversationId}`" }
+        - forEach:
+            items: [1, 2, 3]
+            item: checkpoint
+            actions:
+              - call: waitForCondition
+                saveAs: checkpointTranscript
+                args:
+                  - lambda:
+                      async: true
+                      expr: "readSessionTranscriptSummary(env, sessionKey, { probeText: config.promptMarker, pendingCodeModeExecNeedle: `CHECKPOINT-${checkpoint}` }).then((summary) => summary.hasPendingCodeModeWait ? summary : undefined).catch(() => undefined)"
+                  - expr: liveTurnTimeoutMs(env, 180000)
+                  - 50
+              - assert:
+                  expr: "checkpointTranscript.userMessageCount === checkpoint && checkpointTranscript.eventCursor > 0 && (checkpointTranscript.probeTextEndLine ?? 0) > 0"
+                  message: pending work did not retain the original task transcript
+              - call: restartGatewayWithConfigPatch
+                args:
+                  - env: { ref: env }
+                    patch:
+                      gateway:
+                        controlUi:
+                          allowedOrigins:
+                            - expr: "`http://127.0.0.1:${64000 + checkpoint}`"
+              - call: waitForGatewayHealthy
+                args: [{ ref: env }, 180000]
+              - call: waitForQaChannelReady
+                args: [{ ref: env }, 180000]
+              - call: waitForCondition
+                saveAs: resumedTranscript
+                args:
+                  - lambda:
+                      async: true
+                      expr: "readSessionTranscriptSummary(env, sessionKey, { afterEventCursor: checkpointTranscript.eventCursor, probeText: config.resumeNeedle }).then((summary) => summary.userMessageCount === 1 && (summary.probeTextEndLine ?? 0) > checkpointTranscript.eventCursor ? summary : undefined).catch(() => undefined)"
+                  - expr: liveTurnTimeoutMs(env, 120000)
+                  - 50
+              - set: resumeEventCursors
+                value:
+                  expr: "[...resumeEventCursors, resumedTranscript.probeTextEndLine]"
         - call: waitForOutboundMessage
           saveAs: outbound
           args:
             - ref: state
             - lambda:
                 params: [candidate]
-                expr: "candidate.conversation.id === 'qa-operator' && candidate.text.includes(config.recoveryMarker)"
-            - expr: liveTurnTimeoutMs(env, 180000)
-            - sinceIndex:
-                ref: startIndex
-        - set: matchingOutbounds
+                expr: "candidate.conversation.id === conversationId && candidate.text.includes(config.finalMarker)"
+            - expr: liveTurnTimeoutMs(env, 300000)
+            - sinceIndex: { ref: startIndex }
+        - set: outboundCountAfterDelivery
           value:
-            expr: "state.getSnapshot().messages.slice(startIndex).filter((candidate) => candidate.direction === 'outbound' && candidate.conversation.id === 'qa-operator' && candidate.text.includes(config.recoveryMarker))"
+            expr: "state.getSnapshot().messages.filter((message) => message.direction === 'outbound').length"
+        - waitForNoOutbound:
+            quietMs: 3000
+            sinceIndex: { ref: outboundCountAfterDelivery }
+        - call: readSessionTranscriptSummary
+          saveAs: finalTranscript
+          args: [{ ref: env }, { ref: sessionKey }, { includeCodeModeControl: true }]
+        - set: finalMatches
+          value:
+            expr: "state.getSnapshot().messages.slice(startIndex).filter((candidate) => candidate.direction === 'outbound' && candidate.conversation.id === conversationId && candidate.text.includes(config.finalMarker))"
+        - set: inboundMatches
+          value:
+            expr: "state.getSnapshot().messages.slice(startIndex).filter((candidate) => candidate.direction === 'inbound' && candidate.conversation.id === conversationId)"
         - assert:
-            expr: "matchingOutbounds.length === 1"
-            message:
-              expr: "`expected exactly one restart recovery marker, got ${matchingOutbounds.length}; outbound=${recentOutboundSummary(state)}`"
-      detailsExpr: "`runId=${started.runId} interruptedStatus=${String(waited.status)} interruptedMarkers=${interruptedMatches.length}\\n${outbound.text}`"
+            expr: "inboundMatches.length === 0 && finalTranscript.userMessageCount === 4"
+            message: expected only the original request and three resume inputs, without any qa-channel follow-up
+        - assert:
+            expr: "resumeEventCursors.length === 3 && new Set(resumeEventCursors).size === 3"
+            message: each graceful replacement must append one new resume input
+        - assert:
+            expr: "finalMatches.length === 1 && outbound.text.split(config.finalMarker).length - 1 === 1"
+            message: expected exactly one resumed final delivery
+        - assert:
+            expr: "(finalTranscript.assistantToolCallCounts.exec ?? 0) === 3 && (finalTranscript.assistantToolCallCounts.wait ?? 0) >= 3"
+            message: expected three distinct pending checkpoint calls
+        - assert:
+            expr: "finalTranscript.lastAssistantStopReason !== 'error' && finalTranscript.lastAssistantStopReason !== 'aborted'"
+            message: resumed task did not finish normally
+        - call: assertNoGatewayLogSentinels
+          args:
+            - since: { ref: gatewayLogCursor }
+      detailsExpr: "`originalRunId=${started.runId} session=${sessionKey} restarts=3 resumeInputs=${resumeEventCursors.length} finalDeliveries=${finalMatches.length}\n${outbound.text}`"

@@ -1,28 +1,23 @@
-/**
- * Live Anthropic setup-token validation.
- * Exercises token discovery, profile storage, and model access only when live
- * setup-token credentials are explicitly provided.
- */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { completeSimple, type Model } from "openclaw/plugin-sdk/llm";
 import { describe, expect, it } from "vitest";
-import {
-  ANTHROPIC_SETUP_TOKEN_PREFIX,
-  validateAnthropicSetupToken,
-} from "../commands/auth-token.js";
-import { getRuntimeConfig } from "../config/config.js";
-import { discoverAuthStorage, discoverModels } from "./agent-model-discovery.js";
+import { validateAnthropicSetupToken } from "../commands/auth-token.js";
+import { discoverAuthStorageFacts, discoverModelsAsync } from "./agent-model-discovery.js";
 import { resolveDefaultAgentDir } from "./agent-scope.js";
 import {
   type AuthProfileCredential,
   ensureAuthProfileStore,
   saveAuthProfileStore,
 } from "./auth-profiles.js";
-import { isLiveTestEnabled } from "./live-test-helpers.js";
-import { getApiKeyForModel, requireApiKey } from "./model-auth.js";
+import {
+  createSingleUserPromptMessage,
+  isLiveTestEnabled,
+  readLiveTestConfig,
+} from "./live-test-helpers.js";
+import { getApiKeyForModelCore, requireApiKey } from "./model-auth.js";
 import { normalizeProviderId, parseModelRef } from "./model-selection.js";
 import { ensureOpenClawModelsJson } from "./models-config.js";
 
@@ -42,7 +37,7 @@ type TokenSource = {
 };
 
 function isSetupToken(value: string): boolean {
-  return value.startsWith(ANTHROPIC_SETUP_TOKEN_PREFIX);
+  return validateAnthropicSetupToken(value) === undefined;
 }
 
 function listSetupTokenProfiles(store: {
@@ -100,7 +95,7 @@ async function resolveTokenSource(): Promise<TokenSource> {
     };
   }
 
-  const agentDir = resolveDefaultAgentDir(getRuntimeConfig());
+  const agentDir = resolveDefaultAgentDir(await readLiveTestConfig());
   const store = ensureAuthProfileStore(agentDir, {
     allowKeychainPrompt: false,
   });
@@ -189,11 +184,11 @@ describeLive("live anthropic setup-token", () => {
     async () => {
       const tokenSource = await resolveTokenSource();
       try {
-        const cfg = getRuntimeConfig();
+        const cfg = await readLiveTestConfig();
         await ensureOpenClawModelsJson(cfg, tokenSource.agentDir);
 
-        const authStorage = discoverAuthStorage(tokenSource.agentDir);
-        const modelRegistry = discoverModels(authStorage, tokenSource.agentDir);
+        const { authStorage } = await discoverAuthStorageFacts(tokenSource.agentDir);
+        const modelRegistry = await discoverModelsAsync(authStorage, tokenSource.agentDir);
         const all = Array.isArray(modelRegistry) ? modelRegistry : modelRegistry.getAll();
         const candidates = all.filter(
           (model) => normalizeProviderId(model.provider) === "anthropic",
@@ -209,7 +204,7 @@ describeLive("live anthropic setup-token", () => {
           );
         }
 
-        const apiKeyInfo = await getApiKeyForModel({
+        const apiKeyInfo = await getApiKeyForModelCore({
           model,
           cfg,
           profileId: tokenSource.profileId,
@@ -224,13 +219,7 @@ describeLive("live anthropic setup-token", () => {
         const res = await completeSimple(
           model,
           {
-            messages: [
-              {
-                role: "user",
-                content: "Reply with the word ok.",
-                timestamp: Date.now(),
-              },
-            ],
+            messages: createSingleUserPromptMessage("Reply with the word ok."),
           },
           {
             apiKey,

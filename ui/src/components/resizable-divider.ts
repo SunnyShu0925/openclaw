@@ -1,209 +1,197 @@
-// Control UI component implements the resizable divider element.
-import { LitElement, css, nothing } from "lit";
-import { property } from "lit/decorators.js";
+import { spread } from "@solidjs/web";
+import { t } from "../lib/reactive/i18n.ts";
+import { createPointerDrag } from "../lib/reactive/pointer-drag.ts";
+import { defineSolidBridge, type SolidBridgeElement } from "../lib/solid-bridge.ts";
+import { nativeListener } from "../lib/solid-native-listener.ts";
+import "./resizable-divider.css";
 
-/**
- * An accessible draggable divider for resizable split views.
- * Dispatches 'resize' events with { splitRatio: number } detail.
- */
-export class ResizableDivider extends LitElement {
-  @property({ type: Number }) splitRatio = 0.6;
-  @property({ type: Number }) minRatio = 0.4;
-  @property({ type: Number }) maxRatio = 0.7;
-  @property({ type: String }) label = "Resize split view";
+type ResizableDividerProps = {
+  splitRatio: number;
+  minRatio: number;
+  maxRatio: number;
+  label: string;
+  orientation: "vertical" | "horizontal";
+  measureRatio?: () => number;
+  measureSize?: () => number;
+};
 
-  private isDragging = false;
-  private startX = 0;
-  private startRatio = 0;
-  private activePointerId: number | null = null;
+type ResizableDividerElement = SolidBridgeElement<ResizableDividerProps>;
 
-  static override styles = css`
-    :host {
-      width: 4px;
-      cursor: col-resize;
-      background: var(--border, #333);
-      transition: background 150ms ease-out;
-      flex-shrink: 0;
-      position: relative;
-      touch-action: none;
-      user-select: none;
-    }
-    :host::before {
-      content: "";
-      position: absolute;
-      top: 0;
-      left: -4px;
-      right: -4px;
-      bottom: 0;
-    }
-    :host(:hover) {
-      background: var(--accent, #007bff);
-    }
-    :host(.dragging) {
-      background: var(--accent, #007bff);
-    }
-    :host(:focus-visible) {
-      outline: 2px solid var(--accent, #007bff);
-      outline-offset: 2px;
-      background: var(--accent, #007bff);
-    }
-  `;
+defineSolidBridge<ResizableDividerProps>(
+  "resizable-divider",
+  (props, host) => {
+    let startPosition = 0;
+    let startRatio = 0;
+    let dragRatio = 0;
+    let dragSize = 0;
+    let dragFrame = 0;
+    let pendingPosition: number | null = null;
+    const drag = createPointerDrag();
 
-  override render() {
-    return nothing;
-  }
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) {
+        return;
+      }
+      const size = measureDragSize();
+      if (
+        size <= 0 ||
+        !drag.start(e, host, {
+          move: handlePointerMove,
+          end: finishDragging,
+          cancel: finishDragging,
+        })
+      ) {
+        return;
+      }
+      startPosition = props.orientation === "horizontal" ? e.clientY : e.clientX;
+      startRatio = currentRatio();
+      dragRatio = startRatio;
+      dragSize = size;
+      host.classList.add("dragging");
 
-  override connectedCallback() {
-    super.connectedCallback();
-    this.setStaticAccessibilityAttributes();
-    this.addEventListener("pointerdown", this.handlePointerDown);
-    this.addEventListener("keydown", this.handleKeyDown);
-  }
+      e.preventDefault();
+      host.dispatchEvent(new CustomEvent("resize-start", { bubbles: true, composed: true }));
+    };
 
-  override disconnectedCallback() {
-    super.disconnectedCallback();
-    this.removeEventListener("pointerdown", this.handlePointerDown);
-    this.removeEventListener("keydown", this.handleKeyDown);
-    this.stopDragging();
-  }
+    const handlePointerMove = (e: PointerEvent) => {
+      pendingPosition = props.orientation === "horizontal" ? e.clientY : e.clientX;
+      if (!dragFrame) {
+        dragFrame = requestAnimationFrame(flushPointerMove);
+      }
+    };
 
-  protected override updated() {
-    this.setAttribute("aria-valuemin", String(this.toAriaValue(this.minRatio)));
-    this.setAttribute("aria-valuemax", String(this.toAriaValue(this.maxRatio)));
-    this.setAttribute("aria-valuenow", String(this.toAriaValue(this.splitRatio)));
-    if (this.label) {
-      this.setAttribute("aria-label", this.label);
-    } else {
-      this.removeAttribute("aria-label");
-    }
-  }
+    const flushPointerMove = () => {
+      dragFrame = 0;
+      const position = pendingPosition;
+      pendingPosition = null;
+      if (position !== null) {
+        dragRatio = emitResize(startRatio + (position - startPosition) / dragSize);
+      }
+    };
 
-  private handlePointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) {
-      return;
-    }
-    this.isDragging = true;
-    this.startX = e.clientX;
-    this.startRatio = this.splitRatio;
-    this.classList.add("dragging");
-    this.focus();
-    this.capturePointer(e.pointerId);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const step = e.shiftKey ? 0.05 : 0.02;
+      let nextRatio: number | null = null;
 
-    document.addEventListener("pointermove", this.handlePointerMove);
-    document.addEventListener("pointerup", this.handlePointerUp);
-    document.addEventListener("pointercancel", this.handlePointerUp);
+      const decreaseKey = props.orientation === "horizontal" ? "ArrowUp" : "ArrowLeft";
+      const increaseKey = props.orientation === "horizontal" ? "ArrowDown" : "ArrowRight";
+      if (e.key === decreaseKey) {
+        nextRatio = currentRatio() - step;
+      } else if (e.key === increaseKey) {
+        nextRatio = currentRatio() + step;
+      } else if (e.key === "Home") {
+        nextRatio = props.minRatio;
+      } else if (e.key === "End") {
+        nextRatio = props.maxRatio;
+      }
 
-    e.preventDefault();
-  };
+      if (nextRatio == null) {
+        return;
+      }
 
-  private handlePointerMove = (e: PointerEvent) => {
-    if (!this.isDragging) {
-      return;
-    }
+      e.preventDefault();
+      emitResize(nextRatio);
+      emitResize(nextRatio, "resize-end");
+    };
 
-    const container = this.parentElement;
-    if (!container) {
-      return;
-    }
+    const finishDragging = () => {
+      if (dragFrame) {
+        cancelAnimationFrame(dragFrame);
+        dragFrame = 0;
+      }
+      flushPointerMove();
+      emitResize(dragRatio, "resize-end");
+      host.classList.remove("dragging");
+    };
 
-    const containerWidth = container.getBoundingClientRect().width;
-    const deltaX = e.clientX - this.startX;
-    const deltaRatio = deltaX / containerWidth;
-
-    this.emitResize(this.startRatio + deltaRatio);
-  };
-
-  private handlePointerUp = () => {
-    this.stopDragging();
-  };
-
-  private handleKeyDown = (e: KeyboardEvent) => {
-    const step = e.shiftKey ? 0.05 : 0.02;
-    let nextRatio: number | null = null;
-
-    if (e.key === "ArrowLeft") {
-      nextRatio = this.splitRatio - step;
-    } else if (e.key === "ArrowRight") {
-      nextRatio = this.splitRatio + step;
-    } else if (e.key === "Home") {
-      nextRatio = this.minRatio;
-    } else if (e.key === "End") {
-      nextRatio = this.maxRatio;
+    function emitResize(nextRatio: number, type: "resize" | "resize-end" = "resize") {
+      const splitRatio = clampRatio(nextRatio);
+      if (type === "resize") {
+        setCurrentAriaValue(splitRatio);
+      }
+      host.dispatchEvent(
+        new CustomEvent(type, {
+          detail: { splitRatio },
+          bubbles: type !== "resize",
+          composed: true,
+        }),
+      );
+      return splitRatio;
     }
 
-    if (nextRatio == null) {
-      return;
+    function clampRatio(value: number) {
+      return Math.max(props.minRatio, Math.min(props.maxRatio, value));
     }
 
-    e.preventDefault();
-    this.emitResize(nextRatio);
-  };
-
-  private stopDragging() {
-    if (!this.isDragging) {
-      return;
+    function measureDragSize() {
+      const measuredSize = props.measureSize?.() ?? 0;
+      if (measuredSize > 0) {
+        return measuredSize;
+      }
+      const previousBounds = host.previousElementSibling?.getBoundingClientRect();
+      const nextBounds = host.nextElementSibling?.getBoundingClientRect();
+      const dimension = props.orientation === "horizontal" ? "height" : "width";
+      const siblingSize = (previousBounds?.[dimension] ?? 0) + (nextBounds?.[dimension] ?? 0);
+      if (siblingSize > 0) {
+        return siblingSize;
+      }
+      const containerBounds = host.parentElement?.getBoundingClientRect();
+      return containerBounds?.[dimension] ?? 0;
     }
-    this.isDragging = false;
-    this.classList.remove("dragging");
-    this.releaseActivePointer();
 
-    document.removeEventListener("pointermove", this.handlePointerMove);
-    document.removeEventListener("pointerup", this.handlePointerUp);
-    document.removeEventListener("pointercancel", this.handlePointerUp);
-  }
+    function currentRatio() {
+      const measuredRatio = props.measureRatio?.();
+      return measuredRatio !== undefined && Number.isFinite(measuredRatio)
+        ? clampRatio(measuredRatio)
+        : props.splitRatio;
+    }
 
-  private emitResize(nextRatio: number) {
-    const splitRatio = this.clampRatio(nextRatio);
-    this.dispatchEvent(
-      new CustomEvent("resize", {
-        detail: { splitRatio },
-        bubbles: true,
-        composed: true,
+    function toAriaValue(value: number) {
+      return Math.round(value * 100);
+    }
+
+    function setCurrentAriaValue(value: number) {
+      setAttribute("aria-valuenow", String(toAriaValue(value)));
+    }
+
+    function setAttribute(name: string, value: string) {
+      if (host.getAttribute(name) !== value) {
+        host.setAttribute(name, value);
+      }
+    }
+
+    nativeListener("pointerdown", handlePointerDown)(host);
+    nativeListener("keydown", handleKeyDown)(host);
+    spread(
+      host,
+      () => ({
+        role: "separator",
+        tabindex: "0",
+        "aria-valuemin": String(toAriaValue(props.minRatio)),
+        "aria-valuemax": String(toAriaValue(props.maxRatio)),
+        "aria-valuenow": String(toAriaValue(props.splitRatio)),
+        "aria-label": props.label || t("common.resizeSplitView"),
+        "aria-orientation": props.orientation,
       }),
+      true,
     );
-  }
-
-  private clampRatio(value: number) {
-    return Math.max(this.minRatio, Math.min(this.maxRatio, value));
-  }
-
-  private toAriaValue(value: number) {
-    return Math.round(value * 100);
-  }
-
-  private setStaticAccessibilityAttributes() {
-    this.setAttribute("role", "separator");
-    this.setAttribute("tabindex", "0");
-    this.setAttribute("aria-orientation", "vertical");
-  }
-
-  private capturePointer(pointerId: number) {
-    if (typeof this.setPointerCapture !== "function") {
-      return;
-    }
-    this.setPointerCapture(pointerId);
-    this.activePointerId = pointerId;
-  }
-
-  private releaseActivePointer() {
-    const pointerId = this.activePointerId;
-    this.activePointerId = null;
-    if (pointerId == null || typeof this.releasePointerCapture !== "function") {
-      return;
-    }
-    if (typeof this.hasPointerCapture === "function" && !this.hasPointerCapture(pointerId)) {
-      return;
-    }
-    this.releasePointerCapture(pointerId);
-  }
-}
-
-if (!customElements.get("resizable-divider")) {
-  customElements.define("resizable-divider", ResizableDivider);
-}
+    return undefined;
+  },
+  {
+    properties: {
+      splitRatio: { default: 0.6, type: Number },
+      minRatio: { default: 0.4, type: Number },
+      maxRatio: { default: 0.7, type: Number },
+      label: { default: "" },
+      orientation: { default: "vertical", reflect: true },
+      measureRatio: { default: undefined, attribute: false },
+      measureSize: { default: undefined, attribute: false },
+    },
+  },
+);
 
 declare global {
   interface HTMLElementTagNameMap {
-    "resizable-divider": ResizableDivider;
+    "resizable-divider": ResizableDividerElement;
   }
 }

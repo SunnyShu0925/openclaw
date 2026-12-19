@@ -1,458 +1,94 @@
-// Implements ACP lifecycle commands for start, stop, reset, and resume.
 import { randomUUID } from "node:crypto";
-import {
-  resolveAcpSessionCwd,
-  resolveAcpThreadSessionDetailLines,
-} from "@openclaw/acp-core/runtime/session-identifiers";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { getAcpSessionManager } from "../../../acp/control-plane/manager.js";
-import { resolveAcpSessionResolutionError } from "../../../acp/control-plane/manager.utils.js";
 import {
-  cleanupFailedAcpSpawn,
-  type AcpSpawnRuntimeCloseHandle,
-} from "../../../acp/control-plane/spawn.js";
+  resolveAcpSessionResolutionError,
+  resolveAcpSessionTarget,
+} from "../../../acp/control-plane/manager.utils.js";
+import { cleanupFailedAcpSpawn } from "../../../acp/control-plane/spawn.js";
 import {
   isAcpEnabledByPolicy,
   resolveAcpAgentPolicyError,
   resolveAcpDispatchPolicyError,
   resolveAcpDispatchPolicyMessage,
 } from "../../../acp/policy.js";
+import { resolveSessionStorePathForAcp } from "../../../acp/runtime/session-meta.js";
+import { createAcpTurnApprovals } from "../../../acp/turn-approvals.js";
+import { createAcpTurnToolLoopback } from "../../../acp/turn-tool-loopback.js";
 import {
-  resolveAcpSpawnRuntimePolicyError,
-  resolveRuntimeCwdForAcpSpawn,
-} from "../../../agents/acp-spawn.js";
+  closeAdmittedRunDelegatedAuthority,
+  getAdmittedRunDelegatedAuthority,
+} from "../../../agents/admitted-run-context.js";
+import { listAgentIds } from "../../../agents/agent-roster.js";
+import { resolveConversationCapabilityPolicy } from "../../../agents/conversation-capability-profile.js";
+import { resolveConversationToolPolicies } from "../../../agents/conversation-tool-policy-pipeline.js";
+import {
+  findAcpUnsupportedInheritedToolAllow,
+  findAcpUnsupportedInheritedToolDeny,
+  formatAcpInheritedToolAllowError,
+  formatAcpInheritedToolDenyError,
+} from "../../../agents/inherited-tool-deny.js";
 import { resolveSpawnedWorkspaceInheritance } from "../../../agents/spawned-context.js";
-import { getChannelPlugin, normalizeChannelId } from "../../../channels/plugins/index.js";
 import {
-  resolveThreadBindingIntroText,
-  resolveThreadBindingThreadName,
-} from "../../../channels/thread-bindings-messages.js";
+  resolveAcpSenderSpawnError,
+  resolveAcpSpawnRuntimePolicyError,
+} from "../../../agents/subagents/spawn/acp-spawn-policy.js";
+import { resolveRuntimeCwdForAcpSpawn } from "../../../agents/subagents/spawn/acp-spawn-runtime.js";
+import { withPreparedSessionCapabilityRead } from "../../../agents/subagents/spawn/subagent-session-store.js";
+import { resolveStoredSessionPermissionPolicy } from "../../../agents/tool-fs-policy.js";
 import {
-  formatThreadBindingDisabledError,
-  formatThreadBindingSpawnDisabledError,
-  requiresNativeThreadContextForThreadHere,
-  resolveThreadBindingIdleTimeoutMsForChannel,
-  resolveThreadBindingMaxAgeMsForChannel,
-  resolveThreadBindingPlacementForCurrentContext,
-  resolveThreadBindingSpawnPolicy,
-} from "../../../channels/thread-bindings-policy.js";
+  readChannelContextAdmissionEvidence,
+  readChannelContextGatewayContextResolver,
+} from "../../../channels/message-access/admission-evidence.js";
 import { updateSessionEntry } from "../../../config/sessions/session-accessor.js";
-import type { SessionAcpMeta } from "../../../config/sessions/types.js";
-import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import { getGatewayLocalUserIngress } from "../../../gateway/local-user-ingress.js";
+import { admitOperatorAgent } from "../../../gateway/operator-admission.js";
 import { formatErrorMessage } from "../../../infra/errors.js";
-import { normalizeConversationRef } from "../../../infra/outbound/session-binding-normalization.js";
+import { getSessionBindingService } from "../../../infra/outbound/session-binding-service.js";
 import {
-  getSessionBindingService,
-  type ConversationRef,
-  type SessionBindingPlacement,
-  type SessionBindingRecord,
-  type SessionBindingService,
-} from "../../../infra/outbound/session-binding-service.js";
-import type { ReplyPayload } from "../../types.js";
+  bindGatewayContextResolver,
+  getPluginRuntimeGatewayRequestScope,
+} from "../../../plugins/runtime/gateway-request-scope.js";
+import {
+  captureSessionTarget,
+  runSessionMutation,
+} from "../../../sessions/session-controller.lifecycle.js";
+import {
+  captureSessionControllerStop,
+  stopSession,
+} from "../../../sessions/session-controller.stop.js";
+import { stopSubagentsForRequester } from "../abort-operation.js";
+import { formatAbortReplyText, resolveAbortReplyOutcome } from "../abort.js";
+import {
+  isChatBoundToTargetSession,
+  resolveChatOperatorAuthority,
+} from "../acp-same-chat-authority.js";
+import { prepareChannelRunAdmission } from "../channel-run-admission.js";
+import { commandReply } from "../command-gates.js";
 import type { CommandHandlerResult, HandleCommandsParams } from "../commands-types.js";
 import {
-  resolveAcpCommandAccountId,
-  resolveAcpCommandBindingContext,
-  resolveAcpCommandConversationId,
-  resolveAcpCommandThreadId,
-} from "./context.js";
+  captureInboundRequesterOrigin,
+  inboundRequesterRestrictsTools,
+} from "../reply-tool-authority-inbound.js";
+import {
+  bindSpawnedAcpSession,
+  resolveBoundReplyPayload,
+  type SpawnedAcpSessionBinding,
+} from "./bindings.js";
 import {
   ACP_STEER_OUTPUT_LIMIT,
-  collectAcpErrorText,
+  acpCommandErrorReply,
   parseSpawnInput,
   parseSteerInput,
   resolveCommandRequestId,
-  stopWithText,
-  type AcpSpawnBindMode,
-  type AcpSpawnThreadMode,
   withAcpCommandErrorBoundary,
 } from "./shared.js";
 import { resolveAcpTargetSessionKey } from "./targets.js";
-
-function resolveAcpBindingLabelNoun(params: {
-  conversationId?: string;
-  placement: "current" | "child";
-  threadId?: string;
-}): string {
-  if (params.placement === "child") {
-    return "thread";
-  }
-  if (!params.threadId) {
-    return "conversation";
-  }
-  return params.conversationId === params.threadId ? "thread" : "conversation";
-}
-
-async function resolveBoundReplyPayload(params: {
-  binding: SessionBindingRecord;
-  placement: "current" | "child";
-}): Promise<Pick<ReplyPayload, "channelData" | "delivery" | "presentation"> | undefined> {
-  const channelId = normalizeChannelId(params.binding.conversation.channel);
-  if (!channelId) {
-    return undefined;
-  }
-  const buildPayload = getChannelPlugin(channelId)?.conversationBindings?.buildBoundReplyPayload;
-  if (!buildPayload) {
-    return undefined;
-  }
-  const resolved = await buildPayload({
-    operation: "acp-spawn",
-    placement: params.placement,
-    conversation: params.binding.conversation,
-  });
-  return resolved ?? undefined;
-}
-
-function buildSpawnedAcpBindingMetadata(params: {
-  cfg: OpenClawConfig;
-  channel: string;
-  accountId: string;
-  sessionKey: string;
-  agentId: string;
-  label: string;
-  senderId: string;
-  sessionMeta?: SessionAcpMeta;
-}): Record<string, unknown> {
-  return {
-    threadName: resolveThreadBindingThreadName({
-      agentId: params.agentId,
-      label: params.label,
-    }),
-    agentId: params.agentId,
-    label: params.label,
-    boundBy: params.senderId || "unknown",
-    introText: resolveThreadBindingIntroText({
-      agentId: params.agentId,
-      label: params.label,
-      idleTimeoutMs: resolveThreadBindingIdleTimeoutMsForChannel({
-        cfg: params.cfg,
-        channel: params.channel,
-        accountId: params.accountId,
-      }),
-      maxAgeMs: resolveThreadBindingMaxAgeMsForChannel({
-        cfg: params.cfg,
-        channel: params.channel,
-        accountId: params.accountId,
-      }),
-      sessionCwd: resolveAcpSessionCwd(params.sessionMeta),
-      sessionDetails: resolveAcpThreadSessionDetailLines({
-        sessionKey: params.sessionKey,
-        meta: params.sessionMeta,
-      }),
-    }),
-  };
-}
-
-async function bindSpawnedAcpSession(params: {
-  bindingService: SessionBindingService;
-  sessionKey: string;
-  conversationRef: ConversationRef;
-  placement: SessionBindingPlacement;
-  cfg: OpenClawConfig;
-  channel: string;
-  accountId: string;
-  agentId: string;
-  label: string;
-  senderId: string;
-  sessionMeta?: SessionAcpMeta;
-  bindError: string;
-}): Promise<{ ok: true; binding: SessionBindingRecord } | { ok: false; error: string }> {
-  try {
-    const binding = await params.bindingService.bind({
-      targetSessionKey: params.sessionKey,
-      targetKind: "session",
-      conversation: params.conversationRef,
-      placement: params.placement,
-      metadata: buildSpawnedAcpBindingMetadata({
-        cfg: params.cfg,
-        channel: params.channel,
-        accountId: params.accountId,
-        sessionKey: params.sessionKey,
-        agentId: params.agentId,
-        label: params.label,
-        senderId: params.senderId,
-        sessionMeta: params.sessionMeta,
-      }),
-    });
-    return {
-      ok: true,
-      binding,
-    };
-  } catch (error) {
-    const message = formatErrorMessage(error);
-    return {
-      ok: false,
-      error: message || params.bindError,
-    };
-  }
-}
-
-async function bindSpawnedAcpSessionToCurrentConversation(params: {
-  commandParams: HandleCommandsParams;
-  sessionKey: string;
-  agentId: string;
-  label?: string;
-  bindMode: AcpSpawnBindMode;
-  sessionMeta?: SessionAcpMeta;
-}): Promise<{ ok: true; binding: SessionBindingRecord } | { ok: false; error: string }> {
-  if (params.bindMode === "off") {
-    return {
-      ok: false,
-      error: "internal: conversation binding is disabled for this spawn",
-    };
-  }
-
-  const bindingContext = resolveAcpCommandBindingContext(params.commandParams);
-  const channel = bindingContext.channel;
-  if (!channel) {
-    return {
-      ok: false,
-      error: "ACP current-conversation binding requires a channel context.",
-    };
-  }
-
-  const accountId = resolveAcpCommandAccountId(params.commandParams);
-  const bindingPolicy = resolveThreadBindingSpawnPolicy({
-    cfg: params.commandParams.cfg,
-    channel,
-    accountId,
-    kind: "acp",
-  });
-  if (!bindingPolicy.enabled) {
-    return {
-      ok: false,
-      error: formatThreadBindingDisabledError({
-        channel: bindingPolicy.channel,
-        accountId: bindingPolicy.accountId,
-        kind: "acp",
-      }),
-    };
-  }
-
-  const bindingService = getSessionBindingService();
-  const capabilities = bindingService.getCapabilities({
-    channel: bindingPolicy.channel,
-    accountId: bindingPolicy.accountId,
-  });
-  if (!capabilities.adapterAvailable || !capabilities.bindSupported) {
-    return {
-      ok: false,
-      error: `Conversation bindings are unavailable for ${channel}.`,
-    };
-  }
-  if (!capabilities.placements.includes("current")) {
-    return {
-      ok: false,
-      error: `Conversation bindings do not support current placement for ${channel}.`,
-    };
-  }
-
-  const currentConversationId = normalizeOptionalString(bindingContext.conversationId) ?? "";
-  if (!currentConversationId) {
-    return {
-      ok: false,
-      error: `--bind here requires running /acp spawn inside an active ${channel} conversation.`,
-    };
-  }
-
-  const senderId = normalizeOptionalString(params.commandParams.command.senderId) ?? "";
-  const conversationRef = normalizeConversationRef({
-    channel: bindingPolicy.channel,
-    accountId: bindingPolicy.accountId,
-    conversationId: currentConversationId,
-    parentConversationId: bindingContext.parentConversationId,
-  });
-  const existingBinding = bindingService.resolveByConversation(conversationRef);
-  const boundBy = normalizeOptionalString(existingBinding?.metadata?.boundBy) ?? "";
-  if (existingBinding && boundBy && boundBy !== "system" && senderId && senderId !== boundBy) {
-    const currentLabel = resolveAcpBindingLabelNoun({
-      placement: "current",
-      threadId: bindingContext.threadId,
-      conversationId: currentConversationId,
-    });
-    return {
-      ok: false,
-      error: `Only ${boundBy} can rebind this ${currentLabel}.`,
-    };
-  }
-
-  const label = params.label || params.agentId;
-  return bindSpawnedAcpSession({
-    bindingService,
-    sessionKey: params.sessionKey,
-    conversationRef,
-    placement: "current",
-    cfg: params.commandParams.cfg,
-    channel: bindingPolicy.channel,
-    accountId: bindingPolicy.accountId,
-    agentId: params.agentId,
-    label,
-    senderId,
-    sessionMeta: params.sessionMeta,
-    bindError: `Failed to bind the current ${channel} conversation to the new ACP session.`,
-  });
-}
-
-async function bindSpawnedAcpSessionToThread(params: {
-  commandParams: HandleCommandsParams;
-  sessionKey: string;
-  agentId: string;
-  label?: string;
-  threadMode: AcpSpawnThreadMode;
-  sessionMeta?: SessionAcpMeta;
-}): Promise<{ ok: true; binding: SessionBindingRecord } | { ok: false; error: string }> {
-  const { commandParams, threadMode } = params;
-  if (threadMode === "off") {
-    return {
-      ok: false,
-      error: "internal: thread binding is disabled for this spawn",
-    };
-  }
-
-  const bindingContext = resolveAcpCommandBindingContext(commandParams);
-  const channel = bindingContext.channel;
-  if (!channel) {
-    return {
-      ok: false,
-      error: "ACP thread binding requires a channel context.",
-    };
-  }
-
-  const accountId = resolveAcpCommandAccountId(commandParams);
-  const spawnPolicy = resolveThreadBindingSpawnPolicy({
-    cfg: commandParams.cfg,
-    channel,
-    accountId,
-    kind: "acp",
-  });
-  if (!spawnPolicy.enabled) {
-    return {
-      ok: false,
-      error: formatThreadBindingDisabledError({
-        channel: spawnPolicy.channel,
-        accountId: spawnPolicy.accountId,
-        kind: "acp",
-      }),
-    };
-  }
-  if (!spawnPolicy.spawnEnabled) {
-    return {
-      ok: false,
-      error: formatThreadBindingSpawnDisabledError({
-        channel: spawnPolicy.channel,
-        accountId: spawnPolicy.accountId,
-        kind: "acp",
-      }),
-    };
-  }
-
-  const bindingService = getSessionBindingService();
-  const capabilities = bindingService.getCapabilities({
-    channel: spawnPolicy.channel,
-    accountId: spawnPolicy.accountId,
-  });
-  if (!capabilities.adapterAvailable) {
-    return {
-      ok: false,
-      error: `Thread bindings are unavailable for ${channel}.`,
-    };
-  }
-  if (!capabilities.bindSupported) {
-    return {
-      ok: false,
-      error: `Thread bindings are unavailable for ${channel}.`,
-    };
-  }
-
-  const currentThreadId = bindingContext.threadId ?? "";
-  const currentConversationId = normalizeOptionalString(bindingContext.conversationId) ?? "";
-  const requiresThreadIdForHere = requiresNativeThreadContextForThreadHere(channel);
-  if (
-    threadMode === "here" &&
-    ((requiresThreadIdForHere && !currentThreadId) ||
-      (!requiresThreadIdForHere && !currentConversationId))
-  ) {
-    return {
-      ok: false,
-      error: `--thread here requires running /acp spawn inside an active ${channel} thread/conversation.`,
-    };
-  }
-
-  const placement = resolveThreadBindingPlacementForCurrentContext({
-    channel,
-    threadId: currentThreadId || undefined,
-  });
-  if (!capabilities.placements.includes(placement)) {
-    return {
-      ok: false,
-      error: `Thread bindings do not support ${placement} placement for ${channel}.`,
-    };
-  }
-  if (!currentConversationId) {
-    return {
-      ok: false,
-      error: `Could not resolve a ${channel} conversation for ACP thread spawn.`,
-    };
-  }
-
-  const senderId = normalizeOptionalString(commandParams.command.senderId) ?? "";
-  const conversationRef = normalizeConversationRef({
-    channel: spawnPolicy.channel,
-    accountId: spawnPolicy.accountId,
-    conversationId: currentConversationId,
-    parentConversationId: bindingContext.parentConversationId,
-  });
-  if (placement === "current") {
-    const existingBinding = bindingService.resolveByConversation(conversationRef);
-    const boundBy = normalizeOptionalString(existingBinding?.metadata?.boundBy) ?? "";
-    if (existingBinding && boundBy && boundBy !== "system" && senderId && senderId !== boundBy) {
-      const currentLabel = resolveAcpBindingLabelNoun({
-        placement,
-        threadId: currentThreadId || undefined,
-        conversationId: currentConversationId,
-      });
-      return {
-        ok: false,
-        error: `Only ${boundBy} can rebind this ${currentLabel}.`,
-      };
-    }
-  }
-
-  const label = params.label || params.agentId;
-  return bindSpawnedAcpSession({
-    bindingService,
-    sessionKey: params.sessionKey,
-    conversationRef,
-    placement,
-    cfg: commandParams.cfg,
-    channel: spawnPolicy.channel,
-    accountId: spawnPolicy.accountId,
-    agentId: params.agentId,
-    label,
-    senderId,
-    sessionMeta: params.sessionMeta,
-    bindError: `Failed to bind a ${channel} thread/conversation to the new ACP session.`,
-  });
-}
-
-async function cleanupFailedSpawn(params: {
-  cfg: OpenClawConfig;
-  sessionKey: string;
-  shouldDeleteSession: boolean;
-  initializedRuntime?: AcpSpawnRuntimeCloseHandle;
-}) {
-  await cleanupFailedAcpSpawn({
-    cfg: params.cfg,
-    sessionKey: params.sessionKey,
-    shouldDeleteSession: params.shouldDeleteSession,
-    deleteTranscript: false,
-    runtimeCloseHandle: params.initializedRuntime,
-  });
-}
-
 async function persistSpawnedSessionLabel(params: {
   commandParams: HandleCommandsParams;
   sessionKey: string;
+  agentId: string;
   label?: string;
 }): Promise<void> {
   const label = normalizeOptionalString(params.label);
@@ -461,7 +97,13 @@ async function persistSpawnedSessionLabel(params: {
   }
 
   const now = Date.now();
-  if (params.commandParams.sessionStore) {
+  const { storePath, agentId } = resolveSessionStorePathForAcp({
+    cfg: params.commandParams.cfg,
+    sessionKey: params.sessionKey,
+    agentId: params.agentId,
+  });
+
+  if (params.commandParams.sessionStore && params.commandParams.storePath === storePath) {
     const existing = params.commandParams.sessionStore[params.sessionKey];
     if (existing) {
       params.commandParams.sessionStore[params.sessionKey] = {
@@ -471,19 +113,66 @@ async function persistSpawnedSessionLabel(params: {
       };
     }
   }
-  if (!params.commandParams.storePath) {
-    return;
-  }
   await updateSessionEntry(
     {
-      storePath: params.commandParams.storePath,
+      storePath,
+      agentId,
       sessionKey: params.sessionKey,
     },
-    () => ({
-      label,
-      updatedAt: now,
+    () => ({ label, updatedAt: now }),
+  );
+}
+
+async function resolveCommandSpawnRestriction(
+  params: HandleCommandsParams,
+  targetAgentId: string,
+  cwd?: string,
+): Promise<string | undefined> {
+  const entry = params.sessionEntry;
+  const policy = await withPreparedSessionCapabilityRead(() =>
+    resolveConversationCapabilityPolicy({
+      config: params.cfg,
+      agentId: params.agentId,
+      sessionKey: params.sessionKey,
+      preparedSessionEntry: entry ? { sessionKey: params.sessionKey, entry } : undefined,
+      modelProvider: params.provider,
+      modelId: params.model,
+      requesterOrigin: captureInboundRequesterOrigin(
+        params.ctx,
+        params.sessionKey,
+        params.command.senderId,
+      ),
+      conversationToolPolicy: params.ctx.ConversationToolPolicy,
+      messageProvider: params.ctx.Provider,
+      senderIsOwner: params.command.senderIsOwner,
     }),
   );
+  const denied = findAcpUnsupportedInheritedToolDeny([
+    ...policy.explicitToolDenylist,
+    ...(entry?.inheritedToolDeny ?? []),
+  ]);
+  if (denied) {
+    return formatAcpInheritedToolDenyError(denied);
+  }
+  const effective = resolveConversationToolPolicies({ capabilityProfile: { policy } });
+  for (const restriction of [
+    ...Object.values(effective),
+    policy.inheritedToolPolicyForSpawn,
+    { allow: entry?.inheritedToolAllow },
+  ]) {
+    const missing = findAcpUnsupportedInheritedToolAllow(restriction?.allow);
+    if (missing) {
+      return formatAcpInheritedToolAllowError(missing);
+    }
+  }
+  return resolveAcpSenderSpawnError({
+    requesterAgentId: params.agentId,
+    targetAgentId,
+    cwd,
+    workspaceDir: params.workspaceDir,
+    inheritedToolPolicySource: entry?.inheritedToolPolicySource ?? policy.inheritedToolPolicySource,
+    sessionPermissionPolicy: resolveStoredSessionPermissionPolicy(entry, params.workspaceDir),
+  });
 }
 
 export async function handleAcpSpawnAction(
@@ -491,38 +180,50 @@ export async function handleAcpSpawnAction(
   restTokens: string[],
 ): Promise<CommandHandlerResult> {
   if (!isAcpEnabledByPolicy(params.cfg)) {
-    return stopWithText("ACP is disabled by policy (`acp.enabled=false`).");
+    return commandReply("ACP is disabled by policy (`acp.enabled=false`).");
   }
 
   const parsed = parseSpawnInput(params, restTokens);
   if (!parsed.ok) {
-    return stopWithText(`⚠️ ${parsed.error}`);
+    return commandReply(`⚠️ ${parsed.error}`);
   }
 
   const spawn = parsed.value;
-  const runtimePolicyError = resolveAcpSpawnRuntimePolicyError({
+  const runtimePolicyError = await resolveAcpSpawnRuntimePolicyError({
     cfg: params.cfg,
+    requesterAgentId: params.agentId,
     requesterSessionKey: params.sessionKey,
   });
   if (runtimePolicyError) {
-    return stopWithText(`⚠️ ${runtimePolicyError}`);
+    return commandReply(`⚠️ ${runtimePolicyError}`);
   }
   const agentPolicyError = resolveAcpAgentPolicyError(params.cfg, spawn.agentId);
   if (agentPolicyError) {
-    return stopWithText(
-      collectAcpErrorText({
-        error: agentPolicyError,
-        fallbackCode: "ACP_SESSION_INIT_FAILED",
-        fallbackMessage: "ACP target agent is not allowed by policy.",
-      }),
+    return acpCommandErrorReply(
+      agentPolicyError,
+      "ACP target agent is not allowed by policy.",
+      "ACP_SESSION_INIT_FAILED",
     );
   }
 
+  const restriction = await resolveCommandSpawnRestriction(params, spawn.agentId, spawn.cwd);
+  if (restriction) {
+    return commandReply(`⚠️ ${restriction}`);
+  }
+
+  const ownerAgentId = listAgentIds(params.cfg).includes(spawn.agentId)
+    ? spawn.agentId
+    : params.agentId;
+  try {
+    admitOperatorAgent(params.opts?.operatorAuthority, ownerAgentId);
+  } catch (error) {
+    return commandReply(`⚠️ ${formatErrorMessage(error)}`);
+  }
   const acpManager = getAcpSessionManager();
-  const sessionKey = `agent:${spawn.agentId}:acp:${randomUUID()}`;
+  const sessionKey = `agent:${ownerAgentId}:acp:${randomUUID()}`;
   const resolvedCwd = resolveSpawnedWorkspaceInheritance({
     config: params.cfg,
-    targetAgentId: spawn.agentId,
+    targetAgentId: ownerAgentId,
     requesterSessionKey: params.sessionKey,
     explicitWorkspaceDir: spawn.cwd,
   });
@@ -533,135 +234,99 @@ export async function handleAcpSpawnAction(
       explicitCwd: spawn.cwd,
     });
   } catch (error) {
-    return stopWithText(
-      collectAcpErrorText({
-        error,
-        fallbackCode: "ACP_SESSION_INIT_FAILED",
-        fallbackMessage: "Could not resolve ACP session workspace.",
-      }),
+    return acpCommandErrorReply(
+      error,
+      "Could not resolve ACP session workspace.",
+      "ACP_SESSION_INIT_FAILED",
     );
   }
 
-  let initializedBackend;
-  let initializedMeta: SessionAcpMeta | undefined;
-  let initializedRuntime: AcpSpawnRuntimeCloseHandle | undefined;
+  let initialized: Awaited<ReturnType<typeof acpManager.initializeSession>>;
   try {
-    const initialized = await acpManager.initializeSession({
+    initialized = await acpManager.initializeSession({
       cfg: params.cfg,
       sessionKey,
+      agentId: ownerAgentId,
       agent: spawn.agentId,
       mode: spawn.mode,
       cwd: runtimeCwd,
     });
-    initializedRuntime = {
-      runtime: initialized.runtime,
-      handle: initialized.handle,
-    };
-    initializedBackend = initialized.handle.backend || initialized.meta.backend;
-    initializedMeta = initialized.meta;
   } catch (err) {
-    return stopWithText(
-      collectAcpErrorText({
-        error: err,
-        fallbackCode: "ACP_SESSION_INIT_FAILED",
-        fallbackMessage: "Could not initialize ACP session runtime.",
-      }),
+    return acpCommandErrorReply(
+      err,
+      "Could not initialize ACP session runtime.",
+      "ACP_SESSION_INIT_FAILED",
     );
   }
 
-  let binding: SessionBindingRecord | null = null;
-  if (spawn.bind !== "off") {
-    const bound = await bindSpawnedAcpSessionToCurrentConversation({
+  const { sessionEntry, closeRuntimeOnFailure, meta: initializedMeta } = initialized;
+  const initializedBackend = initialized.handle.backend || initializedMeta.backend;
+  const cleanupSpawn = () =>
+    cleanupFailedAcpSpawn({
+      cfg: params.cfg,
+      sessionKey,
+      agentId: ownerAgentId,
+      sessionEntry,
+      deleteTranscript: false,
+      closeRuntimeOnFailure,
+    });
+
+  let boundSession: SpawnedAcpSessionBinding | undefined;
+  if (spawn.bind !== "off" || spawn.thread !== "off") {
+    const result = await bindSpawnedAcpSession({
       commandParams: params,
       sessionKey,
-      agentId: spawn.agentId,
-      label: spawn.label,
-      bindMode: spawn.bind,
+      agentId: ownerAgentId,
+      label: spawn.label ?? spawn.agentId,
+      mode:
+        spawn.bind !== "off"
+          ? "conversation"
+          : spawn.thread === "here"
+            ? "thread-here"
+            : "thread-auto",
       sessionMeta: initializedMeta,
     });
-    if (!bound.ok) {
-      await cleanupFailedSpawn({
-        cfg: params.cfg,
-        sessionKey,
-        shouldDeleteSession: true,
-        initializedRuntime,
-      });
-      return stopWithText(`⚠️ ${bound.error}`);
+    if (!result.ok) {
+      await cleanupSpawn();
+      return commandReply(`⚠️ ${result.error}`);
     }
-    binding = bound.binding;
-  } else if (spawn.thread !== "off") {
-    const bound = await bindSpawnedAcpSessionToThread({
-      commandParams: params,
-      sessionKey,
-      agentId: spawn.agentId,
-      label: spawn.label,
-      threadMode: spawn.thread,
-      sessionMeta: initializedMeta,
-    });
-    if (!bound.ok) {
-      await cleanupFailedSpawn({
-        cfg: params.cfg,
-        sessionKey,
-        shouldDeleteSession: true,
-        initializedRuntime,
-      });
-      return stopWithText(`⚠️ ${bound.error}`);
-    }
-    binding = bound.binding;
+    boundSession = result.bound;
   }
 
   try {
     await persistSpawnedSessionLabel({
       commandParams: params,
       sessionKey,
+      agentId: ownerAgentId,
       label: spawn.label,
     });
   } catch (err) {
-    await cleanupFailedSpawn({
-      cfg: params.cfg,
-      sessionKey,
-      shouldDeleteSession: true,
-      initializedRuntime,
-    });
+    await cleanupSpawn();
     const message = formatErrorMessage(err);
-    return stopWithText(`⚠️ ACP spawn failed: ${message}`);
+    return commandReply(`⚠️ ACP spawn failed: ${message}`);
   }
 
   const parts = [
     `✅ Spawned ACP session ${sessionKey} (${spawn.mode}, backend ${initializedBackend}).`,
   ];
-  if (binding) {
-    const currentConversationId =
-      normalizeOptionalString(resolveAcpCommandConversationId(params)) ?? "";
+  if (boundSession) {
+    const { binding, placement, labelNoun } = boundSession;
     const boundConversationId = binding.conversation.conversationId.trim();
-    const bindingPlacement =
-      currentConversationId && boundConversationId === currentConversationId ? "current" : "child";
-    const placementLabel = resolveAcpBindingLabelNoun({
-      conversationId: currentConversationId,
-      placement: bindingPlacement,
-      threadId: resolveAcpCommandThreadId(params),
-    });
-    if (bindingPlacement === "current") {
-      parts.push(`Bound this ${placementLabel} to ${sessionKey}.`);
+    if (placement === "current") {
+      parts.push(`Bound this ${labelNoun} to ${sessionKey}.`);
     } else {
-      parts.push(`Created ${placementLabel} ${boundConversationId} and bound it to ${sessionKey}.`);
+      parts.push(`Created ${labelNoun} ${boundConversationId} and bound it to ${sessionKey}.`);
     }
     const boundReplyPayload = await resolveBoundReplyPayload({
       binding,
-      placement: bindingPlacement,
+      placement,
     });
     if (boundReplyPayload) {
-      return {
-        shouldContinue: false,
-        reply: {
-          text: parts.join(" "),
-          ...boundReplyPayload,
-        },
-      };
+      return commandReply({ text: parts.join(" "), ...boundReplyPayload });
     }
   } else {
     parts.push(
-      "Session is unbound (use /acp spawn ... --bind here to bind this conversation, or /focus <session-key> where supported).",
+      "Session is unbound (use /acp spawn ... --bind here to create a session bound to this conversation).",
     );
   }
 
@@ -670,73 +335,37 @@ export async function handleAcpSpawnAction(
     parts.push(`ℹ️ ${dispatchNote}`);
   }
 
-  return stopWithText(parts.join(" "));
-}
-
-function resolveAcpSessionForCommandOrStop(params: {
-  acpManager: ReturnType<typeof getAcpSessionManager>;
-  cfg: OpenClawConfig;
-  sessionKey: string;
-}): CommandHandlerResult | null {
-  const resolved = params.acpManager.resolveSession({
-    cfg: params.cfg,
-    sessionKey: params.sessionKey,
-  });
-  const error = resolveAcpSessionResolutionError(resolved);
-  if (error) {
-    return stopWithText(
-      collectAcpErrorText({
-        error,
-        fallbackCode: "ACP_SESSION_INIT_FAILED",
-        fallbackMessage: error.message,
-      }),
-    );
-  }
-  return null;
-}
-
-async function resolveAcpTokenTargetSessionKeyOrStop(params: {
-  commandParams: HandleCommandsParams;
-  restTokens: string[];
-}): Promise<string | CommandHandlerResult> {
-  const token = normalizeOptionalString(params.restTokens.join(" "));
-  const target = await resolveAcpTargetSessionKey({
-    commandParams: params.commandParams,
-    token,
-  });
-  if (!target.ok) {
-    return stopWithText(`⚠️ ${target.error}`);
-  }
-  return target.sessionKey;
+  return commandReply(parts.join(" "));
 }
 
 async function withResolvedAcpSessionTarget(params: {
   commandParams: HandleCommandsParams;
-  restTokens: string[];
+  token?: string;
   run: (ctx: {
     acpManager: ReturnType<typeof getAcpSessionManager>;
     sessionKey: string;
+    agentId: string;
   }) => Promise<CommandHandlerResult>;
 }): Promise<CommandHandlerResult> {
   const acpManager = getAcpSessionManager();
-  const targetSessionKey = await resolveAcpTokenTargetSessionKeyOrStop({
+  const target = await resolveAcpTargetSessionKey({
     commandParams: params.commandParams,
-    restTokens: params.restTokens,
+    token: params.token,
   });
-  if (typeof targetSessionKey !== "string") {
-    return targetSessionKey;
+  if (!target.ok) {
+    return commandReply(`⚠️ ${target.error}`);
   }
-  const guardFailure = resolveAcpSessionForCommandOrStop({
-    acpManager,
+  const resolved = await acpManager.resolveSessionAsync({
     cfg: params.commandParams.cfg,
-    sessionKey: targetSessionKey,
+    ...target,
   });
-  if (guardFailure) {
-    return guardFailure;
+  const error = resolveAcpSessionResolutionError(resolved);
+  if (error) {
+    return acpCommandErrorReply(error, error.message, "ACP_SESSION_INIT_FAILED");
   }
   return await params.run({
     acpManager,
-    sessionKey: targetSessionKey,
+    ...target,
   });
 }
 
@@ -746,109 +375,194 @@ export async function handleAcpCancelAction(
 ): Promise<CommandHandlerResult> {
   return await withResolvedAcpSessionTarget({
     commandParams: params,
-    restTokens,
-    run: async ({ acpManager, sessionKey }) =>
+    token: normalizeOptionalString(restTokens.join(" ")),
+    run: async ({ acpManager, sessionKey, agentId }) =>
       await withAcpCommandErrorBoundary({
-        run: async () =>
-          await acpManager.cancelSession({
+        run: async () => {
+          const { storePath } = resolveSessionStorePathForAcp({
             cfg: params.cfg,
             sessionKey,
-            reason: "manual-cancel",
-          }),
-        fallbackCode: "ACP_TURN_FAILED",
+            agentId,
+          });
+          const target = captureSessionTarget({ storeScope: storePath, sessionKey, agentId });
+          return await runSessionMutation({
+            target,
+            policy: "allow-live",
+            run: async () => {
+              const stop = stopSession({
+                source: "client-session",
+                capture: captureSessionControllerStop({
+                  targets: [target],
+                  resolveGatewayContext:
+                    readChannelContextGatewayContextResolver(params.rootCtx ?? params.ctx) ??
+                    getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext,
+                }),
+                hookContext: {
+                  sessionKey,
+                  commandSource: params.command.surface,
+                  senderId: params.command.senderId,
+                },
+                stopChildren: (applyParentStop) =>
+                  stopSubagentsForRequester({
+                    cfg: params.cfg,
+                    requesterSessionKey: sessionKey,
+                    requesterAgentId: agentId,
+                    beforeKill: async (sealRootSelection) => {
+                      sealRootSelection();
+                      return await applyParentStop();
+                    },
+                  }),
+              });
+              const outcome = await stop.completed;
+              if (outcome.alreadyFinalizing && !outcome.aborted) {
+                return commandReply(formatAbortReplyText(resolveAbortReplyOutcome(outcome)));
+              }
+              if (!outcome.aborted && outcome.queuedCancelled === 0) {
+                await acpManager.cancelSession({
+                  cfg: params.cfg,
+                  sessionKey,
+                  agentId,
+                  reason: "manual-cancel",
+                });
+              }
+              return commandReply(`✅ Cancel requested for ACP session ${sessionKey}.`);
+            },
+          });
+        },
         fallbackMessage: "ACP cancel failed before completion.",
-        onSuccess: () => stopWithText(`✅ Cancel requested for ACP session ${sessionKey}.`),
       }),
   });
-}
-
-async function runAcpSteer(params: {
-  cfg: OpenClawConfig;
-  sessionKey: string;
-  instruction: string;
-  requestId: string;
-}): Promise<string> {
-  const acpManager = getAcpSessionManager();
-  let output = "";
-
-  await acpManager.runTurn({
-    cfg: params.cfg,
-    sessionKey: params.sessionKey,
-    text: params.instruction,
-    mode: "steer",
-    requestId: params.requestId,
-    onEvent: (event) => {
-      if (event.type !== "text_delta") {
-        return;
-      }
-      if (event.stream && event.stream !== "output") {
-        return;
-      }
-      if (event.text) {
-        output += event.text;
-        if (output.length > ACP_STEER_OUTPUT_LIMIT) {
-          output = `${output.slice(0, ACP_STEER_OUTPUT_LIMIT)}…`;
-        }
-      }
-    },
-  });
-  return output.trim();
 }
 
 export async function handleAcpSteerAction(
   params: HandleCommandsParams,
-  restTokens: string[],
+  _restTokens: string[],
+  restText: string,
 ): Promise<CommandHandlerResult> {
   const dispatchPolicyError = resolveAcpDispatchPolicyError(params.cfg);
   if (dispatchPolicyError) {
-    return stopWithText(
-      collectAcpErrorText({
-        error: dispatchPolicyError,
-        fallbackCode: "ACP_DISPATCH_DISABLED",
-        fallbackMessage: dispatchPolicyError.message,
-      }),
+    return acpCommandErrorReply(
+      dispatchPolicyError,
+      dispatchPolicyError.message,
+      "ACP_DISPATCH_DISABLED",
     );
   }
 
-  const parsed = parseSteerInput(restTokens);
+  const parsed = parseSteerInput(restText);
   if (!parsed.ok) {
-    return stopWithText(`⚠️ ${parsed.error}`);
+    return commandReply(`⚠️ ${parsed.error}`);
   }
-  const acpManager = getAcpSessionManager();
-
-  const target = await resolveAcpTargetSessionKey({
+  return await withResolvedAcpSessionTarget({
     commandParams: params,
     token: parsed.value.sessionToken,
-  });
-  if (!target.ok) {
-    return stopWithText(`⚠️ ${target.error}`);
-  }
-
-  const guardFailure = resolveAcpSessionForCommandOrStop({
-    acpManager,
-    cfg: params.cfg,
-    sessionKey: target.sessionKey,
-  });
-  if (guardFailure) {
-    return guardFailure;
-  }
-
-  return await withAcpCommandErrorBoundary({
-    run: async () =>
-      await runAcpSteer({
-        cfg: params.cfg,
-        sessionKey: target.sessionKey,
-        instruction: parsed.value.instruction,
-        requestId: `${resolveCommandRequestId(params)}:steer`,
+    run: async ({ sessionKey, agentId }) =>
+      withAcpCommandErrorBoundary({
+        run: async () => {
+          const requestId = `${resolveCommandRequestId(params)}:steer`;
+          const steeringManager = getAcpSessionManager();
+          let output = "";
+          const ctx = params.rootCtx ?? params.ctx;
+          const sameChatTarget =
+            parsed.value.sessionToken === undefined &&
+            isChatBoundToTargetSession(ctx, (bound, boundAgentId) => {
+              const target = resolveAcpSessionTarget({
+                cfg: params.cfg,
+                sessionKey: bound,
+                agentId: boundAgentId,
+              });
+              return target.agentId === agentId && target.sessionKey === sessionKey;
+            });
+          const admittedRunContext = await prepareChannelRunAdmission({
+            cfg: params.cfg,
+            runId: requestId,
+            agentId,
+            ingressKind: "acp",
+            boundary: "acp.command.steer",
+            evidence: readChannelContextAdmissionEvidence(ctx),
+            gatewayLocalUserIngress: getGatewayLocalUserIngress(ctx),
+            operatorAuthority: sameChatTarget
+              ? resolveChatOperatorAuthority(ctx, params.opts?.operatorAuthority)
+              : undefined,
+            onAdmitted: (context) =>
+              bindGatewayContextResolver(
+                context,
+                readChannelContextGatewayContextResolver(ctx) ??
+                  getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext,
+              ),
+          }).admit("acp");
+          const approvals = createAcpTurnApprovals({
+            admittedRunContext,
+            agentId,
+            sessionKey,
+            turnSource: {
+              channel: ctx.OriginatingChannel ?? ctx.Surface ?? ctx.Provider,
+              to: ctx.OriginatingTo ?? ctx.To,
+              accountId: normalizeOptionalString(ctx.AccountId),
+              threadId: ctx.MessageThreadId,
+            },
+            isActive: () => getAdmittedRunDelegatedAuthority(admittedRunContext) !== undefined,
+            chatGrants: sameChatTarget,
+          });
+          const toolsDisabled =
+            params.opts?.disableTools === true ||
+            inboundRequesterRestrictsTools({
+              ctx,
+              config: params.cfg,
+              sessionKey: params.sessionKey,
+            });
+          const toolLoopback = toolsDisabled
+            ? undefined
+            : createAcpTurnToolLoopback({
+                admittedRunContext,
+                runId: requestId,
+                config: params.cfg,
+                agentId,
+                sessionKey,
+                toolsAllow: params.opts?.toolsAllow,
+                inputProvenance: ctx.InputProvenance,
+                requester: {
+                  channel: ctx.OriginatingChannel ?? ctx.Surface ?? ctx.Provider,
+                  accountId: normalizeOptionalString(ctx.AccountId),
+                  to: ctx.OriginatingTo ?? ctx.To,
+                  threadId: ctx.MessageThreadId,
+                  senderId: ctx.SenderId,
+                },
+                isActive: () => getAdmittedRunDelegatedAuthority(admittedRunContext) !== undefined,
+              });
+          try {
+            await steeringManager.runTurn({
+              admittedRunContext,
+              approvals,
+              toolLoopback,
+              cfg: params.cfg,
+              sessionKey,
+              agentId,
+              provenance: "agent",
+              text: parsed.value.instruction,
+              mode: "steer",
+              requestId,
+              onEvent: (event) => {
+                if (event.type !== "text_delta" || (event.stream && event.stream !== "output")) {
+                  return;
+                }
+                if (event.text) {
+                  output += event.text;
+                  if (output.length > ACP_STEER_OUTPUT_LIMIT) {
+                    output = `${truncateUtf16Safe(output, ACP_STEER_OUTPUT_LIMIT)}…`;
+                  }
+                }
+              },
+            });
+          } finally {
+            closeAdmittedRunDelegatedAuthority(admittedRunContext);
+          }
+          const steerOutput = output.trim();
+          return commandReply(
+            `✅ ACP steer sent to ${sessionKey}.${steerOutput ? `\n${steerOutput}` : ""}`,
+          );
+        },
+        fallbackMessage: "ACP steer failed before completion.",
       }),
-    fallbackCode: "ACP_TURN_FAILED",
-    fallbackMessage: "ACP steer failed before completion.",
-    onSuccess: (steerOutput) => {
-      if (!steerOutput) {
-        return stopWithText(`✅ ACP steer sent to ${target.sessionKey}.`);
-      }
-      return stopWithText(`✅ ACP steer sent to ${target.sessionKey}.\n${steerOutput}`);
-    },
   });
 }
 
@@ -858,26 +572,21 @@ export async function handleAcpCloseAction(
 ): Promise<CommandHandlerResult> {
   return await withResolvedAcpSessionTarget({
     commandParams: params,
-    restTokens,
-    run: async ({ acpManager, sessionKey }) => {
+    token: normalizeOptionalString(restTokens.join(" ")),
+    run: async ({ acpManager, sessionKey, agentId }) => {
       let runtimeNotice;
       try {
         const closed = await acpManager.closeSession({
           cfg: params.cfg,
           sessionKey,
+          agentId,
           reason: "manual-close",
           allowBackendUnavailable: true,
           clearMeta: true,
         });
         runtimeNotice = closed.runtimeNotice ? ` (${closed.runtimeNotice})` : "";
       } catch (error) {
-        return stopWithText(
-          collectAcpErrorText({
-            error,
-            fallbackCode: "ACP_TURN_FAILED",
-            fallbackMessage: "ACP close failed before completion.",
-          }),
-        );
+        return acpCommandErrorReply(error, "ACP close failed before completion.");
       }
 
       const removedBindings = await getSessionBindingService().unbind({
@@ -885,7 +594,7 @@ export async function handleAcpCloseAction(
         reason: "manual",
       });
 
-      return stopWithText(
+      return commandReply(
         `✅ Closed ACP session ${sessionKey}${runtimeNotice}. Removed ${removedBindings.length} binding${removedBindings.length === 1 ? "" : "s"}.`,
       );
     },

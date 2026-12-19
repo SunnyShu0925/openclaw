@@ -1,9 +1,10 @@
-// File Transfer plugin module implements file write tool behavior.
 import crypto from "node:crypto";
 import type { AnyAgentTool } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { readMediaBuffer } from "openclaw/plugin-sdk/media-store";
-import { appendFileTransferAudit } from "../shared/audit.js";
-import { humanSize, readBoolean } from "../shared/params.js";
+import { asBoolean, asNonArrayRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { textResult } from "openclaw/plugin-sdk/tool-results";
+import { inspectStrictBase64, normalizeBase64ForCompare } from "../shared/base64.js";
+import { humanSize } from "../shared/params.js";
 import {
   FILE_TRANSFER_SUBDIR,
   FILE_WRITE_HARD_MAX_BYTES,
@@ -11,11 +12,16 @@ import {
 } from "./descriptors.js";
 import { invokeNodeToolPayload, readRequiredNodePath } from "./node-tool-invoke.js";
 
-function normalizeBase64ForCompare(value: string): string {
-  return value.replace(/=+$/u, "").replace(/-/gu, "+").replace(/_/gu, "/");
-}
-
 function decodeStrictBase64(value: string): Buffer {
+  const decodedBytes = inspectStrictBase64(value);
+  if (decodedBytes === undefined) {
+    throw new Error("contentBase64 is not valid base64");
+  }
+  if (decodedBytes > FILE_WRITE_HARD_MAX_BYTES) {
+    throw new Error(
+      `decoded content is ${decodedBytes} bytes; maximum is ${FILE_WRITE_HARD_MAX_BYTES} bytes (${humanSize(FILE_WRITE_HARD_MAX_BYTES)})`,
+    );
+  }
   const buffer = Buffer.from(value, "base64");
   if (normalizeBase64ForCompare(buffer.toString("base64")) !== normalizeBase64ForCompare(value)) {
     throw new Error("contentBase64 is not valid base64");
@@ -55,27 +61,19 @@ export function createFileWriteTool(): AnyAgentTool {
   return {
     ...FILE_WRITE_TOOL_DESCRIPTOR,
     async execute(_toolCallId, params) {
-      const raw: Record<string, unknown> =
-        params && typeof params === "object" && !Array.isArray(params)
-          ? (params as Record<string, unknown>)
-          : {};
+      const raw = asNonArrayRecord(params);
 
       const { node: nodeQuery, requestedPath: filePath } = readRequiredNodePath(raw);
       const contentBase64 = typeof raw.contentBase64 === "string" ? raw.contentBase64 : undefined;
       const sourceMediaId = typeof raw.sourceMediaId === "string" ? raw.sourceMediaId : undefined;
-      const overwrite = readBoolean(raw, "overwrite", false);
-      const createParents = readBoolean(raw, "createParents", false);
+      const overwrite = asBoolean(raw.overwrite) ?? false;
+      const createParents = asBoolean(raw.createParents) ?? false;
 
-      // Compute the sha256 of the bytes we're sending so the node can do
-      // an end-to-end integrity check after writing. This is always
-      // sender-side computed; ignore any caller-supplied expectedSha256
-      // to avoid the model passing a wrong hash and triggering an
-      // unintended unlink.
       const sourceBytes = await readSourceBytes({ contentBase64, sourceMediaId });
       const buffer = sourceBytes.buffer;
       const expectedSha256 = crypto.createHash("sha256").update(buffer).digest("hex");
 
-      const { nodeId, nodeDisplayName, payload, startedAt } = await invokeNodeToolPayload({
+      const { audit, payload } = await invokeNodeToolPayload({
         node: nodeQuery,
         params: raw,
         command: "file.write",
@@ -95,28 +93,18 @@ export function createFileWriteTool(): AnyAgentTool {
 
       const typed = payload as FileWriteSuccess;
 
-      await appendFileTransferAudit({
-        op: "file.write",
-        nodeId,
-        nodeDisplayName,
-        requestedPath: filePath,
+      await audit({
         canonicalPath: typed.path,
         decision: "allowed",
         sizeBytes: typed.size,
         sha256: typed.sha256,
-        durationMs: Date.now() - startedAt,
       });
 
       const overwriteNote = typed.overwritten ? " (overwrote existing file)" : "";
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Wrote ${typed.path} (${humanSize(typed.size)}, sha256:${typed.sha256.slice(0, 12)})${overwriteNote}`,
-          },
-        ],
-        details: { ...typed, source: sourceBytes.source },
-      };
+      return textResult(
+        `Wrote ${typed.path} (${humanSize(typed.size)}, sha256:${typed.sha256.slice(0, 12)})${overwriteNote}`,
+        { ...typed, source: sourceBytes.source },
+      );
     },
   };
 }

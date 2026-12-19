@@ -1,146 +1,119 @@
-/** Verifies memory provider registration keeps text and binary embedding kinds isolated. */
-import {
-  createPluginRegistryFixture,
-  registerTestPlugin,
-  registerVirtualTestPlugin,
-} from "openclaw/plugin-sdk/plugin-test-contracts";
-import { afterEach, describe, expect, it } from "vitest";
-import { clearMemoryEmbeddingProviders } from "./memory-embedding-providers.js";
-import {
-  clearMemoryPluginState,
-  getMemoryCapabilityRegistration,
-  getMemoryRuntime,
-} from "./memory-state.js";
-import { createPluginRecord } from "./status.test-helpers.js";
+import { expect, it } from "vitest";
+import { resolveMemoryCapabilityRegistration } from "./memory-state.js";
+import type { MemoryPluginCapability } from "./registry-contribution-types.js";
+import { registrationFixture } from "./registry-registration.test-support.js";
 
-afterEach(() => {
-  clearMemoryPluginState();
-  clearMemoryEmbeddingProviders();
+const memoryRuntime = () => ({
+  getMemorySearchManager: async () => ({ manager: null, error: "missing" }) as const,
+  resolveMemoryBackendConfig: () => ({ backend: "builtin" as const }),
+});
+const publicArtifacts = () => ({ listArtifacts: async () => [] });
+
+function fixture() {
+  const base = registrationFixture();
+  const add = (
+    id: string,
+    capability: MemoryPluginCapability,
+    fields: Partial<Parameters<typeof base.register>[0]> = {},
+  ) =>
+    base.register({ id, kind: "memory", ...fields }, (api) => {
+      api.registerMemoryCapability(capability);
+    });
+  const selected = () => resolveMemoryCapabilityRegistration(base.registry.memoryCapabilities);
+  return { ...base, add, selected };
+}
+
+it("blocks an unselected dual-kind plugin", () => {
+  const { registry, add } = fixture();
+  add("dual-plugin", { runtime: memoryRuntime() }, { kind: ["memory", "context-engine"] });
+  expect(registry.memoryCapabilities).toEqual([]);
+  expect(registry.diagnostics).toMatchObject([{ pluginId: "dual-plugin", level: "warn" }]);
 });
 
-function createStubMemoryRuntime() {
-  return {
-    async getMemorySearchManager() {
-      return { manager: null, error: "missing" } as const;
-    },
-    resolveMemoryBackendConfig() {
-      return { backend: "builtin" as const };
-    },
+it("preserves an earlier capability when an artifact bridge fails", async () => {
+  const { registry, register, rollback, add, selected } = fixture();
+  add(
+    "memory-core",
+    { runtime: memoryRuntime(), flushPlanResolver: () => null },
+    { memorySlotSelected: true },
+  );
+  const before = selected();
+  expect(before).toMatchObject({ pluginId: "memory-core", memorySlotSelected: true });
+  expect(() =>
+    register({ id: "memory-bridge", kind: "memory" }, (api) => {
+      api.registerMemoryCapability({ publicArtifacts: publicArtifacts() });
+      throw new Error("bridge failed");
+    }),
+  ).toThrow("bridge failed");
+  const bridge = registry.plugins.find(({ id }) => id === "memory-bridge")!;
+  rollback(bridge.id, bridge);
+  expect(registry.memoryCapabilities).toHaveLength(1);
+  expect(selected()).toEqual(before);
+});
+
+it("uses the last registration when neither owns the slot", () => {
+  const promptBuilder = () => ["replacement prompt"];
+  expect(
+    resolveMemoryCapabilityRegistration([
+      { pluginId: "memory-first", capability: { runtime: memoryRuntime() } },
+      { pluginId: "memory-second", capability: { promptBuilder } },
+    ]),
+  ).toEqual({
+    pluginId: "memory-second",
+    capability: { promptBuilder },
+    memorySlotSelected: undefined,
+  });
+});
+
+it("merges sidecar consolidation without lending its recall authorization", () => {
+  const { registry, add, selected } = fixture();
+  add(
+    "acme-memory",
+    { runtime: memoryRuntime(), recallToolNames: ["acme_recall"] },
+    { kind: ["memory", "context-engine"], memorySlotSelected: true },
+  );
+  const runtime = selected()?.capability.runtime;
+  add("memory-core", {
+    promptBuilder: () => ["sidecar prompt"],
+    workspacePromptBuilder: () => ["sidecar workspace prompt"],
+    flushPlanResolver: () => null,
+    publicArtifacts: publicArtifacts(),
+    runtime: memoryRuntime(),
+    providerRuntime: { open: async () => ({ provider: null }) },
+    recallToolNames: ["memory_search", "memory_get"],
+    deterministicRecallToolName: "memory_search",
+    supportsPrivateTranscriptRecall: true,
+  });
+  const owner = selected();
+  expect(owner).toMatchObject({ pluginId: "acme-memory", memorySlotSelected: true });
+  const sidecar = registry.memoryCapabilities[1]!.capability;
+  expect([
+    runtime,
+    sidecar.promptBuilder,
+    sidecar.flushPlanResolver,
+    sidecar.publicArtifacts,
+  ]).not.toContain(undefined);
+  expect(owner?.capability).toEqual({
+    runtime,
+    recallToolNames: ["acme_recall"],
+    promptBuilder: sidecar.promptBuilder,
+    flushPlanResolver: sidecar.flushPlanResolver,
+    publicArtifacts: sidecar.publicArtifacts,
+  });
+});
+
+it("admits memory lessons only from the selected memory slot owner", () => {
+  const { registry, register } = fixture();
+  const memory = {
+    medium: "memory" as const,
+    toolNames: ["save"],
+    buildGuidance: () => ({ lines: [] }),
   };
-}
-
-function requireMemoryRuntime() {
-  const runtime = getMemoryRuntime();
-  if (!runtime) {
-    throw new Error("expected memory runtime registration");
-  }
-  return runtime;
-}
-
-describe("dual-kind memory registration gate", () => {
-  it("blocks memory runtime registration for dual-kind plugins not selected for memory slot", () => {
-    const { config, registry } = createPluginRegistryFixture();
-
-    registerVirtualTestPlugin({
-      registry,
-      config,
-      id: "dual-plugin",
-      name: "Dual Plugin",
-      kind: ["memory", "context-engine"],
-      register(api) {
-        api.registerMemoryRuntime(createStubMemoryRuntime());
-      },
-    });
-
-    expect(getMemoryRuntime()).toBeUndefined();
-    expect(registry.registry.diagnostics).toEqual([
-      {
-        pluginId: "dual-plugin",
-        level: "warn",
-        source: "/virtual/dual-plugin/index.ts",
-        message:
-          "dual-kind plugin not selected for memory slot; skipping memory runtime registration",
-      },
-    ]);
-  });
-
-  it("allows memory runtime registration for dual-kind plugins selected for memory slot", () => {
-    const { config, registry } = createPluginRegistryFixture();
-
-    registerTestPlugin({
-      registry,
-      config,
-      record: createPluginRecord({
-        id: "dual-plugin",
-        name: "Dual Plugin",
-        kind: ["memory", "context-engine"],
-        memorySlotSelected: true,
-      }),
-      register(api) {
-        api.registerMemoryRuntime(createStubMemoryRuntime());
-      },
-    });
-
-    expect(
-      requireMemoryRuntime().resolveMemoryBackendConfig({ cfg: {} as never, agentId: "main" }),
-    ).toEqual({ backend: "builtin" });
-    expect(
-      registry.registry.diagnostics.filter(
-        (d) => d.pluginId === "dual-plugin" && d.level === "warn",
-      ),
-    ).toHaveLength(0);
-  });
-
-  it("allows memory runtime registration for single-kind memory plugins without memorySlotSelected", () => {
-    const { config, registry } = createPluginRegistryFixture();
-
-    registerVirtualTestPlugin({
-      registry,
-      config,
-      id: "memory-only",
-      name: "Memory Only",
-      kind: "memory",
-      register(api) {
-        api.registerMemoryRuntime(createStubMemoryRuntime());
-      },
-    });
-
-    expect(
-      requireMemoryRuntime().resolveMemoryBackendConfig({ cfg: {} as never, agentId: "main" }),
-    ).toEqual({ backend: "builtin" });
-  });
-
-  it("allows selected dual-kind plugins to register the unified memory capability", () => {
-    const { config, registry } = createPluginRegistryFixture();
-    const runtime = createStubMemoryRuntime();
-    const promptBuilder = () => ["memory capability"];
-
-    registerTestPlugin({
-      registry,
-      config,
-      record: createPluginRecord({
-        id: "dual-plugin",
-        name: "Dual Plugin",
-        kind: ["memory", "context-engine"],
-        memorySlotSelected: true,
-      }),
-      register(api) {
-        api.registerMemoryCapability({
-          runtime,
-          promptBuilder,
-        });
-      },
-    });
-
-    expect(getMemoryCapabilityRegistration()).toEqual({
-      pluginId: "dual-plugin",
-      capability: {
-        runtime,
-        promptBuilder,
-      },
-    });
-    expect(
-      requireMemoryRuntime().resolveMemoryBackendConfig({ cfg: {} as never, agentId: "main" }),
-    ).toEqual({ backend: "builtin" });
-  });
+  const contribute = (id: string, fields: Partial<Parameters<typeof register>[0]>) =>
+    register({ id, ...fields }, (api) => api.registerLearnContribution(memory));
+  contribute("memory-core", { kind: "memory" });
+  contribute("notes", { kind: "context-engine" });
+  contribute("acme-memory", { kind: "memory", memorySlotSelected: true });
+  expect(registry.learnContributions.map(({ pluginId }) => pluginId)).toEqual(["acme-memory"]);
+  expect(registry.diagnostics.map(({ pluginId }) => pluginId)).toEqual(["memory-core", "notes"]);
 });

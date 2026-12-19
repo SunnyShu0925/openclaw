@@ -1,177 +1,116 @@
-// Runs the interactive TUI loop and coordinates backend, input, and rendering.
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import {
-  CombinedAutocompleteProvider,
-  Container,
-  Key,
-  Loader,
-  matchesKey,
-  ProcessTerminal,
-  Text,
-  TUI,
-} from "@earendil-works/pi-tui";
-import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { Container, Loader, matchesKey, Text, TuiMainScreen } from "@earendil-works/pi-tui";
+import { toErrorObject } from "@openclaw/normalization-core/error-coercion";
+import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { classifyGatewayConnectFailure } from "../../packages/gateway-protocol/src/connect-error-details.js";
 import type { CommandEntry } from "../../packages/gateway-protocol/src/index.js";
-import { resolveAgentIdByWorkspacePath, resolveDefaultAgentId } from "../agents/agent-scope.js";
-import { getRuntimeConfig, type OpenClawConfig } from "../config/config.js";
-import { isChatStopCommandText } from "../gateway/chat-abort.js";
-import { formatErrorMessage } from "../infra/errors.js";
+import {
+  resolveAgentIdByWorkspacePath,
+  resolveDefaultAgentId,
+  resolveSessionAgentId,
+  tryResolveDefaultAgentId,
+} from "../agents/agent-scope.js";
+import { normalizeThinkLevel } from "../auto-reply/thinking.shared.js";
+import { formatCliCommand } from "../cli/command-format.js";
+import { captureRuntimeConfigAsyncReader, type OpenClawConfig } from "../config/config.js";
+import { tryResolveLegacyCompatibilityAgentId } from "../config/legacy.default-agent-owner.js";
+import { resolveCanonicalMainSessionKey } from "../config/sessions/main-session-key.js";
+import { resolvePersistedSessionStoreOwnerForKey } from "../config/sessions/session-store-owner.js";
+import { throwSettledAggregate } from "../infra/error-graph-internal.js";
+import { resolveCurrentOpenClawCliInvocation } from "../infra/openclaw-cli-invocation.js";
 import { tryProcessCwd } from "../infra/safe-cwd.js";
 import { registerUncaughtExceptionHandler } from "../infra/unhandled-rejections.js";
-import { getWindowsSystem32ExePath } from "../infra/windows-install-roots.js";
-import { setConsoleSubsystemFilter } from "../logging/console.js";
+import { setConsoleSubsystemFilter, withConsoleSubsystemsSuppressed } from "../logging/console.js";
+import { redactToolPayloadText } from "../logging/redact.js";
 import { loggingState } from "../logging/state.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import {
-  buildWindowsCmdExeCommandLine,
-  isWindowsBatchCommand,
-  resolveTrustedWindowsCmdExe,
-} from "../process/windows-command.js";
-import {
-  buildAgentMainSessionKey,
   normalizeAgentId,
   normalizeMainKey,
   parseAgentSessionKey,
+  toAgentStoreSessionKey,
 } from "../routing/session-key.js";
-import { getSlashCommands } from "./commands.js";
+import { getSlashCommands, shouldSubmitExactArgumentCompletion } from "./commands.js";
 import { ChatLog } from "./components/chat-log.js";
 import { CustomEditor } from "./components/custom-editor.js";
-import { resolveLocalRunShutdownGraceMs } from "./local-run-shutdown.js";
-import { editorTheme, theme } from "./theme/theme.js";
+import { editorTheme, tuiTheme as theme } from "./theme/theme.js";
+import {
+  createTuiProgramStatusReporter,
+  isTuiBusyActivityStatus,
+  type TuiRunOutcome,
+} from "./tui-activity-status.js";
+import { createTuiAuthChildOwner } from "./tui-auth-child.js";
+import {
+  resolveCodexCliBin,
+  resolveLocalAuthSpawnInvocation,
+  runLocalProviderLogin,
+} from "./tui-auth-invocation.js";
+import { createTuiAutocompleteProvider } from "./tui-autocomplete.js";
 import type { TuiBackend } from "./tui-backend.js";
-import { addBlockedChatSubmitNotice } from "./tui-busy-notice.js";
 import { createCommandHandlers } from "./tui-command-handlers.js";
 import { createEventHandlers } from "./tui-event-handlers.js";
 import {
-  formatGoalFooter,
-  formatRemoteConnectionHostFooter,
-  sanitizeRenderableText,
-  formatTokens,
+  formatTuiErrorMessage,
+  formatTuiFooter,
+  sanitizeRenderableLine,
 } from "./tui-formatters.js";
+import { createTuiLastSessionRestore } from "./tui-last-session-restore.js";
 import {
   buildTuiLastSessionScopeKey,
-  readTuiLastSessionKey,
-  resolveRememberedTuiSessionKey,
+  createRememberSessionKeyWriter,
   writeTuiLastSessionKey,
 } from "./tui-last-session.js";
+import { createTuiLocalCliRunner } from "./tui-local-cli.js";
 import { createLocalShellRunner } from "./tui-local-shell.js";
 import { createOverlayHandlers } from "./tui-overlays.js";
 import { createTuiPluginApprovalController } from "./tui-plugin-approvals.js";
+import { TuiProcessTerminal } from "./tui-process-terminal.js";
+import { createTuiQuestionController } from "./tui-questions.js";
 import { createSessionActions } from "./tui-session-actions.js";
-import { TUI_SESSION_LOOKUP_LIMIT } from "./tui-session-list-policy.js";
+import { matchesTuiSessionSelection } from "./tui-session-events.js";
+import { retireTuiPrivateCommandDisplay } from "./tui-session-projection.js";
+import { createTuiRunIdTracker } from "./tui-session-run-coordinator.js";
+import { beginTuiShutdown } from "./tui-shutdown.js";
+import { clearPendingSubmit } from "./tui-submit-state.js";
 import {
   createEditorSubmitHandler,
   createSubmitBurstCoalescer,
   shouldEnableWindowsGitBashPasteFallback,
   type TuiSubmitAction,
 } from "./tui-submit.js";
+import { createTuiTaskSuggestionController } from "./tui-task-suggestions.js";
 import type {
-  AgentSummary,
-  SessionInfo,
   SessionScope,
+  TuiBoundGateway,
   TuiOptions,
   TuiResult,
   TuiStateAccess,
 } from "./tui-types.js";
 import { buildWaitingStatusMessage, defaultWaitingPhrases } from "./tui-waiting.js";
 
-export { resolveFinalAssistantText } from "./tui-formatters.js";
-export type { TuiOptions } from "./tui-types.js";
-export {
-  createEditorSubmitHandler,
-  createSubmitBurstCoalescer,
-  shouldEnableWindowsGitBashPasteFallback,
-} from "./tui-submit.js";
-
-const OPENCLAW_CLI_WRAPPER_PATH = fileURLToPath(new URL("../../openclaw.mjs", import.meta.url));
-const OPENCLAW_RUN_NODE_SCRIPT_PATH = fileURLToPath(
-  new URL("../../scripts/run-node.mjs", import.meta.url),
-);
-const OPENCLAW_DIST_ENTRY_JS_PATH = fileURLToPath(new URL("../../dist/entry.js", import.meta.url));
-const OPENCLAW_DIST_ENTRY_MJS_PATH = fileURLToPath(
-  new URL("../../dist/entry.mjs", import.meta.url),
-);
-
 const OPENAI_CODEX_PROVIDER = "openai";
+const TUI_AUTH_COMMAND_MAX_CHARS = 320;
+const SESSION_SUBSCRIPTION_MAX_ATTEMPTS = 5;
+const SESSION_SUBSCRIPTION_RETRY_DELAY_MS = 25;
+const tuiAuthLog = createSubsystemLogger("tui/auth");
 
 type RunTuiOptions = TuiOptions & {
+  agentId?: string;
   backend?: TuiBackend;
+  submitBurstWindowMs?: number;
+  onSubmitBurstCaptured?: (value: string) => void;
+  boundGateway?: TuiBoundGateway;
   config?: OpenClawConfig;
   title?: string;
 };
 
-/** Resolve the absolute path to the `codex` CLI binary, or `null` if not installed. */
-export function resolveCodexCliBin(): string | null {
-  try {
-    const lookupCmd =
-      process.platform === "win32" ? getWindowsSystem32ExePath("where.exe") : "which";
-    // `where` on Windows can return multiple lines; take the first match.
-    const raw = execFileSync(lookupCmd, ["codex"], { encoding: "utf8" }).trim();
-    return raw.split(/\r?\n/)[0] || null;
-  } catch {
-    return null;
-  }
-}
-
-export function resolveLocalAuthCliInvocation(params?: {
-  execPath?: string;
-  wrapperPath?: string;
-  runNodePath?: string;
-  hasDistEntry?: boolean;
-  hasRunNodeScript?: boolean;
-}): { command: string; args: string[] } {
-  const hasDistEntry =
-    params?.hasDistEntry ??
-    (existsSync(OPENCLAW_DIST_ENTRY_JS_PATH) || existsSync(OPENCLAW_DIST_ENTRY_MJS_PATH));
-  const hasRunNodeScript = params?.hasRunNodeScript ?? existsSync(OPENCLAW_RUN_NODE_SCRIPT_PATH);
-  const command = params?.execPath ?? process.execPath;
-  const wrapperPath = params?.wrapperPath ?? OPENCLAW_CLI_WRAPPER_PATH;
-  const runNodePath = params?.runNodePath ?? OPENCLAW_RUN_NODE_SCRIPT_PATH;
-
-  // Prefer the packaged wrapper when build output exists, but keep source-tree
-  // auth working in unbuilt checkouts that only have scripts/run-node.mjs.
-  return hasDistEntry || !hasRunNodeScript
-    ? { command, args: [wrapperPath, "models", "auth", "login"] }
-    : { command, args: [runNodePath, "models", "auth", "login"] };
-}
-
-export function resolveLocalAuthSpawnInvocation(params: {
-  command: string;
-  args: string[];
-  platform?: NodeJS.Platform;
-}): {
-  args: string[];
-  command: string;
-  options: { windowsHide?: true; windowsVerbatimArguments?: true };
-} {
-  const platform = params.platform ?? process.platform;
-  if (!isWindowsBatchCommand(params.command.trim(), platform)) {
-    return { command: params.command, args: params.args, options: {} };
-  }
-  return {
-    command: resolveTrustedWindowsCmdExe(platform),
-    args: ["/d", "/s", "/c", buildWindowsCmdExeCommandLine(params.command, params.args)],
-    options: { windowsHide: true, windowsVerbatimArguments: true },
-  };
-}
-
-export function resolveLocalAuthSpawnCwd(params: { args: string[]; defaultCwd?: string }): string {
-  const defaultCwd =
-    params.defaultCwd ?? tryProcessCwd() ?? path.dirname(OPENCLAW_CLI_WRAPPER_PATH);
-  const entryArg = params.args[0]?.trim();
-  if (!entryArg) {
-    return defaultCwd;
-  }
-  const entryBase = path.basename(entryArg).toLowerCase();
-  if (entryBase === "openclaw.mjs") {
-    return path.dirname(entryArg);
-  }
-  if (entryBase === "run-node.mjs") {
-    return path.dirname(path.dirname(entryArg));
-  }
-  return defaultCwd;
+export function formatTuiAuthCommandArgv(command: string, args: readonly string[]): string {
+  const value = sanitizeRenderableLine(redactToolPayloadText(JSON.stringify([command, ...args])));
+  return value.length > TUI_AUTH_COMMAND_MAX_CHARS
+    ? `${truncateUtf16Safe(value, TUI_AUTH_COMMAND_MAX_CHARS - 1)}…`
+    : value;
 }
 
 export function resolveTuiSessionKey(params: {
@@ -181,106 +120,175 @@ export function resolveTuiSessionKey(params: {
   sessionMainKey: string;
 }) {
   const trimmed = (params.raw ?? "").trim();
-  if (!trimmed) {
-    if (params.sessionScope === "global") {
-      return "global";
-    }
-    return buildAgentMainSessionKey({
+  if (!trimmed || trimmed.toLowerCase() === "global") {
+    return resolveCanonicalMainSessionKey({
       agentId: params.currentAgentId,
       mainKey: params.sessionMainKey,
+      sessionScope: params.sessionScope,
     });
   }
-  if (trimmed === "global" || trimmed === "unknown") {
+  if (trimmed === "unknown") {
     return trimmed;
   }
-  if (trimmed.startsWith("agent:")) {
-    return normalizeLowercaseStringOrEmpty(trimmed);
-  }
-  return `agent:${params.currentAgentId}:${normalizeLowercaseStringOrEmpty(trimmed)}`;
+  return toAgentStoreSessionKey({
+    agentId: params.currentAgentId,
+    requestKey: trimmed,
+    mainKey: params.sessionMainKey,
+  });
 }
 
-export function resolveTuiFooterHostLabel(params: {
-  config: OpenClawConfig;
-  connectionUrl: string;
-}): string | null {
-  if (params.config.tui?.footer?.showRemoteHost !== true) {
-    return null;
-  }
-  return formatRemoteConnectionHostFooter(params.connectionUrl);
+export function resolveTuiSessionSelection(params: {
+  raw?: string;
+  cfg: OpenClawConfig;
+  sessionScope: SessionScope;
+  currentAgentId: string;
+  sessionMainKey: string;
+}): { key: string; agentId: string } {
+  const trimmed = (params.raw ?? "").trim();
+  const parsed = parseAgentSessionKey(trimmed);
+  const persistedOwner = trimmed
+    ? resolvePersistedSessionStoreOwnerForKey(params.cfg, trimmed)
+    : undefined;
+  const agentId = parsed?.agentId
+    ? normalizeAgentId(parsed.agentId)
+    : persistedOwner?.kind === "configured"
+      ? persistedOwner.agentId
+      : trimmed
+        ? resolveSessionAgentId({
+            config: params.cfg,
+            sessionKey: trimmed,
+            fallbackAgentId: params.currentAgentId,
+          })
+        : params.currentAgentId;
+  const mainKey = normalizeMainKey(params.sessionMainKey);
+  const keepDurableBareKey =
+    !parsed &&
+    persistedOwner?.kind === "configured" &&
+    trimmed.toLowerCase() !== "global" &&
+    trimmed !== "unknown" &&
+    trimmed.toLowerCase() !== "main" &&
+    trimmed.toLowerCase() !== mainKey;
+  return {
+    key: keepDurableBareKey
+      ? trimmed
+      : resolveTuiSessionKey({
+          raw: trimmed,
+          sessionScope: params.sessionScope,
+          currentAgentId: agentId,
+          sessionMainKey: params.sessionMainKey,
+        }),
+    agentId,
+  };
 }
 
 export function resolveInitialTuiAgentId(params: {
   cfg: OpenClawConfig;
-  fallbackAgentId: string;
+  fallbackAgentId?: string;
   initialSessionInput?: string;
-  cwd?: string;
+  agentId?: string;
 }) {
-  const parsed = parseAgentSessionKey((params.initialSessionInput ?? "").trim());
-  if (parsed?.agentId) {
-    return normalizeAgentId(parsed.agentId);
+  const initialSessionInput = (params.initialSessionInput ?? "").trim();
+  const explicitAgentId = resolveExplicitInitialTuiAgentId(params);
+  if (explicitAgentId) {
+    return explicitAgentId;
+  }
+  const effectiveUnscopedSessionKey = initialSessionInput
+    ? initialSessionInput
+    : params.cfg.session?.scope === "global"
+      ? "global"
+      : undefined;
+  if (effectiveUnscopedSessionKey) {
+    return resolveSessionAgentId({
+      config: params.cfg,
+      sessionKey: effectiveUnscopedSessionKey,
+      fallbackAgentId: params.fallbackAgentId,
+    });
   }
 
-  const cwd = params.cwd ?? tryProcessCwd();
+  const cwd = tryProcessCwd();
   const inferredFromWorkspace = cwd ? resolveAgentIdByWorkspacePath(params.cfg, cwd) : null;
   if (inferredFromWorkspace) {
     return inferredFromWorkspace;
   }
 
-  return normalizeAgentId(params.fallbackAgentId);
+  return normalizeAgentId(
+    params.fallbackAgentId ??
+      tryResolveLegacyCompatibilityAgentId(params.cfg) ??
+      resolveDefaultAgentId(params.cfg, {
+        surface: "TUI startup",
+        hint: `Pass an agent-scoped --session key (e.g., '${formatCliCommand("openclaw tui --session agent:agentname:main")}').`,
+      }),
+  );
 }
 
-export function resolveGatewayDisconnectState(reason?: string): {
+function resolveExplicitInitialTuiAgentId(params: {
+  initialSessionInput?: string;
+  agentId?: string;
+}): string | null {
+  const parsed = parseAgentSessionKey((params.initialSessionInput ?? "").trim());
+  const explicitAgentId = parsed?.agentId ?? params.agentId?.trim();
+  return explicitAgentId ? normalizeAgentId(explicitAgentId) : null;
+}
+
+export function resolveGatewayDisconnectState(
+  input: {
+    details?: unknown;
+    reason?: string | null;
+  } = {},
+): {
   connectionStatus: string;
   activityStatus: string;
-  pairingHint?: string;
+  remediation?: string;
 } {
-  const reasonLabel = reason?.trim() ? reason.trim() : "closed";
-  // Covers both "pairing required" and a pending "scope upgrade" for a paired device.
-  if (/pairing required|scope upgrade/i.test(reasonLabel)) {
+  if (input.reason === "gateway starting") {
     return {
-      connectionStatus: `gateway disconnected: ${reasonLabel}`,
-      activityStatus: "device approval needed: preview latest request",
-      pairingHint:
-        "Device approval needed. Run `openclaw devices approve --latest` to preview the pending request, " +
-        "then rerun the printed `openclaw devices approve <requestId>` command " +
-        "(reuse `--token` or other auth flags if needed), then reconnect.",
+      connectionStatus: "gateway starting",
+      activityStatus: "starting up",
     };
   }
+  const failure = classifyGatewayConnectFailure(input);
+  const reasonLabel =
+    failure.userMessage === "gateway unreachable" ? "closed" : failure.userMessage;
   return {
     connectionStatus: `gateway disconnected: ${reasonLabel}`,
-    activityStatus: "idle",
+    activityStatus:
+      failure.kind === "pairing-required"
+        ? "device approval needed: preview latest request"
+        : failure.kind === "rate-limited"
+          ? "gateway authentication temporarily rate-limited"
+          : failure.kind === "identity-proxy"
+            ? "identity-aware proxy rejected connection"
+            : failure.remediation
+              ? "gateway authentication needs attention"
+              : "idle",
+    remediation: failure.remediation,
   };
 }
 
-export function createBackspaceDeduper(params?: { dedupeWindowMs?: number; now?: () => number }) {
-  const dedupeWindowMs = Math.max(0, Math.floor(params?.dedupeWindowMs ?? 8));
-  const now = params?.now ?? (() => Date.now());
-  let lastBackspaceAt = -1;
+export function createBackspaceDeduper() {
+  let previousBackspace: { data: string; at: number } | undefined;
 
   return (data: string): string => {
-    if (data !== "\x08" && !matchesKey(data, Key.backspace)) {
+    if ((data !== "\x08" && data !== "\x7f") || !matchesKey(data, "backspace")) {
+      previousBackspace = undefined;
       return data;
     }
-    const ts = now();
-    if (lastBackspaceAt >= 0 && ts - lastBackspaceAt <= dedupeWindowMs) {
-      return "";
-    }
-    lastBackspaceAt = ts;
-    return data;
+    const at = Date.now();
+    const isDuplicate =
+      previousBackspace !== undefined &&
+      previousBackspace.data !== data &&
+      at - previousBackspace.at <= 8;
+    previousBackspace = isDuplicate ? undefined : { data, at };
+    return isDuplicate ? "" : data;
   };
 }
 
 export function isIgnorableTuiStopError(error: unknown): boolean {
-  if (!error || typeof error !== "object") {
-    return false;
-  }
-  const err = error as { code?: unknown; syscall?: unknown; message?: unknown };
-  const code = typeof err.code === "string" ? err.code : "";
-  const syscall = typeof err.syscall === "string" ? err.syscall : "";
-  const message = typeof err.message === "string" ? err.message : "";
-  if (code === "EBADF" && syscall === "setRawMode") {
+  const err = asOptionalObjectRecord(error);
+  if (err?.code === "EBADF" && err.syscall === "setRawMode") {
     return true;
   }
+  const message = typeof err?.message === "string" ? err.message : "";
   return /setRawMode/i.test(message) && /EBADF/i.test(message);
 }
 
@@ -294,34 +302,20 @@ export function stopTuiSafely(stop: () => void): void {
   }
 }
 
-type TerminalLossEmitter = {
-  on(event: "close" | "end", listener: () => void): unknown;
-  off(event: "close" | "end", listener: () => void): unknown;
-};
-
 export function isTuiTerminalLossError(error: unknown): boolean {
-  if (!error || typeof error !== "object") {
-    return false;
-  }
-  const err = error as { code?: unknown; message?: unknown; syscall?: unknown };
-  const code = typeof err.code === "string" ? err.code : "";
-  const message = typeof err.message === "string" ? err.message : "";
-  const syscall = typeof err.syscall === "string" ? err.syscall : "";
-  if (code === "EIO" || code === "EPIPE") {
+  const err = asOptionalObjectRecord(error);
+  if (err?.code === "EIO" || err?.code === "EPIPE") {
     return true;
   }
+  const message = typeof err?.message === "string" ? err.message : "";
+  const syscall = typeof err?.syscall === "string" ? err.syscall : "";
   return (
     /\b(EIO|EPIPE)\b/i.test(message) && /\b(read|write|TTY|stdin|stdout)\b/i.test(message + syscall)
   );
 }
 
-export function installTuiTerminalLossExitHandler(
-  requestExit: () => void,
-  targets: { stdin?: TerminalLossEmitter; stdout?: TerminalLossEmitter } = {
-    stdin: process.stdin,
-    stdout: process.stdout,
-  },
-): () => void {
+export function installTuiTerminalLossExitHandler(requestExit: () => void): () => void {
+  const { stdin, stdout } = process;
   let requested = false;
   const requestOnce = (): void => {
     if (requested) {
@@ -337,15 +331,14 @@ export function installTuiTerminalLossExitHandler(
     requestOnce();
     return true;
   });
-  const onClose = (): void => requestOnce();
-  targets.stdin?.on("end", onClose);
-  targets.stdin?.on("close", onClose);
-  targets.stdout?.on("close", onClose);
+  stdin.on("end", requestOnce);
+  stdin.on("close", requestOnce);
+  stdout.on("close", requestOnce);
   return () => {
     removeUncaughtExceptionHandler();
-    targets.stdin?.off("end", onClose);
-    targets.stdin?.off("close", onClose);
-    targets.stdout?.off("close", onClose);
+    stdin.off("end", requestOnce);
+    stdin.off("close", requestOnce);
+    stdout.off("close", requestOnce);
   };
 }
 
@@ -386,50 +379,14 @@ type DrainableTui = {
 
 const TUI_SHUTDOWN_DRAIN_MAX_MS = 500;
 const TUI_SHUTDOWN_DRAIN_IDLE_MS = 100;
-const TUI_SHUTDOWN_HARD_EXIT_MS = 2000;
-const TUI_PROCESS_EXIT_AFTER_RETURN_MS = 2000;
-
-type TuiProcessExitTimer = {
-  unref?: () => void;
-};
-
-type TuiProcessExitTimeout = (callback: () => void, delayMs: number) => TuiProcessExitTimer;
 
 export async function drainAndStopTuiSafely(tui: DrainableTui): Promise<void> {
   if (typeof tui.terminal?.drainInput === "function") {
     try {
       await tui.terminal.drainInput(TUI_SHUTDOWN_DRAIN_MAX_MS, TUI_SHUTDOWN_DRAIN_IDLE_MS);
-    } catch {
-      // Best-effort only. A failed drain should not skip terminal shutdown.
-    }
+    } catch {}
   }
   stopTuiSafely(() => tui.stop());
-}
-
-export function canSubmitTuiChatMessage(params: {
-  activeChatRunId?: string | null;
-  pendingChatRunId?: string | null;
-  pendingOptimisticUserMessage?: boolean;
-  message?: string;
-}): boolean {
-  const stopText = params.message ? isChatStopCommandText(params.message) : false;
-  if (stopText && (params.activeChatRunId || params.pendingChatRunId)) {
-    return true;
-  }
-  return !params.pendingChatRunId && params.pendingOptimisticUserMessage !== true;
-}
-
-const TUI_BUSY_ACTIVITY_STATUSES = new Set([
-  "sending",
-  "waiting",
-  "streaming",
-  "running",
-  "finishing context",
-  "starting up",
-]);
-
-export function isTuiBusyActivityStatus(status: string): boolean {
-  return TUI_BUSY_ACTIVITY_STATUSES.has(status);
 }
 
 export function resolveTuiToolsToggleActivityStatus(params: {
@@ -443,64 +400,22 @@ export function resolveTuiToolsToggleActivityStatus(params: {
   return toolsStatus;
 }
 
-export function resolveTuiShutdownHardExitMs(params: { localMode?: boolean } = {}): number {
-  return TUI_SHUTDOWN_HARD_EXIT_MS + (params.localMode ? resolveLocalRunShutdownGraceMs() : 0);
-}
-
-export function scheduleProcessExitAfterTuiReturn(
-  params: {
-    delayMs?: number;
-    setTimeoutFn?: TuiProcessExitTimeout;
-    exit?: (code?: number) => never | void;
-    writeStderr?: (text: string) => void;
-  } = {},
-): TuiProcessExitTimer {
-  const delayMs = Math.max(0, Math.floor(params.delayMs ?? TUI_PROCESS_EXIT_AFTER_RETURN_MS));
-  const setTimeoutFn =
-    params.setTimeoutFn ??
-    ((callback, timeoutMs) => setTimeout(callback, timeoutMs) as unknown as TuiProcessExitTimer);
-  const exit = params.exit ?? ((code?: number) => process.exit(code));
-  const writeStderr =
-    params.writeStderr ??
-    ((text: string) => {
-      process.stderr.write(text);
-    });
-  const timer = setTimeoutFn(() => {
-    try {
-      writeStderr("openclaw tui forcing process exit after return\n");
-    } catch {
-      // Best effort only; forced exit must not depend on stderr.
-    }
-    exit(0);
-  }, delayMs);
-  timer.unref?.();
-  return timer;
-}
-
 type CtrlCAction = "clear" | "warn" | "exit";
-type TuiCtrlCAction = CtrlCAction | "force-exit";
+type TuiCtrlCAction = CtrlCAction | "closing";
 
 export function resolveCtrlCAction(params: {
   hasInput: boolean;
   now: number;
   lastCtrlCAt: number;
-  exitWindowMs?: number;
 }): { action: CtrlCAction; nextLastCtrlCAt: number } {
-  const exitWindowMs = Math.max(1, Math.floor(params.exitWindowMs ?? 1000));
-  if (params.hasInput) {
-    return {
-      action: "clear",
-      nextLastCtrlCAt: params.now,
-    };
-  }
-  if (params.now - params.lastCtrlCAt <= exitWindowMs) {
+  if (!params.hasInput && params.now - params.lastCtrlCAt <= 1000) {
     return {
       action: "exit",
       nextLastCtrlCAt: params.lastCtrlCAt,
     };
   }
   return {
-    action: "warn",
+    action: params.hasInput ? "clear" : "warn",
     nextLastCtrlCAt: params.now,
   };
 }
@@ -511,258 +426,169 @@ export function resolveTuiCtrlCAction(params: {
   lastCtrlCAt: number;
   exitRequested?: boolean;
   wasDisconnected?: boolean;
-  exitWindowMs?: number;
 }): { action: TuiCtrlCAction; nextLastCtrlCAt: number } {
   if (params.exitRequested === true) {
-    return { action: "force-exit", nextLastCtrlCAt: params.lastCtrlCAt };
+    return { action: "closing", nextLastCtrlCAt: params.lastCtrlCAt };
   }
-  if (params.wasDisconnected === true) {
+  if (!params.hasInput && params.wasDisconnected === true) {
     return { action: "exit", nextLastCtrlCAt: params.lastCtrlCAt };
   }
   return resolveCtrlCAction(params);
 }
 
-function resolveEmptySessionInfoDefaults(config: OpenClawConfig): SessionInfo {
+export function createTuiConnectionLineage() {
+  let phase: "initial" | "connected" | "disconnected" = "initial";
   return {
-    verboseLevel: config.agents?.defaults?.verboseDefault,
+    connect: () => {
+      const reconnected = phase === "disconnected";
+      phase = "connected";
+      return reconnected;
+    },
+    disconnect: () => {
+      if (phase !== "initial") {
+        phase = "disconnected";
+      }
+    },
+    wasDisconnected: () => phase === "disconnected",
   };
 }
 
 export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
-  const isLocalMode = opts.local === true || opts.backend !== undefined;
-  const config = opts.config ?? getRuntimeConfig({ skipPluginValidation: !isLocalMode });
-  const fallbackCwd = path.dirname(OPENCLAW_CLI_WRAPPER_PATH);
-  const resolveUsableCwd = () => tryProcessCwd() ?? fallbackCwd;
-  const emptySessionInfoDefaults = resolveEmptySessionInfoDefaults(config);
-  const initialSessionInput = (opts.session ?? "").trim();
-  let sessionScope: SessionScope = (config.session?.scope ?? "per-sender") as SessionScope;
-  let sessionMainKey = normalizeMainKey(config.session?.mainKey);
-  let agentDefaultId = resolveDefaultAgentId(config);
-  let currentAgentId = resolveInitialTuiAgentId({
-    cfg: config,
-    fallbackAgentId: agentDefaultId,
-    initialSessionInput,
+  const previousConsoleSubsystemFilter = loggingState.consoleSubsystemFilter;
+  return await withConsoleSubsystemsSuppressed(async () => {
+    if (opts.local === true && opts.backend === undefined) {
+      const { runWithLocalStateOwner } = await import("../cli/local-state-owner.js");
+      return await runWithLocalStateOwner({
+        method: "tui --local",
+        params: {},
+        target: "agent state",
+        onForeignOwner: "refuse",
+        onlineAlternative: "Omit --local to connect to the Gateway.",
+        runLocal: () => runTuiUnlocked(opts, previousConsoleSubsystemFilter),
+      });
+    }
+    return await runTuiUnlocked(opts, previousConsoleSubsystemFilter);
   });
-  let agents: AgentSummary[] = [];
+}
+
+async function runTuiUnlocked(
+  opts: RunTuiOptions,
+  previousConsoleSubsystemFilter: string[] | null,
+): Promise<TuiResult> {
+  const isLocalMode = opts.local === true || opts.backend !== undefined;
+  const config =
+    opts.config ??
+    (await captureRuntimeConfigAsyncReader({ skipPluginValidation: !isLocalMode })());
+  const cliInvocation = resolveCurrentOpenClawCliInvocation([]);
+  const resolveUsableCwd = () => tryProcessCwd() ?? cliInvocation.cwd;
+  const initialSessionInput = (opts.session ?? "").trim();
+  const sessionScope = config.session?.scope ?? "per-sender";
+  const sessionMainKey = normalizeMainKey(config.session?.mainKey);
+  const configuredDefaultAgentId = tryResolveDefaultAgentId(config);
+  const initialAgentId = resolveInitialTuiAgentId({
+    cfg: config,
+    fallbackAgentId: configuredDefaultAgentId,
+    initialSessionInput,
+    agentId: opts.agentId,
+  });
+  const agentDefaultId = configuredDefaultAgentId ?? initialAgentId;
   const agentNames = new Map<string, string>();
-  let currentSessionKey = "";
-  let initialSessionApplied = false;
-  let rememberedSessionApplied = false;
-  let currentSessionId: string | null = null;
-  let activeChatRunId: string | null = null;
-  let pendingOptimisticUserMessage = false;
-  let pendingChatRunId: string | null = null;
-  let pendingSubmitDraft: { runId: string; text: string } | null = null;
-  let historyLoaded = false;
-  let isConnected = false;
-  let wasDisconnected = false;
-  let toolsExpanded = false;
-  let showThinking = false;
-  let pairingHintShown = false;
-  const localRunIds = new Set<string>();
-  const localBtwRunIds = new Set<string>();
+  const initialConnectionStatus = isLocalMode ? "starting local runtime" : "connecting";
+  const readyStatus = isLocalMode ? "local ready" : "connected";
+  const stoppedStatus = isLocalMode ? "local stopped" : "disconnected";
+  let connectionGeneration = 0;
+  const connectionLineage = createTuiConnectionLineage();
+  let remediationShown = false;
+  const localRunIds = createTuiRunIdTracker();
+  const localBtwRunIds = createTuiRunIdTracker();
 
   const deliverDefault = opts.deliver ?? false;
   const autoMessage = opts.message?.trim();
-  let autoMessageSent = false;
-  let sessionInfo: SessionInfo = { ...emptySessionInfoDefaults };
+  const thinkingLevelOverride = normalizeThinkLevel(opts.thinking);
   let dynamicSlashCommands: CommandEntry[] = [];
   let dynamicSlashCommandsKey: string | null = null;
   let dynamicSlashCommandsInFlightKey: string | null = null;
   let dynamicSlashCommandsRequestId = 0;
-  let dynamicSlashCommandsReady = false;
   let dynamicSlashCommandsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastCtrlCAt = 0;
   let exitRequested = false;
+  const isCurrentConnection = (generation: number) =>
+    generation === connectionGeneration && !exitRequested;
   let exitResult: TuiResult = { exitReason: "exit" };
-  let activityStatus = "idle";
-  let connectionStatus = isLocalMode ? "starting local runtime" : "connecting";
-  let statusTimeout: NodeJS.Timeout | null = null;
-  let statusTimer: NodeJS.Timeout | null = null;
-  let statusStartedAt: number | null = null;
-  let lastActivityStatus = activityStatus;
+  const authChild = createTuiAuthChildOwner();
+  const authAbort = new AbortController();
+  let authCompletion: Promise<void> | undefined;
 
-  const state: TuiStateAccess = {
-    get agentDefaultId() {
-      return agentDefaultId;
-    },
-    set agentDefaultId(value) {
-      agentDefaultId = value;
-    },
-    get sessionMainKey() {
-      return sessionMainKey;
-    },
-    set sessionMainKey(value) {
-      sessionMainKey = value;
-    },
-    get sessionScope() {
-      return sessionScope;
-    },
-    set sessionScope(value) {
-      sessionScope = value;
-    },
-    get agents() {
-      return agents;
-    },
-    set agents(value) {
-      agents = value;
-    },
+  let currentAgentId = initialAgentId;
+  let currentSessionKey = "";
+  let currentSessionId: string | null = null;
+  const sessionGenerations = new Map<string, number>();
+  const sessionIds = new Map<string, string>();
+  const generationKey = () => JSON.stringify([currentAgentId, currentSessionKey]);
+  const state: TuiStateAccess & { sessionGeneration: number } = {
+    agentDefaultId,
+    sessionMainKey,
+    sessionScope,
+    agents: [],
     get currentAgentId() {
       return currentAgentId;
     },
-    set currentAgentId(value) {
+    set currentAgentId(value: string) {
+      if (currentAgentId === value) {
+        return;
+      }
+      chatLog.dismissBtw();
       currentAgentId = value;
-      pluginApprovals?.sessionChanged();
+      invalidateSessionRunOwnership();
+      notifySessionChanged();
     },
     get currentSessionKey() {
       return currentSessionKey;
     },
-    set currentSessionKey(value) {
+    set currentSessionKey(value: string) {
+      if (!matchesTuiSessionSelection(this, { agentId: currentAgentId, sessionKey: value })) {
+        chatLog.dismissBtw();
+      }
       currentSessionKey = value;
-      pluginApprovals?.sessionChanged();
+      notifySessionChanged();
     },
     get currentSessionId() {
       return currentSessionId;
     },
-    set currentSessionId(value) {
+    set currentSessionId(value: string | null) {
+      if (value) {
+        const key = generationKey();
+        const previousSessionId = sessionIds.get(key);
+        if (previousSessionId && previousSessionId !== value) {
+          clearPendingSubmit(this);
+          this.sessionGeneration += 1;
+        }
+        sessionIds.set(key, value);
+      }
       currentSessionId = value;
     },
-    get activeChatRunId() {
-      return activeChatRunId;
+    get sessionGeneration() {
+      const key = generationKey();
+      return sessionGenerations.get(key) ?? 0;
     },
-    set activeChatRunId(value) {
-      activeChatRunId = value;
-    },
-    get pendingOptimisticUserMessage() {
-      return pendingOptimisticUserMessage;
-    },
-    set pendingOptimisticUserMessage(value) {
-      pendingOptimisticUserMessage = value;
-    },
-    get pendingChatRunId() {
-      return pendingChatRunId;
-    },
-    set pendingChatRunId(value) {
-      pendingChatRunId = value ?? null;
-    },
-    get pendingSubmitDraft() {
-      return pendingSubmitDraft;
-    },
-    set pendingSubmitDraft(value) {
-      pendingSubmitDraft = value ?? null;
-    },
-    get historyLoaded() {
-      return historyLoaded;
-    },
-    set historyLoaded(value) {
-      historyLoaded = value;
-    },
-    get sessionInfo() {
-      return sessionInfo;
-    },
-    set sessionInfo(value) {
-      sessionInfo = value;
-    },
-    get initialSessionApplied() {
-      return initialSessionApplied;
-    },
-    set initialSessionApplied(value) {
-      initialSessionApplied = value;
-    },
-    get isConnected() {
-      return isConnected;
-    },
-    set isConnected(value) {
-      isConnected = value;
-    },
-    get autoMessageSent() {
-      return autoMessageSent;
-    },
-    set autoMessageSent(value) {
-      autoMessageSent = value;
-    },
-    get toolsExpanded() {
-      return toolsExpanded;
-    },
-    set toolsExpanded(value) {
-      toolsExpanded = value;
-    },
-    get showThinking() {
-      return showThinking;
-    },
-    set showThinking(value) {
-      showThinking = value;
-    },
-    get connectionStatus() {
-      return connectionStatus;
-    },
-    set connectionStatus(value) {
-      connectionStatus = value;
-    },
-    get activityStatus() {
-      return activityStatus;
-    },
-    set activityStatus(value) {
-      activityStatus = value;
-    },
-    get statusTimeout() {
-      return statusTimeout;
-    },
-    set statusTimeout(value) {
-      statusTimeout = value;
-    },
-    get lastCtrlCAt() {
-      return lastCtrlCAt;
-    },
-    set lastCtrlCAt(value) {
-      lastCtrlCAt = value;
-    },
-  };
-
-  const noteLocalRunId = (runId: string) => {
-    if (!runId) {
-      return;
-    }
-    localRunIds.add(runId);
-    if (localRunIds.size > 200) {
-      const [first] = localRunIds;
-      if (first) {
-        localRunIds.delete(first);
+    set sessionGeneration(value: number) {
+      if (value > this.sessionGeneration) {
+        sessionGenerations.set(generationKey(), value);
+        chatLog.dismissBtw();
       }
-    }
-  };
-
-  const forgetLocalRunId = (runId: string) => {
-    localRunIds.delete(runId);
-  };
-
-  const isLocalRunId = (runId: string) => localRunIds.has(runId);
-
-  const clearLocalRunIds = () => {
-    localRunIds.clear();
-  };
-
-  const noteLocalBtwRunId = (runId: string) => {
-    if (!runId) {
-      return;
-    }
-    localBtwRunIds.add(runId);
-    if (localBtwRunIds.size > 200) {
-      const [first] = localBtwRunIds;
-      if (first) {
-        localBtwRunIds.delete(first);
-      }
-    }
-  };
-
-  const forgetLocalBtwRunId = (runId: string) => {
-    localBtwRunIds.delete(runId);
-  };
-
-  const isLocalBtwRunId = (runId: string) => localBtwRunIds.has(runId);
-
-  const clearLocalBtwRunIds = () => {
-    localBtwRunIds.clear();
+    },
+    activeChatRunId: null,
+    pendingSubmit: null,
+    historyLoaded: false,
+    sessionInfo: { verboseLevel: config.agents?.defaults?.verboseDefault },
+    initialSessionApplied: false,
+    isConnected: false,
+    autoMessageSent: false,
+    toolsExpanded: false,
+    showThinking: false,
+    connectionStatus: initialConnectionStatus,
+    activityStatus: "idle",
+    statusTimeout: null,
+    lastCtrlCAt: 0,
   };
 
   let client: TuiBackend;
@@ -773,22 +599,17 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     client = new EmbeddedTuiBackend();
   } else {
     const { GatewayChatClient } = await import("./gateway-chat.js");
-    client = await GatewayChatClient.connect({
-      url: opts.url,
-      token: opts.token,
-      password: opts.password,
-    });
+    client = opts.boundGateway
+      ? await GatewayChatClient.connectBound({ config, ...opts.boundGateway })
+      : await GatewayChatClient.connect({
+          url: opts.url,
+          token: opts.token,
+          password: opts.password,
+          tlsFingerprint: opts.tlsFingerprint,
+        });
   }
-  const previousConsoleSubsystemFilter = isLocalMode
-    ? loggingState.consoleSubsystemFilter
-      ? [...loggingState.consoleSubsystemFilter]
-      : null
-    : null;
-  if (isLocalMode) {
-    setConsoleSubsystemFilter(["__openclaw_tui_quiet__"]);
-  }
-
-  const tui = new TUI(new ProcessTerminal());
+  const tui = new TuiMainScreen(new TuiProcessTerminal());
+  const programStatus = createTuiProgramStatusReporter(tui.terminal);
   const dedupeBackspace = createBackspaceDeduper();
   tui.addInputListener((data) => {
     const next = dedupeBackspace(data);
@@ -800,48 +621,82 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
   const header = new Text("", 1, 0);
   const statusContainer = new Container();
   const footer = new Text("", 1, 0);
-  const chatLog = new ChatLog();
-  const editor = new CustomEditor(tui, editorTheme);
+  const questionStatus = new Text("", 1, 0);
+  const loadImage = client.loadImage?.bind(client);
+  const chatLog = new ChatLog(
+    180,
+    loadImage
+      ? {
+          loadImage,
+          getScope: () => ({ sessionKey: state.currentSessionKey, agentId: state.currentAgentId }),
+          requestRender: () => tui.requestRender(),
+        }
+      : undefined,
+  );
+  const connectionNotices: string[] = [];
+  const addConnectionNotice = (text: string) => {
+    connectionNotices.push(text);
+    if (connectionNotices.length > 12) {
+      connectionNotices.shift();
+    }
+    chatLog.addSystem(text, { coalesceConsecutive: true });
+  };
+  const restoreConnectionNotices = () => {
+    for (const notice of connectionNotices) {
+      chatLog.addSystem(notice, { coalesceConsecutive: true });
+    }
+  };
+  let editor = new CustomEditor(tui, editorTheme);
+  const sessionEditors = new Map<string, CustomEditor>();
+  const editorKey = (agentId: string, key: string) =>
+    JSON.stringify([
+      agentId,
+      key === "global" ? key : toAgentStoreSessionKey({ agentId, requestKey: key }),
+    ]);
   const root = new Container();
-  root.addChild(header);
-  root.addChild(chatLog);
-  root.addChild(statusContainer);
-  root.addChild(footer);
-  root.addChild(editor);
+  for (const component of [header, chatLog, statusContainer, footer, questionStatus, editor]) {
+    root.addChild(component);
+  }
 
-  const resolveDynamicSlashCommandsKey = () => currentAgentId;
-
+  let autocompleteFdPath: string | undefined;
   const applyAutocompleteProvider = () => {
-    const dynamicKey = resolveDynamicSlashCommandsKey();
+    const slashCommands = getSlashCommands({
+      cfg: config,
+      local: isLocalMode,
+      provider: state.sessionInfo.modelProvider,
+      model: state.sessionInfo.model,
+      agentRuntime: state.sessionInfo.agentRuntime?.id,
+      thinkingLevels: state.sessionInfo.thinkingLevels,
+      dynamicCommands: dynamicSlashCommandsKey === state.currentAgentId ? dynamicSlashCommands : [],
+    });
+    editor.shouldSubmitAutocomplete = (text) =>
+      shouldSubmitExactArgumentCompletion(text, slashCommands);
     editor.setAutocompleteProvider(
-      new CombinedAutocompleteProvider(
-        getSlashCommands({
-          cfg: config,
-          local: isLocalMode,
-          provider: sessionInfo.modelProvider,
-          model: sessionInfo.model,
-          thinkingLevels: sessionInfo.thinkingLevels,
-          dynamicCommands: dynamicSlashCommandsKey === dynamicKey ? dynamicSlashCommands : [],
-        }),
-        resolveUsableCwd(),
-      ),
+      createTuiAutocompleteProvider(slashCommands, resolveUsableCwd(), autocompleteFdPath),
     );
   };
 
+  const autocompleteReady = import("../agents/utils/tools-manager.js")
+    .then(({ ensureTool }) => ensureTool("fd"))
+    .then((fdPath) => {
+      if (fdPath && !exitRequested) {
+        autocompleteFdPath = fdPath;
+        applyAutocompleteProvider();
+      }
+    })
+    .catch(() => undefined);
+
   const clearDynamicSlashCommandsRefreshTimer = () => {
-    if (!dynamicSlashCommandsRefreshTimer) {
-      return;
-    }
-    clearTimeout(dynamicSlashCommandsRefreshTimer);
+    clearTimeout(dynamicSlashCommandsRefreshTimer ?? undefined);
     dynamicSlashCommandsRefreshTimer = null;
   };
 
   const refreshDynamicSlashCommands = () => {
     clearDynamicSlashCommandsRefreshTimer();
-    const key = resolveDynamicSlashCommandsKey();
+    const key = state.currentAgentId;
     if (
-      !dynamicSlashCommandsReady ||
-      !isConnected ||
+      exitRequested ||
+      !state.isConnected ||
       !client.listCommands ||
       dynamicSlashCommandsKey === key ||
       dynamicSlashCommandsInFlightKey === key
@@ -850,18 +705,14 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     }
     dynamicSlashCommandsInFlightKey = key;
     const requestId = ++dynamicSlashCommandsRequestId;
-    const agentId = currentAgentId;
     void client
       .listCommands({
-        agentId,
+        agentId: key,
         scope: "text",
         includeArgs: false,
       })
       .then((commands) => {
-        if (
-          requestId !== dynamicSlashCommandsRequestId ||
-          key !== resolveDynamicSlashCommandsKey()
-        ) {
+        if (requestId !== dynamicSlashCommandsRequestId || key !== state.currentAgentId) {
           return;
         }
         dynamicSlashCommands = commands;
@@ -878,9 +729,9 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
 
   const scheduleDynamicSlashCommandsRefresh = () => {
     if (
-      !dynamicSlashCommandsReady ||
+      !state.isConnected ||
       dynamicSlashCommandsRefreshTimer ||
-      dynamicSlashCommandsKey === resolveDynamicSlashCommandsKey()
+      dynamicSlashCommandsKey === state.currentAgentId
     ) {
       return;
     }
@@ -897,11 +748,7 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
   tui.setFocus(editor);
 
   const formatSessionKey = (key: string) => {
-    if (key === "global" || key === "unknown") {
-      return key;
-    }
-    const parsed = parseAgentSessionKey(key);
-    return parsed?.rest ?? key;
+    return parseAgentSessionKey(key)?.rest ?? key;
   };
 
   const formatAgentLabel = (id: string) => {
@@ -909,91 +756,86 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     return name ? `${id} (${name})` : id;
   };
 
-  const resolveSessionKey = (raw?: string) => {
-    return resolveTuiSessionKey({
+  const resolveSessionSelection = (raw?: string, agentId = state.currentAgentId) => {
+    return resolveTuiSessionSelection({
       raw,
-      sessionScope,
-      currentAgentId,
-      sessionMainKey,
+      cfg: config,
+      sessionScope: state.sessionScope,
+      currentAgentId: agentId,
+      sessionMainKey: state.sessionMainKey,
     });
   };
 
-  currentSessionKey = resolveSessionKey(initialSessionInput);
+  currentSessionKey = resolveSessionSelection(initialSessionInput).key;
 
-  const buildLastSessionScopeKeyFor = (sessionKey = currentSessionKey) => {
+  const buildLastSessionScopeKeyFor = (sessionKey = state.currentSessionKey) => {
     const parsed = parseAgentSessionKey(sessionKey);
     return buildTuiLastSessionScopeKey({
       connectionUrl: client.connection.url,
-      agentId: parsed?.agentId ?? currentAgentId,
-      sessionScope,
+      agentId: parsed?.agentId ?? state.currentAgentId,
+      sessionScope: state.sessionScope,
     });
   };
 
-  const rememberCurrentSessionKey = (sessionKey: string) => {
-    const trimmed = sessionKey.trim();
-    if (!trimmed || trimmed === "unknown") {
-      return;
-    }
-    void writeTuiLastSessionKey({
-      scopeKey: buildLastSessionScopeKeyFor(trimmed),
-      sessionKey: trimmed,
-    }).catch(() => undefined);
-  };
+  const sessionMemory = createRememberSessionKeyWriter({
+    buildScopeKey: buildLastSessionScopeKeyFor,
+    reportFailure: (message) => {
+      if (exitRequested) {
+        process.stderr.write(`session memory write failed: ${message}\n`);
+      } else {
+        chatLog.addSystem(`session memory write failed: ${message}`);
+        tui.requestRender();
+      }
+    },
+    write: writeTuiLastSessionKey,
+  });
 
-  const restoreRememberedSession = async () => {
-    if (initialSessionInput || rememberedSessionApplied) {
-      return;
-    }
-    rememberedSessionApplied = true;
-    const remembered = await readTuiLastSessionKey({
-      scopeKey: buildLastSessionScopeKeyFor(),
-    });
-    const rememberedKey = remembered ? resolveSessionKey(remembered) : null;
-    if (!rememberedKey || rememberedKey === currentSessionKey) {
-      return;
-    }
-    const rememberedAgent = parseAgentSessionKey(rememberedKey)?.agentId;
-    if (rememberedAgent && normalizeAgentId(rememberedAgent) !== currentAgentId) {
-      return;
-    }
-    const sessions = await client
-      .listSessions({
-        limit: TUI_SESSION_LOOKUP_LIMIT,
-        search: rememberedKey,
-        includeGlobal: false,
-        includeUnknown: false,
-        agentId: currentAgentId,
-      })
-      .catch(() => null);
-    if (!sessions) {
-      return;
-    }
-    const restored = resolveRememberedTuiSessionKey({
-      rememberedKey,
-      currentAgentId,
-      sessions: sessions.sessions,
-    });
-    if (!restored || restored === currentSessionKey) {
-      return;
-    }
-    currentSessionKey = restored;
-    updateHeader();
-    updateFooter();
-  };
+  const sessionRestore = createTuiLastSessionRestore({
+    explicitSession: Boolean(initialSessionInput),
+    state,
+    buildScopeKey: buildLastSessionScopeKeyFor,
+    resolveSelection: resolveSessionSelection,
+    describeSession: (params) => client.describeSession(params),
+    ownsConnection: isCurrentConnection,
+  });
 
-  const updateHeader = () => {
-    const sessionLabel = formatSessionKey(currentSessionKey);
-    const agentLabel = formatAgentLabel(currentAgentId);
+  let visibleEditorKey: string | undefined;
+  const updateHeaderAndEditor = (resolvedAlias = false) => {
+    const displayedSession = sessionRestore.provisionalSessionKey ?? state.currentSessionKey;
+    const nextKey = editorKey(state.currentAgentId, displayedSession);
+    if (visibleEditorKey && visibleEditorKey !== nextKey) {
+      submitBurst.flush();
+      const nextEditor = sessionEditors.get(nextKey);
+      if (resolvedAlias) {
+        if (nextEditor) {
+          const draft = editor.getExpandedText();
+          if (draft) {
+            nextEditor.insertTextAtCursor(`${nextEditor.getExpandedText() ? "\n" : ""}${draft}`);
+          }
+          showEditor(nextEditor);
+        }
+      } else {
+        if (!sessionEditors.has(visibleEditorKey)) {
+          sessionEditors.set(visibleEditorKey, editor);
+        }
+        showEditor(nextEditor ?? new CustomEditor(tui, editorTheme));
+      }
+      sessionEditors.delete(nextKey);
+    }
+    visibleEditorKey = nextKey;
+    const sessionLabel = formatSessionKey(displayedSession);
+    const agentLabel = formatAgentLabel(state.currentAgentId);
     const title = opts.title ?? "openclaw tui";
-    header.setText(
-      theme.header(
-        `${title} - ${client.connection.url} - agent ${agentLabel} - session ${sessionLabel}`,
-      ),
-    );
+    const text = `${title} - ${client.connection.url} - agent ${agentLabel} - session ${sessionLabel}`;
+    header.setText(theme.header(sanitizeRenderableLine(text)));
   };
 
-  let statusText: Text | null = null;
-  let statusLoader: Loader | null = null;
+  const statusText = new Text("", 1, 0);
+  statusContainer.addChild(statusText);
+  let statusLoader: Loader | undefined;
+  let statusTimer: NodeJS.Timeout | undefined;
+  let statusStartedAt = 0;
+  let lastActivityStatus = state.activityStatus;
 
   const formatElapsed = (startMs: number) => {
     const totalSeconds = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
@@ -1005,294 +847,239 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     return `${minutes}m ${seconds}s`;
   };
 
-  const ensureStatusText = () => {
-    if (statusText) {
-      return;
-    }
-    statusContainer.clear();
-    statusLoader?.stop();
-    statusLoader = null;
-    statusText = new Text("", 1, 0);
-    statusContainer.addChild(statusText);
-  };
-
-  const ensureStatusLoader = () => {
-    if (statusLoader) {
-      return;
-    }
-    statusContainer.clear();
-    statusText = null;
-    statusLoader = new Loader(
-      tui,
-      (spinner) => theme.accent(spinner),
-      (text) => theme.bold(theme.accentSoft(text)),
-      "",
-    );
-    statusContainer.addChild(statusLoader);
-  };
-
   let waitingTick = 0;
-  let waitingTimer: NodeJS.Timeout | null = null;
-  let waitingPhrase: string | null = null;
+  let waitingPhrases: string[] | undefined;
 
   const updateBusyStatusMessage = () => {
-    if (!statusLoader || !statusStartedAt) {
-      return;
-    }
     const elapsed = formatElapsed(statusStartedAt);
-
-    if (activityStatus === "waiting") {
-      waitingTick++;
-      statusLoader.setMessage(
-        buildWaitingStatusMessage({
-          theme,
-          tick: waitingTick,
-          elapsed,
-          connectionStatus,
-          phrases: waitingPhrase ? [waitingPhrase] : undefined,
-        }),
-      );
-      return;
-    }
-
-    statusLoader.setMessage(`${activityStatus} • ${elapsed} | ${connectionStatus}`);
+    statusLoader?.setMessage(
+      waitingPhrases
+        ? buildWaitingStatusMessage({
+            theme,
+            tick: ++waitingTick,
+            elapsed,
+            connectionStatus: state.connectionStatus,
+            phrases: waitingPhrases,
+          })
+        : `${state.activityStatus} • ${elapsed} | ${state.connectionStatus}`,
+    );
   };
 
-  const startStatusTimer = () => {
-    if (statusTimer) {
-      return;
-    }
-    statusTimer = setInterval(() => {
-      if (!isTuiBusyActivityStatus(activityStatus)) {
-        return;
-      }
-      updateBusyStatusMessage();
-    }, 1000);
-  };
-
-  const stopStatusTimer = () => {
-    if (!statusTimer) {
-      return;
-    }
+  const stopStatusLoader = () => {
     clearInterval(statusTimer);
-    statusTimer = null;
+    statusTimer = undefined;
+    statusLoader?.stop();
+    statusLoader = undefined;
   };
 
   const stopStatusTimeout = () => {
-    if (!statusTimeout) {
-      return;
-    }
-    clearTimeout(statusTimeout);
-    statusTimeout = null;
+    clearTimeout(state.statusTimeout ?? undefined);
+    state.statusTimeout = null;
   };
 
-  const startWaitingTimer = () => {
-    if (waitingTimer) {
-      return;
-    }
-
-    // Pick a phrase once per waiting session.
-    if (!waitingPhrase) {
-      const idx = Math.floor(Math.random() * defaultWaitingPhrases.length);
-      waitingPhrase = defaultWaitingPhrases[idx] ?? defaultWaitingPhrases[0] ?? "waiting";
-    }
-
-    waitingTick = 0;
-
-    waitingTimer = setInterval(() => {
-      if (activityStatus !== "waiting") {
-        return;
-      }
-      updateBusyStatusMessage();
-    }, 120);
+  const disposeStatus = () => {
+    stopStatusLoader();
+    stopStatusTimeout();
+    clearDynamicSlashCommandsRefreshTimer();
+    dynamicSlashCommandsRequestId += 1;
   };
 
-  const stopWaitingTimer = () => {
-    if (!waitingTimer) {
+  const renderStatus = (runOutcome?: TuiRunOutcome) => {
+    if (exitRequested) {
       return;
     }
-    clearInterval(waitingTimer);
-    waitingTimer = null;
-    waitingPhrase = null;
-  };
-
-  const renderStatus = () => {
-    const isBusy = isTuiBusyActivityStatus(activityStatus);
-    if (isBusy) {
-      if (!statusStartedAt || lastActivityStatus !== activityStatus) {
+    programStatus.update({
+      activityStatus: state.activityStatus,
+      isConnected: state.isConnected,
+      runOutcome,
+    });
+    if (isTuiBusyActivityStatus(state.activityStatus)) {
+      if (lastActivityStatus !== state.activityStatus) {
         statusStartedAt = Date.now();
       }
-      ensureStatusLoader();
-      if (activityStatus === "waiting") {
-        stopStatusTimer();
-        startWaitingTimer();
-      } else {
-        stopWaitingTimer();
-        startStatusTimer();
+      if (!statusLoader) {
+        statusContainer.clear();
+        statusLoader = new Loader(
+          tui,
+          (spinner) => theme.accent(spinner),
+          (text) => theme.bold(theme.accentSoft(text)),
+          "",
+        );
+        statusContainer.addChild(statusLoader);
+      }
+      const waiting = state.activityStatus === "waiting";
+      if (!statusTimer || waiting !== Boolean(waitingPhrases)) {
+        clearInterval(statusTimer);
+        waitingPhrases = undefined;
+        if (waiting) {
+          const index = Math.floor(Math.random() * defaultWaitingPhrases.length);
+          waitingPhrases = defaultWaitingPhrases.slice(index, index + 1);
+          waitingTick = 0;
+        }
+        statusTimer = setInterval(updateBusyStatusMessage, waiting ? 120 : 1000);
       }
       updateBusyStatusMessage();
     } else {
-      statusStartedAt = null;
-      stopStatusTimer();
-      stopWaitingTimer();
-      statusLoader?.stop();
-      statusLoader = null;
-      ensureStatusText();
-      const text = activityStatus ? `${connectionStatus} | ${activityStatus}` : connectionStatus;
-      statusText?.setText(theme.dim(text));
+      if (statusLoader) {
+        stopStatusLoader();
+        statusContainer.clear();
+        statusContainer.addChild(statusText);
+      }
+      const text = state.activityStatus
+        ? `${state.connectionStatus} | ${state.activityStatus}`
+        : state.connectionStatus;
+      statusText.setText(theme.dim(text));
     }
-    lastActivityStatus = activityStatus;
+    lastActivityStatus = state.activityStatus;
   };
 
   const setConnectionStatus = (text: string, ttlMs?: number) => {
-    connectionStatus = text;
+    state.connectionStatus = sanitizeRenderableLine(text);
     renderStatus();
-    if (statusTimeout) {
-      stopStatusTimeout();
-    }
-    if (ttlMs && ttlMs > 0) {
-      statusTimeout = setTimeout(() => {
-        connectionStatus = isConnected
-          ? isLocalMode
-            ? "local ready"
-            : "connected"
-          : isLocalMode
-            ? "local stopped"
-            : "disconnected";
+    stopStatusTimeout();
+    if (!exitRequested && ttlMs) {
+      state.statusTimeout = setTimeout(() => {
+        state.connectionStatus = state.isConnected ? readyStatus : stoppedStatus;
         renderStatus();
       }, ttlMs);
     }
   };
 
-  const setActivityStatus = (text: string) => {
-    activityStatus = text;
-    renderStatus();
+  const setActivityStatus = (text: string, runOutcome?: TuiRunOutcome) => {
+    state.activityStatus = text;
+    renderStatus(runOutcome);
   };
 
   const withTuiSuspended = async <T>(work: () => Promise<T>): Promise<T> => {
     await drainAndStopTuiSafely(tui);
-    if (isLocalMode) {
-      setConsoleSubsystemFilter(previousConsoleSubsystemFilter);
-    }
+    setConsoleSubsystemFilter(previousConsoleSubsystemFilter);
     try {
       return await work();
     } finally {
-      if (isLocalMode) {
+      if (!exitRequested) {
         setConsoleSubsystemFilter(["__openclaw_tui_quiet__"]);
+        tui.start();
+        tui.setFocus(editor);
+        updateHeaderAndEditor();
+        updateFooter();
+        tui.requestRender(true);
       }
-      tui.start();
-      tui.setFocus(editor);
-      updateHeader();
-      updateFooter();
-      tui.requestRender(true);
     }
   };
 
   const runAuthFlow = isLocalMode
-    ? async (params: { provider?: string }) =>
-        await withTuiSuspended(
-          async () =>
-            await new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(
-              (resolve, reject) => {
-                const provider = params.provider?.trim() || undefined;
+    ? (params: { provider?: string }) => {
+        authAbort.signal.throwIfAborted();
+        if (authCompletion) {
+          throw new Error("TUI auth flow is already running");
+        }
+        const run = withTuiSuspended(async () => {
+          const provider = params.provider?.trim() || undefined;
 
-                // Codex owns its auth store; delegate when the CLI is available.
-                const codexBin =
-                  provider === OPENAI_CODEX_PROVIDER ||
-                  (!provider && sessionInfo.modelProvider === OPENAI_CODEX_PROVIDER)
-                    ? resolveCodexCliBin()
-                    : null;
+          const codexBin = provider === OPENAI_CODEX_PROVIDER ? await resolveCodexCliBin() : null;
 
-                let command: string;
-                let args: string[];
-                if (codexBin) {
-                  command = codexBin;
-                  args = ["login"];
-                } else {
-                  ({ command, args } = resolveLocalAuthCliInvocation());
-                  if (provider) {
-                    args.push("--provider", provider);
-                  }
-                }
+          if (!codexBin) {
+            return await runLocalProviderLogin(provider, authAbort.signal);
+          }
 
-                const invocation = resolveLocalAuthSpawnInvocation({ command, args });
-                const child = spawn(invocation.command, invocation.args, {
-                  cwd: resolveLocalAuthSpawnCwd({ args, defaultCwd: resolveUsableCwd() }),
-                  env: process.env,
-                  stdio: "inherit",
-                  ...invocation.options,
-                });
-                child.once("error", reject);
-                child.once("exit", (exitCode, signal) => {
-                  resolve({ exitCode, signal });
-                });
-              },
-            ),
-        )
+          const command = codexBin;
+          const args = ["login"];
+          const invocation = resolveLocalAuthSpawnInvocation({ command, args });
+          const commandArgv = formatTuiAuthCommandArgv(command, args);
+          tuiAuthLog.info(`auth child spawn: argv=${commandArgv}`);
+          try {
+            const result = await authChild.spawnAndWait(() =>
+              spawn(invocation.command, invocation.args, {
+                cwd: resolveUsableCwd(),
+                env: process.env,
+                stdio: "inherit",
+                ...invocation.options,
+              }),
+            );
+            const outcome = `argv=${commandArgv} exitCode=${String(result.exitCode)} signal=${String(result.signal)}`;
+            if (result.exitCode === 0 && !result.signal) {
+              tuiAuthLog.info(`auth child finished: ${outcome}`);
+            } else {
+              tuiAuthLog.error(`auth child failed: ${outcome}`);
+            }
+            return { ...result, commandArgv };
+          } catch (error) {
+            tuiAuthLog.error(
+              `auth child failed to start: argv=${commandArgv} error=${formatTuiErrorMessage(error)}`,
+            );
+            throw error;
+          }
+        });
+        authCompletion = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        return run.finally(() => {
+          authCompletion = undefined;
+        });
+      }
     : undefined;
 
   const updateFooter = () => {
-    const sessionKeyLabel = formatSessionKey(currentSessionKey);
-    const sessionLabel = sessionInfo.displayName
-      ? `${sessionKeyLabel} (${sessionInfo.displayName})`
+    const sessionKeyLabel = formatSessionKey(
+      sessionRestore.provisionalSessionKey ?? state.currentSessionKey,
+    );
+    const sessionLabel = state.sessionInfo.displayName
+      ? `${sessionKeyLabel} (${state.sessionInfo.displayName})`
       : sessionKeyLabel;
-    const agentLabel = formatAgentLabel(currentAgentId);
-    const modelLabel = sessionInfo.model
-      ? sessionInfo.modelProvider
-        ? `${sessionInfo.modelProvider}/${sessionInfo.model}`
-        : sessionInfo.model
-      : "unknown";
-    const tokens = formatTokens(sessionInfo.totalTokens ?? null, sessionInfo.contextTokens ?? null);
-    const think = sessionInfo.thinkingLevel ?? "off";
-    const fastLabel =
-      sessionInfo.fastMode === "auto" ? "fast:auto" : sessionInfo.fastMode === true ? "fast" : null;
-    const verbose = sessionInfo.verboseLevel ?? "off";
-    const reasoning = sessionInfo.reasoningLevel ?? "off";
-    const reasoningLabel =
-      reasoning === "on" ? "reasoning" : reasoning === "stream" ? "reasoning:stream" : null;
-    const hostLabel = resolveTuiFooterHostLabel({ config, connectionUrl: client.connection.url });
-    const footerParts = [
-      hostLabel,
-      `agent ${agentLabel}`,
-      `session ${sessionLabel}`,
-      modelLabel,
-      formatGoalFooter(sessionInfo.goal),
-      think !== "off" ? `think ${think}` : null,
-      fastLabel,
-      verbose !== "off" ? `verbose ${verbose}` : null,
-      reasoningLabel,
-      tokens,
-    ].filter(Boolean);
-    footer.setText(theme.dim(footerParts.join(" | ")));
+    const agentLabel = formatAgentLabel(state.currentAgentId);
+    footer.setText(
+      theme.dim(
+        formatTuiFooter({
+          agentLabel,
+          sessionLabel,
+          sessionInfo: state.sessionInfo,
+          thinkingLevel: thinkingLevelOverride ?? state.sessionInfo.thinkingLevel,
+          deliver: deliverDefault,
+        }),
+      ),
+    );
   };
 
-  const { openOverlay, closeOverlay } = createOverlayHandlers(tui, editor);
-  const pluginApprovals = createTuiPluginApprovalController({
+  const { openOverlay, closeOverlay } = createOverlayHandlers(tui, () => editor);
+  const promptContext = {
     client,
     chatLog,
-    getAgentId: () => currentAgentId,
-    getSessionKey: () => currentSessionKey,
+    getAgentId: () => state.currentAgentId,
+    getSessionKey: () => state.currentSessionKey,
     openOverlay,
     closeOverlay,
     requestRender: () => tui.requestRender(),
+  };
+  const questions = createTuiQuestionController({
+    ...promptContext,
+    onPendingChange: (text) => questionStatus.setText(theme.accent(text)),
   });
+  const reportQuestionRefreshError = () => {
+    chatLog.addSystem("question refresh failed; reconnect or use /question to retry");
+    tui.requestRender();
+  };
+  const refreshQuestions = () => questions.refresh().catch(reportQuestionRefreshError);
+  const pluginApprovals = createTuiPluginApprovalController(promptContext);
   const btw = {
-    showResult: (params: { question: string; text: string; isError?: boolean }) => {
-      chatLog.showBtw(params);
-    },
-    clear: () => {
-      chatLog.dismissBtw();
-    },
+    showResult: chatLog.showBtw.bind(chatLog),
+    clear: chatLog.dismissBtw.bind(chatLog),
   };
 
-  const initialSessionAgentId = (() => {
-    if (!initialSessionInput) {
-      return null;
+  function showEditor(next: CustomEditor) {
+    if (editor === next) {
+      return;
     }
-    const parsed = parseAgentSessionKey(initialSessionInput);
-    return parsed ? normalizeAgentId(parsed.agentId) : null;
-  })();
+    root.removeChild(editor);
+    editor = next;
+    bindEditor();
+    root.addChild(editor);
+    if (!tui.hasOverlay()) {
+      tui.setFocus(editor);
+    }
+  }
 
+  const initialSessionAgentId = initialSessionInput ? state.currentAgentId : null;
   const sessionActions = createSessionActions({
     client,
     chatLog,
@@ -1303,34 +1090,94 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     agentNames,
     initialSessionInput,
     initialSessionAgentId,
-    resolveSessionKey,
-    updateHeader,
+    resolveSessionSelection,
+    updateHeader: updateHeaderAndEditor,
     updateFooter,
     updateAutocompleteProvider,
     setActivityStatus,
-    clearLocalRunIds,
-    rememberSessionKey: rememberCurrentSessionKey,
+    invalidateRunOwnership: invalidateSessionRunOwnership,
+    clearLocalRunIds: localRunIds.clear,
+    rememberSessionKey: (sessionKey) =>
+      sessionRestore.pending ? undefined : sessionMemory.remember(sessionKey),
+    flushEditorSubmit: () => submitBurst.flush(),
+    onSessionSelection: () => {
+      sessionRestore.supersede();
+      updateHeaderAndEditor();
+      updateFooter();
+      tui.requestRender();
+    },
   });
   const {
     refreshAgents,
     refreshSessionInfo,
+    applySessionEventRow,
     applySessionInfoFromPatch,
     applySessionMutationResult,
-    loadHistory,
+    loadHistory: loadHistorySnapshot,
     setSession,
     abortActive,
   } = sessionActions;
+  const loadHistory = async (reason?: "reconnect" | "toggle-thinking") => {
+    const activeRunAtStart = state.activeChatRunId;
+    const reconcileMembership = captureHistoryRunMembership();
+    const result = await loadHistorySnapshot({
+      preserveBtw: reason !== undefined,
+    });
+    if (result.loaded) {
+      reconcileMembership(result.activeRunIds);
+      const recoveredRunId =
+        result.runOutcome.state === "active" ? result.runOutcome.runId : activeRunAtStart;
+      if (reason === "reconnect" && recoveredRunId && recoveredRunId === state.activeChatRunId) {
+        reconnectStreamingWatchdog(result.runOutcome);
+      }
+      restoreConnectionNotices();
+      tui.requestRender();
+    }
+    return result;
+  };
+  const taskSuggestions = createTuiTaskSuggestionController({
+    ...promptContext,
+    onAccepted: setSession,
+  });
+  const promptControllers = [pluginApprovals, questions, taskSuggestions];
+  const refreshPendingPrompts = async (ownsConnection: () => boolean = () => true) => {
+    for (const [label, controller] of [
+      ["plugin approval", pluginApprovals],
+      ["task suggestion", taskSuggestions],
+    ] as const) {
+      try {
+        await controller.refresh();
+      } catch (err) {
+        if (!ownsConnection()) {
+          return;
+        }
+        chatLog.addSystem(`${label} refresh failed: ${formatTuiErrorMessage(err)}`);
+      }
+      if (!ownsConnection()) {
+        return;
+      }
+    }
+  };
+  function notifySessionChanged() {
+    pluginApprovals.sessionChanged();
+    void questions.sessionChanged().catch(reportQuestionRefreshError);
+    taskSuggestions.sessionChanged();
+  }
 
   const {
     handleChatEvent,
     handleAgentEvent,
     handleBtwEvent,
     handleSessionsChangedEvent,
+    handleSessionMessageEvent,
     pauseStreamingWatchdog,
     reconnectStreamingWatchdog,
     consumeCompletedRunForPendingSend,
     isRunObserved,
+    captureHistoryRunMembership,
+    reconcileHistoryAfterGap,
     flushPendingHistoryRefreshIfIdle,
+    dispose: disposeEventHandlers,
   } = createEventHandlers({
     chatLog,
     btw,
@@ -1338,207 +1185,233 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     state,
     localMode: isLocalMode,
     setActivityStatus,
+    updateFooter,
     refreshSessionInfo,
+    applySessionEventRow,
     loadHistory,
-    noteLocalRunId,
-    isLocalRunId,
-    forgetLocalRunId,
-    clearLocalRunIds,
-    isLocalBtwRunId,
-    forgetLocalBtwRunId,
-    clearLocalBtwRunIds,
+    noteLocalRunId: localRunIds.note,
+    isLocalRunId: localRunIds.has,
+    forgetLocalRunId: localRunIds.forget,
+    clearLocalRunIds: localRunIds.clear,
+    isLocalBtwRunId: localBtwRunIds.has,
+    forgetLocalBtwRunId: localBtwRunIds.forget,
+    clearLocalBtwRunIds: localBtwRunIds.clear,
   });
-
-  const deferredFinish = createDeferredTuiFinish();
-  const forceExit = () => {
-    try {
-      process.stderr.write("openclaw tui forcing exit\n");
-    } catch {
-      // Best effort only; force exit must not depend on stderr.
-    }
-    process.exit(130);
-  };
-  const requestExit = (result?: Partial<TuiResult>) => {
-    if (exitRequested) {
-      forceExit();
-      return;
-    }
-    exitRequested = true;
-    exitResult = {
-      exitReason: result?.exitReason ?? "exit",
-      ...(result?.crestodianMessage ? { crestodianMessage: result.crestodianMessage } : {}),
-    };
-    pluginApprovals?.dispose();
-    const hardExitTimer = setTimeout(
-      forceExit,
-      resolveTuiShutdownHardExitMs({ localMode: isLocalMode }),
-    );
-    hardExitTimer.unref?.();
-    void Promise.resolve()
-      .then(() => client.stop())
-      .then(() => drainAndStopTuiSafely(tui))
-      .finally(() => {
-        clearTimeout(hardExitTimer);
-        stopStatusTimeout();
-      })
-      .catch((err: unknown) => {
-        if (!isTuiTerminalLossError(err)) {
-          try {
-            process.stderr.write(`openclaw tui shutdown failed: ${String(err)}\n`);
-          } catch {
-            // Best effort only; exit must still complete.
-          }
-        }
-      })
-      .finally(() => {
-        deferredFinish.requestFinish();
-      });
-  };
-  const exitAwareClient = client as TuiBackend & {
-    setRequestExitHandler?: (handler: () => void) => void;
-  };
-  exitAwareClient.setRequestExitHandler?.(() => requestExit());
-
-  const { handleCommand, sendMessage, openModelSelector, openAgentSelector, openSessionSelector } =
-    createCommandHandlers({
-      client,
-      chatLog,
-      tui,
-      opts: { ...opts, local: isLocalMode },
-      state,
-      deliverDefault,
-      openOverlay,
-      closeOverlay,
-      refreshSessionInfo,
-      applySessionInfoFromPatch,
-      applySessionMutationResult,
-      loadHistory,
-      setSession,
-      refreshAgents,
-      abortActive,
-      setActivityStatus,
-      formatSessionKey,
-      noteLocalRunId,
-      noteLocalBtwRunId,
-      forgetLocalRunId,
-      forgetLocalBtwRunId,
-      consumeCompletedRunForPendingSend,
-      isRunObserved,
-      flushPendingHistoryRefreshIfIdle,
-      runAuthFlow,
-      requestExit,
-    });
-
-  const { runLocalShellLine } = createLocalShellRunner({
+  const localCli = createTuiLocalCliRunner();
+  const localShell = createLocalShellRunner({
     chatLog,
     tui,
     openOverlay,
     closeOverlay,
   });
-  updateAutocompleteProvider();
-  const canSubmitChatMessage = (message: string) =>
-    canSubmitTuiChatMessage({
-      activeChatRunId: state.activeChatRunId,
-      pendingChatRunId: state.pendingChatRunId,
-      pendingOptimisticUserMessage: state.pendingOptimisticUserMessage,
-      message,
+  function invalidateSessionRunOwnership() {
+    disposeEventHandlers();
+    state.activeChatRunId = null;
+    setActivityStatus("idle");
+  }
+
+  const deferredFinish = createDeferredTuiFinish();
+  let shutdownError: Error | undefined;
+  const requestExit = (result?: Partial<TuiResult>) => {
+    if (exitRequested) {
+      return;
+    }
+    exitRequested = true;
+    authAbort.abort();
+    const sessionMemoryClosed = sessionMemory.close();
+    const authChildClosed = authChild.close();
+    submitBurst.dispose();
+    connectionGeneration += 1;
+    exitResult = {
+      exitReason: result?.exitReason ?? "exit",
+      ...(result?.systemAgentMessage ? { systemAgentMessage: result.systemAgentMessage } : {}),
+    };
+    disposeEventHandlers();
+    promptControllers.forEach((controller) => controller.dispose());
+    chatLog.dispose();
+    void beginTuiShutdown({
+      stopCommandScopes: async () => {
+        const results = await Promise.allSettled([
+          localShell.shutdown(),
+          localCli.shutdown(),
+          sessionMemoryClosed,
+          authChildClosed,
+          authCompletion,
+          autocompleteReady,
+        ]);
+        throwSettledAggregate(results, "TUI command cleanup failed");
+      },
+      stopClient: () => client.stop(),
+      stopTui: () => drainAndStopTuiSafely(tui),
+      disposeStatus,
+      requestFinish: deferredFinish.requestFinish,
+      onError: (err) => {
+        if (!isTuiTerminalLossError(err)) {
+          shutdownError = toErrorObject(err, "TUI shutdown failed");
+          try {
+            process.stderr.write(`openclaw tui shutdown failed: ${formatTuiErrorMessage(err)}\n`);
+          } catch {}
+        }
+      },
     });
-  const notifyBlockedChatSubmit = () => {
-    addBlockedChatSubmitNotice(chatLog);
-    tui.requestRender();
   };
+
+  const {
+    handleCommand,
+    sendMessage,
+    captureMessageAdmission,
+    resolveMessageAdmission,
+    reportBlockedMessageSubmit,
+    openModelSelector,
+    openAgentSelector,
+    openSessionSelector,
+  } = createCommandHandlers({
+    client,
+    chatLog,
+    tui,
+    opts: { ...opts, local: isLocalMode },
+    state,
+    deliverDefault,
+    openOverlay,
+    closeOverlay,
+    refreshSessionInfo,
+    applySessionInfoFromPatch,
+    applySessionMutationResult,
+    loadHistory,
+    setSession,
+    beginNewSessionDraft: () => {
+      const agent = currentAgentId;
+      const source = editorKey(agent, currentSessionKey);
+      const previous = editor;
+      const draft = new CustomEditor(tui, editorTheme);
+      sessionEditors.set(source, previous);
+      showEditor(draft);
+      applyAutocompleteProvider();
+      return (createdKey) => {
+        if (createdKey) {
+          sessionEditors.set(editorKey(agent, createdKey), draft);
+          return;
+        }
+        if (editor === draft) {
+          submitBurst.flush();
+          sessionEditors.delete(source);
+          showEditor(previous);
+        }
+        previous.insertTextAtCursor(draft.getExpandedText());
+      };
+    },
+    refreshAgents,
+    abortActive,
+    setActivityStatus,
+    noteLocalRunId: localRunIds.note,
+    noteLocalBtwRunId: localBtwRunIds.note,
+    forgetLocalRunId: localRunIds.forget,
+    forgetLocalBtwRunId: localBtwRunIds.forget,
+    consumeCompletedRunForPendingSend,
+    isRunObserved,
+    flushPendingHistoryRefreshIfIdle,
+    runAuthFlow,
+    localCli,
+    reopenQuestion: () => questions.reopen().catch(reportQuestionRefreshError),
+    requestExit,
+  });
+
+  updateAutocompleteProvider();
   const notifySubmitError = (action: TuiSubmitAction, error: unknown) => {
-    const message = sanitizeRenderableText(formatErrorMessage(error));
+    const message = formatTuiErrorMessage(error);
     chatLog.addSystem(`${action} submit failed: ${message}`);
     tui.requestRender();
   };
   const submitHandler = createEditorSubmitHandler({
-    editor,
+    get editor() {
+      return editor;
+    },
     handleCommand,
     sendMessage,
-    handleBangLine: runLocalShellLine,
+    handleBangLine: localShell.runLocalShellLine,
     onSubmitError: notifySubmitError,
-    canSubmitMessage: canSubmitChatMessage,
-    onBlockedMessageSubmit: notifyBlockedChatSubmit,
+    admitMessage: resolveMessageAdmission,
+    onBlockedMessageSubmit: reportBlockedMessageSubmit,
   });
-  editor.onSubmit = createSubmitBurstCoalescer({
+  const submitBurst = createSubmitBurstCoalescer({
     submit: submitHandler,
-    enabled: shouldEnableWindowsGitBashPasteFallback(),
+    captureSnapshot: captureMessageAdmission,
+    enabled: opts.submitBurstWindowMs !== undefined || shouldEnableWindowsGitBashPasteFallback(),
+    burstWindowMs: opts.submitBurstWindowMs,
+    onCapture: opts.onSubmitBurstCaptured,
   });
-
-  editor.onEscape = () => {
-    if (chatLog.hasVisibleBtw()) {
-      chatLog.dismissBtw();
-      tui.requestRender();
-      return;
-    }
-    void abortActive();
+  const exitAwareClient = client as TuiBackend & {
+    setRequestExitHandler?: (handler: () => void) => void;
   };
+  exitAwareClient.setRequestExitHandler?.(() => requestExit());
+
   const handleCtrlC = () => {
     const now = Date.now();
     const decision = resolveTuiCtrlCAction({
-      hasInput: editor.getText().trim().length > 0,
+      hasInput: editor.getText().length > 0,
       now,
-      lastCtrlCAt,
+      lastCtrlCAt: state.lastCtrlCAt,
       exitRequested,
-      wasDisconnected,
+      wasDisconnected: connectionLineage.wasDisconnected(),
     });
-    if (decision.action === "force-exit") {
-      forceExit();
+    if (decision.action === "closing") {
       return;
     }
-    lastCtrlCAt = decision.nextLastCtrlCAt;
-    if (decision.action === "clear") {
-      editor.setText("");
-      setActivityStatus("cleared input; press ctrl+c again to exit");
-      tui.requestRender();
-      return;
-    }
+    state.lastCtrlCAt = decision.nextLastCtrlCAt;
     if (decision.action === "exit") {
       requestExit();
       return;
     }
-    setActivityStatus("press ctrl+c again to exit");
+    if (decision.action === "clear") {
+      editor.setText("");
+      chatLog.addSystem("cleared input; press ctrl+c again to exit");
+    } else {
+      chatLog.addSystem("press ctrl+c again to exit");
+    }
     tui.requestRender();
-  };
-  editor.onCtrlC = () => {
-    handleCtrlC();
-  };
-  editor.onCtrlD = () => {
-    requestExit();
-  };
-  editor.onCtrlO = () => {
-    toolsExpanded = !toolsExpanded;
-    chatLog.setToolsExpanded(toolsExpanded);
-    // Ctrl+O is presentation-only; preserve busy activity so the status loader
-    // does not disappear before the run lifecycle ends.
-    setActivityStatus(
-      resolveTuiToolsToggleActivityStatus({
-        currentStatus: activityStatus,
-        toolsExpanded,
-      }),
-    );
-    tui.requestRender();
-  };
-  editor.onCtrlL = () => {
-    void openModelSelector();
-  };
-  editor.onCtrlG = () => {
-    void openAgentSelector();
-  };
-  editor.onCtrlP = () => {
-    void openSessionSelector();
-  };
-  editor.onCtrlT = () => {
-    showThinking = !showThinking;
-    void loadHistory();
   };
 
+  function bindEditor() {
+    editor.onSubmit = submitBurst;
+
+    editor.onEscape = () => {
+      if (chatLog.hasVisibleBtw()) {
+        chatLog.dismissBtw();
+        tui.requestRender();
+        return;
+      }
+      localCli.cancel();
+      void abortActive();
+    };
+    editor.onCtrlC = handleCtrlC;
+    editor.onCtrlD = requestExit;
+    editor.onCtrlO = () => {
+      state.toolsExpanded = !state.toolsExpanded;
+      chatLog.setToolsExpanded(state.toolsExpanded);
+      setActivityStatus(
+        resolveTuiToolsToggleActivityStatus({
+          currentStatus: state.activityStatus,
+          toolsExpanded: state.toolsExpanded,
+        }),
+      );
+      tui.requestRender();
+    };
+    editor.onCtrlL = openModelSelector;
+    editor.onCtrlG = () => {
+      void openAgentSelector();
+    };
+    editor.onCtrlP = () => {
+      void openSessionSelector();
+    };
+    editor.onCtrlT = () => {
+      state.showThinking = !state.showThinking;
+      void loadHistory("toggle-thinking");
+    };
+  }
+  bindEditor();
+
   tui.addInputListener((data) => {
-    if (!chatLog.hasVisibleBtw()) {
-      return undefined;
-    }
-    if (editor.getText().length > 0) {
+    if (tui.hasOverlay() || !chatLog.hasVisibleBtw() || editor.getText().length > 0) {
       return undefined;
     }
     if (matchesKey(data, "enter")) {
@@ -1549,159 +1422,208 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     return undefined;
   });
 
+  const eventHandlers = new Map([
+    ["chat", handleChatEvent],
+    ["chat.side_result", handleBtwEvent],
+    ["agent", handleAgentEvent],
+    ["sessions.changed", handleSessionsChangedEvent],
+    ["session.message", handleSessionMessageEvent],
+  ]);
   client.onEvent = (evt) => {
-    pluginApprovals?.handleEvent(evt.event, evt.payload);
-    if (evt.event === "chat") {
-      handleChatEvent(evt.payload);
+    if (exitRequested) {
+      return;
     }
-    if (evt.event === "chat.side_result") {
-      handleBtwEvent(evt.payload);
-    }
-    if (evt.event === "agent") {
-      handleAgentEvent(evt.payload);
-    }
-    if (evt.event === "sessions.changed") {
-      handleSessionsChangedEvent(evt.payload);
-    }
+    promptControllers.forEach((controller) => controller.handleEvent(evt.event, evt.payload));
+    eventHandlers.get(evt.event)?.(evt.payload);
   };
 
   client.onConnected = () => {
-    isConnected = true;
-    pairingHintShown = false;
-    const reconnected = wasDisconnected;
-    wasDisconnected = false;
-    if (reconnected) {
-      reconnectStreamingWatchdog();
+    if (exitRequested) {
+      return;
     }
-    setConnectionStatus(isLocalMode ? "local ready" : "connected");
-    // A reconnect may already have restored a live run's busy status. Only
-    // claim the status line when startup owns it, then release that exact state.
-    if (!isTuiBusyActivityStatus(activityStatus)) {
+    const connectedGeneration = ++connectionGeneration;
+    const isCurrent = () => isCurrentConnection(connectedGeneration);
+    const clearStartupActivity = () => {
+      if (state.activityStatus === "starting up") {
+        setActivityStatus("idle");
+      }
+    };
+    state.isConnected = false;
+    remediationShown = false;
+    setConnectionStatus("subscribing to session events");
+    if (!isTuiBusyActivityStatus(state.activityStatus)) {
       setActivityStatus("starting up");
     }
     void (async () => {
-      try {
-        await client.subscribeSessionEvents?.();
-      } catch (err) {
-        chatLog.addSystem(`session event subscribe failed: ${String(err)}`);
+      for (let attempt = 0; attempt < SESSION_SUBSCRIPTION_MAX_ATTEMPTS; attempt += 1) {
+        try {
+          await client.subscribeSessionEvents?.();
+          break;
+        } catch (err) {
+          if (!isCurrent()) {
+            return;
+          }
+          if (attempt + 1 === SESSION_SUBSCRIPTION_MAX_ATTEMPTS) {
+            chatLog.addSystem(`session event subscribe failed: ${formatTuiErrorMessage(err)}`);
+            clearStartupActivity();
+            setConnectionStatus("session event subscription failed");
+            tui.requestRender();
+            return;
+          }
+          await delay(SESSION_SUBSCRIPTION_RETRY_DELAY_MS * (attempt + 1));
+          if (!isCurrent()) {
+            return;
+          }
+        }
       }
-      await refreshAgents();
-      await restoreRememberedSession();
-      updateHeader();
-      updateAutocompleteProvider();
-      try {
-        await pluginApprovals?.refresh();
-      } catch (err) {
-        chatLog.addSystem(`plugin approval refresh failed: ${String(err)}`);
+      if (!isCurrent()) {
+        return;
       }
-      await loadHistory();
-      if (activityStatus === "starting up") {
-        setActivityStatus("idle");
+      const reconnected = connectionLineage.connect();
+      if (reconnected) {
+        reconnectStreamingWatchdog();
+      }
+      for (const initialize of [
+        refreshAgents,
+        () => sessionRestore.restore(connectedGeneration, sessionActions.applySessionSelection),
+        () => {
+          updateHeaderAndEditor();
+          updateFooter();
+          updateAutocompleteProvider();
+          return refreshQuestions();
+        },
+        () => refreshPendingPrompts(isCurrent),
+        () => loadHistory(reconnected ? "reconnect" : undefined),
+      ]) {
+        await initialize();
+        if (!isCurrent()) {
+          return;
+        }
+      }
+      state.isConnected = true;
+      clearStartupActivity();
+      if (reconnected) {
+        addConnectionNotice("gateway reconnected after transport loss");
       }
       setConnectionStatus(
         isLocalMode ? "local ready" : reconnected ? "gateway reconnected" : "gateway connected",
         4000,
       );
       tui.requestRender();
-      dynamicSlashCommandsReady = true;
       scheduleDynamicSlashCommandsRefresh();
-      if (!autoMessageSent && autoMessage) {
-        autoMessageSent = true;
-        await sendMessage(autoMessage);
+      if (!state.autoMessageSent && autoMessage && !sessionRestore.pending) {
+        state.autoMessageSent = true;
+        if (sessionRestore.missingAfterRetry) {
+          chatLog.addSystem(
+            "initial message not sent — remembered chat deleted; choose a chat and resend",
+          );
+        } else if (resolveMessageAdmission(autoMessage).status === "blocked") {
+          chatLog.addSystem("initial message not sent — retry it after the session is ready");
+        } else {
+          await sendMessage(autoMessage, opts.initialMessageTimeoutMs);
+          if (!isCurrent()) {
+            return;
+          }
+        }
       }
       updateFooter();
       tui.requestRender();
     })().catch((err: unknown) => {
-      chatLog.addSystem(`startup failed: ${String(err)}`);
-      if (activityStatus === "starting up") {
-        setActivityStatus("idle");
+      if (isCurrent()) {
+        chatLog.addSystem(`startup failed: ${formatTuiErrorMessage(err)}`);
+        clearStartupActivity();
+        setConnectionStatus("startup failed", 5000);
+        tui.requestRender();
       }
-      setConnectionStatus("startup failed", 5000);
-      tui.requestRender();
     });
   };
 
-  client.onDisconnected = (reason) => {
-    isConnected = false;
-    wasDisconnected = true;
-    historyLoaded = false;
+  const handleBackendDisconnected = (reason: string, details?: unknown) => {
+    if (exitRequested) {
+      return;
+    }
+    connectionGeneration += 1;
+    state.isConnected = false;
+    connectionLineage.disconnect();
+    for (const [runId, text] of retireTuiPrivateCommandDisplay(state)) {
+      chatLog.retireAssistantDisplay(runId, text);
+    }
+    state.historyLoaded = false;
     dynamicSlashCommands = [];
     dynamicSlashCommandsKey = null;
     dynamicSlashCommandsInFlightKey = null;
-    dynamicSlashCommandsReady = false;
     clearDynamicSlashCommandsRefreshTimer();
     dynamicSlashCommandsRequestId += 1;
     updateAutocompleteProvider();
     pauseStreamingWatchdog();
-    const disconnectState = isLocalMode
-      ? {
-          connectionStatus: `local runtime stopped${reason ? `: ${reason}` : ""}`,
-          activityStatus: "idle",
-          pairingHint: undefined,
-        }
-      : resolveGatewayDisconnectState(reason);
+    const disconnectState =
+      isLocalMode && reason !== "gateway starting"
+        ? {
+            connectionStatus: `local runtime stopped${reason ? `: ${reason}` : ""}`,
+            activityStatus: "idle",
+            remediation: undefined,
+          }
+        : resolveGatewayDisconnectState({ reason, details });
     setConnectionStatus(disconnectState.connectionStatus, 5000);
     setActivityStatus(disconnectState.activityStatus);
-    if (disconnectState.pairingHint && !pairingHintShown) {
-      pairingHintShown = true;
-      chatLog.addSystem(disconnectState.pairingHint);
+    if (disconnectState.remediation && !remediationShown) {
+      remediationShown = true;
+      chatLog.addSystem(disconnectState.remediation);
     }
     updateFooter();
     tui.requestRender();
   };
+  client.onConnectError = (error) => {
+    const details = "details" in error ? (error as { details?: unknown }).details : undefined;
+    handleBackendDisconnected(formatTuiErrorMessage(error), details);
+  };
+  client.onDisconnected = handleBackendDisconnected;
 
   client.onGap = (info) => {
+    if (exitRequested || !state.isConnected) {
+      return;
+    }
     setConnectionStatus(`event gap: expected ${info.expected}, got ${info.received}`, 5000);
-    void (async () => {
-      try {
-        await pluginApprovals?.refresh();
-      } catch (err) {
-        chatLog.addSystem(`plugin approval refresh failed: ${String(err)}`);
-      }
-    })();
+    addConnectionNotice(`gateway event gap: expected ${info.expected}, got ${info.received}`);
+    reconcileHistoryAfterGap();
+    void refreshQuestions();
+    void refreshPendingPrompts();
     tui.requestRender();
   };
 
-  updateHeader();
-  setConnectionStatus(isLocalMode ? "starting local runtime" : "connecting");
-  updateFooter();
-  const sigintHandler = () => {
-    handleCtrlC();
-  };
-  const sigtermHandler = () => {
-    requestExit();
-  };
-  const sighupHandler = () => {
-    requestExit();
-  };
-  process.on("SIGINT", sigintHandler);
-  process.on("SIGTERM", sigtermHandler);
-  process.on("SIGHUP", sighupHandler);
-  let cleanupTerminalLossHandler: (() => void) | null = installTuiTerminalLossExitHandler(() =>
-    requestExit(),
-  );
-  tui.start();
-  client.start();
-  await new Promise<void>((resolve) => {
-    const finish = () => {
-      pluginApprovals?.dispose();
-      if (isLocalMode) {
-        setConsoleSubsystemFilter(previousConsoleSubsystemFilter);
-      }
-      cleanupTerminalLossHandler?.();
-      cleanupTerminalLossHandler = null;
-      process.removeListener("SIGINT", sigintHandler);
-      process.removeListener("SIGTERM", sigtermHandler);
-      process.removeListener("SIGHUP", sighupHandler);
-      process.removeListener("exit", finish);
+  process.on("SIGINT", handleCtrlC);
+  process.on("SIGTERM", requestExit);
+  process.on("SIGHUP", requestExit);
+  const cleanupTerminalLossHandler = installTuiTerminalLossExitHandler(() => requestExit());
+  const finished = new Promise<void>((resolve) => {
+    deferredFinish.setFinish(() => {
+      disposeEventHandlers();
+      cleanupTerminalLossHandler();
+      process.off("SIGINT", handleCtrlC);
+      process.off("SIGTERM", requestExit);
+      process.off("SIGHUP", requestExit);
       deferredFinish.clearFinish();
       resolve();
-    };
-    process.once("exit", finish);
-    deferredFinish.setFinish(finish);
+    });
   });
-  if (opts.forceProcessExitOnReturn === true) {
-    scheduleProcessExitAfterTuiReturn();
+  try {
+    if (!exitRequested) {
+      await sessionRestore.preview();
+    }
+    if (!exitRequested) {
+      updateHeaderAndEditor();
+      setConnectionStatus(initialConnectionStatus);
+      updateFooter();
+      tui.start();
+      client.start();
+    }
+  } catch (error) {
+    shutdownError = toErrorObject(error, "TUI startup failed");
+    requestExit();
+  }
+  await finished;
+  if (shutdownError) {
+    throw shutdownError;
   }
   return exitResult;
 }

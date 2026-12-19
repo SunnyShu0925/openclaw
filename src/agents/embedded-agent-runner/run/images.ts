@@ -1,659 +1,762 @@
-/**
- * Detects, resolves, and loads prompt image references for model input.
- */
 import path from "node:path";
+import { assertNoWindowsNetworkPath, safeFileURLToPath } from "@openclaw/fs-safe/advanced";
+import { MAX_VIDEO_BYTES } from "@openclaw/media-core/constants";
+import { normalizeMimeType } from "@openclaw/media-core/mime";
+import { asNonArrayRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
-import { formatErrorMessage } from "../../../infra/errors.js";
-import { assertNoWindowsNetworkPath, safeFileURLToPath } from "../../../infra/local-file-access.js";
-import type { ImageContent } from "../../../llm/types.js";
+import type {
+  ModelInputContent,
+  ProviderContext,
+} from "../../../../packages/ai/src/provider-types.js";
+import type { Context, ImageContent, TextContent } from "../../../llm/types.js";
+import { DEFAULT_MEDIA_TOTAL_TIMEOUT_MS } from "../../../media/fetch.js";
+import { parseInboundMediaUri } from "../../../media/inbound-media-uri.js";
+import {
+  applyRunHydrationSuppression,
+  isImageMediaFact,
+  isVideoMediaFact,
+  normalizeMediaFacts,
+  readRuntimePromptMediaFacts,
+  readPersistedMediaFacts,
+  type MediaFact,
+} from "../../../media/media-facts.js";
 import { resolveMediaReferenceLocalPath } from "../../../media/media-reference.js";
 import type { PromptImageOrderEntry } from "../../../media/prompt-image-order.js";
-import { loadWebMedia } from "../../../media/web-media.js";
+import { finalizeRuntimePromptImages } from "../../../media/runtime-prompt-image-provenance.js";
+import {
+  readInboundImageDerivative,
+  writeInboundImageDerivative,
+} from "../../../media/store.image-derivatives.js";
+import { getMediaDir } from "../../../media/store.js";
+import { loadWebMediaRaw, type WebMediaResult } from "../../../media/web-media.js";
+import type { UserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.types.js";
 import { resolveUserPath } from "../../../utils.js";
-import type { ImageSanitizationLimits } from "../../image-sanitization.js";
+import {
+  DEFAULT_IMAGE_MAX_BYTES,
+  DEFAULT_IMAGE_MAX_DIMENSION_PX,
+} from "../../image-sanitization.js";
+import type { AgentMessage } from "../../runtime/index.js";
 import {
   createSandboxBridgeReadFile,
   resolveSandboxedBridgeMediaPath,
 } from "../../sandbox-media-paths.js";
 import type { SandboxFsBridge } from "../../sandbox/fs-bridge.js";
-import { sanitizeImageBlocks } from "../../tool-images.js";
+import {
+  type ImageOmissionReason,
+  MAX_IMAGE_INPUT_BYTES,
+  sanitizeImageBlocks,
+} from "../../tool-images.js";
+import { getAgentWorkspaceAccess } from "../../workspace-access.js";
 import { log } from "../logger.js";
+import {
+  mediaFactToImageRef,
+  isOpenClawCliImageCachePath,
+  resolveMediaFactLocalRef,
+  type MediaFileRef,
+  type MediaImageRef,
+} from "./images.media-refs.js";
+import { resolvePromptImageDecisions } from "./prompt-image-decisions.js";
+import {
+  type ImageFactIndex,
+  type MediaImageLayout,
+  readPersistedImageBlockFactIndexes,
+  readPersistedMediaImageLayout,
+} from "./prompt-image-metadata.js";
 
-/**
- * Common image file extensions for detection.
- */
-const IMAGE_EXTENSION_NAMES = [
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "bmp",
-  "tiff",
-  "tif",
-  "heic",
-  "heif",
-] as const;
-const IMAGE_EXTENSIONS = new Set<string>();
-for (const ext of IMAGE_EXTENSION_NAMES) {
-  IMAGE_EXTENSIONS.add(`.${ext}`);
-}
-const IMAGE_EXTENSION_PATTERN = IMAGE_EXTENSION_NAMES.join("|");
-const MEDIA_ATTACHED_PATH_REGEX_SOURCE =
-  "^\\s*(.+?\\.(?:" + IMAGE_EXTENSION_PATTERN + "))\\s*(?:\\(|$|\\|)";
-const MESSAGE_IMAGE_REGEX_SOURCE =
-  "\\[Image:\\s*source:\\s*([^\\]]+\\.(?:" + IMAGE_EXTENSION_PATTERN + "))\\]";
+export { hasHydratableMediaImages } from "./images.media-refs.js";
+
+const IMAGE_EXTENSION_PATTERN = "png|jpg|jpeg|gif|webp|bmp|tiff|tif|heic|heif";
 const FILE_URL_REGEX_SOURCE = "file://[^\\s<>\"'`\\]]+\\.(?:" + IMAGE_EXTENSION_PATTERN + ")";
 const WINDOWS_DRIVE_PATH_REGEX_SOURCE =
   "(?:^|\\s|[\"'`(])([A-Za-z]:[\\\\/][^\\s\"'`()\\[\\]]*\\.(?:" + IMAGE_EXTENSION_PATTERN + "))";
 const PATH_REGEX_SOURCE =
   "(?:^|\\s|[\"'`(])((\\.\\.?/|[~/])[^\\s\"'`()\\[\\]]*\\.(?:" + IMAGE_EXTENSION_PATTERN + "))";
-const MEDIA_ATTACHED_PATTERN = /\[media attached(?:\s+\d+\/\d+)?:\s*([^\]]+)\]/gi;
-const MEDIA_ATTACHED_PATH_PATTERN = new RegExp(MEDIA_ATTACHED_PATH_REGEX_SOURCE, "i");
-const MESSAGE_IMAGE_PATTERN = new RegExp(MESSAGE_IMAGE_REGEX_SOURCE, "gi");
 const FILE_URL_PATTERN = new RegExp(FILE_URL_REGEX_SOURCE, "gi");
 const WINDOWS_DRIVE_PATH_PATTERN = new RegExp(WINDOWS_DRIVE_PATH_REGEX_SOURCE, "gi");
 const PATH_PATTERN = new RegExp(PATH_REGEX_SOURCE, "gi");
-
-/**
- * Matches the opaque media URI written by the Gateway's claim-check offload:
- *   media://inbound/<uuid-or-id>
- *
- * Uses an exclusion-based character class rather than a whitelist so that
- * Unicode filenames (e.g. Chinese characters) preserved by sanitizeFilename
- * in store.ts are matched correctly.
- *
- * Explicitly excluded from the ID segment:
- *   ]      — closes the surrounding [media attached: ...] bracket
- *   \s     — any whitespace (space, newline, tab) — terminates the token
- *   /      — forward slash path separator (traversal prevention)
- *   \      — back slash path separator (traversal prevention)
- *   \x00   — null byte (path injection prevention)
- *
- * resolveMediaBufferPath applies its own guards against these characters, but
- * excluding them here provides defence-in-depth at the parsing layer.
- *
- * Example valid IDs:
- *   "1c77ce17-20b9-4546-be64-6e36a9adcb2c.png"
- *   "photo---1c77ce17-20b9-4546-be64-6e36a9adcb2c.png"
- *   "图片---1c77ce17-20b9-4546-be64-6e36a9adcb2c.png"
- */
-const MEDIA_URI_REGEX = /\bmedia:\/\/inbound\/([^\]\s/\\]+)/;
-
-/**
- * Result of detecting an image reference in text.
- */
-interface DetectedImageRef {
-  /** The raw matched string from the prompt */
-  raw: string;
-  /** The type of reference */
-  type: "path" | "media-uri";
-  /** The resolved/normalized path, or the raw media URI for media-uri type */
-  resolved: string;
-}
-
-/**
- * Checks if a file extension indicates an image file.
- */
-function isImageExtension(filePath: string): boolean {
-  const ext = normalizeLowercaseStringOrEmpty(path.extname(filePath));
-  return IMAGE_EXTENSIONS.has(ext);
-}
+const LEGACY_ATTACHMENT_MARKER_PATTERN =
+  /\[(?:media attached(?:\s+\d+\/\d+)?:|Image:\s*source:)\s*[^\]]+\]/gi;
 
 function normalizeRefForDedupe(raw: string): string {
-  return process.platform === "win32" ? normalizeLowercaseStringOrEmpty(raw) : raw;
+  const projected =
+    process.platform === "darwin" && raw.startsWith("/private/var/")
+      ? raw.slice("/private".length)
+      : raw;
+  return process.platform === "win32" ? normalizeLowercaseStringOrEmpty(projected) : projected;
 }
 
-function isOpenClawCliImageCachePath(filePath: string): boolean {
-  const parts = filePath.replaceAll("\\", "/").split("/");
-  return parts.some((part, index) => {
-    if (part === ".openclaw-cli-images") {
-      return true;
-    }
-    const parent = parts[index - 1] ?? "";
-    return part === "openclaw-cli-images" && /^openclaw(?:-\d+)?$/.test(parent);
-  });
+type PromptImageEntry = {
+  image: ImageContent;
+  factIndex: ImageFactIndex;
+  derivative?: true;
+  managedId?: string;
+};
+
+function managedInboundMediaId(source: string): string | undefined {
+  try {
+    return parseInboundMediaUri(source)?.id;
+  } catch {
+    return undefined;
+  }
 }
 
-/**
- * Rebuilds the model image array in the same order the prompt saw them:
- * existing inline images and offloaded attachments follow `imageOrder`, then
- * explicit prompt path/media refs are appended after attachment-owned images.
- */
-export function mergePromptAttachmentImages(params: {
-  imageOrder?: PromptImageOrderEntry[];
-  existingImages?: ImageContent[];
-  offloadedImages?: Array<ImageContent | null>;
-  promptRefImages?: ImageContent[];
-}): ImageContent[] {
-  const promptImages: ImageContent[] = [];
-  const existingImages = params.existingImages ?? [];
-  const offloadedImages = params.offloadedImages ?? [];
-
-  if (params.imageOrder && params.imageOrder.length > 0) {
-    let inlineIndex = 0;
-    let offloadedIndex = 0;
-    for (const entry of params.imageOrder) {
-      if (entry === "inline") {
-        const image = existingImages[inlineIndex++];
-        if (image) {
-          promptImages.push(image);
-        }
-        continue;
-      }
-      const image = offloadedImages[offloadedIndex++];
-      if (image) {
-        promptImages.push(image);
-      }
-    }
-    while (inlineIndex < existingImages.length) {
-      promptImages.push(existingImages[inlineIndex++]);
-    }
-    while (offloadedIndex < offloadedImages.length) {
-      const image = offloadedImages[offloadedIndex++];
-      if (image) {
-        promptImages.push(image);
-      }
-    }
-  } else {
-    promptImages.push(...existingImages);
-    for (const image of offloadedImages) {
-      if (image) {
-        promptImages.push(image);
-      }
-    }
-  }
-
-  promptImages.push(...(params.promptRefImages ?? []));
-  return promptImages;
-}
-
-function createRefCountMap(refs: DetectedImageRef[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const ref of refs) {
-    const key = `${ref.type}\0${normalizeRefForDedupe(ref.resolved)}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  return counts;
-}
-
-function consumeRefCount(counts: Map<string, number>, ref: DetectedImageRef): boolean {
-  const key = `${ref.type}\0${normalizeRefForDedupe(ref.resolved)}`;
-  const count = counts.get(key) ?? 0;
-  if (count <= 0) {
-    return false;
-  }
-  if (count === 1) {
-    counts.delete(key);
-  } else {
-    counts.set(key, count - 1);
-  }
-  return true;
-}
-
-/**
- * Reads only the leading attachment boilerplate block. User-authored image refs
- * after the first blank/non-attachment line must remain prompt refs.
- */
-function extractLeadingAttachmentPrompt(prompt: string): string {
-  const lines = prompt.split(/\r?\n/);
-  const attachmentLines: string[] = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      break;
-    }
-    if (/^\[media attached:\s*\d+\s+files?\]$/i.test(trimmed)) {
-      attachmentLines.push(trimmed);
-      continue;
-    }
-    if (/^\[media attached(?:\s+\d+\/\d+)?:\s*[^\]]+\]$/i.test(trimmed)) {
-      attachmentLines.push(trimmed);
-      continue;
-    }
-    break;
-  }
-  return attachmentLines.join("\n");
-}
-
-function extractLeadingInlineAttachmentRefs(prompt: string, count: number): DetectedImageRef[] {
-  if (count <= 0) {
-    return [];
-  }
-  const attachmentPrompt = extractLeadingAttachmentPrompt(prompt);
-  if (!attachmentPrompt) {
-    return [];
-  }
-  return detectImageReferences(attachmentPrompt).slice(0, count);
-}
-
-/**
- * Finds trailing media:// attachment lines produced by claim-check offload. The
- * reverse scan stops at the first non-attachment line so prompt text above it is
- * not accidentally treated as attachment boilerplate.
- */
-function extractTrailingAttachmentMediaUris(prompt: string, count: number): string[] {
-  if (count <= 0) {
-    return [];
-  }
-
-  const lines = prompt.split(/\r?\n/);
-  const uris: string[] = [];
-  for (let index = lines.length - 1; index >= 0 && uris.length < count; index--) {
-    const line = lines[index]?.trim();
-    if (!line || line.includes("\0")) {
-      break;
-    }
-    const match = line.match(/^\[media attached:\s*(media:\/\/inbound\/[^\]\s/\\]+)\]$/);
-    if (!match?.[1]) {
-      break;
-    }
-    uris.push(match[1]);
-  }
-  for (let left = 0, right = uris.length - 1; left < right; left += 1, right -= 1) {
-    const uri = uris[left];
-    uris[left] = uris[right];
-    uris[right] = uri;
-  }
-  return uris;
-}
-
-/**
- * Separates image refs that came from attachment boilerplate from refs the user
- * actually typed into the prompt. Attachment refs are already represented by
- * existing/offloaded image content and should not be loaded a second time.
- */
-export function splitPromptAndAttachmentRefs(params: {
-  prompt: string;
-  refs: DetectedImageRef[];
-  imageOrder?: PromptImageOrderEntry[];
-  existingImageCount?: number;
-}): {
-  promptRefs: DetectedImageRef[];
-  attachmentRefs: DetectedImageRef[];
-} {
-  const existingImageCount = params.existingImageCount ?? 0;
-  const inlineOrderCount = params.imageOrder?.filter((entry) => entry === "inline").length;
-  // Inline attachments appear at the front of the prompt and are already present in existingImages.
-  const inlineAttachmentRefCount = Math.min(
-    existingImageCount,
-    inlineOrderCount ?? existingImageCount,
-  );
-  const inlineAttachmentRefs = createRefCountMap(
-    extractLeadingInlineAttachmentRefs(params.prompt, inlineAttachmentRefCount),
-  );
-  const offloadedCount = params.imageOrder?.filter((entry) => entry === "offloaded").length ?? 0;
-  // Offloaded claim-check attachments are appended after the prompt and loaded through media://.
-  const attachmentUris = new Set(
-    offloadedCount > 0 ? extractTrailingAttachmentMediaUris(params.prompt, offloadedCount) : [],
-  );
-
-  const promptRefs: DetectedImageRef[] = [];
-  const attachmentRefs: DetectedImageRef[] = [];
-  for (const ref of params.refs) {
-    if (consumeRefCount(inlineAttachmentRefs, ref)) {
-      continue;
-    }
-    if (ref.type === "media-uri" && attachmentUris.has(ref.resolved)) {
-      attachmentRefs.push(ref);
-      continue;
-    }
-    promptRefs.push(ref);
-  }
-  return { promptRefs, attachmentRefs };
-}
-
-async function sanitizeImagesWithLog(
-  images: ImageContent[],
-  label: string,
-  imageSanitization?: ImageSanitizationLimits,
-): Promise<ImageContent[]> {
-  const { images: sanitized, dropped } = await sanitizeImageBlocks(
-    images,
-    label,
-    imageSanitization,
-  );
-  if (dropped > 0) {
-    log.warn(`Native image: dropped ${dropped} image(s) after sanitization (${label}).`);
-  }
-  return sanitized;
-}
-
-/**
- * Detects image references in a user prompt.
- *
- * Patterns detected:
- * - Absolute paths: /path/to/image.png
- * - Relative paths: ./image.png, ../images/photo.jpg
- * - Home paths: ~/Pictures/screenshot.png
- * - file:// URLs: file:///path/to/image.png
- * - Message attachments: [Image: source: /path/to/image.jpg]
- * - Gateway claim-check URIs: [media attached: media://inbound/<id>]
- *
- * @param prompt The user prompt text to scan
- * @returns Array of detected image references
- */
-export function detectImageReferences(prompt: string): DetectedImageRef[] {
-  const refs: DetectedImageRef[] = [];
+export function detectImageReferences(prompt: string): MediaFileRef[] {
+  const refs: MediaFileRef[] = [];
   const seen = new Set<string>();
+  const pathPrompt = prompt.replace(LEGACY_ATTACHMENT_MARKER_PATTERN, (marker) =>
+    " ".repeat(marker.length),
+  );
 
-  // Dedupe by the user-visible token before resolving so repeated refs keep their first spelling.
-  const addPathRef = (raw: string) => {
+  const addPathRef = (raw: string, fileUrl: boolean) => {
     const trimmed = raw.trim();
-    const dedupeKey = normalizeRefForDedupe(trimmed);
-    if (!trimmed || seen.has(dedupeKey)) {
+    if (!trimmed) {
       return;
     }
-    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    if (!fileUrl && !path.extname(trimmed)) {
       return;
     }
-    if (!isImageExtension(trimmed)) {
-      return;
-    }
+    let resolved = trimmed;
     try {
-      assertNoWindowsNetworkPath(trimmed, "Image path");
+      if (fileUrl) {
+        resolved = safeFileURLToPath(trimmed);
+      } else {
+        assertNoWindowsNetworkPath(trimmed, "Image path");
+      }
     } catch {
       return;
     }
-    const resolved = trimmed.startsWith("~") ? resolveUserPath(trimmed) : trimmed;
-    if (isOpenClawCliImageCachePath(resolved)) {
+    if (!fileUrl && trimmed.startsWith("~")) {
+      resolved = resolveUserPath(trimmed);
+    }
+    const dedupeKey = normalizeRefForDedupe(resolved);
+    if (seen.has(dedupeKey) || isOpenClawCliImageCachePath(resolved)) {
       return;
     }
     seen.add(dedupeKey);
     refs.push({ raw: trimmed, type: "path", resolved });
   };
 
-  // Pattern for [media attached: path (type) | url] or [media attached N/M: path (type) | url] format
-  // Each bracket = ONE file. The | separates path from URL, not multiple files.
-  // Multi-file format uses separate brackets on separate lines.
-  MEDIA_ATTACHED_PATTERN.lastIndex = 0;
-  MESSAGE_IMAGE_PATTERN.lastIndex = 0;
-  FILE_URL_PATTERN.lastIndex = 0;
-  WINDOWS_DRIVE_PATH_PATTERN.lastIndex = 0;
-  PATH_PATTERN.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = MEDIA_ATTACHED_PATTERN.exec(prompt)) !== null) {
-    const content = match[1];
-
-    // Skip "[media attached: N files]" header lines
-    if (/^\d+\s+files?$/i.test(content.trim())) {
-      continue;
-    }
-
-    // Check for a Gateway claim-check URI first (media://inbound/<id>).
-    // This must be tested before the extension-based path regex because the
-    // URI has no file extension suffix in its base form.
-    const mediaUriMatch = content.match(MEDIA_URI_REGEX);
-    if (mediaUriMatch && !mediaUriMatch[1].includes("\0")) {
-      const uri = `media://inbound/${mediaUriMatch[1]}`;
-      const dedupeKey = normalizeRefForDedupe(uri);
-      if (!seen.has(dedupeKey)) {
-        seen.add(dedupeKey);
-        refs.push({ raw: uri, type: "media-uri", resolved: uri });
+  for (const [pattern, group, fileUrl] of [
+    [FILE_URL_PATTERN, 0, true],
+    [WINDOWS_DRIVE_PATH_PATTERN, 1, false],
+    [PATH_PATTERN, 1, false],
+  ] as const) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(pathPrompt)) !== null) {
+      if (match[group]) {
+        addPathRef(match[group], fileUrl);
       }
-      continue;
-    }
-
-    // Extract path before the (mime/type) or | delimiter
-    // Format is: path (type) | url  OR  just: path (type)
-    // Path may contain spaces (e.g., "ChatGPT Image Apr 21.png")
-    // Use non-greedy .+? to stop at first image extension
-    const pathMatch = content.match(MEDIA_ATTACHED_PATH_PATTERN);
-    if (pathMatch?.[1]) {
-      addPathRef(pathMatch[1].trim());
-    }
-  }
-
-  // Pattern for [Image: source: /path/...] format from messaging systems
-  while ((match = MESSAGE_IMAGE_PATTERN.exec(prompt)) !== null) {
-    const raw = match[1]?.trim();
-    if (raw) {
-      addPathRef(raw);
-    }
-  }
-
-  // Remote HTTP(S) URLs are intentionally ignored. Native image injection is local-only.
-
-  // Pattern for file:// URLs - treat as paths since loadWebMedia handles them
-  while ((match = FILE_URL_PATTERN.exec(prompt)) !== null) {
-    const raw = match[0];
-    const dedupeKey = normalizeRefForDedupe(raw);
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-    // Use fileURLToPath for proper handling (e.g., file://localhost/path)
-    try {
-      const resolved = safeFileURLToPath(raw);
-      if (isOpenClawCliImageCachePath(resolved)) {
-        continue;
-      }
-      seen.add(dedupeKey);
-      refs.push({ raw, type: "path", resolved });
-    } catch {
-      // Skip malformed file:// URLs
-    }
-  }
-
-  // Pattern for Windows drive paths.
-  while ((match = WINDOWS_DRIVE_PATH_PATTERN.exec(prompt)) !== null) {
-    if (match[1]) {
-      addPathRef(match[1]);
-    }
-  }
-
-  // Pattern for file paths (absolute, relative, or home)
-  // Matches:
-  // - /absolute/path/to/file.ext (including paths with special chars like Messages/Attachments)
-  // - ./relative/path.ext
-  // - ../parent/path.ext
-  // - ~/home/path.ext
-  while ((match = PATH_PATTERN.exec(prompt)) !== null) {
-    // Use capture group 1 (the path without delimiter prefix); skip if undefined
-    if (match[1]) {
-      addPathRef(match[1]);
     }
   }
 
   return refs;
 }
 
-/**
- * Resolves and loads one detected image ref into model-ready image content.
- * Sandbox refs must validate through the bridge; non-sandbox refs can resolve
- * media claim-checks and workspace-relative paths before loadWebMedia enforces
- * local-root and size limits.
- */
-export async function loadImageFromRef(
-  ref: DetectedImageRef,
-  workspaceDir: string,
-  options?: {
-    maxBytes?: number;
-    workspaceOnly?: boolean;
-    localRoots?: readonly string[];
-    sandbox?: { root: string; bridge: SandboxFsBridge };
-  },
-): Promise<ImageContent | null> {
+function applySandboxStagedImagePaths(
+  selected: MediaFact[],
+  attemptMedia: readonly MediaFact[] | undefined,
+): MediaFact[] {
+  const stagedByUrl = new Map<string, string>();
+  for (const fact of attemptMedia ?? []) {
+    if (fact.staged === true && fact.path && fact.url?.startsWith("media://")) {
+      stagedByUrl.set(fact.url, fact.path);
+    }
+  }
+  if (stagedByUrl.size === 0) {
+    return selected;
+  }
+  return selected.map((fact) => {
+    const stagedPath = fact.url ? stagedByUrl.get(fact.url) : undefined;
+    if (!stagedPath || fact.hydrationSuppressed === true) {
+      return fact;
+    }
+    return { ...fact, path: stagedPath, staged: true };
+  });
+}
+
+function refDedupeKey(ref: MediaFileRef, workspaceDir?: string): string {
+  const resolved =
+    ref.type === "path" && workspaceDir && !path.isAbsolute(ref.resolved)
+      ? path.resolve(workspaceDir, ref.resolved)
+      : ref.resolved;
+  return `${ref.type}\0${normalizeRefForDedupe(resolved)}`;
+}
+
+function rawAliasDedupeKey(alias: string): string | undefined {
+  return path.isAbsolute(alias) ||
+    /^[A-Za-z]:[\\/]/.test(alias) ||
+    /^[a-z][a-z0-9+.-]*:/i.test(alias)
+    ? normalizeRefForDedupe(alias)
+    : undefined;
+}
+
+const MEDIA_LOAD_REASON_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
+function describeMediaLoadFailure(error: unknown): string {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < 4; depth++) {
+    const code = "code" in current ? current.code : undefined;
+    if (typeof code === "string" && MEDIA_LOAD_REASON_PATTERN.test(code)) {
+      return code;
+    }
+    current = current.cause;
+  }
+  return error instanceof Error && MEDIA_LOAD_REASON_PATTERN.test(error.name)
+    ? error.name
+    : "unknown";
+}
+
+async function loadMediaFromRef(
+  ref: MediaFileRef & { workspaceDir?: string },
+  options: PromptMediaOptions,
+  label: string,
+  attachment = false,
+): Promise<WebMediaResult | null> {
+  options.signal?.throwIfAborted();
+  const gatewayAttachment =
+    attachment &&
+    Boolean(
+      ref.type === "media-uri" ||
+      getAgentWorkspaceAccess(
+        options.agentWorkspaceDir ?? options.workspaceDir,
+        "prepareTurnAttachments",
+      )?.prepareTurnAttachments,
+    );
+  const sandbox = gatewayAttachment ? undefined : options.sandbox;
   try {
     let targetPath = ref.resolved;
 
-    // media:// claim-check refs are resolved only outside sandbox mode; sandbox
-    // mode validates through resolveSandboxedBridgeMediaPath instead.
-    if (!options?.sandbox) {
+    if (!sandbox) {
       targetPath = await resolveMediaReferenceLocalPath(targetPath);
     }
 
-    if (options?.sandbox) {
+    if (sandbox) {
       try {
         const resolved = await resolveSandboxedBridgeMediaPath({
           sandbox: {
-            root: options.sandbox.root,
-            bridge: options.sandbox.bridge,
+            ...sandbox,
             workspaceOnly: options.workspaceOnly,
           },
           mediaPath: targetPath,
           inboundFallbackDir: "media/inbound",
         });
         targetPath = resolved.resolved;
-      } catch (err) {
-        log.debug(
-          `Native image: sandbox validation failed for ${ref.resolved}: ${formatErrorMessage(err)}`,
-        );
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "";
+        const reason = detail.startsWith("Sandbox media reference is not staged:")
+          ? "not-staged"
+          : /escapes|outside|not within/i.test(detail)
+            ? "outside-workspace"
+            : "invalid-path";
+        const pathClass = targetPath.startsWith("media://")
+          ? "managed-media"
+          : path.isAbsolute(targetPath)
+            ? "absolute"
+            : "relative";
+        log.warn(`${label}: sandbox validation failed (reason=${reason}, pathClass=${pathClass})`);
         return null;
       }
     } else if (!path.isAbsolute(targetPath)) {
-      targetPath = path.resolve(workspaceDir, targetPath);
+      targetPath = path.resolve(ref.workspaceDir ?? options.workspaceDir, targetPath);
     }
 
-    // loadWebMedia handles local file paths and file:// URLs after the path policy above.
-    const media = options?.sandbox
-      ? await loadWebMedia(targetPath, {
+    const localRoots = sandbox
+      ? undefined
+      : gatewayAttachment
+        ? [getMediaDir()]
+        : ((typeof options.localRoots === "function" ? options.localRoots() : options.localRoots) ??
+          (options.workspaceOnly ? [options.workspaceDir] : undefined));
+    const media = sandbox
+      ? await loadWebMediaRaw(targetPath, {
           maxBytes: options.maxBytes,
           sandboxValidated: true,
-          readFile: createSandboxBridgeReadFile({ sandbox: options.sandbox }),
+          readFile: createSandboxBridgeReadFile({ sandbox }),
         })
-      : await loadWebMedia(
+      : await loadWebMediaRaw(
           targetPath,
-          options?.workspaceOnly
-            ? { maxBytes: options.maxBytes, localRoots: options.localRoots ?? [workspaceDir] }
-            : options?.maxBytes,
+          localRoots
+            ? {
+                maxBytes: options.maxBytes,
+                localRoots,
+                bodyTimeoutMs: DEFAULT_MEDIA_TOTAL_TIMEOUT_MS,
+              }
+            : { maxBytes: options.maxBytes, bodyTimeoutMs: DEFAULT_MEDIA_TOTAL_TIMEOUT_MS },
         );
 
-    if (media.kind !== "image") {
-      log.debug(`Native image: not an image file: ${targetPath} (got ${media.kind})`);
-      return null;
-    }
-
-    // EXIF orientation is already normalized by loadWebMedia -> resizeToJpeg
-    // Default to JPEG since optimization converts images to JPEG format
-    const mimeType = media.contentType ?? "image/jpeg";
-    const data = media.buffer.toString("base64");
-
-    return { type: "image", data, mimeType };
-  } catch (err) {
-    // Log the actual error for debugging (size limits, network failures, etc.)
-    log.debug(`Native image: failed to load ${ref.resolved}: ${formatErrorMessage(err)}`);
+    options.signal?.throwIfAborted();
+    return media;
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    log.warn(
+      `${label}: failed to load (reason=${describeMediaLoadFailure(error)}, ref=${ref.type})`,
+    );
     return null;
   }
 }
 
-/** Returns whether the resolved model advertises native image input support. */
-export function modelSupportsImages(model: { input?: string[] }): boolean {
-  return model.input?.includes("image") ?? false;
-}
+type PromptImageFailureReason = ImageOmissionReason | "no image available from source";
 
-/**
- * Detects, loads, orders, and sanitizes the image payload for one prompt turn.
- * Attachment boilerplate is separated from user-authored refs so existing
- * inline images and offloaded claim-check images are not loaded twice.
- */
-export async function detectAndLoadPromptImages(params: {
-  prompt: string;
-  workspaceDir: string;
-  model: { input?: string[] };
-  existingImages?: ImageContent[];
-  imageOrder?: PromptImageOrderEntry[];
-  maxBytes?: number;
-  maxDimensionPx?: number;
-  workspaceOnly?: boolean;
-  localRoots?: readonly string[];
-  sandbox?: { root: string; bridge: SandboxFsBridge };
-}): Promise<{
-  /** Images for the current prompt (existingImages + detected in current prompt) */
+export async function detectAndLoadPromptImages(
+  params: Omit<PromptMediaOptions, "provider" | "signal" | "onCurrentTurnImageFailure"> & {
+    prompt: string;
+    userTurnTranscriptRecorder?: Pick<UserTurnTranscriptRecorder, "resolveMessage">;
+    media?: readonly MediaFact[];
+    existingImages?: ImageContent[];
+    existingImageFactIndexes?: readonly ImageFactIndex[];
+    imageOrder?: PromptImageOrderEntry[];
+    mediaImageLayout?: MediaImageLayout;
+  },
+  signal?: AbortSignal,
+): Promise<{
   images: ImageContent[];
-  detectedRefs: DetectedImageRef[];
+  imageFactIndexes: ImageFactIndex[];
+  detectedRefs: MediaFileRef[];
+  failedMediaCount: number;
+  failedMediaReasons?: PromptImageFailureReason[];
   loadedCount: number;
   skippedCount: number;
 }> {
-  if (!modelSupportsImages(params.model)) {
+  signal?.throwIfAborted();
+  const counts = { failedMediaCount: 0, loadedCount: 0, skippedCount: 0 };
+  if (!params.model.input?.includes("image")) {
     return {
       images: [],
+      imageFactIndexes: [],
       detectedRefs: [],
-      loadedCount: 0,
-      skippedCount: 0,
+      ...counts,
     };
   }
-
-  const allRefs = detectImageReferences(params.prompt);
-
-  if (allRefs.length === 0) {
-    const sanitizedExistingImages = await sanitizeImagesWithLog(
-      params.existingImages ?? [],
-      "prompt:images",
-      { maxDimensionPx: params.maxDimensionPx },
-    );
-    return {
-      images: sanitizedExistingImages,
-      detectedRefs: [],
-      loadedCount: 0,
-      skippedCount: 0,
-    };
-  }
-
-  log.debug(`Native image: detected ${allRefs.length} image refs in prompt`);
-  const { promptRefs, attachmentRefs } = splitPromptAndAttachmentRefs({
-    prompt: params.prompt,
-    refs: allRefs,
-    imageOrder: params.imageOrder,
-    existingImageCount: params.existingImages?.length,
-  });
-  const promptRefImages: ImageContent[] = [];
-  const offloadedImages: Array<ImageContent | null> = [];
-
-  let loadedCount = 0;
-  let skippedCount = 0;
-
-  for (const ref of promptRefs) {
-    const image = await loadImageFromRef(ref, params.workspaceDir, {
-      maxBytes: params.maxBytes,
-      workspaceOnly: params.workspaceOnly,
-      localRoots: params.localRoots,
-      sandbox: params.sandbox,
-    });
-    if (image) {
-      promptRefImages.push(image);
-      loadedCount++;
-      log.debug(`Native image: loaded ${ref.type} ${ref.resolved}`);
-    } else {
-      skippedCount++;
-    }
-  }
-
-  for (const ref of attachmentRefs) {
-    const image = await loadImageFromRef(ref, params.workspaceDir, {
-      maxBytes: params.maxBytes,
-      workspaceOnly: params.workspaceOnly,
-      localRoots: params.localRoots,
-      sandbox: params.sandbox,
-    });
-    offloadedImages.push(image);
-    if (image) {
-      loadedCount++;
-      log.debug(`Native image: loaded ${ref.type} ${ref.resolved}`);
-    } else {
-      skippedCount++;
-    }
-  }
-
-  const promptImages = mergePromptAttachmentImages({
-    imageOrder: params.imageOrder,
-    existingImages: params.existingImages,
-    offloadedImages,
-    promptRefImages,
-  });
-
-  const imageSanitization: ImageSanitizationLimits = {
-    maxDimensionPx: params.maxDimensionPx,
-  };
-  const sanitizedPromptImages = await sanitizeImagesWithLog(
-    promptImages,
-    "prompt:images",
-    imageSanitization,
+  const message = await params.userTurnTranscriptRecorder?.resolveMessage();
+  const recordedMedia = message ? readPersistedMediaFacts(message) : undefined;
+  const media = applySandboxStagedImagePaths(
+    normalizeMediaFacts(
+      recordedMedia ? applyRunHydrationSuppression(recordedMedia, params.media) : params.media,
+    ),
+    params.sandbox ? params.media : undefined,
   );
+  const mediaImageLayout =
+    (message ? readPersistedMediaImageLayout(message) : undefined) ?? params.mediaImageLayout;
+  const suppressed = new Set([
+    ...(mediaImageLayout?.suppressedFactIndexes ?? []),
+    ...media.flatMap((fact, index) => (fact.hydrationSuppressed === true ? [index] : [])),
+  ]);
+  const imageFactIndexes = media.flatMap((fact, factIndex) =>
+    isImageMediaFact(fact) && !suppressed.has(factIndex) ? [factIndex] : [],
+  );
+  const refs = media.map(mediaFactToImageRef).filter((ref): ref is MediaImageRef => Boolean(ref));
+  const refsByFact = new Map(refs.map((ref) => [ref.factIndex, ref]));
+  const inferredSlots = (() => {
+    if (params.imageOrder?.length === imageFactIndexes.length) {
+      return params.imageOrder.map((kind, index) => ({
+        kind,
+        factIndex: imageFactIndexes[index],
+      }));
+    }
+    if (params.imageOrder?.length) {
+      const pending = [...imageFactIndexes];
+      return [
+        ...params.imageOrder.map((kind) => ({
+          kind,
+          ...(kind === "offloaded" && pending.length ? { factIndex: pending.shift() } : {}),
+        })),
+        ...pending.map((factIndex) => ({ kind: "offloaded" as const, factIndex })),
+      ];
+    }
+    return imageFactIndexes.map((factIndex, imageIndex) => ({
+      factIndex,
+      kind:
+        !media[factIndex]?.path &&
+        !media[factIndex]?.url &&
+        imageIndex < (params.existingImages?.length ?? 0)
+          ? ("inline" as const)
+          : ("offloaded" as const),
+    }));
+  })();
+  const slots = mediaImageLayout?.slots.length
+    ? mediaImageLayout.slots.filter(
+        (slot) => slot.factIndex === undefined || !suppressed.has(slot.factIndex),
+      )
+    : inferredSlots;
+  const layoutInlineIndexes = (mediaImageLayout?.slots ?? slots).flatMap((slot) =>
+    slot.kind === "inline" ? [slot.factIndex ?? null] : [],
+  );
+  const existingIndexes =
+    (message ? readPersistedImageBlockFactIndexes(message) : undefined) ??
+    params.existingImageFactIndexes ??
+    (layoutInlineIndexes.length === (params.existingImages?.length ?? 0)
+      ? layoutInlineIndexes
+      : params.existingImages?.map(() => null));
+  const unusedExisting = (params.existingImages ?? [])
+    .map((image, index) => ({
+      image,
+      factIndex: existingIndexes?.[index] ?? null,
+    }))
+    .filter((entry) => entry.factIndex === null || !suppressed.has(entry.factIndex));
+  const takeExisting = (
+    factIndex: number | undefined,
+    allowUnowned: boolean,
+  ): PromptImageEntry | undefined => {
+    const exact = unusedExisting.findIndex((entry) => entry.factIndex === factIndex);
+    const index =
+      exact >= 0
+        ? exact
+        : allowUnowned
+          ? unusedExisting.findIndex((entry) => entry.factIndex === null)
+          : -1;
+    return index >= 0 ? unusedExisting.splice(index, 1)[0] : undefined;
+  };
+  const attachmentRefs = slots.flatMap((slot) =>
+    slot.kind === "offloaded" && slot.factIndex !== undefined
+      ? (refsByFact.get(slot.factIndex) ?? [])
+      : [],
+  );
+  const attachmentKeys = new Set(
+    attachmentRefs.map((ref) => refDedupeKey(ref, ref.workspaceDir ?? params.workspaceDir)),
+  );
+  const attachmentRawKeys = new Set(
+    attachmentRefs.flatMap((ref) => ref.aliases.flatMap((alias) => rawAliasDedupeKey(alias) ?? [])),
+  );
+  const promptRefs = detectImageReferences(params.prompt).filter(
+    (ref) =>
+      !attachmentRawKeys.has(rawAliasDedupeKey(ref.raw) ?? "") &&
+      !attachmentKeys.has(refDedupeKey(ref, params.workspaceDir)),
+  );
+  const detectedRefs = [
+    ...refs.flatMap(({ detect, hydrate, raw, type, resolved }) =>
+      detect !== false &&
+      (hydrate || (!resolved.startsWith("http://") && !resolved.startsWith("https://")))
+        ? [{ raw, type, resolved }]
+        : [],
+    ),
+    ...promptRefs,
+  ];
+  const loadRef = async (ref: MediaFileRef & { workspaceDir?: string }, attachment = false) => {
+    const loadedMedia = await loadMediaFromRef(
+      ref,
+      { ...params, maxBytes: MAX_IMAGE_INPUT_BYTES, signal },
+      "Native image",
+      attachment,
+    );
+    if (!loadedMedia || loadedMedia.kind !== "image") {
+      counts.skippedCount++;
+      return null;
+    }
+    const image: ImageContent = {
+      type: "image",
+      data: loadedMedia.buffer.toString("base64"),
+      mimeType: loadedMedia.contentType ?? "image/jpeg",
+    };
+    counts.loadedCount++;
+    return image;
+  };
+  const derivativeVariant = `${params.maxDimensionPx ?? DEFAULT_IMAGE_MAX_DIMENSION_PX}x${params.maxBytes ?? DEFAULT_IMAGE_MAX_BYTES}`;
+  const promptImages: PromptImageEntry[] = [];
+  const failedMediaReasons = new Set<PromptImageFailureReason>();
+  for (const slot of slots) {
+    signal?.throwIfAborted();
+    const ref = slot.factIndex === undefined ? undefined : refsByFact.get(slot.factIndex);
+    const managedId =
+      ref?.hydrate && ref.type === "media-uri" ? managedInboundMediaId(ref.resolved) : undefined;
+    const derivative = managedId
+      ? await readInboundImageDerivative(managedId, derivativeVariant).catch(() => undefined)
+      : undefined;
+    const existing = takeExisting(slot.factIndex, slot.kind === "inline");
+    if (derivative && ref) {
+      promptImages.push({
+        image: { type: "image", data: derivative.toString("base64"), mimeType: "image/jpeg" },
+        factIndex: ref.factIndex,
+        derivative: true,
+      });
+      counts.loadedCount++;
+      continue;
+    }
+    if (existing) {
+      promptImages.push(existing);
+      continue;
+    }
+    const image = ref?.hydrate ? await loadRef(ref, true) : null;
+    if ((ref?.hydrate || slot.kind === "inline") && !image) {
+      counts.failedMediaCount++;
+      failedMediaReasons.add("no image available from source");
+    }
+    if (image) {
+      promptImages.push({ image, factIndex: ref?.factIndex ?? null, managedId });
+    }
+  }
+  promptImages.push(...unusedExisting);
+  for (const ref of promptRefs) {
+    const image = await loadRef(ref);
+    if (image) {
+      promptImages.push({ image, factIndex: null });
+    }
+  }
+  const imageSanitization = {
+    maxBytes: params.maxBytes,
+    maxDimensionPx: params.maxDimensionPx,
+    verifyDecodability: true,
+  };
+  const structuredImageSanitization = {
+    ...imageSanitization,
+    onOmission: (reason: ImageOmissionReason) => failedMediaReasons.add(reason),
+  };
+  const sanitized: PromptImageEntry[] = [];
+  let dropped = 0;
+  for (const entry of promptImages) {
+    signal?.throwIfAborted();
+    if (entry.derivative) {
+      sanitized.push({ image: entry.image, factIndex: entry.factIndex });
+      continue;
+    }
+    const result = await sanitizeImageBlocks(
+      [entry.image],
+      "prompt:images",
+      entry.factIndex === null ? imageSanitization : structuredImageSanitization,
+    );
+    const image = result.images[0];
+    if (image) {
+      sanitized.push({
+        image: { type: "image", data: image.data, mimeType: image.mimeType },
+        factIndex: entry.factIndex,
+      });
+      if (entry.managedId && image.mimeType === "image/jpeg" && image.data !== entry.image.data) {
+        await writeInboundImageDerivative(
+          entry.managedId,
+          derivativeVariant,
+          Buffer.from(image.data, "base64"),
+        ).catch((error: unknown) => {
+          log.warn(`Native image: could not store a resized copy: ${String(error)}`);
+        });
+      }
+    }
+    dropped += result.dropped;
+    if (result.dropped > 0 && entry.factIndex !== null) {
+      counts.failedMediaCount++;
+    }
+  }
+  if (dropped > 0) {
+    log.warn(`Native image: dropped ${dropped} image(s) after sanitization (prompt:images).`);
+  }
 
   return {
-    images: sanitizedPromptImages,
-    detectedRefs: allRefs,
-    loadedCount,
-    skippedCount,
+    ...finalizeRuntimePromptImages(sanitized),
+    ...(failedMediaReasons.size ? { failedMediaReasons: [...failedMediaReasons] } : {}),
+    detectedRefs,
+    ...counts,
   };
+}
+
+export function formatPromptImageHydrationError(
+  result: { failedMediaCount: number; failedMediaReasons?: PromptImageFailureReason[] },
+  input: "plugin harness" | "CLI",
+): string {
+  const reasons = result.failedMediaReasons?.join(", ");
+  return `failed to hydrate ${result.failedMediaCount} structured image attachment(s) for ${input} input${reasons ? ` (${reasons})` : ""}`;
+}
+
+type PromptMediaOptions = {
+  workspaceDir: string;
+  agentWorkspaceDir?: string;
+  model: { input?: string[] };
+  maxBytes?: number;
+  maxDimensionPx?: number;
+  workspaceOnly?: boolean;
+  localRoots?: readonly string[] | (() => readonly string[]);
+  sandbox?: { root: string; bridge: SandboxFsBridge };
+  provider?: boolean;
+  signal?: AbortSignal;
+  onCurrentTurnImageFailure?: (count: number) => void;
+  imageSessionKey?: string;
+};
+
+export function buildPromptImageFailureNotice(count: number): string {
+  return `System note: ${count} image attachment${count === 1 ? "" : "s"} could not be loaded; their image contents are unavailable. Tell the user and ask them to resend ${count === 1 ? "the image" : "the images"}; do not claim inspection.`;
+}
+
+const VIDEO_OMISSION = {
+  unsupported: "(video omitted: provider does not support native video)",
+  unavailable: "(video omitted: source unavailable)",
+  invalid: "(video omitted: invalid video MIME type)",
+  limit: "(video omitted: native video byte limit exceeded)",
+} as const;
+
+async function materializeVideoFact(
+  fact: MediaFact,
+  budget: { remaining: number },
+  options: PromptMediaOptions,
+): Promise<ModelInputContent> {
+  if ((fact.sizeBytes ?? 0) > budget.remaining) {
+    return { type: "text", text: VIDEO_OMISSION.limit };
+  }
+  const ref = resolveMediaFactLocalRef(fact);
+  const loaded = ref
+    ? await loadMediaFromRef(
+        { ...ref, workspaceDir: fact.workspaceDir },
+        { ...options, maxBytes: budget.remaining },
+        "Native video",
+        true,
+      )
+    : null;
+  if (!loaded) {
+    return { type: "text", text: VIDEO_OMISSION.unavailable };
+  }
+  const mimeType = normalizeMimeType(loaded.contentType);
+  if (loaded.kind !== "video" || !mimeType?.startsWith("video/")) {
+    return { type: "text", text: VIDEO_OMISSION.invalid };
+  }
+  if (loaded.buffer.length > budget.remaining) {
+    return { type: "text", text: VIDEO_OMISSION.limit };
+  }
+  budget.remaining -= loaded.buffer.length;
+  return { type: "video", data: loaded.buffer.toString("base64"), mimeType };
+}
+
+async function materializePromptMediaMessages(
+  messages: AgentMessage[],
+  options: PromptMediaOptions,
+): Promise<AgentMessage[]> {
+  let hydrated: AgentMessage[] | undefined;
+  const videoBudget = { remaining: MAX_VIDEO_BYTES };
+  const activeUserIndex = messages.findLastIndex((message) => message.role === "user");
+  for (const [index, message] of messages.entries()) {
+    if (message.role !== "user") {
+      continue;
+    }
+    const runtimeMedia = readRuntimePromptMediaFacts(message);
+    const meta = Reflect.get(message, "__openclaw");
+    const resolvedMedia = runtimeMedia ?? readPersistedMediaFacts(message) ?? [];
+    const mediaImageLayout = readPersistedMediaImageLayout(message);
+    if (!resolvedMedia.length) {
+      continue;
+    }
+    const content = Array.isArray(message.content)
+      ? message.content
+      : [{ type: "text" as const, text: message.content }];
+    const existingImages = content.filter((block): block is ImageContent => block.type === "image");
+    const load = (media: readonly MediaFact[], inlineImages: ImageContent[]) =>
+      detectAndLoadPromptImages({
+        ...options,
+        prompt: "",
+        media,
+        existingImages: inlineImages,
+        existingImageFactIndexes: readPersistedImageBlockFactIndexes(message),
+        mediaImageLayout,
+      });
+    const result = !options.model.input?.includes("image")
+      ? { images: [], imageFactIndexes: [], failedMediaCount: 0 }
+      : options.imageSessionKey &&
+          (existingImages.length > 0 || resolvedMedia.some(isImageMediaFact))
+        ? await resolvePromptImageDecisions({
+            sessionKey: options.imageSessionKey,
+            message,
+            messageIndex: index,
+            media: resolvedMedia,
+            existingImages,
+            load,
+          })
+        : await load(resolvedMedia, existingImages);
+    const { images, imageFactIndexes } = result;
+    const projectedContent = await (async (): Promise<ModelInputContent[]> => {
+      const generatedMarkers = new Set<string>(Object.values(VIDEO_OMISSION));
+      const projected: ModelInputContent[] = content.filter(
+        (block): block is TextContent => block.type === "text" && !generatedMarkers.has(block.text),
+      );
+      if (!resolvedMedia.some(isVideoMediaFact)) {
+        return [...projected, ...images];
+      }
+      const imagesByFact = new Map<number, ImageContent[]>();
+      const factlessImages: ImageContent[] = [];
+      images.forEach((image, imageIndex) => {
+        const factIndex = imageFactIndexes[imageIndex];
+        if (factIndex == null) {
+          factlessImages.push(image);
+        } else {
+          imagesByFact.set(factIndex, [...(imagesByFact.get(factIndex) ?? []), image]);
+        }
+      });
+      for (const [factIndex, fact] of resolvedMedia.entries()) {
+        if (isImageMediaFact(fact)) {
+          projected.push(...(imagesByFact.get(factIndex) ?? []));
+        } else if (isVideoMediaFact(fact)) {
+          projected.push(
+            options.provider
+              ? await materializeVideoFact(fact, videoBudget, options)
+              : { type: "text", text: VIDEO_OMISSION.unsupported },
+          );
+        }
+      }
+      projected.push(...factlessImages);
+      return projected;
+    })();
+    if ((options.provider || options.onCurrentTurnImageFailure) && result.failedMediaCount > 0) {
+      if (index === activeUserIndex) {
+        options.onCurrentTurnImageFailure?.(result.failedMediaCount);
+      }
+      if (
+        !projectedContent.some(
+          (block) =>
+            block.type === "text" &&
+            block.text === buildPromptImageFailureNotice(result.failedMediaCount),
+        )
+      ) {
+        projectedContent.push({
+          type: "text",
+          text: buildPromptImageFailureNotice(result.failedMediaCount),
+        });
+      }
+    }
+    hydrated ??= messages.slice();
+    if (options.provider) {
+      hydrated[index] = {
+        role: "user",
+        content: projectedContent,
+        timestamp: message.timestamp,
+        ...(message.runtimeContextCarrier ? { runtimeContextCarrier: true } : {}),
+        ...(message.runtimeContextCarrierRetained !== undefined
+          ? { runtimeContextCarrierRetained: message.runtimeContextCarrierRetained }
+          : {}),
+      } as ProviderContext["messages"][number] as AgentMessage;
+      continue;
+    }
+    const nextMeta = { ...asNonArrayRecord(meta) };
+    if (result.images.length > 0) {
+      nextMeta.mediaImageBlockFactIndexes = result.imageFactIndexes;
+    } else {
+      delete nextMeta.mediaImageBlockFactIndexes;
+    }
+    const hydratedMessage = {
+      ...message,
+      content: projectedContent,
+    } as AgentMessage;
+    if (Object.keys(nextMeta).length > 0) {
+      Reflect.set(hydratedMessage, "__openclaw", nextMeta);
+    } else {
+      Reflect.deleteProperty(hydratedMessage, "__openclaw");
+    }
+    hydrated[index] = hydratedMessage;
+  }
+  return hydrated ?? messages;
+}
+
+export async function hydratePromptMediaMessages(
+  messages: AgentMessage[],
+  options: Omit<PromptMediaOptions, "provider">,
+): Promise<AgentMessage[]> {
+  return await materializePromptMediaMessages(messages, options);
+}
+
+export async function materializeProviderContext(
+  params: Omit<PromptMediaOptions, "provider" | "model" | "maxBytes"> & {
+    context: Context;
+  },
+): Promise<ProviderContext> {
+  const messages = await materializePromptMediaMessages(params.context.messages as AgentMessage[], {
+    ...params,
+    model: { input: ["text", "image"] },
+    provider: true,
+  });
+  params.signal?.throwIfAborted();
+  return messages === params.context.messages
+    ? (params.context as ProviderContext)
+    : ({ ...params.context, messages } as ProviderContext);
 }

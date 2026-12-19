@@ -1,14 +1,10 @@
-/** Tests system.run allowlist planning, output truncation, and argv resolution. */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { expectDefined } from "@openclaw/normalization-core";
 import { describe, expect, it } from "vitest";
-import {
-  resolveExecApprovalsFromFile,
-  resolvePlannedSegmentArgv,
-  type ExecCommandSegment,
-} from "../infra/exec-approvals.js";
+import { resolveExecApprovalsFromFile, type ExecCommandSegment } from "../infra/exec-approvals.js";
 import { planShellAuthorization } from "../infra/exec-authorization-plan.js";
 import { resolveExecSafeBinRuntimePolicy } from "../infra/exec-safe-bin-runtime-policy.js";
 import {
@@ -16,43 +12,55 @@ import {
   resolveSystemRunExecArgv,
 } from "./invoke-system-run-allowlist.js";
 
-function resolveAllowlistApprovals() {
-  return resolveExecApprovalsFromFile({
-    file: {
-      version: 1,
-      defaults: {
-        security: "allowlist",
-        ask: "off",
-        askFallback: "deny",
-      },
-    },
+function resolveArgv(
+  params: Pick<
+    Parameters<typeof resolveSystemRunExecArgv>[0],
+    "argv" | "shellCommand" | "segments" | "segmentSatisfiedBy"
+  > &
+    Partial<Parameters<typeof resolveSystemRunExecArgv>[0]>,
+) {
+  return resolveSystemRunExecArgv({
+    plannedAllowlistArgv: undefined,
+    security: "allowlist",
+    isWindows: false,
+    policy: { approvedByAsk: false, analysisOk: true, allowlistSatisfied: true },
+    authorizationPlan: undefined,
+    ...params,
   });
 }
 
 function resolveWindowsShellExecArgv(segment: ExecCommandSegment) {
-  return resolveSystemRunExecArgv({
-    plannedAllowlistArgv: undefined,
+  return resolveArgv({
     argv: ["powershell.exe", "-Command", "safe --version"],
-    security: "allowlist",
-    approvals: resolveAllowlistApprovals(),
-    safeBins: new Set(),
-    safeBinProfiles: {},
-    trustedSafeBinDirs: new Set(),
-    skillBins: [],
-    autoAllowSkills: false,
     isWindows: true,
-    policy: {
-      approvedByAsk: false,
-      analysisOk: true,
-      allowlistSatisfied: true,
-    },
     shellCommand: "safe --version",
     segments: [segment],
     segmentSatisfiedBy: ["allowlist"],
-    authorizationPlan: undefined,
-    cwd: "C:\\workspace",
-    env: undefined,
   });
+}
+
+function resolvedSegment(
+  name: string,
+  tail: string[],
+  resolvedPath?: string,
+  policyBlocked = false,
+): ExecCommandSegment {
+  const executable = {
+    kind: "executable" as const,
+    rawExecutable: name,
+    resolvedPath,
+    executableName: path.win32.basename(resolvedPath ?? name),
+  };
+  return {
+    raw: [name, ...tail].join(" "),
+    argv: [name, ...tail],
+    resolution: {
+      kind: "command",
+      execution: executable,
+      policy: executable,
+      ...(policyBlocked ? { policyBlocked } : {}),
+    },
+  };
 }
 
 function runExecutable(params: {
@@ -61,12 +69,16 @@ function runExecutable(params: {
   env: NodeJS.ProcessEnv;
 }): Promise<{ exitCode: number | null; stdout: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(params.argv[0], params.argv.slice(1), {
-      cwd: params.cwd,
-      env: params.env,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    const child = spawn(
+      expectDefined(params.argv[0], "params.argv[0] test invariant"),
+      params.argv.slice(1),
+      {
+        cwd: params.cwd,
+        env: params.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
     const stdout: Buffer[] = [];
     child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
     child.once("error", reject);
@@ -79,22 +91,9 @@ function runExecutable(params: {
 describe("resolveSystemRunExecArgv", () => {
   it("pins Windows shell execution to the resolved allowlisted executable", async () => {
     const trustedExecutable = "C:\\trusted-bin\\safe.exe";
-    const result = await resolveWindowsShellExecArgv({
-      raw: "safe --version",
-      argv: ["safe", "--version"],
-      resolution: {
-        execution: {
-          rawExecutable: "safe",
-          resolvedPath: trustedExecutable,
-          executableName: "safe.exe",
-        },
-        policy: {
-          rawExecutable: "safe",
-          resolvedPath: trustedExecutable,
-          executableName: "safe.exe",
-        },
-      },
-    });
+    const result = await resolveWindowsShellExecArgv(
+      resolvedSegment("safe", ["--version"], trustedExecutable),
+    );
 
     expect(result).toEqual([trustedExecutable, "--version"]);
   });
@@ -109,22 +108,23 @@ describe("resolveSystemRunExecArgv", () => {
     expect(result).toEqual(["safe", "--version"]);
   });
 
-  it("fails closed when the Windows shell execution plan is blocked", async () => {
-    const result = await resolveWindowsShellExecArgv({
-      raw: "safe --version",
-      argv: ["safe", "--version"],
-      resolution: {
-        policyBlocked: true,
-        execution: {
-          rawExecutable: "safe",
-          executableName: "safe",
-        },
-        policy: {
-          rawExecutable: "safe",
-          executableName: "safe",
-        },
-      },
+  it("fails closed for Windows opaque shell transports before inner argv rewrite", async () => {
+    const trustedExecutable = "C:\\trusted-bin\\safe-tool.exe";
+    const result = await resolveArgv({
+      argv: ["nu.exe", "--commands", "safe-tool arg"],
+      isWindows: true,
+      shellCommand: "safe-tool arg",
+      segments: [resolvedSegment("safe-tool", ["arg"], trustedExecutable)],
+      segmentSatisfiedBy: ["allowlist"],
     });
+
+    expect(result).toBeNull();
+  });
+
+  it("fails closed when the Windows shell execution plan is blocked", async () => {
+    const result = await resolveWindowsShellExecArgv(
+      resolvedSegment("safe", ["--version"], undefined, true),
+    );
 
     expect(result).toBeNull();
   });
@@ -160,6 +160,7 @@ describe("resolveSystemRunExecArgv", () => {
         expect(bareResult.stdout).not.toContain("TRUSTED_EXECUTABLE");
 
         const approvals = resolveExecApprovalsFromFile({
+          agentId: "main",
           file: {
             version: 1,
             defaults: { security: "allowlist", ask: "off", askFallback: "deny" },
@@ -182,16 +183,8 @@ describe("resolveSystemRunExecArgv", () => {
         expect(analysis.analysisOk).toBe(true);
         expect(analysis.allowlistSatisfied).toBe(true);
 
-        const execArgv = await resolveSystemRunExecArgv({
-          plannedAllowlistArgv: undefined,
+        const execArgv = await resolveArgv({
           argv: ["powershell.exe", "-Command", shellCommand],
-          security: "allowlist",
-          approvals,
-          safeBins: new Set(),
-          safeBinProfiles: {},
-          trustedSafeBinDirs: new Set(),
-          skillBins: [],
-          autoAllowSkills: false,
           isWindows: true,
           policy: {
             approvedByAsk: false,
@@ -202,8 +195,6 @@ describe("resolveSystemRunExecArgv", () => {
           segments: analysis.segments,
           segmentSatisfiedBy: analysis.segmentSatisfiedBy,
           authorizationPlan: analysis.authorizationPlan,
-          cwd: workspace,
-          env,
         });
         expect(execArgv?.[0]).toBe(fs.realpathSync(trustedExecutable));
 
@@ -219,30 +210,11 @@ describe("resolveSystemRunExecArgv", () => {
   it.runIf(process.platform !== "win32")(
     "fails closed when shell rewriting has no authorization plan",
     async () => {
-      const env = { PATH: "/usr/bin:/bin" };
-
-      const result = await resolveSystemRunExecArgv({
-        plannedAllowlistArgv: undefined,
+      const result = await resolveArgv({
         argv: ["/bin/sh", "-lc", "head -c 16"],
-        security: "allowlist",
-        approvals: resolveAllowlistApprovals(),
-        safeBins: new Set(),
-        safeBinProfiles: {},
-        trustedSafeBinDirs: new Set(),
-        skillBins: [],
-        autoAllowSkills: false,
-        isWindows: false,
-        policy: {
-          approvedByAsk: false,
-          analysisOk: true,
-          allowlistSatisfied: true,
-        },
         shellCommand: "head -c 16",
         segments: [],
         segmentSatisfiedBy: ["safeBins"],
-        authorizationPlan: undefined,
-        cwd: undefined,
-        env,
       });
 
       expect(result).toBeNull();
@@ -250,7 +222,7 @@ describe("resolveSystemRunExecArgv", () => {
   );
 
   it.runIf(process.platform !== "win32")(
-    "returns rebuilt shell argv when the authorization plan supports rewriting",
+    "fails closed when opaque shell transports use inner allowlist authorization",
     async () => {
       const env = { PATH: "/usr/bin:/bin" };
       const authorizationPlan = await planShellAuthorization({
@@ -262,48 +234,70 @@ describe("resolveSystemRunExecArgv", () => {
       if (!authorizationPlan.ok) {
         throw new Error(authorizationPlan.reason);
       }
-      const safeBinPolicy = resolveExecSafeBinRuntimePolicy({
-        global: { safeBins: ["head"] },
-      });
 
-      const result = await resolveSystemRunExecArgv({
-        plannedAllowlistArgv: undefined,
-        argv: ["/bin/sh", "-lc", "head -c 16"],
-        security: "allowlist",
-        approvals: resolveAllowlistApprovals(),
-        safeBins: safeBinPolicy.safeBins,
-        safeBinProfiles: safeBinPolicy.safeBinProfiles,
-        trustedSafeBinDirs: safeBinPolicy.trustedSafeBinDirs,
-        skillBins: [],
-        autoAllowSkills: false,
-        isWindows: false,
-        policy: {
-          approvedByAsk: false,
-          analysisOk: true,
-          allowlistSatisfied: true,
-        },
+      const result = await resolveArgv({
+        argv: ["nu", "--commands", "head -c 16"],
         shellCommand: "head -c 16",
         segments: authorizationPlan.groups.flatMap((group) =>
           group.candidates.map((candidate) => candidate.sourceSegment),
         ),
-        segmentSatisfiedBy: ["safeBins"],
+        segmentSatisfiedBy: ["allowlist"],
         authorizationPlan,
-        cwd: undefined,
-        env,
       });
 
-      const [candidate] = authorizationPlan.groups[0]?.candidates ?? [];
-      if (!candidate) {
-        throw new Error("expected a safe-bin authorization candidate");
-      }
-      const plannedArgv = resolvePlannedSegmentArgv(candidate.sourceSegment);
-      if (!plannedArgv) {
-        throw new Error("expected a safe-bin execution plan");
-      }
+      expect(result).toBeNull();
+    },
+  );
 
-      expect(result).not.toBeNull();
-      expect(result?.[0]).toBe("/bin/sh");
-      expect(result?.[2]).toBe(plannedArgv.join(" "));
+  it.runIf(process.platform !== "win32")(
+    "rewrites safe-bin shell payloads that end in whitespace",
+    async () => {
+      const { safeBins, safeBinProfiles, trustedSafeBinDirs } =
+        await resolveExecSafeBinRuntimePolicy({
+          global: { safeBins: ["head"] },
+        });
+      const approvals = resolveExecApprovalsFromFile({
+        agentId: "main",
+        file: {
+          version: 1,
+          defaults: { security: "allowlist", ask: "off", askFallback: "deny" },
+        },
+      });
+      const resolveExecArgv = async (payload: string) => {
+        const argv = ["/bin/sh", "-c", payload];
+        const shellCommand = payload.trim();
+        const analysis = await evaluateSystemRunAllowlist({
+          shellCommand,
+          argv,
+          approvals,
+          security: "allowlist",
+          safeBins,
+          safeBinProfiles,
+          trustedSafeBinDirs,
+          cwd: undefined,
+          env: { PATH: "/usr/bin:/bin" },
+          skillBins: [],
+          autoAllowSkills: false,
+        });
+        expect(analysis.segmentSatisfiedBy).toEqual(["safeBins"]);
+        return await resolveArgv({
+          argv,
+          policy: {
+            approvedByAsk: false,
+            analysisOk: analysis.analysisOk,
+            allowlistSatisfied: analysis.allowlistSatisfied,
+          },
+          shellCommand,
+          segments: analysis.segments,
+          segmentSatisfiedBy: analysis.segmentSatisfiedBy,
+          authorizationPlan: analysis.authorizationPlan,
+        });
+      };
+
+      const expected = await resolveExecArgv("head -c 16");
+      expect(expected?.[2]).toMatch(/\/head -c 16$/);
+      await expect(resolveExecArgv("head -c 16\n")).resolves.toEqual(expected);
+      await expect(resolveExecArgv("head -c 16 \t")).resolves.toEqual(expected);
     },
   );
 });

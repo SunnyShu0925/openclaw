@@ -1,465 +1,285 @@
-// Msteams tests cover reply stream controller plugin behavior.
 import { describe, expect, it, vi } from "vitest";
+import { teamsQuotedTableReply } from "./format.test-fixtures.js";
+import { flattenInformativeStatus } from "./informative-status.js";
+import { createStreamMock as makeAcknowledgedStream } from "./reply-dispatcher.test-support.js";
 import { createTeamsReplyStreamController } from "./reply-stream-controller.js";
-
-type StreamCloseResult = { id: string } | undefined;
 
 function makeStream() {
   return {
     emit: vi.fn(),
     update: vi.fn(),
-    close: vi.fn<() => Promise<StreamCloseResult>>(async () => ({ id: "stream-final" })),
+    clearText: vi.fn(),
+    close: vi.fn<() => Promise<{ id: string } | undefined>>(async () => ({ id: "stream-final" })),
     canceled: false,
   };
 }
 
-function makeContext(stream?: ReturnType<typeof makeStream>) {
-  return { activity: { type: "message" }, stream } as never;
-}
+const media = (name: string) => `https://example.test/${name}.png`;
 
+type ControllerOptions = Parameters<typeof createTeamsReplyStreamController>[0];
 function makeController(
-  opts: { conversationType?: string; stream?: ReturnType<typeof makeStream> } = {},
+  stream: ReturnType<typeof makeStream> | ReturnType<typeof makeAcknowledgedStream>,
+  options: Partial<Omit<ControllerOptions, "context">> = {},
 ) {
-  const stream = opts.stream;
   return createTeamsReplyStreamController({
-    conversationType: opts.conversationType ?? "personal",
-    context: makeContext(stream),
+    allowProviderPreview: true,
+    conversationType: "personal",
+    context: { activity: { type: "message" }, stream } as never,
     feedbackLoopEnabled: false,
+    ...options,
   });
 }
+
+function acknowledgedController(text = "abcde") {
+  const stream = makeAcknowledgedStream();
+  const ctrl = makeController(stream);
+  ctrl.onPartialReply({ text });
+  stream.acknowledge(text);
+  return { stream, ctrl };
+}
+
+const acknowledged = { visibleReplySent: true, messageId: "stream-acknowledged" };
+const replacement = "provider replacement";
+const progressConfig = {
+  streaming: { mode: "progress", progress: { toolProgress: true, label: "Working" } },
+} as const;
 
 describe("createTeamsReplyStreamController", () => {
-  it("emits chunks via stream.emit when tokens arrive", () => {
+  it.each([
+    ["normalizes cumulative whitespace", ["Intro\n\n ", "Intro\n\nNext"], ["Intro\n\n ", "Next"]],
+    ["ignores duplicate/shorter snapshots", ["abcdef", "abc", "abcdef"], ["abcdef"]],
+  ] satisfies [string, string[], string[]][])("%s", (_name, partials, emitted) => {
     const stream = makeStream();
-    const ctrl = makeController({ stream });
-    ctrl.onPartialReply({ text: "hello" });
-    expect(stream.emit).toHaveBeenCalledWith("hello");
+    const ctrl = makeController(stream);
+    for (const text of partials) {
+      ctrl.onPartialReply({ text });
+    }
+    expect(stream.emit.mock.calls).toEqual(emitted.map((text) => [text]));
   });
 
-  it("emits only the delta when openclaw sends cumulative text on each chunk", () => {
-    // openclaw's reply pipeline calls onPartialReply with the cumulative
-    // text-so-far on every chunk. The SDK's HttpStream APPENDS each emit() to
-    // its internal text buffer (this.text += activity.text). Without delta
-    // conversion, the SDK accumulates "chunk1 + chunk2 + chunk3" and the user
-    // sees the message duplicated on each progress update (real bug observed
-    // 2026-05-06: a sonnet rendered with each line repeated alongside the
-    // previous full state).
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    ctrl.onPartialReply({ text: "Here's one for you:\nThe morning" });
-    ctrl.onPartialReply({ text: "Here's one for you:\nThe morning light" });
-    ctrl.onPartialReply({ text: "Here's one for you:\nThe morning light breaks" });
-    expect(stream.emit).toHaveBeenNthCalledWith(1, "Here's one for you:\nThe morning");
-    expect(stream.emit).toHaveBeenNthCalledWith(2, " light");
-    expect(stream.emit).toHaveBeenNthCalledWith(3, " breaks");
+  it("retains an acknowledged replacement when stream close produces no activity", async () => {
+    const { stream, ctrl } = acknowledgedController();
+    ctrl.onPartialReply({ text: replacement });
+    expect(
+      ctrl.preparePayload({ text: replacement, mediaUrl: media("replacement") }),
+    ).toBeUndefined();
+    stream.acknowledge(replacement);
+    stream.close.mockResolvedValueOnce(undefined);
+
+    await expect(ctrl.finalize()).resolves.toEqual({
+      ...acknowledged,
+      content: replacement,
+      logicalContent: replacement,
+      postNativePayloads: [{ text: undefined, mediaUrl: media("replacement") }],
+    });
   });
 
-  it("ignores duplicate or out-of-order partial replies that don't extend the text", () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
+  it("rejects a delayed common-prefix chunk while awaiting replacement acknowledgement", async () => {
+    const stream = makeAcknowledgedStream();
+    const ctrl = makeController(stream);
+
     ctrl.onPartialReply({ text: "abcdef" });
-    ctrl.onPartialReply({ text: "abc" }); // shorter — could be edit-in-place semantics
-    ctrl.onPartialReply({ text: "abcdef" }); // back to known length
-    expect(stream.emit).toHaveBeenCalledTimes(1);
-    expect(stream.emit).toHaveBeenCalledWith("abcdef");
-  });
+    ctrl.onPartialReply({ text: "abcXYZ" });
+    expect(ctrl.preparePayload({ text: "abcXYZ" })).toBeUndefined();
+    stream.acknowledge("abc");
+    stream.close.mockRejectedValueOnce(new Error("close failed"));
 
-  it("does not touch native stream on reply start before text or progress work", async () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-
-    await ctrl.onReplyStart();
-    await ctrl.onReplyStart();
-
-    expect(stream.update).not.toHaveBeenCalled();
-    expect(stream.emit).not.toHaveBeenCalled();
-    expect(ctrl.preparePayload({ text: "tool-only response" })).toEqual({
-      text: "tool-only response",
-    });
-    await ctrl.finalize();
-    expect(stream.close).not.toHaveBeenCalled();
-  });
-
-  it("suppresses block delivery when text was streamed", () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    ctrl.onPartialReply({ text: "streamed" });
-    expect(ctrl.preparePayload({ text: "streamed" })).toBeUndefined();
-  });
-
-  it("strips text but keeps media when text was streamed and payload has media", () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    ctrl.onPartialReply({ text: "streamed" });
-    expect(ctrl.preparePayload({ text: "streamed", mediaUrl: "https://x/y.png" })).toEqual({
-      text: undefined,
-      mediaUrl: "https://x/y.png",
+    await expect(ctrl.finalize()).resolves.toEqual({
+      visibleReplySent: false,
+      logicalContent: "abcXYZ",
+      postNativePayloads: [{ text: "abcXYZ" }],
     });
   });
 
-  it("allows fallback delivery for second text segment after tool calls", () => {
+  it("uses the latest partial when no final text payload follows a rewrite", async () => {
+    const { ctrl } = acknowledgedController();
+    ctrl.onPartialReply({ text: "abXYZ" });
+    ctrl.onPartialReply({ text: "abcdef" });
+    expect(ctrl.preparePayload({ mediaUrl: media("final") })).toBeUndefined();
+
+    await expect(ctrl.finalize()).resolves.toEqual({
+      visibleReplySent: true,
+      messageId: "stream-final",
+      content: "abcdef",
+      logicalContent: "abcdef",
+      postNativePayloads: [{ mediaUrl: media("final") }],
+    });
+  });
+
+  it("preserves held payload order after replacement close fails", async () => {
+    const { stream, ctrl } = acknowledgedController();
+    ctrl.onPartialReply({ text: replacement });
+    expect(ctrl.preparePayload({ mediaUrl: media("before") })).toBeUndefined();
+    stream.close.mockRejectedValueOnce(new Error("network failure"));
+    expect(ctrl.preparePayload({ text: replacement })).toBeUndefined();
+    expect(ctrl.preparePayload({ text: "later payload" })).toBeUndefined();
+
+    await expect(ctrl.finalize()).resolves.toEqual({
+      ...acknowledged,
+      content: "abcde",
+      logicalContent: "provider replacement\nlater payload",
+      postNativePayloads: [
+        { mediaUrl: media("before") },
+        { text: replacement },
+        { text: "later payload" },
+      ],
+    });
+  });
+
+  it("keeps later partial segments whole after settlement", async () => {
     const stream = makeStream();
-    const ctrl = makeController({ stream });
+    const ctrl = makeController(stream);
 
     ctrl.onPartialReply({ text: "First segment" });
     expect(ctrl.preparePayload({ text: "First segment" })).toBeUndefined();
+    expect(ctrl.claimNativeDelivery()).toBe(true);
+    await ctrl.finalize();
 
+    ctrl.onPartialReply({ text: "Second segment after tools" });
     const result = ctrl.preparePayload({ text: "Second segment after tools" });
     expect(result).toEqual({ text: "Second segment after tools" });
   });
 
-  it("uses fallback even when onPartialReply fires after stream finalization is pending", () => {
+  it("preserves disabled quoted tables when finalizing formatted replies", async () => {
+    const { source: text, expected } = teamsQuotedTableReply;
     const stream = makeStream();
-    const ctrl = makeController({ stream });
+    const ctrl = makeController(stream, { tableMode: "off" });
 
-    ctrl.onPartialReply({ text: "First segment" });
-    expect(ctrl.preparePayload({ text: "First segment" })).toBeUndefined();
-
-    ctrl.onPartialReply({ text: "Second segment" });
-    expect(stream.emit).toHaveBeenCalledTimes(1);
-    expect(ctrl.preparePayload({ text: "Second segment" })).toEqual({ text: "Second segment" });
+    ctrl.onPartialReply({ text });
+    expect(ctrl.preparePayload({ text })).toBeUndefined();
+    await ctrl.finalize();
+    expect(stream.emit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "message", text: expected }),
+    );
   });
 
-  it("delivers all later segments across 3+ tool call rounds", () => {
+  it("cancels the pending progress gate at finalize so no stale card posts after close", async () => {
+    vi.useFakeTimers();
     const stream = makeStream();
-    const ctrl = makeController({ stream });
+    try {
+      const ctrl = makeController(stream, { msteamsConfig: progressConfig });
 
-    ctrl.onPartialReply({ text: "Segment 1" });
-    expect(ctrl.preparePayload({ text: "Segment 1" })).toBeUndefined();
+      await ctrl.pushItemEvent({ itemId: "search", title: "tool: search", phase: "start" });
+      ctrl.preparePayload({ text: "done" });
+      await ctrl.finalize();
+      expect(stream.update).not.toHaveBeenCalled();
 
-    ctrl.onPartialReply({ text: "Segment 2" });
-    expect(ctrl.preparePayload({ text: "Segment 2" })).toEqual({ text: "Segment 2" });
-
-    ctrl.onPartialReply({ text: "Segment 3" });
-    expect(ctrl.preparePayload({ text: "Segment 3" })).toEqual({ text: "Segment 3" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(stream.update).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("passes media+text payload through fully after stream finalization is pending", () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-
-    ctrl.onPartialReply({ text: "Streamed text" });
-    expect(ctrl.preparePayload({ text: "Streamed text" })).toBeUndefined();
-
-    expect(
-      ctrl.preparePayload({
-        text: "Post-tool text with image",
-        mediaUrl: "https://example.com/tool-output.png",
-      }),
-    ).toEqual({
-      text: "Post-tool text with image",
-      mediaUrl: "https://example.com/tool-output.png",
-    });
-  });
-
-  it("drops the payload after the stream is canceled (e.g. user Stop)", () => {
-    // After the user presses Stop in Teams, the streamed prefix is already
-    // visible. Returning the full payload here would render as a SECOND
-    // message containing everything — defeating the cancel intent.
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    ctrl.onPartialReply({ text: "partial" });
-    stream.canceled = true;
-    expect(ctrl.preparePayload({ text: "partial complete" })).toBeUndefined();
-  });
-
-  it("drops the payload even when it carries media after cancel", () => {
-    // Cancel honored consistently — no leftover media bubble lands either.
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    ctrl.onPartialReply({ text: "partial" });
-    stream.canceled = true;
-    expect(
-      ctrl.preparePayload({ text: "partial complete", mediaUrl: "https://x/y.png" }),
-    ).toBeUndefined();
-  });
-
-  it("falls back to block delivery when no tokens were streamed", () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    expect(ctrl.preparePayload({ text: "tool-only response" })).toEqual({
-      text: "tool-only response",
-    });
-  });
-
-  it("closes the stream in finalize after streamed text payload was suppressed", async () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    ctrl.onPartialReply({ text: "streamed" });
-    expect(ctrl.preparePayload({ text: "streamed" })).toBeUndefined();
-    await expect(ctrl.finalize()).resolves.toBeUndefined();
-    expect(stream.close).toHaveBeenCalled();
-  });
-
-  it("returns suppressed final payload when stream close produces no final activity", async () => {
-    const stream = makeStream();
+  it("streams the rendered progress final so close extends the acknowledged text", async () => {
+    const stream = makeAcknowledgedStream();
     stream.close.mockResolvedValueOnce(undefined);
-    const ctrl = makeController({ stream });
+    const ctrl = makeController(stream, { msteamsConfig: progressConfig });
 
-    ctrl.onPartialReply({ text: "streamed" });
-    expect(ctrl.preparePayload({ text: "streamed final" })).toBeUndefined();
-
-    await expect(ctrl.finalize()).resolves.toEqual({ text: "streamed final" });
-  });
-
-  it("returns text-only fallback when stream close no-ops after media already queued", async () => {
-    const stream = makeStream();
-    stream.close.mockResolvedValueOnce(undefined);
-    const ctrl = makeController({ stream });
-
-    ctrl.onPartialReply({ text: "streamed" });
-    expect(ctrl.preparePayload({ text: "streamed final", mediaUrl: "https://x/y.png" })).toEqual({
-      text: undefined,
-      mediaUrl: "https://x/y.png",
-    });
+    expect(ctrl.preparePayload({ text: "# Status" })).toBeUndefined();
+    stream.acknowledge("**Status**");
 
     await expect(ctrl.finalize()).resolves.toEqual({
-      text: "streamed final",
-      mediaUrl: undefined,
-      mediaUrls: undefined,
+      ...acknowledged,
+      content: "**Status**",
+      logicalContent: "# Status",
     });
+    expect(stream.clearText).not.toHaveBeenCalled();
   });
 
-  it("returns suppressed final payload when stream close throws", async () => {
+  it.each(["settled", "canceled"] as const)("ignores progress after %s", async (phase) => {
     const stream = makeStream();
-    stream.close.mockRejectedValueOnce(new Error("close failed"));
-    const ctrl = makeController({ stream });
-
-    ctrl.onPartialReply({ text: "streamed" });
-    expect(ctrl.preparePayload({ text: "streamed final" })).toBeUndefined();
-
-    await expect(ctrl.finalize()).resolves.toEqual({ text: "streamed final" });
-  });
-
-  it("does not close the stream in finalize when no tokens were emitted", async () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    await ctrl.finalize();
-    expect(stream.close).not.toHaveBeenCalled();
-  });
-
-  it("streams compact Teams progress lines when tool progress is enabled", async () => {
-    const stream = makeStream();
-    const ctrl = createTeamsReplyStreamController({
-      conversationType: "personal",
-      context: makeContext(stream),
-      feedbackLoopEnabled: false,
-      log: { debug: vi.fn() } as never,
-      msteamsConfig: {
-        streaming: {
-          mode: "progress",
-          progress: {
-            label: "Working",
-            maxLines: 3,
-          },
-        },
-      } as never,
-    });
-
-    await ctrl.pushProgressLine("tool: search");
-    await ctrl.pushProgressLine("tool: exec");
-
-    expect(stream.update).toHaveBeenLastCalledWith("Working\n\n- tool: search\n- tool: exec");
-  });
-
-  it("suppresses block delivery when progress final text is emitted to the stream", () => {
-    const stream = makeStream();
-    const ctrl = createTeamsReplyStreamController({
-      conversationType: "personal",
-      context: makeContext(stream),
-      feedbackLoopEnabled: false,
-      msteamsConfig: { streaming: { mode: "progress" } } as never,
-    });
-
-    expect(ctrl.preparePayload({ text: "complete final answer" })).toBeUndefined();
-    expect(stream.emit).toHaveBeenCalledWith("complete final answer");
-  });
-
-  it("falls back to normal delivery when progress final streaming fails", () => {
-    const stream = makeStream();
-    stream.emit.mockImplementation(() => {
-      throw new Error("progress final failed");
-    });
-    const ctrl = createTeamsReplyStreamController({
-      conversationType: "personal",
-      context: makeContext(stream),
-      feedbackLoopEnabled: false,
-      log: { debug: vi.fn() } as never,
-      msteamsConfig: { streaming: { mode: "progress" } } as never,
-    });
-
-    expect(ctrl.preparePayload({ text: "complete final answer" })).toEqual({
-      text: "complete final answer",
-    });
-  });
-
-  it("does not close a canceled stream in finalize", async () => {
-    const stream = makeStream();
-    const ctrl = makeController({ stream });
-    ctrl.onPartialReply({ text: "partial" });
-    stream.canceled = true;
-    await ctrl.finalize();
-    expect(stream.close).not.toHaveBeenCalled();
-  });
-
-  describe("StreamCancelledError handling", () => {
-    function makeCancelError(): Error {
-      const err = new Error("stream canceled");
-      err.name = "StreamCancelledError";
-      return err;
+    stream.canceled = phase === "canceled";
+    const ctrl = makeController(stream, { msteamsConfig: progressConfig });
+    const failure = {
+      itemId: "tool:exec",
+      name: "exec",
+      title: "Exec",
+      phase: "end",
+      status: "failed",
+    };
+    if (phase === "settled") {
+      expect(ctrl.preparePayload({ text: "complete final answer" })).toBeUndefined();
+      await ctrl.pushPlanProgress([{ step: "Late plan", status: "in_progress" }]);
+      await ctrl.pushItemEvent(failure);
+      await ctrl.finalize();
+      await ctrl.pushPlanProgress([{ step: "Late settled plan", status: "in_progress" }]);
     }
+    await ctrl.pushItemEvent(failure);
+    expect(stream.update).not.toHaveBeenCalled();
+  });
 
-    it("swallows StreamCancelledError thrown from stream.emit (Stop button race)", () => {
-      const stream = makeStream();
-      stream.emit.mockImplementation(() => {
-        throw makeCancelError();
-      });
-      const ctrl = makeController({ stream });
-      // Must not throw — the SDK throws this synchronously when _canceled
-      // flipped between our pre-check and the emit call (or when no pre-check
-      // happens at all). An uncaught throw here crashes the gateway process
-      // since it surfaces as an unhandled promise rejection in async paths.
-      expect(() => ctrl.onPartialReply({ text: "after stop" })).not.toThrow();
-    });
+  describe("canceled native stream", () => {
+    it.each(["text", "media"] as const)(
+      "preserves independent %s after an acknowledged fallback",
+      async (kind) => {
+        const { stream, ctrl } = acknowledgedController("hello");
+        stream.close.mockRejectedValueOnce(new Error("network failure"));
+        ctrl.onPartialReply({ text: "hello world" });
+        if (kind === "text") {
+          expect(ctrl.preparePayload({ text: "hello world" })).toBeUndefined();
+          await expect(ctrl.finalize()).resolves.toMatchObject({
+            fallbackPayload: { text: " world" },
+          });
+          expect(ctrl.preparePayload({ text: "hello again" })).toEqual({ text: "hello again" });
+        } else {
+          expect(ctrl.preparePayload({ text: "hello", mediaUrl: media("image") })).toEqual({
+            text: undefined,
+            mediaUrl: media("image"),
+          });
+          expect((await ctrl.finalize()).fallbackPayload).toBeUndefined();
+        }
+      },
+    );
 
-    it("swallows StreamCancelledError thrown from progress stream.update", async () => {
-      const stream = makeStream();
-      stream.update.mockImplementation(() => {
-        throw makeCancelError();
-      });
-      const ctrl = createTeamsReplyStreamController({
-        conversationType: "personal",
-        context: makeContext(stream),
-        feedbackLoopEnabled: false,
-        msteamsConfig: { streaming: { mode: "progress" } } as never,
-      });
-      await expect(ctrl.noteProgressWork({ toolName: "exec" })).resolves.toBeUndefined();
-    });
+    it("ignores unrelated, informative, and out-of-order stream acknowledgements", async () => {
+      const stream = makeAcknowledgedStream();
+      const ctrl = makeController(stream);
 
-    it("swallows StreamCancelledError thrown from stream.emit during finalize", async () => {
-      const stream = makeStream();
-      const ctrl = makeController({ stream });
-      ctrl.onPartialReply({ text: "partial" });
-      // Cancel after we've started streaming, then make the final emit throw.
-      stream.emit.mockImplementation(() => {
-        throw makeCancelError();
-      });
-      // Must not throw — finalize's pre-check on stream.canceled may miss
-      // the cancellation that happens between check and emit.
-      await expect(ctrl.finalize()).resolves.toBeUndefined();
-    });
-
-    it("latches streamFailed (and does not throw) on non-cancel errors from stream.emit", () => {
-      const stream = makeStream();
-      stream.emit.mockImplementation(() => {
-        throw new Error("network failure");
-      });
-      const ctrl = makeController({ stream });
-      // Must not propagate — the rest of the reply pipeline needs to keep
-      // running so preparePayload can fall back to block delivery.
-      expect(() => ctrl.onPartialReply({ text: "boom" })).not.toThrow();
-      // Stream is no longer considered active once it has failed.
-      expect(ctrl.isStreamActive()).toBe(false);
-    });
-
-    it("falls back to block delivery when stream.emit fails after tokens were emitted", () => {
-      const stream = makeStream();
-      const ctrl = makeController({ stream });
-      // First chunk succeeds — tokensEmitted goes true.
       ctrl.onPartialReply({ text: "hello" });
-      expect(stream.emit).toHaveBeenCalledTimes(1);
-      // Second chunk fails for a non-cancel reason.
-      stream.emit.mockImplementation(() => {
-        throw new Error("network failure");
-      });
+      stream.acknowledge("hello", { type: "message" });
+      stream.acknowledge("hello", { channelData: { streamType: "informative" } });
+      stream.acknowledge("unrelated");
+      stream.acknowledge("he");
+      stream.acknowledge("hello", { id: "different-stream" });
+      stream.acknowledge("h");
+      stream.close.mockRejectedValueOnce(new Error("network failure"));
       ctrl.onPartialReply({ text: "hello world" });
-      // Without the streamFailed latch, preparePayload would suppress the
-      // payload because tokens were emitted; the user would see only "hello".
-      // With the latch, block delivery sends the full final reply.
-      const result = ctrl.preparePayload({ text: "hello world final" });
-      expect(result).toEqual(expect.objectContaining({ text: "hello world final" }));
-    });
 
-    it("preserves the no-duplicate behavior for the active streamed segment", () => {
-      const stream = makeStream();
-      const ctrl = makeController({ stream });
-      ctrl.onPartialReply({ text: "hello" });
-      // No failure — preparePayload should still suppress block delivery for
-      // the active streamed segment so the streamed text isn't duplicated.
       expect(ctrl.preparePayload({ text: "hello world" })).toBeUndefined();
-    });
-
-    it("swallows non-cancel errors from stream.close during finalize", async () => {
-      const stream = makeStream();
-      const ctrl = makeController({ stream });
-      ctrl.onPartialReply({ text: "partial" });
-      expect(ctrl.preparePayload({ text: "partial final" })).toBeUndefined();
-      stream.close.mockImplementation(async () => {
-        throw new Error("close failed");
+      await expect(ctrl.finalize()).resolves.toMatchObject({
+        fallbackPayload: { text: "llo world" },
       });
-      // Finalize must not propagate; it returns the retained payload so the
-      // dispatcher can fall back to normal Teams delivery.
-      await expect(ctrl.finalize()).resolves.toEqual({ text: "partial final" });
     });
 
     it("treats post-cancel stream as inactive without further emit attempts", () => {
       const stream = makeStream();
-      stream.emit.mockImplementationOnce(() => {
-        throw makeCancelError();
-      });
-      const ctrl = makeController({ stream });
-      ctrl.onPartialReply({ text: "first chunk after stop" });
-      // Subsequent partial replies should short-circuit and not call emit
-      // again (the SDK would throw on every call once canceled).
+      const ctrl = makeController(stream);
+      ctrl.onPartialReply({ text: "first chunk" });
+      stream.canceled = true;
       ctrl.onPartialReply({ text: "second chunk" });
       ctrl.onPartialReply({ text: "third chunk" });
       expect(stream.emit).toHaveBeenCalledTimes(1);
       expect(ctrl.isStreamActive()).toBe(false);
     });
   });
+});
 
-  describe("non-personal conversation", () => {
-    it("does not stream in channels — onPartialReply is a no-op", () => {
-      const stream = makeStream();
-      const ctrl = makeController({ conversationType: "channel", stream });
-      ctrl.onPartialReply({ text: "anything" });
-      expect(stream.emit).not.toHaveBeenCalled();
-    });
+describe("flattenInformativeStatus", () => {
+  const bytes = (v: string) => new TextEncoder().encode(v).length;
 
-    it("hasStream returns false for channels", () => {
-      const ctrl = makeController({ conversationType: "channel", stream: makeStream() });
-      expect(ctrl.hasStream()).toBe(false);
-    });
-
-    it("preparePayload returns payload unchanged for channels", () => {
-      const ctrl = makeController({ conversationType: "channel", stream: makeStream() });
-      expect(ctrl.preparePayload({ text: "hi" })).toEqual({ text: "hi" });
-    });
+  it("keeps the newest rows within 1000 characters", () => {
+    const rows = Array.from({ length: 40 }, (_, i) => `row ${i} ${"x".repeat(40)}`);
+    const out = flattenInformativeStatus(rows.join("\n"));
+    expect(out.length).toBeLessThanOrEqual(1000);
+    expect(out.startsWith("…")).toBe(true);
+    expect(out.endsWith(rows.at(-1)!)).toBe(true);
   });
 
-  describe("isStreamActive", () => {
-    it("returns false before any tokens arrive", () => {
-      expect(makeController({ stream: makeStream() }).isStreamActive()).toBe(false);
-    });
-
-    it("returns true while receiving tokens", () => {
-      const ctrl = makeController({ stream: makeStream() });
-      ctrl.onPartialReply({ text: "tokens" });
-      expect(ctrl.isStreamActive()).toBe(true);
-    });
-
-    it("returns false when stream is canceled", () => {
-      const stream = makeStream();
-      const ctrl = makeController({ stream });
-      ctrl.onPartialReply({ text: "tokens" });
-      stream.canceled = true;
-      expect(ctrl.isStreamActive()).toBe(false);
-    });
-
-    it("returns false for non-personal conversations", () => {
-      const ctrl = makeController({ conversationType: "channel", stream: makeStream() });
-      ctrl.onPartialReply({ text: "tokens" });
-      expect(ctrl.isStreamActive()).toBe(false);
-    });
+  it("enforces the byte limit without splitting a joined emoji", () => {
+    const grapheme = "👩🏽‍💻";
+    const out = flattenInformativeStatus(grapheme.repeat(200));
+    expect(out).toBe(`…${grapheme.repeat(68)}`);
+    expect(bytes(out)).toBe(1023);
   });
 });

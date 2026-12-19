@@ -1,42 +1,63 @@
-// Runs startup update checks and optional auto-update handoff.
 import { createHash, randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import {
   asDateTimestampMs,
   timestampMsToIsoString,
 } from "@openclaw/normalization-core/number-coercion";
-import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import type {
+  UpdateAvailable,
+  UpdateScheduleState,
+} from "../../packages/gateway-protocol/src/index.js";
+import { sanitizeTerminalText } from "../../packages/terminal-core/src/safe-text.js";
 import { formatCliCommand } from "../cli/command-format.js";
-import { getRuntimeConfig } from "../config/config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { runCommandWithTimeout } from "../process/exec.js";
-import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
+import { computeNextRunAtMs } from "../cron/schedule.js";
 import {
-  openOpenClawStateDatabase,
-  runOpenClawStateWriteTransaction,
-} from "../state/openclaw-state-db.js";
+  readConfigMachineStateAsync,
+  writeConfigMachineStateAsync,
+} from "../state/config-machine-state-async.js";
+import { canWriteUpdatePackage } from "../update/package-write-access.js";
 import { VERSION } from "../version.js";
 import { isTruthyEnvValue } from "./env.js";
+import type { GatewayActiveWorkInspectors } from "./gateway-active-work.js";
 import {
-  executeSqliteQuerySync,
-  executeSqliteQueryTakeFirstSync,
-  getNodeSqliteKysely,
-} from "./kysely-sync.js";
-import { resolveOpenClawPackageRoot } from "./openclaw-root.js";
+  EXTERNAL_SUPERVISOR_UPDATE_REQUIRED_REASON,
+  isGatewayExternallySupervised,
+} from "./gateway-supervision.js";
+import { compareSemverStrings } from "./npm-registry-spec.js";
+import { detectRespawnSupervisor } from "./supervisor-markers.js";
+import { checkTelemetryUpdate } from "./telemetry.js";
+import { UpdateCampaignController } from "./update-campaign.js";
 import {
-  resolveGatewayRestartDeferralTimeoutMs,
-  scheduleGatewaySigusr1Restart,
-} from "./restart.js";
-import { detectRespawnSupervisor, type RespawnSupervisor } from "./supervisor-markers.js";
-import { normalizeUpdateChannel, DEFAULT_PACKAGE_CHANNEL } from "./update-channels.js";
-import { compareSemverStrings, resolveNpmChannelTag, checkUpdateStatus } from "./update-check.js";
-import { CONTROL_PLANE_UPDATE_HANDOFF_STARTED_REASON } from "./update-control-plane-sentinel.js";
-import { startManagedServiceUpdateHandoff } from "./update-managed-service-handoff.js";
+  channelToNpmTag,
+  normalizeUpdateChannel,
+  resolveEffectiveUpdateChannel,
+  DEFAULT_PACKAGE_CHANNEL,
+  type UpdateChannel,
+} from "./update-channels.js";
+import {
+  currentUpdateCheckLifecycle,
+  type UpdateCheckLifecycle,
+} from "./update-check-lifecycle.js";
+import { resolveNpmChannelTag, type UpdateCheckResult } from "./update-check.js";
+import { devUpdateTargetFromGitTarget } from "./update-dev-target.js";
+import { prepareStartupUpdateInstall, withUpdateInstallStatus } from "./update-install-status.js";
+import type { StartupInstallStatus } from "./update-install-status.types.js";
+import { owesAutomaticPluginRetry, UPDATE_OWED_STEP_HISTORY } from "./update-run-owed-step.js";
+import { listUpdateRunsAsync } from "./update-run-reader.js";
+import { runCampaignUpdate, type AutoUpdateRunner } from "./update-startup-auto-run.js";
+import { canRunDevGitCampaign, resolveDevGitUpdate } from "./update-startup-refresh.js";
+import {
+  getUpdateAvailable,
+  getUpdateSchedule,
+  retireUpdateTarget,
+  setUpdateAvailableCache,
+  setUpdateScheduleCache,
+  withoutUpdateCampaign,
+} from "./update-status-state.js";
 
 type UpdateCheckState = {
   lastCheckedAt?: string;
+  lastCheckedChannel?: UpdateChannel;
   lastNotifiedVersion?: string;
   lastNotifiedTag?: string;
   lastAvailableVersion?: string;
@@ -47,223 +68,95 @@ type UpdateCheckState = {
   autoFirstSeenAt?: string;
   autoLastAttemptVersion?: string;
   autoLastAttemptAt?: string;
-  autoLastSuccessVersion?: string;
-  autoLastSuccessAt?: string;
 };
 
-type AutoUpdatePolicy = {
-  enabled: boolean;
-  stableDelayHours: number;
-  stableJitterHours: number;
-  betaCheckIntervalHours: number;
-};
-
-type AutoUpdateRunResult = {
-  ok: boolean;
-  code: number | null;
-  stdout?: string;
-  stderr?: string;
-  reason?: string;
-  command?: string;
-  logPath?: string;
-};
-
-export type UpdateAvailable = {
-  currentVersion: string;
-  latestVersion: string;
-  channel: string;
-};
-
-let updateAvailableCache: UpdateAvailable | null = null;
-
-export function getUpdateAvailable(): UpdateAvailable | null {
-  return updateAvailableCache;
+export async function getUpdateEffectiveChannel(): Promise<UpdateChannel> {
+  const { status } = await currentUpdateCheckLifecycle().initialize();
+  return resolveEffectiveUpdateChannel({
+    currentVersion: VERSION,
+    installKind: status.installKind,
+    git: status.git,
+  }).channel;
 }
 
-export function resetUpdateAvailableStateForTest(): void {
-  updateAvailableCache = null;
-}
-
-const UPDATE_CHECK_STATE_KEY = "default";
+const UPDATE_CHECK_STATE_KEY = "update.checkState";
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
-const AUTO_UPDATE_COMMAND_TIMEOUT_MS = 45 * 60 * 1000;
-const AUTO_STABLE_DELAY_HOURS_DEFAULT = 6;
-const AUTO_STABLE_JITTER_HOURS_DEFAULT = 12;
-const AUTO_BETA_CHECK_INTERVAL_HOURS_DEFAULT = 1;
-const MANAGED_AUTO_UPDATE_SYSTEMD_RESTART_GRACE_MS = 2000;
+const AUTO_STABLE_DELAY_HOURS = 6;
+const AUTO_STABLE_JITTER_HOURS = 12;
 
-type UpdateCheckStateDatabase = Pick<OpenClawStateKyselyDatabase, "update_check_state">;
+function autoScheduleWindow(cfg: OpenClawConfig, nowMs: number): number | undefined {
+  const expr = cfg.update?.auto?.schedule;
+  if (!expr) {
+    return undefined;
+  }
+  const minute = Math.floor(nowMs / 60_000) * 60_000;
+  const occurrence = computeNextRunAtMs({ kind: "cron", expr }, minute - 1);
+  return occurrence !== undefined && occurrence <= nowMs && occurrence < minute + 60_000
+    ? occurrence
+    : undefined;
+}
 
-function shouldSkipCheck(allowInTests: boolean): boolean {
-  if (allowInTests) {
+function hasRecentAutoAttempt(cfg: OpenClawConfig, lastAttemptAt: number | null, nowMs: number) {
+  if (lastAttemptAt === null || !Number.isFinite(lastAttemptAt)) {
     return false;
   }
-  if (process.env.VITEST || process.env.NODE_ENV === "test") {
-    return true;
+  if (!cfg.update?.auto?.schedule) {
+    return nowMs - lastAttemptAt < ONE_HOUR_MS;
   }
-  return false;
+  const window = autoScheduleWindow(cfg, nowMs);
+  return window === undefined || lastAttemptAt >= window;
 }
 
-function resolveAutoUpdatePolicy(cfg: OpenClawConfig): AutoUpdatePolicy {
-  const auto = cfg.update?.auto;
-  const stableDelayHours =
-    typeof auto?.stableDelayHours === "number" && Number.isFinite(auto.stableDelayHours)
-      ? Math.max(0, auto.stableDelayHours)
-      : AUTO_STABLE_DELAY_HOURS_DEFAULT;
-  const stableJitterHours =
-    typeof auto?.stableJitterHours === "number" && Number.isFinite(auto.stableJitterHours)
-      ? Math.max(0, auto.stableJitterHours)
-      : AUTO_STABLE_JITTER_HOURS_DEFAULT;
-  const betaCheckIntervalHours =
-    typeof auto?.betaCheckIntervalHours === "number" && Number.isFinite(auto.betaCheckIntervalHours)
-      ? Math.max(0.25, auto.betaCheckIntervalHours)
-      : AUTO_BETA_CHECK_INTERVAL_HOURS_DEFAULT;
-
-  return {
-    enabled: Boolean(auto?.enabled),
-    stableDelayHours,
-    stableJitterHours,
-    betaCheckIntervalHours,
-  };
-}
-
-function resolveCheckIntervalMs(cfg: OpenClawConfig): number {
+export function resolveCheckIntervalMs(
+  cfg: OpenClawConfig,
+  installKind?: UpdateCheckResult["installKind"],
+): number {
   const channel = normalizeUpdateChannel(cfg.update?.channel) ?? DEFAULT_PACKAGE_CHANNEL;
-  const auto = resolveAutoUpdatePolicy(cfg);
-  if (!auto.enabled) {
-    return UPDATE_CHECK_INTERVAL_MS;
-  }
-  if (channel === "beta") {
-    return Math.max(ONE_HOUR_MS / 4, Math.floor(auto.betaCheckIntervalHours * ONE_HOUR_MS));
-  }
-  if (channel === "stable") {
-    return ONE_HOUR_MS;
-  }
-  return UPDATE_CHECK_INTERVAL_MS;
-}
-
-function presentString(value: string | null): string | undefined {
-  return value ?? undefined;
+  return (channel === "stable" && installKind === "package") ||
+    (cfg.update?.auto?.enabled &&
+      (channel === "stable" || channel === "beta" || (channel === "dev" && installKind === "git")))
+    ? ONE_HOUR_MS
+    : UPDATE_CHECK_INTERVAL_MS;
 }
 
 async function readState(): Promise<UpdateCheckState> {
-  const database = openOpenClawStateDatabase();
-  const stateDb = getNodeSqliteKysely<UpdateCheckStateDatabase>(database.db);
-  const row = executeSqliteQueryTakeFirstSync(
-    database.db,
-    stateDb
-      .selectFrom("update_check_state")
-      .selectAll()
-      .where("state_key", "=", UPDATE_CHECK_STATE_KEY),
-  );
-  if (!row) {
-    return {};
-  }
-  return {
-    lastCheckedAt: presentString(row.last_checked_at),
-    lastNotifiedVersion: presentString(row.last_notified_version),
-    lastNotifiedTag: presentString(row.last_notified_tag),
-    lastAvailableVersion: presentString(row.last_available_version),
-    lastAvailableTag: presentString(row.last_available_tag),
-    autoInstallId: presentString(row.auto_install_id),
-    autoFirstSeenVersion: presentString(row.auto_first_seen_version),
-    autoFirstSeenTag: presentString(row.auto_first_seen_tag),
-    autoFirstSeenAt: presentString(row.auto_first_seen_at),
-    autoLastAttemptVersion: presentString(row.auto_last_attempt_version),
-    autoLastAttemptAt: presentString(row.auto_last_attempt_at),
-    autoLastSuccessVersion: presentString(row.auto_last_success_version),
-    autoLastSuccessAt: presentString(row.auto_last_success_at),
-  };
+  return (await readConfigMachineStateAsync<UpdateCheckState>(UPDATE_CHECK_STATE_KEY)) ?? {};
 }
 
 async function writeState(state: UpdateCheckState): Promise<void> {
-  const updatedAtMs = Date.now();
-  runOpenClawStateWriteTransaction(({ db }) => {
-    const stateDb = getNodeSqliteKysely<UpdateCheckStateDatabase>(db);
-    executeSqliteQuerySync(
-      db,
-      stateDb.deleteFrom("update_check_state").where("state_key", "=", UPDATE_CHECK_STATE_KEY),
-    );
-    executeSqliteQuerySync(
-      db,
-      stateDb.insertInto("update_check_state").values({
-        state_key: UPDATE_CHECK_STATE_KEY,
-        last_checked_at: state.lastCheckedAt ?? null,
-        last_notified_version: state.lastNotifiedVersion ?? null,
-        last_notified_tag: state.lastNotifiedTag ?? null,
-        last_available_version: state.lastAvailableVersion ?? null,
-        last_available_tag: state.lastAvailableTag ?? null,
-        auto_install_id: state.autoInstallId ?? null,
-        auto_first_seen_version: state.autoFirstSeenVersion ?? null,
-        auto_first_seen_tag: state.autoFirstSeenTag ?? null,
-        auto_first_seen_at: state.autoFirstSeenAt ?? null,
-        auto_last_attempt_version: state.autoLastAttemptVersion ?? null,
-        auto_last_attempt_at: state.autoLastAttemptAt ?? null,
-        auto_last_success_version: state.autoLastSuccessVersion ?? null,
-        auto_last_success_at: state.autoLastSuccessAt ?? null,
-        updated_at_ms: updatedAtMs,
-      }),
-    );
-  });
+  await writeConfigMachineStateAsync(UPDATE_CHECK_STATE_KEY, state);
 }
 
-function sameUpdateAvailable(a: UpdateAvailable | null, b: UpdateAvailable | null): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (!a || !b) {
-    return false;
-  }
-  return (
-    a.currentVersion === b.currentVersion &&
-    a.latestVersion === b.latestVersion &&
-    a.channel === b.channel
-  );
-}
-
-function setUpdateAvailableCache(params: {
-  next: UpdateAvailable | null;
-  onUpdateAvailableChange?: (updateAvailable: UpdateAvailable | null) => void;
-}): void {
-  if (sameUpdateAvailable(updateAvailableCache, params.next)) {
-    return;
-  }
-  updateAvailableCache = params.next;
-  params.onUpdateAvailableChange?.(params.next);
-}
-
-function resolvePersistedUpdateAvailable(state: UpdateCheckState): UpdateAvailable | null {
+function resolvePersistedUpdateAvailable(
+  state: UpdateCheckState,
+  channel: UpdateChannel,
+): UpdateAvailable | null {
   const latestVersion = state.lastAvailableVersion?.trim();
-  if (!latestVersion) {
+  const tag = state.lastAvailableTag?.trim();
+  const tagMatches =
+    channel === "stable"
+      ? !tag || tag === "latest"
+      : channel === "beta"
+        ? tag === "beta" || tag === "latest"
+        : tag === channel;
+  if (!latestVersion || state.lastCheckedChannel !== channel || !tagMatches) {
     return null;
   }
   const cmp = compareSemverStrings(VERSION, latestVersion);
   if (cmp == null || cmp >= 0) {
     return null;
   }
-  const channel = state.lastAvailableTag?.trim() || DEFAULT_PACKAGE_CHANNEL;
   return {
     currentVersion: VERSION,
     latestVersion,
-    channel,
+    channel: state.lastAvailableTag?.trim() || channelToNpmTag(channel),
   };
 }
 
-function resolveStableJitterMs(params: {
-  installId: string;
-  version: string;
-  tag: string;
-  jitterWindowMs: number;
-}): number {
-  if (params.jitterWindowMs <= 0) {
-    return 0;
-  }
-  const hash = createHash("sha256")
-    .update(`${params.installId}:${params.version}:${params.tag}`)
-    .digest();
-  const bucket = hash.readUInt32BE(0);
-  return bucket % (Math.floor(params.jitterWindowMs) + 1);
+function clearAvailabilityState(nextState: UpdateCheckState): void {
+  delete nextState.lastAvailableVersion;
+  delete nextState.lastAvailableTag;
 }
 
 function resolveUpdateCheckNowMs(valueMs: unknown): number {
@@ -279,185 +172,36 @@ function resolveUpdateCheckTimestamp(valueMs: unknown): string {
 }
 
 function resolveStableAutoApplyAtMs(params: {
-  state: UpdateCheckState;
   nextState: UpdateCheckState;
   nowMs: number;
   version: string;
   tag: string;
-  stableDelayHours: number;
-  stableJitterHours: number;
 }): number {
   if (!params.nextState.autoInstallId) {
-    params.nextState.autoInstallId = params.state.autoInstallId?.trim() || randomUUID();
+    params.nextState.autoInstallId = params.nextState.autoInstallId?.trim() || randomUUID();
   }
-  const installId = params.nextState.autoInstallId;
   const matchesExisting =
-    params.state.autoFirstSeenVersion === params.version &&
-    params.state.autoFirstSeenTag === params.tag;
+    params.nextState.autoFirstSeenVersion === params.version &&
+    params.nextState.autoFirstSeenTag === params.tag;
 
   if (!matchesExisting) {
     params.nextState.autoFirstSeenVersion = params.version;
     params.nextState.autoFirstSeenTag = params.tag;
     params.nextState.autoFirstSeenAt = resolveUpdateCheckTimestamp(params.nowMs);
-  } else {
-    params.nextState.autoFirstSeenVersion = params.state.autoFirstSeenVersion;
-    params.nextState.autoFirstSeenTag = params.state.autoFirstSeenTag;
-    params.nextState.autoFirstSeenAt = params.state.autoFirstSeenAt;
   }
 
   const parsedFirstSeenMs = params.nextState.autoFirstSeenAt
     ? Date.parse(params.nextState.autoFirstSeenAt)
     : params.nowMs;
   const firstSeenMs = Number.isFinite(parsedFirstSeenMs) ? parsedFirstSeenMs : params.nowMs;
-  const baseDelayMs = Math.max(0, params.stableDelayHours) * ONE_HOUR_MS;
-  const jitterWindowMs = Math.max(0, params.stableJitterHours) * ONE_HOUR_MS;
-  const jitterMs = resolveStableJitterMs({
-    installId,
-    version: params.version,
-    tag: params.tag,
-    jitterWindowMs,
-  });
+  const baseDelayMs = AUTO_STABLE_DELAY_HOURS * ONE_HOUR_MS;
+  const bucket = createHash("sha256")
+    .update(`${params.nextState.autoInstallId}:${params.version}:${params.tag}`)
+    .digest()
+    .readUInt32BE(0);
+  const jitterMs = bucket % (AUTO_STABLE_JITTER_HOURS * ONE_HOUR_MS + 1);
 
   return firstSeenMs + baseDelayMs + jitterMs;
-}
-
-function resolveAutoUpdateHandoffRoot(root: string | undefined): string {
-  if (root?.trim()) {
-    return root;
-  }
-  try {
-    return process.cwd();
-  } catch {
-    return os.homedir();
-  }
-}
-
-function resolveManagedAutoUpdateRestartDelayMs(supervisor: RespawnSupervisor): number {
-  return supervisor === "systemd" ? MANAGED_AUTO_UPDATE_SYSTEMD_RESTART_GRACE_MS : 0;
-}
-
-async function startManagedServiceAutoUpdateHandoff(params: {
-  channel: "stable" | "beta";
-  timeoutMs: number;
-  restartDrainTimeoutMs: number | undefined;
-  root?: string;
-  supervisor: RespawnSupervisor;
-}): Promise<AutoUpdateRunResult> {
-  const restartDelayMs = resolveManagedAutoUpdateRestartDelayMs(params.supervisor);
-  const handoffId = randomUUID();
-  try {
-    const started = await startManagedServiceUpdateHandoff({
-      root: resolveAutoUpdateHandoffRoot(params.root),
-      timeoutMs: params.timeoutMs,
-      restartDrainTimeoutMs: params.restartDrainTimeoutMs,
-      channel: params.channel,
-      restartDelayMs,
-      supervisor: params.supervisor,
-      handoffId,
-      meta: {
-        handoffId,
-        note: "background auto-update",
-      },
-    });
-    // Pair helper creation with restart scheduling before any state persistence
-    // can fail and leave an indefinite handoff waiting on a live parent.
-    scheduleGatewaySigusr1Restart({
-      delayMs: restartDelayMs,
-      reason: "update.auto",
-      skipCooldown: true,
-      skipDeferral: true,
-    });
-    return {
-      ok: true,
-      code: 0,
-      reason: CONTROL_PLANE_UPDATE_HANDOFF_STARTED_REASON,
-      command: started.command,
-      logPath: started.logPath,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      code: null,
-      reason: String(err),
-    };
-  }
-}
-
-async function runAutoUpdateCommand(params: {
-  channel: "stable" | "beta";
-  timeoutMs: number;
-  restartDrainTimeoutMs: number | undefined;
-  root?: string;
-}): Promise<AutoUpdateRunResult> {
-  const supervisor = detectRespawnSupervisor(process.env, process.platform, {
-    includeLinuxOpenClawGatewayServiceMarker: true,
-  });
-  if (supervisor) {
-    return await startManagedServiceAutoUpdateHandoff({
-      channel: params.channel,
-      timeoutMs: params.timeoutMs,
-      restartDrainTimeoutMs: params.restartDrainTimeoutMs,
-      root: params.root,
-      supervisor,
-    });
-  }
-
-  const baseArgs = ["update", "--yes", "--channel", params.channel, "--json"];
-  const execPath = process.execPath?.trim();
-  const argv1 = process.argv[1]?.trim();
-  const lowerExecBase = execPath ? normalizeLowercaseStringOrEmpty(path.basename(execPath)) : "";
-  const runtimeIsNodeOrBun =
-    lowerExecBase === "node" ||
-    lowerExecBase === "node.exe" ||
-    lowerExecBase === "bun" ||
-    lowerExecBase === "bun.exe";
-  const argv: string[] = [];
-  if (execPath && argv1) {
-    argv.push(execPath, argv1, ...baseArgs);
-  } else if (execPath && !runtimeIsNodeOrBun) {
-    argv.push(execPath, ...baseArgs);
-  } else if (execPath && params.root) {
-    const candidates = [
-      path.join(params.root, "dist", "entry.js"),
-      path.join(params.root, "dist", "entry.mjs"),
-      path.join(params.root, "dist", "index.js"),
-      path.join(params.root, "dist", "index.mjs"),
-    ];
-    for (const candidate of candidates) {
-      try {
-        await fs.access(candidate);
-        argv.push(execPath, candidate, ...baseArgs);
-        break;
-      } catch {
-        // try next candidate
-      }
-    }
-  }
-  if (argv.length === 0) {
-    argv.push("openclaw", ...baseArgs);
-  }
-
-  try {
-    const res = await runCommandWithTimeout(argv, {
-      timeoutMs: params.timeoutMs,
-      env: {
-        OPENCLAW_AUTO_UPDATE: "1",
-      },
-    });
-    return {
-      ok: res.code === 0,
-      code: res.code,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      reason: res.code === 0 ? undefined : "non-zero-exit",
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      code: null,
-      reason: String(err),
-    };
-  }
 }
 
 function clearAutoState(nextState: UpdateCheckState): void {
@@ -466,266 +210,549 @@ function clearAutoState(nextState: UpdateCheckState): void {
   delete nextState.autoFirstSeenAt;
 }
 
-export async function runGatewayUpdateCheck(params: {
-  cfg: OpenClawConfig;
-  log: { info: (msg: string, meta?: Record<string, unknown>) => void };
-  isNixMode: boolean;
-  allowInTests?: boolean;
-  onUpdateAvailableChange?: (updateAvailable: UpdateAvailable | null) => void;
-  runAutoUpdate?: (params: {
-    channel: "stable" | "beta";
-    timeoutMs: number;
-    restartDrainTimeoutMs: number | undefined;
-    root?: string;
-  }) => Promise<AutoUpdateRunResult>;
-}): Promise<void> {
-  if (shouldSkipCheck(Boolean(params.allowInTests))) {
+async function readOwedPluginRetry(): Promise<boolean> {
+  return listUpdateRunsAsync({ limit: UPDATE_OWED_STEP_HISTORY }).then(
+    (runs) => owesAutomaticPluginRetry(runs, VERSION),
+    () => false,
+  );
+}
+
+async function recordAutoUpdateAttempt(version: string): Promise<void> {
+  const attemptAt = resolveUpdateCheckNowMs(Date.now());
+  const attemptState = await readState();
+  attemptState.autoLastAttemptVersion = version;
+  attemptState.autoLastAttemptAt = resolveUpdateCheckTimestamp(attemptAt);
+  await writeState(attemptState);
+}
+
+export async function runGatewayUpdateCheck(
+  params: {
+    getConfig: () => OpenClawConfig;
+    log: { info: (msg: string, meta?: Record<string, unknown>) => void };
+    isNixMode: boolean;
+    allowInTests?: boolean;
+    onUpdateAvailableChange?: (updateAvailable: UpdateAvailable | null) => void;
+    onUpdateScheduleChange?: (schedule: UpdateScheduleState) => void;
+    onUpdateRunCreated?: () => void;
+    activeWorkInspectors?: Partial<GatewayActiveWorkInspectors>;
+    signal?: AbortSignal;
+  },
+  lifecycle = currentUpdateCheckLifecycle(),
+): Promise<void> {
+  return lifecycle.run((signal) =>
+    runGatewayUpdateCheckOwned(
+      { ...params, signal: params.signal ? AbortSignal.any([signal, params.signal]) : signal },
+      lifecycle,
+    ),
+  );
+}
+
+async function runGatewayUpdateCheckOwned(
+  params: Parameters<typeof runGatewayUpdateCheck>[0] & { signal: AbortSignal },
+  lifecycle: UpdateCheckLifecycle,
+): Promise<void> {
+  const setAvailable = (next: UpdateAvailable | null) =>
+    setUpdateAvailableCache({ next, onUpdateAvailableChange: params.onUpdateAvailableChange });
+  const setSchedule = (next: UpdateScheduleState) =>
+    setUpdateScheduleCache({ next, onUpdateScheduleChange: params.onUpdateScheduleChange });
+  params.signal?.throwIfAborted();
+  if (!params.allowInTests && (process.env.VITEST || process.env.NODE_ENV === "test")) {
     return;
   }
   if (params.isNixMode) {
     return;
   }
-  const configuredChannel =
-    normalizeUpdateChannel(params.cfg.update?.channel) ?? DEFAULT_PACKAGE_CHANNEL;
-  if (configuredChannel === "extended-stable") {
-    setUpdateAvailableCache({
-      next: null,
-      onUpdateAvailableChange: params.onUpdateAvailableChange,
-    });
+  const updateCampaign = (lifecycle.campaign ??= new UpdateCampaignController(lifecycle.scheduler));
+  if (updateCampaign.getState()?.state === "applying") {
     return;
   }
-  const auto = resolveAutoUpdatePolicy(params.cfg);
+  const packageRefreshRevision = lifecycle.packageRefreshRevision;
+  const cfg = params.getConfig();
+  const configChannel = normalizeUpdateChannel(cfg.update?.channel);
+  const configuredSchedule = cfg.update?.auto?.schedule;
+  const runAuto: AutoUpdateRunner = async (runParams) => {
+    const { runAutoUpdateCommand } = await import("./update-startup-auto-run.js");
+    return runAutoUpdateCommand(runParams, params.log);
+  };
+  const announceUpdate = async (
+    target: NonNullable<UpdateScheduleState["target"]>,
+    installStatus: StartupInstallStatus,
+    channel: "stable" | "beta" | "dev",
+    tag: string,
+    retry?: { canStart: () => boolean; admit: () => Promise<boolean> },
+  ) => {
+    const { root, status } = installStatus;
+    const packageRoot = root ?? status.root;
+    if (!retry && packageRoot && !(await canWriteUpdatePackage(packageRoot, status.installKind))) {
+      return;
+    }
+    const canApply = () => {
+      const current = params.getConfig();
+      return (
+        current.update?.auto?.enabled === true &&
+        current.update?.auto?.schedule === configuredSchedule &&
+        current.update?.checkOnStart !== false &&
+        !isTruthyEnvValue(process.env.OPENCLAW_NO_AUTO_UPDATE) &&
+        !isGatewayExternallySupervised() &&
+        resolveEffectiveUpdateChannel({
+          configChannel: normalizeUpdateChannel(current.update?.channel),
+          currentVersion: VERSION,
+          ...installStatus.status,
+        }).channel === channel
+      );
+    };
+    if (!lifecycle.isCurrent() || params.signal.aborted || !canApply()) {
+      return;
+    }
+    updateCampaign.announce({
+      target,
+      canStart: () =>
+        canApply() &&
+        (!cfg.update?.auto?.schedule || autoScheduleWindow(cfg, Date.now()) !== undefined) &&
+        (retry?.canStart() ?? true),
+      inspect: params.activeWorkInspectors,
+      onChange: (campaign) => {
+        const current = getUpdateSchedule();
+        if (!current || current.channel !== channel) {
+          return;
+        }
+        const loggedTarget =
+          current.target?.kind === "package"
+            ? current.target.version
+            : current.target?.kind === "git"
+              ? {
+                  upstreamSha: current.target.upstreamSha,
+                  commitsBehind: current.target.commitsBehind,
+                }
+              : undefined;
+        if (campaign) {
+          params.log.info(`update campaign ${campaign.state}`, {
+            campaignId: campaign.id,
+            state: campaign.state,
+            channel,
+            ...(loggedTarget === undefined ? {} : { target: loggedTarget }),
+            ...(campaign.applyAtMs === undefined ? {} : { applyAtMs: campaign.applyAtMs }),
+            ...(campaign.holdUntilMs === undefined ? {} : { holdUntilMs: campaign.holdUntilMs }),
+            forceAtMs: campaign.forceAtMs,
+          });
+        } else {
+          params.log.info("update campaign ended", {
+            ...(current.campaign?.id ? { campaignId: current.campaign.id } : {}),
+            channel,
+            ...(loggedTarget === undefined ? {} : { target: loggedTarget }),
+          });
+        }
+        setSchedule(campaign ? { ...current, campaign } : withoutUpdateCampaign(current));
+      },
+      apply: ({ forced, target: admittedTarget }) =>
+        lifecycle.run(async () => {
+          if (retry && !(await retry.admit())) {
+            params.log.info("update campaign ended before applying: nothing left to retry");
+            return "failed";
+          }
+          return runCampaignUpdate({
+            channel,
+            mode: admittedTarget.kind === "git" ? "git" : status.packageManager,
+            version:
+              admittedTarget.kind === "git" ? admittedTarget.upstreamSha : admittedTarget.version,
+            tag,
+            forced,
+            root: root ?? status.root ?? undefined,
+            ...(admittedTarget.kind === "git"
+              ? { devTarget: devUpdateTargetFromGitTarget(admittedTarget) }
+              : {}),
+            log: params.log,
+            runAuto,
+            canApply,
+            onAttempt: recordAutoUpdateAttempt,
+            campaign: updateCampaign,
+            onUpdateRunCreated: params.onUpdateRunCreated,
+            signal: params.signal,
+          });
+        }),
+    });
+  };
+  const announceDevGitUpdate: NonNullable<UpdateCheckLifecycle["announceDevGitUpdate"]> = async (
+    target,
+    installStatus,
+  ) => {
+    await lifecycle
+      .run(async () => {
+        const state = await readState();
+        const lastAttemptAt = state.autoLastAttemptAt ? Date.parse(state.autoLastAttemptAt) : null;
+        if (
+          hasRecentAutoAttempt(
+            params.getConfig(),
+            lastAttemptAt,
+            resolveUpdateCheckNowMs(Date.now()),
+          )
+        ) {
+          return;
+        }
+        await announceUpdate(target, installStatus, "dev", "dev");
+      })
+      .catch((error: unknown) => {
+        if (!params.signal.aborted) {
+          params.log.info("update campaign discovery failed", { error: String(error) });
+        }
+      });
+  };
+  lifecycle.announceDevGitUpdate = announceDevGitUpdate;
+  const autoEnabled = Boolean(cfg.update?.auto?.enabled);
   const autoDisabledByEnv = isTruthyEnvValue(process.env.OPENCLAW_NO_AUTO_UPDATE);
-  const shouldRunAutoUpdate = auto.enabled && !autoDisabledByEnv;
-  const shouldRunUpdateHints = params.cfg.update?.checkOnStart !== false;
-  if (!shouldRunUpdateHints && !shouldRunAutoUpdate) {
+  if (cfg.update?.checkOnStart === false || autoDisabledByEnv) {
+    const schedule = getUpdateSchedule();
+    const install = lifecycle.installStatus?.status;
+    const channel =
+      configChannel ??
+      (lifecycle.manualPackageChannel && install
+        ? resolveEffectiveUpdateChannel({ currentVersion: VERSION, ...install }).channel
+        : (schedule?.channel ?? DEFAULT_PACKAGE_CHANNEL));
+    const currentSchedule =
+      schedule?.channel === channel ? schedule : { channel, autoEnabled: false };
+    if (install?.installKind === "package" && lifecycle.manualPackageChannel === channel) {
+      setSchedule(withoutUpdateCampaign({ ...currentSchedule, autoEnabled: false }));
+      updateCampaign.clear();
+    } else {
+      lifecycle.manualPackageChannel = undefined;
+      retireUpdateTarget({ ...currentSchedule, autoEnabled: false }, updateCampaign, params);
+    }
     return;
+  }
+  const autoDisabledByExternalSupervisor = isGatewayExternallySupervised();
+  const initialized = await lifecycle.initialize();
+  params.signal.throwIfAborted();
+  const isCurrent = () =>
+    lifecycle.isCurrent() &&
+    lifecycle.announceDevGitUpdate === announceDevGitUpdate &&
+    lifecycle.packageRefreshRevision === packageRefreshRevision &&
+    normalizeUpdateChannel(params.getConfig().update?.channel) === configChannel &&
+    lifecycle.installStatus?.status.installKind === initialized.status.installKind &&
+    !params.signal.aborted &&
+    updateCampaign.getState()?.state !== "applying";
+  if (!isCurrent()) {
+    return;
+  }
+  const {
+    installStatus,
+    channel: configuredChannel,
+    readOnlySchedule,
+  } = await prepareStartupUpdateInstall(
+    () => Promise.resolve(initialized),
+    configChannel,
+    params.signal,
+  );
+  if (!isCurrent()) {
+    return;
+  }
+  if (
+    readOnlySchedule ||
+    installStatus.status.installKind !== "package" ||
+    lifecycle.manualPackageChannel !== configuredChannel
+  ) {
+    lifecycle.manualPackageChannel = undefined;
+  }
+  const keepManualPackageResult = lifecycle.manualPackageChannel === configuredChannel;
+  if (readOnlySchedule) {
+    retireUpdateTarget(readOnlySchedule, updateCampaign, params);
+    return;
+  }
+  const autoDesired =
+    (configuredChannel === "stable" ||
+      configuredChannel === "beta" ||
+      configuredChannel === "dev") &&
+    autoEnabled &&
+    !autoDisabledByExternalSupervisor;
+
+  if (updateCampaign.getState()?.state === "applying") {
+    return;
+  }
+  const schedule = getUpdateSchedule();
+  const channelChanged = schedule !== null && schedule.channel !== configuredChannel;
+  if (channelChanged) {
+    updateCampaign.clear();
+  }
+  const priorSchedule = schedule?.channel === configuredChannel ? schedule : null;
+  const initialSchedule: UpdateScheduleState = priorSchedule
+    ? { ...priorSchedule, autoEnabled }
+    : { channel: configuredChannel, autoEnabled };
+  const { root, status, installReceipt } = installStatus;
+  const isDevGit = configuredChannel === "dev" && status.installKind === "git";
+  setSchedule(
+    withUpdateInstallStatus(
+      autoDesired ? initialSchedule : withoutUpdateCampaign(initialSchedule),
+      status,
+      isDevGit,
+      installReceipt,
+      root,
+    ),
+  );
+  if (!autoDesired) {
+    updateCampaign.clear();
   }
 
-  const state = await readState();
-  const rawNow = Date.now();
-  const now = resolveUpdateCheckNowMs(rawNow);
-  const rawNowIsValid = asDateTimestampMs(rawNow) !== undefined;
-  const lastCheckedAt = state.lastCheckedAt ? Date.parse(state.lastCheckedAt) : null;
-  if (shouldRunUpdateHints) {
-    const persistedAvailable = resolvePersistedUpdateAvailable(state);
-    setUpdateAvailableCache({
-      next: persistedAvailable,
-      onUpdateAvailableChange: params.onUpdateAvailableChange,
-    });
-  } else {
-    setUpdateAvailableCache({
-      next: null,
-      onUpdateAvailableChange: params.onUpdateAvailableChange,
-    });
-  }
-  const checkIntervalMs = shouldRunAutoUpdate
-    ? resolveCheckIntervalMs(params.cfg)
-    : UPDATE_CHECK_INTERVAL_MS;
-  if (rawNowIsValid && lastCheckedAt && Number.isFinite(lastCheckedAt)) {
-    if (now - lastCheckedAt < checkIntervalMs) {
+  if (configuredChannel === "extended-stable") {
+    if (installStatus.status.installKind !== "package") {
+      retireUpdateTarget(getUpdateSchedule() ?? initialSchedule, updateCampaign, params);
       return;
     }
   }
 
-  const root = await resolveOpenClawPackageRoot({
-    moduleUrl: import.meta.url,
-    argv1: process.argv[1],
-    cwd: process.cwd(),
-  });
-  const status = await checkUpdateStatus({
-    root,
-    timeoutMs: 2500,
-    fetchGit: false,
-    includeRegistry: false,
-  });
+  const shouldRunAutoUpdate =
+    autoDesired && (configuredChannel === "stable" || configuredChannel === "beta" || isDevGit);
+  if (!shouldRunAutoUpdate) {
+    updateCampaign.clear();
+  }
+  const telemetryUpdate = await checkTelemetryUpdate(params.getConfig, params.signal);
+  params.signal?.throwIfAborted();
+  const state = await readState();
+  if (!isCurrent()) {
+    return;
+  }
+  const rawNow = Date.now();
+  const now = resolveUpdateCheckNowMs(rawNow);
+  const rawNowIsValid = asDateTimestampMs(rawNow) !== undefined;
+  const lastAttemptAt = state.autoLastAttemptAt ? Date.parse(state.autoLastAttemptAt) : null;
+  const recentAttempt = hasRecentAutoAttempt(cfg, lastAttemptAt, now);
+  const lastCheckedAt = state.lastCheckedAt ? Date.parse(state.lastCheckedAt) : null;
+  const persistedAvailable = isDevGit
+    ? null
+    : resolvePersistedUpdateAvailable(state, configuredChannel);
+  const cacheMatchesChannel = state.lastCheckedChannel === configuredChannel;
+  const hasNewTelemetryRelease =
+    !shouldRunAutoUpdate &&
+    configuredChannel === "stable" &&
+    (compareSemverStrings(
+      (keepManualPackageResult ? getUpdateAvailable() : persistedAvailable)?.latestVersion ??
+        VERSION,
+      telemetryUpdate?.version ?? null,
+    ) ?? 0) < 0;
+  const scheduledWindow = shouldRunAutoUpdate ? autoScheduleWindow(cfg, now) : undefined;
+  const shouldBypassSharedThrottle =
+    isDevGit ||
+    !cacheMatchesChannel ||
+    hasNewTelemetryRelease ||
+    (shouldRunAutoUpdate &&
+      scheduledWindow !== undefined &&
+      (!lastCheckedAt || lastCheckedAt < scheduledWindow));
+  if (!keepManualPackageResult) {
+    setAvailable(persistedAvailable);
+    if (persistedAvailable) {
+      setSchedule({
+        ...(getUpdateSchedule() ?? initialSchedule),
+        target: { kind: "package", version: persistedAvailable.latestVersion },
+      });
+    }
+  }
+  const checkIntervalMs = shouldRunAutoUpdate
+    ? resolveCheckIntervalMs(cfg, installStatus?.status.installKind)
+    : UPDATE_CHECK_INTERVAL_MS;
+  if (
+    !shouldBypassSharedThrottle &&
+    rawNowIsValid &&
+    lastCheckedAt &&
+    Number.isFinite(lastCheckedAt) &&
+    now - lastCheckedAt < checkIntervalMs
+  ) {
+    return;
+  }
 
   const nextState: UpdateCheckState = {
     ...state,
     lastCheckedAt: resolveUpdateCheckTimestamp(now),
+    lastCheckedChannel: configuredChannel,
   };
-  if (status.installKind !== "package") {
-    delete nextState.lastAvailableVersion;
-    delete nextState.lastAvailableTag;
+  if (!cacheMatchesChannel) {
+    clearAvailabilityState(nextState);
+  }
+
+  if (isDevGit) {
+    clearAvailabilityState(nextState);
     clearAutoState(nextState);
-    setUpdateAvailableCache({
-      next: null,
-      onUpdateAvailableChange: params.onUpdateAvailableChange,
-    });
+    const update = await resolveDevGitUpdate(status, params.signal);
+    if (!isCurrent()) {
+      return;
+    }
+    lifecycle.installStatus = installStatus;
+    if (!update) {
+      retireUpdateTarget(getUpdateSchedule() ?? initialSchedule, updateCampaign, params);
+      await writeState(nextState);
+      return;
+    }
+    const { git, target, available } = update;
+    const { upstreamSha } = target;
+    if (!updateCampaign.reconcileTarget(target)) {
+      return;
+    }
+    setAvailable(available);
+    setSchedule({ ...(getUpdateSchedule() ?? initialSchedule), target });
+
+    if (autoEnabled && autoDisabledByExternalSupervisor) {
+      params.log.info("auto-update delegated to external supervisor", {
+        version: upstreamSha,
+        tag: "dev",
+        reason: EXTERNAL_SUPERVISOR_UPDATE_REQUIRED_REASON,
+      });
+    }
+    if (shouldRunAutoUpdate && canRunDevGitCampaign(git)) {
+      if (!recentAttempt) {
+        await announceUpdate(target, installStatus, "dev", "dev");
+      }
+    } else {
+      updateCampaign.clear();
+    }
+    await writeState(nextState);
+    return;
+  }
+
+  if (status.installKind !== "package") {
+    clearAvailabilityState(nextState);
+    clearAutoState(nextState);
+    retireUpdateTarget(getUpdateSchedule() ?? initialSchedule, updateCampaign, params);
     await writeState(nextState);
     return;
   }
 
   const channel = configuredChannel;
-  const resolved = await resolveNpmChannelTag({ channel, timeoutMs: 2500 });
+  const resolved: Awaited<ReturnType<typeof resolveNpmChannelTag>> =
+    shouldRunAutoUpdate || channel !== "stable"
+      ? await resolveNpmChannelTag({ channel, signal: params.signal })
+      : {
+          tag: "latest",
+          version:
+            keepManualPackageResult && !hasNewTelemetryRelease
+              ? null
+              : (telemetryUpdate?.version ?? null),
+        };
+  params.signal?.throwIfAborted();
+  if (!isCurrent()) {
+    return;
+  }
+  const registryFailure =
+    resolved.error ?? (resolved.reason === "selector_missing" ? undefined : resolved.reason);
+  if (registryFailure) {
+    throw new Error(`npm ${resolved.tag} update check failed: ${registryFailure}`);
+  }
   const tag = resolved.tag;
   if (!resolved.version) {
+    if (channel === "extended-stable") {
+      clearAvailabilityState(nextState);
+      retireUpdateTarget(getUpdateSchedule() ?? initialSchedule, updateCampaign, params);
+    }
     await writeState(nextState);
     return;
   }
-
   const cmp = compareSemverStrings(VERSION, resolved.version);
+  if (cmp === null && keepManualPackageResult) {
+    return;
+  }
   if (cmp != null && cmp < 0) {
     const nextAvailable: UpdateAvailable = {
       currentVersion: VERSION,
       latestVersion: resolved.version,
       channel: tag,
     };
-    if (shouldRunUpdateHints) {
-      setUpdateAvailableCache({
-        next: nextAvailable,
-        onUpdateAvailableChange: params.onUpdateAvailableChange,
-      });
+    const target: NonNullable<UpdateScheduleState["target"]> = {
+      kind: "package",
+      version: resolved.version,
+    };
+    if (!updateCampaign.reconcileTarget(target)) {
+      return;
     }
+    lifecycle.manualPackageChannel = undefined;
+    setSchedule({ ...(getUpdateSchedule() ?? initialSchedule), target });
+    setAvailable(nextAvailable);
     nextState.lastAvailableVersion = resolved.version;
     nextState.lastAvailableTag = tag;
     const shouldNotify =
       state.lastNotifiedVersion !== resolved.version || state.lastNotifiedTag !== tag;
-    if (shouldRunUpdateHints && shouldNotify) {
-      params.log.info(
-        `update available (${tag}): v${resolved.version} (current v${VERSION}). Run: ${formatCliCommand("openclaw update")}`,
-      );
+    if (shouldNotify) {
+      const updateNotice = `update available (${tag}): v${resolved.version} (current v${VERSION}). Run: ${formatCliCommand("openclaw update")}`;
+      const note = telemetryUpdate?.note
+        ? sanitizeTerminalText(telemetryUpdate.note).trim().slice(0, 500)
+        : undefined;
+      params.log.info(note ? `${updateNotice} Note: ${note}` : updateNotice);
       nextState.lastNotifiedVersion = resolved.version;
       nextState.lastNotifiedTag = tag;
     }
 
-    if (auto.enabled && autoDisabledByEnv) {
-      params.log.info("auto-update disabled by OPENCLAW_NO_AUTO_UPDATE", {
+    if (channel !== "extended-stable" && autoEnabled && autoDisabledByExternalSupervisor) {
+      params.log.info("auto-update delegated to external supervisor", {
         version: resolved.version,
         tag,
+        reason: EXTERNAL_SUPERVISOR_UPDATE_REQUIRED_REASON,
       });
     }
 
     if (shouldRunAutoUpdate && (channel === "stable" || channel === "beta")) {
-      const runAuto = params.runAutoUpdate ?? runAutoUpdateCommand;
-      const attemptIntervalMs =
-        channel === "beta"
-          ? Math.max(ONE_HOUR_MS / 4, Math.floor(auto.betaCheckIntervalHours * ONE_HOUR_MS))
-          : ONE_HOUR_MS;
-      const lastAttemptAt = state.autoLastAttemptAt ? Date.parse(state.autoLastAttemptAt) : null;
-      const recentAttemptForSameVersion =
-        state.autoLastAttemptVersion === resolved.version &&
-        lastAttemptAt != null &&
-        Number.isFinite(lastAttemptAt) &&
-        now - lastAttemptAt < attemptIntervalMs;
-
-      let dueNow = channel === "beta";
-      let applyAfterMs: number | null = null;
-      if (channel === "stable") {
-        applyAfterMs = resolveStableAutoApplyAtMs({
-          state,
-          nextState,
-          nowMs: now,
-          version: resolved.version,
-          tag,
-          stableDelayHours: auto.stableDelayHours,
-          stableJitterHours: auto.stableJitterHours,
-        });
-        dueNow = now >= applyAfterMs;
-      }
-
-      if (!dueNow) {
+      const applyAfterMs =
+        channel === "stable"
+          ? resolveStableAutoApplyAtMs({ nextState, nowMs: now, version: resolved.version, tag })
+          : null;
+      if (applyAfterMs !== null && now < applyAfterMs) {
         params.log.info("auto-update deferred (stable rollout window active)", {
           version: resolved.version,
           tag,
           applyAfter: applyAfterMs ? resolveUpdateCheckTimestamp(applyAfterMs) : undefined,
         });
-      } else if (recentAttemptForSameVersion) {
+      } else if (recentAttempt && state.autoLastAttemptVersion === resolved.version) {
         params.log.info("auto-update deferred (recent attempt exists)", {
           version: resolved.version,
           tag,
         });
       } else {
-        nextState.autoLastAttemptVersion = resolved.version;
-        nextState.autoLastAttemptAt = resolveUpdateCheckTimestamp(now);
-        const outcome = await runAuto({
-          channel,
-          timeoutMs: AUTO_UPDATE_COMMAND_TIMEOUT_MS,
-          restartDrainTimeoutMs: resolveGatewayRestartDeferralTimeoutMs(
-            getRuntimeConfig().gateway?.reload?.deferralTimeoutMs,
-          ),
-          root: root ?? status.root ?? undefined,
-        });
-        if (outcome.ok && outcome.reason === CONTROL_PLANE_UPDATE_HANDOFF_STARTED_REASON) {
-          params.log.info("auto-update handoff started", {
-            channel,
-            version: resolved.version,
-            tag,
-            ...(outcome.command ? { command: outcome.command } : {}),
-            ...(outcome.logPath ? { logPath: outcome.logPath } : {}),
-          });
-        } else if (outcome.ok) {
-          nextState.autoLastSuccessVersion = resolved.version;
-          nextState.autoLastSuccessAt = resolveUpdateCheckTimestamp(now);
-          params.log.info("auto-update applied", {
-            channel,
-            version: resolved.version,
-            tag,
-          });
-        } else {
-          params.log.info("auto-update attempt failed", {
-            channel,
-            version: resolved.version,
-            tag,
-            reason: outcome.reason ?? `exit:${outcome.code}`,
-          });
-        }
+        await announceUpdate(target, installStatus, channel, tag);
       }
     }
   } else {
-    delete nextState.lastAvailableVersion;
-    delete nextState.lastAvailableTag;
-    clearAutoState(nextState);
-    setUpdateAvailableCache({
-      next: null,
-      onUpdateAvailableChange: params.onUpdateAvailableChange,
-    });
+    clearAvailabilityState(nextState);
+    if (channel !== "extended-stable") {
+      clearAutoState(nextState);
+    }
+    const retryChannel =
+      cmp === 0 && shouldRunAutoUpdate && (channel === "stable" || channel === "beta")
+        ? channel
+        : undefined;
+    const retryOwed =
+      retryChannel !== undefined &&
+      Boolean(
+        detectRespawnSupervisor(process.env, process.platform, {
+          includeLinuxOpenClawGatewayServiceMarker: true,
+        }),
+      ) &&
+      (await readOwedPluginRetry());
+    if (retryChannel && !isCurrent()) {
+      return;
+    }
+    lifecycle.manualPackageChannel = undefined;
+    if (retryChannel && retryOwed) {
+      setAvailable(null);
+      const { target: _target, ...current } = getUpdateSchedule() ?? initialSchedule;
+      setSchedule(current);
+      const cooldownEndsAtMs =
+        state.autoLastAttemptVersion === VERSION &&
+        lastAttemptAt !== null &&
+        Number.isFinite(lastAttemptAt)
+          ? lastAttemptAt + ONE_HOUR_MS
+          : undefined;
+      const announced = updateCampaign.getState() !== undefined;
+      await announceUpdate(
+        { kind: "package", version: VERSION },
+        installStatus,
+        retryChannel,
+        tag,
+        {
+          canStart: () => cooldownEndsAtMs === undefined || Date.now() >= cooldownEndsAtMs,
+          admit: readOwedPluginRetry,
+        },
+      );
+      if (!announced && updateCampaign.getState()) {
+        params.log.info("automatic update will retry owed plugin steps", { version: VERSION, tag });
+      }
+    } else {
+      retireUpdateTarget(getUpdateSchedule() ?? initialSchedule, updateCampaign, params);
+    }
   }
 
   await writeState(nextState);
-}
-
-export function scheduleGatewayUpdateCheck(params: {
-  cfg: OpenClawConfig;
-  log: { info: (msg: string, meta?: Record<string, unknown>) => void };
-  isNixMode: boolean;
-  onUpdateAvailableChange?: (updateAvailable: UpdateAvailable | null) => void;
-}): () => void {
-  const channel = normalizeUpdateChannel(params.cfg.update?.channel) ?? DEFAULT_PACKAGE_CHANNEL;
-  if (channel === "extended-stable") {
-    return () => {};
-  }
-  let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let running = false;
-
-  const tick = async () => {
-    if (stopped || running) {
-      return;
-    }
-    running = true;
-    try {
-      await runGatewayUpdateCheck(params);
-    } catch {
-      // Intentionally ignored: update checks should never crash the gateway loop.
-    } finally {
-      running = false;
-    }
-    if (stopped) {
-      return;
-    }
-    const intervalMs = resolveCheckIntervalMs(params.cfg);
-    timer = setTimeout(() => {
-      void tick();
-    }, intervalMs);
-  };
-
-  void tick();
-  return () => {
-    stopped = true;
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-  };
 }

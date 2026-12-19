@@ -1,83 +1,86 @@
-// Slack plugin module implements doctor behavior.
 import type { ChannelDoctorAdapter } from "openclaw/plugin-sdk/channel-contract";
-import { createDangerousNameMatchingMutableAllowlistWarningCollector } from "openclaw/plugin-sdk/channel-policy";
+import {
+  buildMutableAllowEntryDetector,
+  collectStandardAllowlistLists,
+  createDangerousNameMatchingMutableAllowlistWarningCollector,
+} from "openclaw/plugin-sdk/channel-policy";
 import type { GroupPolicy, OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { asObjectRecord } from "openclaw/plugin-sdk/runtime-doctor-migrations";
+import { inspectSlackAccount } from "./account-inspect.js";
 import { listSlackAccountIds, mergeSlackAccountConfig } from "./accounts.js";
 import {
   legacyConfigRules as SLACK_LEGACY_CONFIG_RULES,
   normalizeCompatibilityConfig as normalizeSlackCompatibilityConfig,
 } from "./doctor-contract.js";
-import { isSlackMutableAllowEntry } from "./security-doctor.js";
+import { probeSlack } from "./probe.js";
+import { parseSlackTarget } from "./target-parsing.js";
 
-function asObjectRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
+const isSlackMutableUnqualifiedAllowEntry = buildMutableAllowEntryDetector({
+  stableIdPattern:
+    /^(?:(?:(?:[sS][lL][aA][cC][kK]|[uU][sS][eE][rR]):)?(?:[UWBCGDT][A-Z0-9]{2,}|[A-Za-z0-9]{8,})|<@[A-Za-z0-9]{8,}>)$/,
+});
 
 const collectSlackMutableAllowlistWarnings =
   createDangerousNameMatchingMutableAllowlistWarningCollector({
     channel: "slack",
-    detector: isSlackMutableAllowEntry,
-    collectLists: (scope) => {
-      const lists = [
-        {
-          pathLabel: `${scope.prefix}.allowFrom`,
-          list: scope.account.allowFrom,
-        },
-      ];
-      const dm = asObjectRecord(scope.account.dm);
-      if (dm) {
-        lists.push({
-          pathLabel: `${scope.prefix}.dm.allowFrom`,
-          list: dm.allowFrom,
-        });
-      }
-      const channels = asObjectRecord(scope.account.channels);
-      if (channels) {
-        for (const [channelKey, channelRaw] of Object.entries(channels)) {
-          const channel = asObjectRecord(channelRaw);
-          if (!channel) {
-            continue;
+    detector: (entry) => {
+      if (/^team:/i.test(entry)) {
+        try {
+          const target = parseSlackTarget(entry);
+          if (target?.kind === "user" && target.teamId) {
+            return false;
           }
-          lists.push({
-            pathLabel: `${scope.prefix}.channels.${channelKey}.users`,
-            list: channel.users,
-          });
-        }
+        } catch {}
       }
-      return lists;
+      return isSlackMutableUnqualifiedAllowEntry(entry);
     },
+    collectLists: (scope) =>
+      collectStandardAllowlistLists(scope, {
+        includeGroupAllowFrom: false,
+        includeDm: true,
+        includeGroups: true,
+        groupsKey: "channels",
+        groupField: "users",
+      }),
   });
 
-const SLACK_CANONICAL_CHANNEL_ID_RE = /^[CG][A-Z0-9]{8,}$/;
-const SLACK_LOWERCASE_CHANNEL_ID_RE = /^[cg][0-9][a-z0-9]{7,}$/;
-const SLACK_PREFIXED_CANONICAL_CHANNEL_ID_RE = /^channel:[CG][A-Z0-9]{8,}$/;
-const SLACK_PREFIXED_LOWERCASE_CHANNEL_ID_RE = /^channel:[cg][0-9][a-z0-9]{7,}$/;
+const SLACK_CANONICAL_CHANNEL_ID_RE = /^(?:channel:)?[CG][A-Z0-9]{8,}$/;
+const SLACK_LOWERCASE_CHANNEL_ID_RE = /^(?:channel:)?[cg][0-9][a-z0-9]{7,}$/;
 const SLACK_CANONICAL_DM_ID_RE = /^(?:channel:)?D[A-Z0-9]{8,}$/;
 const SLACK_PREFIXED_LOWERCASE_DM_ID_RE = /^channel:d[a-z0-9]{8,}$/;
 const SLACK_AMBIGUOUS_LOWERCASE_DM_ID_RE = /^d[a-z0-9]{8,}$/;
-// Letter-leading lowercase forms may be valid IDs or human names. Warn conditionally instead of
-// claiming they are unroutable.
 const SLACK_AMBIGUOUS_LOWERCASE_CHANNEL_ID_RE = /^(?:channel:)?[cgd][a-z][a-z0-9]{7,}$/;
-// Slack supports international channel names, and runtime name matching preserves exact names.
-// Keep Unicode letters/marks/numbers while enforcing lowercase, length, and punctuation rules.
 const SLACK_CHANNEL_NAME_RE = /^[\p{L}\p{M}\p{N}_-]{1,80}$/u;
 const SLACK_CHANNEL_NAME_ALPHANUMERIC_RE = /[\p{L}\p{N}]/u;
 
 function looksLikeSlackChannelId(channelKey: string): boolean {
+  const workspaceChannelId = parseWorkspaceQualifiedChannelId(channelKey);
   return (
+    (workspaceChannelId !== undefined && /^[CG]/i.test(workspaceChannelId)) ||
     SLACK_CANONICAL_CHANNEL_ID_RE.test(channelKey) ||
-    SLACK_LOWERCASE_CHANNEL_ID_RE.test(channelKey) ||
-    SLACK_PREFIXED_CANONICAL_CHANNEL_ID_RE.test(channelKey) ||
-    SLACK_PREFIXED_LOWERCASE_CHANNEL_ID_RE.test(channelKey)
+    SLACK_LOWERCASE_CHANNEL_ID_RE.test(channelKey)
   );
 }
 
 function looksLikeSlackDmId(channelKey: string): boolean {
+  const workspaceChannelId = parseWorkspaceQualifiedChannelId(channelKey);
   return (
-    SLACK_CANONICAL_DM_ID_RE.test(channelKey) || SLACK_PREFIXED_LOWERCASE_DM_ID_RE.test(channelKey)
+    (workspaceChannelId !== undefined && /^D/i.test(workspaceChannelId)) ||
+    SLACK_CANONICAL_DM_ID_RE.test(channelKey) ||
+    SLACK_PREFIXED_LOWERCASE_DM_ID_RE.test(channelKey)
   );
+}
+
+function parseWorkspaceQualifiedChannelId(channelKey: string): string | undefined {
+  if (!/^team:/i.test(channelKey)) {
+    return undefined;
+  }
+  try {
+    const target = parseSlackTarget(channelKey);
+    return target?.kind === "channel" && target.teamId ? target.id : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function looksLikeSlackChannelNameKey(channelKey: string): boolean {
@@ -89,8 +92,6 @@ function looksLikeSlackChannelNameKey(channelKey: string): boolean {
   );
 }
 
-// Startup resolution updates ctx.channelsConfig, but inbound authorization captures the authored
-// channels map and key list when createSlackMonitorContext runs. Diagnose those authored keys.
 function collectSlackNameKeyedChannelWarnings({ cfg }: { cfg: OpenClawConfig }): string[] {
   const warnings = new Set<string>();
   const slackCfg = asObjectRecord(asObjectRecord(cfg.channels)?.slack);
@@ -103,7 +104,6 @@ function collectSlackNameKeyedChannelWarnings({ cfg }: { cfg: OpenClawConfig }):
     }
     const scopedGroupPolicy =
       typeof account.groupPolicy === "string" ? (account.groupPolicy as GroupPolicy) : undefined;
-    // Slack's schema materializes this provider default before runtime account merging.
     const effectiveGroupPolicy = scopedGroupPolicy ?? "allowlist";
     const rawAccount = asObjectRecord(accounts?.[accountId]);
     const accountPrefix = rawAccount ? `channels.slack.accounts.${accountId}` : "channels.slack";
@@ -163,19 +163,77 @@ function collectSlackNameKeyedChannelWarnings({ cfg }: { cfg: OpenClawConfig }):
       if (SLACK_AMBIGUOUS_LOWERCASE_CHANNEL_ID_RE.test(channelKey)) {
         warnings.add(
           `${channelsPrefix}.channels."${channelKey}" is ambiguous: it may be a lowercase Slack channel ID or a channel name. ` +
-            `If it is a channel name, inbound routing will not match it and ${fallbackDescription}. ` +
+            `If it is a channel name, it applies only when the Slack lookup at startup resolves it to a channel ID; otherwise ${fallbackDescription}. ` +
             `Re-key it with the channel's stable ID (e.g. C0123ABCD, from the channel's About details or conversations.info).`,
         );
         continue;
       }
       warnings.add(
-        `${channelsPrefix}.channels."${channelKey}" is keyed by a channel name or non-canonical ID form, not a routable Slack channel ID; ` +
-          `under groupPolicy: "${effectiveGroupPolicy}" inbound routing does not match this entry, so ${fallbackDescription}. ` +
+        `${channelsPrefix}.channels."${channelKey}" is keyed by a channel name or unsupported ID form, not a Slack channel ID. ` +
+          `Under groupPolicy: "${effectiveGroupPolicy}", a channel name applies only when the Slack lookup at startup resolves it to a channel ID; otherwise ${fallbackDescription}. ` +
           `Re-key it with the channel's ID (e.g. C0123ABCD, from the channel's About details or conversations.info).`,
       );
     }
   }
   return [...warnings];
+}
+
+async function collectSlackUserIdentityWarnings(params: {
+  cfg: OpenClawConfig;
+  env?: NodeJS.ProcessEnv;
+}): Promise<string[]> {
+  const warnings: string[] = [];
+  for (const accountId of listSlackAccountIds(params.cfg)) {
+    const account = inspectSlackAccount({
+      cfg: params.cfg,
+      accountId,
+      envBotToken: params.env?.SLACK_BOT_TOKEN,
+      envAppToken: params.env?.SLACK_APP_TOKEN,
+      envUserToken: params.env?.SLACK_USER_TOKEN,
+    });
+    if (!account.enabled || account.identity !== "user") {
+      continue;
+    }
+    const path =
+      accountId === "default" ? "channels.slack" : `channels.slack.accounts.${accountId}`;
+    const mode = account.mode ?? "socket";
+    if (mode === "socket" && account.appTokenStatus === "missing") {
+      warnings.push(
+        `- ${path}: identity "user" in Socket Mode requires appToken for companion-app events.`,
+      );
+    } else if (mode === "http" && account.signingSecretStatus === "missing") {
+      warnings.push(
+        `- ${path}: identity "user" in HTTP mode requires signingSecret for companion-app events.`,
+      );
+    }
+
+    if (!account.userToken) {
+      warnings.push(
+        account.userTokenStatus === "configured_unavailable"
+          ? `- ${path}: userToken is configured but unavailable; Slack auth.test validation was skipped.`
+          : `- ${path}: identity "user" requires userToken for the authorizing human.`,
+      );
+      continue;
+    }
+    const probe = await probeSlack(account.userToken, 2_500, {
+      accountId,
+      identity: "user",
+    });
+    if (!probe.ok) {
+      warnings.push(`- ${path}: userToken auth.test failed: ${probe.error ?? "unknown error"}.`);
+      continue;
+    }
+    const userId = probe.user?.id?.trim();
+    const userName = probe.user?.name?.trim();
+    if (!userId) {
+      warnings.push(`- ${path}: userToken auth.test succeeded but returned no human user_id.`);
+      continue;
+    }
+    warnings.push(
+      `- ${path}: user identity authenticated as ${userName ? `@${userName} ` : ""}(${userId}).`,
+    );
+  }
+  return warnings;
 }
 
 export const slackDoctor: ChannelDoctorAdapter = {
@@ -185,6 +243,7 @@ export const slackDoctor: ChannelDoctorAdapter = {
   warnOnEmptyGroupSenderAllowlist: false,
   legacyConfigRules: SLACK_LEGACY_CONFIG_RULES,
   normalizeCompatibilityConfig: normalizeSlackCompatibilityConfig,
+  collectPreviewWarnings: collectSlackUserIdentityWarnings,
   collectMutableAllowlistWarnings: ({ cfg }) => [
     ...collectSlackMutableAllowlistWarnings({ cfg }),
     ...collectSlackNameKeyedChannelWarnings({ cfg }),

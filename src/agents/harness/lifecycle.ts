@@ -1,19 +1,17 @@
-/**
- * Agent harness lifecycle diagnostics wrapper.
- *
- * This module wraps harness attempts with context-engine support checks,
- * diagnostic events, trace propagation, and result classification.
- */
+import { getRuntimeConfigSnapshot } from "../../config/config.js";
+import { assertContextEngineHostSupport } from "../../context-engine/host-compat.js";
+import { truncateDiagnosticContent } from "../../infra/diagnostic-content.js";
 import {
-  assertContextEngineHostSupport,
-  type ContextEngineHostSupport,
-} from "../../context-engine/host-compat.js";
-import { diagnosticErrorCategory } from "../../infra/diagnostic-error-metadata.js";
+  diagnosticErrorCategory,
+  diagnosticErrorMessage,
+} from "../../infra/diagnostic-error-metadata.js";
 import {
   emitTrustedDiagnosticEvent,
+  emitTrustedDiagnosticEventWithPrivateData,
   type DiagnosticHarnessRunErrorEvent,
   type DiagnosticHarnessRunOutcome,
 } from "../../infra/diagnostic-events.js";
+import { resolveDiagnosticModelContentCapturePolicy } from "../../infra/diagnostic-llm-content.js";
 import {
   createChildDiagnosticTraceContext,
   freezeDiagnosticTraceContext,
@@ -21,34 +19,61 @@ import {
   runWithDiagnosticTraceContext,
   type DiagnosticTraceContext,
 } from "../../infra/diagnostic-trace-context.js";
-import { applyAgentHarnessResultClassification } from "./result-classification.js";
+import { getUserTurnTranscriptAdmissionOwner } from "../../sessions/user-turn-transcript-admission.js";
+import {
+  normalizeAgentRunAttemptTerminal,
+  projectAgentRunAttemptTerminal,
+} from "../agent-run-terminal-outcome.js";
+import { resolveFinalMessageRawText } from "../embedded-agent-runner/run/helpers.js";
+import type { EmbeddedRunAttemptResult } from "../embedded-agent-runner/run/types.js";
+import { copyCoreTtsAttemptResultProvenance } from "../tools/tts-tool-result-provenance.js";
+import { subscribeAgentCommentaryDiagnostics } from "./commentary-diagnostics.js";
+import { recordAgentHarnessPreflightOwner } from "./errors.js";
+import {
+  EmptySettledTurnFinalizationError,
+  type PreparedSettledTurnFinalizationResult,
+} from "./settled-turn-finalization-outcome.js";
+import { assertSettledTurnFinalizationResult } from "./settled-turn-finalization-result.js";
+import { hasAgentHarnessThinkingLevel, isAgentHarnessV3 } from "./types.js";
 import type {
-  AgentHarness,
+  AgentHarnessImplementation,
   AgentHarnessAttemptParams,
+  AgentHarnessAttemptParamsV3,
   AgentHarnessAttemptResult,
+  AgentHarnessSettledTurnFinalizationAttemptParams,
+  AgentHarnessSettledTurnFinalizationResult,
 } from "./types.js";
 
-type AgentHarnessLifecyclePhase = DiagnosticHarnessRunErrorEvent["phase"];
-type AgentRunCompletedOutcome = "completed" | "aborted" | "blocked" | "error";
-type AgentRunCompletion = {
-  outcome: AgentRunCompletedOutcome;
-  blockedBy?: string;
-  error?: unknown;
+type AgentHarnessLifecycleFinalizationOutcome = {
+  outcome: "answered" | "empty";
+  result: PreparedSettledTurnFinalizationResult;
 };
 
-function buildAgentHarnessContextEngineHostSupport(
-  harness: AgentHarness,
-): ContextEngineHostSupport {
-  return {
-    id: `agent-harness:${harness.id}`,
-    label: `agent harness "${harness.id}"`,
-    capabilities: harness.contextEngineHostCapabilities ?? [],
-  };
+type AgentHarnessLifecyclePhase = DiagnosticHarnessRunErrorEvent["phase"];
+type AgentRunCompletion = {
+  outcome: "completed" | "aborted" | "blocked" | "error";
+  blockedBy?: string;
+  error?: unknown;
+  messageContent?: AgentRunMessageContent;
+};
+type AgentRunMessageContent = { userPrompt?: string; finalResponse?: string };
+
+function agentRunMessageContent(
+  prompt: string | undefined,
+  assistant?: Parameters<typeof resolveFinalMessageRawText>[0],
+): AgentRunMessageContent | undefined {
+  const policy = resolveDiagnosticModelContentCapturePolicy(getRuntimeConfigSnapshot());
+  const finalText = policy.outputMessages ? resolveFinalMessageRawText(assistant) : undefined;
+  const finalResponse = finalText ? truncateDiagnosticContent(finalText) : undefined;
+  const userPrompt = policy.inputMessages && prompt ? truncateDiagnosticContent(prompt) : undefined;
+  return userPrompt || finalResponse
+    ? { ...(userPrompt ? { userPrompt } : {}), ...(finalResponse ? { finalResponse } : {}) }
+    : undefined;
 }
 
 function assertAgentHarnessContextEngineSupport(
-  harness: AgentHarness,
-  params: AgentHarnessAttemptParams,
+  harness: AgentHarnessImplementation,
+  params: AgentHarnessAttemptParamsV3,
 ): void {
   if (!params.contextEngine || params.contextEngine.info.id === "legacy") {
     return;
@@ -56,20 +81,25 @@ function assertAgentHarnessContextEngineSupport(
   assertContextEngineHostSupport({
     contextEngine: params.contextEngine,
     operation: "agent-run",
-    host: buildAgentHarnessContextEngineHostSupport(harness),
+    host: {
+      id: `agent-harness:${harness.id}`,
+      label: `agent harness "${harness.id}"`,
+      capabilities: harness.contextEngineHostCapabilities ?? [],
+    },
   });
 }
 
 function agentHarnessDiagnosticBase(
-  harness: AgentHarness,
-  params: AgentHarnessAttemptParams,
+  harness: AgentHarnessImplementation,
+  params: Omit<AgentHarnessAttemptParams, "thinkLevel">,
   trace?: DiagnosticTraceContext,
 ) {
   const diagnosticTrace = trace ?? getActiveDiagnosticTraceContext();
-  const channel = diagnosticChannel(params);
+  const channel = params.messageChannel ?? params.messageProvider;
   return {
     runId: params.runId,
     sessionId: params.sessionId,
+    ...(params.agentId ? { agentId: params.agentId } : {}),
     provider: params.provider,
     model: params.modelId,
     harnessId: harness.id,
@@ -81,33 +111,57 @@ function agentHarnessDiagnosticBase(
   };
 }
 
-function agentHarnessRunOutcome(result: AgentHarnessAttemptResult): DiagnosticHarnessRunOutcome {
-  if (result.promptError) {
-    return "error";
+function normalizeAgentHarnessAttemptResult(
+  result: AgentHarnessAttemptResult,
+): EmbeddedRunAttemptResult {
+  const {
+    aborted,
+    externalAbort,
+    idleTimedOut,
+    promptError,
+    promptErrorSource,
+    timedOut,
+    timedOutByRunBudget,
+    timedOutDuringCompaction,
+    timedOutDuringToolExecution,
+    ...canonical
+  } = result;
+  const currentAttemptProvenance = Object.hasOwn(result, "currentAttemptAssistant")
+    ? { currentAttemptAssistant: result.currentAttemptAssistant }
+    : result.lastAssistant
+      ? { currentAttemptAssistant: result.lastAssistant }
+      : {};
+  const canonicalWithAttemptProvenance = {
+    ...canonical,
+    ...currentAttemptProvenance,
+  };
+  if ("terminal" in canonicalWithAttemptProvenance) {
+    return canonicalWithAttemptProvenance;
   }
-  if (result.externalAbort || result.aborted) {
-    return "aborted";
-  }
-  if (result.timedOut || result.idleTimedOut || result.timedOutDuringCompaction) {
-    return "timed_out";
-  }
-  return "completed";
+  const terminal = normalizeAgentRunAttemptTerminal({
+    aborted,
+    externalAbort,
+    idleTimedOut,
+    promptError,
+    promptErrorSource,
+    timedOut,
+    timedOutByRunBudget,
+    timedOutDuringCompaction,
+    timedOutDuringToolExecution,
+  });
+  return { ...canonicalWithAttemptProvenance, terminal };
 }
 
-function shouldEmitAgentRunDiagnostics(harness: AgentHarness): boolean {
-  return harness.id !== "openclaw";
-}
-
-function diagnosticChannel(params: AgentHarnessAttemptParams): string | undefined {
-  return params.messageChannel ?? params.messageProvider;
-}
-
-function agentRunDiagnosticBase(params: AgentHarnessAttemptParams, trace: DiagnosticTraceContext) {
-  const channel = diagnosticChannel(params);
+function agentRunDiagnosticBase(
+  params: Omit<AgentHarnessAttemptParams, "thinkLevel">,
+  trace: DiagnosticTraceContext,
+) {
+  const channel = params.messageChannel ?? params.messageProvider;
   return {
     runId: params.runId,
     ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
     ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+    ...(params.agentId ? { agentId: params.agentId } : {}),
     provider: params.provider,
     model: params.modelId,
     ...(params.trigger ? { trigger: params.trigger } : {}),
@@ -116,165 +170,341 @@ function agentRunDiagnosticBase(params: AgentHarnessAttemptParams, trace: Diagno
   };
 }
 
-function agentRunCompletion(result: AgentHarnessAttemptResult): AgentRunCompletion {
-  if (result.promptErrorSource === "hook:before_agent_run") {
+function emitAgentRunCompleted(
+  params: Omit<AgentHarnessAttemptParams, "thinkLevel">,
+  trace: DiagnosticTraceContext | undefined,
+  startedAt: number,
+  completion: AgentRunCompletion,
+  classifyMissingError = false,
+): void {
+  if (!trace) {
+    return;
+  }
+  const failed =
+    completion.outcome === "error" && (completion.error != null || classifyMissingError);
+  const errorMessage = failed ? diagnosticErrorMessage(completion.error) : undefined;
+  emitTrustedDiagnosticEventWithPrivateData(
+    {
+      type: "run.completed",
+      ...agentRunDiagnosticBase(params, trace),
+      durationMs: Date.now() - startedAt,
+      outcome: completion.outcome,
+      ...(completion.blockedBy ? { blockedBy: completion.blockedBy } : {}),
+      ...(failed ? { errorCategory: diagnosticErrorCategory(completion.error) } : {}),
+    },
+    errorMessage || completion.messageContent
+      ? {
+          ...(errorMessage ? { errorMessage } : {}),
+          ...(completion.messageContent ? { messageContent: completion.messageContent } : {}),
+        }
+      : undefined,
+  );
+}
+
+function agentRunCompletion(result: EmbeddedRunAttemptResult): AgentRunCompletion {
+  const terminal = projectAgentRunAttemptTerminal(result.terminal);
+  if (terminal.timedOut || terminal.externalAbort || terminal.aborted) {
+    return { outcome: "aborted" };
+  }
+  if (terminal.promptErrorSource === "hook:before_agent_run") {
     return { outcome: "blocked", blockedBy: "before_agent_run" };
   }
-  if (result.promptError) {
-    return { outcome: "error", error: result.promptError };
-  }
-  if (
-    result.externalAbort ||
-    result.aborted ||
-    result.timedOut ||
-    result.idleTimedOut ||
-    result.timedOutDuringCompaction
-  ) {
-    return { outcome: "aborted" };
+  if (terminal.promptErrorSource !== null) {
+    return { outcome: "error", error: terminal.promptError };
   }
   return { outcome: "completed" };
 }
 
 function withFallbackDiagnosticTrace(
-  result: AgentHarnessAttemptResult,
+  result: EmbeddedRunAttemptResult,
   trace: DiagnosticTraceContext | undefined,
-): AgentHarnessAttemptResult {
+): EmbeddedRunAttemptResult {
   if (result.diagnosticTrace || !trace) {
     return result;
   }
-  return {
+  return copyCoreTtsAttemptResultProvenance(result, {
     ...result,
     diagnosticTrace: freezeDiagnosticTraceContext(trace),
-  };
-}
-
-function emitAgentHarnessRunStarted(
-  harness: AgentHarness,
-  params: AgentHarnessAttemptParams,
-  trace?: DiagnosticTraceContext,
-): void {
-  emitTrustedDiagnosticEvent({
-    type: "harness.run.started",
-    ...agentHarnessDiagnosticBase(harness, params, trace),
   });
 }
 
 function emitAgentHarnessRunCompleted(params: {
-  harness: AgentHarness;
-  attemptParams: AgentHarnessAttemptParams;
-  result: AgentHarnessAttemptResult;
+  harness: AgentHarnessImplementation;
+  attemptParams: Omit<AgentHarnessAttemptParams, "thinkLevel">;
+  result: EmbeddedRunAttemptResult;
   startedAt: number;
   trace?: DiagnosticTraceContext;
 }): void {
   const { harness, attemptParams, result, startedAt, trace } = params;
-  emitTrustedDiagnosticEvent({
-    type: "harness.run.completed",
-    ...agentHarnessDiagnosticBase(harness, attemptParams, trace ?? result.diagnosticTrace),
-    durationMs: Date.now() - startedAt,
-    outcome: agentHarnessRunOutcome(result),
-    ...(result.agentHarnessResultClassification
-      ? { resultClassification: result.agentHarnessResultClassification }
-      : {}),
-    ...(typeof result.yieldDetected === "boolean" ? { yieldDetected: result.yieldDetected } : {}),
-    itemLifecycle: { ...result.itemLifecycle },
-  });
-}
-
-function emitAgentHarnessRunError(params: {
-  harness: AgentHarness;
-  attemptParams: AgentHarnessAttemptParams;
-  startedAt: number;
-  phase: AgentHarnessLifecyclePhase;
-  error: unknown;
-  trace?: DiagnosticTraceContext;
-}): void {
-  const { harness, attemptParams, startedAt, phase, error, trace } = params;
-  emitTrustedDiagnosticEvent({
-    type: "harness.run.error",
-    ...agentHarnessDiagnosticBase(harness, attemptParams, trace),
-    durationMs: Date.now() - startedAt,
-    phase,
-    errorCategory: diagnosticErrorCategory(error),
-  });
-}
-
-/** Runs one harness attempt with diagnostics, tracing, and result classification. */
-export async function runAgentHarnessLifecycleAttempt(
-  harness: AgentHarness,
-  params: AgentHarnessAttemptParams,
-): Promise<AgentHarnessAttemptResult> {
-  let result: AgentHarnessAttemptResult;
-  let phase: AgentHarnessLifecyclePhase = "prepare";
-  const startedAt = Date.now();
-  const activeHarnessTrace = getActiveDiagnosticTraceContext();
-  let agentRunTrace: DiagnosticTraceContext | undefined;
-  let agentRunStartedAt = 0;
-  let agentRunCompleted = false;
-  const emitAgentRunCompleted = (completion: AgentRunCompletion): void => {
-    if (!agentRunTrace || agentRunCompleted) {
-      return;
-    }
-    agentRunCompleted = true;
-    emitTrustedDiagnosticEvent({
-      type: "run.completed",
-      ...agentRunDiagnosticBase(params, agentRunTrace),
-      durationMs: Date.now() - agentRunStartedAt,
-      outcome: completion.outcome,
-      ...(completion.blockedBy ? { blockedBy: completion.blockedBy } : {}),
-      ...(completion.error && completion.outcome === "error"
-        ? { errorCategory: diagnosticErrorCategory(completion.error) }
+  const completion = agentRunCompletion(result);
+  const terminal = projectAgentRunAttemptTerminal(result.terminal);
+  const outcome: DiagnosticHarnessRunOutcome = terminal.timedOut
+    ? "timed_out"
+    : completion.outcome === "blocked"
+      ? "error"
+      : completion.outcome;
+  const errorMessage =
+    outcome === "error" ? diagnosticErrorMessage(terminal.promptError) : undefined;
+  const harnessContent = agentRunMessageContent(
+    undefined,
+    result.currentAttemptAssistant ?? result.currentAttemptCompletedAssistant,
+  );
+  emitTrustedDiagnosticEventWithPrivateData(
+    {
+      type: "harness.run.completed",
+      ...agentHarnessDiagnosticBase(harness, attemptParams, trace ?? result.diagnosticTrace),
+      durationMs: Date.now() - startedAt,
+      outcome,
+      ...(outcome === "error"
+        ? {
+            errorCategory:
+              completion.outcome === "blocked"
+                ? "hook_block"
+                : diagnosticErrorCategory(terminal.promptError),
+          }
         : {}),
-    });
-  };
+      ...(result.agentHarnessResultClassification
+        ? { resultClassification: result.agentHarnessResultClassification }
+        : {}),
+      ...(typeof result.yieldDetected === "boolean" ? { yieldDetected: result.yieldDetected } : {}),
+      itemLifecycle: { ...result.itemLifecycle },
+    },
+    {
+      ...(errorMessage ? { errorMessage } : {}),
+      ...(harnessContent ? { harnessContent } : {}),
+    },
+  );
+}
 
-  emitAgentHarnessRunStarted(harness, params, activeHarnessTrace);
-  try {
-    phase = "prepare";
-    assertAgentHarnessContextEngineSupport(harness, params);
-    if (shouldEmitAgentRunDiagnostics(harness) && activeHarnessTrace) {
-      // Non-OpenClaw harnesses get a child run trace so provider/harness spans
-      // stay linked without reusing the parent harness trace id.
-      agentRunTrace = freezeDiagnosticTraceContext(
-        createChildDiagnosticTraceContext(activeHarnessTrace),
+function createAgentHarnessLifecycleDiagnostics(
+  harness: AgentHarnessImplementation,
+  params: Omit<AgentHarnessAttemptParams, "thinkLevel">,
+  finalizing = false,
+) {
+  const startedAt = Date.now();
+  const trace = getActiveDiagnosticTraceContext();
+  const createRunTrace = () =>
+    harness.id !== "openclaw" && trace
+      ? freezeDiagnosticTraceContext(createChildDiagnosticTraceContext(trace))
+      : undefined;
+  let agentRunTrace = finalizing ? createRunTrace() : undefined;
+  let agentRunStartedAt = finalizing ? startedAt : 0;
+  let phase: AgentHarnessLifecyclePhase = "prepare";
+  const contentPolicy = resolveDiagnosticModelContentCapturePolicy(getRuntimeConfigSnapshot());
+  const harnessContent =
+    contentPolicy.inputMessages && params.prompt
+      ? { userPrompt: truncateDiagnosticContent(params.prompt) }
+      : undefined;
+  emitTrustedDiagnosticEventWithPrivateData(
+    {
+      type: "harness.run.started",
+      ...agentHarnessDiagnosticBase(harness, params, trace),
+    },
+    harnessContent ? { harnessContent } : undefined,
+  );
+  const unsubscribe = subscribeAgentCommentaryDiagnostics(
+    params.config,
+    agentHarnessDiagnosticBase(harness, params, trace),
+  );
+  const complete = (completion: AgentRunCompletion, classifyMissingError = false) =>
+    emitAgentRunCompleted(
+      params,
+      agentRunTrace,
+      agentRunStartedAt,
+      completion,
+      classifyMissingError,
+    );
+  return {
+    startedAt,
+    trace,
+    unsubscribe,
+    complete,
+    setPhase(value: AgentHarnessLifecyclePhase) {
+      phase = value;
+    },
+    startAgentRun() {
+      if (!finalizing) {
+        agentRunTrace = createRunTrace();
+        if (agentRunTrace) {
+          agentRunStartedAt = Date.now();
+        }
+      }
+      if (agentRunTrace) {
+        emitTrustedDiagnosticEvent({
+          type: "run.started",
+          ...agentRunDiagnosticBase(params, agentRunTrace),
+        });
+      }
+    },
+    run<T>(execute: () => Promise<T>): Promise<T> {
+      return agentRunTrace ? runWithDiagnosticTraceContext(agentRunTrace, execute) : execute();
+    },
+    fail(error: unknown) {
+      if (!finalizing) {
+        recordAgentHarnessPreflightOwner(error, harness.id);
+      }
+      const errorMessage = diagnosticErrorMessage(error);
+      emitTrustedDiagnosticEventWithPrivateData(
+        {
+          type: "harness.run.error",
+          ...agentHarnessDiagnosticBase(harness, params, trace),
+          durationMs: Date.now() - startedAt,
+          phase,
+          errorCategory: diagnosticErrorCategory(error),
+        },
+        errorMessage ? { errorMessage } : undefined,
       );
-      agentRunStartedAt = Date.now();
-      emitTrustedDiagnosticEvent({
-        type: "run.started",
-        ...agentRunDiagnosticBase(params, agentRunTrace),
-      });
+      complete(
+        { outcome: "error", error, messageContent: agentRunMessageContent(params.prompt) },
+        finalizing,
+      );
+    },
+  };
+}
+
+export async function runAgentHarnessLifecycleAttempt(
+  harness: AgentHarnessImplementation,
+  params: AgentHarnessAttemptParamsV3,
+  execute: (params: AgentHarnessAttemptParamsV3) => Promise<AgentHarnessAttemptResult> = (
+    attemptParams,
+  ) => {
+    if (isAgentHarnessV3(harness)) {
+      return harness.runAttempt(attemptParams);
     }
+    if (hasAgentHarnessThinkingLevel(attemptParams)) {
+      return harness.runAttempt(attemptParams);
+    }
+    throw new Error("Legacy harness attempt requires a resolved thinking level.");
+  },
+): Promise<EmbeddedRunAttemptResult> {
+  let result: EmbeddedRunAttemptResult;
+  const diagnostics = createAgentHarnessLifecycleDiagnostics(harness, params);
+  const transcriptOwner =
+    params.userTurnTranscriptRecorder &&
+    getUserTurnTranscriptAdmissionOwner(params.userTurnTranscriptRecorder);
+  try {
+    assertAgentHarnessContextEngineSupport(harness, params);
+    transcriptOwner?.declarePromptProjection(harness.promptProjection ?? "external");
+    diagnostics.startAgentRun();
     const runAndClassify = async () => {
-      phase = "send";
-      const rawResult = await harness.runAttempt(params);
-      phase = "resolve";
-      // Classification happens inside the diagnostic phase so failures identify
-      // whether they came from send or result resolution.
-      return applyAgentHarnessResultClassification(harness, rawResult, params);
+      diagnostics.setPhase("send");
+      const rawResult = await execute(params);
+      diagnostics.setPhase("resolve");
+      let classifiedResult: AgentHarnessAttemptResult;
+      if (!harness.classify) {
+        classifiedResult = { ...rawResult, agentHarnessId: harness.id };
+      } else {
+        const {
+          agentHarnessResultClassification: _previousClassification,
+          ...resultWithoutPrevious
+        } = rawResult;
+        let classification;
+        if (isAgentHarnessV3(harness)) {
+          classification = harness.classify?.(resultWithoutPrevious, params);
+        } else if (hasAgentHarnessThinkingLevel(params)) {
+          classification = harness.classify(resultWithoutPrevious, params);
+        } else {
+          throw new Error("Legacy harness classification requires a resolved thinking level.");
+        }
+        classifiedResult = {
+          ...resultWithoutPrevious,
+          agentHarnessId: harness.id,
+          ...(classification && classification !== "ok"
+            ? { agentHarnessResultClassification: classification }
+            : {}),
+        };
+      }
+      return copyCoreTtsAttemptResultProvenance(
+        rawResult,
+        normalizeAgentHarnessAttemptResult(classifiedResult),
+      );
     };
-    result = agentRunTrace
-      ? await runWithDiagnosticTraceContext(agentRunTrace, runAndClassify)
-      : await runAndClassify();
-    result = withFallbackDiagnosticTrace(result, activeHarnessTrace);
+    result = await diagnostics.run(runAndClassify);
+    result = withFallbackDiagnosticTrace(result, diagnostics.trace);
   } catch (error) {
-    emitAgentHarnessRunError({
-      harness,
-      attemptParams: params,
-      startedAt,
-      phase,
-      error,
-      trace: activeHarnessTrace,
-    });
-    emitAgentRunCompleted({ outcome: "error", error });
+    diagnostics.fail(error);
     throw error;
+  } finally {
+    diagnostics.unsubscribe();
+    transcriptOwner?.declarePromptProjection(undefined);
   }
 
-  emitAgentRunCompleted(agentRunCompletion(result));
+  diagnostics.complete({
+    ...agentRunCompletion(result),
+    messageContent: agentRunMessageContent(
+      params.prompt,
+      result.currentAttemptAssistant ?? result.currentAttemptCompletedAssistant,
+    ),
+  });
   emitAgentHarnessRunCompleted({
     harness,
     attemptParams: params,
     result,
-    startedAt,
-    trace: activeHarnessTrace,
+    startedAt: diagnostics.startedAt,
+    trace: diagnostics.trace,
   });
   return result;
+}
+
+export async function runAgentHarnessLifecycleFinalization(
+  harness: AgentHarnessImplementation,
+  params: AgentHarnessSettledTurnFinalizationAttemptParams<AgentHarnessAttemptParamsV3>,
+  execute: () => Promise<AgentHarnessSettledTurnFinalizationResult>,
+): Promise<AgentHarnessLifecycleFinalizationOutcome> {
+  const diagnostics = createAgentHarnessLifecycleDiagnostics(harness, params, true);
+  diagnostics.startAgentRun();
+  try {
+    const runAndValidate = async () => {
+      diagnostics.setPhase("send");
+      try {
+        const rawResult = await execute();
+        diagnostics.setPhase("resolve");
+        return {
+          outcome: "answered" as const,
+          result: assertSettledTurnFinalizationResult(rawResult),
+        };
+      } catch (error) {
+        if (error instanceof EmptySettledTurnFinalizationError) {
+          return { outcome: "empty" as const, result: error.result };
+        }
+        throw error;
+      }
+    };
+    const rawResult = await diagnostics.run(runAndValidate);
+    const result = {
+      ...rawResult,
+      result:
+        rawResult.result.diagnosticTrace || !diagnostics.trace
+          ? rawResult.result
+          : {
+              ...rawResult.result,
+              diagnosticTrace: freezeDiagnosticTraceContext(diagnostics.trace),
+            },
+    };
+    diagnostics.complete({
+      outcome: "completed",
+      messageContent: agentRunMessageContent(params.prompt, result.result.assistant),
+    });
+    const harnessContent = agentRunMessageContent(undefined, result.result.assistant);
+    emitTrustedDiagnosticEventWithPrivateData(
+      {
+        type: "harness.run.completed",
+        ...agentHarnessDiagnosticBase(
+          harness,
+          params,
+          result.result.diagnosticTrace ?? diagnostics.trace,
+        ),
+        durationMs: Date.now() - diagnostics.startedAt,
+        outcome: "completed",
+        itemLifecycle: { startedCount: 0, completedCount: 0, activeCount: 0 },
+      },
+      harnessContent ? { harnessContent } : undefined,
+    );
+    return result;
+  } catch (error) {
+    diagnostics.fail(error);
+    throw error;
+  } finally {
+    diagnostics.unsubscribe();
+  }
 }

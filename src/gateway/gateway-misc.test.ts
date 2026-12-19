@@ -1,47 +1,29 @@
-// Gateway miscellaneous tests cover shared utility edges around control UI,
-// diagnostics, proxy state, node command policy, and server helper behavior.
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import * as os from "node:os";
-import * as path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it, test, vi } from "vitest";
+import {
+  GATEWAY_CLIENT_CAPS,
+  GATEWAY_CLIENT_IDS,
+  GATEWAY_CLIENT_MODES,
+} from "../../packages/gateway-protocol/src/client-info.js";
 import type { RequestFrame } from "../../packages/gateway-protocol/src/index.js";
 import {
-  onDiagnosticEvent,
-  resetDiagnosticEventsForTest,
-  type DiagnosticEventPayload,
-} from "../infra/diagnostic-events.js";
-import {
-  resetActiveManagedProxyStateForTests,
   registerActiveManagedProxyUrl,
   stopActiveManagedProxyRegistration,
 } from "../infra/net/proxy/active-proxy-state.js";
 import { defaultVoiceWakeTriggers } from "../infra/voicewake.js";
-import { handleControlUiHttpRequest } from "./control-ui.js";
 import {
   DEFAULT_DANGEROUS_NODE_COMMANDS,
   resolveNodeCommandAllowlist,
 } from "./node-command-policy.js";
-import type { SerializedEventPayload } from "./node-registry.js";
 import { createGatewayBroadcaster } from "./server-broadcast.js";
-import { createChatRunRegistry } from "./server-chat.js";
-import { MAX_BUFFERED_BYTES } from "./server-constants.js";
+import { createChatRunState, createSessionMessageSubscriberRegistry } from "./server-chat-state.js";
+import { MAX_BUFFERED_BYTES, WEBSOCKET_CLOSE_GRACE_MS } from "./server-constants.js";
 import { handleNodeInvokeResult } from "./server-methods/nodes.handlers.invoke-result.js";
-import type { GatewayClient as GatewayMethodClient } from "./server-methods/types.js";
-import type { GatewayRequestContext, RespondFn } from "./server-methods/types.js";
-import { createGatewayNodeSessionRuntime } from "./server-node-session-runtime.js";
-import { createNodeSubscriptionManager } from "./server-node-subscriptions.js";
-import { formatError, normalizeVoiceWakeTriggers } from "./server-utils.js";
+import type * as GatewayMethodTypes from "./server-methods/types.js";
+import { normalizeVoiceWakeTriggers } from "./server-utils.js";
+import { GatewayClientRegistry } from "./server/client-registry.js";
 import type { GatewayWsClient } from "./server/ws-types.js";
-
-function makeControlUiResponse() {
-  const res = {
-    statusCode: 200,
-    setHeader: vi.fn(),
-    end: vi.fn(),
-  } as unknown as ServerResponse;
-  return { res };
-}
 
 const wsMockState = vi.hoisted(() => ({
   last: null as {
@@ -53,8 +35,9 @@ const wsMockState = vi.hoisted(() => ({
   } | null,
 }));
 
-vi.mock("ws", () => ({
+vi.mock("../../packages/gateway-client/src/websocket.js", () => ({
   WebSocket: class MockWebSocket {
+    static readonly OPEN = 1;
     on = vi.fn();
     close = vi.fn();
     send = vi.fn();
@@ -80,54 +63,16 @@ describe("GatewayClient", () => {
 
   beforeEach(() => {
     wsMockState.last = null;
-    resetActiveManagedProxyStateForTests();
     delete process.env["NO_PROXY"];
     delete process.env["no_proxy"];
     delete process.env["HTTP_PROXY"];
     delete process.env["HTTPS_PROXY"];
   });
 
-  async function withControlUiRoot(
-    params: { faviconSvg?: string; indexHtml?: string },
-    run: (tmp: string) => Promise<void>,
-  ) {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-ui-"));
-    try {
-      await fs.writeFile(path.join(tmp, "index.html"), params.indexHtml ?? "<html></html>\n");
-      if (typeof params.faviconSvg === "string") {
-        await fs.writeFile(path.join(tmp, "favicon.svg"), params.faviconSvg);
-      }
-      await run(tmp);
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  }
-
-  async function expectControlUiStatus(
-    tmp: string,
-    params: { url: string; method?: string; statusCode: number },
-  ) {
-    const { res } = makeControlUiResponse();
-    const handled = await handleControlUiHttpRequest(
-      { url: params.url, method: params.method ?? "GET" } as IncomingMessage,
-      res,
-      { root: { kind: "resolved", path: tmp } },
-    );
-    expect(handled).toBe(true);
-    expect(res.statusCode, `expected ${params.statusCode} for ${params.url}`).toBe(
-      params.statusCode,
-    );
-  }
-
   function startGatewayClient(params: { url: string; tlsFingerprint?: string }) {
-    const client = new GatewayClient(params);
+    const client = new GatewayClient({ ...params, deviceIdentity: null });
     client.start();
     return wsMockState.last;
-  }
-
-  function expectNoGatewayClientAgent(params: { url: string; tlsFingerprint?: string }) {
-    const last = startGatewayClient(params) as { opts: { agent?: unknown } } | null;
-    expect(last?.opts.agent).toBeUndefined();
   }
 
   function setCorporateNoProxy() {
@@ -141,54 +86,17 @@ describe("GatewayClient", () => {
   }
 
   function registerGatewayOnlyProxy() {
-    return registerActiveManagedProxyUrl(new URL("http://127.0.0.1:3128"), "gateway-only");
+    return registerActiveManagedProxyUrl(new URL("http://127.0.0.1:3128"));
   }
 
-  test("uses a large maxPayload for node snapshots", () => {
-    const last = startGatewayClient({ url: "ws://127.0.0.1:1" }) as {
-      url: unknown;
-      opts: unknown;
-    } | null;
-    const opts = last?.opts as { maxPayload?: number } | undefined;
+  test("uses the admitted pairing identity for shared-auth connect failures", async () => {
+    const source = await fs.readFile(
+      new URL("./server/ws-connection/connect-session.ts", import.meta.url),
+      "utf8",
+    );
 
-    expect(last?.url).toBe("ws://127.0.0.1:1");
-    expect(opts?.maxPayload).toBe(25 * 1024 * 1024);
-  });
-
-  test("does not pass an explicit direct agent for loopback control-plane WebSocket connections", () => {
-    expectNoGatewayClientAgent({ url: "ws://127.0.0.1:1" });
-  });
-
-  test("does not pass an explicit direct agent for IPv6 loopback control-plane WebSocket connections", () => {
-    expectNoGatewayClientAgent({ url: "ws://[::1]:1" });
-  });
-
-  test("does not pass an explicit direct agent for localhost hostnames", () => {
-    expectNoGatewayClientAgent({ url: "ws://localhost:1" });
-  });
-
-  test("does not force a direct agent for remote Gateway WebSocket connections", () => {
-    expectNoGatewayClientAgent({
-      url: "wss://gateway.example.com",
-      tlsFingerprint: "SHA256:AA:BB",
-    });
-  });
-
-  test("scopes Gateway loopback bypass to WebSocket connection setup without mutating NO_PROXY", () => {
-    setCorporateNoProxy();
-    const registration = registerGatewayOnlyProxy();
-
-    try {
-      const last = startGatewayClient({ url: "ws://127.0.0.1:18789" }) as {
-        noProxyDuringConstruction: unknown;
-      } | null;
-
-      expect(last?.noProxyDuringConstruction).toBe("corp.example.com");
-      expect(process.env["NO_PROXY"]).toBe("corp.example.com");
-      expect(process.env["no_proxy"]).toBe("corp.example.com");
-    } finally {
-      stopActiveManagedProxyRegistration(registration);
-    }
+    expect(source).toContain("deviceId: admittedNodePairing.identity.nodeId");
+    expect(source).not.toContain("deviceId: authenticatedNodePairing.nodeId");
   });
 
   test("scopes IPv6 loopback bypass during Gateway-only proxy mode connection setup", () => {
@@ -214,54 +122,14 @@ describe("GatewayClient", () => {
       stopActiveManagedProxyRegistration(registration);
     }
   });
-
-  it("returns 404 for missing static asset paths instead of SPA fallback", async () => {
-    await withControlUiRoot({ faviconSvg: "<svg/>" }, async (tmp) => {
-      await expectControlUiStatus(tmp, { url: "/webchat/favicon.svg", statusCode: 404 });
-    });
-  });
-
-  it("returns 404 for missing static assets with query strings", async () => {
-    await withControlUiRoot({}, async (tmp) => {
-      await expectControlUiStatus(tmp, { url: "/webchat/favicon.svg?v=1", statusCode: 404 });
-    });
-  });
-
-  it("still serves SPA fallback for extensionless paths", async () => {
-    await withControlUiRoot({}, async (tmp) => {
-      await expectControlUiStatus(tmp, { url: "/webchat/chat", statusCode: 200 });
-    });
-  });
-
-  it("HEAD returns 404 for missing static assets consistent with GET", async () => {
-    await withControlUiRoot({}, async (tmp) => {
-      await expectControlUiStatus(tmp, {
-        url: "/webchat/favicon.svg",
-        method: "HEAD",
-        statusCode: 404,
-      });
-    });
-  });
-
-  it("serves SPA fallback for dotted path segments that are not static assets", async () => {
-    await withControlUiRoot({}, async (tmp) => {
-      for (const route of ["/webchat/user/jane.doe", "/webchat/v2.0", "/settings/v1.2"]) {
-        await expectControlUiStatus(tmp, { url: route, statusCode: 200 });
-      }
-    });
-  });
-
-  it("serves SPA fallback for .html paths that do not exist on disk", async () => {
-    await withControlUiRoot({}, async (tmp) => {
-      await expectControlUiStatus(tmp, { url: "/webchat/foo.html", statusCode: 200 });
-    });
-  });
 });
 
 type TestSocket = {
+  readyState: number;
   bufferedAmount: number;
   send: (payload: string) => void;
   close: (code: number, reason: string) => void;
+  terminate: () => void;
 };
 
 type EventFrame = {
@@ -271,20 +139,20 @@ type EventFrame = {
   seq?: number;
 };
 
-type RecordingSocket = TestSocket & {
-  sent: EventFrame[];
-};
+type RecordingSocket = TestSocket & { sent: EventFrame[] };
 
 function makeRecordingSocket(): RecordingSocket {
   const sent: EventFrame[] = [];
-  return {
+  return Object.assign(new EventEmitter(), {
+    readyState: 1,
     bufferedAmount: 0,
     send: vi.fn((payload: string) => {
       sent.push(JSON.parse(payload) as EventFrame);
     }),
     close: vi.fn(),
+    terminate: vi.fn(),
     sent,
-  };
+  });
 }
 
 function makeGatewayWsClient(
@@ -310,7 +178,7 @@ function makeOperatorWsClient(connId: string, socket: TestSocket, scopes: string
 function makeOperatorWsClients(
   entries: Array<{ connId: string; socket: TestSocket; scopes: string[] }>,
 ) {
-  return new Set<GatewayWsClient>(
+  return new GatewayClientRegistry(
     entries.map(({ connId, socket, scopes }) => makeOperatorWsClient(connId, socket, scopes)),
   );
 }
@@ -329,28 +197,31 @@ function makeScopedBroadcastClients() {
   const pairingSocket = makeRecordingSocket();
   const nodeSocket = makeRecordingSocket();
   const readSocket = makeRecordingSocket();
+  const talkSocket = makeRecordingSocket();
   const writeSocket = makeRecordingSocket();
   const adminSocket = makeRecordingSocket();
-  const clients = new Set<GatewayWsClient>([
+  const clients = new GatewayClientRegistry([
     makeOperatorWsClient("c-pairing", pairingSocket, ["operator.pairing"]),
     makeGatewayWsClient("c-node", nodeSocket, {
       role: "node",
       scopes: ["operator.read"],
     } as GatewayWsClient["connect"]),
     makeOperatorWsClient("c-read", readSocket, ["operator.read"]),
+    makeOperatorWsClient("c-talk", talkSocket, ["operator.talk"]),
     makeOperatorWsClient("c-write", writeSocket, ["operator.write"]),
     makeOperatorWsClient("c-admin", adminSocket, ["operator.admin"]),
   ]);
 
-  return { pairingSocket, nodeSocket, readSocket, writeSocket, adminSocket, clients };
+  return { pairingSocket, nodeSocket, readSocket, talkSocket, writeSocket, adminSocket, clients };
 }
 
 function makeScopedBroadcastContext() {
   const scoped = makeScopedBroadcastClients();
-  return {
-    ...scoped,
-    ...createGatewayBroadcaster({ clients: scoped.clients }),
-  };
+  const broadcaster = createGatewayBroadcaster({
+    clients: scoped.clients,
+    preparePresenceProjection: (presence) => () => presence,
+  });
+  return { ...scoped, ...broadcaster };
 }
 
 function sentEvents(socket: RecordingSocket) {
@@ -383,43 +254,207 @@ function broadcastChatClassEvents(
 }
 
 describe("gateway broadcaster", () => {
-  it("filters approval and pairing events by scope", () => {
-    const approvalsSocket: TestSocket = {
-      bufferedAmount: 0,
-      send: vi.fn(),
-      close: vi.fn(),
+  it("keeps diagnostic health details on demand only for negotiated summary clients", () => {
+    const sockets = Array.from({ length: 4 }, () => makeRecordingSocket());
+    const clients = new GatewayClientRegistry(
+      sockets.map((socket, index) => {
+        const client = makeOperatorWsClient(`health-${index}`, socket, ["operator.read"]);
+        client.connect.caps = index % 2 === 0 ? ["health-summary"] : [];
+        return client;
+      }),
+    );
+    const { broadcast } = createGatewayBroadcaster({ clients });
+    const summary = {
+      ok: true,
+      ts: 123,
+      channels: { telegram: { connected: false, lastError: "Synthetic disconnect" } },
+      channelLabels: { telegram: "Telegram" },
+      configReload: { hotReloadStatus: "active" },
     };
-    const pairingSocket: TestSocket = {
-      bufferedAmount: 0,
-      send: vi.fn(),
-      close: vi.fn(),
+    const full = {
+      ...summary,
+      agents: [{ agentId: "main", heartbeat: { prompt: "Synthetic heartbeat instructions" } }],
+      sessions: { path: "", count: 5000, recent: [] },
     };
-    const readSocket: TestSocket = {
-      bufferedAmount: 0,
-      send: vi.fn(),
-      close: vi.fn(),
+    broadcast("health", full, { stateVersion: { health: 7 } });
+    for (const [index, socket] of sockets.entries()) {
+      expect(socket.sent).toEqual([
+        expect.objectContaining({
+          event: "health",
+          seq: 1,
+          stateVersion: { health: 7 },
+          payload: index % 2 === 0 ? summary : full,
+        }),
+      ]);
+    }
+    expect(full.agents).toHaveLength(1);
+    expect(full.sessions.count).toBe(5000);
+  });
+
+  it("exposes current buffered bytes for a targeted connection", () => {
+    const socket = makeRecordingSocket();
+    socket.bufferedAmount = 1234;
+    const client = makeOperatorWsClient("c-admin", socket, ["operator.admin"]);
+    const clients = new GatewayClientRegistry([client]);
+    const { getBufferedAmount } = createGatewayBroadcaster({ clients });
+
+    expect(getBufferedAmount("c-admin")).toBe(1234);
+    clients.delete(client);
+    expect(getBufferedAmount("c-admin")).toBeUndefined();
+  });
+
+  it("closes a slow authoritative-session subscriber while delivering to healthy clients", () => {
+    vi.useFakeTimers();
+    const slowSocket = makeRecordingSocket();
+    slowSocket.bufferedAmount = MAX_BUFFERED_BYTES + 1;
+    const healthySocket = makeRecordingSocket();
+    const clients = makeOperatorWsClients([
+      { connId: "slow-session", socket: slowSocket, scopes: ["operator.read"] },
+      { connId: "healthy-session", socket: healthySocket, scopes: ["operator.read"] },
+    ]);
+    const { broadcastToConnIds } = createGatewayBroadcaster({ clients });
+    const payload = {
+      sessionKey: "agent:main:main",
+      messageId: "durable-user-1",
+      messageSeq: 1,
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "shared durable prompt" }],
+      },
     };
 
-    const clients = new Set<GatewayWsClient>([
+    broadcastToConnIds("session.message", payload, new Set(["slow-session", "healthy-session"]));
+
+    expect(slowSocket.close).toHaveBeenCalledWith(1008, "slow consumer");
+    vi.advanceTimersByTime(WEBSOCKET_CLOSE_GRACE_MS);
+    expect(slowSocket.terminate).toHaveBeenCalledOnce();
+    expect(slowSocket.send).not.toHaveBeenCalled();
+    expect(healthySocket.sent).toEqual([
+      { type: "event", event: "session.message", payload, seq: 1 },
+    ]);
+  });
+
+  it("stamps targeted frames on the per-client sequence so drops surface as gaps", () => {
+    const socket = makeRecordingSocket();
+    const client = makeOperatorWsClient("c-seq", socket, ["operator.read"]);
+    const clients = new GatewayClientRegistry([client]);
+    const { broadcast, broadcastToConnIds } = createGatewayBroadcaster({ clients });
+
+    broadcastToConnIds("tick", { ts: 1 }, new Set(["c-seq"]));
+    broadcast("heartbeat", { ts: 2 });
+    socket.bufferedAmount = MAX_BUFFERED_BYTES + 1;
+    broadcastToConnIds("tick", { ts: 3 }, new Set(["c-seq"]), { dropIfSlow: true });
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(socket.terminate).not.toHaveBeenCalled();
+    socket.bufferedAmount = 0;
+    broadcastToConnIds("tick", { ts: 4 }, new Set(["c-seq"]));
+
+    expect(socket.sent.map((frame) => frame.seq)).toEqual([1, 2, 4]);
+  });
+
+  it("keeps workers outside all generic and targeted gateway broadcasts", () => {
+    const workerSocket = makeRecordingSocket();
+    const worker = makeGatewayWsClient("c-worker", workerSocket, {
+      role: "worker",
+      scopes: [],
+    } as unknown as GatewayWsClient["connect"]);
+    worker.connectionKind = "worker";
+    const clients = new GatewayClientRegistry([worker]);
+    const { broadcast, broadcastToConnIds } = createGatewayBroadcaster({ clients });
+
+    for (const event of ["heartbeat", "presence", "health", "tick", "shutdown", "chat"]) {
+      broadcast(event, { value: event });
+    }
+    broadcastToConnIds("tick", { ts: 1 }, new Set([worker.connId]));
+
+    expect(workerSocket.send).not.toHaveBeenCalled();
+  });
+
+  it("skips locally invalidated clients before generic broadcast delivery", () => {
+    const socket = makeRecordingSocket();
+    const client = makeOperatorWsClient("c-invalidated", socket, ["operator.read"]);
+    client.invalidated = true;
+    const { broadcast, broadcastToConnIds } = createGatewayBroadcaster({
+      clients: new GatewayClientRegistry([client]),
+    });
+
+    broadcast("heartbeat", { ts: 1 });
+    broadcastToConnIds("heartbeat", { ts: 2 }, new Set([client.connId]));
+
+    expect(socket.send).not.toHaveBeenCalled();
+  });
+
+  it("delivers scoped client events only for gateway-owned session subscriptions", () => {
+    const legacySocket = makeRecordingSocket();
+    const firstSocket = makeRecordingSocket();
+    const secondSocket = makeRecordingSocket();
+    const legacy = makeOperatorWsClient("legacy", legacySocket, ["operator.read"]);
+    const first = makeOperatorWsClient("first", firstSocket, ["operator.read"]);
+    const second = makeOperatorWsClient("second", secondSocket, ["operator.read"]);
+    first.connect.caps = [
+      GATEWAY_CLIENT_CAPS.SESSION_SCOPED_EVENTS,
+      GATEWAY_CLIENT_CAPS.TOOL_EVENTS,
+    ];
+    second.connect.caps = [];
+    second.connect.client = {
+      id: GATEWAY_CLIENT_IDS.BROWSER_COPILOT,
+      version: "test",
+      platform: "chrome",
+      mode: GATEWAY_CLIENT_MODES.UI,
+    };
+    const clients = new GatewayClientRegistry([legacy, first, second]);
+    const sessionMessageSubscribers = createSessionMessageSubscriberRegistry();
+    sessionMessageSubscribers.subscribe(first.connId, "session-a");
+    sessionMessageSubscribers.subscribe(second.connId, "session-b");
+    const { broadcast, broadcastToConnIds } = createGatewayBroadcaster({
+      clients,
+      sessionMessageSubscribers,
+    });
+
+    broadcast("chat", { sessionKey: "session-a" }, { sessionKeys: ["session-a"] });
+    broadcast("agent", { stream: "lifecycle" });
+    broadcastToConnIds("agent", { sessionKey: "session-a" }, new Set([first.connId]), {
+      sessionKeys: ["session-a"],
+    });
+    broadcastToConnIds("agent", { sessionKey: "session-a" }, new Set([second.connId]), {
+      sessionKeys: ["session-a"],
+    });
+
+    expect(sentEvents(legacySocket)).toEqual(["chat", "agent"]);
+    expect(sentEvents(firstSocket)).toEqual(["chat", "agent"]);
+    expect(sentEvents(secondSocket)).toEqual([]);
+  });
+
+  it("filters approval and pairing events by scope", () => {
+    const approvalsSocket = makeRecordingSocket();
+    const pairingSocket = makeRecordingSocket();
+    const readSocket = makeRecordingSocket();
+    const adminSocket = makeRecordingSocket();
+
+    const clients = new GatewayClientRegistry([
       makeOperatorWsClient("c-approvals", approvalsSocket, ["operator.approvals"]),
       makeOperatorWsClient("c-pairing", pairingSocket, ["operator.pairing"]),
       makeOperatorWsClient("c-read", readSocket, ["operator.read"]),
+      makeOperatorWsClient("c-admin", adminSocket, ["operator.admin"]),
     ]);
 
     const { broadcast, broadcastToConnIds } = createGatewayBroadcaster({ clients });
 
     broadcast("exec.approval.requested", { id: "1" });
     broadcast("device.pair.requested", { requestId: "r1" });
+    broadcast("device.pair.changed", {});
 
     expect(approvalsSocket.send).toHaveBeenCalledTimes(1);
-    expect(pairingSocket.send).toHaveBeenCalledTimes(1);
+    expect(pairingSocket.send).toHaveBeenCalledTimes(2);
     expect(readSocket.send).toHaveBeenCalledTimes(0);
+    expect(adminSocket.send).toHaveBeenCalledTimes(3);
 
     broadcastToConnIds("tick", { ts: 1 }, new Set(["c-read"]));
     broadcastToConnIds("talk.event", { type: "session.ready" }, new Set(["c-read"]));
     expect(readSocket.send).toHaveBeenCalledTimes(2);
     expect(approvalsSocket.send).toHaveBeenCalledTimes(1);
-    expect(pairingSocket.send).toHaveBeenCalledTimes(1);
+    expect(pairingSocket.send).toHaveBeenCalledTimes(2);
+    expect(adminSocket.send).toHaveBeenCalledTimes(3);
   });
 
   it("requires operator.read for chat-class broadcast events", () => {
@@ -439,6 +474,22 @@ describe("gateway broadcaster", () => {
     expectSentEvents(adminSocket, expectedEvents);
   });
 
+  it("requires operator.questions for question broadcasts", () => {
+    const questionSocket = makeRecordingSocket();
+    const readSocket = makeRecordingSocket();
+    const clients = new GatewayClientRegistry([
+      makeOperatorWsClient("c-questions", questionSocket, ["operator.questions"]),
+      makeOperatorWsClient("c-read", readSocket, ["operator.read"]),
+    ]);
+    const { broadcast } = createGatewayBroadcaster({ clients });
+
+    broadcast("question.requested", { id: "question-1" });
+    broadcast("question.resolved", { id: "question-1", status: "expired" });
+
+    expect(questionSocket.send).toHaveBeenCalledTimes(2);
+    expect(readSocket.send).not.toHaveBeenCalled();
+  });
+
   it("allows plugin.* broadcast events for operator.write and operator.admin", () => {
     const { pairingSocket, nodeSocket, readSocket, writeSocket, adminSocket, broadcast } =
       makeScopedBroadcastContext();
@@ -456,9 +507,54 @@ describe("gateway broadcaster", () => {
     expectSentEvents(adminSocket, expectedEvents);
   });
 
+  it("honors explicit read scope for plugin lifecycle events", () => {
+    const {
+      pairingSocket,
+      nodeSocket,
+      readSocket,
+      writeSocket,
+      adminSocket,
+      broadcastPluginEvent,
+    } = makeScopedBroadcastContext();
+
+    broadcastPluginEvent("plugin.workboard.changed", { revision: 1 }, "operator.read");
+
+    expect(pairingSocket.send).not.toHaveBeenCalled();
+    expect(nodeSocket.send).not.toHaveBeenCalled();
+    expectSentEvents(readSocket, ["plugin.workboard.changed"]);
+    expectSentEvents(writeSocket, ["plugin.workboard.changed"]);
+    expectSentEvents(adminSocket, ["plugin.workboard.changed"]);
+  });
+
+  it("rejects invalid or reserved plugin event broadcasts", () => {
+    const { broadcastPluginEvent } = makeScopedBroadcastContext();
+    const unsafe = broadcastPluginEvent as unknown as (
+      event: string,
+      payload: unknown,
+      scope: string,
+    ) => void;
+
+    expect(() => unsafe("workboard.changed", {}, "operator.read")).toThrow(
+      "invalid plugin gateway event",
+    );
+    expect(() => unsafe("plugin.approval.requested", {}, "operator.read")).toThrow(
+      "invalid plugin gateway event",
+    );
+    expect(() => unsafe("plugin.workboard.changed", {}, "operator.approvals")).toThrow(
+      "invalid plugin gateway event scope",
+    );
+  });
+
   it("defaults unknown events to deny and classifies remaining gateway broadcast events", () => {
-    const { pairingSocket, nodeSocket, readSocket, writeSocket, adminSocket, broadcast } =
-      makeScopedBroadcastContext();
+    const {
+      pairingSocket,
+      nodeSocket,
+      readSocket,
+      talkSocket,
+      writeSocket,
+      adminSocket,
+      broadcast,
+    } = makeScopedBroadcastContext();
 
     broadcast("cron", { jobId: "job-1" });
     broadcast("talk.mode", { enabled: true });
@@ -469,27 +565,17 @@ describe("gateway broadcaster", () => {
     broadcast("health", { ok: true });
     broadcast("tick", { ts: 2 });
     broadcast("shutdown", { reason: "restart" });
-    broadcast("update.available", { updateAvailable: { version: "2026.4.20" } });
+    broadcast("update.available", {
+      updateAvailable: {
+        currentVersion: "2026.4.19",
+        latestVersion: "2026.4.20",
+        channel: "stable",
+      },
+    });
     broadcast("unknown.future.event", { hidden: true });
 
-    expectSentEvents(pairingSocket, [
-      "heartbeat",
-      "presence",
-      "health",
-      "tick",
-      "shutdown",
-      "update.available",
-    ]);
-    expectSentEvents(nodeSocket, [
-      "voicewake.changed",
-      "voicewake.routing.changed",
-      "heartbeat",
-      "presence",
-      "health",
-      "tick",
-      "shutdown",
-      "update.available",
-    ]);
+    expectSentEvents(pairingSocket, ["health", "tick", "shutdown", "update.available"]);
+    expectSentEvents(nodeSocket, ["health", "tick", "shutdown", "update.available"]);
     expectSentEvents(readSocket, [
       "cron",
       "voicewake.changed",
@@ -501,6 +587,7 @@ describe("gateway broadcaster", () => {
       "shutdown",
       "update.available",
     ]);
+    expectSentEvents(talkSocket, ["talk.mode", "health", "tick", "shutdown", "update.available"]);
     const writeVisibleEvents = [
       "cron",
       "talk.mode",
@@ -517,6 +604,27 @@ describe("gateway broadcaster", () => {
     expectSentEvents(adminSocket, writeVisibleEvents);
   });
 
+  it.each([
+    { scope: "operator.admin", optedIn: true, seesId: true },
+    { scope: "operator.admin", optedIn: false, seesId: false },
+    { scope: "operator.read", optedIn: true, seesId: false },
+  ])("projects update restart correlation for $scope (opted in: $optedIn)", (entry) => {
+    const socket = makeRecordingSocket();
+    const client = makeOperatorWsClient("c-update", socket, [entry.scope]);
+    if (entry.optedIn) {
+      client.connect.caps = ["shutdown-update-run-id"];
+    }
+    const { broadcast } = createGatewayBroadcaster({
+      clients: new GatewayClientRegistry([client]),
+    });
+    const notice = { reason: "gateway restarting", restartExpectedMs: 1500 };
+    const updateRunId = "f26dc4be-a0cb-43f9-a051-c33cab975ac4";
+    broadcast("shutdown", { ...notice, updateRunId });
+
+    expectSentEvents(socket, ["shutdown"]);
+    expect(socket.sent[0]?.payload).toEqual(entry.seesId ? { ...notice, updateRunId } : notice);
+  });
+
   it("keeps event seq contiguous per receiving client when scoped events are filtered", () => {
     const pairingSocket = makeRecordingSocket();
     const readSocket = makeRecordingSocket();
@@ -526,22 +634,31 @@ describe("gateway broadcaster", () => {
       readSocket,
     );
 
-    const { broadcast } = createGatewayBroadcaster({ clients });
+    const { broadcast, broadcastToConnIds } = createGatewayBroadcaster({
+      clients,
+      preparePresenceProjection: (presence) => () => presence,
+    });
 
     broadcast("chat", chatPayload());
+    broadcast("presence", { presence: [] });
+    broadcastToConnIds("presence", { presence: [] }, new Set(["c-pairing", "c-read"]));
     broadcast("heartbeat", { ts: 1 });
     broadcast("chat.side_result", chatSideResultPayload());
     broadcast("tick", { ts: 2 });
+    broadcast("shutdown", { reason: "restart" });
 
     expect(sentEventSeq(pairingSocket)).toEqual([
-      ["heartbeat", 1],
-      ["tick", 2],
+      ["tick", 1],
+      ["shutdown", 2],
     ]);
     expect(sentEventSeq(readSocket)).toEqual([
       ["chat", 1],
-      ["heartbeat", 2],
-      ["chat.side_result", 3],
-      ["tick", 4],
+      ["presence", 2],
+      ["presence", 3],
+      ["heartbeat", 4],
+      ["chat.side_result", 5],
+      ["tick", 6],
+      ["shutdown", 7],
     ]);
   });
 
@@ -576,66 +693,11 @@ describe("gateway broadcaster", () => {
       thirdSocket.sent.at(-1)?.seq,
     ]).toEqual([1, 2, 2]);
   });
-
-  it("preserves seq gaps when dropIfSlow skips an eligible broadcast", () => {
-    const slowReadSocket = makeRecordingSocket();
-    slowReadSocket.bufferedAmount = Number.MAX_SAFE_INTEGER;
-    const readSocket = makeRecordingSocket();
-
-    const clients = makeReadPairClients(
-      { connId: "c-slow-read", socket: slowReadSocket, scopes: ["operator.read"] },
-      readSocket,
-    );
-
-    const { broadcast } = createGatewayBroadcaster({ clients });
-
-    broadcast("chat", chatPayload(), { dropIfSlow: true });
-    slowReadSocket.bufferedAmount = 0;
-    broadcast("heartbeat", { ts: 1 });
-
-    expect(sentEventSeq(slowReadSocket)).toEqual([["heartbeat", 2]]);
-    expect(sentEventSeq(readSocket)).toEqual([
-      ["chat", 1],
-      ["heartbeat", 2],
-    ]);
-  });
-
-  it("records a payload diagnostic when the outbound websocket buffer exceeds the limit", () => {
-    resetDiagnosticEventsForTest();
-    const events: DiagnosticEventPayload[] = [];
-    const stop = onDiagnosticEvent((event) => events.push(event));
-    try {
-      const slowReadSocket = makeRecordingSocket();
-      slowReadSocket.bufferedAmount = MAX_BUFFERED_BYTES + 1;
-      const clients = new Set<GatewayWsClient>([
-        makeOperatorWsClient("c-slow-read", slowReadSocket, ["operator.read"]),
-      ]);
-
-      const { broadcast } = createGatewayBroadcaster({ clients });
-
-      broadcast("chat", chatPayload(), { dropIfSlow: true });
-      broadcast("heartbeat", { ts: 1 });
-
-      const payloadEvent = events.find((event) => event.type === "payload.large");
-      expect(payloadEvent?.type).toBe("payload.large");
-      expect(payloadEvent?.surface).toBe("gateway.ws.outbound_buffer");
-      expect(payloadEvent?.action).toBe("rejected");
-      expect(payloadEvent?.bytes).toBe(MAX_BUFFERED_BYTES + 1);
-      expect(payloadEvent?.limitBytes).toBe(MAX_BUFFERED_BYTES);
-      expect(payloadEvent?.reason).toBe("ws_send_buffer_drop");
-      expect(
-        events.reduce((count, event) => count + (event.type === "payload.large" ? 1 : 0), 0),
-      ).toBe(1);
-    } finally {
-      stop();
-      resetDiagnosticEventsForTest();
-    }
-  });
 });
 
 describe("chat run registry", () => {
   test("queues and removes runs per session", () => {
-    const registry = createChatRunRegistry();
+    const registry = createChatRunState().registry;
 
     registry.add("s1", { sessionKey: "main", clientRunId: "c1" });
     registry.add("s1", { sessionKey: "main", clientRunId: "c2" });
@@ -666,14 +728,14 @@ describe("late-arriving invoke results", () => {
     ] as const;
 
     for (const params of cases) {
-      const respond = vi.fn<RespondFn>();
+      const respond = vi.fn<GatewayMethodTypes.RespondFn>();
       const context = {
         nodeRegistry: { handleInvokeResult: () => false },
         logGateway: { debug: vi.fn() },
-      } as unknown as GatewayRequestContext;
+      } as unknown as GatewayMethodTypes.GatewayRequestContext;
       const client = {
         connect: { device: { id: nodeId } },
-      } as unknown as GatewayMethodClient;
+      } as unknown as GatewayMethodTypes.GatewayClient;
 
       await handleNodeInvokeResult({
         req: { method: "node.invoke.result" } as unknown as RequestFrame,
@@ -687,90 +749,11 @@ describe("late-arriving invoke results", () => {
       const [ok, rawPayload, error] = respond.mock.lastCall ?? [];
       const payload = rawPayload as { ok?: boolean; ignored?: boolean } | undefined;
 
-      // Late-arriving results return success instead of error to reduce log noise.
       expect(ok).toBe(true);
       expect(error).toBeUndefined();
       expect(payload?.ok).toBe(true);
       expect(payload?.ignored).toBe(true);
     }
-  });
-});
-
-describe("node subscription manager", () => {
-  test("routes events to subscribed nodes", () => {
-    const manager = createNodeSubscriptionManager();
-    const sent: Array<{
-      nodeId: string;
-      event: string;
-      payloadJSON?: SerializedEventPayload | null;
-    }> = [];
-    const sendEvent = (evt: {
-      nodeId: string;
-      event: string;
-      payloadJSON?: SerializedEventPayload | null;
-    }) => sent.push(evt);
-
-    manager.subscribe("node-a", "main");
-    manager.subscribe("node-b", "main");
-    manager.sendToSession("main", "chat", { ok: true }, sendEvent);
-
-    expect(sent).toHaveLength(2);
-    expect(sent.map((s) => s.nodeId).toSorted()).toEqual(["node-a", "node-b"]);
-    expect(sent[0].event).toBe("chat");
-  });
-
-  test("runtime forwards subscribed node payload json without parsing it again", () => {
-    const frames: string[] = [];
-    const socket: TestSocket = {
-      bufferedAmount: 0,
-      send: vi.fn((payload: string) => frames.push(payload)),
-      close: vi.fn(),
-    };
-    const parseSpy = vi.spyOn(JSON, "parse");
-    try {
-      const runtime = createGatewayNodeSessionRuntime({ broadcast: vi.fn() });
-      runtime.nodeRegistry.register(
-        makeGatewayWsClient("conn-node-a", socket, {
-          role: "node",
-          scopes: [],
-          client: {
-            id: "node-client",
-            version: "1.0.0",
-            platform: "macos",
-            mode: "node",
-          },
-          device: { id: "node-a" },
-        } as unknown as GatewayWsClient["connect"]),
-        {},
-      );
-      runtime.nodeSubscribe("node-a", "main");
-
-      runtime.nodeSendToSession("main", "chat", { ok: true });
-
-      expect(parseSpy).not.toHaveBeenCalled();
-    } finally {
-      parseSpy.mockRestore();
-    }
-    expect(JSON.parse(frames[0] ?? "{}")).toEqual({
-      type: "event",
-      event: "chat",
-      payload: { ok: true },
-    });
-  });
-
-  test("unsubscribeAll clears session mappings", () => {
-    const manager = createNodeSubscriptionManager();
-    const sent: string[] = [];
-    const sendEvent = (evt: { nodeId: string; event: string }) =>
-      sent.push(`${evt.nodeId}:${evt.event}`);
-
-    manager.subscribe("node-a", "main");
-    manager.subscribe("node-a", "secondary");
-    manager.unsubscribeAll("node-a");
-    manager.sendToSession("main", "tick", {}, sendEvent);
-    manager.sendToSession("secondary", "tick", {}, sendEvent);
-
-    expect(sent).toStrictEqual([]);
   });
 });
 
@@ -790,28 +773,6 @@ describe("resolveNodeCommandAllowlist", () => {
   function expectDangerousCommandsDenied(allow: { has: (cmd: string) => boolean }) {
     expectDenied(allow, DEFAULT_DANGEROUS_NODE_COMMANDS);
   }
-
-  it("includes iOS service commands by default", () => {
-    const allow = resolveNodeCommandAllowlist(
-      {},
-      {
-        platform: "iOS 26.0",
-        deviceFamily: "iPhone",
-      },
-    );
-
-    expectAllowed(allow, [
-      "device.info",
-      "device.status",
-      "system.notify",
-      "contacts.search",
-      "calendar.events",
-      "reminders.list",
-      "photos.latest",
-      "motion.activity",
-    ]);
-    expectDangerousCommandsDenied(allow);
-  });
 
   it("includes Android notifications and device diagnostics commands by default", () => {
     const allow = resolveNodeCommandAllowlist(
@@ -834,10 +795,6 @@ describe("resolveNodeCommandAllowlist", () => {
     expectDenied(allow, ["sms.search"]);
   });
 
-  it("treats sms.search as dangerous by default", () => {
-    expect(DEFAULT_DANGEROUS_NODE_COMMANDS).toContain("sms.search");
-  });
-
   it("allows macOS screen.snapshot by default but keeps screen.record gated", () => {
     const allow = resolveNodeCommandAllowlist(
       {},
@@ -850,6 +807,7 @@ describe("resolveNodeCommandAllowlist", () => {
 
     expect(DEFAULT_DANGEROUS_NODE_COMMANDS).not.toContain("screen.snapshot");
     expect(DEFAULT_DANGEROUS_NODE_COMMANDS).toContain("screen.record");
+    expect(DEFAULT_DANGEROUS_NODE_COMMANDS).toContain("health.summary");
     expect(allow.has("screen.snapshot")).toBe(true);
     expect(allow.has("screen.record")).toBe(false);
   });
@@ -864,7 +822,7 @@ describe("resolveNodeCommandAllowlist", () => {
       },
     );
 
-    expectDenied(allow, ["canvas.present", "canvas.a2ui.pushJSONL"]);
+    expectDenied(allow, ["canvas.present"]);
     expectAllowed(allow, [
       "camera.list",
       "location.get",
@@ -878,12 +836,12 @@ describe("resolveNodeCommandAllowlist", () => {
     expectDangerousCommandsDenied(allow);
   });
 
-  it("can explicitly allow dangerous commands via allowCommands", () => {
+  it("can explicitly allow dangerous commands via commands.allow", () => {
     const allow = resolveNodeCommandAllowlist(
       {
         gateway: {
           nodes: {
-            allowCommands: ["camera.snap", "screen.record"],
+            commands: { allow: ["camera.snap", "screen.record"] },
           },
         },
       },
@@ -927,20 +885,8 @@ describe("normalizeVoiceWakeTriggers", () => {
     expect(normalizeVoiceWakeTriggers(null)).toEqual(defaultVoiceWakeTriggers());
   });
 
-  test("trims and limits entries", () => {
-    const result = normalizeVoiceWakeTriggers(["  hello  ", "", "world"]);
-    expect(result).toEqual(["hello", "world"]);
-  });
-});
-
-describe("formatError", () => {
-  test("prefers message for Error", () => {
-    expect(formatError(new Error("boom"))).toBe("boom");
-  });
-
-  test("handles status/code", () => {
-    expect(formatError({ status: 500, code: "EPIPE" })).toBe("status=500 code=EPIPE");
-    expect(formatError({ status: 404 })).toBe("status=404 code=unknown");
-    expect(formatError({ code: "ENOENT" })).toBe("status=unknown code=ENOENT");
+  test("does not split surrogate pairs at the length limit", () => {
+    const prefix = "x".repeat(63);
+    expect(normalizeVoiceWakeTriggers([`${prefix}\u{1f600}`])).toEqual([prefix]);
   });
 });

@@ -2,8 +2,8 @@ title: Docker update managed restart auth
 
 scenario:
   id: docker-update-restart-auth
-  surface: cli-install-update-onboard-doctor
-  category: cli-install-update-onboard-doctor.updates-and-upgrades
+  surface: cli
+  category: cli.updates-and-upgrades
   coverage:
     primary:
       - cli.managed-gateway-restart
@@ -17,7 +17,7 @@ scenario:
   docsRefs:
     - docs/cli/update.md
     - docs/install/updating.md
-    - docs/help/testing-updates-plugins.md
+    - contributing/help/testing-updates-plugins.md
   codeRefs:
     - scripts/e2e/upgrade-survivor-docker.sh
     - scripts/e2e/lib/upgrade-survivor/run.sh

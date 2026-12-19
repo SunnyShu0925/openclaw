@@ -1,4 +1,3 @@
-// Plugin Isolation script supports OpenClaw repository automation.
 import { shellQuote } from "./host-command.ts";
 import { providerIdFromModelId } from "./provider-auth.ts";
 
@@ -87,7 +86,7 @@ export function windowsCodexPlatformPackageRepairFunction(): string {
 }`;
 }
 
-export function providerOnlyPluginId(modelId: string, fallbackPluginId: string): string {
+function providerOnlyPluginId(modelId: string, fallbackPluginId: string): string {
   return providerIdFromModelId(modelId) || fallbackPluginId;
 }
 

@@ -1,250 +1,157 @@
-// Imessage tests cover deliver plugin behavior.
+import {
+  createChannelPartialDeliveryError,
+  isChannelPartialDeliveryError,
+} from "openclaw/plugin-sdk/channel-inbound";
+import { createMessageReceiptFromOutboundResults } from "openclaw/plugin-sdk/channel-outbound";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createIMessageEchoCachingSend, deliverIMessageReply } from "./deliver.js";
 
 const sendMessageIMessageMock = vi.hoisted(() =>
-  vi.fn().mockImplementation(async (_to: string, message: string) => ({
-    messageId: "imsg-1",
-    sentText: message,
-  })),
+  vi.fn().mockImplementation(async (_to: string, message: string) => sentText("imsg-1", message)),
 );
 const chunkTextWithModeMock = vi.hoisted(() => vi.fn((text: string) => [text]));
-const resolveChunkModeMock = vi.hoisted(() => vi.fn(() => "length"));
-const convertMarkdownTablesMock = vi.hoisted(() => vi.fn((text: string) => text));
-const resolveMarkdownTableModeMock = vi.hoisted(() => vi.fn(() => "code"));
 
-vi.mock("../send.js", () => ({
-  sendMessageIMessage: (to: string, message: string, opts?: unknown) =>
-    sendMessageIMessageMock(to, message, opts),
-}));
-
-vi.mock("./deliver.runtime.js", () => ({
-  resolveMarkdownTableMode: vi.fn(() => resolveMarkdownTableModeMock()),
-  chunkTextWithMode: (text: string) => chunkTextWithModeMock(text),
-  resolveChunkMode: vi.fn(() => resolveChunkModeMock()),
-  convertMarkdownTables: (text: string) => convertMarkdownTablesMock(text),
-}));
-
-let deliverReplies: typeof import("./deliver.js").deliverReplies;
-let createIMessageEchoCachingSend: typeof import("./deliver.js").createIMessageEchoCachingSend;
-
-describe("deliverReplies", () => {
-  const IMESSAGE_TEST_CFG = { channels: { imessage: { accounts: { default: {} } } } };
-  const runtime = { log: vi.fn(), error: vi.fn() } as unknown as RuntimeEnv;
-
-  beforeAll(async () => {
-    ({ createIMessageEchoCachingSend, deliverReplies } = await import("./deliver.js"));
+function createTestIMessageReceipt(ids: string | string[], kind: "text" | "media" = "text") {
+  return createMessageReceiptFromOutboundResults({
+    results: (typeof ids === "string" ? [ids] : ids).map((messageId) => ({
+      channel: "imessage",
+      messageId,
+    })),
+    kind,
   });
+}
+
+function sentText(messageId: string, text: string) {
+  return { messageId, sentText: text, receipt: createTestIMessageReceipt(messageId) };
+}
+
+// mock-isolation: Delivery fixtures supply native send receipts without invoking the iMessage client.
+vi.mock("../send.js", () => ({
+  sendMessageIMessage: sendMessageIMessageMock,
+}));
+
+vi.mock("openclaw/plugin-sdk/reply-chunking", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/reply-chunking")>()),
+  chunkMarkdownTextWithMode: (text: string) => chunkTextWithModeMock(text),
+  resolveChunkMode: vi.fn(() => "length"),
+}));
+
+describe("deliverIMessageReply", () => {
+  const cfg = { channels: { imessage: { accounts: { default: {} } } } };
+  const runtime = { log: vi.fn(), error: vi.fn() } as unknown as RuntimeEnv;
+  const remember = vi.fn();
+  const destination = { target: "chat_id:20", accountId: "acct-2" };
+  const defaults = { cfg, runtime, textLimit: 4000, maxBytes: 2048, ...destination };
+  const deliver = (
+    payload: Parameters<typeof deliverIMessageReply>[0]["payload"],
+    options: Partial<Parameters<typeof deliverIMessageReply>[0]> = {},
+  ) => deliverIMessageReply({ ...defaults, payload, ...options });
 
   beforeEach(() => {
     vi.clearAllMocks();
     chunkTextWithModeMock.mockImplementation((text: string) => [text]);
   });
 
-  afterAll(() => {
-    vi.doUnmock("../send.js");
-    vi.doUnmock("./deliver.runtime.js");
-    vi.resetModules();
-  });
-
-  it("sends monitor text chunks without reusing the watch rpc client", async () => {
-    chunkTextWithModeMock.mockImplementation((text: string) => text.split("|"));
-
-    await deliverReplies({
-      cfg: IMESSAGE_TEST_CFG,
-      replies: [{ text: "first|second", replyToId: "reply-1" }],
-      target: "chat_id:10",
-      accountId: "default",
-      runtime,
-      maxBytes: 4096,
-      textLimit: 4000,
-    });
-
-    expect(sendMessageIMessageMock).toHaveBeenCalledTimes(2);
-    expect(sendMessageIMessageMock.mock.calls).toStrictEqual([
-      [
-        "chat_id:10",
-        "first",
-        expect.objectContaining({
-          config: IMESSAGE_TEST_CFG,
-          maxBytes: 4096,
-          accountId: "default",
-          replyToId: "reply-1",
-        }),
-      ],
-      [
-        "chat_id:10",
-        "second",
-        expect.objectContaining({
-          config: IMESSAGE_TEST_CFG,
-          maxBytes: 4096,
-          accountId: "default",
-          replyToId: "reply-1",
-        }),
-      ],
-    ]);
-  });
-
-  it("propagates payload replyToId through media sends", async () => {
-    await deliverReplies({
-      cfg: IMESSAGE_TEST_CFG,
-      replies: [
-        {
-          text: "caption",
-          mediaUrls: ["https://example.com/a.jpg", "https://example.com/b.jpg"],
-          replyToId: "reply-2",
-        },
-      ],
-      target: "chat_id:20",
-      accountId: "acct-2",
-      runtime,
-      maxBytes: 8192,
-      textLimit: 4000,
-    });
-
-    expect(sendMessageIMessageMock).toHaveBeenCalledTimes(2);
-    expect(sendMessageIMessageMock.mock.calls).toStrictEqual([
-      [
-        "chat_id:20",
-        "caption",
-        expect.objectContaining({
-          config: IMESSAGE_TEST_CFG,
-          mediaUrl: "https://example.com/a.jpg",
-          maxBytes: 8192,
-          accountId: "acct-2",
-          replyToId: "reply-2",
-        }),
-      ],
-      [
-        "chat_id:20",
-        "",
-        expect.objectContaining({
-          config: IMESSAGE_TEST_CFG,
-          mediaUrl: "https://example.com/b.jpg",
-          maxBytes: 8192,
-          accountId: "acct-2",
-          replyToId: "reply-2",
-        }),
-      ],
-    ]);
-  });
-
-  it("records durable outbound sends in the sent-message cache", async () => {
-    const remember = vi.fn();
-    const send = createIMessageEchoCachingSend({
-      accountId: "acct-5",
-      sentMessageCache: { remember },
-    });
+  it("forwards voice-note payloads to the canonical iMessage media sender", async () => {
+    const mediaUrl = "https://example.com/voice.caf";
+    const media = { contentType: "audio/x-caf", kind: "audio" };
     sendMessageIMessageMock.mockResolvedValueOnce({
-      messageId: "imsg-durable-1",
-      sentText: "durable hello",
+      messageId: "imsg-media-1",
+      sentText: "",
+      echoMedia: media,
+      receipt: createTestIMessageReceipt("imsg-media-1", "media"),
     });
+    await deliver(
+      { mediaUrl, audioAsVoice: true },
+      { maxBytes: 8192, sentMessageCache: { remember } },
+    );
 
-    await send("chat_id:50", "durable hello", {
-      config: IMESSAGE_TEST_CFG,
-      accountId: "acct-ignored",
-    });
-
-    expect(sendMessageIMessageMock.mock.calls).toStrictEqual([
-      [
-        "chat_id:50",
-        "durable hello",
-        expect.objectContaining({
-          config: IMESSAGE_TEST_CFG,
-          accountId: "acct-ignored",
-        }),
-      ],
-    ]);
-    expect(remember).toHaveBeenCalledWith("acct-5:chat_id:50", {
-      text: "durable hello",
-      messageId: "imsg-durable-1",
+    expect(sendMessageIMessageMock).toHaveBeenCalledWith(
+      "chat_id:20",
+      "",
+      expect.objectContaining({ accountId: "acct-2", audioAsVoice: true, mediaUrl }),
+    );
+    expect(remember).toHaveBeenCalledWith("acct-2:chat_id:20", {
+      media,
+      messageId: "imsg-media-1",
     });
   });
 
   it("sanitizes durable outbound text before sending", async () => {
-    const remember = vi.fn();
     const send = createIMessageEchoCachingSend({
       accountId: "acct-6",
       sentMessageCache: { remember },
     });
-    sendMessageIMessageMock.mockResolvedValueOnce({
-      messageId: "imsg-durable-2",
-      sentText: "Visible reply",
+    sendMessageIMessageMock.mockResolvedValueOnce(sentText("sent-2", "reply"));
+
+    await send("chat_id:60", "<thinking>hidden</thinking>\nreply\nassistant:", {
+      config: cfg,
+      accountId: "other",
     });
 
-    await send("chat_id:60", "<thinking>hidden</thinking>\nVisible reply\nassistant:", {
-      config: IMESSAGE_TEST_CFG,
-      accountId: "acct-ignored",
-    });
-
-    expect(sendMessageIMessageMock.mock.calls).toStrictEqual([
-      [
-        "chat_id:60",
-        "Visible reply",
-        expect.objectContaining({
-          config: IMESSAGE_TEST_CFG,
-          accountId: "acct-ignored",
-        }),
-      ],
-    ]);
+    expect(sendMessageIMessageMock).toHaveBeenCalledExactlyOnceWith(
+      "chat_id:60",
+      "reply",
+      expect.objectContaining({ accountId: "other" }),
+    );
     expect(remember).toHaveBeenCalledWith("acct-6:chat_id:60", {
-      text: "Visible reply",
-      messageId: "imsg-durable-2",
+      text: "reply",
+      messageId: "sent-2",
     });
   });
 
   it("records outbound text and message ids in sent-message cache after send", async () => {
-    // Fix for #47830: monitor cache population remains per chunk, never the
-    // full un-chunked text before sending begins.
-    const remember = vi.fn();
     chunkTextWithModeMock.mockImplementation((text: string) => text.split("|"));
     sendMessageIMessageMock
-      .mockResolvedValueOnce({ messageId: "imsg-1", sentText: "first" })
-      .mockResolvedValueOnce({ messageId: "imsg-2", sentText: "second" });
+      .mockResolvedValueOnce(sentText("imsg-1", "first"))
+      .mockResolvedValueOnce(sentText("imsg-2", "second"));
 
-    await deliverReplies({
-      cfg: IMESSAGE_TEST_CFG,
-      replies: [{ text: "first|second" }],
-      target: "chat_id:30",
-      accountId: "acct-3",
-      runtime,
-      maxBytes: 2048,
-      textLimit: 4000,
-      sentMessageCache: { remember },
-    });
+    await deliver({ text: "first|second" }, { sentMessageCache: { remember } });
 
-    expect(remember).toHaveBeenCalledTimes(2);
     expect(remember.mock.calls).toStrictEqual([
-      ["acct-3:chat_id:30", { text: "first", messageId: "imsg-1" }],
-      ["acct-3:chat_id:30", { text: "second", messageId: "imsg-2" }],
+      ["acct-2:chat_id:20", { text: "first", messageId: "imsg-1" }],
+      ["acct-2:chat_id:20", { text: "second", messageId: "imsg-2" }],
     ]);
-    expect(remember).not.toHaveBeenCalledWith("acct-3:chat_id:30", {
-      text: "first|second",
-    });
   });
 
-  it("records the internal echo key for media-only replies", async () => {
-    const remember = vi.fn();
-    sendMessageIMessageMock.mockResolvedValueOnce({
-      messageId: "imsg-media-1",
-      sentText: "",
-      echoText: "<media:image>",
-    });
+  it("preserves earlier media receipts when a later native caption fails", async () => {
+    const firstReceipt = createTestIMessageReceipt(["first-attachment", "first-caption"], "media");
+    sendMessageIMessageMock
+      .mockResolvedValueOnce({
+        messageId: "first-attachment",
+        sentText: "visible caption",
+        receipt: firstReceipt,
+      })
+      .mockRejectedValueOnce(
+        createChannelPartialDeliveryError(new Error("caption rejected"), {
+          messageIds: ["second-attachment"],
+          receipt: createTestIMessageReceipt("second-attachment", "media"),
+          visibleReplySent: true,
+          content: "",
+        }),
+      );
 
-    await deliverReplies({
-      cfg: IMESSAGE_TEST_CFG,
-      replies: [{ mediaUrls: ["https://example.com/a.jpg"] }],
-      target: "chat_id:40",
-      accountId: "acct-4",
-      runtime,
-      maxBytes: 2048,
-      textLimit: 4000,
-      sentMessageCache: { remember },
-    });
+    const observed: unknown = await deliver(
+      {
+        text: "visible caption",
+        mediaUrls: ["https://example.com/first.jpg", "https://example.com/second.jpg"],
+        replyToId: "unsupported-thread",
+      },
+      { maxBytes: 4096 },
+    ).catch((error: unknown) => error);
 
-    expect(remember).toHaveBeenCalledWith("acct-4:chat_id:40", {
-      text: "<media:image>",
-      messageId: "imsg-media-1",
+    if (!isChannelPartialDeliveryError(observed)) {
+      throw new Error("expected canonical partial delivery error");
+    }
+    expect(observed.deliveryResult).toMatchObject({
+      visibleReplySent: true,
+      messageIds: ["first-attachment", "first-caption", "second-attachment"],
+      content: "visible caption",
+      receipt: {
+        platformMessageIds: ["first-attachment", "first-caption", "second-attachment"],
+      },
     });
+    expect(observed.deliveryResult.receipt).not.toHaveProperty("replyToId");
   });
 });

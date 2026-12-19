@@ -1,36 +1,68 @@
-// Node invoke wake tests cover APNs wake attempts, reconnect waits, nudge
-// throttling, command policy, and foreground-restricted command handling.
+import { expectDefined } from "@openclaw/normalization-core";
 import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
 import { ErrorCodes } from "../../../packages/gateway-protocol/src/index.js";
-import { expectRecordFields, requireRecord } from "../test-helpers.assertions.js";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import { createOperationalRunInstanceRef } from "../../agents/admitted-run-context.js";
+import { createTestOperatorAuthority } from "../../agents/admitted-run-context.test-support.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import * as nodeInvokePluginPolicy from "../node-invoke-plugin-policy.js";
+import { NodeRegistry, type NodeInvokeResult } from "../node-registry.js";
 import {
+  captureNodeWakeLifecycle,
   clearNodeWakeState,
+  invalidateNodeWakeState,
+} from "../node-wake-state.js";
+import {
+  getNodeWakeStateSnapshot,
+  resetNodeWakeStateForTest,
+} from "../node-wake-state.test-support.js";
+import { linkedClaw } from "../openclaw-id/openclaw-id.test-support.js";
+import { setOpenClawIdTunnelPrincipalLookup } from "../openclaw-id/tunnel-principal.js";
+import { expectRecordFields, requireGatewayRecord } from "../test-helpers.assertions.js";
+import {
+  bindNodeRegistry,
+  createNodeInvokeTestHarness,
+  invokeNodeRequest,
+  createOperatorClient,
+  firstRespondCall,
+  mockArg,
+  registerNodeInvokeUploadTests,
+  registerNodeInvokeWakeFixture,
+  type RespondCall,
+  type TestNodeSession,
+} from "./nodes.invoke.test-support.js";
+import {
   maybeSendNodeWakeNudge,
   maybeWakeNodeWithApns,
   nodeHandlers,
   waitForNodeReconnect,
 } from "./nodes.js";
+import type { GatewayRequestHandlerOptions } from "./types.js";
 
-type MockNodeCommandPolicyParams = {
-  command: string;
-  declaredCommands?: string[];
-  allowlist: Set<string>;
+type ForwardedParams = {
+  ok: boolean;
+  params: unknown;
+  approvalAuthority?: { recordId: string; decision: "allow-once" | "allow-always" };
 };
 
 const mocks = vi.hoisted(() => ({
+  captureNodePairingGeneration: vi.fn(),
   getRuntimeConfig: vi.fn(() => ({})),
-  resolveNodeCommandAllowlist: vi.fn<() => Set<string>>(() => new Set()),
-  isNodeCommandAllowed: vi.fn<
-    (params: MockNodeCommandPolicyParams) => { ok: true } | { ok: false; reason: string }
-  >(() => ({ ok: true })),
+  isNodePairingGenerationCurrent: vi.fn(),
+  resolveNodeCommandAllowlist: vi.fn<
+    typeof import("../node-command-policy.js").resolveNodeCommandAllowlist
+  >(() => new Set()),
+  isNodeCommandAllowed: vi.fn<typeof import("../node-command-policy.js").isNodeCommandAllowed>(
+    () => ({ ok: true }),
+  ),
   isForegroundRestrictedPluginNodeCommand: vi.fn((command: string) =>
     command.startsWith("canvas."),
   ),
-  sanitizeNodeInvokeParamsForForwarding: vi.fn(({ rawParams }: { rawParams: unknown }) => ({
-    ok: true,
-    params: rawParams,
-  })),
+  sanitizeNodeInvokeParamsForForwarding: vi.fn<
+    ({ rawParams }: { rawParams: unknown }) => ForwardedParams
+  >(({ rawParams }) => ({ ok: true, params: rawParams })),
   clearApnsRegistrationIfCurrent: vi.fn(),
   loadApnsRegistration: vi.fn(),
   resolveApnsAuthConfigFromEnv: vi.fn(),
@@ -38,14 +70,20 @@ const mocks = vi.hoisted(() => ({
   sendApnsBackgroundWake: vi.fn(),
   sendApnsAlert: vi.fn(),
   shouldClearStoredApnsRegistration: vi.fn(() => false),
-  requestNodePairing: vi.fn(),
 }));
 
 vi.mock("../../config/io.js", () => ({
   getRuntimeConfig: mocks.getRuntimeConfig,
 }));
 
-vi.mock("../node-command-policy.js", () => ({
+vi.mock("../../infra/device-pairing-node-state.js", () => ({
+  captureNodePairingGeneration: mocks.captureNodePairingGeneration,
+  isNodePairingGenerationCurrent: mocks.isNodePairingGenerationCurrent,
+}));
+
+vi.mock("../node-command-policy.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../node-command-policy.js")>()),
+  DEFAULT_DANGEROUS_NODE_COMMANDS: ["sms.send", "sms.search"],
   resolveNodeCommandAllowlist: mocks.resolveNodeCommandAllowlist,
   isNodeCommandAllowed: mocks.isNodeCommandAllowed,
   isForegroundRestrictedPluginNodeCommand: mocks.isForegroundRestrictedPluginNodeCommand,
@@ -65,98 +103,39 @@ vi.mock("../../infra/push-apns.js", () => ({
   shouldClearStoredApnsRegistration: mocks.shouldClearStoredApnsRegistration,
 }));
 
-vi.mock("../../infra/node-pairing.js", async () => {
-  const actual = await vi.importActual<typeof import("../../infra/node-pairing.js")>(
-    "../../infra/node-pairing.js",
-  );
-  return {
-    ...actual,
-    requestNodePairing: mocks.requestNodePairing,
-  };
-});
-
-type RespondCall = [
-  boolean,
-  unknown?,
-  {
-    code?: number;
-    message?: string;
-    details?: unknown;
-  }?,
-];
-
-type MockCallSource = {
-  mock: {
-    calls: ArrayLike<ReadonlyArray<unknown>>;
-  };
-};
-
-type TestNodeSession = {
-  nodeId: string;
-  commands: string[];
-  platform?: string;
-};
-
 function requireString(value: unknown, label: string): string {
   expect(typeof value, `${label} must be a string`).toBe("string");
   return value as string;
 }
 
-function mockCall(source: MockCallSource, callIndex = 0): ReadonlyArray<unknown> {
-  const call = source.mock.calls[callIndex];
-  if (!call) {
-    throw new Error(`expected mock call ${callIndex}`);
-  }
-  return call;
+function expectInvokeTimeout(respond: Parameters<typeof firstRespondCall>[0]) {
+  expectInvokeError(respond, {
+    message: "TIMEOUT: node invoke timed out",
+    details: { nodeError: { code: "TIMEOUT" } },
+  });
 }
 
-function firstRespondCall(source: MockCallSource): RespondCall {
-  return mockCall(source) as RespondCall;
+function expectInvokeError(
+  respond: Parameters<typeof firstRespondCall>[0],
+  error: Record<string, unknown>,
+) {
+  expect(firstRespondCall(respond)).toMatchObject([false, undefined, error]);
 }
 
-function mockArg(source: MockCallSource, callIndex: number, argIndex: number) {
-  return mockCall(source, callIndex)[argIndex];
+function expectNodeError(respond: Parameters<typeof firstRespondCall>[0], code: string) {
+  expectInvokeError(respond, { details: { nodeError: { code } } });
 }
 
-function isLowerHex(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isUuidV4(value: string): boolean {
-  const parts = value.split("-");
-  if (parts.length !== 5) {
-    return false;
-  }
-  const [part0, part1, part2, part3, part4] = parts;
-  if (
-    part0?.length !== 8 ||
-    part1?.length !== 4 ||
-    part2?.length !== 4 ||
-    part3?.length !== 4 ||
-    part4?.length !== 12
-  ) {
-    return false;
-  }
-  if (part2[0] !== "4" || !part3[0] || !"89ab".includes(part3[0])) {
-    return false;
-  }
-  for (const part of parts) {
-    if (!isLowerHex(part)) {
-      return false;
-    }
-  }
-  return true;
+function expectPairingChanged(respond: Parameters<typeof firstRespondCall>[0]) {
+  expectInvokeError(respond, {
+    message: "node pairing changed while invocation was active",
+    details: { code: "PAIRING_CHANGED" },
+  });
 }
 
 function requireRespondPayload(call: RespondCall | undefined, label: string) {
   expect(call?.[0], `${label} success`).toBe(true);
-  return requireRecord(call?.[1], `${label} payload`);
+  return requireGatewayRecord(call?.[1], `${label} payload`);
 }
 
 function expectQueuedAction(
@@ -201,14 +180,13 @@ async function expectNudgeState(nodeId: string, expected: Record<string, unknown
 }
 
 async function expectWakeAndNudgeSent(nodeId: string) {
-  await expectWakeState(nodeId, {
-    path: "sent",
-    throttled: false,
-  });
-  await expectNudgeState(nodeId, {
-    sent: true,
-    throttled: false,
-  });
+  await expectWakeState(nodeId, { path: "sent", throttled: false });
+  await expectNudgeState(nodeId, { sent: true, throttled: false });
+}
+
+function useClock(now = 0) {
+  vi.useFakeTimers();
+  vi.setSystemTime(now);
 }
 
 const WAKE_WAIT_TIMEOUT_MS = 3_001;
@@ -216,6 +194,7 @@ const DEFAULT_RELAY_CONFIG = {
   baseUrl: "https://relay.example.com",
   timeoutMs: 1000,
 } as const;
+const RELAY_GATEWAY_CONFIG = { push: { apns: { relay: DEFAULT_RELAY_CONFIG } } };
 type WakeResultOverrides = Partial<{
   ok: boolean;
   status: number;
@@ -252,37 +231,34 @@ function relayRegistration(nodeId: string) {
   };
 }
 
-function mockDirectWakeConfig(nodeId: string, overrides: WakeResultOverrides = {}) {
+const DIRECT_APNS_AUTH = {
+  ok: true,
+  value: {
+    teamId: "TEAM123",
+    keyId: "KEY123",
+    privateKey: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", // pragma: allowlist secret
+  },
+} as const;
+const DIRECT_APNS_RESULT = {
+  ok: true,
+  status: 200,
+  tokenSuffix: "1234abcd",
+  topic: "ai.openclaw.ios",
+  environment: "sandbox",
+  transport: "direct",
+} as const;
+
+function directWake(nodeId: string, overrides: WakeResultOverrides = {}) {
   mocks.loadApnsRegistration.mockResolvedValue(directRegistration(nodeId));
-  mocks.resolveApnsAuthConfigFromEnv.mockResolvedValue({
-    ok: true,
-    value: {
-      teamId: "TEAM123",
-      keyId: "KEY123",
-      privateKey: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", // pragma: allowlist secret
-    },
-  });
+  mocks.resolveApnsAuthConfigFromEnv.mockResolvedValue(DIRECT_APNS_AUTH);
   mocks.sendApnsBackgroundWake.mockResolvedValue({
-    ok: true,
-    status: 200,
-    tokenSuffix: "1234abcd",
-    topic: "ai.openclaw.ios",
-    environment: "sandbox",
-    transport: "direct",
+    ...DIRECT_APNS_RESULT,
     ...overrides,
   });
 }
 
-function mockRelayWakeConfig(nodeId: string, overrides: WakeResultOverrides = {}) {
-  mocks.getRuntimeConfig.mockReturnValue({
-    gateway: {
-      push: {
-        apns: {
-          relay: DEFAULT_RELAY_CONFIG,
-        },
-      },
-    },
-  });
+function relayWake(nodeId: string, overrides: WakeResultOverrides = {}) {
+  mocks.getRuntimeConfig.mockReturnValue({ gateway: RELAY_GATEWAY_CONFIG });
   mocks.loadApnsRegistration.mockResolvedValue(relayRegistration(nodeId));
   mocks.resolveApnsRelayConfigFromEnv.mockReturnValue({
     ok: true,
@@ -299,78 +275,30 @@ function mockRelayWakeConfig(nodeId: string, overrides: WakeResultOverrides = {}
   });
 }
 
-function makeNodeInvokeParams(overrides?: Partial<Record<string, unknown>>) {
-  return {
-    nodeId: "ios-node-1",
-    command: "camera.capture",
-    params: { quality: "high" },
-    timeoutMs: 5000,
-    idempotencyKey: "idem-node-invoke",
-    ...overrides,
-  };
+const invokeNode = createNodeInvokeTestHarness({
+  getRuntimeConfig: () => mocks.getRuntimeConfig(),
+  nodeHandlers,
+});
+
+type InvokeOptions = Parameters<typeof invokeNode>[0];
+function invokeAt(
+  nodeRegistry: InvokeOptions["nodeRegistry"],
+  nodeId: string,
+  requestParams: Record<string, unknown> = {},
+) {
+  return invokeNode({ nodeRegistry, requestParams: { nodeId, ...requestParams } });
 }
 
-async function invokeNode(params: {
-  nodeRegistry: {
-    get: (nodeId: string) => TestNodeSession | undefined;
-    invoke: (payload: {
-      nodeId: string;
-      command: string;
-      params?: unknown;
-      timeoutMs?: number;
-      idempotencyKey?: string;
-    }) => Promise<{
-      ok: boolean;
-      payload?: unknown;
-      payloadJSON?: string | null;
-      error?: { code?: string; message?: string } | null;
-    }>;
-  };
-  client?: unknown;
-  requestParams?: Partial<Record<string, unknown>>;
-}) {
-  const respond = vi.fn();
-  const logGateway = {
-    info: vi.fn(),
-    warn: vi.fn(),
-  };
-  await nodeHandlers["node.invoke"]({
-    params: makeNodeInvokeParams(params.requestParams),
-    respond: respond as never,
-    context: {
-      nodeRegistry: params.nodeRegistry,
-      execApprovalManager: undefined,
-      logGateway,
-      getRuntimeConfig: () => mocks.getRuntimeConfig(),
-    } as never,
-    client: (params.client ?? null) as never,
-    req: { type: "req", id: "req-node-invoke", method: "node.invoke" },
-    isWebchatConnect: () => false,
-  });
-  return respond;
-}
-
-function createOperatorClient(params?: { scopes?: string[]; pluginRuntimeOwnerId?: string }) {
-  return {
-    connect: {
-      role: "operator" as const,
-      scopes: params?.scopes ?? ["operator.write"],
-      client: {
-        id: "operator-test",
-        mode: "backend" as const,
-        name: "operator-test",
-        platform: "node",
-        version: "test",
-      },
-    },
-    internal: params?.pluginRuntimeOwnerId
-      ? { pluginRuntimeOwnerId: params.pluginRuntimeOwnerId }
-      : {},
-  };
+function makeNodeSession(
+  nodeId: string,
+  overrides: Partial<TestNodeSession> = {},
+): TestNodeSession {
+  return { nodeId, commands: ["camera.capture"], platform: "iOS 26.4.0", ...overrides };
 }
 
 function createNodeClient(nodeId: string, commands?: string[]) {
   return {
+    connId: `conn:${nodeId}`,
     connect: {
       ...(commands ? { commands } : {}),
       role: "node" as const,
@@ -385,17 +313,26 @@ function createNodeClient(nodeId: string, commands?: string[]) {
   };
 }
 
-function createForegroundUnavailableNodeRegistry(params: {
-  nodeId: string;
-  commands: string[];
-  platform: string;
-}) {
+function createRegisteredNodeClient(
+  nodeId: string,
+  commands: string[],
+  send: (raw: string) => void,
+) {
   return {
-    get: vi.fn(() => ({
-      nodeId: params.nodeId,
-      commands: params.commands,
-      platform: params.platform,
-    })),
+    ...createNodeClient(nodeId, commands),
+    usesSharedGatewayAuth: false,
+    socket: { readyState: WebSocket.OPEN, bufferedAmount: 0, close: vi.fn(), send },
+  };
+}
+
+function backgroundNode(params: { nodeId: string; commands?: string[]; platform?: string }) {
+  return {
+    get: vi.fn(() =>
+      makeNodeSession(params.nodeId, {
+        commands: params.commands ?? ["canvas.navigate"],
+        platform: params.platform ?? "iOS 26.4.0",
+      }),
+    ),
     invoke: vi.fn().mockResolvedValue({
       ok: false,
       error: {
@@ -406,164 +343,201 @@ function createForegroundUnavailableNodeRegistry(params: {
   };
 }
 
-function createMissingNodeRegistry() {
+function offlineNode() {
+  return mockNode(() => undefined);
+}
+
+async function rpc(
+  method: string,
+  params: Record<string, unknown>,
+  client: GatewayRequestHandlerOptions["client"],
+  context: GatewayRequestHandlerOptions["context"],
+) {
+  return invokeNodeRequest(
+    expectDefined(nodeHandlers[method], method),
+    context,
+    client,
+    method,
+    params,
+    "request",
+  );
+}
+
+function mockNode(get: () => TestNodeSession | undefined, result: NodeInvokeResult = { ok: true }) {
   return {
-    get: vi.fn(() => undefined),
-    invoke: vi.fn().mockResolvedValue({ ok: true }),
+    get: vi.fn(get),
+    invoke: vi.fn<InvokeOptions["nodeRegistry"]["invoke"]>().mockResolvedValue(result),
   };
 }
 
-async function pullPending(nodeId: string, commands?: string[]) {
-  const respond = vi.fn();
-  await nodeHandlers["node.pending.pull"]({
-    params: {},
-    respond: respond as never,
-    context: { getRuntimeConfig: () => mocks.getRuntimeConfig() } as never,
-    client: createNodeClient(nodeId, commands) as never,
-    req: { type: "req", id: "req-node-pending", method: "node.pending.pull" },
-    isWebchatConnect: () => false,
-  });
-  return respond;
+async function pendingRequest(
+  method: "node.pending.pull" | "node.pending.ack",
+  nodeId: string,
+  params: Record<string, unknown>,
+  commands?: string[],
+  sessionConnId: string | null = `conn:${nodeId}`,
+) {
+  return rpc(
+    method,
+    params,
+    createNodeClient(nodeId, commands) as never,
+    {
+      getRuntimeConfig: () => mocks.getRuntimeConfig(),
+      nodeRegistry: {
+        getForPairingGeneration: vi.fn(() =>
+          sessionConnId === null ? undefined : { connId: sessionConnId },
+        ),
+      },
+    } as never,
+  );
 }
 
-async function ackPending(nodeId: string, ids: string[], commands?: string[]) {
-  const respond = vi.fn();
-  await nodeHandlers["node.pending.ack"]({
-    params: { ids },
-    respond: respond as never,
-    context: { getRuntimeConfig: () => mocks.getRuntimeConfig() } as never,
-    client: createNodeClient(nodeId, commands) as never,
-    req: { type: "req", id: "req-node-pending-ack", method: "node.pending.ack" },
-    isWebchatConnect: () => false,
-  });
-  return respond;
+function pullPending(nodeId: string, commands?: string[], sessionConnId?: string | null) {
+  return pendingRequest("node.pending.pull", nodeId, {}, commands, sessionConnId);
 }
 
-describe("node.pair.request", () => {
-  it("passes permissions and resolves superseded prompts before broadcasting replacement requests", async () => {
-    mocks.requestNodePairing.mockResolvedValue({
-      status: "pending",
-      created: true,
-      request: {
-        requestId: "req-new",
-        nodeId: "ios-node-1",
-        commands: ["canvas.snapshot"],
-        permissions: { camera: true },
-        ts: 1,
-      },
-      superseded: [{ requestId: "req-old", nodeId: "ios-node-1" }],
-    });
-    const respond = vi.fn();
-    const broadcast = vi.fn();
+function ackPending(
+  nodeId: string,
+  ids: string[],
+  commands?: string[],
+  sessionConnId?: string | null,
+) {
+  return pendingRequest("node.pending.ack", nodeId, { ids }, commands, sessionConnId);
+}
 
-    await nodeHandlers["node.pair.request"]({
-      params: {
-        nodeId: "ios-node-1",
-        commands: ["canvas.snapshot"],
-        permissions: { camera: true },
-      },
-      respond: respond as never,
-      context: { broadcast } as never,
-      client: null,
-      req: { type: "req", id: "req-node-pair", method: "node.pair.request" },
-      isWebchatConnect: () => false,
-    });
-
-    expect(mocks.requestNodePairing).toHaveBeenCalledWith({
-      nodeId: "ios-node-1",
-      displayName: undefined,
-      platform: undefined,
-      version: undefined,
-      coreVersion: undefined,
-      uiVersion: undefined,
-      deviceFamily: undefined,
-      modelIdentifier: undefined,
-      caps: undefined,
-      commands: ["canvas.snapshot"],
-      permissions: { camera: true },
-      remoteIp: undefined,
-      silent: undefined,
-    });
-    expect(mockArg(broadcast, 0, 0)).toBe("node.pair.resolved");
-    expect(mockArg(broadcast, 0, 1)).toEqual({
-      requestId: "req-old",
-      nodeId: "ios-node-1",
-      decision: "rejected",
-      ts: expect.any(Number),
-    });
-    expect(mockArg(broadcast, 1, 0)).toBe("node.pair.requested");
-    expect(mockArg(broadcast, 1, 1)).toEqual({
-      requestId: "req-new",
-      nodeId: "ios-node-1",
-      commands: ["canvas.snapshot"],
-      permissions: { camera: true },
-      ts: 1,
-    });
-    expect(firstRespondCall(respond)[0]).toBe(true);
+async function invokeForeground(
+  nodeId: string,
+  options: Partial<Parameters<typeof invokeNode>[0]> = {},
+) {
+  const { requestParams, ...rest } = options;
+  return invokeNode({
+    nodeRegistry: backgroundNode({ nodeId }),
+    ...rest,
+    requestParams: {
+      nodeId,
+      command: "canvas.navigate",
+      idempotencyKey: `pending:${nodeId}`,
+      ...requestParams,
+    },
   });
-});
+}
 
-describe("node plugin surface refresh", () => {
-  it("refreshes generic plugin surface capability urls", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(1_000);
-    const respond = vi.fn();
-    const client = {
-      connect: {
-        client: { id: "node-1", mode: "node" },
-      },
-      pluginSurfaceUrls: {
-        canvas: "http://127.0.0.1:18789/__openclaw__/cap/old-token",
-      },
-      pluginNodeCapabilitySurfaces: {
-        canvas: { surface: "canvas", ttlMs: 100 },
-      },
+async function pendingPayload(nodeId: string, commands = ["canvas.navigate"]) {
+  return requireRespondPayload(
+    firstRespondCall(await pullPending(nodeId, commands)),
+    "pending pull",
+  );
+}
+
+describe("plugin surface refresh", () => {
+  const origin = "http://127.0.0.1:18789";
+  const currentUrl = `${origin}/__openclaw__/cap/current-token`;
+  const observedUrl = "https://gateway.example/__openclaw__/cap/old-token";
+
+  function surfaceClient() {
+    return {
+      connect: { client: { id: "node-1", mode: "node" } },
+      pluginSurfaceUrls: { canvas: currentUrl },
+      pluginNodeCapabilitySurfaces: { canvas: { surface: "canvas", ttlMs: 100 } },
     };
+  }
 
-    await nodeHandlers["node.pluginSurface.refresh"]({
-      req: { type: "req", id: "r1", method: "node.pluginSurface.refresh", params: {} },
-      params: { surface: "canvas" },
-      client: client as never,
-      isWebchatConnect: () => false,
-      respond,
-      context: {} as never,
-    });
+  function currentClient(expiresAtMs: number) {
+    return {
+      ...surfaceClient(),
+      pluginNodeCapabilities: { canvas: { capability: "current-token", expiresAtMs } },
+    };
+  }
 
-    expect(respond).toHaveBeenCalledTimes(1);
+  async function refresh(client: unknown, method: string, params: Record<string, unknown>) {
+    const respond = await rpc(method, params, client as never, {} as never);
+    expect(respond).toHaveBeenCalledOnce();
     const call = firstRespondCall(respond);
     expect(call[0]).toBe(true);
     expect(call[2]).toBeUndefined();
-    const payload = requireRecord(call[1], "refresh payload");
-    expect(payload.surface).toBe("canvas");
-    expect(payload.expiresAtMs).toBe(1_100);
-    const pluginSurfaceUrls = requireRecord(payload.pluginSurfaceUrls, "refresh surface urls");
-    const canvasUrl = requireString(pluginSurfaceUrls.canvas, "refresh canvas url");
-    const parsedCanvasUrl = new URL(canvasUrl);
-    expect(parsedCanvasUrl.origin).toBe("http://127.0.0.1:18789");
-    expect(parsedCanvasUrl.pathname.startsWith("/__openclaw__/cap/")).toBe(true);
-    const capabilityToken = parsedCanvasUrl.pathname.slice("/__openclaw__/cap/".length);
-    expect(capabilityToken.length).toBeGreaterThan(0);
-    expect(capabilityToken).not.toBe("old-token");
+    return requireGatewayRecord(call[1], "refresh payload");
+  }
+
+  beforeEach(() => {
+    useClock(1_000);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("rotates the calling operator's own capability", async () => {
+    const client = {
+      ...surfaceClient(),
+      connect: {
+        role: "operator",
+        scopes: ["operator.read"],
+        client: { id: "operator-1", mode: "ui" },
+      },
+    };
+    const payload = await refresh(client, "plugin.surface.refresh", { surface: "canvas" });
+    expect(payload).toMatchObject({ surface: "canvas", expiresAtMs: 1_100 });
+    const urls = requireGatewayRecord(payload.pluginSurfaceUrls, "surface urls");
+    const canvasUrl = requireString(urls.canvas, "canvas url");
+    const url = new URL(canvasUrl);
+    expect(url.origin).toBe(origin);
+    expect(url.pathname).toMatch(/^\/__openclaw__\/cap\/.+/);
+    expect(canvasUrl).not.toBe(currentUrl);
     expect(client.pluginSurfaceUrls.canvas).toBe(canvasUrl);
   });
+
+  it.each([
+    { expiresAtMs: 1_100, rotates: false },
+    { expiresAtMs: 999, rotates: true },
+  ])(
+    "refreshes a conflicting capability expiring at $expiresAtMs",
+    async ({ expiresAtMs, rotates }) => {
+      const client = currentClient(expiresAtMs);
+      const payload = await refresh(client, "node.pluginSurface.refresh", {
+        surface: "canvas",
+        observedUrl,
+      });
+      if (rotates) {
+        expect(payload.expiresAtMs).toBe(1_100);
+        const urls = requireGatewayRecord(payload.pluginSurfaceUrls, "surface urls");
+        const canvasUrl = requireString(urls.canvas, "canvas url");
+        expect(canvasUrl).not.toBe(currentUrl);
+        expect(client.pluginSurfaceUrls.canvas).toBe(canvasUrl);
+        expect(client.pluginNodeCapabilities.canvas.capability).not.toBe("current-token");
+        expect(client.pluginNodeCapabilities.canvas.expiresAtMs).toBe(1_100);
+      } else {
+        expect(payload).toEqual({ surface: "canvas", pluginSurfaceUrls: { canvas: currentUrl } });
+        expect(client.pluginSurfaceUrls.canvas).toBe(currentUrl);
+        expect(client.pluginNodeCapabilities.canvas).toEqual({
+          capability: "current-token",
+          expiresAtMs: 1_100,
+        });
+      }
+    },
+  );
 });
 
 describe("node.invoke APNs wake path", () => {
+  registerNodeInvokeWakeFixture();
+
   beforeEach(() => {
-    mocks.getRuntimeConfig.mockClear();
-    mocks.getRuntimeConfig.mockReturnValue({});
-    mocks.resolveNodeCommandAllowlist.mockClear();
-    mocks.resolveNodeCommandAllowlist.mockReturnValue(new Set());
-    mocks.isNodeCommandAllowed.mockClear();
-    mocks.isNodeCommandAllowed.mockReturnValue({ ok: true });
-    mocks.isForegroundRestrictedPluginNodeCommand.mockClear();
-    mocks.isForegroundRestrictedPluginNodeCommand.mockImplementation((command: string) =>
-      command.startsWith("canvas."),
-    );
-    mocks.sanitizeNodeInvokeParamsForForwarding.mockClear();
-    mocks.sanitizeNodeInvokeParamsForForwarding.mockImplementation(
-      ({ rawParams }: { rawParams: unknown }) => ({ ok: true, params: rawParams }),
-    );
+    resetNodeWakeStateForTest();
+    mocks.captureNodePairingGeneration.mockReset().mockImplementation(async (nodeId: string) => ({
+      nodeId,
+      key: `generation:${nodeId}:1`,
+    }));
+    mocks.getRuntimeConfig.mockClear().mockReturnValue({});
+    mocks.resolveNodeCommandAllowlist.mockClear().mockReturnValue(new Set());
+    mocks.isNodeCommandAllowed.mockClear().mockReturnValue({ ok: true });
+    mocks.isForegroundRestrictedPluginNodeCommand
+      .mockClear()
+      .mockImplementation((command: string) => command.startsWith("canvas."));
+    mocks.isNodePairingGenerationCurrent.mockReset().mockResolvedValue(true);
+    mocks.sanitizeNodeInvokeParamsForForwarding
+      .mockClear()
+      .mockImplementation(({ rawParams }: { rawParams: unknown }) => ({
+        ok: true,
+        params: rawParams,
+      }));
     mocks.loadApnsRegistration.mockClear();
     mocks.clearApnsRegistrationIfCurrent.mockClear();
     mocks.resolveApnsAuthConfigFromEnv.mockClear();
@@ -573,87 +547,391 @@ describe("node.invoke APNs wake path", () => {
     mocks.shouldClearStoredApnsRegistration.mockReturnValue(false);
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
+  describe("node readiness recovery", () => {
+    const nodeId = "ios-node-readiness";
+    const command = "system.which";
+    const initialGeneration = `generation:${nodeId}:1`;
+    let registry: NodeRegistry;
+    let controller: AbortController;
+    let pairing: { identity: string; generation: string };
+    let pairingDelayMs: number;
+    let connId: string;
+    let requests: Array<{ id: string; connId: string; timeoutMs: number }>;
+    let pending: Array<Promise<unknown>>;
+
+    function register(connection: string) {
+      connId = connection;
+      registry.register(
+        {
+          ...createRegisteredNodeClient(nodeId, [command], (raw: string) => {
+            const frame = JSON.parse(raw) as {
+              event: string;
+              payload: { id: string; timeoutMs: number };
+            };
+            if (frame.event === "node.invoke.request") {
+              requests.push({ ...frame.payload, connId: connection });
+            }
+          }),
+          connId,
+        } as never,
+        { pairingIdentity: pairing.identity, pairingGeneration: pairing.generation },
+      );
+    }
+
+    function start(requestParams: Partial<Record<string, unknown>> = {}, client?: unknown) {
+      const invocation = invokeNode({
+        nodeRegistry: bindNodeRegistry(registry),
+        requestParams: { nodeId, command, params: { bins: ["git"] }, ...requestParams },
+        signal: controller.signal,
+        client,
+      });
+      pending.push(invocation);
+      return invocation;
+    }
+
+    function reply(index: number, result: NodeInvokeResult) {
+      const request = expectDefined(requests[index], "expected node transport request");
+      expect(
+        registry.handleInvokeResult({
+          id: request.id,
+          nodeId,
+          connId: request.connId,
+          ...result,
+        }),
+      ).toBe(true);
+    }
+
+    function rejectNotReady(index = 0) {
+      reply(index, {
+        ok: false,
+        error: { code: "NODE_NOT_READY", message: "Node lifecycle transition in progress" },
+      });
+    }
+
+    beforeEach(() => {
+      useClock();
+      controller = new AbortController();
+      pairing = { identity: "readiness-identity", generation: initialGeneration };
+      pairingDelayMs = 0;
+      requests = [];
+      pending = [];
+      mocks.getRuntimeConfig.mockReturnValue({
+        gateway: { nodes: { commands: { allow: [command] } } },
+      });
+      mockCommandPolicy();
+      registry = new NodeRegistry({
+        getConfig: mocks.getRuntimeConfig,
+        resolveCurrentPairingState: async () => {
+          if (pairingDelayMs > 0) {
+            await new Promise((resolve) => {
+              setTimeout(resolve, pairingDelayMs);
+            });
+          }
+          return pairing;
+        },
+      });
+      register("readiness-connection");
+    });
+
+    afterEach(async () => {
+      controller.abort();
+      for (const session of registry.listConnected()) {
+        registry.unregister(session.connId);
+      }
+      await vi.runAllTimersAsync();
+      await Promise.allSettled(pending);
+    });
+
+    it("retains the public deadline when less than one millisecond remains before registry admission", async () => {
+      let now = 1_000;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      mocks.captureNodePairingGeneration.mockImplementationOnce(async () => {
+        now = 1_099.5;
+        return { nodeId, key: initialGeneration };
+      });
+      const originalInvoke = registry.invoke.bind(registry);
+      const admission = vi.spyOn(registry, "invoke").mockImplementation((params) => {
+        now = 1_099.75;
+        return originalInvoke(params);
+      });
+      const invocation = start({ timeoutMs: 100 });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requests).toHaveLength(1);
+        expect(requests[0]?.timeoutMs).toBe(1);
+
+        now = 1_100;
+        const request = expectDefined(requests[0], "expected node transport request");
+        expect(
+          registry.handleInvokeResult({
+            id: request.id,
+            nodeId,
+            connId: request.connId,
+            ok: true,
+          }),
+        ).toBe(false);
+        expectNodeError(await invocation, "TIMEOUT");
+        expect(requests).toHaveLength(1);
+      } finally {
+        controller.abort();
+        registry.unregister(connId);
+        await vi.advanceTimersByTimeAsync(0);
+        await invocation;
+        admission.mockRestore();
+        clock.mockRestore();
+      }
+    });
+
+    it.each(["command denial", "cancellation", "connection replacement", "pairing replacement"])(
+      "does not redispatch after %s during readiness backoff",
+      async (change) => {
+        const invocation = start();
+        await vi.advanceTimersByTimeAsync(0);
+        rejectNotReady();
+        await vi.advanceTimersByTimeAsync(50);
+        switch (change) {
+          case "command denial":
+            mocks.getRuntimeConfig.mockReturnValue({
+              gateway: { nodes: { commands: { deny: [command] } } },
+            });
+            break;
+          case "cancellation":
+            controller.abort();
+            break;
+          case "connection replacement":
+            register("replacement-connection");
+            break;
+          case "pairing replacement":
+            pairing = { ...pairing, generation: "replacement-generation" };
+            break;
+        }
+        await vi.advanceTimersByTimeAsync(2_000);
+
+        expect(requests).toHaveLength(1);
+        expect(firstRespondCall(await invocation)[0]).toBe(false);
+      },
+    );
+
+    it("preserves the default dispatch deadline across readiness retries", async () => {
+      pairingDelayMs = 250;
+      const invocation = start({ timeoutMs: undefined });
+      await vi.advanceTimersByTimeAsync(250);
+      pairingDelayMs = 0;
+      const budget = 30_000;
+      expect(requests[0]?.timeoutMs).toBe(budget);
+      await vi.advanceTimersByTimeAsync(budget - 150);
+      rejectNotReady();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.timeoutMs).toBe(50);
+      await vi.advanceTimersByTimeAsync(50);
+
+      expectNodeError(await invocation, "TIMEOUT");
+      expect(requests).toHaveLength(2);
+    });
+
+    it("expires during readiness backoff without dispatching another attempt", async () => {
+      const invocation = start({ timeoutMs: 50 });
+      await vi.advanceTimersByTimeAsync(0);
+      rejectNotReady();
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(requests).toHaveLength(1);
+      expectNodeError(await invocation, "TIMEOUT");
+    });
+
+    it("keeps the invoke deadline stable across a backward wall-clock change", async () => {
+      const invocation = start({ timeoutMs: 500 });
+      await vi.advanceTimersByTimeAsync(0);
+      vi.setSystemTime(-10_000);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(requests).toHaveLength(1);
+      vi.setSystemTime(-9_999);
+      await vi.advanceTimersByTimeAsync(1);
+      expectNodeError(await invocation, "TIMEOUT");
+      expect(requests).toHaveLength(1);
+    });
+
+    it("returns the final readiness rejection after exhausting bounded retries", async () => {
+      const invocation = start({ timeoutMs: 0 });
+      await vi.advanceTimersByTimeAsync(0);
+      for (const [index, delay] of [100, 250, 500, 1_000].entries()) {
+        rejectNotReady(index);
+        await vi.advanceTimersByTimeAsync(delay);
+        expect(requests).toHaveLength(index + 2);
+      }
+      rejectNotReady(4);
+      expectNodeError(await invocation, "NODE_NOT_READY");
+      expect(requests).toHaveLength(5);
+    });
+
+    it.each([
+      { seq: 0, streaming: true },
+      { seq: 1, streaming: true },
+      { seq: 0, streaming: false },
+    ])(
+      "does not retry node-not-ready after progress $seq (streaming=$streaming)",
+      async ({ seq, streaming }) => {
+        const onProgress = vi.fn();
+        const invocation = start(
+          {},
+          streaming
+            ? {
+                ...createOperatorClient({ pluginRuntimeOwnerId: "readiness-fixture" }),
+                internal: {
+                  syntheticClient: true,
+                  pluginRuntimeOwnerId: "readiness-fixture",
+                  nodeInvokeStream: {
+                    onProgress,
+                    onDispatchReady: vi.fn(),
+                    isRuntimeCurrent: () => true,
+                  },
+                },
+              }
+            : undefined,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        const request = expectDefined(requests[0], "expected streamed node request");
+        expect(
+          registry.handleInvokeProgress({
+            invokeId: request.id,
+            nodeId,
+            connId,
+            seq,
+            chunk: seq === 0 ? "" : "execution started",
+          }),
+        ).toBe(streaming);
+        rejectNotReady();
+        await vi.advanceTimersByTimeAsync(2_000);
+
+        expect(requests).toHaveLength(1);
+        expectNodeError(await invocation, "UNAVAILABLE");
+        expect(onProgress).toHaveBeenCalledTimes(streaming && seq === 0 ? 1 : 0);
+      },
+    );
+
+    it.each(["nodeId", "connId"] as const)(
+      "ignores foreign progress with mismatched %s during recovery",
+      async (field) => {
+        const invocation = start();
+        await vi.advanceTimersByTimeAsync(0);
+        const request = expectDefined(requests[0], "expected node request");
+        expect(
+          registry.handleInvokeProgress({
+            invokeId: request.id,
+            nodeId,
+            connId,
+            seq: 0,
+            chunk: "foreign progress",
+            [field]: "different-owner",
+          }),
+        ).toBe(false);
+        rejectNotReady();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(requests).toHaveLength(2);
+        reply(1, { ok: true, payloadJSON: "{}" });
+        expect(firstRespondCall(await invocation)[0]).toBe(true);
+      },
+    );
   });
 
-  it("rejects browser.proxy for plugin runtime owners without admin scope", async () => {
-    const nodeRegistry = {
-      get: vi.fn(() => ({
-        nodeId: "browser-node",
-        commands: ["browser.proxy"],
-      })),
-      invoke: vi.fn().mockResolvedValue({
+  it.each([
+    { scope: "operator.write", owner: "third-party", allowed: false },
+    { scope: "operator.admin", owner: "google-meet", allowed: true },
+  ])(
+    "enforces browser.proxy admin scope for $owner ($scope)",
+    async ({ scope, owner, allowed }) => {
+      const command = "browser.proxy";
+      const nodeRegistry = mockNode(() => ({ nodeId: "browser-node", commands: [command] }), {
         ok: true,
         payloadJSON: '{"ok":true}',
-      }),
-    };
+      });
+
+      const respond = await invokeNode({
+        nodeRegistry,
+        client: createOperatorClient({
+          scopes: [scope],
+          pluginRuntimeOwnerId: owner,
+        }),
+        requestParams: {
+          nodeId: "browser-node",
+          command,
+          params: { method: "GET", path: "/profiles" },
+        },
+      });
+
+      const call = firstRespondCall(respond);
+      expect(call[0]).toBe(allowed);
+      if (allowed) {
+        expect(nodeRegistry.invoke).toHaveBeenCalledTimes(1);
+        expectRecordFields(mockArg(nodeRegistry.invoke, 0, 0), "node invoke payload", {
+          nodeId: "browser-node",
+          command,
+          params: { method: "GET", path: "/profiles" },
+        });
+      } else {
+        expect(call[2]).toMatchObject({
+          code: "FORBIDDEN",
+          message: "missing scope: operator.admin",
+          details: {
+            code: "MISSING_SCOPE",
+            missingScope: "operator.admin",
+            requiredScopes: ["operator.admin"],
+          },
+        });
+        expect(nodeRegistry.invoke).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  registerNodeInvokeUploadTests({ mocks, invokeNode });
+
+  it.each([
+    {
+      name: "explains the explicit opt-in required for dangerous commands",
+      command: "sms.search",
+      reason: "command not allowlisted",
+      node: { nodeId: "android-sms-node", commands: ["sms.search"], platform: "android" },
+      message:
+        'node command not allowed: "sms.search" requires explicit gateway.nodes.commands.allow opt-in',
+    },
+    {
+      name: "explains when a declared node command surface awaits approval",
+      command: "system.notify",
+      reason: "node did not declare commands",
+      node: {
+        nodeId: "linux-node",
+        commands: [],
+        declaredCommands: ["system.notify", "camera.list", "location.get"],
+        platform: "linux",
+      },
+      message:
+        "node command not allowed: the node's declared command surface is pending approval; run `openclaw nodes pending`, then `openclaw nodes approve <requestId>`",
+    },
+    {
+      name: "does not claim approval can add an undeclared command",
+      command: "system.notify",
+      reason: "node did not declare commands",
+      node: {
+        nodeId: "linux-node",
+        commands: [],
+        declaredCommands: ["camera.list"],
+        platform: "linux",
+      },
+      message: "node command not allowed: the node did not declare any supported commands",
+    },
+  ])("$name", async ({ command, reason, node, message }) => {
+    mocks.isNodeCommandAllowed.mockReturnValue({ ok: false, reason });
+    const nodeRegistry = { get: vi.fn(() => node), invoke: vi.fn() };
 
     const respond = await invokeNode({
       nodeRegistry,
-      client: createOperatorClient({
-        scopes: ["operator.write"],
-        pluginRuntimeOwnerId: "third-party",
-      }),
-      requestParams: {
-        nodeId: "browser-node",
-        command: "browser.proxy",
-        params: { method: "GET", path: "/profiles" },
-      },
+      requestParams: { nodeId: node.nodeId, command },
     });
 
     const call = firstRespondCall(respond);
     expect(call[0]).toBe(false);
-    expect(call[2]?.message).toContain("missing scope: operator.admin");
-    expect(nodeRegistry.invoke).not.toHaveBeenCalled();
-  });
-
-  it("allows browser.proxy for admin-scoped plugin runtime callers", async () => {
-    const nodeRegistry = {
-      get: vi.fn(() => ({
-        nodeId: "browser-node",
-        commands: ["browser.proxy"],
-      })),
-      invoke: vi.fn().mockResolvedValue({
-        ok: true,
-        payloadJSON: '{"ok":true}',
-      }),
-    };
-
-    const respond = await invokeNode({
-      nodeRegistry,
-      client: createOperatorClient({
-        scopes: ["operator.admin"],
-        pluginRuntimeOwnerId: "google-meet",
-      }),
-      requestParams: {
-        nodeId: "browser-node",
-        command: "browser.proxy",
-        params: { method: "GET", path: "/profiles" },
-      },
-    });
-
-    const call = firstRespondCall(respond);
-    expect(call[0]).toBe(true);
-    expect(nodeRegistry.invoke).toHaveBeenCalledTimes(1);
-    expectRecordFields(mockArg(nodeRegistry.invoke, 0, 0), "node invoke payload", {
-      nodeId: "browser-node",
-      command: "browser.proxy",
-      params: { method: "GET", path: "/profiles" },
-    });
-  });
-
-  it("keeps the existing not-connected response when wake path is unavailable", async () => {
-    mocks.loadApnsRegistration.mockResolvedValue(null);
-
-    const nodeRegistry = createMissingNodeRegistry();
-
-    const respond = await invokeNode({ nodeRegistry });
-    const call = firstRespondCall(respond);
-    expect(call[0]).toBe(false);
-    expect(call[2]?.code).toBe(ErrorCodes.UNAVAILABLE);
-    expect(call[2]?.message).toBe("node not connected");
-    expect(mocks.sendApnsBackgroundWake).not.toHaveBeenCalled();
+    expect(call[2]?.message).toBe(message);
     expect(nodeRegistry.invoke).not.toHaveBeenCalled();
   });
 
@@ -673,16 +951,60 @@ describe("node.invoke APNs wake path", () => {
     expect(mocks.sendApnsBackgroundWake).not.toHaveBeenCalled();
   });
 
+  it("does not share an in-flight wake with a replacement pairing generation", async () => {
+    const nodeId = "ios-node-replacement-in-flight";
+    const generationOne = { nodeId, key: "generation-1" };
+    const generationTwo = { nodeId, key: "generation-2" };
+    const registration = createDeferred<null>();
+    mocks.loadApnsRegistration
+      .mockReturnValueOnce(registration.promise)
+      .mockResolvedValueOnce(null);
+
+    const firstWake = maybeWakeNodeWithApns(nodeId, { generation: generationOne });
+    await vi.waitFor(() => expect(mocks.loadApnsRegistration).toHaveBeenCalledTimes(1));
+
+    await expect(
+      maybeWakeNodeWithApns(nodeId, { generation: generationTwo }),
+    ).resolves.toMatchObject({ path: "no-registration", available: false });
+    expect(mocks.loadApnsRegistration).toHaveBeenCalledTimes(2);
+
+    registration.resolve(null);
+    await expect(firstWake).resolves.toMatchObject({ path: "no-registration", available: false });
+    invalidateNodeWakeState(nodeId);
+  });
+
+  it("does not share wake or nudge throttles with a replacement pairing generation", async () => {
+    const nodeId = "ios-node-replacement-throttles";
+    const generations = ["generation-1", "generation-2"].map((key) => ({ nodeId, key }));
+    directWake(nodeId);
+    mocks.sendApnsAlert.mockResolvedValue(DIRECT_APNS_RESULT);
+
+    for (const generation of generations) {
+      await expect(maybeWakeNodeWithApns(nodeId, { generation })).resolves.toMatchObject({
+        path: "sent",
+        throttled: false,
+      });
+    }
+    for (const generation of generations) {
+      await expect(maybeSendNodeWakeNudge(nodeId, { generation })).resolves.toMatchObject({
+        reason: "sent",
+        throttled: false,
+      });
+    }
+
+    expect(mocks.sendApnsBackgroundWake).toHaveBeenCalledTimes(2);
+    expect(mocks.sendApnsAlert).toHaveBeenCalledTimes(2);
+    for (const { key } of generations) {
+      const snapshot = getNodeWakeStateSnapshot(nodeId, key);
+      expect(snapshot?.lastWakeAtMs).toBeGreaterThan(0);
+      expect(snapshot?.lastNudgeAtMs).toBeGreaterThan(0);
+    }
+    invalidateNodeWakeState(nodeId);
+  });
+
   it("clears wake and nudge throttle state when a node disconnects", async () => {
-    mockDirectWakeConfig("ios-node-clear-wake");
-    mocks.sendApnsAlert.mockResolvedValue({
-      ok: true,
-      status: 200,
-      tokenSuffix: "1234abcd",
-      topic: "ai.openclaw.ios",
-      environment: "sandbox",
-      transport: "direct",
-    });
+    directWake("ios-node-clear-wake");
+    mocks.sendApnsAlert.mockResolvedValue(DIRECT_APNS_RESULT);
 
     await expectWakeAndNudgeSent("ios-node-clear-wake");
     await expectWakeState("ios-node-clear-wake", {
@@ -701,189 +1023,370 @@ describe("node.invoke APNs wake path", () => {
     expect(mocks.sendApnsAlert).toHaveBeenCalledTimes(2);
   });
 
-  it("wakes and retries invoke after the node reconnects", async () => {
-    vi.useFakeTimers();
-    mockDirectWakeConfig("ios-node-reconnect");
+  it("times out when initial node pairing capture remains in flight", async () => {
+    useClock();
+    mocks.captureNodePairingGeneration.mockImplementation(() => new Promise<never>(() => {}));
+    const nodeRegistry = offlineNode();
 
-    let connected = false;
-    const session: TestNodeSession = { nodeId: "ios-node-reconnect", commands: ["camera.capture"] };
-    const nodeRegistry = {
-      get: vi.fn((nodeId: string) => {
-        if (nodeId !== "ios-node-reconnect") {
-          return undefined;
-        }
-        return connected ? session : undefined;
-      }),
-      invoke: vi.fn().mockResolvedValue({
-        ok: true,
-        payload: { ok: true },
-        payloadJSON: '{"ok":true}',
-      }),
-    };
+    const pending = invokeAt(nodeRegistry, "stalled-pairing", { timeoutMs: 100 });
 
-    const invokePromise = invokeNode({
-      nodeRegistry,
-      requestParams: { nodeId: "ios-node-reconnect", idempotencyKey: "idem-reconnect" },
-    });
-    setTimeout(() => {
-      connected = true;
-    }, 300);
+    await vi.advanceTimersByTimeAsync(100);
 
-    await vi.advanceTimersByTimeAsync(WAKE_WAIT_TIMEOUT_MS);
-    const respond = await invokePromise;
-
-    expect(mocks.sendApnsBackgroundWake).toHaveBeenCalledTimes(1);
-    expect(nodeRegistry.invoke).toHaveBeenCalledTimes(1);
-    expectRecordFields(mockArg(nodeRegistry.invoke, 0, 0), "node invoke payload", {
-      nodeId: "ios-node-reconnect",
-      command: "camera.capture",
-    });
-    const call = firstRespondCall(respond);
-    expect(call[0]).toBe(true);
-    expectRecordFields(call[1], "respond payload", { ok: true, nodeId: "ios-node-reconnect" });
+    expectInvokeTimeout(await pending);
+    expect(nodeRegistry.invoke).not.toHaveBeenCalled();
+    expect(mocks.sendApnsBackgroundWake).not.toHaveBeenCalled();
   });
 
-  it("caps oversized reconnect wait timers", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
+  it("preserves dispatched plugin work when its pairing recheck times out", async () => {
+    useClock();
+    const nodeId = "ios-node-dispatched-plugin-pairing-timeout";
+    mocks.isNodePairingGenerationCurrent.mockImplementation(() => new Promise<never>(() => {}));
+    const session = makeNodeSession(nodeId, { connId: "dispatched-plugin-conn" });
+    const nodeRegistry = mockNode(() => session, {
+      ok: true,
+      payload: { ok: true },
+      payloadJSON: null,
+    });
+    const applyPolicy = vi
+      .spyOn(nodeInvokePluginPolicy, "applyPluginNodeInvokePolicy")
+      .mockImplementation(async (params) => {
+        params.onNodeCommandDispatched?.();
+        await params.context.nodeRegistry.invoke({
+          nodeId: params.nodeSession.nodeId,
+          expectedConnId: params.nodeSession.connId,
+          command: params.command,
+          params: params.params,
+          timeoutMs: params.timeoutMs,
+          idempotencyKey: params.idempotencyKey,
+        });
+        return { ok: true, payload: { ok: true }, payloadJSON: null };
+      });
+
+    try {
+      const pending = invokeAt(nodeRegistry, nodeId, {
+        timeoutMs: 100,
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+
+      expectInvokeError(await pending, {
+        message: "TIMEOUT: node invoke timed out",
+        details: {
+          nodeError: { code: "TIMEOUT" },
+          nodeCommandDispatched: true,
+        },
+      });
+      expect(nodeRegistry.invoke).toHaveBeenCalledOnce();
+    } finally {
+      applyPolicy.mockRestore();
+    }
+  });
+
+  it.each([100, MAX_TIMER_TIMEOUT_MS + 100])(
+    "bounds a pending APNs wake to the %i ms invoke budget",
+    async (timeoutMs) => {
+      useClock();
+      const nodeId = "pending-apns";
+      directWake(nodeId);
+      const wake = createDeferred<typeof DIRECT_APNS_RESULT>();
+      mocks.sendApnsBackgroundWake.mockReturnValue(wake.promise);
+      const nodeRegistry = offlineNode();
+      let settled = false;
+      const pending = invokeAt(nodeRegistry, nodeId, { timeoutMs });
+      void pending.then(() => {
+        settled = true;
+      });
+      try {
+        if (timeoutMs > MAX_TIMER_TIMEOUT_MS) {
+          await vi.advanceTimersByTimeAsync(MAX_TIMER_TIMEOUT_MS);
+          expect(settled).toBe(false);
+        }
+        await vi.advanceTimersByTimeAsync(100);
+        expectInvokeTimeout(await pending);
+        expect(nodeRegistry.invoke).not.toHaveBeenCalled();
+        expect(mocks.sendApnsBackgroundWake).toHaveBeenCalledOnce();
+      } finally {
+        wake.resolve(DIRECT_APNS_RESULT);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    },
+  );
+
+  it("rejects wake results that resolve after the absolute invoke deadline", async () => {
+    useClock();
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const nodeId = "ios-node-late-apns-wake-result";
+    directWake(nodeId);
+    mocks.sendApnsBackgroundWake.mockImplementation(async () => {
+      now = 101;
+      vi.setSystemTime(101);
+      return DIRECT_APNS_RESULT;
+    });
+    const nodeRegistry = offlineNode();
+
+    try {
+      const respond = await invokeAt(nodeRegistry, nodeId, {
+        timeoutMs: 100,
+      });
+
+      expectInvokeTimeout(respond);
+      expect(nodeRegistry.invoke).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  function mockCommandPolicy() {
+    mocks.resolveNodeCommandAllowlist.mockImplementation((cfg) => {
+      const allowlist = new Set(cfg.gateway?.nodes?.commands?.allow ?? []);
+      for (const command of cfg.gateway?.nodes?.commands?.deny ?? []) {
+        allowlist.delete(command);
+      }
+      return allowlist;
+    });
+    mocks.isNodeCommandAllowed.mockImplementation(({ command, allowlist }) =>
+      allowlist.has(command) ? { ok: true } : { ok: false, reason: "command not allowlisted" },
+    );
+  }
+
+  it.each([true, false])(
+    "retains admission and current command policy when initiallyAllowed=%s",
+    async (initiallyAllowed) => {
+      vi.useFakeTimers();
+      const nodeId = "policy-reload";
+      directWake(nodeId);
+      const policy = (allow: boolean): OpenClawConfig => ({
+        gateway: { nodes: { commands: { [allow ? "allow" : "deny"]: ["computer.act"] } } },
+      });
+      const admissionConfig = policy(initiallyAllowed);
+      let runtimeConfig = admissionConfig;
+      mocks.getRuntimeConfig.mockImplementation(() => runtimeConfig);
+      mockCommandPolicy();
+      let connected = false;
+      const session: TestNodeSession = {
+        nodeId,
+        commands: ["computer.act"],
+        platform: "macOS 26.0.0",
+      };
+      const nodeRegistry = mockNode(() => (connected ? session : undefined));
+      const pending = invokeAt(nodeRegistry, nodeId, { command: "computer.act" });
+      setTimeout(() => {
+        runtimeConfig = policy(!initiallyAllowed);
+        connected = true;
+      }, 300);
+      await vi.advanceTimersByTimeAsync(WAKE_WAIT_TIMEOUT_MS);
+      const call = firstRespondCall(await pending);
+      expect(call[0]).toBe(false);
+      expect(call[2]).toMatchObject({
+        message:
+          'node command not allowed: "computer.act" is blocked by gateway.nodes.commands.deny',
+        details: { reason: "command not allowlisted", command: "computer.act" },
+      });
+      expect(mockArg(mocks.resolveNodeCommandAllowlist, 0, 0)).toBe(admissionConfig);
+      if (initiallyAllowed) {
+        expect(mockArg(mocks.resolveNodeCommandAllowlist, 1, 0)).toBe(runtimeConfig);
+      }
+      expect(nodeRegistry.invoke).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not dispatch system.which when policy changes during final pairing validation", async () => {
+    let runtimeConfig: OpenClawConfig = {
+      gateway: { nodes: { commands: { allow: ["system.which"] } } },
+    };
+    mocks.getRuntimeConfig.mockImplementation(() => runtimeConfig);
+    mockCommandPolicy();
+
+    const nodeId = "mac-node-final-policy-reload";
+    const connId = `conn:${nodeId}`;
+    const dispatch = vi.fn();
+    const pairingEntered = createDeferred();
+    const pairingReleased = createDeferred();
+    const registry = new NodeRegistry({
+      getConfig: () => runtimeConfig,
+      resolveCurrentPairingState: async () => {
+        pairingEntered.resolve();
+        await pairingReleased.promise;
+        return { identity: "identity", generation: `generation:${nodeId}:1` };
+      },
+    });
+    registry.register(createRegisteredNodeClient(nodeId, ["system.which"], dispatch) as never, {
+      pairingIdentity: "identity",
+      pairingGeneration: `generation:${nodeId}:1`,
+    });
+    try {
+      const invocation = invokeNode({
+        nodeRegistry: bindNodeRegistry(registry),
+        requestParams: {
+          nodeId,
+          command: "system.which",
+          params: { bins: ["git"] },
+        },
+      });
+      await pairingEntered.promise;
+      runtimeConfig = { gateway: { nodes: { commands: { deny: ["system.which"] } } } };
+      pairingReleased.resolve();
+
+      expectInvokeError(await invocation, {
+        details: {
+          nodeError: { code: "POLICY_CHANGED" },
+          nodeCommandDispatched: false,
+        },
+      });
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      pairingReleased.resolve();
+      registry.unregister(connId);
+    }
+  });
+
+  it("keeps the reconnect wait interval across a backward wall-clock change", async () => {
+    useClock(10_000_000);
     const nodeRegistry = {
       get: vi.fn(() => undefined),
+      getForPairingGeneration: vi.fn(() => undefined),
     };
-
-    const reconnectPromise = waitForNodeReconnect({
-      nodeId: "ios-node-never-reconnects",
+    let settled = false;
+    const reconnect = waitForNodeReconnect({
+      nodeId: "clock-node",
       context: { nodeRegistry },
-      timeoutMs: Number.MAX_SAFE_INTEGER,
-      pollMs: Number.MAX_SAFE_INTEGER,
+      timeoutMs: 300,
+    }).then((result) => {
+      settled = true;
+      return result;
     });
-
-    await vi.advanceTimersByTimeAsync(MAX_TIMER_TIMEOUT_MS);
-    await expect(reconnectPromise).resolves.toBe(false);
-    expect(nodeRegistry.get).toHaveBeenCalledWith("ios-node-never-reconnects");
+    vi.setSystemTime(6_400_000);
+    await vi.advanceTimersByTimeAsync(299);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBe(true);
+    await expect(reconnect).resolves.toBe(false);
   });
 
   it("broadcasts canonical Talk capture events for successful PTT node commands", async () => {
-    const respond = vi.fn();
     const broadcast = vi.fn();
+    const nodeSession = {
+      nodeId: "android-talk-node",
+      pairingGeneration: "generation:android-talk-node:1",
+      commands: ["talk.ptt.start"],
+      capabilities: ["talk"],
+      platform: "android",
+    };
     const nodeRegistry = {
-      get: vi.fn(() => ({
-        nodeId: "android-talk-node",
-        commands: ["talk.ptt.start"],
-        capabilities: ["talk"],
-        platform: "android",
-      })),
-      invoke: vi.fn().mockResolvedValue({
-        ok: true,
-        payloadJSON: '{"captureId":"capture-1"}',
-      }),
+      ...mockNode(() => nodeSession, { ok: true, payloadJSON: '{"captureId":"capture-1"}' }),
+      getForPairingGeneration: vi.fn(() => nodeSession),
     };
 
-    await nodeHandlers["node.invoke"]({
-      params: {
-        nodeId: "android-talk-node",
-        command: "talk.ptt.start",
-        idempotencyKey: "idem-talk-ptt-start",
-      },
-      respond: respond as never,
-      context: {
-        nodeRegistry,
-        execApprovalManager: undefined,
-        logGateway: { info: vi.fn(), warn: vi.fn() },
-        getRuntimeConfig: () => mocks.getRuntimeConfig(),
-        broadcast,
-      } as never,
-      client: null,
-      req: { type: "req", id: "req-talk-ptt", method: "node.invoke" },
-      isWebchatConnect: () => false,
-    });
+    const command = { nodeId: "android-talk-node", command: "talk.ptt.start" };
+    const respond = await rpc("node.invoke", { ...command, idempotencyKey: "talk-ptt" }, null, {
+      nodeRegistry,
+      execApprovalManager: undefined,
+      logGateway: { info: vi.fn(), warn: vi.fn() },
+      getRuntimeConfig: () => mocks.getRuntimeConfig(),
+      broadcast,
+    } as never);
 
     expect(firstRespondCall(respond)[0]).toBe(true);
-    expect(mockArg(broadcast, 0, 0)).toBe("talk.event");
-    const broadcastPayload = expectRecordFields(mockArg(broadcast, 0, 1), "broadcast payload", {
-      nodeId: "android-talk-node",
-      command: "talk.ptt.start",
-    });
-    const talkEvent = expectRecordFields(broadcastPayload.talkEvent, "talk event", {
-      type: "capture.started",
-      sessionId: "node:android-talk-node:talk:capture-1",
-      captureId: "capture-1",
-      mode: "stt-tts",
-      transport: "managed-room",
-      brain: "agent-consult",
-      final: false,
-    });
-    expect(talkEvent.seq).toBeTypeOf("number");
-    expectRecordFields(talkEvent.payload, "talk event payload", {
-      nodeId: "android-talk-node",
-      command: "talk.ptt.start",
-    });
-    expect(mockArg(broadcast, 0, 2)).toEqual({ dropIfSlow: true });
-  });
-
-  it("clears stale registrations after an invalid device token wake failure", async () => {
-    const registration = directRegistration("ios-node-stale");
-    mocks.loadApnsRegistration.mockResolvedValue(registration);
-    mockDirectWakeConfig("ios-node-stale", {
-      ok: false,
-      status: 400,
-      reason: "BadDeviceToken",
-    });
-    mocks.shouldClearStoredApnsRegistration.mockReturnValue(true);
-    const wake = await maybeWakeNodeWithApns("ios-node-stale", { force: true });
-
-    expectWakeSendError(wake, "BadDeviceToken", 400);
-    expect(mocks.clearApnsRegistrationIfCurrent).toHaveBeenCalledWith({
-      nodeId: "ios-node-stale",
-      registration,
-    });
-  });
-
-  it("does not clear relay registrations from wake failures", async () => {
-    const registration = relayRegistration("ios-node-relay");
-    mockRelayWakeConfig("ios-node-relay", {
-      ok: false,
-      status: 410,
-      reason: "Unregistered",
-    });
-    mocks.shouldClearStoredApnsRegistration.mockReturnValue(false);
-    const wake = await maybeWakeNodeWithApns("ios-node-relay", { force: true });
-
-    expectWakeSendError(wake, "Unregistered", 410);
-    expect(mocks.resolveApnsRelayConfigFromEnv).toHaveBeenCalledWith(
-      process.env,
+    expect(broadcast.mock.calls[0]).toMatchObject([
+      "talk.event",
       {
-        push: {
-          apns: {
-            relay: DEFAULT_RELAY_CONFIG,
-          },
+        ...command,
+        talkEvent: {
+          type: "capture.started",
+          sessionId: "node:android-talk-node:talk:capture-1",
+          captureId: "capture-1",
+          mode: "stt-tts",
+          transport: "managed-room",
+          brain: "agent-consult",
+          final: false,
+          seq: expect.any(Number),
+          payload: command,
         },
       },
-      { registrationRelayOrigin: undefined },
-    );
-    expect(mocks.shouldClearStoredApnsRegistration).toHaveBeenCalledWith({
-      registration,
-      result: {
-        ok: false,
-        status: 410,
-        reason: "Unregistered",
-        tokenSuffix: "abcd1234",
-        topic: "ai.openclaw.ios",
-        environment: "production",
-        transport: "relay",
-      },
-    });
-    expect(mocks.clearApnsRegistrationIfCurrent).not.toHaveBeenCalled();
+      { dropIfSlow: true },
+    ]);
   });
+
+  it.each([
+    { transport: "direct", status: 400, reason: "BadDeviceToken", clear: true },
+    { transport: "relay", status: 410, reason: "Unregistered", clear: false },
+  ])("clears failed $transport wake registration only when eligible", async (failure) => {
+    const { transport, status, reason, clear } = failure;
+    const nodeId = `ios-node-${transport}`;
+    const registration =
+      transport === "direct" ? directRegistration(nodeId) : relayRegistration(nodeId);
+    (transport === "direct" ? directWake : relayWake)(nodeId, { ok: false, status, reason });
+    mocks.shouldClearStoredApnsRegistration.mockReturnValue(clear);
+    expectWakeSendError(await maybeWakeNodeWithApns(nodeId, { force: true }), reason, status);
+    if (clear) {
+      expect(mocks.clearApnsRegistrationIfCurrent).toHaveBeenCalledWith({ nodeId, registration });
+    } else {
+      expect(mocks.resolveApnsRelayConfigFromEnv).toHaveBeenCalledWith(
+        process.env,
+        RELAY_GATEWAY_CONFIG,
+        { registrationRelayOrigin: undefined },
+      );
+      expect(mocks.shouldClearStoredApnsRegistration).toHaveBeenCalledWith({
+        registration,
+        result: {
+          ok: false,
+          status,
+          reason,
+          tokenSuffix: "abcd1234",
+          topic: "ai.openclaw.ios",
+          environment: "production",
+          transport: "relay",
+        },
+      });
+      expect(mocks.clearApnsRegistrationIfCurrent).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["removed", "lookup failure"])(
+    "fails closed before policy when pairing is %s",
+    async (state) => {
+      const nodeId = "node-pairing-admission";
+      if (state === "removed") {
+        mocks.captureNodePairingGeneration.mockResolvedValueOnce(null);
+        mocks.getRuntimeConfig.mockReturnValue({
+          gateway: { nodes: { commands: { deny: ["system.which"] } } },
+        });
+      } else {
+        mocks.captureNodePairingGeneration.mockRejectedValueOnce(
+          new Error("pairing transport unavailable"),
+        );
+      }
+      const nodeRegistry = offlineNode();
+
+      const respond = await invokeAt(nodeRegistry, nodeId, { command: "system.which" });
+
+      expect(mocks.getRuntimeConfig).not.toHaveBeenCalled();
+      expect(mocks.resolveNodeCommandAllowlist).not.toHaveBeenCalled();
+      expect(mocks.isNodeCommandAllowed).not.toHaveBeenCalled();
+      expect(mocks.loadApnsRegistration).not.toHaveBeenCalled();
+      expect(mocks.sendApnsBackgroundWake).not.toHaveBeenCalled();
+      expect(nodeRegistry.invoke).not.toHaveBeenCalled();
+      expectInvokeError(
+        respond,
+        state === "removed"
+          ? {
+              message: "node pairing changed while invocation was active",
+              details: { code: "PAIRING_CHANGED" },
+            }
+          : { code: ErrorCodes.UNAVAILABLE, message: "Error: pairing transport unavailable" },
+      );
+    },
+  );
 
   it("forces one retry wake when the first wake still fails to reconnect", async () => {
     vi.useFakeTimers();
-    mockDirectWakeConfig("ios-node-throttle");
+    directWake("ios-node-throttle");
 
-    const nodeRegistry = createMissingNodeRegistry();
+    const nodeRegistry = offlineNode();
 
-    const invokePromise = invokeNode({
-      nodeRegistry,
-      requestParams: { nodeId: "ios-node-throttle", idempotencyKey: "idem-throttle-1" },
+    const invokePromise = invokeAt(nodeRegistry, "ios-node-throttle", {
+      timeoutMs: 0,
     });
     await vi.advanceTimersByTimeAsync(20_000);
     await invokePromise;
@@ -892,164 +1395,508 @@ describe("node.invoke APNs wake path", () => {
     expect(nodeRegistry.invoke).not.toHaveBeenCalled();
   });
 
-  it("queues iOS foreground-only command failures and keeps them until acked", async () => {
-    mocks.loadApnsRegistration.mockResolvedValue(null);
+  it.each(["removed", "replaced"])(
+    "does not dispatch after pairing is %s during an in-flight wake",
+    async (change) => {
+      vi.useFakeTimers();
+      const nodeId = "revoked-during-wake";
+      directWake(nodeId);
+      mocks.sendApnsAlert.mockResolvedValue(DIRECT_APNS_RESULT);
+      let pairingCurrent = true;
+      mocks.isNodePairingGenerationCurrent.mockImplementation(async () => pairingCurrent);
+      const session = makeNodeSession(nodeId, { connId: "replacement-conn" });
+      let connected = false;
+      const nodeRegistry = mockNode(() => (connected ? session : undefined), {
+        ok: true,
+        payload: { replacement: true },
+      });
+      const pending = invokeAt(nodeRegistry, nodeId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.sendApnsBackgroundWake).toHaveBeenCalledTimes(1);
+      if (change === "removed") {
+        invalidateNodeWakeState(nodeId);
+      } else {
+        pairingCurrent = false;
+        connected = true;
+      }
+      await vi.advanceTimersByTimeAsync(20_000);
+      expectPairingChanged(await pending);
+      expect(nodeRegistry.invoke).not.toHaveBeenCalled();
+      if (change === "removed") {
+        expect(mocks.sendApnsBackgroundWake).toHaveBeenCalledTimes(1);
+        expect(mocks.sendApnsAlert).not.toHaveBeenCalled();
+        expect(getNodeWakeStateSnapshot(nodeId)).toBeUndefined();
+      }
+    },
+  );
 
-    const nodeRegistry = createForegroundUnavailableNodeRegistry({
-      nodeId: "ios-node-queued",
-      commands: ["canvas.navigate"],
-      platform: "iOS 26.4.0",
+  it.each(["wake", "nudge"])("revalidates pairing after direct %s auth resolves", async (kind) => {
+    const nodeId = `revoked-${kind}-auth`;
+    const generation = { nodeId, key: "generation-1" };
+    const lifecycle = captureNodeWakeLifecycle(nodeId, generation.key);
+    let pairingCurrent = true;
+    const auth = createDeferred<typeof DIRECT_APNS_AUTH>();
+    const entered = createDeferred();
+    mocks.isNodePairingGenerationCurrent.mockImplementation(async () => pairingCurrent);
+    mocks.loadApnsRegistration.mockResolvedValue(directRegistration(nodeId));
+    mocks.resolveApnsAuthConfigFromEnv.mockImplementation(() => {
+      entered.resolve();
+      return auth.promise;
+    });
+    const pending =
+      kind === "wake"
+        ? maybeWakeNodeWithApns(nodeId, { lifecycle, generation })
+        : maybeSendNodeWakeNudge(nodeId, { lifecycle, generation });
+    await entered.promise;
+    pairingCurrent = false;
+    auth.resolve(DIRECT_APNS_AUTH);
+    await expect(pending).resolves.toMatchObject(
+      kind === "wake"
+        ? { path: "invalidated", available: false }
+        : { reason: "invalidated", sent: false },
+    );
+    expect(mocks.sendApnsBackgroundWake).not.toHaveBeenCalled();
+    expect(mocks.sendApnsAlert).not.toHaveBeenCalled();
+    invalidateNodeWakeState(nodeId);
+  });
+
+  it("passes lifecycle and persistent currentness into direct APNs transport", async () => {
+    const nodeId = "ios-node-transport-generation-guard";
+    const generation = { nodeId, key: "generation-1" };
+    const lifecycle = captureNodeWakeLifecycle(nodeId, generation.key);
+    let pairingCurrent = true;
+    mocks.isNodePairingGenerationCurrent.mockImplementation(async () => pairingCurrent);
+    mocks.loadApnsRegistration.mockResolvedValue(directRegistration(nodeId));
+    mocks.resolveApnsAuthConfigFromEnv.mockResolvedValue(DIRECT_APNS_AUTH);
+
+    await maybeWakeNodeWithApns(nodeId, { lifecycle, generation });
+
+    const transport = requireGatewayRecord(
+      mockArg(mocks.sendApnsBackgroundWake, 0, 0),
+      "guarded APNs transport",
+    );
+    expect(transport.signal).toBe(lifecycle);
+    expect(transport.isCurrent).toBeTypeOf("function");
+    pairingCurrent = false;
+    await expect((transport.isCurrent as () => Promise<boolean>)()).resolves.toBe(false);
+    invalidateNodeWakeState(nodeId);
+  });
+
+  it.each(["invalidated", "prior generation"])(
+    "does not dispatch through a %s node session",
+    async (state) => {
+      const nodeId = "ios-node-stale-session";
+      mocks.loadApnsRegistration.mockResolvedValue(null);
+      const oldSession = makeNodeSession(nodeId, {
+        connId: "old-conn",
+        pairingGeneration: `generation:${nodeId}:0`,
+        client: { invalidated: state === "invalidated" },
+      });
+      const getForPairingGeneration = vi.fn((_requestedNodeId: string, generation: string) =>
+        generation === oldSession.pairingGeneration ? oldSession : undefined,
+      );
+      const nodeRegistry = {
+        get: vi.fn(() => oldSession),
+        ...(state === "prior generation" ? { getForPairingGeneration } : {}),
+        invoke: vi.fn().mockResolvedValue({ ok: true, payload: { delivered: true } }),
+      };
+
+      const respond = await invokeAt(nodeRegistry, nodeId);
+
+      if (state === "prior generation") {
+        expect(getForPairingGeneration).toHaveBeenCalledWith(nodeId, `generation:${nodeId}:1`);
+      }
+      expect(nodeRegistry.invoke).not.toHaveBeenCalled();
+      expectInvokeError(respond, { details: { code: "NOT_CONNECTED" } });
+    },
+  );
+
+  it("cancels dispatched node work when its pairing generation is revoked", async () => {
+    const nodeId = "ios-node-revoked-during-dispatch";
+    let pairingCurrent = true;
+    mocks.isNodePairingGenerationCurrent.mockImplementation(async () => pairingCurrent);
+    const session = makeNodeSession(nodeId, { connId: "revoked-conn" });
+    const nodeRegistry = mockNode(() => session);
+    nodeRegistry.invoke.mockImplementation(
+      ({ signal }) =>
+        new Promise((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => resolve({ ok: false, error: { code: "ABORTED", message: "cancelled" } }),
+            { once: true },
+          );
+        }),
+    );
+
+    const pending = invokeAt(nodeRegistry, nodeId);
+    await vi.waitFor(() => expect(nodeRegistry.invoke).toHaveBeenCalledTimes(1));
+    const signal = requireGatewayRecord(mockArg(nodeRegistry.invoke, 0, 0), "invoke").signal;
+    if (!(signal instanceof AbortSignal)) {
+      throw new Error("expected dispatched node work to receive an abort signal");
+    }
+    expect(signal.aborted).toBe(false);
+
+    pairingCurrent = false;
+    invalidateNodeWakeState(nodeId);
+
+    expect(signal.aborted).toBe(true);
+    expectInvokeError(await pending, { details: { code: "PAIRING_CHANGED" } });
+  });
+
+  it("does not queue foreground work when pairing changes during node dispatch", async () => {
+    const nodeId = "ios-node-replaced-during-dispatch";
+    let pairingCurrent = true;
+    mocks.isNodePairingGenerationCurrent.mockImplementation(async () => pairingCurrent);
+    const nodeRegistry = backgroundNode({ nodeId });
+    nodeRegistry.invoke.mockImplementation(async () => {
+      pairingCurrent = false;
+      return {
+        ok: false,
+        error: {
+          code: "NODE_BACKGROUND_UNAVAILABLE",
+          message: "NODE_BACKGROUND_UNAVAILABLE: canvas commands require foreground",
+        },
+      };
     });
 
     const respond = await invokeNode({
       nodeRegistry,
       requestParams: {
-        nodeId: "ios-node-queued",
+        nodeId,
         command: "canvas.navigate",
-        params: { url: "http://example.com/" },
-        idempotencyKey: "idem-queued",
       },
     });
-    const call = firstRespondCall(respond);
-    expect(call[0]).toBe(false);
-    expect(call[2]?.code).toBe(ErrorCodes.UNAVAILABLE);
-    expect(call[2]?.message).toBe("node command queued until iOS returns to foreground");
-    expect(mocks.sendApnsBackgroundWake).not.toHaveBeenCalled();
 
-    const pullRespond = await pullPending("ios-node-queued", ["canvas.navigate"]);
-    const pullCall = firstRespondCall(pullRespond);
-    const pullPayload = requireRespondPayload(pullCall, "pull response");
-    expectRecordFields(pullPayload, "pull payload", {
-      nodeId: "ios-node-queued",
-    });
-    expectQueuedAction(pullPayload, {
-      command: "canvas.navigate",
-      paramsJSON: JSON.stringify({ url: "http://example.com/" }),
-    });
-
-    const repeatedPullRespond = await pullPending("ios-node-queued", ["canvas.navigate"]);
-    const repeatedPullCall = firstRespondCall(repeatedPullRespond);
-    const repeatedPullPayload = requireRespondPayload(repeatedPullCall, "repeated pull response");
-    expectRecordFields(repeatedPullPayload, "repeated pull payload", {
-      nodeId: "ios-node-queued",
-    });
-    expectQueuedAction(repeatedPullPayload, {
-      command: "canvas.navigate",
-      paramsJSON: JSON.stringify({ url: "http://example.com/" }),
-    });
-
-    const queuedActionId = requireString(
-      (pullPayload.actions as Array<{ id?: string }> | undefined)?.[0]?.id,
-      "queued action id",
-    );
-    expect(isUuidV4(queuedActionId)).toBe(true);
-
-    const ackRespond = await ackPending("ios-node-queued", [queuedActionId], ["canvas.navigate"]);
-    const ackCall = firstRespondCall(ackRespond);
-    expectRecordFields(requireRespondPayload(ackCall, "ack response"), "ack payload", {
-      nodeId: "ios-node-queued",
-      ackedIds: [queuedActionId],
-      remainingCount: 0,
-    });
-
-    const emptyPullRespond = await pullPending("ios-node-queued", ["canvas.navigate"]);
-    const emptyPullCall = firstRespondCall(emptyPullRespond);
-    expectRecordFields(
-      requireRespondPayload(emptyPullCall, "empty pull response"),
-      "empty pull payload",
-      {
-        nodeId: "ios-node-queued",
-        actions: [],
-      },
-    );
+    expect(nodeRegistry.invoke).toHaveBeenCalledTimes(1);
+    expect(mocks.loadApnsRegistration).not.toHaveBeenCalled();
+    expectPairingChanged(respond);
   });
+
+  it("keeps a foreground-recovery wake alive across an ordinary disconnect cleanup", async () => {
+    const nodeId = "ios-node-disconnect-during-foreground-wake";
+    const registration = createDeferred<ReturnType<typeof directRegistration>>();
+    mocks.loadApnsRegistration.mockReturnValue(registration.promise);
+    mocks.resolveApnsAuthConfigFromEnv.mockResolvedValue(DIRECT_APNS_AUTH);
+    mocks.sendApnsBackgroundWake.mockResolvedValue(DIRECT_APNS_RESULT);
+    const nodeRegistry = backgroundNode({ nodeId });
+
+    const invokePromise = invokeAt(nodeRegistry, nodeId, {
+      command: "canvas.navigate",
+      params: { url: "http://example.com/" },
+    });
+    await vi.waitFor(() => expect(mocks.loadApnsRegistration).toHaveBeenCalledTimes(1));
+
+    clearNodeWakeState(nodeId);
+    registration.resolve(directRegistration(nodeId));
+    const respond = await invokePromise;
+
+    expect(mocks.sendApnsBackgroundWake).toHaveBeenCalledTimes(1);
+    const call = firstRespondCall(respond);
+    const details = requireGatewayRecord(call[2]?.details, "queued foreground details");
+    expectRecordFields(details.wake, "queued foreground wake", {
+      path: "sent",
+      available: true,
+      throttled: false,
+    });
+  });
+
+  it.each([
+    { priorIdempotencyKey: "idem-foreground-deadline", heldActionCount: 1 },
+    { priorIdempotencyKey: "idem-prior-foreground-action", heldActionCount: 2 },
+  ])(
+    "expires a held foreground wake and preserves the prior action with key $priorIdempotencyKey",
+    async ({ priorIdempotencyKey, heldActionCount }) => {
+      vi.useFakeTimers();
+      const nodeId = `ios-node-foreground-deadline-${priorIdempotencyKey}`;
+      const nodeRegistry = backgroundNode({
+        nodeId,
+        commands: ["canvas.navigate"],
+        platform: heldActionCount === 1 ? "iPadOS 26.4.0" : "iOS 26.4.0",
+      });
+      const requestParams = {
+        nodeId,
+        command: "canvas.navigate",
+        params: { url: "https://example.com/foreground" },
+        idempotencyKey: "idem-foreground-deadline",
+        timeoutMs: 100,
+      };
+      mocks.loadApnsRegistration.mockResolvedValue(null);
+      await invokeNode({
+        nodeRegistry,
+        requestParams: { ...requestParams, idempotencyKey: priorIdempotencyKey },
+      });
+      const original = await pendingPayload(nodeId);
+      const originalActionId = requireString(
+        expectQueuedAction(original, { command: "canvas.navigate" }).id,
+        "original pending action id",
+      );
+      directWake(nodeId);
+      const wake = createDeferred<typeof DIRECT_APNS_RESULT>();
+      mocks.sendApnsBackgroundWake.mockReturnValue(wake.promise);
+      const invocation = invokeNode({ nodeRegistry, requestParams });
+      let respond: Awaited<typeof invocation> | undefined;
+      void invocation.then((value) => {
+        respond = value;
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mocks.sendApnsBackgroundWake).toHaveBeenCalledOnce();
+        const queued = await pendingPayload(nodeId);
+        expect(queued.actions).toHaveLength(heldActionCount);
+        expect(queued.actions).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ id: originalActionId, command: "canvas.navigate" }),
+          ]),
+        );
+
+        await vi.advanceTimersByTimeAsync(100);
+        expect(
+          respond,
+          "foreground wake must not hold the invocation past its deadline",
+        ).toBeDefined();
+        const completed = expectDefined(respond, "completed invocation response");
+        expectInvokeTimeout(completed);
+        expect(completed).toHaveBeenCalledOnce();
+        const afterTimeout = await pendingPayload(nodeId);
+        expectQueuedAction(afterTimeout, { id: originalActionId, command: "canvas.navigate" });
+
+        wake.resolve(DIRECT_APNS_RESULT);
+        await vi.advanceTimersByTimeAsync(0);
+        await invocation;
+        expect(completed).toHaveBeenCalledOnce();
+        const afterWake = await pendingPayload(nodeId);
+        expect(afterWake.actions).toEqual(afterTimeout.actions);
+      } finally {
+        wake.resolve(DIRECT_APNS_RESULT);
+        await vi.advanceTimersByTimeAsync(0);
+        await invocation;
+      }
+    },
+  );
+
+  it("queues iOS foreground-only command failures and keeps them until acked", async () => {
+    mocks.loadApnsRegistration.mockResolvedValue(null);
+    const nodeId = "ios-node-queued";
+    const respond = await invokeForeground(nodeId, {
+      requestParams: { params: { url: "http://example.com/" } },
+    });
+    expectInvokeError(respond, {
+      code: ErrorCodes.UNAVAILABLE,
+      message: "node command queued until iOS returns to foreground",
+    });
+    expect(mocks.sendApnsBackgroundWake).not.toHaveBeenCalled();
+    const payload = await pendingPayload(nodeId);
+    expect(payload.nodeId).toBe(nodeId);
+    const action = expectQueuedAction(payload, {
+      command: "canvas.navigate",
+      paramsJSON: JSON.stringify({ url: "http://example.com/" }),
+    });
+    expect(await pendingPayload(nodeId)).toEqual(payload);
+    const queuedActionId = requireString(action.id, "queued action id");
+    expect(queuedActionId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(
+      requireRespondPayload(
+        firstRespondCall(await ackPending(nodeId, [queuedActionId], ["canvas.navigate"])),
+        "ack",
+      ),
+    ).toMatchObject({ nodeId, ackedIds: [queuedActionId], remainingCount: 0 });
+    expect(await pendingPayload(nodeId)).toMatchObject({ nodeId, actions: [] });
+  });
+
+  it.each([
+    { removalAt: "before pull", sameKey: false },
+    { removalAt: "during pairing validation", sameKey: false },
+    { removalAt: "before pull", sameKey: true },
+  ])(
+    "drops a removed ID requester's action $removalAt (sameKey=$sameKey)",
+    async ({ removalAt, sameKey }) => {
+      mocks.loadApnsRegistration.mockResolvedValue(null);
+      const nodeId = `ios-node-id-removal-${removalAt}-${sameKey}`;
+      const claw = await linkedClaw();
+      const peerKey = `iroh:${"a".repeat(64)}` as const;
+      expect(
+        await claw.authority.submit(
+          await claw.sign({
+            op: "add",
+            account_id: "member",
+            role: "operator",
+            peer_keys: [peerKey],
+            invite_id: null,
+          }),
+          "tunnel",
+        ),
+      ).toMatchObject({ ok: true });
+      setOpenClawIdTunnelPrincipalLookup(claw.authority.currentPeer);
+      const principal = expectDefined(claw.authority.currentPeer(peerKey), "admitted member");
+      const connection = new AbortController();
+      const client = {
+        ...createOperatorClient(),
+        connectionSignal: connection.signal,
+        internal: { openclawIdPrincipal: principal },
+      };
+      const revoked = await invokeForeground(nodeId, { client });
+      const revokedId = requireGatewayRecord(
+        firstRespondCall(revoked)[2]?.details,
+        "queued",
+      ).queuedActionId;
+      expect(typeof revokedId).toBe("string");
+      connection.abort();
+      const socketOnly = await pendingPayload(nodeId);
+      expectQueuedAction(socketOnly, { id: revokedId });
+      const local = await invokeForeground(nodeId, {
+        requestParams: { idempotencyKey: sameKey ? `pending:${nodeId}` : "independent" },
+      });
+      const localId = requireGatewayRecord(
+        firstRespondCall(local)[2]?.details,
+        "local queued",
+      ).queuedActionId;
+      expect(localId).not.toBe(revokedId);
+      const remove = await claw.sign({ op: "remove", account_id: "member" });
+      if (removalAt === "before pull") {
+        expect(await claw.authority.submit(remove, "tunnel")).toMatchObject({ ok: true });
+      } else {
+        mocks.isNodePairingGenerationCurrent.mockImplementationOnce(async () => {
+          expect(await claw.authority.submit(remove, "tunnel")).toMatchObject({ ok: true });
+          return true;
+        });
+      }
+      expectQueuedAction(await pendingPayload(nodeId), { id: localId });
+      expect(
+        await claw.authority.submit(
+          await claw.sign({
+            op: "add",
+            account_id: "member",
+            role: "operator",
+            peer_keys: [peerKey],
+            invite_id: null,
+          }),
+          "tunnel",
+        ),
+      ).toMatchObject({ ok: true });
+      expectQueuedAction(await pendingPayload(nodeId), { id: localId });
+    },
+  );
+
+  it.each(["agent runtime", "operator run", "forwarded approval"])(
+    "does not persist %s authority into a later foreground pull",
+    async (authority) => {
+      mocks.loadApnsRegistration.mockResolvedValue(null);
+      const nodeId = `ios-node-${authority}`;
+      const operationalRunInstance = createOperationalRunInstanceRef("run-1");
+      const client = createOperatorClient();
+      if (authority === "forwarded approval") {
+        mocks.sanitizeNodeInvokeParamsForForwarding.mockReturnValueOnce({
+          ok: true,
+          params: { url: "https://example.com" },
+          approvalAuthority: { recordId: "approval-1", decision: "allow-once" },
+        });
+      }
+      const respond = await invokeForeground(
+        nodeId,
+        authority === "agent runtime"
+          ? {
+              client: {
+                ...client,
+                internal: {
+                  agentRuntimeIdentity: {
+                    kind: "agentRuntime",
+                    agentId: "main",
+                    sessionKey: "agent:main:main",
+                    operationalRunInstance,
+                    delegatedAuthority: {
+                      kind: "local",
+                      operationalRunInstance,
+                      lifecycleGeneration: "generation-1",
+                      claimId: "claim-1",
+                    },
+                  },
+                },
+              },
+              validateAgentRuntimeApprovalAuthority: () => true,
+            }
+          : authority === "operator run"
+            ? {
+                client: {
+                  ...client,
+                  internal: {
+                    operatorRunAuthority: createTestOperatorAuthority({
+                      profileId: "operator",
+                      scopes: ["operator.write"],
+                    }),
+                  },
+                },
+              }
+            : {
+                client,
+                execApprovalManager: { projectDecisionIfActive: (_id, decision) => decision },
+              },
+      );
+      expectInvokeError(respond, {
+        details: { nodeError: { code: "NODE_BACKGROUND_UNAVAILABLE" } },
+      });
+      expect((await pendingPayload(nodeId)).actions).toEqual([]);
+    },
+  );
 
   it("drops queued actions that are no longer allowed at pull time", async () => {
     mocks.loadApnsRegistration.mockResolvedValue(null);
-    const allowlistedCommands = new Set(["camera.snap", "canvas.navigate"]);
+    const nodeId = "ios-node-policy";
+    const commands = ["camera.snap", "canvas.navigate"];
+    const allowlistedCommands = new Set(commands);
     mocks.resolveNodeCommandAllowlist.mockImplementation(() => new Set(allowlistedCommands));
-    mocks.isNodeCommandAllowed.mockImplementation(
-      ({ command, declaredCommands, allowlist }: MockNodeCommandPolicyParams) => {
-        if (!allowlist.has(command)) {
-          return { ok: false, reason: "command not allowlisted" };
-        }
-        if (!declaredCommands?.includes(command)) {
-          return { ok: false, reason: "command not declared by node" };
-        }
-        return { ok: true };
-      },
-    );
-
-    const nodeRegistry = createForegroundUnavailableNodeRegistry({
-      nodeId: "ios-node-policy",
-      commands: ["camera.snap", "canvas.navigate"],
-      platform: "iOS 26.4.0",
+    mocks.isNodeCommandAllowed.mockImplementation(({ command, declaredCommands, allowlist }) => {
+      if (!allowlist.has(command)) {
+        return { ok: false, reason: "command not allowlisted" };
+      }
+      if (!declaredCommands?.includes(command)) {
+        return { ok: false, reason: "command not declared by node" };
+      }
+      return { ok: true };
     });
-
-    await invokeNode({
-      nodeRegistry,
-      requestParams: {
-        nodeId: "ios-node-policy",
-        command: "camera.snap",
-        params: { facing: "front" },
-        idempotencyKey: "idem-policy",
-      },
+    await invokeForeground(nodeId, {
+      nodeRegistry: backgroundNode({ nodeId, commands }),
+      requestParams: { command: "camera.snap", params: { facing: "front" } },
     });
-
-    const preChangePullRespond = await pullPending("ios-node-policy", [
-      "camera.snap",
-      "canvas.navigate",
-    ]);
-    const preChangePullCall = firstRespondCall(preChangePullRespond);
-    const preChangePayload = requireRespondPayload(preChangePullCall, "pre-change pull response");
-    expectRecordFields(preChangePayload, "pre-change pull payload", {
-      nodeId: "ios-node-policy",
-    });
-    expectQueuedAction(preChangePayload, {
+    const payload = await pendingPayload(nodeId, commands);
+    expect(payload.nodeId).toBe(nodeId);
+    expectQueuedAction(payload, {
       command: "camera.snap",
       paramsJSON: JSON.stringify({ facing: "front" }),
     });
-
     allowlistedCommands.delete("camera.snap");
-
-    const pullRespond = await pullPending("ios-node-policy", ["camera.snap", "canvas.navigate"]);
-    const pullCall = firstRespondCall(pullRespond);
-    expectRecordFields(requireRespondPayload(pullCall, "pull response"), "pull payload", {
-      nodeId: "ios-node-policy",
-      actions: [],
-    });
+    expect(await pendingPayload(nodeId, commands)).toMatchObject({ nodeId, actions: [] });
   });
 
-  it("dedupes queued foreground actions by idempotency key", async () => {
+  it("does not let a prior-generation session pull or ack current-generation actions", async () => {
+    const nodeId = "ios-node-prior-generation-pending";
     mocks.loadApnsRegistration.mockResolvedValue(null);
-
-    const nodeRegistry = createForegroundUnavailableNodeRegistry({
-      nodeId: "ios-node-dedupe",
-      commands: ["canvas.navigate"],
-      platform: "iPadOS 26.4.0",
+    await invokeForeground(nodeId);
+    expectInvokeError(await pullPending(nodeId, ["canvas.navigate"], null), {
+      details: { code: "PAIRING_CHANGED" },
     });
+    const payload = await pendingPayload(nodeId);
+    const id = requireString(
+      expectQueuedAction(payload, { command: "canvas.navigate" }).id,
+      "action id",
+    );
+    expect(
+      firstRespondCall(await ackPending(nodeId, [id], ["canvas.navigate"], null)),
+    ).toMatchObject([false, undefined, { details: { code: "PAIRING_CHANGED" } }]);
+    expect((await pendingPayload(nodeId)).actions).toHaveLength(1);
+  });
 
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      await invokeNode({
-        nodeRegistry,
-        requestParams: {
-          nodeId: "ios-node-dedupe",
-          command: "canvas.navigate",
-          params: { url: "http://example.com/first" },
-          idempotencyKey: "idem-dedupe",
-        },
-      });
-    }
-
-    const pullRespond = await pullPending("ios-node-dedupe", ["canvas.navigate"]);
-    const pullCall = firstRespondCall(pullRespond);
-    const pullPayload = requireRespondPayload(pullCall, "pull response");
-    expectRecordFields(pullPayload, "pull payload", {
-      nodeId: "ios-node-dedupe",
-    });
-    expectQueuedAction(pullPayload, {
-      command: "canvas.navigate",
-      paramsJSON: JSON.stringify({ url: "http://example.com/first" }),
-    });
+  it("isolates foreground actions from replacement and stale-generation pulls", async () => {
+    const nodeId = "ios-node-stale-pull";
+    mocks.loadApnsRegistration.mockResolvedValue(null);
+    await invokeForeground(nodeId);
+    mocks.captureNodePairingGeneration.mockResolvedValue({ nodeId, key: `generation:${nodeId}:2` });
+    expect(await pendingPayload(nodeId)).toMatchObject({ nodeId, actions: [] });
+    await invokeForeground(nodeId, { requestParams: { idempotencyKey: "replacement" } });
+    mocks.captureNodePairingGeneration.mockResolvedValue({ nodeId, key: `generation:${nodeId}:1` });
+    expect((await pendingPayload(nodeId)).actions).toHaveLength(1);
+    mocks.captureNodePairingGeneration.mockResolvedValue({ nodeId, key: `generation:${nodeId}:2` });
+    expect((await pendingPayload(nodeId)).actions).toHaveLength(1);
   });
 });

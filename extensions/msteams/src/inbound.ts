@@ -1,44 +1,59 @@
-// Msteams plugin module implements inbound behavior.
-type MSTeamsQuoteInfo = {
-  sender: string;
-  body: string;
-};
+import {
+  createChannelCommandSource,
+  replaceChannelCommandSource,
+  trimChannelCommandSource,
+  type ChannelCommandSource,
+} from "openclaw/plugin-sdk/channel-inbound";
+import { decodeHtmlEntities } from "openclaw/plugin-sdk/html-entity-runtime";
 
-/**
- * Decode common HTML entities to plain text.
- */
-export function decodeHtmlEntities(html: string): string {
-  return html
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/g, "'")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&"); // must be last to prevent double-decoding (e.g. &amp;lt; → &lt; not <)
-}
-
-/**
- * Strip HTML tags, preserving text content.
- */
-export function htmlToPlainText(html: string): string {
-  return decodeHtmlEntities(
-    html
-      .replace(/<[^>]*>/g, " ")
-      .replace(/\s+/g, " ")
-      .trim(),
+export function htmlCommandSourceToPlainText(source: ChannelCommandSource): ChannelCommandSource {
+  let result = replaceChannelCommandSource(source, /<[^>]*>/g, () => " ");
+  result = replaceChannelCommandSource(
+    result,
+    /&(?:#[xX][\da-fA-F]+;?|#\d+;?|[A-Za-z][A-Za-z\d]*;?)/g,
+    (match) => decodeHtmlEntities(match[0]),
   );
+  result = replaceChannelCommandSource(result, /\u00a0/g, () => " ");
+  return trimChannelCommandSource(replaceChannelCommandSource(result, /\s+/g, () => " "));
 }
 
-/**
- * Extract quote info from MS Teams HTML reply attachments.
- * Teams wraps quoted content in a blockquote with itemtype="http://schema.skype.com/Reply".
- */
+export function htmlToPlainText(html: string): string {
+  return htmlCommandSourceToPlainText(createChannelCommandSource(html)).text;
+}
+
+function findParagraphContent(html: string, attribute: RegExp): string | undefined {
+  const attributes = Array.from(html.matchAll(attribute), (match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+  let nextAttribute = 0;
+  let tagEnd = -1;
+  for (const open of html.matchAll(/<p/gi)) {
+    const afterOpen = open.index + open[0].length;
+    if (tagEnd < afterOpen) {
+      tagEnd = html.indexOf(">", afterOpen);
+      if (tagEnd < 0) {
+        return undefined;
+      }
+    }
+    while (nextAttribute < attributes.length && attributes[nextAttribute]!.start < afterOpen) {
+      nextAttribute += 1;
+    }
+    const match = attributes[nextAttribute];
+    if (match && match.end <= tagEnd) {
+      const close = /<\/p>/gi;
+      close.lastIndex = tagEnd + 1;
+      const closeMatch = close.exec(html);
+      return closeMatch ? html.slice(tagEnd + 1, closeMatch.index) : undefined;
+    }
+  }
+  return undefined;
+}
+
 export function extractMSTeamsQuoteInfo(
   attachments: Array<{ contentType?: string | null; content?: unknown }>,
-): MSTeamsQuoteInfo | undefined {
+) {
   for (const att of attachments) {
-    // Content may be a plain string or an object with .text/.body (e.g. Adaptive Card payloads).
     let content = "";
     if (typeof att.content === "string") {
       content = att.content;
@@ -55,21 +70,23 @@ export function extractMSTeamsQuoteInfo(
       continue;
     }
 
-    // Look for the Skype Reply schema blockquote.
     if (!content.includes("http://schema.skype.com/Reply")) {
       continue;
     }
 
-    // Extract sender from <strong itemprop="mri">.
     const senderMatch = /<strong[^>]*itemprop=["']mri["'][^>]*>(.*?)<\/strong>/i.exec(content);
     const sender = senderMatch?.[1] ? htmlToPlainText(senderMatch[1]) : undefined;
 
-    // Extract body from <p itemprop="copy">.
-    const bodyMatch = /<p[^>]*itemprop=["']copy["'][^>]*>(.*?)<\/p>/is.exec(content);
-    const body = bodyMatch?.[1] ? htmlToPlainText(bodyMatch[1]) : undefined;
+    const bodyHtml =
+      findParagraphContent(content, /itemprop=["']copy["']/gi) ??
+      findParagraphContent(content, /itemprop=["']preview["']/gi);
+    const body = bodyHtml ? htmlToPlainText(bodyHtml) : undefined;
+
+    const idMatch = /<blockquote[^>]*\bitemid=["']([^"']+)["'][^>]*>/is.exec(content);
+    const id = idMatch?.[1]?.trim() || undefined;
 
     if (body) {
-      return { sender: sender ?? "unknown", body };
+      return { sender: sender ?? "unknown", body, ...(id ? { id } : {}) };
     }
   }
   return undefined;
@@ -79,6 +96,7 @@ type MentionableActivity = {
   recipient?: { id?: string } | null;
   entities?: Array<{
     type?: string;
+    text?: string;
     mentioned?: { id?: string };
   }> | null;
 };
@@ -111,32 +129,41 @@ export function parseMSTeamsActivityTimestamp(value: unknown): Date | undefined 
 }
 
 export function stripMSTeamsMentionTags(text: string): string {
-  // Teams wraps mentions in <at>...</at> tags
   return text.replace(/<at[^>]*>.*?<\/at>/gi, "").trim();
 }
 
-/**
- * Bot Framework uses 'a:xxx' conversation IDs for personal chats, but Graph API
- * requires the '19:{userId}_{botAppId}@unq.gbl.spaces' format.
- *
- * This is the documented Graph API format for 1:1 chat thread IDs between a user
- * and a bot/app. See Microsoft docs "Get chat between user and app":
- * https://learn.microsoft.com/en-us/graph/api/userscopeteamsappinstallation-get-chat
- *
- * The format is only synthesized when the Bot Framework conversation ID starts with
- * 'a:' (the opaque format used by BF but not recognized by Graph). If the ID already
- * has the '19:...' Graph format, it is passed through unchanged.
- */
-export function translateMSTeamsDmConversationIdForGraph(params: {
-  isDirectMessage: boolean;
-  conversationId: string;
-  aadObjectId?: string | null;
-  appId?: string | null;
-}): string {
-  const { isDirectMessage, conversationId, aadObjectId, appId } = params;
-  return isDirectMessage && conversationId.startsWith("a:") && aadObjectId && appId
-    ? `19:${aadObjectId}_${appId}@unq.gbl.spaces`
-    : conversationId;
+export function normalizeMSTeamsCommandSource(
+  text: string,
+  activity: MentionableActivity,
+  options: { preserveHtml?: boolean } = {},
+): ChannelCommandSource {
+  const normalizeTag = (tag: string) =>
+    tag.trim().replace(/<\/?at\b/gi, (delimiter) => delimiter.toLowerCase());
+  const botId = activity.recipient?.id;
+  const botMentions = new Map<string, boolean>();
+  for (const entity of activity.entities ?? []) {
+    if (entity.type !== "mention" || typeof entity.text !== "string") {
+      continue;
+    }
+    const tag = normalizeTag(entity.text);
+    const isBot = Boolean(botId && entity.mentioned?.id === botId);
+    botMentions.set(tag, isBot && botMentions.get(tag) !== false);
+  }
+  return trimChannelCommandSource(
+    replaceChannelCommandSource(
+      createChannelCommandSource(text),
+      /<at\b[^>]*>([\s\S]*?)<\/at\s*>/gi,
+      (match) => {
+        const [tag, label] = match;
+        if (botMentions.get(normalizeTag(tag))) {
+          return options.preserveHtml ? " " : "";
+        }
+        const displayName = htmlToPlainText(label!);
+        const rendered = displayName ? `@${options.preserveHtml ? label : displayName}` : "";
+        return createChannelCommandSource(rendered, [{ start: 0, end: rendered.length }]);
+      },
+    ),
+  );
 }
 
 export function wasMSTeamsBotMentioned(activity: MentionableActivity): boolean {

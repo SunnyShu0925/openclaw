@@ -1,576 +1,520 @@
-// Anthropic provider tests cover stream events, tools, and message mapping.
+import type { ClientOptions } from "@anthropic-ai/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { configureAiTransportHost } from "../host.js";
-import type { Context, Model, Tool } from "../types.js";
-import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "../utils/system-prompt-cache-boundary.js";
+import type { AssistantMessage, Context, Model, Tool } from "../types.js";
+import {
+  SYSTEM_PROMPT_CACHE_BOUNDARY,
+  SYSTEM_PROMPT_RELOCATABLE_BOUNDARY,
+  SYSTEM_PROMPT_RELOCATABLE_BOUNDARY_END,
+} from "../utils/system-prompt-cache-boundary.js";
+import { makeProviderModel } from "./provider-model.test-support.js";
+import { sseResponse as createSseResponse } from "./provider-stream.test-support.js";
 
 const anthropicMockState = vi.hoisted(() => ({
-  configs: [] as unknown[],
+  configs: [] as ClientOptions[],
+  requestOptions: [] as unknown[],
 }));
 
 vi.mock("@anthropic-ai/sdk", () => ({
   default: class MockAnthropic {
     messages = {
-      create: vi.fn(() => {
+      create: vi.fn((_payload: unknown, requestOptions: unknown) => {
+        anthropicMockState.requestOptions.push(requestOptions);
         throw new Error("stop after constructor");
       }),
     };
 
-    constructor(config: unknown) {
+    constructor(config: ClientOptions) {
       anthropicMockState.configs.push(config);
     }
   },
 }));
 
+import { collectEventTypes } from "../transports/openai-stream-cases.test-support.js";
+import { createZeroUsage } from "../usage.test-support.js";
+import {
+  anthropicTerminalFallbackCases,
+  anthropicTerminalFallbackRequestedModel,
+  createAnthropicTerminalFallbackEvents,
+} from "./anthropic-server-fallback.test-support.js";
 import { streamAnthropic, streamSimpleAnthropic } from "./anthropic.js";
 
-function createSseResponse(events: Record<string, unknown>[] = []): Response {
-  const body = events
-    .map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`)
-    .join("");
-  return new Response(body, {
-    status: 200,
-    headers: { "content-type": "text/event-stream" },
+function user(
+  content: Extract<Context["messages"][number], { role: "user" }>["content"],
+  timestamp = 0,
+): Extract<Context["messages"][number], { role: "user" }> {
+  return { role: "user", content, timestamp };
+}
+function conversation(...messages: Context["messages"]): Context {
+  return { messages };
+}
+function thinking(
+  text: string,
+  thinkingSignature: string,
+): Extract<AssistantMessage["content"][number], { type: "thinking" }> {
+  return { type: "thinking", thinking: text, thinkingSignature };
+}
+
+function createAnthropicSseClient(events: Record<string, unknown>[] | string) {
+  return {
+    messages: {
+      create: vi.fn(() => ({
+        asResponse: () =>
+          Promise.resolve(
+            typeof events === "string"
+              ? new Response(events, { headers: { "content-type": "text/event-stream" } })
+              : createSseResponse(events),
+          ),
+      })),
+    },
+  };
+}
+
+function startStream(
+  client: ReturnType<typeof createAnthropicSseClient>,
+  model: Partial<Model<"anthropic-messages">> = {},
+  context: Context = { messages: [user("hello")] },
+  options: NonNullable<Parameters<typeof streamAnthropic>[2]> = {},
+) {
+  return streamAnthropic(makeAnthropicModel(model), context, {
+    apiKey: "sk-ant-provider",
+    client: client as never,
+    ...options,
   });
+}
+async function consumeStream(stream: ReturnType<typeof streamAnthropic>) {
+  const eventTypes = await collectEventTypes(stream);
+  return { eventTypes, result: await stream.result() };
+}
+
+function wireUsage(input: number, output: number, cacheRead: number, cacheWrite: number | null) {
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    cache_read_input_tokens: cacheRead,
+    cache_creation_input_tokens: cacheWrite,
+  };
+}
+
+function messageStart(usage: Record<string, unknown>, model?: string) {
+  return { type: "message_start", message: { id: "msg_test", model, usage } };
+}
+function blockStart(index: number, content_block: Record<string, unknown>) {
+  return { type: "content_block_start", index, content_block };
+}
+function blockDelta(index: number, delta: Record<string, unknown>) {
+  return { type: "content_block_delta", index, delta };
+}
+function blockStop(index: number) {
+  return { type: "content_block_stop", index };
+}
+function messageDelta(delta: Record<string, unknown>, usage?: Record<string, unknown>) {
+  return { type: "message_delta", delta, usage };
+}
+
+function messageEnd(usage: Record<string, unknown>, stop_reason = "end_turn") {
+  return [messageDelta({ stop_reason }, usage), { type: "message_stop" }];
+}
+
+function textBlock(index: number, text: string) {
+  return [
+    blockStart(index, { type: "text", text: "" }),
+    blockDelta(index, { type: "text_delta", text }),
+    blockStop(index),
+  ];
 }
 
 function makeAnthropicModel(overrides: Partial<Model<"anthropic-messages">> = {}) {
-  return {
-    id: "claude-sonnet-4-6",
+  return makeProviderModel("anthropic-messages", "anthropic", "claude-sonnet-4-6", {
     name: "Claude Sonnet 4.6",
-    provider: "anthropic",
-    api: "anthropic-messages",
     baseUrl: "https://api.anthropic.com",
-    reasoning: true,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 200_000,
     maxTokens: 4096,
     ...overrides,
-  } satisfies Model<"anthropic-messages">;
+  });
+}
+
+function makeAnthropicAssistantMessage(
+  content: AssistantMessage["content"],
+  overrides: Partial<AssistantMessage> = {},
+): AssistantMessage {
+  return {
+    role: "assistant",
+    provider: "anthropic",
+    api: "anthropic-messages",
+    model: "claude-sonnet-4-6",
+    stopReason: "stop",
+    timestamp: 0,
+    usage: createZeroUsage(),
+    content,
+    ...overrides,
+  };
+}
+
+type ToolResultContent = Extract<Context["messages"][number], { role: "toolResult" }>["content"];
+function toolContext(content: ToolResultContent, isError = false, provider = "anthropic"): Context {
+  return {
+    messages: [
+      makeAnthropicAssistantMessage(
+        [{ type: "toolCall", id: "call_1", name: "lookup", arguments: {} }],
+        {
+          provider,
+          stopReason: "toolUse",
+        },
+      ),
+      {
+        role: "toolResult",
+        toolCallId: "call_1",
+        toolName: "lookup",
+        content,
+        isError,
+        timestamp: 0,
+      },
+    ],
+  };
+}
+function wireMessages(payload: Record<string, unknown>) {
+  return payload.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+}
+function assistantContent(payload: Record<string, unknown>) {
+  return wireMessages(payload).find((message) => message.role === "assistant")?.content;
+}
+function getToolResult(payload: Record<string, unknown>) {
+  const result = wireMessages(payload)
+    .find((message) => message.role === "user")
+    ?.content.find((block) => block.type === "tool_result");
+  if (!result) {
+    throw new Error("Expected an Anthropic tool result");
+  }
+  return result;
+}
+
+type PayloadCaptureOptions = {
+  injectPayload?: Record<string, unknown>;
+  stopBeforeNetwork?: boolean;
+};
+type SimpleAnthropicTestOptions = PayloadCaptureOptions &
+  Omit<NonNullable<Parameters<typeof streamSimpleAnthropic>[2]>, "onPayload"> & {
+    mode?: "simple";
+  };
+type RawAnthropicTestOptions = PayloadCaptureOptions &
+  Omit<NonNullable<Parameters<typeof streamAnthropic>[2]>, "onPayload"> & { mode: "raw" };
+
+async function captureSimpleAnthropicPayload(
+  model: Partial<Model<"anthropic-messages">>,
+  options: SimpleAnthropicTestOptions | RawAnthropicTestOptions = {},
+  context: Context = { messages: [user("hello")] },
+) {
+  const { injectPayload, stopBeforeNetwork, mode, ...streamOptions } = options;
+  let capturedPayload: unknown;
+  const requestOptions = {
+    apiKey: "sk-ant-provider",
+    ...streamOptions,
+    onPayload: (payload: unknown) => {
+      capturedPayload = injectPayload
+        ? { ...(payload as Record<string, unknown>), ...injectPayload }
+        : payload;
+      if (stopBeforeNetwork) {
+        throw new Error("stop before network");
+      }
+      return capturedPayload;
+    },
+  };
+  const resolvedModel = makeAnthropicModel(model);
+  const stream =
+    mode === "raw"
+      ? streamAnthropic(resolvedModel, context, requestOptions)
+      : streamSimpleAnthropic(resolvedModel, context, requestOptions);
+  const result = await stream.result();
+  return { payload: capturedPayload as Record<string, unknown>, result };
 }
 
 describe("Anthropic provider", () => {
   beforeEach(() => {
     anthropicMockState.configs = [];
+    anthropicMockState.requestOptions = [];
   });
 
   afterEach(() => {
     configureAiTransportHost({});
   });
 
-  it("keeps Cloudflare AI Gateway upstream provider auth on the Anthropic API key", async () => {
-    // Prove the Cloudflare client receives the host-built model fetch.
-    const hostFetch: typeof fetch = async () => new Response(null, { status: 500 });
-    configureAiTransportHost({ buildModelFetch: () => hostFetch });
-    const model = makeAnthropicModel({
-      provider: "cloudflare-ai-gateway",
-      baseUrl: "https://gateway.ai.cloudflare.com/v1/account/gateway/anthropic/v1/messages",
-      headers: {
-        "cf-aig-authorization": "Bearer gateway-token",
-      },
-    });
-    const context = {
-      messages: [{ role: "user", content: "hello", timestamp: 1 }],
-    } satisfies Context;
-
-    streamAnthropic(model, context, {
+  it.each([false, true])("keeps auth with host fetch=%s", async (managedFetch) => {
+    const hostFetch = vi.fn<typeof fetch>(async () => new Response(null, { status: 500 }));
+    configureAiTransportHost({ buildModelFetch: () => (managedFetch ? hostFetch : undefined) });
+    await streamAnthropic(
+      makeAnthropicModel({
+        provider: "cloudflare-ai-gateway",
+        baseUrl: "https://gateway.ai.cloudflare.com/v1/account/gateway/anthropic/v1/messages",
+        headers: { "cf-aig-authorization": "Bearer gateway-token" },
+      }),
+      conversation(user("hello", 1)),
+      { apiKey: "sk-ant-provider" },
+    ).result();
+    expect(anthropicMockState.configs).toHaveLength(1);
+    expect(anthropicMockState.configs[0]).toMatchObject({
       apiKey: "sk-ant-provider",
+      authToken: null,
+      fetch: managedFetch ? expect.any(Function) : undefined,
+      defaultHeaders: { "cf-aig-authorization": "Bearer gateway-token" },
     });
-
-    await vi.waitFor(() => expect(anthropicMockState.configs).toHaveLength(1));
-    const config = anthropicMockState.configs[0] as {
-      apiKey?: string | null;
-      authToken?: string | null;
-      defaultHeaders?: Record<string, string | null>;
-      fetch?: unknown;
-    };
-
-    expect(config.apiKey).toBe("sk-ant-provider");
-    expect(config.authToken).toBeNull();
-    expect(config.defaultHeaders?.["x-api-key"]).toBeUndefined();
-    expect(config.defaultHeaders?.["cf-aig-authorization"]).toBe("Bearer gateway-token");
-    expect(config.fetch).toBe(hostFetch);
+    expect(anthropicMockState.configs[0]).not.toHaveProperty("defaultHeaders.x-api-key");
+    const input = "https://provider.invalid";
+    const init = { method: "POST", body: '{"text":"🦞"}' };
+    if (managedFetch) {
+      await anthropicMockState.configs[0]?.fetch?.(input, init);
+      expect(hostFetch).toHaveBeenCalledWith(input, init);
+    }
   });
-
-  it("uses bearer auth for Microsoft Foundry Anthropic requests", async () => {
-    const model = makeAnthropicModel({
-      provider: "microsoft-foundry",
-      baseUrl: "https://example.services.ai.azure.com/anthropic",
-      authHeader: true,
-      headers: {
-        "api-key": "stale-foundry-key",
-        "x-api-key": "stale-resource-key",
-      },
+  it("keeps sentinel-backed Foundry headers on bearer routing", async () => {
+    const sentinel = "oc-sent-v2.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.end";
+    configureAiTransportHost({
+      buildModelFetch: () => async () => new Response(null, { status: 500 }),
+      resolveSecretSentinel: (value) => value.replaceAll(sentinel, "Bearer entra-access-token"),
     });
-    const context = {
-      messages: [{ role: "user", content: "hello", timestamp: 1 }],
-    } satisfies Context;
-
-    streamAnthropic(model, context, {
-      apiKey: "entra-access-token",
-    });
-
-    await vi.waitFor(() => expect(anthropicMockState.configs).toHaveLength(1));
-    const config = anthropicMockState.configs[0] as {
-      apiKey?: string | null;
-      authToken?: string | null;
-      defaultHeaders?: Record<string, string | null>;
-    };
-
-    expect(config.apiKey).toBeNull();
-    expect(config.authToken).toBe("entra-access-token");
-    expect(config.defaultHeaders?.Authorization).toBeUndefined();
-    expect(config.defaultHeaders?.["api-key"]).toBeUndefined();
-    expect(config.defaultHeaders?.["x-api-key"]).toBeUndefined();
-  });
-
-  it("keeps Microsoft Foundry API-key profiles on Anthropic API key auth", async () => {
-    const model = makeAnthropicModel({
-      provider: "microsoft-foundry",
-      baseUrl: "https://example.services.ai.azure.com/anthropic",
-      headers: { "api-key": "foundry-resource-key" },
-    });
-    const context = {
-      messages: [{ role: "user", content: "hello", timestamp: 1 }],
-    } satisfies Context;
-
-    streamAnthropic(model, context, {
-      apiKey: "foundry-resource-key",
-    });
-
-    await vi.waitFor(() => expect(anthropicMockState.configs).toHaveLength(1));
-    const config = anthropicMockState.configs[0] as {
-      apiKey?: string | null;
-      authToken?: string | null;
-    };
-
-    expect(config.apiKey).toBe("foundry-resource-key");
-    expect(config.authToken).toBeNull();
-  });
-
-  it("keeps aggregate cache billing buckets out of the context total", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_usage",
-                    model: "claude-fable-5",
-                    usage: {
-                      input_tokens: 12,
-                      output_tokens: 0,
-                      cache_read_input_tokens: 120_000,
-                      cache_creation_input_tokens: null,
-                    },
-                  },
-                },
-                {
-                  type: "content_block_start",
-                  index: 0,
-                  content_block: { type: "text", text: "" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 0,
-                  delta: { type: "text_delta", text: "Done." },
-                },
-                { type: "content_block_stop", index: 0 },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: {
-                    input_tokens: 12,
-                    output_tokens: 15_104,
-                    cache_read_input_tokens: 819_661,
-                    cache_creation_input_tokens: 93_130,
-                    iterations: [
-                      {
-                        type: "compaction",
-                        input_tokens: 12,
-                        output_tokens: 1_000,
-                        cache_read_input_tokens: 819_661,
-                        cache_creation_input_tokens: 93_130,
-                      },
-                      {
-                        type: "message",
-                        input_tokens: 12,
-                        output_tokens: 15_104,
-                        cache_read_input_tokens: 148_862,
-                        cache_creation_input_tokens: 0,
-                      },
-                    ],
-                  },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const result = await streamAnthropic(
-      makeAnthropicModel({ id: "claude-fable-5", name: "Claude Fable 5" }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
+    await streamAnthropic(
+      makeAnthropicModel({
+        provider: "microsoft-foundry",
+        baseUrl: "https://example.services.ai.azure.com/anthropic",
+        headers: { Authorization: sentinel },
+      }),
+      conversation(user("hello", 1)),
+      { apiKey: sentinel },
     ).result();
+    expect(anthropicMockState.configs).toHaveLength(1);
+    expect(anthropicMockState.configs[0]).toMatchObject({ apiKey: null, authToken: sentinel });
+  });
 
-    expect(result.usage).toMatchObject({
-      input: 12,
-      output: 15_104,
-      cacheRead: 819_661,
-      cacheWrite: 93_130,
-      contextUsage: {
+  it("sends the OpenCode session header with long cache retention", async () => {
+    streamAnthropic(
+      makeAnthropicModel({ baseUrl: "https://opencode.ai/zen/go" }),
+      conversation(user("hello", 1)),
+      { apiKey: "sk-ant-provider", sessionId: "session-123", cacheRetention: "long" },
+    );
+    await vi.waitFor(() => expect(anthropicMockState.configs).toHaveLength(1));
+    const config = anthropicMockState.configs[0] as {
+      defaultHeaders?: Record<string, string | null>;
+    };
+    expect(
+      Object.fromEntries(
+        Object.entries(config.defaultHeaders ?? {}).filter(
+          ([key]) => key.startsWith("x-") || key === "session_id",
+        ),
+      ),
+    ).toEqual({ "x-opencode-session": "session-123" });
+  });
+
+  it.each(anthropicTerminalFallbackCases)("terminal fallback: $name", async (testCase) => {
+    const client = createAnthropicSseClient(createAnthropicTerminalFallbackEvents(testCase));
+    const result = await startStream(client, anthropicTerminalFallbackRequestedModel).result();
+    const fallback = testCase.fallback;
+    const failed = Boolean(testCase.failure);
+
+    expect(result.model).toBe("claude-fable-5");
+    expect(result.stopReason).toBe(failed ? "error" : "toolUse");
+    expect(result.responseModel).toBe(testCase.unknown ? "claude-future-9" : "claude-opus-4-8");
+    expect
+      .soft(result.diagnostics?.filter(({ type }) => type === "provider_fallback") ?? [])
+      .toEqual(
+        fallback
+          ? [
+              expect.objectContaining({
+                details: {
+                  provider: "anthropic",
+                  fromModel: "claude-fable-5",
+                  toModel: testCase.model,
+                },
+              }),
+            ]
+          : [],
+      );
+    if (failed) {
+      expect(result.errorMessage).toContain(
+        testCase.failure === "incomplete" ? "before message_stop" : "synthetic stream failure",
+      );
+      expect(result.usage.cost.total).toBeCloseTo(0.000552, 10);
+      return;
+    }
+    expect(result.content.map(({ type }) => type)).toEqual(["thinking", "text", "toolCall"]);
+    expect(result.usage).toMatchObject({ input: 5, output: 9, cacheRead: 2, cacheWrite: 4 });
+    expect(result.usage.cost.total).toBeCloseTo(
+      fallback && !testCase.unknown ? 0.000276 : 0.000552,
+      10,
+    );
+    expect(result.usage.cost).not.toHaveProperty("totalOrigin");
+  });
+
+  it.each([20, 25])(
+    "keeps split Anthropic iteration counters across nulls through output %i",
+    async (output) => {
+      const client = createAnthropicSseClient([
+        messageStart(wireUsage(50, 0, 6000, 0), "claude-fable-5"),
+        messageDelta({}, { output_tokens: 8, iterations: [wireUsage(50, 8, 6000, 0)] }),
+        messageDelta(
+          {},
+          {
+            input_tokens: null,
+            cache_read_input_tokens: null,
+            cache_creation_input_tokens: null,
+            output_tokens: 20,
+          },
+        ),
+        messageDelta({}, { output_tokens: 20 }),
+        ...messageEnd({ output_tokens: output }),
+      ]);
+      const result = await startStream(client, {
+        id: "claude-fable-5",
+        name: "Claude Fable 5",
+      }).result();
+      expect(result.usage).toMatchObject({
+        input: 50,
+        output,
+        cacheRead: 6000,
+        cacheWrite: 0,
+        totalTokens: 6050 + output,
+        contextUsage: { state: "available", promptTokens: 6050, totalTokens: 6050 + output },
+      });
+    },
+  );
+
+  it.each([
+    {
+      name: "advances matching single-iteration context with terminal output",
+      initial: { ...wireUsage(50, 8, 6000, 0), iterations: [wireUsage(50, 8, 6000, 0)] },
+      final: { output_tokens: 20 },
+      expectedUsage: { output: 20, totalTokens: 6070 },
+      contextUsage: { state: "available", promptTokens: 6050, totalTokens: 6070 },
+    },
+    {
+      name: "keeps final context unavailable for a malformed final iteration",
+      initial: wireUsage(12, 0, 120_000, 0),
+      final: {
+        ...wireUsage(12, 15_104, 819_661, 93_130),
+        iterations: [
+          { type: "message", ...wireUsage(12, 15_104, 148_862, 0), input_tokens: "malformed" },
+        ],
+      },
+      expectedUsage: { totalTokens: 927_907 },
+      contextUsage: { state: "unavailable" },
+    },
+    {
+      name: "settles complete final usage after zero message-start placeholders",
+      initial: wireUsage(0, 0, 0, 0),
+      final: wireUsage(12, 15_104, 148_862, 0),
+      expectedUsage: { totalTokens: 163_978 },
+      contextUsage: { state: "available", promptTokens: 148_874, totalTokens: 163_978 },
+    },
+    {
+      name: "preserves valid initial billing buckets when a sibling is malformed",
+      initial: { ...wireUsage(12, 0, 0, 500), cache_read_input_tokens: "malformed" },
+      final: { input_tokens: 12, output_tokens: 15_104, cache_creation_input_tokens: null },
+      expectedUsage: {
+        input: 12,
+        output: 15_104,
+        cacheRead: 0,
+        cacheWrite: 500,
+        totalTokens: 15_616,
+      },
+      contextUsage: { state: "unavailable" },
+    },
+  ])("$name", async ({ initial, final, expectedUsage, contextUsage }) => {
+    const client = createAnthropicSseClient([
+      messageStart(initial, "claude-fable-5"),
+      ...messageEnd(final),
+    ]);
+    const result = await startStream(client, {
+      id: "claude-fable-5",
+      name: "Claude Fable 5",
+    }).result();
+    expect(result.usage).toMatchObject(expectedUsage);
+    expect(result.usage.contextUsage).toEqual(contextUsage);
+  });
+
+  it.each([1_000_000, null])(
+    "prices reported 1-hour cache writes at twice the input rate with aggregate %s",
+    async (aggregate) => {
+      const client = createAnthropicSseClient([
+        messageStart(
+          {
+            ...wireUsage(100, 0, 0, aggregate),
+            cache_creation: {
+              ephemeral_5m_input_tokens: 600_000,
+              ephemeral_1h_input_tokens: 400_000,
+            },
+          },
+          "claude-sonnet-4-6",
+        ),
+        ...messageEnd({ output_tokens: 5 }),
+      ]);
+
+      const result = await startStream(client, {
+        cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+      }).result();
+
+      expect(result.usage).toMatchObject({
+        cacheWrite: 1_000_000,
+        cacheWrite1h: 400_000,
+        cacheWrite5m: 600_000,
+      });
+      expect(result.usage.contextUsage).toEqual({
         state: "available",
-        promptTokens: 148_874,
-        totalTokens: 163_978,
-      },
-      totalTokens: 927_907,
-    });
+        promptTokens: 1_000_100,
+        totalTokens: 1_000_105,
+      });
+      expect(result.usage.cost.cacheWrite).toBeCloseTo(7.75, 10);
+    },
+  );
+
+  it("pins Anthropic SDK retries to zero", async () => {
+    const model = makeAnthropicModel();
+    await streamAnthropic(model, conversation(user("hello"))).result();
+
+    expect(anthropicMockState.requestOptions).toEqual([expect.objectContaining({ maxRetries: 0 })]);
+    expect(anthropicMockState.configs.at(-1)).toMatchObject({ maxRetries: 0 });
   });
 
-  it("does not fall back to aggregate usage when the final iteration is malformed", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_invalid_iteration",
-                    model: "claude-fable-5",
-                    usage: {
-                      input_tokens: 12,
-                      output_tokens: 0,
-                      cache_read_input_tokens: 120_000,
-                      cache_creation_input_tokens: 0,
-                    },
-                  },
-                },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: {
-                    input_tokens: 12,
-                    output_tokens: 15_104,
-                    cache_read_input_tokens: 819_661,
-                    cache_creation_input_tokens: 93_130,
-                    iterations: [
-                      {
-                        type: "message",
-                        input_tokens: "malformed",
-                        output_tokens: 15_104,
-                        cache_read_input_tokens: 148_862,
-                        cache_creation_input_tokens: 0,
-                      },
-                    ],
-                  },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const result = await streamAnthropic(
-      makeAnthropicModel({ id: "claude-fable-5", name: "Claude Fable 5" }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    ).result();
-
-    expect(result.usage.totalTokens).toBe(927_907);
-    expect(result.usage.contextUsage).toEqual({ state: "unavailable" });
-  });
-
-  it("uses complete final usage when message-start prompt buckets are zero placeholders", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_zero_start",
-                    model: "claude-fable-5",
-                    usage: {
-                      input_tokens: 0,
-                      output_tokens: 0,
-                      cache_read_input_tokens: 0,
-                      cache_creation_input_tokens: 0,
-                    },
-                  },
-                },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: {
-                    input_tokens: 12,
-                    output_tokens: 15_104,
-                    cache_read_input_tokens: 148_862,
-                    cache_creation_input_tokens: 0,
-                  },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const result = await streamAnthropic(
-      makeAnthropicModel({ id: "claude-fable-5", name: "Claude Fable 5" }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    ).result();
-
-    expect(result.usage.contextUsage).toEqual({
-      state: "available",
-      promptTokens: 148_874,
-      totalTokens: 163_978,
-    });
-  });
-
-  it("does not treat zero start placeholders as complete final prompt usage", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_zero_start_partial_delta",
-                    model: "claude-fable-5",
-                    usage: {
-                      input_tokens: 0,
-                      output_tokens: 0,
-                      cache_read_input_tokens: 0,
-                      cache_creation_input_tokens: 0,
-                    },
-                  },
-                },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: { output_tokens: 15_104 },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const result = await streamAnthropic(
-      makeAnthropicModel({ id: "claude-fable-5", name: "Claude Fable 5" }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    ).result();
-
-    expect(result.usage.contextUsage).toEqual({ state: "unavailable" });
-  });
-
-  it("uses accumulated prompt buckets when the final usage update is partial", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_partial_final_usage",
-                    model: "claude-sonnet-4-6",
-                    usage: {
-                      input_tokens: 12,
-                      output_tokens: 0,
-                      cache_read_input_tokens: 120_000,
-                      cache_creation_input_tokens: 500,
-                    },
-                  },
-                },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: {
-                    input_tokens: 12,
-                    output_tokens: 15_104,
-                    cache_read_input_tokens: 148_862,
-                    cache_creation_input_tokens: null,
-                  },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const result = await streamAnthropic(
-      makeAnthropicModel(),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    ).result();
-
-    expect(result.usage.contextUsage).toEqual({
-      state: "available",
-      promptTokens: 149_374,
-      totalTokens: 164_478,
-    });
-  });
-
-  it("preserves valid message-start billing buckets when a sibling is malformed", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_malformed_usage",
-                    model: "claude-sonnet-4-6",
-                    usage: {
-                      input_tokens: 12,
-                      output_tokens: 0,
-                      cache_read_input_tokens: "malformed",
-                      cache_creation_input_tokens: 500,
-                    },
-                  },
-                },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: {
-                    input_tokens: 12,
-                    output_tokens: 15_104,
-                    cache_creation_input_tokens: null,
-                  },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const result = await streamAnthropic(
-      makeAnthropicModel(),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    ).result();
-
-    expect(result.usage).toMatchObject({
-      input: 12,
-      output: 15_104,
-      cacheRead: 0,
-      cacheWrite: 500,
-      totalTokens: 15_616,
-    });
-    expect(result.usage.contextUsage).toEqual({ state: "unavailable" });
-  });
+  it.each([
+    { allowEmptySignature: undefined, expectedType: "text", expectedSignature: undefined },
+    { allowEmptySignature: true, expectedType: "thinking", expectedSignature: "" },
+  ])(
+    "replays empty thinking signatures as $expectedType",
+    async ({ allowEmptySignature, expectedType, expectedSignature }) => {
+      const { payload } = await captureSimpleAnthropicPayload(
+        allowEmptySignature === undefined ? {} : { compat: { allowEmptySignature } },
+        { mode: "raw", thinkingEnabled: true },
+        conversation(
+          user("first"),
+          makeAnthropicAssistantMessage([thinking("private analysis", " ")]),
+          user("second"),
+        ),
+      );
+      const [block] = assistantContent(payload) ?? [];
+      expect(block).toMatchObject({ type: expectedType });
+      expect(block?.signature).toBe(expectedSignature);
+    },
+  );
 
   it("preserves provider-signed Anthropic thinking and drops reasoning_content placeholders", async () => {
     const highSurrogate = String.fromCharCode(0xd83d);
     const signedThinking = `keep${highSurrogate}signed`;
-    let capturedPayload: unknown;
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_1",
-                    model: "claude-fable-5",
-                    usage: { input_tokens: 1, output_tokens: 0 },
-                  },
-                },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: { input_tokens: 1, output_tokens: 1 },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const stream = streamAnthropic(
-      makeAnthropicModel({
-        id: "claude-fable-5",
-        name: "Claude Fable 5",
-      }),
-      {
-        messages: [
-          { role: "user", content: "hello", timestamp: 0 },
-          {
-            role: "assistant",
-            provider: "anthropic",
-            api: "anthropic-messages",
-            model: "claude-fable-5",
-            stopReason: "stop",
-            timestamp: 0,
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 0,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            content: [
-              {
-                type: "thinking",
-                thinking: signedThinking,
-                thinkingSignature: "sig_1",
-              },
-              {
-                type: "thinking",
-                thinking: "",
-                thinkingSignature: "sig_omitted",
-              },
-              {
-                type: "thinking",
-                thinking: `sanitize${highSurrogate}synthetic`,
-                thinkingSignature: "reasoning_content",
-              },
-            ],
-          },
-          { role: "user", content: "again", timestamp: 0 },
-        ],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        client: client as never,
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
-      },
+    const { payload } = await captureSimpleAnthropicPayload(
+      { id: "claude-fable-5" },
+      { mode: "raw", stopBeforeNetwork: true },
+      conversation(
+        user("hello"),
+        makeAnthropicAssistantMessage(
+          [
+            thinking(signedThinking, "sig_1"),
+            thinking("", "sig_omitted"),
+            thinking(`sanitize${highSurrogate}synthetic`, "reasoning_content"),
+          ],
+          { model: "claude-fable-5" },
+        ),
+        user("again"),
+      ),
     );
-
-    const result = await stream.result();
-
-    const payload = capturedPayload as { messages: Array<{ role: string; content: unknown[] }> };
-    const assistantMessage = payload.messages.find((message) => message.role === "assistant");
-    expect(JSON.stringify(assistantMessage?.content)).not.toContain("reasoning_content");
-    expect(assistantMessage?.content).toEqual([
+    expect(JSON.stringify(assistantContent(payload))).not.toContain("reasoning_content");
+    expect(assistantContent(payload)).toEqual([
       {
         type: "thinking",
         thinking: signedThinking,
@@ -582,284 +526,118 @@ describe("Anthropic provider", () => {
         signature: "sig_omitted",
       },
     ]);
-    expect(result.responseModel).toBe("claude-fable-5");
   });
 
-  it.each([
-    {
-      label: "omitted",
-      thinkingEnabled: undefined,
-      expectedThinking: undefined,
-      visibleText: undefined,
-      expectedContent: [{ type: "text", text: "[assistant reasoning omitted]" }],
-    },
-    {
-      label: "explicitly disabled",
-      thinkingEnabled: false,
-      expectedThinking: { type: "disabled" },
-      visibleText: "Visible answer.",
-      expectedContent: [{ type: "text", text: "Visible answer." }],
-    },
-  ])(
-    "omits completed-turn thinking when thinking is $label",
-    async ({ thinkingEnabled, expectedThinking, visibleText, expectedContent }) => {
-      let capturedPayload: unknown;
-      const stream = streamAnthropic(
-        makeAnthropicModel(),
-        {
-          messages: [
-            { role: "user", content: "hello", timestamp: 0 },
-            {
-              role: "assistant",
-              provider: "anthropic",
-              api: "anthropic-messages",
-              model: "claude-sonnet-4-6",
-              stopReason: "stop",
-              timestamp: 0,
-              usage: {
-                input: 0,
-                output: 0,
-                cacheRead: 0,
-                cacheWrite: 0,
-                totalTokens: 0,
-                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-              },
-              content: [
-                {
-                  type: "thinking",
-                  thinking: "private reasoning",
-                  thinkingSignature: "sig_1",
-                },
-                {
-                  type: "thinking",
-                  thinking: "[Reasoning redacted]",
-                  thinkingSignature: "opaque_1",
-                  redacted: true,
-                },
-                ...(visibleText ? [{ type: "text" as const, text: visibleText }] : []),
-              ],
-            },
-            { role: "user", content: "again", timestamp: 0 },
-          ],
-        },
-        {
-          apiKey: "sk-ant-provider",
-          thinkingEnabled,
-          onPayload: (payload) => {
-            capturedPayload = payload;
-            throw new Error("stop before network");
-          },
-        },
-      );
+  it("resolves explicit output requests without a model output limit", async () => {
+    const model = makeAnthropicModel({
+      id: "claude-opus-4-5",
+      name: "Claude Opus 4.5",
+      contextWindow: 4_000,
+      maxTokens: undefined,
+    });
+    const { payload: capturedPayload } = await captureSimpleAnthropicPayload(model, {
+      apiKey: "test-api-key",
+      maxTokens: 5_000,
+      reasoning: "off",
+      stopBeforeNetwork: true,
+    });
 
-      await stream.result();
+    expect(capturedPayload.max_tokens).toBe(5_000);
+  });
 
-      const payload = capturedPayload as {
-        messages: Array<{ role: string; content: unknown[] }>;
-        thinking?: unknown;
-      };
-      expect(payload.thinking).toEqual(expectedThinking);
-      expect(payload.messages.find((message) => message.role === "assistant")?.content).toEqual(
-        expectedContent,
-      );
-    },
-  );
+  it("restores the caller output cap when thinking cannot fit the model limit", async () => {
+    const model = makeAnthropicModel({
+      id: "claude-haiku-4-5",
+      name: "Claude Haiku 4.5",
+      contextWindow: 4_000,
+      maxTokens: 500,
+    });
+    const { payload: capturedPayload } = await captureSimpleAnthropicPayload(model, {
+      apiKey: "test-api-key",
+      maxTokens: 32,
+      reasoning: "low",
+      stopBeforeNetwork: true,
+    });
 
-  it("preserves signed thinking for an active tool turn when new thinking is disabled", async () => {
-    let capturedPayload: unknown;
-    const stream = streamAnthropic(
-      makeAnthropicModel(),
-      {
-        messages: [
-          { role: "user", content: "look it up", timestamp: 0 },
-          {
-            role: "assistant",
-            provider: "anthropic",
-            api: "anthropic-messages",
-            model: "claude-sonnet-4-6",
-            stopReason: "toolUse",
-            timestamp: 0,
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 0,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            content: [
-              {
-                type: "thinking",
-                thinking: "call lookup",
-                thinkingSignature: "sig_tool",
-              },
-              { type: "toolCall", id: "call_1", name: "lookup", arguments: {} },
-            ],
-          },
-          {
-            role: "toolResult",
-            toolCallId: "call_1",
-            toolName: "lookup",
-            content: [{ type: "text", text: "42" }],
-            isError: false,
-            timestamp: 0,
-          },
-        ],
+    expect(capturedPayload.max_tokens).toBe(32);
+    expect(capturedPayload.thinking).toEqual({ type: "disabled" });
+  });
+
+  it("keeps non-vision image downgrade behavior without invoking normalization", async () => {
+    configureAiTransportHost({
+      normalizeAnthropicInlineContentBlocks: async () => {
+        throw new Error("non-vision images should be downgraded before normalization");
       },
-      {
-        apiKey: "sk-ant-provider",
-        thinkingEnabled: false,
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
+    });
+    const { payload: capturedPayload, result } = await captureSimpleAnthropicPayload(
+      { input: ["text"] },
+      { mode: "raw", apiKey: "test-api-key", stopBeforeNetwork: true },
+      conversation(
+        user([
+          { type: "text", text: "look" },
+          { type: "image", mimeType: "image/heic", data: "not-base64" },
+        ]),
+      ),
     );
 
-    await stream.result();
-
-    const payload = capturedPayload as {
-      messages: Array<{ role: string; content: unknown[] }>;
-    };
-    expect(payload.messages.find((message) => message.role === "assistant")?.content).toEqual([
-      { type: "thinking", thinking: "call lookup", signature: "sig_tool" },
-      { type: "tool_use", id: "call_1", name: "lookup", input: {} },
+    expect(result.stopReason).toBe("error");
+    const [userMessage] = (capturedPayload as { messages: [Record<string, unknown>] }).messages;
+    expect(userMessage.content).toMatchObject([
+      { type: "text", text: "look" },
+      { type: "text", text: "(image omitted: model does not support images)" },
     ]);
   });
 
-  it("preserves mixed text and image tool-result order", async () => {
-    let capturedPayload: unknown;
-    const imageData = Buffer.from("image").toString("base64");
-    const stream = streamAnthropic(
-      makeAnthropicModel({ input: ["text", "image"] }),
-      {
-        messages: [
-          {
-            role: "assistant",
-            provider: "anthropic",
-            api: "anthropic-messages",
-            model: "claude-sonnet-4-6",
-            stopReason: "toolUse",
-            timestamp: 0,
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 0,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            content: [{ type: "toolCall", id: "call_1", name: "lookup", arguments: {} }],
-          },
-          {
-            role: "toolResult",
-            toolCallId: "call_1",
-            toolName: "lookup",
-            content: [
-              { type: "text", text: "before image" },
-              { type: "image", data: imageData, mimeType: "image/png" },
-              {
-                type: "resource" as const,
-                resource: { uri: "https://example.com/data.json", text: '{"key":"value"}' },
-              },
-              { type: "text", text: "after image" },
-            ],
-            isError: false,
-            timestamp: 0,
-          },
-        ],
-      } as unknown as Context,
-      {
-        apiKey: "sk-ant-provider",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
+  it("does not emit Anthropic image blocks or placeholders for payload-less tool media", async () => {
+    const { payload: capturedPayload } = await captureSimpleAnthropicPayload(
+      { input: ["text", "image"] },
+      { mode: "raw", apiKey: "fixture", stopBeforeNetwork: true },
+      toolContext([{ type: "image", data: "", mimeType: "image/png" }], false),
     );
 
-    await stream.result();
-
-    const payload = capturedPayload as {
-      messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
-    };
-    const userMessage = payload.messages.find((message) => message.role === "user");
-    const toolResult = userMessage?.content.find((entry) => entry.type === "tool_result") as {
-      content: unknown[];
-    };
-
-    expect(toolResult.content).toEqual([
-      { type: "text", text: "before image" },
-      {
-        type: "image",
-        source: {
-          type: "base64",
-          media_type: "image/png",
-          data: imageData,
-        },
-      },
-      { type: "text", text: expect.stringContaining('{"type":"resource"') },
-      { type: "text", text: "after image" },
-    ]);
+    const toolResult = getToolResult(capturedPayload);
+    expect(toolResult?.content).toBe("");
+    expect(JSON.stringify(toolResult)).not.toContain('"source"');
+    expect(JSON.stringify(toolResult)).not.toContain("see attached image");
   });
 
-  it.each([
-    ["anthropic", "sk-ant-provider"],
-    ["anthropic-vertex", "vertex-token"],
-  ])("surfaces structured Anthropic streaming refusals for %s", async (provider, apiKey) => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: { id: "msg_refusal", usage: { input_tokens: 3, output_tokens: 0 } },
-                },
-                {
-                  type: "content_block_start",
-                  index: 0,
-                  content_block: { type: "text", text: "" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 0,
-                  delta: { type: "text_delta", text: "discard this partial output" },
-                },
-                { type: "content_block_stop", index: 0 },
-                {
-                  type: "message_delta",
-                  delta: {
-                    stop_reason: "refusal",
-                    stop_details: {
-                      type: "refusal",
-                      category: "cyber",
-                      explanation: "This request is not allowed.",
-                    },
-                  },
-                  usage: { input_tokens: 3, output_tokens: 2 },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const stream = streamAnthropic(
-      makeAnthropicModel({
-        id: "claude-fable-5",
-        name: "Claude Fable 5",
-        provider,
-      }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey, client: client as never },
+  it("replaces invalid-surrogate-only error tool results with non-empty content", async () => {
+    const { payload: capturedPayload } = await captureSimpleAnthropicPayload(
+      { provider: "github-copilot" },
+      { mode: "raw", apiKey: "copilot-token", stopBeforeNetwork: true },
+      toolContext([{ type: "text", text: String.fromCharCode(0xd83d) }], true, "github-copilot"),
     );
-    const eventTypes: string[] = [];
-    for await (const event of stream) {
-      eventTypes.push(event.type);
-    }
+
+    expect(getToolResult(capturedPayload)).toMatchObject({
+      content: "[tool error with no output]",
+      is_error: true,
+    });
+  });
+
+  it("surfaces structured Mythos streaming refusals for Anthropic Vertex", async () => {
+    const client = createAnthropicSseClient([
+      messageStart({ input_tokens: 3, output_tokens: 0 }),
+      ...textBlock(0, "discard this partial output"),
+      messageDelta(
+        {
+          stop_reason: "refusal",
+          stop_details: {
+            type: "refusal",
+            category: "cyber",
+            explanation: "This request is not allowed.",
+          },
+        },
+        { input_tokens: 3, output_tokens: 2 },
+      ),
+      { type: "message_stop" },
+    ]);
+
+    const stream = startStream(client, {
+      id: "claude-mythos-5",
+      name: "Claude Mythos 5",
+      provider: "anthropic-vertex",
+    });
+    const eventTypes = await collectEventTypes(stream);
     const result = await stream.result();
 
     expect(eventTypes).toEqual(["error"]);
@@ -873,7 +651,7 @@ describe("Anthropic provider", () => {
       expect.objectContaining({
         type: "provider_refusal",
         details: {
-          provider,
+          provider: "anthropic-vertex",
           category: "cyber",
           explanation: "This request is not allowed.",
         },
@@ -881,297 +659,78 @@ describe("Anthropic provider", () => {
     ]);
   });
 
-  it("sends server-side fallback params for direct Fable API-key requests", async () => {
-    let capturedPayload: unknown;
-    const stream = streamAnthropic(
-      makeAnthropicModel({ id: "claude-fable-5", name: "Claude Fable 5" }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      {
-        apiKey: "sk-ant-provider",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
-    );
-    await stream.result();
-
-    expect((capturedPayload as { fallbacks?: unknown }).fallbacks).toEqual([
-      { model: "claude-opus-4-8" },
-    ]);
-    await vi.waitFor(() => expect(anthropicMockState.configs).toHaveLength(1));
-    const config = anthropicMockState.configs[0] as {
-      defaultHeaders?: Record<string, string>;
-    };
-    expect(config.defaultHeaders?.["anthropic-beta"]).toContain("server-side-fallback-2026-06-01");
-  });
-
   it.each([
-    { label: "OAuth tokens", overrides: {}, apiKey: "sk-ant-oat01-token" },
+    { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
     {
-      label: "custom proxy endpoints",
-      overrides: { baseUrl: "https://proxy.example.com/v1" },
-      apiKey: "sk-ant-provider",
+      id: "claude-opus-5-5",
+      name: "Opus 5.5 with model betas",
+      headers: { "Anthropic-Beta": "files-api-2025-04-14" },
+      customBeta: true,
     },
-    {
-      label: "Anthropic Vertex models",
-      overrides: { provider: "anthropic-vertex" },
-      apiKey: "vertex-token",
+  ])(
+    "sends default server-side fallback params for direct $name API-key requests",
+    async ({ customBeta, ...model }) => {
+      const { payload: capturedPayload } = await captureSimpleAnthropicPayload(model, {
+        mode: "raw",
+      });
+
+      expect((capturedPayload as { fallbacks?: unknown }).fallbacks).toBe("default");
+      const requestOptions = anthropicMockState.requestOptions[0] as {
+        headers?: Record<string, string>;
+      };
+      const betas = requestOptions.headers?.["anthropic-beta"]?.split(",");
+      expect(betas).toContain("server-side-fallback-2026-07-01");
+      if (customBeta) {
+        expect(betas).toContain("files-api-2025-04-14");
+      }
     },
-    {
-      label: "non-Fable models",
-      overrides: { id: "claude-opus-4-8", name: "Claude Opus 4.8" },
-      apiKey: "sk-ant-provider",
-    },
-  ])("omits server-side fallback params for $label", async ({ overrides, apiKey }) => {
-    let capturedPayload: unknown;
-    const stream = streamAnthropic(
-      makeAnthropicModel({ id: "claude-fable-5", name: "Claude Fable 5", ...overrides }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      {
-        apiKey,
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
-    );
-    await stream.result();
+  );
 
-    expect((capturedPayload as { fallbacks?: unknown }).fallbacks).toBeUndefined();
-  });
-
-  it("rebuilds Fable output at a mid-stream server-side fallback boundary", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_fallback",
-                    model: "claude-fable-5",
-                    usage: { input_tokens: 5, output_tokens: 0 },
-                  },
-                },
-                {
-                  type: "content_block_start",
-                  index: 0,
-                  content_block: { type: "thinking", thinking: "" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 0,
-                  delta: { type: "thinking_delta", thinking: "pre-boundary reasoning" },
-                },
-                { type: "content_block_stop", index: 0 },
-                {
-                  type: "content_block_start",
-                  index: 1,
-                  content_block: { type: "text", text: "" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 1,
-                  delta: { type: "text_delta", text: "partial " },
-                },
-                { type: "content_block_stop", index: 1 },
-                {
-                  type: "content_block_start",
-                  index: 2,
-                  content_block: { type: "tool_use", id: "call_1", name: "lookup", input: {} },
-                },
-                { type: "content_block_stop", index: 2 },
-                {
-                  type: "content_block_start",
-                  index: 3,
-                  content_block: {
-                    type: "fallback",
-                    from: { model: "claude-fable-5" },
-                    to: { model: "claude-opus-4-8" },
-                  },
-                },
-                { type: "content_block_stop", index: 3 },
-                {
-                  type: "content_block_start",
-                  index: 4,
-                  content_block: { type: "text", text: "" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 4,
-                  delta: { type: "text_delta", text: "continued" },
-                },
-                { type: "content_block_stop", index: 4 },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: { input_tokens: 5, output_tokens: 9 },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const stream = streamAnthropic(
-      makeAnthropicModel({
-        id: "claude-fable-5",
-        name: "Claude Fable 5",
-        cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 },
+  it("withholds pre-fallback thinking and tool events until the replacement completes", async () => {
+    const client = createAnthropicSseClient([
+      messageStart({ input_tokens: 5, output_tokens: 0 }, "claude-fable-5"),
+      blockStart(0, { type: "thinking", thinking: "" }),
+      blockDelta(0, { type: "thinking_delta", thinking: "pre-boundary reasoning" }),
+      blockStop(0),
+      ...textBlock(1, "partial "),
+      blockStart(2, { type: "tool_use", id: "call_1", name: "lookup", input: {} }),
+      blockStop(2),
+      blockStart(3, {
+        type: "fallback",
+        from: { model: "claude-fable-5" },
+        to: { model: "claude-opus-4-8" },
       }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    );
-    const eventTypes: string[] = [];
-    for await (const event of stream) {
-      eventTypes.push(event.type);
-    }
-    const result = await stream.result();
+      blockStop(3),
+      ...textBlock(4, "continued"),
+      ...messageEnd({ input_tokens: 5, output_tokens: 9 }),
+    ]);
 
-    // Pre-boundary thinking/tool blocks must not replay or execute; text is
-    // the continuation prefix the fallback model built on.
+    const stream = startStream(client, {
+      id: "claude-fable-5",
+      name: "Claude Fable 5",
+      cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 },
+    });
+    const { eventTypes, result } = await consumeStream(stream);
+
     expect(result.stopReason).toBe("stop");
-    expect(result.content).toEqual([
-      { type: "text", text: "partial " },
-      { type: "text", text: "continued" },
-    ]);
-    expect(result.responseModel).toBe("claude-opus-4-8");
-    expect(result.diagnostics).toEqual([
-      expect.objectContaining({
-        type: "provider_fallback",
-        details: {
-          provider: "anthropic",
-          fromModel: "claude-fable-5",
-          toModel: "claude-opus-4-8",
-        },
-      }),
-    ]);
     expect(eventTypes).not.toContain("thinking_start");
     expect(eventTypes).not.toContain("toolcall_start");
     expect(eventTypes.filter((type) => type === "start")).toHaveLength(1);
-    // Fallback-served turns bill at the serving model's rates, not Fable's:
-    // 5 input tokens at $5/MTok plus 9 output tokens at $25/MTok.
-    expect(result.usage.cost.input).toBeCloseTo(0.000025, 10);
-    expect(result.usage.cost.output).toBeCloseTo(0.000225, 10);
-    expect(result.usage.cost.total).toBeCloseTo(0.00025, 10);
-  });
-
-  it("records a pre-output server-side fallback and keeps the continuation", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: {
-                    id: "msg_fallback",
-                    // Pre-output declines: message_start names the fallback model.
-                    model: "claude-opus-4-8",
-                    usage: { input_tokens: 5, output_tokens: 0 },
-                  },
-                },
-                {
-                  type: "content_block_start",
-                  index: 0,
-                  content_block: {
-                    type: "fallback",
-                    from: { model: "claude-fable-5" },
-                    to: { model: "claude-opus-4-8" },
-                  },
-                },
-                { type: "content_block_stop", index: 0 },
-                {
-                  type: "content_block_start",
-                  index: 1,
-                  content_block: { type: "text", text: "" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 1,
-                  delta: { type: "text_delta", text: "Hi!" },
-                },
-                { type: "content_block_stop", index: 1 },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: { input_tokens: 5, output_tokens: 2 },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
-
-    const stream = streamAnthropic(
-      makeAnthropicModel({ id: "claude-fable-5", name: "Claude Fable 5" }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    );
-    const result = await stream.result();
-
-    expect(result.stopReason).toBe("stop");
-    expect(result.content).toEqual([{ type: "text", text: "Hi!" }]);
-    expect(result.responseModel).toBe("claude-opus-4-8");
-    expect(result.diagnostics).toEqual([expect.objectContaining({ type: "provider_fallback" })]);
   });
 
   it("routes interleaved active content blocks by their event indexes", async () => {
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "message_start",
-                  message: { id: "msg_interleaved", usage: { input_tokens: 1, output_tokens: 0 } },
-                },
-                {
-                  type: "content_block_start",
-                  index: 0,
-                  content_block: { type: "text" },
-                },
-                {
-                  type: "content_block_start",
-                  index: 1,
-                  content_block: { type: "text" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 1,
-                  delta: { type: "text_delta", text: "second" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 0,
-                  delta: { type: "text_delta", text: "first" },
-                },
-                { type: "content_block_stop", index: 1 },
-                { type: "content_block_stop", index: 0 },
-                {
-                  type: "message_delta",
-                  delta: { stop_reason: "end_turn" },
-                  usage: { input_tokens: 1, output_tokens: 2 },
-                },
-                { type: "message_stop" },
-              ]),
-            ),
-        })),
-      },
-    };
+    const client = createAnthropicSseClient([
+      messageStart({ input_tokens: 1, output_tokens: 0 }),
+      blockStart(0, { type: "text" }),
+      blockStart(1, { type: "text" }),
+      blockDelta(1, { type: "text_delta", text: "second" }),
+      blockDelta(0, { type: "text_delta", text: "first" }),
+      blockStop(1),
+      blockStop(0),
+      ...messageEnd({ input_tokens: 1, output_tokens: 2 }),
+    ]);
 
-    const result = await streamAnthropic(
-      makeAnthropicModel(),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    ).result();
+    const result = await startStream(client).result();
 
     expect(result.content).toEqual([
       { type: "text", text: "first" },
@@ -1179,791 +738,245 @@ describe("Anthropic provider", () => {
     ]);
   });
 
-  it("discards buffered Fable output when the stream fails before terminal status", async () => {
+  it("uses a complete tool input seeded at block start when no deltas arrive", async () => {
+    const client = createAnthropicSseClient([
+      messageStart({ input_tokens: 1, output_tokens: 0 }),
+      blockStart(0, {
+        type: "tool_use",
+        id: "call_seeded",
+        name: "read",
+        input: { path: "README.md" },
+      }),
+      blockStop(0),
+      ...messageEnd({ input_tokens: 1, output_tokens: 1 }, "tool_use"),
+    ]);
+
+    const result = await startStream(client).result();
+
+    expect(result.content).toContainEqual(
+      expect.objectContaining({ type: "toolCall", arguments: { path: "README.md" } }),
+    );
+  });
+
+  it("terminates the stream when the thrown error is a circular structure", async () => {
+    const circular: Record<string, unknown> = { code: "ECONNRESET" };
+    circular.self = circular;
+    const asResponse = vi.fn().mockRejectedValue(circular);
     const client = {
       messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseResponse([
-                {
-                  type: "content_block_start",
-                  index: 0,
-                  content_block: { type: "text", text: "" },
-                },
-                {
-                  type: "content_block_delta",
-                  index: 0,
-                  delta: { type: "text_delta", text: "unsafe partial output" },
-                },
-              ]),
-            ),
-        })),
+        create: vi.fn(() => ({ asResponse })),
       },
     };
-    const stream = streamAnthropic(
-      makeAnthropicModel({ id: "claude-fable-5", name: "Claude Fable 5" }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      { apiKey: "sk-ant-provider", client: client as never },
-    );
-    const eventTypes: string[] = [];
-    for await (const event of stream) {
-      eventTypes.push(event.type);
-    }
-    const result = await stream.result();
+    const stream = startStream(client, { id: "claude-fable-5", name: "Claude Fable 5" });
+    const { eventTypes, result } = await consumeStream(stream);
 
     expect(eventTypes).toEqual(["error"]);
     expect(result.stopReason).toBe("error");
-    expect(result.content).toEqual([]);
-    expect(result.errorMessage).toContain("ended before message_stop");
+    expect(result.errorMessage).toBe('{"code":"ECONNRESET","self":"[Circular]"}');
   });
 
   it("strips Fable thinking when replay targets Anthropic Vertex", async () => {
-    let capturedPayload: unknown;
-    const stream = streamAnthropic(
-      makeAnthropicModel({
-        provider: "anthropic-vertex",
-        id: "claude-opus-4-8",
-        name: "Claude Opus 4.8",
-      }),
-      {
-        messages: [
-          { role: "user", content: "hello", timestamp: 0 },
-          {
-            role: "assistant",
-            provider: "anthropic",
-            api: "anthropic-messages",
-            model: "claude-fable-5",
-            stopReason: "stop",
-            timestamp: 0,
-            content: [
-              {
-                type: "thinking",
-                thinking: "model-bound thought",
-                thinkingSignature: "sig_model_bound",
-              },
-              { type: "text", text: "visible answer" },
-            ],
-          },
-          { role: "user", content: "continue", timestamp: 0 },
-        ],
-      } as Context,
-      {
-        apiKey: "vertex-token",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
-      },
+    const { payload } = await captureSimpleAnthropicPayload(
+      { provider: "anthropic-vertex", id: "claude-opus-4-8", name: "Claude Opus 4.8" },
+      { mode: "raw", apiKey: "vertex-token" },
+      conversation(
+        user("hello"),
+        makeAnthropicAssistantMessage(
+          [
+            thinking("model-bound thought", "sig_model_bound"),
+            { type: "text", text: "visible answer" },
+          ],
+          { model: "claude-fable-5" },
+        ),
+        user("continue"),
+      ),
     );
-
-    await stream.result();
-
-    const payload = capturedPayload as { messages: Array<{ role: string; content: unknown[] }> };
-    const assistantMessage = payload.messages.find((message) => message.role === "assistant");
-    expect(assistantMessage?.content).toEqual([{ type: "text", text: "visible answer" }]);
-    expect(JSON.stringify(assistantMessage)).not.toContain("sig_model_bound");
+    const assistant = wireMessages(payload).find((message) => message.role === "assistant");
+    expect(assistant?.content).toEqual([{ type: "text", text: "visible answer" }]);
+    expect(JSON.stringify(assistant)).not.toContain("sig_model_bound");
   });
 
-  it.each([
-    { reasoning: "xhigh", expectedEffort: "high" },
-    { reasoning: "max", expectedEffort: "max" },
-  ] as const)("maps Claude 4.6 $reasoning effort", async ({ reasoning, expectedEffort }) => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        id: "claude-sonnet-4-6",
-        name: "Claude Sonnet 4.6",
-      }),
+  it("normalizes adaptive requests and post-hook sampling for canonical deployment aliases", async () => {
+    const { payload } = await captureSimpleAnthropicPayload(
       {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        reasoning,
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect((capturedPayload as { output_config?: unknown }).output_config).toEqual({
-      effort: expectedEffort,
-    });
-  });
-
-  it.each([
-    {
-      id: "claude-opus-4.6-1m",
-      reasoning: "xhigh",
-      thinkingLevelMap: { xhigh: null, max: null },
-      expectedEffort: "high",
-    },
-    {
-      id: "claude-opus-4.7-1m-internal",
-      reasoning: "max",
-      thinkingLevelMap: { xhigh: "xhigh" },
-      expectedEffort: "xhigh",
-    },
-  ] as const)(
-    "honors proxy effort restrictions for $id",
-    async ({ id, reasoning, thinkingLevelMap, expectedEffort }) => {
-      let capturedPayload: unknown;
-      const stream = streamSimpleAnthropic(
-        makeAnthropicModel({
-          id,
-          provider: "github-copilot",
-          thinkingLevelMap,
-        }),
-        { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-        {
-          apiKey: "copilot-token",
-          reasoning,
-          onPayload: (payload) => {
-            capturedPayload = payload;
-          },
-        },
-      );
-
-      await stream.result();
-
-      expect((capturedPayload as { output_config?: unknown }).output_config).toEqual({
-        effort: expectedEffort,
-      });
-    },
-  );
-
-  it("uses always-on adaptive thinking for Claude Fable 5", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        id: "prod-primary",
+        id: "prod-opus",
         name: "Production Claude",
         provider: "microsoft-foundry",
-        params: { canonicalModelId: "claude-fable-5" },
+        params: { canonicalModelId: "claude-opus-5" },
         reasoning: false,
         baseUrl: "https://example.services.ai.azure.com/anthropic",
-      }),
-      {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        temperature: 0.2,
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({
-      thinking: { type: "adaptive", display: "summarized" },
-      output_config: { effort: "high" },
-    });
-    expect(capturedPayload).not.toHaveProperty("temperature");
-  });
-
-  it("preserves native max effort for Claude Mythos Preview", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        id: "claude-mythos-preview",
-        name: "Claude Mythos Preview",
-        reasoning: true,
         maxTokens: 128_000,
-        thinkingLevelMap: { max: "max" },
-      }),
-      {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
       },
       {
-        apiKey: "sk-ant-provider",
-        reasoning: "max",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect((capturedPayload as { output_config?: unknown }).output_config).toEqual({
-      effort: "max",
-    });
-  });
-
-  it("uses mandatory adaptive thinking for Foundry Mythos Preview", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        id: "prod-mythos-preview",
-        name: "Production Claude",
-        provider: "microsoft-foundry",
-        params: { canonicalModelId: "claude-mythos-preview" },
-        reasoning: false,
-      }),
-      {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({
-      thinking: { type: "adaptive" },
-      output_config: { effort: "high" },
-    });
-  });
-
-  it("uses adaptive high effort for Foundry Mythos Preview without native max metadata", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        id: "prod-mythos-preview",
-        name: "Production Claude",
-        provider: "microsoft-foundry",
-        params: { canonicalModelId: "claude-mythos-preview" },
-        reasoning: true,
-      }),
-      {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        reasoning: "max",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({
-      thinking: { type: "adaptive" },
-      output_config: { effort: "high" },
-    });
-  });
-
-  it("does not infer adaptive thinking from forward-compatible effort maps", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        id: "claude-future",
-        name: "Future Claude",
-        provider: "github-copilot",
-        reasoning: true,
-        thinkingLevelMap: { xhigh: null, max: "max" },
-      }),
-      {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "copilot-token",
-        reasoning: "max",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({
-      thinking: { type: "enabled" },
-    });
-    expect((capturedPayload as { output_config?: unknown }).output_config).toBeUndefined();
-  });
-
-  it.each([
-    {
-      id: "prod-primary",
-      name: "Claude Fable 5",
-      params: undefined,
-    },
-  ])("does not infer the Fable contract from noncanonical metadata", async (overrides) => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        ...overrides,
-        reasoning: false,
-      }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      {
-        apiKey: "sk-ant-provider",
         temperature: 0.2,
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
+        injectPayload: { temperature: 0.2, service_tier: "auto", top_p: 0.9, top_k: 40 },
       },
+      conversation(
+        user("hello"),
+        makeAnthropicAssistantMessage([{ type: "text", text: "prefill" }]),
+      ),
     );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({ temperature: 0.2 });
-    expect(capturedPayload).not.toHaveProperty("thinking");
-  });
-
-  it("uses canonical Claude policy for deployment aliases", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        id: "production-claude",
-        name: "Production Claude",
-        params: { canonicalModelId: "claude-opus-4-8" },
-        reasoning: false,
-        thinkingLevelMap: { xhigh: "xhigh", max: "max" },
-      }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      {
-        apiKey: "sk-ant-provider",
-        reasoning: "xhigh",
-        temperature: 0.2,
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({
-      model: "production-claude",
-      thinking: { type: "adaptive" },
-      output_config: { effort: "xhigh" },
-    });
-    expect(capturedPayload).not.toHaveProperty("temperature");
-  });
-
-  it.each([
-    { canonicalModelId: "claude-opus-4-8", expectedTemperature: undefined },
-    { canonicalModelId: "claude-opus-4-6", expectedTemperature: 0.2 },
-  ] as const)(
-    "normalizes temperature for canonical $canonicalModelId aliases when thinking is off",
-    async ({ canonicalModelId, expectedTemperature }) => {
-      let capturedPayload: unknown;
-      const stream = streamSimpleAnthropic(
-        makeAnthropicModel({
-          id: "production-claude",
-          params: { canonicalModelId },
-          reasoning: false,
-          thinkingLevelMap: { xhigh: "xhigh", max: "max" },
-        }),
-        { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-        {
-          apiKey: "sk-ant-provider",
-          temperature: 0.2,
-          onPayload: (payload) => {
-            capturedPayload = payload;
-          },
-        },
-      );
-
-      await stream.result();
-
-      expect((capturedPayload as { temperature?: number }).temperature).toBe(expectedTemperature);
-    },
-  );
-
-  it("normalizes forced Fable tool choice to auto", async () => {
-    let capturedPayload: unknown;
-    const stream = streamAnthropic(
-      makeAnthropicModel({
-        id: "claude-fable-5",
-        name: "Claude Fable 5",
-      }),
-      {
-        messages: [{ role: "user", content: "Use a tool.", timestamp: 0 }],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        thinkingEnabled: true,
-        effort: "high",
-        toolChoice: "any",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({
+    expect(payload).toMatchObject({
+      messages: [{ role: "user" }],
       thinking: { type: "adaptive", display: "summarized" },
-      tool_choice: { type: "auto" },
+      output_config: { effort: "high" },
     });
-  });
-
-  it("preserves Claude Fable 5 high effort when catalog reasoning is false", async () => {
-    const model = makeAnthropicModel({
-      id: "claude-fable-5",
-      name: "Claude Fable 5",
-      reasoning: false,
-    });
-    for (const testCase of [
-      { reasoning: "off", effort: "low" },
-      { reasoning: "high", effort: "high" },
-      { reasoning: "xhigh", effort: "xhigh" },
-    ] as const) {
-      let capturedPayload: unknown;
-      const stream = streamSimpleAnthropic(
-        model,
-        {
-          messages: [{ role: "user", content: "hello", timestamp: 0 }],
-        },
-        {
-          apiKey: "sk-ant-provider",
-          reasoning: testCase.reasoning,
-          onPayload: (payload: unknown) => {
-            capturedPayload = payload;
-          },
-        } as unknown as Parameters<typeof streamSimpleAnthropic>[2],
-      );
-
-      await stream.result();
-
-      expect(capturedPayload).toMatchObject({
-        thinking: { type: "adaptive", display: "summarized" },
-        output_config: { effort: testCase.effort },
-      });
+    for (const key of ["temperature", "top_p", "top_k", "service_tier"]) {
+      expect(payload).not.toHaveProperty(key);
     }
+  });
+  it("normalizes a sub-minimum raw manual thinking budget", async () => {
+    const model = makeAnthropicModel({
+      id: "claude-haiku-4-5",
+      name: "Claude Haiku 4.5",
+      maxTokens: 8192,
+    });
+    const { payload: capturedPayload } = await captureSimpleAnthropicPayload(
+      model,
+      {
+        mode: "raw",
+        maxTokens: 8192,
+        temperature: 0.2,
+        thinkingEnabled: true,
+        thinkingBudgetTokens: 512,
+        toolChoice: "any",
+        stopBeforeNetwork: true,
+      },
+      {
+        messages: [user("hello")],
+        tools: [{ name: "lookup", description: "Lookup", parameters: { type: "object" } }],
+      },
+    );
+
+    expect(capturedPayload).toMatchObject({
+      thinking: { type: "disabled" },
+      temperature: 0.2,
+      tool_choice: { type: "any" },
+    });
   });
 
   it("honors provider effort restrictions for Claude Fable 5", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
+    const { payload } = await captureSimpleAnthropicPayload(
+      {
         id: "claude-fable-5",
         name: "Claude Fable 5",
         provider: "github-copilot",
         reasoning: false,
         thinkingLevelMap: { xhigh: null, max: null },
-      }),
-      { messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-      {
-        apiKey: "copilot-token",
-        reasoning: "xhigh",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
       },
+      { apiKey: "copilot-token", reasoning: "xhigh" },
     );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({
-      thinking: { type: "adaptive", display: "summarized" },
-      output_config: { effort: "high" },
-    });
-  });
-
-  it("uses the Claude Fable 5 contract on Anthropic Vertex", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel({
-        id: "claude-fable-5",
-        name: "Claude Fable 5",
-        provider: "anthropic-vertex",
-      }),
-      {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "vertex-token",
-        reasoning: "high",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-        },
-      },
-    );
-
-    await stream.result();
-
-    expect(capturedPayload).toMatchObject({
+    expect(payload).toMatchObject({
       thinking: { type: "adaptive", display: "summarized" },
       output_config: { effort: "high" },
     });
   });
 
   it("forwards simple stop sequences to Anthropic stop_sequences", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel(),
-      {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        stop: ["STOP"],
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
+    const { payload, result } = await captureSimpleAnthropicPayload(
+      {},
+      { stop: ["STOP"], stopBeforeNetwork: true },
     );
-
-    const result = await stream.result();
-
     expect(result.stopReason).toBe("error");
-    expect((capturedPayload as { stop_sequences?: unknown }).stop_sequences).toEqual(["STOP"]);
+    expect(payload.stop_sequences).toEqual(["STOP"]);
   });
 
-  it("skips unreadable Anthropic provider tools while preserving healthy siblings", async () => {
-    let capturedPayload: unknown;
-    const unreadableTool = {
-      name: "unreadable_plugin_tool",
-      description: "unreadable schema",
-      get parameters(): Tool["parameters"] {
-        throw new Error("fuzz parameters getter exploded");
-      },
-    } as Tool;
-    const stream = streamAnthropic(
-      makeAnthropicModel(),
+  it("keeps Anthropic wire tool bytes and their cache breakpoint stable across discovery orders", async () => {
+    const tools = [
       {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-        tools: [
-          unreadableTool,
-          {
-            name: "invalid_required_tool",
-            description: "invalid required",
-            parameters: {
-              type: "object",
-              properties: { query: { type: "string" } },
-              required: "query",
-            },
-          } as unknown as Tool,
-          {
-            name: "healthy_tool",
-            description: "healthy schema",
-            parameters: {
-              type: "object",
-              properties: { query: { type: "string" } },
-              required: ["query"],
-            },
-          } as Tool,
-        ],
+        name: "zeta_lookup",
+        description: "Look up the last value",
+        parameters: { type: "object", properties: { value: { type: "string" } } },
       },
       {
-        apiKey: "sk-ant-provider",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
+        name: "alpha_lookup",
+        description: "Look up the first value",
+        parameters: { type: "object", properties: { query: { type: "string" } } },
+      },
+    ] as Tool[];
+    const captureTools = async (orderedTools: Tool[]) => {
+      const { payload: capturedPayload } = await captureSimpleAnthropicPayload(
+        {},
+        { stopBeforeNetwork: true },
+        {
+          systemPrompt: "stable system",
+          messages: [user("hello")],
+          tools: orderedTools,
         },
-      },
-    );
-
-    const result = await stream.result();
-    const payload = capturedPayload as {
-      tools?: Array<{ name?: string; input_schema?: unknown }>;
+      );
+      return (capturedPayload as { tools: unknown[] }).tools;
     };
 
-    expect(result.stopReason).toBe("error");
-    expect(payload.tools?.map((tool) => tool.name)).toEqual(["healthy_tool"]);
-    expect(payload.tools?.[0]?.input_schema).toMatchObject({
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    });
-  });
+    const first = await captureTools(tools);
+    const reversed = await captureTools(tools.toReversed());
 
-  it("fails locally when a pinned Anthropic provider tool is skipped", async () => {
-    const unreadableTool = {
-      name: "unreadable_plugin_tool",
-      description: "unreadable schema",
-      get parameters(): Tool["parameters"] {
-        throw new Error("fuzz parameters getter exploded");
-      },
-    } as Tool;
-    const onPayload = vi.fn();
-    const stream = streamAnthropic(
-      makeAnthropicModel(),
-      {
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-        tools: [
-          unreadableTool,
-          {
-            name: "healthy_tool",
-            description: "healthy schema",
-            parameters: { type: "object", properties: {} },
-          } as Tool,
-        ],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        toolChoice: { type: "tool", name: "unreadable_plugin_tool" },
-        onPayload,
-      },
-    );
-
-    const result = await stream.result();
-
-    expect(result.stopReason).toBe("error");
-    expect(result.errorMessage).toContain(
-      'Anthropic tool_choice requested unavailable tool "unreadable_plugin_tool"',
-    );
-    expect(onPayload).not.toHaveBeenCalled();
-  });
-
-  it("splits the system prompt cache boundary into cached and uncached Anthropic blocks", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel(),
-      {
-        systemPrompt: `Stable prefix${SYSTEM_PROMPT_CACHE_BOUNDARY}Dynamic suffix`,
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
-      },
-    );
-
-    const result = await stream.result();
-
-    expect(result.stopReason).toBe("error");
-    expect((capturedPayload as { system?: unknown }).system).toEqual([
-      {
-        type: "text",
-        text: "Stable prefix",
+    expect(reversed).toEqual(first);
+    expect(first).toEqual([
+      expect.objectContaining({ name: "alpha_lookup" }),
+      expect.objectContaining({
+        name: "zeta_lookup",
         cache_control: { type: "ephemeral" },
-      },
-      {
-        type: "text",
-        text: "Dynamic suffix",
-      },
+      }),
     ]);
+    expect(first[0]).not.toHaveProperty("cache_control");
   });
 
-  it("emits start event only after message_start so pre-stream SSE errors arrive before any non-error event", async () => {
-    function createSseEventResponse(lines: string): Response {
-      return new Response(lines, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
-    }
-
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseEventResponse(
-                "event: message_start\ndata: " +
-                  JSON.stringify({
-                    type: "message_start",
-                    message: { id: "msg_1", usage: { input_tokens: 1, output_tokens: 0 } },
-                  }) +
-                  "\n\nevent: message_stop\ndata: " +
-                  JSON.stringify({ type: "message_stop" }) +
-                  "\n\n",
-              ),
-            ),
-        })),
-      },
-    };
-
-    const stream = streamAnthropic(
-      makeAnthropicModel(),
-      { messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-      { apiKey: "sk-ant-key", client: client as never },
+  it("checkpoints the system text before the Runtime facts only on a session's opening request", async () => {
+    const systemPrompt = (session: string) =>
+      `Stable prefix${SYSTEM_PROMPT_CACHE_BOUNDARY}Reactions guidance${SYSTEM_PROMPT_RELOCATABLE_BOUNDARY}Runtime: session=${session}${SYSTEM_PROMPT_RELOCATABLE_BOUNDARY_END}`;
+    const capture = async (session: string, messages: Context["messages"]) =>
+      (
+        await captureSimpleAnthropicPayload(
+          {},
+          { stopBeforeNetwork: true },
+          { systemPrompt: systemPrompt(session), messages },
+        )
+      ).payload as { system: unknown[]; messages: unknown[] };
+    const opening = await capture("alpha", [user("hello")]);
+    expect(opening.system).toEqual([
+      { type: "text", text: "Stable prefix", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "\nReactions guidance", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "\nRuntime: session=alpha" },
+    ]);
+    const shared = opening.system[1] as { text: string };
+    const owned = opening.system[2] as { text: string };
+    expect(shared.text + owned.text).toBe("\nReactions guidance\nRuntime: session=alpha");
+    expect((opening.system as Array<{ text: string }>).map((block) => block.text).join("")).toBe(
+      "Stable prefix\nReactions guidance\nRuntime: session=alpha",
     );
-
-    const eventTypes: string[] = [];
-    for await (const event of stream as AsyncIterable<{ type: string }>) {
-      eventTypes.push(event.type);
-    }
-
-    // start must come after message_start processing, not before the loop
-    const startIndex = eventTypes.indexOf("start");
-    expect(startIndex).toBeGreaterThanOrEqual(0);
-    // No error before start — the start event should be first non-error event
-    const errorBeforeStart = eventTypes.slice(0, startIndex).some((t) => t === "error");
-    expect(errorBeforeStart).toBe(false);
+    const another = await capture("beta", [user("hello")]);
+    expect(another.system.slice(0, 2)).toEqual(opening.system.slice(0, 2));
+    expect(another.system[2]).toEqual({ type: "text", text: "\nRuntime: session=beta" });
+    expect(JSON.stringify(opening.messages).split('"cache_control"')).toHaveLength(2);
+    const reply = makeAnthropicAssistantMessage([{ type: "text", text: "hi" }]);
+    const later = await capture("alpha", [user("hello"), reply, user("again")]);
+    expect(later.system[1]).toEqual({ type: "text", text: "\nReactions guidance" });
+    expect(JSON.stringify(later.messages).split('"cache_control"')).toHaveLength(3);
   });
 
   it("emits error without a preceding start event when SSE error arrives before message_start", async () => {
-    function createSseEventResponse(lines: string): Response {
-      return new Response(lines, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
-    }
-
-    const client = {
-      messages: {
-        create: vi.fn(() => ({
-          asResponse: () =>
-            Promise.resolve(
-              createSseEventResponse(
-                "event: error\ndata: " +
-                  JSON.stringify({
-                    type: "invalid_request_error",
-                    message: "messages.1.content.63: Invalid signature in thinking block",
-                  }) +
-                  "\n\n",
-              ),
-            ),
-        })),
-      },
-    };
-
-    const stream = streamAnthropic(
-      makeAnthropicModel(),
-      { messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-      { apiKey: "sk-ant-key", client: client as never },
+    const client = createAnthropicSseClient(
+      `event: error\ndata: ${JSON.stringify({
+        type: "invalid_request_error",
+        message: "messages.1.content.63: Invalid signature in thinking block",
+      })}\n\n`,
     );
-
-    const eventTypes: string[] = [];
-    for await (const event of stream as AsyncIterable<{ type: string }>) {
-      eventTypes.push(event.type);
-    }
-
-    // error must be the first event — no start emitted before it
+    const stream = startStream(client, {}, conversation(user("hi")));
+    const eventTypes = await collectEventTypes(stream);
     expect(eventTypes[0]).toBe("error");
     expect(eventTypes).not.toContain("start");
   });
 
   it("strips the internal cache boundary when Anthropic cache control is disabled", async () => {
-    let capturedPayload: unknown;
-    const stream = streamSimpleAnthropic(
-      makeAnthropicModel(),
+    const { payload, result } = await captureSimpleAnthropicPayload(
+      {},
+      { cacheRetention: "none", stopBeforeNetwork: true },
       {
         systemPrompt: `Stable prefix${SYSTEM_PROMPT_CACHE_BOUNDARY}Dynamic suffix`,
-        messages: [{ role: "user", content: "hello", timestamp: 0 }],
-      },
-      {
-        apiKey: "sk-ant-provider",
-        cacheRetention: "none",
-        onPayload: (payload) => {
-          capturedPayload = payload;
-          throw new Error("stop before network");
-        },
+        messages: [user("hello")],
       },
     );
-
-    const result = await stream.result();
-
     expect(result.stopReason).toBe("error");
-    expect((capturedPayload as { system?: unknown }).system).toEqual([
-      {
-        type: "text",
-        text: "Stable prefix\nDynamic suffix",
-      },
-    ]);
+    expect(payload.system).toEqual([{ type: "text", text: "Stable prefix\nDynamic suffix" }]);
   });
 });

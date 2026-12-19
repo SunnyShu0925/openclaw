@@ -9,238 +9,295 @@ final class ExecApprovalsGatewayPrompter {
     static let shared = ExecApprovalsGatewayPrompter()
 
     private let logger = Logger(subsystem: "ai.openclaw", category: "exec-approvals.gateway")
+    private let gateway: GatewayConnection
     private var task: Task<Void, Never>?
+    private var promptTasks: [PromptKey: PromptTask] = [:]
+    /// Advances on every approval event and gap, so a list read that raced one is read again.
+    private var approvalEventGeneration: UInt64 = 0
+    private var reconcileTask: Task<Void, Never>?
+
+    private struct PromptKey: Hashable {
+        let id: String
+        let kind: ExecApprovalQueueItem.ApprovalKind
+        let serverLease: GatewayConnection.ServerLease
+    }
+
+    private struct PromptTask {
+        let token: UUID
+        let task: Task<Void, Never>
+        var phase: PromptPhase
+    }
+
+    private enum PromptPhase {
+        case presenting
+        case resolving
+    }
+
+    init(gateway: GatewayConnection = .shared) {
+        self.gateway = gateway
+    }
 
     struct GatewayApprovalRequest: Codable {
         var id: String
         var request: ExecApprovalPromptRequest
         var createdAtMs: Int
         var expiresAtMs: Int
+        /// Present in list reads; false marks a request this client can see but not decide.
+        var canDecide: Bool?
     }
 
     func start() {
-        SimpleTaskSupport.start(task: &self.task) { [weak self] in
-            await self?.run()
+        let gateway = self.gateway
+        SimpleTaskSupport.start(task: &self.task) { @MainActor [weak self, gateway] in
+            await GatewayPushSubscription.consume(connection: gateway, bufferingNewest: 200) { [weak self] delivery in
+                self?.handle(delivery: delivery)
+            }
         }
     }
 
     func stop() {
         SimpleTaskSupport.stop(task: &self.task)
+        self.reconcileTask?.cancel()
+        self.reconcileTask = nil
+        self.cancelAllPrompts()
     }
 
-    private func run() async {
-        let stream = await GatewayConnection.shared.subscribe(bufferingNewest: 200)
-        for await push in stream {
-            if Task.isCancelled { return }
-            await self.handle(push: push)
+    private func handle(delivery: GatewayConnection.PushDelivery) {
+        guard let push = delivery.push else {
+            self.cancelPrompts(serverLease: delivery.serverLease)
+            return
         }
-    }
+        if case .seqGap = push, delivery.isCurrent {
+            self.reconcilePrompts(serverLease: delivery.serverLease)
+            return
+        }
+        guard delivery.isCurrent, case let .event(evt) = push, let payload = evt.payload else { return }
+        let kind: ExecApprovalQueueItem.ApprovalKind
+        switch evt.event {
+        case "exec.approval.requested", "exec.approval.resolved":
+            kind = .exec
+        case "openclaw.approval.requested", "openclaw.approval.resolved":
+            kind = .systemAgent
+        default:
+            return
+        }
+        self.approvalEventGeneration &+= 1
 
-    private func handle(push: GatewayPush) async {
-        guard case let .event(evt) = push else { return }
-        guard evt.event == "exec.approval.requested" else { return }
-        guard let payload = evt.payload else { return }
+        if evt.event.hasSuffix(".resolved") {
+            guard let resolved = try? GatewayPayloadDecoding.decode(payload, as: ResolvedApproval.self) else {
+                return
+            }
+            // The Gateway echoes our own successful resolution before its RPC response.
+            // Dismiss pending UI, but let an in-flight decision observe that response.
+            self.cancelPrompt(
+                PromptKey(id: resolved.id, kind: kind, serverLease: delivery.serverLease),
+                ifPresentingOnly: true)
+            return
+        }
+
         do {
-            let data = try JSONEncoder().encode(payload)
-            let request = try JSONDecoder().decode(GatewayApprovalRequest.self, from: data)
-            let presentation = self.shouldPresent(request: request)
-            guard presentation.shouldAsk else {
-                // Ask policy says no prompt needed – resolve based on security policy
-                let decision: ExecApprovalDecision = presentation.security == .full ? .allowOnce : .deny
-                try await GatewayConnection.shared.requestVoid(
-                    method: .execApprovalResolve,
-                    params: [
-                        "id": AnyCodable(request.id),
-                        "decision": AnyCodable(decision.rawValue),
-                    ],
-                    timeoutMs: 10000)
-                return
-            }
-            guard presentation.canPresent else {
-                let decision = Self.fallbackDecision(
-                    request: request.request,
-                    askFallback: presentation.askFallback,
-                    allowlist: presentation.allowlist)
-                try await GatewayConnection.shared.requestVoid(
-                    method: .execApprovalResolve,
-                    params: [
-                        "id": AnyCodable(request.id),
-                        "decision": AnyCodable(decision.rawValue),
-                    ],
-                    timeoutMs: 10000)
-                return
-            }
-            guard let decision = ExecApprovalsPromptPresenter.prompt(request.request) else {
-                return
-            }
-            try await GatewayConnection.shared.requestVoid(
-                method: .execApprovalResolve,
-                params: [
-                    "id": AnyCodable(request.id),
-                    "decision": AnyCodable(decision.rawValue),
-                ],
-                timeoutMs: 10000)
+            let request = try GatewayPayloadDecoding.decode(payload, as: GatewayApprovalRequest.self)
+            self.startPrompt(request: request, kind: kind, serverLease: delivery.serverLease)
         } catch {
             self.logger.error("exec approval handling failed \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    /// Whether the ask policy requires prompting the user.
-    /// Note: this only determines if a prompt is shown, not whether the action is allowed.
-    /// The security policy (full/deny/allowlist) decides the actual outcome.
-    private static func shouldAsk(security: ExecSecurity, ask: ExecAsk) -> Bool {
-        switch ask {
-        case .always:
-            true
-        case .onMiss:
-            security == .allowlist
-        case .off:
-            false
+    private func startPrompt(
+        request: GatewayApprovalRequest,
+        kind: ExecApprovalQueueItem.ApprovalKind,
+        serverLease: GatewayConnection.ServerLease)
+    {
+        // The Gateway emitted this request because its own policy requires a
+        // decision. If this Mac cannot present UI, leave the request
+        // unresolved so the Gateway applies its current timeout fallback.
+        guard self.shouldPresent(request: request) else { return }
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let (remainingMs, overflow) = request.expiresAtMs.subtractingReportingOverflow(nowMs)
+        guard !overflow, remainingMs > 0 else { return }
+        let key = PromptKey(id: request.id, kind: kind, serverLease: serverLease)
+        guard self.promptTasks[key] == nil else { return }
+        let token = UUID()
+        let gateway = self.gateway
+        let task = Task { [weak self, gateway] in
+            guard let self else { return }
+            defer { self.finishPrompt(key: key, token: token) }
+            await self.present(
+                request: request,
+                kind: kind,
+                key: key,
+                token: token,
+                gateway: gateway)
+        }
+        self.promptTasks[key] = PromptTask(token: token, task: task, phase: .presenting)
+    }
+
+    private func present(
+        request: GatewayApprovalRequest,
+        kind: ExecApprovalQueueItem.ApprovalKind,
+        key: PromptKey,
+        token: UUID,
+        gateway: GatewayConnection) async
+    {
+        var hasLocalDecision = false
+        do {
+            let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+            let (remainingMs, overflow) = request.expiresAtMs.subtractingReportingOverflow(nowMs)
+            guard !overflow, remainingMs > 0 else { return }
+            guard let decision = await ExecApprovalsPromptPresenter.prompt(
+                request.request,
+                timeoutMs: remainingMs,
+                isStillEligible: { self.shouldPresent(request: request) })
+            else {
+                return
+            }
+            guard gateway.serverLeaseMatchesCurrentState(key.serverLease) else {
+                self.logger.info("exec approval decision discarded after the Gateway connection changed")
+                return
+            }
+            var params = ["id": AnyCodable(request.id), "decision": AnyCodable(decision.rawValue)]
+            if kind == .systemAgent { params["kind"] = AnyCodable("system-agent") }
+            let method: GatewayConnection.Method = kind == .systemAgent ? .approvalResolve : .execApprovalResolve
+            hasLocalDecision = true
+            self.markResolving(key: key, token: token)
+            _ = try await gateway.request(
+                method: method.rawValue,
+                params: params,
+                timeoutMs: 10000,
+                ifCurrentServerLease: key.serverLease)
+        } catch is CancellationError {
+            // Cancellation before a local decision means another owner won. Once the user
+            // decides, retain a diagnostic if ownership changes before the RPC completes.
+            if hasLocalDecision {
+                self.logger.info("exec approval decision discarded after approval ownership changed")
+            }
+        } catch {
+            self.logger.error("exec approval handling failed \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    struct PresentationDecision {
-        /// Whether the ask policy requires prompting the user (not whether the action is allowed).
-        var shouldAsk: Bool
-        /// Whether the prompt can actually be shown (session match, recent activity, etc.).
-        var canPresent: Bool
-        /// The resolved security policy, used to determine allow/deny when no prompt is shown.
-        var security: ExecSecurity
-        /// Fallback security policy when a prompt is needed but can't be presented.
-        var askFallback: ExecSecurity
-        var allowlist: [ExecAllowlistEntry]
+    /// Lost events may include requests or resolutions. Reread the pending lists: open panels
+    /// at the gap that are no longer pending close, and pending requests without a panel open
+    /// through the normal path. A failed read changes nothing; decisions in flight stay.
+    private func reconcilePrompts(serverLease: GatewayConnection.ServerLease) {
+        // One reconcile at a time: a newer gap replaces an older read that may predate its losses.
+        self.approvalEventGeneration &+= 1
+        self.reconcileTask?.cancel()
+        let open = self.promptTasks.filter { $0.key.serverLease == serverLease }.mapValues(\.token)
+        let gateway = self.gateway
+        self.reconcileTask = Task { [weak self, gateway] in
+            for kind in [ExecApprovalQueueItem.ApprovalKind.exec, .systemAgent] {
+                let method = kind.listMethod
+                if kind != .exec,
+                   await gateway.supportsServerMethod(method, ifCurrentServerLease: serverLease) != true
+                {
+                    continue
+                }
+                var pending: [GatewayApprovalRequest]?
+                while pending == nil, let generation = self?.approvalEventGeneration {
+                    guard let data = try? await gateway.request(
+                        method: method, params: nil, timeoutMs: 10000, ifCurrentServerLease: serverLease),
+                        let listed = try? JSONDecoder().decode([GatewayApprovalRequest].self, from: data)
+                    else { break }
+                    // An approval event during the read may already have changed this list.
+                    if generation == self?.approvalEventGeneration { pending = listed }
+                }
+                guard !Task.isCancelled else { return }
+                guard let pending, let self, gateway.serverLeaseMatchesCurrentState(serverLease) else { continue }
+                let pendingIDs = Set(pending.map(\.id))
+                for (key, token) in open where key.kind == kind && !pendingIDs.contains(key.id) {
+                    guard self.promptTasks[key]?.token == token else { continue }
+                    self.cancelPrompt(key, ifPresentingOnly: true)
+                }
+                for request in pending where request.canDecide != false {
+                    self.startPrompt(request: request, kind: kind, serverLease: serverLease)
+                }
+            }
+        }
     }
 
-    private func shouldPresent(request: GatewayApprovalRequest) -> PresentationDecision {
+    private func cancelPrompt(_ key: PromptKey, ifPresentingOnly: Bool = false) {
+        guard let promptTask = self.promptTasks[key], !ifPresentingOnly || promptTask.phase == .presenting else {
+            return
+        }
+        self.promptTasks.removeValue(forKey: key)
+        promptTask.task.cancel()
+    }
+
+    private func cancelPrompts(serverLease: GatewayConnection.ServerLease) {
+        let keys = self.promptTasks.keys.filter { $0.serverLease == serverLease }
+        for key in keys {
+            self.cancelPrompt(key)
+        }
+    }
+
+    private func cancelAllPrompts() {
+        let tasks = self.promptTasks.values.map(\.task)
+        self.promptTasks.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
+    private func finishPrompt(key: PromptKey, token: UUID) {
+        guard self.promptTasks[key]?.token == token else { return }
+        self.promptTasks.removeValue(forKey: key)
+    }
+
+    private func markResolving(key: PromptKey, token: UUID) {
+        guard self.promptTasks[key]?.token == token else { return }
+        self.promptTasks[key]?.phase = .resolving
+    }
+
+    private struct ResolvedApproval: Decodable {
+        let id: String
+    }
+
+    private func shouldPresent(request: GatewayApprovalRequest) -> Bool {
         let mode = AppStateStore.shared.connectionMode
-        let activeSession = WebChatManager.shared.activeSessionKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requestSession = request.request.sessionKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // Read-only resolve to avoid disk writes on the MainActor
-        let approvals = ExecApprovalsStore.resolveReadOnly(agentId: request.request.agentId)
-        let security = approvals.agent.security
-        let ask = approvals.agent.ask
-
-        let shouldAsk = Self.shouldAsk(security: security, ask: ask)
-
-        let canPresent = shouldAsk && Self.shouldPresent(
+        let activeSession = WebChatManager.shared.activeSessionKey
+        let requestSession = request.request.sessionKey
+        return Self.shouldPresent(
             mode: mode,
             activeSession: activeSession,
             requestSession: requestSession,
             lastInputSeconds: Self.lastInputSeconds(),
             thresholdSeconds: 120)
-
-        return PresentationDecision(
-            shouldAsk: shouldAsk,
-            canPresent: canPresent,
-            security: security,
-            askFallback: approvals.agent.askFallback,
-            allowlist: approvals.allowlist)
     }
 
-    private static func fallbackDecision(
-        request: ExecApprovalPromptRequest,
-        askFallback: ExecSecurity,
-        allowlist: [ExecAllowlistEntry]) -> ExecApprovalDecision
-    {
-        guard askFallback == .allowlist else {
-            return askFallback == .full ? .allowOnce : .deny
-        }
-        let resolution = self.fallbackResolution(for: request)
-        let match = ExecAllowlistMatcher.match(entries: allowlist, resolution: resolution)
-        return match == nil ? .deny : .allowOnce
-    }
-
-    private static func fallbackResolution(for request: ExecApprovalPromptRequest) -> ExecCommandResolution? {
-        let resolvedPath = request.resolvedPath?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedResolvedPath = (resolvedPath?.isEmpty == false) ? resolvedPath : nil
-        let rawExecutable = self.firstToken(from: request.command) ?? trimmedResolvedPath ?? ""
-        guard !rawExecutable.isEmpty || trimmedResolvedPath != nil else { return nil }
-        let executableName = trimmedResolvedPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? rawExecutable
-        return ExecCommandResolution(
-            rawExecutable: rawExecutable,
-            resolvedPath: trimmedResolvedPath,
-            executableName: executableName,
-            cwd: request.cwd)
-    }
-
-    private static func firstToken(from command: String) -> String? {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init)
-    }
-
-    private static func shouldPresent(
-        mode: AppState.ConnectionMode,
-        activeSession: String?,
-        requestSession: String?,
-        lastInputSeconds: Int?,
-        thresholdSeconds: Int) -> Bool
-    {
-        let active = activeSession?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requested = requestSession?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let recentlyActive = lastInputSeconds.map { $0 <= thresholdSeconds } ?? (mode == .local)
-
-        if let session = requested, !session.isEmpty {
-            if let active, !active.isEmpty {
-                return active == session
-            }
-            return recentlyActive
-        }
-
-        if let active, !active.isEmpty {
-            return true
-        }
-        return mode == .local
-    }
-
-    private static func lastInputSeconds() -> Int? {
-        let anyEvent = CGEventType(rawValue: UInt32.max) ?? .null
-        let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
-        if seconds.isNaN || seconds.isInfinite || seconds < 0 { return nil }
-        return Int(seconds.rounded())
-    }
-}
-
-#if DEBUG
-extension ExecApprovalsGatewayPrompter {
-    static func _testShouldPresent(
+    static func shouldPresent(
         mode: AppState.ConnectionMode,
         activeSession: String?,
         requestSession: String?,
         lastInputSeconds: Int?,
         thresholdSeconds: Int = 120) -> Bool
     {
-        self.shouldPresent(
-            mode: mode,
-            activeSession: activeSession,
-            requestSession: requestSession,
-            lastInputSeconds: lastInputSeconds,
-            thresholdSeconds: thresholdSeconds)
+        let active = activeSession?.nonEmpty
+        let requested = requestSession?.nonEmpty
+        let recentlyActive = lastInputSeconds.map { $0 <= thresholdSeconds } ?? (mode == .local)
+
+        if let requested {
+            return active.map { $0 == requested } ?? recentlyActive
+        }
+        return active != nil || mode == .local
     }
 
-    static func _testShouldAsk(security: ExecSecurity, ask: ExecAsk) -> Bool {
-        self.shouldAsk(security: security, ask: ask)
+    private static func lastInputSeconds() -> Int? {
+        let anyEvent = CGEventType(rawValue: UInt32.max) ?? .null
+        let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+        if seconds.isNaN || seconds.isInfinite || seconds < 0 {
+            return nil
+        }
+        return Int(seconds.rounded())
     }
+}
 
-    static func _testFallbackDecision(
-        command: String,
-        resolvedPath: String?,
-        askFallback: ExecSecurity,
-        allowlistPatterns: [String]) -> ExecApprovalDecision
-    {
-        self.fallbackDecision(
-            request: ExecApprovalPromptRequest(
-                command: command,
-                cwd: nil,
-                host: nil,
-                security: nil,
-                ask: nil,
-                agentId: nil,
-                resolvedPath: resolvedPath,
-                sessionKey: nil),
-            askFallback: askFallback,
-            allowlist: allowlistPatterns.map { ExecAllowlistEntry(pattern: $0) })
+#if DEBUG
+extension ExecApprovalsGatewayPrompter {
+    func _testHandle(deliveries: [GatewayConnection.PushDelivery]) {
+        for delivery in deliveries {
+            self.handle(delivery: delivery)
+        }
     }
 }
 #endif

@@ -1,228 +1,215 @@
-// Load context tests cover agent and workspace context resolution for plugin runtimes.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { inspect } from "node:util";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { freezeJsonSnapshot } from "../../shared/immutable-data.js";
+import { createPluginCache, withPluginCache } from "../plugin-cache.js";
+import { clearPluginMetadataLifecycleCaches } from "../plugin-metadata-lifecycle.js";
+import { createPluginMetadataSnapshotFixture } from "../plugin-metadata.test-support.js";
+import { createEmptyPluginRegistry } from "../registry-empty.js";
+import {
+  buildPluginRuntimeLoadOptions,
+  setPluginRuntimeLoadContext,
+  getPluginRuntimeLoadContext,
+  getReusablePluginRuntimeActivation,
+} from "./load-context.js";
+import { resolvePluginRuntimeLoadContext } from "./load-context.resolve.js";
 
-const loadConfigMock = vi.fn<typeof import("../../config/config.js").loadConfig>();
-const applyPluginAutoEnableMock =
-  vi.fn<typeof import("../../config/plugin-auto-enable.js").applyPluginAutoEnable>();
-const resolveAgentWorkspaceDirMock = vi.fn<
-  typeof import("../../agents/agent-scope.js").resolveAgentWorkspaceDir
->(() => "/resolved-workspace");
-const resolveDefaultAgentIdMock = vi.fn<
-  typeof import("../../agents/agent-scope.js").resolveDefaultAgentId
->(() => "default");
-const manifestRegistry = { diagnostics: [], plugins: [] };
+const applyPluginAutoEnableMock = vi.hoisted(() =>
+  vi.fn<typeof import("../../config/plugin-auto-enable.js").applyPluginAutoEnable>(),
+);
 const metadataSnapshot = {
-  configFingerprint: "fingerprint",
-  diagnostics: [],
-  index: { plugins: [], policyHash: "policy" },
-  manifestRegistry,
-  plugins: [],
-  policyHash: "policy",
+  ...createPluginMetadataSnapshotFixture(),
   workspaceDir: "/resolved-workspace",
 };
-const loadPluginMetadataSnapshotMock = vi.fn(() => metadataSnapshot);
-const isPluginMetadataSnapshotCompatibleMock = vi.fn(() => true);
-const getCurrentPluginMetadataSnapshotMock = vi.fn(() => undefined);
-const setCurrentPluginMetadataSnapshotMock = vi.fn();
-const clearCurrentPluginMetadataSnapshotMock = vi.fn();
-
-let resolvePluginRuntimeLoadContext: typeof import("./load-context.js").resolvePluginRuntimeLoadContext;
-let buildPluginRuntimeLoadOptions: typeof import("./load-context.js").buildPluginRuntimeLoadOptions;
-let clearRuntimeConfigSnapshot: typeof import("../../config/runtime-snapshot.js").clearRuntimeConfigSnapshot;
-let setRuntimeConfigSnapshot: typeof import("../../config/runtime-snapshot.js").setRuntimeConfigSnapshot;
-
-vi.mock("../../config/config.js", () => ({
-  getRuntimeConfig: loadConfigMock,
-  loadConfig: loadConfigMock,
-}));
+const { manifestRegistry } = metadataSnapshot;
+const config = { plugins: {} };
+const env = { HOME: "/tmp/openclaw-home" };
+const resolvePluginMetadataSnapshotMock = vi.hoisted(() => vi.fn(() => metadataSnapshot));
+const resolveConfigWidePluginMetadataSnapshotMock = vi.hoisted(() => vi.fn(() => metadataSnapshot));
 
 vi.mock("../../config/plugin-auto-enable.js", () => ({
   applyPluginAutoEnable: applyPluginAutoEnableMock,
 }));
 
-vi.mock("../../agents/agent-scope.js", () => ({
-  resolveAgentWorkspaceDir: resolveAgentWorkspaceDirMock,
-  resolveDefaultAgentId: resolveDefaultAgentIdMock,
+// mock-isolation: Fix workspace selection independently of the host's configured workspace.
+vi.mock("../control-plane-workspace.js", () => ({
+  resolvePluginControlPlaneWorkspace: (params: { workspaceDir?: string }) => ({
+    workspaceDir: params.workspaceDir ?? "/resolved-workspace",
+    workspaceScope: "selected",
+  }),
 }));
 
-vi.mock("../plugin-metadata-snapshot.js", () => ({
-  isPluginMetadataSnapshotCompatible: isPluginMetadataSnapshotCompatibleMock,
-  loadPluginMetadataSnapshot: loadPluginMetadataSnapshotMock,
-  resolvePluginMetadataSnapshot: loadPluginMetadataSnapshotMock,
+vi.mock("../../config/io.plugin-metadata.js", () => ({
+  resolveConfigWidePluginMetadataSnapshot: resolveConfigWidePluginMetadataSnapshotMock,
 }));
 
-vi.mock("../current-plugin-metadata-snapshot.js", () => ({
-  clearCurrentPluginMetadataSnapshot: clearCurrentPluginMetadataSnapshotMock,
-  getCurrentPluginMetadataSnapshot: getCurrentPluginMetadataSnapshotMock,
-  isReusableCurrentPluginMetadataSnapshot: (
-    _snapshot: typeof metadataSnapshot & { registrySource?: "derived" },
-  ) => true,
-  setCurrentPluginMetadataSnapshot: setCurrentPluginMetadataSnapshotMock,
+vi.mock("../plugin-metadata-snapshot.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugin-metadata-snapshot.js")>()),
+  resolvePluginMetadataSnapshot: resolvePluginMetadataSnapshotMock,
 }));
 
 describe("resolvePluginRuntimeLoadContext", () => {
-  beforeEach(async () => {
-    vi.resetModules();
-    ({ clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } =
-      await import("../../config/runtime-snapshot.js"));
-    ({ resolvePluginRuntimeLoadContext, buildPluginRuntimeLoadOptions } =
-      await import("./load-context.js"));
-    loadConfigMock.mockReset();
+  afterEach(() => clearRuntimeConfigSnapshot());
+  beforeEach(() => {
     applyPluginAutoEnableMock.mockReset();
-    getCurrentPluginMetadataSnapshotMock.mockReset();
-    getCurrentPluginMetadataSnapshotMock.mockReturnValue(undefined);
-    isPluginMetadataSnapshotCompatibleMock.mockReset();
-    isPluginMetadataSnapshotCompatibleMock.mockReturnValue(true);
-    loadPluginMetadataSnapshotMock.mockClear();
-    getCurrentPluginMetadataSnapshotMock.mockClear();
-    setCurrentPluginMetadataSnapshotMock.mockClear();
-    clearCurrentPluginMetadataSnapshotMock.mockClear();
-    resolveAgentWorkspaceDirMock.mockClear();
-    resolveDefaultAgentIdMock.mockClear();
+    resolvePluginMetadataSnapshotMock.mockReset().mockReturnValue(metadataSnapshot);
+    resolveConfigWidePluginMetadataSnapshotMock.mockReset().mockReturnValue(metadataSnapshot);
 
-    loadConfigMock.mockReturnValue({ plugins: {} });
     applyPluginAutoEnableMock.mockImplementation((params) => ({
       config: params.config ?? {},
       changes: [],
       autoEnabledReasons: {},
     }));
     clearRuntimeConfigSnapshot();
-  });
-
-  it("builds the runtime plugin load context from the auto-enabled config", () => {
-    const rawConfig = { plugins: {} };
-    const resolvedConfig = {
-      plugins: {
-        entries: {
-          demo: { enabled: true },
-        },
-      },
-    };
-    const env = { HOME: "/tmp/openclaw-home" } as NodeJS.ProcessEnv;
-
-    applyPluginAutoEnableMock.mockReturnValue({
-      config: resolvedConfig,
-      changes: [],
-      autoEnabledReasons: {
-        demo: ["demo configured"],
-      },
-    });
-
-    const context = resolvePluginRuntimeLoadContext({
-      config: rawConfig,
-      env,
-    });
-
-    expect(context).toEqual({
-      rawConfig,
-      config: resolvedConfig,
-      activationSourceConfig: rawConfig,
-      autoEnabledReasons: {
-        demo: ["demo configured"],
-      },
-      workspaceDir: "/resolved-workspace",
-      env,
-      logger: context.logger,
-      manifestRegistry,
-      installRecords: {},
-    });
-    expect(loadPluginMetadataSnapshotMock).toHaveBeenCalledWith({
-      allowWorkspaceScopedCurrent: true,
-      config: rawConfig,
-      env,
-      workspaceDir: "/resolved-workspace",
-    });
-    expect(applyPluginAutoEnableMock).toHaveBeenCalledWith({
-      config: rawConfig,
-      env,
-      manifestRegistry,
-    });
-    expect(setCurrentPluginMetadataSnapshotMock).toHaveBeenCalledWith(metadataSnapshot, {
-      config: rawConfig,
-      compatibleConfigs: [resolvedConfig, rawConfig],
-      env,
-      workspaceDir: "/resolved-workspace",
-    });
-    expect(resolveDefaultAgentIdMock).toHaveBeenCalledWith(resolvedConfig);
-    expect(resolveAgentWorkspaceDirMock).toHaveBeenCalledWith(resolvedConfig, "default");
-  });
-
-  it("stores derived metadata as the reusable runtime snapshot", () => {
-    const derivedSnapshot = { ...metadataSnapshot } as typeof metadataSnapshot & {
-      registrySource: "derived";
-    };
-    derivedSnapshot.registrySource = "derived";
-    loadPluginMetadataSnapshotMock.mockReturnValueOnce(derivedSnapshot);
-
-    resolvePluginRuntimeLoadContext({
-      config: { plugins: {} },
-      env: { HOME: "/tmp/openclaw-home" } as NodeJS.ProcessEnv,
-    });
-
-    expect(setCurrentPluginMetadataSnapshotMock).toHaveBeenCalledWith(derivedSnapshot, {
-      config: { plugins: {} },
-      compatibleConfigs: [{ plugins: {} }, { plugins: {} }],
-      env: { HOME: "/tmp/openclaw-home" },
-      workspaceDir: "/resolved-workspace",
-    });
-    expect(clearCurrentPluginMetadataSnapshotMock).not.toHaveBeenCalled();
+    setRuntimeConfigSnapshot(config);
+    clearPluginMetadataLifecycleCaches();
   });
 
   it("uses the source runtime snapshot for plugin activation source config", () => {
-    const runtimeConfig = { plugins: {} };
-    const sourceConfig = {
-      plugins: {
-        allow: ["trusted-plugin"],
-      },
-    };
-
-    setRuntimeConfigSnapshot(runtimeConfig, sourceConfig);
-    loadConfigMock.mockReturnValue(runtimeConfig);
-
-    const context = resolvePluginRuntimeLoadContext();
-
-    expect(context.rawConfig).toBe(runtimeConfig);
+    const sourceConfig = { plugins: { allow: ["trusted-plugin"] } };
+    setRuntimeConfigSnapshot(config, sourceConfig);
+    const context = resolvePluginRuntimeLoadContext({ env });
+    expect(context.rawConfig).toBe(config);
     expect(context.activationSourceConfig).toBe(sourceConfig);
-    expect(applyPluginAutoEnableMock).toHaveBeenCalledWith({
-      config: runtimeConfig,
-      env: process.env,
-      manifestRegistry,
+    expect(applyPluginAutoEnableMock).toHaveBeenCalledWith({ config, env, manifestRegistry });
+  });
+
+  it("applies auto-enable against each operation's exact prepared metadata", () => {
+    const firstRegistry = { diagnostics: [], plugins: [] };
+    const secondRegistry = { diagnostics: [], plugins: [] };
+    const firstSnapshot = { ...metadataSnapshot, manifestRegistry: firstRegistry };
+    const secondSnapshot = { ...metadataSnapshot, manifestRegistry: secondRegistry };
+    const firstConfig = { plugins: { entries: { first: { enabled: true } } } };
+    const secondConfig = { plugins: { entries: { second: { enabled: true } } } };
+    applyPluginAutoEnableMock
+      .mockReturnValueOnce({ config: firstConfig, changes: [], autoEnabledReasons: {} })
+      .mockReturnValueOnce({ config: secondConfig, changes: [], autoEnabledReasons: {} });
+
+    const first = withPluginCache(createPluginCache(), () =>
+      resolvePluginRuntimeLoadContext({ config, env, metadataSnapshot: firstSnapshot }),
+    );
+    const second = withPluginCache(createPluginCache(), () =>
+      resolvePluginRuntimeLoadContext({ config, env, metadataSnapshot: secondSnapshot }),
+    );
+    expect(first.config).toBe(firstConfig);
+    expect(second.config).toBe(secondConfig);
+    expect(second.manifestRegistry).toBe(secondRegistry);
+    expect(applyPluginAutoEnableMock).toHaveBeenNthCalledWith(2, {
+      config,
+      env,
+      manifestRegistry: secondRegistry,
+      discovery: undefined,
     });
   });
 
-  it("threads install records from the metadata snapshot into the context and load options", () => {
-    const snapshotWithRecords = {
-      ...metadataSnapshot,
-      index: {
-        installRecords: {
-          demo: { source: "registry", version: "1.0.0" },
-        },
-        plugins: [],
-        policyHash: "policy",
-      },
+  it.each([
+    { scope: "explicit empty", pluginIds: [] },
+    { scope: "explicit owner", pluginIds: ["demo"] },
+  ])("projects $scope metadata from the prepared config-wide inventory", ({ pluginIds }) => {
+    const context = resolvePluginRuntimeLoadContext({ config, env, onlyPluginIds: pluginIds });
+
+    expect(context.metadataSnapshot?.pluginIds).toEqual(pluginIds);
+    expect(context.metadataSnapshot?.index).toBe(metadataSnapshot.index);
+    expect(resolveConfigWidePluginMetadataSnapshotMock).toHaveBeenCalledExactlyOnceWith({
+      config,
+      env,
+    });
+    expect(resolvePluginMetadataSnapshotMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps private load facts out of diagnostics while preserving registry copies", () => {
+    const configSentinel = "synthetic-private-config-sentinel";
+    const envSentinel = "synthetic-private-env-sentinel";
+    const privateConfig: OpenClawConfig = {
+      plugins: { entries: { demo: { config: { sentinel: configSentinel } } } },
     };
-    loadPluginMetadataSnapshotMock.mockReturnValueOnce(snapshotWithRecords);
+    const privateEnv = { ...env, PRIVATE_CONTEXT_TEST: envSentinel };
+    const context = resolvePluginRuntimeLoadContext({ config: privateConfig, env: privateEnv });
+    const registry = createEmptyPluginRegistry();
+    const selectedContextEngine = { engineId: "synthetic", owner: "plugin:original" };
+    setPluginRuntimeLoadContext(
+      registry,
+      { ...context, selectedContextEngine },
+      "original-registration",
+    );
+    const bound = getPluginRuntimeLoadContext(registry);
+    expect(bound).toMatchObject(context);
+    expect(bound?.config).toBe(privateConfig);
+    expect(bound?.env).toBe(privateEnv);
 
-    const context = resolvePluginRuntimeLoadContext({
-      config: { plugins: {} },
-      env: { HOME: "/tmp/openclaw-home" } as NodeJS.ProcessEnv,
+    const copy = { ...registry };
+    expect(getPluginRuntimeLoadContext(copy)).toBe(bound);
+    const reboundContext = {
+      ...context,
+      workspaceDir: "/rebound-workspace",
+      selectedContextEngine: { engineId: "synthetic", owner: "plugin:replacement" },
+      env: { ...privateEnv, PRIVATE_CONTEXT_TEST: `${envSentinel}-rebound` },
+    };
+    setPluginRuntimeLoadContext(copy, reboundContext, "replacement-registration");
+    expect(getPluginRuntimeLoadContext(copy)).toMatchObject({
+      ...reboundContext,
+      registrationConfigKey: "original-registration",
+      selectedContextEngine,
     });
+    expect(getPluginRuntimeLoadContext(copy)?.env).toBe(reboundContext.env);
+    expect(getPluginRuntimeLoadContext(registry)).toBe(bound);
 
-    expect(context.installRecords).toEqual({
-      demo: { source: "registry", version: "1.0.0" },
-    });
-    expect(buildPluginRuntimeLoadOptions(context).installRecords).toEqual({
-      demo: { source: "registry", version: "1.0.0" },
-    });
+    for (const carrier of [registry, copy]) {
+      for (const showHidden of [false, true]) {
+        const diagnostic = inspect(carrier, { depth: null, showHidden });
+        expect(diagnostic).not.toContain(configSentinel);
+        expect(diagnostic).not.toContain(envSentinel);
+      }
+    }
+  });
+
+  it("hashes immutable fleet activation inputs once across registry rebindings", () => {
+    const entries = Object.fromEntries(
+      Array.from({ length: 200 }, (_, i) => [`agent-${i}`, { name: `${i}` }]),
+    );
+    const fleetConfig = freezeJsonSnapshot({ agents: { entries } });
+    const fleetEnv = { HOME: "/tmp/openclaw-activation-fleet" };
+    const context = resolvePluginRuntimeLoadContext({ config: fleetConfig, env: fleetEnv });
+    const registry = createEmptyPluginRegistry();
+    const keys = vi.spyOn(Object, "keys");
+    try {
+      setPluginRuntimeLoadContext(registry, context);
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const activation = getReusablePluginRuntimeActivation(registry, {
+          config: fleetConfig,
+          env: fleetEnv,
+          workspaceDir: context.workspaceDir,
+          metadataSnapshot,
+        });
+        expect(activation?.config).toBe(fleetConfig);
+        expect(activation?.activationSourceConfig).toBe(fleetConfig);
+        setPluginRuntimeLoadContext(registry, context);
+      }
+      expect(keys.mock.calls.filter(([value]) => value === entries)).toHaveLength(1);
+    } finally {
+      keys.mockRestore();
+    }
   });
 
   it("builds plugin load options from the shared runtime context", () => {
     const context = resolvePluginRuntimeLoadContext({
-      config: { plugins: {} },
-      env: { HOME: "/tmp/openclaw-home" } as NodeJS.ProcessEnv,
+      config,
+      env,
+      preferBuiltPluginArtifacts: true,
       workspaceDir: "/explicit-workspace",
     });
 
+    expect(resolvePluginMetadataSnapshotMock).toHaveBeenCalledExactlyOnceWith({
+      allowWorkspaceScopedCurrent: true,
+      config: context.rawConfig,
+      env: context.env,
+      workspaceDir: "/explicit-workspace",
+    });
+    expect(resolveConfigWidePluginMetadataSnapshotMock).not.toHaveBeenCalled();
     expect(
       buildPluginRuntimeLoadOptions(context, {
         cache: false,
@@ -237,7 +224,9 @@ describe("resolvePluginRuntimeLoadContext", () => {
       env: context.env,
       logger: context.logger,
       manifestRegistry,
+      metadataSnapshot,
       installRecords: {},
+      preferBuiltPluginArtifacts: true,
       cache: false,
       activate: false,
       onlyPluginIds: ["demo"],

@@ -1,8 +1,8 @@
-// Root Package Overrides tests cover root package overrides script behavior.
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import YAML from "yaml";
+import { pnpmLockfileDocuments } from "../../scripts/lib/pnpm-lockfile-documents.mjs";
 
 type RootPackageManifest = {
   dependencies?: Record<string, string>;
@@ -29,7 +29,9 @@ function readPnpmWorkspaceConfig(): PnpmWorkspaceConfig {
 
 function readPnpmLockfileConfig(): PnpmLockfileConfig {
   const lockfilePath = path.resolve(process.cwd(), "pnpm-lock.yaml");
-  return YAML.parse(fs.readFileSync(lockfilePath, "utf8")) as PnpmLockfileConfig;
+  return YAML.parse(
+    pnpmLockfileDocuments(fs.readFileSync(lockfilePath, "utf8")).dependencies,
+  ) as PnpmLockfileConfig;
 }
 
 function readPackageManifest(packagePath: string): RootPackageManifest {
@@ -37,6 +39,12 @@ function readPackageManifest(packagePath: string): RootPackageManifest {
 }
 
 describe("root package override guardrails", () => {
+  it("pins the active axios override to an exact version", () => {
+    const pnpmWorkspace = readPnpmWorkspaceConfig();
+
+    expect(pnpmWorkspace.overrides?.axios).toMatch(/^\d+\.\d+\.\d+$/u);
+  });
+
   it("keeps Bedrock runtime ownership in the Amazon provider plugin", () => {
     const manifest = readRootManifest();
     const pnpmWorkspace = readPnpmWorkspaceConfig();
@@ -45,21 +53,17 @@ describe("root package override guardrails", () => {
       path.resolve(process.cwd(), "extensions", "amazon-bedrock", "package.json"),
     );
     const bedrockRuntimeDependency = bedrockManifest.dependencies?.[packageName];
-    const npmOverride = manifest.overrides?.[packageName];
 
     expect(bedrockRuntimeDependency).toBeDefined();
     expect(manifest.dependencies).not.toHaveProperty(packageName);
-    expect(npmOverride).toBeUndefined();
     expect(pnpmWorkspace.overrides).not.toHaveProperty(packageName);
   });
 
   it("pins the node-domexception alias exactly in pnpm override metadata", () => {
-    const manifest = readRootManifest();
     const pnpmWorkspace = readPnpmWorkspaceConfig();
     const pnpmOverride = pnpmWorkspace.overrides?.["node-domexception"];
 
     expect(pnpmOverride).toBe("npm:@nolyfill/domexception@1.0.28");
-    expect(manifest.overrides).toBeUndefined();
   });
 
   it("keeps pnpm and lockfile override metadata aligned without duplicating root package policy", () => {

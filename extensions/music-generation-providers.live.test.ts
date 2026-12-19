@@ -1,20 +1,12 @@
-// Music Generation Providers.Live.Test.Ts tests cover music generation providers plugin behavior.
 import {
   resolveApiKeyForProvider,
   resolveDefaultAgentDir,
 } from "openclaw/plugin-sdk/agent-runtime";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import {
   registerProviderPlugin,
   requireRegisteredProvider,
 } from "openclaw/plugin-sdk/plugin-test-runtime";
-import { getRuntimeConfig } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import {
-  DEFAULT_LIVE_MUSIC_MODELS,
-  collectProviderApiKeys,
-  encodePngRgba,
-  fillPixel,
-  getShellEnvAppliedKeys,
   isAuthErrorMessage,
   isBillingErrorMessage,
   isLiveProfileKeyModeEnabled,
@@ -24,18 +16,27 @@ import {
   isServerErrorMessage,
   isTimeoutErrorMessage,
   isTruthyEnvValue,
+  readLiveTestConfig,
+} from "openclaw/plugin-sdk/test-live";
+import { collectProviderApiKeys, getShellEnvAppliedKeys } from "openclaw/plugin-sdk/test-live-auth";
+import {
+  DEFAULT_LIVE_MUSIC_MODELS,
   parseCsvFilter,
   parseProviderModelMap,
   redactLiveApiKey,
-  resolveConfiguredLiveMusicModels,
-  resolveLiveMusicAuthStore,
-} from "openclaw/plugin-sdk/test-env";
-import { describe, expect, it } from "vitest";
+  resolveConfiguredLiveProviderModels,
+  resolveLiveAuthStore,
+} from "openclaw/plugin-sdk/test-media-generation";
+import { describe, expect, it, vi } from "vitest";
 import falPlugin from "./fal/index.js";
 import googlePlugin from "./google/index.js";
 import minimaxPlugin from "./minimax/index.js";
 import openrouterPlugin from "./openrouter/index.js";
-import { maybeLoadShellEnvForGenerationProviders } from "./test-support/generation-live-test-helpers.js";
+import {
+  createReferencePng,
+  maybeLoadShellEnvForGenerationProviders,
+  withPluginsEnabled,
+} from "./test-support/generation-live-test-helpers.js";
 
 const LIVE = isLiveTestEnabled();
 const REQUIRE_PROFILE_KEYS =
@@ -80,40 +81,13 @@ const CASES: LiveProviderCase[] = [
   .filter((entry) => (providerFilter ? providerFilter.has(entry.providerId) : true))
   .toSorted((left, right) => left.providerId.localeCompare(right.providerId));
 
-function withPluginsEnabled(cfg: OpenClawConfig): OpenClawConfig {
-  return {
-    ...cfg,
-    plugins: {
-      ...cfg.plugins,
-      enabled: true,
-    },
-  };
-}
-
 function createEditReferencePng(): Buffer {
-  const width = 192;
-  const height = 192;
-  const buf = Buffer.alloc(width * height * 4, 255);
-
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      fillPixel(buf, x, y, width, 250, 246, 240, 255);
+  return createReferencePng(192, 192, (x, y) => {
+    if (x >= 48 && x < 144 && y >= 48 && y < 144) {
+      return [34, 40, 49, 255];
     }
-  }
-
-  for (let y = 24; y < 168; y += 1) {
-    for (let x = 24; x < 168; x += 1) {
-      fillPixel(buf, x, y, width, 255, 143, 77, 255);
-    }
-  }
-
-  for (let y = 48; y < 144; y += 1) {
-    for (let x = 48; x < 144; x += 1) {
-      fillPixel(buf, x, y, width, 34, 40, 49, 255);
-    }
-  }
-
-  return encodePngRgba(buf, width, height);
+    return x >= 24 && x < 168 && y >= 24 && y < 168 ? [255, 143, 77, 255] : [250, 246, 240, 255];
+  });
 }
 
 function resolveProviderModelForLiveTest(providerId: string, modelRef: string): string {
@@ -136,6 +110,7 @@ function expectMusicLiveSweepPassed(params: {
   attempted: string[];
   failures: string[];
   providerFilter: Set<string> | null;
+  skip: (note: string) => void;
   skipped: string[];
 }): void {
   if (params.attempted.length === 0) {
@@ -145,7 +120,9 @@ function expectMusicLiveSweepPassed(params: {
         `[live:music-generation] requested provider filter produced no live attempts: ${formatProviderFilter(params.providerFilter)}; skipped=${params.skipped.join(", ") || "none"}`,
       );
     }
-    console.warn("[live:music-generation] no provider had usable auth; skipping assertions");
+    params.skip(
+      `[live:music-generation] no live music attempt completed; skipped=${params.skipped.join(", ") || "none"}`,
+    );
     return;
   }
   expect(params.failures).toStrictEqual([]);
@@ -194,9 +171,11 @@ function resolveLiveMusicSkipReason(providerId: string, error: unknown): string 
 describeLive("music generation provider live", () => {
   it(
     "covers generate plus declared edit paths with shell/profile auth",
-    async () => {
-      const cfg = withPluginsEnabled(getRuntimeConfig());
-      const configuredModels = resolveConfiguredLiveMusicModels(cfg);
+    async ({ skip }) => {
+      const cfg = withPluginsEnabled(await readLiveTestConfig());
+      const configuredModels = resolveConfiguredLiveProviderModels(
+        cfg.agents?.defaults?.mediaModels?.music,
+      );
       const agentDir = resolveDefaultAgentDir(cfg as never);
       const attempted: string[] = [];
       const skipped: string[] = [];
@@ -215,7 +194,7 @@ describeLive("music generation provider live", () => {
         }
 
         const hasLiveKeys = collectProviderApiKeys(testCase.providerId).length > 0;
-        const authStore = resolveLiveMusicAuthStore({
+        const authStore = resolveLiveAuthStore({
           requireProfileKeys: REQUIRE_PROFILE_KEYS,
           hasLiveKeys,
         });
@@ -281,7 +260,8 @@ describeLive("music generation provider live", () => {
           continue;
         }
 
-        if (!provider.capabilities.edit?.enabled) {
+        const edit = provider.capabilities.edit;
+        if (!edit?.enabled || edit.maxInputImagesByModel?.[providerModel] === 0) {
           continue;
         }
 
@@ -324,21 +304,40 @@ describeLive("music generation provider live", () => {
         `[live:music-generation] attempted=${attempted.join(", ") || "none"} skipped=${skipped.join(", ") || "none"} failures=${failures.join(" | ") || "none"} shellEnv=${getShellEnvAppliedKeys().join(", ") || "none"}`,
       );
 
-      expectMusicLiveSweepPassed({ attempted, failures, providerFilter, skipped });
+      expectMusicLiveSweepPassed({ attempted, failures, providerFilter, skip, skipped });
     },
     10 * 60_000,
   );
 });
 
 describe("music generation live provider filter coverage", () => {
+  it("skips unfiltered sweeps when no provider is attempted", () => {
+    const skip = vi.fn();
+    expect(() =>
+      expectMusicLiveSweepPassed({
+        attempted: [],
+        failures: [],
+        providerFilter: null,
+        skip,
+        skipped: ["minimax: no usable auth", "google: no model configured"],
+      }),
+    ).not.toThrow();
+    expect(skip).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("minimax: no usable auth, google: no model configured"),
+    );
+  });
+
   it("fails filtered sweeps when no requested provider is attempted", () => {
+    const skip = vi.fn();
     expect(() =>
       expectMusicLiveSweepPassed({
         attempted: [],
         failures: [],
         providerFilter: new Set(["minimax"]),
+        skip,
         skipped: ["minimax: no usable auth"],
       }),
     ).toThrow(/requested provider filter produced no live attempts: minimax/u);
+    expect(skip).not.toHaveBeenCalled();
   });
 });

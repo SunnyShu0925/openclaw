@@ -1,52 +1,84 @@
-/** Discovers plugin candidates from bundled, workspace, global, package, and bundle roots. */
 import fs from "node:fs";
 import path from "node:path";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
 } from "@openclaw/normalization-core/string-coerce";
+import { sortUniqueStrings } from "@openclaw/normalization-core/string-normalization";
+import { resolveIsNixMode } from "../config/paths.js";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
-import { satisfiesPluginApiRange } from "../infra/clawhub.js";
-import { readRootJsonObjectSync } from "../infra/json-files.js";
-import { tryReadJsonSync } from "../infra/json-files.js";
+import { isRootFileMissingFailure } from "../infra/boundary-file-read.js";
+import { hasErrnoCode } from "../infra/errno.js";
+import { INSTALL_TRANSACTION_DIR_PREFIX } from "../infra/install-safe-path.js";
 import { resolveUserPath } from "../utils.js";
 import { resolveCompatibilityHostVersion } from "../version.js";
 import { detectBundleManifestFormat, loadBundleManifest } from "./bundle-manifest.js";
-import { resolveSourceCheckoutDependencyDiagnostic } from "./bundled-dir.js";
 import {
-  buildLegacyBundledRootPath,
-  resolvePackagedBundledLoadPathAlias,
-} from "./bundled-load-path-aliases.js";
+  hasUsableBundledPluginTree,
+  isPluginInPackageBundledRoots,
+  resolveBundledPluginsDir,
+  resolveSourceCheckoutDependencyDiagnostic,
+} from "./bundled-dir.js";
+import { buildLegacyBundledRootPath } from "./bundled-load-path-aliases.js";
 import { listBundledSourceOverlayDirs } from "./bundled-source-overlays.js";
-import { shouldRejectHardlinkedPluginFiles } from "./hardlink-policy.js";
-import { readLegacyNpmPluginDeclaration } from "./legacy-npm-declaration.js";
+import {
+  isPluginCandidateInstallOwnerAmbiguous,
+  recordPluginCandidateInstallOwner,
+  resolvePluginCandidateInstallOwner,
+} from "./candidate-install-owner.js";
+import {
+  inspectPluginLoadPath,
+  pluginPathFailureDiagnostic,
+  shouldSkipIncompatiblePackagePluginApi,
+} from "./discovery-availability.js";
+import { addMissingRequiredPluginDiagnostics } from "./discovery-required-plugins.js";
+import type {
+  ConfiguredPluginDiscoveryParams,
+  PluginCandidate,
+  PluginDirectoryDiscoveryParams,
+  PluginDiscoveryResult,
+} from "./discovery.types.js";
+import {
+  isTrustedNixStorePluginRoot,
+  shouldRejectHardlinkedPluginFiles,
+} from "./hardlink-policy.js";
+import { hashStableJson } from "./installed-plugin-index-hash.js";
 import type { PluginBundleFormat, PluginDiagnostic, PluginFormat } from "./manifest-types.js";
 import {
   DEFAULT_PLUGIN_ENTRY_CANDIDATES,
   getPackageManifestMetadata,
   loadPluginManifest,
-  type PluginManifest,
   resolvePackageExtensionEntries,
-  type OpenClawPackageManifest,
-  type PackageExtensionResolution,
   type PackageManifest,
 } from "./manifest.js";
-import { resolvePackagePluginApiRange } from "./package-compat.js";
 import {
-  resolvePackageRuntimeExtensionSources,
+  preparePackEntryIds,
+  resolvePackageRuntimeExtensions,
   resolvePackageSetupSource,
+  type PackEntryIdHints,
 } from "./package-entry-resolution.js";
-import { formatPosixMode, isPathInside, safeRealpathSync, safeStatSync } from "./path-safety.js";
+import { PUBLIC_SURFACE_SOURCE_EXTENSIONS } from "./package-entrypoints.js";
+import { formatPosixMode, isPathInside } from "./path-safety.js";
+import {
+  parsePluginCacheJson,
+  pluginCacheExistsSync,
+  pluginCacheRealpathSync,
+  pluginCacheStatSync,
+  readPluginCacheDirectory,
+  refreshPluginCacheStat,
+  readPluginCacheFile,
+} from "./plugin-cache-files.js";
+import type { PluginDirectoryEntry } from "./plugin-cache-files.types.js";
+import { getPluginCache } from "./plugin-cache.js";
 import { tracePluginLifecyclePhase } from "./plugin-lifecycle-trace.js";
 import type { PluginOrigin } from "./plugin-origin.types.js";
-import { withPluginScanExistenceCache } from "./plugin-scan-existence-cache.js";
-import { resolvePluginSourceRoots } from "./roots.js";
-import {
-  normalizePluginDependencySpecs,
-  type PluginDependencySpecMap,
-} from "./status-dependencies-core.js";
+import { groupPluginRecords } from "./record-groups.js";
+import { resolvePluginSourceRoots, type PluginSourceRoots } from "./roots.js";
+import { normalizePluginDependencySpecs } from "./status-dependencies-core.js";
 
-const EXTENSION_EXTS = new Set([".ts", ".js", ".mts", ".cts", ".mjs", ".cjs"]);
+export type { PluginCandidate, PluginDiscoveryResult } from "./discovery.types.js";
+
 const SCANNED_DIRECTORY_IGNORE_NAMES = new Set([
   ".git",
   ".hg",
@@ -59,81 +91,23 @@ const SCANNED_DIRECTORY_IGNORE_NAMES = new Set([
   "dist",
   "node_modules",
 ]);
-const PACKAGE_MANIFEST_CACHE_MAX_ENTRIES = 512;
-const packageManifestProcessCache = new Map<
-  string,
-  { mtimeMs: number; size: number; manifest: PackageManifest | null }
->();
+type PluginDiscoveryRootScope = "all" | "bundled";
 
-/** One potential plugin root discovered before manifest validation and registry normalization. */
-export type PluginCandidate = {
-  idHint: string;
-  source: string;
-  setupSource?: string;
-  rootDir: string;
-  origin: PluginOrigin;
-  format?: PluginFormat;
-  bundleFormat?: PluginBundleFormat;
-  workspaceDir?: string;
-  packageName?: string;
-  packageVersion?: string;
-  packageDescription?: string;
-  packageDir?: string;
-  packageManifest?: OpenClawPackageManifest;
-  packageDependencies?: PluginDependencySpecMap;
-  packageOptionalDependencies?: PluginDependencySpecMap;
-  bundledManifestId?: string;
-  bundledManifest?: PluginManifest;
-  bundledManifestPath?: string;
-  requiredPluginIds?: string[];
-  requiredPluginSource?: string;
-  rawPackageManifest?: PackageManifest;
-};
-
-/** Discovery candidates plus warnings/errors emitted while scanning roots. */
-export type PluginDiscoveryResult = {
-  candidates: PluginCandidate[];
-  diagnostics: PluginDiagnostic[];
-};
-
-function currentUid(overrideUid?: number | null): number | null {
-  if (overrideUid !== undefined) {
-    return overrideUid;
-  }
-  if (process.platform === "win32") {
-    return null;
-  }
-  if (typeof process.getuid !== "function") {
+function currentUid(): number | null {
+  if (process.platform === "win32" || typeof process.getuid !== "function") {
     return null;
   }
   return process.getuid();
 }
 
-export type CandidateBlockReason =
-  | "source_escapes_root"
-  | "path_stat_failed"
-  | "path_world_writable"
-  | "path_suspicious_ownership";
-
-type CandidateBlockIssue = {
-  reason: CandidateBlockReason;
-  sourcePath: string;
-  rootPath: string;
-  targetPath: string;
-  sourceRealPath?: string;
-  rootRealPath?: string;
-  modeBits?: number;
-  foundUid?: number;
-  expectedUid?: number;
-};
+type CandidateBlockIssue = Omit<PluginDiagnostic, "level" | "pluginId">;
 
 function checkSourceEscapesRoot(params: {
   source: string;
   rootDir: string;
-  realpathCache: Map<string, string>;
 }): CandidateBlockIssue | null {
-  const sourceRealPath = safeRealpathSync(params.source, params.realpathCache);
-  const rootRealPath = safeRealpathSync(params.rootDir, params.realpathCache);
+  const sourceRealPath = pluginCacheRealpathSync(params.source);
+  const rootRealPath = pluginCacheRealpathSync(params.rootDir);
   if (!sourceRealPath || !rootRealPath) {
     return null;
   }
@@ -141,16 +115,13 @@ function checkSourceEscapesRoot(params: {
     return null;
   }
   return {
-    reason: "source_escapes_root",
-    sourcePath: params.source,
-    rootPath: params.rootDir,
-    targetPath: params.source,
-    sourceRealPath,
-    rootRealPath,
+    source: params.source,
+    message: `blocked plugin candidate: source escapes plugin root (${params.source} -> ${sourceRealPath}; root=${rootRealPath})`,
   };
 }
 
 function checkPathStatAndPermissions(params: {
+  env: NodeJS.ProcessEnv;
   source: string;
   rootDir: string;
   origin: PluginOrigin;
@@ -167,44 +138,43 @@ function checkPathStatAndPermissions(params: {
       continue;
     }
     seen.add(normalized);
-    let stat = safeStatSync(targetPath);
+    let stat;
+    try {
+      stat = pluginCacheStatSync(targetPath, true);
+    } catch (error) {
+      if (!hasErrnoCode(error, "ENOENT") && !hasErrnoCode(error, "ENOTDIR")) {
+        return pluginPathFailureDiagnostic(targetPath, params.origin, error);
+      }
+    }
     if (!stat) {
       return {
-        reason: "path_stat_failed",
-        sourcePath: params.source,
-        rootPath: params.rootDir,
-        targetPath,
+        source: targetPath,
+        message: `blocked plugin candidate: cannot stat path (${targetPath})`,
       };
     }
     let modeBits = stat.mode & 0o777;
-    if ((modeBits & 0o002) !== 0 && params.origin === "bundled") {
-      // npm/global installs can create package-managed extension dirs without
-      // directory entries in the tarball, which may widen them to 0777.
-      // Tighten bundled dirs in place before applying the normal safety gate.
+    if (
+      (modeBits & 0o002) !== 0 &&
+      params.origin === "bundled" &&
+      getPluginCache().discoveryPermissionPolicy === "repair"
+    ) {
       try {
         fs.chmodSync(targetPath, modeBits & ~0o022);
-        const repairedStat = safeStatSync(targetPath);
+        const repairedStat = refreshPluginCacheStat(targetPath);
         if (!repairedStat) {
           return {
-            reason: "path_stat_failed",
-            sourcePath: params.source,
-            rootPath: params.rootDir,
-            targetPath,
+            source: targetPath,
+            message: `blocked plugin candidate: cannot stat path (${targetPath})`,
           };
         }
         stat = repairedStat;
         modeBits = repairedStat.mode & 0o777;
-      } catch {
-        // Fall through to the normal block path below when repair is not possible.
-      }
+      } catch {}
     }
     if ((modeBits & 0o002) !== 0) {
       return {
-        reason: "path_world_writable",
-        sourcePath: params.source,
-        rootPath: params.rootDir,
-        targetPath,
-        modeBits,
+        source: targetPath,
+        message: `blocked plugin candidate: world-writable path (${targetPath}, mode=${formatPosixMode(modeBits)})`,
       };
     }
     if (
@@ -212,1374 +182,974 @@ function checkPathStatAndPermissions(params: {
       params.uid !== null &&
       typeof stat.uid === "number" &&
       stat.uid !== params.uid &&
-      stat.uid !== 0
+      stat.uid !== 0 &&
+      !isTrustedNixStorePluginRoot({ rootDir: params.rootDir, env: params.env })
     ) {
       return {
-        reason: "path_suspicious_ownership",
-        sourcePath: params.source,
-        rootPath: params.rootDir,
-        targetPath,
-        foundUid: stat.uid,
-        expectedUid: params.uid,
+        source: targetPath,
+        message: `blocked plugin candidate: suspicious ownership (${targetPath}, uid=${stat.uid}, expected uid=${params.uid} or root)`,
       };
     }
   }
   return null;
 }
 
-function findCandidateBlockIssue(params: {
-  source: string;
-  rootDir: string;
-  origin: PluginOrigin;
-  ownershipUid?: number | null;
-  realpathCache: Map<string, string>;
-}): CandidateBlockIssue | null {
-  const escaped = checkSourceEscapesRoot({
-    source: params.source,
-    rootDir: params.rootDir,
-    realpathCache: params.realpathCache,
-  });
-  if (escaped) {
-    return escaped;
-  }
-  return checkPathStatAndPermissions({
-    source: params.source,
-    rootDir: params.rootDir,
-    origin: params.origin,
-    uid: currentUid(params.ownershipUid),
-  });
-}
-
-function formatCandidateBlockMessage(issue: CandidateBlockIssue): string {
-  if (issue.reason === "source_escapes_root") {
-    return `blocked plugin candidate: source escapes plugin root (${issue.sourcePath} -> ${issue.sourceRealPath}; root=${issue.rootRealPath})`;
-  }
-  if (issue.reason === "path_stat_failed") {
-    return `blocked plugin candidate: cannot stat path (${issue.targetPath})`;
-  }
-  if (issue.reason === "path_world_writable") {
-    return `blocked plugin candidate: world-writable path (${issue.targetPath}, mode=${formatPosixMode(issue.modeBits ?? 0)})`;
-  }
-  return `blocked plugin candidate: suspicious ownership (${issue.targetPath}, uid=${issue.foundUid}, expected uid=${issue.expectedUid} or root)`;
-}
-
-function isUnsafePluginCandidate(params: {
-  source: string;
-  rootDir: string;
-  origin: PluginOrigin;
-  pluginId?: string;
-  diagnostics: PluginDiagnostic[];
-  ownershipUid?: number | null;
-  realpathCache: Map<string, string>;
-}): boolean {
-  const issue = findCandidateBlockIssue({
-    source: params.source,
-    rootDir: params.rootDir,
-    origin: params.origin,
-    ownershipUid: params.ownershipUid,
-    realpathCache: params.realpathCache,
-  });
-  if (!issue) {
-    return false;
-  }
-  params.diagnostics.push({
-    level: "warn",
-    ...(params.pluginId ? { pluginId: params.pluginId } : {}),
-    source: issue.targetPath,
-    message: formatCandidateBlockMessage(issue),
-  });
-  return true;
-}
-
 function isExtensionFile(filePath: string): boolean {
   const ext = path.extname(filePath);
-  if (!EXTENSION_EXTS.has(ext)) {
+  if (!PUBLIC_SURFACE_SOURCE_EXTENSIONS.some((extension) => extension === ext)) {
     return false;
   }
-  if (filePath.endsWith(".d.ts")) {
+  if (/\.d\.[cm]?ts$/.test(filePath)) {
     return false;
   }
   const baseName = normalizeLowercaseStringOrEmpty(path.basename(filePath));
-  return (
-    !baseName.includes(".test.") &&
-    !baseName.includes(".live.test.") &&
-    !baseName.includes(".e2e.test.")
-  );
+  return !baseName.includes(".test.");
 }
 
 function shouldIgnoreScannedDirectory(dirName: string): boolean {
   const normalized = normalizeLowercaseStringOrEmpty(dirName);
-  if (!normalized) {
-    return true;
-  }
-  if (SCANNED_DIRECTORY_IGNORE_NAMES.has(normalized)) {
-    return true;
-  }
-  if (normalized.endsWith(".bak")) {
-    return true;
-  }
-  if (normalized.includes(".backup-")) {
-    return true;
-  }
-  if (normalized.includes(".disabled")) {
-    return true;
-  }
-  return false;
+  return (
+    !normalized ||
+    SCANNED_DIRECTORY_IGNORE_NAMES.has(normalized) ||
+    normalized.startsWith(INSTALL_TRANSACTION_DIR_PREFIX) ||
+    normalized.endsWith(".bak") ||
+    normalized.includes(".backup-") ||
+    normalized.includes(".disabled")
+  );
 }
 
-function resolveScannedEntryType(entry: fs.Dirent, fullPath: string): "file" | "directory" | null {
-  if (entry.isFile()) {
-    return "file";
-  }
-  if (entry.isDirectory()) {
-    return "directory";
-  }
-  if (!entry.isSymbolicLink()) {
-    return null;
-  }
-
-  const stat = safeStatSync(fullPath);
-  if (!stat) {
-    return null;
-  }
-  if (stat.isFile()) {
-    return "file";
-  }
-  if (stat.isDirectory()) {
-    return "directory";
-  }
-  return null;
-}
-
-function resolvesToSameDirectory(
-  left: string | undefined,
-  right: string | undefined,
-  realpathCache: Map<string, string>,
-): boolean {
+function resolvesToSameDirectory(left: string | undefined, right: string | undefined): boolean {
   if (!left || !right) {
     return false;
   }
-  const leftRealPath = safeRealpathSync(left, realpathCache);
-  const rightRealPath = safeRealpathSync(right, realpathCache);
+  const leftRealPath = pluginCacheRealpathSync(left);
+  const rightRealPath = pluginCacheRealpathSync(right);
   if (leftRealPath && rightRealPath) {
     return leftRealPath === rightRealPath;
   }
   return path.resolve(left) === path.resolve(right);
 }
 
-function createDiscoveryResult(): PluginDiscoveryResult {
-  return {
-    candidates: [],
-    diagnostics: [],
-  };
-}
-
-function mergeDiscoveryResult(
-  target: PluginDiscoveryResult,
-  source: PluginDiscoveryResult,
-  seenSources: Set<string>,
-  seenDiagnostics: Set<string>,
+function mergeCandidateInstallOwner(
+  existing: PluginCandidate,
+  candidateOwner: string | undefined,
+  candidateOwnerAmbiguous: boolean,
 ): void {
-  for (const candidate of source.candidates) {
-    const key = candidate.source;
-    if (seenSources.has(key)) {
-      continue;
-    }
-    seenSources.add(key);
-    target.candidates.push(candidate);
-  }
-  for (const diagnostic of source.diagnostics) {
-    const key = [
-      diagnostic.level,
-      diagnostic.pluginId ?? "",
-      diagnostic.source ?? "",
-      diagnostic.message,
-    ].join("\0");
-    if (seenDiagnostics.has(key)) {
-      continue;
-    }
-    seenDiagnostics.add(key);
-    target.diagnostics.push(diagnostic);
-  }
-}
-
-function addMissingRequiredPluginDiagnostics(result: PluginDiscoveryResult): void {
-  const candidateIds = new Set(result.candidates.map((candidate) => candidate.idHint));
-  const seen = new Set<string>();
-  for (const candidate of result.candidates) {
-    for (const requiredPluginId of candidate.requiredPluginIds ?? []) {
-      if (candidateIds.has(requiredPluginId) || requiredPluginId === candidate.idHint) {
-        continue;
-      }
-      const key = `${candidate.idHint}\0${requiredPluginId}`;
-      if (seen.has(key)) {
-        continue;
-      }
-      seen.add(key);
-      result.diagnostics.push({
-        level: "warn",
-        pluginId: candidate.idHint,
-        source: candidate.requiredPluginSource ?? candidate.source,
-        message: `plugin "${candidate.idHint}" requires plugin "${requiredPluginId}"; install "${requiredPluginId}" to use it`,
-      });
-    }
+  const existingOwner = resolvePluginCandidateInstallOwner(existing);
+  const ownerConflict = existingOwner && candidateOwner && existingOwner !== candidateOwner;
+  if (
+    isPluginCandidateInstallOwnerAmbiguous(existing) ||
+    candidateOwnerAmbiguous ||
+    ownerConflict
+  ) {
+    recordPluginCandidateInstallOwner(existing, undefined, true);
+  } else if (candidateOwner) {
+    recordPluginCandidateInstallOwner(existing, candidateOwner);
   }
 }
 
 type InstalledPluginRecordPath = {
   path: string;
   requireBuiltRuntimeEntry: boolean;
+  installOwner?: string;
+  installOwnerAmbiguous?: true;
 };
 
-function isLinkedLocalPluginRecord(params: {
-  record: PluginInstallRecord;
-  env: NodeJS.ProcessEnv;
-  realpathCache: Map<string, string>;
-}): boolean {
-  if (params.record.source !== "path") {
-    return false;
-  }
-  if (
-    typeof params.record.sourcePath !== "string" ||
-    !params.record.sourcePath.trim() ||
-    typeof params.record.installPath !== "string" ||
-    !params.record.installPath.trim()
-  ) {
-    return false;
-  }
-  return resolvesToSameDirectory(
-    resolveUserPath(params.record.sourcePath, params.env),
-    resolveUserPath(params.record.installPath, params.env),
-    params.realpathCache,
-  );
-}
-
-function collectInstalledPluginRecordPaths(
+function prepareInstalledPluginPaths(
   installRecords: Record<string, PluginInstallRecord> | undefined,
   env: NodeJS.ProcessEnv,
-  realpathCache: Map<string, string>,
-): InstalledPluginRecordPath[] {
-  const paths: InstalledPluginRecordPath[] = [];
-  const seen = new Set<string>();
-  for (const record of Object.values(installRecords ?? {})) {
-    const rawPath =
-      typeof record.installPath === "string" && record.installPath.trim()
-        ? record.installPath
-        : typeof record.sourcePath === "string" && record.sourcePath.trim()
-          ? record.sourcePath
-          : undefined;
-    if (!rawPath) {
-      continue;
-    }
-    const resolved = resolveUserPath(rawPath, env);
-    if (seen.has(resolved) || !fs.existsSync(resolved)) {
-      continue;
-    }
-    seen.add(resolved);
-    paths.push({
-      path: resolved,
-      requireBuiltRuntimeEntry: !isLinkedLocalPluginRecord({ record, env, realpathCache }),
-    });
-  }
-  return paths;
-}
-
-// Discovery follows the install ledger's primary path choice; managed
-// classification needs every recorded path so a sourcePath under the global
-// extensions root does not get rescanned as an untracked local plugin.
-function collectManagedPluginRecordPaths(
-  installRecords: Record<string, PluginInstallRecord> | undefined,
-  env: NodeJS.ProcessEnv,
-): string[] {
-  const paths: string[] = [];
-  const seen = new Set<string>();
-  for (const record of Object.values(installRecords ?? {})) {
-    for (const rawPath of [record.installPath, record.sourcePath]) {
-      if (typeof rawPath !== "string" || !rawPath.trim()) {
+  diagnostics: PluginDiagnostic[],
+) {
+  const byPath = new Map<string, InstalledPluginRecordPath>();
+  const installedPluginDirKeys = new Set<string>();
+  const managedPluginDirs = new Set<string>();
+  const resolveRecordPath = (rawPath: string | undefined) =>
+    typeof rawPath === "string" && rawPath.trim() ? resolveUserPath(rawPath, env) : undefined;
+  for (const [installOwner, record] of Object.entries(installRecords ?? {})) {
+    const installPath = resolveRecordPath(record.installPath);
+    const sourcePath = resolveRecordPath(record.sourcePath);
+    // Archived sources may be unavailable; only the selected location owns discovery.
+    const resolved = installPath ?? sourcePath;
+    const present = new Set<string>();
+    for (const recordedPath of [installPath, sourcePath]) {
+      if (!recordedPath) {
         continue;
       }
-      const resolved = resolveUserPath(rawPath, env);
-      if (seen.has(resolved) || !fs.existsSync(resolved)) {
-        continue;
+      try {
+        if (!pluginCacheStatSync(recordedPath, recordedPath === resolved)) {
+          continue;
+        }
+        present.add(recordedPath);
+        const key = resolveManagedPluginDirKey(recordedPath);
+        if (key) {
+          managedPluginDirs.add(key);
+        }
+      } catch (error) {
+        if (!hasErrnoCode(error, "ENOENT") && !hasErrnoCode(error, "ENOTDIR")) {
+          diagnostics.push(pluginPathFailureDiagnostic(recordedPath, "global", error));
+        }
       }
-      seen.add(resolved);
-      paths.push(resolved);
+    }
+    if (!resolved || !present.has(resolved)) {
+      continue;
+    }
+    const pathKey = pluginCacheRealpathSync(resolved) ?? path.resolve(resolved);
+    const requireBuiltRuntimeEntry = !(
+      record.source === "path" &&
+      installPath &&
+      sourcePath &&
+      resolvesToSameDirectory(installPath, sourcePath)
+    );
+    const existing = byPath.get(pathKey);
+    if (existing) {
+      existing.requireBuiltRuntimeEntry ||= requireBuiltRuntimeEntry;
+      if (existing.installOwner !== installOwner) {
+        delete existing.installOwner;
+        existing.installOwnerAmbiguous = true;
+        diagnostics.push({
+          level: "error",
+          source: resolved,
+          message:
+            "multiple plugin install records claim the same package path; refresh or reinstall the package before using managed lifecycle actions",
+        });
+      }
+    } else {
+      byPath.set(pathKey, { path: resolved, requireBuiltRuntimeEntry, installOwner });
+      const dirKey = resolveManagedPluginDirKey(resolved);
+      if (dirKey) {
+        installedPluginDirKeys.add(dirKey);
+      }
     }
   }
-  return paths;
+  return { installedPaths: [...byPath.values()], installedPluginDirKeys, managedPluginDirs };
 }
 
-function resolveManagedPluginDirKey(
-  installedPath: string,
-  realpathCache: Map<string, string>,
-): string | null {
-  const stat = safeStatSync(installedPath);
+function resolveManagedPluginDirKey(installedPath: string): string | null {
+  const stat = pluginCacheStatSync(installedPath);
   if (!stat) {
     return null;
   }
   const pluginDir = stat.isFile() ? path.dirname(installedPath) : installedPath;
-  return safeRealpathSync(pluginDir, realpathCache) ?? path.resolve(pluginDir);
-}
-
-function collectManagedPluginDirKeys(
-  installedPaths: readonly string[],
-  realpathCache: Map<string, string>,
-): Set<string> {
-  const dirs = new Set<string>();
-  for (const installedPath of installedPaths) {
-    const key = resolveManagedPluginDirKey(installedPath, realpathCache);
-    if (key) {
-      dirs.add(key);
-    }
-  }
-  return dirs;
+  return pluginCacheRealpathSync(pluginDir) ?? path.resolve(pluginDir);
 }
 
 function isManagedPluginDir(params: {
   dir: string;
   realpath?: string;
   managedPluginDirs?: Set<string>;
-  realpathCache: Map<string, string>;
 }): boolean {
   if (!params.managedPluginDirs || params.managedPluginDirs.size === 0) {
     return false;
   }
-  const key =
-    params.realpath ??
-    safeRealpathSync(params.dir, params.realpathCache) ??
-    path.resolve(params.dir);
+  const key = params.realpath ?? pluginCacheRealpathSync(params.dir) ?? path.resolve(params.dir);
   return params.managedPluginDirs.has(key);
 }
 
-function readPackageManifest(
-  dir: string,
-  rejectHardlinks = true,
-  rootRealPath?: string,
-): PackageManifest | null {
-  const result = readRootJsonObjectSync({
-    rootDir: dir,
-    ...(rootRealPath !== undefined ? { rootRealPath } : {}),
-    relativePath: "package.json",
-    boundaryLabel: "plugin package directory",
-    rejectHardlinks,
-  });
-  return result.ok ? (result.value as PackageManifest) : null;
-}
-
-function readTrustedPackageManifest(dir: string): PackageManifest | null {
-  return tryReadJsonSync<PackageManifest>(path.join(dir, "package.json"));
-}
-
-function readPackageManifestStat(dir: string): { mtimeMs: number; size: number } | null {
-  try {
-    const stat = fs.statSync(path.join(dir, "package.json"));
-    return stat.isFile() ? { mtimeMs: stat.mtimeMs, size: stat.size } : null;
-  } catch {
-    return null;
-  }
-}
-
-function prunePackageManifestProcessCache(): void {
-  while (packageManifestProcessCache.size > PACKAGE_MANIFEST_CACHE_MAX_ENTRIES) {
-    const oldest = packageManifestProcessCache.keys().next().value;
-    if (oldest === undefined) {
-      return;
-    }
-    packageManifestProcessCache.delete(oldest);
-  }
-}
-
-function readCandidatePackageManifest(params: {
+function readPackageManifest(params: {
   dir: string;
-  origin: PluginOrigin;
   rejectHardlinks: boolean;
   rootRealPath?: string;
-  packageManifestCache?: Map<string, PackageManifest | null>;
+  origin: PluginOrigin;
+  diagnostics: PluginDiagnostic[];
 }): PackageManifest | null {
-  const trustMode =
-    params.origin === "bundled"
-      ? "trusted"
-      : params.rejectHardlinks
-        ? "external-reject"
-        : "external-allow";
-  const cacheKey = `${trustMode}:${params.rootRealPath ?? path.resolve(params.dir)}`;
-  const cached = params.packageManifestCache?.get(cacheKey);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const canUseProcessCache = params.origin === "bundled" || !params.rejectHardlinks;
-  const manifestStat = readPackageManifestStat(params.dir);
-  if (canUseProcessCache && manifestStat !== null) {
-    const processCached = packageManifestProcessCache.get(cacheKey);
+  const file = readPluginCacheFile({
+    rootDir: params.dir,
+    ...(params.rootRealPath !== undefined ? { rootRealPath: params.rootRealPath } : {}),
+    relativePath: "package.json",
+    rejectHardlinks: params.rejectHardlinks,
+  });
+  if (!file.ok) {
     if (
-      processCached?.mtimeMs === manifestStat.mtimeMs &&
-      processCached.size === manifestStat.size
+      !(file.failure.reason === "path" && !file.failure.error) &&
+      !isRootFileMissingFailure(file.failure)
     ) {
-      params.packageManifestCache?.set(cacheKey, processCached.manifest);
-      return processCached.manifest;
+      params.diagnostics.push(
+        pluginPathFailureDiagnostic(
+          path.join(params.dir, "package.json"),
+          params.origin,
+          file.failure.error ?? file.failure,
+        ),
+      );
     }
+    return null;
   }
-  const manifest =
-    params.origin === "bundled"
-      ? readTrustedPackageManifest(params.dir)
-      : readPackageManifest(params.dir, params.rejectHardlinks, params.rootRealPath);
-  params.packageManifestCache?.set(cacheKey, manifest);
-  if (canUseProcessCache && manifestStat !== null) {
-    packageManifestProcessCache.set(cacheKey, { ...manifestStat, manifest });
-    prunePackageManifestProcessCache();
-  }
-  return manifest;
+  const parsed = parsePluginCacheJson(file);
+  return parsed.ok && isRecord(parsed.value) ? (parsed.value as PackageManifest) : null;
 }
 
-function deriveIdHint(params: {
-  filePath: string;
-  manifestId?: string;
-  packageName?: string;
-  hasMultipleExtensions: boolean;
-}): string {
-  const base = path.basename(params.filePath, path.extname(params.filePath));
-  const rawManifestId = params.manifestId?.trim();
-  if (rawManifestId) {
-    return params.hasMultipleExtensions ? `${rawManifestId}/${base}` : rawManifestId;
-  }
-  const rawPackageName = params.packageName?.trim();
-  if (!rawPackageName) {
-    return base;
-  }
-
-  // Prefer the unscoped name so config keys stay stable even when the npm
-  // package is scoped (example: @openclaw/voice-call -> voice-call).
-  const unscoped = rawPackageName.includes("/")
-    ? (rawPackageName.split("/").pop() ?? rawPackageName)
-    : rawPackageName;
-  const normalizedPackageId =
-    unscoped.endsWith("-provider") && unscoped.length > "-provider".length
-      ? unscoped.slice(0, -"-provider".length)
-      : unscoped.endsWith("-plugin") && unscoped.length > "-plugin".length
-        ? unscoped.slice(0, -"-plugin".length)
-        : unscoped;
-
-  if (!params.hasMultipleExtensions) {
-    return normalizedPackageId;
-  }
-  return `${normalizedPackageId}/${base}`;
-}
-
-function derivePackagePluginIdHint(params: {
-  manifestId?: string;
-  packageName?: string;
-}): string | undefined {
-  const rawManifestId = params.manifestId?.trim();
-  if (rawManifestId) {
-    return rawManifestId;
-  }
-  const rawPackageName = params.packageName?.trim();
+function derivePackagePluginIdHint(packageName: unknown): string | undefined {
+  const rawPackageName = normalizeOptionalString(packageName);
   if (!rawPackageName) {
     return undefined;
   }
-  const unscoped = rawPackageName.includes("/")
-    ? (rawPackageName.split("/").pop() ?? rawPackageName)
-    : rawPackageName;
-  return unscoped.endsWith("-provider") && unscoped.length > "-provider".length
-    ? unscoped.slice(0, -"-provider".length)
-    : unscoped;
-}
-
-function pushInvalidPackageExtensionDiagnostic(params: {
-  resolution: PackageExtensionResolution;
-  source: string;
-  diagnostics: PluginDiagnostic[];
-}): boolean {
-  if (params.resolution.status === "invalid") {
-    params.diagnostics.push({
-      level: "error",
-      source: params.source,
-      message: params.resolution.error,
-    });
-    return true;
-  }
-  if (params.resolution.status === "empty") {
-    params.diagnostics.push({
-      level: "error",
-      source: params.source,
-      message: "package.json openclaw.extensions is empty",
-    });
-    return true;
-  }
-  return false;
-}
-
-type ResolvedCandidateManifest = {
-  manifest: PluginManifest;
-  manifestPath: string;
-};
-
-function resolveCandidateManifest(
-  rootDir: string,
-  rejectHardlinks: boolean,
-  rootRealPath?: string,
-): ResolvedCandidateManifest | undefined {
-  const manifest = loadPluginManifest(rootDir, rejectHardlinks, rootRealPath);
-  return manifest.ok
-    ? { manifest: manifest.manifest, manifestPath: manifest.manifestPath }
-    : undefined;
-}
-
-function addCandidate(params: {
-  candidates: PluginCandidate[];
-  diagnostics: PluginDiagnostic[];
-  seen: Set<string>;
-  idHint: string;
-  source: string;
-  setupSource?: string;
-  rootDir: string;
-  origin: PluginOrigin;
-  format?: PluginFormat;
-  bundleFormat?: PluginBundleFormat;
-  ownershipUid?: number | null;
-  workspaceDir?: string;
-  manifest?: PackageManifest | null;
-  packageDir?: string;
-  bundledManifestId?: string;
-  bundledManifest?: PluginManifest;
-  bundledManifestPath?: string;
-  requiredPluginIds?: string[];
-  requiredPluginSource?: string;
-  realpathCache: Map<string, string>;
-}) {
-  const resolved = path.resolve(params.source);
-  if (params.seen.has(resolved)) {
-    return;
-  }
-  const resolvedRoot =
-    safeRealpathSync(params.rootDir, params.realpathCache) ?? path.resolve(params.rootDir);
-  if (
-    isUnsafePluginCandidate({
-      source: resolved,
-      rootDir: resolvedRoot,
-      origin: params.origin,
-      pluginId: params.idHint,
-      diagnostics: params.diagnostics,
-      ownershipUid: params.ownershipUid,
-      realpathCache: params.realpathCache,
-    })
-  ) {
-    params.seen.add(resolved);
-    return;
-  }
-  params.seen.add(resolved);
-  const manifest = params.manifest ?? null;
-  const packageManifest = getPackageManifestMetadata(manifest ?? undefined);
-  const packageDependencies = normalizePluginDependencySpecs({
-    dependencies: manifest?.dependencies,
-    optionalDependencies: manifest?.optionalDependencies,
-  });
-  params.candidates.push({
-    idHint: params.idHint,
-    source: resolved,
-    setupSource: params.setupSource,
-    rootDir: resolvedRoot,
-    origin: params.origin,
-    format: params.format ?? "openclaw",
-    bundleFormat: params.bundleFormat,
-    workspaceDir: params.workspaceDir,
-    packageName: normalizeOptionalString(manifest?.name),
-    packageVersion: normalizeOptionalString(manifest?.version),
-    packageDescription: normalizeOptionalString(manifest?.description),
-    packageDir: params.packageDir,
-    packageManifest,
-    packageDependencies: packageDependencies.dependencies,
-    packageOptionalDependencies: packageDependencies.optionalDependencies,
-    rawPackageManifest: manifest ?? undefined,
-    bundledManifestId: params.bundledManifestId,
-    bundledManifest: params.bundledManifest,
-    bundledManifestPath: params.bundledManifestPath,
-    ...(params.requiredPluginIds && params.requiredPluginIds.length > 0
-      ? { requiredPluginIds: params.requiredPluginIds }
-      : {}),
-    ...(params.requiredPluginSource ? { requiredPluginSource: params.requiredPluginSource } : {}),
-  });
-}
-
-function discoverBundleInRoot(params: {
-  rootDir: string;
-  origin: PluginOrigin;
-  env: NodeJS.ProcessEnv;
-  ownershipUid?: number | null;
-  workspaceDir?: string;
-  manifest?: PackageManifest | null;
-  candidates: PluginCandidate[];
-  diagnostics: PluginDiagnostic[];
-  seen: Set<string>;
-  realpathCache: Map<string, string>;
-}): "added" | "invalid" | "none" {
-  return withPluginScanExistenceCache(() => {
-    const bundleFormat = detectBundleManifestFormat(params.rootDir);
-    if (!bundleFormat) {
-      return "none";
+  const unscoped = rawPackageName.slice(rawPackageName.lastIndexOf("/") + 1);
+  for (const suffix of ["-provider", "-plugin"]) {
+    if (unscoped.endsWith(suffix) && unscoped.length > suffix.length) {
+      return unscoped.slice(0, -suffix.length);
     }
-    const rootRealPath = safeRealpathSync(params.rootDir, params.realpathCache) ?? undefined;
-    const rejectHardlinks = shouldRejectHardlinkedPluginFiles({
-      origin: params.origin,
-      rootDir: params.rootDir,
-      env: params.env,
-      realpathCache: params.realpathCache,
-    });
-    const bundleManifest = loadBundleManifest({
-      rootDir: params.rootDir,
-      ...(rootRealPath !== undefined ? { rootRealPath } : {}),
-      bundleFormat,
-      rejectHardlinks,
-    });
-    if (!bundleManifest.ok) {
+  }
+  return normalizeOptionalString(unscoped);
+}
+
+export function resolvePluginPackageEntries(
+  params: Parameters<typeof resolvePackageRuntimeExtensions>[0] & { manifestId?: string },
+): Array<PackEntryIdHints & { entryPath: string; source: string }> {
+  const packageId =
+    normalizeOptionalString(params.manifestId) ??
+    derivePackagePluginIdHint(params.manifest?.name) ??
+    path.basename(params.packageDir);
+  const entryIdSources = groupPluginRecords(
+    resolvePackageRuntimeExtensions(params),
+    ({ source }) =>
+      params.extensions.length > 1 ? packageId + "/" + path.parse(source).name : packageId,
+  );
+  const entryIds = preparePackEntryIds(packageId, params.extensions, entryIdSources.keys());
+  const entries: ReturnType<typeof resolvePluginPackageEntries> = [];
+  for (const [idHint, sources] of entryIdSources) {
+    if (params.extensions.length > 1 && sources.length > 1) {
       params.diagnostics.push({
         level: "error",
-        message: bundleManifest.error,
-        source: bundleManifest.manifestPath,
-      });
-      return "invalid";
-    }
-    addCandidate({
-      candidates: params.candidates,
-      diagnostics: params.diagnostics,
-      seen: params.seen,
-      idHint: bundleManifest.manifest.id,
-      source: params.rootDir,
-      rootDir: params.rootDir,
-      origin: params.origin,
-      format: "bundle",
-      bundleFormat,
-      ownershipUid: params.ownershipUid,
-      workspaceDir: params.workspaceDir,
-      manifest: params.manifest,
-      packageDir: params.rootDir,
-      bundledManifestId: bundleManifest.manifest.id,
-      bundledManifestPath: bundleManifest.manifestPath,
-      realpathCache: params.realpathCache,
-    });
-    return "added";
-  });
-}
-
-function addLegacyNpmDeclarationDiagnostic(params: {
-  pluginDir: string;
-  diagnostics: PluginDiagnostic[];
-}): boolean {
-  const declaration = readLegacyNpmPluginDeclaration(params.pluginDir);
-  if (!declaration) {
-    return false;
-  }
-  params.diagnostics.push({
-    level: "warn",
-    pluginId: declaration.pluginId,
-    source: declaration.source,
-    message: `legacy npm plugin declaration ignored for "${declaration.pluginId}"; run "openclaw doctor --fix" to install ${declaration.npmSpec} into the managed plugin root`,
-  });
-  return true;
-}
-
-function shouldSkipIncompatiblePackagePluginApi(params: {
-  origin: PluginOrigin;
-  manifest: PackageManifest | null;
-  packageDir: string;
-  env: NodeJS.ProcessEnv;
-  diagnostics: PluginDiagnostic[];
-}): boolean {
-  if (params.origin === "bundled") {
-    return false;
-  }
-  const packageManifest = getPackageManifestMetadata(params.manifest ?? undefined);
-  const packagePluginApiRangeCheck = resolvePackagePluginApiRange(packageManifest);
-  if (!packagePluginApiRangeCheck.ok) {
-    const pluginId =
-      normalizeOptionalString(packageManifest?.plugin?.id) ??
-      derivePackagePluginIdHint({ packageName: params.manifest?.name });
-    params.diagnostics.push({
-      level: "warn",
-      source: path.join(params.packageDir, "package.json"),
-      message: `invalid package plugin API metadata: ${packagePluginApiRangeCheck.error}; skipping discovery`,
-      ...(pluginId ? { pluginId } : {}),
-    });
-    return true;
-  }
-  const packagePluginApiRange = packagePluginApiRangeCheck.range;
-  if (!packagePluginApiRange) {
-    return false;
-  }
-  const compatibilityHostVersion = resolveCompatibilityHostVersion(params.env);
-  if (satisfiesPluginApiRange(compatibilityHostVersion, packagePluginApiRange)) {
-    return false;
-  }
-  const pluginId =
-    normalizeOptionalString(packageManifest?.plugin?.id) ??
-    derivePackagePluginIdHint({ packageName: params.manifest?.name });
-  params.diagnostics.push({
-    level: "warn",
-    source: path.join(params.packageDir, "package.json"),
-    message: `plugin requires plugin API ${packagePluginApiRange}, but this host is ${compatibilityHostVersion}; skipping discovery`,
-    ...(pluginId ? { pluginId } : {}),
-  });
-  return true;
-}
-
-function discoverInDirectory(params: {
-  dir: string;
-  origin: PluginOrigin;
-  env: NodeJS.ProcessEnv;
-  ownershipUid?: number | null;
-  workspaceDir?: string;
-  requireBuiltRuntimeEntry?: boolean;
-  managedPluginDirs?: Set<string>;
-  skipRootDirKeys?: Set<string>;
-  candidates: PluginCandidate[];
-  diagnostics: PluginDiagnostic[];
-  seen: Set<string>;
-  realpathCache: Map<string, string>;
-  packageManifestCache?: Map<string, PackageManifest | null>;
-  scanFiles?: boolean;
-  recurseDirectories?: boolean;
-  skipDirectories?: Set<string>;
-  visitedDirectories?: Set<string>;
-}) {
-  if (!fs.existsSync(params.dir)) {
-    return;
-  }
-  const resolvedDir =
-    safeRealpathSync(params.dir, params.realpathCache) ?? path.resolve(params.dir);
-  if (params.recurseDirectories) {
-    if (params.visitedDirectories?.has(resolvedDir)) {
-      return;
-    }
-    params.visitedDirectories?.add(resolvedDir);
-  }
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(params.dir, { withFileTypes: true });
-  } catch (err) {
-    params.diagnostics.push({
-      level: "warn",
-      message: `failed to read extensions dir: ${params.dir} (${String(err)})`,
-      source: params.dir,
-    });
-    return;
-  }
-
-  for (const entry of entries) {
-    const fullPath = path.join(params.dir, entry.name);
-    const entryType = resolveScannedEntryType(entry, fullPath);
-    if (entryType === "file") {
-      const shouldScanFile = params.scanFiles ?? params.origin === "bundled";
-      if (!shouldScanFile || !isExtensionFile(fullPath)) {
-        continue;
-      }
-      addCandidate({
-        candidates: params.candidates,
-        diagnostics: params.diagnostics,
-        seen: params.seen,
-        idHint: path.basename(entry.name, path.extname(entry.name)),
-        source: fullPath,
-        rootDir: path.dirname(fullPath),
-        origin: params.origin,
-        ownershipUid: params.ownershipUid,
-        workspaceDir: params.workspaceDir,
-        realpathCache: params.realpathCache,
+        pluginId: idHint,
+        source: params.sourceLabel,
+        message:
+          `plugin package entries collide on derived id "${idHint}" ` +
+          `(${sources.map((entry) => path.relative(params.packageDir, entry.source)).join(", ")}); ` +
+          "rename the entry files to unique basenames",
       });
       continue;
     }
-    if (entryType !== "directory") {
-      continue;
-    }
-    if (params.skipDirectories?.has(entry.name)) {
-      continue;
-    }
-    if (shouldIgnoreScannedDirectory(entry.name)) {
-      continue;
-    }
-
-    const fullPathRealPath = safeRealpathSync(fullPath, params.realpathCache) ?? undefined;
-    const fullPathDirKey = fullPathRealPath ?? path.resolve(fullPath);
-    if (params.skipRootDirKeys?.has(fullPathDirKey)) {
-      continue;
-    }
-    const requireBuiltRuntimeEntry =
-      params.requireBuiltRuntimeEntry ??
-      isManagedPluginDir({
-        dir: fullPath,
-        realpath: fullPathRealPath,
-        managedPluginDirs: params.managedPluginDirs,
-        realpathCache: params.realpathCache,
-      });
-    const rejectHardlinks = shouldRejectHardlinkedPluginFiles({
-      origin: params.origin,
-      rootDir: fullPath,
-      env: params.env,
-      realpathCache: params.realpathCache,
-    });
-    const manifest = readCandidatePackageManifest({
-      dir: fullPath,
-      origin: params.origin,
-      rejectHardlinks,
-      ...(fullPathRealPath !== undefined ? { rootRealPath: fullPathRealPath } : {}),
-      packageManifestCache: params.packageManifestCache,
-    });
-    if (
-      shouldSkipIncompatiblePackagePluginApi({
-        origin: params.origin,
-        manifest,
-        packageDir: fullPath,
-        env: params.env,
-        diagnostics: params.diagnostics,
-      })
-    ) {
-      continue;
-    }
-    const extensionResolution = resolvePackageExtensionEntries(manifest ?? undefined);
-    if (
-      pushInvalidPackageExtensionDiagnostic({
-        resolution: extensionResolution,
-        source: fullPath,
-        diagnostics: params.diagnostics,
-      })
-    ) {
-      continue;
-    }
-    const extensions = extensionResolution.status === "ok" ? extensionResolution.entries : [];
-    const candidateManifest = resolveCandidateManifest(fullPath, rejectHardlinks, fullPathRealPath);
-    const manifestId = candidateManifest?.manifest.id;
-    const setupSource = resolvePackageSetupSource({
-      packageDir: fullPath,
-      ...(fullPathRealPath !== undefined ? { packageRootRealPath: fullPathRealPath } : {}),
-      manifest,
-      origin: params.origin,
-      requireBuiltRuntimeEntry,
-      sourceLabel: fullPath,
-      diagnostics: params.diagnostics,
-      rejectHardlinks,
-    });
-
-    if (extensions.length > 0) {
-      const resolvedRuntimeSources = resolvePackageRuntimeExtensionSources({
-        packageDir: fullPath,
-        ...(fullPathRealPath !== undefined ? { packageRootRealPath: fullPathRealPath } : {}),
-        manifest,
-        extensions,
-        origin: params.origin,
-        pluginIdHint: derivePackagePluginIdHint({ manifestId, packageName: manifest?.name }),
-        requireBuiltRuntimeEntry,
-        sourceLabel: fullPath,
-        diagnostics: params.diagnostics,
-        rejectHardlinks,
-      });
-      for (const resolved of resolvedRuntimeSources) {
-        addCandidate({
-          candidates: params.candidates,
-          diagnostics: params.diagnostics,
-          seen: params.seen,
-          idHint: deriveIdHint({
-            filePath: resolved,
-            manifestId,
-            packageName: manifest?.name,
-            hasMultipleExtensions: extensions.length > 1,
-          }),
-          source: resolved,
-          ...(setupSource ? { setupSource } : {}),
-          rootDir: fullPath,
-          origin: params.origin,
-          ownershipUid: params.ownershipUid,
-          workspaceDir: params.workspaceDir,
-          manifest,
-          packageDir: fullPath,
-          requiredPluginIds: candidateManifest?.manifest.requiresPlugins,
-          requiredPluginSource: candidateManifest?.manifestPath,
-          realpathCache: params.realpathCache,
-        });
-      }
-      continue;
-    }
-
-    const bundleDiscovery = discoverBundleInRoot({
-      rootDir: fullPath,
-      origin: params.origin,
-      env: params.env,
-      ownershipUid: params.ownershipUid,
-      workspaceDir: params.workspaceDir,
-      manifest,
-      candidates: params.candidates,
-      diagnostics: params.diagnostics,
-      seen: params.seen,
-      realpathCache: params.realpathCache,
-    });
-    if (bundleDiscovery === "added") {
-      continue;
-    }
-
-    const indexFile = [...DEFAULT_PLUGIN_ENTRY_CANDIDATES]
-      .map((candidate) => path.join(fullPath, candidate))
-      .find((candidate) => fs.existsSync(candidate));
-    if (indexFile && isExtensionFile(indexFile)) {
-      addCandidate({
-        candidates: params.candidates,
-        diagnostics: params.diagnostics,
-        seen: params.seen,
-        idHint: manifestId ?? entry.name,
-        source: indexFile,
-        ...(setupSource ? { setupSource } : {}),
-        rootDir: fullPath,
-        origin: params.origin,
-        ownershipUid: params.ownershipUid,
-        workspaceDir: params.workspaceDir,
-        manifest,
-        packageDir: fullPath,
-        requiredPluginIds: candidateManifest?.manifest.requiresPlugins,
-        requiredPluginSource: candidateManifest?.manifestPath,
-        realpathCache: params.realpathCache,
-      });
-      continue;
-    }
-
-    if (
-      addLegacyNpmDeclarationDiagnostic({
-        pluginDir: fullPath,
-        diagnostics: params.diagnostics,
-      })
-    ) {
-      continue;
-    }
-
-    if (params.recurseDirectories) {
-      discoverInDirectory({
-        ...params,
-        dir: fullPath,
-      });
+    for (const entry of sources) {
+      entries.push({ ...entry, ...entryIds(entry.entryPath, idHint) });
     }
   }
-}
-
-function hasDiscoverablePluginTree(pluginsDir: string): boolean {
-  try {
-    return fs.readdirSync(pluginsDir, { withFileTypes: true }).some((entry) => {
-      if (!entry.isDirectory()) {
-        return false;
-      }
-      const pluginDir = path.join(pluginsDir, entry.name);
-      return (
-        fs.existsSync(path.join(pluginDir, "package.json")) ||
-        fs.existsSync(path.join(pluginDir, "openclaw.plugin.json"))
-      );
-    });
-  } catch {
-    return false;
-  }
+  return entries;
 }
 
 function isSourceCheckoutExtensionsDir(extensionsDir: string): boolean {
   const packageRoot = path.dirname(extensionsDir);
   return (
-    fs.existsSync(path.join(packageRoot, ".git")) &&
-    fs.existsSync(path.join(packageRoot, "pnpm-workspace.yaml")) &&
-    fs.existsSync(path.join(packageRoot, "src")) &&
-    fs.existsSync(extensionsDir) &&
-    hasDiscoverablePluginTree(extensionsDir)
+    pluginCacheExistsSync(path.join(packageRoot, ".git")) &&
+    pluginCacheExistsSync(path.join(packageRoot, "pnpm-workspace.yaml")) &&
+    pluginCacheExistsSync(path.join(packageRoot, "src")) &&
+    hasUsableBundledPluginTree(extensionsDir)
   );
 }
 
-function resolveBundledSourceCheckoutExtensionsDir(bundledRoot?: string): string | undefined {
+export function resolveBundledSourceCheckoutExtensionsDir(
+  bundledRoot?: string,
+): string | undefined {
   if (!bundledRoot) {
     return undefined;
   }
   const legacyRoot = buildLegacyBundledRootPath(bundledRoot);
-  if (!legacyRoot || !isSourceCheckoutExtensionsDir(legacyRoot)) {
+  if (
+    !legacyRoot ||
+    !isPluginInPackageBundledRoots({
+      rootDir: legacyRoot,
+      packageRoot: path.dirname(legacyRoot),
+    }) ||
+    !isSourceCheckoutExtensionsDir(legacyRoot)
+  ) {
     return undefined;
   }
   return legacyRoot;
 }
 
-function readChildDirectoryNames(dir: string | undefined): Set<string> {
-  if (!dir || !fs.existsSync(dir)) {
+function isHostBundledPluginRoot(dir: string, env: NodeJS.ProcessEnv): boolean {
+  const bundledRoot = resolveBundledPluginsDir(env);
+  const realDir = pluginCacheRealpathSync(dir) ?? path.resolve(dir);
+  return [bundledRoot, resolveBundledSourceCheckoutExtensionsDir(bundledRoot)].some(
+    (root) => root && isPathInside(pluginCacheRealpathSync(root) ?? path.resolve(root), realDir),
+  );
+}
+
+function readChildDirectoryNames(
+  dir: string | undefined,
+  diagnostics: PluginDiagnostic[],
+): Set<string> {
+  if (!dir) {
     return new Set();
   }
   try {
     return new Set(
-      fs
-        .readdirSync(dir, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name),
+      sortUniqueStrings(
+        readPluginCacheDirectory(dir)
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name),
+      ),
     );
-  } catch {
+  } catch (error) {
+    if (!hasErrnoCode(error, "ENOENT") && !hasErrnoCode(error, "ENOTDIR")) {
+      diagnostics.push(pluginPathFailureDiagnostic(dir, "bundled", error));
+    }
     return new Set();
   }
 }
 
-function discoverFromPath(params: {
-  rawPath: string;
-  origin: PluginOrigin;
-  ownershipUid?: number | null;
-  workspaceDir?: string;
-  requireBuiltRuntimeEntry?: boolean;
-  managedPluginDirs?: Set<string>;
-  skipRootDirKeys?: Set<string>;
-  scanFiles?: boolean;
-  env: NodeJS.ProcessEnv;
-  candidates: PluginCandidate[];
-  diagnostics: PluginDiagnostic[];
-  seen: Set<string>;
-  realpathCache: Map<string, string>;
-  packageManifestCache?: Map<string, PackageManifest | null>;
-}) {
-  const resolved = resolveUserPath(params.rawPath, params.env);
-  if (!fs.existsSync(resolved)) {
-    params.diagnostics.push({
-      level: "error",
-      message: `plugin path not found: ${resolved}`,
-      source: resolved,
-    });
-    return;
+function readBundledDistOptOutDirectoryNames(
+  sourceExtensionsDir: string | undefined,
+  diagnostics: PluginDiagnostic[],
+): Set<string> {
+  const names = new Set<string>();
+  if (!sourceExtensionsDir) {
+    return names;
+  }
+  for (const name of readChildDirectoryNames(sourceExtensionsDir, diagnostics)) {
+    const packageManifest = getPackageManifestMetadata(
+      readPackageManifest({
+        dir: path.join(sourceExtensionsDir, name),
+        rejectHardlinks: false,
+        origin: "bundled",
+        diagnostics,
+      }) ?? undefined,
+    );
+    if (packageManifest?.build?.bundledDist === false) {
+      names.add(name);
+    }
+  }
+  return names;
+}
+
+function createPluginScanner(env: NodeJS.ProcessEnv, inspectingPreviousArtifact = false) {
+  const result: PluginDiscoveryResult = { candidates: [], diagnostics: [] };
+  const { candidates, diagnostics } = result;
+  const attemptedSources = new Map<string, PluginCandidate | undefined>();
+
+  function collectResourceDeclarations(params: {
+    dir: string;
+    rootRealPath?: string;
+    origin: PluginOrigin;
+    pluginIdHint?: string;
+  }) {
+    const manifest = loadPluginManifest(
+      params.dir,
+      shouldRejectHardlinkedPluginFiles({ origin: params.origin, rootDir: params.dir, env }),
+      params.rootRealPath,
+    );
+    if (!manifest.ok) {
+      // Ordinary backup validates declarations only for registry-admitted candidates.
+      // Retention still reports them when a missing runtime prevents admission.
+      if (
+        manifest.diagnosticCode &&
+        (manifest.diagnosticCode !== "backup-resource-declaration-invalid" ||
+          getPluginCache().discoveryPermissionPolicy === "preserve")
+      ) {
+        diagnostics.push({
+          level: "error",
+          code: manifest.diagnosticCode,
+          pluginId: params.pluginIdHint ?? path.basename(params.dir),
+          message: manifest.error,
+          source: manifest.manifestPath,
+        });
+      }
+      return manifest;
+    }
+    if (manifest.manifest.backupResources?.length) {
+      // Retention cannot depend on whether an executable entry is installed.
+      // Its fresh read-only scan must also preserve unsafe metadata for refusal.
+      const issue =
+        getPluginCache().discoveryPermissionPolicy === "preserve"
+          ? checkPathStatAndPermissions({
+              env,
+              source: manifest.manifestPath,
+              rootDir: params.rootRealPath ?? params.dir,
+              origin: params.origin,
+              uid: currentUid(),
+            })
+          : null;
+      if (issue) {
+        diagnostics.push({
+          ...issue,
+          level: "error",
+          code: "plugin-manifest-inspection-failed",
+          pluginId: manifest.manifest.id,
+          message: `Cannot inspect plugin resource declaration: ${issue.message}`,
+        });
+      } else {
+        (result.resourceDeclarations ??= []).push({
+          pluginId: manifest.manifest.id,
+          rootDir: params.dir,
+          manifestPath: manifest.manifestPath,
+          origin: params.origin,
+          resources: manifest.manifest.backupResources,
+        });
+      }
+    }
+    return manifest;
   }
 
-  const stat = fs.statSync(resolved);
-  if (stat.isFile()) {
-    if (!isExtensionFile(resolved)) {
-      params.diagnostics.push({
-        level: "error",
-        message: `plugin path is not a supported file: ${resolved}`,
-        source: resolved,
-      });
+  function addCandidate(params: {
+    idHint: string;
+    effectivePluginId?: string;
+    runtimeIdHint?: string;
+    installOwner?: string;
+    installOwnerAmbiguous?: true;
+    diagnosticIdHint?: string;
+    source: string;
+    setupSource?: string;
+    rootDir: string;
+    origin: PluginOrigin;
+    format?: PluginFormat;
+    bundleFormat?: PluginBundleFormat;
+    workspaceDir?: string;
+    manifest?: PackageManifest | null;
+    packageDir?: string;
+    bundledManifestId?: string;
+    bundledManifestPath?: string;
+    requiredPluginIds?: string[];
+    requiredPluginSource?: string;
+  }) {
+    const resolved = path.resolve(params.source);
+    if (attemptedSources.has(resolved)) {
+      const existing = attemptedSources.get(resolved);
+      if (existing) {
+        mergeCandidateInstallOwner(
+          existing,
+          params.installOwner,
+          params.installOwnerAmbiguous === true,
+        );
+      }
       return;
     }
-    addCandidate({
-      candidates: params.candidates,
-      diagnostics: params.diagnostics,
-      seen: params.seen,
-      idHint: path.basename(resolved, path.extname(resolved)),
-      source: resolved,
-      rootDir: path.dirname(resolved),
-      origin: params.origin,
-      ownershipUid: params.ownershipUid,
-      workspaceDir: params.workspaceDir,
-      realpathCache: params.realpathCache,
+    const resolvedRoot = pluginCacheRealpathSync(params.rootDir) ?? path.resolve(params.rootDir);
+    const issue =
+      checkSourceEscapesRoot({ source: resolved, rootDir: resolvedRoot }) ??
+      checkPathStatAndPermissions({
+        env,
+        source: resolved,
+        rootDir: resolvedRoot,
+        origin: params.origin,
+        uid: currentUid(),
+      });
+    if (issue) {
+      diagnostics.push({
+        level: "warn",
+        ...(params.idHint ? { pluginId: params.idHint } : {}),
+        ...issue,
+      });
+      attemptedSources.set(resolved, undefined);
+      return;
+    }
+    const manifest = params.manifest ?? null;
+    const packageManifest = getPackageManifestMetadata(manifest ?? undefined);
+    const packageDependencies = normalizePluginDependencySpecs({
+      dependencies: manifest?.dependencies,
+      optionalDependencies: manifest?.optionalDependencies,
     });
-    return;
+    const candidate = {
+      idHint: params.idHint,
+      ...(params.effectivePluginId ? { effectivePluginId: params.effectivePluginId } : {}),
+      ...(params.runtimeIdHint ? { runtimeIdHint: params.runtimeIdHint } : {}),
+      ...(params.diagnosticIdHint && params.diagnosticIdHint !== params.idHint
+        ? { diagnosticIdHint: params.diagnosticIdHint }
+        : {}),
+      source: resolved,
+      setupSource: params.setupSource,
+      rootDir: resolvedRoot,
+      origin: params.origin,
+      format: params.format ?? "openclaw",
+      bundleFormat: params.bundleFormat,
+      workspaceDir: params.workspaceDir,
+      packageName: normalizeOptionalString(manifest?.name),
+      packageVersion: normalizeOptionalString(manifest?.version),
+      packageDescription: normalizeOptionalString(manifest?.description),
+      packageDir: params.packageDir,
+      packageManifest,
+      packageDependencies: packageDependencies.dependencies,
+      packageOptionalDependencies: packageDependencies.optionalDependencies,
+      rawPackageManifest: manifest ?? undefined,
+      bundledManifestId: params.bundledManifestId,
+      bundledManifestPath: params.bundledManifestPath,
+      ...(params.requiredPluginIds && params.requiredPluginIds.length > 0
+        ? { requiredPluginIds: params.requiredPluginIds }
+        : {}),
+      ...(params.requiredPluginSource ? { requiredPluginSource: params.requiredPluginSource } : {}),
+    } satisfies PluginCandidate & PackEntryIdHints;
+    recordPluginCandidateInstallOwner(
+      candidate,
+      params.installOwner,
+      params.installOwnerAmbiguous === true,
+    );
+    candidates.push(candidate);
+    attemptedSources.set(resolved, candidate);
   }
 
-  if (stat.isDirectory()) {
-    const resolvedRealPath = safeRealpathSync(resolved, params.realpathCache) ?? undefined;
+  function discoverPluginDirectory(params: PluginDirectoryDiscoveryParams): boolean {
+    const { dir, rootRealPath } = params;
     const requireBuiltRuntimeEntry =
       params.requireBuiltRuntimeEntry ??
       isManagedPluginDir({
-        dir: resolved,
-        realpath: resolvedRealPath,
+        dir,
+        realpath: rootRealPath,
         managedPluginDirs: params.managedPluginDirs,
-        realpathCache: params.realpathCache,
       });
     const rejectHardlinks = shouldRejectHardlinkedPluginFiles({
       origin: params.origin,
-      rootDir: resolved,
-      env: params.env,
-      realpathCache: params.realpathCache,
+      rootDir: dir,
+      env,
     });
-    const manifest = readCandidatePackageManifest({
-      dir: resolved,
-      origin: params.origin,
+    const manifest = readPackageManifest({
+      dir,
       rejectHardlinks,
-      ...(resolvedRealPath !== undefined ? { rootRealPath: resolvedRealPath } : {}),
-      packageManifestCache: params.packageManifestCache,
+      rootRealPath,
+      origin: params.origin,
+      diagnostics,
     });
+    const packageMetadata = getPackageManifestMetadata(manifest ?? undefined);
+    const manifestResult = collectResourceDeclarations({
+      dir,
+      rootRealPath,
+      origin: params.origin,
+      pluginIdHint:
+        normalizeOptionalString(packageMetadata?.plugin?.id) ??
+        normalizeOptionalString(packageMetadata?.channel?.id) ??
+        derivePackagePluginIdHint(manifest?.name),
+    });
+    const candidateManifest = manifestResult.ok ? manifestResult : undefined;
+    const manifestId = candidateManifest?.manifest.id;
+    const pluginIdHint =
+      normalizeOptionalString(manifestId) ??
+      normalizeOptionalString(packageMetadata?.plugin?.id) ??
+      normalizeOptionalString(packageMetadata?.channel?.id) ??
+      derivePackagePluginIdHint(manifest?.name) ??
+      path.basename(dir);
     if (
       shouldSkipIncompatiblePackagePluginApi({
+        inspectingPreviousArtifact,
         origin: params.origin,
-        manifest,
-        packageDir: resolved,
-        env: params.env,
-        diagnostics: params.diagnostics,
+        packageManifest: packageMetadata,
+        pluginId: pluginIdHint,
+        packageDir: dir,
+        env,
+        diagnostics,
       })
     ) {
-      return;
+      return true;
     }
     const extensionResolution = resolvePackageExtensionEntries(manifest ?? undefined);
-    if (
-      pushInvalidPackageExtensionDiagnostic({
-        resolution: extensionResolution,
-        source: resolved,
-        diagnostics: params.diagnostics,
-      })
-    ) {
-      return;
+    if (extensionResolution.status === "invalid" || extensionResolution.status === "empty") {
+      diagnostics.push({
+        level: "error",
+        source: dir,
+        message:
+          extensionResolution.status === "invalid"
+            ? extensionResolution.error
+            : "package.json openclaw.extensions is empty",
+        ...(pluginIdHint ? { pluginId: pluginIdHint } : {}),
+      });
+      return true;
     }
     const extensions = extensionResolution.status === "ok" ? extensionResolution.entries : [];
-    const candidateManifest = resolveCandidateManifest(resolved, rejectHardlinks, resolvedRealPath);
-    const manifestId = candidateManifest?.manifest.id;
-    const setupSource = resolvePackageSetupSource({
-      packageDir: resolved,
-      ...(resolvedRealPath !== undefined ? { packageRootRealPath: resolvedRealPath } : {}),
+    const packageEntryParams = {
+      packageDir: dir,
+      ...(rootRealPath !== undefined ? { packageRootRealPath: rootRealPath } : {}),
       manifest,
+      pluginIdHint,
       origin: params.origin,
       requireBuiltRuntimeEntry,
-      sourceLabel: resolved,
-      diagnostics: params.diagnostics,
+      sourceLabel: dir,
+      diagnostics,
       rejectHardlinks,
-    });
+    };
+    const setupSource = resolvePackageSetupSource(packageEntryParams);
+    const addPackageCandidate = (entry: PackEntryIdHints & { source: string }) => {
+      addCandidate({
+        ...entry,
+        effectivePluginId: extensions.length > 1 ? entry.idHint : undefined,
+        diagnosticIdHint: pluginIdHint,
+        ...(setupSource ? { setupSource } : {}),
+        rootDir: dir,
+        origin: params.origin,
+        workspaceDir: params.workspaceDir,
+        ...(params.installOwner ? { installOwner: params.installOwner } : {}),
+        ...(params.installOwnerAmbiguous ? { installOwnerAmbiguous: true } : {}),
+        manifest,
+        packageDir: dir,
+        requiredPluginIds: candidateManifest?.manifest.requiresPlugins,
+        requiredPluginSource: candidateManifest?.manifestPath,
+      });
+    };
 
     if (extensions.length > 0) {
-      const resolvedRuntimeSources = resolvePackageRuntimeExtensionSources({
-        packageDir: resolved,
-        ...(resolvedRealPath !== undefined ? { packageRootRealPath: resolvedRealPath } : {}),
-        manifest,
+      const entries = resolvePluginPackageEntries({
+        ...packageEntryParams,
         extensions,
-        origin: params.origin,
-        pluginIdHint: derivePackagePluginIdHint({ manifestId, packageName: manifest?.name }),
-        requireBuiltRuntimeEntry,
-        sourceLabel: resolved,
-        diagnostics: params.diagnostics,
+        manifestId: manifestId ?? normalizeOptionalString(packageMetadata?.plugin?.id),
+      });
+      for (const entry of entries) {
+        addPackageCandidate(entry);
+      }
+      return true;
+    }
+
+    const bundleFormat = detectBundleManifestFormat(dir);
+    if (bundleFormat) {
+      const bundleManifest = loadBundleManifest({
+        rootDir: dir,
+        ...(rootRealPath !== undefined ? { rootRealPath } : {}),
+        bundleFormat,
         rejectHardlinks,
       });
-      for (const source of resolvedRuntimeSources) {
-        addCandidate({
-          candidates: params.candidates,
-          diagnostics: params.diagnostics,
-          seen: params.seen,
-          idHint: deriveIdHint({
-            filePath: source,
-            manifestId,
-            packageName: manifest?.name,
-            hasMultipleExtensions: extensions.length > 1,
-          }),
-          source,
-          ...(setupSource ? { setupSource } : {}),
-          rootDir: resolved,
-          origin: params.origin,
-          ownershipUid: params.ownershipUid,
-          workspaceDir: params.workspaceDir,
-          manifest,
-          packageDir: resolved,
-          requiredPluginIds: candidateManifest?.manifest.requiresPlugins,
-          requiredPluginSource: candidateManifest?.manifestPath,
-          realpathCache: params.realpathCache,
+      if (!bundleManifest.ok) {
+        diagnostics.push({
+          level: "error",
+          message: bundleManifest.error,
+          source: bundleManifest.manifestPath,
         });
+      } else {
+        addCandidate({
+          idHint: bundleManifest.manifest.id,
+          source: dir,
+          rootDir: dir,
+          origin: params.origin,
+          format: "bundle",
+          bundleFormat,
+          workspaceDir: params.workspaceDir,
+          ...(params.installOwner ? { installOwner: params.installOwner } : {}),
+          ...(params.installOwnerAmbiguous ? { installOwnerAmbiguous: true } : {}),
+          manifest,
+          packageDir: dir,
+          bundledManifestId: bundleManifest.manifest.id,
+          bundledManifestPath: bundleManifest.manifestPath,
+        });
+        return true;
+      }
+    }
+
+    let indexFile: string | undefined;
+    for (const candidate of DEFAULT_PLUGIN_ENTRY_CANDIDATES) {
+      const source = path.join(dir, candidate);
+      try {
+        if (pluginCacheStatSync(source, true)) {
+          indexFile = source;
+          break;
+        }
+      } catch (error) {
+        if (hasErrnoCode(error, "ENOENT") || hasErrnoCode(error, "ENOTDIR")) {
+          continue;
+        }
+        diagnostics.push(pluginPathFailureDiagnostic(source, params.origin, error));
+        // Cleanup needs the incomplete-inspection fact, while ordinary discovery
+        // can still load a later implicit entry through the usual safety checks.
+        continue;
+      }
+    }
+    if (indexFile && isExtensionFile(indexFile)) {
+      addPackageCandidate({ source: indexFile, idHint: manifestId ?? path.basename(dir) });
+      return true;
+    }
+    return false;
+  }
+
+  function discoverInDirectory(
+    params: Omit<PluginDirectoryDiscoveryParams, "rootRealPath"> & {
+      skipRootDirKeys?: Set<string>;
+      scanFiles?: boolean;
+      skipDirectories?: Set<string>;
+    },
+  ) {
+    let entries: PluginDirectoryEntry[];
+    try {
+      entries = readPluginCacheDirectory(params.dir).toSorted((left, right) =>
+        left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+      );
+    } catch (err) {
+      if (
+        params.origin === "config" ||
+        (!hasErrnoCode(err, "ENOENT") && !hasErrnoCode(err, "ENOTDIR"))
+      ) {
+        diagnostics.push(pluginPathFailureDiagnostic(params.dir, params.origin, err));
       }
       return;
     }
 
-    const bundleDiscovery = discoverBundleInRoot({
-      rootDir: resolved,
-      origin: params.origin,
-      env: params.env,
-      ownershipUid: params.ownershipUid,
-      workspaceDir: params.workspaceDir,
-      manifest,
-      candidates: params.candidates,
-      diagnostics: params.diagnostics,
-      seen: params.seen,
-      realpathCache: params.realpathCache,
-    });
-    if (bundleDiscovery === "added") {
+    for (const entry of entries) {
+      const fullPath = path.join(params.dir, entry.name);
+      let type;
+      try {
+        type = entry.isSymbolicLink() ? pluginCacheStatSync(fullPath, true) : entry;
+      } catch (error) {
+        if (!hasErrnoCode(error, "ENOENT") && !hasErrnoCode(error, "ENOTDIR")) {
+          diagnostics.push(pluginPathFailureDiagnostic(fullPath, params.origin, error));
+        }
+        continue;
+      }
+      const entryType = type?.isFile() ? "file" : type?.isDirectory() ? "directory" : null;
+      if (entryType === "file") {
+        const shouldScanFile = params.scanFiles ?? params.origin === "bundled";
+        if (!shouldScanFile || !isExtensionFile(fullPath)) {
+          continue;
+        }
+        addCandidate({
+          idHint: path.basename(entry.name, path.extname(entry.name)),
+          source: fullPath,
+          rootDir: path.dirname(fullPath),
+          origin: params.origin,
+          workspaceDir: params.workspaceDir,
+          ...(params.installOwner ? { installOwner: params.installOwner } : {}),
+          ...(params.installOwnerAmbiguous ? { installOwnerAmbiguous: true } : {}),
+        });
+        continue;
+      }
+      if (entryType !== "directory") {
+        continue;
+      }
+      if (params.skipDirectories?.has(entry.name)) {
+        continue;
+      }
+      if (shouldIgnoreScannedDirectory(entry.name)) {
+        continue;
+      }
+
+      const fullPathRealPath = pluginCacheRealpathSync(fullPath) ?? undefined;
+      const fullPathDirKey = fullPathRealPath ?? path.resolve(fullPath);
+      if (
+        params.origin === "bundled" &&
+        !isPathInside(
+          pluginCacheRealpathSync(params.dir) ?? path.resolve(params.dir),
+          fullPathDirKey,
+        )
+      ) {
+        diagnostics.push({
+          level: "error",
+          source: fullPath,
+          message: `blocked plugin candidate: package directory escapes bundled root (${fullPath})`,
+        });
+        continue;
+      }
+      if (params.skipRootDirKeys?.has(fullPathDirKey)) {
+        continue;
+      }
+      discoverPluginDirectory({
+        ...params,
+        dir: fullPath,
+        rootRealPath: fullPathRealPath,
+      });
+    }
+  }
+
+  function discoverFromPath(
+    params: Omit<Parameters<typeof discoverInDirectory>[0], "dir" | "skipDirectories"> & {
+      rawPath: string;
+    },
+  ) {
+    const resolved = resolveUserPath(params.rawPath, env);
+    const firstDiagnostic = diagnostics.length;
+    const stat = inspectPluginLoadPath(resolved, params.origin, diagnostics);
+    const missing = diagnostics
+      .slice(firstDiagnostic)
+      .some((diagnostic) => diagnostic.code === "configured-plugin-path-unavailable");
+    if ((stat?.isFile() || missing) && isExtensionFile(resolved)) {
+      const dir = path.dirname(resolved);
+      const origin =
+        (params.origin === "config" || params.origin === "global") &&
+        isHostBundledPluginRoot(dir, env)
+          ? "bundled"
+          : params.origin;
+      collectResourceDeclarations({
+        dir,
+        rootRealPath: pluginCacheRealpathSync(dir) ?? undefined,
+        origin,
+      });
+    }
+    if (!stat) {
       return;
     }
-
-    const indexFile = [...DEFAULT_PLUGIN_ENTRY_CANDIDATES]
-      .map((candidate) => path.join(resolved, candidate))
-      .find((candidate) => fs.existsSync(candidate));
-
-    if (indexFile && isExtensionFile(indexFile)) {
+    const origin =
+      (params.origin === "config" || params.origin === "global") &&
+      isHostBundledPluginRoot(stat.isFile() ? path.dirname(resolved) : resolved, env)
+        ? "bundled"
+        : params.origin;
+    if (stat.isFile()) {
+      if (!isExtensionFile(resolved)) {
+        diagnostics.push({
+          level: "error",
+          message: `plugin path is not a supported file: ${resolved}`,
+          source: resolved,
+        });
+        return;
+      }
       addCandidate({
-        candidates: params.candidates,
-        diagnostics: params.diagnostics,
-        seen: params.seen,
-        idHint: manifestId ?? path.basename(resolved),
-        source: indexFile,
-        ...(setupSource ? { setupSource } : {}),
-        rootDir: resolved,
-        origin: params.origin,
-        ownershipUid: params.ownershipUid,
+        idHint: path.basename(resolved, path.extname(resolved)),
+        source: resolved,
+        rootDir: path.dirname(resolved),
+        origin,
         workspaceDir: params.workspaceDir,
-        manifest,
-        packageDir: resolved,
-        requiredPluginIds: candidateManifest?.manifest.requiresPlugins,
-        requiredPluginSource: candidateManifest?.manifestPath,
-        realpathCache: params.realpathCache,
+        ...(params.installOwner ? { installOwner: params.installOwner } : {}),
+        ...(params.installOwnerAmbiguous ? { installOwnerAmbiguous: true } : {}),
       });
       return;
     }
 
-    if (
-      addLegacyNpmDeclarationDiagnostic({
-        pluginDir: resolved,
-        diagnostics: params.diagnostics,
-      })
-    ) {
-      return;
-    }
+    if (stat.isDirectory()) {
+      if (
+        discoverPluginDirectory({
+          ...params,
+          origin,
+          dir: resolved,
+          rootRealPath: pluginCacheRealpathSync(resolved) ?? undefined,
+        })
+      ) {
+        return;
+      }
 
-    discoverInDirectory({
-      dir: resolved,
-      origin: params.origin,
-      env: params.env,
-      ownershipUid: params.ownershipUid,
-      workspaceDir: params.workspaceDir,
-      candidates: params.candidates,
-      diagnostics: params.diagnostics,
-      seen: params.seen,
-      realpathCache: params.realpathCache,
-      packageManifestCache: params.packageManifestCache,
-      ...(params.scanFiles !== undefined || params.origin === "config"
-        ? { scanFiles: params.scanFiles ?? true }
-        : {}),
-      ...(params.requireBuiltRuntimeEntry !== undefined
-        ? { requireBuiltRuntimeEntry: params.requireBuiltRuntimeEntry }
-        : {}),
-      ...(params.managedPluginDirs ? { managedPluginDirs: params.managedPluginDirs } : {}),
-      ...(params.skipRootDirKeys ? { skipRootDirKeys: params.skipRootDirKeys } : {}),
-    });
-  }
-}
-
-function discoverConfiguredPluginLoadPathsInto(params: {
-  loadPaths: readonly string[];
-  bundledRoot?: string;
-  ownershipUid?: number | null;
-  workspaceDir?: string;
-  env: NodeJS.ProcessEnv;
-  result: PluginDiscoveryResult;
-  seen: Set<string>;
-  realpathCache: Map<string, string>;
-  packageManifestCache: Map<string, PackageManifest | null>;
-}): void {
-  for (const loadPath of params.loadPaths) {
-    if (typeof loadPath !== "string") {
-      continue;
-    }
-    const trimmed = loadPath.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const bundledAlias = resolvePackagedBundledLoadPathAlias({
-      bundledRoot: params.bundledRoot,
-      loadPath: resolveUserPath(trimmed, params.env),
-    });
-    if (bundledAlias) {
-      params.result.diagnostics.push({
-        level: "warn",
-        source: trimmed,
-        message: `ignored plugins.load.paths entry that points at OpenClaw's ${bundledAlias.kind} bundled plugin directory; remove this redundant path or run openclaw doctor --fix`,
+      discoverInDirectory({
+        dir: resolved,
+        origin,
+        workspaceDir: params.workspaceDir,
+        ...(params.scanFiles !== undefined || params.origin === "config"
+          ? { scanFiles: params.scanFiles ?? true }
+          : {}),
+        ...(params.requireBuiltRuntimeEntry !== undefined
+          ? { requireBuiltRuntimeEntry: params.requireBuiltRuntimeEntry }
+          : {}),
+        ...(params.managedPluginDirs ? { managedPluginDirs: params.managedPluginDirs } : {}),
+        ...(params.skipRootDirKeys ? { skipRootDirKeys: params.skipRootDirKeys } : {}),
       });
-      continue;
     }
-    discoverFromPath({
-      rawPath: trimmed,
-      origin: "config",
-      ownershipUid: params.ownershipUid,
-      workspaceDir: params.workspaceDir,
-      env: params.env,
-      candidates: params.result.candidates,
-      diagnostics: params.result.diagnostics,
-      seen: params.seen,
-      realpathCache: params.realpathCache,
-      packageManifestCache: params.packageManifestCache,
-    });
   }
-}
 
-/** Discovers only explicit plugins.load.paths candidates without scanning shared roots. */
-export function discoverConfiguredPluginLoadPaths(params: {
-  loadPaths: readonly string[];
-  workspaceDir?: string;
-  ownershipUid?: number | null;
-  env?: NodeJS.ProcessEnv;
-}): PluginDiscoveryResult {
-  const env = params.env ?? process.env;
-  const workspaceDir = normalizeOptionalString(params.workspaceDir);
-  const workspaceRoot = workspaceDir ? resolveUserPath(workspaceDir, env) : undefined;
-  const roots = resolvePluginSourceRoots({ workspaceDir: workspaceRoot, env });
-  const result = createDiscoveryResult();
-  discoverConfiguredPluginLoadPathsInto({
-    loadPaths: params.loadPaths,
-    bundledRoot: roots.stock,
-    ownershipUid: params.ownershipUid,
-    workspaceDir,
-    env,
+  function discoverConfiguredPaths(loadPaths: readonly string[], workspaceDir?: string): void {
+    const firstConfigured = candidates.length;
+    for (const loadPath of loadPaths) {
+      if (typeof loadPath === "string" && loadPath.trim()) {
+        discoverFromPath({ rawPath: loadPath.trim(), origin: "config", workspaceDir });
+      }
+    }
+    for (const candidate of candidates.slice(firstConfigured)) {
+      candidate.configSelected = true;
+    }
+  }
+  function finish(): PluginDiscoveryResult {
+    const candidatesBySource = new Map<string, PluginCandidate>();
+    const seenDiagnostics = new Set<string>();
+    const uniqueDiagnostics: PluginDiagnostic[] = [];
+    for (const candidate of candidates) {
+      const key = pluginCacheRealpathSync(candidate.source) ?? path.resolve(candidate.source);
+      const existing = candidatesBySource.get(key);
+      if (existing) {
+        const retained = candidate.origin === "bundled" ? candidate : existing;
+        const duplicate = retained === candidate ? existing : candidate;
+        if (duplicate.origin === "config" || duplicate.configSelected) {
+          retained.configSelected = true;
+        }
+        if (duplicate.sourcePreferred) {
+          retained.sourcePreferred = true;
+        }
+        mergeCandidateInstallOwner(
+          retained,
+          resolvePluginCandidateInstallOwner(duplicate),
+          isPluginCandidateInstallOwnerAmbiguous(duplicate),
+        );
+        candidatesBySource.set(key, retained);
+        continue;
+      }
+      candidatesBySource.set(key, candidate);
+    }
+    for (const diagnostic of diagnostics) {
+      const key = [
+        diagnostic.level,
+        diagnostic.pluginId ?? "",
+        diagnostic.source ?? "",
+        diagnostic.message,
+      ].join("\0");
+      if (seenDiagnostics.has(key)) {
+        continue;
+      }
+      seenDiagnostics.add(key);
+      uniqueDiagnostics.push(diagnostic);
+    }
+
+    result.candidates = [...candidatesBySource.values()];
+    result.diagnostics = uniqueDiagnostics;
+    return result;
+  }
+  return {
     result,
-    seen: new Set<string>(),
-    realpathCache: new Map<string, string>(),
-    packageManifestCache: new Map<string, PackageManifest | null>(),
+    discoverConfiguredPaths,
+    discoverFromPath,
+    discoverInDirectory,
+    finish,
+  };
+}
+
+function discoveryPolicy(env: NodeJS.ProcessEnv, bundledRoot?: string) {
+  return {
+    ownershipUid: currentUid(),
+    compatibilityHostVersion: resolveCompatibilityHostVersion(env),
+    bundledRoot: bundledRoot ?? resolveBundledPluginsDir(env) ?? "",
+    nix: resolveIsNixMode(env),
+    sourceOverlaysDisabled: env.OPENCLAW_DISABLE_BUNDLED_SOURCE_OVERLAYS ?? "",
+    home: env.OPENCLAW_HOME ?? "",
+    userHome: env.HOME ?? "",
+    userProfile: env.USERPROFILE ?? "",
+    cwd: process.cwd(),
+  };
+}
+
+export function discoverConfiguredPluginLoadPaths(
+  params: ConfiguredPluginDiscoveryParams,
+): PluginDiscoveryResult {
+  const env = params.env ?? process.env;
+  const cache = getPluginCache().metadata.discovery;
+  const key = hashStableJson({
+    phase: params.deduplicate ? "configured-published" : "configured-raw",
+    inspectingPreviousArtifact: params.inspectingPreviousArtifact === true,
+    loadPaths: params.loadPaths,
+    workspaceDir: params.workspaceDir,
+    policy: discoveryPolicy(env),
   });
+  const cached = cache.get(key);
+  if (cached) {
+    return cached;
+  }
+  const scanner = createPluginScanner(env, params.inspectingPreviousArtifact);
+  scanner.discoverConfiguredPaths(params.loadPaths, normalizeOptionalString(params.workspaceDir));
+  const result = params.deduplicate ? scanner.finish() : scanner.result;
+  cache.set(key, result);
   return result;
 }
 
-export function discoverOpenClawPlugins(params: {
-  workspaceDir?: string;
-  extraPaths?: string[];
+function discoverSharedPluginRoots(params: {
+  roots: Pick<PluginSourceRoots, "stock" | "global">;
   installRecords?: Record<string, PluginInstallRecord>;
-  ownershipUid?: number | null;
-  env?: NodeJS.ProcessEnv;
-}): PluginDiscoveryResult {
-  const env = params.env ?? process.env;
-  const workspaceDir = normalizeOptionalString(params.workspaceDir);
-  const workspaceRoot = workspaceDir ? resolveUserPath(workspaceDir, env) : undefined;
-  const roots = resolvePluginSourceRoots({ workspaceDir: workspaceRoot, env });
-  const realpathCache = new Map<string, string>();
-  const packageManifestCache = new Map<string, PackageManifest | null>();
-  const scopedResult = tracePluginLifecyclePhase(
+  env: NodeJS.ProcessEnv;
+  rootScope?: PluginDiscoveryRootScope;
+}) {
+  const { roots, env } = params;
+  const cache = getPluginCache().metadata.sharedDiscovery;
+  const key = hashStableJson({
+    roots,
+    installRecords: Object.entries(params.installRecords ?? {}),
+    rootScope: params.rootScope ?? "all",
+    policy: discoveryPolicy(env, roots.stock),
+  });
+  const cached = cache.get(key);
+  if (cached) {
+    return cached;
+  }
+  const scanner = createPluginScanner(env);
+  const { result, discoverInDirectory } = scanner;
+  const workspaceCandidates = new Set<PluginCandidate>();
+  const discoverWorkspacePath = (options: Parameters<typeof scanner.discoverFromPath>[0]) => {
+    const first = result.candidates.length;
+    scanner.discoverFromPath(options);
+    for (const candidate of result.candidates.slice(first)) {
+      workspaceCandidates.add(candidate);
+    }
+  };
+  tracePluginLifecyclePhase(
     "discovery scan",
     () => {
-      const result = createDiscoveryResult();
-      const seen = new Set<string>();
-      discoverConfiguredPluginLoadPathsInto({
-        loadPaths: params.extraPaths ?? [],
-        bundledRoot: roots.stock,
-        ownershipUid: params.ownershipUid,
-        workspaceDir,
-        env,
-        result,
-        seen,
-        realpathCache,
-        packageManifestCache,
-      });
-      const workspaceMatchesBundledRoot = resolvesToSameDirectory(
-        workspaceRoot,
-        roots.stock,
-        realpathCache,
-      );
-      if (roots.workspace && workspaceRoot && !workspaceMatchesBundledRoot) {
-        // Keep workspace auto-discovery constrained to the OpenClaw extensions root.
-        // Recursively scanning the full workspace treats arbitrary project folders as
-        // plugin candidates and causes noisy "plugin manifest not found" validation failures.
-        discoverInDirectory({
-          dir: roots.workspace,
-          origin: "workspace",
-          env,
-          ownershipUid: params.ownershipUid,
-          workspaceDir: workspaceRoot,
-          candidates: result.candidates,
-          diagnostics: result.diagnostics,
-          seen,
-          realpathCache,
-          packageManifestCache,
-        });
-      }
-      return result;
-    },
-    { scope: "scoped", extraPathCount: params.extraPaths?.length ?? 0 },
-  );
-  const sharedResult = tracePluginLifecyclePhase(
-    "discovery scan",
-    () => {
-      const result = createDiscoveryResult();
-      const seen = new Set<string>();
       for (const sourceOverlayDir of listBundledSourceOverlayDirs({
         bundledRoot: roots.stock,
         env,
       })) {
-        discoverFromPath({
-          rawPath: sourceOverlayDir,
-          origin: "bundled",
-          ownershipUid: params.ownershipUid,
-          workspaceDir,
-          env,
-          candidates: result.candidates,
-          diagnostics: result.diagnostics,
-          seen,
-          realpathCache,
-          packageManifestCache,
-        });
+        const firstOverlay = result.candidates.length;
+        discoverWorkspacePath({ rawPath: sourceOverlayDir, origin: "bundled" });
+        for (const candidate of result.candidates.slice(firstOverlay)) {
+          candidate.sourcePreferred = true;
+        }
         result.diagnostics.push({
           level: "warn",
           source: sourceOverlayDir,
@@ -1595,93 +1165,138 @@ export function discoverOpenClawPlugins(params: {
           message: sourceCheckoutDependencyDiagnostic.message,
         });
       }
+      const sourceCheckoutExtensionsDir = resolveBundledSourceCheckoutExtensionsDir(roots.stock);
+      const bundledDistOptOutDirectories = readBundledDistOptOutDirectoryNames(
+        sourceCheckoutExtensionsDir,
+        result.diagnostics,
+      );
+      if (sourceCheckoutExtensionsDir) {
+        for (const dirName of bundledDistOptOutDirectories) {
+          discoverWorkspacePath({
+            rawPath: path.join(sourceCheckoutExtensionsDir, dirName),
+            origin: "bundled",
+          });
+        }
+      }
       if (roots.stock) {
         discoverInDirectory({
           dir: roots.stock,
           origin: "bundled",
-          env,
-          ownershipUid: params.ownershipUid,
-          candidates: result.candidates,
-          diagnostics: result.diagnostics,
-          seen,
-          realpathCache,
-          packageManifestCache,
+          skipDirectories: bundledDistOptOutDirectories,
         });
       }
-      const sourceCheckoutExtensionsDir = resolveBundledSourceCheckoutExtensionsDir(roots.stock);
       const sourceCheckoutMatchesBundledRoot = resolvesToSameDirectory(
         sourceCheckoutExtensionsDir,
         roots.stock,
-        realpathCache,
       );
       if (sourceCheckoutExtensionsDir && !sourceCheckoutMatchesBundledRoot) {
         discoverInDirectory({
           dir: sourceCheckoutExtensionsDir,
           origin: "bundled",
-          env,
-          ownershipUid: params.ownershipUid,
-          candidates: result.candidates,
-          diagnostics: result.diagnostics,
-          seen,
-          realpathCache,
-          packageManifestCache,
-          skipDirectories: readChildDirectoryNames(roots.stock),
+          skipDirectories: readChildDirectoryNames(roots.stock, result.diagnostics),
         });
       }
-      const installedPaths = collectInstalledPluginRecordPaths(
-        params.installRecords,
-        env,
-        realpathCache,
-      );
-      const installedPluginDirKeys = collectManagedPluginDirKeys(
-        installedPaths.map((installedPath) => installedPath.path),
-        realpathCache,
-      );
-      const managedPluginDirs = collectManagedPluginDirKeys(
-        collectManagedPluginRecordPaths(params.installRecords, env),
-        realpathCache,
-      );
-      for (const installedPath of installedPaths) {
-        discoverFromPath({
-          rawPath: installedPath.path,
+      if (params.rootScope !== "bundled") {
+        const { installedPaths, installedPluginDirKeys, managedPluginDirs } =
+          prepareInstalledPluginPaths(params.installRecords, env, result.diagnostics);
+        for (const installedPath of installedPaths) {
+          discoverWorkspacePath({
+            rawPath: installedPath.path,
+            origin: "global",
+            ...(installedPath.installOwner ? { installOwner: installedPath.installOwner } : {}),
+            ...(installedPath.installOwnerAmbiguous ? { installOwnerAmbiguous: true } : {}),
+            requireBuiltRuntimeEntry: installedPath.requireBuiltRuntimeEntry,
+            managedPluginDirs,
+            scanFiles: true,
+          });
+        }
+        discoverInDirectory({
+          dir: roots.global,
           origin: "global",
-          ownershipUid: params.ownershipUid,
-          workspaceDir,
-          requireBuiltRuntimeEntry: installedPath.requireBuiltRuntimeEntry,
           managedPluginDirs,
-          scanFiles: true,
-          env,
-          candidates: result.candidates,
-          diagnostics: result.diagnostics,
-          seen,
-          realpathCache,
-          packageManifestCache,
+          skipRootDirKeys: installedPluginDirKeys,
         });
       }
-      // Keep auto-discovered global extensions behind bundled plugins.
-      // Users can still intentionally override via plugins.load.paths (origin=config).
-      discoverInDirectory({
-        dir: roots.global,
-        origin: "global",
-        env,
-        ownershipUid: params.ownershipUid,
-        managedPluginDirs,
-        skipRootDirKeys: installedPluginDirKeys,
-        candidates: result.candidates,
-        diagnostics: result.diagnostics,
-        seen,
-        realpathCache,
-        packageManifestCache,
-      });
-      return result;
     },
     { scope: "shared" },
   );
-  const result = createDiscoveryResult();
-  const seenSources = new Set<string>();
-  const seenDiagnostics = new Set<string>();
-  mergeDiscoveryResult(result, scopedResult, seenSources, seenDiagnostics);
-  mergeDiscoveryResult(result, sharedResult, seenSources, seenDiagnostics);
-  addMissingRequiredPluginDiagnostics(result);
+  const shared = {
+    candidates: result.candidates.map((candidate) => ({
+      candidate,
+      usesWorkspace: workspaceCandidates.has(candidate),
+    })),
+    diagnostics: result.diagnostics,
+    resourceDeclarations: result.resourceDeclarations,
+  };
+  cache.set(key, shared);
+  return shared;
+}
+
+export function discoverOpenClawPlugins(params: {
+  workspaceDir?: string;
+  extraPaths?: string[];
+  installRecords?: Record<string, PluginInstallRecord>;
+  env?: NodeJS.ProcessEnv;
+  rootScope?: PluginDiscoveryRootScope;
+  bundledRoot?: string;
+}): PluginDiscoveryResult {
+  const env = params.env ?? process.env;
+  const workspaceDir = normalizeOptionalString(params.workspaceDir);
+  const workspaceRoot = workspaceDir ? resolveUserPath(workspaceDir, env) : undefined;
+  const defaultRoots = resolvePluginSourceRoots({ workspaceDir: workspaceRoot, env });
+  const roots = params.bundledRoot
+    ? { ...defaultRoots, stock: path.resolve(params.bundledRoot) }
+    : defaultRoots;
+  const cache = getPluginCache().metadata.discovery;
+  const key = hashStableJson({
+    phase: "all",
+    roots,
+    workspaceDir,
+    loadPaths: params.extraPaths ?? [],
+    installRecords: Object.entries(params.installRecords ?? {}),
+    rootScope: params.rootScope ?? "all",
+    policy: discoveryPolicy(env, roots.stock),
+  });
+  const cached = cache.get(key);
+  if (cached) {
+    return cached;
+  }
+  const scanner = createPluginScanner(env);
+  const { result, discoverInDirectory } = scanner;
+  if (params.rootScope !== "bundled") {
+    tracePluginLifecyclePhase(
+      "discovery scan",
+      () => {
+        scanner.discoverConfiguredPaths(params.extraPaths ?? [], workspaceDir);
+        const workspaceMatchesSharedRoot =
+          resolvesToSameDirectory(workspaceRoot, roots.stock) ||
+          resolvesToSameDirectory(roots.workspace, roots.global);
+        if (roots.workspace && workspaceRoot && !workspaceMatchesSharedRoot) {
+          discoverInDirectory({
+            dir: roots.workspace,
+            origin: "workspace",
+            workspaceDir: workspaceRoot,
+          });
+        }
+      },
+      { scope: "scoped", extraPathCount: params.extraPaths?.length ?? 0 },
+    );
+  }
+  const shared = discoverSharedPluginRoots({
+    roots: { stock: roots.stock, global: roots.global },
+    installRecords: params.installRecords,
+    env,
+    rootScope: params.rootScope,
+  });
+  for (const { candidate, usesWorkspace } of shared.candidates) {
+    result.candidates.push({ ...candidate, ...(usesWorkspace ? { workspaceDir } : {}) });
+  }
+  result.diagnostics.push(...shared.diagnostics);
+  if (shared.resourceDeclarations?.length) {
+    (result.resourceDeclarations ??= []).push(...shared.resourceDeclarations);
+  }
+  scanner.finish();
+  addMissingRequiredPluginDiagnostics(result, { env });
+  cache.set(key, result);
   return result;
 }

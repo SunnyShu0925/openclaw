@@ -1,18 +1,22 @@
-// Agent Core module implements runtime deps behavior.
-import type { CompleteSimpleFn, StreamFn } from "../../llm-core/src/index.js";
+import type { CompleteSimpleFn, StreamFn, Usage } from "@openclaw/llm-core";
 
-/** Runtime functions injected by host packages so agent-core stays provider-agnostic. */
 export interface AgentCoreRuntimeDeps {
-  /** Streaming completion implementation used for normal agent turns. */
   streamSimple: StreamFn;
-  /** Non-streaming completion implementation used by summarization helpers. */
   completeSimple: CompleteSimpleFn;
+  runStream?: <T>(stream: ReturnType<StreamFn>, consume: () => T) => T;
+  isLocalError?: (error: unknown) => boolean;
 }
 
-/** Runtime dependency subset required by streaming agent loops. */
-export type AgentCoreStreamRuntimeDeps = Pick<AgentCoreRuntimeDeps, "streamSimple">;
-/** Runtime dependency subset required by summarization helpers. */
-export type AgentCoreCompletionRuntimeDeps = Pick<AgentCoreRuntimeDeps, "completeSimple">;
+export type AgentCoreStreamRuntimeDeps = Pick<
+  AgentCoreRuntimeDeps,
+  "streamSimple" | "runStream" | "isLocalError"
+>;
+export type AgentCoreCompletionRuntimeDeps = Pick<
+  AgentCoreRuntimeDeps,
+  "completeSimple" | "runStream"
+> & {
+  internalUsageSink?: (usage: Usage) => void;
+};
 
 function missingRuntimeDep(name: keyof AgentCoreRuntimeDeps): Error {
   return new Error(
@@ -20,7 +24,6 @@ function missingRuntimeDep(name: keyof AgentCoreRuntimeDeps): Error {
   );
 }
 
-/** Resolve the stream function, preferring an explicit override over injected runtime deps. */
 export function resolveAgentCoreStreamFn(
   runtime: AgentCoreStreamRuntimeDeps | undefined,
   streamFn?: StreamFn,
@@ -34,7 +37,32 @@ export function resolveAgentCoreStreamFn(
   throw missingRuntimeDep("streamSimple");
 }
 
-/** Resolve the completion function used by non-streaming helper flows. */
+export function runAgentCoreStream<T>(
+  stream: ReturnType<StreamFn>,
+  consume: () => T,
+  runtime?: Pick<AgentCoreRuntimeDeps, "runStream">,
+): T {
+  return runtime?.runStream ? runtime.runStream(stream, consume) : consume();
+}
+
+export async function consumeAgentCoreStream(
+  stream: ReturnType<StreamFn>,
+  runtime?: Pick<AgentCoreRuntimeDeps, "runStream">,
+  onEvent?: () => void,
+) {
+  return await runAgentCoreStream(
+    stream,
+    async () => {
+      const response = await stream;
+      for await (const _ of response) {
+        onEvent?.();
+      }
+      return response.result();
+    },
+    runtime,
+  );
+}
+
 export function resolveAgentCoreCompleteFn(
   runtime: AgentCoreCompletionRuntimeDeps | undefined,
 ): CompleteSimpleFn {

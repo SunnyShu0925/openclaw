@@ -1,291 +1,529 @@
-// Decides whether an inbound turn may start, queue, or abort a reply run.
-import { resolveSessionWorkStartError } from "../../config/sessions/lifecycle.js";
-import { loadSessionEntry } from "../../config/sessions/session-accessor.js";
-import type { SessionEntry } from "../../config/sessions/types.js";
+import { isAgentRunRestartAbortReason } from "../../agents/run-termination.js";
+import { beginForegroundSessionMaintenance } from "../../agents/session-maintenance/coordinator.js";
+import { captureAgentWorkspaceReadiness } from "../../agents/workspace-readiness.js";
+import { SessionWorkStartChangedError } from "../../config/sessions/lifecycle.js";
+import type { SessionAdmissionDatabaseClaim } from "../../config/sessions/session-accessor.sqlite-entry-admission.js";
+import { loadSessionEntryForAdmission } from "../../config/sessions/session-accessor.sqlite-entry.js";
+import { resolveSessionWorkStartBlock } from "../../config/sessions/session-work-start.js";
+import { sessionStoreWriterIdentities } from "../../config/sessions/store-entry.js";
+import type { InternalSessionEntry } from "../../config/sessions/types.js";
+import { admitOperatorSessionTarget } from "../../gateway/operator-admission.js";
+import { getAgentEventLifecycleGeneration } from "../../infra/agent-events.js";
+import { observeDiagnosticsTimelinePhases } from "../../infra/diagnostics-timeline.js";
 import {
-  beginSessionWorkAdmission,
-  type SessionWorkAdmissionLease,
-} from "../../sessions/session-lifecycle-admission.js";
+  bindGatewayContextResolver,
+  getGatewayContextResolver,
+  getPluginRuntimeGatewayRequestScope,
+} from "../../plugins/runtime/gateway-request-scope.js";
+import { parseAgentSessionKey } from "../../routing/session-key.js";
+import { evaluateTurnAdmission } from "../../sessions/session-controller.admission-rule.js";
+import { ReplyRunLifecycleAdmissionBlockedError } from "../../sessions/session-controller.contracts.js";
 import {
   createReplyOperation,
+  hasCommittedReplyOperationOutcome,
+  isReplyRunSuccessorAdmissionBlocked,
   REPLY_RUN_IDLE_SETTLE_TIMEOUT_MS,
-  replyRunRegistry,
   ReplyRunAlreadyActiveError,
   ReplyRunFollowupAdmissionBlockedError,
-  retainReplyOperationUntilComplete,
+  ReplyRunSuccessorAdmissionBlockedError,
   runAfterReplyOperationClear,
   type ReplyOperation,
-  waitForReplyRunFollowupAdmission,
-} from "./reply-run-registry.js";
+  waitForSessionRunIdle,
+} from "../../sessions/session-controller.js";
+import {
+  beginSessionEffect,
+  captureSessionTarget,
+} from "../../sessions/session-controller.lifecycle.js";
+import {
+  expireVisibleStaleOperation,
+  isReplyOperationAbortedForRestart,
+  lifecycleAdmissionByOperation,
+  resolveVisibleActiveWaitMs,
+  sessionControllers,
+} from "../../sessions/session-controller.state.js";
+import { getAsyncWorkSignal } from "../../shared/async-work-scope.js";
+import {
+  QueuedFollowupLifecycleInvalidatedError,
+  rejectLifecycleInvalidatedWork,
+} from "./reply-turn-admission-errors.js";
+import { bindReplyAdmissionRelease } from "./reply-turn-admission-lifecycle.js";
+import { resolveReplyTurnController } from "./reply-turn-admission-target.js";
+import { createReplyTurnAdmissionWaiter } from "./reply-turn-admission-wait.js";
+import type { ReplyTurnAdmission, ReplyTurnAdmissionParams } from "./reply-turn-admission.types.js";
+import { createReplyTurnRotationEvidence } from "./reply-turn-rotation.js";
 
-/** Kinds of turns that compete for one reply run slot per session. */
-export type ReplyTurnKind = "visible" | "heartbeat" | "queued_followup" | "control_abort";
+export { runWithReplyOperationLifecycleAdmission } from "./reply-turn-admission-lifecycle.js";
 
-/** Admission result for a reply turn attempting to own the session run slot. */
-export type ReplyTurnAdmission =
-  | { status: "owned"; operation: ReplyOperation; sessionEntry?: SessionEntry }
-  | {
-      status: "skipped";
-      reason: "active-run" | "aborted" | "lifecycle-invalidated";
-      activeOperation?: ReplyOperation;
-      lifecycleAdmission?: SessionWorkAdmissionLease;
-    };
-
-class QueuedFollowupLifecycleInvalidatedError extends Error {}
-
-const lifecycleAdmissionByOperation = new WeakMap<ReplyOperation, SessionWorkAdmissionLease>();
-
-/** Runs owner work with its admission marked as the initiating lifecycle context. */
-export async function runWithReplyOperationLifecycleAdmission<T>(
-  operation: ReplyOperation | undefined,
-  run: () => Promise<T>,
-): Promise<T> {
-  const admission = operation ? lifecycleAdmissionByOperation.get(operation) : undefined;
-  return admission ? await admission.run(run) : await run();
-}
-
-function rejectLifecycleInvalidatedWork(params: { kind: ReplyTurnKind; message: string }): never {
-  if (params.kind === "queued_followup") {
-    throw new QueuedFollowupLifecycleInvalidatedError(params.message);
-  }
-  throw new Error(params.message);
-}
+class ReplyOperationChangedDuringAdmissionError extends Error {}
 
 function isAbortSignalAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
-/** Waits for or claims the per-session reply run slot. */
-export async function admitReplyTurn(params: {
-  sessionKey: string;
-  sessionId: string;
-  expectedSessionId?: string;
-  expectedActiveOperation?: ReplyOperation;
-  storePath?: string;
-  kind: ReplyTurnKind;
-  resetTriggered: boolean;
-  routeThreadId?: string | number;
-  upstreamAbortSignal?: AbortSignal;
-  waitTimeoutMs?: number;
-  waitForActive?: boolean;
-  retainLifecycleAdmissionOnActive?: boolean;
-  onLifecycleInterrupt?: () => void;
-  onFollowupAdmissionWaitChange?: (waiting: boolean) => void;
-}): Promise<ReplyTurnAdmission> {
-  let sessionId = params.sessionId;
+export async function admitReplyTurn(
+  params: ReplyTurnAdmissionParams,
+): Promise<ReplyTurnAdmission> {
+  const workspaceReadiness = captureAgentWorkspaceReadiness(params.sessionKey);
+  const workSignal = getAsyncWorkSignal();
+  const controller = resolveReplyTurnController(params);
+  const controllerKey = controller.id;
+  const waits = createReplyTurnAdmissionWaiter(controller, params);
+  const activeAtAdmission = controller.active;
+  const releaseForeground =
+    params.kind === "visible"
+      ? await beginForegroundSessionMaintenance(params.sessionKey)
+      : undefined;
+  let foregroundTransferred = false;
+  let sessionId =
+    activeAtAdmission?.result &&
+    !isReplyOperationAbortedForRestart(activeAtAdmission) &&
+    ((!params.storePath && !params.expectedSessionId) ||
+      activeAtAdmission.captureOwnedSessionIds().has(params.expectedSessionId ?? params.sessionId))
+      ? activeAtAdmission.sessionId
+      : params.sessionId;
+  const resolveGatewayContext = params.adoptOperation
+    ? getGatewayContextResolver(params.adoptOperation)
+    : Object.hasOwn(params, "resolveGatewayContext")
+      ? params.resolveGatewayContext
+      : getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext;
   let expectedSessionId = params.expectedSessionId;
+  const lifecycleGeneration = getAgentEventLifecycleGeneration();
+  const rotations =
+    params.rotationEvidence ??
+    createReplyTurnRotationEvidence({
+      sessionKey: params.sessionKey,
+      controller,
+      expectedActiveOperations: params.expectedActiveOperations,
+      activeAtAdmission,
+    });
+
   const waitTimeoutMs =
     params.waitTimeoutMs ??
     (params.kind === "queued_followup" ? REPLY_RUN_IDLE_SETTLE_TIMEOUT_MS : undefined);
-  const waitForFollowupAdmission = async <T>(wait: () => Promise<T>): Promise<T> => {
-    params.onFollowupAdmissionWaitChange?.(true);
-    try {
-      return await wait();
-    } finally {
-      params.onFollowupAdmissionWaitChange?.(false);
+  let admittedDatabaseClaim: SessionAdmissionDatabaseClaim | undefined;
+  let discardedDatabaseClaimRelease: Promise<void> | undefined;
+  let owned = false;
+  let admitting = true;
+  let inputWaitDeadline: number | undefined;
+  function rejectSessionChange(
+    message = `Session "${params.sessionKey}" changed while starting work. Retry.`,
+  ): never {
+    rejectLifecycleInvalidatedWork({ kind: params.kind, message, transientSessionChange: true });
+  }
+  const assertDatabaseOwnerCurrent = (nextClaim?: SessionAdmissionDatabaseClaim) => {
+    if (
+      (nextClaim &&
+        params.expectedDatabaseIncarnation !== undefined &&
+        nextClaim.incarnation !== params.expectedDatabaseIncarnation) ||
+      (admittedDatabaseClaim &&
+        (!admittedDatabaseClaim.isCurrent() ||
+          (nextClaim && nextClaim.incarnation !== admittedDatabaseClaim.incarnation)))
+    ) {
+      const release = nextClaim?.release();
+      if (release) {
+        discardedDatabaseClaimRelease = release;
+        void release.catch(() => {});
+      }
+      rejectSessionChange(
+        `Session store for "${params.sessionKey}" changed while starting work. Retry.`,
+      );
     }
   };
-  while (true) {
-    if (isAbortSignalAborted(params.upstreamAbortSignal)) {
-      return { status: "skipped", reason: "aborted" };
-    }
-    try {
-      const storePath = params.storePath;
-      let operation: ReplyOperation | undefined;
-      let admittedSessionEntry: SessionEntry | undefined;
-      let interruptedBeforeOperation = false;
-      const admission = storePath
-        ? await beginSessionWorkAdmission({
-            scope: storePath,
-            identities: [params.sessionKey],
-            signal: params.upstreamAbortSignal,
-            onInterrupt: () => {
-              interruptedBeforeOperation = true;
-              operation?.abortForRestart();
-              params.onLifecycleInterrupt?.();
-            },
-            assertAllowed: () => {
-              const currentEntry = loadSessionEntry({
-                storePath,
-                sessionKey: params.sessionKey,
-                readConsistency: "latest",
-              });
-              admittedSessionEntry = currentEntry;
-              if (expectedSessionId && !currentEntry) {
-                rejectLifecycleInvalidatedWork({
-                  kind: params.kind,
-                  message: `Session "${params.sessionKey}" was deleted while starting work. Retry.`,
-                });
-              }
-              const registeredOperation = replyRunRegistry.get(params.sessionKey);
-              const rotationOperation = [registeredOperation, params.expectedActiveOperation].find(
-                (candidate) => {
-                  if (
-                    !candidate ||
-                    !expectedSessionId ||
-                    currentEntry?.sessionId !== candidate.sessionId ||
-                    !candidate.hasOwnedSessionId(expectedSessionId)
-                  ) {
-                    return false;
-                  }
-                  if (
-                    candidate.result?.kind === "aborted" &&
-                    candidate.result.code === "aborted_for_restart"
-                  ) {
-                    return false;
-                  }
-                  return candidate === registeredOperation || candidate.result !== null;
-                },
-              );
-              const activeOperationRotatedExpectedSession = Boolean(
-                rotationOperation && currentEntry?.sessionId === rotationOperation.sessionId,
-              );
-              if (
-                expectedSessionId &&
-                currentEntry?.sessionId !== expectedSessionId &&
-                !activeOperationRotatedExpectedSession
-              ) {
-                rejectLifecycleInvalidatedWork({
-                  kind: params.kind,
-                  message: `Session "${params.sessionKey}" changed while starting work. Retry.`,
-                });
-              }
-              if (activeOperationRotatedExpectedSession) {
-                expectedSessionId = currentEntry?.sessionId;
-              }
-              const archivedSessionError = resolveSessionWorkStartError(
-                params.sessionKey || sessionId,
-                currentEntry,
-              );
-              if (archivedSessionError) {
-                rejectLifecycleInvalidatedWork({
-                  kind: params.kind,
-                  message: archivedSessionError,
-                });
-              }
-              sessionId = currentEntry?.sessionId ?? sessionId;
-            },
-          })
-        : undefined;
-      if (interruptedBeforeOperation) {
-        admission?.release();
-        rejectLifecycleInvalidatedWork({
-          kind: params.kind,
-          message: `Session "${params.sessionKey}" changed while starting work. Retry.`,
-        });
-      }
-      try {
-        operation = createReplyOperation({
-          sessionKey: params.sessionKey,
-          sessionId,
-          resetTriggered: params.resetTriggered,
-          routeThreadId: params.routeThreadId,
-          upstreamAbortSignal: params.upstreamAbortSignal,
-          respectFollowupAdmissionBarrier:
-            params.kind === "queued_followup" || params.kind === "heartbeat",
-        });
-      } catch (error) {
-        if (
-          error instanceof ReplyRunAlreadyActiveError &&
-          admission &&
-          params.retainLifecycleAdmissionOnActive
-        ) {
-          return {
-            status: "skipped",
-            reason: "active-run",
-            activeOperation: replyRunRegistry.get(params.sessionKey),
-            lifecycleAdmission: admission,
-          };
-        }
-        admission?.release();
-        throw error;
-      }
-      if (admission) {
-        // The lifecycle fence follows hooks, media work, agent execution, and
-        // final delivery. Reset/delete interrupts the operation and waits until
-        // its actual owner clears it before mutating the persisted session.
-        retainReplyOperationUntilComplete(operation);
-        lifecycleAdmissionByOperation.set(operation, admission);
-        runAfterReplyOperationClear(operation, () => {
-          lifecycleAdmissionByOperation.delete(operation);
-          admission.release();
-        });
-      }
-      return {
-        status: "owned",
-        operation,
-        ...(admittedSessionEntry ? { sessionEntry: admittedSessionEntry } : {}),
-      };
-    } catch (error) {
-      if (isAbortSignalAborted(params.upstreamAbortSignal)) {
+  try {
+    while (true) {
+      if (params.upstreamAbortSignal?.aborted) {
         return { status: "skipped", reason: "aborted" };
       }
-      if (error instanceof QueuedFollowupLifecycleInvalidatedError) {
-        return { status: "skipped", reason: "lifecycle-invalidated" };
-      }
-      if (error instanceof ReplyRunFollowupAdmissionBlockedError) {
-        if (params.kind === "heartbeat") {
-          return { status: "skipped", reason: "active-run" };
+      const storelessRotation = !params.storePath ? rotations.takeStorelessRotation() : undefined;
+      if (storelessRotation) {
+        if (expectedSessionId && !storelessRotation.sessionIds.has(expectedSessionId)) {
+          return { status: "skipped", reason: "lifecycle-invalidated" };
         }
-        const followupAdmission = await waitForFollowupAdmission(() =>
-          waitForReplyRunFollowupAdmission(
-            params.sessionKey,
-            waitTimeoutMs ?? REPLY_RUN_IDLE_SETTLE_TIMEOUT_MS,
-            { signal: params.upstreamAbortSignal },
-          ),
-        );
-        if (!followupAdmission.settled) {
+        sessionId = storelessRotation.sessionId;
+        expectedSessionId = expectedSessionId ? storelessRotation.sessionId : undefined;
+      }
+      if (isReplyRunSuccessorAdmissionBlocked(controllerKey)) {
+        const successorAdmission = await waits.barrier({
+          phase: "successor-barrier",
+          timeoutMs: params.kind === "visible" ? null : waitTimeoutMs,
+          sessionId,
+        });
+        if (!successorAdmission.settled) {
+          return {
+            status: "skipped",
+            reason: params.upstreamAbortSignal?.aborted ? "aborted" : "active-run",
+          };
+        }
+        rotations.recordBarrierSources(successorAdmission.sources);
+        continue;
+      }
+      const turnAdmission = evaluateTurnAdmission(controller, {
+        kind: params.kind,
+        sessionKey: params.sessionKey,
+        registeredEntry: sessionControllers.get(controller.id),
+        claim: params.mailboxClaim,
+      });
+      if (!turnAdmission.admitted && turnAdmission.reason === "followup-barrier") {
+        if (params.storePath && !admittedDatabaseClaim) {
+          const current = await loadSessionEntryForAdmission(
+            {
+              agentId: params.agentId,
+              storePath: params.storePath,
+              sessionKey: params.sessionKey,
+              readConsistency: "latest",
+            },
+            {
+              signal: params.upstreamAbortSignal,
+              assertCurrent: () => params.assertRequestCurrent?.(),
+            },
+          );
+          admittedDatabaseClaim = current.databaseClaim;
+        }
+        const settlement = await waits.barrier({
+          phase: "followup-barrier",
+          timeoutMs: waitTimeoutMs ?? REPLY_RUN_IDLE_SETTLE_TIMEOUT_MS,
+          sessionId,
+        });
+        if (!settlement.settled) {
           return {
             status: "skipped",
             reason: isAbortSignalAborted(params.upstreamAbortSignal) ? "aborted" : "active-run",
           };
         }
-        sessionId = followupAdmission.sessionId ?? sessionId;
-        if (expectedSessionId && followupAdmission.sessionId) {
-          expectedSessionId = followupAdmission.sessionId;
+        if (admittedDatabaseClaim && !admittedDatabaseClaim.isCurrent()) {
+          return { status: "skipped", reason: "lifecycle-invalidated" };
+        }
+        rotations.recordBarrierSources(settlement.sources);
+        continue;
+      }
+      if (!turnAdmission.admitted && turnAdmission.reason === "waiting-inputs") {
+        if (params.waitForActive === false) {
+          return { status: "skipped", reason: "active-run" };
+        }
+        if (params.kind !== "visible" && waitTimeoutMs !== undefined) {
+          inputWaitDeadline ??= Date.now() + waitTimeoutMs;
+        }
+        const settled = await waits.inputs(inputWaitDeadline);
+        if (!settled) {
+          return {
+            status: "skipped",
+            reason: params.upstreamAbortSignal?.aborted ? "aborted" : "active-run",
+          };
         }
         continue;
       }
-      if (!(error instanceof ReplyRunAlreadyActiveError)) {
-        throw error;
-      }
-      const activeOperation = replyRunRegistry.get(params.sessionKey);
-      if (params.kind === "heartbeat" || params.kind === "control_abort") {
-        return { status: "skipped", reason: "active-run", activeOperation };
-      }
-      // Visible and queued turns may wait for active runs; control turns must stay immediate.
-      if (params.waitForActive === false) {
-        return { status: "skipped", reason: "active-run", activeOperation };
-      }
-      const ended = await replyRunRegistry.waitForIdle(params.sessionKey, waitTimeoutMs, {
-        signal: params.upstreamAbortSignal,
-      });
-      if (!ended) {
-        return {
-          status: "skipped",
-          reason: isAbortSignalAborted(params.upstreamAbortSignal) ? "aborted" : "active-run",
-          activeOperation,
-        };
-      }
-      if (activeOperation) {
-        sessionId = activeOperation.sessionId;
-        // In-lane compaction may rotate the active operation's persisted ID.
-        // Lifecycle reset aborts use a distinct result and must stay invalidated.
-        if (
-          expectedSessionId &&
-          !(
-            activeOperation.result?.kind === "aborted" &&
-            activeOperation.result.code === "aborted_for_restart"
-          )
-        ) {
-          expectedSessionId = activeOperation.sessionId;
+      inputWaitDeadline = undefined;
+      const rotationObservation = params.storePath ? rotations.observeAdmission() : undefined;
+      try {
+        const storePath = params.storePath;
+        let operation: ReplyOperation | undefined;
+        let inspectAwaitedOperation: ReturnType<typeof bindReplyAdmissionRelease> | undefined =
+          undefined;
+        let admittedSessionEntry: InternalSessionEntry | undefined;
+        let interruptedBeforeOperation = false;
+        const admission = storePath
+          ? await beginSessionEffect({
+              producer: "reply-turn",
+              inspectAwaitedOperation: () => inspectAwaitedOperation?.(),
+              agentId: params.agentId,
+              scope: storePath,
+              isSettling: () =>
+                operation !== undefined &&
+                (operation.result !== null || hasCommittedReplyOperationOutcome(operation)),
+              getAbortReason: () => operation?.abortSignal.reason,
+              resolveGatewayContext,
+              identities: [params.sessionKey],
+              storeWriterIdentities: sessionStoreWriterIdentities(params.sessionKey),
+              signal: params.upstreamAbortSignal,
+              onInterrupt: (reason) => {
+                interruptedBeforeOperation = true;
+                if (isAgentRunRestartAbortReason(reason)) {
+                  operation?.abortForRestart();
+                } else {
+                  operation?.abortByUser();
+                }
+                params.onLifecycleInterrupt?.();
+              },
+              assertAllowed: async (signal) => {
+                assertDatabaseOwnerCurrent();
+                const assertCurrent = () => {
+                  params.assertRequestCurrent?.();
+                  workspaceReadiness?.assertCurrent();
+                  assertDatabaseOwnerCurrent();
+                  if (
+                    !admitting ||
+                    interruptedBeforeOperation ||
+                    lifecycleGeneration !== getAgentEventLifecycleGeneration()
+                  ) {
+                    throw new SessionWorkStartChangedError(
+                      "Session changed while waiting for state admission.",
+                    );
+                  }
+                };
+                const current = await loadSessionEntryForAdmission(
+                  {
+                    agentId: params.agentId,
+                    storePath,
+                    sessionKey: params.sessionKey,
+                    readConsistency: "latest",
+                  },
+                  {
+                    signal,
+                    assertCurrent,
+                    onRegistryChange: params.onDatabaseRegistration,
+                  },
+                );
+                try {
+                  if (
+                    !admitting ||
+                    interruptedBeforeOperation ||
+                    params.upstreamAbortSignal?.aborted
+                  ) {
+                    throw new SessionWorkStartChangedError(
+                      "Session changed during state admission.",
+                    );
+                  }
+                  params.assertRequestCurrent?.();
+                } catch (error) {
+                  await current.databaseClaim.release();
+                  throw error;
+                }
+                assertDatabaseOwnerCurrent(current.databaseClaim);
+                const previousDatabaseClaim = admittedDatabaseClaim;
+                admittedDatabaseClaim = current.databaseClaim;
+                await previousDatabaseClaim?.release();
+                signal.throwIfAborted();
+                assertCurrent();
+                const currentEntry = current.entry;
+                admittedSessionEntry = currentEntry;
+                if (expectedSessionId && !currentEntry) {
+                  rejectSessionChange(
+                    `Session "${params.sessionKey}" was deleted while starting work. Retry.`,
+                  );
+                }
+                admitOperatorSessionTarget(params.operatorAuthority, {
+                  agentId:
+                    params.agentId ?? parseAgentSessionKey(params.sessionKey)?.agentId ?? "main",
+                  sessionKey: params.sessionKey,
+                  entry: currentEntry,
+                  sandbox:
+                    currentEntry?.sandbox ??
+                    (!currentEntry &&
+                    params.kind === "visible" &&
+                    params.operatorAuthority?.rolePolicy?.sandboxRequired
+                      ? "required"
+                      : undefined),
+                });
+                rotationObservation?.recordCompletions();
+                const activeOperationRotatedExpectedSession = rotations.hasExpectedSessionRotation({
+                  expectedSessionId,
+                  sessionId: currentEntry?.sessionId,
+                  databaseIdentity: admittedDatabaseClaim?.identity,
+                });
+                if (
+                  expectedSessionId &&
+                  currentEntry?.sessionId !== expectedSessionId &&
+                  !activeOperationRotatedExpectedSession
+                ) {
+                  rejectSessionChange();
+                }
+                if (activeOperationRotatedExpectedSession) {
+                  expectedSessionId = currentEntry?.sessionId;
+                }
+                const archivedSessionError = resolveSessionWorkStartBlock(
+                  params.sessionKey || sessionId,
+                  currentEntry,
+                  {
+                    allowPendingWorkspace: workspaceReadiness ? true : undefined,
+                    providerReviewAcknowledgment: params.providerReviewAcknowledgment,
+                    ...(params.resetTriggered ? { purpose: "lifecycle-reset" as const } : {}),
+                  },
+                );
+                if (archivedSessionError) {
+                  rejectLifecycleInvalidatedWork({
+                    kind: params.kind,
+                    message: archivedSessionError.message,
+                    error: archivedSessionError,
+                  });
+                }
+                sessionId = currentEntry?.sessionId ?? sessionId;
+                params.captureRunSelection?.();
+              },
+            })
+          : undefined;
+        try {
+          if (isReplyRunSuccessorAdmissionBlocked(controllerKey)) {
+            throw new ReplyRunSuccessorAdmissionBlockedError(params.sessionKey);
+          }
+          if (interruptedBeforeOperation || params.upstreamAbortSignal?.aborted) {
+            rejectSessionChange();
+          }
+          assertDatabaseOwnerCurrent();
+          if (rotationObservation?.changed()) {
+            throw new ReplyOperationChangedDuringAdmissionError();
+          }
+          if (!storePath) {
+            admitOperatorSessionTarget(params.operatorAuthority, {
+              agentId: params.agentId ?? parseAgentSessionKey(params.sessionKey)?.agentId ?? "main",
+              sessionKey: params.sessionKey,
+            });
+            params.captureRunSelection?.();
+          }
+          if (params.adoptOperation) {
+            params.adoptOperation.updateSessionKey(
+              params.sessionKey,
+              params.agentId,
+              params.mailboxClaim,
+            );
+            operation = params.adoptOperation;
+          } else {
+            operation = createReplyOperation({
+              mailboxClaim: params.mailboxClaim,
+              target: params.storePath
+                ? captureSessionTarget({
+                    storeScope: params.storePath,
+                    sessionKey: params.sessionKey,
+                    incarnation: sessionId,
+                    agentId: params.agentId,
+                  })
+                : undefined,
+              sessionKey: params.sessionKey,
+              sessionId,
+              agentId: params.agentId,
+              turnKind: params.kind,
+              resetTriggered: params.resetTriggered,
+              routeThreadId: params.routeThreadId,
+              originatingLeafEntryId: params.originatingLeafEntryId,
+              upstreamAbortSignal: params.upstreamAbortSignal,
+            });
+            bindGatewayContextResolver(operation, resolveGatewayContext);
+          }
+        } catch (error) {
+          if (
+            error instanceof ReplyRunAlreadyActiveError &&
+            admission &&
+            params.retainLifecycleAdmissionOnActive
+          ) {
+            return {
+              status: "skipped",
+              reason: "active-run",
+              activeOperation: controller.active,
+              ...(admittedSessionEntry ? { sessionEntry: admittedSessionEntry } : {}),
+              lifecycleAdmission: admission,
+            };
+          }
+          admission?.release();
+          throw error instanceof ReplyRunLifecycleAdmissionBlockedError
+            ? new ReplyRunLifecycleAdmissionBlockedError(
+                params.sessionKey,
+                admittedDatabaseClaim?.incarnation,
+              )
+            : error;
         }
+        const databaseClaim = admittedDatabaseClaim;
+        inspectAwaitedOperation = bindReplyAdmissionRelease({
+          operation,
+          admission,
+          databaseClaim,
+          sessionId,
+          sessionKey: params.sessionKey,
+          workSignal,
+        });
+        if (releaseForeground) {
+          foregroundTransferred = true;
+          runAfterReplyOperationClear(operation, releaseForeground);
+        }
+        owned = true;
+        return {
+          status: "owned",
+          operation,
+          databaseClaim: admittedDatabaseClaim,
+          ...(admittedSessionEntry ? { sessionEntry: admittedSessionEntry } : {}),
+        };
+      } catch (error) {
+        if (params.upstreamAbortSignal?.aborted) {
+          return { status: "skipped", reason: "aborted" };
+        }
+        if (error instanceof QueuedFollowupLifecycleInvalidatedError) {
+          return { status: "skipped", reason: "lifecycle-invalidated", error: error.cause };
+        }
+        if (error instanceof ReplyOperationChangedDuringAdmissionError) {
+          if (!rotations.hasCurrentRotationEvidence()) {
+            rejectLifecycleInvalidatedWork({
+              kind: params.kind,
+              message: `Session "${params.sessionKey}" changed while starting work. Retry.`,
+              transientSessionChange: true,
+            });
+          }
+          continue;
+        }
+        if (error instanceof ReplyRunSuccessorAdmissionBlockedError) {
+          continue;
+        }
+        if (error instanceof ReplyRunFollowupAdmissionBlockedError) {
+          const followupAdmission = await waits.barrier({
+            phase: "followup-barrier",
+            timeoutMs: waitTimeoutMs ?? REPLY_RUN_IDLE_SETTLE_TIMEOUT_MS,
+            sessionId,
+          });
+          if (!followupAdmission.settled) {
+            return {
+              status: "skipped",
+              reason: params.upstreamAbortSignal?.aborted ? "aborted" : "active-run",
+            };
+          }
+          rotations.recordBarrierSources(followupAdmission.sources);
+          continue;
+        }
+        if (!(error instanceof ReplyRunAlreadyActiveError)) {
+          throw error;
+        }
+        const activeOperation = controller.active;
+        if (params.kind === "visible" && expireVisibleStaleOperation(activeOperation)) {
+          continue;
+        }
+        if (params.waitForActive === false) {
+          return { status: "skipped", reason: "active-run", activeOperation };
+        }
+        const activeWaitTimeoutMs =
+          params.kind === "visible" ? resolveVisibleActiveWaitMs(activeOperation) : waitTimeoutMs;
+        const activeDatabaseIdentity = activeOperation
+          ? lifecycleAdmissionByOperation.get(activeOperation)?.databaseIdentity
+          : undefined;
+        using _ = observeDiagnosticsTimelinePhases("reply.admission.active_run_wait");
+        const ended = await waitForSessionRunIdle(controllerKey, activeWaitTimeoutMs, {
+          signal: params.upstreamAbortSignal,
+        });
+        if (!ended) {
+          if (params.kind === "visible" && !params.upstreamAbortSignal?.aborted) {
+            const latestActiveOperation = controller.active;
+            expireVisibleStaleOperation(latestActiveOperation ?? activeOperation);
+            continue;
+          }
+          return {
+            status: "skipped",
+            reason: params.upstreamAbortSignal?.aborted ? "aborted" : "active-run",
+            activeOperation,
+          };
+        }
+        if (activeOperation) {
+          rotations.recordCompletedOperation(activeOperation, activeDatabaseIdentity);
+        }
+      } finally {
+        rotationObservation?.dispose();
+      }
+    }
+  } finally {
+    admitting = false;
+    if (!foregroundTransferred) {
+      releaseForeground?.();
+    }
+    if (!owned) {
+      try {
+        await admittedDatabaseClaim?.release();
+      } finally {
+        await discardedDatabaseClaimRelease;
       }
     }
   }
-}
-
-/** Resolves the default turn kind from reply options. */
-export function resolveReplyTurnKind(opts?: { isHeartbeat?: boolean }): ReplyTurnKind {
-  return opts?.isHeartbeat === true ? "heartbeat" : "visible";
 }

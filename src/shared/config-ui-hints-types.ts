@@ -1,15 +1,7 @@
-/** UI metadata attached to config schema paths for forms, docs, and redaction policy. */
-export type ConfigUiHint = {
-  label?: string;
-  help?: string;
-  tags?: string[];
-  group?: string;
-  order?: number;
-  advanced?: boolean;
-  sensitive?: boolean;
-  placeholder?: string;
-  itemTemplate?: unknown;
-};
+import type { ConfigSchemaResponse } from "../../packages/gateway-protocol/src/schema/config.js";
 
-/** Config UI hints keyed by dotted config path, with `*` matching dynamic segments. */
-export type ConfigUiHints = Record<string, ConfigUiHint>;
+export type ConfigUiGroup = NonNullable<ConfigUiHint["groups"]>[number];
+
+export type ConfigUiHint = ConfigUiHints[string];
+
+export type ConfigUiHints = ConfigSchemaResponse["uiHints"];

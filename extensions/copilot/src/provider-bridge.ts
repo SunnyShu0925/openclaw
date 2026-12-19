@@ -1,14 +1,17 @@
-// Copilot plugin module implements BYOK provider mapping.
-import type { ProviderConfig } from "@github/copilot-sdk";
+import type { NamedProviderConfig, ProviderModelConfig } from "@microsoft/copilot-sdk";
 import { isNonSecretApiKeyMarker } from "openclaw/plugin-sdk/provider-auth";
 import { isBlockedHostnameOrIp } from "openclaw/plugin-sdk/ssrf-runtime";
+import {
+  filterStringRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 import { tokenFingerprint } from "./auth-bridge.js";
 
-export const COPILOT_BYOK_PROVIDER_ERROR =
+const COPILOT_BYOK_PROVIDER_ERROR =
   "[copilot-attempt] BYOK requires an OpenAI-compatible or Anthropic model api and a non-empty baseUrl";
-export const COPILOT_BYOK_TRANSPORT_POLICY_ERROR =
+const COPILOT_BYOK_TRANSPORT_POLICY_ERROR =
   "[copilot-attempt] BYOK does not support OpenClaw provider request proxy, TLS, or private-network policy overrides";
-export const COPILOT_BYOK_ENDPOINT_POLICY_ERROR =
+const COPILOT_BYOK_ENDPOINT_POLICY_ERROR =
   "[copilot-attempt] BYOK endpoint is blocked by OpenClaw SSRF policy";
 
 const CREDENTIAL_QUERY_PARAM_NAMES = new Set([
@@ -43,12 +46,11 @@ const CREDENTIAL_QUERY_PARAM_NAMES = new Set([
 ]);
 const QUERY_PARAM_NAME_SEPARATOR_RE = /[\p{C}\p{Z}\u115F\u1160\u3164\uFFA0+]/gu;
 
-export type CopilotProviderMode = "github-copilot" | "byok";
-
 export type CopilotModelProviderInput = {
   api?: string;
   id: string;
   provider: string;
+  params?: Record<string, unknown>;
   baseUrl?: string;
   azureApiVersion?: string;
   headers?: Record<string, string | null | undefined>;
@@ -62,18 +64,16 @@ export type CopilotModelProviderInput = {
   maxTokens?: number;
 };
 
-export type ResolvedCopilotProvider = {
-  mode: CopilotProviderMode;
-  provider?: ProviderConfig;
-  authProfileId?: string;
-  authProfileVersion?: string;
-};
+export type ResolvedCopilotProvider =
+  | { mode: "github-copilot"; provider?: never; authProfileVersion?: never }
+  | {
+      mode: "byok";
+      provider: NamedProviderConfig;
+      model: ProviderModelConfig;
+      authProfileId: string;
+      authProfileVersion: string;
+    };
 
-/**
- * Maps OpenClaw's prepared model facts into the Copilot SDK's session-level
- * provider contract. The SDK owns the wire request; OpenClaw only supplies
- * the already-resolved endpoint, model, headers, and credential.
- */
 export function resolveCopilotProvider(params: {
   model: CopilotModelProviderInput;
   resolvedApiKey?: string;
@@ -83,28 +83,27 @@ export function resolveCopilotProvider(params: {
     return { mode: "github-copilot" };
   }
 
-  const baseUrl = readString(params.model.baseUrl);
+  const baseUrl = normalizeOptionalString(params.model.baseUrl);
   if (!baseUrl) {
     throw new Error(COPILOT_BYOK_PROVIDER_ERROR);
   }
-  assertByokEndpointAllowed(baseUrl);
+  assertByokEndpointHostAllowed(baseUrl);
   if (hasUnsupportedTransportPolicy(params.model)) {
     throw new Error(COPILOT_BYOK_TRANSPORT_POLICY_ERROR);
   }
 
-  const api = readString(params.model.api)?.toLowerCase() ?? "openai-responses";
+  const api = normalizeOptionalString(params.model.api)?.toLowerCase() ?? "openai-responses";
   const provider = resolveProviderType(api, baseUrl, params.model.azureApiVersion);
   const resolvedApiKey = resolveProviderCredential(params.resolvedApiKey);
-  const headers = resolveProviderHeaders(params.model.headers);
-  const requestAuthMode = readString(params.model.requestAuthMode)?.toLowerCase();
+  const headers = filterStringRecord(params.model.headers);
+  const requestAuthMode = normalizeOptionalString(params.model.requestAuthMode)?.toLowerCase();
   const usePreparedRequestAuth =
     requestAuthMode !== undefined && requestAuthMode !== "provider-default";
-  const providerConfig: ProviderConfig = {
+  const providerConfig: NamedProviderConfig = {
+    name: "openclaw",
     type: provider.type,
     ...(provider.wireApi ? { wireApi: provider.wireApi } : {}),
     baseUrl: provider.baseUrl,
-    modelId: params.model.id,
-    wireModel: params.model.id,
     ...(resolvedApiKey && !usePreparedRequestAuth
       ? params.model.authHeader
         ? { bearerToken: resolvedApiKey }
@@ -112,6 +111,12 @@ export function resolveCopilotProvider(params: {
       : {}),
     ...(headers ? { headers } : {}),
     ...(provider.azure ? { azure: provider.azure } : {}),
+  };
+  const model: ProviderModelConfig = {
+    id: params.model.id,
+    provider: providerConfig.name,
+    modelId: params.model.id,
+    wireModel: params.model.id,
     ...((params.model.contextTokens ?? params.model.contextWindow)
       ? { maxPromptTokens: params.model.contextTokens ?? params.model.contextWindow }
       : {}),
@@ -136,6 +141,7 @@ export function resolveCopilotProvider(params: {
   return {
     mode: "byok",
     provider: providerConfig,
+    model,
     authProfileId,
     authProfileVersion,
   };
@@ -156,16 +162,17 @@ export function supportsCopilotByokProviderShape(
     "api" | "baseUrl" | "requestProxy" | "requestTls" | "requestAllowPrivateNetwork"
   >,
 ): boolean {
-  if (!readString(model.baseUrl) || hasUnsupportedTransportPolicy(model)) {
+  const baseUrl = normalizeOptionalString(model.baseUrl);
+  if (!baseUrl || hasUnsupportedTransportPolicy(model)) {
     return false;
   }
   try {
     resolveProviderType(
-      readString(model.api)?.toLowerCase() ?? "openai-responses",
-      readString(model.baseUrl)!,
+      normalizeOptionalString(model.api)?.toLowerCase() ?? "openai-responses",
+      baseUrl,
       undefined,
     );
-    assertByokEndpointHostAllowed(readString(model.baseUrl)!);
+    assertByokEndpointHostAllowed(baseUrl);
     return true;
   } catch {
     return false;
@@ -221,25 +228,43 @@ function normalizeCredentialQueryParamName(name: string): string {
   }
 }
 
-function assertByokEndpointAllowed(baseUrl: string): void {
-  assertByokEndpointHostAllowed(baseUrl);
-}
-
 function resolveProviderType(
   api: string | undefined,
   baseUrl: string,
   azureApiVersion: string | undefined,
 ): {
-  type: NonNullable<ProviderConfig["type"]>;
-  wireApi?: NonNullable<ProviderConfig["wireApi"]>;
+  type: NonNullable<NamedProviderConfig["type"]>;
+  wireApi?: NonNullable<NamedProviderConfig["wireApi"]>;
   baseUrl: string;
-  azure?: NonNullable<ProviderConfig["azure"]>;
+  azure?: NonNullable<NamedProviderConfig["azure"]>;
 } {
   switch (api) {
     case "anthropic-messages":
       return { type: "anthropic", baseUrl };
-    case "azure-openai-responses":
-      return resolveAzureProviderType(baseUrl, azureApiVersion);
+    case "azure-openai-responses": {
+      let url: URL;
+      try {
+        url = new URL(baseUrl);
+      } catch {
+        throw new Error(COPILOT_BYOK_PROVIDER_ERROR);
+      }
+      if (isOpenAICompatibleAzureResponsesBaseUrl(url)) {
+        return { type: "openai", wireApi: "responses", baseUrl };
+      }
+      if (!isTraditionalAzureOpenAIHost(url.hostname)) {
+        throw new Error(COPILOT_BYOK_PROVIDER_ERROR);
+      }
+      url.pathname = "";
+      url.search = "";
+      url.hash = "";
+      const resolvedApiVersion = normalizeOptionalString(azureApiVersion);
+      return {
+        type: "azure",
+        wireApi: "responses",
+        baseUrl: url.toString().replace(/\/+$/, ""),
+        ...(resolvedApiVersion ? { azure: { apiVersion: resolvedApiVersion } } : {}),
+      };
+    }
     case "openai-responses":
       return { type: "openai", wireApi: "responses", baseUrl };
     case "openai-completions":
@@ -248,39 +273,6 @@ function resolveProviderType(
     default:
       throw new Error(COPILOT_BYOK_PROVIDER_ERROR);
   }
-}
-
-function resolveAzureProviderType(
-  baseUrl: string,
-  apiVersion: string | undefined,
-): {
-  type: NonNullable<ProviderConfig["type"]>;
-  wireApi: NonNullable<ProviderConfig["wireApi"]>;
-  baseUrl: string;
-  azure?: NonNullable<ProviderConfig["azure"]>;
-} {
-  let url: URL;
-  try {
-    url = new URL(baseUrl);
-  } catch {
-    throw new Error(COPILOT_BYOK_PROVIDER_ERROR);
-  }
-  if (isOpenAICompatibleAzureResponsesBaseUrl(url)) {
-    return { type: "openai", wireApi: "responses", baseUrl };
-  }
-  if (!isTraditionalAzureOpenAIHost(url.hostname)) {
-    throw new Error(COPILOT_BYOK_PROVIDER_ERROR);
-  }
-  url.pathname = "";
-  url.search = "";
-  url.hash = "";
-  const resolvedApiVersion = readString(apiVersion);
-  return {
-    type: "azure",
-    wireApi: "responses",
-    baseUrl: url.toString().replace(/\/+$/, ""),
-    ...(resolvedApiVersion ? { azure: { apiVersion: resolvedApiVersion } } : {}),
-  };
 }
 
 function isTraditionalAzureOpenAIHost(hostname: string): boolean {
@@ -317,23 +309,7 @@ function stableSerialize(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-function readString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
 function resolveProviderCredential(value: string | undefined): string | undefined {
-  const credential = readString(value);
+  const credential = normalizeOptionalString(value);
   return credential && !isNonSecretApiKeyMarker(credential) ? credential : undefined;
-}
-
-function resolveProviderHeaders(
-  headers: Record<string, string | null | undefined> | undefined,
-): Record<string, string> | undefined {
-  if (!headers) {
-    return undefined;
-  }
-  const resolved = Object.fromEntries(
-    Object.entries(headers).filter(([, value]) => typeof value === "string"),
-  ) as Record<string, string>;
-  return Object.keys(resolved).length > 0 ? resolved : undefined;
 }

@@ -1,60 +1,94 @@
-// Redaction helpers scrub secrets and sensitive identifiers from log output.
+import { isSensitiveUrlQueryParamName } from "@openclaw/net-policy/redact-sensitive-url";
+import {
+  findStructuredAuthParamRanges,
+  redactStructuredAuthHeaders,
+} from "../../packages/acp-core/src/structured-auth-redaction.js";
+import {
+  createDiagnosticSourceValuePredicate,
+  isSymbolicTokenizerValue,
+} from "../../packages/ai/src/utils/diagnostic-source.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { compileConfigRegex } from "../security/config-regex.js";
 import { readLoggingConfig } from "./config.js";
-import { replacePatternBounded } from "./redact-bounded.js";
-import { isFullContextToolPayloadRedaction } from "./redact-internal.js";
+import type { DiagnosticSupportBundleFile } from "./diagnostic-support-bundle.js";
+import { getFileLogRedactionMessage } from "./logger-file-message.js";
+import { replacePatternBounded, visitPatternBounded } from "./redact-bounded.js";
+import {
+  applyRedactionEdits,
+  composeRedactionEdits,
+  mergeRedactionEdits,
+  type RedactionEdit,
+} from "./redact-edit-composition.js";
+import { isPlainRedactableObject, serializeRedactionRecord } from "./redact-json-tokens.js";
+import {
+  redactJsonRecord,
+  type RedactionMessage,
+  type RedactionCapture,
+  type RedactionField,
+} from "./redact-json.js";
+import { LINEAR_MATCHER_SOURCES } from "./redact-linear-matchers.js";
+import {
+  maskToken,
+  maskSecretFieldValue,
+  maskSecretValue,
+  splitSecretValueForMask,
+} from "./redact-mask.js";
+import {
+  getSecretCaptureStart,
+  selectSecretCapture,
+  parseRedactPatternSource,
+  readRedactMatch,
+  visitRedactMatches,
+  redactPemBlock,
+  replaceRedactPattern,
+  rewriteOpenEndedRepeats,
+  setRedactPatternPrefilter,
+  type RedactMatch,
+  type RedactPattern,
+  type ResolvedRedactPattern,
+} from "./redact-pattern-runtime.js";
+import {
+  AWS_SECRET_ACCESS_KEY_FIELD_KEYS,
+  AWS_SECRET_ACCESS_KEY_MATCHER,
+  BARE_PASS_ASSIGNMENT_MATCHER,
+  createBackendRedactPatterns,
+  DEFAULT_REDACT_PATTERNS,
+  FORM_BODY_KEY_INVISIBLE_CHARS,
+  IDENTIFIER_SAFE_TOKEN_BOUNDARY,
+  PAYMENT_CREDENTIAL_ENV_KEYS,
+  PAYMENT_CREDENTIAL_JSON_KEYS,
+  PAYMENT_CREDENTIAL_QUERY_KEYS,
+  VENDOR_TOKEN_REDACT_PATTERNS,
+} from "./redact-patterns.js";
+import { PEM_REDACT_MATCHER, PEM_REDACT_PATTERN_SOURCE } from "./redact-pem.js";
+import { startRedactionMeasurement } from "./redact-performance.js";
+import {
+  couldMatchDefaultFullContextPatterns,
+  couldMatchDefaultRedactPatterns,
+  couldMatchVendorRedactPatterns,
+  createRedactPrefilter,
+} from "./redact-prefilter.js";
+import { redactRegisteredSecretValues } from "./secret-redaction-registry.js";
+import { shouldRedactStructuredAuthorizationCode } from "./structured-authorization-code.js";
 
-export type RedactSensitiveMode = "off" | "tools";
-export type RedactPattern = string | RegExp;
+type RedactSensitiveMode = "off" | "tools";
 type LoggingConfig = OpenClawConfig["logging"];
 
 const DEFAULT_REDACT_MODE: RedactSensitiveMode = "tools";
-const DEFAULT_REDACT_MIN_LENGTH = 18;
-const DEFAULT_REDACT_KEEP_START = 6;
-const DEFAULT_REDACT_KEEP_END = 4;
+const backendPatterns = createBackendRedactPatterns(createDiagnosticSourceValuePredicate);
+const shellReferencePreservingPatterns = new WeakSet<ResolvedRedactPattern>();
+const builtInResolvedPatterns = new WeakSet<ResolvedRedactPattern>();
+const vendorResolvedPatterns = new WeakMap<ResolvedRedactPattern, () => boolean>();
+const vendorSources = new Set(VENDOR_TOKEN_REDACT_PATTERNS);
+const chunkUnsafePatterns = new WeakSet<ResolvedRedactPattern>();
+const canonicalBuiltInSources = new Set<string>(
+  backendPatterns.defaultPatterns.filter((entry): entry is string => typeof entry === "string"),
+);
+const formAwareEqualsAssignmentPatterns = new WeakSet<ResolvedRedactPattern>();
+let defaultResolvedPatterns: ResolvedRedactPattern[] | undefined;
+let consolePatterns: ResolvedRedactPattern[] | undefined;
+let warnedInvalidPatterns = false;
 
-const PAYMENT_CREDENTIAL_ENV_KEYS = String.raw`CARD[_-]?NUMBER|CARD[_-]?CVC|CARD[_-]?CVV|CVC|CVV|SECURITY[_-]?CODE|PAYMENT[_-]?CREDENTIAL|SHARED[_-]?PAYMENT[_-]?TOKEN`;
-const PAYMENT_CREDENTIAL_QUERY_KEYS = String.raw`card[-_]?number|card[-_]?cvc|card[-_]?cvv|cvc|cvv|security[-_]?code|payment[-_]?credential|shared[-_]?payment[-_]?token`;
-const AUTH_QUERY_KEYS = String.raw`access[-_]?token|auth[-_]?token|hook[-_]?token|refresh[-_]?token|id[-_]?token|api[-_]?key|apikey|client[-_]?secret|app[-_]?secret|private[-_]?key|credential|authorization|token|key|secret|password|pass|passwd|auth|jwt|session|code|signature|x[-_]?amz[-_]?(?:signature|security[-_]?token)`;
-const FORM_BODY_FIRST_PAIR_KEYS = String.raw`${AUTH_QUERY_KEYS}|app[-_]?secret|credential|${PAYMENT_CREDENTIAL_QUERY_KEYS}`;
-const STANDALONE_ASSIGNMENT_SECRET_KEYS = String.raw`access_token|refresh_token|id_token|auth[-_]?token|hook[-_]?token|api[-_]?key|client[-_]?secret|app[-_]?secret|private[-_]?key|authorization|jwt|token|secret|password|pass|passwd|credential|${PAYMENT_CREDENTIAL_QUERY_KEYS}`;
-const BODY_SECRET_KEYS = new Set([
-  "access_token",
-  "auth_token",
-  "hook_token",
-  "refresh_token",
-  "id_token",
-  "token",
-  "api_key",
-  "apikey",
-  "client_secret",
-  "app_secret",
-  "password",
-  "pass",
-  "passwd",
-  "auth",
-  "jwt",
-  "session",
-  "code",
-  "signature",
-  "x_amz_signature",
-  "x_amz_security_token",
-  "secret",
-  "credential",
-  "private_key",
-  "authorization",
-  "key",
-  "card_number",
-  "card_cvc",
-  "card_cvv",
-  "cvc",
-  "cvv",
-  "security_code",
-  "payment_credential",
-  "shared_payment_token",
-]);
-const FORM_BODY_KEY_INVISIBLE_CHARS = String.raw`\p{C}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u115F\u1160\u3164\uFFA0`;
 const FORM_BODY_KEY_OBFUSCATION_RE = new RegExp(
   String.raw`[${FORM_BODY_KEY_INVISIBLE_CHARS}+]`,
   "gu",
@@ -62,6 +96,7 @@ const FORM_BODY_KEY_OBFUSCATION_RE = new RegExp(
 const FORM_BODY_KEY_SEPARATOR_RE = /[\p{C}\p{Z}\u115F\u1160\u3164\uFFA0+]/gu;
 const FORM_BODY_PERCENT_ESCAPE_RE = /%[0-9A-Fa-f]{2}/u;
 const FORM_BODY_KEY = String.raw`[${FORM_BODY_KEY_INVISIBLE_CHARS}+]*(?:[A-Za-z_]|%[0-9A-Fa-f]{2})(?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2}|[${FORM_BODY_KEY_INVISIBLE_CHARS}+])*`;
+const NEXT_FORM_PAIR_RE = new RegExp(String.raw`&${FORM_BODY_KEY}=`, "u");
 const FORM_BODY_VALUE = "[^&\\s<>]*";
 const URL_QUERY_VALUE = "[^&#\\s<>]*";
 const FORM_BODY_PAIR = String.raw`${FORM_BODY_KEY}=${FORM_BODY_VALUE}`;
@@ -82,14 +117,10 @@ const URL_QUERY_PAIR_RE = new RegExp(
   String.raw`([?&])(${FORM_BODY_KEY})=(${URL_QUERY_VALUE})`,
   "gu",
 );
-const SECRET_VALUE_TRAILING_DELIMITER_RE = /(["'`,;)}\]]+)$/u;
-const SECRET_VALUE_SUFFIX_RE = /^["'`,;)}\]]*$/u;
-const SECRET_VALUE_QUOTE_CHARS = new Set(['"', "'", "`"]);
 const FORM_BODY_LINE_BREAK_SPLIT_RE = /(\r\n|\r|\n)/u;
 const FORM_BODY_LINE_BREAK_SEGMENT_RE = /^(?:\r\n|\r|\n)$/u;
-const PAYMENT_CREDENTIAL_JSON_KEYS = String.raw`cardNumber|card_number|cardCvc|card_cvc|cardCvv|card_cvv|cvc|cvv|securityCode|security_code|paymentCredential|payment_credential|sharedPaymentToken|shared_payment_token`;
 const STRUCTURED_SECRET_FIELD_RE = new RegExp(
-  String.raw`^(?:api[-_]?key|apiKey|api[-_]?token|apiToken|bearer[-_]?token|bearerToken|token|secret|password|passwd|credential|authorization|private[-_]?key|privateKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|client[-_]?secret|clientSecret|app[-_]?secret|appSecret|secret[-_]?value|secretValue|raw[-_]?secret|rawSecret|secret[-_]?input|secretInput|key|key[-_]?material|keyMaterial|jwt|session|signature|cookie|set[-_]?cookie|${PAYMENT_CREDENTIAL_QUERY_KEYS}|${PAYMENT_CREDENTIAL_JSON_KEYS})$`,
+  String.raw`^(?:api[-_]?key|apiKey|api[-_]?token|apiToken|bearer[-_]?token|bearerToken|token|secret|password|passwd|${AWS_SECRET_ACCESS_KEY_FIELD_KEYS}|credential|authorization|private[-_]?key|privateKey|access[-_]?token|accessToken|refresh[-_]?token|refreshToken|id[-_]?token|idToken|auth[-_]?token|authToken|client[-_]?secret|clientSecret|app[-_]?secret|appSecret|secret[-_]?value|secretValue|raw[-_]?secret|rawSecret|secret[-_]?input|secretInput|key|key[-_]?material|keyMaterial|jwt|session|signature|cookie|set[-_]?cookie|${PAYMENT_CREDENTIAL_QUERY_KEYS}|${PAYMENT_CREDENTIAL_JSON_KEYS})$`,
   "i",
 );
 const STRUCTURED_INTERNAL_SOURCE_PATH_VALUE_RE = /^\$WORKSPACE_DIR\/[A-Za-z0-9._/-]+\.jsonl$/u;
@@ -113,306 +144,129 @@ const STRUCTURED_SECRET_ENV_FIELD_RE = new RegExp(
   "i",
 );
 
-const ENV_ASSIGNMENT_REDACT_PATTERN = String.raw`/\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|${PAYMENT_CREDENTIAL_ENV_KEYS})\b\s*[=:]\s*(["']?)([^\s"'\\]+)\1/g`;
-const ESCAPED_ENV_ASSIGNMENT_REDACT_PATTERN = String.raw`/\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|${PAYMENT_CREDENTIAL_ENV_KEYS})\b\s*[=:]\s*\\+(["'])([^\s"'\\]+)\\+\1/g`;
-// Quoted values may contain the other quote characters (`password="it's"`); only the matching
-// closing quote ends the value. The unquoted variant accepts one leading quote so unterminated
-// quotes still mask like plain values instead of escaping both patterns.
-const STANDALONE_ASSIGNMENT_QUOTED_REDACT_PATTERN = String.raw`(^|[\s,;])(?:${STANDALONE_ASSIGNMENT_SECRET_KEYS})=(["'\x60])((?:(?!\2)[^\r\n])+)\2`;
-const STANDALONE_ASSIGNMENT_REDACT_PATTERN = String.raw`(^|[\s,;])(?:${STANDALONE_ASSIGNMENT_SECRET_KEYS})=(["'\x60]?[^\s&#"'\x60<>]+)`;
-// Pure-base64-alphabet token prefixes: require a non-alphanumeric left boundary (URL/path
-// delimiters like `/` and `=` still qualify) but skip explicit `;base64,` payload spans, so
-// data-URL media is never corrupted while tokens in URL paths or assignments still redact.
-const BASE64_SAFE_TOKEN_BOUNDARY = String.raw`(^|[^A-Za-z0-9])(?<!;base64,[A-Za-z0-9+/=]*)`;
-const IDENTIFIER_SAFE_TOKEN_BOUNDARY = String.raw`(^|[^A-Za-z0-9_])`;
-const SHELL_REFERENCE_PRESERVING_PATTERN_SOURCES = new Set([
-  ENV_ASSIGNMENT_REDACT_PATTERN,
-  ESCAPED_ENV_ASSIGNMENT_REDACT_PATTERN,
-  STANDALONE_ASSIGNMENT_QUOTED_REDACT_PATTERN,
-  STANDALONE_ASSIGNMENT_REDACT_PATTERN,
-]);
-const shellReferencePreservingPatterns = new WeakSet<RegExp>();
-// Patterns whose left-context assertions or complete token can cross a chunk boundary must run
-// against the full string; chunking can invent a `^` boundary or split the secret itself.
-const chunkUnsafePatterns = new WeakSet<RegExp>();
-
-const DEFAULT_REDACT_PATTERNS: string[] = [
-  // ENV-style assignments. Keep this case-sensitive so diagnostics like
-  // `Unrecognized key: "llm"` do not lose the actual config key.
-  ENV_ASSIGNMENT_REDACT_PATTERN,
-  ESCAPED_ENV_ASSIGNMENT_REDACT_PATTERN,
-  // URL query parameters. Keep this separate from ENV-style assignments so
-  // lower-case URL secrets stay redacted without hiding config-key diagnostics.
-  String.raw`/[?&](?:${AUTH_QUERY_KEYS}|${PAYMENT_CREDENTIAL_QUERY_KEYS})=([^&#\s<>]+)/gi`,
-  // JSON fields.
-  String.raw`"(?:apiKey|api_key|apiToken|api_token|bearerToken|bearer_token|token|secret|password|passwd|credential|authorization|accessToken|access_token|refreshToken|refresh_token|idToken|id_token|authToken|auth_token|clientSecret|client_secret|privateKey|private_key|secret_value|raw_secret|secret_input|key_material|${PAYMENT_CREDENTIAL_JSON_KEYS})"\s*:\s*"([^"]+)"`,
-  // HTTP client diagnostics often stringify request config objects using
-  // JSON or util.inspect-style fields rather than env/CLI syntax.
-  String.raw`(^|[\s,{])["']?(?:api[-_]key|access[-_]token|refresh[-_]token|id[-_]token|authToken|auth[-_]token|clientSecret|client[-_]secret|appSecret|app[-_]secret|private[-_]key|credential|authorization|secret[-_]value|raw[-_]secret|secret[-_]input|key[-_]material)["']?\s*[:=]\s*(["'])([^"'\r\n]+)\2`,
-  String.raw`(^|[\s,{])["']?(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)["']?\s*[:=]\s*(["'])([^"'\r\n]+)\2`,
-  // CLI flags.
-  String.raw`--(?:api[-_]?key|hook[-_]?token|access[-_]?token|refresh[-_]?token|id[-_]?token|token|secret|password|passwd|credential|private[-_]?key|client[-_]?secret|${PAYMENT_CREDENTIAL_QUERY_KEYS})\s+(?!(?:or|and)\b(?=\s+--))(["']?)([^\s"']+)\1`,
-  // Authorization headers.
-  String.raw`Authorization\s*[:=]\s*Bearer\s+([A-Za-z0-9._\-+=]+)`,
-  String.raw`Authorization\s*[:=]\s*Basic\s+([A-Za-z0-9+/=]+)`,
-  String.raw`Authorization\s*[:=]\s*Bot\s+([A-Za-z0-9._\-+=]{18,})`,
-  String.raw`(?:X-OpenClaw-Token|x-pomerium-jwt-assertion|X-Api-Key|X-Auth-Token)\s*[:=]\s*([^\s"',;]+)`,
-  String.raw`\bBearer\s+([A-Za-z0-9._\-+=]{18,})\b`,
-  // URL userinfo and common connection-string password slots.
-  String.raw`\b(?:https?|wss?|ftp):\/\/[^\/\s:@]*:([^\/\s@]+)@`,
-  String.raw`\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^:\s/@]*:([^@\s]+)@`,
-  // First pair in form-urlencoded bodies embedded in larger log lines.
-  String.raw`(^|[\s,;])(?:${FORM_BODY_FIRST_PAIR_KEYS})=([^&\s]+)(?=&[A-Za-z_][A-Za-z0-9_.-]*=)`,
-  // Standalone token assignments in CLI or HTTP diagnostics. URL query params
-  // are handled above so non-secret params survive and long values stay hinted.
-  STANDALONE_ASSIGNMENT_QUOTED_REDACT_PATTERN,
-  STANDALONE_ASSIGNMENT_REDACT_PATTERN,
-  // PEM blocks.
-  String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----`,
-  // Common token prefixes.
-  String.raw`\b(sk-[A-Za-z0-9_-]{8,})\b`,
-  String.raw`(ghp_[A-Za-z0-9]{10,})`,
-  String.raw`(github_pat_[A-Za-z0-9_]{10,})`,
-  String.raw`(gho_[A-Za-z0-9]{10,})`,
-  String.raw`(ghu_[A-Za-z0-9]{10,})`,
-  String.raw`(ghs_[A-Za-z0-9]{10,})`,
-  String.raw`(ghr_[A-Za-z0-9]{10,})`,
-  String.raw`(glpat-[A-Za-z0-9._=\-]{20,})`,
-  String.raw`(gloas-[A-Fa-f0-9]{32,})`,
-  String.raw`(xox[baprs]-[A-Za-z0-9-]{10,})`,
-  String.raw`(xapp-[A-Za-z0-9-]{10,})`,
-  String.raw`(https:\/\/hooks\.slack\.com\/(?:services\/T[A-Z0-9]+\/B[A-Z0-9]+|workflows\/T[A-Z0-9]+\/A[A-Z0-9]+\/[0-9]{17,19})\/[A-Za-z0-9]{20,})`,
-  String.raw`(https:\/\/discord(?:app)?\.com\/api\/webhooks\/[0-9]{17,20}\/[A-Za-z0-9_-]{60,})`,
-  String.raw`discord(?:.|\n|\r){0,40}?\b([A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27})\b`,
-  String.raw`(gsk_[A-Za-z0-9_-]{10,})`,
-  String.raw`(AIza[0-9A-Za-z\-_]{20,})`,
-  String.raw`(ya29\.[0-9A-Za-z_\-./+=]{10,})`,
-  String.raw`(1//0[0-9A-Za-z_\-./+=]{10,})`,
-  String.raw`(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`,
-  String.raw`(pplx-[A-Za-z0-9_-]{10,})`,
-  String.raw`(fal_[A-Za-z0-9_-]{10,})`,
-  String.raw`(fc-[A-Za-z0-9]{10,})`,
-  String.raw`(bb_live_[A-Za-z0-9_-]{10,})`,
-  // Prefixes made only of standard-base64 characters need a non-base64 left boundary so they
-  // do not fire inside unrelated base64 blobs (e.g. data-URL media), corrupting the payload.
-  String.raw`${BASE64_SAFE_TOKEN_BOUNDARY}(gAAAA[A-Za-z0-9_=-]{20,})`,
-  String.raw`(sk_live_[A-Za-z0-9]{10,})`,
-  String.raw`(sk_test_[A-Za-z0-9]{10,})`,
-  String.raw`(rk_live_[A-Za-z0-9]{10,})`,
-  String.raw`(SG\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`,
-  String.raw`(npm_[A-Za-z0-9]{10,})`,
-  String.raw`(pypi-[A-Za-z0-9_-]{10,})`,
-  String.raw`(dop_v1_[A-Za-z0-9]{10,})`,
-  String.raw`(doo_v1_[A-Za-z0-9]{10,})`,
-  String.raw`(dor_v1_[A-Za-z0-9]{10,})`,
-  String.raw`(dp\.(?:ct|pt|sa|scim|audit)\.[A-Za-z0-9]{40,44})`,
-  String.raw`(dp\.st\.[A-Za-z0-9]{40,44})`,
-  String.raw`(dp\.st\.[a-z0-9_-]{2,35}\.[A-Za-z0-9]{40,44})`,
-  String.raw`(dckr_(?:pat|oat)_[A-Za-z0-9_-]{27,32})`,
-  String.raw`(bkua_[a-z0-9]{40})`,
-  String.raw`(CCIPAT_[A-Za-z0-9]{22}_[A-Fa-f0-9]{40})`,
-  String.raw`(sbp_[a-z0-9]{40})`,
-  String.raw`${BASE64_SAFE_TOKEN_BOUNDARY}(dapi[0-9a-f]{32}(?:-\d)?)`,
-  String.raw`(dd[pw]_[A-Za-z0-9]{36})`,
-  String.raw`(glsa_[A-Za-z0-9_]{41})`,
-  String.raw`(glc_eyJ[A-Za-z0-9+/=]{60,160})`,
-  String.raw`(nfp_[A-Za-z0-9_]{36})`,
-  String.raw`(CFPAT-[A-Za-z0-9_\-]{40,})`,
-  String.raw`${BASE64_SAFE_TOKEN_BOUNDARY}(ATCTT3xFfG[A-Za-z0-9+/=_-]+=[A-Za-z0-9]{8})`,
-  String.raw`${BASE64_SAFE_TOKEN_BOUNDARY}(ATATT[A-Za-z0-9+/=_-]+=[A-Za-z0-9]{8})`,
-  String.raw`${BASE64_SAFE_TOKEN_BOUNDARY}(ATBB[A-Za-z0-9_=.-]{16,})`,
-  String.raw`(BBDC-[A-Za-z0-9+/@_-]{40,50})`,
-  String.raw`(HRKU-AA[A-Za-z0-9_-]{20,})`,
-  String.raw`(pat-(?:eu|na)1-[A-Za-z0-9]{8}\-[A-Za-z0-9]{4}\-[A-Za-z0-9]{4}\-[A-Za-z0-9]{4}\-[A-Za-z0-9]{12})`,
-  String.raw`(apify_api_[A-Za-z0-9\-]{20,})`,
-  String.raw`(FlyV1 fm\d+_[A-Za-z0-9+/=,_-]{100,})`,
-  String.raw`(fio-u-[A-Za-z0-9_-]{40,})`,
-  String.raw`(^|[^A-Za-z0-9_])(am_[A-Za-z0-9_-]{10,})`,
-  String.raw`(^|[^A-Za-z0-9_])(sk_[A-Za-z0-9_]{10,})`,
-  String.raw`(tvly-[A-Za-z0-9]{10,})`,
-  String.raw`(exa_[A-Za-z0-9]{10,})`,
-  String.raw`(syt_[A-Za-z0-9]{10,})`,
-  String.raw`(retaindb_[A-Za-z0-9]{10,})`,
-  String.raw`(hsk-[A-Za-z0-9]{10,})`,
-  String.raw`(mem0_[A-Za-z0-9]{10,})`,
-  String.raw`(brv_[A-Za-z0-9]{10,})`,
-  String.raw`(xai-[A-Za-z0-9]{30,})`,
-  String.raw`${IDENTIFIER_SAFE_TOKEN_BOUNDARY}(fw-[A-Za-z0-9]{30,})`,
-  String.raw`${IDENTIFIER_SAFE_TOKEN_BOUNDARY}(fw_[A-Za-z0-9]{30,})`,
-  String.raw`${IDENTIFIER_SAFE_TOKEN_BOUNDARY}(fpk_[A-Za-z0-9]{30,})`,
-  // Additional access-key and token-style prefixes.
-  String.raw`${BASE64_SAFE_TOKEN_BOUNDARY}(AKIA[A-Z0-9]{16})`,
-  String.raw`${BASE64_SAFE_TOKEN_BOUNDARY}(ASIA[A-Z0-9]{16})`,
-  String.raw`(AKID[A-Za-z0-9]{10,})`,
-  String.raw`(LTAI[A-Za-z0-9]{10,})`,
-  String.raw`(hf_[A-Za-z0-9]{10,})`,
-  String.raw`(api_org_[A-Za-z0-9]{20,})`,
-  String.raw`(r8_[A-Za-z0-9]{10,})`,
-  // Telegram Bot API URLs embed the token as `/bot<token>/...` (no word-boundary before digits).
-  String.raw`\bbot(\d{6,}:[A-Za-z0-9_-]{20,})\b`,
-  String.raw`\b(\d{6,}:[A-Za-z0-9_-]{20,})\b`,
-];
-let defaultResolvedPatterns: RegExp[] | undefined;
-
-// Fast-path gate: with no user-configured patterns, redactSensitiveText skips the full
-// default-pattern walk unless one of these triggers matches. Every DEFAULT_REDACT_PATTERNS
-// entry and sensitive form/URL key must stay reachable here — a missing trigger silently
-// leaks that secret shape, so each family keeps a default-options fixture in redact.test.ts.
-const DEFAULT_REDACT_PREFILTER_SOURCES: string[] = [
-  // Sensitive key names shared by the env/JSON/query/form/header/assignment families.
-  String.raw`KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|COOKIE|SIGNATURE|CREDENTIAL|CARD|CVC|CVV|PAYMENT|PRIVATE KEY`,
-  String.raw`security[-_]?code|\bpass=|jwt=|session=|code=`,
-  String.raw`\bBearer\s+`,
-  // URL userinfo and connection-string password slots (`scheme://user:pass@host`).
-  String.raw`:\/\/[^\/\s:@]*:[^\/\s@]+@`,
-  // Vendor token prefixes and webhook hosts, ordered like DEFAULT_REDACT_PATTERNS.
-  String.raw`sk-|gh[opsur]_|github_pat_|glpat-|gloas-|xox[baprs]-|xapp-|hooks\.slack\.com|discord|gsk_|AIza|ya29\.|1\/\/0|eyJ|pplx-|fal_|fc-|bb_live_|gAAAA|[sr]k_(?:live|test)_|\bSG\.|npm_|pypi-|do[opr]_v1_|dp\.(?:ct|pt|sa|st|scim|audit)\.|dckr_|bkua_|CCIPAT_|sbp_|dapi[0-9a-f]|dd[pw]_|glsa_|nfp_|CFPAT-|ATCTT3|ATATT|ATBB|BBDC-|HRKU-|pat-(?:eu|na)1-|apify_api_|FlyV1|fio-u-|tvly-|exa_|syt_|retaindb_|mem0_|brv_|xai-|fw-|fw_|fpk_`,
-  String.raw`(?:^|[^A-Za-z0-9_])(?:am_|sk_)`,
-  String.raw`A[KS]IA[A-Z0-9]|AKID|LTAI|hf_|api_org_|r8_`,
-  String.raw`\bbot\d{6,}:|\b\d{6,}:[A-Za-z0-9_-]{20,}`,
-  // Obfuscated form/URL keys: percent escapes can rewrite any key letter, while plus or
-  // invisible splices break the literal key-name triggers above mid-word. After a splice the
-  // tail may mix further splices with key characters (e.g. an interior plus a trailing
-  // filler), but at least one key character must follow a splice so bare `+=` or line-leading
-  // `===` separators do not trip the fast path.
-  String.raw`%[0-9A-Fa-f]{2}[A-Za-z0-9_%.-]*=`,
-  String.raw`(?:\+|[${FORM_BODY_KEY_INVISIBLE_CHARS}])(?:[${FORM_BODY_KEY_INVISIBLE_CHARS}+]*[A-Za-z0-9_%.-])+[${FORM_BODY_KEY_INVISIBLE_CHARS}+]*=`,
-];
-const DEFAULT_REDACT_PREFILTER_RE = new RegExp(
-  `(?:${DEFAULT_REDACT_PREFILTER_SOURCES.join("|")})`,
-  "iu",
-);
-
-export type RedactOptions = {
+type RedactOptions = {
   mode?: RedactSensitiveMode;
-  patterns?: RedactPattern[];
+  patterns?: readonly RedactPattern[];
 };
 
-export type ResolvedRedactOptions = {
+type ResolvedRedactOptions = {
   mode: RedactSensitiveMode;
-  patterns: RegExp[];
-  redactFormBodies: boolean;
+  patterns: ResolvedRedactPattern[];
 };
 
-function normalizeMode(value?: string): RedactSensitiveMode {
-  return value === "off" ? "off" : DEFAULT_REDACT_MODE;
-}
-
-function parsePattern(raw: RedactPattern): RegExp | null {
-  let pattern: RegExp | null = null;
+function parsePattern(raw: RedactPattern): ResolvedRedactPattern | null {
+  if (raw === PEM_REDACT_PATTERN_SOURCE) {
+    return PEM_REDACT_MATCHER;
+  }
+  if (typeof raw !== "string" && !(raw instanceof RegExp)) {
+    return raw !== null && typeof raw === "object" && typeof raw.exec === "function" ? raw : null;
+  }
+  let pattern: ResolvedRedactPattern | null =
+    typeof raw === "string" ? (LINEAR_MATCHER_SOURCES.get(raw) ?? null) : null;
+  let canPrefilter = true;
   if (raw instanceof RegExp) {
     if (raw.flags.includes("g")) {
       pattern = raw;
     } else {
       pattern = new RegExp(raw.source, `${raw.flags}g`);
     }
-  } else if (raw.trim()) {
-    const match = raw.match(/^\/(.+)\/([gimsuy]*)$/);
-    if (match) {
-      const flags = match[2].includes("g") ? match[2] : `${match[2]}g`;
-      pattern = compileConfigRegex(match[1], flags)?.regex ?? null;
-    } else {
-      pattern = compileConfigRegex(raw, "gi")?.regex ?? null;
-    }
+  } else if (!pattern && raw.trim()) {
+    const [source, flags] = parseRedactPatternSource(raw);
+    const optimized = canonicalBuiltInSources.has(raw)
+      ? rewriteOpenEndedRepeats(source, flags)
+      : source;
+    pattern = compileConfigRegex(optimized, flags)?.regex ?? null;
+    canPrefilter =
+      pattern !== null &&
+      pattern.source === optimized &&
+      pattern.flags === flags &&
+      pattern.exec === RegExp.prototype.exec &&
+      pattern[Symbol.replace] === RegExp.prototype[Symbol.replace];
   }
-  if (pattern && typeof raw === "string" && SHELL_REFERENCE_PRESERVING_PATTERN_SOURCES.has(raw)) {
+  if (pattern && typeof raw === "string" && backendPatterns.shellReferencePreserving.has(raw)) {
     shellReferencePreservingPatterns.add(pattern);
+  }
+  if (pattern && typeof raw === "string" && backendPatterns.formAware.has(raw)) {
+    formAwareEqualsAssignmentPatterns.add(pattern);
   }
   if (
     pattern &&
     typeof raw === "string" &&
-    (raw.startsWith(BASE64_SAFE_TOKEN_BOUNDARY) || raw.startsWith(IDENTIFIER_SAFE_TOKEN_BOUNDARY))
+    (raw.startsWith(IDENTIFIER_SAFE_TOKEN_BOUNDARY) || backendPatterns.chunkUnsafe.has(raw))
   ) {
     chunkUnsafePatterns.add(pattern);
+  }
+  if (pattern && typeof raw === "string") {
+    if (canonicalBuiltInSources.has(raw)) {
+      builtInResolvedPatterns.add(pattern);
+    }
+    if (canPrefilter && vendorSources.has(raw) && !vendorResolvedPatterns.has(pattern)) {
+      const source = pattern.source;
+      const exec = pattern.exec;
+      const flags = pattern instanceof RegExp ? pattern.flags : undefined;
+      const replace = pattern instanceof RegExp ? pattern[Symbol.replace] : undefined;
+      vendorResolvedPatterns.set(
+        pattern,
+        () =>
+          pattern.source === source &&
+          pattern.exec === exec &&
+          (!(pattern instanceof RegExp) ||
+            (pattern.flags === flags && pattern[Symbol.replace] === replace)),
+      );
+    }
+    const probe = backendPatterns.prefilters.get(raw);
+    if (canPrefilter && probe) {
+      setRedactPatternPrefilter(pattern, probe);
+    }
   }
   return pattern;
 }
 
-function resolvePatterns(value?: RedactPattern[]): RegExp[] {
-  if (!value?.length) {
-    defaultResolvedPatterns ??= DEFAULT_REDACT_PATTERNS.map(parsePattern).filter(
-      (re): re is RegExp => Boolean(re),
-    );
+function resolvePatterns(
+  value?: readonly RedactPattern[],
+  onResolved?: (pattern: ResolvedRedactPattern, index: number) => void,
+): ResolvedRedactPattern[] {
+  if (usesBuiltInRedactPatterns(value)) {
+    defaultResolvedPatterns ??= backendPatterns.defaultPatterns
+      .map(parsePattern)
+      .filter((re): re is ResolvedRedactPattern => Boolean(re));
     return defaultResolvedPatterns;
   }
-  return value.map(parsePattern).filter((re): re is RegExp => Boolean(re));
-}
-
-function includesDefaultRedactPatterns(value?: RedactPattern[]): boolean {
-  if (!value?.length) {
-    return true;
-  }
-  const source = new Set(value.filter((pattern): pattern is string => typeof pattern === "string"));
-  return DEFAULT_REDACT_PATTERNS.every((pattern) => source.has(pattern));
-}
-
-function maskToken(token: string): string {
-  if (token === "***") {
-    return token;
-  }
-  if (token.length < DEFAULT_REDACT_MIN_LENGTH) {
-    return "***";
-  }
-  const start = token.slice(0, DEFAULT_REDACT_KEEP_START);
-  const end = token.slice(-DEFAULT_REDACT_KEEP_END);
-  return `${start}…${end}`;
-}
-
-function splitSecretValueForMask(token: string): {
-  maskable: string;
-  suffix: string;
-  maskStart: number;
-  maskEnd: number;
-} {
-  const openingQuote = token[0] ?? "";
-  if (SECRET_VALUE_QUOTE_CHARS.has(openingQuote)) {
-    const closingQuoteIndex = token.lastIndexOf(openingQuote);
-    if (closingQuoteIndex > 0) {
-      const suffix = token.slice(closingQuoteIndex + 1);
-      if (SECRET_VALUE_SUFFIX_RE.test(suffix)) {
-        return {
-          maskable: token.slice(1, closingQuoteIndex),
-          suffix,
-          maskStart: 0,
-          maskEnd: closingQuoteIndex + 1,
-        };
-      }
+  const combined = new Set<ResolvedRedactPattern>();
+  let invalid = !Array.isArray(value);
+  for (const [index, raw] of (Array.isArray(value) ? value : []).entries()) {
+    const resolved = parsePattern(raw);
+    if (resolved) {
+      combined.add(resolved);
+      onResolved?.(resolved, index);
+    } else {
+      invalid = true;
     }
-
-    const tokenWithoutLeadingQuote = token.slice(1);
-    const trailingDelimiter =
-      tokenWithoutLeadingQuote.match(SECRET_VALUE_TRAILING_DELIMITER_RE)?.[1] ?? "";
-    const maskable =
-      trailingDelimiter && trailingDelimiter.length < tokenWithoutLeadingQuote.length
-        ? tokenWithoutLeadingQuote.slice(0, -trailingDelimiter.length)
-        : tokenWithoutLeadingQuote;
-    return {
-      maskable,
-      suffix:
-        trailingDelimiter && trailingDelimiter.length < tokenWithoutLeadingQuote.length
-          ? trailingDelimiter
-          : "",
-      maskStart: 0,
-      maskEnd: 1 + maskable.length,
-    };
   }
-
-  const trailingDelimiter = token.match(SECRET_VALUE_TRAILING_DELIMITER_RE)?.[1] ?? "";
-  const maskable =
-    trailingDelimiter && trailingDelimiter.length < token.length
-      ? token.slice(0, -trailingDelimiter.length)
-      : token;
-  return {
-    maskable,
-    suffix: maskable === token ? "" : trailingDelimiter,
-    maskStart: 0,
-    maskEnd: maskable.length,
-  };
+  if (invalid) {
+    for (const pattern of resolvePatterns()) {
+      combined.add(pattern);
+    }
+    if (!warnedInvalidPatterns) {
+      warnedInvalidPatterns = true;
+      try {
+        console.warn(
+          "[openclaw] Ignoring invalid logging.redactPatterns entries; keeping valid patterns and built-in redaction. Fix logging.redactPatterns in your config.",
+        );
+      } catch {}
+    }
+  }
+  combined.add(AWS_SECRET_ACCESS_KEY_MATCHER);
+  return [...combined];
 }
 
-function maskSecretValue(token: string, options?: { hinted?: boolean }): string {
-  const { maskable, suffix } = splitSecretValueForMask(token);
-  return `${options?.hinted ? maskToken(maskable) : "***"}${suffix}`;
+function usesBuiltInRedactPatterns(value?: readonly RedactPattern[]): boolean {
+  return (
+    value === undefined ||
+    value === DEFAULT_REDACT_PATTERNS ||
+    value === backendPatterns.defaultPatterns ||
+    (Array.isArray(value) && value.length === 0)
+  );
 }
 
 function normalizeSensitiveKeyName(value: string): string {
@@ -428,7 +282,10 @@ function normalizeSensitiveKeyName(value: string): string {
 }
 
 function isSensitiveBodyKey(key: string): boolean {
-  return BODY_SECRET_KEYS.has(normalizeSensitiveKeyName(key));
+  return (
+    isSensitiveUrlQueryParamName(key) ||
+    backendPatterns.bodySecretKeys.has(normalizeSensitiveKeyName(key))
+  );
 }
 
 function hasEncodedOrInvisibleFormKey(key: string): boolean {
@@ -437,264 +294,171 @@ function hasEncodedOrInvisibleFormKey(key: string): boolean {
   );
 }
 
-function redactFormEncodedPairs(
-  value: string,
-  options?: { maskValues?: "fixed" | "hinted"; onlyEncodedOrInvisibleKeys?: boolean },
-): string {
-  return value
-    .split("&")
-    .map((pair) => {
-      const equalsIndex = pair.indexOf("=");
-      if (equalsIndex < 0) {
-        return pair;
-      }
-      const key = pair.slice(0, equalsIndex);
-      if (options?.onlyEncodedOrInvisibleKeys && !hasEncodedOrInvisibleFormKey(key)) {
-        return pair;
-      }
-      if (!isSensitiveBodyKey(key)) {
-        return pair;
-      }
-      const token = pair.slice(equalsIndex + 1);
-      const masked = maskSecretValue(token, { hinted: options?.maskValues === "hinted" });
-      return `${key}=${masked}`;
-    })
-    .join("&");
-}
+type SensitiveAssignmentKind = "form" | "url" | "encoded" | "context";
 
-function markBitmapRange(bitmap: boolean[], start: number, end: number): void {
-  const boundedStart = Math.max(0, start);
-  const boundedEnd = Math.min(bitmap.length, end);
-  for (let i = boundedStart; i < boundedEnd; i++) {
-    bitmap[i] = true;
-  }
-}
-
-function markSensitiveFormEncodedPairValues(
-  bitmap: boolean[],
-  value: string,
-  offset: number,
-  options?: { onlyEncodedOrInvisibleKeys?: boolean },
-): void {
-  let cursor = 0;
-  for (const pair of value.split("&")) {
-    const pairStart = cursor;
-    const pairEnd = pairStart + pair.length;
-    cursor = pairEnd + 1;
-
-    const equalsIndex = pair.indexOf("=");
-    if (equalsIndex < 0) {
-      continue;
-    }
-    const key = pair.slice(0, equalsIndex);
-    if (options?.onlyEncodedOrInvisibleKeys && !hasEncodedOrInvisibleFormKey(key)) {
-      continue;
-    }
-    if (!isSensitiveBodyKey(key)) {
-      continue;
-    }
-
-    const token = pair.slice(equalsIndex + 1);
-    const secretValue = splitSecretValueForMask(token);
-    const valueStart = pairStart + equalsIndex + 1 + secretValue.maskStart;
-    const valueEnd = pairStart + equalsIndex + 1 + secretValue.maskEnd;
-    markBitmapRange(bitmap, offset + valueStart, offset + valueEnd);
-  }
-}
-
-function redactUrlQueryPairs(text: string): string {
-  if (!text || !text.includes("?")) {
-    return text;
-  }
-  return text.replace(URL_QUERY_PAIR_RE, (match, prefix: string, key: string, token: string) => {
-    if (!hasEncodedOrInvisibleFormKey(key) || !isSensitiveBodyKey(key)) {
-      return match;
-    }
-    return `${prefix}${key}=${maskSecretValue(token, { hinted: true })}`;
-  });
-}
-
-function markUrlQueryPairRedactions(text: string, bitmap: boolean[]): void {
-  if (!text || !text.includes("?")) {
-    return;
-  }
-  for (const match of text.matchAll(URL_QUERY_PAIR_RE)) {
-    if (match.index === undefined) {
-      continue;
-    }
-    const prefix = match[1] ?? "";
-    const key = match[2] ?? "";
-    const token = match[3] ?? "";
-    if (!hasEncodedOrInvisibleFormKey(key) || !isSensitiveBodyKey(key)) {
-      continue;
-    }
-    const secretValue = splitSecretValueForMask(token);
-    const valueOffset = match.index + prefix.length + key.length + 1;
-    markBitmapRange(bitmap, valueOffset + secretValue.maskStart, valueOffset + secretValue.maskEnd);
-  }
-}
-
-function redactEncodedFormPairs(text: string): string {
-  if (!text || (!text.includes("%") && text.replace(FORM_BODY_KEY_OBFUSCATION_RE, "") === text)) {
-    return text;
-  }
-  return text.replace(ENCODED_FORM_PAIR_RE, (match, prefix: string, key: string, token: string) => {
-    if (!hasEncodedOrInvisibleFormKey(key) || !isSensitiveBodyKey(key)) {
-      return match;
-    }
-    return `${prefix}${key}=${maskSecretValue(token)}`;
-  });
-}
-
-function markEncodedFormPairRedactions(text: string, bitmap: boolean[], offset = 0): void {
-  if (!text || (!text.includes("%") && text.replace(FORM_BODY_KEY_OBFUSCATION_RE, "") === text)) {
-    return;
-  }
-  for (const match of text.matchAll(ENCODED_FORM_PAIR_RE)) {
-    if (match.index === undefined) {
-      continue;
-    }
-    const prefix = match[1] ?? "";
-    const key = match[2] ?? "";
-    const token = match[3] ?? "";
-    if (!hasEncodedOrInvisibleFormKey(key) || !isSensitiveBodyKey(key)) {
-      continue;
-    }
-    const secretValue = splitSecretValueForMask(token);
-    const valueOffset = match.index + prefix.length + key.length + 1;
-    markBitmapRange(
-      bitmap,
-      offset + valueOffset + secretValue.maskStart,
-      offset + valueOffset + secretValue.maskEnd,
-    );
-  }
-}
-
-function redactFormBodyContextSinglePairs(text: string): string {
-  if (!text || !/[=:]/u.test(text)) {
-    return text;
-  }
-  return text.replace(
-    FORM_BODY_CONTEXT_SINGLE_PAIR_RE,
-    (match, prefix: string, _quote: string, key: string, token: string, suffix: string) => {
-      if (!isSensitiveBodyKey(key)) {
-        return match;
-      }
-      return `${prefix}${key}=${maskSecretValue(token)}${suffix}`;
-    },
-  );
-}
-
-function markFormBodyContextSinglePairRedactions(
+function visitSensitiveAssignments(
   text: string,
-  bitmap: boolean[],
-  offset = 0,
+  kind: SensitiveAssignmentKind,
+  visit: (start: number, end: number, maskable: string) => void,
 ): void {
-  if (!text || !/[=:]/u.test(text)) {
+  if (!text || (kind === "url" && !text.includes("?"))) {
     return;
   }
-  for (const match of text.matchAll(FORM_BODY_CONTEXT_SINGLE_PAIR_RE)) {
-    if (match.index === undefined) {
-      continue;
+  if (
+    kind === "encoded" &&
+    !text.includes("%") &&
+    text.replace(FORM_BODY_KEY_OBFUSCATION_RE, "") === text
+  ) {
+    return;
+  }
+  if (kind === "context" && !/[=:]/u.test(text)) {
+    return;
+  }
+  const visitPair = (key: string, token: string, valueOffset: number): void => {
+    if (kind === "encoded" && !hasEncodedOrInvisibleFormKey(key)) {
+      return;
     }
-    const prefix = match[1] ?? "";
-    const key = match[3] ?? "";
-    const token = match[4] ?? "";
     if (!isSensitiveBodyKey(key)) {
-      continue;
+      return;
     }
-    const secretValue = splitSecretValueForMask(token);
-    const valueOffset = match.index + prefix.length + key.length + 1;
-    markBitmapRange(
-      bitmap,
-      offset + valueOffset + secretValue.maskStart,
-      offset + valueOffset + secretValue.maskEnd,
-    );
+    const { maskable, maskStart, maskEnd } = splitSecretValueForMask(token);
+    visit(valueOffset + maskStart, valueOffset + maskEnd, maskable);
+  };
+  if (kind === "form") {
+    let cursor = 0;
+    for (const pair of text.split("&")) {
+      const equalsIndex = pair.indexOf("=");
+      if (equalsIndex >= 0) {
+        visitPair(
+          pair.slice(0, equalsIndex),
+          pair.slice(equalsIndex + 1),
+          cursor + equalsIndex + 1,
+        );
+      }
+      cursor += pair.length + 1;
+    }
+    return;
+  }
+  const pattern =
+    kind === "url"
+      ? URL_QUERY_PAIR_RE
+      : kind === "encoded"
+        ? ENCODED_FORM_PAIR_RE
+        : FORM_BODY_CONTEXT_SINGLE_PAIR_RE;
+  const keyIndex = kind === "context" ? 3 : 2;
+  pattern.lastIndex = 0;
+  try {
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+      const prefix = match[1] ?? "";
+      const key = match[keyIndex] ?? "";
+      visitPair(key, match[keyIndex + 1] ?? "", match.index + prefix.length + key.length + 1);
+    }
+  } finally {
+    pattern.lastIndex = 0;
   }
 }
 
-function redactFormBodyLine(text: string): string {
-  if (!text) {
+type PreparationEditSink = (edits: RedactionEdit[]) => void;
+
+function redactAssignmentValues(
+  text: string,
+  kind: SensitiveAssignmentKind,
+  onEdits?: PreparationEditSink,
+): string {
+  const parts: string[] = [];
+  const edits: RedactionEdit[] = [];
+  let cursor = 0;
+  visitSensitiveAssignments(text, kind, (start, end, maskable) => {
+    const replacement = kind === "url" ? maskToken(maskable) : "***";
+    parts.push(text.slice(cursor, start), replacement);
+    if (onEdits) {
+      edits.push({ start, end, replacement });
+    }
+    cursor = end;
+  });
+  if (edits.length > 0) {
+    onEdits?.(edits);
+  }
+  return parts.length > 0 ? parts.join("") + text.slice(cursor) : text;
+}
+
+function redactFormBodyLine(text: string, onEdits?: PreparationEditSink): string {
+  if (!text.includes("=")) {
     return text;
   }
-  const contextRedacted = redactFormBodyContextSinglePairs(redactEncodedFormPairs(text));
+  const contextRedacted = redactAssignmentValues(
+    redactAssignmentValues(text, "encoded", onEdits),
+    "context",
+    onEdits,
+  );
   if (!contextRedacted.includes("&")) {
     return contextRedacted;
   }
   if (FORM_BODY_RE.test(contextRedacted)) {
-    return redactFormEncodedPairs(contextRedacted);
+    return redactAssignmentValues(contextRedacted, "form", onEdits);
   }
+  const substringEdits: RedactionEdit[] = [];
   const redacted = contextRedacted.replace(
     FORM_BODY_SUBSTRING_RE,
-    (match, prefix: string, body: string) => {
-      const redactedBody = redactFormEncodedPairs(body);
+    (match, prefix: string, body: string, offset: number) => {
+      const redactedBody = redactAssignmentValues(
+        body,
+        "form",
+        onEdits
+          ? (edits) => {
+              for (const edit of edits) {
+                substringEdits.push({
+                  ...edit,
+                  start: offset + prefix.length + edit.start,
+                  end: offset + prefix.length + edit.end,
+                });
+              }
+            }
+          : undefined,
+      );
       return redactedBody === body ? match : `${prefix}${redactedBody}`;
     },
   );
-  return redactFormBodyContextSinglePairs(redactEncodedFormPairs(redacted));
+  if (substringEdits.length > 0) {
+    onEdits?.(substringEdits);
+  }
+  return redactAssignmentValues(
+    redactAssignmentValues(redacted, "encoded", onEdits),
+    "context",
+    onEdits,
+  );
 }
 
-function redactFormBody(text: string): string {
-  if (!text) {
+function redactFormBody(text: string, onEdits?: PreparationEditSink): string {
+  if (!text.includes("=")) {
     return text;
   }
   if (FORM_BODY_LINE_BREAK_SPLIT_RE.test(text)) {
+    let offset = 0;
     return text
       .split(FORM_BODY_LINE_BREAK_SPLIT_RE)
-      .map((segment) =>
-        FORM_BODY_LINE_BREAK_SEGMENT_RE.test(segment) ? segment : redactFormBodyLine(segment),
-      )
+      .map((segment) => {
+        const result = FORM_BODY_LINE_BREAK_SEGMENT_RE.test(segment)
+          ? segment
+          : redactFormBodyLine(
+              segment,
+              onEdits
+                ? (edits) =>
+                    onEdits(
+                      edits.map((edit) => ({
+                        ...edit,
+                        start: offset + edit.start,
+                        end: offset + edit.end,
+                      })),
+                    )
+                : undefined,
+            );
+        offset += result.length;
+        return result;
+      })
       .join("");
   }
-  return redactFormBodyLine(text);
-}
-
-function markFormBodyLineRedactions(text: string, bitmap: boolean[], offset: number): void {
-  if (!text) {
-    return;
-  }
-  markEncodedFormPairRedactions(text, bitmap, offset);
-  markFormBodyContextSinglePairRedactions(text, bitmap, offset);
-  if (!text.includes("&")) {
-    return;
-  }
-  if (FORM_BODY_RE.test(text)) {
-    markSensitiveFormEncodedPairValues(bitmap, text, offset);
-    return;
-  }
-  for (const match of text.matchAll(FORM_BODY_SUBSTRING_RE)) {
-    if (match.index === undefined) {
-      continue;
-    }
-    const prefix = match[1] ?? "";
-    const body = match[2] ?? "";
-    markSensitiveFormEncodedPairValues(bitmap, body, offset + match.index + prefix.length);
-  }
-}
-
-function markFormBodyRedactions(text: string, bitmap: boolean[]): void {
-  if (!text) {
-    return;
-  }
-  if (!FORM_BODY_LINE_BREAK_SPLIT_RE.test(text)) {
-    markFormBodyLineRedactions(text, bitmap, 0);
-    return;
-  }
-  let offset = 0;
-  for (const segment of text.split(FORM_BODY_LINE_BREAK_SPLIT_RE)) {
-    if (!FORM_BODY_LINE_BREAK_SEGMENT_RE.test(segment)) {
-      markFormBodyLineRedactions(segment, bitmap, offset);
-    }
-    offset += segment.length;
-  }
-}
-
-function redactPemBlock(block: string): string {
-  const lines = block.split(/\r?\n/).filter(Boolean);
-  if (lines.length < 2) {
-    return "***";
-  }
-  return `${lines[0]}\n…redacted…\n${lines[lines.length - 1]}`;
+  return redactFormBodyLine(text, onEdits);
 }
 
 function isShellReferenceToKey(key: string, value: string): boolean {
@@ -709,12 +473,8 @@ function isShellReferenceToKey(key: string, value: string): boolean {
   return braced?.[1] === key;
 }
 
-function readEnvAssignmentKey(match: string): string | undefined {
-  return match.match(/\b([A-Z_][A-Z0-9_]*)\b\s*[=:]/)?.[1];
-}
-
 function shouldPreserveShellReferenceMatch(match: string, token: string): boolean {
-  const key = readEnvAssignmentKey(match);
+  const key = match.match(/\b([A-Z_][A-Z0-9_]*)\b\s*[=:]/)?.[1];
   return key ? isShellReferenceToKey(key, token) : false;
 }
 
@@ -722,227 +482,149 @@ function isEmptyShellParameterExpansionTail(token: string): boolean {
   return /^[-=?+]\}$/.test(token);
 }
 
-function hasBackreferenceToGroup(pattern: RegExp, groupNumber: number): boolean {
-  return new RegExp(String.raw`\\${groupNumber}(?!\d)`).test(pattern.source);
-}
-
-type SecretCaptureSelection = {
-  captureCount: number;
-  index: number;
-  value: string;
-};
-
-function selectSecretCapture(match: string, groups: string[]): SecretCaptureSelection {
-  const tokens = groups
-    .map((value, index) => ({ index, value }))
-    .filter(({ value }) => typeof value === "string" && value.length > 0);
-  const selected = (tokens.length > 1 ? tokens[tokens.length - 1] : tokens[0]) ?? {
-    index: -1,
-    value: match,
-  };
-  return {
-    ...selected,
-    captureCount: tokens.length,
-  };
-}
-
-function getIndexedCaptureStart(
-  pattern: RegExp,
-  input: string,
-  match: string,
-  matchOffset: number,
-  captureIndex: number,
-): number | null {
-  if (matchOffset < 0 || !input) {
-    return null;
-  }
-  try {
-    const flags = pattern.flags.includes("d") ? pattern.flags : `${pattern.flags}d`;
-    const indexedPattern = new RegExp(pattern.source, flags);
-    indexedPattern.lastIndex = matchOffset;
-    const indexedMatch = indexedPattern.exec(input) as
-      | (RegExpExecArray & { indices?: Array<[number, number] | undefined> })
-      | null;
-    const captureIndices = indexedMatch?.indices?.[captureIndex + 1];
-    if (!indexedMatch || indexedMatch.index !== matchOffset || indexedMatch[0] !== match) {
-      return null;
-    }
-    if (!captureIndices) {
-      return null;
-    }
-    return captureIndices[0] - matchOffset;
-  } catch {
-    return null;
-  }
-}
-
-function getSecretCaptureStart(
-  pattern: RegExp,
-  input: string,
-  match: string,
-  matchOffset: number,
-  selected: SecretCaptureSelection,
-): number {
-  const indexedTokenStart = getIndexedCaptureStart(
-    pattern,
-    input,
-    match,
-    matchOffset,
-    selected.index,
-  );
-  const preferFirstCapture =
-    selected.captureCount === 1 &&
-    selected.index >= 0 &&
-    hasBackreferenceToGroup(pattern, selected.index + 1);
-  return (
-    indexedTokenStart ??
-    (preferFirstCapture ? match.indexOf(selected.value) : match.lastIndexOf(selected.value))
-  );
-}
-
-function redactMatch(
-  match: string,
-  groups: string[],
-  pattern: RegExp,
-  context?: { input?: string; offset?: number },
-): string {
+function prepareRedactionCapture(
+  { match, groups, input, offset, sourceOffset = 0, replacement: policyReplacement }: RedactMatch,
+  pattern: ResolvedRedactPattern,
+): RedactionCapture | undefined {
   if (match.includes("PRIVATE KEY-----")) {
-    return redactPemBlock(match);
+    return {
+      start: sourceOffset + offset,
+      end: sourceOffset + offset + match.length,
+      value: match,
+      redact: (target) => ({
+        start: target.start,
+        end: target.end,
+        value: target.value,
+        replacement: policyReplacement ?? redactPemBlock(target.value, "…redacted…"),
+      }),
+    };
   }
   const selected = selectSecretCapture(match, groups);
-  const token = selected.value;
-  // An earlier pass (form-body or quoted-assignment masking) may already have replaced this
-  // value with ***; re-masking would strip its quote wrapper around the placeholder.
-  if (splitSecretValueForMask(token).maskable === "***") {
-    return match;
+  if (selected.value === "***") {
+    return undefined;
   }
-  const isShellReferencePattern = shellReferencePreservingPatterns.has(pattern);
-  // Preserve shell variable references (e.g. `MY_TOKEN=$MY_TOKEN`) for assignment patterns
-  // registered as shell-reference-preserving, so non-secret expansions that merely echo the
-  // assignment key are not masked.
-  if (
-    isShellReferencePattern &&
-    (shouldPreserveShellReferenceMatch(match, token) || isEmptyShellParameterExpansionTail(token))
-  ) {
-    return match;
-  }
-  // Assignment values can legitimately include trailing shell/structural characters
-  // (e.g. `${VAR:-default}`); mask the captured token whole so those characters count toward the
-  // retained hint instead of being exposed by delimiter-aware masking.
-  const masked = isShellReferencePattern
-    ? maskToken(token)
-    : maskSecretValue(token, { hinted: true });
-  if (token === match) {
-    return masked;
-  }
-  const tokenIndex = getSecretCaptureStart(
-    pattern,
-    context?.input ?? "",
-    match,
-    context?.offset ?? -1,
-    selected,
-  );
+  const tokenIndex =
+    selected.value === match ? 0 : getSecretCaptureStart(pattern, input, match, offset, selected);
   if (tokenIndex < 0) {
-    return match;
+    return undefined;
   }
-  return `${match.slice(0, tokenIndex)}${masked}${match.slice(tokenIndex + token.length)}`;
+  const start = sourceOffset + offset + tokenIndex;
+  const pairBoundary = formAwareEqualsAssignmentPatterns.has(pattern)
+    ? selected.value.search(NEXT_FORM_PAIR_RE)
+    : -1;
+  const value = pairBoundary < 0 ? selected.value : selected.value.slice(0, pairBoundary);
+  return {
+    start,
+    end: start + value.length,
+    value,
+    redact: (target) => {
+      const token = target.value;
+      if (splitSecretValueForMask(token).maskable === "***") {
+        return undefined;
+      }
+      const isShellReferencePattern = shellReferencePreservingPatterns.has(pattern);
+      if (
+        isShellReferencePattern &&
+        (shouldPreserveShellReferenceMatch(match, token) ||
+          isEmptyShellParameterExpansionTail(token))
+      ) {
+        return undefined;
+      }
+      const masked =
+        policyReplacement ?? (isShellReferencePattern ? maskToken(token) : maskSecretValue(token));
+      return { start: target.start, end: target.end, replacement: masked };
+    },
+  };
 }
 
-function redactText(
+function redactMatch(match: RedactMatch, pattern: ResolvedRedactPattern): string {
+  const capture = prepareRedactionCapture(match, pattern);
+  const edit = capture?.redact(capture);
+  return edit
+    ? match.match.slice(0, edit.start - match.offset) +
+        edit.replacement +
+        match.match.slice(edit.end - match.offset)
+    : match.match;
+}
+
+function usesBoundedScan(pattern: ResolvedRedactPattern): pattern is RegExp {
+  return (
+    pattern instanceof RegExp &&
+    !builtInResolvedPatterns.has(pattern) &&
+    !chunkUnsafePatterns.has(pattern)
+  );
+}
+
+let vendorTokenPatterns: ResolvedRedactPattern[] | undefined;
+
+// Approval displays must not interpret code as structured log fields. Compile
+// only vendor patterns, without the config parser's fallback to default rules.
+export function redactVendorTokens(text: string): string {
+  if (!couldMatchVendorRedactPatterns(text)) {
+    return text;
+  }
+  vendorTokenPatterns ??= VENDOR_TOKEN_REDACT_PATTERNS.map(parsePattern).filter(
+    (pattern): pattern is ResolvedRedactPattern => pattern !== null,
+  );
+  return applyRedactionEdits(text, collectTextPatternEdits(text, vendorTokenPatterns));
+}
+
+export function redactText(
   text: string,
-  patterns: RegExp[],
-  options?: { fullContext?: boolean; redactFormBodies?: boolean },
+  patterns: ResolvedRedactPattern[],
+  options?: {
+    fullContext?: boolean;
+    independentPatterns?: ResolvedRedactPattern[];
+  },
 ): string {
-  let next = text;
-  if (options?.redactFormBodies) {
-    next = redactUrlQueryPairs(next);
-    next = redactFormBody(next);
-  }
-  for (const pattern of patterns) {
-    const replacer = (...args: unknown[]) => {
-      const hasNamedGroups =
-        args.length > 0 &&
-        typeof args[args.length - 1] === "object" &&
-        args[args.length - 1] !== null;
-      const inputIndex = hasNamedGroups ? args.length - 2 : args.length - 1;
-      const offsetIndex = inputIndex - 1;
-      const match = typeof args[0] === "string" ? args[0] : "";
-      const groups = args
-        .slice(1, offsetIndex)
-        .map((value) => (typeof value === "string" ? value : ""));
-      const offset = typeof args[offsetIndex] === "number" ? args[offsetIndex] : -1;
-      const input = typeof args[inputIndex] === "string" ? args[inputIndex] : "";
-      return redactMatch(match, groups, pattern, { input, offset });
-    };
-    next =
-      options?.fullContext || chunkUnsafePatterns.has(pattern)
-        ? next.replace(pattern, replacer)
-        : replacePatternBounded(next, pattern, replacer);
-  }
-  return next;
-}
-
-function couldMatchDefaultRedactPatterns(text: string): boolean {
-  return DEFAULT_REDACT_PREFILTER_RE.test(text);
-}
-
-function cloneGlobalPattern(pattern: RegExp): RegExp {
-  return pattern.flags.includes("g")
-    ? new RegExp(pattern.source, pattern.flags)
-    : new RegExp(pattern.source, `${pattern.flags}g`);
-}
-
-function markPatternMatchRedaction(
-  bitmap: boolean[],
-  input: string,
-  pattern: RegExp,
-  match: RegExpMatchArray,
-): void {
-  if (match.index === undefined) {
-    return;
-  }
-  const fullMatch = match[0] ?? "";
-  if (fullMatch.includes("PRIVATE KEY-----")) {
-    markBitmapRange(bitmap, match.index, match.index + fullMatch.length);
-    return;
-  }
-  const selected = selectSecretCapture(
-    fullMatch,
-    match.slice(1).map((value) => (typeof value === "string" ? value : "")),
-  );
-  const tokenStart =
-    selected.value === fullMatch
-      ? 0
-      : getSecretCaptureStart(pattern, input, fullMatch, match.index, selected);
-  if (tokenStart < 0) {
-    return;
-  }
-  const secretValue = splitSecretValueForMask(selected.value);
-  markBitmapRange(
-    bitmap,
-    match.index + tokenStart + secretValue.maskStart,
-    match.index + tokenStart + secretValue.maskEnd,
-  );
-}
-
-export function computeSensitiveRedactionBitmap(
-  text: string,
-  resolved: ResolvedRedactOptions,
-): boolean[] {
-  const bitmap: boolean[] = Array.from({ length: text.length }, () => false);
-  if (resolved.mode === "off" || !resolved.patterns.length || !text) {
-    return bitmap;
-  }
-  if (resolved.redactFormBodies) {
-    markUrlQueryPairRedactions(text, bitmap);
-    markFormBodyRedactions(text, bitmap);
-  }
-  for (const pattern of resolved.patterns) {
-    for (const match of text.matchAll(cloneGlobalPattern(pattern))) {
-      markPatternMatchRedaction(bitmap, text, pattern, match);
+  const finishMeasurement = startRedactionMeasurement("text");
+  let outcome: "ok" | "error" = "error";
+  try {
+    let next = redactFormBody(
+      redactAssignmentValues(redactStructuredAuthHeaders(text, "***"), "url"),
+    );
+    if (options?.independentPatterns) {
+      // Masking with one policy can remove matching context for the other. Keep
+      // ordering within each policy, then merge their edits against the same input.
+      const result = applyRedactionEdits(next, [
+        ...collectTextPatternEdits(next, patterns),
+        ...collectTextPatternEdits(next, options.independentPatterns),
+      ]);
+      outcome = "ok";
+      return result;
     }
+    let pattern: ResolvedRedactPattern;
+    const replace = (match: RedactMatch) => redactMatch(match, pattern);
+    const replaceRegex = (...args: unknown[]) => replace(readRedactMatch(args));
+    let vendorInput: string | undefined;
+    let vendorMatch = false;
+    for (pattern of patterns) {
+      if (vendorResolvedPatterns.get(pattern)?.()) {
+        if (vendorInput !== next) {
+          vendorInput = next;
+          vendorMatch = couldMatchVendorRedactPatterns(next);
+        }
+        if (!vendorMatch) {
+          if (pattern instanceof RegExp) {
+            pattern.lastIndex = 0;
+          }
+          continue;
+        }
+      }
+      next =
+        !options?.fullContext && usesBoundedScan(pattern)
+          ? replacePatternBounded(next, pattern, replaceRegex)
+          : replaceRedactPattern(next, pattern, replace, replaceRegex);
+    }
+    outcome = "ok";
+    return next;
+  } finally {
+    finishMeasurement?.(
+      outcome,
+      text.length,
+      patterns.length + (options?.independentPatterns?.length ?? 0),
+    );
   }
-  return bitmap;
 }
 
 function looksLikeAppSpecificPassword(candidate: string): boolean {
@@ -950,55 +632,65 @@ function looksLikeAppSpecificPassword(candidate: string): boolean {
 }
 
 function redactAppSpecificPasswords(text: string): string {
-  return replacePatternBounded(text, APP_SPECIFIC_PASSWORD_RE, (match: string, token: string) =>
-    looksLikeAppSpecificPassword(token)
-      ? redactMatch(match, [token], APP_SPECIFIC_PASSWORD_RE)
-      : match,
+  if (!text.includes("-")) {
+    return text;
+  }
+  return text.replace(APP_SPECIFIC_PASSWORD_RE, (match: string, token: string) =>
+    looksLikeAppSpecificPassword(token) ? maskToken(token) : match,
   );
+}
+
+function resolveConsolePatterns() {
+  return (consolePatterns ??= resolvePatterns(backendPatterns.alwaysOnText));
 }
 
 function resolveConfigRedaction(): RedactOptions {
   const cfg = readLoggingConfig();
   return {
-    mode: normalizeMode(cfg?.redactSensitive),
+    mode: DEFAULT_REDACT_MODE,
     patterns: cfg?.redactPatterns,
   };
 }
 
 export function resolveRedactOptions(options?: RedactOptions): ResolvedRedactOptions {
   const resolved = options ?? resolveConfigRedaction();
-  const mode = normalizeMode(resolved.mode);
-  if (mode === "off") {
-    return {
-      mode,
-      patterns: [],
-      redactFormBodies: false,
-    };
-  }
-  const patterns = resolvePatterns(resolved.patterns);
-  return {
-    mode,
-    patterns,
-    redactFormBodies: patterns.length > 0 && includesDefaultRedactPatterns(resolved.patterns),
-  };
+  const mode = resolved.mode === "off" ? "off" : DEFAULT_REDACT_MODE;
+  return { mode, patterns: mode === "off" ? [] : resolvePatterns(resolved.patterns) };
 }
 
 export function redactSensitiveText(text: string, options?: RedactOptions): string {
   if (!text) {
     return text;
   }
-  const resolvedOptions = options ?? resolveConfigRedaction();
-  if (normalizeMode(resolvedOptions.mode) === "off") {
-    return text;
+  const exactRedacted = redactRegisteredSecretValues(text, maskToken);
+  if (options) {
+    return redactSensitiveTextWithOptions(exactRedacted, options);
   }
-  if (!resolvedOptions.patterns?.length && !couldMatchDefaultRedactPatterns(text)) {
-    return text;
+  const config = resolveConfigRedaction();
+  const patterns = config.patterns;
+  if (Array.isArray(patterns) && patterns.length > 0) {
+    return redactText(exactRedacted, resolvePatterns(patterns), {
+      independentPatterns: resolveConsolePatterns(),
+    });
+  }
+  return redactSensitiveTextWithOptions(exactRedacted, config);
+}
+
+function redactSensitiveTextWithOptions(
+  exactRedacted: string,
+  resolvedOptions: RedactOptions,
+): string {
+  if (resolvedOptions.mode === "off") {
+    return exactRedacted;
+  }
+  if (
+    usesBuiltInRedactPatterns(resolvedOptions.patterns) &&
+    !couldMatchDefaultRedactPatterns(exactRedacted)
+  ) {
+    return exactRedacted;
   }
   const resolved = resolveRedactOptions(resolvedOptions);
-  if (!resolved.patterns.length) {
-    return text;
-  }
-  return redactText(text, resolved.patterns, { redactFormBodies: resolved.redactFormBodies });
+  return redactText(exactRedacted, resolved.patterns);
 }
 
 export function redactToolDetail(detail: string): string {
@@ -1010,15 +702,12 @@ function resolveToolPayloadRedaction(
 ): RedactOptions {
   const userPatterns = loggingConfig?.redactPatterns;
   const patterns =
-    userPatterns && userPatterns.length > 0
-      ? [...userPatterns, ...DEFAULT_REDACT_PATTERNS]
-      : undefined;
+    Array.isArray(userPatterns) && userPatterns.length > 0
+      ? [...userPatterns, ...backendPatterns.defaultPatterns]
+      : userPatterns;
   return { mode: "tools", patterns };
 }
 
-// Forces tools-mode regardless of `logging.redactSensitive` (which governs log
-// output, not UI surfaces), and merges user `logging.redactPatterns` with the
-// built-in defaults so both apply.
 export function redactToolPayloadText(text: string): string {
   return redactToolPayloadTextWithConfig(text, readLoggingConfig());
 }
@@ -1027,21 +716,112 @@ export function redactToolPayloadTextWithConfig(
   text: string,
   loggingConfig?: LoggingConfig,
 ): string {
-  if (!text) {
-    return text;
-  }
-  if (isFullContextToolPayloadRedaction(loggingConfig)) {
-    const resolved = resolveRedactOptions(resolveToolPayloadRedaction(loggingConfig));
-    return redactText(text, resolved.patterns, {
-      fullContext: true,
-      redactFormBodies: resolved.redactFormBodies,
-    });
-  }
   return redactSensitiveText(text, resolveToolPayloadRedaction(loggingConfig));
+}
+
+function visitTextPatternMatches(
+  text: string,
+  pattern: ResolvedRedactPattern,
+  visit: Parameters<typeof visitRedactMatches>[2],
+): void {
+  if (usesBoundedScan(pattern)) {
+    visitPatternBounded(text, pattern, (match) => visit(match, pattern));
+  } else {
+    visitRedactMatches(text, pattern, visit);
+  }
+}
+
+function collectTextPatternEdits(text: string, patterns: ResolvedRedactPattern[]): RedactionEdit[] {
+  let value = text;
+  let edits: RedactionEdit[] = [];
+  for (const pattern of patterns) {
+    const added: RedactionEdit[] = [];
+    visitTextPatternMatches(value, pattern, (match) => {
+      const capture = prepareRedactionCapture(match, pattern);
+      const edit = capture?.redact(capture);
+      if (edit) {
+        added.push(edit);
+      }
+    });
+    if (added.length > 0) {
+      const merged = mergeRedactionEdits(added);
+      const parts: string[] = [];
+      let offset = 0;
+      for (const { start, end, replacement } of merged) {
+        parts.push(value.slice(offset, start), replacement);
+        offset = end;
+      }
+      value = parts.join("") + value.slice(offset);
+      edits = composeRedactionEdits(text.length, edits, merged);
+    }
+  }
+  return edits;
+}
+
+export function redactDiagnosticSupportBundleFile(
+  file: DiagnosticSupportBundleFile,
+): DiagnosticSupportBundleFile {
+  if (file.mediaType !== "application/json" && file.mediaType !== "application/x-ndjson") {
+    return { ...file, content: redactToolPayloadText(file.content) };
+  }
+  const loggingConfig = readLoggingConfig();
+  const configuredCount = Array.isArray(loggingConfig?.redactPatterns)
+    ? loggingConfig.redactPatterns.length
+    : 0;
+  const configured = new Set<ResolvedRedactPattern>();
+  const patterns = resolvePatterns(
+    resolveToolPayloadRedaction(loggingConfig ?? {}).patterns,
+    (pattern, index) => {
+      if (index < configuredCount) {
+        configured.add(pattern);
+      }
+    },
+  );
+  const configuredPatterns = patterns.filter((pattern) => configured.has(pattern));
+  const builtinPatterns = patterns.filter((pattern) => !configured.has(pattern));
+  const isValuePattern = (pattern: ResolvedRedactPattern) =>
+    pattern === BARE_PASS_ASSIGNMENT_MATCHER || pattern === backendPatterns.configAssignment;
+  const redact = (
+    content: string,
+    valuePatterns: ResolvedRedactPattern[],
+    recordPatterns: ResolvedRedactPattern[],
+  ) =>
+    redactJsonRecord(
+      content,
+      { value: { structured: false, primitiveMask: false }, children: new Map() },
+      [
+        [{ patterns: valuePatterns, visitMatches: visitTextPatternMatches }],
+        [{ patterns: recordPatterns, visitMatches: visitTextPatternMatches }],
+      ],
+      prepareRedactionCapture,
+      () => [],
+      () => [],
+      (field) => getTextRecordEdits(field, "tools", false),
+      () => false,
+    );
+  const content = configuredPatterns.length
+    ? redact(file.content, [], configuredPatterns)
+    : file.content;
+  return {
+    ...file,
+    content: redact(
+      content,
+      builtinPatterns.filter(isValuePattern),
+      builtinPatterns.filter((pattern) => !isValuePattern(pattern)),
+    ),
+  };
 }
 
 export function isSensitiveFieldKey(key: string): boolean {
   return STRUCTURED_SECRET_FIELD_RE.test(key) || STRUCTURED_SECRET_ENV_FIELD_RE.test(key);
+}
+
+function isPublicShareIdPath(path: readonly string[]): boolean {
+  if (path.at(-1)?.toLowerCase() !== "id") {
+    return false;
+  }
+  const parentKey = path.at(-2)?.toLowerCase().replaceAll("-", "").replaceAll("_", "");
+  return parentKey === "publicshare";
 }
 
 function redactSensitiveFieldValueWithOptions(
@@ -1049,14 +829,21 @@ function redactSensitiveFieldValueWithOptions(
   value: string,
   options: RedactOptions,
   path: readonly string[] = [key],
+  objectPath = true,
+  couldMatch = couldMatchDefaultRedactPatterns,
 ): string {
+  const exactRedacted = redactRegisteredSecretValues(value, maskToken);
+  if (isPublicShareIdPath(path)) {
+    return maskToken(exactRedacted);
+  }
   const resolved = resolveRedactOptions(options);
   if (resolved.mode === "off") {
-    return value;
+    return exactRedacted;
   }
-  const redacted = redactText(value, resolved.patterns, {
-    redactFormBodies: resolved.redactFormBodies,
-  });
+  const redacted =
+    !usesBuiltInRedactPatterns(options.patterns) || couldMatch(exactRedacted)
+      ? redactText(exactRedacted, resolved.patterns)
+      : exactRedacted;
   const shouldRedactAppPassword = redacted !== value || STRUCTURED_APP_PASSWORD_FIELD_RE.test(key);
   if (shouldRedactAppPassword) {
     const appRedacted = redactAppSpecificPasswords(redacted);
@@ -1067,23 +854,9 @@ function redactSensitiveFieldValueWithOptions(
   if (redacted !== value) {
     return redacted;
   }
-  const normalizedStructuredKey = key.toLowerCase();
-  if (shouldRedactStructuredAuthorizationCode(normalizedStructuredKey, path)) {
-    return maskToken(value);
-  }
-  if (
-    normalizedStructuredKey === "session" &&
-    STRUCTURED_INTERNAL_SOURCE_PATH_VALUE_RE.test(value)
-  ) {
-    return value;
-  }
-  if (isSensitiveFieldKey(key)) {
-    if (isShellReferenceToKey(key, value)) {
-      return value;
-    }
-    return maskToken(value);
-  }
-  return value;
+  return shouldRedactStructuredStringField(key, exactRedacted, path, objectPath)
+    ? maskToken(exactRedacted)
+    : exactRedacted;
 }
 
 export function redactSensitiveFieldValue(
@@ -1094,54 +867,13 @@ export function redactSensitiveFieldValue(
   return redactSensitiveFieldValueWithOptions(key, value, options ?? resolveToolPayloadRedaction());
 }
 
-export function redactSensitiveFieldValueWithConfig(
-  key: string,
-  value: string,
-  loggingConfig?: LoggingConfig,
-): string {
-  return redactSensitiveFieldValueWithOptions(
-    key,
-    value,
-    resolveToolPayloadRedaction(loggingConfig),
-  );
-}
-
-function pathEndsWith(path: readonly string[], suffix: readonly string[]): boolean {
-  if (path.length < suffix.length) {
-    return false;
-  }
-  return suffix.every((part, index) => path[path.length - suffix.length + index] === part);
-}
-
-function shouldRedactStructuredAuthorizationCode(
-  normalizedKey: string,
-  path: readonly string[],
-): boolean {
-  if (normalizedKey !== "code") {
-    return false;
-  }
-  const normalizedPath = path.map((part) => part.toLowerCase());
-  if (
-    normalizedPath.length === 1 ||
-    pathEndsWith(normalizedPath, ["error", "code"]) ||
-    pathEndsWith(normalizedPath, ["nodeerror", "code"]) ||
-    pathEndsWith(normalizedPath, ["status", "code"]) ||
-    pathEndsWith(normalizedPath, ["details", "code"]) ||
-    pathEndsWith(normalizedPath, ["warnings", "code"])
-  ) {
-    return false;
-  }
-  return true;
-}
-
 function shouldRedactStructuredPrimitiveField(key: string, path: readonly string[]): boolean {
   const normalizedKey = key.toLowerCase();
-  return shouldRedactStructuredAuthorizationCode(normalizedKey, path) || isSensitiveFieldKey(key);
-}
-
-function isPlainRedactableObject(value: object): value is Record<string, unknown> {
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+  return (
+    isPublicShareIdPath(path) ||
+    shouldRedactStructuredAuthorizationCode(normalizedKey, path) ||
+    isSensitiveFieldKey(key)
+  );
 }
 
 function redactStructuredSecretValue(
@@ -1149,10 +881,12 @@ function redactStructuredSecretValue(
   value: unknown,
   seen: WeakSet<object>,
   options: RedactOptions,
+  couldMatch: (text: string) => boolean,
   path: readonly string[] = key ? [key] : [],
+  objectPath = true,
 ): unknown {
   if (typeof value === "string") {
-    return redactSensitiveFieldValueWithOptions(key, value, options, path);
+    return redactSensitiveFieldValueWithOptions(key, value, options, path, objectPath, couldMatch);
   }
   if (value === null || value === undefined) {
     return value;
@@ -1165,7 +899,9 @@ function redactStructuredSecretValue(
       return "[Circular]";
     }
     seen.add(value);
-    const out = value.map((entry) => redactStructuredSecretValue(key, entry, seen, options, path));
+    const out = value.map((entry) =>
+      redactStructuredSecretValue(key, entry, seen, options, couldMatch, path, false),
+    );
     seen.delete(value);
     return out;
   }
@@ -1177,47 +913,365 @@ function redactStructuredSecretValue(
       return value;
     }
     seen.add(value);
-    const out: Record<string, unknown> = {};
-    for (const [nestedKey, nestedValue] of Object.entries(value)) {
-      out[nestedKey] = redactStructuredSecretValue(nestedKey, nestedValue, seen, options, [
-        ...path,
-        nestedKey,
-      ]);
+    const entries = Object.entries(value);
+    for (const entry of entries) {
+      const [name, child] = entry;
+      entry[1] = redactStructuredSecretValue(
+        name,
+        child,
+        seen,
+        options,
+        couldMatch,
+        [...path, name],
+        objectPath,
+      );
     }
     seen.delete(value);
-    return out;
+    return Object.fromEntries(entries);
   }
   return value;
 }
 
-export function redactSecrets<T>(value: T): T {
-  const options = resolveToolPayloadRedaction();
+function redactSecretsWithOptions<T>(value: T, options: RedactOptions): T {
   if (typeof value === "string") {
     return redactSensitiveText(value, options) as T;
   }
-  if (value === null || value === undefined) {
+  if (value === null || typeof value !== "object") {
     return value;
   }
-  if (typeof value !== "object") {
-    return value;
-  }
-  return redactStructuredSecretValue("", value, new WeakSet<object>(), options) as T;
+  return redactStructuredSecretValue(
+    "",
+    value,
+    new WeakSet<object>(),
+    options,
+    createRedactPrefilter(couldMatchDefaultRedactPatterns),
+  ) as T;
 }
 
-export function getDefaultRedactPatterns(): string[] {
-  return [...DEFAULT_REDACT_PATTERNS];
+export function redactSecrets<T>(value: T): T {
+  return redactSecretsWithOptions(value, resolveToolPayloadRedaction());
 }
 
-// Applies already-resolved redaction to a batch of lines without re-resolving options.
-// Lines are joined before redacting so multiline patterns (e.g. PEM blocks) can match across
-// line boundaries, then split back. Use this instead of mapping redactSensitiveText when
-// options are resolved once per request.
-export function redactSensitiveLines(lines: string[], resolved: ResolvedRedactOptions): string[] {
-  if (resolved.mode === "off" || !resolved.patterns.length || lines.length === 0) {
-    return lines;
+function preservesStructuredReference(key: string, value: string): boolean {
+  return (
+    isSymbolicTokenizerValue(key, value) ||
+    (key.toLowerCase() === "session" && STRUCTURED_INTERNAL_SOURCE_PATH_VALUE_RE.test(value)) ||
+    isShellReferenceToKey(key, value)
+  );
+}
+
+function shouldRedactStructuredStringField(
+  key: string,
+  value: string,
+  path: readonly string[],
+  objectPath: boolean,
+): boolean {
+  return (
+    shouldRedactStructuredAuthorizationCode(key.toLowerCase(), path, value, objectPath) ||
+    (isSensitiveFieldKey(key) && !preservesStructuredReference(key, value))
+  );
+}
+
+function classifyLogFieldProtection(
+  key: string,
+  path: readonly string[],
+  objectPath: boolean,
+  value: string | undefined,
+): "legacy" | "header" | undefined {
+  const legacy =
+    value === undefined
+      ? shouldRedactStructuredPrimitiveField(key, path)
+      : isPublicShareIdPath(path) ||
+        shouldRedactStructuredStringField(key, value, path, objectPath);
+  return legacy ? "legacy" : backendPatterns.credentialHeaderField.test(key) ? "header" : undefined;
+}
+
+function getFieldRecordEdits(field: RedactionField, mode: RedactSensitiveMode): RedactionEdit[] {
+  const { key, value, path, objectPath } = field;
+  if (
+    mode === "off" ||
+    (!field.string && value === "null") ||
+    !classifyLogFieldProtection(key, path, objectPath, field.string ? value : undefined)
+  ) {
+    return [];
   }
-  const redactedLines = resolved.redactFormBodies
-    ? lines.map((line) => redactFormBody(redactUrlQueryPairs(line)))
-    : lines;
-  return redactText(redactedLines.join("\n"), resolved.patterns).split("\n");
+  return [{ start: 0, end: value.length, replacement: maskSecretFieldValue(key, value) }];
+}
+
+function getTextRecordEdits(
+  field: RedactionField,
+  mode: RedactSensitiveMode,
+  fileFields: boolean,
+): RedactionEdit[] {
+  const { value } = field;
+  if (field.isKey || (fileFields && !field.origin.structured)) {
+    return [];
+  }
+  if (fileFields && field.origin.primitiveMask) {
+    return [{ start: 0, end: value.length, replacement: "***" }];
+  }
+  if (!field.string) {
+    return [];
+  }
+  const edits: RedactionEdit[] = [];
+  const registered = redactRegisteredSecretValues(value, (secret, start) => {
+    const replacement = maskToken(secret);
+    edits.push({
+      start,
+      end: start + secret.length,
+      replacement,
+    });
+    return replacement;
+  });
+  if (fileFields && isPublicShareIdPath(field.path)) {
+    return [{ start: 0, end: value.length, replacement: maskToken(registered) }];
+  }
+  if (mode === "off") {
+    return edits;
+  }
+  let combined = edits;
+  const receive: PreparationEditSink = (added) => {
+    combined = composeRedactionEdits(value.length, combined, added);
+  };
+  const headers = findStructuredAuthParamRanges(registered).map(({ start, end }) => ({
+    start,
+    end,
+    replacement: "***",
+  }));
+  receive(headers);
+  const url = redactAssignmentValues(applyRedactionEdits(registered, headers), "url", receive);
+  redactFormBody(url, receive);
+  return combined;
+}
+
+function getLegacyFieldRecordEdits(field: RedactionField, value: string): RedactionEdit[] {
+  const { key, value: original, path, objectPath } = field;
+  if (field.isKey || !field.origin.structured || !field.string) {
+    return [];
+  }
+  if (isPublicShareIdPath(path)) {
+    return [];
+  }
+  const edits: RedactionEdit[] = [];
+  if (value !== original || STRUCTURED_APP_PASSWORD_FIELD_RE.test(key)) {
+    for (const match of value.matchAll(APP_SPECIFIC_PASSWORD_RE)) {
+      if (looksLikeAppSpecificPassword(match[0])) {
+        edits.push({
+          start: match.index,
+          end: match.index + match[0].length,
+          replacement: maskToken(match[0]),
+        });
+      }
+    }
+  }
+  if (edits.length > 0 || value !== original) {
+    return edits;
+  }
+  const protection = classifyLogFieldProtection(key, path, objectPath, value);
+  return protection === "legacy"
+    ? [{ start: 0, end: value.length, replacement: maskToken(value) }]
+    : [];
+}
+
+export function resolveLogTailRedactOptions(loggingConfig?: LoggingConfig): ResolvedRedactOptions {
+  return resolveRedactOptions(resolveToolPayloadRedaction(loggingConfig));
+}
+
+function* redactionEditMatches(input: string, edits: RedactionEdit[]): Iterable<RedactMatch> {
+  for (const edit of edits) {
+    yield {
+      match: input.slice(edit.start, edit.end),
+      groups: [],
+      input,
+      offset: edit.start,
+      replacement: edit.replacement,
+    };
+  }
+}
+
+const preparationPatterns: ResolvedRedactPattern[] = [
+  {
+    source: "registered secret values",
+    *exec(input) {
+      const matches: RedactMatch[] = [];
+      redactRegisteredSecretValues(input, (secret, offset) => {
+        matches.push({ match: secret, groups: [], input, offset, replacement: maskToken(secret) });
+        return secret;
+      });
+      yield* matches;
+    },
+  },
+  {
+    source: "structured authorization parameters",
+    *exec(input) {
+      for (const { start, end } of findStructuredAuthParamRanges(input)) {
+        yield {
+          match: input.slice(start, end),
+          groups: [],
+          input,
+          offset: start,
+          replacement: "***",
+        };
+      }
+    },
+  },
+  {
+    source: "URL query assignments",
+    *exec(input) {
+      const edits: RedactionEdit[] = [];
+      redactAssignmentValues(input, "url", (added) => edits.push(...added));
+      yield* redactionEditMatches(input, edits);
+    },
+  },
+  {
+    source: "form bodies",
+    *exec(input) {
+      let edits: RedactionEdit[] = [];
+      redactFormBody(input, (added) => {
+        edits = composeRedactionEdits(input.length, edits, added);
+      });
+      yield* redactionEditMatches(input, edits);
+    },
+  },
+];
+const CONSOLE_STRUCTURAL_FIELDS = new Set(["time", "level"]);
+
+export function redactLogRecordForTransport(
+  record: Record<string, unknown>,
+  tail?: { redaction: ResolvedRedactOptions; message?: RedactionMessage },
+): Record<string, unknown> {
+  const finishMeasurement = startRedactionMeasurement("log-record");
+  let outcome: "ok" | "error" = "error";
+  let inputChars: number | undefined;
+  try {
+    const resolved = tail?.redaction ?? resolveRedactOptions();
+    const independentPatterns =
+      !tail && resolved.patterns !== defaultResolvedPatterns ? resolveConsolePatterns() : undefined;
+    const isConsoleStructuralField = (field: RedactionField) =>
+      field.path.length === 1 && CONSOLE_STRUCTURAL_FIELDS.has(field.key);
+    const { json, origins } = serializeRedactionRecord(
+      record,
+      ({ key, path, objectPath }) =>
+        classifyLogFieldProtection(key, path, objectPath, undefined) === "legacy",
+    );
+    inputChars = json.length;
+    const couldMatch = createRedactPrefilter(couldMatchDefaultFullContextPatterns);
+    const result = JSON.parse(
+      redactJsonRecord(
+        json,
+        origins,
+        [
+          [{ patterns: resolved.patterns }],
+          [
+            {
+              patterns: preparationPatterns,
+              visitMatches(input, pattern, visit) {
+                const text =
+                  independentPatterns &&
+                  pattern.source === "URL query assignments" &&
+                  input.includes("\\")
+                    ? input.replace(/\\(\\|[nrt])/gu, (escape) =>
+                        escape === "\\\\" ? escape : "  ",
+                      )
+                    : input;
+                visitRedactMatches(text, pattern, visit);
+              },
+            },
+            {
+              patterns: resolved.patterns,
+              ...(resolved.patterns === defaultResolvedPatterns ? { couldMatch } : {}),
+            },
+          ],
+        ],
+        prepareRedactionCapture,
+        tail ? getLegacyFieldRecordEdits : () => [],
+        (field, prepared) => {
+          const edits = getFieldRecordEdits(field, resolved.mode);
+          if (
+            !independentPatterns ||
+            field.isKey ||
+            !field.string ||
+            edits.length > 0 ||
+            isConsoleStructuralField(field)
+          ) {
+            return edits;
+          }
+          const masks = collectTextPatternEdits(
+            prepared?.value ?? field.value,
+            independentPatterns,
+          );
+          return prepared && masks.length > 0
+            ? composeRedactionEdits(field.value.length, prepared.edits, masks)
+            : masks;
+        },
+        (field) => getTextRecordEdits(field, resolved.mode, tail !== undefined),
+        (field, currentValue) =>
+          isConsoleStructuralField(field) ||
+          (resolved.patterns === defaultResolvedPatterns && !couldMatch(currentValue)),
+        tail?.message,
+      ),
+    );
+    outcome = "ok";
+    return result;
+  } finally {
+    finishMeasurement?.(outcome, inputChars);
+  }
+}
+
+export function getDefaultRedactPatterns(): RedactPattern[] {
+  return [...backendPatterns.defaultPatterns];
+}
+
+export function redactSensitiveLines(
+  lines: string[],
+  resolved: ResolvedRedactOptions,
+  selectedLines?: readonly boolean[],
+): string[] {
+  if (lines.length === 0 || resolved.mode === "off") {
+    return selectedLines ? lines.filter((_, index) => selectedLines[index]) : lines;
+  }
+  const recordPatterns = resolved.patterns.map((pattern) =>
+    pattern.source === PEM_REDACT_PATTERN_SOURCE ? PEM_REDACT_MATCHER : pattern,
+  );
+  const recordRedaction = {
+    ...resolved,
+    patterns:
+      defaultResolvedPatterns?.length === recordPatterns.length &&
+      recordPatterns.every((pattern, index) => pattern === defaultResolvedPatterns?.[index])
+        ? defaultResolvedPatterns
+        : recordPatterns,
+  };
+  return redactJsonRecord(
+    lines
+      .map((line) => {
+        let record: unknown;
+        try {
+          record = JSON.parse(line);
+        } catch {
+          return line;
+        }
+        if (record === null || typeof record !== "object" || !isPlainRedactableObject(record)) {
+          return line;
+        }
+        const redacted = JSON.stringify(
+          redactLogRecordForTransport(record, {
+            redaction: recordRedaction,
+            message: getFileLogRedactionMessage(record),
+          }),
+        );
+        return redacted === JSON.stringify(record) ? line : redacted;
+      })
+      .join("\n"),
+    { value: { structured: false, primitiveMask: false }, children: new Map() },
+    [[], [{ patterns: [...preparationPatterns, ...resolved.patterns] }]],
+    prepareRedactionCapture,
+    () => [],
+    () => [],
+    () => [],
+    () => true,
+    undefined,
+    { preserveLines: selectedLines !== undefined },
+  )
+    .split("\n")
+    .filter((_, index) => selectedLines === undefined || selectedLines[index]);
 }

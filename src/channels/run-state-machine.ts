@@ -1,11 +1,10 @@
-// Channel run-state tracker used to publish busy/activity status.
 type RunStateStatusPatch = {
   busy?: boolean;
   activeRuns?: number;
   lastRunActivityAt?: number | null;
+  activeRunStartedAt?: number | null;
 };
 
-/** Status sink used by channel run-state updates. */
 export type RunStateStatusSink = (patch: RunStateStatusPatch) => void;
 
 type RunStateMachineParams = {
@@ -17,7 +16,6 @@ type RunStateMachineParams = {
 
 const DEFAULT_RUN_ACTIVITY_HEARTBEAT_MS = 60_000;
 
-/** Creates a channel run-state tracker with heartbeat updates while runs are active. */
 export function createRunStateMachine(params: RunStateMachineParams) {
   const heartbeatMs = params.heartbeatMs ?? DEFAULT_RUN_ACTIVITY_HEARTBEAT_MS;
   const now = params.now ?? Date.now;
@@ -37,10 +35,7 @@ export function createRunStateMachine(params: RunStateMachineParams) {
   };
 
   const clearHeartbeat = () => {
-    if (!runActivityHeartbeat) {
-      return;
-    }
-    clearInterval(runActivityHeartbeat);
+    clearInterval(runActivityHeartbeat ?? undefined);
     runActivityHeartbeat = null;
   };
 
@@ -48,33 +43,22 @@ export function createRunStateMachine(params: RunStateMachineParams) {
     if (runActivityHeartbeat || activeRuns <= 0 || !lifecycleActive) {
       return;
     }
-    runActivityHeartbeat = setInterval(() => {
-      if (!lifecycleActive || activeRuns <= 0) {
-        clearHeartbeat();
-        return;
-      }
-      publish();
-    }, heartbeatMs);
-    runActivityHeartbeat.unref?.();
+    runActivityHeartbeat = setInterval(publish, heartbeatMs).unref();
   };
 
   const deactivate = () => {
     lifecycleActive = false;
     clearHeartbeat();
-  };
-
-  const onAbort = () => {
-    deactivate();
+    params.abortSignal?.removeEventListener("abort", deactivate);
   };
 
   if (params.abortSignal?.aborted) {
-    onAbort();
+    deactivate();
   } else {
-    params.abortSignal?.addEventListener("abort", onAbort, { once: true });
+    params.abortSignal?.addEventListener("abort", deactivate, { once: true });
   }
 
   if (lifecycleActive) {
-    // Reset inherited status from previous process lifecycle.
     params.setStatus?.({
       activeRuns: 0,
       busy: false,

@@ -1,325 +1,211 @@
-// Nvidia tests cover provider catalog plugin behavior.
-import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  buildLiveNvidiaProvider,
-  buildNvidiaProvider,
-  buildSelectableLiveNvidiaProvider,
-  clearNvidiaFeaturedModelCacheForTests,
-  NVIDIA_FEATURED_MODELS_URL,
-} from "./provider-catalog.js";
+import { registerSingleProviderPlugin } from "openclaw/plugin-sdk/plugin-test-runtime";
+import { clearLiveCatalogCacheForTests } from "openclaw/plugin-sdk/provider-catalog-live-runtime";
+import { afterEach, assert, expect, it, vi } from "vitest";
+import plugin from "./index.js";
+import { buildLiveNvidiaProvider, buildNvidiaProvider } from "./provider-catalog.js";
+
+const NVIDIA_FEATURED_MODELS_URL =
+  "https://assets.ngc.nvidia.com/products/api-catalog/featured-models.json";
+const NVIDIA_MODELS_URL = "https://integrate.api.nvidia.com/v1/models";
 
 const ssrfRuntimeMocks = vi.hoisted(() => ({
   fetchWithSsrFGuard: vi.fn(),
-  ssrfPolicyFromHttpBaseUrlAllowedHostname: vi.fn((baseUrl: string) => ({
-    allowedHostnames: [new URL(baseUrl).hostname],
-  })),
 }));
 
-vi.mock("openclaw/plugin-sdk/ssrf-runtime", () => ssrfRuntimeMocks);
+vi.mock("openclaw/plugin-sdk/ssrf-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/ssrf-runtime")>()),
+  ...ssrfRuntimeMocks,
+}));
+
+const catalogResponses = new Map<string, Response[]>();
 
 afterEach(() => {
-  vi.useRealTimers();
-  clearNvidiaFeaturedModelCacheForTests();
+  clearLiveCatalogCacheForTests();
   ssrfRuntimeMocks.fetchWithSsrFGuard.mockReset();
-  ssrfRuntimeMocks.ssrfPolicyFromHttpBaseUrlAllowedHostname.mockClear();
+  catalogResponses.clear();
 });
 
-function mockFeaturedCatalogResponse(payload: unknown, status = 200) {
-  const release = vi.fn();
-  ssrfRuntimeMocks.fetchWithSsrFGuard.mockResolvedValueOnce({
-    response: Response.json(payload, { status }),
-    finalUrl: NVIDIA_FEATURED_MODELS_URL,
-    release,
+function mockCatalog(ids: string[], rows: unknown[], inventoryStatus = 200, featuredStatus = 200) {
+  for (const [url, body, status] of [
+    [NVIDIA_MODELS_URL, { data: ids.map((id) => ({ id, object: "model" })) }, inventoryStatus],
+    [NVIDIA_FEATURED_MODELS_URL, { "featured-models": rows }, featuredStatus],
+  ] as const) {
+    const responses = catalogResponses.get(url) ?? [];
+    responses.push(Response.json(body, { status }));
+    catalogResponses.set(url, responses);
+  }
+  ssrfRuntimeMocks.fetchWithSsrFGuard.mockImplementation(async ({ url }: { url: string }) => {
+    const response = catalogResponses.get(url)?.shift();
+    if (!response) {
+      throw new Error(`Unexpected catalog request: ${url}`);
+    }
+    return { response, finalUrl: url, release: vi.fn() };
   });
-  return release;
 }
 
-describe("nvidia provider catalog", () => {
-  it("builds the bundled NVIDIA provider defaults", () => {
-    const provider = buildNvidiaProvider();
+function featured(model: string, name: string, context: number, maxOutput: number) {
+  return { model, "model-name": name, context, "max-output": maxOutput };
+}
 
-    expect(provider.baseUrl).toBe("https://integrate.api.nvidia.com/v1");
-    expect(provider.api).toBe("openai-completions");
-    expect(provider.apiKey).toBe("NVIDIA_API_KEY");
-    expect(provider.models.map((model) => model.id)).toEqual([
+it("uses the model inventory for availability while retaining featured ordering", async () => {
+  mockCatalog(
+    [
       "nvidia/nemotron-3-ultra-550b-a55b",
-      "nvidia/nemotron-3-super-120b-a12b",
-      "moonshotai/kimi-k2.5",
-      "minimaxai/minimax-m2.7",
-      "z-ai/glm-5.1",
-      "minimaxai/minimax-m2.5",
-      "z-ai/glm5",
-    ]);
-    expect(provider.models.filter((model) => model.compat?.requiresStringContent !== true)).toEqual(
-      [],
-    );
-    expect(provider.models[0]).toMatchObject({
-      contextWindow: 1_000_000,
-      maxTokens: 16_384,
-      params: {
-        chat_template_kwargs: {
-          enable_thinking: false,
-          force_nonempty_content: true,
-        },
-      },
-    });
-    expect(provider.models[1]).toMatchObject({
-      id: "nvidia/nemotron-3-super-120b-a12b",
-      contextWindow: 1_048_576,
-    });
-  });
+      "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "nvidia/unclassified-new-model",
+      "nvidia/nemotron-4-340b-reward",
+    ],
+    [
+      featured("z-ai/glm-5.2", "Stale featured model", 202752, 8192),
+      featured("nemotron-3.5-super-vl-120b-a12b", "Nemotron 3.5 Super VL", 1048576, 8192),
+    ],
+  );
 
-  it("promotes ranked models from NVIDIA's featured catalog", async () => {
-    const release = mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "z-ai/glm-5.1",
-          "model-name": "GLM 5.1",
-          context: 202752,
-          "max-output": 8192,
-        },
-        {
-          model: "nemotron-3-super-120b-a12b",
-          "model-name": "Nemotron 3 Super 120B",
-          context: 262144,
-          "max-output": 8192,
-        },
-      ],
-    });
+  const provider = await buildLiveNvidiaProvider();
 
-    const provider = await buildLiveNvidiaProvider();
-
-    expect(provider.models.map((model) => model.id)).toEqual([
-      "z-ai/glm-5.1",
-      "nvidia/nemotron-3-super-120b-a12b",
-    ]);
-    expect(provider.models[0]).toMatchObject({
-      name: "GLM 5.1",
-      contextWindow: 202752,
-      maxTokens: 8192,
-      compat: { requiresStringContent: true },
-    });
-    expect(ssrfRuntimeMocks.fetchWithSsrFGuard).toHaveBeenCalledWith({
-      auditContext: "nvidia-featured-model-catalog",
-      init: { headers: expect.any(Headers) },
+  expect(provider.models.map((model) => model.id)).toEqual([
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+  ]);
+  expect(provider.models[0]?.input).toEqual(["text", "image", "video"]);
+  expect(ssrfRuntimeMocks.fetchWithSsrFGuard).toHaveBeenCalledWith(
+    expect.objectContaining({
       lookupFn: expect.any(Function),
       policy: { allowedHostnames: ["assets.ngc.nvidia.com"] },
-      signal: undefined,
-      timeoutMs: 10_000,
       url: NVIDIA_FEATURED_MODELS_URL,
       requireHttps: true,
-    });
-    expect(release).toHaveBeenCalledOnce();
+    }),
+  );
+});
+
+it("does not treat featured rows as fresh inventory when model discovery fails", async () => {
+  mockCatalog([], [featured("z-ai/glm-5.2", "GLM 5.2", 202752, 8192)], 503);
+
+  await expect(buildLiveNvidiaProvider()).rejects.toThrow("HTTP 503");
+});
+
+it("builds the bundled NVIDIA provider defaults", () => {
+  const provider = buildNvidiaProvider();
+
+  expect(provider).toMatchObject({
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    api: "openai-completions",
+    apiKey: "NVIDIA_API_KEY",
   });
-
-  it("falls back to the bundled catalog when the featured catalog is unavailable", async () => {
-    mockFeaturedCatalogResponse({ error: "unavailable" }, 503);
-
-    const provider = await buildLiveNvidiaProvider();
-
-    expect(provider.models.map((model) => model.id)).toEqual([
-      "nvidia/nemotron-3-ultra-550b-a55b",
-      "nvidia/nemotron-3-super-120b-a12b",
-      "moonshotai/kimi-k2.5",
-      "minimaxai/minimax-m2.7",
-      "z-ai/glm-5.1",
-      "minimaxai/minimax-m2.5",
-      "z-ai/glm5",
-    ]);
-  });
-
-  it("retains shipped NVIDIA model refs as bundled fallback compatibility rows", () => {
-    const provider = buildNvidiaProvider();
-
-    expect(provider.models.map((model) => model.id)).toEqual(
-      expect.arrayContaining(["minimaxai/minimax-m2.5", "z-ai/glm5"]),
-    );
-  });
-
-  it("uses only selectable live catalog rows when the featured catalog returns models", async () => {
-    mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "z-ai/glm-5.1",
-          "model-name": "GLM 5.1",
-          context: 202752,
-          "max-output": 8192,
-        },
-        {
-          model: "nemotron-3-super-120b-a12b",
-          "model-name": "Nemotron 3 Super 120B",
-          context: 262144,
-          "max-output": 8192,
-        },
-      ],
-    });
-
-    const provider = await buildSelectableLiveNvidiaProvider();
-
-    expect(provider.models.map((model) => model.id)).toEqual([
-      "z-ai/glm-5.1",
-      "nvidia/nemotron-3-super-120b-a12b",
-    ]);
-  });
-
-  it("returns no selectable live rows when the featured catalog is unavailable", async () => {
-    mockFeaturedCatalogResponse({ error: "unavailable" }, 503);
-
-    const provider = await buildSelectableLiveNvidiaProvider();
-
-    expect(provider.models.map((model) => model.id)).toEqual([]);
-  });
-
-  it("ignores malformed featured catalog rows and keeps valid entries", async () => {
-    mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "bad model id",
-          "model-name": "Bad",
-          context: 1000,
-          "max-output": 1000,
-        },
-        {
-          model: "minimaxai/minimax-m2.7",
-          "model-name": "Minimax M2.7",
-          context: 196608,
-          "max-output": 8192,
-        },
-        {
-          model: "oversized-context",
-          "model-name": "Oversized Context",
-          context: 10_000_001,
-          "max-output": 8192,
-        },
-      ],
-    });
-
-    const provider = await buildLiveNvidiaProvider();
-
-    expect(provider.models.map((model) => model.id)).toEqual(["minimaxai/minimax-m2.7"]);
-  });
-
-  it("caches the featured catalog for repeated provider builds", async () => {
-    mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "minimaxai/minimax-m2.7",
-          "model-name": "Minimax M2.7",
-          context: 196608,
-          "max-output": 8192,
-        },
-      ],
-    });
-
-    await buildLiveNvidiaProvider();
-    await buildLiveNvidiaProvider();
-
-    expect(ssrfRuntimeMocks.fetchWithSsrFGuard).toHaveBeenCalledOnce();
-  });
-
-  it("skips featured catalog cache when ttl expiry overflows", async () => {
-    vi.setSystemTime(new Date(8_640_000_000_000_000));
-    mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "minimaxai/minimax-m2.7",
-          "model-name": "Minimax M2.7",
-          context: 196608,
-          "max-output": 8192,
-        },
-      ],
-    });
-    mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "z-ai/glm-5.1",
-          "model-name": "GLM 5.1",
-          context: 202752,
-          "max-output": 8192,
-        },
-      ],
-    });
-
-    const first = await buildLiveNvidiaProvider();
-    const second = await buildLiveNvidiaProvider();
-
-    expect(first.models.map((model) => model.id)).toEqual(["minimaxai/minimax-m2.7"]);
-    expect(second.models.map((model) => model.id)).toEqual(["z-ai/glm-5.1"]);
-    expect(ssrfRuntimeMocks.fetchWithSsrFGuard).toHaveBeenCalledTimes(2);
-  });
-
-  it("does not cache successful featured catalog responses with no usable rows", async () => {
-    mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "bad model id",
-          "model-name": "Bad",
-          context: 1000,
-          "max-output": 1000,
-        },
-      ],
-    });
-    mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "z-ai/glm-5.1",
-          "model-name": "GLM 5.1",
-          context: 202752,
-          "max-output": 8192,
-        },
-      ],
-    });
-
-    const first = await buildLiveNvidiaProvider();
-    const second = await buildLiveNvidiaProvider();
-
-    expect(first.models.map((model) => model.id)).toEqual([
-      "nvidia/nemotron-3-ultra-550b-a55b",
-      "nvidia/nemotron-3-super-120b-a12b",
-      "moonshotai/kimi-k2.5",
-      "minimaxai/minimax-m2.7",
-      "z-ai/glm-5.1",
-      "minimaxai/minimax-m2.5",
-      "z-ai/glm5",
-    ]);
-    expect(second.models.map((model) => model.id)).toEqual(["z-ai/glm-5.1"]);
-    expect(ssrfRuntimeMocks.fetchWithSsrFGuard).toHaveBeenCalledTimes(2);
-  });
-
-  it("applies bundled Ultra defaults when featured catalog returns Ultra", async () => {
-    mockFeaturedCatalogResponse({
-      "featured-models": [
-        {
-          model: "nemotron-3-ultra-550b-a55b",
-          "model-name": "Nemotron 3 Ultra 550B",
-          context: 1000000,
-          "max-output": 16384,
-        },
-        {
-          model: "minimaxai/minimax-m2.7",
-          "model-name": "Minimax M2.7",
-          context: 196608,
-          "max-output": 8192,
-        },
-      ],
-    });
-
-    const provider = await buildLiveNvidiaProvider();
-
-    expect(provider.models.map((model) => model.id)).toEqual([
-      "nvidia/nemotron-3-ultra-550b-a55b",
-      "minimaxai/minimax-m2.7",
-    ]);
-    expect(provider.models[0]).toMatchObject({
-      name: "Nemotron 3 Ultra 550B",
-      contextWindow: 1_000_000,
-      maxTokens: 16_384,
-      params: {
-        chat_template_kwargs: {
-          enable_thinking: false,
-          force_nonempty_content: true,
-        },
+  expect(provider.models.filter((model) => model.compat?.requiresStringContent !== true)).toEqual(
+    [],
+  );
+  expect(provider.models[0]).toMatchObject({
+    contextWindow: 1_048_576,
+    maxTokens: 8_192,
+    params: {
+      chat_template_kwargs: {
+        enable_thinking: false,
+        force_nonempty_content: true,
       },
+    },
+  });
+  expect(provider.models[2]).toMatchObject({
+    id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    input: ["text", "image", "video"],
+    contextWindow: 1_048_576,
+  });
+  for (const [id, input, contextWindow, maxTokens] of [
+    ["moonshotai/kimi-k2.6", ["text", "image"], 262_144, 65_536],
+    ["nvidia/nemotron-3.5-lightning-30b-a3b", ["text"], 1_048_576, 16_384],
+  ] as const) {
+    expect(provider.models.find((model) => model.id === id)).toMatchObject({
+      input,
+      reasoning: true,
+      contextWindow,
+      maxTokens,
     });
+  }
+});
+
+it("does not cache successful featured catalog responses with no usable rows", async () => {
+  mockCatalog(["moonshotai/kimi-k2.6"], [featured("bad model id", "Bad", 1000, 1000)]);
+  mockCatalog(
+    ["moonshotai/kimi-k2.6"],
+    [featured("moonshotai/kimi-k2.6", "Updated Kimi K2.6", 262144, 8192)],
+  );
+
+  await expect(buildLiveNvidiaProvider()).rejects.toThrow("no usable model metadata");
+  const second = await buildLiveNvidiaProvider();
+  expect(second.models).toMatchObject([
+    { id: "moonshotai/kimi-k2.6", name: "Updated Kimi K2.6", contextWindow: 262144 },
+  ]);
+  expect(ssrfRuntimeMocks.fetchWithSsrFGuard).toHaveBeenCalledTimes(3);
+});
+function buildCatalogContext(apiKey?: string) {
+  return {
+    config: {},
+    env: process.env,
+    resolveProviderApiKey: () => ({ apiKey }),
+    resolveProviderAuth: () => ({
+      apiKey,
+      mode: apiKey ? ("api_key" as const) : ("none" as const),
+      source: apiKey ? ("env" as const) : ("none" as const),
+    }),
+  };
+}
+
+it("reports public catalog HTTP 401 without rejecting inference credentials", async () => {
+  mockCatalog([], [], 401, 401);
+  const provider = await registerSingleProviderPlugin(plugin);
+  await expect(provider.catalog?.run(buildCatalogContext("nvapi-test"))).resolves.toEqual({
+    providers: {},
+    outcomes: [{ provider: "nvidia", status: "auth-rejected", rejectionScope: "catalog" }],
+  });
+  for (const [request] of ssrfRuntimeMocks.fetchWithSsrFGuard.mock.calls) {
+    expect(new Headers(request.init.headers).has("authorization")).toBe(false);
+  }
+});
+
+it("publishes ready for successful empty inventory", async () => {
+  mockCatalog([], []);
+  const provider = await registerSingleProviderPlugin(plugin);
+  await expect(provider.catalog?.run(buildCatalogContext("nvapi-test"))).resolves.toMatchObject({
+    provider: { apiKey: "nvapi-test", models: [] },
+    outcomes: [{ provider: "nvidia", status: "ready" }],
+  });
+});
+
+it("registers static and live nvidia provider catalogs", async () => {
+  mockCatalog(
+    ["moonshotai/kimi-k2.6", "nvidia/nemotron-3.5-lightning-30b-a3b"],
+    [
+      featured("moonshotai/kimi-k2.6", "Kimi K2.6", 262144, 65536),
+      featured("nvidia/nemotron-3.5-lightning-30b-a3b", "Lightning", 1048576, 16384),
+    ],
+  );
+  const provider = await registerSingleProviderPlugin(plugin);
+  expect(provider.id).toBe("nvidia");
+  assert(provider.staticCatalog, "Expected NVIDIA static provider catalog");
+  assert(provider.catalog, "Expected NVIDIA live provider catalog");
+
+  const staticCatalog = await provider.staticCatalog.run(buildCatalogContext());
+  assert(staticCatalog && "provider" in staticCatalog, "Expected NVIDIA static catalog result");
+  expect(staticCatalog.provider.models.map((model) => model.id)).toEqual([
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "moonshotai/kimi-k2.6",
+  ]);
+
+  await expect(provider.catalog.run(buildCatalogContext())).resolves.toBeNull();
+  expect(ssrfRuntimeMocks.fetchWithSsrFGuard).not.toHaveBeenCalled();
+
+  const liveCatalog = await provider.catalog.run(buildCatalogContext("nvapi-test"));
+  assert(liveCatalog && "provider" in liveCatalog, "Expected NVIDIA live catalog result");
+  expect(liveCatalog.provider.models.map((model) => model.id)).toEqual([
+    "moonshotai/kimi-k2.6",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+  ]);
+  expect(liveCatalog).toMatchObject({
+    provider: { apiKey: "nvapi-test" },
+    outcomes: [{ provider: "nvidia", status: "ready" }],
   });
 });

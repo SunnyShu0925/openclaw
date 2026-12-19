@@ -1,310 +1,261 @@
-// Voyage batch tests cover bounded status/error response reads.
-import { describe, expect, it } from "vitest";
-import { testing } from "./embedding-batch.js";
-import type { VoyageEmbeddingClient } from "./embedding-provider.js";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { text } from "node:stream/consumers";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { requestUrl } from "openclaw/plugin-sdk/test-env";
+import { awaitGateBeforeSettlement, withinTest } from "openclaw/plugin-sdk/test-fixtures";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { listenOnLoopback } from "../test-support/hanging-loopback-server.js";
+import { createStreamingResponse } from "../test-support/streaming-error-response.js";
+import { runVoyageEmbeddingBatches } from "./embedding-batch.js";
+import { voyageMemoryEmbeddingProviderAdapter } from "./memory-embedding-adapter.js";
+type VoyageBatchOptions = Parameters<typeof runVoyageEmbeddingBatches>[0];
+const batchResponses = {
+  files: { id: "input-0" },
+  batches: { id: "batch-0", status: "in_progress" },
+  "batches/batch-0": { id: "batch-0", status: "completed", output_file_id: "output-0" },
+  "files/output-0/content": {
+    custom_id: "req-0",
+    response: { status_code: 200, body: { data: [{ embedding: [1, 2] }] } },
+  },
+};
 
-const {
-  fetchVoyageBatchStatus,
-  readVoyageBatchError,
-  readBatchOutputContent,
-  VOYAGE_BATCH_RESPONSE_MAX_BYTES,
-} = testing;
-
-function buildClient(): VoyageEmbeddingClient {
-  return {
-    baseUrl: "https://api.voyageai.test/v1",
-    headers: { authorization: "Bearer test" },
-    model: "voyage-3",
-  };
+type BatchPath = keyof typeof batchResponses | "files/error-0/content";
+function stubBatchFetch(overrides: Partial<Record<BatchPath, Response>> = {}) {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(requestUrl(input)).pathname.replace(/^\/v1\//, "");
+    assert(!["files", "batches"].includes(path) || init?.method === "POST");
+    const response = Object.entries(overrides).find(([key]) => key === path)?.[1];
+    const data = Object.entries(batchResponses).find(([key]) => key === path)?.[1];
+    assert(response || data, `unexpected Voyage batch request: ${path}`);
+    return response ?? Response.json(data);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
 }
 
-/**
- * Build deps whose withRemoteHttpResponse drives the real onResponse against a
- * caller-provided Response, so the bounded readers run exactly as in production.
- */
-function buildDeps(response: Response): Parameters<typeof fetchVoyageBatchStatus>[0]["deps"] {
-  return {
-    now: () => 0,
-    sleep: async () => {},
-    postJsonWithRetry: (async () => {
-      throw new Error("postJsonWithRetry should not be called in these tests");
-    }) as never,
-    uploadBatchJsonlFile: (async () => {
-      throw new Error("uploadBatchJsonlFile should not be called in these tests");
-    }) as never,
-    withRemoteHttpResponse: (async (params: { onResponse: (res: Response) => Promise<unknown> }) =>
-      await params.onResponse(response)) as never,
-  };
-}
-
-/**
- * A streaming JSON-ish body that proves an oversized response stops being read
- * before the whole advertised payload is buffered into memory. getReadCount
- * reports how many chunks were pulled; cancel() flips wasCanceled.
- */
-function streamingResponse(params: { chunkCount: number; chunkSize: number; status?: number }): {
-  response: Response;
-  getReadCount: () => number;
-  wasCanceled: () => boolean;
-} {
-  let reads = 0;
-  let canceled = false;
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (reads >= params.chunkCount) {
-        controller.close();
-        return;
-      }
-      reads += 1;
-      controller.enqueue(encoder.encode("a".repeat(params.chunkSize)));
+function runBatch(overrides: Partial<VoyageBatchOptions> = {}) {
+  return runVoyageEmbeddingBatches({
+    client: {
+      baseUrl: "https://api.voyageai.test/v1",
+      headers: { authorization: "Bearer fixture-voyage" },
+      model: "voyage-3",
     },
-    cancel() {
-      canceled = true;
+    agentId: "main",
+    requests: [{ custom_id: "req-0", body: { input: "hello" } }],
+    wait: true,
+    pollIntervalMs: 1,
+    timeoutMs: 60_000,
+    concurrency: 1,
+    ...overrides,
+  });
+}
+
+async function serve(replies: Record<string, unknown>) {
+  const received: [path: string, body: unknown][] = [];
+  const server = createServer((request, response) => {
+    void text(request)
+      .then((body) => {
+        const url = new URL(request.url ?? "", "http://localhost");
+        assert.equal(url.search, `?${tenantQuery}`);
+        assert.equal(request.headers.authorization, authorization);
+        const path = url.pathname.replace(/^\/tenant\/v1\//, "");
+        const json = request.headers["content-type"]?.includes("application/json");
+        received.push([path, json && body ? JSON.parse(body) : undefined]);
+        const result = replies[path];
+        assert(result, `unexpected embedding endpoint: ${url.pathname}`);
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify(result));
+      })
+      .catch(() => response.destroy());
+  });
+  onTestFinished(() => server[Symbol.asyncDispose]());
+  const port = await listenOnLoopback(server);
+  return { baseUrl: `http://127.0.0.1:${port}/tenant/v1/?${tenantQuery}#local`, received };
+}
+
+const tenantQuery = "api-version=2024-10-21&tenant=beta";
+const authorization = "Bearer voyage-loopback-key";
+const completedWithError = { ...batchResponses["batches/batch-0"], error_file_id: "error-0" };
+const batchError = {
+  custom_id: "req-0",
+  response: { status_code: 500, message: "provider rejected request" },
+};
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it.each([
+  ["batches/batch-0", 200, /voyage-batch-status: JSON response exceeds \d+ bytes/],
+  [
+    "files/error-0/content",
+    200,
+    /voyage batch batch-0 completed: error file unavailable: voyage batch error file content exceeds \d+ bytes/,
+  ],
+  ["batches/batch-0", 500, { name: "ProviderHttpError", status: 500, statusCode: 500 }],
+] as const)("bounds %s streams with HTTP %i", async (stage, status, error) => {
+  const streamed = createStreamingResponse({
+    status,
+    chunkCount: 20,
+    chunkSize: 1024 * 1024,
+    headers: { "content-type": "application/json" },
+  });
+  stubBatchFetch({
+    [stage]: streamed.response,
+    ...(stage === "files/error-0/content" ? { batches: Response.json(completedWithError) } : {}),
+  });
+  const expected = error instanceof RegExp ? { message: expect.stringMatching(error) } : error;
+  await expect(runBatch()).rejects.toMatchObject(expected);
+  expect(streamed.getReadCount()).toBeLessThan(20);
+  expect(streamed.wasCanceled()).toBe(true);
+});
+
+it("preserves real default requests, grouping, and configured query parameters", async () => {
+  const vectors = [
+    [7, 11],
+    [13, 17],
+  ];
+  const { baseUrl, received } = await serve({
+    embeddings: {
+      data: vectors.map((embedding, index) => ({ index, embedding })),
     },
   });
-  return {
-    response: new Response(stream, {
-      status: params.status ?? 200,
-      headers: { "content-type": "application/json" },
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage/voyage-3",
+    fallback: "none",
+    remote: { baseUrl, apiKey: "voyage-loopback-key" },
+  });
+  assert(provider, "expected configured Voyage embedding provider");
+  expect(provider.maxInputTokens).toBe(32000);
+  await expect(provider.embedBatch([{ text: "first" }, "second"])).resolves.toEqual(vectors);
+  expect(received).toEqual([
+    ["embeddings", { model: "voyage-3", input: ["first", "second"], input_type: "document" }],
+  ]);
+});
+
+it("keeps query, indexing, batch and cache dimensions in sync", async () => {
+  const model = "voyage-4-large";
+  const vector = Array.from({ length: 256 }, () => 1);
+  const body = { data: [{ index: 0, embedding: vector }] };
+  const { baseUrl, received } = await serve({
+    ...batchResponses,
+    embeddings: body,
+    "files/output-0/content": { custom_id: "0", response: { status_code: 200, body } },
+  });
+  const create = (dimensions?: number) =>
+    voyageMemoryEmbeddingProviderAdapter.create({
+      config: {},
+      provider: "voyage",
+      model,
+      fallback: "none",
+      dimensions,
+      remote: { baseUrl, apiKey: "voyage-loopback-key" },
+    });
+  const { provider, runtime } = await create(256);
+  assert(provider && runtime?.batchEmbed);
+  await expect(provider.embed("question", { inputType: "query" })).resolves.toEqual(vector);
+  await expect(provider.embedBatch(["page"])).resolves.toEqual([vector]);
+  await expect(
+    runtime.batchEmbed({
+      agentId: "main",
+      chunks: [{ text: "page" }],
+      wait: true,
+      pollIntervalMs: 1,
+      timeoutMs: 60_000,
+      concurrency: 1,
+      debug: () => {},
     }),
-    getReadCount: () => reads,
-    wasCanceled: () => canceled,
-  };
-}
-
-describe("voyage batch bounded reads", () => {
-  it("uses a 16 MiB cap for batch status/error responses", () => {
-    expect(VOYAGE_BATCH_RESPONSE_MAX_BYTES).toBe(16 * 1024 * 1024);
-  });
-
-  it("parses a well-formed batch status response under the byte cap", async () => {
-    const response = new Response(JSON.stringify({ id: "batch_1", status: "completed" }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-
-    const status = await fetchVoyageBatchStatus({
-      client: buildClient(),
-      batchId: "batch_1",
-      deps: buildDeps(response),
-    });
-
-    expect(status).toEqual({ id: "batch_1", status: "completed" });
-  });
-
-  it("caps an oversized batch status stream instead of buffering the whole body", async () => {
-    const streamed = streamingResponse({ chunkCount: 64, chunkSize: 1024 });
-
-    await expect(
-      fetchVoyageBatchStatus({
-        client: buildClient(),
-        batchId: "batch_1",
-        deps: buildDeps(streamed.response),
-        maxResponseBytes: 4096,
-      }),
-    ).rejects.toThrow(/voyage-batch-status: JSON response exceeds 4096 bytes/);
-
-    // Stream was cancelled mid-flight: fewer chunks read than the full payload.
-    expect(streamed.getReadCount()).toBeLessThan(64);
-    expect(streamed.wasCanceled()).toBe(true);
-  });
-
-  it("preserves the full NDJSON parse chain for an under-cap error file", async () => {
-    // Multi-line NDJSON with a blank line proves the bounded read does not
-    // disturb the original trim/split("\n")/JSON.parse/extractBatchErrorMessage
-    // pipeline: the first useful error message is still extracted byte-for-byte
-    // identically to the pre-change `await res.text()` path.
-    const body = [
-      JSON.stringify({ custom_id: "req-0", response: { status_code: 200 } }),
-      "",
-      JSON.stringify({ custom_id: "req-1", error: { message: "voyage upstream rejected" } }),
-      JSON.stringify({ custom_id: "req-2", error: { message: "second error ignored" } }),
-      "",
-    ].join("\n");
-    const response = new Response(body, {
-      status: 200,
-      headers: { "content-type": "application/x-ndjson" },
-    });
-
-    const message = await readVoyageBatchError({
-      client: buildClient(),
-      errorFileId: "file_1",
-      deps: buildDeps(response),
-    });
-
-    // extractBatchErrorMessage returns the first line carrying a message, so the
-    // success line is skipped and the second error is not surfaced.
-    expect(message).toBe("voyage upstream rejected");
-  });
-
-  it("returns undefined for an empty error file via the original empty-body branch", async () => {
-    // Whitespace-only body must still hit the `!text.trim()` short-circuit after
-    // decoding the bounded buffer, returning undefined exactly as before.
-    const response = new Response("   \n", {
-      status: 200,
-      headers: { "content-type": "application/x-ndjson" },
-    });
-
-    const message = await readVoyageBatchError({
-      client: buildClient(),
-      errorFileId: "file_1",
-      deps: buildDeps(response),
-    });
-
-    expect(message).toBeUndefined();
-  });
-
-  it("fail-softs an oversized error file into formatUnavailableBatchError by design", async () => {
-    const streamed = streamingResponse({ chunkCount: 64, chunkSize: 1024 });
-
-    // Intended behavior: an over-cap error file must NOT throw out of
-    // readVoyageBatchError. An unbounded error body would otherwise OOM the
-    // worker, so the bounded overflow error is caught and degraded into a
-    // diagnostic string via formatUnavailableBatchError. We accept the lost
-    // detail; the overflow message names the cap so the truncation is visible.
-    const readError = async () =>
-      await readVoyageBatchError({
-        client: buildClient(),
-        errorFileId: "file_1",
-        deps: buildDeps(streamed.response),
-        maxResponseBytes: 4096,
-      });
-
-    await expect(readError()).resolves.toMatch(
-      /error file unavailable: voyage batch error file content exceeds 4096 bytes/,
-    );
-
-    // The bounded reader still cancels the stream mid-flight rather than
-    // buffering the whole advertised payload before failing soft.
-    expect(streamed.getReadCount()).toBeLessThan(64);
-    expect(streamed.wasCanceled()).toBe(true);
-  });
-
-  it("caps an oversized non-OK (error) diagnostic body instead of buffering it whole", async () => {
-    // Regression for the non-OK gap: `assertVoyageResponseOk` previously read the
-    // 4xx/5xx diagnostic body with an unbounded `await res.text()`. A hostile
-    // endpoint can return a 500 with a never-ending body, so that read must be
-    // bounded too. Drive a streaming 500 through the real status path and assert
-    // the bounded overflow error fires and the stream is cancelled mid-flight.
-    const streamed = streamingResponse({ chunkCount: 64, chunkSize: 1024, status: 500 });
-
-    await expect(
-      fetchVoyageBatchStatus({
-        client: buildClient(),
-        batchId: "batch_1",
-        deps: buildDeps(streamed.response),
-        maxResponseBytes: 4096,
-      }),
-    ).rejects.toThrow(/voyage batch status failed: 500 \(error body exceeds 4096 bytes\)/);
-
-    // Stream was cancelled mid-flight rather than draining the whole body.
-    expect(streamed.getReadCount()).toBeLessThan(64);
-    expect(streamed.wasCanceled()).toBe(true);
-  });
-
-  it("preserves the diagnostic shape for a small non-OK (error) body", async () => {
-    // Under-cap non-OK body must still surface the original
-    // `${context}: ${status} ${text}` diagnostic byte-for-byte.
-    const response = new Response("voyage upstream is down", {
-      status: 503,
-      headers: { "content-type": "text/plain" },
-    });
-
-    await expect(
-      fetchVoyageBatchStatus({
-        client: buildClient(),
-        batchId: "batch_1",
-        deps: buildDeps(response),
-      }),
-    ).rejects.toThrow(/voyage batch status failed: 503 voyage upstream is down/);
+  ).resolves.toEqual([vector]);
+  const document = { model, input_type: "document", output_dimension: 256 };
+  expect(received.slice(0, 2)).toEqual([
+    ["embeddings", { model, input: ["question"], input_type: "query", output_dimension: 256 }],
+    ["embeddings", { ...document, input: ["page"] }],
+  ]);
+  expect(received[3]).toMatchObject(["batches", { request_params: document }]);
+  expect(provider.dimensions).toBe(256);
+  const defaults = (await create()).runtime?.cacheKeyData;
+  expect(defaults).not.toHaveProperty("outputDimensionality");
+  expect(runtime.cacheKeyData).toEqual({ ...defaults, outputDimensionality: 256 });
+  expect(voyageMemoryEmbeddingProviderAdapter.resolveIndexModel?.("voyage/x")).toBe("x");
+  expect((await create(512)).runtime?.cacheKeyData).toEqual({
+    ...defaults,
+    outputDimensionality: 512,
   });
 });
 
-describe("readBatchOutputContent stream cleanup", () => {
-  it("returns without error on a null body", async () => {
-    const response = new Response(null, { status: 200 });
-    const remaining = new Set<string>();
-    const errors: string[] = [];
-    const byCustomId = new Map<string, number[]>();
-
-    await expect(
-      readBatchOutputContent(response, remaining, errors, byCustomId),
-    ).resolves.toBeUndefined();
+it.each(["output", "error"] as const)("preserves real batch %s requests", async (kind) => {
+  const { baseUrl, received } = await serve({
+    ...batchResponses,
+    ...(kind === "error" ? { "batches/batch-0": completedWithError } : {}),
+    "files/error-0/content": batchError,
   });
-
-  it("applies every valid JSONL line and tracks remaining and errors", async () => {
-    const body = [
-      JSON.stringify({
-        custom_id: "req-0",
-        response: { status_code: 200, body: { data: [{ embedding: [0.1, 0.2] }] } },
-      }),
-      JSON.stringify({
-        custom_id: "req-1",
-        response: { status_code: 200, body: { data: [{ embedding: [0.3, 0.4] }] } },
-      }),
-      JSON.stringify({ custom_id: "req-2", error: { message: "voyage failed" } }),
-      "",
-    ].join("\n");
-    const response = new Response(body, {
-      status: 200,
-      headers: { "content-type": "application/x-ndjson" },
-    });
-    const remaining = new Set(["req-0", "req-1", "req-2", "req-3"]);
-    const errors: string[] = [];
-    const byCustomId = new Map<string, number[]>();
-
-    await readBatchOutputContent(response, remaining, errors, byCustomId);
-
-    // valid lines should be removed from remaining
-    expect(remaining.has("req-0")).toBe(false);
-    expect(remaining.has("req-1")).toBe(false);
-    // Error line is tracked; applyEmbeddingBatchOutputLine also removes
-    // error custom_ids from remaining (both consumed and errored lines)
-    expect(remaining.has("req-2")).toBe(false);
-    expect(remaining.has("req-3")).toBe(true);
-    // error line should be tracked in errors array
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toContain("req-2");
-  });
-
-  it.runIf(process.platform === "linux")(
-    "cancels the response stream when JSON.parse encounters malformed JSONL",
-    async () => {
-      let wasCanceled = false;
-      const encoder = new TextEncoder();
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          // First line: valid
-          controller.enqueue(
-            encoder.encode(
-              JSON.stringify({
-                custom_id: "req-0",
-                response: { status_code: 200, body: { data: [{ embedding: [0.1] }] } },
-              }) + "\n",
-            ),
-          );
-          // Second line: malformed JSON — this should trigger the stream cancel
-          controller.enqueue(encoder.encode("{not valid json}\n"));
-        },
-        cancel() {
-          wasCanceled = true;
-        },
-      });
-      const response = new Response(stream, {
-        status: 200,
-        headers: { "content-type": "application/x-ndjson" },
-      });
-      const remaining = new Set(["req-0"]);
-      const errors: string[] = [];
-      const byCustomId = new Map<string, number[]>();
-
-      await expect(
-        readBatchOutputContent(response, remaining, errors, byCustomId),
-      ).rejects.toThrow();
-
-      // The stream should have been destroyed/canceled, not left dangling
-      expect(wasCanceled).toBe(true);
+  const result = runBatch({
+    client: {
+      baseUrl,
+      headers: { Authorization: authorization },
+      model: "voyage-3",
+      ssrfPolicy: { allowedHostnames: ["127.0.0.1"] },
     },
-  );
+  });
+  if (kind === "output") {
+    await expect(result).resolves.toEqual(new Map([["req-0", [1, 2]]]));
+  } else {
+    await expect(result).rejects.toThrow(
+      "voyage batch batch-0 completed: provider rejected request",
+    );
+  }
+
+  const paths = ["files", "batches", "batches/batch-0", `files/${kind}-0/content`];
+  expect(received.map(([path]) => path)).toEqual(paths);
+  assert(received[1], "expected batch submission request");
+  expect(received[1][1]).toMatchObject({
+    endpoint: "/v1/embeddings",
+    request_params: { model: "voyage-3", input_type: "document" },
+  });
+});
+
+it("clamps polling and avoids status fetch after expiry", async ({ signal }) => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const fetchMock = stubBatchFetch();
+  const nowSpy = vi.spyOn(performance, "now");
+  const polling = createDeferred<void>();
+  const result = runBatch({
+    pollIntervalMs: 2_000,
+    timeoutMs: 1_000,
+    debug: (message) => {
+      if (message === "memory embeddings: voyage batch created") {
+        nowSpy.mockReturnValueOnce(0).mockReturnValue(500);
+      }
+      if (message.startsWith("voyage batch batch-0 in_progress; waiting ")) {
+        polling.resolve();
+      }
+    },
+  });
+  const rejection = expect(result).rejects.toThrow("voyage batch batch-0 timed out after 1000ms");
+  const settled = Promise.allSettled([result, rejection]);
+  try {
+    await withinTest(
+      awaitGateBeforeSettlement(polling.promise, result, "Voyage batch settled before polling"),
+      signal,
+    );
+    nowSpy.mockReturnValue(1_000);
+    await vi.advanceTimersByTimeAsync(500);
+    await withinTest(rejection, signal);
+    expect(fetchMock.mock.calls.some(([url]) => requestUrl(url).endsWith("/batches/batch-0"))).toBe(
+      false,
+    );
+  } finally {
+    nowSpy.mockReturnValue(1_000);
+    try {
+      await vi.runOnlyPendingTimersAsync();
+    } finally {
+      await settled;
+    }
+  }
 });

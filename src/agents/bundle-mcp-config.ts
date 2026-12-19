@@ -1,23 +1,24 @@
-/**
- * Merges bundled plugin MCP servers with user-configured MCP servers for agent
- * runtimes.
- */
-import { normalizeConfiguredMcpServers } from "../config/mcp-config-normalize.js";
+import fs from "node:fs/promises";
+import type { SessionToolOverrides } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import {
-  loadEnabledBundleMcpConfig,
-  type BundleMcpConfig,
-  type BundleMcpDiagnostic,
-  type BundleMcpServerConfig,
-} from "../plugins/bundle-mcp.js";
+import { formatErrorMessage } from "../infra/errors.js";
+import { loadEnabledBundleMcpConfig } from "../plugins/bundle-mcp.js";
+import type {
+  BundleMcpConfig,
+  BundleMcpDataDirOwnership,
+  BundleMcpDiagnostic,
+  BundleMcpServerConfig,
+  EnabledBundleMcpConfigResult,
+} from "../plugins/bundle-mcp.types.js";
 import type { PluginManifestRegistry } from "../plugins/manifest-registry.js";
+import { partitionMcpServersByConnectionScope } from "./mcp-connection-resolver.js";
 
 type MergedBundleMcpConfig = {
   config: BundleMcpConfig;
   diagnostics: BundleMcpDiagnostic[];
+  pluginIdsByServer?: Record<string, string>;
+  prepareDataDirsByServer: Record<string, BundleMcpDataDirOwnership>;
 };
-
-type BundleMcpServerMapper = (server: BundleMcpServerConfig, name: string) => BundleMcpServerConfig;
 
 const OPENCLAW_TRANSPORT_TO_CLI_BUNDLE_TYPE: Record<string, string> = {
   "streamable-http": "http",
@@ -26,69 +27,103 @@ const OPENCLAW_TRANSPORT_TO_CLI_BUNDLE_TYPE: Record<string, string> = {
   stdio: "stdio",
 };
 
-/**
- * User config stores OpenClaw MCP transport names, while CLI backends such as
- * Claude Code and Gemini expect a downstream `type` field. Keep this adapter
- * out of the generic merge path because embedded OpenClaw still consumes the raw
- * OpenClaw `transport` shape directly.
- */
+export function loadStaticBundleMcpConfig(
+  params: Parameters<typeof loadMergedBundleMcpConfig>[0],
+): MergedBundleMcpConfig & { requesterScopedServerNames: string[] } {
+  const loaded = loadMergedBundleMcpConfig(params);
+  const { staticServers, requesterScopedServerNames } = partitionMcpServersByConnectionScope(
+    loaded.config.mcpServers,
+  );
+  return {
+    ...loaded,
+    config: { mcpServers: staticServers },
+    prepareDataDirsByServer: Object.fromEntries(
+      Object.entries(loaded.prepareDataDirsByServer).filter(([name]) =>
+        Object.hasOwn(staticServers, name),
+      ),
+    ),
+    requesterScopedServerNames,
+  };
+}
+
+export async function prepareOwnedBundleMcpDataDirs(params: {
+  config: BundleMcpConfig;
+  prepareDataDirsByServer: Record<string, BundleMcpDataDirOwnership>;
+}) {
+  const mcpServers = { ...params.config.mcpServers };
+  const diagnostics: BundleMcpDiagnostic[] = [];
+  for (const [serverName, ownership] of Object.entries(params.prepareDataDirsByServer)) {
+    if (!Object.hasOwn(mcpServers, serverName)) {
+      continue;
+    }
+    try {
+      await fs.mkdir(ownership.dataDir, { recursive: true });
+    } catch (error) {
+      delete mcpServers[serverName];
+      diagnostics.push({
+        pluginId: ownership.pluginId,
+        message: `unable to prepare PLUGIN_DATA directory "${ownership.dataDir}" for MCP server "${serverName}": ${formatErrorMessage(error)}`,
+      });
+    }
+  }
+  return { config: { mcpServers }, diagnostics };
+}
+
 export function toCliBundleMcpServerConfig(server: BundleMcpServerConfig): BundleMcpServerConfig {
-  const next = { ...server } as Record<string, unknown>;
+  const next = { ...server };
   const rawTransport = next.transport;
   delete next.transport;
-  if (typeof next.type === "string") {
-    return next as BundleMcpServerConfig;
-  }
   if (typeof rawTransport === "string") {
     const mapped = OPENCLAW_TRANSPORT_TO_CLI_BUNDLE_TYPE[rawTransport];
     if (mapped) {
       next.type = mapped;
     }
   }
-  return next as BundleMcpServerConfig;
+  return next;
 }
 
-/** Loads enabled bundled MCP servers and overlays user config by server name. */
 export function loadMergedBundleMcpConfig(params: {
   workspaceDir: string;
   cfg?: OpenClawConfig;
   manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
-  mapConfiguredServer?: BundleMcpServerMapper;
+  toolOverrides?: Pick<SessionToolOverrides, "mcpServers">;
 }): MergedBundleMcpConfig {
   const bundleMcp = loadEnabledBundleMcpConfig({
     workspaceDir: params.workspaceDir,
     cfg: params.cfg,
     manifestRegistry: params.manifestRegistry,
   });
-  const configuredMcp = normalizeConfiguredMcpServers(params.cfg?.mcp?.servers);
-  const disabledConfiguredNames = new Set(
-    Object.entries(configuredMcp)
-      .filter(([, server]) => server.enabled === false)
-      .map(([name]) => name),
+  return mergeConfiguredBundleMcpServers(bundleMcp, params);
+}
+
+export function mergeConfiguredBundleMcpServers(
+  bundleMcp: EnabledBundleMcpConfigResult,
+  params: {
+    cfg?: OpenClawConfig;
+    toolOverrides?: Pick<SessionToolOverrides, "mcpServers">;
+  },
+): MergedBundleMcpConfig {
+  const configuredMcp = params.cfg?.mcp?.servers ?? {};
+  const serverOverrides = params.toolOverrides?.mcpServers;
+  const mcpServers = Object.fromEntries(
+    Object.entries({ ...bundleMcp.config.mcpServers, ...configuredMcp }).filter(([name]) => {
+      const override =
+        serverOverrides && Object.hasOwn(serverOverrides, name) ? serverOverrides[name] : undefined;
+      return override !== false && (override === true || configuredMcp[name]?.enabled !== false);
+    }),
   );
-  const enabledConfiguredMcp = Object.fromEntries(
-    Object.entries(configuredMcp).filter(([, server]) => server.enabled !== false),
+  const isUnshadowedBundleServer = ([name]: [string, unknown]) =>
+    Object.hasOwn(mcpServers, name) && !Object.hasOwn(configuredMcp, name);
+  const prepareDataDirsByServer = Object.fromEntries(
+    Object.entries(bundleMcp.prepareDataDirsByServer ?? {}).filter(isUnshadowedBundleServer),
   );
-  const enabledBundleMcp = Object.fromEntries(
-    Object.entries(bundleMcp.config.mcpServers).filter(
-      ([name]) => !disabledConfiguredNames.has(name),
-    ),
-  );
-  const mapConfiguredServer = params.mapConfiguredServer ?? ((server) => server);
 
   return {
-    config: {
-      // OpenClaw config is the owner-managed layer, so it overrides bundle defaults.
-      mcpServers: {
-        ...enabledBundleMcp,
-        ...Object.fromEntries(
-          Object.entries(enabledConfiguredMcp).map(([name, server]) => [
-            name,
-            mapConfiguredServer(server as BundleMcpServerConfig, name),
-          ]),
-        ),
-      } satisfies BundleMcpConfig["mcpServers"],
-    },
+    config: { mcpServers },
     diagnostics: bundleMcp.diagnostics,
+    pluginIdsByServer: Object.fromEntries(
+      Object.entries(bundleMcp.pluginIdsByServer).filter(isUnshadowedBundleServer),
+    ),
+    prepareDataDirsByServer,
   };
 }

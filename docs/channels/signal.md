@@ -14,14 +14,6 @@ Signal is a downloadable channel plugin (`@openclaw/signal`). The gateway talks 
 - Running the bot on **your personal Signal account** makes it ignore your own messages (loop protection).
 - For "I text the bot and it replies," use a **separate bot number**.
 
-## Install
-
-```bash
-openclaw plugins install @openclaw/signal
-```
-
-Bare plugin specs try ClawHub first, then npm fallback. Force a source with `openclaw plugins install clawhub:@openclaw/signal` or `npm:@openclaw/signal`. `plugins install` registers and enables the plugin; no separate `enable` step is needed. See [Plugins](/tools/plugin) for general install rules.
-
 ## Quick setup
 
 <Steps>
@@ -32,12 +24,16 @@ Bare plugin specs try ClawHub first, then npm fallback. Force a source with `ope
     ```bash
     openclaw plugins install @openclaw/signal
     ```
+    This installs from ClawHub and enables the plugin. Use `npm:@openclaw/signal` to install from npm. See [Plugins](/tools/plugin).
   </Step>
   <Step title="Run the guided setup">
     ```bash
     openclaw channels add
     ```
-    The wizard detects whether `signal-cli` is on `PATH` and, when missing, offers to install it: downloads the official native GraalVM build on Linux x86-64, or installs via Homebrew on macOS and other architectures. It then prompts for the bot number and `signal-cli` path.
+    When `signal-cli` is not on `PATH`, the wizard offers to install it: the native GraalVM build on Linux x86-64, Homebrew on macOS and other architectures. It then prompts for the bot number and `signal-cli` path.
+
+    For non-interactive setup, `openclaw channels add --channel signal` accepts `--signal-number <e164>`, plus `--http-host <host>` and `--http-port <port>` for the daemon endpoint (default `127.0.0.1:8080`).
+
   </Step>
   <Step title="Link or register the account">
     - **QR link (fastest):** `signal-cli link -n "OpenClaw"`, then scan with Signal. See [Path A](#setup-path-a-link-existing-signal-account-qr).
@@ -46,7 +42,7 @@ Bare plugin specs try ClawHub first, then npm fallback. Force a source with `ope
   </Step>
   <Step title="Verify and pair">
     ```bash
-    openclaw gateway call channels.status --params '{"probe":true}'
+    openclaw channels status --probe
     ```
     Send a first DM and approve pairing: `openclaw pairing approve signal <CODE>`.
   </Step>
@@ -60,7 +56,10 @@ Minimal config:
     signal: {
       enabled: true,
       account: "+15551234567",
-      cliPath: "signal-cli",
+      transport: {
+        kind: "managed-native",
+        cliPath: "signal-cli",
+      },
       dmPolicy: "pairing",
       allowFrom: ["+15557654321"],
     },
@@ -68,33 +67,27 @@ Minimal config:
 }
 ```
 
-| Field        | Description                                       |
-| ------------ | ------------------------------------------------- |
-| `account`    | Bot phone number in E.164 format (`+15551234567`) |
-| `cliPath`    | Path to `signal-cli` (`signal-cli` if on `PATH`)  |
-| `configPath` | signal-cli config dir passed as `--config`        |
-| `dmPolicy`   | DM access policy (`pairing` recommended)          |
-| `allowFrom`  | Phone numbers or `uuid:<id>` values allowed to DM |
+Multi-account: use `channels.signal.accounts` with per-account config and optional `name`. Each named account owns its `transport` and does not inherit the top-level one; the top-level transport belongs only to the implicit `default` account. Shared keys follow the [shared account schema](/gateway/config-channels/shared-policies#multi-account-all-channels).
 
-Multi-account support: use `channels.signal.accounts` with per-account config and optional `name`. See [Multi-account channels](/gateway/config-channels#multi-account-all-channels) for the shared pattern.
+Account keys use the normalized IDs shown by status (`Work Phone` runs as `work-phone`). If several keys normalize to the same ID, the exact key wins and Doctor reports the collision. Deletion refuses to remove an account when another stored key would then select a different identity, and names both keys. Legacy aliases without their own number keep their inherited behavior; Doctor cleans up unambiguous keys but refuses a rename that would activate previously ignored settings.
 
 ## What it is
 
-- Deterministic routing: replies always go back to Signal.
-- DMs share the agent's main session; groups are isolated (`agent:<agentId>:signal:group:<groupId>`).
-- By default, Signal may write config updates triggered by `/config set|unset` (requires `commands.config: true`). Disable with `channels.signal.configWrites: false`.
+- Replies always go back to Signal.
+- DMs share the agent's main session; with default `session.groupScope: "per-group"`, groups are isolated (`agent:<agentId>:signal:group:<groupId>`).
+- Signal can write config updates from `/config set|unset` (requires `commands.config: true`). Disable with `channels.signal.configWrites: false`.
 
 ## Setup path A: link existing Signal account (QR)
 
-1. Install `signal-cli` (JVM or native build), or let `openclaw channels add` install it for you.
+1. Install `signal-cli` (JVM or native build), or let `openclaw channels add` install it.
 2. Link a bot account: `signal-cli link -n "OpenClaw"`, then scan the QR in Signal.
 3. Configure Signal and start the gateway.
 
 ## Setup path B: register dedicated bot number (SMS, Linux)
 
-Use this for a dedicated bot number instead of linking an existing Signal app account. The flow below is tested on Ubuntu 24.
+Use this for a dedicated bot number instead of linking an existing Signal app account. Tested on Ubuntu 24.
 
-1. Get a number that can receive SMS (or voice verification for landlines). A dedicated bot number avoids account/session conflicts.
+1. Get a number that can receive SMS (or voice verification for landlines).
 2. Install `signal-cli` on the gateway host:
 
 ```bash
@@ -105,7 +98,7 @@ sudo ln -sf /opt/signal-cli /usr/local/bin/
 signal-cli --version
 ```
 
-If you use the JVM build (`signal-cli-${VERSION}.tar.gz`), install a JRE first. Keep `signal-cli` updated; upstream notes old releases can break as Signal server APIs change.
+The JVM build (`signal-cli-${VERSION}.tar.gz`) needs a JRE. Keep `signal-cli` updated; old releases can break as Signal server APIs change.
 
 3. Register and verify the number:
 
@@ -113,71 +106,89 @@ If you use the JVM build (`signal-cli-${VERSION}.tar.gz`), install a JRE first. 
 signal-cli -a +<BOT_PHONE_NUMBER> register
 ```
 
-If captcha is required (browser access is needed to complete this step):
+If captcha is required (needs a browser):
 
-1. Open `https://signalcaptchas.org/registration/generate.html`.
-2. Complete the captcha, copy the `signalcaptcha://...` link target from "Open Signal".
-3. Run from the same external IP as the browser session when possible (captcha tokens expire quickly).
-4. Register and verify immediately:
+- Open `https://signalcaptchas.org/registration/generate.html`.
+- Complete the captcha and copy the `signalcaptcha://...` link target from "Open Signal".
+- Run from the same external IP as the browser session when possible; captcha tokens expire quickly.
+- Register and verify immediately:
 
 ```bash
 signal-cli -a +<BOT_PHONE_NUMBER> register --captcha '<SIGNALCAPTCHA_URL>'
 signal-cli -a +<BOT_PHONE_NUMBER> verify <VERIFICATION_CODE>
 ```
 
-4. Configure OpenClaw, restart the gateway, verify the channel:
+4. Configure OpenClaw and verify. Config changes follow [hot reload](/gateway/configuration/hot-reload); restart the Gateway if you changed the service's `PATH` to find `signal-cli`.
 
 ```bash
-# If you run the gateway as a user systemd service:
-systemctl --user restart openclaw-gateway.service
-
-# Then verify:
 openclaw doctor
 openclaw channels status --probe
 ```
 
-5. Pair your DM sender:
-   - Send any message to the bot number.
-   - Approve on the server: `openclaw pairing approve signal <PAIRING_CODE>`.
-   - Save the bot number as a contact on your phone to avoid "Unknown contact".
+5. Pair your DM sender: message the bot number, then run `openclaw pairing approve signal <PAIRING_CODE>`. Save the bot number as a contact on your phone to avoid "Unknown contact".
 
 <Warning>
 Registering a phone number account with `signal-cli` can de-authenticate the main Signal app session for that number. Prefer a dedicated bot number, or use QR link mode to keep your existing phone app setup.
 </Warning>
 
-Upstream references:
+Upstream references: `https://github.com/AsamK/signal-cli` (README), `https://github.com/AsamK/signal-cli/wiki/Registration-with-captcha` (captcha), `https://github.com/AsamK/signal-cli/wiki/Linking-other-devices-(Provisioning)` (linking).
 
-- `signal-cli` README: `https://github.com/AsamK/signal-cli`
-- Captcha flow: `https://github.com/AsamK/signal-cli/wiki/Registration-with-captcha`
-- Linking flow: `https://github.com/AsamK/signal-cli/wiki/Linking-other-devices-(Provisioning)`
-
-## External daemon mode (httpUrl)
+## External native daemon mode
 
 To manage `signal-cli` yourself (slow JVM cold starts, container init, shared CPUs), run the daemon separately and point OpenClaw at it:
+
+```bash
+openclaw channels add --channel signal --signal-number +15551234567 \
+  --http-url http://127.0.0.1:8080 --signal-transport external-native
+```
 
 ```json5
 {
   channels: {
     signal: {
-      httpUrl: "http://127.0.0.1:8080",
-      autoStart: false,
+      transport: {
+        kind: "external-native",
+        url: "http://127.0.0.1:8080",
+      },
     },
   },
 }
 ```
 
-This skips auto-spawn and OpenClaw's startup wait. For slow auto-spawned starts, set `channels.signal.startupTimeoutMs`.
+This skips auto-spawn and the startup wait. For a slow managed daemon, set `channels.signal.transport.startupTimeoutMs` instead.
+
+## Managed daemon environment
+
+A managed `signal-cli` daemon inherits only these Gateway environment variables: `PATH`, `HOME`, user, locale (`LANG`, `LC_*`), `TZ`, temp directories, `XDG_*`, Java launcher inputs (`JAVA_HOME`, `JAVA_OPTS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `SIGNAL_CLI_OPTS`), `SIGNAL_CLI_CONFIG`, `SIGNAL_CLI_USER_AGENT`, native library paths (`LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`), and common Windows system variables. Provider keys, Gateway tokens and other secrets do not reach it.
+
+Proxy and trust-store variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY` in either case, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`) are not inherited. When any is set, the Gateway logs a one-time warning naming them (never values) and `openclaw doctor` reports the same.
+
+`signal-cli` runs on the JVM, which reads proxy and trust-store settings from Java system properties. Pick one:
+
+- Pass Java properties through `JAVA_TOOL_OPTIONS`:
+
+  ```bash
+  JAVA_TOOL_OPTIONS="-Dhttps.proxyHost=proxy.example -Dhttps.proxyPort=3128 -Dhttp.nonProxyHosts=localhost|127.0.0.1"
+  ```
+
+  For a private CA, add `-Djavax.net.ssl.trustStore=/path/to/truststore.p12 -Djavax.net.ssl.trustStoreType=PKCS12`.
+
+- Point `channels.signal.transport.cliPath` at a wrapper script that sets what it needs, then runs `signal-cli "$@"`.
+- Run the daemon yourself and use [external native daemon mode](#external-native-daemon-mode).
 
 ## Container mode (bbernhard/signal-cli-rest-api)
 
-Instead of running `signal-cli` natively, use the [bbernhard/signal-cli-rest-api](https://github.com/bbernhard/signal-cli-rest-api) Docker container, which wraps `signal-cli` behind a REST + WebSocket interface.
+Use the [bbernhard/signal-cli-rest-api](https://github.com/bbernhard/signal-cli-rest-api) Docker container instead of a native `signal-cli`:
+
+```bash
+openclaw channels add --channel signal --signal-number +15551234567 \
+  --http-url http://signal-cli:8080 --signal-transport container
+```
 
 Requirements:
 
-- The container **must** run with `MODE=json-rpc` for real-time message receiving.
+- The container **must** run with `MODE=json-rpc`. With `MODE=normal`, `/v1/about` looks healthy but `/v1/receive/{account}` will not upgrade to WebSocket, so the receive check fails.
 - Register or link your Signal account inside the container before connecting OpenClaw.
-
-Example `docker-compose.yml` service:
 
 ```yaml
 signal-cli:
@@ -190,97 +201,139 @@ signal-cli:
     - signal-cli-data:/home/.local/share/signal-cli
 ```
 
-OpenClaw config:
-
 ```json5
 {
   channels: {
     signal: {
       enabled: true,
       account: "+15551234567",
-      httpUrl: "http://signal-cli:8080",
-      autoStart: false,
-      apiMode: "container", // or "auto" to detect automatically
+      transport: {
+        kind: "container",
+        url: "http://signal-cli:8080",
+      },
     },
   },
 }
 ```
 
-`apiMode` controls which protocol OpenClaw uses:
+`transport.kind` selects the protocol and process lifecycle:
 
-| Value         | Behavior                                                                             |
-| ------------- | ------------------------------------------------------------------------------------ |
-| `"auto"`      | (Default) Probes both transports; streaming validates container WebSocket receive    |
-| `"native"`    | Force native signal-cli (JSON-RPC at `/api/v1/rpc`, SSE at `/api/v1/events`)         |
-| `"container"` | Force bbernhard container (REST at `/v2/send`, WebSocket at `/v1/receive/{account}`) |
+| Value               | Behavior                                                                                                                                                     |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `"managed-native"`  | Start native signal-cli and use JSON-RPC at `/api/v1/rpc` plus SSE at `/api/v1/events`; `url` may select a connection endpoint distinct from the daemon bind |
+| `"external-native"` | Connect to an already-running native signal-cli daemon                                                                                                       |
+| `"container"`       | Connect to bbernhard REST at `/v2/send` and WebSocket at `/v1/receive/{account}`                                                                             |
 
-When `apiMode` is `"auto"`, OpenClaw caches the detected mode for 30 seconds per daemon URL to avoid repeated probes (native wins when both transports are healthy). Container receive is only selected for streaming after `/v1/receive/{account}` upgrades to WebSocket, which requires `MODE=json-rpc`.
+Setup and `openclaw doctor --fix` may probe an existing endpoint once to identify its kind. Runtime does not auto-detect or switch protocols.
 
-Container mode supports the same Signal operations as native mode where the container exposes matching APIs: sends, receives, attachments, typing indicators, read/viewed receipts, reactions, groups, and styled text. OpenClaw translates native Signal RPC calls into the container's REST payloads, including `group.{base64(internal_id)}` group IDs and `text_mode: "styled"` for formatted text.
+Container mode supports sends, receives, attachments, typing indicators, read/viewed receipts, reactions, groups, and styled text where the container exposes matching APIs. Attachment downloads honor the same media byte limits as native mode. If the container stops answering WebSocket pings, OpenClaw reconnects; a quiet account alone never triggers a reconnect.
 
-Operational notes:
+## Opt-in private UNIX socket
 
-- Use `autoStart: false` with container mode; OpenClaw should not spawn a native daemon when `apiMode: "container"` is selected.
-- Use `MODE=json-rpc` for receiving. `MODE=normal` can make `/v1/about` look healthy, but `/v1/receive/{account}` will not WebSocket-upgrade, so OpenClaw will not select container receive streaming in `auto` mode.
-- Set `apiMode: "container"` when `httpUrl` points at the bbernhard REST API, `"native"` when it points at native `signal-cli` JSON-RPC/SSE, and `"auto"` when the deployment may vary.
-- Container attachment downloads honor the same media byte limits as native mode. Oversized responses are rejected before being fully buffered when the server sends `Content-Length`, and while streaming otherwise.
+On POSIX systems, a managed native daemon can listen on a UNIX socket instead of HTTP, so other OS users on a shared host cannot control it. Set `transport.socketPath` to an absolute path (at most 103 UTF-8 bytes, no `.` or `..` segments):
+
+```json5
+{
+  channels: {
+    signal: {
+      enabled: true,
+      account: "+15555550123",
+      transport: {
+        kind: "managed-native",
+        socketPath: "/home/user/.local/state/signal-private/daemon.sock",
+      },
+    },
+  },
+}
+```
+
+Rules:
+
+- The socket's directory must belong to the Gateway OS user with mode `0700`. OpenClaw creates it if missing (when the parent exists) but does not repair permissions on existing directories.
+- Symlink paths are rejected. On macOS, access-granting ACL entries for non-owners (including inheritable ones) are rejected. On Linux, ACLs are not inspected; choose a parent hierarchy without access-granting ACLs.
+- Use a distinct socket path per account. Windows is not supported.
+- `socketPath` requires `kind: "managed-native"` and cannot be combined with `url`, `httpHost`, or `httpPort`. Omit `receiveMode` or set it to `"manual"`.
+- Socket connection or permission failures stop the transport; there is no HTTP fallback.
+
+Without this opt-in, a loopback HTTP bind does not stop another local OS user from reaching the unauthenticated daemon. The socket separates OS users, not processes running as the same user or administrators. Signal pairing and allowlists remain separate message-access controls.
 
 ## Access control (DMs + groups)
 
 DMs:
 
-- Default: `channels.signal.dmPolicy = "pairing"`.
-- Unknown senders get a pairing code; messages are ignored until approved (codes expire after 1 hour).
-- Approve via `openclaw pairing list signal` and `openclaw pairing approve signal <CODE>`.
-- Pairing is the default token exchange for Signal DMs. Details: [Pairing](/channels/pairing)
+- Default `channels.signal.dmPolicy = "pairing"`: unknown senders get a pairing code (expires after 1 hour) and are ignored until approved with `openclaw pairing list signal` / `openclaw pairing approve signal <CODE>`. See [Pairing](/channels/pairing).
 - UUID-only senders (from `sourceUuid`) are stored as `uuid:<id>` in `channels.signal.allowFrom`.
 
-Groups:
+Groups (shared behavior: [Groups](/channels/groups)):
 
-- `channels.signal.groupPolicy = open | allowlist | disabled`.
-- `channels.signal.groupAllowFrom` controls which groups or senders can trigger group replies when `allowlist` is set; entries can be Signal group IDs (raw, `group:<id>`, or `signal:group:<id>`), sender phone numbers, `uuid:<id>` values, or `*`.
-- `channels.signal.groups["<group-id>" | "*"]` can override group behavior with `requireMention`, `tools`, and `toolsBySender`.
-- Use `channels.signal.accounts.<id>.groups` for per-account overrides in multi-account setups.
-- Allowlisting a group through `groupAllowFrom` does not disable mention gating by itself. A specifically configured `channels.signal.groups["<group-id>"]` entry processes every group message unless `requireMention: true` is explicitly set.
-- Runtime note: if `channels.signal` is completely missing, runtime falls back to `groupPolicy="allowlist"` for group checks (even if `channels.defaults.groupPolicy` is set).
+- `channels.signal.groupPolicy = open | allowlist | disabled`. If `channels.signal` is missing entirely, group checks use `allowlist` even when `channels.defaults.groupPolicy` is set.
+- `channels.signal.groupAllowFrom` entries can be Signal group IDs (raw, `group:<id>`, or `signal:group:<id>`), sender phone numbers, `uuid:<id>` values, or `*`.
+- `channels.signal.groups["<group-id>" | "*"]` overrides `requireMention`, `tools`, `toolsBySender`, `ingest`, and `includeOtherMembersHistoryImages`.
+- A populated `channels.signal.accounts.<id>.groups` map replaces the channel-level `groups` map for that account (no merge, so a channel-level wildcard does not carry over). An empty account map still inherits the channel map.
+- Allowlisting a group through `groupAllowFrom` does not disable mention gating. A configured `groups["<group-id>"]` entry processes every message unless `requireMention=true`.
+- With `requireMention=true`, native @mentions match the bot account phone or `accountUuid`. Plain-text matching uses `agents.entries.*.groupChat.mentionPatterns`, then `messages.groupChat.mentionPatterns`, then patterns derived from the agent's `identity.name` and `identity.emoji`. An explicit `mentionPatterns: []` disables the text fallback but not native @mentions.
+- Quote-only replies stay quiet in mention-gated groups. Set `channels.signal.implicitMentions.quotedBot: true` (or `channels.signal.accounts.<id>.implicitMentions.quotedBot`) to count an allowed sender's native reply to an OpenClaw message as a mention. OpenClaw must have a record of sending the quoted message from that account in that group; otherwise use an explicit @mention. `channels.defaults.implicitMentions.quotedBot: false` disables this for all Signal accounts.
+- A message skipped by mention gating never starts a turn. It is kept in pending history only when `historyLimit` > 0. Set `ingest: true` on the group entry to also publish it to the `message:received` hook. A group without `ingest` falls back to the `"*"` entry, so an explicit `false` overrides a wildcard `true`. History and hook delivery are independent.
+
+Mention-gated group with bounded context:
+
+```json5
+{
+  channels: {
+    signal: {
+      account: "+15551234567",
+      accountUuid: "bot-signal-uuid",
+      groupPolicy: "allowlist",
+      groupAllowFrom: ["group:<signal-group-id>"],
+      historyLimit: 8,
+      groups: {
+        "<signal-group-id>": { requireMention: true },
+      },
+    },
+  },
+  messages: {
+    groupChat: {
+      mentionPatterns: ["\\bopenclaw\\b"],
+    },
+  },
+}
+```
+
+Unaddressed messages stay in the pending history window. A later mention (native, text, or opted-in quote reply) can include recent photos from that sender, and a mention that replies to a photo can include that photo.
+
+To include other members' photos in an unquoted mention, set `includeOtherMembersHistoryImages: true` on an exact group entry (the `"*"` entry cannot enable it; named accounts use `channels.signal.accounts.<id>.groups`). Default off.
+
+OpenClaw reads up to four photos per mention, prioritizing the replied-to photo and looking back up to 30 minutes. It applies the account's [context visibility policy](/channels/groups#context-visibility-and-allowlists), `ignoreAttachments`, and the media size limit. View-once and disappearing images are excluded; unretrievable attachments stay as placeholders.
 
 ## How it works (behavior)
 
-- Native mode: `signal-cli` runs as a daemon; the gateway reads events via SSE.
-- Container mode: the gateway sends via REST API and receives via WebSocket.
-- Inbound messages are normalized into the shared channel envelope.
-- Replies always route back to the same number or group.
+- Native mode: `signal-cli` runs as a daemon and the gateway reads events via SSE. Container mode: the gateway sends via REST and receives via WebSocket.
+- Replies route back to the same number or group and include native Signal quote metadata when the backend accepts it; otherwise they send as normal messages.
+- Configure quoting with `channels.signal.replyToMode = off | first | all | batched` or `channels.signal.replyToModeByChatType.direct/group`. Account-level values take precedence.
+- Canceling a delivery stops later send attempts. A message already submitted to Signal is not recalled.
 
 ## Media + limits
 
-- Outbound text is chunked to `channels.signal.textChunkLimit` (default 4000).
-- Optional newline chunking: set `channels.signal.chunkMode="newline"` to split on blank lines (paragraph boundaries) before length chunking.
-- Attachments are supported (base64 fetched from `signal-cli`).
-- Voice-note attachments use the `signal-cli` filename as a MIME fallback when `contentType` is missing, so audio transcription can still classify AAC voice memos.
-- Default media cap: `channels.signal.mediaMaxMb` (default 8).
-- Use `channels.signal.ignoreAttachments` to skip downloading media.
-- Group history context uses `channels.signal.historyLimit` (or `channels.signal.accounts.*.historyLimit`), falling back to `messages.groupChat.historyLimit`. Set `0` to disable (default 50).
+- Outbound text is chunked to `channels.signal.textChunkLimit` (default 4000). Set `channels.signal.streaming.chunkMode="newline"` to split on blank lines first.
+- Attachments are supported. Voice notes without `contentType` use the `signal-cli` filename as MIME fallback, so AAC voice memos still transcribe.
+- Media cap: `channels.signal.mediaMaxMb` (default 8). `channels.signal.ignoreAttachments` skips media downloads.
+- Group history: `channels.signal.historyLimit` (or `channels.signal.accounts.*.historyLimit`), falling back to `messages.groupChat.historyLimit` (default 50). `0` disables.
 
 ## Typing + read receipts
 
-- **Typing indicators**: OpenClaw sends typing signals via `signal-cli sendTyping` and refreshes them while a reply is running.
-- **Read receipts**: when `channels.signal.sendReadReceipts` is true, OpenClaw forwards read receipts for allowed DMs.
-- `signal-cli` does not expose read receipts for groups.
+- Typing indicators are sent via `signal-cli sendTyping` and refreshed while a reply runs.
+- With `channels.signal.sendReadReceipts: true`, OpenClaw forwards read receipts for allowed DMs. `signal-cli` does not expose read receipts for groups.
 
 ## Lifecycle status reactions
 
-Set `messages.statusReactions.enabled: true` to let Signal show the shared queued/thinking/tool/compaction/done/error reaction lifecycle on inbound turns. Signal uses the inbound message timestamp as the reaction target; group reactions are sent with the Signal group ID plus the original sender as the target author.
-
-Status reactions also require an ack reaction and a matching `messages.ackReactionScope` (`direct`, `group-all`, `group-mentions`, or `all`). Set `channels.signal.reactionLevel: "off"` to disable Signal status reactions.
-
-`messages.removeAckAfterReply: true` clears the final status reaction after the configured hold time. Otherwise Signal restores the initial ack reaction after the final done/error state.
+Set `messages.statusReactions.enabled: true` to show the shared queued/thinking/tool/compaction/done/error reactions on inbound turns. Group reactions target the original sender. Status reactions also need an ack reaction and a matching `messages.ackReactionScope` (`direct`, `group-all`, `group-mentions`, or `all`). Signal restores the initial ack reaction after done/error. `channels.signal.reactionLevel: "off"` disables them.
 
 ## Reactions (message tool)
 
 Use `message action=react` with `channel=signal`.
 
-- Targets: sender E.164 or UUID (use `uuid:<id>` from pairing output; a bare UUID also works).
-- `messageId` is the Signal timestamp for the message you're reacting to.
+- Targets: sender E.164 or UUID (`uuid:<id>` from pairing output, or a bare UUID).
+- `messageId` is the Signal timestamp of the target message.
 - Group reactions require `targetAuthor` or `targetAuthorUuid`.
 
 ```text
@@ -292,20 +345,24 @@ message action=react channel=signal target=signal:group:<groupId> targetAuthor=u
 Config:
 
 - `channels.signal.actions.reactions`: enable/disable reaction actions (default true).
-- `channels.signal.reactionLevel`: `off | ack | minimal | extensive` (default `minimal`).
-  - `off`/`ack` disables agent reactions (message tool `react` errors).
-  - `minimal`/`extensive` enables agent reactions and sets the guidance level.
-- Per-account overrides: `channels.signal.accounts.<id>.actions.reactions`, `channels.signal.accounts.<id>.reactionLevel`.
+- `channels.signal.reactionLevel`: `off | ack | minimal | extensive` (default `minimal`). `off`/`ack` disables agent reactions (message tool `react` errors); `minimal`/`extensive` enables them and sets the guidance level.
+- Per-account: `channels.signal.accounts.<id>.actions.reactions`, `channels.signal.accounts.<id>.reactionLevel`.
 
 ## Approval reactions
 
-Signal exec and plugin approval prompts use the top-level `approvals.exec` and `approvals.plugin` routing blocks. Signal has no `channels.signal.execApprovals` block.
+Signal exec and plugin approvals use the top-level `approvals.exec` and `approvals.plugin` blocks; there is no `channels.signal.execApprovals`. Use forwarding mode `session` or `both` for native reaction prompts.
 
 - `👍` approves once.
 - `👎` denies.
 - Use `/approve <id> allow-always` when a request offers persistent approval.
 
-Approval reaction resolution requires explicit Signal approvers from `channels.signal.allowFrom`, `channels.signal.defaultTo`, or the matching account-level fields. Direct same-chat exec approval prompts can still suppress the duplicate local `/approve` fallback without explicit approvers; no-approver group approvals keep the local fallback visible.
+Approval replies are handled even while an earlier turn is running; ordinary messages keep their order. Reaction approvals require explicit approvers from `channels.signal.allowFrom`, `channels.signal.defaultTo`, or the matching account fields. Without explicit approvers, direct same-chat exec prompts can still suppress the duplicate local `/approve` fallback; group approvals keep it visible.
+
+<a id="question-reactions" />
+
+## Agent questions
+
+Signal does not expose the [`ask_user`](/tools/ask-user) tool. The agent asks in an ordinary message and you reply in plain text. Numbered reactions do not answer questions.
 
 ## Delivery targets (CLI/cron)
 
@@ -316,7 +373,7 @@ Approval reaction resolution requires explicit Signal approvers from `channels.s
 
 ## Aliases
 
-Configure aliases for stable names on recurring Signal targets. Aliases are OpenClaw-side config only; they do not create or edit Signal contacts.
+Aliases give stable names to recurring targets. They are OpenClaw config only and do not touch Signal contacts.
 
 ```json5
 {
@@ -328,26 +385,6 @@ Configure aliases for stable names on recurring Signal targets. Aliases are Open
         ops: "group:<groupId>",
       },
       defaultTo: "signal:me",
-    },
-  },
-}
-```
-
-Use aliases anywhere Signal delivery targets are accepted:
-
-```bash
-openclaw message send --channel signal --target signal:ops --message "Deployment is complete"
-```
-
-Per-account aliases inherit the top-level aliases and can add or override names:
-
-```json5
-{
-  channels: {
-    signal: {
-      aliases: {
-        me: "+15557654321",
-      },
       accounts: {
         work: {
           aliases: {
@@ -360,98 +397,83 @@ Per-account aliases inherit the top-level aliases and can add or override names:
 }
 ```
 
-`openclaw directory peers list --channel signal` and `openclaw directory groups list --channel signal` list configured aliases. The Signal directory is config-backed; it does not live-query Signal contacts or mutate the Signal account.
+```bash
+openclaw message send --channel signal --target signal:ops --message "Deployment is complete"
+```
+
+Per-account aliases inherit top-level aliases and can add or override names. `openclaw directory peers list --channel signal` and `openclaw directory groups list --channel signal` list configured aliases; the directory is config-backed and does not query Signal.
 
 ## Troubleshooting
 
-Run this ladder first:
+Start with the [command ladder](/channels/troubleshooting#command-ladder) and `openclaw pairing list signal`.
 
-```bash
-openclaw status
-openclaw gateway status
-openclaw logs --follow
-openclaw doctor
-openclaw channels status --probe
-```
-
-Then confirm DM pairing state if needed:
-
-```bash
-openclaw pairing list signal
-```
-
-Common failures:
-
-- Daemon reachable but no replies: verify account/daemon settings (`httpUrl`, `account`) and receive mode.
-- DMs ignored: sender is pending pairing approval.
-- Group messages ignored: group sender/mention gating blocks delivery.
-- Config validation errors after edits: run `openclaw doctor --fix`.
+- Daemon reachable but no replies: verify `account`, `transport.kind`, the transport URL, and receive mode.
+- Event stream repeatedly closes: inspect the daemon or proxy; a healthy idle stream stays open.
 - Signal missing from diagnostics: confirm `channels.signal.enabled: true`.
 
-Extra checks:
-
 ```bash
-openclaw pairing list signal
 pgrep -af signal-cli
-grep -i "signal" "/tmp/openclaw/openclaw-$(date +%Y-%m-%d).log" | tail -20
+openclaw logs --plain --limit 500 | grep -i "signal" | tail -20
 ```
-
-For triage flow: [Channels Troubleshooting](/channels/troubleshooting).
 
 ## Security notes
 
-- `signal-cli` stores account keys locally (typically `~/.local/share/signal-cli/data/`).
-- Back up Signal account state before server migration or rebuild.
-- Keep `channels.signal.dmPolicy: "pairing"` unless you explicitly want broader DM access.
-- SMS verification is only needed for registration or recovery flows, but losing control of the number/account can complicate re-registration.
+- `signal-cli` stores account keys locally (typically `~/.local/share/signal-cli/data/`). Back them up before server migration or rebuild.
+- Keep `channels.signal.dmPolicy: "pairing"` unless you want broader DM access.
+- Losing control of the number can complicate re-registration.
 
 ## Configuration reference (Signal)
 
-Full configuration: [Configuration](/gateway/configuration)
+All keys live under `channels.signal`; most also work per account under `channels.signal.accounts.<id>`. Full configuration: [Configuration](/gateway/configuration).
 
-Provider options:
+| Key                                                           | Type / values                                    | Default          | Description                                                                                         |
+| ------------------------------------------------------------- | ------------------------------------------------ | ---------------- | --------------------------------------------------------------------------------------------------- |
+| `enabled`                                                     | boolean                                          |                  | Enable/disable channel startup                                                                      |
+| `account`                                                     | E.164 string                                     |                  | Bot account phone number                                                                            |
+| `accountUuid`                                                 | string                                           |                  | Bot UUID for native @mention detection and loop protection                                          |
+| `transport`                                                   | object                                           | managed native   | Account-owned transport                                                                             |
+| `transport.kind`                                              | `managed-native \| external-native \| container` |                  | Protocol and lifecycle                                                                              |
+| `transport.url`                                               | URL                                              |                  | Required for `external-native` and `container`; optional for `managed-native` connection endpoint   |
+| `transport.cliPath`                                           | path                                             |                  | Managed-native `signal-cli` path                                                                    |
+| `transport.configPath`                                        | path                                             |                  | Managed-native `signal-cli --config` directory                                                      |
+| `transport.httpHost`, `transport.httpPort`                    | host, port                                       | `127.0.0.1:8080` | Managed-native daemon bind                                                                          |
+| `transport.socketPath`                                        | absolute path                                    |                  | Managed-native [private UNIX socket](#opt-in-private-unix-socket)                                   |
+| `transport.startupTimeoutMs`                                  | ms (1000–120000)                                 | `30000`          | Managed-native startup wait                                                                         |
+| `transport.receiveMode`                                       | `on-start \| manual`                             |                  | Managed-native receive mode                                                                         |
+| `transport.ignoreStories`                                     | boolean                                          |                  | Managed-native story toggle                                                                         |
+| `ignoreAttachments`                                           | boolean                                          |                  | Skip inbound attachment downloads                                                                   |
+| `sendReadReceipts`                                            | boolean                                          |                  | Forward read receipts for allowed DMs                                                               |
+| `dmPolicy`                                                    | `pairing \| allowlist \| open \| disabled`       | `pairing`        | DM access                                                                                           |
+| `allowFrom`                                                   | E.164 or `uuid:<id>`                             |                  | DM allowlist; `open` requires `"*"`. Signal has no usernames                                        |
+| `aliases`                                                     | map                                              |                  | OpenClaw-side target aliases; account aliases merge with top-level                                  |
+| `groupPolicy`                                                 | `open \| allowlist \| disabled`                  | `allowlist`      | Group access                                                                                        |
+| `groupAllowFrom`                                              | group IDs, E.164, `uuid:<id>`                    |                  | Group allowlist                                                                                     |
+| `groups`                                                      | map by group ID or `"*"`                         |                  | `requireMention`, `tools`, `toolsBySender`, `ingest`, `includeOtherMembersHistoryImages` (exact ID) |
+| `implicitMentions.quotedBot`                                  | boolean                                          | `false`          | Count quote replies to the bot as mentions                                                          |
+| `replyToMode`                                                 | `off \| first \| all \| batched`                 | `all`            | Native reply quote mode                                                                             |
+| `replyToModeByChatType.direct`, `replyToModeByChatType.group` | same as `replyToMode`                            |                  | Per-chat-type override                                                                              |
+| `historyLimit`                                                | number                                           | `50`             | Group context messages; `0` disables                                                                |
+| `dmHistoryLimit`                                              | number                                           |                  | DM history in user turns; per user via `dms["<phone_or_uuid>"].historyLimit`                        |
+| `textChunkLimit`                                              | number                                           | `4000`           | Outbound chunk size in characters                                                                   |
+| `markdown.tables`                                             | `off \| bullets \| code`                         | `bullets`        | Table rendering; `block` falls back to `code`                                                       |
+| `streaming.chunkMode`                                         | `length \| newline`                              | `length`         | `newline` splits on blank lines before length chunking                                              |
+| `streaming.block.enabled`, `streaming.block.coalesce`         |                                                  |                  | Shared block streaming controls. See [Streaming](/concepts/streaming)                               |
+| `mediaMaxMb`                                                  | number                                           | `8`              | Inbound/outbound media cap                                                                          |
+| `actions.reactions`                                           | boolean                                          | `true`           | Enable reaction actions                                                                             |
+| `reactionLevel`                                               | `off \| ack \| minimal \| extensive`             | `minimal`        | See [Reactions](#reactions-message-tool)                                                            |
+| `reactionNotifications`                                       | `off \| own \| all \| allowlist`                 | `own`            | When the agent is notified of others' reactions                                                     |
+| `reactionAllowlist`                                           | senders                                          |                  | Senders notified when `reactionNotifications: "allowlist"`                                          |
+| `configWrites`                                                | boolean                                          | `true`           | Allow `/config set\|unset` writes                                                                   |
+| `responsePrefix`                                              | string                                           |                  | Reply prefix (also per account)                                                                     |
 
-- `channels.signal.enabled`: enable/disable channel startup.
-- `channels.signal.apiMode`: `auto | native | container` (default: auto). See [Container mode](#container-mode-bbernhardsignal-cli-rest-api).
-- `channels.signal.account`: E.164 for the bot account.
-- `channels.signal.cliPath`: path to `signal-cli`.
-- `channels.signal.configPath`: optional `signal-cli --config` directory.
-- `channels.signal.httpUrl`: full daemon URL (overrides host/port).
-- `channels.signal.httpHost`, `channels.signal.httpPort`: daemon bind (default `127.0.0.1:8080`).
-- `channels.signal.autoStart`: auto-spawn daemon (default true if `httpUrl` unset).
-- `channels.signal.startupTimeoutMs`: startup wait timeout in ms (min 1000, cap 120000; default 30000).
-- `channels.signal.receiveMode`: `on-start | manual`.
-- `channels.signal.ignoreAttachments`: skip attachment downloads.
-- `channels.signal.ignoreStories`: ignore stories from the daemon.
-- `channels.signal.sendReadReceipts`: forward read receipts.
-- `channels.signal.dmPolicy`: `pairing | allowlist | open | disabled` (default: pairing).
-- `channels.signal.allowFrom`: DM allowlist (E.164 or `uuid:<id>`). `open` requires `"*"`. Signal has no usernames; use phone/UUID IDs.
-- `channels.signal.aliases`: OpenClaw-side aliases for DM or group delivery targets.
-- `channels.signal.groupPolicy`: `open | allowlist | disabled` (default: allowlist).
-- `channels.signal.groupAllowFrom`: group allowlist; accepts Signal group IDs (raw, `group:<id>`, or `signal:group:<id>`), sender E.164 numbers, or `uuid:<id>` values.
-- `channels.signal.groups`: per-group overrides keyed by Signal group ID (or `"*"`). Supported fields: `requireMention`, `tools`, `toolsBySender`.
-- `channels.signal.accounts.<id>.groups`: per-account version of `channels.signal.groups` for multi-account setups.
-- `channels.signal.accounts.<id>.aliases`: per-account aliases, merged with top-level aliases.
-- `channels.signal.historyLimit`: max group messages to include as context (0 disables).
-- `channels.signal.dmHistoryLimit`: DM history limit in user turns. Per-user overrides: `channels.signal.dms["<phone_or_uuid>"].historyLimit`.
-- `channels.signal.textChunkLimit`: outbound chunk size in characters (default 4000).
-- `channels.signal.chunkMode`: `length` (default) or `newline` to split on blank lines (paragraph boundaries) before length chunking.
-- `channels.signal.mediaMaxMb`: inbound/outbound media cap in MB (default 8).
-- `channels.signal.reactionLevel`: `off | ack | minimal | extensive` (default `minimal`). See [Reactions](#reactions-message-tool).
-- `channels.signal.reactionNotifications`: `off | own | all | allowlist` (default `own`) - when the agent is notified of incoming reactions from others.
-- `channels.signal.reactionAllowlist`: senders whose reactions notify the agent when `reactionNotifications: "allowlist"`.
-- `channels.signal.blockStreaming`, `channels.signal.blockStreamingCoalesce`: block-mode streaming controls shared across channels. See [Streaming](/concepts/streaming).
-
-Related global options:
-
-- `agents.list[].groupChat.mentionPatterns` (Signal does not support native mentions).
-- `messages.groupChat.mentionPatterns` (global fallback).
-- `messages.responsePrefix`.
+Related global options: `agents.entries.*.groupChat.mentionPatterns` and `messages.groupChat.mentionPatterns` (plain-text mention fallback).
 
 ## Related
 
 - [Channels Overview](/channels) - all supported channels
 - [Pairing](/channels/pairing) - DM authentication and pairing flow
 - [Groups](/channels/groups) - group chat behavior and mention gating
-- [Channel Routing](/channels/channel-routing) - session routing for messages
+- [Channel routing](/channels/channel-routing) - session routing for messages
+- [Reactions](/tools/reactions) - emoji reaction semantics for the `message` tool
+- [RPC adapters](/reference/rpc) - the signal-cli JSON-RPC-over-HTTP daemon pattern behind this channel
 - [Security](/gateway/security) - access model and hardening

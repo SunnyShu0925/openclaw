@@ -1,8 +1,9 @@
-/** Shared harness for sandbox media staging tests. */
+import fs from "node:fs/promises";
 import { join } from "node:path";
-import { withTempHome as withTempHomeBase } from "openclaw/plugin-sdk/test-env";
+import type { SandboxWorkspaceInfo } from "../agents/sandbox/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import type { MsgContext, TemplateContext } from "./templating.js";
+import { withTempHome as withTempHomeBase } from "../plugin-sdk/test-env.js";
+import type { RuntimeMsgContext as MsgContext, TemplateContext } from "./templating.js";
 
 export async function withSandboxMediaTempHome<T>(
   prefix: string,
@@ -21,9 +22,7 @@ export function createSandboxMediaContexts(mediaPath: string): {
     To: "+2000",
     ChatType: "group",
     Provider: "whatsapp",
-    MediaPath: mediaPath,
-    MediaType: "image/jpeg",
-    MediaUrl: mediaPath,
+    media: [{ path: mediaPath, url: mediaPath, contentType: "image/jpeg" }],
   };
   return { ctx, sessionCtx: { ...ctx } };
 }
@@ -43,4 +42,12 @@ export function createSandboxMediaStageConfig(home: string): OpenClawConfig {
     channels: { whatsapp: { allowFrom: ["*"] } },
     session: { store: join(home, "sessions.json") },
   } as OpenClawConfig;
+}
+
+export async function createSandboxWorkspacePreparation(workspace?: SandboxWorkspaceInfo | null) {
+  if (!workspace) {
+    return null;
+  }
+  await fs.mkdir(workspace.workspaceDir, { recursive: true });
+  return { workspace, assertCurrent() {}, [Symbol.dispose]() {} };
 }

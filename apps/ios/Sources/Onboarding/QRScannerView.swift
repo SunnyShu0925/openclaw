@@ -1,3 +1,4 @@
+import AVFoundation
 import OpenClawKit
 import SwiftUI
 import VisionKit
@@ -5,6 +6,22 @@ import VisionKit
 enum QRScannerResult: Equatable {
     case gatewayLink(GatewayConnectDeepLink)
     case setupCode(String)
+    case espDevice(ESPSetupDiscovery)
+}
+
+enum QRScannerPurpose {
+    case gateway, espDevice
+
+    func parse(_ payload: String) -> QRScannerResult? {
+        switch self {
+        case .gateway:
+            if let link = GatewayConnectDeepLink.fromSetupInput(payload) { return .gatewayLink(link) }
+            if AppleReviewDemoMode.isSetupCode(payload) { return .setupCode(payload) }
+        case .espDevice:
+            if let discovery = ESPSetupDiscovery.parse(payload) { return .espDevice(discovery) }
+        }
+        return nil
+    }
 }
 
 @MainActor
@@ -106,10 +123,83 @@ final class QRScannerResultHandoff {
     }
 }
 
-struct QRScannerView: UIViewControllerRepresentable {
+struct QRScannerView: View {
+    var purpose: QRScannerPurpose = .gateway
     let onResult: (QRScannerResult) -> Void
     let onError: (String) -> Void
     let onDismiss: () -> Void
+
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+
+    var body: some View {
+        ZStack {
+            switch self.cameraAuthorization {
+            case .authorized:
+                QRScannerCameraView(
+                    purpose: self.purpose,
+                    onResult: self.onResult,
+                    onError: self.onError)
+            case .notDetermined:
+                ProgressView {
+                    Text("Requesting camera access…")
+                        .font(OpenClawType.subhead)
+                }
+            case .denied, .restricted:
+                self.cameraAccessUnavailable
+            @unknown default:
+                self.cameraAccessUnavailable
+            }
+        }
+        .task {
+            // VisionKit can report unavailable before permission has ever been requested.
+            guard self.cameraAuthorization == .notDetermined else { return }
+            _ = await AVCaptureDevice.requestAccess(for: .video)
+            guard !Task.isCancelled else { return }
+            self.cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+        }
+        .onChange(of: self.scenePhase) { _, phase in
+            guard phase == .active else { return }
+            self.cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+        }
+        .onDisappear(perform: self.onDismiss)
+    }
+
+    private var cameraAccessUnavailable: some View {
+        ContentUnavailableView {
+            Label {
+                Text("Camera Access Needed")
+                    .font(OpenClawType.headline)
+            } icon: {
+                Image(systemName: "camera")
+            }
+        } description: {
+            Text(self.cameraAuthorization == .restricted
+                ? "Camera access is restricted. Check Screen Time or device-management restrictions."
+                : "Allow camera access for OpenClaw in Settings to scan QR codes.")
+                .font(OpenClawType.subhead)
+        } actions: {
+            if self.cameraAuthorization == .denied {
+                Button {
+                    guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                    self.openURL(url)
+                } label: {
+                    Text("Open Settings")
+                        .font(OpenClawType.body)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(OpenClawBrand.prominentFill)
+                .foregroundStyle(OpenClawBrand.prominentForeground)
+            }
+        }
+    }
+}
+
+private struct QRScannerCameraView: UIViewControllerRepresentable {
+    var purpose: QRScannerPurpose = .gateway
+    let onResult: (QRScannerResult) -> Void
+    let onError: (String) -> Void
 
     func makeUIViewController(context: Context) -> UIViewController {
         guard DataScannerViewController.isSupported else {
@@ -120,37 +210,89 @@ struct QRScannerView: UIViewControllerRepresentable {
             context.coordinator.reportError("Camera scanning is currently unavailable.")
             return UIViewController()
         }
-        let scanner = DataScannerViewController(
-            recognizedDataTypes: [.barcode(symbologies: [.qr])],
-            isHighlightingEnabled: true)
-        scanner.delegate = context.coordinator
-        do {
-            try scanner.startScanning()
-        } catch {
-            context.coordinator.reportError("Could not start QR scanner.")
-        }
-        return scanner
+        return QRScannerContainerViewController(coordinator: context.coordinator)
     }
 
     func updateUIViewController(_: UIViewController, context _: Context) {}
 
-    static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator: Coordinator) {
-        if let scanner = uiViewController as? DataScannerViewController {
-            scanner.stopScanning()
+    static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator _: Coordinator) {
+        if let scanner = uiViewController as? QRScannerContainerViewController {
+            scanner.stopScannerCapture()
         }
-        coordinator.parent.onDismiss()
     }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
+    final class QRScannerContainerViewController: UIViewController {
+        private let coordinator: Coordinator
+        private let scanner: DataScannerViewController
+        private var didStartScanning = false
+
+        init(coordinator: Coordinator) {
+            self.coordinator = coordinator
+            self.scanner = DataScannerViewController(
+                recognizedDataTypes: [.barcode(symbologies: [.qr])],
+                isHighlightingEnabled: true)
+            super.init(nibName: nil, bundle: nil)
+            self.scanner.delegate = coordinator
+        }
+
+        @available(*, unavailable)
+        required init?(coder _: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            self.view.backgroundColor = .systemBackground
+            self.addChild(self.scanner)
+            self.scanner.view.translatesAutoresizingMaskIntoConstraints = false
+            self.view.addSubview(self.scanner.view)
+            NSLayoutConstraint.activate([
+                self.scanner.view.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
+                self.scanner.view.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
+                self.scanner.view.topAnchor.constraint(equalTo: self.view.topAnchor),
+                self.scanner.view.bottomAnchor.constraint(equalTo: self.view.bottomAnchor),
+            ])
+            self.scanner.didMove(toParent: self)
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            // VisionKit owns the camera session; start it only after UIKit has
+            // presented the scanner so sheet teardown cannot race construction.
+            self.startScanningIfNeeded()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            self.stopScannerCapture()
+            super.viewWillDisappear(animated)
+        }
+
+        func stopScannerCapture() {
+            self.scanner.stopScanning()
+            self.didStartScanning = false
+        }
+
+        private func startScanningIfNeeded() {
+            guard !self.didStartScanning else { return }
+            do {
+                try self.scanner.startScanning()
+                self.didStartScanning = true
+            } catch {
+                self.coordinator.reportError("Could not start QR scanner.")
+            }
+        }
+    }
+
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        let parent: QRScannerView
+        let parent: QRScannerCameraView
         private var handled = false
         private var reportedError = false
 
-        init(parent: QRScannerView) {
+        init(parent: QRScannerCameraView) {
             self.parent = parent
         }
 
@@ -173,12 +315,8 @@ struct QRScannerView: UIViewControllerRepresentable {
                       let payload = barcode.payloadStringValue
                 else { continue }
 
-                if let link = GatewayConnectDeepLink.fromSetupInput(payload) {
-                    self.deliver(.gatewayLink(link), scanner: scanner)
-                    return
-                }
-                if AppleReviewDemoMode.isSetupCode(payload) {
-                    self.deliver(.setupCode(payload), scanner: scanner)
+                if let result = self.parent.purpose.parse(payload) {
+                    self.deliver(result, scanner: scanner)
                     return
                 }
             }

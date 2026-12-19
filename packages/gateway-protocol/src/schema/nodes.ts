@@ -1,232 +1,266 @@
-// Gateway Protocol schema module defines protocol validation shapes.
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
+import { NODE_PERMISSION_STATES } from "../node-permissions.js";
+import { NODE_PRESENCE_ALIVE_REASONS } from "../node-presence.js";
+import { closedObject } from "./closed-object.js";
 import { NonEmptyString } from "./primitives.js";
+import { stringLiteralUnion } from "./string-literal-union.js";
+import { hasValidNodeHostResources } from "./validation-invariants.js";
 
-/** Pending node work classes that the gateway may queue for paired devices. */
+export { NODE_PRESENCE_ALIVE_REASONS } from "../node-presence.js";
+
+const NodePluginToolNameSchema = Type.String({
+  minLength: 1,
+  maxLength: 64,
+  pattern: "^[A-Za-z][A-Za-z0-9_-]{0,63}$",
+});
+
+const NodeSkillNameSchema = Type.String({
+  minLength: 1,
+  maxLength: 64,
+  pattern: "^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+});
+
 const NodePendingWorkTypeSchema = Type.String({
   enum: ["status.request", "location.request"],
 });
 
-/** Queue priority accepted when operators enqueue node work. */
 const NodePendingWorkPrioritySchema = Type.String({
   enum: ["normal", "high"],
 });
 
-/** Reasons a node can report itself alive without implying an operator action. */
-export const NodePresenceAliveReasonSchema = Type.String({
-  enum: [
-    "background",
-    "silent_push",
-    "bg_app_refresh",
-    "significant_location",
-    "manual",
-    "connect",
-  ],
+export const NodePresenceAliveReasonSchema = Type.Enum(NODE_PRESENCE_ALIVE_REASONS, {
+  type: "string",
 });
 
-/** Presence heartbeat payload sent by remote nodes to refresh gateway state. */
-export const NodePresenceAlivePayloadSchema = Type.Object(
-  {
-    trigger: NodePresenceAliveReasonSchema,
-    sentAtMs: Type.Optional(Type.Integer({ minimum: 0 })),
-    displayName: Type.Optional(NonEmptyString),
-    version: Type.Optional(NonEmptyString),
-    platform: Type.Optional(NonEmptyString),
-    deviceFamily: Type.Optional(NonEmptyString),
-    modelIdentifier: Type.Optional(NonEmptyString),
-    pushTransport: Type.Optional(NonEmptyString),
-  },
-  { additionalProperties: false },
-);
+export const NodePresenceAlivePayloadSchema = closedObject({
+  trigger: NodePresenceAliveReasonSchema,
+  sentAtMs: Type.Optional(Type.Integer({ minimum: 0 })),
+  displayName: Type.Optional(NonEmptyString),
+  version: Type.Optional(NonEmptyString),
+  platform: Type.Optional(NonEmptyString),
+  deviceFamily: Type.Optional(NonEmptyString),
+  modelIdentifier: Type.Optional(NonEmptyString),
+  pushTransport: Type.Optional(NonEmptyString),
+});
 
-/** Normalized result for node-originated events after gateway dispatch. */
-export const NodeEventResultSchema = Type.Object(
-  {
-    ok: Type.Boolean(),
-    event: NonEmptyString,
-    handled: Type.Boolean(),
-    reason: Type.Optional(NonEmptyString),
-  },
-  { additionalProperties: false },
-);
+export const NodePresenceActivityPayloadSchema = Type.Union([
+  closedObject({
+    idleSeconds: Type.Integer({ minimum: 0, maximum: 2_592_000 }),
+    source: Type.Optional(stringLiteralUnion(["app", "system"])),
+    saturated: Type.Optional(Type.Boolean()),
+  }),
+  closedObject({
+    action: Type.Literal("clear"),
+  }),
+]);
 
-/** Pairing request metadata advertised by a node before trust is granted. */
-export const NodePairRequestParamsSchema = Type.Object(
-  {
-    nodeId: NonEmptyString,
-    displayName: Type.Optional(NonEmptyString),
-    platform: Type.Optional(NonEmptyString),
-    version: Type.Optional(NonEmptyString),
-    coreVersion: Type.Optional(NonEmptyString),
-    uiVersion: Type.Optional(NonEmptyString),
-    deviceFamily: Type.Optional(NonEmptyString),
-    modelIdentifier: Type.Optional(NonEmptyString),
-    caps: Type.Optional(Type.Array(NonEmptyString)),
-    commands: Type.Optional(Type.Array(NonEmptyString)),
-    permissions: Type.Optional(Type.Record(NonEmptyString, Type.Boolean())),
-    remoteIp: Type.Optional(NonEmptyString),
-    silent: Type.Optional(Type.Boolean()),
-  },
-  { additionalProperties: false },
-);
+const NodeLoadAverageSchema = Type.Number({ minimum: 0, maximum: 100_000 });
 
-/** Lists pending node-pairing requests. */
-export const NodePairListParamsSchema = Type.Object({}, { additionalProperties: false });
-
-/** Approves a pending node-pairing request by request id. */
-export const NodePairApproveParamsSchema = Type.Object(
-  { requestId: NonEmptyString },
-  { additionalProperties: false },
-);
-
-/** Rejects a pending node-pairing request by request id. */
-export const NodePairRejectParamsSchema = Type.Object(
-  { requestId: NonEmptyString },
-  { additionalProperties: false },
-);
-
-/** Removes an already paired node from the gateway trust set. */
-export const NodePairRemoveParamsSchema = Type.Object(
-  { nodeId: NonEmptyString },
-  { additionalProperties: false },
-);
-
-/** Verifies node ownership with a short-lived pairing token. */
-export const NodePairVerifyParamsSchema = Type.Object(
-  { nodeId: NonEmptyString, token: NonEmptyString },
-  { additionalProperties: false },
-);
-
-/** Renames a paired node while preserving its stable node id. */
-export const NodeRenameParamsSchema = Type.Object(
-  { nodeId: NonEmptyString, displayName: NonEmptyString },
-  { additionalProperties: false },
-);
-
-/** Lists paired nodes known to the gateway. */
-export const NodeListParamsSchema = Type.Object({}, { additionalProperties: false });
-
-/** Acknowledges queued node work that the node has consumed. */
-export const NodePendingAckParamsSchema = Type.Object(
-  {
-    ids: Type.Array(NonEmptyString, { minItems: 1 }),
-  },
-  { additionalProperties: false },
-);
-
-/** Requests detailed metadata for one paired node. */
-export const NodeDescribeParamsSchema = Type.Object(
-  { nodeId: NonEmptyString },
-  { additionalProperties: false },
-);
-
-/** Invokes a command on a paired node; idempotency allows safe retries. */
-export const NodeInvokeParamsSchema = Type.Object(
-  {
-    nodeId: NonEmptyString,
-    command: NonEmptyString,
-    params: Type.Optional(Type.Unknown()),
-    timeoutMs: Type.Optional(Type.Integer({ minimum: 0 })),
-    idempotencyKey: NonEmptyString,
-  },
-  { additionalProperties: false },
-);
-
-/** Result callback payload for a node command invocation. */
-export const NodeInvokeResultParamsSchema = Type.Object(
-  {
-    id: NonEmptyString,
-    nodeId: NonEmptyString,
-    ok: Type.Boolean(),
-    payload: Type.Optional(Type.Unknown()),
-    payloadJSON: Type.Optional(Type.String()),
-    error: Type.Optional(
-      Type.Object(
-        {
-          code: Type.Optional(NonEmptyString),
-          message: Type.Optional(NonEmptyString),
-        },
-        { additionalProperties: false },
-      ),
+export const NodeHostStatsPayloadSchema = Type.Refine(
+  closedObject({
+    cpuCount: Type.Integer({ minimum: 1, maximum: 4_096 }),
+    loadAverage: Type.Optional(
+      Type.Tuple([NodeLoadAverageSchema, NodeLoadAverageSchema, NodeLoadAverageSchema]),
     ),
-  },
-  { additionalProperties: false },
+    memoryTotalBytes: Type.Integer({ minimum: 0 }),
+    memoryFreeBytes: Type.Integer({ minimum: 0 }),
+    diskTotalBytes: Type.Optional(Type.Integer({ minimum: 0 })),
+    diskAvailableBytes: Type.Optional(Type.Integer({ minimum: 0 })),
+    cpuModel: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    uptimeMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    networkRxBytes: Type.Optional(Type.Integer({ minimum: 0 })),
+    networkTxBytes: Type.Optional(Type.Integer({ minimum: 0 })),
+  }),
+  hasValidNodeHostResources,
+  () => "free resources must not exceed totals and disk values must be paired",
 );
 
-/** Generic node event envelope accepted by the gateway. */
-export const NodeEventParamsSchema = Type.Object(
-  {
-    event: NonEmptyString,
-    payload: Type.Optional(Type.Unknown()),
-    payloadJSON: Type.Optional(Type.String()),
-  },
-  { additionalProperties: false },
-);
+export const NodeEventResultSchema = closedObject({
+  ok: Type.Boolean(),
+  event: NonEmptyString,
+  handled: Type.Boolean(),
+  reason: Type.Optional(NonEmptyString),
+});
 
-/** Request for a bounded batch of queued work assigned to the calling node. */
-export const NodePendingDrainParamsSchema = Type.Object(
-  {
-    maxItems: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
-  },
-  { additionalProperties: false },
-);
+export const NodePairListParamsSchema = closedObject({});
 
-/** One queued node-work item returned by pending-work drain calls. */
-export const NodePendingDrainItemSchema = Type.Object(
-  {
-    id: NonEmptyString,
-    type: NodePendingWorkTypeSchema,
-    priority: Type.String({ enum: ["default", "normal", "high"] }),
-    createdAtMs: Type.Integer({ minimum: 0 }),
-    expiresAtMs: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Null()])),
-    payload: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-  },
-  { additionalProperties: false },
-);
+export const NodePairApproveParamsSchema = closedObject({ requestId: NonEmptyString });
 
-/** Drain response with a revision marker for node queue state. */
-export const NodePendingDrainResultSchema = Type.Object(
-  {
-    nodeId: NonEmptyString,
-    revision: Type.Integer({ minimum: 0 }),
-    items: Type.Array(NodePendingDrainItemSchema),
-    hasMore: Type.Boolean(),
-  },
-  { additionalProperties: false },
-);
+export const NodePairRejectParamsSchema = closedObject({ requestId: NonEmptyString });
 
-/** Enqueues gateway-initiated work for a paired node. */
-export const NodePendingEnqueueParamsSchema = Type.Object(
-  {
-    nodeId: NonEmptyString,
-    type: NodePendingWorkTypeSchema,
-    priority: Type.Optional(NodePendingWorkPrioritySchema),
-    expiresInMs: Type.Optional(Type.Integer({ minimum: 1_000, maximum: 86_400_000 })),
-    wake: Type.Optional(Type.Boolean()),
-  },
-  { additionalProperties: false },
-);
+export const NodePairRemoveParamsSchema = closedObject({ nodeId: NonEmptyString });
 
-/** Enqueue result echoes queue revision and whether wake delivery was attempted. */
-export const NodePendingEnqueueResultSchema = Type.Object(
-  {
-    nodeId: NonEmptyString,
-    revision: Type.Integer({ minimum: 0 }),
-    queued: NodePendingDrainItemSchema,
-    wakeTriggered: Type.Boolean(),
-  },
-  { additionalProperties: false },
-);
+export const NodeRenameParamsSchema = closedObject({
+  nodeId: NonEmptyString,
+  displayName: NonEmptyString,
+});
 
-/** Event payload used by the gateway to ask a node to run a command. */
-export const NodeInvokeRequestEventSchema = Type.Object(
-  {
-    id: NonEmptyString,
-    nodeId: NonEmptyString,
-    command: NonEmptyString,
-    paramsJSON: Type.Optional(Type.String()),
-    timeoutMs: Type.Optional(Type.Integer({ minimum: 0 })),
-    idempotencyKey: Type.Optional(NonEmptyString),
-  },
-  { additionalProperties: false },
-);
+export const NodeListParamsSchema = closedObject({});
+
+export const NodePluginToolDescriptorSchema = closedObject({
+  pluginId: NonEmptyString,
+  name: NodePluginToolNameSchema,
+  description: NonEmptyString,
+  parameters: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+  command: Type.Optional(NonEmptyString),
+  mcp: Type.Optional(
+    closedObject({
+      server: NonEmptyString,
+      tool: NonEmptyString,
+    }),
+  ),
+});
+
+export const NodePluginToolsUpdateParamsSchema = closedObject({
+  tools: Type.Array(NodePluginToolDescriptorSchema),
+});
+
+export type NodePluginToolDescriptor = Static<typeof NodePluginToolDescriptorSchema>;
+export type NodePluginToolsUpdateParams = Static<typeof NodePluginToolsUpdateParamsSchema>;
+
+export const NodeSkillDescriptorSchema = closedObject({
+  name: NodeSkillNameSchema,
+  description: Type.String({ minLength: 1, maxLength: 1024 }),
+  content: Type.String({ minLength: 1, maxLength: 64 * 1024 }),
+});
+
+export const NodeSkillsUpdateParamsSchema = closedObject({
+  skills: Type.Array(NodeSkillDescriptorSchema, { maxItems: 64 }),
+});
+
+export type NodeSkillDescriptor = Static<typeof NodeSkillDescriptorSchema>;
+export type NodeSkillsUpdateParams = Static<typeof NodeSkillsUpdateParamsSchema>;
+
+export const NodePendingAckParamsSchema = closedObject({
+  ids: Type.Array(NonEmptyString, { minItems: 1 }),
+});
+
+export const NodeDescribeParamsSchema = closedObject({ nodeId: NonEmptyString });
+
+export const NodeInvokeParamsSchema = closedObject({
+  nodeId: NonEmptyString,
+  command: NonEmptyString,
+  params: Type.Optional(Type.Unknown()),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 0 })),
+  idempotencyKey: NonEmptyString,
+  sessionKey: Type.Optional(NonEmptyString),
+  turnSourceChannel: Type.Optional(Type.String()),
+  turnSourceTo: Type.Optional(Type.String()),
+  turnSourceAccountId: Type.Optional(Type.String()),
+  turnSourceThreadId: Type.Optional(Type.Union([Type.String(), Type.Number()])),
+});
+
+export const NodePermissionDetailsSchema = closedObject({
+  capabilities: Type.Array(NonEmptyString, { minItems: 1, uniqueItems: true }),
+  state: Type.Enum(NODE_PERMISSION_STATES),
+});
+
+export type NodePermissionDetails = Static<typeof NodePermissionDetailsSchema>;
+
+export const NodeInvokeResultParamsSchema = closedObject({
+  id: NonEmptyString,
+  nodeId: NonEmptyString,
+  ok: Type.Boolean(),
+  payload: Type.Optional(Type.Unknown()),
+  payloadJSON: Type.Optional(Type.String()),
+  error: Type.Optional(
+    closedObject({
+      code: Type.Optional(NonEmptyString),
+      message: Type.Optional(NonEmptyString),
+      details: Type.Optional(NodePermissionDetailsSchema),
+    }),
+  ),
+});
+
+export const NodeInvokeProgressParamsSchema = closedObject({
+  invokeId: NonEmptyString,
+  nodeId: NonEmptyString,
+  seq: Type.Integer({ minimum: 0 }),
+  chunk: Type.String({ maxLength: 16 * 1024 }),
+});
+
+export const NodeEventParamsSchema = closedObject({
+  event: NonEmptyString,
+  payload: Type.Optional(Type.Unknown()),
+  payloadJSON: Type.Optional(Type.String()),
+});
+
+export const NodePendingDrainParamsSchema = closedObject({
+  maxItems: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
+});
+
+const NodePendingDrainItemSchema = closedObject({
+  id: NonEmptyString,
+  type: NodePendingWorkTypeSchema,
+  priority: Type.String({ enum: ["default", "normal", "high"] }),
+  createdAtMs: Type.Integer({ minimum: 0 }),
+  expiresAtMs: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Null()])),
+  payload: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+});
+
+export const NodePendingDrainResultSchema = closedObject({
+  nodeId: NonEmptyString,
+  revision: Type.Integer({ minimum: 0 }),
+  items: Type.Array(NodePendingDrainItemSchema),
+  hasMore: Type.Boolean(),
+});
+
+export const NodePendingEnqueueParamsSchema = closedObject({
+  nodeId: NonEmptyString,
+  type: NodePendingWorkTypeSchema,
+  priority: Type.Optional(NodePendingWorkPrioritySchema),
+  expiresInMs: Type.Optional(Type.Integer({ minimum: 1_000, maximum: 86_400_000 })),
+  wake: Type.Optional(Type.Boolean()),
+});
+
+export const NodePendingEnqueueResultSchema = closedObject({
+  nodeId: NonEmptyString,
+  revision: Type.Integer({ minimum: 0 }),
+  queued: NodePendingDrainItemSchema,
+  wakeTriggered: Type.Boolean(),
+});
+
+export const NodeInvokeRequestEventSchema = closedObject({
+  id: NonEmptyString,
+  nodeId: NonEmptyString,
+  command: NonEmptyString,
+  paramsJSON: Type.Optional(Type.String()),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 0 })),
+  idempotencyKey: Type.Optional(NonEmptyString),
+});
+
+export const NodeInvokeInputEventSchema = closedObject({
+  id: NonEmptyString,
+  nodeId: NonEmptyString,
+  seq: Type.Integer({ minimum: 0 }),
+  payloadJSON: Type.String({ maxLength: 16 * 1024 }),
+});
+
+export const NodeInvokeCancelEventSchema = closedObject({
+  invokeId: NonEmptyString,
+  nodeId: NonEmptyString,
+});
+
+export type NodePairListParams = Static<typeof NodePairListParamsSchema>;
+export type NodePairApproveParams = Static<typeof NodePairApproveParamsSchema>;
+export type NodePairRejectParams = Static<typeof NodePairRejectParamsSchema>;
+export type NodePairRemoveParams = Static<typeof NodePairRemoveParamsSchema>;
+export type NodeRenameParams = Static<typeof NodeRenameParamsSchema>;
+export type NodeListParams = Static<typeof NodeListParamsSchema>;
+export type NodePendingAckParams = Static<typeof NodePendingAckParamsSchema>;
+export type NodeDescribeParams = Static<typeof NodeDescribeParamsSchema>;
+export type NodeInvokeParams = Static<typeof NodeInvokeParamsSchema>;
+export type NodeInvokeResultParams = Static<typeof NodeInvokeResultParamsSchema>;
+export type NodeInvokeProgressParams = Static<typeof NodeInvokeProgressParamsSchema>;
+export type NodeInvokeInputEvent = Static<typeof NodeInvokeInputEventSchema>;
+export type NodeInvokeCancelEvent = Static<typeof NodeInvokeCancelEventSchema>;
+export type NodeEventParams = Static<typeof NodeEventParamsSchema>;
+export type NodeEventResult = Static<typeof NodeEventResultSchema>;
+export type NodePresenceAlivePayload = Static<typeof NodePresenceAlivePayloadSchema>;
+export type NodePresenceAliveReason = Static<typeof NodePresenceAliveReasonSchema>;
+export type NodePresenceActivityPayload = Static<typeof NodePresenceActivityPayloadSchema>;
+export type NodeHostStatsPayload = Static<typeof NodeHostStatsPayloadSchema>;
+export type NodePendingDrainParams = Static<typeof NodePendingDrainParamsSchema>;
+export type NodePendingDrainResult = Static<typeof NodePendingDrainResultSchema>;
+export type NodePendingEnqueueParams = Static<typeof NodePendingEnqueueParamsSchema>;
+export type NodePendingEnqueueResult = Static<typeof NodePendingEnqueueResultSchema>;

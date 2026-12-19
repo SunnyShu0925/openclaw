@@ -1,51 +1,106 @@
-// Opencode plugin entrypoint registers its OpenClaw integration.
-import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import { createProviderApiKeyAuthMethod } from "openclaw/plugin-sdk/provider-auth-api-key";
+import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+import type { ProviderStreamOptions } from "openclaw/plugin-sdk/llm";
+import type {
+  MediaUnderstandingProviderPlugin,
+  ProviderAuthContext,
+} from "openclaw/plugin-sdk/plugin-entry";
 import {
+  buildOauthProviderAuthResult,
+  resolveOAuthApiKeyMarker,
+} from "openclaw/plugin-sdk/provider-auth";
+import { runLiveProviderCatalog } from "openclaw/plugin-sdk/provider-catalog-live-runtime";
+import { resolveFirstProviderCatalogAuth } from "openclaw/plugin-sdk/provider-catalog-shared";
+import { defineSingleProviderPluginEntry } from "openclaw/plugin-sdk/provider-entry";
+import {
+  describeImageWithModelPayloadTransform,
+  describeImagesWithModelPayloadTransform,
+} from "openclaw/plugin-sdk/provider-http";
+import {
+  buildProviderReplayFamilyHooks,
   matchesExactOrPrefix,
-  PASSTHROUGH_GEMINI_REPLAY_HOOKS,
-  resolveClaudeThinkingProfile,
 } from "openclaw/plugin-sdk/provider-model-shared";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { applyOpencodeZenConfig, OPENCODE_ZEN_DEFAULT_MODEL } from "./api.js";
-import { opencodeMediaUnderstandingProvider } from "./media-understanding-provider.js";
+import {
+  isRecord,
+  normalizeLowercaseStringOrEmpty,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { applyOpencodeZenProviderConfig, OPENCODE_ZEN_DEFAULT_MODEL_REF } from "./onboard.js";
+import manifest from "./openclaw.plugin.json" with { type: "json" };
 import {
   buildOpencodeZenLiveProviderConfig,
   buildStaticOpencodeZenProviderConfig,
   listOpencodeZenModelCatalogEntries,
   normalizeOpencodeZenBaseUrl,
+  prepareOpencodeZenModel,
   resolveOpencodeZenModel,
+  resolveOpencodeZenStarterModel,
 } from "./provider-catalog.js";
+import { resolveThinkingProfile as resolveOpencodeThinkingProfile } from "./provider-policy-api.js";
+import { registerOpenCodeSessionCatalog } from "./session-catalog-plugin.js";
+import { wrapOpencodeProviderStream } from "./stream.js";
 
 const PROVIDER_ID = "opencode";
-const MINIMAX_MODERN_MODEL_MATCHERS = ["minimax-m2.7"] as const;
-const OPENCODE_SHARED_PROFILE_IDS = ["opencode:default", "opencode-go:default"] as const;
-const OPENCODE_SHARED_HINT = "Shared API key for Zen + Go catalogs";
-const OPENCODE_SHARED_WIZARD_GROUP = {
-  groupId: "opencode",
-  groupLabel: "OpenCode",
-  groupHint: OPENCODE_SHARED_HINT,
-} as const;
+const loadConsoleOAuth = createLazyRuntimeModule(() => import("./console-oauth.js"));
 
-type OpencodeZenCatalogAuth = {
-  apiKey?: string;
-  discoveryApiKey?: string;
+async function signInWithOpencodeConsole(ctx: ProviderAuthContext) {
+  const credentials = await (await loadConsoleOAuth()).loginOpencodeConsole(ctx);
+  const notes = [
+    "OpenClaw is signed in to the OpenCode Console workspace you picked. Tokens refresh automatically.",
+  ];
+  ctx.assertCurrent?.();
+  const credentialOnly = {
+    profiles: [
+      {
+        profileId: `${PROVIDER_ID}:default`,
+        credential: { type: "oauth" as const, provider: PROVIDER_ID, ...credentials },
+      },
+    ],
+    notes,
+  };
+  if (ctx.credentialOnly) {
+    return credentialOnly;
+  }
+  const defaultModel = await resolveOpencodeZenStarterModel({
+    apiKey: credentials.access,
+    preferredModelRef: OPENCODE_ZEN_DEFAULT_MODEL_REF,
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+  });
+  ctx.assertCurrent?.();
+  if (!defaultModel) {
+    return credentialOnly;
+  }
+  return buildOauthProviderAuthResult({
+    providerId: PROVIDER_ID,
+    defaultModel,
+    access: credentials.access,
+    refresh: credentials.refresh,
+    expires: credentials.expires,
+    profileName: "default",
+    notes,
+  });
+}
+const MINIMAX_MODERN_MODEL_MATCHERS = ["minimax-m2.7"] as const;
+
+const stripDisabledResponsesReasoning: ProviderStreamOptions["onPayload"] = (payload) => {
+  if (!isRecord(payload)) {
+    return;
+  }
+  const reasoning = payload.reasoning;
+  if (reasoning === "none" || (isRecord(reasoning) && reasoning.effort === "none")) {
+    delete payload.reasoning;
+  }
 };
 
-function hasCatalogAuth(auth: OpencodeZenCatalogAuth): boolean {
-  return Boolean(auth.apiKey || auth.discoveryApiKey);
-}
-
-function resolveOpencodeZenCatalogAuth(
-  resolveProviderApiKey: (providerId: string) => OpencodeZenCatalogAuth,
-): OpencodeZenCatalogAuth | undefined {
-  const opencodeAuth = resolveProviderApiKey(PROVIDER_ID);
-  if (hasCatalogAuth(opencodeAuth)) {
-    return opencodeAuth;
-  }
-  const sharedOpencodeGoAuth = resolveProviderApiKey("opencode-go");
-  return hasCatalogAuth(sharedOpencodeGoAuth) ? sharedOpencodeGoAuth : undefined;
-}
+const opencodeMediaUnderstandingProvider: MediaUnderstandingProviderPlugin = {
+  id: "opencode",
+  capabilities: ["image"],
+  defaultModels: {
+    image: "minimax-m3",
+  },
+  describeImage: (request) =>
+    describeImageWithModelPayloadTransform(request, stripDisabledResponsesReasoning),
+  describeImages: (request) =>
+    describeImagesWithModelPayloadTransform(request, stripDisabledResponsesReasoning),
+};
 
 function isModernOpencodeModel(modelId: string): boolean {
   const lower = normalizeLowercaseStringOrEmpty(modelId);
@@ -55,97 +110,140 @@ function isModernOpencodeModel(modelId: string): boolean {
   return !matchesExactOrPrefix(lower, MINIMAX_MODERN_MODEL_MATCHERS);
 }
 
-export default definePluginEntry({
+function normalizeZenBaseUrl<T extends { api?: string | null; baseUrl?: string }>(value: T) {
+  const baseUrl = normalizeOpencodeZenBaseUrl(value);
+  return baseUrl && baseUrl !== value.baseUrl ? { ...value, baseUrl } : undefined;
+}
+
+export default defineSingleProviderPluginEntry({
   id: PROVIDER_ID,
   name: "OpenCode Zen Provider",
-  description: "Bundled OpenCode Zen provider plugin",
-  register(api) {
-    api.registerProvider({
-      id: PROVIDER_ID,
-      label: "OpenCode Zen",
-      docsPath: "/providers/models",
-      envVars: ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"],
-      auth: [
-        createProviderApiKeyAuthMethod({
-          providerId: PROVIDER_ID,
-          methodId: "api-key",
-          label: "OpenCode Zen catalog",
-          hint: OPENCODE_SHARED_HINT,
-          optionKey: "opencodeZenApiKey",
-          flagName: "--opencode-zen-api-key",
-          envVar: "OPENCODE_API_KEY",
-          promptMessage: "Enter OpenCode API key",
-          profileIds: [...OPENCODE_SHARED_PROFILE_IDS],
-          defaultModel: OPENCODE_ZEN_DEFAULT_MODEL,
-          applyConfig: (cfg) => applyOpencodeZenConfig(cfg),
-          expectedProviders: ["opencode", "opencode-go"],
-          noteMessage: [
-            "OpenCode uses one API key across the Zen and Go catalogs.",
-            "Zen provides access to Claude, GPT, Gemini, and more models.",
-            "Get your API key at: https://opencode.ai/auth",
-            "Choose the Zen catalog when you want the curated multi-model proxy.",
-          ].join("\n"),
-          noteTitle: "OpenCode",
-          wizard: {
-            choiceId: "opencode-zen",
-            choiceLabel: "OpenCode Zen catalog",
-            ...OPENCODE_SHARED_WIZARD_GROUP,
-          },
+  description: "OpenCode Zen provider plugin",
+  manifest,
+  provider: {
+    label: "OpenCode Zen",
+    docsPath: "/providers/models",
+    envVars: ["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"],
+    manifestAuth: {
+      hint: "Shared API key infrastructure for Zen + Go",
+      promptMessage: "Enter OpenCode API key",
+      profileIds: ["opencode:default", "opencode-go:default"],
+      defaultModel: OPENCODE_ZEN_DEFAULT_MODEL_REF,
+      resolveDefaultModel: async ({ apiKey, signal }) =>
+        await resolveOpencodeZenStarterModel({
+          apiKey,
+          preferredModelRef: OPENCODE_ZEN_DEFAULT_MODEL_REF,
+          ...(signal ? { signal } : {}),
         }),
-      ],
-      normalizeConfig: ({ providerConfig }) => {
-        const normalizedBaseUrl = normalizeOpencodeZenBaseUrl({
-          api: providerConfig.api,
-          baseUrl: providerConfig.baseUrl,
+      expectedProviders: ["opencode", "opencode-go"],
+      applyConfig: applyOpencodeZenProviderConfig,
+      noteMessage: [
+        "One OpenCode API key can authenticate Zen and a separately subscribed Go catalog.",
+        "Zen provides access to Claude, GPT, Gemini, and more models.",
+        "Get your API key at: https://opencode.ai/auth",
+        "Choose the Zen catalog when you want the curated multi-model proxy.",
+      ].join("\n"),
+      noteTitle: "OpenCode",
+    },
+    extraAuth: [
+      {
+        id: "oauth",
+        label: "OpenCode Console browser sign-in",
+        hint: "Sign in with your browser and pick a Console workspace",
+        kind: "device_code",
+        wizard: {
+          choiceId: "opencode-console",
+          choiceLabel: "OpenCode Console (browser sign-in)",
+          choiceHint: "Sign in in your browser and pick an OpenCode Console workspace",
+          groupId: "opencode",
+          groupLabel: "OpenCode",
+          groupHint: "Browser sign-in or shared Zen + Go API key",
+        },
+        run: signInWithOpencodeConsole,
+      },
+    ],
+    refreshOAuth: async (credential) =>
+      (await loadConsoleOAuth()).refreshOpencodeConsoleCredential(credential),
+    normalizeConfig: ({ providerConfig }) => normalizeZenBaseUrl(providerConfig),
+    normalizeResolvedModel: ({ model }) => normalizeZenBaseUrl(model),
+    normalizeTransport: ({ api, baseUrl }) => normalizeZenBaseUrl({ api, baseUrl }),
+    resolveDynamicModel: ({ modelId }) => resolveOpencodeZenModel(modelId),
+    prepareDynamicModel: async (ctx) => {
+      const profileProvider = ctx.authProfileId
+        ? ctx.config?.auth?.profiles?.[ctx.authProfileId]?.provider
+        : undefined;
+      const ownsProfile = Boolean(
+        ctx.authProfileId &&
+        (ctx.authProfileId.startsWith("opencode:") ||
+          ctx.authProfileId.startsWith("opencode-go:") ||
+          profileProvider === "opencode" ||
+          profileProvider === "opencode-go"),
+      );
+      const configured = Boolean(
+        ownsProfile ||
+        ctx.providerConfig ||
+        ctx.config?.models?.providers?.opencode ||
+        ctx.config?.models?.providers?.["opencode-go"] ||
+        process.env.OPENCODE_API_KEY?.trim() ||
+        process.env.OPENCODE_ZEN_API_KEY?.trim(),
+      );
+      return configured ? await prepareOpencodeZenModel({ modelId: ctx.modelId }) : undefined;
+    },
+    catalog: {
+      order: "simple",
+      run: async (ctx) => {
+        if (ctx.providerIds !== undefined && !ctx.providerIds.includes(PROVIDER_ID)) {
+          return null;
+        }
+        const oauth = ctx.resolveProviderAuth(PROVIDER_ID, {
+          oauthMarker: resolveOAuthApiKeyMarker(PROVIDER_ID),
         });
-        return normalizedBaseUrl && normalizedBaseUrl !== providerConfig.baseUrl
-          ? { ...providerConfig, baseUrl: normalizedBaseUrl }
-          : undefined;
-      },
-      normalizeResolvedModel: ({ model }) => {
-        const normalizedBaseUrl = normalizeOpencodeZenBaseUrl({
-          api: model.api,
-          baseUrl: model.baseUrl,
-        });
-        return normalizedBaseUrl && normalizedBaseUrl !== model.baseUrl
-          ? { ...model, baseUrl: normalizedBaseUrl }
-          : undefined;
-      },
-      normalizeTransport: ({ api: apiLocal, baseUrl }) => {
-        const normalizedBaseUrl = normalizeOpencodeZenBaseUrl({ api: apiLocal, baseUrl });
-        return normalizedBaseUrl && normalizedBaseUrl !== baseUrl
-          ? {
-              api: apiLocal,
-              baseUrl: normalizedBaseUrl,
-            }
-          : undefined;
-      },
-      resolveDynamicModel: ({ modelId }) => resolveOpencodeZenModel(modelId),
-      catalog: {
-        order: "simple",
-        run: async (ctx) => {
-          const auth = resolveOpencodeZenCatalogAuth(ctx.resolveProviderApiKey);
-          if (!auth) {
-            return null;
-          }
-          if (!auth.discoveryApiKey) {
-            return {
-              provider: buildStaticOpencodeZenProviderConfig(auth.apiKey),
-            };
-          }
+        const auth =
+          oauth.mode === "oauth" && oauth.discoveryApiKey
+            ? oauth
+            : resolveFirstProviderCatalogAuth(ctx.resolveProviderApiKey, [
+                PROVIDER_ID,
+                "opencode-go",
+              ]);
+        if (!auth) {
+          return null;
+        }
+        if (!auth.discoveryApiKey) {
           return {
+            provider: buildStaticOpencodeZenProviderConfig(auth.apiKey),
+          };
+        }
+        return await runLiveProviderCatalog({
+          providerId: PROVIDER_ID,
+          profileId: auth.profileId,
+          run: async () => ({
             provider: await buildOpencodeZenLiveProviderConfig({
               apiKey: auth.apiKey ?? auth.discoveryApiKey,
               discoveryApiKey: auth.discoveryApiKey,
             }),
-          };
-        },
+          }),
+        });
       },
-      augmentModelCatalog: () => listOpencodeZenModelCatalogEntries(),
-      ...PASSTHROUGH_GEMINI_REPLAY_HOOKS,
-      isModernModelRef: ({ modelId }) => isModernOpencodeModel(modelId),
-      resolveThinkingProfile: ({ modelId }) => resolveClaudeThinkingProfile(modelId),
-    });
+      staticRun: async () => ({ provider: buildStaticOpencodeZenProviderConfig() }),
+    },
+    augmentModelCatalog: () => listOpencodeZenModelCatalogEntries(),
+    ...buildProviderReplayFamilyHooks({ family: "passthrough-gemini" }),
+    isModernModelRef: ({ modelId }) => isModernOpencodeModel(modelId),
+    resolveThinkingProfile: resolveOpencodeThinkingProfile,
+    classifyFailoverReason: ({ status, errorType, code, errorMessage }) =>
+      status === 403 &&
+      (errorType === "FreeTierError" ||
+        code === "FreeTierError" ||
+        /\bFreeTierError\b|OpenCode's free tier can only be used from within OpenCode/.test(
+          errorMessage,
+        ) ||
+        /Upstream request failed: Model access is disabled(?:"|$)/.test(errorMessage))
+        ? "model_not_found"
+        : undefined,
+    wrapStreamFn: wrapOpencodeProviderStream,
+  },
+  register(api) {
     api.registerMediaUnderstandingProvider(opencodeMediaUnderstandingProvider);
+    registerOpenCodeSessionCatalog(api);
   },
 });

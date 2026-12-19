@@ -1,17 +1,27 @@
-/**
- * Public SDK subpath for LLM provider registration, streaming, model utils, and validation.
- */
 export type { ApiProvider } from "@openclaw/ai";
+export { resolveProviderContext } from "@openclaw/ai/provider-types";
+export { resolveOpenAIRequestReasoning } from "../../packages/ai/src/providers/openai-request-reasoning.js";
+export {
+  resolveOpenAIModelReasoningEfforts,
+  resolveOpenAIReasoningEffortMapping,
+} from "../../packages/ai/src/providers/openai-reasoning-effort.js";
+export { resolveOpenAIReasoningEffortMap } from "../../packages/ai/src/transports/openai-reasoning-compat.js";
+export type {
+  ProviderContext,
+  ProviderModel,
+  ProviderStreamFunction,
+  ProviderStreamOptions as ProviderCallStreamOptions,
+  VideoContent,
+} from "@openclaw/ai/provider-types";
 export {
   calculateCost,
   clampThinkingLevel,
+  createToolArgumentPreviewSchedule,
   getApiProvider,
   getApiProviders,
   getEnvApiKey,
   parseStreamingJson,
-  registerApiProvider,
   sanitizeSurrogates,
-  unregisterApiProviders,
 } from "@openclaw/ai/internal/runtime";
 export {
   adjustMaxTokensForThinking,
@@ -20,6 +30,11 @@ export {
 } from "@openclaw/ai/internal/shared";
 export { transformMessages } from "@openclaw/ai/internal/shared";
 export { complete, completeSimple, stream, streamSimple } from "../llm/stream.js";
+export {
+  hasRuntimeContextMarker,
+  isRuntimeContextMessage,
+  runtimeContextContentToText,
+} from "../llm/types.js";
 export type {
   Api,
   AssistantMessage,
@@ -30,9 +45,11 @@ export type {
   ImageContent,
   Message,
   Model,
+  ModelRequestHeaders,
   ModelThinkingLevel,
   ProviderResponse,
   ProviderStreamOptions,
+  RuntimeContextMessage,
   SimpleStreamOptions,
   StopReason,
   StreamFunction,

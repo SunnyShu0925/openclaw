@@ -1,18 +1,25 @@
-/**
- * Direct-DM dispatch compatibility facade.
- *
- * Routes legacy direct-message ingress through the standard channel reply pipeline.
- */
-import type { DispatchReplyWithBufferedBlockDispatcher } from "../auto-reply/reply/provider-dispatcher.types.js";
+import type { TurnAdoptionLifecycle } from "../auto-reply/get-reply-options.types.js";
 import type { FinalizedMsgContext } from "../auto-reply/templating.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { resolveInboundRouteEnvelopeBuilderWithRuntime } from "../plugin-sdk/inbound-envelope.js";
 import {
   normalizeOutboundReplyPayload,
   type OutboundReplyPayload,
 } from "../plugin-sdk/reply-payload.js";
+import type { PluginRuntime } from "../plugins/runtime/types.js";
+import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
+import { resolveAgentRoute } from "../routing/resolve-route.js";
+import { buildChannelInboundEventContext } from "./inbound-event/context.js";
+import {
+  createChannelInboundEnvelopeBuilderAsync,
+  resolveInboundRouteEnvelopeBuilderWithRuntime,
+} from "./inbound-event/envelope.js";
+import type {
+  ChannelIngressContextBinding,
+  ResolvedChannelMessageIngress,
+} from "./message-access/runtime-types.js";
 import { createChannelReplyPipeline } from "./message/reply-pipeline.js";
-import { runPreparedInboundReply } from "./turn/kernel.js";
+import { dispatchRoutedChannelTurn } from "./turn/lifecycle.js";
+import type { ChannelTurnPlan } from "./turn/types.js";
 export {
   createPreCryptoDirectDmAuthorizer,
   resolveInboundDirectDmAccessWithRuntime,
@@ -26,50 +33,11 @@ export {
   type DirectDmPreCryptoGuardPolicyOverrides,
 } from "./direct-dm-guard-policy.js";
 
-type DirectDmRoutePeer = {
-  kind: "direct";
-  id: string;
-};
+type DirectDmRoutePeer = { kind: "direct"; id: string };
+type DirectDmRoute = { agentId: string; sessionKey: string; accountId?: string };
 
-type DirectDmRoute = {
-  agentId: string;
-  sessionKey: string;
-  accountId?: string;
-};
-
-type DirectDmRuntime = {
-  channel: {
-    routing: {
-      resolveAgentRoute: (params: {
-        cfg: OpenClawConfig;
-        channel: string;
-        accountId: string;
-        peer: DirectDmRoutePeer;
-      }) => DirectDmRoute;
-    };
-    session: {
-      resolveStorePath: typeof import("../config/sessions.js").resolveStorePath;
-      readSessionUpdatedAt: (params: {
-        storePath: string;
-        sessionKey: string;
-      }) => number | undefined;
-      recordInboundSession: typeof import("../channels/session.js").recordInboundSession;
-    };
-    reply: {
-      resolveEnvelopeFormatOptions: (
-        cfg: OpenClawConfig,
-      ) => ReturnType<typeof import("../auto-reply/envelope.js").resolveEnvelopeFormatOptions>;
-      formatAgentEnvelope: typeof import("../auto-reply/envelope.js").formatAgentEnvelope;
-      finalizeInboundContext: typeof import("../auto-reply/reply/inbound-context.js").finalizeInboundContext;
-      dispatchReplyWithBufferedBlockDispatcher: DispatchReplyWithBufferedBlockDispatcher;
-    };
-  };
-};
-
-/** Route, envelope, record, and dispatch one direct-DM turn through the standard pipeline. */
-export async function dispatchInboundDirectDmWithRuntime(params: {
+type DispatchInboundDirectDmParams = {
   cfg: OpenClawConfig;
-  runtime: DirectDmRuntime;
   channel: string;
   channelLabel: string;
   accountId: string;
@@ -82,6 +50,14 @@ export async function dispatchInboundDirectDmWithRuntime(params: {
   messageId: string;
   timestamp?: number;
   commandAuthorized?: boolean;
+  turnAdoptionLifecycle?: TurnAdoptionLifecycle;
+  channelIngress?: ResolvedChannelMessageIngress | "unsupported";
+  resolveChannelIngress?: (
+    contextBinding: ChannelIngressContextBinding,
+  ) => Promise<ResolvedChannelMessageIngress>;
+  channelRuntime?: { inbound?: { buildContext?: unknown } };
+  inboundAccessAuthorized?: boolean;
+  assertAuthority?: () => void;
   bodyForAgent?: string;
   commandBody?: string;
   provider?: string;
@@ -92,11 +68,138 @@ export async function dispatchInboundDirectDmWithRuntime(params: {
   deliver: (payload: OutboundReplyPayload) => Promise<void>;
   onRecordError: (err: unknown) => void;
   onDispatchError: (err: unknown, info: { kind: string }) => void;
-}): Promise<{
+};
+
+export async function dispatchInboundDirectDm(params: DispatchInboundDirectDmParams): Promise<{
+  route: DirectDmRoute;
+  ctxPayload: FinalizedMsgContext;
+}> {
+  const route = resolveAgentRoute({
+    cfg: params.cfg,
+    channel: params.channel,
+    accountId: params.accountId,
+    peer: params.peer,
+  });
+  const channelIngress = params.resolveChannelIngress
+    ? await params.resolveChannelIngress({
+        agentId: route.agentId,
+        sessionKey: route.sessionKey,
+        messageId: params.messageId,
+        inboundEventKind: "user_request",
+      })
+    : params.channelIngress;
+  const boundParams =
+    channelIngress === params.channelIngress ? params : { ...params, channelIngress };
+  const buildEnvelope = await createChannelInboundEnvelopeBuilderAsync({ cfg: params.cfg, route });
+  const body = buildEnvelope({
+    channel: params.channelLabel,
+    from: params.conversationLabel,
+    body: params.rawBody,
+    timestamp: params.timestamp,
+  });
+  const injectedBuilder = params.channelRuntime?.inbound?.buildContext;
+  const buildContext =
+    typeof injectedBuilder === "function"
+      ? (injectedBuilder as typeof buildChannelInboundEventContext)
+      : buildChannelInboundEventContext;
+  const ctxPayload = await Promise.resolve(
+    buildContext({
+      channel: params.channel,
+      accountId: route.accountId,
+      provider: params.provider,
+      surface: params.surface,
+      messageId: params.messageId,
+      messageIdFull: params.messageId,
+      timestamp: params.timestamp,
+      from: params.senderAddress,
+      sender: { id: params.senderId, name: params.conversationLabel },
+      conversation: {
+        kind: "direct",
+        id: params.peer.id,
+        routePeer: params.peer,
+        label: params.conversationLabel,
+      },
+      route: {
+        agentId: route.agentId,
+        accountId: route.accountId,
+        routeSessionKey: route.sessionKey,
+        dispatchSessionKey: route.sessionKey,
+      },
+      reply: {
+        to: params.recipientAddress,
+        originatingTo: params.originatingTo ?? params.senderAddress,
+      },
+      message: {
+        body,
+        bodyForAgent: params.bodyForAgent ?? params.rawBody,
+        rawBody: params.rawBody,
+        commandBody: params.commandBody ?? params.rawBody,
+      },
+      access: { commands: { authorized: params.commandAuthorized === true } },
+      channelIngress: boundParams.channelIngress,
+      extra: {
+        NativeDirectUserId: params.peer.id,
+        OriginatingChannel: params.originatingChannel ?? params.channel,
+        ...params.extraContext,
+      },
+    }),
+  );
+  await dispatchRoutedChannelTurn(buildDirectDmTurnPlan(boundParams, route, ctxPayload));
+
+  return { route, ctxPayload };
+}
+
+function buildDirectDmTurnPlan(
+  params: DispatchInboundDirectDmParams,
+  route: DirectDmRoute,
+  ctxPayload: FinalizedMsgContext,
+): ChannelTurnPlan {
+  const { onModelSelected, ...replyPipeline } = createChannelReplyPipeline({
+    cfg: params.cfg,
+    agentId: route.agentId,
+    channel: params.channel,
+    accountId: route.accountId ?? params.accountId,
+  });
+
+  return {
+    cfg: params.cfg,
+    channel: params.channel,
+    accountId: route.accountId ?? params.accountId,
+    route: { agentId: route.agentId, sessionKey: route.sessionKey },
+    ctxPayload,
+    assertAuthority: params.assertAuthority,
+    record: {
+      onRecordError: params.onRecordError,
+    },
+    delivery: {
+      deliver: async (payload) => await params.deliver(normalizeOutboundReplyPayload(payload)),
+      onError: params.onDispatchError,
+    },
+    replyPipeline,
+    replyOptions: {
+      onModelSelected,
+      ...(params.turnAdoptionLifecycle
+        ? { turnAdoptionLifecycle: params.turnAdoptionLifecycle }
+        : {}),
+    },
+  };
+}
+
+/** @deprecated Use dispatchInboundDirectDm. Final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
+export async function dispatchInboundDirectDmWithRuntime(
+  params: Omit<DispatchInboundDirectDmParams, "resolveChannelIngress"> & {
+    runtime: PluginRuntime;
+  },
+): Promise<{
   route: DirectDmRoute;
   storePath: string;
   ctxPayload: FinalizedMsgContext;
 }> {
+  warnPluginSdkDeprecation({
+    family: "channel-inbound-envelope",
+    method: "dispatchInboundDirectDmWithRuntime",
+    replacement: "dispatchInboundDirectDm",
+  });
   const { route, buildEnvelope } = resolveInboundRouteEnvelopeBuilderWithRuntime({
     cfg: params.cfg,
     channel: params.channel,
@@ -105,14 +208,12 @@ export async function dispatchInboundDirectDmWithRuntime(params: {
     runtime: params.runtime.channel,
     sessionStore: params.cfg.session?.store,
   });
-
   const { storePath, body } = buildEnvelope({
     channel: params.channelLabel,
     from: params.conversationLabel,
     body: params.rawBody,
     timestamp: params.timestamp,
   });
-
   const ctxPayload = params.runtime.channel.reply.finalizeInboundContext({
     Body: body,
     BodyForAgent: params.bodyForAgent ?? params.rawBody,
@@ -131,51 +232,31 @@ export async function dispatchInboundDirectDmWithRuntime(params: {
     MessageSidFull: params.messageId,
     Timestamp: params.timestamp,
     CommandAuthorized: params.commandAuthorized,
+    ...(params.inboundAccessAuthorized === true
+      ? { InboundAccessAuthorized: true, ConversationRouteContextObserved: true as const }
+      : {}),
+    ConversationRoutePeerId: params.peer.id,
     OriginatingChannel: params.originatingChannel ?? params.channel,
-    OriginatingTo: params.originatingTo ?? params.recipientAddress,
+    OriginatingTo: params.originatingTo ?? params.senderAddress,
+    NativeDirectUserId: params.peer.id,
     ...params.extraContext,
   });
-
-  const { onModelSelected, ...replyPipeline } = createChannelReplyPipeline({
-    cfg: params.cfg,
-    agentId: route.agentId,
+  const plan = buildDirectDmTurnPlan(params, route, ctxPayload);
+  await params.runtime.channel.inbound.run({
     channel: params.channel,
     accountId: route.accountId ?? params.accountId,
-  });
-  await runPreparedInboundReply({
-    channel: params.channel,
-    accountId: route.accountId ?? params.accountId,
-    routeSessionKey: route.sessionKey,
-    storePath,
-    ctxPayload,
-    recordInboundSession: params.runtime.channel.session.recordInboundSession,
-    record: {
-      onRecordError: params.onRecordError,
-    },
-    runDispatch: async () =>
-      await params.runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
-        ctx: ctxPayload,
-        cfg: params.cfg,
-        dispatcherOptions: {
-          ...replyPipeline,
-          deliver: async (payload: unknown) => {
-            const normalized =
-              payload && typeof payload === "object"
-                ? normalizeOutboundReplyPayload(payload as Record<string, unknown>)
-                : {};
-            return await params.deliver(normalized);
-          },
-          onError: params.onDispatchError,
-        },
-        replyOptions: {
-          onModelSelected,
-        },
+    raw: ctxPayload,
+    adapter: {
+      ingest: () => ({
+        id: params.messageId,
+        timestamp: params.timestamp,
+        rawText: params.rawBody,
+        textForAgent: params.bodyForAgent,
+        textForCommands: params.commandBody,
+        raw: ctxPayload,
       }),
+      resolveTurn: () => plan,
+    },
   });
-
-  return {
-    route,
-    storePath,
-    ctxPayload,
-  };
+  return { route, storePath, ctxPayload };
 }

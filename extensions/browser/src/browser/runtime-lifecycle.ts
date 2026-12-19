@@ -1,21 +1,53 @@
-/**
- * Browser plugin runtime lifecycle helpers for startup and shutdown cleanup.
- */
 import type { Server } from "node:http";
-import { getExtensionRelayModule } from "./extension-relay.runtime.js";
-import { getPwAiModule } from "./pw-ai-module.js";
-import { isPwAiLoaded } from "./pw-ai-state.js";
+import { collectErrorGraphCandidates } from "openclaw/plugin-sdk/error-runtime";
+import { registerUnhandledRejectionHandler } from "openclaw/plugin-sdk/runtime-env";
+import { asOptionalObjectRecord, readStringField } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  getExtensionRelayModule,
+  getGatewayExtensionRelayModule,
+} from "./extension-relay.runtime.js";
+import { stopBrowserScreencasts } from "./screencast/session.js";
 import type { BrowserServerState } from "./server-context.js";
+import { markBrowserRuntimeStopping } from "./server-context.lifecycle.js";
 import { stopKnownBrowserProfiles } from "./server-lifecycle.js";
-import { startTrackedBrowserTabCleanupTimer } from "./session-tab-cleanup.js";
-import { registerBrowserUnhandledRejectionHandler } from "./unhandled-rejections.js";
 
-/** Creates Browser server state and starts runtime-wide cleanup handlers. */
+const PLAYWRIGHT_DIALOG_METHODS = ["Page.handleJavaScriptDialog", "Dialog.handleJavaScriptDialog"];
+const NO_DIALOG_MESSAGE = "no dialog is showing";
+
+function isPlaywrightDialogRaceUnhandledRejection(reason: unknown): boolean {
+  for (const candidate of collectErrorGraphCandidates(reason, (current) => [
+    current.cause,
+    current.reason,
+    current.original,
+    current.error,
+    current.data,
+    ...(Array.isArray(current.errors) ? current.errors : []),
+  ])) {
+    const error = asOptionalObjectRecord(candidate);
+    const message =
+      typeof candidate === "string" ? candidate : (readStringField(error, "message") ?? "");
+    const normalizedMessage = message.toLowerCase();
+    if (!normalizedMessage.includes(NO_DIALOG_MESSAGE)) {
+      continue;
+    }
+
+    const method = readStringField(error, "method");
+    if (
+      PLAYWRIGHT_DIALOG_METHODS.some(
+        (playwrightMethod) => method === playwrightMethod || message.includes(playwrightMethod),
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export async function createBrowserRuntimeState(params: {
   resolved: BrowserServerState["resolved"];
   port: number;
   server?: Server | null;
-  onWarn: (message: string) => void;
 }): Promise<BrowserServerState> {
   const state: BrowserServerState = {
     server: params.server ?? null,
@@ -23,57 +55,81 @@ export async function createBrowserRuntimeState(params: {
     resolved: params.resolved,
     profiles: new Map(),
   };
-  state.stopTrackedTabCleanup = startTrackedBrowserTabCleanupTimer({
-    onWarn: params.onWarn,
-  });
-
-  state.stopUnhandledRejectionHandler = registerBrowserUnhandledRejectionHandler();
-
+  state.stopUnhandledRejectionHandler = registerUnhandledRejectionHandler(
+    isPlaywrightDialogRaceUnhandledRejection,
+  );
   return state;
 }
 
-/** Stops Browser profiles, the optional HTTP server, and loaded Playwright state. */
-export async function stopBrowserRuntime(params: {
+type StopBrowserRuntimeParams = {
   current: BrowserServerState | null;
-  getState: () => BrowserServerState | null;
   clearState: () => void;
   closeServer?: boolean;
   onWarn: (message: string) => void;
-}): Promise<void> {
-  if (!params.current) {
+};
+
+async function stopBrowserRuntimeInternal(
+  params: StopBrowserRuntimeParams,
+  finalizeGlobalAdapters: boolean,
+): Promise<void> {
+  const current = params.current;
+  if (!current) {
     return;
   }
-  try {
-    params.current.stopTrackedTabCleanup?.();
+  markBrowserRuntimeStopping(current);
+  let firstError: Error | undefined;
 
-    await stopKnownBrowserProfiles({
-      getState: params.getState,
-      onWarn: params.onWarn,
-    });
-
-    if (params.current.extensionRelays?.size) {
-      const { stopExtensionRelays } = await getExtensionRelayModule();
-      await stopExtensionRelays(params.current);
+  const screencastDrain = finalizeGlobalAdapters ? stopBrowserScreencasts() : Promise.resolve();
+  const profileDrain = stopKnownBrowserProfiles({
+    current,
+    closeSharedAdapters: finalizeGlobalAdapters,
+    onWarn: params.onWarn,
+  });
+  for (const result of await Promise.allSettled([screencastDrain, profileDrain])) {
+    if (result.status === "rejected") {
+      firstError ??= toRuntimeLifecycleError(result.reason, "Browser profile cleanup failed.");
     }
-
-    if (params.closeServer && params.current.server) {
-      await new Promise<void>((resolve) => {
-        params.current?.server?.close(() => resolve());
-      });
-    }
-
-    params.clearState();
-
-    if (!isPwAiLoaded()) {
-      return;
-    }
-    try {
-      const mod = await getPwAiModule({ mode: "soft" });
-      await mod?.closePlaywrightBrowserConnection();
-    } catch {
-      // ignore
-    }
-  } finally {
-    params.current.stopUnhandledRejectionHandler?.();
   }
+
+  if (current.extensionRelays?.size) {
+    try {
+      const { stopExtensionRelays } = await getExtensionRelayModule();
+      await stopExtensionRelays(current);
+    } catch (err) {
+      firstError ??= toRuntimeLifecycleError(err, "Browser relay cleanup failed.");
+    }
+  }
+
+  if (finalizeGlobalAdapters) {
+    try {
+      const gatewayRelay = await getGatewayExtensionRelayModule.peek();
+      gatewayRelay?.disposeGatewayExtensionRelay();
+    } catch (err) {
+      firstError ??= toRuntimeLifecycleError(err, "Gateway browser relay cleanup failed.");
+    }
+  }
+
+  if (firstError) {
+    throw firstError;
+  }
+  if (params.closeServer && current.server) {
+    await new Promise<void>((resolve) => {
+      current.server?.close(() => resolve());
+    });
+  }
+
+  params.clearState();
+  current.stopUnhandledRejectionHandler?.();
+}
+
+function toRuntimeLifecycleError(value: unknown, message: string): Error {
+  return value instanceof Error ? value : new Error(message, { cause: value });
+}
+
+export async function stopBrowserRuntime(params: StopBrowserRuntimeParams): Promise<void> {
+  await stopBrowserRuntimeInternal(params, true);
+}
+
+export async function stopBrowserBridgeRuntime(params: StopBrowserRuntimeParams): Promise<void> {
+  await stopBrowserRuntimeInternal(params, false);
 }

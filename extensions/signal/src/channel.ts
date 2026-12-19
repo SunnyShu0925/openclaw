@@ -1,38 +1,58 @@
-// Signal plugin module implements channel behavior.
+import { resolveChannelMediaMaxBytes } from "openclaw/plugin-sdk/account-helpers";
 import { DEFAULT_ACCOUNT_ID } from "openclaw/plugin-sdk/account-id";
 import { buildDmGroupAccountAllowlistAdapter } from "openclaw/plugin-sdk/allowlist-config-edit";
-import type { ChannelOutboundAdapter } from "openclaw/plugin-sdk/channel-contract";
-import { createChatChannelPlugin, type ChannelPlugin } from "openclaw/plugin-sdk/channel-core";
-import { defineChannelMessageAdapter } from "openclaw/plugin-sdk/channel-outbound";
-import { resolveOutboundSendDep } from "openclaw/plugin-sdk/channel-outbound";
+import {
+  createChatChannelPlugin,
+  type ChannelPlugin,
+  type PluginRuntime,
+} from "openclaw/plugin-sdk/channel-core";
+import {
+  createAccountStatusSink,
+  createReplyToFanout,
+  defineChannelMessageAdapter,
+  resolveOutboundSendDep,
+} from "openclaw/plugin-sdk/channel-outbound";
 import { createPairingPrefixStripper } from "openclaw/plugin-sdk/channel-pairing";
 import { attachChannelToResult } from "openclaw/plugin-sdk/channel-send-result";
 import { PAIRING_APPROVED_MESSAGE } from "openclaw/plugin-sdk/channel-status";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 import { resolveMarkdownTableMode } from "openclaw/plugin-sdk/markdown-table-runtime";
-import { resolveChannelMediaMaxBytes } from "openclaw/plugin-sdk/media-runtime";
-import { chunkText, resolveTextChunkLimit } from "openclaw/plugin-sdk/reply-chunking";
-import { buildOutboundBaseSessionKey, type RoutePeer } from "openclaw/plugin-sdk/routing";
+import {
+  chunkText,
+  resolveChunkMode,
+  resolveTextChunkLimit,
+} from "openclaw/plugin-sdk/reply-chunking";
+import { buildOutboundBaseSessionKey } from "openclaw/plugin-sdk/routing";
 import {
   buildBaseChannelStatusSummary,
   collectStatusIssuesFromLastError,
   createComputedAccountStatusAdapter,
   createDefaultChannelRuntimeState,
 } from "openclaw/plugin-sdk/status-helpers";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 import { sanitizeAssistantVisibleText } from "openclaw/plugin-sdk/text-chunking";
-import { resolveSignalAccount, type ResolvedSignalAccount } from "./accounts.js";
+import {
+  resolveSignalAccount,
+  resolveSignalReplyToMode,
+  type ResolvedSignalAccount,
+} from "./accounts.js";
 import { listSignalAliasDirectoryEntries, resolveSignalTarget } from "./aliases.js";
 import {
   shouldSuppressLocalSignalExecApprovalPrompt,
   signalApprovalCapability,
 } from "./approval-native.js";
 import { markdownToSignalTextChunks } from "./format.js";
+import { formatSignalMediaText } from "./media-text.js";
 import { signalMessageActions } from "./message-actions.js";
 import { looksLikeSignalTargetId, normalizeSignalMessagingTarget } from "./normalize.js";
 import { resolveSignalOutboundTarget } from "./outbound-session.js";
+import { materializeSignalPresentationFallback } from "./presentation-fallback.js";
 import { resolveSignalReactionLevel } from "./reaction-level.js";
-import { signalSetupAdapter } from "./setup-core.js";
+import { resolveSignalReplyContextWithPersistence } from "./reply-authors.js";
+import { signalSetupContract } from "./setup-core.js";
 import {
   createSignalPluginBase,
   signalConfigAdapter,
@@ -40,39 +60,80 @@ import {
   signalSetupWizard,
 } from "./shared.js";
 
-type SignalSendFn = typeof import("./send.runtime.js").sendMessageSignal;
+type SignalSendFn = typeof import("./send.js").sendMessageSignal;
 type SignalProbe = import("./probe.js").SignalProbe;
 
 const loadSignalMonitorModule = createLazyRuntimeModule(() => import("./monitor.js"));
 
 const loadSignalProbeModule = createLazyRuntimeModule(() => import("./probe.js"));
 
-const loadSignalSendRuntime = createLazyRuntimeModule(() => import("./send.runtime.js"));
+const loadSignalSendRuntime = createLazyRuntimeModule(() => import("./send.js"));
 
 const loadSignalApprovalReactionsModule = createLazyRuntimeModule(
   () => import("./approval-reactions.js"),
 );
 
-async function resolveSignalSendContext(params: {
+async function createSignalOutboundSender(params: {
   cfg: Parameters<typeof resolveSignalAccount>[0]["cfg"];
-  accountId?: string;
+  accountId?: string | null;
   deps?: { [channelId: string]: unknown };
+  assertDirectAdapterHandoff?: () => void;
 }) {
   const send =
     resolveOutboundSendDep<SignalSendFn>(params.deps, "signal") ??
     (await loadSignalSendRuntime()).sendMessageSignal;
   const maxBytes = resolveChannelMediaMaxBytes({
     cfg: params.cfg,
-    resolveChannelLimitMb: ({ cfg, accountId }) =>
-      cfg.channels?.signal?.accounts?.[accountId]?.mediaMaxMb ?? cfg.channels?.signal?.mediaMaxMb,
-    accountId: params.accountId,
+    resolveChannelLimitMb: () => resolveSignalAccount(params).config.mediaMaxMb,
   });
-  return { send, maxBytes };
+  return async (
+    to: string,
+    text: string,
+    { replyToId, ...options }: Omit<Parameters<SignalSendFn>[2], "cfg" | "maxBytes" | "accountId">,
+  ) => {
+    const normalizedReplyToId = normalizeOptionalString(replyToId);
+    let replyOptions: Pick<
+      Parameters<SignalSendFn>[2],
+      "replyToId" | "replyToAuthor" | "replyToBody"
+    > = {};
+    if (normalizedReplyToId) {
+      const accountId = resolveSignalAccount({
+        cfg: params.cfg,
+        accountId: params.accountId,
+      }).accountId;
+      const persistedContext = await resolveSignalReplyContextWithPersistence({
+        accountId,
+        to,
+        replyToId: normalizedReplyToId,
+      });
+      const replyToAuthor =
+        persistedContext?.ambiguous === true ? undefined : persistedContext?.author;
+      const replyToBody =
+        persistedContext?.ambiguous === true
+          ? ""
+          : [persistedContext?.body, formatSignalMediaText(persistedContext?.media ?? [])]
+              .filter(Boolean)
+              .join("\n");
+      replyOptions = {
+        replyToId: normalizedReplyToId,
+        ...(replyToAuthor ? { replyToAuthor } : {}),
+        ...(replyToBody ? { replyToBody } : {}),
+      };
+    }
+    return await send(to, text, {
+      cfg: params.cfg,
+      ...options,
+      maxBytes,
+      accountId: params.accountId ?? undefined,
+      assertDirectAdapterHandoff: params.assertDirectAdapterHandoff,
+      ...replyOptions,
+    });
+  };
 }
 
 function resolveSignalSendTarget(params: {
   cfg: Parameters<typeof resolveSignalAccount>[0]["cfg"];
-  accountId?: string;
+  accountId?: string | null;
   to: string;
 }) {
   return (
@@ -89,26 +150,39 @@ async function sendSignalOutbound(params: {
   to: string;
   text: string;
   mediaUrl?: string;
+  mediaAccess?: Parameters<SignalSendFn>[2]["mediaAccess"];
   mediaLocalRoots?: readonly string[];
   mediaReadFile?: (filePath: string) => Promise<Buffer>;
-  accountId?: string;
+  accountId?: string | null;
   deps?: { [channelId: string]: unknown };
+  replyToId?: string | null;
+  assertDirectAdapterHandoff?: () => void;
 }) {
-  const { send, maxBytes } = await resolveSignalSendContext(params);
+  const send = await createSignalOutboundSender(params);
   const to = resolveSignalSendTarget(params);
   return await send(to, params.text, {
-    cfg: params.cfg,
+    replyToId: params.replyToId,
     ...(params.mediaUrl ? { mediaUrl: params.mediaUrl } : {}),
+    ...(params.mediaAccess ? { mediaAccess: params.mediaAccess } : {}),
     ...(params.mediaLocalRoots?.length ? { mediaLocalRoots: params.mediaLocalRoots } : {}),
     ...(params.mediaReadFile ? { mediaReadFile: params.mediaReadFile } : {}),
-    maxBytes,
-    accountId: params.accountId ?? undefined,
   });
 }
 
-type SignalMessageContextExtras = {
-  deps?: { [channelId: string]: unknown };
-};
+function inferSignalTargetChatType(rawTo: string) {
+  const to = rawTo
+    .trim()
+    .replace(/^signal:/i, "")
+    .trim();
+  if (!to) {
+    return undefined;
+  }
+  const lower = normalizeLowercaseStringOrEmpty(to);
+  if (lower.startsWith("group:")) {
+    return "group" as const;
+  }
+  return "direct" as const;
+}
 
 function attachSignalVisibleText<T extends object>(result: T, visibleText: string) {
   const meta =
@@ -119,6 +193,7 @@ function attachSignalVisibleText<T extends object>(result: T, visibleText: strin
     ...result,
     meta: {
       ...meta,
+      visibleText,
       signalVisibleText: visibleText,
     },
   };
@@ -130,235 +205,23 @@ const signalMessageAdapter = defineChannelMessageAdapter({
     capabilities: {
       text: true,
       media: true,
+      payload: true,
+      replyTo: true,
+      messageSendingHooks: true,
     },
   },
   send: {
-    text: async (ctx) =>
-      await sendSignalOutbound({
-        cfg: ctx.cfg,
-        to: ctx.to,
-        text: ctx.text,
-        accountId: ctx.accountId ?? undefined,
-        deps: (ctx as typeof ctx & SignalMessageContextExtras).deps,
-      }),
-    media: async (ctx) =>
-      await sendSignalOutbound({
-        cfg: ctx.cfg,
-        to: ctx.to,
-        text: ctx.text,
-        mediaUrl: ctx.mediaUrl,
-        mediaLocalRoots: ctx.mediaLocalRoots,
-        mediaReadFile: ctx.mediaReadFile,
-        accountId: ctx.accountId ?? undefined,
-        deps: (ctx as typeof ctx & SignalMessageContextExtras).deps,
-      }),
+    text: sendSignalOutbound,
+    media: sendSignalOutbound,
   },
 });
-
-function inferSignalTargetChatType(rawTo: string) {
-  let to = rawTo.trim();
-  if (!to) {
-    return undefined;
-  }
-  if (/^signal:/i.test(to)) {
-    to = to.replace(/^signal:/i, "").trim();
-  }
-  if (!to) {
-    return undefined;
-  }
-  const lower = normalizeLowercaseStringOrEmpty(to);
-  if (lower.startsWith("group:")) {
-    return "group" as const;
-  }
-  if (lower.startsWith("username:") || lower.startsWith("u:")) {
-    return "direct" as const;
-  }
-  return "direct" as const;
-}
-
-function buildSignalBaseSessionKey(params: {
-  cfg: Parameters<typeof resolveSignalAccount>[0]["cfg"];
-  agentId: string;
-  accountId?: string | null;
-  peer: RoutePeer;
-}) {
-  return buildOutboundBaseSessionKey({ ...params, channel: "signal" });
-}
-
-function resolveSignalOutboundSessionRoute(params: {
-  cfg: Parameters<typeof resolveSignalAccount>[0]["cfg"];
-  agentId: string;
-  accountId?: string | null;
-  target: string;
-  resolvedTarget?: { to: string };
-}) {
-  const resolved = resolveSignalOutboundTarget(params.resolvedTarget?.to ?? params.target);
-  if (!resolved) {
-    return null;
-  }
-  const baseSessionKey = buildSignalBaseSessionKey({
-    cfg: params.cfg,
-    agentId: params.agentId,
-    accountId: params.accountId,
-    peer: resolved.peer,
-  });
-  return {
-    sessionKey: baseSessionKey,
-    baseSessionKey,
-    ...resolved,
-  };
-}
-
-async function sendFormattedSignalText(ctx: {
-  cfg: Parameters<typeof resolveSignalAccount>[0]["cfg"];
-  to: string;
-  text: string;
-  accountId?: string | null;
-  deps?: { [channelId: string]: unknown };
-  abortSignal?: AbortSignal;
-  onDeliveryResult?: Parameters<
-    NonNullable<ChannelOutboundAdapter["sendFormattedText"]>
-  >[0]["onDeliveryResult"];
-}) {
-  const { send, maxBytes } = await resolveSignalSendContext({
-    cfg: ctx.cfg,
-    accountId: ctx.accountId ?? undefined,
-    deps: ctx.deps,
-  });
-  const limit = resolveTextChunkLimit(ctx.cfg, "signal", ctx.accountId ?? undefined, {
-    fallbackLimit: 4000,
-  });
-  const to = resolveSignalSendTarget({
-    cfg: ctx.cfg,
-    accountId: ctx.accountId ?? undefined,
-    to: ctx.to,
-  });
-  const tableMode = resolveMarkdownTableMode({
-    cfg: ctx.cfg,
-    channel: "signal",
-    accountId: ctx.accountId ?? undefined,
-  });
-  let chunks =
-    limit === undefined
-      ? markdownToSignalTextChunks(ctx.text, Number.POSITIVE_INFINITY, { tableMode })
-      : markdownToSignalTextChunks(ctx.text, limit, { tableMode });
-  if (chunks.length === 0 && ctx.text) {
-    chunks = [{ text: ctx.text, styles: [] }];
-  }
-  const results = [];
-  for (const chunk of chunks) {
-    ctx.abortSignal?.throwIfAborted();
-    const result = await send(to, chunk.text, {
-      cfg: ctx.cfg,
-      maxBytes,
-      accountId: ctx.accountId ?? undefined,
-      textMode: "plain",
-      textStyles: chunk.styles,
-    });
-    const deliveryResult = attachChannelToResult(
-      "signal",
-      attachSignalVisibleText(result, chunk.text),
-    );
-    results.push(deliveryResult);
-    await ctx.onDeliveryResult?.(deliveryResult);
-  }
-  return results;
-}
-
-async function sendFormattedSignalMedia(ctx: {
-  cfg: Parameters<typeof resolveSignalAccount>[0]["cfg"];
-  to: string;
-  text: string;
-  mediaUrl: string;
-  mediaLocalRoots?: readonly string[];
-  mediaReadFile?: (filePath: string) => Promise<Buffer>;
-  accountId?: string | null;
-  deps?: { [channelId: string]: unknown };
-  abortSignal?: AbortSignal;
-}) {
-  ctx.abortSignal?.throwIfAborted();
-  const { send, maxBytes } = await resolveSignalSendContext({
-    cfg: ctx.cfg,
-    accountId: ctx.accountId ?? undefined,
-    deps: ctx.deps,
-  });
-  const to = resolveSignalSendTarget({
-    cfg: ctx.cfg,
-    accountId: ctx.accountId ?? undefined,
-    to: ctx.to,
-  });
-  const tableMode = resolveMarkdownTableMode({
-    cfg: ctx.cfg,
-    channel: "signal",
-    accountId: ctx.accountId ?? undefined,
-  });
-  const formatted = markdownToSignalTextChunks(ctx.text, Number.POSITIVE_INFINITY, {
-    tableMode,
-  })[0] ?? {
-    text: ctx.text,
-    styles: [],
-  };
-  const result = await send(to, formatted.text, {
-    cfg: ctx.cfg,
-    mediaUrl: ctx.mediaUrl,
-    mediaLocalRoots: ctx.mediaLocalRoots,
-    ...(ctx.mediaReadFile ? { mediaReadFile: ctx.mediaReadFile } : {}),
-    maxBytes,
-    accountId: ctx.accountId ?? undefined,
-    textMode: "plain",
-    textStyles: formatted.styles,
-  });
-  return attachChannelToResult("signal", attachSignalVisibleText(result, formatted.text));
-}
-
-async function registerDeliveredSignalApprovalPayloadForReactions(
-  params: Parameters<NonNullable<ChannelOutboundAdapter["afterDeliverPayload"]>>[0],
-) {
-  const account = resolveSignalAccount({
-    cfg: params.cfg,
-    accountId: params.target.accountId ?? undefined,
-  });
-  if (!account.config.account) {
-    return;
-  }
-  const { registerSignalApprovalReactionTargetForDeliveredPayload } =
-    await loadSignalApprovalReactionsModule();
-  registerSignalApprovalReactionTargetForDeliveredPayload({
-    cfg: params.cfg,
-    target: params.target,
-    payload: params.payload,
-    results: params.results,
-    targetAuthor: account.config.account,
-  });
-}
-
-async function renderSignalApprovalPayloadForReactions(
-  params: Parameters<NonNullable<ChannelOutboundAdapter["renderPresentation"]>>[0],
-) {
-  const account = resolveSignalAccount({
-    cfg: params.ctx.cfg,
-    accountId: params.ctx.accountId ?? undefined,
-  });
-  if (!account.config.account) {
-    return null;
-  }
-  const { addSignalApprovalReactionHintToStructuredPayload } =
-    await loadSignalApprovalReactionsModule();
-  return addSignalApprovalReactionHintToStructuredPayload({
-    cfg: params.ctx.cfg,
-    accountId: params.ctx.accountId ?? undefined,
-    to: params.ctx.to,
-    payload: params.payload,
-    targetAuthor: account.config.account,
-  });
-}
 
 export const signalPlugin: ChannelPlugin<ResolvedSignalAccount, SignalProbe> =
   createChatChannelPlugin({
     base: {
       ...createSignalPluginBase({
         setupWizard: signalSetupWizard,
-        setup: signalSetupAdapter,
+        setupContract: signalSetupContract,
       }),
       actions: signalMessageActions,
       approvalCapability: signalApprovalCapability,
@@ -385,7 +248,31 @@ export const signalPlugin: ChannelPlugin<ResolvedSignalAccount, SignalProbe> =
         targetPrefixes: ["signal"],
         normalizeTarget: normalizeSignalMessagingTarget,
         inferTargetChatType: ({ to }) => inferSignalTargetChatType(to),
-        resolveOutboundSessionRoute: (params) => resolveSignalOutboundSessionRoute(params),
+        resolveOutboundSessionRoute: (params) => {
+          const target = params.resolvedTarget?.to ?? params.target;
+          const resolved = resolveSignalOutboundTarget(target);
+          if (!resolved) {
+            return null;
+          }
+          const normalizedTarget = target.replace(/^signal:/i, "").trim();
+          const recipientSessionExact: true | "direct-alias" =
+            resolved.chatType === "group" || /^\+?\d{3,15}$/.test(normalizedTarget)
+              ? true
+              : "direct-alias";
+          const baseSessionKey = buildOutboundBaseSessionKey({
+            channel: "signal",
+            cfg: params.cfg,
+            agentId: params.agentId,
+            accountId: params.accountId,
+            peer: resolved.peer,
+          });
+          return {
+            sessionKey: baseSessionKey,
+            baseSessionKey,
+            recipientSessionExact,
+            ...resolved,
+          };
+        },
         targetResolver: {
           looksLikeId: looksLikeSignalTargetId,
           hint: "<E.164|uuid:ID|group:ID|signal:group:ID|signal:+E.164>",
@@ -455,10 +342,12 @@ export const signalPlugin: ChannelPlugin<ResolvedSignalAccount, SignalProbe> =
             lastProbeAt: snapshot.lastProbeAt ?? null,
           }),
         probeAccount: async ({ account, timeoutMs }) => {
-          const baseUrl = account.baseUrl;
-          const { probeSignal } = await loadSignalProbeModule();
-          return await probeSignal(baseUrl, timeoutMs, {
-            apiMode: account.config?.apiMode ?? "auto",
+          const { probeSignalAccount } = await loadSignalProbeModule();
+          return await probeSignalAccount({
+            baseUrl: account.baseUrl,
+            timeoutMs,
+            transportKind: account.transport.kind,
+            account: account.config.account,
           });
         },
         formatCapabilitiesProbe: ({ probe }) =>
@@ -476,8 +365,11 @@ export const signalPlugin: ChannelPlugin<ResolvedSignalAccount, SignalProbe> =
       gateway: {
         startAccount: async (ctx) => {
           const account = ctx.account;
-          ctx.setStatus({
+          const statusSink = createAccountStatusSink({
             accountId: account.accountId,
+            setStatus: ctx.setStatus,
+          });
+          statusSink({
             baseUrl: account.baseUrl,
           });
           ctx.log?.info(`[${account.accountId}] starting provider (${account.baseUrl})`);
@@ -486,9 +378,10 @@ export const signalPlugin: ChannelPlugin<ResolvedSignalAccount, SignalProbe> =
             accountId: account.accountId,
             config: ctx.cfg,
             runtime: ctx.runtime,
-            channelRuntime: ctx.channelRuntime,
+            channelRuntime: ctx.channelRuntime as PluginRuntime["channel"],
             abortSignal: ctx.abortSignal,
             mediaMaxMb: account.config.mediaMaxMb,
+            statusSink,
           });
         },
       },
@@ -499,16 +392,51 @@ export const signalPlugin: ChannelPlugin<ResolvedSignalAccount, SignalProbe> =
         idLabel: "signalNumber",
         message: PAIRING_APPROVED_MESSAGE,
         normalizeAllowEntry: createPairingPrefixStripper(/^signal:/i),
-        notify: async ({ cfg, id, message }) => {
+        notify: async ({ cfg, id, message, accountId }) => {
           await (
             await loadSignalSendRuntime()
           ).sendMessageSignal(id, message, {
             cfg,
+            accountId,
           });
         },
       },
     },
     security: signalSecurityAdapter,
+    threading: {
+      resolveReplyToMode: resolveSignalReplyToMode,
+      matchesToolContextTarget: ({ target, toolContext }) => {
+        const normalizedTarget = normalizeSignalMessagingTarget(target);
+        if (!normalizedTarget) {
+          return false;
+        }
+        return [toolContext.currentMessagingTarget, toolContext.currentChannelId].some(
+          (currentTarget) =>
+            currentTarget != null &&
+            normalizeSignalMessagingTarget(currentTarget) === normalizedTarget,
+        );
+      },
+      buildToolContext: ({ cfg, accountId, context, hasRepliedRef }) => {
+        const currentMessagingTarget = normalizeOptionalString(context.To);
+        const currentChatType =
+          context.ChatType === "direct" || context.ChatType === "group"
+            ? context.ChatType
+            : undefined;
+        return {
+          currentChannelId:
+            normalizeOptionalString(context.NativeChannelId) ?? currentMessagingTarget,
+          currentChatType,
+          currentMessagingTarget,
+          currentMessageId: context.ReplyToId ?? context.CurrentMessageId,
+          replyToMode: resolveSignalReplyToMode({
+            cfg,
+            accountId,
+            chatType: currentChatType,
+          }),
+          hasRepliedRef,
+        };
+      },
+    },
     outbound: {
       base: {
         deliveryMode: "direct",
@@ -551,80 +479,131 @@ export const signalPlugin: ChannelPlugin<ResolvedSignalAccount, SignalProbe> =
             payload,
             hint,
           }),
-        afterDeliverPayload: async (params) =>
-          await registerDeliveredSignalApprovalPayloadForReactions(params),
-        renderPresentation: async (params) => await renderSignalApprovalPayloadForReactions(params),
-        sendFormattedText: async ({
-          cfg,
-          to,
-          text,
-          accountId,
-          deps,
-          abortSignal,
-          onDeliveryResult,
-        }) =>
-          await sendFormattedSignalText({
-            cfg,
-            to,
-            text,
-            accountId,
-            deps,
-            abortSignal,
-            onDeliveryResult,
-          }),
-        sendFormattedMedia: async ({
-          cfg,
-          to,
-          text,
-          mediaUrl,
-          mediaLocalRoots,
-          mediaReadFile,
-          accountId,
-          deps,
-          abortSignal,
-        }) =>
-          await sendFormattedSignalMedia({
-            cfg,
-            to,
-            text,
-            mediaUrl,
-            mediaLocalRoots,
-            mediaReadFile,
-            accountId,
-            deps,
-            abortSignal,
-          }),
+        afterDeliverPayload: async (params) => {
+          const account = resolveSignalAccount({
+            cfg: params.cfg,
+            accountId: params.target.accountId ?? undefined,
+          });
+          const targetAuthor = normalizeOptionalString(account.config.account);
+          const targetAuthorUuid = normalizeOptionalString(account.config.accountUuid);
+          if (!targetAuthor && !targetAuthorUuid) {
+            return;
+          }
+          const { registerSignalApprovalReactionTargetForDeliveredPayload } =
+            await loadSignalApprovalReactionsModule();
+          await registerSignalApprovalReactionTargetForDeliveredPayload({
+            cfg: params.cfg,
+            target: { ...params.target, accountId: account.accountId },
+            payload: params.payload,
+            results: params.results,
+            targetAuthor,
+            targetAuthorUuid,
+          });
+        },
+        renderPresentation: async (params) => {
+          const account = resolveSignalAccount({
+            cfg: params.ctx.cfg,
+            accountId: params.ctx.accountId ?? undefined,
+          });
+          const targetAuthor = normalizeOptionalString(account.config.account);
+          const targetAuthorUuid = normalizeOptionalString(account.config.accountUuid);
+          if (!targetAuthor && !targetAuthorUuid) {
+            return null;
+          }
+          const { addSignalApprovalReactionHintToStructuredPayload } =
+            await loadSignalApprovalReactionsModule();
+          const payload = materializeSignalPresentationFallback(
+            params.payload,
+            params.presentation,
+          );
+          return addSignalApprovalReactionHintToStructuredPayload({
+            cfg: params.ctx.cfg,
+            accountId: params.ctx.accountId ?? undefined,
+            to: params.ctx.to,
+            payload,
+            targetAuthor,
+            targetAuthorUuid,
+          });
+        },
+        sendFormattedText: async (ctx) => {
+          const send = await createSignalOutboundSender(ctx);
+          const limit = resolveTextChunkLimit(ctx.cfg, "signal", ctx.accountId ?? undefined, {
+            fallbackLimit: 4000,
+          });
+          const to = resolveSignalSendTarget(ctx);
+          const tableMode = resolveMarkdownTableMode({
+            cfg: ctx.cfg,
+            channel: "signal",
+            accountId: ctx.accountId ?? undefined,
+          });
+          let chunks = markdownToSignalTextChunks(ctx.text, limit ?? Number.POSITIVE_INFINITY, {
+            tableMode,
+            chunkMode:
+              ctx.formatting?.chunkMode ?? resolveChunkMode(ctx.cfg, "signal", ctx.accountId),
+          }).filter((chunk) => chunk.text.trim());
+          if (chunks.length === 0 && ctx.text) {
+            chunks = [{ text: ctx.text, styles: [] }];
+          }
+          const effectiveReplyToMode =
+            ctx.replyToMode ??
+            resolveSignalReplyToMode({
+              cfg: ctx.cfg,
+              accountId: ctx.accountId,
+              chatType: inferSignalTargetChatType(to),
+            });
+          const nextReplyToId = createReplyToFanout({
+            replyToId: ctx.replyToId,
+            replyToIdSource: ctx.replyToIdSource,
+            replyToMode: effectiveReplyToMode,
+          });
+          const results = [];
+          for (const chunk of chunks) {
+            ctx.abortSignal?.throwIfAborted();
+            const result = await send(to, chunk.text, {
+              replyToId: nextReplyToId(),
+              textMode: "plain",
+              textStyles: chunk.styles,
+            });
+            const deliveryResult = attachChannelToResult(
+              "signal",
+              attachSignalVisibleText(result, chunk.text),
+            );
+            results.push(deliveryResult);
+            await ctx.onDeliveryResult?.(deliveryResult);
+          }
+          return results;
+        },
+        sendFormattedMedia: async (ctx) => {
+          ctx.abortSignal?.throwIfAborted();
+          const send = await createSignalOutboundSender(ctx);
+          const to = resolveSignalSendTarget(ctx);
+          const tableMode = resolveMarkdownTableMode({
+            cfg: ctx.cfg,
+            channel: "signal",
+            accountId: ctx.accountId ?? undefined,
+          });
+          const formatted = markdownToSignalTextChunks(ctx.text, Number.POSITIVE_INFINITY, {
+            tableMode,
+          })[0] ?? {
+            text: ctx.text,
+            styles: [],
+          };
+          const result = await send(to, formatted.text, {
+            replyToId: ctx.replyToId,
+            mediaUrl: ctx.mediaUrl,
+            ...(ctx.mediaAccess ? { mediaAccess: ctx.mediaAccess } : {}),
+            mediaLocalRoots: ctx.mediaLocalRoots,
+            ...(ctx.mediaReadFile ? { mediaReadFile: ctx.mediaReadFile } : {}),
+            textMode: "plain",
+            textStyles: formatted.styles,
+          });
+          return attachChannelToResult("signal", attachSignalVisibleText(result, formatted.text));
+        },
       },
       attachedResults: {
         channel: "signal",
-        sendText: async ({ cfg, to, text, accountId, deps }) =>
-          await sendSignalOutbound({
-            cfg,
-            to,
-            text,
-            accountId: accountId ?? undefined,
-            deps,
-          }),
-        sendMedia: async ({
-          cfg,
-          to,
-          text,
-          mediaUrl,
-          mediaLocalRoots,
-          mediaReadFile,
-          accountId,
-          deps,
-        }) =>
-          await sendSignalOutbound({
-            cfg,
-            to,
-            text,
-            mediaUrl,
-            mediaLocalRoots,
-            mediaReadFile,
-            accountId: accountId ?? undefined,
-            deps,
-          }),
+        sendText: sendSignalOutbound,
+        sendMedia: sendSignalOutbound,
       },
     },
   });

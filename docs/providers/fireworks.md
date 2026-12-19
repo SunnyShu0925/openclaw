@@ -7,143 +7,75 @@ read_when:
   - You are debugging Kimi thinking-off behavior on Fireworks
 ---
 
-[Fireworks](https://fireworks.ai) exposes open-weight and routed models through an OpenAI-compatible API. Install the official Fireworks provider plugin to use two pre-cataloged Kimi models and any Fireworks model or router id at runtime.
+[Fireworks](https://fireworks.ai) exposes open-weight and routed models through
+an OpenAI-compatible API. Follow
+[OpenAI-compatible providers](/providers/openai-compatible) for install, auth,
+and config; Fireworks-specific values are below.
 
-| Property        | Value                                                  |
-| --------------- | ------------------------------------------------------ |
-| Provider id     | `fireworks` (alias: `fireworks-ai`)                    |
-| Package         | `@openclaw/fireworks-provider`                         |
-| Auth env var    | `FIREWORKS_API_KEY`                                    |
-| Onboarding flag | `--auth-choice fireworks-api-key`                      |
-| Direct CLI flag | `--fireworks-api-key <key>`                            |
-| API             | OpenAI-compatible (`openai-completions`)               |
-| Base URL        | `https://api.fireworks.ai/inference/v1`                |
-| Default model   | `fireworks/accounts/fireworks/routers/kimi-k2p5-turbo` |
-| Default alias   | `Kimi K2.5 Turbo`                                      |
+| Property        | Value                                               |
+| --------------- | --------------------------------------------------- |
+| Provider id     | `fireworks` (alias: `fireworks-ai`)                 |
+| Package         | `@openclaw/fireworks-provider`                      |
+| Auth env var    | `FIREWORKS_API_KEY`                                 |
+| Onboarding flag | `--auth-choice fireworks-api-key`                   |
+| Direct CLI flag | `--fireworks-api-key <key>`                         |
+| API             | OpenAI-compatible (`openai-completions`)            |
+| Base URL        | `https://api.fireworks.ai/inference/v1`             |
+| Default model   | `fireworks/accounts/fireworks/routers/glm-5p3-fast` |
+| Default alias   | `GLM 5.3 Fast`                                      |
 
-## Getting started
-
-<Steps>
-  <Step title="Install the plugin">
-    ```bash
-    openclaw plugins install @openclaw/fireworks-provider
-    ```
-  </Step>
-  <Step title="Set the Fireworks API key">
-    <CodeGroup>
-
-```bash Onboarding
-openclaw onboard --auth-choice fireworks-api-key
-```
-
-```bash Direct flag
-openclaw onboard --non-interactive \
-  --auth-choice fireworks-api-key \
-  --fireworks-api-key "$FIREWORKS_API_KEY"
-```
-
-```bash Env only
-export FIREWORKS_API_KEY=fw-...
-```
-
-    </CodeGroup>
-
-    Onboarding stores the key against the `fireworks` provider in your auth profiles and sets the **Fire Pass** Kimi K2.5 Turbo router as the default model.
-
-  </Step>
-  <Step title="Verify the model is available">
-    ```bash
-    openclaw models list --provider fireworks
-    ```
-
-    The list should include `Kimi K2.6` and `Kimi K2.5 Turbo (Fire Pass)`. If `FIREWORKS_API_KEY` is unresolved, `openclaw models status --json` reports the missing credential under `auth.unusableProfiles`.
-
-  </Step>
-</Steps>
-
-## Non-interactive setup
-
-For scripted or CI installs, pass everything on the command line:
-
-```bash
-openclaw onboard --non-interactive \
-  --mode local \
-  --auth-choice fireworks-api-key \
-  --fireworks-api-key "$FIREWORKS_API_KEY" \
-  --skip-health \
-  --accept-risk
-```
+Onboarding stores the key against the `fireworks` provider and sets the
+[Fire Pass](https://docs.fireworks.ai/firepass) GLM 5.3 Fast router as the
+default model.
 
 ## Built-in catalog
 
-| Model ref                                              | Name                        | Input        | Context | Max output | Thinking             |
-| ------------------------------------------------------ | --------------------------- | ------------ | ------- | ---------- | -------------------- |
-| `fireworks/accounts/fireworks/models/kimi-k2p6`        | Kimi K2.6                   | text + image | 262,144 | 262,144    | Forced off           |
-| `fireworks/accounts/fireworks/routers/kimi-k2p5-turbo` | Kimi K2.5 Turbo (Fire Pass) | text + image | 256,000 | 256,000    | Forced off (default) |
+Setup saves connection settings and aliases without copying catalog rows into
+your config. Explicit `models.mode: "replace"` keeps catalog seeding enabled;
+custom model rows stay intact.
 
-<Note>
-  OpenClaw pins all Fireworks Kimi models to `thinking: off` because Kimi on Fireworks can leak chain-of-thought into the visible reply unless the request explicitly disables thinking. Routing the same model through [Moonshot](/providers/moonshot) directly preserves Kimi reasoning output. See [thinking modes](/tools/thinking) for switching between providers.
-</Note>
+| Model ref                                           | Name         | Input | Context | Max output | Thinking     |
+| --------------------------------------------------- | ------------ | ----- | ------- | ---------- | ------------ |
+| `fireworks/accounts/fireworks/routers/glm-5p3-fast` | GLM 5.3 Fast | text  | 256,000 | 256,000    | On (default) |
 
-## Custom Fireworks model ids
+OpenClaw keeps conservative 256,000-token context and output caps for GLM 5.3
+Fast. Fireworks documents a larger
+[native context window](https://fireworks.ai/models/fireworks/glm-5p3). The
+catalog uses the [Fast pricing](https://docs.fireworks.ai/serverless/pricing),
+not the standard rate.
 
-OpenClaw accepts any Fireworks model or router id at runtime. Use the exact id shown by Fireworks and prefix it with `fireworks/`. Dynamic resolution clones the Fire Pass template (text + image input, OpenAI-compatible API, default cost zero) and disables thinking automatically when the id matches the Kimi pattern. GLM dynamic ids are marked text-only unless you configure a custom model entry with image input.
+## Custom model ids
 
-```json5
-{
-  agents: {
-    defaults: {
-      model: {
-        primary: "fireworks/accounts/fireworks/models/<your-model-id>",
-      },
-    },
-  },
-}
-```
+OpenClaw accepts any Fireworks model or router id at runtime. Prefix the exact
+Fireworks id with `fireworks/`; OpenClaw strips the prefix and sends the rest
+as the `model` field:
 
-<AccordionGroup>
-  <Accordion title="How model id prefixing works">
-    Every Fireworks model ref in OpenClaw starts with `fireworks/` followed by the exact id or router path from the Fireworks platform. For example:
+- Router model: `fireworks/accounts/fireworks/routers/glm-5p3-fast`
+- Direct model: `fireworks/accounts/fireworks/models/<model-name>`
 
-    - Router model: `fireworks/accounts/fireworks/routers/kimi-k2p5-turbo`
-    - Direct model: `fireworks/accounts/fireworks/models/<model-name>`
+Dynamic ids use the Fire Pass template. GLM ids are text-only; other dynamic
+ids advertise text and image input. For a model with different capabilities,
+add a custom model entry with its supported input types.
 
-    OpenClaw strips the `fireworks/` prefix when constructing the API request and sends the remaining path to the Fireworks endpoint as the OpenAI-compatible `model` field.
+## Kimi thinking is forced off
 
-  </Accordion>
+Fireworks serves Kimi without a separate reasoning channel, so chain-of-thought
+can leak into the visible reply. For every Kimi model id, OpenClaw sends
+`thinking: { type: "disabled" }`, strips `reasoning`, `reasoning_effort`, and
+`reasoningEffort`, and offers only the `off` thinking level. For Kimi reasoning,
+route the model through [Moonshot](/providers/moonshot) instead.
 
-  <Accordion title="Why thinking is forced off for Kimi">
-    Fireworks serves Kimi without a separate reasoning channel, so chain-of-thought can surface in the visible `content` stream. On every Fireworks Kimi request OpenClaw sends `thinking: { type: "disabled" }` and strips `reasoning`, `reasoning_effort`, and `reasoningEffort` from the payload (`extensions/fireworks/stream.ts`). The provider policy (`extensions/fireworks/thinking-policy.ts`) advertises only the `off` thinking level for Kimi model ids, so manual `/think` switches and provider-policy surfaces stay aligned with the runtime contract.
+## Prompt caching
 
-    To use Kimi reasoning end-to-end, configure the [Moonshot provider](/providers/moonshot) and route the same model through it.
+Fireworks enables [prefix caching](https://docs.fireworks.ai/guides/prompt-caching)
+automatically. On the native endpoint, OpenClaw sends the prompt-cache key or
+session id as `prompt_cache_key` so repeated turns can reach the same replica.
+`cacheRetention: "none"` suppresses this affinity hint but does not disable
+Fireworks' cache.
 
-  </Accordion>
-
-  <Accordion title="Environment availability for the daemon">
-    If the Gateway runs as a managed service (launchd, systemd, Docker), the Fireworks key must be visible to that process — not just to your interactive shell.
-
-    <Warning>
-      A key exported only in an interactive shell will not help a launchd or systemd daemon unless that environment is imported there too. Set the key in `~/.openclaw/.env` or via `env.shellEnv` to make it readable from the gateway process.
-    </Warning>
-
-    OpenClaw loads `~/.openclaw/.env` when it loads config, so keys stored there reach managed gateway services on every platform. Restart the gateway (or re-run `openclaw doctor --fix`) after rotating the key.
-
-  </Accordion>
-</AccordionGroup>
-
-## Related
-
-<CardGroup cols={2}>
-  <Card title="Model providers" href="/concepts/model-providers" icon="layers">
-    Choosing providers, model refs, and failover behavior.
-  </Card>
-  <Card title="Thinking modes" href="/tools/thinking" icon="brain">
-    `/think` levels, provider policies, and routing reasoning-capable models.
-  </Card>
-  <Card title="Moonshot" href="/providers/moonshot" icon="moon">
-    Run Kimi with native thinking output through Moonshot's own API.
-  </Card>
-  <Card title="Troubleshooting" href="/help/troubleshooting" icon="wrench">
-    General troubleshooting and FAQ.
-  </Card>
-</CardGroup>
+Cache usage comes from the response body's
+`prompt_tokens_details.cached_tokens`. For dedicated deployments that report
+caching only in headers, OpenClaw uses `fireworks-cached-prompt-tokens` when
+`fireworks-prompt-tokens` matches the body usage. Body counters take
+precedence, including an explicit zero. Custom proxy endpoints keep their
+configured cache behavior.

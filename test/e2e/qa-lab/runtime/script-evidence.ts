@@ -1,20 +1,25 @@
-// Shared QA script evidence writer keeps producer logs and artifact paths bounded.
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
   buildScriptEvidenceSummary,
   QA_EVIDENCE_FILENAME,
+  readQaScenarioById,
   type QaEvidencePackageSource,
   type QaEvidenceStatus,
   type QaEvidenceSummaryJson,
   type QaProviderMode,
-} from "../../../../extensions/qa-lab/api.js";
+} from "../../../../extensions/qa-lab/test-api.js";
 import { readLoggingConfig } from "../../../../src/logging/config.js";
-import { withFullContextToolPayloadRedaction } from "../../../../src/logging/redact-internal.js";
-import { redactToolPayloadTextWithConfig } from "../../../../src/logging/redact.js";
+import { maskToken } from "../../../../src/logging/redact-mask.js";
+import {
+  getDefaultRedactPatterns,
+  redactText,
+  resolveRedactOptions,
+} from "../../../../src/logging/redact.js";
+import { redactRegisteredSecretValues } from "../../../../src/logging/secret-redaction-registry.js";
 import { DEFAULT_CHILD_OUTPUT_TAIL_BYTES } from "../../../helpers/bounded-child-output.js";
 
-export const DEFAULT_QA_SCRIPT_EVIDENCE_DETAILS_BYTES = 32 * 1024;
+const DEFAULT_QA_SCRIPT_EVIDENCE_DETAILS_BYTES = 32 * 1024;
 const QA_SCRIPT_STATUS_MATCH_CARRY_CHARS = 1024;
 const QA_SCRIPT_LOG_OVERFLOW_MESSAGE = "QA evidence log omitted: safe redaction buffer exceeded.\n";
 const QA_SCRIPT_DETAILS_OVERFLOW_MESSAGE =
@@ -29,8 +34,6 @@ type QaScriptEvidenceTarget = {
   codeRefs?: readonly string[];
   docsRefs?: readonly string[];
   id: string;
-  primaryCoverageIds?: readonly string[];
-  secondaryCoverageIds?: readonly string[];
   sourcePath: string;
   title: string;
 };
@@ -46,6 +49,7 @@ type QaScriptEvidenceResult = {
 
 type QaScriptEvidenceWriterOptions = {
   artifactBase: string;
+  coverageBinding?: "catalog" | "none";
   env?: NodeJS.ProcessEnv;
   evidenceMode?: "full" | "slim";
   logFileName: string;
@@ -53,6 +57,7 @@ type QaScriptEvidenceWriterOptions = {
   maxLogBytes?: number;
   packageSource?: QaEvidencePackageSource;
   primaryModel: string;
+  providerId?: string;
   providerMode: QaProviderMode;
   repoRoot: string;
   target: QaScriptEvidenceTarget;
@@ -105,8 +110,6 @@ function createSafeRedactionBuffer(maxBytes: number) {
       }
       const buffer = Buffer.from(chunk);
       if (totalBytes + buffer.byteLength > maxBytes) {
-        // Arbitrary configured patterns need the complete raw context. Omit an
-        // oversized log instead of truncating before redaction and leaking a tail.
         chunks.length = 0;
         totalBytes = 0;
         overflowed = true;
@@ -138,7 +141,6 @@ export function createQaScriptBlockedStatusTracker(blockedPatterns: readonly Reg
         pattern.lastIndex = 0;
         return pattern.test(text);
       });
-      // Keep enough overlap for a prerequisite phrase split across stream chunks.
       carry = text.slice(-QA_SCRIPT_STATUS_MATCH_CARRY_CHARS);
     },
     status(): QaScriptEvidenceStatus {
@@ -148,6 +150,17 @@ export function createQaScriptBlockedStatusTracker(blockedPatterns: readonly Reg
 }
 
 export function createQaScriptEvidenceWriter(options: QaScriptEvidenceWriterOptions) {
+  const coverage =
+    options.coverageBinding === "none" ? undefined : readQaScenarioById(options.target.id).coverage;
+  const evidenceTarget = {
+    codeRefs: options.target.codeRefs,
+    docsRefs: options.target.docsRefs,
+    id: options.target.id,
+    primaryCoverageIds: coverage?.primary ?? [],
+    secondaryCoverageIds: coverage?.secondary ?? [],
+    sourcePath: options.target.sourcePath,
+    title: options.target.title,
+  };
   const maxLogBytes = resolveByteLimit(options.maxLogBytes, DEFAULT_CHILD_OUTPUT_TAIL_BYTES);
   const logFile = resolveArtifactPath(options.artifactBase, options.logFileName);
   const maxDetailsBytes = resolveByteLimit(
@@ -156,7 +169,14 @@ export function createQaScriptEvidenceWriter(options: QaScriptEvidenceWriterOpti
   );
   const log = createSafeRedactionBuffer(maxLogBytes + DEFAULT_QA_SCRIPT_EVIDENCE_DETAILS_BYTES);
   const redact = (text: string) =>
-    redactToolPayloadTextWithConfig(text, withFullContextToolPayloadRedaction(readLoggingConfig()));
+    redactText(
+      redactRegisteredSecretValues(text, maskToken),
+      resolveRedactOptions({
+        mode: "tools",
+        patterns: [...(readLoggingConfig()?.redactPatterns ?? []), ...getDefaultRedactPatterns()],
+      }).patterns,
+      { fullContext: true },
+    );
   const boundedLogText = () => {
     if (log.overflowed()) {
       return utf8Tail(QA_SCRIPT_LOG_OVERFLOW_MESSAGE, maxLogBytes);
@@ -200,10 +220,11 @@ export function createQaScriptEvidenceWriter(options: QaScriptEvidenceWriterOpti
       generatedAt: new Date().toISOString(),
       packageSource: options.packageSource,
       primaryModel: options.primaryModel,
+      providerId: options.providerId,
       providerMode: options.providerMode,
       repoRoot: options.repoRoot,
       runner: "script",
-      targets: [options.target],
+      targets: [evidenceTarget],
       results: [
         {
           id: options.target.id,
@@ -214,6 +235,12 @@ export function createQaScriptEvidenceWriter(options: QaScriptEvidenceWriterOpti
       ],
     });
 
+  const writeLog = async () => {
+    await fs.mkdir(options.artifactBase, { recursive: true });
+    await fs.writeFile(logFile.absoluteFilePath, boundedLogText(), "utf8");
+    return { kind: "log", path: logFile.relativePath };
+  };
+
   return {
     appendLog(chunk: unknown) {
       log.append(String(chunk));
@@ -222,10 +249,10 @@ export function createQaScriptEvidenceWriter(options: QaScriptEvidenceWriterOpti
     logText() {
       return boundedLogText();
     },
+    writeLog,
     async write(result: QaScriptEvidenceResult) {
       const evidence = build(result);
-      await fs.mkdir(options.artifactBase, { recursive: true });
-      await fs.writeFile(logFile.absoluteFilePath, boundedLogText(), "utf8");
+      await writeLog();
       await writeJson(path.join(options.artifactBase, QA_EVIDENCE_FILENAME), evidence);
       await writeJson(path.join(options.artifactBase, "latest-run.json"), {
         qaEvidence: QA_EVIDENCE_FILENAME,

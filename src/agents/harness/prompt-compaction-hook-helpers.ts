@@ -1,163 +1,210 @@
-/**
- * Agent harness prompt and compaction hook helpers.
- *
- * Harness runtimes use this to run plugin hooks around prompt construction and
- * compaction while keeping hook failures non-fatal.
- */
+import { getAgentRunContext } from "../../infra/agent-run-registry.js";
+import { labelRuntimeContextText } from "../../llm/types.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import type { PluginHookPromptContinuity } from "../../plugins/hook-before-agent-start.types.js";
 import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
-import type {
-  PluginHookBeforeAgentStartResult,
-  PluginHookBeforePromptBuildResult,
-} from "../../plugins/types.js";
+import { projectMemoryBudgetForRun } from "../../plugins/project-memory-budget.js";
+import type { PersistedUserTurnMessage } from "../../sessions/user-turn-input.types.js";
 import { joinPresentTextSegments } from "../../shared/text/join-segments.js";
 import type { BootstrapContextRunKind } from "../bootstrap-mode.js";
+import type { CurrentInboundPromptContext } from "../embedded-agent-runner/run/params.js";
+import { buildCurrentInboundPrompt } from "../embedded-agent-runner/run/runtime-context-prompt.js";
+import type { EmbeddedRunAttemptParams } from "../embedded-agent-runner/run/types.js";
 import { wrapPluginSystemContextSection } from "../hook-system-context-boundary.js";
+import { resolvePluginTurnContext } from "../plugin-turn-context.js";
+import { pendingUpdateExecHint } from "../runtime-facts-prompt.js";
 import type { AgentMessage } from "../runtime/index.js";
 import { buildAgentHookContext, type AgentHarnessHookContext } from "./hook-context.js";
+import { settlePromptToolNarrowing } from "./prompt-tool-narrowing.js";
 
 const log = createSubsystemLogger("agents/harness");
 
-/** Prompt/developer-instruction pair after harness prompt-build hooks run. */
+const warnHookFailure = (hook: string) => (error: unknown) => {
+  log.warn(`${hook} hook failed: ${String(error)}`);
+  return undefined;
+};
+
 type AgentHarnessPromptBuildResult = {
   prompt: string;
   developerInstructions: string;
-  /** Span within prompt containing the original prompt input. */
+  systemPromptReplaced?: true;
+  threadDeveloperInstructions?: string;
+  turnDeveloperInstructions?: string;
+  toolsAllow?: string[];
   promptInputRange?: { start: number; end: number };
 };
 
-/** Runs before-prompt hooks and returns the adjusted prompt fields. */
+type AgentHarnessDeveloperInstructionBuilder = {
+  build: (params: { toolsAllow?: string[]; hasToolRestrictions: boolean }) => string | undefined;
+};
+
 export async function resolveAgentHarnessBeforePromptBuildResult(params: {
   prompt: string;
-  developerInstructions: string;
-  messages: unknown[];
+  currentInboundContext?: CurrentInboundPromptContext;
+  currentUserMessage?: string | Pick<PersistedUserTurnMessage, "content" | "idempotencyKey">;
+  currentUserMessageId?: string;
+  developerInstructions: string | AgentHarnessDeveloperInstructionBuilder;
+  messages: unknown[] | (() => Promise<unknown[]>);
   ctx: AgentHarnessHookContext;
-  beforeAgentStartResult?: PluginHookBeforeAgentStartResult;
   bootstrapContextRunKind?: BootstrapContextRunKind;
+  toolAuthority?: {
+    fingerprint?: string;
+    activeToolNames: () => readonly string[];
+    assertActive: () => void;
+  };
+  continuity?: PluginHookPromptContinuity;
+  /** The turn's callable tool names and exec inputs, for per-turn exec guidance. */
+  execContext?: Pick<EmbeddedRunAttemptParams, "execOverrides" | "bashElevated"> & {
+    toolNames: () => readonly string[];
+  };
 }): Promise<AgentHarnessPromptBuildResult> {
-  const hookRunner = getGlobalHookRunner();
-  const hasPrecomputedBeforeAgentStartResult = "beforeAgentStartResult" in params;
-  // heartbeat_prompt_contribution fires only on heartbeat turns. Harness runtimes
-  // (e.g. the Codex app-server) build the prompt through this helper rather than
-  // the embedded runner's resolvePromptBuildHookResult, so the hook must run from
-  // here too — otherwise it never fires on those runtimes.
-  const isHeartbeatTurn =
-    params.ctx.trigger === "heartbeat" && params.bootstrapContextRunKind !== "commitment-only";
-  const hasHeartbeatContribution =
-    isHeartbeatTurn && Boolean(hookRunner?.hasHooks("heartbeat_prompt_contribution"));
-  if (
-    !hasPrecomputedBeforeAgentStartResult &&
-    !hasHeartbeatContribution &&
-    !hookRunner?.hasHooks("before_prompt_build") &&
-    !hookRunner?.hasHooks("before_agent_start")
-  ) {
-    return {
-      prompt: params.prompt,
-      developerInstructions: params.developerInstructions,
-      promptInputRange: { start: 0, end: params.prompt.length },
-    };
-  }
-  const hookCtx = buildAgentHookContext(params.ctx);
-  const promptEvent = {
+  const inputPrompt = buildCurrentInboundPrompt({
+    context: params.currentInboundContext,
     prompt: params.prompt,
-    messages: params.messages,
+  });
+  const hookRunner = getGlobalHookRunner();
+  const hasPromptBuildHooks = Boolean(hookRunner?.hasHooks("before_prompt_build"));
+  const hookCtx = buildAgentHookContext(params.ctx);
+  const projectMemoryBudget = projectMemoryBudgetForRun(
+    hookCtx.runId ? getAgentRunContext(hookCtx.runId) : undefined,
+  );
+  const currentUserMessage = params.currentUserMessage;
+  const currentUserMessageText =
+    typeof currentUserMessage === "string"
+      ? currentUserMessage
+      : currentUserMessage
+        ? typeof currentUserMessage.content === "string"
+          ? currentUserMessage.content
+          : currentUserMessage.content
+              .flatMap((part) => (part.type === "text" ? [part.text] : []))
+              .join("\n")
+        : undefined;
+  const currentUserMessageId =
+    params.currentUserMessageId ??
+    (typeof currentUserMessage === "object" ? currentUserMessage.idempotencyKey : undefined);
+  const promptEvent = {
+    prompt: inputPrompt,
+    ...(currentUserMessageText !== undefined ? { currentUserMessage: currentUserMessageText } : {}),
+    ...(currentUserMessageId !== undefined ? { currentUserMessageId } : {}),
+    messages:
+      hasPromptBuildHooks || hookRunner?.hasHooks("agent_turn_prepare")
+        ? typeof params.messages === "function"
+          ? await params.messages()
+          : params.messages
+        : [],
   };
 
-  // Match the embedded runner's lifecycle order: heartbeat contributions are
-  // collected before prompt-build hooks so hook side effects stay deterministic.
-  const heartbeatResult =
-    hasHeartbeatContribution && hookRunner
-      ? await hookRunner
-          .runHeartbeatPromptContribution(
-            {
-              sessionKey: params.ctx.sessionKey,
-              agentId: params.ctx.agentId,
-              heartbeatName: "heartbeat",
-            },
-            hookCtx,
-          )
-          .catch((error: unknown) => {
-            log.warn(`heartbeat_prompt_contribution hook failed: ${String(error)}`);
-            return undefined;
-          })
-      : undefined;
-
-  // Support the newer before_prompt_build hook plus the deprecated
-  // before_agent_start hook during the prompt-build migration window.
-  const promptBuildResult = hookRunner?.hasHooks("before_prompt_build")
-    ? await hookRunner.runBeforePromptBuild(promptEvent, hookCtx).catch((error: unknown) => {
-        log.warn(`before_prompt_build hook failed: ${String(error)}`);
-        return undefined;
-      })
-    : undefined;
-  // The runner resolves before_agent_start during model selection. Reuse that
-  // result so legacy one-shot hooks do not run twice for the same turn.
-  const beforeAgentStartResult = hasPrecomputedBeforeAgentStartResult
-    ? params.beforeAgentStartResult
-    : hookRunner?.hasHooks("before_agent_start")
-      ? await hookRunner.runBeforeAgentStart(promptEvent, hookCtx).catch((error: unknown) => {
-          log.warn(
-            `deprecated before_agent_start hook failed during prompt build: ${String(error)}`,
-          );
-          return undefined;
-        })
-      : undefined;
-
-  const systemPrompt = resolvePromptBuildSystemPrompt({
-    developerInstructions: params.developerInstructions,
-    promptBuildResult,
-    beforeAgentStartResult,
+  const turnContext = await resolvePluginTurnContext({
+    config: params.ctx.config ?? {},
+    prompt: inputPrompt,
+    messages: promptEvent.messages,
+    hookCtx,
+    hookRunner,
   });
+  const promptBuildResult =
+    hookRunner && hasPromptBuildHooks
+      ? await hookRunner
+          .runBeforePromptBuild(promptEvent, hookCtx, projectMemoryBudget)
+          .catch(warnHookFailure("before_prompt_build"))
+      : undefined;
+  settlePromptToolNarrowing(promptBuildResult?.toolsAllow);
+  const developerInstructions = resolveDeveloperInstructions(
+    params.developerInstructions,
+    promptBuildResult?.toolsAllow,
+  );
+  const toolAuthority = params.toolAuthority;
+  const toolAuthorityFingerprint = toolAuthority?.fingerprint?.trim();
+  const authorizedPromptBuildResult =
+    hookRunner && toolAuthorityFingerprint && toolAuthority
+      ? await hookRunner
+          .runAuthorizedPromptBuild(
+            { ...promptEvent, ...(params.continuity ? { continuity: params.continuity } : {}) },
+            hookCtx,
+            {
+              toolAuthorityFingerprint,
+              activeToolNames: toolAuthority.activeToolNames(),
+              assertHostActive: toolAuthority.assertActive,
+              projectMemoryBudget,
+            },
+          )
+          .catch(warnHookFailure("authorized before_prompt_build"))
+      : undefined;
+  const exec = params.execContext;
+  const pendingUpdateHint =
+    exec && params.ctx.agentId && params.ctx.sessionKey
+      ? await pendingUpdateExecHint({
+          cfg: params.ctx.config,
+          agentId: params.ctx.agentId,
+          sessionKey: params.ctx.sessionKey,
+          sandboxAvailable: params.ctx.sandboxed,
+          execOverrides: exec.execOverrides,
+          bashElevated: exec.bashElevated,
+          capabilityToolNames: new Set(exec.toolNames()),
+        }).catch(warnHookFailure("pending-update hint"))
+      : undefined;
+  const replacementSystemPrompt = promptBuildResult?.systemPrompt;
+  const systemPromptReplaced = typeof replacementSystemPrompt === "string";
+  const systemPrompt = systemPromptReplaced ? replacementSystemPrompt : developerInstructions;
   const promptPrefix = joinPresentTextSegments([
-    heartbeatResult?.prependContext,
+    turnContext.prependContext,
     promptBuildResult?.prependContext,
-    beforeAgentStartResult?.prependContext,
+    authorizedPromptBuildResult?.prependContext,
   ]);
   const promptSuffix = joinPresentTextSegments([
-    heartbeatResult?.appendContext,
+    turnContext.appendContext,
     promptBuildResult?.appendContext,
-    beforeAgentStartResult?.appendContext,
+    authorizedPromptBuildResult?.appendContext,
+    pendingUpdateHint ? labelRuntimeContextText(pendingUpdateHint) : undefined,
   ]);
-  const prompt =
-    joinPresentTextSegments([promptPrefix, params.prompt, promptSuffix]) ?? params.prompt;
+  const prompt = joinPresentTextSegments([promptPrefix, inputPrompt, promptSuffix]) ?? inputPrompt;
   const promptInputStart =
-    params.prompt.length === 0
+    inputPrompt.length === 0
       ? (promptPrefix?.length ?? 0)
       : promptPrefix
         ? promptPrefix.length + 2
         : 0;
+  const prependSystemContext = wrapPluginSystemContextSection(
+    promptBuildResult?.prependSystemContext,
+  );
+  const appendSystemContext = wrapPluginSystemContextSection(
+    promptBuildResult?.appendSystemContext,
+  );
+  const turnDeveloperInstructions = joinPresentTextSegments([
+    prependSystemContext,
+    appendSystemContext,
+  ]);
   return {
     prompt,
+    ...(promptBuildResult?.toolsAllow !== undefined
+      ? { toolsAllow: promptBuildResult.toolsAllow }
+      : {}),
     developerInstructions:
-      joinPresentTextSegments([
-        wrapPluginSystemContextSection(promptBuildResult?.prependSystemContext),
-        wrapPluginSystemContextSection(beforeAgentStartResult?.prependSystemContext),
-        systemPrompt,
-        wrapPluginSystemContextSection(promptBuildResult?.appendSystemContext),
-        wrapPluginSystemContextSection(beforeAgentStartResult?.appendSystemContext),
-      ]) ?? systemPrompt,
+      joinPresentTextSegments([prependSystemContext, systemPrompt, appendSystemContext]) ??
+      systemPrompt,
+    ...(systemPromptReplaced ? { systemPromptReplaced: true as const } : {}),
+    ...(turnDeveloperInstructions
+      ? { threadDeveloperInstructions: systemPrompt, turnDeveloperInstructions }
+      : {}),
     promptInputRange: {
       start: promptInputStart,
-      end: promptInputStart + params.prompt.length,
+      end: promptInputStart + inputPrompt.length,
     },
   };
 }
 
-function resolvePromptBuildSystemPrompt(params: {
-  developerInstructions: string;
-  promptBuildResult?: PluginHookBeforePromptBuildResult;
-  beforeAgentStartResult?: PluginHookBeforeAgentStartResult;
-}): string {
-  if (typeof params.promptBuildResult?.systemPrompt === "string") {
-    return params.promptBuildResult.systemPrompt;
-  }
-  if (typeof params.beforeAgentStartResult?.systemPrompt === "string") {
-    return params.beforeAgentStartResult.systemPrompt;
-  }
-  return params.developerInstructions;
+function resolveDeveloperInstructions(
+  instructions: string | AgentHarnessDeveloperInstructionBuilder,
+  toolsAllow?: string[],
+): string {
+  return typeof instructions === "string"
+    ? instructions
+    : (instructions.build({
+        toolsAllow,
+        hasToolRestrictions:
+          toolsAllow !== undefined && !toolsAllow.some((name) => name.trim() === "*"),
+      }) ?? "");
 }
 
-/** Runs best-effort before-compaction hooks for a harness session. */
 export async function runAgentHarnessBeforeCompactionHook(params: {
   sessionFile: string;
   messages?: AgentMessage[];
@@ -181,7 +228,6 @@ export async function runAgentHarnessBeforeCompactionHook(params: {
   }
 }
 
-/** Runs best-effort after-compaction hooks for a harness session. */
 export async function runAgentHarnessAfterCompactionHook(params: {
   sessionFile: string;
   messages?: AgentMessage[];

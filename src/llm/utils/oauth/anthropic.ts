@@ -1,49 +1,23 @@
-/**
- * Anthropic OAuth flow (Claude Pro/Max)
- *
- * NOTE: This module uses Node.js http.createServer for the OAuth callback server.
- * It is only intended for CLI use, not browser environments.
- */
-
-import type { Server } from "node:http";
-import { toErrorObject } from "../../../infra/errors.js";
 import { readResponseWithLimit } from "../../../infra/http-body.js";
+import { startOAuthLoopbackCallbackServer } from "../../../infra/oauth-loopback-callback.js";
 import {
+  createOAuthRefreshError,
+  createOAuthRefreshResponseError,
   generateOAuthState,
   generatePKCE,
-  oauthErrorHtml,
-  oauthSuccessHtml,
   parseOAuthAuthorizationInput,
   resolveOAuthTokenExpiresAt,
 } from "../../../plugin-sdk/provider-oauth-runtime.js";
+import { providerAuthFailureFromOAuthError } from "../../../plugins/provider-auth-failure.js";
 import {
   buildOAuthRequestSignal,
   createOAuthLoginCancelledError,
   throwIfOAuthLoginAborted,
   withOAuthLoginAbort,
 } from "./abort.js";
-import type {
-  OAuthCredentials,
-  OAuthLoginCallbacks,
-  OAuthPrompt,
-  OAuthProviderInterface,
-} from "./types.js";
+import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.js";
 
-type CallbackServerInfo = {
-  server: Server;
-  cancelWait: () => void;
-  waitForCode: () => Promise<{ code: string; state: string } | null>;
-};
-
-type NodeApis = {
-  createServer: typeof import("node:http").createServer;
-};
-
-let nodeApis: NodeApis | null = null;
-let nodeApisPromise: Promise<NodeApis> | null = null;
-
-const decode = (s: string) => atob(s);
-const CLIENT_ID = decode("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl");
+const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const AUTHORIZE_URL = "https://claude.ai/oauth/authorize";
 const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 const DEFAULT_CALLBACK_HOST = "127.0.0.1";
@@ -51,6 +25,7 @@ const LOOPBACK_CALLBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 const CALLBACK_PORT = 53692;
 const CALLBACK_PATH = "/callback";
 const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}${CALLBACK_PATH}`;
+const CALLBACK_TIMEOUT_MS = 5 * 60 * 1000;
 
 function resolveCallbackHost(env: NodeJS.ProcessEnv = process.env): string {
   const host = env.OPENCLAW_OAUTH_CALLBACK_HOST?.trim() || DEFAULT_CALLBACK_HOST;
@@ -63,24 +38,7 @@ function resolveCallbackHost(env: NodeJS.ProcessEnv = process.env): string {
 const SCOPES =
   "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 
-/** Max response body bytes for Anthropic OAuth token endpoint (16 MiB). */
 const OAUTH_RESPONSE_MAX_BYTES = 16 * 1024 * 1024;
-
-async function getNodeApis(): Promise<NodeApis> {
-  if (nodeApis) {
-    return nodeApis;
-  }
-  if (!nodeApisPromise) {
-    if (typeof process === "undefined" || (!process.versions?.node && !process.versions?.bun)) {
-      throw new Error("Anthropic OAuth is only available in Node.js environments");
-    }
-    nodeApisPromise = import("node:http").then((httpModule) => ({
-      createServer: httpModule.createServer,
-    }));
-  }
-  nodeApis = await nodeApisPromise;
-  return nodeApis;
-}
 
 function formatErrorDetails(error: unknown): string {
   if (error instanceof Error) {
@@ -107,6 +65,8 @@ function formatErrorDetails(error: unknown): string {
   return String(error);
 }
 
+class TokenResponseError extends Error {}
+
 function formatTokenResponseParseContext(responseBody: string): string {
   return `bodyBytes=${Buffer.byteLength(responseBody, "utf8")}`;
 }
@@ -121,15 +81,14 @@ function parseTokenCredentials(
   let data: unknown;
   try {
     data = JSON.parse(responseBody);
-  } catch (error) {
-    throw new Error(
-      `${options.invalidJsonMessage} url=${TOKEN_URL}; ${formatTokenResponseParseContext(responseBody)}; details=${formatErrorDetails(error)}`,
-      { cause: error },
+  } catch {
+    throw new TokenResponseError(
+      `${options.invalidJsonMessage} url=${TOKEN_URL}; ${formatTokenResponseParseContext(responseBody)}`,
     );
   }
 
   if (!data || typeof data !== "object") {
-    throw new Error(
+    throw new TokenResponseError(
       `${options.invalidFieldsMessage} url=${TOKEN_URL}; ${formatTokenResponseParseContext(responseBody)}`,
     );
   }
@@ -143,7 +102,7 @@ function parseTokenCredentials(
     !record.refresh_token ||
     expires === undefined
   ) {
-    throw new Error(
+    throw new TokenResponseError(
       `${options.invalidFieldsMessage} url=${TOKEN_URL}; ${formatTokenResponseParseContext(responseBody)}`,
     );
   }
@@ -155,107 +114,74 @@ function parseTokenCredentials(
   };
 }
 
-async function startCallbackServer(expectedState: string): Promise<CallbackServerInfo> {
-  const { createServer } = await getNodeApis();
-
-  return new Promise((resolve, reject) => {
-    let settleWait: ((value: { code: string; state: string } | null) => void) | undefined;
-    const waitForCodePromise = new Promise<{ code: string; state: string } | null>(
-      (resolveWait) => {
-        let settled = false;
-        settleWait = (value) => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          resolveWait(value);
-        };
-      },
-    );
-
-    const server = createServer((req, res) => {
-      try {
-        const url = new URL(req.url || "", "http://localhost");
-        if (url.pathname !== CALLBACK_PATH) {
-          res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(oauthErrorHtml("Callback route not found."));
-          return;
-        }
-
-        const code = url.searchParams.get("code");
-        const state = url.searchParams.get("state");
-        const error = url.searchParams.get("error");
-
-        if (error) {
-          res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(oauthErrorHtml("Anthropic authentication did not complete.", `Error: ${error}`));
-          return;
-        }
-
-        if (!code || !state) {
-          res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(oauthErrorHtml("Missing code or state parameter."));
-          return;
-        }
-
-        if (state !== expectedState) {
-          res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(oauthErrorHtml("State mismatch."));
-          return;
-        }
-
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(oauthSuccessHtml("Anthropic authentication completed. You can close this window."));
-        settleWait?.({ code, state });
-      } catch {
-        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("Internal error");
-      }
-    });
-
-    const callbackHost = resolveCallbackHost();
-
-    server.on("error", (err) => {
-      reject(err);
-    });
-
-    server.listen(CALLBACK_PORT, callbackHost, () => {
-      resolve({
-        server,
-        cancelWait: () => {
-          settleWait?.(null);
-        },
-        waitForCode: () => waitForCodePromise,
-      });
-    });
+async function startCallbackServer(expectedState: string) {
+  if (typeof process === "undefined" || (!process.versions?.node && !process.versions?.bun)) {
+    throw new Error("Anthropic OAuth is only available in Node.js environments");
+  }
+  const callback = await startOAuthLoopbackCallbackServer({
+    redirectUrl: REDIRECT_URI,
+    expectedState,
+    timeoutMs: CALLBACK_TIMEOUT_MS,
+    bindHostname: resolveCallbackHost(),
   });
+  return {
+    cancelWait: () => void callback.close(),
+    waitForCode: async () => {
+      try {
+        const result = await callback.waitForCallback();
+        if (result.type === "oauth_error") {
+          throw providerAuthFailureFromOAuthError(result.error);
+        }
+        return { code: result.code, state: result.state };
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          (error.message === "OAuth callback timeout" ||
+            error.message === "OAuth callback cancelled")
+        ) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    close: callback.close,
+  };
 }
 
 async function postJson(
-  url: string,
   body: Record<string, string | number>,
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  signal?: AbortSignal,
 ): Promise<string> {
-  const timeoutMs = options.timeoutMs ?? 30_000;
-  throwIfOAuthLoginAborted(options.signal);
-  const response = await fetch(url, {
+  throwIfOAuthLoginAborted(signal);
+  const response = await fetch(TOKEN_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
     },
     body: JSON.stringify(body),
-    signal: buildOAuthRequestSignal({ signal: options.signal, timeoutMs }),
+    signal: buildOAuthRequestSignal({ signal, timeoutMs: 30_000 }),
   });
 
   const buffer = await readResponseWithLimit(response, OAUTH_RESPONSE_MAX_BYTES, {
-    onOverflow: ({ size }) => new Error(`Anthropic OAuth response too large: ${size} bytes`),
+    onOverflow: ({ size }) =>
+      new TokenResponseError(`Anthropic OAuth response too large: ${size} bytes`),
   });
-  const responseBody = new TextDecoder().decode(buffer);
+  const responseBody = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+
+  if (body.grant_type === "refresh_token") {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(responseBody);
+    } catch {}
+    if (!response.ok || (payload && typeof payload === "object" && "error" in payload)) {
+      throw createOAuthRefreshResponseError("Anthropic token refresh", response.status, payload);
+    }
+  }
 
   if (!response.ok) {
     throw new Error(
-      `HTTP request failed. status=${response.status}; url=${url}; body=${responseBody}`,
+      `HTTP request failed. status=${response.status}; url=${TOKEN_URL}; body=${responseBody}`,
     );
   }
 
@@ -272,7 +198,6 @@ async function exchangeAuthorizationCode(
   let responseBody: string;
   try {
     responseBody = await postJson(
-      TOKEN_URL,
       {
         grant_type: "authorization_code",
         client_id: CLIENT_ID,
@@ -281,7 +206,7 @@ async function exchangeAuthorizationCode(
         redirect_uri: redirectUri,
         code_verifier: verifier,
       },
-      { signal },
+      signal,
     );
   } catch (error) {
     if (signal?.aborted) {
@@ -299,23 +224,16 @@ async function exchangeAuthorizationCode(
   });
 }
 
-/**
- * Login with Anthropic OAuth (authorization code + PKCE)
- */
-export async function loginAnthropic(options: {
-  onAuth: (info: { url: string; instructions?: string }) => void;
-  onPrompt: (prompt: OAuthPrompt) => Promise<string>;
-  onProgress?: (message: string) => void;
-  onManualCodeInput?: () => Promise<string>;
-  signal?: AbortSignal;
-}): Promise<OAuthCredentials> {
+async function loginAnthropic(options: OAuthLoginCallbacks): Promise<OAuthCredentials> {
   throwIfOAuthLoginAborted(options.signal);
   const { verifier, challenge } = await generatePKCE();
   const expectedState = generateOAuthState();
   const server = await startCallbackServer(expectedState);
 
-  let code: string | undefined;
-  let state: string | undefined;
+  const parseAuthorizationInput = (input: string) => ({
+    code: parseOAuthAuthorizationInput(input, { state: expectedState }).code,
+    state: expectedState,
+  });
 
   try {
     throwIfOAuthLoginAborted(options.signal);
@@ -337,69 +255,29 @@ export async function loginAnthropic(options: {
     });
     throwIfOAuthLoginAborted(options.signal);
 
-    if (options.onManualCodeInput) {
-      let manualInput: string | undefined;
-      let manualError: Error | undefined;
-      const manualPromise = options
-        .onManualCodeInput()
-        .then((input) => {
-          manualInput = input;
-          server.cancelWait();
-        })
-        .catch((err: unknown) => {
-          manualError = err instanceof Error ? err : new Error(String(err));
-          server.cancelWait();
-        });
+    const manualPromise = options.onManualCodeInput?.().then(
+      (input) => {
+        server.cancelWait();
+        return input.trim() ? parseAuthorizationInput(input) : null;
+      },
+      (err: unknown) => {
+        server.cancelWait();
+        throw err instanceof Error ? err : new Error(String(err));
+      },
+    );
+    const callbackPromise = server.waitForCode();
+    let result = await withOAuthLoginAbort(
+      manualPromise
+        ? Promise.race([
+            manualPromise,
+            callbackPromise.then((callback) => callback ?? manualPromise),
+          ])
+        : callbackPromise,
+      options.signal,
+      server.cancelWait,
+    );
 
-      const result = await withOAuthLoginAbort(
-        server.waitForCode(),
-        options.signal,
-        server.cancelWait,
-      );
-
-      if (manualError) {
-        throw manualError;
-      }
-
-      if (result?.code) {
-        code = result.code;
-        state = result.state;
-      } else if (manualInput) {
-        const parsed = parseOAuthAuthorizationInput(manualInput);
-        if (parsed.state && parsed.state !== expectedState) {
-          throw new Error("OAuth state mismatch");
-        }
-        code = parsed.code;
-        state = parsed.state ?? expectedState;
-      }
-
-      if (!code) {
-        await withOAuthLoginAbort(manualPromise, options.signal, server.cancelWait);
-        if (manualError) {
-          throw toErrorObject(manualError, "Non-Error thrown");
-        }
-        if (manualInput) {
-          const parsed = parseOAuthAuthorizationInput(manualInput);
-          if (parsed.state && parsed.state !== expectedState) {
-            throw new Error("OAuth state mismatch");
-          }
-          code = parsed.code;
-          state = parsed.state ?? expectedState;
-        }
-      }
-    } else {
-      const result = await withOAuthLoginAbort(
-        server.waitForCode(),
-        options.signal,
-        server.cancelWait,
-      );
-      if (result?.code) {
-        code = result.code;
-        state = result.state;
-      }
-    }
-
-    if (!code) {
+    if (!result) {
       const input = await withOAuthLoginAbort(
         options.onPrompt({
           message: "Paste the authorization code or full redirect URL:",
@@ -408,51 +286,54 @@ export async function loginAnthropic(options: {
         options.signal,
         server.cancelWait,
       );
-      const parsed = parseOAuthAuthorizationInput(input);
-      if (parsed.state && parsed.state !== expectedState) {
-        throw new Error("OAuth state mismatch");
-      }
-      code = parsed.code;
-      state = parsed.state ?? expectedState;
-    }
-
-    if (!code) {
-      throw new Error("Missing authorization code");
-    }
-
-    if (!state) {
-      throw new Error("Missing OAuth state");
+      result = parseAuthorizationInput(input);
     }
 
     options.onProgress?.("Exchanging authorization code for tokens...");
-    return exchangeAuthorizationCode(code, state, verifier, REDIRECT_URI, options.signal);
+    return exchangeAuthorizationCode(
+      result.code,
+      result.state,
+      verifier,
+      REDIRECT_URI,
+      options.signal,
+    );
   } finally {
-    server.server.close();
+    await server.close();
   }
 }
 
-/**
- * Refresh Anthropic OAuth token
- */
-export async function refreshAnthropicToken(refreshToken: string): Promise<OAuthCredentials> {
+async function refreshAnthropicToken(refreshToken: string): Promise<OAuthCredentials> {
   let responseBody: string;
   try {
-    responseBody = await postJson(TOKEN_URL, {
+    responseBody = await postJson({
       grant_type: "refresh_token",
       client_id: CLIENT_ID,
       refresh_token: refreshToken,
     });
   } catch (error) {
-    throw new Error(
-      `Anthropic token refresh request failed. url=${TOKEN_URL}; details=${formatErrorDetails(error)}`,
+    throw createOAuthRefreshError(
+      error instanceof TokenResponseError
+        ? `${error.message} Sign in again.`
+        : "Anthropic token refresh request failed. Sign in again.",
+      { version: 1, phase: "token-response", outcome: "unknown" },
       { cause: error },
     );
   }
 
-  return parseTokenCredentials(responseBody, {
-    invalidJsonMessage: "Anthropic token refresh returned invalid JSON.",
-    invalidFieldsMessage: "Anthropic token refresh returned invalid token fields.",
-  });
+  try {
+    return parseTokenCredentials(responseBody, {
+      invalidJsonMessage: "Anthropic token refresh returned invalid JSON.",
+      invalidFieldsMessage: "Anthropic token refresh returned invalid token fields.",
+    });
+  } catch (cause) {
+    throw createOAuthRefreshError(
+      cause instanceof TokenResponseError
+        ? `${cause.message} Sign in again.`
+        : "Anthropic token refresh returned invalid credentials. Sign in again.",
+      { version: 1, phase: "after-token-response", outcome: "unknown" },
+      { cause },
+    );
+  }
 }
 
 export const anthropicOAuthProvider: OAuthProviderInterface = {
@@ -460,15 +341,7 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
   name: "Anthropic (Claude Pro/Max)",
   usesCallbackServer: true,
 
-  async login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-    return loginAnthropic({
-      onAuth: callbacks.onAuth,
-      onPrompt: callbacks.onPrompt,
-      onProgress: callbacks.onProgress,
-      onManualCodeInput: callbacks.onManualCodeInput,
-      signal: callbacks.signal,
-    });
-  },
+  login: loginAnthropic,
 
   async refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
     return refreshAnthropicToken(credentials.refresh);
@@ -477,9 +350,4 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
   getApiKey(credentials: OAuthCredentials): string {
     return credentials.access;
   },
-};
-
-export const testing = {
-  resolveCallbackHost,
-  redirectUri: REDIRECT_URI,
 };

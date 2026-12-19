@@ -1,16 +1,25 @@
-// Reads local agent/session state for status output.
-// This never contacts the gateway; it inspects configured agents and their read-only session stores.
-
 import path from "node:path";
 import { resolveAgentWorkspaceDir } from "../agents/agent-scope.js";
-import { resolveStorePath } from "../config/sessions/paths.js";
-import { listSessionEntries } from "../config/sessions/session-accessor.js";
+import { measureCliCommandStartup } from "../cli/command-startup-timing.js";
 import type { OpenClawConfig } from "../config/types.js";
 import { listGatewayAgentsBasic } from "../gateway/agent-list.js";
 import { pathExists } from "../infra/fs-safe.js";
+import {
+  evaluateAgentDatabaseAdmissions,
+  hasAgentDatabaseAdmissions,
+  recordAgentDatabaseAdmissions,
+  type AgentDatabaseAdmissionRefusal,
+} from "../state/agent-database-admission.js";
+import {
+  prepareStatusSessionStores,
+  STATUS_RECENT_SESSION_LIMIT,
+  type StatusSessionStores,
+} from "../status/session-stores.js";
 
 export type AgentLocalStatus = {
   id: string;
+  status?: "degraded";
+  admissionRefusal?: AgentDatabaseAdmissionRefusal;
   name?: string;
   workspaceDir: string | null;
   bootstrapPending: boolean | null;
@@ -20,28 +29,37 @@ export type AgentLocalStatus = {
   lastActiveAgeMs: number | null;
 };
 
-type AgentLocalStatusesResult = {
-  defaultId: string;
-  agents: AgentLocalStatus[];
-  totalSessions: number;
-  bootstrapPendingCount: number;
-};
+export type PreparedStatusLocalSnapshot = Awaited<ReturnType<typeof collectStatusLocalSnapshot>>;
+export type AgentLocalStatusesResult = ReturnType<PreparedStatusLocalSnapshot["publish"]>;
 
-/** Returns per-agent local workspace, bootstrap, session count, and last activity status. */
-export async function getAgentLocalStatuses(
-  cfg: OpenClawConfig,
-): Promise<AgentLocalStatusesResult> {
-  const agentList = listGatewayAgentsBasic(cfg);
+export async function collectStatusLocalSnapshot(cfg: OpenClawConfig) {
+  if (!hasAgentDatabaseAdmissions()) {
+    recordAgentDatabaseAdmissions(
+      await measureCliCommandStartup(
+        "status.agent-admission",
+        () => evaluateAgentDatabaseAdmissions(cfg),
+        { config: cfg },
+      ),
+    );
+  }
+  const agentList = await listGatewayAgentsBasic(cfg);
   const now = Date.now();
 
-  const statuses: AgentLocalStatus[] = [];
+  const sessionStores = await measureCliCommandStartup(
+    "status.session-stores",
+    () => prepareStatusSessionStores(cfg, agentList.agents, STATUS_RECENT_SESSION_LIMIT),
+    { config: cfg },
+  );
+  const workspaces = new Map<
+    string,
+    { workspaceDir: string | null; bootstrapPending: boolean | null }
+  >();
   for (const agent of agentList.agents) {
     const agentId = agent.id;
     const workspaceDir = (() => {
       try {
         return resolveAgentWorkspaceDir(cfg, agentId);
       } catch {
-        // A malformed workspace setting should not prevent status from showing other agents.
         return null;
       }
     })();
@@ -49,34 +67,46 @@ export async function getAgentLocalStatuses(
     const bootstrapPath = workspaceDir != null ? path.join(workspaceDir, "BOOTSTRAP.md") : null;
     const bootstrapPending = bootstrapPath != null ? await pathExists(bootstrapPath) : null;
 
-    const sessionsPath = resolveStorePath(cfg.session?.store, { agentId });
-    const sessions = listSessionEntries({ agentId, storePath: sessionsPath })
-      // Global/unknown buckets are aggregate compatibility entries, not agent activity.
-      .filter(({ sessionKey }) => sessionKey !== "global" && sessionKey !== "unknown")
-      .map(({ entry }) => entry);
-    const sessionsCount = sessions.length;
-    const lastUpdatedAt = sessions.reduce((max, e) => Math.max(max, e?.updatedAt ?? 0), 0);
-    const resolvedLastUpdatedAt = lastUpdatedAt > 0 ? lastUpdatedAt : null;
-    const lastActiveAgeMs = resolvedLastUpdatedAt ? now - resolvedLastUpdatedAt : null;
-
-    statuses.push({
-      id: agentId,
-      name: agent.name,
-      workspaceDir,
-      bootstrapPending,
-      sessionsPath,
-      sessionsCount,
-      lastUpdatedAt: resolvedLastUpdatedAt,
-      lastActiveAgeMs,
-    });
+    workspaces.set(agentId, { workspaceDir, bootstrapPending });
   }
-
-  const totalSessions = statuses.reduce((sum, s) => sum + s.sessionsCount, 0);
-  const bootstrapPendingCount = statuses.reduce((sum, s) => sum + (s.bootstrapPending ? 1 : 0), 0);
+  const defaultId = agentList.selectionRequired ? null : agentList.defaultId;
   return {
-    defaultId: agentList.defaultId,
-    agents: statuses,
-    totalSessions,
-    bootstrapPendingCount,
+    defaultId,
+    sessionStores,
+    publish(published: StatusSessionStores = sessionStores.publish()) {
+      const statuses: AgentLocalStatus[] = published.byAgent.map(
+        ({ agent, path: sessionsPath, count, recent }) => {
+          const lastUpdatedAt = recent[0]?.entry.updatedAt ?? 0;
+          const resolvedLastUpdatedAt = lastUpdatedAt > 0 ? lastUpdatedAt : null;
+          return {
+            id: agent.id,
+            ...(agent.admissionRefusal
+              ? { status: agent.status, admissionRefusal: agent.admissionRefusal }
+              : {}),
+            name: agent.name,
+            ...workspaces.get(agent.id)!,
+            sessionsPath,
+            sessionsCount: count,
+            lastUpdatedAt: resolvedLastUpdatedAt,
+            lastActiveAgeMs: resolvedLastUpdatedAt ? now - resolvedLastUpdatedAt : null,
+          };
+        },
+      );
+
+      const bootstrapPendingCount = statuses.reduce(
+        (sum, s) => sum + (s.bootstrapPending ? 1 : 0),
+        0,
+      );
+      return {
+        defaultId: defaultId
+          ? ((statuses.find(({ id }) => id === defaultId) ?? statuses[0])?.id ?? null)
+          : null,
+        ownership: agentList.ownership,
+        selectionRequired: agentList.selectionRequired,
+        agents: statuses,
+        totalSessions: published.count,
+        bootstrapPendingCount,
+      };
+    },
   };
 }

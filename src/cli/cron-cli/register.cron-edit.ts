@@ -1,156 +1,122 @@
-// Cron edit command registration and patch construction for existing jobs.
 import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
+  readNonBlankString,
+  readStringValue,
 } from "@openclaw/normalization-core/string-coerce";
 import type { Command } from "commander";
 import type { CronJob } from "../../cron/types.js";
-import { danger } from "../../globals.js";
-import { parseStrictPositiveInteger } from "../../infra/parse-finite-number.js";
+import { normalizeHttpWebhookUrl } from "../../cron/webhook-url.js";
 import { sanitizeAgentId } from "../../routing/session-key.js";
 import { defaultRuntime } from "../../runtime.js";
+import { getAsyncWorkSignal } from "../../shared/async-work-scope.js";
+import type { GatewayRpcOpts } from "../gateway-rpc.js";
 import { addGatewayClientOptions, callGatewayFromCli } from "../gateway-rpc.js";
+import { parseDurationMs } from "../parse-duration.js";
+import { CronCliError } from "./cron-cli-error.js";
+import { parseCronCommandArgv } from "./input-options.js";
+import { isUnknownCronGetMethodError, listCronJobsFromGateway } from "./list-jobs.js";
+import { createCronOutputCommand } from "./output-mode.js";
 import {
-  applyExistingCronSchedulePatch,
-  resolveCronEditScheduleRequest,
-} from "./schedule-options.js";
+  parseCronDeliveryPolicyOptions,
+  registerCronMutationOptions,
+  resolveCronExecutionPolicyOptions,
+} from "./register.cron-options.js";
+import { resolveCronEditSchedule } from "./schedule-options.js";
 import {
-  getCronChannelOptions,
-  parseCronCommandArgv,
+  assertCronCliJobSpec,
+  assertCronTimeoutSupported,
+  buildCronCommandShellArgvForGateway,
   parseCronCommandEnv,
-  parseCronFallbacks,
-  parseCronToolsAllow,
-  parseDurationMs,
+  parseCronNoOutputTimeoutOption,
+  parseCronStringList,
+  parseCronThinkingOption,
+  getCronChannelOptions,
+  handleCronCliError,
+  parseCronIntegerOption,
+  parseCronStringOption,
   warnIfCronSchedulerDisabled,
+  requireCronJobId,
 } from "./shared.js";
 import { normalizeCronSessionTargetOption, parseCronThreadIdOption } from "./thread-id-shared.js";
+import { readCronPayloadScript, readCronTriggerScript } from "./trigger-options.js";
 
-const CRON_EDIT_LOOKUP_PAGE_SIZE = 200;
-const CRON_EDIT_LOOKUP_MAX_PAGES = 50;
-
-const assignIf = (
-  target: Record<string, unknown>,
-  key: string,
-  value: unknown,
-  shouldAssign: boolean,
-) => {
-  if (shouldAssign) {
+function assignIf(target: Record<string, unknown>, key: string, value: unknown) {
+  if (value !== undefined) {
     target[key] = value;
   }
-};
-
-async function loadCronJobForEditSchedulePatch(
-  opts: Record<string, unknown>,
-  id: string,
-): Promise<CronJob | undefined> {
-  // Schedule patches need the existing job; page defensively because gateway stores can be large.
-  let offset = 0;
-  for (let page = 0; page < CRON_EDIT_LOOKUP_MAX_PAGES; page += 1) {
-    const listed = (await callGatewayFromCli("cron.list", opts, {
-      includeDisabled: true,
-      limit: CRON_EDIT_LOOKUP_PAGE_SIZE,
-      offset,
-    })) as { jobs?: CronJob[]; hasMore?: boolean; nextOffset?: number | null } | null;
-    const existing = (listed?.jobs ?? []).find((job) => job.id === id);
-    if (existing) {
-      return existing;
-    }
-    if (!listed?.hasMore || typeof listed.nextOffset !== "number") {
-      return undefined;
-    }
-    if (listed.nextOffset <= offset) {
-      throw new Error("cron.list pagination did not advance while looking up cron job");
-    }
-    offset = listed.nextOffset;
-  }
-  throw new Error("cron.list pagination exceeded maximum pages while looking up cron job");
 }
 
-async function readCronJobForEdit(opts: Record<string, unknown>, id: string): Promise<CronJob> {
-  return (await callGatewayFromCli("cron.get", opts, { id })) as CronJob;
+function parseClearableString(value: unknown, clear: unknown, flag: string) {
+  const parsed = parseCronStringOption(value, `--${flag}`);
+  if (parsed && clear) {
+    throw new CronCliError(`Use --${flag} or --clear-${flag}, not both`);
+  }
+  return clear ? null : parsed;
+}
+
+type CronJobForEdit = CronJob & { configRevision?: string };
+type CronEditOptions = GatewayRpcOpts &
+  Parameters<typeof resolveCronEditSchedule>[0] &
+  Record<string, unknown>;
+
+async function readCronJobForEdit(opts: GatewayRpcOpts, id: string): Promise<CronJobForEdit> {
+  try {
+    return (await callGatewayFromCli("cron.get", opts, { id })) as CronJobForEdit;
+  } catch (error) {
+    if (!isUnknownCronGetMethodError(error)) {
+      throw error;
+    }
+    const inventory = await listCronJobsFromGateway(
+      opts,
+      { includeDisabled: true },
+      { allowLegacyUnversionedPagination: true },
+    );
+    const existing = inventory.jobs.find((job) => job.id === id);
+    if (!existing) {
+      throw new CronCliError(`unknown automation id: ${id}`, { cause: error });
+    }
+    return existing;
+  }
 }
 
 export function registerCronEditCommand(cron: Command) {
   addGatewayClientOptions(
-    cron
-      .command("edit")
-      .description("Edit a cron job (patch fields)")
-      .argument("<id>", "Job id")
-      .option("--name <name>", "Set name")
-      .option("--description <text>", "Set description")
+    registerCronMutationOptions(
+      createCronOutputCommand(cron, "edit")
+        .description("Edit an automation (patch fields)")
+        .argument("<id>", "Job id"),
+      "edit",
+    )
+      .option("--clear-display-name", "Restore the stable name in list and detail views", false)
       .option("--enable", "Enable job", false)
       .option("--disable", "Disable job", false)
-      .option("--delete-after-run", "Delete one-shot job after it succeeds", false)
-      .option("--keep-after-run", "Keep one-shot job after it succeeds", false)
-      .option("--session <target>", "Session target (main|isolated)")
-      .option("--agent <id>", "Set agent id")
       .option("--clear-agent", "Unset agent and use default", false)
-      .option("--session-key <key>", "Set session key for job routing")
       .option("--clear-session-key", "Unset session key", false)
-      .option("--wake <mode>", "Wake mode (now|next-heartbeat)")
-      .option("--at <when>", "Set one-shot time (ISO, offset-less uses --tz) or duration like 20m")
-      .option("--every <duration>", "Set interval duration like 10m")
-      .option("--cron <expr>", "Set cron expression")
-      .option(
-        "--tz <iana>",
-        "Timezone for cron expressions (IANA; cron default: Gateway host local timezone)",
-      )
-      .option("--stagger <duration>", "Cron stagger window (e.g. 30s, 5m)")
-      .option("--exact", "Disable cron staggering (set stagger to 0)")
-      .option("--system-event <text>", "Set systemEvent payload")
-      .option("--message <text>", "Set agentTurn payload message")
-      .option("--command <shell>", "Set command payload run as sh -lc <shell> on the Gateway")
-      .option("--command-argv <json>", "Set command payload argv as JSON array of strings")
-      .option("--command-cwd <path>", "Set command payload working directory")
-      .option(
-        "--command-env <KEY=VALUE>",
-        "Set command payload environment overrides (repeatable)",
-        (value: string, previous: string[] | undefined) => [...(previous ?? []), value],
-      )
-      .option("--command-input <text>", "Set command payload stdin")
-      .option(
-        "--thinking <level>",
-        "Thinking level for agent jobs (off|minimal|low|medium|high|xhigh)",
-      )
+      .option("--clear-pacing", "Remove dynamic-cadence bounds", false)
+      .option("--clear-active-hours", "Remove the entire execution window", false)
+      .option("--clear-access", "Remove the per-job Access selection", false)
+      .option("--clear-idle-only", "Remove the per-job idle-only policy", false)
+      .option("--clear-trigger", "Remove the condition trigger", false)
       .option(
         "--clear-thinking",
         "Remove the per-job thinking override (restore normal cron thinking precedence)",
         false,
       )
-      .option("--model <model>", "Model override for agent jobs")
-      .option("--fallbacks <list>", "Fallback model list for agent jobs")
       .option("--clear-fallbacks", "Remove per-job fallback override", false)
       .option(
         "--clear-model",
         "Remove the per-job model override (restore normal cron model precedence)",
         false,
       )
-      .option("--timeout-seconds <n>", "Timeout seconds for agent or command jobs")
-      .option("--no-output-timeout-seconds <n>", "No-output timeout seconds for command jobs")
-      .option("--output-max-bytes <n>", "Maximum captured stdout/stderr bytes for command jobs")
-      .option("--light-context", "Enable lightweight bootstrap context for agent jobs")
       .option("--no-light-context", "Disable lightweight bootstrap context for agent jobs")
-      .option("--tools <list>", "Tool allow-list (e.g. exec,read,write or exec read write)")
       .option("--clear-tools", "Remove tool allow-list (use all tools)", false)
-      .option("--announce", "Fallback-deliver final text to a chat")
-      .option("--deliver", "Deprecated (use --announce). Fallback-delivers final text to a chat.")
-      .option("--no-deliver", "Disable runner fallback delivery")
-      .option("--webhook <url>", "POST the finished payload to a webhook URL")
-      .option("--channel <channel>", `Delivery channel (${getCronChannelOptions()})`)
-      .option(
-        "--to <dest>",
-        "Delivery destination (E.164, Telegram chatId, or Discord channel/user)",
-      )
-      .option("--thread-id <id>", "Telegram forum topic thread id")
-      .option("--account <id>", "Channel account id for delivery (multi-account setups)")
       .option("--clear-channel", "Unset the delivery channel", false)
       .option("--clear-to", "Unset the delivery destination", false)
       .option("--clear-thread-id", "Unset the Telegram forum topic thread id", false)
       .option("--clear-account", "Unset the per-job delivery account override", false)
-      .option(
-        "--best-effort-deliver",
-        "Do not fail job if delivery fails (also implies --announce when used alone)",
-      )
+      .option("--clear-delivery-target", "Remove dynamic owner targeting", false)
+      .option("--clear-direct-policy", "Remove the per-job direct-message policy", false)
       .option("--no-best-effort-deliver", "Fail job when delivery fails")
       .option("--failure-alert", "Enable failure alerts for this job")
       .option("--no-failure-alert", "Disable failure alerts for this job")
@@ -160,447 +126,501 @@ export function registerCronEditCommand(cron: Command) {
         `Failure alert channel (${getCronChannelOptions()})`,
       )
       .option("--failure-alert-to <dest>", "Failure alert destination")
+      .option("--failure-alert-thread-id <id>", "Thread ID for failure alerts")
       .option("--failure-alert-cooldown <duration>", "Minimum time between alerts (e.g. 1h, 30m)")
       .option("--failure-alert-include-skipped", "Count consecutive skipped runs toward alerts")
-      .option("--failure-alert-exclude-skipped", "Alert only on execution errors")
+      .option("--failure-alert-exclude-skipped", "Exclude skips except local-provider outages")
       .option("--failure-alert-mode <mode>", "Failure alert delivery mode (announce or webhook)")
       .option(
         "--failure-alert-account-id <id>",
         "Account ID for failure alert channel (multi-account setups)",
       )
-      .action(async (id, opts) => {
+      .action(async (idArg, opts: CronEditOptions) => {
         try {
-          const sessionTarget =
-            typeof opts.session === "string"
-              ? normalizeCronSessionTargetOption(opts.session)
-              : undefined;
+          const id = requireCronJobId(idArg);
+          if (opts.clearTools && opts.tools !== undefined) {
+            throw new CronCliError("Use --tools or --clear-tools, not both");
+          }
+          const scriptPath = parseCronStringOption(opts.script, "--script", readNonBlankString);
+          const commandShell = parseCronStringOption(opts.command, "--command", readNonBlankString);
+          const commandCwd = parseCronStringOption(
+            opts.commandCwd,
+            "--command-cwd",
+            readNonBlankString,
+          );
+          let existingJobPromise: Promise<CronJobForEdit> | undefined;
+          let expectedConfigRevision: string | undefined;
+          const readExistingCronJob = async (): Promise<CronJobForEdit> => {
+            const existing = await (existingJobPromise ??= readCronJobForEdit(opts, id));
+            if (typeof existing.configRevision === "string") {
+              expectedConfigRevision = existing.configRevision;
+            }
+            return existing;
+          };
+          const sessionTarget = normalizeCronSessionTargetOption(opts.session);
           if (typeof opts.session === "string" && !sessionTarget) {
-            throw new Error("--session must be main, isolated, current, or session:<id>");
+            throw new CronCliError("--session must be main, isolated, current, or session:<id>");
           }
-          if (sessionTarget === "main" && (opts.message || opts.command || opts.commandArgv)) {
-            throw new Error(
-              "Main jobs cannot use --message or --command; use --system-event or --session isolated.",
-            );
+          const systemEvent = readStringValue(opts.systemEvent);
+          const message = readStringValue(opts.message);
+          const initialPayloadKind = systemEvent
+            ? "systemEvent"
+            : scriptPath
+              ? "script"
+              : commandShell || opts.commandArgv
+                ? "command"
+                : message
+                  ? "agentTurn"
+                  : undefined;
+          if (sessionTarget && initialPayloadKind) {
+            await assertCronCliJobSpec({ sessionTarget, payload: { kind: initialPayloadKind } });
           }
+          const threadId = parseCronThreadIdOption(opts.threadId);
+          const deliveryFields = [
+            {
+              flag: "channel",
+              key: "channel",
+              value: readStringValue(opts.channel),
+              clear: opts.clearChannel,
+            },
+            { flag: "to", key: "to", value: readStringValue(opts.to), clear: opts.clearTo },
+            { flag: "thread-id", key: "threadId", value: threadId, clear: opts.clearThreadId },
+            {
+              flag: "account",
+              key: "accountId",
+              value: readStringValue(opts.account),
+              clear: opts.clearAccount,
+            },
+          ] as const;
           if (
-            (sessionTarget === "isolated" ||
-              sessionTarget === "current" ||
-              sessionTarget?.startsWith("session:")) &&
-            opts.systemEvent
+            sessionTarget === "main" &&
+            systemEvent !== undefined &&
+            deliveryFields.some(({ value }) => value !== undefined)
           ) {
-            throw new Error(
-              "Isolated jobs cannot use --system-event; use --message, --command, or --session main.",
+            throw new CronCliError(
+              "--channel, --to, --account, and --thread-id require an agentTurn job or a non-main command or script job with delivery.",
             );
           }
-          const hasWebhookDelivery = typeof opts.webhook === "string";
+          const webhookUrl =
+            typeof opts.webhook === "string"
+              ? (normalizeHttpWebhookUrl(opts.webhook) ?? undefined)
+              : undefined;
+          if (typeof opts.webhook === "string" && !webhookUrl) {
+            throw new CronCliError("--webhook must be a valid http(s) URL");
+          }
+          const hasWebhookDelivery = Boolean(webhookUrl);
           const deliveryModeFlagCount = [
             Boolean(opts.announce),
             typeof opts.deliver === "boolean",
             hasWebhookDelivery,
           ].filter(Boolean).length;
           if (deliveryModeFlagCount > 1) {
-            throw new Error("Choose at most one of --announce, --no-deliver, or --webhook.");
+            throw new CronCliError("Choose at most one of --announce, --no-deliver, or --webhook.");
           }
-          const patch: Record<string, unknown> = {};
-          if (typeof opts.name === "string") {
-            patch.name = opts.name;
+          const triggerScriptPath = parseCronStringOption(
+            opts.triggerScript,
+            "--trigger-script",
+            readNonBlankString,
+          );
+          if (opts.clearTrigger && (triggerScriptPath || opts.triggerOnce)) {
+            throw new CronCliError("Use --clear-trigger or trigger options, not both");
           }
-          if (typeof opts.description === "string") {
-            patch.description = opts.description;
+          const triggerScript = triggerScriptPath
+            ? await readCronTriggerScript(triggerScriptPath)
+            : undefined;
+          const patch: Record<string, unknown> = await resolveCronExecutionPolicyOptions(
+            opts,
+            readExistingCronJob,
+          );
+          assignIf(patch, "name", readStringValue(opts.name));
+          assignIf(
+            patch,
+            "displayName",
+            parseClearableString(opts.displayName, opts.clearDisplayName, "display-name"),
+          );
+          assignIf(patch, "description", readStringValue(opts.description));
+          for (const [key, on, off, flags] of [
+            ["enabled", opts.enable, opts.disable, "--enable or --disable"],
+            [
+              "deleteAfterRun",
+              opts.deleteAfterRun,
+              opts.keepAfterRun,
+              "--delete-after-run or --keep-after-run",
+            ],
+          ] as const) {
+            if (on && off) {
+              throw new CronCliError(`Choose ${flags}, not both`);
+            }
+            if (on || off) {
+              patch[key] = Boolean(on);
+            }
           }
-          if (opts.enable && opts.disable) {
-            throw new Error("Choose --enable or --disable, not both");
-          }
-          if (opts.enable) {
-            patch.enabled = true;
-          }
-          if (opts.disable) {
-            patch.enabled = false;
-          }
-          if (opts.deleteAfterRun && opts.keepAfterRun) {
-            throw new Error("Choose --delete-after-run or --keep-after-run, not both");
-          }
-          if (opts.deleteAfterRun) {
-            patch.deleteAfterRun = true;
-          }
-          if (opts.keepAfterRun) {
-            patch.deleteAfterRun = false;
-          }
-          if (typeof opts.session === "string") {
-            patch.sessionTarget = sessionTarget;
-          }
+          assignIf(patch, "sessionTarget", sessionTarget);
           if (typeof opts.wake === "string") {
             const wakeMode = opts.wake.trim();
             if (wakeMode !== "now" && wakeMode !== "next-heartbeat") {
-              throw new Error("--wake must be now or next-heartbeat");
+              throw new CronCliError("--wake must be now or next-heartbeat");
             }
             patch.wakeMode = wakeMode;
           }
-          if (opts.agent && opts.clearAgent) {
-            throw new Error("Use --agent or --clear-agent, not both");
+          const agentId = parseClearableString(opts.agent, opts.clearAgent, "agent");
+          assignIf(patch, "agentId", agentId ? sanitizeAgentId(agentId) : agentId);
+          assignIf(
+            patch,
+            "sessionKey",
+            parseClearableString(opts.sessionKey, opts.clearSessionKey, "session-key"),
+          );
+
+          const pacingMin = parseCronStringOption(opts.pacingMin, "--pacing-min");
+          const pacingMax = parseCronStringOption(opts.pacingMax, "--pacing-max");
+          const hasPacing = pacingMin !== undefined || pacingMax !== undefined;
+          if (opts.clearPacing && hasPacing) {
+            throw new CronCliError("Use --clear-pacing or pacing bounds, not both");
           }
-          if (typeof opts.agent === "string" && opts.agent.trim()) {
-            patch.agentId = sanitizeAgentId(opts.agent.trim());
+          if (opts.clearPacing) {
+            patch.pacing = null;
+          } else if (hasPacing) {
+            const existing = await readExistingCronJob();
+            patch.pacing = {
+              ...existing.pacing,
+              ...(pacingMin ? { min: pacingMin } : {}),
+              ...(pacingMax ? { max: pacingMax } : {}),
+            };
           }
-          if (opts.clearAgent) {
-            patch.agentId = null;
-          }
-          if (opts.sessionKey && opts.clearSessionKey) {
-            throw new Error("Use --session-key or --clear-session-key, not both");
-          }
-          if (typeof opts.sessionKey === "string" && opts.sessionKey.trim()) {
-            patch.sessionKey = opts.sessionKey.trim();
-          }
-          if (opts.clearSessionKey) {
-            patch.sessionKey = null;
+          if (opts.clearTrigger) {
+            patch.trigger = null;
+          } else if (triggerScript !== undefined || opts.triggerOnce) {
+            const { trigger } = await readExistingCronJob();
+            if (triggerScript === undefined && !trigger) {
+              throw new CronCliError(
+                "--trigger-once requires an existing trigger or --trigger-script",
+              );
+            }
+            patch.trigger = {
+              ...trigger,
+              ...(triggerScript !== undefined ? { script: triggerScript } : {}),
+              ...(opts.triggerOnce ? { once: true } : {}),
+            };
           }
 
-          const scheduleRequest = resolveCronEditScheduleRequest({
-            at: opts.at,
-            cron: opts.cron,
-            every: opts.every,
-            exact: opts.exact,
-            stagger: opts.stagger,
-            tz: opts.tz,
-          });
-          if (scheduleRequest.kind === "direct") {
-            if (
-              scheduleRequest.schedule.kind === "cron" &&
-              scheduleRequest.schedule.tz === undefined
-            ) {
-              const existing = await readCronJobForEdit(opts, String(id));
-              patch.schedule =
-                existing.schedule.kind === "cron" && existing.schedule.tz !== undefined
-                  ? { ...scheduleRequest.schedule, tz: existing.schedule.tz }
-                  : scheduleRequest.schedule;
-            } else {
-              patch.schedule = scheduleRequest.schedule;
-            }
-          } else if (scheduleRequest.kind === "patch-existing-cron") {
-            const existing = await loadCronJobForEditSchedulePatch(opts, String(id));
-            if (!existing) {
-              throw new Error(`unknown cron job id: ${id}`);
-            }
-            patch.schedule = applyExistingCronSchedulePatch(existing.schedule, scheduleRequest);
-          }
+          assignIf(patch, "schedule", await resolveCronEditSchedule(opts, readExistingCronJob));
 
-          const hasSystemEventPatch = typeof opts.systemEvent === "string";
-          const commandShell = normalizeOptionalString(opts.command);
+          const deliveryPolicy = parseCronDeliveryPolicyOptions(opts);
+          const hasDeliveryPolicy = Object.keys(deliveryPolicy).length > 0;
+          const hasSystemEventPatch = systemEvent !== undefined;
           const commandArgv = parseCronCommandArgv(opts.commandArgv);
+          const commandEnv = parseCronCommandEnv(opts.commandEnv);
           if (commandShell && commandArgv) {
-            throw new Error(
+            throw new CronCliError(
               "Pass command payload either with --command or --command-argv, not both.",
             );
           }
-          const model = normalizeOptionalString(opts.model);
-          if (model && opts.clearModel) {
-            throw new Error("Use --model or --clear-model, not both");
+          for (const [flag, value, clear] of [
+            ["model", opts.model, opts.clearModel],
+            ["thinking", opts.thinking, opts.clearThinking],
+            ["fallbacks", opts.fallbacks, opts.clearFallbacks],
+          ] as const) {
+            if (typeof value === "string" && clear) {
+              throw new CronCliError(`Use --${flag} or --clear-${flag}, not both`);
+            }
           }
-          const thinking = normalizeOptionalString(opts.thinking);
-          if (thinking && opts.clearThinking) {
-            throw new Error("Use --thinking or --clear-thinking, not both");
-          }
-          const fallbacks = parseCronFallbacks(opts.fallbacks);
-          if (typeof opts.fallbacks === "string" && opts.clearFallbacks) {
-            throw new Error("Use --fallbacks or --clear-fallbacks, not both");
-          }
-          const toolsAllow = parseCronToolsAllow(opts.tools);
-          const rawTimeoutSeconds =
-            opts.timeoutSeconds === undefined ? undefined : String(opts.timeoutSeconds).trim();
-          if (rawTimeoutSeconds !== undefined && !/^\d+$/u.test(rawTimeoutSeconds)) {
-            throw new Error("Invalid --timeout-seconds (must be a positive integer).");
-          }
-          const timeoutSeconds =
-            rawTimeoutSeconds === undefined ? undefined : Number(rawTimeoutSeconds);
-          const hasTimeoutSeconds =
-            typeof timeoutSeconds === "number" &&
-            Number.isSafeInteger(timeoutSeconds) &&
-            timeoutSeconds > 0;
-          if (rawTimeoutSeconds !== undefined && !hasTimeoutSeconds) {
-            throw new Error("Invalid --timeout-seconds (must be a positive integer).");
-          }
-          const rawNoOutputTimeoutSeconds =
-            opts.noOutputTimeoutSeconds ??
-            (typeof opts.outputTimeoutSeconds === "string" ||
-            typeof opts.outputTimeoutSeconds === "number"
-              ? opts.outputTimeoutSeconds
-              : undefined);
-          const noOutputTimeoutSeconds = parseStrictPositiveInteger(rawNoOutputTimeoutSeconds);
-          if (rawNoOutputTimeoutSeconds !== undefined && noOutputTimeoutSeconds === undefined) {
-            throw new Error("Invalid --no-output-timeout-seconds (must be a positive integer).");
-          }
-          const outputMaxBytes = parseStrictPositiveInteger(opts.outputMaxBytes);
-          if (opts.outputMaxBytes !== undefined && outputMaxBytes === undefined) {
-            throw new Error("Invalid --output-max-bytes (must be a positive integer).");
-          }
-          const hasDeliveryModeFlag =
-            opts.announce || typeof opts.deliver === "boolean" || hasWebhookDelivery;
-          const threadId = parseCronThreadIdOption(opts.threadId);
-          const hasDeliveryThreadId = typeof threadId === "number";
-          const hasDeliveryTarget =
-            typeof opts.channel === "string" ||
-            typeof opts.to === "string" ||
-            hasDeliveryThreadId ||
-            Boolean(opts.clearChannel) ||
-            Boolean(opts.clearTo) ||
-            Boolean(opts.clearThreadId);
-          const hasDeliveryAccount = typeof opts.account === "string" || Boolean(opts.clearAccount);
+          const model = opts.clearModel ? null : normalizeOptionalString(opts.model);
+          const thinking = opts.clearThinking ? null : normalizeOptionalString(opts.thinking);
+          const fallbacks = opts.clearFallbacks
+            ? null
+            : parseCronStringList(readStringValue(opts.fallbacks));
+          const toolsAllow = opts.clearTools ? ["*"] : parseCronStringList(opts.tools);
+          const timeoutSeconds = parseCronIntegerOption(
+            opts.timeoutSeconds,
+            "--timeout-seconds",
+            "non-negative",
+          );
+          const hasTimeoutSeconds = timeoutSeconds !== undefined;
+          const noOutputTimeoutSeconds = parseCronNoOutputTimeoutOption(opts);
+          const outputMaxBytes = parseCronIntegerOption(opts.outputMaxBytes, "--output-max-bytes");
+          const scriptTimeoutSeconds = parseCronIntegerOption(
+            opts.scriptTimeoutSeconds,
+            "--script-timeout-seconds",
+          );
+          const scriptToolBudget = parseCronIntegerOption(
+            opts.scriptToolBudget,
+            "--script-tool-budget",
+          );
+
+          const hasDeliveryModeFlag = deliveryModeFlagCount > 0;
+          const changesRecipient = Boolean(
+            normalizeOptionalString(opts.to) || threadId || webhookUrl,
+          );
+          const hasDeliveryTarget = deliveryFields.some(
+            ({ value, clear }) => value !== undefined || clear,
+          );
           const hasBestEffort = typeof opts.bestEffortDeliver === "boolean";
-          if (hasWebhookDelivery && (hasDeliveryTarget || hasDeliveryAccount)) {
-            throw new Error("--webhook cannot be combined with chat delivery options.");
+          if (hasWebhookDelivery && hasDeliveryTarget) {
+            throw new CronCliError("--webhook cannot be combined with chat delivery options.");
           }
-          if (typeof opts.channel === "string" && opts.clearChannel) {
-            throw new Error("Use --channel or --clear-channel, not both");
+          for (const { flag, value, clear } of deliveryFields) {
+            if (value !== undefined && clear) {
+              throw new CronCliError(`Use --${flag} or --clear-${flag}, not both`);
+            }
           }
-          if (typeof opts.to === "string" && opts.clearTo) {
-            throw new Error("Use --to or --clear-to, not both");
+
+          const commandInput = readStringValue(opts.commandInput);
+          const hasCommandSpecificPayloadField = [
+            commandShell,
+            commandArgv,
+            commandCwd,
+            commandInput,
+            opts.commandEnv,
+            noOutputTimeoutSeconds,
+            outputMaxBytes,
+          ].some((value) => value !== undefined);
+          const hasAgentTurnSpecificPayloadField =
+            [message, model, fallbacks, thinking].some((value) => value !== undefined) ||
+            [opts.lightContext, opts.skipIfScratchEmpty, opts.includeReasoning].some(
+              (value) => typeof value === "boolean",
+            );
+          const hasScriptSpecificPayloadField = [
+            scriptPath,
+            scriptTimeoutSeconds,
+            scriptToolBudget,
+          ].some((value) => value !== undefined);
+          if (hasTimeoutSeconds && hasScriptSpecificPayloadField) {
+            assertCronTimeoutSupported("script");
           }
-          if (hasDeliveryThreadId && opts.clearThreadId) {
-            throw new Error("Use --thread-id or --clear-thread-id, not both");
+          if (hasTimeoutSeconds && hasSystemEventPatch) {
+            assertCronTimeoutSupported("systemEvent");
           }
-          if (typeof opts.account === "string" && opts.clearAccount) {
-            throw new Error("Use --account or --clear-account, not both");
-          }
-          const hasCommandSpecificPayloadField =
-            Boolean(commandShell) ||
-            Boolean(commandArgv) ||
-            typeof opts.commandCwd === "string" ||
-            typeof opts.commandInput === "string" ||
-            opts.commandEnv !== undefined ||
-            noOutputTimeoutSeconds !== undefined ||
-            outputMaxBytes !== undefined;
-          let timeoutOnlyPayloadKind: "agentTurn" | "command" | undefined;
+          const requestedPayloadKinds = (
+            [
+              ["systemEvent", hasSystemEventPatch],
+              ["agentTurn", hasAgentTurnSpecificPayloadField],
+              ["command", hasCommandSpecificPayloadField],
+              ["script", hasScriptSpecificPayloadField],
+            ] as const
+          )
+            .filter(([, requested]) => requested)
+            .map(([kind]) => kind);
+          let payloadKind: CronJob["payload"]["kind"] | undefined = requestedPayloadKinds[0];
           if (
-            hasTimeoutSeconds &&
-            !hasCommandSpecificPayloadField &&
-            typeof opts.message !== "string" &&
-            !model &&
-            typeof opts.fallbacks !== "string" &&
-            !opts.clearFallbacks &&
-            !thinking &&
-            !opts.clearThinking &&
-            typeof opts.lightContext !== "boolean" &&
-            typeof opts.tools !== "string" &&
-            !Array.isArray(opts.tools) &&
-            !opts.clearTools
+            requestedPayloadKinds.length === 0 &&
+            (hasTimeoutSeconds || toolsAllow !== undefined)
           ) {
-            const existing = await loadCronJobForEditSchedulePatch(opts, String(id));
-            timeoutOnlyPayloadKind = existing?.payload.kind === "command" ? "command" : "agentTurn";
+            const existingJob = await readExistingCronJob();
+            payloadKind = existingJob.payload.kind;
+            if (hasTimeoutSeconds) {
+              assertCronTimeoutSupported(payloadKind);
+            }
+          } else if (requestedPayloadKinds.length > 1) {
+            throw new CronCliError("Choose at most one payload change");
           }
-          const hasAgentTurnPayloadField =
-            typeof opts.message === "string" ||
-            Boolean(model) ||
-            Boolean(opts.clearModel) ||
-            typeof opts.fallbacks === "string" ||
-            Boolean(opts.clearFallbacks) ||
-            Boolean(thinking) ||
-            Boolean(opts.clearThinking) ||
-            (hasTimeoutSeconds &&
-              !hasCommandSpecificPayloadField &&
-              timeoutOnlyPayloadKind !== "command") ||
-            typeof opts.lightContext === "boolean" ||
-            typeof opts.tools === "string" ||
-            Array.isArray(opts.tools) ||
-            opts.clearTools;
-          const hasCommandPayloadField =
-            hasCommandSpecificPayloadField ||
-            (hasTimeoutSeconds &&
-              (hasCommandSpecificPayloadField || timeoutOnlyPayloadKind === "command"));
-          const hasAgentTurnPatch = hasAgentTurnPayloadField;
-          const hasCommandPatch = hasCommandPayloadField;
-          if (
-            [hasSystemEventPatch, hasAgentTurnPatch, hasCommandPatch].filter(Boolean).length > 1
-          ) {
-            throw new Error("Choose at most one payload change");
+          for (const [key, flag] of [
+            ["skipIfScratchEmpty", "skip-if-scratch-empty"],
+            ["includeReasoning", "include-reasoning"],
+          ] as const) {
+            if (
+              typeof opts[key] === "boolean" &&
+              message === undefined &&
+              (await readExistingCronJob()).payload.kind !== "agentTurn"
+            ) {
+              throw new CronCliError(
+                `--${flag}/--no-${flag} require an agentTurn job or --message`,
+              );
+            }
           }
-          if (hasSystemEventPatch) {
-            patch.payload = {
-              kind: "systemEvent",
-              text: String(opts.systemEvent),
-            };
-          } else if (hasAgentTurnPatch) {
-            const payload: Record<string, unknown> = { kind: "agentTurn" };
-            assignIf(payload, "message", String(opts.message), typeof opts.message === "string");
-            if (opts.clearModel) {
-              payload.model = null;
-            } else {
-              assignIf(payload, "model", model, Boolean(model));
-            }
-            assignIf(payload, "fallbacks", fallbacks, typeof opts.fallbacks === "string");
-            assignIf(payload, "fallbacks", null, Boolean(opts.clearFallbacks));
-            if (opts.clearThinking) {
-              payload.thinking = null;
-            } else {
-              assignIf(payload, "thinking", thinking, Boolean(thinking));
-            }
-            assignIf(payload, "timeoutSeconds", timeoutSeconds, hasTimeoutSeconds);
+          let droppedEnvKeys: string[] = [];
+          let payload: Record<string, unknown> | undefined;
+          if (payloadKind === "systemEvent") {
+            payload = { kind: "systemEvent" };
+            assignIf(payload, "text", systemEvent);
+          } else if (payloadKind === "agentTurn") {
+            payload = { kind: "agentTurn" };
+            assignIf(payload, "message", message);
+            assignIf(payload, "model", model);
+            assignIf(payload, "fallbacks", fallbacks);
             assignIf(
               payload,
-              "lightContext",
-              opts.lightContext,
-              typeof opts.lightContext === "boolean",
+              "thinking",
+              thinking === null ? null : parseCronThinkingOption(thinking),
             );
-            if (opts.clearTools) {
-              payload.toolsAllow = null;
-            } else if (toolsAllow) {
-              payload.toolsAllow = toolsAllow;
-            }
-            patch.payload = payload;
-          } else if (hasCommandPatch) {
-            const payload: Record<string, unknown> = { kind: "command" };
-            assignIf(payload, "argv", commandArgv, Boolean(commandArgv));
-            assignIf(payload, "argv", ["sh", "-lc", commandShell], Boolean(commandShell));
-            assignIf(
-              payload,
-              "cwd",
-              normalizeOptionalString(opts.commandCwd),
-              typeof opts.commandCwd === "string",
-            );
-            assignIf(
-              payload,
-              "env",
-              parseCronCommandEnv(opts.commandEnv),
-              opts.commandEnv !== undefined,
-            );
-            assignIf(payload, "input", opts.commandInput, typeof opts.commandInput === "string");
-            assignIf(payload, "timeoutSeconds", timeoutSeconds, hasTimeoutSeconds);
-            assignIf(
-              payload,
-              "noOutputTimeoutSeconds",
+            assignIf(payload, "timeoutSeconds", timeoutSeconds);
+            assignIf(payload, "lightContext", opts.lightContext);
+            assignIf(payload, "skipIfScratchEmpty", opts.skipIfScratchEmpty);
+            assignIf(payload, "includeReasoning", opts.includeReasoning);
+          } else if (payloadKind === "command") {
+            payload = {
+              kind: "command",
+              argv:
+                commandArgv ??
+                (commandShell
+                  ? await buildCronCommandShellArgvForGateway(commandShell, opts)
+                  : undefined),
+              cwd: commandCwd,
+              env: commandEnv,
+              input: commandInput,
+              timeoutSeconds,
               noOutputTimeoutSeconds,
-              noOutputTimeoutSeconds !== undefined,
-            );
-            assignIf(payload, "outputMaxBytes", outputMaxBytes, outputMaxBytes !== undefined);
+              outputMaxBytes,
+            };
+            if (commandEnv) {
+              const existing = (await readExistingCronJob().catch(() => undefined))?.payload;
+              getAsyncWorkSignal()?.throwIfAborted();
+              const stored = existing?.kind === "command" ? Object.keys(existing.env ?? {}) : [];
+              droppedEnvKeys = stored.filter((key) => !Object.hasOwn(commandEnv, key));
+            }
+          } else if (payloadKind === "script") {
+            payload = { kind: "script" };
+            if (scriptPath) {
+              payload.script = await readCronPayloadScript(scriptPath);
+            }
+            assignIf(payload, "timeoutSeconds", scriptTimeoutSeconds);
+            assignIf(payload, "toolBudget", scriptToolBudget);
+          }
+          if (payload) {
+            assignIf(payload, "toolsAllow", toolsAllow);
             patch.payload = payload;
           }
 
-          if (hasDeliveryModeFlag || hasDeliveryTarget || hasDeliveryAccount || hasBestEffort) {
-            const delivery: Record<string, unknown> = {};
+          if (hasDeliveryModeFlag || hasDeliveryTarget || hasBestEffort || hasDeliveryPolicy) {
+            const delivery: Record<string, unknown> = { ...deliveryPolicy };
             if (hasDeliveryModeFlag) {
               delivery.mode = hasWebhookDelivery
                 ? "webhook"
                 : opts.announce || opts.deliver === true
                   ? "announce"
                   : "none";
-            } else if (
-              opts.bestEffortDeliver === true ||
-              ((hasAgentTurnPayloadField || hasCommandPayloadField) && hasBestEffort)
-            ) {
-              // Back-compat: best-effort true and payload edits historically implied announce mode.
+            } else if (opts.bestEffortDeliver === true) {
               delivery.mode = "announce";
             }
-            if (opts.clearChannel) {
-              delivery.channel = null;
-            } else if (typeof opts.channel === "string") {
-              const channel = opts.channel.trim();
-              delivery.channel = channel ? channel : undefined;
-            }
             if (hasWebhookDelivery) {
-              const webhook = normalizeOptionalString(opts.webhook) ?? "";
-              delivery.to = webhook ? webhook : undefined;
-            } else if (opts.clearTo) {
-              delivery.to = null;
-            } else if (typeof opts.to === "string") {
-              const to = opts.to.trim();
-              delivery.to = to ? to : undefined;
+              delivery.to = webhookUrl;
+            } else {
+              for (const { key, value, clear } of deliveryFields) {
+                if (clear || value !== undefined) {
+                  delivery[key] = clear
+                    ? null
+                    : typeof value === "number"
+                      ? value
+                      : normalizeOptionalString(value);
+                }
+              }
             }
-            if (opts.clearThreadId) {
-              delivery.threadId = null;
-            } else if (hasDeliveryThreadId) {
-              delivery.threadId = threadId;
-            }
-            if (opts.clearAccount) {
-              delivery.accountId = null;
-            } else if (typeof opts.account === "string") {
-              const account = opts.account.trim();
-              delivery.accountId = account ? account : undefined;
-            }
-            if (typeof opts.bestEffortDeliver === "boolean") {
+            if (hasBestEffort) {
               delivery.bestEffort = opts.bestEffortDeliver;
+            }
+            if (hasDeliveryPolicy || changesRecipient) {
+              const existing = await readExistingCronJob();
+              if (deliveryPolicy.target === "owner") {
+                delivery.to = null;
+                delivery.threadId = null;
+                if (delivery.mode === undefined && existing.delivery?.mode === "webhook") {
+                  delivery.mode = "announce";
+                }
+              } else if (existing.delivery?.target === "owner" && changesRecipient) {
+                delivery.target = null;
+              }
+              const mode = delivery.mode ?? existing.delivery?.mode;
+              if (deliveryPolicy.target === "owner" || deliveryPolicy.directPolicy != null) {
+                const resolvedSessionTarget = sessionTarget ?? existing.sessionTarget;
+                if (
+                  hasSystemEventPatch ||
+                  (resolvedSessionTarget === "main" &&
+                    (payloadKind ?? existing.payload.kind) !== "agentTurn")
+                ) {
+                  throw new CronCliError(
+                    "--delivery-target/--direct-policy require an agentTurn job or a non-main job with chat delivery",
+                  );
+                }
+                if (mode === "webhook") {
+                  throw new CronCliError(
+                    "--direct-policy requires chat delivery; use --announce or --no-deliver",
+                  );
+                }
+              }
             }
             patch.delivery = delivery;
           }
 
-          const hasFailureAlertAfter = typeof opts.failureAlertAfter === "string";
-          const hasFailureAlertChannel = typeof opts.failureAlertChannel === "string";
-          const hasFailureAlertTo = typeof opts.failureAlertTo === "string";
-          const hasFailureAlertCooldown = typeof opts.failureAlertCooldown === "string";
           const hasFailureAlertIncludeSkipped =
             typeof opts.failureAlertIncludeSkipped === "boolean";
           const hasFailureAlertExcludeSkipped =
             typeof opts.failureAlertExcludeSkipped === "boolean";
-          const hasFailureAlertMode = typeof opts.failureAlertMode === "string";
-          const hasFailureAlertAccountId = typeof opts.failureAlertAccountId === "string";
           if (hasFailureAlertIncludeSkipped && hasFailureAlertExcludeSkipped) {
-            throw new Error(
+            throw new CronCliError(
               "Use either --failure-alert-include-skipped or --failure-alert-exclude-skipped.",
             );
           }
+          const alertTextFields = [
+            ["channel", opts.failureAlertChannel, normalizeOptionalLowercaseString],
+            ["threadId", opts.failureAlertThreadId, normalizeOptionalString],
+            ["to", opts.failureAlertTo, normalizeOptionalString],
+            ["accountId", opts.failureAlertAccountId, normalizeOptionalString],
+          ] as const;
+          const hasSkippedPolicy = hasFailureAlertIncludeSkipped || hasFailureAlertExcludeSkipped;
           const hasFailureAlertFields =
-            hasFailureAlertAfter ||
-            hasFailureAlertChannel ||
-            hasFailureAlertTo ||
-            hasFailureAlertCooldown ||
-            hasFailureAlertIncludeSkipped ||
-            hasFailureAlertExcludeSkipped ||
-            hasFailureAlertMode ||
-            hasFailureAlertAccountId;
-          const failureAlertFlag =
-            typeof opts.failureAlert === "boolean" ? opts.failureAlert : undefined;
-          if (failureAlertFlag === false && hasFailureAlertFields) {
-            throw new Error("Use --no-failure-alert alone (without failure-alert-* options).");
-          }
-          if (failureAlertFlag === false) {
+            hasSkippedPolicy ||
+            alertTextFields.some(([, value]) => typeof value === "string") ||
+            [opts.failureAlertAfter, opts.failureAlertCooldown, opts.failureAlertMode].some(
+              (value) => typeof value === "string",
+            );
+          if (opts.failureAlert === false) {
+            if (hasFailureAlertFields) {
+              throw new CronCliError(
+                "Use --no-failure-alert alone (without failure-alert-* options).",
+              );
+            }
             patch.failureAlert = false;
-          } else if (failureAlertFlag === true || hasFailureAlertFields) {
+          } else if (opts.failureAlert === true || hasFailureAlertFields) {
             const failureAlert: Record<string, unknown> = {};
-            if (hasFailureAlertAfter) {
-              const after = parseStrictPositiveInteger(opts.failureAlertAfter);
-              if (after === undefined) {
-                throw new Error("Invalid --failure-alert-after (must be a positive integer).");
+            if (typeof opts.failureAlertAfter === "string") {
+              failureAlert.after = parseCronIntegerOption(
+                opts.failureAlertAfter,
+                "--failure-alert-after",
+              );
+            }
+            for (const [key, value, normalize] of alertTextFields) {
+              if (typeof value === "string") {
+                failureAlert[key] = normalize(value) ?? null;
               }
-              failureAlert.after = after;
             }
-            if (hasFailureAlertChannel) {
-              failureAlert.channel = normalizeOptionalLowercaseString(opts.failureAlertChannel);
-            }
-            if (hasFailureAlertTo) {
-              const to = normalizeOptionalString(opts.failureAlertTo) ?? "";
-              failureAlert.to = to ? to : undefined;
-            }
-            if (hasFailureAlertCooldown) {
-              const cooldownMs = parseDurationMs(String(opts.failureAlertCooldown));
-              if (!cooldownMs && cooldownMs !== 0) {
-                throw new Error("Invalid --failure-alert-cooldown.");
+            if (typeof opts.failureAlertCooldown === "string") {
+              try {
+                failureAlert.cooldownMs = parseDurationMs(opts.failureAlertCooldown);
+              } catch {
+                throw new CronCliError("Invalid --failure-alert-cooldown.");
               }
-              failureAlert.cooldownMs = cooldownMs;
             }
-            if (hasFailureAlertIncludeSkipped || hasFailureAlertExcludeSkipped) {
+            if (hasSkippedPolicy) {
               failureAlert.includeSkipped = hasFailureAlertIncludeSkipped;
             }
-            if (hasFailureAlertMode) {
+            if (typeof opts.failureAlertMode === "string") {
               const mode = normalizeOptionalLowercaseString(opts.failureAlertMode);
               if (mode !== "announce" && mode !== "webhook") {
-                throw new Error("Invalid --failure-alert-mode (must be 'announce' or 'webhook').");
+                throw new CronCliError(
+                  "Invalid --failure-alert-mode (must be 'announce' or 'webhook').",
+                );
               }
               failureAlert.mode = mode;
-            }
-            if (hasFailureAlertAccountId) {
-              const accountId = normalizeOptionalString(opts.failureAlertAccountId) ?? "";
-              failureAlert.accountId = accountId ? accountId : undefined;
             }
             patch.failureAlert = failureAlert;
           }
 
-          const res = await callGatewayFromCli("cron.update", opts, {
+          const { warning, ...res } = await callGatewayFromCli("cron.update", opts, {
             id,
             patch,
+            ...(expectedConfigRevision !== undefined ? { expectedConfigRevision } : {}),
           });
           defaultRuntime.writeJson(res);
+          if (typeof warning === "string" && warning) {
+            defaultRuntime.error(`warning: ${warning}`);
+          }
+          if (droppedEnvKeys.length > 0) {
+            defaultRuntime.error(
+              `warning: --command-env replaces the whole command environment; removed ${droppedEnvKeys.join(", ")}. Repeat every variable you want to keep.`,
+            );
+          }
           await warnIfCronSchedulerDisabled(opts);
         } catch (err) {
-          defaultRuntime.error(danger(String(err)));
-          defaultRuntime.exit(1);
+          handleCronCliError(err);
         }
       }),
   );

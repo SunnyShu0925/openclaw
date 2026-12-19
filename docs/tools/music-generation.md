@@ -14,18 +14,23 @@ OpenRouter.
 
 <Note>
 `music_generate` only appears when at least one music-generation provider is
-available: an explicit `agents.defaults.musicGenerationModel` config, or an
+available: an explicit `agents.defaults.mediaModels.music` config, or an
 auth-configured provider (a set API key, for example).
 </Note>
 
+A key in `models.providers.<provider>.apiKey` also makes the tool available,
+including an env-backed SecretRef. Inline keys in an auth or billing cooldown
+remain unavailable.
+
 For session-backed agent runs, `music_generate` starts as a background task,
-tracks progress in the task ledger, then wakes the agent when the track is
+tracks progress in its media runtime, then wakes the agent when the track is
 ready so it can tell the user and attach the finished audio. The completion
 agent follows the session's visible-reply contract: automatic final reply
 when configured, or `message(action="send")` when the session requires the
 message tool. If the requester session is inactive or its wake fails and
-generated audio is still missing from the reply, OpenClaw sends an
-idempotent direct fallback with just the missing audio.
+generated audio is still missing from the reply, OpenClaw sends a
+direct fallback with just the missing audio. Retries do not post the same audio
+again.
 
 ## Quick start
 
@@ -41,8 +46,10 @@ idempotent direct fallback with just the missing audio.
         {
           agents: {
             defaults: {
-              musicGenerationModel: {
-                primary: "google/lyria-3-clip-preview",
+              mediaModels: {
+                music: {
+                  primary: "google/lyria-3-clip-preview",
+                },
               },
             },
           },
@@ -90,8 +97,9 @@ Generate a cinematic piano track with soft strings and no vocals.
 Generate an energetic chiptune loop about launching a rocket at sunrise.
 ```
 
-Use `action: "list"` to inspect available providers/models, and
-`action: "status"` to inspect the active session-backed music task:
+Use `action: "list"` to inspect available providers/models (examples, not the
+provider's full catalog), and `action: "status"` to inspect the active
+session-backed music task:
 
 ```text
 /tool music_generate action=list
@@ -104,15 +112,29 @@ Direct generation example:
 /tool music_generate prompt="Dreamy lo-fi hip hop with vinyl texture and gentle rain" instrumental=true
 ```
 
+Exact retries reuse active or recently completed tasks. Reference images are
+loaded before duplicate detection, so replacing an image at the same path starts
+new work.
+
 ## Supported providers
 
-| Provider   | Default model                | Reference inputs | Supported controls                                    | Auth                                   |
-| ---------- | ---------------------------- | ---------------- | ----------------------------------------------------- | -------------------------------------- |
-| ComfyUI    | `workflow`                   | Up to 1 image    | Workflow-defined music or audio                       | `COMFY_API_KEY`, `COMFY_CLOUD_API_KEY` |
-| fal        | `fal-ai/minimax-music/v2.6`  | None             | `lyrics`, `instrumental`, `durationSeconds`, `format` | `FAL_KEY` or `FAL_API_KEY`             |
-| Google     | `lyria-3-clip-preview`       | Up to 10 images  | `lyrics`, `instrumental`, `format`                    | `GEMINI_API_KEY`, `GOOGLE_API_KEY`     |
-| MiniMax    | `music-2.6`                  | None             | `lyrics`, `instrumental`, `format` (mp3 only)         | `MINIMAX_API_KEY` or MiniMax OAuth     |
-| OpenRouter | `google/lyria-3-pro-preview` | Up to 1 image    | `lyrics`, `instrumental`, `durationSeconds`, `format` | `OPENROUTER_API_KEY`                   |
+<!-- openclaw-plugin-inventory:music-start -->
+
+<!-- Generated from plugin manifests. Run `pnpm plugins:inventory:gen` to rebuild. -->
+
+These repository plugins serve music generation, and availability on your host depends on installation, configuration, and credentials.
+Run `openclaw infer music providers` to see providers on this host.
+
+| Provider id      | Plugin                                      | Availability                                                |
+| ---------------- | ------------------------------------------- | ----------------------------------------------------------- |
+| `comfy`          | [comfy](/plugins/reference/comfy)           | [Install separately](/plugins/reference/comfy#distribution) |
+| `fal`            | [fal](/plugins/reference/fal)               | Included in OpenClaw                                        |
+| `google`         | [google](/plugins/reference/google)         | Included in OpenClaw                                        |
+| `minimax`        | [minimax](/plugins/reference/minimax)       | Included in OpenClaw                                        |
+| `minimax-portal` | [minimax](/plugins/reference/minimax)       | Included in OpenClaw                                        |
+| `openrouter`     | [openrouter](/plugins/reference/openrouter) | Included in OpenClaw                                        |
+
+<!-- openclaw-plugin-inventory:music-end -->
 
 MiniMax registers two provider ids sharing the same models: `minimax` for
 API-key auth and `minimax-portal` for OAuth. Model refs follow the auth path
@@ -123,21 +145,14 @@ fal also exposes `fal-ai/ace-step/prompt-to-audio` (wav, no lyrics, no
 instrumental toggle) and `fal-ai/stable-audio-25/text-to-audio` (wav,
 prompt-only) alongside its default MiniMax-backed model. Google's default
 `lyria-3-clip-preview` outputs mp3 only; `lyria-3-pro-preview` also supports
-wav. MiniMax also exposes `music-2.6-free`, `music-cover`, and
-`music-cover-free`. OpenRouter also exposes `google/lyria-3-clip-preview`.
+wav. MiniMax also exposes `music-2.6-free`, `music-3.0`, `music-3.0-free`,
+`music-cover`, and `music-cover-free`. OpenRouter also exposes
+`google/lyria-3-clip-preview`.
 
 ### Capability matrix
 
-The explicit mode contract used by `music_generate`, contract tests, and the
-shared live sweep:
-
-| Provider   | `generate` | `edit` | Edit limit | Shared live lanes                                                         |
-| ---------- | :--------: | :----: | ---------- | ------------------------------------------------------------------------- |
-| ComfyUI    |     ✓      |   ✓    | 1 image    | Not in the shared sweep; covered by `extensions/comfy/comfy.live.test.ts` |
-| fal        |     ✓      |   —    | None       | `generate`                                                                |
-| Google     |     ✓      |   ✓    | 10 images  | `generate`, `edit`                                                        |
-| MiniMax    |     ✓      |   —    | None       | `generate`                                                                |
-| OpenRouter |     ✓      |   ✓    | 1 image    | `generate`, `edit`                                                        |
+Reference inputs, edit modes, and output controls depend on the selected provider and model.
+Use `music_generate action=list` to inspect runtime capabilities.
 
 ## Tool parameters
 
@@ -182,7 +197,7 @@ captures any requested-to-applied mapping.
 </Note>
 
 Provider request timeouts are operator configuration only. OpenClaw uses
-`agents.defaults.musicGenerationModel.timeoutMs` when configured, raises
+`agents.defaults.mediaModels.music.timeoutMs` when configured, raises
 values below 120000ms to 120000ms, and otherwise defaults provider requests
 to 300000ms.
 
@@ -194,11 +209,12 @@ Session-backed music generation runs as a background task:
   started/task response immediately, and posts the finished track later in
   a follow-up agent message.
 - **Duplicate prevention:** while a task is `queued` or `running`, later
-  `music_generate` calls in the same session return task status instead of
+  `music_generate` calls in the same chat return task status instead of
   starting another generation. Use `action: "status"` to check explicitly.
   A recently completed matching request is also deduplicated for 2 minutes.
-- **Status lookup:** `openclaw tasks list` or `openclaw tasks show <taskId>`
-  inspects queued, running, and terminal status.
+  Direct chats keep separate tasks even when they share the main session
+  transcript; completion returns to the requesting peer.
+- **Status lookup:** use `music_generate` with `action: "status"`.
 - **Completion wake:** OpenClaw injects an internal completion event back
   into the same session so the model can write the user-facing follow-up
   itself.
@@ -210,10 +226,7 @@ Session-backed music generation runs as a background task:
 
 ### Task lifecycle
 
-The music task surfaces the same states as the general task registry (see
-[Background tasks](/automation/tasks#task-lifecycle) for the full state
-machine, including `timed_out`, `cancelled`, and `lost`). Most music runs
-move through:
+The media runtime reports generation progress:
 
 | State       | Meaning                                                                                        |
 | ----------- | ---------------------------------------------------------------------------------------------- |
@@ -221,14 +234,6 @@ move through:
 | `running`   | Provider is processing (typically 30 seconds to 3 minutes depending on provider and duration). |
 | `succeeded` | Track ready; the agent wakes and posts it to the conversation.                                 |
 | `failed`    | Provider error or timeout; the agent wakes with error details.                                 |
-
-Check status from the CLI:
-
-```bash
-openclaw tasks list
-openclaw tasks show <taskId>
-openclaw tasks cancel <taskId>
-```
 
 ## Configuration
 
@@ -238,9 +243,11 @@ openclaw tasks cancel <taskId>
 {
   agents: {
     defaults: {
-      musicGenerationModel: {
-        primary: "google/lyria-3-clip-preview",
-        fallbacks: ["fal/fal-ai/minimax-music/v2.6", "minimax/music-2.6"],
+      mediaModels: {
+        music: {
+          primary: "google/lyria-3-clip-preview",
+          fallbacks: ["fal/fal-ai/minimax-music/v2.6", "minimax/music-2.6"],
+        },
       },
     },
   },
@@ -249,12 +256,13 @@ openclaw tasks cancel <taskId>
 
 ### Provider selection order
 
-OpenClaw tries providers in this order:
+For `music_generate`, OpenClaw tries providers in this order:
 
-1. `model` parameter from the tool call (if the agent specifies one).
-2. `musicGenerationModel.primary` from config.
-3. `musicGenerationModel.fallbacks` in order.
-4. Auto-detection using auth-backed provider defaults only:
+1. `model` parameter from the tool call. When set, only this model is tried.
+2. `agents.defaults.mediaModels.music.primary` from config.
+3. `agents.defaults.mediaModels.music.fallbacks` in order.
+4. When neither a primary nor fallback model is configured, auto-detection using
+   configured provider defaults:
    - current default text-model provider first, if it also offers music
      generation;
    - remaining registered music-generation providers, alphabetically by
@@ -262,18 +270,20 @@ OpenClaw tries providers in this order:
 
 If a provider fails, the next candidate is tried automatically. If all
 fail, the error includes details from each attempt.
+Each failed candidate logs its provider, model, and error at `warn`.
+For reference-image requests, candidates that cannot use images or accept
+the supplied reference count are skipped.
 
-Set `agents.defaults.mediaGenerationAutoProviderFallback: false` to use only
-explicit `model`, `primary`, and `fallbacks` entries.
+Explicit music model configuration limits fallback to the configured list;
+OpenClaw does not append auto-detected providers.
 
 ## Provider notes
 
 <AccordionGroup>
   <Accordion title="ComfyUI">
     Workflow-driven and depends on the configured graph plus node mapping
-    for prompt/output fields. The bundled `comfy` plugin plugs into the
-    shared `music_generate` tool through the music-generation provider
-    registry.
+    for prompt/output fields. The `comfy` plugin plugs into the shared
+    `music_generate` tool through the music-generation provider registry.
   </Accordion>
   <Accordion title="fal">
     Uses fal model endpoints through the shared provider auth path. The
@@ -283,9 +293,9 @@ explicit `model`, `primary`, and `fallbacks` entries.
     Lyrics and instrumental mode are MiniMax-model-only; the other two
     models are prompt-only.
   </Accordion>
-  <Accordion title="Google (Lyria 3)">
-    Uses Lyria 3 batch generation. The current bundled flow supports
-    prompt, optional lyrics text, and optional reference images. The
+  <Accordion title="Google (Lyria)">
+    Choose `google/lyria-4` to generate an MP3 from text and optional lyrics.
+    Use Lyria 3 for reference images. The
     default `lyria-3-clip-preview` model outputs mp3 only; the
     `lyria-3-pro-preview` model also supports wav.
   </Accordion>
@@ -293,7 +303,8 @@ explicit `model`, `primary`, and `fallbacks` entries.
     Uses the batch `music_generation` endpoint. Supports prompt, optional
     lyrics, instrumental mode, and mp3 output through either `minimax`
     API-key auth or `minimax-portal` OAuth. Also exposes `music-2.6-free`,
-    `music-cover`, and `music-cover-free` models.
+    `music-3.0`, `music-3.0-free`, `music-cover`, and `music-cover-free`
+    models.
   </Accordion>
   <Accordion title="OpenRouter">
     Uses OpenRouter chat completions audio output with streaming enabled. The
@@ -343,7 +354,7 @@ Legacy flat fields such as `maxInputImages`, `supportsLyrics`, and
 `supportsFormat` are **not** enough to advertise edit support. Providers
 should declare `generate` and `edit` explicitly so live tests, contract
 tests, and the shared `music_generate` tool can validate mode support
-deterministically.
+from those declarations.
 
 ## Live tests
 
@@ -381,10 +392,10 @@ sections are configured.
 
 ## Related
 
-- [Background tasks](/automation/tasks) — task tracking for detached `music_generate` runs
 - [ComfyUI](/providers/comfy)
-- [Configuration reference](/gateway/config-agents#agent-defaults) — `musicGenerationModel` config
+- [Configuration reference](/gateway/config-agents#agent-defaults) — `agents.defaults.mediaModels.music` config
 - [Google (Gemini)](/providers/google)
 - [MiniMax](/providers/minimax)
 - [Models](/concepts/models) — model configuration and failover
 - [Tools overview](/tools)
+- [Media overview](/tools/media-overview) — how the media tools fit together

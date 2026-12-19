@@ -1,27 +1,62 @@
-// Control UI tests cover cron filters behavior.
-import { chromium, type Browser, type Page } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { BrowserContextOptions, Locator, Page } from "playwright";
+import { expect, it } from "vitest";
+import { createRequireRecord } from "../../../test/helpers/record.js";
+import type { CronJob } from "../api/types.ts";
 import {
-  canRunPlaywrightChromium,
   installMockGateway,
-  resolvePlaywrightChromiumExecutablePath,
-  startControlUiE2eServer,
-  type ControlUiE2eServer,
   type MockGatewayControls,
   type MockGatewayRequest,
 } from "../test-helpers/control-ui-e2e.ts";
+import { cronListResponseFixture } from "../test-helpers/cron.ts";
+import { createControlUiE2eSuite } from "./control-ui-e2e-suite.test-support.ts";
+import {
+  cronSidebarFeatureMethods,
+  openAutomation,
+  openAutomationActivity,
+  openRunHistoryByAddress,
+} from "./cron-fixtures.test-support.ts";
 
-const chromiumExecutablePath = resolvePlaywrightChromiumExecutablePath(chromium.executablePath());
-const chromiumAvailable = canRunPlaywrightChromium(chromiumExecutablePath);
-const allowMissingChromium = process.env.OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM === "1";
-const describeControlUiE2e = chromiumAvailable || !allowMissingChromium ? describe : describe.skip;
+const suite = createControlUiE2eSuite({
+  name: "Control UI cron mocked Gateway E2E",
+  startServerBeforeBrowser: true,
+  unavailableMessage: (executablePath) =>
+    `Playwright Chromium is not installed or cannot start at ${executablePath}. Run \`pnpm --dir ui exec playwright install --with-deps chromium\`, or set OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM=1 only when intentionally skipping this lane.`,
+});
 
-let browser: Browser;
-let server: ControlUiE2eServer;
+const contextOptions: BrowserContextOptions = {
+  locale: "en-US",
+  serviceWorkers: "block",
+  viewport: { height: 900, width: 1_280 },
+};
 
-function cronJob(id: string, name: string, schedule: Record<string, unknown>, state = {}) {
+type GatewayScenario = NonNullable<Parameters<typeof installMockGateway>[1]>;
+
+function installCronGateway(
+  page: Page,
+  responses: GatewayScenario["methodResponses"] = {},
+  options: Omit<GatewayScenario, "methodResponses"> = {},
+) {
+  return installMockGateway(page, {
+    featureMethods: cronSidebarFeatureMethods,
+    ...options,
+    methodResponses: {
+      "cron.list": cronListResponse([]),
+      "cron.runs": cronRunsResponse([]),
+      "cron.status": { enabled: true, jobs: 0, nextWakeAtMs: null },
+      ...responses,
+    },
+  });
+}
+
+function cronJob(
+  id: string,
+  name: string,
+  schedule: CronJob["schedule"],
+  state: CronJob["state"] = {},
+): CronJob {
   return {
     id,
+    configRevision: `config-revision-${id}`,
     name,
     enabled: true,
     createdAtMs: Date.parse("2026-05-29T08:00:00.000Z"),
@@ -34,266 +69,461 @@ function cronJob(id: string, name: string, schedule: Record<string, unknown>, st
   };
 }
 
-function cronListResponse(jobs: unknown[], total = jobs.length) {
-  return {
-    jobs,
-    total,
-    offset: 0,
-    limit: 50,
-    hasMore: false,
-    nextOffset: null,
-  };
+const pageDefaults = { offset: 0, limit: 50, hasMore: false, nextOffset: null };
+
+function cronListResponse(jobs: CronJob[], total = jobs.length) {
+  return { jobs, snapshotRevision: "cron-filters-fixture", total, ...pageDefaults };
 }
 
-function requireRecord(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Expected object value");
+function cronRunsResponse(entries: unknown[], total = entries.length) {
+  return { entries, total, ...pageDefaults };
+}
+
+function agentPayload(message: string): CronJob["payload"] {
+  return { kind: "agentTurn", message, timeoutSeconds: 0 };
+}
+
+function run(ts: number, jobId: string, summary: string) {
+  return { ts, jobId, status: "ok", summary };
+}
+
+async function pressKeys(page: Page, ...keys: string[]) {
+  for (const key of keys) {
+    await page.keyboard.press(key);
   }
-  return value as Record<string, unknown>;
 }
 
-function requestParams(request: MockGatewayRequest): Record<string, unknown> {
-  return requireRecord(request.params);
+const requireRecord = createRequireRecord("record", "expected-object-value");
+
+const requestParams = (request: MockGatewayRequest) => requireRecord(request.params);
+
+function button(page: Page, name: string) {
+  return page.getByRole("button", { name, exact: true });
 }
 
-async function waitForCronListRequest(
+async function expectCount(page: Page, selector: string, count: number) {
+  await expect.poll(() => page.locator(selector).count()).toBe(count);
+}
+
+async function expectRunCount(page: Page, summary: string, count: number) {
+  await expect
+    .poll(() => page.locator(".cron-run-entry", { hasText: summary }).count())
+    .toBe(count);
+}
+
+function containsAll(value: unknown, expected: string[]) {
+  return Array.isArray(value) && expected.every((entry) => value.includes(entry));
+}
+
+const statuses = ["ok", "error", "skipped"];
+const deliveryStatuses = ["delivered", "not-delivered", "unknown"];
+
+async function expectRunRequest(
   gateway: MockGatewayControls,
+  after: number,
   predicate: (params: Record<string, unknown>) => boolean,
-): Promise<MockGatewayRequest> {
-  const deadline = Date.now() + 10_000;
-  let requests: MockGatewayRequest[] = [];
-  while (Date.now() < deadline) {
-    requests = await gateway.getRequests("cron.list");
-    const match = requests.find((request) => predicate(requestParams(request)));
-    if (match) {
-      return match;
-    }
-    await new Promise((resolve) => {
-      setTimeout(resolve, 50);
-    });
-  }
-  throw new Error(`No matching cron.list request found: ${JSON.stringify(requests)}`);
-}
-
-type PageDiagnostics = {
-  consoleMessages: string[];
-  pageErrors: string[];
-};
-
-function jobTitle(page: Page, name: string) {
-  return page.locator(".cron-job .list-title", { hasText: new RegExp(`^${name}$`, "u") });
-}
-
-async function waitForJobTitle(
-  page: Page,
-  gateway: MockGatewayControls,
-  diagnostics: PageDiagnostics,
-  name: string,
 ) {
-  try {
-    await jobTitle(page, name).waitFor({ timeout: 10_000 });
-  } catch (err) {
-    const requests = await gateway.getRequests();
-    const bodyText = await page.locator("body").textContent({ timeout: 1_000 }).catch(String);
-    const content = await page.content().catch(String);
-    throw new Error(
-      [
-        `Timed out waiting for cron job title: ${name}`,
-        `URL: ${page.url()}`,
-        `Gateway requests: ${JSON.stringify(requests)}`,
-        `Page errors: ${JSON.stringify(diagnostics.pageErrors)}`,
-        `Console: ${JSON.stringify(diagnostics.consoleMessages)}`,
-        `Page text: ${bodyText}`,
-        `Page content: ${content.slice(0, 1000)}`,
-        `Original error: ${String(err)}`,
-      ].join("\n"),
-      { cause: err },
-    );
-  }
+  await expect
+    .poll(async () =>
+      (await gateway.getRequests("cron.runs"))
+        .slice(after)
+        .some((request) => predicate(requestParams(request))),
+    )
+    .toBe(true);
 }
 
-describeControlUiE2e("Control UI cron mocked Gateway E2E", () => {
-  beforeAll(async () => {
-    if (!chromiumAvailable) {
-      throw new Error(
-        `Playwright Chromium is not installed or cannot start at ${chromiumExecutablePath}. Run \`pnpm --dir ui exec playwright install --with-deps chromium\`, or set OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM=1 only when intentionally skipping this lane.`,
+async function dismissDropdownToNextTrigger(page: Page, trigger: Locator, nextTrigger: Locator) {
+  await page.keyboard.press("Escape");
+  expect(await trigger.evaluate((element) => element === document.activeElement)).toBe(true);
+  expect(await trigger.getAttribute("aria-expanded")).toBe("false");
+  await page.keyboard.press("Tab");
+  await expect
+    .poll(() => nextTrigger.evaluate((element) => element === document.activeElement))
+    .toBe(true);
+}
+
+suite.define(() => {
+  it("keeps read-only operators on Cron browse and history surfaces", async () => {
+    const readOnlyJob = {
+      ...cronJob(
+        "read-only-job",
+        "Read-only nightly digest",
+        { kind: "cron", expr: "0 1 * * *", tz: "UTC" },
+        { lastRunStatus: "ok", lastRunAtMs: Date.parse("2026-05-29T08:10:00.000Z") },
+      ),
+      description: "Explain the nightly digest without granting write access",
+      payload: agentPayload("# Nightly digest"),
+    };
+    await suite.withPage(contextOptions, async ({ page }) => {
+      const gateway = await installCronGateway(
+        page,
+        {
+          "cron.list": cronListResponseFixture(cronListResponse([readOnlyJob])),
+          "cron.get": readOnlyJob,
+          "cron.runs": cronRunsResponse([
+            {
+              ...run(1, readOnlyJob.id, "Read-only history remains available"),
+              jobName: readOnlyJob.name,
+            },
+          ]),
+          "cron.status": { enabled: true, jobs: 1, nextWakeAtMs: null },
+        },
+        { operatorScopes: ["operator.read"] },
       );
-    }
-    server = await startControlUiE2eServer();
-    browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-  });
 
-  afterAll(async () => {
-    await browser?.close();
-    await server?.close();
-  });
+      await page.goto(`${suite.server.baseUrl}cron`);
+      await page.locator(".cron-overview-empty").waitFor();
+      await expectCount(page, '[data-test-id="cron-new-task"]', 0);
+      await expectCount(page, '.sidebar-automations a[href*="?new"]', 0);
 
-  it("sends cron job table filters through the Gateway and renders the filtered page", async () => {
-    const everyOk = cronJob(
-      "digest-every-ok",
-      "Digest every minute",
-      { kind: "every", everyMs: 60_000 },
-      { lastRunStatus: "ok", lastRunAtMs: Date.parse("2026-05-29T08:10:00.000Z") },
-    );
-    const cronUnknown = cronJob(
-      "nightly-cron-unknown",
-      "Nightly cron pending",
-      { kind: "cron", expr: "0 1 * * *", tz: "UTC" },
-      {},
-    );
+      await openAutomation(page, readOnlyJob.id);
+      await page.getByRole("note").filter({ hasText: "owner with automation access" }).waitFor();
+      await expectCount(page, ".cron-job-menu", 0);
+      expect(
+        await page.locator('[data-test-id="cron-detail-description"]').textContent(),
+      ).toContain(readOnlyJob.description);
+      await expectCount(page, '[data-test-id="cron-run-now"]', 0);
+      await expectCount(page, '[data-test-id="cron-submit"]', 0);
+      await expectCount(page, ".cron-editor-actions", 0);
 
-    const context = await browser.newContext({
-      locale: "en-US",
-      serviceWorkers: "block",
-      viewport: { height: 900, width: 1280 },
+      await page.getByText("Read-only history remains available", { exact: true }).waitFor();
+      await page.locator('[data-test-id="cron-edit"]').click();
+      await page.locator("fieldset.cron-editor:disabled").waitFor();
+      await page.getByText("Prompt preview", { exact: true }).click();
+      await page
+        .getByRole("region", { name: "Prompt preview" })
+        .getByRole("heading", { name: "Nightly digest" })
+        .waitFor();
+      await expectCount(page, '[data-test-id="cron-submit"]', 0);
+
+      const mutationMethods = new Set(["cron.add", "cron.remove", "cron.run", "cron.update"]);
+      expect(
+        (await gateway.getRequests()).filter((request) => mutationMethods.has(request.method)),
+      ).toHaveLength(0);
     });
-    const page = await context.newPage();
-    const pageErrors: string[] = [];
-    const consoleMessages: string[] = [];
-    page.on("pageerror", (err) => pageErrors.push(String(err)));
-    page.on("console", (msg) => consoleMessages.push(`${msg.type()}: ${msg.text()}`));
-    const gateway = await installMockGateway(page, {
-      methodResponses: {
-        "cron.list": {
+  });
+
+  it("announces selected history filters and sends their Gateway request values", async () => {
+    await suite.withPage(contextOptions, async ({ page }) => {
+      const gateway = await installCronGateway(page, {
+        "cron.runs": cronRunsResponse([
+          {
+            ts: 1,
+            jobId: "filtered-job",
+            status: "error",
+            deliveryStatus: "delivered",
+            summary: "Delivered failure",
+          },
+        ]),
+      });
+
+      await openRunHistoryByAddress(page, suite.server.baseUrl);
+
+      const statusFilter = page.locator('[data-filter="status"]');
+      const deliveryFilter = page.locator('[data-filter="delivery"]');
+      const statusTrigger = statusFilter.locator(".cron-filter-dropdown__trigger");
+      const deliveryTrigger = deliveryFilter.locator(".cron-filter-dropdown__trigger");
+      await button(page, "Status All statuses").waitFor();
+      await button(page, "Delivery All delivery").waitFor();
+
+      const initialRequestCount = (await gateway.getRequests("cron.runs")).length;
+      await statusTrigger.click();
+      await statusFilter.locator('[data-value="option:error"]').click();
+      await button(page, "Status Error").waitFor();
+      await statusFilter.locator('[data-value="option:ok"]').click();
+      await button(page, "Status Completed, Error").waitFor();
+      expect(await statusTrigger.textContent()).toContain("Completed, Error");
+      await statusFilter.locator('[data-value="option:skipped"]').click();
+      await button(page, "Status Completed +2 (Completed, Error, and Skipped)").waitFor();
+      expect(await statusTrigger.textContent()).toContain("Completed +2");
+      await expectRunRequest(gateway, initialRequestCount, (params) =>
+        containsAll(params.statuses, statuses),
+      );
+
+      const statusRequestCount = (await gateway.getRequests("cron.runs")).length;
+      await deliveryTrigger.click();
+      await deliveryFilter.locator('[data-value="option:delivered"]').click();
+      await button(page, "Delivery Delivered").waitFor();
+      await deliveryFilter.locator('[data-value="option:not-delivered"]').click();
+      await button(page, "Delivery Delivered, Not delivered").waitFor();
+      expect(await deliveryTrigger.textContent()).toContain("Delivered, Not delivered");
+      await deliveryFilter.locator('[data-value="option:unknown"]').click();
+      await button(page, "Delivery Delivered +2 (Delivered, Not delivered, and Unknown)").waitFor();
+      expect(await deliveryTrigger.textContent()).toContain("Delivered +2");
+      await expectRunRequest(
+        gateway,
+        statusRequestCount,
+        (params) =>
+          containsAll(params.statuses, statuses) &&
+          containsAll(params.deliveryStatuses, deliveryStatuses),
+      );
+
+      const deliveryRequestCount = (await gateway.getRequests("cron.runs")).length;
+      await deliveryFilter.locator('[data-value="command:clear"]').click();
+      await button(page, "Delivery All delivery").waitFor();
+      await expectRunRequest(
+        gateway,
+        deliveryRequestCount,
+        (params) => containsAll(params.statuses, statuses) && !("deliveryStatuses" in params),
+      );
+
+      const clearedDeliveryRequestCount = (await gateway.getRequests("cron.runs")).length;
+      await statusTrigger.click();
+      await statusFilter.locator('[data-value="command:clear"]').click();
+      await button(page, "Status All statuses").waitFor();
+      await expectRunRequest(
+        gateway,
+        clearedDeliveryRequestCount,
+        (params) => !("statuses" in params) && !("deliveryStatuses" in params),
+      );
+    });
+  });
+
+  it("localizes history filters and selects them using only native keyboard controls", async () => {
+    await suite.withPage({ ...contextOptions, locale: "de-DE" }, async ({ page }) => {
+      const gateway = await installCronGateway(page);
+
+      await openRunHistoryByAddress(page, suite.server.baseUrl);
+      await expect.poll(() => page.evaluate(() => document.documentElement.lang)).toBe("de");
+
+      const statusFilter = page.locator('[data-filter="status"]');
+      const deliveryFilter = page.locator('[data-filter="delivery"]');
+      const statusTrigger = statusFilter.locator(".cron-filter-dropdown__trigger");
+      const deliveryTrigger = deliveryFilter.locator(".cron-filter-dropdown__trigger");
+      await button(page, "Status Alle Status").waitFor();
+      await button(page, "Zustellung Alle Zustellungen").waitFor();
+
+      await statusTrigger.focus();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => statusFilter.locator(".oc-menu-item:focus").count()).toBe(1);
+      await pressKeys(page, "ArrowDown", "Enter");
+      await button(page, "Status Fehler").waitFor();
+      await pressKeys(page, "Home", "Enter");
+      await button(page, "Status Abgeschlossen, Fehler").waitFor();
+      expect(await statusTrigger.textContent()).toContain("Abgeschlossen, Fehler");
+      await pressKeys(page, "ArrowDown", "ArrowDown", "Enter");
+      await button(
+        page,
+        "Status Abgeschlossen +2 (Abgeschlossen, Fehler und Übersprungen)",
+      ).waitFor();
+      expect(await statusTrigger.textContent()).toContain("Abgeschlossen +2");
+
+      await dismissDropdownToNextTrigger(page, statusTrigger, deliveryTrigger);
+      await page.keyboard.press("Enter");
+      await expect.poll(() => deliveryFilter.locator(".oc-menu-item:focus").count()).toBe(1);
+      await pressKeys(page, "Enter", "ArrowDown", "Enter");
+      await button(page, "Zustellung Zugestellt, Nicht zugestellt").waitFor();
+      expect(await deliveryTrigger.textContent()).toContain("Zugestellt, Nicht zugestellt");
+      await pressKeys(page, "ArrowDown", "Enter");
+      await button(
+        page,
+        "Zustellung Zugestellt +2 (Zugestellt, Nicht zugestellt und Unbekannt)",
+      ).waitFor();
+      expect(await deliveryTrigger.textContent()).toContain("Zugestellt +2");
+
+      await expectRunRequest(
+        gateway,
+        0,
+        (params) =>
+          containsAll(params.statuses, statuses) &&
+          containsAll(params.deliveryStatuses, deliveryStatuses),
+      );
+    });
+  });
+
+  it("keeps the newest visible overview when an older history search resolves last", async () => {
+    await suite.withPage(contextOptions, async ({ page }) => {
+      const gateway = await installCronGateway(page, {
+        "cron.runs": cronRunsResponse([run(1, "initial-job", "Initial history")]),
+      });
+
+      await openRunHistoryByAddress(page, suite.server.baseUrl);
+      await expectRunCount(page, "Initial history", 1);
+
+      await gateway.deferNext("cron.runs");
+      const search = page.locator(".cron-run-filter-search input");
+      await search.fill("stale");
+      await expectRunRequest(gateway, 0, (params) => params.query === "stale");
+
+      await gateway.setMethodResponse(
+        "cron.runs",
+        cronRunsResponse([run(3, "fresh-job", "Newest matching history")]),
+      );
+      await search.fill("fresh");
+      await expectRunCount(page, "Newest matching history", 1);
+
+      await gateway.resolveDeferred(
+        "cron.runs",
+        cronRunsResponse([run(2, "stale-job", "Stale matching history")]),
+      );
+
+      await expectRunCount(page, "Newest matching history", 1);
+      await expectRunCount(page, "Stale matching history", 0);
+    });
+  });
+
+  it("keeps selected task history when a deferred overview refresh resolves last", async () => {
+    const selectedJob = cronJob("selected-history-job", "Selected history task", {
+      kind: "every",
+      everyMs: 60_000,
+    });
+    await suite.withPage(contextOptions, async ({ page }) => {
+      const gateway = await installCronGateway(page, {
+        "cron.list": cronListResponseFixture(cronListResponse([selectedJob])),
+        "cron.get": selectedJob,
+        "cron.runs": {
           cases: [
             {
-              match: { scheduleKind: "cron", lastRunStatus: "unknown" },
-              response: cronListResponse([cronUnknown]),
+              match: { scope: "job", id: selectedJob.id },
+              response: cronRunsResponse([run(2, selectedJob.id, "Selected task history")]),
             },
             {
-              match: {},
-              response: cronListResponse([everyOk, cronUnknown], 2),
+              match: { scope: "all" },
+              response: cronRunsResponse([run(1, "overview-job", "Overview history")]),
             },
           ],
         },
-        "cron.runs": {
-          entries: [],
-          total: 0,
-          offset: 0,
-          limit: 50,
-          hasMore: false,
-          nextOffset: null,
-        },
-        "cron.status": {
-          enabled: true,
-          jobs: 2,
-          nextWakeAtMs: Date.parse("2026-05-29T09:00:00.000Z"),
-          storePath: "/tmp/openclaw-e2e/cron/jobs.json",
-        },
-      },
+        "cron.status": { enabled: true, jobs: 1, nextWakeAtMs: null },
+      });
+
+      await page.goto(`${suite.server.baseUrl}cron`);
+      await openAutomationActivity(page);
+      await expectRunCount(page, "Overview history", 1);
+      const previousHistoryRequestCount = (await gateway.getRequests("cron.runs")).length;
+      await gateway.deferNext("cron.runs");
+      await gateway.emitGatewayEvent("cron", {});
+      await expect
+        .poll(async () => (await gateway.getRequests("cron.runs")).length)
+        .toBeGreaterThan(previousHistoryRequestCount);
+
+      await openAutomation(page, selectedJob.id);
+      await expectRunCount(page, "Selected task history", 1);
+
+      await gateway.resolveDeferred(
+        "cron.runs",
+        cronRunsResponse([run(3, "overview-job", "Late overview history")]),
+      );
+
+      await expectRunCount(page, "Selected task history", 1);
+      await expectRunCount(page, "Late overview history", 0);
+
+      await page.locator('[data-test-id="cron-runs-filters-toggle"]').click();
+      const statusTrigger = page.locator('[data-filter="status"] .cron-filter-dropdown__trigger');
+      const deliveryTrigger = page.locator(
+        '[data-filter="delivery"] .cron-filter-dropdown__trigger',
+      );
+      await statusTrigger.focus();
+      await page.keyboard.press("Enter");
+      await expectCount(page, '[data-filter="status"] .oc-menu-item:focus', 1);
+      await dismissDropdownToNextTrigger(page, statusTrigger, deliveryTrigger);
     });
-
-    try {
-      const response = await page.goto(`${server.baseUrl}cron`);
-      expect(response?.status()).toBe(200);
-      await waitForJobTitle(page, gateway, { consoleMessages, pageErrors }, "Digest every minute");
-      await waitForJobTitle(page, gateway, { consoleMessages, pageErrors }, "Nightly cron pending");
-
-      const initialRequest = await waitForCronListRequest(
-        gateway,
-        (params) => params.limit === 50 && params.scheduleKind === "all",
-      );
-      expect(requestParams(initialRequest)).toMatchObject({
-        enabled: "all",
-        includeDisabled: true,
-        lastRunStatus: "all",
-        limit: 50,
-        offset: 0,
-        scheduleKind: "all",
-        sortBy: "nextRunAtMs",
-        sortDir: "asc",
-      });
-
-      await page.locator("details.cron-filter-panel").first().locator("summary").click();
-      await page.locator('[data-test-id="cron-jobs-schedule-filter"]').selectOption("cron");
-      await page.locator('[data-test-id="cron-jobs-last-status-filter"]').selectOption("unknown");
-
-      const filteredRequest = await waitForCronListRequest(
-        gateway,
-        (params) => params.scheduleKind === "cron" && params.lastRunStatus === "unknown",
-      );
-      expect(requestParams(filteredRequest)).toMatchObject({
-        enabled: "all",
-        includeDisabled: true,
-        lastRunStatus: "unknown",
-        limit: 50,
-        offset: 0,
-        scheduleKind: "cron",
-        sortBy: "nextRunAtMs",
-        sortDir: "asc",
-      });
-      await waitForJobTitle(page, gateway, { consoleMessages, pageErrors }, "Nightly cron pending");
-      await expect.poll(async () => jobTitle(page, "Digest every minute").count()).toBe(0);
-    } finally {
-      await context.close();
-    }
   });
 
-  it("saves and displays agent-turn model overrides", async () => {
-    const configuredModel = "openai/gpt-5.2";
+  it("returns from Edit to the chosen automation’s history with Back", async () => {
+    const job = cronJob("morning-digest", "Morning digest", { kind: "every", everyMs: 86_400_000 });
+    await suite.withPage(contextOptions, async ({ page }) => {
+      await installCronGateway(page, {
+        "cron.list": cronListResponseFixture(cronListResponse([job])),
+        "cron.get": job,
+        "cron.runs": cronRunsResponse([run(1, job.id, "Morning report ready")]),
+      });
+      await page.goto(`${suite.server.baseUrl}cron`);
+      await openAutomationActivity(page);
+      await openAutomation(page, job.id);
+      const historyUrl = page.url();
+      await page.locator('[data-test-id="cron-edit"]').click();
+      await page.locator("fieldset.cron-editor").waitFor();
+      await page.goBack();
+      await page.locator('.cron-page[data-view="detail"] .cron-run-entry__header').click();
+      expect(page.url()).toBe(historyUrl);
+      await page.goForward();
+      await page.locator("fieldset.cron-editor").waitFor();
+      await page.locator('[data-test-id="cron-cancel"]').click();
+      await page.locator('.cron-page[data-view="detail"]').waitFor();
+      expect(page.url()).toBe(historyUrl);
+    });
+  });
+
+  it("creates and edits agent-turn jobs with an explicit zero timeout", async () => {
     const existingJob = {
-      ...cronJob("model-job", "Model-specific job", { kind: "every", everyMs: 60_000 }),
+      ...cronJob("existing-no-timeout", "Existing no-timeout task", {
+        kind: "every",
+        everyMs: 60_000,
+      }),
       sessionTarget: "isolated",
       wakeMode: "now",
-      payload: { kind: "agentTurn", message: "Use the configured model", model: configuredModel },
-    };
-    const context = await browser.newContext({
-      locale: "en-US",
-      serviceWorkers: "block",
-      viewport: { height: 900, width: 1280 },
-    });
-    const page = await context.newPage();
-    const gateway = await installMockGateway(page, {
-      methodResponses: {
-        "cron.add": { id: "quick-created-model-job" },
-        "cron.list": cronListResponse([existingJob]),
-        "cron.runs": { entries: [], total: 0, offset: 0, limit: 50, hasMore: false },
+      payload: agentPayload("Continue until the existing task finishes"),
+    } satisfies CronJob;
+    await suite.withPage(contextOptions, async ({ page }) => {
+      const gateway = await installCronGateway(page, {
+        "cron.add": { id: "created-no-timeout" },
+        "cron.update": { id: existingJob.id },
+        "cron.list": cronListResponseFixture(cronListResponse([existingJob])),
+        "cron.get": existingJob,
         "cron.status": { enabled: true, jobs: 1, nextWakeAtMs: null },
-      },
-    });
+      });
 
-    try {
-      await page.goto(`${server.baseUrl}cron`);
-      await jobTitle(page, existingJob.name).waitFor({ timeout: 10_000 });
-      const existingCard = page.locator(".cron-job", { hasText: existingJob.name });
-      expect(await existingCard.locator(".cron-job-meta-line").textContent()).toContain(
-        `Model: ${configuredModel}`,
-      );
-      const details = await existingCard
-        .locator(".cron-job-detail-section")
-        .evaluateAll((sections) =>
-          sections.map((section) => ({
-            label: section.querySelector(".cron-job-detail-label")?.textContent?.trim(),
-            value: section.querySelector(".cron-job-detail-value")?.textContent?.trim(),
-          })),
-        );
-      expect(details).toContainEqual({ label: "Model", value: configuredModel });
+      await page.goto(`${suite.server.baseUrl}cron`);
+      await page.locator('[data-test-id="cron-new-task"]').click();
+      await page.locator("#cron-payload-text").fill("Continue until the new task finishes");
+      await page.locator("details.cron-advanced > summary").click();
+      await page.locator("#cron-timeout-seconds").fill("0");
+      await page.locator('[data-test-id="cron-submit"]').click();
 
-      await page.getByRole("button", { name: "New Job" }).click();
-      await page.locator(".cqc-textarea").fill("Run with a selected model");
-      await page.locator(".cqc-actions .btn.primary").click();
-      await page.locator(".cqc-actions .btn.primary").click();
-
-      const modelInput = page.locator("#cron-quick-create-model");
-      await modelInput.fill("openai/gpt-5.5");
-      expect(await modelInput.getAttribute("list")).toBe("cron-quick-create-model-suggestions");
-      expect(
-        await page
-          .locator("#cron-quick-create-model-suggestions option")
-          .evaluateAll((options) => options.map((option) => option.getAttribute("value"))),
-      ).toContain(configuredModel);
-
-      await page.locator(".cqc-actions .btn.primary").click();
       const addRequest = await gateway.waitForRequest("cron.add");
       expect(requestParams(addRequest)).toMatchObject({
-        payload: {
-          kind: "agentTurn",
-          message: "Run with a selected model",
-          model: "openai/gpt-5.5",
+        payload: agentPayload("Continue until the new task finishes"),
+      });
+      expect(requestParams(addRequest)).not.toHaveProperty("name");
+
+      await openAutomation(page, existingJob.id);
+      await page.locator('[data-test-id="cron-edit"]').click();
+      await page.locator("details.cron-advanced > summary").click();
+      expect(await page.locator("#cron-timeout-seconds").inputValue()).toBe("0");
+      await page.locator("#cron-payload-text").fill("Continue until the edited task finishes");
+      await page.locator('[data-test-id="cron-submit"]').click();
+
+      const updateRequest = await gateway.waitForRequest("cron.update");
+      expect(requestParams(updateRequest)).toMatchObject({
+        id: existingJob.id,
+        expectedConfigRevision: existingJob.configRevision,
+        patch: {
+          payload: agentPayload("Continue until the edited task finishes"),
         },
       });
-    } finally {
-      await context.close();
-    }
+    });
+  });
+
+  it("supports skip navigation", async () => {
+    await suite.withPage(contextOptions, async ({ page }) => {
+      await installCronGateway(page, {
+        "cron.runs": { entries: [], total: 0, offset: 0, limit: 50, hasMore: false },
+      });
+
+      await page.goto(`${suite.server.baseUrl}cron`);
+      await page.locator(".cron-overview-empty").waitFor();
+
+      await page.keyboard.press("Tab");
+      await expect
+        .poll(() => page.evaluate(() => document.activeElement?.textContent?.trim()))
+        .toBe("Skip to main content");
+      await page.keyboard.press("Enter");
+      await expect
+        .poll(() => page.evaluate(() => document.activeElement?.id))
+        .toBe("control-ui-main");
+    });
+  });
+
+  it("opens run history when no saved automation shows in the sidebar", async () => {
+    await suite.withPage(contextOptions, async ({ page }) => {
+      await installCronGateway(page, {});
+
+      await page.goto(`${suite.server.baseUrl}cron`);
+      await page.locator(".cron-overview-empty").getByText("No automations yet").waitFor();
+      await page.locator(".shell--nav-page-hidden").waitFor({ state: "attached" });
+      expect(await page.locator(".sidebar-automations").isVisible()).toBe(false);
+      await page.getByRole("link", { name: "All runs", exact: true }).click();
+      await page.locator('.cron-page[data-panel-mode="activity"]').waitFor();
+    });
   });
 });

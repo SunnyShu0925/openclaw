@@ -1,7 +1,8 @@
-// Slack plugin module implements media types behavior.
 export type SlackMediaResult = {
   path: string;
+  size: number;
   contentType?: string;
+  fileName?: string;
   placeholder: string;
 };
 

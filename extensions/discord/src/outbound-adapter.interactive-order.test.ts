@@ -1,4 +1,3 @@
-// Discord tests cover outbound adapter.interactive order plugin behavior.
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   createDiscordOutboundHoisted,
@@ -9,7 +8,7 @@ import {
 const hoisted = createDiscordOutboundHoisted();
 await installDiscordOutboundModuleSpies(hoisted);
 
-const { discordOutbound } = await import("./outbound-adapter.js");
+const { discordOutbound } = await import("./outbound-payload.js");
 
 type DiscordSendPayload = NonNullable<typeof discordOutbound.sendPayload>;
 
@@ -67,7 +66,7 @@ describe("discordOutbound shared interactive ordering", () => {
         chunkMode: undefined,
         cfg: {},
         maxLinesPerMessage: undefined,
-        replyTo: undefined,
+        reply: undefined,
         silent: undefined,
         tableMode: undefined,
         textLimit: undefined,
@@ -77,7 +76,7 @@ describe("discordOutbound shared interactive ordering", () => {
     expect(result).toEqual({
       channel: "discord",
       messageId: "msg-1",
-      channelId: "123456",
+      target: { kind: "channel", id: "123456" },
     });
   });
 });

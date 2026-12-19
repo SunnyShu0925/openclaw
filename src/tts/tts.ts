@@ -1,46 +1,48 @@
-/**
- * Public TTS runtime barrel exposed to core callers and plugin SDK facades.
- * Implementation stays in plugin-sdk/tts-runtime so provider surfaces share one contract.
- */
+import { assertSecretOwnerAvailable } from "../secrets/runtime-degraded-state.js";
+import {
+  setSpeechRuntimeAvailabilityGuard,
+  setTtsMachinePrefsPathResolver,
+} from "./runtime-api.js";
+import { persistTtsAudioToMediaStore } from "./tts-audio-store.js";
+import { maybeApplyTtsToPayloadCore } from "./tts-payload.js";
+import { getPreparedTtsPreferences } from "./tts-preferences.js";
+import { textToSpeechCore } from "./tts-synthesis.js";
+
+setSpeechRuntimeAvailabilityGuard(() => {
+  assertSecretOwnerAvailable("capability", "tts");
+});
+
+setTtsMachinePrefsPathResolver(() => getPreparedTtsPreferences()?.machinePrefsPath);
+
+export function textToSpeech(params: Parameters<typeof textToSpeechCore>[0]) {
+  return textToSpeechCore(params, persistTtsAudioToMediaStore);
+}
+
+export function maybeApplyTtsToPayload(params: Parameters<typeof maybeApplyTtsToPayloadCore>[0]) {
+  return maybeApplyTtsToPayloadCore(params, persistTtsAudioToMediaStore);
+}
+
 export {
-  testApi as _test,
-  testApi,
-  buildTtsSystemPromptHint,
+  buildTtsSystemPromptHintAsync,
   getLastTtsAttempt,
-  getResolvedSpeechProviderConfig,
   getTtsMaxLength,
   getTtsPersona,
   getTtsProvider,
+  getTtsProviderAsync,
   isSummarizationEnabled,
   isTtsEnabled,
-  isTtsProviderConfigured,
+  isTtsProviderConfiguredAsync,
   listSpeechVoices,
   listTtsPersonas,
-  maybeApplyTtsToPayload,
-  resolveExplicitTtsOverrides,
-  resolveTtsAutoMode,
+  resolveExplicitTtsOverridesAsync,
   resolveTtsConfig,
   resolveTtsPrefsPath,
+  resolveTtsPrefsPathAsync,
   resolveTtsProviderOrder,
   setLastTtsAttempt,
-  setSummarizationEnabled,
-  setTtsAutoMode,
-  setTtsEnabled,
-  setTtsMaxLength,
-  setTtsPersona,
-  setTtsProvider,
   synthesizeSpeech,
-  streamSpeech,
-  textToSpeech,
   textToSpeechStream,
   textToSpeechTelephony,
   type ResolvedTtsConfig,
-  type ResolvedTtsModelOverrides,
   type TtsDirectiveOverrides,
-  type TtsDirectiveParseResult,
-  type TtsResult,
-  type TtsSynthesisResult,
-  type TtsSynthesisStreamResult,
-  type TtsStreamResult,
-  type TtsTelephonyResult,
-} from "../plugin-sdk/tts-runtime.js";
+} from "./runtime-api.js";

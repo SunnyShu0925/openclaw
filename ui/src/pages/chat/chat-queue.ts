@@ -1,158 +1,124 @@
-// Control UI page module owns Chat queue storage and queue item cleanup.
-import type { ChatAttachment, ChatQueueItem } from "../../lib/chat/chat-types.ts";
-import { scopedAgentIdForSession, type SessionScopeHost } from "../../lib/sessions/index.ts";
+import { compareChatQueueOrder, isMovableChatQueueItem } from "../../lib/chat/chat-queue-order.ts";
+import type {
+  ChatAttachment,
+  ChatQueueDisplayItem,
+  ChatQueueItem,
+} from "../../lib/chat/chat-types.ts";
+import { readStoredChatOutboxResult } from "../../lib/chat/outbox-store-projection.ts";
+import type { StoredChatOutboxScope } from "../../lib/chat/outbox-store-scope.ts";
+import type { ChatComposerScope } from "../../lib/chat/outbox-store.ts";
+import type { SenderIdentity } from "../../lib/chat/sender-label.ts";
+import type { SessionScopeHost } from "../../lib/sessions/index.ts";
+import { scopedAgentIdForSession } from "../../lib/sessions/navigation.ts";
+import {
+  resolveStoredUiConversationIdentity,
+  resolveUiConversationIdentity,
+} from "../../lib/sessions/session-key.ts";
 import { generateUUID } from "../../lib/uuid.ts";
 import { releaseChatAttachmentPayloads } from "./attachment-payload-store.ts";
-import { cloneChatAttachmentsMetadata } from "./attachment-payload-store.ts";
-import { persistStoredChatComposerQueue, type ChatComposerScope } from "./composer-persistence.ts";
+import { chatOutboxItemMatchesPane } from "./chat-outbox-owner.projection.ts";
+import { chatOutboxOwner } from "./chat-outbox-owner.ts";
 
-type ChatQueueStoreHost = {
+type ChatQueueSessionHost = {
   chatQueue: ChatQueueItem[];
-  chatQueueBySession?: Record<string, ChatQueueItem[]>;
   chatAttachments?: ChatAttachment[];
-  requestUpdate?: () => void;
-};
+  chatRunId?: string | null;
+  chatSending?: boolean;
+  chatSendingScopeKey?: string | null;
+} & ChatComposerScope & { sessionKey: string };
+export type ChatQueueScopedSessionHost = ChatQueueSessionHost & SessionScopeHost;
 
-type ChatQueueSessionHost = ChatQueueStoreHost &
-  ChatComposerScope & {
-    sessionKey: string;
-  };
+export function isSteerableQueuedMessage(item: ChatQueueDisplayItem): boolean {
+  if (item.serverQueued) {
+    return Boolean(item.pendingRunId) && !item.cancelled && !item.removing;
+  }
+  return isMovableChatQueueItem(item) && item.sendState !== "failed" && !item.localCommandName;
+}
 
-type ChatQueueScopedSessionHost = ChatQueueSessionHost & SessionScopeHost;
+export function steerableQueuedMessage(
+  queue: readonly ChatQueueItem[],
+  pausedQueueIds: ReadonlySet<string> | undefined,
+): ChatQueueItem | undefined {
+  return queue
+    .toSorted(compareChatQueueOrder)
+    .find((item) => !pausedQueueIds?.has(item.id) && isSteerableQueuedMessage(item));
+}
+
+export function anyChatOutboxPaneMatches<T extends ChatQueueScopedSessionHost>(
+  host: T,
+  matches: (pane: T) => boolean,
+): boolean {
+  return matches(host) || chatOutboxOwner(host).anyPane((pane) => matches(pane as T));
+}
+
+export function keepVolatileQueuedMessage(
+  host: ChatQueueScopedSessionHost,
+  sessionKey: string,
+  item: ChatQueueItem,
+  agentId?: string,
+  options: { retryable?: boolean } = {},
+): ChatQueueItem {
+  const scope = resolveStoredUiConversationIdentity(host, sessionKey, agentId ?? item.agentId);
+  const owner = chatOutboxOwner(host);
+  return options.retryable ? owner.keep(host, scope, item, true) : owner.stage(host, scope, item);
+}
 
 export function enqueueChatMessage(
   host: ChatQueueScopedSessionHost,
   text: string,
-  attachments?: ChatAttachment[],
   refreshSessions?: boolean,
   localCommand?: { args: string; name: string },
+  sender?: SenderIdentity,
 ): ChatQueueItem | null {
   const trimmed = text.trim();
-  const hasAttachments = Boolean(attachments && attachments.length > 0);
-  if (!trimmed && !hasAttachments) {
+  if (!trimmed) {
     return null;
   }
   const item: ChatQueueItem = {
     id: generateUUID(),
     text: trimmed,
     createdAt: Date.now(),
-    attachments: hasAttachments ? cloneChatAttachmentsMetadata(attachments ?? []) : undefined,
     refreshSessions,
     localCommandArgs: localCommand?.args,
     localCommandName: localCommand?.name,
     sessionKey: host.sessionKey,
+    routingSessionKey: resolveUiConversationIdentity(host, host.sessionKey).sessionKey,
     agentId: scopedAgentIdForSession(host, host.sessionKey),
+    ...(sender ? { sender } : {}),
   };
-  host.chatQueue = [...host.chatQueue, item];
-  return item;
+  return keepVolatileQueuedMessage(host, host.sessionKey, item, item.agentId);
 }
 
-export function enqueuePendingRunMessage(
-  host: ChatQueueSessionHost,
-  text: string,
-  pendingRunId: string,
-  attachments?: ChatAttachment[],
-) {
-  const trimmed = text.trim();
-  const hasAttachments = Boolean(attachments && attachments.length > 0);
-  if (!trimmed && !hasAttachments) {
-    return;
-  }
-  host.chatQueue = [
-    ...host.chatQueue,
-    {
-      id: generateUUID(),
-      text: trimmed,
-      createdAt: Date.now(),
-      kind: "steered",
-      attachments: hasAttachments ? cloneChatAttachmentsMetadata(attachments ?? []) : undefined,
-      pendingRunId,
-    },
-  ];
-}
-
-export function readChatQueueForSession(
-  host: ChatQueueSessionHost,
+export function readChatQueueForScope(
+  host: ChatQueueScopedSessionHost,
   sessionKey: string,
+  agentId?: string,
 ): ChatQueueItem[] {
-  return sessionKey === host.sessionKey
-    ? host.chatQueue
-    : (host.chatQueueBySession?.[sessionKey] ?? []);
+  const scope = resolveStoredUiConversationIdentity(host, sessionKey, agentId);
+  return chatOutboxOwner(host).snapshot(host, scope);
 }
 
-export function writeChatQueueForSession(
-  host: ChatQueueSessionHost,
-  sessionKey: string,
-  queue: ChatQueueItem[],
-) {
-  if (sessionKey === host.sessionKey) {
-    host.chatQueue = queue;
-    return;
-  }
-  const queueBySession = { ...host.chatQueueBySession };
-  if (queue.length > 0) {
-    queueBySession[sessionKey] = queue;
-  } else {
-    delete queueBySession[sessionKey];
-  }
-  host.chatQueueBySession = queueBySession;
-  host.requestUpdate?.();
+export function locateVisibleQueuedMessage(host: ChatQueueScopedSessionHost, id: string) {
+  const located = chatOutboxOwner(host).locate(host, id);
+  return located && chatOutboxItemMatchesPane(host, located.scope, located.item)
+    ? located
+    : undefined;
+}
+
+export function readQueuedMessageById(
+  host: ChatQueueScopedSessionHost,
+  id: string,
+): ChatQueueItem | null {
+  return chatOutboxOwner(host).locate(host, id)?.item ?? null;
 }
 
 export function updateQueuedMessage(
-  host: ChatQueueSessionHost,
+  host: ChatQueueScopedSessionHost,
   id: string,
   update: (item: ChatQueueItem) => ChatQueueItem,
+  onPersistence?: Parameters<ReturnType<typeof chatOutboxOwner>["update"]>[2],
 ): ChatQueueItem | null {
-  return updateQueuedMessageForSession(host, host.sessionKey, id, update);
-}
-
-export function updateQueuedMessageForSession(
-  host: ChatQueueSessionHost,
-  sessionKey: string,
-  id: string,
-  update: (item: ChatQueueItem) => ChatQueueItem,
-): ChatQueueItem | null {
-  let nextItem: ChatQueueItem | null = null;
-  const nextQueue = readChatQueueForSession(host, sessionKey).map((item) => {
-    if (item.id !== id) {
-      return item;
-    }
-    nextItem = update(item);
-    return nextItem;
-  });
-  writeChatQueueForSession(host, sessionKey, nextQueue);
-  return nextItem;
-}
-
-export function persistQueuedMessagesForSession(host: ChatQueueSessionHost, sessionKey: string) {
-  persistStoredChatComposerQueue(host, sessionKey, readChatQueueForSession(host, sessionKey));
-}
-
-export function removeQueuedMessageWithoutReleasing(
-  host: ChatQueueSessionHost,
-  id: string,
-  sessionKey = host.sessionKey,
-): ChatQueueItem | null {
-  const queue = readChatQueueForSession(host, sessionKey);
-  const item = queue.find((entry) => entry.id === id) ?? null;
-  writeChatQueueForSession(
-    host,
-    sessionKey,
-    queue.filter((entry) => entry.id !== id),
-  );
-  return item;
-}
-
-export function removeVisibleOrScopedQueuedMessageWithoutReleasing(
-  host: ChatQueueSessionHost,
-  id: string,
-  sessionKey: string | undefined,
-): ChatQueueItem | null {
-  return (
-    removeQueuedMessageWithoutReleasing(host, id) ??
-    (sessionKey ? removeQueuedMessageWithoutReleasing(host, id, sessionKey) : null)
-  );
+  return chatOutboxOwner(host).update(host, [{ id, update }], onPersistence)?.[0] ?? null;
 }
 
 export function excludeComposerAttachments(
@@ -166,59 +132,67 @@ export function excludeComposerAttachments(
   return attachments.filter((attachment) => !retainedIds.has(attachment.id));
 }
 
-export function removeQueuedMessage(host: ChatQueueSessionHost, id: string) {
-  const removed = host.chatQueue.filter((item) => item.id === id);
-  host.chatQueue = host.chatQueue.filter((item) => item.id !== id);
-  for (const item of removed) {
-    releaseChatAttachmentPayloads(excludeComposerAttachments(host, item.attachments));
+export function removeQueuedMessage(
+  host: ChatQueueScopedSessionHost,
+  id: string,
+  options?: { discard?: boolean },
+) {
+  const item = readQueuedMessageById(host, id);
+  const removed = item ? chatOutboxOwner(host).remove(host, id, options) : null;
+  if (removed) {
+    releaseChatAttachmentPayloads(excludeComposerAttachments(host, removed.attachments));
   }
+  return removed ? ("removed" as const) : item ? ("rejected" as const) : ("absent" as const);
+}
+
+export function removeDeliveredQueuedChatSendForRun(
+  host: ChatQueueScopedSessionHost,
+  runId: string | undefined,
+  scope: StoredChatOutboxScope,
+): "retired" | "stale" | "storage-failed" {
+  const match = readDeliveredQueuedChatSendForRun(host, runId, scope);
+  if (match === "storage-failed") {
+    return match;
+  }
+  if (!match) {
+    return "retired";
+  }
+  let failed = false;
+  const removed = chatOutboxOwner(host).remove(host, match.id, {
+    onPersistence: (outcome) => {
+      failed = outcome === "failed" || outcome === "unverified";
+    },
+  });
+  if (!removed) {
+    return failed ? "storage-failed" : "stale";
+  }
+  releaseChatAttachmentPayloads(excludeComposerAttachments(host, removed.attachments));
+  return "retired";
+}
+
+export function readDeliveredQueuedChatSendForRun(
+  host: ChatQueueScopedSessionHost,
+  runId: string | undefined,
+  scope: StoredChatOutboxScope,
+): ChatQueueItem | null | "storage-failed" {
+  if (!runId) {
+    return null;
+  }
+  const result = readStoredChatOutboxResult(host, scope);
+  return result.status === "unavailable"
+    ? "storage-failed"
+    : (result.outbox?.queue.find((candidate) => candidate.sendRunId === runId) ?? null);
 }
 
 export function clearPendingQueueItemsForRun(
-  host: Pick<ChatQueueSessionHost, "chatAttachments" | "chatQueue">,
+  host: ChatQueueScopedSessionHost,
   runId: string | undefined,
 ) {
   if (!runId) {
     return;
   }
-  const removed = host.chatQueue.filter((item) => item.pendingRunId === runId);
-  host.chatQueue = host.chatQueue.filter((item) => item.pendingRunId !== runId);
+  const removed = chatOutboxOwner(host).retirePendingRun(host, runId);
   for (const item of removed) {
     releaseChatAttachmentPayloads(excludeComposerAttachments(host, item.attachments));
-  }
-}
-
-export function markQueuedChatSendsWaitingForReconnect(host: ChatQueueStoreHost) {
-  const markQueue = (queue: ChatQueueItem[]): { changed: boolean; queue: ChatQueueItem[] } => {
-    let changed = false;
-    const nextQueue = queue.map((item) => {
-      if (!item.sendRunId || item.sendState !== "sending") {
-        return item;
-      }
-      changed = true;
-      return {
-        ...item,
-        sendState: "waiting-reconnect" as const,
-      };
-    });
-    return { changed, queue: nextQueue };
-  };
-
-  const active = markQueue(host.chatQueue);
-  if (active.changed) {
-    host.chatQueue = active.queue;
-  }
-
-  let changed = false;
-  const queueBySession = { ...host.chatQueueBySession };
-  for (const [sessionKey, queue] of Object.entries(queueBySession)) {
-    const next = markQueue(queue);
-    if (next.changed) {
-      changed = true;
-      queueBySession[sessionKey] = next.queue;
-    }
-  }
-  if (changed) {
-    host.chatQueueBySession = queueBySession;
   }
 }

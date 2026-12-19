@@ -1,4 +1,3 @@
-// Command path match tests cover CLI command path matching and normalization.
 import { describe, expect, it } from "vitest";
 import { matchesCommandPath } from "./command-path-matches.js";
 
@@ -9,5 +8,4 @@ describe("command-path-matches", () => {
     expect(matchesCommandPath(["status", "watch"], ["status"], { exact: true })).toBe(false);
     expect(matchesCommandPath(["config", "get"], ["config", "get"], { exact: true })).toBe(true);
   });
-
 });

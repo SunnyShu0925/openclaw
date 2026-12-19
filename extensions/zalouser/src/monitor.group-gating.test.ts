@@ -1,27 +1,44 @@
-// Zalouser tests cover monitor.group gating plugin behavior.
+import type { ChannelAccountSnapshot } from "openclaw/plugin-sdk/channel-contract";
 import { createChannelMessageReplyPipeline } from "openclaw/plugin-sdk/channel-outbound";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/channel-test-helpers";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import type { PluginRuntime } from "openclaw/plugin-sdk/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig, PluginRuntime } from "../runtime-api.js";
-import "./monitor.send.test-mocks.js";
-import "./zalo-js.test-mocks.js";
-import { resolveZalouserAccountSync } from "./accounts.js";
-import { testing, monitorZalouserProvider } from "./monitor.js";
-import {
-  sendDeliveredZalouserMock,
-  sendMessageZalouserMock,
-  sendSeenZalouserMock,
-  sendTypingZalouserMock,
-} from "./monitor.send.test-mocks.js";
-import { setZalouserRuntime } from "./runtime.js";
-import { createZalouserRuntimeEnv } from "./test-helpers.js";
-import type { ResolvedZalouserAccount, ZaloInboundMessage } from "./types.js";
+
+// oxfmt-ignore
+import { sendMessageZalouserMock } from "./monitor.send.test-mocks.js";
+
+// oxfmt-ignore
 import {
   listZaloFriendsMock,
   listZaloGroupsMock,
   startZaloListenerMock,
+  sendZaloDeliveredEventMock as sendDeliveredZalouserMock,
+  sendZaloSeenEventMock as sendSeenZalouserMock,
+  sendZaloTypingEventMock as sendTypingZalouserMock,
 } from "./zalo-js.test-mocks.js";
+import { resolveZalouserAccountSync } from "./accounts.js";
+import {
+  createRawZalouserMessageFromNormalized,
+  observeZalouserIngressVerdict,
+  useZalouserMonitorTestQueue,
+} from "./ingress.test-support.js";
+import { monitorZalouserProvider } from "./monitor.js";
+import { setZalouserRuntime } from "./runtime.js";
+import { createZalouserSendReceipt } from "./send-receipt.js";
+import { sendMessageZalouser } from "./send.js";
+import {
+  createZalouserDmMessage as createDmMessage,
+  createZalouserGroupMessage as createGroupMessage,
+  createZalouserRuntimeEnv,
+} from "./test-helpers.js";
+import type { ResolvedZalouserAccount, ZaloInboundMessage } from "./types.js";
 
-function createAccount(): ResolvedZalouserAccount {
+const withMonitorIngressQueue = useZalouserMonitorTestQueue();
+
+function createAccount(
+  config: Partial<ResolvedZalouserAccount["config"]> = {},
+): ResolvedZalouserAccount {
   return {
     accountId: "default",
     enabled: true,
@@ -31,9 +48,8 @@ function createAccount(): ResolvedZalouserAccount {
       dmPolicy: "open",
       allowFrom: ["*"],
       groupPolicy: "open",
-      groups: {
-        "*": { requireMention: true },
-      },
+      groups: { "*": { requireMention: true } },
+      ...config,
     },
   };
 }
@@ -53,24 +69,11 @@ function createConfig(): OpenClawConfig {
   };
 }
 
-const createRuntimeEnv = () => createZalouserRuntimeEnv();
+const createRuntimeEnv = createZalouserRuntimeEnv;
 
-type DispatchReplyCallArg = {
-  ctx?: {
-    Body?: string;
-    BodyForCommands?: string;
-    CommandAuthorized?: boolean;
-    CommandBody?: string;
-    InboundHistory?: unknown;
-    OriginatingTo?: string;
-    ReplyToBody?: string;
-    ReplyToId?: string;
-    ReplyToIsQuote?: boolean;
-    SessionKey?: string;
-    To?: string;
-    WasMentioned?: boolean;
-  };
-};
+type DispatchReplyCallArg = Parameters<
+  PluginRuntime["channel"]["reply"]["dispatchReplyWithBufferedBlockDispatcher"]
+>[0];
 
 function mockCallArg(mock: unknown, label: string, index = 0) {
   const call = (mock as { mock?: { calls?: unknown[][] } }).mock?.calls?.at(index);
@@ -84,18 +87,28 @@ function dispatchReplyCall(mock: unknown, index = 0): DispatchReplyCallArg {
   return mockCallArg(mock, "dispatch reply", index) as DispatchReplyCallArg;
 }
 
-function installRuntime(params: {
-  commandAuthorized?: boolean;
-  replyPayload?: { text?: string; mediaUrl?: string; mediaUrls?: string[] };
-  resolveCommandAuthorizedFromAuthorizers?: (params: {
-    useAccessGroups: boolean;
-    authorizers: Array<{ configured: boolean; allowed: boolean }>;
-  }) => boolean;
-}) {
-  const dispatchReplyWithBufferedBlockDispatcher = vi.fn(async ({ dispatcherOptions, ctx }) => {
+function installRuntime(
+  params: {
+    commandAuthorized?: boolean;
+    replyPayload?: { text?: string; mediaUrl?: string; mediaUrls?: string[] };
+    replyKind?: "block" | "tool";
+    resolveCommandAuthorizedFromAuthorizers?: (params: {
+      useAccessGroups: boolean;
+      authorizers: Array<{ configured: boolean; allowed: boolean }>;
+    }) => boolean;
+  } = {},
+) {
+  const deliveryErrors: unknown[] = [];
+  const dispatchReply = vi.fn(async ({ dispatcherOptions, ctx }) => {
     await dispatcherOptions.typingCallbacks?.onReplyStart?.();
     if (params.replyPayload) {
-      await dispatcherOptions.deliver(params.replyPayload);
+      const info = { kind: params.replyKind ?? "block" };
+      try {
+        await dispatcherOptions.deliver(params.replyPayload, info);
+      } catch (error) {
+        deliveryErrors.push(error);
+        dispatcherOptions.onError(error, info);
+      }
     }
     return { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 }, ctx };
   });
@@ -110,47 +123,41 @@ function installRuntime(params: {
       return params.commandAuthorized ?? false;
     },
   );
-  const resolveAgentRoute = vi.fn((input: { peer?: { kind?: string; id?: string } }) => {
-    const peerKind = input.peer?.kind === "direct" ? "direct" : "group";
-    const peerId = input.peer?.id ?? "1";
-    return {
-      agentId: "main",
-      sessionKey:
-        peerKind === "direct" ? "agent:main:main" : `agent:main:zalouser:${peerKind}:${peerId}`,
-      accountId: "default",
-      mainSessionKey: "agent:main:main",
-    };
-  });
-  const readAllowFromStore = vi.fn(async () => []);
-  const readSessionUpdatedAt = vi.fn(
-    (_params?: { storePath: string; sessionKey: string }): number | undefined => undefined,
+  const resolveAgentRoute = vi.fn(
+    (input: { dmScope?: string; peer?: { kind?: string; id?: string } }) => {
+      const peerKind = input.peer?.kind === "direct" ? "direct" : "group";
+      const peerId = input.peer?.id ?? "1";
+      return {
+        agentId: "main",
+        sessionKey:
+          peerKind === "direct" && input.dmScope === "main"
+            ? "agent:main:main"
+            : `agent:main:zalouser:${peerKind}:${peerId}`,
+        accountId: "default",
+        mainSessionKey: "agent:main:main",
+      };
+    },
   );
-  type ResolvedTurn = Parameters<PluginRuntime["channel"]["inbound"]["dispatchReply"]>[0];
-  const dispatchAssembled = vi.fn(async (turn: ResolvedTurn) => {
-    await turn.recordInboundSession({
-      storePath: turn.storePath,
-      sessionKey: turn.ctxPayload.SessionKey ?? turn.routeSessionKey,
-      ctx: turn.ctxPayload,
-      groupResolution: turn.record?.groupResolution,
-      createIfMissing: turn.record?.createIfMissing,
-      updateLastRoute: turn.record?.updateLastRoute,
-      onRecordError: turn.record?.onRecordError ?? (() => undefined),
-    });
+  const readAllowFromStore = vi.fn(async () => []);
+  type TurnPlan = Parameters<PluginRuntime["channel"]["inbound"]["dispatch"]>[0];
+  const dispatch = vi.fn(async (turn: TurnPlan) => {
     const { onModelSelected, ...replyPipeline } = createChannelMessageReplyPipeline({
       cfg: turn.cfg,
-      agentId: turn.agentId,
+      agentId: turn.route.agentId,
       channel: "zalouser",
       accountId: turn.accountId,
       ...turn.replyPipeline,
     });
-    const dispatchResult = await turn.dispatchReplyWithBufferedBlockDispatcher({
+    const dispatchResult = await dispatchReply({
       ctx: turn.ctxPayload,
       cfg: turn.cfg,
       dispatcherOptions: {
         ...replyPipeline,
         ...turn.dispatcherOptions,
         deliver: async (...args: Parameters<typeof turn.delivery.deliver>) => {
-          await turn.delivery.deliver(...args);
+          const result = await turn.delivery.deliver(...args);
+          await turn.delivery.onDelivered?.(args[0], args[1], result);
+          return result;
         },
         onError: turn.delivery.onError,
       },
@@ -164,7 +171,7 @@ function installRuntime(params: {
       admission: { kind: "dispatch" as const },
       dispatched: true,
       ctxPayload: turn.ctxPayload,
-      routeSessionKey: turn.routeSessionKey,
+      routeSessionKey: turn.route.sessionKey,
       dispatchResult,
     };
   });
@@ -194,31 +201,6 @@ function installRuntime(params: {
         ...paramsLocal.extra,
       }) as Awaited<ReturnType<PluginRuntime["channel"]["inbound"]["buildContext"]>>,
   );
-  const buildAgentSessionKey = vi.fn(
-    (input: {
-      agentId: string;
-      channel: string;
-      accountId?: string;
-      peer?: { kind?: string; id?: string };
-      dmScope?: string;
-    }) => {
-      const peerKind = input.peer?.kind === "direct" ? "direct" : "group";
-      const peerId = input.peer?.id ?? "1";
-      if (peerKind === "direct") {
-        if (input.dmScope === "per-account-channel-peer") {
-          return `agent:${input.agentId}:${input.channel}:${input.accountId ?? "default"}:direct:${peerId}`;
-        }
-        if (input.dmScope === "per-peer") {
-          return `agent:${input.agentId}:direct:${peerId}`;
-        }
-        if (input.dmScope === "main" || !input.dmScope) {
-          return "agent:main:main";
-        }
-      }
-      return `agent:${input.agentId}:${input.channel}:${peerKind}:${peerId}`;
-    },
-  );
-
   setZalouserRuntime({
     logging: {
       shouldLogVerbose: () => false,
@@ -241,40 +223,15 @@ function installRuntime(params: {
           (input) => input.explicit?.isExplicitlyMentioned === true,
         ),
       },
-      groups: {
-        resolveRequireMention: vi.fn((input) => {
-          const cfg = input.cfg as OpenClawConfig;
-          const groupCfg = cfg.channels?.zalouser?.groups ?? {};
-          const typedGroupCfg = groupCfg as Record<string, { requireMention?: boolean }>;
-          const groupEntry = input.groupId ? typedGroupCfg[input.groupId] : undefined;
-          const defaultEntry = typedGroupCfg["*"];
-          if (typeof groupEntry?.requireMention === "boolean") {
-            return groupEntry.requireMention;
-          }
-          if (typeof defaultEntry?.requireMention === "boolean") {
-            return defaultEntry.requireMention;
-          }
-          return true;
-        }),
-      },
       routing: {
-        buildAgentSessionKey,
         resolveAgentRoute,
       },
-      session: {
-        resolveStorePath: vi.fn(() => "/tmp"),
-        readSessionUpdatedAt,
-        recordInboundSession: vi.fn(async () => {}),
-      },
       reply: {
-        resolveEnvelopeFormatOptions: vi.fn(() => undefined),
-        formatAgentEnvelope: vi.fn(({ body }) => body),
-        finalizeInboundContext: vi.fn((ctx) => ctx),
-        dispatchReplyWithBufferedBlockDispatcher,
+        dispatchReplyWithBufferedBlockDispatcher: dispatchReply,
       },
       inbound: {
-        dispatchReply:
-          dispatchAssembled as unknown as PluginRuntime["channel"]["inbound"]["dispatchReply"],
+        ingress: createPluginRuntimeMock().channel.inbound.ingress,
+        dispatch,
         buildContext:
           buildContext as unknown as PluginRuntime["channel"]["inbound"]["buildContext"],
       },
@@ -283,18 +240,16 @@ function installRuntime(params: {
         convertMarkdownTables: vi.fn((text: string) => text),
         resolveChunkMode: vi.fn(() => "length"),
         resolveTextChunkLimit: vi.fn(() => 1200),
-        chunkMarkdownTextWithMode: vi.fn((text: string) => [text]),
       },
     },
   } as unknown as PluginRuntime);
 
   return {
-    dispatchReplyWithBufferedBlockDispatcher,
+    deliveryErrors,
+    dispatchReply,
     resolveAgentRoute,
     resolveCommandAuthorizedFromAuthorizers,
     readAllowFromStore,
-    readSessionUpdatedAt,
-    buildAgentSessionKey,
   };
 }
 
@@ -305,60 +260,79 @@ function installGroupCommandAuthRuntime() {
   });
 }
 
-async function processGroupControlCommand(params: {
-  account: ResolvedZalouserAccount;
-  content?: string;
-  commandContent?: string;
-}) {
-  await testing.processMessage({
-    message: createGroupMessage({
-      content: params.content ?? "/new",
-      commandContent: params.commandContent ?? "/new",
-      hasAnyMention: true,
-      wasExplicitlyMentioned: true,
-    }),
-    account: params.account,
-    config: createConfig(),
-    runtime: createRuntimeEnv(),
+let testSignal: AbortSignal;
+
+async function processMessageThroughMonitor(params: {
+  message?: ZaloInboundMessage;
+  messages?: ZaloInboundMessage[];
+  account?: ResolvedZalouserAccount;
+  config?: OpenClawConfig;
+  runtime?: ReturnType<typeof createZalouserRuntimeEnv>;
+  historyState?: { historyLimit?: number };
+  statusSink?: (patch: Omit<ChannelAccountSnapshot, "accountId">) => void;
+}): Promise<void> {
+  const messages = params.messages ?? (params.message ? [params.message] : []);
+  const baseAccount = params.account ?? createAccount();
+  const account = params.historyState?.historyLimit
+    ? {
+        ...baseAccount,
+        config: { ...baseAccount.config, historyLimit: params.historyState.historyLimit },
+      }
+    : baseAccount;
+  await withMonitorIngressQueue(async (ingressQueue) => {
+    const abortController = new AbortController();
+    const { promise: processed, resolve: resolveProcessed } = Promise.withResolvers<void>();
+    startZaloListenerMock.mockImplementationOnce(async (listenerParams) => {
+      for (const message of messages) {
+        if (!message.msgId) {
+          throw new Error("Zalouser monitor test message requires msgId");
+        }
+        const terminal = observeZalouserIngressVerdict(
+          ingressQueue,
+          message.msgId,
+          "completed",
+          testSignal,
+        );
+        await listenerParams.onMessage(createRawZalouserMessageFromNormalized(message));
+        await terminal;
+      }
+      resolveProcessed();
+      return { stop: vi.fn() };
+    });
+    const run = monitorZalouserProvider({
+      account,
+      config: params.config ?? createConfig(),
+      runtime: params.runtime ?? createRuntimeEnv(),
+      abortSignal: abortController.signal,
+      statusSink: params.statusSink,
+      ingressQueue,
+    });
+    try {
+      await Promise.race([
+        processed,
+        run.then(() => {
+          throw new Error("Zalouser monitor exited before fixture messages were processed");
+        }),
+      ]);
+    } finally {
+      abortController.abort();
+      await run;
+    }
   });
 }
 
-function createGroupMessage(overrides: Partial<ZaloInboundMessage> = {}): ZaloInboundMessage {
-  return {
-    threadId: "g-1",
-    isGroup: true,
-    senderId: "123",
-    senderName: "Alice",
-    groupName: "Team",
-    content: "hello",
-    timestampMs: Date.now(),
-    msgId: "m-1",
-    hasAnyMention: false,
-    wasExplicitlyMentioned: false,
-    canResolveExplicitMention: true,
-    implicitMention: false,
-    raw: { source: "test" },
+function mentionedGroup(overrides: Partial<ZaloInboundMessage> = {}) {
+  return createGroupMessage({
+    content: "ping @bot",
+    hasAnyMention: true,
+    wasExplicitlyMentioned: true,
     ...overrides,
-  };
-}
-
-function createDmMessage(overrides: Partial<ZaloInboundMessage> = {}): ZaloInboundMessage {
-  return {
-    threadId: "u-1",
-    isGroup: false,
-    senderId: "321",
-    senderName: "Bob",
-    groupName: undefined,
-    content: "hello",
-    timestampMs: Date.now(),
-    msgId: "dm-1",
-    raw: { source: "test" },
-    ...overrides,
-  };
+  });
 }
 
 describe("zalouser monitor group mention gating", () => {
-  beforeEach(() => {
+  beforeEach(({ signal }) => {
+    testSignal = signal;
     sendMessageZalouserMock.mockClear();
     sendTypingZalouserMock.mockClear();
     sendDeliveredZalouserMock.mockClear();
@@ -371,179 +345,70 @@ describe("zalouser monitor group mention gating", () => {
     startZaloListenerMock.mockResolvedValue({ stop: vi.fn() });
   });
 
-  async function processMessageWithDefaults(params: {
-    message: ZaloInboundMessage;
-    account?: ResolvedZalouserAccount;
-    historyState?: {
-      historyLimit: number;
-      groupHistories: Map<
-        string,
-        Array<{ sender: string; body: string; timestamp?: number; messageId?: string }>
-      >;
-    };
-  }) {
-    await testing.processMessage({
-      message: params.message,
-      account: params.account ?? createAccount(),
-      config: createConfig(),
-      runtime: createZalouserRuntimeEnv(),
-      historyState: params.historyState,
-    });
-  }
-
   async function expectSkippedGroupMessage(message?: Partial<ZaloInboundMessage>) {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: false,
-    });
-    await processMessageWithDefaults({
+    const { dispatchReply } = installRuntime();
+    await processMessageThroughMonitor({
       message: createGroupMessage(message),
     });
-    expect(dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+    expect(dispatchReply).not.toHaveBeenCalled();
     expect(sendTypingZalouserMock).not.toHaveBeenCalled();
   }
 
   async function startMonitorForStartupResolution(
     accountConfig: ResolvedZalouserAccount["config"],
   ) {
-    installRuntime({ commandAuthorized: false });
+    installRuntime();
     const abortController = new AbortController();
     abortController.abort();
-    await monitorZalouserProvider({
-      account: {
-        ...createAccount(),
-        config: accountConfig,
-      },
-      config: createConfig(),
-      runtime: createRuntimeEnv(),
-      abortSignal: abortController.signal,
+    await withMonitorIngressQueue(async (ingressQueue) => {
+      await monitorZalouserProvider({
+        account: createAccount(accountConfig),
+        config: createConfig(),
+        runtime: createRuntimeEnv(),
+        abortSignal: abortController.signal,
+        ingressQueue,
+      });
     });
   }
 
-  async function expectGroupCommandAuthorizers(params: {
-    accountConfig: ResolvedZalouserAccount["config"];
-    expectedCommandAuthorized: boolean;
-  }) {
-    const { dispatchReplyWithBufferedBlockDispatcher, resolveCommandAuthorizedFromAuthorizers } =
-      installGroupCommandAuthRuntime();
-    await processGroupControlCommand({
-      account: {
-        ...createAccount(),
-        config: params.accountConfig,
-      },
+  it("logs missing mentions once with the authored scope after group-name resolution", async () => {
+    const { dispatchReply } = installRuntime();
+    const runtime = { ...createRuntimeEnv(), log: vi.fn() };
+    const account = createAccount({
+      dangerouslyAllowNameMatching: true,
+      groups: { "g-diagnostic": { requireMention: true } },
     });
-    expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
-    expect(resolveCommandAuthorizedFromAuthorizers).not.toHaveBeenCalled();
-    const callArg = dispatchReplyCall(dispatchReplyWithBufferedBlockDispatcher);
-    expect(callArg?.ctx?.CommandAuthorized).toBe(params.expectedCommandAuthorized);
-  }
-
-  async function processOpenDmMessage(params?: {
-    message?: Partial<ZaloInboundMessage>;
-    readSessionUpdatedAt?: (input?: {
-      storePath: string;
-      sessionKey: string;
-    }) => number | undefined;
-  }) {
-    const runtime = installRuntime({
-      commandAuthorized: false,
+    const config = { channels: { zalouser: { accounts: { default: account.config } } } };
+    await processMessageThroughMonitor({
+      messages: ["mention-drop-1", "mention-drop-2"].map((msgId) =>
+        createGroupMessage({ threadId: "g-diagnostic", msgId }),
+      ),
+      account,
+      config,
+      runtime,
     });
-    if (params?.readSessionUpdatedAt) {
-      runtime.readSessionUpdatedAt.mockImplementation(params.readSessionUpdatedAt);
-    }
-    const account = createAccount();
-    await processMessageWithDefaults({
-      message: createDmMessage(params?.message),
-      account: {
-        ...account,
-        config: {
-          ...account.config,
-          dmPolicy: "open",
-        },
-      },
-    });
-    return runtime;
-  }
-
-  async function expectDangerousNameMatching(params: {
-    dangerouslyAllowNameMatching?: boolean;
-    expectedDispatches: number;
-  }) {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: false,
-    });
-    await processMessageWithDefaults({
-      message: createGroupMessage({
-        threadId: "g-attacker-001",
-        groupName: "Trusted Team",
-        senderId: "666",
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
-        content: "ping @bot",
-      }),
-      account: {
-        ...createAccount(),
-        config: {
-          ...createAccount().config,
-          ...(params.dangerouslyAllowNameMatching ? { dangerouslyAllowNameMatching: true } : {}),
-          groupPolicy: "allowlist",
-          groupAllowFrom: ["*"],
-          groups: {
-            "group:g-trusted-001": { enabled: true },
-            "Trusted Team": { enabled: true },
-          },
-        },
-      },
-    });
-    expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(
-      params.expectedDispatches,
-    );
-    return dispatchReplyWithBufferedBlockDispatcher;
-  }
-
-  async function dispatchGroupMessage(params: {
-    commandAuthorized: boolean;
-    message: Partial<ZaloInboundMessage>;
-  }) {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: params.commandAuthorized,
-    });
-    await processMessageWithDefaults({
-      message: createGroupMessage(params.message),
-    });
-    expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
-    return dispatchReplyCall(dispatchReplyWithBufferedBlockDispatcher);
-  }
-
-  it("skips unmentioned group messages when requireMention=true", async () => {
-    await expectSkippedGroupMessage();
+    expect(dispatchReply).not.toHaveBeenCalled();
+    expect(sendTypingZalouserMock).not.toHaveBeenCalled();
+    const diagnostics = runtime.log.mock.calls.filter(([line]) => line.includes("drop no mention"));
+    expect(diagnostics).toEqual([
+      [expect.stringContaining('accounts["default"].groups["g-diagnostic"].requireMention=false')],
+    ]);
+    expect(diagnostics[0]?.[0]).not.toContain("Alice");
   });
 
   it("blocks mentioned group messages by default when groupPolicy is omitted", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: false,
-    });
-    const cfg: OpenClawConfig = {
-      channels: {
-        zalouser: {
-          enabled: true,
-        },
-      },
-    };
+    const { dispatchReply } = installRuntime();
+    const cfg: OpenClawConfig = { channels: { zalouser: { enabled: true } } };
     const account = resolveZalouserAccountSync({ cfg, accountId: "default" });
 
-    await testing.processMessage({
-      message: createGroupMessage({
-        content: "ping @bot",
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
-      }),
+    await processMessageThroughMonitor({
+      message: mentionedGroup(),
       account,
       config: cfg,
-      runtime: createRuntimeEnv(),
     });
 
     expect(account.config.groupPolicy).toBe("allowlist");
-    expect(dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+    expect(dispatchReply).not.toHaveBeenCalled();
   });
 
   it("fails closed when requireMention=true but mention detection is unavailable", async () => {
@@ -554,56 +419,33 @@ describe("zalouser monitor group mention gating", () => {
     });
   });
 
-  it("dispatches explicitly-mentioned group messages and marks WasMentioned", async () => {
-    const callArg = await dispatchGroupMessage({
-      commandAuthorized: false,
-      message: {
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
-        content: "ping @bot",
-      },
-    });
-    expect(callArg?.ctx?.WasMentioned).toBe(true);
-    expect(callArg?.ctx?.To).toBe("zalouser:group:g-1");
-    expect(callArg?.ctx?.OriginatingTo).toBe("zalouser:group:g-1");
-    expect(sendTypingZalouserMock).toHaveBeenCalledWith("g-1", {
-      profile: "default",
-      isGroup: true,
-    });
-  });
-
-  it("allows authorized control commands to bypass mention gating", async () => {
-    const callArg = await dispatchGroupMessage({
-      commandAuthorized: true,
-      message: {
-        content: "/status",
-        hasAnyMention: false,
-        wasExplicitlyMentioned: false,
-      },
-    });
-    expect(callArg?.ctx?.WasMentioned).toBe(true);
+  it.each([
+    { content: "/status", expected: { WasMentioned: true } },
+    {
+      content: "@Bot /new",
+      commandContent: "/new",
+      hasAnyMention: true,
+      wasExplicitlyMentioned: true,
+      expected: { CommandBody: "/new", BodyForCommands: "/new" },
+    },
+  ])("dispatches authorized control command $content", async ({ expected, ...message }) => {
+    const { dispatchReply } = installRuntime({ commandAuthorized: true });
+    await processMessageThroughMonitor({ message: createGroupMessage(message) });
+    expect(dispatchReply).toHaveBeenCalledTimes(1);
+    expect(dispatchReplyCall(dispatchReply).ctx).toMatchObject(expected);
   });
 
   it("passes long markdown replies through once so formatting happens before chunking", async () => {
     const replyText = `**${"a".repeat(2501)}**`;
+    const statusSink = vi.fn();
     installRuntime({
       commandAuthorized: false,
       replyPayload: { text: replyText },
     });
 
-    await testing.processMessage({
-      message: createDmMessage({
-        content: "hello",
-      }),
-      account: {
-        ...createAccount(),
-        config: {
-          ...createAccount().config,
-          dmPolicy: "open",
-        },
-      },
-      config: createConfig(),
-      runtime: createRuntimeEnv(),
+    await processMessageThroughMonitor({
+      message: createDmMessage(),
+      statusSink,
     });
 
     expect(sendMessageZalouserMock).toHaveBeenCalledTimes(1);
@@ -613,23 +455,106 @@ describe("zalouser monitor group mention gating", () => {
       textMode: "markdown",
       textChunkMode: "length",
       textChunkLimit: 1200,
+      onDeliveryResult: expect.any(Function),
     });
+    expect(statusSink).toHaveBeenCalledWith({ lastOutboundAt: expect.any(Number) });
   });
 
-  it("allows DM senders from static access groups", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: false,
-    });
-    await testing.processMessage({
-      message: createDmMessage({ senderId: "321" }),
-      account: {
-        ...createAccount(),
-        config: {
-          ...createAccount().config,
-          dmPolicy: "allowlist",
-          allowFrom: ["accessGroup:operators"],
-        },
+  it.each([
+    {
+      name: "first attachment tool",
+      kind: "tool" as const,
+      payload: { text: "caption", mediaUrls: ["https://a/1"] },
+    },
+    {
+      name: "later attachment block",
+      kind: "block" as const,
+      payload: {
+        text: "caption",
+        mediaUrls: ["https://a/1", "https://a/2", "https://a/3"],
       },
+      partial: true,
+      successfulSends: 1,
+    },
+    {
+      name: "later text chunk block",
+      kind: "block" as const,
+      payload: { text: "reply" },
+      partial: true,
+    },
+  ])("reports $name delivery failures through the canonical dispatcher", async (testCase) => {
+    const failure = new Error(`${testCase.name} unavailable`);
+    if (testCase.partial) {
+      vi.mocked(sendMessageZalouser).mockImplementationOnce(async (_threadId, _text, options) => {
+        const result = {
+          messageId: "accepted-1",
+          receipt: createZalouserSendReceipt({ messageId: "accepted-1", conversationId: "u-1" }),
+        };
+        await options?.onDeliveryResult?.(result);
+        if (!testCase.successfulSends) {
+          throw failure;
+        }
+        return result;
+      });
+    }
+    if (!testCase.partial || testCase.successfulSends) {
+      sendMessageZalouserMock.mockRejectedValueOnce(failure);
+    }
+    const runtime = { ...createRuntimeEnv(), error: vi.fn() };
+    const statusSink = vi.fn();
+    const { deliveryErrors } = installRuntime({
+      replyPayload: testCase.payload,
+      replyKind: testCase.kind,
+    });
+
+    await processMessageThroughMonitor({
+      message: createDmMessage(),
+      runtime,
+      statusSink,
+    });
+
+    expect(sendMessageZalouserMock).toHaveBeenCalledTimes((testCase.successfulSends ?? 0) + 1);
+    expect(runtime.error).toHaveBeenCalledTimes(1);
+    expect(runtime.error).toHaveBeenCalledWith(
+      `[default] Zalouser ${testCase.kind} reply failed: Error: ${testCase.name} unavailable`,
+    );
+    expect(deliveryErrors).toHaveLength(1);
+    if (testCase.partial) {
+      expect(deliveryErrors[0]).toMatchObject({
+        cause: failure,
+        sentBeforeError: true,
+        deliveryResult: { messageIds: ["accepted-1"], visibleReplySent: true },
+      });
+      expect(statusSink).toHaveBeenCalledWith({ lastOutboundAt: expect.any(Number) });
+    } else {
+      expect(deliveryErrors[0]).toBe(failure);
+      expect(statusSink).not.toHaveBeenCalledWith({ lastOutboundAt: expect.any(Number) });
+    }
+    if (testCase.successfulSends) {
+      expect(sendMessageZalouserMock).toHaveBeenNthCalledWith(
+        1,
+        "u-1",
+        "caption",
+        expect.objectContaining({ mediaUrl: "https://a/1" }),
+      );
+      expect(sendMessageZalouserMock).toHaveBeenNthCalledWith(
+        2,
+        "u-1",
+        "",
+        expect.objectContaining({ mediaUrl: "https://a/2" }),
+      );
+    }
+  });
+
+  it.each([false, true])("allows static access-group senders (group=%s)", async (isGroup) => {
+    const { dispatchReply } = installRuntime();
+    await processMessageThroughMonitor({
+      message: isGroup ? mentionedGroup({ senderId: "321" }) : createDmMessage(),
+      account: createAccount(
+        isGroup
+          ? { groupPolicy: "allowlist", groupAllowFrom: ["accessGroup:operators"] }
+          : { dmPolicy: "allowlist", allowFrom: ["accessGroup:operators"] },
+      ),
       config: {
         ...createConfig(),
         accessGroups: {
@@ -639,164 +564,80 @@ describe("zalouser monitor group mention gating", () => {
           },
         },
       },
-      runtime: createRuntimeEnv(),
     });
 
-    expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
+    expect(dispatchReply).toHaveBeenCalledTimes(1);
   });
 
-  it("uses commandContent for mention-prefixed control commands", async () => {
-    const callArg = await dispatchGroupMessage({
-      commandAuthorized: true,
-      message: {
-        content: "@Bot /new",
-        commandContent: "/new",
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
-      },
-    });
-    expect(callArg?.ctx?.CommandBody).toBe("/new");
-    expect(callArg?.ctx?.BodyForCommands).toBe("/new");
-  });
+  it.each([{ allowFrom: ["123"] }, { allowFrom: ["999"], groupAllowFrom: ["123"] }])(
+    "authorizes group control commands with %j",
+    async (accountConfig) => {
+      const { dispatchReply, resolveCommandAuthorizedFromAuthorizers } =
+        installGroupCommandAuthRuntime();
+      await processMessageThroughMonitor({
+        message: mentionedGroup({ content: "/new", commandContent: "/new" }),
+        account: createAccount(accountConfig),
+      });
+      expect(dispatchReply).toHaveBeenCalledTimes(1);
+      expect(resolveCommandAuthorizedFromAuthorizers).not.toHaveBeenCalled();
+      expect(dispatchReplyCall(dispatchReply).ctx?.CommandAuthorized).toBe(true);
+    },
+  );
 
-  it("allows group control commands when only allowFrom is configured", async () => {
-    await expectGroupCommandAuthorizers({
-      accountConfig: {
-        ...createAccount().config,
-        allowFrom: ["123"],
-      },
-      expectedCommandAuthorized: true,
-    });
-  });
-
-  it("blocks routed allowlist groups without an explicit group sender allowlist", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: false,
-    });
-    await testing.processMessage({
-      message: createGroupMessage({
-        content: "ping @bot",
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
-        senderId: "456",
-      }),
-      account: {
-        ...createAccount(),
-        config: {
-          ...createAccount().config,
-          groupPolicy: "allowlist",
-          allowFrom: ["123"],
-          groups: {
-            "group:g-1": { enabled: true, requireMention: true },
-          },
-        },
-      },
-      config: createConfig(),
-      runtime: createRuntimeEnv(),
-    });
-
-    expect(dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
-  });
-
-  it("allows group senders from static access groups", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: false,
-    });
-    await testing.processMessage({
-      message: createGroupMessage({
-        content: "ping @bot",
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
-        senderId: "123",
-      }),
-      account: {
-        ...createAccount(),
-        config: {
-          ...createAccount().config,
-          groupPolicy: "allowlist",
-          groupAllowFrom: ["accessGroup:operators"],
-        },
-      },
+  it.each([
+    {
+      reason: "routed group lacks explicit sender allowlist",
+      senderId: "456",
       config: {
-        ...createConfig(),
-        accessGroups: {
-          operators: {
-            type: "message.senders",
-            members: { zalouser: ["123"] },
-          },
-        },
+        allowFrom: ["123"],
+        groups: { "group:g-1": { enabled: true, requireMention: true } },
       },
-      runtime: createRuntimeEnv(),
+    },
+    {
+      reason: "sender absent from groupAllowFrom",
+      senderId: "123",
+      config: { allowFrom: ["999"], groupAllowFrom: ["999"] },
+    },
+  ])("blocks groups when $reason", async ({ senderId, config }) => {
+    const { dispatchReply } = installRuntime();
+    await processMessageThroughMonitor({
+      message: mentionedGroup({ senderId }),
+      account: createAccount({ groupPolicy: "allowlist", ...config }),
     });
 
-    expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
+    expect(dispatchReply).not.toHaveBeenCalled();
   });
 
-  it("blocks group messages when sender is not in groupAllowFrom", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: false,
-    });
-    await testing.processMessage({
-      message: createGroupMessage({
-        content: "ping @bot",
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
+  it.each([false, true])("gates mutable group-name matches (opt-in=%s)", async (enabled) => {
+    const { dispatchReply } = installRuntime();
+    await processMessageThroughMonitor({
+      message: mentionedGroup({
+        threadId: "g-attacker-001",
+        groupName: "Trusted Team",
+        senderId: "666",
       }),
-      account: {
-        ...createAccount(),
-        config: {
-          ...createAccount().config,
-          groupPolicy: "allowlist",
-          allowFrom: ["999"],
-          groupAllowFrom: ["999"],
+      account: createAccount({
+        ...(enabled ? { dangerouslyAllowNameMatching: true } : {}),
+        groupPolicy: "allowlist",
+        groupAllowFrom: ["*"],
+        groups: {
+          "group:g-trusted-001": { enabled: true },
+          "Trusted Team": { enabled: true },
         },
-      },
-      config: createConfig(),
-      runtime: createRuntimeEnv(),
+      }),
     });
-
-    expect(dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+    expect(dispatchReply).toHaveBeenCalledTimes(Number(enabled));
+    if (enabled) {
+      expect(dispatchReplyCall(dispatchReply).ctx?.To).toBe("zalouser:group:g-attacker-001");
+    }
   });
 
-  it("does not accept a different group id by matching only the mutable group name by default", async () => {
-    await expectDangerousNameMatching({ expectedDispatches: 0 });
-  });
-
-  it("accepts mutable group-name matches only when dangerouslyAllowNameMatching is enabled", async () => {
-    const dispatchReplyWithBufferedBlockDispatcher = await expectDangerousNameMatching({
-      dangerouslyAllowNameMatching: true,
-      expectedDispatches: 1,
-    });
-    const callArg = dispatchReplyCall(dispatchReplyWithBufferedBlockDispatcher);
-    expect(callArg?.ctx?.To).toBe("zalouser:group:g-attacker-001");
-  });
-
-  it("does not resolve mutable allowlist or group names at startup by default", async () => {
-    listZaloFriendsMock.mockResolvedValue([{ userId: "999", displayName: "Alice" }]);
-    listZaloGroupsMock.mockResolvedValue([{ groupId: "g-other", name: "Trusted Team" }]);
-
-    await startMonitorForStartupResolution({
-      ...createAccount().config,
-      dmPolicy: "allowlist",
-      allowFrom: ["Alice"],
-      groupPolicy: "allowlist",
-      groupAllowFrom: ["Alice"],
-      groups: {
-        "Trusted Team": { enabled: true },
-      },
-    });
-
-    expect(listZaloFriendsMock).not.toHaveBeenCalled();
-    expect(listZaloGroupsMock).not.toHaveBeenCalled();
-  });
-
-  it("resolves mutable allowlist and group names at startup when enabled", async () => {
+  it.each([false, true])("gates startup name resolution (opt-in=%s)", async (enabled) => {
     listZaloFriendsMock.mockResolvedValue([{ userId: "123", displayName: "Alice" }]);
     listZaloGroupsMock.mockResolvedValue([{ groupId: "g-trusted", name: "Trusted Team" }]);
 
     await startMonitorForStartupResolution({
-      ...createAccount().config,
-      dangerouslyAllowNameMatching: true,
+      ...(enabled ? { dangerouslyAllowNameMatching: true } : {}),
       dmPolicy: "allowlist",
       allowFrom: ["Alice"],
       groupPolicy: "allowlist",
@@ -806,147 +647,59 @@ describe("zalouser monitor group mention gating", () => {
       },
     });
 
-    expect(listZaloFriendsMock).toHaveBeenCalledWith("default");
-    expect(listZaloGroupsMock).toHaveBeenCalledWith("default");
+    for (const lookup of [listZaloFriendsMock, listZaloGroupsMock]) {
+      if (enabled) {
+        expect(lookup).toHaveBeenCalledWith("default");
+      } else {
+        expect(lookup).not.toHaveBeenCalled();
+      }
+    }
   });
 
-  it("allows group control commands when sender is in groupAllowFrom", async () => {
-    await expectGroupCommandAuthorizers({
-      accountConfig: {
-        ...createAccount().config,
-        allowFrom: ["999"],
-        groupAllowFrom: ["123"],
-      },
-      expectedCommandAuthorized: true,
+  it("surfaces quote metadata in inbound reply context", async () => {
+    const { dispatchReply, resolveAgentRoute } = installRuntime();
+    await processMessageThroughMonitor({
+      message: createDmMessage({
+        quotedGlobalMsgId: "987654321234",
+        quotedBody: "Previous bot message content",
+      }),
     });
-  });
 
-  it("routes DM messages with direct peer kind", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher, resolveAgentRoute, buildAgentSessionKey } =
-      await processOpenDmMessage();
-
+    const callArg = dispatchReplyCall(dispatchReply);
+    expect(callArg?.ctx).toMatchObject({
+      ReplyToId: "987654321234",
+      ReplyToBody: "Previous bot message content",
+      ReplyToIsQuote: true,
+      SessionKey: "agent:main:zalouser:direct:321",
+    });
     const routeInput = mockCallArg(resolveAgentRoute, "resolve agent route") as {
       peer?: unknown;
     };
     expect(routeInput?.peer).toEqual({ kind: "direct", id: "321" });
-    const sessionKeyInput = mockCallArg(buildAgentSessionKey, "build agent session key") as {
-      dmScope?: string;
-      peer?: unknown;
-    };
-    expect(sessionKeyInput?.peer).toEqual({ kind: "direct", id: "321" });
-    expect(sessionKeyInput?.dmScope).toBe("per-channel-peer");
-    const callArg = dispatchReplyCall(dispatchReplyWithBufferedBlockDispatcher);
-    expect(callArg?.ctx?.SessionKey).toBe("agent:main:zalouser:direct:321");
-  });
-
-  it("surfaces quote metadata in inbound reply context", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher } = await processOpenDmMessage({
-      message: {
-        quotedGlobalMsgId: "987654321234",
-        quotedOwnerId: "555444333",
-        quotedBody: "Previous bot message content",
-      },
-    });
-
-    const callArg = dispatchReplyCall(dispatchReplyWithBufferedBlockDispatcher);
-    expect(callArg?.ctx?.ReplyToId).toBe("987654321234");
-    expect(callArg?.ctx?.ReplyToBody).toBe("Previous bot message content");
-    expect(callArg?.ctx?.ReplyToIsQuote).toBe(true);
-  });
-
-  it("reuses the legacy DM session key when only the old group-shaped session exists", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher } = await processOpenDmMessage({
-      readSessionUpdatedAt: (input?: { storePath: string; sessionKey: string }) =>
-        input?.sessionKey === "agent:main:zalouser:group:321" ? 123 : undefined,
-    });
-
-    const callArg = dispatchReplyCall(dispatchReplyWithBufferedBlockDispatcher);
-    expect(callArg?.ctx?.SessionKey).toBe("agent:main:zalouser:group:321");
-  });
-
-  it("skips pairing store read for open DM control commands", async () => {
-    const { readAllowFromStore } = installRuntime({
-      commandAuthorized: false,
-    });
-    const account = createAccount();
-    await testing.processMessage({
-      message: createDmMessage({ content: "/new", commandContent: "/new" }),
-      account: {
-        ...account,
-        config: {
-          ...account.config,
-          dmPolicy: "open",
-        },
-      },
-      config: createConfig(),
-      runtime: createRuntimeEnv(),
-    });
-
-    expect(readAllowFromStore).not.toHaveBeenCalled();
-  });
-
-  it("skips pairing store read for open DM non-command messages", async () => {
-    const { readAllowFromStore } = installRuntime({
-      commandAuthorized: false,
-    });
-    const account = createAccount();
-    await testing.processMessage({
-      message: createDmMessage({ content: "hello there" }),
-      account: {
-        ...account,
-        config: {
-          ...account.config,
-          dmPolicy: "open",
-        },
-      },
-      config: createConfig(),
-      runtime: createRuntimeEnv(),
-    });
-
-    expect(readAllowFromStore).not.toHaveBeenCalled();
   });
 
   it("includes skipped group messages as InboundHistory on the next processed message", async () => {
-    const { dispatchReplyWithBufferedBlockDispatcher } = installRuntime({
-      commandAuthorized: false,
+    const { dispatchReply } = installRuntime();
+    await processMessageThroughMonitor({
+      messages: [
+        createGroupMessage({
+          content: "first unmentioned line",
+          msgId: "history-1",
+          timestampMs: 1700000000000,
+        }),
+        mentionedGroup({
+          content: "second line @bot",
+          msgId: "history-2",
+        }),
+        mentionedGroup({
+          content: "third line @bot",
+          msgId: "history-3",
+        }),
+      ],
+      historyState: { historyLimit: 5 },
     });
-    const historyState = {
-      historyLimit: 5,
-      groupHistories: new Map<
-        string,
-        Array<{ sender: string; body: string; timestamp?: number; messageId?: string }>
-      >(),
-    };
-    const account = createAccount();
-    const config = createConfig();
-    await testing.processMessage({
-      message: createGroupMessage({
-        content: "first unmentioned line",
-        msgId: "history-1",
-        timestampMs: 1700000000000,
-        hasAnyMention: false,
-        wasExplicitlyMentioned: false,
-      }),
-      account,
-      config,
-      runtime: createRuntimeEnv(),
-      historyState,
-    });
-    expect(dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
-
-    await testing.processMessage({
-      message: createGroupMessage({
-        content: "second line @bot",
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
-      }),
-      account,
-      config,
-      runtime: createRuntimeEnv(),
-      historyState,
-    });
-    expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
-    const firstDispatch = dispatchReplyCall(dispatchReplyWithBufferedBlockDispatcher);
+    expect(dispatchReply).toHaveBeenCalledTimes(2);
+    const firstDispatch = dispatchReplyCall(dispatchReply);
     expect(firstDispatch?.ctx?.InboundHistory).toEqual([
       {
         sender: "Alice",
@@ -957,19 +710,7 @@ describe("zalouser monitor group mention gating", () => {
     ]);
     expect(firstDispatch?.ctx?.Body ?? "").toContain("first unmentioned line");
 
-    await testing.processMessage({
-      message: createGroupMessage({
-        content: "third line @bot",
-        hasAnyMention: true,
-        wasExplicitlyMentioned: true,
-      }),
-      account,
-      config,
-      runtime: createRuntimeEnv(),
-      historyState,
-    });
-    expect(dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(2);
-    const secondDispatch = dispatchReplyCall(dispatchReplyWithBufferedBlockDispatcher, 1);
+    const secondDispatch = dispatchReplyCall(dispatchReply, 1);
     expect(secondDispatch?.ctx?.InboundHistory).toStrictEqual([]);
   });
 });

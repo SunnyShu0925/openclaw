@@ -1,33 +1,28 @@
-/**
- * Session trajectory tail command.
- *
- * It selects active or requested sessions, renders recent trajectory events,
- * and can follow append-only trajectory files across rotation/truncation.
- */
-import fs from "node:fs";
-import path from "node:path";
-import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import { readAcpSessionMeta } from "../acp/runtime/session-meta.js";
-import { getRuntimeConfig } from "../config/config.js";
-import { resolveSessionFilePath } from "../config/sessions/paths.js";
-import { listSessionEntries } from "../config/sessions/session-accessor.js";
+import { parseStrictNonNegativeInteger } from "@openclaw/normalization-core/number-coercion";
+import { normalizeOptionalString as toOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { sanitizeTerminalText, terminalText } from "../../packages/terminal-core/src/safe-text.js";
+import {
+  buildAgentRunTerminalOutcomeFromLifecycleEvent,
+  classifyAgentRunTerminalOutcome,
+} from "../agents/agent-run-terminal-outcome.js";
+import { formatCliCommand } from "../cli/command-format.js";
+import { callGatewayFromCliWithTransport } from "../cli/gateway-rpc.js";
+import { captureRuntimeConfigAsyncReader } from "../config/config.js";
+import { listSessionEntriesReadOnly } from "../config/sessions/session-accessor.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import { resolveStoredSessionKeyForAgentStore } from "../gateway/session-store-key.js";
+import type { GatewaySessionRow } from "../gateway/session-utils.types.js";
+import { isGatewayRpcUnavailableError } from "../gateway/transport-error.js";
 import { formatErrorMessage } from "../infra/errors.js";
-import { parseStrictNonNegativeInteger } from "../infra/parse-finite-number.js";
 import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
 import type { RuntimeEnv } from "../runtime.js";
-import {
-  resolveTrajectoryFilePath,
-  resolveTrajectoryPointerFilePath,
-} from "../trajectory/paths.js";
-import {
-  isRegularNonSymlinkFile,
-  resolveTrajectoryRuntimeFile,
-} from "../trajectory/runtime-file.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
+import { sessionActivityTimestamp } from "../shared/session-activity-timestamp.js";
+import { TRAJECTORY_SNAPSHOT_FRAGMENT } from "../trajectory/runtime-snapshot.js";
+import { loadSqliteTrajectoryRuntimeEventRowsSync } from "../trajectory/runtime-store.sqlite.js";
 import type { TrajectoryEvent } from "../trajectory/types.js";
-import { resolveSessionStoreTargetsOrExit } from "./session-store-targets.js";
-import { shortenText } from "./text-format.js";
+import { resolveCommandSessionStoreTargets } from "./session-store-targets.js";
+import { formatTextCell } from "./text-format.js";
 
 type SessionsTailOptions = {
   store?: string;
@@ -43,165 +38,27 @@ type TailSelection = {
   key: string;
   entry: SessionEntry;
   storePath: string;
-  trajectoryPath: string;
+  sessionId: string;
 };
 
-type FollowState = {
-  cursor: TrajectoryCursor | null;
-  fileState: FollowFileState | null;
-  offset: number;
-  pending: string;
+type SqliteFollowState = {
+  lastStorageSeq: number;
   selection: TailSelection;
 };
 
-type TrajectorySnapshot = {
-  events: TrajectoryEvent[];
-  fileState: FollowFileState | null;
-  offset: number;
-};
-
-type FollowFileState = {
-  dev: number;
-  ino: number;
-  mtimeMs: number;
-  size: number;
-};
-
-type TrajectoryCursor = {
-  seq: number | null;
-  tsMs: number;
-};
+type FollowOutcome = "ERROR" | "SIGINT" | "SIGTERM" | "ABORTED";
 
 const DEFAULT_TAIL_COUNT = 80;
 const SESSION_KEY_PAD = 30;
 const EVENT_TYPE_PAD = 16;
 const FOLLOW_INTERVAL_MS = 1_000;
-let followIntervalMsForTests: number | undefined;
-
-/** Overrides the follow polling interval for tests. */
-export function setSessionsTailFollowIntervalMsForTests(intervalMs?: number): void {
-  followIntervalMsForTests = intervalMs;
-}
-
-function resolveFollowIntervalMs(): number {
-  return followIntervalMsForTests ?? FOLLOW_INTERVAL_MS;
-}
-
-function parseTailCount(value: string | number | undefined): number | null {
-  if (value === undefined) {
-    return DEFAULT_TAIL_COUNT;
-  }
-  return parseStrictNonNegativeInteger(value) ?? null;
-}
-
-function toOptionalString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function isTrajectoryEvent(value: unknown): value is TrajectoryEvent {
-  return (
-    isRecord(value) &&
-    value.traceSchema === "openclaw-trajectory" &&
-    value.schemaVersion === 1 &&
-    typeof value.type === "string" &&
-    typeof value.ts === "string" &&
-    typeof value.sessionId === "string"
-  );
-}
-
-function parseTrajectoryEventLine(line: string): TrajectoryEvent | null {
-  const trimmed = line.trim();
-  if (!trimmed) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    return isTrajectoryEvent(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function parseTrajectoryEventLines(lines: string[]): TrajectoryEvent[] {
-  return lines.flatMap((line) => {
-    const event = parseTrajectoryEventLine(line);
-    return event ? [event] : [];
-  });
-}
-
-function eventSequence(event: TrajectoryEvent): number | null {
-  const seq = event.sourceSeq ?? event.seq;
-  return Number.isFinite(seq) ? seq : null;
-}
-
-function eventTimestampMs(event: TrajectoryEvent): number {
-  const parsed = Date.parse(event.ts);
-  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
-}
-
-function eventCursor(event: TrajectoryEvent): TrajectoryCursor {
-  return {
-    seq: eventSequence(event),
-    tsMs: eventTimestampMs(event),
-  };
-}
-
-function compareCursors(left: TrajectoryCursor, right: TrajectoryCursor): number {
-  if (left.seq !== null && right.seq !== null && left.seq !== right.seq) {
-    return left.seq - right.seq;
-  }
-  // Some trajectory events lack sequence numbers; timestamp fallback keeps
-  // follow mode from replaying already-rendered events after file rewrites.
-  const byTimestamp = left.tsMs - right.tsMs;
-  if (byTimestamp !== 0) {
-    return byTimestamp;
-  }
-  if (left.seq !== null && right.seq !== null) {
-    return left.seq - right.seq;
-  }
-  return 0;
-}
-
-function maxCursorValue(
-  current: TrajectoryCursor | null,
-  candidate: TrajectoryCursor,
-): TrajectoryCursor {
-  return !current || compareCursors(candidate, current) > 0 ? candidate : current;
-}
-
-function maxCursor(current: TrajectoryCursor | null, event: TrajectoryEvent): TrajectoryCursor {
-  return maxCursorValue(current, eventCursor(event));
-}
-
-function maxCursorFromEvents(events: TrajectoryEvent[]): TrajectoryCursor | null {
-  return events.reduce<TrajectoryCursor | null>((cursor, event) => maxCursor(cursor, event), null);
-}
-
-function eventsAfterCursor(
-  events: TrajectoryEvent[],
-  cursor: TrajectoryCursor | null,
-): TrajectoryEvent[] {
-  if (!cursor) {
-    return events;
-  }
-  return events.filter((event) => compareCursors(eventCursor(event), cursor) > 0);
-}
 
 function formatTimestamp(ts: string): string {
   const date = new Date(ts);
   if (Number.isNaN(date.getTime())) {
     return "--:--:--";
   }
-  return date.toISOString().slice(11, 19);
-}
-
-function modelLabel(event: TrajectoryEvent): string | undefined {
-  const provider = event.provider?.trim();
-  const model = event.modelId?.trim();
-  if (provider && model) {
-    return `${provider}/${model}`;
-  }
-  return model || provider || undefined;
+  return `${date.toISOString().slice(11, 19)}Z`;
 }
 
 function toolName(data: Record<string, unknown> | undefined): string {
@@ -219,16 +76,19 @@ function resultStatus(data: Record<string, unknown> | undefined): string {
 }
 
 function modelCompletionStatus(data: Record<string, unknown> | undefined): string {
-  if (data?.timedOut === true) {
-    return "timeout";
-  }
-  if (data?.aborted === true) {
-    return "aborted";
-  }
-  if (toOptionalString(data?.promptError)) {
-    return "error";
-  }
-  return "done";
+  const outcome = buildAgentRunTerminalOutcomeFromLifecycleEvent({
+    phase: "end",
+    data: {
+      ...data,
+      stopReason: data?.timedOut === true ? "timeout" : data?.stopReason,
+    },
+  });
+  return {
+    success: data?.promptError || data?.promptErrorSource || data?.terminalError ? "error" : "done",
+    failure: "error",
+    timeout: "timeout",
+    cancellation: "aborted",
+  }[classifyAgentRunTerminalOutcome(outcome)];
 }
 
 function safePreview(event: TrajectoryEvent): string {
@@ -247,15 +107,13 @@ function safePreview(event: TrajectoryEvent): string {
       return `prompt skipped${reason ? `: ${reason}` : ""}`;
     }
     case "tool.call":
-      // Tool arguments may contain secrets or user text; tail output shows only
-      // the tool name and a redacted placeholder.
-      return `${toolName(data)} {...redacted...}`;
+      return `${toolName(data)} ${JSON.stringify(data?.arguments ?? data?.args ?? {})}`;
     case "tool.timeout":
       return `${toolName(data)} timeout`;
     case "tool.result":
       return `${toolName(data)} ${resultStatus(data)}`;
     case "model.completed": {
-      const model = modelLabel(event);
+      const model = [event.provider?.trim(), event.modelId?.trim()].filter(Boolean).join("/");
       const status = modelCompletionStatus(data);
       return model ? `${model} ${status}` : status;
     }
@@ -269,371 +127,247 @@ function safePreview(event: TrajectoryEvent): string {
 }
 
 function formatProgressLine(event: TrajectoryEvent): string {
-  const sessionLabel = shortenText(event.sessionKey ?? event.sessionId, SESSION_KEY_PAD).padEnd(
-    SESSION_KEY_PAD,
-  );
-  const typeLabel = shortenText(event.type, EVENT_TYPE_PAD).padEnd(EVENT_TYPE_PAD);
-  const preview = safePreview(event);
-  return [formatTimestamp(event.ts), typeLabel, sessionLabel, preview].join(" ").trimEnd();
+  const sessionKey = event.sessionKey ?? event.sessionId;
+  const sessionLabel = formatTextCell(sanitizeTerminalText(sessionKey), SESSION_KEY_PAD);
+  const typeLabel = formatTextCell(sanitizeTerminalText(event.type), EVENT_TYPE_PAD);
+  const preview = sanitizeTerminalText(safePreview(event));
+  return [formatTimestamp(event.ts).padEnd(9), typeLabel, sessionLabel, preview]
+    .join(" ")
+    .trimEnd();
 }
 
-function readTrajectorySnapshot(filePath: string): TrajectorySnapshot {
-  try {
-    const stat = fs.statSync(filePath);
-    const text = fs.readFileSync(filePath, "utf8");
-    return {
-      events: parseTrajectoryEventLines(text.split(/\r?\n/u)),
-      fileState: fileStateFromStat(stat),
-      offset: Buffer.byteLength(text, "utf8"),
-    };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { events: [], fileState: null, offset: 0 };
-    }
-    throw error;
-  }
-}
-
-function renderEvents(events: TrajectoryEvent[], runtime: RuntimeEnv): TrajectoryCursor | null {
-  let cursor: TrajectoryCursor | null = null;
+function renderEvents(events: TrajectoryEvent[], runtime: RuntimeEnv): void {
   for (const event of events) {
+    if (event.type === TRAJECTORY_SNAPSHOT_FRAGMENT) {
+      continue;
+    }
     runtime.log(formatProgressLine(event));
-    cursor = maxCursor(cursor, event);
-  }
-  return cursor;
-}
-
-function fileStateFromStat(stat: fs.Stats): FollowFileState {
-  return {
-    dev: stat.dev,
-    ino: stat.ino,
-    mtimeMs: stat.mtimeMs,
-    size: stat.size,
-  };
-}
-
-function sameFileIdentity(left: FollowFileState | null, right: FollowFileState): boolean {
-  return Boolean(left && left.dev === right.dev && left.ino === right.ino);
-}
-
-function readFollowFileState(filePath: string): FollowFileState | null {
-  try {
-    return fileStateFromStat(fs.statSync(filePath));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return null;
-    }
-    throw error;
   }
 }
 
-function isRunningSession(selection: TailSelection): boolean {
-  const cfg = getRuntimeConfig();
-  const acpMeta = readAcpSessionMeta({
-    sessionKey: resolveStoredSessionKeyForAgentStore({
-      cfg,
-      agentId: selection.agentId,
-      sessionKey: selection.key,
-    }),
-  });
-  return selection.entry.status === "running" || acpMeta?.state === "running";
-}
-
-function compareSelectionsByUpdatedAt(a: TailSelection, b: TailSelection): number {
-  return (b.entry.updatedAt ?? 0) - (a.entry.updatedAt ?? 0);
-}
-
-function deriveSessionFileFallbackId(entry: SessionEntry): string | undefined {
-  const sessionId = entry.sessionId?.trim();
-  if (sessionId) {
-    return sessionId;
-  }
-  const sessionFile = entry.sessionFile?.trim();
-  if (!sessionFile) {
-    return undefined;
-  }
-  return "session";
-}
-
-async function readTrajectoryPointerSessionId(sessionFile: string): Promise<string | undefined> {
-  const pointerPath = resolveTrajectoryPointerFilePath(sessionFile);
-  if (!(await isRegularNonSymlinkFile(pointerPath))) {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(pointerPath, "utf8")) as unknown;
-    if (!isRecord(parsed) || typeof parsed.sessionId !== "string") {
-      return undefined;
-    }
-    const sessionId = parsed.sessionId.trim();
-    return sessionId || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function resolveTailTrajectoryPath(params: {
-  sessionFile: string;
-  sessionId?: string;
-}): Promise<string> {
-  if (params.sessionId) {
-    return (
-      (await resolveTrajectoryRuntimeFile({
-        sessionFile: params.sessionFile,
-        sessionId: params.sessionId,
-      })) ??
-      resolveTrajectoryFilePath({
-        sessionFile: params.sessionFile,
-        sessionId: params.sessionId,
-      })
-    );
-  }
-
-  const pointerSessionId = await readTrajectoryPointerSessionId(params.sessionFile);
-  if (pointerSessionId) {
-    const pointerRuntimePath = await resolveTrajectoryRuntimeFile({
-      sessionFile: params.sessionFile,
-      sessionId: pointerSessionId,
-    });
-    if (pointerRuntimePath) {
-      return pointerRuntimePath;
-    }
-    return resolveTrajectoryFilePath({
-      sessionFile: params.sessionFile,
-      sessionId: pointerSessionId,
-    });
-  }
-
-  return resolveTrajectoryFilePath({
-    env: {},
-    sessionFile: params.sessionFile,
-    sessionId: "session",
-  });
-}
-
-async function buildTailSelection(params: {
-  agentId: string;
-  entry: SessionEntry;
-  key: string;
-  storePath: string;
-}): Promise<TailSelection | null> {
-  const sessionId = params.entry.sessionId?.trim();
-  const fallbackSessionId = deriveSessionFileFallbackId(params.entry);
-  if (!fallbackSessionId) {
-    return null;
-  }
-  const sessionsDir = path.dirname(params.storePath);
-  let sessionFile: string;
-  try {
-    sessionFile = resolveSessionFilePath(fallbackSessionId, params.entry, {
-      agentId: params.agentId,
-      sessionsDir,
-    });
-  } catch {
-    return null;
-  }
-  const trajectoryPath = await resolveTailTrajectoryPath({ sessionFile, sessionId });
-  return {
-    agentId: params.agentId,
-    entry: params.entry,
-    key: params.key,
-    storePath: params.storePath,
-    trajectoryPath,
-  };
-}
-
-function selectSessionsToTail(selections: TailSelection[], sessionKey?: string): TailSelection[] {
-  const requested = sessionKey?.trim();
-  if (requested) {
-    return selections.filter((selection) => selection.key === requested);
-  }
-
-  const running = selections.filter((selection) => isRunningSession(selection));
-  if (running.length > 0) {
-    // Without an explicit key, prefer all running sessions so follow mode shows
-    // concurrent active work instead of only the newest store entry.
-    return running.toSorted(compareSelectionsByUpdatedAt);
-  }
-
-  const latest = selections.toSorted(compareSelectionsByUpdatedAt)[0];
-  return latest ? [latest] : [];
-}
-
-function statFileSize(filePath: string): number {
-  try {
-    return fs.statSync(filePath).size;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return 0;
-    }
-    throw error;
-  }
-}
-
-function readNewFollowEvents(state: FollowState): TrajectoryEvent[] {
-  const fileState = readFollowFileState(state.selection.trajectoryPath);
-  if (!fileState) {
-    state.fileState = null;
-    state.offset = 0;
-    state.pending = "";
-    return [];
-  }
-
-  const replaced = !sameFileIdentity(state.fileState, fileState);
-  const truncated = fileState.size < state.offset;
-  const possiblyRewrittenSameSize =
-    fileState.size === state.offset && state.fileState?.mtimeMs !== fileState.mtimeMs;
-
-  if (replaced || truncated || possiblyRewrittenSameSize) {
-    // Log rotation, truncation, and same-size rewrites all require a full
-    // rescan; cursor filtering prevents duplicate event output.
-    const snapshot = readTrajectorySnapshot(state.selection.trajectoryPath);
-    state.fileState = snapshot.fileState;
-    state.offset = snapshot.offset;
-    state.pending = "";
-    return eventsAfterCursor(snapshot.events, state.cursor);
-  }
-
-  if (fileState.size === state.offset) {
-    state.fileState = fileState;
-    return [];
-  }
-
-  const fd = fs.openSync(state.selection.trajectoryPath, "r");
-  try {
-    const buffer = Buffer.alloc(fileState.size - state.offset);
-    fs.readSync(fd, buffer, 0, buffer.length, state.offset);
-    state.offset = fileState.size;
-    state.fileState = fileState;
-    const combined = `${state.pending}${buffer.toString("utf8")}`;
-    // Keep an incomplete trailing JSON line until the next poll, matching
-    // append-only writers that flush in chunks.
-    const lines = combined.split(/\r?\n/u);
-    state.pending = lines.pop() ?? "";
-    return parseTrajectoryEventLines(lines);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function renderFollowEvents(
-  events: TrajectoryEvent[],
-  state: FollowState,
-  runtime: RuntimeEnv,
-): void {
-  const cursor = renderEvents(events, runtime);
-  if (cursor) {
-    state.cursor = maxCursorValue(state.cursor, cursor);
-  }
-}
-
-async function followSelections(
+async function selectSessionsToTail(
   selections: TailSelection[],
+  opts: SessionsTailOptions,
   runtime: RuntimeEnv,
-  initialSnapshots: Map<string, TrajectorySnapshot>,
-): Promise<void> {
-  const states = selections.map((selection): FollowState => {
-    const snapshot = initialSnapshots.get(selection.trajectoryPath);
-    return {
-      cursor: snapshot ? maxCursorFromEvents(snapshot.events) : null,
-      fileState: snapshot?.fileState ?? readFollowFileState(selection.trajectoryPath),
-      offset: snapshot?.offset ?? statFileSize(selection.trajectoryPath),
-      pending: "",
-      selection,
-    };
-  });
+): Promise<TailSelection[] | undefined> {
+  if (opts.sessionKey || selections.length === 0) {
+    return selections.filter((selection) => selection.key === opts.sessionKey);
+  }
+  const sorted = selections.toSorted(
+    (a, b) => sessionActivityTimestamp(b.entry) - sessionActivityTimestamp(a.entry),
+  );
+  if (opts.store !== undefined) {
+    runtime.log("explicit store: ordered by activity");
+  } else {
+    const signal = getAsyncWorkSignal();
+    try {
+      const cfg = await captureRuntimeConfigAsyncReader()();
+      const { sessions } = await callGatewayFromCliWithTransport<{
+        sessions: Pick<GatewaySessionRow, "key" | "sessionId" | "hasActiveRun" | "status">[];
+      }>(
+        "sessions.list",
+        { config: cfg },
+        {
+          activeOnly: true,
+          agentId: opts.allAgents ? undefined : selections[0]?.agentId,
+          limit: selections.length,
+          includeGlobal: true,
+          includeUnknown: true,
+        },
+        { progress: false, signal },
+      );
+      if (signal?.aborted) {
+        return undefined;
+      }
+      const running = new Map(
+        sessions
+          .filter((row) => row.hasActiveRun && row.status !== "queued")
+          .map((row) => [row.key, row.sessionId]),
+      );
+      const active = sorted.filter(
+        (selection) =>
+          running.get(
+            resolveStoredSessionKeyForAgentStore({
+              cfg,
+              agentId: selection.agentId,
+              sessionKey: selection.key,
+            }),
+          ) === selection.sessionId,
+      );
+      if (active.length > 0) {
+        return active;
+      }
+    } catch (error) {
+      if (signal?.aborted) {
+        return undefined;
+      }
+      if (!isGatewayRpcUnavailableError(error)) {
+        throw error;
+      }
+      runtime.log("Gateway unreachable: showing the most recently active session");
+    }
+  }
+  return sorted.slice(0, 1);
+}
 
-  await new Promise<void>((resolve) => {
+function readNewSqliteFollowEvents(state: SqliteFollowState): TrajectoryEvent[] {
+  const rows = loadSqliteTrajectoryRuntimeEventRowsSync({
+    agentId: state.selection.agentId,
+    afterSeq: state.lastStorageSeq,
+    sessionId: state.selection.sessionId,
+    storePath: state.selection.storePath,
+  });
+  if (rows.length === 0) {
+    return [];
+  }
+  state.lastStorageSeq = rows.at(-1)?.seq ?? state.lastStorageSeq;
+  return rows.map((row) => row.event);
+}
+
+function followSelections(
+  states: SqliteFollowState[],
+  runtime: RuntimeEnv,
+  signal?: AbortSignal,
+): Promise<FollowOutcome> {
+  return new Promise((resolve) => {
+    let finished = false;
     const interval = setInterval(() => {
       for (const state of states) {
         try {
-          renderFollowEvents(readNewFollowEvents(state), state, runtime);
+          renderEvents(readNewSqliteFollowEvents(state), runtime);
         } catch (error) {
           runtime.error(
-            `Failed to read trajectory progress for ${state.selection.key}: ${formatErrorMessage(
+            terminalText`Failed to read trajectory progress for ${state.selection.key}: ${formatErrorMessage(
               error,
             )}`,
           );
+          return finish("ERROR");
         }
       }
-    }, resolveFollowIntervalMs());
+    }, FOLLOW_INTERVAL_MS);
 
-    const stop = () => {
-      clearInterval(interval);
-      process.off("SIGINT", stop);
-      process.off("SIGTERM", stop);
-      resolve();
+    const finish = (outcome: FollowOutcome) => {
+      if (!finished) {
+        finished = true;
+        clearInterval(interval);
+        process.off("SIGINT", stopSigint);
+        process.off("SIGTERM", stopSigterm);
+        signal?.removeEventListener("abort", stopAbort);
+        resolve(outcome);
+      }
     };
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
+    const stopSigint = () => finish("SIGINT");
+    const stopSigterm = () => finish("SIGTERM");
+    const stopAbort = () => finish("ABORTED");
+    process.once("SIGINT", stopSigint);
+    process.once("SIGTERM", stopSigterm);
+    signal?.addEventListener("abort", stopAbort, { once: true });
+    if (signal?.aborted) {
+      stopAbort();
+    }
   });
 }
 
-function resolveTailTargetAgent(opts: SessionsTailOptions): string | undefined {
-  if (opts.agent?.trim() || opts.store?.trim() || opts.allAgents === true) {
+function resolveTailTargetAgent(
+  opts: SessionsTailOptions,
+  sessionKey: string | undefined,
+): string | undefined {
+  if (opts.agent !== undefined || opts.store !== undefined || opts.allAgents === true) {
     return opts.agent;
   }
-  return opts.sessionKey?.trim() ? resolveAgentIdFromSessionKey(opts.sessionKey) : undefined;
+  return sessionKey ? resolveAgentIdFromSessionKey(sessionKey) : undefined;
 }
 
-/** Tails recent trajectory events for the selected session(s). */
 export async function sessionsTailCommand(
   opts: SessionsTailOptions,
   runtime: RuntimeEnv,
 ): Promise<void> {
-  const tailCount = parseTailCount(opts.tail);
-  if (tailCount === null) {
+  const tailCount =
+    opts.tail === undefined ? DEFAULT_TAIL_COUNT : parseStrictNonNegativeInteger(opts.tail);
+  if (tailCount == null) {
     runtime.error("--tail must be a non-negative integer, for example --tail 25.");
     runtime.exit(1);
     return;
   }
+  const requestedKey = opts.sessionKey?.trim();
+  if (opts.sessionKey !== undefined && !requestedKey) {
+    runtime.error("--session-key must not be empty. Omit it to tail active sessions.");
+    runtime.exit(1);
+    return;
+  }
 
-  const cfg = getRuntimeConfig();
-  const targets = resolveSessionStoreTargetsOrExit({
+  const cfg = await captureRuntimeConfigAsyncReader()();
+  const targets = resolveCommandSessionStoreTargets({
     cfg,
     opts: {
       store: opts.store,
-      agent: resolveTailTargetAgent(opts),
+      agent: resolveTailTargetAgent(opts, requestedKey),
       allAgents: opts.allAgents,
     },
-    runtime,
   });
-  if (!targets) {
-    return;
-  }
 
   const selections: TailSelection[] = [];
   for (const target of targets) {
-    for (const { sessionKey, entry } of listSessionEntries({
+    for (const { sessionKey, entry } of listSessionEntriesReadOnly({
       agentId: target.agentId,
       storePath: target.storePath,
+      projection: "list",
     })) {
-      const selection = await buildTailSelection({
-        agentId: target.agentId,
-        entry,
-        key: sessionKey,
-        storePath: target.storePath,
-      });
-      if (selection) {
-        selections.push(selection);
+      const sessionId = entry.sessionId?.trim();
+      if (sessionId) {
+        selections.push({ ...target, entry, key: sessionKey, sessionId });
       }
     }
   }
-  const selected = selectSessionsToTail(selections, opts.sessionKey);
+  const selected = await selectSessionsToTail(
+    selections,
+    { ...opts, sessionKey: requestedKey },
+    runtime,
+  );
+  if (!selected) {
+    return;
+  }
   if (selected.length === 0) {
-    const suffix = opts.sessionKey ? ` for ${opts.sessionKey}` : "";
-    runtime.log(`No sessions found${suffix}.`);
+    if (requestedKey) {
+      runtime.error(
+        `Session not found: ${terminalText`${requestedKey}`}. Run ${formatCliCommand("openclaw sessions list --all-agents --json")} to choose a valid key.`,
+      );
+      runtime.exit(1);
+    } else {
+      runtime.log("No sessions found.");
+    }
     return;
   }
 
-  const followSnapshots = new Map<string, TrajectorySnapshot>();
+  const followStates: SqliteFollowState[] = [];
   for (const selection of selected) {
-    const snapshot = readTrajectorySnapshot(selection.trajectoryPath);
-    followSnapshots.set(selection.trajectoryPath, snapshot);
-    renderEvents(tailCount > 0 ? snapshot.events.slice(-tailCount) : [], runtime);
+    let window = Math.max(tailCount, opts.follow ? 1 : 0);
+    const readWindow = () =>
+      loadSqliteTrajectoryRuntimeEventRowsSync({
+        agentId: selection.agentId,
+        sessionId: selection.sessionId,
+        storePath: selection.storePath,
+        tailEvents: window,
+      });
+    let rows = readWindow();
+    while (
+      rows.length === window &&
+      window > 0 &&
+      window < Number.MAX_SAFE_INTEGER &&
+      rows.filter((row) => row.event.type !== TRAJECTORY_SNAPSHOT_FRAGMENT).length < tailCount
+    ) {
+      window = Math.min(Number.MAX_SAFE_INTEGER, window * 2);
+      rows = readWindow();
+    }
+    followStates.push({ selection, lastStorageSeq: rows.at(-1)?.seq ?? -1 });
+    const visible = rows.filter((row) => row.event.type !== TRAJECTORY_SNAPSHOT_FRAGMENT);
+    renderEvents(tailCount > 0 ? visible.slice(-tailCount).map((row) => row.event) : [], runtime);
   }
 
   if (opts.follow) {
-    await followSelections(selected, runtime, followSnapshots);
+    const outcome = await followSelections(followStates, runtime, getAsyncWorkSignal());
+    if (outcome !== "ABORTED") {
+      runtime.exit(outcome === "ERROR" ? 1 : outcome === "SIGINT" ? 130 : 143);
+    }
   }
 }

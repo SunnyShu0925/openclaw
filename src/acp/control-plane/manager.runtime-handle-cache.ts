@@ -1,4 +1,3 @@
-/** Process-local ACP runtime handle cache with idle eviction and reuse checks. */
 import {
   resolveRuntimeHandleIdentifiersFromIdentity,
   resolveSessionIdentityFromMeta,
@@ -6,200 +5,200 @@ import {
 import type {
   AcpRuntime,
   AcpRuntimeHandle,
+  AcpRuntimeSessionMode,
   AcpRuntimeStatus,
 } from "@openclaw/acp-core/runtime/types";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { logVerbose } from "../../globals.js";
-import type { ActiveTurnState, SessionAcpMeta } from "./manager.types.js";
-import { normalizeActorKey, resolveRuntimeIdleTtlMs } from "./manager.utils.js";
-import { RuntimeCache, type CachedRuntimeState } from "./runtime-cache.js";
+import { isStaleRuntimeHandle } from "../runtime/errors.js";
+import { isAcpOwnerRepairRequired } from "./manager.runtime-owner.js";
+import type { AcpSessionTarget, SessionAcpMeta } from "./manager.types.js";
+import { acpSessionActorKey } from "./manager.utils.js";
 import { normalizeText } from "./runtime-options.js";
 import type { SessionActorQueue } from "./session-actor-queue.js";
 
-/** Process-local cache of live ACP runtime handles keyed by canonical session actor. */
+export type CachedRuntimeState = {
+  runtime: AcpRuntime;
+  handle: AcpRuntimeHandle;
+  backend: string;
+  agent: string;
+  mode: AcpRuntimeSessionMode;
+  cwd?: string;
+  appliedControlSignature?: string;
+  retired?: boolean;
+  eviction?: Pick<AcpRuntimeHandle, "lastRequestId">;
+};
+
 export class ManagerRuntimeHandleCache {
-  private readonly runtimeCache = new RuntimeCache();
-  private evictedRuntimeCount = 0;
-  private lastEvictedAt: number | undefined;
+  private readonly runtimeCache = new Map<string, CachedRuntimeState>();
 
-  size(): number {
-    return this.runtimeCache.size();
+  get(target: AcpSessionTarget, includeRetired = false): CachedRuntimeState | null {
+    const cached = this.runtimeCache.get(acpSessionActorKey(target));
+    return cached?.retired && !includeRetired ? null : (cached ?? null);
   }
 
-  has(sessionKey: string): boolean {
-    return this.runtimeCache.has(normalizeActorKey(sessionKey));
+  set(target: AcpSessionTarget, state: CachedRuntimeState): void {
+    this.runtimeCache.set(acpSessionActorKey(target), state);
   }
 
-  get(sessionKey: string): CachedRuntimeState | null {
-    return this.runtimeCache.get(normalizeActorKey(sessionKey));
+  clear(target: AcpSessionTarget, preserveCursor = false): void {
+    const key = acpSessionActorKey(target),
+      cached = this.runtimeCache.get(key);
+    if (preserveCursor && cached) {
+      if (cached.eviction?.lastRequestId === undefined) {
+        cached.eviction = { lastRequestId: cached.handle.lastRequestId };
+      }
+      cached.retired = true;
+    } else {
+      this.runtimeCache.delete(key);
+    }
   }
 
-  set(sessionKey: string, state: CachedRuntimeState): void {
-    this.runtimeCache.set(normalizeActorKey(sessionKey), state);
-  }
-
-  clear(sessionKey: string): void {
-    this.runtimeCache.clear(normalizeActorKey(sessionKey));
-  }
-
-  /** Returns cache counters used by ACP manager observability snapshots. */
-  getObservabilitySnapshot(cfg: OpenClawConfig) {
+  getObservabilitySnapshot() {
     return {
-      activeSessions: this.runtimeCache.size(),
-      idleTtlMs: resolveRuntimeIdleTtlMs(cfg),
-      evictedTotal: this.evictedRuntimeCount,
-      ...(this.lastEvictedAt ? { lastEvictedAt: this.lastEvictedAt } : {}),
+      activeSessions: [...this.runtimeCache.values()].filter((state) => !state.retired).length,
+      idleTtlMs: 0,
+      evictedTotal: 0,
     };
   }
 
-  /** Closes and removes one cached runtime handle when present. */
-  async close(params: { sessionKey: string; reason: string }): Promise<void> {
-    const cached = this.get(params.sessionKey);
-    if (!cached) {
+  async close(
+    params: AcpSessionTarget & {
+      assertActive?: () => void;
+      reason: string;
+      expectedHandle?: AcpRuntimeHandle;
+    },
+  ): Promise<void> {
+    const key = acpSessionActorKey(params),
+      cached = this.runtimeCache.get(key);
+    if (!cached || (params.expectedHandle && cached.handle !== params.expectedHandle)) {
       return;
     }
+    params.assertActive?.();
+    await this.closeCached(key, cached, params.reason, Boolean(params.expectedHandle));
+  }
+
+  async closeAll(params: { actorQueue: SessionActorQueue; reason: string }): Promise<void> {
+    await Promise.all(
+      [...this.runtimeCache.keys()].map((actorKey) =>
+        params.actorQueue.run(actorKey, async () => {
+          const cached = this.runtimeCache.get(actorKey);
+          if (cached) {
+            await this.closeCached(actorKey, cached, params.reason);
+          }
+        }),
+      ),
+    );
+  }
+
+  private async closeCached(
+    actorKey: string,
+    cached: CachedRuntimeState,
+    reason: string,
+    propagateOwnerRepair = false,
+  ): Promise<void> {
     try {
-      await cached.runtime.close({
-        handle: cached.handle,
-        reason: params.reason,
-      });
+      if (!cached.retired) {
+        await cached.runtime.close({ handle: cached.handle, reason });
+      }
     } catch (error) {
+      if (propagateOwnerRepair && isAcpOwnerRepairRequired(error)) {
+        throw error;
+      }
       logVerbose(
-        `acp-manager: cached runtime close failed for ${params.sessionKey}: ${String(error)}`,
+        `acp-manager: cached runtime close failed for ${cached.handle.sessionKey}: ${String(error)}`,
       );
     } finally {
-      this.clear(params.sessionKey);
+      if (this.runtimeCache.get(actorKey) === cached) {
+        this.runtimeCache.delete(actorKey);
+      }
     }
   }
 
-  /** Clears a cached handle only when the caller still owns the same runtime identifiers. */
-  clearIfHandleMatches(params: { sessionKey: string; handle: AcpRuntimeHandle }): void {
-    const cached = this.get(params.sessionKey);
-    if (!cached || !this.runtimeHandlesMatch(cached.handle, params.handle)) {
-      return;
-    }
-    this.clear(params.sessionKey);
-  }
-
-  /** Closes handles that exceeded the configured idle TTL without racing active turns. */
-  async evictIdle(params: {
-    cfg: OpenClawConfig;
-    actorQueue: SessionActorQueue;
-    activeTurnBySession: Map<string, ActiveTurnState>;
-  }): Promise<void> {
-    const idleTtlMs = resolveRuntimeIdleTtlMs(params.cfg);
-    if (idleTtlMs <= 0 || this.runtimeCache.size() === 0) {
-      return;
-    }
-    const now = Date.now();
-    const candidates = this.runtimeCache.collectIdleCandidates({
-      maxIdleMs: idleTtlMs,
-      now,
-    });
-    if (candidates.length === 0) {
-      return;
-    }
-
-    for (const candidate of candidates) {
-      // Evict under the same actor queue so turns cannot race with runtime close.
-      await params.actorQueue.run(candidate.actorKey, async () => {
-        if (params.activeTurnBySession.has(candidate.actorKey)) {
-          return;
-        }
-        const lastTouchedAt = this.runtimeCache.getLastTouchedAt(candidate.actorKey);
-        if (lastTouchedAt == null || now - lastTouchedAt < idleTtlMs) {
-          return;
-        }
-        const cached = this.runtimeCache.peek(candidate.actorKey);
-        if (!cached) {
-          return;
-        }
-        this.runtimeCache.clear(candidate.actorKey);
-        this.evictedRuntimeCount += 1;
-        this.lastEvictedAt = Date.now();
-        try {
-          await cached.runtime.close({
-            handle: cached.handle,
-            reason: "idle-evicted",
-          });
-        } catch (error) {
-          logVerbose(
-            `acp-manager: idle eviction close failed for ${candidate.state.handle.sessionKey}: ${String(error)}`,
-          );
-        }
-      });
+  clearIfHandleMatches(params: AcpSessionTarget & { handle: AcpRuntimeHandle }): void {
+    const cached = this.get(params);
+    if (cached && this.handlesMatch(cached.handle, params.handle)) {
+      this.clear(params);
     }
   }
 
-  /** Checks whether a cached runtime handle is still healthy enough to reuse. */
-  async isReusable(params: {
-    sessionKey: string;
-    runtime: AcpRuntime;
-    handle: AcpRuntimeHandle;
-  }): Promise<boolean> {
-    if (!params.runtime.getStatus) {
+  take(target: AcpSessionTarget): CachedRuntimeState | null {
+    const cached = this.get(target);
+    this.clear(target);
+    return cached;
+  }
+
+  async isReusable(cached: CachedRuntimeState): Promise<boolean | "stale"> {
+    const { runtime, handle } = cached;
+    if (!runtime.getStatus) {
       return true;
     }
     try {
-      const status = await params.runtime.getStatus({
-        handle: params.handle,
-      });
+      const status = await runtime.getStatus({ handle });
+      if (
+        status?.backendSessionId &&
+        handle.backendSessionId &&
+        !sameBackendSession(handle, status)
+      ) {
+        return "stale";
+      }
       if (isRuntimeStatusUnavailable(status)) {
-        this.clear(params.sessionKey);
         logVerbose(
-          `acp-manager: evicting cached runtime handle for ${params.sessionKey} after unhealthy status probe: ${status.summary ?? "status unavailable"}`,
+          `acp-manager: evicting unhealthy handle for ${handle.sessionKey}: ${status?.summary}`,
         );
         return false;
       }
+      if (status?.lastRequestId !== undefined) {
+        handle.lastRequestId = status.lastRequestId.trim() || null;
+      }
       return true;
     } catch (error) {
-      this.clear(params.sessionKey);
+      if (isAcpOwnerRepairRequired(error)) {
+        throw error;
+      }
       logVerbose(
-        `acp-manager: evicting cached runtime handle for ${params.sessionKey} after status probe failed: ${String(error)}`,
+        `acp-manager: evicting cached handle for ${handle.sessionKey} after status check failed: ${String(error)}`,
       );
-      return false;
+      return isStaleRuntimeHandle(error) ? "stale" : false;
     }
   }
 
   handleMatchesMeta(params: { handle: AcpRuntimeHandle; meta: SessionAcpMeta }): boolean {
     const identity = resolveSessionIdentityFromMeta(params.meta);
     const expectedHandleIds = resolveRuntimeHandleIdentifiersFromIdentity(identity);
-    if ((params.handle.backendSessionId ?? "") !== (expectedHandleIds.backendSessionId ?? "")) {
-      return false;
-    }
-    if ((params.handle.agentSessionId ?? "") !== (expectedHandleIds.agentSessionId ?? "")) {
-      return false;
-    }
-
-    const expectedAcpxRecordId = identity?.acpxRecordId ?? "";
-    const actualAcpxRecordId =
-      normalizeText((params.handle as { acpxRecordId?: unknown }).acpxRecordId) ?? "";
-    return actualAcpxRecordId === expectedAcpxRecordId;
+    return (
+      sameBackendSession(params.handle, expectedHandleIds) &&
+      (params.handle.agentSessionId ?? "") === (expectedHandleIds.agentSessionId ?? "") &&
+      (normalizeText(params.handle.acpxRecordId) ?? "") === (identity?.acpxRecordId ?? "")
+    );
   }
 
-  private runtimeHandlesMatch(a: AcpRuntimeHandle, b: AcpRuntimeHandle): boolean {
+  handlesMatch(a: AcpRuntimeHandle, b: AcpRuntimeHandle): boolean {
     return (
       a.sessionKey === b.sessionKey &&
+      a.agentId === b.agentId &&
       a.backend === b.backend &&
       a.runtimeSessionName === b.runtimeSessionName &&
       (a.cwd ?? "") === (b.cwd ?? "") &&
       (a.acpxRecordId ?? "") === (b.acpxRecordId ?? "") &&
-      (a.backendSessionId ?? "") === (b.backendSessionId ?? "") &&
+      sameBackendSession(a, b) &&
       (a.agentSessionId ?? "") === (b.agentSessionId ?? "")
     );
   }
 }
 
+function sameBackendSession(
+  a: AcpRuntimeHandle,
+  b: Pick<AcpRuntimeHandle, "backendSessionId">,
+): boolean {
+  return (a.backendSessionId ?? "") === (b.backendSessionId ?? "");
+}
+
 function isRuntimeStatusUnavailable(status: AcpRuntimeStatus | undefined): boolean {
-  if (!status) {
-    return false;
-  }
-  const detailsStatus = normalizeLowercaseStringOrEmpty(status.details?.status);
-  if (detailsStatus === "dead" || detailsStatus === "no-session") {
-    return true;
-  }
-  const summaryMatch = status.summary?.match(/\bstatus=([^\s]+)/i);
-  const summaryStatus = normalizeLowercaseStringOrEmpty(summaryMatch?.[1]);
-  return summaryStatus === "dead" || summaryStatus === "no-session";
+  const unavailable = (value: unknown) =>
+    ["dead", "no-session"].includes(normalizeLowercaseStringOrEmpty(value));
+  return (
+    unavailable(status?.details?.status) ||
+    unavailable(status?.summary?.match(/\bstatus=([^\s]+)/i)?.[1])
+  );
 }

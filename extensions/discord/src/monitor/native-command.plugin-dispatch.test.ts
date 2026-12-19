@@ -1,360 +1,262 @@
-// Discord tests cover native command.plugin dispatch plugin behavior.
 import { ChannelType } from "discord-api-types/v10";
+import * as channelInbound from "openclaw/plugin-sdk/channel-inbound";
 import type { NativeCommandSpec } from "openclaw/plugin-sdk/command-auth-native";
-import { resolveDirectStatusReplyForSession } from "openclaw/plugin-sdk/command-status-runtime";
+import * as commandStatus from "openclaw/plugin-sdk/command-status-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { PlatformMessageNotDispatchedError } from "openclaw/plugin-sdk/error-runtime";
 import {
-  clearPluginCommands,
-  executePluginCommand,
-  matchPluginCommand,
-  registerPluginCommand,
-} from "openclaw/plugin-sdk/plugin-runtime";
+  createPluginCommandRuntime,
+  PLUGIN_COMMAND_DISPATCH,
+} from "openclaw/plugin-sdk/plugin-command-runtime";
+import { clearPluginCommands, registerPluginCommand } from "openclaw/plugin-sdk/plugin-runtime";
 import {
   createTestRegistry,
+  getActivePluginRegistry,
   setActivePluginRegistry,
 } from "openclaw/plugin-sdk/plugin-test-runtime";
-import { dispatchReplyWithDispatcher } from "openclaw/plugin-sdk/reply-dispatch-runtime";
+import { setReplyPayloadMetadata } from "openclaw/plugin-sdk/reply-payload-testing";
 import {
   clearRuntimeConfigSnapshot,
   setRuntimeConfigSnapshot,
 } from "openclaw/plugin-sdk/runtime-config-snapshot";
-import { getSessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
+import * as sessionStore from "openclaw/plugin-sdk/session-store-runtime";
+import type * as SessionTranscriptRuntime from "openclaw/plugin-sdk/session-transcript-runtime";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { defineThrowingDiscordChannelGetter } from "../test-support/partial-channel.js";
-import { resolveDiscordNativeInteractionRouteState } from "./native-command-route.js";
+import { installDiscordIngressTestRuntime } from "../test-support/ingress-runtime.js";
+import { dispatchDiscordNativeAgentReply } from "./native-command-agent-reply.js";
+import * as nativeCommandRoute from "./native-command-route.js";
+import { nativeCommandContext } from "./native-command.dispatch.test-support.js";
 import {
   createMockCommandInteraction as createInteraction,
+  createRouteState,
   type MockCommandInteraction,
 } from "./native-command.test-helpers.js";
-import { createNoopThreadBindingManager } from "./thread-bindings.manager.js";
 
 let createDiscordNativeCommand: typeof import("./native-command.js").createDiscordNativeCommand;
-let discordNativeCommandTesting: typeof import("./native-command.js").testing;
 const runtimeModuleMocks = vi.hoisted(() => ({
-  matchPluginCommand: vi.fn(),
-  executePluginCommand: vi.fn(),
+  pluginCommandHandler: vi.fn(),
   dispatchReplyWithDispatcher: vi.fn(),
   resolveDirectStatusReplyForSession: vi.fn(),
   getSessionEntry: vi.fn(),
+  recordDeliveredCommandExchange: vi.fn(async () => ({ ok: true })),
 }));
 
-function createConfig(): OpenClawConfig {
-  return {
-    channels: {
-      discord: {
-        dm: { enabled: true, policy: "open", allowFrom: ["*"] },
-      },
-    },
-  } as OpenClawConfig;
-}
+vi.mock("openclaw/plugin-sdk/session-transcript-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionTranscriptRuntime>()),
+  recordDeliveredCommandExchange: runtimeModuleMocks.recordDeliveredCommandExchange,
+}));
+const {
+  pluginCommandHandler: pluginHandler,
+  dispatchReplyWithDispatcher: dispatchReply,
+  resolveDirectStatusReplyForSession: statusReply,
+  getSessionEntry: sessionEntry,
+  recordDeliveredCommandExchange: recordExchange,
+} = runtimeModuleMocks;
+let observedNativeTurnDispatcher: unknown;
 
-function createConfiguredAcpBinding(params: {
-  channelId: string;
-  peerKind: "channel" | "direct";
-  agentId?: string;
-}) {
-  return {
-    type: "acp",
-    agentId: params.agentId ?? "codex",
-    match: {
-      channel: "discord",
-      accountId: "default",
-      peer: { kind: params.peerKind, id: params.channelId },
+const dispatchChannelInboundTurnForTest: typeof channelInbound.dispatchChannelInboundTurn = async (
+  plan,
+) => {
+  observedNativeTurnDispatcher = plan.dispatchReplyFromConfig;
+  const dispatchResult = await dispatchReply({
+    ctx: plan.ctxPayload,
+    cfg: plan.cfg,
+    dispatcherOptions: {
+      ...plan.dispatcherOptions,
+      deliver: "deliver" in plan.delivery ? plan.delivery.deliver : undefined,
+      onError: plan.delivery.onError,
     },
-    acp: {
-      mode: "persistent",
-    },
-  } as const;
-}
+    replyOptions: plan.replyOptions,
+  });
+  return dispatchedTurn(plan, dispatchResult);
+};
 
-function createConfiguredAcpCase(params: {
-  channelType: ChannelType;
-  channelId: string;
-  peerKind: "channel" | "direct";
-  guildId?: string;
-  guildName?: string;
-  includeChannelAccess?: boolean;
-  agentId?: string;
-}) {
+const emptyDispatchResult = { counts: { final: 0, block: 0, tool: 0 }, queuedFinal: false };
+
+type DispatchPlan = Pick<
+  Parameters<typeof channelInbound.dispatchChannelInboundTurn>[0],
+  "ctxPayload" | "route"
+>;
+type DispatchResult = Extract<
+  Awaited<ReturnType<typeof channelInbound.dispatchChannelInboundTurn>>,
+  { dispatched: true }
+>["dispatchResult"];
+function dispatchedTurn(plan: DispatchPlan, dispatchResult: DispatchResult) {
   return {
-    cfg: {
-      commands: {
-        useAccessGroups: false,
-      },
-      ...(params.includeChannelAccess === false
-        ? {}
-        : params.channelType === ChannelType.DM
-          ? {
-              channels: {
-                discord: {
-                  dm: { enabled: true, policy: "open", allowFrom: ["*"] },
-                },
-              },
-            }
-          : {
-              channels: {
-                discord: {
-                  guilds: {
-                    [params.guildId!]: {
-                      channels: {
-                        [params.channelId]: { enabled: true, requireMention: false },
-                      },
-                    },
-                  },
-                },
-              },
-            }),
-      bindings: [
-        createConfiguredAcpBinding({
-          channelId: params.channelId,
-          peerKind: params.peerKind,
-          agentId: params.agentId,
-        }),
-      ],
-    } as OpenClawConfig,
-    interaction: createInteraction({
-      channelType: params.channelType,
-      channelId: params.channelId,
-      guildId: params.guildId,
-      guildName: params.guildName,
-    }),
+    admission: { kind: "dispatch" as const },
+    dispatched: true as const,
+    ctxPayload: plan.ctxPayload,
+    routeSessionKey: plan.route.sessionKey,
+    dispatchResult,
   };
 }
-
-async function createNativeCommand(cfg: OpenClawConfig, commandSpec: NativeCommandSpec) {
-  return createDiscordNativeCommand({
-    command: commandSpec,
+function dispatchAgentReply(
+  cfg: OpenClawConfig,
+  interaction: MockCommandInteraction,
+  suppressReplies = false,
+) {
+  return dispatchDiscordNativeAgentReply({
     cfg,
     discordConfig: cfg.channels?.discord ?? {},
     accountId: "default",
-    sessionPrefix: "discord:slash",
-    ephemeralDefault: true,
-    threadBindings: createNoopThreadBindingManager("default"),
+    interaction: interaction as never,
+    ctxPayload: { SessionKey: "agent:main:discord:dm:owner" } as never,
+    effectiveRoute: {
+      accountId: "default",
+      agentId: "main",
+      sessionKey: "agent:main:discord:dm:owner",
+    },
+    channelConfig: null,
+    mediaLocalRoots: [],
+    pluginCommandDispatch: { kind: "non-plugin" },
+    suppressReplies,
+    log: { error: vi.fn() } as never,
   });
 }
 
-function createConfiguredRouteState(params: {
-  sessionKey: string;
-  agentId?: string;
-  accountId?: string;
-}) {
+function createConfig(): OpenClawConfig {
   return {
-    route: {
-      agentId: params.agentId ?? "main",
-      channel: "discord",
-      accountId: params.accountId ?? "default",
-      sessionKey: params.sessionKey,
-      mainSessionKey: `agent:${params.agentId ?? "main"}:main`,
-      lastRoutePolicy: "session",
-      matchedBy: "binding.channel",
-    },
-    effectiveRoute: {
-      agentId: params.agentId ?? "main",
-      channel: "discord",
-      accountId: params.accountId ?? "default",
-      sessionKey: params.sessionKey,
-      mainSessionKey: `agent:${params.agentId ?? "main"}:main`,
-      lastRoutePolicy: "session",
-      matchedBy: "binding.channel",
-    },
-    boundSessionKey: params.sessionKey,
-    configuredRoute: null,
-    configuredBinding: null,
-    bindingReadiness: { ok: true } as const,
-  } satisfies Awaited<
-    ReturnType<typeof import("./native-command-route.js").resolveDiscordNativeInteractionRouteState>
-  >;
+    channels: { discord: { dm: { enabled: true }, dmPolicy: "open", allowFrom: ["*"] } },
+  };
 }
 
-function createUnboundRouteState(params: {
-  sessionKey: string;
-  agentId?: string;
-  accountId?: string;
-}) {
+const guildId = "345678901234567890";
+const channelId = "234567890123456789";
+function guildConfig(commands: OpenClawConfig["commands"]): OpenClawConfig {
   return {
-    route: {
-      agentId: params.agentId ?? "main",
-      channel: "discord",
-      accountId: params.accountId ?? "default",
-      sessionKey: params.sessionKey,
-      mainSessionKey: `agent:${params.agentId ?? "main"}:main`,
-      lastRoutePolicy: "session",
-      matchedBy: "default",
+    commands,
+    channels: {
+      discord: {
+        groupPolicy: "allowlist",
+        guilds: {
+          [guildId]: { channels: { [channelId]: { enabled: true, requireMention: false } } },
+        },
+      },
     },
-    effectiveRoute: {
-      agentId: params.agentId ?? "main",
-      channel: "discord",
-      accountId: params.accountId ?? "default",
-      sessionKey: params.sessionKey,
-      mainSessionKey: `agent:${params.agentId ?? "main"}:main`,
-      lastRoutePolicy: "session",
-      matchedBy: "default",
-    },
-    boundSessionKey: undefined,
-    configuredRoute: null,
-    configuredBinding: null,
-    bindingReadiness: null,
-  } satisfies Awaited<
-    ReturnType<typeof import("./native-command-route.js").resolveDiscordNativeInteractionRouteState>
-  >;
+  };
 }
+
+function guildInteraction() {
+  const interaction = createInteraction({
+    channelType: ChannelType.GuildText,
+    channelId,
+    guildId,
+    guildName: "Test Guild",
+    userId: "999999999999999999",
+  });
+  interaction.options.getString.mockReturnValue("now");
+  return interaction;
+}
+
+async function createNativeCommand(
+  cfg: OpenClawConfig,
+  commandSpec: NativeCommandSpec = {
+    name: "new",
+    description: "Start a new session.",
+    acceptsArgs: true,
+  },
+  dispatchReplyFromConfig?: Parameters<
+    typeof createDiscordNativeCommand
+  >[0]["dispatchReplyFromConfig"],
+) {
+  return createDiscordNativeCommand({
+    command: commandSpec,
+    ...nativeCommandContext(cfg),
+    ephemeralDefault: true,
+    dispatchReplyFromConfig,
+  });
+}
+
+const cronCommand: NativeCommandSpec = {
+  name: "cron_jobs",
+  description: "List cron jobs",
+  acceptsArgs: false,
+};
 
 type MockCalls = {
   mock: { calls: unknown[][] };
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  expect(isRecord(value), `${label} should be an object`).toBe(true);
-  if (!isRecord(value)) {
-    throw new Error(`${label} should be an object`);
-  }
-  return value;
-}
-
-function expectFields(record: Record<string, unknown>, expected: Record<string, unknown>) {
-  for (const [key, value] of Object.entries(expected)) {
-    expect(record[key], key).toEqual(value);
-  }
-}
-
-function firstMockCall(mock: MockCalls, label: string): unknown[] {
-  const call = mock.mock.calls.at(0);
-  if (!call) {
-    throw new Error(`expected ${label} call`);
-  }
-  return call;
-}
-
-function firstMockArg(mock: MockCalls, label: string) {
-  return firstMockCall(mock, label)[0];
-}
-
-function expectSingleCallFirstArg(
-  mock: MockCalls,
-  expected: Record<string, unknown>,
-  label = "mock first argument",
-): Record<string, unknown> {
+function expectSingleCallFirstArg(mock: MockCalls, expected: Record<string, unknown>): void {
   expect(mock.mock.calls).toHaveLength(1);
-  const record = requireRecord(firstMockArg(mock, label), label);
-  expectFields(record, expected);
-  return record;
-}
-
-function expectPluginCommandExecution(params: {
-  mock: MockCalls;
-  commandName: string;
-  expected: Record<string, unknown>;
-}) {
-  const payload = expectSingleCallFirstArg(params.mock, params.expected, "plugin command payload");
-  expect(requireRecord(payload.command, "plugin command").name).toBe(params.commandName);
-  return payload;
-}
-
-function expectFollowUpFields(
-  interaction: MockCommandInteraction,
-  expected: Record<string, unknown>,
-) {
-  return expectSingleCallFirstArg(
-    interaction.followUp as unknown as MockCalls,
-    expected,
-    "followUp",
-  );
+  expect(mock.mock.calls[0]?.[0]).toEqual(expect.objectContaining(expected));
 }
 
 function expectNoFollowUpContent(interaction: MockCommandInteraction, content: string) {
-  const calls = (interaction.followUp as unknown as MockCalls).mock.calls;
-  const matched = calls.some(([payload]) => isRecord(payload) && payload.content === content);
-  expect(matched).toBe(false);
+  expect(interaction.followUp).not.toHaveBeenCalledWith(expect.objectContaining({ content }));
+}
+
+function expectSilentSettlement(interaction: MockCommandInteraction) {
+  expect(interaction.followUp).not.toHaveBeenCalled();
+  expect(interaction.reply).not.toHaveBeenCalled();
+  expect(interaction.deleteReply).toHaveBeenCalledTimes(1);
+}
+
+function expectEmptyWarning(interaction: MockCommandInteraction) {
+  expectSingleCallFirstArg(interaction.followUp, {
+    content: "⚠️ Command produced no visible reply.",
+    ephemeral: true,
+  });
+  expect(interaction.reply).not.toHaveBeenCalled();
+  expect(interaction.deleteReply).not.toHaveBeenCalled();
 }
 
 async function createPluginCommand(params: { cfg: OpenClawConfig; name: string }) {
+  const registration = getActivePluginRegistry()?.commands.find(
+    (entry) =>
+      entry.command.name === params.name || entry.command.nativeNames?.discord === params.name,
+  );
+  if (!registration) {
+    throw new Error(`expected plugin command registration ${params.name}`);
+  }
+  const originalHandler = registration.command.handler;
+  registration.command.handler = async (ctx) =>
+    await pluginHandler({
+      ...ctx,
+      command: { name: registration.command.name },
+      run: () => originalHandler(ctx),
+    });
+  const candidate = createPluginCommandRuntime()
+    .listNativeCandidates("discord")
+    .find((entry) => entry.name === params.name);
+  if (!candidate) {
+    throw new Error(`expected plugin command candidate ${params.name}`);
+  }
   return createDiscordNativeCommand({
-    command: {
-      name: params.name,
-      description: "Pair",
-      acceptsArgs: true,
-    } satisfies NativeCommandSpec,
-    cfg: params.cfg,
-    discordConfig: params.cfg.channels?.discord ?? {},
-    accountId: "default",
-    sessionPrefix: "discord:slash",
+    command: candidate,
+    ...nativeCommandContext(params.cfg),
     ephemeralDefault: true,
-    threadBindings: createNoopThreadBindingManager("default"),
   });
 }
 
-function registerPairPlugin(params?: { discordNativeName?: string }) {
+async function createMockPluginNativeCommand(cfg: OpenClawConfig, spec: NativeCommandSpec) {
   expect(
-    registerPluginCommand("demo-plugin", {
-      name: "pair",
-      ...(params?.discordNativeName
-        ? {
-            nativeNames: {
-              telegram: "pair_device",
-              discord: params.discordNativeName,
-            },
-          }
-        : {}),
-      description: "Pair device",
-      acceptsArgs: true,
-      requireAuth: false,
-      handler: async ({ args }) => ({ text: `paired:${args ?? ""}` }),
+    registerPluginCommand(`test-${spec.name}`, {
+      name: spec.name,
+      description: spec.description,
+      acceptsArgs: spec.acceptsArgs,
+      requireAuth: true,
+      handler: async () => ({ text: "ok" }),
     }),
   ).toEqual({ ok: true });
+  return await createPluginCommand({ cfg, name: spec.name });
 }
 
-function registerScopedPairPlugin(
-  handler = vi.fn(async ({ args }: { args?: string }) => ({ text: `paired:${args ?? ""}` })),
+function registerPairPlugin(
+  requiredScopes?: Parameters<typeof registerPluginCommand>[1]["requiredScopes"],
 ) {
+  const handler = vi.fn(async ({ args }: { args?: string }) => ({ text: `paired:${args ?? ""}` }));
   expect(
     registerPluginCommand("demo-plugin", {
       name: "pair",
       description: "Pair device",
       acceptsArgs: true,
       requireAuth: false,
-      requiredScopes: ["operator.pairing"],
+      ...(requiredScopes ? { requiredScopes } : {}),
       handler,
     }),
   ).toEqual({ ok: true });
   return handler;
-}
-
-async function expectPairCommandReply(params: {
-  cfg: OpenClawConfig;
-  commandName: string;
-  interaction: MockCommandInteraction;
-  expectedRegisteredName?: string;
-}) {
-  const command = await createPluginCommand({
-    cfg: params.cfg,
-    name: params.commandName,
-  });
-  const dispatchSpy = runtimeModuleMocks.dispatchReplyWithDispatcher;
-  const executeSpy = runtimeModuleMocks.executePluginCommand.mockResolvedValue({
-    text: "paired:now",
-  });
-  await (command as { run: (interaction: unknown) => Promise<void> }).run(
-    Object.assign(params.interaction, {
-      options: {
-        getString: () => "now",
-        getBoolean: () => null,
-        getFocused: () => "",
-      },
-    }) as unknown,
-  );
-
-  expect(dispatchSpy).not.toHaveBeenCalled();
-  expectPluginCommandExecution({
-    mock: executeSpy,
-    commandName: params.expectedRegisteredName ?? "pair",
-    expected: { args: "now" },
-  });
-  expectFollowUpFields(params.interaction, { content: "paired:now" });
-  expect(params.interaction.reply).not.toHaveBeenCalled();
 }
 
 async function createStatusCommand(cfg: OpenClawConfig) {
@@ -365,109 +267,74 @@ async function createStatusCommand(cfg: OpenClawConfig) {
   });
 }
 
-function createDispatchSpy() {
-  return runtimeModuleMocks.dispatchReplyWithDispatcher.mockResolvedValue({
-    counts: {
-      final: 1,
-      block: 0,
-      tool: 0,
-    },
-  } as never);
-}
-
-async function expectBoundStatusCommandDirectReply(params: {
-  cfg: OpenClawConfig;
-  interaction: MockCommandInteraction;
-  expectedPattern: RegExp;
-}) {
-  runtimeModuleMocks.matchPluginCommand.mockReturnValue(null);
-  const dispatchSpy = runtimeModuleMocks.dispatchReplyWithDispatcher;
-  const statusSpy = runtimeModuleMocks.resolveDirectStatusReplyForSession;
-  const command = await createStatusCommand(params.cfg);
-
-  await (command as { run: (interaction: unknown) => Promise<void> }).run(
-    params.interaction as unknown,
-  );
-
-  expect(dispatchSpy).not.toHaveBeenCalled();
-  expect(statusSpy).toHaveBeenCalledTimes(1);
-  const statusCall = firstMockArg(statusSpy, "resolveDirectStatusReplyForSession") as {
-    sessionKey?: string;
-  };
-  expect(statusCall.sessionKey).toMatch(params.expectedPattern);
-}
-
 describe("Discord native plugin command dispatch", () => {
+  let cfg: OpenClawConfig;
+  let interaction: MockCommandInteraction;
+  async function runNativeCommand(spec?: NativeCommandSpec) {
+    await (await createNativeCommand(cfg, spec)).run(interaction);
+  }
   beforeAll(async () => {
-    ({ createDiscordNativeCommand, testing: discordNativeCommandTesting } =
-      await import("./native-command.js"));
+    ({ createDiscordNativeCommand } = await import("./native-command.js"));
   });
 
   afterAll(() => {
     clearPluginCommands();
     setActivePluginRegistry(createTestRegistry());
-    discordNativeCommandTesting.setMatchPluginCommand(matchPluginCommand);
-    discordNativeCommandTesting.setExecutePluginCommand(executePluginCommand);
-    discordNativeCommandTesting.setDispatchReplyWithDispatcher(dispatchReplyWithDispatcher);
-    discordNativeCommandTesting.setResolveDirectStatusReplyForSession(
-      resolveDirectStatusReplyForSession,
-    );
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(
-      resolveDiscordNativeInteractionRouteState,
-    );
-    discordNativeCommandTesting.setGetSessionEntry(getSessionEntry);
   });
 
   beforeEach(() => {
+    cfg = createConfig();
+    interaction = createInteraction();
+    observedNativeTurnDispatcher = undefined;
     clearRuntimeConfigSnapshot();
     vi.clearAllMocks();
     clearPluginCommands();
     setActivePluginRegistry(createTestRegistry());
-    runtimeModuleMocks.matchPluginCommand.mockReset();
-    runtimeModuleMocks.matchPluginCommand.mockImplementation(matchPluginCommand);
-    runtimeModuleMocks.executePluginCommand.mockReset();
-    runtimeModuleMocks.executePluginCommand.mockImplementation(executePluginCommand);
-    runtimeModuleMocks.dispatchReplyWithDispatcher.mockReset();
-    runtimeModuleMocks.dispatchReplyWithDispatcher.mockResolvedValue({
-      counts: {
-        final: 1,
-        block: 0,
-        tool: 0,
-      },
-    } as never);
-    runtimeModuleMocks.resolveDirectStatusReplyForSession.mockReset();
-    runtimeModuleMocks.resolveDirectStatusReplyForSession.mockResolvedValue({
-      text: "status reply",
-    });
-    runtimeModuleMocks.getSessionEntry.mockReset();
-    runtimeModuleMocks.getSessionEntry.mockReturnValue(undefined);
-    discordNativeCommandTesting.setMatchPluginCommand(
-      runtimeModuleMocks.matchPluginCommand as typeof import("openclaw/plugin-sdk/plugin-runtime").matchPluginCommand,
+    pluginHandler.mockReset();
+    pluginHandler.mockImplementation(
+      async (params: { run?: () => Promise<unknown> }) => await params.run?.(),
     );
-    discordNativeCommandTesting.setExecutePluginCommand(
-      runtimeModuleMocks.executePluginCommand as typeof import("openclaw/plugin-sdk/plugin-runtime").executePluginCommand,
+    dispatchReply.mockReset().mockResolvedValue({ counts: { final: 1, block: 0, tool: 0 } });
+    statusReply.mockReset().mockResolvedValue({ text: "status reply" });
+    sessionEntry.mockReset().mockReturnValue(undefined);
+    recordExchange.mockClear();
+    vi.spyOn(channelInbound, "dispatchChannelInboundTurn").mockImplementation(
+      dispatchChannelInboundTurnForTest,
     );
-    discordNativeCommandTesting.setDispatchReplyWithDispatcher(
-      runtimeModuleMocks.dispatchReplyWithDispatcher as typeof dispatchReplyWithDispatcher,
+    vi.spyOn(commandStatus, "resolveDirectStatusReplyForSession").mockImplementation(statusReply);
+    vi.spyOn(nativeCommandRoute, "resolveDiscordNativeInteractionRouteState").mockImplementation(
+      (params) =>
+        createRouteState({
+          sessionKey: params.channelContext.isDirectMessage
+            ? `agent:main:discord:dm:${params.interaction.user?.id ?? "owner"}`
+            : `agent:main:discord:channel:${params.conversationId ?? params.channelContext.rawChannelId}`,
+          accountId: params.accountId,
+        }),
     );
-    discordNativeCommandTesting.setResolveDirectStatusReplyForSession(
-      runtimeModuleMocks.resolveDirectStatusReplyForSession as typeof resolveDirectStatusReplyForSession,
-    );
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(async (params) =>
-      createUnboundRouteState({
-        sessionKey: params.isDirectMessage
-          ? `agent:main:discord:dm:${params.directUserId ?? "owner"}`
-          : `agent:main:discord:channel:${params.conversationId}`,
-        accountId: params.accountId,
-      }),
-    );
-    discordNativeCommandTesting.setGetSessionEntry(
-      runtimeModuleMocks.getSessionEntry as typeof import("openclaw/plugin-sdk/session-store-runtime").getSessionEntry,
+    vi.spyOn(sessionStore, "getSessionEntryAsync").mockImplementation(async (params) =>
+      sessionEntry(params),
     );
   });
 
   afterEach(() => {
     clearRuntimeConfigSnapshot();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the owning Gateway dispatcher on a native slash turn", async () => {
+    const dispatchReplyFromConfig =
+      vi.fn<
+        NonNullable<Parameters<typeof createDiscordNativeCommand>[0]["dispatchReplyFromConfig"]>
+      >();
+    const command = await createNativeCommand(
+      cfg,
+      { name: "new", description: "Start a new session.", acceptsArgs: true },
+      dispatchReplyFromConfig,
+    );
+
+    await command.run(interaction);
+
+    expect(observedNativeTurnDispatcher).toBe(dispatchReplyFromConfig);
   });
 
   it("refreshes native command routing config between invocations", async () => {
@@ -479,403 +346,240 @@ describe("Discord native plugin command dispatch", () => {
       ...sourceCfg,
       session: { dmScope: "per-channel-peer" },
     } as OpenClawConfig;
-    const resolveRouteState = vi.fn(async (params: { cfg: OpenClawConfig }) =>
-      createUnboundRouteState({
+    const resolveRouteState = vi.fn((params: { cfg: OpenClawConfig }) =>
+      createRouteState({
         sessionKey:
           params.cfg.session?.dmScope === "per-channel-peer"
             ? "agent:main:discord:direct:owner"
             : "agent:main:main",
       }),
     );
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(
-      resolveRouteState as typeof resolveDiscordNativeInteractionRouteState,
+    vi.spyOn(nativeCommandRoute, "resolveDiscordNativeInteractionRouteState").mockImplementation(
+      resolveRouteState,
     );
     const command = await createStatusCommand(sourceCfg);
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(
-      createInteraction() as unknown,
-    );
+    await command.run(createInteraction());
     setRuntimeConfigSnapshot(runtimeCfg, runtimeCfg);
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(
-      createInteraction() as unknown,
-    );
+    await command.run(createInteraction());
 
-    expect(runtimeModuleMocks.resolveDirectStatusReplyForSession).toHaveBeenNthCalledWith(
+    expect(statusReply).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({ sessionKey: "agent:main:main" }),
     );
-    expect(runtimeModuleMocks.resolveDirectStatusReplyForSession).toHaveBeenNthCalledWith(
+    expect(statusReply).toHaveBeenNthCalledWith(
       2,
       expect.objectContaining({ sessionKey: "agent:main:discord:direct:owner" }),
     );
   });
 
-  it("executes plugin commands from the real registry through the native Discord command path", async () => {
-    const cfg = createConfig();
-    const interaction = createInteraction();
-
-    registerPairPlugin();
-    await expectPairCommandReply({
-      cfg,
-      commandName: "pair",
-      interaction,
-    });
-  });
-
-  it("round-trips Discord native aliases through the real plugin registry", async () => {
-    const cfg = createConfig();
-    const interaction = createInteraction();
-
-    registerPairPlugin({ discordNativeName: "pairdiscord" });
-    await expectPairCommandReply({
-      cfg,
-      commandName: "pairdiscord",
-      interaction,
-    });
-  });
-
-  it("passes the active auth profile to Discord plugin commands", async () => {
-    const cfg = createConfig();
-    const interaction = createInteraction();
-    runtimeModuleMocks.getSessionEntry.mockReturnValue({
-      sessionId: "discord-session",
-      authProfileOverride: "openai:owner@example.com",
-      updatedAt: Date.now(),
-    });
-
-    registerPairPlugin();
-    const command = await createPluginCommand({
-      cfg,
-      name: "pair",
-    });
-    const executeSpy = runtimeModuleMocks.executePluginCommand.mockResolvedValue({
-      text: "paired:now",
-    });
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(
-      Object.assign(interaction, {
-        options: {
-          getString: () => "now",
-          getBoolean: () => null,
-          getFocused: () => "",
-        },
-      }) as unknown,
-    );
-
-    expectPluginCommandExecution({
-      mock: executeSpy,
-      commandName: "pair",
-      expected: {
-        authProfileId: "openai:owner@example.com",
+  it("carries the built-in catalog winner through the interaction", async () => {
+    const shadowHandler = vi.fn(async () => ({ text: "wrong plugin" }));
+    getActivePluginRegistry()!.commands.push({
+      pluginId: "shadow-plugin",
+      source: "test",
+      command: {
+        name: "help",
+        description: "Shadow help",
+        channels: ["discord"],
+        requireAuth: false,
+        handler: shadowHandler,
       },
     });
+    const help: NativeCommandSpec = {
+      name: "help",
+      description: "Show help",
+      acceptsArgs: false,
+    };
+    const command = await createNativeCommand(cfg, help);
+
+    await command.run(createInteraction());
+
+    expect(shadowHandler).not.toHaveBeenCalled();
+    expect(dispatchReply.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        replyOptions: expect.objectContaining({
+          [PLUGIN_COMMAND_DISPATCH]: { kind: "non-plugin" },
+        }),
+      }),
+    );
   });
 
   it("passes the configured binding agent to plugin-owned Discord command sessions", async () => {
-    const cfg = createConfig();
-    const interaction = createInteraction();
     const pluginSessionKey = "plugin-binding:openclaw-codex-app-server:dm";
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(async () => ({
-      ...createConfiguredRouteState({
-        sessionKey: pluginSessionKey,
-        agentId: "main",
+    vi.spyOn(nativeCommandRoute, "resolveDiscordNativeInteractionRouteState").mockImplementation(
+      () => ({
+        ...createRouteState({ bound: true, sessionKey: pluginSessionKey, agentId: "main" }),
+        configuredBinding: {
+          statefulTarget: {
+            kind: "stateful",
+            driverId: "codex",
+            sessionKey: pluginSessionKey,
+            agentId: "codex",
+          },
+        } as never,
       }),
-      configuredBinding: {
-        statefulTarget: {
-          kind: "stateful",
-          driverId: "codex",
-          sessionKey: pluginSessionKey,
-          agentId: "codex",
-        },
-      } as never,
-    }));
-    runtimeModuleMocks.getSessionEntry.mockReturnValue({
+    );
+    sessionEntry.mockReturnValue({
       sessionId: "codex-session",
       authProfileOverride: "openai:owner@example.com",
       updatedAt: Date.now(),
     });
 
     registerPairPlugin();
-    const command = await createPluginCommand({
-      cfg,
-      name: "pair",
-    });
-    const executeSpy = runtimeModuleMocks.executePluginCommand.mockResolvedValue({
+    const command = await createPluginCommand({ cfg, name: "pair" });
+    const executeSpy = pluginHandler.mockResolvedValue({
       text: "paired:now",
     });
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(
-      Object.assign(interaction, {
-        options: {
-          getString: () => "now",
-          getBoolean: () => null,
-          getFocused: () => "",
-        },
-      }) as unknown,
-    );
+    interaction.options.getString.mockReturnValue("now");
+    await command.run(interaction);
 
-    expectPluginCommandExecution({
-      mock: executeSpy,
-      commandName: "pair",
-      expected: {
-        agentId: "codex",
-        sessionKey: pluginSessionKey,
-        authProfileId: "openai:owner@example.com",
-      },
-    });
-    expect(runtimeModuleMocks.getSessionEntry).toHaveBeenCalledWith({
+    expectSingleCallFirstArg(executeSpy, {
+      command: expect.objectContaining({ name: "pair" }),
       agentId: "codex",
       sessionKey: pluginSessionKey,
     });
-  });
-
-  it("does not treat Discord DM allowlist users as scoped plugin command owners", async () => {
-    const cfg = {
-      channels: {
-        discord: {
-          dm: { enabled: true, policy: "open", allowFrom: ["user:owner"] },
-        },
-      },
-    } as OpenClawConfig;
-    const interaction = createInteraction();
-    interaction.options.getString.mockReturnValue("now");
-    const handler = registerScopedPairPlugin();
-    const command = await createPluginCommand({ cfg, name: "pair" });
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expect(handler).not.toHaveBeenCalled();
-    expectFollowUpFields(interaction, {
-      content: "⚠️ This command requires gateway scope: operator.pairing.",
+    expect(sessionEntry).toHaveBeenCalledWith({
+      agentId: "codex",
+      sessionKey: pluginSessionKey,
     });
-    expect(interaction.reply).not.toHaveBeenCalled();
+    expect(recordExchange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: "codex",
+        sessionKey: pluginSessionKey,
+        expectedSessionId: "codex-session",
+        commandText: "/pair now",
+        replyText: "paired:now",
+      }),
+    );
   });
+
+  it.each([
+    { sender: "DM allowlist users", allowFrom: ["user:owner"], userId: "owner" },
+    {
+      sender: "authorized non-owners",
+      allowFrom: ["*"],
+      userId: "authorized-non-owner",
+    },
+  ])(
+    "does not treat Discord $sender as scoped plugin command owners",
+    async ({ allowFrom, userId }) => {
+      cfg.channels!.discord!.allowFrom = allowFrom;
+      interaction = createInteraction({ userId });
+      interaction.options.getString.mockReturnValue("now");
+      const handler = registerPairPlugin(["operator.pairing"]);
+      const command = await createPluginCommand({ cfg, name: "pair" });
+
+      await command.run(interaction);
+
+      expect(handler).not.toHaveBeenCalled();
+      expectSingleCallFirstArg(interaction.followUp, {
+        content: "⚠️ This command requires gateway scope: operator.pairing.",
+      });
+      expect(interaction.reply).not.toHaveBeenCalled();
+    },
+  );
 
   it("allows generic command owners to run scoped Discord plugin commands without gateway scopes", async () => {
-    const cfg = {
-      commands: {
-        ownerAllowFrom: ["discord:123456789012345678"],
-      },
-      channels: {
-        discord: {
-          dm: { enabled: true, policy: "open", allowFrom: ["*"] },
-        },
-      },
-    } as OpenClawConfig;
-    const interaction = createInteraction({ userId: "123456789012345678" });
+    cfg = { ...createConfig(), commands: { ownerAllowFrom: ["discord:123456789012345678"] } };
+    interaction = createInteraction({ userId: "123456789012345678" });
     interaction.options.getString.mockReturnValue("now");
-    const handler = registerScopedPairPlugin();
+    const handler = registerPairPlugin(["operator.pairing"]);
     const command = await createPluginCommand({ cfg, name: "pair" });
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
+    await command.run(interaction);
 
     expect(handler).toHaveBeenCalledTimes(1);
-    expectFollowUpFields(interaction, { content: "paired:now" });
+    expectSingleCallFirstArg(interaction.followUp, { content: "paired:now" });
     expect(interaction.reply).not.toHaveBeenCalled();
   });
 
-  it("rejects authorized Discord non-owners for scoped plugin commands without gateway scopes", async () => {
-    const cfg = createConfig();
-    const interaction = createInteraction({ userId: "authorized-non-owner" });
-    interaction.options.getString.mockReturnValue("now");
-    const handler = registerScopedPairPlugin();
-    const command = await createPluginCommand({ cfg, name: "pair" });
+  it.each([
+    { label: "true", continueAgent: true as const },
+    { label: "a replacement prompt", continueAgent: { prompt: "Recall request: now" } },
+  ])(
+    "hands a plugin command continuing with $label to the agent reply path",
+    async ({ continueAgent }) => {
+      const handler = vi.fn(async () => ({ continueAgent }));
+      expect(
+        registerPluginCommand("recall-plugin", {
+          name: "recall",
+          description: "Recall",
+          acceptsArgs: true,
+          handler,
+        }),
+      ).toEqual({ ok: true });
+      const command = await createPluginCommand({ cfg, name: "recall" });
+      interaction.options.getString.mockReturnValue("now");
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
+      await command.run(interaction);
 
-    expect(handler).not.toHaveBeenCalled();
-    expectFollowUpFields(interaction, {
-      content: "⚠️ This command requires gateway scope: operator.pairing.",
-    });
-    expect(interaction.reply).not.toHaveBeenCalled();
-  });
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(dispatchReply).toHaveBeenCalledTimes(1);
+      const call = dispatchReply.mock.calls[0]?.[0] as {
+        ctx: { CommandBody?: string };
+        replyOptions: Record<PropertyKey, unknown>;
+      };
+      expect(call.replyOptions[PLUGIN_COMMAND_DISPATCH]).toMatchObject({ kind: "plugin" });
+      expect(call.ctx.CommandBody).toBe("/recall now");
+      expect(recordExchange).not.toHaveBeenCalled();
+      expectNoFollowUpContent(interaction, "⚠️ Command produced no visible reply.");
+    },
+  );
 
   it("blocks unauthorized Discord senders before requireAuth:false plugin commands execute", async () => {
-    const cfg = {
-      commands: {
-        allowFrom: {
-          discord: ["user:123456789012345678"],
-        },
-      },
-      channels: {
-        discord: {
-          groupPolicy: "allowlist",
-          guilds: {
-            "345678901234567890": {
-              channels: {
-                "234567890123456789": {
-                  enabled: true,
-                  requireMention: false,
-                },
-              },
-            },
-          },
-        },
-      },
-    } as OpenClawConfig;
-    const commandSpec: NativeCommandSpec = {
-      name: "pair",
-      description: "Pair",
-      acceptsArgs: true,
-    };
-    const interaction = createInteraction({
-      channelType: ChannelType.GuildText,
-      channelId: "234567890123456789",
-      guildId: "345678901234567890",
-      guildName: "Test Guild",
-    });
-    interaction.user.id = "999999999999999999";
-    interaction.options.getString.mockReturnValue("now");
+    cfg = guildConfig({ allowFrom: { discord: ["user:123456789012345678"] } });
+    interaction = guildInteraction();
+    registerPairPlugin();
+    const command = await createPluginCommand({ cfg, name: "pair" });
 
-    expect(
-      registerPluginCommand("demo-plugin", {
-        name: "pair",
-        description: "Pair device",
-        acceptsArgs: true,
-        requireAuth: false,
-        handler: async ({ args }) => ({ text: `open:${args ?? ""}` }),
-      }),
-    ).toEqual({ ok: true });
-    const command = await createNativeCommand(cfg, commandSpec);
+    const executeSpy = pluginHandler;
+    const dispatchSpy = dispatchReply.mockResolvedValue({} as never);
 
-    const executeSpy = runtimeModuleMocks.executePluginCommand;
-    const dispatchSpy = runtimeModuleMocks.dispatchReplyWithDispatcher.mockResolvedValue(
-      {} as never,
-    );
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
+    await command.run(interaction);
 
     expect(executeSpy).not.toHaveBeenCalled();
     expect(dispatchSpy).not.toHaveBeenCalled();
-    expectFollowUpFields(interaction, {
+    expectSingleCallFirstArg(interaction.followUp, {
       content: "You are not authorized to use this command.",
       ephemeral: true,
     });
     expect(interaction.reply).not.toHaveBeenCalled();
   });
 
-  it("ignores non-Discord generic command owners when authorizing guild plugin commands", async () => {
-    const cfg = {
-      commands: {
-        ownerAllowFrom: ["telegram:123456789"],
-      },
-      channels: {
-        discord: {
-          groupPolicy: "allowlist",
-          guilds: {
-            "345678901234567890": {
-              channels: {
-                "234567890123456789": {
-                  enabled: true,
-                  requireMention: false,
-                },
-              },
-            },
-          },
-        },
-      },
-    } as OpenClawConfig;
-    const commandSpec: NativeCommandSpec = {
-      name: "pair",
-      description: "Pair",
-      acceptsArgs: true,
-    };
-    const interaction = createInteraction({
-      channelType: ChannelType.GuildText,
-      channelId: "234567890123456789",
-      guildId: "345678901234567890",
-      guildName: "Test Guild",
+  for (const { name, ownerAllowFrom } of [
+    {
+      name: "ignores non-Discord generic command owners when authorizing guild plugin commands",
+      ownerAllowFrom: "telegram:123456789",
+    },
+    {
+      name: "keeps non-matching Discord command owners from restricting guild plugin commands",
+      ownerAllowFrom: "discord:123456789012345678",
+    },
+  ]) {
+    it(name, async () => {
+      cfg = guildConfig({ ownerAllowFrom: [ownerAllowFrom] });
+      interaction = guildInteraction();
+      registerPairPlugin();
+      const executeSpy = pluginHandler.mockResolvedValue({
+        text: "open:now",
+      });
+      const command = await createPluginCommand({ cfg, name: "pair" });
+
+      await command.run(interaction);
+
+      expectSingleCallFirstArg(executeSpy, {
+        command: expect.objectContaining({ name: "pair" }),
+        args: "now",
+      });
+      expectSingleCallFirstArg(interaction.followUp, { content: "open:now" });
+      expect(interaction.reply).not.toHaveBeenCalled();
     });
-    interaction.user.id = "999999999999999999";
-    interaction.options.getString.mockReturnValue("now");
-
-    expect(
-      registerPluginCommand("demo-plugin", {
-        name: "pair",
-        description: "Pair device",
-        acceptsArgs: true,
-        requireAuth: false,
-        handler: async ({ args }) => ({ text: `open:${args ?? ""}` }),
-      }),
-    ).toEqual({ ok: true });
-    const executeSpy = runtimeModuleMocks.executePluginCommand.mockResolvedValue({
-      text: "open:now",
-    });
-    const command = await createNativeCommand(cfg, commandSpec);
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expectPluginCommandExecution({
-      mock: executeSpy,
-      commandName: "pair",
-      expected: { args: "now" },
-    });
-    expectFollowUpFields(interaction, { content: "open:now" });
-    expect(interaction.reply).not.toHaveBeenCalled();
-  });
-
-  it("keeps non-matching Discord command owners from restricting guild plugin commands", async () => {
-    const cfg = {
-      commands: {
-        ownerAllowFrom: ["discord:123456789012345678"],
-      },
-      channels: {
-        discord: {
-          groupPolicy: "allowlist",
-          guilds: {
-            "345678901234567890": {
-              channels: {
-                "234567890123456789": {
-                  enabled: true,
-                  requireMention: false,
-                },
-              },
-            },
-          },
-        },
-      },
-    } as OpenClawConfig;
-    const commandSpec: NativeCommandSpec = {
-      name: "pair",
-      description: "Pair",
-      acceptsArgs: true,
-    };
-    const interaction = createInteraction({
-      channelType: ChannelType.GuildText,
-      channelId: "234567890123456789",
-      guildId: "345678901234567890",
-      guildName: "Test Guild",
-    });
-    interaction.user.id = "999999999999999999";
-    interaction.options.getString.mockReturnValue("now");
-
-    expect(
-      registerPluginCommand("demo-plugin", {
-        name: "pair",
-        description: "Pair device",
-        acceptsArgs: true,
-        requireAuth: false,
-        handler: async ({ args }) => ({ text: `open:${args ?? ""}` }),
-      }),
-    ).toEqual({ ok: true });
-    const executeSpy = runtimeModuleMocks.executePluginCommand.mockResolvedValue({
-      text: "open:now",
-    });
-    const command = await createNativeCommand(cfg, commandSpec);
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expectPluginCommandExecution({
-      mock: executeSpy,
-      commandName: "pair",
-      expected: { args: "now" },
-    });
-    expectFollowUpFields(interaction, { content: "open:now" });
-    expect(interaction.reply).not.toHaveBeenCalled();
-  });
+  }
 
   it("rejects group DM slash commands outside dm.groupChannels before dispatch", async () => {
-    const cfg = {
+    cfg = {
       commands: {
         allowFrom: {
           discord: ["user:owner"],
@@ -883,316 +587,330 @@ describe("Discord native plugin command dispatch", () => {
       },
       channels: {
         discord: {
+          dmPolicy: "open",
           dm: {
             enabled: true,
-            policy: "open",
             groupEnabled: true,
             groupChannels: ["allowed-group"],
           },
         },
       },
     } as OpenClawConfig;
-    const interaction = createInteraction({
+    interaction = createInteraction({
       channelType: ChannelType.GroupDM,
       channelId: "blocked-group",
     });
-    const dispatchSpy = createDispatchSpy();
+    const dispatchSpy = dispatchReply;
     const command = await createStatusCommand(cfg);
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
+    await command.run(interaction);
 
     expect(dispatchSpy).not.toHaveBeenCalled();
-    expectFollowUpFields(interaction, {
+    expectSingleCallFirstArg(interaction.followUp, {
       content: "This group DM is not allowed.",
     });
     expect(interaction.reply).not.toHaveBeenCalled();
   });
 
-  it("executes matched plugin commands directly without invoking the agent dispatcher", async () => {
-    const cfg = createConfig();
-    const commandSpec: NativeCommandSpec = {
-      name: "cron_jobs",
-      description: "List cron jobs",
-      acceptsArgs: false,
-    };
-    const interaction = createInteraction();
-    const pluginMatch = {
-      command: {
-        name: "cron_jobs",
-        description: "List cron jobs",
-        pluginId: "cron-jobs",
-        acceptsArgs: false,
-        handler: vi.fn().mockResolvedValue({ text: "jobs" }),
-      },
-      args: undefined,
-    };
-
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(pluginMatch as never);
-    const executeSpy = runtimeModuleMocks.executePluginCommand.mockResolvedValue({
-      text: "direct plugin output",
-    });
-    const dispatchSpy = runtimeModuleMocks.dispatchReplyWithDispatcher.mockResolvedValue(
-      {} as never,
-    );
-    const command = await createNativeCommand(cfg, commandSpec);
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expect(executeSpy).toHaveBeenCalledTimes(1);
-    expect(dispatchSpy).not.toHaveBeenCalled();
-    expectFollowUpFields(interaction, { content: "direct plugin output" });
-    expect(interaction.reply).not.toHaveBeenCalled();
-  });
-
-  it("returns an explicit warning instead of success when dispatch produces zero visible replies", async () => {
-    const cfg = createConfig();
-    const interaction = createInteraction();
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(null);
-    runtimeModuleMocks.dispatchReplyWithDispatcher.mockResolvedValue({
-      counts: { final: 0, block: 0, tool: 0 },
-      queuedFinal: false,
+  it("settles an accepted active-run steer without an empty warning", async () => {
+    dispatchReply.mockResolvedValue({
+      ...emptyDispatchResult,
+      deferredToActiveRun: "steer",
     } as never);
-    const command = await createNativeCommand(cfg, {
-      name: "new",
-      description: "Start a new session.",
+    await runNativeCommand({
+      name: "steer",
+      description: "Steer an active run.",
       acceptsArgs: true,
     });
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expectFollowUpFields(interaction, {
-      content: "⚠️ Command produced no visible reply.",
-      ephemeral: true,
-    });
-    expect(interaction.reply).not.toHaveBeenCalled();
+    expectSilentSettlement(interaction);
   });
 
-  it("does not warn when dispatch reports a queued final without visible counts", async () => {
-    const cfg = createConfig();
-    const interaction = createInteraction();
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(null);
-    runtimeModuleMocks.dispatchReplyWithDispatcher.mockResolvedValue({
-      counts: { final: 0, block: 0, tool: 0 },
-      queuedFinal: true,
+  it("warns when the inbound turn is dropped before dispatch", async () => {
+    vi.spyOn(channelInbound, "dispatchChannelInboundTurn").mockImplementation(async () => ({
+      admission: { kind: "drop", reason: "ingest-null" },
+      dispatched: false,
+    }));
+
+    const result = await dispatchAgentReply(cfg, interaction);
+
+    expect(result).toEqual({ dispatched: false });
+    expectEmptyWarning(interaction);
+  });
+
+  it("settles deliberate command silence without an empty warning", async () => {
+    dispatchReply.mockResolvedValue({
+      ...emptyDispatchResult,
+      deliberateSilentTerminalReply: true,
     } as never);
-    const command = await createNativeCommand(cfg, {
-      name: "new",
-      description: "Start a new session.",
-      acceptsArgs: true,
-    });
+    await runNativeCommand();
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
+    expectSilentSettlement(interaction);
+  });
+
+  it("warns when a final delivery observer does not report its outcome", async () => {
+    vi.spyOn(channelInbound, "dispatchChannelInboundTurn").mockImplementation(async (plan) => {
+      await plan.delivery.onDelivered?.({ text: "unreported" }, { kind: "final" }, undefined);
+      return dispatchedTurn(plan, emptyDispatchResult);
+    });
+    await runNativeCommand();
+
+    expectEmptyWarning(interaction);
+  });
+
+  it("settles repeated suppressed finals without an empty warning", async () => {
+    const count = 2;
+    vi.spyOn(channelInbound, "dispatchChannelInboundTurn").mockImplementation(async (plan) => {
+      for (let index = 0; index < count; index += 1) {
+        await plan.delivery.onDelivered?.(
+          { text: "cancelled" },
+          { kind: "final" },
+          {
+            visibleReplySent: false,
+            suppression: { reason: "cancelled_by_reply_payload_sending_hook" },
+          },
+        );
+      }
+      return dispatchedTurn(plan, emptyDispatchResult);
+    });
+    await runNativeCommand();
 
     expectNoFollowUpContent(interaction, "⚠️ Command produced no visible reply.");
     expect(interaction.reply).not.toHaveBeenCalled();
+    expect(interaction.deleteReply).toHaveBeenCalledTimes(1);
   });
 
-  it("returns an explicit warning when a direct plugin command has no visible reply", async () => {
-    const cfg = createConfig();
-    const commandSpec: NativeCommandSpec = {
-      name: "cron_jobs",
-      description: "List cron jobs",
-      acceptsArgs: false,
-    };
-    const interaction = createInteraction();
-    const pluginMatch = {
-      command: {
-        name: "cron_jobs",
-        description: "List cron jobs",
-        pluginId: "cron-jobs",
-        acceptsArgs: false,
-        handler: vi.fn().mockResolvedValue({ text: "" }),
-      },
-      args: undefined,
-    };
-
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(pluginMatch as never);
-    runtimeModuleMocks.executePluginCommand.mockResolvedValue({});
-    const dispatchSpy = runtimeModuleMocks.dispatchReplyWithDispatcher.mockResolvedValue(
-      {} as never,
+  it("preserves a hidden error final and its metadata", async () => {
+    const isError = true;
+    interaction.responseState = "deferred";
+    const finalReply = setReplyPayloadMetadata(
+      { text: "scope-aware model selection result", isError },
+      { assistantMessageIndex: 3 },
     );
-    const command = await createNativeCommand(cfg, commandSpec);
+    vi.spyOn(channelInbound, "dispatchChannelInboundTurn").mockImplementation(async (plan) => {
+      if (!("deliver" in plan.delivery) || !plan.delivery.deliver) {
+        throw new Error("expected direct deliverer");
+      }
+      const info = { kind: "final" as const };
+      const deliveryResult = await plan.delivery.deliver(finalReply, info);
+      expect(deliveryResult).toEqual({
+        visibleReplySent: false,
+        suppression: { reason: "channel_transform" },
+      });
+      await plan.delivery.onDelivered?.(finalReply, info, deliveryResult);
+      return dispatchedTurn(plan, emptyDispatchResult);
+    });
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
+    const result = await dispatchAgentReply(cfg, interaction, true);
 
-    expect(dispatchSpy).not.toHaveBeenCalled();
-    expectFollowUpFields(interaction, { content: "⚠️ Command produced no visible reply." });
-    expect(interaction.reply).not.toHaveBeenCalled();
+    expect(result.hiddenFinalReply).toBe(finalReply);
+    expect(result.hiddenFinalReply?.isError).toBe(isError);
+    expectSilentSettlement(interaction);
   });
 
-  it("suppresses the warning when a direct plugin command suppresses replies", async () => {
-    const cfg = createConfig();
-    const commandSpec: NativeCommandSpec = {
-      name: "cron_jobs",
-      description: "List cron jobs",
-      acceptsArgs: false,
-    };
-    const interaction = createInteraction();
-    const pluginMatch = {
-      command: {
-        name: "cron_jobs",
-        description: "List cron jobs",
-        pluginId: "cron-jobs",
-        acceptsArgs: false,
-        handler: vi.fn().mockResolvedValue({ suppressReply: true }),
+  it.each([
+    {
+      label: "hook cancellation",
+      payload: { text: "cancelled core final" },
+      suppression: { reason: "cancelled_by_reply_payload_sending_hook" as const },
+    },
+    {
+      label: "empty final",
+      payload: { text: "  " },
+      suppression: { reason: "channel_transform" as const },
+    },
+  ])("does not capture a hidden final for $label", async ({ payload, suppression }) => {
+    interaction.responseState = "deferred";
+    vi.spyOn(channelInbound, "dispatchChannelInboundTurn").mockImplementation(async (plan) => {
+      await plan.delivery.onDelivered?.(
+        payload,
+        { kind: "final" },
+        {
+          visibleReplySent: false,
+          suppression,
+        },
+      );
+      return dispatchedTurn(plan, emptyDispatchResult);
+    });
+
+    const result = await dispatchAgentReply(cfg, interaction, true);
+
+    expect(result.hiddenFinalReply).toBeUndefined();
+    expect(interaction.deleteReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a native reply visible when a later Discord chunk expires", async () => {
+    interaction.followUp
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce({ discordCode: 10062, message: "Unknown interaction" });
+    dispatchReply.mockImplementation(
+      async ({
+        dispatcherOptions,
+      }: {
+        dispatcherOptions: {
+          deliver: (payload: { text: string }, info: { kind: "final" }) => Promise<void>;
+          onError?: (error: unknown, info: { kind: "final" }) => void;
+        };
+      }) => {
+        try {
+          await dispatcherOptions.deliver({ text: "x".repeat(2500) }, { kind: "final" });
+        } catch (error) {
+          dispatcherOptions.onError?.(error, { kind: "final" });
+        }
+        return {
+          counts: { final: 0, block: 0, tool: 0 },
+          failedCounts: { final: 1, block: 0, tool: 0 },
+          queuedFinal: false,
+        };
       },
-      args: undefined,
-    };
-
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(pluginMatch as never);
-    runtimeModuleMocks.executePluginCommand.mockResolvedValue({ suppressReply: true });
-    const dispatchSpy = runtimeModuleMocks.dispatchReplyWithDispatcher.mockResolvedValue(
-      {} as never,
     );
-    const command = await createNativeCommand(cfg, commandSpec);
+    await runNativeCommand();
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(interaction.followUp).toHaveBeenCalledTimes(2);
     expectNoFollowUpContent(interaction, "⚠️ Command produced no visible reply.");
     expect(interaction.reply).not.toHaveBeenCalled();
+    expect(interaction.deleteReply).not.toHaveBeenCalled();
   });
 
-  it("forwards Discord thread metadata into direct plugin command execution", async () => {
-    const cfg = {
-      commands: {
-        useAccessGroups: false,
-      },
-      channels: {
-        discord: {
-          groupPolicy: "allowlist",
-          guilds: {
-            "345678901234567890": {
-              channels: {
-                "thread-123": {
-                  enabled: true,
-                  requireMention: false,
-                  users: ["user:owner"],
-                },
-                "parent-456": {
-                  enabled: true,
-                  requireMention: false,
-                  users: ["user:owner"],
-                },
-              },
-            },
+  it("warns when a deferred final fails with suppressed finals before and after failure", async () => {
+    interaction.followUp.mockRejectedValue({
+      discordCode: 10062,
+      message: "Unknown interaction",
+    });
+    vi.spyOn(channelInbound, "dispatchChannelInboundTurn").mockImplementation(async (plan) => {
+      const reportSuppressed = (suppressedKind: "block" | "final" | "tool") =>
+        plan.delivery.onDelivered?.(
+          { text: "cancelled intermediate reply" },
+          { kind: suppressedKind },
+          {
+            visibleReplySent: false,
+            suppression: { reason: "cancelled_by_reply_payload_sending_hook" },
           },
-        },
-      },
-    } as OpenClawConfig;
-    const commandSpec: NativeCommandSpec = {
-      name: "cron_jobs",
-      description: "List cron jobs",
-      acceptsArgs: false,
-    };
-    const interaction = createInteraction({
-      channelType: ChannelType.PublicThread,
-      channelId: "thread-123",
-      threadParentId: "parent-456",
-      guildId: "345678901234567890",
-      guildName: "Test Guild",
+        );
+      await reportSuppressed("final");
+      if (!("deliver" in plan.delivery) || !plan.delivery.deliver) {
+        throw new Error("expected direct deliverer");
+      }
+      const deliver = plan.delivery.deliver;
+      const payload = { text: "expired before delivery" };
+      const info = { kind: "final" as const };
+      let deliveryError: unknown;
+      try {
+        await deliver(payload, info);
+      } catch (error) {
+        deliveryError = error;
+        plan.delivery.onError?.(error, info);
+      }
+      expect(deliveryError).toBeInstanceOf(PlatformMessageNotDispatchedError);
+      await reportSuppressed("final");
+      return dispatchedTurn(plan, {
+        counts: { final: 0, block: 0, tool: 0 },
+        failedCounts: { final: 1, block: 0, tool: 0 },
+        queuedFinal: false,
+      });
     });
-    const pluginMatch = {
-      command: {
-        name: "cron_jobs",
-        description: "List cron jobs",
-        pluginId: "cron-jobs",
-        acceptsArgs: false,
-        handler: vi.fn().mockResolvedValue({ text: "jobs" }),
-      },
-      args: undefined,
-    };
+    await runNativeCommand();
 
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(pluginMatch as never);
-    const executeSpy = runtimeModuleMocks.executePluginCommand.mockResolvedValue({
-      text: "direct plugin output",
-    });
-    const command = await createNativeCommand(cfg, commandSpec);
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expectSingleCallFirstArg(executeSpy, {
-      channel: "discord",
-      from: "discord:channel:thread-123",
-      to: "slash:owner",
-      sessionKey: "agent:main:discord:channel:thread-123",
-      messageThreadId: "thread-123",
-      threadParentId: "parent-456",
-    });
+    expect(interaction.followUp).toHaveBeenCalledTimes(2);
+    expect(interaction.followUp.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ content: "⚠️ Command produced no visible reply." }),
+    );
+    expect(interaction.reply).not.toHaveBeenCalled();
+    expect(interaction.deleteReply).not.toHaveBeenCalled();
   });
 
-  it("preserves fetched thread parent metadata when interaction parentId getter throws", async () => {
-    const cfg = {
-      commands: {
-        useAccessGroups: false,
-      },
-      channels: {
-        discord: {
-          groupPolicy: "allowlist",
-          guilds: {
-            "345678901234567890": {
-              channels: {
-                "partial-thread-123": {
-                  enabled: true,
-                  requireMention: false,
-                  users: ["user:owner"],
-                },
-                "partial-parent-456": {
-                  enabled: true,
-                  requireMention: false,
-                  users: ["user:owner"],
-                },
-              },
-            },
-          },
-        },
-      },
-    } as OpenClawConfig;
-    const commandSpec: NativeCommandSpec = {
-      name: "cron_jobs",
-      description: "List cron jobs",
-      acceptsArgs: false,
+  it("keeps an accepted final visible alongside a later failed final", async () => {
+    const outcomes = ["accepted", "failed"] as const;
+    interaction.followUp
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(new Error("provider connection failed"));
+    vi.spyOn(channelInbound, "dispatchChannelInboundTurn").mockImplementation(async (plan) => {
+      if (!("deliver" in plan.delivery) || !plan.delivery.deliver) {
+        throw new Error("expected direct delivery adapter");
+      }
+      let failedFinals = 0;
+      for (const outcome of outcomes) {
+        const payload = { text: `${outcome} final` };
+        const info = { kind: "final" as const };
+        try {
+          const result = await plan.delivery.deliver(payload, info);
+          await plan.delivery.onDelivered?.(payload, info, result);
+        } catch (error) {
+          failedFinals += 1;
+          plan.delivery.onError?.(error, info);
+        }
+      }
+      return dispatchedTurn(plan, {
+        counts: { final: 1, block: 0, tool: 0 },
+        failedCounts: { final: failedFinals, block: 0, tool: 0 },
+        queuedFinal: false,
+      });
+    });
+    await runNativeCommand();
+
+    expect(interaction.followUp).toHaveBeenCalledTimes(outcomes.length);
+    expect(interaction.followUp).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "accepted final" }),
+    );
+    expectNoFollowUpContent(interaction, "⚠️ Command produced no visible reply.");
+    expect(interaction.reply).not.toHaveBeenCalled();
+    expect(interaction.deleteReply).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "handles an empty direct plugin reply (suppressed=%s)",
+    async (suppress) => {
+      pluginHandler.mockResolvedValue(suppress ? { suppressReply: true } : {});
+      const dispatchSpy = dispatchReply.mockResolvedValue({} as never);
+      const command = await createMockPluginNativeCommand(cfg, cronCommand);
+      await command.run(interaction);
+      expect(dispatchSpy).not.toHaveBeenCalled();
+      expect(interaction.reply).not.toHaveBeenCalled();
+      if (suppress) {
+        expectNoFollowUpContent(interaction, "⚠️ Command produced no visible reply.");
+        expect(interaction.deleteReply).toHaveBeenCalledTimes(1);
+      } else {
+        expectSingleCallFirstArg(interaction.followUp, {
+          content: "⚠️ Command produced no visible reply.",
+        });
+      }
+    },
+  );
+
+  it("preserves fetched thread parent metadata when interaction omits parentId", async () => {
+    const allowedChannel = { enabled: true, requireMention: false, users: ["user:owner"] };
+    cfg = guildConfig(undefined);
+    cfg.channels!.discord!.guilds![guildId]!.channels = {
+      "partial-thread-123": allowedChannel,
+      "partial-parent-456": allowedChannel,
     };
-    const interaction = createInteraction({
+    interaction = createInteraction({
       channelType: ChannelType.PublicThread,
       channelId: "partial-thread-123",
       guildId: "345678901234567890",
       guildName: "Test Guild",
     });
-    defineThrowingDiscordChannelGetter(interaction.channel, "parentId");
     (interaction.client as { fetchChannel: ReturnType<typeof vi.fn> }).fetchChannel = vi.fn(
-      async (channelId: string) => {
-        if (channelId === "partial-thread-123") {
+      async (requestedChannelId: string) => {
+        if (requestedChannelId === "partial-thread-123") {
           return {
             id: "partial-thread-123",
             type: ChannelType.PublicThread,
             parentId: "partial-parent-456",
           };
         }
-        if (channelId === "partial-parent-456") {
+        if (requestedChannelId === "partial-parent-456") {
           return { id: "partial-parent-456", type: ChannelType.GuildText, name: "Parent" };
         }
         return null;
       },
     );
-    const pluginMatch = {
-      command: {
-        name: "cron_jobs",
-        description: "List cron jobs",
-        pluginId: "cron-jobs",
-        acceptsArgs: false,
-        handler: vi.fn().mockResolvedValue({ text: "jobs" }),
-      },
-      args: undefined,
-    };
-
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(pluginMatch as never);
-    const executeSpy = runtimeModuleMocks.executePluginCommand.mockResolvedValue({
+    const executeSpy = pluginHandler.mockResolvedValue({
       text: "direct plugin output",
     });
-    const command = await createNativeCommand(cfg, commandSpec);
+    const command = await createMockPluginNativeCommand(cfg, cronCommand);
 
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
+    await command.run(interaction);
 
     expectSingleCallFirstArg(executeSpy, {
       channel: "discord",
@@ -1201,201 +919,5 @@ describe("Discord native plugin command dispatch", () => {
       threadParentId: "partial-parent-456",
     });
   });
-
-  it("routes native slash commands through configured ACP Discord channel bindings", async () => {
-    const { cfg, interaction } = createConfiguredAcpCase({
-      channelType: ChannelType.GuildText,
-      channelId: "1478836151241412759",
-      peerKind: "channel",
-      guildId: "1459246755253325866",
-      guildName: "Ops",
-    });
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(async () =>
-      createConfiguredRouteState({
-        sessionKey: "agent:codex:acp:binding:discord:default:guild-channel",
-        agentId: "codex",
-      }),
-    );
-
-    await expectBoundStatusCommandDirectReply({
-      cfg,
-      interaction,
-      expectedPattern: /^agent:codex:acp:binding:discord:default:/,
-    });
-  });
-
-  it("falls back to the routed slash and channel session keys when no bound session exists", async () => {
-    const guildId = "1459246755253325866";
-    const channelId = "1478836151241412759";
-    const cfg = {
-      commands: {
-        useAccessGroups: false,
-      },
-      bindings: [
-        {
-          agentId: "qwen",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: channelId },
-            guildId,
-          },
-        },
-      ],
-      channels: {
-        discord: {
-          guilds: {
-            [guildId]: {
-              channels: {
-                [channelId]: { enabled: true, requireMention: false },
-              },
-            },
-          },
-        },
-      },
-    } as OpenClawConfig;
-    const interaction = createInteraction({
-      channelType: ChannelType.GuildText,
-      channelId,
-      guildId,
-      guildName: "Ops",
-    });
-
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(async () =>
-      createUnboundRouteState({
-        sessionKey: `agent:qwen:discord:channel:${channelId}`,
-        agentId: "qwen",
-      }),
-    );
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(null);
-    const dispatchSpy = runtimeModuleMocks.dispatchReplyWithDispatcher;
-    const statusSpy = runtimeModuleMocks.resolveDirectStatusReplyForSession;
-    const command = await createStatusCommand(cfg);
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(async () => ({
-      route: {
-        agentId: "qwen",
-        channel: "discord",
-        accountId: "default",
-        sessionKey: "agent:qwen:discord:channel:1478836151241412759",
-        mainSessionKey: "agent:qwen:main",
-        lastRoutePolicy: "session",
-        matchedBy: "binding.channel",
-      },
-      effectiveRoute: {
-        agentId: "qwen",
-        channel: "discord",
-        accountId: "default",
-        sessionKey: "agent:qwen:discord:channel:1478836151241412759",
-        mainSessionKey: "agent:qwen:main",
-        lastRoutePolicy: "session",
-        matchedBy: "binding.channel",
-      },
-      boundSessionKey: undefined,
-      configuredRoute: null,
-      configuredBinding: null,
-      bindingReadiness: null,
-    }));
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expect(dispatchSpy).not.toHaveBeenCalled();
-    expect(statusSpy).toHaveBeenCalledTimes(1);
-    const statusCall = firstMockArg(statusSpy, "resolveDirectStatusReplyForSession") as {
-      sessionKey?: string;
-    };
-    expect(statusCall.sessionKey).toBe("agent:qwen:discord:channel:1478836151241412759");
-  });
-
-  it("routes Discord DM native slash commands through configured ACP bindings", async () => {
-    const { cfg, interaction } = createConfiguredAcpCase({
-      channelType: ChannelType.DM,
-      channelId: "dm-1",
-      peerKind: "direct",
-    });
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(async () =>
-      createConfiguredRouteState({
-        sessionKey: "agent:codex:acp:binding:discord:default:dm",
-        agentId: "codex",
-      }),
-    );
-
-    await expectBoundStatusCommandDirectReply({
-      cfg,
-      interaction,
-      expectedPattern: /^agent:codex:acp:binding:discord:default:/,
-    });
-  });
-
-  it("does not bypass configured ACP readiness for Discord /new", async () => {
-    const { cfg, interaction } = createConfiguredAcpCase({
-      channelType: ChannelType.GuildText,
-      channelId: "1478844424791396446",
-      peerKind: "channel",
-      guildId: "1459246755253325866",
-      guildName: "Ops",
-    });
-    const resolveRouteState = vi.fn(async () =>
-      createConfiguredRouteState({
-        sessionKey: "agent:claude:acp:binding:discord:default:9373ab192b2317f4",
-        agentId: "claude",
-      }),
-    );
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(resolveRouteState);
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(null);
-    const dispatchSpy = createDispatchSpy();
-    const command = await createNativeCommand(cfg, {
-      name: "new",
-      description: "Start a new session.",
-      acceptsArgs: true,
-    });
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expectSingleCallFirstArg(resolveRouteState, {
-      enforceConfiguredBindingReadiness: true,
-    });
-    expect(dispatchSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("allows recovery commands through configured ACP bindings even when ensure fails", async () => {
-    const { cfg, interaction } = createConfiguredAcpCase({
-      channelType: ChannelType.GuildText,
-      channelId: "1479098716916023408",
-      peerKind: "channel",
-      guildId: "1459246755253325866",
-      guildName: "Ops",
-      includeChannelAccess: false,
-    });
-    discordNativeCommandTesting.setResolveDiscordNativeInteractionRouteState(async () =>
-      createConfiguredRouteState({
-        sessionKey: "agent:codex:acp:binding:discord:default:recovery",
-        agentId: "codex",
-      }),
-    );
-    runtimeModuleMocks.matchPluginCommand.mockReturnValue(null);
-    const dispatchSpy = createDispatchSpy();
-    const command = await createNativeCommand(cfg, {
-      name: "new",
-      description: "Start a new session.",
-      acceptsArgs: true,
-    });
-
-    await (command as { run: (interaction: unknown) => Promise<void> }).run(interaction as unknown);
-
-    expect(dispatchSpy).toHaveBeenCalledTimes(1);
-    const dispatchCall = firstMockArg(dispatchSpy, "dispatchReplyWithDispatcher") as {
-      ctx?: { SessionKey?: string; CommandTargetSessionKey?: string };
-    };
-    expect(dispatchCall.ctx?.SessionKey).toMatch(/^agent:codex:acp:binding:discord:default:/);
-    expect(dispatchCall.ctx?.CommandTargetSessionKey).toMatch(
-      /^agent:codex:acp:binding:discord:default:/,
-    );
-    const replyCalls = (interaction.reply as unknown as MockCalls).mock.calls;
-    const blockedReply = replyCalls.some(
-      ([payload]) =>
-        isRecord(payload) &&
-        payload.content === "Configured ACP binding is unavailable right now. Please try again.",
-    );
-    expect(blockedReply).toBe(false);
-  });
 });
+installDiscordIngressTestRuntime();

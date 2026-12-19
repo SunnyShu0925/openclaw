@@ -1,36 +1,38 @@
-// Whatsapp plugin module implements auto reply harness behavior.
-import "./test-helpers.js";
-import { EventEmitter } from "node:events";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { resetInboundDedupe } from "openclaw/plugin-sdk/reply-runtime";
-import { resetLogger, setLoggerOverride } from "openclaw/plugin-sdk/runtime-env";
-import { mockPinnedHostnameResolution } from "openclaw/plugin-sdk/test-env";
-import { afterAll, afterEach, beforeAll, beforeEach, vi, type Mock } from "vitest";
-import type { WebChannelStatus } from "./auto-reply/types.js";
-import type { WebInboundMessageInput, WebListenerCloseReason } from "./inbound.js";
-import type { WhatsAppSendResult } from "./inbound/send-result.js";
-import { createAcceptedWhatsAppSendResult as createAcceptedWhatsAppSendResultForHarness } from "./inbound/send-result.test-helper.js";
-import { createTestWebInboundMessage } from "./inbound/test-message.test-helper.js";
+// oxfmt-ignore
 import {
   resetBaileysMocks as _resetBaileysMocks,
   resetLoadConfigMock as _resetLoadConfigMock,
 } from "./test-helpers.js";
+import { EventEmitter } from "node:events";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/plugin-test-runtime";
+import { resetInboundDedupe } from "openclaw/plugin-sdk/reply-runtime";
+import { resetLogger, setLoggerOverride } from "openclaw/plugin-sdk/runtime-env";
+import {
+  closeOpenClawAgentDatabasesAsync,
+  closeOpenClawStateDatabaseAsync,
+} from "openclaw/plugin-sdk/sqlite-runtime-testing";
+import { mockPinnedHostnameResolution } from "openclaw/plugin-sdk/test-env";
+import { afterAll, afterEach, beforeAll, beforeEach, vi, type Mock } from "vitest";
+import { createRuntimeSpies } from "../../test-support/runtime-spies.js";
+import { createWhatsAppTestChannelRuntime } from "./auto-reply/channel-runtime.test-support.js";
+import type { WebChannelStatus } from "./auto-reply/types.js";
+import type { WhatsAppSendResult } from "./inbound/send-result.js";
+import { createAcceptedWhatsAppSendResult as createAcceptedWhatsAppSendResultForHarness } from "./inbound/send-result.test-helper.js";
+import { createTestWebInboundMessage } from "./inbound/test-message.test-helper.js";
+import type { WebInboundCallbackMessage, WebListenerCloseReason } from "./inbound/types.js";
+import { setWhatsAppRuntime } from "./runtime.js";
 
-export { createAcceptedWhatsAppSendResult } from "./inbound/send-result.test-helper.js";
-export {
-  resetLoadConfigMock,
-  setLoadConfigMock,
-  setRuntimeConfigSourceSnapshotMock,
-} from "./test-helpers.js";
+export { resetLoadConfigMock, setLoadConfigMock } from "./test-helpers.js";
 
-// Avoid exporting inferred vitest mock types (TS2742 under pnpm + d.ts emit).
 type AnyExport = any;
 type MockWebListener = {
   close: () => Promise<void>;
   onClose: Promise<WebListenerCloseReason>;
   signalClose: () => void;
+  assertSendReady: () => Promise<void>;
   sendMessage: () => Promise<WhatsAppSendResult>;
   sendPoll: () => Promise<WhatsAppSendResult>;
   sendContact: () => Promise<WhatsAppSendResult>;
@@ -52,12 +54,15 @@ type WebAutoReplyMonitorHarness = {
   run: Promise<unknown>;
 };
 type MockSessionSocket = {
+  end: ReturnType<typeof vi.fn>;
   ev: {
     on: ReturnType<typeof vi.fn>;
     off: ReturnType<typeof vi.fn>;
   };
   ws: EventEmitter & {
     close: ReturnType<typeof vi.fn>;
+    readonly isClosed: boolean;
+    readonly isClosing: boolean;
   };
   user: { id: string };
 };
@@ -78,9 +83,21 @@ vi.mock("./session.js", async () => {
   return {
     ...actual,
     createWaSocket: vi.fn(async () => {
+      let closed = false;
       const ws = new EventEmitter() as MockSessionSocket["ws"];
-      ws.close = vi.fn();
+      Object.defineProperties(ws, {
+        isClosed: { get: () => closed },
+        isClosing: { get: () => false },
+      });
+      ws.close = vi.fn(() => {
+        closed = true;
+        ws.emit("close");
+      });
       const socket: MockSessionSocket = {
+        end: vi.fn(() => {
+          closed = true;
+          ws.emit("close");
+        }),
         ev: {
           on: vi.fn(),
           off: vi.fn(),
@@ -107,24 +124,18 @@ function resetWebAutoReplySessionSockets() {
   getSessionSockets().length = 0;
 }
 
+// mock-isolation: The WhatsApp socket fixture supplies model replies and run activity without the process-wide agent runtime.
 vi.mock("openclaw/plugin-sdk/agent-runtime", () => ({
   abortEmbeddedAgentRun: vi.fn().mockReturnValue(false),
   appendCronStyleCurrentTimeLine: (text: string) => text,
   isEmbeddedAgentRunActive: vi.fn().mockReturnValue(false),
   isEmbeddedAgentRunStreaming: vi.fn().mockReturnValue(false),
-  queueEmbeddedAgentMessage: vi.fn().mockReturnValue(false),
-  resolveEmbeddedSessionLane: (key: string) => `session:${key.trim() || "main"}`,
   resolveAgentIdentity: (
-    cfg: { agents?: { list?: Array<{ id: string; identity?: unknown }> } },
+    cfg: { agents?: { entries?: Record<string, { identity?: unknown }> } },
     agentId: string,
-  ) =>
-    cfg.agents?.list?.find(
-      (entry) => entry.id.trim().toLowerCase() === agentId.trim().toLowerCase(),
-    )?.identity,
+  ) => cfg.agents?.entries?.[agentId.trim().toLowerCase()]?.identity,
   resolveIdentityNamePrefix: (cfg: { messages?: { responsePrefix?: string } }, _agentId: string) =>
     cfg.messages?.responsePrefix,
-  resolveMessagePrefix: (cfg: { messages?: { messagePrefix?: string } }) =>
-    cfg.messages?.messagePrefix,
   runEmbeddedAgent: vi.fn(),
 }));
 
@@ -132,10 +143,10 @@ async function rmDirWithRetries(
   dir: string,
   opts?: { attempts?: number; delayMs?: number },
 ): Promise<void> {
+  await closeOpenClawAgentDatabasesAsync();
+  await closeOpenClawStateDatabaseAsync();
   const attempts = opts?.attempts ?? 10;
   const delayMs = opts?.delayMs ?? 5;
-  // Some tests can leave async session-store writes in-flight; recursive deletion can race and throw ENOTEMPTY.
-  // Let Node handle retries (faster than re-walking the tree in JS on each retry).
   try {
     await fs.rm(dir, {
       recursive: true,
@@ -144,7 +155,6 @@ async function rmDirWithRetries(
       retryDelay: delayMs,
     });
   } catch {
-    // Fall back for older Node implementations (or unexpected retry behavior).
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       try {
         await fs.rm(dir, { recursive: true, force: true });
@@ -187,6 +197,8 @@ export function installWebAutoReplyTestHomeHooks() {
   });
 
   afterEach(async () => {
+    await closeOpenClawAgentDatabasesAsync();
+    await closeOpenClawStateDatabaseAsync();
     process.env.HOME = previousHome;
     tempHome = undefined;
   });
@@ -223,6 +235,7 @@ export function installWebAutoReplyUnitTestHooks(opts?: { pinDns?: boolean }) {
     resetWebAutoReplySessionSockets();
     _resetBaileysMocks();
     _resetLoadConfigMock();
+    setWhatsAppRuntime(createPluginRuntimeMock());
     if (opts?.pinDns) {
       resolvePinnedHostnameSpy = mockPinnedHostnameResolution([TEST_NET_IP]);
     }
@@ -238,21 +251,21 @@ export function installWebAutoReplyUnitTestHooks(opts?: { pinDns?: boolean }) {
 }
 
 export function createWebListenerFactoryCapture(): AnyExport {
-  let capturedOnMessage: ((msg: WebInboundMessageInput) => Promise<void>) | undefined;
+  let capturedOnMessage: ((msg: WebInboundCallbackMessage) => Promise<void>) | undefined;
   let capturedOptions:
     | {
-        onMessage: (msg: WebInboundMessageInput) => Promise<void>;
-        shouldDebounce?: (msg: WebInboundMessageInput) => boolean;
+        onMessage: (msg: WebInboundCallbackMessage) => Promise<void>;
+        shouldDebounce?: (msg: WebInboundCallbackMessage) => boolean;
         debounceMs?: number;
-        appendReplyWindow?: { afterMs: number; untilMs: number; maxAgeMs: number };
+        appendReplyMaxAgeMs?: number;
         selfChatMode?: boolean;
       }
     | undefined;
   const listenerFactory = async (opts: {
-    onMessage: (msg: WebInboundMessageInput) => Promise<void>;
-    shouldDebounce?: (msg: WebInboundMessageInput) => boolean;
+    onMessage: (msg: WebInboundCallbackMessage) => Promise<void>;
+    shouldDebounce?: (msg: WebInboundCallbackMessage) => boolean;
     debounceMs?: number;
-    appendReplyWindow?: { afterMs: number; untilMs: number; maxAgeMs: number };
+    appendReplyMaxAgeMs?: number;
     selfChatMode?: boolean;
   }) => {
     capturedOnMessage = opts.onMessage;
@@ -272,6 +285,7 @@ export function createMockWebListener(): MockWebListener {
     close: vi.fn(async () => undefined),
     onClose: new Promise<WebListenerCloseReason>(() => {}),
     signalClose: vi.fn(),
+    assertSendReady: vi.fn(async () => undefined),
     sendMessage: vi.fn(async () => createAcceptedWhatsAppSendResultForHarness("text", "msg-1")),
     sendPoll: vi.fn(async () => createAcceptedWhatsAppSendResultForHarness("poll", "poll-1")),
     sendContact: vi.fn(async () =>
@@ -291,22 +305,22 @@ export function createMockWebListener(): MockWebListener {
 }
 
 export function createScriptedWebListenerFactory(): AnyExport {
-  const onMessages: Array<(msg: WebInboundMessageInput) => Promise<void>> = [];
-  const closeResolvers: Array<(reason: unknown) => void> = [];
+  const onMessages: Array<(msg: WebInboundCallbackMessage) => Promise<void>> = [];
+  const closeResolvers: Array<(reason?: WebListenerCloseReason) => void> = [];
   const listeners: MockWebListener[] = [];
 
   const listenerFactory = vi.fn(
-    async (opts: { onMessage: (msg: WebInboundMessageInput) => Promise<void> }) => {
+    async (opts: { onMessage: (msg: WebInboundCallbackMessage) => Promise<void> }) => {
       onMessages.push(opts.onMessage);
-      let resolveClose: (reason: unknown) => void = () => {};
+      let resolveClose: (reason?: WebListenerCloseReason) => void = () => {};
       const onClose = new Promise<WebListenerCloseReason>((res) => {
-        resolveClose = res as (reason: unknown) => void;
+        resolveClose = (reason) => res(reason ?? { isLoggedOut: false, error: "closed" });
         closeResolvers.push(resolveClose);
       });
       const listener: MockWebListener = {
         ...createMockWebListener(),
         onClose,
-        signalClose: vi.fn((reason?: unknown) => resolveClose(reason)),
+        signalClose: vi.fn(resolveClose),
       };
       listeners.push(listener);
       return listener;
@@ -317,7 +331,8 @@ export function createScriptedWebListenerFactory(): AnyExport {
     listenerFactory,
     listeners,
     getOnMessage: (index = onMessages.length - 1) => onMessages[index],
-    resolveClose: (index: number, reason?: unknown) => closeResolvers[index]?.(reason),
+    resolveClose: (index: number, reason?: WebListenerCloseReason) =>
+      closeResolvers[index]?.(reason),
     getListenerCount: () => listenerFactory.mock.calls.length,
   };
 }
@@ -327,14 +342,6 @@ export function createWebInboundDeliverySpies(): AnyExport {
     sendMedia: vi.fn().mockResolvedValue(createAcceptedWhatsAppSendResultForHarness("media", "m1")),
     reply: vi.fn().mockResolvedValue(createAcceptedWhatsAppSendResultForHarness("text", "r1")),
     sendComposing: vi.fn(),
-  };
-}
-
-function createWebAutoReplyRuntime(): WebAutoReplyRuntime {
-  return {
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: vi.fn(),
   };
 }
 
@@ -351,7 +358,7 @@ export function startWebAutoReplyMonitor(params: {
   accountId?: string;
   statusSink?: (status: WebChannelStatus) => void;
 }): WebAutoReplyMonitorHarness {
-  const runtime = createWebAutoReplyRuntime();
+  const runtime: WebAutoReplyRuntime = createRuntimeSpies();
   const controller = new AbortController();
   const run = params.monitorWebChannelFn(
     false,
@@ -361,6 +368,7 @@ export function startWebAutoReplyMonitor(params: {
     runtime as never,
     params.signal ?? controller.signal,
     {
+      channelRuntime: createWhatsAppTestChannelRuntime(),
       heartbeatSeconds: params.heartbeatSeconds ?? 1,
       transportTimeoutMs: params.transportTimeoutMs,
       messageTimeoutMs: params.messageTimeoutMs,
@@ -376,7 +384,7 @@ export function startWebAutoReplyMonitor(params: {
 }
 
 export async function sendWebGroupInboundMessage(params: {
-  onMessage: (msg: WebInboundMessageInput) => Promise<void>;
+  onMessage: (msg: WebInboundCallbackMessage) => Promise<void>;
   body: string;
   id: string;
   senderE164: string;
@@ -430,7 +438,7 @@ export async function sendWebGroupInboundMessage(params: {
 }
 
 export async function sendWebDirectInboundMessage(params: {
-  onMessage: (msg: WebInboundMessageInput) => Promise<void>;
+  onMessage: (msg: WebInboundCallbackMessage) => Promise<void>;
   body: string;
   id: string;
   from: string;

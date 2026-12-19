@@ -1,12 +1,28 @@
-// Slack plugin module implements client behavior.
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { type WebClientOptions, WebClient } from "@slack/web-api";
-import { resolveSlackWebClientOptions, resolveSlackWriteClientOptions } from "./client-options.js";
+import { pruneMapToMaxSize } from "openclaw/plugin-sdk/collection-runtime";
+import type { SlackProxyDispatcher } from "./client-options.js";
+import {
+  resolveSlackLookupClientOptions,
+  resolveSlackReadClientOptions,
+  resolveSlackWebClientOptions,
+  resolveSlackWriteClientOptions,
+  SLACK_DEFAULT_RETRY_OPTIONS,
+  SLACK_WRITE_RETRY_OPTIONS,
+} from "./client-options.js";
+import { readLruMapEntry } from "./monitor/lru-map-cache.js";
 
 const SLACK_WRITE_CLIENT_CACHE_MAX = 32;
+const SLACK_STARTUP_AUTH_TIMEOUT_MS = 10_000;
+const SLACK_STARTUP_AUTH_RETRY_BUDGET_MS = 35_000;
 const slackWriteClientCache = new Map<string, WebClient>();
+const slackListenerWriteClientCache = new WeakMap<
+  WebClient,
+  { teamId: string | undefined; client: WebClient }
+>();
 
-type SlackWriteClientCacheOptions = Pick<WebClientOptions, "slackApiUrl">;
+type SlackWriteClientCacheOptions = Pick<WebClientOptions, "slackApiUrl" | "teamId">;
+type SlackFetch = NonNullable<WebClientOptions["fetch"]>;
 
 export {
   resolveSlackWebClientOptions,
@@ -15,21 +31,78 @@ export {
   SLACK_WRITE_RETRY_OPTIONS,
 } from "./client-options.js";
 
-export function createSlackWebClient(token: string, options: WebClientOptions = {}) {
-  return new WebClient(token, resolveSlackWebClientOptions(options));
+function createSlackClientFactory<Options extends WebClientOptions>(
+  resolveOptions: (
+    options?: Options,
+    dispatcher?: SlackProxyDispatcher,
+    assertDirectAdapterHandoff?: () => void,
+  ) => WebClientOptions,
+) {
+  return (token: string, options?: Options, assertDirectAdapterHandoff?: () => void) =>
+    new WebClient(token, resolveOptions(options, undefined, assertDirectAdapterHandoff));
 }
 
-export function createSlackWriteClient(token: string, options: WebClientOptions = {}) {
-  return new WebClient(token, resolveSlackWriteClientOptions(options));
+export const createSlackWebClient = createSlackClientFactory(resolveSlackWebClientOptions);
+export const createSlackLookupClient = createSlackClientFactory(resolveSlackLookupClientOptions);
+export const createSlackWriteClient = createSlackClientFactory(resolveSlackWriteClientOptions);
+
+export function createSlackReadClient(
+  token: string,
+  options: WebClientOptions = {},
+  dispatcher?: SlackProxyDispatcher,
+  assertDirectAdapterHandoff?: () => void,
+) {
+  return new WebClient(
+    token,
+    resolveSlackReadClientOptions(options, dispatcher, assertDirectAdapterHandoff),
+  );
+}
+
+function createSlackStartupAuthFetch(baseFetch: SlackFetch): SlackFetch {
+  const deadline = performance.now() + SLACK_STARTUP_AUTH_RETRY_BUDGET_MS;
+  return async (input, init) => {
+    const response = await baseFetch(input, init);
+    if (response.status !== 429) {
+      return response;
+    }
+    const retryAfter = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
+    const remainingMs = Math.max(0, deadline - performance.now());
+    if (!Number.isFinite(retryAfter) || retryAfter * 1000 <= remainingMs) {
+      return response;
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, remainingMs);
+    });
+    throw new Error("Slack startup auth retry budget exhausted after rate limit");
+  };
+}
+
+export function createSlackStartupAuthClient(token: string, options: WebClientOptions = {}) {
+  const resolvedOptions = resolveSlackWebClientOptions(options);
+  const baseFetch = resolvedOptions.fetch;
+  if (!baseFetch) {
+    throw new Error("Slack startup auth fetch is unavailable");
+  }
+  return new WebClient(token, {
+    ...resolvedOptions,
+    fetch: createSlackStartupAuthFetch(baseFetch),
+    retryConfig: {
+      ...SLACK_DEFAULT_RETRY_OPTIONS,
+      maxRetryTime: SLACK_STARTUP_AUTH_RETRY_BUDGET_MS,
+    },
+    timeout: SLACK_STARTUP_AUTH_TIMEOUT_MS,
+  });
 }
 
 export function createSlackTokenCacheKey(token: string): string {
-  return `sha256:${createHash("sha256").update(token).digest("base64url")}`;
+  return `sha256:${hash("sha256", token, "base64url")}`;
 }
 
 function slackWriteClientCacheKey(token: string, options: SlackWriteClientCacheOptions): string {
   const tokenKey = createSlackTokenCacheKey(token);
-  return options.slackApiUrl ? `${tokenKey}:api:${options.slackApiUrl}` : tokenKey;
+  const apiScope = options.slackApiUrl ? `:api:${options.slackApiUrl}` : "";
+  const teamScope = options.teamId ? `:team:${options.teamId.trim().toLowerCase()}` : "";
+  return `${tokenKey}${apiScope}${teamScope}`;
 }
 
 export function getSlackWriteClient(
@@ -38,23 +111,49 @@ export function getSlackWriteClient(
 ): WebClient {
   const resolvedOptions = resolveSlackWriteClientOptions(options);
   const tokenKey = slackWriteClientCacheKey(token, resolvedOptions);
-  const cached = slackWriteClientCache.get(tokenKey);
+  const cached = readLruMapEntry(slackWriteClientCache, tokenKey);
   if (cached) {
-    slackWriteClientCache.delete(tokenKey);
-    slackWriteClientCache.set(tokenKey, cached);
     return cached;
   }
   const client = new WebClient(token, resolvedOptions);
-  if (slackWriteClientCache.size >= SLACK_WRITE_CLIENT_CACHE_MAX) {
-    const oldestTokenKey = slackWriteClientCache.keys().next().value;
-    if (oldestTokenKey) {
-      slackWriteClientCache.delete(oldestTokenKey);
-    }
-  }
   slackWriteClientCache.set(tokenKey, client);
+  pruneMapToMaxSize(slackWriteClientCache, SLACK_WRITE_CLIENT_CACHE_MAX);
   return client;
 }
 
-export function clearSlackWriteClientCacheForTest(): void {
-  slackWriteClientCache.clear();
+export function getSlackListenerWriteClient(params: {
+  listenerClient: WebClient;
+  teamId?: string;
+  clientOptions?: WebClientOptions;
+}): WebClient | undefined {
+  const token = params.listenerClient.token?.trim();
+  const teamId = params.teamId?.trim().toUpperCase();
+  if (!token) {
+    return undefined;
+  }
+  const cached = slackListenerWriteClientCache.get(params.listenerClient);
+  if (cached) {
+    if (cached.teamId !== teamId) {
+      return undefined;
+    }
+    return cached.client;
+  }
+  const headers = Object.fromEntries(
+    Object.entries(params.clientOptions?.headers ?? {}).filter(
+      ([name]) => name.toLowerCase() !== "authorization",
+    ),
+  );
+  const client = new WebClient(
+    token,
+    resolveSlackWriteClientOptions({
+      ...params.clientOptions,
+      headers,
+      slackApiUrl: params.listenerClient.slackApiUrl,
+      teamId,
+      retryConfig: SLACK_WRITE_RETRY_OPTIONS,
+      timeout: 0,
+    }),
+  );
+  slackListenerWriteClientCache.set(params.listenerClient, { teamId, client });
+  return client;
 }

@@ -1,12 +1,16 @@
-// Channel-aware cron delivery validation for gateway-owned mutations.
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { listConfiguredMessageChannels } from "../infra/outbound/channel-selection.js";
 import {
   resolveTargetPrefixedChannel,
   validateTargetProviderPrefix,
 } from "../infra/outbound/channel-target-prefix.js";
+import { normalizeAccountId } from "../routing/account-id.js";
+import { resolveChannelAccountEntry } from "../routing/account-lookup.js";
 import { isDeliverableMessageChannel, normalizeMessageChannel } from "../utils/message-channel.js";
-import type { CronDelivery, CronJobCreate } from "./types.js";
+import { resolveFailureAlert } from "./service/failure-alerts.js";
+import { assertCanonicalCronDeliveryMode } from "./store/delivery-codec.js";
+import type { CronDelivery, CronFailureAlert, CronJobCreate, CronStoredJob } from "./types.js";
+import { normalizeHttpWebhookUrl } from "./webhook-url.js";
 
 function hasExplicitChannelConfigEntry(cfg: OpenClawConfig): boolean {
   const channels = cfg.channels;
@@ -26,13 +30,16 @@ function hasExplicitChannelConfigEntry(cfg: OpenClawConfig): boolean {
 async function assertConfiguredAnnounceChannel(params: {
   cfg: OpenClawConfig;
   channel?: string;
-  field: "delivery.channel" | "delivery.failureDestination.channel";
+  field: "delivery.channel" | "delivery.failureDestination.channel" | "failureAlert.channel";
 }) {
   if (params.channel === "last") {
     return;
   }
-  const configuredChannels = (await listConfiguredMessageChannels(params.cfg)).toSorted();
   const normalizedChannel = normalizeMessageChannel(params.channel);
+  if (!normalizedChannel && params.field === "delivery.channel") {
+    return;
+  }
+  const configuredChannels = (await listConfiguredMessageChannels(params.cfg)).toSorted();
   if (!normalizedChannel) {
     if (configuredChannels.length <= 1) {
       return;
@@ -55,6 +62,32 @@ async function assertConfiguredAnnounceChannel(params: {
   }
 }
 
+function assertEnabledAnnounceAccount(params: {
+  cfg: OpenClawConfig;
+  channel?: string;
+  accountId?: string;
+  field: "delivery.accountId";
+}) {
+  if (!params.accountId || !params.channel || params.channel === "last") {
+    return;
+  }
+  const channel = normalizeMessageChannel(params.channel) ?? params.channel;
+  const channelConfig = (params.cfg.channels as Record<string, unknown> | undefined)?.[channel];
+  if (!channelConfig || typeof channelConfig !== "object" || Array.isArray(channelConfig)) {
+    return;
+  }
+  const accounts = (channelConfig as { accounts?: Record<string, { enabled?: unknown }> }).accounts;
+  if (
+    resolveChannelAccountEntry(accounts, params.accountId, channel, normalizeAccountId)?.enabled !==
+    false
+  ) {
+    return;
+  }
+  throw new Error(
+    `${params.field}: account "${params.accountId}" is disabled for channel ${channel}`,
+  );
+}
+
 function resolveAnnounceValidationChannel(params: {
   channel?: string;
   to?: string;
@@ -67,7 +100,7 @@ function resolveAnnounceValidationChannel(params: {
 function assertCompatibleAnnounceTarget(params: {
   channel?: string;
   to?: string;
-  field: "delivery.channel" | "delivery.failureDestination.channel";
+  field: "delivery.channel" | "delivery.failureDestination.channel" | "failureAlert.channel";
 }) {
   if (!params.channel || params.channel === "last") {
     return;
@@ -82,7 +115,8 @@ export async function assertValidCronAnnounceDelivery(params: {
   cfg: OpenClawConfig;
   delivery?: CronDelivery;
 }) {
-  if (params.delivery && (params.delivery.mode ?? "announce") === "announce") {
+  assertCanonicalCronDeliveryMode(params.delivery);
+  if (params.delivery?.mode === "announce") {
     assertCompatibleAnnounceTarget({
       channel: params.delivery.channel,
       to: params.delivery.to,
@@ -92,6 +126,12 @@ export async function assertValidCronAnnounceDelivery(params: {
       cfg: params.cfg,
       channel: resolveAnnounceValidationChannel(params.delivery),
       field: "delivery.channel",
+    });
+    assertEnabledAnnounceAccount({
+      cfg: params.cfg,
+      channel: resolveAnnounceValidationChannel(params.delivery),
+      accountId: params.delivery.accountId,
+      field: "delivery.accountId",
     });
   }
 
@@ -118,6 +158,59 @@ export async function assertValidCronAnnounceDelivery(params: {
   }
 }
 
-export async function assertValidCronCreateDelivery(cfg: OpenClawConfig, job: CronJobCreate) {
+export async function assertValidCronFailureAlert(params: {
+  cfg: OpenClawConfig;
+  failureAlert?: CronFailureAlert | false;
+  previousWebhookTo?: string;
+  delivery?: CronDelivery;
+  owner?: Pick<CronJobCreate, "agentId" | "sessionKey" | "sessionTarget"> &
+    Partial<Pick<CronStoredJob, "createdActor">>;
+  defaultAgentId?: string;
+}) {
+  const failureAlert = resolveFailureAlert(
+    { deps: { cronConfig: params.cfg.cron, defaultAgentId: params.defaultAgentId } },
+    {
+      agentId: params.owner?.agentId,
+      sessionKey: params.owner?.sessionKey,
+      sessionTarget: params.owner?.sessionTarget,
+      createdActor: params.owner?.createdActor,
+      delivery: params.delivery,
+      failureAlert: params.failureAlert,
+    },
+  );
+  if (!failureAlert) {
+    return;
+  }
+  if (failureAlert.mode === "webhook") {
+    const to = params.failureAlert ? params.failureAlert.to : undefined;
+    if (to !== undefined && to !== params.previousWebhookTo && !normalizeHttpWebhookUrl(to)) {
+      throw new TypeError("failureAlert.to must be a valid HTTP or HTTPS URL for webhook alerts");
+    }
+    return;
+  }
+  assertCompatibleAnnounceTarget({
+    channel: failureAlert.channel,
+    to: failureAlert.to,
+    field: "failureAlert.channel",
+  });
+  await assertConfiguredAnnounceChannel({
+    cfg: params.cfg,
+    channel: failureAlert.channel,
+    field: "failureAlert.channel",
+  });
+}
+
+export async function assertValidCronCreateDelivery(
+  cfg: OpenClawConfig,
+  job: CronJobCreate & Partial<Pick<CronStoredJob, "createdActor">>,
+  defaultAgentId?: string,
+) {
   await assertValidCronAnnounceDelivery({ cfg, delivery: job.delivery });
+  await assertValidCronFailureAlert({
+    cfg,
+    failureAlert: job.failureAlert,
+    delivery: job.delivery,
+    owner: job,
+    defaultAgentId,
+  });
 }

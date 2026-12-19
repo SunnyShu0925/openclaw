@@ -1,56 +1,262 @@
-/**
- * Manages transient transcripts used for internal session side effects.
- */
-import { promises as fs } from "node:fs";
-import path from "node:path";
-import { resolveStateDir } from "../config/paths.js";
+import { resolveInternalSessionEffectsIdentity } from "../config/sessions/internal-session-key.js";
+import {
+  applySessionEntryLifecycleMutation,
+  createSessionEntryWithTranscript,
+  deleteSessionEntryLifecycle,
+  forkSessionFromParentTranscript,
+  type SessionEntryCreateWithTranscriptOptions,
+} from "../config/sessions/session-accessor.js";
+import { withSessionActorStorage } from "../config/sessions/session-actor-storage-acquisition.js";
+import {
+  captureSessionActorStorageOwner,
+  readCapturedSessionActorEntry,
+} from "../config/sessions/session-actor-storage-binding.js";
+import { buildSessionCreationStamp } from "../config/sessions/session-entry-provenance.js";
+import { captureSessionEntryReadScope } from "../config/sessions/session-entry-read-request.js";
+import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
+import type { InternalSessionEntry } from "../config/sessions/types.js";
+import { isIncognitoSessionKey } from "../shared/incognito-session-key.js";
+import { isIncognitoOpenClawAgentSqlitePath } from "../state/openclaw-agent-db.js";
+import type { AgentRunSessionTarget } from "./run-session-target.types.js";
 
-/** Resolves the private transcript path for an internal session-effect run. */
-export function resolveInternalSessionEffectsTranscriptPath(runId: string): string {
-  const safeRunId = runId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "run";
-  return path.join(resolveStateDir(), "internal-agent-runs", `${safeRunId}.jsonl`);
-}
+export type InternalSessionEffectsTarget = InternalSessionEffectsSource & {
+  sessionEntry: InternalSessionEntry;
+  sessionFile: string;
+};
 
-/** Copies or creates a private transcript for internal session-effect recovery. */
-export async function prepareInternalSessionEffectsTranscript(params: {
-  sessionFile?: string;
+type InternalSessionEffectsSource = Required<
+  Pick<AgentRunSessionTarget, "agentId" | "sessionId" | "sessionKey" | "storePath">
+>;
+
+function resolveInternalSessionEffectsTarget(params: {
+  agentId: string;
   runId: string;
-}): Promise<string> {
-  // Callers must persist this path in an owning lifecycle record and invoke
-  // removeInternalSessionEffectsTranscript once the recovered output is no longer needed.
-  const sessionFile = resolveInternalSessionEffectsTranscriptPath(params.runId);
-  await fs.mkdir(path.dirname(sessionFile), { recursive: true, mode: 0o700 });
-  if (!params.sessionFile) {
-    await fs.writeFile(sessionFile, "", { mode: 0o600 });
-    await fs.chmod(sessionFile, 0o600);
-    return sessionFile;
-  }
-  try {
-    const contents = await fs.readFile(params.sessionFile);
-    await fs.writeFile(sessionFile, contents, { mode: 0o600 });
-    await fs.chmod(sessionFile, 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw error;
-    }
-    await fs.writeFile(sessionFile, "", { mode: 0o600 });
-    await fs.chmod(sessionFile, 0o600);
-  }
-  return sessionFile;
+  storePath: string;
+}): InternalSessionEffectsSource {
+  const incognito =
+    Boolean(captureSessionActorStorageOwner(params, { assertCurrent() {}, authorize() {} })) ||
+    isIncognitoOpenClawAgentSqlitePath(params.storePath, { agentId: params.agentId });
+  return {
+    agentId: params.agentId,
+    storePath: params.storePath,
+    ...resolveInternalSessionEffectsIdentity({
+      agentId: params.agentId,
+      runId: params.runId,
+      ...(incognito ? { incognito: true } : {}),
+    }),
+  };
 }
 
-/** Removes an internal session-effect transcript if it is inside the owned dir. */
-export async function removeInternalSessionEffectsTranscript(
-  sessionFile: string | undefined,
+function toInternalSessionEffectsTarget(
+  scope: InternalSessionEffectsSource,
+  entry: InternalSessionEntry,
+): InternalSessionEffectsTarget {
+  return {
+    agentId: scope.agentId,
+    sessionId: entry.sessionId,
+    sessionKey: scope.sessionKey,
+    storePath: scope.storePath,
+    sessionEntry: entry,
+    sessionFile: scope.sessionKey,
+  };
+}
+
+export async function prepareInternalSessionEffectsSession(params: {
+  agentId: string;
+  cwd?: string;
+  runId: string;
+  source?: InternalSessionEffectsSource;
+  commitGuard?: () => void;
+  followRegistration?: SessionEntryCreateWithTranscriptOptions["followRegistration"];
+  storePath: string;
+}): Promise<InternalSessionEffectsTarget> {
+  params.commitGuard?.();
+  const target = resolveInternalSessionEffectsTarget(params);
+  const { env } = captureSessionEntryReadScope(target);
+  const scope = { ...target, env };
+  const authority = {
+    assertCurrent() {
+      params.commitGuard?.();
+    },
+    authorize() {},
+  };
+  const memory = captureSessionActorStorageOwner(scope, authority);
+  const prepare = async () => {
+    const existing = memory
+      ? readCapturedSessionActorEntry(memory, scope.sessionKey)
+      : await readSessionEntryReadOnlyInWorker(scope, params.commitGuard);
+    params.commitGuard?.();
+    if (existing?.sessionId === scope.sessionId) {
+      return toInternalSessionEffectsTarget(scope, existing);
+    }
+
+    if (params.source) {
+      await forkSessionFromParentTranscript({
+        agentId: params.source.agentId,
+        parentEntry: { sessionId: params.source.sessionId, updatedAt: Date.now() },
+        parentSessionKey: params.source.sessionKey,
+        sessionKey: scope.sessionKey,
+        storePath: params.source.storePath,
+        targetSessionId: scope.sessionId,
+        targetStorePath: params.storePath,
+        commitGuard: params.commitGuard,
+      });
+    }
+    const now = Date.now();
+    const created = await createSessionEntryWithTranscript(
+      scope,
+      () => ({
+        ok: true,
+        entry: {
+          ...buildSessionCreationStamp({ via: "internal", actor: { type: "system" } }),
+          delivery: { kind: "internal" },
+          sessionId: scope.sessionId,
+          ...(isIncognitoSessionKey(scope.sessionKey) ? { incognito: true as const } : {}),
+          sessionStartedAt: now,
+          updatedAt: now,
+        },
+      }),
+      {
+        cwd: params.cwd,
+        commitGuard: params.commitGuard,
+        followRegistration: params.followRegistration,
+      },
+    );
+    if (!created.ok) {
+      throw new Error(`Failed to create internal session for run ${params.runId}`);
+    }
+    return toInternalSessionEffectsTarget(scope, created.entry);
+  };
+  if (!memory) {
+    return prepare();
+  }
+  const result = await withSessionActorStorage(
+    scope,
+    {
+      authority,
+      lifetime: {
+        assertCurrent: () => authority.assertCurrent(),
+        assertReadable: () => authority.assertCurrent(),
+      },
+      create: true,
+    },
+    prepare,
+  );
+  if (!result) {
+    throw new Error("Internal memory session could not be acquired");
+  }
+  return result;
+}
+
+export function createInternalSessionEffectsCleanup(params: {
+  enabled: boolean;
+  agentId: string;
+  runId: string;
+  storePath?: string;
+  onError: (error: unknown) => void;
+}) {
+  const targets = params.enabled ? new Map<string, AgentRunSessionTarget>() : undefined;
+  const source =
+    params.enabled && params.storePath
+      ? captureSessionActorStorageOwner(params, { assertCurrent() {}, authorize() {} })
+      : undefined;
+  const track = (target: AgentRunSessionTarget | undefined) => {
+    if (!targets || !target?.sessionKey || !target.storePath) {
+      return;
+    }
+    targets.set(`${target.storePath}\n${target.sessionKey}`, target);
+  };
+  if (targets && params.storePath) {
+    track(
+      resolveInternalSessionEffectsTarget({
+        agentId: params.agentId,
+        runId: params.runId,
+        storePath: params.storePath,
+      }),
+    );
+  }
+  const cleanup = async () => {
+    if (!targets) {
+      return;
+    }
+    for (const target of targets.values()) {
+      try {
+        await removeInternalSessionEffectsSession(target);
+      } catch (error) {
+        params.onError(error);
+      }
+    }
+  };
+  return {
+    track,
+    cleanup: async () => {
+      if (source && !source.owner && !source.binding) {
+        return;
+      }
+      source?.owner?.assertCurrent();
+      await cleanup();
+    },
+  };
+}
+
+export async function removeInternalSessionEffectsSession(
+  target: AgentRunSessionTarget | undefined,
+  expectedOwner?: Pick<InternalSessionEntry, "lifecycleRevision" | "activeWriterRunId">,
 ): Promise<void> {
-  const dir = path.join(resolveStateDir(), "internal-agent-runs");
-  const resolved = sessionFile ? path.resolve(sessionFile) : "";
-  if (!resolved || path.dirname(resolved) !== path.resolve(dir)) {
+  if (!target?.sessionKey || !target.storePath) {
     return;
   }
-  try {
-    await fs.rm(resolved, { force: true });
-  } catch {
-    // Best-effort privacy/disk cleanup; run cleanup must not fail on temp-file races.
+  const source = captureSessionActorStorageOwner(target, { assertCurrent() {}, authorize() {} });
+  const { env } = captureSessionEntryReadScope({ ...target, sessionKey: target.sessionKey });
+  const scope = {
+    ...(target.agentId ? { agentId: target.agentId } : {}),
+    storePath: target.storePath,
+    env,
+  };
+  const expectedEntry = expectedOwner
+    ? source
+      ? readCapturedSessionActorEntry(source, target.sessionKey)
+      : await readSessionEntryReadOnlyInWorker({ ...scope, sessionKey: target.sessionKey })
+    : undefined;
+  if (
+    expectedOwner &&
+    (!expectedEntry ||
+      expectedEntry.sessionId !== target.sessionId ||
+      expectedEntry.lifecycleRevision !== expectedOwner.lifecycleRevision ||
+      expectedEntry.activeWriterRunId !== expectedOwner.activeWriterRunId)
+  ) {
+    return;
   }
+  if (source) {
+    const sessionKey = target.sessionKey;
+    await withSessionActorStorage(
+      { ...scope, sessionKey },
+      {
+        authority: source.authority,
+        lifetime: { assertCurrent() {}, assertReadable() {} },
+      },
+      () =>
+        deleteSessionEntryLifecycle({
+          ...scope,
+          target: { canonicalKey: sessionKey, storeKeys: [sessionKey] },
+          archiveTranscript: false,
+          deleteTranscriptWithoutArchive: true,
+          expectedSessionId: target.sessionId,
+          expectedEntry,
+        }),
+    );
+    return;
+  }
+  await applySessionEntryLifecycleMutation({
+    ...scope,
+    removals: [
+      {
+        sessionKey: target.sessionKey,
+        ...(target.sessionId ? { expectedSessionId: target.sessionId } : {}),
+        ...(expectedEntry ? { expectedEntry } : {}),
+        archiveRemovedTranscript: false,
+      },
+    ],
+    skipMaintenance: true,
+  });
 }

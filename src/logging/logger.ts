@@ -1,53 +1,48 @@
-// Logger implementation writes structured log output with redaction and transports.
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isPathInside } from "@openclaw/fs-safe/path";
+import { asOptionalRecord, isRecord } from "@openclaw/normalization-core/record-coerce";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { Logger as TsLogger } from "tslog";
 import type { OpenClawConfig } from "../config/types.js";
+import { hasInternalDiagnosticEventInterest } from "../infra/diagnostic-event-listener-presence.js";
 import {
+  areDiagnosticsEnabledForProcess,
   emitDiagnosticEvent,
   emitDiagnosticEventWithTrustedTraceContext,
 } from "../infra/diagnostic-events.js";
 import {
   getActiveDiagnosticTraceContext,
-  isValidDiagnosticSpanId,
-  isValidDiagnosticTraceFlags,
-  isValidDiagnosticTraceId,
+  normalizeDiagnosticTraceContext,
   type DiagnosticTraceContext,
 } from "../infra/diagnostic-trace-context.js";
 import { expandHomePrefix } from "../infra/home-dir.js";
+import { resolveIdentityPathViaExistingAncestorSync } from "../infra/path-existence.js";
 import { isBlockedObjectKey } from "../infra/prototype-keys.js";
-import { appendRegularFileSync } from "../infra/regular-file.js";
-import {
-  POSIX_OPENCLAW_TMP_DIR,
-  resolvePreferredOpenClawTmpDir,
-} from "../infra/tmp-openclaw-dir.js";
-import { readLoggingConfig, shouldSkipMutatingLoggingConfigRead } from "./config.js";
+import { DEFAULT_POSIX_TMP_ROOT } from "../infra/tmp-openclaw-dir.js";
+import { readParsedField } from "../utils/string-readers.js";
+import { invalidateLoggingConfigCache, readLoggingConfig } from "./config.js";
 import { resolveEnvLogLevelOverride } from "./env-log-level.js";
-import { type LogLevel, levelToMinLevel, normalizeLogLevel } from "./levels.js";
+import { type LogLevel, isLogLevelEnabled, levelToMinLevel, normalizeLogLevel } from "./levels.js";
+import {
+  isLegacyRollingLogFilePath,
+  resolveRollingLogFilePathForDate,
+  resolveDefaultRollingLogFileName,
+} from "./log-file-path.js";
 import { canUseNodeFs, formatLocalDate, LOG_PREFIX, LOG_SUFFIX } from "./log-file-shared.js";
+import { serializeFileLogRecord, type FileLogMessagePart } from "./logger-file-message.js";
+import { fileLogTransport } from "./logger-file-transport.js";
 import { redactSecrets, redactSensitiveText } from "./redact.js";
-import { loggingState } from "./state.js";
+import { APPLIED_LOGGING_CONFIG_UNOWNED, isFileLoggingSuppressed, loggingState } from "./state.js";
 import { formatTimestamp } from "./timestamps.js";
 import type { LoggerSettings } from "./types.js";
 export type { LoggerSettings } from "./types.js";
 
-function resolveDefaultLogDir(): string {
-  return canUseNodeFs() ? resolvePreferredOpenClawTmpDir() : POSIX_OPENCLAW_TMP_DIR;
-}
+const DEFAULT_LOG_DIR = DEFAULT_POSIX_TMP_ROOT;
+const DEFAULT_LOG_FILE = `${DEFAULT_LOG_DIR}/openclaw.log`;
 
-function resolveDefaultLogFile(defaultLogDir: string): string {
-  return canUseNodeFs()
-    ? path.join(defaultLogDir, "openclaw.log")
-    : `${POSIX_OPENCLAW_TMP_DIR}/openclaw.log`;
-}
-
-export const DEFAULT_LOG_DIR = resolveDefaultLogDir();
-export const DEFAULT_LOG_FILE = resolveDefaultLogFile(DEFAULT_LOG_DIR); // legacy single-file path
-
-const MAX_LOG_AGE_MS = 24 * 60 * 60 * 1000; // 24h
-const DEFAULT_MAX_LOG_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
-const MAX_ROTATED_LOG_FILES = 5;
+const DEFAULT_MAX_LOG_FILE_BYTES = 100 * 1024 * 1024;
+let cachedHostname: string | null = null;
 
 type LogObj = { date?: Date } & Record<string, unknown>;
 
@@ -56,48 +51,45 @@ type ResolvedSettings = {
   file: string;
   maxFileBytes: number;
 };
-export type LoggerResolvedSettings = ResolvedSettings;
-type TsLogRecord = Record<string, unknown>;
-type LoggerConfigLoader = () => OpenClawConfig["logging"] | undefined;
-type HostnameResolver = () => string;
-
-type DiagnosticLogCode = {
-  line?: number;
-  functionName?: string;
+type ResolvedRuntimeSettings = ResolvedSettings & {
+  rolling: boolean;
+  fileRetired?: boolean;
+  defaultRoot?: boolean;
+  target?: ReturnType<typeof fileLogTransport.prepareTarget>;
 };
+export type LoggerResolvedSettings = Omit<ResolvedSettings, "file"> & { file?: string };
+type TsLogRecord = Record<string, unknown>;
 
 const MAX_DIAGNOSTIC_LOG_BINDINGS_JSON_CHARS = 8 * 1024;
 const MAX_DIAGNOSTIC_LOG_MESSAGE_CHARS = 4 * 1024;
 
-const loadLoggerConfigDefault: LoggerConfigLoader = () => readLoggingConfig();
-let loadLoggerConfig: LoggerConfigLoader = loadLoggerConfigDefault;
-
-export function setLoggerConfigLoaderForTests(loader?: LoggerConfigLoader): void {
-  loadLoggerConfig = loader ?? loadLoggerConfigDefault;
+function invalidateLoggerSettings(): void {
   loggingState.cachedLogger = null;
   loggingState.cachedSettings = null;
+  loggingState.cachedConsoleSettings = null;
 }
+
+export function applyLoggingConfig(config: OpenClawConfig["logging"] | undefined): void {
+  initializeLoggerSourceMapPolicy();
+  loggingState.appliedConfig = config;
+  invalidateLoggingConfigCache();
+  invalidateLoggerSettings();
+}
+
 const MAX_DIAGNOSTIC_LOG_ATTRIBUTE_COUNT = 32;
 const MAX_DIAGNOSTIC_LOG_ATTRIBUTE_VALUE_CHARS = 2 * 1024;
 const MAX_DIAGNOSTIC_LOG_NAME_CHARS = 120;
-const MAX_FILE_LOG_MESSAGE_CHARS = 4 * 1024;
 const MAX_FILE_LOG_CONTEXT_VALUE_CHARS = 512;
 const DIAGNOSTIC_LOG_ATTRIBUTE_KEY_RE = /^[A-Za-z0-9_.:-]{1,64}$/u;
-const defaultHostnameResolver: HostnameResolver = () => os.hostname();
-let hostnameResolver: HostnameResolver = defaultHostnameResolver;
-let cachedHostname: string | null = null;
 
 type DiagnosticLogAttributes = Record<string, string | number | boolean>;
 
-function clampDiagnosticLogText(value: string, maxChars: number): string {
-  return value.length > maxChars ? `${value.slice(0, maxChars)}...(truncated)` : value;
+function clampLogText(value: string, maxChars: number): string {
+  return value.length > maxChars ? `${truncateUtf16Safe(value, maxChars)}...(truncated)` : value;
 }
 
 function sanitizeDiagnosticLogText(value: string, maxChars: number): string {
-  return clampDiagnosticLogText(
-    redactSensitiveText(clampDiagnosticLogText(value, maxChars)),
-    maxChars,
-  );
+  return clampLogText(redactSensitiveText(clampLogText(value, maxChars)), maxChars);
 }
 
 function normalizeDiagnosticLogName(value: string | undefined): string | undefined {
@@ -127,23 +119,16 @@ function assignDiagnosticLogAttribute(
   if (!DIAGNOSTIC_LOG_ATTRIBUTE_KEY_RE.test(normalizedKey)) {
     return;
   }
+  let attribute: string | number | boolean;
   if (typeof value === "string") {
-    attributes[normalizedKey] = sanitizeDiagnosticLogText(
-      value,
-      MAX_DIAGNOSTIC_LOG_ATTRIBUTE_VALUE_CHARS,
-    );
-    state.count += 1;
+    attribute = sanitizeDiagnosticLogText(value, MAX_DIAGNOSTIC_LOG_ATTRIBUTE_VALUE_CHARS);
+  } else if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+    attribute = value;
+  } else {
     return;
   }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    attributes[normalizedKey] = value;
-    state.count += 1;
-    return;
-  }
-  if (typeof value === "boolean") {
-    attributes[normalizedKey] = value;
-    state.count += 1;
-  }
+  attributes[normalizedKey] = attribute;
+  state.count += 1;
 }
 
 function addDiagnosticLogAttributesFrom(
@@ -166,69 +151,32 @@ function addDiagnosticLogAttributesFrom(
 }
 
 function isPlainLogRecordObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+  if (!isRecord(value)) {
     return false;
   }
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
 
-function normalizeTraceContext(value: unknown): DiagnosticTraceContext | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const candidate = value as Partial<DiagnosticTraceContext>;
-  if (!isValidDiagnosticTraceId(candidate.traceId)) {
-    return undefined;
-  }
-  if (candidate.spanId !== undefined && !isValidDiagnosticSpanId(candidate.spanId)) {
-    return undefined;
-  }
-  if (candidate.parentSpanId !== undefined && !isValidDiagnosticSpanId(candidate.parentSpanId)) {
-    return undefined;
-  }
-  if (candidate.traceFlags !== undefined && !isValidDiagnosticTraceFlags(candidate.traceFlags)) {
-    return undefined;
-  }
-  return {
-    traceId: candidate.traceId,
-    ...(candidate.spanId ? { spanId: candidate.spanId } : {}),
-    ...(candidate.parentSpanId ? { parentSpanId: candidate.parentSpanId } : {}),
-    ...(candidate.traceFlags ? { traceFlags: candidate.traceFlags } : {}),
-  };
-}
-
 function extractTraceContext(value: unknown): DiagnosticTraceContext | undefined {
-  const direct = normalizeTraceContext(value);
-  if (direct) {
-    return direct;
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  return normalizeTraceContext((value as { trace?: unknown }).trace);
+  return (
+    normalizeDiagnosticTraceContext(value) ??
+    normalizeDiagnosticTraceContext(asOptionalRecord(value)?.trace)
+  );
 }
 
-function getSortedNumericLogArgs(logObj: TsLogRecord): unknown[] {
+function getSortedNumericLogEntries(logObj: TsLogRecord): Array<[string, unknown]> {
   return Object.entries(logObj)
     .filter(([key]) => /^\d+$/.test(key))
-    .toSorted((a, b) => Number(a[0]) - Number(b[0]))
-    .map(([, value]) => value);
-}
-
-function clampFileLogText(value: string, maxChars: number): string {
-  return value.length > maxChars ? `${value.slice(0, maxChars)}...(truncated)` : value;
+    .toSorted((a, b) => Number(a[0]) - Number(b[0]));
 }
 
 function normalizeFileLogContextValue(value: unknown): string | undefined {
   if (typeof value === "string") {
     const normalized = value.trim();
-    return normalized ? clampFileLogText(normalized, MAX_FILE_LOG_CONTEXT_VALUE_CHARS) : undefined;
+    return normalized ? clampLogText(normalized, MAX_FILE_LOG_CONTEXT_VALUE_CHARS) : undefined;
   }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return String(value);
-  }
-  if (typeof value === "boolean") {
+  if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
     return String(value);
   }
   return undefined;
@@ -239,57 +187,19 @@ function readFirstContextString(
   keys: readonly string[],
 ): string | undefined {
   for (const source of sources) {
-    if (!source) {
-      continue;
-    }
-    for (const key of keys) {
-      const value = normalizeFileLogContextValue(source[key]);
-      if (value) {
-        return value;
-      }
+    const value = source ? readParsedField(source, keys, normalizeFileLogContextValue) : undefined;
+    if (value) {
+      return value;
     }
   }
   return undefined;
-}
-
-function stringifyFileLogMessagePart(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    return value;
-  }
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
-    return String(value);
-  }
-  if (value instanceof Error) {
-    return value.message || value.name;
-  }
-  if (isPlainLogRecordObject(value) && typeof value.message === "string") {
-    return value.message;
-  }
-  if (value === null || value === undefined) {
-    return undefined;
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return undefined;
-  }
-}
-
-function buildFileLogMessage(numericArgs: readonly unknown[]): string | undefined {
-  const parts = numericArgs
-    .map(stringifyFileLogMessagePart)
-    .filter((part): part is string => Boolean(part && part.trim()));
-  if (parts.length === 0) {
-    return undefined;
-  }
-  return clampFileLogText(parts.join(" "), MAX_FILE_LOG_MESSAGE_CHARS);
 }
 
 function resolveLogHostname(): string {
   if (cachedHostname) {
     return cachedHostname;
   }
-  const hostname = hostnameResolver().trim();
+  const hostname = os.hostname().trim();
   if (!hostname) {
     return "unknown";
   }
@@ -298,10 +208,7 @@ function resolveLogHostname(): string {
 }
 
 function withResolvedLogMetaHostname(meta: unknown, hostname: string): unknown {
-  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
-    return meta;
-  }
-  return { ...(meta as Record<string, unknown>), hostname };
+  return isRecord(meta) ? { ...meta, hostname } : meta;
 }
 
 function extractLogBindingPrefix(numericArgs: unknown[]): {
@@ -314,44 +221,27 @@ function extractLogBindingPrefix(numericArgs: unknown[]): {
     numericArgs[0].trim().startsWith("{")
   ) {
     try {
-      const parsed = JSON.parse(numericArgs[0]);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const parsed: unknown = JSON.parse(numericArgs[0]);
+      if (isRecord(parsed)) {
         return {
-          bindings: parsed as Record<string, unknown>,
+          bindings: parsed,
           args: numericArgs.slice(1),
         };
       }
-    } catch {
-      // ignore malformed json bindings
-    }
+    } catch {}
   }
   return { args: numericArgs };
-}
-
-function findLogTraceContext(
-  bindings: Record<string, unknown> | undefined,
-  numericArgs: readonly unknown[],
-): DiagnosticTraceContext | undefined {
-  const fromBindings = extractTraceContext(bindings);
-  if (fromBindings) {
-    return fromBindings;
-  }
-  for (const arg of numericArgs) {
-    const fromArg = extractTraceContext(arg);
-    if (fromArg) {
-      return fromArg;
-    }
-  }
-  return undefined;
 }
 
 function resolveLogTraceContext(
   bindings: Record<string, unknown> | undefined,
   numericArgs: readonly unknown[],
 ): { trace?: DiagnosticTraceContext; trustedTraceContext: boolean } {
-  const explicitTrace = findLogTraceContext(bindings, numericArgs);
-  if (explicitTrace) {
-    return { trace: explicitTrace, trustedTraceContext: false };
+  for (const value of [bindings, ...numericArgs]) {
+    const trace = extractTraceContext(value);
+    if (trace) {
+      return { trace, trustedTraceContext: false };
+    }
   }
   const activeTrace = getActiveDiagnosticTraceContext();
   return activeTrace
@@ -359,36 +249,42 @@ function resolveLogTraceContext(
     : { trustedTraceContext: false };
 }
 
-function buildTraceFileLogFields(logObj: TsLogRecord): Record<string, string> | undefined {
-  const { bindings, args } = extractLogBindingPrefix(getSortedNumericLogArgs(logObj));
+function prepareFileLogRecord(logObj: TsLogRecord): {
+  fields: Record<string, string> & { hostname: string };
+  messageParts: FileLogMessagePart[];
+} {
+  const entries = getSortedNumericLogEntries(logObj);
+  const { bindings, args } = extractLogBindingPrefix(entries.map(([, value]) => value));
   const { trace } = resolveLogTraceContext(bindings, args);
-  if (!trace) {
-    return undefined;
-  }
-  return {
-    traceId: trace.traceId,
-    ...(trace.spanId ? { spanId: trace.spanId } : {}),
-    ...(trace.parentSpanId ? { parentSpanId: trace.parentSpanId } : {}),
-    ...(trace.traceFlags ? { traceFlags: trace.traceFlags } : {}),
-  };
-}
-
-function buildStructuredFileLogFields(logObj: TsLogRecord): Record<string, string> {
-  const { bindings, args } = extractLogBindingPrefix(getSortedNumericLogArgs(logObj));
   const structuredArg = isPlainLogRecordObject(args[0]) ? args[0] : undefined;
   const sources = [structuredArg, bindings, logObj];
-  const messageArgs =
-    structuredArg && typeof structuredArg.message !== "string" ? args.slice(1) : args;
-  const message = buildFileLogMessage(messageArgs);
+  const metadataCount = structuredArg && typeof structuredArg.message !== "string" ? 1 : 0;
+  const messageParts = entries
+    .slice(entries.length - args.length + metadataCount)
+    .map(([key, value]) => {
+      const json =
+        value != null &&
+        !["string", "number", "boolean", "bigint"].includes(typeof value) &&
+        !(value instanceof Error) &&
+        !(isPlainLogRecordObject(value) && typeof value.message === "string");
+      const part: FileLogMessagePart = { key, json };
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        part.primitiveText = String(value);
+      }
+      return part;
+    });
   const agentId = readFirstContextString(sources, ["agent_id", "agentId"]);
   const sessionId = readFirstContextString(sources, ["session_id", "sessionId", "sessionKey"]);
   const channel = readFirstContextString(sources, ["channel", "messageProvider"]);
   return {
-    hostname: resolveLogHostname(),
-    ...(message ? { message } : {}),
-    ...(agentId ? { agent_id: agentId } : {}),
-    ...(sessionId ? { session_id: sessionId } : {}),
-    ...(channel ? { channel } : {}),
+    fields: {
+      hostname: resolveLogHostname(),
+      ...(agentId ? { agent_id: agentId } : {}),
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(channel ? { channel } : {}),
+      ...trace,
+    },
+    messageParts,
   };
 }
 
@@ -408,7 +304,9 @@ function buildDiagnosticLogRecord(logObj: TsLogRecord) {
         };
       }
     | undefined;
-  const { bindings, args: numericArgs } = extractLogBindingPrefix(getSortedNumericLogArgs(logObj));
+  const { bindings, args: numericArgs } = extractLogBindingPrefix(
+    getSortedNumericLogEntries(logObj).map(([, value]) => value),
+  );
 
   const { trace, trustedTraceContext } = resolveLogTraceContext(bindings, numericArgs);
   const structuredArg = numericArgs[0];
@@ -439,7 +337,10 @@ function buildDiagnosticLogRecord(logObj: TsLogRecord) {
   addDiagnosticLogAttributesFrom(attributes, attributeState, bindings);
   addDiagnosticLogAttributesFrom(attributes, attributeState, structuredBindings);
 
-  const code: DiagnosticLogCode = {};
+  const code: {
+    line?: number;
+    functionName?: string;
+  } = {};
   if (meta?.path?.fileLine) {
     const line = Number(meta.path.fileLine);
     if (Number.isFinite(line)) {
@@ -470,25 +371,21 @@ function buildDiagnosticLogRecord(logObj: TsLogRecord) {
   };
 }
 
-function isLogRedactionDisabled(): boolean {
-  return readLoggingConfig()?.redactSensitive === "off";
-}
-
-function redactLogRecordForTransport<T extends LogObj>(record: T): T {
-  return isLogRedactionDisabled() ? record : redactSecrets(record);
-}
-
 function attachDiagnosticEventTransport(logger: TsLogger<LogObj>): void {
-  logger.attachTransport((logObj: LogObj) => {
-    try {
-      const record = buildDiagnosticLogRecord(redactLogRecordForTransport(logObj) as TsLogRecord);
-      const emit = record.trustedTraceContext
-        ? emitDiagnosticEventWithTrustedTraceContext
-        : emitDiagnosticEvent;
-      emit(record.event);
-    } catch {
-      // never block on logging failures
-    }
+  logger.attachTransport({
+    format: () => "",
+    write: (logObj: LogObj) => {
+      if (!areDiagnosticsEnabledForProcess() || !hasInternalDiagnosticEventInterest("log.record")) {
+        return;
+      }
+      try {
+        const record = buildDiagnosticLogRecord(redactSecrets(logObj) as TsLogRecord);
+        const emit = record.trustedTraceContext
+          ? emitDiagnosticEventWithTrustedTraceContext
+          : emitDiagnosticEvent;
+        emit(record.event);
+      } catch {}
+    },
   });
 }
 
@@ -510,128 +407,154 @@ function resolveDefaultActiveLogFile(): string {
       `${LOG_PREFIX}-vitest-${process.pid}-${formatLocalDate(new Date())}${LOG_SUFFIX}`,
     );
   }
-  return defaultRollingPathForToday();
+  return resolveDefaultRollingLogFileName();
 }
 
-function resolveSettings(): ResolvedSettings {
+function resolveSettings(): ResolvedRuntimeSettings {
   if (!canUseNodeFs()) {
     return {
       level: "silent",
       file: DEFAULT_LOG_FILE,
       maxFileBytes: DEFAULT_MAX_LOG_FILE_BYTES,
+      rolling: false,
     };
   }
 
   const envLevel = resolveEnvLogLevelOverride();
-  // Test runs default file logs to silent. Skip config reads and fallback load in the
-  // common case to avoid pulling heavy config/schema stacks on startup.
   if (canUseSilentVitestFileLogFastPath(envLevel)) {
     return {
       level: "silent",
-      file: defaultRollingPathForToday(),
+      file: resolveDefaultRollingLogFileName(),
       maxFileBytes: DEFAULT_MAX_LOG_FILE_BYTES,
+      rolling: true,
+      defaultRoot: true,
     };
   }
 
-  const cfg: OpenClawConfig["logging"] | undefined =
-    (loggingState.overrideSettings as LoggerSettings | null) ?? loadLoggerConfig();
+  const cfg: OpenClawConfig["logging"] | LoggerSettings | undefined =
+    (loggingState.overrideSettings as LoggerSettings | null) ?? readLoggingConfig();
   const defaultLevel =
     process.env.VITEST === "true" && process.env.OPENCLAW_TEST_FILE_LOG !== "1" ? "silent" : "info";
   const fromConfig = normalizeLogLevel(cfg?.level, defaultLevel);
   const level = envLevel ?? fromConfig;
-  const file = cfg?.file ?? resolveDefaultActiveLogFile();
+  const rolling = cfg?.file ? isLegacyRollingLogFilePath(cfg.file) : true;
+  const file = resolveActiveLogFileWithMode(cfg?.file ?? resolveDefaultActiveLogFile(), rolling);
   const maxFileBytes = resolveMaxLogFileBytes(cfg?.maxFileBytes);
-  return { level, file, maxFileBytes };
+  const defaultRoot =
+    !cfg?.file && !(process.env.VITEST === "true" && process.env.OPENCLAW_TEST_FILE_LOG === "1");
+  return { level, file, maxFileBytes, rolling, defaultRoot };
 }
 
-function settingsChanged(a: ResolvedSettings | null, b: ResolvedSettings) {
-  if (!a) {
-    return true;
+function getRuntimeFileTarget(settings: ResolvedRuntimeSettings) {
+  const file = resolveActiveLogFileWithMode(settings.file, settings.rolling);
+  if (settings.target?.file !== file) {
+    settings.target = fileLogTransport.prepareTarget(
+      file,
+      settings.rolling,
+      settings.target?.defaultRoot ?? settings.defaultRoot,
+    );
   }
-  return a.level !== b.level || a.file !== b.file || a.maxFileBytes !== b.maxFileBytes;
+  return settings.target;
+}
+
+export async function getResolvedLoggerFileTarget(): Promise<{ file: string; rolling: boolean }> {
+  const target = getRuntimeFileTarget(getRuntimeSettings());
+  return { file: await fileLogTransport.resolveTarget(target), rolling: target.rolling };
+}
+
+function getRuntimeSettings(): ResolvedRuntimeSettings {
+  const settings =
+    (loggingState.cachedSettings as ResolvedRuntimeSettings | null) ?? resolveSettings();
+  loggingState.cachedSettings = settings;
+  return settings;
 }
 
 export function isFileLogLevelEnabled(level: LogLevel): boolean {
-  const settings = (loggingState.cachedSettings as ResolvedSettings | null) ?? resolveSettings();
-  if (!loggingState.cachedSettings) {
-    loggingState.cachedSettings = settings;
-  }
-  if (level === "silent") {
-    return false;
-  }
-  if (settings.level === "silent") {
-    return false;
-  }
-  return levelToMinLevel(level) >= levelToMinLevel(settings.level);
+  return isLogLevelEnabled(level, getRuntimeSettings().level);
 }
 
-function buildLogger(settings: ResolvedSettings): TsLogger<LogObj> {
-  const logger = new TsLogger<LogObj>({
-    name: "openclaw",
-    // Custom structured redaction runs at each transport boundary; avoid tslog pre-masking divergent records.
-    maskValuesOfKeys: [],
-    minLevel: levelToMinLevel(settings.level),
-    type: "hidden", // no ansi formatting
+export function getFileLogLevel(): LogLevel {
+  return getRuntimeSettings().level;
+}
+
+type SubLoggerSettings = NonNullable<Parameters<TsLogger<LogObj>["getSubLogger"]>[0]>;
+
+function inheritLogLevel(logger: TsLogger<LogObj>, getLevel: () => number): void {
+  let resolveLevel = getLevel;
+  Object.defineProperty(logger.settings, "minLevel", {
+    configurable: true,
+    enumerable: true,
+    get: () => resolveLevel(),
+    set: (level: number) => {
+      resolveLevel = () => level;
+    },
   });
+}
 
-  // Silent logging does not write files; skip all filesystem setup in this path.
-  if (settings.level === "silent") {
-    attachDiagnosticEventTransport(logger);
-    return logger;
-  }
-
-  const rollingFile = isRollingPath(settings.file);
-  let activeFile = resolveActiveLogFile(settings.file);
-  fs.mkdirSync(path.dirname(activeFile), { recursive: true });
-  // Clean up stale rolling logs when using a dated log filename.
-  if (rollingFile) {
-    pruneOldRollingLogs(path.dirname(activeFile));
-  }
-  let currentFileBytes = getCurrentLogFileBytes(activeFile);
-  let warnedAboutRotationFailure = false;
-
-  logger.attachTransport((logObj: LogObj) => {
-    try {
-      const nextActiveFile = resolveActiveLogFile(settings.file);
-      if (nextActiveFile !== activeFile) {
-        activeFile = nextActiveFile;
-        fs.mkdirSync(path.dirname(activeFile), { recursive: true });
-        if (rollingFile) {
-          pruneOldRollingLogs(path.dirname(activeFile));
-        }
-        currentFileBytes = getCurrentLogFileBytes(activeFile);
-      }
-      const time = formatTimestamp(logObj.date ?? new Date(), { style: "long" });
-      const traceFields = buildTraceFileLogFields(logObj as TsLogRecord);
-      const structuredFields = buildStructuredFileLogFields(logObj as TsLogRecord);
-      const record = {
-        ...logObj,
-        _meta: withResolvedLogMetaHostname(logObj["_meta"], structuredFields.hostname),
-        time,
-        ...structuredFields,
-        ...traceFields,
-      };
-      const line = redactSensitiveText(JSON.stringify(redactLogRecordForTransport(record)));
-      const payload = `${line}\n`;
-      const payloadBytes = Buffer.byteLength(payload, "utf8");
-      const nextBytes = currentFileBytes + payloadBytes;
-      if (currentFileBytes > 0 && nextBytes > settings.maxFileBytes) {
-        if (rotateLogFile(activeFile)) {
-          currentFileBytes = getCurrentLogFileBytes(activeFile);
-          warnedAboutRotationFailure = false;
-        } else if (!warnedAboutRotationFailure) {
-          warnedAboutRotationFailure = true;
-          process.stderr.write(
-            `[openclaw] log file rotation failed; continuing writes file=${activeFile} maxFileBytes=${settings.maxFileBytes}\n`,
-          );
-        }
-      }
-      if (appendLogLine(activeFile, payload)) {
-        currentFileBytes += payloadBytes;
-      }
-    } catch {
-      // never block on logging failures
+class RuntimeLogger extends TsLogger<LogObj> {
+  override getSubLogger(settings?: SubLoggerSettings, logObj?: LogObj): TsLogger<LogObj> {
+    const minLevel = settings?.minLevel ?? this.settings.minLevel;
+    const child = super.getSubLogger(
+      { ...settings, minLevel: minLevel === Infinity ? levelToMinLevel("fatal") : minLevel },
+      logObj,
+    );
+    if (settings?.minLevel == null) {
+      inheritLogLevel(child, () => this.settings.minLevel);
+    } else if (minLevel === Infinity) {
+      child.settings.minLevel = minLevel;
     }
+    return child;
+  }
+}
+
+function initializeLoggerSourceMapPolicy(): void {
+  if (typeof process !== "undefined" && process.env) {
+    process.env.TSLOG_SOURCE_MAPS ??= "off";
+  }
+}
+
+function buildLogger(): TsLogger<LogObj> {
+  initializeLoggerSourceMapPolicy();
+  const logger = new RuntimeLogger({
+    name: "openclaw",
+    mask: { keys: [] },
+    meta: { property: "_meta" },
+    minLevel: levelToMinLevel("fatal"),
+    type: "hidden",
+  });
+  inheritLogLevel(logger, () => levelToMinLevel(getRuntimeSettings().level));
+  logger.attachTransport({
+    format: () => "",
+    write: (logObj: LogObj) => {
+      try {
+        if (isFileLoggingSuppressed()) {
+          return;
+        }
+        const settings = getRuntimeSettings();
+        if (settings.level === "silent" || settings.fileRetired) {
+          return;
+        }
+        const targetPreparation = getRuntimeFileTarget(settings);
+        const time = formatTimestamp(logObj.date ?? new Date(), { style: "long" });
+        const { fields, messageParts } = prepareFileLogRecord(logObj as TsLogRecord);
+        const line = serializeFileLogRecord(
+          {
+            ...logObj,
+            _meta: withResolvedLogMetaHostname(logObj["_meta"], fields.hostname),
+            time,
+            ...fields,
+          },
+          messageParts,
+        );
+        fileLogTransport.enqueue({
+          file: targetPreparation.file,
+          targetPreparation,
+          hostname: fields.hostname,
+          maxFileBytes: settings.maxFileBytes,
+          payload: `${line}\n`,
+        });
+      } catch {}
+    },
   });
   attachDiagnosticEventTransport(logger);
 
@@ -645,32 +568,15 @@ function resolveMaxLogFileBytes(raw: unknown): number {
   return DEFAULT_MAX_LOG_FILE_BYTES;
 }
 
-function getCurrentLogFileBytes(file: string): number {
-  try {
-    return fs.statSync(file).size;
-  } catch {
-    return 0;
-  }
-}
-
-function appendLogLine(file: string, line: string): boolean {
-  try {
-    appendRegularFileSync({ filePath: file, content: line });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function getLogger(): TsLogger<LogObj> {
-  const settings = resolveSettings();
   const cachedLogger = loggingState.cachedLogger as TsLogger<LogObj> | null;
-  const cachedSettings = loggingState.cachedSettings as ResolvedSettings | null;
-  if (!cachedLogger || settingsChanged(cachedSettings, settings)) {
-    loggingState.cachedLogger = buildLogger(settings);
-    loggingState.cachedSettings = settings;
+  if (cachedLogger) {
+    return cachedLogger;
   }
-  return loggingState.cachedLogger as TsLogger<LogObj>;
+  getRuntimeSettings();
+  const logger = buildLogger();
+  loggingState.cachedLogger = logger;
+  return logger;
 }
 
 export function getChildLogger(
@@ -678,35 +584,32 @@ export function getChildLogger(
   opts?: { level?: LogLevel },
 ): TsLogger<LogObj> {
   const base = getLogger();
-  const minLevel = opts?.level ? levelToMinLevel(opts.level) : base.settings.minLevel;
   const name = bindings ? JSON.stringify(bindings) : undefined;
   return base.getSubLogger({
     name,
-    minLevel,
     prefix: bindings ? [name ?? ""] : [],
+    ...(opts?.level ? { minLevel: levelToMinLevel(opts.level) } : {}),
   });
 }
 
-// Baileys expects a pino-like logger shape. Provide a lightweight adapter.
 export function toPinoLikeLogger(logger: TsLogger<LogObj>, level: LogLevel): PinoLikeLogger {
-  const buildChild = (bindings?: Record<string, unknown>) =>
-    toPinoLikeLogger(
-      logger.getSubLogger({
-        name: bindings ? JSON.stringify(bindings) : undefined,
-        minLevel: logger.settings.minLevel,
-      }),
-      level,
-    );
-
   return {
     level,
-    child: buildChild,
-    trace: (...args: unknown[]) => logger.trace(...args),
-    debug: (...args: unknown[]) => logger.debug(...args),
-    info: (...args: unknown[]) => logger.info(...args),
-    warn: (...args: unknown[]) => logger.warn(...args),
-    error: (...args: unknown[]) => logger.error(...args),
-    fatal: (...args: unknown[]) => logger.fatal(...args),
+    child: (bindings) => {
+      const minLevel = logger.settings.minLevel;
+      const child = logger.getSubLogger({
+        name: bindings ? JSON.stringify(bindings) : undefined,
+        minLevel: minLevel === Infinity ? levelToMinLevel("fatal") : minLevel,
+      });
+      inheritLogLevel(child, () => logger.settings.minLevel);
+      return toPinoLikeLogger(child, level);
+    },
+    trace: (...args: unknown[]) => logger.log(levelToMinLevel("trace"), "TRACE", ...args),
+    debug: (...args: unknown[]) => logger.log(levelToMinLevel("debug"), "DEBUG", ...args),
+    info: (...args: unknown[]) => logger.log(levelToMinLevel("info"), "INFO", ...args),
+    warn: (...args: unknown[]) => logger.log(levelToMinLevel("warn"), "WARN", ...args),
+    error: (...args: unknown[]) => logger.log(levelToMinLevel("error"), "ERROR", ...args),
+    fatal: (...args: unknown[]) => logger.log(levelToMinLevel("fatal"), "FATAL", ...args),
   };
 }
 
@@ -721,112 +624,50 @@ export type PinoLikeLogger = {
   fatal: (...args: unknown[]) => void;
 };
 
-export function getResolvedLoggerSettings(): LoggerResolvedSettings {
-  return resolveSettings();
+export async function getResolvedLoggerSettings(): Promise<LoggerResolvedSettings> {
+  const settings = getRuntimeSettings();
+  const target = getRuntimeFileTarget(settings);
+  return {
+    level: settings.level,
+    file: await fileLogTransport.resolveTarget(target).catch(() => undefined),
+    maxFileBytes: settings.maxFileBytes,
+  };
 }
 
-// Test helpers
+export async function flushLogger(): Promise<void> {
+  await fileLogTransport.flush();
+}
+
+export async function retireFileLogForStateRemoval(
+  requestedStateDir: string,
+  stateDir: string,
+): Promise<void> {
+  const settings = getRuntimeSettings();
+  if (
+    settings.defaultRoot ||
+    isPathInside(requestedStateDir, settings.file) ||
+    isPathInside(stateDir, settings.file) ||
+    isPathInside(stateDir, resolveIdentityPathViaExistingAncestorSync(path.dirname(settings.file)))
+  ) {
+    settings.fileRetired = true;
+  }
+  await flushLogger();
+}
+
 export function setLoggerOverride(settings: LoggerSettings | null) {
   loggingState.overrideSettings = settings;
-  loggingState.cachedLogger = null;
-  loggingState.cachedSettings = null;
-  loggingState.cachedConsoleSettings = null;
+  invalidateLoggerSettings();
 }
 
 export function resetLogger() {
-  loggingState.cachedLogger = null;
-  loggingState.cachedSettings = null;
-  loggingState.cachedConsoleSettings = null;
+  loggingState.appliedConfig = APPLIED_LOGGING_CONFIG_UNOWNED;
   loggingState.overrideSettings = null;
-  loadLoggerConfig = loadLoggerConfigDefault;
-  hostnameResolver = defaultHostnameResolver;
+  invalidateLoggingConfigCache();
   cachedHostname = null;
+  invalidateLoggerSettings();
 }
 
-export const testApi = {
-  resolveActiveLogFile,
-  setHostnameResolverForTests: (resolver?: HostnameResolver) => {
-    hostnameResolver = resolver ?? defaultHostnameResolver;
-    cachedHostname = null;
-  },
-  shouldSkipMutatingLoggingConfigRead,
-};
-export { testApi as __test__ };
-
-function defaultRollingPathForToday(): string {
-  return rollingPathForDate(DEFAULT_LOG_DIR, new Date());
-}
-
-function rollingPathForDate(dir: string, date: Date): string {
-  const today = formatLocalDate(date);
-  return path.join(dir, `${LOG_PREFIX}-${today}${LOG_SUFFIX}`);
-}
-
-function resolveActiveLogFile(file: string): string {
+function resolveActiveLogFileWithMode(file: string, rolling: boolean): string {
   const expandedFile = expandHomePrefix(file);
-  if (!isRollingPath(expandedFile)) {
-    return expandedFile;
-  }
-  return rollingPathForDate(path.dirname(expandedFile), new Date());
-}
-
-function isRollingPath(file: string): boolean {
-  const base = path.basename(file);
-  return (
-    base.startsWith(`${LOG_PREFIX}-`) &&
-    base.endsWith(LOG_SUFFIX) &&
-    base.length === `${LOG_PREFIX}-YYYY-MM-DD${LOG_SUFFIX}`.length
-  );
-}
-
-function pruneOldRollingLogs(dir: string): void {
-  try {
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    const cutoff = Date.now() - MAX_LOG_AGE_MS;
-    for (const entry of entries) {
-      if (!entry.isFile()) {
-        continue;
-      }
-      if (!entry.name.startsWith(`${LOG_PREFIX}-`) || !entry.name.endsWith(LOG_SUFFIX)) {
-        continue;
-      }
-      const fullPath = path.join(dir, entry.name);
-      try {
-        const stat = fs.statSync(fullPath);
-        if (stat.mtimeMs < cutoff) {
-          fs.rmSync(fullPath, { force: true });
-        }
-      } catch {
-        // ignore errors during pruning
-      }
-    }
-  } catch {
-    // ignore missing dir or read errors
-  }
-}
-
-function rotatedLogPath(file: string, index: number): string {
-  const ext = path.extname(file);
-  const base = file.slice(0, file.length - ext.length);
-  return `${base}.${index}${ext}`;
-}
-
-function rotateLogFile(file: string): boolean {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.rmSync(rotatedLogPath(file, MAX_ROTATED_LOG_FILES), { force: true });
-    for (let index = MAX_ROTATED_LOG_FILES - 1; index >= 1; index -= 1) {
-      const from = rotatedLogPath(file, index);
-      if (!fs.existsSync(from)) {
-        continue;
-      }
-      fs.renameSync(from, rotatedLogPath(file, index + 1));
-    }
-    if (fs.existsSync(file)) {
-      fs.renameSync(file, rotatedLogPath(file, 1));
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  return rolling ? resolveRollingLogFilePathForDate(expandedFile, new Date()) : expandedFile;
 }

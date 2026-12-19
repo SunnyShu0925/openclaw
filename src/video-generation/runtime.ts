@@ -1,108 +1,100 @@
-// Video generation runtime coordinates provider auth, fallbacks, and job polling.
-import type { FallbackAttempt } from "../agents/model-fallback.types.js";
+import {
+  buildMediaGenerationNormalizationMetadata,
+  resolveMediaGeometryOverrides,
+} from "../../packages/media-generation-core/src/normalization.js";
+import type { AdmittedRunOperatorAuthority } from "../agents/admitted-run-context.js";
 import { resolveAgentModelTimeoutMsValue } from "../config/model-input.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import {
-  buildMediaGenerationNormalizationMetadata,
-  buildNoCapabilityModelConfiguredMessage,
-  recordCapabilityCandidateFailure,
-  resolveCapabilityModelCandidates,
-  resolveMediaProviderRequestTimeoutMs,
-  throwCapabilityGenerationFailure,
-} from "../media-generation/runtime-shared.js";
-import { getProviderEnvVars } from "../secrets/provider-env-vars.js";
-import { resolveVideoGenerationModeCapabilities } from "./capabilities.js";
+  getVideoGenerationProvider,
+  listVideoGenerationProviders,
+} from "../media-generation/registry.js";
 import {
-  buildReferenceInputCapabilityFailure,
-  resolveProviderWithModelCapabilities,
-} from "./capability-overlays.js";
-import { resolveVideoGenerationSupportedDurations } from "./duration-support.js";
-import { parseVideoGenerationModelRef } from "./model-ref.js";
-import { resolveVideoGenerationOverrides } from "./normalization.js";
-import { getVideoGenerationProvider, listVideoGenerationProviders } from "./provider-registry.js";
+  resolveMediaProviderRequestTimeoutMs,
+  runMediaGenerationCandidates,
+} from "../media-generation/runtime-shared.js";
+import { withAcquiredPluginCapabilityProviders } from "../plugins/capability-provider-acquisition.js";
+import { createCapabilityProviderLookup } from "../plugins/provider-registry-shared.js";
+import { getProviderEnvVarsCore } from "../secrets/provider-env-vars.js";
+import {
+  formatUnsupportedVideoReferenceInputError,
+  resolveVideoGenerationModeCapabilities,
+} from "./capabilities.js";
+import {
+  normalizeVideoGenerationDuration,
+  resolveVideoGenerationSupportedDurations,
+  selectSupportedVideoDuration,
+} from "./duration-support.js";
 import type { GenerateVideoParams, GenerateVideoRuntimeResult } from "./runtime-types.js";
-import type { VideoGenerationProviderOptionType, VideoGenerationResult } from "./types.js";
+import type {
+  VideoGenerationIgnoredOverride,
+  VideoGenerationModeCapabilities,
+  VideoGenerationNormalization,
+  VideoGenerationProviderCapabilities,
+  VideoGenerationResult,
+  VideoGenerationTransformCapabilities,
+} from "./types.js";
 
 const log = createSubsystemLogger("video-generation");
 const MODEL_CAPABILITY_LOOKUP_TIMEOUT_MS = 5_000;
-// Internal request hint for providers that perform their own final snapping.
 const SUPPORTED_DURATIONS_HINT = Symbol.for("openclaw.videoGeneration.supportedDurations");
 
 type VideoGenerationRuntimeDeps = {
   getProvider?: typeof getVideoGenerationProvider;
   listProviders?: typeof listVideoGenerationProviders;
-  getProviderEnvVars?: typeof getProviderEnvVars;
+  getProviderEnvVars?: typeof getProviderEnvVarsCore;
   log?: Pick<typeof log, "debug" | "warn">;
+  operatorAuthority?: AdmittedRunOperatorAuthority;
 };
 
 export type { GenerateVideoParams, GenerateVideoRuntimeResult } from "./runtime-types.js";
 
-/**
- * Validate agent-supplied providerOptions against the candidate's declared
- * schema. Returns a human-readable skip reason when the candidate cannot
- * accept the supplied options, or undefined when everything checks out.
- *
- * Backward-compatible behavior:
- * - Provider declares no schema (undefined): pass options through as-is.
- *   The provider receives them and may silently ignore unknown keys. This is
- *   the safe default for legacy / not-yet-migrated providers.
- * - Provider explicitly declares an empty schema ({}): rejects any options.
- *   This is the opt-in signal that the provider has been audited and truly
- *   supports no options.
- * - Provider declares a typed schema: validates each key name and value type,
- *   skipping the candidate on any mismatch.
- */
-function validateProviderOptionsAgainstDeclaration(params: {
-  providerId: string;
-  model: string;
-  providerOptions: Record<string, unknown>;
-  declaration: Readonly<Record<string, VideoGenerationProviderOptionType>> | undefined;
-}): string | undefined {
-  const { providerId, model, providerOptions, declaration } = params;
-  const keys = Object.keys(providerOptions);
-  if (keys.length === 0) {
-    return undefined;
-  }
-  if (declaration === undefined) {
-    return undefined;
-  }
-  if (Object.keys(declaration).length === 0) {
-    return `${providerId}/${model} does not accept providerOptions (caller supplied: ${keys.join(", ")}); skipping`;
-  }
-  const unknown = keys.filter((key) => !Object.hasOwn(declaration, key));
-  if (unknown.length > 0) {
-    const accepted = Object.keys(declaration).join(", ");
-    return `${providerId}/${model} does not accept providerOptions keys: ${unknown.join(", ")} (accepted: ${accepted}); skipping`;
-  }
-  for (const key of keys) {
-    const expected = declaration[key];
-    const value = providerOptions[key];
-    const actual = typeof value;
-    if (expected === "number" && (actual !== "number" || !Number.isFinite(value as number))) {
-      return `${providerId}/${model} expects providerOptions.${key} to be a finite number, got ${actual}; skipping`;
-    }
-    if (expected === "boolean" && actual !== "boolean") {
-      return `${providerId}/${model} expects providerOptions.${key} to be a boolean, got ${actual}; skipping`;
-    }
-    if (expected === "string" && actual !== "string") {
-      return `${providerId}/${model} expects providerOptions.${key} to be a string, got ${actual}; skipping`;
-    }
-  }
-  return undefined;
+function mergeVideoGenerationCapabilities<T extends VideoGenerationModeCapabilities>(
+  base: T,
+  overlay: T,
+): T {
+  const overlayOptions = overlay.providerOptions;
+  const mergedProviderOptions =
+    Object.hasOwn(overlay, "providerOptions") &&
+    overlayOptions &&
+    Object.keys(overlayOptions).length === 0
+      ? overlayOptions
+      : base.providerOptions || overlayOptions
+        ? {
+            ...base.providerOptions,
+            ...overlayOptions,
+          }
+        : undefined;
+  return {
+    ...base,
+    ...overlay,
+    ...(mergedProviderOptions ? { providerOptions: mergedProviderOptions } : {}),
+  };
 }
 
-function buildNoVideoGenerationModelConfiguredMessage(
-  cfg: OpenClawConfig,
-  deps: VideoGenerationRuntimeDeps,
-): string {
-  const listProviders = deps.listProviders ?? listVideoGenerationProviders;
-  return buildNoCapabilityModelConfiguredMessage({
-    capabilityLabel: "video-generation",
-    modelConfigKey: "videoGenerationModel",
-    providers: listProviders(cfg),
-    getProviderEnvVars: deps.getProviderEnvVars,
-  });
+function mergeVideoGenerationModeCapabilities<
+  T extends VideoGenerationModeCapabilities | VideoGenerationTransformCapabilities | undefined,
+>(base: T, overlay: T): T {
+  if (!overlay) {
+    return base;
+  }
+  if (!base) {
+    return overlay;
+  }
+  return mergeVideoGenerationCapabilities(base, overlay);
+}
+
+function mergeVideoGenerationProviderCapabilities(
+  base: VideoGenerationProviderCapabilities,
+  overlay: VideoGenerationProviderCapabilities,
+): VideoGenerationProviderCapabilities {
+  return {
+    ...mergeVideoGenerationCapabilities(base, overlay),
+    generate: mergeVideoGenerationModeCapabilities(base.generate, overlay.generate),
+    imageToVideo: mergeVideoGenerationModeCapabilities(base.imageToVideo, overlay.imageToVideo),
+    videoToVideo: mergeVideoGenerationModeCapabilities(base.videoToVideo, overlay.videoToVideo),
+  };
 }
 
 export function listRuntimeVideoGenerationProviders(
@@ -116,249 +108,336 @@ export async function generateVideo(
   params: GenerateVideoParams,
   deps: VideoGenerationRuntimeDeps = {},
 ): Promise<GenerateVideoRuntimeResult> {
+  if (deps.getProvider && deps.listProviders) {
+    return runVideoGeneration(params, deps);
+  }
+  return withAcquiredPluginCapabilityProviders(
+    { key: "videoGenerationProviders", cfg: params.cfg },
+    (providers) => {
+      const lookup = createCapabilityProviderLookup(providers);
+      return runVideoGeneration(params, {
+        ...deps,
+        getProvider: deps.getProvider ?? lookup.getProvider,
+        listProviders: deps.listProviders ?? lookup.listProviders,
+      });
+    },
+  );
+}
+
+async function runVideoGeneration(
+  params: GenerateVideoParams,
+  deps: VideoGenerationRuntimeDeps,
+): Promise<GenerateVideoRuntimeResult> {
   const getProvider = deps.getProvider ?? getVideoGenerationProvider;
   const listProviders = deps.listProviders ?? listVideoGenerationProviders;
   const logger = deps.log ?? log;
   const requestedTimeoutMs =
     params.timeoutMs ??
-    resolveAgentModelTimeoutMsValue(params.cfg.agents?.defaults?.videoGenerationModel);
-  const candidates = resolveCapabilityModelCandidates({
-    cfg: params.cfg,
-    modelConfig: params.cfg.agents?.defaults?.videoGenerationModel,
-    modelOverride: params.modelOverride,
-    parseModelRef: parseVideoGenerationModelRef,
-    agentDir: params.agentDir,
-    listProviders,
-    autoProviderFallback: params.autoProviderFallback,
-  });
-  if (candidates.length === 0) {
-    throw new Error(buildNoVideoGenerationModelConfiguredMessage(params.cfg, deps));
-  }
+    resolveAgentModelTimeoutMsValue(params.cfg.agents?.defaults?.mediaModels?.video);
 
-  const attempts: FallbackAttempt[] = [];
-  let lastError: unknown;
   let skipWarnEmitted = false;
   const warnOnFirstSkip = (reason: string) => {
-    // Skip events are common in normal fallback flow, so log the *first* one in
-    // a request at warn level with the reason, and leave the rest at debug.
-    // This gives the operator visible feedback that their primary provider was
-    // passed over without flooding logs on long fallback chains.
     if (!skipWarnEmitted) {
       skipWarnEmitted = true;
       logger.warn(`video-generation candidate skipped: ${reason}`);
     }
   };
 
-  for (const candidate of candidates) {
-    const provider = getProvider(candidate.provider, params.cfg);
-    if (!provider) {
-      const error = `No video-generation provider registered for ${candidate.provider}`;
-      attempts.push({
-        provider: candidate.provider,
-        model: candidate.model,
-        error,
-      });
-      lastError = new Error(error);
-      continue;
-    }
-    const timeoutMs = resolveMediaProviderRequestTimeoutMs({
-      timeoutMs: requestedTimeoutMs,
-      providerDefaultTimeoutMs: provider.defaultTimeoutMs,
-    });
-    const activeProvider = await resolveProviderWithModelCapabilities({
-      provider,
-      providerId: candidate.provider,
-      model: candidate.model,
-      cfg: params.cfg,
-      agentDir: params.agentDir,
-      authStore: params.authStore,
-      timeoutMs: MODEL_CAPABILITY_LOOKUP_TIMEOUT_MS,
-      log: logger,
-    });
-
-    // Guard: skip candidates that cannot satisfy reference-input counts so
-    // we never silently drop audio/image/video refs by falling over to a
-    // provider that ignores them and "succeeds" without the caller's assets.
-    const inputImageCount = params.inputImages?.length ?? 0;
-    const inputVideoCount = params.inputVideos?.length ?? 0;
-    const inputAudioCount = params.inputAudios?.length ?? 0;
-    const referenceInputMismatch = buildReferenceInputCapabilityFailure({
-      providerId: candidate.provider,
-      model: candidate.model,
-      provider: activeProvider,
-      inputImageCount,
-      inputVideoCount,
-      inputAudioCount,
-    });
-    if (referenceInputMismatch) {
-      attempts.push({
-        provider: candidate.provider,
-        model: candidate.model,
-        error: referenceInputMismatch,
-      });
-      lastError = new Error(referenceInputMismatch);
-      warnOnFirstSkip(referenceInputMismatch);
-      logger.debug(
-        `video-generation candidate skipped (reference input capability): ${candidate.provider}/${candidate.model}`,
+  return runMediaGenerationCandidates({
+    request: params,
+    listProviders,
+    getProviderEnvVars: deps.getProviderEnvVars,
+    capability: "video",
+    getProvider: (providerId) => getProvider(providerId, params.cfg),
+    operatorAuthority: deps.operatorAuthority,
+    onFailure: (attempt) => {
+      logger.warn(
+        `video-generation candidate failed: ${attempt.provider}/${attempt.model}: ${attempt.error}`,
       );
-      continue;
-    }
-
-    // Guard: skip candidates that do not accept the requested providerOptions keys,
-    // or whose declared providerOptions schema does not match the supplied value
-    // types. Same skip-in-fallback rationale as the audio guard above — we never
-    // want to silently forward provider-specific options to the wrong provider,
-    // but we also do not want to block valid fallback candidates that *do* accept
-    // them. Providers opt in by declaring `capabilities.providerOptions` on the
-    // active mode or on the flat provider capabilities.
-    if (
-      params.providerOptions &&
-      typeof params.providerOptions === "object" &&
-      Object.keys(params.providerOptions).length > 0
-    ) {
-      const { capabilities: optCaps } = resolveVideoGenerationModeCapabilities({
-        provider: activeProvider,
-        model: candidate.model,
-        inputImageCount,
-        inputVideoCount,
+    },
+    async prepareCandidate(candidate, provider) {
+      const timeoutMs = resolveMediaProviderRequestTimeoutMs({
+        timeoutMs: requestedTimeoutMs,
+        providerDefaultTimeoutMs: provider.defaultTimeoutMs,
       });
-      const declaredOptions =
-        optCaps?.providerOptions ?? activeProvider.capabilities.providerOptions ?? undefined;
-      const mismatch = validateProviderOptionsAgainstDeclaration({
-        providerId: candidate.provider,
-        model: candidate.model,
-        providerOptions: params.providerOptions,
-        declaration: declaredOptions,
-      });
-      if (mismatch) {
-        attempts.push({ provider: candidate.provider, model: candidate.model, error: mismatch });
-        lastError = new Error(mismatch);
-        warnOnFirstSkip(mismatch);
-        logger.debug(
-          `video-generation candidate skipped (providerOptions): ${candidate.provider}/${candidate.model}`,
-        );
-        continue;
-      }
-    }
-
-    // Guard: skip candidates whose maxDurationSeconds hard cap is below the requested
-    // duration. Only applies when the provider uses a simple max with no explicit
-    // supported-durations list — when a list exists, runtime normalization snaps to the
-    // nearest valid value so skipping is not appropriate.
-    const supportedDurations = resolveVideoGenerationSupportedDurations({
-      provider: activeProvider,
-      model: candidate.model,
-      inputImageCount,
-      inputVideoCount,
-    });
-    const requestedDuration = params.durationSeconds;
-    if (typeof requestedDuration === "number" && Number.isFinite(requestedDuration)) {
-      const { capabilities: durCaps } = resolveVideoGenerationModeCapabilities({
-        provider: activeProvider,
-        model: candidate.model,
-        inputImageCount,
-        inputVideoCount,
-      });
-      const maxDuration =
-        durCaps?.maxDurationSeconds ?? activeProvider.capabilities.maxDurationSeconds;
-      if (
-        !supportedDurations &&
-        typeof maxDuration === "number" &&
-        // Compare the normalized (rounded) duration, not the raw float, since
-        // resolveVideoGenerationOverrides applies Math.round before sending to the provider.
-        // A request for 4.4s against maxDurationSeconds=4 rounds to 4 and is valid.
-        Math.round(requestedDuration) > maxDuration
-      ) {
-        const error = `${candidate.provider}/${candidate.model} supports at most ${maxDuration}s per video, ${requestedDuration}s requested; skipping`;
-        attempts.push({ provider: candidate.provider, model: candidate.model, error });
-        lastError = new Error(error);
-        warnOnFirstSkip(error);
-        logger.debug(
-          `video-generation candidate skipped (duration capability): ${candidate.provider}/${candidate.model}`,
-        );
-        continue;
-      }
-    }
-
-    try {
-      const sanitized = resolveVideoGenerationOverrides({
-        provider: activeProvider,
-        model: candidate.model,
-        size: params.size,
-        aspectRatio: params.aspectRatio,
-        resolution: params.resolution,
-        durationSeconds: params.durationSeconds,
-        audio: params.audio,
-        watermark: params.watermark,
-        inputImageCount,
-        inputVideoCount,
-      });
-      const generationRequest: Parameters<typeof provider.generateVideo>[0] & {
-        [SUPPORTED_DURATIONS_HINT]?: readonly number[];
-      } = {
-        provider: candidate.provider,
-        model: candidate.model,
-        prompt: params.prompt,
-        cfg: params.cfg,
-        agentDir: params.agentDir,
-        authStore: params.authStore,
-        size: sanitized.size,
-        aspectRatio: sanitized.aspectRatio,
-        resolution: sanitized.resolution,
-        durationSeconds: sanitized.durationSeconds,
-        audio: sanitized.audio,
-        watermark: sanitized.watermark,
-        inputImages: params.inputImages,
-        inputVideos: params.inputVideos,
-        inputAudios: params.inputAudios,
-        providerOptions: params.providerOptions,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      };
-      if (supportedDurations) {
-        generationRequest[SUPPORTED_DURATIONS_HINT] = supportedDurations;
-      }
-      const result: VideoGenerationResult = await provider.generateVideo(generationRequest);
-      if (!Array.isArray(result.videos) || result.videos.length === 0) {
-        throw new Error("Video generation provider returned no videos.");
-      }
-      for (const [index, video] of result.videos.entries()) {
-        if (!video.buffer && !video.url) {
-          throw new Error(
-            `Video generation provider returned an undeliverable asset at index ${index}: neither buffer nor url is set.`,
+      const resolveActiveProvider = async () => {
+        if (!provider.resolveModelCapabilities) {
+          return provider;
+        }
+        try {
+          const modelCapabilities = await provider.resolveModelCapabilities({
+            provider: candidate.provider,
+            model: candidate.model,
+            cfg: params.cfg,
+            agentDir: params.agentDir,
+            authStore: params.authStore,
+            timeoutMs: MODEL_CAPABILITY_LOOKUP_TIMEOUT_MS,
+            inputImageRoles: params.inputImages?.map((image) => image.role),
+          });
+          if (!modelCapabilities) {
+            return provider;
+          }
+          return {
+            ...provider,
+            capabilities: mergeVideoGenerationProviderCapabilities(
+              provider.capabilities,
+              modelCapabilities,
+            ),
+          };
+        } catch (err) {
+          logger.debug(
+            `video-generation model capability lookup failed for ${candidate.provider}/${candidate.model}: ${err instanceof Error ? err.message : String(err)}`,
           );
+          return provider;
+        }
+      };
+      const activeProvider = await resolveActiveProvider();
+
+      const inputImageCount = params.inputImages?.length ?? 0;
+      const inputVideoCount = params.inputVideos?.length ?? 0;
+      const inputAudioCount = params.inputAudios?.length ?? 0;
+      const { mode, capabilities: modeCapabilities } = resolveVideoGenerationModeCapabilities({
+        provider: activeProvider,
+        model: candidate.model,
+        inputImageCount,
+        inputVideoCount,
+      });
+      const supportedImageRoles =
+        modeCapabilities?.supportedImageRoles ?? activeProvider.capabilities.supportedImageRoles;
+      const inputImages =
+        supportedImageRoles === undefined
+          ? params.inputImages
+          : params.inputImages?.map((image) => {
+              const role = image.role?.trim().toLowerCase();
+              return role && ["first_frame", "last_frame", "reference_image"].includes(role)
+                ? { ...image, role }
+                : image;
+            });
+      const buildCapabilityFailure = (): string | undefined => {
+        const label =
+          activeProvider.catalogByModel?.[candidate.model]?.label ||
+          `${candidate.provider}/${candidate.model}`;
+        const catalogModes = activeProvider.catalogByModel?.[candidate.model]?.modes;
+        if (mode && catalogModes && !catalogModes.includes(mode)) {
+          const modeLabel =
+            mode === "generate"
+              ? "text-to-video generation"
+              : mode === "imageToVideo"
+                ? "image-to-video generation"
+                : "video-to-video generation";
+          return `${label} does not support ${modeLabel}; skipping`;
+        }
+        if (inputImageCount > 0 || inputVideoCount > 0) {
+          if (!modeCapabilities || !("enabled" in modeCapabilities) || !modeCapabilities.enabled) {
+            return formatUnsupportedVideoReferenceInputError({
+              label,
+              inputImageCount,
+              inputVideoCount,
+            });
+          }
+        }
+        for (const [kind, count, limitKey] of [
+          ["image", inputImageCount, "maxInputImages"],
+          ["video", inputVideoCount, "maxInputVideos"],
+          ["audio", inputAudioCount, "maxInputAudios"],
+        ] as const) {
+          const limit = modeCapabilities?.[limitKey] ?? activeProvider.capabilities[limitKey] ?? 0;
+          if (count > 0 && count > limit) {
+            return limit === 0
+              ? `${label} does not support reference ${kind} inputs; skipping to avoid silent ${kind} drop`
+              : `${label} supports at most ${limit} reference ${kind}(s), ${count} requested; skipping`;
+          }
+        }
+        for (const image of inputImages ?? []) {
+          const role = image.role;
+          if (role?.trim() && supportedImageRoles && !supportedImageRoles.includes(role)) {
+            return `${label} does not support image role ${role}. Choose a video model that supports this role.`;
+          }
+        }
+        return undefined;
+      };
+      const capabilityMismatch = buildCapabilityFailure();
+      if (capabilityMismatch) {
+        warnOnFirstSkip(capabilityMismatch);
+        return capabilityMismatch;
+      }
+
+      if (params.providerOptions) {
+        const declaredOptions =
+          modeCapabilities?.providerOptions ?? activeProvider.capabilities.providerOptions;
+        const providerOptions = params.providerOptions;
+        const validateProviderOptions = (): string | undefined => {
+          const label = `${candidate.provider}/${candidate.model}`;
+          const keys = Object.keys(providerOptions);
+          if (keys.length === 0 || declaredOptions === undefined) {
+            return undefined;
+          }
+          if (Object.keys(declaredOptions).length === 0) {
+            return `${label} does not accept providerOptions (caller supplied: ${keys.join(", ")}); skipping`;
+          }
+          const unknown = keys.filter((key) => !Object.hasOwn(declaredOptions, key));
+          if (unknown.length > 0) {
+            const accepted = Object.keys(declaredOptions).join(", ");
+            return `${label} does not accept providerOptions keys: ${unknown.join(", ")} (accepted: ${accepted}); skipping`;
+          }
+          for (const key of keys) {
+            const expected = declaredOptions[key];
+            const value = providerOptions[key];
+            const actual = typeof value;
+            if (expected === "number" && (typeof value !== "number" || !Number.isFinite(value))) {
+              return `${label} expects providerOptions.${key} to be a finite number, got ${actual}; skipping`;
+            }
+            if (expected === "boolean" && actual !== "boolean") {
+              return `${label} expects providerOptions.${key} to be a boolean, got ${actual}; skipping`;
+            }
+            if (expected === "string" && actual !== "string") {
+              return `${label} expects providerOptions.${key} to be a string, got ${actual}; skipping`;
+            }
+          }
+          return undefined;
+        };
+        const mismatch = validateProviderOptions();
+        if (mismatch) {
+          warnOnFirstSkip(mismatch);
+          return mismatch;
         }
       }
-      return {
-        videos: result.videos,
-        provider: candidate.provider,
-        model: result.model ?? candidate.model,
-        attempts,
-        normalization: sanitized.normalization,
-        ignoredOverrides: sanitized.ignoredOverrides,
-        metadata: {
-          ...result.metadata,
-          ...buildMediaGenerationNormalizationMetadata({
-            normalization: sanitized.normalization,
-            requestedSizeForDerivedAspectRatio: params.size,
-            includeSupportedDurationSeconds: true,
-          }),
-        },
-      };
-    } catch (err) {
-      lastError = err;
-      recordCapabilityCandidateFailure({
-        attempts,
-        provider: candidate.provider,
-        model: candidate.model,
-        error: err,
-      });
-      logger.debug(`video-generation candidate failed: ${candidate.provider}/${candidate.model}`);
-    }
-  }
 
-  return throwCapabilityGenerationFailure({
-    capabilityLabel: "video generation",
-    attempts,
-    lastError,
+      const supportedDurations = resolveVideoGenerationSupportedDurations({
+        provider: activeProvider,
+        model: candidate.model,
+        inputImageCount,
+        inputVideoCount,
+      });
+      const supportsDuration =
+        modeCapabilities?.supportsDuration ?? activeProvider.capabilities.supportsDuration;
+      const requestedDuration = params.durationSeconds;
+      if (
+        supportsDuration !== false &&
+        typeof requestedDuration === "number" &&
+        Number.isFinite(requestedDuration)
+      ) {
+        const maxDuration =
+          modeCapabilities?.maxDurationSeconds ?? activeProvider.capabilities.maxDurationSeconds;
+        if (
+          !supportedDurations &&
+          typeof maxDuration === "number" &&
+          Math.round(requestedDuration) > maxDuration
+        ) {
+          const error = `${candidate.provider}/${candidate.model} supports at most ${maxDuration}s per video, ${requestedDuration}s requested; skipping`;
+          warnOnFirstSkip(error);
+          return error;
+        }
+      }
+
+      return async (attempts): Promise<GenerateVideoRuntimeResult> => {
+        const sanitized = resolveMediaGeometryOverrides({
+          size: params.size,
+          aspectRatio: params.aspectRatio,
+          resolution: params.resolution,
+          capabilities: modeCapabilities,
+          reportUnrecognizedOverrides: true,
+          useAspectRatioForRequestedSize: true,
+        });
+        const ignoredOverrides: VideoGenerationIgnoredOverride[] = sanitized.ignoredOverrides;
+        const normalization: VideoGenerationNormalization = sanitized.normalization;
+        let { audio, watermark } = params;
+        if (modeCapabilities && typeof audio === "boolean" && !modeCapabilities.supportsAudio) {
+          ignoredOverrides.push({ key: "audio", value: audio });
+          audio = undefined;
+        }
+        if (
+          modeCapabilities &&
+          typeof watermark === "boolean" &&
+          !modeCapabilities.supportsWatermark
+        ) {
+          ignoredOverrides.push({ key: "watermark", value: watermark });
+          watermark = undefined;
+        }
+        const requestedDurationSeconds = params.durationSeconds;
+        let durationSeconds = normalizeVideoGenerationDuration({
+          durationSeconds: requestedDurationSeconds,
+        });
+        if (params.durationSeconds !== undefined && supportsDuration === false) {
+          ignoredOverrides.push({ key: "durationSeconds", value: params.durationSeconds });
+          durationSeconds = undefined;
+        } else if (durationSeconds !== undefined && supportedDurations) {
+          durationSeconds = selectSupportedVideoDuration(durationSeconds, supportedDurations);
+        }
+        if (
+          typeof requestedDurationSeconds === "number" &&
+          typeof durationSeconds === "number" &&
+          requestedDurationSeconds !== durationSeconds
+        ) {
+          normalization.durationSeconds = {
+            requested: requestedDurationSeconds,
+            applied: durationSeconds,
+            ...(supportedDurations?.length ? { supportedValues: supportedDurations } : {}),
+          };
+        }
+        const appliedNormalization = Object.keys(normalization).length ? normalization : undefined;
+        const generationRequest: Parameters<typeof provider.generateVideo>[0] & {
+          [SUPPORTED_DURATIONS_HINT]?: readonly number[];
+        } = {
+          provider: candidate.provider,
+          model: candidate.model,
+          prompt: params.prompt,
+          cfg: params.cfg,
+          agentDir: params.agentDir,
+          authStore: params.authStore,
+          size: sanitized.size,
+          aspectRatio: sanitized.aspectRatio,
+          resolution: sanitized.resolution,
+          durationSeconds,
+          audio,
+          watermark,
+          inputImages,
+          inputVideos: params.inputVideos,
+          inputAudios: params.inputAudios,
+          providerOptions: params.providerOptions,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        };
+        if (supportedDurations) {
+          generationRequest[SUPPORTED_DURATIONS_HINT] = supportedDurations;
+        }
+        const result: VideoGenerationResult = await provider.generateVideo(generationRequest);
+        if (!Array.isArray(result.videos) || result.videos.length === 0) {
+          throw new Error("Video generation provider returned no videos.");
+        }
+        const videos = result.videos.map((video, index) => {
+          if (video.buffer?.byteLength === 0) {
+            if (video.url) {
+              const { buffer: _emptyBuffer, ...urlOnlyVideo } = video;
+              return urlOnlyVideo;
+            }
+            throw new Error(
+              `Video generation provider returned an empty video buffer at index ${index}.`,
+            );
+          }
+          if (!video.buffer && !video.url) {
+            throw new Error(
+              `Video generation provider returned an undeliverable asset at index ${index}: neither buffer nor url is set.`,
+            );
+          }
+          return video;
+        });
+        return {
+          videos,
+          provider: candidate.provider,
+          model: result.model ?? candidate.model,
+          attempts,
+          normalization: appliedNormalization,
+          ignoredOverrides,
+          metadata: {
+            ...result.metadata,
+            ...buildMediaGenerationNormalizationMetadata({
+              normalization: appliedNormalization,
+              requestedSizeForDerivedAspectRatio: params.size,
+              includeSupportedDurationSeconds: true,
+            }),
+          },
+        };
+      };
+    },
   });
 }

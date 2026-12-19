@@ -1,136 +1,282 @@
-// Gateway HTTP session history endpoint.
-// Serves JSON and SSE history snapshots backed by transcript files.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
+import { parseStrictPositiveInteger } from "@openclaw/normalization-core/number-coercion";
+import { err, ok, type Result } from "@openclaw/normalization-core/result";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalString,
-} from "@openclaw/normalization-core/string-coerce";
+  GATEWAY_CLIENT_IDS,
+  GATEWAY_CLIENT_MODES,
+} from "../../packages/gateway-protocol/src/client-info.js";
+import { PROTOCOL_VERSION } from "../../packages/gateway-protocol/src/index.js";
 import { getRuntimeConfig } from "../config/io.js";
+import {
+  captureSessionActorStorageOwner,
+  readCapturedSessionActorEntry,
+  type CapturedSessionActorStorageOwner,
+} from "../config/sessions/session-actor-storage-binding.js";
+import type { PaginatedSessionHistory } from "../config/sessions/session-history-types.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeAgentId } from "../routing/session-key.js";
-import { onInternalSessionTranscriptUpdate } from "../sessions/transcript-events.js";
-import type { AuthRateLimiter } from "./auth-rate-limit.js";
-import type { ResolvedGatewayAuth } from "./auth.js";
+import { normalizeSessionKeyPreservingOpaquePeerIds } from "../sessions/session-key-utils.js";
+import {
+  onInternalSessionTranscriptUpdate,
+  readSessionTranscriptUpdateVersion,
+} from "../sessions/transcript-events.js";
+import { createDeferredCore } from "../shared/deferred.js";
 import { DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS } from "./chat-display-projection.js";
 import {
   sendInvalidRequest,
   sendJson,
   sendMethodNotAllowed,
   setSseHeaders,
+  SSE_CONTENT_TYPE,
 } from "./http-common.js";
+import { hasExplicitAcceptableMediaRange } from "./http-media-range.js";
+import type { GatewayHttpRequestAuthOptions } from "./http-request-authority.js";
 import {
   authorizeScopedGatewayHttpRequestOrReply,
-  checkGatewayHttpRequestAuth,
   getHeader,
-  resolveSharedSecretHttpOperatorScopes,
+  type AuthorizedGatewayHttpRequest,
 } from "./http-utils.js";
-import { authorizeOperatorScopesForMethod } from "./method-scopes.js";
+import { prepareOperatorModelPresentation } from "./operator-model-presentation.js";
+import { operatorSessionCap } from "./operator-role-policy.js";
+import type { GatewayClient } from "./server-methods/shared-types.js";
+import { resolveSessionHistoryUnavailableMessage } from "./session-history-error.js";
 import {
-  buildSessionHistorySnapshot,
-  resolveSessionHistoryTailReadOptions,
+  readSessionHistorySnapshotAsync,
   SessionHistorySseState,
 } from "./session-history-state.js";
-import { resolveTranscriptPathForComparison } from "./session-transcript-path.js";
+import { resolveCursorSeq } from "./session-history-tail.js";
 import {
-  readRecentSessionMessagesWithStatsAsync,
-  readSessionMessagesWithSourceAsync,
-} from "./session-transcript-readers.js";
+  prepareSessionMutationFacts,
+  type PreparedSessionSourceFacts,
+  type SessionFactsRead,
+} from "./session-sharing-preparation.js";
+import { createSessionListEntryFilter } from "./session-sharing.js";
+import { resolveSessionStoreIdentity, resolveSessionStoreKey } from "./session-store-key.js";
 import {
-  resolveFreshestSessionEntryFromStoreKeys,
-  resolveGatewaySessionStoreTargetWithStore,
+  resolveTranscriptPathForComparison,
+  resolveTranscriptUpdatePathForComparison,
+} from "./session-transcript-path.js";
+import type { GatewaySessionStoreTargetWithStore } from "./session-utils-store.types.js";
+import {
+  resolveCanonicalSessionEntryFromStoreKeys,
   resolveSessionTranscriptCandidates,
 } from "./session-utils.js";
 
 const log = createSubsystemLogger("gateway/sessions-history-sse");
 
 const MAX_SESSION_HISTORY_LIMIT = 1000;
+const MAX_PENDING_HISTORY_STREAM_UPDATES = 32;
+type HistoryPresentation = ReturnType<typeof prepareOperatorModelPresentation>;
 
-function resolveSessionHistoryPath(req: IncomingMessage): string | null {
-  const url = new URL(req.url ?? "/", "http://localhost");
+function projectHistory(snapshot: PaginatedSessionHistory, presentation: HistoryPresentation) {
+  if (!presentation) {
+    return snapshot;
+  }
+  const messages = snapshot.messages.map(presentation.message);
+  return { ...snapshot, items: messages, messages };
+}
+
+type SessionHistoryPathResolution =
+  | { matched: false }
+  | { error: "invalid-session-key"; matched: true }
+  | { matched: true; sessionKey: string };
+
+function resolveSessionHistoryPath(url: URL): SessionHistoryPathResolution {
   const match = url.pathname.match(/^\/sessions\/([^/]+)\/history$/);
   if (!match) {
-    return null;
+    return { matched: false };
   }
   try {
-    return normalizeOptionalString(decodeURIComponent(match[1] ?? "")) ?? null;
+    const sessionKey = normalizeOptionalString(decodeURIComponent(match[1] ?? ""));
+    return sessionKey
+      ? { matched: true, sessionKey }
+      : { error: "invalid-session-key", matched: true };
   } catch {
-    return "";
+    return { error: "invalid-session-key", matched: true };
   }
 }
 
-function shouldStreamSse(req: IncomingMessage): boolean {
-  const accept = normalizeLowercaseStringOrEmpty(getHeader(req, "accept"));
-  return accept.includes("text/event-stream");
-}
-
-function getRequestUrl(req: IncomingMessage): URL {
-  return new URL(req.url ?? "/", "http://localhost");
-}
-
-function resolveLimit(req: IncomingMessage): number | undefined {
-  const raw = getRequestUrl(req).searchParams.get("limit");
-  if (raw == null || raw.trim() === "") {
-    return undefined;
+function resolveLimit(url: URL): Result<number | undefined, string> {
+  const raw = url.searchParams.get("limit");
+  if (raw == null) {
+    return ok(undefined);
   }
   const trimmed = raw.trim();
-  const value = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-  if (!Number.isSafeInteger(value) || value < 1) {
-    return 1;
+  const value = parseStrictPositiveInteger(trimmed);
+  if (value !== undefined) {
+    return ok(Math.min(MAX_SESSION_HISTORY_LIMIT, value));
   }
-  return Math.min(MAX_SESSION_HISTORY_LIMIT, Math.max(1, value));
+  if (/^\d+$/.test(trimmed) && /[1-9]/.test(trimmed)) {
+    return ok(MAX_SESSION_HISTORY_LIMIT);
+  }
+  return err("limit must be a positive integer");
 }
 
-function sseWrite(res: ServerResponse, event: string, payload: unknown): void {
-  res.write(`event: ${event}\n`);
-  res.write(`data: ${JSON.stringify(payload)}\n\n`);
+function resolveSessionHistoryHttpClient(
+  requestAuth: AuthorizedGatewayHttpRequest,
+  scopes: string[],
+): GatewayClient | null {
+  if (!requestAuth.authenticatedUserProfile) {
+    return null;
+  }
+  return {
+    connect: {
+      minProtocol: PROTOCOL_VERSION,
+      maxProtocol: PROTOCOL_VERSION,
+      client: {
+        id: GATEWAY_CLIENT_IDS.GATEWAY_CLIENT,
+        version: "internal",
+        platform: "node",
+        mode: GATEWAY_CLIENT_MODES.BACKEND,
+      },
+      role: "operator",
+      scopes,
+    },
+    authenticatedUserProfile: requestAuth.authenticatedUserProfile,
+    preparedSessionProfile: requestAuth.preparedSessionProfile,
+    internal: {
+      operatorRoleActor: requestAuth.operatorRoleActor,
+      openclawIdPrincipal: requestAuth.openclawIdPrincipal,
+    },
+  };
 }
 
-/** Handle `/sessions/:sessionKey/history` JSON/SSE requests. */
 export async function handleSessionHistoryHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  opts: {
-    auth: ResolvedGatewayAuth;
-    getResolvedAuth?: () => ResolvedGatewayAuth;
-    trustedProxies?: string[];
-    allowRealIpFallback?: boolean;
-    rateLimiter?: AuthRateLimiter;
-  },
+  opts: GatewayHttpRequestAuthOptions & { getCommittedRuntimeConfig?: () => OpenClawConfig },
 ): Promise<boolean> {
-  const sessionKey = resolveSessionHistoryPath(req);
-  if (sessionKey === null) {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const sessionKeyResolution = resolveSessionHistoryPath(url);
+  if (!sessionKeyResolution.matched) {
     return false;
   }
-  if (!sessionKey) {
+  if ("error" in sessionKeyResolution) {
     sendInvalidRequest(res, "invalid session key");
     return true;
   }
+  const { sessionKey } = sessionKeyResolution;
   if (req.method !== "GET") {
     sendMethodNotAllowed(res, "GET");
     return true;
   }
 
-  // Session history intentionally uses the shared-secret HTTP trust model:
-  // token/password bearer auth grants default operator scopes so simple API key
-  // callers can read their own history without a scope header.
+  const canonicalKey = normalizeSessionKeyPreservingOpaquePeerIds(sessionKey);
   const authResult = await authorizeScopedGatewayHttpRequestOrReply({
+    ...opts,
     req,
     res,
-    auth: opts.auth,
-    trustedProxies: opts.trustedProxies,
-    allowRealIpFallback: opts.allowRealIpFallback,
-    rateLimiter: opts.rateLimiter,
     operatorMethod: "chat.history",
-    resolveOperatorScopes: resolveSharedSecretHttpOperatorScopes,
   });
   if (!authResult) {
     return true;
   }
-  const { cfg } = authResult;
+  const assertResponseCurrent = () => {
+    if (res.destroyed || res.writableEnded) {
+      throw new Error("Session history response closed");
+    }
+  };
+  const source = captureSessionActorStorageOwner(
+    { sessionKey: canonicalKey },
+    { assertCurrent: assertResponseCurrent, authorize: assertResponseCurrent },
+  );
+  const assertSessionCurrent = source?.owner?.captureSessionReadGuard(canonicalKey);
+  const assertSourceCurrent = () => {
+    source?.authority.assertCurrent();
+    assertSessionCurrent?.();
+  };
+  return serveAuthorizedSessionHistory(
+    req,
+    res,
+    opts,
+    url,
+    source ? canonicalKey : sessionKey,
+    authResult,
+    source,
+    assertSourceCurrent,
+  );
+}
 
-  const target = resolveGatewaySessionStoreTargetWithStore({ cfg, key: sessionKey });
-  const entry = resolveFreshestSessionEntryFromStoreKeys(target.store, target.storeKeys);
-  if (!entry?.sessionId) {
+async function serveAuthorizedSessionHistory(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts: GatewayHttpRequestAuthOptions & { getCommittedRuntimeConfig?: () => OpenClawConfig },
+  url: URL,
+  sessionKey: string,
+  authResult: NonNullable<Awaited<ReturnType<typeof authorizeScopedGatewayHttpRequestOrReply>>>,
+  source: CapturedSessionActorStorageOwner | undefined,
+  assertSourceCurrent: () => void,
+): Promise<boolean> {
+  const { cfg, requestAuth, operatorScopes } = authResult;
+  const historyClient = resolveSessionHistoryHttpClient(requestAuth, operatorScopes);
+  let sharing: SessionFactsRead<PreparedSessionSourceFacts> | undefined;
+  using sharingLifetime = {
+    transferred: false,
+    [Symbol.dispose]() {
+      if (!this.transferred) {
+        sharing?.release();
+      }
+    },
+  };
+  let target: GatewaySessionStoreTargetWithStore;
+  let entry: ReturnType<typeof resolveCanonicalSessionEntryFromStoreKeys>;
+  try {
+    if (source) {
+      assertSourceCurrent();
+      entry = readCapturedSessionActorEntry(source, sessionKey);
+      target = {
+        agentId: source.agentId,
+        canonicalKey: sessionKey,
+        storePath: source.path,
+        storeKeys: [sessionKey],
+        store: entry ? { [sessionKey]: entry } : {},
+        readSource: { agentId: source.agentId, path: source.path },
+      };
+      if (operatorSessionCap(historyClient, cfg) === "invited") {
+        sharing = await prepareSessionMutationFacts({
+          cfg,
+          agentId: source.agentId,
+          sessionKey,
+          allowMissing: true,
+        });
+      }
+    } else {
+      const { agentId } = resolveSessionStoreIdentity({ cfg, sessionKey });
+      sharing = await prepareSessionMutationFacts({
+        cfg,
+        agentId,
+        sessionKey,
+        allowMissing: true,
+      });
+      const current = sharing.readCurrent(getRuntimeConfig());
+      const resolved = current.target;
+      entry = resolved?.entry;
+      target = {
+        ...sharing.storageTarget,
+        storeKeys: resolved?.storeKeys ?? [sharing.storageTarget.canonicalKey],
+        store: entry ? { [resolved!.storeKey]: entry } : {},
+        readSource: current.sourcePath
+          ? { agentId: current.sourceAgentId ?? agentId, path: current.sourcePath }
+          : undefined,
+      };
+    }
+  } catch (error) {
+    if ((error as { code?: unknown })?.code !== "SESSION_CANONICAL_KEY_MIGRATION_REQUIRED") {
+      throw error;
+    }
+    sendJson(res, 409, {
+      ok: false,
+      error: {
+        type: "migration_required",
+        message: error instanceof Error ? error.message : String(error),
+      },
+    });
+    return true;
+  }
+  const sendSessionNotFound = () =>
     sendJson(res, 404, {
       ok: false,
       error: {
@@ -138,247 +284,450 @@ export async function handleSessionHistoryHttpRequest(
         message: `Session not found: ${sessionKey}`,
       },
     });
-    return true;
-  }
-  const limit = resolveLimit(req);
-  const cursor = normalizeOptionalString(getRequestUrl(req).searchParams.get("cursor"));
-  const effectiveMaxChars = DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS;
-  const boundedSnapshot =
-    cursor === undefined && typeof limit === "number"
-      ? await readRecentSessionMessagesWithStatsAsync(
-          {
-            agentId: target.agentId,
-            sessionEntry: entry,
-            sessionId: entry.sessionId,
-            sessionKey: target.canonicalKey,
-            storePath: target.storePath,
-          },
-          {
-            ...resolveSessionHistoryTailReadOptions(limit),
-            allowResetArchiveFallback: true,
-          },
-        )
-      : undefined;
-  // Cursor reads still need an arbitrary historical window. The common first
-  // page path is bounded above so `limit=1` cannot materialize huge transcripts.
-  const fullSnapshot =
-    boundedSnapshot === undefined && entry?.sessionId
-      ? await readSessionMessagesWithSourceAsync(
-          {
-            agentId: target.agentId,
-            sessionEntry: entry,
-            sessionId: entry.sessionId,
-            sessionKey: target.canonicalKey,
-            storePath: target.storePath,
-          },
-          {
-            mode: "full",
-            reason: "session history cursor pagination",
-            allowResetArchiveFallback: true,
-          },
-        )
-      : undefined;
-  const rawSnapshot = boundedSnapshot?.messages ?? fullSnapshot?.messages ?? [];
-  const historySnapshot = buildSessionHistorySnapshot({
-    rawMessages: rawSnapshot,
-    maxChars: effectiveMaxChars,
-    limit,
-    cursor,
-    rawTranscriptSeq: boundedSnapshot?.totalMessages,
-    totalRawMessages: boundedSnapshot?.totalMessages,
-  });
-  const history = historySnapshot.history;
-
-  if (!shouldStreamSse(req)) {
-    sendJson(res, 200, {
-      sessionKey: target.canonicalKey,
-      ...history,
-    });
-    return true;
-  }
-
-  const transcriptCandidates = entry?.sessionId
-    ? new Set(
-        resolveSessionTranscriptCandidates(
-          entry.sessionId,
-          target.storePath,
-          entry.sessionFile,
-          target.agentId,
-        )
-          .map((candidate) => resolveTranscriptPathForComparison(candidate))
-          .filter((candidate): candidate is string => typeof candidate === "string"),
-      )
-    : new Set<string>();
-
-  let sentHistory = history;
-  const sseState = SessionHistorySseState.fromRawSnapshot({
-    target: {
-      agentId: target.agentId,
-      sessionEntry: entry,
-      sessionId: entry.sessionId,
-      sessionKey: target.canonicalKey,
-      storePath: target.storePath,
+  const canReadHistory = (
+    client: GatewayClient | null,
+    currentCfg: OpenClawConfig,
+    selected: {
+      agentId: string;
+      canonicalKey: string;
+      storePath: string;
+      entry: NonNullable<typeof entry>;
     },
-    rawMessages: rawSnapshot,
-    rawTranscriptSeq: boundedSnapshot?.totalMessages,
-    totalRawMessages: boundedSnapshot?.totalMessages,
-    transcriptPath: boundedSnapshot?.transcriptPath ?? fullSnapshot?.transcriptPath,
-    maxChars: effectiveMaxChars,
-    limit,
-    cursor,
-  });
-  sentHistory = sseState.snapshot();
-  setSseHeaders(res);
-  res.write("retry: 1000\n\n");
-  sseWrite(res, "history", {
+  ) => {
+    const current = sharing?.readCurrent(currentCfg);
+    const membership =
+      current?.target?.storePath === selected.storePath &&
+      current.target.entry.sessionId === selected.entry.sessionId
+        ? current.membership
+        : undefined;
+    return (
+      createSessionListEntryFilter({ client, cfg: currentCfg, membership })?.(
+        selected.canonicalKey,
+        selected.entry,
+      ) !== false
+    );
+  };
+  if (!entry?.sessionId || !canReadHistory(historyClient, cfg, { ...target, entry })) {
+    sendSessionNotFound();
+    return true;
+  }
+  const limitResult = resolveLimit(url);
+  if (!limitResult.ok) {
+    sendInvalidRequest(res, limitResult.error);
+    return true;
+  }
+  const limit = limitResult.value;
+  const cursor = normalizeOptionalString(url.searchParams.get("cursor"));
+  if (cursor !== undefined && resolveCursorSeq(cursor) === undefined) {
+    sendInvalidRequest(res, "cursor must be a positive integer");
+    return true;
+  }
+  const effectiveMaxChars = DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS;
+  const historyTarget = {
+    agentId: target.agentId,
+    sessionEntry: entry,
+    sessionId: entry.sessionId,
     sessionKey: target.canonicalKey,
-    ...sentHistory,
-  });
-
-  let cleanedUp = false;
-  let streamQueue = Promise.resolve();
-
-  const cleanup = () => {
-    if (cleanedUp) {
-      return;
-    }
-    cleanedUp = true;
-    if (heartbeat) {
-      clearInterval(heartbeat);
-    }
-    if (unsubscribe) {
-      unsubscribe();
-    }
+    storePath: target.storePath,
   };
-
-  const closeStream = () => {
-    cleanup();
-    if (!res.writableEnded) {
-      res.end();
-    }
-  };
-
-  const queueStreamWork = (work: () => Promise<void>) => {
-    streamQueue = streamQueue
-      .then(async () => {
-        if (cleanedUp || res.writableEnded) {
-          return;
-        }
-        await work();
-      })
-      .catch((error: unknown) => {
-        // Surface the underlying error so operators can distinguish transient
-        // infrastructure failures (for example a `getRuntimeConfig()` read error
-        // inside the reauth path) from deliberate revocation, then fail closed.
-        log.warn("session history SSE stream work failed; closing stream", { error });
-        closeStream();
-      });
-  };
-
-  const isStreamStillAuthorized = async (): Promise<boolean> => {
-    const cfgLocal = getRuntimeConfig();
-    const currentRequestAuth = await checkGatewayHttpRequestAuth({
-      req,
-      auth: opts.getResolvedAuth?.() ?? opts.auth,
-      trustedProxies: cfgLocal.gateway?.trustedProxies,
-      allowRealIpFallback: cfgLocal.gateway?.allowRealIpFallback,
-      rateLimiter: opts.rateLimiter,
-      cfg: cfgLocal,
-    });
-    if (!currentRequestAuth.ok) {
+  const streamClosed = createDeferredCore();
+  const publishAuthorizedHistory = async (
+    publish: (presentation: HistoryPresentation) => void,
+  ): Promise<boolean> => {
+    try {
+      const pending = sharing?.prepareRead();
+      if (pending) {
+        await Promise.race([pending, streamClosed.promise]);
+      }
+    } catch {
       return false;
     }
-    const requestedScopes = resolveSharedSecretHttpOperatorScopes(
-      req,
-      currentRequestAuth.requestAuth,
+    const currentConfig = getRuntimeConfig();
+    try {
+      assertSourceCurrent();
+    } catch {
+      return false;
+    }
+    let currentTarget;
+    try {
+      if (source) {
+        const currentEntry = readCapturedSessionActorEntry(source, sessionKey);
+        currentTarget = currentEntry
+          ? {
+              agentId: source.agentId,
+              canonicalKey: sessionKey,
+              storePath: source.path,
+              entry: currentEntry,
+            }
+          : null;
+      } else {
+        currentTarget = sharing!.readCurrent(currentConfig).target;
+      }
+    } catch {
+      return false;
+    }
+    if (
+      currentTarget === null ||
+      currentTarget.agentId !== historyTarget.agentId ||
+      currentTarget.canonicalKey !== historyTarget.sessionKey ||
+      currentTarget.storePath !== historyTarget.storePath ||
+      currentTarget.entry.sessionId !== historyTarget.sessionId ||
+      currentTarget.entry.lifecycleRevision !== entry.lifecycleRevision ||
+      (entry.sessionStartedAt !== undefined &&
+        currentTarget.entry.sessionStartedAt !== entry.sessionStartedAt)
+    ) {
+      return false;
+    }
+    publish(
+      prepareOperatorModelPresentation({
+        cfg: currentConfig,
+        policyConfig: opts.getCommittedRuntimeConfig?.() ?? currentConfig,
+        client: historyClient,
+      }),
     );
-    return authorizeOperatorScopesForMethod("chat.history", requestedScopes).allowed;
+    return true;
   };
 
-  const heartbeat: ReturnType<typeof setInterval> | undefined = setInterval(() => {
-    queueStreamWork(async () => {
-      if (!(await isStreamStillAuthorized())) {
-        closeStream();
-        return;
-      }
-      if (!res.writableEnded) {
-        res.write(": keepalive\n\n");
-      }
+  const snapshotVersion = readSessionTranscriptUpdateVersion();
+  let historySnapshot: Awaited<ReturnType<typeof readSessionHistorySnapshotAsync>>;
+  try {
+    historySnapshot = await readSessionHistorySnapshotAsync({
+      cursor,
+      target: historyTarget,
+      limit,
+      maxChars: effectiveMaxChars,
     });
-  }, 15_000);
+  } catch (error) {
+    const unavailableMessage = resolveSessionHistoryUnavailableMessage(error);
+    if (unavailableMessage === undefined) {
+      throw error;
+    }
+    res.setHeader("Retry-After", "1");
+    sendJson(res, 503, {
+      ok: false,
+      error: {
+        type: "unavailable",
+        message: unavailableMessage,
+        retryable: true,
+      },
+    });
+    return true;
+  }
+  const stream = hasExplicitAcceptableMediaRange(getHeader(req, "accept"), SSE_CONTENT_TYPE);
+  if (
+    !(await publishAuthorizedHistory((presentation) => {
+      if (!stream) {
+        sendJson(res, 200, {
+          sessionKey: target.canonicalKey,
+          ...projectHistory(historySnapshot.history, presentation),
+        });
+      }
+    }))
+  ) {
+    sendSessionNotFound();
+    return true;
+  }
+  if (!stream) {
+    return true;
+  }
 
-  const unsubscribe: (() => void) | undefined = onInternalSessionTranscriptUpdate((update) => {
-    // Filter to candidate sessions synchronously before enqueueing any async
-    // work. Transcript updates use a global fan-out listener, so every
-    // transcript write in the gateway would otherwise append a Promise-chain
-    // entry capturing `update.message` to every open SSE stream's queue —
-    // O(streams × updates) for busy deployments.
-    if (!entry?.sessionId) {
+  const historyStorePath = path.resolve(target.storePath);
+  const historyLifecycleRevision = normalizeOptionalString(entry.lifecycleRevision);
+  const historyDatabasePath = resolveTranscriptPathForComparison(target.readSource?.path);
+  const transcriptCandidates = new Set(
+    resolveSessionTranscriptCandidates(
+      historyTarget.sessionId,
+      target.storePath,
+      undefined,
+      target.agentId,
+    )
+      .map((candidate) => resolveTranscriptPathForComparison(candidate))
+      .filter((candidate): candidate is string => typeof candidate === "string"),
+  );
+
+  const sseState = SessionHistorySseState.fromSnapshot({
+    target: historyTarget,
+    maxChars: effectiveMaxChars,
+    limit,
+    cursor,
+    snapshot: historySnapshot,
+  });
+  let streamStopped = false;
+  let streamQueue = Promise.resolve();
+  let streamQueueRunning = false;
+  const pendingStreamWork: (() => Promise<void>)[] = [];
+  let streamWriteBlocked = false;
+  let resumeStreamWrite: (() => void) | undefined;
+  let pendingRefresh: { run: () => Promise<void>; supersedesInline: boolean } | undefined;
+  const streamResources: {
+    heartbeat?: ReturnType<typeof setInterval>;
+    unsubscribe?: () => void;
+  } = {};
+
+  function handleStreamDrain() {
+    streamWriteBlocked = false;
+    const resume = resumeStreamWrite;
+    resumeStreamWrite = undefined;
+    resume?.();
+  }
+
+  function writeStreamChunk(chunk: string) {
+    streamWriteBlocked = !res.write(chunk);
+  }
+
+  function writeStreamEvent(event: string, payload: unknown) {
+    writeStreamChunk(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+  }
+
+  function writeStreamHistory(
+    snapshot: PaginatedSessionHistory,
+    presentation: HistoryPresentation,
+  ) {
+    writeStreamEvent("history", {
+      sessionKey: target.canonicalKey,
+      ...projectHistory(snapshot, presentation),
+    });
+    sseState.retainRecentMessages(MAX_SESSION_HISTORY_LIMIT);
+  }
+
+  async function publishStream(publish: (presentation: HistoryPresentation) => void) {
+    if (streamWriteBlocked && !isStreamClosed()) {
+      await new Promise<void>((resolve) => {
+        resumeStreamWrite = resolve;
+      });
+    }
+    if (isStreamClosed()) {
       return;
     }
+    const authorized = await publishAuthorizedHistory((presentation) => {
+      if (!isStreamClosed()) {
+        publish(presentation);
+      }
+    });
+    if (!authorized) {
+      closeStream();
+    }
+  }
+
+  function releaseStreamResources() {
+    if (streamStopped) {
+      return;
+    }
+    streamStopped = true;
+    pendingStreamWork.length = 0;
+    pendingRefresh = undefined;
+    handleStreamDrain();
+    res.off("drain", handleStreamDrain);
+    clearInterval(streamResources.heartbeat);
+    streamResources.unsubscribe?.();
+    sharing?.release();
+    streamClosed.resolve();
+  }
+
+  function closeStream() {
+    releaseStreamResources();
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
+  }
+
+  function handleRequestStreamClose() {
+    releaseStreamResources();
+    req.off("close", handleRequestStreamClose);
+    req.off("error", handleRequestStreamError);
+  }
+
+  function handleRequestStreamError(error: Error) {
+    log.warn("session history SSE request stream errored; closing stream", { error });
+    closeStream();
+  }
+
+  function handleResponseStreamFinish() {
+    releaseStreamResources();
+    res.off("finish", handleResponseStreamFinish);
+  }
+
+  function handleResponseStreamClose() {
+    releaseStreamResources();
+    res.off("close", handleResponseStreamClose);
+    res.off("finish", handleResponseStreamFinish);
+    res.off("error", handleResponseStreamError);
+  }
+
+  function handleResponseStreamError(error: Error) {
+    log.warn("session history SSE response stream errored; cleaning up stream", { error });
+    releaseStreamResources();
+  }
+  const isStreamClosed = () => streamStopped || res.writableEnded || res.destroyed;
+
+  req.on("close", handleRequestStreamClose);
+  req.on("error", handleRequestStreamError);
+  res.on("close", handleResponseStreamClose);
+  res.on("finish", handleResponseStreamFinish);
+  res.on("error", handleResponseStreamError);
+  res.on("drain", handleStreamDrain);
+
+  if (
+    !(await publishAuthorizedHistory(() => {
+      setSseHeaders(res);
+      writeStreamChunk("retry: 1000\n\n");
+    }))
+  ) {
+    closeStream();
+  }
+  if (isStreamClosed()) {
+    return true;
+  }
+  async function runStreamQueue() {
+    try {
+      while (!isStreamClosed()) {
+        const work = pendingStreamWork.shift();
+        if (!work) {
+          break;
+        }
+        await work();
+        if (streamWriteBlocked && pendingStreamWork.length > 0) {
+          queueStreamRefresh("backpressure");
+        }
+      }
+    } catch (error) {
+      log.warn("session history SSE stream work failed; closing stream", { error });
+      closeStream();
+    } finally {
+      pendingStreamWork.length = 0;
+      streamQueueRunning = false;
+    }
+  }
+
+  function queueStreamWork(work: () => Promise<void>) {
+    pendingStreamWork.push(work);
+    if (!streamQueueRunning) {
+      streamQueueRunning = true;
+      streamQueue = runStreamQueue();
+    }
+  }
+
+  const streamQueueIsFull = () => pendingStreamWork.length >= MAX_PENDING_HISTORY_STREAM_UPDATES;
+  const queueStreamRefresh = (
+    replacePending: "overflow" | "backpressure" | undefined = streamQueueIsFull()
+      ? "overflow"
+      : undefined,
+  ) => {
+    if (pendingRefresh && (!replacePending || pendingRefresh.supersedesInline)) {
+      return;
+    }
+    if (replacePending) {
+      pendingStreamWork.length = 0;
+    }
+    const refresh = async () => {
+      await publishStream(() => {
+        if (pendingRefresh?.run === refresh) {
+          pendingRefresh = undefined;
+        }
+      });
+      if (!isStreamClosed()) {
+        const snapshot = await sseState.refreshAsync();
+        await publishStream((presentation) => writeStreamHistory(snapshot, presentation));
+      }
+    };
+    pendingRefresh = { run: refresh, supersedesInline: replacePending === "overflow" };
+    queueStreamWork(refresh);
+  };
+
+  queueStreamWork(async () => {
+    if (snapshotVersion !== readSessionTranscriptUpdateVersion()) {
+      await sseState.refreshAsync();
+    }
+    await publishStream((presentation) => writeStreamHistory(sseState.snapshot(), presentation));
+  });
+
+  streamResources.heartbeat = setInterval(() => {
+    if (!streamQueueRunning && !streamWriteBlocked) {
+      queueStreamWork(() => publishStream(() => writeStreamChunk(": keepalive\n\n")));
+    }
+  }, 15_000);
+
+  streamResources.unsubscribe = onInternalSessionTranscriptUpdate((update) => {
+    const updateTarget = update.target;
     const updateMatchesIdentity =
-      update.target?.sessionId === entry.sessionId &&
-      normalizeAgentId(update.target.agentId) === normalizeAgentId(target.agentId);
-    const updatePath = resolveTranscriptPathForComparison(update.sessionFile);
+      updateTarget?.sessionId === historyTarget.sessionId &&
+      normalizeAgentId(updateTarget.agentId) === normalizeAgentId(target.agentId) &&
+      (updateTarget.sessionKey === historyTarget.sessionKey ||
+        resolveSessionStoreKey({
+          cfg: getRuntimeConfig(),
+          sessionKey: updateTarget.sessionKey,
+          storeAgentId: target.agentId,
+        }) === historyTarget.sessionKey);
+    const updateLifecycleRevision = normalizeOptionalString(update.lifecycleRevision);
+    if (updateTarget && !updateMatchesIdentity) {
+      return;
+    }
+    const updatePath = resolveTranscriptUpdatePathForComparison(update);
     if (!updateMatchesIdentity && (!updatePath || !transcriptCandidates.has(updatePath))) {
       return;
     }
+    if (
+      updateLifecycleRevision !== historyLifecycleRevision ||
+      update.message === undefined ||
+      limit !== undefined ||
+      cursor !== undefined
+    ) {
+      queueStreamRefresh();
+      return;
+    }
+    const updateStorePath = updateTarget?.storePath
+      ? path.resolve(updateTarget.storePath)
+      : undefined;
+    const updateMatchesStore = updateStorePath?.endsWith(".sqlite")
+      ? historyDatabasePath !== undefined &&
+        resolveTranscriptUpdatePathForComparison(update, "storePath") === historyDatabasePath
+      : updateStorePath === historyStorePath;
+    if (updateTarget?.sessionKey !== historyTarget.sessionKey || !updateMatchesStore) {
+      queueStreamRefresh();
+      return;
+    }
+    if (streamWriteBlocked || streamQueueIsFull() || pendingRefresh?.supersedesInline) {
+      queueStreamRefresh();
+      return;
+    }
+    pendingRefresh = undefined;
     queueStreamWork(async () => {
-      if (res.writableEnded) {
-        return;
-      }
-      if (!(await isStreamStillAuthorized())) {
-        closeStream();
-        return;
-      }
-      if (update.message !== undefined) {
-        if (limit === undefined && cursor === undefined) {
-          if (sseState.shouldRefreshForTranscriptPath(updatePath)) {
-            sentHistory = await sseState.refreshAsync();
-            sseWrite(res, "history", {
-              sessionKey: target.canonicalKey,
-              ...sentHistory,
-            });
-            return;
-          }
-          const nextEvent = sseState.appendInlineMessage({
+      let refresh = false;
+      const append = sseState.shouldRefreshForTranscriptPath(updatePath)
+        ? undefined
+        : await sseState.prepareInlineMessage({
             message: update.message,
             messageId: update.messageId,
             messageSeq: update.messageSeq,
           });
-          if (!nextEvent) {
-            return;
-          }
-          if (nextEvent.shouldRefresh) {
-            sentHistory = await sseState.refreshAsync();
-            sseWrite(res, "history", {
-              sessionKey: target.canonicalKey,
-              ...sentHistory,
-            });
-            return;
-          }
-          if (nextEvent.message === undefined) {
-            return;
-          }
-          sentHistory = sseState.snapshot();
-          sseWrite(res, "message", {
-            sessionKey: target.canonicalKey,
-            message: nextEvent.message,
-            ...(typeof update.messageId === "string" ? { messageId: update.messageId } : {}),
-            messageSeq: nextEvent.messageSeq,
-          });
+      await publishStream((presentation) => {
+        if (!append) {
+          refresh = true;
           return;
         }
-      }
-      sentHistory = await sseState.refreshAsync();
-      sseWrite(res, "history", {
-        sessionKey: target.canonicalKey,
-        ...sentHistory,
+        const nextEvent = append();
+        refresh = nextEvent?.shouldRefresh === true;
+        if (refresh || nextEvent?.message === undefined) {
+          return;
+        }
+        sseState.retainRecentMessages(MAX_SESSION_HISTORY_LIMIT);
+        writeStreamEvent("message", {
+          sessionKey: target.canonicalKey,
+          message: presentation ? presentation.message(nextEvent.message) : nextEvent.message,
+          ...(typeof update.messageId === "string" ? { messageId: update.messageId } : {}),
+          messageSeq: nextEvent.messageSeq,
+        });
       });
+      if (refresh && !isStreamClosed()) {
+        const snapshot = await sseState.refreshAsync();
+        await publishStream((presentation) => writeStreamHistory(snapshot, presentation));
+      }
     });
   });
-  req.on("close", cleanup);
-  res.on("close", cleanup);
-  res.on("finish", cleanup);
+  sharingLifetime.transferred = true;
+  if (source) {
+    await streamClosed.promise;
+    await streamQueue;
+  }
   return true;
 }

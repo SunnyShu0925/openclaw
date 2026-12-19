@@ -1,24 +1,12 @@
-// Config-facing runtime facade for memory host packages.
-// This keeps memory plugins off broader core config modules and their private helpers.
+export type { OpenClawConfig } from "../../../../src/config/types.openclaw.js";
 export {
-  getRuntimeConfig,
   hasConfiguredSecretInput,
-  loadConfig,
   normalizeResolvedSecretInputString,
-  parseDurationMs,
-  parseNonNegativeByteSize,
-  resolveSessionTranscriptsDirForAgent,
-  resolveStateDir,
-} from "./openclaw-runtime.js";
-export type {
-  MemoryBackend,
-  MemoryCitationsMode,
-  MemoryQmdConfig,
-  MemoryQmdIndexPath,
-  MemoryQmdMcporterConfig,
-  MemoryQmdSearchMode,
-  MemorySearchConfig,
-  OpenClawConfig,
-  SecretInput,
-  SessionSendPolicyConfig,
-} from "./openclaw-runtime.js";
+} from "../../../../src/config/types.secrets.js";
+export type { SecretInput } from "../../../../src/config/types.secrets.js";
+export { parseDurationMs } from "../../../../src/cli/parse-duration.js";
+export { parseNonNegativeByteSize } from "../../../../src/config/byte-size.js";
+export { resolveSessionTranscriptsDirForAgent } from "../../../../src/config/sessions/paths.js";
+export { resolveStateDir } from "../../../../src/config/paths.js";
+export type { MemoryCitationsMode } from "../../../../src/config/types.memory.js";
+export type { MemorySearchConfig } from "../../../../src/config/types.tools.js";

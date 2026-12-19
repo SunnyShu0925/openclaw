@@ -1,151 +1,341 @@
-// Persists queued session deliveries for retry and recovery.
-import type { ChatType } from "../channels/chat-type.js";
-import { sha256Hex } from "./crypto-digest.js";
+import path from "node:path";
+import { getRuntimeConfig } from "../config/config.js";
+import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
+import { withSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
 import {
-  deleteDeliveryQueueEntry,
-  loadDeliveryQueueEntries,
-  loadDeliveryQueueEntry,
-  moveDeliveryQueueEntryToFailed,
-  updateDeliveryQueueEntry,
-  upsertDeliveryQueueEntry,
-  type DeliveryQueueRowMetadata,
-} from "./delivery-queue-sqlite.js";
-import { generateSecureUuid } from "./secure-random.js";
+  assertExpectedExistingSession,
+  ExpectedExistingSessionChangedError,
+} from "../gateway/server-methods/agent-expected-session.js";
+import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
+import {
+  captureSessionTarget,
+  beginSessionEffect,
+} from "../sessions/session-controller.lifecycle.js";
+import { parseCronRunScopeSuffix } from "../sessions/session-key-utils.js";
+import type { OpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.types.js";
+import { runOpenClawStateWorkerOperation } from "../state/openclaw-state-worker-store.js";
+import { bindDeliveryQueueEntry } from "./delivery-queue-sqlite-bound.js";
+import {
+  prepareClaimedSessionDelivery,
+  SESSION_DELIVERY_QUEUE_NAME,
+  SessionDeliveryAcknowledgementFinalizeError,
+  SessionDeliveryAttemptStartError,
+  SessionDeliveryDeadLetteredError,
+  type QueuedSessionDelivery,
+  type QueuedSessionDeliveryPayload,
+  type SessionDeliverySettledOutcome,
+  type SessionDeliveryCandidateMedia,
+  type SessionDeliveryRequesterBinding,
+} from "./session-delivery-queue.records.js";
+import type { SessionDeliveryWorkerOperations } from "./session-delivery-queue.worker.js";
+import { createSqliteWorkerWriteAdmission } from "./sqlite-worker-store.js";
 
-// Session delivery queue persists session-scoped messages until channel
-// delivery acknowledges them or recovery exhausts retry policy.
-const QUEUE_NAME = "session";
-
-type SessionDeliveryContext = {
-  channel?: string;
-  to?: string;
-  accountId?: string;
-  threadId?: string | number;
-};
-
-type SessionDeliveryRetryPolicy = {
-  maxRetries?: number;
-};
-
-export type SessionDeliveryRoute = {
-  channel: string;
-  to: string;
-  accountId?: string;
-  replyToId?: string;
-  threadId?: string;
-  chatType: ChatType;
-};
-
-/** Payload variants that can be replayed by session delivery recovery. */
-export type QueuedSessionDeliveryPayload =
-  | ({
-      kind: "systemEvent";
-      sessionKey: string;
-      text: string;
-      deliveryContext?: SessionDeliveryContext;
-      idempotencyKey?: string;
-    } & SessionDeliveryRetryPolicy)
-  | ({
-      kind: "agentTurn";
-      sessionKey: string;
-      message: string;
-      messageId: string;
-      expectedSessionId?: string;
-      route?: SessionDeliveryRoute;
-      deliveryContext?: SessionDeliveryContext;
-      idempotencyKey?: string;
-    } & SessionDeliveryRetryPolicy);
-
-export type QueuedSessionDelivery = QueuedSessionDeliveryPayload & {
-  id: string;
-  enqueuedAt: number;
-  retryCount: number;
-  lastAttemptAt?: number;
-  lastError?: string;
-};
-
-function buildEntryId(idempotencyKey?: string): string {
-  if (!idempotencyKey) {
-    return generateSecureUuid();
-  }
-  return sha256Hex(idempotencyKey);
+export function sessionDeliveryRequesterMatchesConfiguredStore(
+  binding: Pick<SessionDeliveryRequesterBinding, "agentId" | "storePath">,
+  env: NodeJS.ProcessEnv,
+  cfg = getRuntimeConfig(),
+): boolean {
+  return (
+    path.resolve(binding.storePath) ===
+    path.resolve(resolveSessionStorePathCore(cfg.session?.store, { agentId: binding.agentId, env }))
+  );
 }
 
-function queuedSessionDeliveryMetadata(entry: QueuedSessionDelivery): DeliveryQueueRowMetadata {
-  const route = entry.kind === "agentTurn" ? entry.route : undefined;
-  return {
-    entryKind: entry.kind,
-    sessionKey: entry.sessionKey,
-    channel: route?.channel ?? entry.deliveryContext?.channel,
-    target: route?.to ?? entry.deliveryContext?.to,
-    accountId: route?.accountId ?? entry.deliveryContext?.accountId,
+export async function withSessionDeliveryEnqueueAdmission<T>(
+  payload: QueuedSessionDeliveryPayload,
+  context: OpenClawStateWorkerContext,
+  run: (assertCurrent: () => void) => T | Promise<T>,
+): Promise<T> {
+  const binding =
+    payload.kind !== "systemEvent" && payload.requesterBinding
+      ? { ...payload.requesterBinding }
+      : undefined;
+  const sessionKey = payload.sessionKey;
+  const unavailable = "session delivery original requester is no longer available";
+  const assertQueueCurrent = () => {
+    context.admission.assertCurrent();
+    if (binding && !sessionDeliveryRequesterMatchesConfiguredStore(binding, context.environment)) {
+      throw new SessionDeliveryDeadLetteredError(unavailable);
+    }
   };
+  assertQueueCurrent();
+  if (!binding && !parseCronRunScopeSuffix(sessionKey).runId) {
+    return await run(assertQueueCurrent);
+  }
+  if (binding && binding.sessionKey !== sessionKey) {
+    throw new SessionDeliveryDeadLetteredError(unavailable);
+  }
+  const agentId = binding?.agentId ?? resolveAgentIdFromSessionKey(sessionKey);
+  const storePath =
+    binding?.storePath ??
+    resolveSessionStorePathCore(getRuntimeConfig().session?.store, {
+      agentId,
+      env: context.environment,
+    });
+  const scope = {
+    agentId,
+    storePath,
+    sessionKey,
+    env: context.environment,
+    hydrateSkillPromptRefs: false,
+  };
+  const readEntry = () =>
+    withSessionEntryReadOnlyInWorker(scope, assertQueueCurrent, async (read) => {
+      if (!read.ok) {
+        throw read.error;
+      }
+      if (!read.value) {
+        throw new SessionDeliveryDeadLetteredError(unavailable);
+      }
+      return read.value;
+    });
+  const original = await readEntry();
+  const constraint = binding ?? {
+    sessionId: original.sessionId,
+    lifecycleRevision: original.lifecycleRevision ?? null,
+  };
+  let interruption: Error | undefined;
+  let lease: Awaited<ReturnType<typeof beginSessionEffect>> | undefined;
+  try {
+    lease = await beginSessionEffect({
+      producer: "session-delivery-queue",
+      target: captureSessionTarget({
+        storeScope: storePath,
+        sessionKey,
+        incarnation: constraint.sessionId,
+        agentId,
+      }),
+      assertAllowed: async (signal) => {
+        signal.throwIfAborted();
+        assertExpectedExistingSession({
+          constraint,
+          entry: await readEntry(),
+          message: unavailable,
+        });
+      },
+      onInterrupt(reason) {
+        interruption = reason ?? new Error("session delivery admission interrupted");
+      },
+    });
+    const assertCurrent = () => {
+      assertQueueCurrent();
+      if (interruption) {
+        throw interruption;
+      }
+      if (!lease?.isActive()) {
+        throw new Error("session delivery admission closed");
+      }
+    };
+    return await lease.run(async () => await run(assertCurrent));
+  } catch (error) {
+    if (error instanceof ExpectedExistingSessionChangedError) {
+      throw new SessionDeliveryDeadLetteredError(unavailable);
+    }
+    throw error;
+  } finally {
+    lease?.release();
+  }
 }
 
-/** Enqueue a session delivery and return its durable id. */
-export async function enqueueSessionDelivery(
-  params: QueuedSessionDeliveryPayload,
-  stateDir?: string,
-): Promise<string> {
-  const id = buildEntryId(params.idempotencyKey);
+function executeSessionDelivery<Key extends keyof SessionDeliveryWorkerOperations>(
+  context: OpenClawStateWorkerContext,
+  command: { type: Key; input: SessionDeliveryWorkerOperations[Key]["input"] },
+): Promise<SessionDeliveryWorkerOperations[Key]["output"]> {
+  return runOpenClawStateWorkerOperation(context, (scope) => scope.execute(command));
+}
 
-  if (params.idempotencyKey && loadDeliveryQueueEntry(QUEUE_NAME, id, stateDir)) {
-    return id;
-  }
-
-  const entry: QueuedSessionDelivery = {
-    ...params,
-    id,
-    enqueuedAt: Date.now(),
-    retryCount: 0,
-  };
-  upsertDeliveryQueueEntry({
-    queueName: QUEUE_NAME,
+function prepareEntry(
+  entry: QueuedSessionDelivery,
+  mode: "insert" | "update",
+): ReturnType<typeof bindDeliveryQueueEntry> {
+  return bindDeliveryQueueEntry({
+    queueName: SESSION_DELIVERY_QUEUE_NAME,
     entry,
-    metadata: queuedSessionDeliveryMetadata(entry),
-    stateDir,
+    ...(mode === "insert" ? { insertOnly: true } : { updatePendingOnly: true }),
   });
-  return id;
 }
 
-/** Acknowledge a successfully delivered session entry. */
-export async function ackSessionDelivery(id: string, stateDir?: string): Promise<void> {
-  deleteDeliveryQueueEntry(QUEUE_NAME, id, stateDir);
+function publishSessionDelivery<
+  Key extends "sessionDelivery.enqueue" | "sessionDelivery.enqueueClaimed",
+>(
+  entry: QueuedSessionDelivery,
+  type: Key,
+  context: OpenClawStateWorkerContext,
+): Promise<SessionDeliveryWorkerOperations[Key]["output"]> {
+  const input = prepareEntry(entry, "insert");
+  const publish = (assertCurrent: () => void) =>
+    runOpenClawStateWorkerOperation(context, (scope) => scope.execute<Key>({ type, input }), {
+      assertCurrent,
+      createAdmission: createSqliteWorkerWriteAdmission(assertCurrent, [
+        context.admission.databasePath,
+      ]),
+    });
+  if (entry.kind === "mediaCandidate") {
+    return publish(() => context.admission.assertCurrent());
+  }
+  return withSessionDeliveryEnqueueAdmission(entry, context, publish);
 }
 
-/** Record a failed delivery attempt and increment retry metadata. */
+export async function enqueueClaimedSessionDelivery(
+  params: QueuedSessionDeliveryPayload,
+  initialAttemptLeaseMs: number,
+  context: OpenClawStateWorkerContext,
+): Promise<SessionDeliveryWorkerOperations["sessionDelivery.enqueueClaimed"]["output"]> {
+  return publishSessionDelivery(
+    prepareClaimedSessionDelivery(params, initialAttemptLeaseMs),
+    "sessionDelivery.enqueueClaimed",
+    context,
+  );
+}
+
+export async function releaseSessionDeliveryClaim(
+  id: string,
+  context: OpenClawStateWorkerContext,
+): Promise<void> {
+  return executeSessionDelivery(context, { type: "sessionDelivery.releaseClaim", input: { id } });
+}
+
+export async function setSessionDeliveryMediaReview(
+  entry: QueuedSessionDelivery,
+  taskId: string,
+  disposition: "approved" | "superseded",
+  context: OpenClawStateWorkerContext,
+  media?: SessionDeliveryCandidateMedia,
+) {
+  const write = (assertCurrent: () => void) =>
+    runOpenClawStateWorkerOperation(
+      context,
+      (scope) =>
+        scope.execute({
+          type: "sessionDelivery.setMediaReview",
+          input: { id: entry.id, sessionKey: entry.sessionKey, taskId, disposition, media },
+        }),
+      {
+        assertCurrent,
+        createAdmission: createSqliteWorkerWriteAdmission(assertCurrent, [
+          context.admission.databasePath,
+        ]),
+      },
+    );
+  return disposition === "superseded"
+    ? write(() => context.admission.assertCurrent())
+    : withSessionDeliveryEnqueueAdmission(entry, context, write);
+}
+
+export async function deferSessionDelivery(
+  id: string,
+  delayMs: number,
+  context: OpenClawStateWorkerContext,
+): Promise<void> {
+  return executeSessionDelivery(context, { type: "sessionDelivery.defer", input: { id, delayMs } });
+}
+
+export async function mergeSessionDeliveryPreparedMediaBlocks(
+  id: string,
+  mediaUrl: string,
+  blocks: Array<Record<string, unknown>>,
+  context: OpenClawStateWorkerContext,
+): Promise<Array<Record<string, unknown>>> {
+  const result = await executeSessionDelivery(context, {
+    type: "sessionDelivery.mergePreparedMedia",
+    input: { id, mediaUrl, blocksJson: JSON.stringify(blocks) },
+  });
+  return result.source === "input" ? blocks : result.blocks;
+}
+
+export async function markSessionDeliveryAttemptStarted(
+  entry: QueuedSessionDelivery,
+  context: OpenClawStateWorkerContext,
+): Promise<void> {
+  try {
+    await executeSessionDelivery(context, {
+      type: "sessionDelivery.markAttemptStarted",
+      input: prepareEntry(
+        { ...entry, deliveryStartedAt: entry.deliveryStartedAt ?? Date.now() },
+        "update",
+      ),
+    });
+  } catch (error) {
+    throw new SessionDeliveryAttemptStartError(
+      `Session delivery ${entry.id} could not persist attempt ownership`,
+      { cause: error },
+    );
+  }
+}
+
+export async function markSessionDeliverySettlement(
+  entry: QueuedSessionDelivery,
+  outcome: SessionDeliverySettledOutcome,
+  context: OpenClawStateWorkerContext,
+): Promise<void> {
+  try {
+    await executeSessionDelivery(context, {
+      type: "sessionDelivery.markSettlement",
+      input: prepareEntry(
+        {
+          ...entry,
+          settlementOutcome: outcome,
+          ...(outcome === "recovered"
+            ? { acknowledgedAt: entry.acknowledgedAt ?? Date.now() }
+            : {}),
+        },
+        "update",
+      ),
+    });
+  } catch (error) {
+    throw new SessionDeliveryAcknowledgementFinalizeError(entry.id, { cause: error });
+  }
+}
+
+export async function completeSessionDelivery(
+  id: string,
+  context: OpenClawStateWorkerContext,
+): Promise<void> {
+  try {
+    await executeSessionDelivery(context, { type: "sessionDelivery.complete", input: { id } });
+  } catch (error) {
+    throw new SessionDeliveryAcknowledgementFinalizeError(id, { cause: error });
+  }
+}
+
 export async function failSessionDelivery(
   id: string,
   error: string,
-  stateDir?: string,
+  context: OpenClawStateWorkerContext,
+  options?: { releaseAttemptOwnership?: boolean },
 ): Promise<void> {
-  updateDeliveryQueueEntry(QUEUE_NAME, id, stateDir, (entry) => {
-    const queued = entry as QueuedSessionDelivery;
-    return {
-      ...queued,
-      retryCount: queued.retryCount + 1,
-      lastAttemptAt: Date.now(),
-      lastError: error,
-    };
+  return executeSessionDelivery(context, {
+    type: "sessionDelivery.fail",
+    input: { id, error, ...options },
   });
 }
 
-/** Load one pending session delivery by durable id. */
 export async function loadPendingSessionDelivery(
   id: string,
-  stateDir?: string,
+  context: OpenClawStateWorkerContext,
 ): Promise<QueuedSessionDelivery | null> {
-  return loadDeliveryQueueEntry(QUEUE_NAME, id, stateDir) as QueuedSessionDelivery | null;
+  const entry = await executeSessionDelivery(context, {
+    type: "sessionDelivery.load",
+    input: { id },
+  });
+  context.admission.assertCurrent();
+  return entry;
 }
 
-/** Load all pending session deliveries in retry order. */
 export async function loadPendingSessionDeliveries(
-  stateDir?: string,
+  context: OpenClawStateWorkerContext,
 ): Promise<QueuedSessionDelivery[]> {
-  return loadDeliveryQueueEntries(QUEUE_NAME, stateDir) as QueuedSessionDelivery[];
+  const entries = await executeSessionDelivery(context, {
+    type: "sessionDelivery.list",
+    input: undefined,
+  });
+  context.admission.assertCurrent();
+  return entries;
 }
 
-/** Move an exhausted session delivery out of the pending queue. */
-export async function moveSessionDeliveryToFailed(id: string, stateDir?: string): Promise<void> {
-  moveDeliveryQueueEntryToFailed(QUEUE_NAME, id, stateDir);
+export async function moveSessionDeliveryToFailed(
+  id: string,
+  context: OpenClawStateWorkerContext,
+): Promise<void> {
+  return executeSessionDelivery(context, { type: "sessionDelivery.moveToFailed", input: { id } });
 }

@@ -1,4 +1,5 @@
-// Matrix API module exposes the plugin public contract.
+import { chunkTextForOutbound as chunkTextForOutboundSdk } from "openclaw/plugin-sdk/text-chunking";
+
 export {
   type MatrixResolvedStringField,
   type MatrixResolvedStringValues,
@@ -25,8 +26,6 @@ export {
   resolveMatrixCredentialsFilename,
   resolveMatrixCredentialsPath,
   resolveMatrixHomeserverKey,
-  resolveMatrixLegacyFlatStoragePaths,
-  resolveMatrixLegacyFlatStoreRoot,
   sanitizeMatrixPathSegment,
 } from "./src/storage-paths.js";
 export { ensureMatrixSdkInstalled, isMatrixSdkAvailable } from "./src/matrix/deps.js";
@@ -36,13 +35,14 @@ export {
   createPinnedDispatcher,
   resolvePinnedHostnameWithPolicy,
   ssrfPolicyFromDangerouslyAllowPrivateNetwork,
-  ssrfPolicyFromAllowPrivateNetwork,
   type LookupFn,
   type SsrFPolicy,
 } from "openclaw/plugin-sdk/ssrf-runtime";
 export {
   setMatrixThreadBindingIdleTimeoutBySessionKey,
+  setMatrixThreadBindingIdleTimeoutBySessionKeyAsync,
   setMatrixThreadBindingMaxAgeBySessionKey,
+  setMatrixThreadBindingMaxAgeBySessionKeyAsync,
 } from "./src/matrix/thread-bindings-shared.js";
 export { setMatrixRuntime } from "./src/runtime.js";
 export { writeJsonFileAtomically } from "openclaw/plugin-sdk/json-store";
@@ -57,6 +57,12 @@ export type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
 export type { WizardPrompter } from "openclaw/plugin-sdk/setup";
 
 export function chunkTextForOutbound(text: string, limit: number): string[] {
+  if (text.length === 0 || limit <= 0) {
+    return [text];
+  }
+  if (Number.isFinite(limit) && limit > 0 && !Number.isInteger(limit)) {
+    return chunkTextForOutboundSdk(text, limit);
+  }
   const chunks: string[] = [];
   let remaining = text;
   while (remaining.length > limit) {
@@ -66,7 +72,7 @@ export function chunkTextForOutbound(text: string, limit: number): string[] {
     chunks.push(remaining.slice(0, breakAt).trimEnd());
     remaining = remaining.slice(breakAt).trimStart();
   }
-  if (remaining.length > 0 || text.length === 0) {
+  if (remaining.length > 0) {
     chunks.push(remaining);
   }
   return chunks;

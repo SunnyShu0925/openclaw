@@ -1,27 +1,71 @@
-/**
- * Enriches Codex usage-limit failures with current rate-limit information and
- * marks blocked auth profiles when Codex exposes a reset time.
- */
 import {
+  AgentHarnessModelRequestPolicyError,
+  AgentHarnessRuntimeUpdateRequiredError,
   embeddedAgentLog,
   formatErrorMessage,
-  type EmbeddedRunAttemptParams,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { markAuthProfileBlockedUntil } from "openclaw/plugin-sdk/agent-runtime";
+import { readStringField as readString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import type { CodexRunAttemptParams } from "./attempt-params.js";
 import { CODEX_CONTROL_METHODS } from "./capabilities.js";
 import type { CodexAppServerClient } from "./client.js";
+import { resolveMacOSDesktopCodexAppPathCandidates } from "./desktop-app-paths.js";
+import { isJsonObject, type CodexServerNotification, type JsonValue } from "./protocol.js";
 import {
-  isJsonObject,
-  type CodexServerNotification,
-  type JsonObject,
-  type JsonValue,
-} from "./protocol.js";
-import { readRecentCodexRateLimits, rememberCodexRateLimits } from "./rate-limit-cache.js";
+  readCodexRateLimitsRevision,
+  readRecentCodexRateLimits,
+  rememberCodexRateLimitsRead,
+} from "./rate-limit-cache.js";
 import {
   formatCodexUsageLimitErrorMessage,
+  readCodexRateLimitReachedType,
   resolveCodexUsageLimitResetAtMs,
   shouldRefreshCodexRateLimitsForUsageLimitMessage,
 } from "./rate-limits.js";
+import { CodexAppServerRpcError } from "./rpc-error.js";
+import { getSharedCodexAppServerClientState } from "./shared-client-lifecycle.js";
+
+export type CodexRuntimeUpdateFacts = {
+  serverVersion?: string;
+  source?: "global" | "desktop" | "config" | "env" | "remote";
+  command?: string;
+};
+
+export function readCodexRuntimeUpdateFacts(client: CodexAppServerClient): CodexRuntimeUpdateFacts {
+  const start = getSharedCodexAppServerClientState().startMetadata.get(client)?.startOptions;
+  const serverVersion = client.getServerVersion();
+  if (start && start.transport !== "stdio") {
+    return { serverVersion, source: "remote" };
+  }
+  if (start?.commandSource === "config" || start?.commandSource === "env") {
+    return { serverVersion, source: start.commandSource, command: start.command };
+  }
+  const desktopApp =
+    start?.commandSource === "resolved-managed"
+      ? resolveMacOSDesktopCodexAppPathCandidates().find(
+          (candidate) => candidate.appServerCommandPath === start.command,
+        )
+      : undefined;
+  if (desktopApp) {
+    return { serverVersion, source: "desktop", command: desktopApp.appName.replace(/\.app$/, "") };
+  }
+  return { serverVersion, source: "global" };
+}
+
+function formatCodexUpdateInstruction(facts: CodexRuntimeUpdateFacts): string {
+  switch (facts.source) {
+    case "remote":
+      return "Update the Codex app-server this Gateway connects to, then restart it.";
+    case "desktop":
+      return `Update the ${facts.command} desktop app, which provides this Codex, then restart the Gateway.`;
+    case "config":
+      return `Update the Codex at ${facts.command} (set by plugins.entries.codex.config.appServer.command), then restart the Gateway.`;
+    case "env":
+      return `Update the Codex at ${facts.command} (set by OPENCLAW_CODEX_APP_SERVER_BIN), then restart the Gateway.`;
+    default:
+      return 'Update your global Codex with "npm i -g @openai/codex", then restart the Gateway.';
+  }
+}
 
 const CODEX_USAGE_LIMIT_RATE_LIMIT_REFRESH_TIMEOUT_MS = 5_000;
 
@@ -34,12 +78,146 @@ type CodexUsageLimitErrorSource = {
 
 type CodexUsageLimitErrorResult = {
   message: string;
+  promptError: Error;
   rateLimitsForProfile?: JsonValue;
 };
 
-/** Marks a Codex auth profile blocked until the reset time advertised by rate limits. */
+export class CodexUsageLimitPromptError extends Error {
+  readonly status = 429;
+
+  constructor(
+    message: string,
+    readonly nativeMessage?: string | null,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+export function resolveCodexPromptError(
+  source: Pick<CodexUsageLimitErrorSource, "message" | "codexErrorInfo" | "rateLimits">,
+  runtime: { model: string } & CodexRuntimeUpdateFacts,
+): string | Error | undefined {
+  const usageLimitMessage = formatCodexUsageLimitErrorMessage(source);
+  if (usageLimitMessage) {
+    return new CodexUsageLimitPromptError(
+      usageLimitMessage,
+      source.message,
+      readCodexRateLimitReachedType(source.rateLimits),
+    );
+  }
+  const info = source.codexErrorInfo;
+  let status =
+    info === "rateLimitExceeded"
+      ? 429
+      : info === "serverOverloaded"
+        ? 503
+        : info === "internalServerError"
+          ? 500
+          : undefined;
+  if (isJsonObject(info)) {
+    for (const variant of [
+      "httpConnectionFailed",
+      "responseStreamConnectionFailed",
+      "responseStreamDisconnected",
+      "responseTooManyFailedAttempts",
+    ]) {
+      const detail = info[variant];
+      if (isJsonObject(detail) && typeof detail.httpStatusCode === "number") {
+        status = detail.httpStatusCode;
+        break;
+      }
+    }
+  }
+  if (
+    isJsonObject(info) &&
+    Object.keys(info).length === 1 &&
+    isJsonObject(info.httpConnectionFailed) &&
+    info.httpConnectionFailed.httpStatusCode === 403 &&
+    isRequestPolicyDenial(source.message)
+  ) {
+    return new AgentHarnessModelRequestPolicyError();
+  }
+  if (isChatGptModelVersionError(source.message, info)) {
+    const version = runtime.serverVersion ? ` than ${runtime.serverVersion}` : "";
+    embeddedAgentLog.warn("codex app-server model requires a newer Codex", {
+      ...runtime,
+      nativeMessage: source.message,
+    });
+    return Object.assign(
+      new AgentHarnessRuntimeUpdateRequiredError(
+        `${runtime.model} needs a newer Codex${version}. ${formatCodexUpdateInstruction(runtime)} Or choose another model.`,
+      ),
+      { nativeMessage: source.message, ...(status === undefined ? {} : { status }) },
+    );
+  }
+  return status === undefined
+    ? (source.message ?? undefined)
+    : Object.assign(new Error(source.message ?? "codex app-server error"), {
+        status,
+        ...(info === "serverOverloaded" ? { code: "OVERLOADED" } : {}),
+      });
+}
+
+function isChatGptModelVersionError(
+  message: string | null | undefined,
+  codexErrorInfo: JsonValue | null | undefined,
+): boolean {
+  const phrase = "not supported when using Codex with a ChatGPT account";
+  if (!message?.includes(phrase)) {
+    return false;
+  }
+  if (codexErrorInfo === "modelNotFound") {
+    return true;
+  }
+  const start = message.indexOf("{");
+  const end = message.lastIndexOf("}");
+  if (start === -1 || end < start) {
+    return false;
+  }
+  try {
+    const body: unknown = JSON.parse(message.slice(start, end + 1));
+    return (
+      isJsonObject(body) &&
+      isJsonObject(body.error) &&
+      body.error.code === "model_not_found" &&
+      typeof body.error.message === "string" &&
+      body.error.message.includes(phrase)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isRequestPolicyDenial(message: string | null | undefined): boolean {
+  const prefix = "unexpected status 403 Forbidden: ";
+  if (!message || message.length > 8_192 || !message.startsWith(prefix)) {
+    return false;
+  }
+  const body = message.slice(prefix.length);
+  for (let end = body.indexOf("}"); end !== -1; end = body.indexOf("}", end + 1)) {
+    const suffix = body.slice(end + 1);
+    if (
+      suffix &&
+      !/^, (?:url|cf-ray|request id|auth error|auth error code): [^\r\n]*$/.test(suffix)
+    ) {
+      continue;
+    }
+    try {
+      const error: unknown = JSON.parse(body.slice(0, end + 1));
+      return (
+        isJsonObject(error) &&
+        error.error === "middleware_denied" &&
+        error.reason_code === "request_credential_denied" &&
+        error.layer === "l7"
+      );
+    } catch {}
+  }
+  return false;
+}
+
 export async function markCodexAuthProfileBlockedFromRateLimits(params: {
-  params: EmbeddedRunAttemptParams;
+  params: CodexRunAttemptParams;
   authProfileId?: string;
   rateLimits?: JsonValue;
 }): Promise<void> {
@@ -69,44 +247,52 @@ export async function markCodexAuthProfileBlockedFromRateLimits(params: {
   }
 }
 
-/** Formats a turn-start usage-limit error, refreshing rate limits when needed. */
-export async function formatCodexTurnStartUsageLimitError(params: {
+export async function resolveCodexTurnStartError(params: {
   client: CodexAppServerClient;
+  model: string;
   error: unknown;
-  pendingNotifications: CodexServerNotification[];
+  errorNotification?: CodexServerNotification;
+  rateLimitsRevisionBeforeTurnStart?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<CodexUsageLimitErrorResult | undefined> {
-  return refreshCodexUsageLimitError({
-    client: params.client,
-    source: readCodexTurnStartUsageLimitErrorSource(params.error, params.pendingNotifications),
-    timeoutMs: params.timeoutMs,
-    signal: params.signal,
+  const source = readCodexTurnStartUsageLimitErrorSource(
+    params.client,
+    params.error,
+    params.errorNotification,
+    params.rateLimitsRevisionBeforeTurnStart,
+  );
+  const usageLimit = await refreshCodexUsageLimitError({ ...params, source });
+  if (usageLimit) {
+    return usageLimit;
+  }
+  const promptError = resolveCodexPromptError(source, {
+    model: params.model,
+    ...readCodexRuntimeUpdateFacts(params.client),
   });
+  return promptError instanceof Error ? { message: promptError.message, promptError } : undefined;
 }
 
-/** Refreshes a generic prompt usage-limit message into a reset-aware message. */
 export async function refreshCodexUsageLimitPromptError(params: {
   client: CodexAppServerClient;
-  message: string | undefined;
+  promptError: unknown;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<string | undefined> {
-  if (!shouldRefreshCodexRateLimitsForUsageLimitMessage(params.message)) {
+}): Promise<CodexUsageLimitErrorResult | undefined> {
+  if (
+    !(params.promptError instanceof CodexUsageLimitPromptError) ||
+    !shouldRefreshCodexRateLimitsForUsageLimitMessage(params.promptError.message)
+  ) {
     return undefined;
   }
-  return (
-    await refreshCodexUsageLimitError({
-      client: params.client,
-      source: {
-        message: params.message,
-        codexErrorInfo: "usageLimitExceeded",
-        rateLimits: readRecentCodexRateLimits(),
-      },
-      timeoutMs: params.timeoutMs,
-      signal: params.signal,
-    })
-  )?.message;
+  return refreshCodexUsageLimitError({
+    ...params,
+    source: {
+      message: params.promptError.nativeMessage,
+      codexErrorInfo: "usageLimitExceeded",
+      rateLimits: readRecentCodexRateLimits(params.client),
+    },
+  });
 }
 
 async function refreshCodexUsageLimitError(params: {
@@ -116,38 +302,30 @@ async function refreshCodexUsageLimitError(params: {
   signal?: AbortSignal;
 }): Promise<CodexUsageLimitErrorResult | undefined> {
   const initialMessage = formatCodexUsageLimitErrorMessage(params.source);
-  if (!shouldRefreshCodexRateLimitsForUsageLimitMessage(initialMessage)) {
-    return initialMessage
-      ? {
-          message: initialMessage,
-          ...(params.source.rateLimitsTrustedForProfile
-            ? { rateLimitsForProfile: params.source.rateLimits }
-            : {}),
-        }
-      : undefined;
-  }
-  const rateLimits = await readCodexRateLimitsFromAppServerForUsageLimitError({
-    client: params.client,
-    timeoutMs: params.timeoutMs,
-    signal: params.signal,
-  });
-  if (!rateLimits) {
-    return initialMessage
-      ? {
-          message: initialMessage,
-          ...(params.source.rateLimitsTrustedForProfile
-            ? { rateLimitsForProfile: params.source.rateLimits }
-            : {}),
-        }
-      : undefined;
-  }
-  const refreshedMessage = formatCodexUsageLimitErrorMessage({
-    message: params.source.message,
-    codexErrorInfo: params.source.codexErrorInfo,
-    rateLimits,
-  });
-  const message = refreshedMessage ?? initialMessage;
-  return message ? { message, rateLimitsForProfile: rateLimits } : undefined;
+  const rateLimits = shouldRefreshCodexRateLimitsForUsageLimitMessage(initialMessage)
+    ? await readCodexRateLimitsFromAppServerForUsageLimitError(params)
+    : undefined;
+  const message = rateLimits
+    ? (formatCodexUsageLimitErrorMessage({
+        ...params.source,
+        rateLimits,
+        rateLimitsAuthoritative: true,
+      }) ?? initialMessage)
+    : initialMessage;
+  return message
+    ? {
+        message,
+        promptError: new CodexUsageLimitPromptError(
+          message,
+          params.source.message,
+          readCodexRateLimitReachedType(params.source.rateLimits) ??
+            readCodexRateLimitReachedType(rateLimits),
+        ),
+        ...(rateLimits || params.source.rateLimitsTrustedForProfile
+          ? { rateLimitsForProfile: rateLimits || params.source.rateLimits }
+          : {}),
+      }
+    : undefined;
 }
 
 async function readCodexRateLimitsFromAppServerForUsageLimitError(params: {
@@ -163,7 +341,7 @@ async function readCodexRateLimitsFromAppServerForUsageLimitError(params: {
       timeoutMs: resolveCodexUsageLimitRateLimitRefreshTimeoutMs(params.timeoutMs),
       signal: params.signal,
     });
-    rememberCodexRateLimits(rateLimits);
+    rememberCodexRateLimitsRead(params.client, rateLimits);
     return rateLimits;
   } catch (error) {
     embeddedAgentLog.debug("codex app-server rate-limit refresh failed after usage-limit error", {
@@ -181,54 +359,50 @@ function resolveCodexUsageLimitRateLimitRefreshTimeoutMs(timeoutMs: number | und
 }
 
 function readCodexTurnStartUsageLimitErrorSource(
+  client: CodexAppServerClient,
   error: unknown,
-  pendingNotifications: CodexServerNotification[],
+  errorNotification: CodexServerNotification | undefined,
+  rateLimitsRevisionBeforeTurnStart: number | undefined,
 ): CodexUsageLimitErrorSource {
-  const notificationError = readLatestCodexErrorNotification(pendingNotifications);
-  const notificationRateLimits = readLatestRateLimitNotificationPayload(pendingNotifications);
+  const notificationError = readCodexErrorNotification(errorNotification);
   const errorPayload = readCodexErrorPayload(error);
-  const rateLimits =
-    notificationRateLimits ?? errorPayload.rateLimits ?? readRecentCodexRateLimits();
+  const rateLimits = errorPayload.rateLimits ?? readRecentCodexRateLimits(client);
+  const source =
+    !(error instanceof CodexAppServerRpcError) &&
+    notificationError?.codexErrorInfo != null &&
+    errorPayload.codexErrorInfo == null &&
+    notificationError.message === errorPayload.message
+      ? notificationError
+      : errorPayload;
+  const cacheUpdatedDuringTurnStart =
+    rateLimitsRevisionBeforeTurnStart !== undefined &&
+    readCodexRateLimitsRevision(client) > rateLimitsRevisionBeforeTurnStart;
   return {
-    message: notificationError?.message ?? errorPayload.message ?? formatErrorMessage(error),
-    codexErrorInfo: notificationError?.codexErrorInfo ?? errorPayload.codexErrorInfo,
+    message: source.message,
+    codexErrorInfo: source.codexErrorInfo,
     rateLimits,
     rateLimitsTrustedForProfile:
-      notificationRateLimits !== undefined || errorPayload.rateLimits !== undefined,
+      errorPayload.rateLimits !== undefined || cacheUpdatedDuringTurnStart,
   };
 }
 
-function readLatestRateLimitNotificationPayload(
-  notifications: CodexServerNotification[],
-): JsonValue | undefined {
-  for (let index = notifications.length - 1; index >= 0; index -= 1) {
-    const notification = notifications[index];
-    if (notification?.method === "account/rateLimits/updated") {
-      rememberCodexRateLimits(notification.params);
-      return notification.params;
-    }
-  }
-  return undefined;
-}
-
-function readLatestCodexErrorNotification(
-  notifications: CodexServerNotification[],
+function readCodexErrorNotification(
+  notification: CodexServerNotification | undefined,
 ): { message?: string; codexErrorInfo?: JsonValue | null } | undefined {
-  for (let index = notifications.length - 1; index >= 0; index -= 1) {
-    const notification = notifications[index];
-    if (notification?.method !== "error" || !isJsonObject(notification.params)) {
-      continue;
-    }
-    const error = notification.params.error;
-    if (!isJsonObject(error)) {
-      continue;
-    }
-    return {
-      message: readString(error, "message"),
-      codexErrorInfo: error.codexErrorInfo,
-    };
+  if (
+    notification?.method !== "error" ||
+    !isJsonObject(notification.params) ||
+    notification.params.willRetry === true
+  ) {
+    return undefined;
   }
-  return undefined;
+  const error = notification.params.error;
+  return isJsonObject(error)
+    ? {
+        message: readString(error, "message"),
+        codexErrorInfo: error.codexErrorInfo,
+      }
+    : undefined;
 }
 
 function readCodexErrorPayload(error: unknown): {
@@ -240,23 +414,15 @@ function readCodexErrorPayload(error: unknown): {
   if (!error || typeof error !== "object" || !("data" in error)) {
     return { message };
   }
-  const data = (error as { data?: unknown }).data as JsonValue | undefined;
+  const data = error.data;
   if (!isJsonObject(data)) {
     return { message };
   }
   const nestedError = isJsonObject(data.error) ? data.error : data;
   const rateLimits = nestedError.rateLimits ?? data.rateLimits;
-  if (rateLimits !== undefined) {
-    rememberCodexRateLimits(rateLimits);
-  }
   return {
     message: readString(nestedError, "message") ?? message,
     codexErrorInfo: nestedError.codexErrorInfo,
     rateLimits,
   };
-}
-
-function readString(record: JsonObject, key: string): string | undefined {
-  const value = record[key];
-  return typeof value === "string" ? value : undefined;
 }

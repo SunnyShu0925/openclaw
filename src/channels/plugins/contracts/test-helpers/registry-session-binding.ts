@@ -1,45 +1,30 @@
-/**
- * Session binding contract registry fixtures.
- *
- * Builds bundled channel binding contract entries and hermetic plugin-state stores.
- */
 import fs from "node:fs";
 import path from "node:path";
-import { expect } from "vitest";
-import type { OpenClawConfig } from "../../../../config/config.js";
-import {
-  getSessionBindingService,
-  type SessionBindingCapabilities,
-  type SessionBindingRecord,
-} from "../../../../infra/outbound/session-binding-service.js";
+import { beforeAll, describe, expect, it } from "vitest";
+import * as config from "../../../../config/config.js";
+import * as sessionBinding from "../../../../infra/outbound/session-binding-service.js";
+import type { SessionBindingCapabilities } from "../../../../infra/outbound/session-binding.types.js";
 import { resolvePreferredOpenClawTmpDir } from "../../../../infra/tmp-openclaw-dir.js";
-import type { OpenKeyedStoreOptions } from "../../../../plugin-sdk/plugin-state-runtime.js";
-import {
-  createPluginStateKeyedStoreForTests,
-  resetPluginStateStoreForTests,
-} from "../../../../plugin-sdk/plugin-state-test-runtime.js";
-import { setActivePluginRegistry } from "../../../../plugins/runtime.js";
+import type {
+  OpenAsyncKeyedStoreOptions,
+  PluginStateActionAuthority,
+} from "../../../../plugin-sdk/plugin-state-runtime.js";
+import * as pluginState from "../../../../plugin-sdk/plugin-state-test-runtime.js";
+import { createPluginRuntimeMock } from "../../../../plugin-sdk/test-helpers/plugin-runtime-mock.js";
+import * as pluginRuntime from "../../../../plugins/runtime.js";
+import type { PluginRuntime } from "../../../../plugins/runtime/types.js";
+import { closeOpenClawStateDatabaseForTest } from "../../../../state/openclaw-state-db.js";
+import { loadBundledPluginFacade } from "../../../../test-utils/bundled-plugin-public-surface.js";
 import { createTestRegistry } from "../../../../test-utils/channel-plugins.js";
-import { createChannelConversationBindingManager } from "../../conversation-bindings.js";
-import type { ChannelPlugin } from "../../types.js";
+import { withOpenClawTestState } from "../../../../test-utils/openclaw-test-state.js";
+import { getChannelPlugin } from "../../registry.js";
+import type { ChannelPlugin } from "../../types.public.js";
 import {
   sessionBindingContractChannelIds,
-  type SessionBindingContractChannelId,
+  type SessionBindingContractChannelId as BindingChannelId,
 } from "./manifest.js";
 import { importBundledChannelContractArtifact } from "./runtime-artifacts.js";
-import "../../registry.js";
-
-type SessionBindingContractEntry = {
-  id: string;
-  expectedCapabilities: SessionBindingCapabilities;
-  getCapabilities: () => SessionBindingCapabilities | Promise<SessionBindingCapabilities>;
-  bindAndResolve: () => Promise<SessionBindingRecord>;
-  unbindAndVerify: (binding: SessionBindingRecord) => Promise<void>;
-  cleanup: () => Promise<void> | void;
-  preload?: () => Promise<void> | void;
-  beforeEach?: () => Promise<void> | void;
-};
-const contractApiPromises = new Map<string, Promise<Record<string, unknown>>>();
+import { expectContractFields } from "./threading-directory-contract-suites.js";
 
 const matrixSessionBindingStateDir = fs.mkdtempSync(
   path.join(resolvePreferredOpenClawTmpDir(), "openclaw-matrix-session-binding-contract-"),
@@ -50,531 +35,240 @@ const matrixSessionBindingAuth = {
   userId: "@bot:example.org",
   accessToken: "token",
 } as const;
+const matrixManagerOptions = {
+  accountId: matrixSessionBindingAuth.accountId,
+  auth: matrixSessionBindingAuth,
+  client: {} as never,
+  idleTimeoutMs: 24 * 60 * 60 * 1000,
+  maxAgeMs: 0,
+  enableSweeper: false,
+};
 
-async function getContractApi<T extends Record<string, unknown>>(pluginId: string): Promise<T> {
-  const existing = contractApiPromises.get(pluginId);
-  if (existing) {
-    return (await existing) as T;
-  }
-  const next = importBundledChannelContractArtifact<T>(pluginId, "session-binding-contract-api");
-  contractApiPromises.set(pluginId, next);
-  return await next;
+function getContractApi<T extends Record<string, unknown>>(
+  pluginId: string,
+  artifact = "session-binding-contract-api",
+): Promise<T> {
+  return importBundledChannelContractArtifact<T>(pluginId, artifact);
 }
 
-function expectResolvedSessionBinding(params: {
-  channel: string;
-  accountId: string;
-  conversationId: string;
-  parentConversationId?: string;
-  targetSessionKey: string;
-}) {
-  expect(
-    getSessionBindingService().resolveByConversation({
-      channel: params.channel,
-      accountId: params.accountId,
-      conversationId: params.conversationId,
-      parentConversationId: params.parentConversationId,
-    }),
-  )?.toMatchObject({
-    targetSessionKey: params.targetSessionKey,
-  });
-}
-
-async function unbindAndExpectClearedSessionBinding(binding: SessionBindingRecord) {
-  const service = getSessionBindingService();
-  const removed = await service.unbind({
-    bindingId: binding.bindingId,
-    reason: "contract-test",
-  });
-  expect(removed.map((entry) => entry.bindingId)).toContain(binding.bindingId);
-  expect(service.resolveByConversation(binding.conversation)).toBeNull();
-}
-
-function expectClearedSessionBinding(params: {
-  channel: string;
-  accountId: string;
-  conversationId: string;
-}) {
-  expect(
-    getSessionBindingService().resolveByConversation({
-      channel: params.channel,
-      accountId: params.accountId,
-      conversationId: params.conversationId,
-    }),
-  ).toBeNull();
-}
-
-function resetMatrixSessionBindingStateDir() {
-  resetPluginStateStoreForTests();
-  fs.rmSync(matrixSessionBindingStateDir, { recursive: true, force: true });
-  fs.mkdirSync(matrixSessionBindingStateDir, { recursive: true });
-}
-
-async function createContractMatrixThreadBindingManager() {
-  resetMatrixSessionBindingStateDir();
-  const { setMatrixRuntime, createMatrixThreadBindingManager } =
-    await getContractApi<MatrixContractApi>("matrix");
-  setMatrixRuntime({
-    state: {
-      openKeyedStore: (options: OpenKeyedStoreOptions) =>
-        createPluginStateKeyedStoreForTests("matrix", options),
-      resolveStateDir: () => matrixSessionBindingStateDir,
-    },
-  } as never);
-  return await createMatrixThreadBindingManager({
-    accountId: matrixSessionBindingAuth.accountId,
-    auth: matrixSessionBindingAuth,
-    client: {} as never,
-    idleTimeoutMs: 24 * 60 * 60 * 1000,
-    maxAgeMs: 0,
-    enableSweeper: false,
-  });
+function keyedState(pluginId: string) {
+  return {
+    openKeyedStoreV2: <T>(
+      options: OpenAsyncKeyedStoreOptions,
+      authority: PluginStateActionAuthority = { assertCurrent() {} },
+    ) => pluginState.createPluginStateKeyedStoreV2ForTests<T>(pluginId, options, authority),
+  };
 }
 
 const baseSessionBindingCfg = {
   session: { mainKey: "main", scope: "per-sender" },
-} satisfies OpenClawConfig;
+} satisfies config.OpenClawConfig;
+const managerConfig = { accountId: "default", cfg: baseSessionBindingCfg };
 
-type ChannelConversationBindingManagerFactory = NonNullable<
-  NonNullable<ChannelPlugin["conversationBindings"]>["createManager"]
->;
-
-type DiscordContractApi = {
-  createThreadBindingManager: (params: {
-    accountId: string;
-    cfg?: OpenClawConfig;
-    persist: boolean;
-    enableSweeper: boolean;
-  }) => unknown;
-  discordThreadBindingTesting: {
-    resetThreadBindingsForTests: () => void;
-  };
-};
+type BindingManager = { stop: () => void | Promise<void> };
 
 type FeishuContractApi = {
-  createFeishuThreadBindingManager: (params: {
-    accountId?: string;
-    cfg: OpenClawConfig;
-  }) => unknown;
-  feishuThreadBindingTesting: {
-    resetFeishuThreadBindingsForTests: () => void;
-  };
-};
-
-type IMessageContractApi = {
-  createIMessageConversationBindingManager: ChannelConversationBindingManagerFactory;
-  imessageConversationBindingTesting: {
-    resetIMessageConversationBindingsForTests: () => void;
-  };
+  createFeishuThreadBindingManager: (params: typeof managerConfig) => BindingManager;
 };
 
 type MatrixContractApi = {
-  createMatrixThreadBindingManager: (params: {
-    accountId: string;
-    auth: typeof matrixSessionBindingAuth;
-    client: unknown;
-    idleTimeoutMs: number;
-    maxAgeMs: number;
-    enableSweeper: boolean;
-  }) => Promise<unknown>;
-  resetMatrixThreadBindingsForTests: () => void;
+  createMatrixThreadBindingManager: (
+    params: typeof matrixManagerOptions,
+  ) => Promise<BindingManager>;
   setMatrixRuntime: (runtime: unknown) => void;
 };
 
-type TelegramContractApi = {
-  createTelegramThreadBindingManager: (params: {
-    accountId: string;
-    persist: boolean;
-    enableSweeper: boolean;
-  }) => unknown;
-  resetTelegramThreadBindingsForTests: () => Promise<void>;
+async function getBindingPlugin<Id extends "discord" | "imessage" | "telegram">(id: Id) {
+  type Api = Record<`${Id}Plugin`, ChannelPlugin>;
+  const api =
+    id === "telegram"
+      ? await loadBundledPluginFacade<Api>({
+          pluginId: id,
+          artifactBasename: "channel-plugin-api.js",
+        })
+      : await getContractApi<Api>(id, "channel-plugin-api");
+  const key: `${Id}Plugin` = `${id}Plugin`;
+  return api[key];
+}
+
+type SessionBindingContractFixture = {
+  id: BindingChannelId;
+  accountId?: string;
+  conversationId: string;
+  parentConversationId?: string;
+  expectedBindingId?: string;
+  targetKind?: sessionBinding.SessionBindingRecord["targetKind"];
+  metadata?: Record<string, unknown>;
+  placements: SessionBindingCapabilities["placements"];
 };
 
-function setRegistryBackedConversationBindingPlugin(params: {
-  id: SessionBindingContractChannelId;
-  createManager: ChannelConversationBindingManagerFactory;
-}) {
-  const plugin = {
-    id: params.id,
-    meta: {
-      id: params.id,
-      label: params.id,
-      selectionLabel: params.id,
-      blurb: "session binding contract fixture",
-    },
-    capabilities: { chatTypes: ["direct"] },
-    config: {
-      listAccountIds: () => ["default"],
-      resolveAccount: () => ({}),
-    },
-    conversationBindings: {
-      supportsCurrentConversationBinding: true,
-      createManager: params.createManager,
-    },
-  } as unknown as ChannelPlugin;
-  setActivePluginRegistry(
-    createTestRegistry([
-      {
-        pluginId: params.id,
-        plugin,
-        source: "test",
+async function createBindingContractManager(id: BindingChannelId): Promise<BindingManager> {
+  if (id === "matrix") {
+    const { setMatrixRuntime, createMatrixThreadBindingManager } =
+      await getContractApi<MatrixContractApi>("matrix");
+    setMatrixRuntime({
+      state: {
+        ...keyedState("matrix"),
+        resolveStateDir: () => matrixSessionBindingStateDir,
       },
-    ]),
+    });
+    return createMatrixThreadBindingManager(matrixManagerOptions);
+  }
+  if (id === "feishu") {
+    const { createFeishuThreadBindingManager } = await getContractApi<FeishuContractApi>(id);
+    return createFeishuThreadBindingManager(managerConfig);
+  }
+  const plugin = await getBindingPlugin(id);
+  pluginRuntime.setActivePluginRegistry(
+    createTestRegistry([{ pluginId: id, plugin, source: "test" }]),
   );
+  if (id === "telegram") {
+    const { setTelegramRuntime } = await loadBundledPluginFacade<{
+      setTelegramRuntime: (runtime: PluginRuntime) => void;
+    }>({ pluginId: id, artifactBasename: "runtime-setter-api.js" });
+    setTelegramRuntime(createPluginRuntimeMock({ state: keyedState(id) }));
+  }
+  const manager = await getChannelPlugin(id)?.conversationBindings?.createManager?.(managerConfig);
+  if (!manager) {
+    throw new Error(`${id} session binding manager is unavailable`);
+  }
+  return manager;
 }
 
-async function prepareDiscordSessionBindingContract() {
-  const api = await getContractApi<DiscordContractApi>("discord");
-  api.discordThreadBindingTesting.resetThreadBindingsForTests();
-}
-
-async function prepareFeishuSessionBindingContract() {
-  const api = await getContractApi<FeishuContractApi>("feishu");
-  api.feishuThreadBindingTesting.resetFeishuThreadBindingsForTests();
-}
-
-async function prepareIMessageSessionBindingContract() {
-  const api = await getContractApi<IMessageContractApi>("imessage");
-  api.imessageConversationBindingTesting.resetIMessageConversationBindingsForTests();
-  setRegistryBackedConversationBindingPlugin({
-    id: "imessage",
-    createManager: api.createIMessageConversationBindingManager,
-  });
-}
-
-async function prepareMatrixSessionBindingContract() {
-  const api = await getContractApi<MatrixContractApi>("matrix");
-  api.resetMatrixThreadBindingsForTests();
-}
-
-async function prepareTelegramSessionBindingContract() {
-  const api = await getContractApi<TelegramContractApi>("telegram");
-  await api.resetTelegramThreadBindingsForTests();
-}
-
-const sessionBindingContractEntries: Record<
-  SessionBindingContractChannelId,
-  Omit<SessionBindingContractEntry, "id">
-> = {
+const fixtures = {
   discord: {
-    preload: async () => {
-      await getContractApi<DiscordContractApi>("discord");
-    },
-    beforeEach: prepareDiscordSessionBindingContract,
-    expectedCapabilities: {
-      adapterAvailable: true,
-      bindSupported: true,
-      unbindSupported: true,
-      placements: ["current", "child"],
-    },
-    getCapabilities: async () => {
-      const { createThreadBindingManager } = await getContractApi<DiscordContractApi>("discord");
-      createThreadBindingManager({
-        accountId: "default",
-        cfg: baseSessionBindingCfg,
-        persist: false,
-        enableSweeper: false,
-      });
-      return getSessionBindingService().getCapabilities({
-        channel: "discord",
-        accountId: "default",
-      });
-    },
-    bindAndResolve: async () => {
-      const { createThreadBindingManager } = await getContractApi<DiscordContractApi>("discord");
-      createThreadBindingManager({
-        accountId: "default",
-        cfg: baseSessionBindingCfg,
-        persist: false,
-        enableSweeper: false,
-      });
-      const service = getSessionBindingService();
-      const binding = await service.bind({
-        targetSessionKey: "agent:discord:child:thread-1",
-        targetKind: "subagent",
-        conversation: {
-          channel: "discord",
-          accountId: "default",
-          conversationId: "channel:123456789012345678",
-        },
-        placement: "current",
-        metadata: {
-          agentId: "discord",
-          label: "discord-child",
-        },
-      });
-      expectResolvedSessionBinding({
-        channel: "discord",
-        accountId: "default",
-        conversationId: "channel:123456789012345678",
-        targetSessionKey: "agent:discord:child:thread-1",
-      });
-      return binding;
-    },
-    unbindAndVerify: unbindAndExpectClearedSessionBinding,
-    cleanup: async () => {
-      expectClearedSessionBinding({
-        channel: "discord",
-        accountId: "default",
-        conversationId: "channel:123456789012345678",
-      });
-    },
+    conversationId: "channel:123456789012345678",
+    placements: ["current", "child"],
   },
   feishu: {
-    preload: async () => {
-      await getContractApi<FeishuContractApi>("feishu");
-    },
-    beforeEach: prepareFeishuSessionBindingContract,
-    expectedCapabilities: {
-      adapterAvailable: true,
-      bindSupported: true,
-      unbindSupported: true,
-      placements: ["current"],
-    },
-    getCapabilities: async () => {
-      const { createFeishuThreadBindingManager } =
-        await getContractApi<FeishuContractApi>("feishu");
-      createFeishuThreadBindingManager({
-        accountId: "default",
-        cfg: baseSessionBindingCfg,
-      });
-      return getSessionBindingService().getCapabilities({
-        channel: "feishu",
-        accountId: "default",
-      });
-    },
-    bindAndResolve: async () => {
-      const { createFeishuThreadBindingManager } =
-        await getContractApi<FeishuContractApi>("feishu");
-      createFeishuThreadBindingManager({
-        accountId: "default",
-        cfg: baseSessionBindingCfg,
-      });
-      const service = getSessionBindingService();
-      const binding = await service.bind({
-        targetSessionKey: "agent:feishu:child:thread-1",
-        targetKind: "subagent",
-        conversation: {
-          channel: "feishu",
-          accountId: "default",
-          conversationId: "oc_group_chat:topic:om_topic_root",
-          parentConversationId: "oc_group_chat",
-        },
-        placement: "current",
-        metadata: {
-          agentId: "feishu",
-          label: "feishu-child",
-        },
-      });
-      expectResolvedSessionBinding({
-        channel: "feishu",
-        accountId: "default",
-        conversationId: "oc_group_chat:topic:om_topic_root",
-        parentConversationId: "oc_group_chat",
-        targetSessionKey: "agent:feishu:child:thread-1",
-      });
-      return binding;
-    },
-    unbindAndVerify: unbindAndExpectClearedSessionBinding,
-    cleanup: async () => {
-      expectClearedSessionBinding({
-        channel: "feishu",
-        accountId: "default",
-        conversationId: "oc_group_chat:topic:om_topic_root",
-      });
-    },
+    conversationId: "oc_group_chat:topic:om_topic_root",
+    parentConversationId: "oc_group_chat",
+    placements: ["current"],
   },
   imessage: {
-    preload: async () => {
-      await getContractApi<IMessageContractApi>("imessage");
-    },
-    beforeEach: prepareIMessageSessionBindingContract,
-    expectedCapabilities: {
-      adapterAvailable: true,
-      bindSupported: true,
-      unbindSupported: true,
-      placements: ["current"],
-    },
-    getCapabilities: () => {
-      void createChannelConversationBindingManager({
-        channelId: "imessage",
-        cfg: baseSessionBindingCfg,
-        accountId: "default",
-      });
-      return getSessionBindingService().getCapabilities({
-        channel: "imessage",
-        accountId: "default",
-      });
-    },
-    bindAndResolve: async () => {
-      await createChannelConversationBindingManager({
-        channelId: "imessage",
-        cfg: baseSessionBindingCfg,
-        accountId: "default",
-      });
-      const service = getSessionBindingService();
-      const binding = await service.bind({
-        targetSessionKey: "agent:imessage:current",
-        targetKind: "session",
-        conversation: {
-          channel: "imessage",
-          accountId: "default",
-          conversationId: "+15555550124",
-        },
-        placement: "current",
-        metadata: {
-          agentId: "imessage",
-          label: "imessage-main",
-        },
-      });
-      expectResolvedSessionBinding({
-        channel: "imessage",
-        accountId: "default",
-        conversationId: "+15555550124",
-        targetSessionKey: "agent:imessage:current",
-      });
-      return binding;
-    },
-    unbindAndVerify: unbindAndExpectClearedSessionBinding,
-    cleanup: async () => {
-      const manager = await createChannelConversationBindingManager({
-        channelId: "imessage",
-        cfg: baseSessionBindingCfg,
-        accountId: "default",
-      });
-      await manager?.stop();
-      expectClearedSessionBinding({
-        channel: "imessage",
-        accountId: "default",
-        conversationId: "+15555550124",
-      });
-    },
+    conversationId: "+15555550124",
+    expectedBindingId: "default:+15555550124",
+    targetKind: "session",
+    metadata: { opaque: { ownerEpoch: 7, capabilities: ["approve", "resume"] } },
+    placements: ["current"],
   },
   matrix: {
-    preload: async () => {
-      await getContractApi<MatrixContractApi>("matrix");
-    },
-    beforeEach: prepareMatrixSessionBindingContract,
-    expectedCapabilities: {
-      adapterAvailable: true,
-      bindSupported: true,
-      unbindSupported: true,
-      placements: ["current", "child"],
-    },
-    getCapabilities: async () => {
-      await createContractMatrixThreadBindingManager();
-      return getSessionBindingService().getCapabilities({
-        channel: "matrix",
-        accountId: matrixSessionBindingAuth.accountId,
-      });
-    },
-    bindAndResolve: async () => {
-      await createContractMatrixThreadBindingManager();
-      const service = getSessionBindingService();
-      const binding = await service.bind({
-        targetSessionKey: "agent:matrix:thread",
-        targetKind: "subagent",
-        conversation: {
-          channel: "matrix",
-          accountId: matrixSessionBindingAuth.accountId,
-          conversationId: "$thread",
-          parentConversationId: "!room:example.org",
-        },
-        placement: "current",
-        metadata: {
-          agentId: "matrix",
-          label: "matrix-thread",
-        },
-      });
-      expectResolvedSessionBinding({
-        channel: "matrix",
-        accountId: matrixSessionBindingAuth.accountId,
-        conversationId: "$thread",
-        parentConversationId: "!room:example.org",
-        targetSessionKey: "agent:matrix:thread",
-      });
-      return binding;
-    },
-    unbindAndVerify: unbindAndExpectClearedSessionBinding,
-    cleanup: async () => {
-      expectClearedSessionBinding({
-        channel: "matrix",
-        accountId: matrixSessionBindingAuth.accountId,
-        conversationId: "$thread",
-      });
-    },
+    accountId: matrixSessionBindingAuth.accountId,
+    conversationId: "$thread",
+    parentConversationId: "!room:example.org",
+    placements: ["current", "child"],
   },
   telegram: {
-    preload: async () => {
-      await getContractApi<TelegramContractApi>("telegram");
-    },
-    beforeEach: prepareTelegramSessionBindingContract,
-    expectedCapabilities: {
-      adapterAvailable: true,
-      bindSupported: true,
-      unbindSupported: true,
-      placements: ["current", "child"],
-    },
-    getCapabilities: async () => {
-      const { createTelegramThreadBindingManager } =
-        await getContractApi<TelegramContractApi>("telegram");
-      createTelegramThreadBindingManager({
-        accountId: "default",
-        persist: false,
-        enableSweeper: false,
-      });
-      return getSessionBindingService().getCapabilities({
-        channel: "telegram",
-        accountId: "default",
-      });
-    },
-    bindAndResolve: async () => {
-      const { createTelegramThreadBindingManager } =
-        await getContractApi<TelegramContractApi>("telegram");
-      createTelegramThreadBindingManager({
-        accountId: "default",
-        persist: false,
-        enableSweeper: false,
-      });
-      const service = getSessionBindingService();
-      const binding = await service.bind({
-        targetSessionKey: "agent:telegram:child:thread-1",
-        targetKind: "subagent",
-        conversation: {
-          channel: "telegram",
-          accountId: "default",
-          conversationId: "-100200300:topic:77",
-        },
-        placement: "current",
-        metadata: {
-          agentId: "telegram",
-          label: "telegram-topic",
-        },
-      });
-      expectResolvedSessionBinding({
-        channel: "telegram",
-        accountId: "default",
-        conversationId: "-100200300:topic:77",
-        targetSessionKey: "agent:telegram:child:thread-1",
-      });
-      return binding;
-    },
-    unbindAndVerify: unbindAndExpectClearedSessionBinding,
-    cleanup: async () => {
-      expectClearedSessionBinding({
-        channel: "telegram",
-        accountId: "default",
-        conversationId: "-100200300:topic:77",
-      });
-    },
+    conversationId: "-100200300:topic:77",
+    placements: ["current", "child"],
   },
-};
+} satisfies Record<BindingChannelId, Omit<SessionBindingContractFixture, "id">>;
 
-let sessionBindingContractRegistryCache: SessionBindingContractEntry[] | undefined;
+export function getSessionBindingContractRegistry(): SessionBindingContractFixture[] {
+  return sessionBindingContractChannelIds.map((id) => Object.assign({ id }, fixtures[id]));
+}
 
-export function getSessionBindingContractRegistry(): SessionBindingContractEntry[] {
-  sessionBindingContractRegistryCache ??= sessionBindingContractChannelIds.map((id) =>
-    Object.assign({ id }, sessionBindingContractEntries[id]),
-  );
-  return sessionBindingContractRegistryCache;
+export function describeSessionBindingRegistryBackedContract(id: string) {
+  const fixture = getSessionBindingContractRegistry().find((entry) => entry.id === id);
+  if (!fixture) {
+    throw new Error(`missing session binding contract entry for ${id}`);
+  }
+  const targetSessionKey = "agent:contract:binding";
+  const conversation = {
+    channel: fixture.id,
+    accountId: fixture.accountId ?? "default",
+    conversationId: fixture.conversationId,
+    ...(fixture.parentConversationId ? { parentConversationId: fixture.parentConversationId } : {}),
+  };
+  const service = sessionBinding.getSessionBindingService();
+  const expectResolved = (metadata?: Record<string, unknown>) =>
+    expect(service.resolveByConversation(conversation)).toMatchObject({
+      targetSessionKey,
+      ...(metadata ? { metadata } : {}),
+    });
+
+  describe(`${fixture.id} session binding contract`, () => {
+    beforeAll(() =>
+      fixture.id === "matrix" || fixture.id === "feishu"
+        ? getContractApi(fixture.id)
+        : getBindingPlugin(fixture.id),
+    );
+    it("registers, binds, unbinds, and cleans up session bindings", () =>
+      withOpenClawTestState(
+        { label: `${id}-session-binding-contract`, layout: "state-only" },
+        async () => {
+          pluginRuntime.resetPluginRuntimeStateForTest();
+          config.clearRuntimeConfigSnapshot();
+          config.setRuntimeConfigSnapshot(
+            id === "discord" || id === "matrix"
+              ? { plugins: { entries: { [id]: { enabled: true } } } }
+              : {},
+          );
+          sessionBinding.testing.resetSessionBindingAdaptersForTests();
+          let manager: BindingManager | undefined;
+          try {
+            if (fixture.id === "matrix") {
+              pluginState.resetPluginStateStoreForTests();
+              fs.rmSync(matrixSessionBindingStateDir, { recursive: true, force: true });
+              fs.mkdirSync(matrixSessionBindingStateDir, { recursive: true });
+            }
+            manager = await createBindingContractManager(fixture.id);
+            expect(
+              service.getCapabilities({ channel: fixture.id, accountId: conversation.accountId }),
+            ).toEqual({
+              adapterAvailable: true,
+              bindSupported: true,
+              unbindSupported: true,
+              placements: fixture.placements,
+            });
+            const binding = await service.bind({
+              targetSessionKey,
+              targetKind: fixture.targetKind ?? "subagent",
+              conversation,
+              placement: "current",
+              metadata: { agentId: fixture.id, label: "contract-binding", ...fixture.metadata },
+            });
+            if (fixture.metadata) {
+              expect(binding.metadata).toMatchObject(fixture.metadata);
+            }
+            expectResolved();
+            if (fixture.id === "imessage") {
+              await manager.stop();
+              closeOpenClawStateDatabaseForTest();
+              manager = await createBindingContractManager(fixture.id);
+              expectResolved(fixture.metadata);
+            }
+            expectContractFields(binding, {
+              targetSessionKey: (value) => value === targetSessionKey,
+              bindingId: (value) =>
+                typeof value === "string" &&
+                value.trim() !== "" &&
+                (!fixture.expectedBindingId || value === fixture.expectedBindingId),
+              boundAt: (value) => typeof value === "number",
+              targetKind: (value) => value === "session" || value === "subagent",
+              status: (value) => value === "active" || value === "ending" || value === "ended",
+            });
+            for (const key of ["channel", "accountId", "conversationId"] as const) {
+              expect(typeof binding.conversation[key]).toBe("string");
+            }
+            const removed = await service.unbind({
+              bindingId: binding.bindingId,
+              reason: "contract-test",
+            });
+            expect(removed.map((entry) => entry.bindingId)).toContain(binding.bindingId);
+            expect(service.resolveByConversation(binding.conversation)).toBeNull();
+          } finally {
+            try {
+              await manager?.stop();
+              const { channel, accountId, conversationId } = conversation;
+              expect(
+                service.resolveByConversation({ channel, accountId, conversationId }),
+              ).toBeNull();
+            } finally {
+              config.clearRuntimeConfigSnapshot();
+            }
+          }
+        },
+      ));
+  });
 }

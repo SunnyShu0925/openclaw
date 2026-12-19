@@ -1,13 +1,15 @@
-// Leaf module for Claude thinking-profile resolution. Kept dependency-light so
-// auto-reply and the plugin-sdk barrel can both import without cycling through
-// `plugin-sdk/provider-model-shared`.
 import {
   CLAUDE_FABLE_5_THINKING_PROFILE,
-  resolveClaudeFable5ModelIdentity,
-  resolveClaudeModelIdentity,
+  CLAUDE_OPUS_5_THINKING_PROFILE,
+  CLAUDE_SONNET_5_THINKING_PROFILE,
+  resolveClaudeMessagesThinkingProfile,
+  resolveClaudeMythos5ModelIdentity,
+  resolveClaudeOpus5ModelIdentity,
+  resolveClaudeSonnet5ModelIdentity,
+  requiresClaudeMandatoryAdaptiveThinking,
   supportsClaudeAdaptiveThinking,
   supportsClaudeNativeXhighEffort,
-} from "@openclaw/llm-core";
+} from "@openclaw/llm-core/model-contracts/anthropic";
 import type { ProviderThinkingProfile } from "./provider-thinking.types.js";
 
 const BASE_CLAUDE_THINKING_LEVELS = [
@@ -19,25 +21,37 @@ const BASE_CLAUDE_THINKING_LEVELS = [
 ] as const satisfies ProviderThinkingProfile["levels"];
 
 /** @deprecated Anthropic provider-owned model helper; do not use from third-party plugins. */
-export function isClaudeAdaptiveThinkingDefaultModelId(
-  /** Claude model id to check against adaptive-thinking default families. */
-  modelId: string,
-): boolean {
+export function isClaudeAdaptiveThinkingDefaultModelId(modelId: string): boolean {
   const ref = { id: modelId };
   return supportsClaudeAdaptiveThinking(ref) && !supportsClaudeNativeXhighEffort(ref);
 }
 
 /** @deprecated Anthropic provider-owned model helper; do not use from third-party plugins. */
 export function resolveClaudeThinkingProfile(
-  /** Claude model id used to choose available thinking levels and defaults. */
   modelId: string,
   params?: Record<string, unknown>,
   options?: { includeNativeMax?: boolean },
 ): ProviderThinkingProfile {
   const ref = { id: modelId, params };
-  const canonicalModelId = resolveClaudeModelIdentity(ref);
-  if (resolveClaudeFable5ModelIdentity(ref)) {
-    return CLAUDE_FABLE_5_THINKING_PROFILE;
+  const messages = resolveClaudeMessagesThinkingProfile(ref);
+  if (messages) {
+    return messages;
+  }
+  if (resolveClaudeMythos5ModelIdentity(ref)) {
+    return { ...CLAUDE_FABLE_5_THINKING_PROFILE, defaultLevel: "high" };
+  }
+  if (resolveClaudeOpus5ModelIdentity(ref)) {
+    return CLAUDE_OPUS_5_THINKING_PROFILE;
+  }
+  if (resolveClaudeSonnet5ModelIdentity(ref)) {
+    return CLAUDE_SONNET_5_THINKING_PROFILE;
+  }
+  if (requiresClaudeMandatoryAdaptiveThinking(ref)) {
+    return {
+      levels: [...BASE_CLAUDE_THINKING_LEVELS.slice(1), { id: "adaptive" }],
+      defaultLevel: "adaptive",
+      preserveWhenCatalogReasoningFalse: true,
+    };
   }
   if (supportsClaudeNativeXhighEffort(ref)) {
     return {
@@ -45,7 +59,7 @@ export function resolveClaudeThinkingProfile(
       defaultLevel: "off",
     };
   }
-  if (isClaudeAdaptiveThinkingDefaultModelId(canonicalModelId)) {
+  if (supportsClaudeAdaptiveThinking(ref)) {
     return {
       levels: [
         ...BASE_CLAUDE_THINKING_LEVELS,

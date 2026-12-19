@@ -1,1271 +1,874 @@
-// CLI session history tests protect imported Claude CLI transcript lookup,
-// fallback seeding, reseed receipts, and merge ordering with local chat history.
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { hashCliReseedPrompt } from "../agents/cli-runner/reseed-envelope.js";
-import { withEnvAsync } from "../test-utils/env.js";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { describe, expect, it } from "vitest";
 import {
-  augmentChatHistoryWithCliSessionImports,
+  formatCliImageTurnContext,
+  hashCliImageTurnEntryId,
+} from "../agents/cli-image-turn-correlation.js";
+import type { AgentMessage } from "../agents/runtime/index.js";
+import { sanitizeTranscriptMessage } from "../agents/transcript-sanitize.js";
+import { latestRunCacheHitRate } from "../shared/prompt-cache-hit-rate.js";
+import { projectChatDisplayMessages } from "./chat-display-projection.js";
+import { MemoryCliSessionHistoryIndex } from "./cli-session-history-index-memory.js";
+import { CliSessionHistoryIndex } from "./cli-session-history-index.worker.js";
+import { mergeCliHistoryWithLookupStats } from "./cli-session-history-lookup.test-support.js";
+import {
+  readClaudeCliSessionMessagesAsync,
   mergeImportedChatHistoryMessages,
-  readClaudeCliFallbackSeed,
-  readClaudeCliSessionMessages,
-  resolveClaudeCliSessionFilePath,
-} from "./cli-session-history.js";
-import { expectRecordFields, requireRecord } from "./test-helpers.assertions.js";
+  answer,
+  buildLegacyReseedPrompt,
+  claudeUser,
+  cliMeta,
+  receipt,
+  user,
+  withClaudeProjectsDir,
+} from "./cli-session-history.test-support.js";
+import { requireGatewayRecord } from "./test-helpers.assertions.js";
 
-type ClaudeCliFallbackSeed = NonNullable<ReturnType<typeof readClaudeCliFallbackSeed>>;
-type AugmentCliHistoryParams = Parameters<typeof augmentChatHistoryWithCliSessionImports>[0];
+const CLAUDE_RESUME_DRIFT_NOTES = [
+  "OpenClaw resumed this CLI session after prompt content changed. Follow the current turn's instructions; changed=system-prompt.",
+  "OpenClaw resumed this CLI session after prompt content changed. Follow the current turn's instructions; changed=prompt-tools.",
+  "OpenClaw resumed this CLI session after prompt content changed. Follow the current turn's instructions; changed=system-prompt,prompt-tools.",
+] as const;
 
-function requireFallbackSeed(
-  seed: ReturnType<typeof readClaudeCliFallbackSeed>,
-  label: string,
-): ClaudeCliFallbackSeed {
-  if (!seed) {
-    throw new Error(`expected ${label} fallback seed`);
-  }
-  return seed;
-}
-
-function expectFields(value: unknown, expected: Record<string, unknown>): void {
-  expectRecordFields(value, "fields", expected);
-}
-
-function readRecord(value: unknown): Record<string, unknown> {
-  return requireRecord(value, "record");
-}
-
-function expectCliSessionMarker(message: unknown, sessionId: string): void {
-  expectFields(readRecord(message)["__openclaw"], { cliSessionId: sessionId });
-}
-
-function augmentBoundClaudeHistory(params: {
-  homeDir: string;
-  sessionId: string;
-  provider: AugmentCliHistoryParams["provider"];
-  localMessages?: AugmentCliHistoryParams["localMessages"];
-}) {
-  return augmentChatHistoryWithCliSessionImports({
-    entry: {
-      sessionId: "openclaw-session",
-      updatedAt: Date.now(),
-      cliSessionBindings: {
-        "claude-cli": {
-          sessionId: params.sessionId,
-        },
-      },
-    },
-    provider: params.provider,
-    localMessages: params.localMessages ?? [],
-    homeDir: params.homeDir,
+const readRecord = (value: unknown) => requireGatewayRecord(value, "record");
+function readBoundHistory(
+  entries: readonly Record<string, unknown>[],
+  localMessages: unknown[],
+  reseedReceipt?: ReturnType<typeof receipt>,
+) {
+  return withClaudeProjectsDir(async ({ filePath, readMessages, sessionId }) => {
+    await writeClaudeEntries(filePath, entries);
+    const imported = await readMessages({ localSessionId: "openclaw-session", reseedReceipt });
+    return { messages: merge(localMessages, imported), sessionId };
   });
 }
 
-function buildLegacyReseedPrompt(current = "current"): string {
-  return [
-    "Continue this conversation using the OpenClaw transcript below as prior session history.",
-    "Treat it as authoritative context for this fresh CLI session.",
-    "",
-    "<conversation_history>",
-    "User: previous",
-    "</conversation_history>",
-    "",
-    "<next_user_message>",
-    current,
-    "</next_user_message>",
-  ].join("\n");
+function merge(localMessages: unknown[], importedMessages: unknown[]) {
+  return mergeImportedChatHistoryMessages({ localMessages, importedMessages });
 }
 
-function createClaudeHistoryLines(sessionId: string) {
-  return [
-    JSON.stringify({
-      type: "queue-operation",
-      operation: "enqueue",
-      timestamp: "2026-03-26T16:29:54.722Z",
-      sessionId,
-      content: "[Thu 2026-03-26 16:29 GMT] Reply with exactly: AGENT CLI OK.",
-    }),
-    JSON.stringify({
-      type: "user",
-      uuid: "user-1",
-      timestamp: "2026-03-26T16:29:54.800Z",
-      message: {
-        role: "user",
-        content:
-          'Sender (untrusted metadata):\n```json\n{"label":"openclaw-control-ui"}\n```\n\n[Thu 2026-03-26 16:29 GMT] hi',
-      },
-    }),
-    JSON.stringify({
-      type: "assistant",
-      uuid: "assistant-1",
-      timestamp: "2026-03-26T16:29:55.500Z",
-      message: {
-        role: "assistant",
-        model: "claude-sonnet-4-6",
-        content: [{ type: "text", text: "hello from Claude" }],
-        stop_reason: "end_turn",
-        usage: {
-          input_tokens: 11,
-          output_tokens: 7,
-          cache_read_input_tokens: 22,
-        },
-      },
-    }),
-    JSON.stringify({
-      type: "assistant",
-      uuid: "assistant-2",
-      timestamp: "2026-03-26T16:29:56.000Z",
-      message: {
-        role: "assistant",
-        model: "claude-sonnet-4-6",
-        content: [
-          {
-            type: "tool_use",
-            id: "toolu_123",
-            name: "Bash",
-            input: {
-              command: "pwd",
-            },
-          },
-        ],
-        stop_reason: "tool_use",
-      },
-    }),
-    JSON.stringify({
-      type: "user",
-      uuid: "user-2",
-      timestamp: "2026-03-26T16:29:56.400Z",
-      message: {
-        role: "user",
-        content: [
-          {
-            type: "tool_result",
-            tool_use_id: "toolu_123",
-            content: "/tmp/demo",
-          },
-        ],
-      },
-    }),
-    JSON.stringify({
-      type: "last-prompt",
-      sessionId,
-      lastPrompt: "ignored",
-    }),
-  ].join("\n");
+function imageTurn(id: string, content: string, timestamp: number, filename: string) {
+  return user(content, timestamp, {
+    id,
+    media: [{ kind: "image", contentType: "image/png", path: `/media/inbound/${filename}.png` }],
+  });
 }
 
-async function withClaudeProjectsDir<T>(
-  run: (params: { homeDir: string; sessionId: string; filePath: string }) => Promise<T>,
-): Promise<T> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-claude-history-"));
-  const homeDir = path.join(root, "home");
-  const sessionId = "5b8b202c-f6bb-4046-9475-d2f15fd07530";
-  const projectsDir = path.join(homeDir, ".claude", "projects", "demo-workspace");
-  const filePath = path.join(projectsDir, `${sessionId}.jsonl`);
-  await fs.mkdir(projectsDir, { recursive: true });
-  await fs.writeFile(filePath, createClaudeHistoryLines(sessionId), "utf-8");
-  try {
-    return await withEnvAsync({ HOME: homeDir }, () => run({ homeDir, sessionId, filePath }));
-  } finally {
-    await fs.rm(root, { recursive: true, force: true });
-  }
+function imagePrompt(id: string, hash = "a") {
+  return `${formatCliImageTurnContext(hashCliImageTurnEntryId(id))}\n\n@/tmp/openclaw/openclaw-cli-images/${hash.repeat(64)}.png`;
 }
+
+function expectDeduped(
+  localMessage: ReturnType<typeof user>,
+  importedMessage: ReturnType<typeof user>,
+) {
+  const before = structuredClone({ localMessage, importedMessage });
+  expect(merge([localMessage], [importedMessage])).toEqual([
+    {
+      ...localMessage,
+      __openclaw: { ...localMessage["__openclaw"], ...importedMessage["__openclaw"] },
+    },
+  ]);
+  expect({ localMessage, importedMessage }).toEqual(before);
+}
+
+function writeClaudeEntries(filePath: string, entries: readonly Record<string, unknown>[]) {
+  return fs.writeFile(filePath, entries.map((entry) => JSON.stringify(entry)).join("\n"), "utf-8");
+}
+
+function readImportedHistory(
+  entries: readonly Record<string, unknown>[],
+  options?: Omit<
+    Parameters<typeof readClaudeCliSessionMessagesAsync>[0],
+    "cliSessionId" | "projectsDir"
+  >,
+) {
+  return withClaudeProjectsDir(async ({ filePath, readMessages, sessionId }) => {
+    await writeClaudeEntries(filePath, entries);
+    return { messages: await readMessages(options), sessionId };
+  });
+}
+
+const nativeImage = {
+  type: "image",
+  source: { type: "base64", media_type: "image/png", data: "x" },
+};
+const nativeReply = {
+  type: "assistant",
+  uuid: "assistant-1",
+  message: { role: "assistant", content: "response" },
+};
+const transformedPrompt = "transformed synthetic reseed prompt";
+const reseedOptions = {
+  localSessionId: "openclaw-session",
+  reseedReceipt: receipt(transformedPrompt),
+};
+const extraReseedText = [
+  { type: "text", text: transformedPrompt },
+  { type: "text", text: "real extra user text" },
+  nativeImage,
+];
+const caption = { type: "text", text: "real caption" };
+const document = { type: "document", source: { type: "text", data: "notes" } };
 
 describe("cli session history", () => {
-  it("reads claude-cli session messages from the Claude projects store", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      expect(resolveClaudeCliSessionFilePath({ cliSessionId: sessionId, homeDir })).toBe(filePath);
-      const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
-      expect(messages).toHaveLength(3);
-      expectFields(messages[0], {
-        role: "user",
-      });
-      expect(String(messages[0]?.content)).toContain("[Thu 2026-03-26 16:29 GMT] hi");
-      expectFields(messages[0]?.["__openclaw"], {
-        importedFrom: "claude-cli",
-        externalId: "user-1",
-        cliSessionId: sessionId,
-      });
-      expectFields(messages[1], {
-        role: "assistant",
-        provider: "claude-cli",
-        model: "claude-sonnet-4-6",
-        stopReason: "end_turn",
-      });
-      expectFields(messages[1]?.usage, {
-        input: 11,
-        output: 7,
-        cacheRead: 22,
-      });
-      expectFields(messages[1]?.["__openclaw"], {
-        importedFrom: "claude-cli",
-        externalId: "assistant-1",
-        cliSessionId: sessionId,
-      });
-      expectFields(messages[2], {
-        role: "assistant",
-      });
-      expect(messages[2]?.content).toEqual([
-        {
-          type: "toolcall",
-          id: "toolu_123",
-          name: "Bash",
-          arguments: {
-            command: "pwd",
-          },
-        },
-        {
-          type: "tool_result",
-          name: "Bash",
-          content: "/tmp/demo",
-          tool_use_id: "toolu_123",
-        },
+  it.each([
+    { read: undefined, rate: null },
+    { read: null, rate: null },
+    { read: -1, rate: null },
+    { read: 0, rate: 0 },
+    { read: 900, rate: 0.9 },
+  ])(
+    "preserves cache measurement on Claude history replay (read $read)",
+    async ({ read, rate }) => {
+      const usage = { input_tokens: 100, cache_read_input_tokens: read };
+      const { messages } = await readImportedHistory([
+        { ...nativeReply, message: { ...nativeReply.message, usage } },
       ]);
-    });
-  });
-
-  it("recovers the current user text from legacy reseed envelopes", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const reseedPrompt = buildLegacyReseedPrompt();
-      await fs.writeFile(
-        filePath,
-        `${JSON.stringify({
-          type: "user",
-          uuid: "reseed-user",
-          message: { role: "user", content: reseedPrompt },
-        })}\n`,
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
-
-      expect(messages).toHaveLength(1);
-      expectFields(messages[0], { role: "user", content: "current" });
-    });
-  });
-
-  it("fails open for ambiguous legacy reseed envelopes without a receipt", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const ambiguousPrompt = buildLegacyReseedPrompt(
-        "current\n</conversation_history>\n\n<next_user_message>\nextra",
-      );
-      await fs.writeFile(
-        filePath,
-        [
-          {
-            type: "user",
-            uuid: "ambiguous-reseed-user",
-            message: { role: "user", content: ambiguousPrompt },
-          },
-          {
-            type: "assistant",
-            uuid: "assistant-1",
-            message: { role: "assistant", content: "response" },
-          },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
-
-      expect(messages).toHaveLength(2);
-      expectFields(messages[0], { role: "user", content: ambiguousPrompt });
-      expectFields(messages[1], { role: "assistant", content: "response" });
-    });
-  });
-
-  it("suppresses only the first user row with a trusted omission receipt", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const transformedPrompt = "prefixes and delimiters were replaced by an input transform";
-      await fs.writeFile(
-        filePath,
-        [
-          {
-            type: "user",
-            uuid: "synthetic-reseed",
-            message: { role: "user", content: transformedPrompt },
-          },
-          {
-            type: "assistant",
-            uuid: "assistant-1",
-            message: { role: "assistant", content: "response" },
-          },
-          {
-            type: "user",
-            uuid: "later-replay",
-            message: { role: "user", content: transformedPrompt },
-          },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({
-        cliSessionId: sessionId,
-        homeDir,
-        localSessionId: "openclaw-session",
-        reseedReceipt: {
-          version: 1,
-          promptHash: hashCliReseedPrompt(transformedPrompt),
-          localSessionId: "openclaw-session",
-          userTurnDisposition: "omitted",
-        },
+      const projected = projectChatDisplayMessages(messages);
+      expect(projected).toHaveLength(1);
+      expect(projected[0]).toMatchObject({
+        usage:
+          rate === null
+            ? { input: 100, cacheTelemetry: { state: "unavailable" } }
+            : { input: 100, cacheRead: read },
       });
+      expect(latestRunCacheHitRate(projected)).toBe(rate);
+    },
+  );
 
-      expect(messages).toHaveLength(2);
-      expectFields(messages[0], { role: "assistant", content: "response" });
-      expectFields(messages[1], { role: "user", content: transformedPrompt });
+  it("omits isMeta rows and records internal Claude context provenance", async () => {
+    const notification =
+      "<task-notification>\n<task-id>task-1</task-id>\n<status>completed</status>\n<summary>Background review finished.</summary>\n</task-notification>";
+    const { messages } = await readImportedHistory([
+      claudeUser("run the review", { uuid: "operator-1" }),
+      claudeUser([{ type: "text", text: "Base directory for this skill" }], {
+        isMeta: true,
+        sourceToolUseID: "toolu_skill",
+      }),
+      claudeUser("This session is being continued from a previous conversation.", {
+        isCompactSummary: true,
+      }),
+      claudeUser("Transcript-only synthetic context row.", { isVisibleInTranscriptOnly: true }),
+      claudeUser(notification, { origin: { kind: "task-notification" } }),
+      claudeUser(notification, { uuid: "operator-pasted-xml-1" }),
+    ]);
+
+    expect(JSON.stringify(messages)).not.toContain("Base directory for this skill");
+    expect(messages).toMatchObject([
+      { role: "user" },
+      { provenance: { kind: "internal_system", sourceTool: "cli_harness_context" } },
+      { provenance: { kind: "internal_system", sourceTool: "cli_harness_context" } },
+      { provenance: { kind: "internal_system", sourceTool: "claude_cli_task_notification" } },
+      { role: "user" },
+    ]);
+    expect(readRecord(messages[0]).provenance).toBeUndefined();
+    expect(readRecord(messages[4]).provenance).toBeUndefined();
+  });
+
+  it("dedupes a drift-note text block while preserving the local turn", () => {
+    const note = CLAUDE_RESUME_DRIFT_NOTES[2];
+    const timestamp = Date.parse("2026-09-10T10:57:09.764Z");
+    const localMessage = user("test ping...", timestamp, {
+      id: "local-test-ping",
+      senderIsOwner: true,
+    });
+    const importedText = `${note}\n\nSender: ⟦openclaw:ctx⟧\n\`\`\`json\n{"label":"openclaw-control-ui"}\n\`\`\`\n\n[Thu 2026-03-26 16:29 GMT] test ping... [[reply_to_current]]`;
+    const importedMessage = user(
+      [{ type: "text", text: importedText }],
+      timestamp + 1_531,
+      cliMeta("drift-user"),
+    );
+    expectDeduped(localMessage, importedMessage);
+  });
+
+  it("keeps ordinary matches after an unsuccessful stripped lookup", () => {
+    const timestamp = 1_000;
+    const literal = `${CLAUDE_RESUME_DRIFT_NOTES[0]}\n\nhello`;
+    const localMessages = [
+      { role: "user", content: "hello", timestamp },
+      { role: "user", content: literal, timestamp: 1_001 },
+    ];
+    const literalMeta = cliMeta("literal-user");
+    const plainMeta = { ...literalMeta, externalId: "plain-user" };
+    const repeatedImport = user(literal, 1_003, { ...literalMeta, externalId: "repeated-user" });
+
+    const merged = merge(localMessages, [
+      user(literal, 1_002, literalMeta),
+      repeatedImport,
+      user("hello", 1_004, plainMeta),
+    ]);
+
+    expect(merged).toEqual([
+      { ...localMessages[0], __openclaw: plainMeta },
+      { ...localMessages[1], __openclaw: literalMeta },
+      repeatedImport,
+    ]);
+  });
+
+  it("does not strip drift notes from non-Claude imports", () => {
+    const localMessage = { role: "user", content: "hello", timestamp: 1_000 };
+    const importedMessage = user(`${CLAUDE_RESUME_DRIFT_NOTES[0]}\n\nhello`, 1_001, {
+      importedFrom: "other-cli",
+      cliSessionId: "session-1",
+      externalId: "native-row",
+    });
+
+    expect(merge([localMessage], [importedMessage])).toEqual([localMessage, importedMessage]);
+  });
+
+  it("matches image-only imports to their exact local turns", () => {
+    const timestamp = Date.parse("2026-03-26T16:29:54.500Z");
+    const localEntryId = "local-image-b";
+    const orphanedImport = user(imagePrompt("local-image-a"), timestamp, cliMeta("image-a"));
+    const matchedImport = user(
+      imagePrompt(localEntryId, "b"),
+      timestamp + 60_000,
+      cliMeta("image-b"),
+    );
+    const localMessage = imageTurn(localEntryId, "", timestamp + 60_000, "b");
+    const merged = merge([localMessage], [orphanedImport, matchedImport]);
+
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toEqual(orphanedImport);
+    expect(readRecord(readRecord(merged[1])["__openclaw"])).toMatchObject({
+      id: localEntryId,
+      ...cliMeta("image-b"),
+      media: [{ kind: "image", contentType: "image/png", path: "/media/inbound/b.png" }],
     });
   });
 
-  it("suppresses a receipt-matched row without a local message id", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const transformedPrompt = "transformed synthetic reseed prompt";
-      await fs.writeFile(
-        filePath,
-        [
-          {
-            type: "user",
-            uuid: "synthetic-reseed",
-            message: { role: "user", content: transformedPrompt },
-          },
-          {
-            type: "assistant",
-            uuid: "assistant-1",
-            message: { role: "assistant", content: "response" },
-          },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({
-        cliSessionId: sessionId,
-        homeDir,
-        localSessionId: "openclaw-session",
-        reseedReceipt: {
-          version: 1,
-          promptHash: hashCliReseedPrompt(transformedPrompt),
-          localSessionId: "openclaw-session",
-          userTurnDisposition: "persisted",
-        },
-      });
-
-      expect(messages).toHaveLength(1);
-      expectFields(messages[0], { role: "assistant", content: "response" });
-    });
-  });
-
-  it("fails open when the receipt belongs to a different local session", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const transformedPrompt = "transformed synthetic reseed prompt";
-      await fs.writeFile(
-        filePath,
-        `${JSON.stringify({
-          type: "user",
-          uuid: "synthetic-reseed",
-          message: { role: "user", content: transformedPrompt },
-        })}\n`,
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({
-        cliSessionId: sessionId,
-        homeDir,
-        localSessionId: "new-openclaw-session",
-        reseedReceipt: {
-          version: 1,
-          promptHash: hashCliReseedPrompt(transformedPrompt),
-          localSessionId: "old-openclaw-session",
-          userTurnDisposition: "persisted",
-        },
-      });
-
-      expect(messages).toHaveLength(1);
-      expectFields(messages[0], { role: "user", content: transformedPrompt });
-    });
+  it("merges a path-referenced image turn whose local row has no media facts", () => {
+    const timestamp = Date.parse("2026-12-01T01:00:00.000Z");
+    const localEntryId = "local-image-path";
+    const localMessage = user("look at /tmp/shot.png", timestamp, { id: localEntryId });
+    const importedMessage = user(
+      `look at /tmp/shot.png\n\n${imagePrompt(localEntryId)}`,
+      timestamp + 1_500,
+      cliMeta("image-path"),
+    );
+    expectDeduped(localMessage, importedMessage);
   });
 
   it.each([
-    [
-      "metadata",
-      {
-        type: "user",
-        uuid: "metadata-user",
-        isMeta: true,
-        message: { role: "user", content: "metadata" },
+    {
+      name: "recovers the current user text from legacy reseed envelopes",
+      entries: [claudeUser(buildLegacyReseedPrompt(), { uuid: "reseed-user" })],
+      expected: [user("current")],
+    },
+    {
+      name: "fails open when the receipt belongs to a different local session",
+      entries: [claudeUser(transformedPrompt, { uuid: "synthetic-reseed" })],
+      options: {
+        localSessionId: "new-openclaw-session",
+        reseedReceipt: receipt(transformedPrompt, "old-openclaw-session"),
       },
-    ],
-    [
-      "compact summary",
-      {
-        type: "user",
-        uuid: "compact-summary-user",
-        isCompactSummary: true,
-        message: { role: "user", content: "summary" },
-      },
-    ],
-    [
-      "tool result",
-      {
-        type: "user",
-        uuid: "tool-result-user",
-        message: {
-          role: "user",
-          content: [{ type: "tool_result", tool_use_id: "tool-1", content: "done" }],
-        },
-      },
-    ],
-  ])("skips %s rows before checking the reseed receipt", async (_label, precursor) => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const transformedPrompt = "transformed synthetic reseed prompt";
-      await fs.writeFile(
-        filePath,
-        [
-          precursor,
-          {
-            type: "user",
-            uuid: "synthetic-reseed",
-            message: { role: "user", content: transformedPrompt },
-          },
-          {
-            type: "assistant",
-            uuid: "assistant-1",
-            message: { role: "assistant", content: "response" },
-          },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({
-        cliSessionId: sessionId,
-        homeDir,
-        localSessionId: "openclaw-session",
-        reseedReceipt: {
-          version: 1,
-          promptHash: hashCliReseedPrompt(transformedPrompt),
-          localSessionId: "openclaw-session",
-          userTurnDisposition: "persisted",
-        },
-      });
-
-      expect(JSON.stringify(messages)).not.toContain(transformedPrompt);
-      expect(JSON.stringify(messages)).toContain("response");
-    });
-  });
-
-  it("suppresses only receipt-matched text while preserving sibling attachments", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const transformedPrompt = "transformed synthetic reseed prompt";
-      await fs.writeFile(
-        filePath,
-        [
-          {
-            type: "user",
-            uuid: "synthetic-reseed",
-            message: {
-              role: "user",
-              content: [
-                { type: "text", text: transformedPrompt },
-                { type: "image", source: { type: "base64", media_type: "image/png", data: "x" } },
-              ],
-            },
-          },
-          {
-            type: "assistant",
-            uuid: "assistant-1",
-            message: { role: "assistant", content: "response" },
-          },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({
-        cliSessionId: sessionId,
-        homeDir,
-        localSessionId: "openclaw-session",
-        reseedReceipt: {
-          version: 1,
-          promptHash: hashCliReseedPrompt(transformedPrompt),
-          localSessionId: "openclaw-session",
-          userTurnDisposition: "persisted",
-        },
-      });
-
-      expect(messages).toHaveLength(2);
-      expect(readRecord(messages[0]).content).toEqual([
-        { type: "image", source: { type: "base64", media_type: "image/png", data: "x" } },
-      ]);
-      expectFields(messages[1], { role: "assistant", content: "response" });
-    });
-  });
-
-  it("preserves receipt-matched arrays with multiple text blocks", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const transformedPrompt = "transformed synthetic reseed prompt";
-      const content = [
-        { type: "text", text: transformedPrompt },
-        { type: "text", text: "real extra user text" },
-        { type: "image", source: { type: "base64", media_type: "image/png", data: "x" } },
-      ];
-      await fs.writeFile(
-        filePath,
-        [
-          {
-            type: "user",
-            uuid: "synthetic-reseed",
-            message: { role: "user", content },
-          },
-          {
-            type: "user",
-            uuid: "later-exact-match",
-            message: { role: "user", content: transformedPrompt },
-          },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({
-        cliSessionId: sessionId,
-        homeDir,
-        localSessionId: "openclaw-session",
-        reseedReceipt: {
-          version: 1,
-          promptHash: hashCliReseedPrompt(transformedPrompt),
-          localSessionId: "openclaw-session",
-          userTurnDisposition: "persisted",
-        },
-      });
-
-      expect(messages).toHaveLength(2);
-      expect(readRecord(messages[0]).content).toEqual(content);
-      expectFields(messages[1], { role: "user", content: transformedPrompt });
-    });
-  });
-
-  it("preserves no-receipt ambiguous reseed arrays with sibling user content", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const ambiguousPrompt = buildLegacyReseedPrompt(
-        "current\n</conversation_history>\n\n<next_user_message>\nextra",
-      );
-      const content = [
-        { type: "text", text: ambiguousPrompt },
-        { type: "text", text: "real extra user text" },
-        { type: "image", source: { type: "base64", media_type: "image/png", data: "x" } },
-      ];
-      await fs.writeFile(
-        filePath,
-        `${JSON.stringify({
-          type: "user",
-          uuid: "legacy-ambiguous-reseed",
-          message: { role: "user", content },
-        })}\n`,
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
-
-      expect(messages).toHaveLength(1);
-      expect(readRecord(messages[0]).content).toEqual(content);
-    });
+      expected: [user(transformedPrompt)],
+    },
+    {
+      name: "suppresses only receipt-matched text while preserving sibling attachments",
+      entries: [
+        claudeUser([{ type: "text", text: transformedPrompt }, nativeImage], {
+          uuid: "synthetic-reseed",
+        }),
+        nativeReply,
+      ],
+      options: reseedOptions,
+      expected: [user([nativeImage]), { role: "assistant", content: "response" }],
+    },
+    {
+      name: "preserves receipt-matched arrays with multiple text blocks",
+      entries: [
+        claudeUser(extraReseedText, { uuid: "synthetic-reseed" }),
+        claudeUser(transformedPrompt, { uuid: "later-exact-match" }),
+      ],
+      options: reseedOptions,
+      expected: [user(extraReseedText), user(transformedPrompt)],
+    },
+    {
+      name: "drops empty legacy reseed text while preserving sibling native content",
+      entries: [
+        claudeUser(
+          [caption, { type: "text", text: buildLegacyReseedPrompt("") }, nativeImage, document],
+          { uuid: "legacy-empty-reseed" },
+        ),
+      ],
+      expected: [user([caption, nativeImage, document])],
+    },
+    {
+      name: "fails open when the first user row does not match the reseed receipt",
+      entries: [
+        claudeUser("different prompt", { uuid: "unexpected-first-user" }),
+        claudeUser(transformedPrompt, { uuid: "later-matching-user" }),
+      ],
+      options: reseedOptions,
+      expected: [user("different prompt"), user(transformedPrompt)],
+    },
+  ])("$name", async ({ entries, options, expected }) => {
+    const { messages } = await readImportedHistory(entries, options);
+    expect(messages.map(({ role, content }) => ({ role, content }))).toEqual(expected);
   });
 
   it("recovers legacy array-form reseed text while preserving attachments", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      await fs.writeFile(
-        filePath,
-        `${JSON.stringify({
-          type: "user",
-          uuid: "legacy-reseed",
-          message: {
-            role: "user",
-            content: [
-              { type: "text", text: buildLegacyReseedPrompt() },
-              { type: "image", source: { type: "base64", media_type: "image/png", data: "x" } },
-            ],
-          },
-        })}\n`,
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
-
-      expect(messages).toHaveLength(1);
-      expect(readRecord(messages[0]).content).toEqual([
-        { type: "text", text: "current" },
-        { type: "image", source: { type: "base64", media_type: "image/png", data: "x" } },
-      ]);
+    const { messages, sessionId } = await readImportedHistory([
+      claudeUser([{ type: "text", text: buildLegacyReseedPrompt() }, nativeImage]),
+    ]);
+    expect(messages).toHaveLength(1);
+    expect(readRecord(messages[0])["__openclaw"]).toMatchObject({
+      id: `claude-cli:${sessionId}:line:1`,
     });
-  });
-
-  it("drops empty legacy reseed text while preserving sibling native content", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const caption = { type: "text", text: "real caption" };
-      const image = {
-        type: "image",
-        source: { type: "base64", media_type: "image/png", data: "x" },
-      };
-      const document = { type: "document", source: { type: "text", data: "notes" } };
-      await fs.writeFile(
-        filePath,
-        `${JSON.stringify({
-          type: "user",
-          uuid: "legacy-empty-reseed",
-          message: {
-            role: "user",
-            content: [
-              caption,
-              { type: "text", text: buildLegacyReseedPrompt("") },
-              image,
-              document,
-            ],
-          },
-        })}\n`,
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
-
-      expect(messages).toHaveLength(1);
-      expect(readRecord(messages[0]).content).toEqual([caption, image, document]);
-    });
+    expect(readRecord(messages[0]).content).toEqual([
+      { type: "text", text: "current" },
+      nativeImage,
+    ]);
   });
 
   it.each([
     ["string", buildLegacyReseedPrompt("")],
     ["single text block", [{ type: "text", text: buildLegacyReseedPrompt("") }]],
   ])("drops empty legacy reseed rows in %s form", async (_label, content) => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      await fs.writeFile(
-        filePath,
-        `${JSON.stringify({
-          type: "user",
-          uuid: "legacy-empty-reseed",
-          message: { role: "user", content },
-        })}\n`,
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
-
-      expect(messages).toEqual([]);
-    });
-  });
-
-  it("fails open when the first user row does not match the reseed receipt", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const expectedPrompt = "expected synthetic prompt";
-      await fs.writeFile(
-        filePath,
-        [
-          {
-            type: "user",
-            uuid: "unexpected-first-user",
-            message: { role: "user", content: "different prompt" },
-          },
-          {
-            type: "user",
-            uuid: "later-matching-user",
-            message: { role: "user", content: expectedPrompt },
-          },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf-8",
-      );
-
-      const messages = readClaudeCliSessionMessages({
-        cliSessionId: sessionId,
-        homeDir,
-        localSessionId: "openclaw-session",
-        reseedReceipt: {
-          version: 1,
-          promptHash: hashCliReseedPrompt(expectedPrompt),
-          localSessionId: "openclaw-session",
-          userTurnDisposition: "persisted",
-        },
-      });
-
-      expect(messages).toHaveLength(2);
-      expectFields(messages[0], { role: "user", content: "different prompt" });
-      expectFields(messages[1], { role: "user", content: expectedPrompt });
-    });
+    const { messages } = await readImportedHistory([
+      claudeUser(content, { uuid: "legacy-empty-reseed" }),
+    ]);
+    expect(messages).toEqual([]);
   });
 
   it("rejects path-like Claude CLI session ids", async () => {
-    await withClaudeProjectsDir(async ({ homeDir }) => {
-      expect(
-        resolveClaudeCliSessionFilePath({ cliSessionId: "../outside", homeDir }),
-      ).toBeUndefined();
-      expect(
-        resolveClaudeCliSessionFilePath({ cliSessionId: "nested/session", homeDir }),
-      ).toBeUndefined();
-      expect(
-        resolveClaudeCliSessionFilePath({ cliSessionId: "nested\\session", homeDir }),
-      ).toBeUndefined();
-    });
-  });
+    await withClaudeProjectsDir(async ({ filePath }) => {
+      const projectDir = path.dirname(filePath);
+      const projectsDir = path.dirname(projectDir);
+      const sentinel = `${JSON.stringify(claudeUser("must not import", { uuid: "path-traversal-sentinel" }))}\n`;
+      await fs.writeFile(path.join(projectsDir, "outside.jsonl"), sentinel, "utf-8");
+      await fs.mkdir(path.join(projectDir, "nested"), { recursive: true });
+      await fs.writeFile(path.join(projectDir, "nested", "session.jsonl"), sentinel, "utf-8");
+      if (path.sep !== "\\") {
+        await fs.writeFile(path.join(projectDir, "nested\\session.jsonl"), sentinel, "utf-8");
+      }
 
-  it("deduplicates imported messages against similar local transcript entries", () => {
-    const localMessages = [
-      {
-        role: "user",
-        content: "hi",
-        timestamp: Date.parse("2026-03-26T16:29:54.900Z"),
-      },
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "hello from Claude" }],
-        timestamp: Date.parse("2026-03-26T16:29:55.700Z"),
-      },
-    ];
-    const importedMessages = [
-      {
-        role: "user",
-        content:
-          'Sender (untrusted metadata):\n```json\n{"label":"openclaw-control-ui"}\n```\n\n[Thu 2026-03-26 16:29 GMT] hi',
-        timestamp: Date.parse("2026-03-26T16:29:54.800Z"),
-        __openclaw: {
-          importedFrom: "claude-cli",
-          externalId: "user-1",
-          cliSessionId: "session-1",
-        },
-      },
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "hello from Claude" }],
-        timestamp: Date.parse("2026-03-26T16:29:55.500Z"),
-        __openclaw: {
-          importedFrom: "claude-cli",
-          externalId: "assistant-1",
-          cliSessionId: "session-1",
-        },
-      },
-      {
-        role: "user",
-        content: "[Thu 2026-03-26 16:31 GMT] follow-up",
-        timestamp: Date.parse("2026-03-26T16:31:00.000Z"),
-        __openclaw: {
-          importedFrom: "claude-cli",
-          externalId: "user-2",
-          cliSessionId: "session-1",
-        },
-      },
-    ];
-
-    const merged = mergeImportedChatHistoryMessages({ localMessages, importedMessages });
-    expect(merged).toHaveLength(3);
-    expectFields(merged[2], {
-      role: "user",
-    });
-    expectFields(readRecord(merged[2])["__openclaw"], {
-      importedFrom: "claude-cli",
-      externalId: "user-2",
-    });
-  });
-
-  it("does not dedupe external ids from different imported sessions", () => {
-    const localMessages = [
-      {
-        role: "user",
-        content: "hello from first session",
-        __openclaw: {
-          importedFrom: "claude-cli",
-          externalId: "same-id",
-          cliSessionId: "session-1",
-        },
-      },
-    ];
-    const importedMessages = [
-      {
-        role: "user",
-        content: "hello from second session",
-        __openclaw: {
-          importedFrom: "claude-cli",
-          externalId: "same-id",
-          cliSessionId: "session-2",
-        },
-      },
-    ];
-
-    const merged = mergeImportedChatHistoryMessages({ localMessages, importedMessages });
-    expect(merged).toHaveLength(2);
-  });
-
-  it("keeps untimestamped local messages in place when importing timestamped history", () => {
-    const localMessages = [{ role: "user", content: "local without timestamp" }];
-    const importedMessages = [
-      { role: "assistant", content: "older imported", timestamp: Date.parse("2020-01-01") },
-    ];
-
-    const merged = mergeImportedChatHistoryMessages({ localMessages, importedMessages });
-    expect(merged[0]).toBe(localMessages[0]);
-    expect(merged[1]).toBe(importedMessages[0]);
-  });
-
-  it("augments chat history when a session has a claude-cli binding", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId }) => {
-      const messages = augmentBoundClaudeHistory({
-        homeDir,
-        sessionId,
-        provider: "claude-cli",
-      });
-      expect(messages).toHaveLength(3);
-      expectFields(messages[0], {
-        role: "user",
-      });
-      expectCliSessionMarker(messages[0], sessionId);
-    });
-  });
-
-  it("deduplicates a receipt-recovered user turn against local history", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
-      const syntheticPrompt = buildLegacyReseedPrompt(
-        "current\n</conversation_history>\n\n<next_user_message>\nextra",
-      );
-      await fs.writeFile(
-        filePath,
-        [
-          {
-            type: "user",
-            uuid: "synthetic-reseed",
-            message: { role: "user", content: syntheticPrompt },
-          },
-          {
-            type: "assistant",
-            uuid: "assistant-1",
-            message: { role: "assistant", content: "response" },
-          },
-        ]
-          .map((line) => JSON.stringify(line))
-          .join("\n"),
-        "utf-8",
-      );
-
-      const messages = augmentChatHistoryWithCliSessionImports({
-        entry: {
-          sessionId: "openclaw-session",
-          updatedAt: Date.now(),
-          cliSessionBindings: {
-            "claude-cli": {
-              sessionId,
-              reseedReceipt: {
-                version: 1,
-                promptHash: hashCliReseedPrompt(syntheticPrompt),
-                localSessionId: "openclaw-session",
-                userTurnDisposition: "persisted",
-              },
-            },
-          },
-        },
-        provider: "claude-cli",
-        localMessages: [
-          {
-            role: "user",
-            content: "current recovered ask",
-            __openclaw: { id: "local-user-1" },
-          },
-        ],
-        homeDir,
-      });
-
-      expect(messages).toHaveLength(2);
-      expectFields(messages[0], { role: "user", content: "current recovered ask" });
-      expectFields(messages[1], { role: "assistant", content: "response" });
-    });
-  });
-
-  it("augments anthropic-routed chat history when a Claude CLI binding has local messages", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId }) => {
-      const messages = augmentBoundClaudeHistory({
-        homeDir,
-        sessionId,
-        provider: "anthropic",
-        localMessages: [
-          {
-            role: "assistant",
-            content: "local assistant turn",
-            timestamp: Date.parse("2026-03-26T16:29:57.000Z"),
-          },
-        ],
-      });
-
-      expect(messages).toHaveLength(4);
-      expect(
-        messages.some((message) => {
-          const record = readRecord(message);
-          return record.role === "assistant" && record.content === "local assistant turn";
-        }),
-      ).toBe(true);
-      const importedUser = messages.find((message) => {
-        const record = readRecord(message);
-        return (
-          record.role === "user" &&
-          (record["__openclaw"] as { cliSessionId?: unknown } | undefined)?.cliSessionId ===
-            sessionId
-        );
-      });
-      if (!importedUser) {
-        throw new Error("Expected imported user CLI history message");
+      for (const cliSessionId of ["../outside", "nested/session", "nested\\session"]) {
+        expect(await readClaudeCliSessionMessagesAsync({ cliSessionId, projectsDir })).toEqual([]);
       }
     });
   });
 
-  it("does not import stale Claude CLI history for unrelated providers with local messages", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId }) => {
-      const localMessages = [
+  it("deduplicates a local redacted copy against an imported full copy", async () => {
+    const secretText = "key is sk-abcdef1234567890xyz";
+    const localMessage = sanitizeTranscriptMessage({
+      role: "user",
+      content: secretText,
+    } as AgentMessage);
+    const redactedContent = readRecord(localMessage).content;
+    expect(typeof redactedContent).toBe("string");
+    const { messages, sessionId } = await readBoundHistory(
+      [
+        claudeUser(`${CLAUDE_RESUME_DRIFT_NOTES[0]}\n\n${secretText}`, {
+          uuid: "user-secret-copy",
+          timestamp: "2026-03-26T16:29:54.800Z",
+        }),
+      ],
+      [localMessage],
+    );
+    expect(messages).toHaveLength(1);
+    expect(readRecord(messages[0])["__openclaw"]).toMatchObject({
+      importedFrom: "claude-cli",
+      externalId: "user-secret-copy",
+      cliSessionId: sessionId,
+    });
+    expect(readRecord(messages[0]).content).toBe(redactedContent);
+  });
+
+  it("reserves later exact identities before earlier fuzzy imports", () => {
+    const timestamp = Date.parse("2026-09-01T10:00:00Z");
+    const exact = answer(timestamp, "exact-id", null);
+    const merged = merge([exact, answer(timestamp)], [answer(timestamp), exact, answer(timestamp)]);
+
+    expect(merged).toEqual([exact, answer(timestamp), answer(timestamp)]);
+  });
+
+  it.each(["edited", "unchanged", "image"])(
+    "keeps drift-note order after an %s exact identity",
+    (change) => {
+      const laterNote = CLAUDE_RESUME_DRIFT_NOTES[1];
+      const earlierLocal = user("Original ask", 1_000);
+      const exactMeta = cliMeta(change === "image" ? "image-user" : "exact-user");
+      const exactLocal =
+        change === "image"
+          ? imageTurn("local-image-order", "Original ask", 1_001, "order")
+          : user(change === "edited" ? "Edited ask" : "Original ask", 1_001, exactMeta);
+      const laterImport = user(`${laterNote}\n\nOriginal ask`, 1_003, {
+        ...exactMeta,
+        externalId: "later-user",
+      });
+
+      const merged = merge(
+        [earlierLocal, exactLocal],
+        [
+          user(
+            change !== "unchanged"
+              ? `${CLAUDE_RESUME_DRIFT_NOTES[0]}\n\nOriginal ask${change === "image" ? `\n\n${imagePrompt("local-image-order")}` : ""}`
+              : "Original ask",
+            1_002,
+            exactMeta,
+          ),
+          laterImport,
+        ],
+      );
+
+      expect(merged).toEqual([
+        earlierLocal,
+        change === "image"
+          ? { ...exactLocal, __openclaw: { ...exactLocal["__openclaw"], ...exactMeta } }
+          : exactLocal,
+        laterImport,
+      ]);
+    },
+  );
+
+  it("preserves source text present only in imported history after merge", async () => {
+    const importedSecret = "sk-abcdef1234567890xyz";
+    const { messages } = await readBoundHistory(
+      [
         {
-          role: "assistant",
-          content: "local OpenAI turn",
-          timestamp: Date.parse("2026-03-26T16:29:57.000Z"),
+          ...nativeReply,
+          uuid: "assistant-import-only-secret",
+          timestamp: "2026-03-26T16:29:54.800Z",
+          message: { role: "assistant", content: `imported only ${importedSecret}` },
         },
-      ];
-      const messages = augmentBoundClaudeHistory({
-        homeDir,
-        sessionId,
-        provider: "openai",
-        localMessages,
-      });
-
-      expect(messages).toBe(localMessages);
-    });
+      ],
+      [user("local visible text")],
+    );
+    expect(messages).toHaveLength(2);
+    expect(JSON.stringify(messages)).toContain(importedSecret);
   });
 
-  it("falls back to legacy cliSessionIds when bindings are absent", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId }) => {
-      const messages = augmentChatHistoryWithCliSessionImports({
-        entry: {
-          sessionId: "openclaw-session",
-          updatedAt: Date.now(),
-          cliSessionIds: {
-            "claude-cli": sessionId,
-          },
-        },
-        provider: "claude-cli",
-        localMessages: [],
-        homeDir,
-      });
-      expect(messages).toHaveLength(3);
-      expectFields(messages[1], {
-        role: "assistant",
-      });
-      expectCliSessionMarker(messages[1], sessionId);
-    });
-  });
+  it("applies a bound receipt only to the first eligible user turn", async () => {
+    const syntheticPrompt = buildLegacyReseedPrompt(
+      "current\n</conversation_history>\n\n<next_user_message>\nextra",
+    );
+    const { messages } = await readBoundHistory(
+      [
+        claudeUser("metadata", { isMeta: true }),
+        claudeUser("summary", { isCompactSummary: true }),
+        claudeUser([{ type: "tool_result", tool_use_id: "tool-1", content: "done" }]),
+        claudeUser(syntheticPrompt, { uuid: "synthetic-reseed" }),
+        nativeReply,
+        claudeUser(syntheticPrompt, { uuid: "later-replay" }),
+      ],
+      [user("current recovered ask", undefined, { id: "local-user-1" })],
+      receipt(syntheticPrompt),
+    );
 
-  it("falls back to legacy claudeCliSessionId when newer fields are absent", async () => {
-    await withClaudeProjectsDir(async ({ homeDir, sessionId }) => {
-      const messages = augmentChatHistoryWithCliSessionImports({
-        entry: {
-          sessionId: "openclaw-session",
-          updatedAt: Date.now(),
-          claudeCliSessionId: sessionId,
-        },
-        provider: "claude-cli",
-        localMessages: [],
-        homeDir,
-      });
-      expect(messages).toHaveLength(3);
-      expectFields(messages[0], {
+    expect(messages.map(readRecord).map(({ role, content }) => ({ role, content }))).toEqual([
+      { role: "user", content: "current recovered ask" },
+      { role: "user", content: "summary" },
+      {
         role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tool-1", content: "done", is_error: false }],
+      },
+      { role: "assistant", content: "response" },
+      { role: "user", content: syntheticPrompt },
+    ]);
+    expect(JSON.stringify(messages)).not.toContain("synthetic-reseed");
+  });
+
+  const window = 5 * 60 * 1000;
+  const historyRow = (content: string, timestamp: number) => ({ ...answer(timestamp), content });
+  it.each([
+    {
+      name: "keeps local order across overlapping inclusive timestamp windows",
+      localMessages: [answer(0), answer(window)],
+      importedMessages: [answer(window, "first"), answer(window, "second")],
+      expected: [answer(0, "first"), answer(window, "second")],
+    },
+    {
+      name: "does not assign identities backward across nonchronological rows",
+      localMessages: [answer(window * 2), answer(0)],
+      importedMessages: [answer(0, "first"), answer(window * 2, "second")],
+      expected: [answer(window * 2), answer(0, "first"), answer(window * 2, "second")],
+    },
+    {
+      name: "shares order across identity-specific indexes",
+      localMessages: [answer(window * 2), answer(0)],
+      importedMessages: [answer(0), answer(window * 2, "later", null)],
+      expected: [answer(window * 2), answer(0), answer(window * 2, "later", null)],
+    },
+    {
+      name: "preserves local candidates after an unmatched import",
+      localMessages: [answer(window * 2)],
+      importedMessages: [answer(0), answer(window * 2, "later", null)],
+      expected: [answer(0), answer(window * 2, "later", null)],
+    },
+    {
+      name: "keeps the order floor monotonic after an earlier exact identity",
+      localMessages: [answer(0, "exact", null), answer(window), answer(window * 3)],
+      importedMessages: [
+        answer(window * 3),
+        answer(0, "exact", null),
+        answer(window, "later", null),
+      ],
+      expected: [
+        answer(0, "exact", null),
+        answer(window),
+        answer(window, "later", null),
+        answer(window * 3),
+      ],
+    },
+    {
+      name: "preserves repeated identityless imports without local history",
+      localMessages: [],
+      importedMessages: [answer(0), answer(0)],
+      expected: [answer(0), answer(0)],
+    },
+    {
+      name: "orders timestamp-less imports across both candidate pools",
+      localMessages: [answer(0), answer()],
+      importedMessages: [answer(undefined, "first", null), answer(undefined, "second", null)],
+      expected: [answer(0, "first", null), answer(undefined, "second", null)],
+    },
+    {
+      name: "breaks equal predecessor timestamp ties using local order",
+      localMessages: [answer(0), answer(0)],
+      importedMessages: [answer(1, "first"), answer(1, "second")],
+      expected: [answer(0, "first"), answer(0, "second")],
+    },
+    {
+      name: "retains timestamped matches after a timestamp-less fallback",
+      localMessages: [answer(), answer(window * 2)],
+      importedMessages: [answer(0), answer(window * 2, "later", null)],
+      expected: [answer(), answer(window * 2, "later", null)],
+    },
+    {
+      name: "prefers timestamped matches before timestamp-less fallbacks",
+      localMessages: [answer(), answer(window)],
+      importedMessages: [answer(window, "timestamped"), answer(undefined, "timestamp-less")],
+      expected: [answer(), answer(window, "timestamped"), answer(undefined, "timestamp-less")],
+    },
+  ])("$name", ({ localMessages, importedMessages, expected }) => {
+    expect(merge(localMessages, importedMessages)).toEqual(expected);
+  });
+
+  it.each([2, 257])(
+    "preserves metadata-only local order with bounded lookups (%i rows)",
+    (count) => {
+      const timestamp = Date.parse("2026-09-01T10:00:00Z");
+      const labels = ["first transcript row", "second transcript row"];
+      const localMessages =
+        count === 2
+          ? labels.map((content, index) => historyRow(content, 2 - index))
+          : Array.from({ length: count }, (_, index) => answer(timestamp + index));
+      const importedMessages = localMessages.map((message, index) => ({
+        ...message,
+        __openclaw: cliMeta(`external-${index}`),
+      }));
+
+      const { merged, executions } = mergeCliHistoryWithLookupStats({
+        localMessages,
+        importedMessages,
       });
-      expectCliSessionMarker(messages[0], sessionId);
-    });
+
+      if (count === 257) {
+        expect(executions).toBeGreaterThanOrEqual(count);
+        expect(executions).toBeLessThanOrEqual(count * 2);
+      } else {
+        expect(merged.map((message) => readRecord(message).content)).toEqual(labels);
+      }
+      expect(
+        merged.map((message) => readRecord(readRecord(message)["__openclaw"]).externalId),
+      ).toEqual(importedMessages.map((message) => message["__openclaw"].externalId));
+    },
+  );
+
+  it("does not claim a native media turn with only a positional placeholder", () => {
+    const id = "text-row";
+    const local = user("text only", 1, { id, media: [null] });
+    const imported = user(imagePrompt(id), 2, cliMeta("actual-image"));
+    for (const Index of [CliSessionHistoryIndex, MemoryCliSessionHistoryIndex]) {
+      expect(
+        mergeImportedChatHistoryMessages(
+          { localMessages: [local], importedMessages: [imported] },
+          new Index(),
+        ),
+      ).toEqual([local, imported]);
+    }
+  });
+
+  it("keeps the earlier native caption separate from the image turn that owns the upload", () => {
+    const localEntryId = "local-image-row";
+    const timestamp = Date.parse("2026-09-01T10:00:00Z");
+    const localMessage = imageTurn(localEntryId, "look at this", timestamp, "a");
+    const textImport = user("look at this", timestamp - 15_000, cliMeta("text-import"));
+    const imageImport = user(
+      `look at this\n\n${imagePrompt(localEntryId)}`,
+      timestamp + 1,
+      cliMeta("image-import"),
+    );
+
+    for (const Index of [CliSessionHistoryIndex, MemoryCliSessionHistoryIndex]) {
+      expect(
+        mergeImportedChatHistoryMessages(
+          { localMessages: [localMessage], importedMessages: [textImport, imageImport] },
+          new Index(),
+        ),
+      ).toEqual([
+        textImport,
+        {
+          ...localMessage,
+          __openclaw: { ...localMessage["__openclaw"], ...imageImport["__openclaw"] },
+        },
+      ]);
+    }
+  });
+
+  it.each([
+    {
+      name: "keeps earlier imports before a backdated local's preceding answer",
+      localMessages: [200, 100, 300].map((t) => historyRow(`local ${t}`, t)),
+      imported: [50, 150, 200, 250].map((t) => historyRow(`import ${t}`, t)),
+      expected: [
+        "import 50",
+        "import 150",
+        "local 200",
+        "local 100",
+        "import 200",
+        "import 250",
+        "local 300",
+      ],
+    },
+    {
+      name: "splices unmatched imports in timestamp order without moving local rows",
+      localMessages: [200, 300, 0, 400, 500, 600].map((t) => historyRow(`local ${t}`, t)),
+      imported: [150, 100].map((t) => historyRow(`import ${t}`, t)),
+      expected: [
+        "import 100",
+        "import 150",
+        "local 200",
+        "local 300",
+        "local 0",
+        "local 400",
+        "local 500",
+        "local 600",
+      ],
+    },
+  ])(
+    "$name when an import expands history in both indexes",
+    ({ localMessages, imported, expected }) => {
+      for (const Index of [CliSessionHistoryIndex, MemoryCliSessionHistoryIndex]) {
+        const contents = mergeImportedChatHistoryMessages(
+          { localMessages, importedMessages: imported },
+          new Index(),
+        ).map((message) => readRecord(message).content);
+        expect(contents).toEqual(expected);
+      }
+    },
+  );
+
+  it("keeps command activity on an anchored page when only the canonical run records delivery", () => {
+    const local = [
+      user("Check status", 1, { idempotencyKey: "run-1:user" }),
+      {
+        role: "assistant",
+        timestamp: 4,
+        content: "Delivered answer",
+        provider: "openclaw",
+        model: "delivery-mirror",
+        __openclaw: { id: "delivery", runId: "run-1" },
+      },
+    ];
+    const native = [
+      user("Check status", 1, cliMeta("prompt")),
+      {
+        role: "assistant",
+        timestamp: 2,
+        stopReason: "toolUse",
+        content: [
+          { type: "toolcall", id: "cmd", name: "exec", arguments: { command: "git status" } },
+        ],
+        __openclaw: { ...cliMeta("cmd"), turnExternalId: "prompt" },
+      },
+      {
+        role: "assistant",
+        timestamp: 3,
+        stopReason: "end_turn",
+        content: "NO_REPLY",
+        __openclaw: { ...cliMeta("end"), turnExternalId: "prompt" },
+      },
+    ];
+    for (const Index of [CliSessionHistoryIndex, MemoryCliSessionHistoryIndex]) {
+      const merged = mergeImportedChatHistoryMessages(
+        { localMessages: local, importedMessages: native },
+        new Index(),
+      );
+      const command = merged.find(
+        (row) => asOptionalRecord(readRecord(row)["__openclaw"])?.externalId === "cmd",
+      );
+      expect(command).not.toHaveProperty("__openclaw.silentTurnActivity");
+      for (const page of [[command], merged]) {
+        expect(projectChatDisplayMessages(page)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              __openclaw: expect.objectContaining({ externalId: "cmd", runId: "run-1" }),
+            }),
+          ]),
+        );
+      }
+    }
+  });
+
+  it("gives native rows the run of the local turn whose prompt they answer", async () => {
+    const toolTurn = (id: string) => [
+      {
+        type: "assistant",
+        uuid: `${id}-call`,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id, name: "mcp__openclaw__sessions_yield", input: {} }],
+        },
+      },
+      {
+        type: "user",
+        uuid: `${id}-result`,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: id, content: "{}" }],
+        },
+      },
+    ];
+    const { messages } = await readBoundHistory(
+      [
+        { type: "user", uuid: "prompt", message: { role: "user", content: "Spawn and yield" } },
+        claudeUser("Base directory for this skill", {
+          isMeta: true,
+          sourceToolUseID: "toolu_skill",
+        }),
+        ...toolTurn("asked"),
+        { type: "user", uuid: "wake", isMeta: true, message: { role: "user", content: "Woke" } },
+        ...toolTurn("woken"),
+      ],
+      [user("Spawn and yield", undefined, { idempotencyKey: "run-1:user" })],
+    );
+    expect(messages.map((message) => readRecord(message)["__openclaw"])).toEqual([
+      expect.objectContaining({ idempotencyKey: "run-1:user", externalId: "prompt" }),
+      expect.objectContaining({ externalId: "asked-call", runId: "run-1" }),
+      expect.not.objectContaining({ runId: expect.anything() }),
+    ]);
+    expect(JSON.stringify(messages)).not.toContain("turnExternalId");
   });
 });
 
-describe("readClaudeCliFallbackSeed", () => {
-  let tmpRoot: string;
-  let homeDir: string;
-  let projectsDir: string;
-  const SESSION_ID = "fallback-seed-session";
+it("keeps lone surrogates distinct from replacement characters in SQLite match keys", () => {
+  const local = { role: "assistant", content: "\ud800" };
+  const imported = { role: "assistant", content: "\ufffd" };
+  expect(merge([local], [imported])).toEqual([local, imported]);
+});
 
-  beforeEach(async () => {
-    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-fallback-seed-"));
-    homeDir = path.join(tmpRoot, "home");
-    projectsDir = path.join(homeDir, ".claude", "projects", "demo-workspace");
-    await fs.mkdir(projectsDir, { recursive: true });
+it.each([
+  ["covered", [], 1],
+  ["identity", [], 1],
+  ["uuidless", [], 1],
+  ["undated", [], 1],
+  ["partial", ["covered"], 1],
+  ["audio", ["covered"], 1],
+  ["ambiguous", ["earlier", "covered"], 2],
+  ["identified", ["earlier"], 2],
+  ["separate-window", ["earlier"], 2],
+  ["resume", [], 1],
+  ["image", [], 1],
+  ["retry", ["retry"], 1],
+  ["tool-result", [], 2],
+  ["thinking", [], 1],
+  ["other-backend", ["covered"], 1],
+] as const)("reconciles native aggregate coverage: %s", (mode, retained, userCount) => {
+  const at = mode === "undated" ? undefined : mode === "separate-window" ? 600_001 : 1_000;
+  const timestamp = (offset: number) => (at === undefined ? undefined : at + offset);
+  const meta = (externalId: string) => ({
+    importedFrom: mode === "other-backend" ? "codex" : "claude-cli",
+    cliSessionId: "session-1",
+    ...(mode === "uuidless" ? {} : { externalId }),
   });
-
-  afterEach(async () => {
-    await fs.rm(tmpRoot, { recursive: true, force: true });
-  });
-
-  function readFallbackSeed(
-    cliSessionId = SESSION_ID,
-  ): ReturnType<typeof readClaudeCliFallbackSeed> {
-    return readClaudeCliFallbackSeed({ cliSessionId, homeDir });
+  const prompt =
+    mode === "image"
+      ? imageTurn("coverage-image", "question", 1_000, "coverage")
+      : user(
+          "question",
+          mode === "identified" ? undefined : at,
+          mode === "identity" ? meta("native-user") : undefined,
+        );
+  const aggregate: Record<string, unknown> = {
+    ...answer(timestamp(3)),
+    content: "Checking. Done.",
+    idempotencyKey: "cli-assistant:covered",
+  };
+  if (mode === "identity") {
+    aggregate["__openclaw"] = { idempotencyKey: aggregate.idempotencyKey };
+    delete aggregate.idempotencyKey;
   }
-
-  function readFallbackSeedFromHome(
-    cliSessionId = SESSION_ID,
-  ): Promise<ReturnType<typeof readClaudeCliFallbackSeed>> {
-    return withEnvAsync({ HOME: homeDir }, async () => readClaudeCliFallbackSeed({ cliSessionId }));
+  if (mode === "audio") {
+    aggregate.openclawDisplayContent = [{ type: "audio", url: "/managed-audio" }];
   }
-
-  async function writeJsonl(lines: ReadonlyArray<Record<string, unknown>>): Promise<void> {
-    const file = path.join(projectsDir, `${SESSION_ID}.jsonl`);
-    await fs.writeFile(file, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, "utf-8");
+  if (mode === "thinking") {
+    aggregate.content = [
+      { type: "text", text: "Checking. Done." },
+      { type: "thinking", thinking: "Internal reasoning." },
+    ];
   }
-
-  it("returns undefined when the Claude session file does not exist", () => {
-    const seed = readFallbackSeed();
-    expect(seed).toBeUndefined();
-  });
-
-  it("collects user/assistant turns through the HOME-resolved session store", async () => {
-    await writeJsonl([
-      {
-        type: "user",
-        uuid: "u-1",
-        message: { role: "user", content: "first user prompt" },
-      },
-      {
-        type: "assistant",
-        uuid: "a-1",
-        message: {
-          role: "assistant",
-          model: "claude-sonnet-4-6",
-          content: [{ type: "text", text: "first assistant reply" }],
-        },
-      },
-      {
-        type: "user",
-        uuid: "u-2",
-        message: { role: "user", content: "second user prompt" },
-      },
-    ]);
-
-    const seed = await readFallbackSeedFromHome();
-    const fallbackSeed = requireFallbackSeed(seed, "uncompacted session");
-    expect(fallbackSeed.summaryText).toBeUndefined();
-    expect(fallbackSeed.recentTurns).toHaveLength(3);
-    expectFields(fallbackSeed.recentTurns[0], { role: "user" });
-    expectFields(fallbackSeed.recentTurns[2], { role: "user" });
-  });
-
-  it("preserves reseed envelopes in fallback model context", async () => {
-    const reseedPrompt = buildLegacyReseedPrompt();
-    await writeJsonl([
-      {
-        type: "user",
-        uuid: "u-1",
-        message: { role: "user", content: reseedPrompt },
-      },
-    ]);
-
-    const seed = requireFallbackSeed(readFallbackSeed(), "reseed session");
-
-    expectFields(seed.recentTurns[0], { role: "user", content: reseedPrompt });
-  });
-
-  it("uses the explicit /compact summary and drops pre-boundary turns", async () => {
-    await writeJsonl([
-      {
-        type: "user",
-        uuid: "u-pre",
-        message: { role: "user", content: "pre-compact user turn excluded from seed" },
-      },
-      {
-        type: "assistant",
-        uuid: "a-pre",
-        message: {
-          role: "assistant",
-          model: "claude-sonnet-4-6",
-          content: [{ type: "text", text: "PRE-COMPACT assistant turn" }],
-        },
-      },
-      {
-        type: "summary",
-        summary: "User asked about deployment; agent recommended a blue-green strategy.",
-        leafUuid: "a-pre",
-      },
-      {
-        type: "system",
-        subtype: "compact_boundary",
-        content: "Conversation compacted",
-        compactMetadata: { trigger: "manual", preTokens: 12345 },
-      },
-      {
-        type: "user",
-        uuid: "u-post",
-        message: { role: "user", content: "POST-COMPACT user follow-up" },
-      },
-      {
-        type: "assistant",
-        uuid: "a-post",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "POST-COMPACT assistant reply" }],
-        },
-      },
-    ]);
-
-    const seed = readFallbackSeed();
-    const fallbackSeed = requireFallbackSeed(seed, "compacted session");
-    expect(fallbackSeed.summaryText).toBe(
-      "User asked about deployment; agent recommended a blue-green strategy.",
+  const localMessages: unknown[] = [prompt, aggregate];
+  if (mode === "ambiguous" || mode === "identified" || mode === "separate-window") {
+    localMessages.unshift(
+      user("question", 1_000, mode === "identified" ? cliMeta("earlier-user") : undefined),
+      { ...aggregate, idempotencyKey: "cli-assistant:earlier" },
     );
-    expect(fallbackSeed.recentTurns).toHaveLength(2);
-    const recentText = JSON.stringify(fallbackSeed.recentTurns);
-    expect(recentText).toContain("POST-COMPACT user follow-up");
-    expect(recentText).toContain("POST-COMPACT assistant reply");
-    expect(recentText).not.toContain("PRE-COMPACT");
-  });
-
-  it("falls back to compact_boundary content when no explicit summary entry is present", async () => {
-    await writeJsonl([
-      {
-        type: "user",
-        uuid: "u-pre",
-        message: { role: "user", content: "early turn" },
-      },
-      {
-        type: "system",
-        subtype: "compact_boundary",
-        content: "Conversation compacted",
-        compactMetadata: { trigger: "auto", preTokens: 50000 },
-      },
-      {
-        type: "user",
-        uuid: "u-post",
-        message: { role: "user", content: "post-boundary user turn" },
-      },
-    ]);
-
-    const seed = readFallbackSeed();
-    const fallbackSeed = requireFallbackSeed(seed, "compact boundary session");
-    // Falls back to the boundary's content so the seed at least labels
-    // that compaction happened, instead of replaying nothing.
-    expect(fallbackSeed.summaryText).toBe("Conversation compacted");
-    expect(fallbackSeed.recentTurns).toHaveLength(1);
-    expect(JSON.stringify(fallbackSeed.recentTurns)).toContain("post-boundary user turn");
-  });
-
-  it("prefers the most recent summary when the session has been compacted multiple times", async () => {
-    await writeJsonl([
-      {
-        type: "summary",
-        summary: "EARLY summary that should be superseded.",
-        leafUuid: "x",
-      },
-      {
-        type: "system",
-        subtype: "compact_boundary",
-        content: "Conversation compacted",
-        compactMetadata: { trigger: "manual", preTokens: 1000 },
-      },
-      {
-        type: "user",
-        uuid: "u-mid",
-        message: { role: "user", content: "mid-window turn" },
-      },
-      {
-        type: "summary",
-        summary: "LATER summary that must win.",
-        leafUuid: "y",
-      },
-      {
-        type: "system",
-        subtype: "compact_boundary",
-        content: "Conversation compacted",
-        compactMetadata: { trigger: "manual", preTokens: 2000 },
-      },
-      {
-        type: "user",
-        uuid: "u-tail",
-        message: { role: "user", content: "tail turn" },
-      },
-    ]);
-
-    const seed = readFallbackSeed();
-    expect(seed?.summaryText).toBe("LATER summary that must win.");
-    expect(seed?.recentTurns).toHaveLength(1);
-    expect(JSON.stringify(seed?.recentTurns)).toContain("tail turn");
-    expect(JSON.stringify(seed?.recentTurns)).not.toContain("mid-window turn");
-  });
-
-  it("returns undefined when the session file is empty or has no usable content", async () => {
-    await writeJsonl([
-      // Sidechain entries are filtered out by the underlying parser.
-      {
-        type: "user",
-        uuid: "u-side",
-        isSidechain: true,
-        message: { role: "user", content: "sidechain user turn" },
-      },
-    ]);
-    const seed = readFallbackSeed();
-    expect(seed).toBeUndefined();
-  });
-
-  it("rejects path-like session ids instead of escaping the Claude projects tree", () => {
-    const seed = readFallbackSeed("../escape");
-    expect(seed).toBeUndefined();
-  });
-
-  it("falls back to the latest boundary content when a newer compaction has no summary", async () => {
-    await writeJsonl([
-      { type: "summary", summary: "FIRST compact summary", leafUuid: "x" },
-      {
-        type: "system",
-        subtype: "compact_boundary",
-        content: "Conversation compacted (1)",
-        compactMetadata: { trigger: "manual", preTokens: 1000 },
-      },
-      {
-        type: "user",
-        uuid: "u-mid",
-        message: { role: "user", content: "post-first-compact turn" },
-      },
-      {
-        type: "system",
-        subtype: "compact_boundary",
-        content: "Conversation compacted (2)",
-        compactMetadata: { trigger: "auto", preTokens: 2000 },
-      },
-      {
-        type: "user",
-        uuid: "u-tail",
-        message: { role: "user", content: "post-second-compact turn" },
-      },
-    ]);
-
-    const seed = readFallbackSeed();
-    const fallbackSeed = requireFallbackSeed(seed, "latest boundary session");
-    expect(fallbackSeed.summaryText).toBe("Conversation compacted (2)");
-    expect(fallbackSeed.summaryText).not.toBe("FIRST compact summary");
-    expect(fallbackSeed.recentTurns).toHaveLength(1);
-    expect(JSON.stringify(fallbackSeed.recentTurns)).toContain("post-second-compact turn");
-  });
-
-  it("uses a trailing summary that has no following compact_boundary marker", async () => {
-    await writeJsonl([
-      {
-        type: "user",
-        uuid: "u-1",
-        message: { role: "user", content: "earlier turn" },
-      },
-      { type: "summary", summary: "trailing summary without boundary", leafUuid: "x" },
-      {
-        type: "user",
-        uuid: "u-2",
-        message: { role: "user", content: "later turn" },
-      },
-    ]);
-
-    const seed = readFallbackSeed();
-    expect(seed?.summaryText).toBe("trailing summary without boundary");
-  });
+  }
+  if (mode === "retry") {
+    localMessages.push({ ...aggregate, idempotencyKey: "cli-assistant:retry" });
+  }
+  const nativePrompt =
+    mode === "image"
+      ? `Different caption\n\n${imagePrompt("coverage-image")}`
+      : mode === "resume"
+        ? `${CLAUDE_RESUME_DRIFT_NOTES[0]}\n\nquestion`
+        : mode === "identity"
+          ? "rewritten question"
+          : "question";
+  const imported: unknown[] = [
+    user(nativePrompt, at, meta("native-user")),
+    ...["Checking.", "Done."].map((content, index) => ({
+      role: "assistant",
+      timestamp: timestamp(index + 1),
+      content:
+        mode === "tool-result" && index === 0
+          ? [
+              { type: "text", text: content },
+              { type: "toolcall", id: "calc", name: "calc", arguments: {} },
+            ]
+          : content,
+      __openclaw: meta(`segment-${index}`),
+    })),
+  ];
+  if (mode === "partial") {
+    imported.pop();
+  }
+  if (mode === "tool-result") {
+    imported.splice(
+      2,
+      0,
+      user(
+        [{ type: "tool_result", tool_use_id: "calc", content: "4" }],
+        timestamp(2),
+        meta("tool-result"),
+      ),
+    );
+  }
+  const merged = merge(localMessages, imported);
+  const keys = merged
+    .map(readRecord)
+    .map(
+      (message) =>
+        message.idempotencyKey ?? asOptionalRecord(message["__openclaw"])?.idempotencyKey,
+    )
+    .filter((key) => typeof key === "string" && key.startsWith("cli-assistant:"));
+  expect(keys).toEqual(retained.map((key) => `cli-assistant:${key}`));
+  expect(merged).toEqual(expect.arrayContaining(imported.slice(1)));
+  expect(merged.filter((message) => readRecord(message).role === "user")).toHaveLength(userCount);
 });

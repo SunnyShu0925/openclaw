@@ -1,6 +1,12 @@
-// Discord tests cover outbound adapter plugin behavior.
-import { adaptMessagePresentationForChannel } from "openclaw/plugin-sdk/interactive-runtime";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  adaptMessagePresentationForChannel,
+  renderMessagePresentationFallbackText,
+  type MessagePresentation,
+  type MessagePresentationButton,
+} from "openclaw/plugin-sdk/interactive-runtime";
+import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { buildDiscordComponentMessage } from "./components.builders.js";
+import type { DiscordComponentMessageSpec } from "./components.types.js";
 import {
   createDiscordOutboundHoisted,
   expectDiscordThreadBotSend,
@@ -8,994 +14,684 @@ import {
   mockDiscordBoundThreadManager,
   resetDiscordOutboundMocks,
 } from "./outbound-adapter.test-harness.js";
+import { createDiscordSendReceipt } from "./send.receipt.js";
+
+const outboundWarnSpy = vi.hoisted(() => vi.fn());
+vi.mock("openclaw/plugin-sdk/runtime-env", async () => {
+  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/runtime-env")>(
+    "openclaw/plugin-sdk/runtime-env",
+  );
+  return {
+    ...actual,
+    createSubsystemLogger: (subsystem: string) => {
+      const logger = actual.createSubsystemLogger(subsystem);
+      return subsystem === "discord/outbound" ? { ...logger, warn: outboundWarnSpy } : logger;
+    },
+  };
+});
 
 const hoisted = createDiscordOutboundHoisted();
 await installDiscordOutboundModuleSpies(hoisted);
+const {
+  sendMessageDiscordMock: sendMessage,
+  sendDiscordComponentMessageMock: sendComponent,
+  sendPollDiscordMock: sendPoll,
+  sendWebhookMessageDiscordMock: sendWebhook,
+  sendVoiceMessageDiscordMock: sendVoice,
+} = hoisted;
 
-let normalizeDiscordOutboundTarget: typeof import("./normalize.js").normalizeDiscordOutboundTarget;
-let discordOutbound: typeof import("./outbound-adapter.js").discordOutbound;
-let beginDiscordInboundEventDeliveryCorrelation: typeof import("./inbound-event-delivery.js").beginDiscordInboundEventDeliveryCorrelation;
+let outbound: typeof import("./outbound-payload.js").discordOutbound;
+let discordInboundEventDelivery: typeof import("./inbound-event-delivery.js").discordInboundEventDelivery;
 
 type MockCallSource = { mock: { calls: Array<Array<unknown>> } };
 
-function mockCall(source: MockCallSource, label: string, callIndex = 0): Array<unknown> {
+function mockCall(source: MockCallSource, callIndex = 0) {
   const call = source.mock.calls[callIndex];
   if (!call) {
-    throw new Error(`expected ${label} call ${callIndex}`);
+    throw new Error(`expected Discord send call ${callIndex}`);
   }
   return call;
 }
 
-function mockObjectArg(
-  source: MockCallSource,
-  label: string,
-  callIndex: number,
-  argIndex: number,
-): Record<string, unknown> {
-  const value = mockCall(source, label, callIndex)[argIndex];
+function mockObjectArg(source: MockCallSource, callIndex = 0, argIndex = 2) {
+  const value = mockCall(source, callIndex)[argIndex];
   if (!value || typeof value !== "object") {
-    throw new Error(`expected ${label} call ${callIndex} argument ${argIndex} to be an object`);
+    throw new Error(`expected Discord send call ${callIndex} argument ${argIndex} to be an object`);
   }
   return value as Record<string, unknown>;
 }
 
-beforeAll(async () => {
-  ({ normalizeDiscordOutboundTarget } = await import("./normalize.js"));
-  ({ discordOutbound } = await import("./outbound-adapter.js"));
-  ({ beginDiscordInboundEventDeliveryCorrelation } = await import("./inbound-event-delivery.js"));
-});
+function expectMessage(text: string, index = 0) {
+  expect(mockCall(sendMessage, index).slice(0, 2)).toEqual(["channel:123456", text]);
+  const options = mockObjectArg(sendMessage, index);
+  expect(options.accountId).toBe("default");
+  return options;
+}
 
-describe("normalizeDiscordOutboundTarget", () => {
-  it("normalizes bare numeric IDs to channel: prefix", () => {
-    expect(normalizeDiscordOutboundTarget("1470130713209602050")).toEqual({
-      ok: true,
-      to: "channel:1470130713209602050",
-    });
-  });
+function sendContext(to = "channel:123456") {
+  return { cfg: {}, to, text: "", accountId: "default" };
+}
 
-  it("passes through channel: prefixed targets", () => {
-    expect(normalizeDiscordOutboundTarget("channel:123")).toEqual({ ok: true, to: "channel:123" });
-  });
+const firstReply = {
+  replyToId: "reply-1",
+  replyToIdSource: "implicit",
+  replyToMode: "first",
+} as const;
+const poll = { question: "Best snack?", options: ["banana", "apple"] };
 
-  it("passes through user: prefixed targets", () => {
-    expect(normalizeDiscordOutboundTarget("user:123")).toEqual({ ok: true, to: "user:123" });
-  });
+function beginInboundDelivery(sessionKey: string, markInboundEventDelivered: () => void) {
+  return discordInboundEventDelivery.begin(
+    sessionKey,
+    { outboundTo: "thread-1", outboundAccountId: "default", markInboundEventDelivered },
+    { inboundEventKind: "room_event" },
+  );
+}
 
-  it("passes through channel name strings", () => {
-    expect(normalizeDiscordOutboundTarget("general")).toEqual({ ok: true, to: "general" });
-  });
-
-  it("returns error for empty target", () => {
-    expect(normalizeDiscordOutboundTarget("").ok).toBe(false);
-  });
-
-  it("returns error for undefined target", () => {
-    expect(normalizeDiscordOutboundTarget(undefined).ok).toBe(false);
-  });
-
-  it("trims whitespace", () => {
-    expect(normalizeDiscordOutboundTarget("  123  ")).toEqual({ ok: true, to: "channel:123" });
-  });
-
-  it("normalizes bare IDs in allowFrom to user: targets", () => {
-    expect(normalizeDiscordOutboundTarget("1470130713209602050", ["1470130713209602050"])).toEqual({
-      ok: true,
-      to: "user:1470130713209602050",
-    });
-  });
-});
-
-describe("discordOutbound", () => {
-  beforeEach(() => {
-    resetDiscordOutboundMocks(hoisted);
-  });
-
-  it("routes text sends to thread target when threadId is provided", async () => {
-    const result = await discordOutbound.sendText?.({
-      cfg: {},
+function deliveredPayload() {
+  return {
+    cfg: {},
+    target: {
+      channel: "discord" as const,
       to: "channel:parent-1",
-      text: "hello",
       accountId: "default",
       threadId: "thread-1",
+    },
+    payload: { text: "delivered" },
+    results: [{ channel: "discord" as const, messageId: "msg-1" }],
+  };
+}
+
+function approvalPayload(text: string) {
+  return { text, channelData: { execApproval: { approvalId: "req-1", approvalSlug: "req-1" } } };
+}
+
+function adaptPresentation(presentation: MessagePresentation) {
+  return adaptMessagePresentationForChannel({
+    capabilities: outbound.presentationCapabilities,
+    presentation,
+  });
+}
+
+function buttons(...entries: MessagePresentationButton[]): MessagePresentation {
+  return { blocks: [{ type: "buttons", buttons: entries }] };
+}
+
+type PresentationParams = Parameters<NonNullable<typeof outbound.renderPresentation>>[0];
+type Payload = PresentationParams["payload"];
+type PayloadContext = Parameters<NonNullable<typeof outbound.sendPayload>>[0];
+function sendPayload(payload: Payload, options: Partial<Omit<PayloadContext, "payload">> = {}) {
+  return outbound.sendPayload?.({ ...sendContext(), ...options, payload });
+}
+function discordPayload(text: string, discord: unknown): Payload {
+  return { text, channelData: { discord } };
+}
+function renderPresentation(presentation: MessagePresentation, payload: Payload = {}) {
+  return outbound.renderPresentation?.({
+    payload,
+    presentation,
+    ctx: { cfg: {}, to: "channel:123456", text: "", payload },
+  });
+}
+
+async function nativePresentation(...args: Parameters<typeof renderPresentation>) {
+  const payload = await renderPresentation(...args);
+  if (!payload) {
+    throw new Error("expected Discord presentation payload");
+  }
+  return payload;
+}
+
+function sendResult(messageId = "msg-1", id = "ch-1") {
+  return { channel: "discord", messageId, target: { kind: "channel", id } };
+}
+
+function receiptResult(
+  messageId: string,
+  kind: "text" | "media",
+  sentAt: number,
+  threadId?: string,
+) {
+  return {
+    messageId,
+    channelId: "thread-1",
+    receipt: {
+      ...(threadId ? { threadId } : {}),
+      platformMessageIds: [messageId],
+      parts: [{ platformMessageId: messageId, kind, index: 0 }],
+      sentAt,
+    },
+  };
+}
+
+function trustedMedia(workspaceDir = "/tmp/agent-workspace", content = "trusted media") {
+  const mediaReadFile = vi.fn(async () => Buffer.from(content));
+  const mediaAccess = { localRoots: [workspaceDir], readFile: mediaReadFile, workspaceDir };
+  return { mediaAccess, mediaLocalRoots: mediaAccess.localRoots, mediaReadFile };
+}
+
+function expectMediaAuthority(
+  options: Record<string, unknown>,
+  media: ReturnType<typeof trustedMedia>,
+) {
+  expect(options.mediaAccess).toBe(media.mediaAccess);
+  expect(options.mediaLocalRoots).toBe(media.mediaLocalRoots);
+  expect(options.mediaReadFile).toBe(media.mediaReadFile);
+}
+
+beforeAll(async () => {
+  ({ discordOutbound: outbound } = await import("./outbound-payload.js"));
+  ({ discordInboundEventDelivery } = await import("./inbound-event-delivery.js"));
+});
+
+beforeEach(() => {
+  resetDiscordOutboundMocks(hoisted);
+  outboundWarnSpy.mockClear();
+});
+
+it("uses allowFrom to disambiguate bare numeric DM delivery targets", () => {
+  expect(
+    outbound.resolveTarget?.({
+      to: "1470130713209602050",
+      allowFrom: ["1470130713209602050"],
+    }),
+  ).toEqual({
+    ok: true,
+    to: "user:1470130713209602050",
+  });
+});
+
+it("uses webhook persona delivery for bound thread text without a native reply", async () => {
+  mockDiscordBoundThreadManager(hoisted);
+  const cfg = { channels: { discord: { token: "resolved-token" } } };
+
+  const result = await outbound.sendText?.({
+    ...sendContext("channel:parent-1"),
+    cfg,
+    text: "hello from persona",
+    threadId: "thread-1",
+    identity: {
+      name: "Codex",
+      avatarUrl: "https://example.com/avatar.png",
+    },
+  });
+
+  expect(mockCall(sendWebhook)[0]).toBe("hello from persona");
+  const options = mockObjectArg(sendWebhook, 0, 1);
+  expect(options).toMatchObject({
+    webhookId: "wh-1",
+    webhookToken: "tok-1",
+    accountId: "default",
+    threadId: "thread-1",
+    username: "Codex",
+    avatarUrl: "https://example.com/avatar.png",
+  });
+  expect(options.cfg).toBe(cfg);
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(result).toEqual(sendResult("msg-webhook-1", "thread-1"));
+});
+
+it("falls back to bot send when Discord rejects the webhook send", async () => {
+  mockDiscordBoundThreadManager(hoisted);
+  sendWebhook.mockRejectedValueOnce(Object.assign(new Error("rate limited"), { status: 429 }));
+
+  const result = await outbound.sendText?.({
+    ...sendContext("channel:parent-1"),
+    text: "fallback",
+    threadId: "thread-1",
+  });
+
+  expect(sendWebhook).toHaveBeenCalledTimes(1);
+  expectDiscordThreadBotSend({ hoisted, text: "fallback", result });
+  expect(outboundWarnSpy).toHaveBeenCalledWith(
+    expect.stringContaining("webhook persona send failed"),
+    { error: expect.objectContaining({ message: "rate limited" }) },
+  );
+});
+
+it("routes poll sends to thread target when threadId is provided", async () => {
+  const onPlatformSendDispatch = vi.fn(async () => undefined);
+  const markInboundEventDelivered = vi.fn();
+  const sessionKey = "agent:main:discord:channel:parent-1";
+  const end = beginInboundDelivery(sessionKey, markInboundEventDelivered);
+  sendPoll.mockResolvedValueOnce({
+    messageId: "poll-1",
+    channelId: "thread-1",
+    receipt: createDiscordSendReceipt({
+      platformMessageIds: ["poll-1"],
+      channelId: "thread-1",
+      kind: "poll",
+      threadId: "thread-1",
+    }),
+  });
+  let result;
+  try {
+    result = await outbound.sendPoll?.({
+      ...sendContext("channel:parent-1"),
+      poll,
+      content: "Vote now",
+      threadId: "thread-1",
+      silent: true,
+      sessionKey,
+      inboundEventKind: "room_event",
+      onPlatformSendDispatch,
     });
+  } finally {
+    end();
+  }
 
-    expectDiscordThreadBotSend({
-      hoisted,
-      text: "hello",
-      result,
-    });
+  const call = mockCall(sendPoll);
+  expect(call[0]).toBe("channel:thread-1");
+  expect(call[1]).toEqual({ question: "Best snack?", options: ["banana", "apple"] });
+  expect(mockObjectArg(sendPoll)).toMatchObject({
+    accountId: "default",
+    content: "Vote now",
+    threadId: "thread-1",
+    silent: true,
+    onPlatformSendDispatch,
   });
-
-  it("sanitizes internal runtime scaffolding before Discord delivery", () => {
-    expect(
-      discordOutbound.sanitizeText?.({
-        text: "<previous_response>null</previous_response>visible",
-        payload: { text: "<previous_response>null</previous_response>visible" },
-      }),
-    ).toBe("visible");
+  expect(result).toEqual({
+    channel: "discord",
+    messageId: "poll-1",
+    channelId: "thread-1",
+    receipt: expect.objectContaining({
+      primaryPlatformMessageId: "poll-1",
+      threadId: "thread-1",
+    }),
   });
+  expect(markInboundEventDelivered).toHaveBeenCalledOnce();
+});
 
-  it("uses allowFrom to disambiguate bare numeric DM delivery targets", () => {
-    expect(
-      discordOutbound.resolveTarget?.({
-        to: "1470130713209602050",
-        allowFrom: ["1470130713209602050"],
-      }),
-    ).toEqual({
-      ok: true,
-      to: "user:1470130713209602050",
-    });
-  });
-
-  it("preserves Discord-native angle markup while stripping internal scaffolding", () => {
-    expect(
-      discordOutbound.sanitizeText?.({
-        text: "soon <t:1710000000:R> run </deploy:123> <previous_response>null</previous_response>",
-        payload: {
-          text: "soon <t:1710000000:R> run </deploy:123> <previous_response>null</previous_response>",
-        },
-      }),
-    ).toBe("soon <t:1710000000:R> run </deploy:123> ");
-  });
-
-  it("forwards explicit formatting options to Discord text sends", async () => {
-    await discordOutbound.sendText?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "formatted",
-      accountId: "default",
-      formatting: {
-        textLimit: 1234,
-        maxLinesPerMessage: 7,
-        tableMode: "off",
-        chunkMode: "newline",
-      },
-    });
-
-    const call = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord");
-    expect(call[0]).toBe("channel:123456");
-    expect(call[1]).toBe("formatted");
-    const options = mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0, 2);
-    expect(options.textLimit).toBe(1234);
-    expect(options.maxLinesPerMessage).toBe(7);
-    expect(options.tableMode).toBe("off");
-    expect(options.chunkMode).toBe("newline");
-  });
-
-  it.each([500, 429])("retries transient Discord text send status %i", async (status) => {
-    hoisted.sendMessageDiscordMock
-      .mockRejectedValueOnce(Object.assign(new Error(`discord ${status}`), { status }))
-      .mockResolvedValueOnce({
-        messageId: "msg-retry-ok",
-        channelId: "ch-1",
-      });
-
-    const result = await discordOutbound.sendText?.({
+it("enforces account poll policy before provider dispatch", async () => {
+  await expect(
+    outbound.sendPoll?.({
       cfg: {
         channels: {
           discord: {
-            token: "test-token",
-            retry: { attempts: 2, minDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+            actions: { polls: true },
+            accounts: { work: { actions: { polls: false } } },
           },
         },
       },
-      to: "channel:123456",
-      text: "retry me",
-      accountId: "default",
-    });
-
-    expect(hoisted.sendMessageDiscordMock).toHaveBeenCalledTimes(2);
-    expect(result).toEqual({
-      channel: "discord",
-      messageId: "msg-retry-ok",
-      channelId: "ch-1",
-    });
-  });
-
-  it("uses webhook persona delivery for bound thread text replies", async () => {
-    mockDiscordBoundThreadManager(hoisted);
-    const cfg = {
-      channels: {
-        discord: {
-          token: "resolved-token",
-        },
-      },
-    };
-
-    const result = await discordOutbound.sendText?.({
-      cfg,
       to: "channel:parent-1",
-      text: "hello from persona",
-      accountId: "default",
-      threadId: "thread-1",
-      replyToId: "reply-1",
-      identity: {
-        name: "Codex",
-        avatarUrl: "https://example.com/avatar.png",
-      },
-    });
+      poll,
+      accountId: "work",
+    }),
+  ).rejects.toThrow("Discord polls are disabled");
+  expect(sendPoll).not.toHaveBeenCalled();
+});
 
-    const call = mockCall(hoisted.sendWebhookMessageDiscordMock, "sendWebhookMessageDiscord");
-    expect(call[0]).toBe("hello from persona");
-    const options = mockObjectArg(
-      hoisted.sendWebhookMessageDiscordMock,
-      "sendWebhookMessageDiscord",
-      0,
-      1,
-    );
-    expect(options.webhookId).toBe("wh-1");
-    expect(options.webhookToken).toBe("tok-1");
-    expect(options.accountId).toBe("default");
-    expect(options.threadId).toBe("thread-1");
-    expect(options.replyTo).toBe("reply-1");
-    expect(options.username).toBe("Codex");
-    expect(options.avatarUrl).toBe("https://example.com/avatar.png");
-    expect(options.cfg).toBe(cfg);
-    expect(hoisted.sendMessageDiscordMock).not.toHaveBeenCalled();
-    expect(result).toEqual({
-      channel: "discord",
-      messageId: "msg-webhook-1",
-      channelId: "thread-1",
-    });
+it("routes audioAsVoice payloads through the Discord voice send helper", async () => {
+  const onDeliveryResult = vi.fn();
+  const media = trustedMedia();
+  sendMessage.mockImplementation(async (_to: unknown, _text: unknown, options: unknown) => {
+    const deliveryResult = { messageId: "msg-1", channelId: "ch-1" };
+    const onProgress = (options as { onDeliveryResult?: (result: unknown) => Promise<void> })
+      .onDeliveryResult;
+    await onProgress?.(deliveryResult);
+    return deliveryResult;
   });
-
-  it("falls back to bot send for silent delivery on bound threads", async () => {
-    mockDiscordBoundThreadManager(hoisted);
-
-    const result = await discordOutbound.sendText?.({
-      cfg: {},
-      to: "channel:parent-1",
-      text: "silent update",
-      accountId: "default",
-      threadId: "thread-1",
-      silent: true,
-    });
-
-    expect(hoisted.sendWebhookMessageDiscordMock).not.toHaveBeenCalled();
-    expectDiscordThreadBotSend({
-      hoisted,
-      text: "silent update",
-      result,
-      options: { silent: true },
-    });
-  });
-
-  it("falls back to bot send when webhook send fails", async () => {
-    mockDiscordBoundThreadManager(hoisted);
-    hoisted.sendWebhookMessageDiscordMock.mockRejectedValueOnce(new Error("rate limited"));
-
-    const result = await discordOutbound.sendText?.({
-      cfg: {},
-      to: "channel:parent-1",
-      text: "fallback",
-      accountId: "default",
-      threadId: "thread-1",
-    });
-
-    expect(hoisted.sendWebhookMessageDiscordMock).toHaveBeenCalledTimes(1);
-    expectDiscordThreadBotSend({
-      hoisted,
-      text: "fallback",
-      result,
-    });
-  });
-
-  it("routes poll sends to thread target when threadId is provided", async () => {
-    const result = await discordOutbound.sendPoll?.({
-      cfg: {},
-      to: "channel:parent-1",
-      poll: {
-        question: "Best snack?",
-        options: ["banana", "apple"],
-      },
-      accountId: "default",
-      threadId: "thread-1",
-    });
-
-    const call = mockCall(hoisted.sendPollDiscordMock, "sendPollDiscord");
-    expect(call[0]).toBe("channel:thread-1");
-    expect(call[1]).toEqual({
-      question: "Best snack?",
-      options: ["banana", "apple"],
-    });
-    expect(mockObjectArg(hoisted.sendPollDiscordMock, "sendPollDiscord", 0, 2).accountId).toBe(
-      "default",
-    );
-    expect(result).toEqual({
-      channel: "discord",
-      messageId: "poll-1",
-      channelId: "ch-1",
-    });
-  });
-
-  it("routes audioAsVoice payloads through the Discord voice send helper", async () => {
-    const onDeliveryResult = vi.fn();
-    hoisted.sendMessageDiscordMock.mockImplementation(
-      async (_to: unknown, _text: unknown, options: unknown) => {
-        const deliveryResult = { messageId: "msg-1", channelId: "ch-1" };
-        const onProgress = (options as { onDeliveryResult?: (result: unknown) => Promise<void> })
-          .onDeliveryResult;
-        await onProgress?.(deliveryResult);
-        return deliveryResult;
-      },
-    );
-    const result = await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "voice note",
-        mediaUrls: ["https://example.com/voice.ogg", "https://example.com/extra.png"],
-        audioAsVoice: true,
-      },
-      accountId: "default",
-      replyToId: "reply-1",
-      replyToMode: "first",
+  const result = await sendPayload(
+    {
+      text: "voice note",
+      mediaUrls: ["./voice.ogg", "./extra.png"],
+      audioAsVoice: true,
+    },
+    {
+      ...media,
+      ...firstReply,
       onDeliveryResult,
-    });
-
-    const voiceCall = mockCall(hoisted.sendVoiceMessageDiscordMock, "sendVoiceMessageDiscord");
-    expect(voiceCall[0]).toBe("channel:123456");
-    expect(voiceCall[1]).toBe("https://example.com/voice.ogg");
-    const voiceOptions = mockObjectArg(
-      hoisted.sendVoiceMessageDiscordMock,
-      "sendVoiceMessageDiscord",
-      0,
-      2,
-    );
-    expect(voiceOptions.accountId).toBe("default");
-    expect(voiceOptions.replyTo).toBe("reply-1");
-
-    const messageCall = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0);
-    expect(messageCall[0]).toBe("channel:123456");
-    expect(messageCall[1]).toBe("voice note");
-    const messageOptions = mockObjectArg(
-      hoisted.sendMessageDiscordMock,
-      "sendMessageDiscord",
-      0,
-      2,
-    );
-    expect(messageOptions.accountId).toBe("default");
-    expect(messageOptions.replyTo).toBe("reply-1");
-
-    const mediaCall = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 1);
-    expect(mediaCall[0]).toBe("channel:123456");
-    expect(mediaCall[1]).toBe("");
-    const mediaOptions = mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 1, 2);
-    expect(mediaOptions.accountId).toBe("default");
-    expect(mediaOptions.mediaUrl).toBe("https://example.com/extra.png");
-    expect(mediaOptions.replyTo).toBe("reply-1");
-    expect(result).toEqual({
-      channel: "discord",
-      messageId: "msg-1",
-      channelId: "ch-1",
-    });
-    expect(onDeliveryResult.mock.calls.map((call) => call[0]?.messageId)).toEqual([
-      "voice-1",
-      "msg-1",
-      "msg-1",
-    ]);
-  });
-
-  it("keeps captured replyTo on audioAsVoice sends when replyToMode is batched", async () => {
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "voice note",
-        mediaUrls: ["https://example.com/voice.ogg", "https://example.com/extra.png"],
-        audioAsVoice: true,
-      },
-      accountId: "default",
-      replyToId: "reply-1",
-      replyToMode: "batched",
-    });
-
-    expect(
-      mockObjectArg(hoisted.sendVoiceMessageDiscordMock, "sendVoiceMessageDiscord", 0, 2).replyTo,
-    ).toBe("reply-1");
-    expect(
-      hoisted.sendMessageDiscordMock.mock.calls.map(
-        (call) => (call[2] as { replyTo?: unknown } | undefined)?.replyTo,
-      ),
-    ).toEqual(["reply-1", "reply-1"]);
-  });
-
-  it.each([
-    {
-      name: "visible text",
-      payload: {
-        text: "voice note",
-        mediaUrls: ["https://example.com/voice.ogg"],
-        audioAsVoice: true,
-      },
-      expectedText: "voice note",
     },
-    {
-      name: "TTS supplement text",
-      payload: {
-        mediaUrls: ["https://example.com/voice.ogg"],
-        audioAsVoice: true,
-        ttsSupplement: {
-          spokenText: "spoken answer",
-        },
-      },
-      expectedText: "spoken answer",
-    },
-  ])("falls back to $name when audioAsVoice delivery fails", async ({ payload, expectedText }) => {
-    hoisted.sendVoiceMessageDiscordMock.mockRejectedValueOnce(new Error("ffmpeg unavailable"));
+  );
 
-    const result = await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload,
-      accountId: "default",
-      replyToId: "reply-1",
-      replyToMode: "first",
-    });
+  expect(mockCall(sendVoice).slice(0, 2)).toEqual(["channel:123456", "./voice.ogg"]);
+  const voiceOptions = mockObjectArg(sendVoice);
+  expect(voiceOptions.accountId).toBe("default");
+  expect(voiceOptions.reply).toEqual({ messageId: "reply-1", scope: "first" });
+  expectMediaAuthority(voiceOptions, media);
 
-    expect(hoisted.sendVoiceMessageDiscordMock).toHaveBeenCalledOnce();
-    expect(hoisted.sendMessageDiscordMock).toHaveBeenCalledOnce();
-    const messageCall = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0);
-    expect(messageCall[0]).toBe("channel:123456");
-    expect(messageCall[1]).toBe(expectedText);
-    expect(mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0, 2).replyTo).toBe(
-      "reply-1",
-    );
-    expect(result).toEqual({
-      channel: "discord",
-      messageId: "msg-1",
-      channelId: "ch-1",
-    });
+  const messageOptions = expectMessage("voice note");
+  expect(messageOptions.reply).toBeUndefined();
+  expect(messageOptions).not.toHaveProperty("mediaAccess");
+
+  const mediaOptions = expectMessage("", 1);
+  expect(mediaOptions.mediaUrl).toBe("./extra.png");
+  expectMediaAuthority(mediaOptions, media);
+  expect(mediaOptions.reply).toBeUndefined();
+  expect(result).toEqual(sendResult());
+  expect(onDeliveryResult.mock.calls.map((call) => call[0]?.messageId)).toEqual([
+    "voice-1",
+    "msg-1",
+    "msg-1",
+  ]);
+});
+
+it("preserves reader-free workspace authority on direct voice media sends", async () => {
+  const mediaAccess = {
+    localRoots: ["/tmp/agent-workspace"],
+    workspaceDir: "/tmp/agent-workspace",
+  };
+
+  await outbound.sendMedia?.({
+    ...sendContext(),
+    accountId: undefined,
+    mediaUrl: "./voice.ogg",
+    audioAsVoice: true,
+    mediaAccess,
+    mediaLocalRoots: mediaAccess.localRoots,
   });
 
-  it("does not duplicate already-delivered TTS supplement text when audioAsVoice delivery fails", async () => {
-    hoisted.sendVoiceMessageDiscordMock.mockRejectedValueOnce(new Error("ffmpeg unavailable"));
+  expect(mockCall(sendVoice)[1]).toBe("./voice.ogg");
+  const voiceOptions = mockObjectArg(sendVoice);
+  expect(voiceOptions.mediaAccess).toBe(mediaAccess);
+  expect(voiceOptions.mediaLocalRoots).toBe(mediaAccess.localRoots);
+  expect(voiceOptions.mediaReadFile).toBeUndefined();
+  expect(voiceOptions.mediaAccess).not.toHaveProperty("readFile");
+});
 
-    const result = await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
+it("delivers fallback TTS supplement text before reporting a voice failure", async () => {
+  const voiceError = new Error("ffmpeg unavailable");
+  sendVoice.mockRejectedValueOnce(voiceError);
+
+  await expect(
+    sendPayload(
+      {
         mediaUrls: ["https://example.com/voice.ogg"],
         audioAsVoice: true,
-        ttsSupplement: {
-          spokenText: "spoken answer",
-          visibleTextAlreadyDelivered: true,
-        },
+        ttsSupplement: { spokenText: "spoken answer" },
       },
-      accountId: "default",
-      replyToId: "reply-1",
-      replyToMode: "first",
-    });
-
-    expect(hoisted.sendVoiceMessageDiscordMock).toHaveBeenCalledOnce();
-    expect(hoisted.sendMessageDiscordMock).not.toHaveBeenCalled();
-    expect(result).toMatchObject({
-      channel: "discord",
-      messageId: "",
-      channelId: "channel:123456",
-      receipt: {
-        platformMessageIds: [],
-        parts: [],
+      {
+        replyToId: "reply-1",
+        replyToMode: "first",
       },
-    });
-  });
+    ),
+  ).rejects.toBe(voiceError);
 
-  it("does not treat delivery progress failures as voice delivery failures", async () => {
-    await expect(
-      discordOutbound.sendPayload?.({
-        cfg: {},
-        to: "channel:123456",
-        text: "",
-        payload: {
-          text: "voice note",
-          mediaUrls: ["https://example.com/voice.ogg"],
-          audioAsVoice: true,
-        },
-        accountId: "default",
+  expect(sendVoice).toHaveBeenCalledOnce();
+  expect(sendMessage).toHaveBeenCalledOnce();
+  expect(expectMessage("spoken answer").reply).toEqual({ messageId: "reply-1", scope: "first" });
+  expect(outboundWarnSpy).toHaveBeenCalledWith(
+    "discord voice send failed; continuing without voice",
+    { error: voiceError },
+  );
+});
+
+it("does not treat delivery progress failures as voice delivery failures", async () => {
+  await expect(
+    sendPayload(
+      {
+        text: "voice note",
+        mediaUrls: ["https://example.com/voice.ogg"],
+        audioAsVoice: true,
+      },
+      {
         onDeliveryResult: async () => {
           throw new Error("progress unavailable");
         },
+      },
+    ),
+  ).rejects.toThrow("progress unavailable");
+
+  expect(sendVoice).toHaveBeenCalledOnce();
+  expect(sendMessage).not.toHaveBeenCalled();
+});
+
+it("sends implicit all-mode video captions before media with replies", async () => {
+  await outbound.sendMedia?.({
+    ...sendContext(),
+    text: "rendered clip",
+    mediaUrl: "/tmp/render.mp4",
+    replyToId: "reply-1",
+    replyToIdSource: "implicit",
+    replyToMode: "all",
+  });
+
+  expect(expectMessage("rendered clip").reply).toEqual({ messageId: "reply-1", scope: "all" });
+
+  const mediaOptions = expectMessage("", 1);
+  expect(mediaOptions.mediaUrl).toBe("/tmp/render.mp4");
+  expect(mediaOptions.reply).toEqual({ messageId: "reply-1", scope: "all" });
+});
+
+it.each([
+  ["plain local path", "/tmp/render.MP4?download=1", true],
+  ["encoded extension characters", "https://cdn.example/render%2Em%70%34", true],
+  ["malformed earlier segment", "https://cdn.example/bad%ZZ/render%2Emp4", true],
+  ["encoded suffix after extension", "https://cdn.example/render.mp4%2Fpreview", false],
+  ["double-encoded dot", "https://cdn.example/render%252Emp4", false],
+  ["non-video extension", "https://cdn.example/render%2Ejpg", false],
+])("separates video captions for %s", async (_name, mediaUrl, video) => {
+  await outbound.sendMedia?.({ ...sendContext(), text: "rendered clip", mediaUrl });
+
+  expect(
+    sendMessage.mock.calls.map((call, index) => [
+      call[0],
+      call[1],
+      mockObjectArg(sendMessage, index).mediaUrl,
+    ]),
+  ).toEqual(
+    video
+      ? [
+          ["channel:123456", "rendered clip", undefined],
+          ["channel:123456", "", mediaUrl],
+        ]
+      : [["channel:123456", "rendered clip", mediaUrl]],
+  );
+});
+
+it("keeps captioned video in the thread created by the forum starter", async () => {
+  const media = trustedMedia("/tmp/agent-workspace", "trusted video");
+  sendMessage
+    .mockResolvedValueOnce(receiptResult("starter-1", "text", 1, "thread-1"))
+    .mockResolvedValueOnce(receiptResult("video-1", "media", 2));
+
+  const result = await outbound.sendMedia?.({
+    ...sendContext("channel:forum-1"),
+    text: "rendered clip",
+    mediaUrl: "./render.mp4",
+    ...media,
+  });
+
+  expect(mockCall(sendMessage, 0)[0]).toBe("channel:forum-1");
+  expect(mockCall(sendMessage, 1)[0]).toBe("channel:thread-1");
+  expect(mockObjectArg(sendMessage)).not.toHaveProperty("mediaAccess");
+  expectMediaAuthority(mockObjectArg(sendMessage, 1), media);
+  expect(result).toMatchObject({
+    channel: "discord",
+    messageId: "starter-1",
+    target: { kind: "channel", id: "thread-1" },
+    receipt: {
+      primaryPlatformMessageId: "starter-1",
+      threadId: "thread-1",
+      platformMessageIds: ["starter-1", "video-1"],
+      parts: [
+        { platformMessageId: "starter-1", kind: "text", index: 0, threadId: "thread-1" },
+        { platformMessageId: "video-1", kind: "media", index: 1, threadId: "thread-1" },
+      ],
+    },
+  });
+});
+
+it("touches bound thread activity after shared outbound delivery succeeds", async () => {
+  const touchThread = vi.fn();
+  hoisted.getThreadBindingManagerMock.mockReturnValue({
+    getByThreadId: () => ({ threadId: "thread-1" }),
+    touchThread,
+  });
+
+  await outbound.afterDeliverPayload?.(deliveredPayload());
+
+  expect(touchThread).toHaveBeenCalledWith({ threadId: "thread-1" });
+});
+
+it("notifies inbound event delivery after shared outbound delivery succeeds", async () => {
+  const markDelivered = vi.fn();
+  const end = beginInboundDelivery("agent:main:discord:channel:c1", markDelivered);
+
+  try {
+    await outbound.afterDeliverPayload?.({
+      ...deliveredPayload(),
+      payload: discordPayload("delivered", {
+        __openclawInboundEventDelivery: {
+          sessionKey: "agent:main:discord:channel:c1",
+          inboundEventKind: "room_event",
+        },
       }),
-    ).rejects.toThrow("progress unavailable");
+    });
+  } finally {
+    end();
+  }
 
-    expect(hoisted.sendVoiceMessageDiscordMock).toHaveBeenCalledOnce();
-    expect(hoisted.sendMessageDiscordMock).not.toHaveBeenCalled();
+  expect(markDelivered).toHaveBeenCalledTimes(1);
+});
+
+it("sends component payload media sequences with the component message first", async () => {
+  const media = trustedMedia("/tmp/media", "trusted component media");
+  sendComponent.mockResolvedValueOnce({ messageId: "component-1", channelId: "ch-1" });
+  sendMessage.mockResolvedValueOnce({ messageId: "msg-2", channelId: "ch-1" });
+
+  const payload = await nativePresentation(buttons({ label: "Open", value: "open" }), {
+    text: "hello",
+    mediaUrls: ["https://example.com/1.png", "https://example.com/2.png"],
   });
 
-  it("keeps replyToId on every internal audioAsVoice send when replyToMode is all", async () => {
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "voice note",
-        mediaUrls: ["https://example.com/voice.ogg", "https://example.com/extra.png"],
-        audioAsVoice: true,
-      },
-      accountId: "default",
-      replyToId: "reply-1",
-      replyToMode: "all",
-    });
+  const result = await sendPayload(payload, { ...media, ...firstReply });
 
-    expect(
-      mockObjectArg(hoisted.sendVoiceMessageDiscordMock, "sendVoiceMessageDiscord", 0, 2).replyTo,
-    ).toBe("reply-1");
-    expect(
-      hoisted.sendMessageDiscordMock.mock.calls.map(
-        (call) => (call[2] as { replyTo?: unknown } | undefined)?.replyTo,
-      ),
-    ).toEqual(["reply-1", "reply-1"]);
-  });
+  expect(mockCall(sendComponent)[0]).toBe("channel:123456");
+  expect(mockObjectArg(sendComponent, 0, 1).text).toBe("hello");
+  const componentOptions = mockObjectArg(sendComponent);
+  expect(componentOptions.mediaUrl).toBe("https://example.com/1.png");
+  expectMediaAuthority(componentOptions, media);
+  expect(componentOptions.accountId).toBe("default");
+  expect(componentOptions.reply).toEqual({ messageId: "reply-1", scope: "first" });
 
-  it("preserves explicit audioAsVoice payload replies when replyToMode is off", async () => {
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "voice note",
-        mediaUrls: ["https://example.com/voice.ogg", "https://example.com/extra.png"],
-        audioAsVoice: true,
-      },
-      accountId: "default",
-      replyToId: "explicit-reply-1",
-      replyToMode: "off",
-    });
+  const messageOptions = expectMessage("");
+  expect(messageOptions.mediaUrl).toBe("https://example.com/2.png");
+  expectMediaAuthority(messageOptions, media);
+  expect(messageOptions.reply).toBeUndefined();
+  expect(result).toEqual(sendResult("msg-2"));
+});
 
-    expect(
-      mockObjectArg(hoisted.sendVoiceMessageDiscordMock, "sendVoiceMessageDiscord", 0, 2).replyTo,
-    ).toBe("explicit-reply-1");
-    expect(
-      hoisted.sendMessageDiscordMock.mock.calls.map(
-        (call) => (call[2] as { replyTo?: unknown } | undefined)?.replyTo,
-      ),
-    ).toEqual(["explicit-reply-1", "explicit-reply-1"]);
-  });
+it("delivers complete authored title through native presentation components", async () => {
+  const text = `${"x".repeat(1996)} \n  TAIL_NOT_DELIVERED`;
+  const presentation = adaptPresentation({ title: text, blocks: [] });
+  const payload = await nativePresentation(presentation, { presentation });
+  await sendPayload(payload, { accountId: undefined });
+  const spec = mockObjectArg(sendComponent, 0, 1) as DiscordComponentMessageSpec;
+  const components = buildDiscordComponentMessage({ spec }).components;
+  const wire = JSON.stringify(components.map((component) => component.serialize()));
+  expect(wire).toContain("TAIL_NOT_DELIVERED");
+  expect(
+    (spec.blocks ?? [])
+      .flatMap((block) => (block.type === "text" ? [block.text.replace(/^-# /u, "")] : []))
+      .join(""),
+  ).toBe(text);
+  expect(sendMessage).not.toHaveBeenCalled();
+});
 
-  it("sends video captions as text before a media-only video follow-up", async () => {
-    await discordOutbound.sendMedia?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "rendered clip",
-      mediaUrl: "/tmp/render.mp4",
-      accountId: "default",
-      replyToId: "reply-1",
-    });
+it("preserves disabled presentation buttons through channel adaptation", async () => {
+  const adaptedPresentation = adaptPresentation(
+    buttons(
+      { label: "Already handled", value: "done", disabled: true },
+      { label: "Open docs", url: "https://example.com/docs", disabled: true },
+    ),
+  );
+  const payload = await nativePresentation(adaptedPresentation, { text: "Action state" });
 
-    const captionCall = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0);
-    expect(captionCall[0]).toBe("channel:123456");
-    expect(captionCall[1]).toBe("rendered clip");
-    const captionOptions = mockObjectArg(
-      hoisted.sendMessageDiscordMock,
-      "sendMessageDiscord",
-      0,
-      2,
-    );
-    expect(captionOptions.accountId).toBe("default");
-    expect(captionOptions.replyTo).toBe("reply-1");
+  const discordData = payload.channelData?.discord as
+    | { presentationComponents?: { blocks?: Array<{ type?: string; buttons?: unknown[] }> } }
+    | undefined;
+  const nativeButtons = discordData?.presentationComponents?.blocks?.find(
+    (block) => block.type === "actions",
+  )?.buttons;
 
-    const mediaCall = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 1);
-    expect(mediaCall[0]).toBe("channel:123456");
-    expect(mediaCall[1]).toBe("");
-    const mediaOptions = mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 1, 2);
-    expect(mediaOptions.accountId).toBe("default");
-    expect(mediaOptions.mediaUrl).toBe("/tmp/render.mp4");
-  });
+  expect(nativeButtons?.slice(0, 2)).toEqual([
+    { label: "Already handled", style: "secondary", callbackData: "done", disabled: true },
+    { label: "Open docs", style: "link", url: "https://example.com/docs", disabled: true },
+  ]);
+});
 
-  it("touches bound thread activity after shared outbound delivery succeeds", async () => {
-    const touchThread = vi.fn();
-    hoisted.getThreadBindingManagerMock.mockReturnValue({
-      getByThreadId: () => ({ threadId: "thread-1" }),
-      touchThread,
-    });
-
-    await discordOutbound.afterDeliverPayload?.({
-      cfg: {},
-      target: {
-        channel: "discord",
-        to: "channel:parent-1",
-        accountId: "default",
-        threadId: "thread-1",
-      },
-      payload: { text: "delivered" },
-      results: [{ channel: "discord", messageId: "msg-1" }],
-    });
-
-    expect(touchThread).toHaveBeenCalledWith({ threadId: "thread-1" });
-  });
-
-  it("notifies inbound event delivery after shared outbound delivery succeeds", async () => {
-    const markDelivered = vi.fn();
-    const end = beginDiscordInboundEventDeliveryCorrelation(
-      "agent:main:discord:channel:c1",
+it("encodes question buttons from Gateway option order", async () => {
+  const questionId = "ask_0123456789abcdef0123456789abcdef";
+  const payload = await renderPresentation(
+    buttons(
       {
-        outboundTo: "thread-1",
-        outboundAccountId: "default",
-        markInboundEventDelivered: markDelivered,
+        label: "Production",
+        action: { type: "question", questionId, optionValue: "Production" },
       },
-      { inboundEventKind: "room_event" },
-    );
+      { label: "Other…", action: { type: "question", questionId, intent: "custom-input" } },
+      { label: "Staging", action: { type: "question", questionId, optionValue: "Staging" } },
+    ),
+    { channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } } },
+  );
 
-    try {
-      await discordOutbound.afterDeliverPayload?.({
-        cfg: {},
-        target: {
-          channel: "discord",
-          to: "channel:parent-1",
-          accountId: "default",
-          threadId: "thread-1",
-        },
-        payload: {
-          text: "delivered",
-          channelData: {
-            discord: {
-              __openclawInboundEventDelivery: {
-                sessionKey: "agent:main:discord:channel:c1",
-                inboundEventKind: "room_event",
-              },
-            },
-          },
-        },
-        results: [{ channel: "discord", messageId: "msg-1" }],
-      });
-    } finally {
-      end();
-    }
+  const discordData = payload?.channelData?.discord as
+    | { presentationComponents?: { blocks?: Array<{ buttons?: unknown[] }> } }
+    | undefined;
+  expect(discordData?.presentationComponents?.blocks?.[0]?.buttons).toMatchObject([
+    { internalCustomId: `ocq:id=${questionId};i=1` },
+    { internalCustomId: `ocq:id=${questionId};i=0` },
+  ]);
+});
 
-    expect(markDelivered).toHaveBeenCalledTimes(1);
+it("falls back to chunked text when a table exceeds the Discord component envelope", async () => {
+  const table = {
+    type: "table" as const,
+    caption: "Large pipeline",
+    headers: ["Account", "Stage"],
+    rows: Array.from({ length: 900 }, (_entry, index) => [
+      `account-${String(index)}-${"x".repeat(80)}`,
+      "Review",
+    ]),
+  };
+  const presentation = adaptPresentation({
+    blocks: [
+      table,
+      ...buttons({ label: "Continue", action: { type: "command", command: "/continue" } }).blocks,
+    ],
+  });
+  const rendered = await renderPresentation(presentation);
+  const fallbackText = renderMessagePresentationFallbackText({ presentation });
+  await sendPayload({ text: fallbackText }, { text: fallbackText });
+  const textChunks = sendMessage.mock.calls.map((call) => String(call[1]));
+  const deliveredText = textChunks.join("\n");
+
+  expect(presentation.blocks.length).toBeGreaterThan(40);
+  expect(rendered).toBeNull();
+  expect(sendComponent).not.toHaveBeenCalled();
+  expect(textChunks.length).toBeGreaterThan(1);
+  expect(deliveredText).toContain("account-0-");
+  expect(deliveredText).toContain("account-899-");
+  expect(deliveredText).toContain("Continue: `/continue`");
+});
+
+it("renders channelData Discord components on payload sends", async () => {
+  await sendPayload(
+    discordPayload("native component text", {
+      components: { blocks: [{ type: "text", text: "Native component body" }] },
+    }),
+  );
+
+  expect(mockCall(sendComponent)[0]).toBe("channel:123456");
+  const payload = mockObjectArg(sendComponent, 0, 1);
+  expect(payload.text).toBe("native component text");
+  expect(payload.blocks).toEqual([{ type: "text", text: "Native component body" }]);
+  expect(mockObjectArg(sendComponent).accountId).toBe("default");
+  expect(sendMessage).not.toHaveBeenCalled();
+});
+
+it("neutralizes approval mentions only for approval payloads", async () => {
+  await sendPayload(approvalPayload("Approval @everyone <@123> <#456>"));
+
+  expectMessage("Approval @\u200beveryone <@\u200b123> <#\u200b456>");
+});
+
+it("uses a single implicit reply for chunked approval payload fallbacks", async () => {
+  await sendPayload(approvalPayload("line one\nline two"), {
+    ...firstReply,
+    formatting: { maxLinesPerMessage: 1 },
   });
 
-  it("sends component payload media sequences with the component message first", async () => {
-    hoisted.sendDiscordComponentMessageMock.mockResolvedValueOnce({
-      messageId: "component-1",
-      channelId: "ch-1",
-    });
-    hoisted.sendMessageDiscordMock.mockResolvedValueOnce({
-      messageId: "msg-2",
-      channelId: "ch-1",
-    });
-
-    const payload = await discordOutbound.renderPresentation?.({
-      payload: {
-        text: "hello",
-        mediaUrls: ["https://example.com/1.png", "https://example.com/2.png"],
-      },
-      presentation: {
-        blocks: [{ type: "buttons", buttons: [{ label: "Open", value: "open" }] }],
-      },
-      ctx: {
-        cfg: {},
-        to: "channel:123456",
-      },
-    } as never);
-
-    if (!payload) {
-      throw new Error("expected Discord presentation payload");
-    }
-
-    const result = await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload,
-      accountId: "default",
-      mediaLocalRoots: ["/tmp/media"],
-      replyToId: "reply-1",
-      replyToMode: "first",
-    });
-
-    const componentCall = mockCall(
-      hoisted.sendDiscordComponentMessageMock,
-      "sendDiscordComponentMessage",
-    );
-    expect(componentCall[0]).toBe("channel:123456");
-    expect(
-      mockObjectArg(hoisted.sendDiscordComponentMessageMock, "sendDiscordComponentMessage", 0, 1)
-        .text,
-    ).toBe("hello");
-    const componentOptions = mockObjectArg(
-      hoisted.sendDiscordComponentMessageMock,
-      "sendDiscordComponentMessage",
-      0,
-      2,
-    );
-    expect(componentOptions.mediaUrl).toBe("https://example.com/1.png");
-    expect(componentOptions.mediaLocalRoots).toEqual(["/tmp/media"]);
-    expect(componentOptions.accountId).toBe("default");
-    expect(componentOptions.replyTo).toBe("reply-1");
-
-    const messageCall = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord");
-    expect(messageCall[0]).toBe("channel:123456");
-    expect(messageCall[1]).toBe("");
-    const messageOptions = mockObjectArg(
-      hoisted.sendMessageDiscordMock,
-      "sendMessageDiscord",
-      0,
-      2,
-    );
-    expect(messageOptions.mediaUrl).toBe("https://example.com/2.png");
-    expect(messageOptions.mediaLocalRoots).toEqual(["/tmp/media"]);
-    expect(messageOptions.accountId).toBe("default");
-    expect(messageOptions.replyTo).toBeUndefined();
-    expect(result).toEqual({
-      channel: "discord",
-      messageId: "msg-2",
-      channelId: "ch-1",
-    });
-  });
-
-  it("preserves disabled presentation buttons through channel adaptation", async () => {
-    const adaptedPresentation = adaptMessagePresentationForChannel({
-      capabilities: discordOutbound.presentationCapabilities,
-      presentation: {
-        blocks: [
-          {
-            type: "buttons",
-            buttons: [
-              { label: "Already handled", value: "done", disabled: true },
-              { label: "Open docs", url: "https://example.com/docs", disabled: true },
-            ],
-          },
-        ],
-      },
-    });
-
-    const payload = await discordOutbound.renderPresentation?.({
-      payload: { text: "Action state" },
-      presentation: adaptedPresentation,
-      ctx: {
-        cfg: {},
-        to: "channel:123456",
-      },
-    } as never);
-
-    if (!payload) {
-      throw new Error("expected Discord presentation payload");
-    }
-
-    const discordData = payload.channelData?.discord as
-      | { presentationComponents?: { blocks?: Array<{ type?: string; buttons?: unknown[] }> } }
-      | undefined;
-    const buttons = discordData?.presentationComponents?.blocks?.find(
-      (block) => block.type === "actions",
-    )?.buttons;
-
-    expect(buttons?.[0]).toEqual({
-      label: "Already handled",
-      style: "secondary",
-      callbackData: "done",
-      disabled: true,
-    });
-    expect(buttons?.[1]).toEqual({
-      label: "Open docs",
-      style: "link",
-      url: "https://example.com/docs",
-      disabled: true,
-    });
-  });
-
-  it("keeps replyToId on every internal component media send when replyToMode is all", async () => {
-    const payload = await discordOutbound.renderPresentation?.({
-      payload: {
-        text: "hello",
-        mediaUrls: ["https://example.com/1.png", "https://example.com/2.png"],
-      },
-      presentation: {
-        blocks: [{ type: "buttons", buttons: [{ label: "Open", value: "open" }] }],
-      },
-      ctx: {
-        cfg: {},
-        to: "channel:123456",
-      },
-    } as never);
-
-    if (!payload) {
-      throw new Error("expected Discord presentation payload");
-    }
-
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload,
-      accountId: "default",
-      replyToId: "reply-1",
-      replyToMode: "all",
-    });
-
-    expect(
-      mockObjectArg(hoisted.sendDiscordComponentMessageMock, "sendDiscordComponentMessage", 0, 2)
-        .replyTo,
-    ).toBe("reply-1");
-    expect(mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0, 2).replyTo).toBe(
-      "reply-1",
-    );
-  });
-
-  it("sends prepared native Discord payload data through outbound delivery", async () => {
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "hello",
-        mediaUrl: "https://example.com/photo.png",
-        channelData: {
-          discord: {
-            components: [{ type: 1, components: [] }],
-            filename: "photo.png",
-          },
-        },
-      },
-      accountId: "default",
-      replyToId: "reply-1",
-    });
-
-    const call = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord");
-    expect(call[0]).toBe("channel:123456");
-    expect(call[1]).toBe("hello");
-    const options = mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0, 2);
-    expect(options.mediaUrl).toBe("https://example.com/photo.png");
-    expect(options.components).toEqual([{ type: 1, components: [] }]);
-    expect(options.filename).toBe("photo.png");
-    expect(options.accountId).toBe("default");
-    expect(options.replyTo).toBe("reply-1");
-  });
-
-  it("preserves explicit component payload replies when replyToMode is off", async () => {
-    const payload = await discordOutbound.renderPresentation?.({
-      payload: {
-        text: "hello",
-        mediaUrls: ["https://example.com/1.png", "https://example.com/2.png"],
-      },
-      presentation: {
-        blocks: [{ type: "buttons", buttons: [{ label: "Open", value: "open" }] }],
-      },
-      ctx: {
-        cfg: {},
-        to: "channel:123456",
-      },
-    } as never);
-
-    if (!payload) {
-      throw new Error("expected Discord presentation payload");
-    }
-
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload,
-      accountId: "default",
-      replyToId: "explicit-reply-1",
-      replyToMode: "off",
-    });
-
-    expect(
-      mockObjectArg(hoisted.sendDiscordComponentMessageMock, "sendDiscordComponentMessage", 0, 2)
-        .replyTo,
-    ).toBe("explicit-reply-1");
-    expect(mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0, 2).replyTo).toBe(
-      "explicit-reply-1",
-    );
-  });
-
-  it("uses explicit maxLinesPerMessage in its adapter chunker", () => {
-    expect(
-      discordOutbound.chunker?.("line one\nline two\nline three", 2000, {
-        formatting: { maxLinesPerMessage: 1 },
-      }),
-    ).toEqual(["line one", "line two", "line three"]);
-  });
-
-  it("renders channelData Discord components on payload sends", async () => {
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "native component text",
-        channelData: {
-          discord: {
-            components: {
-              blocks: [{ type: "text", text: "Native component body" }],
-            },
-          },
-        },
-      },
-      accountId: "default",
-    });
-
-    const call = mockCall(hoisted.sendDiscordComponentMessageMock, "sendDiscordComponentMessage");
-    expect(call[0]).toBe("channel:123456");
-    const payload = mockObjectArg(
-      hoisted.sendDiscordComponentMessageMock,
-      "sendDiscordComponentMessage",
-      0,
-      1,
-    );
-    expect(payload.text).toBe("native component text");
-    expect(payload.blocks).toEqual([{ type: "text", text: "Native component body" }]);
-    expect(
-      mockObjectArg(hoisted.sendDiscordComponentMessageMock, "sendDiscordComponentMessage", 0, 2)
-        .accountId,
-    ).toBe("default");
-    expect(hoisted.sendMessageDiscordMock).not.toHaveBeenCalled();
-  });
-
-  it("neutralizes approval mentions only for approval payloads", async () => {
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "Approval @everyone <@123> <#456>",
-        channelData: {
-          execApproval: {
-            approvalId: "req-1",
-            approvalSlug: "req-1",
-          },
-        },
-      },
-      accountId: "default",
-    });
-
-    const call = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord");
-    expect(call[0]).toBe("channel:123456");
-    expect(call[1]).toBe("Approval @\u200beveryone <@\u200b123> <#\u200b456>");
-    expect(
-      mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0, 2).accountId,
-    ).toBe("default");
-  });
-
-  it("uses a single implicit reply for chunked approval payload fallbacks", async () => {
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "line one\nline two",
-        channelData: {
-          execApproval: {
-            approvalId: "req-1",
-            approvalSlug: "req-1",
-          },
-        },
-      },
-      accountId: "default",
-      replyToId: "reply-1",
-      replyToIdSource: "implicit",
-      replyToMode: "first",
-      formatting: { maxLinesPerMessage: 1 },
-    });
-
-    expect(
-      hoisted.sendMessageDiscordMock.mock.calls.map(
-        (call) => (call[2] as { replyTo?: unknown } | undefined)?.replyTo,
-      ),
-    ).toEqual(["reply-1", undefined]);
-  });
-
-  it("leaves non-approval mentions unchanged", async () => {
-    await discordOutbound.sendPayload?.({
-      cfg: {},
-      to: "channel:123456",
-      text: "",
-      payload: {
-        text: "Hello @everyone",
-      },
-      accountId: "default",
-    });
-
-    const call = mockCall(hoisted.sendMessageDiscordMock, "sendMessageDiscord");
-    expect(call[0]).toBe("channel:123456");
-    expect(call[1]).toBe("Hello @everyone");
-    expect(
-      mockObjectArg(hoisted.sendMessageDiscordMock, "sendMessageDiscord", 0, 2).accountId,
-    ).toBe("default");
-  });
+  expect(
+    sendMessage.mock.calls.map((call) => (call[2] as { reply?: unknown } | undefined)?.reply),
+  ).toEqual([{ messageId: "reply-1", scope: "first" }, undefined]);
 });

@@ -1,49 +1,83 @@
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+
+const TOOL_RESULT_FAILURE_STATUSES = new Map<string, ToolResultFailureKind>([
+  ["error", "failed"],
+  ["failed", "failed"],
+  ["failure", "failed"],
+  ["timeout", "timed_out"],
+  ["timed_out", "timed_out"],
+  ["blocked", "blocked"],
+  ["denied", "blocked"],
+  ["forbidden", "blocked"],
+  ["unavailable", "failed"],
+  ["approval-unavailable", "blocked"],
+  ["disabled", "blocked"],
+  ["aborted", "cancelled"],
+  ["cancelled", "cancelled"],
+  ["canceled", "cancelled"],
+  ["killed", "cancelled"],
+  ["invalid", "failed"],
+]);
+
+export function readToolErrorField(error: object, key: string): unknown {
+  try {
+    return key in error ? (error as Record<string, unknown>)[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function readToolResultDetails(result: unknown): Record<string, unknown> | undefined {
   if (!result || typeof result !== "object") {
     return undefined;
   }
-  const record = result as Record<string, unknown>;
-  return record.details && typeof record.details === "object" && !Array.isArray(record.details)
-    ? (record.details as Record<string, unknown>)
-    : undefined;
+  try {
+    return asOptionalRecord(readToolErrorField(result, "details"));
+  } catch {
+    return undefined;
+  }
 }
 
 export function readToolResultStatus(result: unknown): string | undefined {
-  return normalizeOptionalLowercaseString(readToolResultDetails(result)?.status);
+  const details = readToolResultDetails(result);
+  return normalizeOptionalLowercaseString(
+    details ? readToolErrorField(details, "status") : undefined,
+  );
 }
 
 export function isToolResultError(result: unknown): boolean {
+  return resolveToolResultFailureKind(result) !== undefined;
+}
+
+export type ToolResultFailureKind = "blocked" | "cancelled" | "failed" | "timed_out";
+
+export function resolveToolResultFailureKind(result: unknown): ToolResultFailureKind | undefined {
   const details = readToolResultDetails(result);
-  const normalized = readToolResultStatus(result);
-  const explicitlySuccessful = details?.ok === true || details?.success === true;
-  if (details?.ok === false || details?.success === false) {
-    return true;
+  if (!details) {
+    return undefined;
   }
-  const hasFailureStatus =
-    normalized === "error" ||
-    normalized === "failed" ||
-    normalized === "failure" ||
-    normalized === "timeout" ||
-    normalized === "timed_out" ||
-    normalized === "blocked" ||
-    normalized === "denied" ||
-    normalized === "forbidden" ||
-    normalized === "unavailable" ||
-    normalized === "approval-unavailable" ||
-    normalized === "disabled" ||
-    normalized === "aborted" ||
-    normalized === "cancelled" ||
-    normalized === "canceled" ||
-    normalized === "killed" ||
-    normalized === "invalid";
-  if (hasFailureStatus && !explicitlySuccessful) {
-    return true;
+  const status = normalizeOptionalLowercaseString(readToolErrorField(details, "status"));
+  const statusKind = TOOL_RESULT_FAILURE_STATUSES.get(status ?? "");
+  const ok = readToolErrorField(details, "ok");
+  const success = readToolErrorField(details, "success");
+  const timedOut = readToolErrorField(details, "timedOut") === true;
+  const exitCode = readToolErrorField(details, "exitCode");
+  if (
+    ok !== false &&
+    success !== false &&
+    (!statusKind || ok === true || success === true) &&
+    !timedOut &&
+    !readToolErrorField(details, "error") &&
+    (status === "completed" ||
+      typeof exitCode !== "number" ||
+      !Number.isFinite(exitCode) ||
+      exitCode === 0)
+  ) {
+    return undefined;
   }
-  if (details?.timedOut === true || Boolean(details?.error)) {
-    return true;
+  if (statusKind === "blocked") {
+    return "blocked";
   }
-  const exitCode = details?.exitCode;
-  return typeof exitCode === "number" && Number.isFinite(exitCode) && exitCode !== 0;
+  return timedOut ? "timed_out" : (statusKind ?? "failed");
 }

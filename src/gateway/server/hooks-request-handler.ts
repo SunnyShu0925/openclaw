@@ -1,21 +1,26 @@
-// Hook request handler validates hook tokens, applies mappings, dedupes requests, and dispatches wake or agent work.
-import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+import { asRecord } from "@openclaw/normalization-core/record-coerce";
+import type { GatewayScheduler } from "../../infra/gateway-scheduler.js";
+import { sendHttpRequestRejection } from "../../infra/http-request-lifecycle.js";
+import { SystemEventQueueFullError } from "../../infra/system-events.js";
 import type { createSubsystemLogger } from "../../logging/subsystem.js";
 import { resolveHookExternalContentSource as resolveHookExternalContentSourceFromSession } from "../../security/external-content.js";
 import { safeEqualSecret } from "../../security/secret-equal.js";
 import {
   AUTH_RATE_LIMIT_SCOPE_HOOK_AUTH,
-  createAuthRateLimiter,
+  createGatewayAuthRateLimiter,
   normalizeRateLimitClientIp,
 } from "../auth-rate-limit.js";
-import { applyHookMappings } from "../hooks-mapping.js";
+import { applyHookMappings, HOOK_MAPPING_FAN_OUT_MAX_ITEMS } from "../hooks-mapping.js";
 import {
   extractHookToken,
   getHookAgentPolicyError,
   getHookChannelError,
   getHookSessionKeyPrefixError,
   type HookAgentDispatchPayload,
+  type HookSessionKeySource,
+  type HookTargetAgentResolution,
   type HooksConfigResolved,
   isHookAgentAllowed,
   isSessionKeyAllowedByPrefix,
@@ -28,17 +33,27 @@ import {
   resolveHookChannel,
   resolveHookDeliver,
   resolveHookIdempotencyKey,
+  resolveHookPathBodyLimit,
   resolveHookSessionKey,
-  resolveHookTargetAgentId,
 } from "../hooks.js";
+import type { HookAgentDispatchResult, HookAgentDispatchSuccess } from "../hooks.types.js";
 import { sendJson } from "../http-common.js";
-import { resolveRequestClientIp } from "../net.js";
+import { readPreparedGatewayIngressAttribution } from "../ingress-attribution.js";
+import { resolveRequestClientIpFromHeaders } from "../net.js";
 import { DEDUPE_MAX, DEDUPE_TTL_MS } from "../server-constants.js";
-
-type SubsystemLogger = ReturnType<typeof createSubsystemLogger>;
+import {
+  HookWakeUnavailableError,
+  sendAgentResult,
+  sendFanOutResult,
+  settleFanOutDispatches,
+  type WakeResult,
+} from "./hooks-request-handler-response.js";
 
 const HOOK_AUTH_FAILURE_LIMIT = 20;
 const HOOK_AUTH_FAILURE_WINDOW_MS = 60_000;
+
+const HOOK_FAN_OUT_DERIVED_IDEMPOTENCY = "hook-fanout-item";
+const HOOK_CONFIG_CHANGED_ERROR = "hook configuration changed; retry request";
 
 export type HookClientIpConfig = Readonly<{
   trustedProxies?: string[];
@@ -48,14 +63,20 @@ export type HookClientIpConfig = Readonly<{
 export type HooksRequestHandler = (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
 
 type HookDispatchers = {
-  dispatchWakeHook: (value: { text: string; mode: "now" | "next-heartbeat" }) => void;
-  dispatchAgentHook: (value: HookAgentDispatchPayload) => string;
+  dispatchWakeHook: (
+    value: { text: string; mode: "now" | "next-heartbeat"; sessionKey?: string },
+    agentId: string,
+    isHooksConfigCurrent?: () => boolean,
+  ) => WakeResult | null | Promise<WakeResult | null>;
+  dispatchAgentHook: (
+    value: HookAgentDispatchPayload,
+  ) => HookAgentDispatchResult | Promise<HookAgentDispatchResult>;
 };
 
-type HookReplayEntry = {
-  ts: number;
-  runId: string;
-};
+type HookReplayEntry =
+  | { state: "pending"; dispatch: Promise<HookAgentDispatchResult> }
+  | { state: "active"; dispatch: HookAgentDispatchSuccess }
+  | { state: "terminal"; ts: number; dispatch: HookAgentDispatchSuccess };
 
 type HookReplayScope = {
   pathKey: string;
@@ -64,43 +85,37 @@ type HookReplayScope = {
   dispatchScope: Record<string, unknown>;
 };
 
-function resolveMappedHookExternalContentSource(params: {
-  subPath: string;
-  payload: Record<string, unknown>;
-  sessionKey: string;
-}) {
-  const payloadSource =
-    typeof params.payload.source === "string" ? params.payload.source.trim().toLowerCase() : "";
-  if (params.subPath === "gmail" || payloadSource === "gmail") {
-    return "gmail" as const;
-  }
-  return resolveHookExternalContentSourceFromSession(params.sessionKey) ?? "webhook";
-}
-
 export function createHooksRequestHandler(
   opts: {
+    scheduler: GatewayScheduler;
     getHooksConfig: () => HooksConfigResolved | null;
     bindHost: string;
     port: number;
-    logHooks: SubsystemLogger;
+    logHooks: ReturnType<typeof createSubsystemLogger>;
     getClientIpConfig?: () => HookClientIpConfig;
   } & HookDispatchers,
 ): HooksRequestHandler {
   const { getHooksConfig, logHooks, dispatchAgentHook, dispatchWakeHook, getClientIpConfig } = opts;
   const hookReplayCache = new Map<string, HookReplayEntry>();
-  const hookAuthLimiter = createAuthRateLimiter({
-    maxAttempts: HOOK_AUTH_FAILURE_LIMIT,
-    windowMs: HOOK_AUTH_FAILURE_WINDOW_MS,
-    lockoutMs: HOOK_AUTH_FAILURE_WINDOW_MS,
-    exemptLoopback: false,
-    // Handler lifetimes are tied to gateway runtime/tests; skip background timer fanout.
-    pruneIntervalMs: 0,
-  });
+  const hookAuthLimiter = createGatewayAuthRateLimiter(
+    {
+      maxAttempts: HOOK_AUTH_FAILURE_LIMIT,
+      windowMs: HOOK_AUTH_FAILURE_WINDOW_MS,
+      lockoutMs: HOOK_AUTH_FAILURE_WINDOW_MS,
+      exemptLoopback: false,
+      pruneIntervalMs: 0,
+    },
+    { scheduler: opts.scheduler },
+  );
 
   const resolveHookClientKey = (req: IncomingMessage): string => {
+    const attribution = readPreparedGatewayIngressAttribution(req);
+    if (attribution && attribution.kind !== "unattributable-proxy") {
+      return normalizeRateLimitClientIp(attribution.rateLimit.subject.key);
+    }
     const clientIpConfig = getClientIpConfig?.();
     const clientIp =
-      resolveRequestClientIp(
+      resolveRequestClientIpFromHeaders(
         req,
         clientIpConfig?.trustedProxies,
         clientIpConfig?.allowRealIpFallback === true,
@@ -109,18 +124,14 @@ export function createHooksRequestHandler(
   };
 
   const pruneHookReplayCache = (now: number) => {
-    const cutoff = now - DEDUPE_TTL_MS;
     for (const [key, entry] of hookReplayCache) {
-      if (entry.ts < cutoff) {
+      if (entry.state === "terminal" && entry.ts < now - DEDUPE_TTL_MS) {
         hookReplayCache.delete(key);
       }
     }
-    while (hookReplayCache.size > DEDUPE_MAX) {
-      const oldestKey = hookReplayCache.keys().next().value;
-      if (!oldestKey) {
-        break;
-      }
-      hookReplayCache.delete(oldestKey);
+    const terminal = [...hookReplayCache].filter(([, entry]) => entry.state === "terminal");
+    for (const [key] of terminal.slice(0, Math.max(0, terminal.length - DEDUPE_MAX))) {
+      hookReplayCache.delete(key);
     }
   };
 
@@ -129,43 +140,63 @@ export function createHooksRequestHandler(
     if (!idem) {
       return undefined;
     }
-    const tokenFingerprint = createHash("sha256")
-      .update(params.token ?? "", "utf8")
-      .digest("hex");
-    const idempotencyFingerprint = createHash("sha256").update(idem, "utf8").digest("hex");
-    const scopeFingerprint = createHash("sha256")
-      .update(
-        JSON.stringify({
-          pathKey: params.pathKey,
-          dispatchScope: params.dispatchScope,
-        }),
-        "utf8",
-      )
-      .digest("hex");
-    return `${tokenFingerprint}:${scopeFingerprint}:${idempotencyFingerprint}`;
+    const scope = JSON.stringify({
+      pathKey: params.pathKey,
+      dispatchScope: params.dispatchScope,
+    });
+    return `${sha256Hex(params.token ?? "")}:${sha256Hex(scope)}:${sha256Hex(idem)}`;
   };
 
-  const resolveCachedHookRunId = (key: string | undefined, now: number): string | undefined => {
+  const resolveHookReplay = (key: string | undefined) => {
     if (!key) {
       return undefined;
     }
-    pruneHookReplayCache(now);
+    pruneHookReplayCache(Date.now());
     const cached = hookReplayCache.get(key);
     if (!cached) {
       return undefined;
     }
-    hookReplayCache.delete(key);
-    hookReplayCache.set(key, cached);
-    return cached.runId;
+    if (cached.state === "terminal") {
+      hookReplayCache.delete(key);
+      hookReplayCache.set(key, cached);
+    }
+    return cached.dispatch;
   };
 
-  const rememberHookRunId = (key: string | undefined, runId: string, now: number) => {
+  const dispatchAgentHookWithReplay = (
+    key: string | undefined,
+    dispatch: () => HookAgentDispatchResult | Promise<HookAgentDispatchResult>,
+  ): HookAgentDispatchResult | Promise<HookAgentDispatchResult> => {
     if (!key) {
-      return;
+      return dispatch();
     }
-    hookReplayCache.delete(key);
-    hookReplayCache.set(key, { ts: now, runId });
-    pruneHookReplayCache(now);
+    const existing = resolveHookReplay(key);
+    if (existing) {
+      return existing;
+    }
+    const pending = Promise.resolve()
+      .then(dispatch)
+      .then((result) => {
+        if (result.ok) {
+          hookReplayCache.set(key, { state: "active", dispatch: result });
+          const settle = () => {
+            const terminal = { state: "terminal", ts: Date.now(), dispatch: result } as const;
+            hookReplayCache.delete(key);
+            hookReplayCache.set(key, terminal);
+            pruneHookReplayCache(terminal.ts);
+          };
+          void result.completion.then(settle, settle);
+        } else {
+          hookReplayCache.delete(key);
+        }
+        return result;
+      })
+      .catch((err: unknown) => {
+        hookReplayCache.delete(key);
+        throw err;
+      });
+    hookReplayCache.set(key, { state: "pending", dispatch: pending });
+    return pending;
   };
 
   return async (req, res) => {
@@ -173,8 +204,6 @@ export function createHooksRequestHandler(
     if (!hooksConfig) {
       return false;
     }
-    // Only pathname/search are used here; keep the base host fixed so bind-host
-    // representation (e.g. IPv6 wildcards) cannot break request parsing.
     const url = new URL(req.url ?? "/", "http://localhost");
     const basePath = hooksConfig.basePath;
     if (url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`)) {
@@ -219,6 +248,20 @@ export function createHooksRequestHandler(
     }
     hookAuthLimiter.reset(clientKey, AUTH_RATE_LIMIT_SCOPE_HOOK_AUTH);
 
+    const isHooksConfigCurrent = () => getHooksConfig() === hooksConfig;
+    const rejectChangedHooksConfig = (): boolean => {
+      if (isHooksConfigCurrent()) {
+        return false;
+      }
+      sendJson(res, 409, { ok: false, error: HOOK_CONFIG_CHANGED_ERROR });
+      return true;
+    };
+    const changedHooksConfigDispatchResult = (): HookAgentDispatchResult => ({
+      ok: false,
+      statusCode: 409,
+      error: HOOK_CONFIG_CHANGED_ERROR,
+    });
+
     const subPath = url.pathname.slice(basePath.length).replace(/^\/+/, "");
     if (!subPath) {
       res.statusCode = 404;
@@ -227,25 +270,42 @@ export function createHooksRequestHandler(
       return true;
     }
 
-    const body = await readJsonBody(req, hooksConfig.maxBodyBytes);
+    const bodyLimit = resolveHookPathBodyLimit(hooksConfig, subPath);
+    const body = await readJsonBody(req, bodyLimit);
     if (!body.ok) {
+      const error = { ok: false, error: body.error };
       const status =
         body.error === "payload too large"
           ? 413
           : body.error === "request body timeout"
             ? 408
             : 400;
-      sendJson(res, status, { ok: false, error: body.error });
+      logHooks.warn(
+        `hook request rejected for ${basePath}/${subPath}: status=${status} bodyLimitBytes=${bodyLimit}`,
+      );
+      if (status === 400) {
+        sendJson(res, 400, error);
+      } else {
+        await sendHttpRequestRejection(
+          req,
+          res,
+          status,
+          JSON.stringify(error),
+          "application/json; charset=utf-8",
+        );
+      }
+      return true;
+    }
+    if (rejectChangedHooksConfig()) {
       return true;
     }
 
-    const payload = typeof body.value === "object" && body.value !== null ? body.value : {};
+    const payload = asRecord(body.value);
     const headers = normalizeHookHeaders(req);
-    const idempotencyKey = resolveHookIdempotencyKey({
-      payload: payload as Record<string, unknown>,
-      headers,
-    });
-    const now = Date.now();
+    const idempotencyKey = resolveHookIdempotencyKey({ payload, headers });
+    let wakeResult: WakeResult | undefined;
+    const sendHookError = (error: string) =>
+      sendJson(res, 400, { ok: false, error, ...wakeResult });
     const resolveDispatchSessionKeyOrRespond = (
       sessionKeyValue: string,
       targetAgentId: string,
@@ -256,31 +316,114 @@ export function createHooksRequestHandler(
       });
       const allowedPrefixes = hooksConfig.sessionPolicy.allowedSessionKeyPrefixes;
       if (allowedPrefixes && !isSessionKeyAllowedByPrefix(dispatchSessionKey, allowedPrefixes)) {
-        sendJson(res, 400, { ok: false, error: getHookSessionKeyPrefixError(allowedPrefixes) });
+        sendHookError(getHookSessionKeyPrefixError(allowedPrefixes));
         return null;
       }
       return dispatchSessionKey;
     };
+    const resolveTargetAgentOrRespond = (
+      agentId: string | undefined,
+      source: "request" | "mapping",
+    ): Extract<HookTargetAgentResolution, { ok: true }> | null => {
+      const resolution = resolveEffectiveHookTargetAgentId(hooksConfig, agentId, source);
+      if (!resolution.ok) {
+        sendHookError(resolution.error);
+        return null;
+      }
+      if (!isHookAgentAllowed(hooksConfig, resolution.effectiveAgentId)) {
+        sendHookError(getHookAgentPolicyError());
+        return null;
+      }
+      return resolution;
+    };
+    const dispatchWake = async (
+      value: Parameters<HookDispatchers["dispatchWakeHook"]>[0],
+      targetAgentId: string,
+      source: HookSessionKeySource,
+    ): Promise<WakeResult | null> => {
+      let dispatchSessionKey: string | undefined;
+      if (value.sessionKey) {
+        const sessionKey = resolveHookSessionKey({
+          hooksConfig,
+          source,
+          sessionKey: value.sessionKey,
+        });
+        if (!sessionKey.ok) {
+          sendHookError(sessionKey.error);
+          return null;
+        }
+        const resolvedSessionKey = resolveDispatchSessionKeyOrRespond(
+          sessionKey.value,
+          targetAgentId,
+        );
+        if (resolvedSessionKey === null) {
+          return null;
+        }
+        dispatchSessionKey = resolvedSessionKey;
+      }
+      const dispatchValue = { ...value, sessionKey: dispatchSessionKey };
+      if (rejectChangedHooksConfig()) {
+        return null;
+      }
+      try {
+        return await dispatchWakeHook(
+          dispatchValue,
+          targetAgentId,
+          () => !rejectChangedHooksConfig(),
+        );
+      } catch (error) {
+        if (
+          !(error instanceof SystemEventQueueFullError || error instanceof HookWakeUnavailableError)
+        ) {
+          throw error;
+        }
+        sendJson(res, 503, { ok: false, error: error.message, ...wakeResult });
+        return null;
+      }
+    };
 
     if (subPath === "wake") {
-      const normalized = normalizeWakePayload(payload as Record<string, unknown>);
+      const normalized = normalizeWakePayload(payload);
       if (!normalized.ok) {
         sendJson(res, 400, { ok: false, error: normalized.error });
         return true;
       }
-      dispatchWakeHook(normalized.value);
-      sendJson(res, 200, { ok: true, mode: normalized.value.mode });
+      const target = resolveTargetAgentOrRespond(normalized.value.agentId, "request");
+      if (!target) {
+        return true;
+      }
+      const directWakeResult = await dispatchWake(
+        normalized.value,
+        target.effectiveAgentId,
+        "request",
+      );
+      if (!directWakeResult) {
+        return true;
+      }
+      sendJson(res, 200, { ok: true, mode: normalized.value.mode, ...directWakeResult });
       return true;
     }
 
     if (subPath === "agent") {
-      const normalized = normalizeAgentPayload(payload as Record<string, unknown>);
+      const waitForCompletion = payload.waitForCompletion;
+      if (waitForCompletion !== undefined && typeof waitForCompletion !== "boolean") {
+        sendJson(res, 400, { ok: false, error: "waitForCompletion must be boolean" });
+        return true;
+      }
+      const normalized = normalizeAgentPayload(payload);
       if (!normalized.ok) {
         sendJson(res, 400, { ok: false, error: normalized.error });
         return true;
       }
-      if (!isHookAgentAllowed(hooksConfig, normalized.value.agentId)) {
-        sendJson(res, 400, { ok: false, error: getHookAgentPolicyError() });
+      const target = resolveTargetAgentOrRespond(normalized.value.agentId, "request");
+      if (!target) {
+        return true;
+      }
+      if (normalized.value.sessionMode === "persistent" && !normalized.value.sessionKey) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "sessionKey is required when sessionMode is persistent",
+        });
         return true;
       }
       const sessionKey = resolveHookSessionKey({
@@ -292,159 +435,247 @@ export function createHooksRequestHandler(
         sendJson(res, 400, { ok: false, error: sessionKey.error });
         return true;
       }
-      const targetAgentId = resolveHookTargetAgentId(hooksConfig, normalized.value.agentId);
-      const effectiveTargetAgentId = resolveEffectiveHookTargetAgentId(
-        hooksConfig,
-        normalized.value.agentId,
-      );
+      if (
+        normalized.value.sessionMode === "persistent" &&
+        !hooksConfig.sessionPolicy.allowedSessionKeyPrefixes?.length
+      ) {
+        sendJson(res, 400, {
+          ok: false,
+          error:
+            "hooks.allowedSessionKeyPrefixes is required when direct hook sessionMode is persistent",
+        });
+        return true;
+      }
       const replayKey = buildHookReplayCacheKey({
         pathKey: "agent",
         token,
         idempotencyKey,
         dispatchScope: {
-          agentId: effectiveTargetAgentId,
+          agentId: target.effectiveAgentId,
           sessionKey:
             normalized.value.sessionKey ?? hooksConfig.sessionPolicy.defaultSessionKey ?? null,
           message: normalized.value.message,
           name: normalized.value.name,
           wakeMode: normalized.value.wakeMode,
+          sessionMode: normalized.value.sessionMode,
           deliver: normalized.value.deliver,
           channel: normalized.value.channel,
           to: normalized.value.to ?? null,
+          accountId: normalized.value.accountId ?? null,
           model: normalized.value.model ?? null,
           thinking: normalized.value.thinking ?? null,
           timeoutSeconds: normalized.value.timeoutSeconds ?? null,
         },
       });
-      const cachedRunId = resolveCachedHookRunId(replayKey, now);
-      if (cachedRunId) {
-        sendJson(res, 200, { ok: true, runId: cachedRunId });
+      const replay = resolveHookReplay(replayKey);
+      if (replay) {
+        await sendAgentResult(res, await replay, undefined, waitForCompletion === true);
         return true;
       }
       const dispatchSessionKey = resolveDispatchSessionKeyOrRespond(
         sessionKey.value,
-        effectiveTargetAgentId,
+        target.effectiveAgentId,
       );
       if (dispatchSessionKey === null) {
         return true;
       }
-      const runId = dispatchAgentHook({
-        ...normalized.value,
-        idempotencyKey,
-        sessionKey: dispatchSessionKey,
-        sourcePath: `${basePath}/agent`,
-        agentId: targetAgentId,
-        externalContentSource: "webhook",
+      const dispatched = await dispatchAgentHookWithReplay(replayKey, () => {
+        if (!isHooksConfigCurrent()) {
+          return changedHooksConfigDispatchResult();
+        }
+        return dispatchAgentHook({
+          ...normalized.value,
+          effectiveAgentId: target.effectiveAgentId,
+          idempotencyKey,
+          sessionKey: dispatchSessionKey,
+          sourcePath: `${basePath}/agent`,
+          agentId: target.selectedAgentId,
+          externalContentSource: "webhook",
+          replayKey,
+        });
       });
-      rememberHookRunId(replayKey, runId, now);
-      sendJson(res, 200, { ok: true, runId });
+      await sendAgentResult(res, dispatched, undefined, waitForCompletion === true);
       return true;
     }
 
     if (hooksConfig.mappings.length > 0) {
       try {
         const mapped = await applyHookMappings(hooksConfig.mappings, {
-          payload: payload as Record<string, unknown>,
+          payload,
           headers,
           url,
           path: subPath,
         });
+        if (rejectChangedHooksConfig()) {
+          return true;
+        }
         if (mapped) {
           if (!mapped.ok) {
             sendJson(res, 400, { ok: false, error: mapped.error });
             return true;
           }
-          if (mapped.action === null) {
+          if (mapped.dropped > 0) {
+            logHooks.warn(
+              `hook mapping ${subPath} fan-out dropped ${mapped.dropped} items beyond the ${HOOK_MAPPING_FAN_OUT_MAX_ITEMS}-item cap`,
+            );
+          }
+          if (mapped.actions.length === 0) {
+            if (mapped.fanout) {
+              logHooks.info(`hook mapping ${subPath} matched with no items to dispatch`);
+            }
             res.statusCode = 204;
             res.end();
             return true;
           }
-          if (mapped.action.kind === "wake") {
-            dispatchWakeHook({
-              text: mapped.action.text,
-              mode: mapped.action.mode,
+          const fanOutScopeOccurrences = new Map<string, number>();
+          const prepareMappedAgentDispatchOrRespond = (
+            action: Extract<(typeof mapped.actions)[number], { kind: "agent" }>,
+          ): (() => HookAgentDispatchResult | Promise<HookAgentDispatchResult>) | null => {
+            const channel = resolveHookChannel(action.channel);
+            if (!channel) {
+              sendHookError(getHookChannelError());
+              return null;
+            }
+            const deliver = resolveHookDeliver(action.deliver);
+            const delivery = deliver
+              ? { mode: "announce" as const, channel, to: action.to }
+              : { mode: "none" as const };
+            const target = resolveTargetAgentOrRespond(action.agentId, "mapping");
+            if (!target) {
+              return null;
+            }
+            if (
+              action.sessionMode === "persistent" &&
+              !action.sessionKey &&
+              !hooksConfig.sessionPolicy.defaultSessionKey
+            ) {
+              sendHookError(
+                "sessionKey or hooks.defaultSessionKey is required when mapped hook sessionMode is persistent",
+              );
+              return null;
+            }
+            const sessionKey = resolveHookSessionKey({
+              hooksConfig,
+              source: action.sessionKeySource === "static" ? "mapping-static" : "mapping-templated",
+              sessionKey: action.sessionKey,
             });
-            sendJson(res, 200, { ok: true, mode: mapped.action.mode });
-            return true;
-          }
-          const channel = resolveHookChannel(mapped.action.channel);
-          if (!channel) {
-            sendJson(res, 400, { ok: false, error: getHookChannelError() });
-            return true;
-          }
-          if (!isHookAgentAllowed(hooksConfig, mapped.action.agentId)) {
-            sendJson(res, 400, { ok: false, error: getHookAgentPolicyError() });
-            return true;
-          }
-          const sessionKey = resolveHookSessionKey({
-            hooksConfig,
-            source:
-              mapped.action.sessionKeySource === "static" ? "mapping-static" : "mapping-templated",
-            sessionKey: mapped.action.sessionKey,
-          });
-          if (!sessionKey.ok) {
-            sendJson(res, 400, { ok: false, error: sessionKey.error });
-            return true;
-          }
-          const targetAgentId = resolveHookTargetAgentId(hooksConfig, mapped.action.agentId);
-          const effectiveTargetAgentId = resolveEffectiveHookTargetAgentId(
-            hooksConfig,
-            mapped.action.agentId,
-          );
-          const dispatchSessionKey = resolveDispatchSessionKeyOrRespond(
-            sessionKey.value,
-            effectiveTargetAgentId,
-          );
-          if (dispatchSessionKey === null) {
-            return true;
-          }
-          const replayKey = buildHookReplayCacheKey({
-            pathKey: subPath || "mapping",
-            token,
-            idempotencyKey,
-            dispatchScope: {
-              agentId: effectiveTargetAgentId,
-              sessionKey:
-                mapped.action.sessionKey ?? hooksConfig.sessionPolicy.defaultSessionKey ?? null,
-              message: mapped.action.message,
-              name: mapped.action.name ?? "Hook",
-              wakeMode: mapped.action.wakeMode,
-              deliver: resolveHookDeliver(mapped.action.deliver),
+            if (!sessionKey.ok) {
+              sendHookError(sessionKey.error);
+              return null;
+            }
+            const dispatchSessionKey = resolveDispatchSessionKeyOrRespond(
+              sessionKey.value,
+              target.effectiveAgentId,
+            );
+            if (dispatchSessionKey === null) {
+              return null;
+            }
+            const dispatchScope: Record<string, unknown> = {
+              agentId: target.effectiveAgentId,
+              sessionKey: action.sessionKey ?? hooksConfig.sessionPolicy.defaultSessionKey ?? null,
+              message: action.message,
+              name: action.name ?? "Hook",
+              wakeMode: action.wakeMode,
+              sessionMode: action.sessionMode,
+              deliver,
               channel,
-              to: mapped.action.to ?? null,
-              model: mapped.action.model ?? null,
-              thinking: mapped.action.thinking ?? null,
-              timeoutSeconds: mapped.action.timeoutSeconds ?? null,
-            },
-          });
-          const cachedRunId = resolveCachedHookRunId(replayKey, now);
-          if (cachedRunId) {
-            sendJson(res, 200, { ok: true, runId: cachedRunId });
+              to: action.to ?? null,
+              model: action.model ?? null,
+              thinking: action.thinking ?? null,
+              timeoutSeconds: action.timeoutSeconds ?? null,
+            };
+            if (mapped.fanout) {
+              const fingerprint = JSON.stringify(dispatchScope);
+              const occurrence = fanOutScopeOccurrences.get(fingerprint) ?? 0;
+              fanOutScopeOccurrences.set(fingerprint, occurrence + 1);
+              dispatchScope.occurrence = occurrence;
+            }
+            const replayKey = buildHookReplayCacheKey({
+              pathKey: subPath,
+              token,
+              idempotencyKey: mapped.fanout
+                ? (idempotencyKey ?? HOOK_FAN_OUT_DERIVED_IDEMPOTENCY)
+                : idempotencyKey,
+              dispatchScope,
+            });
+            return () =>
+              dispatchAgentHookWithReplay(replayKey, () => {
+                if (!isHooksConfigCurrent()) {
+                  return changedHooksConfigDispatchResult();
+                }
+                return dispatchAgentHook({
+                  message: action.message,
+                  name: action.name ?? "Hook",
+                  idempotencyKey,
+                  agentId: target.selectedAgentId,
+                  effectiveAgentId: target.effectiveAgentId,
+                  wakeMode: action.wakeMode,
+                  sessionKey: dispatchSessionKey,
+                  sessionMode: action.sessionMode,
+                  sourcePath: `${basePath}/${subPath}`,
+                  deliver,
+                  channel,
+                  to: action.to,
+                  delivery,
+                  model: action.model,
+                  thinking: action.thinking,
+                  timeoutSeconds: action.timeoutSeconds,
+                  mappingId: action.mappingId,
+                  allowUnsafeExternalContent: action.allowUnsafeExternalContent,
+                  ...(mapped.fanout ? { admissionMode: "background" as const } : {}),
+                  replayKey,
+                  externalContentSource:
+                    subPath === "gmail"
+                      ? "gmail"
+                      : (resolveHookExternalContentSourceFromSession(sessionKey.value) ??
+                        "webhook"),
+                });
+              });
+          };
+
+          const dispatches: Array<
+            () => HookAgentDispatchResult | Promise<HookAgentDispatchResult>
+          > = [];
+          let wakeMode: "now" | "next-heartbeat" | undefined;
+          for (const action of mapped.actions) {
+            if (action.kind === "wake") {
+              const target = resolveTargetAgentOrRespond(action.agentId, "mapping");
+              if (!target) {
+                return true;
+              }
+              const dispatched = await dispatchWake(
+                { text: action.text, mode: action.mode, sessionKey: action.sessionKey },
+                target.effectiveAgentId,
+                action.sessionKeySource === "static" ? "mapping-static" : "mapping-templated",
+              );
+              if (!dispatched) {
+                return true;
+              }
+              if (!wakeResult || dispatched.eventOutcome === "queued") {
+                wakeResult = dispatched;
+              }
+              wakeMode = action.mode;
+              continue;
+            }
+            const prepared = prepareMappedAgentDispatchOrRespond(action);
+            if (!prepared) {
+              return true;
+            }
+            dispatches.push(prepared);
+          }
+          if (dispatches.length === 0) {
+            sendJson(res, 200, { ok: true, mode: wakeMode ?? "now", ...wakeResult });
             return true;
           }
-          const runId = dispatchAgentHook({
-            message: mapped.action.message,
-            name: mapped.action.name ?? "Hook",
-            idempotencyKey,
-            agentId: targetAgentId,
-            wakeMode: mapped.action.wakeMode,
-            sessionKey: dispatchSessionKey,
-            sourcePath: `${basePath}/${subPath}`,
-            deliver: resolveHookDeliver(mapped.action.deliver),
-            channel,
-            to: mapped.action.to,
-            model: mapped.action.model,
-            thinking: mapped.action.thinking,
-            timeoutSeconds: mapped.action.timeoutSeconds,
-            allowUnsafeExternalContent: mapped.action.allowUnsafeExternalContent,
-            externalContentSource: resolveMappedHookExternalContentSource({
-              subPath,
-              payload: payload as Record<string, unknown>,
-              sessionKey: sessionKey.value,
-            }),
-          });
-          rememberHookRunId(replayKey, runId, now);
-          sendJson(res, 200, { ok: true, runId });
+          if (!mapped.fanout) {
+            const dispatched = await dispatches[0]!();
+            void sendAgentResult(res, dispatched, wakeResult);
+            return true;
+          }
+          const settled = await settleFanOutDispatches(
+            dispatches.map((dispatch) => Promise.resolve(dispatch())),
+          );
+          sendFanOutResult(res, settled, wakeResult);
           return true;
         }
       } catch (err) {

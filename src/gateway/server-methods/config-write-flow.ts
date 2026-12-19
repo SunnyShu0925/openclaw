@@ -1,11 +1,22 @@
-// Config write flow helpers commit control-plane config edits, detect auth
-// changes, write restart sentinels, and schedule gateway restarts when required.
 import { isDeepStrictEqual } from "node:util";
+import {
+  GATEWAY_CLIENT_MODES,
+  GATEWAY_CLIENT_NAMES,
+} from "../../../packages/gateway-protocol/src/client-info.js";
+import { ErrorCodes, errorShape } from "../../../packages/gateway-protocol/src/index.js";
 import {
   createConfigIO,
   readConfigFileSnapshotForWrite,
   replaceConfigFile,
+  resolveConfigSnapshotHash,
 } from "../../config/config.js";
+import { redactConfigObject } from "../../config/redact-snapshot.js";
+import { invalidateGatewayRuntimeConfigSchema } from "../../config/runtime-schema.js";
+import {
+  attachRuntimeConfigWriteApplication,
+  createRuntimeConfigWriteApplication,
+  type RuntimeConfigWriteApplicationStatus,
+} from "../../config/runtime-write-application.js";
 import { extractDeliveryInfo } from "../../config/sessions.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import {
@@ -13,46 +24,35 @@ import {
   type RestartSentinelPayload,
   writeRestartSentinel,
 } from "../../infra/restart-sentinel.js";
-import { scheduleGatewaySigusr1Restart } from "../../infra/restart.js";
-import { getActiveSecretsRuntimeSnapshot } from "../../secrets/runtime-state.js";
-import { resolveEffectiveSharedGatewayAuth, resolveGatewayAuth } from "../auth.js";
-import { buildGatewayReloadPlan } from "../config-reload-plan.js";
+import { scheduleGatewayRestart } from "../../infra/restart.js";
+import { redactToolDetail } from "../../logging/redact.js";
+import { captureGatewayRootWorkAdmissionContinuationScope } from "../../process/gateway-work-admission.js";
+import { getActiveSecretsRuntimeSnapshotState } from "../../secrets/runtime-state.js";
+import { isRecord } from "../../utils.js";
+import { resolveGatewayAuth } from "../auth.js";
+import { diffGatewayReloadPaths } from "../config-diff.js";
+import {
+  buildGatewayReloadPlan,
+  isNoopGatewayReloadPlan,
+  listConfigReloadRefinementPrefixes,
+} from "../config-reload-plan.js";
 import { resolveGatewayReloadSettings } from "../config-reload-settings.js";
-import { formatControlPlaneActor, type ControlPlaneActor } from "../control-plane-audit.js";
+import { formatControlPlaneActor, resolveControlPlaneActor } from "../control-plane-audit.js";
+import { holdGatewayPolicyResponse } from "../server/ws-policy-close.js";
+import { resolveSharedGatewaySessionGeneration } from "../server/ws-shared-generation.js";
+import { replyWithBillingRouteWarnings } from "./config-write-reply.js";
 import { parseRestartRequestParams } from "./restart-request.js";
-import type { GatewayRequestContext } from "./types.js";
+import type { GatewayRequestContext, RespondFn } from "./types.js";
 
-export type ConfigWriteSnapshot = Awaited<
-  ReturnType<typeof readConfigFileSnapshotForWrite>
->["snapshot"];
-export type ConfigWriteOptions = Awaited<
+type ConfigWriteSnapshot = Awaited<ReturnType<typeof readConfigFileSnapshotForWrite>>["snapshot"];
+type ConfigWriteOptions = Awaited<
   ReturnType<typeof readConfigFileSnapshotForWrite>
 >["writeOptions"];
 
-/** Resolves the on-disk config path used in config method responses. */
 export function resolveGatewayConfigPath(snapshot?: Pick<ConfigWriteSnapshot, "path">): string {
   return snapshot?.path ?? createConfigIO().configPath;
 }
 
-function normalizeStringListForAuthCompare(items: readonly string[] | undefined): string[] {
-  return [...(items ?? [])].toSorted();
-}
-
-function normalizeTrustedProxyAuthForCompare(auth: ReturnType<typeof resolveGatewayAuth>): {
-  userHeader: string | undefined;
-  requiredHeaders: string[];
-  allowUsers: string[];
-  allowLoopback: boolean | undefined;
-} {
-  return {
-    userHeader: auth.trustedProxy?.userHeader,
-    requiredHeaders: normalizeStringListForAuthCompare(auth.trustedProxy?.requiredHeaders),
-    allowUsers: normalizeStringListForAuthCompare(auth.trustedProxy?.allowUsers),
-    allowLoopback: auth.trustedProxy?.allowLoopback,
-  };
-}
-
-/** Compares the effective shared Gateway auth surface that active clients use. */
 export function didSharedGatewayAuthChange(prev: OpenClawConfig, next: OpenClawConfig): boolean {
   const prevResolvedAuth = resolveGatewayAuth({
     authConfig: prev.gateway?.auth,
@@ -64,253 +64,333 @@ export function didSharedGatewayAuthChange(prev: OpenClawConfig, next: OpenClawC
     env: process.env,
     tailscaleMode: next.gateway?.tailscale?.mode,
   });
-  if (prevResolvedAuth.mode === "trusted-proxy" || nextResolvedAuth.mode === "trusted-proxy") {
-    if (prevResolvedAuth.mode !== nextResolvedAuth.mode) {
-      return true;
-    }
-    return (
-      !isDeepStrictEqual(
-        normalizeTrustedProxyAuthForCompare(prevResolvedAuth),
-        normalizeTrustedProxyAuthForCompare(nextResolvedAuth),
-      ) ||
-      !isDeepStrictEqual(
-        normalizeStringListForAuthCompare(prev.gateway?.trustedProxies),
-        normalizeStringListForAuthCompare(next.gateway?.trustedProxies),
-      )
+  return (
+    prevResolvedAuth.mode !== nextResolvedAuth.mode ||
+    (prevResolvedAuth.mode !== "trusted-proxy" &&
+      resolveSharedGatewaySessionGeneration(prevResolvedAuth, prev.gateway?.trustedProxies) !==
+        resolveSharedGatewaySessionGeneration(nextResolvedAuth, next.gateway?.trustedProxies))
+  );
+}
+
+function projectAuthoredValuesOntoRuntimeOverlay(params: {
+  source: unknown;
+  activeSource: unknown;
+  active: unknown;
+  fallback: unknown;
+}): unknown {
+  const { source, active } = params;
+  if (active === undefined) {
+    return structuredClone(params.fallback);
+  }
+  if (!isRecord(source) || !isRecord(active)) {
+    return structuredClone(
+      isDeepStrictEqual(source, params.activeSource) ? active : params.fallback,
     );
   }
-
-  const prevAuth = resolveEffectiveSharedGatewayAuth({
-    authConfig: prev.gateway?.auth,
-    env: process.env,
-    tailscaleMode: prev.gateway?.tailscale?.mode,
-  });
-  const nextAuth = resolveEffectiveSharedGatewayAuth({
-    authConfig: next.gateway?.auth,
-    env: process.env,
-    tailscaleMode: next.gateway?.tailscale?.mode,
-  });
-  if (prevAuth === null || nextAuth === null) {
-    return prevAuth !== nextAuth;
-  }
-  return prevAuth.mode !== nextAuth.mode || !isDeepStrictEqual(prevAuth.secret, nextAuth.secret);
+  const fallback = isRecord(params.fallback) ? params.fallback : {};
+  const activeSource = isRecord(params.activeSource) ? params.activeSource : {};
+  const sourceKeys = new Set(Object.keys(source));
+  return Object.fromEntries([
+    ...Object.entries(fallback).filter(([key]) => !sourceKeys.has(key)),
+    ...Object.keys(source).map((key) => [
+      key,
+      projectAuthoredValuesOntoRuntimeOverlay({
+        source: source[key],
+        activeSource: activeSource[key],
+        active: active[key],
+        fallback: fallback[key],
+      }),
+    ]),
+  ]);
 }
 
-/** Compares against the active secrets-expanded config when one is available. */
 export function didActiveSharedGatewayAuthChange(params: {
   fallbackPrev: OpenClawConfig;
+  fallbackSource?: OpenClawConfig;
   next: OpenClawConfig;
 }): boolean {
-  return didSharedGatewayAuthChange(
-    getActiveSecretsRuntimeSnapshot()?.config ?? params.fallbackPrev,
-    params.next,
-  );
-}
-
-function queueSharedGatewayAuthDisconnect(
-  shouldDisconnect: boolean,
-  context?: GatewayRequestContext,
-): void {
-  if (!shouldDisconnect) {
-    return;
+  const active = getActiveSecretsRuntimeSnapshotState();
+  if (!active) {
+    return didSharedGatewayAuthChange(params.fallbackPrev, params.next);
   }
-  queueMicrotask(() => {
-    context?.disconnectClientsUsingSharedGatewayAuth?.();
-  });
-}
-
-function queueSharedGatewayAuthGenerationRefresh(
-  shouldRefresh: boolean,
-  nextConfig: OpenClawConfig,
-  context?: GatewayRequestContext,
-): void {
-  if (!shouldRefresh) {
-    return;
-  }
-  queueMicrotask(() => {
-    context?.enforceSharedGatewayAuthGenerationForConfigWrite?.(nextConfig);
-  });
-}
-
-function isNoopConfigReloadPlan(plan: ReturnType<typeof buildGatewayReloadPlan>): boolean {
-  return (
-    !plan.restartGateway &&
-    plan.hotReasons.length === 0 &&
-    !plan.reloadHooks &&
-    !plan.restartGmailWatcher &&
-    !plan.restartCron &&
-    !plan.restartHeartbeat &&
-    !plan.restartHealthMonitor &&
-    !plan.reloadPlugins &&
-    !plan.disposeMcpRuntimes &&
-    plan.restartChannels.size === 0
-  );
+  const currentSourceGateway = (params.fallbackSource ?? active.sourceConfig).gateway;
+  const activeSourceGateway = active.sourceConfig.gateway;
+  const activeGateway = active.config.gateway;
+  const fallbackGateway = params.fallbackPrev.gateway;
+  const selectOwnedGatewayValue = <Key extends "auth" | "tailscale" | "trustedProxies">(
+    key: Key,
+  ): NonNullable<OpenClawConfig["gateway"]>[Key] =>
+    currentSourceGateway && Object.hasOwn(currentSourceGateway, key)
+      ? (projectAuthoredValuesOntoRuntimeOverlay({
+          source: currentSourceGateway[key],
+          activeSource: activeSourceGateway?.[key],
+          active: activeGateway?.[key],
+          fallback: fallbackGateway?.[key],
+        }) as NonNullable<OpenClawConfig["gateway"]>[Key])
+      : fallbackGateway?.[key];
+  const activeSharedAuthConfig: OpenClawConfig = {
+    ...params.fallbackPrev,
+    gateway: {
+      ...fallbackGateway,
+      auth: selectOwnedGatewayValue("auth"),
+      tailscale: selectOwnedGatewayValue("tailscale"),
+      trustedProxies: selectOwnedGatewayValue("trustedProxies"),
+    },
+  };
+  return didSharedGatewayAuthChange(activeSharedAuthConfig, params.next);
 }
 
 function resolveConfigRestartRequirement(params: {
   changedPaths: string[];
+  previousConfig: OpenClawConfig;
   nextConfig: OpenClawConfig;
+  deferRestartWhenReloadOff?: boolean;
 }): { requiresRestart: boolean; scheduleDirectRestart: boolean } {
   const reloadSettings = resolveGatewayReloadSettings(params.nextConfig);
-  const plan = buildGatewayReloadPlan(params.changedPaths);
-  if (isNoopConfigReloadPlan(plan)) {
-    return { requiresRestart: false, scheduleDirectRestart: false };
-  }
-  if (reloadSettings.mode === "off") {
-    return { requiresRestart: true, scheduleDirectRestart: true };
-  }
-  if (reloadSettings.mode === "restart") {
-    return { requiresRestart: true, scheduleDirectRestart: false };
-  }
-  if (plan.restartGateway) {
-    return { requiresRestart: true, scheduleDirectRestart: reloadSettings.mode === "hot" };
-  }
-  return { requiresRestart: false, scheduleDirectRestart: false };
-}
-
-function resolveConfigRestartRequest(params: unknown): {
-  sessionKey: string | undefined;
-  note: string | undefined;
-  restartDelayMs: number | undefined;
-  deliveryContext: ReturnType<typeof extractDeliveryInfo>["deliveryContext"];
-  threadId: ReturnType<typeof extractDeliveryInfo>["threadId"];
-} {
-  const {
-    sessionKey,
-    deliveryContext: requestedDeliveryContext,
-    threadId: requestedThreadId,
-    note,
-    restartDelayMs,
-  } = parseRestartRequestParams(params);
-
-  // Extract deliveryContext + threadId for routing after restart.
-  // Uses generic :thread: parsing plus plugin-owned session grammars.
-  const { deliveryContext: sessionDeliveryContext, threadId: sessionThreadId } =
-    extractDeliveryInfo(sessionKey);
-
+  const plan = buildGatewayReloadPlan(params.changedPaths, {
+    previousConfig: params.previousConfig,
+    candidateConfig: params.nextConfig,
+  });
+  const requiresRestart =
+    !isNoopGatewayReloadPlan(plan) && (reloadSettings.mode === "off" || plan.restartGateway);
   return {
-    sessionKey,
-    note,
-    restartDelayMs,
-    deliveryContext: requestedDeliveryContext ?? sessionDeliveryContext,
-    threadId: requestedThreadId ?? sessionThreadId,
+    requiresRestart,
+    scheduleDirectRestart:
+      requiresRestart && reloadSettings.mode === "off" && !params.deferRestartWhenReloadOff,
   };
 }
 
-function buildConfigRestartSentinelPayload(params: {
-  kind: RestartSentinelPayload["kind"];
-  mode: string;
-  configPath: string;
-  requiresRestart: boolean;
-  sessionKey: string | undefined;
-  deliveryContext: ReturnType<typeof extractDeliveryInfo>["deliveryContext"];
-  threadId: ReturnType<typeof extractDeliveryInfo>["threadId"];
-  note: string | undefined;
-}): RestartSentinelPayload {
-  return {
-    kind: params.kind,
-    status: "ok",
-    ts: Date.now(),
-    sessionKey: params.sessionKey,
-    deliveryContext: params.deliveryContext,
-    threadId: params.threadId,
-    message: params.note ?? null,
-    doctorHint: formatDoctorNonInteractiveHint(),
-    stats: {
-      mode: params.mode,
-      root: params.configPath,
-      requiresRestart: params.requiresRestart,
-    },
-  };
+function isCliRoutedConfigPatch(
+  mode: string,
+  client: Parameters<typeof resolveControlPlaneActor>[0],
+): boolean {
+  const cli = client?.connect?.client;
+  return (
+    mode === "config.patch" &&
+    cli?.id === GATEWAY_CLIENT_NAMES.CLI &&
+    cli.mode === GATEWAY_CLIENT_MODES.CLI
+  );
 }
 
-async function tryWriteRestartSentinelPayload(payload: RestartSentinelPayload): Promise<boolean> {
-  try {
-    await writeRestartSentinel(payload);
-    return true;
-  } catch {
+export function respondConfigWriteApplicationOutcome(params: {
+  outcome: RuntimeConfigWriteApplicationStatus;
+  mode: "config.set" | "config.patch" | "config.apply";
+  client: Parameters<typeof resolveControlPlaneActor>[0];
+  respond: RespondFn;
+  success: Record<string, unknown>;
+  persistedConfig: Record<string, unknown>;
+}): boolean {
+  const { outcome, mode } = params;
+  if (outcome === "applied") {
     return false;
   }
+  if (outcome === "restart-pending" && isCliRoutedConfigPatch(mode, params.client)) {
+    params.respond(true, { ...params.success, restartPending: true }, undefined);
+    return true;
+  }
+  const deferred =
+    typeof outcome === "object"
+      ? {
+          ...outcome,
+          reason: redactToolDetail(outcome.reason),
+          appliesWhen: redactToolDetail(outcome.appliesWhen),
+        }
+      : undefined;
+  const status = typeof outcome === "object" ? outcome.status : outcome;
+  const message = deferred
+    ? `${mode} saved but deferred: ${deferred.reason} ${deferred.appliesWhen}`
+    : outcome === "applied-restart-required"
+      ? `${mode} persisted and updated the active Gateway, but a recovery restart is required; wait for the Gateway to restart, then run config.get to confirm the active revision`
+      : outcome === "restart-pending"
+        ? `${mode} persisted and was accepted for restart; wait for the Gateway to restart, then run config.get to confirm the active revision`
+        : `${mode} persisted but was not applied to the active Gateway (${status}); run config.get, then use config.apply to reapply the saved config or restart the Gateway`;
+  params.respond(
+    false,
+    undefined,
+    errorShape(ErrorCodes.UNAVAILABLE, message, {
+      details: {
+        persistedConfig: params.persistedConfig,
+        ...(deferred ? { application: deferred } : {}),
+      },
+    }),
+  );
+  return true;
 }
 
-/** Persists a gateway config write and returns follow-up work that must run after response. */
+export function shouldAwaitGatewayConfigApplication(params: {
+  changedPaths?: string[];
+  previousConfig: OpenClawConfig;
+  nextConfig: OpenClawConfig;
+}): boolean {
+  return (
+    resolveGatewayReloadSettings(params.nextConfig).mode !== "off" &&
+    !resolveConfigRestartRequirement({
+      ...params,
+      changedPaths:
+        params.changedPaths ??
+        diffGatewayReloadPaths(
+          params.previousConfig,
+          params.nextConfig,
+          listConfigReloadRefinementPrefixes(),
+        ),
+    }).requiresRestart
+  );
+}
+
 export async function commitGatewayConfigWrite(params: {
   snapshot: ConfigWriteSnapshot;
   writeOptions: ConfigWriteOptions;
   nextConfig: OpenClawConfig;
   context?: GatewayRequestContext;
   disconnectSharedAuthClients?: boolean;
-}): Promise<{ path: string; config: OpenClawConfig; queueFollowUp: () => void }> {
+  awaitRuntimeApplication?: boolean;
+  respond?: RespondFn;
+}) {
+  const previousRuntimeConfig =
+    params.context?.getCommittedRuntimeConfig?.() ?? params.snapshot.config;
+  const application = params.awaitRuntimeApplication
+    ? createRuntimeConfigWriteApplication(captureGatewayRootWorkAdmissionContinuationScope()?.run)
+    : undefined;
+  holdGatewayPolicyResponse(params.respond);
   const result = await replaceConfigFile({
-    nextConfig: params.nextConfig,
-    writeOptions: {
-      ...params.writeOptions,
-      runtimeRefresh: {
-        ...params.writeOptions.runtimeRefresh,
-        includeAuthStoreRefs: false,
+    sourceConfig: params.nextConfig,
+    baseHash: resolveConfigSnapshotHash(params.snapshot) ?? undefined,
+    writeOptions: attachRuntimeConfigWriteApplication<ConfigWriteOptions>(
+      {
+        ...params.writeOptions,
+        auditOrigin: "config-rpc",
+        runtimeRefresh: {
+          ...params.writeOptions.runtimeRefresh,
+          includeAuthStoreRefs: false,
+        },
       },
-    },
+      application,
+    ),
     afterWrite: { mode: "auto" },
   });
+  const billingRouteWarnings = result.billingRouteWarnings ?? [];
   return {
     path: resolveGatewayConfigPath(params.snapshot),
     config: result.nextConfig,
+    ...(billingRouteWarnings.length > 0 ? { billingRouteWarnings } : {}),
+    reply: replyWithBillingRouteWarnings(params.respond, billingRouteWarnings),
+    hash: result.persistedHash,
+    ...(application
+      ? {
+          application: application.claimed
+            ? application.result
+            : Promise.resolve<RuntimeConfigWriteApplicationStatus>("unclaimed"),
+        }
+      : {}),
     queueFollowUp: () => {
-      // Defer generation refresh/disconnect until after the RPC response so
-      // the writer receives the success payload before its connection is closed.
-      queueSharedGatewayAuthGenerationRefresh(true, result.nextConfig, params.context);
-      queueSharedGatewayAuthDisconnect(Boolean(params.disconnectSharedAuthClients), params.context);
+      if (!application?.claimed) {
+        queueMicrotask(() => {
+          params.context?.enforceSharedGatewayAuthGenerationForConfigWrite?.(
+            result.nextConfig,
+            previousRuntimeConfig,
+          );
+          if (params.disconnectSharedAuthClients) {
+            params.context?.disconnectClientsUsingSharedGatewayAuth?.();
+          }
+        });
+      }
     },
   };
 }
 
-/** Builds restart sentinel/queue state for config.patch and config.apply writes. */
+export async function finishGatewayConfigWrite(params: {
+  write: Awaited<ReturnType<typeof commitGatewayConfigWrite>>;
+  context: GatewayRequestContext;
+  client: Parameters<typeof resolveControlPlaneActor>[0];
+  uiHints: Parameters<typeof redactConfigObject>[1];
+  successDetails: Record<string, unknown>;
+}): Promise<void> {
+  const { write } = params;
+  invalidateGatewayRuntimeConfigSchema();
+  const persistedConfig = {
+    ...(write.hash
+      ? { hash: params.context.configRevisionProjector.projectRawHash(write.hash) }
+      : {}),
+    config: redactConfigObject(write.config, params.uiHints),
+  };
+  if (
+    !write.application ||
+    !respondConfigWriteApplicationOutcome({
+      outcome: await write.application,
+      mode: "config.set",
+      client: params.client,
+      respond: write.reply,
+      success: {},
+      persistedConfig,
+    })
+  ) {
+    write.reply(
+      true,
+      { ok: true, path: write.path, ...persistedConfig, ...params.successDetails },
+      undefined,
+    );
+  }
+  write.queueFollowUp();
+}
+
 export async function resolveGatewayConfigRestartWriteResult(params: {
   requestParams: unknown;
   kind: RestartSentinelPayload["kind"];
   mode: "config.patch" | "config.apply";
   configPath: string;
   changedPaths: string[];
+  previousConfig: OpenClawConfig;
   nextConfig: OpenClawConfig;
-  actor: ControlPlaneActor;
+  client: Parameters<typeof resolveControlPlaneActor>[0];
   context?: GatewayRequestContext;
 }): Promise<{
   payload: RestartSentinelPayload;
   sentinelPersisted: boolean;
-  restart: ReturnType<typeof scheduleGatewaySigusr1Restart> | undefined;
+  restart: ReturnType<typeof scheduleGatewayRestart> | undefined;
 }> {
-  const { sessionKey, note, restartDelayMs, deliveryContext, threadId } =
-    resolveConfigRestartRequest(params.requestParams);
+  const { sessionKey, note, restartDelayMs, deliveryContext, threadId } = parseRestartRequestParams(
+    params.requestParams,
+  );
+  const sessionDelivery = await extractDeliveryInfo(sessionKey);
+  const actor = resolveControlPlaneActor(params.client);
   const restartRequirement = resolveConfigRestartRequirement({
-    changedPaths: params.changedPaths,
-    nextConfig: params.nextConfig,
+    ...params,
+    deferRestartWhenReloadOff: isCliRoutedConfigPatch(params.mode, params.client),
   });
-  const payload = buildConfigRestartSentinelPayload({
+  const payload: RestartSentinelPayload = {
     kind: params.kind,
-    mode: params.mode,
-    configPath: params.configPath,
-    requiresRestart: restartRequirement.requiresRestart,
+    status: "ok",
+    ts: Date.now(),
     sessionKey,
-    deliveryContext,
-    threadId,
-    note,
-  });
-  const sentinelPersisted = await tryWriteRestartSentinelPayload(payload);
+    deliveryContext: deliveryContext ?? sessionDelivery.deliveryContext,
+    threadId: threadId ?? sessionDelivery.threadId,
+    message: note ?? null,
+    doctorHint: formatDoctorNonInteractiveHint(),
+    stats: {
+      mode: params.mode,
+      root: params.configPath,
+      requiresRestart: restartRequirement.requiresRestart,
+    },
+  };
+  const sentinelPersisted = await writeRestartSentinel(payload).then(
+    () => true,
+    () => false,
+  );
   const restart = restartRequirement.scheduleDirectRestart
-    ? scheduleGatewaySigusr1Restart({
+    ? scheduleGatewayRestart({
         delayMs: restartDelayMs,
         reason: params.mode,
         audit: {
-          actor: params.actor.actor,
-          deviceId: params.actor.deviceId,
-          clientIp: params.actor.clientIp,
+          actor: actor.actor,
+          deviceId: actor.deviceId,
+          clientIp: actor.clientIp,
           changedPaths: params.changedPaths,
         },
       })
     : undefined;
   if (restart?.coalesced) {
     params.context?.logGateway?.warn(
-      `${params.mode} restart coalesced ${formatControlPlaneActor(params.actor)} delayMs=${restart.delayMs}`,
+      `${params.mode} restart coalesced ${formatControlPlaneActor(actor)} delayMs=${restart.delayMs}`,
     );
   }
   return { payload, sentinelPersisted, restart };

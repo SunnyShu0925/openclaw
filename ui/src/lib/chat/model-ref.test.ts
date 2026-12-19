@@ -1,260 +1,116 @@
-// Control UI tests cover chat model ref behavior.
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
   createAmbiguousModelCatalog,
-  createModelCatalog,
-  DEEPSEEK_CHAT_MODEL,
   OPENAI_GPT5_MINI_MODEL,
 } from "../../test-helpers/chat-model.ts";
 import {
-  buildChatModelOption,
+  buildCatalogDisplayLookup,
+  buildChatModelOptionFromLookup,
   buildQualifiedChatModelValue,
-  createChatModelOverride,
-  formatCatalogChatModelDisplay,
-  formatChatModelDisplay,
+  formatCatalogChatModelDisplayFromLookup,
   normalizeChatModelOverrideValue,
-  resolvePreferredServerChatModelValue,
-  resolveServerChatModelValue,
+  resolvePreferredServerChatModelValue as resolve,
 } from "./model-ref.ts";
 
-const catalog = createModelCatalog(OPENAI_GPT5_MINI_MODEL, {
-  id: "claude-sonnet-4-5",
-  name: "Claude Sonnet 4.5",
-  provider: "anthropic",
-});
+const ambiguous = createAmbiguousModelCatalog("gpt-5-mini", "openai", "openrouter");
 
 describe("chat-model-ref helpers", () => {
-  it("builds provider-qualified option values and prefers catalog names for labels", () => {
-    expect(buildChatModelOption(catalog[0], catalog)).toEqual({
-      value: "openai/gpt-5-mini",
-      label: "GPT-5 Mini",
+  it.each([
+    ["claude-cli", "Opus 5.5", "opus", "Opus 5.5"],
+    ["claude-cli", "Sonnet 5.5", "sonnet", "Sonnet 5.5"],
+    ["anthropic", "Claude Opus 5.5", " OPUS ", "Claude Opus 5.5"],
+    ["openai", "GPT-5.5", "gpt", "GPT-5.5"],
+    ["example", "Opus 5.5", "op", "Opus 5.5 · op"],
+    ["example", "Octopus 5.5", "opus", "Octopus 5.5 · opus"],
+    ["example", "Opus 5.5", "opus-prod", "Opus 5.5 · opus-prod"],
+    ["example", "Opus 5.5", "writing", "Opus 5.5 · writing"],
+    ["example", "Opus 5.5", "5.5", "Opus 5.5 · 5.5"],
+    ["example", "Opus 5.5 writing", "writing", "Opus 5.5 writing · writing"],
+    ["example", "Opus 5.5", "Opus 5.5 (custom)", "Opus 5.5 (custom)"],
+    ["clawrouter", "Opus 5.5 via ClawRouter", "opus", "Opus 5.5"],
+    ["clawrouter", "Example Model via ClawRouter", "Example Model", "Example Model"],
+    ["clawrouter", "Example Model", "Example Model via ClawRouter", "Example Model"],
+    ["clawrouter", "Example Model", "Example Model", "Example Model"],
+    [
+      "example",
+      "Example Model via ClawRouter",
+      "Example Model via ClawRouter",
+      "Example Model via ClawRouter",
+    ],
+  ])("formats %s catalog name %s with alias %s", (provider, name, alias, label) => {
+    const entry = { id: "vendor/example", provider, name, alias };
+    const lookup = buildCatalogDisplayLookup([entry]);
+    expect(buildChatModelOptionFromLookup(entry, lookup)).toEqual({
+      value: `${provider}/vendor/example`,
+      label,
     });
   });
 
-  it("preserves already-qualified model refs without prepending provider", () => {
-    expect(resolveServerChatModelValue("ollama/qwen3:30b", "openai")).toBe("ollama/qwen3:30b");
-  });
+  it("keeps case-distinct catalog display identities with shared names", () => {
+    const labels = ["Shared name · model-a · custom", "Shared name · Model-A · custom"];
+    const entries = ["model-a", "Model-A"].map((id) => ({
+      id,
+      name: "Shared name",
+      provider: "custom",
+    }));
+    const lookup = buildCatalogDisplayLookup(entries);
 
-  it("prefixes provider-native catalog ids that already contain slashes", () => {
-    const providerNativeModel = {
-      id: "google/gemma-4-26b-a4b-it",
-      name: "Gemma 4 26B A4B IT",
-      provider: "openrouter",
-    };
-
-    expect(buildChatModelOption(providerNativeModel, [providerNativeModel])).toEqual({
-      value: "openrouter/google/gemma-4-26b-a4b-it",
-      label: "Gemma 4 26B A4B IT",
-    });
-    expect(
-      resolvePreferredServerChatModelValue("google/gemma-4-26b-a4b-it", "openrouter", [
-        providerNativeModel,
-      ]),
-    ).toBe("openrouter/google/gemma-4-26b-a4b-it");
-  });
-
-  it("prefers alias over name for picker labels", () => {
-    const aliasedModel = {
-      id: "moonshotai/kimi-k2.5",
-      alias: "Kimi K2.5 (NVIDIA)",
-      name: "Kimi K2.5",
-      provider: "nvidia",
-    };
-
-    expect(buildChatModelOption(aliasedModel, [aliasedModel])).toEqual({
-      value: "nvidia/moonshotai/kimi-k2.5",
-      label: "Kimi K2.5 (NVIDIA)",
-    });
-    expect(formatCatalogChatModelDisplay("nvidia/moonshotai/kimi-k2.5", [aliasedModel])).toBe(
-      "Kimi K2.5 (NVIDIA)",
-    );
-  });
-
-  it("uses friendly catalog names for qualified nested model ids", () => {
-    const nestedModel = {
-      id: "moonshotai/kimi-k2.5",
-      name: "Kimi K2.5 (NVIDIA)",
-      provider: "nvidia",
-    };
-    expect(buildChatModelOption(nestedModel, [nestedModel])).toEqual({
-      value: "nvidia/moonshotai/kimi-k2.5",
-      label: "Kimi K2.5 (NVIDIA)",
-    });
-    expect(formatCatalogChatModelDisplay("nvidia/moonshotai/kimi-k2.5", [nestedModel])).toBe(
-      "Kimi K2.5 (NVIDIA)",
-    );
-  });
-
-  it("disambiguates duplicate friendly names with the provider", () => {
-    const duplicateNameCatalog = createModelCatalog(
-      {
-        id: "claude-3-7-sonnet",
-        name: "Claude Sonnet",
-        provider: "anthropic",
-      },
-      {
-        id: "claude-3-7-sonnet",
-        name: "Claude Sonnet",
-        provider: "openrouter",
-      },
-    );
-
-    expect(buildChatModelOption(duplicateNameCatalog[0], duplicateNameCatalog)).toEqual({
-      value: "anthropic/claude-3-7-sonnet",
-      label: "Claude Sonnet · anthropic",
-    });
-    expect(
-      formatCatalogChatModelDisplay("openrouter/claude-3-7-sonnet", duplicateNameCatalog),
-    ).toBe("Claude Sonnet · openrouter");
-  });
-
-  it("falls back to the raw catalog label when name and provider still collide", () => {
-    const duplicateNameAndProviderCatalog = createModelCatalog(
-      {
-        id: "claude-3-7-sonnet",
-        name: "Claude Sonnet",
-        provider: "anthropic",
-      },
-      {
-        id: "claude-3-7-sonnet-thinking",
-        name: "Claude Sonnet",
-        provider: "anthropic",
-      },
-    );
-
-    expect(
-      buildChatModelOption(duplicateNameAndProviderCatalog[0], duplicateNameAndProviderCatalog),
-    ).toEqual({
-      value: "anthropic/claude-3-7-sonnet",
-      label: "Claude Sonnet · claude-3-7-sonnet · anthropic",
-    });
-    expect(
-      formatCatalogChatModelDisplay(
-        "anthropic/claude-3-7-sonnet-thinking",
-        duplicateNameAndProviderCatalog,
-      ),
-    ).toBe("Claude Sonnet · claude-3-7-sonnet-thinking · anthropic");
-  });
-
-  it("normalizes raw overrides when the catalog match is unique", () => {
-    expect(normalizeChatModelOverrideValue(createChatModelOverride("gpt-5-mini"), catalog)).toBe(
-      "openai/gpt-5-mini",
+    expect(entries.map((entry) => buildChatModelOptionFromLookup(entry, lookup))).toEqual([
+      { value: "custom/model-a", label: labels[0] },
+      { value: "custom/Model-A", label: labels[1] },
+    ]);
+    expect(formatCatalogChatModelDisplayFromLookup("CUSTOM/Model-A", lookup)).toBe(labels[1]);
+    expect(formatCatalogChatModelDisplayFromLookup("custom/MODEL-A", lookup)).toBe(
+      "MODEL-A · custom",
     );
   });
 
   it("keeps ambiguous raw overrides unchanged", () => {
-    expect(
-      normalizeChatModelOverrideValue(
-        createChatModelOverride("gpt-5-mini"),
-        createAmbiguousModelCatalog("gpt-5-mini", "openai", "openrouter"),
-      ),
-    ).toBe("gpt-5-mini");
+    expect(normalizeChatModelOverrideValue("gpt-5-mini", ambiguous)).toBe("gpt-5-mini");
   });
 
-  it("formats qualified model refs consistently for default labels", () => {
-    expect(formatChatModelDisplay("openai/gpt-5-mini")).toBe("gpt-5-mini · openai");
-    expect(formatChatModelDisplay("alias-only")).toBe("alias-only");
+  it.each(["openrouter/auto", "openrouter/free"])("keeps the native OpenRouter ref %s", (id) => {
+    expect(buildQualifiedChatModelValue(id, "openrouter")).toBe(id);
   });
 
-  it("does not double-prefix provider-native catalog ids", () => {
-    expect(buildQualifiedChatModelValue("openrouter/auto", "openrouter")).toBe("openrouter/auto");
+  it("keeps a literal namespaced model distinct from an unprefixed sibling", () => {
+    const catalog = [
+      { provider: "acme", id: "foo-1", name: "Short" },
+      { provider: "acme", id: "acme/foo-1", name: "Namespaced" },
+    ];
+    const lookup = buildCatalogDisplayLookup(catalog);
+    expect(catalog.map((entry) => buildChatModelOptionFromLookup(entry, lookup))).toEqual([
+      { value: "acme/foo-1", label: "Short" },
+      { value: "acme/acme/foo-1", label: "Namespaced" },
+    ]);
+    expect(resolve("foo-1", "acme", catalog)).toBe("acme/foo-1");
+    expect(resolve("acme/foo-1", "acme", catalog)).toBe("acme/acme/foo-1");
+    expect(resolve("acme/acme/foo-1", "acme", catalog)).toBe("acme/acme/foo-1");
   });
 
-  it("resolves server session data to qualified option values", () => {
-    expect(resolveServerChatModelValue("gpt-5-mini", "openai")).toBe("openai/gpt-5-mini");
-    expect(resolveServerChatModelValue("alias-only", null)).toBe("alias-only");
-  });
-
-  it("uses the recorded server provider when it is present", () => {
-    expect(
-      resolvePreferredServerChatModelValue("deepseek-chat", "deepseek", [DEEPSEEK_CHAT_MODEL]),
-    ).toBe("deepseek/deepseek-chat");
-  });
-
-  it("corrects stale server providers for unique plain-id catalog matches", () => {
-    expect(
-      resolvePreferredServerChatModelValue("deepseek-chat", "zai", [DEEPSEEK_CHAT_MODEL]),
-    ).toBe("deepseek/deepseek-chat");
-  });
-
-  it("falls back to the server provider when the catalog misses or is ambiguous", () => {
-    expect(resolvePreferredServerChatModelValue("gpt-5-mini", "openai", [])).toBe(
-      "openai/gpt-5-mini",
-    );
-    expect(
-      resolvePreferredServerChatModelValue(
-        "gpt-5-mini",
-        "openai",
-        createAmbiguousModelCatalog("gpt-5-mini", "openai", "openrouter"),
-      ),
-    ).toBe("openai/gpt-5-mini");
-  });
-
-  it("qualifies slash-containing server model ids with the recorded provider", () => {
-    expect(
-      resolvePreferredServerChatModelValue("moonshotai/kimi-k2.5", "nvidia", [
-        {
-          id: "moonshotai/kimi-k2.5",
-          name: "Kimi K2.5 (NVIDIA)",
-          provider: "nvidia",
-        },
-      ]),
-    ).toBe("nvidia/moonshotai/kimi-k2.5");
-  });
-
-  it("uses the catalog-backed provider for slash-containing nested ids before stale provider fallback", () => {
-    expect(
-      resolvePreferredServerChatModelValue("moonshotai/kimi-k2.5", "zai", [
-        {
-          id: "moonshotai/kimi-k2.5",
-          name: "Kimi K2.5 (NVIDIA)",
-          provider: "nvidia",
-        },
-      ]),
-    ).toBe("nvidia/moonshotai/kimi-k2.5");
-  });
-
-  it("falls back to the server-qualified value for slash-containing ids when the catalog is empty", () => {
-    expect(resolvePreferredServerChatModelValue("moonshotai/kimi-k2.5", "nvidia", [])).toBe(
+  it.each([
+    ["gpt-5-mini", "openai", [], "openai/gpt-5-mini"],
+    ["gpt-5-mini", "openai", ambiguous, "openai/gpt-5-mini"],
+    [
+      "google/gemma-4-26b-a4b-it",
+      "openrouter",
+      createAmbiguousModelCatalog("google/gemma-4-26b-a4b-it", "google", "openrouter"),
+      "openrouter/google/gemma-4-26b-a4b-it",
+    ],
+    [
       "moonshotai/kimi-k2.5",
-    );
-  });
-
-  it("preserves already-qualified server model values when the provider matches", () => {
-    expect(
-      resolvePreferredServerChatModelValue("openai/gpt-5-mini", "openai", [OPENAI_GPT5_MINI_MODEL]),
-    ).toBe("openai/gpt-5-mini");
-  });
-
-  it("preserves already-qualified server model values when the provider is stale", () => {
-    expect(
-      resolvePreferredServerChatModelValue("openai/gpt-5-mini", "zai", [OPENAI_GPT5_MINI_MODEL]),
-    ).toBe("openai/gpt-5-mini");
-  });
-
-  it("preserves already-qualified server model values when the provider is stale and the catalog is empty", () => {
-    expect(resolvePreferredServerChatModelValue("openai/gpt-5-mini", "zai", [])).toBe(
-      "openai/gpt-5-mini",
-    );
-  });
-
-  it("keeps nested provider-qualified server values stable when the catalog already confirms them", () => {
-    const nestedModel = {
-      id: "deepseek-ai/deepseek-v3.2",
-      name: "DeepSeek V3.2",
-      provider: "nvidia",
-    };
-
-    expect(
-      resolvePreferredServerChatModelValue("nvidia/deepseek-ai/deepseek-v3.2", "nvidia", [
-        nestedModel,
-      ]),
-    ).toBe("nvidia/deepseek-ai/deepseek-v3.2");
-  });
-
-  it("uses catalog resolution for provider-less raw server model values", () => {
-    expect(resolvePreferredServerChatModelValue("gpt-5-mini", null, [OPENAI_GPT5_MINI_MODEL])).toBe(
-      "openai/gpt-5-mini",
-    );
-  });
+      "zai",
+      createAmbiguousModelCatalog("moonshotai/kimi-k2.5", "nvidia"),
+      "nvidia/moonshotai/kimi-k2.5",
+    ],
+    ["openai/gpt-5-mini", "openai", [OPENAI_GPT5_MINI_MODEL], "openai/gpt-5-mini"],
+    ["openai/gpt-5-mini", "zai", [], "openai/gpt-5-mini"],
+    ["gpt-5-mini", null, [OPENAI_GPT5_MINI_MODEL], "openai/gpt-5-mini"],
+  ])(
+    "resolves server model %s with provider %s and catalog %j",
+    (model, provider, catalog, expected) => {
+      expect(resolve(model, provider, catalog)).toBe(expected);
+    },
+  );
 });

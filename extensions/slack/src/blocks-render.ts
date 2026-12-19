@@ -1,17 +1,38 @@
-// Slack plugin module implements blocks render behavior.
+import type { ActionsBlock } from "@slack/types";
 import type { Block, KnownBlock } from "@slack/web-api";
 import { parseExecApprovalCommandText } from "openclaw/plugin-sdk/approval-reply-runtime";
 import {
-  reduceInteractiveReply,
-  resolveMessagePresentationControlValue,
+  legacyInteractiveReplyToPresentation,
+  resolveMessagePresentationButtonAction,
+  resolveMessagePresentationOptionAction,
 } from "openclaw/plugin-sdk/interactive-runtime";
 import type {
-  InteractiveReply,
+  LegacyInteractiveReply,
   MessagePresentation,
+  MessagePresentationAction,
   MessagePresentationButtonsBlock,
-  MessagePresentationSelectBlock,
 } from "openclaw/plugin-sdk/interactive-runtime";
+import {
+  resolveAskUserQuestionOptionIndex,
+  type AskUserQuestionOptionIndices,
+} from "openclaw/plugin-sdk/reply-payload";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { chunkTextForOutbound } from "openclaw/plugin-sdk/text-chunking";
+import { encodeSlackApprovalAction } from "./approval-actions.js";
+import {
+  buildSlackDataTableBlock,
+  countSlackDataTableBlocksCellCharacters,
+  countSlackDataTableCellCharacters,
+  SLACK_DATA_TABLE_AGGREGATE_CELL_CHARACTERS_MAX,
+} from "./data-table.js";
+import {
+  buildSlackDataVisualizationBlock,
+  hasSlackDataVisualizationBlock,
+  SLACK_DATA_VISUALIZATION_BLOCKS_MAX,
+} from "./data-visualization.js";
+import { chunkSlackMrkdwnText } from "./format.js";
+import { escapeSlackMrkdwn } from "./monitor/mrkdwn.js";
+import { renderSlackMessagePresentationChartFallbackText } from "./presentation-fallback.js";
 import {
   SLACK_ACTION_BLOCK_ELEMENTS_MAX,
   SLACK_ACTION_LABEL_MAX,
@@ -21,75 +42,77 @@ import {
   SLACK_SECTION_TEXT_MAX,
   SLACK_STATIC_SELECT_OPTIONS_MAX,
 } from "./presentation.js";
-import {
-  SLACK_REPLY_BUTTON_ACTION_ID,
-  SLACK_REPLY_LINK_ACTION_ID,
-  SLACK_REPLY_SELECT_ACTION_ID,
-} from "./reply-action-ids.js";
+import { encodeSlackQuestionAction } from "./question-actions.js";
+import { SLACK_BUTTON_ACTION_IDS, SLACK_SELECT_ACTION_IDS } from "./reply-action-ids.js";
 import { truncateSlackText } from "./truncate.js";
 
 const SLACK_BUTTON_URL_MAX = 3000;
 
 export type SlackBlock = Block | KnownBlock;
 
-type SlackInteractiveBlockRenderOptions = {
+function buildSlackPlainText(text: string, maxLength: number) {
+  return { type: "plain_text" as const, text: truncateSlackText(text, maxLength), emoji: true };
+}
+
+export type SlackBlockRenderOptions = {
   buttonIndexOffset?: number;
+  dataTableCellCharacterCountOffset?: number;
+  dataVisualizationCountOffset?: number;
+  questionOptionIndices?: AskUserQuestionOptionIndices;
   selectIndexOffset?: number;
 };
 
-function buildSlackReplyButtonActionId(buttonIndex: number, choiceIndex: number): string {
-  return `${SLACK_REPLY_BUTTON_ACTION_ID}:${String(buttonIndex)}:${String(choiceIndex + 1)}`;
-}
+type SlackActionTarget =
+  | { kind: "approval"; value: string }
+  | { kind: "callback"; value: string }
+  | { kind: "link"; url: string }
+  | { kind: "question"; value: string }
+  | { kind: "reply"; value: string };
 
-function buildSlackReplyLinkActionId(buttonIndex: number, choiceIndex: number): string {
-  return `${SLACK_REPLY_LINK_ACTION_ID}:${String(buttonIndex)}:${String(choiceIndex + 1)}`;
-}
-
-function buildSlackReplySelectActionId(selectIndex: number): string {
-  return `${SLACK_REPLY_SELECT_ACTION_ID}:${String(selectIndex)}`;
-}
-
-function resolveSlackButtonStyle(
-  style: "primary" | "secondary" | "success" | "danger" | undefined,
-) {
-  if (style === "primary" || style === "danger") {
-    return style;
+function resolveSlackActionTarget(
+  action: MessagePresentationAction | undefined,
+  questionOptionIndices?: AskUserQuestionOptionIndices,
+): SlackActionTarget | undefined {
+  if (!action) {
+    return undefined;
   }
-  if (style === "success") {
-    return "primary";
+  if (action.type === "approval") {
+    return { kind: "approval", value: encodeSlackApprovalAction(action) };
   }
-  return undefined;
-}
-
-function resolveSlackControlValue(control: {
-  action?: { type: "command"; command: string } | { type: "callback"; value: string };
-  value?: string;
-}): string | undefined {
-  if (control.action?.type === "command") {
-    const command = normalizeOptionalString(control.action.command);
-    if (command && parseExecApprovalCommandText(command)) {
-      return command;
+  if (action.type === "question") {
+    if ("intent" in action) {
+      return undefined;
     }
-    const legacyValue = normalizeOptionalString(control.value);
-    return legacyValue && parseExecApprovalCommandText(legacyValue) ? legacyValue : undefined;
+    const optionIndex = resolveAskUserQuestionOptionIndex({
+      questionOptionIndices,
+      questionId: action.questionId,
+      optionValue: action.optionValue,
+    });
+    const value =
+      optionIndex === undefined
+        ? undefined
+        : encodeSlackQuestionAction({ questionId: action.questionId, optionIndex });
+    return value ? { kind: "question", value } : undefined;
   }
-  return resolveMessagePresentationControlValue(control);
+  if (action.type === "url" || action.type === "web-app") {
+    const url = normalizeOptionalString(action.url);
+    return url ? { kind: "link", url } : undefined;
+  }
+  if (action.type === "callback") {
+    const value = normalizeOptionalString(action.value);
+    return value ? { kind: "callback", value } : undefined;
+  }
+  const command = normalizeOptionalString(action.command);
+  return command && parseExecApprovalCommandText(command)
+    ? { kind: "reply", value: command }
+    : undefined;
 }
 
-function isWithinSlackLimit(value: string, maxLength: number): boolean {
-  return value.length <= maxLength;
-}
-
-function isRenderableSlackOption(option: {
-  label: string;
-  value: string | undefined;
-}): option is { label: string; value: string } {
-  return option.value !== undefined && isWithinSlackLimit(option.value, SLACK_OPTION_VALUE_MAX);
-}
-
-function readSlackBlockId(block: SlackBlock): string | undefined {
-  const value = (block as { block_id?: unknown }).block_id;
-  return typeof value === "string" ? value : undefined;
+function isSlackTextFallbackButton(
+  button: MessagePresentationButtonsBlock["buttons"][number],
+): boolean {
+  const action = resolveMessagePresentationButtonAction(button);
+  return action?.type === "question" && "intent" in action && action.intent === "custom-input";
 }
 
 function readSlackOpenClawBlockIndex(blockId: string, prefix: string): number | undefined {
@@ -100,15 +123,24 @@ function readSlackOpenClawBlockIndex(blockId: string, prefix: string): number | 
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-/** Resolve existing OpenClaw Block Kit indexes so appended controls keep stable unique IDs. */
-export function resolveSlackInteractiveBlockOffsets(
+export function resolveSlackBlockOffsets(
   blocks?: readonly SlackBlock[],
-): SlackInteractiveBlockRenderOptions {
+  mode: "all" | "controls" = "all",
+): SlackBlockRenderOptions {
   let buttonIndexOffset = 0;
+  const dataTableCellCharacterCountOffset =
+    mode === "all"
+      ? (countSlackDataTableBlocksCellCharacters(blocks) ??
+        SLACK_DATA_TABLE_AGGREGATE_CELL_CHARACTERS_MAX + 1)
+      : 0;
+  let dataVisualizationCountOffset = 0;
   let selectIndexOffset = 0;
   for (const block of blocks ?? []) {
-    const blockId = readSlackBlockId(block);
-    if (!blockId) {
+    if (mode === "all" && hasSlackDataVisualizationBlock([block])) {
+      dataVisualizationCountOffset += 1;
+    }
+    const blockId = block.block_id;
+    if (typeof blockId !== "string" || !blockId) {
       continue;
     }
     buttonIndexOffset = Math.max(
@@ -120,158 +152,117 @@ export function resolveSlackInteractiveBlockOffsets(
       readSlackOpenClawBlockIndex(blockId, "openclaw_reply_select_") ?? 0,
     );
   }
-  return { buttonIndexOffset, selectIndexOffset };
+  return {
+    buttonIndexOffset,
+    dataTableCellCharacterCountOffset,
+    dataVisualizationCountOffset,
+    selectIndexOffset,
+  };
 }
 
 /**
  * @deprecated Use buildSlackPresentationBlocks with MessagePresentation.
  */
 export function buildSlackInteractiveBlocks(
-  interactive?: InteractiveReply,
-  options: SlackInteractiveBlockRenderOptions = {},
+  interactive?: LegacyInteractiveReply,
+  options: SlackBlockRenderOptions = {},
 ): SlackBlock[] {
-  const initialState = {
-    blocks: [] as SlackBlock[],
-    buttonIndex: options.buttonIndexOffset ?? 0,
-    selectIndex: options.selectIndexOffset ?? 0,
-  };
-  return reduceInteractiveReply(interactive, initialState, (state, block) => {
-    if (block.type === "text") {
-      const trimmed = block.text.trim();
-      if (!trimmed) {
-        return state;
-      }
-      state.blocks.push({
-        type: "section",
-        text: {
-          type: "mrkdwn",
-          text: truncateSlackText(trimmed, SLACK_SECTION_TEXT_MAX),
-        },
-      });
-      return state;
-    }
-    if (block.type === "buttons") {
-      const elements = block.buttons
-        .flatMap((button, choiceIndex) => {
-          const callbackData = resolveSlackControlValue(button);
-          const value =
-            callbackData && isWithinSlackLimit(callbackData, SLACK_BUTTON_VALUE_MAX)
-              ? callbackData
-              : undefined;
-          const url =
-            button.url && isWithinSlackLimit(button.url, SLACK_BUTTON_URL_MAX)
-              ? button.url
-              : undefined;
-          if (!value && !url) {
-            return [];
-          }
-          const target = url ? { url } : { value };
-          const style = resolveSlackButtonStyle(button.style);
-          return [
-            {
-              type: "button" as const,
-              // Slack emits block_actions even for URL buttons; link-only actions must be ignored.
-              action_id: url
-                ? buildSlackReplyLinkActionId(state.buttonIndex + 1, choiceIndex)
-                : buildSlackReplyButtonActionId(state.buttonIndex + 1, choiceIndex),
-              text: {
-                type: "plain_text" as const,
-                text: truncateSlackText(button.label, SLACK_ACTION_LABEL_MAX),
-                emoji: true,
-              },
-              ...target,
-              ...(style ? { style } : {}),
-            },
-          ];
-        })
-        .slice(0, SLACK_ACTION_BLOCK_ELEMENTS_MAX);
-      if (elements.length === 0) {
-        return state;
-      }
-      state.blocks.push({
-        type: "actions",
-        block_id: `openclaw_reply_buttons_${++state.buttonIndex}`,
-        elements,
-      });
-      return state;
-    }
-    const optionsLocal = block.options
-      .map((option) => ({
-        label: option.label,
-        value: resolveSlackControlValue(option),
-      }))
-      .filter(isRenderableSlackOption)
-      .slice(0, SLACK_STATIC_SELECT_OPTIONS_MAX);
-    if (optionsLocal.length === 0) {
-      return state;
-    }
-    state.blocks.push({
-      type: "actions",
-      block_id: `openclaw_reply_select_${++state.selectIndex}`,
-      elements: [
-        {
-          type: "static_select",
-          action_id: buildSlackReplySelectActionId(state.selectIndex),
-          placeholder: {
-            type: "plain_text",
-            text: truncateSlackText(
-              normalizeOptionalString(block.placeholder) ?? "Choose an option",
-              SLACK_ACTION_LABEL_MAX,
-            ),
-            emoji: true,
-          },
-          options: optionsLocal.map((option, _choiceIndex) => ({
-            text: {
-              type: "plain_text",
-              text: truncateSlackText(option.label, SLACK_ACTION_LABEL_MAX),
-              emoji: true,
-            },
-            value: option.value,
-          })),
-        },
-      ],
-    });
-    return state;
-  }).blocks;
+  return buildSlackPresentationBlocks(
+    interactive ? legacyInteractiveReplyToPresentation(interactive) : undefined,
+    options,
+  );
 }
 
-/** Render portable presentation blocks as Slack Block Kit blocks. */
 export function buildSlackPresentationBlocks(
   presentation?: MessagePresentation,
-  options: SlackInteractiveBlockRenderOptions = {},
+  options: SlackBlockRenderOptions = {},
 ): SlackBlock[] {
+  return compileSlackPresentationBlocks(presentation, options, false) ?? [];
+}
+
+export function buildSlackPresentationBlocksIfComplete(
+  presentation: MessagePresentation,
+  options: SlackBlockRenderOptions = {},
+): SlackBlock[] | undefined {
+  return compileSlackPresentationBlocks(presentation, options, true);
+}
+
+function encodeSlackLinkUrl(url: string): string {
+  return url.replace(/[<>|]/g, (character) => encodeURIComponent(character));
+}
+
+function compileSlackPresentationBlocks(
+  presentation: MessagePresentation | undefined,
+  options: SlackBlockRenderOptions,
+  requireComplete: boolean,
+): SlackBlock[] | undefined {
   if (!presentation) {
     return [];
   }
+  const linkedTitle =
+    presentation.title && presentation.titleUrl
+      ? `*<${encodeSlackLinkUrl(presentation.titleUrl)}|${escapeSlackMrkdwn(presentation.title.trim())}>*`
+      : undefined;
+  if (
+    requireComplete &&
+    presentation.title &&
+    (linkedTitle === undefined
+      ? presentation.title.trim().length > SLACK_HEADER_TEXT_MAX
+      : linkedTitle.length > SLACK_SECTION_TEXT_MAX)
+  ) {
+    return undefined;
+  }
+  let tables: SlackBlock[] | undefined = [];
+  let cellCharacterCount = options.dataTableCellCharacterCountOffset ?? 0;
+  for (const block of presentation.blocks) {
+    if (block.type !== "table") {
+      continue;
+    }
+    const table = buildSlackDataTableBlock(block, {
+      cellCharacterCountOffset: cellCharacterCount,
+    });
+    if (!table) {
+      tables = undefined;
+      break;
+    }
+    cellCharacterCount += countSlackDataTableCellCharacters(table);
+    tables.push(table);
+  }
+  if (requireComplete && !tables) {
+    return undefined;
+  }
   const blocks: SlackBlock[] = [];
-  if (presentation.title) {
+  if (linkedTitle !== undefined && linkedTitle.length <= SLACK_SECTION_TEXT_MAX) {
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: linkedTitle } });
+  } else if (presentation.title) {
     blocks.push({
       type: "header",
-      text: {
-        type: "plain_text",
-        text: truncateSlackText(presentation.title, SLACK_HEADER_TEXT_MAX),
-        emoji: true,
-      },
+      text: buildSlackPlainText(presentation.title, SLACK_HEADER_TEXT_MAX),
     });
+    for (const chunk of presentation.titleUrl
+      ? chunkSlackMrkdwnText(escapeSlackMrkdwn(presentation.titleUrl), SLACK_SECTION_TEXT_MAX)
+      : []) {
+      blocks.push({ type: "section", text: { type: "mrkdwn", text: chunk } });
+    }
   }
-  let buttonIndex = options.buttonIndexOffset ?? 0;
-  let selectIndex = options.selectIndexOffset ?? 0;
+  const controlIndices = {
+    buttons: options.buttonIndexOffset ?? 0,
+    select: options.selectIndexOffset ?? 0,
+  };
+  let tableIndex = 0;
+  let dataVisualizationCount = options.dataVisualizationCountOffset ?? 0;
   for (const block of presentation.blocks) {
     if (block.type === "text" || block.type === "context") {
       const text = block.text.trim();
       if (!text) {
         continue;
       }
-      if (block.type === "context") {
-        blocks.push({
-          type: "context",
-          elements: [{ type: "mrkdwn", text: truncateSlackText(text, SLACK_SECTION_TEXT_MAX) }],
-        });
-      } else {
-        blocks.push({
-          type: "section",
-          text: { type: "mrkdwn", text: truncateSlackText(text, SLACK_SECTION_TEXT_MAX) },
-        });
+      for (const chunk of chunkSlackMrkdwnText(text, SLACK_SECTION_TEXT_MAX)) {
+        blocks.push(
+          block.type === "context"
+            ? { type: "context", elements: [{ type: "mrkdwn", text: chunk, verbatim: true }] }
+            : { type: "section", text: { type: "mrkdwn", text: chunk } },
+        );
       }
       continue;
     }
@@ -279,143 +270,151 @@ export function buildSlackPresentationBlocks(
       blocks.push({ type: "divider" });
       continue;
     }
-    if (block.type === "buttons") {
-      const rendered = buildSlackPresentationButtonBlock(block, buttonIndex + 1);
-      if (rendered) {
-        buttonIndex += 1;
-        blocks.push(rendered);
+    if (block.type === "buttons" || block.type === "select") {
+      const index = controlIndices[block.type] + 1;
+      let elements: ActionsBlock["elements"];
+      if (block.type === "buttons") {
+        let complete = true;
+        const buttons = block.buttons.flatMap((button, choiceIndex) => {
+          const questionOptionIndices = options.questionOptionIndices;
+          let target: SlackActionTarget | undefined;
+          if (button.action !== undefined) {
+            const action = resolveMessagePresentationButtonAction(button);
+            target = action ? resolveSlackActionTarget(action, questionOptionIndices) : undefined;
+          } else {
+            const legacyUrl = normalizeOptionalString(
+              button.url ?? button.webApp?.url ?? button.web_app?.url,
+            );
+            if (legacyUrl && legacyUrl.length <= SLACK_BUTTON_URL_MAX) {
+              target = { kind: "link", url: legacyUrl };
+            } else {
+              const legacyValue = normalizeOptionalString(button.value);
+              target = legacyValue
+                ? { kind: "reply", value: legacyValue }
+                : legacyUrl
+                  ? { kind: "link", url: legacyUrl }
+                  : undefined;
+            }
+          }
+          if (
+            !target ||
+            (target.kind === "link"
+              ? target.url.length > SLACK_BUTTON_URL_MAX
+              : target.value.length > SLACK_BUTTON_VALUE_MAX)
+          ) {
+            if (requireComplete && !isSlackTextFallbackButton(button)) {
+              complete = false;
+            }
+            return [];
+          }
+          if (button.label.length > SLACK_ACTION_LABEL_MAX) {
+            complete = false;
+          }
+          const style =
+            button.style === "success"
+              ? "primary"
+              : button.style === "primary" || button.style === "danger"
+                ? button.style
+                : undefined;
+          return [
+            {
+              type: "button" as const,
+              action_id: `${SLACK_BUTTON_ACTION_IDS[target.kind]}:${index}:${choiceIndex + 1}`,
+              text: buildSlackPlainText(button.label, SLACK_ACTION_LABEL_MAX),
+              ...(target.kind === "link" ? { url: target.url } : { value: target.value }),
+              ...(style ? { style } : {}),
+            },
+          ];
+        });
+        if (requireComplete && (!complete || buttons.length > SLACK_ACTION_BLOCK_ELEMENTS_MAX)) {
+          return undefined;
+        }
+        elements = buttons.slice(0, SLACK_ACTION_BLOCK_ELEMENTS_MAX);
+      } else {
+        const placeholder = normalizeOptionalString(block.placeholder) ?? "Choose an option";
+        const candidates = block.options.map((option) => {
+          if (option.action !== undefined) {
+            const action = resolveMessagePresentationOptionAction(option);
+            const target = action ? resolveSlackActionTarget(action) : undefined;
+            return target && target.kind !== "link" && target.kind !== "question"
+              ? { label: option.label, ...target }
+              : undefined;
+          }
+          const value = normalizeOptionalString(option.value);
+          return value ? { label: option.label, kind: "reply" as const, value } : undefined;
+        });
+        if (
+          requireComplete &&
+          (placeholder.length > SLACK_ACTION_LABEL_MAX ||
+            block.options.length > SLACK_STATIC_SELECT_OPTIONS_MAX ||
+            (block.placeholder && block.placeholder.length > SLACK_ACTION_LABEL_MAX) ||
+            !candidates.every(
+              (option) =>
+                option &&
+                option.label.length <= SLACK_ACTION_LABEL_MAX &&
+                option.value.length <= SLACK_OPTION_VALUE_MAX,
+            ) ||
+            new Set(candidates.map((option) => option?.kind)).size !== 1)
+        ) {
+          return undefined;
+        }
+        const selectOptions = candidates
+          .flatMap((option) =>
+            option && option.value.length <= SLACK_OPTION_VALUE_MAX ? [option] : [],
+          )
+          .slice(0, SLACK_STATIC_SELECT_OPTIONS_MAX);
+        const optionKinds = new Set(selectOptions.map((option) => option.kind));
+        elements =
+          selectOptions.length > 0 && optionKinds.size === 1
+            ? [
+                {
+                  type: "static_select",
+                  action_id: `${SLACK_SELECT_ACTION_IDS[selectOptions[0]!.kind]}:${index}`,
+                  placeholder: buildSlackPlainText(placeholder, SLACK_ACTION_LABEL_MAX),
+                  options: selectOptions.map((option) => ({
+                    text: buildSlackPlainText(option.label, SLACK_ACTION_LABEL_MAX),
+                    value: option.value,
+                  })),
+                },
+              ]
+            : [];
+      }
+      if (elements.length > 0) {
+        controlIndices[block.type] = index;
+        blocks.push({
+          type: "actions",
+          block_id: `openclaw_reply_${block.type}_${index}`,
+          elements,
+        });
       }
       continue;
     }
-    if (block.type === "select") {
-      const rendered = buildSlackPresentationSelectBlock(block, selectIndex + 1);
+    if (block.type === "chart") {
+      const rendered =
+        dataVisualizationCount < SLACK_DATA_VISUALIZATION_BLOCKS_MAX
+          ? buildSlackDataVisualizationBlock(block)
+          : undefined;
       if (rendered) {
-        selectIndex += 1;
+        dataVisualizationCount += 1;
         blocks.push(rendered);
+      } else if (requireComplete) {
+        return undefined;
+      } else {
+        const fallback = renderSlackMessagePresentationChartFallbackText(block);
+        blocks.push(
+          ...chunkTextForOutbound(fallback, SLACK_SECTION_TEXT_MAX).map((text): SlackBlock => ({
+            type: "context",
+            elements: [{ type: "mrkdwn", text, verbatim: true }],
+          })),
+        );
+      }
+      continue;
+    }
+    if (block.type === "table") {
+      if (tables) {
+        blocks.push(tables[tableIndex++]!);
       }
     }
   }
   return blocks;
-}
-
-function buildSlackPresentationButtonBlock(
-  block: MessagePresentationButtonsBlock,
-  buttonIndex: number,
-): SlackBlock | undefined {
-  const elements = block.buttons
-    .flatMap((button, choiceIndex) => {
-      const target = resolveSlackPresentationButtonTarget(button);
-      if (!target) {
-        return [];
-      }
-      const style = resolveSlackButtonStyle(button.style);
-      return [
-        {
-          type: "button" as const,
-          // Slack emits block_actions even for URL buttons; link-only actions must be ignored.
-          action_id: target.url
-            ? buildSlackReplyLinkActionId(buttonIndex, choiceIndex)
-            : buildSlackReplyButtonActionId(buttonIndex, choiceIndex),
-          text: {
-            type: "plain_text" as const,
-            text: truncateSlackText(button.label, SLACK_ACTION_LABEL_MAX),
-            emoji: true,
-          },
-          ...target,
-          ...(style ? { style } : {}),
-        },
-      ];
-    })
-    .slice(0, SLACK_ACTION_BLOCK_ELEMENTS_MAX);
-  return elements.length > 0
-    ? {
-        type: "actions",
-        block_id: `openclaw_reply_buttons_${buttonIndex}`,
-        elements,
-      }
-    : undefined;
-}
-
-function resolveSlackPresentationButtonTarget(
-  button: MessagePresentationButtonsBlock["buttons"][number],
-): { value?: string; url?: string } | undefined {
-  const callbackData = resolveSlackControlValue(button);
-  const value =
-    callbackData && isWithinSlackLimit(callbackData, SLACK_BUTTON_VALUE_MAX)
-      ? callbackData
-      : undefined;
-  const rawUrl = button.url ?? button.webApp?.url ?? button.web_app?.url;
-  const url = rawUrl && isWithinSlackLimit(rawUrl, SLACK_BUTTON_URL_MAX) ? rawUrl : undefined;
-  return url ? { url } : value ? { value } : undefined;
-}
-
-/** True when native Slack rendering preserves every portable control. */
-export function canRenderSlackPresentation(presentation: MessagePresentation): boolean {
-  if (presentation.title && !isWithinSlackLimit(presentation.title.trim(), SLACK_HEADER_TEXT_MAX)) {
-    return false;
-  }
-  return presentation.blocks.every((block) => {
-    if (block.type === "text" || block.type === "context") {
-      return isWithinSlackLimit(block.text.trim(), SLACK_SECTION_TEXT_MAX);
-    }
-    if (block.type === "buttons") {
-      return (
-        block.buttons.length <= SLACK_ACTION_BLOCK_ELEMENTS_MAX &&
-        block.buttons.every((button) => resolveSlackPresentationButtonTarget(button) !== undefined)
-      );
-    }
-    if (block.type === "select") {
-      return (
-        block.options.length <= SLACK_STATIC_SELECT_OPTIONS_MAX &&
-        block.options.every((option) =>
-          isRenderableSlackOption({
-            label: option.label,
-            value: resolveSlackControlValue(option),
-          }),
-        )
-      );
-    }
-    return true;
-  });
-}
-
-function buildSlackPresentationSelectBlock(
-  block: MessagePresentationSelectBlock,
-  selectIndex: number,
-): SlackBlock | undefined {
-  const options = block.options
-    .map((option) => ({
-      label: option.label,
-      value: resolveSlackControlValue(option),
-    }))
-    .filter(isRenderableSlackOption)
-    .slice(0, SLACK_STATIC_SELECT_OPTIONS_MAX);
-  return options.length > 0
-    ? {
-        type: "actions",
-        block_id: `openclaw_reply_select_${selectIndex}`,
-        elements: [
-          {
-            type: "static_select",
-            action_id: buildSlackReplySelectActionId(selectIndex),
-            placeholder: {
-              type: "plain_text",
-              text: truncateSlackText(
-                normalizeOptionalString(block.placeholder) ?? "Choose an option",
-                SLACK_ACTION_LABEL_MAX,
-              ),
-              emoji: true,
-            },
-            options: options.map((option) => ({
-              text: {
-                type: "plain_text",
-                text: truncateSlackText(option.label, SLACK_ACTION_LABEL_MAX),
-                emoji: true,
-              },
-              value: option.value,
-            })),
-          },
-        ],
-      }
-    : undefined;
 }

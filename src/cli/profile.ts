@@ -1,28 +1,36 @@
-// Root --profile/--dev parsing and environment projection for profile-specific state.
 import os from "node:os";
 import path from "node:path";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalString,
-} from "@openclaw/normalization-core/string-coerce";
-import { resolveRequiredHomeDir } from "../infra/home-dir.js";
-import { resolveCliArgvInvocation } from "./argv-invocation.js";
-import { isValidProfileName } from "./profile-utils.js";
+  GATEWAY_SERVICE_SELECTOR_ENV_KEYS,
+  isGatewayServiceEnv,
+  resolveGatewayLaunchAgentLabel,
+  resolveGatewaySystemdServiceName,
+  resolveGatewayWindowsTaskName,
+} from "../daemon/constants.js";
+import { getCommandPositionalsWithRootOptions } from "../infra/cli-root-options.js";
+import { resolveHomeRelativePath } from "../infra/home-dir.js";
+import { splitBrowserPairCodeProfile } from "../shared/browser-pair.js";
+import { getCommandPathWithRootOptions, getPrimaryCommand } from "./argv.js";
+import { parseCliContainerArgs } from "./container-target.js";
+import {
+  isValidProfileName,
+  resolveProfileGatewayPort,
+  resolveProfileStateDir,
+} from "./profile-utils.js";
 import { scanCliRootOptions } from "./root-option-scan.js";
 import { takeCliRootOptionValue } from "./root-option-value.js";
 
-type CliProfileParseResult =
-  | { ok: true; profile: string | null; argv: string[] }
-  | { ok: false; error: string };
-
-export function parseCliProfileArgs(argv: string[]): CliProfileParseResult {
-  // Root profile flags are stripped before Commander sees argv, except command-local cases.
+export function parseCliProfileArgs(
+  argv: string[],
+  containerTarget?: string | null,
+): { ok: true; profile: string | null; argv: string[] } | { ok: false; error: string } {
   let profile: string | null = null;
   let sawDev = false;
 
   const scanned = scanCliRootOptions(argv, ({ arg, args, index, out }) => {
     if (arg === "--dev") {
-      if (resolveCliArgvInvocation(out).primary === "gateway") {
+      if (getPrimaryCommand(out) === "gateway") {
         out.push(arg);
         return { kind: "handled" };
       }
@@ -37,10 +45,10 @@ export function parseCliProfileArgs(argv: string[]): CliProfileParseResult {
     if (arg === "--profile" || arg.startsWith("--profile=")) {
       const next = args[index + 1];
       const { value, consumedNext } = takeCliRootOptionValue(arg, next);
-      const [primary, secondary] = resolveCliArgvInvocation(out).commandPath;
+      const [primary, secondary] = getCommandPathWithRootOptions(out, 2);
       if (primary === "qa" && secondary === "matrix") {
         out.push(arg);
-        if (consumedNext) {
+        if (consumedNext && next !== undefined) {
           out.push(next);
         }
         return { kind: "handled", consumedNext };
@@ -66,45 +74,122 @@ export function parseCliProfileArgs(argv: string[]): CliProfileParseResult {
   if (!scanned.ok) {
     return scanned;
   }
-
-  return { ok: true, profile, argv: scanned.argv };
+  const parsedContainer = containerTarget === undefined ? parseCliContainerArgs(argv) : null;
+  const container =
+    containerTarget ??
+    (parsedContainer?.ok ? parsedContainer.container : null) ??
+    normalizeOptionalString(process.env.OPENCLAW_CONTAINER);
+  return container
+    ? { ok: true, profile, argv: scanned.argv }
+    : selectPairCodeProfile(scanned.argv, profile);
 }
 
-function resolveProfileStateDir(
-  profile: string,
-  env: Record<string, string | undefined>,
-  homedir: () => string,
-): string {
-  const suffix = normalizeLowercaseStringOrEmpty(profile) === "default" ? "" : `-${profile}`;
-  return path.join(resolveRequiredHomeDir(env as NodeJS.ProcessEnv, homedir), `.openclaw${suffix}`);
+function selectPairCodeProfile(
+  argv: string[],
+  profile: string | null,
+): { ok: true; profile: string | null; argv: string[] } | { ok: false; error: string } {
+  const [pairCode] =
+    getCommandPositionalsWithRootOptions(argv, {
+      commandPath: ["pair"],
+      booleanFlags: ["--yes", "--json", "--expect-final"],
+      valueFlags: ["--url", "--port", "--token", "--password", "--timeout"],
+      maxPositionals: 1,
+      mode: "command-path",
+    }) ?? [];
+  const codeProfile = pairCode ? splitBrowserPairCodeProfile(pairCode).profile : null;
+  if (codeProfile === null) {
+    return { ok: true, profile, argv };
+  }
+  if (!isValidProfileName(codeProfile)) {
+    return {
+      ok: false,
+      error: `The pairing code names an invalid profile "${codeProfile}". Copy the code shown in the browser again.`,
+    };
+  }
+  if (profile && profile !== codeProfile) {
+    return {
+      ok: false,
+      error: `This pairing code is for profile "${codeProfile}", but profile "${profile}" was selected. Drop --profile or use the matching one.`,
+    };
+  }
+  return { ok: true, profile: codeProfile, argv };
 }
 
 export function applyCliProfileEnv(params: {
   profile: string;
-  env?: Record<string, string | undefined>;
+  env?: NodeJS.ProcessEnv;
   homedir?: () => string;
 }) {
-  const env = params.env ?? (process.env as Record<string, string | undefined>);
+  const env = params.env ?? process.env;
   const homedir = params.homedir ?? os.homedir;
   const profile = params.profile.trim();
   if (!profile) {
     return;
   }
 
-  // Convenience only: fill defaults, never override explicit env values.
+  const inheritedProfile = normalizeOptionalString(env.OPENCLAW_PROFILE) ?? "default";
+  const existingStateDir = normalizeOptionalString(env.OPENCLAW_STATE_DIR);
+  const existingConfigPath = normalizeOptionalString(env.OPENCLAW_CONFIG_PATH);
+  const inheritedProfileStateDir = resolveProfileStateDir(inheritedProfile, env, homedir);
+  const selectedProfileStateDir = resolveProfileStateDir(profile, env, homedir);
+  const switchesInheritedProfile = inheritedProfileStateDir !== selectedProfileStateDir;
+  const inheritedSystemdServiceName = resolveGatewaySystemdServiceName(inheritedProfile);
+  const inheritedServiceSelectors = {
+    OPENCLAW_LAUNCHD_LABEL: [resolveGatewayLaunchAgentLabel(inheritedProfile)],
+    OPENCLAW_SYSTEMD_UNIT: [inheritedSystemdServiceName, `${inheritedSystemdServiceName}.service`],
+    OPENCLAW_WINDOWS_TASK_NAME: [resolveGatewayWindowsTaskName(inheritedProfile)],
+  };
+  const switchesInheritedProfileState = Boolean(
+    existingStateDir &&
+    switchesInheritedProfile &&
+    resolveHomeRelativePath(existingStateDir, {
+      env,
+      homedir,
+    }) === inheritedProfileStateDir,
+  );
+  const replacesInheritedProfileConfig = Boolean(
+    switchesInheritedProfile &&
+    (!existingStateDir || switchesInheritedProfileState) &&
+    existingConfigPath &&
+    resolveHomeRelativePath(existingConfigPath, {
+      env,
+      homedir,
+    }) === path.join(inheritedProfileStateDir, "openclaw.json"),
+  );
+  const inheritedManagedServiceSelectors =
+    isGatewayServiceEnv(env) && switchesInheritedProfileState && replacesInheritedProfileConfig;
+
+  if (inheritedManagedServiceSelectors) {
+    for (const key of GATEWAY_SERVICE_SELECTOR_ENV_KEYS) {
+      delete env[key];
+    }
+  }
+
   env.OPENCLAW_PROFILE = profile;
 
-  const existingStateDir = normalizeOptionalString(env.OPENCLAW_STATE_DIR);
-  const stateDir = existingStateDir || resolveProfileStateDir(profile, env, homedir);
-  if (!existingStateDir) {
+  const stateDir =
+    existingStateDir && !switchesInheritedProfileState ? existingStateDir : selectedProfileStateDir;
+  if (!existingStateDir || switchesInheritedProfileState) {
     env.OPENCLAW_STATE_DIR = stateDir;
   }
 
-  if (!normalizeOptionalString(env.OPENCLAW_CONFIG_PATH)) {
+  if (
+    !inheritedManagedServiceSelectors &&
+    (!existingConfigPath || replacesInheritedProfileConfig)
+  ) {
     env.OPENCLAW_CONFIG_PATH = path.join(stateDir, "openclaw.json");
   }
 
+  if (switchesInheritedProfile && !inheritedManagedServiceSelectors) {
+    for (const [key, inheritedValues] of Object.entries(inheritedServiceSelectors)) {
+      const activeValue = normalizeOptionalString(env[key]);
+      if (activeValue && inheritedValues.includes(activeValue)) {
+        delete env[key];
+      }
+    }
+  }
+
   if (profile === "dev" && !env.OPENCLAW_GATEWAY_PORT?.trim()) {
-    env.OPENCLAW_GATEWAY_PORT = "19001";
+    env.OPENCLAW_GATEWAY_PORT = String(resolveProfileGatewayPort(profile));
   }
 }

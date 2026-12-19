@@ -1,13 +1,18 @@
-// Synology Chat tests cover client plugin behavior.
 import { EventEmitter } from "node:events";
 import type { ClientRequest, IncomingMessage, RequestOptions } from "node:http";
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
+import { PassThrough } from "node:stream";
+import { expectDefined } from "@openclaw/normalization-core";
+import { coerceErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import * as fetchRuntime from "openclaw/plugin-sdk/fetch-runtime";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { synologyChatPlugin as plugin } from "./channel.js";
+import {
+  resolveLegacyWebhookNameToChatUserId as lookupUser,
+  sendHostedFileUrl,
+  sendMessage,
+} from "./client.js";
+import type { SynologyHostedMediaUrl } from "./outbound-media.js";
 
-const ssrfMocks = {
-  resolvePinnedHostnameWithPolicy: vi.fn(),
-};
-
-// Mock http and https modules before importing the client
 vi.mock("node:https", async () => {
   const actual = await vi.importActual<typeof import("node:https")>("node:https");
   const httpsRequest = vi.fn();
@@ -16,28 +21,17 @@ vi.mock("node:https", async () => {
   return { ...actual, default: httpsModule, request: httpsRequest, get: httpsGet };
 });
 
-vi.mock("node:http", async () => {
-  const actual = await vi.importActual<typeof import("node:http")>("node:http");
-  const httpRequest = vi.fn();
-  const httpGet = vi.fn();
-  const httpModule = { ...actual, request: httpRequest, get: httpGet };
-  return { ...actual, default: httpModule, request: httpRequest, get: httpGet };
-});
-
 vi.mock("openclaw/plugin-sdk/ssrf-runtime", () => ({
-  formatErrorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
-  resolvePinnedHostnameWithPolicy: ssrfMocks.resolvePinnedHostnameWithPolicy,
+  formatErrorMessage: coerceErrorMessage,
 }));
 
 const https = await import("node:https");
+const post = vi.mocked(https.request);
+const get = vi.mocked(https.get);
 let fakeNowMs = 1_700_000_000_000;
-let sendMessage: typeof import("./client.js").sendMessage;
-let sendFileUrl: typeof import("./client.js").sendFileUrl;
-let fetchChatUsers: typeof import("./client.js").fetchChatUsers;
-let resolveLegacyWebhookNameToChatUserId: typeof import("./client.js").resolveLegacyWebhookNameToChatUserId;
 
 type RequestCallback = (res: IncomingMessage) => void;
-type MockRequestHandler = (
+type RequestHandler = (
   url: string | URL,
   options: RequestOptions,
   callback?: RequestCallback,
@@ -47,35 +41,31 @@ type MockHttpCall = [
   RequestOptions & { rejectUnauthorized?: boolean },
   RequestCallback?,
 ];
+type ResponseStream = IncomingMessage & PassThrough;
 
-function firstHttpsRequestCall(label = "Synology Chat HTTPS request"): MockHttpCall {
-  const call = vi.mocked(https.request).mock.calls[0];
-  if (!call) {
-    throw new Error(`expected ${label}`);
+function requestCall(): MockHttpCall {
+  return expectDefined(post.mock.calls[0], "Synology HTTPS request") as MockHttpCall;
+}
+
+function payload(): unknown {
+  const req = expectDefined(post.mock.results[0]?.value, "Synology Chat webhook request");
+  const body = vi.mocked(req.write).mock.calls[0]?.[0];
+  if (typeof body !== "string") {
+    throw new Error("expected Synology Chat webhook body");
   }
-  return call as MockHttpCall;
+  return JSON.parse(decodeURIComponent(body.replace(/^payload=/, "")));
 }
 
-function firstHttpsGetCall(label = "Synology Chat HTTPS get"): MockHttpCall {
-  const call = vi.mocked(https.get).mock.calls[0];
-  if (!call) {
-    throw new Error(`expected ${label}`);
-  }
-  return call as MockHttpCall;
+function response(statusCode: number): ResponseStream {
+  return Object.assign(new PassThrough(), { statusCode }) as ResponseStream;
 }
 
-function createMockResponseEmitter(statusCode: number): IncomingMessage {
-  const res = new EventEmitter() as Partial<IncomingMessage>;
-  res.statusCode = statusCode;
-  return res as unknown as IncomingMessage;
-}
-
-function createMockRequestEmitter(): ClientRequest {
-  const req = new EventEmitter() as Partial<ClientRequest>;
-  req.write = vi.fn() as ClientRequest["write"];
-  req.end = vi.fn() as ClientRequest["end"];
-  req.destroy = vi.fn() as ClientRequest["destroy"];
-  return req as unknown as ClientRequest;
+function request(): ClientRequest {
+  return Object.assign(new EventEmitter(), {
+    write: vi.fn(),
+    end: vi.fn(),
+    destroy: vi.fn(),
+  }) as unknown as ClientRequest;
 }
 
 async function settleTimers<T>(promise: Promise<T>): Promise<T> {
@@ -84,231 +74,285 @@ async function settleTimers<T>(promise: Promise<T>): Promise<T> {
   return promise;
 }
 
-function mockResponse(statusCode: number, body: string) {
-  const httpsRequest = vi.mocked(https.request);
-  httpsRequest.mockImplementation(((...args) => {
-    const callback = args[2];
-    const res = createMockResponseEmitter(statusCode);
+function responseHandler(statusCode: number, chunks: Array<string | Buffer>): RequestHandler {
+  return (_url, _options, callback) => {
+    const res = response(statusCode);
     process.nextTick(() => {
       callback?.(res);
-      res.emit("data", Buffer.from(body));
-      res.emit("end");
+      for (const chunk of chunks) {
+        res.write(chunk);
+      }
+      res.end();
     });
-    return createMockRequestEmitter();
-  }) as MockRequestHandler);
+    return request();
+  };
 }
 
-function mockSuccessResponse() {
+function mockResponse(statusCode: number, body: string) {
+  post.mockImplementation(responseHandler(statusCode, [body]));
+}
+
+function requestError(error: Error): RequestHandler {
+  return () => {
+    const req = request();
+    process.nextTick(() => req.emit("error", error));
+    return req;
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.useFakeTimers();
+  fakeNowMs += 10 * 60 * 1000;
+  vi.setSystemTime(fakeNowMs);
   mockResponse(200, '{"success":true}');
-}
+});
+afterEach(() => vi.useRealTimers());
 
-function mockFailureResponse(statusCode = 500) {
-  mockResponse(statusCode, "error");
-}
+const hostedCapabilityUrl =
+  "https://gateway.example.com/webhook?__openclaw_synology_media_token_a=t" as SynologyHostedMediaUrl;
 
-function installFakeTimerHarness() {
-  beforeAll(async () => {
-    ({ sendMessage, sendFileUrl, fetchChatUsers, resolveLegacyWebhookNameToChatUserId } =
-      await import("./client.js"));
-  });
+const webhookUrl = "https://nas.example.com/incoming";
+const sendText = (text = "Hello", userId?: string) =>
+  settleTimers(sendMessage(webhookUrl, text, userId));
+const sendFile = () => settleTimers(sendHostedFileUrl(webhookUrl, hostedCapabilityUrl));
 
+describe("Synology outbound channel boundary", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
-    vi.useFakeTimers();
-    fakeNowMs += 10_000;
-    vi.setSystemTime(fakeNowMs);
-    ssrfMocks.resolvePinnedHostnameWithPolicy.mockResolvedValue({
-      hostname: "example.com",
-      addresses: ["93.184.216.34"],
-    });
+    vi.stubEnv("SYNOLOGY_CHAT_TOKEN", "");
+    vi.stubEnv("SYNOLOGY_CHAT_INCOMING_URL", "");
+  });
+  afterEach(() => vi.unstubAllEnvs());
+  const channel = {
+    token: "default-token",
+    incomingUrl: webhookUrl,
+    webhookUrl: "",
+    accounts: {
+      beta: {
+        token: "beta-token",
+        incomingUrl: "https://nas-beta/incoming",
+        allowInsecureSsl: true,
+      },
+    },
+  };
+  const cfg = { channels: { "synology-chat": channel } };
+  const sendFromBeta = () =>
+    plugin.outbound.sendText({ cfg, to: "42", text: "Hello", accountId: "beta" });
+
+  it("sends through the selected account", async () => {
+    await settleTimers(sendFromBeta());
+    expect(requestCall()[0]).toBe("https://nas-beta/incoming");
+    expect(requestCall()[1].rejectUnauthorized).toBe(false);
+    expect(payload()).toMatchObject({ text: "Hello" });
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
+  it("reports when the selected account's send fails", async () => {
+    mockResponse(403, '{"success":false}');
+    await settleTimers(
+      expect(sendFromBeta()).rejects.toThrow("Failed to send message to Synology Chat"),
+    );
   });
-}
 
-const tlsVerificationDefaultCases = [
-  {
-    name: "sendMessage",
-    invoke: () => sendMessage("https://nas.example.com/incoming", "Hello"),
-  },
-  {
-    name: "sendFileUrl",
-    invoke: () => sendFileUrl("https://nas.example.com/incoming", "https://example.com/file.png"),
-  },
-];
+  it("rejects a send without a configured incoming URL", async () => {
+    await expect(
+      plugin.outbound.sendText({
+        cfg: { channels: { "synology-chat": { accounts: { beta: { token: "beta-token" } } } } },
+        to: "42",
+        text: "Hello",
+        accountId: "beta",
+      }),
+    ).rejects.toThrow("incoming URL not configured");
+    expect(https.request).not.toHaveBeenCalled();
+  });
+
+  it("formats links without rewriting code, escaped, or malformed links", async () => {
+    expect(plugin.agentPrompt.messageToolHints()).toContain(
+      "**Links**: Use `<URL|display text>` to create clickable links.",
+    );
+    const malformedLink = `[${"\\".repeat(32)}`;
+    const text = `**Read** [the docs](https://example.com/a_(b)) [titled](https://example.com "Documentation") \`[literal](https://example.com)\` \\[escaped](https://example.com) [x > y](https://example.com) [bad](<https://example.com) [bad title](https://example.com "oops') ![logo](https://example.com/logo.png) ${malformedLink}`;
+    const expected = `**Read** <https://example.com/a_(b)|the docs> <https://example.com|titled> \`[literal](https://example.com)\` \\[escaped](https://example.com) [x > y](https://example.com) [bad](<https://example.com) [bad title](https://example.com "oops') ![logo](https://example.com/logo.png) ${malformedLink}`;
+    await settleTimers(
+      plugin.outbound.sendText({
+        cfg: { channels: { "synology-chat": { ...channel, allowInsecureSsl: true } } },
+        text,
+        to: "user1",
+      }),
+    );
+    expect(requestCall()[1].rejectUnauthorized).toBe(false);
+    expect(payload()).toEqual({ text: expected });
+  });
+});
 
 describe("Synology Chat TLS verification defaults", () => {
-  installFakeTimerHarness();
-
-  it.each(tlsVerificationDefaultCases)("$name verifies TLS by default", async ({ invoke }) => {
-    mockSuccessResponse();
-    await settleTimers(invoke());
-    const firstCall = firstHttpsRequestCall();
-    expect(firstCall[1]?.rejectUnauthorized).toBe(true);
+  it.each([
+    { name: "sendMessage", refused: false },
+    { name: "sendMessage", refused: true },
+    { name: "sendHostedFileUrl", refused: false },
+    { name: "sendHostedFileUrl", refused: true },
+  ])("prepares $name webhook POST before handoff (refused=$refused)", async ({ name, refused }) => {
+    const preparing = Promise.withResolvers<void>();
+    const prepared = Promise.withResolvers<void>();
+    const refusal = new Error("Synology message authority ended");
+    const authority = fetchRuntime.captureEffectAuthority();
+    const capture = vi.spyOn(fetchRuntime, "captureEffectAuthority").mockReturnValue({
+      ...authority,
+      async initiate(effect) {
+        preparing.resolve();
+        await prepared.promise;
+        if (refused) {
+          throw refusal;
+        }
+        return authority.initiate(effect);
+      },
+    });
+    const sending =
+      name === "sendMessage"
+        ? sendMessage(webhookUrl, "Hello")
+        : sendHostedFileUrl(webhookUrl, hostedCapabilityUrl);
+    try {
+      await Promise.race([
+        preparing.promise,
+        sending.then(() => {
+          throw new Error("webhook POST bypassed preparation");
+        }),
+      ]);
+      expect(https.request).not.toHaveBeenCalled();
+      prepared.resolve();
+      if (refused) {
+        await expect(sending).rejects.toBe(refusal);
+      } else {
+        expect(await sending).toEqual(
+          name === "sendMessage" ? { messageIds: [] } : { status: "accepted" },
+        );
+      }
+      expect(https.request).toHaveBeenCalledTimes(refused ? 0 : 1);
+      if (!refused) {
+        expect(requestCall()[1]?.rejectUnauthorized).toBe(true);
+      }
+    } finally {
+      prepared.resolve();
+      await sending.catch(() => {});
+      capture.mockRestore();
+    }
   });
 });
 
 describe("sendMessage", () => {
-  installFakeTimerHarness();
-
-  it("returns true on successful send", async () => {
-    mockSuccessResponse();
-    const result = await settleTimers(sendMessage("https://nas.example.com/incoming", "Hello"));
-    expect(result).toBe(true);
+  it.each([
+    ["123456", "18446744073709551615", ["18446744073709551615"]],
+    ["999999", 25769804017, []],
+    ["123456", 9007199254740992, []],
+    ["123456", 0, []],
+    ["123456", "invalid", []],
+  ] as const)("keeps only usable post IDs for recipient %s: %s", async (recipient, postId, ids) => {
+    mockResponse(
+      200,
+      JSON.stringify({
+        success: true,
+        data: { succ: { user_id_post_map: { [recipient]: postId } } },
+      }),
+    );
+    await expect(sendText("Hello", "123456")).resolves.toEqual({ messageIds: ids });
   });
 
-  it("returns false on server error after retries", async () => {
-    mockFailureResponse(500);
-    const result = await settleTimers(sendMessage("https://nas.example.com/incoming", "Hello"));
-    expect(result).toBe(false);
+  it("preserves explicit rejection when identity metadata is malformed", async () => {
+    mockResponse(200, JSON.stringify({ success: false, data: { succ: null } }));
+    await expect(sendText("Hello", "123456")).resolves.toBe(false);
   });
 
-  it("includes user_ids when userId is numeric", async () => {
-    mockSuccessResponse();
-    await settleTimers(sendMessage("https://nas.example.com/incoming", "Hello", 42));
-    expect(vi.mocked(https.request)).toHaveBeenCalled();
-    const callArgs = firstHttpsRequestCall();
-    expect(callArgs[0]).toBe("https://nas.example.com/incoming");
+  it("preserves acknowledged chunks when a later chunk is rejected", async () => {
+    for (const success of [true, true, false]) {
+      post.mockImplementationOnce(responseHandler(200, [JSON.stringify({ success })]));
+    }
+    await settleTimers(
+      expect(sendMessage(webhookUrl, "a".repeat(4001), "42")).rejects.toMatchObject({
+        code: "CHANNEL_PARTIAL_DELIVERY",
+        message: "Failed to send message to Synology Chat (rejected)",
+        deliveryResult: { visibleReplySent: true, content: "a".repeat(4000) },
+      }),
+    );
+    expect(https.request).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ["ECONNRESET", false],
+    ["ENOTFOUND", true],
+  ] as const)(
+    "retries an aggregate only if every leaf is pre-connect (%s)",
+    async (code, retries) => {
+      const error = Object.assign(
+        new AggregateError([
+          Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" }),
+          Object.assign(new Error(code), { code }),
+        ]),
+        { code: "ECONNREFUSED" },
+      );
+      post.mockImplementationOnce(
+        requestError(retries ? new TypeError("fetch failed", { cause: error }) : error),
+      );
+      expect(await sendText()).toEqual(retries ? { messageIds: [] } : false);
+      expect(post).toHaveBeenCalledTimes(retries ? 2 : 1);
+    },
+  );
+
+  it("preserves HTTP-successful webhook responses with oversized rejection envelopes", async () => {
+    mockResponse(200, JSON.stringify({ success: false, padding: "x".repeat(1 * 1024 * 1024) }));
+    const result = await sendText();
+    expect(result).toEqual({ messageIds: [] });
+    expect(post).toHaveBeenCalledTimes(1);
   });
 
   it("does not coerce partial numeric user ids into recipients", async () => {
-    mockSuccessResponse();
-    await settleTimers(sendMessage("https://nas.example.com/incoming", "Hello", "42abc"));
-
-    const request = vi.mocked(https.request).mock.results[0]?.value as ClientRequest | undefined;
-    if (!request) {
-      throw new Error("expected Synology Chat webhook request");
-    }
-    const body = vi.mocked(request["write"]).mock.calls[0]?.[0];
-    if (typeof body !== "string") {
-      throw new Error("expected Synology Chat webhook body");
-    }
-    const payload = JSON.parse(decodeURIComponent(body.replace(/^payload=/, ""))) as Record<
-      string,
-      unknown
-    >;
-    expect(payload).toEqual({ text: "Hello" });
-  });
-
-  it("accepts plus-signed numeric user ids", async () => {
-    mockSuccessResponse();
-    await settleTimers(sendMessage("https://nas.example.com/incoming", "Hello", "+042"));
-
-    const request = vi.mocked(https.request).mock.results[0]?.value as ClientRequest | undefined;
-    if (!request) {
-      throw new Error("expected Synology Chat webhook request");
-    }
-    const body = vi.mocked(request["write"]).mock.calls[0]?.[0];
-    if (typeof body !== "string") {
-      throw new Error("expected Synology Chat webhook body");
-    }
-    const payload = JSON.parse(decodeURIComponent(body.replace(/^payload=/, ""))) as Record<
-      string,
-      unknown
-    >;
-    expect(payload).toEqual({ text: "Hello", user_ids: [42] });
-  });
-
-  it("only disables TLS verification when explicitly requested", async () => {
-    mockSuccessResponse();
-    await settleTimers(sendMessage("https://nas.example.com/incoming", "Hello", undefined, true));
-    const firstCall = firstHttpsRequestCall();
-    expect(firstCall[1]?.rejectUnauthorized).toBe(false);
+    await sendText("Hello", "42abc");
+    expect(payload()).toEqual({ text: "Hello" });
   });
 });
 
-describe("sendFileUrl", () => {
-  installFakeTimerHarness();
-
-  it("returns true on success", async () => {
-    mockSuccessResponse();
-    const result = await settleTimers(
-      sendFileUrl("https://nas.example.com/incoming", "https://example.com/file.png"),
-    );
-    expect(result).toBe(true);
+describe("sendHostedFileUrl", () => {
+  it.each([
+    [new Error("connection reset"), "indeterminate"],
+    [Object.assign(new Error("host not found"), { code: "ENOTFOUND" }), "not-dispatched"],
+  ] as const)("classifies transport failure %s as %s", async (error, status) => {
+    post.mockImplementationOnce(requestError(error));
+    expect(await sendFile()).toEqual({ status });
   });
 
-  it("returns false on failure", async () => {
-    mockFailureResponse(500);
-    const result = await settleTimers(
-      sendFileUrl("https://nas.example.com/incoming", "https://example.com/file.png"),
-    );
-    expect(result).toBe(false);
-  });
-
-  it("respects the shared send interval before posting a file URL", async () => {
-    mockSuccessResponse();
-    await settleTimers(sendMessage("https://nas.example.com/incoming", "hello"));
-    vi.mocked(https.request).mockClear();
-
-    const promise = sendFileUrl("https://nas.example.com/incoming", "https://example.com/file.png");
-    await Promise.resolve();
-    expect(vi.mocked(https.request)).not.toHaveBeenCalled();
-
-    await vi.advanceTimersByTimeAsync(499);
-    expect(vi.mocked(https.request)).not.toHaveBeenCalled();
-
-    await vi.advanceTimersByTimeAsync(1);
-    await promise;
-    expect(vi.mocked(https.request)).toHaveBeenCalledTimes(1);
-  });
-
-  it("rejects malformed file URLs before making a request", async () => {
-    const result = await settleTimers(sendFileUrl("https://nas.example.com/incoming", "not-a-url"));
-    expect(result).toBe(false);
-    expect(ssrfMocks.resolvePinnedHostnameWithPolicy).not.toHaveBeenCalled();
-    expect(vi.mocked(https.request)).not.toHaveBeenCalled();
-  });
-
-  it("rejects non-http file URLs before making a request", async () => {
-    const result = await settleTimers(
-      sendFileUrl("https://nas.example.com/incoming", "file:///tmp/secret.txt"),
-    );
-    expect(result).toBe(false);
-    expect(ssrfMocks.resolvePinnedHostnameWithPolicy).not.toHaveBeenCalled();
-    expect(vi.mocked(https.request)).not.toHaveBeenCalled();
-  });
-
-  it("rejects SSRF-blocked hosts before making a request", async () => {
-    ssrfMocks.resolvePinnedHostnameWithPolicy.mockRejectedValueOnce(
-      new Error("Blocked private network target"),
-    );
-    const result = await settleTimers(
-      sendFileUrl("https://nas.example.com/incoming", "http://169.254.169.254/latest/meta-data"),
-    );
-    expect(result).toBe(false);
-    expect(ssrfMocks.resolvePinnedHostnameWithPolicy).toHaveBeenCalledWith("169.254.169.254");
-    expect(vi.mocked(https.request)).not.toHaveBeenCalled();
-  });
-});
-
-// Helper to mock the user_list API response for fetchChatUsers / resolveLegacyWebhookNameToChatUserId
-function mockUserListResponse(users: Array<Record<string, unknown>>) {
-  mockUserListResponseImpl(users, false);
-}
-
-function mockUserListResponseOnce(users: Array<Record<string, unknown>>) {
-  mockUserListResponseImpl(users, true);
-}
-
-function mockUserListResponseImpl(users: Array<Record<string, unknown>>, once: boolean) {
-  const httpsGet = vi.mocked(https.get);
-  const impl: MockRequestHandler = (_url, _opts, callback) => {
-    const res = createMockResponseEmitter(200);
-    process.nextTick(() => {
-      callback?.(res);
-      res.emit("data", Buffer.from(JSON.stringify({ success: true, data: { users } })));
-      res.emit("end");
+  it("returns not-dispatched when request construction fails synchronously", async () => {
+    post.mockImplementationOnce(() => {
+      throw new Error("request construction failed");
     });
-    return createMockRequestEmitter();
-  };
-  if (once) {
-    httpsGet.mockImplementationOnce(impl);
-    return;
-  }
-  httpsGet.mockImplementation(impl);
+    const result = await sendFile();
+    expect(result).toEqual({ status: "not-dispatched" });
+  });
+
+  it("paces text and files together while keeping endpoints independent", async () => {
+    const accountA = "https://nas.example.com/incoming?token=account-a";
+    const accountB = "https://nas.example.com/incoming?token=account-b";
+    const requestedUrls = () =>
+      post.mock.calls.map(([url]) => (url instanceof URL ? url.href : url));
+    const sends = [
+      sendMessage(accountA, "a1"),
+      sendHostedFileUrl(accountA, hostedCapabilityUrl),
+      sendMessage(accountA, "a3"),
+      sendMessage(accountB, "b1"),
+    ];
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requestedUrls()).toEqual([accountA, accountB]);
+    await vi.advanceTimersByTimeAsync(498);
+    expect(requestedUrls()).toEqual([accountA, accountB]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requestedUrls()).toEqual([accountA, accountB, accountA]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(requestedUrls()).toEqual([accountA, accountB, accountA, accountA]);
+    await Promise.all(sends);
+  });
+});
+
+function mockUsers(users: Array<Record<string, unknown>>) {
+  get.mockImplementationOnce(
+    responseHandler(200, [JSON.stringify({ success: true, data: { users } })]),
+  );
 }
 
 describe("resolveLegacyWebhookNameToChatUserId", () => {
@@ -317,129 +361,62 @@ describe("resolveLegacyWebhookNameToChatUserId", () => {
   const baseUrl2 =
     "https://nas2.example.com/webapi/entry.cgi?api=SYNO.Chat.External&method=chatbot&version=2&token=%22test-2%22";
 
-  beforeAll(async () => {
-    ({ resolveLegacyWebhookNameToChatUserId } = await import("./client.js"));
+  const lookup = (name: string, incomingUrl = baseUrl) =>
+    lookupUser({ incomingUrl, mutableWebhookUsername: name });
+
+  it("preserves UTF-8 when user_list splits a nickname across response chunks", async () => {
+    const nickname = "猫";
+    const responseBody = Buffer.from(
+      JSON.stringify({
+        success: true,
+        data: { users: [{ user_id: 4, username: "jmn67", nickname }] },
+      }),
+      "utf8",
+    );
+    const nicknameOffset = responseBody.indexOf(Buffer.from(nickname, "utf8"));
+    const splitAt = nicknameOffset + 1;
+    get.mockImplementation(
+      responseHandler(200, [responseBody.subarray(0, splitAt), responseBody.subarray(splitAt)]),
+    );
+    expect(await lookup(nickname)).toBe(4);
   });
 
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.useFakeTimers();
-    // Advance time to invalidate any cached user list from previous tests
-    fakeNowMs += 10 * 60 * 1000;
-    vi.setSystemTime(fakeNowMs);
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("resolves user by nickname (webhook username = Chat nickname)", async () => {
-    mockUserListResponse([
+  it("filters malformed identities and resolves both nickname and username", async () => {
+    mockUsers([
+      { user_id: "bad", username: "broken", nickname: "jmn" },
       { user_id: 4, username: "jmn67", nickname: "jmn" },
       { user_id: 7, username: "she67", nickname: "sarah" },
     ]);
-    const result = await resolveLegacyWebhookNameToChatUserId({
-      incomingUrl: baseUrl,
-      mutableWebhookUsername: "jmn",
-    });
-    expect(result).toBe(4);
-  });
-
-  it("resolves user by username when nickname does not match", async () => {
-    mockUserListResponse([
-      { user_id: 4, username: "jmn67", nickname: "" },
-      { user_id: 7, username: "she67", nickname: "sarah" },
-    ]);
-    // Advance time to invalidate cache
-    fakeNowMs += 10 * 60 * 1000;
-    vi.setSystemTime(fakeNowMs);
-    const result = await resolveLegacyWebhookNameToChatUserId({
-      incomingUrl: baseUrl,
-      mutableWebhookUsername: "jmn67",
-    });
-    expect(result).toBe(4);
-  });
-
-  it("is case-insensitive", async () => {
-    mockUserListResponse([{ user_id: 4, username: "JMN67", nickname: "JMN" }]);
-    fakeNowMs += 10 * 60 * 1000;
-    vi.setSystemTime(fakeNowMs);
-    const result = await resolveLegacyWebhookNameToChatUserId({
-      incomingUrl: baseUrl,
-      mutableWebhookUsername: "jmn",
-    });
-    expect(result).toBe(4);
-  });
-
-  it("returns undefined when user is not found", async () => {
-    mockUserListResponse([{ user_id: 4, username: "jmn67", nickname: "jmn" }]);
-    fakeNowMs += 10 * 60 * 1000;
-    vi.setSystemTime(fakeNowMs);
-    const result = await resolveLegacyWebhookNameToChatUserId({
-      incomingUrl: baseUrl,
-      mutableWebhookUsername: "unknown_user",
-    });
-    expect(result).toBeUndefined();
-  });
-
-  it("uses method=user_list instead of method=chatbot in the API URL", async () => {
-    mockUserListResponse([]);
-    fakeNowMs += 10 * 60 * 1000;
-    vi.setSystemTime(fakeNowMs);
-    await resolveLegacyWebhookNameToChatUserId({
-      incomingUrl: baseUrl,
-      mutableWebhookUsername: "anyone",
-    });
-    const call = firstHttpsGetCall("Synology Chat user_list request");
-    expect(String(call[0])).toBe(baseUrl.replace("method=chatbot", "method=user_list"));
-    expect(call[1]).toEqual({ rejectUnauthorized: true });
-    expect(typeof call[2]).toBe("function");
+    expect(await lookup("jmn")).toBe(4);
+    expect(await lookup("jmn67")).toBe(4);
+    expect(await lookup("broken")).toBeUndefined();
+    expect(get).toHaveBeenCalledOnce();
   });
 
   it("keeps user cache scoped per incoming URL", async () => {
-    mockUserListResponseOnce([{ user_id: 4, username: "jmn67", nickname: "jmn" }]);
-    mockUserListResponseOnce([{ user_id: 9, username: "jmn67", nickname: "jmn" }]);
-
-    const result1 = await resolveLegacyWebhookNameToChatUserId({
-      incomingUrl: baseUrl,
-      mutableWebhookUsername: "jmn",
-    });
-    const result2 = await resolveLegacyWebhookNameToChatUserId({
-      incomingUrl: baseUrl2,
-      mutableWebhookUsername: "jmn",
-    });
-
-    expect(result1).toBe(4);
-    expect(result2).toBe(9);
-    const httpsGet = vi.mocked(https.get);
-    expect(httpsGet).toHaveBeenCalledTimes(2);
+    mockUsers([{ user_id: 4, username: "jmn67", nickname: "jmn" }]);
+    mockUsers([{ user_id: 9, username: "jmn67", nickname: "jmn" }]);
+    for (const [incomingUrl, expectedUserId] of [
+      [baseUrl, 4],
+      [baseUrl2, 9],
+      [baseUrl, 4],
+    ] as const) {
+      expect(await lookup("jmn", incomingUrl)).toBe(expectedUserId);
+    }
+    expect(https.get).toHaveBeenCalledTimes(2);
   });
 });
 
-describe("fetchChatUsers", () => {
-  installFakeTimerHarness();
-
-  it("filters malformed user entries while keeping valid ones", async () => {
-    mockUserListResponse([
-      { user_id: 4, username: "jmn67", nickname: "jmn" },
-      { user_id: "bad", username: "broken" },
-    ]);
-
-    const users = await fetchChatUsers(
-      "https://nas.example.com/webapi/entry.cgi?api=SYNO.Chat.External&method=chatbot&version=2&token=%22test%22",
-    );
-
-    expect(users).toEqual([{ user_id: 4, username: "jmn67", nickname: "jmn" }]);
-  });
-
-  it("verifies TLS by default for user_list lookups", async () => {
-    mockUserListResponse([{ user_id: 4, username: "jmn67", nickname: "jmn" }]);
-    const freshUrl =
-      "https://fresh-nas.example.com/webapi/entry.cgi?api=SYNO.Chat.External&method=chatbot&version=2&token=%22fresh%22";
-
-    await fetchChatUsers(freshUrl);
-
-    const firstCall = firstHttpsGetCall();
-    expect(firstCall[1]?.rejectUnauthorized).toBe(true);
+describe("resolveLegacyWebhookNameToChatUserId user lookup", () => {
+  it("preserves the user_list transport error warning", async () => {
+    const warn = vi.fn();
+    get.mockImplementationOnce(requestError(new Error("lookup unavailable")));
+    const userId = await lookupUser({
+      incomingUrl: "https://lookup-error-nas.example.com/webapi/entry.cgi?method=chatbot",
+      mutableWebhookUsername: "anyone",
+      log: { warn },
+    });
+    expect(userId).toBeUndefined();
+    expect(warn).toHaveBeenCalledExactlyOnceWith("fetchChatUsers: HTTP error — lookup unavailable");
   });
 });

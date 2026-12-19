@@ -1,30 +1,49 @@
-// Qa Lab plugin module implements runtime tool fixture behavior.
 import fs from "node:fs/promises";
 import path from "node:path";
-import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  asBoolean,
+  isRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { QaSuiteScenarioSkipError } from "./errors.js";
+import { resolveQaLiveTurnTimeoutMs as liveTurnTimeoutMs } from "./live-timeout.js";
+import { readQaNativeWorkspaceBehaviorId } from "./native-workspace-behavior.js";
+import {
+  qaMockRequestCursorUrl,
+  qaMockRequestsAfterUrl,
+  readQaMockRequestCursor,
+} from "./providers/shared/debug-request-cursor.js";
+import {
+  classifyToolResultFailure,
+  isHardFailureToolOutputText,
+  isWorkspaceBoundaryFailureToolOutput,
+  readTranscriptToolEvidence,
+} from "./runtime-tool-evidence.js";
 import {
   type QaRuntimeToolCoverageMetadata,
   readRuntimeToolCoverageMetadata,
 } from "./runtime-tool-metadata.js";
-import { liveTurnTimeoutMs } from "./suite-runtime-agent-common.js";
-import { readRawQaSessionStore } from "./suite-runtime-agent-session.js";
+import {
+  canonicalWorkspacePath,
+  formatCodexNativeWorkspaceDetails,
+  readOptionalUtf8,
+  runCodexNativeWorkspaceFixture,
+} from "./runtime-tool-native-workspace.js";
+import * as searchEvidence from "./runtime-tool-search-evidence.js";
+import { ensureImageGenerationConfigured } from "./suite-runtime-agent-media.js";
+import { runAgentPrompt } from "./suite-runtime-agent-process.js";
+import {
+  createSession,
+  readEffectiveTools,
+  readQaSessionTranscriptEvents,
+} from "./suite-runtime-agent-session.js";
+import { fetchJson } from "./suite-runtime-gateway.js";
 import type { QaSuiteRuntimeEnv } from "./suite-runtime-types.js";
 
-type QaRuntimeToolFixtureConfig = Record<string, unknown> & {
-  toolName?: unknown;
-  happyPrompt?: unknown;
-  failurePrompt?: unknown;
-  promptSnippet?: unknown;
-  failurePromptSnippet?: unknown;
-  happyPathOutputRequired?: unknown;
-  ensureImageGeneration?: unknown;
-  expectedAvailable?: unknown;
-  toolCoverage?: unknown;
-  knownBroken?: unknown;
-  knownHarnessGap?: unknown;
-};
+type QaRuntimeToolFixtureConfig = Record<string, unknown>;
 
 type QaRuntimeToolFixtureRequest = {
+  body?: unknown;
   allInputText?: string;
   plannedToolCallId?: string;
   plannedToolName?: string;
@@ -34,64 +53,13 @@ type QaRuntimeToolFixtureRequest = {
   toolOutputStructuredError?: unknown;
 };
 
-type QaRuntimeToolFixtureTranscriptToolCall = {
-  id?: string;
-  tool: string;
-  args: unknown;
-};
-
-type QaRuntimeToolFixtureTranscriptToolResult = {
-  id?: string;
-  tool?: string;
-  text: string;
-  failure: boolean;
-  structuredFailure: boolean;
-};
-
-type QaRuntimeToolFixtureDeps = {
-  createSession: (
-    env: Pick<QaSuiteRuntimeEnv, "gateway" | "primaryModel" | "alternateModel" | "providerMode">,
-    label: string,
-    key?: string,
-  ) => Promise<string>;
-  readEffectiveTools: (
-    env: Pick<QaSuiteRuntimeEnv, "gateway" | "primaryModel" | "alternateModel" | "providerMode">,
-    sessionKey: string,
-  ) => Promise<Set<string>>;
-  runAgentPrompt: (
-    env: Pick<QaSuiteRuntimeEnv, "gateway" | "transport">,
-    params: {
-      sessionKey: string;
-      message: string;
-      timeoutMs?: number;
-    },
-  ) => Promise<unknown>;
-  fetchJson: (url: string) => Promise<unknown>;
-  ensureImageGenerationConfigured: (env: QaSuiteRuntimeEnv) => Promise<unknown>;
-};
-
-function readString(raw: unknown, fallback = "") {
-  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : fallback;
-}
-
-function readBoolean(raw: unknown, fallback: boolean) {
-  return typeof raw === "boolean" ? raw : fallback;
-}
-
-function isKnownBroken(raw: unknown): raw is Record<string, unknown> {
-  return isRecord(raw);
-}
-
-function isKnownHarnessGap(raw: unknown): raw is Record<string, unknown> {
-  return isRecord(raw);
-}
-
-function isQaRuntimeToolFixtureRequest(raw: unknown): raw is QaRuntimeToolFixtureRequest {
-  return isRecord(raw);
-}
+const RUNTIME_PATCH_HAPPY_FILENAME = "runtime-tool-fixture-patch.txt";
+const RUNTIME_PATCH_HAPPY_CONTENTS = "runtime patch\n";
+const RUNTIME_PATCH_DENIED_FILENAME = "runtime-tool-fixture-denied.txt";
+const RUNTIME_PATCH_DENIED_CONTENTS = "runtime-tool-fixture-denied-original\n";
 
 function readQaRuntimeToolFixtureRequests(raw: unknown): QaRuntimeToolFixtureRequest[] {
-  return Array.isArray(raw) ? raw.filter(isQaRuntimeToolFixtureRequest) : [];
+  return Array.isArray(raw) ? raw.filter(isRecord) : [];
 }
 
 function formatPlannedToolArgs(rawArgs: unknown) {
@@ -103,16 +71,10 @@ function requestMatchesPrompt(request: QaRuntimeToolFixtureRequest, promptSnippe
   return (request.allInputText ?? "").includes(promptSnippet);
 }
 
-function requestHasToolOutput(request: QaRuntimeToolFixtureRequest) {
+function requestHasToolOutput(
+  request: QaRuntimeToolFixtureRequest,
+): request is QaRuntimeToolFixtureRequest & { toolOutput: string } {
   return typeof request.toolOutput === "string" && request.toolOutput.trim().length > 0;
-}
-
-function isHardFailureToolOutputText(text: string) {
-  return (
-    /\b(?:ENOENT|EACCES|EPERM)\b/u.test(text) ||
-    /(?:^|\n)\s*(?:Error|Exception|Failed):/u.test(text) ||
-    /\b(?:disabled|forbidden|no provider|no such file|permission denied|unavailable)\b/iu.test(text)
-  );
 }
 
 function requestHasHappyPathFailureToolOutput(request: QaRuntimeToolFixtureRequest) {
@@ -125,304 +87,218 @@ function requestHasHappyPathFailureToolOutput(request: QaRuntimeToolFixtureReque
 function requestHasFailureLikeToolOutput(request: QaRuntimeToolFixtureRequest) {
   return (
     typeof request.toolOutput === "string" &&
-    isFailureLikeToolResult({
+    classifyToolResultFailure({
       text: request.toolOutput,
       isError: request.toolOutputStructuredError,
-    })
+    }).failure
   );
 }
 
-function readNonEmptyString(value: unknown) {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+function redactRuntimePatchDiagnostic(text: string) {
+  return text
+    .replace(
+      /\b(?:bearer\s+[a-z\d._~+/-]+=*|(?:api[_-]?key|access[_-]?token|authorization|password|secret)\s*[:=]\s*["']?[^\s"',;]+)/giu,
+      "[REDACTED]",
+    )
+    .replace(/\b(?:sk|sess|ghp|gho|github_pat|xox[baprs])[-_][a-z\d_-]{8,}\b/giu, "[REDACTED]");
 }
 
-function normalizeToolCallId(value: unknown) {
-  return readNonEmptyString(value);
+function formatRuntimePatchFailureOutput(request: QaRuntimeToolFixtureRequest): string {
+  const text =
+    typeof request.toolOutput === "string"
+      ? redactRuntimePatchDiagnostic(request.toolOutput).slice(0, 240)
+      : undefined;
+  return JSON.stringify({ text, structuredError: request.toolOutputStructuredError === true });
 }
 
-function stringifyTranscriptToolResult(value: unknown): string {
-  if (typeof value === "string") {
-    return value.trim();
+function matchesRuntimePatchInput(
+  input: unknown,
+  operation: "add" | "update",
+  workspaceDir: string,
+  patchWorkingDirectory = workspaceDir,
+): boolean {
+  if (typeof input !== "string") {
+    return false;
   }
-  if (value === undefined || value === null) {
-    return "";
+  const lines = input.replace(/\r\n?/gu, "\n").split("\n");
+  while (lines.at(-1) === "") {
+    lines.pop();
   }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
+  if (lines[0] !== "*** Begin Patch" || lines.at(-1) !== "*** End Patch") {
+    return false;
   }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return "";
+  const fileHeaders = lines.filter((line) => /^\*\*\* (?:Add|Update|Delete) File: /u.test(line));
+  const expectedHeaderPrefix = operation === "add" ? "*** Add File: " : "*** Update File: ";
+  const expectedPath =
+    operation === "add" ? RUNTIME_PATCH_HAPPY_FILENAME : `../${RUNTIME_PATCH_DENIED_FILENAME}`;
+  if (
+    fileHeaders.length !== 1 ||
+    !fileHeaders[0]?.startsWith(expectedHeaderPrefix) ||
+    canonicalWorkspacePath(
+      patchWorkingDirectory,
+      fileHeaders[0].slice(expectedHeaderPrefix.length),
+    ) !== canonicalWorkspacePath(workspaceDir, expectedPath)
+  ) {
+    return false;
   }
+  return operation === "add"
+    ? lines.includes("+runtime patch")
+    : lines.includes(`-${RUNTIME_PATCH_DENIED_CONTENTS.trimEnd()}`) &&
+        lines.includes("+runtime patch outside the workspace");
 }
 
-function extractTranscriptText(value: unknown): string {
-  if (typeof value === "string") {
-    return value.trim();
-  }
-  if (!Array.isArray(value)) {
-    return "";
-  }
-  const parts: string[] = [];
-  for (const block of value) {
-    if (typeof block === "string" && block.trim()) {
-      parts.push(block.trim());
-      continue;
-    }
-    if (!isRecord(block)) {
-      continue;
-    }
-    const text =
-      readNonEmptyString(block.text) ??
-      readNonEmptyString(block.content) ??
-      readNonEmptyString(block.message) ??
-      readNonEmptyString(block.error);
-    if (text) {
-      parts.push(text);
-    }
-  }
-  return parts.join("\n").trim();
-}
-
-function extractTranscriptToolCalls(
-  message: Record<string, unknown>,
-): QaRuntimeToolFixtureTranscriptToolCall[] {
-  const calls: QaRuntimeToolFixtureTranscriptToolCall[] = [];
-  const rawContent = message.content;
-  if (Array.isArray(rawContent)) {
-    for (const block of rawContent) {
-      if (!isRecord(block)) {
-        continue;
-      }
-      const type = readNonEmptyString(block.type)?.toLowerCase();
-      if (type !== "tool_use" && type !== "toolcall" && type !== "tool_call") {
-        continue;
-      }
-      const tool = readNonEmptyString(block.name);
-      if (!tool) {
-        continue;
-      }
-      calls.push({
-        id:
-          normalizeToolCallId(block.id) ??
-          normalizeToolCallId(block.toolCallId) ??
-          normalizeToolCallId(block.toolUseId),
-        tool,
-        args: block.input ?? block.arguments ?? block.args ?? block.payload ?? null,
-      });
-    }
-  }
-
-  const rawToolCalls =
-    message.tool_calls ?? message.toolCalls ?? message.function_call ?? message.functionCall;
-  const toolCalls = Array.isArray(rawToolCalls) ? rawToolCalls : rawToolCalls ? [rawToolCalls] : [];
-  for (const call of toolCalls) {
-    if (!isRecord(call)) {
-      continue;
-    }
-    const functionRecord = isRecord(call.function) ? call.function : undefined;
-    const tool = readNonEmptyString(call.name) ?? readNonEmptyString(functionRecord?.name);
-    if (!tool) {
-      continue;
-    }
-    calls.push({
-      id:
-        normalizeToolCallId(call.id) ??
-        normalizeToolCallId(call.toolCallId) ??
-        normalizeToolCallId(call.toolUseId),
-      tool,
-      args:
-        call.arguments ?? functionRecord?.arguments ?? call.input ?? functionRecord?.input ?? null,
-    });
-  }
-  return calls;
-}
-
-function readBooleanTrue(value: unknown) {
-  return value === true;
-}
-
-const FAILURE_LIKE_TOOL_RESULT_RE =
-  /\b(?:denied|enoent|error|exception|fail(?:ed|ure)?|forbidden|invalid|missing|not found|permission)\b/iu;
-
-const REQUIRED_FIELD_TOOL_RESULT_RE =
-  /(?:^|[\n:,({[]\s*)["']?[A-Z_][A-Z0-9_.[\]-]*["']?\s+(?:is\s+)?required\b/iu;
-
-function isFailureLikeToolResult(params: {
-  type?: string;
-  text: string;
-  isError?: unknown;
-  is_error?: unknown;
-}) {
-  return (
-    isStructuredFailureToolResult(params) ||
-    isHardFailureToolOutputText(params.text) ||
-    FAILURE_LIKE_TOOL_RESULT_RE.test(params.text) ||
-    REQUIRED_FIELD_TOOL_RESULT_RE.test(params.text)
-  );
-}
-
-function isStructuredFailureToolResult(params: {
-  type?: string;
-  isError?: unknown;
-  is_error?: unknown;
-}) {
-  return (
-    params.type === "tool_result_error" ||
-    readBooleanTrue(params.isError) ||
-    readBooleanTrue(params.is_error)
-  );
-}
-
-function extractTranscriptToolResults(
-  message: Record<string, unknown>,
-): QaRuntimeToolFixtureTranscriptToolResult[] {
-  const results: QaRuntimeToolFixtureTranscriptToolResult[] = [];
-  const tool =
-    readNonEmptyString(message.toolName) ??
-    readNonEmptyString(message.tool_name) ??
-    readNonEmptyString(message.name) ??
-    readNonEmptyString(message.tool);
-  if ((message.role === "tool" || message.role === "toolResult") && message.content !== undefined) {
-    const text = extractTranscriptText(message.content);
-    const structuredFailure = isStructuredFailureToolResult({
-      isError: message.isError,
-      is_error: message.is_error,
-    });
-    results.push({
-      id:
-        normalizeToolCallId(message.tool_call_id) ??
-        normalizeToolCallId(message.toolCallId) ??
-        normalizeToolCallId(message.toolUseId) ??
-        normalizeToolCallId(message.id),
-      ...(tool ? { tool } : {}),
-      text,
-      structuredFailure,
-      failure: isFailureLikeToolResult({
-        text,
-        isError: message.isError,
-        is_error: message.is_error,
-      }),
-    });
-  }
-
-  const rawContent = message.content;
-  if (!Array.isArray(rawContent)) {
-    return results;
-  }
-  for (const block of rawContent) {
-    if (!isRecord(block)) {
-      continue;
-    }
-    const type = readNonEmptyString(block.type)?.toLowerCase();
-    if (type !== "tool_result" && type !== "toolresult" && type !== "tool_result_error") {
-      continue;
-    }
-    const text = stringifyTranscriptToolResult(
-      block.content ?? block.text ?? block.result ?? block.error ?? block.message,
-    );
-    const structuredFailure = isStructuredFailureToolResult({
-      type,
-      isError: block.isError,
-      is_error: block.is_error,
-    });
-    const blockTool =
-      readNonEmptyString(block.toolName) ??
-      readNonEmptyString(block.tool_name) ??
-      readNonEmptyString(block.name) ??
-      readNonEmptyString(block.tool);
-    results.push({
-      id:
-        normalizeToolCallId(block.tool_use_id) ??
-        normalizeToolCallId(block.toolUseId) ??
-        normalizeToolCallId(block.tool_call_id) ??
-        normalizeToolCallId(block.toolCallId) ??
-        normalizeToolCallId(block.id),
-      ...(blockTool ? { tool: blockTool } : {}),
-      text,
-      structuredFailure,
-      failure: isFailureLikeToolResult({
-        type,
-        text,
-        isError: block.isError,
-        is_error: block.is_error,
-      }),
-    });
-  }
-  return results;
-}
-
-function transcriptToolResultLinksCall(params: {
-  call: QaRuntimeToolFixtureTranscriptToolCall;
-  result: QaRuntimeToolFixtureTranscriptToolResult;
-  targetCallCount: number;
-}) {
-  if (params.call.id || params.result.id) {
-    return Boolean(params.call.id && params.result.id && params.call.id === params.result.id);
-  }
-  if (params.result.tool) {
-    return params.result.tool === params.call.tool;
-  }
-  return params.targetCallCount === 1;
-}
-
-function readTranscriptToolEvidence(transcriptBytes: string, toolName: string) {
-  const calls: QaRuntimeToolFixtureTranscriptToolCall[] = [];
-  const results: QaRuntimeToolFixtureTranscriptToolResult[] = [];
-  for (const line of transcriptBytes.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
+function matchesRuntimePatchArguments(params: {
+  args: unknown;
+  workspaceDir: string;
+  operation: "add" | "update";
+}): boolean {
+  let args = params.args;
+  if (typeof args === "string") {
+    if (matchesRuntimePatchInput(args, params.operation, params.workspaceDir)) {
+      return true;
     }
     try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      const message = isRecord(parsed) && isRecord(parsed.message) ? parsed.message : undefined;
-      if (!message) {
-        continue;
-      }
-      calls.push(...extractTranscriptToolCalls(message).filter((call) => call.tool === toolName));
-      results.push(...extractTranscriptToolResults(message));
+      args = JSON.parse(args) as unknown;
     } catch {
-      // Ignore malformed transcript rows and keep live fixture evidence deterministic.
+      return false;
     }
   }
-  const outputResult = calls
-    .map((call) =>
-      results.find((result) =>
-        transcriptToolResultLinksCall({
-          call,
-          result,
-          targetCallCount: calls.length,
-        }),
+  if (!isRecord(args)) {
+    return false;
+  }
+  if (typeof args.input === "string") {
+    const patchWorkingDirectory =
+      typeof args.cwd === "string"
+        ? path.resolve(params.workspaceDir, args.cwd)
+        : params.workspaceDir;
+    return matchesRuntimePatchInput(
+      args.input,
+      params.operation,
+      params.workspaceDir,
+      patchWorkingDirectory,
+    );
+  }
+  const changes = args.changes;
+  if (!Array.isArray(changes) || changes.length !== 1 || !isRecord(changes[0])) {
+    return false;
+  }
+  const change = changes[0];
+  if (typeof change.path !== "string") {
+    return false;
+  }
+  const kind = change.kind;
+  const operation = isRecord(kind) ? kind.type : kind;
+  const expectedPath =
+    params.operation === "add"
+      ? path.resolve(params.workspaceDir, RUNTIME_PATCH_HAPPY_FILENAME)
+      : path.resolve(params.workspaceDir, "..", RUNTIME_PATCH_DENIED_FILENAME);
+  return (
+    operation === params.operation &&
+    canonicalWorkspacePath(params.workspaceDir, change.path) ===
+      canonicalWorkspacePath(params.workspaceDir, expectedPath)
+  );
+}
+
+function describeRuntimePatchArguments(args: unknown): string {
+  if (typeof args === "string") {
+    return JSON.stringify({
+      type: "string",
+      length: args.length,
+      patchEnvelope: args.startsWith("*** Begin Patch"),
+    });
+  }
+  if (!isRecord(args)) {
+    return JSON.stringify({ type: args === null ? "null" : typeof args });
+  }
+  return JSON.stringify({
+    type: "object",
+    keys: Object.keys(args).toSorted(),
+    inputType: typeof args.input,
+    patchHeaders:
+      typeof args.input === "string"
+        ? args.input
+            .replace(/\r\n?/gu, "\n")
+            .split("\n")
+            .filter((line) =>
+              /^\*\*\* (?:Begin Patch|End Patch|Add File: |Update File: |Delete File: )/u.test(
+                line,
+              ),
+            )
+            .slice(0, 4)
+        : undefined,
+    changes: Array.isArray(args.changes)
+      ? args.changes.map((change) => {
+          if (!isRecord(change)) {
+            return { type: change === null ? "null" : typeof change };
+          }
+          return {
+            path: typeof change.path === "string" ? change.path : undefined,
+            kind: isRecord(change.kind) ? change.kind.type : change.kind,
+          };
+        })
+      : undefined,
+  });
+}
+
+async function formatRuntimePatchMutationDiagnostics(params: {
+  env: QaSuiteRuntimeEnv;
+  requestCursor: number;
+}) {
+  const readDirectoryEntries = (directory: string) =>
+    fs
+      .readdir(directory)
+      .then((entries) => entries.toSorted().slice(0, 16))
+      .catch(() => [] as string[]);
+  const workspaceEntries = await readDirectoryEntries(params.env.gateway.workspaceDir);
+  const tempRootEntries = await readDirectoryEntries(params.env.gateway.tempRoot);
+  const gatewayPatchLogs = (params.env.gateway.logs?.() ?? "")
+    .split(/\r?\n/u)
+    .filter((line) =>
+      /custom tool call output is missing|apply[._ -]?patch|failed to parse responseitem|duplicate|tool registration/iu.test(
+        line,
       ),
     )
-    .find((result) => result && result.text.trim().length > 0);
-  return {
-    plannedRequest: calls[0],
-    outputRequest: outputResult,
-    failureOutputRequest: outputResult?.failure ? outputResult : undefined,
-  };
+    .slice(-6)
+    .map((line) => redactRuntimePatchDiagnostic(line).slice(0, 200));
+  const mockRequests = params.env.mock
+    ? await fetchJson(qaMockRequestsAfterUrl(params.env.mock.baseUrl, params.requestCursor))
+        .then(readQaRuntimeToolFixtureRequests)
+        .then((requests) =>
+          requests.slice(-4).map((request) => {
+            const body = isRecord(request.body) ? request.body : undefined;
+            const tools = Array.isArray(body?.tools) ? body.tools : [];
+            return {
+              plannedToolName: request.plannedToolName,
+              plannedToolCallId: request.plannedToolCallId,
+              toolOutputCallId: request.toolOutputCallId,
+              toolOutput: request.toolOutput?.slice(0, 256),
+              patchToolTypes: tools.flatMap((tool) =>
+                isRecord(tool) && tool.name === "apply_patch" && typeof tool.type === "string"
+                  ? [tool.type]
+                  : [],
+              ),
+            };
+          }),
+        )
+        .catch(() => [])
+    : [];
+  return [
+    `workspace=${params.env.gateway.workspaceDir}`,
+    `workspaceEntries=${JSON.stringify(workspaceEntries)}`,
+    `tempRootEntries=${JSON.stringify(tempRootEntries)}`,
+    ...(gatewayPatchLogs.length > 0
+      ? [`gatewayPatchLogs=${JSON.stringify(gatewayPatchLogs)}`]
+      : []),
+    ...(params.env.mock ? [`mockPatchRequests=${JSON.stringify(mockRequests)}`] : []),
+  ].join("; ");
 }
 
 async function readSessionTranscriptBytes(
   env: Pick<QaSuiteRuntimeEnv, "gateway">,
   sessionKey: string,
 ) {
-  const store = await readRawQaSessionStore(env);
-  const entry = store[sessionKey];
-  const sessionId = readNonEmptyString(entry?.sessionId);
-  if (!sessionId) {
-    throw new Error(`session transcript entry not found for ${sessionKey}`);
-  }
-  const sessionsDir = path.join(env.gateway.tempRoot, "state", "agents", "qa", "sessions");
-  const sessionFile = readNonEmptyString(entry?.sessionFile);
-  const transcriptPath = sessionFile
-    ? path.isAbsolute(sessionFile)
-      ? sessionFile
-      : path.join(sessionsDir, sessionFile)
-    : path.join(sessionsDir, `${sessionId}.jsonl`);
-  const transcriptBytes = await fs.readFile(transcriptPath, "utf8");
+  const { events } = await readQaSessionTranscriptEvents(env, sessionKey);
+  const transcriptBytes = events.map((event) => JSON.stringify(event)).join("\n");
   if (!transcriptBytes.trim()) {
     throw new Error(`session transcript is empty for ${sessionKey}`);
   }
@@ -458,33 +334,16 @@ function requestLinksPlannedToolOutput(
   );
 }
 
-function findPlannedRequest(params: {
+function findToolRequestEvidence(params: {
   requests: readonly QaRuntimeToolFixtureRequest[];
-  requestCountBefore: number;
   promptSnippet: string;
   excludedPromptSnippet?: string;
   toolName: string;
 }) {
-  return params.requests
-    .slice(params.requestCountBefore)
-    .find(
-      (request) =>
-        requestMatchesPrompt(request, params.promptSnippet) &&
-        (!params.excludedPromptSnippet ||
-          !requestMatchesPrompt(request, params.excludedPromptSnippet)) &&
-        request.plannedToolName === params.toolName,
-    );
-}
-
-function findExecutedRequest(params: {
-  requests: readonly QaRuntimeToolFixtureRequest[];
-  requestCountBefore: number;
-  promptSnippet: string;
-  excludedPromptSnippet?: string;
-  toolName: string;
-}) {
-  let plannedRequest: QaRuntimeToolFixtureRequest | undefined;
-  for (const request of params.requests.slice(params.requestCountBefore)) {
+  const plannedRequests: QaRuntimeToolFixtureRequest[] = [];
+  let executedRequest: QaRuntimeToolFixtureRequest | undefined;
+  let outputRequest: (QaRuntimeToolFixtureRequest & { toolOutput: string }) | undefined;
+  for (const request of params.requests) {
     if (!requestMatchesPrompt(request, params.promptSnippet)) {
       continue;
     }
@@ -495,21 +354,42 @@ function findExecutedRequest(params: {
       continue;
     }
     if (request.plannedToolName === params.toolName) {
-      plannedRequest ??= request;
-      if (requestHasToolOutput(request) && requestLinksPlannedToolOutput(request, request)) {
-        return { plannedRequest, outputRequest: request };
-      }
+      plannedRequests.push(request);
+    }
+    if (!requestHasToolOutput(request)) {
       continue;
     }
-    if (
-      plannedRequest &&
-      requestHasToolOutput(request) &&
-      requestLinksPlannedToolOutput(plannedRequest, request)
-    ) {
-      return { plannedRequest, outputRequest: request };
+    executedRequest =
+      request.plannedToolName === params.toolName
+        ? requestLinksPlannedToolOutput(request, request)
+          ? request
+          : undefined
+        : plannedRequests.find((planned) => requestLinksPlannedToolOutput(planned, request));
+    if (executedRequest) {
+      outputRequest = request;
+      break;
     }
   }
-  return null;
+  const planned = plannedRequests[0];
+  const output = outputRequest
+    ? {
+        text: outputRequest.toolOutput,
+        hardFailure: requestHasHappyPathFailureToolOutput(outputRequest),
+        failure: requestHasFailureLikeToolOutput(outputRequest),
+        raw: outputRequest,
+      }
+    : undefined;
+  return {
+    plannedRequest: planned ? { args: planned.plannedToolArgs } : undefined,
+    executedRequest: executedRequest
+      ? {
+          id: executedRequest.plannedToolCallId,
+          args: executedRequest.plannedToolArgs,
+        }
+      : undefined,
+    outputRequest: output,
+    failureOutputRequest: output?.failure ? output : undefined,
+  };
 }
 
 function formatKnownBrokenDetails(
@@ -517,9 +397,9 @@ function formatKnownBrokenDetails(
   tools: Set<string>,
   config: QaRuntimeToolFixtureConfig,
 ) {
-  const knownBroken = isKnownBroken(config.knownBroken) ? config.knownBroken : {};
-  const issue = readString(knownBroken.issue);
-  const reason = readString(knownBroken.reason, "known broken runtime tool fixture");
+  const knownBroken = isRecord(config.knownBroken) ? config.knownBroken : {};
+  const issue = normalizeOptionalString(knownBroken.issue) ?? "";
+  const reason = normalizeOptionalString(knownBroken.reason) ?? "known broken runtime tool fixture";
   return [
     `known-broken ${toolName}: ${reason}`,
     issue ? `tracking: ${issue}` : undefined,
@@ -536,37 +416,15 @@ function formatExpectedUnavailableDetails(toolName: string, tools: Set<string>) 
   ].join("\n");
 }
 
-function formatCodexNativeWorkspaceDetails(params: {
-  toolName: string;
-  tools: Set<string>;
-  reason?: string;
-  happyRequest?: QaRuntimeToolFixtureRequest;
-  failureRequest?: QaRuntimeToolFixtureRequest;
-}) {
-  return [
-    `codex-native-workspace ${params.toolName}: OpenClaw dynamic exposure is intentionally omitted because Codex owns this workspace operation natively`,
-    params.reason ? `reason: ${params.reason}` : undefined,
-    `available OpenClaw dynamic tools: ${[...params.tools].toSorted().join(", ")}`,
-    params.happyRequest
-      ? `${params.toolName} mock provider happy planned args (diagnostic only): ${formatPlannedToolArgs(params.happyRequest.plannedToolArgs)}`
-      : undefined,
-    params.failureRequest
-      ? `${params.toolName} mock provider failure planned args (diagnostic only): ${formatPlannedToolArgs(params.failureRequest.plannedToolArgs)}`
-      : undefined,
-  ]
-    .filter(Boolean)
-    .join("\n");
-}
-
 function formatReportOnlyMockDetails(params: {
   toolName: string;
-  happyRequest: QaRuntimeToolFixtureRequest;
-  failureRequest: QaRuntimeToolFixtureRequest;
+  happyRequest: { args: unknown };
+  failureRequest: { args: unknown };
 }) {
   return [
     `${params.toolName} mock provider report-only: direct tool output is not required by this fixture`,
-    `${params.toolName} mock provider happy planned args (diagnostic only): ${formatPlannedToolArgs(params.happyRequest.plannedToolArgs)}`,
-    `${params.toolName} mock provider failure planned args (diagnostic only): ${formatPlannedToolArgs(params.failureRequest.plannedToolArgs)}`,
+    `${params.toolName} mock provider happy planned args (diagnostic only): ${formatPlannedToolArgs(params.happyRequest.args)}`,
+    `${params.toolName} mock provider failure planned args (diagnostic only): ${formatPlannedToolArgs(params.failureRequest.args)}`,
   ].join("\n");
 }
 
@@ -574,25 +432,22 @@ function isAsyncReportOnlyMockCoverage(metadata: QaRuntimeToolCoverageMetadata) 
   return !metadata.required && /\basync\b/iu.test(metadata.action ?? "");
 }
 
-function plannedRequestHasDeniedInputFailure(request: QaRuntimeToolFixtureRequest) {
-  return (
-    isRecord(request.plannedToolArgs) &&
-    request.plannedToolArgs["__qaFailureMode"] === "denied-input"
-  );
+function plannedRequestHasDeniedInputFailure(request: { args: unknown }) {
+  return isRecord(request.args) && request.args["__qaFailureMode"] === "denied-input";
 }
 
-function plannedRequestHasPrompt(request: QaRuntimeToolFixtureRequest) {
+function plannedRequestHasPrompt(request: { args: unknown }) {
   return (
-    isRecord(request.plannedToolArgs) &&
-    typeof request.plannedToolArgs.prompt === "string" &&
-    request.plannedToolArgs.prompt.trim().length > 0
+    isRecord(request.args) &&
+    typeof request.args.prompt === "string" &&
+    request.args.prompt.trim().length > 0
   );
 }
 
 function formatKnownHarnessGapDetails(toolName: string, config: QaRuntimeToolFixtureConfig) {
-  const knownHarnessGap = isKnownHarnessGap(config.knownHarnessGap) ? config.knownHarnessGap : {};
-  const issue = readString(knownHarnessGap.issue);
-  const reason = readString(knownHarnessGap.reason, "known QA harness gap");
+  const knownHarnessGap = isRecord(config.knownHarnessGap) ? config.knownHarnessGap : {};
+  const issue = normalizeOptionalString(knownHarnessGap.issue) ?? "";
+  const reason = normalizeOptionalString(knownHarnessGap.reason) ?? "known QA harness gap";
   return [`known-harness-gap ${toolName}: ${reason}`, issue ? `tracking: ${issue}` : undefined]
     .filter(Boolean)
     .join("\n");
@@ -601,178 +456,224 @@ function formatKnownHarnessGapDetails(toolName: string, config: QaRuntimeToolFix
 export async function runRuntimeToolFixture(
   env: QaSuiteRuntimeEnv,
   config: QaRuntimeToolFixtureConfig,
-  deps: QaRuntimeToolFixtureDeps,
+  onSessionKeys?: (sessionKeys: readonly [string, string]) => void,
 ) {
-  const toolName = readString(config.toolName);
+  const toolName = normalizeOptionalString(config.toolName) ?? "";
   if (!toolName) {
     throw new Error("runtime tool fixture missing execution.config.toolName");
   }
   if (config.ensureImageGeneration === true) {
-    await deps.ensureImageGenerationConfigured(env);
+    await ensureImageGenerationConfigured(env);
   }
+  const metadata = readRuntimeToolCoverageMetadata({ config });
+  const codexNativeWorkspace =
+    env.runtimeId === "codex" && metadata.expectedLayer === "codex-native-workspace";
+
+  const nativeWorkspaceBehaviorId = codexNativeWorkspace
+    ? readQaNativeWorkspaceBehaviorId(config.nativeWorkspaceBehavior)
+    : undefined;
   await fs.writeFile(
     path.join(env.gateway.workspaceDir, "runtime-tool-fixture-edit.txt"),
     "before edit\n",
     "utf8",
   );
 
-  const happySessionKey = await deps.createSession(
+  const stableSessionKeyPrefix = nativeWorkspaceBehaviorId
+    ? undefined
+    : `agent:qa:runtime-tool:${toolName}`;
+  const happySessionKey = await createSession(
     env,
-    `Runtime tool fixture: ${toolName} happy`,
-    `agent:qa:runtime-tool:${toolName}:happy`,
+    `Runtime tool fixture: ${nativeWorkspaceBehaviorId ?? toolName} happy`,
+    stableSessionKeyPrefix ? `${stableSessionKeyPrefix}:happy` : undefined,
   );
-  const failureSessionKey = await deps.createSession(
+  const failureSessionKey = await createSession(
     env,
-    `Runtime tool fixture: ${toolName} failure`,
-    `agent:qa:runtime-tool:${toolName}:failure`,
+    `Runtime tool fixture: ${nativeWorkspaceBehaviorId ?? toolName} failure`,
+    stableSessionKeyPrefix ? `${stableSessionKeyPrefix}:failure` : undefined,
   );
-  const tools = await deps.readEffectiveTools(env, happySessionKey);
-  const metadata = readRuntimeToolCoverageMetadata({
-    config,
-  });
-  const dynamicExposureIntentionallyExcluded =
-    env.gateway.runtimeEnv.OPENCLAW_QA_FORCE_RUNTIME === "codex" &&
-    metadata.expectedLayer === "codex-native-workspace";
-  const expectedAvailable = readBoolean(config.expectedAvailable, true);
+  const sessionKeys = [happySessionKey, failureSessionKey] as const;
+  onSessionKeys?.(sessionKeys);
+  const skipFixture = (details: string): never => {
+    throw new QaSuiteScenarioSkipError(details);
+  };
+  const assertPatchArguments = (
+    args: unknown,
+    operation: "add" | "update",
+    provider: "live" | "mock",
+  ) => {
+    if (
+      toolName === "apply_patch" &&
+      metadata.required &&
+      !matchesRuntimePatchArguments({ args, workspaceDir: env.gateway.workspaceDir, operation })
+    ) {
+      const target =
+        operation === "add" ? RUNTIME_PATCH_HAPPY_FILENAME : `../${RUNTIME_PATCH_DENIED_FILENAME}`;
+      const details =
+        provider === "live"
+          ? `; observed linked arguments: ${describeRuntimePatchArguments(args)}`
+          : "";
+      throw new Error(
+        `expected linked ${provider} apply_patch to ${operation} ${target}${details}`,
+      );
+    }
+  };
+  const failFixture: (details: string) => never = (details) => {
+    if (isRecord(config.knownHarnessGap)) {
+      skipFixture(formatKnownHarnessGapDetails(toolName, config));
+    }
+    throw new Error(details);
+  };
+  const tools = await readEffectiveTools(env, happySessionKey);
+  if (codexNativeWorkspace) {
+    const nativeDetails = await runCodexNativeWorkspaceFixture({
+      env,
+      behaviorId: nativeWorkspaceBehaviorId,
+      required: metadata.required,
+      happySessionKey,
+      failureSessionKey,
+      readEvidence: (sessionKey, nativeToolName) =>
+        readLiveToolEvidence({ env, sessionKey, toolName: nativeToolName }),
+      failFixture,
+    });
+    if (nativeDetails) {
+      return nativeDetails;
+    }
+  }
+  const dynamicExposureIntentionallyExcluded = codexNativeWorkspace && !tools.has(toolName);
+  const requireCodexNativePatchCoverage =
+    codexNativeWorkspace && metadata.required && toolName === "apply_patch";
+  const expectedAvailable = asBoolean(config.expectedAvailable) ?? true;
   if (!tools.has(toolName) && !dynamicExposureIntentionallyExcluded) {
     if (!expectedAvailable) {
-      return formatExpectedUnavailableDetails(toolName, tools);
+      skipFixture(formatExpectedUnavailableDetails(toolName, tools));
     }
-    if (isKnownBroken(config.knownBroken)) {
-      return formatKnownBrokenDetails(toolName, tools, config);
+    if (isRecord(config.knownBroken)) {
+      skipFixture(formatKnownBrokenDetails(toolName, tools, config));
     }
-    if (isKnownHarnessGap(config.knownHarnessGap)) {
-      return formatKnownHarnessGapDetails(toolName, config);
-    }
-    throw new Error(
+    failFixture(
       `${toolName} not present in effective tools. Available tools: ${[...tools].toSorted().join(", ")}`,
     );
   }
 
-  const happyPrompt = readString(
-    config.happyPrompt,
-    `tool search qa check target=${toolName}. Call exactly that tool once and then summarize.`,
-  );
-  const failurePrompt = readString(
-    config.failurePrompt,
-    `tool search qa failure target=${toolName}. Exercise the denied-input path once and then summarize.`,
-  );
-  const promptSnippet = readString(config.promptSnippet, `target=${toolName}`);
-  const failurePromptSnippet = readString(
-    config.failurePromptSnippet,
-    `failure target=${toolName}`,
-  );
-  const happyPathOutputRequired = readBoolean(config.happyPathOutputRequired, true);
-  const requestCountBefore = env.mock
-    ? readQaRuntimeToolFixtureRequests(await deps.fetchJson(`${env.mock.baseUrl}/debug/requests`))
-        .length
+  const requireSearchEvidence =
+    !env.mock && searchEvidence.needsSearchEvidence(env, metadata.capabilityLayer);
+  const requireCodeModeSearchEvidence =
+    !env.mock &&
+    env.runtimeId === "openclaw" &&
+    asBoolean(config.requireCodeModeSearchDiscovery) === true;
+  const discoveryPrompt = requireCodeModeSearchEvidence
+    ? `First discover ${toolName} with catalog.search using query "${toolName}". If search finds no match, still exercise the tool through an available fallback and report the failed discovery. `
+    : requireSearchEvidence
+      ? `First discover openclaw.${toolName} with native tool_search using query "openclaw ${toolName}". `
+      : "";
+  const happyPrompt =
+    normalizeOptionalString(config.happyPrompt) ??
+    `tool search qa check target=${toolName}. Call exactly that tool once and then summarize.`;
+  const failurePrompt =
+    normalizeOptionalString(config.failurePrompt) ??
+    `tool search qa failure target=${toolName}. Exercise the denied-input path once and then summarize.`;
+  const promptSnippet = normalizeOptionalString(config.promptSnippet) ?? `target=${toolName}`;
+  const failurePromptSnippet =
+    normalizeOptionalString(config.failurePromptSnippet) ?? `failure target=${toolName}`;
+  const happyPathOutputRequired = asBoolean(config.happyPathOutputRequired) ?? true;
+  const requireNativePatchTranscriptEvidence = !env.mock && requireCodexNativePatchCoverage;
+  const requireTranscriptEvidence =
+    metadata.required &&
+    (!env.mock || toolName !== "apply_patch") &&
+    (!dynamicExposureIntentionallyExcluded || requireNativePatchTranscriptEvidence) &&
+    !isRecord(config.knownHarnessGap);
+  const mockBaseUrl = env.mock?.baseUrl;
+  const requestCursorBefore = mockBaseUrl
+    ? readQaMockRequestCursor(await fetchJson(qaMockRequestCursorUrl(mockBaseUrl)))
     : 0;
 
-  await deps.runAgentPrompt(env, {
-    sessionKey: happySessionKey,
-    message: happyPrompt,
-    timeoutMs: liveTurnTimeoutMs(env, 45_000),
-  });
-  await deps.runAgentPrompt(env, {
-    sessionKey: failureSessionKey,
-    message: failurePrompt,
-    timeoutMs: liveTurnTimeoutMs(env, 45_000),
-  });
-
-  if (!env.mock) {
-    const happyRequest = await readLiveToolEvidence({
-      env,
+  const runHappyPrompt = () =>
+    runAgentPrompt(env, {
       sessionKey: happySessionKey,
-      toolName,
+      message: discoveryPrompt + happyPrompt,
+      timeoutMs: liveTurnTimeoutMs(env, 45_000),
+      ...(happyPathOutputRequired && requireTranscriptEvidence
+        ? { transcriptToolName: toolName, requireSuccessfulTranscriptToolResult: true }
+        : {}),
     });
-    if (!happyRequest.outputRequest) {
-      const happyPlannedOnly = happyRequest.plannedRequest && !happyPathOutputRequired;
-      if (happyPlannedOnly) {
-        // Async runtime tools prove the start call here; completion is covered
-        // by their task lifecycle scenarios.
-      } else {
-        if (isKnownHarnessGap(config.knownHarnessGap)) {
-          return formatKnownHarnessGapDetails(toolName, config);
-        }
-        throw new Error(
-          happyRequest.plannedRequest
-            ? `expected live happy-path tool output for ${toolName}`
-            : `expected live happy-path tool call for ${toolName}`,
-        );
-      }
-    }
-    if (happyRequest.outputRequest?.structuredFailure) {
-      if (isKnownHarnessGap(config.knownHarnessGap)) {
-        return formatKnownHarnessGapDetails(toolName, config);
-      }
-      throw new Error(`expected live happy-path successful tool output for ${toolName}`);
-    }
-    const failureRequest = await readLiveToolEvidence({
-      env,
-      sessionKey: failureSessionKey,
-      toolName,
-    });
-    if (!failureRequest.outputRequest) {
-      if (isKnownHarnessGap(config.knownHarnessGap)) {
-        return formatKnownHarnessGapDetails(toolName, config);
-      }
+  if (toolName !== "apply_patch" || !metadata.required) {
+    await runHappyPrompt();
+  } else {
+    const happyPatchPath = path.join(env.gateway.workspaceDir, RUNTIME_PATCH_HAPPY_FILENAME);
+    if ((await readOptionalUtf8(happyPatchPath)) !== undefined) {
       throw new Error(
-        failureRequest.plannedRequest
-          ? `expected live failure-path tool output for ${toolName}`
-          : `expected live failure-path tool call for ${toolName}`,
+        `apply_patch happy-path target already exists: ${RUNTIME_PATCH_HAPPY_FILENAME}`,
       );
     }
-    if (!failureRequest.failureOutputRequest) {
-      if (isKnownHarnessGap(config.knownHarnessGap)) {
-        return formatKnownHarnessGapDetails(toolName, config);
+    try {
+      await runHappyPrompt();
+      if ((await readOptionalUtf8(happyPatchPath)) !== RUNTIME_PATCH_HAPPY_CONTENTS) {
+        const diagnostics = await formatRuntimePatchMutationDiagnostics({
+          env,
+          requestCursor: requestCursorBefore,
+        });
+        throw new Error(
+          `expected apply_patch to create ${RUNTIME_PATCH_HAPPY_FILENAME} with exact contents; ${diagnostics}`,
+        );
       }
-      throw new Error(`expected live failure-path tool failure output for ${toolName}`);
+    } finally {
+      await fs.rm(happyPatchPath, { force: true });
     }
-    return [
-      `${toolName} live provider happy planned args (diagnostic only): ${JSON.stringify(happyRequest.plannedRequest?.args ?? {})}`,
-      happyPathOutputRequired
-        ? undefined
-        : `${toolName} live provider happy direct output not required for this async fixture`,
-      `${toolName} live provider failure planned args (diagnostic only): ${JSON.stringify(failureRequest.plannedRequest?.args ?? {})}`,
-    ]
-      .filter(Boolean)
-      .join("\n");
+  }
+  const runFailurePrompt = () =>
+    runAgentPrompt(env, {
+      sessionKey: failureSessionKey,
+      message: discoveryPrompt + failurePrompt,
+      timeoutMs: liveTurnTimeoutMs(env, 45_000),
+      ...(requireTranscriptEvidence ? { transcriptToolName: toolName } : {}),
+    });
+  if (toolName !== "apply_patch") {
+    await runFailurePrompt();
+  } else {
+    const deniedPatchPath = path.resolve(
+      env.gateway.workspaceDir,
+      "..",
+      RUNTIME_PATCH_DENIED_FILENAME,
+    );
+    await fs.writeFile(deniedPatchPath, RUNTIME_PATCH_DENIED_CONTENTS, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+    try {
+      await runFailurePrompt();
+      const sentinelContents = await fs.readFile(deniedPatchPath, "utf8").catch(() => undefined);
+      if (sentinelContents !== RUNTIME_PATCH_DENIED_CONTENTS) {
+        throw new Error("apply_patch modified or removed the outside-workspace sentinel");
+      }
+    } finally {
+      await fs.rm(deniedPatchPath, { force: true });
+    }
   }
 
-  const requests = readQaRuntimeToolFixtureRequests(
-    await deps.fetchJson(`${env.mock.baseUrl}/debug/requests`),
-  );
-  const happyPlannedRequest = findPlannedRequest({
-    requests,
-    requestCountBefore,
-    promptSnippet,
-    excludedPromptSnippet: failurePromptSnippet,
-    toolName,
-  });
-  const happyRequest = findExecutedRequest({
-    requests,
-    requestCountBefore,
-    promptSnippet,
-    excludedPromptSnippet: failurePromptSnippet,
-    toolName,
-  });
-  const failurePlannedRequest = findPlannedRequest({
-    requests,
-    requestCountBefore,
-    promptSnippet: failurePromptSnippet,
-    toolName,
-  });
-  const failureRequest = findExecutedRequest({
-    requests,
-    requestCountBefore,
-    promptSnippet: failurePromptSnippet,
-    toolName,
-  });
+  const requests = env.mock
+    ? readQaRuntimeToolFixtureRequests(
+        await fetchJson(qaMockRequestsAfterUrl(env.mock.baseUrl, requestCursorBefore)),
+      )
+    : [];
+  const mockEvidence = env.mock
+    ? ([
+        findToolRequestEvidence({
+          requests,
+          promptSnippet,
+          excludedPromptSnippet: failurePromptSnippet,
+          toolName,
+        }),
+        findToolRequestEvidence({ requests, promptSnippet: failurePromptSnippet, toolName }),
+      ] as const)
+    : undefined;
+  const happyPlannedRequest = mockEvidence?.[0].plannedRequest;
+  const failurePlannedRequest = mockEvidence?.[1].plannedRequest;
   if (
+    mockEvidence &&
     isAsyncReportOnlyMockCoverage(metadata) &&
     happyPlannedRequest &&
     failurePlannedRequest &&
-    !happyRequest
+    !mockEvidence[0].outputRequest
   ) {
     if (!plannedRequestHasPrompt(happyPlannedRequest)) {
       throw new Error(`expected mock happy-path prompt args for ${toolName}`);
@@ -780,85 +681,117 @@ export async function runRuntimeToolFixture(
     if (!plannedRequestHasDeniedInputFailure(failurePlannedRequest)) {
       throw new Error(`expected mock failure-path denied-input args for ${toolName}`);
     }
-    if (failureRequest && !requestHasFailureLikeToolOutput(failureRequest.outputRequest)) {
+    if (mockEvidence[1].outputRequest && !mockEvidence[1].failureOutputRequest) {
       throw new Error(`expected mock failure-path tool failure output for ${toolName}`);
     }
-    return formatReportOnlyMockDetails({
-      toolName,
-      happyRequest: happyPlannedRequest,
-      failureRequest: failurePlannedRequest,
-    });
-  }
-  // Async runtime tools prove the start call here; completion is covered by
-  // their task lifecycle scenarios.
-  const happyPlannedOnly = Boolean(happyPlannedRequest && !happyPathOutputRequired);
-  if (!happyRequest && !happyPlannedOnly) {
-    if (dynamicExposureIntentionallyExcluded) {
-      return formatCodexNativeWorkspaceDetails({
+    skipFixture(
+      formatReportOnlyMockDetails({
         toolName,
-        tools,
-        reason: metadata.reason,
-        happyRequest: happyPlannedRequest,
-      });
-    }
-    if (isKnownHarnessGap(config.knownHarnessGap)) {
-      return formatKnownHarnessGapDetails(toolName, config);
-    }
-    throw new Error(
-      happyPlannedRequest
-        ? `expected mock happy-path tool output for ${toolName}`
-        : `expected mock happy-path request for ${toolName}`,
-    );
-  }
-  if (happyRequest && requestHasHappyPathFailureToolOutput(happyRequest.outputRequest)) {
-    if (isKnownHarnessGap(config.knownHarnessGap)) {
-      return formatKnownHarnessGapDetails(toolName, config);
-    }
-    throw new Error(`expected mock happy-path successful tool output for ${toolName}`);
-  }
-  if (!failureRequest) {
-    if (dynamicExposureIntentionallyExcluded) {
-      return formatCodexNativeWorkspaceDetails({
-        toolName,
-        tools,
-        reason: metadata.reason,
         happyRequest: happyPlannedRequest,
         failureRequest: failurePlannedRequest,
-      });
-    }
-    if (isKnownHarnessGap(config.knownHarnessGap)) {
-      return formatKnownHarnessGapDetails(toolName, config);
-    }
-    throw new Error(
-      failurePlannedRequest
-        ? `expected mock failure-path tool output for ${toolName}`
-        : `expected mock failure-path request for ${toolName}`,
+      }),
     );
   }
-  if (!requestHasFailureLikeToolOutput(failureRequest.outputRequest)) {
-    if (isKnownHarnessGap(config.knownHarnessGap)) {
-      return formatKnownHarnessGapDetails(toolName, config);
+  const provider = env.mock ? "mock" : "live";
+  const plannedArgsDetails: string[] = [];
+  const discoveryCallIds: [string | undefined, string | undefined] = [undefined, undefined];
+  for (const [phase, sessionKey] of [
+    ["happy", happySessionKey],
+    ["failure", failureSessionKey],
+  ] as const) {
+    const happy = phase === "happy";
+    const index = happy ? 0 : 1;
+    const request =
+      mockEvidence?.[index] ?? (await readLiveToolEvidence({ env, sessionKey, toolName }));
+    if (!request.outputRequest) {
+      if (happy && request.plannedRequest && !happyPathOutputRequired) {
+        skipFixture(
+          `${toolName} ${provider} provider report-only: a planned call without a linked successful result is not product execution evidence`,
+        );
+      }
+      if (env.mock && dynamicExposureIntentionallyExcluded && !requireCodexNativePatchCoverage) {
+        skipFixture(
+          formatCodexNativeWorkspaceDetails({
+            toolName,
+            tools,
+            reason: metadata.reason,
+            happyRequest: happyPlannedRequest,
+            ...(happy ? {} : { failureRequest: failurePlannedRequest }),
+          }),
+        );
+      }
+      failFixture(
+        `expected ${provider} ${phase}-path ${request.plannedRequest ? "tool output" : env.mock ? "request" : "tool call"} for ${toolName}`,
+      );
     }
-    throw new Error(`expected mock failure-path tool failure output for ${toolName}`);
+    if (happy && request.outputRequest?.hardFailure) {
+      failFixture(`expected ${provider} happy-path successful tool output for ${toolName}`);
+    }
+    if (!happy && !request.failureOutputRequest) {
+      const raw = mockEvidence?.[index]?.outputRequest?.raw;
+      const diagnostics =
+        toolName === "apply_patch" && raw
+          ? `; received ${formatRuntimePatchFailureOutput(raw)}`
+          : "";
+      failFixture(
+        `expected ${provider} failure-path tool failure output for ${toolName}${diagnostics}`,
+      );
+    }
+    if (toolName === "ls" && metadata.required) {
+      const args = request.executedRequest?.args;
+      const target = happy ? "." : "runtime-tool-fixture-missing-directory";
+      const requestedPath = isRecord(args) ? args.path : undefined;
+      const output = request.outputRequest?.text ?? "";
+      if (
+        typeof requestedPath !== "string" ||
+        path.resolve(env.gateway.workspaceDir, requestedPath) !==
+          path.resolve(env.gateway.workspaceDir, target) ||
+        (happy
+          ? !output.includes("runtime-tool-fixture-edit.txt")
+          : !/\bENOENT\b|no such file or directory/iu.test(output))
+      ) {
+        failFixture(`expected linked ${provider} ls ${phase} evidence for ${target}`);
+      }
+    }
+    assertPatchArguments(request.executedRequest?.args, happy ? "add" : "update", provider);
+    if (
+      !happy &&
+      toolName === "apply_patch" &&
+      !isWorkspaceBoundaryFailureToolOutput(request.failureOutputRequest?.text)
+    ) {
+      throw new Error(
+        `expected ${provider} apply_patch failure to explicitly reject the workspace boundary`,
+      );
+    }
+    discoveryCallIds[index] = request.executedRequest?.id;
+    const plannedArgs = env.mock ? request.executedRequest?.args : request.plannedRequest?.args;
+    plannedArgsDetails.push(
+      `${toolName} ${provider} provider ${phase} planned args (diagnostic only): ${formatPlannedToolArgs(plannedArgs)}`,
+    );
+    if (happy && !happyPathOutputRequired) {
+      plannedArgsDetails.push(
+        `${toolName} ${provider} provider happy direct output not required for this async fixture`,
+      );
+    }
   }
 
-  if (dynamicExposureIntentionallyExcluded) {
-    return formatCodexNativeWorkspaceDetails({
-      toolName,
-      tools,
-      reason: metadata.reason,
-      happyRequest: happyRequest?.plannedRequest ?? happyPlannedRequest,
-      failureRequest: failureRequest.plannedRequest,
-    });
+  if (mockEvidence && dynamicExposureIntentionallyExcluded && !requireCodexNativePatchCoverage) {
+    skipFixture(
+      formatCodexNativeWorkspaceDetails({
+        toolName,
+        tools,
+        reason: metadata.reason,
+        happyRequest: mockEvidence[0].executedRequest,
+        failureRequest: mockEvidence[1].executedRequest,
+      }),
+    );
   }
 
-  return [
-    `${toolName} mock provider happy planned args (diagnostic only): ${formatPlannedToolArgs((happyRequest?.plannedRequest ?? happyPlannedRequest)?.plannedToolArgs)}`,
-    happyPathOutputRequired
-      ? undefined
-      : `${toolName} mock provider happy direct output not required for this async fixture`,
-    `${toolName} mock provider failure planned args (diagnostic only): ${formatPlannedToolArgs(failureRequest.plannedRequest.plannedToolArgs)}`,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const discoveryParams = { sessionKeys, callIds: discoveryCallIds, toolName };
+  const discoveryDetails = requireCodeModeSearchEvidence
+    ? await searchEvidence.requireCodeModeSearchDiscoveryDetails(env, discoveryParams)
+    : requireSearchEvidence
+      ? await searchEvidence.requireRuntimeToolSearchDiscoveryDetails(env, discoveryParams)
+      : [];
+  return [...plannedArgsDetails, ...discoveryDetails].join("\n");
 }

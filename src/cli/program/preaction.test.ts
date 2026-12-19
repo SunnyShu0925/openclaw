@@ -1,214 +1,101 @@
-// Preaction tests cover CLI preaction hooks and command context setup.
+import path from "node:path";
 import { Command } from "commander";
-import { repoInstallSpec } from "openclaw/plugin-sdk/test-fixtures";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { loggingState } from "../../logging/state.js";
+import { captureEnv } from "../../test-utils/env.js";
+import { createNonExitingRuntimeEnv } from "../../test-utils/plugin-runtime-env.js";
+import { writeFixtureJsonSync } from "../cli-fixtures.test-support.js";
+import { isConfigSetJsonParseOnly } from "../config-output-mode.js";
 import { setCommandJsonMode } from "./json-mode.js";
-import { applyParentDefaultHelpAction } from "./parent-default-help.js";
-
-const DISCORD_REPO_INSTALL_SPEC = repoInstallSpec("discord");
+import {
+  registerPreActionCommandFixtures,
+  registerNativeExecutorPreActionTests,
+} from "./preaction.test-helpers.js";
+import { expectNoCalls } from "./program.test-helpers.js";
 
 const setVerboseMock = vi.fn();
 const emitCliBannerMock = vi.fn();
-type EnsureConfigReadyOptions = {
-  beforeStateMigrations?: () => Promise<boolean>;
-  commandPath?: string[];
-  requireConfig?: boolean;
-};
-const ensureConfigReadyMock = vi.fn<(_opts: EnsureConfigReadyOptions) => Promise<void>>(
-  async () => {},
-);
-const ensurePluginRegistryLoadedMock = vi.fn();
+const configReadyMock = vi.fn<typeof import("./config-guard.js").ensureConfigReady>(async () => {});
+const loadPluginsMock = vi.fn();
 const routeLogsToStderrMock = vi.fn();
-const prepareGatewayRunBootstrapMock = vi.fn(async () => true);
-const recheckGatewayRunBootstrapMock = vi.fn(async () => true);
-const reloadTrustedGatewayRunEnvironmentMock = vi.fn(async () => true);
+const prepareGatewayMock = vi.fn(async () => true);
+const recheckGatewayMock = vi.fn(async () => true);
+const reloadGatewayEnvMock = vi.fn(async () => true);
 
-const runtimeMock = {
-  log: vi.fn(),
-  error: vi.fn(),
-  writeStdout: vi.fn(),
-  writeJson: vi.fn(),
-  exit: vi.fn(),
-};
+const runtimeMock = vi.mocked(createNonExitingRuntimeEnv());
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
-vi.mock("../../globals.js", () => ({
-  setVerbose: setVerboseMock,
+// mock-isolation: Capture startup effects without changing process-wide logging or terminal output.
+vi.mock("../../globals.js", () => ({ setVerbose: setVerboseMock }));
+// mock-isolation: Capture startup effects without changing process-wide logging or terminal output.
+vi.mock("../../runtime.js", () => ({ defaultRuntime: runtimeMock }));
+// mock-isolation: Capture startup effects without changing process-wide logging or terminal output.
+vi.mock("../banner.js", () => ({ emitCliBanner: emitCliBannerMock }));
+// mock-isolation: Capture startup effects without changing process-wide logging or terminal output.
+vi.mock("../../logging/console.js", () => ({ routeLogsToStderr: routeLogsToStderrMock }));
+// mock-isolation: Control config readiness while testing preaction ordering.
+vi.mock("./config-guard.js", () => ({ ensureConfigReady: configReadyMock }));
+
+vi.mock("../../plugins/runtime/runtime-registry-loader.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../plugins/runtime/runtime-registry-loader.js")>()),
+  ensurePluginRegistryLoaded: loadPluginsMock,
 }));
 
-vi.mock("../../runtime.js", () => ({
-  defaultRuntime: runtimeMock,
+vi.mock("../state-dir-gateway-check.js", () => ({
+  checkCliGatewayStateDir: vi.fn(async () => ({ kind: "allow" })),
 }));
 
-vi.mock("../banner.js", () => ({
-  emitCliBanner: emitCliBannerMock,
-}));
-
-vi.mock("../../logging/console.js", () => ({
-  routeLogsToStderr: routeLogsToStderrMock,
-}));
-
-vi.mock("../cli-name.js", () => ({
-  resolveCliName: () => "openclaw",
-}));
-
-vi.mock("./config-guard.js", () => ({
-  ensureConfigReady: ensureConfigReadyMock,
-}));
-
-vi.mock("../plugin-registry.js", () => ({
-  ensurePluginRegistryLoaded: ensurePluginRegistryLoadedMock,
-}));
-
+// mock-isolation: Observe bootstrap ordering without selecting live Gateway state.
 vi.mock("../gateway-cli/pre-bootstrap.js", () => ({
-  prepareGatewayRunBootstrap: prepareGatewayRunBootstrapMock,
-  recheckGatewayRunBootstrap: recheckGatewayRunBootstrapMock,
-  reloadTrustedGatewayRunEnvironment: reloadTrustedGatewayRunEnvironmentMock,
+  prepareGatewayRunBootstrap: prepareGatewayMock,
+  recheckGatewayRunBootstrap: recheckGatewayMock,
+  reloadTrustedGatewayRunEnvironment: reloadGatewayEnvMock,
 }));
 
 let registerPreActionHooks: typeof import("./preaction.js").registerPreActionHooks;
 let originalProcessArgv: string[];
 let originalProcessTitle: string;
-let originalProcessTitleDescriptor: PropertyDescriptor | undefined;
-let observedProcessTitle: string;
-let originalNodeNoWarnings: string | undefined;
-let originalHideBanner: string | undefined;
+let originalEnv: ReturnType<typeof captureEnv>;
 let originalForceStderr: boolean;
-
-beforeAll(async () => {
-  ({ registerPreActionHooks } = await import("./preaction.js"));
-});
+let originalEarlyConsoleRoutingRestore: boolean | null;
 
 beforeEach(() => {
   vi.clearAllMocks();
   originalProcessArgv = [...process.argv];
   originalProcessTitle = process.title;
-  originalProcessTitleDescriptor = Object.getOwnPropertyDescriptor(process, "title");
-  observedProcessTitle = originalProcessTitle;
-  originalNodeNoWarnings = process.env.NODE_NO_WARNINGS;
-  originalHideBanner = process.env.OPENCLAW_HIDE_BANNER;
+  originalEnv = captureEnv(["NODE_NO_WARNINGS", "OPENCLAW_HIDE_BANNER"]);
   originalForceStderr = loggingState.forceConsoleToStderr;
-  // Worker-thread Vitest runs do not reliably mutate the real process title,
-  // so capture writes at the property boundary instead.
-  Object.defineProperty(process, "title", {
-    configurable: true,
-    enumerable: originalProcessTitleDescriptor?.enumerable ?? true,
-    get: () => observedProcessTitle,
-    set: (value: string) => {
-      observedProcessTitle = value;
-    },
-  });
+  originalEarlyConsoleRoutingRestore = loggingState.earlyConsoleRoutingRestore;
   loggingState.forceConsoleToStderr = false;
+  loggingState.earlyConsoleRoutingRestore = null;
   delete process.env.NODE_NO_WARNINGS;
   delete process.env.OPENCLAW_HIDE_BANNER;
 });
 
 afterEach(() => {
   process.argv = originalProcessArgv;
-  if (originalProcessTitleDescriptor && "value" in originalProcessTitleDescriptor) {
-    Object.defineProperty(process, "title", {
-      ...originalProcessTitleDescriptor,
-      value: originalProcessTitle,
-    });
-  } else if (originalProcessTitleDescriptor) {
-    Object.defineProperty(process, "title", originalProcessTitleDescriptor);
-  } else {
-    process.title = originalProcessTitle;
-  }
+  process.title = originalProcessTitle;
   loggingState.forceConsoleToStderr = originalForceStderr;
-  if (originalNodeNoWarnings === undefined) {
-    delete process.env.NODE_NO_WARNINGS;
-  } else {
-    process.env.NODE_NO_WARNINGS = originalNodeNoWarnings;
-  }
-  if (originalHideBanner === undefined) {
-    delete process.env.OPENCLAW_HIDE_BANNER;
-  } else {
-    process.env.OPENCLAW_HIDE_BANNER = originalHideBanner;
-  }
+  loggingState.earlyConsoleRoutingRestore = originalEarlyConsoleRoutingRestore;
+  originalEnv.restore();
 });
 
 describe("registerPreActionHooks", () => {
   let program: Command;
-  let preActionHook:
-    | ((thisCommand: Command, actionCommand: Command) => Promise<void> | void)
-    | null = null;
+  let preActionHook: Parameters<Command["hook"]>[1] | null = null;
 
   function buildProgram() {
-    const programLocal = new Command().name("openclaw");
-    programLocal
-      .command("agent")
-      .requiredOption("-m, --message <text>")
-      .option("--local")
-      .option("--json")
-      .action(() => {});
-    programLocal
-      .command("status")
-      .option("--json")
-      .action(() => {});
-    const gateway = programLocal
-      .command("gateway")
-      .option("--force")
-      .option("--reset")
-      .action(() => {});
-    gateway
-      .command("run")
-      .option("--force")
-      .option("--reset")
-      .action(() => {});
-    programLocal
-      .command("backup")
-      .command("create")
-      .option("--json")
-      .action(() => {});
-    programLocal
-      .command("doctor")
-      .option("--lint")
-      .action(() => {});
-    programLocal.command("completion").action(() => {});
-    programLocal.command("secrets").action(() => {});
-    programLocal
-      .command("agents")
-      .command("list")
-      .option("--json")
-      .action(() => {});
-    programLocal.command("configure").action(() => {});
-    programLocal.command("onboard").action(() => {});
-    const channels = programLocal.command("channels");
-    channels.command("add").action(() => {});
-    channels
-      .command("send")
-      .option("--json")
-      .action(() => {});
-    applyParentDefaultHelpAction(channels);
-    programLocal
-      .command("plugins")
-      .command("install")
-      .argument("<spec>")
-      .option("--marketplace <marketplace>")
-      .action(() => {});
-    programLocal
-      .command("update")
-      .command("status")
-      .option("--json")
-      .action(() => {});
-    programLocal
-      .command("message")
-      .command("send")
-      .option("--json")
-      .action(() => {});
-    const config = programLocal.command("config");
-    config.option("--section <section>");
-    setCommandJsonMode(config.command("set"), "parse-only")
+    const programLocal = new Command().name("openclaw").enablePositionalOptions();
+    registerPreActionCommandFixtures(programLocal);
+    const config = programLocal.command("config").option("--section <section>");
+    setCommandJsonMode(config.command("set"), "parse-only", ({ argv }) =>
+      isConfigSetJsonParseOnly(argv),
+    )
       .argument("<path>")
       .argument("<value>")
       .option("--json")
       .action(() => {});
-    config
-      .command("validate")
-      .option("--json")
-      .action(() => {});
-    config.command("schema").action(() => {});
     registerPreActionHooks(programLocal, "9.9.9-test");
     return programLocal;
   }
@@ -225,484 +112,234 @@ describe("registerPreActionHooks", () => {
     return current;
   }
 
-  async function runPreAction(params: { parseArgv: string[]; processArgv?: string[] }) {
-    process.argv = params.processArgv ?? [...params.parseArgv];
-    const actionCommand = resolveActionCommand(params.parseArgv);
+  async function runPreAction(command: string, argv = command) {
+    const parseArgv = command.split(" ");
+    process.argv = ["node", "openclaw", ...argv.split(" ")];
+    const actionCommand = resolveActionCommand(parseArgv);
     if (!preActionHook) {
       throw new Error("missing preAction hook");
     }
     await preActionHook(program, actionCommand);
   }
 
-  it("handles debug mode and config-only command preaction", async () => {
-    const processTitleSetSpy = vi.spyOn(process, "title", "set");
-    await runPreAction({
-      parseArgv: ["status"],
-      processArgv: ["node", "openclaw", "status", "--debug"],
-    });
+  async function parse(args: string[]) {
+    const parser = buildProgram();
+    process.argv = ["node", "openclaw", ...args];
+    await parser.parseAsync(process.argv);
+  }
 
-    expect(emitCliBannerMock).toHaveBeenCalledWith("9.9.9-test");
-    expect(setVerboseMock).toHaveBeenCalledWith(true);
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
+  function expectConfig(commandPath: string[], options = {}) {
+    expect(configReadyMock).toHaveBeenCalledWith({
       runtime: runtimeMock,
-      commandPath: ["status"],
+      measure: expect.any(Function),
+      commandPath,
+      ...options,
     });
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-    expect(processTitleSetSpy).toHaveBeenCalledWith("openclaw-status");
+  }
 
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["agents", "list"],
-      processArgv: ["node", "openclaw", "agents", "list"],
-    });
-
-    expect(setVerboseMock).toHaveBeenCalledWith(false);
-    expect(process.env.NODE_NO_WARNINGS).toBe("1");
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["agents", "list"],
-    });
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-    processTitleSetSpy.mockRestore();
+  registerNativeExecutorPreActionTests(() => registerPreActionHooks, {
+    config: configReadyMock,
+    plugins: loadPluginsMock,
+    banner: emitCliBannerMock,
   });
 
   it("runs gateway pre-bootstrap before full-CLI gateway bootstrap", async () => {
-    prepareGatewayRunBootstrapMock.mockResolvedValueOnce(false);
+    prepareGatewayMock.mockResolvedValueOnce(false);
     const gatewayRunCommand = resolveActionCommand(["gateway", "run"]);
     gatewayRunCommand.setOptionValueWithSource("force", true, "cli");
     try {
-      await runPreAction({
-        parseArgv: ["gateway", "run"],
-        processArgv: [
-          "node",
-          "openclaw",
-          "--log-level",
-          "debug",
-          "gateway",
-          "run",
-          "--raw-stream-path",
-          "--reset",
-          "--force",
-        ],
-      });
+      await runPreAction(
+        "gateway run",
+        "--log-level debug gateway run --raw-stream-path --reset --force",
+      );
     } finally {
       gatewayRunCommand.setOptionValueWithSource("force", false, "default");
     }
 
-    expect(prepareGatewayRunBootstrapMock).toHaveBeenCalledWith({
-      opts: { force: true, reset: false },
+    expect(prepareGatewayMock).toHaveBeenCalledWith({
+      opts: expect.objectContaining({ force: true, reset: false }),
       runtime: runtimeMock,
     });
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
+    expect(configReadyMock).not.toHaveBeenCalled();
   });
 
   it("passes the gateway config recheck to the state migration boundary", async () => {
-    await runPreAction({
-      parseArgv: ["gateway", "run"],
-      processArgv: ["node", "openclaw", "gateway", "run"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        beforeStateMigrations: expect.any(Function),
-        commandPath: ["gateway", "run"],
-      }),
-    );
-    const beforeStateMigrations = ensureConfigReadyMock.mock.calls[0]?.[0]?.beforeStateMigrations;
-    await beforeStateMigrations?.();
-    expect(recheckGatewayRunBootstrapMock).toHaveBeenCalledWith({
-      opts: { force: false, reset: false },
+    await runPreAction("gateway run");
+    expectConfig(["gateway", "run"], { beforeStatePreparation: expect.any(Function) });
+    const beforeStatePreparation = configReadyMock.mock.calls[0]?.[0]?.beforeStatePreparation;
+    await beforeStatePreparation?.();
+    expect(recheckGatewayMock).toHaveBeenCalledWith({
+      opts: expect.objectContaining({ force: false, reset: false }),
       runtime: runtimeMock,
     });
-    expect(reloadTrustedGatewayRunEnvironmentMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-    });
+    expect(reloadGatewayEnvMock).toHaveBeenCalledWith({ runtime: runtimeMock });
   });
 
-  it("loads plugins for text local agent runs", async () => {
-    await runPreAction({
-      parseArgv: ["agent"],
-      processArgv: ["node", "openclaw", "agent", "--local", "--message", "hi"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["agent", "hi"],
-    });
-    expect(ensurePluginRegistryLoadedMock).toHaveBeenCalledWith({
-      scope: "all",
-    });
-  });
-
-  it("loads plugins for json local agent runs", async () => {
-    await runPreAction({
-      parseArgv: ["agent"],
-      processArgv: ["node", "openclaw", "agent", "--local", "--message", "hi", "--json"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["agent", "hi"],
-      suppressDoctorStdout: true,
-    });
-    expect(ensurePluginRegistryLoadedMock).toHaveBeenCalledWith({
-      scope: "all",
-    });
-  });
-
-  it("keeps setup alias and channels add manifest-first", async () => {
-    await runPreAction({
-      parseArgv: ["onboard"],
-      processArgv: ["node", "openclaw", "onboard"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["onboard"],
-    });
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["channels", "add"],
-      processArgv: ["node", "openclaw", "channels", "add"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["channels", "add"],
-    });
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+  it.each(["onboard", "channels add"])("keeps %s manifest-first", async (command) => {
+    await runPreAction(command);
+    expectConfig(command.split(" "));
+    expectNoCalls(loadPluginsMock);
   });
 
   it("skips startup bootstrap for parent default help actions", async () => {
-    await runPreAction({
-      parseArgv: ["channels"],
-      processArgv: ["node", "openclaw", "channels"],
-    });
+    await runPreAction("channels");
 
-    expect(emitCliBannerMock).not.toHaveBeenCalled();
-    expect(setVerboseMock).not.toHaveBeenCalled();
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+    expectNoCalls(emitCliBannerMock, setVerboseMock, configReadyMock, loadPluginsMock);
   });
 
-  it("lets configure own config validation and plugin loading", async () => {
-    await runPreAction({
-      parseArgv: ["configure"],
-      processArgv: ["node", "openclaw", "configure"],
-    });
+  it("skips help/version preaction", async () => {
+    await runPreAction("status", "--version");
 
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+    expectNoCalls(emitCliBannerMock, setVerboseMock, configReadyMock);
   });
 
-  it("lets bare config own config validation and plugin loading", async () => {
-    await runPreAction({
-      parseArgv: ["config"],
-      processArgv: ["node", "openclaw", "config"],
-    });
+  it("bootstraps when Commander consumed --help as a required option value", async () => {
+    await parse(["agent", "--message", "--help", "--message", "hello"]);
 
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+    expect(setVerboseMock).toHaveBeenCalledOnce();
+    expect(configReadyMock).not.toHaveBeenCalled();
   });
 
-  it("lets guided config sections own config validation and plugin loading", async () => {
-    await runPreAction({
-      parseArgv: ["config"],
-      processArgv: ["node", "openclaw", "config", "--section", "models"],
-    });
+  it("does not select JSON output when Commander consumed --json as an option value", async () => {
+    await parse(["agent", "", "--message", "--json", "--message", "hello"]);
 
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+    expectNoCalls(configReadyMock, routeLogsToStderrMock);
   });
 
-  it("skips the config guard and plugin loading for doctor lint", async () => {
-    await runPreAction({
-      parseArgv: ["doctor"],
-      processArgv: ["node", "openclaw", "doctor", "--lint"],
-    });
-
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+  it.each([
+    ["config set gateway.auth.mode local --json", 0, false],
+    ["config set gateway.auth.mode local --dry-run --json", 1, true],
+    ["agents list", 0, undefined],
+  ] as const)("resolves early JSON log routing for %s", async (args, calls, forced) => {
+    loggingState.forceConsoleToStderr = true;
+    loggingState.earlyConsoleRoutingRestore = false;
+    await runPreAction(args);
+    expect(routeLogsToStderrMock).toHaveBeenCalledTimes(calls);
+    if (forced !== undefined) {
+      expect(loggingState.forceConsoleToStderr).toBe(forced);
+    }
   });
 
-  it("only allows invalid config for explicit official recovery reinstall requests", async () => {
-    await runPreAction({
-      parseArgv: ["plugins", "install", "@openclaw/discord"],
-      processArgv: ["node", "openclaw", "plugins", "install", "@openclaw/discord"],
-    });
+  it("keeps plain model output clean throughout Commander startup", async () => {
+    loggingState.forceConsoleToStderr = true;
+    loggingState.earlyConsoleRoutingRestore = false;
 
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["plugins", "install"],
-      allowInvalid: true,
-    });
+    await runPreAction("models aliases list", "models aliases list --plain");
 
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["plugins", "install", "@openclaw/discord@2026.5.22"],
-      processArgv: ["node", "openclaw", "plugins", "install", "@openclaw/discord@2026.5.22"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["plugins", "install"],
-      allowInvalid: true,
-    });
-
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["plugins", "install", "@openclaw/brave-plugin"],
-      processArgv: ["node", "openclaw", "plugins", "install", "@openclaw/brave-plugin"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["plugins", "install"],
-      allowInvalid: true,
-    });
-
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["plugins", "install", "@openclaw/slack"],
-      processArgv: ["node", "openclaw", "plugins", "install", "@openclaw/slack"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["plugins", "install"],
-      allowInvalid: true,
-    });
-
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["plugins", "install", "alpha"],
-      processArgv: ["node", "openclaw", "plugins", "install", "alpha"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["plugins", "install"],
-    });
-
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["plugins", "install", DISCORD_REPO_INSTALL_SPEC],
-      processArgv: ["node", "openclaw", "plugins", "install", DISCORD_REPO_INSTALL_SPEC],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["plugins", "install"],
-      allowInvalid: true,
-    });
-
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["plugins", "install", "@openclaw/discord", "--marketplace", "local/repo"],
-      processArgv: [
-        "node",
-        "openclaw",
-        "plugins",
-        "install",
-        "@openclaw/discord",
-        "--marketplace",
-        "local/repo",
-      ],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["plugins", "install"],
-    });
-  });
-
-  it("skips help/version preaction and respects banner opt-out", async () => {
-    await runPreAction({
-      parseArgv: ["status"],
-      processArgv: ["node", "openclaw", "--version"],
-    });
-
-    expect(emitCliBannerMock).not.toHaveBeenCalled();
-    expect(setVerboseMock).not.toHaveBeenCalled();
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-
-    vi.clearAllMocks();
-    process.env.OPENCLAW_HIDE_BANNER = "1";
-
-    await runPreAction({
-      parseArgv: ["status"],
-      processArgv: ["node", "openclaw", "status"],
-    });
-
-    expect(emitCliBannerMock).not.toHaveBeenCalled();
-    expect(ensureConfigReadyMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("applies --json stdout suppression only for explicit JSON output commands", async () => {
-    await runPreAction({
-      parseArgv: ["status"],
-      processArgv: ["node", "openclaw", "status", "--json"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["status"],
-      suppressDoctorStdout: true,
-    });
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["update", "status", "--json"],
-      processArgv: ["node", "openclaw", "update", "status", "--json"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["update", "status"],
-      suppressDoctorStdout: true,
-    });
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-
-    vi.clearAllMocks();
-    await runPreAction({
-      parseArgv: ["config", "set", "gateway.auth.mode", "{bad", "--json"],
-      processArgv: ["node", "openclaw", "config", "set", "gateway.auth.mode", "{bad", "--json"],
-    });
-
-    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
-      runtime: runtimeMock,
-      commandPath: ["config", "set"],
-    });
-  });
-
-  it("routes logs to stderr in --json mode so stdout stays clean", async () => {
-    await runPreAction({
-      parseArgv: ["channels", "send"],
-      processArgv: ["node", "openclaw", "channels", "send", "--json"],
-    });
-
+    expect(loggingState.forceConsoleToStderr).toBe(true);
     expect(routeLogsToStderrMock).toHaveBeenCalledOnce();
-
-    vi.clearAllMocks();
-
-    // config set --json is parse-only (not JSON output mode), should not route
-    await runPreAction({
-      parseArgv: ["config", "set", "gateway.auth.mode", "local", "--json"],
-      processArgv: ["node", "openclaw", "config", "set", "gateway.auth.mode", "local", "--json"],
-    });
-
-    expect(routeLogsToStderrMock).not.toHaveBeenCalled();
-
-    vi.clearAllMocks();
-
-    // non-json command should not route
-    await runPreAction({
-      parseArgv: ["agents", "list"],
-      processArgv: ["node", "openclaw", "agents", "list"],
-    });
-
-    expect(routeLogsToStderrMock).not.toHaveBeenCalled();
+    expect(emitCliBannerMock).not.toHaveBeenCalled();
+    expectConfig(["models", "aliases", "list"], { suppressDoctorStdout: true });
   });
 
-  it("does not preload plugins for agents list JSON output", async () => {
-    await runPreAction({
-      parseArgv: ["agents", "list"],
-      processArgv: ["node", "openclaw", "agents", "list", "--json"],
+  it("loads plugin recovery metadata only for an install", async () => {
+    const installConfigLoaded = vi.fn();
+    vi.doMock("../../plugins/install-config.js", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("../../plugins/install-config.js")>();
+      installConfigLoaded();
+      return actual;
     });
+    try {
+      const parser = new Command().name("openclaw");
+      const action = vi.fn();
+      parser
+        .command("infer")
+        .alias("capability")
+        .command("model")
+        .command("run")
+        .option("--local")
+        .option("--agent <id>")
+        .option("--prompt-stdin")
+        .action(action);
+      parser.command("update").action(action);
+      parser.command("plugins").command("install <spec>").action(action);
+      registerPreActionHooks(parser, "9.9.9-test");
+      const invoke = async (...args: string[]) => {
+        process.argv = ["node", "openclaw", ...args];
+        await parser.parseAsync(process.argv);
+      };
+      await invoke("capability", "model", "run", "--local", "--agent", "main", "--prompt-stdin");
+      expectConfig(["infer", "model", "run"]);
+      await invoke("update");
+      expect(configReadyMock).toHaveBeenCalledOnce();
+      expect(installConfigLoaded).not.toHaveBeenCalled();
 
-    expect(routeLogsToStderrMock).toHaveBeenCalledOnce();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+      const dir = tempDirs.make("openclaw-install-recovery-");
+      writeFixtureJsonSync(path.join(dir, "package.json"), {
+        openclaw: { install: { allowInvalidConfigRecovery: true } },
+      });
+      writeFixtureJsonSync(path.join(dir, "openclaw.plugin.json"), {
+        id: "recovery",
+        configSchema: { type: "object" },
+      });
+      await invoke("plugins", "install", dir);
+      expectConfig(["plugins", "install"], { allowInvalid: true });
+      expect(installConfigLoaded).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock("../../plugins/install-config.js");
+    }
   });
 
-  it("does not preload plugins for remote agent JSON output", async () => {
-    await runPreAction({
-      parseArgv: ["agent"],
-      processArgv: ["node", "openclaw", "agent", "--message", "hi", "--json"],
-    });
+  it.each([
+    { args: ["--prompt=--local", "--gateway"], validationOnly: true },
+    { args: ["--prompt", "hello", "--local"], validationOnly: false },
+  ])("uses parsed transport for $args", async ({ args, validationOnly }) => {
+    const parseProgram = new Command().name("openclaw").enablePositionalOptions();
+    const action = vi.fn();
+    parseProgram
+      .command("infer")
+      .command("model")
+      .command("run")
+      .requiredOption("--prompt <text>")
+      .option("--local", "Force local execution", false)
+      .option("--gateway", "Force Gateway execution", false)
+      .action(action);
+    registerPreActionHooks(parseProgram, "9.9.9-test");
+    process.argv = ["node", "openclaw", "infer", "model", "run", ...args];
 
-    expect(routeLogsToStderrMock).toHaveBeenCalledOnce();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+    await parseProgram.parseAsync(process.argv);
+
+    expect(action).toHaveBeenCalledOnce();
+    expect(configReadyMock).toHaveBeenCalledOnce();
+    const bootstrap = configReadyMock.mock.calls[0]?.[0];
+    if (validationOnly) {
+      expect(bootstrap).toHaveProperty("validateConfigOnly", true);
+    } else {
+      expect(bootstrap).not.toHaveProperty("validateConfigOnly");
+    }
   });
-
-  it("bypasses config guard for config validate", async () => {
-    await runPreAction({
-      parseArgv: ["config", "validate"],
-      processArgv: ["node", "openclaw", "config", "validate"],
-    });
-
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-  });
-
-  it("bypasses config guard for config validate when root option values are present", async () => {
-    await runPreAction({
-      parseArgv: ["config", "validate"],
-      processArgv: ["node", "openclaw", "--profile", "work", "config", "validate"],
-    });
-
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-  });
-
-  it("bypasses config guard for config schema", async () => {
-    await runPreAction({
-      parseArgv: ["config", "schema"],
-      processArgv: ["node", "openclaw", "config", "schema"],
-    });
-
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-  });
-
-  it("bypasses config guard for backup create", async () => {
-    await runPreAction({
-      parseArgv: ["backup", "create"],
-      processArgv: ["node", "openclaw", "backup", "create", "--json"],
-    });
-
-    expect(ensureConfigReadyMock).not.toHaveBeenCalled();
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
+  it.each([
+    ["gateway --token secret call health --json", true],
+    ["gateway --port 19083 health --json", false],
+    ["message send --json", true],
+  ] as const)("defers config preparation for %s", async (args, skipsPlugins) => {
+    await parse(args.split(" "));
+    expectNoCalls(configReadyMock);
+    if (skipsPlugins) {
+      expectNoCalls(loadPluginsMock);
+    }
   });
 
   it("routes logs to stderr during plugin loading in --json mode and restores after", async () => {
     let stderrDuringPluginLoad = false;
-    ensurePluginRegistryLoadedMock.mockImplementation(() => {
+    loadPluginsMock.mockImplementation(() => {
       stderrDuringPluginLoad = loggingState.forceConsoleToStderr;
     });
 
-    await runPreAction({
-      parseArgv: ["channels", "send"],
-      processArgv: ["node", "openclaw", "channels", "send", "--json"],
-    });
+    await runPreAction("channels send", "channels send --json");
 
-    expect(ensurePluginRegistryLoadedMock).toHaveBeenCalledWith({
-      scope: "configured-channels",
-    });
+    expect(loadPluginsMock).toHaveBeenCalledWith({ scope: "configured-channels" });
+    expect(routeLogsToStderrMock).toHaveBeenCalledOnce();
     expect(stderrDuringPluginLoad).toBe(true);
-    // Flag must be restored after plugin loading completes
     expect(loggingState.forceConsoleToStderr).toBe(false);
   });
 
-  it("does not preload plugins or route logs to stderr for agents list without --json", async () => {
-    await runPreAction({
-      parseArgv: ["agents", "list"],
-      processArgv: ["node", "openclaw", "agents", "list"],
-    });
-
-    expect(ensurePluginRegistryLoadedMock).not.toHaveBeenCalled();
-    expect(loggingState.forceConsoleToStderr).toBe(false);
-  });
-
-  beforeAll(() => {
+  beforeAll(async () => {
+    ({ registerPreActionHooks } = await import("./preaction.js"));
     program = buildProgram();
     const hooks = (
       program as unknown as {
-        _lifeCycleHooks?: {
-          preAction?: Array<(thisCommand: Command, actionCommand: Command) => Promise<void> | void>;
-        };
+        _lifeCycleHooks?: { preAction?: Array<Parameters<Command["hook"]>[1]> };
       }
     )["_lifeCycleHooks"]?.preAction;
     preActionHook = hooks?.[0] ?? null;

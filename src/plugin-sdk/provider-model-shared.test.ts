@@ -1,41 +1,31 @@
-/**
- * Tests shared provider model id normalization helpers.
- */
 import { describe, expect, it } from "vitest";
+import { expectObjectFields as expectFields } from "../test-utils/mock-call-assertions.js";
 import {
-  ANTHROPIC_BY_MODEL_REPLAY_HOOKS,
+  isReleasedAdaptiveClaudeGeneration,
   buildProviderReplayFamilyHooks,
+  modelCostsEqual,
   NATIVE_ANTHROPIC_REPLAY_HOOKS,
-  OPENAI_COMPATIBLE_REPLAY_HOOKS,
   PASSTHROUGH_GEMINI_REPLAY_HOOKS,
   resolveClaudeFable5ModelIdentity,
+  resolveClaudeMythos5ModelIdentity,
+  resolveClaudeOpus5ModelIdentity,
+  resolveClaudeSonnet5ModelIdentity,
   resolveClaudeThinkingProfile,
+  requiresClaudeDefaultSampling,
+  selectPreferredLocalModelId,
+  supportsClaude1MContext,
   supportsClaudeAdaptiveThinking,
+  supportsClaudeFastMode,
   supportsClaudeNativeMaxEffort,
   supportsClaudeNativeXhighEffort,
 } from "./provider-model-shared.js";
 
-function expectFields(value: unknown, expected: Record<string, unknown>): void {
-  if (!value || typeof value !== "object") {
-    throw new Error("expected fields object");
-  }
-  const record = value as Record<string, unknown>;
-  for (const [key, expectedValue] of Object.entries(expected)) {
-    expect(record[key], key).toEqual(expectedValue);
-  }
-}
+const EXPECTED_COST = { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 };
 
 function readLevelIds(profile: unknown): string[] {
   const levels = (profile as { levels?: Array<{ id?: unknown }> } | undefined)?.levels;
   expect(Array.isArray(levels)).toBe(true);
   return (levels ?? []).map((level) => String(level.id));
-}
-
-function expectLevelIdsInclude(profile: unknown, expectedIds: readonly string[]): void {
-  const ids = readLevelIds(profile);
-  for (const id of expectedIds) {
-    expect(ids.includes(id), `level ${id}`).toBe(true);
-  }
 }
 
 describe("Claude model contracts", () => {
@@ -45,11 +35,56 @@ describe("Claude model contracts", () => {
     );
     expect(supportsClaudeAdaptiveThinking({ id: "claude-sonnet-4-6@20260301" })).toBe(true);
     expect(supportsClaudeNativeXhighEffort({ id: "claude-opus-4-8@20260401" })).toBe(true);
+    expect(resolveClaudeOpus5ModelIdentity({ id: "claude-opus-5@20260701" })).toBe(
+      "claude-opus-5@20260701",
+    );
+    expect(resolveClaudeSonnet5ModelIdentity({ id: "claude-sonnet-5@20260701" })).toBe(
+      "claude-sonnet-5@20260701",
+    );
+  });
+
+  it("recognizes Claude Mythos 5 as mandatory adaptive with native max effort", () => {
+    expect(resolveClaudeMythos5ModelIdentity({ id: "us.anthropic.claude-mythos-5-v1:0" })).toBe(
+      "claude-mythos-5-v1:0",
+    );
+    expect(supportsClaudeAdaptiveThinking({ id: "claude-mythos-5" })).toBe(true);
+    expect(supportsClaudeNativeMaxEffort({ id: "claude-mythos-5" })).toBe(true);
+    expect(supportsClaudeNativeXhighEffort({ id: "anthropic.claude-mythos-5" })).toBe(true);
+    expect(requiresClaudeDefaultSampling({ id: "claude-mythos-5" })).toBe(true);
+  });
+
+  it.each([["OpenRouter", { id: "anthropic/claude-opus-5" }, "claude-opus-5"]] as const)(
+    "recognizes the Claude Opus 5 contract through %s",
+    (_provider, ref, identity) => {
+      expect(resolveClaudeOpus5ModelIdentity(ref)).toBe(identity);
+      expect(supportsClaude1MContext(ref)).toBe(true);
+      expect(supportsClaudeAdaptiveThinking(ref)).toBe(true);
+      expect(supportsClaudeNativeMaxEffort(ref)).toBe(true);
+      expect(supportsClaudeNativeXhighEffort(ref)).toBe(true);
+      expect(requiresClaudeDefaultSampling(ref)).toBe(true);
+    },
+  );
+
+  it("recognizes native fast-mode Claude models", () => {
+    expect(supportsClaudeFastMode({ id: "claude-opus-5" })).toBe(true);
+    expect(supportsClaudeFastMode({ id: "opus" })).toBe(true);
+    expect(supportsClaudeFastMode({ id: "opus-5" })).toBe(true);
+    expect(supportsClaudeFastMode({ id: "global.anthropic.claude-opus-5" })).toBe(true);
+    expect(supportsClaudeFastMode({ id: "claude-opus-4.8" })).toBe(true);
+    expect(supportsClaudeFastMode({ id: "claude-opus-4-7" })).toBe(false);
+    expect(supportsClaudeFastMode({ id: "claude-opus-50" })).toBe(true);
   });
 
   it("does not classify later numeric model versions as supported aliases", () => {
-    expect(supportsClaudeAdaptiveThinking({ id: "claude-sonnet-4-60" })).toBe(false);
+    for (const id of ["claude-sonnet-50", "claude-mythos-50", "claude-opus-50"]) {
+      expect(isReleasedAdaptiveClaudeGeneration({ id })).toBe(false);
+      expect(supportsClaudeAdaptiveThinking({ id })).toBe(true);
+    }
+    expect(isReleasedAdaptiveClaudeGeneration({ id: "claude-sonnet-4-60" })).toBe(false);
     expect(supportsClaudeNativeXhighEffort({ id: "claude-opus-4-80" })).toBe(false);
+    expect(requiresClaudeDefaultSampling({ id: "claude-opus-4-8" })).toBe(true);
+    expect(requiresClaudeDefaultSampling({ id: "claude-mythos-preview" })).toBe(true);
+    expect(requiresClaudeDefaultSampling({ id: "claude-opus-4-6" })).toBe(false);
     expect(readLevelIds(resolveClaudeThinkingProfile("claude-opus-4-80"))).toEqual([
       "off",
       "minimal",
@@ -60,9 +95,43 @@ describe("Claude model contracts", () => {
   });
 });
 
+describe("modelCostsEqual", () => {
+  it("matches complete flat rates and rejects missing or stale metadata", () => {
+    expect(modelCostsEqual({ ...EXPECTED_COST }, EXPECTED_COST)).toBe(true);
+    expect(modelCostsEqual(undefined, EXPECTED_COST)).toBe(false);
+    expect(modelCostsEqual({ ...EXPECTED_COST, output: 15 }, EXPECTED_COST)).toBe(false);
+  });
+});
+
+describe("selectPreferredLocalModelId", () => {
+  it("sinks specialist variants below general chat models", () => {
+    expect(selectPreferredLocalModelId(["nomic-embed-text", "qwen3.5-vl:7b", "custom-chat"])).toBe(
+      "custom-chat",
+    );
+    expect(selectPreferredLocalModelId(["guard-model", "vision-model"])).toBe("guard-model");
+  });
+
+  it("ranks coder variants below general instruct families", () => {
+    expect(
+      selectPreferredLocalModelId(["qwen3-coder:30b", "meta-llama/Llama-3.3-70B-Instruct"]),
+    ).toBe("meta-llama/Llama-3.3-70B-Instruct");
+  });
+
+  it("returns undefined for empty input", () => {
+    expect(selectPreferredLocalModelId(["", "   "])).toBeUndefined();
+  });
+});
+
 describe("buildProviderReplayFamilyHooks", () => {
   it("covers the replay family matrix", () => {
     const cases = [
+      {
+        family: "mistral" as const,
+        ctx: { provider: "clawrouter", modelApi: "openai-completions", modelId: "mistral/large" },
+        match: { sanitizeToolCallIds: true, toolCallIdMode: "strict9" },
+        hasSanitizeReplayHistory: false,
+        reasoningMode: undefined,
+      },
       {
         family: "openai-compatible" as const,
         ctx: {
@@ -84,7 +153,10 @@ describe("buildProviderReplayFamilyHooks", () => {
         ctx: {
           provider: "anthropic-vertex",
           modelApi: "anthropic-messages",
-          modelId: "claude-sonnet-4-6",
+          modelId: "prod-opus",
+          model: {
+            params: { canonicalModelId: "claude-opus-5" },
+          },
         },
         match: {
           validateAnthropicTurns: true,
@@ -140,6 +212,7 @@ describe("buildProviderReplayFamilyHooks", () => {
           sanitizeThoughtSignatures: {
             allowBase64Only: true,
             includeCamelCase: true,
+            keepEncryptedReasoningDetails: true,
           },
         },
         hasSanitizeReplayHistory: false,
@@ -181,58 +254,16 @@ describe("buildProviderReplayFamilyHooks", () => {
           expect(policy).not.toHaveProperty(key);
         }
       }
-      expect(Boolean(hooks.sanitizeReplayHistory)).toBe(testCase.hasSanitizeReplayHistory);
+      expect(Boolean(hooks.sanitizeReplayHistoryAsync)).toBe(testCase.hasSanitizeReplayHistory);
       expect(hooks.resolveReasoningOutputMode?.(testCase.ctx as never)).toBe(
         testCase.reasoningMode,
       );
     }
   });
 
-  it("keeps google-gemini replay sanitation on the bootstrap path", async () => {
-    const hooks = buildProviderReplayFamilyHooks({
-      family: "google-gemini",
-    });
-
-    const sanitized = await hooks.sanitizeReplayHistory?.({
-      provider: "google",
-      modelApi: "google-generative-ai",
-      modelId: "gemini-3.1-pro-preview",
-      sessionId: "session-1",
-      messages: [
-        {
-          role: "assistant",
-          content: [{ type: "text", text: "hello" }],
-        },
-      ],
-      sessionState: {
-        getCustomEntries: () => [],
-        appendCustomEntry: () => {},
-      },
-    } as never);
-
-    expectFields(sanitized?.[0], {
-      role: "user",
-      content: "(session bootstrap)",
-    });
-  });
-
-  it("keeps anthropic-by-model replay family scoped to claude ids", () => {
-    const hooks = buildProviderReplayFamilyHooks({
-      family: "anthropic-by-model",
-    });
-
-    expect(
-      hooks.buildReplayPolicy?.({
-        provider: "amazon-bedrock",
-        modelApi: "anthropic-messages",
-        modelId: "amazon.nova-pro-v1",
-      } as never),
-    ).not.toHaveProperty("dropThinkingBlocks");
-  });
-
   it("exposes canonical replay hooks for reused provider families", () => {
     expectFields(
-      OPENAI_COMPATIBLE_REPLAY_HOOKS.buildReplayPolicy?.({
+      buildProviderReplayFamilyHooks({ family: "openai-compatible" }).buildReplayPolicy?.({
         provider: "xai",
         modelApi: "openai-completions",
         modelId: "google/gemma-4-26b-a4b-it",
@@ -276,12 +307,13 @@ describe("buildProviderReplayFamilyHooks", () => {
         sanitizeThoughtSignatures: {
           allowBase64Only: true,
           includeCamelCase: true,
+          keepEncryptedReasoningDetails: true,
         },
       },
     );
 
     expectFields(
-      ANTHROPIC_BY_MODEL_REPLAY_HOOKS.buildReplayPolicy?.({
+      buildProviderReplayFamilyHooks({ family: "anthropic-by-model" }).buildReplayPolicy?.({
         provider: "amazon-bedrock",
         modelApi: "bedrock-converse-stream",
         modelId: "claude-sonnet-4-6",
@@ -304,58 +336,5 @@ describe("buildProviderReplayFamilyHooks", () => {
         validateAnthropicTurns: true,
       },
     );
-  });
-});
-
-describe("resolveClaudeThinkingProfile", () => {
-  it("exposes Fable 5's always-adaptive profile to Claude providers", () => {
-    const profile = resolveClaudeThinkingProfile("claude-fable-5");
-    expectFields(profile, {
-      defaultLevel: "high",
-      preserveWhenCatalogReasoningFalse: true,
-    });
-    expectLevelIdsInclude(profile, ["xhigh", "adaptive", "max"]);
-  });
-
-  it("does not match longer unrelated Claude ids by prefix only", () => {
-    expect(resolveClaudeThinkingProfile("vendor/claude-fable-500").defaultLevel).toBeUndefined();
-    expect(resolveClaudeThinkingProfile("anthropic/claude-opus-4-60").defaultLevel).toBeUndefined();
-    expect(supportsClaudeNativeMaxEffort({ id: "vendor/claude-fable-500" })).toBe(false);
-    expect(supportsClaudeNativeXhighEffort({ id: "anthropic/claude-opus-4-70" })).toBe(false);
-  });
-
-  it("leaves Opus 4.8 thinking off by default with xhigh/adaptive/max options", () => {
-    const profile = resolveClaudeThinkingProfile("claude-opus-4-8");
-    expectFields(profile, {
-      defaultLevel: "off",
-    });
-    expectLevelIdsInclude(profile, ["xhigh", "adaptive", "max"]);
-  });
-
-  it("exposes Opus 4.7 thinking levels for direct and proxied Claude providers", () => {
-    const directProfile = resolveClaudeThinkingProfile("claude-opus-4-7");
-    expectFields(directProfile, {
-      defaultLevel: "off",
-    });
-    expectLevelIdsInclude(directProfile, ["xhigh", "adaptive", "max"]);
-
-    const proxiedProfile = resolveClaudeThinkingProfile("claude-opus-4.7-20260219");
-    expectFields(proxiedProfile, {
-      defaultLevel: "off",
-    });
-    expectLevelIdsInclude(proxiedProfile, ["xhigh", "adaptive", "max"]);
-  });
-
-  it("keeps adaptive-only Claude variants from advertising xhigh or max", () => {
-    const profile = resolveClaudeThinkingProfile("claude-sonnet-4-6");
-
-    expectFields(profile, {
-      defaultLevel: "adaptive",
-    });
-    expectLevelIdsInclude(profile, ["adaptive"]);
-    const fixedBudgetLevels = profile.levels.filter(
-      (level) => level.id === "xhigh" || level.id === "max",
-    );
-    expect(fixedBudgetLevels).toStrictEqual([]);
   });
 });

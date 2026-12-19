@@ -1,56 +1,77 @@
-import { definePage } from "@openclaw/uirouter";
-import { html } from "lit";
+import { definePage, type RouteLoaderOptions } from "@openclaw/uirouter";
+import { routePageSpec } from "../../app-route-paths.ts";
 import type { ApplicationContext } from "../../app/context.ts";
-import { loadSkillStatusReport } from "../../lib/skills/index.ts";
-import type { SkillsRouteData } from "./skills-page.ts";
+import { hasOperatorReadAccess } from "../../app/operator-access.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { loadSkillStatusReport } from "../../lib/skills/status-report.ts";
+import { skillsRouteLocation } from "./route-location.ts";
+import type { SkillsRouteData } from "./view-types.ts";
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function defineSkillsPage(routeId: "skills" | "skill-settings", surface: "discovery" | "settings") {
+  return definePage({
+    ...routePageSpec(routeId),
+    loaderDeps: (_context: ApplicationContext, location) =>
+      new URLSearchParams(skillsRouteLocation(location).search).get("agent") ?? "",
+    loader: async (
+      context: ApplicationContext,
+      options: RouteLoaderOptions,
+    ): Promise<SkillsRouteData> => {
+      const requestedAgentId = new URLSearchParams(
+        skillsRouteLocation(options.location).search,
+      ).get("agent");
+      const gateway = context.gateway;
+      const gatewaySnapshot = gateway.snapshot;
+      const agents = context.agents;
+      const selectionOwner =
+        surface === "settings" ? context.settingsAgentSelection : context.agentSelection;
+      const selection = selectionOwner.state;
+      const selectionIntentRevision = selectionOwner.intentRevision;
+      const client = gatewaySnapshot.client;
+      let error: string | null = null;
+      let selectedAgentId: string | null = null;
+      if (gatewaySnapshot.phase === "connected" && client) {
+        try {
+          const loadedAgentsList = await agents.ensureList();
+          const agentId = requestedAgentId ?? selection.selectedId ?? loadedAgentsList?.defaultId;
+          selectedAgentId = loadedAgentsList?.agents.some((agent) => agent.id === agentId)
+            ? (agentId ?? null)
+            : null;
+        } catch (err) {
+          error = formatUiError(err);
+        }
+      }
+      const current = gateway.snapshot;
+      const reportRead =
+        client &&
+        selectedAgentId &&
+        options.shouldRun() &&
+        current.phase === "connected" &&
+        current.client === client &&
+        current.hello === gatewaySnapshot.hello &&
+        hasOperatorReadAccess(current.hello?.auth ?? null) &&
+        selectionOwner.intentRevision === selectionIntentRevision
+          ? loadSkillStatusReport(client, selectedAgentId)
+          : undefined;
+      void reportRead?.catch(() => undefined);
+      return {
+        gateway,
+        gatewaySnapshot,
+        agents,
+        requestedAgentId,
+        selectedAgentId,
+        selectionIntentRevision,
+        reportRead,
+        error,
+      };
+    },
+    component: () =>
+      import("./skills-page.tsx").then((module) => ({
+        renderSolid: module.createSkillsRenderer(surface),
+      })),
+  });
 }
 
-async function loadSkillsRouteData(context: ApplicationContext): Promise<SkillsRouteData> {
-  const gateway = context.gateway.snapshot;
-  const client = gateway.client;
-  if (!gateway.connected || !client) {
-    return {
-      connected: false,
-      agentsList: null,
-      selectedAgentId: null,
-      report: null,
-      error: null,
-    };
-  }
-
-  let error: string | null = null;
-  let agentsList: SkillsRouteData["agentsList"] = null;
-  let report: SkillsRouteData["report"] = null;
-  try {
-    agentsList = await context.agents.ensureList();
-  } catch (err) {
-    error = errorMessage(err);
-  }
-  try {
-    report = (await loadSkillStatusReport(client, null)) ?? null;
-  } catch (err) {
-    error ??= errorMessage(err);
-  }
-  return {
-    connected: true,
-    agentsList,
-    selectedAgentId: null,
-    report,
-    error,
-  };
-}
-
-export const page = definePage({
-  id: "skills",
-  path: "/skills",
-  loader: loadSkillsRouteData,
-  component: () =>
-    import("./skills-page.ts").then(() => ({
-      header: true,
-      render: (data: SkillsRouteData | undefined) =>
-        html`<openclaw-skills-page .routeData=${data}></openclaw-skills-page>`,
-    })),
-});
+export const pages = [
+  defineSkillsPage("skills", "discovery"),
+  defineSkillsPage("skill-settings", "settings"),
+] as const;

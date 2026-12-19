@@ -1,7 +1,6 @@
 #!/usr/bin/env -S node --import tsx
-// Openclaw Npm Postpublish Verify script supports OpenClaw repository automation.
 
-import { createPublicKey, verify as verifySignature } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -12,41 +11,53 @@ import {
   realpathSync,
   rmSync,
 } from "node:fs";
-import { builtinModules } from "node:module";
-import { createRequire } from "node:module";
+import { builtinModules, createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import {
-  dirname,
-  isAbsolute,
-  join,
-  posix as pathPosix,
-  relative,
-  win32 as pathWin32,
-} from "node:path";
+import { isAbsolute, join, posix as pathPosix, relative, win32 as pathWin32 } from "node:path";
 import { pathToFileURL } from "node:url";
-import { formatErrorMessage } from "../src/infra/errors.ts";
-import { BUNDLED_RUNTIME_SIDECAR_PATHS } from "../src/plugins/runtime-sidecar-paths.ts";
-import { readBoundedResponseText } from "./lib/bounded-response.ts";
-import { listBundledPluginPackArtifacts } from "./lib/bundled-plugin-build-entries.mjs";
+import { collectPackageRootImports } from "../src/infra/package-root-imports.js";
+import { packageActivationRuntimeEntrypoint } from "../src/infra/package-update-activation-runtime-assets.js";
+import {
+  readRuntimeDependencyOwnership,
+  RUNTIME_DEPENDENCY_OWNERSHIP_RELATIVE_PATH,
+  type RuntimeDependencyOwnership,
+} from "../src/infra/runtime-dependency-ownership.js";
+import { managedHandoffRuntimeEntrypoint } from "../src/infra/update-managed-service-handoff-runtime-assets.js";
+import { WORKER_BUNDLE_CHUNK_PATH_PATTERN } from "../src/shared/worker-bundle-hash.js";
+import { readBoundedResponseText } from "./lib/bounded-response.mjs";
+import { bundledModuleRegions } from "./lib/bundled-module-regions.mjs";
+import { formatErrorMessage, formatErrorMessageWithCauses } from "./lib/error-format.mts";
+import { verifyNpmRegistrySignatures } from "./lib/npm-registry-signatures.mjs";
 import { runNpmVerifyCommand } from "./lib/npm-verify-exec.ts";
+import {
+  comparePackageDistInventory,
+  PACKAGE_DIST_INVENTORY_RELATIVE_PATH,
+} from "./lib/package-dist-inventory-contract.mts";
 import {
   collectRuntimeDependencySpecs,
   packageNameFromSpecifier,
-} from "./lib/plugin-package-dependencies.mjs";
-import { runInstalledWorkspaceBootstrapSmoke } from "./lib/workspace-bootstrap-smoke.mjs";
-import { parseReleaseVersion, resolveNpmCommandInvocation } from "./openclaw-npm-release-check.ts";
+} from "./lib/plugin-package-dependencies.mts";
+import { escapeRegExp } from "./lib/regexp.mjs";
+import { classifyReleaseTrain, parseReleaseVersion } from "./lib/release-version.mjs";
+import { runInstalledWorkspaceBootstrapSmoke } from "./lib/workspace-bootstrap-smoke.mts";
+import { resolveNpmCommandInvocation } from "./openclaw-npm-release-check.ts";
+import { verifyReleaseToolingIdentity } from "./release-tooling-identity.mjs";
 import { buildCmdExeCommandLine, resolveWindowsCmdExePath } from "./windows-cmd-helpers.mjs";
 
 type InstalledPackageJson = {
+  main?: unknown;
+  bin?: unknown;
+  exports?: unknown;
+  name?: string;
   version?: string;
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
 };
 
-type InstalledBundledExtensionPackageJson = {
-  dependencies?: Record<string, string>;
-  optionalDependencies?: Record<string, string>;
-};
+type InstalledBundledExtensionPackageJson = Pick<
+  InstalledPackageJson,
+  "dependencies" | "optionalDependencies"
+>;
 
 type InstalledBundledExtensionManifestRecord = {
   id: string;
@@ -57,33 +68,27 @@ type InstalledBundledExtensionManifestRecord = {
 const MAX_BUNDLED_EXTENSION_MANIFEST_BYTES = 1024 * 1024;
 const LEGACY_CONTEXT_ENGINE_UNRESOLVED_RUNTIME_MARKER =
   "Failed to load legacy context engine runtime.";
-const PUBLISHED_BUNDLED_RUNTIME_SIDECAR_PATHS = BUNDLED_RUNTIME_SIDECAR_PATHS.filter(
-  (relativePath) => listBundledPluginPackArtifacts().includes(relativePath),
-);
 const NODE_BUILTIN_MODULES = new Set(builtinModules.map((name) => name.replace(/^node:/u, "")));
 const MAX_INSTALLED_ROOT_PACKAGE_JSON_BYTES = 1024 * 1024;
 const MAX_INSTALLED_ROOT_DIST_JS_BYTES = 6 * 1024 * 1024;
-// Keep the dependency scan bounded while allowing headroom for generated root chunks.
-const MAX_INSTALLED_ROOT_DIST_JS_FILES = 10_000;
+const MAX_INSTALLED_WORKER_DEPLOY_DIST_JS_BYTES = 80 * 1024 * 1024;
+const MAX_INSTALLED_ROOT_DIST_JS_FILES = 20_000;
+const MAX_INSTALLED_WORKER_DIST_JS_FILES = 10_000;
+const MAX_INSTALLED_BUNDLED_PLUGIN_FILES = 20_000;
 const ROOT_DIST_JAVASCRIPT_MODULE_FILE_RE = /\.(?:c|m)?js$/u;
+const SELF_CONTAINED_RUNTIME_PATHS = new Set([
+  packageActivationRuntimeEntrypoint.distWorkerPath,
+  managedHandoffRuntimeEntrypoint.distWorkerPath,
+]);
 const OPTIONAL_OR_EXTERNALIZED_RUNTIME_IMPORTS = new Set([
-  // Optional A2UI markdown renderer. The Canvas host bundle catches the missing
-  // package and falls back when the optional renderer is unavailable.
   "@a2ui/markdown-it",
   "@discordjs/opus",
   "@lancedb/lancedb",
-  // Feishu/Lark remains a bundled plugin package. Root dist can retain orphaned
-  // lazy chunks from the plugin build even though dist/extensions/feishu is
-  // externalized from the root package scan.
   "@larksuiteoapi/node-sdk",
-  // Discord remains an official external plugin. The root package can retain
-  // orphaned lazy chunks from the plugin build, but the plugin owns prism-media.
   "prism-media",
   "@matrix-org/matrix-sdk-crypto-nodejs",
   "link-preview-js",
   "matrix-js-sdk",
-  // Public plugin SDK contract helpers are intentionally test-only entrypoints.
-  // Consumers importing them run under their own Vitest dev dependency.
   "vitest",
 ]);
 const require = createRequire(import.meta.url);
@@ -93,13 +98,13 @@ type DistJavaScriptFileListResult =
   | { files: string[]; limitExceeded: false }
   | { files: string[]; limit: number; limitExceeded: true };
 
-export type PublishedInstallScenario = {
-  name: string;
-  installSpecs: string[];
-  expectedVersion: string;
-};
+type InstalledRootDistJavaScriptReadResult =
+  | { error: string; ok: false }
+  | { ok: true; relativePath: string; source: string | null };
 
-export type OpenClawNpmPostpublishVerifyArgs =
+type PublishedInstallScenario = ReturnType<typeof buildPublishedInstallScenarios>[number];
+
+type OpenClawNpmPostpublishVerifyArgs =
   | {
       help: false;
       version: string;
@@ -128,20 +133,20 @@ export function parseOpenClawNpmPostpublishVerifyArgs(
     throw new Error(`Unknown openclaw npm postpublish verifier option: ${version}`);
   }
   const extraArg = args[1]?.trim();
-  if (extraArg) {
+  if (args.length > 1) {
     throw new Error(`Unexpected openclaw npm postpublish verifier argument: ${extraArg}`);
   }
   return { help: false, version };
 }
 
-export function buildPublishedInstallScenarios(version: string): PublishedInstallScenario[] {
+export function buildPublishedInstallScenarios(version: string) {
   const parsed = parseReleaseVersion(version);
   if (parsed === null) {
     throw new Error(`Unsupported release version "${version}".`);
   }
 
   const exactSpec = `openclaw@${version}`;
-  const scenarios: PublishedInstallScenario[] = [
+  const scenarios = [
     {
       name: "fresh-exact",
       installSpecs: [exactSpec],
@@ -160,15 +165,27 @@ export function buildPublishedInstallScenarios(version: string): PublishedInstal
   return scenarios;
 }
 
-type NpmRegistryKey = {
-  key: string;
-  keyid: string;
-};
-
-type NpmRegistrySignature = {
-  keyid: string;
-  sig: string;
-};
+export function resolvePublishedInstallSourceVerification(
+  sourceRoot: string,
+  expectedVersion: string,
+): Pick<
+  Parameters<typeof collectInstalledPackageErrors>[0],
+  "additionalCompanionManifestRoots" | "allowLegacyGeneratedOwnership"
+> {
+  const packageJsonPath = join(sourceRoot, "package.json");
+  const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf8")) as InstalledPackageJson;
+  if (packageJson.name !== "openclaw" || packageJson.version !== expectedVersion) {
+    throw new Error(
+      `source checkout version mismatch: expected openclaw@${expectedVersion}, found ${packageJson.name ?? "<missing>"}@${packageJson.version ?? "<missing>"}.`,
+    );
+  }
+  return {
+    additionalCompanionManifestRoots: [join(sourceRoot, "extensions")],
+    allowLegacyGeneratedOwnership: !existsSync(
+      join(sourceRoot, "scripts/lib/runtime-dependency-ownership-build-plugin.mts"),
+    ),
+  };
+}
 
 type NpmRegistryAttestation = {
   bundle?: {
@@ -179,10 +196,7 @@ type NpmRegistryAttestation = {
   predicateType?: string;
 };
 
-type NpmProvenanceVerificationPolicy = {
-  certificateIdentityURI: string;
-  certificateIssuer: string;
-};
+type NpmProvenanceVerificationPolicy = ReturnType<typeof resolveNpmProvenanceVerificationPolicy>;
 
 type VerifyNpmProvenanceBundle = (
   bundle: unknown,
@@ -199,6 +213,12 @@ type NpmProvenanceStatement = {
           repository?: string;
         };
       };
+      resolvedDependencies?: Array<{
+        digest?: {
+          gitCommit?: string;
+        };
+        uri?: string;
+      }>;
     };
     runDetails?: {
       builder?: {
@@ -222,60 +242,24 @@ const NPM_REGISTRY_RESPONSE_BODY_MAX_BYTES = 4 * 1024 * 1024;
 const NPM_REGISTRY_PROVENANCE_ATTEMPTS = 30;
 const NPM_REGISTRY_PROVENANCE_RETRY_MAX_DELAY_MS = 10_000;
 
+type ReleasePublishWorkflowIdentity = { ref: string; sha: string };
+type VerifyDerivedReleasePublishWorkflow = (identity: ReleasePublishWorkflowIdentity) => void;
+
 type FetchRegistryJsonOptions = {
   fetchImpl?: typeof fetch;
   maxBodyBytes?: number;
   timeoutMs?: number;
 };
 
-export function verifyNpmRegistrySignatures(params: {
-  integrity: string;
-  keys: NpmRegistryKey[];
-  packageName: string;
-  signatures: NpmRegistrySignature[];
-  version: string;
-}): void {
-  if (!params.integrity.startsWith("sha512-")) {
-    throw new Error(`npm registry integrity is missing a sha512 digest for ${params.packageName}.`);
-  }
-  if (params.signatures.length === 0) {
-    throw new Error(
-      `npm registry returned no signatures for ${params.packageName}@${params.version}.`,
-    );
-  }
-
-  const payload = `${params.packageName}@${params.version}:${params.integrity}`;
-  for (const signature of params.signatures) {
-    const key = params.keys.find((candidate) => candidate.keyid === signature.keyid);
-    if (!key) {
-      continue;
-    }
-    const publicKey = createPublicKey({
-      key: Buffer.from(key.key, "base64"),
-      format: "der",
-      type: "spki",
-    });
-    if (
-      verifySignature(
-        "sha256",
-        Buffer.from(payload, "utf8"),
-        publicKey,
-        Buffer.from(signature.sig, "base64"),
-      )
-    ) {
-      return;
-    }
-  }
-
-  throw new Error(
-    `npm registry signatures did not verify for ${params.packageName}@${params.version}.`,
-  );
-}
-
 function resolveNpmProvenanceVerificationPolicy(
   statement: NpmProvenanceStatement,
   version: string,
-): NpmProvenanceVerificationPolicy {
+  expectedWorkflow?: {
+    ref?: string;
+    sha?: string;
+    verifyDerived?: VerifyDerivedReleasePublishWorkflow;
+  },
+) {
   const parsedVersion = parseReleaseVersion(version);
   if (parsedVersion === null) {
     throw new Error(`Unsupported release version "${version}".`);
@@ -283,9 +267,58 @@ function resolveNpmProvenanceVerificationPolicy(
   const workflow = statement.predicate?.buildDefinition?.externalParameters?.workflow;
   const workflowRef = workflow?.ref;
   const expectedReleaseRef = `refs/heads/release/${parsedVersion.baseVersion}`;
+  const isExpectedExtendedStableRef =
+    classifyReleaseTrain(parsedVersion) === "extended-stable" &&
+    workflowRef === `refs/heads/extended-stable/${parsedVersion.year}.${parsedVersion.month}.33`;
+  const protectedReleasePublishMatch =
+    /^refs\/tags\/release-publish\/([a-f0-9]{12})-[1-9][0-9]*$/u.exec(workflowRef ?? "");
+  let protectedReleasePublishTrusted = false;
+  if (protectedReleasePublishMatch) {
+    const expectedDependencyUri = `git+${NPM_PROVENANCE_REPOSITORY}@${workflowRef}`;
+    let expectedRef = expectedWorkflow?.ref;
+    let expectedSha = expectedWorkflow?.sha;
+    if (!expectedRef && !expectedSha && expectedWorkflow?.verifyDerived && workflowRef) {
+      const attestedSha =
+        statement.predicate?.buildDefinition?.resolvedDependencies?.find(
+          (dependency) => dependency.uri === expectedDependencyUri,
+        )?.digest?.gitCommit ?? "";
+      if (
+        !/^[a-f0-9]{40}$/u.test(attestedSha) ||
+        attestedSha.slice(0, 12) !== protectedReleasePublishMatch[1]
+      ) {
+        throw new Error(
+          "npm provenance SHA-pinned release-publish ref has no matching workflow revision to verify.",
+        );
+      }
+      expectedWorkflow.verifyDerived({ ref: workflowRef, sha: attestedSha });
+      expectedRef = workflowRef;
+      expectedSha = attestedSha;
+    }
+    if (
+      expectedRef !== workflowRef ||
+      !/^[a-f0-9]{40}$/u.test(expectedSha ?? "") ||
+      expectedSha?.slice(0, 12) !== protectedReleasePublishMatch[1]
+    ) {
+      throw new Error(
+        "npm provenance SHA-pinned release-publish ref does not match the approved workflow ref and SHA.",
+      );
+    }
+    protectedReleasePublishTrusted =
+      statement.predicate?.buildDefinition?.resolvedDependencies?.some(
+        (dependency) =>
+          dependency.uri === expectedDependencyUri && dependency.digest?.gitCommit === expectedSha,
+      ) === true;
+    if (!protectedReleasePublishTrusted) {
+      throw new Error(
+        "npm provenance does not bind the approved SHA-pinned release-publish ref to its workflow revision.",
+      );
+    }
+  }
   const isTrustedRef =
     workflowRef === "refs/heads/main" ||
     workflowRef === expectedReleaseRef ||
+    isExpectedExtendedStableRef ||
+    protectedReleasePublishTrusted ||
     (parsedVersion.channel === "alpha" &&
       /^refs\/heads\/tideclaw\/alpha\/[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}Z$/u.test(
         workflowRef ?? "",
@@ -318,6 +351,9 @@ async function verifySigstoreNpmProvenanceBundle(
 
 export async function verifyNpmProvenanceAttestation(params: {
   attestations: NpmRegistryAttestation[];
+  expectedWorkflowRef?: string;
+  expectedWorkflowSha?: string;
+  verifyDerivedWorkflow?: VerifyDerivedReleasePublishWorkflow;
   integrity: string;
   packageName: string;
   verifyBundle?: VerifyNpmProvenanceBundle;
@@ -351,7 +387,11 @@ export async function verifyNpmProvenanceAttestation(params: {
       ) {
         let policy: NpmProvenanceVerificationPolicy;
         try {
-          policy = resolveNpmProvenanceVerificationPolicy(statement, params.version);
+          policy = resolveNpmProvenanceVerificationPolicy(statement, params.version, {
+            ref: params.expectedWorkflowRef,
+            sha: params.expectedWorkflowSha,
+            verifyDerived: params.verifyDerivedWorkflow,
+          });
         } catch (error) {
           policyError = error;
           continue;
@@ -363,9 +403,7 @@ export async function verifyNpmProvenanceAttestation(params: {
           verificationError = error;
         }
       }
-    } catch {
-      // Try the remaining attestations before reporting the missing match.
-    }
+    } catch {}
   }
 
   if (verificationError) {
@@ -388,7 +426,30 @@ export async function verifyNpmProvenanceAttestation(params: {
   );
 }
 
+export function verifyAttestedReleasePublishWorkflow(
+  identity: ReleasePublishWorkflowIdentity,
+  runGh?: (args: string[]) => string,
+): void {
+  const repository = NPM_PROVENANCE_REPOSITORY.replace("https://github.com/", "");
+  verifyReleaseToolingIdentity({
+    repository,
+    runGh,
+    workflowFullRef: identity.ref,
+    workflowRef: identity.ref.replace(/^refs\/tags\//u, ""),
+    workflowSha: identity.sha,
+  });
+  verifyReleaseToolingIdentity({
+    repository,
+    runGh,
+    workflowFullRef: "refs/heads/main",
+    workflowRef: "main",
+    workflowSha: identity.sha,
+  });
+}
+
 export function collectInstalledPackageErrors(params: {
+  additionalCompanionManifestRoots?: string[];
+  allowLegacyGeneratedOwnership?: boolean;
   expectedVersion: string;
   installedVersion: string;
   packageRoot: string;
@@ -409,37 +470,35 @@ export function collectInstalledPackageErrors(params: {
   }
 
   errors.push(...collectInstalledBundledExtensionManifestErrors(params.packageRoot));
+  errors.push(...collectInstalledAlwaysAllowedRuntimeFacadeErrors(params.packageRoot));
   errors.push(...collectInstalledContextEngineRuntimeErrors(params.packageRoot));
-  errors.push(...collectInstalledPluginSdkZodArtifactErrors(params.packageRoot));
   errors.push(...collectInstalledPluginSdkDeclarationErrors(params.packageRoot));
-  errors.push(...collectInstalledRootDependencyManifestErrors(params.packageRoot));
+  errors.push(
+    ...collectInstalledRootDependencyManifestErrors(
+      params.packageRoot,
+      params.additionalCompanionManifestRoots,
+      params.allowLegacyGeneratedOwnership,
+    ),
+  );
 
+  return [...new Set(errors)];
+}
+
+export function collectInstalledAlwaysAllowedRuntimeFacadeErrors(packageRoot: string): string[] {
+  const errors: string[] = [];
+  const activationRuntimePath = "dist/facade-activation-check.runtime.js";
+  if (!existsSync(join(packageRoot, activationRuntimePath))) {
+    errors.push(
+      `installed package is missing required facade activation runtime: ${activationRuntimePath}`,
+    );
+  }
   return errors;
 }
 
-function collectInstalledBundledExtensionIds(packageRoot: string): Set<string> {
-  const extensionsDir = join(packageRoot, "dist", "extensions");
-  if (!existsSync(extensionsDir)) {
-    return new Set();
-  }
-  const ids = new Set<string>();
-  for (const entry of readdirSync(extensionsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    if (existsSync(join(extensionsDir, entry.name, "package.json"))) {
-      ids.add(entry.name);
-    }
-  }
-  return ids;
-}
-
 export function collectInstalledBundledRuntimeSidecarPaths(packageRoot: string): string[] {
-  const installedExtensionIds = collectInstalledBundledExtensionIds(packageRoot);
-  return PUBLISHED_BUNDLED_RUNTIME_SIDECAR_PATHS.filter((relativePath) => {
-    const match = /^dist\/extensions\/([^/]+)\//u.exec(relativePath);
-    return match !== null && installedExtensionIds.has(match[1]);
-  });
+  return readInstalledPackageDistInventory(packageRoot).bundledPluginArtifacts.filter(
+    (relativePath) => /\/runtime(?:-setter)?-api\.js$/u.test(relativePath),
+  );
 }
 
 export function collectInstalledBundledExtensionManifestErrors(packageRoot: string): string[] {
@@ -452,19 +511,19 @@ export function normalizeInstalledBinaryVersion(output: string): string {
   return versionMatch?.[0] ?? trimmed;
 }
 
-function listDistJavaScriptFiles(
+function listInstalledDistJavaScriptFiles(
   packageRoot: string,
-  opts: {
-    maxFiles?: number;
-    skipRelativePath?: (relativePath: string) => boolean;
-  } = {},
+  scope: "root" | "worker",
 ): DistJavaScriptFileListResult {
   const distDir = join(packageRoot, "dist");
-  if (!existsSync(distDir)) {
+  const scopeDir = scope === "worker" ? join(distDir, "worker") : distDir;
+  if (!existsSync(scopeDir)) {
     return { files: [], limitExceeded: false };
   }
 
-  const pending = [distDir];
+  const limit =
+    scope === "worker" ? MAX_INSTALLED_WORKER_DIST_JS_FILES : MAX_INSTALLED_ROOT_DIST_JS_FILES;
+  const pending = [scopeDir];
   const files: string[] = [];
   while (pending.length > 0) {
     const currentDir = pending.pop();
@@ -481,7 +540,13 @@ function listDistJavaScriptFiles(
 
         const entryPath = join(currentDir, entry.name);
         const relativePath = relative(distDir, entryPath).replaceAll("\\", "/");
-        if (opts.skipRelativePath?.(relativePath)) {
+        if (
+          scope === "root" &&
+          (relativePath === "extensions" ||
+            relativePath.startsWith("extensions/") ||
+            relativePath === "worker" ||
+            relativePath.startsWith("worker/"))
+        ) {
           continue;
         }
         if (entry.isDirectory()) {
@@ -490,10 +555,10 @@ function listDistJavaScriptFiles(
         }
         if (entry.isFile() && ROOT_DIST_JAVASCRIPT_MODULE_FILE_RE.test(entry.name)) {
           files.push(entryPath);
-          if (opts.maxFiles !== undefined && files.length > opts.maxFiles) {
+          if (files.length > limit) {
             return {
               files,
-              limit: opts.maxFiles,
+              limit,
               limitExceeded: true,
             };
           }
@@ -511,119 +576,70 @@ function formatInstalledDistFileScanLimitError(scope: string, limit: number): st
   return `installed package ${scope} contains more than ${limit} JavaScript files; refusing to scan unbounded package contents.`;
 }
 
+function readInstalledRootDistJavaScriptFile(
+  packageRoot: string,
+  filePath: string,
+  workerArtifacts?: ReadonlySet<string>,
+): InstalledRootDistJavaScriptReadResult {
+  const relativePath = relative(join(packageRoot, "dist"), filePath).replaceAll("\\", "/");
+  const selfContained =
+    SELF_CONTAINED_RUNTIME_PATHS.has(relativePath) ||
+    (workerArtifacts?.has(`dist/${relativePath}`) &&
+      !WORKER_BUNDLE_CHUNK_PATH_PATTERN.test(pathPosix.basename(relativePath)));
+  const maxBytes = selfContained
+    ? MAX_INSTALLED_WORKER_DEPLOY_DIST_JS_BYTES
+    : MAX_INSTALLED_ROOT_DIST_JS_BYTES;
+  const fileStat = lstatSync(filePath);
+  if (!fileStat.isFile() || fileStat.size > maxBytes) {
+    return {
+      error: `installed package root dist file '${relativePath}' is invalid or exceeds ${maxBytes} bytes.`,
+      ok: false,
+    };
+  }
+  if (selfContained) {
+    return { ok: true, relativePath, source: null };
+  }
+  return { ok: true, relativePath, source: readFileSync(filePath, "utf8") };
+}
+
 export function collectInstalledContextEngineRuntimeErrors(packageRoot: string): string[] {
-  const errors: string[] = [];
-  const distFiles = listDistJavaScriptFiles(packageRoot, {
-    maxFiles: MAX_INSTALLED_ROOT_DIST_JS_FILES,
-  });
-  if (distFiles.limitExceeded) {
-    return [formatInstalledDistFileScanLimitError("dist", distFiles.limit)];
+  const rootDistFiles = listInstalledDistJavaScriptFiles(packageRoot, "root");
+  if (rootDistFiles.limitExceeded) {
+    return [formatInstalledDistFileScanLimitError("root dist", rootDistFiles.limit)];
+  }
+  for (const dir of ["worker", "worker-artifacts"]) {
+    const stat = lstatSync(join(packageRoot, "dist", dir), { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) {
+      return [`installed package dist/${dir} must be a directory.`];
+    }
+  }
+  const workerDistFiles = listInstalledDistJavaScriptFiles(packageRoot, "worker");
+  if (workerDistFiles.limitExceeded) {
+    return [formatInstalledDistFileScanLimitError("worker dist", workerDistFiles.limit)];
   }
 
-  for (const filePath of distFiles.files) {
-    const contents = readFileSync(filePath, "utf8");
-    if (contents.includes(LEGACY_CONTEXT_ENGINE_UNRESOLVED_RUNTIME_MARKER)) {
-      errors.push(
+  const { workerArtifacts } = readInstalledPackageDistInventory(packageRoot);
+  for (const entry of workerArtifacts) {
+    if (!lstatSync(join(packageRoot, entry), { throwIfNoEntry: false })?.isFile()) {
+      return [`installed worker artifact is missing or not a regular file: ${entry}`];
+    }
+  }
+  for (const filePath of [...rootDistFiles.files, ...workerDistFiles.files]) {
+    const file = readInstalledRootDistJavaScriptFile(packageRoot, filePath, workerArtifacts);
+    if (!file.ok) {
+      return [file.error];
+    }
+    const source = file.source ?? readFileSync(filePath, "utf8");
+    if (source.includes(LEGACY_CONTEXT_ENGINE_UNRESOLVED_RUNTIME_MARKER)) {
+      return [
         "installed package includes unresolved legacy context engine runtime loader; rebuild with a bundler-traceable LegacyContextEngine import.",
-      );
-      break;
-    }
-  }
-  return errors;
-}
-
-function resolveInstalledDistRelativeImport(params: {
-  distRoot: string;
-  importerPath: string;
-  specifier: string;
-}): string | null {
-  if (!params.specifier.startsWith(".")) {
-    return null;
-  }
-
-  const candidatePath = join(dirname(params.importerPath), params.specifier);
-  const candidatePaths = [
-    candidatePath,
-    `${candidatePath}.js`,
-    `${candidatePath}.mjs`,
-    `${candidatePath}.cjs`,
-    join(candidatePath, "index.js"),
-    join(candidatePath, "index.mjs"),
-    join(candidatePath, "index.cjs"),
-  ];
-
-  for (const resolvedPath of candidatePaths) {
-    const relativePath = relative(params.distRoot, resolvedPath);
-    if (
-      relativePath.length === 0 ||
-      relativePath.startsWith("..") ||
-      isAbsolute(relativePath) ||
-      !existsSync(resolvedPath)
-    ) {
-      continue;
-    }
-    return resolvedPath;
-  }
-
-  return null;
-}
-
-export function collectInstalledPluginSdkZodArtifactErrors(packageRoot: string): string[] {
-  const distRoot = join(packageRoot, "dist");
-  const entryRelativePath = "dist/plugin-sdk/zod.js";
-  const entryPath = join(packageRoot, entryRelativePath);
-  const pending = [entryPath];
-  const visited = new Set<string>();
-
-  while (pending.length > 0) {
-    const filePath = pending.pop();
-    if (!filePath || visited.has(filePath)) {
-      continue;
-    }
-    visited.add(filePath);
-
-    if (!existsSync(filePath)) {
-      return [`installed package is missing required plugin SDK artifact: ${entryRelativePath}`];
-    }
-
-    const relativePath = relative(packageRoot, filePath).replaceAll("\\", "/");
-    const fileStat = lstatSync(filePath);
-    if (!fileStat.isFile() || fileStat.size > MAX_INSTALLED_ROOT_DIST_JS_BYTES) {
-      return [
-        `installed package plugin SDK artifact '${relativePath}' is invalid or exceeds ${MAX_INSTALLED_ROOT_DIST_JS_BYTES} bytes.`,
       ];
     }
-
-    const source = readFileSync(filePath, "utf8");
-    const parsedSpecifiers = extractJavaScriptImportSpecifiers(source);
-    if (!parsedSpecifiers.ok) {
-      return [
-        `installed package plugin SDK artifact '${relativePath}' could not be parsed for runtime dependency verification: ${parsedSpecifiers.error}.`,
-      ];
-    }
-
-    for (const specifier of parsedSpecifiers.specifiers) {
-      if (specifier === "zod" || specifier.startsWith("zod/")) {
-        return [
-          `installed package plugin SDK zod artifact must be self-contained but ${relativePath} imports ${specifier}.`,
-        ];
-      }
-
-      const resolvedPath = resolveInstalledDistRelativeImport({
-        distRoot,
-        importerPath: filePath,
-        specifier,
-      });
-      if (resolvedPath) {
-        pending.push(resolvedPath);
-      }
-    }
   }
-
   return [];
 }
 
-export function collectInstalledPluginSdkDeclarationErrors(packageRoot: string): string[] {
+function collectInstalledPluginSdkDeclarationErrors(packageRoot: string): string[] {
   const pluginSdkDistRoot = join(packageRoot, "dist", "plugin-sdk");
   const errors: string[] = [];
   const forbiddenPrivateWorkspaceSpecifiers = ["@openclaw/llm-core"];
@@ -651,92 +667,70 @@ export function collectInstalledPluginSdkDeclarationErrors(packageRoot: string):
   return errors;
 }
 
-function listInstalledRootDistJavaScriptFiles(packageRoot: string): DistJavaScriptFileListResult {
-  return listDistJavaScriptFiles(packageRoot, {
-    maxFiles: MAX_INSTALLED_ROOT_DIST_JS_FILES,
-    skipRelativePath: (relativePath) =>
-      relativePath === "extensions" || relativePath.startsWith("extensions/"),
-  });
-}
+type RuntimeImport = { specifier: string; extensionId?: string; kind: "static" | "runtime" };
 
 type ParsedImportSpecifiersResult =
-  | { ok: true; specifiers: Set<string> }
+  | {
+      ok: true;
+      imports: RuntimeImport[];
+    }
   | { ok: false; error: string };
 
-function extractLiteralSpecifier(node: unknown): string | null {
-  if (!node || typeof node !== "object") {
-    return null;
-  }
-  const candidate = node as { type?: string; value?: unknown };
-  if (candidate.type === "Literal" && typeof candidate.value === "string") {
-    return candidate.value;
-  }
-  return null;
-}
-
-function extractJavaScriptImportSpecifiers(source: string): ParsedImportSpecifiersResult {
-  const specifiers = new Set<string>();
-  let program: unknown;
+function extractJavaScriptImportSpecifiers(
+  source: string,
+  legacyOwnership: boolean,
+): ParsedImportSpecifiersResult {
   try {
-    program = acorn.parse(source, {
+    const regions: Array<{ start: number; end: number; extensionId?: string }> = [];
+    const stack: Array<{ start: number; extensionId?: string; flat: boolean }> = [];
+    acorn.parse(source, {
       allowHashBang: true,
       ecmaVersion: "latest",
       sourceType: "module",
+      onComment: legacyOwnership
+        ? (block, text, start, end) => {
+            if (block) {
+              return;
+            }
+            const marker = bundledModuleRegions(source.slice(start, end)).next().value;
+            if (marker) {
+              const previous = stack.at(-1);
+              if (previous?.flat) {
+                stack.pop();
+                regions.push({ ...previous, end: start });
+              }
+              const extensionId = /^extensions\/([a-z0-9][a-z0-9-]*)\//u.exec(marker[1] ?? "")?.[1];
+              stack.push({ start: end, extensionId, flat: !marker[0].startsWith("//#region ") });
+            } else if (text.trim() === "#endregion") {
+              const region = stack.pop();
+              if (region) {
+                regions.push({ ...region, end: start });
+              }
+            }
+          }
+        : undefined,
     });
+    for (const region of stack) {
+      if (region.flat) {
+        regions.push({ ...region, end: source.length });
+      }
+    }
+    const imports: RuntimeImport[] = [];
+    collectPackageRootImports(source, (specifier, start, kind) => {
+      const region = regions.find((entry) => entry.start <= start && start < entry.end);
+      imports.push({ specifier, extensionId: region?.extensionId, kind });
+    });
+    return { ok: true, imports };
   } catch (error) {
     return { ok: false, error: formatErrorMessage(error) };
   }
-
-  const visited = new Set<unknown>();
-  const pending: unknown[] = [program];
-  while (pending.length > 0) {
-    const current = pending.pop();
-    if (!current || typeof current !== "object" || visited.has(current)) {
-      continue;
-    }
-    visited.add(current);
-    const node = current as Record<string, unknown>;
-    const nodeType = typeof node.type === "string" ? node.type : null;
-
-    if (nodeType === "ImportDeclaration") {
-      const specifier = extractLiteralSpecifier(node.source);
-      if (specifier) {
-        specifiers.add(specifier);
-      }
-    } else if (nodeType === "ExportAllDeclaration" || nodeType === "ExportNamedDeclaration") {
-      const specifier = extractLiteralSpecifier(node.source);
-      if (specifier) {
-        specifiers.add(specifier);
-      }
-    } else if (nodeType === "ImportExpression") {
-      const specifier = extractLiteralSpecifier(node.source);
-      if (specifier) {
-        specifiers.add(specifier);
-      }
-    } else if (nodeType === "CallExpression") {
-      const callee = node.callee as { type?: string; name?: string } | undefined;
-      const args = Array.isArray(node.arguments) ? node.arguments : [];
-      if (callee?.type === "Identifier" && callee.name === "require" && args.length === 1) {
-        const specifier = extractLiteralSpecifier(args[0]);
-        if (specifier) {
-          specifiers.add(specifier);
-        }
-      }
-    }
-
-    for (const value of Object.values(node)) {
-      if (Array.isArray(value)) {
-        pending.push(...value);
-      } else if (value && typeof value === "object") {
-        pending.push(value);
-      }
-    }
-  }
-
-  return { ok: true, specifiers };
 }
 
-export function collectInstalledRootDependencyManifestErrors(packageRoot: string): string[] {
+export function collectInstalledRootDependencyManifestErrors(
+  packageRoot: string,
+  additionalCompanionManifestRoots: string[] = [],
+  allowLegacyGeneratedOwnership = false,
+): string[] {
   const packageJsonPath = join(packageRoot, "package.json");
   if (!existsSync(packageJsonPath)) {
     return ["installed package is missing package.json."];
@@ -757,47 +751,157 @@ export function collectInstalledRootDependencyManifestErrors(packageRoot: string
     ...Object.keys(rootPackageJson.dependencies ?? {}),
     ...Object.keys(rootPackageJson.optionalDependencies ?? {}),
   ]);
-  const distFiles = listInstalledRootDistJavaScriptFiles(packageRoot);
+  const distFiles = listInstalledDistJavaScriptFiles(packageRoot, "root");
   if (distFiles.limitExceeded) {
     return [formatInstalledDistFileScanLimitError("root dist", distFiles.limit)];
   }
   const missingImporters = new Map<string, Set<string>>();
   const bundledExtensionRuntimeDependencyOwners =
     collectBundledExtensionRuntimeDependencyOwners(packageRoot);
+  const companionManifestRoots = [
+    join(packageRoot, "..", "@openclaw"),
+    ...additionalCompanionManifestRoots,
+  ];
+  const companionManifestCache = new Map<string, InstalledPackageJson | null>();
+  let runtimeDependencyOwnership: RuntimeDependencyOwnership | null;
+  try {
+    runtimeDependencyOwnership = readRuntimeDependencyOwnership(packageRoot);
+  } catch (error) {
+    return [
+      `installed package runtime dependency ownership is invalid: ${RUNTIME_DEPENDENCY_OWNERSHIP_RELATIVE_PATH}: ${formatErrorMessage(error)}.`,
+    ];
+  }
+  const legacyOwnership = allowLegacyGeneratedOwnership && runtimeDependencyOwnership === null;
+  const importsByFile = new Map<string, RuntimeImport[]>();
+  const extensionsByFile = new Map<string, string[]>();
 
   for (const filePath of distFiles.files) {
-    const fileStat = lstatSync(filePath);
-    if (!fileStat.isFile() || fileStat.size > MAX_INSTALLED_ROOT_DIST_JS_BYTES) {
-      const relativePath = relative(join(packageRoot, "dist"), filePath).replaceAll("\\", "/");
-      return [
-        `installed package root dist file '${relativePath}' is invalid or exceeds ${MAX_INSTALLED_ROOT_DIST_JS_BYTES} bytes.`,
-      ];
+    const file = readInstalledRootDistJavaScriptFile(packageRoot, filePath);
+    if (!file.ok) {
+      return [file.error];
     }
-    const source = readFileSync(filePath, "utf8");
-    const relativePath = relative(join(packageRoot, "dist"), filePath).replaceAll("\\", "/");
-    const parsedSpecifiers = extractJavaScriptImportSpecifiers(source);
+    if (file.source === null) {
+      continue;
+    }
+    const parsedSpecifiers = extractJavaScriptImportSpecifiers(file.source, legacyOwnership);
     if (!parsedSpecifiers.ok) {
       return [
-        `installed package root dist file '${relativePath}' could not be parsed for runtime dependency verification: ${parsedSpecifiers.error}.`,
+        `installed package root dist file '${file.relativePath}' could not be parsed for runtime dependency verification: ${parsedSpecifiers.error}.`,
       ];
     }
-    for (const specifier of parsedSpecifiers.specifiers) {
+    importsByFile.set(file.relativePath, parsedSpecifiers.imports);
+    const owners = runtimeDependencyOwnership?.chunks[file.relativePath];
+    if (owners) {
+      if (owners.sha256 !== createHash("sha256").update(file.source).digest("hex")) {
+        return [
+          `installed package runtime dependency ownership does not match '${file.relativePath}'; rebuild the package.`,
+        ];
+      }
+      extensionsByFile.set(file.relativePath, owners.extensions);
+    }
+  }
+
+  const pending = legacyOwnership
+    ? []
+    : [...importsByFile.keys()].filter((file) => !extensionsByFile.has(file));
+  const visited = new Set<string>();
+  const distDir = importsByFile.size ? realpathSync(join(packageRoot, "dist")) : "";
+  const enqueueRelativeImports = (file: string, imports: RuntimeImport[]) => {
+    const resolveImport = createRequire(pathToFileURL(join(distDir, file))).resolve;
+    for (const { specifier } of imports) {
+      if (specifier.startsWith(".")) {
+        try {
+          const importedPath = resolveImport(specifier.replace(/[?#].*$/u, ""));
+          const importedFile = relative(distDir, importedPath).replaceAll("\\", "/");
+          if (importsByFile.has(importedFile)) {
+            pending.push(importedFile);
+          }
+        } catch {}
+      }
+    }
+  };
+  if (legacyOwnership) {
+    const targets: unknown[] = [rootPackageJson.main, rootPackageJson.bin, rootPackageJson.exports];
+    const entryPatterns = ["dist/entry.js"];
+    while (targets.length) {
+      const target = targets.pop();
+      if (typeof target === "string") {
+        entryPatterns.push(target.replace(/^\.\//u, ""));
+      } else if (target && typeof target === "object") {
+        targets.push(...Object.values(target));
+      }
+    }
+    if (typeof rootPackageJson.main === "string" && distDir) {
+      try {
+        const mainPath = createRequire(pathToFileURL(packageJsonPath)).resolve(
+          `./${rootPackageJson.main}`,
+        );
+        const mainFile = relative(distDir, mainPath).replaceAll("\\", "/");
+        if (importsByFile.has(mainFile)) {
+          pending.push(mainFile);
+        }
+      } catch {}
+    }
+    const entryMatchers = entryPatterns.map(
+      (pattern) => new RegExp(`^${escapeRegExp(pattern).replaceAll("\\*", ".*")}$`, "u"),
+    );
+    for (const file of importsByFile.keys()) {
+      if (entryMatchers.some((pattern) => pattern.test(`dist/${file}`))) {
+        pending.push(file);
+      }
+    }
+    for (const [file, imports] of importsByFile) {
+      enqueueRelativeImports(
+        file,
+        imports.filter((entry) => entry.kind === "runtime" && !entry.extensionId),
+      );
+    }
+  }
+  while (pending.length > 0) {
+    const file = pending.pop()!;
+    if (visited.has(file)) {
+      continue;
+    }
+    visited.add(file);
+    extensionsByFile.delete(file);
+    enqueueRelativeImports(file, importsByFile.get(file) ?? []);
+  }
+
+  for (const [file, imports] of importsByFile) {
+    const extensions = extensionsByFile.get(file);
+    for (const { specifier, extensionId } of imports) {
       const dependencyName = packageNameFromSpecifier(specifier);
       if (
         !dependencyName ||
         NODE_BUILTIN_MODULES.has(dependencyName) ||
         OPTIONAL_OR_EXTERNALIZED_RUNTIME_IMPORTS.has(dependencyName) ||
         declaredRuntimeDeps.has(dependencyName) ||
-        isBundledExtensionOwnedRuntimeImport({
-          dependencyName,
-          ownersByDependency: bundledExtensionRuntimeDependencyOwners,
-          source,
-        })
+        (extensions?.length &&
+          extensions.every(
+            (owner) =>
+              bundledExtensionRuntimeDependencyOwners.get(dependencyName)?.has(owner) ||
+              isInstalledCompanionExtensionOwnedRuntimeImport({
+                dependencyName,
+                extensionId: owner,
+                manifestRoots: companionManifestRoots,
+                manifestCache: companionManifestCache,
+              }),
+          )) ||
+        (legacyOwnership &&
+          !visited.has(file) &&
+          extensionId &&
+          (bundledExtensionRuntimeDependencyOwners.get(dependencyName)?.has(extensionId) ||
+            isInstalledCompanionExtensionOwnedRuntimeImport({
+              dependencyName,
+              extensionId,
+              manifestCache: companionManifestCache,
+              manifestRoots: companionManifestRoots,
+            })))
       ) {
         continue;
       }
       const importers = missingImporters.get(dependencyName) ?? new Set<string>();
-      importers.add(relativePath);
+      importers.add(file);
       missingImporters.set(dependencyName, importers);
     }
   }
@@ -808,6 +912,43 @@ export function collectInstalledRootDependencyManifestErrors(packageRoot: string
       return `installed package root is missing declared runtime dependency '${dependencyName}' for dist importers: ${importerList.join(", ")}. Add it to package.json dependencies/optionalDependencies.`;
     })
     .toSorted((left, right) => left.localeCompare(right));
+}
+
+function isInstalledCompanionExtensionOwnedRuntimeImport(params: {
+  dependencyName: string;
+  extensionId: string;
+  manifestRoots: string[];
+  manifestCache: Map<string, InstalledPackageJson | null>;
+}): boolean {
+  const extensionId = params.extensionId;
+  for (const manifestRoot of params.manifestRoots) {
+    const cacheKey = `${manifestRoot}\0${extensionId}`;
+    let manifest = params.manifestCache.get(cacheKey);
+    if (manifest === undefined) {
+      const manifestPath = join(manifestRoot, extensionId, "package.json");
+      manifest = null;
+      if (existsSync(manifestPath)) {
+        const stat = lstatSync(manifestPath);
+        if (stat.isFile() && stat.size <= MAX_INSTALLED_ROOT_PACKAGE_JSON_BYTES) {
+          try {
+            const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as InstalledPackageJson;
+            if (parsed.name === `@openclaw/${extensionId}`) {
+              manifest = parsed;
+            }
+          } catch {}
+        }
+      }
+      params.manifestCache.set(cacheKey, manifest);
+    }
+    if (
+      manifest &&
+      (Object.hasOwn(manifest.dependencies ?? {}, params.dependencyName) ||
+        Object.hasOwn(manifest.optionalDependencies ?? {}, params.dependencyName))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function collectBundledExtensionRuntimeDependencyOwners(
@@ -825,21 +966,7 @@ function collectBundledExtensionRuntimeDependencyOwners(
   return ownersByDependency;
 }
 
-function isBundledExtensionOwnedRuntimeImport(params: {
-  dependencyName: string;
-  ownersByDependency: Map<string, Set<string>>;
-  source: string;
-}): boolean {
-  const owners = params.ownersByDependency.get(params.dependencyName);
-  if (!owners) {
-    return false;
-  }
-  return [...owners].some((pluginId) =>
-    params.source.includes(`//#region extensions/${pluginId}/`),
-  );
-}
-
-export function resolveInstalledBinaryPath(prefixDir: string, platform = process.platform): string {
+function resolveInstalledBinaryPath(prefixDir: string, platform = process.platform): string {
   return platform === "win32"
     ? pathWin32.join(prefixDir, "openclaw.cmd")
     : pathPosix.join(prefixDir, "bin", "openclaw");
@@ -849,11 +976,7 @@ export function resolveInstalledBinaryCommandInvocation(
   prefixDir: string,
   args: string[],
   params: { comSpec?: string; platform?: NodeJS.Platform } = {},
-): {
-  args: string[];
-  command: string;
-  windowsVerbatimArguments?: boolean;
-} {
+) {
   const platform = params.platform ?? process.platform;
   const binaryPath = resolveInstalledBinaryPath(prefixDir, platform);
   if (platform === "win32") {
@@ -870,29 +993,124 @@ export function resolveInstalledBinaryCommandInvocation(
   };
 }
 
-function collectExpectedBundledExtensionPackageIds(): ReadonlySet<string> {
-  const ids = new Set<string>();
-  for (const relativePath of listBundledPluginPackArtifacts()) {
-    const match = /^dist\/extensions\/([^/]+)\/package\.json$/u.exec(relativePath);
-    if (match) {
-      ids.add(match[1]);
+function readInstalledPackageDistInventory(packageRoot: string): {
+  bundledPluginArtifacts: string[];
+  workerArtifacts: Set<string>;
+  error?: string;
+} {
+  const inventoryPath = join(packageRoot, PACKAGE_DIST_INVENTORY_RELATIVE_PATH);
+  try {
+    const inventory: unknown = JSON.parse(readFileSync(inventoryPath, "utf8"));
+    if (!Array.isArray(inventory) || inventory.some((entry) => typeof entry !== "string")) {
+      throw new Error("inventory must be an array of file paths");
     }
+    const seen = new Set<string>();
+    for (const entry of inventory as string[]) {
+      const parts = entry.split("/");
+      if (
+        !entry.startsWith("dist/") ||
+        entry.includes("\\") ||
+        entry.includes("\0") ||
+        parts.some((part) => !part || part === "." || part === "..") ||
+        seen.has(entry)
+      ) {
+        throw new Error("inventory contains a duplicate or unsafe file path");
+      }
+      seen.add(entry);
+    }
+    return {
+      workerArtifacts: new Set(
+        [...seen].filter(
+          (entry) => entry.startsWith("dist/worker/") || entry.startsWith("dist/worker-artifacts/"),
+        ),
+      ),
+      bundledPluginArtifacts: [...seen]
+        .filter((entry) => entry.startsWith("dist/extensions/"))
+        .toSorted((left, right) => left.localeCompare(right)),
+    };
+  } catch (error) {
+    return {
+      bundledPluginArtifacts: [],
+      workerArtifacts: new Set(),
+      error: `installed package dist inventory is missing or invalid: ${PACKAGE_DIST_INVENTORY_RELATIVE_PATH}: ${formatErrorMessage(error)}.`,
+    };
   }
-  return ids;
 }
 
-function readBundledExtensionPackageJsons(packageRoot: string): {
-  manifests: InstalledBundledExtensionManifestRecord[];
-  errors: string[];
+function listInstalledBundledPluginArtifacts(packageRoot: string): {
+  files: string[];
+  limitExceeded: boolean;
 } {
   const extensionsDir = join(packageRoot, "dist", "extensions");
   if (!existsSync(extensionsDir)) {
-    return { manifests: [], errors: [] };
+    return { files: [], limitExceeded: false };
   }
+  const pending = [extensionsDir];
+  const files: string[] = [];
+  while (pending.length > 0) {
+    const currentDir = pending.pop();
+    if (!currentDir) {
+      continue;
+    }
+    const dir = opendirSync(currentDir);
+    try {
+      while (true) {
+        const entry = dir.readSync();
+        if (!entry) {
+          break;
+        }
+        const entryPath = join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          pending.push(entryPath);
+        } else if (entry.isFile()) {
+          files.push(relative(packageRoot, entryPath).replaceAll("\\", "/"));
+          if (files.length > MAX_INSTALLED_BUNDLED_PLUGIN_FILES) {
+            return { files, limitExceeded: true };
+          }
+        }
+      }
+    } finally {
+      dir.closeSync();
+    }
+  }
+  return { files, limitExceeded: false };
+}
 
+function readBundledExtensionPackageJsons(packageRoot: string) {
+  const extensionsDir = join(packageRoot, "dist", "extensions");
   const manifests: InstalledBundledExtensionManifestRecord[] = [];
   const errors: string[] = [];
-  const expectedPackageIds = collectExpectedBundledExtensionPackageIds();
+  const publishedInventory = readInstalledPackageDistInventory(packageRoot);
+  if (publishedInventory.error) {
+    errors.push(publishedInventory.error);
+  }
+  const installedArtifacts = listInstalledBundledPluginArtifacts(packageRoot);
+  if (installedArtifacts.limitExceeded) {
+    errors.push(
+      `installed package contains more than ${MAX_INSTALLED_BUNDLED_PLUGIN_FILES} bundled plugin files; refusing to scan unbounded package contents.`,
+    );
+  }
+  const installedArtifactParity = comparePackageDistInventory({
+    files: installedArtifacts.files,
+    inventory: publishedInventory.bundledPluginArtifacts,
+  });
+  errors.push(
+    ...installedArtifactParity.packagedFilesMissingFromInventory.map(
+      (relativePath) =>
+        `installed bundled plugin artifact omitted from dist inventory: ${relativePath}.`,
+    ),
+  );
+  for (const relativePath of installedArtifactParity.inventoryEntriesMissingFromPackage) {
+    errors.push(
+      relativePath.endsWith("/package.json")
+        ? `installed bundled extension manifest missing: ${join(packageRoot, relativePath)}.`
+        : `installed bundled plugin artifact missing: ${relativePath}.`,
+    );
+  }
+
+  if (!existsSync(extensionsDir)) {
+    return { manifests, errors };
+  }
 
   for (const entry of readdirSync(extensionsDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) {
@@ -902,9 +1120,6 @@ function readBundledExtensionPackageJsons(packageRoot: string): {
     const extensionDirPath = join(extensionsDir, entry.name);
     const packageJsonPath = join(extensionsDir, entry.name, "package.json");
     if (!existsSync(packageJsonPath)) {
-      if (expectedPackageIds.has(entry.name)) {
-        errors.push(`installed bundled extension manifest missing: ${packageJsonPath}.`);
-      }
       continue;
     }
 
@@ -945,7 +1160,7 @@ function readBundledExtensionPackageJsons(packageRoot: string): {
   return { manifests, errors };
 }
 
-function npmExec(args: string[], cwd: string): string {
+export function npmExec(args: string[], cwd: string): string {
   const invocation = resolveNpmCommandInvocation({
     npmArgs: args,
     npmExecPath: process.env.npm_execpath,
@@ -956,27 +1171,26 @@ function npmExec(args: string[], cwd: string): string {
   return runNpmVerifyCommand(invocation, cwd);
 }
 
-function resolveGlobalRoot(prefixDir: string, cwd: string): string {
-  return npmExec(["root", "-g", "--prefix", prefixDir], cwd);
-}
-
 export function buildPublishedInstallCommandArgs(prefixDir: string, spec: string): string[] {
   return ["install", "-g", "--prefix", prefixDir, spec, "--no-fund", "--no-audit"];
 }
 
-function installSpec(prefixDir: string, spec: string, cwd: string): void {
-  npmExec(buildPublishedInstallCommandArgs(prefixDir, spec), cwd);
+class NpmRegistryReadError extends Error {
+  constructor(url: string, cause: unknown) {
+    super(`npm registry read failed: ${url}: ${formatErrorMessage(cause)}`, { cause });
+  }
 }
 
 export async function fetchRegistryJson(
   url: string,
   options: FetchRegistryJsonOptions = {},
 ): Promise<unknown> {
+  const diagnosticUrl = url.replace(/^(https?:[/][/])[^/]*@/u, "$1");
   const timeoutMs = options.timeoutMs ?? NPM_REGISTRY_REQUEST_TIMEOUT_MS;
   const maxBodyBytes = options.maxBodyBytes ?? NPM_REGISTRY_RESPONSE_BODY_MAX_BYTES;
   const controller = new AbortController();
   const timeoutError = Object.assign(
-    new Error(`npm registry request timed out after ${timeoutMs}ms: ${url}`),
+    new Error(`npm registry request timed out after ${timeoutMs}ms: ${diagnosticUrl}`),
     { code: "ETIMEDOUT" },
   );
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -999,21 +1213,31 @@ export async function fetchRegistryJson(
       timeoutPromise,
     ]);
     if (!response.ok) {
-      throw new Error(`npm registry request failed (${response.status}): ${url}`);
+      throw new Error(`npm registry request failed (${response.status}): ${diagnosticUrl}`);
     }
     return JSON.parse(
-      await readBoundedResponseText(response, `npm registry ${url}`, maxBodyBytes, {
+      await readBoundedResponseText(response, `npm registry ${diagnosticUrl}`, maxBodyBytes, {
         signal: controller.signal,
         timeoutPromise,
       }),
     );
+  } catch (error) {
+    throw new NpmRegistryReadError(diagnosticUrl, error);
   } finally {
     clearTimeout(timeout);
   }
 }
 
 function isRetryableRegistryProvenanceError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
+  const failure = error instanceof NpmRegistryReadError ? error.cause : error;
+  const message = failure instanceof Error ? failure.message : String(failure);
+  if (
+    message.includes("npm provenance attestation") ||
+    message.includes("npm registry signature") ||
+    message.includes("registry integrity")
+  ) {
+    return false;
+  }
   return (
     /npm registry request failed \((?:404|408|425|429|5\d\d)\)/u.test(message) ||
     message.includes("npm registry metadata is incomplete") ||
@@ -1076,11 +1300,11 @@ async function verifyPublishedRegistryProvenanceOnce(version: string): Promise<v
         url?: string;
       };
       integrity?: string;
-      signatures?: NpmRegistrySignature[];
+      signatures?: Parameters<typeof verifyNpmRegistrySignatures>[0]["signatures"];
     };
   };
   const keysDocument = (await fetchRegistryJson(new URL("-/npm/v1/keys", registry).toString())) as {
-    keys?: NpmRegistryKey[];
+    keys?: Parameters<typeof verifyNpmRegistrySignatures>[0]["keys"];
   };
   const integrity = packageDocument.dist?.integrity;
   const signatures = packageDocument.dist?.signatures;
@@ -1131,41 +1355,43 @@ async function verifyPublishedRegistryProvenanceOnce(version: string): Promise<v
     version,
     integrity,
     attestations,
+    expectedWorkflowRef: process.env.OPENCLAW_NPM_EXPECTED_WORKFLOW_REF,
+    expectedWorkflowSha: process.env.OPENCLAW_NPM_EXPECTED_WORKFLOW_SHA,
+    verifyDerivedWorkflow: (identity) => verifyAttestedReleasePublishWorkflow(identity),
   });
   console.log(
     `openclaw-npm-postpublish-verify: registry signature and provenance attestation verified (${version})`,
   );
 }
 
-async function verifyPublishedRegistryProvenance(version: string): Promise<void> {
-  await retryNpmRegistryProvenanceRead(() => verifyPublishedRegistryProvenanceOnce(version));
-}
-
-function readInstalledBinaryVersion(prefixDir: string, cwd: string): string {
-  const invocation = resolveInstalledBinaryCommandInvocation(prefixDir, ["--version"]);
-  return runNpmVerifyCommand(invocation, cwd);
-}
-
-function verifyScenario(version: string, scenario: PublishedInstallScenario): void {
+function verifyScenario(
+  version: string,
+  scenario: PublishedInstallScenario,
+  sourceVerification: ReturnType<typeof resolvePublishedInstallSourceVerification>,
+): void {
   const workingDir = mkdtempSync(join(tmpdir(), `openclaw-postpublish-${scenario.name}.`));
   const prefixDir = join(workingDir, "prefix");
 
   try {
     for (const spec of scenario.installSpecs) {
-      installSpec(prefixDir, spec, workingDir);
+      npmExec(buildPublishedInstallCommandArgs(prefixDir, spec), workingDir);
     }
 
-    const globalRoot = resolveGlobalRoot(prefixDir, workingDir);
+    const globalRoot = npmExec(["root", "-g", "--prefix", prefixDir], workingDir);
     const packageRoot = join(globalRoot, "openclaw");
     const pkg = JSON.parse(
       readFileSync(join(packageRoot, "package.json"), "utf8"),
     ) as InstalledPackageJson;
     const errors = collectInstalledPackageErrors({
+      ...sourceVerification,
       expectedVersion: scenario.expectedVersion,
       installedVersion: pkg.version?.trim() ?? "",
       packageRoot,
     });
-    const installedBinaryVersion = readInstalledBinaryVersion(prefixDir, workingDir);
+    const installedBinaryVersion = runNpmVerifyCommand(
+      resolveInstalledBinaryCommandInvocation(prefixDir, ["--version"]),
+      workingDir,
+    );
 
     if (normalizeInstalledBinaryVersion(installedBinaryVersion) !== scenario.expectedVersion) {
       errors.push(
@@ -1196,9 +1422,10 @@ async function main(argv = process.argv.slice(2)): Promise<void> {
 
   const { version } = args;
   const scenarios = buildPublishedInstallScenarios(version);
-  await verifyPublishedRegistryProvenance(version);
+  const sourceVerification = resolvePublishedInstallSourceVerification(process.cwd(), version);
+  await retryNpmRegistryProvenanceRead(() => verifyPublishedRegistryProvenanceOnce(version));
   for (const scenario of scenarios) {
-    verifyScenario(version, scenario);
+    verifyScenario(version, scenario, sourceVerification);
   }
 
   console.log(
@@ -1211,7 +1438,7 @@ if (entrypoint !== null && import.meta.url === entrypoint) {
   try {
     await main();
   } catch (error) {
-    console.error(`openclaw-npm-postpublish-verify: ${formatErrorMessage(error)}`);
+    console.error(`openclaw-npm-postpublish-verify: ${formatErrorMessageWithCauses(error)}`);
     process.exitCode = 1;
   }
 }

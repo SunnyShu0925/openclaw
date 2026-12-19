@@ -1,26 +1,24 @@
-// Stores and resolves the last TUI session per workspace.
-import { createHash } from "node:crypto";
-import path from "node:path";
-import { resolveStateDir } from "../config/paths.js";
-import { privateFileStore } from "../infra/private-file-store.js";
-import { normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
+import { sha256HexPrefixCore } from "@openclaw/normalization-core/node-crypto";
+import { normalizeLowercaseStringOrEmpty as normalizeMarker } from "@openclaw/normalization-core/string-coerce";
+import { normalizeAgentId } from "../routing/session-key.js";
+import { AsyncWorkScope } from "../shared/async-work-scope.js";
+import { executeExistingOpenClawStateRead } from "../state/openclaw-state-db-readonly.js";
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import {
+  executeOpenClawStateWorker,
+  runOpenClawStateWorkerOperation,
+} from "../state/openclaw-state-worker-store.js";
 import type { TuiSessionList } from "./tui-backend.js";
+import { TUI_LAST_SESSION_STATE_KEY_PREFIX } from "./tui-last-session.contract.js";
+import { matchesOwnedTuiSession } from "./tui-session-events.js";
 import type { SessionScope } from "./tui-types.js";
 
-// Persists the last human-selected TUI session per connection/agent/scope.
-type LastSessionRecord = {
-  sessionKey: string;
-  updatedAt: number;
-};
-
-type LastSessionStore = Record<string, LastSessionRecord>;
-
-/** Resolves the private state file for remembered TUI sessions. */
-export function resolveTuiLastSessionStatePath(stateDir = resolveStateDir()): string {
-  return path.join(stateDir, "tui", "last-session.json");
+function stateDatabaseOptions(stateDir?: string) {
+  return stateDir
+    ? { env: { ...process.env, OPENCLAW_STATE_DIR: stateDir } }
+    : { env: process.env };
 }
 
-/** Builds a stable private-store key for the current TUI connection, agent, and session scope. */
 export function buildTuiLastSessionScopeKey(params: {
   connectionUrl: string;
   agentId: string;
@@ -28,35 +26,14 @@ export function buildTuiLastSessionScopeKey(params: {
 }): string {
   const agentId = normalizeAgentId(params.agentId);
   const connectionUrl = params.connectionUrl.trim() || "local";
-  return createHash("sha256")
-    .update(`${params.sessionScope}\n${agentId}\n${connectionUrl}`)
-    .digest("hex")
-    .slice(0, 32);
-}
-
-async function readStore(filePath: string): Promise<LastSessionStore> {
-  try {
-    const parsed = await privateFileStore(path.dirname(filePath)).readJsonIfExists(
-      path.basename(filePath),
-    );
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as LastSessionStore)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function normalizeMarker(value: unknown): string {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
+  return sha256HexPrefixCore(`${params.sessionScope}\n${agentId}\n${connectionUrl}`, 32);
 }
 
 function isHeartbeatSessionKey(sessionKey: string): boolean {
   return normalizeMarker(sessionKey).endsWith(":heartbeat");
 }
 
-/** Detects heartbeat/system sessions that should not become the remembered human session. */
-export function isHeartbeatLikeTuiSession(session: TuiSessionList["sessions"][number]): boolean {
+function isHeartbeatLikeTuiSession(session: TuiSessionList["sessions"][number]): boolean {
   if (isHeartbeatSessionKey(session.key)) {
     return true;
   }
@@ -72,17 +49,25 @@ export function isHeartbeatLikeTuiSession(session: TuiSessionList["sessions"][nu
   return markers.some((marker) => normalizeMarker(marker) === "heartbeat");
 }
 
-/** Reads the remembered session key for a scope, ignoring missing or malformed stores. */
 export async function readTuiLastSessionKey(params: {
   scopeKey: string;
   stateDir?: string;
 }): Promise<string | null> {
-  const store = await readStore(resolveTuiLastSessionStatePath(params.stateDir));
-  const value = store[params.scopeKey]?.sessionKey;
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+  const result = await executeExistingOpenClawStateRead(stateDatabaseOptions(params.stateDir), {
+    type: "tui.lastSession.read",
+    stateKey: `${TUI_LAST_SESSION_STATE_KEY_PREFIX}${params.scopeKey}`,
+  });
+  if (!result?.row) {
+    return null;
+  }
+  const stored: unknown = JSON.parse(result.row.value_json);
+  if (typeof stored !== "string") {
+    throw new Error("Remembered TUI session key must be a string");
+  }
+  const rememberedKey = stored.trim();
+  return rememberedKey && !isHeartbeatSessionKey(rememberedKey) ? rememberedKey : null;
 }
 
-/** Writes the remembered session key unless it is empty, unknown, or heartbeat-owned. */
 export async function writeTuiLastSessionKey(params: {
   scopeKey: string;
   sessionKey: string;
@@ -92,18 +77,67 @@ export async function writeTuiLastSessionKey(params: {
   if (!sessionKey || sessionKey === "unknown" || isHeartbeatSessionKey(sessionKey)) {
     return;
   }
-  const filePath = resolveTuiLastSessionStatePath(params.stateDir);
-  const store = await readStore(filePath);
-  store[params.scopeKey] = {
-    sessionKey,
-    updatedAt: Date.now(),
-  };
-  await privateFileStore(path.dirname(filePath)).writeJson(path.basename(filePath), store, {
-    trailingNewline: true,
-  });
+  await executeOpenClawStateWorker(
+    captureOpenClawStateWorkerContext(stateDatabaseOptions(params.stateDir)),
+    {
+      type: "tui.lastSession.write",
+      input: { scopeKey: params.scopeKey, sessionKey },
+    },
+  );
 }
 
-/** Resolves a remembered key to a currently listed session for the active agent. */
+export function createRememberSessionKeyWriter(params: {
+  buildScopeKey: (sessionKey: string) => string;
+  reportFailure: (message: string) => void;
+  write: typeof writeTuiLastSessionKey;
+}) {
+  const work = new AsyncWorkScope();
+  let failureReported = false;
+  return {
+    remember: (sessionKey: string): Promise<void> => {
+      const trimmed = sessionKey.trim();
+      if (work.isClosing || !trimmed || trimmed === "unknown") {
+        return Promise.resolve();
+      }
+      const scopeKey = params.buildScopeKey(trimmed);
+      return work.track(async () => {
+        try {
+          await params.write({ scopeKey, sessionKey: trimmed });
+        } catch (err) {
+          if (!failureReported) {
+            failureReported = true;
+            params.reportFailure(err instanceof Error ? err.message : String(err));
+          }
+        }
+      });
+    },
+    close: () => work.drain(),
+  };
+}
+
+export async function clearTuiLastSessionPointers(params: {
+  sessionKeys: ReadonlySet<string>;
+  stateDir?: string;
+}): Promise<number> {
+  if (params.sessionKeys.size === 0) {
+    return 0;
+  }
+  const retiredSessionKeys = [...params.sessionKeys];
+  const options = stateDatabaseOptions(params.stateDir);
+  const context = captureOpenClawStateWorkerContext(options);
+  return (
+    (await runOpenClawStateWorkerOperation(
+      context,
+      (scope) =>
+        scope.execute({
+          type: "tui.lastSession.clear",
+          input: { retiredSessionKeys },
+        }),
+      { existingOnly: true },
+    )) ?? 0
+  );
+}
+
 export function resolveRememberedTuiSessionKey(params: {
   rememberedKey: string | null | undefined;
   currentAgentId: string;
@@ -117,20 +151,15 @@ export function resolveRememberedTuiSessionKey(params: {
     return null;
   }
   const currentAgentId = normalizeAgentId(params.currentAgentId);
-  const parsed = parseAgentSessionKey(rememberedKey);
-  if (parsed && normalizeAgentId(parsed.agentId) !== currentAgentId) {
-    return null;
-  }
-  const rememberedRest = parsed?.rest ?? rememberedKey;
-  // Agent-prefixed and bare keys can refer to the same session; compare the session rest too.
-  const match = params.sessions.find((session) => {
-    if (isHeartbeatLikeTuiSession(session)) {
-      return false;
-    }
-    if (session.key === rememberedKey) {
-      return true;
-    }
-    return parseAgentSessionKey(session.key)?.rest === rememberedRest;
-  });
+  const match = params.sessions.find(
+    (session) =>
+      !isHeartbeatLikeTuiSession(session) &&
+      matchesOwnedTuiSession(
+        rememberedKey,
+        currentAgentId,
+        { sessionKey: session.key },
+        currentAgentId,
+      ),
+  );
   return match?.key ?? null;
 }

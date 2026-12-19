@@ -3,6 +3,73 @@ import Foundation
 import OpenClawKit
 @preconcurrency import ScreenCaptureKit
 
+struct ScreenSnapshotResult: Sendable {
+    let data: Data
+    let format: OpenClawScreenSnapshotFormat
+    let width: Int
+    let height: Int
+    let displayFrameId: String
+}
+
+@MainActor
+enum ScreenCaptureSupport {
+    static func requirePermission() async throws {
+        if let error = await PermissionManager.missingPermissions([.screenRecording]) { throw error }
+    }
+
+    static func display(
+        at index: Int?,
+        noDisplays: any Error,
+        invalidIndex: (Int) -> any Error) async throws -> SCDisplay
+    {
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.current
+        } catch {
+            throw PermissionManager.screenCaptureFailure(error)
+        }
+        let displays = content.displays.sorted { $0.displayID < $1.displayID }
+        guard !displays.isEmpty else { throw noDisplays }
+        let index = index ?? 0
+        guard displays.indices.contains(index) else { throw invalidIndex(index) }
+        return displays[index]
+    }
+}
+
+struct ScreenCaptureDisplayGeometry {
+    let displayID: CGDirectDisplayID
+    let geometry: OpenClawComputerDisplayGeometry
+    let sourceWidth: Double
+    let sourceHeight: Double
+
+    init(display: SCDisplay, noDisplays: any Error) throws {
+        let bounds = CGDisplayBounds(display.displayID)
+        self.displayID = display.displayID
+        self.geometry = OpenClawComputerDisplayGeometry(
+            originX: bounds.origin.x,
+            originY: bounds.origin.y,
+            widthPoints: bounds.width,
+            heightPoints: bounds.height)
+        self.sourceWidth = Double(display.width)
+        self.sourceHeight = Double(display.height)
+        // A display can disappear after ScreenCaptureKit enumerates it.
+        guard OpenClawComputerInputGeometry.isValidMappingGeometry(
+            sourceWidth: self.sourceWidth,
+            sourceHeight: self.sourceHeight,
+            display: self.geometry)
+        else { throw noDisplays }
+    }
+
+    func frameId(referenceWidth: Int) -> String {
+        OpenClawComputerInputGeometry.displayFrameId(
+            displayID: self.displayID,
+            sourceWidth: self.sourceWidth,
+            sourceHeight: self.sourceHeight,
+            referenceWidth: referenceWidth,
+            display: self.geometry)
+    }
+}
+
 @MainActor
 final class ScreenSnapshotService {
     enum ScreenSnapshotError: LocalizedError {
@@ -17,12 +84,17 @@ final class ScreenSnapshotService {
                 "No displays available for screen snapshot"
             case let .invalidScreenIndex(idx):
                 "Invalid screen index \(idx)"
-            case let .captureFailed(message):
-                message
-            case let .encodeFailed(message):
+            case let .captureFailed(message), let .encodeFailed(message):
                 message
             }
         }
+    }
+
+    /// CGImage is immutable; this value owns its retained image and immutable metadata.
+    /// No mutable AppKit bitmap or capture session crosses the executor boundary.
+    nonisolated struct CapturedFrame: @unchecked Sendable {
+        let image: CGImage
+        let displayFrameId: String
     }
 
     func snapshot(
@@ -30,29 +102,43 @@ final class ScreenSnapshotService {
         maxWidth: Int?,
         quality: Double?,
         format: OpenClawScreenSnapshotFormat?) async throws
-        -> (data: Data, format: OpenClawScreenSnapshotFormat, width: Int, height: Int)
+        -> ScreenSnapshotResult
     {
         let format = format ?? .jpeg
-        let normalized = Self.normalize(maxWidth: maxWidth, quality: quality, format: format)
+        let maxWidth = maxWidth.flatMap { $0 > 0 ? $0 : nil } ?? (format == .png ? 900 : 1600)
+        let quality = min(1.0, max(0.05, quality ?? 0.72))
+        let frame = try await Self.captureFrame(screenIndex: screenIndex, maxWidth: maxWidth)
+        return try await Task.detached {
+            try Self.encodeFrame(frame, format, quality)
+        }.value
+    }
 
+    private static func captureFrame(screenIndex: Int?, maxWidth: Int) async throws -> CapturedFrame {
+        try await ScreenCaptureSupport.requirePermission()
+        let display = try await ScreenCaptureSupport.display(
+            at: screenIndex,
+            noDisplays: ScreenSnapshotError.noDisplays,
+            invalidIndex: ScreenSnapshotError.invalidScreenIndex)
+        let displayFrameId = try Self.displayFrameId(
+            for: display,
+            referenceWidth: maxWidth)
+
+        // ScreenCaptureKit needs explicit exclusions as well as NSWindow's sharing policy.
         let content = try await SCShareableContent.current
-        let displays = content.displays.sorted { $0.displayID < $1.displayID }
-        guard !displays.isEmpty else {
-            throw ScreenSnapshotError.noDisplays
-        }
-
-        let idx = screenIndex ?? 0
-        guard idx >= 0, idx < displays.count else {
-            throw ScreenSnapshotError.invalidScreenIndex(idx)
-        }
-        let display = displays[idx]
-
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let excludedApplications = ApprovalPromptState.shared.isPending ? content.applications.filter {
+            $0.processID == ProcessInfo.processInfo.processIdentifier
+        } : []
+        let excludesApplication = !excludedApplications.isEmpty
+        try ApprovalPromptState.shared.checkScreenCapture(excludesApplication: excludesApplication)
+        let filter = SCContentFilter(
+            display: display,
+            excludingApplications: excludedApplications,
+            exceptingWindows: [])
         let config = SCStreamConfiguration()
         let targetSize = Self.targetSize(
             width: display.width,
             height: display.height,
-            maxWidth: normalized.maxWidth)
+            maxWidth: maxWidth)
         config.width = targetSize.width
         config.height = targetSize.height
         config.showsCursor = true
@@ -63,39 +149,53 @@ final class ScreenSnapshotService {
                 contentFilter: filter,
                 configuration: config)
         } catch {
-            throw ScreenSnapshotError.captureFailed("screen capture failed")
+            throw PermissionManager.screenCaptureFailure(error)
+        }
+        // Reject a prompt that appeared after enumeration unless its app was excluded.
+        try ApprovalPromptState.shared.checkScreenCapture(excludesApplication: excludesApplication)
+        // Geometry is part of the coordinate contract. If it changed while the
+        // pixels were captured, no stable frame exists to authorize later input.
+        let finalDisplayFrameId = try Self.displayFrameId(
+            for: display,
+            referenceWidth: maxWidth)
+        guard displayFrameId == finalDisplayFrameId else {
+            throw ScreenSnapshotError.captureFailed("display changed during screen capture")
         }
 
-        let bitmap = NSBitmapImageRep(cgImage: cgImage)
-        let data: Data
-        switch format {
-        case .png:
-            guard let encoded = bitmap.representation(using: .png, properties: [:]) else {
-                throw ScreenSnapshotError.encodeFailed("png encode failed")
-            }
-            data = encoded
-        case .jpeg:
-            guard let encoded = bitmap.representation(
-                using: .jpeg,
-                properties: [.compressionFactor: normalized.quality])
-            else {
-                throw ScreenSnapshotError.encodeFailed("jpeg encode failed")
-            }
-            data = encoded
-        }
-
-        return (data: data, format: format, width: cgImage.width, height: cgImage.height)
+        return CapturedFrame(image: cgImage, displayFrameId: displayFrameId)
     }
 
-    private static func normalize(
-        maxWidth: Int?,
-        quality: Double?,
-        format: OpenClawScreenSnapshotFormat)
-        -> (maxWidth: Int, quality: Double)
+    nonisolated static func encodeFrame(
+        _ frame: CapturedFrame,
+        _ format: OpenClawScreenSnapshotFormat,
+        _ quality: Double) throws -> ScreenSnapshotResult
     {
-        let resolvedMaxWidth = maxWidth.flatMap { $0 > 0 ? $0 : nil } ?? (format == .png ? 900 : 1600)
-        let resolvedQuality = min(1.0, max(0.05, quality ?? 0.72))
-        return (maxWidth: resolvedMaxWidth, quality: resolvedQuality)
+        let bitmap = NSBitmapImageRep(cgImage: frame.image)
+        let encoding: (NSBitmapImageRep.FileType, [NSBitmapImageRep.PropertyKey: Any]) = switch format {
+        case .png: (.png, [:])
+        case .jpeg: (.jpeg, [.compressionFactor: quality])
+        }
+        guard let data = bitmap.representation(
+            using: encoding.0,
+            properties: encoding.1)
+        else {
+            throw ScreenSnapshotError.encodeFailed("\(format.rawValue) encode failed")
+        }
+
+        return ScreenSnapshotResult(
+            data: data,
+            format: format,
+            width: frame.image.width,
+            height: frame.image.height,
+            displayFrameId: frame.displayFrameId)
+    }
+
+    private static func displayFrameId(
+        for display: SCDisplay,
+        referenceWidth: Int) throws -> String
+    {
+        try ScreenCaptureDisplayGeometry(display: display, noDisplays: ScreenSnapshotError.noDisplays)
+            .frameId(referenceWidth: referenceWidth)
     }
 
     private static func targetSize(width: Int, height: Int, maxWidth: Int) -> (width: Int, height: Int) {

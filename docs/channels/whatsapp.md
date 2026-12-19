@@ -7,15 +7,17 @@ title: "WhatsApp"
 
 Status: production-ready via WhatsApp Web (Baileys). The gateway owns the linked session(s); there is no separate Twilio WhatsApp channel.
 
-## Install
+## Setup
 
-`openclaw onboard` and `openclaw channels add --channel whatsapp` prompt to install the plugin the first time you select it; `openclaw channels login --channel whatsapp` offers the same install flow if the plugin is missing. Dev checkouts use the local plugin path; stable/beta installs `@openclaw/whatsapp` from ClawHub first, falling back to npm. The WhatsApp runtime ships outside the core OpenClaw npm package, so its runtime dependencies stay with the external plugin. Manual install:
+### Install
+
+`openclaw onboard`, `openclaw channels add --channel whatsapp`, and `openclaw channels login --channel whatsapp` offer to install the plugin when it is missing. The WhatsApp plugin ships outside the core OpenClaw package. Manual install:
 
 ```bash
-openclaw plugins install clawhub:@openclaw/whatsapp
+openclaw plugins install @openclaw/whatsapp
 ```
 
-Use the bare npm package (`@openclaw/whatsapp`) only for the registry fallback; pin an exact version only for a reproducible install.
+This uses ClawHub by default. Use `npm:@openclaw/whatsapp` to install from npm.
 
 <CardGroup cols={3}>
   <Card title="Pairing" icon="link" href="/channels/pairing">
@@ -29,7 +31,7 @@ Use the bare npm package (`@openclaw/whatsapp`) only for the registry fallback; 
   </Card>
 </CardGroup>
 
-## Quick setup
+### Quick setup
 
 <Steps>
   <Step title="Configure access policy">
@@ -55,7 +57,7 @@ Use the bare npm package (`@openclaw/whatsapp`) only for the registry fallback; 
 openclaw channels login --channel whatsapp
 ```
 
-    Login is QR-only. On remote or headless hosts, have a reliable path to deliver the live QR to the phone before starting login; terminal-rendered QRs, screenshots, or chat attachments can expire in transit.
+    Login is QR-only. On remote or headless hosts, plan how to get the live QR to the phone first; relayed QRs can expire in transit.
 
     For a specific account:
 
@@ -80,23 +82,27 @@ openclaw gateway
 
   </Step>
 
-  <Step title="Approve the first pairing request (pairing mode)">
+  <Step title="Approve the first DM access request (pairing mode)">
+
+    Open **Settings → Channels → DM access requests**, find the WhatsApp account,
+    and approve the sender. If you prefer the CLI:
 
 ```bash
 openclaw pairing list whatsapp
 openclaw pairing approve whatsapp <CODE>
 ```
 
-    Pairing requests expire after 1 hour; pending requests are capped at 3 per account.
+    DM access requests expire after 1 hour; pending requests are capped at 3 per
+    account.
 
   </Step>
 </Steps>
 
 <Note>
-A separate WhatsApp number is recommended (setup and metadata are optimized for it), but personal-number/self-chat setups are fully supported.
+A separate WhatsApp number is recommended, but personal-number/self-chat setups are fully supported.
 </Note>
 
-## Deployment patterns
+### Deployment patterns
 
 <AccordionGroup>
   <Accordion title="Dedicated number (recommended)">
@@ -118,26 +124,25 @@ A separate WhatsApp number is recommended (setup and metadata are optimized for 
   </Accordion>
 
   <Accordion title="Personal-number fallback">
-    Onboarding supports personal-number mode and writes a self-chat-friendly baseline: `dmPolicy: "allowlist"`, `allowFrom` including your own number, `selfChatMode: true`. Runtime self-chat protections key off the linked self number plus `allowFrom`.
+    Onboarding writes a self-chat baseline: `dmPolicy: "allowlist"`, `allowFrom` including your own number, `selfChatMode: true`. Control UI setup adds the linked number to `allowFrom` when the QR link completes. See [Personal-number and self-chat behavior](/channels/whatsapp#personal-number-and-self-chat-behavior).
   </Accordion>
 </AccordionGroup>
 
 ## Runtime model
 
-- The gateway owns the WhatsApp socket and reconnect loop.
-- A watchdog tracks two signals independently: raw WhatsApp Web transport activity and application-message activity. A quiet-but-connected session is not restarted just because no message arrived recently; it forces reconnect only when transport frames stop arriving for a fixed internal window (not user-configurable) or application messages stay silent past 4x the normal message timeout. Right after a reconnect for a recently active session, that first window uses the shorter normal message timeout instead of the 4x window. OpenClaw can auto-reply to offline messages that Baileys delivers early in that reconnect, bounded by the inbound message-ID dedupe lifetime; initial startup keeps the short stale-history guard.
-- Baileys socket timings are explicit under `web.whatsapp.*`: `keepAliveIntervalMs` (application ping interval), `connectTimeoutMs` (opening handshake timeout), `defaultQueryTimeoutMs` (Baileys query waits, plus OpenClaw's outbound send/presence and inbound read-receipt timeouts).
-- Outbound sends require an active WhatsApp listener for the target account; sends fail fast otherwise.
-- Group sends attach native mention metadata for `@+<digits>` and `@<digits>` tokens (in text and media captions) when the token matches current participant metadata, including LID-backed groups.
+- The gateway owns the WhatsApp socket and reconnect loop. A quiet but connected session is not restarted; the watchdog reconnects only when transport activity stops or application messages stay silent for an extended window.
+- Queued messages keep their remaining retries while the account has no active listener. After a recovery scan finds no listener, the queue waits 30 seconds before trying again. A reconnect can trigger an earlier retry. If the account stays offline, these messages can remain pending indefinitely. Gateway restart and update notices count offline attempts toward their 45-attempt limit.
+- After startup or reconnect, established sessions can auto-reply to offline messages up to 20 minutes old. Completed message IDs are deduplicated across restarts. Newly linked sessions keep a short stale-message guard until their next connection.
+- Outbound sends require an active listener for the target account. During a reconnect, a send waits up to 10 seconds for the new listener, then fails with a retryable error that says the connection is reconnecting. An account that was never started fails immediately.
+- Group sends add native mentions for `@+<digits>` and `@<digits>` tokens (in text and captions) that match current participants, including LID-backed groups.
 - Status and broadcast chats (`@status`, `@broadcast`) are ignored.
-- Direct chats use DM session rules (`session.dmScope`; default `main` collapses DMs into the agent main session). Group sessions are isolated per JID (`agent:<agentId>:whatsapp:group:<jid>`).
-- WhatsApp Channels/Newsletters can be explicit outbound targets via their native `@newsletter` JID, using channel session metadata (`agent:<agentId>:whatsapp:channel:<jid>`) rather than DM semantics.
-- WhatsApp Web transport honors standard proxy environment variables on the gateway host (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, lowercase variants). Prefer host-level proxy config over per-channel settings.
-- With `messages.removeAckAfterReply` enabled, OpenClaw clears the ack reaction once a visible reply is delivered.
+- Direct chats use DM session rules (`session.dmScope`; default `main` collapses DMs into the agent main session). With the default `session.groupScope: "per-group"`, each group JID gets its own session (`agent:<agentId>:whatsapp:group:<jid>`).
+- WhatsApp Channels/Newsletters can be outbound targets via their `@newsletter` JID, with channel session keys (`agent:<agentId>:whatsapp:channel:<jid>`).
+- Transport and media uploads honor the standard proxy environment variables on the gateway host (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, lowercase variants). `NO_PROXY` is checked per upload and redirect host. Media proxy URLs must use HTTP or HTTPS; an invalid media proxy fails uploads without blocking login or text.
 
 ## Call the current requester with MeowCaller (experimental)
 
-The plugin can expose `whatsapp_call` in WhatsApp-originated agent turns. It uses [MeowCaller](https://github.com/purpshell/meowcaller) to place a WhatsApp voice call to the current authorized requester and play an OpenClaw TTS message after they answer. The tool has no destination-number parameter, so a prompt cannot redirect the call. Disabled by default.
+The `whatsapp_call` tool uses [MeowCaller](https://github.com/purpshell/meowcaller) to call the current verified WhatsApp requester and play an OpenClaw TTS message after they answer. It has no destination-number parameter and refuses in turns without a verified requester, such as background completions. Disabled by default.
 
 <Warning>
 MeowCaller is experimental, has no tagged release, and uses a separately paired whatsmeow linked-device session — it cannot reuse the plugin's Baileys credentials. Pairing adds another linked device to the same WhatsApp account; scan with the identity used by OpenClaw. Personal-number/self-chat mode cannot call itself; use a dedicated OpenClaw number to call your personal number.
@@ -146,7 +151,7 @@ MeowCaller is experimental, has no tagged release, and uses a separately paired 
 <Steps>
   <Step title="Enable experimental calls">
 
-    Add `actions.calls: true` to the WhatsApp channel config and restart the gateway:
+    Add `actions.calls: true` to the WhatsApp channel config. Changes follow [hot reload](/gateway/configuration/hot-reload):
 
 ```json
 {
@@ -176,13 +181,13 @@ mkdir -p "$HOME/.local/bin"
 go build -o "$HOME/.local/bin/meowcaller" ./cmd/meowcaller
 ```
 
-    Ensure `$HOME/.local/bin` is on the gateway service's `PATH`. This revision has explicit `pair` and send-only `notify` commands; `notify` opens no microphone, speaker, video device, or diagnostic capture. Do not substitute the upstream example CLI's `play` command.
+    Add `$HOME/.local/bin` to the gateway service's `PATH` and restart the Gateway if you changed its environment. This revision provides `pair` and a send-only `notify` command that opens no microphone, speaker, or camera. Do not use the upstream `play` command.
 
   </Step>
 
   <Step title="Pair the MeowCaller linked device">
 
-    Ask the WhatsApp agent to check call setup (`whatsapp_call` status action reports the account-specific state directory and pairing command). For the default account:
+    The `whatsapp_call` status action reports the account's state directory and pairing command. For the default account:
 
 ```bash
 state_dir="$HOME/.openclaw/credentials/whatsapp-calls/default"
@@ -197,12 +202,12 @@ meowcaller pair --store "$state_dir/wa-voip.db"
 
   <Step title="Configure TTS and call from WhatsApp">
 
-    Configure a telephony-capable [TTS provider](/tools/tts), restart the gateway, then send a request such as `Call me and say the build finished.` The tool resolves the sender from trusted inbound context, synthesizes a temporary private WAV file, runs MeowCaller for a bounded call window, and deletes the audio file afterward. OpenClaw passes the account's store explicitly, waits for a zero exit status after answer/playback/hangup, and treats a timeout or nonzero exit as a failed tool call.
+    Configure a telephony-capable [TTS provider](/tools/tts), then send a request such as `Call me and say the build finished.` A timeout or nonzero MeowCaller exit fails the tool call.
 
   </Step>
 </Steps>
 
-Limits: one-to-one outbound audio calls only, no arbitrary destination numbers, no shared auth with the chat connection, no self-calls from personal-number/self-chat mode, synthesized audio capped at 60 seconds, no handset-side audibility receipt beyond MeowCaller's answer/playback/hangup completion, and OpenClaw stops the companion process after a bounded 115-175 second window (covering MeowCaller's connection, answer, playback, and shutdown phases).
+Limits: one-to-one outbound audio only, no self-calls, audio capped at 60 seconds, and each call ends within 115-175 seconds.
 
 ## Approval prompts
 
@@ -224,13 +229,19 @@ WhatsApp can render exec and plugin approval prompts as `👍`/`👎` reactions,
 }
 ```
 
-`approvals.exec` and `approvals.plugin` are independent; enabling WhatsApp as a channel only links the transport and sends nothing unless the matching approval family is enabled and routed there. Session mode delivers native emoji approvals only for approvals that originate from WhatsApp. Target mode uses the shared forwarding pipeline for explicit targets and does not create separate approver-DM fanout.
+`approvals.exec` and `approvals.plugin` are independent; nothing is sent unless the matching family is enabled and routed to WhatsApp. Session mode covers approvals that originate from WhatsApp. Target mode sends to explicit targets only.
 
-WhatsApp approval reactions require explicit approvers in `allowFrom` (or `"*"`). `defaultTo` sets ordinary default message targets, not an approver list. Manual `/approve` commands still pass the normal WhatsApp sender-authorization path before approval resolution.
+Approvers must be listed in `allowFrom` (or `"*"`). In groups, they must also pass the group's `groupPolicy` and `groupAllowFrom`. `defaultTo` sets default message targets, not approvers. Manual `/approve` commands use normal sender authorization.
+
+<a id="question-reactions" />
+
+## Agent questions
+
+WhatsApp does not expose the [`ask_user`](/tools/ask-user) tool. The agent asks in an ordinary message and you reply in plain text.
 
 ## Plugin hooks and privacy
 
-Inbound WhatsApp messages can carry personal content, phone numbers, group identifiers, sender names, and session correlation fields. WhatsApp does not broadcast inbound `message_received` hook payloads to plugins unless you opt in:
+WhatsApp sends inbound `message_received` hook payloads, which include message content and phone numbers, to plugins only when you opt in:
 
 ```json5
 {
@@ -244,31 +255,21 @@ Inbound WhatsApp messages can carry personal content, phone numbers, group ident
 }
 ```
 
-Scope the opt-in to one account under `channels.whatsapp.accounts.<id>.pluginHooks.messageReceived`. Only enable this for plugins you trust with inbound WhatsApp content and identifiers.
+For one account, use `channels.whatsapp.accounts.<id>.pluginHooks.messageReceived`. Enable it only for trusted plugins.
 
-## Access control and activation
+## Access control
+
+### Access control and activation
 
 <Tabs>
   <Tab title="DM policy">
-    `channels.whatsapp.dmPolicy`:
+    `channels.whatsapp.dmPolicy` (default `pairing`) and `channels.whatsapp.allowFrom` follow the shared [DM policies](/channels/pairing#dm-policies).
 
-    | Value | Behavior |
-    | --- | --- |
-    | `pairing` (default) | Unknown senders request pairing; owner approves |
-    | `allowlist` | Only `allowFrom` senders admitted |
-    | `open` | Requires `allowFrom` to include `"*"` |
-    | `disabled` | Block all DMs |
+    `allowFrom` accepts E.164-style numbers. It controls DM senders only; it does not gate outbound sends to group or `@newsletter` JIDs. `channels.whatsapp.accounts.<id>.dmPolicy` and `.allowFrom` override channel defaults for that account.
 
-    `allowFrom` accepts E.164-style numbers (normalized internally). It is a DM sender access-control list only — it does not gate explicit outbound sends to group JIDs or `@newsletter` channel JIDs.
-
-    Multi-account override: `channels.whatsapp.accounts.<id>.dmPolicy` (and `.allowFrom`) take precedence over channel-level defaults for that account.
-
-    Runtime notes:
-
-    - pairings persist in the channel allow-store and merge with configured `allowFrom`
-    - scheduled automation and heartbeat recipient fallback use explicit delivery targets or configured `allowFrom`; DM pairing approvals are not implicit cron/heartbeat recipients
-    - if no allowlist is configured, the linked self number is allowed by default
-    - OpenClaw never auto-pairs outbound `fromMe` DMs (messages you send yourself from the linked device)
+    - approved pairings merge with configured `allowFrom`, but cron and heartbeat fallback recipients come only from explicit targets or configured `allowFrom`
+    - same-number self-DMs are allowed unless `selfChatMode: false` or `dmPolicy: "disabled"`; see [Self-chat behavior](/channels/whatsapp#personal-number-and-self-chat-behavior)
+    - outbound `fromMe` DMs are never auto-paired
 
   </Tab>
 
@@ -278,12 +279,10 @@ Scope the opt-in to one account under `channels.whatsapp.accounts.<id>.pluginHoo
     1. **Group membership allowlist** (`channels.whatsapp.groups`): if `groups` is omitted, all groups are eligible; if present, it acts as a group allowlist (`"*"` admits all).
     2. **Group sender policy** (`channels.whatsapp.groupPolicy` + `groupAllowFrom`): `open` bypasses the sender allowlist, `allowlist` requires a `groupAllowFrom` (or `*`) match, `disabled` blocks all group inbound.
 
-    If `groupAllowFrom` is unset, sender checks fall back to `allowFrom` when it has entries. Sender allowlists are evaluated before mention/reply activation.
-
-    If no `channels.whatsapp` block exists at all, runtime falls back to `groupPolicy: "allowlist"` (with a warning log), even if `channels.defaults.groupPolicy` is set to something else.
+    If `groupAllowFrom` is unset, sender checks fall back to `allowFrom` when it has entries. Sender allowlists run before mention/reply activation. With no `channels.whatsapp` block at all, groups use `groupPolicy: "allowlist"`, even if `channels.defaults.groupPolicy` differs.
 
     <Note>
-    Group-membership resolution has a single-account safety net: if only one WhatsApp account is configured and its `accounts.<id>.groups` is an explicit empty object (`{}`), that is treated as "not set" and falls back to the root `channels.whatsapp.groups` map, instead of silently blocking every group. With 2+ accounts configured, an explicit empty account map stays empty and does not fall back — this lets one account intentionally disable all groups without affecting siblings.
+    Named accounts use `channels.whatsapp.accounts.<id>.groups`, else `accounts.default.groups`, else `channels.whatsapp.groups`. Maps replace each other whole, without merging entries; an empty map (`{}`) also replaces.
     </Note>
 
   </Tab>
@@ -292,18 +291,22 @@ Scope the opt-in to one account under `channels.whatsapp.accounts.<id>.pluginHoo
     Group replies require a mention by default. Mention detection includes:
 
     - explicit WhatsApp mentions of the bot identity
-    - configured mention regex patterns (`agents.list[].groupChat.mentionPatterns`, fallback `messages.groupChat.mentionPatterns`)
+    - mention regex patterns (`agents.entries.*.groupChat.mentionPatterns`, fallback `messages.groupChat.mentionPatterns`); when neither is set, patterns are derived from the routed agent's `identity.name` and `identity.emoji`
     - inbound voice-note transcripts for authorized group messages
     - implicit reply-to-bot detection (reply sender matches bot identity)
 
-    Security: quote/reply only satisfies mention gating — it does **not** grant sender authorization. With `groupPolicy: "allowlist"`, non-allowlisted senders stay blocked even replying to an allowlisted user's message.
+    An explicit `mentionPatterns: []` at the selected agent or global level suppresses identity-derived text patterns. Native mentions and reply-to-bot detection remain separate.
 
-    Session-level activation command: `/activation mention` or `/activation always`. This updates session state (not global config) and is owner-gated.
+    To process all allowed messages in a group, set `groups["<group-id>"].requireMention: false` in the map that already applies to the account. If you create a new account map, copy the inherited map first so other groups stay admitted; with no prior map, add `"*": {}`.
+
+    Quoting or replying satisfies mention gating only. It does **not** authorize the sender: with `groupPolicy: "allowlist"`, non-allowlisted senders stay blocked even when replying to an allowlisted user's message.
+
+    [`/activation mention` or `/activation always`](/channels/groups#activation-owner-only) sets session state, which takes precedence over config. Named accounts use only their own activation.
 
   </Tab>
 </Tabs>
 
-## Configured ACP bindings
+### Configured ACP bindings
 
 WhatsApp supports persistent ACP bindings via top-level `bindings[]`:
 
@@ -332,13 +335,22 @@ WhatsApp supports persistent ACP bindings via top-level `bindings[]`:
 }
 ```
 
-Direct chats match E.164 numbers; groups match WhatsApp group JIDs. Group allowlists, sender policy, and mention/activation gating run before OpenClaw ensures the bound ACP session exists. A matched binding owns the route — broadcast groups do not fan that turn out to ordinary WhatsApp sessions.
+Direct chats match E.164 numbers; groups match group JIDs. Group allowlists, sender policy, and mention gating apply first. A matched binding owns the route; broadcast groups do not fan it out.
 
-## Personal-number and self-chat behavior
+### Personal-number and self-chat behavior
 
-When the linked self number is also present in `allowFrom`, self-chat safeguards activate: skip read receipts for self-chat turns, ignore mention-JID auto-trigger behavior that would ping yourself, and default replies to `[{identity.name}]` (or `[openclaw]`) when `messages.responsePrefix` is unset.
+`channels.whatsapp.selfChatMode` controls same-number DM admission and self-chat safeguards. Set it at the channel level or override it per account with `channels.whatsapp.accounts.<id>.selfChatMode`.
 
-## Message normalization and context
+- **`true` or unset:** DMs from the linked number to itself are admitted as agent input, even when that number is absent from `allowFrom`. `dmPolicy: "disabled"` still blocks all DMs.
+- **`false`:** self-originated DMs are ignored, even when your number is in `allowFrom`. Other inbound DMs and group messages still follow their access policies; this setting does not make the account outbound-only.
+
+The self-number allowance applies only to DMs, not group allowlists.
+
+Self-chat safeguards skip read receipts, suppress native self-mention triggers, and add an identity reply prefix when none is configured. `true` enables them, `false` disables them, and unset enables them when the linked number is in `allowFrom`.
+
+## Messaging and delivery
+
+### Message normalization and context
 
 <AccordionGroup>
   <Accordion title="Inbound envelope and reply context">
@@ -350,25 +362,29 @@ When the linked self number is also present in `allowFrom`, self-chat safeguards
     [/Replying]
     ```
 
-    Reply metadata (`ReplyToId`, `ReplyToBody`, `ReplyToSender`, sender JID/E.164) is populated when available. If the quoted target is downloadable media, OpenClaw saves it through the normal inbound media store and exposes `MediaPath`/`MediaType` so the agent can inspect it directly instead of seeing only `<media:image>`.
+    Reply metadata (`ReplyToId`, `ReplyToBody`, `ReplyToSender`, sender JID/E.164) is populated when available. Quoted downloadable media is saved and exposed as `MediaPath`/`MediaType`.
 
   </Accordion>
 
   <Accordion title="Media placeholders and location/contact extraction">
     Media-only messages normalize to placeholders: `<media:image>`, `<media:video>`, `<media:audio>`, `<media:document>`, `<media:sticker>`.
 
-    Authorized group voice notes are transcribed before mention gating when the body is only `<media:audio>`, so saying the bot mention in the voice note can trigger the reply. If the transcript still does not mention the bot, it stays in pending group history instead of the raw placeholder.
+    Authorized group voice notes are transcribed before mention gating, so speaking the bot mention can trigger a reply.
 
-    Location bodies render as terse coordinate text. Location labels/comments and contact/vCard details render as fenced untrusted metadata, not inline prompt text.
+    Locations render as coordinate text. Location labels, contact-card names and numbers, and ad details appear in fenced untrusted-metadata blocks.
 
   </Accordion>
 
   <Accordion title="Pending group history injection">
-    Unprocessed group messages buffer and inject as context when the bot is finally triggered.
+    Unprocessed group messages are included as context when the bot is mentioned. Each mention receives only unread context, not history already assigned to another reply. Sender edits update pending context and native quotes until each queued question starts; withdrawals remove pending quoted text. Unread history stays available when a mention is refused or dropped. To get a reply to an edit, @mention the bot while the original is pending; otherwise send a new mentioned message. Edits do not rewrite completed turns.
+
+    With `followup` queueing, pending questions keep their group context and quote corrections across a graceful Gateway restart. Finish pending questions before downgrading: older builds can discard saved quote corrections. Broadcast history is not repeated in later rounds or replayed per agent after restart.
+
+    Shared contact cards appear in pending history as untrusted JSON (name and phone numbers) beside the contact placeholder. To ask about one, mention the assistant or quote the card.
 
     - default limit: `50`
     - config: `channels.whatsapp.historyLimit`, fallback `messages.groupChat.historyLimit`
-    - `0` disables
+    - `0` excludes earlier unquoted messages
 
     Injection markers: `[Chat messages since your last reply - for context]` and `[Current message - respond to this]`.
 
@@ -381,28 +397,31 @@ When the linked self number is also present in `allowFrom`, self-chat safeguards
     { channels: { whatsapp: { sendReadReceipts: false } } }
     ```
 
-    Per-account override: `channels.whatsapp.accounts.<id>.sendReadReceipts`. Self-chat turns skip read receipts even when globally enabled.
+    Per-account override: `channels.whatsapp.accounts.<id>.sendReadReceipts`. Self-chat safeguards skip read receipts.
 
   </Accordion>
 </AccordionGroup>
 
-## Delivery, chunking, and media
+### Delivery, chunking, and media
 
 <AccordionGroup>
   <Accordion title="Text chunking">
     - default chunk limit: `channels.whatsapp.textChunkLimit = 4000`
-    - `channels.whatsapp.chunkMode = "length" | "newline"`; `newline` prefers paragraph boundaries (blank lines), then falls back to length-safe chunking
+    - Markdown is converted to WhatsApp formatting; formatting markers count toward the limit.
+    - `channels.whatsapp.markdown.tables = "off" | "bullets" | "code"` (default `bullets`); `"block"` falls back to `"code"`. Per-account override: `channels.whatsapp.accounts.<id>.markdown.tables`
+    - `channels.whatsapp.streaming.chunkMode = "length" | "newline"`; `newline` prefers paragraph boundaries, then falls back to length
 
   </Accordion>
 
   <Accordion title="Outbound media behavior">
     - supports image, video, audio (PTT voice-note), and document payloads
-    - audio is sent as the Baileys `audio` payload with `ptt: true`, rendering as a push-to-talk voice note; `audioAsVoice` is preserved on reply payloads so TTS voice-note output stays on this path regardless of the provider's source format
-    - native Ogg/Opus audio sends as `audio/ogg; codecs=opus`; anything else (including Microsoft Edge TTS MP3/WebM output) is transcoded with `ffmpeg` to 48 kHz mono Ogg/Opus before PTT delivery
+    - a message-tool send to the current chat counts as the reply, so the agent can finish with `NO_REPLY`
+    - audio sends as a push-to-talk voice note (`ptt: true`); `audioAsVoice` keeps TTS output on this path
+    - Ogg/Opus audio sends as `audio/ogg; codecs=opus`; other formats are transcoded with `ffmpeg` to 48 kHz mono Ogg/Opus
     - `/tts latest` sends the latest assistant reply as one voice note and suppresses repeat sends for the same reply; `/tts chat on|off|default` controls auto-TTS for the current chat
     - `gifPlayback: true` on video sends enables animated GIF playback
-    - `forceDocument`/`asDocument` routes outbound images, GIFs, and videos through the Baileys document payload to avoid WhatsApp's media compression, preserving the resolved filename and MIME type
-    - captions apply to the first media item in a multi-media reply, except PTT voice notes: the audio sends first with no caption, then the caption sends as a separate text message (WhatsApp clients do not render voice-note captions consistently)
+    - `forceDocument`/`asDocument` sends images, GIFs, and videos as documents to avoid WhatsApp compression
+    - captions apply to the first media item; voice notes send without a caption, followed by the caption as text
     - media source can be HTTP(S), `file://`, or a local path
 
   </Accordion>
@@ -410,22 +429,25 @@ When the linked self number is also present in `allowFrom`, self-chat safeguards
   <Accordion title="Media size limits and fallback behavior">
     - inbound save cap and outbound send cap: `channels.whatsapp.mediaMaxMb` (default `50`)
     - per-account override: `channels.whatsapp.accounts.<id>.mediaMaxMb`
-    - images auto-optimize (resize/quality sweep) to fit limits unless `forceDocument`/`asDocument` requests document delivery
-    - on media send failure, the first-item fallback sends a text warning instead of dropping the response silently
+    - inbound downloads stop after 4 minutes; the message is delivered with `[whatsapp attachment unavailable]` (or the quoted variant)
+    - images are resized to fit limits unless sent as documents
+    - if a media send fails, a text warning is sent instead
 
   </Accordion>
 </AccordionGroup>
 
-## Reply quoting
+### Reply quoting
 
 `channels.whatsapp.replyToMode` controls native reply quoting (outbound replies visibly quote the inbound message):
 
-| Value             | Behavior                                                       |
-| ----------------- | -------------------------------------------------------------- |
-| `"off"` (default) | Never quote; send as a plain message                           |
-| `"first"`         | Quote only the first outbound reply chunk                      |
-| `"all"`           | Quote every outbound reply chunk                               |
-| `"batched"`       | Quote queued batched replies; leave immediate replies unquoted |
+| Value       | Behavior                                                       |
+| ----------- | -------------------------------------------------------------- |
+| `"off"`     | Never quote, even when the sender used Reply                   |
+| `"first"`   | Quote only the first outbound reply chunk                      |
+| `"all"`     | Quote every outbound reply chunk                               |
+| `"batched"` | Quote queued batched replies; leave immediate replies unquoted |
+
+When omitted, ordinary replies are plain, but a reply to a message the sender sent with WhatsApp's Reply action can quote it; set `"off"` to disable that. If the original message is no longer cached, the reply sends unquoted.
 
 Per-account override: `channels.whatsapp.accounts.<id>.replyToMode`.
 
@@ -433,7 +455,9 @@ Per-account override: `channels.whatsapp.accounts.<id>.replyToMode`.
 { channels: { whatsapp: { replyToMode: "first" } } }
 ```
 
-## Reaction level
+## Reactions and typing
+
+### Reaction level
 
 `channels.whatsapp.reactionLevel` controls how broadly the agent uses emoji reactions:
 
@@ -450,64 +474,61 @@ Per-account override: `channels.whatsapp.accounts.<id>.reactionLevel`.
 { channels: { whatsapp: { reactionLevel: "ack" } } }
 ```
 
-## Acknowledgment reactions
+### Acknowledgment reactions
 
-`channels.whatsapp.ackReaction` sends an immediate reaction on inbound receipt, gated by `reactionLevel` (suppressed when `"off"`):
+`messages.ackReaction` sends an immediate reaction on inbound receipt, gated by the active WhatsApp account's `reactionLevel` (suppressed when `"off"`). `messages.ackReactionScope` selects direct messages, groups, or both:
 
 ```json5
 {
-  channels: {
-    whatsapp: {
-      ackReaction: {
-        emoji: "👀",
-        direct: true,
-        group: "mentions", // always | mentions | never
-      },
-    },
+  messages: {
+    ackReaction: "👀",
+    ackReactionScope: "group-mentions", // all | direct | group-all | group-mentions | off
   },
 }
 ```
 
-Notes: sent immediately after inbound is accepted (pre-reply); if `ackReaction` is present without `emoji`, WhatsApp uses the routed agent's identity emoji falling back to "👀" (omit `ackReaction` or set `emoji: ""` for no ack); failures are logged but do not block reply delivery; group mode `mentions` reacts only on mention-triggered turns, while group activation `always` bypasses that check; WhatsApp uses `channels.whatsapp.ackReaction` only (legacy `messages.ackReaction` does not apply here).
+Omit `messages.ackReaction` or set it to `""` to disable. Failures do not block the reply. The default scope is `"group-mentions"`; in a group with `always` activation it acks every message.
 
-## Lifecycle status reactions
+### Lifecycle status reactions
 
-Set `messages.statusReactions.enabled: true` to let WhatsApp replace the ack reaction during a turn instead of leaving a static receipt emoji, cycling through states such as queued, thinking, tool activity, compaction, done, and error:
+Set `messages.statusReactions.enabled: true` to replace the ack reaction with turn states such as queued, thinking, tool activity, compaction, done, and error:
 
 ```json5
 {
   messages: {
     statusReactions: {
       enabled: true,
-      emojis: {
-        deploy: "🛫",
-        build: "🏗️",
-        concierge: "💁",
-      },
     },
   },
 }
 ```
 
-Notes: `channels.whatsapp.ackReaction` still controls eligibility for direct messages and groups; the queued state uses the same effective emoji as plain ack reactions; WhatsApp has one bot reaction slot per message, so lifecycle updates replace the current reaction in place; `messages.removeAckAfterReply: true` clears the final status reaction after the configured done/error hold; tool emoji categories include `tool`, `coding`, `web`, `deploy`, `build`, and `concierge`.
+`messages.ackReactionScope` still controls eligibility. Each update replaces the previous reaction. Done requires a visible reply; a turn with no visible reply (including `NO_REPLY`), a failure, a Stop, or a queue-cap drop shows the error state. Unconfirmed delivery clears the reaction.
+
+### Active-turn typing
+
+WhatsApp sends a `composing` presence update while an automatic turn runs, unless typing is suppressed for that turn. It is best-effort; clients may not show it continuously.
 
 ## Multi-account and credentials
 
 <AccordionGroup>
   <Accordion title="Account selection and defaults">
-    Account ids come from `channels.whatsapp.accounts`. Default account selection is `default` if present, otherwise the first configured account id (alphabetically sorted). Account ids are normalized internally for lookup.
+    Account ids come from `channels.whatsapp.accounts`. The default account is `default` if present, otherwise the first account id alphabetically.
+
+    Named accounts resolve settings from the account, then `accounts.default`, then the channel root, including `dmPolicy` and `groupPolicy`. With no policy configured, DMs use `pairing` and groups use `allowlist`. The default account's `authDir`, `enabled`, `name`, and `selfChatMode` are not inherited.
+
   </Accordion>
 
   <Accordion title="Credential paths and legacy compatibility">
-    - current auth path: `~/.openclaw/credentials/whatsapp/<accountId>/creds.json` (backup: `creds.json.bak`)
-    - legacy default auth in `~/.openclaw/credentials/` is still recognized/migrated for default-account flows
+    - auth path: `~/.openclaw/credentials/whatsapp/<accountId>/creds.json` (backup: `creds.json.bak`)
+    - `openclaw doctor --fix` moves legacy default auth from `~/.openclaw/credentials/` into the account directory, keeping `.migrated` backups. If current and legacy credentials differ, Doctor warns and changes neither.
+    - explicit `authDir` settings are left in place
+    - if Doctor asks you to upgrade the host, update OpenClaw core before retrying
 
   </Accordion>
 
   <Accordion title="Logout behavior">
-    `openclaw channels logout --channel whatsapp [--account <id>]` clears WhatsApp auth state for that account. When a gateway is reachable, logout stops the live listener for that account first, so the linked session stops receiving messages before the next restart. `openclaw channels remove --channel whatsapp` also stops the live listener before disabling or deleting account config.
-
-    In legacy auth directories, `oauth.json` is preserved while Baileys auth files are removed.
+    `openclaw channels logout --channel whatsapp [--account <id>]` stops the account's live listener and clears its auth state. `openclaw channels remove --channel whatsapp` also stops the listener before disabling or deleting config. Credential directories outside the managed account tree are left in place.
 
   </Accordion>
 </AccordionGroup>
@@ -519,6 +540,8 @@ Notes: `channels.whatsapp.ackReaction` still controls eligibility for direct mes
 - Channel-initiated config writes are enabled by default; disable via `channels.whatsapp.configWrites: false`.
 
 ## Troubleshooting
+
+Policy and allowlist denials appear in Gateway logs as `Inbound message blocked (reason=...)`, at most once per reason per minute.
 
 <AccordionGroup>
   <Accordion title="Not linked (QR required)">
@@ -533,22 +556,6 @@ openclaw channels status
 
   <Accordion title="Linked but disconnected / reconnect loop">
     Symptom: linked account with repeated disconnects or reconnect attempts.
-
-    Quiet accounts can stay connected past the normal message timeout; the watchdog restarts only when WhatsApp Web transport activity stops, the socket closes, or application-level activity stays silent beyond the longer safety window (see Runtime model above).
-
-    If logs show repeated `status=408 Request Time-out Connection was lost`, tune Baileys socket timings under `web.whatsapp`. Start by shortening `keepAliveIntervalMs` below your network's idle timeout and increasing `connectTimeoutMs` on slow or lossy links:
-
-    ```json5
-    {
-      web: {
-        whatsapp: {
-          keepAliveIntervalMs: 15000,
-          connectTimeoutMs: 60000,
-          defaultQueryTimeoutMs: 60000,
-        },
-      },
-    }
-    ```
 
     Fix:
 
@@ -568,67 +575,55 @@ openclaw channels status
     openclaw channels login --channel whatsapp --account <accountId>
     ```
 
-    If `~/.openclaw/logs/whatsapp-health.log` says `Gateway inactive` but `openclaw gateway status` and `openclaw channels status --probe` both show healthy, run `openclaw doctor`. On Linux, doctor warns about legacy crontab entries invoking the retired `~/.openclaw/bin/ensure-whatsapp.sh` script; remove those entries with `crontab -e` — cron can lack the systemd user-bus environment and make that old script misreport gateway health.
+    If `~/.openclaw/logs/whatsapp-health.log` says `Gateway inactive` while status shows healthy, run `openclaw doctor`. On Linux, remove any crontab entries for the retired `~/.openclaw/bin/ensure-whatsapp.sh` script with `crontab -e`.
+
+  </Accordion>
+
+  <Accordion title="Connection remains locked after a crash">
+    WhatsApp reports `whatsapp_connection_owner_busy` when a stale `<authDir>.lock` remains. `openclaw doctor` identifies it but never removes it, even with `--fix`.
+
+    1. Stop every process using that auth directory, on every host, and disable automatic restarts.
+    2. Move only the `.lock` file Doctor reported out of the auth directory. Leave credentials unchanged. If you cannot confirm everything stopped, leave the lock.
+    3. Start one Gateway and run `openclaw channels status --probe`. Re-linking is not needed.
 
   </Accordion>
 
   <Accordion title="QR login times out behind a proxy">
     Symptom: `openclaw channels login --channel whatsapp` fails before showing a usable QR with `status=408 Request Time-out` or a TLS socket disconnect.
 
-    WhatsApp Web login uses the gateway host's standard proxy environment (`HTTPS_PROXY`, `HTTP_PROXY`, lowercase variants, `NO_PROXY`). Verify the gateway process inherits the proxy env and that `NO_PROXY` does not match `mmg.whatsapp.net`.
+    Verify the gateway process inherits the proxy environment and that `NO_PROXY` does not match `mmg.whatsapp.net`.
 
   </Accordion>
 
   <Accordion title="No active listener when sending">
-    Outbound sends fail fast when no active gateway listener exists for the target account. Confirm the gateway is running and the account is linked.
+    Confirm the gateway is running and the account is linked. A send that fails with a reconnecting error can be retried.
   </Accordion>
 
   <Accordion title="Reply appears in transcript but not in WhatsApp">
-    Transcript rows record what the agent generated; WhatsApp delivery is checked separately. OpenClaw only treats an auto-reply as sent after Baileys returns an outbound message id for at least one visible text or media send.
-
-    Ack reactions are independent pre-reply receipts — a successful reaction does not prove the later text/media reply was accepted. Check gateway logs for `auto-reply delivery failed` or `auto-reply was not accepted by WhatsApp provider`.
+    The transcript records what the agent generated, not what WhatsApp accepted; an ack reaction does not prove delivery either. Check gateway logs for `auto-reply delivery failed` or `auto-reply was not accepted by WhatsApp provider`.
 
   </Accordion>
 
   <Accordion title="Group messages unexpectedly ignored">
-    Check in this order: `groupPolicy`, `groupAllowFrom`/`allowFrom`, `groups` allowlist entries, mention gating (`requireMention` + mention patterns), and duplicate keys in `openclaw.json` (JSON5 later entries override earlier ones — keep a single `groupPolicy` per scope).
-
-    If `channels.whatsapp.groups` is present, WhatsApp can still observe messages from other groups, but OpenClaw drops them before session routing. Add the group JID to `channels.whatsapp.groups`, or add `groups["*"]` to admit all groups while keeping sender authorization under `groupPolicy`/`groupAllowFrom`.
+    Check in this order: `groupPolicy`, `groupAllowFrom`/`allowFrom`, `groups` entries (when present, unlisted groups are dropped; add the JID or `groups["*"]`), mention gating (`requireMention` + mention patterns), and duplicate keys in `openclaw.json` (later JSON5 entries win).
 
   </Accordion>
 
   <Accordion title="Bun runtime warning">
-    WhatsApp gateway runtime should use Node. Bun is flagged as incompatible for stable WhatsApp/Telegram gateway operation.
+    Node is the recommended Gateway runtime. Bun 1.4.4+ with WAL-reset-safe `node:sqlite` is a supported opt-in; doctor migrates unsupported Bun services to Node.
   </Accordion>
 </AccordionGroup>
 
 ## System prompts
 
-WhatsApp supports Telegram-style system prompts for groups and direct chats via the `groups` and `direct` maps.
+WhatsApp supports per-chat system prompts through the `groups` and `direct` maps. If an account defines its own `groups` or `direct` key, even `{}`, it replaces the root map entirely. Lookup in the resulting map:
 
-Resolution for group messages: the effective `groups` map is determined first — if the account defines its own `groups` key at all, it fully replaces the root `groups` map (no deep merge). Prompt lookup then runs on that single resulting map:
+1. **Specific prompt** (`groups["<groupId>"].systemPrompt` or `direct["<id>"].systemPrompt`): used when the key is defined. An empty string (`""`) applies no prompt.
+2. **Wildcard prompt** (`groups["*"].systemPrompt` or `direct["*"].systemPrompt`): used otherwise.
 
-1. **Group-specific prompt** (`groups["<groupId>"].systemPrompt`): used when the group entry exists **and** its `systemPrompt` key is defined. An empty string (`""`) suppresses the wildcard and applies no prompt.
-2. **Group wildcard prompt** (`groups["*"].systemPrompt`): used when the specific group entry is absent, or exists without a `systemPrompt` key.
-
-Resolution for direct messages follows the identical pattern against the `direct` map and `direct["*"]`.
-
-<Note>
-`dms` remains the lightweight per-DM history override bucket (`dms.<id>.historyLimit`). Prompt overrides live under `direct`.
-</Note>
-
-<Note>
-This account-replaces-root behavior for prompt resolution is a plain shallow override: any account `groups`/`direct` key, including an explicit empty object, replaces the root map. It differs from the group-membership allowlist check described above, which has a single-account safety net for an accidentally empty `groups: {}`.
-</Note>
-
-**Difference from Telegram:** Telegram suppresses root `groups` for every account in a multi-account setup (even accounts with no `groups` of their own) to stop a bot receiving group messages for groups it does not belong to. WhatsApp does not apply that guard — root `groups`/`direct` are inherited by any account without its own override, regardless of account count. In a multi-account WhatsApp setup, define the full map under each account explicitly if you want per-account prompts.
-
-Important behavior:
-
-- `channels.whatsapp.groups` is both a per-group config map and the chat-level group allowlist. At either root or account scope, `groups["*"]` means "all groups are admitted" for that scope.
-- Only add a wildcard `systemPrompt` when you already want that scope to admit all groups. To keep only a fixed set of group IDs eligible, repeat the prompt on each explicitly allowlisted entry instead of using `groups["*"]`.
-- Group admission and sender authorization are separate checks. `groups["*"]` widens which groups reach group handling; it does not authorize every sender in those groups — that stays controlled by `groupPolicy`/`groupAllowFrom`.
-- `channels.whatsapp.direct` has no equivalent side effect for DMs: `direct["*"]` only supplies a default config after a DM is already admitted by `dmPolicy` plus `allowFrom` or pairing-store rules.
+- `groups` is also the group allowlist, so `groups["*"]` admits all groups in that scope. To keep a fixed set of groups, repeat the prompt on each listed group instead. Sender authorization still follows `groupPolicy`/`groupAllowFrom`.
+- `direct["*"]` only applies to DMs already admitted by `dmPolicy`, `allowFrom`, or pairing.
+- `dms.<id>.historyLimit` is the per-DM history override; prompts live under `direct`.
 
 Example:
 
@@ -677,9 +672,11 @@ Primary reference: [Configuration reference - WhatsApp](/gateway/config-channels
 | Area             | Fields                                                                                                         |
 | ---------------- | -------------------------------------------------------------------------------------------------------------- |
 | Access           | `dmPolicy`, `allowFrom`, `groupPolicy`, `groupAllowFrom`, `groups`                                             |
-| Delivery         | `textChunkLimit`, `chunkMode`, `mediaMaxMb`, `sendReadReceipts`, `ackReaction`, `reactionLevel`                |
+| Delivery         | `textChunkLimit`, `streaming.chunkMode`, `markdown.tables`, `mediaMaxMb`, `sendReadReceipts`, `reactionLevel`  |
 | Multi-account    | `accounts.<id>.enabled`, `accounts.<id>.authDir`, and other per-account overrides                              |
-| Operations       | `configWrites`, `debounceMs`, `web.enabled`, `web.heartbeatSeconds`, `web.reconnect.*`, `web.whatsapp.*`       |
+| Operations       | `configWrites`, `enabled`                                                                                      |
+| Inbound batching | `messages.inbound.debounceMs`, `messages.inbound.byChannel.whatsapp`                                           |
+| Acknowledgments  | `messages.ackReaction`, `messages.ackReactionScope`                                                            |
 | Session behavior | `session.dmScope`, `historyLimit`, `dmHistoryLimit`, `dms.<id>.historyLimit`                                   |
 | Prompts          | `groups.<id>.systemPrompt`, `groups["*"].systemPrompt`, `direct.<id>.systemPrompt`, `direct["*"].systemPrompt` |
 
@@ -689,5 +686,6 @@ Primary reference: [Configuration reference - WhatsApp](/gateway/config-channels
 - [Groups](/channels/groups)
 - [Security](/gateway/security)
 - [Channel routing](/channels/channel-routing)
+- [Reactions](/tools/reactions)
 - [Multi-agent routing](/concepts/multi-agent)
 - [Troubleshooting](/channels/troubleshooting)

@@ -1,79 +1,92 @@
-// Qa Lab tests cover cron run wait plugin behavior.
-import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
 import { describe, expect, it, vi } from "vitest";
-import { resolveCronRunPollIntervalMs, waitForCronRunCompletion } from "./cron-run-wait.js";
+import { waitForCronRunCompletion } from "./cron-run-wait.js";
+
+type WaitParams = Parameters<typeof waitForCronRunCompletion>[0];
+const gateway = () => vi.fn<WaitParams["callGateway"]>();
+const olderRun = { entries: [{ ts: 100, status: "ok", summary: "older run" }] };
+const newRun = { ts: 180, status: "ok", summary: "new run" };
+const wait = (callGateway: WaitParams["callGateway"], overrides: Partial<WaitParams> = {}) =>
+  waitForCronRunCompletion({
+    callGateway,
+    jobId: "scheduled-job",
+    afterTs: 150,
+    timeoutMs: 100,
+    intervalMs: 0,
+    ...overrides,
+  });
+
+function expectCall(
+  callGateway: ReturnType<typeof gateway>,
+  index: number,
+  id: string,
+  timeoutMs: unknown,
+) {
+  expect(callGateway).toHaveBeenNthCalledWith(
+    index,
+    "cron.runs",
+    { id, limit: 20, sortDir: "desc" },
+    { timeoutMs },
+  );
+}
 
 describe("waitForCronRunCompletion", () => {
   it("ignores older entries and returns the newly finished run", async () => {
-    const callGateway = vi
-      .fn<
-        (method: string, rpcParams?: unknown, opts?: { timeoutMs?: number }) => Promise<unknown>
-      >()
-      .mockResolvedValueOnce({
-        entries: [{ ts: 100, status: "ok", summary: "older run" }],
-      })
-      .mockResolvedValueOnce({
-        entries: [{ ts: 180, status: "ok", summary: "new run" }],
-      });
+    const callGateway = gateway()
+      .mockResolvedValueOnce(olderRun)
+      .mockResolvedValueOnce({ entries: [newRun] });
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockImplementation(() => 1_000 + callGateway.mock.calls.length * 10);
+    try {
+      expect(await wait(callGateway)).toEqual(newRun);
+      expect(callGateway).toHaveBeenCalledTimes(2);
+      expectCall(callGateway, 1, "scheduled-job", 100);
+      expectCall(callGateway, 2, "scheduled-job", 90);
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
-    const result = await waitForCronRunCompletion({
-      callGateway,
-      jobId: "dreaming-job",
-      afterTs: 150,
-      timeoutMs: 100,
-      intervalMs: 0,
+  it.each([0, Number.MAX_SAFE_INTEGER])(
+    "times out with polling interval %s",
+    async (intervalMs) => {
+      await expect(
+        wait(gateway().mockResolvedValue(olderRun), { timeoutMs: 5, intervalMs }),
+      ).rejects.toThrow(/timed out waiting for cron run completion/);
+    },
+  );
+
+  it("allows live CLI scenarios to extend the gateway call deadline", async () => {
+    const callGateway = gateway().mockResolvedValue({ entries: [newRun] });
+
+    await wait(callGateway, {
+      jobId: "slow-cli-job",
+      timeoutMs: 120_000,
+      gatewayCallTimeoutMs: 90_000,
     });
 
-    expect(result).toEqual({ ts: 180, status: "ok", summary: "new run" });
-    expect(callGateway).toHaveBeenNthCalledWith(
-      1,
-      "cron.runs",
-      { id: "dreaming-job", limit: 20, sortDir: "desc" },
-      { timeoutMs: 100 },
-    );
+    expectCall(callGateway, 1, "slow-cli-job", 90_000);
   });
 
-  it("surfaces recent run history on timeout", async () => {
-    const callGateway = vi
-      .fn<
-        (method: string, rpcParams?: unknown, opts?: { timeoutMs?: number }) => Promise<unknown>
-      >()
-      .mockResolvedValue({
-        entries: [{ ts: 100, status: "ok", summary: "older run" }],
+  it("caps each gateway call at the remaining overall deadline", async () => {
+    let now = 1_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const callGateway = gateway()
+      .mockImplementationOnce(async () => {
+        now = 1_080;
+        return olderRun;
+      })
+      .mockResolvedValueOnce({ entries: [newRun] });
+
+    try {
+      await wait(callGateway, {
+        jobId: "bounded-call-job",
+        gatewayCallTimeoutMs: 90,
       });
 
-    await expect(
-      waitForCronRunCompletion({
-        callGateway,
-        jobId: "dreaming-job",
-        afterTs: 150,
-        timeoutMs: 5,
-        intervalMs: 0,
-      }),
-    ).rejects.toThrow(/timed out waiting for cron run completion/);
-  });
-
-  it("clamps oversized poll intervals before sleeping", () => {
-    expect(resolveCronRunPollIntervalMs(Number.MAX_SAFE_INTEGER)).toBe(MAX_TIMER_TIMEOUT_MS);
-  });
-
-  it("keeps oversized poll intervals within the overall timeout", async () => {
-    const callGateway = vi
-      .fn<
-        (method: string, rpcParams?: unknown, opts?: { timeoutMs?: number }) => Promise<unknown>
-      >()
-      .mockResolvedValue({
-        entries: [{ ts: 100, status: "ok", summary: "older run" }],
-      });
-
-    await expect(
-      waitForCronRunCompletion({
-        callGateway,
-        jobId: "dreaming-job",
-        afterTs: 150,
-        timeoutMs: 5,
-        intervalMs: Number.MAX_SAFE_INTEGER,
-      }),
-    ).rejects.toThrow(/timed out waiting for cron run completion/);
+      expectCall(callGateway, 2, "bounded-call-job", 20);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

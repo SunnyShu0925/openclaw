@@ -1,16 +1,11 @@
-/**
- * Shared web tool cache, timeout, and response helpers.
- *
- * Keeps web_fetch and web_search providers aligned on bounded IO and cache semantics.
- */
+import { consumeResponseBytes, decodeTextPrefix } from "@openclaw/normalization-core";
 import {
-  asDateTimestampMs,
+  asFiniteNumber,
+  asPositiveFiniteNumber,
   MAX_TIMER_TIMEOUT_SECONDS,
-  resolveExpiresAtMsFromDurationMs,
-  resolveTimerTimeoutMs,
+  resolveIntegerOption,
 } from "@openclaw/normalization-core/number-coercion";
-import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
-
+import { pruneMapToMaxSize } from "../../infra/map-size.js";
 export type CacheEntry<T> = {
   value: T;
   expiresAt: number;
@@ -22,40 +17,37 @@ export const DEFAULT_CACHE_TTL_MINUTES = 15;
 const DEFAULT_CACHE_MAX_ENTRIES = 100;
 
 export function resolveTimeoutSeconds(value: unknown, fallback: number): number {
-  const parsed = typeof value === "number" && Number.isFinite(value) ? value : fallback;
-  return Math.min(MAX_TIMER_TIMEOUT_SECONDS, Math.max(1, Math.floor(parsed)));
+  return resolveIntegerOption(value, fallback, { min: 1, max: MAX_TIMER_TIMEOUT_SECONDS });
 }
 
 export function resolvePositiveTimeoutSeconds(value: unknown, fallback: number): number {
-  const parsed =
-    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
-  return Math.min(MAX_TIMER_TIMEOUT_SECONDS, Math.max(1, Math.floor(parsed)));
+  return resolveTimeoutSeconds(asPositiveFiniteNumber(value), fallback);
 }
 
 export function resolveCacheTtlMs(value: unknown, fallbackMinutes: number): number {
-  const minutes =
-    typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : fallbackMinutes;
-  return Math.round(minutes * 60_000);
+  const minutes = asFiniteNumber(value);
+  return Math.round((minutes === undefined ? fallbackMinutes : Math.max(0, minutes)) * 60_000);
 }
 
 export function normalizeCacheKey(value: string): string {
-  return normalizeLowercaseStringOrEmpty(value);
+  return value.trim();
 }
 
 export function readCache<T>(
   cache: Map<string, CacheEntry<T>>,
   key: string,
+  ttlMs = Infinity,
 ): { value: T; cached: boolean } | null {
   const entry = cache.get(key);
-  if (!entry) {
+  if (!entry || ttlMs <= 0) {
     return null;
   }
-  const now = asDateTimestampMs(Date.now());
-  if (now === undefined || now > entry.expiresAt) {
+  const now = Date.now();
+  if (now >= entry.expiresAt) {
     cache.delete(key);
     return null;
   }
-  return { value: entry.value, cached: true };
+  return now - entry.insertedAt < ttlMs ? { value: entry.value, cached: true } : null;
 }
 
 export function writeCache<T>(
@@ -64,54 +56,19 @@ export function writeCache<T>(
   value: T,
   ttlMs: number,
 ) {
-  if (ttlMs <= 0) {
+  if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
     return;
   }
   const now = Date.now();
-  const expiresAt = resolveExpiresAtMsFromDurationMs(ttlMs, { nowMs: now });
-  if (expiresAt === undefined) {
-    return;
-  }
-  if (cache.size >= DEFAULT_CACHE_MAX_ENTRIES) {
-    const oldest = cache.keys().next();
-    if (!oldest.done) {
-      cache.delete(oldest.value);
-    }
-  }
+  pruneMapToMaxSize(cache, DEFAULT_CACHE_MAX_ENTRIES - 1);
   cache.set(key, {
     value,
-    expiresAt,
+    expiresAt: now + ttlMs,
     insertedAt: now,
   });
 }
 
-export function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-  if (timeoutMs <= 0) {
-    return signal ?? new AbortController().signal;
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(controller.abort.bind(controller), resolveTimerTimeoutMs(timeoutMs, 1));
-  if (signal) {
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        controller.abort();
-      },
-      { once: true },
-    );
-  }
-  controller.signal.addEventListener(
-    "abort",
-    () => {
-      clearTimeout(timer);
-    },
-    { once: true },
-  );
-  return controller.signal;
-}
-
-export type ReadResponseTextResult = {
+type ReadResponseTextResult = {
   text: string;
   truncated: boolean;
   bytesRead: number;
@@ -119,7 +76,6 @@ export type ReadResponseTextResult = {
 
 const RESPONSE_CHARSET_SCAN_BYTES = 4096;
 const latin1Decoder = new TextDecoder("latin1");
-const utf8Decoder = new TextDecoder("utf-8");
 
 function normalizeCharset(value: string | undefined): string | undefined {
   const normalized = value?.trim().replace(/^["']|["']$/g, "") ?? "";
@@ -159,7 +115,7 @@ function shouldSniffDocumentCharset(contentType: string | null): boolean {
   );
 }
 
-function sniffCharset(contentType: string | null, bytes: Uint8Array): string | undefined {
+export function sniffCharset(contentType: string | null, bytes: Uint8Array): string | undefined {
   if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
     return "utf-8";
   }
@@ -169,13 +125,26 @@ function sniffCharset(contentType: string | null, bytes: Uint8Array): string | u
   if (bytes[0] === 0xfe && bytes[1] === 0xff) {
     return "utf-16be";
   }
-  if (!shouldSniffDocumentCharset(contentType)) {
-    return undefined;
+  const declaredCharset = readCharsetParam(contentType);
+  if (declaredCharset || !shouldSniffDocumentCharset(contentType)) {
+    return declaredCharset;
   }
+  const documentCharset = sniffDocumentCharset(bytes);
+  try {
+    return documentCharset && new TextDecoder(documentCharset).encoding.startsWith("utf-16")
+      ? "utf-8"
+      : documentCharset;
+  } catch {
+    return documentCharset;
+  }
+}
 
-  const head = latin1Decoder.decode(
-    bytes.subarray(0, Math.min(bytes.byteLength, RESPONSE_CHARSET_SCAN_BYTES)),
-  );
+function sniffDocumentCharset(bytes: Uint8Array): string | undefined {
+  const head = latin1Decoder
+    .decode(bytes.subarray(0, Math.min(bytes.byteLength, RESPONSE_CHARSET_SCAN_BYTES)))
+    .replace(/<!--[\s\S]*?(?:--!?>|$)|<[A-Za-z!?/](?:"[^"]*"|'[^']*'|[^'">])*>/g, (tag) =>
+      tag.startsWith("<!--") ? " " : tag,
+    );
   const xmlEncoding = /<\?xml\s+[^>]*\bencoding\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(head);
   if (xmlEncoding) {
     return normalizeCharset(xmlEncoding[1] ?? xmlEncoding[2]);
@@ -197,124 +166,74 @@ function sniffCharset(contentType: string | null, bytes: Uint8Array): string | u
   return undefined;
 }
 
-function concatBytes(parts: Uint8Array[], totalBytes: number): Uint8Array {
-  if (parts.length === 1 && parts[0]?.byteLength === totalBytes) {
-    return parts[0];
-  }
-  const bytes = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const part of parts) {
-    bytes.set(part, offset);
-    offset += part.byteLength;
-  }
-  return bytes;
-}
-
-function responseContentType(res: Response): string | null {
-  const headers = (res as { headers?: { get?: (name: string) => string | null } }).headers;
-  return typeof headers?.get === "function" ? headers.get("content-type") : null;
-}
-
-function decodeResponseBytes(res: Response, bytes: Uint8Array): string {
-  const contentType = responseContentType(res);
-  const charset = readCharsetParam(contentType) ?? sniffCharset(contentType, bytes);
+export function decodeResponseBytes(res: Response, bytes: Uint8Array, truncated = false): string {
+  const charset = sniffCharset(res.headers.get("content-type"), bytes);
   try {
-    return new TextDecoder(charset ?? "utf-8").decode(bytes);
+    return decodeTextPrefix(bytes, { encoding: charset ?? "utf-8", truncated });
   } catch {
-    return utf8Decoder.decode(bytes);
+    return decodeTextPrefix(bytes, { encoding: "utf-8", truncated });
   }
+}
+
+export async function readResponseBytes(
+  res: Response,
+  options?: { maxBytes?: number },
+): Promise<{ bytes: Uint8Array; truncated: boolean; bytesRead: number }> {
+  const maxBytesRaw = asPositiveFiniteNumber(options?.maxBytes);
+  const maxBytes = maxBytesRaw === undefined ? undefined : Math.floor(maxBytesRaw);
+
+  const body = res.body;
+  if (maxBytes && body) {
+    const reader = body.getReader();
+    let bytesRead = 0;
+    let truncated = false;
+    const parts: Uint8Array[] = [];
+
+    try {
+      const result = await consumeResponseBytes({
+        maxBytes,
+        read: () => reader.read(),
+        onChunk: (chunk) => {
+          bytesRead += chunk.byteLength;
+          parts.push(chunk);
+        },
+        onLimit: () => undefined,
+      });
+      truncated = result.truncated;
+    } catch {
+      truncated = true;
+    } finally {
+      if (truncated) {
+        void reader.cancel().catch(() => undefined);
+      }
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+
+    const bytes =
+      parts.length === 1 && parts[0]?.byteLength === bytesRead
+        ? parts[0]
+        : Buffer.concat(parts, bytesRead);
+    return { bytes, truncated, bytesRead };
+  }
+
+  if (maxBytes) {
+    return { bytes: new Uint8Array(), truncated: false, bytesRead: 0 };
+  }
+
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  return {
+    bytes,
+    truncated: false,
+    bytesRead: bytes.byteLength,
+  };
 }
 
 export async function readResponseText(
   res: Response,
   options?: { maxBytes?: number },
 ): Promise<ReadResponseTextResult> {
-  const maxBytesRaw = options?.maxBytes;
-  const maxBytes =
-    typeof maxBytesRaw === "number" && Number.isFinite(maxBytesRaw) && maxBytesRaw > 0
-      ? Math.floor(maxBytesRaw)
-      : undefined;
-
-  const body = (res as unknown as { body?: unknown }).body;
-  if (
-    maxBytes &&
-    body &&
-    typeof body === "object" &&
-    "getReader" in body &&
-    typeof (body as { getReader: () => unknown }).getReader === "function"
-  ) {
-    const reader = (body as ReadableStream<Uint8Array>).getReader();
-    let bytesRead = 0;
-    let truncated = false;
-    const parts: Uint8Array[] = [];
-
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) {
-          break;
-        }
-        if (!value || value.byteLength === 0) {
-          continue;
-        }
-
-        let chunk = value;
-        if (bytesRead + chunk.byteLength > maxBytes) {
-          const remaining = Math.max(0, maxBytes - bytesRead);
-          if (remaining <= 0) {
-            truncated = true;
-            break;
-          }
-          chunk = chunk.subarray(0, remaining);
-          truncated = true;
-        }
-
-        bytesRead += chunk.byteLength;
-        parts.push(chunk);
-
-        if (truncated || bytesRead >= maxBytes) {
-          truncated = true;
-          break;
-        }
-      }
-    } catch {
-      // Best-effort: return whatever we read so far.
-    } finally {
-      if (truncated) {
-        // Some mocked or non-compliant streams never settle cancel(); do not
-        // let cleanup turn a bounded read into a hung fetch.
-        void reader.cancel().catch(() => undefined);
-      }
-      try {
-        reader.releaseLock();
-      } catch {
-        // The read/cancel path already produced the best-effort body result;
-        // lock-release failures must not replace that outcome.
-      }
-    }
-
-    const bytes = concatBytes(parts, bytesRead);
-    return { text: decodeResponseBytes(res, bytes), truncated, bytesRead };
-  }
-
-  const readBytes = (res as { arrayBuffer?: () => Promise<ArrayBuffer> }).arrayBuffer;
-  if (typeof readBytes === "function") {
-    try {
-      const bytes = new Uint8Array(await readBytes.call(res));
-      return {
-        text: decodeResponseBytes(res, bytes),
-        truncated: false,
-        bytesRead: bytes.byteLength,
-      };
-    } catch {
-      // Fall back to text() for lightweight Response-like mocks that do not expose bytes.
-    }
-  }
-
-  try {
-    const text = await res.text();
-    return { text, truncated: false, bytesRead: text.length };
-  } catch {
-    return { text: "", truncated: false, bytesRead: 0 };
-  }
+  const { bytes, truncated, bytesRead } = await readResponseBytes(res, options);
+  return { text: decodeResponseBytes(res, bytes, truncated), truncated, bytesRead };
 }

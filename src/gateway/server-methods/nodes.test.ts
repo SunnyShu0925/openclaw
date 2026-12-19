@@ -1,57 +1,99 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  approveDevicePairing,
-  requestDevicePairing,
-  revokeDeviceToken,
-} from "../../infra/device-pairing.js";
+  GATEWAY_CLIENT_IDS,
+  GATEWAY_CLIENT_MODES,
+} from "../../../packages/gateway-protocol/src/client-info.js";
+import { captureSecurityEvents } from "../../agents/test-helpers/security-events.js";
+import { approveDevicePairing } from "../../infra/device-pairing-approval.js";
 import {
-  onInternalDiagnosticEvent,
-  resetDiagnosticEventsForTest,
-  type DiagnosticSecurityEvent,
-} from "../../infra/diagnostic-events.js";
-import { approveNodePairing, requestNodePairing } from "../../infra/node-pairing.js";
-import { resolvePairingPaths } from "../../infra/pairing-files.js";
+  captureNodePairingGeneration,
+  isPairedDeviceNodeBindingCurrent,
+  resolveCurrentPairedDeviceNodeBinding,
+} from "../../infra/device-pairing-node-state.js";
+import * as nodePairing from "../../infra/device-pairing-node.js";
+import { rotateDeviceToken } from "../../infra/device-pairing-tokens.js";
+import {
+  getPairedDevice,
+  requestDevicePairing,
+  resolveNodePairingState,
+} from "../../infra/device-pairing.js";
+import { resetDiagnosticEventsForTest } from "../../infra/diagnostic-events.js";
+import { NODE_WORKER_SUPERVISOR_PROTOCOL_FEATURE } from "../../infra/node-runner-inventory.js";
+import { loadApnsRegistration, registerApnsRegistration } from "../../infra/push-apns.js";
+import { sqliteWorkerOwnerProbe as probe } from "../../infra/sqlite-worker-owner-probe.test-support.js";
+import { resetRemoteNodeSkillsForTests } from "../../skills/runtime/remote-skills.test-support.js";
+import * as stateWorker from "../../state/openclaw-state-worker-store.js";
+import { closeStateDatabaseForTest } from "../../test-utils/database-cleanup.js";
 import {
   createOpenClawTestState,
   type OpenClawTestState,
 } from "../../test-utils/openclaw-test-state.js";
+import { drainNodePendingWork, enqueueNodePendingWork } from "../node-pending-work.js";
+import { createNodeRegistryRuntime } from "../node-registry-private.js";
+import { NodeRegistry } from "../node-registry.js";
+import { captureNodeWakeLifecycle } from "../node-wake-state.js";
+import {
+  getNodeWakeStateSnapshot,
+  resetNodeWakeStateForTest,
+  seedNodeWakeState,
+} from "../node-wake-state.test-support.js";
+import { bindDeviceWorkerReconciliation } from "../worker-environments/device-provider.js";
 import { nodeHandlers } from "./nodes.js";
+import { createWorkerSupervisorNodeClient } from "./nodes.runner-inventory.test-support.js";
 import type { GatewayRequestHandlerOptions } from "./types.js";
 
 const createdStates: OpenClawTestState[] = [];
 
-async function createState(label: string): Promise<OpenClawTestState> {
-  const state = await createOpenClawTestState({ label, layout: "state-only" });
+async function captureNodePairingState(nodeId: string) {
+  return resolveNodePairingState(await getPairedDevice(nodeId));
+}
+
+async function createNodeState(
+  nodeId: string,
+  options: { role?: "node" | "operator"; surface?: boolean } = {},
+) {
+  const state = await createOpenClawTestState({ label: nodeId, layout: "state-only" });
   createdStates.push(state);
-  return state;
+  await pairAndroidNodeDevice(state.stateDir, nodeId, options.role);
+  if (options.surface) {
+    await approveNodeSurface(state.stateDir, nodeId);
+  }
+  return { stateDir: state.stateDir, nodeId };
+}
+
+function registerApns(
+  nodeId: string,
+  overrides: Partial<
+    Extract<Parameters<typeof registerApnsRegistration>[0], { transport?: "direct" }>
+  > = {},
+) {
+  return registerApnsRegistration({
+    nodeId,
+    transport: "direct",
+    token: "ABCD1234ABCD1234ABCD1234ABCD1234",
+    topic: "ai.openclaw.ios",
+    environment: "sandbox",
+    ...overrides,
+  });
 }
 
 afterEach(async () => {
   resetDiagnosticEventsForTest();
+  resetRemoteNodeSkillsForTests();
+  resetNodeWakeStateForTest();
   vi.clearAllMocks();
+  await closeStateDatabaseForTest();
   while (createdStates.length > 0) {
     await createdStates.pop()?.cleanup();
   }
 });
 
-function captureSecurityEvents(): {
-  events: DiagnosticSecurityEvent[];
-  stop: () => void;
-} {
-  const events: DiagnosticSecurityEvent[] = [];
-  const stop = onInternalDiagnosticEvent((event, metadata) => {
-    if (metadata.trusted && event.type === "security.event") {
-      events.push(event);
-    }
-  });
-  return { events, stop };
-}
-
 function createContext() {
   return {
     broadcast: vi.fn(),
     disconnectClientsForDevice: vi.fn(),
+    getRuntimeConfig: vi.fn(() => ({})),
     invalidateClientsForDevice: vi.fn(),
     logGateway: {
       debug: vi.fn(),
@@ -59,10 +101,14 @@ function createContext() {
       info: vi.fn(),
       warn: vi.fn(),
     },
-    nodeRegistry: {
+    nodeRegistry: Object.assign(new NodeRegistry(), {
+      get: vi.fn(),
       listConnected: vi.fn(() => []),
+      listConnectedForPairingStates: vi.fn(() => []),
+      getActiveNode: vi.fn(),
       updateSurface: vi.fn(),
-    },
+      updateNodeSkills: vi.fn(),
+    }),
   };
 }
 
@@ -73,90 +119,152 @@ function createClient(scopes: string[], deviceId?: string, opts?: { isDeviceToke
       scopes,
       ...(deviceId ? { device: { id: deviceId } } : {}),
     },
+    ...(deviceId ? { internal: { operatorDeviceTokenIdentity: { deviceId, key: "key" } } } : {}),
   } as never;
 }
 
 function createOptions(
   params: Record<string, unknown>,
   overrides?: Partial<GatewayRequestHandlerOptions>,
-): {
-  context: ReturnType<typeof createContext>;
-  opts: GatewayRequestHandlerOptions;
-} {
+  registry?: NodeRegistry,
+) {
   const context = createContext();
+  if (registry) {
+    Object.assign(context, { nodeRegistry: registry });
+  }
+  const respond = vi.fn();
   const opts = {
     req: { type: "req", id: "req-1", method: "node.pair.remove", params },
     params,
     client: createClient(["operator.pairing", "operator.admin"]),
     isWebchatConnect: () => false,
-    respond: vi.fn(),
+    respond,
     context,
     ...overrides,
   } as unknown as GatewayRequestHandlerOptions;
-  return { context, opts };
+  return { context, opts, respond };
 }
 
-async function pairAndroidNodeDevice(stateDir: string, nodeId: string): Promise<void> {
+function invokeNode(method: string, opts: GatewayRequestHandlerOptions) {
+  return expectDefined(nodeHandlers[method], `${method} test invariant`)(opts);
+}
+
+function expectSuccess(opts: GatewayRequestHandlerOptions, payload: unknown) {
+  expect(opts.respond).toHaveBeenCalledWith(true, payload, undefined);
+}
+
+async function publishRunner(
+  registry: NodeRegistry,
+  client: ReturnType<typeof createWorkerSupervisorNodeClient>,
+) {
+  const publication = createOptions(
+    {
+      protocolFeatures: [NODE_WORKER_SUPERVISOR_PROTOCOL_FEATURE],
+      workerHost: {
+        enabled: true,
+        capacity: { total: 2, available: 2 },
+      },
+    },
+    { client: client as never },
+    registry,
+  );
+  await invokeNode("node.runnerInventory.update", publication.opts);
+}
+
+function connectNode(
+  nodeId: string,
+  pairingState: Awaited<ReturnType<typeof captureNodePairingState>>,
+  registry: NodeRegistry,
+  connId = "conn-1",
+) {
+  const client = createWorkerSupervisorNodeClient(connId);
+  client.connect.device = { ...client.connect.device!, id: nodeId };
+  const send = vi.spyOn(client.socket, "send");
+  registry.register(client, {
+    pairingIdentity: pairingState?.identity.key ?? "",
+    pairingGeneration: pairingState?.generation?.key,
+  });
+  return { client, send };
+}
+
+function expectDisconnected(context: ReturnType<typeof createContext>, nodeId: string) {
+  expect(context.invalidateClientsForDevice).toHaveBeenCalledWith(nodeId, {
+    role: "node",
+    reason: "device-pair-removed",
+  });
+  expect(context.disconnectClientsForDevice).toHaveBeenCalledWith(nodeId, { role: "node" });
+}
+
+it("node.skills.update stores and publishes a validated replacement catalog for the calling node", async () => {
+  const skill = {
+    name: "release-helper",
+    description: "Prepare a release",
+    content: "---\nname: release-helper\ndescription: Prepare a release\n---\n",
+  };
+  const { context, opts } = createOptions(
+    { skills: [skill] },
+    {
+      client: {
+        connId: "conn-1",
+        connect: { device: { id: "node-1" }, client: { id: "node-client" } },
+      } as never,
+    },
+  );
+  context.nodeRegistry.updateNodeSkills.mockReturnValue({
+    nodeId: "node-1",
+    nodeSkills: [skill],
+  });
+
+  await invokeNode("node.skills.update", opts);
+
+  expect(context.nodeRegistry.updateNodeSkills).toHaveBeenCalledWith("node-1", "conn-1", [skill]);
+  expectSuccess(opts, { nodeId: "node-1", skills: [skill] });
+});
+
+function expectApproved(opts: GatewayRequestHandlerOptions, nodeId: string) {
+  expectSuccess(opts, expect.objectContaining({ node: expect.objectContaining({ nodeId }) }));
+}
+
+const androidSurface = {
+  platform: "android",
+  deviceFamily: "Android",
+  clientId: "openclaw-android",
+  clientMode: "node",
+};
+
+async function pairAndroidNodeDevice(
+  stateDir: string,
+  nodeId: string,
+  role: "node" | "operator" = "node",
+): Promise<void> {
+  const scopes = role === "operator" ? ["operator.pairing"] : [];
   const pending = await requestDevicePairing(
     {
       deviceId: nodeId,
       publicKey: `public-key-${nodeId}`,
       displayName: "Galaxy A54 5G",
-      platform: "android",
-      deviceFamily: "Android",
-      clientId: "openclaw-android",
-      clientMode: "node",
-      role: "node",
-      roles: ["node"],
-      scopes: [],
+      ...androidSurface,
+      role,
+      roles: role === "operator" ? ["operator", "node"] : ["node"],
+      scopes,
     },
     stateDir,
   );
   const approved = await approveDevicePairing(
     pending.request.requestId,
-    { callerScopes: [] },
+    { callerScopes: scopes },
     stateDir,
   );
   expect(approved?.status).toBe("approved");
 }
 
-async function pairMixedRoleAndroidDevice(stateDir: string, nodeId: string): Promise<void> {
-  const pending = await requestDevicePairing(
-    {
-      deviceId: nodeId,
-      publicKey: `public-key-${nodeId}`,
-      displayName: "Galaxy A54 5G",
-      platform: "android",
-      deviceFamily: "Android",
-      clientId: "openclaw-android",
-      clientMode: "node",
-      role: "operator",
-      roles: ["operator", "node"],
-      scopes: ["operator.pairing"],
-    },
-    stateDir,
-  );
-  const approved = await approveDevicePairing(
-    pending.request.requestId,
-    { callerScopes: ["operator.pairing"] },
-    stateDir,
-  );
-  expect(approved?.status).toBe("approved");
+function requestSurface(stateDir: string, nodeId: string, displayName: string) {
+  return nodePairing.requestNodePairing({ nodeId, ...androidSurface, displayName }, stateDir);
 }
 
-async function pairLegacyNode(stateDir: string, nodeId: string): Promise<void> {
-  const pending = await requestNodePairing(
-    {
-      nodeId,
-      platform: "android",
-      deviceFamily: "Android",
-      clientId: "openclaw-android",
-      clientMode: "node",
-      displayName: "Galaxy A54 5G",
-    },
-    stateDir,
-  );
-  const approved = await approveNodePairing(
+async function approveNodeSurface(stateDir: string, nodeId: string): Promise<void> {
+  const pending = await requestSurface(stateDir, nodeId, "Galaxy A54 5G");
+  const approved = await nodePairing.approveNodePairing(
     pending.request.requestId,
     { callerScopes: ["operator.pairing"] },
     stateDir,
@@ -164,21 +272,321 @@ async function pairLegacyNode(stateDir: string, nodeId: string): Promise<void> {
   expect(approved).toEqual(expect.objectContaining({ node: expect.objectContaining({ nodeId }) }));
 }
 
-async function readPaired(
-  stateDir: string,
-  subdir: "devices" | "nodes",
-): Promise<Record<string, unknown>> {
-  const { pairedPath } = resolvePairingPaths(stateDir, subdir);
-  return JSON.parse(await readFile(pairedPath, "utf8")) as Record<string, unknown>;
-}
+describe("nodeHandlers node.pair.approve", () => {
+  it("promotes a node that connects while its first surface approval is pending", async () => {
+    const { stateDir, nodeId } = await createNodeState("node-connect-during-approval");
+    const pairingState = expectDefined(await captureNodePairingState(nodeId), "paired node");
+    expect(pairingState.generation).toBeNull();
+    const pending = await nodePairing.requestNodePairing(
+      { nodeId, caps: ["system"], commands: ["system.run"] },
+      stateDir,
+    );
+    const registry = new NodeRegistry({
+      resolveCurrentPairingState: resolveCurrentPairedDeviceNodeBinding,
+      isPairingStateCurrent: isPairedDeviceNodeBindingCurrent,
+    });
+    const client = createWorkerSupervisorNodeClient("conn-during-approval");
+    Object.assign(client.connect, {
+      device: { id: nodeId },
+      commands: [],
+      declaredCaps: ["system"],
+      declaredCommands: ["system.run"],
+    });
+    const approve = nodePairing.approveNodePairing;
+    const approval = vi
+      .spyOn(nodePairing, "approveNodePairing")
+      .mockImplementation(async (...args) => {
+        registry.register(client, { pairingIdentity: pairingState.identity.key });
+        expect(registry.get(nodeId)?.commands).toEqual([]);
+        return await approve(...args);
+      });
+    const { opts } = createOptions({ requestId: pending.request.requestId }, undefined, registry);
+    try {
+      await invokeNode("node.pair.approve", opts);
+      expectApproved(opts, nodeId);
+      const approved = expectDefined(await captureNodePairingState(nodeId), "approved node");
+      expect(approved.identity.key).toBe(pairingState.identity.key);
+      expect(approved.generation).not.toBeNull();
+      expect(registry.get(nodeId)?.commands).toEqual(["system.run"]);
+      expect(registry.get(nodeId)?.pairingGeneration).toBe(
+        (await captureNodePairingGeneration(nodeId))?.key,
+      );
+      await expect(registry.getCurrentConnected(nodeId)).resolves.toBeDefined();
+    } finally {
+      approval.mockRestore();
+      registry.unregister(client.connId);
+    }
+  });
+
+  it("requires current-generation runner inventory after exact live reapproval", async () => {
+    const { stateDir, nodeId } = await createNodeState("node-1", { surface: true });
+    const previousState = await captureNodePairingState(nodeId);
+    expect(previousState?.generation).not.toBeNull();
+
+    const inspectPublishedSurface = vi.fn<() => void>();
+    const runtime = createNodeRegistryRuntime(
+      () =>
+        new NodeRegistry({
+          listRegisteredNodePluginToolCommands: () => {
+            inspectPublishedSurface();
+            return [];
+          },
+          resolveCurrentPairingState: resolveCurrentPairedDeviceNodeBinding,
+          isPairingStateCurrent: isPairedDeviceNodeBindingCurrent,
+        }),
+    );
+    const client = createWorkerSupervisorNodeClient("conn-surface-reapproval");
+    client.connect.permissions = { accessibility: true };
+    const send = vi.spyOn(client.socket, "send");
+    runtime.nodeRegistry.register(client, {
+      pairingIdentity: previousState?.identity.key ?? "",
+      pairingGeneration: previousState?.generation?.key,
+    });
+    await publishRunner(runtime.nodeRegistry, client);
+    await expect(runtime.nodeWorkerSupervisorTransport.listCurrentNodes()).resolves.toEqual([
+      expect.objectContaining({ pairingGeneration: previousState?.generation?.key }),
+    ]);
+
+    const pending = await nodePairing.requestNodePairing(
+      {
+        nodeId,
+        platform: "linux",
+        deviceFamily: "Linux",
+        clientId: GATEWAY_CLIENT_IDS.NODE_HOST,
+        clientMode: GATEWAY_CLIENT_MODES.NODE,
+        displayName: "Worker host reapproved",
+        permissions: { accessibility: false },
+      },
+      stateDir,
+    );
+    const lifecycle = captureNodeWakeLifecycle(nodeId);
+    const approval = createOptions(
+      { requestId: pending.request.requestId },
+      undefined,
+      runtime.nodeRegistry,
+    );
+    inspectPublishedSurface.mockClear();
+    inspectPublishedSurface.mockImplementation(() => {
+      const session = runtime.nodeRegistry.get(nodeId);
+      expect(session?.permissions).toEqual({ accessibility: false });
+      expect(client.connect.permissions).toEqual({ accessibility: false });
+      expect(session?.pairingGeneration).not.toBe(previousState?.generation?.key);
+    });
+    let reconciledBeforeReply = false;
+    const delivery = probe.command(stateWorker, async (command, executeOptions, scope) => {
+      const result = await scope.execute(command, executeOptions);
+      if (command.type === "node.approve") {
+        runtime.nodeRegistry.listCurrentConnectedSync();
+        reconciledBeforeReply = true;
+        expect(client.invalidated).not.toBe(true);
+        expect(runtime.nodeRegistry.get(nodeId)?.pairingGeneration).not.toBe(
+          previousState?.generation?.key,
+        );
+      }
+      return result;
+    });
+    try {
+      await invokeNode("node.pair.approve", approval.opts);
+    } finally {
+      delivery.mockRestore();
+    }
+
+    expect(reconciledBeforeReply).toBe(true);
+    expect(inspectPublishedSurface).toHaveBeenCalled();
+    expect(lifecycle.aborted).toBe(true);
+    const nextGeneration = await captureNodePairingGeneration(nodeId);
+    expect(nextGeneration?.key).not.toBe(previousState?.generation?.key);
+    expectApproved(approval.opts, nodeId);
+    await expect(runtime.nodeWorkerSupervisorTransport.listCurrentNodes()).resolves.toEqual([]);
+    const message = send.mock.calls.at(-1)?.[0];
+    expect(JSON.parse(String(message))).toMatchObject({
+      type: "event",
+      event: "node.pair.resolved",
+      payload: { requestId: pending.request.requestId, nodeId, decision: "approved" },
+    });
+    await publishRunner(runtime.nodeRegistry, client);
+
+    await expect(runtime.nodeWorkerSupervisorTransport.listCurrentNodes()).resolves.toEqual([
+      expect.objectContaining({
+        connId: "conn-surface-reapproval",
+        pairingGeneration: nextGeneration?.key,
+      }),
+    ]);
+    runtime.nodeRegistry.unregister("conn-surface-reapproval");
+  });
+
+  it.each(["before approval", "after surface commit", "node-token rotation"])(
+    "does not deliver approval to the old session after %s",
+    async (timing) => {
+      const rotation = timing === "node-token rotation";
+      const { stateDir, nodeId } = await createNodeState("node-reapproval-race", {
+        surface: !rotation,
+      });
+      const staleState = expectDefined(await captureNodePairingState(nodeId), "paired node");
+      if (rotation) {
+        expect(staleState.generation).toBeNull();
+      } else {
+        expectDefined(staleState.generation, "approved surface");
+      }
+      const pending = await requestSurface(stateDir, nodeId, "Galaxy A54 5G reapproved");
+      if (rotation) {
+        expect(
+          await rotateDeviceToken({
+            deviceId: nodeId,
+            role: "node",
+            scopes: [],
+            baseDir: stateDir,
+          }),
+        ).toMatchObject({ ok: true });
+        const current = await captureNodePairingState(nodeId);
+        expect(current?.generation).toBeNull();
+        expect(current?.identity.key).not.toBe(staleState.identity.key);
+      }
+      const registry = new NodeRegistry({
+        resolveCurrentPairingState: resolveCurrentPairedDeviceNodeBinding,
+        isPairingStateCurrent: isPairedDeviceNodeBindingCurrent,
+      });
+      const { client, send } = connectNode(nodeId, staleState, registry);
+      const approve = nodePairing.approveNodePairing;
+      const approval = vi.spyOn(nodePairing, "approveNodePairing");
+      if (timing === "before approval") {
+        await pairAndroidNodeDevice(stateDir, nodeId);
+        expect((await captureNodePairingGeneration(nodeId))?.key).not.toBe(
+          staleState.generation?.key,
+        );
+      } else if (!rotation) {
+        approval.mockImplementation(async (...args) => {
+          const result = await approve(...args);
+          await pairAndroidNodeDevice(stateDir, nodeId);
+          return result;
+        });
+      }
+      const { opts } = createOptions({ requestId: pending.request.requestId }, undefined, registry);
+      try {
+        await invokeNode("node.pair.approve", opts);
+        if (!rotation) {
+          expect((await captureNodePairingGeneration(nodeId))?.key).not.toBe(
+            staleState.generation?.key,
+          );
+        }
+        expect(send).not.toHaveBeenCalled();
+        await expect(registry.getCurrentConnected(nodeId)).resolves.toBeUndefined();
+        expectApproved(opts, nodeId);
+      } finally {
+        approval.mockRestore();
+        registry.unregister(client.connId);
+      }
+    },
+  );
+});
 
 describe("nodeHandlers node.pair.remove", () => {
-  it("removes Android device-backed node rows from devices paired.json", async () => {
-    const state = await createState("node-remove-android-device-backed");
-    const nodeId = "android-node-1";
-    await pairAndroidNodeDevice(state.stateDir, nodeId);
+  it("clears and invalidates wake state when removing a disconnected device-backed node", async () => {
+    const { nodeId } = await createNodeState("disconnected-ios-node");
+    await registerApns(nodeId);
+    await seedNodeWakeState(nodeId);
+    enqueueNodePendingWork({ nodeId, type: "location.request" });
+    const wakeLifecycle = captureNodeWakeLifecycle(nodeId);
 
-    expect(Object.hasOwn(await readPaired(state.stateDir, "devices"), nodeId)).toBe(true);
+    const { opts } = createOptions({ nodeId });
+    await invokeNode("node.pair.remove", opts);
+    await Promise.resolve();
+
+    expectSuccess(opts, { nodeId });
+    expect(getNodeWakeStateSnapshot(nodeId)).toBeUndefined();
+    expect(wakeLifecycle.aborted).toBe(true);
+    expect(drainNodePendingWork(nodeId).items.map((item) => item.id)).toEqual(["baseline-status"]);
+    await expect(loadApnsRegistration(nodeId)).resolves.toBeNull();
+  });
+
+  it.each(["success", "failure"])(
+    "completes node-role teardown after worker cleanup %s",
+    async (cleanup) => {
+      const { stateDir, nodeId } = await createNodeState("worker-node-remove");
+      await seedNodeWakeState(nodeId);
+      const wakeLifecycle = captureNodeWakeLifecycle(nodeId);
+      const { opts } = createOptions({ nodeId });
+      const order: string[] = [];
+      const workerEnvironmentService = {};
+      bindDeviceWorkerReconciliation(workerEnvironmentService, async () => {
+        order.push("environment");
+        if (cleanup === "failure") {
+          throw new Error("worker credential write failed");
+        }
+        return ["environment-1"];
+      });
+      const reconcileActive = vi.fn(async () => {
+        order.push("placement");
+      });
+      Object.assign(opts.context, {
+        workerEnvironmentService,
+        workerPlacementDispatchService: { reconcileActive },
+      });
+      vi.mocked(opts.respond).mockImplementation(() => {
+        order.push("respond");
+      });
+
+      await invokeNode("node.pair.remove", opts);
+
+      expect(wakeLifecycle.aborted).toBe(true);
+      expect(opts.context.disconnectClientsForDevice).toHaveBeenCalledWith(nodeId, {
+        role: "node",
+      });
+      await expect(getPairedDevice(nodeId, stateDir)).resolves.toBeNull();
+      if (cleanup === "failure") {
+        expect(reconcileActive).not.toHaveBeenCalled();
+        expect(order).toEqual(["environment", "respond"]);
+        expect(opts.respond).toHaveBeenCalledWith(
+          false,
+          undefined,
+          expect.objectContaining({
+            code: "UNAVAILABLE",
+            message: expect.stringContaining("worker credential write failed"),
+          }),
+        );
+      } else {
+        expect(reconcileActive).toHaveBeenCalledWith("environment-1");
+        expect(order).toEqual(["environment", "placement", "respond"]);
+        expectSuccess(opts, { nodeId });
+      }
+    },
+  );
+
+  it("preserves an APNs registration created after node-role removal commits", async () => {
+    const { stateDir, nodeId } = await createNodeState("ios-node-registration-race");
+    await registerApns(nodeId);
+
+    const { context, opts } = createOptions({ nodeId });
+    let replacementWrite: Promise<unknown> | undefined;
+    context.invalidateClientsForDevice.mockImplementation(() => {
+      replacementWrite = (async () => {
+        await pairAndroidNodeDevice(stateDir, nodeId);
+        await approveNodeSurface(stateDir, nodeId);
+        const replacementGeneration = expectDefined(
+          await captureNodePairingGeneration(nodeId),
+          "replacement pairing generation",
+        );
+        return await registerApns(nodeId, {
+          token: "DCBA4321DCBA4321DCBA4321DCBA4321",
+          expectedPairingGeneration: replacementGeneration.key,
+        });
+      })();
+    });
+
+    await invokeNode("node.pair.remove", opts);
+    await replacementWrite;
+
+    await expect(loadApnsRegistration(nodeId)).resolves.toMatchObject({
+      nodeId,
+      transport: "direct",
+      token: "dcba4321dcba4321dcba4321dcba4321",
+    });
+  });
+
+  it("removes paired device rows with an approved node surface", async () => {
+    const { stateDir, nodeId } = await createNodeState("android-node-1", { surface: true });
+
+    await expect(getPairedDevice(nodeId, stateDir)).resolves.not.toBeNull();
 
     const { context, opts } = createOptions({ nodeId: ` ${nodeId} ` });
     const captured = captureSecurityEvents();
@@ -192,19 +600,15 @@ describe("nodeHandlers node.pair.remove", () => {
     });
 
     try {
-      await nodeHandlers["node.pair.remove"](opts);
+      await invokeNode("node.pair.remove", opts);
       await Promise.resolve();
     } finally {
       captured.stop();
     }
 
     expect(respond).toHaveBeenCalledWith(true, { nodeId }, undefined);
-    expect(Object.hasOwn(await readPaired(state.stateDir, "devices"), nodeId)).toBe(false);
-    expect(context.invalidateClientsForDevice).toHaveBeenCalledWith(nodeId, {
-      role: "node",
-      reason: "device-pair-removed",
-    });
-    expect(context.disconnectClientsForDevice).toHaveBeenCalledWith(nodeId, { role: "node" });
+    await expect(getPairedDevice(nodeId, stateDir)).resolves.toBeNull();
+    expectDisconnected(context, nodeId);
     expect(context.nodeRegistry.updateSurface).toHaveBeenCalledWith(nodeId, {
       caps: [],
       commands: [],
@@ -219,200 +623,58 @@ describe("nodeHandlers node.pair.remove", () => {
       }),
       { dropIfSlow: true },
     );
-    expect(captured.events).toHaveLength(1);
-    expect(captured.events[0]).toMatchObject({
-      type: "security.event",
-      category: "auth",
-      action: "device.role.removed",
-      outcome: "success",
-      severity: "medium",
-      target: { kind: "device", idHash: expect.stringMatching(/^sha256:[a-f0-9]{12}$/u) },
-      policy: { id: "gateway.device-pairing", decision: "allow" },
-      control: { id: "node.pair.remove", family: "auth" },
-      attributes: { role: "node", removed_device: true },
-    });
+    expect(captured.events).toMatchObject([
+      {
+        type: "security.event",
+        category: "auth",
+        action: "device.role.removed",
+        outcome: "success",
+        severity: "medium",
+        target: { kind: "device", idHash: expect.stringMatching(/^sha256:[a-f0-9]{12}$/u) },
+        policy: { id: "gateway.device-pairing", decision: "allow" },
+        control: { id: "node.pair.remove", family: "auth" },
+        attributes: { role: "node", removed_device: true },
+      },
+    ]);
     expect(JSON.stringify(captured.events)).not.toContain(nodeId);
   });
 
-  it.each(["revoked", "tokenless"] as const)(
-    "removes %s device-backed node approvals",
-    async (tokenState) => {
-      const state = await createState(`node-remove-${tokenState}-device-backed`);
-      const nodeId = `${tokenState}-android-node-1`;
-      await pairAndroidNodeDevice(state.stateDir, nodeId);
-
-      if (tokenState === "revoked") {
-        const revoked = await revokeDeviceToken({
-          deviceId: nodeId,
-          role: "node",
-          baseDir: state.stateDir,
-        });
-        expect(revoked.ok).toBe(true);
-      } else {
-        const { pairedPath } = resolvePairingPaths(state.stateDir, "devices");
-        const paired = await readPaired(state.stateDir, "devices");
-        delete (paired[nodeId] as { tokens?: Record<string, unknown> }).tokens;
-        await writeFile(pairedPath, `${JSON.stringify(paired, null, 2)}\n`, "utf8");
-      }
-
-      const { context, opts } = createOptions({ nodeId });
-      await nodeHandlers["node.pair.remove"](opts);
-      await Promise.resolve();
-
-      expect(opts.respond).toHaveBeenCalledWith(true, { nodeId }, undefined);
-      expect(Object.hasOwn(await readPaired(state.stateDir, "devices"), nodeId)).toBe(false);
-      expect(context.disconnectClientsForDevice).toHaveBeenCalledWith(nodeId, { role: "node" });
-    },
-  );
-
-  it("removes both backing records when a node row is merged from node and device stores", async () => {
-    const state = await createState("node-remove-merged-backing-stores");
-    const nodeId = "merged-android-node-1";
-    await pairLegacyNode(state.stateDir, nodeId);
-    await pairAndroidNodeDevice(state.stateDir, nodeId);
-
-    expect(Object.hasOwn(await readPaired(state.stateDir, "nodes"), nodeId)).toBe(true);
-    expect(Object.hasOwn(await readPaired(state.stateDir, "devices"), nodeId)).toBe(true);
-
-    const { context, opts } = createOptions({ nodeId: ` ${nodeId} ` });
-    const respond = vi.mocked(opts.respond);
-    respond.mockImplementation(() => {
-      expect(context.invalidateClientsForDevice).toHaveBeenCalledWith(nodeId, {
-        role: "node",
-        reason: "device-pair-removed",
-      });
-      expect(context.disconnectClientsForDevice).not.toHaveBeenCalled();
+  it("preserves non-node roles when shared-auth pairing scope removes a mixed-role node", async () => {
+    const { stateDir, nodeId } = await createNodeState("mixed-role-android-node-1", {
+      role: "operator",
     });
+    await registerApns(nodeId);
 
-    await nodeHandlers["node.pair.remove"](opts);
-    await Promise.resolve();
-
-    expect(respond).toHaveBeenCalledWith(true, { nodeId }, undefined);
-    expect(Object.hasOwn(await readPaired(state.stateDir, "nodes"), nodeId)).toBe(false);
-    expect(Object.hasOwn(await readPaired(state.stateDir, "devices"), nodeId)).toBe(false);
-    expect(context.invalidateClientsForDevice).toHaveBeenCalledWith(nodeId, {
-      role: "node",
-      reason: "device-pair-removed",
-    });
-    expect(context.disconnectClientsForDevice).toHaveBeenCalledWith(nodeId, { role: "node" });
-    expect(context.nodeRegistry.updateSurface).toHaveBeenCalledWith(nodeId, {
-      caps: [],
-      commands: [],
-      permissions: undefined,
-    });
-    expect(context.broadcast).toHaveBeenCalledWith(
-      "node.pair.resolved",
-      expect.objectContaining({
-        decision: "removed",
-        nodeId,
-        requestId: "",
-      }),
-      { dropIfSlow: true },
-    );
-  });
-
-  it("clears and disconnects a removed device-backed node when legacy cleanup fails", async () => {
-    const state = await createState("node-remove-legacy-cleanup-failure");
-    const nodeId = "legacy-cleanup-failure-node-1";
-    await pairLegacyNode(state.stateDir, nodeId);
-    await pairAndroidNodeDevice(state.stateDir, nodeId);
-    const { pairedPath: legacyPairedPath } = resolvePairingPaths(state.stateDir, "nodes");
-    await writeFile(legacyPairedPath, "{invalid-json", "utf8");
-
-    const { context, opts } = createOptions({ nodeId });
-    await nodeHandlers["node.pair.remove"](opts);
-    await Promise.resolve();
-
-    expect(opts.respond).toHaveBeenCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({ message: expect.stringContaining("Failed to parse JSON file") }),
-    );
-    expect(Object.hasOwn(await readPaired(state.stateDir, "devices"), nodeId)).toBe(false);
-    expect(context.invalidateClientsForDevice).toHaveBeenCalledWith(nodeId, {
-      role: "node",
-      reason: "device-pair-removed",
-    });
-    expect(context.nodeRegistry.updateSurface).toHaveBeenCalledWith(nodeId, {
-      caps: [],
-      commands: [],
-      permissions: undefined,
-    });
-    expect(context.disconnectClientsForDevice).toHaveBeenCalledWith(nodeId, { role: "node" });
-  });
-
-  it("preserves non-node device roles when removing a mixed-role node row", async () => {
-    const state = await createState("node-remove-mixed-role-device");
-    const nodeId = "mixed-role-android-node-1";
-    await pairMixedRoleAndroidDevice(state.stateDir, nodeId);
-
-    const before = await readPaired(state.stateDir, "devices");
-    expect(
-      (before[nodeId] as { roles?: string[]; tokens?: Record<string, unknown> }).roles,
-    ).toEqual(["operator", "node"]);
-
-    const { context, opts } = createOptions({ nodeId });
-
-    await nodeHandlers["node.pair.remove"](opts);
-    await Promise.resolve();
-
-    expect(opts.respond).toHaveBeenCalledWith(true, { nodeId }, undefined);
-    const after = await readPaired(state.stateDir, "devices");
-    expect((after[nodeId] as { roles?: string[]; tokens?: Record<string, unknown> }).roles).toEqual(
-      ["operator"],
-    );
-    expect(
-      Object.hasOwn(
-        (after[nodeId] as { tokens?: Record<string, unknown> }).tokens ?? {},
-        "operator",
-      ),
-    ).toBe(true);
-    expect(
-      Object.hasOwn((after[nodeId] as { tokens?: Record<string, unknown> }).tokens ?? {}, "node"),
-    ).toBe(false);
-    expect(context.invalidateClientsForDevice).toHaveBeenCalledWith(nodeId, {
-      role: "node",
-      reason: "device-pair-removed",
-    });
-    expect(context.disconnectClientsForDevice).toHaveBeenCalledWith(nodeId, { role: "node" });
-  });
-
-  it("removes mixed-role device-backed node rows for shared-auth operator.pairing without admin", async () => {
-    // Aligns with device.pair.remove: shared-auth / CLI operators that hold
-    // operator.pairing (but not operator.admin) manage pairings on others'
-    // behalf and must be able to remove the node role from a mixed-role row.
-    const state = await createState("node-remove-mixed-role-shared-auth");
-    const nodeId = "shared-auth-mixed-role-android-node-1";
-    await pairMixedRoleAndroidDevice(state.stateDir, nodeId);
-
-    const before = await readPaired(state.stateDir, "devices");
-    expect((before[nodeId] as { roles?: string[] }).roles).toEqual(["operator", "node"]);
+    const before = await getPairedDevice(nodeId, stateDir);
+    expect(before?.roles).toEqual(["operator", "node"]);
 
     const { context, opts } = createOptions(
       { nodeId },
-      { client: createClient(["operator.pairing"]) },
+      {
+        client: createClient(["operator.pairing"]),
+      },
     );
 
-    await nodeHandlers["node.pair.remove"](opts);
+    await invokeNode("node.pair.remove", opts);
     await Promise.resolve();
 
-    expect(opts.respond).toHaveBeenCalledWith(true, { nodeId }, undefined);
-    const after = await readPaired(state.stateDir, "devices");
-    expect((after[nodeId] as { roles?: string[] }).roles).toEqual(["operator"]);
-    expect(context.invalidateClientsForDevice).toHaveBeenCalledWith(nodeId, {
-      role: "node",
-      reason: "device-pair-removed",
+    expectSuccess(opts, { nodeId });
+    const after = await getPairedDevice(nodeId, stateDir);
+    expect(after?.roles).toEqual(["operator"]);
+    expect(Object.hasOwn(after?.tokens ?? {}, "operator")).toBe(true);
+    expect(Object.hasOwn(after?.tokens ?? {}, "node")).toBe(false);
+    await expect(loadApnsRegistration(nodeId)).resolves.toMatchObject({
+      nodeId,
+      transport: "direct",
+      token: "abcd1234abcd1234abcd1234abcd1234",
     });
-    expect(context.disconnectClientsForDevice).toHaveBeenCalledWith(nodeId, { role: "node" });
+    expectDisconnected(context, nodeId);
   });
 
   it("rejects mixed-role device-backed node removal from non-admin device-token self-service callers", async () => {
-    // Mirror device.pair.remove: a device-token self-service caller (proves
-    // ownership of its own device id, no operator.admin) cannot remove the node
-    // role from a mixed-role row it owns.
-    const state = await createState("node-remove-mixed-role-device-token");
-    const nodeId = "device-token-mixed-role-android-node-1";
-    await pairMixedRoleAndroidDevice(state.stateDir, nodeId);
+    const { stateDir, nodeId } = await createNodeState("device-token-mixed-role-android-node-1", {
+      role: "operator",
+    });
 
     const { context, opts } = createOptions(
       { nodeId },
@@ -421,7 +683,7 @@ describe("nodeHandlers node.pair.remove", () => {
     const captured = captureSecurityEvents();
 
     try {
-      await nodeHandlers["node.pair.remove"](opts);
+      await invokeNode("node.pair.remove", opts);
     } finally {
       captured.stop();
     }
@@ -431,21 +693,22 @@ describe("nodeHandlers node.pair.remove", () => {
       undefined,
       expect.objectContaining({ message: "node pairing removal denied" }),
     );
-    expect(Object.hasOwn(await readPaired(state.stateDir, "devices"), nodeId)).toBe(true);
+    await expect(getPairedDevice(nodeId, stateDir)).resolves.not.toBeNull();
     expect(context.invalidateClientsForDevice).not.toHaveBeenCalled();
     expect(context.disconnectClientsForDevice).not.toHaveBeenCalled();
-    expect(captured.events).toHaveLength(1);
-    expect(captured.events[0]).toMatchObject({
-      action: "device.role.removal_denied",
-      outcome: "denied",
-      severity: "medium",
-      policy: {
-        id: "gateway.device-pairing",
-        decision: "deny",
-        reason: "role-management-requires-admin",
+    expect(captured.events).toMatchObject([
+      {
+        action: "device.role.removal_denied",
+        outcome: "denied",
+        severity: "medium",
+        policy: {
+          id: "gateway.device-pairing",
+          decision: "deny",
+          reason: "role-management-requires-admin",
+        },
+        control: { id: "node.pair.remove", family: "auth" },
+        attributes: { role: "node" },
       },
-      control: { id: "node.pair.remove", family: "auth" },
-      attributes: { role: "node" },
-    });
+    ]);
   });
 });

@@ -1,265 +1,181 @@
-// Discord plugin module implements chunk behavior.
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
 import { resolveIntegerOption } from "openclaw/plugin-sdk/number-runtime";
-import { chunkMarkdownTextWithMode, type ChunkMode } from "openclaw/plugin-sdk/reply-chunking";
+import { chunkByParagraph, type ChunkMode } from "openclaw/plugin-sdk/reply-chunking";
+import { chunkTextForOutbound, findCodeRegions } from "openclaw/plugin-sdk/text-chunking";
+import { createGraphemeChunkEndFinder } from "openclaw/plugin-sdk/text-grapheme";
 
 type ChunkDiscordTextOpts = {
-  /** Max characters per Discord message. Default: 2000. */
   maxChars?: number;
-  /**
-   * Soft max line count per message. Default: 17.
-   *
-   * Discord clients can clip/collapse very tall messages in the UI; splitting
-   * by lines keeps long multi-paragraph replies readable.
-   */
   maxLines?: number;
 };
 
 type OpenFence = {
-  indent: string;
-  markerChar: string;
-  markerLen: number;
-  openLine: string;
+  marker: string;
+  closeLine: string;
+  reopenLine: string | null;
 };
 
 const DEFAULT_MAX_CHARS = 2000;
 const DEFAULT_MAX_LINES = 17;
+const REASONING_ITALICS_MARKER_CHARS = 2;
+const MIN_REASONING_ITALICS_CHUNK_CHARS = 4;
 const FENCE_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
-const CJK_PUNCTUATION_BREAK_AFTER_RE = /[、。，．！？；：）］｝〉》」』】〕〗〙]/u;
 
-function resolveDiscordChunkLimit(value: unknown, fallback: number) {
-  return resolveIntegerOption(value, fallback, { min: 1 });
+function hasReasoningItalics(text: string): boolean {
+  return /^(?:Reasoning:|Thinking\.{0,3})\n+_/u.test(text) && text.trimEnd().endsWith("_");
 }
 
 function countLines(text: string) {
   if (!text) {
     return 0;
   }
-  return text.split("\n").length;
+  let count = 1;
+  for (let index = text.indexOf("\n"); index !== -1; index = text.indexOf("\n", index + 1)) {
+    count += 1;
+  }
+  return count;
 }
 
-function parseFenceLine(line: string): OpenFence | null {
+function parseFenceLine(line: string, maxChars = Number.POSITIVE_INFINITY): OpenFence | null {
   const match = line.match(FENCE_RE);
   if (!match) {
     return null;
   }
-  const indent = match[1] ?? "";
   const marker = match[2] ?? "";
-  return {
-    indent,
-    markerChar: marker[0] ?? "`",
-    markerLen: marker.length,
-    openLine: line,
-  };
+  const closeLine = (match[1] ?? "") + marker;
+  const canBalance = closeLine.length * 2 + 3 <= maxChars;
+  const reopenLine = line.length + closeLine.length + 3 <= maxChars ? line : closeLine;
+  return { marker, closeLine, reopenLine: canBalance ? reopenLine : null };
 }
 
-function closeFenceLine(openFence: OpenFence) {
-  return `${openFence.indent}${openFence.markerChar.repeat(openFence.markerLen)}`;
+function closesFence(open: OpenFence, close: OpenFence): boolean {
+  return open.marker[0] === close.marker[0] && close.marker.length >= open.marker.length;
 }
 
-function closeFenceIfNeeded(text: string, openFence: OpenFence | null) {
-  if (!openFence) {
-    return text;
-  }
-  const closeLine = closeFenceLine(openFence);
+type DiscordFrame = { start: number; end: number };
+function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string[] {
+  const hardMaxChars = resolveIntegerOption(opts.maxChars, DEFAULT_MAX_CHARS, {
+    min: 1,
+    max: DEFAULT_MAX_CHARS,
+  });
+  const maxLines = resolveIntegerOption(opts.maxLines, DEFAULT_MAX_LINES, { min: 1 });
   if (!text) {
-    return closeLine;
-  }
-  if (!text.endsWith("\n")) {
-    return `${text}\n${closeLine}`;
-  }
-  return `${text}${closeLine}`;
-}
-
-function isHighSurrogate(code: number) {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number) {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-function clampToCodePointBoundary(text: string, index: number) {
-  const boundary = Math.min(Math.max(0, index), text.length);
-  if (boundary <= 0 || boundary >= text.length) {
-    return boundary;
-  }
-  const previous = text.charCodeAt(boundary - 1);
-  const next = text.charCodeAt(boundary);
-  if (isHighSurrogate(previous) && isLowSurrogate(next)) {
-    return boundary > 1 ? boundary - 1 : boundary + 1;
-  }
-  return boundary;
-}
-
-function findWhitespaceBreak(window: string) {
-  for (let i = window.length - 1; i >= 0; i--) {
-    if (/\s/.test(window[i])) {
-      // Return the separator index so whitespace stays with the next segment.
-      return i;
-    }
-  }
-  return -1;
-}
-
-function findCjkPunctuationBreak(window: string) {
-  for (let end = window.length; end > 0; ) {
-    const code = window.charCodeAt(end - 1);
-    const start = isLowSurrogate(code) && end > 1 ? end - 2 : end - 1;
-    const char = window.slice(start, end);
-    if (start > 0 && CJK_PUNCTUATION_BREAK_AFTER_RE.test(char)) {
-      // Return the exclusive end so CJK punctuation stays with the current segment.
-      return end;
-    }
-    end = start;
-  }
-  return -1;
-}
-
-function splitLongLine(
-  line: string,
-  maxChars: number,
-  opts: { preserveWhitespace: boolean },
-): string[] {
-  const limit = resolveDiscordChunkLimit(maxChars, DEFAULT_MAX_CHARS);
-  if (line.length <= limit) {
-    return [line];
-  }
-  const out: string[] = [];
-  let remaining = line;
-  while (remaining.length > limit) {
-    if (opts.preserveWhitespace) {
-      const breakIdx = clampToCodePointBoundary(remaining, limit);
-      out.push(remaining.slice(0, breakIdx));
-      remaining = remaining.slice(breakIdx);
-      continue;
-    }
-    const window = remaining.slice(0, limit);
-    let breakIdx = findWhitespaceBreak(window);
-    if (breakIdx <= 0) {
-      breakIdx = findCjkPunctuationBreak(window);
-    }
-    if (breakIdx <= 0) {
-      breakIdx = clampToCodePointBoundary(remaining, limit);
-    }
-    out.push(remaining.slice(0, breakIdx));
-    // Keep the separator for the next segment so words don't get glued together.
-    remaining = remaining.slice(breakIdx);
-  }
-  if (remaining.length) {
-    out.push(remaining);
-  }
-  return out;
-}
-
-/**
- * Chunks outbound Discord text by both character count and (soft) line count,
- * while keeping fenced code blocks balanced across chunks.
- */
-export function chunkDiscordText(text: string, opts: ChunkDiscordTextOpts = {}): string[] {
-  const maxChars = resolveDiscordChunkLimit(opts.maxChars, DEFAULT_MAX_CHARS);
-  const maxLines = resolveDiscordChunkLimit(opts.maxLines, DEFAULT_MAX_LINES);
-
-  const body = text ?? "";
-  if (!body) {
     return [];
   }
-
-  const alreadyOk = body.length <= maxChars && countLines(body) <= maxLines;
-  if (alreadyOk) {
-    return [body];
+  if (text.length <= hardMaxChars && countLines(text) <= maxLines) {
+    return [text];
   }
-
-  const lines = body.split("\n");
+  const maxChars =
+    hardMaxChars >= MIN_REASONING_ITALICS_CHUNK_CHARS && hasReasoningItalics(text)
+      ? hardMaxChars - REASONING_ITALICS_MARKER_CHARS
+      : hardMaxChars;
+  const ranges = createDiscordRanges(text, maxChars, maxLines);
   const chunks: string[] = [];
-
-  let current = "";
-  let currentLines = 0;
-  let openFence: OpenFence | null = null;
-
-  const flush = () => {
-    if (!current) {
-      return;
-    }
-    const payload = closeFenceIfNeeded(current, openFence);
-    if (payload.trim().length) {
-      chunks.push(payload);
-    }
-    current = "";
-    currentLines = 0;
-    if (openFence) {
-      current = openFence.openLine;
-      currentLines = 1;
-    }
+  let current: DiscordFrame | undefined;
+  let consumed = 0;
+  let lineStart = 0;
+  const raw = (frame: DiscordFrame, body = text.slice(frame.start, frame.end)) => {
+    const prefix = ranges.fenceAt(frame.start)?.reopenLine ?? "";
+    return prefix + (prefix ? "\n" : "") + body;
   };
-
-  for (const originalLine of lines) {
-    const fenceInfo = parseFenceLine(originalLine);
-    const wasInsideFence = openFence !== null;
-    let nextOpenFence: OpenFence | null = openFence;
-    if (fenceInfo) {
-      if (!openFence) {
-        nextOpenFence = fenceInfo;
-      } else if (
-        openFence.markerChar === fenceInfo.markerChar &&
-        fenceInfo.markerLen >= openFence.markerLen
-      ) {
-        nextOpenFence = null;
-      }
+  const render = (frame: DiscordFrame) => {
+    const body = ranges.render(frame.start, frame.end);
+    if (body === undefined) {
+      return undefined;
     }
-
-    // A flush can fire mid-line, before `openFence` advances to `nextOpenFence` below, so it closes
-    // against the still-open `openFence`. A fence-closing line that also carries trailing text would
-    // otherwise reserve 0 yet still get a closing fence appended on flush, overflowing maxChars.
-    const fenceToReserve = nextOpenFence ?? openFence;
-    const reserveChars = fenceToReserve ? closeFenceLine(fenceToReserve).length + 1 : 0;
-    const reserveLines = fenceToReserve ? 1 : 0;
-    const effectiveMaxChars = maxChars - reserveChars;
-    const effectiveMaxLines = maxLines - reserveLines;
-    const charLimit = effectiveMaxChars > 0 ? effectiveMaxChars : maxChars;
-    const lineLimit = effectiveMaxLines > 0 ? effectiveMaxLines : maxLines;
-    const prefixLen = current.length > 0 ? current.length + 1 : 0;
-    const segmentLimit = Math.max(1, charLimit - prefixLen);
-    const segments = splitLongLine(originalLine, segmentLimit, {
-      preserveWhitespace: wasInsideFence,
-    });
-
-    for (let segIndex = 0; segIndex < segments.length; segIndex++) {
-      const segment = segments[segIndex];
-      const isLineContinuation = segIndex > 0;
-      const delimiter = isLineContinuation ? "" : current.length > 0 ? "\n" : "";
-      const addition = `${delimiter}${segment}`;
-      const nextLen = current.length + addition.length;
-      const nextLines = currentLines + (isLineContinuation ? 0 : 1);
-
-      const wouldExceedChars = nextLen > charLimit;
-      const wouldExceedLines = nextLines > lineLimit;
-
-      if ((wouldExceedChars || wouldExceedLines) && current.length > 0) {
-        flush();
-      }
-
-      if (current.length > 0) {
-        current += addition;
-        if (!isLineContinuation) {
-          currentLines += 1;
-        }
-      } else {
-        current = segment;
-        currentLines = 1;
-      }
+    const result = raw(frame, body);
+    const close = ranges.fenceAt(frame.end);
+    return close?.reopenLine
+      ? result + (result.endsWith("\n") ? "" : "\n") + close.closeLine
+      : result;
+  };
+  const fits = (frame: DiscordFrame) => {
+    const payload = render(frame);
+    return (
+      payload !== undefined &&
+      payload.length <= maxChars &&
+      countLines(payload) <=
+        Math.max(
+          maxLines,
+          ranges.fenceAt(frame.start)?.reopenLine || ranges.fenceAt(frame.end)?.reopenLine ? 3 : 1,
+        )
+    );
+  };
+  const flush = (frame: DiscordFrame) => {
+    let end = ranges.overlaps(frame.start, frame.end)
+      ? ranges.cutBoundary(frame.start, frame.end)
+      : ranges.boundary(frame.start, frame.end);
+    if (frame.end > frame.start && end <= frame.start) {
+      return frame;
     }
-
-    openFence = nextOpenFence;
-  }
-
-  if (current.length) {
-    const payload = closeFenceIfNeeded(current, openFence);
-    if (payload.trim().length) {
+    const minimum = ranges.boundary(frame.start, frame.start + 1);
+    while (end > minimum && !fits({ ...frame, end })) {
+      const cut = ranges.cutBoundary(frame.start, end - 1);
+      end = cut > frame.start ? cut : minimum;
+    }
+    const dropsCrLf =
+      end === frame.end - 1 &&
+      text[end] === "\r" &&
+      text[end + 1] === "\n" &&
+      !ranges.cutsSpan(end);
+    const payload = expectDefined(render({ ...frame, end }), "renderable Discord source range");
+    if (payload.trim()) {
       chunks.push(payload);
     }
+    consumed = end;
+    return dropsCrLf || end >= frame.end ? undefined : { start: end, end: frame.end };
+  };
+  for (const line of text.split("\n")) {
+    const openFence = ranges.fenceAt(lineStart - 1);
+    const candidateFence = ranges.fenceAt(lineStart + line.length) ?? openFence;
+    const fence = candidateFence?.reopenLine ? candidateFence : null;
+    const charLimit = maxChars - (fence ? fence.closeLine.length + 1 : 0);
+    const lineLimit = Math.max(1, maxLines - (fence ? 1 : 0));
+    const content = current ? raw(current) : (ranges.fenceAt(consumed)?.reopenLine ?? "");
+    const segmentLimit =
+      openFence?.reopenLine &&
+      openFence.closeStart === lineStart &&
+      fits({ start: lineStart, end: lineStart + line.length })
+        ? maxChars
+        : Math.max(
+            1,
+            charLimit -
+              Math.max(
+                content ? content.length + 1 : 0,
+                fence?.reopenLine ? fence.reopenLine.length + 1 : 0,
+              ),
+          );
+    let segmentStart = lineStart;
+    for (const segment of chunkTextForOutbound(line, segmentLimit, {
+      preserveWhitespace: Boolean(openFence),
+    })) {
+      const end = segmentStart + segment.length;
+      const start =
+        current?.start ?? (ranges.joins(consumed, segmentStart) ? consumed : segmentStart);
+      const candidate = { start, end };
+      const closesBlock = openFence && !ranges.fenceAt(end);
+      let candidateText = raw(candidate);
+      const exceeds = closesBlock
+        ? !fits(candidate)
+        : candidateText.length > charLimit ||
+          countLines(candidateText) > lineLimit ||
+          (ranges.overlaps(start, end) && !fits(candidate));
+      if (current && exceeds) {
+        current = flush(current);
+        candidate.start =
+          current?.start ?? (ranges.joins(consumed, segmentStart) ? consumed : segmentStart);
+        candidateText = raw(candidate);
+      }
+      current = candidateText ? candidate : undefined;
+      segmentStart = end;
+    }
+    lineStart += line.length + 1;
   }
-
-  return rebalanceReasoningItalics(text, chunks);
+  while (current) {
+    current = flush(current);
+  }
+  return rebalanceReasoningItalics(text, chunks, hardMaxChars);
 }
 
 export function chunkDiscordTextWithMode(
@@ -270,62 +186,367 @@ export function chunkDiscordTextWithMode(
   if (chunkMode !== "newline") {
     return chunkDiscordText(text, opts);
   }
-  const lineChunks = chunkMarkdownTextWithMode(
+  const lineChunks = chunkByParagraph(
     text,
-    resolveDiscordChunkLimit(opts.maxChars, DEFAULT_MAX_CHARS),
-    "newline",
+    resolveIntegerOption(opts.maxChars, DEFAULT_MAX_CHARS, { min: 1, max: DEFAULT_MAX_CHARS }),
+    { splitLongParagraphs: false },
   );
-  const chunks: string[] = [];
-  for (const line of lineChunks) {
-    const nested = chunkDiscordText(line, opts);
-    if (!nested.length && line) {
-      chunks.push(line);
-      continue;
-    }
-    chunks.push(...nested);
-  }
-  return chunks;
+  return lineChunks.flatMap((line) => {
+    const chunks = chunkDiscordText(line, opts);
+    return chunks.length || !line ? chunks : [line];
+  });
 }
 
-// Keep italics intact for reasoning payloads that are wrapped once with `_…_`.
-// When Discord chunking splits the message, we close italics at the end of
-// each chunk and reopen at the start of the next so every chunk renders
-// consistently.
-function rebalanceReasoningItalics(source: string, chunks: string[]): string[] {
-  if (chunks.length <= 1) {
+function leadingCodePrefixEnd(body: string): number {
+  let offset = 0;
+  let prefixEnd = -1;
+  while (offset < body.length) {
+    const rest = body.slice(offset);
+    const fence = parseFenceLine(rest.split("\n", 1)[0] ?? "");
+    const marker = fence?.marker ?? /^`+/.exec(rest)?.[0];
+    if (!marker) {
+      return prefixEnd;
+    }
+    const pattern = fence
+      ? `\\n( {0,3}${marker[0]}{${marker.length},} *)(?=[\\t ]*_?[\\t ]*(?:\\n|$))`
+      : "(?<!`)`{" + marker.length + "}(?!`)";
+    const delimiter = new RegExp(pattern, "g");
+    delimiter.lastIndex = fence ? 0 : marker.length;
+    const match = delimiter.exec(rest);
+    if (!match) {
+      return fence ? body.length : prefixEnd;
+    }
+    prefixEnd = offset + match.index + match[0].length;
+    const separator = /^\s+/u.exec(body.slice(prefixEnd))?.[0];
+    if (!separator) {
+      return prefixEnd;
+    }
+    offset = prefixEnd + separator.length;
+  }
+  return prefixEnd;
+}
+
+function rebalanceReasoningItalics(source: string, chunks: string[], maxChars: number): string[] {
+  if (
+    chunks.length <= 1 ||
+    maxChars < MIN_REASONING_ITALICS_CHUNK_CHARS ||
+    !hasReasoningItalics(source)
+  ) {
     return chunks;
   }
+  return chunks.map((chunk, index) => {
+    const leadingWhitespace = chunk.length - chunk.trimStart().length;
+    const codeEnd = leadingCodePrefixEnd(chunk.slice(leadingWhitespace));
+    const prefixEnd = leadingWhitespace + Math.max(0, codeEnd);
+    const prefix = chunk.slice(0, prefixEnd);
+    let body = chunk.slice(prefixEnd);
+    if (index > 0) {
+      if (codeEnd >= 0 && /^\s*_\s*$/.test(body)) {
+        return prefix;
+      }
+      const content = body.trimStart();
+      if (content && !content.startsWith("_")) {
+        body = `${body.slice(0, body.length - content.length)}_${content}`;
+      }
+    }
+    if (
+      !body.trimEnd().endsWith("_") &&
+      /^(?:_|(?:Reasoning:|Thinking\.{0,3})\n+_)/u.test(body.trimStart())
+    ) {
+      body += "_";
+    }
+    return prefix + body;
+  });
+}
 
-  const opensWithReasoningItalics =
-    /^(?:Reasoning:|Thinking\.{0,3})\n+_/u.test(source) && source.trimEnd().endsWith("_");
-  if (!opensWithReasoningItalics) {
-    return chunks;
+function renderInlineCode(body: string, delimiter: string): string | undefined {
+  const runs = new Set(Array.from(body.matchAll(/`+/g), (match) => match[0].length));
+  let marker = delimiter;
+  if (runs.has(marker.length) || (marker.length >= 3 && /[\r\n]/.test(body))) {
+    marker = "`";
+    while (runs.has(marker.length)) {
+      marker += "`";
+    }
   }
+  if (
+    marker.length >= 3 &&
+    /[\r\n]/.test(body) &&
+    !body.split(/\r\n|[\r\n]/, 1)[0]?.includes("`")
+  ) {
+    return undefined;
+  }
+  const normalized = body.replace(/\r\n|[\r\n]/g, " ");
+  const padding =
+    body.startsWith("`") ||
+    body.endsWith("`") ||
+    (normalized.startsWith(" ") && normalized.endsWith(" ") && /[^ ]/.test(normalized))
+      ? " "
+      : "";
+  return marker + padding + body + padding + marker;
+}
 
-  const adjusted = [...chunks];
-  for (let i = 0; i < adjusted.length; i++) {
-    const isLast = i === adjusted.length - 1;
-    const current = adjusted[i];
-
-    // Ensure current chunk closes italics so Discord renders it italicized.
-    const needsClosing = !current.trimEnd().endsWith("_");
-    if (needsClosing) {
-      adjusted[i] = `${current}_`;
+type FenceRange = DiscordFrame &
+  OpenFence & {
+    bodyStart: number;
+    closeStart: number;
+  };
+function createDiscordRanges(source: string, maxChars: number, maxLines: number) {
+  const spans: (DiscordFrame & {
+    code: NonNullable<ReturnType<typeof findCodeRegions>[number]["source"]>;
+    base: number;
+    marker: string;
+    atomicTicks: boolean;
+  })[] = [];
+  const fences: FenceRange[] = [];
+  let offset = 0;
+  let plainStart = 0;
+  let fence: FenceRange | undefined;
+  const collect = (end: number) => {
+    for (const span of findCodeRegions(source.slice(plainStart, end), {
+      includeSource: true,
+      syntax: "commonmark",
+    })) {
+      if (span.block) {
+        continue;
+      }
+      const start = plainStart + span.start;
+      const finish = plainStart + span.end;
+      const marker = /^`+/.exec(source.slice(start, finish))?.[0];
+      if (!marker) {
+        continue;
+      }
+      const code = expectDefined(span.source, "inline code source map");
+      const atomicTicks =
+        (renderInlineCode("`", marker)?.length ?? Infinity) + code.prefix.text.length > maxChars;
+      const pattern = atomicTicks ? /`+|\r\n|[\s\S]/gu : /\r\n|[\s\S]/gu;
+      let fits = true;
+      for (const { index, 0: raw } of source.slice(start, finish).matchAll(pattern)) {
+        const value = code.value.slice(code.offsets[index], code.offsets[index + raw.length]);
+        fits =
+          !value ||
+          (renderInlineCode(value, marker)?.length ?? Infinity) + code.prefix.text.length <=
+            maxChars;
+        if (!fits) {
+          break;
+        }
+      }
+      if (fits && (maxLines > 1 || !code.value.includes("\n"))) {
+        spans.push({ start, end: finish, code, base: plainStart, marker, atomicTicks });
+      }
     }
-
-    if (isLast) {
-      break;
+  };
+  for (const line of source.split("\n")) {
+    const info = parseFenceLine(line, maxChars);
+    if (info && !fence) {
+      collect(offset);
+      fence = {
+        start: offset,
+        bodyStart: offset + line.length + 1,
+        closeStart: source.length,
+        end: source.length,
+        ...info,
+      };
+      fences.push(fence);
+    } else if (info && fence && closesFence(fence, info)) {
+      fence.closeStart = offset;
+      fence.end = offset + line.length;
+      fence = undefined;
+      plainStart = offset + line.length + 1;
     }
-
-    // Re-open italics on the next chunk if needed.
-    const next = adjusted[i + 1];
-    const leadingWhitespaceLen = next.length - next.trimStart().length;
-    const leadingWhitespace = next.slice(0, leadingWhitespaceLen);
-    const nextBody = next.slice(leadingWhitespaceLen);
-    if (!nextBody.startsWith("_")) {
-      adjusted[i + 1] = `${leadingWhitespace}_${nextBody}`;
+    offset += line.length + 1;
+  }
+  if (!fence) {
+    collect(source.length);
+  }
+  const firstMatchingIndex = (length: number, before: (index: number) => boolean) => {
+    let low = 0;
+    let high = length;
+    while (low < high) {
+      const middle = low + Math.floor((high - low) / 2);
+      if (before(middle)) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return low;
+  };
+  const labels: DiscordFrame[] = [];
+  if (maxChars >= 6 && /^\*\*\S.*\*\*\r?$/mu.test(source)) {
+    for (const block of fromMarkdown(source).children) {
+      if (block.type !== "paragraph") {
+        continue;
+      }
+      for (const child of block.children) {
+        const start = child.position?.start.offset;
+        const end = child.position?.end.offset;
+        if (
+          child.type === "strong" &&
+          start !== undefined &&
+          end !== undefined &&
+          child.position?.start.column === 1 &&
+          child.position.start.line === child.position.end.line &&
+          source.startsWith("**", start) &&
+          source.startsWith("**", end - 2) &&
+          (end === source.length || source[end] === "\n" || source[end] === "\r")
+        ) {
+          labels.push({ start, end });
+        }
+      }
     }
   }
-
-  return adjusted;
+  const labelAtCut = (position: number) => {
+    const label =
+      labels[
+        firstMatchingIndex(
+          labels.length,
+          (index) => expectDefined(labels[index], "Discord row label").end <= position,
+        )
+      ];
+    return label && label.start < position ? label : undefined;
+  };
+  const firstSpanEndingAfter = (position: number) =>
+    firstMatchingIndex(
+      spans.length,
+      (index) => expectDefined(spans[index], "Discord inline span").end <= position,
+    );
+  const firstPrefixEndingAfter = (position: number) =>
+    spans[
+      firstMatchingIndex(spans.length, (index) => {
+        const span = expectDefined(spans[index], "Discord inline span");
+        return span.base + span.code.prefix.end <= position;
+      })
+    ];
+  const overlaps = (start: number, end: number) => {
+    const span = spans[firstSpanEndingAfter(start)];
+    return Boolean((span && span.start < end) || labelAtCut(start) || labelAtCut(end));
+  };
+  const joins = (end: number, start: number) => {
+    if (end > start) {
+      return false;
+    }
+    const span = spans[firstSpanEndingAfter(end)];
+    return Boolean(span && span.start < end && start < span.end);
+  };
+  const cutsSpan = (position: number) => {
+    const span = spans[firstSpanEndingAfter(position)];
+    return Boolean(span && span.start < position && position < span.end);
+  };
+  const findEnd = createGraphemeChunkEndFinder(source);
+  const boundary = (start: number, end: number) => {
+    let safe = findEnd(start, end);
+    const prefixSpan = firstPrefixEndingAfter(safe);
+    if (prefixSpan && prefixSpan.base + prefixSpan.code.prefix.start < safe) {
+      return prefixSpan.base + prefixSpan.code.prefix.start;
+    }
+    const span = spans[firstSpanEndingAfter(safe)];
+    if (span && span.start < safe) {
+      if (source[safe - 1] === "\r" && source[safe] === "\n") {
+        safe -= 1;
+      }
+      if (span.atomicTicks) {
+        while (source[safe - 1] === "`" && source[safe] === "`") {
+          safe -= 1;
+        }
+      }
+    }
+    return safe;
+  };
+  const render = (start: number, end: number) => {
+    let cursor = start,
+      text = "";
+    for (let index = firstSpanEndingAfter(start); index < spans.length; index += 1) {
+      const span = expectDefined(spans[index], "Discord inline span");
+      if (span.start >= end) {
+        break;
+      }
+      const prefix = span.code.prefix;
+      const prefixStart = span.base + prefix.start;
+      if (start > span.base + prefix.ownerStart && cursor <= prefixStart) {
+        text += source.slice(cursor, prefixStart) + prefix.text;
+        cursor = span.base + prefix.end;
+      }
+      text += source.slice(cursor, Math.max(cursor, span.start));
+      if (span.start >= start && span.end <= end) {
+        text += source.slice(span.start, span.end);
+      } else {
+        const body = span.code.value.slice(
+          span.code.offsets[Math.max(start, span.start) - span.start],
+          span.code.offsets[Math.min(end, span.end) - span.start],
+        );
+        if (body) {
+          const value = renderInlineCode(body, span.marker);
+          if (value === undefined) {
+            return undefined;
+          }
+          text += (span.start < start ? span.code.prefix.text : "") + value;
+        }
+      }
+      cursor = Math.min(end, span.end);
+    }
+    let body = text + source.slice(cursor, end);
+    if (labelAtCut(start)) {
+      body = body.replace(/^(\s*)(?=\S)/u, "$1**");
+    }
+    if (labelAtCut(end)) {
+      body = body.replace(/(?<=\S)(\s*)$/u, "**$1");
+    }
+    return body;
+  };
+  const fenceEndingAtOrAfter = (position: number) =>
+    fences[
+      firstMatchingIndex(
+        fences.length,
+        (index) => expectDefined(fences[index], "Discord fence range").end < position,
+      )
+    ];
+  const fenceAt = (position: number) => {
+    const range = fenceEndingAtOrAfter(position);
+    return range &&
+      range.bodyStart - 1 <= position &&
+      (position < range.end || (position === range.end && range.closeStart === range.end))
+      ? range
+      : undefined;
+  };
+  const cutBoundary = (start: number, end: number) => {
+    let safe = boundary(start, end);
+    const label = labelAtCut(safe);
+    if (label) {
+      if (start < label.start) {
+        return label.start;
+      }
+      const floor = Math.max(start, label.start + 2);
+      let cut = boundary(start, Math.min(safe, label.end - 3));
+      const fallback = cut;
+      while (cut > floor) {
+        let slash = cut;
+        while (slash > start && source[slash - 1] === "\\") {
+          slash--;
+        }
+        if ((cut - slash) % 2 === 0 && !/\s/u.test(source.slice(cut - 1, cut + 1))) {
+          break;
+        }
+        const previous = boundary(start, cut - 1);
+        if (previous >= cut) {
+          break;
+        }
+        cut = previous;
+      }
+      safe = cut > floor ? cut : fallback;
+      if (safe <= label.start + 2) {
+        return label.start;
+      }
+    }
+    const range = fenceEndingAtOrAfter(safe);
+    if (range) {
+      if (start < range.start && range.start < safe && safe <= range.bodyStart) {
+        return range.start;
+      }
+      if (range.closeStart < safe && safe < range.end) {
+        return range.closeStart;
+      }
+    }
+    return safe;
+  };
+  return { render, overlaps, joins, cutsSpan, boundary, fenceAt, cutBoundary };
 }

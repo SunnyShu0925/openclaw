@@ -1,31 +1,10 @@
-// Diffs plugin module implements viewer client behavior.
 import { FileDiff, preloadHighlighter } from "@pierre/diffs";
-import type {
-  FileContents,
-  FileDiffMetadata,
-  FileDiffOptions,
-  SupportedLanguages,
-} from "@pierre/diffs";
+import type { FileDiffOptions, SupportedLanguages } from "@pierre/diffs";
 import { normalizeDiffViewerPayloadLanguages } from "./language-hints.js";
 import type { DiffViewerPayload, DiffLayout, DiffTheme } from "./types.js";
-import { parseViewerPayloadJson } from "./viewer-payload.js";
 
 // oxlint-disable-next-line eslint/no-underscore-dangle -- Bundled builds replace this compile-time define identifier.
 declare const __OPENCLAW_DIFFS_LANGUAGE_PACK__: boolean | undefined;
-
-// Build-time esbuild define; typeof guard keeps the module loadable where the
-// define is absent (vitest/node), matching the __OPENCLAW_VERSION__ pattern.
-function readInjectedLanguagePackFlag(): boolean | undefined {
-  return typeof __OPENCLAW_DIFFS_LANGUAGE_PACK__ === "boolean"
-    ? __OPENCLAW_DIFFS_LANGUAGE_PACK__
-    : undefined;
-}
-
-export function resolveViewerLanguagePackAvailability(
-  buildFlag: boolean | undefined = readInjectedLanguagePackFlag(),
-): boolean {
-  return buildFlag === true;
-}
 
 type ViewerState = {
   theme: DiffTheme;
@@ -39,7 +18,7 @@ type DiffController = {
   diff: FileDiff;
 };
 
-export const controllers: DiffController[] = [];
+const controllers: DiffController[] = [];
 
 const viewerState: ViewerState = {
   theme: "dark",
@@ -53,7 +32,11 @@ function parsePayload(element: HTMLScriptElement): DiffViewerPayload {
   if (!raw) {
     throw new Error("Diff payload was empty.");
   }
-  return parseViewerPayloadJson(raw);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error("Diff payload is not valid JSON.");
+  }
 }
 
 function getCards(): Array<{ host: HTMLElement; payload: DiffViewerPayload }> {
@@ -72,35 +55,6 @@ function getCards(): Array<{ host: HTMLElement; payload: DiffViewerPayload }> {
     }
   }
   return cards;
-}
-
-function ensureShadowRoot(host: HTMLElement): void {
-  if (host.shadowRoot) {
-    return;
-  }
-  const template = host.querySelector<HTMLTemplateElement>(
-    ":scope > template[shadowrootmode='open']",
-  );
-  if (!template) {
-    return;
-  }
-  const shadowRoot = host.attachShadow({ mode: "open" });
-  shadowRoot.append(template.content.cloneNode(true));
-  template.remove();
-}
-
-function getHydrateProps(payload: DiffViewerPayload): {
-  fileDiff?: FileDiffMetadata;
-  oldFile?: FileContents;
-  newFile?: FileContents;
-} {
-  if (payload.fileDiff) {
-    return { fileDiff: payload.fileDiff };
-  }
-  return {
-    oldFile: payload.oldFile,
-    newFile: payload.newFile,
-  };
 }
 
 type ToolbarIconName =
@@ -214,6 +168,10 @@ function applyToolbarButtonStyles(button: HTMLButtonElement, active: boolean): v
   icon.style.pointerEvents = "none";
 }
 
+function isImageRenderMode(): boolean {
+  return document.querySelector("main.oc-frame")?.getAttribute("data-render-mode") === "image";
+}
+
 function createToolbar(): HTMLElement {
   const toolbar = document.createElement("div");
   toolbar.className = "oc-diff-toolbar";
@@ -229,9 +187,6 @@ function createToolbar(): HTMLElement {
         syncAllControllers();
       },
     }),
-  );
-
-  toolbar.append(
     createToolbarButton({
       title: viewerState.wrapEnabled ? "Disable word wrap" : "Enable word wrap",
       active: viewerState.wrapEnabled,
@@ -241,9 +196,6 @@ function createToolbar(): HTMLElement {
         syncAllControllers();
       },
     }),
-  );
-
-  toolbar.append(
     createToolbarButton({
       title: viewerState.backgroundEnabled
         ? "Hide background highlights"
@@ -255,9 +207,6 @@ function createToolbar(): HTMLElement {
         syncAllControllers();
       },
     }),
-  );
-
-  toolbar.append(
     createToolbarButton({
       title: viewerState.theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
       active: viewerState.theme === "dark",
@@ -272,7 +221,7 @@ function createToolbar(): HTMLElement {
   return toolbar;
 }
 
-function createRenderOptions(payload: DiffViewerPayload): FileDiffOptions<undefined> {
+function createRenderOptions(payload: DiffViewerPayload): FileDiffOptions<undefined, undefined> {
   return {
     theme: payload.options.theme,
     themeType: viewerState.theme,
@@ -283,7 +232,7 @@ function createRenderOptions(payload: DiffViewerPayload): FileDiffOptions<undefi
     disableLineNumbers: payload.options.disableLineNumbers,
     disableBackground: !viewerState.backgroundEnabled,
     unsafeCSS: payload.options.unsafeCSS,
-    renderHeaderMetadata: () => createToolbar(),
+    renderHeaderMetadata: () => (isImageRenderMode() ? null : createToolbar()),
   };
 }
 
@@ -304,10 +253,8 @@ function syncAllControllers(): void {
 }
 
 export async function hydrateViewer(): Promise<void> {
-  // Rehydration replaces the current DOM card set; do not retain controllers
-  // from a previous render because they can keep stale DOM references alive.
-  controllers.length = 0;
-  const languagePackAvailable = resolveViewerLanguagePackAvailability();
+  const languagePackAvailable =
+    typeof __OPENCLAW_DIFFS_LANGUAGE_PACK__ === "boolean" && __OPENCLAW_DIFFS_LANGUAGE_PACK__;
   const cards = await Promise.all(
     getCards().map(async ({ host, payload }) => ({
       host,
@@ -338,20 +285,20 @@ export async function hydrateViewer(): Promise<void> {
   syncDocumentTheme();
 
   for (const { host, payload } of cards) {
-    try {
-      ensureShadowRoot(host);
-      const diff = new FileDiff(createRenderOptions(payload));
-      diff.hydrate({
-        fileContainer: host,
-        prerenderedHTML: payload.prerenderedHTML,
-        ...getHydrateProps(payload),
-      });
-      const controller = { payload, diff };
-      applyState(controller);
-      controllers.push(controller);
-    } catch (error) {
-      console.warn("Skipping diff card that failed to hydrate", error);
-    }
+    const diff = new FileDiff(createRenderOptions(payload));
+    const hydration = {
+      fileContainer: host,
+      prerenderedHTML: payload.prerenderedHTML,
+      fileDiff: payload.fileDiff,
+    };
+    diff.hydrate(
+      payload.oldFile && payload.newFile
+        ? { ...hydration, oldFile: payload.oldFile, newFile: payload.newFile }
+        : hydration,
+    );
+    const controller = { payload, diff };
+    applyState(controller);
+    controllers.push(controller);
   }
 }
 
@@ -365,7 +312,7 @@ async function main(): Promise<void> {
   }
 }
 
-export const disableAutoStartKey = Symbol.for("openclaw.diffs.disableAutoStart");
+const disableAutoStartKey = Symbol.for("openclaw.diffs.disableAutoStart");
 
 const autoStartDisabled = Boolean(
   (globalThis as typeof globalThis & Record<symbol, unknown>)[disableAutoStartKey],

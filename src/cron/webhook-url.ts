@@ -1,16 +1,11 @@
 import { isHttpUrl } from "@openclaw/net-policy/url-protocol";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 
-/** Normalizes cron webhook URLs while rejecting empty, malformed, and non-HTTP(S) values. */
 export function normalizeHttpWebhookUrl(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
+  const trimmed = normalizeOptionalString(value);
   if (!trimmed) {
     return null;
   }
-  if (!isHttpUrl(trimmed)) {
-    return null;
-  }
-  return trimmed;
+  const parsed = URL.parse(trimmed);
+  return parsed && isHttpUrl(parsed) && !parsed.username && !parsed.password ? trimmed : null;
 }

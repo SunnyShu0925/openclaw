@@ -1,13 +1,20 @@
 import { isDeepStrictEqual } from "node:util";
-import type { SessionEntry } from "./types.js";
+import type { InternalSessionEntry as SessionEntry } from "./types.js";
 
 type SessionEntryRecord = Partial<Record<keyof SessionEntry, unknown>>;
+type SessionSnapshotChanges = {
+  initial: SessionEntry;
+  next: SessionEntry;
+  current: SessionEntry;
+};
 
 export const SESSION_MODEL_OVERRIDE_TRANSACTION_FIELDS = [
   "providerOverride",
   "modelOverride",
   "agentRuntimeOverride",
+  "agentRuntimeOverrideSource",
   "modelOverrideSource",
+  "modelOverrideRouteResolution",
   "modelOverrideFallbackOriginProvider",
   "modelOverrideFallbackOriginModel",
   "authProfileOverride",
@@ -24,10 +31,9 @@ const MODEL_ROUTE_OVERRIDE_FIELDS = [
 const MODEL_OVERRIDE_RUNTIME_FIELDS = [
   "modelProvider",
   "model",
-  "fallbackNoticeSelectedModel",
-  "fallbackNoticeActiveModel",
-  "fallbackNoticeReason",
+  "fallbackNotice",
   "contextTokens",
+  "contextTokensSource",
   "contextBudgetStatus",
 ] as const satisfies ReadonlyArray<keyof SessionEntry>;
 const MODEL_OVERRIDE_RUNTIME_FIELD_SET = new Set<keyof SessionEntry>(MODEL_OVERRIDE_RUNTIME_FIELDS);
@@ -35,12 +41,11 @@ const MODEL_OVERRIDE_RUNTIME_FIELD_SET = new Set<keyof SessionEntry>(MODEL_OVERR
 const MODEL_OVERRIDE_DEPENDENT_FIELDS = new Set<keyof SessionEntry>([
   ...MODEL_OVERRIDE_RUNTIME_FIELDS,
   "liveModelSwitchPending",
+  "contextWindow",
   "thinkingLevel",
 ]);
 
-const MODEL_OVERRIDE_CONFLICT_DEPENDENT_FIELDS = ["thinkingLevel"] as const satisfies ReadonlyArray<
-  keyof SessionEntry
->;
+const MODEL_OVERRIDE_CONFLICT_DEPENDENT_FIELDS = ["contextWindow", "thinkingLevel"] as const;
 
 function anySessionFieldChanged(
   before: SessionEntryRecord,
@@ -50,21 +55,17 @@ function anySessionFieldChanged(
   return fields.some((field) => !isDeepStrictEqual(before[field], after[field]));
 }
 
-/** Projects run-local snapshot changes without restoring concurrently changed fields. */
-export function projectSessionSnapshotChanges(params: {
-  initial: SessionEntry;
-  next: SessionEntry;
-  current: SessionEntry;
-  reassertLiveModelSwitchPending?: boolean;
-}): Partial<SessionEntry> {
+export function projectSessionSnapshotChanges(
+  params: SessionSnapshotChanges & {
+    reassertLiveModelSwitchPending?: boolean;
+  },
+): Partial<SessionEntry> {
   if (params.current.sessionId !== params.initial.sessionId) {
     return {};
   }
-  const initial = params.initial as SessionEntryRecord;
-  const next = params.next as SessionEntryRecord;
-  const current = params.current as SessionEntryRecord;
+  const { initial, next, current } = params;
   const patch: Partial<SessionEntry> = {};
-  const patchRecord = patch as SessionEntryRecord;
+  const patchRecord: SessionEntryRecord = patch;
   const fields = new Set<keyof SessionEntry>([
     ...(Object.keys(params.initial) as Array<keyof SessionEntry>),
     ...(Object.keys(params.next) as Array<keyof SessionEntry>),
@@ -86,14 +87,10 @@ export function projectSessionSnapshotChanges(params: {
     SESSION_MODEL_OVERRIDE_TRANSACTION_FIELDS,
   );
   if (modelOverrideChanged && !modelOverrideChangedConcurrently) {
-    // Model, provenance, and auth overrides form one selection transaction.
-    // Project the whole family or none of it so concurrent switches cannot hybridize rows.
     for (const field of SESSION_MODEL_OVERRIDE_TRANSACTION_FIELDS) {
       patchRecord[field] = Object.hasOwn(params.next, field) ? next[field] : undefined;
     }
     if (modelRouteOverrideChanged) {
-      // A winning route switch invalidates any runtime facts written for the
-      // old model, including facts that appeared after this snapshot began.
       for (const field of MODEL_OVERRIDE_RUNTIME_FIELDS) {
         patchRecord[field] = Object.hasOwn(params.next, field) ? next[field] : undefined;
       }
@@ -107,8 +104,6 @@ export function projectSessionSnapshotChanges(params: {
       }
     }
     if (params.reassertLiveModelSwitchPending) {
-      // A second explicit switch can inherit true from the first snapshot while
-      // the active runner concurrently clears it. Re-arm the winning transaction.
       patch.liveModelSwitchPending = true;
     }
   }
@@ -125,8 +120,6 @@ export function projectSessionSnapshotChanges(params: {
     !modelOverrideChanged &&
     !modelOverrideChangedConcurrently
   ) {
-    // Runtime model metadata is one pair. A model-only patch intentionally
-    // clears provider state, so snapshot projection must emit both fields.
     patch.model = params.next.model;
     patch.modelProvider = params.next.modelProvider;
   }
@@ -154,8 +147,6 @@ export function projectSessionSnapshotChanges(params: {
     ) {
       continue;
     }
-    // The latest row wins conflicts. This prevents a stale run snapshot from
-    // reviving policy or privacy fields cleared while the run was active.
     if (!isDeepStrictEqual(current[field], initial[field])) {
       continue;
     }
@@ -164,19 +155,15 @@ export function projectSessionSnapshotChanges(params: {
   return patch;
 }
 
-/** Reports whether every caller-owned snapshot delta is present in the current row. */
-export function sessionSnapshotChangesApplied(params: {
-  initial: SessionEntry;
-  next: SessionEntry;
-  current: SessionEntry;
-  touchedFields?: ReadonlyArray<keyof SessionEntry>;
-}): boolean {
+export function sessionSnapshotChangesApplied(
+  params: SessionSnapshotChanges & {
+    touchedFields?: ReadonlyArray<keyof SessionEntry>;
+  },
+): boolean {
   if (params.current.sessionId !== params.initial.sessionId) {
     return false;
   }
-  const initial = params.initial as SessionEntryRecord;
-  const next = params.next as SessionEntryRecord;
-  const current = params.current as SessionEntryRecord;
+  const { initial, next, current } = params;
   const fields = new Set<keyof SessionEntry>([
     ...(Object.keys(params.initial) as Array<keyof SessionEntry>),
     ...(Object.keys(params.next) as Array<keyof SessionEntry>),
@@ -195,19 +182,15 @@ export function sessionSnapshotChangesApplied(params: {
   return true;
 }
 
-/** Reports an explicit grouped-write conflict before any snapshot fields are committed. */
-export function sessionSnapshotTouchedFieldsConflict(params: {
-  initial: SessionEntry;
-  next: SessionEntry;
-  current: SessionEntry;
-  touchedFields?: ReadonlyArray<keyof SessionEntry>;
-}): boolean {
+export function sessionSnapshotTouchedFieldsConflict(
+  params: SessionSnapshotChanges & {
+    touchedFields?: ReadonlyArray<keyof SessionEntry>;
+  },
+): boolean {
   if (params.current.sessionId !== params.initial.sessionId) {
     return true;
   }
-  const initial = params.initial as SessionEntryRecord;
-  const next = params.next as SessionEntryRecord;
-  const current = params.current as SessionEntryRecord;
+  const { initial, next, current } = params;
   const fields = new Set(params.touchedFields ?? []);
   if (SESSION_MODEL_OVERRIDE_TRANSACTION_FIELDS.some((field) => fields.has(field))) {
     for (const field of MODEL_OVERRIDE_CONFLICT_DEPENDENT_FIELDS) {
@@ -223,33 +206,27 @@ export function sessionSnapshotTouchedFieldsConflict(params: {
   );
 }
 
-/** Replaces a caller-held snapshot with the latest persisted row in place. */
 export function adoptPersistedSessionSnapshot(target: SessionEntry, current: SessionEntry): void {
-  const targetRecord = target as SessionEntryRecord;
-  const currentRecord = current as SessionEntryRecord;
+  const targetRecord: SessionEntryRecord = target;
   for (const field of Object.keys(target) as Array<keyof SessionEntry>) {
     if (!Object.hasOwn(current, field)) {
       delete targetRecord[field];
     }
   }
   for (const field of Object.keys(current) as Array<keyof SessionEntry>) {
-    targetRecord[field] = currentRecord[field];
+    targetRecord[field] = current[field];
   }
 }
 
-/** Reports whether a model/auth selection transaction is the persisted winner. */
-export function sessionModelOverrideChangesApplied(params: {
-  initial: SessionEntry;
-  next: SessionEntry;
-  current: SessionEntry;
-  reassertLiveModelSwitchPending?: boolean;
-}): boolean {
+export function sessionModelOverrideChangesApplied(
+  params: SessionSnapshotChanges & {
+    reassertLiveModelSwitchPending?: boolean;
+  },
+): boolean {
   if (params.current.sessionId !== params.initial.sessionId) {
     return false;
   }
-  const next = params.next as SessionEntryRecord;
-  const current = params.current as SessionEntryRecord;
-  const initial = params.initial as SessionEntryRecord;
+  const { initial, next, current } = params;
   const changedDependentFields = [...MODEL_OVERRIDE_DEPENDENT_FIELDS].filter(
     (field) => !isDeepStrictEqual(initial[field], next[field]),
   );
@@ -269,21 +246,15 @@ export function sessionModelOverrideChangesApplied(params: {
   return !params.reassertLiveModelSwitchPending || params.current.liveModelSwitchPending === true;
 }
 
-/** Merges run-local snapshot changes into the latest persisted session row. */
-export function mergeSessionSnapshotChanges(params: {
-  initial: SessionEntry;
-  next: SessionEntry;
-  current: SessionEntry;
-  reassertLiveModelSwitchPending?: boolean;
-}): SessionEntry {
-  const merged = { ...params.current };
-  const mergedRecord = merged as SessionEntryRecord;
-  const patch = projectSessionSnapshotChanges(params) as SessionEntryRecord;
+export function mergeSessionSnapshotChanges(
+  params: Parameters<typeof projectSessionSnapshotChanges>[0],
+): SessionEntry {
+  const patch = projectSessionSnapshotChanges(params);
+  const merged = { ...params.current, ...patch };
+  const mergedRecord: SessionEntryRecord = merged;
   for (const field of Object.keys(patch) as Array<keyof SessionEntry>) {
     if (patch[field] === undefined) {
       delete mergedRecord[field];
-    } else {
-      mergedRecord[field] = patch[field];
     }
   }
   return merged;

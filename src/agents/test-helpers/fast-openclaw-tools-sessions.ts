@@ -1,8 +1,3 @@
-/**
- * Fast OpenClaw sessions-tool mocks.
- *
- * Stubs unrelated tool factories so sessions/subagent registration tests import cheaply.
- */
 import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import { vi } from "vitest";
 import { stubTool } from "./fast-tool-stubs.js";
@@ -11,15 +6,19 @@ vi.mock("../tools/agents-list-tool.js", () => ({
   createAgentsListTool: () => stubTool("agents_list"),
 }));
 
+vi.mock("../tools/computer-tool.js", () => ({
+  createComputerTool: () => stubTool("computer"),
+}));
+
 vi.mock("../tools/cron-tool.js", () => ({
-  createCronTool: () => stubTool("cron"),
+  createCronTool: () => stubTool("automations"),
 }));
 
 vi.mock("../tools/gateway-tool.js", () => ({
   createGatewayTool: () => stubTool("gateway"),
 }));
 
-vi.mock("../tools/message-tool.js", () => ({
+vi.mock("../tools/message-tool-execution.js", () => ({
   createMessageTool: () => stubTool("message"),
 }));
 
@@ -43,17 +42,20 @@ vi.mock("../tools/tts-tool.js", () => ({
   createTtsTool: () => stubTool("tts"),
 }));
 
-vi.mock("../tools/update-plan-tool.js", () => ({
-  createUpdatePlanTool: () => stubTool("update_plan"),
-}));
-
 vi.mock("../../channels/plugins/index.js", () => ({
   getChannelPlugin: () => null,
   normalizeChannelId: (channel?: string) => normalizeOptionalLowercaseString(channel),
   listChannelPlugins: () => [],
 }));
 
+// mock-isolation: Keep session-tool fixtures independent of activated channel registries and artifact fallback.
 vi.mock("../../channels/plugins/session-conversation.js", () => ({
+  resolveSessionConversation: ({ rawId }: { rawId: string }) => ({
+    id: rawId,
+    threadId: undefined,
+    baseConversationId: rawId,
+    parentConversationCandidates: [],
+  }),
   resolveSessionConversationRef: (sessionKey: string) => {
     const match =
       /^(?:agent:[^:]+:)?(?<channel>[^:]+):(?<kind>group|channel):(?<id>[^:]+)(?::topic:(?<threadId>[^:]+))?$/u.exec(

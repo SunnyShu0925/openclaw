@@ -1,343 +1,753 @@
-// Control UI tests cover chat behavior.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { reduceSessionProjection } from "@openclaw/gateway-client/browser";
+// @vitest-environment node
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { missingScopeErrorShape } from "../../../../packages/gateway-protocol/src/schema/error-codes.js";
+import { createDeferred } from "../../../../test/helpers/promise.js";
+import { createRequireRecord } from "../../../../test/helpers/record.js";
+import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
+import type { SessionsListResult } from "../../api/types.ts";
+import { extractText } from "../../lib/chat/message-extract.ts";
+import { normalizeMessage } from "../../lib/chat/message-normalizer.ts";
+import { createTestSessionCapability } from "../../lib/sessions/session-capability.test-support.ts";
+import { sessionListResult } from "../../test-helpers/chat-model.ts";
+import { createState } from "./chat-gateway.test-support.ts";
+import { handleChatGatewayEvent, type ChatEventPayload } from "./chat-gateway.ts";
+import { getChatHistoryLoadState } from "./chat-history-state.ts";
+import { createState as createInFlightState } from "./chat-history.inflight.test-support.ts";
+import { loadChatHistory } from "./chat-history.ts";
+import { activeChatRunStartupStatus, chatStartupStatusLabel } from "./chat-run-startup.ts";
+import type { ChatHistoryHost, ChatState } from "./chat-state-contract.ts";
+import { buildChatItems } from "./chat-thread-build.ts";
 import {
-  registerChatAttachmentPayload,
-  resetChatAttachmentPayloadStoreForTest,
-} from "./attachment-payload-store.ts";
+  getChatSessionProjection,
+  publishChatSessionProjection,
+  publishChatSessionProjectionMessages,
+} from "./history-merge.ts";
 import {
-  handleChatEvent,
-  handleChatGatewayEvent,
-  handleChatSideResultGatewayEvent,
-  type ChatEventPayload,
-} from "./chat-gateway.ts";
-import { GatewayRequestError, loadChatHistory, type ChatState } from "./chat-history.ts";
+  reconcileChatRunAfterSessionStatePublication,
+  type ChatRunUiStatus,
+} from "./run-lifecycle.ts";
+import { applySessionMessagePayload } from "./session-message-apply.ts";
 import {
-  requestChatSend,
-  requestSkillWorkshopRevisionChatSend,
-  sendDetachedChatMessage,
-  sendSteerChatMessage,
-} from "./chat-send.ts";
-import { abortChatRun } from "./run-lifecycle.ts";
+  applyChatCacheSnapshot,
+  cacheChatSessionSnapshot,
+  readChatMessagesFromCache,
+  readChatSessionSnapshot,
+} from "./session-message-cache.ts";
+import { createSnapshotRecord, parseSnapshotRecord } from "./session-snapshot-record.ts";
+import {
+  visibleAssistantStreamParts,
+  visibleCurrentAssistantStreamTail,
+} from "./stream-reconciliation.ts";
+import {
+  authoritativeHistoryAppliedForRun,
+  reconcileAuthoritativeTerminalHistory,
+  rememberAuthoritativeTerminal,
+  rememberLiveTerminalRun,
+} from "./terminal-message-identity.ts";
+import type { ToolStreamHost } from "./tool-stream-contract.ts";
+import { buildToolStreamIdentity } from "./tool-stream-identity.ts";
+import { handleAgentEvent } from "./tool-stream.ts";
 
-function createState(overrides: Partial<ChatState> = {}): ChatState {
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
+});
+
+function chatEvent(
+  state: ChatEventPayload["state"],
+  payload: Omit<ChatEventPayload, "state" | "sessionKey"> & { sessionKey?: string } = {},
+): ChatEventPayload {
+  return { runId: "run-1", sessionKey: "main", state, ...payload };
+}
+
+function receive(state: ChatState, ...args: Parameters<typeof chatEvent>) {
+  return handleChatGatewayEvent(state, chatEvent(...args));
+}
+
+function visibleParts(state: ChatState, includeCurrent = false) {
+  return visibleAssistantStreamParts(state, { includeCurrent, isHiddenStreamText: () => false });
+}
+
+function renderedMessageTexts(state: ChatState, paneId: string) {
+  return buildChatItems({
+    paneId,
+    sessionKey: state.sessionKey,
+    runId: state.chatRunId,
+    messages: state.chatMessages,
+    toolMessages: [],
+    streamSegments: state.chatStreamSegments ?? [],
+    stream: state.chatStream,
+    streamStartedAt: state.chatStreamStartedAt,
+    showToolCalls: true,
+  }).flatMap((item) =>
+    item.kind === "group"
+      ? item.messages.map(({ message }) => extractText(message))
+      : item.kind === "stream"
+        ? [item.text.trim()]
+        : [],
+  );
+}
+
+function expectSettled(state: ChatState) {
+  expect(state).toMatchObject({ chatRunId: null, chatStream: null, chatStreamStartedAt: null });
+}
+
+function expectTranscript(state: ChatState, ...rows: Array<[string, string]>) {
+  expect(state.chatMessages.map(messageShape)).toEqual(
+    rows.map(([role, text]) => ({ role, content: [{ type: "text", text }] })),
+  );
+}
+
+function messageShape(message: unknown) {
+  const { role, content } = requireRecord(message);
+  return { role, content };
+}
+
+const expectAssistant = (state: ChatState, ...texts: string[]) =>
+  expectTranscript(state, ...texts.map((text): [string, string] => ["assistant", text]));
+
+const requireRecord = createRequireRecord("record", "expected-non-array-record");
+
+it.each([true, false])(
+  "keeps identical injected notes separate without adopting a run (persisted first=%s)",
+  (persistedFirst) => {
+    const user = userText("Previous question", { id: "user", seq: 1 });
+    const reply = replyText("Previous reply", { id: "reply", seq: 2 });
+    const state = createState({ chatMessages: [user, reply] });
+    const ids = ["note-one", "note-two"];
+    const notes = ids.map((id, index) =>
+      replyText("Synthetic weekly report", { id, seq: index + 3 }),
+    );
+    for (const [index, saved] of notes.entries()) {
+      if (persistedFirst) {
+        applySessionMessagePayload(state, { message: saved }, false, { kind: "history-delta" });
+      }
+      const event = {
+        runId: `inject-${ids[index]}`,
+        seq: 0,
+        message: replyText("Synthetic weekly report"),
+      };
+      receive(state, "final", event);
+      receive(state, "final", event);
+      if (!persistedFirst) {
+        applySessionMessagePayload(state, { message: saved }, false, { kind: "history-delta" });
+      }
+      expect(state.chatMessages).toEqual([user, reply, ...notes.slice(0, index + 1)]);
+      expectSettled(state);
+      expect(Object.keys(getChatSessionProjection(state).runs)).toEqual([]);
+    }
+    expect(renderedMessageTexts(state, "injected-notes")).toEqual([
+      "Previous question",
+      "Previous reply",
+      "Synthetic weekly report",
+      "Synthetic weekly report",
+    ]);
+  },
+);
+
+it("replaces only the stopped reply when its saved row arrives after a browser reload", async () => {
+  const runId = "stopped";
+  const text = "The first section is ready.";
+  const earlier = replyText(text, { id: "earlier", seq: 1, runId: "other" });
+  const user = userText("Continue", { id: "prompt", seq: 2, runId });
+  const live = createState({ chatRunId: runId, chatMessages: [earlier, user] });
+  receive(live, "delta", { runId, seq: 1, message: replyText(text) });
+  receive(live, "aborted", {
+    runId,
+    seq: 2,
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text }],
+      timestamp: 123,
+      __openclaw: { runId, idempotencyKey: "stopped:assistant" },
+    },
+  });
+  expect(live.chatMessages).toHaveLength(3);
+  const prepared = await createSnapshotRecord(live.sessionKey, {
+    savedAt: 1,
+    snapshot: {
+      messages: live.chatMessages,
+      sessionId: "s1",
+      pagination: { hasMore: false },
+      deltaCursor: "before-stop",
+    },
+  });
+  const record = await parseSnapshotRecord(prepared?.record, live.sessionKey);
+  if (!record) {
+    throw new Error("Expected a restorable interrupted transcript");
+  }
+  const restored = createState();
+  applyChatCacheSnapshot(restored, record.snapshot);
+  const saved = {
+    ...replyText(text, { id: "saved-partial", seq: 3, runId, idempotencyKey: "stopped:assistant" }),
+    idempotencyKey: "stopped:assistant",
+    openclawAbort: { aborted: true, origin: "rpc", runId },
+  };
+  expect(restored.chatMessages).toEqual(live.chatMessages);
+  const other = replyText(text, { id: "later", seq: 4, runId, idempotencyKey: "other-key" });
+  for (let replay = 0; replay < 2; replay++) {
+    for (const message of [saved, other]) {
+      applySessionMessagePayload(
+        restored,
+        { message, messageId: message["__openclaw"]?.id, messageSeq: message["__openclaw"]?.seq },
+        false,
+        { kind: "history-delta" },
+      );
+    }
+    expect(restored.chatMessages).toEqual([earlier, user, saved, other]);
+  }
+});
+
+it("settles a saved transformed interrupted partial once with both error emitters", () => {
+  const runId = "interrupted-run";
+  const text = "The saved partial reply should appear once.";
+  const user = userText("Ask", { id: "user", seq: 1, runId });
+  const saved = {
+    role: "assistant",
+    content: [
+      { type: "text", text: "Saved transformed text" },
+      { type: "image", source: { type: "url", url: "https://example.test/proof.png" } },
+    ],
+    stopReason: "error",
+    __openclaw: {
+      id: "saved",
+      seq: 2,
+      runId,
+      mirrorOrigin: "codex-app-server",
+      idempotencyKey: "saved-key",
+    },
+  };
+  const state = createState({ chatMessages: [user], chatRunId: runId });
+  receive(state, "delta", { runId, seq: 12, message: replyText(text) });
+  const persist = () =>
+    applySessionMessagePayload(state, { runId, message: saved }, true, { kind: "history-delta" });
+  persist();
+  receive(state, "error", {
+    runId,
+    seq: 13,
+    errorMessage: "codex app-server client closed before turn completed",
+    message: replyText(text, { runId, idempotencyKey: "saved-key" }),
+  });
+  receive(state, "error", { runId, seq: 1, errorMessage: "Outer returned failure" });
+  expect(state.chatMessages).toEqual([user, saved]);
+  expect(state.chatRunError?.summary).toBeTruthy();
+  const restored = createState({ chatMessages: structuredClone(state.chatMessages) });
+  applySessionMessagePayload(restored, { runId, message: saved }, true, {
+    kind: "history-delta",
+  });
+  expect(restored.chatMessages).toEqual([user, saved]);
+});
+
+it.each([false, true])(
+  "replaces only the native widget preamble when persisted (result first=%s)",
+  (resultFirst) => {
+    vi.stubGlobal("window", globalThis);
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const runId = "widget-persist";
+    const user = userText("Compare the routes", { id: "prompt", seq: 1, runId }, 1);
+    const sessions: ToolStreamHost["sessions"] = {
+      reconcileMutation: async () => ({ status: "refreshed" }),
+    };
+    const state = { ...createState({ chatRunId: runId, chatMessages: [user] }), sessions };
+    const text = "Trail conditions";
+    const title = "North Ridge";
+    const transcript = () =>
+      buildChatItems({
+        paneId: "widget-persist",
+        sessionKey: state.sessionKey,
+        runId,
+        messages: state.chatMessages,
+        toolMessages: state.chatToolMessages,
+        streamSegments: state.chatStreamSegments,
+        stream: state.chatStream,
+        streamStartedAt: state.chatStreamStartedAt,
+        showToolCalls: false,
+      }).flatMap((item) =>
+        item.kind === "stream"
+          ? [item.text]
+          : item.kind === "group"
+            ? item.messages.flatMap(({ message }) =>
+                normalizeMessage(message).content.flatMap((block) =>
+                  block.type === "canvas"
+                    ? [block.preview.title]
+                    : block.type === "text"
+                      ? [block.text]
+                      : [],
+                ),
+              )
+            : [],
+      );
+    receive(state, "delta", { runId, seq: 1, message: replyText(text) });
+    handleAgentEvent(state, {
+      sessionKey: "main",
+      runId,
+      seq: 1,
+      ts: 1,
+      stream: "tool",
+      data: {
+        phase: "widget_preview",
+        name: "show_widget",
+        toolCallId: "call-1",
+        preview: { title, html: "<p>Trail" },
+      },
+    });
+    handleAgentEvent(state, {
+      sessionKey: "main",
+      runId,
+      seq: 2,
+      ts: 3,
+      stream: "tool",
+      data: { phase: "start", name: "show_widget", toolCallId: "call-1" },
+    });
+    vi.advanceTimersByTime(100);
+    expect(transcript()).toEqual(["Compare the routes", text, title]);
+    const finishTool = () =>
+      handleAgentEvent(state, {
+        sessionKey: "main",
+        runId,
+        seq: 3,
+        ts: 4,
+        stream: "tool",
+        data: {
+          phase: "result",
+          name: "show_widget",
+          toolCallId: "call-1",
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  kind: "canvas",
+                  view: {
+                    backend: "canvas",
+                    id: "cv_routes",
+                    url: "/__openclaw__/canvas/documents/cv_routes/index.html",
+                    title,
+                  },
+                  presentation: { target: "assistant_message" },
+                }),
+              },
+            ],
+          },
+        },
+      });
+    if (resultFirst) {
+      finishTool();
+      expect(transcript()).toEqual(["Compare the routes", text, title]);
+    }
+    const saved = {
+      role: "assistant",
+      stopReason: "toolUse",
+      timestamp: 2,
+      content: [
+        { type: "text", text },
+        { type: "toolCall", id: "call-1", name: "show_widget", arguments: {} },
+      ],
+      __openclaw: { id: "entry", seq: 2, runId },
+    };
+    const persist = () =>
+      applySessionMessagePayload(
+        state,
+        { message: saved, messageId: "entry", messageSeq: 2 },
+        true,
+        {
+          kind: "live",
+          activeRunId: runId,
+        },
+      );
+    persist();
+    expect(state.chatMessages).toEqual([user, saved]);
+    expect(state.chatStream).toBeNull();
+    if (!resultFirst) {
+      finishTool();
+    }
+    expect(transcript()).toEqual(["Compare the routes", text, title]);
+    receive(state, "delta", { runId, seq: 2, replace: true, message: replyText("") });
+    receive(state, "delta", { runId, seq: 3, message: replyText(text) });
+    persist();
+    expect(transcript()).toEqual(["Compare the routes", text, title, text]);
+  },
+);
+
+it("keeps a later final distinct after an unpositioned steer", () => {
+  const runId = "run-1";
+  const state = createState({
+    chatRunId: runId,
+    chatMessages: [
+      userText("Ask", { id: "prompt", seq: 1, idempotencyKey: "run-1:user" }, 1),
+      userText(
+        "Earlier steer",
+        {
+          id: "earlier-steer",
+          seq: 2,
+          idempotencyKey: "earlier:user",
+          steerTargetRunId: runId,
+        },
+        2,
+      ),
+      replyText("Earlier answer", { id: "earlier-answer", seq: 3, runId }, 3),
+    ],
+  });
+  applySessionMessagePayload(
+    state,
+    {
+      clientRunId: runId,
+      messageId: "latest-steer",
+      message: userText(
+        "Latest steer",
+        {
+          idempotencyKey: "latest:user",
+          steerTargetRunId: runId,
+        },
+        4,
+      ),
+    },
+    true,
+    { kind: "live", activeRunId: runId },
+  );
+  receive(state, "final", {
+    message: replyText("New final", undefined, 5),
+  });
+  expect(state.chatMessages.map(extractText)).toEqual([
+    "Ask",
+    "Earlier steer",
+    "Earlier answer",
+    "Latest steer",
+    "New final",
+  ]);
+});
+
+type HistoryResult = {
+  messages: Array<unknown>;
+  thinkingLevel?: string;
+  verboseLevel?: string;
+};
+
+function createTestClient(request: unknown): NonNullable<ChatState["client"]> {
+  return { request } as unknown as NonNullable<ChatState["client"]>;
+}
+
+function createHistoryState(
+  request: unknown,
+  overrides: Partial<ChatHistoryHost> = {},
+): ChatHistoryHost {
+  return createHistoryStateForClient(createTestClient(request), overrides);
+}
+
+function createResolvedHistoryState(result: unknown, overrides: Partial<ChatHistoryHost> = {}) {
+  const request = vi.fn().mockResolvedValue(result);
+  return { request, state: createHistoryState(request, overrides) };
+}
+
+function createHistorySnapshot(messages: Array<unknown>, overrides: Partial<ChatHistoryHost> = {}) {
+  return createResolvedHistoryState({ messages, thinkingLevel: "low" }, overrides);
+}
+
+function createHistoryStateForClient(
+  client: NonNullable<ChatState["client"]>,
+  overrides: Partial<ChatHistoryHost> = {},
+): ChatHistoryHost {
+  const state = createState({ client, ...overrides });
+  if (overrides.sessions) {
+    return { ...state, sessions: overrides.sessions };
+  }
+  const sessions = createTestSessionCapability({
+    snapshot: {
+      client: state.client,
+      phase: state.connected ? "connected" : "reconnecting",
+      hello: state.hello,
+      sessionKey: state.sessionKey,
+    },
+    subscribe: () => () => undefined,
+    subscribeEvents: () => () => undefined,
+  });
+  vi.spyOn(sessions, "listBranches").mockResolvedValue([]);
+  onTestFinished(() => sessions.dispose());
+  return { ...state, sessions };
+}
+
+function createAssistantHistory(text: string, overrides: Omit<HistoryResult, "messages"> = {}) {
   return {
-    chatAttachments: [],
-    chatLoading: false,
-    chatMessage: "",
-    chatMessages: [],
-    chatQueue: [],
-    chatRunId: null,
-    chatSending: false,
-    chatStream: null,
-    chatStreamStartedAt: null,
-    chatSideResult: null,
-    chatSideResultTerminalRuns: new Set<string>(),
-    chatThinkingLevel: null,
-    chatVerboseLevel: null,
-    client: null,
-    connected: true,
-    hello: null,
-    lastError: null,
-    sessionKey: "main",
+    messages: [replyText(text)],
     ...overrides,
   };
 }
 
-afterEach(() => {
-  resetChatAttachmentPayloadStoreForTest();
-});
-
-function createDeferred<T>() {
-  let resolve: ((value: T) => void) | undefined;
-  let reject: ((reason?: unknown) => void) | undefined;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  if (!resolve || !reject) {
-    throw new Error("Expected deferred callbacks to be initialized");
+function seedChatSnapshot(
+  state: ChatState,
+  target: { sessionKey: string; agentId?: string },
+): void {
+  if (!state.chatMessagesBySession) {
+    throw new Error("expected chat message cache");
   }
-  return { promise, resolve, reject };
-}
-
-function requireRecord(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Expected a non-array record");
-  }
-  return value as Record<string, unknown>;
-}
-
-function requireFirstRequestCall(request: ReturnType<typeof vi.fn>): unknown[] {
-  const [call] = request.mock.calls;
-  if (!call) {
-    throw new Error("Expected client request call");
-  }
-  return call;
-}
-
-function createStartedChatSendAck(params: unknown) {
-  const requestParams = requireRecord(params);
-  const runId = requestParams.idempotencyKey;
-  if (typeof runId !== "string") {
-    throw new Error("Expected chat.send idempotencyKey");
-  }
-  return { runId, status: "started" as const };
-}
-
-function expectTextChatMessage(message: unknown, role: string, text: string): void {
-  const record = requireRecord(message);
-  expect(record.role).toBe(role);
-  expect(record.content).toEqual([{ type: "text", text }]);
-}
-
-function createActiveStreamingState() {
-  return createState({
-    sessionKey: "main",
-    chatRunId: "run-user",
-    chatStream: "Working...",
-    chatStreamStartedAt: 123,
+  cacheChatSessionSnapshot(state.chatMessagesBySession, state, target, {
+    messages: [],
+    pagination: { hasMore: false, completeSnapshot: true },
+    sessionId: "cached-session",
   });
 }
 
-function trackChatMessagesAssignments(state: ChatState) {
-  let chatMessages = state.chatMessages;
-  const assignments: Array<{
-    chatRunId: string | null;
-    chatStream: string | null;
-    messages: unknown[];
-  }> = [];
-  Object.defineProperty(state, "chatMessages", {
-    configurable: true,
-    get: () => chatMessages,
-    set: (messages: unknown[]) => {
-      assignments.push({
-        chatRunId: state.chatRunId,
-        chatStream: state.chatStream,
-        messages,
-      });
-      chatMessages = messages;
-    },
-  });
-  return assignments;
-}
+type SessionTestState = ChatState & {
+  [key: string]: unknown;
+  chatRunStatus?: ChatRunUiStatus | null;
+  knownAgentRunIds: Set<string>;
+  sessionsResult: SessionsListResult;
+};
 
-function createOtherRunSilentFinalPayload(text: string): ChatEventPayload {
+function runningSession(chatStream: string, overrides: Partial<ChatState> = {}): SessionTestState {
+  const runId = overrides.chatRunId ?? "run-1";
   return {
-    runId: "run-announce",
-    sessionKey: "main",
-    state: "final",
-    message: {
-      role: "assistant",
-      content: [{ type: "text", text }],
-    },
+    ...createState({ chatRunId: runId, chatStream, chatStreamStartedAt: 100, ...overrides }),
+    knownAgentRunIds: new Set([runId]),
+    sessionsResult: sessionListResult(0, [
+      {
+        key: "main",
+        kind: "direct",
+        updatedAt: 1,
+        hasActiveRun: true,
+        activeRunIds: [runId],
+        status: "running",
+        startedAt: 100,
+      },
+    ]),
   };
 }
 
-function createOtherRunNoReplyFinalPayload(): ChatEventPayload {
-  return createOtherRunSilentFinalPayload("NO_REPLY");
+function createLiveToolHistoryState(
+  messages: unknown[],
+  chatStream: string,
+  tools: Record<string, unknown>[],
+  preambles: Array<{ text: string; ts: number }>,
+) {
+  const state = createInFlightState({ messages, thinkingLevel: "low" });
+  state.chatMessages = [messages[0]];
+  state.chatRunId = "run-1";
+  state.chatStreamStartedAt = 100;
+  vi.stubGlobal("window", globalThis);
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  for (const [index, tool] of tools.entries()) {
+    const preamble = preambles[index];
+    const envelope = { sessionKey: state.sessionKey, runId: "run-1" };
+    if (preamble) {
+      handleAgentEvent(state, {
+        ...envelope,
+        seq: index * 2 + 1,
+        ts: preamble.ts,
+        stream: "item",
+        data: {
+          kind: "preamble",
+          phase: "end",
+          itemId: `commentary-${index}`,
+          progressText: preamble.text,
+        },
+      });
+    }
+    handleAgentEvent(state, {
+      ...envelope,
+      seq: index * 2 + 2,
+      ts: typeof tool.timestamp === "number" ? tool.timestamp : (preamble?.ts ?? 0) + 1,
+      stream: "tool",
+      data: { phase: "start", toolCallId: String(tool.toolCallId), name: "shell", args: {} },
+    });
+  }
+  vi.advanceTimersByTime(100);
+  receive(state, "delta", { message: replyText(chatStream) });
+  return state;
 }
 
-describe("chat side result gateway events", () => {
-  it("stores BTW side results for the active session", () => {
-    const state = createState();
+function textMessage(
+  role: "assistant" | "user",
+  text: string,
+  metadata?: Record<string, unknown>,
+  timestamp?: number,
+) {
+  return {
+    role,
+    content: [{ type: "text" as const, text }],
+    ...(metadata ? { __openclaw: metadata } : {}),
+    ...(timestamp === undefined ? {} : { timestamp }),
+  };
+}
 
-    expect(
-      handleChatSideResultGatewayEvent(state, {
-        kind: "btw",
-        runId: "btw-run-1",
-        sessionKey: "main",
-        question: "what changed?",
-        text: "Only the UI layer was missing support.",
-        ts: 123,
-      }),
-    ).toBe(true);
-
-    expect(state.chatSideResult).toMatchObject({
-      kind: "btw",
-      runId: "btw-run-1",
-      sessionKey: "main",
-      question: "what changed?",
-      text: "Only the UI layer was missing support.",
-    });
-    expect(state.chatSideResultTerminalRuns?.has("btw-run-1")).toBe(true);
+function projectChatMessageEvent(
+  state: ChatState,
+  event:
+    | { type: "sendPending"; runId: string; message: unknown }
+    | { type: "messagePersisted"; message: unknown },
+): void {
+  const scope = { sessionKey: state.sessionKey };
+  const projection = reduceSessionProjection(getChatSessionProjection(state, scope), {
+    ...event,
+    scope,
   });
+  publishChatSessionProjection(state, projection);
+  state.chatMessages = [...projection.messages];
+}
 
-  it("stores selected-global BTW side results for agent main aliases", () => {
-    const state = createState({
-      sessionKey: "agent:work:main",
-      agentsList: { defaultId: "main" },
-    });
+function seedTerminal(
+  state: ChatState,
+  status: "completed" | "error",
+  extra: { message?: unknown; errorMessage?: string },
+) {
+  const scope = { sessionKey: state.sessionKey };
+  publishChatSessionProjection(
+    state,
+    reduceSessionProjection(getChatSessionProjection(state, scope), {
+      type: "runTerminal",
+      runId: "run-1",
+      status,
+      scope,
+      ...extra,
+    }),
+  );
+  return scope;
+}
 
-    expect(
-      handleChatSideResultGatewayEvent(state, {
-        kind: "btw",
-        runId: "btw-work-global",
-        sessionKey: "global",
-        agentId: "work",
-        question: "what changed?",
-        text: "The alias receives canonical global side results.",
-        ts: 123,
-      }),
-    ).toBe(true);
-
-    expect(state.chatSideResult).toMatchObject({
-      kind: "btw",
-      runId: "btw-work-global",
-      sessionKey: "global",
-      agentId: "work",
-      text: "The alias receives canonical global side results.",
-    });
-    expect(state.chatSideResultTerminalRuns?.has("btw-work-global")).toBe(true);
-  });
-
-  it("ignores selected-global BTW side results from another agent", () => {
-    const state = createState({
-      sessionKey: "global",
-      assistantAgentId: "work",
-      agentsList: { defaultId: "main" },
-    });
-
-    expect(
-      handleChatSideResultGatewayEvent(state, {
-        kind: "btw",
-        runId: "btw-main-global",
-        sessionKey: "global",
-        agentId: "main",
-        question: "what changed?",
-        text: "This belongs to another selected agent.",
-        ts: 123,
-      }),
-    ).toBe(false);
-
-    expect(state.chatSideResult).toBeNull();
-    expect(state.chatSideResultTerminalRuns?.has("btw-main-global")).toBe(false);
-  });
-
-  it("ignores tracked BTW terminal events without touching the active run", () => {
-    const state = createState({
-      chatRunId: "main-run-1",
-      chatStream: "still streaming",
-      chatMessages: [{ role: "assistant", content: [{ type: "text", text: "existing" }] }],
-    });
-    state.chatSideResultTerminalRuns?.add("btw-run-2");
-
-    expect(
-      handleChatGatewayEvent(state, {
-        runId: "btw-run-2",
-        sessionKey: "main",
-        state: "final",
-      }),
-    ).toBe(null);
-
-    expect(state.chatSideResultTerminalRuns?.has("btw-run-2")).toBe(false);
-    expect(state.chatRunId).toBe("main-run-1");
-    expect(state.chatStream).toBe("still streaming");
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "existing" }] },
-    ]);
-    expect(state.lastError).toBeNull();
-  });
+const replyText = textMessage.bind(null, "assistant");
+const userText = textMessage.bind(null, "user");
+const toolCall = (toolCallId: string) => ({
+  role: "assistant",
+  toolCallId,
+  runId: "run-1",
+  content: [{ type: "toolcall", name: "shell", arguments: {} }],
 });
+const pendingSend = (sendRunId: string) => ({
+  id: "pending",
+  text: "Ask",
+  createdAt: 1,
+  sendRunId,
+  sendState: "sending" as const,
+});
+const steer = (text: string, key: string, timestamp: number) =>
+  userText(text, { idempotencyKey: `${key}:user`, steerTargetRunId: "run-1" }, timestamp);
 
-describe("handleChatEvent", () => {
-  it("returns null when payload is missing", () => {
+function createActiveStreamingState() {
+  return createState({ chatRunId: "run-user", chatStream: "Working...", chatStreamStartedAt: 123 });
+}
+
+describe("handleChatGatewayEvent", () => {
+  it("drops sessionless run-idless terminal events instead of materializing them", () => {
     const state = createState();
-    expect(handleChatEvent(state, undefined)).toBe(null);
-  });
-
-  it("returns null when sessionKey does not match and no active run is in flight", () => {
-    const state = createState({ sessionKey: "main" });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "other",
+    const before = state.chatMessages.length;
+    handleChatGatewayEvent(state, {
       state: "final",
-    };
-    expect(handleChatEvent(state, payload)).toBe(null);
+      message: replyText("leaked companion answer"),
+    } as ChatEventPayload);
+    expect(state.chatMessages.length).toBe(before);
+    expect(JSON.stringify(state.chatMessages)).not.toContain("leaked companion answer");
   });
 
-  it("caches final messages for a switched-away session", () => {
-    const visibleMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "main visible" }],
-    };
+  it("adopts startup status only for the queued local run before its ACK", () => {
     const state = createState({
-      sessionKey: "main",
-      chatMessages: [visibleMessage],
-      chatMessagesBySession: new Map(),
+      chatQueue: [pendingSend("run-1")],
     });
-    const payload: ChatEventPayload = {
+    receive(state, "status", { runId: "run-other", phase: "preparing_workspace" });
+    expect(state.chatRunId).toBeNull();
+    expect(state.chatRunStartup).toBeNull();
+    receive(state, "status", { phase: "preparing_workspace" });
+    expect(state.chatRunId).toBe("run-1");
+    expect(state.chatRunStartup).toEqual({
+      state: "status",
       runId: "run-1",
-      sessionKey: "other",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "other final" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe(null);
-    expect(state.chatMessages).toEqual([visibleMessage]);
-    expect(state.chatMessagesBySession?.get("agent:main:other")).toEqual([payload.message]);
+      phase: "preparing_workspace",
+    });
+    receive(state, "final", { message: { role: "assistant", content: "Done" } });
+    receive(state, "status", { phase: "preparing_workspace" });
+    expect(state.chatRunId).toBeNull();
+    expect(state.chatRunStartup).toBeNull();
   });
 
-  it.each([
-    {
-      name: "canonical default-session finals under the main alias",
-      activeSessionKey: "agent:main:other",
-      payloadSessionKey: "agent:main:main",
-      cacheKey: "agent:main:main",
-      withConfiguredDefaults: false,
-    },
-    {
-      name: "configured default-session finals under runtime aliases",
-      activeSessionKey: "agent:ops:other",
-      payloadSessionKey: "agent:ops:home",
-      cacheKey: "agent:ops:main",
-      withConfiguredDefaults: true,
-    },
-    {
-      name: "canonical non-main finals under the plain session key",
-      activeSessionKey: "main",
-      payloadSessionKey: "agent:main:project",
-      cacheKey: "agent:main:project",
-      withConfiguredDefaults: false,
-    },
-  ])(
-    "caches $name",
-    ({ activeSessionKey, payloadSessionKey, cacheKey, withConfiguredDefaults }) => {
-      const state = createState({ sessionKey: activeSessionKey, chatMessagesBySession: new Map() });
-      const payload: ChatEventPayload = {
-        runId: "run-1",
-        sessionKey: payloadSessionKey,
-        state: "final",
+  it("keeps preparation, model wait, and answer status monotonic through an empty replacement", () => {
+    const state = createState({ chatRunId: "run-1", chatStream: "" });
+    const label = () =>
+      chatStartupStatusLabel(activeChatRunStartupStatus(state.chatRunStartup), null);
+    receive(state, "status", { phase: "preparing_context", seq: 1 });
+    expect(label()).toBe("Preparing reply");
+    receive(state, "delta", {
+      runId: "run-other",
+      message: { role: "assistant", content: "Other" },
+    });
+    expect(label()).toBe("Preparing reply");
+    receive(state, "status", { phase: "starting_model", seq: 2 });
+    expect(label()).toBe("Waiting for a response");
+    receive(state, "status", { phase: "preparing_context", seq: 3 });
+    expect(label()).toBe("Waiting for a response");
+    receive(state, "delta", { message: { role: "assistant", content: "Hello" } });
+    expect(state.chatRunStartup).toEqual({
+      state: "status",
+      phase: "answer",
+      runId: "run-1",
+      seq: 2,
+    });
+    receive(state, "delta", { replace: true, message: { role: "assistant", content: "" } });
+    receive(state, "status", { phase: "preparing_context", seq: 4 });
+    expect(state.chatRunStartup).toMatchObject({ phase: "answer" });
+    expect(label()).toBeUndefined();
+    expect(state.chatRunId).toBe("run-1");
+  });
+
+  it.each(["background", "agent:main:main:thread:$ab"])(
+    "appends one projected background final across three panes (%s)",
+    (sessionKey) => {
+      const cache = new Map();
+      const states = ["one", "two", "three"].map((selectedSessionKey) =>
+        createState({ chatMessagesBySession: cache, sessionKey: selectedSessionKey }),
+      );
+      const payload: ChatEventPayload = chatEvent("final", {
+        sessionKey,
         message: {
-          role: "assistant",
-          content: [{ type: "text", text: "cached final" }],
+          ...replyText("complete delivery result"),
+          openclawDisplayContent: [{ type: "text", text: "background final" }],
         },
-      };
+      });
+      seedChatSnapshot(states[0]!, { sessionKey });
 
-      if (withConfiguredDefaults) {
-        (state as Record<string, unknown>).hello = {
-          snapshot: {
-            sessionDefaults: {
-              defaultAgentId: "ops",
-              mainKey: "home",
-            },
-          },
-        };
+      for (const state of states) {
+        handleChatGatewayEvent(state, payload);
       }
-
-      expect(handleChatEvent(state, payload)).toBe(null);
-      expect(state.chatMessagesBySession?.get(cacheKey)).toEqual([payload.message]);
-      expect(state.chatMessagesBySession?.size).toBe(1);
+      expect(readChatMessagesFromCache(cache, states[0]!, { sessionKey })).toEqual([
+        replyText("background final"),
+      ]);
     },
   );
 
-  it("caches inactive global finals under the payload agent only", () => {
-    const visibleMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "work visible" }],
-    };
+  it.each(["agent:main:main:thread:$Ab", "agent:main:unrelated"])(
+    "keeps a foreign opaque Matrix final out of a cached transcript (selected=%s)",
+    (sessionKey) => {
+      const target = { sessionKey: "agent:main:main:thread:$Ab" };
+      const original = replyText("Original thread reply", { id: "original", seq: 1 });
+      const state = createState({ sessionKey, chatMessagesBySession: new Map() });
+      const cache = state.chatMessagesBySession!;
+      cacheChatSessionSnapshot(cache, state, target, {
+        messages: [original],
+        pagination: { hasMore: false, completeSnapshot: true },
+        sessionId: "original-session",
+      });
+
+      receive(state, "final", {
+        sessionKey: "agent:main:main:thread:$ab",
+        runId: "foreign-run",
+        message: replyText("Foreign thread reply", { id: "foreign", seq: 2 }),
+      });
+
+      const cached = readChatSessionSnapshot(cache, state, target);
+      expect(cached?.messages).toEqual([original]);
+      expect(cached?.sessionId).toBe("original-session");
+      const restored = createState({ sessionKey: target.sessionKey });
+      applyChatCacheSnapshot(restored, cached!);
+      expect(restored.chatMessages).toEqual([original]);
+      expect(restored.currentSessionId).toBe("original-session");
+    },
+  );
+
+  it("appends inactive global finals under the payload agent only", () => {
+    const visibleMessage = replyText("work visible");
     const state = createState({
       sessionKey: "global",
       assistantAgentId: "work",
@@ -345,3355 +755,1115 @@ describe("handleChatEvent", () => {
       chatMessages: [visibleMessage],
       chatMessagesBySession: new Map(),
     });
-    const payload: ChatEventPayload = {
+    const payload: ChatEventPayload = chatEvent("final", {
       runId: "run-main-global",
       sessionKey: "global",
       agentId: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "main final" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe(null);
+      message: replyText("main final"),
+    });
+    seedChatSnapshot(state, { sessionKey: "global", agentId: "main" });
+    handleChatGatewayEvent(state, payload);
     expect(state.chatMessages).toEqual([visibleMessage]);
-    expect(state.chatMessagesBySession?.get("agent:main:main")).toEqual([payload.message]);
+    expect(
+      readChatMessagesFromCache(state.chatMessagesBySession ?? new Map(), state, {
+        sessionKey: "global",
+        agentId: "main",
+      }),
+    ).toEqual([payload.message]);
     expect(state.chatMessagesBySession?.has("agent:work:main")).toBe(false);
   });
 
-  it("does not arm stale active-row suppression for an unowned selected-session final", () => {
-    const state = createState({ sessionKey: "main" }) as ChatState & {
-      lastLocalTerminalReconcile?: unknown;
-    };
-    const payload: ChatEventPayload = {
-      runId: "observed-run",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Observed reply" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.lastLocalTerminalReconcile).toBeUndefined();
-  });
-
-  it("ignores selected-agent global events for another agent", () => {
-    const state = createState({
-      sessionKey: "global",
-      assistantAgentId: "work",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-main-global",
-      sessionKey: "global",
-      agentId: "main",
-      state: "final",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe(null);
-    expect(state.chatRunId).toBeNull();
-  });
-
-  it("ignores canonical global events for another selected agent main alias", () => {
-    const state = createState({
-      sessionKey: "agent:work:main",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-main-global",
-      sessionKey: "global",
-      agentId: "main",
-      state: "final",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe(null);
-    expect(state.chatRunId).toBeNull();
-  });
-
-  it("treats unscoped global events as default-agent events only", () => {
-    const state = createState({
-      sessionKey: "global",
-      assistantAgentId: "work",
-      agentsList: { defaultId: "main" },
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-default-global",
-      sessionKey: "global",
-      state: "final",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe(null);
-    expect(state.chatRunId).toBeNull();
-  });
-
-  it("adopts canonical global deltas for the selected agent main alias", () => {
-    const state = createState({
-      sessionKey: "agent:work:main",
-      chatRunId: null,
-      chatStream: null,
-      chatStreamStartedAt: null,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-work-global",
-      sessionKey: "global",
-      agentId: "work",
-      state: "delta",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Work reply" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatRunId).toBe("run-work-global");
-    expect(state.chatStream).toBe("Work reply");
-    expect(state.chatStreamStartedAt).toEqual(expect.any(Number));
-  });
-
-  it("accepts delta events for the active run when gateway emits a canonical session key", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: null,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "agent:main:main",
-      state: "delta",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Live reply" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Live reply");
-    expect(state.chatRunId).toBe("run-1");
-  });
-
-  it("appends gateway deltaText when the cumulative snapshot matches the current prefix", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Live",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "delta",
-      deltaText: " reply",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Live reply" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Live reply");
-  });
-
-  it("uses the cumulative snapshot when the first observed delta joins mid-stream", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: null,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "delta",
-      deltaText: " reply",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Live reply" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Live reply");
-  });
-
-  it("appends gateway deltaText when no full message snapshot is present", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Live",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "delta",
-      deltaText: " reply",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Live reply");
-  });
-
-  it("uses the cumulative snapshot when a missed delta would make append stale", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Hello",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "delta",
-      deltaText: "!",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Hello world!" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Hello world!");
-  });
-
-  it("uses the cumulative snapshot when a same-length missed replacement changes the prefix", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "AB",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "delta",
-      deltaText: "E",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "CDE" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("CDE");
-  });
-
-  it("replaces the stream when gateway deltaText marks a replacement", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Alpha beta",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "delta",
-      deltaText: "Alpha",
+  it.each([
+    ["empty snapshot", "Draft", ""],
+    ["prepared literal marker", "The token is ", "NO_REPLY"],
+  ])("replaces the stream with a %s", (_name, previous, snapshot) => {
+    const state = createState({ chatRunId: "run-1", chatStream: previous });
+    receive(state, "delta", {
+      deltaText: "",
+      message: replyText(snapshot),
       replace: true,
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "ignored snapshot" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Alpha");
-  });
-
-  it("adopts the run id for selected-session live deltas observed from another channel", () => {
-    const state = createState({
-      sessionKey: "agent:main:feishu:direct:peer-1",
-      chatRunId: null,
-      chatStream: null,
-      chatStreamStartedAt: null,
     });
-    const payload: ChatEventPayload = {
-      runId: "run-feishu-1",
-      sessionKey: "agent:main:feishu:direct:peer-1",
-      state: "delta",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Observed reply" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatRunId).toBe("run-feishu-1");
-    expect(state.chatStream).toBe("Observed reply");
-    expect(state.chatStreamStartedAt).toEqual(expect.any(Number));
+    expect(state.chatStream).toBe(snapshot);
   });
 
-  it("adopts the run id when the selected main alias receives canonical live deltas", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: null,
-      chatStream: null,
-      chatStreamStartedAt: null,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-canonical-main",
-      sessionKey: "agent:main:main",
-      state: "delta",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Canonical reply" }],
-      },
+  it("keeps a delivered legacy text-only assistant visible exactly once across stale history", async () => {
+    const final = {
+      text: "Delivered answer",
+      timestamp: 42,
+      __openclaw: { id: "legacy-final", seq: 2 },
     };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatRunId).toBe("run-canonical-main");
-    expect(state.chatStream).toBe("Canonical reply");
-    expect(state.chatStreamStartedAt).toEqual(expect.any(Number));
-  });
-
-  it("accepts final events for the active run when gateway emits a canonical session key", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Live reply",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "agent:main:main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Live reply" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toEqual([payload.message]);
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamStartedAt).toBe(null);
-  });
-
-  it("does not duplicate streamed text when final payload has no role", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Live reply",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        text: "Live reply",
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toEqual([payload.message]);
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamStartedAt).toBe(null);
-  });
-
-  it("clears keyed commentary with the final answer by default", () => {
-    const user = { role: "user", content: [{ type: "text", text: "Ask" }], timestamp: 1 };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
+    const user = userText("Ask", { id: "persisted-user", seq: 1 });
+    const request = vi.fn().mockResolvedValue({ messages: [user] });
+    const state = createHistoryState(request, {
       chatMessages: [user],
-      chatStream: null,
-      chatStreamStartedAt: null,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
+      chatRunId: "delivered-run",
+    });
+    receive(state, "final", { runId: "delivered-run", message: final });
+    const normalizedFinal = {
+      ...final,
+      role: "assistant",
+      content: [{ type: "text", text: final.text }],
     };
-    state.chatStreamSegments = [{ text: "Looking into it.", ts: 2, itemId: "preamble-1" }];
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Final answer." }],
-        timestamp: 5,
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toHaveLength(2);
-    expectTextChatMessage(state.chatMessages[0], "user", "Ask");
-    expectTextChatMessage(state.chatMessages[1], "assistant", "Final answer.");
-    expect(state.chatStreamSegments).toEqual([]);
+    expect(state.chatMessages).toEqual([user, normalizedFinal]);
+    receive(state, "final", { runId: "delivered-run", message: final });
+    expect(state.chatMessages).toEqual([user, normalizedFinal]);
+    await loadChatHistory(state);
+    expect(state.chatMessages).toEqual([user, normalizedFinal]);
+    await loadChatHistory(state);
+    expect(state.chatMessages).toEqual([user, normalizedFinal]);
   });
 
-  it("persists keyed commentary alongside the final answer when chatPersistCommentary is true", () => {
-    const user = { role: "user", content: [{ type: "text", text: "Ask" }], timestamp: 1 };
+  it("settles an active run when its terminal reply was already accepted", () => {
+    const runId = "run-1";
+    const final = replyText("Delivered answer");
+    const state = runningSession("Delivered answer", {
+      sessionKey: "main",
+      chatRunId: runId,
+      chatStreamStartedAt: 123,
+      chatRunStartup: { state: "activity", runId },
+    });
+    state.chatStreamSegments = [{ text: "Retained commentary", ts: 122, toolCallId: "call-1" }];
+    state.knownAgentRunIds = new Set([runId]);
+    const scope = seedTerminal(state, "completed", { message: final });
+    publishChatSessionProjectionMessages(state, [final], { scope });
+    receive(state, "final", { runId, message: final });
+    expect(state.chatMessages).toEqual([final]);
+    expect(state.chatRunId).toBeNull();
+    expect(state.chatStream).toBeNull();
+    expect(state.chatStreamSegments).toEqual([]);
+    expect(state.chatRunStartup).toBeNull();
+    expect(state.knownAgentRunIds.has(runId)).toBe(false);
+    expect(state.sessionsResult.sessions[0]).toMatchObject({
+      status: "done",
+      hasActiveRun: false,
+      activeRunIds: [],
+    });
+    expect(state.lastLocalTerminalReconcile).toMatchObject({
+      runId,
+      sessionKey: "main",
+      phase: "done",
+      sessionStatus: "done",
+    });
+  });
+
+  it("preserves one durable keyed commentary row when a steered run finishes", () => {
     const state = createState({
-      sessionKey: "main",
       chatRunId: "run-1",
-      chatMessages: [user],
-      chatStream: null,
-      chatStreamStartedAt: null,
-      settings: { chatPersistCommentary: true },
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    state.chatStreamSegments = [{ text: "Looking into it.", ts: 2, itemId: "preamble-1" }];
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Final answer." }],
-        timestamp: 5,
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toHaveLength(3);
-    expectTextChatMessage(state.chatMessages[0], "user", "Ask");
-    expectTextChatMessage(state.chatMessages[1], "assistant", "Looking into it.");
-    expectTextChatMessage(state.chatMessages[2], "assistant", "Final answer.");
-    expect(state.chatStreamSegments).toEqual([]);
-  });
-
-  it("reconciles cached run and indicator state on terminal events", () => {
-    vi.useFakeTimers();
-    try {
-      const state = createState({
-        sessionKey: "main",
-        chatRunId: "run-1",
-        chatStream: "Live reply",
-        chatStreamStartedAt: 100,
-      }) as ChatState & {
-        chatRunStatus?: unknown;
-        compactionStatus?: unknown;
-        compactionClearTimer?: ReturnType<typeof setTimeout> | null;
-        fallbackStatus?: unknown;
-        fallbackClearTimer?: ReturnType<typeof setTimeout> | null;
-        sessionsResult?: {
-          ts: number;
-          path: string;
-          count: number;
-          defaults: Record<string, unknown>;
-          sessions: Array<Record<string, unknown>>;
-        };
-      };
-      state.compactionStatus = {
-        phase: "active",
-        runId: "run-1",
-        startedAt: 100,
-        completedAt: null,
-      };
-      state.compactionClearTimer = setTimeout(() => undefined, 1_000);
-      state.fallbackStatus = {
-        selected: "openai/gpt-5.5",
-        active: "anthropic/claude-sonnet-4-6",
-        attempts: [],
-        occurredAt: 100,
-      };
-      state.fallbackClearTimer = setTimeout(() => undefined, 1_000);
-      state.sessionsResult = {
-        ts: 0,
-        path: "",
-        count: 1,
-        defaults: {},
-        sessions: [
-          {
-            key: "main",
-            kind: "direct",
-            updatedAt: 1,
-            hasActiveRun: true,
-            status: "running",
-            startedAt: 100,
-          },
-        ],
-      };
-      const payload: ChatEventPayload = {
-        runId: "run-1",
-        sessionKey: "main",
-        state: "final",
-        message: {
+      chatMessages: [
+        textMessage("user", "Ask", { idempotencyKey: "run-1:user" }, 1),
+        {
           role: "assistant",
-          content: [{ type: "text", text: "Live reply" }],
+          content: [{ type: "text", text: "Looking into it." }],
+          timestamp: 2,
+          openclawStreamFallback: {
+            itemId: "preamble-1",
+            runId: "run-1",
+            replacementText: "Looking into it.",
+            source: "segment",
+          },
         },
-      };
+        steer("Focus on deployment", "steer-send-1", 3),
+      ],
+    });
+    state.chatStreamSegments = [
+      {
+        text: "Looking into it.",
+        ts: 2,
+        itemId: "preamble-1",
+        runId: "run-1",
+      },
+    ];
+    receive(state, "final", {
+      message: textMessage("assistant", "Final answer.", undefined, 5),
+    });
+    expectTranscript(
+      state,
+      ["user", "Ask"],
+      ["assistant", "Looking into it."],
+      ["user", "Focus on deployment"],
+      ["assistant", "Final answer."],
+    );
+  });
 
-      expect(handleChatEvent(state, payload)).toBe("final");
+  it("keeps a finishing reply above a correction still awaiting delivery", () => {
+    const correction = steer("Change", "change", 3);
+    const state = createState({
+      chatRunId: "run-1",
+      chatStream: "Draft",
+      chatStreamStartedAt: 2,
+      chatMessages: [
+        userText("Ask", { idempotencyKey: "run-1:user" }, 1),
+        {
+          ...correction,
+          __openclaw: { ...correction["__openclaw"], kind: "pending-send", state: "sending" },
+        },
+      ],
+    });
+    receive(state, "final", { message: replyText("Draft complete", undefined, 4) });
+    expect(renderedMessageTexts(state, "terminal-before-steer")).toEqual([
+      "Ask",
+      "Draft complete",
+      "Change",
+    ]);
+  });
 
-      expect(state.chatRunId).toBeNull();
-      expect(state.chatStream).toBeNull();
-      expect(state.chatStreamStartedAt).toBeNull();
-      expect(state.compactionStatus).toBeNull();
-      expect(state.compactionClearTimer).toBeNull();
-      expect(state.fallbackStatus).toBeNull();
-      expect(state.fallbackClearTimer).toBeNull();
+  it("keeps the complete terminal reply after an accepted steer when no later delta arrived", () => {
+    const state = createState({
+      chatRunId: "run-1",
+      chatStream: "Before steer.",
+      chatStreamStartedAt: 2,
+      chatMessages: [
+        userText("Ask", { idempotencyKey: "run-1:user" }, 1),
+        steer("Steer", "steer-1", 3),
+      ],
+    });
+    receive(state, "final", {
+      message: replyText("Before steer. Final unseen suffix.", undefined, 4),
+    });
+    expectTranscript(
+      state,
+      ["user", "Ask"],
+      ["user", "Steer"],
+      ["assistant", "Before steer. Final unseen suffix."],
+    );
+    expect(renderedMessageTexts(state, "terminal-after-steer")).toEqual([
+      "Ask",
+      "Steer",
+      "Before steer. Final unseen suffix.",
+    ]);
+  });
+
+  it("clears keyed commentary when chatPersistCommentary is false", () => {
+    const user = userText("Ask", undefined, 1);
+    const state = createState({
+      chatRunId: "run-1",
+      chatMessages: [user],
+      settings: { chatPersistCommentary: false },
+    });
+    state.chatStreamSegments = [{ text: "Looking into it.", ts: 2, itemId: "preamble-1" }];
+    receive(state, "final", { message: replyText("Final answer.", undefined, 5) });
+    expectTranscript(state, ["user", "Ask"], ["assistant", "Final answer."]);
+    expect(state.chatStreamSegments).toEqual([]);
+  });
+
+  it.each([
+    [
+      "restart interruption",
+      { state: "aborted", stopReason: "restart" },
+      "aborted",
+      "interrupted",
+      null,
+    ],
+    ["ordinary Stop", { state: "aborted" }, "aborted", "killed", null],
+    [
+      "provider timeout",
+      { state: "error", errorKind: "timeout", errorMessage: "agent provider timeout" },
+      "timeout",
+      "timeout",
+      "agent provider timeout",
+    ],
+  ] as const)(
+    "projects the canonical %s status onto the selected session",
+    (_name, event, projectionStatus, sessionStatus, errorSummary) => {
+      const state = runningSession("Partial assistant reply");
+      const staleSessionsResult = state.sessionsResult;
+
+      handleChatGatewayEvent(state, {
+        runId: "run-1",
+        sessionKey: "main",
+        ...event,
+      });
+
+      expect(getChatSessionProjection(state, { sessionKey: "main" }).runs["run-1"]?.status).toBe(
+        projectionStatus,
+      );
+      expect(state.sessionsResult.sessions[0]).toMatchObject({
+        activeRunIds: [],
+        hasActiveRun: false,
+        status: sessionStatus,
+      });
+      expect(state.sessionsResult.sessions[0]?.lastRunError ?? null).toBe(errorSummary);
+      expect(state.lastLocalTerminalReconcile?.sessionStatus).toBe(sessionStatus);
       expect(state.chatRunStatus).toMatchObject({
-        phase: "done",
+        phase: "interrupted",
         runId: "run-1",
         sessionKey: "main",
       });
+      expect(state.chatRunError?.summary ?? null).toBe(errorSummary);
+      expect(state).toMatchObject({ chatRunId: null, chatStream: null, chatStreamStartedAt: null });
+
+      state.sessionsResult = staleSessionsResult;
+      expect(reconcileChatRunAfterSessionStatePublication(state)).toBe(true);
       expect(state.sessionsResult.sessions[0]).toMatchObject({
         hasActiveRun: false,
-        status: "done",
+        status: sessionStatus,
       });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+      expect(state.sessionsResult.sessions[0]?.lastRunError ?? null).toBe(errorSummary);
+    },
+  );
 
-  it("still drops events when neither session key nor active run id matches", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Working...",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-2",
-      sessionKey: "agent:main:main",
-      state: "delta",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Wrong run" }],
-      },
+  it("reconciles cached run and indicator state on terminal events", () => {
+    const state = runningSession("Live reply");
+    state.compactionStatus = {
+      phase: "active",
+      runId: "run-1",
+      startedAt: 100,
+      completedAt: null,
     };
-
-    expect(handleChatEvent(state, payload)).toBe(null);
-    expect(state.chatRunId).toBe("run-1");
-    expect(state.chatStream).toBe("Working...");
-    expect(state.chatMessages).toStrictEqual([]);
-  });
-
-  it("returns null for delta from another run", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-user",
-      chatStream: "Hello",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-announce",
-      sessionKey: "main",
-      state: "delta",
-      message: { role: "assistant", content: [{ type: "text", text: "Done" }] },
+    state.compactionClearTimer = setTimeout(() => undefined, 1_000);
+    state.fallbackStatus = {
+      selected: "openai/gpt-5.5",
+      active: "anthropic/claude-sonnet-4-6",
+      attempts: [],
+      occurredAt: 100,
     };
-    expect(handleChatEvent(state, payload)).toBe(null);
-    expect(state.chatRunId).toBe("run-user");
-    expect(state.chatStream).toBe("Hello");
-  });
-
-  it("ignores NO_REPLY delta updates", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Hello",
+    state.fallbackClearTimer = setTimeout(() => undefined, 1_000);
+    receive(state, "final", {
+      stopReason: "completed",
+      yielded: true,
+      message: replyText("Live reply"),
     });
-    const payload: ChatEventPayload = {
+
+    expectSettled(state);
+    expect(state.compactionStatus).toBeNull();
+    expect(state.compactionClearTimer).toBeNull();
+    expect(state.fallbackStatus).toBeNull();
+    expect(state.fallbackClearTimer).toBeNull();
+    expect(state.chatRunStatus).toMatchObject({
+      phase: "done",
       runId: "run-1",
       sessionKey: "main",
-      state: "delta",
-      message: { role: "assistant", content: [{ type: "text", text: "NO_REPLY" }] },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Hello");
+    });
+    expect(state.sessionsResult.sessions[0]).toMatchObject({
+      hasActiveRun: false,
+      status: "done",
+    });
   });
 
-  it("appends final payload from another run without clearing active stream", () => {
-    const state = createState({
-      sessionKey: "main",
+  it("does not publish Done while a yielded turn has registered continuation work", () => {
+    const state = runningSession("Restarting now");
+    receive(state, "final", {
+      stopReason: "end_turn",
+      yielded: true,
+      message: replyText("The gateway will restart; I will resume verification afterward."),
+    });
+    expect(state.chatRunId).toBeNull();
+    expect(state.chatStream).toBeNull();
+    expect(state.chatRunStatus).toBeNull();
+    expect(state.sessionsResult.sessions[0]).toMatchObject({
+      hasActiveRun: false,
+      activeRunIds: [],
+      status: "running",
+    });
+  });
+
+  it.each([
+    { name: "another run", runId: "run-announce", message: replyText("Sub-agent findings") },
+    { name: "unowned", runId: undefined, message: undefined },
+  ])("keeps the active stream for $name finals", ({ runId, message }) => {
+    const state = createActiveStreamingState();
+    receive(state, "final", { runId, message });
+    expect(state).toMatchObject({
       chatRunId: "run-user",
       chatStream: "Working...",
       chatStreamStartedAt: 123,
     });
-    const payload: ChatEventPayload = {
-      runId: "run-announce",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Sub-agent findings" }],
-      },
-    };
-    expect(handleChatEvent(state, payload)).toBe(null);
-    expect(state.chatRunId).toBe("run-user");
-    expect(state.chatStream).toBe("Working...");
-    expect(state.chatStreamStartedAt).toBe(123);
-    expect(state.chatMessages).toHaveLength(1);
-    expect(state.chatMessages[0]).toEqual(payload.message);
+    expect(state.chatMessages).toEqual(message ? [message] : []);
   });
 
-  it("drops NO_REPLY final payload from another run without clearing active stream", () => {
-    const state = createActiveStreamingState();
-    const payload = createOtherRunNoReplyFinalPayload();
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatRunId).toBe("run-user");
-    expect(state.chatStream).toBe("Working...");
-    expect(state.chatStreamStartedAt).toBe(123);
-    expect(state.chatMessages).toStrictEqual([]);
+  it("preserves a split stream when the terminal message only overlaps its prefix", () => {
+    const terminal = replyText("First thought. Configure provider auth.", undefined, 101);
+    const state = createState({
+      chatRunId: "run-1",
+      chatStream: "After tool.",
+      chatStreamStartedAt: 100,
+      chatStreamSegments: [{ text: "First thought.", ts: 90, toolCallId: "call-1" }],
+    });
+    receive(state, "error", { errorMessage: "gateway disconnected", message: terminal });
+    expect(state.chatRunId).toBeNull();
+    expect(state.chatStream).toBeNull();
+    expectAssistant(
+      state,
+      "First thought.",
+      "After tool.",
+      "First thought. Configure provider auth.",
+    );
+    expect(state.chatMessages[2]).toEqual(terminal);
+    expect(state.chatRunError).toEqual({ summary: "gateway disconnected", runId: "run-1" });
   });
 
-  it("drops HEARTBEAT_OK final payload from another run without clearing active stream", () => {
-    const state = createActiveStreamingState();
-    const payload = createOtherRunSilentFinalPayload("HEARTBEAT_OK");
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatRunId).toBe("run-user");
-    expect(state.chatStream).toBe("Working...");
-    expect(state.chatStreamStartedAt).toBe(123);
-    expect(state.chatMessages).toStrictEqual([]);
-  });
-
-  it.each(["no_reply", "ANNOUNCE_SKIP", "REPLY_SKIP"])(
-    "keeps plain-text %s final payload from another run without clearing active stream",
-    (text) => {
-      const state = createActiveStreamingState();
-      const payload = createOtherRunSilentFinalPayload(text);
-
-      expect(handleChatEvent(state, payload)).toBe(null);
-      expect(state.chatRunId).toBe("run-user");
-      expect(state.chatStream).toBe("Working...");
-      expect(state.chatStreamStartedAt).toBe(123);
-      expect(state.chatMessages).toEqual([payload.message]);
+  it.each([
+    [
+      "openai",
+      429,
+      "subscription_sharing_workplace_individual_usage_limit_exceeded",
+      "chatgpt_business_usage_limit",
+    ],
+    ["openai", 429, "subscription_sharing_usage_limit_exceeded", "chatgpt_consumer_usage_limit"],
+    ["openai", 429, "rate_limit_exceeded", undefined],
+    ["openai", 403, "subscription_sharing_workplace_individual_usage_limit_exceeded", undefined],
+    ["other", 429, "subscription_sharing_workplace_individual_usage_limit_exceeded", undefined],
+  ])(
+    "classifies ChatGPT sharing limits only from provider facts (%s, %s, %s)",
+    (provider, httpStatus, providerErrorCode, kind) => {
+      const state = createState({ chatRunId: "run-1" });
+      receive(state, "error", {
+        errorMessage: "Usage limit reached",
+        errorDetail: { provider, httpStatus, providerErrorCode },
+      });
+      expect(state.chatRunError?.kind).toBe(kind);
+      expect(state.chatRunError?.runId).toBe("run-1");
     },
   );
 
-  it("ignores HEARTBEAT_OK delta updates", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Previous visible text",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "delta",
-      message: { role: "assistant", content: [{ type: "text", text: "HEARTBEAT_OK" }] },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Previous visible text");
-  });
-
-  it("replaces the stream when a delta snapshot gets shorter", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Alpha beta",
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "delta",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Alpha" }],
-      },
-    };
-    expect(handleChatEvent(state, payload)).toBe("delta");
-    expect(state.chatStream).toBe("Alpha");
-  });
-
-  it("returns final for another run when payload has no message", () => {
-    const state = createActiveStreamingState();
-    const payload: ChatEventPayload = {
-      runId: "run-announce",
-      sessionKey: "main",
-      state: "final",
-    };
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatRunId).toBe("run-user");
-    expect(state.chatMessages).toStrictEqual([]);
-  });
-
-  it("keeps active stream for unowned final payloads", () => {
-    const state = createActiveStreamingState();
-    const payload: ChatEventPayload = {
-      sessionKey: "main",
-      state: "final",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatRunId).toBe("run-user");
-    expect(state.chatStream).toBe("Working...");
-    expect(state.chatStreamStartedAt).toBe(123);
-    expect(state.chatMessages).toStrictEqual([]);
-  });
-
-  it("keeps active stream while appending unowned assistant finals", () => {
-    const state = createActiveStreamingState();
-    const payload: ChatEventPayload = {
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Injected note" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe(null);
-    expect(state.chatRunId).toBe("run-user");
-    expect(state.chatStream).toBe("Working...");
-    expect(state.chatStreamStartedAt).toBe(123);
-    expect(state.chatMessages).toEqual([payload.message]);
-  });
-
-  it.each(["aborted", "error"] as const)(
-    "keeps active stream for unowned %s payloads",
-    (terminalState) => {
-      const state = createActiveStreamingState();
-      const payload: ChatEventPayload = {
-        sessionKey: "main",
-        state: terminalState,
-      };
-
-      expect(handleChatEvent(state, payload)).toBe(null);
-      expect(state.chatRunId).toBe("run-user");
-      expect(state.chatStream).toBe("Working...");
-      expect(state.chatStreamStartedAt).toBe(123);
-      expect(state.chatMessages).toStrictEqual([]);
-    },
-  );
-
-  it("persists streamed text when final event carries no message", () => {
-    const existingMessage = {
-      role: "user",
-      content: [{ type: "text", text: "Hi" }],
-      timestamp: 1,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Here is my reply",
-      chatStreamStartedAt: 100,
-      chatMessages: [existingMessage],
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-    };
-    const assignments = trackChatMessagesAssignments(state);
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(assignments).toMatchObject([{ chatRunId: "run-1", chatStream: "Here is my reply" }]);
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamStartedAt).toBe(null);
-    expect(state.chatMessages).toHaveLength(2);
-    expect(state.chatMessages[0]).toEqual(existingMessage);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "Here is my reply");
-  });
-
-  it("does not persist empty or whitespace-only stream on final", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "   ",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-    };
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatMessages).toStrictEqual([]);
-  });
-
-  it("does not persist null stream on final with no message", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: null,
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-    };
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toStrictEqual([]);
-  });
-
-  it("prefers final payload message over streamed text", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Streamed partial",
-      chatStreamStartedAt: 100,
-    });
-    const finalMsg = {
-      role: "assistant",
-      content: [{ type: "text", text: "Complete reply" }],
-      timestamp: 101,
-    };
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-      message: finalMsg,
-    };
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toEqual([finalMsg]);
-    expect(state.chatStream).toBe(null);
-  });
-
-  it("keeps repeated assistant final text from a later turn", () => {
-    const firstUser = {
-      role: "user",
-      content: [{ type: "text", text: "first" }],
-      timestamp: 1,
-    };
-    const firstAssistant = {
-      role: "assistant",
-      content: [{ type: "text", text: "OK" }],
-      timestamp: 2,
-    };
-    const secondUser = {
-      role: "user",
-      content: [{ type: "text", text: "second" }],
-      timestamp: 3,
-    };
-    const secondAssistant = {
-      role: "assistant",
-      content: [{ type: "text", text: "OK" }],
-      timestamp: 4,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-2",
-      chatMessages: [firstUser, firstAssistant, secondUser],
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-2",
-      sessionKey: "main",
-      state: "final",
-      message: secondAssistant,
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toEqual([firstUser, firstAssistant, secondUser, secondAssistant]);
-  });
-
-  it("keeps repeated assistant final text within the same turn", () => {
-    const user = {
-      role: "user",
-      content: [{ type: "text", text: "repeat" }],
-      timestamp: 1,
-    };
-    const firstAssistant = {
-      role: "assistant",
-      content: [{ type: "text", text: "OK" }],
-      timestamp: 2,
-    };
-    const secondAssistant = {
-      role: "assistant",
-      content: [
-        { type: "text", text: "OK" },
-        { type: "canvas", url: "/__openclaw__/canvas/documents/repeat/index.html" },
-      ],
-      timestamp: 3,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatMessages: [user, firstAssistant],
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-      message: secondAssistant,
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toEqual([user, firstAssistant, secondAssistant]);
-  });
-
-  it("appends final payload message from own run before clearing stream state", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Reply",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Reply" }],
-        timestamp: 101,
-      },
-    };
-    const assignments = trackChatMessagesAssignments(state);
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(assignments).toMatchObject([{ chatRunId: "run-1", chatStream: "Reply" }]);
-    expect(state.chatMessages).toEqual([payload.message]);
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamStartedAt).toBe(null);
-  });
-
-  it("keeps pre-final stream segments when final payload is renderable", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: null,
-      chatStreamStartedAt: null,
-    }) as ChatState & { chatStreamSegments: Array<{ text: string; ts: number }> };
-    state.chatStreamSegments = [{ text: "before tool", ts: 1 }];
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "source reply final" }],
-        timestamp: 101,
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toHaveLength(2);
-    expectTextChatMessage(state.chatMessages[0], "assistant", "before tool");
-    expect(state.chatMessages[1]).toEqual(payload.message);
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamSegments).toEqual([]);
-  });
-
-  it("processes aborted from own run and keeps partial assistant message", () => {
-    const existingMessage = {
-      role: "user",
-      content: [{ type: "text", text: "Hi" }],
-      timestamp: 1,
-    };
-    const partialMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "Partial reply" }],
-      timestamp: 2,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Partial reply",
-      chatStreamStartedAt: 100,
-      chatMessages: [existingMessage],
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "aborted",
-      message: partialMessage,
-    };
-    const assignments = trackChatMessagesAssignments(state);
-
-    expect(handleChatEvent(state, payload)).toBe("aborted");
-    expect(assignments.at(-1)).toMatchObject({
-      chatRunId: "run-1",
-      chatStream: "Partial reply",
-    });
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamStartedAt).toBe(null);
-    expect(state.chatMessages).toEqual([existingMessage, partialMessage]);
-  });
-
-  it("falls back to streamed partial when aborted payload message is invalid", () => {
-    const existingMessage = {
-      role: "user",
-      content: [{ type: "text", text: "Hi" }],
-      timestamp: 1,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Partial reply",
-      chatStreamStartedAt: 100,
-      chatMessages: [existingMessage],
-    });
-    const payload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "aborted",
-      message: "not-an-assistant-message",
-    } as unknown as ChatEventPayload;
-
-    expect(handleChatEvent(state, payload)).toBe("aborted");
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamStartedAt).toBe(null);
-    expect(state.chatMessages).toHaveLength(2);
-    expect(state.chatMessages[0]).toEqual(existingMessage);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "Partial reply");
-  });
-
-  it("falls back to streamed partial when aborted payload has non-assistant role", () => {
-    const existingMessage = {
-      role: "user",
-      content: [{ type: "text", text: "Hi" }],
-      timestamp: 1,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Partial reply",
-      chatStreamStartedAt: 100,
-      chatMessages: [existingMessage],
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "aborted",
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "unexpected" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("aborted");
-    expect(state.chatMessages).toHaveLength(2);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "Partial reply");
-  });
-
-  it("processes aborted from own run without message and empty stream", () => {
-    const existingMessage = {
-      role: "user",
-      content: [{ type: "text", text: "Hi" }],
-      timestamp: 1,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "",
-      chatStreamStartedAt: 100,
-      chatMessages: [existingMessage],
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "aborted",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("aborted");
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamStartedAt).toBe(null);
-    expect(state.chatMessages).toEqual([existingMessage]);
-  });
-
-  it("appends visible assistant text for error events with an error message", () => {
-    const existingMessage = {
-      role: "user",
-      content: [{ type: "text", text: "Ping" }],
-      timestamp: 1,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatMessages: [existingMessage],
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: 'No API key found for provider "openai".',
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatMessages).toHaveLength(2);
-    expectTextChatMessage(
-      state.chatMessages[1],
-      "assistant",
-      'Error: No API key found for provider "openai".',
-    );
-    expect(state.lastError).toBe('No API key found for provider "openai".');
-  });
-
-  it("keeps streamed assistant text visible when an error ends the run", () => {
-    const existingMessage = {
-      role: "user",
-      content: [{ type: "text", text: "Ping" }],
-      timestamp: 1,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatMessages: [existingMessage],
-      chatStream: "Partial answer before gateway error.",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: "gateway disconnected",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-    expect(state.chatStreamStartedAt).toBe(null);
-    expect(state.chatMessages).toHaveLength(3);
-    expect(state.chatMessages[0]).toEqual(existingMessage);
-    expectTextChatMessage(
-      state.chatMessages[1],
-      "assistant",
-      "Partial answer before gateway error.",
-    );
-    expectTextChatMessage(state.chatMessages[2], "assistant", "Error: gateway disconnected");
-    expect(state.lastError).toBe("gateway disconnected");
-  });
-
-  it("does not duplicate streamed text when the error payload already carries it", () => {
-    const message = {
-      role: "assistant",
-      content: [{ type: "text", text: "Partial answer before gateway error." }],
-      timestamp: 101,
-      metadata: { source: "gateway" },
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Partial answer before gateway error.",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: "gateway disconnected",
-      message,
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatMessages).toEqual([message]);
-  });
-
-  it("does not keep partial stream when the error payload contains the fuller text", () => {
-    const message = {
-      role: "assistant",
-      content: [{ type: "text", text: "Partial answer before gateway error. Final detail." }],
-      timestamp: 101,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "Partial answer before gateway error.",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: "gateway disconnected",
-      message,
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatMessages).toEqual([message]);
-  });
-
-  it("keeps stream segments visible when an error ends after a tool event", () => {
-    const existingMessage = {
-      role: "user",
-      content: [{ type: "text", text: "Ping" }],
-      timestamp: 1,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatMessages: [existingMessage],
-      chatStream: null,
-      chatStreamStartedAt: null,
-    }) as ChatState & { chatStreamSegments: Array<{ text: string; ts: number }> };
-    state.chatStreamSegments = [{ text: "Visible text before tool.", ts: 100 }];
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: "gateway disconnected",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatMessages).toHaveLength(3);
-    expect(state.chatMessages[0]).toEqual(existingMessage);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "Visible text before tool.");
-    expectTextChatMessage(state.chatMessages[2], "assistant", "Error: gateway disconnected");
-  });
-
-  it("does not treat substring matches as stream replacement", () => {
-    const message = {
-      role: "assistant",
-      content: [{ type: "text", text: "Error: provider said NOT OK yet." }],
-      timestamp: 101,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "OK",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: "provider said NOT OK yet",
-      message,
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatMessages).toHaveLength(2);
-    expectTextChatMessage(state.chatMessages[0], "assistant", "OK");
-    expect(state.chatMessages[1]).toEqual(message);
-  });
-
-  it("does not duplicate post-tool stream tail when error payload has full text", () => {
-    const message = {
-      role: "assistant",
-      content: [{ type: "text", text: "First thought. After tool. Final detail." }],
-      timestamp: 101,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "First thought. After tool.",
-      chatStreamStartedAt: 100,
-    }) as ChatState & { chatStreamSegments: Array<{ text: string; ts: number }> };
-    state.chatStreamSegments = [{ text: "First thought.", ts: 90 }];
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: "gateway disconnected",
-      message,
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatMessages).toEqual([message]);
-  });
-
-  it("prefers server-provided assistant error messages", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-    });
-    const message = {
-      role: "assistant",
-      content: [{ type: "text", text: "Configure provider auth, then try again." }],
-      timestamp: 10,
-    };
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: "raw gateway error",
-      message,
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatMessages).toEqual([message]);
-    expect(state.lastError).toBe("raw gateway error");
-  });
-
-  it("does not append an orphan error bubble when no run was active", () => {
-    const existingMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "Error: request failed before start" }],
-      timestamp: 1,
-    };
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: null,
-      chatMessages: [existingMessage],
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-failed-before-start",
-      sessionKey: "main",
-      state: "error",
-      errorMessage: "request failed before start",
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("error");
-    expect(state.chatMessages).toEqual([existingMessage]);
-    expect(state.chatRunId).toBe(null);
-    expect(state.lastError).toBe("request failed before start");
-  });
-
-  it("drops NO_REPLY final payload from another run", () => {
-    const state = createActiveStreamingState();
-    const payload = createOtherRunNoReplyFinalPayload();
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toStrictEqual([]);
-    expect(state.chatRunId).toBe("run-user");
-    expect(state.chatStream).toBe("Working...");
-  });
-
-  it("drops NO_REPLY final payload from own run", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "NO_REPLY",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "NO_REPLY" }],
-      },
-    };
-
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toStrictEqual([]);
-    expect(state.chatRunId).toBe(null);
-    expect(state.chatStream).toBe(null);
-  });
-
-  it.each(["no_reply", "ANNOUNCE_SKIP", "REPLY_SKIP"])(
-    "keeps plain-text %s final payload from own run",
-    (text) => {
+  it.each([
+    [
+      "subscription_sharing_workplace_individual_usage_limit_exceeded",
+      "chatgpt_business_usage_limit",
+    ],
+    ["subscription_sharing_usage_limit_exceeded", "chatgpt_consumer_usage_limit"],
+  ])(
+    "adopts %s recovery after history publishes the same terminal summary",
+    (providerErrorCode, kind) => {
+      const summary = "Usage limit reached";
       const state = createState({
-        sessionKey: "main",
         chatRunId: "run-1",
-        chatStream: text,
-        chatStreamStartedAt: 100,
+        chatRunError: { runId: "run-1", summary },
       });
-      const payload: ChatEventPayload = {
-        runId: "run-1",
-        sessionKey: "main",
-        state: "final",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text }],
+      seedTerminal(state, "error", { errorMessage: summary });
+      receive(state, "error", {
+        errorMessage: summary,
+        errorDetail: {
+          provider: "openai",
+          httpStatus: 429,
+          providerErrorCode,
         },
-      };
-
-      expect(handleChatEvent(state, payload)).toBe("final");
-      expect(state.chatMessages).toEqual([payload.message]);
-      expect(state.chatRunId).toBe(null);
-      expect(state.chatStream).toBe(null);
+      });
+      expect(state.chatRunError?.kind).toBe(kind);
+      expect(state.chatRunError?.runId).toBe("run-1");
     },
   );
 
-  it("does not persist NO_REPLY stream text on final without message", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "NO_REPLY",
-      chatStreamStartedAt: 100,
-    });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "final",
-    };
+  it.each([
+    {
+      kind: "auth_refresh",
+      payload: { errorDetail: { providerRuntimeFailureKind: "auth_refresh" } },
+    },
+    { kind: "stop", payload: { stopReason: "aborted-partial-persistence-failed" } },
+    { kind: "state_contention", payload: { errorKind: "state_contention" } },
+  ] as const)(
+    "adopts $kind recovery after history publishes the same failure",
+    ({ kind, payload }) => {
+      const summary = "The operation failed.";
+      const state = createState({
+        chatRunId: "run-1",
+        chatRunError: { runId: "run-1", summary },
+      });
+      seedTerminal(state, "error", { errorMessage: summary });
+      receive(state, "error", { errorMessage: summary, ...payload });
+      expect(state.chatRunError).toEqual({ runId: "run-1", summary, kind });
+    },
+  );
 
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toStrictEqual([]);
+  it("does not label a newer response with a completed run's late error", () => {
+    const state = createState({ chatRunId: "run-completed" });
+    receive(state, "final", {
+      runId: "run-completed",
+      message: replyText("Delivered once."),
+    });
+    receive(state, "delta", {
+      runId: "run-newer",
+      message: replyText("Newer response"),
+    });
+    receive(state, "error", {
+      runId: "run-completed",
+      errorMessage: "late provider failure",
+      errorDetail: { providerRuntimeFailureKind: "auth_refresh", provider: "openai" },
+    });
+    expect(state.chatRunId).toBe("run-newer");
+    expect(state.chatStream).toBe("Newer response");
+    expectAssistant(state, "Delivered once.");
+    expect(state.chatRunError).toBeNull();
   });
 
-  it("does not persist NO_REPLY stream text on abort", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "NO_REPLY",
-      chatStreamStartedAt: 100,
+  it("upgrades an empty final to one authoritative assistant reply", () => {
+    const state = createState({ chatRunId: "run-empty-final" });
+    receive(state, "final", { runId: "run-empty-final" });
+    const deliveredFinal = chatEvent("final", {
+      runId: "run-empty-final",
+      message: replyText("Delayed authoritative reply."),
     });
-    const payload = {
-      runId: "run-1",
-      sessionKey: "main",
-      state: "aborted",
-      message: "not-an-assistant-message",
-    } as unknown as ChatEventPayload;
-
-    expect(handleChatEvent(state, payload)).toBe("aborted");
-    expect(state.chatMessages).toStrictEqual([]);
+    handleChatGatewayEvent(state, deliveredFinal);
+    handleChatGatewayEvent(state, deliveredFinal);
+    expectAssistant(state, "Delayed authoritative reply.");
+    expect(state.chatRunId).toBeNull();
   });
 
-  it("keeps user messages containing NO_REPLY text", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-user",
-      chatStream: "Working...",
-      chatStreamStartedAt: 123,
+  it("replaces retry progress and clears it on delta", () => {
+    const state = createState({ chatRunId: "run-retry" });
+    const envelope = { sessionKey: "main", runId: "run-retry" };
+    receive(state, "delta", { ...envelope, deltaText: "" });
+    for (const attempt of [2, 3]) {
+      receive(state, "status", {
+        ...envelope,
+        seq: attempt,
+        retry: { attempt, maxAttempts: 10, reason: "rate_limit", retryAt: 10_000 + attempt },
+      });
+      expect(chatStartupStatusLabel(activeChatRunStartupStatus(state.chatRunStartup), null)).toBe(
+        "Retrying",
+      );
+      expect(state.chatRunStartup).toMatchObject({
+        phase: "retrying",
+        retryAt: 10_000 + attempt,
+        seq: attempt,
+      });
+      expect(state.chatMessages).toEqual([]);
+      expect(state.chatRunError).toBeFalsy();
+    }
+    handleChatGatewayEvent(state, { ...envelope, state: "delta" });
+    expect(activeChatRunStartupStatus(state.chatRunStartup)).toBeNull();
+  });
+
+  it("keeps resumed deltas in one reply after repeated normalized assistant role errors", () => {
+    const role = " Assistant ";
+    const content = [{ type: "text", text: "⚠️ Error: provider rate limit" }];
+    const state = createState({ chatRunId: "run-retry" });
+    const envelope = { sessionKey: "main", runId: "run-retry" };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      receive(state, "error", {
+        ...envelope,
+        seq: attempt + 1,
+        errorMessage: "provider rate limit",
+        message: { role, content, stopReason: "error" },
+      });
+    }
+    const terminalMessages = [...state.chatMessages];
+    receive(state, "delta", { ...envelope, seq: 3, deltaText: "stale output" });
+    expect(state.chatRunId).toBeNull();
+    expect(state.chatStream).toBeNull();
+    expect(state.chatMessages).toEqual(terminalMessages);
+    expect(state.chatRunError).not.toBeNull();
+    let seq = 5;
+    for (const text of ["I", "I agree", "I agree with that product direction."]) {
+      receive(state, "delta", {
+        ...envelope,
+        seq: seq++,
+        message: replyText(text),
+      });
+      expect(state.chatStream).toBe(text);
+      expect(state.chatRunId).toBe(envelope.runId);
+      expect(state.chatMessages).toEqual([]);
+      expect(state.chatRunError).toBeNull();
+    }
+    receive(state, "final", {
+      ...envelope,
+      seq,
+      message: replyText("I agree with that product direction."),
     });
-    const payload: ChatEventPayload = {
-      runId: "run-announce",
-      sessionKey: "main",
-      state: "final",
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "NO_REPLY" }],
+    expectAssistant(state, "I agree with that product direction.");
+    expect(state.chatStreamSegments ?? []).toEqual([]);
+    expect(state.chatRunId).toBeNull();
+  });
+});
+
+describe("authoritative terminal history identity", () => {
+  it.each([false, true])(
+    "keeps the live pairing QR through history refreshes (history first=%s)",
+    async (historyFirst) => {
+      const text =
+        "Scan this QR code with the OpenClaw iOS app:\n\n- Gateway: wss://pair.example.invalid\n- Auth: token\n- Security: single-use bootstrap token";
+      const saved = replyText(text, { id: "pair-reply", seq: 2, runId: "run-1" });
+      const qr = {
+        type: "openclaw_pairing_qr",
+        image_url: "data:image/png;base64,c3ludGhldGljLXFy",
+        alt: "OpenClaw pairing QR code",
+        expiresAtMs: Date.now() + 600_000,
+        sensitive: true,
+      };
+      const live = { ...saved, content: [{ type: "text", text }, qr] };
+      const { state, request } = createResolvedHistoryState(
+        { messages: [saved], sessionId: "pair-session" },
+        { chatRunId: "run-1", currentSessionId: "pair-session" },
+      );
+      if (historyFirst) {
+        rememberAuthoritativeTerminal({
+          host: state,
+          event: { key: "main", runId: "run-1", hasActiveRun: false },
+          payload: { message: saved },
+          matchesChat: true,
+          runIdBeforeApply: "run-1",
+        });
+        await loadChatHistory(state);
+        expect(authoritativeHistoryAppliedForRun(state, "run-1")).toBe(true);
+      }
+      receive(state, "final", { message: live });
+      expect(state.chatMessages).toEqual([live]);
+      for (let refresh = 0; refresh < 2; refresh += 1) {
+        await loadChatHistory(state);
+        expect(state.chatMessages).toEqual([live]);
+      }
+      const revised = { ...saved, content: [{ type: "text", text: "Updated pairing details" }] };
+      applySessionMessagePayload(state, { message: revised }, false, { kind: "history-delta" });
+      expect(state.chatMessages).toEqual([{ ...revised, content: [...revised.content, qr] }]);
+      request.mockResolvedValue({ messages: [revised], sessionId: "pair-session" });
+      await loadChatHistory(state);
+      request.mockResolvedValue({ messages: [], sessionId: "pair-session" });
+      await loadChatHistory(state);
+      expect(state.chatMessages).toEqual([]);
+    },
+  );
+
+  it("does not retire a native terminal for user or imported identities with a colliding id", () => {
+    const collisions = [
+      userText("Different native user", { id: "native-terminal" }),
+      replyText("Different imported assistant", {
+        id: "native-terminal",
+        importedFrom: "claude-cli",
+        cliSessionId: "external-session",
+        externalId: "external-terminal",
+      }),
+    ];
+    const host = {};
+    const nativeTerminal = replyText("Native terminal", {
+      id: "native-terminal",
+    });
+    const liveTerminal = rememberLiveTerminalRun(replyText("Native terminal"), "run-1");
+    rememberAuthoritativeTerminal({
+      event: { key: "main", runId: "run-1", hasActiveRun: false },
+      host,
+      matchesChat: true,
+      payload: {
+        message: nativeTerminal,
+        messageId: "conflicting-envelope-id",
       },
-    };
-
-    // User messages with NO_REPLY text should NOT be filtered — only assistant messages.
-    // normalizeFinalAssistantMessage returns null for user role, so this falls through.
-    expect(handleChatEvent(state, payload)).toBe("final");
-  });
-
-  it("keeps assistant message when text field has real reply but content is NO_REPLY", () => {
-    const state = createState({
-      sessionKey: "main",
-      chatRunId: "run-1",
-      chatStream: "",
-      chatStreamStartedAt: 100,
+      runIdBeforeApply: "run-1",
     });
-    const payload: ChatEventPayload = {
-      runId: "run-1",
+    const previousMessages = [liveTerminal];
+    const collided = reconcileAuthoritativeTerminalHistory({
+      host,
+      previousMessages,
       sessionKey: "main",
-      state: "final",
-      message: {
-        role: "assistant",
-        text: "real reply",
-        content: "NO_REPLY",
-      },
-    };
-
-    // entry.text takes precedence — "real reply" is NOT silent, so the message is kept.
-    expect(handleChatEvent(state, payload)).toBe("final");
-    expect(state.chatMessages).toHaveLength(1);
+      visibleMessages: collisions,
+    });
+    expect(collided).toEqual(previousMessages);
+    expect(authoritativeHistoryAppliedForRun(host, "run-1")).toBe(false);
+    const persisted = reconcileAuthoritativeTerminalHistory({
+      host,
+      previousMessages,
+      sessionKey: "main",
+      visibleMessages: [...collisions, nativeTerminal],
+    });
+    expect(persisted).toEqual([]);
+    expect(authoritativeHistoryAppliedForRun(host, "run-1")).toBe(true);
   });
 });
 
 describe("loadChatHistory filtering", () => {
-  it("filters legacy silent assistant messages from history", async () => {
-    const messages = [
-      { role: "user", content: [{ type: "text", text: "Hello" }] },
-      { role: "assistant", content: [{ type: "text", text: "NO_REPLY" }] },
-      { role: "assistant", content: [{ type: "text", text: "no_reply" }] },
-      { role: "assistant", content: [{ type: "text", text: "ANNOUNCE_SKIP" }] },
-      { role: "assistant", content: [{ type: "text", text: "REPLY_SKIP" }] },
-      { role: "assistant", content: [{ type: "text", text: "Real answer" }] },
+  it("trusts prepared history text while filtering synthetic rows and heartbeat acknowledgments", async () => {
+    const repair =
+      "[openclaw] missing tool result in session history; inserted synthetic error result for transcript repair.";
+    const visible = [
+      userText("NO_REPLY"),
+      userText(repair),
+      replyText("NO_REPLY"),
       { role: "assistant", text: "  NO_REPLY  " },
-    ];
-    const mockClient = {
-      request: vi.fn().mockResolvedValue({ messages, thinkingLevel: "low", verboseLevel: "full" }),
-    };
-    const state = createState({
-      client: mockClient as unknown as ChatState["client"],
-      connected: true,
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(5);
-    expect(state.chatMessages[0]).toEqual(messages[0]);
-    expect(state.chatMessages[1]).toEqual(messages[2]);
-    expect(state.chatMessages[2]).toEqual(messages[3]);
-    expect(state.chatMessages[3]).toEqual(messages[4]);
-    expect(state.chatMessages[4]).toEqual(messages[5]);
-    expect(state.chatThinkingLevel).toBe("low");
-    expect(state.chatVerboseLevel).toBe("full");
-    expect(state.chatLoading).toBe(false);
-  });
-
-  it("keeps assistant message when text field has real content but content is NO_REPLY", async () => {
-    const messages = [{ role: "assistant", text: "real reply", content: "NO_REPLY" }];
-    const mockClient = {
-      request: vi.fn().mockResolvedValue({ messages }),
-    };
-    const state = createState({
-      client: mockClient as unknown as ChatState["client"],
-      connected: true,
-    });
-
-    await loadChatHistory(state);
-
-    // text takes precedence — "real reply" is NOT silent, so message is kept.
-    expect(state.chatMessages).toHaveLength(1);
-  });
-
-  it("filters the synthetic transcript-repair tool result from history", async () => {
-    const messages = [
-      { role: "user", content: [{ type: "text", text: "hello" }] },
+      replyText("Real answer"),
+      { role: "assistant", text: "real reply", content: "NO_REPLY" },
+      { role: "user", content: "", __openclaw: { media: [{ path: "/tmp/user.png" }] } },
       {
         role: "toolResult",
-        toolCallId: "call_1",
-        toolName: "unknown",
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: "[openclaw] missing tool result in session history; inserted synthetic error result for transcript repair.",
-          },
-        ],
-      },
-      {
-        role: "toolResult",
-        toolCallId: "call_2",
+        toolCallId: "real",
         toolName: "shell",
         content: [{ type: "text", text: "real tool output" }],
       },
     ];
-    const mockClient = {
-      request: vi.fn().mockResolvedValue({ messages }),
-    };
-    const state = createState({
-      client: mockClient as unknown as ChatState["client"],
-      connected: true,
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([messages[0], messages[2]]);
-  });
-
-  it("keeps image-only user messages that carry transcript media paths", async () => {
-    const messages = [
-      { role: "user", content: "", MediaPath: "/tmp/openclaw/user-upload.png" },
-      {
-        role: "user",
-        content: "",
-        MediaPaths: ["/tmp/openclaw/first.png", "/tmp/openclaw/second.jpg"],
-      },
+    const hidden = [
+      replyText("HEARTBEAT_OK"),
+      userText(
+        "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>\nsubagent completion payload\n<<<END_OPENCLAW_INTERNAL_CONTEXT>>>",
+      ),
       { role: "user", content: "" },
-    ];
-    const mockClient = {
-      request: vi.fn().mockResolvedValue({ messages }),
-    };
-    const state = createState({
-      client: mockClient as unknown as ChatState["client"],
-      connected: true,
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([messages[0], messages[1]]);
-  });
-
-  it("keeps a user message even if it matches the synthetic repair text", async () => {
-    const messages = [
       {
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text: "[openclaw] missing tool result in session history; inserted synthetic error result for transcript repair.",
-          },
-        ],
+        role: "toolResult",
+        toolCallId: "synthetic",
+        toolName: "unknown",
+        isError: true,
+        content: [{ type: "text", text: repair }],
       },
     ];
-    const mockClient = {
-      request: vi.fn().mockResolvedValue({ messages }),
-    };
-    const state = createState({
-      client: mockClient as unknown as ChatState["client"],
-      connected: true,
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual(messages);
-  });
-
-  it("applies current session metadata from chat history", async () => {
-    const request = vi.fn().mockResolvedValue({
-      messages: [],
-      sessionId: "legacy-session",
+    const { state } = createResolvedHistoryState({
+      messages: [...hidden, ...visible],
       thinkingLevel: "low",
       verboseLevel: "full",
-      sessionInfo: {
-        key: "main",
-        sessionId: "session-main",
-        thinkingLevel: "medium",
-        modelProvider: "openai",
-        model: "gpt-5",
-        updatedAt: 123,
-      },
     });
-    const state = createState({
-      client: { request } as unknown as ChatState["client"],
-      connected: true,
-    });
-
-    const result = await loadChatHistory(state);
-
-    expect(result?.sessionInfo?.sessionId).toBe("session-main");
-    expect(state.currentSessionId).toBe("session-main");
-    expect(state.chatThinkingLevel).toBe("medium");
+    await loadChatHistory(state);
+    expect(state.chatMessages).toEqual(visible);
     expect(state.chatVerboseLevel).toBe("full");
+    expect(state.chatLoading).toBe(false);
   });
 
   it("omits literal global agentId until selected/default agent is known", async () => {
-    const request = vi.fn().mockResolvedValue({ messages: [] });
-    const state = createState({
-      sessionKey: "global",
-      client: { request } as unknown as ChatState["client"],
-      connected: true,
-    });
-
+    const { request, state } = createResolvedHistoryState(
+      { messages: [] },
+      {
+        sessionKey: "global",
+      },
+    );
     await loadChatHistory(state);
-
     expect(request).toHaveBeenCalledWith(
       "chat.history",
       expect.not.objectContaining({ agentId: expect.anything() }),
+      { signal: expect.any(AbortSignal), timeoutMs: 30_000 },
     );
   });
 
   it("uses hello default agent for literal global history before agents list loads", async () => {
-    const request = vi.fn().mockResolvedValue({ messages: [] });
-    const state = createState({
-      sessionKey: "global",
-      hello: {
-        type: "hello-ok",
-        protocol: 4,
-        auth: { role: "operator", scopes: [] },
-        snapshot: { sessionDefaults: { defaultAgentId: "ops" } },
+    const { request, state } = createResolvedHistoryState(
+      { messages: [] },
+      {
+        sessionKey: "global",
+        hello: {
+          type: "hello-ok",
+          protocol: 4,
+          auth: { role: "operator", scopes: [] },
+          snapshot: {
+            sessionDefaults: {
+              defaultAgentId: "ops",
+              mainKey: "main",
+              mainSessionKey: "agent:ops:main",
+            },
+          },
+        },
       },
-      client: { request } as unknown as ChatState["client"],
-      connected: true,
-    });
-
+    );
     await loadChatHistory(state);
-
     expect(request).toHaveBeenCalledWith(
       "chat.history",
       expect.objectContaining({ sessionKey: "global", agentId: "ops" }),
+      { signal: expect.any(AbortSignal), timeoutMs: 30_000 },
     );
   });
 
   it("caches global history under the selected agent only", async () => {
-    const messages = [{ role: "assistant", content: [{ type: "text", text: "work history" }] }];
-    const request = vi.fn().mockResolvedValue({ messages });
-    const state = createState({
-      sessionKey: "global",
-      assistantAgentId: "work",
-      agentsList: { defaultId: "main" },
-      chatMessagesBySession: new Map(),
-      client: { request } as unknown as ChatState["client"],
-      connected: true,
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessagesBySession?.get("agent:work:main")).toEqual(messages);
-    expect(state.chatMessagesBySession?.has("agent:main:main")).toBe(false);
-  });
-
-  it("loads startup history with agents in one request", async () => {
-    const request = vi.fn().mockResolvedValue({
-      messages: [{ role: "assistant", content: [{ type: "text", text: "ready" }] }],
-      agentsList: {
-        agents: [{ id: "ops", name: "Ops" }],
-        defaultId: "ops",
-        mainKey: "main",
-        scope: "agent",
+    const messages = [replyText("work history")];
+    const { state } = createResolvedHistoryState(
+      { messages },
+      {
+        sessionKey: "global",
+        assistantAgentId: "work",
+        agentsList: { defaultId: "main" },
+        chatMessagesBySession: new Map(),
       },
-    });
-    const state = createState({
-      agentsError: "previous agents.list failure",
-      client: { request } as unknown as ChatState["client"],
-      connected: true,
-      sessionKey: "global",
-    });
-
-    await loadChatHistory(state, { startup: true });
-
-    expect(request).toHaveBeenCalledWith("chat.startup", {
-      sessionKey: "global",
-      limit: 100,
-    });
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "ready" }] },
-    ]);
-    expect(state.agentsError).toBeNull();
-    expect(state.agentsList?.defaultId).toBe("ops");
-    expect(state.agentsSelectedId).toBe("ops");
-  });
-
-  it("falls back to chat.history when startup history is not advertised", async () => {
-    const request = vi.fn().mockResolvedValue({ messages: [] });
-    const state = createState({
-      client: { request } as unknown as ChatState["client"],
-      connected: true,
-      hello: {
-        type: "hello-ok",
-        protocol: 4,
-        auth: { role: "operator", scopes: [] },
-        features: { methods: ["chat.history"], events: [] },
-      },
-    });
-
-    await loadChatHistory(state, { startup: true });
-
-    expect(request).toHaveBeenCalledWith("chat.history", {
-      sessionKey: "main",
-      limit: 100,
-    });
-  });
-});
-
-describe("chat send Gateway requests", () => {
-  it("passes the backing session id from history without resume for ordinary sends", async () => {
-    const request = vi
-      .fn()
-      .mockResolvedValueOnce({
-        sessionId: "session-before-reconnect",
-        messages: [],
-      })
-      .mockImplementationOnce((_method: string, params?: unknown) =>
-        createStartedChatSendAck(params),
-      );
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    await loadChatHistory(state);
-    const result = await requestChatSend(state, {
-      message: "continue",
-      runId: "run-continue",
-    });
-
-    expect(result).toEqual({ runId: "run-continue", status: "started" });
-    expect(state.currentSessionId).toBe("session-before-reconnect");
-    const sendRequest = request.mock.calls[request.mock.calls.length - 1];
-    expect(sendRequest?.[0]).toBe("chat.send");
-    const sendParams = requireRecord(sendRequest?.[1]);
-    expect(sendParams.sessionKey).toBe("main");
-    expect(sendParams.sessionId).toBe("session-before-reconnect");
-    expect(sendParams.resumeSession).toBeUndefined();
-    expect(sendParams).not.toHaveProperty("__controlUiReconnectResume");
-    expect(sendParams.message).toBe("continue");
-  });
-
-  it("sends reconnect resume once when the current session matches the reconnect marker", async () => {
-    const request = vi.fn().mockResolvedValue({ runId: "run-1", status: "started" });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      currentSessionId: "session-before-reconnect",
-      reconnectResumeSessionId: "session-before-reconnect",
-    });
-
-    await requestChatSend(state, {
-      message: "continue",
-      runId: "run-1",
-    });
-
-    expect(request).toHaveBeenCalledWith(
-      "chat.send",
-      expect.objectContaining({
-        sessionKey: "main",
-        sessionId: "session-before-reconnect",
-        __controlUiReconnectResume: true,
-        message: "continue",
-        idempotencyKey: "run-1",
-      }),
     );
-    expect(state.reconnectResumeSessionId).toBeNull();
-  });
-
-  it("clears reconnect resume when history returns a different backing session", async () => {
-    const request = vi.fn().mockResolvedValue({
-      sessionId: "session-after-reconnect",
-      messages: [],
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      reconnectResumeSessionId: "session-before-reconnect",
-    });
-
     await loadChatHistory(state);
-
-    expect(state.currentSessionId).toBe("session-after-reconnect");
-    expect(state.reconnectResumeSessionId).toBeNull();
-  });
-
-  it("does not reuse another global agent's visible session id for queued sends", async () => {
-    const request = vi.fn().mockResolvedValue({ runId: "run-work", status: "started" });
-    const state = createState({
-      assistantAgentId: "main",
-      currentSessionId: "session-main-visible",
-      sessionKey: "global",
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const result = await requestChatSend(state, {
-      message: "queued",
-      runId: "run-work",
-      sessionKey: "global",
-      agentId: "work",
-    });
-
-    expect(result).toEqual({ runId: "run-work", status: "started" });
-    expect(request).toHaveBeenCalledWith(
-      "chat.send",
-      expect.objectContaining({
+    expect(
+      readChatMessagesFromCache(state.chatMessagesBySession ?? new Map(), state, {
         sessionKey: "global",
         agentId: "work",
-        message: "queued",
-        idempotencyKey: "run-work",
       }),
-    );
-    const sendParams = requireRecord(request.mock.calls[0]?.[1]);
-    expect(sendParams.sessionId).toBeUndefined();
-  });
-
-  it("preserves optional Gateway ACK server timing metadata", async () => {
-    const request = vi.fn().mockResolvedValue({
-      runId: "run-timed",
-      status: "started",
-      serverTiming: {
-        receivedToAckMs: 18.25,
-        loadSessionMs: 4.5,
-        prepareAttachmentsMs: 9,
-        ignored: "nope",
-      },
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const result = await requestChatSend(state, {
-      message: "queued",
-      runId: "run-timed",
-    });
-
-    expect(result).toEqual({
-      runId: "run-timed",
-      status: "started",
-      serverTiming: {
-        receivedToAckMs: 18.25,
-        loadSessionMs: 4.5,
-        prepareAttachmentsMs: 9,
-      },
-    });
-  });
-
-  it("omits literal global send agentId until selected/default agent is known", async () => {
-    const request = vi.fn().mockResolvedValue({ runId: "run-global", status: "started" });
-    const state = createState({
-      sessionKey: "global",
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    await requestChatSend(state, {
-      message: "queued",
-      runId: "run-global",
-    });
-
-    expect(request).toHaveBeenCalledWith(
-      "chat.send",
-      expect.not.objectContaining({ agentId: expect.anything() }),
-    );
-  });
-
-  it("uses hello default agent for literal global sends before agents list loads", async () => {
-    const request = vi.fn().mockResolvedValue({ runId: "run-global", status: "started" });
-    const state = createState({
-      sessionKey: "global",
-      hello: {
-        type: "hello-ok",
-        protocol: 4,
-        auth: { role: "operator", scopes: [] },
-        snapshot: { sessionDefaults: { defaultAgentId: "ops" } },
-      },
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    await requestChatSend(state, {
-      message: "queued",
-      runId: "run-global",
-    });
-
-    expect(request).toHaveBeenCalledWith(
-      "chat.send",
-      expect.objectContaining({ sessionKey: "global", agentId: "ops" }),
-    );
-  });
-
-  it("requests Skill Workshop revisions with visible instructions and target agent routing", async () => {
-    const request = vi.fn().mockResolvedValue({ runId: "run-revision", status: "started" });
-    const state = createState({
-      sessionKey: "global",
-      currentSessionId: "session-visible",
-      assistantAgentId: "target",
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const result = await requestSkillWorkshopRevisionChatSend(state, {
-      proposalId: "support-file-sampler-20260531-68207b7b7f",
-      agentId: "proposal-owner",
-      targetAgentId: "target",
-      instructions: "Make the support files 5",
-      runId: "run-revision",
-    });
-
-    expect(result).toEqual({ runId: "run-revision", status: "started" });
-    expect(request).toHaveBeenCalledWith("skills.proposals.requestRevision", {
-      agentId: "proposal-owner",
-      targetAgentId: "target",
-      proposalId: "support-file-sampler-20260531-68207b7b7f",
-      instructions: "Make the support files 5",
-      sessionKey: "global",
-      sessionId: "session-visible",
-      idempotencyKey: "run-revision",
-    });
-  });
-
-  it("preserves terminal timeout acks from Skill Workshop revision sends", async () => {
-    const request = vi.fn().mockResolvedValue({ runId: "run-revision", status: "timeout" });
-    const state = createState({
-      sessionKey: "global",
-      currentSessionId: "session-visible",
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const result = await requestSkillWorkshopRevisionChatSend(state, {
-      proposalId: "support-file-sampler-20260531-68207b7b7f",
-      instructions: "Make the support files 5",
-      runId: "run-revision",
-    });
-
-    expect(result).toEqual({ runId: "run-revision", status: "timeout" });
-  });
-
-  it("preserves terminal failure acks from generated-run sends", async () => {
-    const request = vi.fn().mockResolvedValue({ runId: "run-detached", status: "error" });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    await expect(sendDetachedChatMessage(state, "/btw summarize this")).resolves.toEqual({
-      runId: "run-detached",
-      status: "error",
-    });
-  });
-
-  it("preserves terminal ok acks from generated-run steer sends", async () => {
-    const request = vi.fn().mockResolvedValue({ runId: "run-steer-ok", status: "ok" });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    await expect(sendSteerChatMessage(state, "tighten the plan")).resolves.toEqual({
-      runId: "run-steer-ok",
-      status: "ok",
-    });
-  });
-
-  it("serializes non-image chat attachments as files", async () => {
-    const request = vi.fn((_method: string, params?: unknown) =>
-      Promise.resolve(createStartedChatSendAck(params)),
-    );
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const result = await requestChatSend(state, {
-      message: "summarize",
-      runId: "run-file",
-      attachments: [
-        {
-          id: "att-1",
-          dataUrl: `data:application/pdf;base64,${Buffer.from("%PDF-1.4\n").toString("base64")}`,
-          mimeType: "application/pdf",
-          fileName: "brief.pdf",
-        },
-      ],
-    });
-
-    expect(result).toEqual({ runId: "run-file", status: "started" });
-    expect(request).toHaveBeenCalledTimes(1);
-    const [requestMethod, requestParams] = requireFirstRequestCall(request);
-    expect(requestMethod).toBe("chat.send");
-    const sendParams = requireRecord(requestParams);
-    expect(sendParams.message).toBe("summarize");
-    expect(sendParams.attachments).toEqual([
-      {
-        type: "file",
-        mimeType: "application/pdf",
-        fileName: "brief.pdf",
-        content: Buffer.from("%PDF-1.4\n").toString("base64"),
-      },
-    ]);
-  });
-
-  it("serializes attachments from the side payload store without copying data URLs into chat state", async () => {
-    const request = vi.fn((_method: string, params?: unknown) =>
-      Promise.resolve(createStartedChatSendAck(params)),
-    );
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-    const pdfBytes = "%PDF-1.4\n";
-    const file = new File([pdfBytes], "brief.pdf", { type: "application/pdf" });
-    const attachment = registerChatAttachmentPayload({
-      attachment: {
-        id: "att-side-store",
-        mimeType: "application/pdf",
-        fileName: "brief.pdf",
-        sizeBytes: file.size,
-      },
-      dataUrl: `data:application/pdf;base64,${Buffer.from(pdfBytes).toString("base64")}`,
-      file,
-    });
-    const previewUrl = attachment.previewUrl;
-    expect(previewUrl).toMatch(/^blob:nodedata:/u);
-
-    const result = await requestChatSend(state, {
-      message: "summarize",
-      runId: "run-side-store",
-      attachments: [attachment],
-    });
-
-    expect(result).toEqual({ runId: "run-side-store", status: "started" });
-    expect(request).toHaveBeenCalledTimes(1);
-    const [requestMethod, requestParams] = requireFirstRequestCall(request);
-    expect(requestMethod).toBe("chat.send");
-    const sendParams = requireRecord(requestParams);
-    const attachments = sendParams.attachments;
-    expect(Array.isArray(attachments)).toBe(true);
-    const [attachmentParam] = attachments as unknown[];
-    const attachmentRecord = requireRecord(attachmentParam);
-    expect(attachmentRecord.type).toBe("file");
-    expect(attachmentRecord.content).toBe(Buffer.from(pdfBytes).toString("base64"));
-    expect(JSON.stringify(state.chatMessages)).not.toContain(previewUrl);
-  });
-
-  it("sends inline image payloads without copying data URLs into chat state", async () => {
-    const request = vi.fn((_method: string, params?: unknown) =>
-      Promise.resolve(createStartedChatSendAck(params)),
-    );
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-    const imageBase64 = "A".repeat(1024 * 1024);
-    const imageDataUrl = `data:image/png;base64,${imageBase64}`;
-
-    const result = await requestChatSend(state, {
-      message: "",
-      runId: "run-image",
-      attachments: [
-        {
-          id: "att-image",
-          dataUrl: imageDataUrl,
-          mimeType: "image/png",
-          fileName: "photo.png",
-        },
-      ],
-    });
-
-    expect(result).toEqual({ runId: "run-image", status: "started" });
-    expect(request).toHaveBeenCalledTimes(1);
-    const [requestMethod, requestParams] = requireFirstRequestCall(request);
-    expect(requestMethod).toBe("chat.send");
-    const sendParams = requireRecord(requestParams);
-    expect(sendParams.message).toBe("");
-    expect(sendParams.attachments).toEqual([
-      {
-        type: "image",
-        mimeType: "image/png",
-        fileName: "photo.png",
-        content: imageBase64,
-      },
-    ]);
-    expect(JSON.stringify(state.chatMessages)).not.toContain("data:image/png;base64");
-
-    const captionedRequest = vi.fn((_method: string, params?: unknown) =>
-      Promise.resolve(createStartedChatSendAck(params)),
-    );
-    const captionedState = createState({
-      connected: true,
-      client: { request: captionedRequest } as unknown as ChatState["client"],
-    });
-
-    await expect(
-      requestChatSend(captionedState, {
-        message: "describe",
-        runId: "run-captioned-image",
-        attachments: [
-          {
-            id: "att-captioned-image",
-            dataUrl: imageDataUrl,
-            mimeType: "image/png",
-            fileName: "photo.png",
-          },
-        ],
-      }),
-    ).resolves.toEqual({ runId: "run-captioned-image", status: "started" });
-    expect(JSON.stringify(captionedState.chatMessages)).not.toContain("data:image/png;base64");
-  });
-});
-
-describe("abortChatRun", () => {
-  it("formats structured non-auth connect failures for chat abort", async () => {
-    // Abort now shares the same structured connect-error formatter as send.
-    const request = vi.fn().mockRejectedValue(
-      new GatewayRequestError({
-        code: "INVALID_REQUEST",
-        message: "Fetch failed",
-        details: { code: "CONTROL_UI_DEVICE_IDENTITY_REQUIRED" },
-      }),
-    );
-    const state = createState({
-      connected: true,
-      chatRunId: "run-1",
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const result = await abortChatRun(state);
-
-    expect(result).toBe(false);
-    expect(request).toHaveBeenCalledWith("chat.abort", {
-      sessionKey: "main",
-      runId: "run-1",
-    });
-    expect(state.lastError).toBe(
-      "device identity required (use HTTPS/localhost or allow insecure auth explicitly)",
-    );
+    ).toEqual(messages);
+    expect(state.chatMessagesBySession?.has("agent:main:main")).toBe(false);
   });
 });
 
 describe("loadChatHistory retry handling", () => {
-  it("falls back to chat.history when chat.startup is unknown", async () => {
+  it("expires shared startup readers together and allows an explicit retry", async () => {
+    const unavailable = new GatewayRequestError({
+      code: "UNAVAILABLE",
+      message: "chat.history unavailable during gateway startup",
+      details: { method: "chat.history" },
+      retryable: true,
+      retryAfterMs: 59_000,
+    });
+    const secondAttempt = createDeferred<unknown>();
     const request = vi
       .fn()
-      .mockRejectedValueOnce(
-        new GatewayRequestError({
-          code: "INVALID_REQUEST",
-          message: "unknown method: chat.startup",
-        }),
-      )
-      .mockResolvedValueOnce({
-        messages: [{ role: "assistant", content: [{ type: "text", text: "fallback" }] }],
-      });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    await loadChatHistory(state, { startup: true });
-
-    expect(request).toHaveBeenNthCalledWith(1, "chat.startup", {
-      sessionKey: "main",
-      limit: 100,
-    });
-    expect(request).toHaveBeenNthCalledWith(2, "chat.history", {
-      sessionKey: "main",
-      limit: 100,
-    });
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "fallback" }] },
-    ]);
-  });
-
-  it("retries retryable startup unavailability before showing history", async () => {
-    vi.useFakeTimers();
-    try {
-      const request = vi
-        .fn()
-        .mockRejectedValueOnce(
-          new GatewayRequestError({
-            code: "UNAVAILABLE",
-            message: "chat.history unavailable during gateway startup",
-            details: { method: "chat.history" },
-            retryable: true,
-            retryAfterMs: 250,
-          }),
-        )
-        .mockResolvedValueOnce({
-          messages: [{ role: "assistant", content: [{ type: "text", text: "awake" }] }],
-          thinkingLevel: "low",
-        });
-      const state = createState({
-        connected: true,
-        client: { request } as unknown as ChatState["client"],
-      });
-
-      const load = loadChatHistory(state);
-      await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-      expect(state.chatLoading).toBe(true);
-      expect(state.lastError).toBeNull();
-
-      await vi.advanceTimersByTimeAsync(250);
-      await load;
-
-      expect(request).toHaveBeenCalledTimes(2);
-      expect(state.chatMessages).toEqual([
-        { role: "assistant", content: [{ type: "text", text: "awake" }] },
-      ]);
-      expect(state.chatThinkingLevel).toBe("low");
+      .mockRejectedValueOnce(unavailable)
+      .mockImplementationOnce(() => secondAttempt.promise)
+      .mockResolvedValueOnce(createAssistantHistory("awake"));
+    const client = createTestClient(request);
+    const firstState = createHistoryStateForClient(client);
+    const secondState = createHistoryStateForClient(client, { sessions: firstState.sessions });
+    const firstLoad = loadChatHistory(firstState);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(59_000);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    const secondLoad = loadChatHistory(secondState);
+    expect(request).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_001);
+    await Promise.all([firstLoad, secondLoad]);
+    for (const state of [firstState, secondState]) {
       expect(state.chatLoading).toBe(false);
-      expect(state.lastError).toBeNull();
-    } finally {
-      vi.useRealTimers();
+      expect(getChatHistoryLoadState(state)).toMatchObject({
+        phase: "failed",
+        message: expect.stringContaining("in time"),
+      });
     }
+    expect(request.mock.calls[1]?.[2]?.signal.aborted).toBe(true);
+    await loadChatHistory(secondState);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(secondState.chatMessages).toEqual([replyText("awake")]);
+    expect(firstState.chatMessages).toEqual([]);
+    secondAttempt.resolve(createAssistantHistory("expired"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(secondState.chatMessages).toEqual([replyText("awake")]);
   });
 
-  it("filters assistant NO_REPLY messages and keeps user NO_REPLY messages", async () => {
-    const request = vi.fn().mockResolvedValue({
-      messages: [
-        { role: "assistant", content: [{ type: "text", text: "NO_REPLY" }] },
-        { role: "assistant", content: [{ type: "text", text: "visible answer" }] },
-        { role: "user", content: [{ type: "text", text: "NO_REPLY" }] },
-      ],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
+  const historyTool = (id: string, text: string, timestamp: number, seq: number) => ({
+    role: "toolResult",
+    toolCallId: id,
+    toolName: "shell",
+    content: [{ type: "text", text }],
+    timestamp,
+    __openclaw: { seq },
+  });
 
+  it.each([false, true])(
+    "recovers keyed commentary and prunes only persisted tool cards (partial=%s)",
+    async (partial) => {
+      const tools = [
+        historyTool("call_1", "first output", 2, 2),
+        partial
+          ? {
+              ...toolCall("call_2"),
+              content: [
+                ...toolCall("call_2").content,
+                { type: "toolresult", name: "shell", text: "second output" },
+              ],
+              timestamp: 4,
+            }
+          : historyTool("call_2", "second output", 4, 3),
+      ];
+      const persistedCount = partial ? 1 : 2;
+      const preambles = [
+        { text: "before first tool", ts: 1 },
+        { text: "before second tool", ts: 3 },
+      ];
+      const stream = "Still answering.";
+      const expectedRows: Array<number | { text: string; timestamp: number }> = [
+        { text: "before first tool", timestamp: 1 },
+        0,
+        ...(partial ? [] : [{ text: "before second tool", timestamp: 3 }, 1]),
+      ];
+      const remainingTools = partial ? [1] : [];
+      const remainingSegments = partial
+        ? [{ text: "before second tool", ts: 3, toolCallId: "call_2" }]
+        : [];
+      const persistedUser = userText("latest ask", { seq: 1 });
+      const state = createLiveToolHistoryState(
+        [persistedUser, ...tools.slice(0, persistedCount)],
+        stream,
+        tools,
+        preambles,
+      );
+      const liveTools = [...state.chatToolMessages];
+
+      await loadChatHistory(state);
+
+      expect(state.chatMessages).toEqual([
+        persistedUser,
+        ...expectedRows.map((row) =>
+          typeof row === "number"
+            ? tools[row]
+            : expect.objectContaining(replyText(row.text, undefined, row.timestamp)),
+        ),
+      ]);
+      expect(state).toMatchObject({
+        chatRunId: "run-1",
+        chatStream: stream,
+        chatStreamStartedAt: 100,
+      });
+      expect(state.chatToolMessages).toEqual(remainingTools.map((index) => liveTools[index]));
+      expect(state.toolStreamOrder).toEqual(
+        remainingTools.map((index) =>
+          buildToolStreamIdentity("run-1", String(tools[index]?.toolCallId)),
+        ),
+      );
+      expect(visibleCurrentAssistantStreamTail(state, () => false)).toBe("Still answering.");
+      expect(
+        visibleParts(state).map(({ text, timestamp, toolCallId }) => ({
+          text,
+          ts: timestamp,
+          toolCallId,
+        })),
+      ).toEqual(remainingSegments);
+      expect(new Set(state.toolStreamById.keys())).toEqual(new Set(state.toolStreamOrder));
+    },
+  );
+
+  it("clears live tool cards for recorded content-block results", async () => {
+    const persistedUser = userText("latest ask", { seq: 1 });
+    const persistedToolResult = {
+      role: "assistant",
+      content: [{ type: "toolResult", id: "call_1", name: "shell", text: "done" }],
+      timestamp: 2,
+      __openclaw: { seq: 2 },
+    };
+    const state = createLiveToolHistoryState(
+      [persistedUser, persistedToolResult],
+      "Still answering.",
+      [toolCall("call_1")],
+      [{ text: "before tool", ts: 1 }],
+    );
     await loadChatHistory(state);
-
-    expect(request).toHaveBeenCalledWith("chat.history", {
-      sessionKey: "main",
-      limit: 100,
-    });
     expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "visible answer" }] },
-      { role: "user", content: [{ type: "text", text: "NO_REPLY" }] },
+      persistedUser,
+      expect.objectContaining({ ...replyText("before tool"), timestamp: 1 }),
+      persistedToolResult,
     ]);
-    expect(state.chatThinkingLevel).toBe("low");
-    expect(state.chatLoading).toBe(false);
-    expect(state.lastError).toBeNull();
-  });
-
-  it("filters heartbeat acknowledgements and internal-only user messages", async () => {
-    const request = vi.fn().mockResolvedValue({
-      messages: [
-        { role: "assistant", content: [{ type: "text", text: "HEARTBEAT_OK" }] },
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: [
-                "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>",
-                "subagent completion payload",
-                "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>",
-              ].join("\n"),
-            },
-          ],
-        },
-        { role: "assistant", content: [{ type: "text", text: "visible answer" }] },
-      ],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "visible answer" }] },
-    ]);
-  });
-
-  it("keeps local optimistic tail messages when history reload returns a stale snapshot", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "first" }],
-      __openclaw: { seq: 1 },
-    };
-    const optimisticUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      timestamp: 10,
-    };
-    const optimisticAssistant = {
-      role: "assistant",
-      content: [{ type: "text", text: "latest answer" }],
-      timestamp: 11,
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser, optimisticUser, optimisticAssistant],
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([persistedUser, optimisticUser, optimisticAssistant]);
-    expect(state.chatStream).toBeNull();
-  });
-
-  it("keeps active streamed assistant text when history reload returns a stale snapshot", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "first" }],
-      __openclaw: { seq: 1 },
-    };
-    const optimisticUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      timestamp: 10,
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser, optimisticUser],
-      chatRunId: "run-1",
-      chatStream: "First visible stream text.",
-      chatStreamStartedAt: 100,
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([persistedUser, optimisticUser]);
-    expect(state.chatRunId).toBe("run-1");
-    expect(state.chatStream).toBe("First visible stream text.");
-    expect(state.chatStreamStartedAt).toBe(100);
-  });
-
-  it("clears live tool cards when history catches up before assistant text", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const persistedToolResult = {
-      role: "toolResult",
-      toolCallId: "call_1",
-      toolName: "shell",
-      content: [{ type: "text", text: "tool output" }],
-      timestamp: 2,
-      __openclaw: { seq: 2 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, persistedToolResult],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
+    expect(state).toMatchObject({
       chatRunId: "run-1",
       chatStream: "Still answering.",
       chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [{ text: "before tool", ts: 1 }];
-    state.chatToolMessages = [persistedToolResult];
-    state.toolStreamById = new Map([["call_1", { message: persistedToolResult }]]);
-    state.toolStreamOrder = ["call_1"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(3);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "before tool");
-    expect(requireRecord(state.chatMessages[1]).timestamp).toBe(1);
-    expect(state.chatMessages[2]).toEqual(persistedToolResult);
-    expect(state.chatRunId).toBe("run-1");
-    expect(state.chatStream).toBe("Still answering.");
-    expect(state.chatStreamStartedAt).toBe(100);
-    expect(state.chatToolMessages).toEqual([]);
-    expect(state.chatStreamSegments).toEqual([]);
+      chatToolMessages: [],
+      toolStreamOrder: [],
+    });
+    expect(visibleParts(state)).toEqual([]);
     expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
   });
 
-  it("inserts multiple recovered stream segments before their matching persisted tools", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const firstToolResult = {
-      role: "toolResult",
-      toolCallId: "call_1",
-      toolName: "shell",
-      content: [{ type: "text", text: "first output" }],
-      timestamp: 2,
-      __openclaw: { seq: 2 },
-    };
-    const secondToolResult = {
-      role: "toolResult",
-      toolCallId: "call_2",
-      toolName: "shell",
-      content: [{ type: "text", text: "second output" }],
-      timestamp: 4,
-      __openclaw: { seq: 3 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, firstToolResult, secondToolResult],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: "run-1",
-      chatStream: "Still answering.",
-      chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [
-      { text: "before first tool", ts: 1 },
-      { text: "before first tool\nbefore second tool", ts: 3 },
-    ];
-    state.chatToolMessages = [firstToolResult, secondToolResult];
-    state.toolStreamById = new Map([
-      ["call_1", { message: firstToolResult }],
-      ["call_2", { message: secondToolResult }],
-    ]);
-    state.toolStreamOrder = ["call_1", "call_2"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(5);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "before first tool");
-    expect(state.chatMessages[2]).toEqual(firstToolResult);
-    expectTextChatMessage(state.chatMessages[3], "assistant", "before second tool");
-    expect(state.chatMessages[4]).toEqual(secondToolResult);
-    expect(requireRecord(state.chatMessages[1]).timestamp).toBe(1);
-    expect(requireRecord(state.chatMessages[3]).timestamp).toBe(3);
-    expect(state.chatToolMessages).toEqual([]);
-    expect(state.chatStreamSegments).toEqual([]);
-    expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
-  });
-
-  it("prunes only the live tool cards that history has caught up with", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const firstToolResult = {
-      role: "toolResult",
-      toolCallId: "call_1",
-      toolName: "shell",
-      content: [{ type: "text", text: "first output" }],
-      timestamp: 2,
-      __openclaw: { seq: 2 },
-    };
-    const secondLiveToolResult = {
-      role: "assistant",
-      toolCallId: "call_2",
-      runId: "run-1",
-      content: [
-        { type: "toolcall", name: "shell", arguments: {} },
-        { type: "toolresult", name: "shell", text: "second output" },
-      ],
-      timestamp: 4,
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, firstToolResult],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: "run-1",
-      chatStream: "before first tool\nbefore second tool\nStill answering.",
-      chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number; toolCallId?: string }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [
-      { text: "before first tool", ts: 1, toolCallId: "call_1" },
-      {
-        text: "before first tool\nbefore second tool",
-        ts: 3,
-        toolCallId: "call_2",
-      },
-    ];
-    state.chatToolMessages = [firstToolResult, secondLiveToolResult];
-    state.toolStreamById = new Map([
-      ["call_1", { message: firstToolResult }],
-      ["call_2", { message: secondLiveToolResult }],
-    ]);
-    state.toolStreamOrder = ["call_1", "call_2"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(3);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "before first tool");
-    expect(state.chatMessages[2]).toEqual(firstToolResult);
-    expect(state.chatToolMessages).toEqual([secondLiveToolResult]);
-    expect(state.chatStreamSegments).toEqual([
-      { text: "before second tool", ts: 3, toolCallId: "call_2" },
-    ]);
-    expect(state.chatStream).toBe("Still answering.");
-    expect(state.toolStreamById.size).toBe(1);
-    expect(state.toolStreamById.has("call_2")).toBe(true);
-    expect(state.toolStreamOrder).toEqual(["call_2"]);
-  });
-
-  it("uses segment tool ids when a tool starts before any stream text", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const firstToolResult = {
-      role: "toolResult",
-      toolCallId: "call_1",
-      toolName: "shell",
-      content: [{ type: "text", text: "first output" }],
-      timestamp: 2,
-      __openclaw: { seq: 2 },
-    };
-    const secondToolResult = {
-      role: "toolResult",
-      toolCallId: "call_2",
-      toolName: "shell",
-      content: [{ type: "text", text: "second output" }],
-      timestamp: 4,
-      __openclaw: { seq: 3 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, firstToolResult, secondToolResult],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: "run-1",
-      chatStream: "Still answering.",
-      chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number; toolCallId?: string }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [{ text: "before second tool", ts: 3, toolCallId: "call_2" }];
-    state.chatToolMessages = [firstToolResult, secondToolResult];
-    state.toolStreamById = new Map([
-      ["call_1", { message: firstToolResult }],
-      ["call_2", { message: secondToolResult }],
-    ]);
-    state.toolStreamOrder = ["call_1", "call_2"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(4);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expect(state.chatMessages[1]).toEqual(firstToolResult);
-    expectTextChatMessage(state.chatMessages[2], "assistant", "before second tool");
-    expect(state.chatMessages[3]).toEqual(secondToolResult);
-    expect(requireRecord(state.chatMessages[2]).timestamp).toBe(3);
-    expect(state.chatToolMessages).toEqual([]);
-    expect(state.chatStreamSegments).toEqual([]);
-    expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
-  });
-
-  it("trims accumulated current stream after materializing caught-up tool segments", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const persistedToolResult = {
-      role: "toolResult",
-      toolCallId: "call_1",
-      toolName: "shell",
-      content: [{ type: "text", text: "tool output" }],
-      timestamp: 2,
-      __openclaw: { seq: 2 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, persistedToolResult],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: "run-1",
-      chatStream: "before tool\nafter tool",
-      chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number; toolCallId?: string }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [{ text: "before tool", ts: 1, toolCallId: "call_1" }];
-    state.chatToolMessages = [persistedToolResult];
-    state.toolStreamById = new Map([["call_1", { message: persistedToolResult }]]);
-    state.toolStreamOrder = ["call_1"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(3);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "before tool");
-    expect(state.chatMessages[2]).toEqual(persistedToolResult);
-    expect(state.chatStream).toBe("after tool");
-    expect(state.chatStreamStartedAt).toBe(100);
-    expect(state.chatToolMessages).toEqual([]);
-    expect(state.chatStreamSegments).toEqual([]);
-    expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
-  });
-
-  it("keeps live tool cards when only older history has a persisted tool result", async () => {
-    const olderUser = {
-      role: "user",
-      content: [{ type: "text", text: "older ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const olderToolResult = {
-      role: "toolResult",
-      toolCallId: "call_old",
-      toolName: "shell",
-      content: [{ type: "text", text: "old tool output" }],
-      __openclaw: { seq: 2 },
-    };
-    const latestUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 3 },
-    };
-    const liveToolMessage = {
-      role: "assistant",
-      toolCallId: "call_current",
-      runId: "run-1",
-      content: [{ type: "toolcall", name: "shell", arguments: {} }],
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [olderUser, olderToolResult, latestUser],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [olderUser, olderToolResult, latestUser],
-      chatRunId: "run-1",
-      chatStream: "Still answering.",
-      chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [{ text: "before current tool", ts: 1 }];
-    state.chatToolMessages = [liveToolMessage];
-    state.toolStreamById = new Map([["call_current", { message: liveToolMessage }]]);
-    state.toolStreamOrder = ["call_current"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([olderUser, olderToolResult, latestUser]);
-    expect(state.chatRunId).toBe("run-1");
-    expect(state.chatStream).toBe("Still answering.");
-    expect(state.chatStreamStartedAt).toBe(100);
-    expect(state.chatToolMessages).toEqual([liveToolMessage]);
-    expect(state.chatStreamSegments).toEqual([{ text: "before current tool", ts: 1 }]);
-    expect(state.toolStreamById.size).toBe(1);
-    expect(state.toolStreamOrder).toEqual(["call_current"]);
-  });
-
-  it("clears live tool cards when history catches up with content-block tool ids", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const persistedToolCall = {
-      role: "assistant",
-      content: [
-        {
-          type: "toolCall",
-          id: "call_1",
-          name: "shell",
-          arguments: {},
-        },
-      ],
-      timestamp: 2,
-      __openclaw: { seq: 2 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, persistedToolCall],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: "run-1",
-      chatStream: "Still answering.",
-      chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [{ text: "before tool", ts: 1 }];
-    state.chatToolMessages = [
-      {
-        role: "assistant",
-        toolCallId: "call_1",
-        runId: "run-1",
-        content: [{ type: "toolcall", name: "shell", arguments: {} }],
-      },
-    ];
-    state.toolStreamById = new Map([["call_1", { message: state.chatToolMessages[0] }]]);
-    state.toolStreamOrder = ["call_1"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(3);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "before tool");
-    expect(requireRecord(state.chatMessages[1]).timestamp).toBe(1);
-    expect(state.chatMessages[2]).toEqual(persistedToolCall);
-    expect(state.chatRunId).toBe("run-1");
-    expect(state.chatStream).toBe("Still answering.");
-    expect(state.chatStreamStartedAt).toBe(100);
-    expect(state.chatToolMessages).toEqual([]);
-    expect(state.chatStreamSegments).toEqual([]);
-    expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
-  });
-
-  it("keeps segment-only streamed text when history catches up with tools", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const persistedToolResult = {
-      role: "toolResult",
-      toolCallId: "call_1",
-      toolName: "shell",
-      content: [{ type: "text", text: "tool output" }],
-      timestamp: 2,
-      __openclaw: { seq: 2 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, persistedToolResult],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: "run-1",
-      chatStream: null,
-      chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [{ text: "before tool", ts: 1 }];
-    state.chatToolMessages = [persistedToolResult];
-    state.toolStreamById = new Map([["call_1", { message: persistedToolResult }]]);
-    state.toolStreamOrder = ["call_1"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(3);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "before tool");
-    expect(requireRecord(state.chatMessages[1]).timestamp).toBe(1);
-    expect(state.chatMessages[2]).toEqual(persistedToolResult);
-    expect(state.chatRunId).toBe("run-1");
-    expect(state.chatStream).toBeNull();
-    expect(state.chatStreamStartedAt).toBeNull();
-    expect(state.chatToolMessages).toEqual([]);
-    expect(state.chatStreamSegments).toEqual([]);
-    expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
-  });
-
-  it("materializes orphaned streamed assistant text when history reload is stale", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "first" }],
-      __openclaw: { seq: 1 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
+  it("places materialized streamed text after a persisted user prompt with a later clock", async () => {
+    const userTimestamp = 200;
+    const streamTimestamp = 100;
+    const persistedUser = userText("first", { seq: 1 }, userTimestamp);
+    const { state } = createHistorySnapshot([persistedUser], {
       chatMessages: [persistedUser],
       chatRunId: null,
       chatStream: "Partial answer before history catch-up.",
-      chatStreamStartedAt: 100,
+      chatStreamStartedAt: streamTimestamp,
     });
-
     await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(2);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(
-      state.chatMessages[1],
-      "assistant",
-      "Partial answer before history catch-up.",
+    expectTranscript(
+      state,
+      ["user", "first"],
+      ["assistant", "Partial answer before history catch-up."],
     );
-    expect(state.chatStream).toBeNull();
-    expect(state.chatStreamStartedAt).toBeNull();
-  });
-
-  it("timestamps materialized streamed text after the persisted user prompt", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "first" }],
-      timestamp: 200,
-      __openclaw: { seq: 1 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: null,
-      chatStream: "Partial answer before history catch-up.",
-      chatStreamStartedAt: 100,
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(2);
     expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(
-      state.chatMessages[1],
-      "assistant",
+    expect(renderedMessageTexts(state, "materialized-stream-order")).toEqual([
+      "first",
       "Partial answer before history catch-up.",
-    );
-    expect(requireRecord(state.chatMessages[1]).timestamp).toBe(201);
-    expect(state.chatStream).toBeNull();
-    expect(state.chatStreamStartedAt).toBeNull();
-  });
-
-  it("materializes orphaned segment-only assistant text before clearing caught-up tools", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const persistedToolResult = {
-      role: "toolResult",
-      toolCallId: "call_1",
-      toolName: "shell",
-      content: [{ type: "text", text: "tool output" }],
-      __openclaw: { seq: 2 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, persistedToolResult],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: null,
-      chatStream: null,
-      chatStreamStartedAt: null,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [{ text: "before tool", ts: 1 }];
-    state.chatToolMessages = [persistedToolResult];
-    state.toolStreamById = new Map([["call_1", { message: persistedToolResult }]]);
-    state.toolStreamOrder = ["call_1"];
-    state.toolStreamSyncTimer = null;
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toHaveLength(3);
-    expect(state.chatMessages[0]).toEqual(persistedUser);
-    expectTextChatMessage(state.chatMessages[1], "assistant", "before tool");
-    expect(state.chatMessages[2]).toEqual(persistedToolResult);
-    expect(state.chatStream).toBeNull();
-    expect(state.chatStreamStartedAt).toBeNull();
-    expect(state.chatToolMessages).toEqual([]);
-    expect(state.chatStreamSegments).toEqual([]);
-    expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
-  });
-
-  it("clears streamed assistant text when history already contains the replacement", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const historyAssistant = {
-      role: "assistant",
-      content: [{ type: "text", text: "First visible stream text. More final text." }],
-      __openclaw: { seq: 2 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, historyAssistant],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: "run-1",
-      chatStream: "First visible stream text.",
-      chatStreamStartedAt: 100,
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([persistedUser, historyAssistant]);
+    ]);
+    expect(requireRecord(state.chatMessages[1]).timestamp).toBe(streamTimestamp);
     expect(state.chatStream).toBeNull();
     expect(state.chatStreamStartedAt).toBeNull();
   });
 
   it("keeps live tool cards when history only replaces streamed text", async () => {
-    const persistedUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const historyAssistant = {
-      role: "assistant",
-      content: [{ type: "text", text: "First visible stream text. More final text." }],
-      __openclaw: { seq: 2 },
-    };
-    const liveToolMessage = {
-      role: "assistant",
-      toolCallId: "call_current",
-      runId: "run-1",
-      content: [{ type: "toolcall", name: "shell", arguments: {} }],
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [persistedUser, historyAssistant],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [persistedUser],
-      chatRunId: "run-1",
-      chatStream: "First visible stream text.",
-      chatStreamStartedAt: 100,
-    }) as ChatState & {
-      chatStreamSegments: Array<{ text: string; ts: number }>;
-      chatToolMessages: Record<string, unknown>[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      toolStreamSyncTimer: number | null;
-    };
-    state.chatStreamSegments = [{ text: "First visible stream text.", ts: 90 }];
-    state.chatToolMessages = [liveToolMessage];
-    state.toolStreamById = new Map([["call_current", { message: liveToolMessage }]]);
-    state.toolStreamOrder = ["call_current"];
-    state.toolStreamSyncTimer = null;
-
+    const persistedUser = userText("latest ask", { seq: 1 });
+    const historyAssistant = replyText("First visible stream text. More final text.", { seq: 2 });
+    const state = createLiveToolHistoryState(
+      [persistedUser, historyAssistant],
+      "First visible stream text.",
+      [toolCall("call_current")],
+      [],
+    );
+    const liveToolMessage = state.chatToolMessages[0];
     await loadChatHistory(state);
-
     expect(state.chatMessages).toEqual([persistedUser, historyAssistant]);
     expect(state.chatStream).toBeNull();
     expect(state.chatStreamStartedAt).toBeNull();
     expect(state.chatToolMessages).toEqual([liveToolMessage]);
-    expect(state.chatStreamSegments).toEqual([]);
+    expect(state.chatStreamSegments).toMatchObject([
+      { text: "First visible stream text.", runId: "run-1", persisted: true },
+    ]);
+    expect(visibleParts(state)).toEqual([]);
     expect(state.toolStreamById.size).toBe(1);
-    expect(state.toolStreamOrder).toEqual(["call_current"]);
-  });
-
-  it("keeps local optimistic messages when history reload returns empty", async () => {
-    const optimisticUser = {
-      role: "user",
-      content: [{ type: "text", text: "first ask" }],
-      timestamp: 10,
-    };
-    const optimisticAssistant = {
-      role: "assistant",
-      content: [{ type: "text", text: "first answer" }],
-      timestamp: 11,
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [],
-      thinkingLevel: "low",
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [optimisticUser, optimisticAssistant],
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([optimisticUser, optimisticAssistant]);
-    expect(state.chatStream).toBeNull();
-  });
-
-  it("does not duplicate optimistic tail messages after history catches up", async () => {
-    const optimisticUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      timestamp: 10,
-    };
-    const historyUser = {
-      role: "user",
-      content: [{ type: "text", text: "latest ask" }],
-      __openclaw: { seq: 1 },
-    };
-    const historyAssistant = {
-      role: "assistant",
-      content: [{ type: "text", text: "latest answer" }],
-      __openclaw: { seq: 2 },
-    };
-    const request = vi.fn().mockResolvedValue({
-      messages: [historyUser, historyAssistant],
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [optimisticUser],
-    });
-
-    await loadChatHistory(state);
-
-    expect(state.chatMessages).toEqual([historyUser, historyAssistant]);
+    expect(state.toolStreamOrder).toEqual([buildToolStreamIdentity("run-1", "call_current")]);
   });
 
   it("shows a targeted message when chat history is unauthorized", async () => {
-    const request = vi.fn().mockRejectedValue(
-      new GatewayRequestError({
-        code: "PERMISSION_DENIED",
-        message: "not allowed",
-        details: { code: "AUTH_UNAUTHORIZED" },
-      }),
-    );
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [{ role: "assistant", content: [{ type: "text", text: "old" }] }],
-      chatThinkingLevel: "high",
+    const scopeError = missingScopeErrorShape({
+      missingScope: "operator.read",
+      requiredScopes: ["operator.read"],
+    });
+    const request = vi.fn().mockRejectedValue(new GatewayRequestError(scopeError));
+    const state = createHistoryState(request, {
+      chatMessages: [replyText("old")],
       chatVerboseLevel: "full",
     });
-
     await loadChatHistory(state);
-
     expect(state.chatMessages).toStrictEqual([]);
-    expect(state.chatThinkingLevel).toBeNull();
     expect(state.chatVerboseLevel).toBeNull();
-    expect(state.lastError).toBe(
-      "This connection is missing operator.read, so existing chat history cannot be loaded yet.",
-    );
+    expect(getChatHistoryLoadState(state)).toMatchObject({
+      phase: "failed",
+      message:
+        "This connection doesn’t have read access to chat history. Ask the person who manages your access to grant it.",
+      retryable: false,
+    });
+    expect(state.lastError).toBeNull();
+    expect(state.chatError).toBeNull();
     expect(state.chatLoading).toBe(false);
   });
 
-  it("coalesces duplicate in-flight history loads for the selected session", async () => {
-    const history = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
-    const request = vi.fn(() => history.promise);
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const firstLoad = loadChatHistory(state);
-    const secondLoad = loadChatHistory(state);
-
-    expect(request).toHaveBeenCalledTimes(1);
-    history.resolve({
-      messages: [{ role: "assistant", content: [{ type: "text", text: "ready" }] }],
-      thinkingLevel: "low",
-    });
-    await firstLoad;
-    await secondLoad;
-
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "ready" }] },
-    ]);
-    expect(state.chatThinkingLevel).toBe("low");
-    expect(state.chatLoading).toBe(false);
-  });
-
-  it("preserves a first send appended while the startup history request is in flight", async () => {
-    const history = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
-    const request = vi.fn(() => history.promise);
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const load = loadChatHistory(state);
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-
-    const optimisticMessage = {
-      role: "user",
-      content: [{ type: "text", text: "send before history settles" }],
-      timestamp: 123,
-    };
-    state.chatMessages = [optimisticMessage];
-    state.chatRunId = "run-after-history-start";
-    state.chatStream = "";
-    state.chatStreamStartedAt = 456;
-
-    history.resolve({ messages: [], thinkingLevel: "low" });
-    await load;
-
-    expect(state.chatMessages).toEqual([optimisticMessage]);
-    expect(state.chatRunId).toBe("run-after-history-start");
-    expect(state.chatStream).toBe("");
-    expect(state.chatStreamStartedAt).toBe(456);
-    expect(state.chatThinkingLevel).toBe("low");
-    expect(state.chatLoading).toBe(false);
-  });
-
-  it("preserves late assistant messages when startup history only catches up to the user turn", async () => {
-    const history = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
-    const request = vi.fn(() => history.promise);
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const load = loadChatHistory(state);
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-
-    const userMessage = {
-      role: "user",
-      content: [{ type: "text", text: "send before history settles" }],
-      timestamp: 123,
-    };
-    const assistantMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "answer before history catches up" }],
-      timestamp: 456,
-    };
-    state.chatMessages = [userMessage, assistantMessage];
-
-    history.resolve({ messages: [userMessage], thinkingLevel: "low" });
-    await load;
-
-    expect(state.chatMessages).toEqual([userMessage, assistantMessage]);
-    expect(state.chatThinkingLevel).toBe("low");
-    expect(state.chatLoading).toBe(false);
-  });
-
-  it("keeps repeated late prompts when startup history only has an older matching prompt", async () => {
-    const history = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
-    const request = vi.fn(() => history.promise);
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const load = loadChatHistory(state);
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
-
-    const repeatedPrompt = {
-      role: "user",
-      content: [{ type: "text", text: "continue" }],
-      timestamp: 200,
-    };
-    state.chatMessages = [repeatedPrompt];
-
-    history.resolve({
-      messages: [
-        {
-          role: "user",
-          content: [{ type: "text", text: "continue" }],
-          timestamp: 100,
-        },
-      ],
-      thinkingLevel: "low",
-    });
-    await load;
-
-    expect(state.chatMessages).toEqual([
-      {
-        role: "user",
-        content: [{ type: "text", text: "continue" }],
-        timestamp: 100,
-      },
-      repeatedPrompt,
-    ]);
-    expect(state.chatThinkingLevel).toBe("low");
-    expect(state.chatLoading).toBe(false);
-  });
-
-  it("starts a fresh same-session history load after local messages change", async () => {
-    const staleRequest = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
-    const freshRequest = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
+  it("refreshes history for a new pending source and coalesces unchanged receipt queries", async () => {
+    const staleHistory = createDeferred<HistoryResult>();
+    const currentHistory = createDeferred<HistoryResult>();
+    const currentHistoryStarted = createDeferred();
     const request = vi
       .fn()
-      .mockImplementationOnce(() => staleRequest.promise)
-      .mockImplementationOnce(() => freshRequest.promise);
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-    });
-
-    const staleLoad = loadChatHistory(state);
-    state.chatMessages = [{ role: "user", content: [{ type: "text", text: "new local ask" }] }];
-    const freshLoad = loadChatHistory(state);
-
-    expect(request).toHaveBeenCalledTimes(2);
-    staleRequest.resolve({
-      messages: [{ role: "assistant", content: [{ type: "text", text: "old history" }] }],
-    });
-    await staleLoad;
-    expect(state.chatMessages).toEqual([
-      { role: "user", content: [{ type: "text", text: "new local ask" }] },
-    ]);
-
-    freshRequest.resolve({
-      messages: [{ role: "assistant", content: [{ type: "text", text: "fresh history" }] }],
-    });
-    await freshLoad;
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "fresh history" }] },
-    ]);
-  });
-
-  it("ignores stale history responses after switching sessions", async () => {
-    const mainRequest = createDeferred<{
-      messages: Array<unknown>;
-      thinkingLevel?: string;
-      verboseLevel?: string;
-    }>();
-    const otherRequest = createDeferred<{
-      messages: Array<unknown>;
-      thinkingLevel?: string;
-      verboseLevel?: string;
-    }>();
-    const request = vi.fn((_method: string, params?: { sessionKey?: string }) => {
-      if (params?.sessionKey === "main") {
-        return mainRequest.promise;
-      }
-      if (params?.sessionKey === "other") {
-        return otherRequest.promise;
-      }
-      throw new Error(`Unexpected sessionKey: ${String(params?.sessionKey)}`);
-    });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
-      chatMessages: [{ role: "assistant", content: [{ type: "text", text: "visible old" }] }],
-    });
-
+      .mockImplementationOnce(() => staleHistory.promise)
+      .mockImplementationOnce(() => {
+        currentHistoryStarted.resolve();
+        return currentHistory.promise;
+      });
+    const state = createHistoryState(request);
     const firstLoad = loadChatHistory(state);
-    state.sessionKey = "other";
+    const pending = userText("new local ask", {
+      idempotencyKey: "same-session-pending-run:user",
+    });
+    projectChatMessageEvent(state, {
+      type: "sendPending",
+      runId: "same-session-pending-run",
+      message: pending,
+    });
     const secondLoad = loadChatHistory(state);
+    const thirdLoad = loadChatHistory(state);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]?.[1]).not.toHaveProperty("inputRunIds");
+    expect(state.chatMessages).toEqual([pending]);
 
-    mainRequest.resolve({
-      messages: [{ role: "assistant", content: [{ type: "text", text: "main history" }] }],
-      thinkingLevel: "high",
-      verboseLevel: "full",
+    staleHistory.resolve(createAssistantHistory("stale history"));
+    await currentHistoryStarted.promise;
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[1]?.[1]).toMatchObject({
+      inputRunIds: ["same-session-pending-run"],
     });
-    await firstLoad;
-
+    expect(state.chatMessages).toEqual([pending]);
     expect(state.chatLoading).toBe(true);
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "visible old" }] },
-    ]);
-    expect(state.chatThinkingLevel).toBeNull();
-    expect(state.chatVerboseLevel).toBeNull();
-
-    otherRequest.resolve({
-      messages: [{ role: "assistant", content: [{ type: "text", text: "other history" }] }],
-      thinkingLevel: "low",
-      verboseLevel: "full",
+    const persisted = replyText("persisted history", {
+      id: "same-session-history-assistant",
+      seq: 1,
     });
-    await secondLoad;
-
+    currentHistory.resolve({ messages: [persisted] });
+    await Promise.all([firstLoad, secondLoad, thirdLoad]);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(state.chatMessages).toEqual([persisted, pending]);
     expect(state.chatLoading).toBe(false);
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "other history" }] },
-    ]);
-    expect(state.chatThinkingLevel).toBe("low");
-    expect(state.chatVerboseLevel).toBe("full");
   });
+
+  it.each(["success", "error"] as const)(
+    "rejects stale %s and cleanup after reconnect",
+    async (outcome) => {
+      const staleRequest = createDeferred<HistoryResult>();
+      const freshRequest = createDeferred<HistoryResult>();
+      const request = vi
+        .fn()
+        .mockImplementationOnce(() => staleRequest.promise)
+        .mockImplementationOnce(() => freshRequest.promise);
+      const client = createTestClient(request);
+      const visibleMessage = replyText("visible before reconnect");
+      const state = createHistoryStateForClient(client, {
+        chatMessages: [visibleMessage],
+        connectionEpoch: 1,
+      });
+      const staleLoad = loadChatHistory(state);
+      state.connected = false;
+      state.connectionEpoch = 2;
+      state.connected = true;
+      state.connectionEpoch = 3;
+      const freshLoad = outcome === "success" ? loadChatHistory(state) : undefined;
+      if (outcome === "success") {
+        expect(request).toHaveBeenCalledTimes(2);
+        staleRequest.resolve(createAssistantHistory("stale history", { thinkingLevel: "high" }));
+      } else {
+        state.chatLoading = true;
+        staleRequest.reject(new Error("stale history failure"));
+      }
+      await staleLoad;
+      expect(state.chatMessages).toEqual([visibleMessage]);
+      expect(state.chatLoading).toBe(true);
+      if (outcome === "success") {
+        freshRequest.resolve(createAssistantHistory("fresh history", { thinkingLevel: "low" }));
+        await freshLoad;
+        expect(state.chatMessages).toEqual([replyText("fresh history")]);
+        expect(state.chatLoading).toBe(false);
+      } else {
+        expect(state.lastError).toBeNull();
+        expect(state.chatError).toBeNull();
+        expect(getChatHistoryLoadState(state)).toMatchObject({ phase: "pending-connection" });
+      }
+    },
+  );
 
   it("ignores stale global history responses after switching selected agents", async () => {
-    const workRequest = createDeferred<{ messages: Array<unknown>; thinkingLevel?: string }>();
+    const workRequest = createDeferred<HistoryResult>();
     const request = vi.fn((_method: string, params?: { agentId?: string; sessionKey?: string }) => {
       if (params?.sessionKey === "global" && params.agentId === "work") {
         return workRequest.promise;
       }
       throw new Error(`Unexpected request: ${JSON.stringify(params)}`);
     });
-    const state = createState({
-      connected: true,
-      client: { request } as unknown as ChatState["client"],
+    const state = createHistoryState(request, {
       sessionKey: "global",
       assistantAgentId: "work",
       agentsList: { defaultId: "main" },
-      chatMessages: [{ role: "assistant", content: [{ type: "text", text: "visible old" }] }],
+      chatMessages: [replyText("visible old")],
     });
-
     const load = loadChatHistory(state);
     state.assistantAgentId = "main";
-    workRequest.resolve({
-      messages: [{ role: "assistant", content: [{ type: "text", text: "work history" }] }],
-      thinkingLevel: "high",
-    });
+    workRequest.resolve(createAssistantHistory("work history", { thinkingLevel: "high" }));
     await load;
-
     expect(state.chatLoading).toBe(false);
-    expect(state.chatMessages).toEqual([
-      { role: "assistant", content: [{ type: "text", text: "visible old" }] },
-    ]);
-    expect(state.chatThinkingLevel).toBeNull();
+    expect(state.chatMessages).toEqual([replyText("visible old")]);
   });
+});
+
+function createAbortDiagnosticState(runId = "run-validation-abort") {
+  return runningSession("Partial assistant reply", { chatRunId: runId, chatRunError: null });
+}
+
+describe("aborted chat diagnostics", () => {
+  it("keeps first-terminal provider sign-out killed and interrupted", () => {
+    const stopReason = "auth-revoked";
+    const expectedError =
+      "This reply stopped because the provider was signed out. Sign in again or choose another model.";
+    const state = createAbortDiagnosticState();
+    receive(state, "aborted", {
+      runId: "run-validation-abort",
+      stopReason,
+    });
+    expect(state.chatRunError?.summary ?? null).toBe(expectedError);
+    expect(state.chatRunStatus).toMatchObject({
+      phase: "interrupted",
+      runId: "run-validation-abort",
+      sessionKey: "main",
+    });
+    expect(state.lastLocalTerminalReconcile?.sessionStatus).toBe("killed");
+    expect(state.sessionsResult?.sessions[0]).toMatchObject({
+      activeRunIds: [],
+      hasActiveRun: false,
+      status: "killed",
+    });
+    expect(state.chatRunId).toBeNull();
+  });
+
+  it.each(["pending", "completed"] as const)(
+    "does not restore an old diagnostic after a newer %s send",
+    (phase) => {
+      const state = createAbortDiagnosticState("run-old");
+      receive(state, "aborted", { runId: "run-old" });
+      if (phase === "pending") {
+        state.chatQueue = [pendingSend("run-new")];
+      } else {
+        state.chatRunId = "run-new";
+        state.chatStream = "New final answer";
+        receive(state, "final", {
+          runId: "run-new",
+          message: replyText("New final answer"),
+        });
+      }
+      receive(state, "aborted", {
+        runId: "run-old",
+        errorMessage: "edit tool validation failed: invalid arguments",
+      });
+      expect(state.chatRunError).toBeNull();
+      expect(state.lastLocalTerminalReconcile?.runId).toBe(
+        phase === "pending" ? "run-old" : "run-new",
+      );
+      expect(state.chatRunId).toBeNull();
+      if (phase === "completed") {
+        expect(state.chatMessages.at(-1)).toMatchObject(replyText("New final answer"));
+      }
+    },
+  );
 });

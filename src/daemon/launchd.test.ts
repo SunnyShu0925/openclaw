@@ -1,85 +1,133 @@
-// Launchd tests cover macOS service plist generation and command handling.
-import { PassThrough } from "node:stream";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { deleteTestEnvValue, setTestEnvValue } from "../test-utils/env.js";
-import { GATEWAY_SERVICE_KIND, GATEWAY_SERVICE_MARKER } from "./constants.js";
+await vi.hoisted(() => import("./launchd-ancestry.test-support.js"));
+import "./launchd-fs.mocks.test-support.js";
+import fsSync from "node:fs";
+import fs from "node:fs/promises";
+import nodePath from "node:path";
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_VITEST_TEST_TIMEOUT_MS } from "../../test/vitest/vitest.timeouts.js";
 import {
-  LAUNCH_AGENT_ENV_WRAPPER_SHELL,
-  LAUNCH_AGENT_EXIT_TIMEOUT_SECONDS,
-  LAUNCH_AGENT_PROCESS_TYPE,
-  LAUNCH_AGENT_STDIN_PATH,
-  LAUNCH_AGENT_THROTTLE_INTERVAL_SECONDS,
-  LAUNCH_AGENT_UMASK_DECIMAL,
-} from "./launchd-plist.js";
+  normalizeStateDirEnv,
+  resolveConfigPathCandidate,
+  resolveStateDir,
+} from "../config/paths.js";
+import { loadGlobalRuntimeDotEnvFilesCore } from "../infra/dotenv-global-core.js";
+import { withUserPathBaseDirectory } from "../infra/home-dir.js";
+import type { PortListener } from "../infra/ports-types.js";
+import { CommandProcessCleanupError } from "../process/exec-result.js";
+import { writeLauncher } from "../update/launcher.js";
 import {
+  ENV,
+  DOMAIN,
+  SERVICE_ID,
+  GUI_UNAVAILABLE,
+  setLaunchAgentPlist,
+  setGatewayPlist,
+  setRemovalLaunchAgent,
+  launchdRestartHandoffState,
+  launchdSystemState,
+  cleanStaleGatewayProcessesSync,
+  nativeListenerMembership,
+  launchctlSpawnSync,
+  inspectPortUsage,
+  probePortUsage,
+  formatPortDiagnostics,
+  resolveGatewayServiceProbeHosts,
+  setLegacyGatewayLaunchAgentPlist,
   installLaunchAgent,
-  disableCurrentOpenClawUpdateLaunchdJob,
-  disableOpenClawUpdateLaunchdJob,
-  findStaleOpenClawUpdateLaunchdJobs,
-  parseLaunchctlPrint,
-  parseLaunchctlListOpenClawUpdateJobs,
+  isPidDefinitelyDead,
+} from "./launchd-ancestry.test-support.js";
+import * as currentService from "./launchd-current-service.js";
+import { LAUNCH_AGENT_ENV_FILE_HEADER } from "./launchd-env-wrapper.js";
+import * as launchdExec from "./launchd-exec.js";
+import {
+  installLaunchAgent as installNativeLaunchAgent,
+  stageLaunchAgent,
+} from "./launchd-install.js";
+import {
+  captureOutput,
+  createDefaultLaunchdEnv,
+  createLaunchdEnvWithGatewayPort,
+  defaultLaunchAgentFixture,
+  launchAgentControlFixture,
+  defaultProgramArguments,
+} from "./launchd-install.test-support.js";
+import { isLaunchAgentOperatorDisabled } from "./launchd-operator-disable.js";
+import {
+  decodeLaunchdPlistMetadata,
+  LAUNCH_AGENT_ENV_WRAPPER_SHELL,
+  retargetLaunchAgentPlist,
+} from "./launchd-plist.js";
+import * as launchdRuntime from "./launchd-runtime.js";
+import {
+  captureLaunchAgentInstallFiles,
+  resolveLaunchAgentPlistPath,
+} from "./launchd-service-files.js";
+import { launchdTestState as state } from "./launchd-state.test-support.js";
+import {
+  isLaunchAgentEnabled,
   readLaunchAgentProgramArguments,
-  readLaunchAgentRuntime,
   repairLaunchAgentBootstrap,
   restartLaunchAgent,
-  resolveLaunchAgentPlistPath,
+  startLaunchAgent,
   stopLaunchAgent,
+  uninstallLaunchAgent,
 } from "./launchd.js";
+import { buildServiceEnvironment } from "./service-env.js";
+import { publishServiceFile } from "./service-stage.js";
+import { standaloneManifestFixture } from "./standalone-manifest.test-support.js";
 
-const state = vi.hoisted(() => ({
-  launchctlCalls: [] as string[][],
-  listOutput: "",
-  printOutput: "",
-  printNotLoadedRemaining: 0,
-  printError: "",
-  printCode: 1,
-  printFailuresRemaining: 0,
-  bootstrapError: "",
-  bootstrapCode: 1,
-  bootstrapLoadsServiceOnFailure: false,
-  kickstartError: "",
-  kickstartCode: 1,
-  kickstartFailuresRemaining: 0,
-  disableError: "",
-  disableCode: 1,
-  stopError: "",
-  stopCode: 1,
-  bootoutError: "",
-  bootoutCode: 1,
-  serviceLoaded: true,
-  serviceRunning: true,
-  stopLeavesRunning: false,
-  dirs: new Set<string>(),
-  dirModes: new Map<string, number>(),
-  files: new Map<string, string>(),
-  fileModes: new Map<string, number>(),
-  fileWrites: [] as Array<{ path: string; data: string }>,
-}));
-const launchdRestartHandoffState = vi.hoisted(() => ({
-  scheduleDetachedLaunchdRestartHandoff: vi.fn<
-    (_params: unknown) => { ok: boolean; pid?: number; detail?: string }
-  >(() => ({ ok: true, pid: 7331 })),
-}));
-const cleanStaleGatewayProcessesSync = vi.hoisted(() =>
-  vi.fn<(port?: number) => number[]>(() => []),
-);
-const inspectPortUsage = vi.hoisted(() =>
-  vi.fn(async () => ({ port: 18789, status: "free", listeners: [], hints: [] })),
-);
-const probePortUsage = vi.hoisted(() =>
-  vi.fn<typeof import("../infra/ports-probe.js").probePortUsage>(async () => "free"),
-);
-const formatPortDiagnostics = vi.hoisted(() => vi.fn(() => ["Port 18789 is already in use."]));
-const defaultProgramArguments = ["node", "-e", "process.exit(0)"];
+const ENV_FILE = "/Users/test/.openclaw/service-env/ai.openclaw.gateway.env";
+const WRAPPER = "/Users/test/.openclaw/service-env/ai.openclaw.gateway-env-wrapper.sh";
+const PLIST = resolveLaunchAgentPlistPath(ENV);
+const PREVIOUS_ARGS = ["/previous/node", "/previous/openclaw.mjs", "gateway"];
+const WRAPPED_ARGS = [
+  LAUNCH_AGENT_ENV_WRAPPER_SHELL,
+  WRAPPER,
+  ENV_FILE,
+  ...defaultProgramArguments,
+];
+const BOOTSTRAP_EXISTS =
+  "Could not bootstrap service: 5: Input/output error: already exists in domain for gui/501";
+const BOOTSTRAP_PROGRESS = "Bootstrap failed: 37: Operation already in progress";
+const { scheduleDetachedLaunchdRestartHandoff: handoff } = launchdRestartHandoffState;
 
-function countMatching<T>(items: readonly T[], predicate: (item: T) => boolean): number {
-  let count = 0;
-  for (const item of items) {
-    if (predicate(item)) {
-      count += 1;
-    }
-  }
-  return count;
+function install(overrides?: Parameters<typeof defaultLaunchAgentFixture>[1]) {
+  return installLaunchAgent(defaultLaunchAgentFixture(ENV, overrides));
+}
+
+async function repairDirectGateway() {
+  const programArguments = PREVIOUS_ARGS.with(1, "/previous/openclaw-launcher.mjs");
+  const files = await captureLaunchAgentInstallFiles(ENV);
+  const original = expectDefined(files.originals.get(PLIST)?.snapshot, "saved LaunchAgent");
+  const args = { ...defaultLaunchAgentFixture(ENV), programArguments };
+  return installNativeLaunchAgent(args, {
+    files,
+    stage: async () => {
+      await publishServiceFile({
+        filePath: PLIST,
+        contents: await retargetLaunchAgentPlist(original.contents, programArguments),
+        mode: original.mode,
+        definitionTransaction: files.hooks,
+      });
+    },
+    commitPin: vi.fn(),
+  });
+}
+
+function control(overrides?: Parameters<typeof launchAgentControlFixture>[1]) {
+  return launchAgentControlFixture(ENV, overrides);
+}
+
+function expectCommands(commands: string) {
+  expect(launchctlCommandNames()).toEqual(commands ? commands.split(" ") : []);
+}
+
+function expectProtectedCleanup(port: number) {
+  expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(
+    port,
+    expect.objectContaining({ resolveProtectedPid: expect.any(Function) }),
+  );
 }
 
 function readPlistProgramArgumentStrings(plist: string): string[] {
@@ -89,1997 +137,1720 @@ function readPlistProgramArgumentStrings(plist: string): string[] {
   );
 }
 
-function createDefaultLaunchdEnv(): Record<string, string | undefined> {
-  return {
-    HOME: "/Users/test",
-    OPENCLAW_PROFILE: "default",
-  };
+function mockPort(port: number, status: "free" | "busy", listeners: PortListener[] = []) {
+  inspectPortUsage.mockResolvedValue({ port, status, listeners, hints: [] });
 }
 
-async function withProcessEnv<T>(
-  overrides: Record<string, string | undefined>,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const previous = new Map<string, string | undefined>();
-  for (const key of Object.keys(overrides)) {
-    previous.set(key, process.env[key]);
-    const value = overrides[key];
-    if (value === undefined) {
-      deleteTestEnvValue(key);
-    } else {
-      setTestEnvValue(key, value);
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    for (const [key, value] of previous) {
-      if (value === undefined) {
-        deleteTestEnvValue(key);
-      } else {
-        setTestEnvValue(key, value);
-      }
-    }
-  }
-}
-
-async function runStopLaunchAgentWithFakeTimers(args: Parameters<typeof stopLaunchAgent>[0]) {
+async function runWithFakeTimers<T>(run: () => Promise<T>): Promise<T> {
   vi.useFakeTimers();
   try {
-    const stopPromise = stopLaunchAgent(args)
-      .then(() => ({ ok: true as const }))
-      .catch((error: unknown) => ({ ok: false as const, error }));
-    await vi.runAllTimersAsync();
-    const result = await stopPromise;
-    if (!result.ok) {
-      throw result.error;
-    }
+    let settled = false;
+    const pending = run();
+    const markSettled = () => {
+      settled = true;
+    };
+    void pending.then(markSettled, markSettled);
+    await vi.waitFor(
+      async () => {
+        await vi.runAllTimersAsync();
+        expect(settled).toBe(true);
+      },
+      { timeout: DEFAULT_VITEST_TEST_TIMEOUT_MS - 1000 },
+    );
+    return await pending;
   } finally {
     vi.useRealTimers();
   }
-}
-
-function expectLaunchctlEnableBootstrapOrder(env: Record<string, string | undefined>) {
-  const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-  const label = "ai.openclaw.gateway";
-  const plistPath = resolveLaunchAgentPlistPath(env);
-  const serviceId = `${domain}/${label}`;
-  const enableIndex = state.launchctlCalls.findIndex(
-    (c) => c[0] === "enable" && c[1] === serviceId,
-  );
-  const bootstrapIndex = state.launchctlCalls.findIndex(
-    (c) => c[0] === "bootstrap" && c[1] === domain && c[2] === plistPath,
-  );
-
-  expect(enableIndex).toBeGreaterThanOrEqual(0);
-  expect(bootstrapIndex).toBeGreaterThanOrEqual(0);
-  expect(enableIndex).toBeLessThan(bootstrapIndex);
-
-  return { domain, label, serviceId, bootstrapIndex };
-}
-
-async function expectRestartLaunchAgentKickstartFailure(
-  env: Record<string, string | undefined>,
-): Promise<void> {
-  await expect(
-    restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    }),
-  ).rejects.toThrow("launchctl kickstart failed: Input/output error");
 }
 
 function launchctlCommandNames(): string[] {
   return state.launchctlCalls.map(([command]) => command ?? "");
 }
 
-function normalizeLaunchctlArgs(file: string, args: string[]): string[] {
-  if (file === "launchctl") {
-    return args;
-  }
-  const idx = args.indexOf("launchctl");
-  if (idx >= 0) {
-    return args.slice(idx + 1);
-  }
-  return args;
+function createSystemOwnershipError(status: "loaded" | "unverifiable" = "loaded"): Error {
+  const details = {
+    unverifiable: { operation: "launchctl", detail: "permission denied" },
+    loaded: {},
+  };
+  return Object.assign(new Error(`system ownership blocked: ${status}`), {
+    code: "SYSTEM_LAUNCH_DAEMON_OWNERSHIP",
+    ownership: { status, serviceTarget: "system/ai.openclaw.gateway", ...details[status] },
+  });
 }
 
-vi.mock("./exec-file.js", () => ({
-  execFileUtf8: vi.fn(async (file: string, args: string[]) => {
-    const call = normalizeLaunchctlArgs(file, args);
-    state.launchctlCalls.push(call);
-    if (call[0] === "list") {
-      return { stdout: state.listOutput, stderr: "", code: 0 };
+describe("launchd bootstrap repair", () => {
+  it.each([
+    ["loaded", "system-launchdaemon-conflict"],
+    ["unverifiable", "system-launchdaemon-unverifiable"],
+  ] as const)(
+    "returns typed %s system ownership failures before rewriting",
+    async (status, expected) => {
+      launchdSystemState.assertNoSystemLaunchDaemonOwnership.mockRejectedValueOnce(
+        createSystemOwnershipError(status),
+      );
+
+      const repair = await repairLaunchAgentBootstrap({ env: ENV });
+
+      expect(repair).toEqual({
+        ok: false,
+        status: expected,
+        detail: `system ownership blocked: ${status}`,
+      });
+      expect(state.fileWrites).toEqual([]);
+      expect(state.launchctlCalls).toEqual([]);
+    },
+  );
+
+  it("migrates inline secrets before making an existing plist readable", async () => {
+    const warn = vi.fn();
+    const secret = "legacy-secret";
+    state.files.set(WRAPPER, "custom wrapper");
+    setGatewayPlist(defaultProgramArguments, { OPENAI_API_KEY: secret });
+    state.fileModes.set(PLIST, 0o600);
+
+    await expect(repairLaunchAgentBootstrap({ env: ENV, warn })).resolves.toEqual({
+      ok: true,
+      status: "repaired",
+    });
+    expect(launchctlCommandNames()).toEqual(expect.arrayContaining(["enable", "bootstrap"]));
+    expect(launchctlCommandNames().indexOf("enable")).toBeLessThan(
+      launchctlCommandNames().indexOf("bootstrap"),
+    );
+    expect(launchctlCommandNames()).not.toContain("kickstart");
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("custom behavior"));
+    expect(state.files.get(PLIST)).not.toContain(secret);
+    expect(state.fileModes.get(PLIST)).toBe(0o644);
+    expect(state.files.get(ENV_FILE)).toContain(secret);
+  });
+
+  it("starts an unloaded demand-only job without opting it into login startup or respawn", async () => {
+    setLegacyGatewayLaunchAgentPlist(PLIST, [
+      "<key>RunAtLoad</key><false/>",
+      "<key>KeepAlive</key><false/>",
+    ]);
+    Object.assign(state, {
+      serviceLoaded: false,
+      serviceRunning: false,
+      bootstrapStartsService: false,
+    });
+    await expect(repairLaunchAgentBootstrap({ env: ENV })).resolves.toMatchObject({ ok: true });
+    expect(state.serviceRunning).toBe(true);
+    await expect(decodeLaunchdPlistMetadata(await fs.readFile(PLIST))).resolves.toMatchObject({
+      RunAtLoad: false,
+      KeepAlive: false,
+    });
+  });
+
+  const repaired = { ok: true, status: "already-loaded" } as const;
+  const missingDomain = "Could not find domain for user gui: 999999";
+  const kickstartDenied = "launchctl kickstart failed: permission denied";
+  it.each<[string, Partial<typeof state>, Awaited<ReturnType<typeof repairLaunchAgentBootstrap>>]>([
+    [BOOTSTRAP_PROGRESS, { bootstrapCode: 37 }, repaired],
+    [BOOTSTRAP_EXISTS, { serviceRunning: false }, repaired],
+    [
+      BOOTSTRAP_EXISTS,
+      { bootstrapTermination: "timeout", serviceRunning: false },
+      { ok: false, status: "bootstrap-failed", detail: BOOTSTRAP_EXISTS },
+    ],
+    [
+      missingDomain,
+      {},
+      { ok: false, status: "gui-session-unavailable", detail: missingDomain, domain: DOMAIN },
+    ],
+    [
+      BOOTSTRAP_PROGRESS,
+      {
+        bootstrapCode: 37,
+        serviceRunning: false,
+        kickstartError: kickstartDenied,
+        kickstartFailuresRemaining: 1,
+      },
+      { ok: false, status: "kickstart-failed", detail: kickstartDenied },
+    ],
+  ])("classifies repair result for %s (%j)", async (detail, overrides, expected) => {
+    Object.assign(state, { bootstrapError: detail }, overrides);
+    const needsKickstart = !state.serviceRunning && state.bootstrapTermination === "exit";
+    await expect(repairLaunchAgentBootstrap({ env: ENV })).resolves.toEqual(expected);
+    expect(state.launchctlCalls.filter((call) => call[0] === "kickstart")).toEqual(
+      needsKickstart ? [["kickstart", SERVICE_ID]] : [],
+    );
+  });
+});
+
+describe("launchd uninstall", () => {
+  beforeEach(() => setRemovalLaunchAgent());
+
+  it.each([
+    "app",
+    "tunnel",
+    "caller node marker",
+    "other profile",
+    "other state",
+    "inherited state",
+    "unreadable",
+    "foreign loaded",
+    "Program override",
+    "runtime env",
+    "dependency command",
+    "bun cwd foreign",
+    "bun cwd owned",
+    "lexical selector",
+    "lexical entrypoint",
+    "bun filesystem owned",
+    "bun filesystem foreign",
+    "standalone",
+    "resident",
+    "edited resident",
+    "dangling symlink",
+    "unverifiable job",
+    "owned",
+    "absent",
+  ])("only removes its own Gateway (%s)", async (kind) => {
+    const profile =
+      kind === "app" || kind === "caller node marker"
+        ? "mac"
+        : kind === "tunnel"
+          ? "ssh-tunnel"
+          : "work";
+    const resident = kind === "resident" || kind === "edited resident";
+    const env = {
+      HOME: resident ? state.fsRoot : ENV.HOME,
+      OPENCLAW_PROFILE: profile,
+      ...(kind === "lexical selector"
+        ? { OPENCLAW_STATE_DIR: nodePath.join(state.fsRoot, "other", "work") }
+        : {}),
+      ...(kind === "caller node marker" ? { OPENCLAW_SERVICE_KIND: "node" } : {}),
+    };
+    const label = "ai.openclaw." + profile;
+    const plistPath = resolveLaunchAgentPlistPath(env);
+    const root = nodePath.join(state.fsRoot, "package");
+    const entry =
+      kind === "dependency command"
+        ? nodePath.join(root, "node_modules", "other-tool", "cli.js")
+        : nodePath.join(root, "openclaw.mjs");
+    const bunCwd = kind === "bun cwd foreign" || kind === "bun cwd owned";
+    const bunFilesystem = kind === "bun filesystem owned" || kind === "bun filesystem foreign";
+    const worker = nodePath.join(state.fsRoot, "worker");
+    const standalone = nodePath.join(state.fsRoot, "standalone", "bun");
+    const prefix = nodePath.join(state.fsRoot, ".openclaw", "git-install");
+    const launcher = nodePath.join(prefix, "openclaw-launcher.mjs");
+    const args =
+      kind === "app" || kind === "caller node marker"
+        ? ["/Applications/OpenClaw.app/Contents/MacOS/OpenClaw"]
+        : kind === "tunnel"
+          ? ["/usr/bin/ssh", "-N", "gateway.example"]
+          : kind === "standalone"
+            ? [standalone, "gateway"]
+            : resident
+              ? ["/usr/bin/node", launcher, "gateway"]
+              : bunCwd
+                ? [
+                    "/usr/bin/bun",
+                    "--cwd",
+                    kind === "bun cwd owned" ? root : worker,
+                    "./dist/index.js",
+                    "gateway",
+                  ]
+                : kind === "lexical entrypoint" || bunFilesystem
+                  ? [
+                      bunFilesystem ? "/usr/bin/bun" : "/usr/bin/node",
+                      "link/../dist/index.js",
+                      "gateway",
+                    ]
+                  : [
+                      "/usr/bin/node",
+                      ...(kind === "runtime env" ? ["--env-file=/other/env"] : []),
+                      entry,
+                      "gateway",
+                    ];
+    setRemovalLaunchAgent(env, label, args, {
+      HOME: env.HOME!,
+      OPENCLAW_PROFILE: kind === "other profile" ? "other" : profile,
+      ...(kind === "other state" ? { OPENCLAW_STATE_DIR: "/other/state" } : {}),
+      ...(kind === "lexical selector" ? { OPENCLAW_STATE_DIR: "link/../work" } : {}),
+    });
+    if (bunCwd || kind === "lexical entrypoint" || bunFilesystem) {
+      for (const [directory, name] of [
+        [root, "openclaw"],
+        [worker, "worker"],
+      ] as const) {
+        fsSync.mkdirSync(nodePath.join(directory, "dist"), { recursive: true });
+        fsSync.writeFileSync(nodePath.join(directory, "package.json"), JSON.stringify({ name }));
+        fsSync.writeFileSync(nodePath.join(directory, "dist", "index.js"), "");
+      }
     }
-    if (call[0] === "print") {
-      if (state.printNotLoadedRemaining > 0) {
-        state.printNotLoadedRemaining -= 1;
-        return { stdout: "", stderr: "Could not find service", code: 113 };
-      }
-      if (state.printError && state.printFailuresRemaining > 0) {
-        state.printFailuresRemaining -= 1;
-        return { stdout: "", stderr: state.printError, code: state.printCode };
-      }
-      if (!state.serviceLoaded) {
-        return { stdout: "", stderr: "Could not find service", code: 113 };
-      }
-      if (state.printOutput) {
-        return { stdout: state.printOutput, stderr: "", code: 0 };
-      }
-      if (!state.serviceRunning) {
-        return { stdout: ["state = waiting", "pid = 0"].join("\n"), stderr: "", code: 0 };
-      }
-      return { stdout: ["state = running", "pid = 4242"].join("\n"), stderr: "", code: 0 };
+    if (kind === "lexical entrypoint" || bunFilesystem) {
+      const targetRoot = kind === "bun filesystem foreign" ? worker : root;
+      const launchRoot = kind === "bun filesystem foreign" ? root : worker;
+      fsSync.mkdirSync(nodePath.join(targetRoot, "child"), { recursive: true });
+      fsSync.symlinkSync(
+        nodePath.join(targetRoot, "child"),
+        nodePath.join(launchRoot, "link"),
+        "dir",
+      );
     }
-    if (call[0] === "disable" && state.disableError) {
-      return { stdout: "", stderr: state.disableError, code: state.disableCode };
+    if (kind === "lexical selector") {
+      const target = nodePath.join(state.fsRoot, "other", "child");
+      for (const directory of [target, nodePath.join(root, "work"), env.OPENCLAW_STATE_DIR!]) {
+        fsSync.mkdirSync(directory, { recursive: true });
+      }
+      fsSync.symlinkSync(target, nodePath.join(root, "link"), "dir");
+      const startupEnv = { HOME: env.HOME!, OPENCLAW_STATE_DIR: "link/../work" };
+      withUserPathBaseDirectory(root, () => normalizeStateDirEnv(startupEnv));
+      expect(startupEnv.OPENCLAW_STATE_DIR).toBe(nodePath.join(root, "work"));
     }
-    if (call[0] === "stop") {
-      if (state.stopError) {
-        return { stdout: "", stderr: state.stopError, code: state.stopCode };
-      }
-      if (!state.stopLeavesRunning) {
-        state.serviceRunning = false;
-      }
-      return { stdout: "", stderr: "", code: 0 };
+    if (bunCwd || kind === "lexical selector" || kind === "lexical entrypoint" || bunFilesystem) {
+      const workingDirectory =
+        kind === "bun cwd owned" || kind === "lexical entrypoint" || kind === "bun filesystem owned"
+          ? worker
+          : root;
+      state.files.set(
+        plistPath,
+        state.files
+          .get(plistPath)!
+          .replace(
+            "<key>ProgramArguments</key>",
+            `<key>WorkingDirectory</key><string>${workingDirectory}</string><key>ProgramArguments</key>`,
+          ),
+      );
+      state.printOutput += `\nworking directory = ${workingDirectory}`;
     }
-    if (call[0] === "bootout") {
-      if (state.bootoutError) {
-        return { stdout: "", stderr: state.bootoutError, code: state.bootoutCode };
+    if (kind === "dependency command") {
+      fsSync.mkdirSync(nodePath.dirname(entry), { recursive: true });
+      fsSync.writeFileSync(
+        nodePath.join(nodePath.dirname(entry), "package.json"),
+        JSON.stringify({ name: "other-tool" }),
+      );
+      fsSync.writeFileSync(entry, "");
+    }
+    if (kind === "standalone") {
+      fsSync.mkdirSync(nodePath.dirname(standalone), { recursive: true });
+      fsSync.writeFileSync(standalone, "");
+      fsSync.writeFileSync(
+        nodePath.join(nodePath.dirname(standalone), "manifest.json"),
+        JSON.stringify(standaloneManifestFixture("aot", "bun", "2026.10.25", "1.4.4")),
+      );
+    }
+    if (resident) {
+      const release = nodePath.join(prefix, "releases", "current", "openclaw");
+      fsSync.mkdirSync(nodePath.join(release, "dist"), { recursive: true });
+      fsSync.writeFileSync(
+        nodePath.join(release, "package.json"),
+        JSON.stringify({ name: "openclaw", type: "module" }),
+      );
+      fsSync.writeFileSync(nodePath.join(release, "dist", "index.js"), "");
+      fsSync.symlinkSync(release, nodePath.join(prefix, "openclaw"), "junction");
+      await writeLauncher(prefix);
+      if (kind === "edited resident") {
+        state.files.set(launcher, "#!/usr/bin/env node\nprocess.exit(0);\n");
       }
+      fsSync.writeFileSync(launcher, state.files.get(launcher)!);
+    }
+    if (kind === "unreadable") {
+      state.files.set(plistPath, "not a plist");
+    }
+    if (kind === "dangling symlink" || kind === "absent") {
       state.serviceLoaded = false;
       state.serviceRunning = false;
-      return { stdout: "", stderr: "", code: 0 };
+      if (kind === "dangling symlink") {
+        state.files.set(plistPath, "dangling-launchagent-symlink");
+      } else {
+        state.files.delete(plistPath);
+      }
     }
-    if (call[0] === "enable") {
-      return { stdout: "", stderr: "", code: 0 };
+    if (kind === "inherited state") {
+      state.printOutput += "\ninherited environment = {\n\tOPENCLAW_STATE_DIR => /other/state\n}";
     }
-    if (call[0] === "bootstrap") {
-      if (state.bootstrapError) {
-        if (state.bootstrapLoadsServiceOnFailure) {
-          state.serviceLoaded = true;
-          state.serviceRunning = true;
+    if (kind === "foreign loaded") {
+      state.printOutput = state.printOutput.replace(
+        "program = /usr/bin/node",
+        "program = /usr/bin/ssh",
+      );
+    }
+    if (kind === "Program override") {
+      state.files.set(
+        plistPath,
+        state.files
+          .get(plistPath)!
+          .replace(
+            "<key>ProgramArguments</key>",
+            "<key>Program</key><string>/usr/bin/ssh</string><key>ProgramArguments</key>",
+          ),
+      );
+    }
+    const execute = launchdExec.execLaunchctl;
+    using launchctl =
+      kind === "unverifiable job" ? vi.spyOn(launchdExec, "execLaunchctl") : undefined;
+    if (launchctl) {
+      let prints = 0;
+      launchctl.mockImplementation(async (launchctlArgs, ...rest) => {
+        if (launchctlArgs[0] === "print" && ++prints === 2) {
+          return { code: 1, stdout: "", stderr: "inspection denied", termination: "exit" };
         }
-        return { stdout: "", stderr: state.bootstrapError, code: state.bootstrapCode };
-      }
-      state.serviceLoaded = true;
-      state.serviceRunning = true;
-      return { stdout: "", stderr: "", code: 0 };
+        return execute(launchctlArgs, ...rest);
+      });
     }
-    if (call[0] === "kickstart") {
-      if (state.kickstartError && state.kickstartFailuresRemaining > 0) {
-        state.kickstartFailuresRemaining -= 1;
-        return { stdout: "", stderr: state.kickstartError, code: state.kickstartCode };
-      }
-      state.serviceLoaded = true;
-      state.serviceRunning = true;
-      return { stdout: "", stderr: "", code: 0 };
-    }
-    return { stdout: "", stderr: "", code: 0 };
-  }),
-}));
-
-vi.mock("./launchd-restart-handoff.js", () => ({
-  scheduleDetachedLaunchdRestartHandoff: (params: unknown) =>
-    launchdRestartHandoffState.scheduleDetachedLaunchdRestartHandoff(params),
-}));
-
-vi.mock("../infra/restart-stale-pids.js", () => ({
-  cleanStaleGatewayProcessesSync: (port?: number) => cleanStaleGatewayProcessesSync(port),
-}));
-
-vi.mock("../infra/ports.js", () => ({
-  inspectPortUsage,
-  formatPortDiagnostics,
-}));
-
-vi.mock("../infra/ports-probe.js", () => ({
-  probePortUsage,
-}));
-
-vi.mock("node:fs/promises", async () => {
-  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
-  const wrapped = {
-    ...actual,
-    access: vi.fn(async (p: string) => {
-      const key = p;
-      if (state.files.has(key) || state.dirs.has(key)) {
-        return;
-      }
-      throw new Error(`ENOENT: no such file or directory, access '${key}'`);
-    }),
-    mkdir: vi.fn(async (p: string, opts?: { mode?: number }) => {
-      const key = p;
-      state.dirs.add(key);
-      state.dirModes.set(key, opts?.mode ?? 0o777);
-    }),
-    stat: vi.fn(async (p: string) => {
-      const key = p;
-      if (state.dirs.has(key)) {
-        return { mode: state.dirModes.get(key) ?? 0o777 };
-      }
-      if (state.files.has(key)) {
-        return { mode: state.fileModes.get(key) ?? 0o666 };
-      }
-      throw new Error(`ENOENT: no such file or directory, stat '${key}'`);
-    }),
-    chmod: vi.fn(async (p: string, mode: number) => {
-      const key = p;
-      if (state.dirs.has(key)) {
-        state.dirModes.set(key, mode);
-        return;
-      }
-      if (state.files.has(key)) {
-        state.fileModes.set(key, mode);
-        return;
-      }
-      throw new Error(`ENOENT: no such file or directory, chmod '${key}'`);
-    }),
-    readFile: vi.fn(async (p: string) => {
-      const key = p;
-      const data = state.files.get(key);
-      if (data !== undefined) {
-        return data;
-      }
-      throw new Error(`ENOENT: no such file or directory, open '${key}'`);
-    }),
-    unlink: vi.fn(async (p: string) => {
-      state.files.delete(p);
-    }),
-    writeFile: vi.fn(async (p: string, data: string, opts?: { mode?: number }) => {
-      const key = p;
-      state.files.set(key, data);
-      state.fileWrites.push({ path: key, data });
-      state.dirs.add(key.split("/").slice(0, -1).join("/"));
-      state.fileModes.set(key, opts?.mode ?? 0o666);
-    }),
-  };
-  return { ...wrapped, default: wrapped };
-});
-
-beforeEach(() => {
-  state.launchctlCalls.length = 0;
-  state.listOutput = "";
-  state.printOutput = "";
-  state.printNotLoadedRemaining = 0;
-  state.printError = "";
-  state.printCode = 1;
-  state.printFailuresRemaining = 0;
-  state.bootstrapError = "";
-  state.bootstrapCode = 1;
-  state.bootstrapLoadsServiceOnFailure = false;
-  state.kickstartError = "";
-  state.kickstartCode = 1;
-  state.kickstartFailuresRemaining = 0;
-  state.disableError = "";
-  state.disableCode = 1;
-  state.stopError = "";
-  state.stopCode = 1;
-  state.bootoutError = "";
-  state.bootoutCode = 1;
-  state.serviceLoaded = true;
-  state.serviceRunning = true;
-  state.stopLeavesRunning = false;
-  state.dirs.clear();
-  state.dirModes.clear();
-  state.files.clear();
-  state.fileModes.clear();
-  state.fileWrites.length = 0;
-  cleanStaleGatewayProcessesSync.mockReset();
-  cleanStaleGatewayProcessesSync.mockReturnValue([]);
-  inspectPortUsage.mockReset();
-  inspectPortUsage.mockResolvedValue({ port: 18789, status: "free", listeners: [], hints: [] });
-  probePortUsage.mockReset();
-  probePortUsage.mockResolvedValue("free");
-  formatPortDiagnostics.mockReset();
-  formatPortDiagnostics.mockReturnValue(["Port 18789 is already in use."]);
-  launchdRestartHandoffState.scheduleDetachedLaunchdRestartHandoff.mockReset();
-  launchdRestartHandoffState.scheduleDetachedLaunchdRestartHandoff.mockReturnValue({
-    ok: true,
-    pid: 7331,
-  });
-  vi.clearAllMocks();
-});
-
-describe("launchd runtime parsing", () => {
-  it("parses state, pid, and exit status", () => {
-    const output = [
-      "state = running",
-      "pid = 4242",
-      "last exit status = 1",
-      "last exit reason = exited",
-    ].join("\n");
-    expect(parseLaunchctlPrint(output)).toEqual({
-      state: "running",
-      pid: 4242,
-      lastExitStatus: 1,
-      lastExitReason: "exited",
-    });
-  });
-
-  it("does not set pid when pid = 0", () => {
-    const output = ["state = running", "pid = 0"].join("\n");
-    const info = parseLaunchctlPrint(output);
-    expect(info.pid).toBeUndefined();
-    expect(info.state).toBe("running");
-  });
-
-  it("sets pid for positive values", () => {
-    const output = ["state = running", "pid = 1234"].join("\n");
-    const info = parseLaunchctlPrint(output);
-    expect(info.pid).toBe(1234);
-  });
-
-  it("does not set pid for negative values", () => {
-    const output = ["state = waiting", "pid = -1"].join("\n");
-    const info = parseLaunchctlPrint(output);
-    expect(info.pid).toBeUndefined();
-    expect(info.state).toBe("waiting");
-  });
-
-  it("rejects pid and exit status values with junk suffixes", () => {
-    const output = [
-      "state = waiting",
-      "pid = 123abc",
-      "last exit status = 7ms",
-      "last exit reason = exited",
-    ].join("\n");
-    expect(parseLaunchctlPrint(output)).toEqual({
-      state: "waiting",
-      lastExitReason: "exited",
-    });
-  });
-});
-
-describe("launchd runtime state", () => {
-  it("marks installed plist split-brain when launchd no longer has the job", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.files.set(resolveLaunchAgentPlistPath(env), "<plist/>");
-    state.serviceLoaded = false;
-
-    const runtime = await readLaunchAgentRuntime(env);
-    expect(runtime.status).toBe("unknown");
-    expect(runtime.missingSupervision).toBe(true);
-    expect(runtime.detail).toBe("Could not find service");
-  });
-
-  it.each([
-    "Bootstrap failed: 125: Domain does not support specified action",
-    "Could not find domain for user gui: 999999",
-  ])("marks installed LaunchAgents unavailable when launchd reports %s", async (detail) => {
-    const env = createDefaultLaunchdEnv();
-    state.files.set(resolveLaunchAgentPlistPath(env), "<plist/>");
-    state.printError = detail;
-    state.printFailuresRemaining = 1;
-
-    const runtime = await readLaunchAgentRuntime(env);
-
-    expect(runtime.status).toBe("unknown");
-    expect(runtime.missingSupervision).toBe(true);
-    expect(runtime.missingGuiSession).toBe(true);
-    expect(runtime.detail).toBe(detail);
-  });
-
-  it("marks a missing unit when launchd has no job and no plist exists", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.serviceLoaded = false;
-
-    const runtime = await readLaunchAgentRuntime(env);
-    expect(runtime.status).toBe("unknown");
-    expect(runtime.missingUnit).toBe(true);
-  });
-});
-
-describe("launchctl list detection", () => {
-  it("parses stale OpenClaw updater jobs from launchctl list", () => {
-    const jobs = parseLaunchctlListOpenClawUpdateJobs(
+    const before = {
+      plist: state.files.get(plistPath),
+      loaded: state.serviceLoaded,
+      running: state.serviceRunning,
+    };
+    const removal = uninstallLaunchAgent(launchAgentControlFixture(env));
+    if (
       [
-        "123 0 ai.openclaw.gateway",
-        "- 127 ai.openclaw.update.2026.5.12",
-        "- 0 ai.openclaw.manual-update.1717168800",
-        "8142 0 ai.openclaw.update.2026.5.13-beta.1",
-        "- 0 ai.openclaw.manual-updater.1717168800",
-        "- 0 com.example.other",
-      ].join("\n"),
-    );
-
-    expect(jobs).toEqual([
-      {
-        label: "ai.openclaw.manual-update.1717168800",
-        lastExitStatus: 0,
-      },
-      {
-        label: "ai.openclaw.update.2026.5.12",
-        lastExitStatus: 127,
-      },
-      {
-        label: "ai.openclaw.update.2026.5.13-beta.1",
-        pid: 8142,
-        lastExitStatus: 0,
-      },
-    ]);
-  });
-
-  it.runIf(process.platform === "darwin")(
-    "finds stale OpenClaw updater jobs via launchctl list",
-    async () => {
-      state.listOutput = "- 127 ai.openclaw.update.2026.5.12\n";
-
-      const jobs = await findStaleOpenClawUpdateLaunchdJobs();
-
-      expect(jobs).toEqual([
-        {
-          label: "ai.openclaw.update.2026.5.12",
-          lastExitStatus: 127,
-        },
-      ]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "does not report current gateway labels that collide with manual update labels",
-    async () => {
-      state.listOutput = [
-        "- 0 ai.openclaw.manual-update.1717168800",
-        "812 0 ai.openclaw.manual-update.profile",
-        "913 0 ai.openclaw.manual-update.custom-label",
-      ].join("\n");
-
-      const jobs = await findStaleOpenClawUpdateLaunchdJobs({
-        OPENCLAW_PROFILE: "manual-update.profile",
-        OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.manual-update.custom-label",
-        OPENCLAW_SERVICE_MARKER: GATEWAY_SERVICE_MARKER,
-        OPENCLAW_SERVICE_KIND: GATEWAY_SERVICE_KIND,
-      } as NodeJS.ProcessEnv);
-
-      expect(jobs).toEqual([
-        {
-          label: "ai.openclaw.manual-update.1717168800",
-          lastExitStatus: 0,
-        },
-      ]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "disables the current legacy updater launchd job",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          LAUNCH_JOB_LABEL: "ai.openclaw.update.2026.5.12",
-        }),
-      ).resolves.toBe(true);
-
-      const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-      expect(state.launchctlCalls).toContainEqual([
-        "disable",
-        `${domain}/ai.openclaw.update.2026.5.12`,
-      ]);
-      expect(launchctlCommandNames()).not.toContain("remove");
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "disables the current manual updater launchd job",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          LAUNCH_JOB_LABEL: "ai.openclaw.manual-update.1717168800",
-        }),
-      ).resolves.toBe(true);
-
-      const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-      expect(state.launchctlCalls).toContainEqual([
-        "disable",
-        `${domain}/ai.openclaw.manual-update.1717168800`,
-      ]);
-      expect(launchctlCommandNames()).not.toContain("remove");
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "disables the current legacy updater launchd job from OpenClaw label env",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.update.2026.5.12",
-        }),
-      ).resolves.toBe(true);
-
-      const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-      expect(state.launchctlCalls).toContainEqual([
-        "disable",
-        `${domain}/ai.openclaw.update.2026.5.12`,
-      ]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "does not let non-update launchd markers mask the OpenClaw update label",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          XPC_SERVICE_NAME: "0",
-          OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.update.2026.5.12",
-        }),
-      ).resolves.toBe(true);
-
-      const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-      expect(state.launchctlCalls).toContainEqual([
-        "disable",
-        `${domain}/ai.openclaw.update.2026.5.12`,
-      ]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "does not disable the current gateway launchd job",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          LAUNCH_JOB_LABEL: "ai.openclaw.gateway",
-        }),
-      ).resolves.toBe(false);
-
-      expect(state.launchctlCalls).toEqual([]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "does not disable profile-specific gateway launchd jobs that look like updater labels",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          LAUNCH_JOB_LABEL: "ai.openclaw.update.2026.5.12",
-          OPENCLAW_PROFILE: "update.2026.5.12",
-        }),
-      ).resolves.toBe(false);
-
-      expect(state.launchctlCalls).toEqual([]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "does not disable profile-specific gateway launchd jobs that look like manual updater labels",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          LAUNCH_JOB_LABEL: "ai.openclaw.manual-update.1717168800",
-          OPENCLAW_PROFILE: "manual-update.1717168800",
-        }),
-      ).resolves.toBe(false);
-
-      expect(state.launchctlCalls).toEqual([]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "does not disable custom gateway launchd labels under the manual-update prefix",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          LAUNCH_JOB_LABEL: "ai.openclaw.manual-update.gateway",
-        }),
-      ).resolves.toBe(false);
-
-      expect(state.launchctlCalls).toEqual([]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")(
-    "does not disable custom gateway launchd labels that look like updater labels",
-    async () => {
-      await expect(
-        disableCurrentOpenClawUpdateLaunchdJob({
-          LAUNCH_JOB_LABEL: "ai.openclaw.update.2026.5.12",
-          OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.update.2026.5.12",
-          OPENCLAW_SERVICE_MARKER: "openclaw",
-          OPENCLAW_SERVICE_KIND: "gateway",
-        }),
-      ).resolves.toBe(false);
-
-      expect(state.launchctlCalls).toEqual([]);
-    },
-  );
-
-  it.runIf(process.platform === "darwin")("disables explicit legacy updater jobs", async () => {
-    await expect(disableOpenClawUpdateLaunchdJob("ai.openclaw.update.2026.5.12")).resolves.toBe(
-      true,
-    );
-
-    const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-    expect(state.launchctlCalls).toContainEqual([
-      "disable",
-      `${domain}/ai.openclaw.update.2026.5.12`,
-    ]);
-  });
-
-  it.runIf(process.platform === "darwin")("disables explicit manual updater jobs", async () => {
-    await expect(
-      disableOpenClawUpdateLaunchdJob("ai.openclaw.manual-update.1717168800"),
-    ).resolves.toBe(true);
-
-    const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-    expect(state.launchctlCalls).toContainEqual([
-      "disable",
-      `${domain}/ai.openclaw.manual-update.1717168800`,
-    ]);
-  });
-});
-
-describe("launchd bootstrap repair", () => {
-  it("enables and bootstraps the resolved label without kickstarting the fresh agent", async () => {
-    const env = createDefaultLaunchdEnv();
-    const repair = await repairLaunchAgentBootstrap({ env });
-    expect(repair).toEqual({ ok: true, status: "repaired" });
-
-    expectLaunchctlEnableBootstrapOrder(env);
-    expect(launchctlCommandNames()).not.toContain("kickstart");
-  });
-
-  it("treats bootstrap exit 130 as success and nudges the already-loaded service when stopped", async () => {
-    state.bootstrapError = "Service already loaded";
-    state.bootstrapCode = 130;
-    state.serviceRunning = false;
-    const env = createDefaultLaunchdEnv();
-
-    const repair = await repairLaunchAgentBootstrap({ env });
-
-    const { serviceId } = expectLaunchctlEnableBootstrapOrder(env);
-    expect(repair).toEqual({ ok: true, status: "already-loaded" });
-    expect(state.launchctlCalls.find((call) => call[0] === "kickstart")).toEqual([
-      "kickstart",
-      serviceId,
-    ]);
-    expect(countMatching(state.launchctlCalls, (call) => call[0] === "kickstart")).toBe(1);
-  });
-
-  it("skips kickstart when already-loaded service is actively running", async () => {
-    state.bootstrapError = "Service already loaded";
-    state.bootstrapCode = 130;
-    const env = createDefaultLaunchdEnv();
-
-    const repair = await repairLaunchAgentBootstrap({ env });
-
-    expect(repair).toEqual({ ok: true, status: "already-loaded" });
-    expect(launchctlCommandNames()).not.toContain("kickstart");
-  });
-
-  it("treats 'already exists in domain' bootstrap failures as success and nudges the service when stopped", async () => {
-    state.bootstrapError =
-      "Could not bootstrap service: 5: Input/output error: already exists in domain for gui/501";
-    state.serviceRunning = false;
-    const env = createDefaultLaunchdEnv();
-
-    const repair = await repairLaunchAgentBootstrap({ env });
-
-    const { serviceId } = expectLaunchctlEnableBootstrapOrder(env);
-    expect(repair).toEqual({ ok: true, status: "already-loaded" });
-    expect(state.launchctlCalls.find((call) => call[0] === "kickstart")).toEqual([
-      "kickstart",
-      serviceId,
-    ]);
-    expect(countMatching(state.launchctlCalls, (call) => call[0] === "kickstart")).toBe(1);
-  });
-
-  it("keeps genuine bootstrap failures as failures", async () => {
-    state.bootstrapError = "Could not find specified service";
-    const env = createDefaultLaunchdEnv();
-
-    const repair = await repairLaunchAgentBootstrap({ env });
-
-    expect(repair.ok).toBe(false);
-    if (repair.ok) {
-      throw new Error("expected bootstrap repair to fail");
+        "owned",
+        "bun cwd owned",
+        "bun filesystem owned",
+        "standalone",
+        "resident",
+        "absent",
+      ].includes(kind)
+    ) {
+      await removal;
+      expect(state.serviceLoaded).toBe(false);
+      expect(state.files.has(plistPath)).toBe(false);
+    } else {
+      await expect(removal).rejects.toThrow("LaunchAgent was left unchanged");
+      expect(state.serviceLoaded).toBe(before.loaded);
+      expect(state.serviceRunning).toBe(before.running);
+      expect(state.files.get(plistPath)).toBe(before.plist);
+      expect(state.launchctlCalls.some((call) => call[0] === "bootout")).toBe(false);
     }
-    expect(repair.status).toBe("bootstrap-failed");
-    expect(repair.detail).toContain("Could not find specified service");
-    expect(launchctlCommandNames()).not.toContain("kickstart");
   });
 
   it.each([
-    "Bootstrap failed: 125: Domain does not support specified action",
-    "Could not find domain for user gui: 999999",
-  ])("classifies %s separately from generic not-loaded repair", async (detail) => {
-    state.bootstrapError = detail;
-    const env = createDefaultLaunchdEnv();
+    "redirected",
+    "pinned",
+    "matching",
+    "matching custom",
+    "fallback",
+    "unreadable",
+    "reselected",
+    "restored fallback",
+    "bun automatic selector",
+    "bun automatic pinned",
+    "bun automatic unrelated",
+    "bun automatic profile",
+    "bun automatic home",
+    "bun automatic disabled",
+    "bun automatic flag value",
+    "bun automatic local",
+    "bun automatic mode",
+    "bun automatic options",
+  ] as const)("respects trusted dotenv selection before removal (%s)", async (kind) => {
+    const home = state.fsRoot;
+    const bun = kind.startsWith("bun automatic");
+    const workingDirectory = nodePath.join(home, "package");
+    const profile = kind === "fallback" || kind === "restored fallback" ? "default" : "work";
+    const initialStateDir = nodePath.join(
+      home,
+      profile === "default" ? ".openclaw" : ".openclaw-work",
+    );
+    const stateDir = kind === "reselected" ? nodePath.join(home, "selected") : initialStateDir;
+    const canonicalConfig = nodePath.join(stateDir, "openclaw.json");
+    const otherConfig = nodePath.join(home, "other.json");
+    const customConfig = nodePath.join(home, "custom", "openclaw.json");
+    const foreignState = nodePath.join(home, "foreign");
+    const custom = kind === "matching custom" || kind === "restored fallback";
+    const environment = {
+      HOME: home,
+      OPENCLAW_PROFILE: profile,
+      ...(kind === "reselected" || kind === "restored fallback"
+        ? {}
+        : { OPENCLAW_STATE_DIR: stateDir }),
+      ...(["pinned", "bun automatic pinned", "bun automatic home"].includes(kind)
+        ? { OPENCLAW_CONFIG_PATH: canonicalConfig }
+        : {}),
+      ...(kind === "bun automatic mode" ? { NODE_ENV: "production" } : {}),
+      ...(kind === "bun automatic options"
+        ? { BUN_OPTIONS: `--cwd ${nodePath.join(home, "other-runtime")}` }
+        : {}),
+    };
+    const env = {
+      ...environment,
+      OPENCLAW_STATE_DIR: stateDir,
+      OPENCLAW_CONFIG_PATH: custom ? customConfig : canonicalConfig,
+    };
+    const label = profile === "default" ? "ai.openclaw.gateway" : "ai.openclaw.work";
+    const plistPath = resolveLaunchAgentPlistPath(env);
+    let plist = setRemovalLaunchAgent(
+      env,
+      label,
+      bun
+        ? [
+            "/usr/bin/bun",
+            ...(kind === "bun automatic disabled"
+              ? ["--cwd", workingDirectory, "--no-env-file"]
+              : kind === "bun automatic flag value"
+                ? ["--title", "--no-env-file"]
+                : []),
+            nodePath.join(workingDirectory, "openclaw.mjs"),
+            ...(kind === "bun automatic profile" ? ["--profile", "work"] : []),
+            "gateway",
+          ]
+        : undefined,
+      environment,
+    );
+    if (bun) {
+      plist = plist.replace(
+        "<key>ProgramArguments</key>",
+        `<key>WorkingDirectory</key><string>${workingDirectory}</string><key>ProgramArguments</key>`,
+      );
+      state.files.set(plistPath, plist);
+      state.printOutput += `\nworking directory = ${workingDirectory}`;
+    }
+    const stateEnvPath = nodePath.join(initialStateDir, ".env");
+    const fallbackEnvPath = nodePath.join(home, ".config", "openclaw", "gateway.env");
+    const filePath = bun
+      ? nodePath.join(
+          kind === "bun automatic options"
+            ? nodePath.join(home, "other-runtime")
+            : workingDirectory,
+          kind === "bun automatic local"
+            ? ".env.local"
+            : kind === "bun automatic mode"
+              ? ".env.production.local"
+              : ".env",
+        )
+      : kind === "fallback"
+        ? fallbackEnvPath
+        : stateEnvPath;
+    const writeDotenv = (pathname: string, contents: string) => {
+      fsSync.mkdirSync(nodePath.dirname(pathname), { recursive: true });
+      fsSync.writeFileSync(pathname, contents);
+      state.files.set(pathname, contents);
+    };
+    if (kind === "unreadable") {
+      fsSync.mkdirSync(filePath, { recursive: true });
+      state.dirs.add(filePath);
+    } else {
+      writeDotenv(
+        filePath,
+        kind === "bun automatic unrelated"
+          ? "TEST_UNRELATED=fixture\nhome=ignored\nPREFIX=/ordinary/prefix\n"
+          : kind === "bun automatic home"
+            ? "OPENCLAW_HOME=" + nodePath.join(home, "other-home") + "\n"
+            : kind === "reselected"
+              ? "OPENCLAW_STATE_DIR=" + stateDir + "\n"
+              : "OPENCLAW_CONFIG_PATH=" +
+                (custom ? customConfig : kind === "matching" ? canonicalConfig : otherConfig) +
+                "\n",
+      );
+    }
+    if (kind === "reselected") {
+      writeDotenv(nodePath.join(stateDir, ".env"), "OPENCLAW_CONFIG_PATH=" + otherConfig + "\n");
+    }
+    if (kind === "restored fallback") {
+      writeDotenv(fallbackEnvPath, "OPENCLAW_STATE_DIR=" + initialStateDir + "\n");
+      writeDotenv(
+        nodePath.join(home, "custom", ".env"),
+        "OPENCLAW_STATE_DIR=" + foreignState + "\n",
+      );
+    }
+    const startupEnv: NodeJS.ProcessEnv = { ...environment };
+    const loaded = loadGlobalRuntimeDotEnvFilesCore({ env: startupEnv, stateEnvPath });
+    if (kind === "reselected") {
+      loadGlobalRuntimeDotEnvFilesCore({
+        env: startupEnv,
+        stateEnvPath: nodePath.join(stateDir, ".env"),
+      });
+    }
+    if (kind === "restored fallback") {
+      for (const key of loaded.gatewayEnvAppliedKeys) {
+        delete startupEnv[key];
+      }
+      loadGlobalRuntimeDotEnvFilesCore({
+        env: startupEnv,
+        stateEnvPath,
+        additionalEnvPaths: [nodePath.join(home, "custom", ".env")],
+      });
+    }
+    expect(resolveConfigPathCandidate(startupEnv, () => home)).toBe(
+      custom
+        ? customConfig
+        : ["redirected", "fallback", "reselected"].includes(kind)
+          ? otherConfig
+          : canonicalConfig,
+    );
+    expect(resolveStateDir(startupEnv, () => home)).toBe(
+      kind === "restored fallback" ? foreignState : stateDir,
+    );
 
-    const repair = await repairLaunchAgentBootstrap({ env });
-
-    expect(repair).toEqual({
-      ok: false,
-      status: "gui-session-unavailable",
-      detail,
-      domain: typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501",
-    });
-    expect(launchctlCommandNames()).not.toContain("kickstart");
+    const removal = uninstallLaunchAgent(launchAgentControlFixture(env));
+    if (
+      [
+        "pinned",
+        "matching",
+        "matching custom",
+        "bun automatic pinned",
+        "bun automatic unrelated",
+        "bun automatic disabled",
+      ].includes(kind)
+    ) {
+      await removal;
+      expect(state.serviceLoaded).toBe(false);
+      expect(state.files.has(plistPath)).toBe(false);
+    } else {
+      await expect(removal).rejects.toThrow("LaunchAgent was left unchanged");
+      expect(state.serviceLoaded).toBe(true);
+      expect(state.serviceRunning).toBe(true);
+      expect(state.files.get(plistPath)).toBe(plist);
+      expect(state.launchctlCalls.some((call) => call[0] === "bootout")).toBe(false);
+    }
   });
 
-  it("returns a typed kickstart failure when already-loaded recovery cannot nudge the service", async () => {
-    state.bootstrapError = "Service already loaded";
-    state.bootstrapCode = 130;
-    state.serviceRunning = false;
-    state.kickstartError = "launchctl kickstart failed: permission denied";
-    state.kickstartFailuresRemaining = 1;
-    const env = createDefaultLaunchdEnv();
+  it.each(["saved", "loaded"] as const)(
+    "preserves a worker hidden by Program and wrapper-looking argv (%s)",
+    async (source) => {
+      const args = [
+        LAUNCH_AGENT_ENV_WRAPPER_SHELL,
+        WRAPPER,
+        ENV_FILE,
+        "/usr/bin/node",
+        nodePath.join(state.fsRoot, "package", "openclaw.mjs"),
+        "gateway",
+      ];
+      const plist = setRemovalLaunchAgent(ENV, "ai.openclaw.gateway", args).replace(
+        "<key>ProgramArguments</key>",
+        "<key>Program</key><string>/usr/bin/node</string><key>ProgramArguments</key>",
+      );
+      const worker = "setInterval(() => {}, 1000);\n";
+      state.files.set(WRAPPER, worker);
+      state.files.set(ENV_FILE, LAUNCH_AGENT_ENV_FILE_HEADER + "\n");
+      state.printOutput = state.printOutput.replace(
+        "program = " + LAUNCH_AGENT_ENV_WRAPPER_SHELL,
+        "program = /usr/bin/node",
+      );
+      if (source === "saved") {
+        state.files.set(PLIST, plist);
+      } else {
+        state.files.delete(PLIST);
+      }
 
-    const repair = await repairLaunchAgentBootstrap({ env });
+      await expect
+        .soft(uninstallLaunchAgent(control()))
+        .rejects.toThrow("LaunchAgent was left unchanged");
+      expect({
+        loaded: state.serviceLoaded,
+        running: state.serviceRunning,
+        plist: state.files.get(PLIST),
+        worker: state.files.get(WRAPPER),
+        environment: state.files.get(ENV_FILE),
+        bootout: state.launchctlCalls.some((call) => call[0] === "bootout"),
+      }).toEqual({
+        loaded: true,
+        running: true,
+        plist: source === "saved" ? plist : undefined,
+        worker,
+        environment: LAUNCH_AGENT_ENV_FILE_HEADER + "\n",
+        bootout: false,
+      });
+    },
+  );
 
-    expect(repair).toEqual({
-      ok: false,
-      status: "kickstart-failed",
-      detail: "launchctl kickstart failed: permission denied",
-    });
+  it.each(["generated", "explicit", "edited", "program override"] as const)(
+    "only removes its own Gateway through an installed %s wrapper",
+    async (kind) => {
+      const entry = nodePath.join(state.fsRoot, "package", "openclaw.mjs");
+      const custom = nodePath.join(state.fsRoot, "openclaw-doppler");
+      fsSync.writeFileSync(custom, '#!/bin/sh\nexec openclaw "$@"\n', { mode: 0o755 });
+      state.files.delete(PLIST);
+      state.printOutput = "";
+      state.serviceLoaded = false;
+      state.serviceRunning = false;
+      await installNativeLaunchAgent({
+        ...defaultLaunchAgentFixture(ENV),
+        programArguments:
+          kind === "explicit" ? [custom, "gateway"] : ["/usr/bin/node", entry, "gateway"],
+        environment: buildServiceEnvironment({
+          env: { ...ENV, ...(kind === "explicit" ? { OPENCLAW_WRAPPER: custom } : {}) },
+          platform: "darwin",
+          runtime: "node",
+          port: 18789,
+        }),
+      });
+      if (kind === "program override") {
+        const args = ["ignored-argv-zero", ENV_FILE, "/usr/bin/node", entry, "gateway"];
+        const plist = setRemovalLaunchAgent(ENV, "ai.openclaw.gateway", args).replace(
+          "<key>ProgramArguments</key>",
+          "<key>Program</key><string>" + WRAPPER + "</string><key>ProgramArguments</key>",
+        );
+        state.files.set(PLIST, plist);
+        state.printOutput = state.printOutput.replace(
+          "program = ignored-argv-zero",
+          "program = " + WRAPPER,
+        );
+      }
+      const before = state.files.get(PLIST);
+      if (kind === "edited") {
+        state.files.set(WRAPPER, "#!/bin/sh\nexec /usr/bin/ssh -N gateway.example\n");
+        await expect(uninstallLaunchAgent(control())).rejects.toThrow(
+          "LaunchAgent was left unchanged",
+        );
+        expect(state.serviceLoaded).toBe(true);
+        expect(state.files.get(PLIST)).toBe(before);
+        expect(state.launchctlCalls.some((call) => call[0] === "bootout")).toBe(false);
+      } else {
+        await uninstallLaunchAgent(control());
+        expect(state.serviceLoaded).toBe(false);
+        expect(state.files.has(PLIST)).toBe(false);
+        expect(fsSync.existsSync(custom)).toBe(true);
+      }
+    },
+  );
+  it.each([
+    { operation: "lstat", code: "EACCES" },
+    { operation: "rename", code: "ENOENT" },
+  ] as const)(
+    "reports $operation $code without leaking the plist path",
+    async ({ operation, code }) => {
+      if (operation === "rename") {
+        setRemovalLaunchAgent();
+      }
+      const failure = Object.assign(new Error(`${code}: ${operation} '${PLIST}'`), { code });
+      using lstat = operation === "lstat" ? vi.spyOn(fs, "lstat") : undefined;
+      if (lstat) {
+        const inspect = expectDefined(lstat.getMockImplementation(), "fixture lstat");
+        lstat.mockImplementation((file, ...options) =>
+          file === PLIST ? Promise.reject(failure) : inspect(file, ...options),
+        );
+      } else {
+        vi.mocked(fs.rename).mockRejectedValueOnce(failure);
+      }
+      const uninstall = uninstallLaunchAgent(control());
+      await expect(uninstall).rejects.toThrow(`LaunchAgent removal failed (${code})`);
+      await expect(uninstall).rejects.not.toThrow(PLIST);
+      if (operation === "rename") {
+        expect(state.files.has(PLIST)).toBe(true);
+      }
+    },
+  );
+
+  it.each(["mkdir", "rename"] as const)(
+    "removes the booted-out plist when Trash %s is denied without Full Disk Access",
+    async (operation) => {
+      setRemovalLaunchAgent();
+      vi.mocked(fs[operation]).mockRejectedValueOnce(
+        Object.assign(new Error(`EPERM: operation not permitted, ${operation}`), { code: "EPERM" }),
+      );
+
+      await expect(uninstallLaunchAgent(control())).resolves.toBeUndefined();
+      expect(state.files.has(PLIST)).toBe(false);
+    },
+  );
+
+  it("moves the plist into the Trash without replacing an earlier same-name item", async () => {
+    const earlier = "/Users/test/.Trash/ai.openclaw.gateway.plist";
+    setRemovalLaunchAgent();
+    state.files.set(earlier, "earlier");
+
+    await expect(uninstallLaunchAgent(control())).resolves.toBeUndefined();
+    expect(state.files.has(PLIST)).toBe(false);
+    expect(state.files.get(earlier)).toBe("earlier");
+    expect([...state.files.keys()].filter((file) => file.includes("/.Trash/"))).toHaveLength(2);
   });
+
+  it("preserves the plist when launchctl cannot boot out the service", async () => {
+    setRemovalLaunchAgent();
+    state.bootoutError = "launchctl bootout permission denied";
+
+    await expect(uninstallLaunchAgent(control())).rejects.toThrow(
+      "launchctl bootout failed: launchctl bootout permission denied",
+    );
+    expect(state.files.has(PLIST)).toBe(true);
+  });
+
+  it.each(["stopped symlink", "concurrently removed"])(
+    "keeps removal idempotent for a %s LaunchAgent",
+    async (kind) => {
+      setRemovalLaunchAgent();
+      if (kind === "stopped symlink") {
+        state.serviceLoaded = false;
+        state.bootoutError = "Boot-out failed: 5: Input/output error";
+      }
+      if (kind === "concurrently removed") {
+        vi.mocked(fs.rename).mockImplementationOnce(async () => {
+          state.files.delete(PLIST);
+          throw Object.assign(new Error(`ENOENT: no such file, rename '${PLIST}'`), {
+            code: "ENOENT",
+          });
+        });
+      }
+      await expect(uninstallLaunchAgent(control())).resolves.toBeUndefined();
+      expect(state.files.has(PLIST)).toBe(false);
+      if (kind === "stopped symlink") {
+        expect(state.launchctlCalls.some((call) => call[0] === "bootout")).toBe(false);
+      }
+    },
+  );
 });
 
 describe("launchd install", () => {
-  it("enables service before bootstrap without self-restarting the fresh agent", async () => {
-    const env = createDefaultLaunchdEnv();
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
+  it("rebinds a running demand-only Gateway without enabling login startup or respawn", async () => {
+    const programArguments = ["/usr/bin/node", "/openclaw/dist/index.js", "gateway"];
+    setLegacyGatewayLaunchAgentPlist(
+      PLIST,
+      ["<key>RunAtLoad</key><false/>", "<key>KeepAlive</key><false/>"],
+      programArguments,
+    );
+    Object.assign(state, {
+      bootstrapStartsService: false,
+      bootstrapCode: 5,
+      bootstrapError: "Bootstrap failed: 5: Input/output error",
+      bootstrapLoadsServiceOnFailure: true,
+      bootstrapTransient: true,
     });
 
-    const { serviceId } = expectLaunchctlEnableBootstrapOrder(env);
-    const installKickstartIndex = state.launchctlCalls.findIndex(
-      (c) => c[0] === "kickstart" && c[2] === serviceId,
+    await installLaunchAgent({ ...defaultLaunchAgentFixture(ENV), programArguments });
+
+    expect(launchctlCommandNames().filter((name) => name === "bootstrap")).toHaveLength(1);
+    await expect(decodeLaunchdPlistMetadata(await fs.readFile(PLIST))).resolves.toMatchObject({
+      ProgramArguments: programArguments,
+      RunAtLoad: false,
+      KeepAlive: false,
+    });
+    expect(state.serviceRunning).toBe(true);
+  });
+
+  it.each(["replacement", "idle replacement", "same command", "wrong directory"] as const)(
+    "accepts a duplicate bootstrap only for the requested replacement (%s)",
+    async (scenario) => {
+      const programArguments = ["/usr/bin/node", "/new/dist/index.js", "gateway"];
+      setGatewayPlist(scenario === "same command" ? programArguments : PREVIOUS_ARGS);
+      const idle = scenario === "idle replacement";
+      Object.assign(state, {
+        serviceRunning: !idle,
+        bootstrapStartsService: !idle,
+        bootstrapCode: 5,
+        bootstrapError: idle ? BOOTSTRAP_EXISTS : "Bootstrap failed: 5: Input/output error",
+        bootstrapLoadsServiceOnFailure: true,
+        bootstrapTransient: true,
+      });
+      await installLaunchAgent({
+        ...defaultLaunchAgentFixture(ENV),
+        programArguments,
+        workingDirectory: scenario === "wrong directory" ? "/new" : undefined,
+      });
+      expect(launchctlCommandNames().filter((name) => name === "bootstrap")).toHaveLength(
+        scenario === "replacement" || idle ? 1 : 2,
+      );
+      expect(state.serviceRunning).toBe(!idle);
+    },
+  );
+
+  it("aborts before mutation with ambiguous supervision", async () => {
+    const previous = setGatewayPlist(PREVIOUS_ARGS);
+    state.printError = "launchctl print permission denied";
+    state.printFailuresRemaining = 2;
+
+    await expect(install()).rejects.toMatchObject({ reason: "service-membership-unverified" });
+
+    expect(state.files.get(PLIST)).toBe(previous);
+    expect(state.fileWrites).toEqual([]);
+    expectCommands("print");
+  });
+
+  it.each(["fresh install", "deleted plist"])(
+    "restores absent artifacts after failed activation (%s)",
+    async (scenario) => {
+      state.serviceLoaded = false;
+      state.serviceRunning = false;
+      if (scenario === "deleted plist") {
+        state.serviceStates.set(SERVICE_ID, "running");
+      } else {
+        state.bootoutError = "Boot-out failed: 5: Input/output error";
+        state.bootoutCode = 5;
+      }
+      state.bootstrapError = "Operation not permitted";
+      state.bootstrapTransient = true;
+      const operation = install({ environment: { OPENCLAW_GATEWAY_PORT: "19000" } });
+      await expect(operation).rejects.toThrow(
+        "launchctl bootstrap failed: Operation not permitted",
+      );
+      for (const path of [PLIST, ENV_FILE, WRAPPER]) {
+        expect(state.files.has(path)).toBe(false);
+      }
+      expect(state).toMatchObject({ serviceLoaded: false, serviceRunning: false });
+    },
+  );
+
+  it("fails closed when rollback cannot determine the replacement state", async () => {
+    state.printNotLoadedRemaining = 2;
+    state.printError = "launchctl print permission denied";
+    state.printFailuresRemaining = 1;
+    state.bootstrapError = "Operation not permitted";
+
+    const error = await install().catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors).toEqual([
+      expect.objectContaining({
+        message: expect.stringContaining("launchctl bootstrap failed: Operation not permitted"),
+      }),
+      expect.objectContaining({ message: expect.stringContaining("could not determine whether") }),
+    ]);
+    expect(state.files.has(PLIST)).toBe(true);
+  });
+
+  it.each([true, false])(
+    "preserves policy and supervision after bootstrap failure (enabled=%s)",
+    async (enabled) => {
+      const previous = setGatewayPlist(PREVIOUS_ARGS);
+      state.fileModes.set(PLIST, 0o600);
+      if (!enabled) {
+        state.printDisabledOutput = 'disabled services = {\n\t"ai.openclaw.gateway" => disabled\n}';
+      }
+      state.bootstrapError = "injected activation failure";
+      state.bootstrapTransient = true;
+      const operation = install({ preserveAutoStart: true });
+      await expect(operation).rejects.toThrow("injected activation failure");
+      expect(state.files.get(PLIST)).toBe(previous);
+      expect(state).toMatchObject({ serviceLoaded: true, serviceRunning: true });
+      expect(await isLaunchAgentEnabled({ env: ENV })).toBe(enabled);
+    },
+  );
+  it.each([
+    [true, true],
+    [true, false],
+    [false, true],
+  ])(
+    "restores the previous LaunchAgent and runs the hook only once booted-out PIDs exit (replacement loads=%s, exits=%s)",
+    async (replacementLoads, exits) => {
+      const previous = setGatewayPlist(PREVIOUS_ARGS);
+      Object.assign(state, {
+        bootstrapError: "injected activation failure",
+        bootstrapTransient: true,
+        bootstrapLoadsServiceOnFailure: replacementLoads,
+      });
+      let pidChecks = 0;
+      isPidDefinitelyDead.mockImplementation(() => exits && ++pidChecks > 2);
+      const checksAtHook: number[] = [];
+      const beforeRecovery = async () => void checksAtHook.push(pidChecks);
+
+      const error = await runWithFakeTimers(() =>
+        install({ beforeRecovery }).catch((e: unknown) => e),
+      );
+      expect(error instanceof AggregateError).toBe(!exits);
+      expect(checksAtHook).toEqual(exits ? [3] : []);
+      expect(state.files.get(PLIST)).toBe(previous);
+    },
+  );
+
+  it.each(["install", "restart"] as const)(
+    "refuses %s before user LaunchAgent mutation when a system daemon owns it",
+    async (action) => {
+      launchdSystemState.assertNoSystemLaunchDaemonOwnership.mockRejectedValue(
+        createSystemOwnershipError(),
+      );
+      const args = defaultLaunchAgentFixture(ENV);
+      const operations = {
+        install: installLaunchAgent,
+        restart: restartLaunchAgent,
+      };
+      await expect(operations[action](args)).rejects.toThrow("system ownership blocked: loaded");
+      expect(state.fileWrites).toEqual([]);
+      expect(launchctlCommandNames()).toEqual(action === "install" ? ["print", "print"] : []);
+      expect(handoff).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the direct service definition when launchd refuses to unload it for repair", async () => {
+    const previous = setGatewayPlist(PREVIOUS_ARGS);
+    state.bootoutError = "fixture bootout refusal";
+    state.bootoutCode = 78;
+    await expect(repairDirectGateway()).rejects.toThrow("fixture bootout refusal");
+
+    expect(state.files.get(PLIST)).toBe(previous);
+    expect(state.serviceRunning).toBe(true);
+  });
+
+  it.each(["starts", "times out"])(
+    "waits for a repaired RunAtLoad Gateway that %s",
+    async (outcome) => {
+      setLegacyGatewayLaunchAgentPlist(PLIST, ["<key>RunAtLoad</key><true/>"], PREVIOUS_ARGS);
+      const previous = state.files.get(PLIST);
+      state.bootstrapStartsService = false;
+      const execute = launchdExec.execLaunchctl;
+      using launchctl = vi.spyOn(launchdExec, "execLaunchctl");
+      launchctl.mockImplementation(async (...args) => {
+        const result = await execute(...args);
+        if (args[0][0] === "print" && result.stdout.includes("runs = 0")) {
+          state.serviceRunning = outcome === "starts";
+          state.bootstrapStartsService = true;
+        }
+        return result;
+      });
+
+      if (outcome === "starts") {
+        await repairDirectGateway();
+        expect(state.files.get(PLIST)).toContain("openclaw-launcher.mjs");
+      } else {
+        const refused = () => expect(repairDirectGateway()).rejects.toThrow("did not start");
+        await runWithFakeTimers(refused);
+        expect(state.files.get(PLIST)).toBe(previous);
+      }
+      expect(state.serviceRunning).toBe(true);
+      expect(launchctlCommandNames()).not.toContain("kickstart");
+    },
+  );
+
+  it.each([true, false])("checks an inactive replacement (RunAtLoad=%s)", async (auto) => {
+    setLegacyGatewayLaunchAgentPlist(
+      PLIST,
+      [`<key>RunAtLoad</key><${auto}/>`, "<key>KeepAlive</key><false/>"],
+      PREVIOUS_ARGS,
     );
-    expect(installKickstartIndex).toBe(-1);
+    const previous = state.files.get(PLIST);
+    state.serviceRunning = false;
+    state.bootstrapStartsService = false;
+    const execute = launchdExec.execLaunchctl;
+    using launchctl = vi.spyOn(launchdExec, "execLaunchctl");
+    launchctl.mockImplementation(async (...args) => {
+      const result = await execute(...args);
+      const fields = auto
+        ? "properties = runatload\n\truns = 1\n\tlast exit status = 1"
+        : "properties = inferred program\n\truns = 0";
+      const stdout = result.stdout.replace(
+        "state = waiting\n\truns = 0",
+        `state = not running\n\t${fields}`,
+      );
+      return { ...result, stdout };
+    });
+    if (auto) {
+      await expect(repairDirectGateway()).rejects.toThrow("did not start");
+      expect(state.files.get(PLIST)).toBe(previous);
+    } else {
+      await repairDirectGateway();
+      expect(state.files.get(PLIST)).toContain("openclaw-launcher.mjs");
+      expect(state.serviceRunning).toBe(false);
+    }
+  });
+
+  it("resumes a manually started Gateway when its saved LaunchAgent omits RunAtLoad", async () => {
+    setLegacyGatewayLaunchAgentPlist(PLIST, ["<key>KeepAlive</key><false/>"], PREVIOUS_ARGS);
+    state.bootstrapStartsService = false;
+    await repairDirectGateway();
+    expect(state.serviceRunning).toBe(true);
+  });
+
+  it.each(["unloaded", "waiting"])(
+    "starts a demand-only Gateway during launcher repair when %s",
+    async (prior) => {
+      setLegacyGatewayLaunchAgentPlist(
+        PLIST,
+        ["<key>RunAtLoad</key><false/>", "<key>KeepAlive</key><false/>"],
+        PREVIOUS_ARGS,
+      );
+      Object.assign(state, {
+        serviceLoaded: prior === "waiting",
+        serviceRunning: false,
+        bootstrapStartsService: false,
+      });
+      if (prior === "waiting") {
+        const previous = state.files.get(PLIST);
+        state.bootstrapError = "injected activation failure";
+        state.bootstrapTransient = true;
+        await expect(repairDirectGateway()).rejects.toThrow("injected activation failure");
+        expect(state.files.get(PLIST)).toBe(previous);
+        expect(state).toMatchObject({ serviceLoaded: true, serviceRunning: false });
+      }
+      await repairDirectGateway();
+      expect(state.serviceRunning).toBe(true);
+    },
+  );
+
+  it("requires a confirmed service match before staging a launcher repair", async () => {
+    setGatewayPlist(PREVIOUS_ARGS);
+    const files = await captureLaunchAgentInstallFiles(ENV);
+    launchctlSpawnSync.mockReturnValueOnce({
+      status: 1,
+      stdout: "",
+      stderr: "fixture inspection unavailable",
+    });
+    const stage = vi.fn(async () => {
+      throw new Error("fixture stopped before any write");
+    });
+    await expect(
+      installNativeLaunchAgent(defaultLaunchAgentFixture(ENV), {
+        files,
+        stage,
+        commitPin: vi.fn(),
+      }),
+    ).rejects.toThrow(/saved service/);
+    expect(stage).not.toHaveBeenCalled();
+  });
+
+  it("keeps loaded reinstall deactivation failures fatal", async () => {
+    setGatewayPlist();
+    state.bootoutError = "Boot-out failed: 5: Input/output error";
+    state.bootoutCode = 5;
+
+    await expect(install()).rejects.toThrow(
+      "launchctl bootout failed: Boot-out failed: 5: Input/output error",
+    );
   });
 
   it("writes LaunchAgent environment to an owner-only env file when provided", async () => {
-    const env = createDefaultLaunchdEnv();
     const tmpDir = "/Users/test/.openclaw/tmp";
     const apiKey = "secret-api-key";
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-      environment: { TMPDIR: tmpDir, OPENAI_API_KEY: apiKey },
+    await install({
+      environment: { TMPDIR: tmpDir, OPENAI_API_KEY: apiKey, NODE_OPTIONS: "", UNUSED: "" },
     });
 
-    const plistPath = resolveLaunchAgentPlistPath(env);
-    const envFilePath = "/Users/test/.openclaw/service-env/ai.openclaw.gateway.env";
-    const wrapperPath = "/Users/test/.openclaw/service-env/ai.openclaw.gateway-env-wrapper.sh";
-    const plist = state.files.get(plistPath) ?? "";
+    const plist = state.files.get(PLIST) ?? "";
     expect(plist).not.toContain("<key>EnvironmentVariables</key>");
     expect(plist).not.toContain(apiKey);
-    expect(readPlistProgramArgumentStrings(plist)).toEqual([
-      LAUNCH_AGENT_ENV_WRAPPER_SHELL,
-      wrapperPath,
-      envFilePath,
-      ...defaultProgramArguments,
-    ]);
-    const envFile = state.files.get(envFilePath) ?? "";
+    expect(readPlistProgramArgumentStrings(plist)).toEqual(WRAPPED_ARGS);
+    const envFile = state.files.get(ENV_FILE) ?? "";
     expect(envFile).toContain(`export TMPDIR='${tmpDir}'`);
+    expect(state.dirs.has(tmpDir)).toBe(true);
+    expect(state.dirModes.get(tmpDir)).toBe(0o700);
+    expect(plist).toContain("<key>Umask</key>\n    <integer>63</integer>");
     expect(envFile).toContain(`export OPENAI_API_KEY='${apiKey}'`);
-    expect(state.fileModes.get(envFilePath)).toBe(0o600);
-    expect(state.fileModes.get(wrapperPath)).toBe(0o700);
+    expect(envFile).toContain("export NODE_OPTIONS=''");
+    expect(envFile).not.toContain("UNUSED");
+    expect(state.fileModes.get(ENV_FILE)).toBe(0o600);
+    expect(state.fileModes.get(WRAPPER)).toBe(0o700);
     expect(state.dirModes.get("/Users/test/.openclaw/service-env")).toBe(0o700);
 
-    const command = await readLaunchAgentProgramArguments(env);
-    expect(command?.programArguments).toEqual(defaultProgramArguments);
-    expect(command?.environment?.TMPDIR).toBe(tmpDir);
-    expect(command?.environment?.OPENAI_API_KEY).toBe(apiKey);
-    expect(command?.environmentValueSources?.TMPDIR).toBe("file");
-    expect(command?.environmentValueSources?.OPENAI_API_KEY).toBe("file");
-  });
-
-  it("warns before overwriting a customized generated LaunchAgent env wrapper", async () => {
-    const env = createDefaultLaunchdEnv();
-    const wrapperPath = "/Users/test/.openclaw/service-env/ai.openclaw.gateway-env-wrapper.sh";
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
+    const command = await readLaunchAgentProgramArguments(ENV);
+    expect(command).toMatchObject({
       programArguments: defaultProgramArguments,
-      environment: { OPENCLAW_GATEWAY_PORT: "18789" },
+      environment: { TMPDIR: tmpDir, OPENAI_API_KEY: apiKey, NODE_OPTIONS: "" },
+      environmentValueSources: { TMPDIR: "file", OPENAI_API_KEY: "file" },
     });
-    const generatedWrapper = state.files.get(wrapperPath);
-    if (!generatedWrapper) {
-      throw new Error("expected generated wrapper");
-    }
-    state.files.set(
-      wrapperPath,
-      generatedWrapper.replace('exec "$@"', 'echo "custom-secret-provider-marker"\nexec "$@"'),
-    );
-
-    const stdout = new PassThrough();
-    let output = "";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
-    });
-
-    await installLaunchAgent({
-      env,
-      stdout,
-      programArguments: defaultProgramArguments,
-      environment: { OPENCLAW_GATEWAY_PORT: "18789" },
-    });
-
-    expect(output).toContain("Warning:");
-    expect(output).toContain("contains custom behavior and will be overwritten");
-    expect(output).toContain("openclaw gateway install --wrapper <path>");
-    expect(output).toContain("OPENCLAW_WRAPPER");
-    expect(state.files.get(wrapperPath)).toBe(generatedWrapper);
   });
 
   it("warns before overwriting a customized generated LaunchAgent env wrapper during restart rewrite", async () => {
-    const env = createDefaultLaunchdEnv();
-    const wrapperPath = "/Users/test/.openclaw/service-env/ai.openclaw.gateway-env-wrapper.sh";
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-      environment: { OPENCLAW_GATEWAY_PORT: "18789" },
-    });
-    const generatedWrapper = state.files.get(wrapperPath);
-    if (!generatedWrapper) {
-      throw new Error("expected generated wrapper");
-    }
+    await install({ environment: { OPENCLAW_GATEWAY_PORT: "18789" } });
+    const generatedWrapper = expectDefined(state.files.get(WRAPPER), "generated wrapper");
     state.files.set(
-      wrapperPath,
+      WRAPPER,
       generatedWrapper.replace('exec "$@"', 'echo "custom-secret-provider-marker"\nexec "$@"'),
     );
-    state.launchctlCalls.length = 0;
+    const { stdout, text } = captureOutput("utf8");
 
-    const stdout = new PassThrough();
-    let output = "";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
-    });
+    await restartLaunchAgent({ env: ENV, stdout });
 
-    await restartLaunchAgent({
-      env,
-      stdout,
-    });
-
-    expect(output).toContain("Warning:");
-    expect(output).toContain("contains custom behavior and will be overwritten");
-    expect(output).toContain("openclaw gateway install --wrapper <path>");
-    expect(output).toContain("OPENCLAW_WRAPPER");
-    expect(state.files.get(wrapperPath)).toBe(generatedWrapper);
+    expect(text()).toContain("Warning:");
+    expect(text()).toContain("contains custom behavior and will be overwritten");
+    expect(text()).toContain("openclaw gateway install --wrapper <path>");
+    expect(text()).toContain("OPENCLAW_WRAPPER");
+    expect(state.files.get(WRAPPER)).toBe(generatedWrapper);
   });
 
-  it("rewrites legacy LaunchAgent environment wrappers to a system shell executable", async () => {
-    const env = createDefaultLaunchdEnv();
-    const envFilePath = "/Users/test/.openclaw/service-env/ai.openclaw.gateway.env";
-    const wrapperPath = "/Users/test/.openclaw/service-env/ai.openclaw.gateway-env-wrapper.sh";
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-      environment: { OPENCLAW_GATEWAY_PORT: "19007" },
-    });
+  it.each(["legacy shell", "mangled paths"] as const)(
+    "repairs generated environment wrappers on restart: %s",
+    async (kind) => {
+      const mangled = kind === "mangled paths";
+      const callerEnv = createDefaultLaunchdEnv();
+      const stateDir = "/Users/test/service-env/custom-state";
+      const environment = {
+        OPENCLAW_GATEWAY_PORT: mangled ? "18789" : "19007",
+        ...(mangled ? { OPENCLAW_STATE_DIR: stateDir } : {}),
+      };
+      const serviceEnv = mangled ? { ...callerEnv, OPENCLAW_STATE_DIR: stateDir } : callerEnv;
+      await installLaunchAgent(defaultLaunchAgentFixture(serviceEnv, { environment }));
+      const artifactDir = mangled ? `${stateDir}/service-env` : "/Users/test/.openclaw/service-env";
+      const envFilePath = `${artifactDir}/ai.openclaw.gateway.env`;
+      const wrapperPath = `${artifactDir}/ai.openclaw.gateway-env-wrapper.sh`;
+      const mangle = (name: string) => `${artifactDir}/[${name}](http:/${name})`;
+      const badEnvFile = mangle("ai.openclaw.gateway.env");
+      const badWrapper = mangle("ai.openclaw.gateway-env-wrapper.sh");
+      const original = state.files.get(PLIST) ?? "";
+      const broken = mangled
+        ? original.replace(wrapperPath, badWrapper).replace(envFilePath, badEnvFile)
+        : original.replace(`<string>${LAUNCH_AGENT_ENV_WRAPPER_SHELL}</string>\n      `, "");
+      state.files.set(PLIST, broken);
+      await restartLaunchAgent(launchAgentControlFixture(callerEnv));
+      const rewritten = state.files.get(PLIST) ?? "";
+      expect(readPlistProgramArgumentStrings(rewritten)).toEqual(WRAPPED_ARGS);
+      if (mangled) {
+        expect(rewritten).not.toContain(badEnvFile);
+        expect(rewritten).not.toContain(badWrapper);
+        const rewrittenEnv = state.files.get(ENV_FILE) ?? "";
+        expect(rewrittenEnv).toContain("export OPENCLAW_GATEWAY_PORT='18789'");
+        expect(rewrittenEnv).toContain(`export OPENCLAW_STATE_DIR='${stateDir}'`);
+      } else {
+        expectProtectedCleanup(19007);
+      }
+    },
+  );
 
-    const plistPath = resolveLaunchAgentPlistPath(env);
-    const legacyPlist = (state.files.get(plistPath) ?? "").replace(
-      [
-        `<string>${LAUNCH_AGENT_ENV_WRAPPER_SHELL}</string>`,
-        `<string>${wrapperPath}</string>`,
-        `<string>${envFilePath}</string>`,
-      ].join("\n      "),
-      [`<string>${wrapperPath}</string>`, `<string>${envFilePath}</string>`].join("\n      "),
-    );
-    expect(readPlistProgramArgumentStrings(legacyPlist)).toEqual([
-      wrapperPath,
-      envFilePath,
-      ...defaultProgramArguments,
-    ]);
-    state.files.set(plistPath, legacyPlist);
-    state.launchctlCalls.length = 0;
+  it.each(["matching", "staged", "staged demand-only"] as const)(
+    "uses the %s command on the next restart",
+    async (definition) => {
+      const programArguments = ["/usr/bin/node", "/checkout/dist/index.js", "gateway"];
+      const args = { ...defaultLaunchAgentFixture(ENV), programArguments };
+      await installLaunchAgent(args);
+      state.printOutput = [
+        "state = running",
+        "pid = 4242",
+        "program = /usr/bin/node",
+        "arguments = {",
+        ...programArguments.map((arg) => `\t${arg}`),
+        "}",
+      ].join("\n");
+      if (definition !== "matching") {
+        await stageLaunchAgent({
+          ...args,
+          programArguments: [
+            "/usr/bin/node",
+            "/state/git-install/openclaw-launcher.mjs",
+            "gateway",
+          ],
+        });
+      }
+      state.bootstrapStartsService = definition !== "staged demand-only";
+      state.launchctlCalls.length = 0;
+      const onRestartAttempted = vi.fn(() => {
+        expect(launchctlCommandNames()).not.toContain("bootstrap");
+      });
 
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
+      await restartLaunchAgent(control({ preserveDefinition: true, onRestartAttempted }));
+      expect(onRestartAttempted).toHaveBeenCalledOnce();
+      expect(state.serviceRunning).toBe(true);
 
-    const rewritten = state.files.get(plistPath) ?? "";
-    expect(readPlistProgramArgumentStrings(rewritten)).toEqual([
-      LAUNCH_AGENT_ENV_WRAPPER_SHELL,
-      wrapperPath,
-      envFilePath,
-      ...defaultProgramArguments,
-    ]);
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(19007);
-  });
+      const commands = launchctlCommandNames();
+      if (definition !== "matching") {
+        expect(commands).toContain("bootout");
+        expect(commands).toContain("bootstrap");
+        expect(state.launchctlCalls).not.toContainEqual(["kickstart", "-k", SERVICE_ID]);
+      } else {
+        expect(commands).toContain("kickstart");
+        expect(commands).not.toContain("bootout");
+        expect(commands).not.toContain("bootstrap");
+      }
+    },
+  );
 
-  it("repairs a mangled label-derived service-env wrapper path on restart", async () => {
-    const callerEnv = createDefaultLaunchdEnv();
-    const serviceEnv = {
-      ...callerEnv,
-      OPENCLAW_STATE_DIR: "/Users/test/service-env/custom-state",
-    };
-    await installLaunchAgent({
-      env: serviceEnv,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-      environment: {
-        OPENCLAW_GATEWAY_PORT: "18789",
-        OPENCLAW_STATE_DIR: serviceEnv.OPENCLAW_STATE_DIR,
-      },
-    });
-
-    const plistPath = resolveLaunchAgentPlistPath(callerEnv);
-    const envFilePath = "/Users/test/service-env/custom-state/service-env/ai.openclaw.gateway.env";
-    const wrapperPath =
-      "/Users/test/service-env/custom-state/service-env/ai.openclaw.gateway-env-wrapper.sh";
-    const callerEnvFilePath = "/Users/test/.openclaw/service-env/ai.openclaw.gateway.env";
-    const callerWrapperPath =
-      "/Users/test/.openclaw/service-env/ai.openclaw.gateway-env-wrapper.sh";
-    const mangledEnvFilePath =
-      "/Users/test/service-env/custom-state/service-env/[ai.openclaw.gateway.env](http:/ai.openclaw.gateway.env)";
-    const mangledWrapperPath =
-      "/Users/test/service-env/custom-state/service-env/[ai.openclaw.gateway-env-wrapper.sh](http:/ai.openclaw.gateway-env-wrapper.sh)";
-    state.files.set(
-      plistPath,
-      (state.files.get(plistPath) ?? "")
-        .replace(wrapperPath, mangledWrapperPath)
-        .replace(envFilePath, mangledEnvFilePath),
-    );
-
-    const command = await readLaunchAgentProgramArguments(callerEnv);
-    expect(command?.programArguments).toEqual(defaultProgramArguments);
-    expect(command?.environment?.OPENCLAW_GATEWAY_PORT).toBe("18789");
-    expect(command?.environment?.OPENCLAW_STATE_DIR).toBe(serviceEnv.OPENCLAW_STATE_DIR);
-    expect(command?.environmentValueSources?.OPENCLAW_GATEWAY_PORT).toBe("file");
-
-    await restartLaunchAgent({
-      env: callerEnv,
-      stdout: new PassThrough(),
-    });
-
-    const rewritten = state.files.get(plistPath) ?? "";
-    expect(readPlistProgramArgumentStrings(rewritten)).toEqual([
-      LAUNCH_AGENT_ENV_WRAPPER_SHELL,
-      callerWrapperPath,
-      callerEnvFilePath,
-      ...defaultProgramArguments,
-    ]);
-    expect(rewritten).not.toContain(mangledEnvFilePath);
-    expect(rewritten).not.toContain(mangledWrapperPath);
-    const rewrittenEnv = state.files.get(callerEnvFilePath) ?? "";
-    expect(rewrittenEnv).toContain("export OPENCLAW_GATEWAY_PORT='18789'");
-    expect(rewrittenEnv).toContain(
-      "export OPENCLAW_STATE_DIR='/Users/test/service-env/custom-state'",
-    );
-  });
-
-  it("creates the LaunchAgent TMPDIR before bootstrap", async () => {
-    const env = createDefaultLaunchdEnv();
-    const tmpDir = "/Users/test/.openclaw/tmp";
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-      environment: { TMPDIR: tmpDir },
-    });
-
-    expect(state.dirs.has(tmpDir)).toBe(true);
-    expect(state.dirModes.get(tmpDir)).toBe(0o700);
-  });
-
-  it("writes KeepAlive=true policy with shutdown and throttle limits", async () => {
-    const env = createDefaultLaunchdEnv();
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-    });
-
-    const plistPath = resolveLaunchAgentPlistPath(env);
-    const plist = state.files.get(plistPath) ?? "";
-    expect(plist).toContain("<key>KeepAlive</key>");
-    expect(plist).toContain("<true/>");
-    expect(plist).toContain("<key>StandardInPath</key>");
-    expect(plist).toContain(`<string>${LAUNCH_AGENT_STDIN_PATH}</string>`);
-    expect(plist).toContain("<key>StandardOutPath</key>");
-    expect(plist).toContain("<string>/Users/test/Library/Logs/openclaw/gateway.log</string>");
-    expect(plist).not.toContain("<key>SuccessfulExit</key>");
-    expect(plist).toContain("<key>ExitTimeOut</key>");
-    expect(plist).toContain(`<integer>${LAUNCH_AGENT_EXIT_TIMEOUT_SECONDS}</integer>`);
-    expect(plist).toContain("<key>ProcessType</key>");
-    expect(plist).toContain(`<string>${LAUNCH_AGENT_PROCESS_TYPE}</string>`);
-    expect(plist).toContain("<key>Umask</key>");
-    expect(plist).toContain(`<integer>${LAUNCH_AGENT_UMASK_DECIMAL}</integer>`);
-    expect(plist).toContain("<key>ThrottleInterval</key>");
-    expect(plist).toContain(`<integer>${LAUNCH_AGENT_THROTTLE_INTERVAL_SECONDS}</integer>`);
-  });
-
-  it("rewrites the plist before bootstrap during restart fallback", async () => {
-    const env = createDefaultLaunchdEnv();
-    const plistPath = resolveLaunchAgentPlistPath(env);
+  it("publishes the rewritten plist before restart bootstrap", async () => {
     state.serviceLoaded = false;
-    state.kickstartError = "Could not find service";
-    state.kickstartFailuresRemaining = 1;
-    state.files.set(
-      plistPath,
-      [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<plist version="1.0">',
-        "  <dict>",
-        "    <key>Label</key>",
-        "    <string>ai.openclaw.gateway</string>",
-        "    <key>ProgramArguments</key>",
-        "    <array>",
-        "      <string>node</string>",
-        "      <string>gateway.js</string>",
-        "    </array>",
-        "  </dict>",
-        "</plist>",
-      ].join("\n"),
-    );
+    setGatewayPlist(["node", "gateway.js"], { OPENCLAW_SERVICE_VERSION: "2026.4.24" });
 
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
+    const execLaunchctl = launchdExec.execLaunchctl;
+    using launchctl = vi.spyOn(launchdExec, "execLaunchctl");
+    let plist: string | undefined;
+    launchctl.mockImplementation(async (...args) => {
+      if (args[0][0] === "bootstrap") {
+        plist = await fs.readFile(expectDefined(args[0][2], "bootstrap plist path"), "utf8");
+      }
+      return await execLaunchctl(...args);
     });
+    await restartLaunchAgent(control());
 
-    const plist = state.files.get(plistPath) ?? "";
+    const logPath = "/Users/test/Library/Logs/openclaw/gateway.log";
     expect(plist).toContain("<key>StandardInPath</key>");
-    expect(plist).toContain("<key>StandardOutPath</key>");
-    expect(plist).toContain("<string>/Users/test/Library/Logs/openclaw/gateway.log</string>");
-    expect(plist).toContain("<key>StandardErrorPath</key>");
-    expect(plist).toContain("<string>/dev/null</string>");
-    expect(plist).toContain("<key>KeepAlive</key>");
+    expect(plist).toContain(`<key>StandardOutPath</key>\n    <string>${logPath}</string>`);
+    expect(plist).toContain(`<key>StandardErrorPath</key>\n    <string>${logPath}</string>`);
+    expect(plist).toContain("<key>KeepAlive</key>\n    <true/>");
     expect(plist).toContain("<string>node</string>");
-    const rewriteIndex = state.fileWrites.findIndex((write) => write.path === plistPath);
-    const bootstrapIndex = state.launchctlCalls.findIndex((call) => call[0] === "bootstrap");
-    expect(rewriteIndex).toBeGreaterThanOrEqual(0);
-    expect(bootstrapIndex).toBeGreaterThanOrEqual(0);
-    expect(rewriteIndex).toBeLessThan(bootstrapIndex);
+    expect(plist).not.toContain("OPENCLAW_SERVICE_VERSION");
   });
 
-  it("tightens writable bits on launch agent dirs and plist", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.dirs.add(env.HOME!);
-    state.dirModes.set(env.HOME!, 0o777);
+  it("tightens writable parents without widening private directories", async () => {
+    state.dirs.add("/Users/test");
+    state.dirModes.set("/Users/test", 0o777);
     state.dirs.add("/Users/test/Library");
-    state.dirModes.set("/Users/test/Library", 0o777);
-
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-    });
-
-    const plistPath = resolveLaunchAgentPlistPath(env);
-    expect(state.dirModes.get(env.HOME!)).toBe(0o755);
-    expect(state.dirModes.get("/Users/test/Library")).toBe(0o755);
-    expect(state.dirModes.get("/Users/test/Library/LaunchAgents")).toBe(0o755);
-    expect(state.fileModes.get(plistPath)).toBe(0o600);
+    state.dirModes.set("/Users/test/Library", 0o700);
+    await install();
+    expect(state.dirModes.get("/Users/test")).toBe(0o755);
+    expect(state.dirModes.get("/Users/test/Library")).toBe(0o700);
+    expect(state.dirModes.get("/Users/test/Library/LaunchAgents")).toBe(0o755 & ~process.umask());
+    expect(state.fileModes.get(resolveLaunchAgentPlistPath(ENV))).toBe(0o644);
   });
 
-  it("stops LaunchAgent via bootout by default, preserving KeepAlive for future crashes", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
+  it.each([
+    ["loaded without a PID", true, false],
+    ["unloaded with original PID alive", false, true],
+  ] as const)("rejects stop success when %s", async (_name, loaded, running) => {
+    const { stdout, text } = captureOutput();
+    state.bootoutLeavesLoaded = loaded;
+    state.serviceRunning = running;
+    isPidDefinitelyDead.mockReturnValue(!running);
 
-    await stopLaunchAgent({ env, stdout });
-
-    const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-    const serviceId = `${domain}/ai.openclaw.gateway`;
-    expect(state.launchctlCalls).toEqual([["bootout", serviceId]]);
-    expect(output).toContain("Stopped LaunchAgent");
-  });
-
-  it("refuses in-band LaunchAgent stop before launchctl bootout", async () => {
-    const env = createDefaultLaunchdEnv();
-
-    await withProcessEnv(
-      {
-        LAUNCH_JOB_LABEL: "ai.openclaw.gateway",
-      },
-      async () => {
-        await expect(stopLaunchAgent({ env, stdout: new PassThrough() })).rejects.toThrow(
-          "Refusing to stop LaunchAgent ai.openclaw.gateway from inside the same launchd service",
-        );
-      },
+    await expect(runWithFakeTimers(() => stopLaunchAgent({ env: ENV, stdout }))).rejects.toThrow(
+      "launchctl bootout gui/",
     );
-
-    expect(state.launchctlCalls).toEqual([]);
+    expect(text()).not.toContain("Stopped LaunchAgent");
+    expect(cleanStaleGatewayProcessesSync).not.toHaveBeenCalled();
   });
 
-  it("refuses in-band LaunchAgent stop when XPC_SERVICE_NAME is inherited", async () => {
-    const env = createDefaultLaunchdEnv();
-
-    await withProcessEnv(
-      {
-        LAUNCH_JOB_LABEL: undefined,
-        LAUNCH_JOB_NAME: undefined,
-        XPC_SERVICE_NAME: "0",
-        OPENCLAW_SERVICE_MARKER: "openclaw",
-        OPENCLAW_SERVICE_KIND: "gateway",
-        OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.gateway",
-      },
-      async () => {
-        await expect(stopLaunchAgent({ env, stdout: new PassThrough() })).rejects.toThrow(
-          "Refusing to stop LaunchAgent ai.openclaw.gateway from inside the same launchd service",
-        );
-      },
-    );
-
-    expect(state.launchctlCalls).toEqual([]);
-  });
-
-  it("allows external LaunchAgent label overrides to stop the selected target", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_LAUNCHD_LABEL: "com.example.openclaw.gateway",
-    };
-    const stdout = new PassThrough();
-    let output = "";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await withProcessEnv(
-      {
-        LAUNCH_JOB_LABEL: undefined,
-        LAUNCH_JOB_NAME: undefined,
-        XPC_SERVICE_NAME: undefined,
-        OPENCLAW_LAUNCHD_LABEL: undefined,
-        OPENCLAW_SERVICE_MARKER: undefined,
-        OPENCLAW_SERVICE_KIND: undefined,
-      },
-      async () => {
-        await stopLaunchAgent({ env, stdout });
-      },
-    );
-
-    const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-    const serviceId = `${domain}/com.example.openclaw.gateway`;
-    expect(state.launchctlCalls).toEqual([["bootout", serviceId]]);
-    expect(output).toContain("Stopped LaunchAgent");
-  });
-
-  it("verifies the configured gateway port is released before reporting stop success", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "19003",
-    };
-    const stdout = new PassThrough();
-    let output = "";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await stopLaunchAgent({ env, stdout });
-
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(19003);
-    expect(inspectPortUsage).toHaveBeenCalledWith(19003);
-    expect(output).toContain("Stopped LaunchAgent");
-  });
-
-  it("waits for the configured gateway port to finish releasing after bootout", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "19009",
-    };
-    inspectPortUsage.mockResolvedValueOnce({
-      port: 19009,
-      status: "busy",
-      listeners: [],
-      hints: [],
-    });
-
-    await runStopLaunchAgentWithFakeTimers({ env, stdout: new PassThrough() });
-
-    expect(inspectPortUsage).toHaveBeenCalledTimes(1);
-    expect(probePortUsage).toHaveBeenCalledWith(19009);
-  });
-
-  it("keeps waiting until a bind probe explicitly confirms port release", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "19010",
-    };
-    inspectPortUsage.mockResolvedValueOnce({
-      port: 19010,
-      status: "busy",
-      listeners: [],
-      hints: [],
-    });
-    probePortUsage.mockResolvedValueOnce("busy").mockResolvedValueOnce("unknown");
-
-    await runStopLaunchAgentWithFakeTimers({ env, stdout: new PassThrough() });
-
-    expect(probePortUsage).toHaveBeenCalledTimes(3);
-  });
-
-  it("resolves the stop postcondition port from the stored LaunchAgent environment", async () => {
-    const env = createDefaultLaunchdEnv();
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-      environment: { OPENCLAW_GATEWAY_PORT: "19006" },
-    });
-    state.launchctlCalls.length = 0;
-
-    await stopLaunchAgent({ env, stdout: new PassThrough() });
-
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(19006);
-    expect(inspectPortUsage).toHaveBeenCalledWith(19006);
-  });
-
-  it("fails stop when the verified gateway port remains busy after cleanup", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "19004",
-    };
-    const stdout = new PassThrough();
-    let output = "";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    inspectPortUsage.mockResolvedValue({
-      port: 19004,
-      status: "busy",
-      listeners: [],
-      hints: [],
-    });
-    probePortUsage.mockResolvedValue("busy");
-    formatPortDiagnostics.mockReturnValue(["Port 19004 is held by pid 4242."]);
-
-    await expect(runStopLaunchAgentWithFakeTimers({ env, stdout })).rejects.toThrow(
-      "gateway port 19004 is still busy after LaunchAgent stop\nPort 19004 is held by pid 4242.",
-    );
-
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(19004);
-    expect(inspectPortUsage).toHaveBeenCalledWith(19004);
-    expect(output).not.toContain("Stopped LaunchAgent");
-  });
-
-  it("stops LaunchAgent with disable+stop when --disable is passed", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await stopLaunchAgent({ env, stdout, disable: true });
-
-    const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-    const serviceId = `${domain}/ai.openclaw.gateway`;
-    expect(state.launchctlCalls).toEqual([
-      ["disable", serviceId],
-      ["stop", "ai.openclaw.gateway"],
-      ["print", serviceId],
-    ]);
-    expect(output).toContain("Stopped LaunchAgent");
-  });
-
-  it("verifies the configured gateway port is released before reporting disable stop success", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "19005",
-    };
-    const stdout = new PassThrough();
-    let output = "";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await stopLaunchAgent({ env, stdout, disable: true });
-
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(19005);
-    expect(inspectPortUsage).toHaveBeenCalledWith(19005);
-    expect(output).toContain("Stopped LaunchAgent");
-  });
-
-  it("refuses in-band LaunchAgent disable-stop before any launchctl call", async () => {
-    const env = createDefaultLaunchdEnv();
-
-    await withProcessEnv(
-      {
-        LAUNCH_JOB_LABEL: "ai.openclaw.gateway",
-      },
-      async () => {
-        await expect(
-          stopLaunchAgent({ env, stdout: new PassThrough(), disable: true }),
-        ).rejects.toThrow(
-          "Refusing to stop LaunchAgent ai.openclaw.gateway from inside the same launchd service",
-        );
-      },
-    );
-
-    expect(state.launchctlCalls).toEqual([]);
-  });
-
-  it("treats already-unloaded services as successfully stopped without bootout fallback (--disable)", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    state.serviceLoaded = false;
-    state.serviceRunning = false;
-    state.stopError = "Could not find service";
-    state.stopCode = 113;
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await stopLaunchAgent({ env, stdout, disable: true });
-
-    const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-    const serviceId = `${domain}/ai.openclaw.gateway`;
-    expect(state.launchctlCalls).toEqual([
-      ["disable", serviceId],
-      ["stop", "ai.openclaw.gateway"],
-      ["print", serviceId],
-    ]);
-    expect(launchctlCommandNames()).not.toContain("bootout");
-    expect(output).toContain("Stopped LaunchAgent");
-    expect(output).not.toContain("degraded");
-  });
-
-  it("treats already-unloaded services as successfully stopped in default bootout path", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    state.serviceLoaded = false;
-    state.serviceRunning = false;
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await stopLaunchAgent({ env, stdout });
-
-    expect(launchctlCommandNames()).not.toContain("disable");
-    expect(output).toContain("Stopped LaunchAgent");
-    expect(output).not.toContain("degraded");
-  });
-
-  it("falls back to bootout when disable fails so stop remains authoritative (--disable)", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    state.disableError = "Operation not permitted";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await stopLaunchAgent({ env, stdout, disable: true });
-
-    expect(launchctlCommandNames()).not.toContain("stop");
-    expect(launchctlCommandNames()).toContain("bootout");
-    expect(output).toContain("Stopped LaunchAgent (degraded)");
-    expect(output).toContain("used bootout fallback");
-  });
-
-  it("does not report degraded stop success when fallback cleanup leaves the port busy", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "19008",
-    };
-    const stdout = new PassThrough();
-    let output = "";
-    state.disableError = "Operation not permitted";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    inspectPortUsage.mockResolvedValue({
-      port: 19008,
-      status: "busy",
-      listeners: [],
-      hints: [],
-    });
-    probePortUsage.mockResolvedValue("busy");
-    formatPortDiagnostics.mockReturnValue(["Port 19008 is held by pid 4242."]);
-
-    await expect(runStopLaunchAgentWithFakeTimers({ env, stdout, disable: true })).rejects.toThrow(
-      "gateway port 19008 is still busy after LaunchAgent stop\nPort 19008 is held by pid 4242.",
-    );
-
-    expect(launchctlCommandNames()).toContain("bootout");
-    expect(output).toContain("used bootout fallback");
-    expect(output).not.toContain("Stopped LaunchAgent");
-  });
-
-  it("falls back to bootout when stop does not fully stop the service (--disable)", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    state.stopLeavesRunning = true;
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await runStopLaunchAgentWithFakeTimers({ env, stdout, disable: true });
-
-    expect(launchctlCommandNames()).toContain("stop");
-    expect(launchctlCommandNames()).toContain("bootout");
-    expect(output).toContain("Stopped LaunchAgent (degraded)");
-    expect(output).toContain("did not fully stop the service");
-  });
-
-  it("treats launchctl print state=running as running even when pid is missing (--disable)", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    state.stopLeavesRunning = true;
+  it("refuses verified stop when launchd reports running without a PID", async () => {
     state.printOutput = "state = running\n";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
+    await expect(stopLaunchAgent(control())).rejects.toMatchObject({
+      reason: "service-membership-unverified",
     });
-
-    await runStopLaunchAgentWithFakeTimers({ env, stdout, disable: true });
-
-    expect(launchctlCommandNames()).toContain("bootout");
-    expect(output).toContain("Stopped LaunchAgent (degraded)");
-    expect(output).toContain("did not fully stop the service");
   });
 
-  it("falls back to bootout when launchctl stop itself errors (--disable)", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    state.stopError = "stop failed due to transient launchd error";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    await stopLaunchAgent({ env, stdout, disable: true });
-
-    expect(launchctlCommandNames()).toContain("bootout");
-    expect(output).toContain("Stopped LaunchAgent (degraded)");
-    expect(output).toContain("launchctl stop failed; used bootout fallback");
+  it("waits for both asynchronous label teardown and process exit", async () => {
+    vi.useFakeTimers();
+    const { stdout, text } = captureOutput();
+    state.bootoutLeavesLoaded = true;
+    isPidDefinitelyDead.mockReturnValue(false);
+    try {
+      const stopped = stopLaunchAgent({ env: createDefaultLaunchdEnv(), stdout });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(text()).not.toContain("Stopped LaunchAgent");
+      state.serviceLoaded = false;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(text()).not.toContain("Stopped LaunchAgent");
+      isPidDefinitelyDead.mockReturnValue(true);
+      await vi.advanceTimersByTimeAsync(500);
+      await stopped;
+      expect(text()).toContain("Stopped LaunchAgent");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("falls back to bootout when launchctl print cannot confirm the stop state (--disable)", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
-    state.printError = "launchctl print permission denied";
-    state.printFailuresRemaining = 10;
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
+  it.each(["free", "busy"] as const)(
+    "verifies the configured non-loopback host before reporting stop success (initially %s)",
+    async (portStatus) => {
+      const env = createLaunchdEnvWithGatewayPort("19011");
+      resolveGatewayServiceProbeHosts.mockResolvedValue(["192.0.2.40"]);
+      inspectPortUsage.mockResolvedValueOnce({
+        port: 19011,
+        status: portStatus,
+        listeners: [],
+        hints: [],
+      });
 
-    await runStopLaunchAgentWithFakeTimers({ env, stdout, disable: true });
+      probePortUsage.mockResolvedValueOnce("busy").mockResolvedValueOnce("unknown");
+      const { stdout, text } = captureOutput();
+      await runWithFakeTimers(() => stopLaunchAgent({ env, stdout }));
+      expect(inspectPortUsage).toHaveBeenCalledWith(19011, { probeHosts: ["192.0.2.40"] });
+      if (portStatus === "busy") {
+        expect(probePortUsage).toHaveBeenCalledWith(19011, ["192.0.2.40"]);
+      } else {
+        expect(probePortUsage).not.toHaveBeenCalled();
+      }
+      expect(text()).toContain("Stopped LaunchAgent");
+    },
+  );
 
-    expect(launchctlCommandNames()).toContain("bootout");
-    expect(output).toContain("Stopped LaunchAgent (degraded)");
-    expect(output).toContain("could not confirm stop");
-  });
-
-  it("throws when launchctl print cannot confirm stop and bootout also fails (--disable)", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.printError = "launchctl print permission denied";
-    state.printFailuresRemaining = 10;
-    state.bootoutError = "launchctl bootout permission denied";
+  it("rejects stop success when disable fails and the gateway port stays busy", async () => {
+    const port = 19008;
+    const env = createLaunchdEnvWithGatewayPort(String(port));
+    const { stdout, text } = captureOutput();
+    const onMutation = vi.fn();
+    state.disableError = "Operation not permitted";
+    mockPort(port, "busy");
+    probePortUsage.mockResolvedValue("busy");
+    formatPortDiagnostics.mockReturnValue([`Port ${port} is held by pid 4242.`]);
 
     await expect(
-      runStopLaunchAgentWithFakeTimers({ env, stdout: new PassThrough(), disable: true }),
+      runWithFakeTimers(() => stopLaunchAgent({ env, stdout, disable: true, onMutation })),
     ).rejects.toThrow(
-      "launchctl print could not confirm stop; used bootout fallback and left service unloaded: launchctl print permission denied; launchctl bootout failed: launchctl bootout permission denied",
+      `gateway port ${port} is still busy after LaunchAgent stop\nPort ${port} is held by pid 4242.`,
     );
+
+    expect(onMutation).toHaveBeenCalledWith({ mode: "disable-bootout" });
+    expect(text()).toContain("used bootout fallback");
+    expect(text()).not.toContain("Stopped LaunchAgent");
   });
 
-  it("throws when default bootout fails", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.bootoutError = "launchctl bootout permission denied";
-    state.bootoutCode = 1;
+  it("keeps an already-unloaded service disabled when --disable is passed", async () => {
+    state.serviceLoaded = false;
+    state.serviceRunning = false;
+    await stopLaunchAgent(control({ disable: true }));
+    expect(await isLaunchAgentOperatorDisabled(ENV)).toBe(true);
+    expect(state.serviceLoaded).toBe(false);
+    expect(state.printDisabledOutput).toContain('"ai.openclaw.gateway" => disabled');
+    await startLaunchAgent(control());
+    expect(await isLaunchAgentOperatorDisabled(ENV)).toBe(false);
+  });
 
-    await expect(stopLaunchAgent({ env, stdout: new PassThrough() })).rejects.toThrow(
-      "launchctl bootout failed: launchctl bootout permission denied",
+  it("audits persisted disable when bootout fails", async () => {
+    const onMutation = vi.fn();
+    state.bootoutError = "bootout failed";
+    await expect(stopLaunchAgent(control({ disable: true, onMutation }))).rejects.toThrow(
+      "launchctl bootout failed",
     );
-    expect(launchctlCommandNames()).not.toContain("disable");
-    expect(launchctlCommandNames()).not.toContain("stop");
+    expect(onMutation).toHaveBeenCalledWith({ mode: "disable" });
+    expect(onMutation).not.toHaveBeenCalledWith({ mode: "disable-bootout" });
   });
 
   it("sanitizes launchctl details before writing warnings (--disable)", async () => {
-    const env = createDefaultLaunchdEnv();
-    const stdout = new PassThrough();
-    let output = "";
+    const { stdout, text } = captureOutput();
     state.disableError = "boom\n\u001b[31mred\u001b[0m\tmsg";
-    stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
 
-    await stopLaunchAgent({ env, stdout, disable: true });
+    await stopLaunchAgent({ env: ENV, stdout, disable: true });
 
-    expect(output).not.toContain("\u001b[31m");
-    expect(output).not.toContain("\nred\n");
-    expect(output).toContain("boom red msg");
+    expect(text()).not.toContain("\u001b[31m");
+    expect(text()).not.toContain("\nred\n");
+    expect(text()).toContain("boom red msg");
+    expect(state.serviceLoaded).toBe(false);
+    expect(text()).toContain("Stopped LaunchAgent (degraded)");
   });
 
-  it("restarts LaunchAgent with kickstart and no bootout", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "18789",
-    };
-    const result = await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
+  it("starts a loaded LaunchAgent and audits before output", async () => {
+    const write = vi.fn();
+    const onMutation = vi.fn(({ mode }: { mode: string }) => {
+      if (mode === "kickstart") {
+        throw new Error("audit failed");
+      }
     });
 
-    const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-    const label = "ai.openclaw.gateway";
-    const serviceId = `${domain}/${label}`;
-    expect(result).toEqual({ outcome: "completed" });
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(18789);
-    expect(state.launchctlCalls).toEqual([
-      ["enable", serviceId],
-      ["kickstart", "-k", serviceId],
-    ]);
-    expect(launchctlCommandNames()).not.toContain("bootout");
-    expect(launchctlCommandNames()).not.toContain("bootstrap");
+    await expect(
+      startLaunchAgent({
+        env: ENV,
+        stdout: { write } as unknown as NodeJS.WritableStream,
+        onMutation,
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(onMutation.mock.calls).toEqual([[{ mode: "enable" }], [{ mode: "kickstart" }]]);
+    expect(
+      expectDefined(onMutation.mock.invocationCallOrder[1], "kickstart audit call order"),
+    ).toBeLessThan(expectDefined(write.mock.invocationCallOrder[0], "start output call order"));
   });
 
-  it("reloads launchd after rewriting an existing plist", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "18789",
-    };
-    const plistPath = resolveLaunchAgentPlistPath(env);
-    state.files.set(
-      plistPath,
-      [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<plist version="1.0">',
-        "  <dict>",
-        "    <key>Label</key>",
-        "    <string>ai.openclaw.gateway</string>",
-        "    <key>ProgramArguments</key>",
-        "    <array>",
-        "      <string>node</string>",
-        "      <string>gateway.js</string>",
-        "    </array>",
-        "    <key>StandardOutPath</key>",
-        "    <string>/Users/test/.openclaw-default/logs/gateway.log</string>",
-        "  </dict>",
-        "</plist>",
-      ].join("\n"),
-    );
+  it.each(["start", "restart"] as const)(
+    "fails already-loaded %s bootstrap immediately instead of waiting for teardown",
+    async (action) => {
+      const env = action === "restart" ? createLaunchdEnvWithGatewayPort("18789") : ENV;
+      const onMutation = vi.fn();
+      if (action === "restart") {
+        setLaunchAgentPlist(env, "ai.openclaw.gateway", ["node", "gateway.js"]);
+        state.bootstrapLoadsServiceOnFailure = true;
+      } else {
+        state.kickstartError = "Could not find service";
+        state.kickstartFailuresRemaining = 1;
+      }
+      state.bootstrapError = BOOTSTRAP_EXISTS;
+      state.bootstrapCode = 5;
+      const activate = action === "start" ? startLaunchAgent : restartLaunchAgent;
+      const result = activate(launchAgentControlFixture(env, { onMutation }));
+      await expect(result).rejects.toThrow(
+        "launchctl bootstrap failed: Could not bootstrap service: 5: Input/output error",
+      );
+      expect(state.launchctlCalls.filter(([command]) => command === "bootstrap")).toHaveLength(1);
+      if (action === "start") {
+        expect(onMutation).not.toHaveBeenCalledWith({ mode: "bootstrap" });
+      } else {
+        await expect(result).rejects.not.toThrow("is not loaded");
+      }
+    },
+  );
 
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
+  it("audits kickstart before a later output failure", async () => {
+    const env = createLaunchdEnvWithGatewayPort("18789");
+    await install();
+    const onMutation = vi.fn();
+    const stdout = {
+      write: vi.fn(() => {
+        throw new Error("output failed");
+      }),
+    } as unknown as NodeJS.WritableStream;
 
-    const plist = state.files.get(plistPath) ?? "";
-    expect(plist).toContain("<key>StandardInPath</key>");
-    expect(plist).toContain("<string>/dev/null</string>");
-    expect(plist).toContain("<string>/Users/test/Library/Logs/openclaw/gateway.log</string>");
-    expect(launchctlCommandNames()).toEqual(["enable", "bootout", "enable", "bootstrap"]);
-    expect(launchctlCommandNames()).not.toContain("kickstart");
+    await expect(restartLaunchAgent({ env, stdout, onMutation })).rejects.toThrow("output failed");
+
+    expect(onMutation.mock.calls).toEqual([[{ mode: "enable" }], [{ mode: "kickstart" }]]);
   });
 
-  it("treats a concurrent launchd bootstrap as success when the service is loaded", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "18789",
-    };
-    const plistPath = resolveLaunchAgentPlistPath(env);
-    state.files.set(
-      plistPath,
-      [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<plist version="1.0">',
-        "  <dict>",
-        "    <key>Label</key>",
-        "    <string>ai.openclaw.gateway</string>",
-        "    <key>ProgramArguments</key>",
-        "    <array>",
-        "      <string>node</string>",
-        "      <string>gateway.js</string>",
-        "    </array>",
-        "    <key>StandardOutPath</key>",
-        "    <string>/Users/test/.openclaw-default/logs/gateway.log</string>",
-        "  </dict>",
-        "</plist>",
-      ].join("\n"),
-    );
-    state.bootstrapError = "Bootstrap failed: 37: Operation already in progress";
+  it.each([
+    { scenario: "teardown", termination: "exit" },
+    { scenario: "teardown", termination: "timeout" },
+    { scenario: "in-progress", termination: "exit" },
+    { scenario: "in-progress", termination: "timeout" },
+  ] as const)(
+    "accepts $scenario bootstrap output only after a completed command ($termination)",
+    async ({ scenario, termination }) => {
+      const env = createLaunchdEnvWithGatewayPort("18789");
+      const detail =
+        scenario === "teardown" ? "Bootstrap failed: 5: Input/output error" : BOOTSTRAP_PROGRESS;
+      state.bootstrapError = detail;
+      if (scenario === "teardown") {
+        setLaunchAgentPlist(env, "ai.openclaw.gateway", ["node", "gateway.js"]);
+        state.bootstrapTransient = true;
+      } else {
+        setLegacyGatewayLaunchAgentPlist(resolveLaunchAgentPlistPath(env), [
+          "    <key>StandardOutPath</key>",
+          "    <string>/Users/test/.openclaw-default/logs/gateway.log</string>",
+        ]);
+        state.bootstrapLoadsServiceOnFailure = true;
+      }
+      state.bootstrapCode = termination === "exit" ? 5 : 1;
+      state.bootstrapTermination = termination;
+      const onMutation = vi.fn();
+
+      const restart = () => restartLaunchAgent(launchAgentControlFixture(env, { onMutation }));
+      const result = scenario === "teardown" ? runWithFakeTimers(restart) : restart();
+
+      if (termination === "exit") {
+        await expect(result).resolves.toEqual({ outcome: "completed" });
+      } else {
+        await expect(result).rejects.toThrow(`launchctl bootstrap failed: ${detail}`);
+      }
+      expect(state.serviceLoaded).toBe(true);
+      if (scenario === "teardown" || termination === "exit") {
+        expect(onMutation).toHaveBeenCalledWith({ mode: "bootstrap" });
+      } else {
+        expect(onMutation).not.toHaveBeenCalledWith({ mode: "bootstrap" });
+      }
+    },
+  );
+
+  it("reports the LaunchAgent as unloaded when bootstrap teardown never clears", async () => {
+    const env = createLaunchdEnvWithGatewayPort("18789");
+    setLaunchAgentPlist(env, "ai.openclaw.gateway", ["node", "gateway.js"]);
+    state.bootstrapError = "Bootstrap failed: 5: Input/output error";
     state.bootstrapCode = 5;
-    state.bootstrapLoadsServiceOnFailure = true;
 
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
+    const error = await runWithFakeTimers(() =>
+      restartLaunchAgent(launchAgentControlFixture(env)),
+    ).catch((caught: unknown) => caught);
 
-    expect(launchctlCommandNames()).toEqual(["enable", "bootout", "enable", "bootstrap", "print"]);
-    expect(launchctlCommandNames()).not.toContain("kickstart");
+    expect(state.serviceLoaded).toBe(false);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain(
+      "launchctl bootstrap failed: Bootstrap failed: 5: Input/output error",
+    );
+    expect(message).toContain(`LaunchAgent ${DOMAIN}/ai.openclaw.gateway is not loaded`);
+    expect(message).toContain("The gateway is down and launchd has no job left to respawn it.");
+    expect(message).toContain("openclaw gateway start");
   });
 
-  it("uses the configured gateway port for stale cleanup", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "19001",
-    };
+  it.each(["supervisor", "launcher child"])(
+    "protects the current launchd %s across dual-stack listeners",
+    async (kind) => {
+      const managedPidAfterCleanup = 4343;
+      const listenerPid = kind === "supervisor" ? managedPidAfterCleanup : 4344;
+      nativeListenerMembership.mockReturnValue("inside");
+      const listeners = [
+        { pid: listenerPid, address: "TCP 127.0.0.1:19002 (LISTEN)" },
+        { pid: listenerPid, address: "TCP [::1]:19002 (LISTEN)" },
+      ];
+      vi.stubEnv("BOUNDARY_PARENT_ONLY", "synthetic");
+      const env = createLaunchdEnvWithGatewayPort("19002");
+      state.printOutput = ["state = running", `pid = ${managedPidAfterCleanup}`].join("\n");
+      mockPort(19002, "busy", listeners);
 
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
+      const result = await restartLaunchAgent(launchAgentControlFixture(env));
 
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(19001);
-  });
+      expect(result).toEqual({ outcome: "completed" });
+      expectProtectedCleanup(19002);
+      expect(state.cleanupProtectedPids).toEqual([managedPidAfterCleanup]);
+      if (kind === "launcher child") {
+        expect(nativeListenerMembership).toHaveBeenCalledExactlyOnceWith(
+          listenerPid,
+          managedPidAfterCleanup,
+        );
+      } else {
+        expect(nativeListenerMembership).not.toHaveBeenCalled();
+      }
+      expect(launchctlSpawnSync).toHaveBeenCalledWith(
+        "launchctl",
+        ["print", SERVICE_ID],
+        expect.objectContaining({
+          env: expect.not.objectContaining({ BOUNDARY_PARENT_ONLY: "synthetic" }),
+          timeout: 2_000,
+        }),
+      );
+    },
+  );
 
-  it("ignores invalid configured gateway ports for stale cleanup", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "65536",
-    };
-    state.files.clear();
+  it.each(["outside", "unknown", "absent"] as const)(
+    "rejects %s listener membership before mutating launchd",
+    async (membership) => {
+      nativeListenerMembership.mockReturnValue(membership);
+      const env = createLaunchdEnvWithGatewayPort("19002");
+      setLaunchAgentPlist(env, "ai.openclaw.gateway", ["node", "gateway.js"]);
+      const plistPath = resolveLaunchAgentPlistPath(env);
+      const originalPlist = state.files.get(plistPath);
+      mockPort(19002, "busy", [
+        { pid: 4242, address: "TCP 127.0.0.1:19002 (LISTEN)" },
+        { pid: 5151, address: "TCP [::1]:19002 (LISTEN)" },
+      ]);
+      formatPortDiagnostics.mockReturnValue(["Port 19002 is already in use."]);
 
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
+      await expect(restartLaunchAgent(launchAgentControlFixture(env))).rejects.toThrow(
+        "gateway port 19002 is busy but is not verifiably owned by LaunchAgent ai.openclaw.gateway",
+      );
 
-    expect(cleanStaleGatewayProcessesSync).not.toHaveBeenCalled();
-    expect(inspectPortUsage).not.toHaveBeenCalled();
-  });
+      expectProtectedCleanup(19002);
+      expect(state.cleanupProtectedPids).toEqual([4242]);
+      expectCommands("print print print");
+      expect(state.files.get(plistPath)).toBe(originalPlist);
+      expect(state.fileWrites).toHaveLength(0);
+    },
+  );
 
-  it("uses the stored LaunchAgent environment port for restart stale cleanup", async () => {
-    const env = createDefaultLaunchdEnv();
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-      environment: { OPENCLAW_GATEWAY_PORT: "19007" },
-    });
-    state.launchctlCalls.length = 0;
-
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
-
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(19007);
-    expect(inspectPortUsage).toHaveBeenCalledWith(19007);
-  });
-
-  it("ignores invalid stored LaunchAgent environment ports for stale cleanup", async () => {
-    const env = createDefaultLaunchdEnv();
-    await installLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-      programArguments: defaultProgramArguments,
-      environment: { OPENCLAW_GATEWAY_PORT: "65536" },
-    });
-    state.launchctlCalls.length = 0;
-
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
-
-    expect(cleanStaleGatewayProcessesSync).not.toHaveBeenCalled();
-    expect(inspectPortUsage).not.toHaveBeenCalled();
-  });
-
-  it("fails restart before kickstart when the configured gateway port remains busy", async () => {
-    const env = {
-      ...createDefaultLaunchdEnv(),
-      OPENCLAW_GATEWAY_PORT: "19002",
-    };
-    const plistPath = resolveLaunchAgentPlistPath(env);
-    const originalPlist = [
-      '<?xml version="1.0" encoding="UTF-8"?>',
-      '<plist version="1.0">',
-      "  <dict>",
-      "    <key>Label</key>",
-      "    <string>ai.openclaw.gateway</string>",
-      "    <key>ProgramArguments</key>",
-      "    <array>",
-      "      <string>node</string>",
-      "      <string>gateway.js</string>",
-      "    </array>",
-      "    <key>StandardOutPath</key>",
-      "    <string>/Users/test/.openclaw-default/logs/gateway.log</string>",
-      "  </dict>",
-      "</plist>",
-    ].join("\n");
-    state.files.set(plistPath, originalPlist);
-    inspectPortUsage.mockResolvedValue({
-      port: 19002,
-      status: "busy",
-      listeners: [],
-      hints: [],
-    });
-    formatPortDiagnostics.mockReturnValue(["Port 19002 is held by pid 4242."]);
+  it("reloads the LaunchAgent when Doctor restoration fails on an unowned listener", async () => {
+    const env = createLaunchdEnvWithGatewayPort("19002");
+    setLaunchAgentPlist(env, "ai.openclaw.gateway", ["node", "gateway.js"]);
+    state.serviceLoaded = false;
+    state.serviceRunning = false;
+    cleanStaleGatewayProcessesSync.mockImplementationOnce(() => []);
+    mockPort(19002, "busy", [{ pid: 5151, address: "TCP 127.0.0.1:19002 (LISTEN)" }]);
 
     await expect(
-      restartLaunchAgent({
-        env,
-        stdout: new PassThrough(),
-      }),
-    ).rejects.toThrow(
-      "gateway port 19002 is still busy before LaunchAgent restart\nPort 19002 is held by pid 4242.",
-    );
-
-    expect(cleanStaleGatewayProcessesSync).toHaveBeenCalledWith(19002);
-    expect(inspectPortUsage).toHaveBeenCalledWith(19002);
-    expect(state.files.get(plistPath)).toBe(originalPlist);
-    expect(state.fileWrites).toHaveLength(0);
-    expect(launchctlCommandNames()).not.toContain("kickstart");
-  });
-
-  it("skips stale cleanup when no explicit launch agent port can be resolved", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.files.clear();
-
-    await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
-
-    expect(cleanStaleGatewayProcessesSync).not.toHaveBeenCalled();
-  });
-
-  it("falls back to bootstrap when kickstart cannot find the service", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.kickstartError = "Could not find service";
-    state.kickstartFailuresRemaining = 1;
-
-    const result = await restartLaunchAgent({
-      env,
-      stdout: new PassThrough(),
-    });
-
-    const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "gui/501";
-    const serviceId = `${domain}/ai.openclaw.gateway`;
-    const kickstartCalls = state.launchctlCalls.filter(
-      (c) => c[0] === "kickstart" && c[1] === "-k" && c[2] === serviceId,
-    );
-
-    expect(result).toEqual({ outcome: "completed" });
-    expect(launchctlCommandNames()).toContain("enable");
-    expect(launchctlCommandNames()).toContain("bootstrap");
-    expect(kickstartCalls).toHaveLength(1);
-    expect(launchctlCommandNames()).not.toContain("bootout");
-  });
-
-  it("surfaces the original kickstart failure when the service is still loaded", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.kickstartError = "Input/output error";
-    state.kickstartFailuresRemaining = 1;
-
-    await expectRestartLaunchAgentKickstartFailure(env);
-
-    expect(launchctlCommandNames()).toContain("enable");
-    expect(launchctlCommandNames()).not.toContain("bootstrap");
-  });
-
-  it("re-bootstraps when kickstart failure leaves the service unloaded (#52208)", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.kickstartError = "Input/output error";
-    state.kickstartFailuresRemaining = 1;
-    state.printNotLoadedRemaining = 1;
-
-    await expectRestartLaunchAgentKickstartFailure(env);
-
-    expect(launchctlCommandNames()).toContain("enable");
-    expect(launchctlCommandNames()).toContain("bootstrap");
-  });
-
-  it("skips re-bootstrap when kickstart fails but service is still loaded (#52208)", async () => {
-    const env = createDefaultLaunchdEnv();
-    state.kickstartError = "Input/output error";
-    state.kickstartFailuresRemaining = 1;
-
-    await expectRestartLaunchAgentKickstartFailure(env);
-
-    expect(launchctlCommandNames()).toContain("enable");
-    expect(launchctlCommandNames()).not.toContain("bootstrap");
-  });
-
-  it("hands restart off to a detached helper when invoked from the current LaunchAgent", async () => {
-    const env = createDefaultLaunchdEnv();
-
-    const result = await withProcessEnv({ LAUNCH_JOB_LABEL: "ai.openclaw.gateway" }, async () =>
-      restartLaunchAgent({
-        env,
-        stdout: new PassThrough(),
-      }),
-    );
-
-    expect(result).toEqual({ outcome: "scheduled" });
-    expect(launchdRestartHandoffState.scheduleDetachedLaunchdRestartHandoff).toHaveBeenCalledWith({
-      env,
-      mode: "kickstart",
-      waitForPid: process.pid,
-    });
-    expect(state.launchctlCalls).toStrictEqual([]);
-  });
-
-  it("hands plist reload off when current LaunchAgent needs rewritten paths", async () => {
-    const env = createDefaultLaunchdEnv();
-    const plistPath = resolveLaunchAgentPlistPath(env);
-    state.files.set(
-      plistPath,
-      [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<plist version="1.0">',
-        "  <dict>",
-        "    <key>Label</key>",
-        "    <string>ai.openclaw.gateway</string>",
-        "    <key>ProgramArguments</key>",
-        "    <array>",
-        "      <string>node</string>",
-        "      <string>gateway.js</string>",
-        "    </array>",
-        "    <key>StandardOutPath</key>",
-        "    <string>/Users/test/.openclaw-default/logs/gateway.log</string>",
-        "  </dict>",
-        "</plist>",
-      ].join("\n"),
-    );
-
-    const result = await withProcessEnv({ LAUNCH_JOB_LABEL: "ai.openclaw.gateway" }, async () =>
-      restartLaunchAgent({
-        env,
-        stdout: new PassThrough(),
-      }),
-    );
-
-    expect(result).toEqual({ outcome: "scheduled" });
-    expect(launchdRestartHandoffState.scheduleDetachedLaunchdRestartHandoff).toHaveBeenCalledWith({
-      env,
-      mode: "reload",
-      waitForPid: process.pid,
-    });
-    expect(state.files.get(plistPath)).toContain("/Users/test/Library/Logs/openclaw/gateway.log");
-    expect(state.launchctlCalls).toStrictEqual([]);
-  });
-
-  it("surfaces detached handoff failures", async () => {
-    const env = createDefaultLaunchdEnv();
-    launchdRestartHandoffState.scheduleDetachedLaunchdRestartHandoff.mockReturnValue({
-      ok: false,
-      detail: "spawn failed",
-    });
-
-    await expect(
-      withProcessEnv({ LAUNCH_JOB_LABEL: "ai.openclaw.gateway" }, async () =>
-        restartLaunchAgent({
-          env,
-          stdout: new PassThrough(),
+      restartLaunchAgent(
+        launchAgentControlFixture(env, {
+          preserveDefinition: true,
+          preserveAutoStart: true,
         }),
       ),
-    ).rejects.toThrow("launchd restart handoff failed: spawn failed");
+    ).rejects.toThrow(`LaunchAgent ${SERVICE_ID} is loaded. Run openclaw gateway status --deep`);
+
+    expect(state.serviceLoaded).toBe(true);
+    expect(state.launchctlCalls.some(([command]) => command === "bootstrap")).toBe(true);
+    expect(state.launchctlCalls.some(([command]) => command === "kickstart")).toBe(false);
+    expect(state.fileWrites).toHaveLength(0);
   });
 
-  it("hands restart off when XPC_SERVICE_NAME is inherited", async () => {
-    const env = createDefaultLaunchdEnv();
-
-    const result = await withProcessEnv(
-      {
-        LAUNCH_JOB_LABEL: undefined,
-        LAUNCH_JOB_NAME: undefined,
-        XPC_SERVICE_NAME: "0",
-        OPENCLAW_SERVICE_MARKER: "openclaw",
-        OPENCLAW_SERVICE_KIND: "gateway",
-        OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.gateway",
-      },
-      async () =>
-        restartLaunchAgent({
-          env,
-          stdout: new PassThrough(),
-        }),
-    );
-
-    expect(result).toEqual({ outcome: "scheduled" });
-    expect(launchdRestartHandoffState.scheduleDetachedLaunchdRestartHandoff).toHaveBeenCalledWith({
-      env,
-      mode: "kickstart",
-      waitForPid: process.pid,
-    });
-    expect(state.launchctlCalls).toStrictEqual([]);
-  });
-
-  it("does not hand restart off for unrelated inherited XPC service names", async () => {
-    const env = createDefaultLaunchdEnv();
-
-    await withProcessEnv(
-      {
-        LAUNCH_JOB_LABEL: undefined,
-        LAUNCH_JOB_NAME: undefined,
-        XPC_SERVICE_NAME: "0",
-        OPENCLAW_SERVICE_MARKER: undefined,
-        OPENCLAW_SERVICE_KIND: undefined,
-        OPENCLAW_LAUNCHD_LABEL: undefined,
-      },
-      async () =>
-        restartLaunchAgent({
-          env,
-          stdout: new PassThrough(),
-        }),
-    );
-
-    expect(launchdRestartHandoffState.scheduleDetachedLaunchdRestartHandoff).not.toHaveBeenCalled();
-    expect(launchctlCommandNames()).toContain("kickstart");
-  });
+  it.each([
+    ["start", "stopped", "", true],
+    ["start", "bootstrap-kickstart", "Could not find service", true],
+    ["restart", "demand-only", "Operation not permitted", true],
+    ["restart", "loaded", "", true],
+    ["restart", "stopped", "", true],
+    ["restart", "stopped", "Input/output error", false],
+  ] as const)(
+    "settles %s after kickstart failure (%s, %s, preserve=%s)",
+    async (action, phase, detail, preserveDefinition) => {
+      await install();
+      state.launchctlCalls.length = 0;
+      if (phase !== "loaded") {
+        await stopLaunchAgent(control());
+      }
+      state.kickstartError = detail;
+      state.bootstrapStartsService = phase !== "demand-only";
+      state.kickstartFailuresRemaining = phase === "loaded" || phase === "stopped" ? 1 : 2;
+      state.kickstartUnloadsService = phase === "bootstrap-kickstart";
+      const activate = action === "start" ? startLaunchAgent : restartLaunchAgent;
+      const result = activate(control({ preserveDefinition }));
+      if (phase === "stopped") {
+        await expect(result).resolves.toEqual(
+          action === "start" ? undefined : { outcome: "completed" },
+        );
+        expect(state.serviceRunning).toBe(true);
+      } else {
+        await expect(result).rejects.toThrow(
+          phase === "demand-only"
+            ? `LaunchAgent ${SERVICE_ID} is loaded, but OpenClaw couldn't start it. Fix the error above and retry the restart command.`
+            : `LaunchAgent ${SERVICE_ID} is loaded. Run openclaw gateway status --deep`,
+        );
+        await expect(result).rejects.toThrow(`launchctl kickstart failed: ${detail}`.trim());
+      }
+      expect(state.serviceLoaded).toBe(true);
+      expect(launchctlCommandNames().includes("bootstrap")).toBe(phase !== "loaded");
+    },
+  );
 
   it("shows actionable guidance when launchctl gui domain does not support bootstrap", async () => {
-    state.bootstrapError = "Bootstrap failed: 125: Domain does not support specified action";
-    const env = createDefaultLaunchdEnv();
-    let message = "";
-    try {
-      await installLaunchAgent({
-        env,
-        stdout: new PassThrough(),
-        programArguments: defaultProgramArguments,
-      });
-    } catch (error) {
-      message = String(error);
-    }
-    expect(message).toContain("logged-in macOS GUI session");
-    expect(message).toContain("wrong user (including sudo)");
-    expect(message).toContain("https://docs.openclaw.ai/gateway");
-  });
-
-  it("surfaces generic bootstrap failures without GUI-specific guidance", async () => {
-    state.bootstrapError = "Operation not permitted";
-    const env = createDefaultLaunchdEnv();
-
-    await expect(
-      installLaunchAgent({
-        env,
-        stdout: new PassThrough(),
-        programArguments: defaultProgramArguments,
-      }),
-    ).rejects.toThrow("launchctl bootstrap failed: Operation not permitted");
+    state.bootstrapError = GUI_UNAVAILABLE;
+    const installing = install();
+    await expect(installing).rejects.toThrow("logged-in macOS GUI session");
+    await expect(installing).rejects.toThrow("wrong user (including sudo)");
+    await expect(installing).rejects.toThrow("https://docs.openclaw.ai/gateway");
   });
 });
 
-describe("resolveLaunchAgentPlistPath", () => {
-  it.each([
-    {
-      name: "uses default label when OPENCLAW_PROFILE is unset",
-      env: { HOME: "/Users/test" },
-      expected: "/Users/test/Library/LaunchAgents/ai.openclaw.gateway.plist",
-    },
-    {
-      name: "uses profile-specific label when OPENCLAW_PROFILE is set to a custom value",
-      env: { HOME: "/Users/test", OPENCLAW_PROFILE: "jbphoenix" },
-      expected: "/Users/test/Library/LaunchAgents/ai.openclaw.jbphoenix.plist",
-    },
-    {
-      name: "prefers OPENCLAW_LAUNCHD_LABEL over OPENCLAW_PROFILE",
-      env: {
-        HOME: "/Users/test",
-        OPENCLAW_PROFILE: "jbphoenix",
-        OPENCLAW_LAUNCHD_LABEL: "com.custom.label",
-      },
-      expected: "/Users/test/Library/LaunchAgents/com.custom.label.plist",
-    },
-    {
-      name: "trims whitespace from OPENCLAW_LAUNCHD_LABEL",
-      env: {
-        HOME: "/Users/test",
-        OPENCLAW_LAUNCHD_LABEL: "  com.custom.label  ",
-      },
-      expected: "/Users/test/Library/LaunchAgents/com.custom.label.plist",
-    },
-    {
-      name: "ignores empty OPENCLAW_LAUNCHD_LABEL and falls back to profile",
-      env: {
-        HOME: "/Users/test",
-        OPENCLAW_PROFILE: "myprofile",
-        OPENCLAW_LAUNCHD_LABEL: "   ",
-      },
-      expected: "/Users/test/Library/LaunchAgents/ai.openclaw.myprofile.plist",
-    },
-  ])("$name", ({ env, expected }) => {
-    expect(resolveLaunchAgentPlistPath(env)).toBe(expected);
-  });
-
-  it("rejects invalid launchd labels that contain path separators", () => {
-    expect(() =>
-      resolveLaunchAgentPlistPath({
-        HOME: "/Users/test",
-        OPENCLAW_LAUNCHD_LABEL: "../evil/label",
+describe("retained LaunchAgent policy", () => {
+  beforeEach(() => {
+    vi.spyOn(currentService, "isCurrentProcessInsideLaunchdService").mockResolvedValue(false);
+    vi.spyOn(launchdRuntime, "resolveLaunchAgentGatewayContext").mockImplementation(
+      async (env) => ({
+        env,
+        port: null,
+        probeHosts: [],
       }),
-    ).toThrow("Invalid launchd label");
+    );
   });
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(
+    ["loaded", "not-loaded", "bootstrap-failure"].flatMap((scenario) =>
+      [true, false].map((preserveAutoStart) => ({ scenario, preserveAutoStart })),
+    ),
+  )(
+    "retains launchd policy: $scenario preserve=$preserveAutoStart",
+    async ({ scenario, preserveAutoStart }) => {
+      await install();
+      state.launchctlCalls.length = 0;
+      Object.assign(state, {
+        serviceLoaded: scenario === "loaded",
+        serviceRunning: false,
+        kickstartFailuresRemaining: scenario === "loaded" ? 0 : 1,
+        kickstartError: "Could not find service",
+        bootstrapError: scenario === "bootstrap-failure" ? "fixture bootstrap failure" : "",
+        bootstrapCode: 5,
+        bootstrapTransient: true,
+      });
+      const result = restartLaunchAgent(control({ preserveDefinition: true, preserveAutoStart }));
+      if (scenario === "bootstrap-failure") {
+        await expect(result).rejects.toThrow("fixture bootstrap failure");
+      } else {
+        await expect(result).resolves.toEqual({ outcome: "completed" });
+      }
+      expect(state.serviceLoaded).toBe(true);
+      const commands = launchctlCommandNames();
+      expect(commands.includes("enable")).toBe(!preserveAutoStart);
+      expect(commands).not.toContain("disable");
+      expect(commands).not.toContain("bootout");
+      if (scenario !== "loaded") {
+        expect(commands).toContain("bootstrap");
+      }
+    },
+  );
+
+  it.each(
+    (["start", "restart"] as const).flatMap((action) =>
+      [
+        "activation",
+        "nested-activation",
+        "restoration",
+        "disabled-bootstrap",
+        "disabled-restoration",
+      ].map((phase) => ({ action, phase })),
+    ),
+  )(
+    "preserves uncertain cleanup during $action $phase without further native commands",
+    async ({ action, phase }) => {
+      const cleanup = new CommandProcessCleanupError();
+      const failure =
+        phase === "nested-activation"
+          ? new AggregateError([cleanup], "activation failed")
+          : cleanup;
+      const commandsAfterUncertainCleanup: string[] = [];
+      let uncertainCleanup = false;
+      let inspections = 0;
+      state.kickstartError = "fixture activation failure";
+      state.kickstartCode = 5;
+      state.kickstartFailuresRemaining = 1;
+      if (phase.startsWith("disabled-")) {
+        state.printDisabledOutput = 'disabled services = {\n"ai.openclaw.gateway" => disabled\n}';
+      }
+      const execute = launchdExec.execLaunchctl;
+      vi.spyOn(launchdExec, "execLaunchctl").mockImplementation(async (...args) => {
+        const command = args[0][0];
+        if (uncertainCleanup) {
+          commandsAfterUncertainCleanup.push(command ?? "");
+        }
+        if (
+          (command === "kickstart" && ["activation", "nested-activation"].includes(phase)) ||
+          command === "bootstrap"
+        ) {
+          uncertainCleanup = true;
+          throw failure;
+        }
+        if (command === "print") {
+          state.serviceLoaded = ++inspections === 1 && phase !== "disabled-bootstrap";
+          state.serviceRunning = false;
+        }
+        return execute(...args);
+      });
+      const activate = action === "start" ? startLaunchAgent : restartLaunchAgent;
+      await expect(
+        activate(
+          control({ preserveDefinition: true, preserveAutoStart: true, assertCurrent: () => {} }),
+        ),
+      ).rejects.toBe(failure);
+      expect(commandsAfterUncertainCleanup).toEqual([]);
+    },
+  );
 });

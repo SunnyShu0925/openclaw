@@ -1,44 +1,91 @@
-/** Resolves agent runtime metadata from model/provider policy and ACP session overlays. */
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { applyAcpRuntimeOverlay, type AgentRuntimeMetadata } from "./acp-runtime-overlay.js";
-import { resolveAgentHarnessPolicy } from "./harness/policy.js";
+import { isDefaultAgentRuntimeId, OPENCLAW_AGENT_RUNTIME_ID } from "./agent-runtime-id.js";
+import { resolveAvailableAgentHarnessPolicy } from "./harness/availability.js";
+import type { AgentRuntimePolicyScope } from "./model-runtime-policy.js";
 import { resolveDefaultModelForAgent } from "./model-selection.js";
+import {
+  resolvePersistedSessionRuntimeId,
+  resolveSessionRuntimeOverrideForProvider,
+} from "./session-runtime-compat.js";
 
-/** Resolves the runtime id/source that should be reported for a model-backed agent session. */
-export function resolveModelAgentRuntimeMetadata(params: {
+type AgentRuntimeMetadata = {
+  id: string;
+  source: "implicit" | "model" | "provider" | "session" | "session-key";
+};
+
+type ModelAgentRuntimeMetadataParams = {
   cfg: OpenClawConfig;
-  agentId: string;
   provider?: string;
   model?: string;
   sessionKey?: string;
-  /**
-   * True when the loaded session entry has persisted ACP metadata. ACP-shaped
-   * keys without this marker can be bridge sessions that use the configured
-   * model/runtime.
-   */
+  sessionEntry?: Parameters<typeof resolvePersistedSessionRuntimeId>[0];
   acpRuntime?: boolean;
-  /**
-   * The ACP backend identifier stored on the session entry (`entry.acp.backend`).
-   * When provided for an ACP-keyed session, the overlay reports this value as the
-   * runtime id instead of the generic fallback "acpx", so sessions backed by a
-   * non-default registered ACP backend are classified correctly.
-   */
   acpBackend?: string;
-}): AgentRuntimeMetadata {
-  const resolved =
+  agentHarnessRuntimeOverride?: string;
+} & (
+  | { agentId: string; agentScope?: never }
+  | {
+      agentId?: never;
+      agentScope: Extract<AgentRuntimePolicyScope["agentScope"], { kind: "prepared" }>;
+    }
+);
+
+export function resolveModelAgentRuntimeMetadata(
+  params: ModelAgentRuntimeMetadataParams,
+): AgentRuntimeMetadata {
+  if (params.acpRuntime === true) {
+    return { id: params.acpBackend || "acpx", source: "session-key" };
+  }
+  const persistedRuntimeId = resolvePersistedSessionRuntimeId(params.sessionEntry);
+  if (persistedRuntimeId && !isDefaultAgentRuntimeId(persistedRuntimeId)) {
+    return { id: persistedRuntimeId, source: "session" };
+  }
+  const agentId = params.agentScope ? params.agentScope.agentId : params.agentId;
+  const resolvedModel =
     params.provider && params.model
       ? { provider: params.provider, model: params.model }
-      : resolveDefaultModelForAgent({ cfg: params.cfg, agentId: params.agentId });
-  const policy = resolveAgentHarnessPolicy({
-    provider: resolved.provider,
-    modelId: resolved.model,
+      : resolveDefaultModelForAgent({ cfg: params.cfg, agentId });
+  if (!resolvedModel) {
+    return { id: OPENCLAW_AGENT_RUNTIME_ID, source: "implicit" };
+  }
+  const policy = resolveAvailableAgentHarnessPolicy({
+    ...params,
+    mode: "projection",
+    provider: resolvedModel.provider,
+    modelId: resolvedModel.model,
     config: params.cfg,
-    agentId: params.agentId,
     sessionKey: params.sessionKey,
+    agentHarnessRuntimeOverride: params.agentHarnessRuntimeOverride,
   });
-  const meta: AgentRuntimeMetadata = {
+  return {
     id: policy.runtime,
     source: policy.runtimeSource ?? "implicit",
   };
-  return applyAcpRuntimeOverlay(meta, params.sessionKey, params.acpRuntime, params.acpBackend);
+}
+
+export function resolveCurrentSessionAgentRuntimeMetadata(
+  params: ModelAgentRuntimeMetadataParams,
+): AgentRuntimeMetadata {
+  if (params.acpRuntime) {
+    return resolveModelAgentRuntimeMetadata(params);
+  }
+  const { sessionEntry, ...configuredParams } = params;
+  const sessionRuntime = resolveSessionRuntimeOverrideForProvider({
+    provider: params.provider,
+    entry: sessionEntry,
+    cfg: params.cfg,
+  });
+  if (!sessionRuntime) {
+    return resolveModelAgentRuntimeMetadata(configuredParams);
+  }
+  const runtime = resolveModelAgentRuntimeMetadata({
+    ...configuredParams,
+    ...(sessionEntry?.modelSelectionLocked === true
+      ? { sessionEntry }
+      : { agentHarnessRuntimeOverride: sessionRuntime }),
+  });
+  return {
+    id: runtime.id,
+    source: sessionEntry?.modelSelectionLocked === true ? "session" : "session-key",
+  };
 }

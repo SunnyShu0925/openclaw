@@ -1,329 +1,459 @@
-/** Public cron store load/save API backed by SQLite plus quarantine sidecars. */
-import fs from "node:fs";
-import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-import { expandHomePrefix } from "../infra/home-dir.js";
-import { requireNodeSqlite } from "../infra/node-sqlite.js";
-import { replaceFileAtomic } from "../infra/replace-file.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
+import { deferSqlitePostCommitPublication } from "../infra/sqlite-post-commit.js";
+import type { SqliteWorkerStore } from "../infra/sqlite-worker-store.js";
+import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
+import type { OpenClawStateDatabase } from "../state/openclaw-state-db-contract.js";
+import { runOpenClawStateWriteTransaction } from "../state/openclaw-state-db.js";
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import { runOpenClawStateWorkerOperation } from "../state/openclaw-state-worker-store.js";
+import type { CronJobConfigRevisionResult } from "./config-revision.js";
+import { runCronRuntimeMutation } from "./service/runtime-mutation.js";
+import { invalidateCronJobNames, publishCronJobNames } from "./store/job-name.js";
+import { readCronJobNamesInDatabase } from "./store/job-name.kernel.js";
+import { restoreCronLoadError } from "./store/load-error.js";
 import {
-  openOpenClawStateDatabase,
-  runOpenClawStateWriteTransaction,
-} from "../state/openclaw-state-db.js";
-import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
-import { resolveConfigDir } from "../utils.js";
-import { parseJsonWithJson5Fallback } from "../utils/parse-json-compat.js";
-import { cronStoreKey } from "./store/key.js";
+  resolveCronJobsStorePath,
+  resolveCronJobsStorePathAsync,
+  resolveDefaultCronStorePath,
+  prepareMutableCronStoreKey,
+  resolveCronStoreKeyInDatabase,
+} from "./store/paths.js";
 import {
   assertCronStoreCanPersist,
-  loadedCronStoreFromRows,
-  loadCronRows,
-  replaceCronRows,
-  updateCronRuntimeRows,
+  readCronJobsFingerprint,
+  readCronStoreFingerprints,
 } from "./store/row-codec.js";
+import type { CronJobFamilyIdentity } from "./store/row-codec.js";
+import { prepareCronRunReceiptWriteSchema } from "./store/run-receipt-write-admission.js";
+import { CronJobsStoreChangedError, restoreCronSaveError } from "./store/save-error.js";
 import type {
-  CronQuarantineFile,
-  LoadedCronStore,
-  QuarantinedCronConfigJob,
-} from "./store/types.js";
-export type {
-  CronConfigJobRuntimeEntry,
-  CronQuarantineFile,
-  LoadedCronStore,
-  QuarantinedCronConfigJob,
-} from "./store/types.js";
+  CronStoreSaveWorkerOperations,
+  CronStoreWriteResult,
+} from "./store/save-worker.types.js";
+import {
+  isCronRuntimeOnlySave,
+  loadCronStoreForChanges,
+  prepareCronStoreChanges,
+  saveCronStoreChangesInDatabase,
+  saveCronStoreInDatabase,
+} from "./store/save.kernel.js";
+import type { CronStoreChangesOptions, CronStoreSaveOptions } from "./store/save.types.js";
+import type {
+  CronAdmittedStoreTransactionHooks,
+  CronStoreTransactionHooks,
+} from "./store/transaction-hooks.types.js";
+import type { LoadedCronStore } from "./store/types.js";
 import type { CronStoreFile } from "./types.js";
+export {
+  resolveCronJobsStorePath,
+  resolveCronJobsStorePathAsync,
+  resolveCronJobsStorePathFromConfig,
+  resolveCronJobsStorePathFromConfigAsync,
+} from "./store/paths.js";
+export { loadCronJobsStoreWithConfigJobsReadOnly } from "./store/read-only.js";
+export { CronJobsStoreChangedError } from "./store/save-error.js";
+export type { LoadedCronStore } from "./store/types.js";
+export type { CronQuarantinedJob, QuarantinedCronConfigJob } from "./types-shared.js";
+export { loadCronQuarantinedJobs, saveCronQuarantinedJobs } from "./store/quarantine.js";
 
-function resolveDefaultCronDir(): string {
-  return path.join(resolveConfigDir(), "cron");
+const MAX_TRACKED_CRON_STORE_REVISIONS = 64;
+const STALE_CRON_STORE_REVISION = -1;
+const cronStoreRevisions = new Map<string, number>();
+const cronMutationListeners = new Map<string, Set<() => void>>();
+let nextCronStoreRevision = 0;
+
+export function getCronJobsStoreRevision(storePath: string): number {
+  return cronStoreRevisions.get(storePath) ?? nextCronStoreRevision;
 }
 
-function resolveDefaultCronStorePath(): string {
-  return path.join(resolveDefaultCronDir(), "jobs.json");
-}
-
-/** Resolves the sidecar quarantine path used for invalid cron config rows. */
-export function resolveCronQuarantinePath(storePath: string): string {
-  if (storePath.endsWith(".json")) {
-    return storePath.replace(/\.json$/, "-quarantine.json");
+export function noteCronJobsStoreCommit(storeKey?: string): void {
+  invalidateCronJobNames(storeKey);
+  if (storeKey === undefined) {
+    cronStoreRevisions.clear();
+    nextCronStoreRevision += 1;
+    return;
   }
-  return `${storePath}-quarantine.json`;
+  cronStoreRevisions.delete(storeKey);
+  cronStoreRevisions.set(storeKey, ++nextCronStoreRevision);
+  pruneMapToMaxSize(cronStoreRevisions, MAX_TRACKED_CRON_STORE_REVISIONS);
 }
 
-/** Resolves the cron jobs store path, expanding home-relative user input. */
-export function resolveCronJobsStorePath(storePath?: string) {
-  if (storePath?.trim()) {
-    const raw = storePath.trim();
-    if (raw.startsWith("~")) {
-      return path.resolve(expandHomePrefix(raw));
-    }
-    return path.resolve(raw);
-  }
-  return resolveDefaultCronStorePath();
-}
-
-/** Loads cron jobs plus config/runtime sidecars from the SQLite-backed store. */
-export async function loadCronJobsStoreWithConfigJobs(storePath: string): Promise<LoadedCronStore> {
-  const resolvedStorePath = path.resolve(storePath);
-  const storeKey = cronStoreKey(resolvedStorePath);
-  const database = openOpenClawStateDatabase().db;
-  const rows = loadCronRows(database, storeKey);
-  if (rows.length > 0) {
-    return loadedCronStoreFromRows(rows);
-  }
-  return {
-    store: { version: 1, jobs: [] },
-    configJobs: [],
-    configJobIndexes: [],
-    configJobRuntimeEntries: [],
-    invalidConfigRows: [],
-  };
-}
-
-function emptyLoadedCronStore(): LoadedCronStore {
-  return {
-    store: { version: 1, jobs: [] },
-    configJobs: [],
-    configJobIndexes: [],
-    configJobRuntimeEntries: [],
-    invalidConfigRows: [],
-  };
-}
-
-function tableExists(db: DatabaseSync, tableName: string): boolean {
-  return (
-    db
-      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
-      .get(tableName) !== undefined
-  );
-}
-
-/** Loads cron jobs from an existing SQLite store without creating or migrating state. */
-export async function loadCronJobsStoreWithConfigJobsReadOnly(
+export function subscribeCronJobsStoreMutations(
   storePath: string,
+  listener: () => void,
+): () => void {
+  const storeKey = storePath;
+  const listeners = cronMutationListeners.get(storeKey) ?? new Set<() => void>();
+  cronMutationListeners.set(storeKey, listeners);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) {
+      cronMutationListeners.delete(storeKey);
+    }
+  };
+}
+
+export function publishCronJobsStoreMutation(storePath: string, db?: EngineConnection): void {
+  const storeKey = storePath;
+  const publish = () => {
+    noteCronJobsStoreCommit(storeKey);
+    for (const listener of cronMutationListeners.get(storeKey) ?? []) {
+      listener();
+    }
+  };
+  if (!db || !deferSqlitePostCommitPublication(db, publish)) {
+    publish();
+  }
+}
+
+export async function loadCronJobsStoreWithConfigJobs(
+  storePath?: string,
 ): Promise<LoadedCronStore> {
-  const statePath = resolveOpenClawStateSqlitePath(process.env);
-  if (!fs.existsSync(statePath)) {
-    return emptyLoadedCronStore();
-  }
-  const resolvedStorePath = path.resolve(storePath);
-  const storeKey = cronStoreKey(resolvedStorePath);
-  const sqlite = requireNodeSqlite();
-  const db = new sqlite.DatabaseSync(statePath, { readOnly: true });
+  const context = captureOpenClawStateWorkerContext();
+  const selectedPath = storePath?.trim();
+  const storeKey = selectedPath
+    ? await prepareMutableCronStoreKey(selectedPath, context)
+    : undefined;
+  return loadCronJobsStoreWithConfigJobsByKey(storeKey);
+}
+
+export async function loadCronJobsStoreWithConfigJobsByKey(
+  storeKey: string | undefined,
+  opts?: { includeConfigRevisions?: boolean },
+): Promise<LoadedCronStore & { configRevisions: Map<string, CronJobConfigRevisionResult> }> {
+  const context = captureOpenClawStateWorkerContext();
+  const input =
+    storeKey === undefined
+      ? { defaultStorePath: resolveDefaultCronStorePath(process.env) }
+      : { storeKey };
+  let received = false;
   try {
-    if (!tableExists(db, "cron_jobs")) {
-      return emptyLoadedCronStore();
+    return await runOpenClawStateWorkerOperation(context, async (scope) => {
+      const result = await scope.execute({
+        type: "cron.loadMutable",
+        input: { ...input, ...opts },
+      });
+      received = true;
+      for (let index = 0; index < result.repairCommits; index += 1) {
+        noteCronJobsStoreCommit(result.storeKey);
+      }
+      if (!result.ok) {
+        if (result.repairCommits === 0) {
+          noteCronJobsStoreCommit(result.storeKey);
+        }
+        throw restoreCronLoadError(result.error);
+      }
+      return result.loaded;
+    });
+  } catch (error) {
+    if (!received) {
+      noteCronJobsStoreCommit(storeKey);
     }
-    const rows = loadCronRows(db, storeKey);
-    if (rows.length > 0) {
-      return loadedCronStoreFromRows(rows);
-    }
-    return emptyLoadedCronStore();
-  } finally {
-    db.close();
+    throw error;
   }
 }
 
-/** Loads only the persisted cron job store payload. */
-export async function loadCronJobsStore(storePath: string): Promise<CronStoreFile> {
+export function assertCronJobsStoreUnchanged(
+  db: EngineConnection,
+  storePath: string,
+  expectedJobsFingerprint: string,
+): undefined {
+  const storeKey = resolveCronStoreKeyInDatabase(db, storePath);
+  if (readCronJobsFingerprint(db, storeKey) !== expectedJobsFingerprint) {
+    throw new CronJobsStoreChangedError(storePath);
+  }
+}
+
+export async function removeStaleCronJobFamilyRowsByKey(
+  storeKey: string,
+  family: CronJobFamilyIdentity,
+  opts?: { commitGuard?: () => void },
+): Promise<number> {
+  const context = captureOpenClawStateWorkerContext();
+  let removed = 0;
+  await runCronRuntimeMutation({
+    context,
+    type: "cron.removeStaleFamily",
+    input: { storeKey, family: { ...family } },
+    assertCurrent: () => opts?.commitGuard?.(),
+    snapshot: {},
+    publish: (outcome) => {
+      removed = outcome.removed;
+      if (removed > 0) {
+        invalidateCronJobNames();
+      }
+    },
+    onSettled(outcome) {
+      if (outcome === "unknown") {
+        invalidateCronJobNames();
+      }
+    },
+  });
+  return removed;
+}
+
+export async function loadCronJobsStore(storePath?: string): Promise<CronStoreFile> {
   return (await loadCronJobsStoreWithConfigJobs(storePath)).store;
-}
-
-/** Synchronously loads only the persisted cron job store payload. */
-export function loadCronJobsStoreSync(storePath: string): CronStoreFile {
-  const resolvedStorePath = path.resolve(storePath);
-  const storeKey = cronStoreKey(resolvedStorePath);
-  const database = openOpenClawStateDatabase().db;
-  const rows = loadCronRows(database, storeKey);
-  if (rows.length > 0) {
-    return loadedCronStoreFromRows(rows).store;
-  }
-  return { version: 1, jobs: [] };
 }
 
 type SaveCronStoreOptions = {
   stateOnly?: boolean;
 };
 
-async function atomicWrite(filePath: string, content: string, dirMode = 0o700): Promise<void> {
-  await replaceFileAtomic({
-    filePath,
-    content,
-    dirMode,
-    mode: 0o600,
-    tempPrefix: ".openclaw-cron",
-    renameMaxRetries: 3,
-    copyFallbackOnPermissionError: true,
-  });
+type SaveCronJobsStoreOptions = CronStoreSaveOptions & {
+  transactionHooks?: CronStoreTransactionHooks;
+};
+
+type CronStoreCommit<Value> = {
+  value: Value;
+  revision: number;
+  jobsFingerprint?: string;
+  runtimeFingerprint?: string;
+};
+
+function publishCronStoreSaveRevision(storeKey: string, observedRevision: number): number {
+  const unchanged = getCronJobsStoreRevision(storeKey) === observedRevision;
+  noteCronJobsStoreCommit(storeKey);
+  return unchanged ? nextCronStoreRevision : STALE_CRON_STORE_REVISION;
 }
 
-/** Persists cron jobs, or only mutable runtime state when stateOnly is set. */
+function commitCronStoreNative<Value>(
+  storeKey: string,
+  operation: (
+    database: OpenClawStateDatabase,
+    admittedHooks: CronAdmittedStoreTransactionHooks | undefined,
+  ) => Value,
+  hooks: CronStoreTransactionHooks | undefined,
+  operationLabel?: string,
+): CronStoreCommit<Value> {
+  const context = captureOpenClawStateWorkerContext();
+  const observedRevision = getCronJobsStoreRevision(storeKey);
+  let committed = false;
+  try {
+    const result = runOpenClawStateWriteTransaction(
+      (database) => {
+        const admittedHooks = hooks
+          ? { hooks, receiptSchema: prepareCronRunReceiptWriteSchema(database.db) }
+          : undefined;
+        const value = operation(database, admittedHooks);
+        deferSqlitePostCommitPublication(database.db, () => {
+          committed = true;
+        });
+        return {
+          value,
+          names: readCronJobNamesInDatabase(database.db, undefined, storeKey),
+          ...readCronStoreFingerprints(database.db, storeKey),
+        };
+      },
+      {},
+      operationLabel ? { operationLabel } : undefined,
+    );
+    const revision = publishCronStoreSaveRevision(storeKey, observedRevision);
+    if (committed && revision !== STALE_CRON_STORE_REVISION) {
+      publishCronJobNames(storeKey, context, result.names);
+    }
+    hooks?.afterCommit?.();
+    return { ...result, revision };
+  } catch (error) {
+    if (committed) {
+      noteCronJobsStoreCommit(storeKey);
+    }
+    throw error;
+  }
+}
+
+async function saveCronStoreWithWorker<Value>(
+  storeKey: string,
+  operation: (
+    scope: Pick<SqliteWorkerStore<CronStoreSaveWorkerOperations>, "execute">,
+  ) => Promise<CronStoreWriteResult<Value>>,
+): Promise<CronStoreCommit<Value>> {
+  const context = captureOpenClawStateWorkerContext();
+  const observedRevision = getCronJobsStoreRevision(storeKey);
+  let received = false;
+  try {
+    return await runOpenClawStateWorkerOperation(context, async (scope) => {
+      const result = await operation(scope);
+      received = true;
+      const revision =
+        result.committed || !result.ok
+          ? publishCronStoreSaveRevision(storeKey, observedRevision)
+          : observedRevision;
+      if (!result.ok) {
+        throw restoreCronSaveError(result.error);
+      }
+      if (revision !== STALE_CRON_STORE_REVISION) {
+        publishCronJobNames(storeKey, context, result.names);
+      }
+      return {
+        value: result.value,
+        revision,
+        jobsFingerprint: result.jobsFingerprint,
+        runtimeFingerprint: result.runtimeFingerprint,
+      };
+    });
+  } catch (error) {
+    if (!received) {
+      noteCronJobsStoreCommit(storeKey);
+    }
+    throw error;
+  }
+}
+
+function saveCronJobsStoreChangesNative(
+  storePath: string,
+  previous: CronStoreFile,
+  next: CronStoreFile,
+  opts: CronStoreChangesOptions & { transactionHooks?: CronStoreTransactionHooks },
+): CronStoreFile {
+  assertCronStoreCanPersist(next);
+  const storeKey = storePath;
+  const prepared = prepareCronStoreChanges(previous, next);
+  if (prepared.changedIds.size === 0) {
+    return previous;
+  }
+  const { transactionHooks, ...options } = opts ?? {};
+  return commitCronStoreNative(
+    storeKey,
+    ({ db }, admittedHooks) =>
+      saveCronStoreChangesInDatabase(
+        db,
+        storeKey,
+        storeKey,
+        prepared,
+        loadCronStoreForChanges(db, storeKey),
+        options,
+        admittedHooks,
+      ),
+    transactionHooks,
+    "cron.config-mutation",
+  ).value;
+}
+
+export async function saveCronJobsStoreChanges(
+  storePath: string,
+  previous: CronStoreFile,
+  next: CronStoreFile,
+  opts?: CronStoreChangesOptions & { transactionHooks?: CronStoreTransactionHooks },
+): Promise<CronStoreFile> {
+  assertCronStoreCanPersist(next);
+  const context = captureOpenClawStateWorkerContext();
+  const { transactionHooks, ...options } = opts ?? {};
+  const snapshot = transactionHooks
+    ? { previous, next, options }
+    : structuredClone({ previous, next, options });
+  const prepared = prepareCronStoreChanges(snapshot.previous, snapshot.next);
+  if (prepared.changedIds.size === 0) {
+    return previous;
+  }
+  const storeKey = await prepareMutableCronStoreKey(storePath, context);
+  if (transactionHooks) {
+    return saveCronJobsStoreChangesNative(storeKey, snapshot.previous, snapshot.next, {
+      ...snapshot.options,
+      transactionHooks,
+    });
+  }
+  const input = { storeKey, changes: prepared, options: snapshot.options };
+  const committed = await saveCronStoreWithWorker(storeKey, (scope) =>
+    scope.execute({ type: "cron.saveChanges", input }),
+  );
+  return committed.value;
+}
+
+function saveCronJobsStoreWithRevisionNative(
+  storePath: string,
+  store: CronStoreFile,
+  opts: SaveCronJobsStoreOptions | undefined,
+): CronStoreCommit<undefined> {
+  const storeKey = storePath;
+  if (!isCronRuntimeOnlySave(opts)) {
+    assertCronStoreCanPersist(store);
+  }
+  const { transactionHooks, ...options } = opts ?? {};
+  return commitCronStoreNative(
+    storeKey,
+    (database, admittedHooks) => {
+      saveCronStoreInDatabase(database, storeKey, store, options, admittedHooks);
+      return undefined;
+    },
+    transactionHooks,
+    undefined,
+  );
+}
+
+async function saveCronJobsStoreWithRevision(
+  storePath: string,
+  store: CronStoreFile,
+  opts?: SaveCronJobsStoreOptions,
+): Promise<CronStoreCommit<undefined>> {
+  if (!isCronRuntimeOnlySave(opts)) {
+    assertCronStoreCanPersist(store);
+  }
+  const context = captureOpenClawStateWorkerContext();
+  const { transactionHooks, ...options } = opts ?? {};
+  const input = transactionHooks ? { store, options } : structuredClone({ store, options });
+  const storeKey = await prepareMutableCronStoreKey(storePath, context);
+  if (transactionHooks) {
+    return saveCronJobsStoreWithRevisionNative(storeKey, input.store, {
+      ...input.options,
+      transactionHooks,
+    });
+  }
+  return saveCronStoreWithWorker(storeKey, (scope) =>
+    scope.execute({ type: "cron.save", input: { storeKey, ...input } }),
+  );
+}
+
+export async function saveCronJobsStoreWithRevisionByKey(
+  storeKey: string,
+  store: CronStoreFile,
+  opts?: SaveCronJobsStoreOptions,
+): Promise<CronStoreCommit<undefined>> {
+  if (opts?.transactionHooks) {
+    return saveCronJobsStoreWithRevisionNative(storeKey, store, opts);
+  }
+  if (!isCronRuntimeOnlySave(opts)) {
+    assertCronStoreCanPersist(store);
+  }
+  const { transactionHooks: _hooks, ...options } = opts ?? {};
+  const input = structuredClone({ storeKey, store, options });
+  return await saveCronStoreWithWorker(storeKey, (scope) =>
+    scope.execute({ type: "cron.save", input }),
+  );
+}
+
 export async function saveCronJobsStore(
   storePath: string,
   store: CronStoreFile,
-  opts?: SaveCronStoreOptions,
-) {
-  const resolvedStorePath = path.resolve(storePath);
-  const storeKey = cronStoreKey(resolvedStorePath);
-  if (opts?.stateOnly) {
-    // Hot-path timer updates only mutate runtime columns; full config JSON stays
-    // untouched so user-authored cron definitions do not churn.
-    runOpenClawStateWriteTransaction(({ db }) => {
-      updateCronRuntimeRows(db, storeKey, store);
-    });
-    return;
-  }
-  assertCronStoreCanPersist(store);
-  runOpenClawStateWriteTransaction(({ db }) => {
-    replaceCronRows(db, storeKey, store);
-  });
+  opts?: SaveCronJobsStoreOptions,
+): Promise<void> {
+  await saveCronJobsStoreWithRevision(storePath, store, opts);
 }
 
-/** Atomically acquire doctor migration metadata and replace cron rows only for the winner. */
-export async function saveCronJobsStoreWithMetadata(
-  storePath: string,
-  store: CronStoreFile,
-  acquireMetadata: (db: DatabaseSync) => boolean,
-): Promise<boolean> {
-  const resolvedStorePath = path.resolve(storePath);
-  const storeKey = cronStoreKey(resolvedStorePath);
-  assertCronStoreCanPersist(store);
-  return runOpenClawStateWriteTransaction(({ db }) => {
-    if (!acquireMetadata(db)) {
-      return false;
-    }
-    replaceCronRows(db, storeKey, store);
-    return true;
-  });
-}
-
-// Public plugin SDK seam; core callers use the SQLite-backed cron-jobs names above.
-/** Resolves the public plugin-SDK cron store path. */
+/** @deprecated Await resolveCronStorePathAsync. Final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
 export function resolveCronStorePath(storePath?: string) {
+  warnPluginSdkDeprecation({
+    family: "cron-store-path",
+    method: "resolveCronStorePath",
+    replacement: "resolveCronStorePathAsync",
+  });
   return resolveCronJobsStorePath(storePath);
 }
 
-/** Plugin-SDK alias for loading the cron store. */
+export async function resolveCronStorePathAsync(storePath?: string): Promise<string> {
+  return resolveCronJobsStorePathAsync(storePath);
+}
+
 export async function loadCronStore(storePath: string): Promise<CronStoreFile> {
   return await loadCronJobsStore(storePath);
 }
 
-/** Plugin-SDK alias for saving the cron store. */
 export async function saveCronStore(
   storePath: string,
   store: CronStoreFile,
   opts?: SaveCronStoreOptions,
 ) {
   await saveCronJobsStore(storePath, store, opts);
-}
-
-/** Loads the cron quarantine sidecar, validating its persisted v1 shape. */
-export async function loadCronQuarantineFile(pathLocal: string): Promise<CronQuarantineFile> {
-  try {
-    const raw = await fs.promises.readFile(pathLocal, "utf-8");
-    const parsed = parseJsonWithJson5Fallback(raw);
-    if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.jobs)) {
-      throw new Error(`Unsupported cron quarantine file shape at ${pathLocal}`);
-    }
-    const jobs = parsed.jobs.map((entry, index) => {
-      if (
-        !isRecord(entry) ||
-        typeof entry.reason !== "string" ||
-        (!isRecord(entry.job) && !("raw" in entry))
-      ) {
-        throw new Error(`Unsupported cron quarantine entry at ${pathLocal} index ${index}`);
-      }
-      const sourceIndex = typeof entry.sourceIndex === "number" ? entry.sourceIndex : -1;
-      const quarantinedAtMs =
-        typeof entry.quarantinedAtMs === "number" && Number.isFinite(entry.quarantinedAtMs)
-          ? entry.quarantinedAtMs
-          : Date.now();
-      const quarantined: CronQuarantineFile["jobs"][number] = {
-        quarantinedAtMs,
-        sourceIndex,
-        reason: entry.reason,
-      };
-      if (isRecord(entry.job)) {
-        quarantined.job = entry.job;
-      }
-      if ("raw" in entry) {
-        quarantined.raw = entry.raw;
-      }
-      if (isRecord(entry.state)) {
-        quarantined.state = entry.state;
-      }
-      if (typeof entry.updatedAtMs === "number" && Number.isFinite(entry.updatedAtMs)) {
-        quarantined.updatedAtMs = entry.updatedAtMs;
-      }
-      if (typeof entry.scheduleIdentity === "string") {
-        quarantined.scheduleIdentity = entry.scheduleIdentity;
-      }
-      return quarantined;
-    });
-    return { version: 1, jobs };
-  } catch (err) {
-    if ((err as { code?: unknown })?.code === "ENOENT") {
-      return { version: 1, jobs: [] };
-    }
-    throw err;
-  }
-}
-
-function quarantineEntryKey(entry: QuarantinedCronConfigJob): string {
-  const rawId = entry.job
-    ? (normalizeOptionalString(entry.job.id) ?? normalizeOptionalString(entry.job.jobId))
-    : null;
-  return JSON.stringify({
-    id: rawId ?? null,
-    sourceIndex: entry.sourceIndex,
-    reason: entry.reason,
-    job: entry.job ?? null,
-    raw: entry.raw ?? null,
-    state: entry.state ?? null,
-    updatedAtMs: entry.updatedAtMs ?? null,
-    scheduleIdentity: entry.scheduleIdentity ?? null,
-  });
-}
-
-/** Appends new invalid cron config rows to the quarantine sidecar without duplicating entries. */
-export async function saveCronQuarantineFile(params: {
-  storePath: string;
-  entries: QuarantinedCronConfigJob[];
-  nowMs: number;
-}) {
-  if (params.entries.length === 0) {
-    return null;
-  }
-  const quarantinePath = resolveCronQuarantinePath(params.storePath);
-  const existing = await loadCronQuarantineFile(quarantinePath);
-  const seen = new Set(existing.jobs.map(quarantineEntryKey));
-  const nextJobs = existing.jobs.slice();
-  let appended = false;
-  for (const entry of params.entries.toSorted((a, b) => a.sourceIndex - b.sourceIndex)) {
-    const key = quarantineEntryKey(entry);
-    if (seen.has(key)) {
-      continue;
-    }
-    // Deduplicate by the original invalid row shape so repeated loads do not
-    // keep appending the same quarantined config job.
-    seen.add(key);
-    appended = true;
-    nextJobs.push({
-      quarantinedAtMs: params.nowMs,
-      sourceIndex: entry.sourceIndex,
-      reason: entry.reason,
-      ...(entry.job ? { job: structuredClone(entry.job) } : {}),
-      ...("raw" in entry ? { raw: structuredClone(entry.raw) } : {}),
-      ...(entry.state ? { state: structuredClone(entry.state) } : {}),
-      ...(entry.updatedAtMs !== undefined ? { updatedAtMs: entry.updatedAtMs } : {}),
-      ...(entry.scheduleIdentity !== undefined ? { scheduleIdentity: entry.scheduleIdentity } : {}),
-    });
-  }
-  if (!appended) {
-    return quarantinePath;
-  }
-  const payload = JSON.stringify({ version: 1, jobs: nextJobs }, null, 2);
-  await atomicWrite(quarantinePath, payload);
-  return quarantinePath;
 }

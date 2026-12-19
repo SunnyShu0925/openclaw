@@ -1,88 +1,71 @@
-// Plugin registry loader tests cover CLI plugin registry loading and cache reset behavior.
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { loggingState } from "../logging/state.js";
+import { ensureCliPluginRegistryLoaded } from "./plugin-registry-loader.js";
 
 const ensurePluginRegistryLoadedMock = vi.hoisted(() => vi.fn());
+const readRegistryMock = vi.hoisted(() =>
+  vi.fn(async (): Promise<{ entries: Array<{ backendId?: string }> }> => ({ entries: [] })),
+);
 
-vi.mock("./plugin-registry.js", () => ({
+vi.mock("../plugins/runtime/runtime-registry-loader.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugins/runtime/runtime-registry-loader.js")>()),
   ensurePluginRegistryLoaded: ensurePluginRegistryLoadedMock,
 }));
 
-describe("plugin-registry-loader", () => {
-  let originalForceStderr: boolean;
-  let ensureCliPluginRegistryLoaded: typeof import("./plugin-registry-loader.js").ensureCliPluginRegistryLoaded;
-  let loggingState: typeof import("../logging/state.js").loggingState;
+// mock-isolation: CLI startup controls sandbox entries without reading persisted SQLite state.
+vi.mock("../agents/sandbox/registry.js", () => ({ readRegistry: readRegistryMock }));
 
-  beforeAll(async () => {
-    ({ ensureCliPluginRegistryLoaded } = await import("./plugin-registry-loader.js"));
-    ({ loggingState } = await import("../logging/state.js"));
+let originalForceStderr: boolean;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  readRegistryMock.mockResolvedValue({ entries: [] });
+  originalForceStderr = loggingState.forceConsoleToStderr;
+  loggingState.forceConsoleToStderr = false;
+});
+
+afterEach(() => {
+  loggingState.forceConsoleToStderr = originalForceStderr;
+  vi.unstubAllEnvs();
+});
+
+it.each([
+  [false, true, false],
+  [false, true, true],
+  [true, true, false],
+  [false, false, false],
+] as const)(
+  "restores stderr=%s (route=%s, reject=%s)",
+  async (initial, routeLogsToStderr, reject) => {
+    loggingState.forceConsoleToStderr = initial;
+    const failure = new Error("Plugin activation failed");
+    ensurePluginRegistryLoadedMock.mockImplementationOnce(async () => {
+      expect(loggingState.forceConsoleToStderr).toBe(initial || routeLogsToStderr);
+      if (reject) {
+        throw failure;
+      }
+    });
+    const result = ensureCliPluginRegistryLoaded({ scope: "all", routeLogsToStderr });
+    if (reject) {
+      await expect(result).rejects.toBe(failure);
+    } else {
+      await result;
+    }
+    expect(loggingState.forceConsoleToStderr).toBe(initial);
+  },
+);
+
+it("includes persisted runtime owners when loading sandbox managers", async () => {
+  readRegistryMock.mockResolvedValue({
+    entries: [{ backendId: "openshell" }, { backendId: "docker" }, { backendId: "openshell" }],
   });
 
-  beforeEach(() => {
-    vi.clearAllMocks();
-    originalForceStderr = loggingState.forceConsoleToStderr;
-    loggingState.forceConsoleToStderr = false;
-  });
+  const config = { plugins: { enabled: false } };
+  await ensureCliPluginRegistryLoaded({ scope: "sandbox-management", config });
 
-  afterEach(() => {
-    loggingState.forceConsoleToStderr = originalForceStderr;
-  });
-
-  it("routes plugin load logs to stderr and restores state", async () => {
-    const captured: boolean[] = [];
-    ensurePluginRegistryLoadedMock.mockImplementation(() => {
-      captured.push(loggingState.forceConsoleToStderr);
-    });
-
-    await ensureCliPluginRegistryLoaded({
-      scope: "configured-channels",
-      routeLogsToStderr: true,
-    });
-
-    expect(ensurePluginRegistryLoadedMock).toHaveBeenCalledWith({
-      scope: "configured-channels",
-    });
-    expect(captured).toEqual([true]);
-    expect(loggingState.forceConsoleToStderr).toBe(false);
-  });
-
-  it("keeps stdout routing unchanged when stderr routing is not requested", async () => {
-    const captured: boolean[] = [];
-    ensurePluginRegistryLoadedMock.mockImplementation(() => {
-      captured.push(loggingState.forceConsoleToStderr);
-    });
-
-    await ensureCliPluginRegistryLoaded({
-      scope: "all",
-    });
-
-    expect(captured).toEqual([false]);
-    expect(loggingState.forceConsoleToStderr).toBe(false);
-  });
-
-  it("forwards explicit config snapshots to plugin loading", async () => {
-    const config = { channels: { quietchat: { enabled: true } } } as never;
-    const activationSourceConfig = { channels: { quietchat: { enabled: true } } } as never;
-
-    await ensureCliPluginRegistryLoaded({
-      scope: "configured-channels",
-      config,
-      activationSourceConfig,
-    });
-
-    expect(ensurePluginRegistryLoadedMock).toHaveBeenCalledWith({
-      scope: "configured-channels",
-      config,
-      activationSourceConfig,
-    });
-  });
-
-  it("forwards configured-channel load scope without startup dependency repair", async () => {
-    await ensureCliPluginRegistryLoaded({
-      scope: "configured-channels",
-    });
-
-    expect(ensurePluginRegistryLoadedMock).toHaveBeenCalledWith({
-      scope: "configured-channels",
-    });
+  expect(ensurePluginRegistryLoadedMock).toHaveBeenCalledWith({
+    scope: "sandbox-backends",
+    config,
+    persistedSandboxBackendIds: ["docker", "openshell"],
   });
 });

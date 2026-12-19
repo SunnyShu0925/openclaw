@@ -1,127 +1,223 @@
-// Verifies agent-end side effects keep plugin hooks independent from auto-capture.
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { runSkillResearchAutoCapture } from "../../skills/research/autocapture.js";
-import { awaitAgentEndSideEffects, runAgentEndSideEffects } from "./agent-end-side-effects.js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.js";
+import * as nativeAnchor from "../../config/sessions/session-accessor.sqlite-transcript-admitted-read.js";
+import * as transcriptAnchor from "../../config/sessions/session-transcript-anchor-read.js";
+import { runWithoutOwnedSessionTranscriptWrites } from "../../config/sessions/transcript-write-context-store.js";
+import { withSessionTranscriptWriteAssertion } from "../../config/sessions/transcript-write-context.js";
+import { recordRunSkillUsage } from "../../skills/runtime/run-usage.js";
+import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+import {
+  completedTurnMessageAnchor,
+  captureCompletedTurnMessageAnchor,
+  sessionManagerReadMessageAnchor,
+} from "../sessions/session-manager-message-anchor.js";
+import { SessionManager } from "../sessions/session-manager.js";
+import {
+  awaitAgentEndSideEffects,
+  runAgentEndSideEffects,
+  runAgentEndSideEffectsAsync,
+} from "./agent-end-side-effects.js";
 import {
   awaitAgentHarnessAgentEndHook,
   runAgentHarnessAgentEndHook,
 } from "./lifecycle-hook-helpers.js";
+import { bindAgentHarnessHookMessages, takeHookMessageLoader } from "./lifecycle-hook-messages.js";
 
-vi.mock("../../skills/research/autocapture.js", () => ({
-  runSkillResearchAutoCapture: vi.fn(),
-}));
-
+// mock-isolation: Tests inspect prepared hook params without reaching the global hook runner.
 vi.mock("./lifecycle-hook-helpers.js", () => ({
   awaitAgentHarnessAgentEndHook: vi.fn(),
   runAgentHarnessAgentEndHook: vi.fn(),
 }));
 
-const mockAutoCapture = vi.mocked(runSkillResearchAutoCapture);
 const mockAwaitAgentEndHook = vi.mocked(awaitAgentHarnessAgentEndHook);
 const mockRunAgentEndHook = vi.mocked(runAgentHarnessAgentEndHook);
+const reviewSource = {
+  agentId: "main",
+  sessionId: "session-1",
+  sessionKey: "agent:main:main",
+  storePath: "/session-store",
+  entryId: "completed-message",
+  generation: "generation-1",
+  rawSeq: 1,
+  effectiveParentId: null,
+  activeMessagePosition: 0,
+};
+function sideEffectParams(): Parameters<typeof runAgentEndSideEffects>[0] {
+  return {
+    completedTurnSource: reviewSource,
+    event: { messages: [], success: true },
+    ctx: {
+      runId: "run-1",
+      workspaceDir: "/workspace",
+      config: {},
+      foregroundPromptContext: {
+        agentId: "main",
+        workspaceDir: "/workspace",
+        sandboxSessionKey: "agent:main:main",
+      },
+    },
+  };
+}
 
-describe("agent end side effects", () => {
-  beforeEach(() => {
-    mockAutoCapture.mockReset();
-    mockAwaitAgentEndHook.mockReset();
-    mockRunAgentEndHook.mockReset();
+afterEach(() => vi.restoreAllMocks());
+beforeEach(() => {
+  vi.spyOn(nativeAnchor, "readActiveTranscriptEntryAnchor").mockReturnValue(reviewSource);
+  vi.spyOn(transcriptAnchor, "readActiveTranscriptEntryAnchorAsync").mockResolvedValue(
+    reviewSource,
+  );
+  mockAwaitAgentEndHook.mockReset();
+  mockRunAgentEndHook.mockReset();
+});
+
+it("hands hooks an append receipt without rereading it and refuses a revoked writer", async () => {
+  await withOpenClawTestState({ label: "agent-end-append-receipt" }, async (state) => {
+    const target = {
+      agentId: "main",
+      sessionId: "receipt",
+      sessionKey: "agent:main:receipt",
+      storePath: state.statePath("transcript.sqlite"),
+    };
+    await upsertSessionEntryCore(target, { sessionId: target.sessionId, updatedAt: 1 });
+    const manager = await SessionManager.openAsync(target);
+    const appended = await manager.appendMessageWithTranscriptAnchorAsync({
+      role: "user",
+      content: "completed turn",
+      timestamp: 1,
+    });
+    const anchor = manager[sessionManagerReadMessageAnchor](appended.entryId);
+    expect(anchor).toEqual(appended.anchor);
+    const params = {
+      ...sideEffectParams(),
+      [completedTurnMessageAnchor]: captureCompletedTurnMessageAnchor(manager, appended.entryId),
+      completedTurnSource: { ...target, entryId: appended.entryId },
+    } satisfies Parameters<typeof runAgentEndSideEffectsAsync>[0];
+    await runAgentEndSideEffectsAsync(params);
+    expect(mockRunAgentEndHook.mock.calls[0]?.[0].ctx.completedTurn).toEqual({
+      sessionId: anchor?.sessionId,
+      entryId: anchor?.entryId,
+    });
+    expect(transcriptAnchor.readActiveTranscriptEntryAnchorAsync).not.toHaveBeenCalled();
+    const writer = new AbortController();
+    await withSessionTranscriptWriteAssertion(
+      target,
+      () => writer.signal.throwIfAborted(),
+      async () => {
+        const receipt = captureCompletedTurnMessageAnchor(manager, appended.entryId);
+        writer.abort(new Error("writer revoked"));
+        await runWithoutOwnedSessionTranscriptWrites(() =>
+          runAgentEndSideEffectsAsync({ ...params, [completedTurnMessageAnchor]: receipt }),
+        );
+      },
+    );
+    expect(mockRunAgentEndHook).toHaveBeenCalledTimes(2);
+    expect(mockRunAgentEndHook.mock.calls[1]?.[0].ctx.completedTurn).toBeUndefined();
   });
+});
 
-  it("fires plugin agent_end hooks without waiting for Skill Research auto-capture", async () => {
-    let resolveCapture: (() => void) | undefined;
-    mockAutoCapture.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        resolveCapture = resolve;
+it.each(["sdk", "bundled"] as const)(
+  "prepares the completed turn before %s plugin hooks",
+  async (mode) => {
+    const read = createDeferred<typeof reviewSource>();
+    vi.mocked(transcriptAnchor.readActiveTranscriptEntryAnchorAsync).mockReturnValueOnce(
+      read.promise,
+    );
+    recordRunSkillUsage({
+      runId: "run-1",
+      name: "release-runbook",
+      source: "workspace",
+      activation: "read",
+    });
+    const params = sideEffectParams();
+
+    if (mode === "bundled") {
+      const completion = runAgentEndSideEffectsAsync(params);
+      expect(mockRunAgentEndHook).not.toHaveBeenCalled();
+      read.resolve(reviewSource);
+      await completion;
+    } else {
+      expect(runAgentEndSideEffects(params)).toBeUndefined();
+    }
+    expect(mockRunAgentEndHook).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        event: expect.objectContaining({
+          skillsUsed: [{ name: "release-runbook", source: "workspace", activation: "read" }],
+        }),
+        ctx: expect.objectContaining({
+          completedTurn: { sessionId: "session-1", entryId: "completed-message" },
+        }),
       }),
     );
+  },
+);
 
-    // Plugin hooks are user-visible lifecycle behavior; auto-capture is
-    // opportunistic and must not delay fire-and-forget agent_end dispatch.
-    runAgentEndSideEffects({
-      event: {
-        messages: [],
-        success: true,
-      },
-      ctx: {
-        runId: "run-1",
-        sessionKey: "agent:main:main",
-        workspaceDir: "/workspace",
-        trigger: "user",
-        config: {
-          skills: {
-            workshop: {
-              autonomous: {
-                enabled: true,
-              },
-            },
-          },
-        },
-      },
+it.each(["anchor read", "CLI context"])("still runs agent_end hooks with %s", async (phase) => {
+  if (phase !== "CLI context") {
+    vi.mocked(transcriptAnchor.readActiveTranscriptEntryAnchorAsync).mockImplementationOnce(() => {
+      throw new Error(`${phase} failed`);
     });
+  }
+  const params = sideEffectParams();
+  if (phase === "CLI context") {
+    delete params.completedTurnSource;
+    params.ctx = { runId: "run-1", workspaceDir: "/workspace" };
+  }
+  await awaitAgentEndSideEffects(params);
 
-    expect(mockRunAgentEndHook).toHaveBeenCalledTimes(1);
-    await vi.waitFor(() => {
-      expect(mockAutoCapture).toHaveBeenCalledWith({
-        event: {
-          messages: [],
-          success: true,
-        },
-        ctx: {
-          runId: "run-1",
-          sessionKey: "agent:main:main",
-          workspaceDir: "/workspace",
-          trigger: "user",
-          config: {
-            skills: {
-              workshop: {
-                autonomous: {
-                  enabled: true,
-                },
-              },
-            },
-          },
-        },
-        config: {
-          skills: {
-            workshop: {
-              autonomous: {
-                enabled: true,
-              },
-            },
-          },
-        },
-      });
-    });
+  expect(mockAwaitAgentEndHook).toHaveBeenCalledTimes(1);
+  expect(mockAwaitAgentEndHook.mock.calls[0]?.[0].ctx.completedTurn).toBeUndefined();
+});
 
-    resolveCapture?.();
+it("gives plugin hooks the run's skills, iterations and tool names, keeping the message loader", async () => {
+  recordRunSkillUsage({ runId: "run-1", name: "deploy", source: "workspace", activation: "read" });
+  const loadMessages = async () => [{ role: "assistant", content: "full" }];
+  const params = sideEffectParams();
+  params.event = bindAgentHarnessHookMessages(
+    { ...params.event, modelIterations: 3 },
+    loadMessages,
+  );
+  params.ctx = { ...params.ctx, toolNames: ["read", "skill_workshop"] };
+
+  await awaitAgentEndSideEffects(params);
+
+  const hook = mockAwaitAgentEndHook.mock.calls[0]?.[0];
+  expect(hook?.event).toMatchObject({
+    modelIterations: 3,
+    skillsUsed: [{ name: "deploy", source: "workspace", activation: "read" }],
   });
+  expect(hook?.ctx.toolNames).toEqual(["read", "skill_workshop"]);
+  expect(hook?.ctx.completedTurn).toEqual({ sessionId: "session-1", entryId: "completed-message" });
+  expect(takeHookMessageLoader(hook!.event)).toBe(loadMessages);
+});
 
-  it("still runs agent_end hooks when Skill Research auto-capture fails", async () => {
-    mockAutoCapture.mockRejectedValueOnce(new Error("capture failed"));
+it("leaves an unknown model-call count off the plugin event", async () => {
+  const params = sideEffectParams();
+  params.event = { ...params.event, modelIterations: undefined };
 
-    // Awaiting callers still get hook completion even when optional research
-    // capture rejects.
-    await awaitAgentEndSideEffects({
-      event: {
-        messages: [],
-        success: true,
-      },
-      ctx: {
-        runId: "run-1",
-        workspaceDir: "/workspace",
-      },
-    });
+  await awaitAgentEndSideEffects(params);
 
-    expect(mockAutoCapture).toHaveBeenCalledWith({
-      event: {
-        messages: [],
-        success: true,
-      },
-      ctx: {
-        runId: "run-1",
-        workspaceDir: "/workspace",
-      },
-    });
-    expect(mockAwaitAgentEndHook).toHaveBeenCalledTimes(1);
-  });
+  expect(mockAwaitAgentEndHook.mock.calls[0]?.[0].event).not.toHaveProperty("modelIterations");
+});
+
+it("maps the retired SDK context fields onto their public replacements", async () => {
+  const params = sideEffectParams();
+  params.ctx = { ...params.ctx, modelIterations: 4, skillWorkshopAvailable: true };
+
+  await awaitAgentEndSideEffects(params);
+
+  const hook = mockAwaitAgentEndHook.mock.calls[0]?.[0];
+  expect(hook?.event.modelIterations).toBe(4);
+  expect(hook?.ctx.toolNames).toEqual(["skill_workshop"]);
+  expect(hook?.ctx).not.toHaveProperty("modelIterations");
+  expect(hook?.ctx).not.toHaveProperty("skillWorkshopAvailable");
+});
+
+it("accepts the retired review source as the completed turn", async () => {
+  const { completedTurnSource, ...params } = sideEffectParams();
+
+  await awaitAgentEndSideEffects({ ...params, skillExperienceReviewSource: completedTurnSource });
+
+  const hook = mockAwaitAgentEndHook.mock.calls[0]?.[0];
+  expect(hook?.ctx.completedTurn).toEqual({ sessionId: "session-1", entryId: "completed-message" });
+  expect(hook).not.toHaveProperty("skillExperienceReviewSource");
 });

@@ -1,13 +1,11 @@
-/**
- * Playwright trace lifecycle helpers for Browser plugin diagnostics.
- */
-import { writeViaSiblingTempPath } from "./output-atomic.js";
+import type { SsrFPolicy } from "openclaw/plugin-sdk/security-runtime";
+import { writeExternalFileWithinOutputRoot } from "./output-files.js";
 import { DEFAULT_TRACE_DIR } from "./paths.js";
 import { ensureContextState, getPageForTargetId } from "./pw-session.js";
 
-/** Starts Playwright tracing for the target page context. */
 export async function traceStartViaPlaywright(opts: {
   cdpUrl: string;
+  cdpPolicy: SsrFPolicy;
   targetId?: string;
   screenshots?: boolean;
   snapshots?: boolean;
@@ -27,24 +25,24 @@ export async function traceStartViaPlaywright(opts: {
   ctxState.traceActive = true;
 }
 
-/** Stops Playwright tracing and writes the trace zip atomically under trace output. */
 export async function traceStopViaPlaywright(opts: {
   cdpUrl: string;
+  cdpPolicy: SsrFPolicy;
   targetId?: string;
   path: string;
-}): Promise<void> {
+}): Promise<string> {
   const page = await getPageForTargetId(opts);
   const context = page.context();
   const ctxState = ensureContextState(context);
   if (!ctxState.traceActive) {
     throw new Error("No active trace. Start a trace before stopping it.");
   }
-  await writeViaSiblingTempPath({
+  return await writeExternalFileWithinOutputRoot({
     rootDir: DEFAULT_TRACE_DIR,
-    targetPath: opts.path,
-    writeTemp: async (tempPath) => {
+    path: opts.path,
+    write: async (tempPath) => {
       await context.tracing.stop({ path: tempPath });
+      ctxState.traceActive = false;
     },
   });
-  ctxState.traceActive = false;
 }

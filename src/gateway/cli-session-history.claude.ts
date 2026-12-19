@@ -1,47 +1,36 @@
-// Claude CLI session history importer.
-// Converts Claude project JSONL into OpenClaw transcript-compatible messages.
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
-import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-import { hashCliReseedPrompt, parseCliReseedPrompt } from "../agents/cli-runner/reseed-envelope.js";
+import readline from "node:readline";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import {
-  isToolCallBlock,
-  isToolResultBlock,
-  resolveToolUseId,
-  type ToolContentBlock,
-} from "../chat/tool-content.js";
-import type { CliSessionReseedReceipt, SessionEntry } from "../config/sessions.js";
+  asNonNegativeFiniteNumber,
+  parseDateStringTimestampMs,
+} from "@openclaw/normalization-core/number-coercion";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import {
+  readCliImageTurnContext,
+  stripCliImageTurnContext,
+} from "../agents/cli-image-turn-correlation.js";
+import { hashCliReseedPrompt, parseCliReseedPrompt } from "../agents/cli-runner/reseed-envelope.js";
+import { stripCliSessionDriftNote } from "../agents/cli-session-drift.js";
+import { resolveClaudeCliProjectsDir } from "../agents/command/claude-cli-project-dir.js";
+import type { AgentMessage } from "../agents/runtime/index.js";
+import { sanitizeTranscriptMessage } from "../agents/transcript-sanitize.js";
+import { isToolCallBlock, isToolResultBlock, resolveToolUseId } from "../chat/tool-content.js";
+import type { CliSessionReseedReceipt } from "../config/sessions.js";
 import {
   getCliSessionBinding,
   normalizeCliSessionReseedReceipt,
 } from "../config/sessions/cli-session-binding.js";
-import { attachOpenClawTranscriptMeta } from "./session-transcript-readers.js";
+import { bufferClaudeStopHookDraft } from "./cli-session-history.claude-stop-hook.js";
+import type {
+  ClaudeCliProjectEntry,
+  ClaudeHistoryEntryVisitor,
+} from "./cli-session-history.claude.types.js";
+import { attachOpenClawTranscriptMeta } from "./session-transcript-entry-message.js";
 
-export const CLAUDE_CLI_PROVIDER = "claude-cli";
-const CLAUDE_PROJECTS_RELATIVE_DIR = path.join(".claude", "projects");
-
-type ClaudeCliProjectEntry = {
-  type?: unknown;
-  timestamp?: unknown;
-  uuid?: unknown;
-  isSidechain?: unknown;
-  isMeta?: unknown;
-  isCompactSummary?: unknown;
-  message?: {
-    role?: unknown;
-    content?: unknown;
-    model?: unknown;
-    stop_reason?: unknown;
-    usage?: {
-      input_tokens?: unknown;
-      output_tokens?: unknown;
-      cache_read_input_tokens?: unknown;
-      cache_creation_input_tokens?: unknown;
-    };
-  };
-};
+const CLAUDE_CLI_PROVIDER = "claude-cli";
 
 type ClaudeCliMessage = NonNullable<ClaudeCliProjectEntry["message"]>;
 type ClaudeCliUsage = ClaudeCliMessage["usage"];
@@ -52,36 +41,74 @@ type ReseedImportState = {
   inspectedFirstUser: boolean;
 };
 
-function resolveHistoryHomeDir(homeDir?: string): string {
-  return normalizeOptionalString(homeDir) || process.env.HOME || os.homedir();
+export function decodeClaudeCliProjectEntry(line: string): ClaudeCliProjectEntry {
+  const entry: unknown = JSON.parse(line);
+  if (!isRecord(entry)) {
+    throw new Error("Claude history row must be an object");
+  }
+  return entry;
 }
 
-function resolveClaudeProjectsDir(homeDir?: string): string {
-  return path.join(resolveHistoryHomeDir(homeDir), CLAUDE_PROJECTS_RELATIVE_DIR);
+export function redactClaudeCliHistoryMessage(
+  message: TranscriptLikeMessage,
+): TranscriptLikeMessage {
+  return sanitizeTranscriptMessage(
+    message as unknown as AgentMessage,
+  ) as unknown as TranscriptLikeMessage;
 }
 
-export function resolveClaudeCliBindingSessionId(
-  entry: SessionEntry | undefined,
-): string | undefined {
-  return getCliSessionBinding(entry, CLAUDE_CLI_PROVIDER)?.sessionId;
+function normalizeClaudeCliSessionId(value: string): string | undefined {
+  const sessionId = value.trim();
+  return !sessionId ||
+    sessionId === "." ||
+    sessionId === ".." ||
+    path.isAbsolute(sessionId) ||
+    sessionId.includes("/") ||
+    sessionId.includes("\\")
+    ? undefined
+    : sessionId;
 }
 
-function resolveTimestampMs(value: unknown): number | undefined {
-  if (typeof value !== "string") {
+function resolveClaudeSessionCandidate(projectDir: string, sessionId: string): string | undefined {
+  const candidate = path.resolve(projectDir, `${sessionId}.jsonl`);
+  return candidate.startsWith(`${path.resolve(projectDir)}${path.sep}`) ? candidate : undefined;
+}
+
+export function createClaudeReseedImportState(params: {
+  localSessionId?: string;
+  reseedReceipt?: CliSessionReseedReceipt;
+}): ReseedImportState {
+  const localSessionId = normalizeOptionalString(params.localSessionId);
+  const normalizedReceipt = normalizeCliSessionReseedReceipt(params.reseedReceipt);
+  return {
+    receipt:
+      normalizedReceipt && normalizedReceipt.localSessionId === localSessionId
+        ? normalizedReceipt
+        : undefined,
+    inspectedFirstUser: false,
+  };
+}
+
+export function resolveClaudeCliHistoryBinding(entry: Parameters<typeof getCliSessionBinding>[0]) {
+  const binding = getCliSessionBinding(entry, CLAUDE_CLI_PROVIDER);
+  if (!binding || (binding.forkNextResume && !binding.resumeCheckpointId)) {
     return undefined;
   }
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  return {
+    cliSessionId: binding.sessionId,
+    throughCheckpointId: binding.forkNextResume ? binding.resumeCheckpointId : undefined,
+    reseedReceipt: binding.reseedReceipt,
+  };
 }
 
 function resolveClaudeCliUsage(raw: ClaudeCliUsage) {
   if (!raw || typeof raw !== "object") {
     return undefined;
   }
-  const input = asFiniteNumber(raw.input_tokens);
-  const output = asFiniteNumber(raw.output_tokens);
-  const cacheRead = asFiniteNumber(raw.cache_read_input_tokens);
-  const cacheWrite = asFiniteNumber(raw.cache_creation_input_tokens);
+  const input = asNonNegativeFiniteNumber(raw.input_tokens);
+  const output = asNonNegativeFiniteNumber(raw.output_tokens);
+  const cacheRead = asNonNegativeFiniteNumber(raw.cache_read_input_tokens);
+  const cacheWrite = asNonNegativeFiniteNumber(raw.cache_creation_input_tokens);
   if (
     input === undefined &&
     output === undefined &&
@@ -93,19 +120,18 @@ function resolveClaudeCliUsage(raw: ClaudeCliUsage) {
   return {
     ...(input !== undefined ? { input } : {}),
     ...(output !== undefined ? { output } : {}),
-    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    // Imported sessions bypass the live CLI recorder. Keep missing telemetry
+    // distinct from a measured miss when history is projected again.
+    ...(cacheRead !== undefined
+      ? { cacheRead }
+      : { cacheTelemetry: { state: "unavailable" as const } }),
     ...(cacheWrite !== undefined ? { cacheWrite } : {}),
   };
 }
 
-function cloneJsonValue<T>(value: T): T {
-  return structuredClone(value);
-}
-
 function removeContentBlock<T>(content: T[], blockIndex: number): T[] | null {
-  const nextContent = cloneJsonValue(content);
-  nextContent.splice(blockIndex, 1);
-  return nextContent.length > 0 ? nextContent : null;
+  content.splice(blockIndex, 1);
+  return content.length > 0 ? content : null;
 }
 
 function normalizeClaudeCliContent(
@@ -113,34 +139,28 @@ function normalizeClaudeCliContent(
   toolNameRegistry: ToolNameRegistry,
 ): string | unknown[] {
   if (!Array.isArray(content)) {
-    return cloneJsonValue(content);
+    return content;
   }
 
-  const normalized: ToolContentBlock[] = [];
-  for (const item of content) {
-    if (!item || typeof item !== "object") {
-      normalized.push(cloneJsonValue(item as ToolContentBlock));
-      continue;
+  return content.map((item) => {
+    if (!isRecord(item)) {
+      return item;
     }
-    const block = cloneJsonValue(item as ToolContentBlock);
+    const block = { ...item };
     const type = typeof block.type === "string" ? block.type : "";
     if (type === "tool_use") {
-      // Claude stores tool calls as `tool_use` with `input`; OpenClaw history
-      // expects `toolcall` plus `arguments` so replay remains provider-neutral.
       const id = normalizeOptionalString(block.id) ?? "";
       const name = normalizeOptionalString(block.name) ?? "";
       if (id && name) {
         toolNameRegistry.set(id, name);
       }
       if (block.input !== undefined && block.arguments === undefined) {
-        block.arguments = cloneJsonValue(block.input);
+        block.arguments = block.input;
       }
       block.type = "toolcall";
       delete block.input;
-      normalized.push(block);
-      continue;
-    }
-    if (type === "tool_result") {
+    } else if (type === "tool_result") {
+      block.is_error ??= false;
       const toolUseId = resolveToolUseId(block);
       if (!block.name && toolUseId) {
         const toolName = toolNameRegistry.get(toolUseId);
@@ -148,91 +168,86 @@ function normalizeClaudeCliContent(
           block.name = toolName;
         }
       }
-      normalized.push(block);
-      continue;
     }
-    normalized.push(block);
-  }
-  return normalized;
+    return block;
+  });
 }
 
-function getMessageBlocks(message: unknown): ToolContentBlock[] | null {
-  if (!message || typeof message !== "object") {
-    return null;
-  }
-  const content = (message as { content?: unknown }).content;
-  return Array.isArray(content) ? (content as ToolContentBlock[]) : null;
-}
-
-function isAssistantToolCallMessage(message: unknown): boolean {
-  if (!message || typeof message !== "object") {
-    return false;
-  }
-  const role = (message as { role?: unknown }).role;
-  if (role !== "assistant") {
-    return false;
-  }
-  const blocks = getMessageBlocks(message);
-  return Boolean(blocks && blocks.length > 0 && blocks.every(isToolCallBlock));
-}
-
-function isUserToolResultMessage(message: unknown): boolean {
-  if (!message || typeof message !== "object") {
-    return false;
-  }
-  const role = (message as { role?: unknown }).role;
-  if (role !== "user") {
-    return false;
-  }
-  const blocks = getMessageBlocks(message);
-  return Boolean(blocks && blocks.length > 0 && blocks.every(isToolResultBlock));
-}
-
-function coalesceClaudeCliToolMessages(messages: TranscriptLikeMessage[]): TranscriptLikeMessage[] {
-  const coalesced: TranscriptLikeMessage[] = [];
-  for (let index = 0; index < messages.length; index += 1) {
-    const current = messages[index];
-    const next = messages[index + 1];
-    if (!isAssistantToolCallMessage(current) || !isUserToolResultMessage(next)) {
-      coalesced.push(current);
-      continue;
-    }
-
-    const callBlocks = getMessageBlocks(current) ?? [];
-    const resultBlocks = getMessageBlocks(next) ?? [];
+export function appendCoalescedClaudeCliToolMessage(
+  messages: TranscriptLikeMessage[],
+  message: TranscriptLikeMessage,
+): void {
+  const prior = messages.at(-1);
+  const callBlocks =
+    prior?.role === "assistant" && Array.isArray(prior.content) ? prior.content : [];
+  const resultBlocks =
+    message.role === "user" && Array.isArray(message.content) ? message.content : [];
+  if (
+    callBlocks.length > 0 &&
+    callBlocks.every(isToolCallBlock) &&
+    resultBlocks.length > 0 &&
+    resultBlocks.every(isToolResultBlock)
+  ) {
     const callIds = new Set(
       callBlocks.map(resolveToolUseId).filter((id): id is string => Boolean(id)),
     );
-    const allResultsMatch =
-      resultBlocks.length > 0 &&
-      resultBlocks.every((block) => {
-        const toolUseId = resolveToolUseId(block);
-        return Boolean(toolUseId && callIds.has(toolUseId));
-      });
-    if (!allResultsMatch) {
-      coalesced.push(current);
-      continue;
-    }
-
-    coalesced.push({
-      ...current,
-      content: [...callBlocks.map(cloneJsonValue), ...resultBlocks.map(cloneJsonValue)],
+    const allResultsMatch = resultBlocks.every((block) => {
+      const toolUseId = resolveToolUseId(block);
+      return Boolean(toolUseId && callIds.has(toolUseId));
     });
-    index += 1;
+    if (allResultsMatch) {
+      messages[messages.length - 1] = {
+        ...prior,
+        content: [...callBlocks, ...resultBlocks],
+      };
+      return;
+    }
   }
-  return coalesced;
+  messages.push(message);
 }
 
-type ClaudeCliPromptTextCandidate = {
-  text: string;
-  blockIndex?: number;
-};
+function isClaudeCliVisibleHarnessContext(entry: ClaudeCliProjectEntry): boolean {
+  return entry.isCompactSummary === true || entry.isVisibleInTranscriptOnly === true;
+}
 
-function resolveClaudeCliPromptTextCandidates(
+function isClaudeCliInterrupt(entry: ClaudeCliProjectEntry, content: string | unknown[]): boolean {
+  if (
+    !Array.isArray(content) ||
+    content.length !== 1 ||
+    "promptSource" in entry ||
+    "turnOrigin" in entry ||
+    "turnPosition" in entry ||
+    "permissionMode" in entry
+  ) {
+    return false;
+  }
+  const block = content[0];
+  return (
+    isRecord(block) &&
+    block.type === "text" &&
+    (block.text === "[Request interrupted by user]" ||
+      block.text === "[Request interrupted by user for tool use]")
+  );
+}
+
+function isClaudeCliTaskNotification(
   entry: ClaudeCliProjectEntry,
   content: string | unknown[],
-): ClaudeCliPromptTextCandidate[] {
-  if (entry.isMeta === true || entry.isCompactSummary === true) {
+): boolean {
+  return (
+    isRecord(entry.origin) &&
+    entry.origin.kind === "task-notification" &&
+    typeof content === "string" &&
+    content.startsWith("<task-notification>") &&
+    content.endsWith("</task-notification>")
+  );
+}
+
+export function resolveClaudeCliPromptTextCandidates(
+  entry: ClaudeCliProjectEntry,
+  content: string | unknown[],
+): { text: string; blockIndex?: number }[] {
+  if (entry.isMeta === true || isClaudeCliVisibleHarnessContext(entry)) {
     return [];
   }
   if (typeof content === "string") {
@@ -258,16 +273,37 @@ function resolveClaudeCliPromptTextCandidates(
   );
 }
 
-function parseClaudeCliHistoryEntry(
+function resolveClaudeCliInternalSourceTool(text: string): string | undefined {
+  if (stripCliSessionDriftNote(`${text}\n\n`) === "") {
+    return "cli_session_resume";
+  }
+  if (
+    /^<command-name>\/compact<\/command-name>\s*<command-message>compact<\/command-message>\s*<command-args>[\s\S]*<\/command-args>$/u.test(
+      text,
+    ) ||
+    /^<local-command-stdout>Compacted\s*<\/local-command-stdout>$/u.test(text)
+  ) {
+    return "claude_cli_command";
+  }
+  return undefined;
+}
+
+export function parseClaudeCliHistoryEntry(
   entry: ClaudeCliProjectEntry,
   cliSessionId: string,
+  sourceLineNumber: number,
   toolNameRegistry: ToolNameRegistry,
   options: {
     reseedMode: "recover" | "preserve";
     reseedState?: ReseedImportState;
   },
 ): TranscriptLikeMessage | null {
-  if (entry.isSidechain === true || !entry.message || typeof entry.message !== "object") {
+  if (
+    entry.isSidechain === true ||
+    entry.isMeta === true ||
+    !entry.message ||
+    typeof entry.message !== "object"
+  ) {
     return null;
   }
   const type = typeof entry.type === "string" ? entry.type : undefined;
@@ -275,12 +311,17 @@ function parseClaudeCliHistoryEntry(
   if ((type !== "user" && type !== "assistant") || role !== type) {
     return null;
   }
+  if (type === "assistant" && entry.message.model === "<synthetic>") {
+    return null;
+  }
 
-  const timestamp = resolveTimestampMs(entry.timestamp);
+  const timestamp = parseDateStringTimestampMs(entry.timestamp);
+  const externalId = normalizeOptionalString(entry.uuid);
   const baseMeta = {
+    id: externalId ?? `${CLAUDE_CLI_PROVIDER}:${cliSessionId}:line:${sourceLineNumber}`,
     importedFrom: CLAUDE_CLI_PROVIDER,
     cliSessionId,
-    ...(normalizeOptionalString(entry.uuid) ? { externalId: entry.uuid } : {}),
+    ...(externalId ? { externalId } : {}),
   };
 
   let content =
@@ -292,6 +333,9 @@ function parseClaudeCliHistoryEntry(
   }
 
   if (type === "user") {
+    if (isClaudeCliInterrupt(entry, content)) {
+      return null;
+    }
     const reseedState = options.reseedState;
     const promptTextCandidates = resolveClaudeCliPromptTextCandidates(entry, content);
     if (
@@ -302,15 +346,11 @@ function parseClaudeCliHistoryEntry(
     ) {
       reseedState.inspectedFirstUser = true;
       if (reseedState.receipt) {
-        // The binding is trusted state for this native session. Do not scan
-        // later rows or a repeated user message could be suppressed.
         const candidate = promptTextCandidates.length === 1 ? promptTextCandidates[0] : undefined;
         if (candidate && hashCliReseedPrompt(candidate.text) === reseedState.receipt.promptHash) {
           if (candidate.blockIndex === undefined || !Array.isArray(content)) {
             return null;
           }
-          // The receipt proves only the matching text block is synthetic.
-          // Preserve sibling images or other native content that has no local duplicate proof.
           const nextContent = removeContentBlock(content, candidate.blockIndex);
           if (!nextContent) {
             return null;
@@ -335,28 +375,43 @@ function parseClaudeCliHistoryEntry(
                 content = contentWithoutReseed;
                 break;
               }
-              const nextContent = cloneJsonValue(content);
-              const block = nextContent[candidate.blockIndex];
+              const block = content[candidate.blockIndex];
               if (block && typeof block === "object") {
                 (block as Record<string, unknown>).text = reseedPrompt.userMessage;
               }
-              content = nextContent;
             }
             break;
           }
         }
       }
     }
+    const candidates = resolveClaudeCliPromptTextCandidates(entry, content);
+    const internalSourceTool =
+      candidates.length === 1 ? resolveClaudeCliInternalSourceTool(candidates[0]!.text) : undefined;
+    const cliImageTurnKey =
+      typeof content === "string" ? readCliImageTurnContext(content) : undefined;
+    if (cliImageTurnKey && typeof content === "string") {
+      content = stripCliImageTurnContext(content, cliImageTurnKey);
+    }
+    const sourceTool = isClaudeCliTaskNotification(entry, content)
+      ? "claude_cli_task_notification"
+      : isClaudeCliVisibleHarnessContext(entry)
+        ? "cli_harness_context"
+        : internalSourceTool;
+    const provenance = sourceTool ? { kind: "internal_system", sourceTool } : undefined;
     return attachOpenClawTranscriptMeta(
       {
         role: "user",
         content,
+        ...(internalSourceTool ? { display: false } : {}),
+        ...(provenance ? { provenance } : {}),
         ...(timestamp !== undefined ? { timestamp } : {}),
       },
-      baseMeta,
+      { ...baseMeta, ...(cliImageTurnKey ? { cliImageTurnKey } : {}) },
     ) as TranscriptLikeMessage;
   }
 
+  const usage = resolveClaudeCliUsage(entry.message.usage);
   return attachOpenClawTranscriptMeta(
     {
       role: "assistant",
@@ -365,164 +420,163 @@ function parseClaudeCliHistoryEntry(
       provider: CLAUDE_CLI_PROVIDER,
       ...(normalizeOptionalString(entry.message.model) ? { model: entry.message.model } : {}),
       ...(normalizeOptionalString(entry.message.stop_reason)
-        ? { stopReason: entry.message.stop_reason }
+        ? {
+            stopReason:
+              entry.message.stop_reason === "tool_use" ? "toolUse" : entry.message.stop_reason,
+          }
         : {}),
-      ...(resolveClaudeCliUsage(entry.message.usage)
-        ? { usage: resolveClaudeCliUsage(entry.message.usage) }
-        : {}),
+      ...(usage ? { usage } : {}),
       ...(timestamp !== undefined ? { timestamp } : {}),
     },
     baseMeta,
   ) as TranscriptLikeMessage;
 }
 
-export function resolveClaudeCliSessionFilePath(params: {
+export async function resolveClaudeCliSessionFilePathAsync(params: {
   cliSessionId: string;
-  homeDir?: string;
-}): string | undefined {
-  const sessionId = params.cliSessionId.trim();
-  if (
-    !sessionId ||
-    sessionId === "." ||
-    sessionId === ".." ||
-    path.isAbsolute(sessionId) ||
-    sessionId.includes("/") ||
-    sessionId.includes("\\")
-  ) {
+  projectsDir?: string;
+}): Promise<string | undefined> {
+  const sessionId = normalizeClaudeCliSessionId(params.cliSessionId);
+  if (!sessionId) {
     return undefined;
   }
-  const projectsDir = resolveClaudeProjectsDir(params.homeDir);
+  const projectsDir = params.projectsDir ?? resolveClaudeCliProjectsDir();
   let projectEntries: fs.Dirent[];
   try {
-    projectEntries = fs.readdirSync(projectsDir, { withFileTypes: true });
+    projectEntries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
   } catch {
     return undefined;
   }
 
-  for (const entry of projectEntries) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const projectDir = path.join(projectsDir, entry.name);
-    const candidate = path.resolve(projectDir, `${sessionId}.jsonl`);
-    const resolvedProjectDir = path.resolve(projectDir);
-    if (!candidate.startsWith(`${resolvedProjectDir}${path.sep}`)) {
-      continue;
-    }
-    if (fs.existsSync(candidate)) {
+  const batchSize = 16;
+  for (let offset = 0; offset < projectEntries.length; offset += batchSize) {
+    const candidates = await Promise.all(
+      projectEntries.slice(offset, offset + batchSize).map(async (entry) => {
+        if (!entry.isDirectory()) {
+          return undefined;
+        }
+        const candidate = resolveClaudeSessionCandidate(
+          path.join(projectsDir, entry.name),
+          sessionId,
+        );
+        if (!candidate) {
+          return undefined;
+        }
+        try {
+          await fs.promises.access(candidate);
+          return candidate;
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    const candidate = candidates.find((value) => value !== undefined);
+    if (candidate) {
       return candidate;
     }
   }
   return undefined;
 }
 
-/** Reads visible messages for a bound Claude CLI session. */
-export function readClaudeCliSessionMessages(params: {
-  cliSessionId: string;
-  homeDir?: string;
-  localSessionId?: string;
-  reseedReceipt?: CliSessionReseedReceipt;
-}): TranscriptLikeMessage[] {
-  const filePath = resolveClaudeCliSessionFilePath(params);
-  if (!filePath) {
-    return [];
+export async function visitClaudeCliProjectEntries(
+  filePath: string,
+  throughCheckpointId: string | undefined,
+  visit: ClaudeHistoryEntryVisitor,
+  byteLength?: number,
+): Promise<boolean> {
+  if (byteLength === 0) {
+    return throughCheckpointId === undefined;
   }
-
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, "utf-8");
-  } catch {
-    return [];
-  }
-
-  const messages: TranscriptLikeMessage[] = [];
-  const toolNameRegistry: ToolNameRegistry = new Map();
-  const localSessionId = normalizeOptionalString(params.localSessionId);
-  const normalizedReceipt = normalizeCliSessionReseedReceipt(params.reseedReceipt);
-  const reseedState: ReseedImportState = {
-    receipt:
-      normalizedReceipt && normalizedReceipt.localSessionId === localSessionId
-        ? normalizedReceipt
-        : undefined,
-    inspectedFirstUser: false,
+  const file = await fs.promises.open(filePath, "r");
+  const openCursor = () => {
+    const input = file.createReadStream({
+      start: 0,
+      autoClose: false,
+      encoding: "utf8",
+      ...(byteLength === undefined ? {} : { end: byteLength - 1 }),
+    });
+    const lines = readline.createInterface({ input, crlfDelay: Number.POSITIVE_INFINITY });
+    return {
+      lines,
+      close() {
+        lines.close();
+        input.destroy();
+      },
+    };
   };
-  for (const line of content.split(/\r?\n/)) {
-    if (!line.trim()) {
-      continue;
-    }
-    try {
-      const parsed = JSON.parse(line) as ClaudeCliProjectEntry;
-      const message = parseClaudeCliHistoryEntry(parsed, params.cliSessionId, toolNameRegistry, {
-        reseedMode: "recover",
-        reseedState,
-      });
-      if (message) {
-        messages.push(message);
+  const primary = openCursor();
+  let replayCursor: ReturnType<typeof openCursor> | undefined;
+  let rewind: AsyncIterator<string> | undefined;
+  let rewindLine = 0;
+  let lineNumber = 0;
+  let bytesSinceYield = 0;
+  const draft = bufferClaudeStopHookDraft(visit, async (from, through) => {
+    replayCursor ??= openCursor();
+    rewind ??= replayCursor.lines[Symbol.asyncIterator]();
+    while (rewindLine < through) {
+      const next = await rewind.next();
+      if (next.done) {
+        throw new Error("Claude history ended before its buffered reply");
       }
-    } catch {
-      // Ignore malformed external history entries.
+      if (++rewindLine < from) {
+        continue;
+      }
+      let entry: ClaudeCliProjectEntry;
+      try {
+        entry = decodeClaudeCliProjectEntry(next.value);
+      } catch {
+        continue;
+      }
+      if (entry.isSidechain !== true) {
+        visit(entry, rewindLine, next.value.length);
+      }
     }
+  });
+  try {
+    for await (const line of primary.lines) {
+      lineNumber++;
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      bytesSinceYield += lineBytes + 1;
+      if (bytesSinceYield >= 256 * 1024) {
+        bytesSinceYield = 0;
+        await yieldToEventLoop();
+      }
+      if (!line.trim()) {
+        continue;
+      }
+      let entry: ClaudeCliProjectEntry;
+      try {
+        entry = decodeClaudeCliProjectEntry(line);
+      } catch {
+        continue;
+      }
+      await draft.accept(entry, lineNumber, line.length, lineBytes);
+      if (throughCheckpointId !== undefined && entry.uuid === throughCheckpointId) {
+        await draft.flush();
+        return true;
+      }
+    }
+    await draft.finish();
+    return throughCheckpointId === undefined;
+  } finally {
+    replayCursor?.close();
+    primary.close();
+    await file.close();
   }
-  return coalesceClaudeCliToolMessages(messages);
 }
-
-type ClaudeCliCompactBoundaryEntry = {
-  type: "system";
-  subtype?: unknown;
-  content?: unknown;
-  timestamp?: unknown;
-  compactMetadata?: {
-    trigger?: unknown;
-    preTokens?: unknown;
-  };
-};
-
-type ClaudeCliSummaryEntry = {
-  type: "summary";
-  summary?: unknown;
-  leafUuid?: unknown;
-  timestamp?: unknown;
-};
 
 export type ClaudeCliFallbackSeed = {
   summaryText?: string;
   recentTurns: TranscriptLikeMessage[];
 };
 
-function isCompactBoundary(entry: ClaudeCliProjectEntry): boolean {
-  if (entry.type !== "system") {
-    return false;
-  }
-  const subtype = (entry as ClaudeCliCompactBoundaryEntry).subtype;
-  return typeof subtype === "string" && subtype === "compact_boundary";
-}
-
-function extractCompactBoundaryFallbackText(entry: ClaudeCliProjectEntry): string | undefined {
-  const content = (entry as ClaudeCliCompactBoundaryEntry).content;
-  return typeof content === "string" && content.trim() ? content.trim() : undefined;
-}
-
-function extractSummaryText(entry: ClaudeCliProjectEntry): string | undefined {
-  if (entry.type !== "summary") {
-    return undefined;
-  }
-  const summary = (entry as ClaudeCliSummaryEntry).summary;
-  return typeof summary === "string" && summary.trim() ? summary.trim() : undefined;
-}
-
-export function readClaudeCliFallbackSeed(params: {
+export async function readClaudeCliFallbackSeed(params: {
   cliSessionId: string;
-  homeDir?: string;
-}): ClaudeCliFallbackSeed | undefined {
-  const filePath = resolveClaudeCliSessionFilePath(params);
+  throughCheckpointId?: string;
+  projectsDir?: string;
+}): Promise<ClaudeCliFallbackSeed | undefined> {
+  const filePath = await resolveClaudeCliSessionFilePathAsync(params);
   if (!filePath) {
-    return undefined;
-  }
-
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, "utf-8");
-  } catch {
     return undefined;
   }
 
@@ -532,49 +586,54 @@ export function readClaudeCliFallbackSeed(params: {
   let windowedTurns: TranscriptLikeMessage[] = [];
   const toolNameRegistry: ToolNameRegistry = new Map();
 
-  for (const line of content.split(/\r?\n/)) {
-    if (!line.trim()) {
-      continue;
-    }
-    let parsed: ClaudeCliProjectEntry;
-    try {
-      parsed = JSON.parse(line) as ClaudeCliProjectEntry;
-    } catch {
-      continue;
-    }
+  try {
+    const complete = await visitClaudeCliProjectEntries(
+      filePath,
+      params.throughCheckpointId,
+      (parsed, lineNumber) => {
+        const explicitSummary =
+          parsed.type === "summary" ? normalizeOptionalString(parsed.summary) : undefined;
+        if (explicitSummary) {
+          pendingSummary = explicitSummary;
+          return;
+        }
 
-    const explicitSummary = extractSummaryText(parsed);
-    if (explicitSummary) {
-      pendingSummary = explicitSummary;
-      continue;
-    }
+        if (parsed.type === "system" && parsed.subtype === "compact_boundary") {
+          lastSummary = pendingSummary;
+          pendingSummary = undefined;
+          lastBoundaryFallback = normalizeOptionalString(parsed.content) ?? lastBoundaryFallback;
+          windowedTurns = [];
+          toolNameRegistry.clear();
+          return;
+        }
 
-    if (isCompactBoundary(parsed)) {
-      // Compact boundaries split Claude history into context windows. Keep the
-      // latest summary plus only post-boundary turns for fallback seeding.
-      lastSummary = pendingSummary;
-      pendingSummary = undefined;
-      lastBoundaryFallback = extractCompactBoundaryFallbackText(parsed) ?? lastBoundaryFallback;
-      windowedTurns = [];
-      toolNameRegistry.clear();
-      continue;
+        const message = parseClaudeCliHistoryEntry(
+          parsed,
+          params.cliSessionId,
+          lineNumber,
+          toolNameRegistry,
+          {
+            reseedMode: "preserve",
+          },
+        );
+        if (message) {
+          appendCoalescedClaudeCliToolMessage(windowedTurns, message);
+        }
+      },
+    );
+    if (!complete) {
+      return undefined;
     }
-
-    const message = parseClaudeCliHistoryEntry(parsed, params.cliSessionId, toolNameRegistry, {
-      reseedMode: "preserve",
-    });
-    if (message) {
-      windowedTurns.push(message);
-    }
+  } catch {
+    return undefined;
   }
 
-  const recentTurns = coalesceClaudeCliToolMessages(windowedTurns);
   const resolvedSummaryText = lastSummary ?? pendingSummary ?? lastBoundaryFallback;
-  if (!resolvedSummaryText && recentTurns.length === 0) {
+  if (!resolvedSummaryText && windowedTurns.length === 0) {
     return undefined;
   }
   return {
     ...(resolvedSummaryText ? { summaryText: resolvedSummaryText } : {}),
-    recentTurns,
+    recentTurns: windowedTurns,
   };
 }

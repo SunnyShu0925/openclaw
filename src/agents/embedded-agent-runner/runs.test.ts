@@ -1,870 +1,898 @@
-// Embedded run registry tests cover active run handles, queueing, abort/drain,
-// abandonment tracking, diagnostics, and snapshots.
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { importFreshModule } from "openclaw/plugin-sdk/test-fixtures";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import assert from "node:assert/strict";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement } from "../../../test/helpers/promise.js";
 import {
-  testing as replyRunTesting,
-  createReplyOperation,
-  isReplyRunActiveForSessionId,
-} from "../../auto-reply/reply/reply-run-registry.js";
-import { setDiagnosticsEnabledForProcess } from "../../infra/diagnostic-events.js";
+  getAgentEventLifecycleGeneration,
+  rotateAgentEventLifecycleGeneration,
+} from "../../infra/agent-events.js";
 import {
-  getDiagnosticSessionState,
-  resetDiagnosticSessionStateForTest,
-} from "../../logging/diagnostic-session-state.js";
-import { diagnosticLogger } from "../../logging/diagnostic.js";
-import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
-import { MAX_TIMER_TIMEOUT_MS } from "../../shared/number-coercion.js";
+  resetDiagnosticEventsForTest,
+  setDiagnosticsEnabledForProcess,
+} from "../../infra/diagnostic-events.js";
 import {
-  testing,
+  RUN_STALE_TAKEOVER_MS,
+  resetDiagnosticRunActivityForTest,
+} from "../../logging/diagnostic-run-activity.js";
+import { diagnosticLogger } from "../../logging/diagnostic-runtime.js";
+import { resetDiagnosticSessionStateForTest } from "../../logging/diagnostic-session-state.js";
+import { recoverStuckDiagnosticSession } from "../../logging/diagnostic-stuck-session-recovery.runtime.js";
+import { resetDiagnosticStateForTest } from "../../logging/diagnostic.test-support.js";
+import { type ReplyOperation, createReplyOperation } from "../../sessions/session-controller.js";
+import { beginSessionEffect } from "../../sessions/session-controller.lifecycle.js";
+import {
+  listActiveSessionRunIds,
+  listActiveSessionRunKeys,
+  isSessionRunActive,
+} from "../../sessions/session-controller.queries.js";
+import {
+  assertSessionControllerOperation,
+  isReplyRunEvidenceStale,
+  getSessionControllerEntryForOperation,
+} from "../../sessions/session-controller.state.js";
+import { supersedeReplyRunByRunId } from "../../sessions/session-controller.stop-runtime.js";
+import {
+  captureSessionControllerStop,
+  stopSession,
+} from "../../sessions/session-controller.stop.js";
+import { captureSessionTarget } from "../../sessions/session-controller.target.js";
+import { testing as replyRunTesting } from "../../sessions/session-controller.test-support.js";
+import { createDeferredCore } from "../../shared/deferred.js";
+import {
+  prepareSystemAgentRunAdmission,
+  type PreparedAgentRunAdmission,
+} from "../admitted-run-context.js";
+import { createEnteredGate } from "../entered-gate.test-support.js";
+import { SessionControllerAdmissionRequiredError } from "../harness/errors.js";
+import { captureRequesterOrigin, hasSameRequesterOrigin } from "../requester-origin.js";
+import { withSessionPlacementForcedTerminalSettlement } from "../session-placement-forced-terminal-settlement.js";
+import {
+  createAdmittedGatewayToolCallerIdentity,
+  withGatewayToolCallerIdentity,
+} from "../tools/gateway-caller-context.js";
+import { prepareEmbeddedRunPermissionChange } from "./run-permissions.js";
+import {
+  resolveActiveEmbeddedRunRecoveryBlocker,
+  getActiveNativeAttempt,
+  getEmbeddedRunAttachment,
+} from "./run-state.js";
+import {
+  createEmbeddedRunPermissionChanges,
+  withAuthorizedPermissionChange,
+} from "./run/permission-change.js";
+import {
+  resolveActiveEmbeddedRunSessionIdBySessionFile as resolveRunByFile,
   abortAndDrainEmbeddedAgentRun,
   abortEmbeddedAgentRun,
-  clearActiveEmbeddedRun,
-  clearEmbeddedAgentRunAbortabilityForRunId,
-  clearEmbeddedRunAbandonment,
-  getActiveEmbeddedRunSnapshot,
-  isEmbeddedAgentRunAbortableForRunId,
-  isEmbeddedAgentRunAbortableForCompaction,
+  captureEmbeddedRunDrainTarget,
+  type EmbeddedAgentQueueHandle,
   isEmbeddedAgentRunHandleActive,
-  isEmbeddedRunAbandoned,
-  formatEmbeddedAgentQueueFailureSummary,
   markActiveEmbeddedRunAbandoned,
-  markEmbeddedRunAbandoned,
-  queueEmbeddedAgentMessageWithOutcome,
-  queueEmbeddedAgentMessageWithOutcomeAsync,
-  retainEmbeddedAgentRunAbortabilityForRunId,
-  resolveActiveEmbeddedRunHandleSessionId,
-  resolveActiveEmbeddedRunHandleSessionIdBySessionFile,
-  setActiveEmbeddedRun,
-  updateActiveEmbeddedRunSnapshot,
-  updateActiveEmbeddedRunSessionFile,
-  waitForActiveEmbeddedRuns,
-  waitForEmbeddedAgentRunEnd,
+  prepareEmbeddedAgentRunCompletionClaim,
+  resolveActiveEmbeddedRunOwner,
+  resolveActiveEmbeddedRunOwnerByRunId,
+  resolveEmbeddedRunAbandonment,
+  attachActiveEmbeddedRun as setDetachedEmbeddedRun,
 } from "./runs.js";
+import {
+  steerTestSessionTurn,
+  clearTestEmbeddedRun as clearActiveEmbeddedRun,
+  registerTestEmbeddedRun as setActiveEmbeddedRun,
+  createEmbeddedRunHandle,
+  testing,
+} from "./runs.test-support.js";
 
-type RunHandle = Parameters<typeof setActiveEmbeddedRun>[1];
+const sessionId = "session";
+const sessionKey = "agent:main:test";
+const createRunHandle = createEmbeddedRunHandle;
 
-function createRunHandle(
-  overrides: {
-    abort?: () => void;
-    isAbortable?: boolean;
-    isCompacting?: boolean;
-    isStreaming?: boolean;
-    isStopped?: () => boolean;
-    runId?: string;
-    queueMessage?: (
-      text: string,
-      options?: Parameters<RunHandle["queueMessage"]>[1],
-    ) => Promise<void>;
-    supportsTranscriptCommitWait?: boolean;
-  } = {},
-): RunHandle {
-  // Minimal handle fixture with overrideable lifecycle probes for registry
-  // behavior; individual tests supply queue/abort behavior when needed.
-  const abort = overrides.abort ?? (() => {});
-  return {
-    runId: overrides.runId,
-    queueMessage: overrides.queueMessage ?? (async () => {}),
-    isStreaming: () => overrides.isStreaming ?? true,
-    ...(overrides.isStopped ? { isStopped: overrides.isStopped } : {}),
-    ...(overrides.isAbortable !== undefined
-      ? { isAbortable: () => overrides.isAbortable !== false }
-      : {}),
-    isCompacting: () => overrides.isCompacting ?? false,
-    supportsTranscriptCommitWait: overrides.supportsTranscriptCommitWait,
-    abort,
-  };
+type Handle = ReturnType<typeof createRunHandle>;
+
+function activate(handle = createRunHandle(), key?: string, file?: string) {
+  setActiveEmbeddedRun(sessionId, handle, key, file);
+  return handle;
 }
 
-describe("embedded-agent runner run registry", () => {
-  afterEach(() => {
-    // Registry state is process-global so imported module instances can share
-    // it; every test must reset both embedded and reply-run registries.
-    testing.resetActiveEmbeddedRuns();
-    replyRunTesting.resetReplyRunRegistry();
-    resetDiagnosticSessionStateForTest();
-    setDiagnosticsEnabledForProcess(false);
-    vi.restoreAllMocks();
-  });
+function unused(...mocks: unknown[]) {
+  for (const mock of mocks) {
+    expect(mock).not.toHaveBeenCalled();
+  }
+}
 
-  it("aborts only compacting runs in compacting mode", () => {
-    const abortCompacting = vi.fn();
-    const abortNormal = vi.fn();
+function expectAbandonment(expected: "timeout" | undefined) {
+  for (const identity of [{ sessionId }, { sessionKey }]) {
+    expect(resolveEmbeddedRunAbandonment(identity)).toBe(expected);
+  }
+}
 
-    setActiveEmbeddedRun(
-      "session-compacting",
-      createRunHandle({ isCompacting: true, abort: abortCompacting }),
+function startReply(
+  handle: Handle,
+  operation = createReplyOperation({ sessionId, sessionKey, resetTriggered: false }),
+) {
+  const backend = {
+    kind: "embedded" as const,
+    cancel: handle.abort,
+    isStreaming: handle.isStreaming,
+    isAbortable: handle.isAbortable,
+    isCompacting: handle.isCompacting,
+  };
+  operation.setPhase("running");
+  operation.attachBackend(backend);
+  setActiveEmbeddedRun(sessionId, handle, sessionKey, undefined, undefined, operation);
+  return { operation, backend };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  testing.resetActiveEmbeddedRuns();
+  resetDiagnosticRunActivityForTest();
+  replyRunTesting.resetSessionControllerForTest();
+  resetDiagnosticSessionStateForTest();
+  setDiagnosticsEnabledForProcess(false);
+  vi.restoreAllMocks();
+});
+
+describe("embedded run ownership", () => {
+  it("retains explicit selection provenance through permission restart and clears it on tightening", async () => {
+    const changes = createEmbeddedRunPermissionChanges({});
+    const first = changes.forAttempt();
+    const pending = withAuthorizedPermissionChange(
+      first.owner,
+      "full",
+      () => first.request("full"),
+      "selected-session",
     );
-
-    setActiveEmbeddedRun("session-normal", createRunHandle({ abort: abortNormal }));
-
-    const aborted = abortEmbeddedAgentRun(undefined, { mode: "compacting" });
-    expect(aborted).toBe(true);
-    expect(abortCompacting).toHaveBeenCalledTimes(1);
-    expect(abortNormal).not.toHaveBeenCalled();
+    expect(changes.prepareRestart()).toBe(true);
+    const next = changes.forAttempt();
+    expect(next.fullAccessConsentSessionId).toBe("selected-session");
+    expect(next.applied()).toBe(true);
+    await expect(pending).resolves.toBe(true);
+    withAuthorizedPermissionChange(next.owner, "guarded", () => next.recordApplied("guarded"));
+    expect(next.fullAccessConsentSessionId).toBeUndefined();
+    changes.close();
   });
 
-  it("keeps queued reply operations out of compact abort checks", () => {
-    const operation = createReplyOperation({
-      sessionKey: "agent:main:main",
-      sessionId: "session-reply-run",
-      resetTriggered: false,
+  it.each([
+    { sameOwner: true, successor: false },
+    { sameOwner: false, successor: false },
+    { sameOwner: true, successor: true },
+  ])(
+    "fences replacement permission acknowledgements: same owner=$sameOwner, successor=$successor",
+    async ({ sameOwner, successor }) => {
+      const completed = createDeferredCore<boolean>();
+      const owner = createEmbeddedRunPermissionChanges({});
+      const other = createEmbeddedRunPermissionChanges({});
+      const handle = {
+        ...createRunHandle({ runId: "run" }),
+        permissionChangeOwner: owner.forAttempt().owner,
+        applyPermissionMode: () => completed.promise,
+      };
+      const operation = setActiveEmbeddedRun(sessionId, handle);
+      const target = getSessionControllerEntryForOperation(operation).target;
+      assert(target, "expected a physical permission target");
+      const change = prepareEmbeddedRunPermissionChange(target);
+      assert(change.kind === "active", "expected an active permission change");
+      const acknowledgement = change.apply("full", vi.fn());
+      if (successor) {
+        clearActiveEmbeddedRun(sessionId, handle);
+      }
+      activate({
+        ...createRunHandle({ runId: "run" }),
+        permissionChangeOwner: (sameOwner ? owner : other).forAttempt().owner,
+      });
+      completed.resolve(true);
+      await expect(acknowledgement).resolves.toBe(sameOwner && !successor);
+      owner.close();
+      other.close();
+    },
+  );
+
+  it("rejects permissions captured by a replaced run", async () => {
+    const applyPermissionMode = vi.fn(async () => true);
+    const operation = setActiveEmbeddedRun(sessionId, {
+      ...createRunHandle(),
+      applyPermissionMode,
     });
-
-    expect(isEmbeddedAgentRunAbortableForCompaction("session-reply-run")).toBe(false);
-
-    operation.setPhase("running");
-
-    expect(isEmbeddedAgentRunAbortableForCompaction("session-reply-run")).toBe(true);
+    const target = getSessionControllerEntryForOperation(operation).target;
+    assert(target, "expected a physical permission target");
+    const change = prepareEmbeddedRunPermissionChange(target);
+    assert(change.kind === "active", "expected an active permission change");
+    activate();
+    await expect(change.apply("full", vi.fn())).resolves.toBe(false);
+    unused(applyPermissionMode);
   });
 
-  it("aborts every active run in all mode", () => {
-    const abortA = vi.fn();
-    const abortB = vi.fn();
+  it("saves permissions beside a turn that cannot apply them, queued or running", () => {
+    const target = captureSessionTarget({
+      storeScope: "/tmp/store",
+      sessionKey,
+      incarnation: sessionId,
+    });
+    const queued = createReplyOperation({ sessionId, sessionKey, resetTriggered: false, target });
+    expect(queued.phase).toBe("queued");
+    expect(prepareEmbeddedRunPermissionChange(target).kind).toBe("idle");
+    queued.complete();
+    const running = setActiveEmbeddedRun(sessionId, createRunHandle());
+    const runningTarget = getSessionControllerEntryForOperation(running).target;
+    assert(runningTarget, "expected a physical permission target");
+    expect(prepareEmbeddedRunPermissionChange(runningTarget).kind).toBe("idle");
+  });
 
-    setActiveEmbeddedRun("session-a", createRunHandle({ isCompacting: true, abort: abortA }));
-
-    setActiveEmbeddedRun("session-b", createRunHandle({ abort: abortB }));
-
-    const aborted = abortEmbeddedAgentRun(undefined, { mode: "all" });
-    expect(aborted).toBe(true);
-    expect(abortA).toHaveBeenCalledTimes(1);
-    expect(abortB).toHaveBeenCalledTimes(1);
+  it("skips failed compaction probes when aborting", () => {
+    const unknown = vi.fn(),
+      compacting = vi.fn(),
+      normal = vi.fn();
+    setActiveEmbeddedRun("unknown", {
+      ...createRunHandle({ abort: unknown }),
+      isCompacting: () => {
+        throw new Error("compaction probe unavailable");
+      },
+    });
+    setActiveEmbeddedRun("compacting", createRunHandle({ isCompacting: true, abort: compacting }));
+    setActiveEmbeddedRun("normal", createRunHandle({ abort: normal }));
+    expect(abortEmbeddedAgentRun(undefined, { mode: "compacting" })).toBe(true);
+    expect(compacting).toHaveBeenCalledOnce();
+    unused(unknown, normal);
   });
 
   it("keeps finalizing runs active while rejecting abort requests", () => {
     const abort = vi.fn();
-    const handle = createRunHandle({ abort, isAbortable: false });
-    const operation = createReplyOperation({
-      sessionKey: "agent:main:finalizing",
-      sessionId: "session-finalizing",
-      resetTriggered: false,
-    });
-    const replyBackend = {
-      kind: "embedded" as const,
-      cancel: handle.abort,
-      isStreaming: handle.isStreaming,
-      isAbortable: handle.isAbortable,
-    };
-    operation.setPhase("running");
-    operation.attachBackend(replyBackend);
-    setActiveEmbeddedRun("session-finalizing", handle);
-
-    expect(abortEmbeddedAgentRun("session-finalizing")).toBe(false);
-    expect(abortEmbeddedAgentRun(undefined, { mode: "all" })).toBe(false);
-    expect(isEmbeddedAgentRunAbortableForCompaction("session-finalizing")).toBe(true);
-    expect(isEmbeddedAgentRunHandleActive("session-finalizing")).toBe(true);
+    const handle = createEmbeddedRunHandle({ abort, isAbortable: false });
+    const { operation, backend } = startReply(handle);
+    expect(abortEmbeddedAgentRun(sessionId)).toBe(false);
+    expect(abortEmbeddedAgentRun(undefined, { mode: "all", reason: "restart" })).toBe(false);
+    expect(isEmbeddedAgentRunHandleActive(sessionId)).toBe(true);
     expect(operation.result).toBeNull();
-    expect(abort).not.toHaveBeenCalled();
-
-    clearActiveEmbeddedRun("session-finalizing", handle);
-    operation.detachBackend(replyBackend);
+    expect(isSessionRunActive(sessionId)).toBe(true);
+    unused(abort);
+    clearActiveEmbeddedRun(sessionId, handle);
+    operation.detachBackend(backend);
     expect(abortEmbeddedAgentRun(undefined, { mode: "all" })).toBe(true);
     expect(operation.result).toEqual({ kind: "aborted", code: "aborted_for_restart" });
     operation.complete();
-    expect(isEmbeddedAgentRunHandleActive("session-finalizing")).toBe(false);
+    expect(isEmbeddedAgentRunHandleActive(sessionId)).toBe(false);
+    expect(isSessionRunActive(sessionId)).toBe(false);
   });
 
-  it("keeps frozen run ownership through forced in-process restart", () => {
-    const abort = vi.fn();
-    const handle = createRunHandle({ abort, isAbortable: false });
-    const operation = createReplyOperation({
-      sessionKey: "agent:main:restart-finalizing",
-      sessionId: "session-restart-finalizing",
-      resetTriggered: false,
-    });
-    const replyBackend = {
-      kind: "embedded" as const,
-      cancel: handle.abort,
-      isStreaming: handle.isStreaming,
-      isAbortable: handle.isAbortable,
-    };
+  it("expires reply-owned stuck recovery as run_stalled instead of user abort", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const cancel = vi.fn();
+    const operation = createReplyOperation({ sessionId, sessionKey, resetTriggered: false });
+    cancel.mockImplementation(() => operation.complete());
+    operation.attachBackend({ kind: "embedded", cancel, isStreaming: () => true });
     operation.setPhase("running");
-    operation.attachBackend(replyBackend);
-    setActiveEmbeddedRun("session-restart-finalizing", handle);
+    vi.setSystemTime(6 * 60_000);
+    const result = await abortAndDrainEmbeddedAgentRun({
+      sessionId,
+      sessionKey,
+      reason: "stuck_recovery",
+      forceClear: true,
+    });
+    expect(result).toEqual({ aborted: true, drained: true, forceCleared: false });
+    expect(operation.result).toEqual({ kind: "failed", code: "run_stalled" });
+    expect(cancel).toHaveBeenCalledWith("superseded");
+  });
 
-    expect(abortEmbeddedAgentRun(undefined, { mode: "all", reason: "restart" })).toBe(false);
-    expect(isEmbeddedAgentRunHandleActive("session-restart-finalizing")).toBe(true);
-    expect(isReplyRunActiveForSessionId("session-restart-finalizing")).toBe(true);
-    expect(operation.result).toBeNull();
-    expect(abort).not.toHaveBeenCalled();
+  it("cancels a detached handle during stuck recovery", async () => {
+    vi.useFakeTimers();
+    const abort = vi.fn();
+    const handle = createEmbeddedRunHandle({ abort, runId: "detached-stuck" });
+    setDetachedEmbeddedRun(sessionId, handle);
+    const pending = abortAndDrainEmbeddedAgentRun({
+      sessionId,
+      reason: "stuck_recovery",
+      settleMs: 100,
+    });
+    expect(abort).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(pending).resolves.toEqual({ aborted: true, drained: false, forceCleared: false });
+  });
 
-    clearActiveEmbeddedRun("session-restart-finalizing", handle);
-    operation.detachBackend(replyBackend);
+  it("expires stuck recovery as run_stalled even with a live embedded handle", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const operation = createReplyOperation({ sessionId, sessionKey, resetTriggered: false });
+    const handle = createEmbeddedRunHandle({
+      abort: () => {
+        operation.abortByUser();
+      },
+    });
+    startReply(handle, operation);
+    vi.setSystemTime(6 * 60_000);
+    const pending = abortAndDrainEmbeddedAgentRun({
+      sessionId,
+      sessionKey,
+      reason: "stuck_recovery",
+      forceClear: true,
+      settleMs: 50,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await pending).aborted).toBe(true);
+    expect(operation.result).toEqual({ kind: "failed", code: "run_stalled" });
+    clearActiveEmbeddedRun(sessionId, handle);
     operation.complete();
-    expect(isEmbeddedAgentRunHandleActive("session-restart-finalizing")).toBe(false);
-    expect(isReplyRunActiveForSessionId("session-restart-finalizing")).toBe(false);
   });
 
-  it("binds abortability to the owning run id", () => {
-    const finalizing = createRunHandle({
-      abort: vi.fn(),
-      isAbortable: false,
-      runId: "run-finalizing",
+  it.each([false, true])("restarts all runs even with a throwing backend: %s", (throws) => {
+    const abort = vi.fn(() => {
+      if (throws) {
+        throw new Error("cancel failed");
+      }
     });
-    setActiveEmbeddedRun("session-shared", finalizing);
-
-    expect(isEmbeddedAgentRunAbortableForRunId("run-finalizing")).toBe(false);
-    expect(isEmbeddedAgentRunAbortableForRunId("run-queued")).toBe(true);
-
-    clearActiveEmbeddedRun("session-shared", finalizing);
-    expect(isEmbeddedAgentRunAbortableForRunId("run-finalizing")).toBe(true);
-
-    retainEmbeddedAgentRunAbortabilityForRunId("run-finalizing");
-    setActiveEmbeddedRun("session-shared", finalizing);
-    clearActiveEmbeddedRun("session-shared", finalizing);
-    expect(isEmbeddedAgentRunAbortableForRunId("run-finalizing")).toBe(false);
-
-    const queued = createRunHandle({ runId: "run-queued" });
-    setActiveEmbeddedRun("session-shared", queued);
-
-    expect(isEmbeddedAgentRunAbortableForRunId("run-finalizing")).toBe(false);
-    expect(isEmbeddedAgentRunAbortableForRunId("run-queued")).toBe(true);
-
-    clearEmbeddedAgentRunAbortabilityForRunId("run-finalizing");
-    expect(isEmbeddedAgentRunAbortableForRunId("run-finalizing")).toBe(true);
-  });
-
-  it("passes restart ownership to every aborted run", () => {
-    const abort = vi.fn();
-    setActiveEmbeddedRun("session-restart", createRunHandle({ abort }));
-
-    expect(abortEmbeddedAgentRun(undefined, { mode: "all", reason: "restart" })).toBe(true);
-    expect(abort).toHaveBeenCalledWith("restart");
-  });
-
-  it("claims shared restart ownership before invoking an attached handle", () => {
-    const abort = vi.fn();
-    const handle = createRunHandle({ abort });
-    const operation = createReplyOperation({
-      sessionKey: "agent:main:restart-owned",
-      sessionId: "session-restart-owned",
-      resetTriggered: false,
-    });
-    operation.setPhase("running");
-    operation.attachBackend({
-      kind: "embedded",
-      cancel: handle.abort,
-      isStreaming: handle.isStreaming,
-      isAbortable: handle.isAbortable,
-    });
-    setActiveEmbeddedRun("session-restart-owned", handle);
-
+    const otherAbort = vi.fn();
+    const { operation } = startReply(createRunHandle({ abort, isCompacting: true }));
+    setActiveEmbeddedRun("other", createRunHandle({ abort: otherAbort }));
     expect(abortEmbeddedAgentRun(undefined, { mode: "all", reason: "restart" })).toBe(true);
     expect(operation.result).toEqual({ kind: "aborted", code: "aborted_for_restart" });
-    expect(abort).toHaveBeenCalledTimes(1);
-    expect(abort).toHaveBeenCalledWith("restart");
+    expect(abort).toHaveBeenCalledExactlyOnceWith("restart");
+    expect(otherAbort).toHaveBeenCalledExactlyOnceWith("restart");
   });
 
   it.each(["all", "compacting"] as const)(
     "does not bypass frozen shared ownership through %s handle aborts",
     (mode) => {
       const abort = vi.fn();
-      const handle = createRunHandle({ abort, isCompacting: true });
-      const sessionId = `session-restart-frozen-${mode}`;
-      const operation = createReplyOperation({
-        sessionKey: `agent:main:restart-frozen-${mode}`,
-        sessionId,
-        resetTriggered: false,
-      });
-      operation.setPhase("running");
-      operation.attachBackend({
-        kind: "embedded",
-        cancel: handle.abort,
-        isStreaming: handle.isStreaming,
-        isAbortable: handle.isAbortable,
-        isCompacting: handle.isCompacting,
-      });
+      const handle = createEmbeddedRunHandle({ abort, isCompacting: true });
+      const { operation } = startReply(handle);
       operation.freezeAbort();
-      setActiveEmbeddedRun(sessionId, handle);
 
       expect(abortEmbeddedAgentRun(undefined, { mode, reason: "restart" })).toBe(false);
       expect(operation.result).toBeNull();
-      expect(abort).not.toHaveBeenCalled();
+      unused(abort);
     },
   );
 
-  it("keeps shared restart ownership when the attached cancel callback throws", () => {
-    const abort = vi.fn(() => {
-      throw new Error("cancel failed");
-    });
-    const handle = createRunHandle({ abort });
-    const operation = createReplyOperation({
-      sessionKey: "agent:main:restart-throwing",
-      sessionId: "session-restart-throwing",
-      resetTriggered: false,
-    });
-    operation.setPhase("running");
-    operation.attachBackend({
-      kind: "embedded",
-      cancel: handle.abort,
-      isStreaming: handle.isStreaming,
-      isAbortable: handle.isAbortable,
-    });
-    setActiveEmbeddedRun("session-restart-throwing", handle);
-
-    expect(abortEmbeddedAgentRun(undefined, { mode: "all", reason: "restart" })).toBe(true);
-    expect(operation.result).toEqual({ kind: "aborted", code: "aborted_for_restart" });
-    expect(abort).toHaveBeenCalledTimes(1);
-  });
-
   it("does not bypass retained terminal ownership through compacting handle aborts", () => {
     const abort = vi.fn();
-    const handle = createRunHandle({ abort, isCompacting: true });
-    const operation = createReplyOperation({
-      sessionKey: "agent:main:restart-failed-compacting",
-      sessionId: "session-restart-failed-compacting",
-      resetTriggered: false,
-    });
-    operation.setPhase("running");
-    operation.attachBackend({
-      kind: "embedded",
-      cancel: handle.abort,
-      isStreaming: handle.isStreaming,
-      isAbortable: handle.isAbortable,
-      isCompacting: handle.isCompacting,
-    });
-    operation.retainFailureUntilComplete();
+    const handle = createEmbeddedRunHandle({ abort, isCompacting: true });
+    const { operation } = startReply(handle);
     operation.fail("run_failed", new Error("terminal failure"));
-    setActiveEmbeddedRun("session-restart-failed-compacting", handle);
 
     expect(abortEmbeddedAgentRun(undefined, { mode: "compacting", reason: "restart" })).toBe(false);
     expect(operation.result).toMatchObject({ kind: "failed", code: "run_failed" });
-    expect(abort).not.toHaveBeenCalled();
+    unused(abort);
   });
 
-  it("resolves active embedded runs by canonical session file", async () => {
-    // Session-file lookup canonicalizes symlinks so heartbeat/diagnostic callers
-    // can find the active handle from the file path they observe.
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-run-registry-"));
-    try {
-      const sessionFile = path.join(tempDir, "session.jsonl");
-      const symlinkFile = path.join(tempDir, "session-link.jsonl");
-      await fs.writeFile(sessionFile, '{"type":"session"}\n', "utf8");
-      await fs.symlink(sessionFile, symlinkFile);
-      const handle = createRunHandle();
-
-      setActiveEmbeddedRun("session-file-run", handle, "agent:main:visible", sessionFile);
-
-      expect(resolveActiveEmbeddedRunHandleSessionIdBySessionFile(symlinkFile)).toBe(
-        "session-file-run",
-      );
-
-      clearActiveEmbeddedRun("session-file-run", handle, "agent:main:visible", sessionFile);
-      expect(resolveActiveEmbeddedRunHandleSessionIdBySessionFile(symlinkFile)).toBeUndefined();
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("records active run session files in diagnostic state for heartbeat recovery", () => {
-    setDiagnosticsEnabledForProcess(true);
-    const sessionFile = "/tmp/openclaw-run-registry-session.jsonl";
-    const handle = createRunHandle();
-
-    setActiveEmbeddedRun("session-file-diagnostics", handle, "agent:main:visible", sessionFile);
-
-    expect(getDiagnosticSessionState({ sessionId: "session-file-diagnostics" }).sessionFile).toBe(
-      sessionFile,
-    );
-
-    updateActiveEmbeddedRunSessionFile(
-      "session-file-diagnostics",
-      "/tmp/openclaw-run-registry-rotated.jsonl",
-    );
-
-    expect(getDiagnosticSessionState({ sessionId: "session-file-diagnostics" }).sessionFile).toBe(
-      "/tmp/openclaw-run-registry-rotated.jsonl",
-    );
-  });
-
-  it("passes steering options to active embedded runs", () => {
-    const queueMessage = vi.fn(async () => {});
-    setActiveEmbeddedRun("session-steer", {
-      ...createRunHandle(),
-      sourceReplyDeliveryMode: "message_tool_only",
-      queueMessage,
-    });
-
-    expect(
-      queueEmbeddedAgentMessageWithOutcome("session-steer", "continue", {
-        steeringMode: "all",
-        sourceReplyDeliveryMode: "message_tool_only",
-      }).queued,
-    ).toBe(true);
-
-    expect(queueMessage).toHaveBeenCalledWith("continue", {
-      steeringMode: "all",
-      sourceReplyDeliveryMode: "message_tool_only",
-    });
-  });
-
-  it("rejects message-tool-only steering for active runs created without that mode", () => {
-    const queueMessage = vi.fn(async () => {});
-    setActiveEmbeddedRun("session-automatic-source-reply", {
-      ...createRunHandle(),
-      queueMessage,
-    });
-
-    const outcome = queueEmbeddedAgentMessageWithOutcome(
-      "session-automatic-source-reply",
-      "continue",
-      {
-        steeringMode: "all",
-        sourceReplyDeliveryMode: "message_tool_only",
-      },
-    );
-
-    expect(outcome).toEqual({
-      queued: false,
-      sessionId: "session-automatic-source-reply",
-      reason: "source_reply_delivery_mode_mismatch",
-      gatewayHealth: "live",
-    });
-    expect(queueMessage).not.toHaveBeenCalled();
-  });
-
-  it("defaults active embedded steering to all pending messages", () => {
-    const queueMessage = vi.fn(async () => {});
-    setActiveEmbeddedRun("session-default-steer", {
-      ...createRunHandle(),
-      queueMessage,
-    });
-
-    expect(queueEmbeddedAgentMessageWithOutcome("session-default-steer", "continue").queued).toBe(
+  it("tracks timeout abandonment by session id and key until a new run starts", () => {
+    const sessionFile = "/tmp/abandoned-session.jsonl";
+    const timeout = { sessionKey, reason: "timeout" } as const;
+    const handle = activate(createRunHandle(), sessionKey, sessionFile);
+    expect(markActiveEmbeddedRunAbandoned({ ...timeout, sessionId, handle, sessionFile })).toBe(
       true,
     );
-
-    expect(queueMessage).toHaveBeenCalledWith("continue", { steeringMode: "all" });
-  });
-
-  it("queues into active non-streaming handles that expose live stopped state", () => {
-    const queueMessage = vi.fn(async () => {});
-    setActiveEmbeddedRun(
-      "session-active-non-streaming",
-      createRunHandle({
-        isStreaming: false,
-        isStopped: () => false,
-        queueMessage,
-      }),
+    expectAbandonment("timeout");
+    const next = createRunHandle();
+    clearActiveEmbeddedRun(sessionId, handle, sessionKey, sessionFile);
+    setActiveEmbeddedRun("next", next, sessionKey, sessionFile);
+    expectAbandonment(undefined);
+    expect(markActiveEmbeddedRunAbandoned({ ...timeout, sessionId: "next", handle: next })).toBe(
+      true,
     );
-
-    expect(
-      queueEmbeddedAgentMessageWithOutcome("session-active-non-streaming", "continue").queued,
-    ).toBe(true);
-    expect(queueMessage).toHaveBeenCalledWith("continue", { steeringMode: "all" });
+    clearActiveEmbeddedRun("next", next, sessionKey, sessionFile);
+    setActiveEmbeddedRun("third", createRunHandle(), sessionKey);
+    expect(resolveEmbeddedRunAbandonment({ sessionKey })).toBeUndefined();
   });
 
-  it("does not queue into stopped handles", () => {
-    const queueMessage = vi.fn(async () => {});
+  it("revokes prepared claims on abort", () => {
+    const handle = createRunHandle({ runId: "run" });
+    const { claimCompletion } = prepareEmbeddedAgentRunCompletionClaim(sessionId, "run");
+    activate(handle);
+    expect(abortEmbeddedAgentRun(sessionId)).toBe(true);
+    clearActiveEmbeddedRun(sessionId, handle);
+    expect(claimCompletion()).toBe(false);
+  });
+
+  it("rejects Stop captured before owner replacement", () => {
+    const firstAbort = vi.fn(),
+      secondAbort = vi.fn();
+    const first = { ...createRunHandle({ runId: "first", abort: firstAbort }), startedAtMs: 123 };
+    setActiveEmbeddedRun(sessionId, first, sessionKey);
+    const identity = resolveActiveEmbeddedRunOwnerByRunId("first");
+    const expected = { runId: "first", sessionId, sessionKey, startedAtMs: 123 };
+    expect(identity).toMatchObject(expected);
+    expect(resolveActiveEmbeddedRunOwner(sessionId)).toMatchObject(expected);
     setActiveEmbeddedRun(
-      "session-stopped",
-      createRunHandle({
-        isStreaming: true,
-        isStopped: () => true,
-        queueMessage,
-      }),
+      sessionId,
+      createRunHandle({ runId: "second", abort: secondAbort }),
+      sessionKey,
     );
-
-    const outcome = queueEmbeddedAgentMessageWithOutcome("session-stopped", "continue");
-
-    expect(outcome).toEqual({
-      queued: false,
-      sessionId: "session-stopped",
-      reason: "not_streaming",
-      gatewayHealth: "live",
-    });
-    expect(queueMessage).not.toHaveBeenCalled();
+    expect(identity?.abort()).toBe(false);
+    unused(firstAbort, secondAbort);
   });
 
-  it("fails closed when stopped state checks throw", () => {
-    const queueMessage = vi.fn(async () => {});
-    setActiveEmbeddedRun(
-      "session-bad-state",
-      createRunHandle({
-        isStopped: () => {
-          throw new Error("bad stopped state");
+  it("joins the original producer after replacement even if the observer releases", async () => {
+    const original = createRunHandle({ runId: "original" });
+    const replacementAbort = vi.fn();
+    const replacement = createRunHandle({ runId: "replacement", abort: replacementAbort });
+    const operation = setActiveEmbeddedRun(sessionId, original, sessionKey);
+    expect(captureEmbeddedRunDrainTarget(sessionId, { agentId: "other" })).toBeUndefined();
+    const target = captureEmbeddedRunDrainTarget(sessionId, { agentId: "main" })!;
+    try {
+      operation.complete();
+      setActiveEmbeddedRun(sessionId, replacement, sessionKey);
+      expect(target.abort()).toBe(false);
+      let settled = false;
+      const drained = target.waitForEnd(null).then((ended) => {
+        settled = true;
+        return ended;
+      });
+      target.release();
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      clearActiveEmbeddedRun(sessionId, original);
+      await expect(drained).resolves.toBe(true);
+      expect(isEmbeddedAgentRunHandleActive(sessionId)).toBe(true);
+      unused(replacementAbort);
+    } finally {
+      target.release();
+      clearActiveEmbeddedRun(sessionId, original);
+      clearActiveEmbeddedRun(sessionId, replacement);
+    }
+  });
+
+  it("stops captured manual compaction without a run ID", () => {
+    const abort = vi.fn();
+    setActiveEmbeddedRun(sessionId, createRunHandle({ isCompacting: true, abort }), sessionKey);
+    const target = captureEmbeddedRunDrainTarget(sessionId, { agentId: "main" });
+    expect(target?.abort()).toBe(true);
+    expect(abort).toHaveBeenCalledOnce();
+  });
+
+  it.each(["retry", "compaction", "replacement"] as const)(
+    "keeps captured controller Stop with its logical turn across %s",
+    async (transition) => {
+      const firstAbort = vi.fn();
+      const nextAbort = vi.fn();
+      const first = createRunHandle({ runId: "first", abort: firstAbort });
+      const next = createRunHandle({ runId: "next", abort: nextAbort });
+      const operation = setActiveEmbeddedRun(sessionId, first, sessionKey);
+      const capture = captureSessionControllerStop({ operations: [operation] });
+      const nextSessionId = transition === "compaction" ? "compacted-session" : sessionId;
+      if (transition === "replacement") {
+        operation.complete();
+      } else if (transition === "compaction") {
+        operation.updateSessionId(nextSessionId);
+      }
+      const successor = setActiveEmbeddedRun(
+        nextSessionId,
+        next,
+        sessionKey,
+        undefined,
+        undefined,
+        transition === "replacement" ? undefined : operation,
+      );
+      try {
+        const stopped = await stopSession({ source: "interrupt", capture }).completed;
+        expect(stopped.aborted).toBe(transition !== "replacement");
+        unused(firstAbort);
+        expect(nextAbort).toHaveBeenCalledTimes(transition === "replacement" ? 0 : 1);
+        expect(successor.result).toEqual(
+          transition === "replacement" ? null : { kind: "aborted", code: "aborted_by_user" },
+        );
+      } finally {
+        clearActiveEmbeddedRun(sessionId, first);
+        clearActiveEmbeddedRun(nextSessionId, next);
+      }
+    },
+  );
+
+  it.each([
+    ["stopped", { isStopped: (): boolean => true }],
+    ["aborted", { isAborted: (): boolean => true }],
+    ["frozen", { isAbortable: (): boolean => false }],
+    [
+      "throwing",
+      {
+        isStopped: (): never => {
+          throw new Error("probe failed");
         },
-        queueMessage,
-      }),
-    );
-
-    const outcome = queueEmbeddedAgentMessageWithOutcome("session-bad-state", "continue");
-
-    expect(outcome).toEqual({
-      queued: false,
-      sessionId: "session-bad-state",
-      reason: "not_streaming",
-      gatewayHealth: "live",
-    });
-    expect(queueMessage).not.toHaveBeenCalled();
-  });
-
-  it("returns a structured no-active-run queue failure", () => {
-    const outcome = queueEmbeddedAgentMessageWithOutcome("session-missing", "continue");
-
-    expect(outcome).toEqual({
-      queued: false,
-      sessionId: "session-missing",
-      reason: "no_active_run",
-      gatewayHealth: "live",
-    });
-    expect(formatEmbeddedAgentQueueFailureSummary(outcome)).toBe(
-      "queue_message_failed reason=no_active_run sessionId=session-missing gatewayHealth=live",
-    );
-  });
-
-  it("returns structured queue failures for inactive active-run states", () => {
-    setActiveEmbeddedRun("session-not-streaming", createRunHandle({ isStreaming: false }));
-    setActiveEmbeddedRun("session-compacting", createRunHandle({ isCompacting: true }));
-
-    expect(queueEmbeddedAgentMessageWithOutcome("session-not-streaming", "continue")).toEqual({
-      queued: false,
-      sessionId: "session-not-streaming",
-      reason: "not_streaming",
-      gatewayHealth: "live",
-    });
-    expect(queueEmbeddedAgentMessageWithOutcome("session-compacting", "continue")).toEqual({
-      queued: false,
-      sessionId: "session-compacting",
-      reason: "compacting",
-      gatewayHealth: "live",
-    });
-  });
-
-  it("returns runtime rejection details when async queue delivery fails", async () => {
-    setActiveEmbeddedRun("session-rejected", {
-      ...createRunHandle(),
-      queueMessage: async () => {
-        throw new Error("cannot steer a compact turn");
       },
-    });
-
-    const outcome = await queueEmbeddedAgentMessageWithOutcomeAsync("session-rejected", "continue");
-
-    expect(outcome).toEqual({
-      queued: false,
-      sessionId: "session-rejected",
-      reason: "runtime_rejected",
-      gatewayHealth: "live",
-      errorMessage: "cannot steer a compact turn",
-    });
-    expect(formatEmbeddedAgentQueueFailureSummary(outcome)).toBe(
-      "queue_message_failed reason=runtime_rejected sessionId=session-rejected gatewayHealth=live error=cannot steer a compact turn",
-    );
+    ],
+  ] as const)("does not supersede a %s owner", (state, probes) => {
+    const warn =
+      state === "throwing"
+        ? vi.spyOn(diagnosticLogger, "warn").mockImplementation(() => {})
+        : undefined;
+    const abort = vi.fn(),
+      cancel = vi.fn(),
+      beforeCancel = vi.fn();
+    const handle = { ...createRunHandle({ abort, runId: "terminal" }), ...probes, cancel };
+    activate(handle);
+    expect(supersedeReplyRunByRunId("terminal", beforeCancel)).toBe(false);
+    unused(beforeCancel, cancel, abort);
+    if (warn) {
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("lifecycle_check_failed"));
+    }
   });
 
-  it("rejects transcript-commit waits for active handles without support", async () => {
-    const queueMessage = vi.fn(async () => {});
-    setActiveEmbeddedRun("session-no-transcript-wait", {
-      ...createRunHandle(),
-      queueMessage,
+  it("publishes completion authority and fences later turns of the same session", async () => {
+    const requesterOrigin = captureRequesterOrigin({
+      sessionKey,
+      messageProvider: "telegram",
+      senderId: "completion-requester",
+    })!;
+    const first = createRunHandle({ runId: "first" });
+    const oldClaim = prepareEmbeddedAgentRunCompletionClaim(sessionId, "first");
+    let published = false;
+    void oldClaim.registered.then(() => {
+      published = true;
     });
-
-    const outcome = await queueEmbeddedAgentMessageWithOutcomeAsync(
-      "session-no-transcript-wait",
-      "continue",
-      { waitForTranscriptCommit: true },
+    await Promise.resolve();
+    expect(published).toBe(false);
+    await withGatewayToolCallerIdentity(
+      {
+        agentId: "main",
+        sessionKey,
+        embeddedRunToolAuthorityBinding: () => ({
+          source: "reply",
+          acceptsRequesterOrigin: (incoming) => hasSameRequesterOrigin(requesterOrigin, incoming),
+          project: () => "authority",
+          projectAsync: async () => "authority",
+          assertRegistrationActive: () => {},
+          assertActive: () => {},
+        }),
+      },
+      () => setActiveEmbeddedRun(sessionId, first, sessionKey),
     );
-
-    expect(outcome).toEqual({
-      queued: false,
-      sessionId: "session-no-transcript-wait",
-      reason: "transcript_commit_wait_unsupported",
-      gatewayHealth: "live",
+    await expect(oldClaim.registered).resolves.toEqual({
+      toolAuthority: expect.objectContaining({ source: "reply" }),
     });
-    expect(queueMessage).not.toHaveBeenCalled();
+    clearActiveEmbeddedRun(sessionId, first, sessionKey);
+    const intervening = createRunHandle({ runId: "intervening" });
+    setActiveEmbeddedRun(sessionId, intervening, sessionKey);
+    clearActiveEmbeddedRun(sessionId, intervening, sessionKey);
+    expect(oldClaim.claimCompletion()).toBe(false);
+    const next = createRunHandle({ runId: "next" });
+    const replacedClaim = prepareEmbeddedAgentRunCompletionClaim(sessionId, "replaced");
+    const replaced = createRunHandle({ runId: "replaced" });
+    setActiveEmbeddedRun(sessionId, replaced, sessionKey);
+    clearActiveEmbeddedRun(sessionId, replaced, sessionKey);
+    const currentClaim = prepareEmbeddedAgentRunCompletionClaim(sessionId, "next");
+    expect(replacedClaim.claimCompletion()).toBe(false);
+    setActiveEmbeddedRun(sessionId, next, sessionKey);
+    await expect(currentClaim.registered).resolves.toBeUndefined();
+    clearActiveEmbeddedRun(sessionId, next, sessionKey);
+    expect(currentClaim.claimCompletion()).toBe(true);
+    expect(currentClaim.claimCompletion()).toBe(false);
   });
+});
 
-  it("keeps reply-run fallback reachable for transcript-commit wait requests", async () => {
-    // Some callers queue through the broader reply-run operation when the
-    // embedded handle cannot prove transcript commit support directly.
-    const queueMessage = vi.fn(async () => {});
-    const operation = createReplyOperation({
-      sessionKey: "agent:main:main",
-      sessionId: "session-reply-run",
+describe("runtime liveness ownership", () => {
+  const livenessSessionId = "runtime-liveness-session";
+  const livenessSessionKey = "agent:main:runtime-liveness";
+  const runId = "runtime-liveness-run";
+  let admission: PreparedAgentRunAdmission;
+  let operation: ReplyOperation;
+  let handle: EmbeddedAgentQueueHandle;
+  let runtimeOwnsLiveness: boolean;
+  const abort = vi.fn();
+  const queueMessage = vi.fn(async () => {});
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse("2026-08-20T12:00:00Z"));
+    setDiagnosticsEnabledForProcess(true);
+    runtimeOwnsLiveness = true;
+    admission = prepareSystemAgentRunAdmission({}, runId, "main", "runtime-liveness-test");
+    const admitted = await admission.admit("embedded");
+    operation = createReplyOperation({
+      sessionId: livenessSessionId,
+      sessionKey: livenessSessionKey,
       resetTriggered: false,
     });
-    operation.attachBackend({
-      kind: "embedded",
-      cancel: vi.fn(),
-      isStreaming: () => true,
-      queueMessage,
+    abort.mockReset().mockImplementation(() => {
+      clearActiveEmbeddedRun(livenessSessionId, handle, livenessSessionKey);
+      operation.complete();
     });
+    queueMessage.mockClear();
+    const backend = {
+      ...createEmbeddedRunHandle({ runId, queueMessage, abort, guarded: true }),
+      kind: "embedded" as const,
+      ownsLiveness: () => runtimeOwnsLiveness,
+      cancel: abort,
+    };
+    handle = backend;
+    operation.attachBackend(backend);
     operation.setPhase("running");
-    const recorder = createUserTurnTranscriptRecorder({
-      input: { text: "visible group prompt", sender: { id: "user-42" } },
-      target: { transcriptPath: "/tmp/unused-session.jsonl" },
+    const caller = createAdmittedGatewayToolCallerIdentity({
+      admittedRunContext: admitted,
+      agentId: "main",
+      sessionKey: livenessSessionKey,
     });
-
-    const outcome = await queueEmbeddedAgentMessageWithOutcomeAsync(
-      "session-reply-run",
-      "completion from child",
-      { waitForTranscriptCommit: true, userTurnTranscriptRecorder: recorder },
+    if (!caller) {
+      throw new Error("liveness fixture requires an admitted Gateway caller");
+    }
+    const watchdogAttempt = operation.watchdog.attachAttempt({
+      assertCurrent: () => assertSessionControllerOperation(operation),
+    });
+    await withGatewayToolCallerIdentity(
+      {
+        ...caller,
+        watchdogAttempt,
+        embeddedRunToolAuthorityBinding: (registration) => {
+          const assertActive = () => {
+            assertSessionControllerOperation(operation);
+            if (registration.handle !== handle) {
+              throw new Error("liveness fixture handle changed");
+            }
+          };
+          return {
+            source: "reply",
+            acceptsRequesterOrigin: () => false,
+            operation,
+            watchdogAttempt,
+            project: () => undefined,
+            projectAsync: async () => undefined,
+            assertRegistrationActive: assertActive,
+            assertActive,
+          };
+        },
+      },
+      () => setActiveEmbeddedRun(livenessSessionId, handle, livenessSessionKey),
     );
+  });
 
-    expect(outcome.queued).toBe(true);
-    if (!outcome.queued) {
-      throw new Error("expected reply-run fallback to queue");
-    }
-    expect(outcome).toMatchObject({
-      queued: true,
-      sessionId: "session-reply-run",
-      target: "reply_run",
-      gatewayHealth: "live",
+  afterEach(() => {
+    resetDiagnosticStateForTest();
+    admission.close();
+    testing.resetActiveEmbeddedRuns();
+    replyRunTesting.resetSessionControllerForTest();
+    resetDiagnosticEventsForTest();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("keeps runtime waits steerable after the stale window", async () => {
+    await vi.advanceTimersByTimeAsync(RUN_STALE_TAKEOVER_MS + 1);
+
+    expect(isReplyRunEvidenceStale(operation)).toBe(false);
+    await expect(steerTestSessionTurn(livenessSessionId, "continue")).resolves.toMatchObject({
+      status: "accepted",
     });
-    expect(outcome.enqueuedAtMs).toEqual(expect.any(Number));
-    expect(outcome.deliveredAtMs).toBeUndefined();
-    expect(queueMessage).toHaveBeenCalledWith("completion from child", {
-      waitForTranscriptCommit: true,
-      userTurnTranscriptRecorder: recorder,
-    });
-  });
-
-  it("force-clears an aborted run that does not drain", async () => {
-    vi.useFakeTimers();
-    try {
-      const abortRun = vi.fn();
-      setActiveEmbeddedRun("session-stuck", createRunHandle({ abort: abortRun }), "agent:main");
-
-      const resultPromise = abortAndDrainEmbeddedAgentRun({
-        sessionId: "session-stuck",
-        sessionKey: "agent:main",
-        settleMs: 100,
-        forceClear: true,
-        reason: "test_timeout",
-      });
-      await vi.advanceTimersByTimeAsync(100);
-      const result = await resultPromise;
-
-      expect(result).toEqual({ aborted: true, drained: false, forceCleared: true });
-      expect(abortRun).toHaveBeenCalledTimes(1);
-      expect(isEmbeddedAgentRunHandleActive("session-stuck")).toBe(false);
-      expect(resolveActiveEmbeddedRunHandleSessionId("agent:main")).toBeUndefined();
-    } finally {
-      await vi.runOnlyPendingTimersAsync();
-      vi.useRealTimers();
-    }
-  });
-
-  it("clamps oversized embedded run wait timers", async () => {
-    vi.useFakeTimers();
-    try {
-      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-      const handle = createRunHandle();
-      setActiveEmbeddedRun("session-running", handle);
-
-      const waitPromise = waitForEmbeddedAgentRunEnd("session-running", MAX_TIMER_TIMEOUT_MS + 1);
-
-      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), MAX_TIMER_TIMEOUT_MS);
-      clearActiveEmbeddedRun("session-running", handle);
-      await expect(waitPromise).resolves.toBe(true);
-    } finally {
-      await vi.runOnlyPendingTimersAsync();
-      vi.useRealTimers();
-    }
-  });
-
-  it("waits for active runs to drain", async () => {
-    vi.useFakeTimers();
-    try {
-      const handle = createRunHandle();
-      setActiveEmbeddedRun("session-a", handle);
-      setTimeout(() => {
-        clearActiveEmbeddedRun("session-a", handle);
-      }, 500);
-
-      const waitPromise = waitForActiveEmbeddedRuns(1_000, { pollMs: 100 });
-      await vi.advanceTimersByTimeAsync(500);
-      const result = await waitPromise;
-
-      expect(result.drained).toBe(true);
-    } finally {
-      await vi.runOnlyPendingTimersAsync();
-      vi.useRealTimers();
-    }
-  });
-
-  it("returns drained=false when timeout elapses", async () => {
-    vi.useFakeTimers();
-    try {
-      setActiveEmbeddedRun("session-a", createRunHandle());
-
-      const waitPromise = waitForActiveEmbeddedRuns(1_000, { pollMs: 100 });
-      await vi.advanceTimersByTimeAsync(1_000);
-      const result = await waitPromise;
-      expect(result.drained).toBe(false);
-    } finally {
-      await vi.runOnlyPendingTimersAsync();
-      vi.useRealTimers();
-    }
-  });
-
-  it("clamps oversized active-run drain poll intervals", async () => {
-    vi.useFakeTimers();
-    try {
-      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-      const handle = createRunHandle();
-      setActiveEmbeddedRun("session-a", handle);
-
-      const waitPromise = waitForActiveEmbeddedRuns(undefined, {
-        pollMs: Number.MAX_SAFE_INTEGER,
-      });
-      await Promise.resolve();
-
-      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), MAX_TIMER_TIMEOUT_MS);
-      clearActiveEmbeddedRun("session-a", handle);
-      await vi.advanceTimersByTimeAsync(MAX_TIMER_TIMEOUT_MS);
-      await expect(waitPromise).resolves.toEqual({ drained: true });
-    } finally {
-      await vi.runOnlyPendingTimersAsync();
-      vi.useRealTimers();
-    }
-  });
-
-  it("shares active run state across distinct module instances", async () => {
-    const runsA = await importFreshModule<typeof import("./runs.js")>(
-      import.meta.url,
-      "./runs.js?scope=shared-a",
-    );
-    const runsB = await importFreshModule<typeof import("./runs.js")>(
-      import.meta.url,
-      "./runs.js?scope=shared-b",
-    );
-    const handle = createRunHandle();
-
-    runsA.testing.resetActiveEmbeddedRuns();
-    runsB.testing.resetActiveEmbeddedRuns();
-
-    try {
-      runsA.setActiveEmbeddedRun("session-shared", handle);
-      expect(runsB.isEmbeddedAgentRunActive("session-shared")).toBe(true);
-
-      runsB.clearActiveEmbeddedRun("session-shared", handle);
-      expect(runsA.isEmbeddedAgentRunActive("session-shared")).toBe(false);
-    } finally {
-      runsA.testing.resetActiveEmbeddedRuns();
-      runsB.testing.resetActiveEmbeddedRuns();
-    }
-  });
-
-  it("tracks actual embedded handles separately from reply-operation ownership", () => {
-    const handle = createRunHandle();
-
-    expect(isEmbeddedAgentRunHandleActive("session-a")).toBe(false);
-    expect(resolveActiveEmbeddedRunHandleSessionId("agent:main:main")).toBeUndefined();
-
-    setActiveEmbeddedRun("session-a", handle, "agent:main:main");
-
-    expect(isEmbeddedAgentRunHandleActive("session-a")).toBe(true);
-    expect(resolveActiveEmbeddedRunHandleSessionId("agent:main:main")).toBe("session-a");
-
-    clearActiveEmbeddedRun("session-a", handle, "agent:main:main");
-
-    expect(isEmbeddedAgentRunHandleActive("session-a")).toBe(false);
-    expect(resolveActiveEmbeddedRunHandleSessionId("agent:main:main")).toBeUndefined();
-  });
-
-  it("tracks timeout abandonment by session id, key, and file until a new run starts", () => {
-    // Abandonment markers must catch retries addressed by any durable identity,
-    // then clear once a new run owns the same session key/file.
-    const sessionFile = "/tmp/openclaw-abandoned-session.jsonl";
-    const handle = createRunHandle();
-
-    markEmbeddedRunAbandoned({
-      sessionId: "session-timeout",
-      sessionKey: "agent:main:main",
-      sessionFile,
-      reason: "timeout",
-    });
-
-    expect(isEmbeddedRunAbandoned({ sessionId: "session-timeout" })).toBe(true);
-    expect(isEmbeddedRunAbandoned({ sessionKey: "agent:main:main" })).toBe(true);
-    expect(isEmbeddedRunAbandoned({ sessionFile })).toBe(true);
-
-    setActiveEmbeddedRun("session-next", handle, "agent:main:main", sessionFile);
-
-    expect(isEmbeddedRunAbandoned({ sessionId: "session-timeout" })).toBe(false);
-    expect(isEmbeddedRunAbandoned({ sessionKey: "agent:main:main" })).toBe(false);
-    expect(isEmbeddedRunAbandoned({ sessionFile })).toBe(false);
-
-    markEmbeddedRunAbandoned({
-      sessionId: "session-next",
-      sessionKey: "agent:main:main",
-      reason: "timeout",
-    });
-    clearEmbeddedRunAbandonment({ sessionId: "session-next" });
-
-    expect(isEmbeddedRunAbandoned({ sessionKey: "agent:main:main" })).toBe(false);
-  });
-
-  it("ignores timeout abandonment from a stale replaced handle", () => {
-    const oldHandle = createRunHandle();
-    const newHandle = createRunHandle();
-
-    setActiveEmbeddedRun("session-replaced", oldHandle, "agent:main:main");
-    setActiveEmbeddedRun("session-replaced", newHandle, "agent:main:main");
-
-    expect(
-      markActiveEmbeddedRunAbandoned({
-        sessionId: "session-replaced",
-        handle: oldHandle,
-        sessionKey: "agent:main:main",
-        reason: "timeout",
+    expect(queueMessage).toHaveBeenCalledOnce();
+    await expect(
+      recoverStuckDiagnosticSession({
+        sessionId: livenessSessionId,
+        sessionKey: livenessSessionKey,
+        operation,
+        ageMs: RUN_STALE_TAKEOVER_MS + 1,
+        queueDepth: 1,
+        allowActiveAbort: true,
       }),
-    ).toBe(false);
-
-    expect(isEmbeddedRunAbandoned({ sessionKey: "agent:main:main" })).toBe(false);
+    ).resolves.toMatchObject({ status: "skipped", reason: "active_reply_work" });
+    expect(abort).not.toHaveBeenCalled();
   });
-
-  it("treats repeated clears for a completed run handle as idempotent", () => {
-    const debugSpy = vi.spyOn(diagnosticLogger, "debug").mockImplementation(() => undefined);
-    const handle = createRunHandle();
-
-    setActiveEmbeddedRun("session-repeat-clear", handle, "agent:main:main");
-    clearActiveEmbeddedRun("session-repeat-clear", handle, "agent:main:main");
-    clearActiveEmbeddedRun("session-repeat-clear", handle, "agent:main:main");
-
-    expect(isEmbeddedAgentRunHandleActive("session-repeat-clear")).toBe(false);
-    expect(resolveActiveEmbeddedRunHandleSessionId("agent:main:main")).toBeUndefined();
-    expect(
-      debugSpy.mock.calls.some(([message]) => message.includes("reason=handle_mismatch")),
-    ).toBe(false);
-  });
-
-  it("still logs handle mismatches when another run owns the session", () => {
-    const debugSpy = vi.spyOn(diagnosticLogger, "debug").mockImplementation(() => undefined);
-    const staleHandle = createRunHandle();
-    const activeHandle = createRunHandle();
-
-    setActiveEmbeddedRun("session-handle-replaced", activeHandle);
-    clearActiveEmbeddedRun("session-handle-replaced", staleHandle);
-
-    expect(isEmbeddedAgentRunHandleActive("session-handle-replaced")).toBe(true);
-    expect(
-      debugSpy.mock.calls.some(([message]) => message.includes("reason=handle_mismatch")),
-    ).toBe(true);
-  });
-
-  it("tracks and clears per-session transcript snapshots for active runs", () => {
-    const handle = createRunHandle();
-
-    setActiveEmbeddedRun("session-snapshot", handle);
-    updateActiveEmbeddedRunSnapshot("session-snapshot", {
-      transcriptLeafId: "assistant-1",
-      messages: [{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1 }],
-      inFlightPrompt: "keep going",
+  it("rechecks ownership after a probe replaces the handle", async () => {
+    handle.ownsLiveness = () => {
+      setActiveEmbeddedRun(
+        livenessSessionId,
+        { ...handle, ownsLiveness: undefined },
+        livenessSessionKey,
+      );
+      return true;
+    };
+    await vi.advanceTimersByTimeAsync(RUN_STALE_TAKEOVER_MS + 1);
+    await expect(steerTestSessionTurn(livenessSessionId, "continue")).resolves.toMatchObject({
+      status: "rejected",
+      reason: "no_active_run",
     });
-    expect(getActiveEmbeddedRunSnapshot("session-snapshot")).toEqual({
-      transcriptLeafId: "assistant-1",
-      messages: [{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1 }],
-      inFlightPrompt: "keep going",
-    });
+    expect(queueMessage).not.toHaveBeenCalled();
+  });
+  it("does not let a probe revive closed admission", () => {
+    handle.ownsLiveness = () => {
+      admission.close();
+      return true;
+    };
+    expect(resolveActiveEmbeddedRunRecoveryBlocker(livenessSessionId)).toBeUndefined();
+  });
+});
 
-    clearActiveEmbeddedRun("session-snapshot", handle);
-    expect(getActiveEmbeddedRunSnapshot("session-snapshot")).toBeUndefined();
+describe("native lifecycle admission and cancellation", () => {
+  const undrained = { aborted: false, drained: false, forceCleared: false };
+  const drain = (options: Omit<Parameters<typeof abortAndDrainEmbeddedAgentRun>[0], "sessionId">) =>
+    abortAndDrainEmbeddedAgentRun({ sessionId, settleMs: 100, ...options });
+  it("retires exact transcript ownership behind an alias without clearing a replacement", async () => {
+    const sessionFile = "in-memory:detached-native-file";
+    const effect = await beginSessionEffect({
+      scope: "/tmp/native-file-store",
+      identities: [sessionId],
+    });
+    const first = createEmbeddedRunHandle();
+    const second = createEmbeddedRunHandle();
+    try {
+      const firstAttachment = setDetachedEmbeddedRun(sessionId, first, undefined, sessionFile);
+      expect(firstAttachment).toBeDefined();
+      expect(getActiveNativeAttempt(sessionId)).toBeUndefined();
+      expect(resolveRunByFile(sessionFile)).toBe(sessionId);
+
+      setDetachedEmbeddedRun(sessionId, second, undefined, sessionFile);
+      expect(getEmbeddedRunAttachment(first)).toBeUndefined();
+      expect(firstAttachment?.settled).toBeUndefined();
+      clearActiveEmbeddedRun(sessionId, first);
+      expect(firstAttachment?.settled).toBe(true);
+      expect(resolveRunByFile(sessionFile)).toBe(sessionId);
+
+      clearActiveEmbeddedRun(sessionId, second);
+      expect(resolveRunByFile(sessionFile)).toBeUndefined();
+      effect.release();
+      expect(getActiveNativeAttempt(sessionId)).toBeUndefined();
+    } finally {
+      clearActiveEmbeddedRun(sessionId, first);
+      clearActiveEmbeddedRun(sessionId, second);
+      effect.release();
+    }
+  });
+  it("requires exact admission even with an ambient turn: true", () => {
+    const operation = createReplyOperation({ sessionId, sessionKey, resetTriggered: false });
+    const handle = createEmbeddedRunHandle();
+    let rejection: unknown;
+    try {
+      setDetachedEmbeddedRun(sessionId, handle, sessionKey);
+    } catch (error) {
+      rejection = error;
+    }
+    expect(rejection).toBeInstanceOf(SessionControllerAdmissionRequiredError);
+    expect(rejection).toMatchObject({ code: "SESSION_CONTROLLER_ADMISSION_REQUIRED" });
+    expect(isEmbeddedAgentRunHandleActive(sessionId)).toBe(false);
+    expect(getEmbeddedRunAttachment(handle)).toBeUndefined();
+    expect(isSessionRunActive(sessionId)).toBe(true);
+    operation.complete();
+  });
+  it("continues detached cleanup after cancellation fails (producer settles=false)", async () => {
+    vi.useFakeTimers();
+    const cleanupGate = createEnteredGate();
+    const cleanup = vi.fn(cleanupGate.wait);
+    const abort = vi.fn(() => {
+      throw new Error("detached runtime cancellation failed");
+    });
+    const handle = createEmbeddedRunHandle({ abort });
+    withSessionPlacementForcedTerminalSettlement(
+      cleanup,
+      () => {},
+      () => setDetachedEmbeddedRun(sessionId, handle),
+    );
+    let completed: Awaited<ReturnType<typeof drain>> | undefined;
+    const draining = drain({ forceClear: true }).then((result) => (completed = result));
+    try {
+      await awaitGateBeforeSettlement(
+        cleanupGate.entered,
+        draining,
+        "drain settled before entering detached cleanup",
+      );
+      expect(abort).toHaveBeenCalledOnce();
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(isEmbeddedAgentRunHandleActive(sessionId)).toBe(true);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(completed).toBeUndefined();
+      cleanupGate.release();
+      await expect(draining).resolves.toEqual(undrained);
+      expect(isEmbeddedAgentRunHandleActive(sessionId)).toBe(true);
+    } finally {
+      cleanupGate.release();
+      clearActiveEmbeddedRun(sessionId, handle);
+      await draining.catch(() => undefined);
+    }
+  });
+});
+
+describe("lifecycle generation ownership", () => {
+  function createGenerationRunHandle(
+    params: NonNullable<Parameters<typeof createEmbeddedRunHandle>[0]> & {
+      compacting?: boolean;
+    },
+  ) {
+    return {
+      ...createEmbeddedRunHandle({
+        ...params,
+        isAbortable: false,
+        isCompacting: params.compacting,
+      }),
+      kind: "embedded" as const,
+    };
+  }
+  const registerActiveEmbeddedRun = setDetachedEmbeddedRun;
+  const retireActiveEmbeddedRun = clearActiveEmbeddedRun;
+
+  function mockRun(runId: string) {
+    const abort = vi.fn();
+    const queueMessage = vi.fn(async () => {});
+    return {
+      abort,
+      queueMessage,
+      handle: createGenerationRunHandle({ runId, abort, queueMessage }),
+    };
+  }
+
+  function registerSharedRun(
+    handle: EmbeddedAgentQueueHandle,
+    kind: "stale" | "current",
+    generation?: string,
+    id = "shared-session",
+  ) {
+    return setActiveEmbeddedRun(
+      id,
+      handle,
+      `agent:main:${kind}`,
+      `/tmp/${kind}-session.jsonl`,
+      undefined,
+      undefined,
+      generation,
+    );
+  }
+
+  async function expectCurrentRun(current: ReturnType<typeof mockRun>, id: string, text: string) {
+    await expect(steerTestSessionTurn(id, text)).resolves.toMatchObject({ status: "accepted" });
+    expect(current.queueMessage).toHaveBeenCalledOnce();
+    expect(current.abort).not.toHaveBeenCalled();
+    expect(listActiveSessionRunIds()).toContain(id);
+    expect(listActiveSessionRunKeys()).toEqual(["agent:main:current"]);
+  }
+
+  it("evicts and aborts a sessionless file owner hidden by an alias-only effect", async () => {
+    const sessionFile = "in-memory:generation-detached-file";
+    const effect = await beginSessionEffect({
+      scope: "/tmp/generation-detached-store",
+      identities: [sessionId],
+    });
+    const abort = vi.fn();
+    const handle = { ...createGenerationRunHandle({ abort }), runId: undefined };
+    const attachment = registerActiveEmbeddedRun(sessionId, handle, undefined, sessionFile);
+    try {
+      expect(resolveRunByFile(sessionFile)).toBe(sessionId);
+      rotateAgentEventLifecycleGeneration();
+      expect(abort).toHaveBeenCalledExactlyOnceWith("restart");
+      expect(resolveRunByFile(sessionFile)).toBeUndefined();
+      expect(getEmbeddedRunAttachment(handle)).toBeUndefined();
+      expect(attachment?.settled).toBeUndefined();
+      retireActiveEmbeddedRun(sessionId, handle);
+      expect(attachment?.settled).toBe(true);
+    } finally {
+      retireActiveEmbeddedRun(sessionId, handle);
+      effect.release();
+    }
+  });
+  it("aborts a rootless compacting run when its gateway lifecycle rotates", () => {
+    const abort = vi.fn();
+    const handle = createGenerationRunHandle({ abort, compacting: true, runId: "rootless-run" });
+    const operation = setActiveEmbeddedRun("rootless-session", handle);
+    try {
+      rotateAgentEventLifecycleGeneration();
+      expect(abort).toHaveBeenCalledExactlyOnceWith("restart");
+      expect(listActiveSessionRunIds()).toContain("rootless-session");
+    } finally {
+      clearActiveEmbeddedRun("rootless-session", handle);
+      operation.complete();
+    }
+    expect(listActiveSessionRunIds()).not.toContain("rootless-session");
+  });
+  it("rejects prior-lifecycle registration with a replacement", async () => {
+    const generation = getAgentEventLifecycleGeneration();
+    const stale = mockRun("stale-run");
+    const staleId = "shared-session";
+    rotateAgentEventLifecycleGeneration();
+    const current = mockRun("current-run");
+    registerSharedRun(current.handle, "current", undefined, sessionId);
+    registerSharedRun(stale.handle, "stale", generation, staleId);
+    await expectCurrentRun(current, sessionId, "still live");
+    expect(stale.queueMessage).not.toHaveBeenCalled();
+    expect(stale.abort).toHaveBeenCalledWith("restart");
+    expect(listActiveSessionRunIds()).not.toContain(staleId);
+  });
+  it("preserves a replacement installed during stale abort", async () => {
+    const current = mockRun("current-run");
+    const stale = mockRun("stale-run");
+    const replace = () => {
+      clearActiveEmbeddedRun("shared-session", stale.handle, "agent:main:stale");
+      staleOperation.complete();
+      registerSharedRun(current.handle, "current");
+    };
+    stale.abort.mockImplementation(replace);
+    const staleOperation = registerSharedRun(stale.handle, "stale");
+    rotateAgentEventLifecycleGeneration();
+    clearActiveEmbeddedRun("shared-session", stale.handle, "agent:main:stale");
+    await expectCurrentRun(current, "shared-session", "current survives");
+    expect(stale.queueMessage).not.toHaveBeenCalled();
+    expect(stale.abort).toHaveBeenCalledExactlyOnceWith("restart");
+    expect(resolveRunByFile("/tmp/stale-session.jsonl")).toBeUndefined();
   });
 });

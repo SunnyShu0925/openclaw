@@ -1,61 +1,92 @@
-/**
- * Session memory hook handler
- *
- * Saves session context to memory when /new or /reset command is triggered
- * Creates a new dated memory file with a timestamp slug by default
- */
-
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { formatErrorStackWithMessage } from "@openclaw/normalization-core/error-coercion";
+import {
+  normalizeOptionalString,
+  normalizeLowercaseStringOrEmpty,
+  readNonBlankString,
+} from "@openclaw/normalization-core/string-coerce";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import {
   resolveAgentIdByWorkspacePath,
+  resolveAgentDir,
   resolveAgentWorkspaceDir,
 } from "../../../agents/agent-scope.js";
+import { resolveUserTimezone } from "../../../agents/date-time.js";
+import { resolveAgentTimeoutMs } from "../../../agents/timeout.js";
 import { resolveStateDir } from "../../../config/paths.js";
+import { resolveSessionStorePathCore } from "../../../config/sessions/paths.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
-import { root } from "../../../infra/fs-safe.js";
+import { isVitestRuntimeEnv } from "../../../infra/env.js";
+import { publishSessionMemoryNote } from "../../../infra/fs-safe-filesystem-worker.js";
 import { createSubsystemLogger } from "../../../logging/subsystem.js";
+import { runWithGatewayIndependentRootWorkContinuation } from "../../../process/gateway-work-admission.js";
 import {
+  isIncognitoSessionKey,
   parseAgentSessionKey,
-  resolveAgentIdFromSessionKey,
   toAgentStoreSessionKey,
 } from "../../../routing/session-key.js";
+import {
+  extractLeadingHttpStatus,
+  parseApiErrorPayload,
+} from "../../../shared/assistant-error-format.js";
+import { createDeferredCore } from "../../../shared/deferred.js";
+import { shortenHomePath } from "../../../utils.js";
 import { resolveHookConfig } from "../../config.js";
 import type { HookHandler } from "../../hooks.js";
-import { generateSlugViaLLM } from "../../llm-slug-generator.js";
-import { findPreviousSessionFile, getRecentSessionContentWithResetFallback } from "./transcript.js";
+import { isSessionAutoResetReason } from "../../session-auto-reset.js";
+import { captureSessionMemoryTranscript, type SessionMemoryTranscript } from "./capture.js";
 
 const log = createSubsystemLogger("hooks/session-memory");
+const slugGeneratorLog = createSubsystemLogger("llm-slug-generator");
+const PROVIDER_ERROR_PREFIX_RE =
+  /^(?:provider\s+)?(?:api|llm|model|openai|anthropic|codex|gateway)\s+(?:request\s+)?(?:error|failed|failure)\b/i;
+const PROVIDER_ERROR_DETAIL_RE =
+  /\b(?:insufficient[_ -]?quota|quota (?:exceeded|exhausted)|exceeded your current quota|payment required|insufficient credits|credit balance|insufficient[_ -]?(?:balance|funds)|rate[_ -]?limit(?:ed)?|too many requests|invalid[_ -]?api[_ -]?key|incorrect api key|authentication failed|oauth token refresh failed|missing (?:token|projectid|credentials)|google cloud credentials|re-?authenticate|unauthorized|forbidden|permission_error|billing hard limit|spend(?:ing)? limit)\b/i;
 
-function pickDateTimePart(
-  parts: Intl.DateTimeFormatPart[],
-  type: Intl.DateTimeFormatPartTypes,
-): string | undefined {
-  return parts.find((part) => part.type === type)?.value;
+function isErrorSlugPayload(payload: { text?: string; isError?: boolean } | undefined): boolean {
+  if (!payload) {
+    return false;
+  }
+  if (payload.isError === true) {
+    return true;
+  }
+  const text = payload.text?.trim();
+  if (!text) {
+    return false;
+  }
+  if (parseApiErrorPayload(text)) {
+    return true;
+  }
+  const leadingStatus = extractLeadingHttpStatus(text);
+  if (leadingStatus) {
+    if ([401, 402, 403, 429].includes(leadingStatus.code)) {
+      return true;
+    }
+    if (
+      leadingStatus.code === 400 &&
+      (parseApiErrorPayload(leadingStatus.rest) ||
+        PROVIDER_ERROR_PREFIX_RE.test(leadingStatus.rest) ||
+        PROVIDER_ERROR_DETAIL_RE.test(leadingStatus.rest))
+    ) {
+      return true;
+    }
+  }
+  return PROVIDER_ERROR_PREFIX_RE.test(text) || PROVIDER_ERROR_DETAIL_RE.test(text);
 }
 
-function resolveLocalTimeZone(): string | undefined {
-  const timeZone = process.env.TZ?.trim();
-  if (!timeZone) {
-    return undefined;
-  }
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date());
-    return timeZone;
-  } catch {
-    return undefined;
-  }
-}
-
-function formatLocalSessionTimestamp(date: Date): {
+function formatLocalSessionTimestamp(
+  date: Date,
+  timeZone: string,
+): {
   date: string;
   time: string;
   timeSlug: string;
-  timeZoneName?: string;
 } {
   const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: resolveLocalTimeZone(),
+    timeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -63,48 +94,19 @@ function formatLocalSessionTimestamp(date: Date): {
     minute: "2-digit",
     second: "2-digit",
     hourCycle: "h23",
-    timeZoneName: "short",
   }).formatToParts(date);
 
-  const year = pickDateTimePart(parts, "year") ?? String(date.getFullYear()).padStart(4, "0");
-  const month = pickDateTimePart(parts, "month") ?? String(date.getMonth() + 1).padStart(2, "0");
-  const day = pickDateTimePart(parts, "day") ?? String(date.getDate()).padStart(2, "0");
-  const hour = pickDateTimePart(parts, "hour") ?? String(date.getHours()).padStart(2, "0");
-  const minute = pickDateTimePart(parts, "minute") ?? String(date.getMinutes()).padStart(2, "0");
-  const second = pickDateTimePart(parts, "second") ?? String(date.getSeconds()).padStart(2, "0");
-  const timeZoneName = [...parts]
-    .toReversed()
-    .find((part) => part.type === "timeZoneName")
-    ?.value?.trim();
-
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+  const hour = parts.find((part) => part.type === "hour")?.value;
+  const minute = parts.find((part) => part.type === "minute")?.value;
+  const second = parts.find((part) => part.type === "second")?.value;
   return {
     date: `${year}-${month}-${day}`,
     time: `${hour}:${minute}:${second}`,
     timeSlug: `${hour}${minute}`,
-    timeZoneName,
   };
-}
-
-async function resolveAvailableMemoryFilename(params: {
-  memoryDir: string;
-  dateStr: string;
-  slug: string;
-}): Promise<string> {
-  const basename = `${params.dateStr}-${params.slug}`;
-  let suffix = 1;
-
-  while (true) {
-    const filename = suffix === 1 ? `${basename}.md` : `${basename}-${suffix}.md`;
-    try {
-      await fs.access(path.join(params.memoryDir, filename));
-      suffix += 1;
-    } catch (err) {
-      if ((err as { code?: string }).code === "ENOENT") {
-        return filename;
-      }
-      throw err;
-    }
-  }
 }
 
 function resolveDisplaySessionKey(params: {
@@ -126,26 +128,29 @@ function resolveDisplaySessionKey(params: {
   });
 }
 
-/**
- * Save session context to memory when /new or /reset command is triggered
- */
 const pendingSessionMemoryWrites = new Set<Promise<void>>();
+
+function requireSessionMemoryAgentId(event: Parameters<HookHandler>[0]): string {
+  const agentId = normalizeOptionalString(event.context?.agentId);
+  if (!agentId) {
+    throw new Error("Session memory hook contract requires context.agentId");
+  }
+  return agentId;
+}
 
 export async function flushSessionMemoryWritesForTest(): Promise<void> {
   await Promise.allSettled(pendingSessionMemoryWrites);
 }
 
-async function saveSessionMemoryNow(event: Parameters<HookHandler>[0]): Promise<void> {
+async function saveSessionMemoryNow(
+  event: Parameters<HookHandler>[0],
+  agentId: string,
+  transcript: SessionMemoryTranscript,
+): Promise<void> {
   try {
-    log.debug("Hook triggered for reset/new command", { action: event.action });
-
     const context = event.context || {};
     const cfg = context.cfg as OpenClawConfig | undefined;
-    const contextWorkspaceDir =
-      typeof context.workspaceDir === "string" && context.workspaceDir.trim().length > 0
-        ? context.workspaceDir
-        : undefined;
-    const agentId = resolveAgentIdFromSessionKey(event.sessionKey);
+    const contextWorkspaceDir = readNonBlankString(context.workspaceDir);
     const workspaceDir =
       contextWorkspaceDir ||
       (cfg
@@ -159,130 +164,151 @@ async function saveSessionMemoryNow(event: Parameters<HookHandler>[0]): Promise<
     const memoryDir = path.join(workspaceDir, "memory");
     await fs.mkdir(memoryDir, { recursive: true });
 
-    // Use the user's local timezone for memory artifact names and headings.
     const now = new Date(event.timestamp);
-    const localTimestamp = formatLocalSessionTimestamp(now);
+    const userTimezone = resolveUserTimezone(cfg?.agents?.defaults?.userTimezone ?? process.env.TZ);
+    const localTimestamp = formatLocalSessionTimestamp(now, userTimezone);
     const dateStr = localTimestamp.date;
 
-    // Generate descriptive slug from session when explicitly enabled
-    // Prefer previousSessionEntry (old session before /new) over current (which may be empty)
-    const sessionEntry = (context.previousSessionEntry || context.sessionEntry || {}) as Record<
-      string,
-      unknown
-    >;
-    const currentSessionId = sessionEntry.sessionId as string;
-    let currentSessionFile = (sessionEntry.sessionFile as string) || undefined;
+    const sessionEntry = (
+      event.type === "command"
+        ? context.previousSessionEntry || context.sessionEntry || {}
+        : context.sessionEntry || {}
+    ) as Record<string, unknown>;
+    const currentSessionId = normalizeOptionalString(sessionEntry.sessionId);
 
-    // If sessionFile is empty or looks like a new/reset file, try to find the previous session file.
-    if (!currentSessionFile || currentSessionFile.includes(".reset.")) {
-      const sessionsDirs = new Set<string>();
-      if (currentSessionFile) {
-        sessionsDirs.add(path.dirname(currentSessionFile));
-      }
-      sessionsDirs.add(path.join(workspaceDir, "sessions"));
-
-      for (const sessionsDir of sessionsDirs) {
-        const recoveredSessionFile = await findPreviousSessionFile({
-          sessionsDir,
-          currentSessionFile,
-          sessionId: currentSessionId,
-        });
-        if (!recoveredSessionFile) {
-          continue;
-        }
-        currentSessionFile = recoveredSessionFile;
-        log.debug("Found previous session file", { file: currentSessionFile });
-        break;
-      }
-    }
-
-    log.debug("Session context resolved", {
-      sessionId: currentSessionId,
-      sessionFile: currentSessionFile,
-      hasCfg: Boolean(cfg),
-    });
-
-    const sessionFile = currentSessionFile || undefined;
-
-    // Read message count from hook config (default: 15)
     const hookConfig = resolveHookConfig(cfg, "session-memory");
-    const messageCount =
-      typeof hookConfig?.messages === "number" && hookConfig.messages > 0
-        ? hookConfig.messages
-        : 15;
-
     let slug: string | null = null;
-    let sessionContent: string | null = null;
-
-    if (sessionFile) {
-      // Get recent conversation content, with fallback to rotated reset transcript.
-      sessionContent = await getRecentSessionContentWithResetFallback(sessionFile, messageCount);
-      log.debug("Session content loaded", {
-        length: sessionContent?.length ?? 0,
-        messageCount,
+    if (transcript.status === "unavailable") {
+      log.warn("Session transcript unavailable for memory capture", {
+        sessionKey: event.sessionKey,
+        error: transcript.reason,
       });
-
-      // Avoid calling the model provider in unit tests; keep hooks fast and deterministic.
-      const isTestEnv =
-        process.env.OPENCLAW_TEST_FAST === "1" ||
-        process.env.VITEST === "true" ||
-        process.env.VITEST === "1" ||
-        process.env.NODE_ENV === "test";
+    }
+    if (currentSessionId) {
+      const isTestEnv = isVitestRuntimeEnv();
       const allowLlmSlug = !isTestEnv && hookConfig?.llmSlug === true;
 
-      if (sessionContent && cfg && allowLlmSlug) {
-        log.debug("Calling generateSlugViaLLM...");
-        // Use LLM to generate a descriptive slug
-        slug = await generateSlugViaLLM({ sessionContent, cfg });
-        log.debug("Generated slug", { slug });
+      if (transcript.status === "available" && transcript.content && cfg && allowLlmSlug) {
+        try {
+          const helperWorkspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
+          const agentDir = resolveAgentDir(cfg, agentId);
+          const sessionId = `slug-generator-${randomUUID()}`;
+          const sessionKey = `agent:${agentId}:helper:incognito-${sessionId}`;
+          const prompt = `Based on this conversation, generate a short 1-2 word filename slug (lowercase, hyphen-separated, no file extension).
+
+Conversation summary:
+${truncateUtf16Safe(transcript.content, 2000)}
+
+Reply with ONLY the slug, nothing else. Examples: "vendor-pitch", "api-design", "bug-fix"`;
+          const timeoutMs =
+            cfg.agents?.defaults?.timeoutSeconds === undefined
+              ? 15_000
+              : resolveAgentTimeoutMs({ cfg });
+          const runId = `slug-gen-${Date.now()}`;
+          const [
+            { prepareSystemAgentRunAdmission },
+            { runEmbeddedAgent },
+            { SessionManager },
+            { createScheduledGatewayRunner },
+            { getPluginRuntimeGatewayRequestScope },
+          ] = await Promise.all([
+            import("../../../agents/admitted-run-context.js"),
+            import("../../../agents/embedded-agent.js"),
+            import("../../../agents/sessions/session-manager.js"),
+            import("../../../gateway/scheduled-run-gateway-context.js"),
+            import("../../../plugins/runtime/gateway-request-scope.js"),
+          ]);
+          const runScheduled = createScheduledGatewayRunner(
+            getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext,
+          );
+          const preparedRunAdmission = prepareSystemAgentRunAdmission(
+            cfg,
+            runId,
+            agentId,
+            "hooks.slug-generator",
+          );
+          try {
+            const result = await runScheduled(() =>
+              runEmbeddedAgent({
+                preparedRunAdmission,
+                sessionId,
+                sessionKey,
+                sessionManager: SessionManager.inMemory(helperWorkspaceDir),
+                agentId,
+                workspaceDir: helperWorkspaceDir,
+                agentDir,
+                config: cfg,
+                prompt,
+                model: typeof hookConfig?.model === "string" ? hookConfig.model : undefined,
+                timeoutMs,
+                runId,
+                disableTools: true,
+                toolsAllow: [],
+                disableTrajectory: true,
+                cleanupBundleMcpOnRunEnd: true,
+                authProfileFailurePolicy: "local",
+              }),
+            );
+            const payload = result.payloads?.[0];
+            const text = payload?.text;
+            if (text && !isErrorSlugPayload(payload)) {
+              slug =
+                normalizeLowercaseStringOrEmpty(text)
+                  .replace(/[^a-z0-9-]/g, "-")
+                  .replace(/-+/g, "-")
+                  .replace(/^-+|-+$/g, "")
+                  .slice(0, 30)
+                  .replace(/^-+|-+$/g, "") || null;
+            }
+          } finally {
+            preparedRunAdmission.close();
+          }
+        } catch (err) {
+          const message = err instanceof Error ? formatErrorStackWithMessage(err) : String(err);
+          slugGeneratorLog.error(`Failed to generate slug: ${message}`);
+        }
       }
     }
 
-    // If no slug, use timestamp
     if (!slug) {
       slug = localTimestamp.timeSlug;
-      log.debug("Using fallback timestamp slug", { slug });
     }
 
-    // Create filename with date and slug
-    const filename = await resolveAvailableMemoryFilename({ memoryDir, dateStr, slug });
-    const memoryFilePath = path.join(memoryDir, filename);
-    log.debug("Memory file path resolved", {
-      filename,
-      path: memoryFilePath.replace(os.homedir(), "~"),
-    });
-
     const timeStr = localTimestamp.time;
-    const timeZoneSuffix = localTimestamp.timeZoneName ? ` ${localTimestamp.timeZoneName}` : "";
 
-    // Extract context details
     const sessionId = (sessionEntry.sessionId as string) || "unknown";
-    const source = (context.commandSource as string) || "unknown";
+    const boundaryDetail =
+      event.type === "session"
+        ? `- **Reason**: ${(context.reason as string) || "unknown"}`
+        : `- **Source**: ${(context.commandSource as string) || "unknown"}`;
 
-    // Build Markdown entry
     const entryParts = [
-      `# Session: ${dateStr} ${timeStr}${timeZoneSuffix}`,
+      `# Session: ${dateStr} ${timeStr} ${userTimezone}`,
       "",
       `- **Session Key**: ${displaySessionKey}`,
       `- **Session ID**: ${sessionId}`,
-      `- **Source**: ${source}`,
+      boundaryDetail,
       "",
     ];
 
-    // Include conversation content if available
-    if (sessionContent) {
-      entryParts.push("## Conversation Summary", "", sessionContent, "");
+    if (transcript.status === "available" && transcript.content) {
+      entryParts.push("## Conversation Summary", "", transcript.content, "");
+    } else if (transcript.status === "unavailable") {
+      entryParts.push(
+        "## Conversation Summary",
+        "",
+        `> Transcript content was unavailable: ${JSON.stringify(transcript.reason)}`,
+        "",
+      );
     }
 
-    const entry = entryParts.join("\n");
+    const memoryFilePath = await publishSessionMemoryNote({
+      memoryDir,
+      basename: `${dateStr}-${slug}`,
+      content: entryParts.join("\n"),
+    });
 
-    // Write under memory root with alias-safe file validation.
-    const memoryRoot = await root(memoryDir);
-    await memoryRoot.write(filename, entry, { encoding: "utf-8" });
-    log.debug("Memory file written successfully");
-
-    // Log completion (but don't send user-visible confirmation - it's internal housekeeping)
-    const relPath = memoryFilePath.replace(os.homedir(), "~");
+    const relPath = shortenHomePath(memoryFilePath);
     log.info(`Session context saved to ${relPath}`);
   } catch (err) {
     if (err instanceof Error) {
@@ -297,19 +323,62 @@ async function saveSessionMemoryNow(event: Parameters<HookHandler>[0]): Promise<
   }
 }
 
-const saveSessionToMemory: HookHandler = (event) => {
-  // Only trigger on reset/new commands. This is silent housekeeping, so keep it
-  // off the command reply path.
+const saveSessionToMemory: HookHandler = async (event) => {
   const isResetCommand = event.action === "new" || event.action === "reset";
-  if (event.type !== "command" || !isResetCommand) {
-    return;
+  const isAutoReset =
+    event.type === "session" &&
+    event.action === "auto-reset" &&
+    isSessionAutoResetReason(event.context.reason);
+  if ((event.type !== "command" || !isResetCommand) && !isAutoReset) {
+    return undefined;
   }
-
-  const writePromise = saveSessionMemoryNow(event);
+  const context = event.context;
+  const sessionEntry = (
+    event.type === "command"
+      ? (context.previousSessionEntry ?? context.sessionEntry)
+      : context.sessionEntry
+  ) as { sessionId?: string; incognito?: boolean } | undefined;
+  if (isIncognitoSessionKey(event.sessionKey) || sessionEntry?.incognito === true) {
+    return undefined;
+  }
+  const agentId = requireSessionMemoryAgentId(event);
+  const cfg = context.cfg as OpenClawConfig | undefined;
+  const captureComplete = createDeferredCore();
+  const captureAndSave = async () => {
+    const transcript =
+      (context.previousSessionMemory as SessionMemoryTranscript | undefined) ??
+      (sessionEntry?.sessionId
+        ? await captureSessionMemoryTranscript(
+            {
+              agentId,
+              sessionId: sessionEntry.sessionId,
+              sessionKey: event.sessionKey,
+              storePath:
+                normalizeOptionalString(context.storePath) ??
+                resolveSessionStorePathCore(cfg?.session?.store, { agentId }),
+            },
+            cfg,
+          )
+        : ({ status: "available", content: null, originClass: "agent" } as const));
+    captureComplete.resolve();
+    await saveSessionMemoryNow(event, agentId, transcript);
+  };
+  const writePromise = isAutoReset
+    ? captureAndSave()
+    : runWithGatewayIndependentRootWorkContinuation(captureAndSave, "hooks:session-memory");
   pendingSessionMemoryWrites.add(writePromise);
-  void writePromise.finally(() => {
-    pendingSessionMemoryWrites.delete(writePromise);
-  });
+  void writePromise.then(
+    () => pendingSessionMemoryWrites.delete(writePromise),
+    (error: unknown) => {
+      pendingSessionMemoryWrites.delete(writePromise);
+      captureComplete.reject(error);
+    },
+  );
+  await captureComplete.promise;
+  if (isAutoReset) {
+    return writePromise;
+  }
+  return undefined;
 };
 
 export default saveSessionToMemory;

@@ -1,35 +1,26 @@
-// Applies plugin middleware to agent tool results at runtime boundaries.
 import type {
-  AgentToolResultMiddleware,
   AgentToolResultMiddlewareOptions,
   AgentToolResultMiddlewareRuntime,
+  AgentToolResultMiddlewareScope,
 } from "./agent-tool-result-middleware-types.js";
-import { getActivePluginRegistry } from "./runtime.js";
+import type { PluginAgentToolResultMiddlewareRegistration } from "./registry-types.js";
+import { getPluginRegistryForContext } from "./runtime/gateway-request-scope.js";
+import { pluginToolMatcherCoversTool } from "./tool-hook-matcher.js";
 
-export const AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIMES = [
+const AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIMES = [
   "openclaw",
   "codex",
+  "agentsapi",
 ] as const satisfies AgentToolResultMiddlewareRuntime[];
 
 const AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIME_SET = new Set<string>(
   AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIMES,
 );
 
-const LEGACY_AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIMES = {
-  "codex-app-server": "codex",
-} as const satisfies Record<string, AgentToolResultMiddlewareRuntime>;
-
 function normalizeAgentToolResultMiddlewareRuntime(
   runtime: string,
 ): AgentToolResultMiddlewareRuntime | undefined {
   const normalized = runtime.trim().toLowerCase();
-  const legacyRuntime =
-    LEGACY_AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIMES[
-      normalized as keyof typeof LEGACY_AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIMES
-    ];
-  if (legacyRuntime) {
-    return legacyRuntime;
-  }
   return AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIME_SET.has(normalized)
     ? (normalized as AgentToolResultMiddlewareRuntime)
     : undefined;
@@ -37,28 +28,10 @@ function normalizeAgentToolResultMiddlewareRuntime(
 
 export function normalizeAgentToolResultMiddlewareRuntimes(
   options?: AgentToolResultMiddlewareOptions,
+  declaredRuntimes?: readonly string[],
 ): AgentToolResultMiddlewareRuntime[] {
-  const requested = options?.runtimes ?? options?.harnesses;
-  if (!requested) {
-    return [...AGENT_TOOL_RESULT_MIDDLEWARE_RUNTIMES];
-  }
-  const normalized: AgentToolResultMiddlewareRuntime[] = [];
-  for (const runtime of requested) {
-    const value = normalizeAgentToolResultMiddlewareRuntime(runtime);
-    if (!value) {
-      continue;
-    }
-    if (!normalized.includes(value)) {
-      normalized.push(value);
-    }
-  }
-  return normalized;
+  return normalizeAgentToolResultMiddlewareRuntimeIds(options?.runtimes ?? declaredRuntimes);
 }
-
-/** @deprecated Use normalizeAgentToolResultMiddlewareRuntimes. */
-export const normalizeAgentToolResultMiddlewareHarnesses =
-  normalizeAgentToolResultMiddlewareRuntimes;
-
 export function normalizeAgentToolResultMiddlewareRuntimeIds(
   runtimes: readonly string[] | undefined,
 ): AgentToolResultMiddlewareRuntime[] {
@@ -72,12 +45,61 @@ export function normalizeAgentToolResultMiddlewareRuntimeIds(
   return normalized;
 }
 
-export function listAgentToolResultMiddlewares(
-  runtime: AgentToolResultMiddlewareRuntime,
-): AgentToolResultMiddleware[] {
+function sameMiddlewareScope(
+  left: AgentToolResultMiddlewareScope,
+  right: AgentToolResultMiddlewareScope,
+): boolean {
   return (
-    getActivePluginRegistry()
-      ?.agentToolResultMiddlewares?.filter((entry) => entry.runtimes.includes(runtime))
-      .map((entry) => entry.handler) ?? []
+    left.runtimes.length === right.runtimes.length &&
+    left.runtimes.every((runtime) => right.runtimes.includes(runtime)) &&
+    (left.matcher ?? []).length === (right.matcher ?? []).length &&
+    (left.matcher ?? []).every((toolName) => right.matcher?.includes(toolName))
+  );
+}
+
+function readAgentToolResultMiddlewareScopes(
+  registration: PluginAgentToolResultMiddlewareRegistration,
+): AgentToolResultMiddlewareScope[] {
+  return registration.scopes?.length ? registration.scopes : [{ runtimes: registration.runtimes }];
+}
+
+export function appendAgentToolResultMiddlewareScope(
+  registration: PluginAgentToolResultMiddlewareRegistration,
+  scope: AgentToolResultMiddlewareScope,
+): void {
+  const scopes = readAgentToolResultMiddlewareScopes(registration);
+  if (!scopes.some((existing) => sameMiddlewareScope(existing, scope))) {
+    registration.scopes = [...scopes, scope];
+  } else if (!registration.scopes) {
+    registration.scopes = scopes;
+  }
+  registration.runtimes = [
+    ...new Set(
+      readAgentToolResultMiddlewareScopes(registration).flatMap((entry) => entry.runtimes),
+    ),
+  ];
+}
+
+export function agentToolResultMiddlewareRegistrationCoversTool(
+  registration: PluginAgentToolResultMiddlewareRegistration,
+  runtime: AgentToolResultMiddlewareRuntime,
+  toolName: string,
+): boolean {
+  return readAgentToolResultMiddlewareScopes(registration).some(
+    (scope) =>
+      scope.runtimes.includes(runtime) && pluginToolMatcherCoversTool(scope.matcher, toolName),
+  );
+}
+
+export function listAgentToolResultMiddlewareRegistrations(
+  runtime: AgentToolResultMiddlewareRuntime,
+  toolName?: string,
+): PluginAgentToolResultMiddlewareRegistration[] {
+  return (
+    getPluginRegistryForContext()?.agentToolResultMiddlewares?.filter((entry) =>
+      toolName === undefined
+        ? entry.runtimes.includes(runtime)
+        : agentToolResultMiddlewareRegistrationCoversTool(entry, runtime, toolName),
+    ) ?? []
   );
 }

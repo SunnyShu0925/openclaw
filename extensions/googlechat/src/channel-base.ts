@@ -1,4 +1,3 @@
-// Googlechat plugin module implements channel base behavior.
 import { describeAccountSnapshot } from "openclaw/plugin-sdk/account-helpers";
 import { formatNormalizedAllowFromEntries } from "openclaw/plugin-sdk/allow-from";
 import {
@@ -9,30 +8,18 @@ import type { ChannelPlugin } from "openclaw/plugin-sdk/channel-core";
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   type GoogleChatConfigAccessorAccount,
+  inspectGoogleChatAccount,
+  isGoogleChatAccountConfigured,
   listGoogleChatAccountIds,
   resolveDefaultGoogleChatAccountId,
   resolveGoogleChatConfigAccessorAccount,
   resolveGoogleChatAccount,
   type ResolvedGoogleChatAccount,
 } from "./accounts.js";
-import { googlechatSetupAdapter } from "./setup-core.js";
+import { googlechatSetupContract } from "./setup-core.js";
 import { googlechatSetupWizard } from "./setup-surface.js";
 
 export const GOOGLECHAT_CHANNEL_ID = "googlechat" as const;
-
-export const googlechatMeta = {
-  id: GOOGLECHAT_CHANNEL_ID,
-  label: "Google Chat",
-  selectionLabel: "Google Chat (Chat API)",
-  docsPath: "/channels/googlechat",
-  docsLabel: "googlechat",
-  blurb: "Google Workspace Chat app with HTTP webhook.",
-  aliases: ["gchat", "google-chat"],
-  order: 55,
-  detailLabel: "Google Chat",
-  systemImage: "message.badge",
-  markdownCapable: true,
-};
 
 export const formatGoogleChatAllowFromEntry = (entry: string) =>
   normalizeLowercaseStringOrEmpty(
@@ -62,7 +49,7 @@ const googleChatConfigAdapter = createScopedChannelConfigAdapter<
     "botUser",
     "name",
   ],
-  resolveAllowFrom: (account) => account.config.dm?.allowFrom,
+  resolveAllowFrom: (account) => account.config.allowFrom,
   formatAllowFrom: (allowFrom) =>
     formatNormalizedAllowFromEntries({
       allowFrom,
@@ -71,53 +58,46 @@ const googleChatConfigAdapter = createScopedChannelConfigAdapter<
   resolveDefaultTo: (account) => account.config.defaultTo,
 });
 
-type GoogleChatPluginBase = Pick<
-  ChannelPlugin<ResolvedGoogleChatAccount>,
-  | "id"
-  | "meta"
-  | "setup"
-  | "setupWizard"
-  | "capabilities"
-  | "streaming"
-  | "reload"
-  | "configSchema"
-  | "config"
->;
-
-export function createGoogleChatPluginBase(
-  params: {
-    configSchema?: ChannelPlugin<ResolvedGoogleChatAccount>["configSchema"];
-  } = {},
-): GoogleChatPluginBase {
-  return {
+export const googlechatSetupPlugin: ChannelPlugin<ResolvedGoogleChatAccount> = {
+  id: GOOGLECHAT_CHANNEL_ID,
+  meta: {
     id: GOOGLECHAT_CHANNEL_ID,
-    meta: { ...googlechatMeta },
-    setup: googlechatSetupAdapter,
-    setupWizard: googlechatSetupWizard,
-    capabilities: {
-      chatTypes: ["direct", "group", "thread"],
-      reactions: true,
-      threads: true,
-      media: true,
-      nativeCommands: false,
-      blockStreaming: true,
-    },
-    streaming: {
-      blockStreamingCoalesceDefaults: { minChars: 1500, idleMs: 1000 },
-    },
-    reload: { configPrefixes: ["channels.googlechat"] },
-    ...(params.configSchema ? { configSchema: params.configSchema } : {}),
-    config: {
-      ...googleChatConfigAdapter,
-      isConfigured: (account) => account.credentialSource !== "none",
-      describeAccount: (account) =>
-        describeAccountSnapshot({
-          account,
-          configured: account.credentialSource !== "none",
-          extra: {
-            credentialSource: account.credentialSource,
-          },
-        }),
-    },
-  };
-}
+    label: "Google Chat",
+    selectionLabel: "Google Chat (Chat API)",
+    docsPath: "/channels/googlechat",
+    docsLabel: "googlechat",
+    blurb: "Google Workspace Chat app with HTTP webhook.",
+    aliases: ["gchat", "google-chat"],
+    order: 55,
+    detailLabel: "Google Chat",
+    systemImage: "message.badge",
+    markdownCapable: true,
+  },
+  setupContract: googlechatSetupContract,
+  setupWizard: googlechatSetupWizard,
+  capabilities: {
+    chatTypes: ["direct", "group", "thread"],
+    threads: true,
+    media: true,
+    nativeCommands: false,
+    blockStreaming: true,
+  },
+  streaming: {
+    blockStreamingCoalesceDefaults: { minChars: 1500, idleMs: 1000 },
+  },
+  reload: { configPrefixes: ["channels.googlechat"] },
+  config: {
+    ...googleChatConfigAdapter,
+    inspectAccount: adaptScopedAccountAccessor(inspectGoogleChatAccount),
+    isConfigured: isGoogleChatAccountConfigured,
+    describeAccount: (account) =>
+      describeAccountSnapshot({
+        account,
+        configured: isGoogleChatAccountConfigured(account),
+        extra: {
+          credentialSource: account.credentialSource,
+          tokenStatus: account.tokenStatus,
+        },
+      }),
+  },
+};

@@ -1,45 +1,40 @@
-/**
- * Sandbox explanation command.
- *
- * It resolves the effective sandbox/tool/elevated policy for an agent session
- * and prints either JSON or a human-readable fix-it report.
- */
 import {
   normalizeOptionalString,
   normalizeOptionalLowercaseString,
   normalizeStringifiedEntries,
 } from "@openclaw/normalization-core/string-coerce";
 import { formatDocsLink } from "../../packages/terminal-core/src/links.js";
+import { terminalText } from "../../packages/terminal-core/src/safe-text.js";
 import { colorize, isRich, theme } from "../../packages/terminal-core/src/theme.js";
 import {
   resolveAgentConfig,
+  resolveConfiguredAgentId,
+  resolveSessionAgentId,
   resolveAgentWorkspaceDir,
-  resolveDefaultAgentId,
 } from "../agents/agent-scope.js";
-import { resolveSandboxConfigForAgent } from "../agents/sandbox.js";
 import { getSandboxBackendWorkdirResolver } from "../agents/sandbox/backend.js";
+import { resolveSandboxConfigForAgent } from "../agents/sandbox/config.js";
 import { buildSandboxFsMounts } from "../agents/sandbox/fs-paths.js";
 import { resolveSandboxRuntimeStatus } from "../agents/sandbox/runtime-status.js";
 import { resolveSandboxWorkspaceLayoutPaths } from "../agents/sandbox/shared.js";
 import { resolveSandboxToolPolicyForAgent } from "../agents/sandbox/tool-policy.js";
-import { resolveIngressWorkspaceOverrideForSpawnedRun } from "../agents/spawned-context.js";
-import { normalizeAnyChannelId } from "../channels/registry.js";
-import { getRuntimeConfig } from "../config/config.js";
-import {
-  resolveAgentMainSessionKey,
-  resolveStorePath,
-  type SessionEntry,
-} from "../config/sessions.js";
-import { loadSessionEntry } from "../config/sessions/session-accessor.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { iterateSandboxBindRefusals } from "../agents/sandbox/validate-sandbox-security.js";
+import { resolveIngressWorkspaceOverrideForSessionRun } from "../agents/spawned-context.js";
+import { normalizeAnyChannelId, normalizeChatChannelId } from "../channels/registry.js";
+import { formatCliCommand } from "../cli/command-format.js";
+import { throwExpectedCliError } from "../cli/expected-cli-error.js";
+import { captureRuntimeConfigAsyncReader } from "../config/config.js";
+import { resolveAgentMainSessionKey, resolveSessionStorePathCore } from "../config/sessions.js";
+import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
 import {
   buildAgentMainSessionKey,
-  normalizeAgentId,
+  normalizeAgentIdStrict,
   normalizeMainKey,
   parseAgentSessionKey,
-  resolveAgentIdFromSessionKey,
+  toAgentStoreSessionKey,
 } from "../routing/session-key.js";
 import { type RuntimeEnv, writeRuntimeJson } from "../runtime.js";
+import { sessionDeliveryChannel } from "../utils/delivery-context.read.js";
 import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel.js";
 
 type SandboxExplainOptions = {
@@ -48,166 +43,97 @@ type SandboxExplainOptions = {
   json: boolean;
 };
 
-const SANDBOX_DOCS_URL = "https://docs.openclaw.ai/sandbox";
+const SANDBOX_DOCS_URL = "https://docs.openclaw.ai/cli/sandbox";
 
-function normalizeExplainSessionKey(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  session?: string;
-}): string {
-  const raw = (params.session ?? "").trim();
-  if (!raw) {
-    return resolveAgentMainSessionKey({
-      cfg: params.cfg,
-      agentId: params.agentId,
-    });
-  }
-  if (raw.includes(":")) {
-    // Fully-qualified session keys are already scoped; only short names need
-    // agent/main-key expansion.
-    return raw;
-  }
-  if (raw === "global") {
-    return "global";
-  }
-  return buildAgentMainSessionKey({
-    agentId: params.agentId,
-    mainKey: normalizeMainKey(raw),
-  });
-}
+const resolveExplainChannelId = (candidate?: string | null): string | undefined =>
+  normalizeAnyChannelId(candidate) ?? normalizeChatChannelId(candidate) ?? undefined;
 
-function inferProviderFromSessionKey(params: {
-  cfg: OpenClawConfig;
-  sessionKey: string;
-}): string | undefined {
-  const parsed = parseAgentSessionKey(params.sessionKey);
-  if (!parsed) {
-    return undefined;
-  }
-  const rest = parsed.rest.trim();
-  if (!rest) {
-    return undefined;
-  }
-  const parts = rest.split(":").filter(Boolean);
-  if (parts.length === 0) {
-    return undefined;
-  }
-  const configuredMainKey = normalizeMainKey(params.cfg.session?.mainKey);
-  if (parts[0] === configuredMainKey) {
-    return undefined;
-  }
-  // Legacy session keys embedded provider/channel in the first segment after
-  // agent id; use that as a fallback when the session store lacks channel data.
-  const candidate = normalizeOptionalLowercaseString(parts[0]);
-  if (!candidate) {
-    return undefined;
-  }
-  if (candidate === INTERNAL_MESSAGE_CHANNEL) {
-    return INTERNAL_MESSAGE_CHANNEL;
-  }
-  return normalizeAnyChannelId(candidate) ?? undefined;
-}
-
-function resolveActiveChannel(params: {
-  cfg: OpenClawConfig;
-  entry?: SessionEntry;
-  sessionKey: string;
-}): string | undefined {
-  const legacyEntry = params.entry as
-    | (SessionEntry & { lastProvider?: string; provider?: string })
-    | undefined;
-  const candidate = (
-    params.entry?.lastChannel ??
-    params.entry?.channel ??
-    // Legacy keys (pre-rename).
-    legacyEntry?.lastProvider ??
-    legacyEntry?.provider ??
-    ""
-  ).trim();
-  const normalizedCandidate = normalizeOptionalLowercaseString(candidate);
-  if (!normalizedCandidate) {
-    // Empty session-store channel fields can still be recovered from legacy key
-    // shapes, which keeps explain useful for old persisted sessions.
-    return inferProviderFromSessionKey({
-      cfg: params.cfg,
-      sessionKey: params.sessionKey,
-    });
-  }
-  if (normalizedCandidate === INTERNAL_MESSAGE_CHANNEL) {
-    return INTERNAL_MESSAGE_CHANNEL;
-  }
-  const normalized = normalizeAnyChannelId(normalizedCandidate);
-  if (normalized) {
-    return normalized;
-  }
-  return inferProviderFromSessionKey({
-    cfg: params.cfg,
-    sessionKey: params.sessionKey,
-  });
-}
-
-/** Prints the effective sandbox policy for a session or agent. */
 export async function sandboxExplainCommand(
   opts: SandboxExplainOptions,
   runtime: RuntimeEnv,
 ): Promise<void> {
-  const cfg = getRuntimeConfig();
+  const cfg = await captureRuntimeConfigAsyncReader()();
 
-  const defaultAgentId = resolveDefaultAgentId(cfg);
   const requestedSession = opts.session?.trim();
-  const requestedAgentId = opts.agent?.trim() ? normalizeAgentId(opts.agent) : undefined;
-  const sessionAgentId = requestedSession
-    ? requestedSession === "global"
-      ? defaultAgentId
-      : requestedSession.includes(":")
-        ? normalizeAgentId(resolveAgentIdFromSessionKey(requestedSession))
-        : undefined
-    : undefined;
-  if (requestedAgentId && sessionAgentId && requestedAgentId !== sessionAgentId) {
-    throw new Error(
-      `Sandbox explain agent "${requestedAgentId}" does not match session agent "${sessionAgentId}".`,
-    );
+  const requestedAgent = opts.agent?.trim();
+  if (opts.agent !== undefined && !requestedAgent) {
+    throwExpectedCliError("--agent must not be blank");
   }
-  const resolvedAgentId = sessionAgentId ?? requestedAgentId ?? defaultAgentId;
-
-  const sessionKey = normalizeExplainSessionKey({
-    cfg,
-    agentId: resolvedAgentId,
-    session: opts.session,
+  let requestedAgentId: string | undefined;
+  if (requestedAgent) {
+    const normalized = normalizeAgentIdStrict(requestedAgent);
+    if (!normalized.ok) {
+      throwExpectedCliError(
+        `Invalid --agent id. Run ${formatCliCommand("openclaw agents list")} to see configured agents.`,
+      );
+    }
+    requestedAgentId = resolveConfiguredAgentId(cfg, normalized.value);
+  }
+  const resolvedAgentId = resolveSessionAgentId({
+    sessionKey: requestedSession,
+    config: cfg,
+    agentId: requestedAgentId,
   });
 
-  const sandboxCfg = resolveSandboxConfigForAgent(cfg, resolvedAgentId);
-  const toolPolicy = resolveSandboxToolPolicyForAgent(cfg, resolvedAgentId);
-  const sandboxRuntime = resolveSandboxRuntimeStatus({
-    cfg,
-    sessionKey,
-  });
-  const mainSessionKey = sandboxRuntime.mainSessionKey;
-  const sessionIsSandboxed = sandboxRuntime.sandboxed;
-  const storePath = resolveStorePath(cfg.session?.store, {
+  const sessionKey = !requestedSession
+    ? resolveAgentMainSessionKey({ cfg, agentId: resolvedAgentId })
+    : requestedSession === "global"
+      ? requestedSession
+      : toAgentStoreSessionKey({
+          agentId: resolvedAgentId,
+          requestKey: requestedSession,
+          mainKey: cfg.session?.mainKey,
+        });
+
+  const storePath = resolveSessionStorePathCore(cfg.session?.store, {
     agentId: resolvedAgentId,
   });
-  const sessionEntry = loadSessionEntry({
+  const sessionEntry = await readSessionEntryReadOnlyInWorker({
     agentId: resolvedAgentId,
     sessionKey,
     storePath,
   });
 
+  const toolPolicy = resolveSandboxToolPolicyForAgent(cfg, resolvedAgentId);
+  const sandboxRuntime = resolveSandboxRuntimeStatus({
+    cfg,
+    sessionKey,
+    agentId: resolvedAgentId,
+    classificationAgentId: resolvedAgentId,
+    preparedSessionEntry: sessionEntry ?? null,
+  });
+  const configuredSandbox = resolveSandboxConfigForAgent(cfg, resolvedAgentId);
+  const sandboxCfg = sandboxRuntime.sandboxRequired
+    ? {
+        ...configuredSandbox,
+        scope: "agent" as const,
+        workspaceAccess: sandboxRuntime.workspaceAccess,
+      }
+    : configuredSandbox;
+  const mainSessionKey = sandboxRuntime.mainSessionKey;
+  const sessionIsSandboxed = sandboxRuntime.sandboxed;
+
   const agentConfig = resolveAgentConfig(cfg, resolvedAgentId);
-  // Spawned sessions persist their inherited workspace and direct-mode cwd so
-  // later turns keep running in the same location. Explain must mirror those
-  // overrides or its effective paths point at a different runtime.
   const configuredWorkspaceDir = resolveAgentWorkspaceDir(cfg, resolvedAgentId);
-  const sessionWorkspaceDir = resolveIngressWorkspaceOverrideForSpawnedRun({
+  const sessionWorkspaceDir = resolveIngressWorkspaceOverrideForSessionRun({
     spawnedBy: sessionEntry?.spawnedBy,
     workspaceDir: sessionEntry?.spawnedWorkspaceDir,
+    cwd: sessionEntry?.spawnedCwd,
   });
   const effectiveAgentWorkspaceDir = sessionWorkspaceDir ?? configuredWorkspaceDir;
   const directRuntimeCwd =
     normalizeOptionalString(sessionEntry?.spawnedCwd) ?? effectiveAgentWorkspaceDir;
   const workspaceLayout = resolveSandboxWorkspaceLayoutPaths({
     cfg: sandboxCfg,
-    rawSessionKey: sessionKey,
+    agentId: resolvedAgentId,
+    isolationSubject: sandboxRuntime.isolationSubject,
+    rawSessionKey:
+      sessionKey === "global"
+        ? buildAgentMainSessionKey({
+            agentId: resolvedAgentId,
+            mainKey: normalizeMainKey(cfg.session?.mainKey),
+          })
+        : sessionKey,
     workspaceDir: effectiveAgentWorkspaceDir,
   });
   const sandboxWorkdir = getSandboxBackendWorkdirResolver(sandboxCfg.backend)?.({
@@ -223,8 +149,23 @@ export async function sandboxExplainCommand(
     : workspaceLayout.agentWorkspaceDir;
   const runtimeWorkdir = sessionIsSandboxed ? sandboxWorkdir : directRuntimeCwd;
   const workspaceSource = sessionIsSandboxed ? workspaceLayout.workspaceSource : "direct";
+  const usesLocalContainerMounts =
+    sandboxCfg.backend.toLowerCase() === "docker" || sandboxCfg.backend.toLowerCase() === "podman";
+  const refusedBinds =
+    sessionIsSandboxed && usesLocalContainerMounts
+      ? [
+          ...iterateSandboxBindRefusals(
+            {
+              ...sandboxCfg.docker,
+              allowedSourceRoots: [workspaceLayout.workspaceDir, workspaceLayout.agentWorkspaceDir],
+            },
+            sandboxCfg.backend,
+          ),
+        ]
+      : [];
+  const refusedBindSpecs = new Set(refusedBinds.map(({ bind }) => bind));
   const workspaceMounts =
-    sessionIsSandboxed && sandboxCfg.backend === "docker" && sandboxWorkdir
+    sessionIsSandboxed && usesLocalContainerMounts && sandboxWorkdir
       ? buildSandboxFsMounts({
           workspaceDir: workspaceLayout.workspaceDir,
           agentWorkspaceDir: workspaceLayout.agentWorkspaceDir,
@@ -232,15 +173,36 @@ export async function sandboxExplainCommand(
           workspaceAccess: sandboxCfg.workspaceAccess,
           containerName: "",
           containerWorkdir: sandboxWorkdir,
-          docker: sandboxCfg.docker,
+          docker: {
+            ...sandboxCfg.docker,
+            binds: sandboxCfg.docker.binds?.filter((bind) => !refusedBindSpecs.has(bind)),
+          },
         })
       : [];
 
-  const channel = resolveActiveChannel({
-    cfg,
-    entry: sessionEntry,
-    sessionKey,
-  });
+  const normalizedCandidate = normalizeOptionalLowercaseString(
+    sessionDeliveryChannel(sessionEntry),
+  );
+  let channel: string | undefined =
+    normalizedCandidate === INTERNAL_MESSAGE_CHANNEL
+      ? INTERNAL_MESSAGE_CHANNEL
+      : resolveExplainChannelId(normalizedCandidate);
+  if (channel === undefined) {
+    const parsed = parseAgentSessionKey(sessionKey);
+    if (parsed) {
+      const sessionChannel = parsed.rest.trim().split(":").find(Boolean);
+      const configuredMainKey = normalizeMainKey(cfg.session?.mainKey);
+      if (sessionChannel && sessionChannel !== configuredMainKey) {
+        const candidate = normalizeOptionalLowercaseString(sessionChannel);
+        if (candidate) {
+          channel =
+            candidate === INTERNAL_MESSAGE_CHANNEL
+              ? INTERNAL_MESSAGE_CHANNEL
+              : resolveExplainChannelId(candidate);
+        }
+      }
+    }
+  }
 
   const elevatedGlobal = cfg.tools?.elevated;
   const elevatedAgent = agentConfig?.tools?.elevated;
@@ -248,12 +210,12 @@ export async function sandboxExplainCommand(
   const elevatedAgentEnabled = elevatedAgent?.enabled !== false;
   const elevatedEnabled = elevatedGlobalEnabled && elevatedAgentEnabled;
 
-  const globalAllow = channel ? elevatedGlobal?.allowFrom?.[channel] : undefined;
-  const agentAllow = channel ? elevatedAgent?.allowFrom?.[channel] : undefined;
-
-  const allowTokens = (values?: Array<string | number>) => normalizeStringifiedEntries(values);
-  const globalAllowTokens = allowTokens(globalAllow);
-  const agentAllowTokens = allowTokens(agentAllow);
+  const globalAllowTokens = normalizeStringifiedEntries(
+    channel ? elevatedGlobal?.allowFrom?.[channel] : undefined,
+  );
+  const agentAllowTokens = normalizeStringifiedEntries(
+    channel ? elevatedAgent?.allowFrom?.[channel] : undefined,
+  );
 
   const elevatedAllowedByConfig =
     elevatedEnabled &&
@@ -267,41 +229,32 @@ export async function sandboxExplainCommand(
     (elevatedAgent?.allowFrom ? agentAllowTokens.includes("*") : true);
 
   const elevatedFailures: Array<{ gate: string; key: string }> = [];
-  // Track each failed gate separately so the human report points at concrete
-  // config keys instead of only saying elevated access is disabled.
-  if (!elevatedGlobalEnabled) {
-    elevatedFailures.push({ gate: "enabled", key: "tools.elevated.enabled" });
-  }
-  if (!elevatedAgentEnabled) {
-    elevatedFailures.push({
-      gate: "enabled",
-      key: "agents.list[].tools.elevated.enabled",
-    });
-  }
-  if (channel && globalAllowTokens.length === 0) {
-    elevatedFailures.push({
-      gate: "allowFrom",
-      key: `tools.elevated.allowFrom.${channel}`,
-    });
-  }
-  if (channel && elevatedAgent?.allowFrom && agentAllowTokens.length === 0) {
-    elevatedFailures.push({
-      gate: "allowFrom",
-      key: `agents.list[].tools.elevated.allowFrom.${channel}`,
-    });
+  for (const [failed, gate, key] of [
+    [!elevatedGlobalEnabled, "enabled", "tools.elevated.enabled"],
+    [!elevatedAgentEnabled, "enabled", "agents.entries.*.tools.elevated.enabled"],
+    [channel && globalAllowTokens.length === 0, "allowFrom", `tools.elevated.allowFrom.${channel}`],
+    [
+      channel && elevatedAgent?.allowFrom && agentAllowTokens.length === 0,
+      "allowFrom",
+      `agents.entries.*.tools.elevated.allowFrom.${channel}`,
+    ],
+  ] as const) {
+    if (failed) {
+      elevatedFailures.push({ gate, key });
+    }
   }
 
   const fixIt: string[] = [];
   if (sandboxCfg.mode !== "off") {
     fixIt.push("agents.defaults.sandbox.mode=off");
-    fixIt.push("agents.list[].sandbox.mode=off");
+    fixIt.push("agents.entries.*.sandbox.mode=off");
   }
   fixIt.push("tools.sandbox.tools.allow");
   fixIt.push("tools.sandbox.tools.alsoAllow");
   fixIt.push("tools.sandbox.tools.deny");
-  fixIt.push("agents.list[].tools.sandbox.tools.allow");
-  fixIt.push("agents.list[].tools.sandbox.tools.alsoAllow");
-  fixIt.push("agents.list[].tools.sandbox.tools.deny");
+  fixIt.push("agents.entries.*.tools.sandbox.tools.allow");
+  fixIt.push("agents.entries.*.tools.sandbox.tools.alsoAllow");
+  fixIt.push("agents.entries.*.tools.sandbox.tools.deny");
   fixIt.push("tools.elevated.enabled");
   if (channel) {
     fixIt.push(`tools.elevated.allowFrom.${channel}`);
@@ -321,6 +274,7 @@ export async function sandboxExplainCommand(
       effectiveHostWorkspaceRoot,
       runtimeWorkdir,
       workspaceMounts,
+      refusedBinds,
       workspaceSource,
       sessionIsSandboxed,
       tools: {
@@ -351,69 +305,64 @@ export async function sandboxExplainCommand(
   const rich = isRich();
   const heading = (value: string) => colorize(rich, theme.heading, value);
   const key = (value: string) => colorize(rich, theme.muted, value);
-  const value = (val: string) => colorize(rich, theme.info, val);
+  const value = (val: string) => colorize(rich, theme.info, terminalText`${val}`);
   const ok = (val: string) => colorize(rich, theme.success, val);
   const warn = (val: string) => colorize(rich, theme.warn, val);
   const err = (val: string) => colorize(rich, theme.error, val);
   const bool = (flag: boolean) => (flag ? ok("true") : err("false"));
 
-  const lines: string[] = [];
-  lines.push(heading("Effective sandbox:"));
-  lines.push(`  ${key("agentId:")} ${value(payload.agentId)}`);
-  lines.push(`  ${key("sessionKey:")} ${value(payload.sessionKey)}`);
-  lines.push(`  ${key("mainSessionKey:")} ${value(payload.mainSessionKey)}`);
-  lines.push(
+  const lines = [
+    heading("Effective sandbox:"),
+    `  ${key("agentId:")} ${value(payload.agentId)}`,
+    `  ${key("sessionKey:")} ${value(payload.sessionKey)}`,
+    `  ${key("mainSessionKey:")} ${value(payload.mainSessionKey)}`,
     `  ${key("runtime:")} ${payload.sandbox.sessionIsSandboxed ? warn("sandboxed") : ok("direct")}`,
-  );
-  lines.push(
     `  ${key("mode:")} ${value(payload.sandbox.mode)} ${key("scope:")} ${value(
       payload.sandbox.scope,
     )}`,
-  );
-  lines.push(
     `  ${key("workspaceAccess:")} ${value(
       payload.sandbox.workspaceAccess,
     )} ${key("workspaceRoot:")} ${value(payload.sandbox.workspaceRoot)}`,
-  );
-  lines.push(
     `  ${key("effectiveHostWorkspaceRoot:")} ${value(payload.sandbox.effectiveHostWorkspaceRoot)}`,
-  );
-  lines.push(
     `  ${key("backend:")} ${value(payload.sandbox.backend)} ${key("runtimeWorkdir:")} ${value(
       payload.sandbox.runtimeWorkdir ?? "(direct host)",
     )} ${key("workspaceSource:")} ${value(payload.sandbox.workspaceSource)}`,
-  );
+  ];
   if (payload.sandbox.workspaceMounts.length > 0) {
     lines.push(`  ${key("workspaceMounts:")}`);
     for (const mount of payload.sandbox.workspaceMounts) {
       lines.push(
         `    - ${value(mount.hostRoot)} -> ${value(mount.containerRoot)} ${key(
           mount.writable ? "rw" : "ro",
-        )} ${key(`(${mount.source})`)}`,
+        )} ${key(terminalText`(${mount.source})`)}`,
       );
     }
   }
-  lines.push("");
-  lines.push(heading("Sandbox tool policy:"));
+  if (payload.sandbox.refusedBinds.length > 0) {
+    lines.push(`  ${err("Refused bind mounts:")}`);
+    for (const { message } of payload.sandbox.refusedBinds) {
+      lines.push(`    - ${value(message)}`);
+    }
+  }
   lines.push(
-    `  ${key(`allow (${payload.sandbox.tools.sources.allow.source}):`)} ${value(
+    "",
+    heading("Sandbox tool policy:"),
+    `  ${key(terminalText`allow (${payload.sandbox.tools.sources.allow.source}):`)} ${value(
       payload.sandbox.tools.allow.join(", ") || "(empty)",
     )}`,
-  );
-  lines.push(
-    `  ${key(`deny  (${payload.sandbox.tools.sources.deny.source}):`)} ${value(
+    `  ${key(terminalText`deny  (${payload.sandbox.tools.sources.deny.source}):`)} ${value(
       payload.sandbox.tools.deny.join(", ") || "(empty)",
     )}`,
+    "",
+    heading("Elevated:"),
+    `  ${key("enabled:")} ${bool(payload.elevated.enabled)}`,
+    `  ${key("channel:")} ${value(payload.elevated.channel ?? "(unknown)")}`,
+    `  ${key("allowedByConfig:")} ${bool(payload.elevated.allowedByConfig)}`,
   );
-  lines.push("");
-  lines.push(heading("Elevated:"));
-  lines.push(`  ${key("enabled:")} ${bool(payload.elevated.enabled)}`);
-  lines.push(`  ${key("channel:")} ${value(payload.elevated.channel ?? "(unknown)")}`);
-  lines.push(`  ${key("allowedByConfig:")} ${bool(payload.elevated.allowedByConfig)}`);
   if (payload.elevated.failures.length > 0) {
     lines.push(
       `  ${key("failing gates:")} ${warn(
-        payload.elevated.failures.map((f) => `${f.gate} (${f.key})`).join(", "),
+        terminalText`${payload.elevated.failures.map((f) => `${f.gate} (${f.key})`).join(", ")}`,
       )}`,
     );
   }
@@ -425,13 +374,14 @@ export async function sandboxExplainCommand(
       )}`,
     );
   }
-  lines.push("");
-  lines.push(heading("Fix-it:"));
+  lines.push("", heading("Fix-it:"));
   for (const keyLocal of payload.fixIt) {
-    lines.push(`  - ${keyLocal}`);
+    lines.push(terminalText`  - ${keyLocal}`);
   }
-  lines.push("");
-  lines.push(`${key("Docs:")} ${formatDocsLink("/sandbox", "docs.openclaw.ai/sandbox")}`);
+  lines.push(
+    "",
+    `${key("Docs:")} ${formatDocsLink("/cli/sandbox", "docs.openclaw.ai/cli/sandbox")}`,
+  );
 
   runtime.log(`${lines.join("\n")}\n`);
 }

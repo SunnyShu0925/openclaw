@@ -1,22 +1,22 @@
-// Live checks for OpenAI reasoning compatibility and repaired tool replay payloads.
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-core";
 import { SessionManager } from "openclaw/plugin-sdk/agent-sessions";
 import type { Model } from "openclaw/plugin-sdk/llm";
 import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
-import { getRuntimeConfig } from "../config/config.js";
-import { discoverAuthStorage, discoverModels } from "./agent-model-discovery.js";
+import { discoverAuthStorageFacts, discoverModelsAsync } from "./agent-model-discovery.js";
 import { resolveDefaultAgentDir } from "./agent-scope.js";
 import { sanitizeSessionHistory } from "./embedded-agent-runner/replay-history.js";
 import {
+  extractLiveResponseText,
+  createSingleUserPromptMessage,
   completeSimpleWithTimeout,
   isLiveProfileKeyModeEnabled,
   isLiveTestEnabled,
   logLiveProgress,
-  requiresLiveProfileCredential,
+  readLiveTestConfig,
   resolveLiveCredentialPrecedence,
 } from "./live-test-helpers.js";
-import { getApiKeyForModel, requireApiKey } from "./model-auth.js";
+import { getApiKeyForModelCore, requireApiKey } from "./model-auth.js";
 import { ensureOpenClawModelsJson } from "./models-config.js";
 
 const LIVE = isLiveTestEnabled();
@@ -33,19 +33,12 @@ async function completeReplyWithRetry(params: {
   apiKey: string;
   message: string;
 }): Promise<{ text: string; errorMessage?: string }> {
-  // Some reasoning targets spend the first tiny budget without visible text.
   const runOnce = async (maxTokens: number) => {
     const response = await completeSimpleWithTimeout(
       params.model,
       {
         systemPrompt: "You are a concise assistant. Follow the user's instruction exactly.",
-        messages: [
-          {
-            role: "user",
-            content: params.message,
-            timestamp: Date.now(),
-          },
-        ],
+        messages: createSingleUserPromptMessage(params.message),
       },
       {
         apiKey: params.apiKey,
@@ -54,11 +47,7 @@ async function completeReplyWithRetry(params: {
       },
       120_000,
     );
-    const text = response.content
-      .filter((block) => block.type === "text")
-      .map((block) => block.text.trim())
-      .join(" ")
-      .trim();
+    const text = extractLiveResponseText(response.content);
     return {
       text,
       errorMessage:
@@ -76,7 +65,6 @@ async function completeReplyWithRetry(params: {
 }
 
 function isKnownLiveBlocker(errorMessage: string): boolean {
-  // Live lane should skip account/usage blockers rather than fail unrelated compat checks.
   return (
     /not supported when using codex with a chatgpt account/i.test(errorMessage) ||
     /hit your chatgpt usage limit/i.test(errorMessage)
@@ -84,7 +72,6 @@ function isKnownLiveBlocker(errorMessage: string): boolean {
 }
 
 function resolveTargetModelRef(): { provider: string; modelId: string } {
-  // Keep env override parsing strict so live runs never silently target the wrong model.
   const [provider, ...rest] = TARGET_MODEL_REF.split("/");
   const modelId = rest.join("/").trim();
   if (!provider?.trim() || !modelId) {
@@ -98,48 +85,51 @@ function resolveTargetModelRef(): { provider: string; modelId: string } {
   };
 }
 
+async function prepareLiveTarget() {
+  const { provider, modelId } = resolveTargetModelRef();
+  const cfg = await readLiveTestConfig();
+  await ensureOpenClawModelsJson(cfg);
+
+  const agentDir = resolveDefaultAgentDir(cfg);
+  const { authStorage } = await discoverAuthStorageFacts(agentDir);
+  const modelRegistry = await discoverModelsAsync(authStorage, agentDir);
+  const model = modelRegistry.find(provider, modelId) as Model | null;
+
+  if (!model) {
+    logProgress(`[openai-reasoning-compat] model missing from registry: ${TARGET_MODEL_REF}`);
+    return undefined;
+  }
+
+  let apiKeyInfo;
+  try {
+    apiKeyInfo = await getApiKeyForModelCore({
+      model,
+      cfg,
+      credentialPrecedence: resolveLiveCredentialPrecedence(model.provider, REQUIRE_PROFILE_KEYS),
+    });
+  } catch (error) {
+    logProgress(`[openai-reasoning-compat] skip (${String(error)})`);
+    return undefined;
+  }
+
+  if (REQUIRE_PROFILE_KEYS && !apiKeyInfo.source.startsWith("profile:")) {
+    logProgress(
+      `[openai-reasoning-compat] skip (non-profile credential source: ${apiKeyInfo.source})`,
+    );
+    return undefined;
+  }
+  return { model, apiKeyInfo };
+}
+
 describeLive("openai reasoning compat live", () => {
   it(
     "remaps low reasoning for the configured OpenAI mini target",
     async () => {
-      const { provider, modelId } = resolveTargetModelRef();
-      const cfg = getRuntimeConfig();
-      await ensureOpenClawModelsJson(cfg);
-
-      const agentDir = resolveDefaultAgentDir(cfg);
-      const authStorage = discoverAuthStorage(agentDir);
-      const modelRegistry = discoverModels(authStorage, agentDir);
-      const model = modelRegistry.find(provider, modelId) as Model | null;
-
-      if (!model) {
-        logProgress(`[openai-reasoning-compat] model missing from registry: ${TARGET_MODEL_REF}`);
+      const target = await prepareLiveTarget();
+      if (!target) {
         return;
       }
-
-      let apiKeyInfo;
-      try {
-        apiKeyInfo = await getApiKeyForModel({
-          model,
-          cfg,
-          credentialPrecedence: resolveLiveCredentialPrecedence(
-            model.provider,
-            REQUIRE_PROFILE_KEYS,
-          ),
-        });
-      } catch (error) {
-        logProgress(`[openai-reasoning-compat] skip (${String(error)})`);
-        return;
-      }
-
-      if (
-        requiresLiveProfileCredential(model.provider, REQUIRE_PROFILE_KEYS) &&
-        !apiKeyInfo.source.startsWith("profile:")
-      ) {
-        logProgress(
-          `[openai-reasoning-compat] skip (non-profile credential source: ${apiKeyInfo.source})`,
-        );
-        return;
-      }
+      const { model, apiKeyInfo } = target;
 
       logProgress(
         `[openai-reasoning-compat] target=${TARGET_MODEL_REF} auth source=${apiKeyInfo.source}`,
@@ -162,44 +152,11 @@ describeLive("openai reasoning compat live", () => {
   it(
     "accepts repaired OpenAI Codex parallel tool replay with aborted missing results",
     async () => {
-      const { provider, modelId } = resolveTargetModelRef();
-      const cfg = getRuntimeConfig();
-      await ensureOpenClawModelsJson(cfg);
-
-      const agentDir = resolveDefaultAgentDir(cfg);
-      const authStorage = discoverAuthStorage(agentDir);
-      const modelRegistry = discoverModels(authStorage, agentDir);
-      const model = modelRegistry.find(provider, modelId) as Model | null;
-
-      if (!model) {
-        logProgress(`[openai-reasoning-compat] model missing from registry: ${TARGET_MODEL_REF}`);
+      const target = await prepareLiveTarget();
+      if (!target) {
         return;
       }
-
-      let apiKeyInfo;
-      try {
-        apiKeyInfo = await getApiKeyForModel({
-          model,
-          cfg,
-          credentialPrecedence: resolveLiveCredentialPrecedence(
-            model.provider,
-            REQUIRE_PROFILE_KEYS,
-          ),
-        });
-      } catch (error) {
-        logProgress(`[openai-reasoning-compat] skip (${String(error)})`);
-        return;
-      }
-
-      if (
-        requiresLiveProfileCredential(model.provider, REQUIRE_PROFILE_KEYS) &&
-        !apiKeyInfo.source.startsWith("profile:")
-      ) {
-        logProgress(
-          `[openai-reasoning-compat] skip (non-profile credential source: ${apiKeyInfo.source})`,
-        );
-        return;
-      }
+      const { model, apiKeyInfo } = target;
 
       const messages = [
         {
@@ -295,11 +252,7 @@ describeLive("openai reasoning compat live", () => {
         120_000,
       );
 
-      const text = response.content
-        .filter((block) => block.type === "text")
-        .map((block) => block.text.trim())
-        .join(" ")
-        .trim();
+      const text = extractLiveResponseText(response.content);
       const errorMessage =
         typeof (response as { errorMessage?: unknown }).errorMessage === "string"
           ? ((response as { errorMessage?: string }).errorMessage ?? "")

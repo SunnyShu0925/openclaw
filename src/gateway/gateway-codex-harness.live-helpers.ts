@@ -1,85 +1,189 @@
-/**
- * Text matchers shared by live Codex harness tests.
- *
- * The live CLI can answer with model lists, status cards, or sandbox fallback
- * text depending on the host, so tests assert accepted response families here.
- */
-export const EXPECTED_CODEX_MODELS_COMMAND_TEXT = [
-  "Codex models:",
-  "Available Codex models",
-  "Available Codex agent model",
-  "Available Codex agent models",
-  "Available models:",
-  "Available models, local cache:",
-  "Available agent target:",
-  "Available agent targets:",
-  "Available agent IDs in this session:",
-  "opened an interactive trust prompt",
-  "opened an interactive model-selection prompt",
-  "running as Codex on `openai/",
-  "running as Codex on `codex/",
-  "currently running on `openai/",
-  "currently running on `codex/",
-  "stdin is not a terminal",
-  "The local `codex models` entrypoint is interactive in this environment",
-  "`codex models` did not run in this environment.",
-  "`codex models` failed in this sandbox",
-  "`codex models` could not be run in this sandbox.",
-  "`codex models` is not runnable in this sandboxed session.",
-  "`codex` is not installed on the shell PATH in this environment.",
-  "`codex` is not installed in the shell environment",
-  "`codex models` didn’t return a plain list in this environment",
-  "I couldn’t get a direct `codex models` CLI listing because the local sandbox blocked that command.",
-  "I couldn’t get `/codex models` from the shell here.",
-  "I couldn’t list all installed/available Codex models from the local CLI because the sandboxed `codex` command failed to start in this environment.",
-  "I couldn’t get `codex models` from the CLI because the sandbox blocks the namespace setup it needs",
-  "I can only see the current session model from this environment",
-  "Available in this session:",
-  "Available here:",
-  "Available models in this session:",
-  "Available models in this environment:",
-  "Available models in this Codex environment:",
-  "Available models in this Codex install",
-  "Available model overrides:",
-  "Available model overrides exposed in this session",
-  "Available model overrides here:",
-  "Available model overrides listed for this session:",
-  "Available model overrides listed in this session:",
-  "Available model overrides shown in this session:",
-  "Available model overrides in this session:",
-  "Available agent models:",
-  "Visible options in this session:",
-  "Current: `openai/",
-  "Current: `codex/",
-  "Current model:",
-  "Current model: `openai/",
-  "Current model: `codex/",
-  "Current model is `openai/",
-  "Current model is `codex/",
-  "Current session model: `openai/",
-  "Current session model: `codex/",
-  "Current session model is `openai/",
-  "Current session model is `codex/",
-  "Visible session model:",
-  "The current session is using `openai/",
-  "The current session is using `codex/",
-  "current session is using `openai/",
-  "current session is using `codex/",
-  "Configured model from `~/.codex/config.toml`:",
-  "Configured models in this session:",
-  "Default model:",
-  "This harness is configured with a single Codex model: `openai/",
-  "This harness is configured with a single Codex model: `codex/",
-  "Primary model: `openai/",
-  "Primary model: `codex/",
-  "Registered models: `openai/",
-  "Registered models: `codex/",
-  "Active model: `openai/",
-  "Active model: `codex/",
-  "Current active model is `openai/",
-  "Current active model is `codex/",
-  "Current OpenClaw session status reports the active model as:",
-] as const;
+import { extractShellWrapperInlineCommand } from "../infra/shell-wrapper-resolution.js";
+import { splitShellArgs } from "../utils/shell-argv.js";
+
+export const CODEX_HARNESS_MAX_LARGE_OUTPUT_BYTES = 800_000;
+
+export function shouldUseCodexHarnessSubagentOnlyFastPath(params: {
+  chatImageProbe: boolean;
+  codeModeOnly: boolean;
+  compactionStress: boolean;
+  explicitOptOut: boolean;
+  guardianProbe: boolean;
+  imageProbe: boolean;
+  mcpProbe: boolean;
+  multiSessionProbe: boolean;
+  resumeStress: boolean;
+  subagentProbe: boolean;
+}): boolean {
+  return (
+    params.subagentProbe &&
+    !params.chatImageProbe &&
+    !params.codeModeOnly &&
+    !params.compactionStress &&
+    !params.guardianProbe &&
+    !params.imageProbe &&
+    !params.mcpProbe &&
+    !params.multiSessionProbe &&
+    !params.resumeStress &&
+    !params.explicitOptOut
+  );
+}
+
+type CodexHarnessToolEventData = {
+  args?: unknown;
+  isError?: unknown;
+  itemId?: unknown;
+  name?: unknown;
+  phase?: unknown;
+  result?: unknown;
+  status?: unknown;
+};
+
+function readCodexHarnessToolEventData(event: unknown): CodexHarnessToolEventData | undefined {
+  if (!event || typeof event !== "object" || (event as { stream?: unknown }).stream !== "tool") {
+    return undefined;
+  }
+  const data = (event as { data?: unknown }).data;
+  return data && typeof data === "object" ? (data as CodexHarnessToolEventData) : undefined;
+}
+
+function summarizeNativeCommandResult(result: unknown): Record<string, unknown> {
+  if (!result || typeof result !== "object") {
+    return { type: result === null ? "null" : typeof result };
+  }
+  const record = result as Record<string, unknown>;
+  const summary: Record<string, unknown> = {};
+  for (const key of ["exitCode", "durationMs", "status"] as const) {
+    const value = record[key];
+    if (typeof value === "number" || typeof value === "boolean") {
+      summary[key] = value;
+    }
+  }
+  for (const key of ["stdout", "stderr", "output", "aggregatedOutput"] as const) {
+    const value = record[key];
+    if (typeof value === "string") {
+      summary[`${key}Chars`] = value.length;
+    }
+  }
+  return summary;
+}
+
+function shellArgvMatches(actual: readonly string[], expected: readonly string[]): boolean {
+  return actual.length === expected.length && actual.every((arg, index) => arg === expected[index]);
+}
+
+export function isExpectedNativeCommand(command: string, expectedCommand: string): boolean {
+  const commandArgv = splitShellArgs(command);
+  const expectedArgv = splitShellArgs(expectedCommand);
+  if (!commandArgv || !expectedArgv) {
+    return false;
+  }
+  if (shellArgvMatches(commandArgv, expectedArgv)) {
+    return true;
+  }
+  const wrappedCommand = extractShellWrapperInlineCommand(commandArgv);
+  const wrappedArgv = wrappedCommand ? splitShellArgs(wrappedCommand) : null;
+  return wrappedArgv ? shellArgvMatches(wrappedArgv, expectedArgv) : false;
+}
+
+export function buildCodexHarnessAppServerArgs(overrides: readonly string[]): string[] {
+  return ["app-server", "--listen", "stdio://", ...overrides.flatMap((value) => ["-c", value])];
+}
+
+export function buildCodexHarnessLargeOutputCommand(params: {
+  commandMarker: string;
+  outputBytes: number;
+}): string {
+  if (!/^[A-Z0-9-]+$/u.test(params.commandMarker)) {
+    throw new Error(
+      "large-output command marker must contain only uppercase letters, digits, and hyphens",
+    );
+  }
+  if (!Number.isSafeInteger(params.outputBytes) || params.outputBytes <= 0) {
+    throw new Error("large-output byte count must be a positive safe integer");
+  }
+  const filler = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  return `node -e 'const p="${filler}";process.stdout.write(("${params.commandMarker}|"+p.repeat(Math.ceil(${params.outputBytes}/p.length))).slice(0,${params.outputBytes}))'`;
+}
+
+export function requireSuccessfulNativeCommandExecution(
+  events: readonly unknown[],
+  params: { commandMarker: string; expectedCommand: string },
+): { itemId: string; resultIndex: number; startIndex: number } {
+  const starts = events.flatMap((event, startIndex) => {
+    const data = readCodexHarnessToolEventData(event);
+    if (data?.phase !== "start" || data.name !== "bash" || !data.args) {
+      return [];
+    }
+    const command = (data.args as { command?: unknown }).command;
+    const matches =
+      typeof command === "string" &&
+      command.includes(params.commandMarker) &&
+      isExpectedNativeCommand(command, params.expectedCommand);
+    return matches ? [{ itemId: data.itemId, startIndex }] : [];
+  });
+  if (starts.length === 0) {
+    throw new Error(`missing native bash command start for marker ${params.commandMarker}`);
+  }
+
+  const validStarts = starts.filter(
+    (start): start is { itemId: string; startIndex: number } =>
+      typeof start.itemId === "string" && start.itemId.length > 0,
+  );
+  if (validStarts.length === 0) {
+    throw new Error(`native bash command start for marker ${params.commandMarker} has no itemId`);
+  }
+
+  for (const { itemId, startIndex } of validStarts) {
+    const resultIndex = events.findIndex((event, index) => {
+      const data = readCodexHarnessToolEventData(event);
+      const result = data?.result;
+      return (
+        index > startIndex &&
+        data?.phase === "result" &&
+        data.itemId === itemId &&
+        data.status === "completed" &&
+        data.isError === false &&
+        result !== null &&
+        typeof result === "object" &&
+        ((result as { exitCode?: unknown }).exitCode === undefined ||
+          (result as { exitCode?: unknown }).exitCode === null ||
+          (result as { exitCode?: unknown }).exitCode === 0)
+      );
+    });
+    if (resultIndex >= 0) {
+      return { itemId, resultIndex, startIndex };
+    }
+  }
+
+  const startByItemId = new Map(validStarts.map((start) => [start.itemId, start.startIndex]));
+  const observedResults = events.flatMap((event, index) => {
+    const data = readCodexHarnessToolEventData(event);
+    const startIndex =
+      typeof data?.itemId === "string" ? startByItemId.get(data.itemId) : undefined;
+    if (
+      startIndex === undefined ||
+      index <= startIndex ||
+      data?.phase !== "result" ||
+      typeof data.itemId !== "string"
+    ) {
+      return [];
+    }
+    return [
+      {
+        index,
+        phase: data.phase,
+        itemId: data.itemId,
+        status: data.status,
+        isError: data.isError,
+        result: summarizeNativeCommandResult(data.result),
+      },
+    ];
+  });
+  throw new Error(
+    `native bash command ${validStarts.map((start) => start.itemId).join(",")} for marker ${params.commandMarker} has no successful result; observed=${JSON.stringify(observedResults)}`,
+  );
+}
 
 const HEALTHY_CODEX_MODELS_COMMAND_TEXT = [
   "Codex models:",
@@ -141,7 +245,6 @@ const HEALTHY_CODEX_MODELS_COMMAND_TEXT = [
   "Current OpenClaw session status reports the active model as:",
 ] as const;
 
-/** Accepted `/codex status` response fragments for live harness probes. */
 export const EXPECTED_CODEX_STATUS_COMMAND_TEXT = [
   "Codex app-server:",
   "Model: `codex/",
@@ -163,7 +266,6 @@ export const EXPECTED_CODEX_STATUS_COMMAND_TEXT = [
   "Ready.",
 ] as const;
 
-/** Returns true when text matches a known healthy Codex status response shape. */
 export function isExpectedCodexStatusCommandText(text: string): boolean {
   const normalized = text.toLowerCase();
   const mentionsOpenClawStatus =
@@ -224,7 +326,6 @@ export function isExpectedCodexStatusCommandText(text: string): boolean {
   );
 }
 
-/** Returns true when text matches a known Codex model-list or fallback shape. */
 export function isExpectedCodexModelsCommandText(text: string): boolean {
   const normalized = text.toLowerCase();
   const mentionsCodexModelsCommand =
@@ -407,15 +508,33 @@ function isUnavailableCodexModelsCommandText(text: string): boolean {
   );
 }
 
-/** Returns true only for live `/codex models` proof that produced usable model evidence. */
 export function isStrictExpectedCodexModelsCommandText(text: string): boolean {
   return isExpectedCodexModelsCommandText(text) && !isUnavailableCodexModelsCommandText(text);
 }
 
-/** Identifies transient live harness errors that are worth retrying, not skipping. */
 export function isRetryableCodexHarnessLiveError(error: unknown): boolean {
   if (!(error instanceof Error)) {
     return false;
   }
   return error.message.includes("gateway request timeout for sessions.list");
+}
+
+export function isExpectedYieldedAgentTimeout(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+  const result = (payload as { result?: unknown; status?: unknown }).result;
+  if (!result || typeof result !== "object") {
+    return false;
+  }
+  const meta = (result as { meta?: unknown }).meta;
+  if (!meta || typeof meta !== "object") {
+    return false;
+  }
+  const record = meta as { livenessState?: unknown; yielded?: unknown };
+  return (
+    (payload as { status?: unknown }).status === "timeout" &&
+    record.yielded === true &&
+    record.livenessState === "paused"
+  );
 }

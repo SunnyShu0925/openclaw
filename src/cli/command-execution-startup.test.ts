@@ -1,213 +1,169 @@
-// Command execution startup tests cover startup behavior before CLI command execution.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import "../test-utils/prepare-compiled-subprocesses.js";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import type { resolveCliStartupPolicy } from "./command-startup-policy.js";
+
+function startupPolicy(overrides: Partial<ReturnType<typeof resolveCliStartupPolicy>> = {}) {
+  return {
+    suppressDoctorStdout: true,
+    hideBanner: false,
+    skipConfigGuard: false,
+    loadPlugins: false,
+    pluginRegistry: { scope: "channels" as const },
+    ...overrides,
+  };
+}
 
 const emitCliBannerMock = vi.hoisted(() => vi.fn());
 const routeLogsToStderrMock = vi.hoisted(() => vi.fn());
-const ensureCliCommandBootstrapMock = vi.hoisted(() => vi.fn(async () => {}));
+const ensureConfigReadyMock = vi.hoisted(() => vi.fn(async () => {}));
+const ensureCliPluginRegistryLoadedMock = vi.hoisted(() => vi.fn(async () => {}));
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
-vi.mock("./banner.js", () => ({
-  emitCliBanner: emitCliBannerMock,
-}));
+// mock-isolation: Observe startup ordering without emitting a real terminal banner.
+vi.mock("./banner.js", () => ({ emitCliBanner: emitCliBannerMock }));
 
-vi.mock("../logging/console.js", () => ({
-  routeLogsToStderr: routeLogsToStderrMock,
-}));
+vi.mock("../logging/console.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../logging/console.js")>();
+  return { ...actual, routeLogsToStderr: routeLogsToStderrMock };
+});
 
-vi.mock("./command-bootstrap.js", () => ({
-  ensureCliCommandBootstrap: ensureCliCommandBootstrapMock,
+// mock-isolation: Control startup admission without loading operator configuration.
+vi.mock("./program/config-guard.js", () => ({ ensureConfigReady: ensureConfigReadyMock }));
+
+vi.mock("./plugin-registry-loader.js", () => ({
+  ensureCliPluginRegistryLoaded: ensureCliPluginRegistryLoadedMock,
 }));
 
 describe("command-execution-startup", () => {
   let mod: typeof import("./command-execution-startup.js");
+  const argv = ["node", "openclaw", "status"];
+  const cliRuntime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
 
-  beforeEach(async () => {
-    vi.clearAllMocks();
+  beforeAll(async () => {
     vi.resetModules();
     mod = await import("./command-execution-startup.js");
   });
 
-  it("resolves startup context from argv and mode", () => {
-    expect(
-      mod.resolveCliExecutionStartupContext({
-        argv: ["node", "openclaw", "status", "--json"],
-        jsonOutputMode: true,
-        env: {},
-        routeMode: true,
-      }),
-    ).toEqual({
-      invocation: {
-        argv: ["node", "openclaw", "status", "--json"],
-        commandPath: ["status"],
-        primary: "status",
-        hasHelpOrVersion: false,
-        isRootHelpInvocation: false,
-      },
-      commandPath: ["status"],
-      startupPolicy: {
-        suppressDoctorStdout: true,
-        hideBanner: false,
-        skipConfigGuard: false,
-        loadPlugins: false,
-        pluginRegistry: { scope: "channels" },
-      },
-    });
+  beforeEach(() => vi.clearAllMocks());
+
+  it("preserves console exports for a co-sharded subsystem logger", async () => {
+    const { createSubsystemLogger } = await import("../logging/subsystem.js");
+
+    expect(() =>
+      createSubsystemLogger("test/cli-startup").isEnabled("info", "console"),
+    ).not.toThrow();
   });
 
-  it("uses process env banner suppression when startup env is omitted", () => {
-    const originalHideBanner = process.env.OPENCLAW_HIDE_BANNER;
-    try {
-      process.env.OPENCLAW_HIDE_BANNER = "1";
-
-      expect(
-        mod.resolveCliExecutionStartupContext({
-          argv: ["node", "openclaw", "status"],
-          jsonOutputMode: false,
-        }).startupPolicy.hideBanner,
-      ).toBe(true);
-      expect(
-        mod.resolveCliExecutionStartupContext({
-          argv: ["node", "openclaw", "status"],
-          jsonOutputMode: false,
-          env: {},
-        }).startupPolicy.hideBanner,
-      ).toBe(false);
-    } finally {
-      if (originalHideBanner === undefined) {
-        delete process.env.OPENCLAW_HIDE_BANNER;
-      } else {
-        process.env.OPENCLAW_HIDE_BANNER = originalHideBanner;
-      }
-    }
-  });
-
-  it("skips local plugin bootstrap for JSON gateway agent calls", () => {
-    expect(
-      mod.resolveCliExecutionStartupContext({
-        argv: ["node", "openclaw", "agent", "--agent", "main", "--message", "hi", "--json"],
-        jsonOutputMode: true,
-      }).startupPolicy.loadPlugins,
-    ).toBe(false);
-    expect(
-      mod.resolveCliExecutionStartupContext({
-        argv: [
-          "node",
-          "openclaw",
-          "agent",
-          "--agent",
-          "main",
-          "--message",
-          "hi",
-          "--json",
-          "--local",
-        ],
-        jsonOutputMode: true,
-      }).startupPolicy.loadPlugins,
-    ).toBe(true);
-    expect(
-      mod.resolveCliExecutionStartupContext({
-        argv: ["node", "openclaw", "agent", "--agent", "main", "--message", "hi"],
-        jsonOutputMode: false,
-      }).startupPolicy.loadPlugins,
-    ).toBe(true);
-  });
-
-  it("routes logs to stderr and emits banner only when allowed", async () => {
-    await mod.applyCliExecutionStartupPresentation({
-      startupPolicy: {
-        suppressDoctorStdout: true,
-        hideBanner: false,
-        skipConfigGuard: false,
-        loadPlugins: true,
-        pluginRegistry: { scope: "all" },
-      },
-      version: "1.2.3",
-      argv: ["node", "openclaw", "status"],
-    });
-
-    expect(routeLogsToStderrMock).toHaveBeenCalledTimes(1);
-    expect(emitCliBannerMock).toHaveBeenCalledWith("1.2.3", {
-      argv: ["node", "openclaw", "status"],
-    });
-
-    await mod.applyCliExecutionStartupPresentation({
-      startupPolicy: {
-        suppressDoctorStdout: false,
-        hideBanner: true,
-        skipConfigGuard: false,
-        loadPlugins: true,
-        pluginRegistry: { scope: "all" },
-      },
-      version: "1.2.3",
+  it.each([
+    { name: "normal", startupPolicy: startupPolicy(), argv, banner: true },
+    {
+      name: "hidden",
+      startupPolicy: startupPolicy({ suppressDoctorStdout: false, hideBanner: true }),
       showBanner: true,
-    });
-
-    expect(emitCliBannerMock).toHaveBeenCalledTimes(1);
+      banner: false,
+    },
+    { name: "json", startupPolicy: startupPolicy(), argv: [...argv, "--json"], banner: false },
+  ])("routes diagnostics and respects $name banner policy", async ({ banner, ...params }) => {
+    await mod.applyCliExecutionStartupPresentation({ ...params, version: "1.2.3" });
+    expect(routeLogsToStderrMock).toHaveBeenCalledTimes(
+      Number(params.startupPolicy.suppressDoctorStdout),
+    );
+    expect(emitCliBannerMock.mock.calls).toEqual(banner ? [["1.2.3", { argv }]] : []);
   });
 
-  it("does not import the banner module for JSON output", async () => {
-    await mod.applyCliExecutionStartupPresentation({
-      startupPolicy: {
-        suppressDoctorStdout: true,
-        hideBanner: false,
-        skipConfigGuard: false,
-        loadPlugins: false,
-        pluginRegistry: { scope: "channels" },
-      },
-      version: "1.2.3",
-      argv: ["node", "openclaw", "status", "--json"],
+  it.each([false, true])("forwards bootstrap policy with overrides=%s", async (overrides) => {
+    const commandPath = overrides ? ["message", "send"] : ["status"];
+    await mod.ensureCliExecutionBootstrap({
+      runtime: cliRuntime,
+      commandPath,
+      startupPolicy: startupPolicy({
+        suppressDoctorStdout: !overrides,
+        pluginRegistry: { scope: overrides ? "all" : "channels" },
+      }),
+      ...(overrides ? { allowInvalid: true, loadPlugins: true } : {}),
     });
-
-    expect(routeLogsToStderrMock).toHaveBeenCalledTimes(1);
-    expect(emitCliBannerMock).not.toHaveBeenCalled();
+    expect(ensureConfigReadyMock).toHaveBeenCalledWith({
+      runtime: cliRuntime,
+      commandPath,
+      measure: expect.any(Function),
+      ...(overrides ? { allowInvalid: true } : { suppressDoctorStdout: true }),
+    });
+    expect(ensureCliPluginRegistryLoadedMock.mock.calls).toEqual(
+      overrides ? [[{ scope: "all", routeLogsToStderr: false }]] : [],
+    );
   });
 
-  it("forwards startup policy into bootstrap defaults and overrides", async () => {
-    const statusRuntime = {} as never;
-    await mod.ensureCliExecutionBootstrap({
-      runtime: statusRuntime,
-      commandPath: ["status"],
-      startupPolicy: {
-        suppressDoctorStdout: true,
-        hideBanner: false,
-        skipConfigGuard: false,
-        loadPlugins: false,
-        pluginRegistry: { scope: "channels" },
-      },
+  it("prepares fresh snapshots asynchronously without runtime activation ownership", async () => {
+    const root = tempDirs.make("openclaw-cli-snapshot-preparation-");
+    const configPath = path.join(root, "openclaw.json");
+    const env = {
+      HOME: root,
+      USERPROFILE: root,
+      OPENCLAW_CONFIG_PATH: configPath,
+      OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1",
+      OPENCLAW_STATE_DIR: path.join(root, "state"),
+      VITEST: "true",
+    };
+    vi.stubEnv("OPENCLAW_CONFIG_PATH", configPath);
+    const [{ createConfigIoContext }, snapshots, metadata, runtime, lifecycle, state] =
+      await Promise.all([
+        import("../config/io.context.js"),
+        import("../config/io.snapshot.js"),
+        import("../config/io.plugin-metadata.js"),
+        import("../config/runtime-snapshot.js"),
+        import("../plugins/plugin-metadata-lifecycle.js"),
+        import("../state/openclaw-state-db.js"),
+      ]);
+    const context = createConfigIoContext({
+      configPath,
+      env,
+      homedir: () => root,
+      observe: false,
     });
-
-    expect(ensureCliCommandBootstrapMock).toHaveBeenCalledWith({
-      runtime: statusRuntime,
-      commandPath: ["status"],
-      suppressDoctorStdout: true,
-      allowInvalid: undefined,
-      loadPlugins: false,
-      pluginRegistry: { scope: "channels" },
-      skipConfigGuard: false,
+    const prepare = vi.spyOn(metadata, "resolveConfigWidePluginMetadataSnapshotAsync");
+    ensureConfigReadyMock.mockImplementationOnce(async () => {
+      expect(runtime.hasManagedRuntimeConfigWriteOwner(configPath)).toBe(false);
+      await expect(
+        runtime.preflightManagedRuntimeConfigWrite(
+          configPath,
+          {},
+          { requireImmediateApplication: true },
+        ),
+      ).rejects.toThrow("The Gateway cannot apply this activation");
+      for (const port of [19001, 19002]) {
+        fs.writeFileSync(
+          configPath,
+          JSON.stringify({ gateway: { mode: "local", port }, plugins: { enabled: false } }),
+        );
+        const result = await snapshots.readConfigFileSnapshotWithPluginMetadataFromContext(
+          context,
+          {
+            allowCurrentPluginMetadata: false,
+          },
+        );
+        expect(result.snapshot).toMatchObject({
+          issues: [],
+          valid: true,
+          config: { gateway: { port } },
+        });
+        expect(result.pluginMetadataSnapshot).toBeDefined();
+      }
     });
-
-    const messageRuntime = {} as never;
-    await mod.ensureCliExecutionBootstrap({
-      runtime: messageRuntime,
-      commandPath: ["message", "send"],
-      startupPolicy: {
-        suppressDoctorStdout: false,
-        hideBanner: false,
-        skipConfigGuard: false,
-        loadPlugins: false,
-        pluginRegistry: { scope: "all" },
-      },
-      allowInvalid: true,
-      loadPlugins: true,
-    });
-
-    expect(ensureCliCommandBootstrapMock).toHaveBeenLastCalledWith({
-      runtime: messageRuntime,
-      commandPath: ["message", "send"],
-      suppressDoctorStdout: false,
-      allowInvalid: true,
-      loadPlugins: true,
-      pluginRegistry: { scope: "all" },
-      skipConfigGuard: false,
-    });
+    try {
+      await mod.ensureCliExecutionBootstrap({
+        runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
+        commandPath: ["doctor"],
+        startupPolicy: startupPolicy({ hideBanner: true, pluginRegistry: { scope: "all" } }),
+      });
+      expect(prepare).toHaveBeenCalledTimes(2);
+    } finally {
+      prepare.mockRestore();
+      vi.unstubAllEnvs();
+      lifecycle.clearPluginMetadataLifecycleCaches();
+      state.closeOpenClawStateDatabaseForTest();
+    }
   });
 });

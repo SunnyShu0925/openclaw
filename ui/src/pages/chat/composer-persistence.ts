@@ -1,631 +1,727 @@
-import type { ReactiveController, ReactiveControllerHost } from "lit";
+import type { DurableComposerDraftScope } from "../../lib/chat/composer-draft-store.runtime.ts";
+import { updateHumanMentions } from "../../lib/chat/human-mentions.ts";
+import { nextDraftRevision } from "../../lib/chat/outbox-store-draft-state.ts";
+import type { StoredChatOutboxScope } from "../../lib/chat/outbox-store-scope.ts";
+import { resolveStoredUiConversationIdentity } from "../../lib/sessions/session-key.ts";
+import { releaseChatAttachmentPayloads } from "./attachment-payload-store.ts";
+import { replaceChatOutboxQueue } from "./chat-outbox-queue.ts";
 import type {
-  ChatAttachment,
-  ChatQueueItem,
-  ChatQueueSkillWorkshopRevision,
-} from "../../lib/chat/chat-types.ts";
+  ComposerDictationRecoveryTarget,
+  DictationDraftResult,
+} from "./composer-dictation-recovery.ts";
 import {
-  DEFAULT_AGENT_ID,
-  normalizeAgentId,
-  parseAgentSessionKey,
-} from "../../lib/sessions/session-key.ts";
-// Control UI chat module implements composer persistence behavior.
-import { getSafeSessionStorage } from "../../local-storage.ts";
-import { getChatAttachmentDataUrl } from "./attachment-payload-store.ts";
-import type { RealtimeTalkOptions } from "./components/chat-realtime-controls.ts";
+  draftMetadata,
+  loadChatComposerState,
+  loadCapturedChatComposerState,
+  markChatComposerEdit,
+  persistCapturedChatComposerStateResult,
+} from "./composer-draft-storage.ts";
+import { chatAttachmentDraftSignature, normalizeChatComposerDraft } from "./composer-draft.ts";
+import { reportChatComposerDraftStorageError } from "./composer-persistence-feedback.ts";
+import { captureChatComposerDraftSnapshot } from "./composer-persistence-snapshot.ts";
+import {
+  type captureChatComposerOwner,
+  resolveChatComposerDurableScope,
+  isChatComposerOwnerCurrent,
+  isIncognitoComposerScope,
+  type ChatComposerPersistenceState,
+  type DurableChatComposerPersistenceState,
+  type ChatComposerDraftSnapshot,
+  type RestoreOptions,
+  type ChatComposerPersistResult,
+  type ChatComposerPersistStatus,
+  type StoredChatComposerSnapshot,
+} from "./composer-persistence-state.ts";
+import {
+  DurableChatComposerPersistence,
+  durableComposerScopeIdentity,
+  loadDurableComposerStore,
+  writeDurableComposerSnapshot,
+} from "./durable-composer-persistence.ts";
+import { chatDraftForPersistence, resetChatInputHistoryNavigation } from "./input-history.ts";
 
-const STORAGE_KEY_PREFIX = "openclaw.control.chatComposer.v1:";
-const MAX_STORED_SESSIONS = 20;
-const MAX_STORED_QUEUE_ITEMS = 50;
-export const CHAT_COMPOSER_DRAFT_PERSIST_DELAY_MS = 200;
-export const INTERRUPTED_MODEL_WAIT_ERROR =
-  "Model selection was interrupted. Review and retry when ready.";
+const CHAT_COMPOSER_DRAFT_PERSIST_DELAY_MS = 200;
 
-type ChatComposerPersistenceState = {
-  settings?: { gatewayUrl?: string | null };
-  assistantAgentId?: string | null;
-  agentsList?: { defaultId?: string | null; mainKey?: string | null } | null;
-  hello?: {
-    snapshot?: unknown;
-  } | null;
-  sessionKey: string;
-  chatMessage: string;
-  chatQueue: ChatQueueItem[];
-  realtimeTalkOptions?: RealtimeTalkOptions;
-};
-
-export type ChatComposerScope = Pick<
-  ChatComposerPersistenceState,
-  "settings" | "assistantAgentId" | "agentsList" | "hello"
->;
-
-type StoredComposerSession = {
-  draft?: string;
-  queue?: ChatQueueItem[];
-  realtimeTalkOptions?: RealtimeTalkOptions;
-  updatedAt: number;
-};
-
-type StoredComposerState = {
-  version: 1;
-  sessions: Record<string, StoredComposerSession>;
-};
-
-type RestoreOptions = {
-  preserveCurrent?: boolean;
-  sessionKey?: string;
-};
-
-function storageKeyForGateway(gatewayUrl: string | null | undefined): string {
-  const scope = gatewayUrl?.trim() || "default";
-  return `${STORAGE_KEY_PREFIX}${encodeURIComponent(scope).slice(0, 240)}`;
+function matchesStoredMetadata(
+  stored: StoredChatComposerSnapshot | null,
+  mentions: ChatComposerPersistenceState["chatMentions"],
+  goalMode: ChatComposerPersistenceState["chatGoalDraftMode"],
+  replyTarget: ChatComposerPersistenceState["chatReplyTarget"],
+) {
+  return (
+    draftMetadata(stored?.mentions, stored?.goalMode, stored?.replyTarget) ===
+    draftMetadata(mentions, goalMode, replyTarget)
+  );
 }
 
-function readHelloDefaultAgentId(state: Pick<ChatComposerPersistenceState, "hello">) {
-  const snapshot = state.hello?.snapshot;
-  if (!snapshot || typeof snapshot !== "object") {
-    return undefined;
-  }
-  const defaults = (snapshot as { sessionDefaults?: unknown }).sessionDefaults;
-  if (!defaults || typeof defaults !== "object") {
-    return undefined;
-  }
-  const defaultAgentId = (defaults as { defaultAgentId?: unknown }).defaultAgentId;
-  return typeof defaultAgentId === "string" && defaultAgentId.trim()
-    ? defaultAgentId.trim()
-    : undefined;
-}
-
-function resolveComposerAgentScope(
-  state: Pick<ChatComposerPersistenceState, "assistantAgentId" | "agentsList" | "hello">,
-  sessionKey: string,
-): string {
-  const parsed = parseAgentSessionKey(sessionKey);
-  if (parsed) {
-    return normalizeAgentId(parsed.agentId);
-  }
-  const defaultAgentId =
-    state.assistantAgentId?.trim() ||
-    state.agentsList?.defaultId?.trim() ||
-    readHelloDefaultAgentId(state) ||
-    DEFAULT_AGENT_ID;
-  return normalizeAgentId(defaultAgentId);
-}
-
-function storageSessionKeyForState(
-  state: Pick<ChatComposerPersistenceState, "assistantAgentId" | "agentsList" | "hello">,
-  sessionKey: string,
-): string {
-  const agentId = resolveComposerAgentScope(state, sessionKey);
-  return `${sessionKey}\u0000agent:${agentId}`;
-}
-
-function readStore(storage: Storage, key: string): StoredComposerState {
-  const raw = storage.getItem(key);
-  if (!raw) {
-    return { version: 1, sessions: {} };
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<StoredComposerState>;
-    if (
-      !parsed ||
-      parsed.version !== 1 ||
-      !parsed.sessions ||
-      typeof parsed.sessions !== "object"
-    ) {
-      return { version: 1, sessions: {} };
-    }
-    const sessions: Record<string, StoredComposerSession> = {};
-    for (const [sessionKey, value] of Object.entries(parsed.sessions)) {
-      const session = normalizeStoredSession(value);
-      if (session) {
-        sessions[sessionKey] = session;
-      }
-    }
-    return { version: 1, sessions };
-  } catch {
-    return { version: 1, sessions: {} };
-  }
-}
-
-function writeStore(storage: Storage, key: string, store: StoredComposerState): void {
-  const entries = Object.entries(store.sessions)
-    .toSorted((a, b) => b[1].updatedAt - a[1].updatedAt)
-    .slice(0, MAX_STORED_SESSIONS);
-  if (entries.length === 0) {
-    storage.removeItem(key);
-    return;
-  }
-  storage.setItem(key, JSON.stringify({ version: 1, sessions: Object.fromEntries(entries) }));
-}
-
-function normalizeOptionalString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-function normalizeOptionalBoolean(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined;
-}
-
-function normalizeRealtimeTalkOptions(value: unknown): RealtimeTalkOptions | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const entry = value as Record<string, unknown>;
-  const model = typeof entry.model === "string" ? entry.model : "";
-  const voice = typeof entry.voice === "string" ? entry.voice : "";
-  const vadThreshold = typeof entry.vadThreshold === "string" ? entry.vadThreshold : "";
-  if (!model && !voice && !vadThreshold) {
-    return undefined;
-  }
-  return { model, voice, vadThreshold };
-}
-
-function normalizeChatAttachment(value: unknown): ChatAttachment | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  const entry = value as Record<string, unknown>;
-  const id = normalizeOptionalString(entry.id);
-  const mimeType = normalizeOptionalString(entry.mimeType);
-  if (!id || !mimeType) {
-    return null;
-  }
-  const restored: ChatAttachment = { id, mimeType };
-  const fileName = normalizeOptionalString(entry.fileName);
-  if (fileName) {
-    restored.fileName = fileName;
-  }
-  if (typeof entry.sizeBytes === "number" && Number.isFinite(entry.sizeBytes)) {
-    restored.sizeBytes = entry.sizeBytes;
-  }
-  const dataUrl = normalizeOptionalString(entry.dataUrl);
-  if (dataUrl) {
-    restored.dataUrl = dataUrl;
-  }
-  return restored;
-}
-
-function serializeChatAttachment(attachment: ChatAttachment): ChatAttachment | null {
-  const dataUrl = getChatAttachmentDataUrl(attachment);
-  if (!dataUrl) {
-    return null;
-  }
-  return {
-    id: attachment.id,
-    mimeType: attachment.mimeType,
-    ...(attachment.fileName ? { fileName: attachment.fileName } : {}),
-    ...(typeof attachment.sizeBytes === "number" ? { sizeBytes: attachment.sizeBytes } : {}),
-    dataUrl,
-  };
-}
-
-function normalizeSkillWorkshopRevision(
-  value: unknown,
-): ChatQueueSkillWorkshopRevision | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-  const entry = value as Record<string, unknown>;
-  const proposalId = normalizeOptionalString(entry.proposalId);
-  if (!proposalId) {
-    return undefined;
-  }
-  const agentId = normalizeOptionalString(entry.agentId);
-  return {
-    proposalId,
-    ...(agentId ? { agentId: normalizeAgentId(agentId) } : {}),
-  };
-}
-
-function serializeQueueItem(item: ChatQueueItem): ChatQueueItem | null {
-  const id = normalizeOptionalString(item.id);
-  const text = typeof item.text === "string" ? item.text : "";
-  if (!id || (!text.trim() && !item.attachments?.length)) {
-    return null;
-  }
-  if (item.pendingRunId) {
-    return null;
-  }
-  if (item.sendState === "sending") {
-    return null;
-  }
-  const attachments = item.attachments?.map(serializeChatAttachment) ?? [];
-  if (item.attachments?.length && attachments.some((attachment) => attachment === null)) {
-    return null;
-  }
-  const sendState =
-    item.sendState === "failed" ||
-    item.sendState === "waiting-reconnect" ||
-    item.sendState === "waiting-model"
-      ? item.sendState
-      : undefined;
-  const skillWorkshopRevision = normalizeSkillWorkshopRevision(item.skillWorkshopRevision);
-  return {
-    id,
-    text,
-    createdAt:
-      typeof item.createdAt === "number" && Number.isFinite(item.createdAt)
-        ? item.createdAt
-        : Date.now(),
-    ...(item.kind === "queued" || item.kind === "steered" ? { kind: item.kind } : {}),
-    ...(attachments.length ? { attachments: attachments as ChatAttachment[] } : {}),
-    ...(typeof item.refreshSessions === "boolean" ? { refreshSessions: item.refreshSessions } : {}),
-    ...(item.localCommandArgs ? { localCommandArgs: item.localCommandArgs } : {}),
-    ...(item.localCommandName ? { localCommandName: item.localCommandName } : {}),
-    ...(item.sessionKey ? { sessionKey: item.sessionKey } : {}),
-    ...(item.agentId ? { agentId: item.agentId } : {}),
-    ...(skillWorkshopRevision ? { skillWorkshopRevision } : {}),
-    ...(sendState ? { sendState } : {}),
-    ...(item.sendError ? { sendError: item.sendError } : {}),
-    ...(item.sendRunId ? { sendRunId: item.sendRunId } : {}),
-    ...(typeof item.sendAttempts === "number" && Number.isFinite(item.sendAttempts)
-      ? { sendAttempts: item.sendAttempts }
-      : {}),
-  };
-}
-
-function normalizeQueueItem(value: unknown): ChatQueueItem | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  const entry = value as Record<string, unknown>;
-  const id = normalizeOptionalString(entry.id);
-  const text = typeof entry.text === "string" ? entry.text : "";
-  const createdAt =
-    typeof entry.createdAt === "number" && Number.isFinite(entry.createdAt)
-      ? entry.createdAt
-      : Date.now();
-  if (!id || (!text.trim() && !Array.isArray(entry.attachments))) {
-    return null;
-  }
-  const attachments = Array.isArray(entry.attachments)
-    ? entry.attachments
-        .map(normalizeChatAttachment)
-        .filter((item): item is ChatAttachment => item !== null)
-    : [];
-  const item: ChatQueueItem = { id, text, createdAt };
-  if (entry.kind === "queued" || entry.kind === "steered") {
-    item.kind = entry.kind;
-  }
-  if (attachments.length) {
-    item.attachments = attachments;
-  }
-  const refreshSessions = normalizeOptionalBoolean(entry.refreshSessions);
-  if (refreshSessions !== undefined) {
-    item.refreshSessions = refreshSessions;
-  }
-  if (entry.sendState === "failed" || entry.sendState === "waiting-reconnect") {
-    item.sendState = entry.sendState;
-  } else if (entry.sendState === "waiting-model") {
-    item.sendState = "failed";
-    item.sendError = INTERRUPTED_MODEL_WAIT_ERROR;
-  }
-  const sendError = normalizeOptionalString(entry.sendError);
-  if (sendError) {
-    item.sendError = sendError;
-  }
-  const sendRunId = normalizeOptionalString(entry.sendRunId);
-  if (sendRunId) {
-    item.sendRunId = sendRunId;
-  }
-  if (typeof entry.sendAttempts === "number" && Number.isFinite(entry.sendAttempts)) {
-    item.sendAttempts = entry.sendAttempts;
-  }
-  const localCommandArgs = normalizeOptionalString(entry.localCommandArgs);
-  if (localCommandArgs) {
-    item.localCommandArgs = localCommandArgs;
-  }
-  const localCommandName = normalizeOptionalString(entry.localCommandName);
-  if (localCommandName) {
-    item.localCommandName = localCommandName;
-  }
-  const sessionKey = normalizeOptionalString(entry.sessionKey);
-  if (sessionKey) {
-    item.sessionKey = sessionKey;
-  }
-  const agentId = normalizeOptionalString(entry.agentId);
-  if (agentId) {
-    item.agentId = normalizeAgentId(agentId);
-  }
-  const skillWorkshopRevision = normalizeSkillWorkshopRevision(entry.skillWorkshopRevision);
-  if (skillWorkshopRevision) {
-    item.skillWorkshopRevision = skillWorkshopRevision;
-  }
-  return item;
-}
-
-function normalizeStoredSession(value: unknown): StoredComposerSession | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  const entry = value as Record<string, unknown>;
-  const draft = typeof entry.draft === "string" ? entry.draft : undefined;
-  const queue = Array.isArray(entry.queue)
-    ? entry.queue
-        .slice(0, MAX_STORED_QUEUE_ITEMS)
-        .map(normalizeQueueItem)
-        .filter((item): item is ChatQueueItem => item !== null)
-    : undefined;
-  const realtimeTalkOptions = normalizeRealtimeTalkOptions(entry.realtimeTalkOptions);
-  if (!draft && (!queue || queue.length === 0) && !realtimeTalkOptions) {
-    return null;
-  }
-  return {
-    ...(draft ? { draft } : {}),
-    ...(queue && queue.length > 0 ? { queue } : {}),
-    ...(realtimeTalkOptions ? { realtimeTalkOptions } : {}),
-    updatedAt:
-      typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt)
-        ? entry.updatedAt
-        : Date.now(),
-  };
-}
-
-export function loadChatComposerSnapshot(
-  state: Pick<
-    ChatComposerPersistenceState,
-    "settings" | "assistantAgentId" | "agentsList" | "hello"
-  >,
-  sessionKey: string,
-): { draft: string; queue: ChatQueueItem[]; realtimeTalkOptions?: RealtimeTalkOptions } | null {
-  const storage = getSafeSessionStorage();
-  if (!storage) {
-    return null;
-  }
-  try {
-    const key = storageKeyForGateway(state.settings?.gatewayUrl);
-    const storeSessionKey = storageSessionKeyForState(state, sessionKey);
-    const session = normalizeStoredSession(readStore(storage, key).sessions[storeSessionKey]);
-    if (!session) {
-      return null;
-    }
-    return {
-      draft: session.draft ?? "",
-      queue: session.queue ?? [],
-      ...(session.realtimeTalkOptions ? { realtimeTalkOptions: session.realtimeTalkOptions } : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function persistChatComposerState(
+function writeTabSnapshot(
   state: ChatComposerPersistenceState,
-  sessionKey: string = state.sessionKey,
-): void {
-  const storage = getSafeSessionStorage();
-  if (!storage || !sessionKey.trim()) {
-    return;
-  }
-  try {
-    const key = storageKeyForGateway(state.settings?.gatewayUrl);
-    const store = readStore(storage, key);
-    const storeSessionKey = storageSessionKeyForState(state, sessionKey);
-    const draft = state.chatMessage;
-    const queue = state.chatQueue
-      .slice(0, MAX_STORED_QUEUE_ITEMS)
-      .map(serializeQueueItem)
-      .filter((item): item is ChatQueueItem => item !== null);
-    const realtimeTalkOptions = normalizeRealtimeTalkOptions(state.realtimeTalkOptions);
-    if (!draft && queue.length === 0 && !realtimeTalkOptions) {
-      delete store.sessions[storeSessionKey];
-    } else {
-      store.sessions[storeSessionKey] = {
-        ...(draft ? { draft } : {}),
-        ...(queue.length > 0 ? { queue } : {}),
-        ...(realtimeTalkOptions ? { realtimeTalkOptions } : {}),
-        updatedAt: Date.now(),
-      };
-    }
-    writeStore(storage, key, store);
-  } catch {
-    // Best-effort only: quota and privacy-mode storage errors should not break chat.
-  }
+  snapshot: ChatComposerDraftSnapshot,
+  attachmentVersion: string | undefined,
+  expectedDraftRevision?: number,
+) {
+  return persistCapturedChatComposerStateResult(state, snapshot, {
+    draft: snapshot.chatMessage,
+    mentions: snapshot.mentions,
+    goalMode: snapshot.goalMode,
+    replyTarget: snapshot.replyTarget,
+    draftRevision: snapshot.draftRevision,
+    attachmentVersion,
+    expectedDraftRevision,
+  });
 }
 
-export function removeStoredChatComposerQueueItem(
-  state: Pick<
-    ChatComposerPersistenceState,
-    "settings" | "assistantAgentId" | "agentsList" | "hello"
-  >,
-  sessionKey: string,
-  id: string,
-): void {
-  const storage = getSafeSessionStorage();
-  if (!storage || !sessionKey.trim() || !id.trim()) {
-    return;
-  }
-  try {
-    const key = storageKeyForGateway(state.settings?.gatewayUrl);
-    const store = readStore(storage, key);
-    const storeSessionKey = storageSessionKeyForState(state, sessionKey);
-    const session = normalizeStoredSession(store.sessions[storeSessionKey]);
-    if (!session?.queue?.length) {
-      return;
-    }
-    const queue = session.queue.filter((item) => item.id !== id);
-    if (!session.draft && queue.length === 0 && !session.realtimeTalkOptions) {
-      delete store.sessions[storeSessionKey];
-    } else {
-      store.sessions[storeSessionKey] = {
-        ...(session.draft ? { draft: session.draft } : {}),
-        ...(queue.length ? { queue } : {}),
-        ...(session.realtimeTalkOptions
-          ? { realtimeTalkOptions: session.realtimeTalkOptions }
-          : {}),
-        updatedAt: Date.now(),
-      };
-    }
-    writeStore(storage, key, store);
-  } catch {
-    // Best-effort only: queue persistence must not make cancellation fail.
-  }
-}
-
-export function persistStoredChatComposerQueue(
-  state: ChatComposerScope,
-  sessionKey: string,
-  queue: ChatQueueItem[],
-): void {
-  const storage = getSafeSessionStorage();
-  if (!storage || !sessionKey.trim()) {
-    return;
-  }
-  try {
-    const key = storageKeyForGateway(state.settings?.gatewayUrl);
-    const store = readStore(storage, key);
-    const storeSessionKey = storageSessionKeyForState(state, sessionKey);
-    const session = normalizeStoredSession(store.sessions[storeSessionKey]);
-    const serializedQueue = queue
-      .slice(0, MAX_STORED_QUEUE_ITEMS)
-      .map(serializeQueueItem)
-      .filter((item): item is ChatQueueItem => item !== null);
-    if (!session?.draft && serializedQueue.length === 0 && !session?.realtimeTalkOptions) {
-      delete store.sessions[storeSessionKey];
-    } else {
-      store.sessions[storeSessionKey] = {
-        ...(session?.draft ? { draft: session.draft } : {}),
-        ...(serializedQueue.length ? { queue: serializedQueue } : {}),
-        ...(session?.realtimeTalkOptions
-          ? { realtimeTalkOptions: session.realtimeTalkOptions }
-          : {}),
-        updatedAt: Date.now(),
-      };
-    }
-    writeStore(storage, key, store);
-  } catch {
-    // Best-effort only: queue persistence must not make send recovery fail.
-  }
-}
-
-export function restoreChatComposerState(
+function restoreChatComposerState(
   state: ChatComposerPersistenceState,
   options: RestoreOptions = {},
 ): boolean {
+  state.chatMessage = normalizeChatComposerDraft(state.chatMessage);
   const sessionKey = options.sessionKey ?? state.sessionKey;
-  const snapshot = loadChatComposerSnapshot(state, sessionKey);
+  const snapshot = loadChatComposerState(state, sessionKey).snapshot;
   if (!snapshot) {
     return false;
   }
-  if (!options.preserveCurrent || !state.chatMessage) {
+  if (
+    !isIncognitoComposerScope(state, resolveStoredUiConversationIdentity(state, sessionKey)) &&
+    (!options.preserveCurrent ||
+      (!state.chatMessage && !state.chatGoalDraftMode && !state.chatReplyTarget))
+  ) {
+    resetChatInputHistoryNavigation(state);
     state.chatMessage = snapshot.draft;
+    state.chatMentions = snapshot.mentions;
+    state.chatGoalDraftMode = snapshot.goalMode ?? null;
+    state.chatReplyTarget = snapshot.replyTarget ?? null;
   }
   if ((!options.preserveCurrent && snapshot.queue.length > 0) || state.chatQueue.length === 0) {
-    state.chatQueue = snapshot.queue;
-  }
-  if (snapshot.realtimeTalkOptions) {
-    state.realtimeTalkOptions = snapshot.realtimeTalkOptions;
+    replaceChatOutboxQueue(state, snapshot.queue);
   }
   return true;
 }
 
-export class ChatComposerPersistenceController implements ReactiveController {
-  private timer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  private ready = false;
-  private lastPersisted: {
-    sessionKey: string;
-    chatMessage: string;
-    chatQueue: ChatQueueItem[];
-    realtimeTalkOptions?: RealtimeTalkOptions;
-  } | null = null;
+export class ChatComposerPersistence {
+  #timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  #ready = false;
+  #pending: ChatComposerDraftSnapshot | null = null;
+  #publishing = false;
+  #lastPersisted: ChatComposerDraftSnapshot | null = null;
+  #committedDraftRevision = 0;
+  #latestDraftRevision = 0;
+  #durableRestoreProtected = false;
+  #durableOwner: ReturnType<typeof captureChatComposerOwner> | null = null;
+  #durableRetiredScopeKey = "";
+  #forceDurableOwnerRestore = false;
+  readonly #durablePersistence = new DurableChatComposerPersistence(
+    (operation) => {
+      const state = this.#getState();
+      if (!state) {
+        return;
+      }
+      reportChatComposerDraftStorageError(state, operation);
+    },
+    () => this.persistChangedState(),
+  );
+
+  readonly #getState: () => DurableChatComposerPersistenceState | undefined;
+  readonly #onRestored: () => void;
 
   constructor(
-    host: ReactiveControllerHost,
-    private readonly getState: () => ChatComposerPersistenceState | undefined,
+    getState: () => DurableChatComposerPersistenceState | undefined,
+    onRestored: () => void = () => {},
   ) {
-    host.addController(this);
+    this.#getState = getState;
+    this.#onRestored = onRestored;
   }
 
-  hostDisconnected() {
-    this.stop();
+  get active(): boolean {
+    return this.#ready;
+  }
+
+  get durableScope() {
+    const state = this.#getState();
+    return state ? this.#resolveDurableScope(state) : null;
+  }
+
+  get presentationOwner() {
+    return this.#lastPersisted?.owner;
+  }
+
+  get restoring(): Promise<void> {
+    return this.#durablePersistence.restoring;
+  }
+
+  get draftRevision(): number {
+    return this.#latestDraftRevision;
+  }
+
+  dictationRecovery(
+    sessionId: string,
+    eligible: () => boolean,
+  ): ComposerDictationRecoveryTarget | undefined {
+    const scope = this.durableScope;
+    if (!scope || !this.#ready) {
+      return undefined;
+    }
+    const identity = durableComposerScopeIdentity(scope);
+    const isCurrent = () => {
+      const active = this.durableScope;
+      return (
+        this.#ready &&
+        eligible() &&
+        active !== null &&
+        durableComposerScopeIdentity(active) === identity
+      );
+    };
+    return {
+      sessionId,
+      scopeIdentity: identity,
+      list: async () => {
+        const { readDurableComposerDraft } = await loadDurableComposerStore();
+        const result = await readDurableComposerDraft(scope);
+        return isCurrent() && result.status !== "storage-failed"
+          ? (result.pendingDictationIds ?? [])
+          : [];
+      },
+      track: async (id, canTrack) => {
+        const { updatePendingComposerDictation } = await loadDurableComposerStore();
+        return (
+          (
+            await updatePendingComposerDictation(scope, {
+              add: id,
+              isCurrent: () => isCurrent() && canTrack(),
+            })
+          ).status === "persisted"
+        );
+      },
+      discard: async (id) => {
+        const { updatePendingComposerDictation } = await loadDurableComposerStore();
+        return (await updatePendingComposerDictation(scope, { remove: id })).status === "persisted";
+      },
+      commit: (id, prepare, canApply) =>
+        this.#commitDictation(id, prepare, () => isCurrent() && canApply()),
+    };
+  }
+
+  async #commitDictation(
+    recordingId: string,
+    prepare: (draft: string) => string | undefined,
+    canApply: () => boolean,
+  ): Promise<DictationDraftResult> {
+    await this.restoring;
+    const state = this.#getState();
+    if (!state || !canApply() || this.#publishing) {
+      return undefined;
+    }
+    this.persistNow();
+    const text = prepare(normalizeChatComposerDraft(state.chatMessage));
+    if (text === undefined) {
+      return undefined;
+    }
+    const revision = this.#latestDraftRevision;
+    const snapshot = this.#snapshot(state, nextDraftRevision(revision));
+    const durable = snapshot.durable;
+    if (!durable || !isChatComposerOwnerCurrent(state, snapshot.owner)) {
+      return undefined;
+    }
+    const signature = this.#currentContentSignature(state);
+    const current = () =>
+      canApply() &&
+      this.#latestDraftRevision === revision &&
+      this.#currentContentSignature(state) === signature;
+    snapshot.chatMessage = durable.text = normalizeChatComposerDraft(text);
+    snapshot.mentions = durable.mentions = updateHumanMentions(
+      state.chatMessage,
+      durable.text,
+      state.chatMentions,
+    );
+    const { result, payloadUnavailable } = await writeDurableComposerSnapshot({
+      ...durable,
+      expectedWriteId: durable.expectedRevision ? this.#lastPersisted?.durable?.writeId : undefined,
+      consumeDictation: { recordingId, isCurrent: current },
+    });
+    if (result.status === "dictation-missing") {
+      return "handled";
+    }
+    if (result.status === "conflict") {
+      if (current()) {
+        this.#durablePersistence.resetRestoreScope();
+        this.#synchronizeDurablePersistence();
+      }
+      return undefined;
+    }
+    if (result.status !== "persisted" && result.status !== "payload-too-large") {
+      reportChatComposerDraftStorageError(state, "save");
+      return undefined;
+    }
+    if (payloadUnavailable || result.status === "payload-too-large") {
+      reportChatComposerDraftStorageError(state, "save");
+    }
+    if (!current()) {
+      return "handled";
+    }
+    resetChatInputHistoryNavigation(state);
+    state.chatMessage = snapshot.chatMessage;
+    state.chatMentions = snapshot.mentions;
+    this.#latestDraftRevision = this.#committedDraftRevision = snapshot.draftRevision;
+    this.#lastPersisted = snapshot;
+    writeTabSnapshot(state, snapshot, durable.attachmentVersion);
+    this.#onRestored();
+    return "saved";
   }
 
   start() {
-    const state = this.getState();
+    const state = this.#getState();
     if (!state) {
       return;
     }
-    this.ready = true;
-    this.lastPersisted = this.snapshot(state);
+    this.#ready = true;
+    this.#pending = null;
+    const stored = this.#adoptStoredBaseline(state);
+    const draft = chatDraftForPersistence(state);
+    this.#durableRestoreProtected =
+      (state.chatAttachments?.length ?? 0) > 0 ||
+      (stored?.draft ?? "") !== draft.chatMessage ||
+      !matchesStoredMetadata(
+        stored,
+        draft.chatMentions,
+        state.chatGoalDraftMode,
+        state.chatReplyTarget,
+      );
+    this.#synchronizeDurablePersistence();
   }
 
   stop() {
     this.persistNow();
-    this.ready = false;
-    this.clearTimer();
+    this.#ready = false;
+    this.#durablePersistence.resetRestoreScope();
+    this.#pending = null;
+    this.#clearTimer();
   }
 
   restore(options: RestoreOptions = {}): boolean {
-    const state = this.getState();
+    const state = this.#getState();
     if (!state) {
       return false;
     }
     const restored = restoreChatComposerState(state, options);
-    this.lastPersisted = this.snapshot(state);
+    this.#pending = null;
+    this.#clearTimer();
+    this.#adoptStoredBaseline(state);
+    this.#durableRestoreProtected = false;
+    this.#onRestored();
     return restored;
   }
 
+  #adoptStoredBaseline(state: DurableChatComposerPersistenceState, useLatestAttempt = false) {
+    const { revisions, snapshot: stored } = loadChatComposerState(state, state.sessionKey);
+    this.#committedDraftRevision = revisions.committed;
+    this.#latestDraftRevision = revisions.latestAttempt;
+    const revision = useLatestAttempt ? revisions.latestAttempt : revisions.committed;
+    this.#lastPersisted = this.#snapshot(state, revision, revision, stored?.attachmentVersion);
+    this.#durablePersistence.resetRestoreScope();
+    return stored;
+  }
+
   schedule() {
-    this.persist(false);
-  }
-
-  persistNow() {
-    this.persist(true);
-  }
-
-  persistChangedState() {
-    const state = this.getState();
-    if (
-      this.lastPersisted?.chatQueue !== state?.chatQueue ||
-      this.lastPersisted?.realtimeTalkOptions !== state?.realtimeTalkOptions
-    ) {
-      this.persistNow();
-    }
-  }
-
-  private persist(immediate: boolean) {
-    const state = this.getState();
-    if (!this.ready || !state || this.isUnchanged(state)) {
+    const state = this.#getState();
+    if (!this.#ready || !state) {
       return;
     }
-    this.clearTimer();
-    if (!immediate) {
-      this.timer = globalThis.setTimeout(
-        () => this.persistNow(),
-        CHAT_COMPOSER_DRAFT_PERSIST_DELAY_MS,
-      );
+    const unchanged = this.#isUnchanged(state);
+    if (unchanged && !this.#pending) {
+      this.#clearTimer();
       return;
     }
-    persistChatComposerState(state);
-    this.lastPersisted = this.snapshot(state);
-  }
-
-  private clearTimer() {
-    if (this.timer === null) {
-      return;
+    if (!unchanged || !this.#pending || !this.#matchesCurrentContent(this.#pending, state)) {
+      const baseline = Math.max(this.#latestDraftRevision, this.#pending?.draftRevision ?? 0);
+      const draftRevision = nextDraftRevision(baseline);
+      this.#latestDraftRevision = draftRevision;
+      this.#pending = this.#snapshot(state, draftRevision);
+      markChatComposerEdit(state, draftRevision);
     }
-    globalThis.clearTimeout(this.timer);
-    this.timer = null;
-  }
-
-  private isUnchanged(state: ChatComposerPersistenceState): boolean {
-    const last = this.lastPersisted;
-    return Boolean(
-      last &&
-      last.sessionKey === state.sessionKey &&
-      last.chatMessage === state.chatMessage &&
-      last.chatQueue === state.chatQueue &&
-      last.realtimeTalkOptions === state.realtimeTalkOptions,
+    this.#clearTimer();
+    this.#timer = globalThis.setTimeout(
+      () => this.persistNow(),
+      CHAT_COMPOSER_DRAFT_PERSIST_DELAY_MS,
     );
   }
 
-  private snapshot(state: ChatComposerPersistenceState) {
-    return {
-      sessionKey: state.sessionKey,
-      chatMessage: state.chatMessage,
-      chatQueue: state.chatQueue,
-      realtimeTalkOptions: state.realtimeTalkOptions,
+  persistNow() {
+    const state = this.#getState();
+    if (!this.#ready || !state || this.#publishing) {
+      return;
+    }
+    let snapshot = this.#pending;
+    if (!snapshot) {
+      if (this.#isUnchanged(state)) {
+        return;
+      }
+      snapshot = this.#snapshot(state, nextDraftRevision(this.#latestDraftRevision));
+      this.#latestDraftRevision = snapshot.draftRevision;
+    }
+    this.#clearTimer();
+    this.#persistSnapshot(state, snapshot);
+  }
+
+  persistChangedState() {
+    if (this.#pending) {
+      this.persistNow();
+    }
+    this.#synchronizeDurablePersistence();
+    this.persistNow();
+  }
+
+  scopeForRouteSwitch(): StoredChatOutboxScope | null {
+    const state = this.#getState();
+    if (!state) {
+      return null;
+    }
+    return (
+      (this.#pending ?? (this.#isUnchanged(state) ? this.#lastPersisted : null))?.scope ??
+      resolveStoredUiConversationIdentity(state, state.sessionKey)
+    );
+  }
+
+  persistForRouteSwitchResult(): ChatComposerPersistResult {
+    const state = this.#getState();
+    if (!state) {
+      return { status: "persisted" };
+    }
+    let snapshot = this.#pending;
+    let enforceExpectedRevision = false;
+    if (!snapshot && this.#ready && this.#isUnchanged(state)) {
+      const baseline = this.#lastPersisted!;
+      if (
+        !baseline.chatMessage &&
+        !baseline.goalMode &&
+        !baseline.replyTarget &&
+        baseline.attachments.length === 0
+      ) {
+        this.#pending = null;
+        this.#clearTimer();
+        return { status: "persisted" };
+      }
+      const { revisions, snapshot: stored } = loadCapturedChatComposerState(state, baseline.scope);
+      const storedRevision = revisions.committed;
+      if (
+        baseline.attachments.length === 0 &&
+        storedRevision === baseline.draftRevision &&
+        stored?.draft === baseline.chatMessage &&
+        matchesStoredMetadata(stored, baseline.mentions, baseline.goalMode, baseline.replyTarget)
+      ) {
+        this.#pending = null;
+        this.#clearTimer();
+        return { status: "persisted" };
+      }
+      if (
+        storedRevision !== baseline.draftRevision ||
+        Boolean(stored?.draft || stored?.goalMode || stored?.replyTarget)
+      ) {
+        return { status: "conflict" };
+      }
+      if (revisions.latestAttempt > baseline.draftRevision) {
+        return { status: "conflict" };
+      }
+      snapshot = {
+        ...baseline,
+        expectedDraftRevision: storedRevision,
+        draftRevision: nextDraftRevision(
+          Math.max(storedRevision, revisions.latestAttempt, this.#latestDraftRevision),
+        ),
+      };
+      this.#latestDraftRevision = snapshot.draftRevision;
+      enforceExpectedRevision = true;
+    } else if (
+      !snapshot &&
+      !this.#ready &&
+      !normalizeChatComposerDraft(state.chatMessage) &&
+      !state.chatGoalDraftMode &&
+      !state.chatReplyTarget
+    ) {
+      this.#pending = null;
+      this.#clearTimer();
+      return { status: "persisted" };
+    }
+    snapshot ??= this.#snapshot(state, nextDraftRevision(this.#latestDraftRevision));
+    this.#latestDraftRevision = Math.max(this.#latestDraftRevision, snapshot.draftRevision);
+    this.#clearTimer();
+    return this.#persistSnapshot(state, snapshot, enforceExpectedRevision);
+  }
+
+  #persistSnapshot(
+    state: DurableChatComposerPersistenceState,
+    snapshot: ChatComposerDraftSnapshot,
+    enforceExpectedRevision = false,
+  ): ChatComposerPersistResult {
+    this.#pending = snapshot;
+    this.#publishing = true;
+    let status: ChatComposerPersistStatus;
+    try {
+      status = isChatComposerOwnerCurrent(state, snapshot.owner)
+        ? writeTabSnapshot(
+            state,
+            snapshot,
+            snapshot.durable?.attachmentVersion,
+            enforceExpectedRevision ? snapshot.expectedDraftRevision : undefined,
+          )
+        : "persisted";
+    } finally {
+      this.#publishing = false;
+    }
+    if (snapshot.durable) {
+      if (
+        snapshot.incognito ||
+        (isChatComposerOwnerCurrent(state, snapshot.owner) &&
+          isIncognitoComposerScope(state, snapshot.scope))
+      ) {
+        this.#retireDurableScope(snapshot.durable.scope, snapshot.draftRevision);
+      } else {
+        void this.#durablePersistence.persist(snapshot.durable);
+      }
+    }
+    if (status === "persisted" && this.#pending === snapshot) {
+      this.#pending = null;
+      this.#committedDraftRevision = snapshot.draftRevision;
+      this.#latestDraftRevision = Math.max(this.#latestDraftRevision, snapshot.draftRevision);
+      this.#lastPersisted = snapshot;
+      return { status };
+    }
+    if (status === "storage-failed") {
+      return {
+        status,
+        expectedDraftRevision: snapshot.expectedDraftRevision,
+        draftRevision: snapshot.draftRevision,
+      };
+    }
+    return { status };
+  }
+
+  #clearTimer() {
+    if (this.#timer === null) {
+      return;
+    }
+    globalThis.clearTimeout(this.#timer);
+    this.#timer = null;
+  }
+
+  #isUnchanged(state: ChatComposerPersistenceState): boolean {
+    const last = this.#lastPersisted;
+    return Boolean(
+      last &&
+      last.sessionKey === state.sessionKey &&
+      last.incognito === isIncognitoComposerScope(state, last.scope) &&
+      this.#matchesCurrentContent(last, state),
+    );
+  }
+
+  #matchesCurrentContent(
+    snapshot: ChatComposerDraftSnapshot,
+    state: ChatComposerPersistenceState,
+  ): boolean {
+    const draft = chatDraftForPersistence(state);
+    return (
+      chatAttachmentDraftSignature(
+        snapshot.chatMessage,
+        snapshot.attachments,
+        snapshot.goalMode,
+        snapshot.mentions,
+        snapshot.replyTarget,
+      ) ===
+      this.#currentContentSignature(
+        state,
+        normalizeChatComposerDraft(draft.chatMessage),
+        draft.chatMentions ?? [],
+      )
+    );
+  }
+
+  #currentContentSignature(
+    state: ChatComposerPersistenceState,
+    text = state.chatMessage,
+    mentions: ChatComposerPersistenceState["chatMentions"] = state.chatMentions,
+  ): string {
+    return chatAttachmentDraftSignature(
+      text,
+      state.chatAttachments ?? [],
+      state.chatGoalDraftMode,
+      mentions,
+      state.chatReplyTarget,
+    );
+  }
+
+  #snapshot(
+    state: DurableChatComposerPersistenceState,
+    draftRevision: number = this.#latestDraftRevision,
+    expectedDraftRevision: number = this.#committedDraftRevision,
+    restoredAttachmentVersion?: string,
+  ): ChatComposerDraftSnapshot {
+    return captureChatComposerDraftSnapshot(
+      state,
+      this.#resolveDurableScope(state),
+      draftRevision,
+      expectedDraftRevision,
+      this.#lastPersisted,
+      restoredAttachmentVersion,
+    );
+  }
+
+  #resolveDurableScope(state: DurableChatComposerPersistenceState) {
+    const scope = resolveStoredUiConversationIdentity(state, state.sessionKey);
+    if (isIncognitoComposerScope(state, scope)) {
+      return null;
+    }
+    return resolveChatComposerDurableScope(state, scope);
+  }
+
+  #retireDurableScope(scope: DurableComposerDraftScope, revision: number) {
+    const scopeKey = durableComposerScopeIdentity(scope);
+    if (this.#durableRetiredScopeKey !== scopeKey) {
+      this.#durableRetiredScopeKey = scopeKey;
+      this.#durableOwner = null;
+      this.#forceDurableOwnerRestore = false;
+      this.#durableRestoreProtected = false;
+      void this.#durablePersistence.retire(scope, revision);
+    }
+  }
+
+  #synchronizeDurablePersistence() {
+    const state = this.#getState();
+    if (!this.#ready || !state || this.#publishing) {
+      return;
+    }
+    const scope = resolveChatComposerDurableScope(state);
+    if (
+      isIncognitoComposerScope(state, resolveStoredUiConversationIdentity(state, state.sessionKey))
+    ) {
+      if (scope) {
+        if (
+          !this.#isUnchanged(state) ||
+          (this.#lastPersisted && !isChatComposerOwnerCurrent(state, this.#lastPersisted.owner))
+        ) {
+          loadChatComposerState(state, state.sessionKey);
+        }
+        this.#retireDurableScope(scope, this.#latestDraftRevision);
+      }
+      return;
+    }
+    this.#durableRetiredScopeKey = "";
+    if (!scope) {
+      return;
+    }
+    const previousOwner = this.#durableOwner;
+    this.#durableOwner = {
+      client: state.client,
+      gatewayOwner: scope.gatewayOwner,
+      recoveryScope: scope.recoveryScope,
     };
+    if (
+      previousOwner &&
+      (previousOwner.gatewayOwner !== scope.gatewayOwner ||
+        previousOwner.recoveryScope !== scope.recoveryScope)
+    ) {
+      releaseChatAttachmentPayloads(state.chatAttachments);
+      resetChatInputHistoryNavigation(state);
+      state.chatMessage = "";
+      state.chatMentions = [];
+      state.chatGoalDraftMode = null;
+      state.chatReplyTarget = null;
+      state.chatAttachments = [];
+      this.#pending = null;
+      restoreChatComposerState(state);
+      this.#lastPersisted = null;
+      this.#adoptStoredBaseline(state, true);
+      this.#durableRestoreProtected = false;
+      this.#forceDurableOwnerRestore = true;
+      this.#onRestored();
+    }
+    if (this.#durableRestoreProtected) {
+      this.#durableRestoreProtected = false;
+      const snapshot = this.#snapshot(state, nextDraftRevision(this.#latestDraftRevision));
+      this.#latestDraftRevision = snapshot.draftRevision;
+      this.#persistSnapshot(state, snapshot);
+      return;
+    }
+    this.#durablePersistence.restore(
+      scope,
+      () => {
+        const baseline = this.#snapshot(state);
+        return {
+          latestRevision: this.#forceDurableOwnerRestore ? 0 : this.#latestDraftRevision,
+          attachmentVersion: baseline.durable?.attachmentVersion,
+          signature: this.#currentContentSignature(state),
+          onCurrentWins: (storedRevision) => {
+            this.#forceDurableOwnerRestore = false;
+            const last = this.#lastPersisted;
+            const retryLocalEdit =
+              last?.draftRevision === baseline.draftRevision &&
+              last.draftRevision > last.expectedDraftRevision &&
+              isChatComposerOwnerCurrent(state, last.owner) &&
+              this.#isUnchanged(state);
+            if (
+              baseline.durable &&
+              (retryLocalEdit ||
+                state.chatMessage ||
+                state.chatGoalDraftMode ||
+                state.chatReplyTarget ||
+                (state.chatAttachments?.length ?? 0) > 0)
+            ) {
+              void this.#durablePersistence.persist({
+                ...baseline.durable,
+                expectedRevision: storedRevision,
+              });
+            }
+          },
+        };
+      },
+      () => ({
+        scope: this.#resolveDurableScope(state),
+        signature: this.#currentContentSignature(state),
+        revision: this.#forceDurableOwnerRestore ? 0 : this.#latestDraftRevision,
+      }),
+      (draft) => {
+        const forceOwnerRestore = this.#forceDurableOwnerRestore;
+        this.#forceDurableOwnerRestore = false;
+        const displaced = state.chatAttachments ?? [];
+        const newerCaption = !forceOwnerRestore && draft.revision < this.#latestDraftRevision;
+        if (!newerCaption) {
+          const current = chatDraftForPersistence(state);
+          const text = normalizeChatComposerDraft(draft.text);
+          if (
+            current === state ||
+            forceOwnerRestore ||
+            normalizeChatComposerDraft(current.chatMessage) !== text ||
+            draftMetadata(current.chatMentions) !== draftMetadata(draft.mentions)
+          ) {
+            resetChatInputHistoryNavigation(state);
+            state.chatMessage = text;
+            state.chatMentions = draft.mentions;
+          }
+          state.chatGoalDraftMode = draft.goalMode ?? null;
+          state.chatReplyTarget = draft.replyTarget ?? null;
+        }
+        state.chatAttachments = draft.attachments;
+        releaseChatAttachmentPayloads(displaced);
+        const latest = Math.max(this.#latestDraftRevision, draft.revision);
+        const adoptedRevision = forceOwnerRestore ? nextDraftRevision(latest) : latest;
+        this.#committedDraftRevision = adoptedRevision;
+        this.#latestDraftRevision = adoptedRevision;
+        this.#lastPersisted = this.#snapshot(
+          state,
+          adoptedRevision,
+          adoptedRevision,
+          draft.attachmentVersion,
+        );
+        if (!forceOwnerRestore && !newerCaption && this.#lastPersisted.durable && draft.writeId) {
+          this.#lastPersisted.durable.writeId = draft.writeId;
+        }
+        writeTabSnapshot(state, this.#lastPersisted, draft.attachmentVersion);
+        if ((forceOwnerRestore || newerCaption) && this.#lastPersisted.durable) {
+          void this.#durablePersistence.persist({
+            ...this.#lastPersisted.durable,
+            expectedRevision: draft.revision,
+          });
+        }
+        this.#onRestored();
+      },
+    );
   }
 }

@@ -1,204 +1,71 @@
-// Control UI module implements app tool stream behavior.
-import { stripInlineDirectiveTagsForDelivery } from "../../../../src/utils/directive-tags.js";
-import type { ChatStreamSegment } from "../../lib/chat/chat-types.ts";
+import { asNullableObjectRecord as readRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeNullableString as toTrimmedString } from "@openclaw/normalization-core/string-coerce";
+import { readNodePermissionRequest } from "../../../../packages/gateway-protocol/src/node-permissions.js";
+import {
+  MAX_TOOL_APPROVAL_REVIEWS,
+  normalizeToolApprovalReview,
+} from "../../../../src/shared/tool-approval-reviews.js";
+import { readWidgetInputPreview } from "../../../../src/shared/widget-input-preview.js";
+import type { ChatGuardianNotice, ToolApprovalReview } from "../../lib/chat/chat-types.ts";
+import { readContentBlockText } from "../../lib/chat/message-extract.ts";
+import {
+  readToolApprovalReviewOutcome,
+  readToolApprovalReviews,
+  resolveToolApprovalReviewOutcome,
+  withToolApprovalReviews,
+} from "../../lib/chat/tool-approval-reviews.ts";
+import { readLiveDiffStat, readLiveToolOutput } from "../../lib/chat/tool-live-output.ts";
+import { formatUiExternalText } from "../../lib/format-error.ts";
 import { formatUnknownText, truncateText } from "../../lib/format.ts";
-import type { SessionCapability } from "../../lib/sessions/index.ts";
+import {
+  cleanAgentActivityItem,
+  isAgentActivityItem,
+} from "../../lib/protocol-validators.generated/activity.js";
 import { uiSessionEventMatches } from "../../lib/sessions/session-key.ts";
-import { normalizeLowercaseStringOrEmpty } from "../../lib/string-coerce.ts";
+import { requestsLiveToolOutput } from "./chat-live-tool-output-demand.ts";
+import { updateChatReasoning } from "./chat-reasoning.ts";
+import { reconcileChatRunStartup } from "./chat-run-startup.ts";
+import { getChatRunOwner, getChatRunProjection } from "./history-merge.ts";
+import { observedRunInputSendId } from "./stream-causal-boundary.ts";
+import type { AgentEventPayload, ToolStreamEntry, ToolStreamHost } from "./tool-stream-contract.ts";
+import { buildToolStreamIdentity } from "./tool-stream-identity.ts";
+import { bindTextBeforeRootTool, handlePreambleProgress } from "./tool-stream-preamble.ts";
+import {
+  cancelToolStreamSync,
+  closeWidgetInput,
+  refreshToolStreamMessage,
+  syncToolStreamMessages,
+} from "./tool-stream-state.ts";
+import { handleStreamStatus, acceptsToolStreamSession } from "./tool-stream-status.ts";
 
-const TOOL_STREAM_LIMIT = 50;
+const PROVIDER_POLICY_PRECEDENCE = {
+  buffering: 0,
+  fallback: 1,
+  blocked: 2,
+  escalated: 3,
+  unavailable: 3,
+} as const;
+const RUN_USAGE_LIMIT = 50;
 const TOOL_STREAM_THROTTLE_MS = 80;
 const TOOL_OUTPUT_CHAR_LIMIT = 120_000;
 
-export type AgentEventPayload = {
-  runId: string;
-  seq: number;
-  stream: string;
-  ts: number;
-  sessionKey?: string;
-  agentId?: string;
-  data: Record<string, unknown>;
-};
-
-export type SessionOperationEventPayload = {
-  operationId?: string;
-  operation?: string;
-  phase?: string;
-  sessionKey?: string;
-  agentId?: string;
-  ts?: number;
-  completed?: boolean;
-  reason?: string;
-};
-
-export type ToolStreamEntry = {
-  toolCallId: string;
-  runId: string;
-  sessionKey?: string;
-  name: string;
-  args?: unknown;
-  output?: string;
-  startedAt: number;
-  updatedAt: number;
-  message: Record<string, unknown>;
-};
-
-type ToolStreamHost = {
-  sessionKey: string;
-  assistantAgentId?: string | null;
-  agentsList?: { defaultId?: string | null } | null;
-  hello?: {
-    snapshot?: {
-      sessionDefaults?: SessionDefaultsSnapshot;
-    };
-  } | null;
-  chatRunId: string | null;
-  chatStream: string | null;
-  chatStreamStartedAt: number | null;
-  chatStreamSegments: ChatStreamSegment[];
-  toolStreamById: Map<string, ToolStreamEntry>;
-  toolStreamOrder: string[];
-  chatToolMessages: Record<string, unknown>[];
-  toolStreamSyncTimer: number | null;
-  sessions: Pick<SessionCapability, "setModelOverride">;
-};
-
-type SessionDefaultsSnapshot = {
-  defaultAgentId?: string;
-  mainKey?: string;
-  mainSessionKey?: string;
-};
-
-function toTrimmedString(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
-}
-
-function resolveModelLabel(provider: unknown, model: unknown): string | null {
-  const modelValue = toTrimmedString(model);
-  if (!modelValue) {
-    return null;
-  }
-  const providerValue = toTrimmedString(provider);
-  if (providerValue) {
-    const prefix = `${providerValue}/`;
-    if (
-      normalizeLowercaseStringOrEmpty(modelValue).startsWith(
-        normalizeLowercaseStringOrEmpty(prefix),
-      )
-    ) {
-      const trimmedModel = modelValue.slice(prefix.length).trim();
-      if (trimmedModel) {
-        return `${providerValue}/${trimmedModel}`;
-      }
-    }
-    return `${providerValue}/${modelValue}`;
-  }
-  const slashIndex = modelValue.indexOf("/");
-  if (slashIndex > 0) {
-    const p = modelValue.slice(0, slashIndex).trim();
-    const m = modelValue.slice(slashIndex + 1).trim();
-    if (p && m) {
-      return `${p}/${m}`;
-    }
-  }
-  return modelValue;
-}
-
-type FallbackAttempt = {
-  provider: string;
-  model: string;
-  reason: string;
-};
-
-function parseFallbackAttemptSummaries(value: unknown): string[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  return value
-    .map((entry) => toTrimmedString(entry))
-    .filter((entry): entry is string => Boolean(entry));
-}
-
-function parseFallbackAttempts(value: unknown): FallbackAttempt[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  const out: FallbackAttempt[] = [];
-  for (const entry of value) {
-    if (!entry || typeof entry !== "object") {
-      continue;
-    }
-    const item = entry as Record<string, unknown>;
-    const provider = toTrimmedString(item.provider);
-    const model = toTrimmedString(item.model);
-    if (!provider || !model) {
-      continue;
-    }
-    const reason =
-      toTrimmedString(item.reason)?.replace(/_/g, " ") ??
-      toTrimmedString(item.code) ??
-      (typeof item.status === "number" ? `HTTP ${item.status}` : null) ??
-      toTrimmedString(item.error) ??
-      "error";
-    out.push({ provider, model, reason });
-  }
-  return out;
-}
-
-function extractToolOutputText(value: unknown): string | null {
-  if (!value || typeof value !== "object") {
-    return null;
-  }
-  const record = value as Record<string, unknown>;
-  if (typeof record.text === "string") {
-    return record.text;
-  }
-  const content = record.content;
-  if (!Array.isArray(content)) {
-    return null;
-  }
-  const parts = content
-    .map((item) => {
-      if (!item || typeof item !== "object") {
-        return null;
-      }
-      const entry = item as Record<string, unknown>;
-      if (entry.type === "text" && typeof entry.text === "string") {
-        return entry.text;
-      }
-      return null;
-    })
-    .filter((part): part is string => Boolean(part));
-  if (parts.length === 0) {
-    return null;
-  }
-  return parts.join("\n");
+function isPolicyState(value: unknown): value is keyof typeof PROVIDER_POLICY_PRECEDENCE {
+  return typeof value === "string" && Object.hasOwn(PROVIDER_POLICY_PRECEDENCE, value);
 }
 
 function formatToolOutput(value: unknown): string | null {
-  if (value === null || value === undefined) {
+  if (value == null) {
     return null;
   }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  const contentText = extractToolOutputText(value);
-  let text: string;
-  if (typeof value === "string") {
-    text = value;
-  } else if (contentText) {
-    text = contentText;
-  } else {
-    try {
-      text = JSON.stringify(value, null, 2);
-    } catch {
-      text = formatUnknownText(value);
-    }
-  }
+  const record = readRecord(value);
+  const text =
+    typeof record?.text === "string"
+      ? record.text
+      : (readContentBlockText(record?.content, (block) =>
+          block.type === "text" && typeof block.text === "string" && block.text
+            ? block.text
+            : undefined,
+        ) ?? formatUnknownText(value, 2));
   const truncated = truncateText(text, TOOL_OUTPUT_CHAR_LIMIT);
   if (!truncated.truncated) {
     return truncated.text;
@@ -206,90 +73,36 @@ function formatToolOutput(value: unknown): string | null {
   return `${truncated.text}\n\n… truncated (${truncated.total} chars, showing first ${truncated.text.length}).`;
 }
 
-function readRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
-}
-
-function resolveSessionStatusModelOverride(result: unknown): string | null | undefined {
-  const details = readRecord(readRecord(result)?.details);
-  if (!details || details.changedModel !== true) {
-    return undefined;
-  }
-  if (Object.hasOwn(details, "modelOverride")) {
-    const override = toTrimmedString(details.modelOverride);
-    return override;
-  }
-  const model = toTrimmedString(details.model);
-  if (!model) {
-    return undefined;
-  }
-  const provider = toTrimmedString(details.modelProvider);
-  return provider ? `${provider}/${model}` : model;
-}
-
-function syncSessionStatusModelOverride(host: ToolStreamHost, data: Record<string, unknown>) {
-  const result = data.result;
-  const details = readRecord(readRecord(result)?.details);
-  const targetSessionKey = toTrimmedString(details?.sessionKey) ?? host.sessionKey;
-  if (!uiSessionEventMatches(host, targetSessionKey, toTrimmedString(details?.agentId))) {
+function refreshSessionStatusModel(host: ToolStreamHost, data: Record<string, unknown>) {
+  const details = readRecord(readRecord(data.result)?.details);
+  if (details?.changedModel !== true) {
     return;
   }
-  const override = resolveSessionStatusModelOverride(result);
-  if (override === undefined) {
+  const targetSessionKey = toTrimmedString(details.sessionKey) ?? host.sessionKey;
+  const agentId = toTrimmedString(details.agentId);
+  if (!agentId || !uiSessionEventMatches(host, targetSessionKey, agentId)) {
     return;
   }
-  host.sessions.setModelOverride(targetSessionKey, override);
+  void host.sessions.reconcileMutation(agentId);
 }
 
-function buildToolStreamMessage(entry: ToolStreamEntry): Record<string, unknown> {
-  const content: Array<Record<string, unknown>> = [];
-  content.push({
-    type: "toolcall",
-    name: entry.name,
-    arguments: entry.args ?? {},
-  });
-  if (entry.output) {
-    content.push({
-      type: "toolresult",
-      name: entry.name,
-      text: entry.output,
-    });
+function flushToolStreamSync(host: ToolStreamHost) {
+  cancelToolStreamSync(host);
+  syncToolStreamMessages(host, host.toolStreamStructureChanged !== false);
+}
+
+function publishToolStreamEntry(
+  host: ToolStreamHost,
+  entry: ToolStreamEntry,
+  force: boolean,
+  outputOnly = false,
+) {
+  host.toolStreamStructureChanged = (host.toolStreamStructureChanged ?? false) || !outputOnly;
+  if (outputOnly) {
+    entry.messageDirty = true;
+  } else {
+    refreshToolStreamMessage(entry);
   }
-  return {
-    role: "assistant",
-    toolCallId: entry.toolCallId,
-    runId: entry.runId,
-    content,
-    timestamp: entry.startedAt,
-  };
-}
-
-function trimToolStream(host: ToolStreamHost) {
-  if (host.toolStreamOrder.length <= TOOL_STREAM_LIMIT) {
-    return;
-  }
-  const overflow = host.toolStreamOrder.length - TOOL_STREAM_LIMIT;
-  const removed = host.toolStreamOrder.splice(0, overflow);
-  for (const id of removed) {
-    host.toolStreamById.delete(id);
-  }
-}
-
-function syncToolStreamMessages(host: ToolStreamHost) {
-  host.chatToolMessages = host.toolStreamOrder
-    .map((id) => host.toolStreamById.get(id)?.message)
-    .filter((msg): msg is Record<string, unknown> => Boolean(msg));
-}
-
-export function flushToolStreamSync(host: ToolStreamHost) {
-  if (host.toolStreamSyncTimer != null) {
-    clearTimeout(host.toolStreamSyncTimer);
-    host.toolStreamSyncTimer = null;
-  }
-  syncToolStreamMessages(host);
-}
-
-export function scheduleToolStreamSync(host: ToolStreamHost, force = false) {
   if (force) {
     flushToolStreamSync(host);
     return;
@@ -297,466 +110,570 @@ export function scheduleToolStreamSync(host: ToolStreamHost, force = false) {
   if (host.toolStreamSyncTimer != null) {
     return;
   }
+  const elapsed =
+    host.toolStreamPublishedAt === undefined ? 0 : performance.now() - host.toolStreamPublishedAt;
   host.toolStreamSyncTimer = window.setTimeout(
-    () => flushToolStreamSync(host),
-    TOOL_STREAM_THROTTLE_MS,
+    () => {
+      flushToolStreamSync(host);
+    },
+    Math.max(0, TOOL_STREAM_THROTTLE_MS - elapsed),
   );
 }
 
-export function resetToolStream(host: ToolStreamHost) {
-  if (host.toolStreamSyncTimer != null) {
-    clearTimeout(host.toolStreamSyncTimer);
-    host.toolStreamSyncTimer = null;
-  }
-  host.toolStreamById.clear();
-  host.toolStreamOrder = [];
-  host.chatToolMessages = [];
-  host.chatStreamSegments = [];
+function toolReviewSequenceIdentity(ownerIdentity: string, reviewId: string): string {
+  return `${ownerIdentity}:review:${JSON.stringify(reviewId)}`;
 }
 
-export type CompactionStatus = {
-  phase: "active" | "retrying" | "complete";
-  runId: string | null;
-  startedAt: number | null;
-  completedAt: number | null;
-};
-
-export type FallbackStatus = {
-  phase?: "active" | "cleared";
-  selected: string;
-  active: string;
-  previous?: string;
-  reason?: string;
-  attempts: string[];
-  occurredAt: number;
-};
-
-type CompactionHost = ToolStreamHost & {
-  compactionStatus?: CompactionStatus | null;
-  compactionClearTimer?: number | null;
-  fallbackStatus?: FallbackStatus | null;
-  fallbackClearTimer?: number | null;
-  requestUpdate?: () => void;
-};
-
-const COMPACTION_TOAST_DURATION_MS = 5000;
-const COMPACTION_ACTIVE_STALE_TIMEOUT_MS = 5 * 60_000;
-const FALLBACK_TOAST_DURATION_MS = 8000;
-
-function clearCompactionTimer(host: CompactionHost) {
-  if (host.compactionClearTimer != null) {
-    window.clearTimeout(host.compactionClearTimer);
-    host.compactionClearTimer = null;
-  }
-}
-
-function scheduleCompactionClear(
-  host: CompactionHost,
-  delayMs = COMPACTION_TOAST_DURATION_MS,
-  expected?: { phase?: CompactionStatus["phase"]; runId?: string | null },
-) {
-  host.compactionClearTimer = window.setTimeout(() => {
-    const current = host.compactionStatus;
-    if (expected?.phase && current?.phase !== expected.phase) {
-      return;
-    }
-    if (expected?.runId && current?.runId !== expected.runId) {
-      return;
-    }
-    host.compactionStatus = null;
-    host.compactionClearTimer = null;
-    host.requestUpdate?.();
-  }, delayMs);
-}
-
-function setCompactionComplete(host: CompactionHost, runId: string) {
-  host.compactionStatus = {
-    phase: "complete",
-    runId,
-    startedAt: host.compactionStatus?.startedAt ?? null,
-    completedAt: Date.now(),
-  };
-  scheduleCompactionClear(host, COMPACTION_TOAST_DURATION_MS, { phase: "complete", runId });
-}
-
-export function handleSessionOperationEvent(
-  host: ToolStreamHost,
-  payload?: SessionOperationEventPayload,
-) {
-  if (!payload || payload.operation !== "compact") {
-    return;
-  }
-  const sessionKey = toTrimmedString(payload.sessionKey);
-  const agentId = toTrimmedString(payload.agentId) ?? undefined;
-  if (!sessionKey || !uiSessionEventMatches(host, sessionKey, agentId)) {
-    return;
-  }
-
-  const operationId = toTrimmedString(payload.operationId) ?? `session-compact:${sessionKey}`;
-  const compactionHost = host as CompactionHost;
-
-  if (payload.phase === "start") {
-    clearCompactionTimer(compactionHost);
-    compactionHost.compactionStatus = {
-      phase: "active",
-      runId: operationId,
-      startedAt: Date.now(),
-      completedAt: null,
-    };
-    scheduleCompactionClear(compactionHost, COMPACTION_ACTIVE_STALE_TIMEOUT_MS, {
-      phase: "active",
-      runId: operationId,
-    });
-    return;
-  }
-
-  if (payload.phase !== "end") {
-    return;
-  }
-  if (
-    compactionHost.compactionStatus?.runId &&
-    compactionHost.compactionStatus.runId !== operationId
-  ) {
-    return;
-  }
-  clearCompactionTimer(compactionHost);
-  if (payload.completed === true) {
-    setCompactionComplete(compactionHost, operationId);
-    return;
-  }
-  compactionHost.compactionStatus = null;
-}
-
-export function handleCompactionEvent(host: CompactionHost, payload: AgentEventPayload) {
-  const data = payload.data ?? {};
-  const phase = typeof data.phase === "string" ? data.phase : "";
-  const completed = data.completed === true;
-
-  clearCompactionTimer(host);
-
-  if (phase === "start") {
-    host.compactionStatus = {
-      phase: "active",
-      runId: payload.runId,
-      startedAt: Date.now(),
-      completedAt: null,
-    };
-    scheduleCompactionClear(host, COMPACTION_ACTIVE_STALE_TIMEOUT_MS, {
-      phase: "active",
-      runId: payload.runId,
-    });
-    return;
-  }
-  if (phase === "end") {
-    if (data.willRetry === true && completed) {
-      // Compaction already succeeded, but the run is still retrying.
-      // Keep that distinct state until the matching lifecycle end arrives.
-      host.compactionStatus = {
-        phase: "retrying",
-        runId: payload.runId,
-        startedAt: host.compactionStatus?.startedAt ?? Date.now(),
-        completedAt: null,
-      };
-      scheduleCompactionClear(host, COMPACTION_ACTIVE_STALE_TIMEOUT_MS, {
-        phase: "retrying",
-        runId: payload.runId,
-      });
-      return;
-    }
-    if (completed) {
-      setCompactionComplete(host, payload.runId);
-      return;
-    }
-    host.compactionStatus = null;
-  }
-}
-
-function handleLifecycleCompactionEvent(host: CompactionHost, payload: AgentEventPayload) {
-  const data = payload.data ?? {};
-  const phase = toTrimmedString(data.phase);
-  if (phase !== "end" && phase !== "error") {
-    return;
-  }
-
-  // We scope lifecycle cleanup to the visible chat session first, then
-  // use runId only to match the specific compaction retry we started tracking.
-  const accepted = resolveAcceptedSession(host, payload, { allowSessionScopedWhenIdle: true });
-  if (!accepted.accepted) {
-    return;
-  }
-  if (host.compactionStatus?.phase !== "retrying") {
-    return;
-  }
-  if (host.compactionStatus.runId && host.compactionStatus.runId !== payload.runId) {
-    return;
-  }
-
-  setCompactionComplete(host, payload.runId);
-}
-
-function resolveAcceptedSession(
+function acceptActivityEvent(
   host: ToolStreamHost,
   payload: AgentEventPayload,
-  options?: {
-    allowSessionScopedWhenIdle?: boolean;
-  },
-): { accepted: boolean; sessionKey?: string } {
-  const sessionKey = typeof payload.sessionKey === "string" ? payload.sessionKey : undefined;
-  if (sessionKey && !uiSessionEventMatches(host, sessionKey, toTrimmedString(payload.agentId))) {
-    return { accepted: false };
-  }
-  if (!host.chatRunId && options?.allowSessionScopedWhenIdle && sessionKey) {
-    return { accepted: true, sessionKey };
-  }
-  // Fallback: only accept session-less events for the active run.
-  if (!sessionKey && host.chatRunId && payload.runId !== host.chatRunId) {
-    return { accepted: false };
-  }
-  if (host.chatRunId && payload.runId !== host.chatRunId) {
-    return { accepted: false };
-  }
-  if (!host.chatRunId) {
-    return { accepted: false };
-  }
-  return { accepted: true, sessionKey };
-}
-
-function handleLifecycleFallbackEvent(host: CompactionHost, payload: AgentEventPayload) {
-  const data = payload.data ?? {};
-  const phase = payload.stream === "fallback" ? "fallback" : toTrimmedString(data.phase);
-  if (payload.stream === "lifecycle" && phase !== "fallback" && phase !== "fallback_cleared") {
-    return;
-  }
-
-  const accepted = resolveAcceptedSession(host, payload, { allowSessionScopedWhenIdle: true });
-  if (!accepted.accepted) {
-    return;
-  }
-
-  const selected =
-    resolveModelLabel(data.selectedProvider, data.selectedModel) ??
-    resolveModelLabel(data.fromProvider, data.fromModel);
-  const active =
-    resolveModelLabel(data.activeProvider, data.activeModel) ??
-    resolveModelLabel(data.toProvider, data.toModel);
-  const previous =
-    resolveModelLabel(data.previousActiveProvider, data.previousActiveModel) ??
-    toTrimmedString(data.previousActiveModel);
-  if (!selected || !active) {
-    return;
-  }
-  if (phase === "fallback" && selected === active) {
-    return;
-  }
-
-  const reason = toTrimmedString(data.reasonSummary) ?? toTrimmedString(data.reason);
-  const attempts = (() => {
-    const summaries = parseFallbackAttemptSummaries(data.attemptSummaries);
-    if (summaries.length > 0) {
-      return summaries;
-    }
-    return parseFallbackAttempts(data.attempts).map((attempt) => {
-      const modelRef = resolveModelLabel(attempt.provider, attempt.model);
-      return `${modelRef ?? `${attempt.provider}/${attempt.model}`}: ${attempt.reason}`;
-    });
-  })();
-
-  if (host.fallbackClearTimer != null) {
-    window.clearTimeout(host.fallbackClearTimer);
-    host.fallbackClearTimer = null;
-  }
-  host.fallbackStatus = {
-    phase: phase === "fallback_cleared" ? "cleared" : "active",
-    selected,
-    active: phase === "fallback_cleared" ? selected : active,
-    previous:
-      phase === "fallback_cleared"
-        ? (previous ?? (active !== selected ? active : undefined))
-        : undefined,
-    reason: reason ?? undefined,
-    attempts,
-    occurredAt: Date.now(),
-  };
-  host.fallbackClearTimer = window.setTimeout(() => {
-    host.fallbackStatus = null;
-    host.fallbackClearTimer = null;
-  }, FALLBACK_TOAST_DURATION_MS);
-}
-
-function readPreambleProgressEvent(
-  payload: AgentEventPayload,
-): { text: string; itemId?: string } | null {
-  if (payload.stream !== "item") {
-    return null;
-  }
-  const data = payload.data ?? {};
-  if (data.kind !== "preamble") {
-    return null;
-  }
-  const rawItemId =
-    typeof data.itemId === "string" && data.itemId.trim()
-      ? data.itemId
-      : typeof data.id === "string" && data.id.trim()
-        ? data.id
-        : null;
-  const itemId = rawItemId?.trim();
-  const progressText = normalizePreambleProgressText(data.progressText);
-  if (!progressText && !itemId) {
-    return null;
-  }
-  return {
-    text: progressText,
-    ...(itemId ? { itemId } : {}),
-  };
-}
-
-function normalizePreambleProgressText(value: unknown): string {
-  if (typeof value !== "string") {
-    return "";
-  }
-  const stripped = stripInlineDirectiveTagsForDelivery(value).text.trim();
-  const normalized = stripped.replace(/^[\s*_`~]+|[\s*_`~]+$/gu, "").trim();
-  return /^NO_REPLY$/iu.test(normalized) ? "" : stripped;
-}
-
-function handlePreambleProgressEvent(host: ToolStreamHost, payload: AgentEventPayload): boolean {
-  const progress = readPreambleProgressEvent(payload);
-  if (!progress) {
-    return false;
-  }
-  if (progress.itemId && !progress.text.trim()) {
-    host.chatStreamSegments = host.chatStreamSegments.filter(
-      (segment) => segment.itemId !== progress.itemId,
-    );
-    return true;
-  }
-  const existingIndex = progress.itemId
-    ? host.chatStreamSegments.findIndex((segment) => segment.itemId === progress.itemId)
-    : -1;
-  if (existingIndex >= 0) {
-    const existing = host.chatStreamSegments[existingIndex];
-    if (!existing) {
+  toolStreamIdentity: string,
+): boolean {
+  const seq = Number.isSafeInteger(payload.seq) ? payload.seq : 0;
+  let identity: string;
+  let resultOwner: string | undefined;
+  if (payload.stream === "tool") {
+    const toolCallId = toTrimmedString(payload.data?.toolCallId);
+    if (!toolCallId) {
       return true;
     }
-    host.chatStreamSegments = host.chatStreamSegments.map((segment, index) =>
-      index === existingIndex ? { ...segment, text: progress.text } : segment,
-    );
-    return true;
+    const ownerIdentity = `tool:${
+      toolCallId === payload.data.toolCallId
+        ? toolStreamIdentity
+        : buildToolStreamIdentity(payload.runId, toolCallId)
+    }`;
+    const terminalIdentity = `${ownerIdentity}:result`;
+    const terminalSeq = host.activityEventSeqById?.get(terminalIdentity);
+    const phase = toTrimmedString(payload.data?.phase);
+    if (phase !== "result" && terminalSeq !== undefined && seq <= terminalSeq) {
+      return false;
+    }
+    const reviewId =
+      phase === "review" ? toTrimmedString(readRecord(payload.data.review)?.id) : undefined;
+    const reviewFloor = host.activityEventSeqById?.get(`${ownerIdentity}:review-floor`);
+    if (reviewId && reviewFloor !== undefined && seq <= reviewFloor) {
+      return false;
+    }
+    identity = reviewId ? toolReviewSequenceIdentity(ownerIdentity, reviewId) : ownerIdentity;
+    if (phase === "update" && payload.data.partialResult === undefined) {
+      const previousOutput = host.activityEventSeqById?.get(ownerIdentity);
+      if (previousOutput !== undefined && seq <= previousOutput) {
+        return false;
+      }
+      identity = `${ownerIdentity}:compact-update`;
+    }
+    if (phase === "result") {
+      resultOwner = ownerIdentity;
+    }
+  } else {
+    const terminalLifecycle =
+      payload.stream === "lifecycle" &&
+      (payload.data?.phase === "end" || payload.data?.phase === "error");
+    if (payload.stream === "compaction" || terminalLifecycle) {
+      identity = `compaction:${payload.runId}`;
+    } else if (payload.stream === "thinking") {
+      identity = `thinking:${payload.runId}`;
+    } else if (payload.stream === "item") {
+      const itemId =
+        toTrimmedString(payload.data.itemId) ?? toTrimmedString(payload.data.id) ?? "latest";
+      identity = `item:${payload.runId}:${itemId}`;
+    } else {
+      return true;
+    }
   }
-  const last = host.chatStreamSegments[host.chatStreamSegments.length - 1];
-  if (!progress.itemId && last && !last.toolCallId && last.text === progress.text) {
-    return true;
+  const previous = host.activityEventSeqById?.get(identity);
+  if (previous !== undefined && seq <= previous) {
+    return false;
   }
-  host.chatStreamSegments = [
-    ...host.chatStreamSegments,
-    {
-      text: progress.text,
-      ts: Date.now(),
-      ...(progress.itemId ? { itemId: progress.itemId } : {}),
-    },
-  ];
+  const sequences = (host.activityEventSeqById ??= new Map());
+  sequences.set(identity, seq);
+  if (resultOwner) {
+    sequences.set(`${resultOwner}:result`, seq);
+    for (const key of sequences.keys()) {
+      if (key.startsWith(`${resultOwner}:review:`)) {
+        sequences.delete(key);
+      }
+    }
+  }
   return true;
 }
 
-export function handleAgentEvent(host: ToolStreamHost, payload?: AgentEventPayload) {
+function handleUsageEvent(host: ToolStreamHost, payload: AgentEventPayload): boolean {
+  if (payload.stream !== "usage") {
+    return false;
+  }
+  const sessionKey = toTrimmedString(payload.sessionKey);
+  if (sessionKey) {
+    if (!uiSessionEventMatches(host, sessionKey, toTrimmedString(payload.agentId))) {
+      return true;
+    }
+  } else if (!host.chatRunId || payload.runId !== host.chatRunId) {
+    return true;
+  }
+  const unavailable = readRecord(payload.data?.usageReport)?.state === "unavailable";
+  const rawOutputTokens = payload.data?.outputTokens;
+  if (!unavailable && (typeof rawOutputTokens !== "number" || !Number.isFinite(rawOutputTokens))) {
+    return true;
+  }
+  const outputTokens =
+    typeof rawOutputTokens === "number" && !unavailable ? Math.floor(rawOutputTokens) : null;
+  if (outputTokens !== null && outputTokens < 0) {
+    return true;
+  }
+  const current = host.chatRunUsageById?.get(payload.runId);
+  if (current && payload.seq <= current.seq) {
+    return true;
+  }
+  const usageByRun = new Map(host.chatRunUsageById);
+  usageByRun.delete(payload.runId);
+  usageByRun.set(payload.runId, { outputTokens, seq: payload.seq });
+  for (const staleRunId of [...usageByRun.keys()].slice(0, -RUN_USAGE_LIMIT)) {
+    usageByRun.delete(staleRunId);
+  }
+  host.chatRunUsageById = usageByRun;
+  return true;
+}
+
+function ownsChatRun(host: ToolStreamHost, runId: string): boolean {
+  return (
+    host.chatRunId === runId ||
+    (!host.chatRunId &&
+      Boolean(
+        host.chatQueue?.some((item) => item.sendState === "sending" && item.sendRunId === runId),
+      ))
+  );
+}
+
+function handleNoticeEvent(host: ToolStreamHost, payload: AgentEventPayload): boolean {
+  const boundedContext =
+    payload.stream === "compaction" && payload.data?.phase === "context_bounded";
+  const systemNotice = payload.stream === "notice" || boundedContext;
+  if (!systemNotice && payload.stream !== "codex_app_server.guardian") {
+    return false;
+  }
+  if (
+    !acceptsToolStreamSession(host, payload) ||
+    (boundedContext && ownsChatRun(host, payload.runId))
+  ) {
+    return true;
+  }
+  const data = payload.data ?? {};
+  const phase = boundedContext ? "warning" : toTrimmedString(data.phase);
+  if (systemNotice && phase === "provider_policy") {
+    if (data.category !== "cyber" || data.provider !== "openai") {
+      return true;
+    }
+    const state = data.state;
+    if (state !== "cleared" && !isPolicyState(state)) {
+      return true;
+    }
+    const owner = host.chatRunId ?? getChatRunOwner(host) ?? host.providerPolicyNotice?.runId;
+    const pendingSend = host.chatQueue?.some(
+      (item) =>
+        item.sendState === "sending" &&
+        item.sendRunId === payload.runId &&
+        item.sessionKey &&
+        uiSessionEventMatches(host, item.sessionKey, item.agentId),
+    );
+    if (owner !== payload.runId && !pendingSend) {
+      return true;
+    }
+    const identity = `provider-policy:${payload.runId}`;
+    const previous = Math.max(
+      host.activityEventSeqById?.get(identity) ?? -1,
+      host.providerPolicyNotice?.runId === payload.runId ? host.providerPolicyNotice.seq : -1,
+    );
+    if (!Number.isSafeInteger(payload.seq) || payload.seq <= previous) {
+      return true;
+    }
+    (host.activityEventSeqById ??= new Map()).set(identity, payload.seq);
+    if (state === "cleared") {
+      if (
+        host.providerPolicyNotice?.runId === payload.runId &&
+        host.providerPolicyNotice.state === "buffering"
+      ) {
+        host.providerPolicyNotice = null;
+      }
+      return true;
+    }
+    const currentNotice = host.providerPolicyNotice;
+    if (
+      currentNotice?.runId === payload.runId &&
+      PROVIDER_POLICY_PRECEDENCE[state] < PROVIDER_POLICY_PRECEDENCE[currentNotice.state]
+    ) {
+      return true;
+    }
+    const model = toTrimmedString(data.model);
+    const fallbackModel = toTrimmedString(data.fallbackModel);
+    host.providerPolicyNotice = {
+      runId: payload.runId,
+      seq: payload.seq,
+      state,
+      ...(model ? { model: formatUiExternalText(truncateText(model, 256).text) } : {}),
+      ...(fallbackModel
+        ? { fallbackModel: formatUiExternalText(truncateText(fallbackModel, 256).text) }
+        : {}),
+    };
+    return true;
+  }
+  const status = toTrimmedString(data.status);
+  const reviewId = toTrimmedString(data.reviewId);
+  const threadId = toTrimmedString(data.threadId);
+  const turnId = toTrimmedString(data.turnId);
+  const correlationId =
+    reviewId ??
+    (threadId && turnId && typeof data.startedAtMs === "number" && Number.isFinite(data.startedAtMs)
+      ? data.startedAtMs
+      : payload.seq);
+  const noticeKey =
+    `${systemNotice ? "system" : "guardian"}:${payload.runId}:` +
+    (phase === "warning"
+      ? `warning:${payload.seq}`
+      : `${threadId ?? "thread"}:${turnId ?? "turn"}:${correlationId}`);
+  const current = host.guardianNotices ?? [];
+  const kind =
+    phase === "strict_review_required"
+      ? "strict-review-required"
+      : phase === "warning"
+        ? "warning"
+        : phase === "started" && status === "inProgress"
+          ? "reviewing"
+          : phase === "completed" && status === "approved"
+            ? "approved"
+            : phase === "completed" && ["denied", "timedOut", "aborted"].includes(status ?? "")
+              ? "denied"
+              : null;
+  if (!kind) {
+    return true;
+  }
+  const targetItemId = toTrimmedString(data.targetItemId);
+  if ((phase === "started" || phase === "completed") && targetItemId) {
+    if (phase === "completed") {
+      host.guardianNotices = current.filter((candidate) => candidate.key !== noticeKey);
+    }
+    return true;
+  }
+  const notice: ChatGuardianNotice = {
+    key: noticeKey,
+    runId: payload.runId,
+    timestamp: payload.ts,
+    kind,
+  };
+  if (systemNotice && data.kind === "permission_missing") {
+    const request = readNodePermissionRequest(data.permissionMissing);
+    if (!request) {
+      return true;
+    }
+    notice.permissionMissing = request;
+  }
+  if (systemNotice) {
+    notice.source = "system";
+  }
+  for (const field of ["command", "riskLevel", "rationale", "message"] as const) {
+    const value = toTrimmedString(data[field]);
+    if (value) {
+      notice[field] = value;
+    }
+  }
+  const existingIndex = current.findIndex((candidate) => candidate.key === notice.key);
+  host.guardianNotices =
+    existingIndex === -1
+      ? [...current.slice(-49), notice]
+      : current.map((candidate, index) => (index === existingIndex ? notice : candidate));
+  return true;
+}
+
+export function handleAgentEvent(
+  host: ToolStreamHost,
+  payload?: AgentEventPayload,
+  source: "live" | "history" = "live",
+): boolean {
   if (!payload) {
-    return;
+    return false;
+  }
+  if (
+    payload.stream === "tool" &&
+    payload.data.phase === "update" &&
+    payload.data.outputOnly === true &&
+    !requestsLiveToolOutput(host)
+  ) {
+    return false;
   }
 
-  // Filter by session only. Don't check chatRunId because the client sets it
-  // to a client-generated UUID (via generateUUID in sendChatMessage), while
-  // agent events arrive with the server's engine runId.
   const sessionKey = typeof payload.sessionKey === "string" ? payload.sessionKey : undefined;
   if (sessionKey && !uiSessionEventMatches(host, sessionKey, toTrimmedString(payload.agentId))) {
-    return;
+    return false;
+  }
+  const toolStreamIdentity =
+    payload.stream === "tool" &&
+    typeof payload.data.toolCallId === "string" &&
+    payload.data.toolCallId
+      ? buildToolStreamIdentity(payload.runId, payload.data.toolCallId)
+      : "";
+  if (!acceptActivityEvent(host, payload, toolStreamIdentity)) {
+    return false;
+  }
+  if ((payload.stream === "tool" || payload.stream === "item") && payload.data.display === false) {
+    return false;
+  }
+  if (payload.stream === "lifecycle" || payload.stream === "tool" || payload.stream === "item") {
+    const runId = toTrimmedString(payload.runId);
+    if (runId) {
+      (host.knownAgentRunIds ??= new Set()).add(runId);
+    }
   }
 
-  // Handle compaction events
-  if (payload.stream === "compaction") {
-    handleCompactionEvent(host as CompactionHost, payload);
-    return;
+  const markActivity = () =>
+    reconcileChatRunStartup(host, { state: "activity", runId: payload.runId, seq: payload.seq });
+  const createEntry = (identity: string, toolCallId: string, name: string, startedAt: number) => {
+    const entry: ToolStreamEntry = {
+      toolCallId,
+      runId: payload.runId,
+      name,
+      startedAt,
+      receivedAt: Date.now(),
+      afterUserSendId:
+        source === "live" ? observedRunInputSendId(host.chatMessages, payload.runId) : undefined,
+      message: {},
+    };
+    host.toolStreamById.set(identity, entry);
+    host.toolStreamOrder.push(identity);
+    return entry;
+  };
+  if (payload.stream === "thinking") {
+    const run = getChatRunProjection(host, payload.runId);
+    if (
+      !ownsChatRun(host, payload.runId) ||
+      !acceptsToolStreamSession(host, payload) ||
+      (run && run.status !== "streaming")
+    ) {
+      return false;
+    }
+    const changed = updateChatReasoning(host, payload);
+    if (changed && payload.data.phase !== "persisted") {
+      markActivity();
+    }
+    return changed;
   }
 
-  if (payload.stream === "lifecycle") {
-    handleLifecycleCompactionEvent(host as CompactionHost, payload);
-    handleLifecycleFallbackEvent(host as CompactionHost, payload);
-    return;
+  if (
+    payload.stream === "lifecycle" &&
+    (payload.data.phase === "end" || payload.data.phase === "error")
+  ) {
+    let changed = false;
+    for (const entry of host.toolStreamById.values()) {
+      if (entry.runId !== payload.runId) {
+        continue;
+      }
+      entry.widgetInputClosed = true;
+      if (!entry.widgetInputPreview) {
+        continue;
+      }
+      entry.widgetInputPreview = undefined;
+      refreshToolStreamMessage(entry);
+      changed = true;
+    }
+    if (changed) {
+      host.toolStreamStructureChanged = true;
+      flushToolStreamSync(host);
+    }
   }
 
-  if (payload.stream === "fallback") {
-    handleLifecycleFallbackEvent(host as CompactionHost, payload);
-    return;
+  if (
+    handleUsageEvent(host, payload) ||
+    handleNoticeEvent(host, payload) ||
+    handleStreamStatus(host, payload) ||
+    handlePreambleProgress(host, payload, source)
+  ) {
+    return true;
   }
 
-  if (handlePreambleProgressEvent(host, payload)) {
-    return;
+  const activityItem =
+    payload.stream === "item" ? cleanAgentActivityItem({ ...payload.data }) : undefined;
+  if (isAgentActivityItem(activityItem)) {
+    if (!acceptsToolStreamSession(host, payload) || activityItem.kind === "analysis") {
+      return true;
+    }
+    const item = activityItem;
+    if (item.kind === "tool" && item.phase === "start") {
+      markActivity();
+    }
+    const toolCallId = item.toolCallId ?? item.itemId;
+    const identity = buildToolStreamIdentity(payload.runId, toolCallId);
+    const entry =
+      host.toolStreamById.get(identity) ??
+      createEntry(identity, toolCallId, item.name ?? item.title, item.startedAt ?? payload.ts);
+    entry.activity = [
+      ...(entry.activity ?? []).filter((previous) => previous.itemId !== item.itemId),
+      item,
+    ];
+    publishToolStreamEntry(host, entry, item.phase === "end");
+    return true;
   }
 
   if (payload.stream !== "tool") {
-    return;
+    return false;
   }
 
-  const data = payload.data ?? {};
-  const toolCallId = typeof data.toolCallId === "string" ? data.toolCallId : "";
-  if (!toolCallId) {
-    return;
+  const data = payload.data;
+  const toolCallId = data.toolCallId;
+  if (typeof toolCallId !== "string" || !toolCallId) {
+    return false;
   }
-  const name = typeof data.name === "string" ? data.name : "tool";
-  const phase = typeof data.phase === "string" ? data.phase : "";
-  const args = phase === "start" ? data.args : undefined;
-  const output =
-    phase === "update"
-      ? formatToolOutput(data.partialResult)
-      : phase === "result"
-        ? formatToolOutput(data.result)
+  let entry = host.toolStreamById.get(toolStreamIdentity);
+  const phase = data.phase;
+  const widgetInputPreview =
+    phase === "widget_preview" ? readWidgetInputPreview(data.preview) : undefined;
+  if (
+    phase === "widget_preview" &&
+    (source !== "live" ||
+      data.name !== "show_widget" ||
+      entry?.resultReceived ||
+      entry?.widgetInputClosed ||
+      (entry && entry.name !== "show_widget") ||
+      (data.preview !== null && !widgetInputPreview))
+  ) {
+    return true;
+  }
+  const approvalReview = phase === "review" ? normalizeToolApprovalReview(data.review) : null;
+  if (phase === "review" && !approvalReview) {
+    return true;
+  }
+  const name =
+    phase !== "start" && entry?.name && entry.name !== "tool"
+      ? entry.name
+      : (toTrimmedString(data.name) ?? entry?.name ?? "tool");
+  if (payload.runId === host.chatRunId) {
+    markActivity();
+  }
+  const parentToolCallId = toTrimmedString(data.parentToolCallId) ?? undefined;
+  const isUpdate = phase === "update";
+  const isResult = phase === "result";
+  const value = isResult ? data.result : data.partialResult;
+  const result = isResult ? readRecord(value) : undefined;
+  const resultDetails = result?.details;
+  const resultApprovalReviewOutcome =
+    readToolApprovalReviewOutcome(data) ?? readToolApprovalReviewOutcome(resultDetails);
+  const outputOnly =
+    isUpdate &&
+    entry !== undefined &&
+    entry.name === name &&
+    entry.resultReceived !== true &&
+    entry.message["__openclawToolStreamItemEnded"] !== true &&
+    !resultApprovalReviewOutcome &&
+    (!parentToolCallId || entry.parentToolCallId === parentToolCallId);
+
+  entry ??= createEntry(
+    toolStreamIdentity,
+    toolCallId,
+    name,
+    typeof payload.ts === "number" ? payload.ts : Date.now(),
+  );
+  entry.name = name;
+  entry.parentToolCallId ??= parentToolCallId;
+  if (phase === "start" && !entry.parentToolCallId) {
+    bindTextBeforeRootTool(host, entry, source === "live" ? data.textLengthBeforeTool : undefined);
+  }
+  if (phase === "start" && data.args !== undefined) {
+    entry.args = data.args;
+  }
+  if (isResult || (isUpdate && value !== undefined)) {
+    entry.output = formatToolOutput(value) || undefined;
+    const status = isUpdate ? getChatRunProjection(host, payload.runId)?.status : undefined;
+    entry.liveOutput =
+      isUpdate && (!status || status === "streaming")
+        ? readLiveToolOutput(readRecord(value)?.liveOutput)
         : undefined;
-  if (name === "session_status" && phase === "result") {
-    syncSessionStatusModelOverride(host, data);
   }
-
-  const now = Date.now();
-  let entry = host.toolStreamById.get(toolCallId);
-  if (!entry) {
-    // Commit any in-progress streaming text as a segment so it renders
-    // above the tool card instead of below it.
+  if (resultDetails !== undefined || resultApprovalReviewOutcome) {
+    const currentOutcome = readToolApprovalReviewOutcome(entry.details);
+    const outcome =
+      currentOutcome === "denied" ? "denied" : (resultApprovalReviewOutcome ?? currentOutcome);
+    const reviews = readToolApprovalReviews(entry.details);
+    entry.details =
+      reviews.length || resultApprovalReviewOutcome
+        ? withToolApprovalReviews(
+            resultDetails,
+            reviews,
+            reviews.length ? outcome : resultApprovalReviewOutcome,
+          )
+        : resultDetails;
+  }
+  if (phase === "widget_preview") {
+    if (!entry.widgetInputPreview || !widgetInputPreview) {
+      entry.widgetLeadingTextSeq =
+        widgetInputPreview && host.chatStream
+          ? getChatRunProjection(host, payload.runId)?.seq
+          : undefined;
+    }
+    entry.widgetInputPreview = widgetInputPreview;
+  }
+  if (isResult) {
     if (
-      host.chatRunId &&
-      payload.runId === host.chatRunId &&
-      host.chatStream &&
-      host.chatStream.trim().length > 0
+      source === "live" &&
+      !data.isError &&
+      !entry.parentToolCallId &&
+      entry.widgetInputPreview &&
+      entry.widgetLeadingTextSeq !== undefined &&
+      getChatRunProjection(host, payload.runId)?.seq === entry.widgetLeadingTextSeq
     ) {
-      host.chatStreamSegments = [
-        ...host.chatStreamSegments,
-        { text: host.chatStream, ts: now, toolCallId },
-      ];
-      host.chatStream = null;
-      host.chatStreamStartedAt = null;
+      bindTextBeforeRootTool(host, entry, host.chatStream?.length);
     }
-    entry = {
-      toolCallId,
-      runId: payload.runId,
-      sessionKey,
-      name,
-      args,
-      output: output || undefined,
-      startedAt: typeof payload.ts === "number" ? payload.ts : now,
-      updatedAt: now,
-      message: {},
-    };
-    host.toolStreamById.set(toolCallId, entry);
-    host.toolStreamOrder.push(toolCallId);
-  } else {
-    entry.name = name;
-    if (args !== undefined) {
-      entry.args = args;
+    closeWidgetInput(host, entry, data.isError === true);
+    if (typeof data.isError === "boolean") {
+      entry.isError = data.isError;
     }
-    if (output !== undefined) {
-      entry.output = output || undefined;
+    if (typeof result?.exitCode === "number" && Number.isInteger(result.exitCode)) {
+      entry.exitCode = result.exitCode;
     }
-    entry.updatedAt = now;
+    entry.liveDiffStat = undefined;
+    entry.resultReceived = true;
+    entry.resultTimestamp ??= payload.ts;
+    if (name === "session_status") {
+      refreshSessionStatusModel(host, data);
+    }
+  } else if (phase === "input_delta") {
+    entry.liveDiffStat = readLiveDiffStat(data.diff) ?? entry.liveDiffStat;
   }
 
-  entry.message = buildToolStreamMessage(entry);
-  trimToolStream(host);
-  scheduleToolStreamSync(host, phase === "result");
+  if (approvalReview) {
+    const ownerIdentity = `tool:${toolStreamIdentity}`;
+    const sequences = (host.activityEventSeqById ??= new Map());
+    const sequenceFor = (candidate: ToolApprovalReview) =>
+      sequences.get(toolReviewSequenceIdentity(ownerIdentity, candidate.id)) ?? 0;
+    const reviewFloorKey = `${ownerIdentity}:review-floor`;
+    const currentReviews = readToolApprovalReviews(entry.details);
+    const newestReviewSeq = Math.max(
+      sequences.get(reviewFloorKey) ?? 0,
+      ...currentReviews.map(sequenceFor),
+    );
+    const reviews = [
+      ...currentReviews.filter((candidate) => candidate.id !== approvalReview.id),
+      approvalReview,
+    ].toSorted((left, right) => sequenceFor(left) - sequenceFor(right));
+    const evicted = reviews.slice(0, -MAX_TOOL_APPROVAL_REVIEWS);
+    const retainedReviews = reviews.slice(-MAX_TOOL_APPROVAL_REVIEWS);
+    if (evicted.length > 0) {
+      sequences.set(
+        reviewFloorKey,
+        Math.max(sequences.get(reviewFloorKey) ?? 0, ...evicted.map(sequenceFor)),
+      );
+      for (const candidate of evicted) {
+        sequences.delete(toolReviewSequenceIdentity(ownerIdentity, candidate.id));
+      }
+    }
+    const derivedOutcome = resolveToolApprovalReviewOutcome(retainedReviews);
+    const currentOutcome = readToolApprovalReviewOutcome(entry.details);
+    const nextOutcome =
+      currentOutcome === "denied"
+        ? "denied"
+        : (resultApprovalReviewOutcome ?? derivedOutcome ?? undefined);
+    entry.details = withToolApprovalReviews(
+      entry.details,
+      retainedReviews,
+      nextOutcome && payload.seq >= newestReviewSeq ? nextOutcome : currentOutcome,
+    );
+  }
+  publishToolStreamEntry(host, entry, isResult || approvalReview !== null, outputOnly);
+  return true;
 }

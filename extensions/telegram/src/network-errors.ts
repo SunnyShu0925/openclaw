@@ -1,53 +1,71 @@
-// Telegram plugin module implements network errors behavior.
+import { GrammyError } from "grammy";
 import {
   collectErrorGraphCandidates,
   extractErrorCode,
   formatErrorMessage,
+  PlatformMessageNotDispatchedError,
   readErrorName,
 } from "openclaw/plugin-sdk/error-runtime";
 import { parseStrictNonNegativeInteger } from "openclaw/plugin-sdk/number-runtime";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { classifyTransientNetworkErrorCode } from "openclaw/plugin-sdk/retry-runtime";
+import {
+  isRecord,
+  normalizeLowercaseStringOrEmpty,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 
-const TELEGRAM_NETWORK_ORIGIN = Symbol("openclaw.telegram.network-origin");
+const TELEGRAM_SUPERGROUP_MIGRATION_DESCRIPTION =
+  "Bad Request: group chat was upgraded to a supergroup chat";
 
-const RECOVERABLE_ERROR_CODES = new Set([
-  "ECONNRESET",
-  "ECONNREFUSED",
-  "EPIPE",
+export class TelegramRequestNotStartedError extends Error {
+  constructor(message = "Telegram request did not start", options?: ErrorOptions) {
+    super(message, options);
+    this.name = "TelegramRequestNotStartedError";
+  }
+}
+
+function isTelegramRequestNotStartedError(err: unknown): boolean {
+  return (
+    err instanceof TelegramRequestNotStartedError ||
+    (readErrorName(err) === "HttpError" &&
+      (err as { error?: unknown }).error instanceof TelegramRequestNotStartedError)
+  );
+}
+
+export function rethrowTelegramSendError(err: unknown): never {
+  if (isTelegramRequestNotStartedError(err)) {
+    throw new PlatformMessageNotDispatchedError("Telegram request not started", { cause: err });
+  }
+  const migrationRejection = describeTelegramSupergroupMigration(err);
+  if (migrationRejection !== undefined) {
+    throw new PlatformMessageNotDispatchedError(migrationRejection, {
+      cause: err,
+      retryable: false,
+    });
+  }
+  if (
+    isRecord(err) &&
+    err.error_code === 400 &&
+    (err.description === "Bad Request: chat not found" ||
+      err.description === "Bad Request: message thread not found")
+  ) {
+    throw new PlatformMessageNotDispatchedError(formatErrorMessage(err), { cause: err });
+  }
+  if (isRecord(err) && err.error_code === 429) {
+    throw new PlatformMessageNotDispatchedError(formatErrorMessage(err), { cause: err });
+  }
+  throw err;
+}
+
+const TELEGRAM_ADDITIONAL_TRANSIENT_ERROR_CODES = new Set([
   "ENETDOWN",
-  "ETIMEDOUT",
   "ESOCKETTIMEDOUT",
-  "ENETUNREACH",
   "EHOSTUNREACH",
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "UND_ERR_CONNECT_TIMEOUT",
-  "UND_ERR_HEADERS_TIMEOUT",
-  "UND_ERR_BODY_TIMEOUT",
-  "UND_ERR_SOCKET",
   "UND_ERR_ABORTED",
   "ECONNABORTED",
   "ERR_NETWORK",
 ]);
 
-/**
- * Error codes that are safe to retry for non-idempotent send operations (e.g. sendMessage).
- *
- * These represent failures that occur *before* the request reaches Telegram's servers,
- * meaning the message was definitely not delivered and it is safe to retry.
- *
- * Contrast with RECOVERABLE_ERROR_CODES which includes codes like ECONNRESET and ETIMEDOUT
- * that can fire *after* Telegram has already received and delivered a message — retrying
- * those would cause duplicate messages.
- */
-const PRE_CONNECT_ERROR_CODES = new Set([
-  "ECONNREFUSED", // Server actively refused the connection (never reached Telegram)
-  "ENOTFOUND", // DNS resolution failed (never sent)
-  "EAI_AGAIN", // Transient DNS failure (never sent)
-  "ENETDOWN", // Local network interface is down before connect completes (never sent)
-  "ENETUNREACH", // No route to host (never sent)
-  "EHOSTUNREACH", // Host unreachable (never sent)
-]);
+const TELEGRAM_ADDITIONAL_PRE_CONNECT_ERROR_CODES = new Set(["ENETDOWN", "EHOSTUNREACH"]);
 
 const RECOVERABLE_ERROR_NAMES = new Set([
   "AbortError",
@@ -58,8 +76,6 @@ const RECOVERABLE_ERROR_NAMES = new Set([
 ]);
 
 const ALWAYS_RECOVERABLE_MESSAGES = new Set(["fetch failed", "typeerror: fetch failed"]);
-const GRAMMY_NETWORK_REQUEST_FAILED_AFTER_RE =
-  /^network request(?:\s+for\s+["']?[^"']+["']?)?\s+failed\s+after\b.*[!.]?$/i;
 
 const RECOVERABLE_MESSAGE_SNIPPETS = [
   "undici",
@@ -68,8 +84,8 @@ const RECOVERABLE_MESSAGE_SNIPPETS = [
   "client network socket disconnected",
   "socket hang up",
   "getaddrinfo",
-  "timeout", // catch timeout messages not covered by error codes/names
-  "timed out", // grammY getUpdates returns "timed out after X seconds" (not matched by "timeout")
+  "timeout",
+  "timed out",
 ];
 
 function collectTelegramErrorCandidates(err: unknown) {
@@ -85,26 +101,33 @@ function collectTelegramErrorCandidates(err: unknown) {
   });
 }
 
-function normalizeCode(code?: string): string {
+function normalizedErrorCode(err: unknown): string {
+  let code = extractErrorCode(err);
+  if (!code && err && typeof err === "object") {
+    const errno = (err as { errno?: unknown }).errno;
+    if (typeof errno === "string" || typeof errno === "number") {
+      code = String(errno);
+    }
+  }
   return code?.trim().toUpperCase() ?? "";
 }
 
-function getErrorCode(err: unknown): string | undefined {
-  const direct = extractErrorCode(err);
-  if (direct) {
-    return direct;
-  }
-  if (!err || typeof err !== "object") {
-    return undefined;
-  }
-  const errno = (err as { errno?: unknown }).errno;
-  if (typeof errno === "string") {
-    return errno;
-  }
-  if (typeof errno === "number") {
-    return String(errno);
-  }
-  return undefined;
+function classifyTelegramTransientNetworkError(err: unknown) {
+  const code = normalizedErrorCode(err);
+  return (
+    classifyTransientNetworkErrorCode(code) ??
+    (TELEGRAM_ADDITIONAL_PRE_CONNECT_ERROR_CODES.has(code)
+      ? "pre-connect"
+      : TELEGRAM_ADDITIONAL_TRANSIENT_ERROR_CODES.has(code)
+        ? "ambiguous"
+        : undefined)
+  );
+}
+
+export function hasTelegramNetworkErrorCode(err: unknown): boolean {
+  return collectTelegramErrorCandidates(err).some(
+    (candidate) => classifyTelegramTransientNetworkError(candidate) !== undefined,
+  );
 }
 
 function getNumericHttpStatus(err: unknown): number | undefined {
@@ -126,9 +149,28 @@ function getNumericHttpStatus(err: unknown): number | undefined {
   return undefined;
 }
 
+function describeTelegramSupergroupMigration(err: unknown): string | undefined {
+  for (const candidate of collectTelegramErrorCandidates(err)) {
+    if (
+      !isRecord(candidate) ||
+      candidate.error_code !== 400 ||
+      candidate.description !== TELEGRAM_SUPERGROUP_MIGRATION_DESCRIPTION
+    ) {
+      continue;
+    }
+    const migratedChatId = isRecord(candidate.parameters)
+      ? candidate.parameters.migrate_to_chat_id
+      : undefined;
+    return typeof migratedChatId === "number" && Number.isSafeInteger(migratedChatId)
+      ? `Telegram rejected send: group migrated to supergroup ${migratedChatId}`
+      : "Telegram rejected send: group migrated to a supergroup";
+  }
+  return undefined;
+}
+
 export function isTelegramMisdirectedRequestError(err: unknown): boolean {
   for (const candidate of collectTelegramErrorCandidates(err)) {
-    const code = normalizeCode(getErrorCode(candidate));
+    const code = normalizedErrorCode(candidate);
     if (code === "421" || getNumericHttpStatus(candidate) === 421) {
       return true;
     }
@@ -141,99 +183,35 @@ export function isTelegramMisdirectedRequestError(err: unknown): boolean {
   return false;
 }
 
-export type TelegramNetworkErrorContext =
-  | "polling"
-  | "send"
-  | "webhook"
-  | "delete"
-  | "react"
-  | "edit"
-  | "action"
-  | "unknown";
-export type TelegramNetworkErrorOrigin = {
-  method?: string | null;
-  url?: string | null;
-};
-
-function normalizeTelegramNetworkMethod(method?: string | null): string | null {
-  const trimmed = method?.trim();
-  if (!trimmed) {
-    return null;
-  }
-  return normalizeLowercaseStringOrEmpty(trimmed);
-}
-
-export function tagTelegramNetworkError(err: unknown, origin: TelegramNetworkErrorOrigin): void {
-  if (!err || typeof err !== "object") {
-    return;
-  }
-  Object.defineProperty(err, TELEGRAM_NETWORK_ORIGIN, {
-    value: {
-      method: normalizeTelegramNetworkMethod(origin.method),
-      url: typeof origin.url === "string" && origin.url.trim() ? origin.url : null,
-    } satisfies TelegramNetworkErrorOrigin,
-    configurable: true,
-  });
-}
-
-export function getTelegramNetworkErrorOrigin(err: unknown): TelegramNetworkErrorOrigin | null {
-  for (const candidate of collectTelegramErrorCandidates(err)) {
-    if (!candidate || typeof candidate !== "object") {
-      continue;
-    }
-    const origin = (candidate as Record<PropertyKey, unknown>)[TELEGRAM_NETWORK_ORIGIN];
-    if (!origin || typeof origin !== "object") {
-      continue;
-    }
-    const method = "method" in origin && typeof origin.method === "string" ? origin.method : null;
-    const url = "url" in origin && typeof origin.url === "string" ? origin.url : null;
-    return { method, url };
-  }
-  return null;
-}
-
-export function isTelegramPollingNetworkError(err: unknown): boolean {
-  return getTelegramNetworkErrorOrigin(err)?.method === "getupdates";
-}
-
-/**
- * Returns true if the error is safe to retry for a non-idempotent Telegram send operation
- * (e.g. sendMessage). Only matches errors that are guaranteed to have occurred *before*
- * the request reached Telegram's servers, preventing duplicate message delivery.
- *
- * Use this instead of isRecoverableTelegramNetworkError for sendMessage/sendPhoto/etc.
- * calls where a retry would create a duplicate visible message.
- */
 export function isSafeToRetrySendError(err: unknown): boolean {
   if (!err) {
     return false;
   }
-  if (isTelegramMisdirectedRequestError(err)) {
+  if (err instanceof PlatformMessageNotDispatchedError) {
+    return err.retryable;
+  }
+  if (isTelegramRequestNotStartedError(err)) {
     return true;
   }
-  for (const candidate of collectTelegramErrorCandidates(err)) {
-    const code = normalizeCode(getErrorCode(candidate));
-    if (code && PRE_CONNECT_ERROR_CODES.has(code)) {
-      return true;
-    }
-  }
-  return false;
+  return collectTelegramErrorCandidates(err).some(
+    (candidate) => classifyTelegramTransientNetworkError(candidate) === "pre-connect",
+  );
 }
 
 function hasTelegramErrorCode(err: unknown, matches: (code: number) => boolean): boolean {
-  for (const candidate of collectTelegramErrorCandidates(err)) {
+  return collectTelegramErrorCandidates(err).some((candidate) => {
     if (!candidate || typeof candidate !== "object" || !("error_code" in candidate)) {
-      continue;
+      return false;
     }
     const code = (candidate as { error_code: unknown }).error_code;
-    if (typeof code === "number" && matches(code)) {
-      return true;
-    }
-  }
-  return false;
+    return typeof code === "number" && matches(code);
+  });
 }
 
-/** Reads Telegram's flood-control retry_after hint (in ms) from any error nesting shape. */
+export function isTelegramAuthenticationError(err: unknown): boolean {
+  return hasTelegramErrorCode(err, (code) => code === 401 || code === 404);
+}
+
 export function readTelegramRetryAfterMs(err: unknown): number | undefined {
   for (const candidate of collectTelegramErrorCandidates(err)) {
     if (!candidate || typeof candidate !== "object") {
@@ -265,7 +243,6 @@ export function readTelegramRetryAfterMs(err: unknown): number | undefined {
   return undefined;
 }
 
-/** Returns true for HTTP 5xx server errors (error may have been processed). */
 export function isTelegramServerError(err: unknown): boolean {
   return hasTelegramErrorCode(err, (code) => code >= 500);
 }
@@ -280,45 +257,48 @@ export function isTelegramRateLimitError(err: unknown): boolean {
 
 const MESSAGE_NOT_MODIFIED_RE =
   /400:\s*Bad Request:\s*message is not modified|MESSAGE_NOT_MODIFIED/i;
+const TOPIC_NOT_MODIFIED_RE = /\bTOPIC_NOT_MODIFIED\b/i;
 const MESSAGE_HAS_NO_TEXT_RE = /400:\s*Bad Request:\s*there is no text in the message to edit/i;
 const EDIT_TARGET_MISSING_RE =
   /400:\s*Bad Request:\s*message to edit not found|400:\s*Bad Request:\s*message can't be edited|MESSAGE_ID_INVALID/i;
 
-/** True when Telegram rejected an edit because the content is unchanged; the message already shows the requested text. */
 export function isTelegramMessageNotModifiedError(err: unknown): boolean {
   return MESSAGE_NOT_MODIFIED_RE.test(formatErrorMessage(err));
 }
 
-/** True when the edit target has no text body (e.g. media message needing a caption edit). */
+export function isTelegramTopicNotModifiedError(err: unknown): boolean {
+  return (
+    err instanceof GrammyError &&
+    err.error_code === 400 &&
+    TOPIC_NOT_MODIFIED_RE.test(err.description)
+  );
+}
+
 export function isTelegramMessageHasNoTextError(err: unknown): boolean {
   return MESSAGE_HAS_NO_TEXT_RE.test(formatErrorMessage(err));
 }
 
-/** True when the edit target is gone or locked (deleted message, invalid id); retrying the same edit cannot succeed. */
 export function isTelegramEditTargetMissingError(err: unknown): boolean {
   return EDIT_TARGET_MISSING_RE.test(formatErrorMessage(err));
 }
 
-/** Returns true for HTTP 4xx client errors (Telegram explicitly rejected, not applied). */
 export function isTelegramClientRejection(err: unknown): boolean {
   return hasTelegramErrorCode(err, (code) => code >= 400 && code < 500);
 }
 
-export function isRecoverableTelegramNetworkError(
-  err: unknown,
-  options: { context?: TelegramNetworkErrorContext; allowMessageMatch?: boolean } = {},
-): boolean {
+export function isTelegramBadRequestError(err: unknown): boolean {
+  return hasTelegramErrorCode(err, (code) => code === 400);
+}
+
+export function isRecoverableTelegramNetworkError(err: unknown): boolean {
   if (!err) {
     return false;
   }
-  const allowMessageMatch =
-    typeof options.allowMessageMatch === "boolean"
-      ? options.allowMessageMatch
-      : options.context !== "send";
-
+  if (isTelegramRequestNotStartedError(err)) {
+    return true;
+  }
   for (const candidate of collectTelegramErrorCandidates(err)) {
-    const code = normalizeCode(getErrorCode(candidate));
-    if (code && RECOVERABLE_ERROR_CODES.has(code)) {
+    if (classifyTelegramTransientNetworkError(candidate)) {
       return true;
     }
 
@@ -328,28 +308,21 @@ export function isRecoverableTelegramNetworkError(
     }
 
     const message = normalizeLowercaseStringOrEmpty(formatErrorMessage(candidate));
-    if (message && ALWAYS_RECOVERABLE_MESSAGES.has(message)) {
+    if (
+      message &&
+      (ALWAYS_RECOVERABLE_MESSAGES.has(message) ||
+        RECOVERABLE_MESSAGE_SNIPPETS.some((snippet) => message.includes(snippet)))
+    ) {
       return true;
-    }
-    if (message && GRAMMY_NETWORK_REQUEST_FAILED_AFTER_RE.test(message)) {
-      return true;
-    }
-    if (allowMessageMatch && message) {
-      if (RECOVERABLE_MESSAGE_SNIPPETS.some((snippet) => message.includes(snippet))) {
-        return true;
-      }
     }
   }
 
   return false;
 }
 
-export function isRetryableTelegramApiError(
-  err: unknown,
-  options: { context?: TelegramNetworkErrorContext; allowMessageMatch?: boolean } = {},
-): boolean {
+export function isRetryableTelegramApiError(err: unknown): boolean {
   return (
-    isRecoverableTelegramNetworkError(err, options) ||
+    isRecoverableTelegramNetworkError(err) ||
     isTelegramServerError(err) ||
     isTelegramRateLimitError(err)
   );

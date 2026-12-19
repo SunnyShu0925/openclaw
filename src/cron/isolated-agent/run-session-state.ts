@@ -1,57 +1,202 @@
-/** Mutates and persists isolated cron session state around one run. */
-import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { normalizeOptionalAgentRuntimeId } from "../../agents/agent-runtime-id.js";
 import type { LiveSessionModelSelection } from "../../agents/live-model-switch.js";
+import { applyModelRuntimeDirective } from "../../auto-reply/reply/directive-handling.model-runtime.js";
 import type { SessionEntry } from "../../config/sessions.js";
+import { resolveSessionAuthProfileOverrideSource } from "../../config/sessions/auth-profile-override-provenance.js";
+import { resolveSessionWorkStartError } from "../../config/sessions/lifecycle.js";
+import type { SessionResetBoundaryWrite } from "../../config/sessions/session-accessor.lifecycle-types.js";
+import type { SessionEntryPatchOperation } from "../../config/sessions/session-entry-patch-operation.js";
+import {
+  buildSessionCreationStamp,
+  inheritSessionCreationPolicy,
+} from "../../config/sessions/session-entry-provenance.js";
+import type { SessionCreatedActor } from "../../config/sessions/session-entry-provenance.js";
 import { mergeSessionSnapshotChanges } from "../../config/sessions/session-snapshot-merge.js";
+import { readSessionTranscriptWatermarkAsync } from "../../config/sessions/session-transcript-watermark.js";
+import type { SessionScheduledMemoryParent } from "../../config/sessions/types.js";
+import { isSessionWorkStartInvalidatedError } from "../../config/sessions/work-start-error.js";
+import { withSessionTurn } from "../../sessions/session-controller.admission.js";
+import { AmbiguousSessionControllerError } from "../../sessions/session-controller.contracts.js";
+import {
+  beginSessionEffect,
+  captureSessionTarget,
+} from "../../sessions/session-controller.lifecycle.js";
 import { isCronSessionKey } from "../../sessions/session-key-utils.js";
-import { isSessionWorkAdmissionActive } from "../../sessions/session-lifecycle-admission.js";
-import type { SkillSnapshot } from "../../skills/types.js";
-import type { resolveCronSession } from "./session.js";
+import { projectToolGrant, type ToolGrant } from "../../shared/tool-grant.js";
+import { CronSessionLifecycleClaimError } from "../run-authority.js";
+import {
+  normalizeCronScheduledToolCallerOrigin,
+  normalizeCronScheduledToolPolicy,
+  normalizeCronToolsAllowExecTarget,
+  normalizeCronToolsAllowExecTargetRequirement,
+  stripCronPinnedExecGrant,
+} from "../scheduled-tool-policy.js";
+import type {
+  CronScheduledToolCallerOrigin,
+  CronScheduledToolPolicy,
+  CronToolsAllowExecTarget,
+  CronToolsAllowExecTargetRequirement,
+} from "../scheduled-tool-policy.js";
+import { setSessionRuntimeModel } from "./run.runtime.js";
+import type { CronLaneWaitCallback } from "./run.types.js";
+import { loadCronSessionEntryLatest, type resolveCronSession } from "./session.js";
 
-type MutableSessionStore = Record<string, SessionEntry>;
-
-/** Mutable cron session entry updated by an isolated run before persistence. */
-export type MutableCronSessionEntry = SessionEntry;
-/** Resolved cron session plus its mutable backing store and active entry. */
-export type MutableCronSession = ReturnType<typeof resolveCronSession> & {
-  store: MutableSessionStore;
-  sessionEntry: MutableCronSessionEntry;
-};
-/** Live provider/model/auth-profile selection reported by the running session. */
-export type CronLiveSelection = LiveSessionModelSelection;
-
-type UpdateSessionStore = (
-  storePath: string,
-  update: (store: MutableSessionStore) => void,
-) => Promise<void>;
-
-/** Persists the currently selected mutable cron session entry to the session store. */
-export type PersistCronSessionEntry = () => Promise<void>;
-
-export class CronSessionLifecycleClaimError extends Error {
-  constructor(sessionKey: string) {
-    super(`Session "${sessionKey}" changed while starting work. Retry.`);
-    this.name = "CronSessionLifecycleClaimError";
-  }
+export async function withCronSessionPreparation<T>(
+  params: {
+    agentId: string;
+    storePath: string;
+    sessionKey: string;
+    signal?: AbortSignal;
+    onInterrupt: (reason?: unknown) => void;
+    onLaneWait?: CronLaneWaitCallback;
+  },
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  params.onLaneWait?.({ waiting: true, stage: "session-preparation" });
+  return await withSessionTurn(
+    {
+      agentId: params.agentId,
+      storePath: params.storePath,
+      sessionKey: params.sessionKey,
+      abortSignal: params.signal,
+      onCancelled: params.onInterrupt,
+    },
+    async (_operation, signal) => {
+      params.onLaneWait?.({ waiting: false, stage: "session-preparation" });
+      return await run(signal);
+    },
+  );
 }
 
-export function resolveCronLifecycleRevisionIdentity(lifecycleRevision: string): string {
+function clearCronContextOwnerState(entry: SessionEntry) {
+  delete entry.contextTokens;
+  delete entry.contextTokensSource;
+  delete entry.contextBudgetStatus;
+}
+
+export type MutableCronSession = ReturnType<typeof resolveCronSession> & {
+  contextTotalsAccounted?: true;
+};
+
+export type CronSessionRowWriter = (params: {
+  operation: Extract<SessionEntryPatchOperation, { kind: "cron-session" }>;
+  resetBoundary?: SessionResetBoundaryWrite;
+  storeAdmission?: object;
+  sessionKey: string;
+  storePath: string;
+  assertCommitAllowed?: () => void;
+}) => Promise<SessionEntry | null>;
+
+export type PersistCronSessionEntry = (
+  assertCommitAllowed?: () => void,
+  entry?: SessionEntry,
+  storeAdmission?: object,
+) => Promise<void>;
+
+export type CronRunContinuationSession = {
+  initialize: () => Promise<void>;
+  sync: (
+    assertCommitAllowed?: () => void,
+    execution?: { cliExecutionProvider?: string },
+  ) => Promise<void>;
+  seal: (options?: { basePersisted?: boolean }) => Promise<void>;
+  recordScheduledMemoryParent: (parent: SessionScheduledMemoryParent | undefined) => Promise<void>;
+};
+
+function resolveCronLifecycleRevisionIdentity(lifecycleRevision: string): string {
   return `cron-lifecycle-revision:${lifecycleRevision}`;
 }
 
-function cronTranscriptExists(entry: SessionEntry): boolean {
-  const sessionFile = entry.sessionFile?.trim();
-  return Boolean(sessionFile && fs.existsSync(sessionFile));
+export async function beginCronPreparationEffect(params: {
+  agentId: string;
+  cronSession: MutableCronSession;
+  agentSessionKey: string;
+  runSessionKey: string;
+  usesDetachedRunSession: boolean;
+  signal?: AbortSignal;
+  onInterrupt: (reason?: unknown) => void;
+}) {
+  const { cronSession, agentSessionKey, runSessionKey } = params;
+  const initialSessionEntry = cronSession.initialSessionEntry;
+  return await beginSessionEffect({
+    producer: "cron-session",
+    agentId: params.agentId,
+    target: captureSessionTarget({
+      storeScope: cronSession.storePath,
+      sessionKey: runSessionKey,
+      incarnation: cronSession.sessionEntry.sessionId,
+      aliases: [
+        agentSessionKey,
+        resolveCronLifecycleRevisionIdentity(cronSession.lifecycleRevision),
+      ],
+    }),
+    signal: params.signal,
+    onInterrupt: params.onInterrupt,
+    assertAllowed: async (signal) => {
+      if (params.usesDetachedRunSession) {
+        return;
+      }
+      const currentEntry = await loadCronSessionEntryLatest(cronSession.storePath, agentSessionKey);
+      signal.throwIfAborted();
+      const changed = initialSessionEntry
+        ? !currentEntry ||
+          !isDeepStrictEqual(
+            projectCronOwnershipFields(currentEntry),
+            projectCronOwnershipFields(initialSessionEntry),
+          )
+        : Boolean(currentEntry);
+      if (changed) {
+        throw new CronSessionLifecycleClaimError(agentSessionKey);
+      }
+      const archivedSessionError = resolveSessionWorkStartError(agentSessionKey, currentEntry);
+      if (archivedSessionError) {
+        throw new CronSessionLifecycleClaimError(agentSessionKey, archivedSessionError);
+      }
+    },
+  }).catch((cause: unknown) => {
+    if (!(cause instanceof AmbiguousSessionControllerError)) {
+      throw cause;
+    }
+    const previousId = initialSessionEntry?.sessionId;
+    const previousRunKey = previousId && `${agentSessionKey}:run:${previousId}`;
+    const previousRunHasWork =
+      params.usesDetachedRunSession &&
+      previousRunKey &&
+      previousRunKey !== runSessionKey &&
+      cause.hasWorkFor(previousRunKey);
+    cause.message = previousRunHasWork
+      ? "The agent didn’t start because work from the previous run was still active. Wait a moment, then try running it again."
+      : "The agent didn’t start because OpenClaw found conflicting session records for this run. Wait a moment, then try running it again.";
+    throw cause;
+  });
 }
 
-function normalizeSessionField(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
+async function cronTranscriptExists(params: {
+  entry: SessionEntry;
+  sessionKey: string;
+  storePath: string;
+}): Promise<boolean> {
+  const sessionId = params.entry.sessionId?.trim();
+  if (!sessionId) {
+    return false;
+  }
+  try {
+    const watermark = await readSessionTranscriptWatermarkAsync({
+      sessionId,
+      sessionKey: params.sessionKey,
+      storePath: params.storePath,
+    });
+    return watermark.maxSeq !== null;
+  } catch {
+    return false;
+  }
 }
 
-export function projectCronOwnershipFields(entry: SessionEntry): Partial<SessionEntry> {
-  const projected: Partial<SessionEntry> = { ...entry };
+function projectCronOwnershipFields(entry: SessionEntry): Partial<SessionEntry> {
+  const projected: Partial<SessionEntry> = Object.fromEntries(
+    Object.entries(entry).filter(([, value]) => value !== undefined),
+  );
   delete projected.label;
   delete projected.pinnedAt;
   delete projected.updatedAt;
@@ -59,174 +204,331 @@ export function projectCronOwnershipFields(entry: SessionEntry): Partial<Session
 }
 
 function toNonResumableCronSessionEntry(entry: SessionEntry): SessionEntry {
-  const next = { ...entry } as Partial<SessionEntry>;
-  // If the transcript never materialized, do not persist stale resume handles
-  // that would make the next cron run believe a resumable CLI session exists.
-  delete next.sessionId;
-  delete next.sessionFile;
+  const next = { ...entry };
   delete next.sessionStartedAt;
   delete next.lastInteractionAt;
   delete next.cliSessionIds;
   delete next.cliSessionBindings;
   delete next.claudeCliSessionId;
-  return next as SessionEntry;
+  return next;
 }
 
-/** Creates the persistence callback that stores cron session metadata after a run. */
 export function createPersistCronSessionEntry(params: {
-  isFastTestEnv: boolean;
   cronSession: MutableCronSession;
   agentSessionKey: string;
-  updateSessionStore: UpdateSessionStore;
+  createdActor?: SessionCreatedActor;
+  sandbox?: "required";
+  workspaceDir: string;
+  persistSessionEntry: CronSessionRowWriter;
 }): PersistCronSessionEntry {
-  return async () => {
-    if (params.isFastTestEnv) {
-      return;
+  return async (assertCommitAllowed, entry, storeAdmission) => {
+    const liveEntry = entry ?? params.cronSession.sessionEntry;
+    const resetBoundaryPending = params.cronSession.resetBoundaryPending !== undefined;
+    if (assertCommitAllowed && resetBoundaryPending) {
+      throw new CronSessionLifecycleClaimError(params.agentSessionKey);
     }
-    const liveEntry = params.cronSession.sessionEntry;
     const persistedEntry =
       isCronSessionKey(params.agentSessionKey) &&
       liveEntry.sessionId &&
-      !cronTranscriptExists(liveEntry)
+      (liveEntry.cliSessionIds !== undefined ||
+        liveEntry.cliSessionBindings !== undefined ||
+        liveEntry.claudeCliSessionId !== undefined) &&
+      !(await cronTranscriptExists({
+        entry: liveEntry,
+        sessionKey: params.agentSessionKey,
+        storePath: params.cronSession.storePath,
+      }))
         ? toNonResumableCronSessionEntry(liveEntry)
         : liveEntry;
-    let committedEntry = persistedEntry;
-    let mergedLiveEntry = liveEntry;
-    await params.updateSessionStore(params.cronSession.storePath, (store) => {
-      const currentEntry = store[params.agentSessionKey];
-      const ownsCurrentRevision =
-        currentEntry?.lifecycleRevision === params.cronSession.lifecycleRevision;
-      const currentRevisionActive = Boolean(
-        currentEntry?.lifecycleRevision &&
-        isSessionWorkAdmissionActive(params.cronSession.storePath, [
-          resolveCronLifecycleRevisionIdentity(currentEntry.lifecycleRevision),
-        ]),
-      );
-      const initialEntryMatchesOwnershipFields =
-        currentEntry !== undefined &&
-        params.cronSession.initialSessionEntry !== undefined &&
-        isDeepStrictEqual(
-          projectCronOwnershipFields(currentEntry),
-          projectCronOwnershipFields(params.cronSession.initialSessionEntry),
-        );
-      const canClaimInitialRevision = params.cronSession.initialSessionEntry
-        ? !currentRevisionActive && initialEntryMatchesOwnershipFields
-        : currentEntry === undefined;
-      // Concurrent persistent runs can resolve the same initial row. Once one
-      // revision claims it, older owners must not reclaim it and delete newer state.
-      if (!ownsCurrentRevision && !canClaimInitialRevision) {
-        throw new CronSessionLifecycleClaimError(params.agentSessionKey);
-      }
-      if (
-        (ownsCurrentRevision || canClaimInitialRevision) &&
-        currentEntry &&
-        params.cronSession.initialSessionEntry
-      ) {
-        committedEntry = mergeSessionSnapshotChanges({
+    let committedEntry: SessionEntry | null;
+    try {
+      committedEntry = await params.persistSessionEntry({
+        storePath: params.cronSession.storePath,
+        sessionKey: params.agentSessionKey,
+        storeAdmission,
+        operation: {
+          kind: "cron-session",
+          sessionKey: params.agentSessionKey,
           initial: params.cronSession.initialSessionEntry,
           next: persistedEntry,
-          current: currentEntry,
-        });
-        mergedLiveEntry = mergeSessionSnapshotChanges({
-          initial: params.cronSession.initialSessionEntry,
-          next: liveEntry,
-          current: currentEntry,
-        });
+          contextTotalsAccounted: params.cronSession.contextTotalsAccounted,
+          creation: buildSessionCreationStamp({
+            via: "cron",
+            actor: params.createdActor ?? { type: "system" },
+            sandbox: params.sandbox,
+          }),
+        },
+        assertCommitAllowed,
+        ...(resetBoundaryPending
+          ? {
+              resetBoundary: {
+                context: "preserve-tail",
+                reason: "cron-stale",
+                cwd: params.workspaceDir,
+              } satisfies SessionResetBoundaryWrite,
+            }
+          : {}),
+      });
+    } catch (error) {
+      if (isSessionWorkStartInvalidatedError(error)) {
+        throw new CronSessionLifecycleClaimError(params.agentSessionKey, error.message);
       }
-      store[params.agentSessionKey] = committedEntry;
+      throw error;
+    }
+    if (!committedEntry) {
+      throw new CronSessionLifecycleClaimError(params.agentSessionKey);
+    }
+    params.cronSession.resetBoundaryPending = undefined;
+    params.cronSession.contextTotalsAccounted = undefined;
+    params.cronSession.sessionEntry = mergeSessionSnapshotChanges({
+      initial: persistedEntry,
+      next: liveEntry,
+      current: committedEntry,
     });
-    // The storage projection may intentionally omit resume identity until its
-    // transcript exists. Keep that projection out of the active run object.
-    params.cronSession.sessionEntry = mergedLiveEntry;
     params.cronSession.initialSessionEntry = structuredClone(committedEntry);
     params.cronSession.store[params.agentSessionKey] = committedEntry;
   };
 }
 
-/** Adopts the session id/file produced by a run and preserves usage-family lineage. */
+export function createCronRunContinuationSession(params: {
+  cronSession: MutableCronSession;
+  runSessionKey: string;
+  createdActor?: SessionCreatedActor;
+  sandbox?: "required";
+  thinkingLevel?: string;
+  toolsAllow?: ToolGrant;
+  toolsAllowIsDefault?: boolean;
+  scheduledToolPolicy?: CronScheduledToolPolicy;
+  scheduledToolCallerOrigin?: CronScheduledToolCallerOrigin;
+  toolsAllowExecTarget?: CronToolsAllowExecTarget;
+  toolsAllowExecTargetRequirement?: CronToolsAllowExecTargetRequirement;
+  cliSessionBindingFacts?: {
+    extraSystemPromptStatic?: string;
+    sourceReplyDeliveryMode?: "automatic" | "message_tool_only";
+    requireExplicitMessageTarget?: boolean;
+  };
+}): CronRunContinuationSession {
+  const scheduledToolPolicy =
+    params.toolsAllow === undefined
+      ? undefined
+      : normalizeCronScheduledToolPolicy(params.scheduledToolPolicy);
+  const scheduledToolCallerOrigin = normalizeCronScheduledToolCallerOrigin(
+    params.scheduledToolCallerOrigin,
+  );
+  const toolsAllowExecTarget =
+    params.toolsAllow === undefined
+      ? undefined
+      : normalizeCronToolsAllowExecTarget(params.toolsAllowExecTarget);
+  const toolsAllowExecTargetRequirement =
+    params.toolsAllow === undefined
+      ? undefined
+      : normalizeCronToolsAllowExecTargetRequirement(params.toolsAllowExecTargetRequirement);
+  const storedToolsAllow = stripCronPinnedExecGrant({
+    toolsAllow: projectToolGrant(params.toolsAllow).toolsAllow,
+    requirement: toolsAllowExecTargetRequirement,
+  });
+  const continuation: NonNullable<SessionEntry["cronRunContinuation"]> = {
+    lifecycleRevision: params.cronSession.lifecycleRevision,
+    phase: "running" as const,
+    ...(storedToolsAllow !== undefined ? { toolsAllow: storedToolsAllow } : {}),
+    ...(params.toolsAllowIsDefault === true ? { toolsAllowIsDefault: true } : {}),
+    ...(scheduledToolPolicy ? { scheduledToolPolicy } : {}),
+    ...(scheduledToolPolicy?.mode === "account" ? { scheduledToolCallerOrigin } : {}),
+    ...(toolsAllowExecTarget ? { toolsAllowExecTarget } : {}),
+    ...(toolsAllowExecTargetRequirement ? { toolsAllowExecTargetRequirement } : {}),
+    ...(params.cliSessionBindingFacts
+      ? { cliSessionBindingFacts: { ...params.cliSessionBindingFacts } }
+      : {}),
+  };
+  let sealed = false;
+  let scheduledMemoryParent: SessionScheduledMemoryParent | undefined;
+  let persistedSnapshot:
+    | {
+        source: SessionEntry;
+        continuation: typeof continuation;
+        scheduledMemoryParent?: SessionScheduledMemoryParent;
+      }
+    | undefined;
+  const persist = async (
+    create: boolean,
+    phase: "running" | "ready",
+    basePersisted = false,
+    assertCommitAllowed?: () => void,
+  ) => {
+    if (sealed) {
+      if (phase === "ready") {
+        return;
+      }
+      throw new CronSessionLifecycleClaimError(params.runSessionKey);
+    }
+    const source = structuredClone(params.cronSession.sessionEntry);
+    delete source.communication;
+    delete source.createdVia;
+    delete source.createdActor;
+    delete source.createdAt;
+    delete source.previousSessionId;
+    delete source.forkSource;
+    delete source.usageFamilySessionIds;
+    const snapshot = {
+      source,
+      continuation: { ...continuation },
+      ...(scheduledMemoryParent ? { scheduledMemoryParent: { ...scheduledMemoryParent } } : {}),
+    };
+    if (phase === "running" && isDeepStrictEqual(snapshot, persistedSnapshot)) {
+      return;
+    }
+    try {
+      const { applySessionEntryOperation } =
+        await import("../../config/sessions/session-accessor.sqlite-entry.js");
+      const persisted = await applySessionEntryOperation(
+        { storePath: params.cronSession.storePath, sessionKey: params.runSessionKey },
+        {
+          kind: "cron-run-continuation",
+          sessionKey: params.runSessionKey,
+          source,
+          ...(scheduledMemoryParent ? { scheduledMemoryParent } : {}),
+          create,
+          creation: buildSessionCreationStamp({
+            via: "cron",
+            ...inheritSessionCreationPolicy(
+              params.cronSession.sessionEntry,
+              params.createdActor ?? { type: "system" },
+            ),
+            sandbox: params.cronSession.sessionEntry.sandbox ?? params.sandbox,
+          }),
+          thinkingLevel: params.thinkingLevel,
+          continuation: {
+            ...continuation,
+            phase,
+            ...(phase === "ready" ? { basePersisted } : {}),
+          },
+        },
+        {
+          fallbackEntry: params.cronSession.store[params.runSessionKey] ? undefined : source,
+          replaceEntry: true,
+          skipMaintenance: true,
+          workerGuard: { assertCurrent: assertCommitAllowed },
+        },
+      );
+      if (!persisted) {
+        throw new CronSessionLifecycleClaimError(params.runSessionKey);
+      }
+    } catch (error) {
+      if (isSessionWorkStartInvalidatedError(error)) {
+        throw new CronSessionLifecycleClaimError(params.runSessionKey, error.message);
+      }
+      throw error;
+    }
+    persistedSnapshot = snapshot;
+    sealed = phase === "ready";
+  };
+  return {
+    initialize: async () => await persist(true, "running"),
+    sync: async (assertCommitAllowed, execution) => {
+      if (execution) {
+        const provider = execution.cliExecutionProvider?.trim();
+        if (provider) {
+          continuation.cliExecutionProvider = provider;
+        } else {
+          delete continuation.cliExecutionProvider;
+        }
+      }
+      await persist(false, "running", false, assertCommitAllowed);
+    },
+    seal: async (options) => await persist(false, "ready", options?.basePersisted === true),
+    recordScheduledMemoryParent: async (parent) => {
+      scheduledMemoryParent = parent ? { ...parent } : undefined;
+      await persist(false, "running");
+    },
+  };
+}
+
 export function adoptCronRunSessionMetadata(params: {
-  entry: MutableCronSessionEntry;
+  entry: SessionEntry;
   sessionKey: string;
   runMeta?: {
     sessionId?: string;
     sessionFile?: string;
   };
 }): boolean {
-  const nextSessionId = normalizeSessionField(params.runMeta?.sessionId);
-  const nextSessionFile = normalizeSessionField(params.runMeta?.sessionFile);
-  if (!nextSessionFile) {
+  const nextSessionId = params.runMeta?.sessionId?.trim();
+  const previousSessionId = params.entry.sessionId;
+  if (!nextSessionId || nextSessionId === previousSessionId) {
     return false;
   }
-
-  let changed = false;
-  const previousSessionId = params.entry.sessionId;
-  if (nextSessionId && nextSessionId !== previousSessionId) {
-    params.entry.sessionId = nextSessionId;
-    params.entry.usageFamilyKey = params.entry.usageFamilyKey ?? params.sessionKey;
-    params.entry.usageFamilySessionIds = Array.from(
-      new Set([
-        ...(params.entry.usageFamilySessionIds ?? []),
-        ...(previousSessionId ? [previousSessionId] : []),
-        nextSessionId,
-      ]),
-    );
-    changed = true;
-  }
-
-  if (nextSessionFile !== params.entry.sessionFile) {
-    params.entry.sessionFile = nextSessionFile;
-    changed = true;
-  }
-
-  return changed;
+  params.entry.sessionId = nextSessionId;
+  params.entry.usageFamilyKey = params.entry.usageFamilyKey ?? params.sessionKey;
+  params.entry.usageFamilySessionIds = Array.from(
+    new Set([
+      ...(params.entry.usageFamilySessionIds ?? []),
+      ...(previousSessionId ? [previousSessionId] : []),
+      nextSessionId,
+    ]),
+  );
+  return true;
 }
 
-/** Persists a changed skills snapshot onto the cron session entry outside fast tests. */
-export async function persistCronSkillsSnapshotIfChanged(params: {
-  isFastTestEnv: boolean;
-  cronSession: MutableCronSession;
-  skillsSnapshot: SkillSnapshot;
-  nowMs: number;
-  persistSessionEntry: PersistCronSessionEntry;
-}) {
-  if (
-    params.isFastTestEnv ||
-    params.skillsSnapshot === params.cronSession.sessionEntry.skillsSnapshot
-  ) {
-    return;
-  }
-  params.cronSession.sessionEntry = {
-    ...params.cronSession.sessionEntry,
-    updatedAt: params.nowMs,
-    skillsSnapshot: params.skillsSnapshot,
-  };
-  await params.persistSessionEntry();
-}
-
-/** Records the selected provider/model before a cron run starts. */
-export function markCronSessionPreRun(params: {
-  entry: MutableCronSessionEntry;
+export function setCronSessionRuntimeModel(params: {
+  entry: SessionEntry;
   provider: string;
   model: string;
 }) {
-  params.entry.modelProvider = params.provider;
-  params.entry.model = params.model;
-  params.entry.systemSent = true;
+  const provider = params.provider.trim();
+  const model = params.model.trim();
+  if (!provider || !model) {
+    return false;
+  }
+  const selectionChanged =
+    params.entry.modelProvider?.trim() !== provider || params.entry.model?.trim() !== model;
+  if (selectionChanged) {
+    clearCronContextOwnerState(params.entry);
+  }
+  setSessionRuntimeModel(params.entry, { provider, model });
+  return selectionChanged;
 }
 
-/** Syncs live model/auth-profile changes from a running cron session back to storage. */
-export function syncCronSessionLiveSelection(params: {
-  entry: MutableCronSessionEntry;
-  liveSelection: CronLiveSelection;
+export function setCronSessionAgentHarnessId(params: {
+  entry: SessionEntry;
+  agentHarnessId: string | undefined;
 }) {
-  params.entry.modelProvider = params.liveSelection.provider;
-  params.entry.model = params.liveSelection.model;
+  const previousRuntime = normalizeOptionalAgentRuntimeId(params.entry.agentHarnessId);
+  const nextRuntime = normalizeOptionalAgentRuntimeId(params.agentHarnessId);
+  if (previousRuntime !== nextRuntime) {
+    clearCronContextOwnerState(params.entry);
+  }
+  params.entry.agentHarnessId = params.agentHarnessId;
+  return previousRuntime !== nextRuntime;
+}
+
+export function syncCronSessionLiveSelection(params: {
+  entry: SessionEntry;
+  liveSelection: LiveSessionModelSelection;
+}) {
+  const previousRuntime = normalizeOptionalAgentRuntimeId(params.entry.agentRuntimeOverride);
+  const nextRuntime = normalizeOptionalAgentRuntimeId(params.liveSelection.agentRuntimeOverride);
+  setCronSessionRuntimeModel({
+    entry: params.entry,
+    provider: params.liveSelection.provider,
+    model: params.liveSelection.model,
+  });
+  if (previousRuntime !== nextRuntime) {
+    clearCronContextOwnerState(params.entry);
+  }
+  applyModelRuntimeDirective(
+    params.entry,
+    params.liveSelection.agentRuntimeOverride
+      ? { kind: "set", runtime: params.liveSelection.agentRuntimeOverride }
+      : { kind: "clear" },
+  );
   if (params.liveSelection.authProfileId) {
+    const source =
+      params.liveSelection.authProfileIdSource ??
+      (params.entry.authProfileOverride?.trim() === params.liveSelection.authProfileId.trim()
+        ? resolveSessionAuthProfileOverrideSource(params.entry)
+        : "user");
     params.entry.authProfileOverride = params.liveSelection.authProfileId;
-    params.entry.authProfileOverrideSource = params.liveSelection.authProfileIdSource;
-    if (params.liveSelection.authProfileIdSource === "auto") {
-      // Auto-selected profiles are tied to the compaction generation that
-      // resolved them; manual overrides should survive later compactions.
+    params.entry.authProfileOverrideSource = source;
+    if (source === "auto") {
       params.entry.authProfileOverrideCompactionCount = params.entry.compactionCount ?? 0;
     } else {
       delete params.entry.authProfileOverrideCompactionCount;

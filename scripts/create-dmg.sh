@@ -1,21 +1,21 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 
-# Create a styled DMG containing the app bundle + /Applications symlink.
-#
-# Usage:
-#   scripts/create-dmg.sh <app_path> [output_dmg]
-#
-# Env:
-#   DMG_VOLUME_NAME        default: CFBundleName
-#   DMG_BACKGROUND_PATH    default: apps/macos/Packaging/dmg-background.png
-#   DMG_BACKGROUND_SMALL   default: apps/macos/Packaging/dmg-background-small.png (recommended)
-#   DMG_WINDOW_BOUNDS      default: "400 100 900 420" (500x320)
-#   DMG_ICON_SIZE          default: 128
-#   DMG_APP_POS            default: "125 160"
-#   DMG_APPS_POS           default: "375 160"
-#   SKIP_DMG_STYLE=1       skip Finder styling
-#   DMG_EXTRA_SECTORS      extra sectors to keep when shrinking RW image (default: 2048)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 APP_PATH="${1:-}"
 OUT_PATH="${2:-}"
@@ -31,6 +31,7 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT_DIR/scripts/lib/plistbuddy.sh"
+source "$ROOT_DIR/scripts/lib/mac-disk-image.sh"
 
 BUILD_DIR="$ROOT_DIR/dist"
 mkdir -p "$BUILD_DIR"
@@ -43,10 +44,14 @@ DMG_VOLUME_NAME="${DMG_VOLUME_NAME:-$APP_NAME}"
 DMG_BACKGROUND_SMALL="${DMG_BACKGROUND_SMALL:-$ROOT_DIR/apps/macos/Packaging/dmg-background-small.png}"
 DMG_BACKGROUND_PATH="${DMG_BACKGROUND_PATH:-$ROOT_DIR/apps/macos/Packaging/dmg-background.png}"
 
-DMG_WINDOW_BOUNDS="${DMG_WINDOW_BOUNDS:-400 100 900 420}"
-DMG_ICON_SIZE="${DMG_ICON_SIZE:-128}"
-DMG_APP_POS="${DMG_APP_POS:-125 160}"
-DMG_APPS_POS="${DMG_APPS_POS:-375 160}"
+
+
+
+
+DMG_WINDOW_BOUNDS="${DMG_WINDOW_BOUNDS:-400 100 1080 578}"
+DMG_ICON_SIZE="${DMG_ICON_SIZE:-144}"
+DMG_APP_POS="${DMG_APP_POS:-170 305}"
+DMG_APPS_POS="${DMG_APPS_POS:-510 305}"
 DMG_EXTRA_SECTORS="${DMG_EXTRA_SECTORS:-2048}"
 
 require_integer_list() {
@@ -124,10 +129,16 @@ DMG_RW_PATH="$DMG_TEMP/image-rw.dmg"
 DMG_OUTPUT_TEMP=""
 DMG_FINAL_PATH=""
 MOUNTED=0
+DMG_DEVICE=""
+
+dmg_attached() {
+
+  mount | grep -F -e "$MOUNT_POINT" -e "${DMG_DEVICE:-$MOUNT_POINT} on " >/dev/null
+}
 
 cleanup_dmg() {
   if [[ "$MOUNTED" == "1" ]]; then
-    if hdiutil detach "$MOUNT_POINT" -force 2>/dev/null; then
+    if hdiutil detach "${DMG_DEVICE:-$MOUNT_POINT}" -force 2>/dev/null || ! dmg_attached; then
       MOUNTED=0
     else
       echo "WARN: Preserving DMG temp root because mount is still attached: $DMG_TEMP" >&2
@@ -137,23 +148,36 @@ cleanup_dmg() {
   if [[ -n "$DMG_OUTPUT_TEMP" ]]; then
     rm -rf "$DMG_OUTPUT_TEMP" 2>/dev/null || true
   fi
+
+  if [[ -e "$DMG_RW_PATH" ]] && ! detach_disk_image "$DMG_RW_PATH"; then
+    echo "Error: Preserving DMG temp root because its RW image is still attached: $DMG_TEMP" >&2
+    exit 1
+  fi
   rm -rf "$DMG_TEMP" 2>/dev/null || true
 }
 trap cleanup_dmg EXIT
 
 detach_dmg() {
-  local attempt
-  for attempt in {1..15}; do
-    if hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null; then
+  local delay
+
+
+
+  sync
+  for delay in 2 3 4 5 6 7 8 9 10; do
+    sleep "$delay"
+    if hdiutil detach "$MOUNT_POINT" -quiet 2>/dev/null || ! dmg_attached; then
       MOUNTED=0
       return
     fi
-    if (( attempt >= 3 )) && hdiutil detach "$MOUNT_POINT" -force 2>/dev/null; then
+  done
+  echo "WARN: DMG mount still busy; forcing detach: $MOUNT_POINT" >&2
+  for delay in 2 4 8; do
+    hdiutil detach "${DMG_DEVICE:-$MOUNT_POINT}" -force || hdiutil detach "$MOUNT_POINT" -force || true
+    if ! dmg_attached; then
       MOUNTED=0
       return
     fi
-    # Finder can retain the just-closed volume briefly on macOS runners.
-    sleep 2
+    sleep "$delay"
   done
   return 1
 }
@@ -162,19 +186,43 @@ mkdir -p "$DMG_SOURCE" "$MOUNT_POINT"
 cp -R "$APP_PATH" "$DMG_SOURCE/"
 ln -s /Applications "$DMG_SOURCE/Applications"
 
-APP_SIZE_MB=$(du -sm "$APP_PATH" | awk '{print $1}')
-DMG_SIZE_MB=$((APP_SIZE_MB + 80))
 
-hdiutil create \
-  -volname "$DMG_VOLUME_NAME" \
-  -srcfolder "$DMG_SOURCE" \
-  -ov \
-  -format UDRW \
-  -size "${DMG_SIZE_MB}m" \
-  "$DMG_RW_PATH"
 
-hdiutil attach "$DMG_RW_PATH" -mountpoint "$MOUNT_POINT" -nobrowse
+create_dmg_image() {
+  local attempt=1
+  local status=0
+  local stderr_path="$DMG_TEMP/create.stderr"
+  while true; do
+    if hdiutil create \
+      -volname "$DMG_VOLUME_NAME" \
+      -srcfolder "$DMG_SOURCE" \
+      -ov \
+      -format UDRW \
+      "$DMG_RW_PATH" 2>"$stderr_path"; then
+      cat "$stderr_path" >&2
+      rm -f "$stderr_path"
+      return 0
+    else
+      status=$?
+    fi
+    cat "$stderr_path" >&2
+    if [[ "$attempt" -ge 3 ]] || ! grep -Fq "Resource busy" "$stderr_path"; then
+      return "$status"
+    fi
+    echo "WARN: hdiutil create reported Resource busy; retrying ($attempt/2)" >&2
+    rm -f "$DMG_RW_PATH"
+    sleep "$attempt"
+    attempt=$((attempt + 1))
+  done
+}
+
+create_dmg_image
+
+DMG_ATTACH_OUTPUT="$(hdiutil attach "$DMG_RW_PATH" -mountpoint "$MOUNT_POINT" -nobrowse)"
 MOUNTED=1
+echo "$DMG_ATTACH_OUTPUT"
+
+DMG_DEVICE="$(awk -v mount="$MOUNT_POINT" 'index($0, mount) && $1 ~ /^\/dev\/disk/ { print $1; exit }' <<<"$DMG_ATTACH_OUTPUT")"
 
 if [[ "${SKIP_DMG_STYLE:-0}" != "1" ]]; then
   mkdir -p "$MOUNT_POINT/.background"
@@ -186,7 +234,6 @@ if [[ "${SKIP_DMG_STYLE:-0}" != "1" ]]; then
     echo "WARN: DMG background missing: $DMG_BACKGROUND_SMALL / $DMG_BACKGROUND_PATH" >&2
   fi
 
-  # Volume icon: reuse the app icon if available.
   ICON_SRC="$ROOT_DIR/apps/macos/Sources/OpenClaw/Resources/OpenClaw.icns"
   if [[ -f "$ICON_SRC" ]]; then
     cp "$ICON_SRC" "$MOUNT_POINT/.VolumeIcon.icns"

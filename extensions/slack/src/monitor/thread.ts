@@ -1,16 +1,21 @@
-// Slack plugin module implements thread behavior.
-import type { WebClient as SlackWebClient } from "@slack/web-api";
-import { pruneMapToMaxSize } from "openclaw/plugin-sdk/collection-runtime";
+import type { ConversationsRepliesResponse, WebClient as SlackWebClient } from "@slack/web-api";
+import { createStaleWhileRevalidateCache } from "openclaw/plugin-sdk/collection-runtime";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
 import {
-  asDateTimestampMs,
-  resolveExpiresAtMsFromDurationMs,
-} from "openclaw/plugin-sdk/number-runtime";
-import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+  normalizeOptionalString,
+  readNonBlankString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 import { formatSlackFileReferenceList } from "../file-reference.js";
 import type { SlackAttachment, SlackFile } from "../types.js";
-import { resolveSlackBlocksText } from "./block-text.js";
-import { logVerbose } from "./thread.runtime.js";
+import {
+  formatSlackForwardedMessage,
+  hasSlackTableBlock,
+  isSlackUnfurlAttachment,
+  resolveSlackBlocksText,
+  resolveSlackMessageText as resolveSharedSlackMessageText,
+} from "./block-text.js";
+import { resolveSlackTimestampMs } from "./message-handler/timestamp.js";
 
 export type SlackThreadStarter = {
   text: string;
@@ -18,44 +23,31 @@ export type SlackThreadStarter = {
   botId?: string;
   ts?: string;
   files?: SlackFile[];
+  attachments?: SlackAttachment[];
 };
 
-type SlackThreadStarterCacheEntry = {
-  value: SlackThreadStarter;
-  expiresAt: number;
-};
-
-const THREAD_STARTER_CACHE = new Map<string, SlackThreadStarterCacheEntry>();
-const THREAD_STARTER_CACHE_TTL_MS = 6 * 60 * 60_000;
-const THREAD_STARTER_CACHE_MAX = 2000;
-
-function evictThreadStarterCache(): void {
-  const now = asDateTimestampMs(Date.now());
-  if (now === undefined) {
-    THREAD_STARTER_CACHE.clear();
-    return;
-  }
-  for (const [cacheKey, entry] of THREAD_STARTER_CACHE.entries()) {
-    if (asDateTimestampMs(entry.expiresAt) === undefined || entry.expiresAt <= now) {
-      THREAD_STARTER_CACHE.delete(cacheKey);
-    }
-  }
-  pruneMapToMaxSize(THREAD_STARTER_CACHE, THREAD_STARTER_CACHE_MAX);
-}
+const threadStarterCache = createStaleWhileRevalidateCache<SlackThreadStarter | null>({
+  maxEntries: 2000,
+  maxPending: Number.POSITIVE_INFINITY,
+  ttlMs: 6 * 60 * 60_000,
+  cacheable: (starter) => starter !== null,
+});
 
 function formatSlackFilePlaceholder(files: SlackFile[] | undefined): string {
   return `[attached: ${formatSlackFileReferenceList(files)}]`;
 }
 
-function pushUniqueText(parts: string[], value: string | undefined): void {
-  const text = normalizeOptionalString(value);
+function pushUniqueText(
+  parts: string[],
+  value: string | undefined,
+  options: { preserveWhitespace?: boolean } = {},
+): void {
+  const text = options.preserveWhitespace
+    ? readNonBlankString(value)
+    : normalizeOptionalString(value);
   if (text && !parts.includes(text)) {
     parts.push(text);
   }
-}
-
-function resolveSlackBlocksFallbackText(blocks: unknown[] | undefined): string | undefined {
-  return resolveSlackBlocksText(blocks)?.text;
 }
 
 function resolveSlackAttachmentFallbackText(
@@ -65,92 +57,132 @@ function resolveSlackAttachmentFallbackText(
     return undefined;
   }
 
-  const parts: string[] = [];
+  const result: string[] = [];
   for (const attachment of attachments) {
+    const forwarded = attachment.is_share === true;
+    const parts: string[] = forwarded ? [] : result;
+    const excludeTableBlocks = isSlackUnfurlAttachment(attachment);
+    const fallbackBlocks = (blocks: unknown[] | undefined) =>
+      excludeTableBlocks ? blocks?.filter((block) => !hasSlackTableBlock([block])) : blocks;
     pushUniqueText(parts, attachment.pretext);
     pushUniqueText(parts, attachment.title);
     pushUniqueText(parts, attachment.text);
-    pushUniqueText(parts, attachment.fallback);
+    const isTablePlaceholder =
+      hasSlackTableBlock(attachment.blocks) &&
+      normalizeOptionalString(attachment.fallback) === "[no preview available]";
+    if (!isTablePlaceholder) {
+      pushUniqueText(parts, attachment.fallback);
+    }
     for (const field of attachment.fields ?? []) {
       pushUniqueText(parts, field.title);
       pushUniqueText(parts, field.value);
     }
-    pushUniqueText(parts, resolveSlackBlocksFallbackText(attachment.blocks));
-    pushUniqueText(parts, resolveSlackBlocksFallbackText(attachment.message_blocks));
+    pushUniqueText(parts, resolveSlackBlocksText(fallbackBlocks(attachment.blocks))?.text, {
+      preserveWhitespace: true,
+    });
+    pushUniqueText(parts, resolveSlackBlocksText(fallbackBlocks(attachment.message_blocks))?.text, {
+      preserveWhitespace: true,
+    });
+    if (forwarded && parts.length > 0) {
+      result.push(formatSlackForwardedMessage(parts.join("\n"), attachment.author_name));
+    }
   }
-  return parts.length > 0 ? parts.join("\n") : undefined;
+  return result.length > 0 ? result.join("\n") : undefined;
 }
 
-function resolveSlackMessageText(message: {
-  text?: string;
-  blocks?: unknown[];
-  attachments?: SlackAttachment[];
-}): string | undefined {
-  return (
-    normalizeOptionalString(message.text) ??
+function resolveSlackMessageText(
+  message: {
+    text?: string;
+    blocks?: unknown[];
+    attachments?: SlackAttachment[];
+  },
+  readText = normalizeOptionalString,
+): string | undefined {
+  const primaryText = readText(message.text);
+  const messageText =
+    primaryText ??
     resolveSlackAttachmentFallbackText(message.attachments) ??
-    resolveSlackBlocksFallbackText(message.blocks)
+    (message.attachments?.some(
+      (attachment) =>
+        attachment.is_share === true &&
+        (normalizeOptionalString(attachment.image_url) || attachment.files?.length),
+    )
+      ? "[Slack media attachment]"
+      : undefined);
+  const renderedText = resolveSharedSlackMessageText(
+    { text: messageText, blocks: message.blocks },
+    { preserveMessageTextWhitespace: true },
+  );
+  const forwardedText = primaryText
+    ? resolveSlackAttachmentFallbackText(
+        message.attachments?.filter((attachment) => attachment.is_share === true),
+      )
+    : undefined;
+  return resolveSharedSlackMessageText(
+    {
+      text: [renderedText, forwardedText].filter(Boolean).join("\n"),
+      attachments: message.attachments,
+    },
+    { preserveMessageTextWhitespace: true },
   );
 }
 
-export async function resolveSlackThreadStarter(params: {
+type SlackThreadStarterKey = {
   channelId: string;
   threadTs: string;
-  client: SlackWebClient;
-}): Promise<SlackThreadStarter | null> {
-  evictThreadStarterCache();
-  const cacheKey = `${params.channelId}:${params.threadTs}`;
-  const cached = THREAD_STARTER_CACHE.get(cacheKey);
-  if (cached) {
-    const now = asDateTimestampMs(Date.now());
-    if (now !== undefined && cached.expiresAt > now) {
-      return cached.value;
-    }
-    THREAD_STARTER_CACHE.delete(cacheKey);
-  }
+  workspaceScope: { accountId: string; teamId: string };
+};
+
+function threadStarterKey(params: SlackThreadStarterKey): string {
+  return JSON.stringify([
+    params.workspaceScope.accountId,
+    params.workspaceScope.teamId,
+    params.channelId,
+    params.threadTs,
+  ]);
+}
+
+export function invalidateSlackThreadStarter(params: SlackThreadStarterKey): void {
+  threadStarterCache.delete(threadStarterKey(params));
+}
+
+export async function resolveSlackThreadStarter(
+  params: SlackThreadStarterKey & {
+    client: SlackWebClient;
+    refresh?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<SlackThreadStarter | null> {
   try {
-    const response = (await params.client.conversations.replies({
-      channel: params.channelId,
-      ts: params.threadTs,
-      limit: 1,
-      inclusive: true,
-    })) as {
-      messages?: Array<{
-        text?: string;
-        user?: string;
-        bot_id?: string;
-        ts?: string;
-        files?: SlackFile[];
-        blocks?: unknown[];
-        attachments?: SlackAttachment[];
-      }>;
-    };
-    const message = response?.messages?.[0];
-    const text = message ? resolveSlackMessageText(message) : undefined;
-    const files = message?.files?.length ? message.files : undefined;
-    if (!message || (!text && !files)) {
-      return null;
-    }
-    const starter: SlackThreadStarter = {
-      text: text || formatSlackFilePlaceholder(files),
-      userId: message.user,
-      botId: message.bot_id,
-      ts: message.ts,
-      files,
-    };
-    const expiresAt = resolveExpiresAtMsFromDurationMs(THREAD_STARTER_CACHE_TTL_MS);
-    if (expiresAt !== undefined) {
-      if (THREAD_STARTER_CACHE.has(cacheKey)) {
-        THREAD_STARTER_CACHE.delete(cacheKey);
-      }
-      THREAD_STARTER_CACHE.set(cacheKey, {
-        value: starter,
-        expiresAt,
-      });
-      evictThreadStarterCache();
-    }
-    return starter;
+    const { value } = await threadStarterCache.read(
+      threadStarterKey(params),
+      async () => {
+        const response = await params.client.conversations.replies({
+          channel: params.channelId,
+          ts: params.threadTs,
+          limit: 1,
+          inclusive: true,
+        });
+        const message = response?.messages?.[0];
+        const text = message ? resolveSlackMessageText(message) : undefined;
+        const files = message?.files?.length ? message.files : undefined;
+        if (!message || (!text && !files)) {
+          return null;
+        }
+        return {
+          text: text || formatSlackFilePlaceholder(files),
+          userId: message.user,
+          botId: message.bot_id,
+          ts: message.ts,
+          files,
+          attachments: message.attachments,
+        };
+      },
+      { allowStale: false, refresh: params.refresh, signal: params.signal },
+    );
+    return value;
   } catch (err) {
+    params.signal?.throwIfAborted();
     logVerbose(
       `slack thread starter fetch failed channel=${params.channelId} ts=${params.threadTs}: ${formatErrorMessage(err)}`,
     );
@@ -158,98 +190,160 @@ export async function resolveSlackThreadStarter(params: {
   }
 }
 
-export function resetSlackThreadStarterCacheForTest(): void {
-  THREAD_STARTER_CACHE.clear();
+type SlackRepliesPageMessage = NonNullable<ConversationsRepliesResponse["messages"]>[number];
+
+const SLACK_THREAD_HISTORY_MAX_PAGES = 3;
+
+function toSlackHistoryMessage(message: SlackRepliesPageMessage, text: string | undefined) {
+  return {
+    text: text ?? formatSlackFilePlaceholder(message.files),
+    userId: message.user,
+    botId: message.bot_id,
+    ts: message.ts,
+    files: message.files,
+    attachments: message.attachments,
+  };
 }
 
-export type SlackThreadMessage = {
-  text: string;
-  userId?: string;
-  ts?: string;
-  botId?: string;
-  files?: SlackFile[];
-};
-
-type SlackRepliesPageMessage = {
-  text?: string;
-  user?: string;
-  bot_id?: string;
-  ts?: string;
-  files?: SlackFile[];
-  blocks?: unknown[];
-  attachments?: SlackAttachment[];
-};
-
-type SlackRepliesPage = {
-  messages?: SlackRepliesPageMessage[];
-  response_metadata?: { next_cursor?: string };
-};
-
-/**
- * Fetches the most recent messages in a Slack thread (excluding the current message).
- * Used to populate thread context when a new thread session starts.
- *
- * Uses cursor pagination and keeps only the latest N retained messages so long threads
- * still produce up-to-date context without unbounded memory growth.
- */
 export async function resolveSlackThreadHistory(params: {
   channelId: string;
   threadTs: string;
   client: SlackWebClient;
   currentMessageTs?: string;
   limit?: number;
-}): Promise<SlackThreadMessage[]> {
+  oldest?: string;
+  excludedMessageIds?: ReadonlySet<string>;
+  onOmission?: (reason: string) => void;
+  assertCurrent?: () => void;
+}): Promise<SlackThreadStarter[]> {
   const maxMessages = params.limit ?? 20;
   if (!Number.isFinite(maxMessages) || maxMessages <= 0) {
     return [];
   }
 
-  // Slack recommends no more than 200 per page.
   const fetchLimit = 200;
-  const retained: SlackRepliesPageMessage[] = [];
+  const retained: Array<[message: SlackRepliesPageMessage, text: string | undefined]> = [];
   let cursor: string | undefined;
+  let pagesFetched = 0;
 
   try {
     do {
-      const response = (await params.client.conversations.replies({
+      pagesFetched += 1;
+      params.assertCurrent?.();
+      const response = await params.client.conversations.replies({
         channel: params.channelId,
         ts: params.threadTs,
         limit: fetchLimit,
-        inclusive: true,
+        inclusive: false,
+        ...(params.currentMessageTs ? { latest: params.currentMessageTs } : {}),
+        ...(params.oldest ? { oldest: params.oldest } : {}),
         ...(cursor ? { cursor } : {}),
-      })) as SlackRepliesPage;
+      });
+      params.assertCurrent?.();
 
       for (const msg of response.messages ?? []) {
-        const text = resolveSlackMessageText(msg);
-        // Keep messages with text, Slack attachment/block fallback text, or file attachments.
+        const timestamp = resolveSlackTimestampMs(msg.ts);
+        const text = resolveSlackMessageText(msg, readNonBlankString);
         if (!text && !msg.files?.length) {
           continue;
         }
-        if (params.currentMessageTs && msg.ts === params.currentMessageTs) {
+        if (
+          !msg.ts ||
+          msg.ts === params.currentMessageTs ||
+          (params.currentMessageTs &&
+            timestamp !== undefined &&
+            Number(msg.ts) >= Number(params.currentMessageTs)) ||
+          (params.oldest && (timestamp === undefined || Number(msg.ts) <= Number(params.oldest))) ||
+          params.excludedMessageIds?.has(msg.ts)
+        ) {
           continue;
         }
-        retained.push(msg);
+        if (retained.some(([entry]) => entry.ts === msg.ts)) {
+          continue;
+        }
+        retained.push([msg, text]);
       }
       if (retained.length > maxMessages) {
         retained.splice(0, retained.length - maxMessages);
       }
 
-      const next = response.response_metadata?.next_cursor;
-      cursor = typeof next === "string" && next.trim().length > 0 ? next.trim() : undefined;
-    } while (cursor);
+      cursor = normalizeOptionalString(response.response_metadata?.next_cursor);
+      if (response.has_more && !cursor) {
+        params.onOmission?.("Slack returned an incomplete thread page without a cursor");
+        return [];
+      }
+    } while (cursor && pagesFetched < SLACK_THREAD_HISTORY_MAX_PAGES);
 
-    return retained.map((msg) => ({
-      // For file-only messages, create a placeholder showing attached filenames.
-      text: resolveSlackMessageText(msg) ?? formatSlackFilePlaceholder(msg.files),
-      userId: msg.user,
-      botId: msg.bot_id,
-      ts: msg.ts,
-      files: msg.files,
-    }));
+    if (cursor) {
+      logVerbose(
+        `slack thread history capped channel=${params.channelId} ts=${params.threadTs} pages=${SLACK_THREAD_HISTORY_MAX_PAGES}`,
+      );
+      params.onOmission?.("Slack thread exceeds the three-page automatic history budget");
+      return [];
+    }
+
+    return retained.map(([message, text]) => toSlackHistoryMessage(message, text));
   } catch (err) {
+    params.assertCurrent?.();
+    params.onOmission?.(formatErrorMessage(err));
     logVerbose(
       `slack thread history fetch failed channel=${params.channelId} ts=${params.threadTs}: ${formatErrorMessage(err)}`,
     );
     return [];
   }
+}
+
+export async function resolveSlackChannelHistory(params: {
+  channelId: string;
+  client: SlackWebClient;
+  currentMessageTs: string;
+  oldest?: string;
+  excludedMessageIds: ReadonlySet<string>;
+  limit: number;
+  assertCurrent?: () => void;
+}): Promise<SlackThreadStarter[]> {
+  if (!Number.isFinite(params.limit) || params.limit <= 0) {
+    return [];
+  }
+  const messages: SlackThreadStarter[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let scanned = 0;
+  const maxPages = Math.ceil(params.limit / 200);
+  for (let page = 0; page < maxPages; page += 1) {
+    params.assertCurrent?.();
+    const response = await params.client.conversations.history({
+      channel: params.channelId,
+      latest: params.currentMessageTs,
+      ...(params.oldest ? { oldest: params.oldest } : {}),
+      inclusive: false,
+      limit: Math.min(200, params.limit - scanned),
+      ...(cursor ? { cursor } : {}),
+    });
+    params.assertCurrent?.();
+    for (const message of response.messages ?? []) {
+      scanned += 1;
+      if (
+        !message.ts ||
+        Number(message.ts) >= Number(params.currentMessageTs) ||
+        (params.oldest && Number(message.ts) <= Number(params.oldest)) ||
+        params.excludedMessageIds.has(message.ts) ||
+        seen.has(message.ts)
+      ) {
+        continue;
+      }
+      seen.add(message.ts);
+      const text = resolveSlackMessageText(message);
+      if (!text && !message.files?.length) {
+        continue;
+      }
+      messages.push(toSlackHistoryMessage(message, text));
+    }
+    cursor = response.response_metadata?.next_cursor?.trim() || undefined;
+    if (!cursor || scanned >= params.limit) {
+      break;
+    }
+  }
+  // oxlint-disable-next-line unicorn/no-array-reverse -- slice creates a private array.
+  return messages.slice(0, params.limit).reverse();
 }

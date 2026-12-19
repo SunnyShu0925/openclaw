@@ -1,15 +1,12 @@
-// Slack plugin module implements sent thread cache behavior.
 import { createPersistentDedupeCache } from "openclaw/plugin-sdk/dedupe-runtime";
+import { resolveGlobalSingleton } from "openclaw/plugin-sdk/global-singleton";
+import { createPluginStateErrorReporter } from "openclaw/plugin-sdk/plugin-state-runtime";
+import { writeLruMapEntry } from "./monitor/lru-map-cache.js";
 import { getOptionalSlackRuntime } from "./runtime.js";
 
-/**
- * Cache of Slack threads the bot has participated in.
- * Used to auto-respond in threads without requiring @mention after the first reply.
- */
-
-const TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_ENTRIES = 5000;
 const PERSISTENT_MAX_ENTRIES = 1000;
+const MAX_FAILURE_NOTICES = 1000;
 const PERSISTENT_NAMESPACE = "slack.thread-participation";
 
 type SlackThreadParticipationRecord = {
@@ -17,46 +14,44 @@ type SlackThreadParticipationRecord = {
   repliedAt: number;
 };
 
-/**
- * Keep Slack thread participation shared across bundled chunks so thread
- * auto-reply gating does not diverge between prepare/dispatch call paths.
- */
 const SLACK_THREAD_PARTICIPATION_KEY = Symbol.for("openclaw.slackThreadParticipation");
+const SLACK_THREAD_FAILURE_NOTICES_KEY = Symbol.for("openclaw.slackThreadFailureNotices");
 const threadParticipation = createPersistentDedupeCache<SlackThreadParticipationRecord>({
   globalKey: SLACK_THREAD_PARTICIPATION_KEY,
-  ttlMs: TTL_MS,
+  ttlMs: 0,
   maxSize: MAX_ENTRIES,
   persistent: {
     namespace: PERSISTENT_NAMESPACE,
     maxEntries: PERSISTENT_MAX_ENTRIES,
-    openStore: (options) => getOptionalSlackRuntime()?.state.openKeyedStore(options),
-    logError: (error) => {
-      try {
-        getOptionalSlackRuntime()
-          ?.logging.getChildLogger({ plugin: "slack", feature: "thread-participation-state" })
-          .warn("Slack persistent thread participation state failed", { error: String(error) });
-      } catch {
-        // Best effort only: persistent state must never break Slack message handling.
-      }
-    },
+    openStore: (options) => getOptionalSlackRuntime()?.state.openKeyedStoreV2(options),
+    logError: createPluginStateErrorReporter(
+      getOptionalSlackRuntime,
+      "slack",
+      "thread-participation-state",
+      "Slack persistent thread participation state failed",
+    ),
   },
 });
+const threadFailureNotices = resolveGlobalSingleton(
+  SLACK_THREAD_FAILURE_NOTICES_KEY,
+  () => new Map<string, string>(),
+  (notices) => notices.clear(),
+);
 
-function makeKey(accountId: string, channelId: string, threadTs: string): string {
-  return `${accountId}:${channelId}:${threadTs}`;
+function makeKey(accountId: string, channelId: string, threadTs: string, teamId?: string): string {
+  return `${accountId}:${teamId ? `${teamId}:` : ""}${channelId}:${threadTs}`;
 }
 
 export function recordSlackThreadParticipation(
   accountId: string,
   channelId: string,
   threadTs: string,
-  opts?: { agentId?: string },
+  opts?: { agentId?: string; teamId?: string },
 ): void {
   if (!accountId || !channelId || !threadTs) {
     return;
   }
-  void threadParticipation.register(makeKey(accountId, channelId, threadTs), {
-    // Stored for future per-agent thread routing; current reads only need presence.
+  void threadParticipation.register(makeKey(accountId, channelId, threadTs, opts?.teamId), {
     ...(opts?.agentId ? { agentId: opts.agentId } : {}),
     repliedAt: Date.now(),
   });
@@ -66,26 +61,78 @@ export function hasSlackThreadParticipation(
   accountId: string,
   channelId: string,
   threadTs: string,
+  teamId?: string,
 ): boolean {
   if (!accountId || !channelId || !threadTs) {
     return false;
   }
-  return threadParticipation.peek(makeKey(accountId, channelId, threadTs));
+  return threadParticipation.peek(makeKey(accountId, channelId, threadTs, teamId));
 }
 
 export async function hasSlackThreadParticipationWithPersistence(params: {
   accountId: string;
   channelId: string;
   threadTs: string;
+  teamId?: string;
 }): Promise<boolean> {
   if (!params.accountId || !params.channelId || !params.threadTs) {
     return false;
   }
   return await threadParticipation.lookup(
-    makeKey(params.accountId, params.channelId, params.threadTs),
+    makeKey(params.accountId, params.channelId, params.threadTs, params.teamId),
   );
+}
+
+type SlackFailureNotice = {
+  accountId: string;
+  channelId: string;
+  threadTs?: string;
+  failureText: string;
+  teamId?: string;
+};
+
+function makeFailureNoticeKey(params: Omit<SlackFailureNotice, "failureText">): string {
+  const scope = params.threadTs ? `thread:${params.threadTs}` : "channel";
+  return makeKey(params.accountId, params.channelId, scope, params.teamId);
+}
+
+export function hasSlackThreadFailureNotice(params: SlackFailureNotice): boolean {
+  const { accountId, channelId, failureText } = params;
+  const fingerprint = failureText.trim().replace(/\s+/gu, " ");
+  if (!accountId || !channelId || !fingerprint) {
+    return false;
+  }
+  return threadFailureNotices.get(makeFailureNoticeKey(params)) === fingerprint;
+}
+
+export function recordSlackThreadFailureNotice(params: SlackFailureNotice): boolean {
+  const { accountId, channelId, failureText } = params;
+  const fingerprint = failureText.trim().replace(/\s+/gu, " ");
+  if (!accountId || !channelId || !fingerprint) {
+    return false;
+  }
+  const key = makeFailureNoticeKey(params);
+  if (threadFailureNotices.get(key) === fingerprint) {
+    return false;
+  }
+  writeLruMapEntry(threadFailureNotices, key, fingerprint, MAX_FAILURE_NOTICES);
+  return true;
+}
+
+export function clearSlackThreadFailureNotice(params: {
+  accountId: string;
+  channelId: string;
+  threadTs?: string;
+  teamId?: string;
+}): void {
+  const { accountId, channelId } = params;
+  if (!accountId || !channelId) {
+    return;
+  }
+  threadFailureNotices.delete(makeFailureNoticeKey(params));
 }
 
 export function clearSlackThreadParticipationCache(): void {
   threadParticipation.clearForTest();
+  threadFailureNotices.clear();
 }

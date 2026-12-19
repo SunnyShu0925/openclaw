@@ -1,66 +1,69 @@
-// Check File Utils tests cover check file utils script behavior.
-import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   collectFilesSync,
   isCodeFile,
+  listRepoFilesSync,
   relativeToCwd,
   toPosixPath,
 } from "../../scripts/check-file-utils.js";
 import { createScriptTestHarness } from "./test-helpers.js";
+import { writeFixtureFiles } from "./z0632-fixtures.test-support.js";
+
+const execFileSyncMock = vi.hoisted(() => vi.fn(() => ""));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const original = (await importOriginal()) as typeof import("node:child_process");
+  return { ...original, execFileSync: execFileSyncMock };
+});
 
 const { createTempDir } = createScriptTestHarness();
+function fixture(...files: string[]) {
+  const root = createTempDir("openclaw-check-file-utils-");
+  writeFixtureFiles(root, Object.fromEntries(files.map((file) => [file, ""])));
+  return root;
+}
+const includeFile = (file: string) => file.endsWith(".ts");
 
-describe("scripts/check-file-utils isCodeFile", () => {
-  it("accepts source files and skips declarations", () => {
-    expect(isCodeFile("example.ts")).toBe(true);
-    expect(isCodeFile("example.mjs")).toBe(true);
-    expect(isCodeFile("example.d.ts")).toBe(false);
-  });
+afterEach(() => execFileSyncMock.mockReset());
+it.each([
+  ["common generated dirs", ["dist/skip.ts", "docs/.generated/skip.ts"], undefined],
+  ["custom skipped directories", ["fixtures/skip.ts"], new Set(["fixtures"])],
+])("collects matching files while skipping %s", (_name, skipped, skipDirNames) => {
+  const kept = ["src/keep.ts", "src/nested/keep.test.ts"];
+  const root = fixture(...kept, ...skipped);
+  const files = collectFilesSync(root, { includeFile, skipDirNames })
+    .map((file) => toPosixPath(path.relative(root, file)))
+    .toSorted((a, b) => a.localeCompare(b));
+  expect(files).toEqual(kept);
 });
 
-describe("scripts/check-file-utils collectFilesSync", () => {
-  it("collects matching files while skipping common generated dirs", () => {
-    const rootDir = createTempDir("openclaw-check-file-utils-");
-    fs.mkdirSync(path.join(rootDir, "src", "nested"), { recursive: true });
-    fs.mkdirSync(path.join(rootDir, "dist"), { recursive: true });
-    fs.mkdirSync(path.join(rootDir, "docs", ".generated"), { recursive: true });
-    fs.writeFileSync(path.join(rootDir, "src", "keep.ts"), "");
-    fs.writeFileSync(path.join(rootDir, "src", "nested", "keep.test.ts"), "");
-    fs.writeFileSync(path.join(rootDir, "dist", "skip.ts"), "");
-    fs.writeFileSync(path.join(rootDir, "docs", ".generated", "skip.ts"), "");
-
-    const files = collectFilesSync(rootDir, {
-      includeFile: (filePath) => filePath.endsWith(".ts"),
-    }).map((filePath) => toPosixPath(path.relative(rootDir, filePath)));
-
-    expect(files.toSorted((left, right) => left.localeCompare(right))).toEqual([
-      "src/keep.ts",
-      "src/nested/keep.test.ts",
-    ]);
-  });
-
-  it("supports custom skipped directories", () => {
-    const rootDir = createTempDir("openclaw-check-file-utils-");
-    fs.mkdirSync(path.join(rootDir, "fixtures"), { recursive: true });
-    fs.mkdirSync(path.join(rootDir, "src"), { recursive: true });
-    fs.writeFileSync(path.join(rootDir, "fixtures", "skip.ts"), "");
-    fs.writeFileSync(path.join(rootDir, "src", "keep.ts"), "");
-
-    const files = collectFilesSync(rootDir, {
-      includeFile: (filePath) => filePath.endsWith(".ts"),
-      skipDirNames: new Set(["fixtures"]),
-    }).map((filePath) => toPosixPath(path.relative(rootDir, filePath)));
-
-    expect(files).toEqual(["src/keep.ts"]);
-  });
+it("renders repo-relative paths when possible", () => {
+  expect(relativeToCwd(path.join(process.cwd(), "scripts", "check-file-utils.ts"))).toBe(
+    "scripts/check-file-utils.ts",
+  );
 });
 
-describe("scripts/check-file-utils relativeToCwd", () => {
-  it("renders repo-relative paths when possible", () => {
-    expect(relativeToCwd(path.join(process.cwd(), "scripts", "check-file-utils.ts"))).toBe(
-      "scripts/check-file-utils.ts",
-    );
+it("filters tracked source files and bounds the git lookup", () => {
+  execFileSyncMock
+    .mockReturnValueOnce("")
+    .mockReturnValue("src/keep.ts\nsrc/keep.mjs\nsrc/skip.d.ts\n");
+
+  expect(listRepoFilesSync("/fake/repo", { includeFile: isCodeFile })).toEqual([
+    "src/keep.mjs",
+    "src/keep.ts",
+  ]);
+});
+
+it("falls back to filesystem traversal when git ls-files times out", () => {
+  const error = Object.assign(new Error("Command timed out"), {
+    code: "ETIMEDOUT",
+    signal: "SIGKILL",
   });
+  execFileSyncMock.mockReturnValueOnce("").mockImplementation(() => {
+    throw error;
+  });
+  const rootDir = fixture("src/keep.ts");
+
+  expect(listRepoFilesSync(rootDir, { includeFile })).toEqual(["src/keep.ts"]);
 });

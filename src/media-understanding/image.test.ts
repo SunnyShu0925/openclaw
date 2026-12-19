@@ -1,1196 +1,516 @@
-// Image runtime tests cover model-backed image routing, auth/profile handling,
-// provider payload transforms, and MiniMax/Copilot special paths.
-import path from "node:path";
-import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core/expect";
+import { describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../test/helpers/promise.js";
+import { attachModelProviderRequestTransport } from "../agents/provider-request-config.js";
+import type { ProviderStreamOptions } from "../llm/types.js";
+import { mintSecretSentinel } from "../secrets/sentinel.js";
+import { AsyncWorkScope } from "../shared/async-work-scope.js";
+import {
+  API_KEY_FIELD,
+  imageRuntimeMocks,
+  imageRequestDefaults,
+  mockImageModel,
+  imageCompletion,
+  imageTestFetchWithSsrFGuardMock,
+  installImageRuntimeTestHooks,
+  preparedAuthStorage,
+} from "./image.test-support.js";
 
-const hoisted = vi.hoisted(() => ({
-  completeMock: vi.fn(),
-  ensureOpenClawModelsJsonMock: vi.fn(async () => {}),
-  getApiKeyForModelMock: vi.fn(async () => ({
-    apiKey: "oauth-test", // pragma: allowlist secret
-    source: "test",
-    mode: "oauth",
-  })),
-  resolveApiKeyForProviderMock: vi.fn(async () => ({
-    apiKey: "oauth-test", // pragma: allowlist secret
-    source: "test",
-    mode: "oauth",
-  })),
-  requireApiKeyMock: vi.fn((auth: { apiKey?: string }) => auth.apiKey ?? ""),
-  setRuntimeApiKeyMock: vi.fn(),
-  discoverModelsMock: vi.fn(),
-  fetchMock: vi.fn(),
-  registerProviderStreamForModelMock: vi.fn(),
-  prepareProviderDynamicModelMock: vi.fn(async () => {}),
-  resolveModelAsyncMock: vi.fn(),
-  resolveModelWithRegistryMock: vi.fn(),
-  resolveCopilotApiTokenMock: vi.fn(),
-}));
 const {
   completeMock,
-  ensureOpenClawModelsJsonMock,
+  acquireAgentRunPreparedModelRuntimeMock,
+  prepareProviderRuntimeAuthMock,
+  releasePreparedModelRuntimeMock,
   getApiKeyForModelMock,
-  resolveApiKeyForProviderMock,
+  resolveApiKeyForProviderCoreMock,
   requireApiKeyMock,
   setRuntimeApiKeyMock,
   discoverModelsMock,
   fetchMock,
-  registerProviderStreamForModelMock,
-  prepareProviderDynamicModelMock,
   resolveModelAsyncMock,
-  resolveModelWithRegistryMock,
-  resolveCopilotApiTokenMock,
-} = hoisted;
+  unwrapSecretSentinelsForProviderEgressMock,
+  registerProviderStreamForModelMock,
+} = imageRuntimeMocks;
 
-type ResolveModelWithRegistryTestParams = {
-  modelRegistry: { find: (provider: string, modelId: string) => unknown };
-  provider: string;
-  modelId: string;
+vi.mock("../agents/auth-profiles/store-runtime.js", async () => ({
+  ...(await vi.importActual<typeof import("../agents/auth-profiles/store-runtime.js")>(
+    "../agents/auth-profiles/store-runtime.js",
+  )),
+  ensureAuthProfileStoreAsync: async () => ({ version: 1, profiles: {} }),
+}));
+const {
+  describeImageWithModelCore,
+  describeImagesWithModelCore,
+  describeImageWithModelPayloadTransformCore,
+} = await import("./image.js");
+const imageModelRuntime = await import("./image-model-runtime.js");
+type ImageRequest = Parameters<typeof describeImageWithModelCore>[0];
+const acme = { provider: "acme", model: "gpt-5.4-mini" };
+const minimax = { provider: "minimax-portal", model: "MiniMax-VL-01" };
+function request(ref = acme, overrides: Partial<ImageRequest> = {}): ImageRequest {
+  return { ...imageRequestDefaults(), ...ref, ...overrides };
+}
+function mockAcme() {
+  mockImageModel({
+    provider: acme.provider,
+    id: acme.model,
+    api: "openai-responses",
+    baseUrl: "https://llm.example.com/v1",
+  });
+}
+function acmeCompletion(text: string) {
+  return imageCompletion("openai-responses", acme.provider, acme.model, text);
+}
+const opencode = {
+  provider: "opencode-go",
+  model: "gemini-3-flash",
+  baseUrl: "https://opencode.ai/zen/go/v1",
 };
-
-type AuthRequestCall = {
-  profileId?: string;
-  store?: unknown;
-};
-
-function requireMockCallAt<const Calls extends readonly unknown[][]>(
-  mock: { mock: { calls: Calls } },
-  index: number,
-  label: string,
-): Calls[number] {
-  // Tests inspect exact dependency calls because image runtime behavior is
-  // mostly provider/auth orchestration.
-  const call = mock.mock.calls[index];
-  if (!call) {
-    throw new Error(`Expected ${label} call ${index}`);
-  }
-  return call as Calls[number];
-}
-
-function requireFirstMockCall<const Calls extends readonly unknown[][]>(
-  mock: { mock: { calls: Calls } },
-  label: string,
-): Calls[number] {
-  return requireMockCallAt(mock, 0, label);
-}
-
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`Expected ${label}`);
-  }
-  return value as Record<string, unknown>;
-}
-
-vi.mock("../llm/stream.js", async () => {
-  const actual = await vi.importActual<typeof import("../llm/stream.js")>("../llm/stream.js");
+const sessionHeader = "x-opencode-session";
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const opencodeCompletion = () =>
+  imageCompletion("openai-completions", opencode.provider, opencode.model, "vision ok");
+function stubProviderStream(result = vi.fn(async () => opencodeCompletion())) {
+  const stream = vi.fn((_model: unknown, _context: unknown, _options: ProviderStreamOptions) => ({
+    result,
+  }));
+  registerProviderStreamForModelMock.mockReturnValue(stream);
   return {
-    ...actual,
-    complete: completeMock,
+    stream,
+    options: (index: number) => {
+      const options = expectDefined(
+        stream.mock.calls.at(index),
+        `provider stream call ${index}`,
+      )[2];
+      return { sessionId: options.sessionId, header: options.headers?.[sessionHeader] };
+    },
   };
-});
-
-vi.mock("../agents/models-config.js", async () => ({
-  ...(await vi.importActual<typeof import("../agents/models-config.js")>(
-    "../agents/models-config.js",
-  )),
-  ensureOpenClawModelsJson: ensureOpenClawModelsJsonMock,
-}));
-
-vi.mock("../agents/model-auth.js", () => ({
-  getApiKeyForModel: getApiKeyForModelMock,
-  resolveApiKeyForProvider: resolveApiKeyForProviderMock,
-  requireApiKey: requireApiKeyMock,
-}));
-
-vi.mock("../agents/provider-stream.js", () => ({
-  registerProviderStreamForModel: registerProviderStreamForModelMock,
-}));
-
-vi.mock("../agents/agent-model-discovery.js", () => ({
-  discoverAuthStorage: () => ({
-    setRuntimeApiKey: setRuntimeApiKeyMock,
-  }),
-  discoverModels: discoverModelsMock,
-}));
-
-vi.mock("../plugins/provider-runtime.js", async () => ({
-  ...(await vi.importActual<typeof import("../plugins/provider-runtime.js")>(
-    "../plugins/provider-runtime.js",
-  )),
-  prepareProviderDynamicModel: prepareProviderDynamicModelMock,
-}));
-
-vi.mock("../agents/embedded-agent-runner/model.js", () => ({
-  resolveModelAsync: resolveModelAsyncMock,
-}));
-
-vi.mock("../plugin-sdk/provider-auth.js", () => ({
-  buildCopilotIdeHeaders: () => ({
-    "Editor-Version": "vscode/1.107.0",
-    "User-Agent": "GitHubCopilotChat/0.35.0",
-  }),
-  COPILOT_INTEGRATION_ID: "vscode-chat",
-  resolveCopilotApiToken: resolveCopilotApiTokenMock,
-}));
-
-const { describeImageWithModel } = await import("./image.js");
-
-describe("describeImageWithModel", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
+}
+function requestOpencode() {
+  mockImageModel({
+    provider: opencode.provider,
+    id: opencode.model,
+    api: "openai-completions",
+    baseUrl: opencode.baseUrl,
   });
-
-  beforeEach(() => {
-    // Provider endpoint policy comes from manifests. Pin source manifests so a
-    // prior local build cannot make this source-checkout test read partial dist output.
-    vi.stubEnv("OPENCLAW_BUNDLED_PLUGINS_DIR", path.join(process.cwd(), "extensions"));
-    vi.stubGlobal("fetch", fetchMock);
-    vi.clearAllMocks();
-    fetchMock.mockImplementation(async () =>
-      Response.json({
-        base_resp: { status_code: 0 },
-        content: "portal ok",
-      }),
-    );
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "minimax-portal",
-        id: "MiniMax-VL-01",
-        input: ["text", "image"],
-        baseUrl: "https://api.minimax.io/anthropic",
-      })),
-    });
-    resolveModelWithRegistryMock.mockImplementation(
-      // Delegate to modelRegistry.find so tests that override discoverModelsMock
-      // automatically get the right model through resolveModelWithRegistry.
-      ({ modelRegistry, provider, modelId }: ResolveModelWithRegistryTestParams) =>
-        modelRegistry.find(provider, modelId),
-    );
-    resolveModelAsyncMock.mockImplementation(
-      async (provider: string, modelId: string, agentDir?: string, cfg?: unknown) => {
-        const authStorage = {
-          setRuntimeApiKey: setRuntimeApiKeyMock,
-        };
-        const modelRegistry = discoverModelsMock(authStorage, agentDir);
-        const model = resolveModelWithRegistryMock({
-          provider,
-          modelId,
-          modelRegistry,
-          cfg,
-          agentDir,
-        });
-        return { authStorage, model, modelRegistry };
-      },
-    );
-    resolveCopilotApiTokenMock.mockResolvedValue({
-      token: "copilot-api-token",
-      expiresAt: Date.now() + 60_000,
-      source: "test",
-      baseUrl: "https://api.githubcopilot.com",
-    });
+  return describeImageWithModelCore(request(opencode));
+}
+function mockUnknownMinimax() {
+  resolveModelAsyncMock.mockResolvedValue({
+    authStorage: preparedAuthStorage,
+    modelRegistry: { find: vi.fn(() => null) },
+    error: "Unknown model: minimax-cn/MiniMax-VL-01",
   });
+}
+type Providers = NonNullable<NonNullable<ImageRequest["cfg"]["models"]>["providers"]>;
+async function describeCn(providers: Providers, workspaceDir?: string) {
+  const cfg = { models: { providers } };
+  await expect(
+    describeImageWithModelCore(
+      request({ ...minimax, provider: "minimax-cn" }, { cfg, workspaceDir }),
+    ),
+  ).resolves.toEqual({ text: "portal ok", model: "MiniMax-VL-01" });
+  expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.minimaxi.com/v1/coding_plan/vlm");
+}
 
-  function getApiKeyForModelCall(index = 0): AuthRequestCall {
-    const call = (getApiKeyForModelMock.mock.calls as unknown[][]).at(index);
-    if (!call) {
-      throw new Error(`Expected getApiKeyForModel call ${index}`);
-    }
-    return call[0] as AuthRequestCall;
-  }
+describe("describeImageWithModelCore", () => {
+  installImageRuntimeTestHooks({ apiKey: "test-api-key" });
 
-  it("routes minimax-portal image models through the MiniMax VLM endpoint", async () => {
-    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
-    const authStore = { version: 1, profiles: {} };
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "minimax-portal",
-      model: "MiniMax-VL-01",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-      authStore,
-    });
-
-    expect(result).toEqual({
-      text: "portal ok",
-      model: "MiniMax-VL-01",
-    });
-    expect(ensureOpenClawModelsJsonMock).not.toHaveBeenCalled();
-    const authRequest = getApiKeyForModelCall();
-    expect(authRequest?.store).toBe(authStore);
-    expect(requireApiKeyMock).toHaveBeenCalled();
-    expect(setRuntimeApiKeyMock).toHaveBeenCalledWith("minimax-portal", "oauth-test");
-    const [fetchUrl, fetchOptionsValue] = requireFirstMockCall(fetchMock, "fetch");
-    const fetchOptions = requireRecord(fetchOptionsValue, "fetch options");
-    expect(fetchUrl).toBe("https://api.minimax.io/v1/coding_plan/vlm");
-    expect(fetchOptions).toEqual({
-      method: "POST",
-      headers: {
-        Authorization: "Bearer oauth-test",
-        "Content-Type": "application/json",
-        "MM-API-Source": "OpenClaw",
-      },
-      body: JSON.stringify({
-        prompt: "Describe the image.",
-        image_url: `data:image/png;base64,${Buffer.from("png-bytes").toString("base64")}`,
-      }),
-      signal: fetchOptions.signal,
-    });
-    expect(fetchOptions.signal).toBeInstanceOf(AbortSignal);
-    expect(timeoutSpy).toHaveBeenCalledWith(1000);
-    expect(completeMock).not.toHaveBeenCalled();
-  });
-
-  it("uses generic completion for non-canonical minimax-portal image models", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "minimax-portal",
-        id: "custom-vision",
-        input: ["text", "image"],
-        baseUrl: "https://api.minimax.io/anthropic",
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "anthropic-messages",
-      provider: "minimax-portal",
-      model: "custom-vision",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "generic ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "minimax-portal",
-      model: "custom-vision",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "generic ok",
-      model: "custom-vision",
-    });
-    const [streamRequest] = requireFirstMockCall(
-      registerProviderStreamForModelMock,
-      "provider stream registration",
-    );
-    expect(streamRequest).toEqual({
-      model: {
-        provider: "minimax-portal",
-        id: "custom-vision",
-        input: ["text", "image"],
-        baseUrl: "https://api.minimax.io/anthropic",
-      },
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-    });
-    expect(completeMock).toHaveBeenCalledOnce();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("passes workspaceDir through MiniMax VLM fallback auth", async () => {
-    const authStorage = {
-      setRuntimeApiKey: setRuntimeApiKeyMock,
-    };
-    resolveModelAsyncMock.mockResolvedValue({
-      authStorage,
-      modelRegistry: { find: vi.fn(() => null) },
-      error: "Unknown model: minimax-portal/MiniMax-VL-01",
-    });
-
-    await expect(
-      describeImageWithModel({
-        cfg: {},
-        agentDir: "/tmp/openclaw-agent",
-        workspaceDir: "/tmp/openclaw-workspace",
-        provider: "minimax-portal",
-        model: "MiniMax-VL-01",
-        buffer: Buffer.from("png-bytes"),
-        fileName: "image.png",
-        mime: "image/png",
-        prompt: "Describe the image.",
-        timeoutMs: 1000,
-      }),
-    ).resolves.toEqual({
-      text: "portal ok",
-      model: "MiniMax-VL-01",
-    });
-
-    expect(resolveApiKeyForProviderMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: "minimax-portal",
-        agentDir: "/tmp/openclaw-agent",
-        workspaceDir: "/tmp/openclaw-workspace",
-      }),
-    );
-    expect(fetchMock).toHaveBeenCalledOnce();
-  });
-
-  it("uses canonical MiniMax CN baseUrl for VLM alias fallback", async () => {
-    const authStorage = {
-      setRuntimeApiKey: setRuntimeApiKeyMock,
-    };
-    resolveModelAsyncMock.mockResolvedValue({
-      authStorage,
-      modelRegistry: { find: vi.fn(() => null) },
-      error: "Unknown model: minimax-cn/MiniMax-VL-01",
-    });
-
-    await expect(
-      describeImageWithModel({
-        cfg: {
-          models: {
-            providers: {
-              minimax: {
-                apiKey: "minimax-test-key",
-                baseUrl: "https://api.minimaxi.com/anthropic",
-                models: [],
-              },
-            },
-          },
-        },
-        agentDir: "/tmp/openclaw-agent",
-        provider: "minimax-cn",
-        model: "MiniMax-VL-01",
-        buffer: Buffer.from("png-bytes"),
-        fileName: "image.png",
-        mime: "image/png",
-        prompt: "Describe the image.",
-        timeoutMs: 1000,
-      }),
-    ).resolves.toEqual({
-      text: "portal ok",
-      model: "MiniMax-VL-01",
-    });
-
-    expect(resolveApiKeyForProviderMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: "minimax",
-      }),
-    );
-    const [fetchUrl] = requireFirstMockCall(fetchMock, "fetch");
-    expect(fetchUrl).toBe("https://api.minimaxi.com/v1/coding_plan/vlm");
-  });
-
-  it("uses MiniMax CN alias auth when the alias apiKey is a SecretRef", async () => {
-    const authStorage = {
-      setRuntimeApiKey: setRuntimeApiKeyMock,
-    };
-    resolveModelAsyncMock.mockResolvedValue({
-      authStorage,
-      modelRegistry: { find: vi.fn(() => null) },
-      error: "Unknown model: minimax-cn/MiniMax-VL-01",
-    });
-
-    await expect(
-      describeImageWithModel({
-        cfg: {
-          models: {
-            providers: {
-              "minimax-cn": {
-                apiKey: { source: "file", provider: "default", id: "/providers/minimax-cn/apiKey" },
-                baseUrl: "https://api.minimaxi.com/anthropic",
-                models: [],
-              },
-            },
-          },
-        },
-        agentDir: "/tmp/openclaw-agent",
-        provider: "minimax-cn",
-        model: "MiniMax-VL-01",
-        buffer: Buffer.from("png-bytes"),
-        fileName: "image.png",
-        mime: "image/png",
-        prompt: "Describe the image.",
-        timeoutMs: 1000,
-      }),
-    ).resolves.toEqual({
-      text: "portal ok",
-      model: "MiniMax-VL-01",
-    });
-
-    expect(resolveApiKeyForProviderMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: "minimax-cn",
-      }),
-    );
-    const [fetchUrl] = requireFirstMockCall(fetchMock, "fetch");
-    expect(fetchUrl).toBe("https://api.minimaxi.com/v1/coding_plan/vlm");
-  });
-
-  it("does not inherit global MiniMax baseUrl for CN VLM aliases", async () => {
-    const authStorage = {
-      setRuntimeApiKey: setRuntimeApiKeyMock,
-    };
-    resolveModelAsyncMock.mockResolvedValue({
-      authStorage,
-      modelRegistry: { find: vi.fn(() => null) },
-      error: "Unknown model: minimax-cn/MiniMax-VL-01",
-    });
-
-    await expect(
-      describeImageWithModel({
-        cfg: {
-          models: {
-            providers: {
-              minimax: { baseUrl: "https://api.minimax.io/anthropic", models: [] },
-            },
-          },
-        },
-        agentDir: "/tmp/openclaw-agent",
-        provider: "minimax-cn",
-        model: "MiniMax-VL-01",
-        buffer: Buffer.from("png-bytes"),
-        fileName: "image.png",
-        mime: "image/png",
-        prompt: "Describe the image.",
-        timeoutMs: 1000,
-      }),
-    ).resolves.toEqual({
-      text: "portal ok",
-      model: "MiniMax-VL-01",
-    });
-
-    const [fetchUrl] = requireFirstMockCall(fetchMock, "fetch");
-    expect(fetchUrl).toBe("https://api.minimaxi.com/v1/coding_plan/vlm");
-  });
-
-  it("carries workspaceDir through image model and stream resolution", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "google",
-        id: "gemini-2.5-flash",
-        api: "google-generative-ai",
-        input: ["text", "image"],
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "google-generative-ai",
-      provider: "google",
-      model: "gemini-2.5-flash",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "workspace ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      workspaceDir: "/tmp/openclaw-workspace",
-      provider: "google",
-      model: "gemini-2.5-flash",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result.text).toBe("workspace ok");
-    expect(ensureOpenClawModelsJsonMock).not.toHaveBeenCalled();
-    expect(resolveModelAsyncMock).toHaveBeenCalledWith(
-      "google",
-      "gemini-2.5-flash",
-      "/tmp/openclaw-agent",
-      {},
-      {
-        allowBundledStaticCatalogFallback: true,
-        skipAgentDiscovery: true,
-        skipProviderRuntimeHooks: true,
-        workspaceDir: "/tmp/openclaw-workspace",
-      },
-    );
-    expect(registerProviderStreamForModelMock).toHaveBeenCalledWith({
-      model: {
-        provider: "google",
-        id: "gemini-2.5-flash",
-        api: "google-generative-ai",
-        input: ["text", "image"],
-      },
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      workspaceDir: "/tmp/openclaw-workspace",
-    });
-  });
-
-  it("applies provider normalization before using a fast image model match", async () => {
-    const authStorage = {
-      setRuntimeApiKey: setRuntimeApiKeyMock,
-    };
-    resolveModelAsyncMock
-      .mockResolvedValueOnce({
-        authStorage,
-        model: {
-          provider: "openai",
-          id: "gpt-5.4",
-          api: "openai-completions",
-          input: ["text", "image"],
-        },
-      })
-      .mockResolvedValueOnce({
-        authStorage,
-        model: {
-          provider: "openai",
-          id: "gpt-5.4",
-          api: "openai-responses",
-          input: ["text", "image"],
-        },
+  it.each([
+    ["error", "boom", /boom/i],
+    ["aborted", undefined, "Image model failed (acme/gpt-5.4-mini)"],
+  ] as const)(
+    "surfaces %s image-model responses without retrying",
+    async (stopReason, errorMessage, expectedError) => {
+      mockAcme();
+      completeMock.mockResolvedValue({
+        ...acmeCompletion(""),
+        stopReason,
+        errorMessage,
+        content: [{ type: "thinking", thinking: "", thinkingSignature: "reasoning_content" }],
       });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "openai-responses",
-      provider: "openai",
-      model: "gpt-5.4",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "normalized ok" }],
-    });
+      await expect(describeImageWithModelCore(request())).rejects.toThrow(expectedError);
+      expect(completeMock).toHaveBeenCalledOnce();
+    },
+  );
 
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "openai",
-      model: "gpt-5.4",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "normalized ok",
-      model: "gpt-5.4",
-    });
-    expect(ensureOpenClawModelsJsonMock).not.toHaveBeenCalled();
-    expect(resolveModelAsyncMock).toHaveBeenNthCalledWith(
-      1,
-      "openai",
-      "gpt-5.4",
-      "/tmp/openclaw-agent",
-      {},
-      {
-        allowBundledStaticCatalogFallback: true,
-        skipAgentDiscovery: true,
-        skipProviderRuntimeHooks: true,
-      },
+  it("returns trimmed text from image-model responses", async () => {
+    const ref = { provider: "anthropic", model: "claude-opus-4-6" };
+    mockImageModel({ provider: ref.provider, id: ref.model, api: "anthropic-messages" });
+    completeMock.mockResolvedValue(
+      imageCompletion("anthropic-messages", ref.provider, ref.model, "  hello  "),
     );
-    expect(resolveModelAsyncMock).toHaveBeenNthCalledWith(
-      2,
-      "openai",
-      "gpt-5.4",
-      "/tmp/openclaw-agent",
-      {},
-      {
-        allowBundledStaticCatalogFallback: true,
-        skipAgentDiscovery: true,
-      },
-    );
-    const [completeModel] = requireFirstMockCall(completeMock, "complete");
-    expect(requireRecord(completeModel, "complete model").api).toBe("openai-responses");
-  });
-
-  it("uses plugin stream hooks when available for image models", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "ollama",
-        id: "llava:latest",
-        api: "ollama",
-        input: ["text", "image"],
-      })),
+    await expect(describeImageWithModelCore(request(ref))).resolves.toEqual({
+      text: "hello",
+      model: ref.model,
     });
-    const streamResult = {
-      result: vi.fn(async () => ({
-        role: "assistant",
-        api: "ollama",
-        provider: "ollama",
-        model: "llava:latest",
-        stopReason: "stop",
-        timestamp: Date.now(),
-        content: [{ type: "text", text: "plugin vision ok" }],
-      })),
-    };
-    const streamFn = vi.fn(() => streamResult);
-    registerProviderStreamForModelMock.mockReturnValueOnce(streamFn);
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "ollama",
-      model: "llava:latest",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "plugin vision ok",
-      model: "llava:latest",
-    });
-    expect(registerProviderStreamForModelMock).toHaveBeenCalledWith({
-      model: {
-        provider: "ollama",
-        id: "llava:latest",
-        api: "ollama",
-        input: ["text", "image"],
-      },
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-    });
-    expect(streamFn).toHaveBeenCalledOnce();
-    expect(completeMock).not.toHaveBeenCalled();
-  });
-
-  it("resolves configured image models when discovery has not registered the provider", async () => {
-    const registryFind = vi.fn(() => null);
-    discoverModelsMock.mockReturnValue({ find: registryFind });
-    resolveModelWithRegistryMock.mockImplementation(
-      ({ provider, modelId }: ResolveModelWithRegistryTestParams) => ({
-        provider,
-        id: modelId,
-        api: "anthropic-messages",
-        input: ["text", "image"],
-        baseUrl: "http://127.0.0.1:1234",
-      }),
-    );
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "anthropic-messages",
-      provider: "lmstudio",
-      model: "google/gemma-4-e2b",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "local vision ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {
-        models: {
-          providers: {
-            lmstudio: {
-              api: "anthropic-messages",
-              baseUrl: "http://127.0.0.1:1234",
-              models: [
-                {
-                  id: "google/gemma-4-e2b",
-                  name: "google/gemma-4-e2b",
-                  input: ["text", "image"],
-                  reasoning: false,
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                  contextWindow: 131_072,
-                  maxTokens: 4096,
-                },
-              ],
-            },
-          },
-        },
-      },
-      agentDir: "/tmp/openclaw-agent",
-      provider: "lmstudio",
-      model: "google/gemma-4-e2b",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "local vision ok",
-      model: "google/gemma-4-e2b",
-    });
-    expect(registryFind).not.toHaveBeenCalled();
-    const [resolveRequestValue] = requireFirstMockCall(
-      resolveModelWithRegistryMock,
-      "model registry resolution",
-    );
-    const resolveRequest = requireRecord(resolveRequestValue, "model registry request");
-    expect(resolveRequest.provider).toBe("lmstudio");
-    expect(resolveRequest.modelId).toBe("google/gemma-4-e2b");
-    expect(resolveRequest.agentDir).toBe("/tmp/openclaw-agent");
-    expect(
-      requireRecord(
-        requireRecord(
-          requireRecord(requireRecord(resolveRequest.cfg, "request config").models, "models")
-            .providers,
-          "model providers",
-        ).lmstudio,
-        "lmstudio provider",
-      ).baseUrl,
-    ).toBe("http://127.0.0.1:1234");
-    expect(prepareProviderDynamicModelMock).not.toHaveBeenCalled();
-    expect(completeMock).toHaveBeenCalledOnce();
-  });
-
-  it("reports the resolved model input when an image model is text-only", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "lmstudio",
-        id: "text-only",
-        api: "openai-completions",
-        input: ["text"],
-        baseUrl: "http://127.0.0.1:1234",
-      })),
-    });
-
-    await expect(
-      describeImageWithModel({
-        cfg: {},
-        agentDir: "/tmp/openclaw-agent",
-        provider: "lmstudio",
-        model: "text-only",
-        buffer: Buffer.from("png-bytes"),
-        fileName: "image.png",
-        mime: "image/png",
-        prompt: "Describe the image.",
-        timeoutMs: 1000,
-      }),
-    ).rejects.toThrow(
-      "Model does not support images: lmstudio/text-only (resolved lmstudio/text-only input: text)",
-    );
-    expect(completeMock).not.toHaveBeenCalled();
-  });
-
-  it("passes image prompt as system instructions for codex image requests", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "openai",
-        id: "gpt-5.4",
-        input: ["text", "image"],
-        baseUrl: "https://chatgpt.com/backend-api",
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "openai-chatgpt-responses",
-      provider: "openai",
-      model: "gpt-5.4",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "codex ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "openai",
-      model: "gpt-5.4",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "codex ok",
-      model: "gpt-5.4",
-    });
-    expect(completeMock).toHaveBeenCalledOnce();
-    const firstCall = requireFirstMockCall(completeMock, "image completion");
-    const [completionModel, context, options] = firstCall;
-    expect(completionModel).toEqual({
-      provider: "openai",
-      id: "gpt-5.4",
-      input: ["text", "image"],
-      baseUrl: "https://chatgpt.com/backend-api",
-    });
-    expect(context.systemPrompt).toBe("Describe the image.");
-    expect(context.messages).toHaveLength(1);
-    expect(Object.keys(options).toSorted()).toEqual(["apiKey", "maxTokens", "signal", "timeoutMs"]);
-    expect(options.apiKey).toBe("oauth-test");
-    expect(options.maxTokens).toBe(4096);
-    expect(options.signal).toBeInstanceOf(AbortSignal);
-    expect(options.timeoutMs).toBeGreaterThan(0);
-    expect(options.timeoutMs).toBeLessThanOrEqual(1000);
-    const userMessage = context.messages[0];
-    if (!userMessage) {
-      throw new Error("expected image completion user message");
-    }
-    expect(userMessage.role).toBe("user");
-    expect(userMessage.content).toHaveLength(1);
-    expect(userMessage.content[0]).toEqual({
-      type: "image",
-      data: Buffer.from("png-bytes").toString("base64"),
-      mimeType: "image/png",
-    });
-  });
-
-  it("clamps oversized image description timeouts before scheduling", async () => {
-    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "openai",
-        id: "gpt-5.4",
-        input: ["text", "image"],
-        baseUrl: "https://chatgpt.com/backend-api",
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "openai-chatgpt-responses",
-      provider: "openai",
-      model: "gpt-5.4",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "codex ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "openai",
-      model: "gpt-5.4",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: Number.MAX_SAFE_INTEGER,
-    });
-
-    expect(result).toEqual({
-      text: "codex ok",
-      model: "gpt-5.4",
-    });
-    expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), MAX_TIMER_TIMEOUT_MS);
-    const firstCall = requireFirstMockCall(completeMock, "image completion");
-    expect(firstCall[2].timeoutMs).toBe(MAX_TIMER_TIMEOUT_MS);
-  });
-
-  it("places OpenRouter image prompts in user content before images", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        api: "openai-completions",
-        provider: "openrouter",
-        id: "google/gemini-2.5-flash",
-        input: ["text", "image"],
-        baseUrl: "https://openrouter.ai/api/v1",
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "openai-completions",
-      provider: "openrouter",
-      model: "google/gemini-2.5-flash",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "openrouter ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "openrouter",
-      model: "google/gemini-2.5-flash",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "openrouter ok",
-      model: "google/gemini-2.5-flash",
-    });
-    const firstCall = requireFirstMockCall(completeMock, "OpenRouter image completion");
-    const [, context] = firstCall;
-    expect(context.systemPrompt).toBeUndefined();
-    const userMessage = context.messages[0];
-    if (!userMessage) {
-      throw new Error("expected OpenRouter image completion user message");
-    }
-    expect(userMessage.content).toEqual([
-      { type: "text", text: "Describe the image." },
-      {
-        type: "image",
-        data: Buffer.from("png-bytes").toString("base64"),
-        mimeType: "image/png",
-      },
-    ]);
-  });
-
-  it("places DashScope image prompts in user content before images", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        api: "openai-completions",
-        provider: "qwen",
-        id: "qwen-vl-max-latest",
-        input: ["text", "image"],
-        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "openai-completions",
-      provider: "qwen",
-      model: "qwen-vl-max-latest",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "dashscope ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "qwen",
-      model: "qwen-vl-max-latest",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "dashscope ok",
-      model: "qwen-vl-max-latest",
-    });
-    const firstCall = requireFirstMockCall(completeMock, "DashScope image completion");
-    const [, context] = firstCall;
-    expect(context.systemPrompt).toBeUndefined();
-    const userMessage = context.messages[0];
-    if (!userMessage) {
-      throw new Error("expected DashScope image completion user message");
-    }
-    expect(userMessage.content).toEqual([
-      { type: "text", text: "Describe the image." },
-      {
-        type: "image",
-        data: Buffer.from("png-bytes").toString("base64"),
-        mimeType: "image/png",
-      },
-    ]);
   });
 
   it.each([
-    {
-      name: "direct OpenAI Responses baseUrl",
-      provider: "openai",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4-mini",
-        input: ["text", "image"],
-        baseUrl: "https://api.openai.com/v1",
-      },
-      expectedRetryPayload: {
-        reasoning: { effort: "none" },
-      },
-    },
-    {
-      name: "default OpenAI Responses route without explicit baseUrl",
-      provider: "openai",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4-mini",
-        input: ["text", "image"],
-      },
-      expectedRetryPayload: {
-        reasoning: { effort: "none" },
-      },
-    },
-    {
-      name: "azure-openai provider using openai-responses api",
-      provider: "azure-openai",
-      model: {
-        api: "openai-responses",
-        provider: "azure-openai",
-        id: "gpt-5.4-mini",
-        input: ["text", "image"],
-        baseUrl: "https://myresource.openai.azure.com/openai/v1",
-      },
-      expectedRetryPayload: {
-        reasoning: { effort: "none" },
-      },
-    },
-    {
-      name: "proxy-like openai-responses route",
-      provider: "openai",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4-mini",
-        input: ["text", "image"],
-        baseUrl: "https://proxy.example.com/v1",
-      },
-      expectedRetryPayload: {},
-    },
-  ])(
-    "retries reasoning-only image responses with reasoning disabled for $name",
-    async ({ provider, model, expectedRetryPayload }) => {
-      discoverModelsMock.mockReturnValue({
-        find: vi.fn(() => model),
-      });
+    ["reasoning_content", "reasoning_content", true, 0],
+    ["Responses JSON", JSON.stringify({ id: "rs_123", type: "reasoning" }), true, 0],
+    ["Responses object", { id: "rs_456", type: "reasoning.encrypted" }, true, 0],
+    [
+      "oversized Responses JSON",
+      JSON.stringify({
+        id: "rs_123",
+        summary: [{ text: "x".repeat(2_100) }],
+        type: "reasoning",
+      }),
+      true,
+      0,
+    ],
+    ["signature after bounded block scan", "reasoning_content", false, 50],
+  ] as const)(
+    "retries image reasoning-only responses: %s",
+    async (_name, signature, retry, precedingBlocks) => {
+      mockAcme();
+      const completion = acmeCompletion("retry ok");
       completeMock
         .mockResolvedValueOnce({
-          role: "assistant",
-          api: model.api,
-          provider: model.provider,
-          model: model.id,
-          stopReason: "stop",
-          timestamp: Date.now(),
+          ...completion,
+          content: [
+            ...Array.from({ length: precedingBlocks }, () => ({
+              type: "thinking",
+              thinking: "untagged",
+            })),
+            {
+              type: "thinking",
+              thinking: "  <think>private</think> maybe a cat  ",
+              thinkingSignature: signature,
+            },
+          ],
+        })
+        .mockResolvedValueOnce(completion);
+      const result = describeImageWithModelCore(request());
+      if (retry) {
+        await expect(result).resolves.toEqual({ text: "retry ok", model: acme.model });
+      } else {
+        await expect(result).rejects.toThrow(/returned no text/i);
+      }
+      expect(completeMock).toHaveBeenCalledTimes(retry ? 2 : 1);
+    },
+  );
+
+  it.each([
+    { modelMaxTokens: undefined, requested: undefined, expected: 4096 },
+    { modelMaxTokens: 1024.5, requested: 2048, expected: 1024.5 },
+    { modelMaxTokens: Number.NaN, requested: -0, expected: -0 },
+    { modelMaxTokens: 0, requested: 0.5, expected: 0.5 },
+  ])(
+    "preserves image completion token caps %#",
+    async ({ modelMaxTokens, requested, expected }) => {
+      mockImageModel({
+        provider: acme.provider,
+        id: acme.model,
+        api: "openai-responses",
+        maxTokens: modelMaxTokens,
+      });
+      completeMock.mockResolvedValue(acmeCompletion("ok"));
+      await describeImageWithModelCore(request(acme, { maxTokens: requested }));
+      expect(completeMock).toHaveBeenCalledOnce();
+      const options = expectDefined(completeMock.mock.calls[0], "image cap completion")[2];
+      expect(options.maxTokens).toBe(expected);
+    },
+  );
+
+  it("uses a fresh routing identity for each image request", async () => {
+    const { options } = stubProviderStream();
+    await requestOpencode();
+    await requestOpencode();
+    const first = options(0);
+    const second = options(1);
+    const expected = { sessionId: undefined, header: expect.stringMatching(uuidPattern) };
+    expect([first, second]).toEqual([expected, expected]);
+    expect(first.header).not.toBe(second.header);
+  });
+
+  it("reuses one routing identity across the reasoning-only retry", async () => {
+    const { stream, options } = stubProviderStream(
+      vi
+        .fn()
+        .mockResolvedValueOnce({
+          ...opencodeCompletion(),
           content: [
             {
               type: "thinking",
-              thinking: "internal image reasoning",
+              thinking: "examining the image",
               thinkingSignature: "reasoning_content",
             },
           ],
         })
+        .mockResolvedValueOnce(opencodeCompletion()),
+    );
+    await requestOpencode();
+    expect(stream).toHaveBeenCalledTimes(2);
+    const first = options(0).header;
+    expect(first).toMatch(uuidPattern);
+    expect(options(1).header).toBe(first);
+  });
+
+  it("does not start another MiniMax request after caller cancellation", async () => {
+    const controller = new AbortController();
+    fetchMock.mockImplementationOnce(async () => {
+      controller.abort(new Error("caller cancelled MiniMax image batch"));
+      return Response.json({ base_resp: { status_code: 0 }, content: "first image" });
+    });
+
+    await expect(
+      describeImagesWithModelCore({
+        ...request(minimax),
+        images: [
+          { buffer: Buffer.from("first"), fileName: "first.png", mime: "image/png" },
+          { buffer: Buffer.from("second"), fileName: "second.png", mime: "image/png" },
+        ],
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("caller cancelled MiniMax image batch");
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(completeMock).not.toHaveBeenCalled();
+  });
+
+  it("carries resolved MiniMax model transport policy into the VLM request", async () => {
+    discoverModelsMock.mockReturnValue({
+      find: vi.fn(() =>
+        attachModelProviderRequestTransport(
+          {
+            provider: "minimax-portal",
+            id: "MiniMax-VL-01",
+            input: ["text", "image"],
+            baseUrl: "https://custom-minimax.example.com/anthropic",
+          },
+          { proxy: { mode: "explicit-proxy", url: "https://proxy.example.com" } },
+        ),
+      ),
+    });
+
+    await describeImageWithModelCore(request(minimax));
+
+    expect(imageTestFetchWithSsrFGuardMock.mock.calls[0]?.[0]?.dispatcherPolicy).toEqual({
+      mode: "explicit-proxy",
+      proxyUrl: "https://proxy.example.com",
+    });
+  });
+
+  it("unwraps a sentinel only at the direct MiniMax VLM handoff", async () => {
+    const sentinelValue = mintSecretSentinel("test-api-key", { label: "test:minimax" });
+    getApiKeyForModelMock.mockResolvedValueOnce({
+      [API_KEY_FIELD]: sentinelValue,
+      source: "test",
+      mode: "api-key",
+    });
+    unwrapSecretSentinelsForProviderEgressMock.mockReturnValueOnce("test-token");
+
+    await describeImageWithModelCore(request(minimax));
+
+    expect(unwrapSecretSentinelsForProviderEgressMock).toHaveBeenCalledWith(
+      sentinelValue,
+      "MiniMax VLM request",
+    );
+    expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("Authorization")).toBe(
+      "Bearer test-token",
+    );
+  });
+
+  it("describes images keyless when amazon-bedrock resolves aws-sdk auth", async () => {
+    const bedrock = { provider: "amazon-bedrock", model: "us.anthropic.claude-sonnet-4-6-v1" };
+    const api = "bedrock-converse-stream";
+    getApiKeyForModelMock.mockResolvedValueOnce({
+      [API_KEY_FIELD]: "",
+      source: "profile:amazon-bedrock:default",
+      mode: "aws-sdk",
+    });
+    requireApiKeyMock.mockImplementation((auth: { apiKey?: string; mode?: string }) => {
+      const key = auth.apiKey?.trim();
+      if (!key) {
+        throw new Error(
+          `No API key resolved for provider "amazon-bedrock" (auth mode: ${auth.mode}).`,
+        );
+      }
+      return key;
+    });
+    mockImageModel({
+      provider: bedrock.provider,
+      id: bedrock.model,
+      api,
+      baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+    });
+    completeMock.mockResolvedValue(
+      imageCompletion(api, bedrock.provider, bedrock.model, "an orange tabby cat"),
+    );
+
+    const result = await describeImageWithModelCore(request(bedrock));
+    expect(result).toEqual({ text: "an orange tabby cat", model: bedrock.model });
+    expect(requireApiKeyMock).not.toHaveBeenCalled();
+    expect(setRuntimeApiKeyMock).not.toHaveBeenCalled();
+    expect(completeMock.mock.calls[0]?.[2]).toMatchObject({ apiKey: "" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["canonical", "secret-ref", "global-url"] as const)(
+    "resolves MiniMax CN fallback with %s configuration",
+    async (mode) => {
+      mockUnknownMinimax();
+      const alias = mode === "secret-ref";
+      const provider = alias ? "minimax-cn" : "minimax";
+      const workspaceDir = mode === "canonical" ? "/tmp/openclaw-workspace" : undefined;
+      const apiKey: Providers[string]["apiKey"] = alias
+        ? { source: "file", provider: "default", id: "/providers/minimax-cn/apiKey" }
+        : mode === "canonical"
+          ? "test-api-key"
+          : undefined;
+      await describeCn(
+        {
+          [provider]: {
+            baseUrl:
+              mode === "global-url"
+                ? "https://api.minimax.io/anthropic"
+                : "https://api.minimaxi.com/anthropic",
+            models: [],
+            ...(apiKey ? { apiKey } : {}),
+          },
+        },
+        workspaceDir,
+      );
+      if (mode !== "global-url") {
+        expect(resolveApiKeyForProviderCoreMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            provider,
+            ...(workspaceDir ? { agentDir: "/tmp/openclaw-agent", workspaceDir } : {}),
+          }),
+        );
+      }
+    },
+  );
+});
+
+describe("image runtime cancellation and retries", () => {
+  installImageRuntimeTestHooks();
+
+  it.each([
+    { asyncTransform: false, replace: true },
+    { asyncTransform: true, replace: false },
+  ])(
+    "applies caller transforms after retry stripping ($asyncTransform, $replace)",
+    async ({ asyncTransform, replace }) => {
+      vi.stubEnv("OPENAI_API_KEY", "test-token");
+      getApiKeyForModelMock.mockResolvedValue({
+        apiKey: "test-token",
+        source: "test",
+        mode: "api-key",
+      });
+      mockImageModel({
+        provider: "openai",
+        id: "gpt-5.4-mini",
+        api: "openai-responses",
+        baseUrl: "https://api.openai.com/v1",
+      });
+      const completion = imageCompletion("openai-responses", "openai", "gpt-5.4-mini", "retry ok");
+      const stripped = { reasoning: { effort: "none" } };
+      const replacement = { custom: "provider option" };
+      const transform = vi.fn((payload: unknown) => {
+        expect(payload).toEqual(stripped);
+        const result = replace ? replacement : undefined;
+        return asyncTransform ? Promise.resolve(result) : result;
+      });
+      completeMock
         .mockResolvedValueOnce({
-          role: "assistant",
-          api: model.api,
-          provider: model.provider,
-          model: model.id,
-          stopReason: "stop",
-          timestamp: Date.now(),
-          content: [{ type: "text", text: "retry ok" }],
+          ...completion,
+          content: [{ type: "thinking", thinking: "x", thinkingSignature: "reasoning_content" }],
+        })
+        .mockImplementationOnce(async (model, _context, options) => {
+          const onPayload = expectDefined(options.onPayload, "retry payload transform");
+          expect(
+            await onPayload(
+              { reasoning_effort: "high", include: ["reasoning.encrypted_content"] },
+              model,
+            ),
+          ).toEqual(replace ? replacement : stripped);
+          return completion;
         });
 
-      const result = await describeImageWithModel({
-        cfg: {},
-        agentDir: "/tmp/openclaw-agent",
-        provider,
-        model: model.id,
-        buffer: Buffer.from("png-bytes"),
-        fileName: "image.png",
-        mime: "image/png",
-        prompt: "Describe the image.",
-        timeoutMs: 1000,
-      });
-
-      expect(result).toEqual({
-        text: "retry ok",
-        model: model.id,
-      });
-      expect(completeMock).toHaveBeenCalledTimes(2);
-      const retryCall = requireMockCallAt(completeMock, 1, "retry image completion");
-      const [retryModel, , retryOptions] = retryCall;
-      if (!retryOptions?.onPayload) {
-        throw new Error("expected retry payload mapper");
-      }
-      const retryPayload = await retryOptions.onPayload(
-        {
-          reasoning: { effort: "high", summary: "auto" },
-          reasoning_effort: "high",
-          include: ["reasoning.encrypted_content"],
-        },
-        retryModel,
-      );
-      expect(retryPayload).toEqual(expectedRetryPayload);
+      await expect(
+        describeImageWithModelPayloadTransformCore(
+          request({ provider: "openai", model: "gpt-5.4-mini" }),
+          transform,
+        ),
+      ).resolves.toEqual({ text: "retry ok", model: "gpt-5.4-mini" });
+      expect(transform).toHaveBeenCalledOnce();
     },
   );
 
-  it("rejects when a generic image completion ignores the abort signal", async () => {
-    vi.useFakeTimers();
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4-mini",
-        input: ["text", "image"],
-        baseUrl: "https://api.openai.com/v1",
-      })),
-    });
-    completeMock.mockImplementation(() => new Promise(() => {}));
-
-    const result = describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "openai",
-      model: "gpt-5.4-mini",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 25,
+  it("does not start the reasoning-only retry after caller cancellation", async () => {
+    const controller = new AbortController();
+    mockAcme();
+    completeMock.mockImplementationOnce(async () => {
+      controller.abort(new Error("caller cancelled image description"));
+      return {
+        ...acmeCompletion(""),
+        content: [{ type: "thinking", thinking: "internal", thinkingSignature: "reasoning" }],
+      };
     });
 
-    const assertion = expect(result).rejects.toThrow(
-      "image description request timed out after 25ms",
+    await expect(
+      describeImageWithModelCore(request(acme, { signal: controller.signal })),
+    ).rejects.toThrow("caller cancelled image description");
+
+    expect(completeMock).toHaveBeenCalledOnce();
+    const options = expectDefined(
+      completeMock.mock.calls[0],
+      "cancelled image completion call 0",
+    )[2];
+    expect(options?.signal?.aborted).toBe(true);
+  });
+
+  it("retains the prepared runtime until an aborted provider actually settles", async () => {
+    mockAcme();
+    const completion = createDeferred();
+    completeMock.mockImplementation(async () => {
+      await completion.promise;
+      throw new Error("late provider failure");
+    });
+    const controller = new AbortController();
+    const result = describeImageWithModelCore(
+      request(acme, { timeoutMs: 60_000, signal: controller.signal }),
     );
-    await vi.advanceTimersByTimeAsync(25);
-    await assertion;
-    const firstCall = requireFirstMockCall(completeMock, "timed image completion");
-    const options = firstCall[2];
-    if (!options?.signal) {
-      throw new Error("Expected image completion abort signal");
+
+    try {
+      await vi.waitFor(() => expect(completeMock).toHaveBeenCalledOnce());
+      const assertion = expect(result).rejects.toThrow("caller cancelled provider request");
+      controller.abort(new Error("caller cancelled provider request"));
+      await assertion;
+
+      expect(releasePreparedModelRuntimeMock).not.toHaveBeenCalled();
+    } finally {
+      completion.resolve();
     }
-    expect(options.signal.aborted).toBe(true);
-    expect(options.timeoutMs).toBe(25);
+    await vi.waitFor(() => expect(releasePreparedModelRuntimeMock).toHaveBeenCalledOnce());
   });
 
   it("keeps the full configured timeout for provider requests after slow setup", async () => {
     vi.useFakeTimers();
     const slowSetupMs = 400;
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4-mini",
-        input: ["text", "image"],
-        baseUrl: "https://api.openai.com/v1",
-      })),
-    });
-    resolveModelAsyncMock.mockImplementationOnce(
-      async (provider: string, modelId: string, agentDir?: string, cfg?: unknown) => {
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, slowSetupMs);
-        });
-        const authStorage = {
-          setRuntimeApiKey: setRuntimeApiKeyMock,
-        };
-        const modelRegistry = discoverModelsMock(authStorage, agentDir);
-        const model = resolveModelWithRegistryMock({
-          provider,
-          modelId,
-          modelRegistry,
-          cfg,
-          agentDir,
-        });
-        return { authStorage, model, modelRegistry };
-      },
+    mockAcme();
+    const resolveModel = expectDefined(
+      resolveModelAsyncMock.getMockImplementation(),
+      "model resolver",
     );
+    resolveModelAsyncMock.mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, slowSetupMs);
+      });
+      return resolveModel(...args);
+    });
     completeMock.mockImplementation(() => new Promise(() => {}));
 
-    const result = describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "openai",
-      model: "gpt-5.4-mini",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
+    const result = describeImageWithModelCore(request());
 
     await vi.advanceTimersByTimeAsync(slowSetupMs);
     await Promise.resolve();
     expect(completeMock).toHaveBeenCalledTimes(1);
-    const firstCall = requireFirstMockCall(completeMock, "slow setup image completion");
-    const options = firstCall[2];
-    if (!options?.signal) {
-      throw new Error("Expected image completion abort signal");
-    }
+    const options = expectDefined(completeMock.mock.calls[0], "slow setup completion")[2];
+    const signal = expectDefined(options?.signal, "image completion abort signal");
     expect(options.timeoutMs).toBe(1000);
 
     const assertion = expect(result).rejects.toThrow(
@@ -1198,334 +518,131 @@ describe("describeImageWithModel", () => {
     );
     await vi.advanceTimersByTimeAsync(1000);
     await assertion;
-    expect(options.signal.aborted).toBe(true);
+    expect(signal.aborted).toBe(true);
   });
 
-  it("rejects when image runtime setup exceeds the request timeout", async () => {
-    vi.useFakeTimers();
-    resolveModelAsyncMock.mockImplementationOnce(() => new Promise(() => {}));
-
-    const result = describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "openai",
-      model: "gpt-5.4-mini",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 25,
-    });
-
-    const assertion = expect(result).rejects.toThrow(
-      "image description setup timed out after 25ms before provider request started",
-    );
-    await vi.advanceTimersByTimeAsync(25);
-    await assertion;
-    expect(completeMock).not.toHaveBeenCalled();
-  });
-
-  it("normalizes deprecated google flash ids before lookup and keeps profile auth selection", async () => {
-    const findMock = vi.fn((provider: string, modelId: string) => {
-      expect(provider).toBe("google");
-      expect(modelId).toBe("gemini-3-flash-preview");
-      return {
-        provider: "google",
-        id: "gemini-3-flash-preview",
-        input: ["text", "image"],
-        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+  it.each([
+    { mode: "cancellation", stage: "admission", cleanupFails: false },
+    { mode: "cancellation", stage: "model", cleanupFails: false },
+    { mode: "cancellation", stage: "credential", cleanupFails: false },
+    { mode: "timeout", stage: "prepared-model", cleanupFails: true },
+    { mode: "cancellation", stage: "runtime-auth", cleanupFails: false },
+  ] as const)(
+    "stops image setup after $mode during $stage (cleanup failure: $cleanupFails)",
+    async ({ mode, stage, cleanupFails }) => {
+      vi.useFakeTimers();
+      const resolution = vi.spyOn(imageModelRuntime, "resolveImageRuntime");
+      const cleanupError = new Error("late image runtime disposal failed");
+      const cleanupStarted = createDeferred();
+      const finishCleanup = createDeferred();
+      releasePreparedModelRuntimeMock.mockImplementationOnce(async () => {
+        cleanupStarted.resolve();
+        await finishCleanup.promise;
+        if (cleanupFails) {
+          throw cleanupError;
+        }
+      });
+      const started = createDeferred();
+      const finish = createDeferred();
+      const delay = async <T>(value: T): Promise<T> => {
+        started.resolve();
+        await finish.promise;
+        return value;
       };
-    });
-    discoverModelsMock.mockReturnValue({ find: findMock });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "google-generative-ai",
-      provider: "google",
-      model: "gemini-3-flash-preview",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "flash ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "google",
-      model: "gemini-3.1-flash-preview",
-      profile: "google:default",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "flash ok",
-      model: "gemini-3-flash-preview",
-    });
-    expect(findMock).toHaveBeenCalled();
-    const authRequest = getApiKeyForModelCall();
-    expect(authRequest?.profileId).toBe("google:default");
-    expect(setRuntimeApiKeyMock).toHaveBeenCalledWith("google", "oauth-test");
-  });
-
-  it("keeps stable GA gemini 3.1 flash-lite ids during lookup and keeps profile auth selection", async () => {
-    const findMock = vi.fn((provider: string, modelId: string) => {
-      expect(provider).toBe("google");
-      expect(modelId).toBe("gemini-3.1-flash-lite");
-      return {
-        provider: "google",
-        id: "gemini-3.1-flash-lite",
-        input: ["text", "image"],
-        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      const resolved = {
+        authStorage: preparedAuthStorage,
+        model: {
+          provider: "acme",
+          id: "gpt-5.4-mini",
+          api: "openai-responses",
+          input: ["text", "image"],
+        },
+        modelRegistry: {},
       };
-    });
-    discoverModelsMock.mockReturnValue({ find: findMock });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "google-generative-ai",
-      provider: "google",
-      model: "gemini-3.1-flash-lite",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "flash lite ok" }],
-    });
-
-    const result = await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "google",
-      model: "gemini-3.1-flash-lite",
-      profile: "google:default",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(result).toEqual({
-      text: "flash lite ok",
-      model: "gemini-3.1-flash-lite",
-    });
-    expect(findMock).toHaveBeenCalled();
-    const authRequest = getApiKeyForModelCall();
-    expect(authRequest?.profileId).toBe("google:default");
-    expect(setRuntimeApiKeyMock).toHaveBeenCalledWith("google", "oauth-test");
-  });
-
-  it("places image prompt in user content for github-copilot provider", async () => {
-    const providerStreamResult = {
-      role: "assistant",
-      api: "openai-completions",
-      provider: "github-copilot",
-      model: "gemini-3.1-pro-preview",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "A solid red square." }],
-    };
-    const providerStreamFn = vi.fn(() => ({
-      result: vi.fn(async () => providerStreamResult),
-    }));
-    registerProviderStreamForModelMock.mockReturnValueOnce(providerStreamFn);
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "github-copilot",
-        id: "gemini-3.1-pro-preview",
-        input: ["text", "image"],
-        api: "openai-completions",
-        baseUrl: "https://stale.example.test",
-      })),
-    });
-
-    await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "github-copilot",
-      model: "gemini-3.1-pro-preview",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(completeMock).not.toHaveBeenCalled();
-    expect(providerStreamFn).toHaveBeenCalledOnce();
-    expect(resolveCopilotApiTokenMock).toHaveBeenCalledWith({
-      githubToken: "oauth-test",
-    });
-    expect(setRuntimeApiKeyMock).toHaveBeenCalledWith("github-copilot", "copilot-api-token");
-    const [completionModel, context, options] = providerStreamFn.mock.calls[0] as unknown as [
-      { baseUrl?: string },
-      { systemPrompt?: string; messages?: Array<{ role: string; content: unknown[] }> },
-      { apiKey?: string; headers?: Record<string, string> },
-    ];
-    expect(completionModel.baseUrl).toBe("https://api.githubcopilot.com");
-    expect(options.apiKey).toBe("copilot-api-token");
-    expect(options.headers).toMatchObject({
-      "Copilot-Integration-Id": "vscode-chat",
-      "Copilot-Vision-Request": "true",
-      "Editor-Version": "vscode/1.107.0",
-      "User-Agent": "GitHubCopilotChat/0.35.0",
-    });
-    expect(context.systemPrompt).toBeUndefined();
-    const userMessage = context.messages?.find((m) => m.role === "user");
-    expect(userMessage).toBeDefined();
-    const contentTypes = userMessage!.content.map((block) => (block as { type: string }).type);
-    expect(contentTypes).toContain("text");
-    expect(contentTypes).toContain("image");
-  });
-
-  it("fails github-copilot image runtime setup when token exchange fails", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "github-copilot",
-        id: "gemini-3.1-pro-preview",
-        input: ["text", "image"],
-        api: "openai-completions",
-        baseUrl: "https://api.githubcopilot.com",
-      })),
-    });
-    resolveCopilotApiTokenMock.mockRejectedValueOnce(
-      new Error("Copilot token exchange failed: HTTP 401"),
-    );
-
-    await expect(
-      describeImageWithModel({
-        cfg: {},
-        agentDir: "/tmp/openclaw-agent",
-        provider: "github-copilot",
-        model: "gemini-3.1-pro-preview",
-        buffer: Buffer.from("png-bytes"),
-        fileName: "image.png",
-        mime: "image/png",
-        prompt: "Describe the image.",
-        timeoutMs: 1000,
-      }),
-    ).rejects.toThrow("Copilot token exchange failed: HTTP 401");
-
-    expect(setRuntimeApiKeyMock).not.toHaveBeenCalledWith("github-copilot", "oauth-test");
-    expect(completeMock).not.toHaveBeenCalled();
-  });
-
-  it("does not place image prompt in user content for non-copilot providers", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        provider: "openai",
-        id: "gpt-4o",
-        input: ["text", "image"],
-        api: "openai-responses",
-        baseUrl: "https://api.openai.com/v1",
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "openai-responses",
-      provider: "openai",
-      model: "gpt-4o",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "A solid red square." }],
-    });
-
-    await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "openai",
-      model: "gpt-4o",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    expect(completeMock).toHaveBeenCalledOnce();
-    const [, context] = completeMock.mock.calls[0] as [
-      unknown,
-      { systemPrompt?: string; messages?: Array<{ role: string; content: unknown[] }> },
-    ];
-    // Non-Copilot providers keep prompt in system message, images in user message
-    expect(context.systemPrompt).toBe("Describe the image.");
-    const userMessage = context.messages?.find((m) => m.role === "user");
-    expect(userMessage).toBeDefined();
-    const contentTypes = userMessage!.content.map((block) => (block as { type: string }).type);
-    expect(contentTypes).not.toContain("text");
-    expect(contentTypes).toContain("image");
-  });
-
-  it("defaults image-describe maxTokens to 4096 for reasoning-capable VLMs", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        api: "openai-completions",
-        provider: "agent-plan",
-        id: "doubao-seed-2.0-pro",
-        input: ["text", "image"],
-        baseUrl: "https://ark.cn-beijing.volces.com/api/plan/v3",
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "openai-completions",
-      provider: "agent-plan",
-      model: "doubao-seed-2.0-pro",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "ok" }],
-    });
-
-    await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "agent-plan",
-      model: "doubao-seed-2.0-pro",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    const options = requireFirstMockCall(completeMock, "image completion")[2];
-    expect(options.maxTokens).toBe(4096);
-  });
-
-  it("caps image-describe maxTokens by the resolved model's own maxTokens", async () => {
-    discoverModelsMock.mockReturnValue({
-      find: vi.fn(() => ({
-        api: "openai-completions",
-        provider: "fake",
-        id: "small-vlm",
-        input: ["text", "image"],
-        baseUrl: "https://example.test",
-        maxTokens: 1024,
-      })),
-    });
-    completeMock.mockResolvedValue({
-      role: "assistant",
-      api: "openai-completions",
-      provider: "fake",
-      model: "small-vlm",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      content: [{ type: "text", text: "ok" }],
-    });
-
-    await describeImageWithModel({
-      cfg: {},
-      agentDir: "/tmp/openclaw-agent",
-      provider: "fake",
-      model: "small-vlm",
-      buffer: Buffer.from("png-bytes"),
-      fileName: "image.png",
-      mime: "image/png",
-      prompt: "Describe the image.",
-      timeoutMs: 1000,
-    });
-
-    const options = requireFirstMockCall(completeMock, "image completion")[2];
-    expect(options.maxTokens).toBe(1024);
-  });
+      resolveModelAsyncMock.mockResolvedValue(resolved);
+      if (stage === "admission") {
+        const acquire = expectDefined(
+          acquireAgentRunPreparedModelRuntimeMock.getMockImplementation(),
+          "prepared image runtime",
+        );
+        acquireAgentRunPreparedModelRuntimeMock.mockImplementationOnce(async (...args) =>
+          delay(await acquire(...args)),
+        );
+      } else if (stage === "model") {
+        resolveModelAsyncMock.mockImplementationOnce(() => delay(resolved));
+      } else if (stage === "credential") {
+        getApiKeyForModelMock.mockImplementationOnce(() =>
+          delay({ apiKey: "test-token", source: "test", mode: "oauth" }),
+        );
+      } else if (stage === "prepared-model") {
+        resolveModelAsyncMock
+          .mockResolvedValueOnce(resolved)
+          .mockImplementationOnce(() => delay(resolved));
+      } else {
+        prepareProviderRuntimeAuthMock.mockImplementationOnce(() =>
+          delay({ apiKey: "prepared-test-token" }),
+        );
+      }
+      const controller = new AbortController();
+      const work = new AsyncWorkScope();
+      const pending = work.track(() =>
+        describeImageWithModelCore(request(acme, { timeoutMs: 25, signal: controller.signal })),
+      );
+      const rejected = expect(pending).rejects.toThrow(
+        mode === "timeout"
+          ? "image description setup timed out after 25ms before provider request started"
+          : "caller cancelled during setup",
+      );
+      await started.promise;
+      if (mode === "timeout") {
+        await vi.advanceTimersByTimeAsync(25);
+      } else {
+        controller.abort(new Error("caller cancelled during setup"));
+      }
+      await rejected;
+      expect(releasePreparedModelRuntimeMock).not.toHaveBeenCalled();
+      const setup = resolution.mock.results[0]?.value;
+      const producerFailure = expect(setup).rejects.toMatchObject({
+        name: mode === "timeout" ? "AbortError" : "Error",
+      });
+      let drained = false;
+      let drain: Promise<void> | undefined;
+      try {
+        finish.resolve();
+        await producerFailure;
+        await cleanupStarted.promise;
+        drain = work.drain().then(() => {
+          drained = true;
+        });
+        await Promise.resolve();
+        expect(drained).toBe(false);
+        expect(releasePreparedModelRuntimeMock).toHaveBeenCalledOnce();
+        finishCleanup.resolve();
+        await drain;
+        expect(drained).toBe(true);
+        const disposal = releasePreparedModelRuntimeMock.mock.results[0]!.value;
+        if (cleanupFails) {
+          await expect(disposal).rejects.toBe(cleanupError);
+        } else {
+          await expect(disposal).resolves.toBeUndefined();
+        }
+      } finally {
+        finish.resolve();
+        finishCleanup.resolve();
+        await drain;
+        await work.drain();
+      }
+      expect(resolveModelAsyncMock).toHaveBeenCalledTimes(
+        { admission: 0, model: 1, credential: 2, "prepared-model": 2, "runtime-auth": 2 }[stage],
+      );
+      expect(getApiKeyForModelMock).toHaveBeenCalledTimes(
+        stage === "admission" || stage === "model" || stage === "prepared-model" ? 0 : 1,
+      );
+      expect(prepareProviderRuntimeAuthMock).toHaveBeenCalledTimes(
+        stage === "runtime-auth" ? 1 : 0,
+      );
+      expect(setRuntimeApiKeyMock).not.toHaveBeenCalled();
+      expect(completeMock).not.toHaveBeenCalled();
+    },
+  );
 });

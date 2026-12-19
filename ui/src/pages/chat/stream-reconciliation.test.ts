@@ -1,18 +1,88 @@
-// Control UI tests cover stream reconciliation behavior.
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
+// @vitest-environment node
+import { nativeMessage } from "./chat-thread-fixtures.test-support.ts";
 import {
-  appendTerminalAssistantMessage,
+  appendTerminalAssistantMessage as appendTerminal,
   historyReplacedVisibleStream,
   materializeVisibleStreamState,
-  prunePersistedToolStreamMessages,
-  type StreamReconciliationState,
+  visibleAssistantStreamParts as visibleParts,
+  visibleCurrentAssistantStreamTail as currentTail,
 } from "./stream-reconciliation.ts";
+import {
+  prunePersistedAssistantStreamSegments as prunePersistedAssistant,
+  prunePersistedToolStreamMessages as prunePersistedTools,
+} from "./stream-segment-pruning.ts";
+import { rememberLiveTerminalRun } from "./terminal-message-identity.ts";
+import type { ToolStreamEntry } from "./tool-stream-contract.ts";
+import {
+  buildToolStreamIdentity as toolIdentity,
+  persistedCurrentToolStreamIds as persistedToolIds,
+} from "./tool-stream-identity.ts";
+
+type StreamReconciliationState = Parameters<typeof materializeVisibleStreamState>[1];
 
 const visibleStreamOptions = {
   isHiddenAssistantMessage: () => false,
   isHiddenStreamText: () => false,
   persistCommentary: true,
 };
+
+function reconcileHistory(
+  messages: unknown[],
+  state: StreamReconciliationState,
+  options = visibleStreamOptions,
+) {
+  return historyReplacedVisibleStream(messages, visibleParts(state, options), options);
+}
+
+function user(content: string, timestamp?: number, key?: string, target?: string) {
+  return {
+    role: "user",
+    content,
+    ...(timestamp === undefined ? {} : { timestamp }),
+    ...(key === undefined
+      ? {}
+      : {
+          __openclaw: { idempotencyKey: key, ...(target ? { steerTargetRunId: target } : {}) },
+        }),
+  };
+}
+function assistant(text: string, timestamp?: number) {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    ...(timestamp === undefined ? {} : { timestamp }),
+  };
+}
+function streamSegment(
+  text: string,
+  ts: number,
+  extra: Partial<StreamReconciliationState["chatStreamSegments"][number]> = {},
+) {
+  return { text, ts, ...extra };
+}
+function materialize(
+  messages: unknown[],
+  state: StreamReconciliationState,
+  options: Partial<typeof visibleStreamOptions> & {
+    includeCurrent?: boolean;
+    replacementMessages?: unknown[];
+  } = {},
+) {
+  return materializeVisibleStreamState(messages, state, { ...visibleStreamOptions, ...options });
+}
+
+function idle<T extends Record<string, unknown>>(overrides: T) {
+  return {
+    chatStream: null,
+    chatStreamStartedAt: null,
+    chatStreamSegments: [],
+    chatToolMessages: [],
+    toolStreamById: new Map<string, ToolStreamEntry>(),
+    toolStreamOrder: [],
+    ...overrides,
+  } satisfies StreamReconciliationState;
+}
 
 function messageText(message: unknown): string | null {
   const content = (message as { content?: unknown }).content;
@@ -23,338 +93,335 @@ function messageText(message: unknown): string | null {
   return typeof first?.text === "string" ? first.text : null;
 }
 
-describe("stream reconciliation", () => {
-  it("materializes keyed preambles by timestamp instead of tool index", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [
-        { text: "first preamble", ts: 2, itemId: "preamble-1" },
-        { text: "second preamble", ts: 3, itemId: "preamble-2" },
-      ],
-      toolStreamOrder: ["call_1"],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-      toolStreamOrder: string[];
-    };
-    const messages = [
-      { role: "user", content: "latest ask", timestamp: 1 },
-      { role: "toolResult", toolCallId: "call_1", content: "tool output", timestamp: 4 },
-    ];
+function expectTexts(messages: unknown[], ...expected: string[]) {
+  expect(messages.map(messageText)).toEqual(expected);
+}
 
-    const next = materializeVisibleStreamState(messages, state, visibleStreamOptions);
+function createToolStreamEntry(
+  toolCallId: string,
+  runId = "run-active",
+  message: Record<string, unknown> = { toolCallId, runId },
+): ToolStreamEntry {
+  return { toolCallId, runId, message, name: "tool", startedAt: 0, receivedAt: 0 };
+}
 
-    expect(next.map(messageText)).toEqual([
-      "latest ask",
-      "first preamble",
-      "second preamble",
-      "tool output",
-    ]);
-  });
-
-  it("materializes keyed preambles before later assistant messages", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [
-        { text: "first preamble", ts: 2, itemId: "preamble-1" },
-        { text: "second preamble", ts: 3, itemId: "preamble-2" },
-      ],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    const messages = [
-      { role: "user", content: "latest ask", timestamp: 1 },
-      { role: "assistant", content: [{ type: "text", text: "final reply" }], timestamp: 4 },
-    ];
-
-    const next = materializeVisibleStreamState(messages, state, visibleStreamOptions);
-
-    expect(next.map(messageText)).toEqual([
-      "latest ask",
-      "first preamble",
-      "second preamble",
-      "final reply",
-    ]);
-  });
-
-  it("does not prune keyed preambles by live tool index", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [
-        { text: "keyed preamble", ts: 2, itemId: "preamble-1" },
-        { text: "before tool", ts: 3, toolCallId: "call_1" },
-      ],
-      chatToolMessages: [{ role: "toolResult", toolCallId: "call_1", content: "tool output" }],
-      toolStreamById: new Map<string, unknown>([["call_1", {}]]),
-      toolStreamOrder: ["call_1"],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{
-        text: string;
-        ts: number;
-        itemId?: string;
-        toolCallId?: string;
-      }>;
-      chatToolMessages: unknown[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-    };
-
-    prunePersistedToolStreamMessages(state, new Set(["call_1"]));
-
-    expect(state.chatStreamSegments).toEqual([
-      { text: "keyed preamble", ts: 2, itemId: "preamble-1" },
-    ]);
-    expect(state.chatToolMessages).toEqual([]);
-    expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
-  });
-
-  it("prunes persisted tool messages across current tool id shapes", () => {
-    const messages = [
-      {
-        role: "toolResult",
-        toolCallId: "call_1",
-        toolName: "shell",
-      },
-      {
-        role: "tool",
-        tool_call_id: "call_2",
-        tool_name: "shell",
-      },
-      {
-        role: "assistant",
-        content: [{ type: "toolcall", id: "call_3", name: "shell", arguments: {} }],
-      },
-      {
-        role: "assistant",
-        content: [{ type: "tool_result", tool_use_id: "call_4", name: "shell", content: "ok" }],
-      },
-      { role: "assistant", content: "hello" },
-      { role: "user", content: "hello" },
-    ];
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatToolMessages: messages,
-      toolStreamById: new Map<string, unknown>([
-        ["call_1", {}],
-        ["call_2", {}],
-        ["call_3", {}],
-        ["call_4", {}],
+function createConcurrentToolStreamState() {
+  const toolCallId = "call-shared";
+  const foregroundIdentity = toolIdentity("run-foreground", toolCallId);
+  const backgroundIdentity = toolIdentity("run-background", toolCallId);
+  const messages = ["run-foreground", "run-background"].map((runId) => ({
+    role: "assistant",
+    runId,
+    toolCallId,
+    content: [{ type: "toolcall" }],
+  }));
+  const [foregroundMessage] = messages;
+  const state = {
+    chatStream: "foreground still running",
+    chatStreamStartedAt: 5,
+    chatStreamSegments: ["foreground", "background"].map((side, index) =>
+      streamSegment(`before ${side}`, index + 2, { runId: `run-${side}`, toolCallId }),
+    ),
+    chatToolMessages: messages,
+    toolStreamById: new Map(
+      messages.map((message) => [
+        toolIdentity(message.runId, toolCallId),
+        createToolStreamEntry(toolCallId, message.runId, message),
       ]),
-      toolStreamOrder: ["call_1", "call_2", "call_3", "call_4"],
-      chatStreamSegments: [],
-    } satisfies StreamReconciliationState & {
-      chatToolMessages: unknown[];
-      toolStreamById: Map<string, unknown>;
-      toolStreamOrder: string[];
-      chatStreamSegments: Array<never>;
-    };
+    ),
+    toolStreamOrder: [foregroundIdentity, backgroundIdentity],
+  };
+  return { state, toolCallId, foregroundIdentity, backgroundIdentity, foregroundMessage };
+}
 
-    prunePersistedToolStreamMessages(state, new Set(["call_1", "call_2", "call_3", "call_4"]));
+it("settles a paged steered run before unrelated input", () => {
+  const messages = [
+    user("Original", undefined, "run:user"),
+    user("Steer", undefined, "steer:user", "run"),
+    user("Next", undefined, "next:user"),
+  ];
+  const state = idle({ chatRunId: "run", chatStream: "Partial", chatStreamStartedAt: 1 });
+  const materialized = materialize(messages, state);
+  expectTexts(materialized, "Original", "Steer", "Partial", "Next");
+  const terminal = rememberLiveTerminalRun({ role: "assistant", content: "Complete" }, "run");
+  expectTexts(appendTerminal(materialized, terminal), "Original", "Steer", "Complete", "Next");
+});
 
-    expect(state.chatToolMessages).toEqual([
-      { role: "assistant", content: "hello" },
-      { role: "user", content: "hello" },
-    ]);
-    expect(state.toolStreamById.size).toBe(0);
-    expect(state.toolStreamOrder).toEqual([]);
+it("retains commentary boundaries with a paged input", () => {
+  const messages = [user("Steer", 50, "steer:user", "run")];
+  const state = idle({
+    chatRunId: "run",
+    chatStreamSegments: [
+      { runId: "run", itemId: "before", text: "Before", ts: 100, afterUserSendId: "run" },
+      { runId: "run", itemId: "after", text: "After", ts: 0, afterUserSendId: "steer" },
+    ],
   });
+  expectTexts(materialize(messages, state), "Before", "Steer", "After");
+});
 
-  it("keeps materialized keyed preambles before terminal messages that share their prefix", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [{ text: "before tool", ts: 2, itemId: "preamble-1" }],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    const messages = [{ role: "user", content: "latest ask", timestamp: 1 }];
-
-    const materialized = materializeVisibleStreamState(messages, state, visibleStreamOptions);
-    const next = appendTerminalAssistantMessage(materialized, {
-      role: "assistant",
-      content: [{ type: "text", text: "before tool\nfinal answer" }],
-      timestamp: 3,
-    });
-
-    expect(next.map(messageText)).toEqual([
-      "latest ask",
-      "before tool",
-      "before tool\nfinal answer",
-    ]);
+it("preserves reused commentary from another run before the user boundary loads", () => {
+  const persisted = {
+    ...assistant("Saved commentary", 1),
+    __openclaw: { id: "saved", seq: 1, runId: "run-other" },
+    openclawStreamFallback: { itemId: "shared-item", source: "segment" },
+  };
+  const segment = streamSegment("Current commentary", 2, {
+    itemId: "shared-item",
+    runId: "run-active",
   });
+  const state = idle({ chatRunId: "run-active", chatStreamSegments: [segment] });
+  expectTexts(materialize([persisted], state), "Saved commentary", "Current commentary");
+  prunePersistedAssistant(state, persisted);
+  expect(state.chatStreamSegments).toEqual([segment]);
+});
 
-  it("does not treat matching terminal text as a keyed preamble replacement", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [{ text: "before tool", ts: 2, itemId: "preamble-1" }],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    const terminalMessage = {
-      role: "assistant",
-      content: [{ type: "text", text: "before tool\nfinal answer" }],
-      timestamp: 3,
-    };
-    const messages = [{ role: "user", content: "latest ask", timestamp: 1 }, terminalMessage];
-
-    expect(historyReplacedVisibleStream(messages, state, visibleStreamOptions)).toBe(false);
-    expect(
-      materializeVisibleStreamState(
-        [{ role: "user", content: "latest ask", timestamp: 1 }],
-        state,
-        {
-          ...visibleStreamOptions,
-          replacementMessages: [terminalMessage],
-          includeCurrent: false,
-        },
-      ).map(messageText),
-    ).toEqual(["latest ask", "before tool"]);
+it("does not replay a keyed preamble across a same-run steer boundary", () => {
+  const state = idle({
+    chatRunId: "active-run",
+    chatStreamSegments: [
+      streamSegment("already visible", 2, { itemId: "preamble-1", runId: "active-run" }),
+      streamSegment("distinct item", 4, { itemId: "preamble-2", runId: "active-run" }),
+      streamSegment("already visible", 5, { runId: "active-run" }),
+    ],
   });
+  const messages = [
+    user("original ask", 1, "active-run:user"),
+    {
+      ...assistant("already visible", 2),
+      openclawStreamFallback: {
+        itemId: "preamble-1",
+        runId: "active-run",
+        replacementText: "already visible",
+        source: "segment",
+      },
+    },
+    user("steer this run", 3, "steer-run:user", "active-run"),
+  ];
+  const next = materialize(messages, state);
+  expectTexts(
+    next,
+    "original ask",
+    "already visible",
+    "steer this run",
+    "distinct item",
+    "already visible",
+  );
+});
 
-  it("does not require transient keyed commentary to be present in history", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [{ text: "before tool", ts: 2, itemId: "preamble-1" }],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    const messages = [
-      { role: "user", content: "latest ask", timestamp: 1 },
-      { role: "assistant", content: [{ type: "text", text: "final answer" }], timestamp: 3 },
-    ];
-
-    expect(
-      historyReplacedVisibleStream(messages, state, {
-        ...visibleStreamOptions,
-        persistCommentary: false,
-      }),
-    ).toBe(true);
+it("does not prune keyed preambles by live tool index", () => {
+  const identity = toolIdentity("run-active", "call_1");
+  const state = idle({
+    chatStreamSegments: [
+      streamSegment("keyed preamble", 2, { itemId: "preamble-1" }),
+      { text: "before tool", ts: 3, toolCallId: "call_1" },
+    ],
+    chatToolMessages: [{ role: "toolResult", toolCallId: "call_1", content: "tool output" }],
+    toolStreamById: new Map([[identity, createToolStreamEntry("call_1")]]),
+    toolStreamOrder: [identity],
   });
+  prunePersistedTools(state, new Set([identity]));
+  expect(visibleParts(state, visibleStreamOptions)).toMatchObject([
+    { text: "keyed preamble", itemId: "preamble-1" },
+  ]);
+  expect(state).toMatchObject({ chatToolMessages: [], toolStreamOrder: [] });
+  expect(state.toolStreamById.size).toBe(0);
+});
 
-  it("keeps transient keyed commentary when history has no terminal assistant message", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [{ text: "before tool", ts: 2, itemId: "preamble-1" }],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    const messages = [{ role: "user", content: "latest ask", timestamp: 1 }];
-
-    expect(
-      historyReplacedVisibleStream(messages, state, {
-        ...visibleStreamOptions,
-        persistCommentary: false,
-      }),
-    ).toBe(false);
+it("only retires a cumulative pre-tool occurrence when its own tool reaches history", () => {
+  const runId = "active-run";
+  const first = toolIdentity(runId, "call-first");
+  const second = toolIdentity(runId, "call-second");
+  const state = idle({
+    chatRunId: runId,
+    chatStreamSegments: [
+      streamSegment("Before steer.", 1, { runId, toolCallId: "call-first" }),
+      streamSegment("Before steer. After steer.", 2, { runId, toolCallId: "call-second" }),
+    ],
+    toolStreamOrder: [first, second],
+    toolStreamById: new Map([
+      [first, createToolStreamEntry("call-first", runId)],
+      [second, createToolStreamEntry("call-second", runId)],
+    ]),
   });
+  const matchingProse = [assistant("Before steer.", 1)];
+  expect(reconcileHistory(matchingProse, state)).toBe(false);
+  prunePersistedTools(state, persistedToolIds(matchingProse, state));
+  expect(visibleParts(state, visibleStreamOptions).map((part) => part.text)).toEqual([
+    "Before steer.",
+    "After steer.",
+  ]);
+  const result = { role: "toolResult", runId, toolCallId: "call-first", content: "done" };
+  prunePersistedTools(state, persistedToolIds([result], state));
+  expect(visibleParts(state, visibleStreamOptions).map((part) => part.text)).toEqual([
+    "After steer.",
+  ]);
+  expect(
+    currentTail({ ...state, chatStream: "Before steer. After steer. Continued." }, () => false),
+  ).toBe("Continued.");
+});
 
-  it("replaces materialized tool stream segments with matching terminal messages", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [{ text: "before tool", ts: 2, toolCallId: "call_1" }],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; toolCallId: string }>;
+it.each([true, false])(
+  "reconciles colliding call IDs only with run ownership (scoped=%s)",
+  (scoped) => {
+    const { state, toolCallId, foregroundIdentity, backgroundIdentity, foregroundMessage } =
+      createConcurrentToolStreamState();
+    const result = {
+      role: "toolResult",
+      toolCallId,
+      content: scoped ? "background complete" : "unscoped output",
+      ...(scoped ? { runId: "run-background" } : {}),
     };
-    const messages = [{ role: "user", content: "latest ask", timestamp: 1 }];
+    const persisted = persistedToolIds([user("latest ask", 1), result], state);
+    expect(persisted).toEqual(new Set(scoped ? [backgroundIdentity] : []));
+    prunePersistedTools(state, persisted);
+    expect(state.toolStreamOrder).toEqual(
+      scoped ? [foregroundIdentity] : [foregroundIdentity, backgroundIdentity],
+    );
+    expect(state.toolStreamById.has(foregroundIdentity)).toBe(true);
+    expect(state.toolStreamById.has(backgroundIdentity)).toBe(!scoped);
+    expect(state.toolStreamById.size).toBe(scoped ? 1 : 2);
+    if (scoped) {
+      expect(state.chatToolMessages).toEqual([foregroundMessage]);
+      expect(visibleParts(state, { ...visibleStreamOptions, includeCurrent: false })).toMatchObject(
+        [{ text: "before foreground", runId: "run-foreground", toolCallId }],
+      );
+    } else {
+      expect(state.chatToolMessages).toHaveLength(2);
+      expect(state.chatStreamSegments).toHaveLength(2);
+    }
+  },
+);
 
-    const materialized = materializeVisibleStreamState(messages, state, visibleStreamOptions);
-    const next = appendTerminalAssistantMessage(materialized, {
-      role: "assistant",
-      content: [{ type: "text", text: "before tool\nfinal answer" }],
-      timestamp: 3,
-    });
-
-    expect(next.map(messageText)).toEqual(["latest ask", "before tool\nfinal answer"]);
+it("reconciles a whitespace call ID through its serialized live identity", () => {
+  const toolCallId = " ";
+  const runId = "run-live";
+  const identity = toolIdentity(runId, toolCallId);
+  const state = idle({
+    toolStreamById: new Map([[identity, createToolStreamEntry(toolCallId, runId)]]),
+    toolStreamOrder: [identity],
   });
+  expect(
+    persistedToolIds([{ role: "toolResult", runId, toolCallId: '["run-live"," "]' }], state),
+  ).toEqual(new Set([identity]));
+});
 
-  it("omits keyed commentary parts when persistCommentary is false (transient mode)", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [
-        { text: "first preamble", ts: 2, itemId: "preamble-1" },
-        { text: "second preamble", ts: 3, itemId: "preamble-2" },
-      ],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    const messages = [
-      { role: "user", content: "latest ask", timestamp: 1 },
-      { role: "assistant", content: [{ type: "text", text: "final reply" }], timestamp: 4 },
-    ];
+it("prunes persisted tool messages across current tool id shapes", () => {
+  const toolStreamById = new Map(
+    ["call_1", "call_2", "call_3", "call_4"].map((id) => [
+      toolIdentity("run-active", id),
+      createToolStreamEntry(id),
+    ]),
+  );
+  const identities = [...toolStreamById.keys()];
+  const messages = [
+    { role: "toolResult", toolCallId: "call_1", toolName: "shell" },
+    { role: "tool", tool_call_id: "call_2", tool_name: "shell" },
+    { role: "assistant", content: [{ type: "toolcall", id: "call_3" }] },
+    { role: "assistant", content: [{ type: "tool_result", tool_use_id: "call_4" }] },
+    { role: "assistant", content: "hello" },
+    { role: "user", content: "hello" },
+  ];
+  const state = idle({
+    chatToolMessages: messages,
+    toolStreamById,
+    toolStreamOrder: identities,
+  });
+  prunePersistedTools(state, new Set(identities));
+  expect(state.chatToolMessages).toEqual([
+    { role: "assistant", content: "hello" },
+    { role: "user", content: "hello" },
+  ]);
+  expect(state.toolStreamById.size).toBe(0);
+  expect(state.toolStreamOrder).toEqual([]);
+});
 
-    const next = materializeVisibleStreamState(messages, state, {
+it("keeps an interrupted run fallback outside a later terminal run", () => {
+  const userA = user("Run A", 1, "run-a:user");
+  const fallbackA = materialize(
+    [userA],
+    idle({ chatRunId: "run-a", chatStream: "Interrupted A", chatStreamStartedAt: 2 }),
+  )[1];
+  const userB = user("Run B", 3, "run-b:user");
+  const terminalB = rememberLiveTerminalRun(assistant("Finished B", 4), "run-b");
+  const next = appendTerminal([userA, fallbackA, userB], terminalB);
+  expectTexts(next, "Run A", "Interrupted A", "Run B", "Finished B");
+});
+
+it("reconciles a stream segment only inside its persisted ordinary-user interval", () => {
+  const state = idle({
+    chatStream: "Before steer. After steer.",
+    chatStreamStartedAt: 4,
+    chatStreamSegments: [streamSegment("Before steer.", 3, { runId: "active-run" })],
+  });
+  const messages = [
+    user("Original prompt", 2, "active-run:user"),
+    nativeMessage("assistant", "Before steer.", 100, { idempotencyKey: "active-run" }),
+    user("Steer prompt", 1, "steer-run:user"),
+  ];
+  expect(reconcileHistory(messages, state)).toBe(false);
+  expectTexts(
+    materialize(messages, state, { includeCurrent: false }),
+    "Original prompt",
+    "Before steer.",
+    "Steer prompt",
+  );
+});
+
+it("does not treat matching terminal text as a keyed preamble replacement", () => {
+  const state = idle({
+    chatStreamSegments: [streamSegment("before tool", 2, { itemId: "preamble-1" })],
+  });
+  const terminalMessage = assistant("before tool\nfinal answer", 3);
+  const messages = [user("latest ask", 1), terminalMessage];
+  expect(reconcileHistory(messages, state)).toBe(false);
+  const materialized = materialize(messages.slice(0, 1), state, {
+    replacementMessages: [terminalMessage],
+    includeCurrent: false,
+  });
+  expectTexts(materialized, "latest ask", "before tool");
+  expectTexts(
+    appendTerminal(materialized, terminalMessage),
+    "latest ask",
+    "before tool",
+    "before tool\nfinal answer",
+  );
+});
+
+it("does not require transient keyed commentary to be present in history", () => {
+  const state = idle({
+    chatStreamSegments: [streamSegment("before tool", 2, { itemId: "preamble-1" })],
+  });
+  const messages = [user("latest ask", 1), assistant("final answer", 3)];
+  expect(
+    reconcileHistory(messages, state, {
       ...visibleStreamOptions,
       persistCommentary: false,
-    });
+    }),
+  ).toBe(true);
+});
 
-    expect(next.map(messageText)).toEqual(["latest ask", "final reply"]);
+it("still materializes the current stream tail when persistCommentary is false", () => {
+  const state = idle({
+    chatStream: "draft answer",
+    chatStreamStartedAt: 3,
+    chatStreamSegments: [streamSegment("transient preamble", 2, { itemId: "preamble-1" })],
   });
+  const messages = [user("latest ask", 1)];
+  const next = materialize(messages, state, { persistCommentary: false });
+  expectTexts(next, "latest ask", "draft answer");
+});
 
-  it("still materializes the current stream tail when persistCommentary is false", () => {
-    const state = {
-      chatStream: "draft answer",
-      chatStreamStartedAt: 3,
-      chatStreamSegments: [{ text: "transient preamble", ts: 2, itemId: "preamble-1" }],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    const messages = [{ role: "user", content: "latest ask", timestamp: 1 }];
-
-    const next = materializeVisibleStreamState(messages, state, {
-      ...visibleStreamOptions,
-      persistCommentary: false,
-    });
-
-    expect(next.map(messageText)).toEqual(["latest ask", "draft answer"]);
+it("sequentially consumes incremental tool fallbacks before one terminal", () => {
+  const state = idle({
+    chatRunId: "active-run",
+    chatStreamSegments: [
+      { text: "A", ts: 2, runId: "active-run", toolCallId: "call-a" },
+      { text: "A B", ts: 3, runId: "active-run", toolCallId: "call-b" },
+    ],
   });
-
-  it("materializes keyed commentary parts when persistCommentary is true (persist mode)", () => {
-    const state = {
-      chatStream: null,
-      chatStreamStartedAt: null,
-      chatStreamSegments: [{ text: "kept preamble", ts: 2, itemId: "preamble-1" }],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<{ text: string; ts: number; itemId: string }>;
-    };
-    const messages = [
-      { role: "user", content: "latest ask", timestamp: 1 },
-      { role: "assistant", content: [{ type: "text", text: "final reply" }], timestamp: 4 },
-    ];
-
-    const next = materializeVisibleStreamState(messages, state, {
-      ...visibleStreamOptions,
-      persistCommentary: true,
-    });
-
-    expect(next.map(messageText)).toEqual(["latest ask", "kept preamble", "final reply"]);
-  });
-
-  it("replaces current-stream fallbacks with matching terminal messages", () => {
-    const state = {
-      chatStream: "draft answer",
-      chatStreamStartedAt: 2,
-      chatStreamSegments: [],
-    } satisfies StreamReconciliationState & {
-      chatStreamSegments: Array<never>;
-    };
-    const messages = [{ role: "user", content: "latest ask", timestamp: 1 }];
-
-    const materialized = materializeVisibleStreamState(messages, state, visibleStreamOptions);
-    const next = appendTerminalAssistantMessage(materialized, {
-      role: "assistant",
-      content: [{ type: "text", text: "draft answer\nfinal answer" }],
-      timestamp: 3,
-    });
-
-    expect(next.map(messageText)).toEqual(["latest ask", "draft answer\nfinal answer"]);
-  });
+  const messages = [user("latest ask", 1, "active-run:user")];
+  const materialized = materialize(messages, state);
+  const terminal = rememberLiveTerminalRun(assistant("A B Final", 4), "active-run");
+  const next = appendTerminal(materialized, terminal);
+  expectTexts(next, "latest ask", "A B Final");
 });

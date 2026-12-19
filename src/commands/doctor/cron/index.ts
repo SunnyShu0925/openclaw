@@ -1,146 +1,198 @@
-// Doctor cron repair orchestration for legacy stores, run logs, payloads, and warnings.
-import { normalizeOptionalString } from "../../../../packages/normalization-core/src/string-coerce.js";
+import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { note } from "../../../../packages/terminal-core/src/note.js";
 import { formatCliCommand } from "../../../cli/command-format.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
-import {
-  loadCronQuarantineFile,
-  loadCronJobsStoreWithConfigJobs,
-  loadCronJobsStoreWithConfigJobsReadOnly,
-  resolveCronQuarantinePath,
-  resolveCronJobsStorePath,
-  saveCronQuarantineFile,
-  saveCronJobsStore,
-  saveCronJobsStoreWithMetadata,
-} from "../../../cron/store.js";
-import type { CronJob } from "../../../cron/types.js";
+import { isJobEnabled } from "../../../cron/service/jobs-scheduling.js";
+import { resolveCronJobsStorePath } from "../../../cron/store.js";
 import type { HealthFinding } from "../../../flows/health-checks.js";
+import { formatErrorMessage as errorMessage } from "../../../infra/errors.js";
+import { executeExistingOpenClawStateRead } from "../../../state/openclaw-state-db-readonly.js";
+import { resolveOpenClawStateSqlitePath } from "../../../state/openclaw-state-db.paths.js";
 import { shortenHomePath } from "../../../utils.js";
 import type { DoctorPrompter, DoctorOptions } from "../../doctor-prompter.js";
+import { countLabel as pluralize } from "../../doctor-state-integrity-format.js";
 import {
-  countStaleDreamingJobs,
-  migrateLegacyDreamingPayloadShape,
-} from "./dreaming-payload-migration.js";
-import { migrateLegacyNotifyFallback } from "./legacy-notify.js";
+  maybeRepairCronStoreSelection,
+  readCronStoreSelectionForDoctor,
+} from "./default-store-selection.js";
+import type { LegacyCronRepairState } from "./legacy-repair-plan.js";
 import {
-  legacyCronRunLogFilesExist,
-  migrateLegacyCronRunLogsToSqlite,
-} from "./legacy-run-log-migration.js";
-import {
-  archiveLegacyCronStoreForMigration,
-  assertLegacyCronMigrationSourceCurrent,
-  legacyCronStoreFilesExist,
-  loadLegacyCronStoreForMigration,
-  type LegacyCronMigrationSource,
-} from "./legacy-store-migration.js";
-import {
-  acquireLegacyCronMigrationReceipt,
-  hasLegacyCronMigrationReceipt,
-  hasLegacyCronMigrationReceiptReadOnly,
-  markLegacyCronMigrationSourceRemoved,
-} from "./migration-ledger.js";
+  applyLegacyCronStoreRepair,
+  loadLegacyCronRepairState,
+  readLegacyCronStorePath,
+} from "./legacy-repair.js";
 import {
   formatLegacyIssuePreview,
-  formatUnresolvedCommandPromptAdvisory,
-  formatUnresolvedShellPromptAdvisory,
-  mergeLegacyCronJobs,
-  mergeRuntimeEntryIntoConfigJob,
-  needsSqliteProjectionBackfill,
+  formatUnresolvedPromptAdvisory,
+  legacyCronAuthorityAdvisories,
 } from "./repair-plan.js";
+import { rethrowSqliteSchemaVersionError } from "./schema-safety.js";
 import { normalizeStoredCronJobs } from "./store-migration.js";
-import { noteCronModelOverrides } from "./warnings.js";
+import { noteCronDeliveryTargetAdvisory, noteCronModelOverrides } from "./warnings.js";
 
 export {
   collectLegacyWhatsAppCrontabHealthWarning,
   noteLegacyWhatsAppCrontabHealthCheck,
 } from "./warnings.js";
 
-function pluralize(count: number, noun: string) {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-
-function formatRunLogMigrationNote(importedFiles: number): string {
-  return importedFiles > 0
-    ? ` Imported ${pluralize(importedFiles, "legacy cron run log")} into SQLite.`
-    : "";
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-// Count jobs the store still marks in-flight (`state.runningAtMs` is a number).
-// The scheduler sets this while a run is active and clears it on completion, so a
-// leftover marker (gateway killed mid-run) makes `cron list` show the job as
-// `running` while nothing executes it. Startup marks exactly these runs interrupted
-// (`src/cron/service/ops.ts` `start`), so doctor only reports the count here.
-function countInFlightCronJobs(jobs: Array<Record<string, unknown>>): number {
-  return jobs.filter((job) => {
-    const state = job.state;
-    return (
-      typeof state === "object" &&
-      state !== null &&
-      typeof (state as { runningAtMs?: unknown }).runningAtMs === "number"
-    );
-  }).length;
-}
-
-// Fixed advisory threshold: three failures in a row is a clear chronic signal on
-// its own. It coincides with the scheduler's default transient-retry budget, but
-// `cron.retry.maxAttempts` is per-job configurable and doctor deliberately does
-// not mirror retry config or exhaustion semantics (`consecutiveErrors > maxAttempts`).
 const CHRONIC_FAILURE_MIN_CONSECUTIVE_ERRORS = 3;
 
-// Count enabled jobs stuck in repeated run failures. `state.consecutiveErrors`
-// resets to 0 on the next successful run and also increments for runs interrupted
-// by a gateway restart (startup marks in-flight runs failed, `src/cron/service/ops.ts`),
-// so a streak can mean task failures, interrupted runs, or a mix — the note says so.
-// Failure alerts are opt-in, so by default nothing else surfaces the streak.
-// Disabled jobs no longer re-fire (e.g. the scheduler disables exhausted
-// one-shot jobs with their error state retained), so they are excluded.
-function countChronicallyFailingCronJobs(jobs: Array<Record<string, unknown>>): number {
-  return jobs.filter((job) => {
-    // Missing `enabled` counts as enabled, matching `isJobEnabled`
-    // (`src/cron/service/jobs.ts`); only an explicit `false` is excluded.
-    if (job.enabled === false) {
-      return false;
-    }
+function inspectCronJobHealth(jobs: Array<Record<string, unknown>>) {
+  let inFlightCount = 0;
+  let chronicFailureCount = 0;
+  const autoDisabledJobs: Array<{
+    id: string;
+    name: string;
+    reason: "consecutive-failures" | "schedule-errors" | "account-unavailable";
+    consecutiveErrors: number;
+  }> = [];
+  for (const job of jobs) {
     const state = job.state;
     if (typeof state !== "object" || state === null) {
-      return false;
+      continue;
     }
-    const consecutiveErrors = (state as { consecutiveErrors?: unknown }).consecutiveErrors;
-    return (
-      typeof consecutiveErrors === "number" &&
-      consecutiveErrors >= CHRONIC_FAILURE_MIN_CONSECUTIVE_ERRORS
-    );
-  }).length;
+    if ("runningAtMs" in state && typeof state.runningAtMs === "number") {
+      inFlightCount += 1;
+    }
+    if (
+      job.enabled !== false &&
+      "consecutiveErrors" in state &&
+      typeof state.consecutiveErrors === "number" &&
+      state.consecutiveErrors >= CHRONIC_FAILURE_MIN_CONSECUTIVE_ERRORS
+    ) {
+      chronicFailureCount += 1;
+    }
+    if (job.enabled !== false || typeof job.id !== "string" || !isRecord(state)) {
+      continue;
+    }
+    const autoDisabled = state.autoDisabled;
+    if (
+      !isRecord(autoDisabled) ||
+      (autoDisabled.reason !== "consecutive-failures" &&
+        autoDisabled.reason !== "schedule-errors" &&
+        autoDisabled.reason !== "account-unavailable") ||
+      typeof autoDisabled.consecutiveErrors !== "number"
+    ) {
+      continue;
+    }
+    autoDisabledJobs.push({
+      id: job.id,
+      name: typeof job.name === "string" && job.name.trim() ? job.name.trim() : job.id,
+      reason: autoDisabled.reason,
+      consecutiveErrors: autoDisabled.consecutiveErrors,
+    });
+  }
+  return { inFlightCount, chronicFailureCount, autoDisabledJobs };
 }
 
-type LegacyCronRepairState = {
-  storePath: string;
-  quarantinePath: string;
-  legacyStoreDetected: boolean;
-  legacyRunLogDetected: boolean;
-  legacyMigrationSource?: LegacyCronMigrationSource;
-  legacyMigrationAlreadyImported: boolean;
-  legacyImportCount: number;
-  sqliteProjectionBackfillCount: number;
-  rawJobs: Array<Record<string, unknown>>;
-};
-
-export type LegacyCronRepairResult = {
-  changes: string[];
-  warnings: string[];
-};
-
 const LEGACY_CRON_STORE_CHECK_ID = "core/doctor/legacy-cron-store";
+
+function dockerStreamInventory(state: LegacyCronRepairState): HealthFinding[] {
+  const inventory = new Map<string, string>();
+  function inspect(
+    job: Record<string, unknown> | undefined,
+    status: string,
+    id: unknown = job?.id ?? job?.jobId,
+  ) {
+    if (!job || typeof id !== "string" || !isRecord(job.schedule) || inventory.has(id)) {
+      return;
+    }
+    const kind = job.schedule.kind;
+    if (
+      kind === "sandbox-stream" ||
+      (kind === "stream" && isRecord(job.streamSandbox) && job.streamSandbox.backendId === "docker")
+    ) {
+      inventory.set(id, status);
+    }
+  }
+  for (const job of state.loadedJobs) {
+    if (job.streamSandbox?.backendId === "docker") {
+      inventory.set(job.id, isJobEnabled(job) ? "is configured" : "is paused");
+    }
+  }
+  if (state.ownerRows.length > state.loadedJobs.length) {
+    for (const row of state.ownerRows) {
+      if (!inventory.has(row.job_id)) {
+        inspect(
+          safeParseJsonRecord(row.job_json) ?? undefined,
+          "has a definition the Gateway did not load",
+          row.job_id,
+        );
+      }
+    }
+  }
+  for (const { job, raw } of [
+    ...state.persistedQuarantine,
+    ...(state.legacyQuarantine?.jobs ?? []),
+  ]) {
+    inspect(
+      job,
+      "is quarantined",
+      isRecord(raw) && typeof raw.jobId === "string" ? raw.jobId : undefined,
+    );
+  }
+
+  const source = { checkId: LEGACY_CRON_STORE_CHECK_ID, path: resolveOpenClawStateSqlitePath() };
+  return Array.from(inventory, ([id, status]) => ({
+    ...source,
+    severity: "info",
+    requirement: "cron-sandbox-stream-inventory",
+    target: id,
+    message: `Docker stream ${JSON.stringify(id)} ${status}.`,
+  }));
+}
+
+async function dockerStreamCleanupFindings(selectedStoreKey?: string): Promise<HealthFinding[]> {
+  const source = {
+    checkId: LEGACY_CRON_STORE_CHECK_ID,
+    severity: "warning" as const,
+    path: resolveOpenClawStateSqlitePath(),
+  };
+  try {
+    const custody = await executeExistingOpenClawStateRead(
+      {},
+      { type: "sandboxPersistentExec.uncertainOwnerKeys", input: undefined },
+    );
+    const selectedPrefix = selectedStoreKey && `cron:${selectedStoreKey}:`;
+    const findings: HealthFinding[] = [];
+    for (const ownerKey of custody?.ownerKeys ?? []) {
+      if (!ownerKey.startsWith("cron:")) {
+        continue;
+      }
+      const target =
+        selectedPrefix && ownerKey.startsWith(selectedPrefix)
+          ? ownerKey.slice(selectedPrefix.length)
+          : ownerKey;
+      findings.push({
+        ...source,
+        requirement: "cron-sandbox-stream-cleanup",
+        target,
+        message: `The Gateway recorded unconfirmed container cleanup for Docker stream ${JSON.stringify(target)}.`,
+        fixHint:
+          "Check the Gateway logs for the cleanup error and inspect the stream container on the original Docker daemon. If cleanup is still blocked, keep the record and report the error.",
+      });
+    }
+    return findings;
+  } catch (err) {
+    rethrowSqliteSchemaVersionError(err);
+    return [
+      {
+        ...source,
+        requirement: "cron-sandbox-stream-cleanup-readable",
+        message: `Doctor could not read the Docker stream cleanup records. ${errorMessage(err)}`,
+        fixHint: `Check read access to the Gateway state database and rerun ${formatCliCommand("openclaw doctor --lint --only core/doctor/legacy-cron-store")}. If the read still fails, report the error.`,
+      },
+    ];
+  }
+}
 
 function legacyCronStoreFinding(params: {
   readonly message: string;
   readonly path: string;
   readonly requirement: string;
   readonly fixHint?: string;
+  readonly details?: HealthFinding["details"];
 }): HealthFinding {
   return {
     checkId: LEGACY_CRON_STORE_CHECK_ID,
@@ -148,210 +200,44 @@ function legacyCronStoreFinding(params: {
     message: params.message,
     path: params.path,
     requirement: params.requirement,
+    ...(params.details && { details: params.details }),
     fixHint:
       params.fixHint ??
       `Run ${formatCliCommand("openclaw doctor --fix")} to normalize legacy cron storage.`,
   };
 }
 
-async function loadLegacyCronRepairState(params: {
-  cfg: OpenClawConfig;
-  onlyIfLegacyDetected?: boolean;
-  readOnly?: boolean;
-}): Promise<LegacyCronRepairState | null> {
-  const storePath = resolveCronJobsStorePath(params.cfg.cron?.store);
-  const quarantinePath = resolveCronQuarantinePath(storePath);
-  const legacyStoreDetected = await legacyCronStoreFilesExist(storePath);
-  const legacyRunLogDetected = await legacyCronRunLogFilesExist(storePath);
-  if (params.onlyIfLegacyDetected && !legacyStoreDetected && !legacyRunLogDetected) {
-    return null;
-  }
-
-  const loaded = params.readOnly
-    ? await loadCronJobsStoreWithConfigJobsReadOnly(storePath)
-    : await loadCronJobsStoreWithConfigJobs(storePath);
-  const currentJobs =
-    loaded.configJobs.length > 0
-      ? loaded.configJobs.map((job, index) =>
-          mergeRuntimeEntryIntoConfigJob({
-            job,
-            runtimeEntry: loaded.configJobRuntimeEntries[index],
-          }),
-        )
-      : (loaded.store.jobs as unknown as Array<Record<string, unknown>>);
-  const sqliteProjectionBackfillCount =
-    loaded.configJobs.length > 0
-      ? currentJobs.filter((job, index) =>
-          needsSqliteProjectionBackfill({
-            configJob: job,
-            projectedJob: loaded.store.jobs[index],
-          }),
-        ).length
-      : 0;
-  let rawJobs = currentJobs;
-  let legacyImportCount = 0;
-  let legacyMigrationSource: LegacyCronMigrationSource | undefined;
-  let legacyMigrationAlreadyImported = false;
-  if (legacyStoreDetected) {
-    const loadedLegacy = await loadLegacyCronStoreForMigration(storePath);
-    legacyMigrationSource = loadedLegacy.migrationSource;
-    legacyMigrationAlreadyImported = legacyMigrationSource
-      ? params.readOnly
-        ? hasLegacyCronMigrationReceiptReadOnly(legacyMigrationSource)
-        : hasLegacyCronMigrationReceipt(legacyMigrationSource)
-      : false;
-    if (!legacyMigrationAlreadyImported) {
-      const merged = mergeLegacyCronJobs({
-        currentJobs: rawJobs,
-        legacyJobs: loadedLegacy.store.jobs as unknown as Array<Record<string, unknown>>,
-      });
-      rawJobs = merged.jobs;
-      legacyImportCount = merged.importedCount;
-    }
-  }
-
-  return {
-    storePath,
-    quarantinePath,
-    legacyStoreDetected,
-    legacyRunLogDetected,
-    legacyMigrationSource,
-    legacyMigrationAlreadyImported,
-    legacyImportCount,
-    sqliteProjectionBackfillCount,
-    rawJobs,
-  };
-}
-
-async function applyLegacyCronStoreRepair(params: {
-  cfg: OpenClawConfig;
-  state: LegacyCronRepairState;
-  normalized?: ReturnType<typeof normalizeStoredCronJobs>;
-}): Promise<LegacyCronRepairResult> {
-  const { state } = params;
-  const changes: string[] = [];
-  const warnings: string[] = [];
-  const normalized = params.normalized ?? normalizeStoredCronJobs(state.rawJobs);
-  const legacyWebhook = normalizeOptionalString(params.cfg.cron?.webhook);
-  const notifyMigration = migrateLegacyNotifyFallback({
-    jobs: state.rawJobs,
-    legacyWebhook,
-  });
-  const dreamingMigration = migrateLegacyDreamingPayloadShape(state.rawJobs);
-  warnings.push(...notifyMigration.warnings);
-
-  const storeChanged =
-    (state.legacyStoreDetected && !state.legacyMigrationAlreadyImported) ||
-    state.sqliteProjectionBackfillCount > 0 ||
-    normalized.mutated ||
-    notifyMigration.changed ||
-    dreamingMigration.changed;
-  const changed = state.legacyStoreDetected || state.legacyRunLogDetected || storeChanged;
-  if (!changed && warnings.length === 0) {
-    return { changes, warnings };
-  }
-
-  if (storeChanged) {
-    try {
-      if (normalized.removedJobs.length > 0) {
-        await saveCronQuarantineFile({
-          storePath: state.storePath,
-          nowMs: Date.now(),
-          entries: normalized.removedJobs.map((entry) => ({
-            sourceIndex: entry.sourceIndex,
-            reason: entry.reason,
-            job: entry.job,
-          })),
-        });
-      }
-      const store = {
-        version: 1,
-        jobs: state.rawJobs as unknown as CronJob[],
-      } as const;
-      const migrationSource = state.legacyMigrationSource;
-      if (migrationSource && !state.legacyMigrationAlreadyImported) {
-        await assertLegacyCronMigrationSourceCurrent(migrationSource);
-        await saveCronJobsStoreWithMetadata(state.storePath, store, (db) => {
-          return acquireLegacyCronMigrationReceipt(db, migrationSource);
-        });
-      } else {
-        await saveCronJobsStore(state.storePath, store);
-      }
-    } catch (err) {
-      return {
-        changes,
-        warnings: [
-          ...warnings,
-          `Failed writing migrated cron store at ${shortenHomePath(state.storePath)}: ${errorMessage(err)}`,
-        ],
-      };
-    }
-  }
-
-  let importedRunLogs = 0;
-  if (state.legacyRunLogDetected) {
-    try {
-      importedRunLogs = (await migrateLegacyCronRunLogsToSqlite(state.storePath)).importedFiles;
-    } catch (err) {
-      warnings.push(
-        `Failed importing legacy cron run logs at ${shortenHomePath(state.storePath)}: ${errorMessage(err)}`,
-      );
-    }
-  }
-
-  if (state.legacyStoreDetected) {
-    const archiveResult = await archiveLegacyCronStoreForMigration(
-      state.storePath,
-      state.legacyMigrationSource,
-    );
-    if (archiveResult.ok) {
-      if (state.legacyMigrationSource) {
-        try {
-          markLegacyCronMigrationSourceRemoved(state.legacyMigrationSource);
-        } catch (err) {
-          warnings.push(
-            `Cron store was archived, but its migration receipt could not be finalized: ${errorMessage(err)}`,
-          );
-        }
-      }
-      changes.push(
-        `Cron store migrated to SQLite at ${shortenHomePath(state.storePath)}.${formatRunLogMigrationNote(importedRunLogs)}`,
-      );
-    } else {
-      // SQLite already holds the migrated jobs, but the legacy file could not be
-      // archived (e.g. EXDEV copy+unlink failed), so report it honestly instead of
-      // claiming a finished migration; doctor re-detects the leftover and retries.
-      for (const failure of archiveResult.failures) {
-        warnings.push(
-          `Migrated cron jobs to SQLite but could not archive the legacy cron file at ${shortenHomePath(failure.path)}: ${failure.reason}. Remove it manually or rerun ${formatCliCommand("openclaw doctor --fix")} to retry.`,
-        );
-      }
-    }
-  } else if (state.legacyRunLogDetected && importedRunLogs > 0) {
-    changes.push(
-      `Cron run logs migrated to SQLite at ${shortenHomePath(state.storePath)}.${formatRunLogMigrationNote(importedRunLogs)}`,
-    );
-  } else if (storeChanged) {
-    changes.push(`Cron store normalized at ${shortenHomePath(state.storePath)}.`);
-  }
-  if (dreamingMigration.rewrittenCount > 0) {
-    changes.push(
-      `Rewrote ${pluralize(dreamingMigration.rewrittenCount, "managed dreaming job")} to run as an isolated agent turn so dreaming no longer requires heartbeat.`,
-    );
-  }
-
-  return { changes, warnings };
-}
-
 export async function collectLegacyCronStoreHealthFindings(params: {
   cfg: OpenClawConfig;
 }): Promise<readonly HealthFinding[]> {
   let state: LegacyCronRepairState | null;
+  let cleanup: HealthFinding[] = [];
   try {
+    const selection = await readCronStoreSelectionForDoctor(params.cfg);
+    cleanup = await dockerStreamCleanupFindings(
+      selection.status === "ready" ? selection.storeKey : undefined,
+    );
+    if (selection.status === "unresolved") {
+      return [
+        ...cleanup,
+        legacyCronStoreFinding({
+          message: selection.message,
+          path: selection.storePath,
+          requirement: "cron-default-partition-selected",
+          fixHint:
+            "Run openclaw doctor --fix in an interactive terminal and complete Select the default cron partition. --yes does not choose a partition.",
+        }),
+      ];
+    }
     state = await loadLegacyCronRepairState({ cfg: params.cfg, readOnly: true });
+    if (!state) {
+      return cleanup;
+    }
   } catch (err) {
-    const storePath = resolveCronJobsStorePath(params.cfg.cron?.store);
+    rethrowSqliteSchemaVersionError(err);
+    const storePath = resolveCronJobsStorePath(readLegacyCronStorePath(params.cfg));
     return [
+      ...cleanup,
       legacyCronStoreFinding({
         message: `Unable to read cron job store at ${shortenHomePath(storePath)}.`,
         path: storePath,
@@ -364,63 +250,30 @@ export async function collectLegacyCronStoreHealthFindings(params: {
       }),
     ];
   }
-  if (!state) {
-    return [];
+  const findings = [...dockerStreamInventory(state), ...cleanup];
+  const { legacyQuarantine, rawJobs } = state;
+  const sqliteStorePath = resolveOpenClawStateSqlitePath();
+  const recordFinding = (
+    finding: Omit<Parameters<typeof legacyCronStoreFinding>[0], "path">,
+    path = sqliteStorePath,
+  ) => findings.push(legacyCronStoreFinding({ ...finding, path }));
+
+  if (state.persistedQuarantine.length > 0) {
+    recordFinding({
+      message: `${pluralize(state.persistedQuarantine.length, "quarantined cron job row")} found in SQLite at ${shortenHomePath(sqliteStorePath)}.`,
+      requirement: "quarantined-cron-rows",
+      fixHint:
+        "Review or repair quarantined rows before restoring any job to the active cron store.",
+    });
   }
 
-  const findings: HealthFinding[] = [];
-  const {
-    storePath,
-    quarantinePath,
-    legacyStoreDetected,
-    legacyRunLogDetected,
-    legacyImportCount,
-    sqliteProjectionBackfillCount,
-    rawJobs,
-  } = state;
-
-  try {
-    const quarantine = await loadCronQuarantineFile(quarantinePath);
-    if (quarantine.jobs.length > 0) {
-      findings.push(
-        legacyCronStoreFinding({
-          message: `${pluralize(quarantine.jobs.length, "quarantined cron job row")} found at ${shortenHomePath(quarantinePath)}.`,
-          path: quarantinePath,
-          requirement: "quarantined-cron-rows",
-          fixHint: `Review or repair the quarantined rows manually before copying any job back into ${shortenHomePath(storePath)}.`,
-        }),
-      );
-    }
-  } catch (err) {
-    findings.push(
-      legacyCronStoreFinding({
-        message: `Unable to read quarantined cron rows at ${shortenHomePath(quarantinePath)}.`,
-        path: quarantinePath,
-        requirement: "cron-quarantine-readable",
-        fixHint: `Fix the quarantine file's permissions or contents. Details: ${errorMessage(err)}`,
-      }),
-    );
-  }
-
-  if (legacyStoreDetected) {
-    findings.push(
-      legacyCronStoreFinding({
-        message:
-          legacyImportCount > 0
-            ? `${pluralize(legacyImportCount, "legacy JSON cron job")} will be imported into SQLite.`
-            : `Legacy JSON cron store was found at ${shortenHomePath(storePath)}.`,
-        path: storePath,
-        requirement: "legacy-cron-store",
-      }),
-    );
-  }
-  if (legacyRunLogDetected) {
-    findings.push(
-      legacyCronStoreFinding({
-        message: `Legacy JSON cron run logs will be imported into SQLite for ${shortenHomePath(storePath)}.`,
-        path: storePath,
-        requirement: "legacy-cron-run-logs",
-      }),
+  if (legacyQuarantine) {
+    recordFinding(
+      {
+        message: `Legacy JSON cron quarantine will be imported into SQLite from ${shortenHomePath(legacyQuarantine.path)}.`,
+        requirement: "legacy-cron-quarantine",
+      },
+      legacyQuarantine.path,
     );
   }
 
@@ -430,95 +283,74 @@ export async function collectLegacyCronStoreHealthFindings(params: {
 
   const normalized = normalizeStoredCronJobs(rawJobs);
   for (const line of formatLegacyIssuePreview(normalized.issues)) {
-    findings.push(
-      legacyCronStoreFinding({
-        message: line.replace(/^- /u, ""),
-        path: storePath,
-        requirement: "legacy-cron-store-shape",
-      }),
-    );
+    recordFinding({
+      message: line.replace(/^- /u, ""),
+      requirement: "legacy-cron-store-shape",
+    });
   }
-
-  if (sqliteProjectionBackfillCount > 0) {
-    findings.push(
-      legacyCronStoreFinding({
-        message: `${pluralize(sqliteProjectionBackfillCount, "SQLite cron row")} will be backfilled from stored config JSON into split columns.`,
-        path: storePath,
-        requirement: "sqlite-projection-backfill",
-      }),
-    );
+  for (const job of normalized.unsupportedDeliveryModeJobs) {
+    recordFinding({
+      message: `Cron job ${job} has an unsupported delivery mode; Doctor left it unchanged.`,
+      requirement: "cron-delivery-mode-valid",
+      fixHint: 'Review its intended delivery and set mode to "none", "announce", or "webhook".',
+    });
+  }
+  for (const job of normalized.legacyTriggerScriptJobs) {
+    recordFinding({
+      message: `Legacy cron trigger script for ${job} can be migrated to direct tool calls.`,
+      requirement: "legacy-cron-trigger-script",
+    });
+  }
+  for (const job of normalized.unsupportedLegacyTriggerScriptJobs) {
+    recordFinding({
+      message: `Legacy cron trigger script for ${job} cannot be safely migrated automatically.`,
+      requirement: "unsupported-legacy-cron-trigger-script",
+      fixHint:
+        "Inspect the automation and update its trigger script manually to use direct tool calls.",
+    });
+  }
+  for (const finding of legacyCronAuthorityAdvisories(normalized)) {
+    recordFinding(finding);
   }
 
   const notifyCount = rawJobs.filter((job) => job.notify === true).length;
   if (notifyCount > 0) {
-    findings.push(
-      legacyCronStoreFinding({
-        message: `${pluralize(notifyCount, "job")} still uses legacy notify webhook fallback.`,
-        path: storePath,
-        requirement: "legacy-notify-fallback",
-      }),
-    );
-  }
-
-  const dreamingStaleCount = countStaleDreamingJobs(rawJobs);
-  if (dreamingStaleCount > 0) {
-    findings.push(
-      legacyCronStoreFinding({
-        message: `${pluralize(dreamingStaleCount, "managed dreaming job")} still has the legacy heartbeat-coupled shape.`,
-        path: storePath,
-        requirement: "legacy-dreaming-payload",
-      }),
-    );
+    recordFinding({
+      message: `${pluralize(notifyCount, "job")} still uses legacy notify webhook fallback.`,
+      requirement: "legacy-notify-fallback",
+    });
   }
 
   return findings;
 }
 
-export async function repairLegacyCronStoreWithoutPrompt(params: {
-  cfg: OpenClawConfig;
-}): Promise<LegacyCronRepairResult> {
-  const storePath = resolveCronJobsStorePath(normalizeOptionalString(params.cfg.cron?.store));
-  let state: LegacyCronRepairState | null;
-  try {
-    state = await loadLegacyCronRepairState({
-      cfg: params.cfg,
-      onlyIfLegacyDetected: true,
-    });
-  } catch (err) {
-    return {
-      changes: [],
-      warnings: [
-        `Failed reading legacy cron storage at ${shortenHomePath(storePath)}: ${errorMessage(err)}`,
-      ],
-    };
-  }
-  if (!state) {
-    return { changes: [], warnings: [] };
-  }
-  return await applyLegacyCronStoreRepair({ cfg: params.cfg, state });
-}
-
-function noteLegacyCronRepairResult(result: LegacyCronRepairResult): void {
-  if (result.changes.length > 0) {
-    note(result.changes.join("\n"), "Doctor changes");
-  }
-  if (result.warnings.length > 0) {
-    note(result.warnings.join("\n"), "Doctor warnings");
-  }
-}
-
-/** Inspect cron storage and optionally repair legacy JSON/SQLite/payload shapes. */
 export async function maybeRepairLegacyCronStore(params: {
   cfg: OpenClawConfig;
   options: DoctorOptions;
-  prompter: Pick<DoctorPrompter, "confirm">;
+  prompter: Pick<DoctorPrompter, "confirm"> & Partial<Pick<DoctorPrompter, "selectRuntimeRepair">>;
 }) {
   let state: LegacyCronRepairState | null;
   try {
+    const selection = await readCronStoreSelectionForDoctor(params.cfg);
+    for (const { message, fixHint } of await dockerStreamCleanupFindings(
+      selection.status === "ready" ? selection.storeKey : undefined,
+    )) {
+      note(fixHint ? `${message}\n- ${fixHint}` : message, "Cron warnings");
+    }
+    if (!(await maybeRepairCronStoreSelection({ ...params, selection }))) {
+      return;
+    }
     state = await loadLegacyCronRepairState({ cfg: params.cfg });
+    if (!state) {
+      return;
+    }
+    for (const { message } of dockerStreamInventory(state)) {
+      note(message, "Cron");
+    }
   } catch (err) {
+    rethrowSqliteSchemaVersionError(err);
     const reason = err instanceof Error ? err.message : String(err);
-    const storePath = resolveCronJobsStorePath(params.cfg.cron?.store);
+    const storePath = resolveCronJobsStorePath(readLegacyCronStorePath(params.cfg));
     note(
       [
         `Unable to read cron job store at ${shortenHomePath(storePath)}.`,
@@ -529,146 +361,157 @@ export async function maybeRepairLegacyCronStore(params: {
     );
     return;
   }
-  if (!state) {
-    return;
-  }
-  const {
-    storePath,
-    quarantinePath,
-    legacyStoreDetected,
-    legacyRunLogDetected,
-    legacyImportCount,
-    sqliteProjectionBackfillCount,
-    rawJobs,
-  } = state;
-  try {
-    const quarantine = await loadCronQuarantineFile(quarantinePath);
-    if (quarantine.jobs.length > 0) {
-      note(
-        [
-          `Quarantined cron job rows found at ${shortenHomePath(quarantinePath)}.`,
-          `- ${pluralize(quarantine.jobs.length, "row")} was removed from the active cron store after runtime validation failed.`,
-          `- Review or repair the quarantined rows manually before copying any job back into ${shortenHomePath(storePath)}.`,
-        ].join("\n"),
-        "Cron",
-      );
+  const { storePath, legacyQuarantine, invalidConfigRows, persistedQuarantine, rawJobs } = state;
+  const repair = async (normalized?: ReturnType<typeof normalizeStoredCronJobs>) => {
+    if (
+      await params.prompter.confirm({ message: "Repair legacy cron jobs now?", initialValue: true })
+    ) {
+      const result = await applyLegacyCronStoreRepair({
+        cfg: params.cfg,
+        state,
+        ...(normalized ? { normalized } : {}),
+        recoverQuarantinedScheduleJobs: true,
+      });
+      if (result.changes.length > 0) {
+        note(result.changes.join("\n"), "Doctor changes");
+      }
+      if (result.warnings.length > 0) {
+        note(result.warnings.join("\n"), "Doctor warnings");
+      }
     }
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
+  };
+  const revalidatableQuarantineCount = persistedQuarantine.filter(
+    (entry) => entry.reason === "invalid-schedule" && entry.job,
+  ).length;
+  const sqliteStorePath = resolveOpenClawStateSqlitePath();
+  if (persistedQuarantine.length > 0) {
     note(
       [
-        `Unable to read quarantined cron rows at ${shortenHomePath(quarantinePath)}.`,
-        `- ${reason}`,
+        `Quarantined cron job rows found in SQLite at ${shortenHomePath(sqliteStorePath)}.`,
+        `- ${pluralize(persistedQuarantine.length, "row")} was removed from the active cron store after runtime validation failed.`,
+        "- Review or repair quarantined rows before restoring any job to the active cron store.",
       ].join("\n"),
       "Cron",
     );
   }
+  const storagePreviewLines: string[] = [];
+  if (legacyQuarantine) {
+    storagePreviewLines.push("- legacy JSON cron quarantine will be imported into SQLite");
+  }
+  if (invalidConfigRows.length > 0) {
+    storagePreviewLines.push(
+      `- ${pluralize(invalidConfigRows.length, "malformed cron row")} will be quarantined in SQLite`,
+    );
+  }
+  if (revalidatableQuarantineCount > 0) {
+    storagePreviewLines.push(
+      `- ${pluralize(revalidatableQuarantineCount, "quarantined automation")} will be revalidated and restored only if current validation passes`,
+    );
+  }
   if (rawJobs.length === 0) {
-    if (!legacyStoreDetected && !legacyRunLogDetected) {
+    if (!legacyQuarantine && invalidConfigRows.length === 0 && revalidatableQuarantineCount === 0) {
       return;
     }
-    const previewLines: string[] = [];
-    if (legacyStoreDetected) {
-      previewLines.push("- legacy JSON cron store will be archived after SQLite migration");
-    }
-    if (legacyRunLogDetected) {
-      previewLines.push("- legacy JSON cron run logs will be imported into SQLite");
-    }
+    const noteHeading = legacyQuarantine
+      ? `Legacy cron storage detected at ${shortenHomePath(storePath)}.`
+      : `Cron store issues detected at ${shortenHomePath(sqliteStorePath)}.`;
     note(
       [
-        `Legacy cron storage detected at ${shortenHomePath(storePath)}.`,
-        ...previewLines,
+        noteHeading,
+        ...storagePreviewLines,
         `Repair with ${formatCliCommand("openclaw doctor --fix")} to finish the migration.`,
       ].join("\n"),
       "Cron",
     );
-    const shouldRepair = await params.prompter.confirm({
-      message: "Repair legacy cron jobs now?",
-      initialValue: true,
-    });
-    if (!shouldRepair) {
-      return;
-    }
-    noteLegacyCronRepairResult(await applyLegacyCronStoreRepair({ cfg: params.cfg, state }));
+    await repair();
     return;
   }
-  noteCronModelOverrides({ cfg: params.cfg, jobs: rawJobs, storePath });
+  noteCronModelOverrides({ cfg: params.cfg, jobs: rawJobs });
+  await noteCronDeliveryTargetAdvisory({ cfg: params.cfg, jobs: rawJobs });
 
-  const inFlightCount = countInFlightCronJobs(rawJobs);
+  const { inFlightCount, chronicFailureCount, autoDisabledJobs } = inspectCronJobHealth(rawJobs);
   if (inFlightCount > 0) {
     const subject = inFlightCount === 1 ? "it" : "them";
     note(
       [
-        `${pluralize(inFlightCount, "cron job")} ${inFlightCount === 1 ? "is" : "are"} still marked in-flight (\`state.runningAtMs\` is set), so ${formatCliCommand("openclaw cron list")} shows ${subject} as \`running\`.`,
+        `${pluralize(inFlightCount, "automation")} ${inFlightCount === 1 ? "is" : "are"} still marked in-flight (\`state.runningAtMs\` is set).`,
         `- If no gateway is currently executing ${subject}, the marker is left over from an interrupted run; the gateway marks such runs interrupted the next time it starts.`,
-        `- Review with ${formatCliCommand("openclaw cron list")} or ${formatCliCommand("openclaw cron show <id>")}.`,
+        `- Review with ${formatCliCommand("openclaw automations list --all")} or ${formatCliCommand("openclaw automations show <id>")}.`,
       ].join("\n"),
       "Cron",
     );
   }
 
-  const chronicFailureCount = countChronicallyFailingCronJobs(rawJobs);
   if (chronicFailureCount > 0) {
     note(
       [
-        `${pluralize(chronicFailureCount, "cron job")} ${chronicFailureCount === 1 ? "has" : "have"} failed ${CHRONIC_FAILURE_MIN_CONSECUTIVE_ERRORS}+ runs in a row (\`state.consecutiveErrors\`), so the scheduler only re-fires ${chronicFailureCount === 1 ? "it" : "them"} on error backoff.`,
+        `${pluralize(chronicFailureCount, "automation")} ${chronicFailureCount === 1 ? "has" : "have"} failed ${CHRONIC_FAILURE_MIN_CONSECUTIVE_ERRORS}+ runs in a row (\`state.consecutiveErrors\`), so the scheduler only re-fires ${chronicFailureCount === 1 ? "it" : "them"} on error backoff.`,
         `- The count resets on the next successful run and also counts runs interrupted by a gateway restart, so a lasting streak means repeated task failures, repeatedly interrupted runs, or a mix. Failure alerts are opt-in, so this may be the only notice.`,
-        `- Review with ${formatCliCommand("openclaw cron list")} or ${formatCliCommand("openclaw cron show <id>")}.`,
+        `- Review with ${formatCliCommand("openclaw automations list")} or ${formatCliCommand("openclaw automations show <id>")}.`,
+      ].join("\n"),
+      "Cron",
+    );
+  }
+
+  if (autoDisabledJobs.length > 0) {
+    note(
+      [
+        `${pluralize(autoDisabledJobs.length, "automation")} ${autoDisabledJobs.length === 1 ? "is" : "are"} auto-disabled after repeated failures.`,
+        ...autoDisabledJobs.map(
+          (job) =>
+            `- ${job.name} (${job.id}): recorded reason \`${job.reason}\` after ${job.consecutiveErrors} consecutive errors. Fix the cause, then re-enable with ${formatCliCommand(`openclaw automations enable ${job.id}`)}.`,
+        ),
       ].join("\n"),
       "Cron",
     );
   }
 
   const normalized = normalizeStoredCronJobs(rawJobs);
-  const notifyCount = rawJobs.filter((job) => job.notify === true).length;
-  const dreamingStaleCount = countStaleDreamingJobs(rawJobs);
-  // Unresolved agentTurn command prompts are not auto-fixable; keep them out of the
-  // --fix preview so the repair note does not promise a fix that never lands (#94655).
-  const commandPromptAdvisory = formatUnresolvedCommandPromptAdvisory(
-    normalized.unresolvedAgentTurnCommandPromptJobs,
-  );
-  if (commandPromptAdvisory) {
-    note(commandPromptAdvisory, "Cron");
+  if (normalized.unsupportedDeliveryModeJobs.length > 0) {
+    note(
+      `Unsupported cron delivery modes were left unchanged: ${normalized.unsupportedDeliveryModeJobs.join(", ")}. Review their intended delivery and set mode to "none", "announce", or "webhook".`,
+      "Cron",
+    );
   }
-  const shellPromptAdvisory = formatUnresolvedShellPromptAdvisory(
-    normalized.unresolvedAgentTurnShellToolPromptJobs,
-  );
-  if (shellPromptAdvisory) {
-    note(shellPromptAdvisory, "Cron");
+  if (normalized.unsupportedLegacyTriggerScriptJobs.length > 0) {
+    note(
+      [
+        "Legacy cron trigger scripts cannot be safely migrated automatically:",
+        ...normalized.unsupportedLegacyTriggerScriptJobs.map((job) => `- ${job}`),
+        "Inspect each automation and update its trigger script manually to use direct tool calls.",
+      ].join("\n"),
+      "Cron",
+    );
+  }
+  const notifyCount = rawJobs.filter((job) => job.notify === true).length;
+  for (const advisory of [
+    formatUnresolvedPromptAdvisory(normalized.unresolvedAgentTurnCommandPromptJobs, "command"),
+    formatUnresolvedPromptAdvisory(normalized.unresolvedAgentTurnShellToolPromptJobs, "shell"),
+    ...legacyCronAuthorityAdvisories(normalized).map(
+      ({ message, fixHint }) => `${message}\n- ${fixHint}`,
+    ),
+  ]) {
+    if (advisory) {
+      note(advisory, "Cron");
+    }
   }
   const previewLines = formatLegacyIssuePreview(normalized.issues);
-  if (legacyStoreDetected) {
-    previewLines.unshift(
-      legacyImportCount > 0
-        ? `- ${pluralize(legacyImportCount, "legacy JSON cron job")} will be imported into SQLite`
-        : "- legacy JSON cron store will be archived after SQLite migration",
-    );
-  }
-  if (legacyRunLogDetected) {
-    previewLines.push("- legacy JSON cron run logs will be imported into SQLite");
-  }
-  if (sqliteProjectionBackfillCount > 0) {
+  if (normalized.legacyTriggerScriptJobs.length > 0) {
     previewLines.push(
-      `- ${pluralize(sqliteProjectionBackfillCount, "SQLite cron row")} will be backfilled from stored config JSON into split columns`,
+      `- ${pluralize(normalized.legacyTriggerScriptJobs.length, "legacy cron trigger script")} will be migrated to direct tool calls: ${normalized.legacyTriggerScriptJobs.join(", ")}`,
     );
   }
+  previewLines.push(...storagePreviewLines);
   if (notifyCount > 0) {
     previewLines.push(
       `- ${pluralize(notifyCount, "job")} still uses legacy \`notify: true\` webhook fallback`,
     );
   }
-  if (dreamingStaleCount > 0) {
-    previewLines.push(
-      `- ${pluralize(dreamingStaleCount, "managed dreaming job")} still has the legacy heartbeat-coupled shape`,
-    );
-  }
-  if (previewLines.length === 0 && !legacyStoreDetected) {
+  if (previewLines.length === 0) {
     return;
   }
 
-  const noteHeading = legacyStoreDetected
-    ? `Legacy cron job storage detected at ${shortenHomePath(storePath)}.`
-    : `Cron store issues detected at ${shortenHomePath(storePath)}.`;
+  const noteHeading = `Cron store issues detected at ${shortenHomePath(resolveOpenClawStateSqlitePath())}.`;
 
   note(
     [
@@ -679,15 +522,5 @@ export async function maybeRepairLegacyCronStore(params: {
     "Cron",
   );
 
-  const shouldRepair = await params.prompter.confirm({
-    message: "Repair legacy cron jobs now?",
-    initialValue: true,
-  });
-  if (!shouldRepair) {
-    return;
-  }
-
-  noteLegacyCronRepairResult(
-    await applyLegacyCronStoreRepair({ cfg: params.cfg, state, normalized }),
-  );
+  await repair(normalized);
 }

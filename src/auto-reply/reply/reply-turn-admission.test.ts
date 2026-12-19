@@ -1,950 +1,363 @@
-// Tests reply turn admission decisions for active, queued, and aborted runs.
-import fs from "node:fs";
-import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import { setImmediate } from "node:timers/promises";
+import { afterEach, assert, expect, it, vi } from "vitest";
+import { createDeferred, withinTest } from "../../../test/helpers/promise.js";
+import { createAgentRunRestartAbortError } from "../../agents/run-termination.js";
+import { compareSessionProviderReview } from "../../config/sessions/provider-review-store.js";
 import {
-  interruptSessionWorkAdmissions,
-  runExclusiveSessionLifecycleMutation,
-} from "../../sessions/session-lifecycle-admission.js";
+  deleteSessionEntryLifecycle,
+  loadSessionEntry,
+  replaceSessionEntry,
+} from "../../config/sessions/session-accessor.js";
+import type { InternalSessionEntry as SessionEntry } from "../../config/sessions/types.js";
+import { resetDiagnosticRunActivityForTest } from "../../logging/diagnostic-run-activity.js";
 import {
   createReplyOperation,
-  replyRunRegistry,
-  runAfterReplyOperationClear,
-  testing,
-  type ReplyOperation,
-} from "./reply-run-registry.js";
-import { admitReplyTurn, runWithReplyOperationLifecycleAdmission } from "./reply-turn-admission.js";
+  getSessionControllerOperation,
+} from "../../sessions/session-controller.js";
+import {
+  interruptSessionControllerEffects,
+  runSessionMutation,
+} from "../../sessions/session-controller.lifecycle.js";
+import {
+  claimSessionControllerTask,
+  releaseSessionControllerClaim,
+  reserveSessionControllerSource,
+  retireSessionControllerInput,
+} from "../../sessions/session-controller.mailbox.js";
+import { testing } from "../../sessions/session-controller.test-support.js";
+import { runWithReplyOperationLifecycleAdmission } from "./reply-turn-admission.js";
+import { admitTestReplyTurn, createSessionStore } from "./reply-turn-admission.test-support.js";
 
-const tempDirs = useAutoCleanupTempDirTracker(afterEach);
-
-function createDeferred() {
-  let resolve = () => {};
-  const promise = new Promise<void>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
+const sessionKey = "agent:main:telegram:topic:admission";
+const sessionId = "original-session";
+const scope = { sessionKey, sessionId };
+const sourceKey = "agent:main:telegram:slash:source";
+const activeRunSkipped = { status: "skipped", reason: "active-run" };
+function admit(overrides: Partial<Parameters<typeof admitTestReplyTurn>[0]> = {}) {
+  return admitTestReplyTurn({ ...scope, ...overrides });
 }
-
-function createSessionStore(entries: Record<string, object>): string {
-  const root = tempDirs.make("openclaw-reply-admission-");
-  const storePath = path.join(root, "sessions.json");
-  fs.writeFileSync(storePath, JSON.stringify(entries));
-  return storePath;
+function admitStored(storePath: string, overrides: Parameters<typeof admit>[0] = {}) {
+  return admit({ storePath, expectedSessionId: sessionId, ...overrides });
 }
-
-describe("reply turn admission", () => {
-  afterEach(() => {
-    testing.resetReplyRunRegistry();
+function adopt(
+  storePath: string,
+  reservation: ReturnType<typeof operation>,
+  overrides: Parameters<typeof admit>[0] = {},
+) {
+  return admitStored(storePath, {
+    sessionId: reservation.sessionId,
+    waitForActive: false,
+    adoptOperation: reservation,
+    ...overrides,
   });
-
-  it("rejects a reply when an archive commits before admission", async () => {
-    const sessionKey = "agent:main:telegram:topic:archived";
-    const sessionId = "session-before-archive";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const mutationStarted = createDeferred();
-    const releaseMutation = createDeferred();
-    const mutation = runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: [sessionKey, sessionId],
-      run: async () => {
-        mutationStarted.resolve();
-        await releaseMutation.promise;
-        fs.writeFileSync(
-          storePath,
-          JSON.stringify({
-            [sessionKey]: { sessionId, updatedAt: Date.now(), archivedAt: Date.now() },
-          }),
-        );
-      },
-    });
-    await mutationStarted.promise;
-
-    const admission = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-    releaseMutation.resolve();
+}
+function observe<T>(promise: Promise<T>) {
+  const pending = {
+    settled: false,
+    promise: promise.then((result) => {
+      pending.settled = true;
+      return result;
+    }),
+  };
+  return pending;
+}
+function abortableAdmission(overrides: Parameters<typeof admit>[0]) {
+  const controller = new AbortController();
+  return Object.assign(observe(admit({ ...overrides, upstreamAbortSignal: controller.signal })), {
+    abort: () => controller.abort(),
+  });
+}
+function operation(overrides: Partial<Parameters<typeof createReplyOperation>[0]> = {}) {
+  return createReplyOperation({ ...scope, resetTriggered: false, ...overrides });
+}
+function owned(result: Awaited<ReturnType<typeof admit>>) {
+  assert(result.status === "owned", "Expected reply ownership");
+  return result.operation;
+}
+function store(state: Partial<SessionEntry> = {}) {
+  return createSessionStore({ [sessionKey]: { sessionId, updatedAt: 100, ...state } });
+}
+function entry(storePath: string, key = sessionKey) {
+  return loadSessionEntry({ storePath, sessionKey: key });
+}
+async function holdMutation(storePath: string, run: () => Promise<unknown> = async () => {}) {
+  const started = createDeferred();
+  const release = createDeferred();
+  const mutation = runSessionMutation({
+    scope: storePath,
+    identities: [sessionKey, sessionId],
+    run: async () => {
+      started.resolve();
+      await release.promise;
+      await run();
+    },
+  });
+  await started.promise;
+  return async () => {
+    release.resolve();
     await mutation;
+  };
+}
+function interrupt(
+  storePath: string,
+  run: () => Promise<void>,
+  reason: Error = new Error("Synthetic user interruption"),
+) {
+  const target = { scope: storePath, identities: [sessionKey, sessionId] };
+  return runSessionMutation({
+    ...target,
+    prepare: async () => {
+      await interruptSessionControllerEffects({ ...target, reason });
+    },
+    run,
+  });
+}
+afterEach(async () => {
+  if (vi.isFakeTimers()) {
+    await vi.runOnlyPendingTimersAsync();
+    vi.useRealTimers();
+  }
+  testing.resetSessionControllerForTest();
+  resetDiagnosticRunActivityForTest();
+});
 
-    await expect(admission).rejects.toThrow(
-      `Session "${sessionKey}" is archived. Restore it before starting new work.`,
+it("rejects a reply when an archive commits before admission", async () => {
+  const storePath = store();
+  const release = await holdMutation(storePath, () =>
+    replaceSessionEntry({ sessionKey, storePath }, { sessionId, updatedAt: 100, archivedAt: 100 }),
+  );
+  const admission = admit({ storePath });
+  await release();
+  await expect(admission).rejects.toMatchObject({
+    name: "SessionWorkStartError",
+    reason: "archived",
+    retryable: false,
+    message: `Session "${sessionKey}" is archived. Restore it before starting new work.`,
+  });
+});
+it("admits only an authorized reset into a chat paused on provider review", async () => {
+  const storePath = store();
+  await compareSessionProviderReview(
+    { storePath, sessionKey, sessionId },
+    {
+      expectedReview: undefined,
+      nextReview: {
+        id: "review-1",
+        sessionId,
+        runId: "refused-run",
+        provider: "openai",
+        model: "gpt-test",
+        runtimeId: "openclaw",
+      },
+      assertCurrent: () => {},
+    },
+  );
+  await expect(admitStored(storePath)).rejects.toMatchObject({ reason: "provider_review" });
+  owned(await admitStored(storePath, { resetTriggered: true })).complete();
+});
+it("rejects a reply when deletion commits before admission", async () => {
+  const storePath = store();
+  const release = await holdMutation(storePath, () =>
+    deleteSessionEntryLifecycle({
+      storePath,
+      archiveTranscript: false,
+      target: { canonicalKey: sessionKey, storeKeys: [sessionKey] },
+    }),
+  );
+  const admission = admitStored(storePath);
+  await release();
+  await expect(admission).rejects.toMatchObject({ code: "SESSION_WORK_START_CHANGED" });
+});
+it("excludes the initiating reply admission from an in-band lifecycle mutation", async () => {
+  const storePath = store();
+  const admitted = owned(await admitStored(storePath));
+  await runWithReplyOperationLifecycleAdmission(admitted, () =>
+    interrupt(storePath, async () => {}),
+  );
+  expect(admitted.abortSignal.aborted).toBe(false);
+  admitted.complete();
+});
+it("skips an aborted reply waiting behind a lifecycle mutation", async () => {
+  const storePath = store();
+  const release = await holdMutation(storePath);
+  const admission = abortableAdmission({ storePath });
+  admission.abort();
+  await release();
+  await expect(admission.promise).resolves.toEqual({ status: "skipped", reason: "aborted" });
+});
+it.for([false, true])(
+  "adopts a reservation and preserves restart=%s",
+  async (restart, { signal }) => {
+    const storePath = store();
+    const reservation = operation({ sessionKey: sourceKey, sessionId: "source-session" });
+    expect(owned(await adopt(storePath, reservation))).toBe(reservation);
+    expect(reservation.key).toBe(sessionKey);
+    expect(getSessionControllerOperation(sourceKey)).toBeUndefined();
+    expect(getSessionControllerOperation(sessionKey)).toBe(reservation);
+    reservation.setPhase("running");
+    const aborted = createDeferred();
+    reservation.abortSignal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    let mutationRan = false;
+    const mutation = interrupt(
+      storePath,
+      async () => {
+        mutationRan = true;
+      },
+      restart ? createAgentRunRestartAbortError() : undefined,
     );
-  });
-
-  it("rejects a reply when deletion commits before admission", async () => {
-    const sessionKey = "agent:main:telegram:topic:deleted";
-    const sessionId = "session-before-delete";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const mutationStarted = createDeferred();
-    const releaseMutation = createDeferred();
-    const mutation = runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: [sessionKey, sessionId],
-      run: async () => {
-        mutationStarted.resolve();
-        await releaseMutation.promise;
-        fs.writeFileSync(storePath, JSON.stringify({}));
-      },
-    });
-    await mutationStarted.promise;
-
-    const admission = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-    releaseMutation.resolve();
-    await mutation;
-
-    await expect(admission).rejects.toThrow(/deleted while starting work/i);
-  });
-
-  it("uses the persisted session id when reset commits before admission", async () => {
-    const sessionKey = "agent:main:telegram:topic:reset";
-    const sessionId = "session-before-reset";
-    const nextSessionId = "session-after-reset";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const mutationStarted = createDeferred();
-    const releaseMutation = createDeferred();
-    const mutation = runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: [sessionKey, sessionId],
-      run: async () => {
-        mutationStarted.resolve();
-        await releaseMutation.promise;
-        fs.writeFileSync(
-          storePath,
-          JSON.stringify({
-            [sessionKey]: { sessionId: nextSessionId, updatedAt: Date.now() },
-          }),
-        );
-      },
-    });
-    await mutationStarted.promise;
-
-    const admission = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-    releaseMutation.resolve();
-    await mutation;
-    const result = await admission;
-
-    expect(result.status).toBe("owned");
-    if (result.status === "owned") {
-      expect(result.operation.sessionId).toBe(nextSessionId);
-      result.operation.complete();
-    }
-  });
-
-  it("rejects expected-session work when reset commits before admission", async () => {
-    const sessionKey = "agent:main:telegram:topic:reset-expected";
-    const sessionId = "session-before-reset";
-    const nextSessionId = "session-after-reset";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const mutationStarted = createDeferred();
-    const releaseMutation = createDeferred();
-    const mutation = runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: [sessionKey, sessionId],
-      run: async () => {
-        mutationStarted.resolve();
-        await releaseMutation.promise;
-        fs.writeFileSync(
-          storePath,
-          JSON.stringify({
-            [sessionKey]: { sessionId: nextSessionId, updatedAt: Date.now() },
-          }),
-        );
-      },
-    });
-    await mutationStarted.promise;
-
-    const admission = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-    releaseMutation.resolve();
-    await mutation;
-
-    await expect(admission).rejects.toThrow(/changed while starting work/i);
-  });
-
-  it("drops queued work when reset cleanup cancels admission", async () => {
-    const sessionKey = "agent:main:telegram:topic:queued-reset";
-    const sessionId = "session-before-reset";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const mutationStarted = createDeferred();
-    const releaseMutation = createDeferred();
-    const abortController = new AbortController();
-    const mutation = runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: [sessionKey, sessionId],
-      run: async () => {
-        mutationStarted.resolve();
-        await releaseMutation.promise;
-        abortController.abort();
-        fs.writeFileSync(
-          storePath,
-          JSON.stringify({
-            [sessionKey]: { sessionId: "session-after-reset", updatedAt: Date.now() },
-          }),
-        );
-      },
-    });
-    await mutationStarted.promise;
-
-    const admission = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "queued_followup",
-      resetTriggered: false,
-      upstreamAbortSignal: abortController.signal,
-    });
-    releaseMutation.resolve();
-    await mutation;
-
-    await expect(admission).resolves.toEqual({
-      status: "skipped",
-      reason: "aborted",
-    });
-  });
-
-  it("drops queued work when the session is archived", async () => {
-    const sessionKey = "agent:main:telegram:topic:queued-archive";
-    const sessionId = "session-before-archive";
-    const storePath = createSessionStore({
-      [sessionKey]: {
-        sessionId,
-        updatedAt: Date.now(),
-        archivedAt: Date.now(),
-      },
-    });
-
-    await expect(
-      admitReplyTurn({
-        sessionKey,
-        sessionId,
-        expectedSessionId: sessionId,
-        storePath,
-        kind: "queued_followup",
-        resetTriggered: false,
-      }),
-    ).resolves.toEqual({
-      status: "skipped",
-      reason: "lifecycle-invalidated",
-    });
-  });
-
-  it("holds lifecycle admission until a running reply operation clears", async () => {
-    const sessionKey = "agent:main:telegram:topic:running-reset";
-    const sessionId = "session-before-reset";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const admission = await admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-    expect(admission.status).toBe("owned");
-    if (admission.status !== "owned") {
-      return;
-    }
-    admission.operation.setPhase("running");
-    let mutationRan = false;
-    const mutation = runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: [sessionKey, sessionId],
-      prepare: async () => {
-        await interruptSessionWorkAdmissions({
-          scope: storePath,
-          identities: [sessionKey, sessionId],
-        });
-      },
-      run: async () => {
-        mutationRan = true;
-      },
-    });
-
-    await vi.waitFor(() => {
-      expect(admission.operation.abortSignal.aborted).toBe(true);
-    });
-    expect(admission.operation.result).toEqual({
-      kind: "aborted",
-      code: "aborted_for_restart",
-    });
-    expect(mutationRan).toBe(false);
-
-    admission.operation.complete();
-    await mutation;
-    expect(mutationRan).toBe(true);
-  });
-
-  it("holds interrupted queued reply work until its owner exits", async () => {
-    const sessionKey = "agent:main:telegram:topic:queued-delete";
-    const sessionId = "session-before-delete";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const admission = await admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-    expect(admission.status).toBe("owned");
-    if (admission.status !== "owned") {
-      return;
-    }
-
-    let mutationRan = false;
-    const mutation = runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: [sessionKey, sessionId],
-      prepare: async () => {
-        await interruptSessionWorkAdmissions({
-          scope: storePath,
-          identities: [sessionKey, sessionId],
-        });
-      },
-      run: async () => {
-        mutationRan = true;
-      },
-    });
-
-    await vi.waitFor(() => {
-      expect(admission.operation.abortSignal.aborted).toBe(true);
-    });
-    expect(admission.operation.result).toEqual({
-      kind: "aborted",
-      code: "aborted_for_restart",
-    });
-    expect(mutationRan).toBe(false);
-    expect(replyRunRegistry.get(sessionKey)).toBe(admission.operation);
-
-    admission.operation.complete();
-    await mutation;
-    expect(mutationRan).toBe(true);
-    expect(replyRunRegistry.get(sessionKey)).toBeUndefined();
-  });
-
-  it("excludes the initiating reply admission from an in-band lifecycle mutation", async () => {
-    const sessionKey = "agent:main:telegram:topic:in-band-reset";
-    const sessionId = "session-before-reset";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const admission = await admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-    expect(admission.status).toBe("owned");
-    if (admission.status !== "owned") {
-      return;
-    }
-
-    await runWithReplyOperationLifecycleAdmission(admission.operation, async () => {
-      await runExclusiveSessionLifecycleMutation({
-        scope: storePath,
-        identities: [sessionKey, sessionId],
-        prepare: async () => {
-          await interruptSessionWorkAdmissions({
-            scope: storePath,
-            identities: [sessionKey, sessionId],
-          });
-        },
-        run: async () => undefined,
-      });
-    });
-
-    expect(admission.operation.abortSignal.aborted).toBe(false);
-    admission.operation.complete();
-  });
-
-  it("skips an aborted reply waiting behind a lifecycle mutation", async () => {
-    const sessionKey = "agent:main:telegram:topic:aborted";
-    const sessionId = "session-before-abort";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const mutationStarted = createDeferred();
-    const releaseMutation = createDeferred();
-    const mutation = runExclusiveSessionLifecycleMutation({
-      scope: storePath,
-      identities: [sessionKey, sessionId],
-      run: async () => {
-        mutationStarted.resolve();
-        await releaseMutation.promise;
-      },
-    });
-    await mutationStarted.promise;
-    const controller = new AbortController();
-    const admission = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-      upstreamAbortSignal: controller.signal,
-    });
-    controller.abort();
-    releaseMutation.resolve();
-    await mutation;
-
-    await expect(admission).resolves.toEqual({ status: "skipped", reason: "aborted" });
-  });
-
-  it("waits for visible turns and reuses the active session id", async () => {
-    const waitChanges: boolean[] = [];
-    const active = createReplyOperation({
-      sessionKey: "agent:main:telegram:topic:42",
-      sessionId: "active-session",
-      resetTriggered: false,
-    });
-    active.setPhase("running");
-
-    const admitted = admitReplyTurn({
-      sessionKey: "agent:main:telegram:topic:42",
-      sessionId: "new-session",
-      kind: "visible",
-      resetTriggered: false,
-      onFollowupAdmissionWaitChange: (waiting) => waitChanges.push(waiting),
-    });
-
-    let settled = false;
-    void admitted.then(() => {
-      settled = true;
-    });
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    expect(settled).toBe(false);
-    expect(waitChanges).toEqual([]);
-
-    active.complete();
-    const result = await admitted;
-    expect(waitChanges).toEqual([]);
-
-    expect(result.status).toBe("owned");
-    if (result.status === "owned") {
-      expect(result.operation.sessionId).toBe("active-session");
-      result.operation.complete();
-    }
-  });
-
-  it("does not apply cleanup settle timeout to visible turn admission", async () => {
-    vi.useFakeTimers();
     try {
-      const active = createReplyOperation({
-        sessionKey: "agent:main:discord:channel:42",
-        sessionId: "active-session",
-        resetTriggered: false,
+      await withinTest(aborted.promise, signal);
+      expect(reservation.result).toEqual({
+        kind: "aborted",
+        code: restart ? "aborted_for_restart" : "aborted_by_user",
       });
-      active.setPhase("running");
+      expect(mutationRan).toBe(false);
+    } finally {
+      reservation.complete();
+      await mutation;
+    }
+    expect(mutationRan).toBe(true);
+  },
+);
+it("skips adoption without waiting when the target run slot is owned", async () => {
+  const blocker = operation();
+  blocker.setPhase("running");
+  const storePath = store();
+  const before = entry(storePath);
+  const reservation = operation({ sessionKey: sourceKey, sessionId: "source-session" });
+  const result = await adopt(storePath, reservation);
+  expect(result).toMatchObject({ ...activeRunSkipped, activeOperation: blocker });
+  expect(reservation).toMatchObject({ key: sourceKey, result: null });
+  expect(getSessionControllerOperation(sourceKey)).toBe(reservation);
+  expect(getSessionControllerOperation(sessionKey)).toBe(blocker);
+  expect(entry(storePath)).toEqual(before);
+  blocker.complete();
+  reservation.complete();
+});
 
-      const admitted = admitReplyTurn({
-        sessionKey: "agent:main:discord:channel:42",
-        sessionId: "waiting-session",
-        kind: "visible",
-        resetTriggered: false,
-      });
+it.each([false, true])(
+  "rechecks a reset committed before admission, expected-session=%s",
+  async (expected) => {
+    const storePath = store();
+    const release = await holdMutation(storePath, () =>
+      replaceSessionEntry(
+        { sessionKey, storePath },
+        { sessionId: "reset-session", updatedAt: 200 },
+      ),
+    );
+    const admission = admit({ storePath, expectedSessionId: expected ? sessionId : undefined });
+    await release();
+    if (expected) {
+      await expect(admission).rejects.toMatchObject({ code: "SESSION_WORK_START_CHANGED" });
+    } else {
+      const result = owned(await admission);
+      expect(result.sessionId).toBe("reset-session");
+      result.complete();
+    }
+  },
+);
 
-      let settled = false;
-      void admitted.then(() => {
-        settled = true;
-      });
-
-      await vi.advanceTimersByTimeAsync(15_000);
+for (const outcome of ["retired", "cancelled"] as const) {
+  it(`waits without spinning on raw source preparation until ${outcome}`, async ({ signal }) => {
+    const input = reserveSessionControllerSource(sessionKey, { policy: { mode: "followup" } });
+    const abort = new AbortController();
+    let settled = false;
+    const pending = admit({ upstreamAbortSignal: abort.signal }).then((result) => {
+      settled = true;
+      return result;
+    });
+    try {
+      await withinTest(setImmediate(), signal);
       expect(settled).toBe(false);
-
-      active.complete();
-      const result = await admitted;
-      expect(result.status).toBe("owned");
+      if (outcome === "cancelled") {
+        abort.abort();
+      } else {
+        retireSessionControllerInput(input);
+      }
+      const result = await withinTest(pending, signal);
+      if (outcome === "cancelled") {
+        expect(result).toEqual({ status: "skipped", reason: "aborted" });
+        expect(input.phase).toBe("preparing");
+      } else {
+        owned(result).complete();
+      }
+    } finally {
+      abort.abort();
+      retireSessionControllerInput(input);
+      const result = await pending;
       if (result.status === "owned") {
         result.operation.complete();
       }
-    } finally {
-      await vi.runOnlyPendingTimersAsync();
-      vi.useRealTimers();
+      await input.settlement.promise;
     }
   });
+}
 
-  it("keeps the cleanup settle timeout for queued follow-up retry", async () => {
-    vi.useFakeTimers();
-    try {
-      const active = createReplyOperation({
-        sessionKey: "agent:main:discord:channel:42",
-        sessionId: "active-session",
-        resetTriggered: false,
+it.each([1, 2])("retains admission after %i terminal writer fence failures", async (count) => {
+  const held = operation();
+  const failures = [new Error("first fence failed"), new Error("second fence failed")].slice(
+    0,
+    count,
+  );
+  const fences = failures.map((failure) =>
+    vi.fn(async () => {
+      throw failure;
+    }),
+  );
+  for (const fence of fences) {
+    held.registerTerminalProducerFence(fence);
+  }
+  try {
+    const retirement = held.retireAdmissionAfterFencing();
+    if (count === 1) {
+      await expect(retirement).rejects.toBe(failures[0]);
+    } else {
+      await expect(retirement).rejects.toMatchObject({
+        message: "Session admission writer fencing failed",
+        errors: failures,
       });
-      active.setPhase("running");
-
-      const admitted = admitReplyTurn({
-        sessionKey: "agent:main:discord:channel:42",
-        sessionId: "queued-session",
-        kind: "queued_followup",
-        resetTriggered: false,
-      });
-
-      await vi.advanceTimersByTimeAsync(15_000);
-
-      await expect(admitted).resolves.toMatchObject({
-        status: "skipped",
-        reason: "active-run",
-        activeOperation: active,
-      });
-      active.complete();
-    } finally {
-      await vi.runOnlyPendingTimersAsync();
-      vi.useRealTimers();
     }
-  });
+    for (const fence of fences) {
+      expect(fence).toHaveBeenCalledOnce();
+    }
+    expect(held.admissionRetired).toBe(false);
+    expect(getSessionControllerOperation(sessionKey)).toBe(held);
+  } finally {
+    held.complete();
+  }
+});
 
-  it("keeps an already-waiting follow-up behind the delivery barrier", async () => {
-    const waitChanges: boolean[] = [];
-    const active = createReplyOperation({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: "active-session",
-      resetTriggered: false,
-    });
-    let releaseBarrier: () => void = () => {};
-    const barrier = new Promise<void>((resolve) => {
-      releaseBarrier = resolve;
-    });
-    const admitted = admitReplyTurn({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: "queued-session",
-      kind: "queued_followup",
-      resetTriggered: false,
-      onFollowupAdmissionWaitChange: (waiting) => waitChanges.push(waiting),
-    });
-    let settled = false;
-    void admitted.then(() => {
-      settled = true;
-    });
-
-    await Promise.resolve();
-    active.completeWithAfterClearBarrier(barrier);
-    await Promise.resolve();
-
-    expect(settled).toBe(false);
-    await vi.waitFor(() => {
-      expect(waitChanges).toEqual([true]);
-    });
-
-    releaseBarrier();
-    const result = await admitted;
-    expect(waitChanges).toEqual([true, false]);
-    expect(result.status).toBe("owned");
+it("resumes raw-source admission after writer fencing without waiting for producer cleanup", async ({
+  signal,
+}) => {
+  const input = reserveSessionControllerSource(sessionKey, { policy: { mode: "followup" } });
+  const abort = new AbortController();
+  const pending = admit({ upstreamAbortSignal: abort.signal });
+  let sourceOperation: ReturnType<typeof operation> | undefined;
+  try {
+    await withinTest(setImmediate(), signal);
+    const claim = await claimSessionControllerTask(input, () => {});
+    sourceOperation = operation({ mailboxClaim: claim });
+    sourceOperation.registerTerminalProducerFence(async () => true);
+    expect(await sourceOperation.retireAdmissionAfterFencing()).toBe(true);
+    expect(sourceOperation.admissionRetired).toBe(true);
+    expect(input.phase).toBe("claimed");
+    const successor = owned(await withinTest(pending, signal));
+    expect(getSessionControllerOperation(sessionKey)).toBe(successor);
+    expect(input.phase).toBe("claimed");
+    successor.complete();
+  } finally {
+    abort.abort();
+    sourceOperation?.complete();
+    if (input.claim) {
+      releaseSessionControllerClaim(input.claim);
+    } else {
+      retireSessionControllerInput(input);
+    }
+    const result = await pending;
     if (result.status === "owned") {
       result.operation.complete();
     }
-  });
-
-  it("allows a visible turn to claim the lane while delivery settles", async () => {
-    const active = createReplyOperation({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: "active-session",
-      resetTriggered: false,
-    });
-    let releaseBarrier: () => void = () => {};
-    const barrier = new Promise<void>((resolve) => {
-      releaseBarrier = resolve;
-    });
-
-    active.completeWithAfterClearBarrier(barrier);
-    const result = await admitReplyTurn({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: "visible-session",
-      kind: "visible",
-      resetTriggered: false,
-    });
-
-    expect(result.status).toBe("owned");
-    if (result.status === "owned") {
-      result.operation.complete();
-    }
-    releaseBarrier();
-    await barrier;
-  });
-
-  it("skips heartbeat turns while delivery settles", async () => {
-    const active = createReplyOperation({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: "active-session",
-      resetTriggered: false,
-    });
-    let releaseBarrier: () => void = () => {};
-    const barrier = new Promise<void>((resolve) => {
-      releaseBarrier = resolve;
-    });
-
-    active.completeWithAfterClearBarrier(barrier);
-    const result = await admitReplyTurn({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: "heartbeat-session",
-      kind: "heartbeat",
-      resetTriggered: false,
-    });
-
-    expect(result).toEqual({ status: "skipped", reason: "active-run" });
-    releaseBarrier();
-    await barrier;
-  });
-
-  it("passes a visible turn's rotated session to after-clear work", async () => {
-    const active = createReplyOperation({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: "active-session",
-      resetTriggered: false,
-    });
-    let releaseBarrier: () => void = () => {};
-    const barrier = new Promise<void>((resolve) => {
-      releaseBarrier = resolve;
-    });
-    let admissionSessionId: string | undefined;
-    runAfterReplyOperationClear(active, (sessionId) => {
-      admissionSessionId = sessionId;
-    });
-
-    active.completeWithAfterClearBarrier(barrier);
-    const visibleAdmission = await admitReplyTurn({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: "visible-session",
-      kind: "visible",
-      resetTriggered: false,
-    });
-    expect(visibleAdmission.status).toBe("owned");
-    if (visibleAdmission.status === "owned") {
-      visibleAdmission.operation.updateSessionId("rotated-session");
-      visibleAdmission.operation.complete();
-    }
-
-    releaseBarrier();
-    await barrier;
-    await vi.waitFor(() => {
-      expect(admissionSessionId).toBe("rotated-session");
-    });
-    const queuedResult = await admitReplyTurn({
-      sessionKey: "agent:main:discord:channel:42",
-      sessionId: admissionSessionId ?? "queued-session",
-      kind: "queued_followup",
-      resetTriggered: false,
-    });
-    expect(queuedResult.status).toBe("owned");
-    if (queuedResult.status === "owned") {
-      expect(queuedResult.operation.sessionId).toBe("rotated-session");
-      queuedResult.operation.complete();
-    }
-  });
-
-  it("uses the active run's final session id after waiting", async () => {
-    const active = createReplyOperation({
-      sessionKey: "agent:main:telegram:topic:42",
-      sessionId: "pre-compact-session",
-      resetTriggered: false,
-    });
-    active.setPhase("preflight_compacting");
-
-    const admitted = admitReplyTurn({
-      sessionKey: "agent:main:telegram:topic:42",
-      sessionId: "new-session",
-      kind: "visible",
-      resetTriggered: false,
-    });
-
-    await Promise.resolve();
-    active.updateSessionId("post-compact-session");
-    active.complete();
-    const result = await admitted;
-
-    expect(result.status).toBe("owned");
-    if (result.status === "owned") {
-      expect(result.operation.sessionId).toBe("post-compact-session");
-      result.operation.complete();
-    }
-  });
-
-  it("accepts an expected session id rotated by the active run", async () => {
-    const sessionKey = "agent:main:telegram:topic:compaction";
-    const sessionId = "pre-compact-session";
-    const nextSessionId = "post-compact-session";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const active = createReplyOperation({
-      sessionKey,
-      sessionId,
-      resetTriggered: false,
-    });
-    active.setPhase("preflight_compacting");
-
-    const admitted = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    fs.writeFileSync(
-      storePath,
-      JSON.stringify({
-        [sessionKey]: { sessionId: nextSessionId, updatedAt: Date.now() },
-      }),
-    );
-    active.updateSessionId(nextSessionId);
-    active.complete();
-    const result = await admitted;
-
-    expect(result.status).toBe("owned");
-    if (result.status === "owned") {
-      expect(result.operation.sessionId).toBe(nextSessionId);
-      result.operation.complete();
-    }
-  });
-
-  it("accepts a rotation already published by the expected active run", async () => {
-    const sessionKey = "agent:main:telegram:topic:compaction-before-admission";
-    const sessionId = "pre-compact-session";
-    const nextSessionId = "post-compact-session";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const active = createReplyOperation({
-      sessionKey,
-      sessionId,
-      resetTriggered: false,
-    });
-    active.setPhase("preflight_compacting");
-    active.updateSessionId(nextSessionId);
-    fs.writeFileSync(
-      storePath,
-      JSON.stringify({
-        [sessionKey]: { sessionId: nextSessionId, updatedAt: Date.now() },
-      }),
-    );
-    active.complete();
-
-    const result = await admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      expectedActiveOperation: active,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-
-    expect(result.status).toBe("owned");
-    if (result.status === "owned") {
-      expect(result.operation.sessionId).toBe(nextSessionId);
-      result.operation.complete();
-    }
-  });
-
-  it("accepts a rotation published by the live owner after the caller snapshot", async () => {
-    const sessionKey = "agent:main:telegram:topic:late-compaction-owner";
-    const sessionId = "pre-compact-session";
-    const nextSessionId = "post-compact-session";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const active = createReplyOperation({
-      sessionKey,
-      sessionId,
-      resetTriggered: false,
-    });
-    active.setPhase("preflight_compacting");
-    active.updateSessionId(nextSessionId);
-    fs.writeFileSync(
-      storePath,
-      JSON.stringify({
-        [sessionKey]: { sessionId: nextSessionId, updatedAt: Date.now() },
-      }),
-    );
-
-    const admitted = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-      waitForActive: true,
-    });
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    active.complete();
-    const result = await admitted;
-
-    expect(result.status).toBe("owned");
-    if (result.status === "owned") {
-      expect(result.operation.sessionId).toBe(nextSessionId);
-      result.operation.complete();
-    }
-  });
-
-  it("rejects a fresh post-reset owner as rotation proof", async () => {
-    const sessionKey = "agent:main:telegram:topic:fresh-post-reset-owner";
-    const sessionId = "session-before-reset";
-    const nextSessionId = "session-after-reset";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId: nextSessionId, updatedAt: Date.now() },
-    });
-    const freshOwner = createReplyOperation({
-      sessionKey,
-      sessionId: nextSessionId,
-      resetTriggered: false,
-    });
-
-    const admitted = admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-      waitForActive: true,
-    });
-
-    await expect(admitted).rejects.toThrow(/changed while starting work/i);
-    freshOwner.complete();
-  });
-
-  it.each([
-    ["failed", (operation: ReplyOperation) => operation.fail("run_failed")],
-    [
-      "user-aborted",
-      (operation: ReplyOperation) => {
-        operation.abortByUser();
-        operation.complete();
-      },
-    ],
-  ])("accepts a rotation published before the expected run %s", async (_outcome, finish) => {
-    const sessionKey = "agent:main:telegram:topic:compaction-terminal-outcome";
-    const sessionId = "pre-compact-session";
-    const nextSessionId = "post-compact-session";
-    const storePath = createSessionStore({
-      [sessionKey]: { sessionId, updatedAt: Date.now() },
-    });
-    const active = createReplyOperation({
-      sessionKey,
-      sessionId,
-      resetTriggered: false,
-    });
-    active.setPhase("preflight_compacting");
-    active.updateSessionId(nextSessionId);
-    fs.writeFileSync(
-      storePath,
-      JSON.stringify({
-        [sessionKey]: { sessionId: nextSessionId, updatedAt: Date.now() },
-      }),
-    );
-    finish(active);
-
-    const result = await admitReplyTurn({
-      sessionKey,
-      sessionId,
-      expectedSessionId: sessionId,
-      expectedActiveOperation: active,
-      storePath,
-      kind: "visible",
-      resetTriggered: false,
-    });
-
-    expect(result.status).toBe("owned");
-    if (result.status === "owned") {
-      expect(result.operation.sessionId).toBe(nextSessionId);
-      result.operation.complete();
-    }
-  });
-
-  it("skips heartbeat turns while a visible turn owns the lane", async () => {
-    const active = createReplyOperation({
-      sessionKey: "agent:main:telegram:topic:42",
-      sessionId: "visible-session",
-      resetTriggered: false,
-    });
-
-    const result = await admitReplyTurn({
-      sessionKey: "agent:main:telegram:topic:42",
-      sessionId: "heartbeat-session",
-      kind: "heartbeat",
-      resetTriggered: false,
-    });
-
-    expect(result).toMatchObject({
-      status: "skipped",
-      reason: "active-run",
-      activeOperation: active,
-    });
-    active.complete();
-  });
-
-  it("stops waiting when the caller aborts", async () => {
-    const active = createReplyOperation({
-      sessionKey: "agent:main:telegram:topic:42",
-      sessionId: "active-session",
-      resetTriggered: false,
-    });
-    const abortController = new AbortController();
-    const admitted = admitReplyTurn({
-      sessionKey: "agent:main:telegram:topic:42",
-      sessionId: "waiting-session",
-      kind: "queued_followup",
-      resetTriggered: false,
-      upstreamAbortSignal: abortController.signal,
-    });
-
-    abortController.abort();
-
-    await expect(admitted).resolves.toMatchObject({
-      status: "skipped",
-      reason: "aborted",
-      activeOperation: active,
-    });
-    active.complete();
-  });
+    await input.settlement.promise;
+  }
 });

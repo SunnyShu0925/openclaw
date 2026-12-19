@@ -1,17 +1,13 @@
-/**
- * Builds Codex thread config patches that expose only policy-approved
- * plugin-owned apps for native Codex turns.
- */
-import crypto from "node:crypto";
-import { embeddedAgentLog } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { codexAppIdentityKey } from "./app-identity.js";
 import {
   defaultCodexAppInventoryCache,
-  serializeCodexAppInventoryError,
-  type CodexAppInventorySnapshot,
-  type CodexAppInventoryCache,
-  type CodexAppInventoryRequest,
+  CodexAppInventoryCache,
+  resolveCodexPluginThreadAppCacheKey,
 } from "./app-inventory-cache.js";
+import { readCodexAppRuntimeTools } from "./app-runtime-tools.js";
+import { fingerprintCodexPolicy } from "./config-policy-json.js";
 import {
+  readCodexPluginConfig,
   resolveCodexPluginsPolicy,
   type CodexPluginDestructiveApprovalMode,
   type ResolvedCodexPluginPolicy,
@@ -21,150 +17,193 @@ import {
   ensureCodexPluginActivation,
   type CodexPluginActivationResult,
 } from "./plugin-activation.js";
+import { buildCodexAppApprovalOverrides } from "./plugin-app-approval-overrides.js";
+import { buildCodexAppReadOnlyTools, type CodexAppReadOnlyTools } from "./plugin-app-read-only.js";
 import {
   readCodexPluginInventory,
+  toCodexPluginOwnedAccountApp,
   type CodexPluginInventory,
   type CodexPluginInventoryDiagnostic,
-  type CodexPluginInventoryRecord,
-  type CodexPluginOwnedApp,
   type CodexPluginRuntimeRequest,
 } from "./plugin-inventory.js";
+import type {
+  CodexPluginMetadataCache,
+  CodexPluginSearchSnapshot,
+} from "./plugin-metadata-cache.js";
+import {
+  collectCodexPluginOwnedAppIds,
+  collectCodexReservedPluginAppIds,
+  readCodexConfigForAppAdmission,
+  readCodexThreadAdmissibleAccountApps,
+  refreshCodexPluginAppInventory,
+  resolveCodexExplicitAppEnablement,
+  isCodexPluginAppThreadAdmissible,
+  shouldForceRefreshCodexNotReadyPluginApps,
+  type CodexPluginThreadAppAdmissionConfig,
+  type CodexPluginThreadAppAdmissionDiagnostic,
+} from "./plugin-thread-app-admission.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "./protocol.js";
+import type {
+  CodexAppPolicyContextEntry,
+  PluginAppPolicyContext,
+} from "./session-binding-record-codec.js";
 
-/** Policy context for one app id exposed by a configured Codex plugin. */
-export type PluginAppPolicyContextEntry = {
-  configKey: string;
-  marketplaceName: ResolvedCodexPluginPolicy["marketplaceName"];
-  pluginName: string;
-  allowDestructiveActions: boolean;
-  destructiveApprovalMode?: CodexPluginDestructiveApprovalMode;
-  mcpServerNames: string[];
-};
-
-/** Stable app-to-plugin ownership context persisted with Codex thread bindings. */
-export type PluginAppPolicyContext = {
-  fingerprint: string;
-  apps: Record<string, PluginAppPolicyContextEntry>;
-  pluginAppIds: Record<string, string[]>;
-};
-
-/** Diagnostic emitted while building app config for a native Codex thread. */
-export type CodexPluginThreadConfigDiagnostic =
+type CodexPluginThreadConfigDiagnostic =
   | CodexPluginInventoryDiagnostic
+  | CodexPluginThreadAppAdmissionDiagnostic
   | {
-      code: "plugin_activation_failed" | "app_not_ready" | "approval_overrides_clear_failed";
+      code:
+        | "account_app_ownership_unavailable"
+        | "plugin_activation_failed"
+        | "plugin_config_timeout"
+        | "app_not_ready";
       plugin?: ResolvedCodexPluginPolicy;
       message: string;
     };
 
-/** Complete Codex thread config patch plus inventory and policy fingerprints. */
 export type CodexPluginThreadConfig = {
   enabled: boolean;
   configPatch?: JsonObject;
+  provisionalAppIds?: readonly string[];
   fingerprint: string;
   inputFingerprint: string;
   policyContext: PluginAppPolicyContext;
-  inventory?: CodexPluginInventory;
   diagnostics: CodexPluginThreadConfigDiagnostic[];
 };
 
-/** Inputs for building a Codex thread app/plugin config patch. */
-export type BuildCodexPluginThreadConfigParams = {
+type BuildCodexPluginThreadConfigParams = {
   pluginConfig?: unknown;
+  policy?: ResolvedCodexPluginsPolicy;
   request: CodexPluginRuntimeRequest;
   configCwd?: string;
+  threadId?: string;
   appCache?: CodexAppInventoryCache;
   appCacheKey: string;
+  metadataCache?: CodexPluginMetadataCache;
+  searchDeadlineMs?: number;
   nowMs?: number;
 };
 
-const CODEX_PLUGIN_THREAD_CONFIG_INPUT_FINGERPRINT_VERSION = 2;
-const CODEX_PLUGIN_THREAD_CONFIG_FINGERPRINT_VERSION = 1;
+const CODEX_PLUGIN_THREAD_CONFIG_INPUT_FINGERPRINT_VERSION = 16;
+const CODEX_PLUGIN_THREAD_CONFIG_FINGERPRINT_VERSION = 2;
 
-/** Returns true when plugin config exists and thread config may need app patches. */
 export function shouldBuildCodexPluginThreadConfig(pluginConfig?: unknown): boolean {
-  return resolveCodexPluginsPolicy(pluginConfig).configured;
+  return resolveCodexPluginsPolicy(readCodexPluginConfig(pluginConfig)).configured;
 }
 
-/** Fingerprints policy and app-cache identity before runtime inventory is read. */
 export function buildCodexPluginThreadConfigInputFingerprint(params: {
-  pluginConfig?: unknown;
+  policy: ResolvedCodexPluginsPolicy;
   appCacheKey?: string;
 }): string {
-  const policy = resolveCodexPluginsPolicy(params.pluginConfig);
-  return fingerprintJson({
+  const { policy } = params;
+  return fingerprintCodexPolicy({
     version: CODEX_PLUGIN_THREAD_CONFIG_INPUT_FINGERPRINT_VERSION,
-    policy: policyFingerprint(policy),
+    ...(policy.enabled && policy.pluginPolicies.some((plugin) => plugin.enabled && plugin.readOnly)
+      ? { readOnlyToolIdentity: "mcp-resource" }
+      : {}),
+    policy: {
+      enabled: policy.enabled,
+      allowAllPlugins: policy.allowAllPlugins,
+      allowDestructiveActions: policy.allowDestructiveActions,
+      destructiveApprovalMode: policy.destructiveApprovalMode,
+      plugins: policy.pluginPolicies,
+    },
     appCacheKey: params.appCacheKey ?? null,
   });
 }
 
-/** Builds the Codex apps config patch and policy context for a native thread. */
+export function buildCodexPluginThreadConfigTimeoutFallback(params: {
+  policy: ResolvedCodexPluginsPolicy;
+  appCacheKey: string;
+  message: string;
+}): CodexPluginThreadConfig {
+  const inputFingerprint = buildCodexPluginThreadConfigInputFingerprint(params);
+  return finishPluginThreadConfig({
+    enabled: true,
+    inputFingerprint,
+    configPatch: buildDisabledAppsConfigPatch(),
+    diagnostics: [{ code: "plugin_config_timeout", message: params.message }],
+  });
+}
+
 export async function buildCodexPluginThreadConfig(
   params: BuildCodexPluginThreadConfigParams,
 ): Promise<CodexPluginThreadConfig> {
   const appCache = params.appCache ?? defaultCodexAppInventoryCache;
-  let inputFingerprint = buildCodexPluginThreadConfigInputFingerprint({
-    pluginConfig: params.pluginConfig,
+  const threadAppCacheKey = resolveCodexPluginThreadAppCacheKey(params);
+  const policy =
+    params.policy ?? resolveCodexPluginsPolicy(readCodexPluginConfig(params.pluginConfig));
+  const inputFingerprint = buildCodexPluginThreadConfigInputFingerprint({
+    policy,
     appCacheKey: params.appCacheKey,
   });
-  const policy = resolveCodexPluginsPolicy(params.pluginConfig);
   if (!policy.enabled) {
-    return emptyPluginThreadConfig({
+    return finishPluginThreadConfig({
       enabled: false,
       inputFingerprint,
       configPatch: buildDisabledAppsConfigPatch(),
     });
   }
 
-  let inventory = await readCodexPluginInventory({
-    pluginConfig: params.pluginConfig,
-    policy,
+  const inventoryParams = {
     request: params.request,
+    threadId: params.threadId,
     appCache,
     appCacheKey: params.appCacheKey,
-    nowMs: params.nowMs,
-    suppressAppInventoryRefresh: true,
-  });
-  const appInventoryRefreshDeferredForActivation =
-    inventory.records.some((record) => record.activationRequired) &&
-    shouldRefreshMissingAppInventory(params, policy, inventory);
-  if (shouldWaitForInitialAppInventory(params, policy, inventory)) {
-    await refreshAppInventoryNow(params, appCache, {
-      // OpenClaw is missing its process-local snapshot, but Codex may already
-      // have a current inventory. Avoid rebuilding the entire remote catalog
-      // during thread startup; post-install and readiness repair still force.
+    appInventoryCacheKey: threadAppCacheKey,
+    configCwd: params.configCwd,
+    metadataCache: params.metadataCache,
+  };
+  const startupSearches = new Map<ResolvedCodexPluginPolicy, CodexPluginSearchSnapshot>();
+  const readInventory = (suppressAppInventoryRefresh?: true) =>
+    readCodexPluginInventory({
+      ...inventoryParams,
+      startupSearches,
+      searchDeadlineMs: params.searchDeadlineMs,
+      policy,
+      nowMs: params.nowMs,
+      suppressAppInventoryRefresh,
+    });
+  let inventory: CodexPluginInventory =
+    policy.pluginPolicies.length > 0
+      ? await readInventory(true)
+      : { policy, records: [], diagnostics: [] };
+  const refreshInventory = async (options: {
+    forceRefetch: boolean;
+    reason: string;
+    reuseRecentForcedRefresh?: boolean;
+  }) => {
+    await refreshCodexPluginAppInventory(params, appCache, {
+      ...options,
+      targetAppIds: collectCodexPluginOwnedAppIds(inventory),
+    });
+    inventory = await readInventory();
+  };
+  const activationRequired = inventory.records.some((record) => record.activationRequired);
+  const appInventoryMissing = shouldRefreshMissingAppInventory(params, policy, inventory);
+  const appInventoryRefreshDeferredForActivation = activationRequired && appInventoryMissing;
+  if (!activationRequired && appInventoryMissing) {
+    await refreshInventory({
       forceRefetch: false,
       reason: "initial_missing",
-      targetAppIds: collectInventoryOwnedAppIds(inventory),
-    });
-    inventory = await readCodexPluginInventory({
-      pluginConfig: params.pluginConfig,
-      policy,
-      request: params.request,
-      appCache,
-      appCacheKey: params.appCacheKey,
-      nowMs: params.nowMs,
-    });
-    inputFingerprint = buildCodexPluginThreadConfigInputFingerprint({
-      pluginConfig: params.pluginConfig,
-      appCacheKey: params.appCacheKey,
     });
   }
   const activationDiagnostics: CodexPluginThreadConfigDiagnostic[] = [];
-  const activationResults: CodexPluginActivationResult[] = [];
+  const activationResults = new Map<string, CodexPluginActivationResult>();
+  let postInstallRefreshRequired = false;
   for (const record of inventory.records) {
     if (!record.activationRequired) {
       continue;
     }
     const activation = await ensureCodexPluginActivation({
+      ...inventoryParams,
       identity: record.policy,
-      request: params.request,
-      appCache,
-      appCacheKey: params.appCacheKey,
+      inventoryPlugin: record,
+      deferAppInventoryRefresh: true,
       targetAppIds: record.ownedAppIds,
     });
-    activationResults.push(activation);
+    activationResults.set(record.policy.configKey, activation);
+    postInstallRefreshRequired ||= activation.ok && activation.installAttempted;
     if (!activation.ok) {
       activationDiagnostics.push({
         code: "plugin_activation_failed",
@@ -173,80 +212,106 @@ export async function buildCodexPluginThreadConfig(
       });
     }
   }
-  const postInstallRefreshRequired = activationResults.some(
-    (activation) => activation.ok && activation.installAttempted,
-  );
-  // Activation can become unnecessary or fail before it refreshes apps. Rebuild the
-  // deferred missing snapshot so unrelated active plugin apps are not silently erased.
   const deferredMissingRefreshRequired =
     appInventoryRefreshDeferredForActivation &&
     !postInstallRefreshRequired &&
     shouldRefreshMissingAppInventory(params, policy, inventory);
   if (postInstallRefreshRequired || deferredMissingRefreshRequired) {
-    await refreshAppInventoryNow(params, appCache, {
+    await refreshInventory({
       forceRefetch: true,
       reason: postInstallRefreshRequired ? "post_install" : "deferred_missing",
-      targetAppIds: collectInventoryOwnedAppIds(inventory),
-    });
-    inventory = await readCodexPluginInventory({
-      pluginConfig: params.pluginConfig,
-      policy,
-      request: params.request,
-      appCache,
-      appCacheKey: params.appCacheKey,
-      nowMs: params.nowMs,
-    });
-    inputFingerprint = buildCodexPluginThreadConfigInputFingerprint({
-      pluginConfig: params.pluginConfig,
-      appCacheKey: params.appCacheKey,
     });
   }
-  if (shouldForceRefreshForNotReadyPluginApps(params, policy, inventory)) {
-    await refreshAppInventoryNow(params, appCache, {
+  if (shouldForceRefreshCodexNotReadyPluginApps(params, policy, inventory)) {
+    await refreshInventory({
       forceRefetch: true,
+      reuseRecentForcedRefresh: true,
       reason: "not_ready_plugin_apps",
-      targetAppIds: collectInventoryOwnedAppIds(inventory),
-    });
-    inventory = await readCodexPluginInventory({
-      pluginConfig: params.pluginConfig,
-      policy,
-      request: params.request,
-      appCache,
-      appCacheKey: params.appCacheKey,
-      nowMs: params.nowMs,
-    });
-    inputFingerprint = buildCodexPluginThreadConfigInputFingerprint({
-      pluginConfig: params.pluginConfig,
-      appCacheKey: params.appCacheKey,
     });
   }
+
+  const accountAppsResult: Awaited<ReturnType<typeof readCodexThreadAdmissibleAccountApps>> =
+    policy.allowAllPlugins
+      ? await readCodexThreadAdmissibleAccountApps(params, appCache)
+      : { apps: [] };
+  let appAdmissionConfig: Promise<CodexPluginThreadAppAdmissionConfig> | undefined;
+  const getAdmissionConfig = () => (appAdmissionConfig ??= readCodexConfigForAppAdmission(params));
 
   const diagnostics: CodexPluginThreadConfigDiagnostic[] = [
     ...inventory.diagnostics,
     ...activationDiagnostics,
+    ...(accountAppsResult.diagnostic ? [accountAppsResult.diagnostic] : []),
   ];
-  const apps: JsonObject = {
-    _default: {
-      enabled: false,
-      destructive_enabled: false,
-      open_world_enabled: false,
-    },
-  };
-  const policyApps: Record<string, PluginAppPolicyContextEntry> = {};
+  let runtimeTools: ReturnType<typeof readCodexAppRuntimeTools> | undefined;
+  const getRuntimeTools = () => (runtimeTools ??= readReadOnlyRuntimeTools(params, diagnostics));
+  const provisionalAppIds = new Set<string>();
+  const { apps } = buildDisabledAppsConfigPatch();
+  const policyApps: Record<string, CodexAppPolicyContextEntry> = {};
   const pluginAppIds: Record<string, string[]> = {};
+  const pluginOwnedAppIds = collectCodexReservedPluginAppIds({
+    policy: inventory.policy,
+    inventory,
+    accountApps: accountAppsResult.apps,
+  });
+  const unresolvedDisabledPluginOwnership = policy.allowAllPlugins
+    ? inventory.policy.pluginPolicies.find((pluginPolicy) => {
+        const record = inventory.records.find(
+          (candidate) => candidate.policy.configKey === pluginPolicy.configKey,
+        );
+        const disabledByMarketplacePolicy =
+          record?.summary.availability === "DISABLED_BY_ADMIN" ||
+          record?.summary.installPolicy === "NOT_AVAILABLE";
+        const unresolvedPluginIdentity =
+          !record &&
+          inventory.diagnostics.some(
+            (diagnostic) =>
+              diagnostic.plugin?.configKey === pluginPolicy.configKey &&
+              (diagnostic.code === "plugin_disabled" ||
+                diagnostic.code === "plugin_search_failed" ||
+                diagnostic.code === "plugin_missing" ||
+                diagnostic.code === "marketplace_missing"),
+          );
+        return (
+          (!pluginPolicy.enabled || disabledByMarketplacePolicy || unresolvedPluginIdentity) &&
+          !record?.detail
+        );
+      })
+    : undefined;
+  if (unresolvedDisabledPluginOwnership) {
+    diagnostics.push({
+      code: "account_app_ownership_unavailable",
+      plugin: unresolvedDisabledPluginOwnership,
+      message: `Could not verify disabled Codex plugin app ownership for ${unresolvedDisabledPluginOwnership.pluginName}; account apps were not exposed.`,
+    });
+  }
   for (const record of inventory.records) {
-    const activation = activationResults.find(
-      (item) => item.identity.configKey === record.policy.configKey,
-    );
-    if (activation?.ok === false || (record.activationRequired && !activation?.ok)) {
+    if (!record.policy.enabled) {
+      continue;
+    }
+    const activation = activationResults.get(record.policy.configKey);
+    if (activation?.ok === false || (record.activationRequired && !activation)) {
+      continue;
+    }
+    if (record.activationRequired && activation?.installAttempted) {
+      diagnostics.push({
+        code: "plugin_activation_failed",
+        plugin: record.policy,
+        message: `Codex did not confirm activation of ${record.policy.pluginName} in ${record.policy.marketplaceName}.`,
+      });
       continue;
     }
     if (record.appOwnership !== "proven") {
       continue;
     }
     pluginAppIds[record.policy.configKey] = [...record.ownedAppIds].toSorted();
-    for (const app of resolveThreadConfigAppsForRecord({ record, inventory })) {
-      if (!isPluginAppReadyForThreadStart(app)) {
+    for (const app of inventory.appInventory?.state === "missing" ? [] : record.apps) {
+      const admissionConfig = isCodexPluginAppThreadAdmissible(app, inventory)
+        ? await getAdmissionConfig()
+        : undefined;
+      if (
+        !admissionConfig ||
+        resolveCodexExplicitAppEnablement(admissionConfig.layers, app.id) === false
+      ) {
         diagnostics.push({
           code: "app_not_ready",
           plugin: record.policy,
@@ -254,58 +319,79 @@ export async function buildCodexPluginThreadConfig(
         });
         continue;
       }
-      if (
-        record.policy.destructiveApprovalMode === "ask" &&
-        !(await clearPersistedAppToolApprovalOverrides({
-          request: params.request,
-          configCwd: params.configCwd,
-          plugin: record.policy,
-          app,
-          diagnostics,
-        }))
-      ) {
-        continue;
-      }
-      const appConfig: JsonObject = {
-        enabled: true,
-        destructive_enabled: record.policy.allowDestructiveActions,
-        open_world_enabled: true,
-        default_tools_approval_mode: "auto",
-      };
-      if (record.policy.destructiveApprovalMode === "ask") {
-        appConfig.approvals_reviewer = "user";
-      }
-      apps[app.id] = appConfig;
+      provisionalAppIds.add(app.id);
+      const readOnlyPolicy =
+        record.policy.readOnly || policyApps[app.id]?.readOnlyTools !== undefined
+          ? {
+              readOnlyTools: buildCodexAppReadOnlyTools(
+                admissionConfig.config,
+                app,
+                (await getRuntimeTools()).get(app.id),
+              ),
+            }
+          : {};
+      apps[app.id] = buildEnabledAppConfig(
+        { ...record.policy, ...readOnlyPolicy },
+        record.policy.destructiveApprovalMode === "ask"
+          ? buildCodexAppApprovalOverrides(admissionConfig.config, app)
+          : undefined,
+      );
       policyApps[app.id] = {
+        ...readOnlyPolicy,
         configKey: record.policy.configKey,
         marketplaceName: record.policy.marketplaceName,
         pluginName: record.policy.pluginName,
         allowDestructiveActions: record.policy.allowDestructiveActions,
+        allowOpenWorld: true,
         destructiveApprovalMode: record.policy.destructiveApprovalMode,
         mcpServerNames: [...(record.detail?.mcpServers ?? [])].toSorted(),
       };
     }
   }
 
-  const configPatch = { apps };
+  for (const app of unresolvedDisabledPluginOwnership ? [] : accountAppsResult.apps) {
+    if (pluginOwnedAppIds.has(codexAppIdentityKey(app.id))) {
+      continue;
+    }
+    const admissionConfig = await getAdmissionConfig();
+    if (resolveCodexExplicitAppEnablement(admissionConfig.layers, app.id) === false) {
+      continue;
+    }
+    const accountApp = toCodexPluginOwnedAccountApp(app);
+    provisionalAppIds.add(app.id);
+    apps[app.id] = buildEnabledAppConfig(
+      policy,
+      policy.destructiveApprovalMode === "ask"
+        ? buildCodexAppApprovalOverrides(admissionConfig.config, accountApp)
+        : undefined,
+    );
+    policyApps[app.id] = {
+      source: "account",
+      appName: app.name,
+      allowDestructiveActions: policy.allowDestructiveActions,
+      allowOpenWorld: true,
+      destructiveApprovalMode: policy.destructiveApprovalMode,
+      mcpServerNames: [],
+    };
+  }
+
+  const configPatch =
+    Object.keys(policyApps).length === 0
+      ? buildDisabledAppsConfigPatch()
+      : disableUnlistedCodexApps({ apps }, (await getAdmissionConfig()).config);
   const policyContext = buildPluginAppPolicyContext(policyApps, pluginAppIds);
-  return {
+  return finishPluginThreadConfig({
     enabled: true,
     configPatch,
-    fingerprint: fingerprintJson({
-      version: CODEX_PLUGIN_THREAD_CONFIG_FINGERPRINT_VERSION,
-      inputFingerprint,
-      configPatch,
-      policyContext,
-    }),
+    ...(provisionalAppIds.size > 0
+      ? { provisionalAppIds: Array.from(provisionalAppIds).toSorted() }
+      : {}),
     inputFingerprint,
     policyContext,
-    inventory,
     diagnostics,
-  };
+  });
 }
 
-/** Deep-merges optional Codex thread config patches, returning undefined when empty. */
 export function mergeCodexThreadConfigs(
   ...configs: Array<JsonObject | undefined>
 ): JsonObject | undefined {
@@ -314,12 +400,11 @@ export function mergeCodexThreadConfigs(
     if (!config) {
       continue;
     }
-    merged = mergeJsonObjects(merged ?? {}, config);
+    merged = mergeJsonObjects(merged ?? {}, normalizeShellEnvironmentOverrides(config));
   }
   return merged && Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-/** Detects when a stored thread binding no longer matches current plugin policy inputs. */
 export function isCodexPluginThreadBindingStale(params: {
   codexPluginsEnabled: boolean;
   bindingFingerprint?: string;
@@ -342,29 +427,27 @@ export function isCodexPluginThreadBindingStale(params: {
   return params.bindingInputFingerprint !== params.currentInputFingerprint;
 }
 
-function emptyPluginThreadConfig(params: {
-  enabled: boolean;
-  inputFingerprint: string;
-  configPatch?: JsonObject;
-}): CodexPluginThreadConfig {
-  const policyContext = buildPluginAppPolicyContext({}, {});
+function finishPluginThreadConfig(
+  config: Omit<CodexPluginThreadConfig, "fingerprint" | "policyContext" | "diagnostics"> &
+    Partial<Pick<CodexPluginThreadConfig, "policyContext" | "diagnostics">>,
+): CodexPluginThreadConfig {
+  const policyContext = config.policyContext ?? buildPluginAppPolicyContext({}, {});
   return {
-    enabled: params.enabled,
-    fingerprint: fingerprintJson({
+    ...config,
+    policyContext,
+    diagnostics: config.diagnostics ?? [],
+    fingerprint: fingerprintCodexPolicy({
       version: CODEX_PLUGIN_THREAD_CONFIG_FINGERPRINT_VERSION,
-      inputFingerprint: params.inputFingerprint,
-      configPatch: params.configPatch ?? null,
+      inputFingerprint: config.inputFingerprint,
+      configPatch: config.configPatch ?? null,
       policyContext,
     }),
-    inputFingerprint: params.inputFingerprint,
-    ...(params.configPatch ? { configPatch: params.configPatch } : {}),
-    policyContext,
-    diagnostics: [],
   };
 }
 
-function buildDisabledAppsConfigPatch(): JsonObject {
+export function buildDisabledAppsConfigPatch(): JsonObject & { apps: JsonObject } {
   return {
+    "features.apps": false,
     apps: {
       _default: {
         enabled: false,
@@ -375,132 +458,170 @@ function buildDisabledAppsConfigPatch(): JsonObject {
   };
 }
 
-/** Rebuilds the safe per-thread apps patch persisted with a Codex thread binding. */
+export function disableUnlistedCodexApps(
+  configPatch: { apps: JsonObject },
+  nativeConfig: Record<string, unknown>,
+): JsonObject & { apps: JsonObject } {
+  const apps = { ...configPatch.apps };
+  for (const id of Object.keys(isJsonObject(nativeConfig.apps) ? nativeConfig.apps : {})) {
+    if (id !== "_default" && !Object.hasOwn(apps, id)) {
+      apps[id] = { enabled: false };
+    }
+  }
+  return { ...configPatch, apps };
+}
+
+function buildEnabledAppConfig(
+  policy: {
+    allowDestructiveActions: boolean;
+    allowOpenWorld?: boolean;
+    readOnlyTools?: CodexAppReadOnlyTools;
+    destructiveApprovalMode?: CodexPluginDestructiveApprovalMode;
+  },
+  approvalOverrides: JsonObject = {},
+): JsonObject {
+  return {
+    ...approvalOverrides,
+    enabled: true,
+    destructive_enabled: policy.allowDestructiveActions,
+    open_world_enabled: policy.allowOpenWorld !== false,
+    ...(policy.readOnlyTools !== undefined
+      ? {
+          default_tools_enabled: false,
+          tools: mergeCodexThreadConfigs(
+            isJsonObject(approvalOverrides.tools) ? approvalOverrides.tools : {},
+            policy.readOnlyTools,
+          ),
+        }
+      : {}),
+    ...(policy.destructiveApprovalMode === "ask"
+      ? { default_tools_approval_mode: "auto", approvals_reviewer: "user" }
+      : {}),
+  };
+}
+
 export function buildCodexPluginAppsConfigPatchFromPolicyContext(
   policyContext: PluginAppPolicyContext,
-): JsonObject {
-  const apps: JsonObject = {
-    _default: {
-      enabled: false,
-      destructive_enabled: false,
-      open_world_enabled: false,
-    },
-  };
+): JsonObject & { apps: JsonObject } {
+  const disabledConfigPatch = buildDisabledAppsConfigPatch();
+  const { apps } = disabledConfigPatch;
   for (const [appId, policy] of Object.entries(policyContext.apps).toSorted(([left], [right]) =>
     left.localeCompare(right),
   )) {
-    apps[appId] = {
-      enabled: true,
-      destructive_enabled: policy.allowDestructiveActions,
-      open_world_enabled: true,
-      default_tools_approval_mode: "auto",
-      ...(policy.destructiveApprovalMode === "ask" ? { approvals_reviewer: "user" } : {}),
-    };
+    apps[appId] = buildEnabledAppConfig(policy);
   }
-  return { apps };
+  return Object.keys(policyContext.apps).length > 0 ? { apps } : disabledConfigPatch;
 }
 
-function buildPluginAppPolicyContext(
-  apps: Record<string, PluginAppPolicyContextEntry>,
-  pluginAppIds: Record<string, string[]>,
-): PluginAppPolicyContext {
+async function readReadOnlyRuntimeTools(
+  params: Parameters<typeof readCodexAppRuntimeTools>[0],
+  diagnostics: CodexPluginThreadConfigDiagnostic[],
+): ReturnType<typeof readCodexAppRuntimeTools> {
+  try {
+    return await readCodexAppRuntimeTools(params);
+  } catch {
+    diagnostics.push({
+      code: "app_not_ready",
+      message: "Could not verify hosted tool identities. Read-only apps have no enabled tools.",
+    });
+    return new Map();
+  }
+}
+
+export async function refreshCodexPluginAppApprovalPolicy(params: {
+  policyContext: PluginAppPolicyContext;
+  request: CodexPluginRuntimeRequest;
+  configCwd?: string;
+}): Promise<
+  Pick<CodexPluginThreadConfig, "policyContext" | "diagnostics"> & { configPatch: JsonObject }
+> {
+  if (Object.keys(params.policyContext.apps).length === 0) {
+    return {
+      policyContext: params.policyContext,
+      configPatch: buildDisabledAppsConfigPatch(),
+      diagnostics: [],
+    };
+  }
+  const targetApps = Object.entries(params.policyContext.apps)
+    .filter(([, app]) => app.destructiveApprovalMode === "ask" || app.readOnlyTools !== undefined)
+    .toSorted(([left], [right]) => left.localeCompare(right));
+  const targetAppIds = targetApps.map(([id]) => id);
+  const diagnostics: CodexPluginThreadConfigDiagnostic[] = [];
+  const readParams = { ...params, appCacheKey: "approval-policy-replay" };
+  const [inventory, admissionConfig, runtimeTools] = await Promise.all([
+    targetAppIds.length > 0
+      ? refreshCodexPluginAppInventory(readParams, new CodexAppInventoryCache(), { targetAppIds })
+      : undefined,
+    readCodexConfigForAppAdmission(readParams),
+    targetApps.some(([, policy]) => policy.readOnlyTools !== undefined)
+      ? readReadOnlyRuntimeTools(params, diagnostics)
+      : undefined,
+  ]);
+  const configPatch = disableUnlistedCodexApps(
+    buildCodexPluginAppsConfigPatchFromPolicyContext(params.policyContext),
+    admissionConfig.config,
+  );
+  const currentApps = new Map(
+    inventory?.apps.map((app) => [app.id, toCodexPluginOwnedAccountApp(app)]),
+  );
+  const apps = { ...params.policyContext.apps };
+  for (const [id, policy] of targetApps) {
+    const app = currentApps.get(id);
+    if (!app) {
+      diagnostics.push({
+        code: "app_not_ready",
+        message: `Could not verify current Codex app approval policy for ${id}; the app was not exposed.`,
+      });
+    } else {
+      const currentPolicy = {
+        ...policy,
+        ...(policy.readOnlyTools !== undefined
+          ? {
+              readOnlyTools: buildCodexAppReadOnlyTools(
+                admissionConfig.config,
+                app,
+                runtimeTools?.get(id),
+                policy.readOnlyTools,
+              ),
+            }
+          : {}),
+      };
+      apps[id] = currentPolicy;
+      configPatch.apps[id] = buildEnabledAppConfig(
+        currentPolicy,
+        policy.destructiveApprovalMode === "ask"
+          ? buildCodexAppApprovalOverrides(admissionConfig.config, app)
+          : undefined,
+      );
+      continue;
+    }
+    delete apps[id];
+    configPatch.apps[id] = { enabled: false };
+  }
   return {
-    fingerprint: fingerprintJson({ version: 1, apps, pluginAppIds }),
-    apps,
-    pluginAppIds,
+    policyContext: buildPluginAppPolicyContext(
+      apps,
+      Object.fromEntries(
+        Object.entries(params.policyContext.pluginAppIds).map(([key, ids]) => [
+          key,
+          ids.filter((id) => Object.hasOwn(apps, id)),
+        ]),
+      ),
+    ),
+    configPatch,
+    diagnostics,
   };
 }
 
-async function clearPersistedAppToolApprovalOverrides(params: {
-  request: CodexPluginRuntimeRequest;
-  configCwd?: string;
-  plugin: ResolvedCodexPluginPolicy;
-  app: CodexPluginOwnedApp;
-  diagnostics: CodexPluginThreadConfigDiagnostic[];
-}): Promise<boolean> {
-  try {
-    const overrideNames = await readPersistedAppToolApprovalOverrideNames(params);
-    for (const toolName of overrideNames) {
-      const response = await params.request("config/value/write", {
-        keyPath: `apps.${quoteConfigKeyPathSegment(params.app.id)}.tools.${quoteConfigKeyPathSegment(
-          toolName,
-        )}.approval_mode`,
-        value: null,
-        mergeStrategy: "replace",
-      });
-      if (isOverriddenConfigWriteResponse(response)) {
-        throw new Error(`approval override for ${toolName} is controlled by another config layer`);
-      }
-    }
-    const remainingOverrideNames = await readPersistedAppToolApprovalOverrideNames(params);
-    if (remainingOverrideNames.length > 0) {
-      throw new Error(
-        `effective approval overrides remain for ${remainingOverrideNames.join(", ")}`,
-      );
-    }
-    return true;
-  } catch (error) {
-    params.diagnostics.push({
-      code: "approval_overrides_clear_failed",
-      plugin: params.plugin,
-      message: `Could not clear durable Codex app approval overrides for ${params.app.id}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    });
-    return false;
-  }
-}
-
-async function readPersistedAppToolApprovalOverrideNames(params: {
-  request: CodexPluginRuntimeRequest;
-  configCwd?: string;
-  app: CodexPluginOwnedApp;
-}): Promise<string[]> {
-  const response = await params.request("config/read", {
-    includeLayers: false,
-    ...(params.configCwd ? { cwd: params.configCwd } : {}),
-  });
-  const config = isJsonObject(response) ? response.config : undefined;
-  const appsRoot = isJsonObject(config) ? config.apps : undefined;
-  const nestedApps = isJsonObject(appsRoot) ? appsRoot.apps : undefined;
-  const appConfig = isJsonObject(appsRoot)
-    ? (appsRoot[params.app.id] ??
-      (isJsonObject(nestedApps) ? nestedApps[params.app.id] : undefined))
-    : undefined;
-  const tools = isJsonObject(appConfig) ? appConfig.tools : undefined;
-  if (!isJsonObject(tools)) {
-    return [];
-  }
-  return Object.entries(tools)
-    .filter(([, value]) => hasPersistedToolApprovalOverride(value))
-    .map(([toolName]) => toolName)
-    .toSorted();
-}
-
-function hasPersistedToolApprovalOverride(value: JsonValue): boolean {
-  return (
-    isJsonObject(value) && (value.approval_mode !== undefined || value.approvalMode !== undefined)
-  );
-}
-
-function isOverriddenConfigWriteResponse(response: unknown): boolean {
-  return isJsonObject(response) && response.status === "okOverridden";
-}
-
-function quoteConfigKeyPathSegment(segment: string): string {
-  return `"${segment.replace(/["\\]/g, (char) => `\\${char}`)}"`;
-}
-
-function shouldWaitForInitialAppInventory(
-  params: BuildCodexPluginThreadConfigParams,
-  policy: ResolvedCodexPluginsPolicy,
-  inventory: CodexPluginInventory,
-): boolean {
-  // Install/enable first so the initial app/list can observe newly activated plugin apps.
-  if (inventory.records.some((record) => record.activationRequired)) {
-    return false;
-  }
-  return shouldRefreshMissingAppInventory(params, policy, inventory);
+export function buildPluginAppPolicyContext(
+  apps: Record<string, CodexAppPolicyContextEntry>,
+  pluginAppIds: Record<string, string[]>,
+): PluginAppPolicyContext {
+  return {
+    fingerprint: fingerprintCodexPolicy({ version: 2, apps, pluginAppIds }),
+    apps,
+    pluginAppIds,
+  };
 }
 
 function shouldRefreshMissingAppInventory(
@@ -515,126 +636,30 @@ function shouldRefreshMissingAppInventory(
   );
 }
 
-async function refreshAppInventoryNow(
-  params: BuildCodexPluginThreadConfigParams,
-  appCache: CodexAppInventoryCache,
-  options: { forceRefetch?: boolean; reason?: string; targetAppIds?: readonly string[] } = {},
-): Promise<CodexAppInventorySnapshot | undefined> {
-  const appCacheKey = params.appCacheKey;
-  if (!appCacheKey) {
-    return undefined;
+function normalizeShellEnvironmentOverrides(config: JsonObject): JsonObject {
+  let normalized = { ...config };
+  for (const [key, value] of Object.entries(config)) {
+    if (!key.startsWith("shell_environment_policy.")) {
+      continue;
+    }
+    delete normalized[key];
+    let patch: JsonValue = value;
+    for (const segment of key.split(".").toReversed()) {
+      patch = { [segment]: patch };
+    }
+    // SAFETY: the nonempty dotted key wraps the value in an object before merging.
+    normalized = mergeJsonObjects(normalized, patch as JsonObject);
   }
-  const request: CodexAppInventoryRequest = async (method, requestParams) =>
-    (await params.request(method, requestParams)) as Awaited<ReturnType<CodexAppInventoryRequest>>;
-  try {
-    const snapshot = await appCache.refreshNow({
-      key: appCacheKey,
-      request,
-      nowMs: params.nowMs,
-      forceRefetch: options.forceRefetch,
-      targetAppIds: options.targetAppIds,
-    });
-    return snapshot;
-  } catch (error) {
-    embeddedAgentLog.warn("codex plugin thread config app inventory refresh failed", {
-      reason: options.reason,
-      forceRefetch: options.forceRefetch === true,
-      error: serializeCodexAppInventoryError(error),
-    });
-    // Keep building from the diagnostic inventory state; app exposure remains scoped below.
-    return undefined;
-  }
-}
-
-function collectInventoryOwnedAppIds(inventory: CodexPluginInventory): string[] {
-  return Array.from(
-    new Set(inventory.records.flatMap((record) => record.ownedAppIds).filter(Boolean)),
-  ).toSorted();
-}
-
-function resolveThreadConfigAppsForRecord(params: {
-  record: CodexPluginInventoryRecord;
-  inventory: CodexPluginInventory;
-}): CodexPluginOwnedApp[] {
-  if (params.inventory.appInventory?.state === "missing") {
-    return [];
-  }
-  return params.record.apps;
-}
-
-function isPluginAppReadyForThreadStart(app: CodexPluginOwnedApp): boolean {
-  // `app/list` is the source of truth for inventory and access posture, but
-  // OpenClaw owns the per-thread enablement decision. A listed app that is
-  // accessible can be re-enabled for this thread via `config.apps[app.id]`.
-  return app.accessible;
-}
-
-function shouldForceRefreshForNotReadyPluginApps(
-  params: BuildCodexPluginThreadConfigParams,
-  policy: ResolvedCodexPluginsPolicy,
-  inventory: CodexPluginInventory,
-): boolean {
-  if (!params.appCacheKey || !policy.pluginPolicies.some((plugin) => plugin.enabled)) {
-    return false;
-  }
-  if (inventory.appInventory?.state === "missing") {
-    return false;
-  }
-  return inventory.records.some(
-    (record) =>
-      record.appOwnership === "proven" &&
-      record.ownedAppIds.length > 0 &&
-      (record.apps.length === 0 || record.apps.some((app) => !app.accessible)),
-  );
-}
-
-function policyFingerprint(policy: ResolvedCodexPluginsPolicy): JsonValue {
-  return {
-    enabled: policy.enabled,
-    allowDestructiveActions: policy.allowDestructiveActions,
-    destructiveApprovalMode: policy.destructiveApprovalMode,
-    plugins: policy.pluginPolicies.map((plugin) => ({
-      configKey: plugin.configKey,
-      marketplaceName: plugin.marketplaceName,
-      pluginName: plugin.pluginName,
-      enabled: plugin.enabled,
-      allowDestructiveActions: plugin.allowDestructiveActions,
-      destructiveApprovalMode: plugin.destructiveApprovalMode,
-    })),
-  };
+  return normalized;
 }
 
 function mergeJsonObjects(left: JsonObject, right: JsonObject): JsonObject {
-  const merged: JsonObject = { ...left };
+  const merged: JsonObject = { ...left, ...right };
   for (const [key, value] of Object.entries(right)) {
-    const existing = merged[key];
-    merged[key] =
-      isPlainJsonObject(existing) && isPlainJsonObject(value)
-        ? mergeJsonObjects(existing, value)
-        : value;
+    const existing = left[key];
+    if (Object.hasOwn(left, key) && isJsonObject(existing) && isJsonObject(value)) {
+      merged[key] = mergeJsonObjects(existing, value);
+    }
   }
   return merged;
-}
-
-function isPlainJsonObject(value: JsonValue | undefined): value is JsonObject {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
-function fingerprintJson(value: JsonValue): string {
-  return crypto.createHash("sha256").update(stableStringify(value)).digest("hex");
-}
-
-function stableStringify(value: JsonValue | undefined): string {
-  // Fingerprints must be process-stable across object insertion order so prompt
-  // cache and thread-binding comparisons do not churn between runs.
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
-  }
-  if (value && typeof value === "object") {
-    return `{${Object.entries(value)
-      .toSorted(([left], [right]) => left.localeCompare(right))
-      .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
 }

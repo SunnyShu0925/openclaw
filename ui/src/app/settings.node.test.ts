@@ -1,683 +1,648 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { selectBackgroundSource } from "../../../packages/gateway-protocol/src/schema/background-preferences.ts";
+import { DEFAULT_SIDEBAR_ENTRIES } from "../app-navigation.ts";
+import { openSlot } from "../pages/chat/sidebar-layout.ts";
 import { createImportedCustomThemeFixture } from "../test-helpers/custom-theme.ts";
-import { createStorageMock } from "../test-helpers/storage.ts";
+import { createMediaQueryList } from "../test-helpers/media-query.ts";
 import {
-  loadLocalUserIdentity,
+  expectedGatewayUrl,
+  installSettingsStorageLifecycle,
+  makeUiSettings,
+  setControlUiBasePath,
+  setTestLocation,
+} from "../test-helpers/settings-node.ts";
+import { createApplicationNavigationPreferences } from "./bootstrap-navigation-preferences.ts";
+import { createApplicationTheme } from "./bootstrap-theme.ts";
+import { createGatewayStoreTestStore } from "./gateway-store.test-support.ts";
+import { isNativeMobileHost, setNativeControlHost } from "./native-web-chrome.ts";
+import { applyServerUiPrefs, resolveServerUiPrefState } from "./server-prefs-reconcile.ts";
+import { resetServerUiPrefsSync } from "./server-prefs.ts";
+import { backgroundPreferenceStorageKey, saveBackgroundPreference } from "./settings-background.ts";
+import {
+  loadGatewaySessionSelection,
   loadSettings,
-  saveLocalUserIdentity,
+  loadUiPreferences,
+  patchSettings,
+  persistSessionToken,
+  readSettingsForGateway,
+  resolvePageGatewaySettings,
   saveSettings,
 } from "./settings.ts";
+import { resolveApplicationStartupSettings } from "./startup-settings.ts";
 
-function setTestLocation(params: { protocol: string; host: string; pathname: string }) {
-  vi.stubGlobal("location", {
-    protocol: params.protocol,
-    host: params.host,
-    hostname: params.host.replace(/:\d+$/, ""),
-    pathname: params.pathname,
-  } as Location);
+function readStored(gatewayUrl = expectedGatewayUrl("")): Record<string, unknown> {
+  return JSON.parse(localStorage.getItem(`openclaw.control.settings.v1:${gatewayUrl}`) ?? "{}");
 }
 
-function setControlUiBasePath(value: string | undefined) {
-  type TestWindow = Window & typeof globalThis & { [key: string]: unknown };
-  if (typeof window === "undefined") {
-    vi.stubGlobal(
-      "window",
-      value == null
-        ? ({} as TestWindow)
-        : ({ __OPENCLAW_CONTROL_UI_BASE_PATH__: value } as unknown as TestWindow),
-    );
-    return;
-  }
-  if (value == null) {
-    delete (window as TestWindow)["__OPENCLAW_CONTROL_UI_BASE_PATH__"];
-    return;
-  }
-  Object.defineProperty(window, "__OPENCLAW_CONTROL_UI_BASE_PATH__", {
-    value,
-    writable: true,
-    configurable: true,
-  });
+function writeStored(value: Record<string, unknown>, gatewayUrl = expectedGatewayUrl("")) {
+  localStorage.setItem(`openclaw.control.settings.v1:${gatewayUrl}`, JSON.stringify(value));
 }
 
-function expectedGatewayUrl(basePath: string): string {
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  return `${proto}://${location.host}${basePath}`;
-}
-
-describe("loadSettings default gateway URL derivation", () => {
+describe("resolveApplicationStartupSettings", () => {
   beforeEach(() => {
-    vi.stubGlobal("localStorage", createStorageMock());
-    vi.stubGlobal("sessionStorage", createStorageMock());
-    vi.stubGlobal("navigator", { language: "en-US" } as Navigator);
-    localStorage.clear();
-    sessionStorage.clear();
-    setControlUiBasePath(undefined);
+    vi.stubGlobal("window", {});
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
-    setControlUiBasePath(undefined);
+    setNativeControlHost(false);
     vi.unstubAllGlobals();
   });
 
-  it("uses configured base path and normalizes trailing slash", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/ignored/path",
-    });
-    setControlUiBasePath(" /openclaw/ ");
+  it.each(["injected", "message-port"])(
+    "retains native presentation provenance after %s startup",
+    (transport) => {
+      vi.stubGlobal("navigator", { userAgent: "Android", platform: "Linux armv8l" });
+      const gatewayUrl = "wss://gateway.example";
+      if (transport === "injected") {
+        window["__OPENCLAW_NATIVE_CONTROL_AUTH__"] = { gatewayUrl, token: "synthetic-token" };
+      }
+      resolveApplicationStartupSettings(makeUiSettings(gatewayUrl), {
+        pathname: "/chat",
+        search: "",
+        hash:
+          transport === "message-port"
+            ? `#nativeControlAuth=${encodeURIComponent(gatewayUrl)}`
+            : "",
+      });
+      expect(window["__OPENCLAW_NATIVE_CONTROL_AUTH__"]).toBeUndefined();
+      expect(isNativeMobileHost()).toBe(true);
+    },
+  );
 
-    expect(loadSettings().gatewayUrl).toBe(expectedGatewayUrl("/openclaw"));
-  });
-
-  it("defaults chat auto-scroll to near-bottom", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
-    expect(loadSettings().chatAutoScroll).toBe("near-bottom");
-  });
-
-  it("infers base path from nested pathname when configured base path is not set", () => {
-    setTestLocation({
-      protocol: "http:",
-      host: "gateway.example:18789",
-      pathname: "/apps/openclaw/chat",
-    });
-
-    expect(loadSettings().gatewayUrl).toBe(expectedGatewayUrl("/apps/openclaw"));
-  });
-
-  it("skips node sessionStorage accessors that warn without a storage file", () => {
-    vi.unstubAllGlobals();
-    vi.stubGlobal("localStorage", createStorageMock());
-    vi.stubGlobal("navigator", { language: "en-US" } as Navigator);
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-    setControlUiBasePath(undefined);
-    const warningSpy = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
-
-    const settings = loadSettings();
-    expect(settings.gatewayUrl).toBe(expectedGatewayUrl(""));
-    expect(settings.token).toBe("");
-    expect(
-      warningSpy.mock.calls.some(
-        ([message]) => message === "`--localstorage-file` was provided without a valid path",
-      ),
-    ).toBe(false);
-  });
-
-  it("ignores and scrubs legacy persisted tokens", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-    sessionStorage.setItem("openclaw.control.token.v1", "legacy-session-token");
-    localStorage.setItem(
-      "openclaw.control.settings.v1",
-      JSON.stringify({
-        gatewayUrl: "wss://gateway.example:8443/openclaw",
-        token: "persisted-token",
-        sessionKey: "agent",
-      }),
+  it("clears a cached shared token when the native dashboard selects browser identity", () => {
+    const gatewayUrl = "wss://gateway.example";
+    window["__OPENCLAW_NATIVE_CONTROL_AUTH__"] = { gatewayUrl, token: null };
+    const startup = resolveApplicationStartupSettings(
+      makeUiSettings(gatewayUrl, { token: "shared-owner-token" }),
+      { pathname: "/chat", search: "", hash: "" },
     );
+    expect(startup).toMatchObject({ settings: { gatewayUrl, token: "" }, password: null });
+  });
 
-    const settings = loadSettings();
-    expect(settings.gatewayUrl).toBe("wss://gateway.example:8443/openclaw");
-    expect(settings.token).toBe("");
-    expect(settings.sessionKey).toBe("agent");
-    const scopedKey = "openclaw.control.settings.v1:wss://gateway.example:8443/openclaw";
-    expect(JSON.parse(localStorage.getItem(scopedKey) ?? "{}")).toEqual({
-      gatewayUrl: "wss://gateway.example:8443/openclaw",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      chatPersistCommentary: false,
-      chatAutoScroll: "near-bottom",
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-      textScale: 100,
-      sessionsByGateway: {
-        "wss://gateway.example:8443/openclaw": {
-          sessionKey: "agent",
-          lastActiveSessionKey: "agent",
+  it("strips fragment bootstrap tokens without persisting them", () => {
+    const startup = resolveApplicationStartupSettings(makeUiSettings("wss://gateway.example"), {
+      pathname: "/",
+      search: "",
+      hash: "#gatewayUrl=wss%3A%2F%2Fgateway.example&bootstrapToken=boot-123&bootstrapProfile=owner",
+    });
+    expect(startup.pendingGatewayUrl).toBeNull();
+    expect(startup.pendingGatewayToken).toBeNull();
+    expect(startup.pendingBootstrapToken).toBe("boot-123");
+    expect(startup.pendingBootstrapProfile).toBe("owner");
+    expect(startup.settings.token).toBe("");
+    expect(startup.location).toEqual({ pathname: "/", search: "", hash: "" });
+  });
+
+  it("carries fragment bootstrap tokens with changed gateway URLs", () => {
+    const startup = resolveApplicationStartupSettings(makeUiSettings("wss://gateway-a.example"), {
+      pathname: "/dash",
+      search: "",
+      hash: "#gatewayUrl=wss%3A%2F%2Fgateway-b.example&bootstrapToken=boot-456",
+    });
+    expect(startup.pendingGatewayUrl).toBe("wss://gateway-b.example");
+    expect(startup.pendingGatewayToken).toBeNull();
+    expect(startup.pendingBootstrapToken).toBe("boot-456");
+    expect(startup.pendingBootstrapProfile).toBeNull();
+    expect(startup.location).toEqual({ pathname: "/dash", search: "", hash: "" });
+  });
+
+  it("re-scopes the selected token when native auth changes only the Gateway and password", () => {
+    window["__OPENCLAW_NATIVE_CONTROL_AUTH__"] = {
+      gatewayUrl: "wss://gateway-b.example",
+      password: "next-password",
+    };
+    const initial = makeUiSettings("wss://gateway-a.example", { token: "old-token" });
+    const startup = resolveApplicationStartupSettings(initial, {
+      pathname: "/",
+      search: "",
+      hash: "",
+    });
+    expect(startup.settings.token).toBe("");
+    expect(startup.password).toBe("next-password");
+  });
+
+  it("carries a bounded native client identity into gateway startup", () => {
+    Object.assign(window, {
+      __OPENCLAW_NATIVE_CONTROL_AUTH__: {
+        gatewayUrl: "wss://gateway.example",
+        client: {
+          id: "openclaw-ios",
+          mode: "ui",
+          platform: "iOS 27.0.0",
+          deviceFamily: "iPhone",
+          instanceId: "ios-installation",
+          scopes: ["operator.read", "operator.write"],
         },
       },
     });
-    expect(sessionStorage.length).toBe(0);
+    const startup = resolveApplicationStartupSettings(makeUiSettings("wss://gateway.example"), {
+      pathname: "/chat",
+      search: "",
+      hash: "",
+    });
+    expect(startup.nativeClient).toEqual({
+      clientName: "openclaw-ios",
+      mode: "ui",
+      platform: "iOS 27.0.0",
+      deviceFamily: "iPhone",
+      instanceId: "ios-installation",
+      scopes: ["operator.read", "operator.write"],
+    });
+  });
+});
+
+describe("gateway settings and layout persistence", () => {
+  installSettingsStorageLifecycle();
+
+  beforeEach(() => {
+    setTestLocation({ protocol: "https:", host: "gateway.example:8443", pathname: "/" });
+    vi.stubGlobal("matchMedia", (media: string): MediaQueryList =>
+      createMediaQueryList(media, false),
+    );
   });
 
-  it("loads the current-tab token from sessionStorage", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
+  it("keeps development credentials scoped to the upstream when the Vite target changes", () => {
+    setTestLocation({ protocol: "http:", host: "localhost:5173", pathname: "/" });
+    vi.stubGlobal("OPENCLAW_UI_DEV_SERVER", true);
+    const first = "ws://localhost:18789";
+    const second = "ws://localhost:18790";
+    saveSettings(makeUiSettings(first));
+    persistSessionToken(first, "first-credential");
+    vi.stubGlobal("OPENCLAW_UI_DEV_GATEWAY", { gatewayUrl: second, proxyPath: "/dev-second" });
+    expect(loadSettings()).toMatchObject({ gatewayUrl: second, token: "" });
+    persistSessionToken(second, "second-credential");
+    expect(loadSettings()).toMatchObject({ gatewayUrl: second, token: "second-credential" });
+    expect(resolvePageGatewaySettings(makeUiSettings(first))).toMatchObject({
+      gatewayUrl: second,
+      token: "second-credential",
     });
-
-    const gwUrl = expectedGatewayUrl("");
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "session-token",
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      chatAutoScroll: "near-bottom",
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-      textScale: 100,
-    });
-
-    const settings = loadSettings();
-    expect(settings.gatewayUrl).toBe(gwUrl);
-    expect(settings.token).toBe("session-token");
+    vi.stubGlobal("OPENCLAW_UI_DEV_GATEWAY", { gatewayUrl: first, proxyPath: "/dev-first" });
+    expect(loadSettings()).toMatchObject({ gatewayUrl: first, token: "first-credential" });
   });
 
-  it("does not reuse a session token for a different gatewayUrl", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
+  it("keeps IPv6 dev-page default gateway hosts dialable", () => {
+    setTestLocation({ protocol: "http:", host: "[::1]:5173", pathname: "/" });
+    vi.stubGlobal("OPENCLAW_UI_DEV_SERVER", true);
 
-    const gwUrl = expectedGatewayUrl("");
-    const otherUrl = "wss://other-gateway.example:8443";
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "gateway-a-token",
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      chatAutoScroll: "near-bottom",
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-    });
-
-    saveSettings({
-      gatewayUrl: otherUrl,
-      token: "",
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      chatAutoScroll: "near-bottom",
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-    });
-
-    const settings = loadSettings();
-    expect(settings.gatewayUrl).toBe(gwUrl);
-    expect(settings.token).toBe("gateway-a-token");
+    try {
+      expect(loadSettings().gatewayUrl).toBe("ws://[::1]:18789");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
-  it("does not persist gateway tokens when saving settings", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
+  it("keeps remote-ingress pages on their serving Gateway during development", () => {
+    vi.stubGlobal("OPENCLAW_UI_DEV_SERVER", true);
+    vi.stubGlobal("OPENCLAW_UI_DEV_GATEWAY", {
+      gatewayUrl: "wss://other.example",
+      proxyPath: "/dev-other",
     });
-
-    const gwUrl = expectedGatewayUrl("");
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "memory-only-token",
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-    });
-    const settings = loadSettings();
-    expect(settings.gatewayUrl).toBe(gwUrl);
-    expect(settings.token).toBe("memory-only-token");
-
-    const scopedKey = `openclaw.control.settings.v1:${gwUrl}`;
-    expect(JSON.parse(localStorage.getItem(scopedKey) ?? "{}")).toEqual({
-      gatewayUrl: gwUrl,
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      chatPersistCommentary: false,
-      chatAutoScroll: "near-bottom",
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-      textScale: 100,
-      sessionsByGateway: {
-        [gwUrl]: {
-          sessionKey: "main",
-          lastActiveSessionKey: "main",
-        },
+    vi.stubGlobal("document", {
+      documentElement: {
+        getAttribute: (name: string) => (name === "data-openclaw-remote-ingress" ? "true" : null),
       },
     });
-    expect(sessionStorage.length).toBe(1);
+
+    try {
+      expect(loadSettings().gatewayUrl).toBe("wss://gateway.example:8443");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
-  it("persists sidebar customization across save and load, normalizing bad values", () => {
+  it("binds standalone documents to the page Gateway without persisting a selection", () => {
     setTestLocation({
       protocol: "https:",
       host: "gateway.example:8443",
-      pathname: "/",
+      pathname: "/openclaw/approve/exec%3A1",
     });
-
-    const gwUrl = expectedGatewayUrl("");
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "",
+    setControlUiBasePath("/openclaw");
+    const remote = makeUiSettings("wss://remote.example:8443", {
+      sessionKey: "agent:remote:main",
+      lastActiveSessionKey: "agent:remote:main",
+    });
+    const sessionCredential = ["page", "session", "credential"].join("-");
+    persistSessionToken(expectedGatewayUrl("/openclaw"), sessionCredential);
+    const before = [...Array(localStorage.length)].map((_, index) => localStorage.key(index));
+    expect(resolvePageGatewaySettings(remote)).toMatchObject({
+      gatewayUrl: expectedGatewayUrl("/openclaw"),
+      token: sessionCredential,
       sessionKey: "main",
       lastActiveSessionKey: "main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      chatAutoScroll: "near-bottom",
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["sessions", "cron"],
-      sidebarMoreExpanded: true,
-      borderRadius: 50,
-      textScale: 100,
     });
-
-    expect(loadSettings().sidebarPinnedRoutes).toEqual(["sessions", "cron"]);
-    expect(loadSettings().sidebarMoreExpanded).toBe(true);
-
-    // Corrupt the persisted list; load falls back to the default pinned set.
-    const scopedKey = `openclaw.control.settings.v1:${gwUrl}`;
-    const persisted = JSON.parse(localStorage.getItem(scopedKey) ?? "{}") as Record<
-      string,
-      unknown
-    >;
-    persisted.sidebarPinnedRoutes = "sessions";
-    persisted.sidebarMoreExpanded = "yes";
-    localStorage.setItem(scopedKey, JSON.stringify(persisted));
-
-    expect(loadSettings().sidebarPinnedRoutes).toEqual(["overview"]);
-    expect(loadSettings().sidebarMoreExpanded).toBe(false);
+    expect([...Array(localStorage.length)].map((_, index) => localStorage.key(index))).toEqual(
+      before,
+    );
   });
 
-  it("normalizes persisted text scale to the nearest supported stop", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
+  it("clears the current-tab token explicitly", () => {
     const gwUrl = expectedGatewayUrl("");
-    localStorage.setItem(
-      `openclaw.control.settings.v1:${gwUrl}`,
-      JSON.stringify({
-        gatewayUrl: gwUrl,
-        textScale: 123,
-      }),
-    );
-
-    expect(loadSettings().textScale).toBe(125);
-  });
-
-  it("loads valid chat auto-scroll modes and normalizes invalid values", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
-    const gwUrl = expectedGatewayUrl("");
-    localStorage.setItem(
-      `openclaw.control.settings.v1:${gwUrl}`,
-      JSON.stringify({
-        gatewayUrl: gwUrl,
-        chatAutoScroll: "off",
-      }),
-    );
-    expect(loadSettings().chatAutoScroll).toBe("off");
-
-    localStorage.setItem(
-      `openclaw.control.settings.v1:${gwUrl}`,
-      JSON.stringify({
-        gatewayUrl: gwUrl,
-        chatAutoScroll: "disabled",
-      }),
-    );
-    expect(loadSettings().chatAutoScroll).toBe("near-bottom");
-  });
-
-  it("clears the current-tab token when saving an empty token", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
-    const gwUrl = expectedGatewayUrl("");
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "stale-token",
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-    });
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "",
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-    });
-
+    persistSessionToken(gwUrl, "stale-token");
+    expect(loadSettings().token).toBe("stale-token");
+    persistSessionToken(gwUrl, "");
     expect(loadSettings().token).toBe("");
     expect(sessionStorage.length).toBe(0);
   });
 
-  it("persists themeMode and navWidth alongside the selected theme", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
-    const gwUrl = expectedGatewayUrl("");
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "",
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-      theme: "dash",
-      themeMode: "light",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 320,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-    });
-
-    const scopedKey = `openclaw.control.settings.v1:${gwUrl}`;
-    const persisted = JSON.parse(localStorage.getItem(scopedKey) ?? "{}") as Record<
-      string,
-      unknown
-    >;
-    expect(persisted.theme).toBe("dash");
-    expect(persisted.themeMode).toBe("light");
-    expect(persisted.navWidth).toBe(320);
-  });
-
-  it("persists the browser-local custom theme payload when present", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
-    const gwUrl = expectedGatewayUrl("");
-    const customTheme = createImportedCustomThemeFixture();
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "",
-      sessionKey: "main",
-      lastActiveSessionKey: "main",
-      theme: "custom",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-      customTheme,
-    });
-
-    const settings = loadSettings();
-    expect(settings.theme).toBe("custom");
-    expect(settings.customTheme?.label).toBe("Light Green");
-    expect(settings.customTheme?.themeId).toBe("cmlhfpjhw000004l4f4ax3m7z");
-  });
-
-  it("falls back to claw when persisted custom theme data is invalid", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
-    const gwUrl = expectedGatewayUrl("");
-    localStorage.setItem(
-      `openclaw.control.settings.v1:${gwUrl}`,
-      JSON.stringify({
-        gatewayUrl: gwUrl,
-        theme: "custom",
-        themeMode: "dark",
-        chatShowThinking: true,
-        chatShowToolCalls: true,
-        splitRatio: 0.6,
-        navCollapsed: false,
-        navWidth: 220,
-        sidebarPinnedRoutes: ["overview"],
-        sidebarMoreExpanded: false,
-        borderRadius: 50,
-        customTheme: {
-          sourceUrl: "https://tweakcn.com/themes/broken",
-          themeId: "broken",
-          label: "Broken",
-          importedAt: "2026-04-22T00:00:00.000Z",
-          light: {},
-          dark: {},
-        },
-        sessionsByGateway: {
-          [gwUrl]: {
-            sessionKey: "main",
-            lastActiveSessionKey: "main",
-          },
-        },
-      }),
-    );
-
-    const settings = loadSettings();
-    expect(settings.theme).toBe("claw");
-    expect(settings.themeMode).toBe("dark");
-  });
-
-  it("scopes persisted session selection per gateway", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway-a.example:8443",
-      pathname: "/",
-    });
-
-    const gwUrl = expectedGatewayUrl("");
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "",
-      sessionKey: "agent:test_old:main",
-      lastActiveSessionKey: "agent:test_old:main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
-    });
-
-    const settings = loadSettings();
-    expect(settings.gatewayUrl).toBe(gwUrl);
-    expect(settings.sessionKey).toBe("agent:test_old:main");
-    expect(settings.lastActiveSessionKey).toBe("agent:test_old:main");
-  });
-
-  it("caps persisted session scopes to the most recent gateways", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
-    const gwUrl = expectedGatewayUrl("");
-    const scopedKey = `openclaw.control.settings.v1:wss://gateway.example:8443`;
-
-    // Pre-seed sessionsByGateway with 11 stale gateway entries so the next
-    // saveSettings call pushes the total to 12 and triggers the cap (10).
-    const staleEntries: Record<string, { sessionKey: string; lastActiveSessionKey: string }> = {};
-    for (let i = 0; i < 11; i += 1) {
-      staleEntries[`wss://stale-${i}.example:8443`] = {
-        sessionKey: `agent:stale_${i}:main`,
-        lastActiveSessionKey: `agent:stale_${i}:main`,
-      };
+  it("isolates remembered sessions and selected agents across inferred base paths", () => {
+    function visit(base: string) {
+      setTestLocation({ protocol: "http:", host: "multi.example:8443", pathname: `/${base}/chat` });
     }
-    localStorage.setItem(scopedKey, JSON.stringify({ sessionsByGateway: staleEntries }));
-
-    saveSettings({
-      gatewayUrl: gwUrl,
-      token: "",
-      sessionKey: "agent:current:main",
-      lastActiveSessionKey: "agent:current:main",
-      theme: "claw",
-      themeMode: "system",
-      chatShowThinking: true,
-      chatShowToolCalls: true,
-      splitRatio: 0.6,
-      navCollapsed: false,
-      navWidth: 220,
-      sidebarPinnedRoutes: ["overview"],
-      sidebarMoreExpanded: false,
-      borderRadius: 50,
+    const selection = (id: string) => ({
+      sessionKey: `agent:${id}:main`,
+      lastActiveSessionKey: `agent:${id}:main`,
+      selectedAgentId: id,
     });
-
-    const persisted = JSON.parse(localStorage.getItem(scopedKey) ?? "{}");
-
-    const scopedSessions = persisted.sessionsByGateway as Record<
-      string,
-      { sessionKey: string; lastActiveSessionKey: string }
-    >;
-    expect(scopedSessions["wss://gateway.example:8443"]).toEqual({
-      sessionKey: "agent:current:main",
-      lastActiveSessionKey: "agent:current:main",
-    });
-    expect(Object.keys(scopedSessions)).toEqual([
-      "wss://stale-2.example:8443",
-      "wss://stale-3.example:8443",
-      "wss://stale-4.example:8443",
-      "wss://stale-5.example:8443",
-      "wss://stale-6.example:8443",
-      "wss://stale-7.example:8443",
-      "wss://stale-8.example:8443",
-      "wss://stale-9.example:8443",
-      "wss://stale-10.example:8443",
-      "wss://gateway.example:8443",
-    ]);
-  });
-
-  it("persists local user identity separately from gateway settings", () => {
-    setTestLocation({
-      protocol: "https:",
-      host: "gateway.example:8443",
-      pathname: "/",
-    });
-
-    saveLocalUserIdentity({ name: "Buns", avatar: "🦞" });
-
-    expect(loadLocalUserIdentity()).toEqual({
-      name: "Buns",
-      avatar: "🦞",
-    });
-    expect(JSON.parse(localStorage.getItem("openclaw.control.user.v1") ?? "{}")).toEqual({
-      name: "Buns",
-      avatar: "🦞",
+    for (const id of ["a", "b"]) {
+      visit(`gateway-${id}`);
+      expect(loadSettings().gatewayUrl).toBe(`ws://multi.example:8443/gateway-${id}`);
+      saveSettings(
+        makeUiSettings(`wss://remote-${id}.example`, {
+          ...selection(id),
+          selectedAgentId: ` ${id.toUpperCase()} `,
+        }),
+      );
+    }
+    for (const id of ["a", "b"]) {
+      visit(`gateway-${id}`);
+      expect(loadSettings()).toMatchObject({
+        gatewayUrl: `wss://remote-${id}.example`,
+        ...selection(id),
+      });
+    }
+    expect(loadGatewaySessionSelection("wss://remote-a.example")).toEqual({
+      sessionKey: "agent:a:main",
+      lastActiveSessionKey: "agent:a:main",
+      selectedAgentId: "a",
     });
   });
 
-  it("normalizes invalid local user identity values on load", () => {
-    localStorage.setItem(
-      "openclaw.control.user.v1",
-      JSON.stringify({
-        name: "  ",
-        avatar: "https://example.com/avatar.png",
+  it("persists and parses a chat split layout", () => {
+    const chatSplitLayout = {
+      columns: [
+        { id: "c1", panes: [{ id: "p1", sessionKey: "main" }], paneWeights: [1] },
+        { id: "c2", panes: [{ id: "p2", sessionKey: "agent:main:work" }], paneWeights: [1] },
+      ],
+      columnWeights: [0.4, 0.6],
+      activePaneId: "p2",
+    };
+    saveSettings({ ...loadSettings(), chatSplitLayout });
+    expect(loadSettings().chatSplitLayout).toEqual(chatSplitLayout);
+  });
+
+  it("round-trips per-session dashboard tabs and docks while dropping legacy face", () => {
+    const boardSessionViews = {
+      main: { activeTabId: "research", reopenDockByTab: { research: "left" } },
+      legacy: { activeTabId: "notes" },
+    };
+    writeStored({
+      boardSessionViews: {
+        ...boardSessionViews,
+        legacy: { ...boardSessionViews.legacy, face: "grid" },
+      },
+    });
+    expect(loadSettings().boardSessionViews).toEqual(boardSessionViews);
+    saveSettings(loadSettings());
+    expect(loadSettings().boardSessionViews).toEqual(boardSessionViews);
+  });
+
+  it("normalizes and round-trips per-session sidebar layouts", () => {
+    const valid = openSlot({ columns: [] }, "discussion");
+    writeStored({ sidebarSessionLayouts: { main: valid, corrupt: { columns: "invalid" } } });
+    const expected = {
+      main: valid,
+      corrupt: { columns: [], open: false, expanded: false },
+    };
+    expect(loadSettings().sidebarSessionLayouts).toMatchObject(expected);
+    saveSettings(loadSettings());
+    expect(loadSettings().sidebarSessionLayouts).toMatchObject(expected);
+  });
+
+  it.each([
+    [" Research ", "research"],
+    [null, null],
+  ])(
+    "normalizes remembered team scope %j without conflating all agents and unset",
+    (value, expected) => {
+      writeStored({ sidebarPreTeamScope: value });
+      const settings = loadSettings();
+      expect(settings.sidebarPreTeamScope).toBe(expected);
+      saveSettings(settings);
+      expect(loadSettings().sidebarPreTeamScope).toBe(expected);
+      expect(Object.hasOwn(readStored(), "sidebarPreTeamScope")).toBe(expected !== undefined);
+    },
+  );
+
+  it("persists rail shortcuts across save and load, normalizing bad values", () => {
+    const gwUrl = expectedGatewayUrl("");
+    saveSettings(
+      makeUiSettings(gwUrl, {
+        sidebarEntries: ["route:tasks", "route:cron"],
+        textScale: 100,
+        navCollapsed: true,
       }),
     );
+    expect(loadSettings().sidebarEntries).toEqual(["route:cron"]);
+    expect(readStored().railShortcuts).toEqual(["route:tasks", "route:cron"]);
+    expect(readStored()).not.toHaveProperty("sidebarEntries");
+    expect(loadSettings().navWidth).toBe(258);
+    expect(readStored()).not.toHaveProperty("navCollapsed");
 
-    expect(loadLocalUserIdentity()).toEqual({
-      name: null,
-      avatar: null,
+    writeStored({
+      ...readStored(),
+      railShortcuts: "route:tasks",
+      navWidth: 220,
+      navCollapsed: true,
     });
+    expect(loadSettings().sidebarEntries).toEqual(DEFAULT_SIDEBAR_ENTRIES);
+    expect(loadSettings().navWidth).toBe(258);
+    expect(loadSettings().navCollapsed).toBe(false);
   });
 
-  it("removes the persisted local user identity when cleared", () => {
-    saveLocalUserIdentity({ name: "Buns", avatar: "data:image/png;base64,AAA" });
-    saveLocalUserIdentity({ name: null, avatar: null });
+  it.each(["direct save", "unrelated locale patch"])(
+    "keeps legacy sidebar order and pins out of rail shortcuts through %s",
+    (action) => {
+      const gatewayUrl = expectedGatewayUrl("");
+      const sessionsByGateway = {
+        [gatewayUrl]: { sessionKey: "agent:main:work", lastActiveSessionKey: "agent:main:work" },
+      };
+      const sidebarEntries = ["route:chat", "route:activity", "route:usage", "route:cron"];
+      const sidebarPinnedRoutes = ["workboard", "usage", "tasks", "usage", "worktrees", 7];
+      writeStored({
+        gatewayUrl,
+        theme: "claw",
+        themeMode: "dark",
+        navWidth: 300,
+        sessionsByGateway,
+        sidebarEntries,
+        sidebarPinnedRoutes,
+      });
+      if (action === "unrelated locale patch") {
+        patchSettings({ locale: "de" });
+      }
+      const settings = loadSettings();
+      expect(settings).toMatchObject({
+        gatewayUrl,
+        sessionKey: "agent:main:work",
+        lastActiveSessionKey: "agent:main:work",
+        themeMode: "dark",
+        navWidth: 300,
+      });
+      expect(settings.sidebarEntries).toEqual(DEFAULT_SIDEBAR_ENTRIES);
+      saveSettings(settings);
+      expect(readStored().sessionsByGateway).toEqual(sessionsByGateway);
+      expect(readStored()).toMatchObject({
+        sidebarEntries,
+        sidebarPinnedRoutes,
+        railShortcuts: DEFAULT_SIDEBAR_ENTRIES,
+      });
+      expect(loadSettings()).toEqual(settings);
+    },
+  );
 
-    expect(loadLocalUserIdentity()).toEqual({
-      name: null,
-      avatar: null,
+  it("persists roster mode and defaults invalid stored modes to chip", () => {
+    saveSettings({ ...loadSettings(), sidebarAgentsMode: "roster" });
+    expect(loadSettings().sidebarAgentsMode).toBe("roster");
+    writeStored({ sidebarAgentsMode: "invalid" });
+    expect(loadSettings().sidebarAgentsMode).toBe("chip");
+  });
+
+  it("preserves an older browser-panel preference through external opt-in, reload, and opt-out", () => {
+    setTestLocation({ protocol: "https:", host: "gateway.example", pathname: "/" });
+    const gatewayUrl = "wss://gateway.example";
+    const retained = { openLinksInControlUiBrowser: true, navWidth: 312 };
+    writeStored({ gatewayUrl, ...retained }, gatewayUrl);
+    expect(loadSettings().openLinksExternally).not.toBe(true);
+    for (const enabled of [true, false]) {
+      patchSettings({ openLinksExternally: enabled });
+      const reloaded = loadUiPreferences(gatewayUrl);
+      expect(reloaded.openLinksExternally === true).toBe(enabled);
+      expect(reloaded).toMatchObject(retained);
+      expect(readStored(gatewayUrl)).toMatchObject(retained);
+    }
+    expect(loadUiPreferences("wss://other.example").openLinksExternally).not.toBe(true);
+  });
+
+  it("publishes profile readiness only when requested", () => {
+    setTestLocation({ protocol: "https:", host: "gateway.example", pathname: "/" });
+    const initial = loadSettings();
+    const { gateway } = createGatewayStoreTestStore({ settings: initial });
+    const theme = createApplicationTheme(initial, gateway);
+    theme.refresh();
+    const listener = vi.fn();
+    theme.subscribe(listener);
+    try {
+      const navigation = createApplicationNavigationPreferences(theme);
+      const { sidebarEntries: entries, pinnedAgentIds: pinnedAgents } = navigation.snapshot;
+      patchSettings({ sessionKey: "agent:main:second", lastActiveSessionKey: "agent:main:second" });
+      expect(theme.settings.sessionKey).toBe("agent:main:second");
+      expect(navigation.snapshot.sidebarEntries).toBe(entries);
+      expect(navigation.snapshot.pinnedAgentIds).toBe(pinnedAgents);
+      listener.mockClear();
+      theme.refresh();
+      expect(listener).not.toHaveBeenCalled();
+      theme.refresh({ notify: true });
+      expect(listener).toHaveBeenCalledOnce();
+    } finally {
+      theme.dispose();
+      gateway.stop();
+    }
+  });
+
+  it("keeps live preferences scoped through cross-tab edits, gateway switches, and credential rotation", async () => {
+    setTestLocation({ protocol: "https:", host: "gateway-a.example", pathname: "/" });
+    const events = new EventTarget();
+    vi.stubGlobal("addEventListener", events.addEventListener.bind(events));
+    vi.stubGlobal("removeEventListener", events.removeEventListener.bind(events));
+    const first = {
+      ...loadSettings(),
+      realtimeTalkInputDeviceId: "mic-a",
+      chatSendShortcut: "modifier-enter" as const,
+    };
+    const second = {
+      ...first,
+      gatewayUrl: "wss://gateway-b.example",
+      realtimeTalkInputDeviceId: "mic-b",
+      chatSendShortcut: "enter" as const,
+    };
+    saveSettings(first);
+    saveSettings(second);
+    const { gateway } = createGatewayStoreTestStore({ settings: first });
+    const theme = createApplicationTheme(first, gateway);
+    try {
+      resetServerUiPrefsSync();
+      const key = `openclaw.control.settings.v1:${first.gatewayUrl}`;
+      const next = {
+        ...JSON.parse(localStorage.getItem(key) ?? "{}"),
+        realtimeTalkInputDeviceId: "cross-tab-mic",
+      };
+      localStorage.setItem(key, JSON.stringify(next));
+      const credentialReads = vi.spyOn(sessionStorage, "getItem");
+      events.dispatchEvent(Object.assign(new Event("storage"), { key }));
+      expect(theme.settings.realtimeTalkInputDeviceId).toBe("cross-tab-mic");
+      expect(credentialReads).not.toHaveBeenCalled();
+      expect(theme.settings).not.toHaveProperty("token");
+
+      const background = selectBackgroundSource({ kind: "none" });
+      saveBackgroundPreference(first.gatewayUrl, background);
+      events.dispatchEvent(
+        Object.assign(new Event("storage"), {
+          key: backgroundPreferenceStorageKey(first.gatewayUrl),
+        }),
+      );
+      expect(theme.settings.background).toEqual(background);
+      saveBackgroundPreference(second.gatewayUrl, selectBackgroundSource({ kind: "theme" }));
+      events.dispatchEvent(
+        Object.assign(new Event("storage"), {
+          key: backgroundPreferenceStorageKey(second.gatewayUrl),
+        }),
+      );
+      expect(theme.settings.background).toEqual(background);
+      expect(credentialReads).not.toHaveBeenCalled();
+
+      const selectionKey = `openclaw.control.currentGateway.v1:${first.gatewayUrl}`;
+      localStorage.setItem(selectionKey, second.gatewayUrl);
+      events.dispatchEvent(Object.assign(new Event("storage"), { key: selectionKey }));
+      expect.soft(loadSettings().gatewayUrl).toBe(first.gatewayUrl);
+      expect
+        .soft(resolveServerUiPrefState({}, "chatSendShortcut", first.gatewayUrl).value)
+        .toBe("modifier-enter");
+      expect
+        .soft(
+          applyServerUiPrefs(
+            { ui: { prefs: { chatSendShortcut: "enter" } } },
+            {
+              scope: first.gatewayUrl,
+              onApplied: vi.fn(),
+            },
+          ),
+        )
+        .toBe(true);
+      expect.soft(theme.settings.chatSendShortcut).toBe("enter");
+      patchSettings({ chatSendShortcut: "modifier-enter" });
+      expect(theme.settings.chatSendShortcut).toBe("modifier-enter");
+      patchSettings({ chatSendShortcut: "enter" });
+      expect(theme.settings.gatewayUrl).toBe(first.gatewayUrl);
+      expect(JSON.parse(localStorage.getItem(key) ?? "{}").realtimeTalkInputDeviceId).toBe(
+        "cross-tab-mic",
+      );
+      gateway.connect({ gatewayUrl: second.gatewayUrl });
+      expect(theme.settings.realtimeTalkInputDeviceId).toBe("mic-b");
+      gateway.connect({ gatewayUrl: first.gatewayUrl });
+      expect(theme.settings.realtimeTalkInputDeviceId).toBe("cross-tab-mic");
+      expect(theme.settings.chatSendShortcut).toBe("enter");
+
+      persistSessionToken(first.gatewayUrl, "synthetic-rotated-credential");
+      credentialReads.mockClear();
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          ...JSON.parse(localStorage.getItem(key) ?? "{}"),
+          composerHoldToRecord: false,
+        }),
+      );
+      expect(loadSettings()).not.toHaveProperty("composerHoldToRecord");
+      credentialReads.mockClear();
+      patchSettings({ chatSendShortcut: "enter" });
+      expect(credentialReads.mock.calls.map(([readKey]) => readKey)).toEqual([
+        `openclaw.control.token.v1:${first.gatewayUrl}`,
+      ]);
+      expect(JSON.parse(localStorage.getItem(key) ?? "{}")).not.toHaveProperty(
+        "composerHoldToRecord",
+      );
+      expect(JSON.parse(localStorage.getItem(key) ?? "{}")).not.toHaveProperty("token");
+      expect(loadSettings().token).toBe("synthetic-rotated-credential");
+    } finally {
+      resetServerUiPrefsSync();
+      theme.dispose();
+      gateway.stop();
+      await vi.dynamicImportSettled();
+    }
+  });
+
+  it("retains live private-storage edits and releases the mounted preference owner", () => {
+    setTestLocation({ protocol: "https:", host: "gateway.example", pathname: "/" });
+    const initial = loadSettings();
+    const { gateway } = createGatewayStoreTestStore({ settings: initial });
+    const theme = createApplicationTheme(initial, gateway);
+    try {
+      vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+        throw new Error("Storage unavailable");
+      });
+      patchSettings({ realtimeTalkInputDeviceId: "private-mic" });
+      expect(theme.settings.realtimeTalkInputDeviceId).toBe("private-mic");
+      const reads = vi.spyOn(sessionStorage, "getItem");
+      expect(theme.settings.realtimeTalkInputDeviceId).toBe("private-mic");
+      expect(reads).not.toHaveBeenCalled();
+      theme.dispose();
+      patchSettings({ realtimeTalkInputDeviceId: "after-dispose" });
+      expect(theme.settings.realtimeTalkInputDeviceId).toBe("private-mic");
+    } finally {
+      theme.dispose();
+      gateway.stop();
+    }
+  });
+
+  it("rejects non-object settings instead of caching them as a gateway record", () => {
+    const gatewayUrl = expectedGatewayUrl("");
+    localStorage.setItem(`openclaw.control.settings.v1:${gatewayUrl}`, "[]");
+    expect(readSettingsForGateway(localStorage, gatewayUrl)).toBeNull();
+  });
+
+  it("normalizes persisted text scale to the nearest supported stop", () => {
+    writeStored({ gatewayUrl: expectedGatewayUrl(""), textScale: 123 });
+    expect(loadSettings().textScale).toBe(125);
+  });
+
+  it("falls back to claw when persisted custom theme palettes are invalid", () => {
+    writeStored({
+      theme: "custom",
+      themeMode: "dark",
+      customTheme: {
+        ...createImportedCustomThemeFixture(),
+        light: {},
+        dark: {},
+      },
     });
-    expect(localStorage.getItem("openclaw.control.user.v1")).toBeNull();
+    expect(loadSettings()).toMatchObject({ theme: "claw", themeMode: "dark" });
+  });
+
+  it("round-trips explicit camera intent and rejects invalid stored values", () => {
+    for (const talkCameraAutoEnable of [true, false]) {
+      saveSettings({ ...loadSettings(), talkCameraAutoEnable });
+      expect(readStored().talkCameraAutoEnable).toBe(talkCameraAutoEnable);
+      expect(loadSettings().talkCameraAutoEnable).toBe(talkCameraAutoEnable);
+    }
+    writeStored({ talkCameraAutoEnable: "true" });
+    expect(loadSettings().talkCameraAutoEnable).toBeUndefined();
+  });
+
+  it("persists pinned agents and normalizes duplicate or malformed entries", () => {
+    saveSettings({ ...loadSettings(), pinnedAgentIds: ["main", "research"] });
+    expect(loadSettings().pinnedAgentIds).toEqual(["main", "research"]);
+    writeStored({ pinnedAgentIds: ["main", "main", 7, "  ", " research "] });
+    expect(loadSettings().pinnedAgentIds).toEqual(["main", "research"]);
+  });
+
+  it("keeps the latest created agent scoped to its Gateway", () => {
+    const firstGateway = "wss://first.example";
+    const secondGateway = "wss://second.example";
+    patchSettings(
+      { gatewayUrl: firstGateway, sidebarRecentlyCreatedAgentId: "bot-first" },
+      {
+        selectGateway: false,
+      },
+    );
+    patchSettings(
+      { gatewayUrl: secondGateway, sidebarRecentlyCreatedAgentId: "bot-second" },
+      {
+        selectGateway: false,
+      },
+    );
+    expect(loadSettings(firstGateway).sidebarRecentlyCreatedAgentId).toBe("bot-first");
+    expect(loadSettings(secondGateway).sidebarRecentlyCreatedAgentId).toBe("bot-second");
+    writeStored({ sidebarRecentlyCreatedAgentId: 7 }, firstGateway);
+    expect(loadSettings(firstGateway).sidebarRecentlyCreatedAgentId).toBeUndefined();
   });
 });

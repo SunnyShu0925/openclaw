@@ -1,9 +1,19 @@
-// Covers extra-params stream wrapper composition across provider families.
+import assert from "node:assert/strict";
+import {
+  createBoundaryAwareStreamFnForModel,
+  resolveWrappedOutputReservation,
+} from "@openclaw/ai/transports";
 import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
 import type { Context, Model, SimpleStreamOptions } from "openclaw/plugin-sdk/llm";
 import { createAssistantMessageEventStream } from "openclaw/plugin-sdk/llm";
+import { buildProviderStreamFamilyHooks } from "openclaw/plugin-sdk/provider-stream-family";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { testing as extraParamsTesting } from "./embedded-agent-runner/extra-params.js";
+import {
+  testing as extraParamsTesting,
+  type WrapProviderStreamFnParams,
+} from "./embedded-agent-runner/extra-params.test-support.js";
+import { makeProviderModelFixture } from "./test-helpers/provider-model-fixture.js";
+import { createZeroUsageFixture } from "./test-helpers/usage-fixtures.js";
 
 vi.mock("../plugins/provider-hook-runtime.js", () => ({
   clearProviderRuntimePluginCacheForTest: vi.fn(),
@@ -11,98 +21,24 @@ vi.mock("../plugins/provider-hook-runtime.js", () => ({
     buildHookProviderCacheKey: () => "test-provider-hook-cache-key",
     clearProviderRuntimePluginCacheForTest: vi.fn(),
   },
-  prepareProviderExtraParams: () => undefined,
-  resolveProviderExtraParamsForTransport: () => undefined,
-  wrapProviderStreamFn: (params: { context: { streamFn?: StreamFn } }) => params.context.streamFn,
+  ensureProviderRuntimePluginHandle: vi.fn(),
+  getModelProviderRuntimePluginHandle: () => undefined,
 }));
 
-vi.mock("./codex-native-web-search.js", () => ({
-  patchCodexNativeWebSearchPayload: (params: {
-    payload: unknown;
-    config?: {
-      tools?: {
-        web?: {
-          search?: {
-            openaiCodex?: {
-              mode?: string;
-              allowedDomains?: string[];
-            };
-          };
-        };
-      };
-    };
-  }) => {
-    if (!params.payload || typeof params.payload !== "object") {
-      return { status: "payload_not_object" };
-    }
-    const payload = params.payload as { tools?: Array<Record<string, unknown>> };
-    if (payload.tools?.some((tool) => tool.type === "web_search")) {
-      return { status: "native_tool_already_present" };
-    }
-    const nativeConfig = params.config?.tools?.web?.search?.openaiCodex;
-    payload.tools = [
-      ...(payload.tools ?? []),
-      {
-        type: "web_search",
-        external_web_access: nativeConfig?.mode === "live",
-        ...(nativeConfig?.allowedDomains
-          ? { filters: { allowed_domains: nativeConfig.allowedDomains } }
-          : {}),
+function createAuthenticatedNativeSearchConfig(openaiCodex: {
+  enabled: boolean;
+  mode: "live" | "cached";
+  allowedDomains?: string[];
+}) {
+  return {
+    auth: {
+      profiles: {
+        "openai:default": { provider: "openai", mode: "oauth" },
       },
-    ];
-    return { status: "injected" };
-  },
-  resolveCodexNativeSearchActivation: (params: {
-    config?: {
-      auth?: { profiles?: Record<string, { provider?: string }> };
-      tools?: {
-        web?: {
-          search?: {
-            enabled?: boolean;
-            openaiCodex?: { enabled?: boolean; mode?: string };
-          };
-        };
-      };
-    };
-    modelProvider?: string;
-    modelApi?: string;
-  }) => {
-    const search = params.config?.tools?.web?.search;
-    const codex = search?.openaiCodex;
-    const nativeEligible =
-      params.modelProvider === "openai" || params.modelApi === "openai-chatgpt-responses";
-    const hasRequiredAuth =
-      params.modelProvider !== "openai" ||
-      Object.values(params.config?.auth?.profiles ?? {}).some(
-        (profile) => profile.provider === "openai",
-      );
-    const active =
-      search?.enabled !== false && codex?.enabled === true && nativeEligible && hasRequiredAuth;
-    return {
-      globalWebSearchEnabled: search?.enabled !== false,
-      codexNativeEnabled: codex?.enabled === true,
-      codexMode: codex?.mode === "live" ? "live" : "cached",
-      nativeEligible,
-      hasRequiredAuth,
-      state: active ? "native_active" : "managed_only",
-      ...(active ? {} : { inactiveReason: "test_inactive" }),
-    };
-  },
-}));
-
-const ANTHROPIC_DEFAULT_BETAS = [
-  "fine-grained-tool-streaming-2025-05-14",
-  "interleaved-thinking-2025-05-14",
-];
-const ANTHROPIC_CONTEXT_1M_BETA = "context-1m-2025-08-07";
-const ANTHROPIC_OAUTH_BETAS = ["oauth-2025-04-20", "claude-code-20250219"];
-
-const XAI_FAST_MODEL_IDS = new Map<string, string>([
-  ["grok-3", "grok-3-fast"],
-  ["grok-3-mini", "grok-3-mini-fast"],
-  ["grok-4", "grok-4-fast"],
-  ["grok-4-0709", "grok-4-fast"],
-]);
+    },
+    tools: { web: { search: { enabled: true, openaiCodex } } },
+  };
+}
 
 function firstTransportHookCall(mock: { mock: { calls: unknown[][] } }): Record<string, unknown> {
   const call = mock.mock.calls[0]?.[0];
@@ -112,208 +48,8 @@ function firstTransportHookCall(mock: { mock: { calls: unknown[][] } }): Record<
   return call as Record<string, unknown>;
 }
 
-function createTestXaiFastModeWrapper(
-  baseStreamFn: StreamFn | undefined,
-  fastMode: boolean,
-): StreamFn {
-  // xAI fast mode swaps known model ids before the request reaches the base
-  // stream function, mirroring the provider wrapper without network calls.
-  return (model, context, options) => {
-    if (!fastMode || model.api !== "openai-completions" || model.provider !== "xai") {
-      return (
-        baseStreamFn ??
-        (() => {
-          throw new Error("missing stream function");
-        })
-      )(model, context, options);
-    }
-
-    const fastModelId = XAI_FAST_MODEL_IDS.get(model.id.trim());
-    return (
-      baseStreamFn ??
-      (() => {
-        throw new Error("missing stream function");
-      })
-    )(fastModelId ? { ...model, id: fastModelId } : model, context, options);
-  };
-}
-
-function stripTestXaiUnsupportedStrictFlag(tool: unknown): unknown {
-  if (!tool || typeof tool !== "object") {
-    return tool;
-  }
-  const toolObj = tool as Record<string, unknown>;
-  const fn = toolObj.function;
-  if (!fn || typeof fn !== "object") {
-    return tool;
-  }
-  const fnObj = fn as Record<string, unknown>;
-  if (typeof fnObj.strict !== "boolean") {
-    return tool;
-  }
-  const nextFunction = { ...fnObj };
-  delete nextFunction.strict;
-  return { ...toolObj, function: nextFunction };
-}
-
-function createTestXaiPayloadCompatibilityWrapper(baseStreamFn: StreamFn | undefined): StreamFn {
-  // xAI rejects OpenAI-specific reasoning and strict tool-schema fields, so the
-  // wrapper removes those from the outgoing payload.
-  return (model, context, options) => {
-    const underlying =
-      baseStreamFn ??
-      (() => {
-        throw new Error("missing stream function");
-      });
-    const originalOnPayload = options?.onPayload;
-    return underlying(model, context, {
-      ...options,
-      onPayload: (payload) => {
-        if (payload && typeof payload === "object") {
-          const payloadObj = payload as Record<string, unknown>;
-          if (Array.isArray(payloadObj.tools)) {
-            payloadObj.tools = payloadObj.tools.map((tool) =>
-              stripTestXaiUnsupportedStrictFlag(tool),
-            );
-          }
-          delete payloadObj.reasoning;
-          delete payloadObj.reasoningEffort;
-          delete payloadObj.reasoning_effort;
-        }
-        return originalOnPayload?.(payload, model);
-      },
-    });
-  };
-}
-
-function createTestToolStreamWrapper(
-  baseStreamFn: StreamFn | undefined,
-  enabled: boolean,
-): StreamFn {
-  return (model, context, options) => {
-    const underlying =
-      baseStreamFn ??
-      (() => {
-        throw new Error("missing stream function");
-      });
-    const originalOnPayload = options?.onPayload;
-    return underlying(model, context, {
-      ...options,
-      onPayload: (payload) => {
-        if (enabled && payload && typeof payload === "object") {
-          (payload as Record<string, unknown>).tool_stream = true;
-        }
-        return originalOnPayload?.(payload, model);
-      },
-    });
-  };
-}
-
-function resolveAnthropicBetas(
-  extraParams: Record<string, unknown> | undefined,
-  _modelId: string,
-): string[] {
-  const configuredBetas = Array.isArray(extraParams?.anthropicBeta)
-    ? extraParams.anthropicBeta.filter((value): value is string => typeof value === "string")
-    : [];
-  return configuredBetas.filter((beta) => beta !== ANTHROPIC_CONTEXT_1M_BETA);
-}
-
-function resolveAnthropicServiceTier(extraParams: Record<string, unknown> | undefined) {
-  const serviceTier = extraParams?.service_tier ?? extraParams?.serviceTier;
-  return serviceTier === "auto" || serviceTier === "standard_only" ? serviceTier : undefined;
-}
-
-function resolveAnthropicFastMode(extraParams: Record<string, unknown> | undefined) {
-  return typeof extraParams?.fastMode === "boolean" ? extraParams.fastMode : undefined;
-}
-
-function isAnthropicOauthApiKey(apiKey: unknown): boolean {
-  return typeof apiKey === "string" && apiKey.startsWith("sk-ant-oat");
-}
-
-function isAnthropicGa1MModel(modelId: string): boolean {
-  return /^(claude-opus-4[-.]6|claude-opus-4[-.]7|claude-sonnet-4[-.]6)/i.test(modelId);
-}
-
-function isDirectAnthropicModel(model: { provider?: string; baseUrl?: string }): boolean {
-  const baseUrl = typeof model.baseUrl === "string" ? model.baseUrl : "";
-  return model.provider === "anthropic" && (!baseUrl || baseUrl.includes("api.anthropic.com"));
-}
-
-function createAnthropicBetaHeadersWrapper(baseStreamFn: StreamFn | undefined, betas: string[]) {
-  // Anthropic beta headers combine OAuth-required betas, default tool/thinking
-  // betas, and user-configured betas while stripping the managed 1M marker.
-  const underlying = baseStreamFn ?? (() => ({}) as ReturnType<StreamFn>);
-  return ((model, context, options) => {
-    const configuredBetas = betas.filter((beta) => beta !== ANTHROPIC_CONTEXT_1M_BETA);
-    const nextBetas = isAnthropicOauthApiKey(options?.apiKey)
-      ? [...ANTHROPIC_OAUTH_BETAS, ...ANTHROPIC_DEFAULT_BETAS, ...configuredBetas]
-      : [...ANTHROPIC_DEFAULT_BETAS, ...configuredBetas];
-    const existingBeta =
-      typeof options?.headers?.["anthropic-beta"] === "string"
-        ? options.headers["anthropic-beta"]
-        : "";
-    const betaHeader = [...(existingBeta ? [existingBeta] : []), ...nextBetas].join(",");
-    return underlying(model, context, {
-      ...options,
-      headers: {
-        ...options?.headers,
-        ...(betaHeader ? { "anthropic-beta": betaHeader } : {}),
-      },
-    });
-  }) as StreamFn;
-}
-
-function createAnthropicServiceTierWrapper(
-  baseStreamFn: StreamFn | undefined,
-  serviceTier: string,
-) {
-  const underlying = baseStreamFn ?? (() => ({}) as ReturnType<StreamFn>);
-  return ((model, context, options) => {
-    const originalOnPayload = options?.onPayload;
-    return underlying(model, context, {
-      ...options,
-      onPayload: (payload) => {
-        if (
-          payload &&
-          typeof payload === "object" &&
-          isDirectAnthropicModel(model) &&
-          !isAnthropicOauthApiKey(options?.apiKey)
-        ) {
-          const payloadObj = payload as Record<string, unknown>;
-          payloadObj.service_tier ??= serviceTier;
-        }
-        return originalOnPayload?.(payload, model);
-      },
-    });
-  }) as StreamFn;
-}
-
-function createAnthropicFastModeWrapper(baseStreamFn: StreamFn | undefined, fastMode: boolean) {
-  return createAnthropicServiceTierWrapper(baseStreamFn, fastMode ? "auto" : "standard_only");
-}
-
-import { isAnthropicBedrockModel } from "../llm/providers/stream-wrappers/anthropic-family-cache-semantics.js";
-import { createAnthropicToolPayloadCompatibilityWrapper } from "../llm/providers/stream-wrappers/anthropic-family-tool-payload-compat.js";
-import { createGoogleThinkingPayloadWrapper } from "../llm/providers/stream-wrappers/google.js";
-import { createMinimaxFastModeWrapper } from "../llm/providers/stream-wrappers/minimax.js";
-import {
-  createCodexNativeWebSearchWrapper,
-  createOpenAIAttributionHeadersWrapper,
-  createOpenAICompletionsStrictMessageKeysWrapper,
-  createOpenAIDefaultTransportWrapper,
-  createOpenAIFastModeWrapper,
-  createOpenAIReasoningCompatibilityWrapper,
-  createOpenAIResponsesContextManagementWrapper,
-  createOpenAIServiceTierWrapper,
-  createOpenAIStringContentWrapper,
-  createOpenAITextVerbosityWrapper,
-  createOpenAIThinkingLevelWrapper,
-  resolveOpenAIFastMode,
-  resolveOpenAIServiceTier,
-  resolveOpenAITextVerbosity,
-} from "../llm/providers/stream-wrappers/openai.js";
+import { createOpenAIResponsesContextManagementWrapper } from "../llm/providers/stream-wrappers/openai.js";
+import { createGoogleThinkingPayloadWrapper } from "../plugin-sdk/provider-stream-shared.js";
 import {
   applyExtraParamsToAgent,
   resolveAgentTransportOverride,
@@ -321,14 +57,9 @@ import {
   resolvePreparedExtraParams,
 } from "./embedded-agent-runner/extra-params.js";
 import { log } from "./embedded-agent-runner/logger.js";
-
-type WrapProviderStreamFnParams = Parameters<
-  typeof import("../plugins/provider-hook-runtime.js").wrapProviderStreamFn
->[0];
+import { createOpenAICompletionsPayloadPolicyWrapper } from "./openai-completions-payload-policy.js";
 
 function installFullProviderRuntimeDepsForTest() {
-  // Install a test-only provider runtime that composes the same wrapper families
-  // the production provider hook layer owns.
   extraParamsTesting.setProviderRuntimeDepsForTest({
     prepareProviderExtraParams: (params) => {
       if (params.provider !== "openai") {
@@ -345,19 +76,14 @@ function installFullProviderRuntimeDepsForTest() {
     },
     resolveProviderExtraParamsForTransport: () => undefined,
     wrapProviderStreamFn: (params) => {
-      if (params.provider === "openai") {
-        return createTestOpenAIProviderWrapper(params, true);
-      }
-      if (params.provider === "openai") {
-        return createTestOpenAIProviderWrapper(params, false);
-      }
-      if (params.provider === "azure-openai" || params.provider === "azure-openai-responses") {
-        return createTestOpenAIProviderWrapper(params, false);
-      }
-      if (params.provider === "amazon-bedrock") {
-        return isAnthropicBedrockModel(params.context.modelId)
-          ? params.context.streamFn
-          : createTestBedrockNoCacheWrapper(params.context.streamFn);
+      if (
+        params.provider === "openai" ||
+        params.provider === "azure-openai" ||
+        params.provider === "azure-openai-responses"
+      ) {
+        return buildProviderStreamFamilyHooks("openai-responses-defaults").wrapStreamFn?.(
+          params.context,
+        );
       }
       if (params.provider === "google") {
         return createGoogleThinkingPayloadWrapper(
@@ -365,67 +91,9 @@ function installFullProviderRuntimeDepsForTest() {
           params.context.thinkingLevel,
         );
       }
-      if (params.provider === "test-anthropic-tool-compat") {
-        return createAnthropicToolPayloadCompatibilityWrapper(params.context.streamFn, {
-          toolSchemaMode: "openai-functions",
-          toolChoiceMode: "openai-string-modes",
-        });
-      }
-      if (params.provider === "kimi") {
-        return params.context.streamFn;
-      }
-      if (params.provider === "minimax" || params.provider === "minimax-portal") {
-        return createMinimaxFastModeWrapper(
-          params.context.streamFn,
-          params.context.extraParams?.fastMode === true,
-        );
-      }
-      if (params.provider === "xai") {
-        let streamFn = createTestXaiPayloadCompatibilityWrapper(params.context.streamFn);
-        streamFn = createTestXaiFastModeWrapper(
-          streamFn,
-          params.context.extraParams?.fastMode === true,
-        );
-        return createTestToolStreamWrapper(
-          streamFn,
-          params.context.extraParams?.tool_stream !== false,
-        );
-      }
-      if (params.provider === "anthropic") {
-        let streamFn = params.context.streamFn;
-        const anthropicBetas = resolveAnthropicBetas(
-          params.context.extraParams,
-          params.context.modelId,
-        );
-        if (
-          anthropicBetas.length ||
-          (params.context.extraParams?.context1m === true &&
-            isAnthropicGa1MModel(params.context.modelId))
-        ) {
-          streamFn = createAnthropicBetaHeadersWrapper(streamFn, anthropicBetas);
-        }
-        const serviceTier = resolveAnthropicServiceTier(params.context.extraParams);
-        if (serviceTier) {
-          streamFn = createAnthropicServiceTierWrapper(streamFn, serviceTier);
-        }
-        const fastMode = resolveAnthropicFastMode(params.context.extraParams);
-        if (fastMode !== undefined) {
-          streamFn = createAnthropicFastModeWrapper(streamFn, fastMode);
-        }
-        return streamFn;
-      }
       return params.context.streamFn;
     },
   });
-}
-
-function createTestBedrockNoCacheWrapper(baseStreamFn: StreamFn | undefined): StreamFn {
-  const underlying = baseStreamFn ?? (() => ({}) as ReturnType<StreamFn>);
-  return (model, context, options) =>
-    underlying(model, context, {
-      ...options,
-      cacheRetention: "none",
-    });
 }
 
 function withMinimalProviderRuntimeDepsForTest<T>(run: () => T): T {
@@ -439,46 +107,6 @@ function withMinimalProviderRuntimeDepsForTest<T>(run: () => T): T {
   } finally {
     installFullProviderRuntimeDepsForTest();
   }
-}
-
-function createTestOpenAIProviderWrapper(
-  params: WrapProviderStreamFnParams,
-  withDefaultTransport: boolean,
-): StreamFn {
-  let streamFn = params.context.streamFn;
-  if (withDefaultTransport) {
-    streamFn = createOpenAIDefaultTransportWrapper(streamFn);
-  }
-  streamFn = createOpenAIAttributionHeadersWrapper(streamFn);
-
-  if (resolveOpenAIFastMode(params.context.extraParams)) {
-    streamFn = createOpenAIFastModeWrapper(streamFn);
-  }
-
-  const serviceTier = resolveOpenAIServiceTier(params.context.extraParams);
-  if (serviceTier) {
-    streamFn = createOpenAIServiceTierWrapper(streamFn, serviceTier);
-  }
-
-  const textVerbosity = resolveOpenAITextVerbosity(params.context.extraParams);
-  if (textVerbosity) {
-    streamFn = createOpenAITextVerbosityWrapper(streamFn, textVerbosity);
-  }
-
-  streamFn = createCodexNativeWebSearchWrapper(streamFn, {
-    config: params.context.config,
-    agentDir: params.context.agentDir,
-    agentId: params.context.agentId,
-    nativeWebSearchAllowedByToolPolicy: params.context.nativeWebSearchAllowedByToolPolicy,
-  });
-  streamFn = createOpenAIStringContentWrapper(streamFn);
-  streamFn = createOpenAICompletionsStrictMessageKeysWrapper(streamFn);
-  return createOpenAIResponsesContextManagementWrapper(
-    createOpenAIReasoningCompatibilityWrapper(
-      createOpenAIThinkingLevelWrapper(streamFn, params.context.thinkingLevel),
-    ),
-    params.context.extraParams,
-  );
 }
 
 beforeEach(() => {
@@ -526,24 +154,16 @@ describe("applyExtraParamsToAgent", () => {
     id: string;
     baseUrl: string;
     compat?: OpenAIResponsesWrapperCompat;
-  }): Model<"openai-responses"> => ({
-    api: "openai-responses",
-    provider: params.provider,
-    id: params.id,
-    name: params.id,
-    baseUrl: params.baseUrl,
-    reasoning: true,
-    input: ["text"],
-    cost: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-    },
-    contextWindow: 128_000,
-    maxTokens: 4096,
-    ...(params.compat ? { compat: params.compat } : {}),
-  });
+  }): Model<"openai-responses"> =>
+    makeProviderModelFixture<"openai-responses">({
+      api: "openai-responses",
+      provider: params.provider,
+      id: params.id,
+      baseUrl: params.baseUrl,
+      reasoning: true,
+      contextWindow: 128_000,
+      ...(params.compat ? { compat: params.compat } : {}),
+    });
 
   const captureOpenAIResponsesWrapperReplay = (params: {
     model: Model<"openai-responses">;
@@ -554,20 +174,20 @@ describe("applyExtraParamsToAgent", () => {
       capturedOptions = options;
       return createAssistantMessageEventStream();
     };
-    const streamFn = createOpenAIResponsesContextManagementWrapper(baseStreamFn, undefined);
+    const streamFn = createOpenAIResponsesContextManagementWrapper(baseStreamFn);
 
     void streamFn(params.model, { messages: [] }, params.options);
 
     return capturedOptions?.replayResponsesItemIds;
   };
 
-  it("passes agentDir and workspaceDir to provider stream wrappers", () => {
+  it("passes the agent context to a replacement wrapper and drops the base reply guarantee", async () => {
     let capturedContext: WrapProviderStreamFnParams["context"] | undefined;
     extraParamsTesting.setProviderRuntimeDepsForTest({
       prepareProviderExtraParams: () => undefined,
       wrapProviderStreamFn: (params) => {
         capturedContext = params.context;
-        return params.context.streamFn;
+        return () => createAssistantMessageEventStream();
       },
     });
 
@@ -578,7 +198,7 @@ describe("applyExtraParamsToAgent", () => {
       id: "gpt-5.4",
     } as Model<"openai-chatgpt-responses">;
 
-    applyExtraParamsToAgent(
+    const applied = applyExtraParamsToAgent(
       agent,
       undefined,
       "openai",
@@ -591,6 +211,7 @@ describe("applyExtraParamsToAgent", () => {
       "/tmp/openclaw-agent",
       undefined,
       {
+        resolveOutputTokens: () => 2_048,
         nativeWebSearchPolicyContext: {
           sessionKey: "agent:cass:main",
           sandboxToolPolicy: { deny: ["group:web"] },
@@ -608,31 +229,61 @@ describe("applyExtraParamsToAgent", () => {
       },
     );
 
+    expect(await applied.resolveOutputTokens?.(model, {})).toBeUndefined();
     expect(capturedContext?.agentDir).toBe("/tmp/openclaw-agent");
     expect(capturedContext?.workspaceDir).toBe("/tmp/openclaw-workspace");
     expect(capturedContext?.nativeWebSearchAllowedByToolPolicy).toBe(false);
     expect("nativeWebSearchPolicyContext" in (capturedContext ?? {})).toBe(false);
   });
 
+  it("withholds the fixed-cost exception when a prebuilt cache replaces the local prefix", () => {
+    const { agent, calls } = createOptionsCaptureAgent();
+    const model = makeProviderModelFixture<"google-generative-ai">({
+      api: "google-generative-ai",
+      provider: "google",
+      id: "gemini-2.5-pro",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    });
+    const cachedContent = "cachedContents/remote-prefix";
+    const applied = withMinimalProviderRuntimeDepsForTest(() =>
+      applyExtraParamsToAgent(
+        agent,
+        undefined,
+        model.provider,
+        model.id,
+        { cachedContent },
+        undefined,
+        undefined,
+        undefined,
+        model,
+        undefined,
+        undefined,
+        { resolveOutputTokens: () => 1_200 },
+      ),
+    );
+    void agent.streamFn(model, { messages: [] });
+    expect(calls[0]).toMatchObject({ cachedContent });
+    expect(applied.resolveOutputTokens).toBeUndefined();
+  });
+
   function runResponsesPayloadMutationCase(params: {
-    applyProvider: string;
-    applyModelId: string;
     model:
       | Model<"openai-responses">
       | Model<"azure-openai-responses">
       | Model<"openai-chatgpt-responses">
       | Model<"openai-completions">
-      | Model<"anthropic-messages">;
+      | Model<"anthropic-messages">
+      | Model<"google-generative-ai">;
     options?: SimpleStreamOptions;
     cfg?: Record<string, unknown>;
     extraParamsOverride?: Record<string, unknown>;
     payload?: Record<string, unknown>;
     thinkingLevel?: Parameters<typeof applyExtraParamsToAgent>[5];
   }) {
-    // Mutates a caller-owned payload through onPayload, matching how the runtime
-    // finalizes provider request bodies.
     const payload = params.payload ?? { store: false };
+    let calls = 0;
     const baseStreamFn: StreamFn = (model, _context, options) => {
+      calls += 1;
       options?.onPayload?.(payload, model);
       return {} as ReturnType<StreamFn>;
     };
@@ -640,310 +291,32 @@ describe("applyExtraParamsToAgent", () => {
     applyExtraParamsToAgent(
       agent,
       params.cfg as Parameters<typeof applyExtraParamsToAgent>[1],
-      params.applyProvider,
-      params.applyModelId,
+      params.model.provider,
+      params.model.id,
       params.extraParamsOverride,
       params.thinkingLevel,
     );
     const context: Context = { messages: [] };
     void agent.streamFn?.(params.model, context, params.options ?? {});
+    expect(calls).toBe(1);
     return payload;
   }
 
-  function runResolvedModelIdCase(params: {
-    applyProvider: string;
-    applyModelId: string;
-    model: Model<"anthropic-messages"> | Model<"openai-completions">;
-    cfg?: Record<string, unknown>;
-    extraParamsOverride?: Record<string, unknown>;
-  }): string {
-    let resolvedModelId = params.model.id;
-    const baseStreamFn: StreamFn = (model) => {
-      resolvedModelId = model.id;
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-    applyExtraParamsToAgent(
-      agent,
-      params.cfg as Parameters<typeof applyExtraParamsToAgent>[1],
-      params.applyProvider,
-      params.applyModelId,
-      params.extraParamsOverride,
+  function runParallelToolCallsPayloadMutationCase(
+    params: Parameters<typeof runResponsesPayloadMutationCase>[0],
+  ) {
+    return withMinimalProviderRuntimeDepsForTest(() =>
+      runResponsesPayloadMutationCase({ ...params, payload: params.payload ?? {} }),
     );
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(params.model, context, {});
-    return resolvedModelId;
   }
 
-  function runParallelToolCallsPayloadMutationCase(params: {
-    applyProvider: string;
-    applyModelId: string;
-    model:
-      | Model<"openai-completions">
-      | Model<"openai-responses">
-      | Model<"openai-chatgpt-responses">
-      | Model<"azure-openai-responses">
-      | Model<"anthropic-messages">;
-    cfg?: Record<string, unknown>;
-    extraParamsOverride?: Record<string, unknown>;
-    payload?: Record<string, unknown>;
-  }) {
-    // This bypasses provider wrappers so the test observes only core
-    // parallel_tool_calls alias handling.
-    return withMinimalProviderRuntimeDepsForTest(() => {
-      const payload = params.payload ?? {};
-      const baseStreamFn: StreamFn = (model, _context, options) => {
-        options?.onPayload?.(payload, model);
-        return {} as ReturnType<StreamFn>;
-      };
-      const agent = { streamFn: baseStreamFn };
-      applyExtraParamsToAgent(
-        agent,
-        params.cfg as Parameters<typeof applyExtraParamsToAgent>[1],
-        params.applyProvider,
-        params.applyModelId,
-        params.extraParamsOverride,
-      );
-      const context: Context = { messages: [] };
-      void agent.streamFn?.(params.model, context, {});
-      return payload;
-    });
-  }
-
-  function runToolPayloadMutationCase(params: {
-    applyProvider: "openai" | "xai";
-    applyModelId: string;
-    model: Model<"openai-completions">;
-  }) {
-    const payload: {
-      tools: Array<{ function?: Record<string, unknown> }>;
-    } = {
-      tools: [
-        {
-          function: {
-            name: "write",
-            description: "write a file",
-            parameters: { type: "object", properties: {} },
-            strict: true,
-          },
-        },
-      ],
-    };
-    const baseStreamFn: StreamFn = (model, _context, options) => {
-      options?.onPayload?.(payload as unknown as Record<string, unknown>, model);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-    applyExtraParamsToAgent(agent, undefined, params.applyProvider, params.applyModelId);
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(params.model, context, {});
-    return payload;
-  }
-
-  function runAnthropicHeaderCase(params: {
-    cfg: Record<string, unknown>;
-    modelId: string;
-    options?: SimpleStreamOptions;
-  }) {
-    const { calls, agent } = createOptionsCaptureAgent();
-    applyExtraParamsToAgent(agent, params.cfg, "anthropic", params.modelId);
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "anthropic",
-      id: params.modelId,
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, params.options ?? {});
-
-    expect(calls).toHaveLength(1);
-    return calls[0]?.headers;
-  }
-
-  it("disables thinking for MiniMax anthropic-messages payloads", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {};
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "minimax", "MiniMax-M2.7");
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "minimax",
-      id: "MiniMax-M2.7",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toStrictEqual([
-      {
-        thinking: { type: "disabled" },
-      },
-    ]);
-  });
-
-  it("removes implicit disabled thinking for MiniMax-M3 anthropic-messages payloads", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        thinking: { type: "disabled" },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "minimax", "MiniMax-M3");
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "minimax",
-      id: "MiniMax-M3",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toStrictEqual([{}]);
-  });
-
-  it("preserves explicit off thinking for MiniMax-M3 anthropic-messages payloads", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        thinking: { type: "disabled" },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "minimax", "MiniMax-M3", undefined, "off");
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "minimax",
-      id: "MiniMax-M3",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toStrictEqual([
-      {
-        thinking: { type: "disabled" },
-      },
-    ]);
-  });
-
-  it("rewrites MiniMax-M3 default budget thinking to adaptive", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        thinking: { type: "enabled", budget_tokens: 1024 },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "minimax", "MiniMax-M3", undefined, "adaptive");
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "minimax",
-      id: "MiniMax-M3",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toStrictEqual([
-      {
-        thinking: { type: "adaptive" },
-      },
-    ]);
-  });
-
-  it("restores explicit MiniMax-M3 maxTokens when rewriting budget thinking", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        max_tokens: 8692,
-        thinking: { type: "enabled", budget_tokens: 8192 },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "minimax", "MiniMax-M3", undefined, "adaptive");
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "minimax",
-      id: "MiniMax-M3",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, { maxTokens: 500 });
-
-    expect(payloads).toStrictEqual([
-      {
-        max_tokens: 500,
-        thinking: { type: "adaptive" },
-      },
-    ]);
-  });
-
-  it("preserves downstream explicit MiniMax-M3 thinking overrides", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        thinking: { type: "disabled" },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "minimax", "MiniMax-M3");
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "minimax",
-      id: "MiniMax-M3",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {
-      onPayload: (payload) => {
-        (payload as Record<string, unknown>).thinking = { type: "disabled" };
-      },
-    });
-
-    expect(payloads).toStrictEqual([
-      {
-        thinking: { type: "disabled" },
-      },
-    ]);
-  });
-
-  it("fills DeepSeek V4 reasoning_content for unowned OpenAI-compatible proxy models", () => {
+  it.each([
+    ["DeepSeek V4", "deepseek-v4-pro"],
+    ["MiMo V2.6", "xiaomi/mimo-v2.6-flash"],
+  ])("fills %s reasoning_content for unowned OpenAI-compatible proxy models", (_name, id) => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "opencode",
-      applyModelId: "deepseek-v4-pro",
       thinkingLevel: "high",
-      model: {
-        api: "openai-completions",
-        provider: "opencode",
-        id: "deepseek-v4-pro",
-      } as Model<"openai-completions">,
+      model: { api: "openai-completions", provider: "opencode", id } as Model<"openai-completions">,
       payload: {
         messages: [
           { role: "user", content: "continue" },
@@ -963,8 +336,6 @@ describe("applyExtraParamsToAgent", () => {
 
   it("does not add DeepSeek V4 thinking params on the Foundry fallback path", () => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "microsoft-foundry",
-      applyModelId: "deepseek-v4-pro",
       thinkingLevel: "high",
       model: {
         api: "openai-completions",
@@ -981,31 +352,6 @@ describe("applyExtraParamsToAgent", () => {
     expect(payload).not.toHaveProperty("thinking");
   });
 
-  it("fills MiMo V2.6 reasoning_content for unowned OpenAI-compatible proxy models", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "opencode",
-      applyModelId: "xiaomi/mimo-v2.6-pro",
-      thinkingLevel: "high",
-      model: {
-        api: "openai-completions",
-        provider: "opencode",
-        id: "xiaomi/mimo-v2.6-pro",
-      } as Model<"openai-completions">,
-      payload: {
-        messages: [
-          { role: "user", content: "continue" },
-          { role: "assistant", content: "I used a tool" },
-          { role: "tool", content: "ok" },
-        ],
-      },
-    });
-
-    const messages = payload.messages as Array<Record<string, unknown>>;
-    expect(payload.thinking).toEqual({ type: "enabled" });
-    expect(payload.reasoning_effort).toBe("high");
-    expect(messages[1]).toHaveProperty("reasoning_content", "");
-  });
-
   it("promotes reasoning-only MiMo V2 proxy finals to visible text", async () => {
     const resultMessage = {
       role: "assistant",
@@ -1013,14 +359,7 @@ describe("applyExtraParamsToAgent", () => {
       api: "openai-completions",
       provider: "opencode",
       model: "xiaomi/mimo-v2-pro",
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
+      usage: createZeroUsageFixture(),
       stopReason: "stop",
       timestamp: 1,
     } as const;
@@ -1040,10 +379,7 @@ describe("applyExtraParamsToAgent", () => {
       id: "xiaomi/mimo-v2-pro",
     } as Model<"openai-completions">;
     const stream = await agent.streamFn?.(model, { messages: [] }, {});
-    expect(stream).toBeDefined();
-    if (!stream) {
-      throw new Error("expected stream function");
-    }
+    assert(stream, "expected stream function");
     const events: unknown[] = [];
     for await (const event of stream) {
       events.push(event);
@@ -1064,223 +400,136 @@ describe("applyExtraParamsToAgent", () => {
     });
   });
 
-  it("strips xai Responses reasoning payload fields", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "xai",
-      applyModelId: "grok-4.20-beta-latest-reasoning",
-      model: {
-        api: "openai-responses",
-        provider: "xai",
-        id: "grok-4.20-beta-latest-reasoning",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        model: "grok-4.20-beta-latest-reasoning",
-        input: [],
-        reasoning: { effort: "high", summary: "auto" },
-        reasoningEffort: "high",
-        reasoning_effort: "high",
-      },
-    });
-
-    expect(payload).not.toHaveProperty("reasoning");
-    expect(payload).not.toHaveProperty("reasoningEffort");
-    expect(payload).not.toHaveProperty("reasoning_effort");
-  });
-
   it("strips disabled reasoning payloads for native OpenAI responses models that do not support none", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        reasoning: { effort: "none", summary: "auto" },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "openai", "gpt-5", undefined, "off");
-
-    const model = {
-      api: "openai-responses",
-      provider: "openai",
-      id: "gpt-5",
-      baseUrl: "https://api.openai.com/v1",
-    } as Model<"openai-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toStrictEqual([
-      {
-        context_management: [{ type: "compaction", compact_threshold: 80000 }],
-        parallel_tool_calls: true,
-        store: true,
-        text: { verbosity: "low" },
-      },
-    ]);
-  });
-
-  it("keeps OpenAI Responses web_search compatible when thinking is minimal", () => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
       model: {
         api: "openai-responses",
         provider: "openai",
         id: "gpt-5",
-        baseUrl: "http://127.0.0.1:19191/v1",
-        reasoning: true,
-      } as unknown as Model<"openai-responses">,
+        baseUrl: "https://api.openai.com/v1",
+      } as Model<"openai-responses">,
       payload: {
-        model: "gpt-5",
-        input: [],
-        tools: [
-          {
-            type: "function",
-            name: "web_search",
-            description: "Search the web",
-            parameters: { type: "object", properties: {} },
-          },
-        ],
-        reasoning: { effort: "low", summary: "auto" },
+        reasoning: { effort: "none", summary: "auto" },
       },
-      thinkingLevel: "minimal",
+      thinkingLevel: "off",
     });
 
-    expect(payload.reasoning).toEqual({ effort: "low", summary: "auto" });
+    expect(payload).toStrictEqual({
+      parallel_tool_calls: true,
+      store: true,
+      text: { verbosity: "low" },
+    });
   });
 
-  it("strips disabled reasoning payloads for proxied OpenAI responses routes", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        reasoning: { effort: "none", summary: "auto" },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "openai", "gpt-5", undefined, "off");
-
-    const model = {
-      api: "openai-responses",
-      provider: "openai",
-      id: "gpt-5",
-      baseUrl: "https://proxy.example.com/v1",
-    } as Model<"openai-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]).not.toHaveProperty("reasoning");
-  });
-
-  it("injects parallel_tool_calls for openai-completions payloads when configured", () => {
-    const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "nvidia-nim",
-      applyModelId: "moonshotai/kimi-k2.5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "nvidia-nim/moonshotai/kimi-k2.5": {
-                params: {
-                  parallel_tool_calls: false,
-                },
-              },
-            },
-          },
-        },
-      },
+  it.each([
+    {
+      name: "uses canonical model config keys for provider-prefixed model ids",
+      configKey: "openrouter/auto",
+      params: { parallel_tool_calls: false },
+      extraParamsOverride: undefined,
+      model: {
+        api: "openai-completions",
+        provider: "openrouter",
+        id: "openrouter/auto",
+      } as Model<"openai-completions">,
+      expected: false,
+    },
+    {
+      name: "keeps legacy double-prefixed model config fallback for provider-prefixed model ids",
+      configKey: "openrouter/openrouter/auto",
+      params: { parallel_tool_calls: false },
+      extraParamsOverride: undefined,
+      model: {
+        api: "openai-completions",
+        provider: "openrouter",
+        id: "openrouter/auto",
+      } as Model<"openai-completions">,
+      expected: false,
+    },
+    {
+      name: "injects parallel_tool_calls for openai-responses payloads when configured",
+      configKey: "openai/gpt-5",
+      params: { parallelToolCalls: true },
+      extraParamsOverride: undefined,
+      model: {
+        api: "openai-responses",
+        provider: "openai",
+        id: "gpt-5",
+        baseUrl: "https://api.openai.com/v1",
+      } as Model<"openai-responses">,
+      expected: true,
+    },
+    {
+      name: "lets runtime override win across alias styles for parallel_tool_calls",
+      configKey: "nvidia-nim/moonshotai/kimi-k2.5",
+      params: { parallel_tool_calls: true },
+      extraParamsOverride: { parallelToolCalls: false },
       model: {
         api: "openai-completions",
         provider: "nvidia-nim",
         id: "moonshotai/kimi-k2.5",
-      } as unknown as Model<"openai-completions">,
+      } as Model<"openai-completions">,
+      expected: false,
+    },
+  ])("$name", ({ configKey, params, extraParamsOverride, model, expected }) => {
+    const payload = runParallelToolCallsPayloadMutationCase({
+      cfg: buildModelConfig(configKey, params),
+      extraParamsOverride,
+      model,
     });
 
-    expect(payload.parallel_tool_calls).toBe(false);
+    expect(payload.parallel_tool_calls).toBe(expected);
   });
 
-  it("uses canonical model config keys for provider-prefixed model ids", () => {
-    const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "openrouter",
-      applyModelId: "openrouter/auto",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openrouter/auto": {
-                params: {
-                  parallel_tool_calls: false,
-                },
-              },
-            },
+  it("isolates request params for two declared sibling IDs", () => {
+    const baseUrl = "https://lab.invalid/v1";
+    const api = "openai-completions";
+    const models = ["vision", "lab/vision"].map((id) =>
+      makeProviderModelFixture<"openai-completions">({
+        id,
+        provider: "lab",
+        api,
+        baseUrl,
+      }),
+    );
+    const cfg = {
+      models: { providers: { lab: { api, baseUrl, models } } },
+      agents: {
+        defaults: {
+          models: {
+            "lab/vision": { params: { parallel_tool_calls: true } },
+            "lab/lab/vision": { params: { parallel_tool_calls: false } },
           },
         },
       },
-      model: {
-        api: "openai-completions",
-        provider: "openrouter",
-        id: "openrouter/auto",
-      } as unknown as Model<"openai-completions">,
-    });
-
-    expect(payload.parallel_tool_calls).toBe(false);
-  });
-
-  it("keeps legacy double-prefixed model config fallback for provider-prefixed model ids", () => {
-    const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "openrouter",
-      applyModelId: "openrouter/auto",
-      cfg: {
+    };
+    const read = (config: Parameters<typeof runParallelToolCallsPayloadMutationCase>[0]["cfg"]) =>
+      models.map(
+        (model) =>
+          runParallelToolCallsPayloadMutationCase({ cfg: config, model }).parallel_tool_calls,
+      );
+    expect(read(cfg)).toEqual([true, false]);
+    expect(
+      read({
+        ...cfg,
         agents: {
-          defaults: {
-            models: {
-              "openrouter/openrouter/auto": {
-                params: {
-                  parallel_tool_calls: false,
-                },
-              },
-            },
-          },
+          defaults: { models: { "lab/vision": cfg.agents.defaults.models["lab/vision"] } },
         },
-      },
-      model: {
-        api: "openai-completions",
-        provider: "openrouter",
-        id: "openrouter/auto",
-      } as Model<"openai-completions">,
-    });
-
-    expect(payload.parallel_tool_calls).toBe(false);
+      }),
+    ).toEqual([true, undefined]);
   });
 
-  it("strips store from proxied openai-completions payloads", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "google",
-      applyModelId: "gemini-2.5-pro",
-      model: {
-        api: "openai-completions",
-        provider: "google",
-        id: "gemini-2.5-pro",
-        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-      } as Model<"openai-completions">,
-      payload: {
-        messages: [],
-        store: false,
-      },
-    });
-
-    expect(payload).not.toHaveProperty("store");
-  });
+  function createGoogleCompletionsModel(): Model<"openai-completions"> {
+    return {
+      api: "openai-completions",
+      provider: "google",
+      id: "gemini-2.5-pro",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    } as Model<"openai-completions">;
+  }
 
   it("keeps store untouched for native openai-completions payloads", () => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-4.1",
       model: {
         api: "openai-completions",
         provider: "openai",
@@ -1296,438 +545,357 @@ describe("applyExtraParamsToAgent", () => {
     expect(payload.store).toBe(false);
   });
 
-  it("merges extra_body into openai-completions payloads before proxy store stripping", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "google",
-      applyModelId: "gemini-2.5-pro",
-      cfg: {
+  it.each([
+    ["max_tokens", 1200, 3000],
+    ["max_completion_tokens", 3000, 1200],
+  ] as const)("reserves the final extra_body.%s override", async (field, before, after) => {
+    const model = {
+      ...createGoogleCompletionsModel(),
+      provider: "openai",
+      id: "gpt-4.1",
+      baseUrl: "https://api.openai.com/v1",
+      maxTokens: before,
+      compat: { maxTokensField: field },
+    };
+    const payload = { [field]: before };
+    const wrapped = createOpenAICompletionsPayloadPolicyWrapper(
+      (selected, _context, options) => {
+        void options?.onPayload?.(payload, selected);
+        return createAssistantMessageEventStream();
+      },
+      [{ extra_body: { [field]: after } }],
+      resolveWrappedOutputReservation(
+        createBoundaryAwareStreamFnForModel(model)?.resolveOutputTokens,
+        (_model, _options, limit) => limit,
+      ),
+    );
+    await wrapped(model, { messages: [] });
+    expect(payload[field]).toBe(after);
+    expect(await wrapped.resolveOutputTokens?.(model, {})).toBe(payload[field]);
+    if (after < before) {
+      const proxy = {
+        ...model,
+        provider: "fixture",
+        baseUrl: "https://fixture.invalid/v1",
+        contextWindow: 8_000,
+      };
+      expect(await wrapped.resolveOutputTokens?.(proxy, {})).toEqual({
+        maxTokens: before,
+        contextWindow: 7_999,
+      });
+    }
+  });
+
+  it("does not price replaced messages or trust a limit without a verified stream", async () => {
+    const model = createGoogleCompletionsModel();
+    const wrap = (extraBody: Record<string, unknown>, limit?: () => number) =>
+      createOpenAICompletionsPayloadPolicyWrapper(
+        () => createAssistantMessageEventStream(),
+        [{ extraBody }],
+        limit,
+      ).resolveOutputTokens?.(model, {});
+    const response_format = {
+      type: "json_schema",
+      json_schema: { name: "reply", schema: { type: "object" } },
+    };
+    const local = {
+      ...model,
+      provider: "ollama",
+      id: "local",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      contextWindow: 32_000,
+      maxTokens: 1_200,
+    };
+    const formatBudget = async (
+      hasTools: boolean,
+      extraBody?: Record<string, unknown>,
+      selected: typeof model = local,
+      format: Record<string, unknown> = response_format,
+    ) => {
+      const limit = await createOpenAICompletionsPayloadPolicyWrapper(
+        () => createAssistantMessageEventStream(),
+        [{ response_format: format, extraBody }],
+        createBoundaryAwareStreamFnForModel(selected)?.resolveOutputTokens,
+      ).resolveOutputTokens?.(selected, { hasTools, maxTokens: 1200 });
+      return limit && typeof limit === "object" ? limit.maxTokens : limit;
+    };
+    expect(await formatBudget(true)).toBe(1_200);
+    expect(await formatBudget(false)).toBeNull();
+    expect(await formatBudget(true, { response_format })).toBeNull();
+    const unsupported = { ...model, compat: { supportsJsonSchemaResponseFormat: false } };
+    expect(
+      await formatBudget(true, undefined, unsupported, response_format.json_schema.schema),
+    ).toBe(1200);
+    expect(await formatBudget(true, undefined, unsupported)).toBeNull();
+    expect(await wrap({ messages: [] }, () => 1_200)).toBeNull();
+    const options = { num_ctx: 28_000 };
+    const resolveLimit = vi.fn(() => 1_200);
+    expect(await wrap({ options }, resolveLimit)).toBe(1_200);
+    expect(resolveLimit).toHaveBeenCalledWith(model, { extraBody: { options } });
+    expect(await wrap({ max_tokens: 3_000 })).toBeNull();
+    expect(await wrap({ max_completion_tokens: 128 }, () => 3_000)).toBe(3_000);
+  });
+
+  it.each([false, true, undefined])(
+    "keeps configured tool fields consistent with supportsTools=%s",
+    (supportsTools) => {
+      const controls = {
+        tools: [{ type: "function", function: { name: "read" } }],
+        tool_choice: "required",
+        tool_stream: true,
+        functions: [{ name: "read" }],
+        function_call: "auto",
+      };
+      const payload = runResponsesPayloadMutationCase({
+        cfg: buildModelConfig("google/gemini-2.5-pro", {
+          extraBody: { ...controls, temperature: 0.2 },
+          parallelToolCalls: true,
+        }),
+        model: { ...createGoogleCompletionsModel(), compat: { supportsTools } },
+        payload: { messages: [] },
+      });
+      expect(payload.temperature).toBe(0.2);
+      if (supportsTools === false) {
+        for (const key of [...Object.keys(controls), "parallel_tool_calls"]) {
+          expect(payload).not.toHaveProperty(key);
+        }
+      } else {
+        expect(payload).toMatchObject({ ...controls, parallel_tool_calls: true });
+      }
+    },
+  );
+
+  it.each([
+    ["chat_template_kwargs", "chatTemplateKwargs", "extra_body", "extraBody"],
+    ["chatTemplateKwargs", "chat_template_kwargs", "extraBody", "extra_body"],
+  ] as const)(
+    "uses the narrower setting when %s precedes %s",
+    (outerTemplate, innerTemplate, outerBody, innerBody) => {
+      const model = createGoogleCompletionsModel();
+      const cfg = {
         agents: {
           defaults: {
+            params: { [outerTemplate]: { enable_thinking: true }, [outerBody]: { temperature: 1 } },
             models: {
-              "google/gemini-2.5-pro": {
+              [`${model.provider}/${model.id}`]: {
                 params: {
-                  extraBody: {
-                    google: { thinking_config: { thinking_budget: 0 } },
-                    store: false,
-                  },
+                  [innerTemplate]: { enable_thinking: false },
+                  [innerBody]: { temperature: 0 },
                 },
               },
             },
           },
         },
+      };
+      const payload = runResponsesPayloadMutationCase({
+        cfg,
+        model,
+        payload: { chat_template_kwargs: { preserve_thinking: true } },
+      });
+      expect(payload.chat_template_kwargs).toEqual({
+        preserve_thinking: true,
+        enable_thinking: false,
+      });
+      expect(payload.temperature).toBe(0);
+    },
+  );
+
+  it("resolves request body aliases before provider preparation", () => {
+    const model = createGoogleCompletionsModel();
+    const prepared = resolvePreparedExtraParams({
+      cfg: buildModelConfig(`${model.provider}/${model.id}`, {
+        chat_template_kwargs: { enable_thinking: true },
+        extra_body: { temperature: 1 },
+      }),
+      provider: model.provider,
+      modelId: model.id,
+      extraParamsOverride: {
+        chatTemplateKwargs: { enable_thinking: false },
+        extraBody: { temperature: 0 },
       },
-      model: {
-        api: "openai-completions",
-        provider: "google",
-        id: "gemini-2.5-pro",
-        baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-      } as Model<"openai-completions">,
+    });
+    expect(prepared.chat_template_kwargs).toEqual({ enable_thinking: false });
+    expect(prepared.extra_body).toEqual({ temperature: 0 });
+    expect(prepared).not.toHaveProperty("extraBody");
+    expect(prepared).not.toHaveProperty("chatTemplateKwargs");
+  });
+
+  it("merges extra_body into openai-completions payloads before proxy store stripping", () => {
+    const payload = runResponsesPayloadMutationCase({
+      cfg: buildModelConfig("google/gemini-2.5-pro", {
+        chat_template_kwargs: { enable_thinking: true, template_only: true },
+        extraBody: {
+          google: { thinking_config: { thinking_budget: 0 } },
+          chat_template_kwargs: { enable_thinking: false },
+          store: false,
+        },
+      }),
+      model: createGoogleCompletionsModel(),
       payload: {
         messages: [],
       },
     });
 
     expect(payload.google).toEqual({ thinking_config: { thinking_budget: 0 } });
+    expect(payload.chat_template_kwargs).toEqual({ enable_thinking: false });
     expect(payload).not.toHaveProperty("store");
   });
 
-  it("forwards chat_template_kwargs params as top-level openai-completions payload fields", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "vllm",
-      applyModelId: "nemotron-3-super",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "vllm/nemotron-3-super": {
-                params: {
-                  chat_template_kwargs: {
-                    enable_thinking: false,
-                    force_nonempty_content: true,
-                  },
-                },
-              },
+  it.each([
+    {
+      name: "absent tools",
+      payload: {},
+      extraBody: { tool_choice: "required" },
+      expected: undefined,
+    },
+    {
+      name: "empty tools",
+      payload: { tools: [] },
+      extraBody: { tool_choice: "required" },
+      expected: undefined,
+    },
+    {
+      name: "tools with the default choice",
+      payload: { tools: [{ type: "function", function: { name: "read" } }], tool_choice: "auto" },
+      extraBody: { tool_choice: "required" },
+      expected: "required",
+    },
+    {
+      name: "tools supplied by extra_body",
+      payload: {},
+      extraBody: {
+        tools: [{ type: "function", function: { name: "read" } }],
+        tool_choice: "required",
+      },
+      expected: "required",
+    },
+    {
+      name: "a caller choice without an extra_body choice",
+      payload: { tool_choice: "none" },
+      extraBody: { temperature: 0 },
+      expected: "none",
+    },
+  ])(
+    "scopes extra_body tool_choice to the final tools: $name",
+    ({ payload, extraBody, expected }) => {
+      const result = runResponsesPayloadMutationCase({
+        cfg: buildModelConfig("google/gemini-2.5-pro", { extra_body: extraBody }),
+        model: createGoogleCompletionsModel(),
+        payload,
+      });
+
+      if (expected === undefined) {
+        expect(result).not.toHaveProperty("tool_choice");
+      } else {
+        expect(result.tool_choice).toBe(expected);
+      }
+    },
+  );
+
+  it.each<[string, unknown]>([["messages", [{ role: "user", content: "configured message" }]]])(
+    "warns when extra_body overrides framework-managed %s",
+    (key, value) => {
+      const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => {});
+      try {
+        const payload = runResponsesPayloadMutationCase({
+          extraParamsOverride: {
+            extra_body: {
+              [key]: value,
             },
           },
-        },
-      },
+          model: {
+            api: "openai-completions",
+            provider: "deepseek",
+            id: "deepseek-chat",
+            baseUrl: "https://api.deepseek.com/v1",
+          } as Model<"openai-completions">,
+          payload: {
+            messages: [],
+            model: "deepseek-chat",
+            stream: true,
+          },
+        });
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining(`framework-managed request keys: ${key}`),
+        );
+        expect(payload[key]).toEqual(value);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "warns and skips invalid chat_template_kwargs params",
+      configKey: "vllm/nemotron-3-super",
+      params: { chat_template_kwargs: "not-an-object" },
       model: {
         api: "openai-completions",
         provider: "vllm",
         id: "nemotron-3-super",
         baseUrl: "http://127.0.0.1:8000/v1",
       } as Model<"openai-completions">,
-      payload: {
-        messages: [],
-      },
-    });
-
-    expect(payload.chat_template_kwargs).toEqual({
-      enable_thinking: false,
-      force_nonempty_content: true,
-    });
-  });
-
-  it("warns and skips invalid chat_template_kwargs params", () => {
+      payload: { messages: [] },
+      missingProperty: "chat_template_kwargs",
+      warning: "ignoring invalid chat_template_kwargs param: not-an-object",
+    },
+    {
+      name: "warns and skips invalid extra_body params",
+      configKey: "google/gemini-2.5-pro",
+      params: { extra_body: "not-an-object" },
+      model: createGoogleCompletionsModel(),
+      payload: undefined,
+      missingProperty: "extra_body",
+      warning: "ignoring invalid extra_body param: not-an-object",
+    },
+  ])("$name", ({ configKey, params, model, payload: initialPayload, missingProperty, warning }) => {
     const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => {});
     try {
       const payload = runResponsesPayloadMutationCase({
-        applyProvider: "vllm",
-        applyModelId: "nemotron-3-super",
-        cfg: {
-          agents: {
-            defaults: {
-              models: {
-                "vllm/nemotron-3-super": {
-                  params: { chat_template_kwargs: "not-an-object" },
-                },
-              },
-            },
-          },
-        },
-        model: {
-          api: "openai-completions",
-          provider: "vllm",
-          id: "nemotron-3-super",
-          baseUrl: "http://127.0.0.1:8000/v1",
-        } as Model<"openai-completions">,
-        payload: {
-          messages: [],
-        },
+        cfg: buildModelConfig(configKey, params),
+        model,
+        payload: initialPayload,
       });
 
-      expect(payload).not.toHaveProperty("chat_template_kwargs");
-      expect(warnSpy).toHaveBeenCalledWith(
-        "ignoring invalid chat_template_kwargs param: not-an-object",
-      );
+      expect(payload).not.toHaveProperty(missingProperty);
+      expect(warnSpy).toHaveBeenCalledWith(warning);
     } finally {
       warnSpy.mockRestore();
     }
   });
 
-  it("warns and skips invalid extra_body params", () => {
-    const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => {});
-    try {
-      const payload = runResponsesPayloadMutationCase({
-        applyProvider: "google",
-        applyModelId: "gemini-2.5-pro",
-        cfg: {
-          agents: {
-            defaults: {
-              models: {
-                "google/gemini-2.5-pro": {
-                  params: { extra_body: "not-an-object" },
-                },
-              },
-            },
-          },
-        },
-        model: {
-          api: "openai-completions",
-          provider: "google",
-          id: "gemini-2.5-pro",
-          baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-        } as Model<"openai-completions">,
-      });
-
-      expect(payload).not.toHaveProperty("extra_body");
-      expect(warnSpy).toHaveBeenCalledWith("ignoring invalid extra_body param: not-an-object");
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  it("flattens pure text OpenAI completions message arrays for string-only compat models", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "inferrs",
-      applyModelId: "google/gemma-4-E2B-it",
-      model: {
-        api: "openai-completions",
-        provider: "inferrs",
-        id: "google/gemma-4-E2B-it",
-        name: "Gemma 4 E2B (inferrs)",
-        baseUrl: "http://127.0.0.1:8080/v1",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 131072,
-        maxTokens: 4096,
-        compat: {
-          requiresStringContent: true,
-        } as Record<string, unknown>,
-      } as unknown as Model<"openai-completions">,
-      payload: {
-        messages: [
-          {
-            role: "system",
-            content: [{ type: "text", text: "System text" }],
-          },
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Line one" },
-              { type: "text", text: "Line two" },
-            ],
-          },
-        ],
-      },
-    });
-
-    expect(payload.messages).toEqual([
-      {
-        role: "system",
-        content: "System text",
-      },
-      {
-        role: "user",
-        content: "Line one\nLine two",
-      },
-    ]);
-  });
-
-  it("strips extra OpenAI completions message keys for strict-key compat models", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "infomaniak",
-      applyModelId: "mistral3",
-      model: {
-        api: "openai-completions",
-        provider: "infomaniak",
-        id: "mistral3",
-        name: "mistral3",
-        baseUrl: "https://api.infomaniak.com/1/ai/example/openai",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 32768,
-        maxTokens: 4096,
-        compat: {
-          strictMessageKeys: true,
-        } as Record<string, unknown>,
-      } as unknown as Model<"openai-completions">,
-      payload: {
-        messages: [
-          {
-            role: "assistant",
-            content: "calling tool",
-            name: "agent",
-            tool_calls: [{ id: "call_1", type: "function", function: { name: "noop" } }],
-            cache_control: { type: "ephemeral" },
-          },
-          {
-            role: "tool",
-            content: "tool result",
-            tool_call_id: "call_1",
-          },
-        ],
-      },
-    });
-
-    expect(payload.messages).toEqual([
-      {
-        role: "assistant",
-        content: "calling tool",
-      },
-      {
-        role: "tool",
-        content: "tool result",
-      },
-    ]);
-  });
-
-  it("injects parallel_tool_calls for openai-responses payloads when configured", () => {
-    const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5": {
-                params: {
-                  parallelToolCalls: true,
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-
-    expect(payload.parallel_tool_calls).toBe(true);
-  });
-
-  it("injects parallel_tool_calls for openai-chatgpt-responses payloads when configured", () => {
-    const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  parallelToolCalls: true,
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-chatgpt-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://chatgpt.com/backend-api/codex",
-      } as unknown as Model<"openai-chatgpt-responses">,
-    });
-
-    expect(payload.parallel_tool_calls).toBe(true);
-  });
-
-  it("strips function.strict for xai providers", () => {
-    const payload = runToolPayloadMutationCase({
-      applyProvider: "xai",
-      applyModelId: "grok-4-1-fast-reasoning",
-      model: {
-        api: "openai-completions",
-        provider: "xai",
-        id: "grok-4-1-fast-reasoning",
-      } as Model<"openai-completions">,
-    });
-
-    expect(payload.tools[0]?.function).not.toHaveProperty("strict");
-  });
-
-  it("keeps function.strict for non-xai providers", () => {
-    const payload = runToolPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      model: {
-        api: "openai-completions",
-        provider: "openai",
-        id: "gpt-5.4",
-      } as Model<"openai-completions">,
-    });
-
-    expect(payload.tools[0]?.function?.strict).toBe(true);
-  });
-
-  it("injects parallel_tool_calls for azure-openai-responses payloads when configured", () => {
-    const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "azure-openai-responses",
-      applyModelId: "gpt-5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "azure-openai-responses/gpt-5": {
-                params: {
-                  parallelToolCalls: true,
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "azure-openai-responses",
-        provider: "azure-openai-responses",
-        id: "gpt-5",
-        baseUrl: "https://example.openai.azure.com/openai/v1",
-      } as unknown as Model<"azure-openai-responses">,
-    });
-
-    expect(payload.parallel_tool_calls).toBe(true);
-  });
-
-  it("does not inject parallel_tool_calls for unsupported APIs", () => {
-    const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-6",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "anthropic/claude-sonnet-4-6": {
-                params: {
-                  parallel_tool_calls: false,
-                },
-              },
-            },
-          },
-        },
-      },
+  it.each([
+    {
+      name: "does not inject parallel_tool_calls for unsupported APIs",
+      cfg: buildModelConfig("anthropic/claude-sonnet-4-6", {
+        parallel_tool_calls: false,
+      }),
+      extraParamsOverride: undefined,
       model: {
         api: "anthropic-messages",
         provider: "anthropic",
         id: "claude-sonnet-4-6",
       } as Model<"anthropic-messages">,
-    });
-
-    expect(payload).not.toHaveProperty("parallel_tool_calls");
-  });
-
-  it("lets runtime override win across alias styles for parallel_tool_calls", () => {
-    const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "nvidia-nim",
-      applyModelId: "moonshotai/kimi-k2.5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "nvidia-nim/moonshotai/kimi-k2.5": {
-                params: {
-                  parallel_tool_calls: true,
-                },
-              },
-            },
-          },
-        },
-      },
-      extraParamsOverride: {
-        parallelToolCalls: false,
-      },
+    },
+    {
+      name: "lets null runtime override suppress inherited parallel_tool_calls injection",
+      cfg: buildModelConfig("nvidia-nim/moonshotai/kimi-k2.5", {
+        parallel_tool_calls: true,
+      }),
+      extraParamsOverride: { parallelToolCalls: null },
       model: {
         api: "openai-completions",
         provider: "nvidia-nim",
         id: "moonshotai/kimi-k2.5",
       } as Model<"openai-completions">,
-    });
-
-    expect(payload.parallel_tool_calls).toBe(false);
-  });
-
-  it("lets null runtime override suppress inherited parallel_tool_calls injection", () => {
+    },
+  ])("$name", ({ cfg, extraParamsOverride, model }) => {
     const payload = runParallelToolCallsPayloadMutationCase({
-      applyProvider: "nvidia-nim",
-      applyModelId: "moonshotai/kimi-k2.5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "nvidia-nim/moonshotai/kimi-k2.5": {
-                params: {
-                  parallel_tool_calls: true,
-                },
-              },
-            },
-          },
-        },
-      },
-      extraParamsOverride: {
-        parallelToolCalls: null,
-      },
-      model: {
-        api: "openai-completions",
-        provider: "nvidia-nim",
-        id: "moonshotai/kimi-k2.5",
-      } as Model<"openai-completions">,
+      cfg,
+      extraParamsOverride,
+      model,
     });
 
     expect(payload).not.toHaveProperty("parallel_tool_calls");
@@ -1737,21 +905,9 @@ describe("applyExtraParamsToAgent", () => {
     const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
     try {
       const payload = runParallelToolCallsPayloadMutationCase({
-        applyProvider: "nvidia-nim",
-        applyModelId: "moonshotai/kimi-k2.5",
-        cfg: {
-          agents: {
-            defaults: {
-              models: {
-                "nvidia-nim/moonshotai/kimi-k2.5": {
-                  params: {
-                    parallelToolCalls: "false",
-                  },
-                },
-              },
-            },
-          },
-        },
+        cfg: buildModelConfig("nvidia-nim/moonshotai/kimi-k2.5", {
+          parallelToolCalls: "false",
+        }),
         model: {
           api: "openai-completions",
           provider: "nvidia-nim",
@@ -1767,255 +923,26 @@ describe("applyExtraParamsToAgent", () => {
   });
 
   it("normalizes thinking=off to null for SiliconFlow Pro models", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = { thinking: "off" };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(
-      agent,
-      undefined,
-      "siliconflow",
-      "Pro/MiniMaxAI/MiniMax-M2.7",
-      undefined,
-      "off",
-    );
-
-    const model = {
-      api: "openai-completions",
-      provider: "siliconflow",
-      id: "Pro/MiniMaxAI/MiniMax-M2.7",
-    } as Model<"openai-completions">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.thinking).toBeNull();
-  });
-
-  it("keeps thinking=off unchanged for non-Pro SiliconFlow model IDs", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = { thinking: "off" };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(
-      agent,
-      undefined,
-      "siliconflow",
-      "deepseek-ai/DeepSeek-V3.2",
-      undefined,
-      "off",
-    );
-
-    const model = {
-      api: "openai-completions",
-      provider: "siliconflow",
-      id: "deepseek-ai/DeepSeek-V3.2",
-    } as Model<"openai-completions">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.thinking).toBe("off");
-  });
-
-  it("keeps anthropic tool payloads native for Kimi", () => {
-    withMinimalProviderRuntimeDepsForTest(() => {
-      const payloads: Record<string, unknown>[] = [];
-      const baseStreamFn: StreamFn = (_model, _context, options) => {
-        const payload: Record<string, unknown> = {
-          tools: [
-            {
-              name: "read",
-              description: "Read file",
-              input_schema: {
-                type: "object",
-                properties: { path: { type: "string" } },
-                required: ["path"],
-              },
-            },
-          ],
-          tool_choice: { type: "tool", name: "read" },
-        };
-        options?.onPayload?.(payload, _model);
-        payloads.push(payload);
-        return {} as ReturnType<StreamFn>;
-      };
-      const agent = { streamFn: baseStreamFn };
-
-      applyExtraParamsToAgent(agent, undefined, "kimi", "kimi-code", undefined, "low");
-
-      const model = {
-        api: "anthropic-messages",
-        provider: "kimi",
-        id: "kimi-code",
-        baseUrl: "https://api.kimi.com/coding/",
-      } as Model<"anthropic-messages">;
-      const context: Context = { messages: [] };
-      void agent.streamFn?.(model, context, {});
-
-      expect(payloads).toHaveLength(1);
-      expect(payloads[0]?.tools).toEqual([
-        {
-          name: "read",
-          description: "Read file",
-          input_schema: {
-            type: "object",
-            properties: { path: { type: "string" } },
-            required: ["path"],
-          },
-        },
-      ]);
-      expect(payloads[0]?.tool_choice).toEqual({ type: "tool", name: "read" });
+    const payload = runResponsesPayloadMutationCase({
+      model: {
+        api: "openai-completions",
+        provider: "siliconflow",
+        id: "Pro/MiniMaxAI/MiniMax-M2.7",
+      } as Model<"openai-completions">,
+      payload: { thinking: "off" },
+      thinkingLevel: "off",
     });
-  });
-
-  it("does not rewrite anthropic tool schema for non-kimi endpoints", () => {
-    withMinimalProviderRuntimeDepsForTest(() => {
-      const payloads: Record<string, unknown>[] = [];
-      const baseStreamFn: StreamFn = (_model, _context, options) => {
-        const payload: Record<string, unknown> = {
-          tools: [
-            {
-              name: "read",
-              description: "Read file",
-              input_schema: { type: "object", properties: {} },
-            },
-          ],
-        };
-        options?.onPayload?.(payload, _model);
-        payloads.push(payload);
-        return {} as ReturnType<StreamFn>;
-      };
-      const agent = { streamFn: baseStreamFn };
-
-      applyExtraParamsToAgent(agent, undefined, "anthropic", "claude-sonnet-4-6", undefined, "low");
-
-      const model = {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-6",
-        baseUrl: "https://api.anthropic.com",
-      } as Model<"anthropic-messages">;
-      const context: Context = { messages: [] };
-      void agent.streamFn?.(model, context, {});
-
-      expect(payloads).toHaveLength(1);
-      expect(payloads[0]?.tools).toEqual([
-        {
-          name: "read",
-          description: "Read file",
-          input_schema: { type: "object", properties: {} },
-        },
-      ]);
-    });
-  });
-
-  it("uses explicit compat metadata for anthropic tool payload normalization", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        tools: [
-          {
-            name: "read",
-            description: "Read file",
-            input_schema: { type: "object", properties: {} },
-          },
-        ],
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const streamFn = createAnthropicToolPayloadCompatibilityWrapper(baseStreamFn);
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "custom-anthropic-proxy",
-      id: "proxy-model",
-      compat: {
-        requiresOpenAiAnthropicToolPayload: true,
-      },
-    } as unknown as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void streamFn(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.tools).toEqual([
-      {
-        type: "function",
-        function: {
-          name: "read",
-          description: "Read file",
-          parameters: { type: "object", properties: {} },
-        },
-      },
-    ]);
-  });
-
-  it("lets provider-owned wrappers normalize anthropic tool payloads", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        tools: [
-          {
-            name: "read",
-            description: "Read file",
-            input_schema: { type: "object", properties: {} },
-          },
-        ],
-        tool_choice: { type: "any" },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(
-      agent,
-      undefined,
-      "test-anthropic-tool-compat",
-      "proxy-model",
-      undefined,
-      "low",
-    );
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "test-anthropic-tool-compat",
-      id: "proxy-model",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.tools).toEqual([
-      {
-        type: "function",
-        function: {
-          name: "read",
-          description: "Read file",
-          parameters: { type: "object", properties: {} },
-        },
-      },
-    ]);
-    expect(payloads[0]?.tool_choice).toBe("required");
+    expect(payload?.thinking).toBeNull();
   });
 
   it("sanitizes invalid Atproxy Gemini negative thinking budgets", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
+    const payload = runResponsesPayloadMutationCase({
+      model: {
+        api: "google-generative-ai",
+        provider: "atproxy",
+        id: "gemini-3.1-pro-high",
+      } as Model<"google-generative-ai">,
+      payload: {
         contents: [
           {
             role: "user",
@@ -2036,26 +963,11 @@ describe("applyExtraParamsToAgent", () => {
             thinkingBudget: -1,
           },
         },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "atproxy", "gemini-3.1-pro-high", undefined, "high");
-
-    const model = {
-      api: "google-generative-ai",
-      provider: "atproxy",
-      id: "gemini-3.1-pro-high",
-    } as Model<"google-generative-ai">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
+      },
+      thinkingLevel: "high",
+    });
     const thinkingConfig = (
-      payloads[0]?.config as { thinkingConfig?: Record<string, unknown> } | undefined
+      payload?.config as { thinkingConfig?: Record<string, unknown> } | undefined
     )?.thinkingConfig;
     expect(thinkingConfig).toEqual({
       includeThoughts: true,
@@ -2063,7 +975,7 @@ describe("applyExtraParamsToAgent", () => {
     });
     expect(
       (
-        payloads[0]?.contents as
+        payload?.contents as
           | Array<{ parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> }>
           | undefined
       )?.[0]?.parts?.[1]?.inlineData,
@@ -2073,219 +985,86 @@ describe("applyExtraParamsToAgent", () => {
     });
   });
 
-  it("rewrites Gemini 3 thinkingBudget to thinkingLevel", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        config: {
-          thinkingConfig: {
-            includeThoughts: true,
-            thinkingBudget: 2048,
-          },
+  it.each([
+    {
+      thinkingLevelMap: { minimal: null, xhigh: "xhigh" },
+      thinkingLevel: "xhigh",
+      expected: "XHIGH",
+    },
+    {
+      thinkingLevelMap: { minimal: null, xhigh: "xhigh" },
+      thinkingLevel: undefined,
+      expected: "XHIGH",
+    },
+    { thinkingLevelMap: { minimal: null }, thinkingLevel: "xhigh", expected: "HIGH" },
+    { thinkingLevelMap: { minimal: null, xhigh: null }, thinkingLevel: "xhigh", expected: "HIGH" },
+  ] as const)(
+    "keeps Gemini thinkingLevelMap $thinkingLevelMap at $thinkingLevel as $expected",
+    ({ thinkingLevelMap, thinkingLevel, expected }) => {
+      const payload = runResponsesPayloadMutationCase({
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        model: {
+          api: "google-generative-ai",
+          provider: "google",
+          id: "gemini-4-hydrogen",
+          reasoning: true,
+          thinkingLevelMap,
+        } as Model<"google-generative-ai">,
+        payload: {
+          config: { thinkingConfig: { includeThoughts: true, thinkingLevel: "XHIGH" } },
         },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "atproxy", "gemini-3.1-pro-high", undefined, "high");
-
-    const model = {
-      api: "google-generative-ai",
-      provider: "atproxy",
-      id: "gemini-3.1-pro-high",
-    } as Model<"google-generative-ai">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.config).toEqual({
-      thinkingConfig: {
-        includeThoughts: true,
-        thinkingLevel: "HIGH",
-      },
-    });
-  });
-
-  it("rewrites Gemma 4 thinkingBudget to a supported Google thinkingLevel", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        config: {
-          thinkingConfig: {
-            includeThoughts: true,
-            thinkingBudget: 24576,
-          },
-        },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "google", "gemma-4-26b-a4b-it", undefined, "high");
-
-    const model = {
-      api: "google-generative-ai",
-      provider: "google",
-      id: "gemma-4-26b-a4b-it",
-      reasoning: true,
-    } as Model<"google-generative-ai">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.config).toEqual({
-      thinkingConfig: {
-        includeThoughts: true,
-        thinkingLevel: "HIGH",
-      },
-    });
-  });
+      });
+      expect(payload.config).toStrictEqual({
+        thinkingConfig: { includeThoughts: true, thinkingLevel: expected },
+      });
+    },
+  );
 
   it("preserves Gemma 4 thinking off instead of rewriting thinkingBudget=0 to MINIMAL", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        config: {
-          thinkingConfig: {
-            thinkingBudget: 0,
-          },
-        },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "google", "gemma-4-26b-a4b-it", undefined, "off");
-
-    const model = {
-      api: "google-generative-ai",
-      provider: "google",
-      id: "gemma-4-26b-a4b-it",
-      reasoning: true,
-    } as Model<"google-generative-ai">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.config).toStrictEqual({});
-  });
-
-  it("preserves explicit Gemma 4 thinking level when thinkingBudget=0", () => {
-    const payloads: Record<string, unknown>[] = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      const payload: Record<string, unknown> = {
-        config: {
-          thinkingConfig: {
-            thinkingBudget: 0,
-          },
-        },
-      };
-      options?.onPayload?.(payload, _model);
-      payloads.push(payload);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(agent, undefined, "google", "gemma-4-26b-a4b-it", undefined, "high");
-
-    const model = {
-      api: "google-generative-ai",
-      provider: "google",
-      id: "gemma-4-26b-a4b-it",
-      reasoning: true,
-    } as Model<"google-generative-ai">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(payloads).toHaveLength(1);
-    expect(payloads[0]?.config).toEqual({
-      thinkingConfig: {
-        thinkingLevel: "HIGH",
-      },
+    const payload = runResponsesPayloadMutationCase({
+      thinkingLevel: "off",
+      model: {
+        api: "google-generative-ai",
+        provider: "google",
+        id: "gemma-4-26b-a4b-it",
+        reasoning: true,
+      } as Model<"google-generative-ai">,
+      payload: { config: { thinkingConfig: { thinkingBudget: 0 } } },
     });
+
+    expect(payload.config).toStrictEqual({});
   });
-  it("passes configured websocket transport through stream options", () => {
+  it.each([
+    {
+      name: "passes configured websocket transport through stream options",
+      options: {},
+      expected: "websocket",
+    },
+    {
+      name: "lets runtime options override configured transport",
+      options: { transport: "sse" as const },
+      expected: "sse",
+    },
+  ])("$name", ({ options, expected }) => {
     const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.4": {
-              params: {
-                transport: "websocket",
-              },
-            },
-          },
-        },
-      },
-    };
-
+    const cfg = buildModelConfig("openai/gpt-5.4", { transport: "websocket" });
     applyExtraParamsToAgent(agent, cfg, "openai", "gpt-5.4");
-
     const model = {
       api: "openai-chatgpt-responses",
       provider: "openai",
       id: "gpt-5.4",
     } as Model<"openai-chatgpt-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
+    void agent.streamFn?.(model, { messages: [] }, options);
 
     expect(calls).toHaveLength(1);
-    expect(calls[0]?.transport).toBe("websocket");
-  });
-
-  it("passes configured websocket transport through stream options for openai gpt-5.4", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.4": {
-              params: {
-                transport: "websocket",
-              },
-            },
-          },
-        },
-      },
-    };
-
-    applyExtraParamsToAgent(agent, cfg, "openai", "gpt-5.4");
-
-    const model = {
-      api: "openai-chatgpt-responses",
-      provider: "openai",
-      id: "gpt-5.4",
-    } as Model<"openai-chatgpt-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.transport).toBe("websocket");
+    expect(calls[0]?.transport).toBe(expected);
   });
 
   it("preserves maxTokens: 0 in shared extra params for providers that forward it", () => {
     const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5": {
-              params: {
-                maxTokens: 0,
-              },
-            },
-          },
-        },
-      },
-    };
+    const cfg = buildModelConfig("openai/gpt-5", {
+      maxTokens: 0,
+    });
 
     applyExtraParamsToAgent(agent, cfg, "openai", "gpt-5");
 
@@ -2301,148 +1080,41 @@ describe("applyExtraParamsToAgent", () => {
     expect(calls[0]?.maxTokens).toBe(0);
   });
 
-  it("defaults Codex transport to auto (WebSocket-first)", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-
-    applyExtraParamsToAgent(agent, undefined, "openai", "gpt-5.4");
-
-    const model = {
-      api: "openai-chatgpt-responses",
-      provider: "openai",
-      id: "gpt-5.4",
-    } as Model<"openai-chatgpt-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.transport).toBe("auto");
-  });
-
-  it("defaults OpenAI transport to auto", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-
-    applyExtraParamsToAgent(agent, undefined, "openai", "gpt-5");
-
-    const model = {
-      api: "openai-responses",
-      provider: "openai",
-      id: "gpt-5",
-    } as Model<"openai-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.transport).toBe("auto");
-  });
-
-  it("injects GPT-5 default parallel tool calls and low verbosity for OpenAI Responses payloads", () => {
+  it.each([
+    {
+      name: "injects native Codex web_search for direct openai Responses models",
+      search: { enabled: true, mode: "live" as const, allowedDomains: ["example.com"] },
+      tools: [{ type: "function", name: "read" }],
+      expected: [
+        { type: "function", name: "read" },
+        {
+          type: "web_search",
+          external_web_access: true,
+          filters: { allowed_domains: ["example.com"] },
+        },
+      ],
+    },
+    {
+      name: "does not inject duplicate native Codex web_search tools",
+      search: { enabled: true, mode: "cached" as const },
+      tools: [{ type: "web_search" }],
+      expected: [{ type: "web_search" }],
+    },
+  ])("$name", ({ search, tools, expected }) => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-      } as unknown as Model<"openai-responses">,
-      payload: {},
-    });
-
-    expect(payload.parallel_tool_calls).toBe(true);
-    expect(payload.text).toEqual({ verbosity: "low" });
-  });
-
-  it("injects GPT-5 default parallel tool calls for Codex Responses payloads", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
+      cfg: createAuthenticatedNativeSearchConfig(search),
       model: {
         api: "openai-chatgpt-responses",
         provider: "openai",
         id: "gpt-5.4",
       } as Model<"openai-chatgpt-responses">,
-      payload: {},
+      payload: { tools },
     });
-
-    expect(payload.parallel_tool_calls).toBe(true);
-    expect(payload.text).toEqual({ verbosity: "low" });
-  });
-
-  it("injects native Codex web_search for direct openai Responses models", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        auth: {
-          profiles: {
-            "openai:default": {
-              provider: "openai",
-              mode: "oauth",
-            },
-          },
-        },
-        tools: {
-          web: {
-            search: {
-              enabled: true,
-              openaiCodex: {
-                enabled: true,
-                mode: "live",
-                allowedDomains: ["example.com"],
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-chatgpt-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-      } as Model<"openai-chatgpt-responses">,
-      payload: { tools: [{ type: "function", name: "read" }] },
-    });
-
-    expect(payload.tools).toEqual([
-      { type: "function", name: "read" },
-      {
-        type: "web_search",
-        external_web_access: true,
-        filters: { allowed_domains: ["example.com"] },
-      },
-    ]);
-  });
-
-  it("does not inject duplicate native Codex web_search tools", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "gateway",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        tools: {
-          web: {
-            search: {
-              enabled: true,
-              openaiCodex: {
-                enabled: true,
-                mode: "cached",
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-chatgpt-responses",
-        provider: "gateway",
-        id: "gpt-5.4",
-      } as Model<"openai-chatgpt-responses">,
-      payload: { tools: [{ type: "web_search" }] },
-    });
-
-    expect(payload.tools).toEqual([{ type: "web_search" }]);
+    expect(payload.tools).toEqual(expected);
   });
 
   it("keeps payload unchanged when Codex native search is inactive", () => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
       cfg: {
         tools: {
           web: {
@@ -2467,138 +1139,29 @@ describe("applyExtraParamsToAgent", () => {
     expect(payload.tools).toEqual([{ type: "function", name: "read" }]);
   });
 
-  it("lets runtime options override OpenAI default transport", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-
-    applyExtraParamsToAgent(agent, undefined, "openai", "gpt-5");
-
-    const model = {
-      api: "openai-responses",
-      provider: "openai",
-      id: "gpt-5",
-    } as Model<"openai-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, { transport: "sse" });
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.transport).toBe("sse");
-  });
-
-  it("allows forcing Codex transport to SSE", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.4": {
-              params: {
-                transport: "sse",
-              },
-            },
-          },
-        },
-      },
-    };
-
-    applyExtraParamsToAgent(agent, cfg, "openai", "gpt-5.4");
-
-    const model = {
-      api: "openai-chatgpt-responses",
-      provider: "openai",
-      id: "gpt-5.4",
-    } as Model<"openai-chatgpt-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.transport).toBe("sse");
-  });
-
-  it("lets runtime options override configured transport", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.4": {
-              params: {
-                transport: "websocket",
-              },
-            },
-          },
-        },
-      },
-    };
-
-    applyExtraParamsToAgent(agent, cfg, "openai", "gpt-5.4");
-
-    const model = {
-      api: "openai-chatgpt-responses",
-      provider: "openai",
-      id: "gpt-5.4",
-    } as Model<"openai-chatgpt-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, { transport: "sse" });
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.transport).toBe("sse");
-  });
-
-  it("falls back to Codex default transport when configured value is invalid", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.4": {
-              params: {
-                transport: "udp",
-              },
-            },
-          },
-        },
-      },
-    };
-
-    applyExtraParamsToAgent(agent, cfg, "openai", "gpt-5.4");
-
-    const model = {
-      api: "openai-chatgpt-responses",
-      provider: "openai",
-      id: "gpt-5.4",
-    } as Model<"openai-chatgpt-responses">;
-    const context: Context = { messages: [] };
-    void agent.streamFn?.(model, context, {});
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.transport).toBe("auto");
-  });
-
-  it("returns prepared Codex transport defaults for runtime sessions", () => {
-    const effectiveExtraParams = resolvePreparedExtraParams({
-      cfg: undefined,
-      provider: "openai",
-      modelId: "gpt-5.4",
-    });
-
-    expect(effectiveExtraParams.transport).toBe("auto");
-  });
-
-  it("composes transport extra-param hooks after provider preparation", () => {
+  it.each([
+    {
+      name: "composes transport extra-param hooks after provider preparation",
+      preparedTransport: "websocket",
+      explicitTransport: false,
+    },
+    {
+      name: "passes explicit settings transport to transport extra-param hooks",
+      preparedTransport: "auto",
+      explicitTransport: true,
+    },
+  ])("$name", ({ preparedTransport, explicitTransport }) => {
     const resolveProviderExtraParamsForTransport = vi.fn((_params) => ({
-      patch: {
-        hookApplied: true,
-      },
+      patch: { hookApplied: true },
     }));
     extraParamsTesting.setProviderRuntimeDepsForTest({
       prepareProviderExtraParams: (params) => ({
         ...params.context.extraParams,
-        transport: "websocket",
+        transport: preparedTransport,
       }),
       resolveProviderExtraParamsForTransport,
       wrapProviderStreamFn: (params) => params.context.streamFn,
     });
-
     const model = {
       api: "openai-responses",
       provider: "openai",
@@ -2608,141 +1171,33 @@ describe("applyExtraParamsToAgent", () => {
       cfg: undefined,
       provider: "openai",
       modelId: "gpt-5",
-      agentDir: "/tmp/agent",
-      workspaceDir: "/tmp/workspace",
-      model,
+      ...(explicitTransport
+        ? {
+            resolvedTransport: resolveExplicitSettingsTransport({
+              settingsManager: { getGlobalSettings: () => ({ transport: "websocket" }) },
+              sessionTransport: "websocket",
+            }),
+          }
+        : { model, agentDir: "/tmp/agent", workspaceDir: "/tmp/workspace" }),
     });
 
-    expect(effectiveExtraParams.transport).toBe("websocket");
+    expect(effectiveExtraParams.transport).toBe(preparedTransport);
     expect(effectiveExtraParams.hookApplied).toBe(true);
     expect(resolveProviderExtraParamsForTransport).toHaveBeenCalledTimes(1);
     const hookCall = firstTransportHookCall(resolveProviderExtraParamsForTransport);
-    const hookContext = hookCall.context as
-      | {
-          model?: unknown;
-          transport?: string;
-          agentDir?: string;
-          workspaceDir?: string;
-        }
-      | undefined;
-    expect(hookCall.provider).toBe("openai");
-    expect(hookContext?.model).toBe(model);
-    expect(hookContext?.transport).toBe("websocket");
-    expect(hookContext?.agentDir).toBe("/tmp/agent");
-    expect(hookContext?.workspaceDir).toBe("/tmp/workspace");
-  });
-
-  it("keys prepared extra-param memoization by resolved model transport inputs", () => {
-    const resolveProviderExtraParamsForTransport = vi.fn((params) => ({
-      patch: {
-        transportFamily: params.context.model?.api,
-        baseUrl: (params.context.model as Record<string, unknown> | undefined)?.baseUrl,
-        headerAuth: (
-          (params.context.model as Record<string, unknown> | undefined)?.headers as
-            | Record<string, unknown>
-            | undefined
-        )?.["X-Test"],
-      },
-    }));
-    extraParamsTesting.setProviderRuntimeDepsForTest({
-      prepareProviderExtraParams: (params) => params.context.extraParams,
-      resolveProviderExtraParamsForTransport,
-      wrapProviderStreamFn: (params) => params.context.streamFn,
-    });
-    const cfg = {};
-
-    const responsesParams = resolvePreparedExtraParams({
-      cfg,
-      provider: "openai",
-      modelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api-one.example/v1",
-        headers: { "X-Test": "one" },
-      } as unknown as Model<"openai-responses">,
-    });
-    const completionsParams = resolvePreparedExtraParams({
-      cfg,
-      provider: "openai",
-      modelId: "gpt-5",
-      model: {
-        api: "openai-completions",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api-one.example/v1",
-        headers: { "X-Test": "one" },
-      } as unknown as Model<"openai-completions">,
-    });
-    const differentModelHeadersParams = resolvePreparedExtraParams({
-      cfg,
-      provider: "openai",
-      modelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api-two.example/v1",
-        headers: { "X-Test": "two" },
-      } as unknown as Model<"openai-responses">,
-    });
-    const repeatedResponsesParams = resolvePreparedExtraParams({
-      cfg,
-      provider: "openai",
-      modelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api-one.example/v1",
-        headers: { "X-Test": "one" },
-      } as unknown as Model<"openai-responses">,
-    });
-
-    expect(responsesParams.transportFamily).toBe("openai-responses");
-    expect(completionsParams.transportFamily).toBe("openai-completions");
-    expect(differentModelHeadersParams.baseUrl).toBe("https://api-two.example/v1");
-    expect(differentModelHeadersParams.headerAuth).toBe("two");
-    expect(repeatedResponsesParams.transportFamily).toBe("openai-responses");
-    expect(resolveProviderExtraParamsForTransport).toHaveBeenCalledTimes(3);
-  });
-
-  it("passes explicit settings transport to transport extra-param hooks", () => {
-    const resolveProviderExtraParamsForTransport = vi.fn((_params) => ({
-      patch: {
-        hookApplied: true,
-      },
-    }));
-    extraParamsTesting.setProviderRuntimeDepsForTest({
-      prepareProviderExtraParams: (params) => ({
-        ...params.context.extraParams,
-        transport: "auto",
-      }),
-      resolveProviderExtraParamsForTransport,
-      wrapProviderStreamFn: (params) => params.context.streamFn,
-    });
-
-    const resolvedTransport = resolveExplicitSettingsTransport({
-      settingsManager: {
-        getGlobalSettings: () => ({ transport: "websocket" }),
-        getProjectSettings: () => ({}),
-      },
-      sessionTransport: "websocket",
-    });
-    const effectiveExtraParams = resolvePreparedExtraParams({
-      cfg: undefined,
-      provider: "openai",
-      modelId: "gpt-5",
-      resolvedTransport,
-    });
-
-    expect(effectiveExtraParams.transport).toBe("auto");
-    expect(effectiveExtraParams.hookApplied).toBe(true);
-    expect(resolveProviderExtraParamsForTransport).toHaveBeenCalledTimes(1);
-    const hookCall = firstTransportHookCall(resolveProviderExtraParamsForTransport);
-    const hookContext = hookCall.context as { transport?: string } | undefined;
-    expect(hookContext?.transport).toBe("websocket");
+    const hookContext = hookCall.context as {
+      model?: unknown;
+      transport?: string;
+      agentDir?: string;
+      workspaceDir?: string;
+    };
+    expect(hookContext.transport).toBe("websocket");
+    if (!explicitTransport) {
+      expect(hookCall.provider).toBe("openai");
+      expect(hookContext.model).toBe(model);
+      expect(hookContext.agentDir).toBe("/tmp/agent");
+      expect(hookContext.workspaceDir).toBe("/tmp/workspace");
+    }
   });
 
   it("applies transport hook parallel_tool_calls patches to request payloads", () => {
@@ -2756,8 +1211,6 @@ describe("applyExtraParamsToAgent", () => {
       wrapProviderStreamFn: (params) => params.context.streamFn,
     });
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "test-openai",
-      applyModelId: "gpt-compatible",
       model: {
         api: "openai-responses",
         provider: "test-openai",
@@ -2769,40 +1222,31 @@ describe("applyExtraParamsToAgent", () => {
     expect(payload.parallel_tool_calls).toBe(true);
   });
 
-  it("uses prepared transport when session settings did not explicitly set one", () => {
-    const effectiveExtraParams = resolvePreparedExtraParams({
-      cfg: undefined,
-      provider: "openai",
+  it.each([
+    {
+      name: "uses prepared transport when session settings did not explicitly set one",
       modelId: "gpt-5.4",
-    });
-
-    expect(
-      resolveAgentTransportOverride({
-        settingsManager: {
-          getGlobalSettings: () => ({}),
-          getProjectSettings: () => ({}),
-        },
-        effectiveExtraParams,
-      }),
-    ).toBe("auto");
-  });
-
-  it("keeps explicit session transport over prepared OpenAI defaults", () => {
+      settings: {},
+      expected: "auto",
+    },
+    {
+      name: "keeps explicit session transport over prepared OpenAI defaults",
+      modelId: "gpt-5",
+      settings: { transport: "sse" as const },
+      expected: undefined,
+    },
+  ])("$name", ({ modelId, settings, expected }) => {
     const effectiveExtraParams = resolvePreparedExtraParams({
       cfg: undefined,
       provider: "openai",
-      modelId: "gpt-5",
+      modelId,
     });
-
     expect(
       resolveAgentTransportOverride({
-        settingsManager: {
-          getGlobalSettings: () => ({ transport: "sse" }),
-          getProjectSettings: () => ({}),
-        },
+        settingsManager: { getGlobalSettings: () => settings },
         effectiveExtraParams,
       }),
-    ).toBeUndefined();
+    ).toBe(expected);
   });
 
   it("resolves explicit settings transport from the active session transport", () => {
@@ -2810,7 +1254,6 @@ describe("applyExtraParamsToAgent", () => {
       resolveExplicitSettingsTransport({
         settingsManager: {
           getGlobalSettings: () => ({}),
-          getProjectSettings: () => ({}),
         },
         sessionTransport: "websocket",
       }),
@@ -2819,7 +1262,6 @@ describe("applyExtraParamsToAgent", () => {
       resolveExplicitSettingsTransport({
         settingsManager: {
           getGlobalSettings: () => ({ transport: "sse" }),
-          getProjectSettings: () => ({}),
         },
         sessionTransport: "websocket",
       }),
@@ -2832,7 +1274,7 @@ describe("applyExtraParamsToAgent", () => {
       provider: "openai",
       modelId: "gpt-5",
       extraParamsOverride: {
-        __proto__: { polluted: true },
+        ["__proto__"]: { polluted: true },
         constructor: "blocked",
         prototype: "blocked",
         temperature: 0.2,
@@ -2846,295 +1288,87 @@ describe("applyExtraParamsToAgent", () => {
     expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
   });
 
-  it("keeps Anthropic Bedrock models eligible for provider-side caching", () => {
+  it.each([
+    {
+      name: "Anthropic Bedrock models",
+      model: {
+        api: "openai-completions",
+        provider: "amazon-bedrock",
+        id: "us.anthropic.claude-opus-4-6-v1",
+      } as Model<"openai-completions">,
+      expected: "long",
+    },
+    {
+      name: "completions with prompt-cache-key support",
+      model: {
+        api: "openai-completions",
+        provider: "omlx-local",
+        id: "local_model",
+        compat: { supportsPromptCacheKey: true },
+      } as Model<"openai-completions">,
+      expected: "long",
+    },
+    {
+      name: "completions without prompt-cache-key support",
+      model: {
+        api: "openai-completions",
+        provider: "omlx-local",
+        id: "local_model",
+      } as Model<"openai-completions">,
+      expected: undefined,
+    },
+    {
+      name: "custom Anthropic providers",
+      model: {
+        api: "anthropic-messages",
+        provider: "litellm",
+        id: "claude-sonnet-4-6",
+      } as Model<"anthropic-messages">,
+      expected: "long",
+    },
+  ])("resolves explicit cache retention for $name", ({ model, expected }) => {
     const { calls, agent } = createOptionsCaptureAgent();
-
-    applyExtraParamsToAgent(agent, undefined, "amazon-bedrock", "us.anthropic.claude-sonnet-4-5");
-
-    const model = {
-      api: "openai-completions",
-      provider: "amazon-bedrock",
-      id: "us.anthropic.claude-sonnet-4-5",
-    } as Model<"openai-completions">;
-    const context: Context = { messages: [] };
-
-    void agent.streamFn?.(model, context, {});
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.cacheRetention).toBeUndefined();
-  });
-
-  it("passes through explicit cacheRetention for Anthropic Bedrock models", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "amazon-bedrock/us.anthropic.claude-opus-4-6-v1": {
-              params: {
-                cacheRetention: "long",
-              },
-            },
-          },
-        },
-      },
-    };
-
-    applyExtraParamsToAgent(agent, cfg, "amazon-bedrock", "us.anthropic.claude-opus-4-6-v1");
-
-    const model = {
-      api: "openai-completions",
-      provider: "amazon-bedrock",
-      id: "us.anthropic.claude-opus-4-6-v1",
-    } as Model<"openai-completions">;
-    const context: Context = { messages: [] };
-
-    void agent.streamFn?.(model, context, {});
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.cacheRetention).toBe("long");
-  });
-
-  it("passes through explicit cacheRetention for prompt-cache-key openai-completions providers", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = buildModelConfig("omlx-local/local_model", {
-      cacheRetention: "long",
-    });
-
-    applyExtraParamsToAgent(agent, cfg, "omlx-local", "local_model");
-
-    const model = {
-      api: "openai-completions",
-      provider: "omlx-local",
-      id: "local_model",
-      compat: { supportsPromptCacheKey: true },
-    } as unknown as Model<"openai-completions">;
-    const context: Context = { messages: [] };
-
-    void agent.streamFn?.(model, context, {
-      sessionId: "session-81281",
-    });
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.cacheRetention).toBe("long");
-    expect(calls[0]?.sessionId).toBe("session-81281");
-  });
-
-  it("keeps explicit cacheRetention off openai-completions providers without prompt-cache-key support", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = buildModelConfig("omlx-local/local_model", {
-      cacheRetention: "long",
-    });
-
-    applyExtraParamsToAgent(agent, cfg, "omlx-local", "local_model");
-
-    const model = {
-      api: "openai-completions",
-      provider: "omlx-local",
-      id: "local_model",
-    } as Model<"openai-completions">;
-    const context: Context = { messages: [] };
-
-    void agent.streamFn?.(model, context, {
-      sessionId: "session-81281",
-    });
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.cacheRetention).toBeUndefined();
-    expect(calls[0]?.sessionId).toBe("session-81281");
-  });
-
-  it("passes through explicit cacheRetention for custom anthropic-messages providers", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "litellm/claude-sonnet-4-6": {
-              params: {
-                cacheRetention: "long",
-              },
-            },
-          },
-        },
-      },
-    };
-
+    const cfg = buildModelConfig(`${model.provider}/${model.id}`, { cacheRetention: "long" });
     applyExtraParamsToAgent(
       agent,
       cfg,
-      "litellm",
-      "claude-sonnet-4-6",
+      model.provider,
+      model.id,
       undefined,
       undefined,
       undefined,
       undefined,
-      {
-        api: "anthropic-messages",
-        provider: "litellm",
-        id: "claude-sonnet-4-6",
-      } as Model<"anthropic-messages">,
+      model.api === "anthropic-messages" ? model : undefined,
     );
-
-    const context: Context = { messages: [] };
-
-    void agent.streamFn?.(
-      {
-        api: "anthropic-messages",
-        provider: "litellm",
-        id: "claude-sonnet-4-6",
-      } as Model<"anthropic-messages">,
-      context,
-      {},
-    );
-
+    void agent.streamFn?.(model, { messages: [] }, { sessionId: "session-81281" });
     expect(calls).toHaveLength(1);
-    expect(calls[0]?.cacheRetention).toBe("long");
+    expect(calls[0]?.cacheRetention).toBe(expected);
+    expect(calls[0]?.sessionId).toBe("session-81281");
   });
 
-  it("does not add 1M beta header when context1m is enabled (GA migration)", () => {
-    const { calls, agent } = createOptionsCaptureAgent();
-    const cfg = buildModelConfig("anthropic/claude-opus-4-6", { context1m: true });
-
-    applyExtraParamsToAgent(agent, cfg, "anthropic", "claude-opus-4-6");
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "anthropic",
-      id: "claude-opus-4-6",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-
-    // Simulate agent runtime passing apiKey in options (API key, not OAuth token)
-    void agent.streamFn?.(model, context, {
-      apiKey: "sk-ant-api03-test", // pragma: allowlist secret
-      headers: { "X-Custom": "1" },
-    });
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.headers).toEqual({
-      "X-Custom": "1",
-      "anthropic-beta": "fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14",
-    });
-  });
-
-  it("does not add Anthropic 1M beta header when context1m is not enabled", () => {
-    const cfg = buildModelConfig("anthropic/claude-opus-4-6", {
-      temperature: 0.2,
-    });
-    const headers = runAnthropicHeaderCase({
-      cfg,
-      modelId: "claude-opus-4-6",
-      options: { headers: { "X-Custom": "1" } },
-    });
-
-    expect(headers).toEqual({ "X-Custom": "1" });
-  });
-
-  it("skips legacy context1m beta for OAuth tokens but preserves OAuth-required betas", () => {
-    const calls: Array<SimpleStreamOptions | undefined> = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      calls.push(options);
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-    const cfg = {
-      agents: {
-        defaults: {
-          models: {
-            "anthropic/claude-sonnet-4-6": {
-              params: {
-                context1m: true,
-              },
-            },
-          },
-        },
-      },
-    };
-
-    applyExtraParamsToAgent(agent, cfg, "anthropic", "claude-sonnet-4-6");
-
-    const model = {
-      api: "anthropic-messages",
-      provider: "anthropic",
-      id: "claude-sonnet-4-6",
-    } as Model<"anthropic-messages">;
-    const context: Context = { messages: [] };
-
-    // Simulate agent runtime passing an OAuth token (sk-ant-oat-*) as apiKey
-    void agent.streamFn?.(model, context, {
-      apiKey: "sk-ant-oat01-test-oauth-token", // pragma: allowlist secret
-      headers: { "X-Custom": "1" },
-    });
-
-    expect(calls).toHaveLength(1);
-    const betaHeader = calls[0]?.headers?.["anthropic-beta"] as string;
-    // Must include the OAuth-required betas so they aren't stripped by shared model runtime's mergeHeaders
-    expect(betaHeader).toContain("oauth-2025-04-20");
-    expect(betaHeader).toContain("claude-code-20250219");
-    expect(betaHeader).not.toContain("context-1m-2025-08-07");
-  });
-
-  it("merges existing anthropic-beta headers with configured betas (no context-1m)", () => {
-    const cfg = buildModelConfig("anthropic/claude-sonnet-4-5", {
-      context1m: true,
-      anthropicBeta: ["files-api-2025-04-14"],
-    });
-    const headers = runAnthropicHeaderCase({
-      cfg,
-      modelId: "claude-sonnet-4-5",
-      options: {
-        apiKey: "sk-ant-api03-test", // pragma: allowlist secret
-        headers: { "anthropic-beta": "prompt-caching-2024-07-31" },
-      },
-    });
-
-    // context1m no longer injects a beta header (GA); only the explicitly
-    // configured anthropicBeta entry should appear alongside shared runtime defaults.
-    expect(headers).toEqual({
-      "anthropic-beta":
-        "prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14,files-api-2025-04-14",
-    });
-  });
-
-  it("ignores context1m for non-Opus/Sonnet Anthropic models", () => {
-    const cfg = buildModelConfig("anthropic/claude-haiku-3-5", { context1m: true });
-    const headers = runAnthropicHeaderCase({
-      cfg,
-      modelId: "claude-haiku-3-5",
-      options: { headers: { "X-Custom": "1" } },
-    });
-    expect(headers).toEqual({ "X-Custom": "1" });
-  });
-
-  it("forces store=true for direct OpenAI Responses payloads", () => {
+  it("forces store=true for azure-openai provider with openai-responses API (#42800)", () => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
       model: {
         api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
+        provider: "azure-openai",
+        id: "gpt-5-mini",
+        baseUrl: "https://myresource.openai.azure.com/openai/v1",
+      } as Model<"openai-responses">,
     });
     expect(payload.store).toBe(true);
   });
 
-  it("keeps Responses replay item ids enabled for direct OpenAI store-enabled requests", () => {
-    expect(
-      captureOpenAIResponsesWrapperReplay({
-        model: buildResponsesWrapperModel({
-          provider: "openai",
-          id: "gpt-5",
-          baseUrl: "https://api.openai.com/v1",
-        }),
-        options: {},
-      }),
-    ).toBe(true);
-  });
-
   it.each([
+    {
+      name: "direct OpenAI store-enabled requests",
+      model: buildResponsesWrapperModel({
+        provider: "openai",
+        id: "gpt-5",
+        baseUrl: "https://api.openai.com/v1",
+      }),
+      options: {},
+      expectedReplay: true,
+    },
     {
       name: "Azure OpenAI store-enabled requests",
       model: buildResponsesWrapperModel({
@@ -3176,320 +1410,55 @@ describe("applyExtraParamsToAgent", () => {
     expect(captureOpenAIResponsesWrapperReplay({ model, options })).toBe(expectedReplay);
   });
 
-  it("forces store=true for azure-openai provider with openai-responses API (#42800)", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "azure-openai",
-      applyModelId: "gpt-5-mini",
-      model: {
-        api: "openai-responses",
-        provider: "azure-openai",
-        id: "gpt-5-mini",
-        baseUrl: "https://myresource.openai.azure.com/openai/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload.store).toBe(true);
-  });
-
-  it("strips disabled OpenAI reasoning payloads on native Responses models that do not support none", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5-mini",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5-mini",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-        reasoning: { effort: "none" },
-      },
-    });
-    expect(payload).not.toHaveProperty("reasoning");
-  });
-
-  it("strips disabled Azure OpenAI Responses reasoning payloads for models that do not support none", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "azure-openai-responses",
-      applyModelId: "gpt-5-mini",
-      model: {
-        api: "azure-openai-responses",
-        provider: "azure-openai-responses",
-        id: "gpt-5-mini",
-        baseUrl: "https://myresource.openai.azure.com/openai/v1",
-      } as unknown as Model<"azure-openai-responses">,
-      payload: {
-        store: false,
-        reasoning: { effort: "none" },
-      },
-    });
-    expect(payload).not.toHaveProperty("reasoning");
-  });
-
-  it("injects configured OpenAI service_tier into Responses payloads", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  serviceTier: "priority",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload.service_tier).toBe("priority");
-  });
-
-  it("injects configured OpenAI text verbosity into Responses payloads", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  textVerbosity: "low",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload.text).toEqual({ verbosity: "low" });
-  });
-
   it("injects configured text verbosity into Codex Responses payloads", () => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  text_verbosity: "high",
-                },
-              },
-            },
-          },
-        },
-      },
+      cfg: buildModelConfig("openai/gpt-5.4", { text_verbosity: "high" }),
       model: {
         api: "openai-chatgpt-responses",
         provider: "openai",
         id: "gpt-5.4",
         baseUrl: "https://chatgpt.com/backend-api/codex/responses",
-      } as unknown as Model<"openai-chatgpt-responses">,
-      payload: {
-        store: false,
-        text: {
-          verbosity: "medium",
-        },
-      },
+      } as Model<"openai-chatgpt-responses">,
+      payload: { store: false, text: { verbosity: "medium" } },
     });
     expect(payload.text).toEqual({ verbosity: "high" });
   });
 
-  it("preserves caller-provided payload.text keys when injecting text verbosity", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  text_verbosity: "medium",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-        text: {
-          format: { type: "text" },
-        },
-      },
-    });
-    expect(payload.text).toEqual({
-      format: { type: "text" },
-      verbosity: "medium",
-    });
-  });
-
-  it("preserves caller-provided payload.text.verbosity for OpenAI Responses", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  textVerbosity: "low",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-        text: {
-          verbosity: "high",
-        },
-      },
-    });
-    expect(payload.text).toEqual({ verbosity: "high" });
-  });
-
-  it("injects configured OpenAI service_tier into Codex Responses payloads", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  serviceTier: "priority",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-chatgpt-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://chatgpt.com/backend-api",
-      } as unknown as Model<"openai-chatgpt-responses">,
-    });
-    expect(payload.service_tier).toBe("priority");
-  });
-
-  it("preserves caller-provided service_tier values", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  serviceTier: "priority",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-        service_tier: "default",
-      },
-    });
-    expect(payload.service_tier).toBe("default");
-  });
-
-  it("warns and skips invalid OpenAI text verbosity values", () => {
-    const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
-    try {
-      const payload = runResponsesPayloadMutationCase({
-        applyProvider: "openai",
-        applyModelId: "gpt-5.4",
-        cfg: {
-          agents: {
-            defaults: {
-              models: {
-                "openai/gpt-5.4": {
-                  params: {
-                    textVerbosity: "loud",
-                  },
-                },
-              },
-            },
-          },
-        },
-        model: {
-          api: "openai-responses",
-          provider: "openai",
-          id: "gpt-5.4",
-          baseUrl: "https://api.openai.com/v1",
-        } as unknown as Model<"openai-responses">,
-      });
-      expect(payload).not.toHaveProperty("text");
-      expect(warnSpy).toHaveBeenCalledWith("ignoring invalid OpenAI text verbosity param: loud");
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
+  it.each([
+    [{ text_verbosity: null }, []],
+    [{ textVerbosity: null }, []],
+    [{ text_verbosity: "noisy" }, ["ignoring invalid OpenAI text verbosity param: noisy"]],
+  ] as const)(
+    "preserves formatting and reports only invalid verbosity values for %o",
+    (params, warnings) => {
+      const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+      try {
+        const payload = runResponsesPayloadMutationCase({
+          cfg: buildModelConfig("openai/gpt-5.4", params),
+          model: buildResponsesWrapperModel({
+            provider: "openai",
+            id: "gpt-5.4",
+            baseUrl: "https://api.openai.com/v1",
+          }),
+          payload: { text: { format: { type: "text" } } },
+        });
+        expect(payload.text).toEqual({ format: { type: "text" } });
+        expect(
+          warn.mock.calls
+            .map(([message]) => message)
+            .filter((message) => message.includes("invalid OpenAI text verbosity")),
+        ).toEqual(warnings);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
 
   it("lets null runtime override suppress inherited text verbosity injection", () => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  textVerbosity: "high",
-                },
-              },
-            },
-          },
-        },
-      },
+      cfg: buildModelConfig("openai/gpt-5.4", {
+        textVerbosity: "high",
+      }),
       extraParamsOverride: {
         text_verbosity: null,
       },
@@ -3503,706 +1472,8 @@ describe("applyExtraParamsToAgent", () => {
     expect(payload).not.toHaveProperty("text");
   });
 
-  it("ignores OpenAI text verbosity params for non-OpenAI providers without warning", () => {
-    const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
-    try {
-      const payload = runResponsesPayloadMutationCase({
-        applyProvider: "anthropic",
-        applyModelId: "claude-sonnet-4-5",
-        cfg: {
-          agents: {
-            defaults: {
-              models: {
-                "anthropic/claude-sonnet-4-5": {
-                  params: {
-                    textVerbosity: "high",
-                  },
-                },
-              },
-            },
-          },
-        },
-        model: {
-          api: "anthropic-messages",
-          provider: "anthropic",
-          id: "claude-sonnet-4-5",
-          baseUrl: "https://api.anthropic.com",
-        } as unknown as Model<"anthropic-messages">,
-        payload: {},
-      });
-      expect(payload).not.toHaveProperty("text");
-      expect(warnSpy).not.toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  it("maps fast mode to priority service_tier for direct OpenAI Responses", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  fastMode: true,
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-      },
-    });
-    expect(payload).not.toHaveProperty("reasoning");
-    expect(payload.text).toEqual({ verbosity: "low" });
-    expect(payload.service_tier).toBe("priority");
-  });
-
-  it("preserves caller-provided OpenAI payload fields when fast mode is enabled", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        reasoning: { effort: "medium" },
-        text: { verbosity: "high" },
-        service_tier: "default",
-      },
-    });
-    expect(payload.reasoning).toEqual({ effort: "medium" });
-    expect(payload.text).toEqual({ verbosity: "high" });
-    expect(payload.service_tier).toBe("default");
-  });
-
-  it("maps MiniMax /fast to the matching highspeed model", () => {
-    const resolvedModelId = runResolvedModelIdCase({
-      applyProvider: "minimax",
-      applyModelId: "MiniMax-M2.7",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "anthropic-messages",
-        provider: "minimax",
-        id: "MiniMax-M2.7",
-        baseUrl: "https://api.minimax.io/anthropic",
-      } as Model<"anthropic-messages">,
-    });
-
-    expect(resolvedModelId).toBe("MiniMax-M2.7-highspeed");
-  });
-
-  it("maps MiniMax M2.7 /fast to the matching highspeed model", () => {
-    const resolvedModelId = runResolvedModelIdCase({
-      applyProvider: "minimax",
-      applyModelId: "MiniMax-M2.7",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "anthropic-messages",
-        provider: "minimax",
-        id: "MiniMax-M2.7",
-        baseUrl: "https://api.minimax.io/anthropic",
-      } as Model<"anthropic-messages">,
-    });
-
-    expect(resolvedModelId).toBe("MiniMax-M2.7-highspeed");
-  });
-
-  it("keeps explicit MiniMax highspeed models unchanged when /fast is off", () => {
-    const resolvedModelId = runResolvedModelIdCase({
-      applyProvider: "minimax-portal",
-      applyModelId: "MiniMax-M2.7-highspeed",
-      extraParamsOverride: { fastMode: false },
-      model: {
-        api: "anthropic-messages",
-        provider: "minimax-portal",
-        id: "MiniMax-M2.7-highspeed",
-        baseUrl: "https://api.minimax.io/anthropic",
-      } as unknown as Model<"anthropic-messages">,
-    });
-
-    expect(resolvedModelId).toBe("MiniMax-M2.7-highspeed");
-  });
-
-  it("maps xAI /fast to the current Grok fast model", () => {
-    const resolvedModelId = runResolvedModelIdCase({
-      applyProvider: "xai",
-      applyModelId: "grok-4",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "openai-completions",
-        provider: "xai",
-        id: "grok-4",
-        baseUrl: "https://api.x.ai/v1",
-      } as unknown as Model<"openai-completions">,
-    });
-
-    expect(resolvedModelId).toBe("grok-4-fast");
-  });
-
-  it("keeps explicit xAI fast models unchanged when /fast is off", () => {
-    const resolvedModelId = runResolvedModelIdCase({
-      applyProvider: "xai",
-      applyModelId: "grok-4-1-fast",
-      extraParamsOverride: { fastMode: false },
-      model: {
-        api: "openai-completions",
-        provider: "xai",
-        id: "grok-4-1-fast",
-        baseUrl: "https://api.x.ai/v1",
-      } as Model<"openai-completions">,
-    });
-
-    expect(resolvedModelId).toBe("grok-4-1-fast");
-  });
-
-  it("injects service_tier=auto for Anthropic fast mode on direct API-key models", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      payload: {},
-    });
-    expect(payload.service_tier).toBe("auto");
-  });
-
-  it("injects service_tier=standard_only for Anthropic fast mode off", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      extraParamsOverride: { fastMode: false },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      payload: {},
-    });
-    expect(payload.service_tier).toBe("standard_only");
-  });
-
-  it("preserves caller-provided Anthropic service_tier values", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      payload: {
-        service_tier: "standard_only",
-      },
-    });
-    expect(payload.service_tier).toBe("standard_only");
-  });
-
-  it("injects configured Anthropic service_tier into direct Anthropic payloads", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "anthropic/claude-sonnet-4-5": {
-                params: {
-                  serviceTier: "standard_only",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      payload: {},
-    });
-    expect(payload.service_tier).toBe("standard_only");
-  });
-
-  it("does not inject configured Anthropic service_tier into OAuth-authenticated Anthropic payloads", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "anthropic/claude-sonnet-4-5": {
-                params: {
-                  serviceTier: "standard_only",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      options: {
-        apiKey: "sk-ant-oat-test-token",
-      },
-      payload: {},
-    });
-    expect(payload.service_tier).toBeUndefined();
-  });
-
-  it("does not warn for valid Anthropic serviceTier values", () => {
-    const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
-    try {
-      const payload = runResponsesPayloadMutationCase({
-        applyProvider: "anthropic",
-        applyModelId: "claude-sonnet-4-5",
-        cfg: {
-          agents: {
-            defaults: {
-              models: {
-                "anthropic/claude-sonnet-4-5": {
-                  params: {
-                    serviceTier: "standard_only",
-                  },
-                },
-              },
-            },
-          },
-        },
-        model: {
-          api: "anthropic-messages",
-          provider: "anthropic",
-          id: "claude-sonnet-4-5",
-          baseUrl: "https://api.anthropic.com",
-        } as unknown as Model<"anthropic-messages">,
-        payload: {},
-      });
-
-      expect(payload.service_tier).toBe("standard_only");
-      expect(warnSpy).not.toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  it("accepts snake_case Anthropic service_tier params", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      extraParamsOverride: {
-        service_tier: "standard_only",
-      },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      payload: {},
-    });
-    expect(payload.service_tier).toBe("standard_only");
-  });
-
-  it("lets explicit Anthropic service_tier override fast mode defaults", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "anthropic/claude-sonnet-4-5": {
-                params: {
-                  fastMode: true,
-                  serviceTier: "standard_only",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      payload: {},
-    });
-    expect(payload.service_tier).toBe("standard_only");
-  });
-
-  it("does not inject explicit Anthropic service_tier for OAuth auth even when fast mode is enabled", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "anthropic/claude-sonnet-4-5": {
-                params: {
-                  fastMode: true,
-                  serviceTier: "standard_only",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      options: {
-        apiKey: "sk-ant-oat-test-token",
-      },
-      payload: {},
-    });
-    expect(payload.service_tier).toBeUndefined();
-  });
-
-  it("does not inject Anthropic fast mode service_tier for OAuth auth", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      options: {
-        apiKey: "sk-ant-oat-test-token",
-      },
-      payload: {},
-    });
-    expect(payload.service_tier).toBeUndefined();
-  });
-
-  it("does not inject Anthropic standard_only service_tier for OAuth auth when fastMode is false", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      extraParamsOverride: { fastMode: false },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://api.anthropic.com",
-      } as unknown as Model<"anthropic-messages">,
-      options: {
-        apiKey: "sk-ant-oat-test-token",
-      },
-      payload: {},
-    });
-    expect(payload.service_tier).toBeUndefined();
-  });
-
-  it("does not inject Anthropic fast mode service_tier for proxied base URLs", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://proxy.example.com/anthropic",
-      } as unknown as Model<"anthropic-messages">,
-      payload: {},
-    });
-    expect(payload).not.toHaveProperty("service_tier");
-  });
-
-  it("does not inject explicit Anthropic service_tier for proxied base URLs", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "anthropic",
-      applyModelId: "claude-sonnet-4-5",
-      extraParamsOverride: {
-        serviceTier: "standard_only",
-      },
-      model: {
-        api: "anthropic-messages",
-        provider: "anthropic",
-        id: "claude-sonnet-4-5",
-        baseUrl: "https://proxy.example.com/anthropic",
-      } as unknown as Model<"anthropic-messages">,
-      payload: {},
-    });
-    expect(payload).not.toHaveProperty("service_tier");
-  });
-
-  it("maps fast mode to priority service_tier for openai responses", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      extraParamsOverride: { fastMode: true },
-      model: {
-        api: "openai-chatgpt-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://chatgpt.com/backend-api",
-      } as unknown as Model<"openai-chatgpt-responses">,
-      payload: {
-        store: false,
-      },
-    });
-    expect(payload).not.toHaveProperty("reasoning");
-    expect(payload.text).toEqual({ verbosity: "low" });
-    expect(payload.service_tier).toBe("priority");
-  });
-
-  it("does not inject service_tier for non-openai providers", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "azure-openai-responses",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "azure-openai-responses/gpt-5.4": {
-                params: {
-                  serviceTier: "priority",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "azure-openai-responses",
-        provider: "azure-openai-responses",
-        id: "gpt-5.4",
-        baseUrl: "https://example.openai.azure.com/openai/v1",
-      } as unknown as Model<"azure-openai-responses">,
-    });
-    expect(payload).not.toHaveProperty("service_tier");
-  });
-
-  it("does not inject service_tier for proxied openai base URLs", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  serviceTier: "priority",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://proxy.example.com/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload).not.toHaveProperty("service_tier");
-  });
-
-  it("does not inject service_tier for openai provider routed to Azure base URLs", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  serviceTier: "priority",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://example.openai.azure.com/openai/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload).not.toHaveProperty("service_tier");
-  });
-
-  it("skips service_tier injection for invalid serviceTier values", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5.4",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5.4": {
-                params: {
-                  serviceTier: "invalid",
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5.4",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-
-    expect(payload).not.toHaveProperty("service_tier");
-  });
-
-  it("does not warn for valid OpenAI serviceTier values", () => {
-    const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
-    try {
-      const payload = runResponsesPayloadMutationCase({
-        applyProvider: "openai",
-        applyModelId: "gpt-5.4",
-        cfg: {
-          agents: {
-            defaults: {
-              models: {
-                "openai/gpt-5.4": {
-                  params: {
-                    serviceTier: "priority",
-                  },
-                },
-              },
-            },
-          },
-        },
-        model: {
-          api: "openai-responses",
-          provider: "openai",
-          id: "gpt-5.4",
-          baseUrl: "https://api.openai.com/v1",
-        } as unknown as Model<"openai-responses">,
-      });
-
-      expect(payload.service_tier).toBe("priority");
-      expect(warnSpy).not.toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  it("does not force store for OpenAI Responses routed through non-OpenAI base URLs", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://proxy.example.com/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload.store).toBe(false);
-  });
-
-  it("does not force store for OpenAI Responses when baseUrl is empty", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "",
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload.store).toBe(false);
-  });
-
-  it("strips store from payload for models that declare supportsStore=false", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "azure-openai-responses",
-      applyModelId: "gpt-4o",
-      model: {
-        api: "azure-openai-responses",
-        provider: "azure-openai-responses",
-        id: "gpt-4o",
-        name: "gpt-4o",
-        baseUrl: "https://example.openai.azure.com/openai/v1",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 128_000,
-        maxTokens: 16_384,
-        compat: { supportsStore: false },
-      } as unknown as Model<"azure-openai-responses">,
-    });
-    expect(payload).not.toHaveProperty("store");
-  });
-
-  it("strips store from payload for non-OpenAI responses providers with supportsStore=false", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "custom-openai-responses",
-      applyModelId: "gemini-2.5-pro",
-      model: {
-        api: "openai-responses",
-        provider: "custom-openai-responses",
-        id: "gemini-2.5-pro",
-        name: "gemini-2.5-pro",
-        baseUrl: "https://gateway.ai.cloudflare.com/v1/account/gateway/openai",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 1_000_000,
-        maxTokens: 65_536,
-        compat: { supportsStore: false },
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload).not.toHaveProperty("store");
-  });
-
   it("keeps existing context_management when stripping store for supportsStore=false models", () => {
     const payload = runResponsesPayloadMutationCase({
-      applyProvider: "custom-openai-responses",
-      applyModelId: "gemini-2.5-pro",
       model: {
         api: "openai-responses",
         provider: "custom-openai-responses",
@@ -4223,233 +1494,5 @@ describe("applyExtraParamsToAgent", () => {
     });
     expect(payload).not.toHaveProperty("store");
     expect(payload.context_management).toEqual([{ type: "compaction", compact_threshold: 12_345 }]);
-  });
-
-  it("auto-injects OpenAI Responses context_management compaction for direct OpenAI models", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api.openai.com/v1",
-        contextWindow: 200_000,
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload.context_management).toEqual([
-      {
-        type: "compaction",
-        compact_threshold: 140_000,
-      },
-    ]);
-  });
-
-  it("does not auto-inject OpenAI Responses context_management for Azure by default", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "azure-openai-responses",
-      applyModelId: "gpt-4o",
-      model: {
-        api: "azure-openai-responses",
-        provider: "azure-openai-responses",
-        id: "gpt-4o",
-        baseUrl: "https://example.openai.azure.com/openai/v1",
-      } as unknown as Model<"azure-openai-responses">,
-    });
-    expect(payload).not.toHaveProperty("context_management");
-  });
-
-  it("allows explicitly enabling OpenAI Responses context_management compaction", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "azure-openai-responses",
-      applyModelId: "gpt-4o",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "azure-openai-responses/gpt-4o": {
-                params: {
-                  responsesServerCompaction: true,
-                  responsesCompactThreshold: 42_000,
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "azure-openai-responses",
-        provider: "azure-openai-responses",
-        id: "gpt-4o",
-        baseUrl: "https://example.openai.azure.com/openai/v1",
-      } as unknown as Model<"azure-openai-responses">,
-    });
-    expect(payload.context_management).toEqual([
-      {
-        type: "compaction",
-        compact_threshold: 42_000,
-      },
-    ]);
-  });
-
-  it("preserves existing context_management payload values", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-        context_management: [{ type: "compaction", compact_threshold: 12_345 }],
-      },
-    });
-    expect(payload.context_management).toEqual([{ type: "compaction", compact_threshold: 12_345 }]);
-  });
-
-  it("allows disabling OpenAI Responses context_management compaction via model params", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
-      cfg: {
-        agents: {
-          defaults: {
-            models: {
-              "openai/gpt-5": {
-                params: {
-                  responsesServerCompaction: false,
-                },
-              },
-            },
-          },
-        },
-      },
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-    });
-    expect(payload).not.toHaveProperty("context_management");
-  });
-
-  it.each([
-    {
-      name: "with openai provider config",
-      run: () =>
-        runResponsesPayloadMutationCase({
-          applyProvider: "openai",
-          applyModelId: "codex-mini-latest",
-          model: {
-            api: "openai-chatgpt-responses",
-            provider: "openai",
-            id: "codex-mini-latest",
-            baseUrl: "https://chatgpt.com/backend-api/codex/responses",
-          } as Model<"openai-chatgpt-responses">,
-        }),
-    },
-    {
-      name: "without config via provider/model hints",
-      run: () =>
-        runResponsesPayloadMutationCase({
-          applyProvider: "openai",
-          applyModelId: "codex-mini-latest",
-          model: {
-            api: "openai-chatgpt-responses",
-            provider: "openai",
-            id: "codex-mini-latest",
-            baseUrl: "https://chatgpt.com/backend-api/codex/responses",
-          } as Model<"openai-chatgpt-responses">,
-          options: {},
-        }),
-    },
-  ])(
-    "does not force store=true for Codex responses (Codex requires store=false) ($name)",
-    ({ run }) => {
-      expect(run().store).toBe(false);
-    },
-  );
-
-  it("strips prompt cache fields for non-OpenAI openai-responses endpoints", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "custom-proxy",
-      applyModelId: "some-model",
-      model: {
-        api: "openai-responses",
-        provider: "custom-proxy",
-        id: "some-model",
-        baseUrl: "https://my-proxy.example.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-        prompt_cache_key: "session-xyz",
-        prompt_cache_retention: "24h",
-      },
-    });
-    expect(payload).not.toHaveProperty("prompt_cache_key");
-    expect(payload).not.toHaveProperty("prompt_cache_retention");
-  });
-
-  it("keeps prompt cache fields for direct OpenAI openai-responses endpoints", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-        baseUrl: "https://api.openai.com/v1",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-        prompt_cache_key: "session-123",
-        prompt_cache_retention: "24h",
-      },
-    });
-    expect(payload.prompt_cache_key).toBe("session-123");
-    expect(payload.prompt_cache_retention).toBe("24h");
-  });
-
-  it("keeps prompt cache fields for direct Azure OpenAI azure-openai-responses endpoints", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "azure-openai-responses",
-      applyModelId: "gpt-4o",
-      model: {
-        api: "azure-openai-responses",
-        provider: "azure-openai-responses",
-        id: "gpt-4o",
-        baseUrl: "https://example.openai.azure.com/openai/v1",
-      } as unknown as Model<"azure-openai-responses">,
-      payload: {
-        store: false,
-        prompt_cache_key: "session-azure",
-        prompt_cache_retention: "24h",
-      },
-    });
-    expect(payload.prompt_cache_key).toBe("session-azure");
-    expect(payload.prompt_cache_retention).toBe("24h");
-  });
-
-  it("keeps prompt cache fields when openai-responses baseUrl is omitted", () => {
-    const payload = runResponsesPayloadMutationCase({
-      applyProvider: "openai",
-      applyModelId: "gpt-5",
-      model: {
-        api: "openai-responses",
-        provider: "openai",
-        id: "gpt-5",
-      } as unknown as Model<"openai-responses">,
-      payload: {
-        store: false,
-        prompt_cache_key: "session-default",
-        prompt_cache_retention: "24h",
-      },
-    });
-    expect(payload.prompt_cache_key).toBe("session-default");
-    expect(payload.prompt_cache_retention).toBe("24h");
   });
 });

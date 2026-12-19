@@ -1,11 +1,10 @@
-/**
- * Browser setup entry. It auto-enables the Browser plugin when config or tool
- * policies reference browser control.
- */
+import { listAgentIds, resolveAgentConfig } from "openclaw/plugin-sdk/agent-scope-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import { normalizeOptionalLowercaseString } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { isRecord } from "./src/record-shared.js";
+import {
+  isRecord,
+  normalizeOptionalLowercaseString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 
 function listContainsBrowser(value: unknown): boolean {
   return (
@@ -24,13 +23,11 @@ function hasBrowserToolReference(config: OpenClawConfig): boolean {
   if (toolPolicyReferencesBrowser(config.tools)) {
     return true;
   }
-  const agentList = config.agents?.list;
-  return Array.isArray(agentList)
-    ? agentList.some((entry) => isRecord(entry) && toolPolicyReferencesBrowser(entry.tools))
-    : false;
+  return listAgentIds(config).some((agentId) =>
+    toolPolicyReferencesBrowser(resolveAgentConfig(config, agentId)?.tools),
+  );
 }
 
-/** Setup entry that detects existing Browser configuration references. */
 export default definePluginEntry({
   id: "browser",
   name: "Browser Setup",
@@ -43,7 +40,12 @@ export default definePluginEntry({
       ) {
         return null;
       }
-      if (Object.hasOwn(config, "browser")) {
+      const browser = config.browser;
+      const hardeningOnly =
+        browser?.extensionRelay?.allowLegacyAuth === false &&
+        Object.keys(browser).length === 1 &&
+        Object.keys(browser.extensionRelay).length === 1;
+      if (Object.hasOwn(config, "browser") && !hardeningOnly) {
         return "browser configured";
       }
       if (config.plugins?.entries && Object.hasOwn(config.plugins.entries, "browser")) {

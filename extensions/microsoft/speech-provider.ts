@@ -1,124 +1,74 @@
-// Microsoft provider module implements model/runtime integration.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   CHROMIUM_FULL_VERSION,
   TRUSTED_CLIENT_TOKEN,
   generateSecMsGecToken,
 } from "node-edge-tts/dist/drm.js";
-import { isVoiceCompatibleAudio } from "openclaw/plugin-sdk/media-runtime";
+import type { SpeechProviderConfig, SpeechProviderPlugin } from "openclaw/plugin-sdk/speech";
 import {
-  assertOkOrThrowProviderError,
-  readProviderJsonResponse,
-} from "openclaw/plugin-sdk/provider-http";
-import {
-  captureHttpExchange,
-  isDebugProxyGlobalFetchPatchInstalled,
-} from "openclaw/plugin-sdk/proxy-capture";
-import type {
-  SpeechProviderConfig,
-  SpeechProviderPlugin,
-  SpeechVoiceOption,
-} from "openclaw/plugin-sdk/speech";
-import { asBoolean, asFiniteNumber, asObject, trimToUndefined } from "openclaw/plugin-sdk/speech";
-import {
-  fetchWithSsrFGuard,
-  ssrfPolicyFromHttpBaseUrlAllowedHostname,
-} from "openclaw/plugin-sdk/ssrf-runtime";
-import { tempWorkspace, resolvePreferredOpenClawTmpDir } from "openclaw/plugin-sdk/temp-path";
-import { edgeTTS, inferEdgeExtension } from "./tts.js";
+  asBoolean,
+  asFiniteNumber,
+  asOptionalRecord,
+  filterStringRecord,
+  normalizeOptionalString as trimToUndefined,
+  normalizeLowercaseStringOrEmpty,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { MICROSOFT_SPEECH_DEFAULTS } from "./model-profiles/speech.generated.js";
 
-const DEFAULT_EDGE_VOICE = "en-US-MichelleNeural";
-const DEFAULT_EDGE_LANG = "en-US";
-const DEFAULT_EDGE_OUTPUT_FORMAT = "audio-24khz-48kbitrate-mono-mp3";
+const EDGE_OUTPUT_FORMATS = {
+  mp3: "audio-24khz-48kbitrate-mono-mp3",
+  opus: "ogg-24khz-16bit-mono-opus",
+} as const;
+const DEFAULT_MICROSOFT_VOICE_LIST_TIMEOUT_MS = 30_000;
 
-type MicrosoftProviderConfig = {
-  enabled: boolean;
-  voice: string;
-  lang: string;
-  outputFormat: string;
-  outputFormatConfigured: boolean;
-  pitch?: string;
-  rate?: string;
-  volume?: string;
-  saveSubtitles: boolean;
-  proxy?: string;
-  timeoutMs?: number;
-};
+function inferEdgeExtension(outputFormat: string): string {
+  const normalized = normalizeLowercaseStringOrEmpty(outputFormat);
+  if (normalized.includes("webm")) {
+    return ".webm";
+  }
+  if (normalized.includes("ogg")) {
+    return ".ogg";
+  }
+  if (normalized.includes("opus")) {
+    return ".opus";
+  }
+  if (normalized.includes("wav") || normalized.includes("riff") || normalized.includes("pcm")) {
+    return ".wav";
+  }
+  return ".mp3";
+}
 
-type MicrosoftVoiceListEntry = {
-  ShortName?: string;
-  FriendlyName?: string;
-  Locale?: string;
-  Gender?: string;
-  VoiceTag?: {
-    ContentCategories?: string[];
-    VoicePersonalities?: string[];
-  };
-};
+function normalizeMicrosoftProviderConfig(rawConfig: Record<string, unknown>) {
+  const providers = asOptionalRecord(rawConfig.providers);
+  const raw = asOptionalRecord(providers?.microsoft) ?? {};
+  return readMicrosoftProviderConfig(raw);
+}
 
-function normalizeMicrosoftProviderConfig(
-  rawConfig: Record<string, unknown>,
-): MicrosoftProviderConfig {
-  const providers = asObject(rawConfig.providers);
-  const rawEdge = asObject(rawConfig.edge);
-  const rawMicrosoft = asObject(rawConfig.microsoft);
-  const rawProviderMicrosoft = asObject(providers?.microsoft);
-  const raw = { ...rawEdge, ...rawMicrosoft, ...rawProviderMicrosoft };
-  const outputFormat = trimToUndefined(raw.outputFormat);
+function readMicrosoftProviderConfig(config: SpeechProviderConfig) {
   return {
-    enabled: asBoolean(raw.enabled) ?? true,
-    voice: trimToUndefined(raw.voice) ?? DEFAULT_EDGE_VOICE,
-    lang: trimToUndefined(raw.lang) ?? DEFAULT_EDGE_LANG,
-    outputFormat: outputFormat ?? DEFAULT_EDGE_OUTPUT_FORMAT,
-    outputFormatConfigured: Boolean(outputFormat),
-    pitch: trimToUndefined(raw.pitch),
-    rate: trimToUndefined(raw.rate),
-    volume: trimToUndefined(raw.volume),
-    saveSubtitles: asBoolean(raw.saveSubtitles) ?? false,
-    proxy: trimToUndefined(raw.proxy),
-    timeoutMs: asFiniteNumber(raw.timeoutMs),
+    enabled: asBoolean(config.enabled) ?? true,
+    voice: trimToUndefined(config.voice) ?? MICROSOFT_SPEECH_DEFAULTS.voice,
+    lang: trimToUndefined(config.lang) ?? MICROSOFT_SPEECH_DEFAULTS.language,
+    outputFormat:
+      trimToUndefined(config.outputFormat) ??
+      EDGE_OUTPUT_FORMATS[MICROSOFT_SPEECH_DEFAULTS.outputFormat],
+    pitch: trimToUndefined(config.pitch),
+    rate: trimToUndefined(config.rate),
+    volume: trimToUndefined(config.volume),
+    saveSubtitles: asBoolean(config.saveSubtitles) ?? false,
+    proxy: trimToUndefined(config.proxy),
+    timeoutMs: asFiniteNumber(config.timeoutMs),
   };
 }
 
-function readMicrosoftProviderConfig(config: SpeechProviderConfig): MicrosoftProviderConfig {
-  const defaults = normalizeMicrosoftProviderConfig({});
-  return {
-    enabled: asBoolean(config.enabled) ?? defaults.enabled,
-    voice: trimToUndefined(config.voice) ?? defaults.voice,
-    lang: trimToUndefined(config.lang) ?? defaults.lang,
-    outputFormat: trimToUndefined(config.outputFormat) ?? defaults.outputFormat,
-    outputFormatConfigured:
-      asBoolean(config.outputFormatConfigured) ?? defaults.outputFormatConfigured,
-    pitch: trimToUndefined(config.pitch) ?? defaults.pitch,
-    rate: trimToUndefined(config.rate) ?? defaults.rate,
-    volume: trimToUndefined(config.volume) ?? defaults.volume,
-    saveSubtitles: asBoolean(config.saveSubtitles) ?? defaults.saveSubtitles,
-    proxy: trimToUndefined(config.proxy) ?? defaults.proxy,
-    timeoutMs: asFiniteNumber(config.timeoutMs) ?? defaults.timeoutMs,
-  };
+function readMicrosoftVoiceTagStrings(value: unknown): string[] | undefined {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    : undefined;
 }
 
-function buildMicrosoftVoiceHeaders(): Record<string, string> {
-  const major = CHROMIUM_FULL_VERSION.split(".")[0] || "0";
-  return {
-    Authority: "speech.platform.bing.com",
-    Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
-    Accept: "*/*",
-    "User-Agent":
-      `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ` +
-      `(KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36 Edg/${major}.0.0.0`,
-    "Sec-MS-GEC": generateSecMsGecToken(),
-    "Sec-MS-GEC-Version": `1-${CHROMIUM_FULL_VERSION}`,
-  };
-}
-
-function formatMicrosoftVoiceDescription(entry: MicrosoftVoiceListEntry): string | undefined {
-  const personalities = entry.VoiceTag?.VoicePersonalities?.filter(Boolean) ?? [];
-  return personalities.length > 0 ? personalities.join(", ") : undefined;
-}
-
-export function isCjkDominant(text: string): boolean {
+function isCjkDominant(text: string): boolean {
   const stripped = text.replace(/\s+/g, "");
   if (stripped.length === 0) {
     return false;
@@ -141,59 +91,9 @@ export function isCjkDominant(text: string): boolean {
 const DEFAULT_CHINESE_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
 const DEFAULT_CHINESE_EDGE_LANG = "zh-CN";
 
-export async function listMicrosoftVoices(): Promise<SpeechVoiceOption[]> {
-  const url =
-    "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list" +
-    `?trustedclienttoken=${TRUSTED_CLIENT_TOKEN}`;
-  const headers = buildMicrosoftVoiceHeaders();
-  const { response, release } = await fetchWithSsrFGuard({
-    url,
-    init: {
-      headers,
-    },
-    policy: ssrfPolicyFromHttpBaseUrlAllowedHostname("https://speech.platform.bing.com"),
-    auditContext: "microsoft.speech.voices",
-  });
-  try {
-    if (!isDebugProxyGlobalFetchPatchInstalled()) {
-      captureHttpExchange({
-        url,
-        method: "GET",
-        requestHeaders: headers,
-        response,
-        transport: "http",
-        meta: {
-          provider: "microsoft",
-          capability: "speech-voices",
-        },
-      });
-    }
-    await assertOkOrThrowProviderError(response, "Microsoft voices API error");
-    const voices = await readProviderJsonResponse<MicrosoftVoiceListEntry[]>(
-      response,
-      "microsoft.speech-voices",
-    );
-    return Array.isArray(voices)
-      ? voices
-          .map((voice) => ({
-            id: voice.ShortName?.trim() ?? "",
-            name: trimToUndefined(voice.FriendlyName) ?? trimToUndefined(voice.ShortName),
-            category: voice.VoiceTag?.ContentCategories?.find((value) => value.trim().length > 0),
-            description: formatMicrosoftVoiceDescription(voice),
-            locale: trimToUndefined(voice.Locale),
-            gender: trimToUndefined(voice.Gender),
-            personalities: voice.VoiceTag?.VoicePersonalities?.filter(
-              (value): value is string => value.trim().length > 0,
-            ),
-          }))
-          .filter((voice) => voice.id.length > 0)
-      : [];
-  } finally {
-    await release();
-  }
-}
-
 export function buildMicrosoftSpeechProvider(): SpeechProviderPlugin {
+  const isConfigured: NonNullable<SpeechProviderPlugin["isConfigured"]> = ({ providerConfig }) =>
+    asBoolean(providerConfig.enabled) ?? true;
   return {
     id: "microsoft",
     label: "Microsoft",
@@ -205,98 +105,184 @@ export function buildMicrosoftSpeechProvider(): SpeechProviderPlugin {
       return {
         ...base,
         enabled: true,
-        ...(trimToUndefined(talkProviderConfig.voiceId) == null
-          ? {}
-          : { voice: trimToUndefined(talkProviderConfig.voiceId) }),
-        ...(trimToUndefined(talkProviderConfig.languageCode) == null
-          ? {}
-          : { lang: trimToUndefined(talkProviderConfig.languageCode) }),
-        ...(trimToUndefined(talkProviderConfig.outputFormat) == null
-          ? {}
-          : { outputFormat: trimToUndefined(talkProviderConfig.outputFormat) }),
-        ...(trimToUndefined(talkProviderConfig.pitch) == null
-          ? {}
-          : { pitch: trimToUndefined(talkProviderConfig.pitch) }),
-        ...(trimToUndefined(talkProviderConfig.rate) == null
-          ? {}
-          : { rate: trimToUndefined(talkProviderConfig.rate) }),
-        ...(trimToUndefined(talkProviderConfig.volume) == null
-          ? {}
-          : { volume: trimToUndefined(talkProviderConfig.volume) }),
-        ...(trimToUndefined(talkProviderConfig.proxy) == null
-          ? {}
-          : { proxy: trimToUndefined(talkProviderConfig.proxy) }),
+        ...filterStringRecord({
+          voice: trimToUndefined(talkProviderConfig.voiceId),
+          lang: trimToUndefined(talkProviderConfig.languageCode),
+          outputFormat: trimToUndefined(talkProviderConfig.outputFormat),
+          pitch: trimToUndefined(talkProviderConfig.pitch),
+          rate: trimToUndefined(talkProviderConfig.rate),
+          volume: trimToUndefined(talkProviderConfig.volume),
+          proxy: trimToUndefined(talkProviderConfig.proxy),
+        }),
         ...(asFiniteNumber(talkProviderConfig.timeoutMs) == null
           ? {}
           : { timeoutMs: asFiniteNumber(talkProviderConfig.timeoutMs) }),
       };
     },
-    resolveTalkOverrides: ({ params }) => ({
-      ...(trimToUndefined(params.voiceId) == null
-        ? {}
-        : { voice: trimToUndefined(params.voiceId) }),
-      ...(trimToUndefined(params.outputFormat) == null
-        ? {}
-        : { outputFormat: trimToUndefined(params.outputFormat) }),
-    }),
-    listVoices: async () => await listMicrosoftVoices(),
-    isConfigured: ({ providerConfig }) => readMicrosoftProviderConfig(providerConfig).enabled,
+    resolveTalkOverrides: ({ params }) =>
+      filterStringRecord({
+        voice: trimToUndefined(params.voiceId),
+        outputFormat: trimToUndefined(params.outputFormat),
+      }) ?? {},
+    listVoices: async (req) => {
+      const config = readMicrosoftProviderConfig(req.providerConfig ?? {});
+      const timeoutMs =
+        config.timeoutMs ?? req.timeoutMs ?? DEFAULT_MICROSOFT_VOICE_LIST_TIMEOUT_MS;
+      const { assertOkOrThrowProviderError, readProviderJsonResponse } =
+        await import("openclaw/plugin-sdk/provider-http");
+      const proxyCaptureSdk = await import("openclaw/plugin-sdk/proxy-capture");
+      const { fetchWithSsrFGuard, ssrfPolicyFromHttpBaseUrlAllowedHostname } =
+        await import("openclaw/plugin-sdk/ssrf-runtime");
+      const url =
+        "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list" +
+        `?trustedclienttoken=${TRUSTED_CLIENT_TOKEN}`;
+      const major = CHROMIUM_FULL_VERSION.split(".")[0] || "0";
+      const headers = {
+        Authority: "speech.platform.bing.com",
+        Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+        Accept: "*/*",
+        "User-Agent":
+          `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ` +
+          `(KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36 Edg/${major}.0.0.0`,
+        "Sec-MS-GEC": generateSecMsGecToken(),
+        "Sec-MS-GEC-Version": `1-${CHROMIUM_FULL_VERSION}`,
+      };
+      const { response, release } = await fetchWithSsrFGuard({
+        url,
+        init: {
+          headers,
+        },
+        policy: ssrfPolicyFromHttpBaseUrlAllowedHostname("https://speech.platform.bing.com"),
+        auditContext: "microsoft.speech.voices",
+        timeoutMs,
+      });
+      try {
+        if (!proxyCaptureSdk.isDebugProxyGlobalFetchPatchInstalled()) {
+          void proxyCaptureSdk
+            .captureHttpExchangeAsync({
+              url,
+              method: "GET",
+              requestHeaders: headers,
+              response,
+              transport: "http",
+              meta: {
+                provider: "microsoft",
+                capability: "speech-voices",
+              },
+            })
+            .catch(() => {});
+        }
+        await assertOkOrThrowProviderError(response, "Microsoft voices API error");
+        const voices = await readProviderJsonResponse<unknown>(response, "microsoft.speech-voices");
+        return Array.isArray(voices)
+          ? voices.flatMap((value) => {
+              const voice = asOptionalRecord(value);
+              const id = trimToUndefined(voice?.ShortName);
+              if (!voice || !id) {
+                return [];
+              }
+              const voiceTag = asOptionalRecord(voice.VoiceTag);
+              const categories = readMicrosoftVoiceTagStrings(voiceTag?.ContentCategories);
+              const personalities = readMicrosoftVoiceTagStrings(voiceTag?.VoicePersonalities);
+              return [
+                {
+                  id,
+                  name: trimToUndefined(voice.FriendlyName) ?? id,
+                  category: categories?.[0],
+                  description: personalities?.length ? personalities.join(", ") : undefined,
+                  locale: trimToUndefined(voice.Locale),
+                  gender: trimToUndefined(voice.Gender),
+                  personalities,
+                },
+              ];
+            })
+          : [];
+      } finally {
+        await release();
+      }
+    },
+    isConfigured,
+    isConfiguredAsync: async (ctx) => isConfigured(ctx),
     synthesize: async (req) => {
       const config = readMicrosoftProviderConfig(req.providerConfig);
-      const temp = await tempWorkspace({
-        rootDir: resolvePreferredOpenClawTmpDir(),
-        prefix: "tts-microsoft-",
-      });
-      const tempDir = temp.dir;
-      const overrideVoice = trimToUndefined(req.providerOverrides?.voice);
-      let voice = overrideVoice ?? config.voice;
-      let lang = config.lang;
-      let outputFormat =
-        trimToUndefined(req.providerOverrides?.outputFormat) ?? config.outputFormat;
-      const fallbackOutputFormat =
-        outputFormat !== DEFAULT_EDGE_OUTPUT_FORMAT ? DEFAULT_EDGE_OUTPUT_FORMAT : undefined;
+      const { isVoiceMessageCompatibleAudio } = await import("openclaw/plugin-sdk/media-runtime");
+      const { withTempWorkspace, resolvePreferredOpenClawTmpDir } =
+        await import("openclaw/plugin-sdk/temp-path");
+      return await withTempWorkspace(
+        {
+          rootDir: resolvePreferredOpenClawTmpDir(),
+          prefix: "tts-microsoft-",
+        },
+        async ({ dir: tempDir }) => {
+          const overrideVoice = trimToUndefined(req.providerOverrides?.voice);
+          let voice = overrideVoice ?? config.voice;
+          let lang = config.lang;
+          const outputFormat =
+            trimToUndefined(req.providerOverrides?.outputFormat) ?? config.outputFormat;
 
-      if (!overrideVoice && voice === DEFAULT_EDGE_VOICE && isCjkDominant(req.text)) {
-        voice = DEFAULT_CHINESE_EDGE_VOICE;
-        lang = DEFAULT_CHINESE_EDGE_LANG;
-      }
+          if (
+            !overrideVoice &&
+            voice === MICROSOFT_SPEECH_DEFAULTS.voice &&
+            isCjkDominant(req.text)
+          ) {
+            voice = DEFAULT_CHINESE_EDGE_VOICE;
+            lang = DEFAULT_CHINESE_EDGE_LANG;
+          }
 
-      try {
-        const runEdge = async (format: string) => {
-          const fileExtension = inferEdgeExtension(format);
-          const outputPath = path.join(tempDir, `speech${fileExtension}`);
-          await edgeTTS({
-            text: req.text,
-            outputPath,
-            config: {
-              ...config,
+          const runEdge = async (format: string) => {
+            const fileExtension = inferEdgeExtension(format);
+            const outputPath = path.join(tempDir, `speech${fileExtension}`);
+            if (req.text.trim().length === 0) {
+              throw new Error("Microsoft TTS text cannot be empty");
+            }
+            const { writeExternalFileWithinRoot } =
+              await import("openclaw/plugin-sdk/security-runtime");
+            const tts = new (await import("node-edge-tts")).EdgeTTS({
               voice,
               lang,
               outputFormat: format,
-            },
-            timeoutMs: req.timeoutMs,
-          });
-          const audioBuffer = readFileSync(outputPath);
-          return {
-            audioBuffer,
-            outputFormat: format,
-            fileExtension,
-            voiceCompatible: isVoiceCompatibleAudio({ fileName: outputPath }),
+              saveSubtitles: config.saveSubtitles,
+              proxy: config.proxy,
+              rate: config.rate,
+              pitch: config.pitch,
+              volume: config.volume,
+              timeout: config.timeoutMs ?? req.timeoutMs,
+            });
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              let outputSize = 0;
+              await writeExternalFileWithinRoot({
+                rootDir: path.dirname(outputPath),
+                path: path.basename(outputPath),
+                write: async (tempPath) => {
+                  writeFileSync(tempPath, "");
+                  await tts.ttsPromise(req.text, tempPath);
+                  outputSize = statSync(tempPath).size;
+                },
+              });
+              if (outputSize > 0) {
+                return {
+                  audioBuffer: readFileSync(outputPath),
+                  outputFormat: format,
+                  fileExtension,
+                  voiceCompatible: isVoiceMessageCompatibleAudio({ fileName: outputPath }),
+                };
+              }
+            }
+            throw new Error("Edge TTS produced empty audio file after retry");
           };
-        };
 
-        try {
-          return await runEdge(outputFormat);
-        } catch (error) {
-          if (!fallbackOutputFormat || fallbackOutputFormat === outputFormat) {
-            throw error;
+          try {
+            return await runEdge(outputFormat);
+          } catch (error) {
+            // The documented Microsoft recovery format stays MP3 even when
+            // the synthesis profile selects a different first attempt.
+            if (outputFormat === EDGE_OUTPUT_FORMATS.mp3) {
+              throw error;
+            }
+            return await runEdge(EDGE_OUTPUT_FORMATS.mp3);
           }
-          outputFormat = fallbackOutputFormat;
-          return await runEdge(outputFormat);
-        }
-      } finally {
-        await temp.cleanup();
-      }
+        },
+      );
     },
   };
 }

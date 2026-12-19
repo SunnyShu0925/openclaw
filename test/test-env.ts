@@ -1,19 +1,51 @@
-// Test environment helpers install process env defaults for tests.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import JSON5 from "json5";
-import { deleteTestEnvValue, setTestEnvValue } from "../src/test-utils/env.js";
+import { resolveEffectiveHomeDir } from "../src/infra/home-dir.js";
+import { SUPERVISOR_HINT_ENV_VARS } from "../src/infra/supervisor-markers.js";
+import {
+  captureEnv,
+  captureFullEnv,
+  deleteTestEnvValue,
+  setTestEnvValue,
+} from "../src/test-utils/env.js";
+import { readTestHomeSource, resolveTestCorepackHome } from "./test-home-context.mts";
+import {
+  isTruthyTestEnvValue as isTruthyEnvValue,
+  LIVE_TEST_TRIGGER_ENV_KEYS,
+  resolveTestHomePolicy,
+} from "./test-home-policy.mts";
+import { isCredentialEnvName } from "./vitest/credential-env-name.js";
 
-type RestoreEntry = { key: string; value: string | undefined };
 type InstallTestEnvOptions =
   | { mode?: "live-aware"; loadProfileEnv?: boolean }
   | { mode: "hermetic" };
 
-const LIVE_TEST_TRIGGER_ENV_KEYS = ["LIVE", "OPENCLAW_LIVE_TEST", "OPENCLAW_LIVE_GATEWAY"] as const;
+const ISOLATED_TEST_CREDENTIAL_ENV_KEYS = [
+  "TELEGRAM_BOT_TOKEN",
+  "DISCORD_BOT_TOKEN",
+  "SLACK_BOT_TOKEN",
+  "SLACK_APP_TOKEN",
+  "SLACK_USER_TOKEN",
+  "TWILIO_ACCOUNT_SID",
+  "TWILIO_AUTH_TOKEN",
+  "TWILIO_PHONE_NUMBER",
+  "TWILIO_SMS_FROM",
+  "TWILIO_MESSAGING_SERVICE_SID",
+  "COPILOT_GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+] as const;
+const ISOLATED_TEST_SERVICE_ENV_KEYS = [
+  ...SUPERVISOR_HINT_ENV_VARS,
+  "OPENCLAW_WRAPPER",
+  "OPENCLAW_GATEWAY_SERVICE_PID",
+  "OPENCLAW_SERVICE_MANAGED_ENV_KEYS",
+  "OPENCLAW_WINDOWS_TASK_HIDDEN_LAUNCHER",
+] as const;
 const HERMETIC_TEST_ENV_KEYS = [
   ...LIVE_TEST_TRIGGER_ENV_KEYS,
   "OPENCLAW_LIVE_USE_REAL_HOME",
@@ -31,6 +63,13 @@ const LIVE_EXTERNAL_AUTH_FILES = [
   ".codex/auth.json",
   ".codex/config.toml",
 ] as const;
+const LIVE_GEMINI_EXCLUDED_PATHS = [
+  "antigravity-browser-profile",
+  "antigravity/browser_recordings",
+  "cli-browser-profile",
+  "GPUCache",
+  "Service Worker/CacheStorage",
+] as const;
 const requireFromHere = createRequire(import.meta.url);
 
 type LegacyConfigCompatApi = typeof import("../src/commands/doctor/shared/legacy-config-compat.js");
@@ -38,32 +77,6 @@ type ConfigValidationApi = typeof import("../src/config/validation.js");
 
 let cachedLegacyConfigCompatApi: LegacyConfigCompatApi | undefined;
 let cachedConfigValidationApi: ConfigValidationApi | undefined;
-
-function isTruthyEnvValue(value: string | undefined): boolean {
-  if (!value) {
-    return false;
-  }
-  switch (value.trim().toLowerCase()) {
-    case "":
-    case "0":
-    case "false":
-    case "no":
-    case "off":
-      return false;
-    default:
-      return true;
-  }
-}
-
-function restoreEnv(entries: RestoreEntry[]): void {
-  for (const { key, value } of entries) {
-    if (value === undefined) {
-      deleteTestEnvValue(key);
-    } else {
-      setTestEnvValue(key, value);
-    }
-  }
-}
 
 function loadLegacyConfigCompatApi(): LegacyConfigCompatApi {
   cachedLegacyConfigCompatApi ??= requireFromHere(
@@ -119,8 +132,17 @@ function loadProfileEnv(homeDir = os.homedir()): void {
   try {
     const output = execFileSync(
       "/bin/bash",
-      ["-lc", `set -a; source "${profilePath}" >/dev/null 2>&1; env -0`],
-      { encoding: "utf8" },
+      [
+        "--norc",
+        "-c",
+        'set -a; source "$1" >/dev/null 2>&1; env -0',
+        "openclaw-test-profile",
+        profilePath,
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, BASH_ENV: undefined },
+      },
     );
     const applied = countAppliedEntries(output.split("\0").filter(Boolean));
     if (applied > 0 && !isTruthyEnvValue(process.env.OPENCLAW_LIVE_TEST_QUIET)) {
@@ -139,75 +161,63 @@ function loadProfileEnv(homeDir = os.homedir()): void {
           if (!match) {
             return "";
           }
-          let value = match[2].trim();
+          const name = match[1];
+          const rawValue = match[2];
+          if (name === undefined || rawValue === undefined) {
+            return "";
+          }
+          let value = rawValue.trim();
           if (
             (value.startsWith('"') && value.endsWith('"')) ||
             (value.startsWith("'") && value.endsWith("'"))
           ) {
             value = value.slice(1, -1);
           }
-          return `${match[1]}=${value}`;
+          return `${name}=${value}`;
         })
         .filter(Boolean);
       const applied = countAppliedEntries(fallbackEntries);
       if (applied > 0 && !isTruthyEnvValue(process.env.OPENCLAW_LIVE_TEST_QUIET)) {
         console.log(`[live] loaded ${applied} env vars from ~/.profile`);
       }
-    } catch {
-      // ignore profile load failures
-    }
+    } catch {}
   }
 }
 
-function resolveRestoreEntries(): RestoreEntry[] {
+function resolveRestoreKeys(credentialEnvKeys: readonly string[]): string[] {
   return [
-    ...HERMETIC_TEST_ENV_KEYS.map((key) => ({ key, value: process.env[key] })),
-    { key: "OPENCLAW_TEST_FAST", value: process.env.OPENCLAW_TEST_FAST },
-    {
-      key: "OPENCLAW_STRICT_FAST_REPLY_CONFIG",
-      value: process.env.OPENCLAW_STRICT_FAST_REPLY_CONFIG,
-    },
-    {
-      key: "OPENCLAW_ALLOW_SLOW_REPLY_TESTS",
-      value: process.env.OPENCLAW_ALLOW_SLOW_REPLY_TESTS,
-    },
-    {
-      key: "OPENCLAW_LIVE_TEST_NORMALIZE_CONFIG",
-      value: process.env.OPENCLAW_LIVE_TEST_NORMALIZE_CONFIG,
-    },
-    { key: "HOME", value: process.env.HOME },
-    { key: "USERPROFILE", value: process.env.USERPROFILE },
-    { key: "XDG_CONFIG_HOME", value: process.env.XDG_CONFIG_HOME },
-    { key: "XDG_DATA_HOME", value: process.env.XDG_DATA_HOME },
-    { key: "XDG_STATE_HOME", value: process.env.XDG_STATE_HOME },
-    { key: "XDG_CACHE_HOME", value: process.env.XDG_CACHE_HOME },
-    { key: "OPENCLAW_STATE_DIR", value: process.env.OPENCLAW_STATE_DIR },
-    { key: "OPENCLAW_CONFIG_PATH", value: process.env.OPENCLAW_CONFIG_PATH },
-    { key: "OPENCLAW_GATEWAY_PORT", value: process.env.OPENCLAW_GATEWAY_PORT },
-    { key: "OPENCLAW_BRIDGE_ENABLED", value: process.env.OPENCLAW_BRIDGE_ENABLED },
-    { key: "OPENCLAW_BRIDGE_HOST", value: process.env.OPENCLAW_BRIDGE_HOST },
-    { key: "OPENCLAW_BRIDGE_PORT", value: process.env.OPENCLAW_BRIDGE_PORT },
-    { key: "OPENCLAW_CANVAS_HOST_PORT", value: process.env.OPENCLAW_CANVAS_HOST_PORT },
-    { key: "OPENCLAW_TEST_HOME", value: process.env.OPENCLAW_TEST_HOME },
-    { key: "OPENCLAW_AGENT_DIR", value: process.env.OPENCLAW_AGENT_DIR },
-    { key: "TELEGRAM_BOT_TOKEN", value: process.env.TELEGRAM_BOT_TOKEN },
-    { key: "DISCORD_BOT_TOKEN", value: process.env.DISCORD_BOT_TOKEN },
-    { key: "SLACK_BOT_TOKEN", value: process.env.SLACK_BOT_TOKEN },
-    { key: "SLACK_APP_TOKEN", value: process.env.SLACK_APP_TOKEN },
-    { key: "SLACK_USER_TOKEN", value: process.env.SLACK_USER_TOKEN },
-    { key: "COPILOT_GITHUB_TOKEN", value: process.env.COPILOT_GITHUB_TOKEN },
-    { key: "GH_TOKEN", value: process.env.GH_TOKEN },
-    { key: "GITHUB_TOKEN", value: process.env.GITHUB_TOKEN },
-    { key: "NODE_OPTIONS", value: process.env.NODE_OPTIONS },
+    ...HERMETIC_TEST_ENV_KEYS,
+    "OPENCLAW_TEST_FAST",
+    "OPENCLAW_STRICT_FAST_REPLY_CONFIG",
+    "OPENCLAW_ALLOW_SLOW_REPLY_TESTS",
+    "OPENCLAW_LIVE_TEST_NORMALIZE_CONFIG",
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "COREPACK_HOME",
+    "OPENCLAW_STATE_DIR",
+    "OPENCLAW_CONFIG_PATH",
+    "OPENCLAW_GATEWAY_PORT",
+    "OPENCLAW_TELEMETRY_ENDPOINT",
+    "OPENCLAW_BRIDGE_ENABLED",
+    "OPENCLAW_BRIDGE_HOST",
+    "OPENCLAW_BRIDGE_PORT",
+    "OPENCLAW_CANVAS_HOST_PORT",
+    "OPENCLAW_TEST_HOME",
+    "OPENCLAW_AGENT_DIR",
+    "PI_CODING_AGENT_DIR",
+    ...new Set([...ISOLATED_TEST_CREDENTIAL_ENV_KEYS, ...credentialEnvKeys]),
+    ...ISOLATED_TEST_SERVICE_ENV_KEYS,
+    "NODE_OPTIONS",
   ];
 }
 
-function createIsolatedTestHome(restore: RestoreEntry[]): {
-  cleanup: () => void;
-  tempHome: string;
-} {
-  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-test-home-"));
-
+function initializeIsolatedTestEnv(tempHome: string, credentialEnvKeys: readonly string[]): void {
+  setTestEnvValue("COREPACK_HOME", resolveTestCorepackHome(process.env));
   setTestEnvValue("HOME", tempHome);
   setTestEnvValue("USERPROFILE", tempHome);
   setTestEnvValue("OPENCLAW_TEST_HOME", tempHome);
@@ -215,30 +225,28 @@ function createIsolatedTestHome(restore: RestoreEntry[]): {
   setTestEnvValue("OPENCLAW_STRICT_FAST_REPLY_CONFIG", "1");
   deleteTestEnvValue("OPENCLAW_ALLOW_SLOW_REPLY_TESTS");
 
-  // Ensure test runs never touch the developer's real config/state, even if they have overrides set.
+  deleteTestEnvValue("OPENCLAW_HOME");
   deleteTestEnvValue("OPENCLAW_CONFIG_PATH");
-  // Prefer deriving state dir from HOME so nested tests that change HOME also isolate correctly.
   deleteTestEnvValue("OPENCLAW_STATE_DIR");
   deleteTestEnvValue("OPENCLAW_AGENT_DIR");
-  // Prefer test-controlled ports over developer overrides (avoid port collisions across tests/workers).
+  deleteTestEnvValue("PI_CODING_AGENT_DIR");
   deleteTestEnvValue("OPENCLAW_GATEWAY_PORT");
   deleteTestEnvValue("OPENCLAW_BRIDGE_ENABLED");
   deleteTestEnvValue("OPENCLAW_BRIDGE_HOST");
   deleteTestEnvValue("OPENCLAW_BRIDGE_PORT");
   deleteTestEnvValue("OPENCLAW_CANVAS_HOST_PORT");
-  // Avoid leaking real GitHub/Copilot tokens into non-live test runs.
-  deleteTestEnvValue("TELEGRAM_BOT_TOKEN");
-  deleteTestEnvValue("DISCORD_BOT_TOKEN");
-  deleteTestEnvValue("SLACK_BOT_TOKEN");
-  deleteTestEnvValue("SLACK_APP_TOKEN");
-  deleteTestEnvValue("SLACK_USER_TOKEN");
-  deleteTestEnvValue("COPILOT_GITHUB_TOKEN");
-  deleteTestEnvValue("GH_TOKEN");
-  deleteTestEnvValue("GITHUB_TOKEN");
-  // Avoid leaking local dev tooling flags into tests (e.g. --inspect).
+  setTestEnvValue("OPENCLAW_TELEMETRY_ENDPOINT", "http://127.0.0.1:9/openclaw-test-telemetry");
+  for (const key of ISOLATED_TEST_CREDENTIAL_ENV_KEYS) {
+    deleteTestEnvValue(key);
+  }
+  for (const key of credentialEnvKeys) {
+    deleteTestEnvValue(key);
+  }
+  for (const key of ISOLATED_TEST_SERVICE_ENV_KEYS) {
+    deleteTestEnvValue(key);
+  }
   deleteTestEnvValue("NODE_OPTIONS");
 
-  // Windows: prefer the default state dir so auth/profile tests match real paths.
   if (process.platform === "win32") {
     setTestEnvValue("OPENCLAW_STATE_DIR", path.join(tempHome, ".openclaw"));
   }
@@ -246,25 +254,33 @@ function createIsolatedTestHome(restore: RestoreEntry[]): {
   setTestEnvValue("XDG_CONFIG_HOME", path.join(tempHome, ".config"));
   setTestEnvValue("XDG_DATA_HOME", path.join(tempHome, ".local", "share"));
   setTestEnvValue("XDG_STATE_HOME", path.join(tempHome, ".local", "state"));
-  setTestEnvValue("XDG_CACHE_HOME", path.join(tempHome, ".cache"));
-
-  const cleanup = () => {
-    restoreEnv(restore);
-    try {
-      fs.rmSync(tempHome, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup errors
-    }
-  };
-
-  return { cleanup, tempHome };
+  const cacheHome = path.join(tempHome, ".cache");
+  fs.mkdirSync(cacheHome, { mode: 0o700 });
+  setTestEnvValue("XDG_CACHE_HOME", cacheHome);
+  setTestEnvValue("XDG_RUNTIME_DIR", path.join(tempHome, ".runtime"));
 }
 
 function ensureParentDir(targetPath: string): void {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
 }
 
-function copyDirIfExists(sourcePath: string, targetPath: string): void {
+function shouldStageLiveGeminiPath(sourceRoot: string, sourcePath: string): boolean {
+  const relativePath = path.relative(sourceRoot, sourcePath);
+  if (!relativePath || relativePath.startsWith("..")) {
+    return true;
+  }
+  const normalizedPath = relativePath.split(path.sep).join("/");
+  return !LIVE_GEMINI_EXCLUDED_PATHS.some(
+    (excludedPath) =>
+      normalizedPath === excludedPath || normalizedPath.startsWith(`${excludedPath}/`),
+  );
+}
+
+function copyDirIfExists(
+  sourcePath: string,
+  targetPath: string,
+  options?: { filter?: (sourcePath: string) => boolean },
+): void {
   if (!fs.existsSync(sourcePath)) {
     return;
   }
@@ -272,6 +288,7 @@ function copyDirIfExists(sourcePath: string, targetPath: string): void {
   fs.cpSync(sourcePath, targetPath, {
     recursive: true,
     force: true,
+    filter: options?.filter,
   });
 }
 
@@ -312,11 +329,13 @@ function restoreClaudeConfigFromBackupIfNeeded(tempHome: string): void {
   copyFileIfExists(path.join(backupsDir, latestBackup), targetPath);
 }
 
-function sanitizeLiveConfig(raw: string): string {
+async function sanitizeLiveConfig(raw: string): Promise<string> {
+  const JSON5 = requireFromHere("json5") as typeof import("json5");
   try {
     const parsed: {
       agents?: {
         defaults?: Record<string, unknown>;
+        entries?: Record<string, Record<string, unknown>>;
         list?: Array<Record<string, unknown>>;
       };
       diagnostics?: Record<string, unknown>;
@@ -343,8 +362,14 @@ function sanitizeLiveConfig(raw: string): string {
       });
     }
 
-    if (parsed.diagnostics && typeof parsed.diagnostics === "object") {
-      delete parsed.diagnostics.memoryPressureSnapshot;
+    if (parsed.agents?.entries && typeof parsed.agents.entries === "object") {
+      for (const entry of Object.values(parsed.agents.entries)) {
+        if (!entry || typeof entry !== "object") {
+          continue;
+        }
+        delete entry.workspace;
+        delete entry.agentDir;
+      }
     }
 
     if (!isTruthyEnvValue(process.env.OPENCLAW_LIVE_TEST_NORMALIZE_CONFIG)) {
@@ -352,7 +377,16 @@ function sanitizeLiveConfig(raw: string): string {
     }
 
     const { applyLegacyDoctorMigrations } = loadLegacyConfigCompatApi();
-    const migrated = applyLegacyDoctorMigrations(parsed);
+    const { readPluginDoctorContracts } =
+      await import("../src/plugins/doctor-contract-registry.js");
+    const migrated = applyLegacyDoctorMigrations(parsed, {
+      sourceConfigBeforeMigrations: parsed,
+      pluginCompatibility: await readPluginDoctorContracts({
+        config: parsed,
+        env: process.env,
+        surface: "configRepair",
+      }),
+    });
     if (!migrated.next) {
       return `${JSON.stringify(parsed, null, 2)}\n`;
     }
@@ -366,29 +400,33 @@ function sanitizeLiveConfig(raw: string): string {
 }
 
 function copyLiveAuthProfiles(realStateDir: string, tempStateDir: string): void {
-  const agentsDir = path.join(realStateDir, "agents");
-  if (!fs.existsSync(agentsDir)) {
-    return;
-  }
-  for (const entry of fs.readdirSync(agentsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const sourcePath = path.join(agentsDir, entry.name, "agent", "auth-profiles.json");
-    const targetPath = path.join(tempStateDir, "agents", entry.name, "agent", "auth-profiles.json");
-    copyFileIfExists(sourcePath, targetPath);
-  }
+  const liveAuthStageScript = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "helpers",
+    "stage-live-auth-profiles.ts",
+  );
+  execFileSync(
+    process.execPath,
+    ["--import", "tsx", liveAuthStageScript, realStateDir, tempStateDir],
+    {
+      cwd: path.resolve(path.dirname(liveAuthStageScript), "../.."),
+      env: { ...process.env, NODE_OPTIONS: undefined },
+      stdio: "pipe",
+    },
+  );
 }
 
-function stageLiveTestState(params: {
+async function stageLiveTestState(params: {
   env: NodeJS.ProcessEnv;
   realHome: string;
   tempHome: string;
-}): void {
+}): Promise<void> {
+  const realOpenClawHome =
+    resolveEffectiveHomeDir(params.env, () => params.realHome) ?? params.realHome;
   const rawStateDir = params.env.OPENCLAW_STATE_DIR?.trim();
   let realStateDir = rawStateDir
-    ? resolveHomeRelativePath(rawStateDir, params.realHome)
-    : path.join(params.realHome, ".openclaw");
+    ? resolveHomeRelativePath(rawStateDir, realOpenClawHome)
+    : path.join(realOpenClawHome, ".openclaw");
   const priorIsolatedHome = params.env.OPENCLAW_TEST_HOME?.trim();
   const snapshotHome = params.env.HOME?.trim();
   if (
@@ -397,20 +435,20 @@ function stageLiveTestState(params: {
     snapshotHome !== priorIsolatedHome &&
     realStateDir === path.join(priorIsolatedHome, ".openclaw")
   ) {
-    realStateDir = path.join(params.realHome, ".openclaw");
+    realStateDir = path.join(realOpenClawHome, ".openclaw");
   }
   const tempStateDir = path.join(params.tempHome, ".openclaw");
   fs.mkdirSync(tempStateDir, { recursive: true });
   fs.mkdirSync(path.join(params.tempHome, ".gemini"), { recursive: true });
 
   const realConfigPath = params.env.OPENCLAW_CONFIG_PATH?.trim()
-    ? resolveHomeRelativePath(params.env.OPENCLAW_CONFIG_PATH, params.realHome)
+    ? resolveHomeRelativePath(params.env.OPENCLAW_CONFIG_PATH, realOpenClawHome)
     : path.join(realStateDir, "openclaw.json");
   if (fs.existsSync(realConfigPath)) {
     const rawConfig = fs.readFileSync(realConfigPath, "utf8");
     fs.writeFileSync(
       path.join(tempStateDir, "openclaw.json"),
-      sanitizeLiveConfig(rawConfig),
+      await sanitizeLiveConfig(rawConfig),
       "utf8",
     );
   }
@@ -423,7 +461,12 @@ function stageLiveTestState(params: {
   copyLiveAuthProfiles(realStateDir, tempStateDir);
 
   for (const authDir of LIVE_EXTERNAL_AUTH_DIRS) {
-    copyDirIfExists(path.join(params.realHome, authDir), path.join(params.tempHome, authDir));
+    const sourcePath = path.join(params.realHome, authDir);
+    const filter =
+      authDir === ".gemini"
+        ? (entryPath: string) => shouldStageLiveGeminiPath(sourcePath, entryPath)
+        : undefined;
+    copyDirIfExists(sourcePath, path.join(params.tempHome, authDir), { filter });
   }
   for (const authFile of LIVE_EXTERNAL_AUTH_FILES) {
     copyFileIfExists(path.join(params.realHome, authFile), path.join(params.tempHome, authFile));
@@ -431,50 +474,86 @@ function stageLiveTestState(params: {
   restoreClaudeConfigFromBackupIfNeeded(params.tempHome);
 }
 
-export function installTestEnv(options?: InstallTestEnvOptions): {
+export async function installTestEnv(options?: InstallTestEnvOptions): Promise<{
   cleanup: () => void;
   tempHome: string;
-} {
-  const hermetic = options?.mode === "hermetic";
-  const live = !hermetic && LIVE_TEST_TRIGGER_ENV_KEYS.some((key) => process.env[key] === "1");
-  const allowRealHome = !hermetic && isTruthyEnvValue(process.env.OPENCLAW_LIVE_USE_REAL_HOME);
-  const realHome = process.env.HOME ?? os.homedir();
-  const liveEnvSnapshot = { ...process.env };
-
-  const requestedProfileLoad = options?.mode === "hermetic" ? false : options?.loadProfileEnv;
-  const shouldLoadProfileEnv = requestedProfileLoad ?? (live || allowRealHome);
-  if (shouldLoadProfileEnv) {
-    loadProfileEnv(realHome);
-  }
-
-  if (live && allowRealHome) {
-    return { cleanup: () => {}, tempHome: realHome };
-  }
-
-  const restore = resolveRestoreEntries();
-  const testEnv = createIsolatedTestHome(restore);
-
-  if (hermetic) {
-    for (const key of HERMETIC_TEST_ENV_KEYS) {
-      deleteTestEnvValue(key);
+}> {
+  const {
+    hermetic,
+    live,
+    allowRealHome,
+    loadProfileEnv: shouldLoadProfileEnv,
+  } = resolveTestHomePolicy(
+    process.env,
+    options?.mode,
+    options?.mode === "hermetic" ? false : options?.loadProfileEnv,
+  );
+  const sourceHome = live || shouldLoadProfileEnv ? readTestHomeSource(process.env) : undefined;
+  const realHome = sourceHome ?? process.env.HOME ?? os.homedir();
+  const liveEnvSnapshot = {
+    ...process.env,
+    ...(sourceHome === undefined ? {} : { HOME: sourceHome, USERPROFILE: sourceHome }),
+  };
+  const rollback = captureFullEnv();
+  let tempHome: string | undefined;
+  const removeHome = () => {
+    if (!tempHome) {
+      return;
     }
-    // Keep non-isolated workers on this checkout's manifests, never a caller's
-    // staged plugin tree or a sibling worktree resolved through shared node_modules.
-    setTestEnvValue("OPENCLAW_TEST_TRUST_BUNDLED_PLUGINS_DIR", "1");
-    setTestEnvValue(
-      "OPENCLAW_BUNDLED_PLUGINS_DIR",
-      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "extensions"),
-    );
-  } else if (live) {
-    stageLiveTestState({ env: liveEnvSnapshot, realHome, tempHome: testEnv.tempHome });
-  }
+    try {
+      fs.rmSync(tempHome, { recursive: true, force: true });
+    } catch {}
+  };
 
-  return testEnv;
+  try {
+    if (shouldLoadProfileEnv) {
+      loadProfileEnv(realHome);
+    }
+
+    if (live && allowRealHome) {
+      return { cleanup: () => {}, tempHome: realHome };
+    }
+
+    const credentialEnvKeys = live
+      ? []
+      : Object.keys(process.env).filter(
+          (key) =>
+            isCredentialEnvName(key) || /^GIT_CONFIG_(?:COUNT|(?:KEY|VALUE)_\d+)$/u.test(key),
+        );
+    const restore = captureEnv(resolveRestoreKeys(credentialEnvKeys));
+    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-test-home-"));
+    initializeIsolatedTestEnv(tempHome, credentialEnvKeys);
+
+    if (hermetic) {
+      for (const key of HERMETIC_TEST_ENV_KEYS) {
+        deleteTestEnvValue(key);
+      }
+      setTestEnvValue("OPENCLAW_TEST_TRUST_BUNDLED_PLUGINS_DIR", "1");
+      setTestEnvValue(
+        "OPENCLAW_BUNDLED_PLUGINS_DIR",
+        path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "extensions"),
+      );
+    } else if (live) {
+      await stageLiveTestState({ env: liveEnvSnapshot, realHome, tempHome });
+    }
+
+    return {
+      tempHome,
+      cleanup: () => {
+        restore.restore();
+        removeHome();
+      },
+    };
+  } catch (error) {
+    rollback.restore();
+    removeHome();
+    throw error;
+  }
 }
 
-export function withIsolatedTestHome(options?: InstallTestEnvOptions): {
+export async function withIsolatedTestHome(options?: InstallTestEnvOptions): Promise<{
   cleanup: () => void;
   tempHome: string;
-} {
+}> {
   return installTestEnv(options);
 }

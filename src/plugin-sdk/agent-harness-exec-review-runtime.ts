@@ -1,8 +1,4 @@
-// Focused exec auto-review helpers for plugin-owned agent harnesses.
-//
-// Keep this out of agent-harness-runtime: model-backed review construction
-// reaches provider/auth discovery and would create an architecture cycle through
-// the broad harness barrel.
+import type { ExecAutoReviewHost } from "../infra/exec-auto-review.js";
 
 export async function reviewExecRequestWithConfiguredModel(params: {
   cfg?: import("../config/types.openclaw.js").OpenClawConfig;
@@ -32,15 +28,18 @@ export async function buildExecAutoReviewInputForShellCommand(params: {
   };
 }): Promise<import("../infra/exec-auto-review.js").ExecAutoReviewInput | undefined> {
   const [
-    { commandRequiresSecurityAuditSuppressionApproval, evaluateShellAllowlistWithAuthorization },
+    { evaluateShellAllowlistWithAuthorization },
     { detectUnsafeExecControlShellCommand },
-    { detectPolicyInlineEval },
+    { detectInlineEvalInSegments },
+    { isBlockedShellWrapperCommand },
   ] = await Promise.all([
     import("../infra/exec-approvals.js"),
     import("../infra/exec-control-command-guard.js"),
-    import("../infra/command-analysis/policy.js"),
+    import("../infra/command-analysis/risks.js"),
+    import("../infra/exec-wrapper-resolution.js"),
   ]);
   const command = params.command.trim();
+  const host: ExecAutoReviewHost = params.host;
   if (!command) {
     return undefined;
   }
@@ -60,26 +59,20 @@ export async function buildExecAutoReviewInputForShellCommand(params: {
   if (!boundSingleCommand) {
     return undefined;
   }
-  if (
-    commandRequiresSecurityAuditSuppressionApproval({
-      command,
-      cwd: params.cwd ?? undefined,
-      segments: allowlistEval.segments,
-    })
-  ) {
+  if (segment.resolution?.policyBlocked === true || isBlockedShellWrapperCommand(segment.argv)) {
     return undefined;
   }
   if ((await detectUnsafeExecControlShellCommand(command)) !== null) {
     return undefined;
   }
-  const inlineEval = detectPolicyInlineEval(allowlistEval.segments) !== null;
+  const inlineEval = detectInlineEvalInSegments(allowlistEval.segments) !== null;
   const heredoc = segment.argv.some((token) => token.startsWith("<<"));
   return {
     command,
     argv: segment.argv,
     cwd: params.cwd ?? null,
     envKeys: params.envKeys,
-    host: params.host,
+    host,
     reason: inlineEval ? "strict-inline-eval" : heredoc ? "heredoc" : "approval-required",
     analysis: {
       parsed: true,

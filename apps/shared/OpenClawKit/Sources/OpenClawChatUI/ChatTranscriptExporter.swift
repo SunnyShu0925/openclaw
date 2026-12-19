@@ -14,11 +14,25 @@ public enum ChatTranscriptExporter {
         timestampFormatter.timeZone = TimeZone(secondsFromGMT: 0)
 
         var sections = ["# \(title)"]
-        for message in messages where self.shouldExport(message) {
-            let timestamp = self.timestamp(message.timestamp, formatter: timestampFormatter)
-            let heading = "### \(self.displayRole(message.role)) — \(timestamp)"
-            let body = self.body(for: message)
-            sections.append([heading, body].filter { !$0.isEmpty }.joined(separator: "\n\n"))
+        for row in ChatTranscriptRow.build(from: messages.map(\.retiringPrivateCommandDisplay)) {
+            switch row {
+            case let .message(message):
+                guard let body = self.body(for: message) else { continue }
+                let timestamp = self.timestamp(message.timestamp, formatter: timestampFormatter)
+                let heading = "### \(self.displayRole(message.role)) — \(timestamp)"
+                sections.append([heading, body].filter { !$0.isEmpty }.joined(separator: "\n\n"))
+            #if os(iOS)
+            case .pluginViews:
+                continue
+            #endif
+            case .completedWork, .delegatedActivity:
+                continue
+            case let .systemNotice(notice):
+                let timestamp = self.timestamp(notice.timestamp, formatter: timestampFormatter)
+                sections.append("### System — \(timestamp)\n\n[\(notice.label)] \(notice.body)")
+            case let .historyDivider(divider):
+                sections.append(self.dividerLine(divider))
+            }
         }
         return sections.joined(separator: "\n\n") + "\n"
     }
@@ -28,28 +42,15 @@ public enum ChatTranscriptExporter {
         let key = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let stem = self.sanitizedFileStem(title)
             ?? self.sanitizedFileStem(key)
-            ?? "chat-transcript"
+            ?? "chat"
         let boundedStem = self.boundedFileStem(stem)
-        return "\(boundedStem.isEmpty ? "chat-transcript" : boundedStem).md"
+        return "\(boundedStem.isEmpty ? "chat" : boundedStem).md"
     }
 
     private static func sanitizedFileStem(_ value: String) -> String? {
         let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
-        var segments: [String] = []
-        var current = ""
-
-        for scalar in value.unicodeScalars {
-            if forbidden.contains(scalar) {
-                segments.append(current)
-                current = ""
-            } else {
-                current.unicodeScalars.append(scalar)
-            }
-        }
-        segments.append(current)
-
         let edgeCharacters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".-"))
-        let stem = segments
+        let stem = value.components(separatedBy: forbidden)
             .map { segment in
                 segment
                     .split(whereSeparator: { $0.isWhitespace })
@@ -77,59 +78,37 @@ public enum ChatTranscriptExporter {
             return title.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
         }
         let key = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        return key.isEmpty ? "Chat transcript" : key.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
+        return key.isEmpty ? "Chat" : key.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
     }
 
-    private static func shouldExport(_ message: OpenClawChatMessage) -> Bool {
+    private static func body(for message: OpenClawChatMessage) -> String? {
         let role = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard role != "system" else { return false }
-        if !self.attachments(in: message).isEmpty {
-            return true
-        }
-        let text = self.visibleText(in: message)
-        guard !text.isEmpty else { return false }
-        return role == "user" || AssistantTextParser.hasVisibleContent(in: text)
-    }
-
-    private static func body(for message: OpenClawChatMessage) -> String {
+        guard role != "system" else { return nil }
+        let attachments = message.content.filter(\.isInlineAttachment)
+        let text = ChatMessageVisibleText.visibleText(in: message)
+        guard !attachments.isEmpty ||
+            (!text.isEmpty && (role == "user" || AssistantTextParser.hasVisibleContent(in: text)))
+        else { return nil }
         var parts: [String] = []
-        let text = self.visibleText(in: message)
         if !text.isEmpty {
             parts.append(text)
         }
-        parts.append(contentsOf: self.attachments(in: message).map { attachment in
+        parts.append(contentsOf: attachments.map { attachment in
             let filename = attachment.fileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return "_[attachment: \(filename.isEmpty ? "Attachment" : filename)]_"
         })
         return parts.joined(separator: "\n\n")
     }
 
-    private static func primaryText(in message: OpenClawChatMessage) -> String {
-        let parts = message.content.compactMap { content -> String? in
-            let kind = (content.type ?? "text").lowercased()
-            guard kind == "text" || kind.isEmpty else { return nil }
-            return content.text
-        }
-        return OpenClawChatMessage.displayText(
-            contentText: parts.joined(separator: "\n"),
-            role: message.role,
-            stopReason: message.stopReason,
-            errorMessage: message.errorMessage)
-    }
-
-    private static func visibleText(in message: OpenClawChatMessage) -> String {
-        let text = self.primaryText(in: message)
-        let role = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard role != "user" else { return text }
-        return AssistantTextParser.visibleSegments(from: text)
-            .map(\.text)
-            .joined(separator: "\n\n")
-    }
-
-    private static func attachments(in message: OpenClawChatMessage) -> [OpenClawChatMessageContent] {
-        message.content.filter { content in
-            let kind = (content.type ?? "text").lowercased()
-            return kind == "file" || kind == "attachment"
+    private static func dividerLine(_ divider: ChatTranscriptRow.HistoryDivider) -> String {
+        switch divider.kind {
+        case .compaction, .projectMove, .modelFallback:
+            let text = [divider.label, divider.metric]
+                .compactMap(\.self)
+                .joined(separator: " · ")
+            return "[\(text)]"
+        case .reset:
+            return "[\(divider.label) — \(divider.description ?? "")]"
         }
     }
 
@@ -153,9 +132,8 @@ public enum ChatTranscriptExporter {
 
 extension OpenClawChatViewModel {
     public func exportTranscriptMarkdown() -> String {
-        let title = self.sessions.first { $0.key == self.sessionKey }?.displayName
-        return ChatTranscriptExporter.markdown(
-            sessionTitle: title,
+        ChatTranscriptExporter.markdown(
+            sessionTitle: self.currentSessionEntry()?.displayName,
             sessionKey: self.sessionKey,
             messages: self.messages)
     }

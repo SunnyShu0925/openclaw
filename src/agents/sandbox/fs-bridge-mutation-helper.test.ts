@@ -1,24 +1,10 @@
-// Pinned mutation helper tests cover the Python helper that performs sandbox
-// filesystem mutations through directory file descriptors.
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { withTempDir } from "../../test-helpers/temp-dir.js";
-import {
-  buildPinnedWritePlan,
-  SANDBOX_PINNED_MUTATION_PYTHON,
-  SANDBOX_PINNED_MUTATION_PYTHON_CANDIDATES,
-} from "./fs-bridge-mutation-helper.js";
-
-function runMutation(args: string[], input?: string) {
-  return spawnSync("python3", ["-c", SANDBOX_PINNED_MUTATION_PYTHON, ...args], {
-    input,
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-}
+import { GUEST_FILESYSTEM_PYTHON } from "@openclaw/fs-safe/guest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import { buildPinnedMutationPlan } from "./fs-bridge-mutation-helper.js";
 
 function runMutationWithSource(source: string, args: string[], input?: string) {
   return spawnSync("python3", ["-c", source, ...args], {
@@ -28,19 +14,14 @@ function runMutationWithSource(source: string, args: string[], input?: string) {
   });
 }
 
-function runWritePlan(args: string[], input?: string, env?: NodeJS.ProcessEnv) {
-  const plan = buildPinnedWritePlan({
-    check: {
-      target: {
-        hostPath: args[1] ?? "",
-        containerPath: args[1] ?? "",
-        relativePath: path.posix.join(args[2] ?? "", args[3] ?? ""),
-        writable: true,
-      },
-      options: {
-        action: "write files",
-        requireWritable: true,
-      },
+function runWritePlan(args: string[], input?: string) {
+  const plan = buildPinnedMutationPlan({
+    kind: "write",
+    target: {
+      hostPath: args[1] ?? "",
+      containerPath: args[1] ?? "",
+      relativePath: path.posix.join(args[2] ?? "", args[3] ?? ""),
+      writable: true,
     },
     pinned: {
       mountRootPath: args[1] ?? "",
@@ -54,437 +35,149 @@ function runWritePlan(args: string[], input?: string, env?: NodeJS.ProcessEnv) {
     input,
     encoding: "utf8",
     stdio: ["pipe", "pipe", "pipe"],
-    env,
   });
 }
 
 async function expectPathMissing(targetPath: string): Promise<void> {
-  let err: unknown;
-  try {
-    await fs.access(targetPath);
-  } catch (caught) {
-    err = caught;
-  }
+  const err = await fs.access(targetPath).catch((caught: unknown) => caught);
   expect(err).toBeInstanceOf(Error);
-  expect((err as NodeJS.ErrnoException).code).toBe("ENOENT");
+  expect(err).toMatchObject({ code: "ENOENT" });
 }
 
-const hasAbsolutePythonCandidate = SANDBOX_PINNED_MUTATION_PYTHON_CANDIDATES.some((candidate) =>
-  existsSync(candidate),
-);
+const expectFile = (filePath: string, content: string) =>
+  expect(fs.readFile(filePath, "utf8")).resolves.toBe(content);
 
-const FORCED_EXDEV_MUTATION_PYTHON = SANDBOX_PINNED_MUTATION_PYTHON.replace(
+const FORCED_EXDEV_MUTATION_PYTHON = GUEST_FILESYSTEM_PYTHON.replace(
   "        os.rename(src_basename, dst_basename, src_dir_fd=src_parent_fd, dst_dir_fd=dst_parent_fd)",
   "        raise OSError(errno.EXDEV, 'forced EXDEV for test')\n        os.rename(src_basename, dst_basename, src_dir_fd=src_parent_fd, dst_dir_fd=dst_parent_fd)",
 );
 
-const FORCED_EXDEV_WITH_LATE_SOURCE_WRITE_MUTATION_PYTHON = FORCED_EXDEV_MUTATION_PYTHON.replace(
-  "        remove_copied_entry(src_parent_fd, src_basename, ('dir', entry_identity(src_stat), copied_children))",
-  [
-    "        late_parent_fd = open_dir(src_basename, dir_fd=src_parent_fd)",
-    "        late_fd = None",
-    "        try:",
-    "            late_fd = os.open('late.txt', WRITE_FLAGS, 0o600, dir_fd=late_parent_fd)",
-    "            os.write(late_fd, b'late')",
-    "        finally:",
-    "            if late_fd is not None:",
-    "                os.close(late_fd)",
-    "            os.close(late_parent_fd)",
-    "        remove_copied_entry(src_parent_fd, src_basename, ('dir', entry_identity(src_stat), copied_children))",
-  ].join("\n"),
+const FORCED_COPY_FAILURE_MUTATION_PYTHON = GUEST_FILESYSTEM_PYTHON.replace(
+  "        copy_completed = True",
+  "        raise OSError(errno.ENOSPC, 'forced copy failure')\n        copy_completed = True",
 );
 
-const FORCED_EXDEV_WITH_SOURCE_REPLACEMENT_MUTATION_PYTHON = FORCED_EXDEV_MUTATION_PYTHON.replace(
-  "        remove_copied_entry(src_parent_fd, src_basename, ('dir', entry_identity(src_stat), copied_children))",
-  [
-    "        replacement_parent_fd = open_dir(src_basename, dir_fd=src_parent_fd)",
-    "        replacement_dir_fd = None",
-    "        replacement_fd = None",
-    "        try:",
-    "            replacement_dir_fd = open_dir('nested', dir_fd=replacement_parent_fd)",
-    "            os.unlink('file.txt', dir_fd=replacement_dir_fd)",
-    "            replacement_fd = os.open('file.txt', WRITE_FLAGS, 0o600, dir_fd=replacement_dir_fd)",
-    "            os.write(replacement_fd, b'replacement')",
-    "        finally:",
-    "            if replacement_fd is not None:",
-    "                os.close(replacement_fd)",
-    "            if replacement_dir_fd is not None:",
-    "                os.close(replacement_dir_fd)",
-    "            os.close(replacement_parent_fd)",
-    "        remove_copied_entry(src_parent_fd, src_basename, ('dir', entry_identity(src_stat), copied_children))",
-  ].join("\n"),
-);
+function injectCreatePublicationRace(lines: string[]): string {
+  const publication = "        rename_no_replace(staging_fd, temp_name, parent_fd, basename)";
+  expect(GUEST_FILESYSTEM_PYTHON).toContain(publication);
+  return GUEST_FILESYSTEM_PYTHON.replace(publication, [...lines, publication].join("\n"));
+}
+
+const FORCED_CREATE_TEMP_SUBSTITUTION_MUTATION_PYTHON = injectCreatePublicationRace([
+  "        original_fd = os.open(temp_name, os.O_RDONLY, dir_fd=staging_fd)",
+  "        try:",
+  "            os.unlink(temp_name, dir_fd=staging_fd)",
+  "            replacement_fd = os.open(temp_name, WRITE_FLAGS, 0o600, dir_fd=staging_fd)",
+  "        finally:",
+  "            os.close(original_fd)",
+  "        try:",
+  "            os.write(replacement_fd, b'replacement')",
+  "        finally:",
+  "            os.close(replacement_fd)",
+]);
 
 describe("sandbox pinned mutation helper", () => {
-  it("writes through a pinned directory fd", async () => {
-    await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-      const workspace = path.join(root, "workspace");
-      await fs.mkdir(workspace, { recursive: true });
+  const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+  let root: string;
+  let workspace: string;
 
-      const result = runMutation(["write", workspace, "nested/deeper", "note.txt", "1"], "hello");
-
-      expect(result.status).toBe(0);
-      await expect(
-        fs.readFile(path.join(workspace, "nested", "deeper", "note.txt"), "utf8"),
-      ).resolves.toBe("hello");
-    });
+  beforeEach(async () => {
+    root = tempDirs.make("openclaw-mutation-helper-");
+    workspace = path.join(root, "workspace");
+    await fs.mkdir(workspace, { recursive: true });
   });
 
-  it.runIf(process.platform !== "win32")(
-    "preserves existing target file mode while writing",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const workspace = path.join(root, "workspace");
-        const filePath = path.join(workspace, "note.txt");
-        await fs.mkdir(workspace, { recursive: true });
-        await fs.writeFile(filePath, "before", "utf8");
-        await fs.chmod(filePath, 0o644);
+  const create = (source: string, input = "hello") =>
+    runMutationWithSource(source, ["create", workspace, "", "note.txt", "0"], input);
 
-        const result = runMutation(["write", workspace, "", "note.txt", "0"], "after");
+  it("fails when the staged exclusive-create pathname is substituted", async () => {
+    const filePath = path.join(workspace, "note.txt");
 
-        expect(result.status).toBe(0);
-        await expect(fs.readFile(filePath, "utf8")).resolves.toBe("after");
-        const fileStat = await fs.stat(filePath);
-        expect(fileStat.mode & 0o777).toBe(0o644);
-      });
-    },
-  );
+    const result = create(FORCED_CREATE_TEMP_SUBSTITUTION_MUTATION_PYTHON, "expected");
 
-  it.runIf(process.platform !== "win32")(
-    "keeps restrictive existing target file mode while writing",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const workspace = path.join(root, "workspace");
-        const filePath = path.join(workspace, "secret.txt");
-        await fs.mkdir(workspace, { recursive: true });
-        await fs.writeFile(filePath, "before", "utf8");
-        await fs.chmod(filePath, 0o600);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("exclusive publication source changed");
+    await expectFile(filePath, "replacement");
+    await expect(fs.readdir(workspace)).resolves.toStrictEqual(["note.txt"]);
+  });
 
-        const result = runMutation(["write", workspace, "", "secret.txt", "0"], "after");
+  describe.runIf(process.platform !== "win32")("POSIX operations", () => {
+    it("copies atomically over a long destination basename and preserves source mode", async () => {
+      const name = `${"d".repeat(235)}.bin`;
+      const destination = path.join(root, "destination");
+      const target = path.join(destination, "nested", name);
+      const source = path.join(workspace, "payload.bin");
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(source, "streamed", "utf8");
+      await fs.chmod(source, 0o640);
+      await fs.writeFile(target, "old", "utf8");
+      const result = runMutationWithSource(GUEST_FILESYSTEM_PYTHON, [
+        "copy",
+        workspace,
+        "",
+        "payload.bin",
+        destination,
+        "nested",
+        name,
+        "1",
+      ]);
+      expect(result.status).toBe(0);
+      await expectFile(target, "streamed");
+      expect((await fs.stat(target)).mode & 0o777).toBe(0o640);
+    });
 
-        expect(result.status).toBe(0);
-        await expect(fs.readFile(filePath, "utf8")).resolves.toBe("after");
-        const fileStat = await fs.stat(filePath);
-        expect(fileStat.mode & 0o777).toBe(0o600);
-      });
-    },
-  );
+    it("removes a partial temporary file when streaming copy fails", async () => {
+      const destinationRoot = path.join(root, "destination");
+      await fs.mkdir(destinationRoot, { recursive: true });
+      await fs.writeFile(path.join(workspace, "payload.bin"), "streamed", "utf8");
 
-  it.runIf(process.platform !== "win32")(
-    "reads through a pinned directory fd and rejects hardlinked files",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const workspace = path.join(root, "workspace");
-        const nested = path.join(workspace, "nested");
-        await fs.mkdir(nested, { recursive: true });
-        await fs.writeFile(path.join(workspace, "read.txt"), "hello", "utf8");
-
-        const readResult = runMutation(["read", workspace, "", "read.txt"]);
-        expect(readResult.status).toBe(0);
-        expect(readResult.stdout).toBe("hello");
-
-        const hardlinkedFile = path.join(nested, "hardlinked.txt");
-        await fs.link(path.join(workspace, "read.txt"), hardlinkedFile);
-
-        const hardlinkResult = runMutation(["read", workspace, "nested", "hardlinked.txt"]);
-        expect(hardlinkResult.status).not.toBe(0);
-        expect(hardlinkResult.stderr).toMatch(/hardlinked file/i);
-      });
-    },
-  );
-
-  it.runIf(process.platform !== "win32")("rejects non-regular files while reading", async () => {
-    await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-      const workspace = path.join(root, "workspace");
-      await fs.mkdir(workspace, { recursive: true });
-      await fs.mkdir(path.join(workspace, "folder"), { recursive: true });
-
-      const result = runMutation(["read", workspace, "", "folder"]);
+      const result = runMutationWithSource(FORCED_COPY_FAILURE_MUTATION_PYTHON, [
+        "copy",
+        workspace,
+        "",
+        "payload.bin",
+        destinationRoot,
+        "",
+        "payload.bin",
+        "1",
+      ]);
 
       expect(result.status).not.toBe(0);
-      expect(result.stderr).toMatch(/only regular files are allowed/i);
+      expect(result.stderr).toContain("forced copy failure");
+      await expectPathMissing(path.join(destinationRoot, "payload.bin"));
+      await expect(fs.readdir(destinationRoot)).resolves.toEqual([]);
     });
-  });
 
-  it.runIf(process.platform !== "win32")(
-    "preserves stdin payload bytes when the pinned write plan runs through sh",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const workspace = path.join(root, "workspace");
-        await fs.mkdir(workspace, { recursive: true });
-
-        const result = runWritePlan(
-          ["write", workspace, "nested/deeper", "note.txt", "1"],
-          "hello",
-          hasAbsolutePythonCandidate ? { PATH: "" } : undefined,
-        );
-
-        expect(result.status).toBe(0);
-        await expect(
-          fs.readFile(path.join(workspace, "nested", "deeper", "note.txt"), "utf8"),
-        ).resolves.toBe("hello");
-      });
-    },
-  );
-
-  it.runIf(process.platform !== "win32")(
-    "rejects symlink-parent writes instead of materializing a temp file outside the mount",
-    async () => {
-      // The helper must fail before creating temp files when a parent path is a
-      // symlink to another host directory.
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const workspace = path.join(root, "workspace");
-        const outside = path.join(root, "outside");
-        await fs.mkdir(workspace, { recursive: true });
-        await fs.mkdir(outside, { recursive: true });
-        await fs.symlink(outside, path.join(workspace, "alias"));
-
-        const result = runMutation(["write", workspace, "alias", "escape.txt", "0"], "owned");
-
-        expect(result.status).not.toBe(0);
-        await expectPathMissing(path.join(outside, "escape.txt"));
-      });
-    },
-  );
-
-  it.runIf(process.platform !== "win32")("rejects symlink segments during mkdirp", async () => {
-    await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-      const workspace = path.join(root, "workspace");
-      const outside = path.join(root, "outside");
-      await fs.mkdir(workspace, { recursive: true });
-      await fs.mkdir(outside, { recursive: true });
-      await fs.symlink(outside, path.join(workspace, "alias"));
-
-      const result = runMutation(["mkdirp", workspace, "alias/nested"]);
-
-      expect(result.status).not.toBe(0);
-      await expectPathMissing(path.join(outside, "nested"));
-    });
-  });
-
-  it.runIf(process.platform !== "win32")("remove unlinks the symlink itself", async () => {
-    await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-      const workspace = path.join(root, "workspace");
-      const outside = path.join(root, "outside");
-      await fs.mkdir(workspace, { recursive: true });
-      await fs.mkdir(outside, { recursive: true });
-      await fs.writeFile(path.join(outside, "secret.txt"), "classified", "utf8");
-      await fs.symlink(path.join(outside, "secret.txt"), path.join(workspace, "link.txt"));
-
-      const result = runMutation(["remove", workspace, "", "link.txt", "0", "0"]);
+    it("preserves stdin payload bytes when the pinned write plan runs through sh", async () => {
+      const result = runWritePlan(["write", workspace, "nested/deeper", "note.txt", "1"], "hello");
 
       expect(result.status).toBe(0);
-      await expectPathMissing(path.join(workspace, "link.txt"));
-      await expect(fs.readFile(path.join(outside, "secret.txt"), "utf8")).resolves.toBe(
-        "classified",
-      );
+      await expectFile(path.join(workspace, "nested", "deeper", "note.txt"), "hello");
+    });
+
+    it("rejects hardlinked files during rename EXDEV fallback", async () => {
+      const destRoot = path.join(root, "dest");
+      const outsideRoot = path.join(root, "outside");
+      await fs.mkdir(destRoot, { recursive: true });
+      await fs.mkdir(outsideRoot, { recursive: true });
+      await fs.writeFile(path.join(outsideRoot, "secret.txt"), "classified", "utf8");
+      await fs.link(path.join(outsideRoot, "secret.txt"), path.join(workspace, "linked.txt"));
+
+      const result = runMutationWithSource(FORCED_EXDEV_MUTATION_PYTHON, [
+        "rename",
+        workspace,
+        "",
+        "linked.txt",
+        destRoot,
+        "",
+        "copied.txt",
+        "1",
+      ]);
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toMatch(/hardlinked file/i);
+      await expectPathMissing(path.join(destRoot, "copied.txt"));
+      await expectFile(path.join(outsideRoot, "secret.txt"), "classified");
     });
   });
-
-  it.runIf(process.platform !== "win32")(
-    "rejects symlink destination parents during rename",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const workspace = path.join(root, "workspace");
-        const outside = path.join(root, "outside");
-        await fs.mkdir(workspace, { recursive: true });
-        await fs.mkdir(outside, { recursive: true });
-        await fs.writeFile(path.join(workspace, "from.txt"), "payload", "utf8");
-        await fs.symlink(outside, path.join(workspace, "alias"));
-
-        const result = runMutation([
-          "rename",
-          workspace,
-          "",
-          "from.txt",
-          workspace,
-          "alias",
-          "escape.txt",
-          "1",
-        ]);
-
-        expect(result.status).not.toBe(0);
-        await expect(fs.readFile(path.join(workspace, "from.txt"), "utf8")).resolves.toBe(
-          "payload",
-        );
-        await expectPathMissing(path.join(outside, "escape.txt"));
-      });
-    },
-  );
-
-  it.runIf(process.platform !== "win32")(
-    "copies directories across different mount roots during rename fallback",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const sourceRoot = path.join(root, "source");
-        const destRoot = path.join(root, "dest");
-        await fs.mkdir(path.join(sourceRoot, "dir", "nested"), { recursive: true });
-        await fs.mkdir(destRoot, { recursive: true });
-        await fs.writeFile(path.join(sourceRoot, "dir", "nested", "file.txt"), "payload", "utf8");
-
-        const result = runMutationWithSource(FORCED_EXDEV_MUTATION_PYTHON, [
-          "rename",
-          sourceRoot,
-          "",
-          "dir",
-          destRoot,
-          "",
-          "moved",
-          "1",
-        ]);
-
-        expect(result.status).toBe(0);
-        await expect(
-          fs.readFile(path.join(destRoot, "moved", "nested", "file.txt"), "utf8"),
-        ).resolves.toBe("payload");
-        await expectPathMissing(path.join(sourceRoot, "dir"));
-      });
-    },
-  );
-
-  it.runIf(process.platform !== "win32")(
-    "rejects hardlinked files during rename EXDEV fallback",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const sourceRoot = path.join(root, "source");
-        const destRoot = path.join(root, "dest");
-        const outsideRoot = path.join(root, "outside");
-        await fs.mkdir(sourceRoot, { recursive: true });
-        await fs.mkdir(destRoot, { recursive: true });
-        await fs.mkdir(outsideRoot, { recursive: true });
-        await fs.writeFile(path.join(outsideRoot, "secret.txt"), "classified", "utf8");
-        await fs.link(path.join(outsideRoot, "secret.txt"), path.join(sourceRoot, "linked.txt"));
-
-        const result = runMutationWithSource(FORCED_EXDEV_MUTATION_PYTHON, [
-          "rename",
-          sourceRoot,
-          "",
-          "linked.txt",
-          destRoot,
-          "",
-          "copied.txt",
-          "1",
-        ]);
-
-        expect(result.status).not.toBe(0);
-        expect(result.stderr).toMatch(/hardlinked file/i);
-        await expectPathMissing(path.join(destRoot, "copied.txt"));
-        await expect(fs.readFile(path.join(outsideRoot, "secret.txt"), "utf8")).resolves.toBe(
-          "classified",
-        );
-      });
-    },
-  );
-
-  it.runIf(process.platform !== "win32")(
-    "keeps source intact and cleans temp directories when directory rename fallback fails",
-    async () => {
-      // EXDEV fallback copies first and removes only after validation; failures
-      // must not delete or partially replace the source tree.
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const sourceRoot = path.join(root, "source");
-        const destRoot = path.join(root, "dest");
-        const outsideRoot = path.join(root, "outside");
-        await fs.mkdir(path.join(sourceRoot, "dir", "nested"), { recursive: true });
-        await fs.mkdir(destRoot, { recursive: true });
-        await fs.mkdir(outsideRoot, { recursive: true });
-        await fs.writeFile(path.join(sourceRoot, "dir", "nested", "file.txt"), "payload", "utf8");
-        await fs.writeFile(path.join(outsideRoot, "secret.txt"), "classified", "utf8");
-        await fs.link(
-          path.join(outsideRoot, "secret.txt"),
-          path.join(sourceRoot, "dir", "nested", "linked.txt"),
-        );
-
-        const result = runMutationWithSource(FORCED_EXDEV_MUTATION_PYTHON, [
-          "rename",
-          sourceRoot,
-          "",
-          "dir",
-          destRoot,
-          "",
-          "moved",
-          "1",
-        ]);
-
-        expect(result.status).not.toBe(0);
-        expect(result.stderr).toMatch(/hardlinked file/i);
-        await expect(
-          fs.readFile(path.join(sourceRoot, "dir", "nested", "file.txt"), "utf8"),
-        ).resolves.toBe("payload");
-        await expect(
-          fs.readFile(path.join(sourceRoot, "dir", "nested", "linked.txt"), "utf8"),
-        ).resolves.toBe("classified");
-        await expectPathMissing(path.join(destRoot, "moved"));
-        await expect(fs.readdir(destRoot)).resolves.toStrictEqual([]);
-      });
-    },
-  );
-
-  it.runIf(process.platform !== "win32")(
-    "preserves source entries created after the directory rename fallback copy phase",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const sourceRoot = path.join(root, "source");
-        const destRoot = path.join(root, "dest");
-        await fs.mkdir(path.join(sourceRoot, "dir", "nested"), { recursive: true });
-        await fs.mkdir(destRoot, { recursive: true });
-        await fs.writeFile(path.join(sourceRoot, "dir", "nested", "file.txt"), "payload", "utf8");
-
-        const result = runMutationWithSource(FORCED_EXDEV_WITH_LATE_SOURCE_WRITE_MUTATION_PYTHON, [
-          "rename",
-          sourceRoot,
-          "",
-          "dir",
-          destRoot,
-          "",
-          "moved",
-          "1",
-        ]);
-
-        expect(result.status).not.toBe(0);
-        await expect(
-          fs.readFile(path.join(destRoot, "moved", "nested", "file.txt"), "utf8"),
-        ).resolves.toBe("payload");
-        await expect(fs.readFile(path.join(sourceRoot, "dir", "late.txt"), "utf8")).resolves.toBe(
-          "late",
-        );
-        await expect(
-          fs.readFile(path.join(sourceRoot, "dir", "nested", "file.txt"), "utf8"),
-        ).resolves.toBe("payload");
-      });
-    },
-  );
-
-  it.runIf(process.platform !== "win32")(
-    "preserves source entries replaced after the directory rename fallback copy phase",
-    async () => {
-      await withTempDir({ prefix: "openclaw-mutation-helper-" }, async (root) => {
-        const sourceRoot = path.join(root, "source");
-        const destRoot = path.join(root, "dest");
-        await fs.mkdir(path.join(sourceRoot, "dir", "nested"), { recursive: true });
-        await fs.mkdir(destRoot, { recursive: true });
-        await fs.writeFile(path.join(sourceRoot, "dir", "nested", "file.txt"), "payload", "utf8");
-
-        const result = runMutationWithSource(FORCED_EXDEV_WITH_SOURCE_REPLACEMENT_MUTATION_PYTHON, [
-          "rename",
-          sourceRoot,
-          "",
-          "dir",
-          destRoot,
-          "",
-          "moved",
-          "1",
-        ]);
-
-        expect(result.status).not.toBe(0);
-        expect(result.stderr).toMatch(/source changed during move fallback cleanup/i);
-        await expect(
-          fs.readFile(path.join(destRoot, "moved", "nested", "file.txt"), "utf8"),
-        ).resolves.toBe("payload");
-        await expect(
-          fs.readFile(path.join(sourceRoot, "dir", "nested", "file.txt"), "utf8"),
-        ).resolves.toBe("replacement");
-      });
-    },
-  );
 });

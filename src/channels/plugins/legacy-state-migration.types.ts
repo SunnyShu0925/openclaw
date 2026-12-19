@@ -16,9 +16,9 @@ export type ChannelLegacyStateMigrationPlan =
       defaultTtlMs?: number;
       scopeKey: string;
       stateDir?: string;
-      cleanupSource?: "rename";
+      cleanupSource?: "rename" | "remove";
       cleanupWhenEmpty?: boolean;
-      /** Deletes a non-file legacy source (e.g. plugin-state rows) once all entries are covered. */
+      cleanupWarningDisposition?: "recoverable";
       removeSource?: () => void | Promise<void>;
       preview?: string;
       shouldReplaceExistingEntry?: (params: {
@@ -27,6 +27,6 @@ export type ChannelLegacyStateMigrationPlan =
         incomingValue: unknown;
       }) => boolean | Promise<boolean>;
       readEntries: () =>
-        | Array<{ key: string; value: unknown; ttlMs?: number }>
-        | Promise<Array<{ key: string; value: unknown; ttlMs?: number }>>;
+        | Array<{ key: string; value: unknown; ttlMs?: number; timestamp?: number }>
+        | Promise<Array<{ key: string; value: unknown; ttlMs?: number; timestamp?: number }>>;
     };

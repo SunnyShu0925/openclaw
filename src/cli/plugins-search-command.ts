@@ -1,74 +1,35 @@
-// ClawHub-backed plugin search command; queries installable plugin families and merges scores.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { terminalText } from "../../packages/terminal-core/src/safe-text.js";
 import { theme } from "../../packages/terminal-core/src/theme.js";
-import {
-  searchClawHubPackages,
-  type ClawHubPackageFamily,
-  type ClawHubPackageSearchResult,
-} from "../infra/clawhub.js";
+import { ClawHubRequestError } from "../infra/clawhub-client.js";
+import type { ClawHubPackageSearchResult } from "../infra/clawhub-packages.js";
 import { formatErrorMessage } from "../infra/errors.js";
+import { searchInstallablePluginPackages } from "../plugins/catalog-search.js";
+import { isBareNpmPackageName } from "../plugins/install-source-spec.js";
 import { defaultRuntime, writeRuntimeJson, type RuntimeEnv } from "../runtime.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
+import { formatCliCommand } from "./command-format.js";
+import { throwExpectedCliError } from "./expected-cli-error.js";
+import { formatVersionLabel } from "./version-format.js";
 
-/** Options accepted by `openclaw plugins search`. */
 export type PluginsSearchOptions = {
   json?: boolean;
   limit?: number;
 };
 
-const INSTALLABLE_PLUGIN_FAMILIES: ClawHubPackageFamily[] = ["code-plugin", "bundle-plugin"];
-
-function clampSearchLimit(limit: number | undefined): number {
-  if (!Number.isFinite(limit) || !limit || limit <= 0) {
-    return 20;
-  }
-  return Math.min(Math.max(Math.trunc(limit), 1), 100);
-}
-
-function mergePackageSearchResults(
-  groups: readonly ClawHubPackageSearchResult[][],
-  limit: number,
-): ClawHubPackageSearchResult[] {
-  const byName = new Map<string, ClawHubPackageSearchResult>();
-  for (const entry of groups.flat()) {
-    const existing = byName.get(entry.package.name);
-    if (!existing || entry.score > existing.score) {
-      byName.set(entry.package.name, entry);
-    }
-  }
-  const selected: ClawHubPackageSearchResult[] = [];
-  for (const entry of byName.values()) {
-    let insertAt = selected.length;
-    for (let index = 0; index < selected.length; index += 1) {
-      if (entry.score > selected[index].score) {
-        insertAt = index;
-        break;
-      }
-    }
-    if (insertAt < limit) {
-      selected.splice(insertAt, 0, entry);
-      if (selected.length > limit) {
-        selected.pop();
-      }
-    } else if (selected.length < limit) {
-      selected.push(entry);
-    }
-  }
-  return selected;
-}
-
 function formatPackageSearchLine(entry: ClawHubPackageSearchResult): string {
   const pkg = entry.package;
+  const installSpec = isBareNpmPackageName(pkg.name) ? `${pkg.name}@latest` : pkg.name;
   const flags = [
     pkg.family,
     pkg.channel,
     pkg.isOfficial && pkg.channel !== "official" ? "official" : undefined,
-    pkg.latestVersion ? `v${pkg.latestVersion}` : undefined,
+    pkg.latestVersion ? formatVersionLabel(pkg.latestVersion) : undefined,
   ].filter(Boolean);
-  const summary = pkg.summary ? theme.muted(` — ${pkg.summary}`) : "";
-  return `${pkg.name}  ${theme.muted(flags.join(" | "))}${summary}\n  ${theme.muted(`Install: openclaw plugins install clawhub:${pkg.name}`)}`;
+  const summary = pkg.summary ? theme.muted(terminalText` — ${pkg.summary}`) : "";
+  return `${terminalText`${pkg.name}`}  ${theme.muted(terminalText`${flags.join(" | ")}`)}${summary}\n  ${theme.muted(`Install: ${formatCliCommand(terminalText`openclaw plugins install ${installSpec}`)}`)}`;
 }
 
-/** Search ClawHub for installable plugins and write JSON or terminal output. */
 export async function runPluginsSearchCommand(
   queryParts: string[] | string,
   opts: PluginsSearchOptions = {},
@@ -78,22 +39,18 @@ export async function runPluginsSearchCommand(
     Array.isArray(queryParts) ? queryParts.join(" ") : queryParts,
   );
   if (!query) {
-    runtime.error("Usage: openclaw plugins search <query>");
-    return runtime.exit(1);
+    throwExpectedCliError("Usage: openclaw plugins search <query>");
   }
 
-  const limit = clampSearchLimit(opts.limit);
+  const signal = getAsyncWorkSignal();
+  if (signal?.aborted) {
+    return;
+  }
   try {
-    const groups = await Promise.all(
-      INSTALLABLE_PLUGIN_FAMILIES.map((family) =>
-        searchClawHubPackages({
-          query,
-          family,
-          limit,
-        }),
-      ),
-    );
-    const results = mergePackageSearchResults(groups, limit);
+    const results = await searchInstallablePluginPackages({ query, limit: opts.limit, signal });
+    if (signal?.aborted) {
+      return;
+    }
 
     if (opts.json) {
       writeRuntimeJson(runtime, { results });
@@ -106,7 +63,16 @@ export async function runPluginsSearchCommand(
     runtime.log(`${theme.heading("ClawHub plugins")} ${theme.muted(`(${results.length})`)}`);
     runtime.log(results.map(formatPackageSearchLine).join("\n"));
   } catch (error) {
-    runtime.error(formatErrorMessage(error));
+    if (signal?.aborted) {
+      return;
+    }
+    if (error instanceof ClawHubRequestError && error.status === 404) {
+      throwExpectedCliError("This registry does not support plugin search.");
+    }
+    if (opts.json) {
+      throw error;
+    }
+    runtime.error(terminalText`${formatErrorMessage(error)}`);
     runtime.exit(1);
   }
 }

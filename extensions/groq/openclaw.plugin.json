@@ -1,10 +1,15 @@
 {
   "id": "groq",
+  "categories": ["models"],
   "activation": {
     "onStartup": false
   },
   "enabledByDefault": true,
+  "providerCatalogEntry": "./provider-discovery.ts",
   "providers": ["groq"],
+  "providerNames": {
+    "groq": "Groq"
+  },
   "providerEndpoints": [
     {
       "endpointClass": "groq-native",
@@ -27,85 +32,32 @@
       }
     ]
   },
+  "providerAuthChoices": [
+    {
+      "provider": "groq",
+      "method": "api-key",
+      "choiceId": "groq-api-key",
+      "appGuidedSecret": true,
+      "choiceLabel": "Groq API key",
+      "choiceHint": "Fast OpenAI-compatible inference",
+      "groupId": "groq",
+      "groupLabel": "Groq",
+      "optionKey": "groqApiKey",
+      "cliFlag": "--groq-api-key",
+      "cliOption": "--groq-api-key <key>",
+      "cliDescription": "Groq API key"
+    }
+  ],
   "modelCatalog": {
+    "modelsDev": {
+      "groq": "groq"
+    },
     "providers": {
       "groq": {
         "baseUrl": "https://api.groq.com/openai/v1",
         "api": "openai-completions",
+        "defaultModel": "openai/gpt-oss-120b",
         "models": [
-          {
-            "id": "groq/compound",
-            "name": "Compound",
-            "reasoning": true,
-            "input": ["text"],
-            "contextWindow": 131072,
-            "maxTokens": 8192,
-            "cost": {
-              "input": 0,
-              "output": 0,
-              "cacheRead": 0,
-              "cacheWrite": 0
-            }
-          },
-          {
-            "id": "groq/compound-mini",
-            "name": "Compound Mini",
-            "reasoning": true,
-            "input": ["text"],
-            "contextWindow": 131072,
-            "maxTokens": 8192,
-            "cost": {
-              "input": 0,
-              "output": 0,
-              "cacheRead": 0,
-              "cacheWrite": 0
-            }
-          },
-          {
-            "id": "llama-3.1-8b-instant",
-            "name": "Llama 3.1 8B Instant",
-            "reasoning": false,
-            "input": ["text"],
-            "contextWindow": 131072,
-            "maxTokens": 131072,
-            "cost": {
-              "input": 0.05,
-              "output": 0.08,
-              "cacheRead": 0,
-              "cacheWrite": 0
-            }
-          },
-          {
-            "id": "llama-3.3-70b-versatile",
-            "name": "Llama 3.3 70B Versatile",
-            "reasoning": false,
-            "input": ["text"],
-            "contextWindow": 131072,
-            "maxTokens": 32768,
-            "cost": {
-              "input": 0.59,
-              "output": 0.79,
-              "cacheRead": 0,
-              "cacheWrite": 0
-            }
-          },
-          {
-            "id": "meta-llama/llama-4-scout-17b-16e-instruct",
-            "name": "Llama 4 Scout 17B",
-            "reasoning": false,
-            "input": ["text", "image"],
-            "mediaInput": {
-              "image": { "maxPixels": 33177600, "preferredSidePx": 2048, "tokenMode": "provider" }
-            },
-            "contextWindow": 131072,
-            "maxTokens": 8192,
-            "cost": {
-              "input": 0.11,
-              "output": 0.34,
-              "cacheRead": 0,
-              "cacheWrite": 0
-            }
-          },
           {
             "id": "openai/gpt-oss-120b",
             "name": "GPT OSS 120B",
@@ -116,8 +68,11 @@
             "cost": {
               "input": 0.15,
               "output": 0.6,
-              "cacheRead": 0,
+              "cacheRead": 0.075,
               "cacheWrite": 0
+            },
+            "compat": {
+              "supportedReasoningEfforts": ["low", "medium", "high"]
             }
           },
           {
@@ -130,8 +85,11 @@
             "cost": {
               "input": 0.075,
               "output": 0.3,
-              "cacheRead": 0,
+              "cacheRead": 0.0375,
               "cacheWrite": 0
+            },
+            "compat": {
+              "supportedReasoningEfforts": ["low", "medium", "high"]
             }
           },
           {
@@ -146,27 +104,44 @@
               "output": 0.3,
               "cacheRead": 0.037,
               "cacheWrite": 0
+            },
+            "compat": {
+              "supportedReasoningEfforts": ["low", "medium", "high"]
             }
           },
           {
-            "id": "qwen/qwen3-32b",
-            "name": "Qwen3 32B",
+            "id": "qwen/qwen3.6-27b",
+            "name": "Qwen 3.6 27B",
             "reasoning": true,
             "input": ["text"],
             "contextWindow": 131072,
-            "maxTokens": 40960,
+            "maxTokens": 16384,
             "cost": {
-              "input": 0.29,
-              "output": 0.59,
+              "input": 0.6,
+              "output": 3,
               "cacheRead": 0,
               "cacheWrite": 0
+            },
+            "compat": {
+              "supportedReasoningEfforts": ["none", "default"],
+              "reasoningEffortMap": {
+                "off": "none",
+                "none": "none",
+                "minimal": "default",
+                "low": "default",
+                "medium": "default",
+                "high": "default",
+                "xhigh": "default",
+                "adaptive": "default",
+                "max": "default"
+              }
             }
           }
         ]
       }
     },
     "discovery": {
-      "groq": "static"
+      "groq": "refreshable"
     }
   },
   "contracts": {

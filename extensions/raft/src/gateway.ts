@@ -1,13 +1,26 @@
-// Raft gateway lifecycle owns the loopback-only wake endpoint and bridge child process.
-import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import type { EventEmitter } from "node:events";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { ChildProcess } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { Socket } from "node:net";
+import process from "node:process";
 import type { ChannelGatewayContext } from "openclaw/plugin-sdk/channel-contract";
 import { keepHttpServerTaskAlive, waitUntilAbort } from "openclaw/plugin-sdk/channel-outbound";
+import { channelReadyPatch } from "openclaw/plugin-sdk/gateway-runtime";
+import { sendJsonNoStore as sendJson } from "openclaw/plugin-sdk/http-response-runtime";
 import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
-import { createClaimableDedupe, type ClaimableDedupe } from "openclaw/plugin-sdk/persistent-dedupe";
+import { createChannelReplayGuard } from "openclaw/plugin-sdk/persistent-dedupe";
+import {
+  killProcessTree,
+  spawnOomScoreAdjusted as spawn,
+} from "openclaw/plugin-sdk/process-runtime";
+import { safeEqualSecret } from "openclaw/plugin-sdk/security-runtime";
+import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  readJsonBodyWithLimit,
+  sendHttpRequestRejection,
+  WEBHOOK_BODY_READ_DEFAULTS,
+} from "openclaw/plugin-sdk/webhook-request-guards";
 import { RAFT_CHANNEL_ID, type ResolvedRaftAccount } from "./accounts.js";
 import { dispatchRaftWake } from "./inbound.js";
 
@@ -39,55 +52,14 @@ const WAKE_EVENT_ID_FIELDS = [
   "id",
 ] as const;
 
-type RaftBridgeProcess = Pick<ChildProcess, "kill"> & Pick<EventEmitter, "once">;
-
-type RaftGatewayDeps = {
-  createToken?: () => string;
-  spawnBridge?: (params: { profile: string; endpoint: string; token: string }) => RaftBridgeProcess;
-  wakeDedupe?: ClaimableDedupe;
-};
-
 class WakeRequestError extends Error {
   constructor(
     readonly statusCode: number,
     message: string,
+    readonly closeAfterResponse = false,
   ) {
     super(message);
   }
-}
-
-function createToken(): string {
-  return randomBytes(32).toString("hex");
-}
-
-function spawnRaftBridge(params: {
-  profile: string;
-  endpoint: string;
-  token: string;
-}): RaftBridgeProcess {
-  // Raft owns the fixed bridge command. OpenClaw passes profile/loopback
-  // endpoint/token as separate argv/env fields; wake payloads never reach argv.
-  return spawn(
-    "raft",
-    [
-      "--profile",
-      params.profile,
-      "agent",
-      "bridge",
-      "--wake-adapter",
-      "wake-channel",
-      "--wake-channel-endpoint",
-      params.endpoint,
-    ],
-    {
-      env: {
-        ...process.env,
-        RAFT_CHANNEL_TOKEN: params.token,
-      },
-      stdio: "ignore",
-      windowsHide: true,
-    },
-  );
 }
 
 function hasMatchingToken(request: IncomingMessage, expected: string): boolean {
@@ -95,41 +67,31 @@ function hasMatchingToken(request: IncomingMessage, expected: string): boolean {
   if (typeof value !== "string") {
     return false;
   }
-  const received = Buffer.from(value);
-  const required = Buffer.from(expected);
-  return received.length === required.length && timingSafeEqual(received, required);
+  return safeEqualSecret(value, expected);
 }
 
 async function readWakePayload(request: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  let tooLarge = false;
-  for await (const chunk of request) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += buffer.length;
-    if (bytes > MAX_WAKE_BODY_BYTES) {
-      tooLarge = true;
-      continue;
+  const body = await readJsonBodyWithLimit(request, {
+    ...WEBHOOK_BODY_READ_DEFAULTS.postAuthResponseFirst,
+    maxBytes: MAX_WAKE_BODY_BYTES,
+  });
+  if (!body.ok) {
+    if (body.code === "PAYLOAD_TOO_LARGE") {
+      throw new WakeRequestError(413, "Wake payload exceeds the 16 KiB limit.", true);
     }
-    chunks.push(buffer);
+    if (body.code === "REQUEST_BODY_TIMEOUT") {
+      throw new WakeRequestError(408, body.error, true);
+    }
+    throw new WakeRequestError(
+      400,
+      body.code === "INVALID_JSON" ? "Wake payload must be valid JSON." : body.error,
+    );
   }
-  if (tooLarge) {
-    throw new WakeRequestError(413, "Wake payload exceeds the 16 KiB limit.");
-  }
-  const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (!text) {
-    return {};
-  }
-  let payload: unknown;
-  try {
-    payload = JSON.parse(text);
-  } catch {
-    throw new WakeRequestError(400, "Wake payload must be valid JSON.");
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+  const payload = body.value;
+  if (!isRecord(payload)) {
     throw new WakeRequestError(400, "Wake payload must be an object.");
   }
-  return payload as Record<string, unknown>;
+  return payload;
 }
 
 function containsMessageContent(value: unknown): boolean {
@@ -139,7 +101,7 @@ function containsMessageContent(value: unknown): boolean {
   if (!value || typeof value !== "object") {
     return false;
   }
-  return Object.entries(value as Record<string, unknown>).some(
+  return Object.entries(value).some(
     ([key, child]) =>
       FORBIDDEN_WAKE_CONTENT_KEYS.has(key.toLowerCase()) || containsMessageContent(child),
   );
@@ -158,21 +120,9 @@ function resolveWakeEventId(payload: Record<string, unknown>): string | undefine
   return undefined;
 }
 
-function hashWakeEventId(eventId: string): string {
-  return createHash("sha256").update(eventId).digest("hex");
-}
-
 function resolveWakeDedupeKey(payload: Record<string, unknown>): string | undefined {
   const eventId = resolveWakeEventId(payload);
-  return eventId ? hashWakeEventId(`id:${eventId}`) : undefined;
-}
-
-function sendJson(response: ServerResponse, statusCode: number, body: Record<string, unknown>) {
-  response.writeHead(statusCode, {
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-  });
-  response.end(JSON.stringify(body));
+  return eventId ? createHash("sha256").update(`id:${eventId}`).digest("hex") : undefined;
 }
 
 function closeServer(server: Server, sockets: Set<Socket>) {
@@ -184,21 +134,18 @@ function closeServer(server: Server, sockets: Set<Socket>) {
   }
 }
 
-function stopBridge(child: RaftBridgeProcess) {
-  child.kill("SIGTERM");
-  const forceKill = setTimeout(() => child.kill("SIGKILL"), 5_000);
-  forceKill.unref();
-  child.once("exit", () => clearTimeout(forceKill));
+function stopBridge(child: ChildProcess) {
+  if (typeof child.pid !== "number") {
+    return;
+  }
+  killProcessTree(child.pid, {
+    graceMs: 5_000,
+    detached: process.platform !== "win32",
+  });
 }
 
 async function listenLoopback(server: Server): Promise<number> {
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, BRIDGE_HOST, () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
+  await once(server.listen(0, BRIDGE_HOST), "listening");
   const address = server.address();
   if (!address || typeof address === "string") {
     throw new Error("Raft wake server did not bind a TCP port.");
@@ -208,7 +155,6 @@ async function listenLoopback(server: Server): Promise<number> {
 
 export async function startRaftGatewayAccount(
   ctx: ChannelGatewayContext<ResolvedRaftAccount>,
-  deps: RaftGatewayDeps = {},
 ): Promise<void> {
   const profile = ctx.account.profile;
   if (!ctx.account.enabled) {
@@ -223,9 +169,8 @@ export async function startRaftGatewayAccount(
   }
 
   const wakeQueue = new KeyedAsyncQueue();
-  const wakeDedupe =
-    deps.wakeDedupe ??
-    createClaimableDedupe({
+  const wakeDedupe = createChannelReplayGuard<{ accountId: string; key: string }>({
+    dedupe: {
       ttlMs: WAKE_DEDUPE_TTL_MS,
       memoryMaxSize: WAKE_DEDUPE_MEMORY_MAX_SIZE,
       pluginId: RAFT_CHANNEL_ID,
@@ -234,12 +179,20 @@ export async function startRaftGatewayAccount(
       onDiskError: (error) => {
         ctx.log?.warn?.(`Raft wake dedupe storage failed: ${String(error)}`);
       },
-    });
-  const token = (deps.createToken ?? createToken)();
+    },
+    buildReplayKey: (event) => event.key,
+    namespace: (event) => event.accountId,
+  });
+  const token = randomBytes(32).toString("hex");
   const runtimeSession = randomUUID();
   const sockets = new Set<Socket>();
   let stopped = false;
   let bridgeExited: Error | undefined;
+  const assertWakeActive = () => {
+    if (stopped || bridgeExited || ctx.abortSignal?.aborted) {
+      throw new WakeRequestError(503, "Raft Gateway is stopping.");
+    }
+  };
   const server = createServer((request, response) => {
     void (async () => {
       if (request.method === "GET" && request.url === HEALTH_PATH) {
@@ -254,9 +207,6 @@ export async function startRaftGatewayAccount(
           sendJson(response, 401, { error: "unauthorized" });
           return;
         }
-        // Raft drains runtime activity after each wake pass. OpenClaw has no
-        // portable Raft activity events to export, but must acknowledge an
-        // empty batch so the bridge's current protocol remains healthy.
         sendJson(response, 200, {
           schema: RAFT_ACTIVITY_DRAIN_SCHEMA,
           events: [],
@@ -274,12 +224,10 @@ export async function startRaftGatewayAccount(
       }
 
       const payload = await readWakePayload(request);
+      assertWakeActive();
       if (containsMessageContent(payload)) {
         throw new WakeRequestError(400, "Wake payload must not include message content.");
       }
-      // Raft owns wake metadata and its schema evolution. OpenClaw accepts only
-      // content-free hints, then discards the payload so it cannot reach agent state.
-      // Hash delivery identities before durable retention because Raft can retry accepted wakes.
       ctx.setStatus({
         ...ctx.getStatus(),
         accountId: ctx.accountId,
@@ -290,27 +238,15 @@ export async function startRaftGatewayAccount(
         throw new WakeRequestError(400, "Wake payload must include a stable event identity.");
       }
       const dispatched = await wakeQueue.enqueue(ctx.accountId, async () => {
-        if (ctx.abortSignal?.aborted) {
-          throw new WakeRequestError(503, "Raft Gateway is stopping.");
-        }
-        const claim = await wakeDedupe.claim(dedupeKey, { namespace: ctx.accountId });
-        if (claim.kind === "duplicate") {
-          return false;
-        }
-        if (claim.kind === "inflight") {
-          if (await claim.pending) {
-            return false;
-          }
-          throw new WakeRequestError(503, "Raft wake delivery is retrying.");
-        }
-        try {
-          await dispatchRaftWake({ ctx });
-        } catch (error) {
-          wakeDedupe.release(dedupeKey, { namespace: ctx.accountId, error });
-          throw error;
-        }
-        await wakeDedupe.commit(dedupeKey, { namespace: ctx.accountId });
-        return true;
+        assertWakeActive();
+        const result = await wakeDedupe.processGuarded(
+          { accountId: ctx.accountId, key: dedupeKey },
+          async () => {
+            assertWakeActive();
+            await dispatchRaftWake(ctx);
+          },
+        );
+        return result.kind === "processed";
       });
       sendJson(response, 202, {
         ok: true,
@@ -318,15 +254,26 @@ export async function startRaftGatewayAccount(
         runtimeSession,
         ...(dispatched ? {} : { duplicate: true }),
       });
-    })().catch((error: unknown) => {
+    })().catch(async (error: unknown) => {
       const statusCode = error instanceof WakeRequestError ? error.statusCode : 500;
       const message = error instanceof WakeRequestError ? error.message : "Internal server error.";
       ctx.log?.warn?.(`Raft wake request rejected: ${message}`);
-      if (!response.headersSent) {
-        sendJson(response, statusCode, { error: message });
-      } else {
+      if (response.headersSent) {
         response.destroy();
+        return;
       }
+      if (error instanceof WakeRequestError && error.closeAfterResponse) {
+        response.setHeader("cache-control", "no-store");
+        await sendHttpRequestRejection(
+          request,
+          response,
+          statusCode,
+          JSON.stringify({ error: message }),
+          "application/json; charset=utf-8",
+        );
+        return;
+      }
+      sendJson(response, statusCode, { error: message });
     });
   });
   server.on("connection", (socket) => {
@@ -334,7 +281,7 @@ export async function startRaftGatewayAccount(
     socket.once("close", () => sockets.delete(socket));
   });
 
-  let bridge: RaftBridgeProcess | undefined;
+  let bridge: ChildProcess | undefined;
   let bridgeStopRequested = false;
   const requestBridgeStop = () => {
     if (!bridge || bridgeStopRequested) {
@@ -346,7 +293,28 @@ export async function startRaftGatewayAccount(
   try {
     const port = await listenLoopback(server);
     const endpoint = `http://${BRIDGE_HOST}:${port}${WAKE_PATH}`;
-    bridge = (deps.spawnBridge ?? spawnRaftBridge)({ profile, endpoint, token });
+    bridge = spawn(
+      "raft",
+      [
+        "--profile",
+        profile,
+        "agent",
+        "bridge",
+        "--wake-adapter",
+        "wake-channel",
+        "--wake-channel-endpoint",
+        endpoint,
+      ],
+      {
+        env: {
+          ...process.env,
+          RAFT_CHANNEL_TOKEN: token,
+        },
+        detached: process.platform !== "win32",
+        stdio: "ignore",
+        windowsHide: true,
+      },
+    );
     bridge.once("error", (error) => {
       if (!stopped) {
         bridgeExited = new Error(`Raft bridge failed to start: ${String(error)}`);
@@ -362,13 +330,12 @@ export async function startRaftGatewayAccount(
       }
     });
 
-    ctx.setStatus({
-      accountId: ctx.accountId,
-      running: true,
-      connected: true,
-      lastStartAt: Date.now(),
-      lastError: null,
-    });
+    ctx.setStatus(
+      channelReadyPatch({
+        accountId: ctx.accountId,
+        lastStartAt: Date.now(),
+      }),
+    );
     ctx.log?.info?.(`Raft bridge started for profile "${profile}".`);
 
     await keepHttpServerTaskAlive({
@@ -396,6 +363,7 @@ export async function startRaftGatewayAccount(
     stopped = true;
     requestBridgeStop();
     closeServer(server, sockets);
+    await wakeQueue.enqueue(ctx.accountId, async () => {});
     ctx.setStatus({
       accountId: ctx.accountId,
       running: false,

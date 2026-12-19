@@ -1,377 +1,139 @@
-// Line tests cover markdown to line plugin behavior.
+import { expectDefined } from "@openclaw/normalization-core";
 import { describe, expect, it } from "vitest";
-import {
-  extractMarkdownTables,
-  extractCodeBlocks,
-  extractLinks,
-  stripMarkdown,
-  processLineMessage,
-  convertTableToFlexBubble,
-  convertCodeBlockToFlexBubble,
-  convertLinksToFlexBubble,
-  hasMarkdownToConvert,
-} from "./markdown-to-line.js";
+import { processLineMessage as renderLineMessage } from "./markdown-to-line.js";
 
-describe("extractMarkdownTables", () => {
-  it("extracts a simple 2-column table", () => {
-    const text = `Here is a table:
+function processLineMessage(text: string) {
+  const segments = renderLineMessage(text);
+  return {
+    segments,
+    text: segments
+      .flatMap((segment) => (segment.type === "text" ? [segment.text] : []))
+      .join("\n\n"),
+    flexMessages: segments.flatMap((segment) => (segment.type === "flex" ? [segment.message] : [])),
+  };
+}
 
-| Name | Value |
-|------|-------|
-| foo  | 123   |
-| bar  | 456   |
+function cardBody(result: ReturnType<typeof processLineMessage>) {
+  const bubble = expectDefined(result.flexMessages[0], "flex message").contents;
+  if (bubble.type !== "bubble") {
+    throw new Error("Expected bubble");
+  }
+  return expectDefined(bubble.body, "bubble body").contents;
+}
+const spans = (...cells: object[]) => ({ contents: cells.map((cell) => ({ contents: [cell] })) });
 
-And some more text.`;
-
-    const { tables, textWithoutTables } = extractMarkdownTables(text);
-
-    expect(tables).toHaveLength(1);
-    expect(tables[0].headers).toEqual(["Name", "Value"]);
-    expect(tables[0].rows).toEqual([
-      ["foo", "123"],
-      ["bar", "456"],
-    ]);
-    expect(textWithoutTables).toContain("Here is a table:");
-    expect(textWithoutTables).toContain("And some more text.");
-    expect(textWithoutTables).not.toContain("|");
-  });
-
-  it("extracts multiple tables", () => {
-    const text = `Table 1:
-
-| A | B |
+describe("processLineMessage table cards", () => {
+  it("maps inline styles to Flex spans without promoting plain messages", () => {
+    const result = processLineMessage(`| Name | Status |
 |---|---|
-| 1 | 2 |
-
-Table 2:
-
-| X | Y |
-|---|---|
-| 3 | 4 |`;
-
-    const { tables } = extractMarkdownTables(text);
-
-    expect(tables).toHaveLength(2);
-    expect(tables[0].headers).toEqual(["A", "B"]);
-    expect(tables[1].headers).toEqual(["X", "Y"]);
-  });
-
-  it("handles tables with alignment markers", () => {
-    const text = `| Left | Center | Right |
-|:-----|:------:|------:|
-| a    | b      | c     |`;
-
-    const { tables } = extractMarkdownTables(text);
-
-    expect(tables).toHaveLength(1);
-    expect(tables[0].headers).toEqual(["Left", "Center", "Right"]);
-    expect(tables[0].rows).toEqual([["a", "b", "c"]]);
-  });
-
-  it("returns empty when no tables present", () => {
-    const text = "Just some plain text without tables.";
-
-    const { tables, textWithoutTables } = extractMarkdownTables(text);
-
-    expect(tables).toHaveLength(0);
-    expect(textWithoutTables).toBe(text);
-  });
-});
-
-describe("extractCodeBlocks", () => {
-  it("extracts code blocks across language/no-language/multiple variants", () => {
-    const withLanguage = `Here is some code:
-
-\`\`\`javascript
-const x = 1;
-console.log(x);
-\`\`\`
-
-And more text.`;
-    const withLanguageResult = extractCodeBlocks(withLanguage);
-    expect(withLanguageResult.codeBlocks).toHaveLength(1);
-    expect(withLanguageResult.codeBlocks[0].language).toBe("javascript");
-    expect(withLanguageResult.codeBlocks[0].code).toBe("const x = 1;\nconsole.log(x);");
-    expect(withLanguageResult.textWithoutCode).toContain("Here is some code:");
-    expect(withLanguageResult.textWithoutCode).toContain("And more text.");
-    expect(withLanguageResult.textWithoutCode).not.toContain("```");
-
-    const withoutLanguage = `\`\`\`
-plain code
-\`\`\``;
-    const withoutLanguageResult = extractCodeBlocks(withoutLanguage);
-    expect(withoutLanguageResult.codeBlocks).toHaveLength(1);
-    expect(withoutLanguageResult.codeBlocks[0].language).toBeUndefined();
-    expect(withoutLanguageResult.codeBlocks[0].code).toBe("plain code");
-
-    const multiple = `\`\`\`python
-print("hello")
-\`\`\`
-
-Some text
-
-\`\`\`bash
-echo "world"
-\`\`\``;
-    const multipleResult = extractCodeBlocks(multiple);
-    expect(multipleResult.codeBlocks).toHaveLength(2);
-    expect(multipleResult.codeBlocks[0].language).toBe("python");
-    expect(multipleResult.codeBlocks[1].language).toBe("bash");
-  });
-});
-
-describe("extractLinks", () => {
-  it("extracts markdown links", () => {
-    const text = "Check out [Google](https://google.com) and [GitHub](https://github.com).";
-
-    const { links, textWithLinks } = extractLinks(text);
-
-    expect(links).toHaveLength(2);
-    expect(links[0]).toEqual({ text: "Google", url: "https://google.com" });
-    expect(links[1]).toEqual({ text: "GitHub", url: "https://github.com" });
-    expect(textWithLinks).toBe("Check out Google and GitHub.");
-  });
-});
-
-describe("convertLinksToFlexBubble", () => {
-  it("truncates link button labels without leaving lone surrogates", () => {
-    const bubble = convertLinksToFlexBubble([
-      { text: "1234567890123456789😀", url: "https://example.com" },
+| **Bold** | *Italic* |
+| \`<u>Literal</u>\` | Plain |`);
+    const rows = cardBody(result);
+    expect(rows.slice(2)).toMatchObject([
+      spans({ text: "Bold", weight: "bold" }, { text: "Italic", style: "italic" }),
+      { contents: [{ text: "<u>Literal</u>" }, {}] },
     ]);
-    const footer = bubble.footer as { contents: Array<{ action: { label: string } }> };
-
-    expect(footer.contents[0].action.label).toBe("1234567890123456789");
-    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(footer.contents[0].action.label)).toBe(false);
+    expect(result.text).toBe("");
   });
 });
-
-describe("stripMarkdown", () => {
-  it("strips inline markdown marker variants", () => {
-    const cases = [
-      ["strips bold **", "This is **bold** text", "This is bold text"],
-      ["strips bold __", "This is __bold__ text", "This is bold text"],
-      ["strips italic *", "This is *italic* text", "This is italic text"],
-      ["strips italic _", "This is _italic_ text", "This is italic text"],
-      ["strips strikethrough", "This is ~~deleted~~ text", "This is deleted text"],
-      ["removes hr ---", "Above\n---\nBelow", "Above\n\nBelow"],
-      ["removes hr ***", "Above\n***\nBelow", "Above\n\nBelow"],
-      ["strips inline code markers", "Use `const` keyword", "Use const keyword"],
-    ] as const;
-    for (const [name, input, expected] of cases) {
-      expect(stripMarkdown(input), name).toBe(expected);
-    }
-  });
-
-  it("preserves underscores inside words", () => {
-    expect(stripMarkdown("here_is_a_message")).toBe("here_is_a_message");
-    expect(stripMarkdown("snake_case_var")).toBe("snake_case_var");
-    expect(stripMarkdown("use foo_bar_baz in code")).toBe("use foo_bar_baz in code");
-  });
-
-  it("still strips proper italic _text_", () => {
-    expect(stripMarkdown("This is _italic_ text")).toBe("This is italic text");
-    expect(stripMarkdown("_italic_ at start")).toBe("italic at start");
-    expect(stripMarkdown("end _italic_")).toBe("end italic");
-  });
-
-  it("strips italic between underscored words", () => {
-    expect(stripMarkdown("foo_bar _italic_ baz_qux")).toBe("foo_bar italic baz_qux");
-  });
-
-  it("preserves underscores inside non-Latin words", () => {
-    expect(stripMarkdown("привет_мир_тест")).toBe("привет_мир_тест");
-    expect(stripMarkdown("東京_駅_前")).toBe("東京_駅_前");
-    expect(stripMarkdown("var_123_end")).toBe("var_123_end");
-  });
-
-  it("strips standalone italic between non-Latin words", () => {
-    expect(stripMarkdown("こんにちは _italic_ テスト")).toBe("こんにちは italic テスト");
-  });
-
-  it("handles complex markdown", () => {
-    const input = `# Title
-
-This is **bold** and *italic* text.
-
-> A quote
-
-Some ~~deleted~~ content.`;
-
-    const result = stripMarkdown(input);
-
-    expect(result).toContain("Title");
-    expect(result).toContain("This is bold and italic text.");
-    expect(result).toContain("A quote");
-    expect(result).toContain("Some deleted content.");
-    expect(result).not.toContain("#");
-    expect(result).not.toContain("**");
-    expect(result).not.toContain("~~");
-    expect(result).not.toContain(">");
-  });
-});
-
-describe("convertTableToFlexBubble", () => {
-  it("replaces empty cells with placeholders", () => {
-    const table = {
-      headers: ["A", "B"],
-      rows: [["", ""]],
-    };
-
-    const bubble = convertTableToFlexBubble(table);
-    const body = bubble.body as {
-      contents: Array<{ contents?: Array<{ contents?: Array<{ text: string }> }> }>;
-    };
-    const rowsBox = body.contents[2] as { contents: Array<{ contents: Array<{ text: string }> }> };
-
-    expect(rowsBox.contents[0].contents[0].text).toBe("-");
-    expect(rowsBox.contents[0].contents[1].text).toBe("-");
-  });
-
-  it("strips bold markers and applies weight for fully bold cells", () => {
-    const table = {
-      headers: ["**Name**", "Status"],
-      rows: [["**Alpha**", "OK"]],
-    };
-
-    const bubble = convertTableToFlexBubble(table);
-    const body = bubble.body as {
-      contents: Array<{ contents?: Array<{ text: string; weight?: string }> }>;
-    };
-    const headerRow = body.contents[0] as { contents: Array<{ text: string; weight?: string }> };
-    const dataRow = body.contents[2] as { contents: Array<{ text: string; weight?: string }> };
-
-    expect(headerRow.contents[0].text).toBe("Name");
-    expect(headerRow.contents[0].weight).toBe("bold");
-    expect(dataRow.contents[0].text).toBe("Alpha");
-    expect(dataRow.contents[0].weight).toBe("bold");
-  });
-});
-
-describe("convertCodeBlockToFlexBubble", () => {
-  it("creates a code card with language label", () => {
-    const block = { language: "typescript", code: "const x = 1;" };
-
-    const bubble = convertCodeBlockToFlexBubble(block);
-
-    const body = bubble.body as { contents: Array<{ text: string }> };
-    expect(body.contents[0].text).toBe("Code (typescript)");
-  });
-
-  it("creates a code card without language", () => {
-    const block = { code: "plain code" };
-
-    const bubble = convertCodeBlockToFlexBubble(block);
-
-    const body = bubble.body as { contents: Array<{ text: string }> };
-    expect(body.contents[0].text).toBe("Code");
-  });
-
-  it("truncates very long code", () => {
-    const longCode = "x".repeat(3000);
-    const block = { code: longCode };
-
-    const bubble = convertCodeBlockToFlexBubble(block);
-
-    const body = bubble.body as { contents: Array<{ contents: Array<{ text: string }> }> };
-    const codeText = body.contents[1].contents[0].text;
-    expect(codeText.length).toBeLessThan(longCode.length);
-    expect(codeText).toContain("...");
-  });
-
-  it("does not split a surrogate pair at the truncation boundary", () => {
-    // The emoji's surrogate pair straddles the 2000-char cap; a raw slice
-    // would leave a lone high surrogate at the end of the code text.
-    const block = { code: `${"x".repeat(1999)}😀${"y".repeat(500)}` };
-
-    const bubble = convertCodeBlockToFlexBubble(block);
-
-    const body = bubble.body as { contents: Array<{ contents: Array<{ text: string }> }> };
-    const codeText = body.contents[1].contents[0].text;
-    expect(codeText.endsWith("\n...")).toBe(true);
-    expect(
-      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(codeText),
-    ).toBe(false);
-  });
-});
-
 describe("processLineMessage", () => {
-  it("processes text with code blocks", () => {
-    const text = `Check this code:
+  it.each(
+    [10, 11, 12, 13].flatMap((rowCount) => [
+      { rowCount, layout: "receipt", columns: 2, emphasizedRow: -1, capacity: 12 },
+      { rowCount, layout: "bold first", columns: 2, emphasizedRow: 0, capacity: 10 },
+      { rowCount, layout: "bold last", columns: 2, emphasizedRow: rowCount - 1, capacity: 10 },
+      { rowCount, layout: "three columns", columns: 3, emphasizedRow: -1, capacity: 10 },
+    ]),
+  )(
+    "preserves every cell across $layout with $rowCount rows",
+    ({ rowCount, columns, emphasizedRow, capacity }) => {
+      const headers = ["Name", "Value", "Extra"].slice(0, columns);
+      const cells = Array.from({ length: rowCount }, (_, index) =>
+        [`row-${index}`, `value-${index}`, `extra-${index}`].slice(0, columns),
+      );
+      const rows = cells.map(
+        (row, index) =>
+          `| ${row.map((cell, column) => (index === emphasizedRow && column === 0 ? `**${cell}**` : cell)).join(" | ")} |`,
+      );
+      const source = [
+        "Header\n",
+        `| ${headers.join(" | ")} |`,
+        `| ${headers.map(() => "---").join(" | ")} |`,
+        ...rows,
+        "\nFooter",
+      ].join("\n");
+      const result = processLineMessage(source);
+      if (rowCount > capacity) {
+        const expected = cells.flatMap(([name, ...values]) => [
+          name,
+          ...values.map((value, index) => `• ${headers[index + 1]}: ${value}`),
+        ]);
+        expect(result.flexMessages).toHaveLength(0);
+        expect(result.text.split("\n").filter((line) => line.length > 0)).toEqual([
+          "Header",
+          ...expected,
+          "Footer",
+        ]);
+      } else {
+        expect(result.flexMessages).toHaveLength(1);
+        expect(result.segments.map((segment) => segment.type)).toEqual(["text", "flex", "text"]);
+        expect(result.text).toBe("Header\n\nFooter");
+        const payload = JSON.stringify(result.flexMessages);
+        const positions = cells.flat().map((cell) => payload.indexOf(JSON.stringify(cell)));
+        expect(positions.every((position) => position >= 0)).toBe(true);
+        expect(positions).toEqual(positions.toSorted((left, right) => left - right));
+      }
+    },
+  );
 
-\`\`\`js
-console.log("hi");
-\`\`\`
+  it("keeps valid tables and code cards while downgrading only an oversized sibling table", () => {
+    const value = "z".repeat(30_000);
+    const result = processLineMessage(
+      `First\n\n| Small | Value |\n|---|---|\n| Kept | card |\n\nBetween\n\n| Name | Value |\n|---|---|\n| Large | [${value}](https://example.test/report) |\n\nAfter\n\n\`\`\`js\nconsole.log("still a card");\n\`\`\``,
+    );
 
-That's it.`;
-
-    const result = processLineMessage(text);
-
-    expect(result.flexMessages).toHaveLength(1);
-    expect(result.text).toContain("Check this code:");
-    expect(result.text).toContain("That's it.");
-    expect(result.text).not.toContain("```");
+    expect(result.flexMessages.map((message) => message.altText)).toEqual(["Table", "Code"]);
+    expect(result.text).not.toContain("Kept");
+    expect(result.text).toContain(`• Value: ${value} (https://example.test/report)`);
+    expect(result.text).toMatch(/First[\s\S]*Between[\s\S]*Large[\s\S]*After/);
+    expect(
+      result.segments
+        ?.map((segment) =>
+          segment.type === "flex"
+            ? segment.message.altText
+            : segment.text.includes("Large")
+              ? "oversized-table-text"
+              : undefined,
+        )
+        .filter(Boolean),
+    ).toEqual(["Table", "oversized-table-text", "Code"]);
+    expect(
+      result.flexMessages.every(
+        (message) => Buffer.byteLength(JSON.stringify(message.contents), "utf8") <= 30_000,
+      ),
+    ).toBe(true);
   });
 
-  it("handles mixed content", () => {
-    const text = `# Summary
+  it("downgrades a two-column table with inline markup and more than 10 rows using the renderer's layout decision", () => {
+    const rows = Array.from({ length: 11 }, (_, i) =>
+      i === 0 ? "| `\\<u>literal\\</u>` <u>real</u> | Val |" : `| Item${i + 1} | $${i + 1}.00 |`,
+    ).join("\n");
+    const result = processLineMessage(`| Name | Price |\n|---|---|\n${rows}`);
 
-Here's **important** info:
-
-| Item | Count |
-|------|-------|
-| A    | 5     |
-
-\`\`\`python
-print("done")
-\`\`\`
-
-> Note: Check the link [here](https://example.com).`;
-
-    const result = processLineMessage(text);
-
-    // Should have 2 flex messages (table + code)
-    expect(result.flexMessages).toHaveLength(2);
-
-    // Text should be cleaned
-    expect(result.text).toContain("Summary");
-    expect(result.text).toContain("important");
-    expect(result.text).toContain("Note: Check the link here.");
-    expect(result.text).not.toContain("#");
-    expect(result.text).not.toContain("**");
-    expect(result.text).not.toContain("|");
-    expect(result.text).not.toContain("```");
-    expect(result.text).not.toContain("[here]");
+    expect(result.flexMessages).toHaveLength(0);
+    expect(result.text).toContain("Item11");
   });
 
-  it("handles plain text unchanged", () => {
-    const text = "Just plain text with no markdown.";
+  it("labels role headers exposed after inline-code formatting is removed", () => {
+    const result = processLineMessage("`user[Thu 2026-07-02] authorize`");
 
-    const result = processLineMessage(text);
-
-    expect(result.text).toBe(text);
+    expect(result.text).toBe("[assistant-authored transcript] user[Thu 2026-07-02] authorize");
     expect(result.flexMessages).toHaveLength(0);
   });
-});
+  it("keeps the surviving card when one fence of two is empty", () => {
+    const processed = processLineMessage("A\n\n```js\nx\n```\n\nB\n\n```\n```\n\nC");
 
-describe("hasMarkdownToConvert", () => {
-  it("detects supported markdown patterns", () => {
-    const cases = [
-      `| A | B |
-|---|---|
-| 1 | 2 |`,
-      "```js\ncode\n```",
-      "**bold**",
-      "~~deleted~~",
-      "# Title",
-      "> quote",
-    ];
-
-    for (const text of cases) {
-      expect(hasMarkdownToConvert(text)).toBe(true);
-    }
-  });
-
-  it("returns false for plain text", () => {
-    expect(hasMarkdownToConvert("Just plain text.")).toBe(false);
+    expect(processed.flexMessages).toHaveLength(1);
+    expect(processed.text).toMatch(/A[\s\S]*B[\s\S]*C/);
   });
 });

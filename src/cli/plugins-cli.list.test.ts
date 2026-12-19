@@ -1,668 +1,430 @@
-// Plugins CLI list tests cover plugin listing output and installed-state formatting.
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { createPluginRecord } from "../plugins/status.test-helpers.js";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { awaitGateBeforeSettlement, withinTest } from "../../test/helpers/promise.js";
+import { createTestConfigSnapshot } from "../commands/test-runtime-config-helpers.js";
+import type { ConfigValidationIssue, OpenClawConfig } from "../config/types.openclaw.js";
+import * as lifecycleLease from "../plugins/plugin-lifecycle-lease.js";
+import { createPluginManifestRecordFixture } from "../plugins/plugin-metadata.test-support.js";
+import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
+import type { PluginRegistryStatusReport, PluginStatusReport } from "../plugins/status.js";
+import { createCompatibilityNotice, createPluginRecord } from "../plugins/status.test-fixtures.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { withEnvAsync } from "../test-utils/env.js";
 import {
-  buildPluginDiagnosticsReport,
-  buildPluginInspectReport,
-  buildPluginRegistrySnapshotReport,
-  buildPluginSnapshotReport,
-  inspectPluginRegistry,
-  loadConfig,
-  readConfigFileSnapshot,
+  buildPluginCompatibilityNoticesMock,
+  withPluginDiagnosticsReportForInspectionMock as withDiagnostics,
+  buildPluginRegistrySnapshotReportMock as registryReport,
+  inspectPluginRegistryMock as inspectRegistry,
+  pluginCliConfigMock as configMock,
+  loadPluginManifestRegistryMock,
+  readConfigFileSnapshotMock,
   resetPluginsCliTestState,
-  refreshPluginRegistry,
-  runPluginsCommand,
-  runtimeErrors,
-  runtimeLogs,
-  setInstalledPluginIndexInstallRecords,
+  refreshPluginRegistryMock as refreshRegistry,
+  runPluginCli as plugins,
+  pluginsCliRuntimeLogs as logs,
 } from "./plugins-cli-test-helpers.js";
 
-const workshopMocks = vi.hoisted(() => ({
-  detectToolPolicyDiagnostic: vi.fn(),
-}));
+const cleanDoctorMessage =
+  "Plugin discovery, module loading, compatibility, and configuration checks passed. " +
+  'Run "openclaw health" to check the running Gateway, including runtime quarantines and fallbacks.';
+const originalExitCode = process.exitCode;
 
-vi.mock("../skills/workshop/tool-policy-diagnostic.js", () => ({
-  detectSkillWorkshopToolPolicyDiagnostic: workshopMocks.detectToolPolicyDiagnostic,
-}));
+function mockDoctorReport(report: Partial<Pick<PluginStatusReport, "plugins" | "diagnostics">>) {
+  withDiagnostics.mockImplementation(async (_params, formatReport) =>
+    formatReport({ ...createEmptyPluginRegistry(), workspaceScope: "omitted", ...report }),
+  );
+}
+
+function mockRegistry(report: Partial<PluginRegistryStatusReport> = {}) {
+  registryReport.mockReturnValue({
+    workspaceDir: "/workspace",
+    registrySource: "persisted",
+    registryDiagnostics: [],
+    plugins: [],
+    diagnostics: [],
+    ...report,
+  });
+}
+
+function mockRegistryInspection(
+  persistedSource: string,
+  derivedSource: string,
+  pluginId = "demo",
+  changed = "record",
+) {
+  const differences = [{ pluginId, changed: [changed], persistedSource, derivedSource }];
+  inspectRegistry.mockResolvedValue({
+    state: "stale",
+    refreshReasons: ["source-changed"],
+    differences,
+    persisted: { plugins: [] },
+    current: { plugins: [] },
+  });
+  return differences;
+}
+
+async function doctor(...args: string[]) {
+  await plugins("doctor", ...args);
+  return logs.join("\n");
+}
+
+function mockPluginDoctorValidationWarnings(warnings: ConfigValidationIssue[]) {
+  const config: OpenClawConfig = {
+    plugins: {
+      allow: ["imessage", "memory-core"],
+      entries: { google: { config: { apiKey: "test-google-key" } } },
+    },
+  };
+  configMock.mockReturnValue(config);
+  readConfigFileSnapshotMock.mockResolvedValueOnce({
+    ...createTestConfigSnapshot(config),
+    warnings,
+  });
+  loadPluginManifestRegistryMock.mockReturnValue({
+    plugins: ["google", "imessage", "memory-core"].map((id) =>
+      createPluginManifestRecordFixture({
+        id,
+        rootDir: `/plugins/${id}`,
+        source: `/plugins/${id}`,
+      }),
+    ),
+    diagnostics: [],
+  });
+  mockDoctorReport({
+    plugins: [createPluginRecord({ id: "google", enabled: false, status: "disabled" })],
+  });
+}
 
 describe("plugins cli list", () => {
   beforeEach(() => {
     resetPluginsCliTestState();
-    workshopMocks.detectToolPolicyDiagnostic.mockReset();
+    process.exitCode = undefined;
   });
 
-  it("includes imported state in JSON output", async () => {
-    buildPluginRegistrySnapshotReport.mockReturnValue({
-      workspaceDir: "/workspace",
-      registrySource: "persisted",
-      registryDiagnostics: [],
+  afterEach(() => {
+    process.exitCode = originalExitCode;
+  });
+
+  it("distinguishes plugin load errors from disabled reasons across list formats", async () => {
+    const disabledReason = "workspace plugin (disabled by default)";
+    mockRegistry({
       plugins: [
+        createPluginRecord({ id: "broken", status: "error", error: "missing plugin module" }),
         createPluginRecord({
-          id: "demo",
-          imported: true,
-          activated: true,
-          explicitlyEnabled: true,
+          id: "disabled",
+          description: "Disabled plugin description",
+          enabled: false,
+          status: "disabled",
+          error: disabledReason,
+          activationReason: disabledReason,
         }),
       ],
-      diagnostics: [],
     });
 
-    await runPluginsCommand(["plugins", "list", "--json"]);
+    await plugins("list");
 
-    expect(buildPluginRegistrySnapshotReport).toHaveBeenCalledTimes(1);
-    const [reportOptions] = buildPluginRegistrySnapshotReport.mock.calls[0] as [
-      {
-        config?: unknown;
-        logger?: { info?: unknown; warn?: unknown; error?: unknown };
-      },
-    ];
-    expect(reportOptions?.config).toEqual({});
-    expect(reportOptions?.logger?.info).toBeTypeOf("function");
-    expect(reportOptions?.logger?.warn).toBeTypeOf("function");
-    expect(reportOptions?.logger?.error).toBeTypeOf("function");
+    const output = logs.join("\n");
+    expect(output).toContain("missing plugin module");
+    expect(output).toContain("Disabled plugin description");
 
-    const output = JSON.parse(runtimeLogs[0] ?? "null") as {
-      workspaceDir?: string;
-      registry?: { source?: string; diagnostics?: unknown[] };
-      plugins?: Array<{
-        id?: string;
-        imported?: boolean;
-        activated?: boolean;
-        explicitlyEnabled?: boolean;
-      }>;
-      diagnostics?: unknown[];
-    };
-    expect(output.workspaceDir).toBe("/workspace");
-    expect(output.registry?.source).toBe("persisted");
-    expect(output.registry?.diagnostics).toEqual([]);
-    expect(output.plugins).toHaveLength(1);
-    expect(output.plugins?.[0]?.id).toBe("demo");
-    expect(output.plugins?.[0]?.imported).toBe(true);
-    expect(output.plugins?.[0]?.activated).toBe(true);
-    expect(output.plugins?.[0]?.explicitlyEnabled).toBe(true);
-    expect(output.diagnostics).toEqual([]);
+    await plugins("list", "--verbose");
+
+    const verboseOutput = logs.at(-1) ?? "";
+    expect(verboseOutput).toContain(`activation reason: ${disabledReason}`);
+    expect(verboseOutput).not.toContain(`error: ${disabledReason}`);
+    expect(verboseOutput).toContain("error: missing plugin module");
   });
 
-  it("keeps doctor on a module-loading snapshot", async () => {
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    expect(buildPluginDiagnosticsReport).toHaveBeenCalledWith({ config: {}, effectiveOnly: true });
-    expect(runtimeLogs).toContain("No plugin issues detected.");
-  });
-
-  it("reports stale plugin config in doctor output without claiming full plugin health", async () => {
-    const sourceConfig = {
-      plugins: {
-        allow: ["lossless-claw"],
-        entries: {
-          "lossless-claw": { enabled: true },
-        },
-        slots: {
-          contextEngine: "lossless-claw",
-        },
-      },
-    };
-    loadConfig.mockReturnValue({});
-    readConfigFileSnapshot.mockResolvedValueOnce({
-      path: "/tmp/openclaw-config.json5",
-      exists: true,
-      raw: "{}",
-      parsed: sourceConfig,
-      resolved: sourceConfig,
-      sourceConfig,
-      runtimeConfig: {},
-      config: {},
-      valid: true,
-      hash: "mock",
-      issues: [],
-      warnings: [],
-      legacyIssues: [],
-    });
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain("Plugin configuration:");
-    expect(output).toContain('plugins.allow: stale plugin reference "lossless-claw" was found.');
-    expect(output).toContain(
-      'plugins.entries.lossless-claw: stale plugin reference "lossless-claw" was found.',
-    );
-    expect(output).toContain(
-      'plugins.slots.contextEngine: slot references missing plugin "lossless-claw".',
-    );
-    expect(output).toContain(
-      'Run "openclaw doctor --fix" to remove stale plugin ids and dangling channel references.',
-    );
-    expect(output).toContain(
-      "No plugin install-tree issues detected; configuration warnings remain.",
-    );
-    expect(output).not.toContain("No plugin issues detected.");
-  });
-
-  it("reports missing configured Codex runtime plugin in doctor output", async () => {
-    const sourceConfig = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.5": {
-              agentRuntime: { id: "codex" },
-            },
+  it.each([
+    { label: "default", args: [], visibleError: true },
+    { label: "enabled-only", args: ["--enabled"], visibleError: false },
+  ])(
+    "surfaces plugin discovery and stale-registry diagnostics in the $label list",
+    async ({ args, visibleError }) => {
+      const columns = Object.getOwnPropertyDescriptor(process.stdout, "columns");
+      Object.defineProperty(process.stdout, "columns", { configurable: true, value: 240 });
+      onTestFinished(() => {
+        if (columns) {
+          Object.defineProperty(process.stdout, "columns", columns);
+        } else {
+          Reflect.deleteProperty(process.stdout, "columns");
+        }
+      });
+      const refreshMessage =
+        "Persisted plugin registry is stale. Run `openclaw plugins registry --refresh`.";
+      const dependencyError = "Plugin dependency example-package could not be resolved.";
+      mockRegistry({
+        registrySource: "derived",
+        registryDiagnostics: [
+          {
+            level: "info",
+            code: "persisted-registry-missing",
+            message: "Persisted plugin registry is missing; using the derived index.",
           },
-        },
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    readConfigFileSnapshot.mockResolvedValueOnce({
-      path: "/tmp/openclaw-config.json5",
-      exists: true,
-      raw: "{}",
-      parsed: sourceConfig,
-      resolved: sourceConfig,
-      sourceConfig,
-      runtimeConfig: sourceConfig,
-      config: sourceConfig,
-      valid: true,
-      hash: "mock",
-      issues: [],
-      warnings: [],
-      legacyIssues: [],
-    });
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
+          { level: "warn", code: "persisted-registry-stale-source", message: refreshMessage },
+        ],
+        plugins: [
+          createPluginRecord({ id: "healthy" }),
+          createPluginRecord({
+            id: "broken",
+            enabled: visibleError,
+            status: "error",
+            error: dependencyError,
+          }),
+        ],
+        diagnostics: [
+          { level: "warn", message: "Duplicate plugin ID shadows an installed plugin." },
+          { level: "error", message: "Plugin manifest could not be loaded." },
+          { level: "error", pluginId: "broken", message: dependencyError },
+        ],
+      });
 
-    await runPluginsCommand(["plugins", "doctor"]);
+      await plugins("list", ...args);
 
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain("Plugin configuration:");
-    expect(output).toContain('Configured runtime "codex" requires the Codex plugin');
-    expect(output).toContain("openclaw doctor --fix");
-    expect(output).toContain("openclaw plugins install @openclaw/codex");
-    expect(output).toContain(
-      "No plugin install-tree issues detected; configuration warnings remain.",
-    );
-    expect(output).not.toContain("No plugin issues detected.");
+      const output = logs.join("\n");
+      expect(output).toContain("Warning: Duplicate plugin ID shadows an installed plugin.");
+      expect(output).toContain("Error: Plugin manifest could not be loaded.");
+      expect(output).toContain(`Warning: ${refreshMessage}`);
+      expect(output).not.toContain("Persisted plugin registry is missing");
+      expect(output.split(dependencyError)).toHaveLength(2);
+      expect(output.includes(`Error: ${dependencyError}`)).toBe(!visibleError);
+    },
+  );
+
+  it("does not publish success when Doctor compatibility report construction fails", async () => {
+    process.exitCode = 7;
+    const failure = new Error("Doctor compatibility report construction failed");
+    buildPluginCompatibilityNoticesMock.mockImplementation(() => {
+      throw failure;
+    });
+    await expect(plugins("doctor", "--json")).rejects.toBe(failure);
+    expect(logs).toEqual([]);
+    expect(process.exitCode).toBe(7);
   });
 
-  it("reports missing configured ACPX runtime plugin in doctor output", async () => {
-    const sourceConfig = {
-      acp: {
-        backend: "acpx",
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
+  it("updates the doctor exit status as health changes in one process", async () => {
+    const compatibilityNotice = (code: "hook-only" | "removed-session-transcript-file-api") =>
+      createCompatibilityNotice({ pluginId: "compatible-plugin", code });
 
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain("Plugin configuration:");
-    expect(output).toContain('Configured runtime "acpx" requires the ACPX Runtime plugin');
-    expect(output).toContain("openclaw doctor --fix");
-    expect(output).toContain("openclaw plugins install @openclaw/acpx");
-    expect(output).not.toContain("No plugin issues detected.");
+    for (const [code, exitCode, json] of [
+      ["hook-only", 0, true],
+      ["removed-session-transcript-file-api", 1, false],
+      ["hook-only", 0, false],
+    ] as const) {
+      buildPluginCompatibilityNoticesMock.mockReturnValue([compatibilityNotice(code)]);
+      const before = logs.length;
+      await plugins("doctor", ...(json ? ["--json"] : []));
+      expect(process.exitCode).toBe(exitCode);
+      if (json) {
+        expect(logs.slice(before)).toHaveLength(1);
+        expect(JSON.parse(logs[before] ?? "null")).toMatchObject({
+          ok: true,
+          compatibility: [compatibilityNotice(code)],
+        });
+        continue;
+      }
+      const output = logs.at(-1);
+      expect(output).toContain(compatibilityNotice(code).message);
+      expect(output?.includes(cleanDoctorMessage)).toBe(exitCode === 0);
+    }
   });
 
-  it("reports blocked configured ACPX runtime with ACP-specific guidance", async () => {
-    const sourceConfig = {
-      acp: {
-        backend: "acpx",
-      },
-      plugins: {
-        entries: {
-          acpx: { enabled: false },
-        },
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain('Configured runtime "acpx" requires the ACPX Runtime plugin');
-    expect(output).toContain("Set plugins.entries.acpx.enabled=true");
-    expect(output).toContain("disable ACP/acpx in acp config");
-    expect(output).not.toContain('runtime policy to "openclaw"');
-    expect(output).not.toContain("openclaw plugins install @openclaw/acpx");
-    expect(output).not.toContain("No plugin issues detected.");
+  it("sanitizes plugin warning terminal controls in human doctor output", async () => {
+    mockPluginDoctorValidationWarnings([
+      { path: "plugins.\nentries.google\u001b[31m", message: "bad\r\n\tvalue\u001b[0m\u0007" },
+    ]);
+    const output = await doctor();
+    expect(output).toContain("- plugins.\\nentries.google: bad\\r\\n\\tvalue");
+    expect(output).not.toContain("\u0007");
+    expect(output).not.toContain("\u001b");
   });
 
-  it("reports disabled configured ACPX runtime with ACP-specific guidance", async () => {
-    const sourceConfig = {
-      acp: {
-        backend: "acpx",
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [createPluginRecord({ id: "acpx", enabled: false, status: "disabled" })],
-      diagnostics: [],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain('Configured runtime "acpx" requires the ACPX Runtime plugin');
-    expect(output).toContain('Enable the "acpx" plugin');
-    expect(output).toContain("disable ACP/acpx in acp config");
-    expect(output).not.toContain('runtime policy to "openclaw"');
-    expect(output).not.toContain("openclaw plugins install @openclaw/acpx");
-    expect(output).not.toContain("No plugin issues detected.");
+  it("reports inaccessible plugin directories as actionable discovery warnings", async () => {
+    const message = "failed to read extensions dir: /tmp/plugins (permission denied)";
+    mockDoctorReport({ diagnostics: [{ level: "warn", message }] });
+    const output = await doctor();
+    expect(output).toContain("Diagnostics:");
+    expect(output).toContain(message);
+    expect(output).not.toContain(cleanDoctorMessage);
   });
 
-  it("does not report implicit OpenAI Codex preference as configured runtime", async () => {
-    const sourceConfig = {
-      agents: {
-        defaults: {
-          model: "openai/gpt-5.5",
-        },
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).not.toContain('Configured runtime "codex"');
-    expect(output).toContain("No plugin issues detected.");
-  });
-
-  it("does not report configured Codex runtime when the plugin is enabled", async () => {
-    const sourceConfig = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.5": {
-              agentRuntime: { id: "codex" },
+  it.each([
+    ["codex", "missing", "openclaw plugins install npm:@openclaw/codex"],
+    ["acpx", "blocked", "Set plugins.entries.acpx.enabled=true"],
+    ["codex", "enabled", cleanDoctorMessage],
+    ["codex", "disabled", 'Enable the "codex" plugin'],
+    ["codex", "denied", 'Remove "codex" from plugins.deny'],
+  ] as const)("reports actionable %s runtime guidance when %s", async (id, state, guidance) => {
+    const config: OpenClawConfig =
+      id === "acpx"
+        ? { acp: { backend: id } }
+        : {
+            agents: {
+              defaults: { models: { "openai/gpt-5.5": { agentRuntime: { id: "codex" } } } },
             },
-          },
-        },
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [createPluginRecord({ id: "codex" })],
-      diagnostics: [],
+          };
+    if (state === "blocked") {
+      config.plugins = { entries: { [id]: { enabled: false } } };
+    } else if (state === "denied") {
+      config.plugins = { deny: [id] };
+    }
+    configMock.mockReturnValue(config);
+    mockDoctorReport({
+      plugins:
+        state === "disabled" || state === "enabled"
+          ? [
+              createPluginRecord({
+                id,
+                enabled: state === "enabled",
+                status: state === "enabled" ? "loaded" : "disabled",
+              }),
+            ]
+          : [],
     });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    expect(runtimeLogs).toContain("No plugin issues detected.");
-  });
-
-  it("reports configured Codex runtime when the plugin record is disabled", async () => {
-    const sourceConfig = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.5": {
-              agentRuntime: { id: "codex" },
-            },
-          },
-        },
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [createPluginRecord({ id: "codex", enabled: false, status: "disabled" })],
-      diagnostics: [],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain('Configured runtime "codex" requires the Codex plugin');
-    expect(output).toContain('but "codex" is disabled');
-    expect(output).toContain('Enable the "codex" plugin');
-    expect(output).not.toContain("openclaw plugins install @openclaw/codex");
-    expect(output).not.toContain("No plugin issues detected.");
-  });
-
-  it("reports blocked configured Codex runtime without install advice", async () => {
-    const sourceConfig = {
-      plugins: {
-        deny: ["codex"],
-      },
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.5": {
-              agentRuntime: { id: "codex" },
-            },
-          },
-        },
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain('Configured runtime "codex" requires the Codex plugin');
-    expect(output).toContain('but "codex" is blocked by plugin configuration');
-    expect(output).toContain('Remove "codex" from plugins.deny');
-    expect(output).not.toContain('Run "openclaw doctor --fix" to install');
-    expect(output).not.toContain("openclaw plugins install @openclaw/codex");
-    expect(output).not.toContain("No plugin issues detected.");
-  });
-
-  it("reports disabled configured Codex runtime entry without install advice", async () => {
-    const sourceConfig = {
-      plugins: {
-        entries: {
-          codex: { enabled: false },
-        },
-      },
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-5.5": {
-              agentRuntime: { id: "codex" },
-            },
-          },
-        },
-      },
-    };
-    loadConfig.mockReturnValue(sourceConfig);
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain('Configured runtime "codex" requires the Codex plugin');
-    expect(output).toContain('but "codex" is blocked by plugin configuration');
-    expect(output).toContain("Set plugins.entries.codex.enabled=true");
-    expect(output).not.toContain('Run "openclaw doctor --fix" to install');
-    expect(output).not.toContain("openclaw plugins install @openclaw/codex");
-    expect(output).not.toContain("No plugin issues detected.");
-  });
-
-  it("reports config-selected plugin source shadowing in doctor output", async () => {
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [
-        createPluginRecord({
-          id: "discord",
-          origin: "config",
-          source: "/tmp/openclaw-upstream/extensions/discord/index.ts",
-          status: "error",
-          error: "Cannot find module 'chalk'",
-        }),
-      ],
-      diagnostics: [
-        {
-          level: "warn",
-          pluginId: "discord",
-          source: "/tmp/openclaw/npm/node_modules/@openclaw/discord/index.ts",
-          message:
-            "duplicate plugin id resolved by explicit config-selected plugin; global plugin will be overridden by config plugin (/tmp/openclaw-upstream/extensions/discord/index.ts)",
-        },
-      ],
-    });
-
-    await runPluginsCommand(["plugins", "doctor"]);
-
-    const output = runtimeLogs.join("\n");
-    expect(output).toContain("Plugin source shadowing:");
-    expect(output).toContain(
-      "discord: duplicate plugin id resolved by explicit config-selected plugin",
-    );
-    expect(output).toContain("active: /tmp/openclaw-upstream/extensions/discord/index.ts");
-    expect(output).toContain("shadowed: /tmp/openclaw/npm/node_modules/@openclaw/discord/index.ts");
-    expect(output).toContain("openclaw plugins registry --refresh");
+    const output = await doctor();
+    expect(output).toContain(guidance);
+    if (state === "enabled") {
+      expect(output).not.toContain(`Configured runtime "${id}"`);
+      return;
+    }
+    expect(output).not.toContain(cleanDoctorMessage);
+    if (state === "missing") {
+      expect(output).toContain("openclaw doctor --fix");
+      expect(output).toContain(
+        "No plugin install-tree issues detected; configuration warnings remain.",
+      );
+    } else {
+      expect(output).not.toContain(`openclaw plugins install npm:@openclaw/${id}`);
+      expect(output).not.toContain('Run "openclaw doctor --fix" to install');
+      if (id === "acpx") {
+        expect(output).toContain("disable ACP/acpx in acp config");
+        expect(output).not.toContain('runtime policy to "openclaw"');
+      }
+    }
   });
 
   it("does not report healthy config-selected plugin source shadowing as doctor issue", async () => {
-    buildPluginDiagnosticsReport.mockReturnValue({
-      plugins: [
-        createPluginRecord({
-          id: "discord",
-          origin: "config",
-          source: "/tmp/openclaw-upstream/extensions/discord/index.ts",
-          status: "loaded",
-        }),
-      ],
+    mockDoctorReport({
+      plugins: [createPluginRecord({ id: "discord", origin: "config" })],
       diagnostics: [
         {
-          level: "warn",
+          level: "info",
           pluginId: "discord",
-          source: "/tmp/openclaw/npm/node_modules/@openclaw/discord/index.ts",
-          message:
-            "duplicate plugin id resolved by explicit config-selected plugin; global plugin will be overridden by config plugin (/tmp/openclaw-upstream/extensions/discord/index.ts)",
+          message: "duplicate plugin id resolved by explicit config-selected plugin",
         },
       ],
     });
 
-    await runPluginsCommand(["plugins", "doctor"]);
+    await plugins("doctor");
 
-    expect(runtimeLogs).toContain("No plugin issues detected.");
-  });
-
-  it("reports persisted plugin registry state without refreshing", async () => {
-    inspectPluginRegistry.mockResolvedValue({
-      state: "stale",
-      refreshReasons: ["stale-manifest"],
-      persisted: {
-        plugins: [{ pluginId: "demo", enabled: true }],
-      },
-      current: {
-        plugins: [
-          { pluginId: "demo", enabled: true },
-          { pluginId: "next", enabled: false },
-        ],
-      },
-    });
-
-    await runPluginsCommand(["plugins", "registry"]);
-
-    expect(inspectPluginRegistry).toHaveBeenCalledWith({ config: {} });
-    expect(refreshPluginRegistry).not.toHaveBeenCalled();
-    expect(runtimeLogs.join("\n")).toContain("State:");
-    expect(runtimeLogs.join("\n")).toContain("stale");
-    expect(runtimeLogs.join("\n")).toContain("Refresh reasons:");
-    expect(runtimeLogs.join("\n")).toContain("openclaw plugins registry --refresh");
+    expect(logs).toContain(cleanDoctorMessage);
   });
 
   it("refreshes the persisted plugin registry on request", async () => {
-    refreshPluginRegistry.mockResolvedValue({
+    refreshRegistry.mockResolvedValue({
       plugins: [
         { pluginId: "demo", enabled: true },
         { pluginId: "off", enabled: false },
       ],
     });
 
-    await runPluginsCommand(["plugins", "registry", "--refresh"]);
+    await plugins("registry", "--refresh");
 
-    expect(refreshPluginRegistry).toHaveBeenCalledWith({
-      config: {},
-      reason: "manual",
-    });
-    expect(inspectPluginRegistry).not.toHaveBeenCalled();
-    expect(runtimeLogs.join("\n")).toContain("Plugin registry refreshed: 1/2 enabled");
+    expect(logs.join("\n")).toContain("Plugin registry refreshed: 1/2 enabled");
   });
 
-  it("keeps inspect on the static snapshot by default", async () => {
-    setInstalledPluginIndexInstallRecords({
-      "openclaw-mem0": {
-        source: "clawhub",
-        spec: "clawhub:openclaw-mem0",
-        installPath: "/plugins/openclaw-mem0",
-        version: "2026.5.1",
-        clawhubPackage: "openclaw-mem0",
-        clawhubChannel: "official",
-        artifactKind: "npm-pack",
-        artifactFormat: "tgz",
-        npmIntegrity: "sha512-clawpack",
-        npmShasum: "1".repeat(40),
-        npmTarballName: "openclaw-mem0-2026.5.1.tgz",
-        clawpackSha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        clawpackSpecVersion: 1,
-        clawpackManifestSha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        clawpackSize: 4096,
-      },
-    });
-    buildPluginSnapshotReport.mockReturnValue({
-      plugins: [createPluginRecord({ id: "openclaw-mem0", name: "Mem0" })],
-      diagnostics: [],
-    });
-    buildPluginInspectReport.mockReturnValue({
-      workspaceDir: "/workspace",
-      plugin: createPluginRecord({ id: "openclaw-mem0", name: "Mem0" }),
-      shape: "hook-only",
-      capabilityMode: "plain",
-      capabilityCount: 1,
-      capabilities: [],
-      typedHooks: [{ name: "agent_end" }],
-      customHooks: [],
-      tools: [],
-      commands: [],
-      cliCommands: [],
-      services: [],
-      gatewayDiscoveryServices: [],
-      mcpServers: [],
-      lspServers: [],
-      httpRouteCount: 0,
-      bundleCapabilities: [],
-      diagnostics: [],
-      policy: {
-        allowConversationAccess: true,
-        allowedModels: [],
-        hasAllowedModelsConfig: false,
-      },
-      usesLegacyBeforeAgentStart: false,
-      compatibility: [],
-    });
+  it.each([false, true])(
+    "reports persisted replacement differences after stale refresh (json=%s)",
+    async (json) => {
+      refreshRegistry.mockResolvedValue({ plugins: [] });
+      const differences = mockRegistryInspection("/plugins/demo/old.js", "/plugins/demo/new.js");
+      const command = plugins("registry", "--refresh", ...(json ? ["--json"] : []));
+      if (!json) {
+        await expect(command).rejects.toMatchObject({
+          name: "ExpectedCliError",
+          humanOutput: expect.stringMatching(
+            /demo: record changed; persisted \/plugins\/demo\/old\.js; derived \/plugins\/demo\/new\.js.*openclaw plugins registry --refresh/su,
+          ),
+        });
+        return;
+      }
+      await expect(command).rejects.toThrow();
+      expect(JSON.parse(logs.at(-1) ?? "null")).toMatchObject({
+        ok: false,
+        refreshed: false,
+        state: "stale",
+        refreshReasons: ["source-changed"],
+        differences,
+      });
+    },
+  );
 
-    await runPluginsCommand(["plugins", "inspect", "openclaw-mem0"]);
-
-    expect(buildPluginDiagnosticsReport).not.toHaveBeenCalled();
-    expect(runtimeLogs.join("\n")).toContain("Policy");
-    expect(runtimeLogs.join("\n")).toContain("allowConversationAccess: true");
-    expect(runtimeLogs.join("\n")).toContain("ClawHub package: openclaw-mem0");
-    expect(runtimeLogs.join("\n")).toContain("Artifact kind: npm-pack");
-    expect(runtimeLogs.join("\n")).toContain("Npm integrity: sha512-clawpack");
-    expect(runtimeLogs.join("\n")).toContain(
-      "ClawPack sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  it("preserves differing registry source paths beside the home directory", async () => {
+    const homeDir = path.resolve(path.sep, "tmp", "p-home");
+    const sourceDir = path.resolve(path.sep, "tmp", "p-home-other");
+    const differences = mockRegistryInspection(
+      path.join(sourceDir, "old.js"),
+      path.join(sourceDir, "new.js"),
+      "source-probe",
+      "source",
     );
-    expect(runtimeLogs.join("\n")).toContain("ClawPack spec: 1");
-    expect(runtimeLogs.join("\n")).toContain("ClawPack size: 4096 bytes");
-  });
 
-  it("runtime-inspects without repairing deps", async () => {
-    buildPluginSnapshotReport.mockReturnValue({
-      plugins: [createPluginRecord({ id: "openclaw-mem0", name: "Mem0" })],
-      diagnostics: [],
-    });
-    buildPluginInspectReport.mockReturnValue({
-      workspaceDir: "/workspace",
-      plugin: createPluginRecord({ id: "openclaw-mem0", name: "Mem0" }),
-      shape: "hook-only",
-      capabilityMode: "plain",
-      capabilityCount: 1,
-      capabilities: [],
-      typedHooks: [],
-      customHooks: [],
-      tools: [],
-      commands: [],
-      cliCommands: [],
-      services: [],
-      gatewayDiscoveryServices: [],
-      mcpServers: [],
-      lspServers: [],
-      httpRouteCount: 0,
-      bundleCapabilities: [],
-      diagnostics: [],
-      policy: {
-        allowedModels: [],
-        hasAllowedModelsConfig: false,
-      },
-      usesLegacyBeforeAgentStart: false,
-      compatibility: [],
-    });
-
-    await runPluginsCommand(["plugins", "inspect", "openclaw-mem0", "--runtime"]);
-
-    expect(buildPluginDiagnosticsReport).toHaveBeenCalledWith({
-      config: {},
-      onlyPluginIds: ["openclaw-mem0"],
+    await withEnvAsync({ OPENCLAW_HOME: homeDir }, async () => {
+      await plugins("registry");
+      expect(logs.join("\n")).toContain(
+        `persisted ${path.join(sourceDir, "old.js")}; derived ${path.join(sourceDir, "new.js")}`,
+      );
+      logs.length = 0;
+      await plugins("registry", "--json");
+      expect(JSON.parse(logs[0] ?? "null")).toMatchObject({ differences });
     });
   });
 
-  it("does not runtime-load plugins when inspect target is missing", async () => {
-    buildPluginSnapshotReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
+  it("serializes registry rebuilds with other plugin lifecycle mutations", async ({ signal }) => {
+    const firstEntered = createDeferredCore();
+    const releaseFirst = createDeferredCore();
+    const secondStarted = createDeferredCore();
+    const entries: number[] = [];
+    refreshRegistry.mockImplementation(async () => {
+      const entry = entries.length + 1;
+      entries.push(entry);
+      if (entry === 1) {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+      }
+      return { plugins: [] };
     });
 
-    await expect(runPluginsCommand(["plugins", "inspect", "missing-plugin"])).rejects.toThrow(
-      "__exit__:1",
-    );
-
-    expect(buildPluginSnapshotReport).toHaveBeenCalledWith({ config: {} });
-    expect(buildPluginDiagnosticsReport).not.toHaveBeenCalled();
-    expect(runtimeErrors.at(-1)).toContain("Plugin not found: missing-plugin");
-  });
-
-  it("explains a policy-hidden built-in Skill Workshop at the legacy inspect surface", async () => {
-    const config: OpenClawConfig = {
-      tools: { profile: "messaging" },
-    };
-    loadConfig.mockReturnValue(config);
-    workshopMocks.detectToolPolicyDiagnostic.mockReturnValue({
-      agentId: "main",
-      source: "tools.profile",
-      detail: 'tools.profile: "messaging" does not include "skill_workshop".',
-      fix: 'Add tools.alsoAllow: ["skill_workshop"].',
-      message:
-        'Skill Workshop is active, but "skill_workshop" is hidden for agent "main": tools.profile: "messaging" does not include "skill_workshop". Add tools.alsoAllow: ["skill_workshop"].',
-    });
-    buildPluginSnapshotReport.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
-
-    await expect(runPluginsCommand(["plugins", "inspect", "skill-workshop"])).rejects.toThrow(
-      "__exit__:1",
-    );
-
-    expect(runtimeErrors.at(-1)).toContain(
-      "Skill Workshop is built into OpenClaw, not a plugin; configure it under skills.workshop.",
-    );
-    expect(workshopMocks.detectToolPolicyDiagnostic).toHaveBeenCalledWith({
-      config,
-      workshopEnabled: true,
-    });
-    expect(runtimeErrors.at(-1)).toContain(
-      'tools.profile: "messaging" does not include "skill_workshop".',
-    );
-    expect(runtimeErrors.at(-1)).toContain('Add tools.alsoAllow: ["skill_workshop"].');
+    const first = plugins("registry", "--refresh", "--json");
+    const commands = [first];
+    try {
+      await withinTest(
+        awaitGateBeforeSettlement(firstEntered.promise, first, "First refresh did not enter"),
+        signal,
+      );
+      const acquire = lifecycleLease.withPluginLifecycleLease;
+      using admission = vi.spyOn(lifecycleLease, "withPluginLifecycleLease");
+      admission.mockImplementation((options, run) => {
+        const pending = acquire(options, run);
+        secondStarted.resolve();
+        return pending;
+      });
+      const second = plugins("registry", "--refresh", "--json");
+      commands.push(second);
+      await withinTest(
+        awaitGateBeforeSettlement(
+          secondStarted.promise,
+          second,
+          "Second refresh skipped its lease",
+        ),
+        signal,
+      );
+      expect(lifecycleLease.hasPluginLifecycleLeaseDemand()).toBe(true);
+      expect(entries).toEqual([1]);
+    } finally {
+      releaseFirst.resolve();
+      await Promise.all(commands);
+    }
+    expect(entries).toEqual([1, 2]);
   });
 });

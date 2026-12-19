@@ -1,48 +1,86 @@
-// Session path helpers keep stores and transcripts inside agent-owned session directories.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { safeRealpathSync } from "../../infra/boundary-path.js";
 import { expandHomePrefix, resolveRequiredHomeDir } from "../../infra/home-dir.js";
-import { DEFAULT_AGENT_ID, normalizeAgentId } from "../../routing/session-key.js";
-import { resolveStateDir } from "../paths.js";
+import {
+  isIncognitoSessionKey,
+  normalizeAgentId,
+  resolveAgentIdFromSessionKey,
+} from "../../routing/session-key.js";
+import {
+  resolveExplicitIncognitoAgentSqliteTarget,
+  resolveIncognitoOpenClawAgentSqlitePath,
+} from "../../state/openclaw-agent-db.paths.js";
+import { resolveStateDir } from "../state-dir.js";
 import { isCompactionCheckpointTranscriptFileName } from "./artifacts.js";
+import { MULTI_STORE_PATH_SENTINEL } from "./session-sqlite-target-paths.js";
 
-function resolveAgentSessionsDir(
-  agentId?: string,
-  env: NodeJS.ProcessEnv = process.env,
-  homedir: () => string = () => resolveRequiredHomeDir(env, os.homedir),
-): string {
-  const root = resolveStateDir(env, homedir);
-  const id = normalizeAgentId(agentId ?? DEFAULT_AGENT_ID);
-  return path.join(root, "agents", id, "sessions");
-}
+export { resolveConcreteSessionStorePath } from "./session-sqlite-target-paths.js";
 
-export function resolveSessionTranscriptsDir(
-  env: NodeJS.ProcessEnv = process.env,
-  homedir: () => string = () => resolveRequiredHomeDir(env, os.homedir),
-): string {
-  return resolveAgentSessionsDir(DEFAULT_AGENT_ID, env, homedir);
+export type SessionStorePathScope = {
+  agentId?: string;
+  env?: NodeJS.ProcessEnv;
+  sessionKey?: string;
+  storePath?: string;
+};
+
+export function resolveExplicitSessionStorePathForScope(
+  scope: SessionStorePathScope,
+): string | undefined {
+  const explicit = resolveExplicitIncognitoAgentSqliteTarget(scope.storePath, {
+    agentId: isIncognitoSessionKey(scope.sessionKey)
+      ? resolveAgentIdFromSessionKey(scope.sessionKey)
+      : scope.agentId,
+    env: scope.env,
+  });
+  if (explicit) {
+    return explicit.path;
+  }
+  if (isIncognitoSessionKey(scope.sessionKey)) {
+    return resolveIncognitoOpenClawAgentSqlitePath({
+      agentId: resolveAgentIdFromSessionKey(scope.sessionKey),
+      env: scope.env,
+    });
+  }
+  return scope.storePath || undefined;
 }
 
 export function resolveSessionTranscriptsDirForAgent(
-  agentId?: string,
+  agentId: string,
   env: NodeJS.ProcessEnv = process.env,
   homedir: () => string = () => resolveRequiredHomeDir(env, os.homedir),
 ): string {
-  return resolveAgentSessionsDir(agentId, env, homedir);
+  if (!agentId?.trim()) {
+    throw new Error("Session storage path requires an explicit agent id.");
+  }
+  const root = resolveStateDir(env, homedir);
+  const id = normalizeAgentId(agentId);
+  return path.join(root, "agents", id, "sessions");
 }
 
-export function resolveDefaultSessionStorePath(agentId?: string): string {
-  return path.join(resolveAgentSessionsDir(agentId), "sessions.json");
+export function resolveDefaultSessionStorePath(agentId: string): string {
+  return `${resolveSessionTranscriptsDirForAgent(agentId)}${path.sep}sessions.json`;
 }
 
-export type SessionFilePathOptions = {
+export function resolveSessionArtifactDirectory(storePath: string): string {
+  const storeDir = path.dirname(storePath);
+  return path.basename(storeDir) === "agent"
+    ? path.join(path.dirname(storeDir), "sessions")
+    : storeDir;
+}
+
+export function resolveSessionColdArchiveDirectory(storePath: string): string {
+  return path.join(resolveSessionArtifactDirectory(storePath), "cold");
+}
+
+type SessionFilePathOptions = {
   agentId?: string;
   sessionsDir?: string;
 };
 
-const MULTI_STORE_PATH_SENTINEL = "(multiple)";
+const SQLITE_TRANSCRIPT_TARGET_PREFIX = "sqlite:";
 
 export function resolveSessionFilePathOptions(params: {
   agentId?: string;
@@ -60,12 +98,14 @@ export function resolveSessionFilePathOptions(params: {
   return undefined;
 }
 
-export const SAFE_SESSION_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const SAFE_SESSION_ID_RE = /^[\p{L}\p{N}][\p{L}\p{N}\p{M}._-]{0,127}$/u;
 
 export function validateSessionId(sessionId: string): string {
   const trimmed = sessionId.trim();
   if (
+    trimmed !== trimmed.normalize("NFC") ||
     !SAFE_SESSION_ID_RE.test(trimmed) ||
+    Buffer.byteLength(`${trimmed}.jsonl`, "utf8") > 255 ||
     isCompactionCheckpointTranscriptFileName(`${trimmed}.jsonl`)
   ) {
     throw new Error(`Invalid session ID: ${sessionId}`);
@@ -78,41 +118,69 @@ function resolveSessionsDir(opts?: SessionFilePathOptions): string {
   if (sessionsDir) {
     return path.resolve(sessionsDir);
   }
-  return resolveAgentSessionsDir(opts?.agentId);
+  return resolveSessionTranscriptsDirForAgent(opts?.agentId ?? "");
 }
 
-function resolvePathFromAgentSessionsDir(
+type SessionPathProbe = { kind: "realpath" | "existing"; path: string };
+type SessionPathResolution<T> = Generator<SessionPathProbe, T, string | undefined>;
+
+function resolveSessionPathSync<T>(steps: SessionPathResolution<T>): T {
+  let step = steps.next();
+  while (!step.done) {
+    const probe = step.value;
+    step = steps.next(
+      probe.kind === "realpath"
+        ? (safeRealpathSync(probe.path) ?? undefined)
+        : fs.existsSync(probe.path)
+          ? probe.path
+          : undefined,
+    );
+  }
+  return step.value;
+}
+
+function* resolvePathFromAgentSessionsDir(
   agentSessionsDir: string,
   candidateAbsPath: string,
-): string | undefined {
+): SessionPathResolution<string | undefined> {
   const agentBase =
-    safeRealpathSync(path.resolve(agentSessionsDir)) ?? path.resolve(agentSessionsDir);
-  const realCandidate = safeRealpathSync(candidateAbsPath) ?? candidateAbsPath;
-  const relative = path.relative(agentBase, realCandidate);
-  // Realpath both sides when possible so symlinked session dirs still enforce containment.
+    (yield { kind: "realpath", path: path.resolve(agentSessionsDir) }) ??
+    path.resolve(agentSessionsDir);
+  const relative = path.relative(agentBase, candidateAbsPath);
   if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
-    return undefined;
+    return yield* resolveRerootedSessionPath(agentBase, candidateAbsPath);
   }
   return path.resolve(agentBase, relative);
+}
+
+function* resolveRerootedSessionPath(
+  agentSessionsDir: string,
+  candidateAbsPath: string,
+): SessionPathResolution<string | undefined> {
+  const parsed = resolveAgentSessionsPathParts(candidateAbsPath);
+  if (!parsed) {
+    return undefined;
+  }
+  const relativeSegments = parsed.parts.slice(parsed.sessionsIndex + 1);
+  if (relativeSegments.length === 0) {
+    return undefined;
+  }
+  const rerooted = path.resolve(agentSessionsDir, ...relativeSegments);
+  const contained = path.relative(agentSessionsDir, rerooted);
+  if (!contained || contained.startsWith("..") || path.isAbsolute(contained)) {
+    return undefined;
+  }
+  return yield { kind: "existing", path: rerooted };
 }
 
 function resolveSiblingAgentSessionsDir(
   baseSessionsDir: string,
   agentId: string,
 ): string | undefined {
-  // Multi-agent stores share a common .../agents/<id>/sessions shape; sibling resolution keeps
-  // persisted absolute files portable across active agent stores.
-  const resolvedBase = path.resolve(baseSessionsDir);
-  if (path.basename(resolvedBase) !== "sessions") {
-    return undefined;
-  }
-  const baseAgentDir = path.dirname(resolvedBase);
-  const baseAgentsDir = path.dirname(baseAgentDir);
-  if (path.basename(baseAgentsDir) !== "agents") {
-    return undefined;
-  }
-  const rootDir = path.dirname(baseAgentsDir);
-  return path.join(rootDir, "agents", normalizeAgentId(agentId), "sessions");
+  const agentsDir = resolveAgentsDirFromSessionStorePath(
+    path.join(baseSessionsDir, "sessions.json"),
+  );
+  return agentsDir ? path.join(agentsDir, normalizeAgentId(agentId), "sessions") : undefined;
 }
 
 function resolveAgentSessionsPathParts(
@@ -158,7 +226,6 @@ function resolveStructuralSessionFallbackPath(
     return undefined;
   }
   const relativeSegments = parts.slice(sessionsIndex + 1);
-  // Session transcripts are stored as direct files in "sessions/".
   if (relativeSegments.length !== 1) {
     return undefined;
   }
@@ -169,63 +236,57 @@ function resolveStructuralSessionFallbackPath(
   return path.normalize(path.resolve(candidateAbsPath));
 }
 
-function safeRealpathSync(filePath: string): string | undefined {
-  try {
-    return fs.realpathSync(filePath);
-  } catch {
-    return undefined;
-  }
-}
-
-function resolvePathWithinSessionsDir(
+function* resolvePathWithinSessionsDir(
   sessionsDir: string,
   candidate: string,
   opts?: { agentId?: string },
-): string {
+): SessionPathResolution<string> {
   const trimmed = candidate.trim();
   if (!trimmed) {
     throw new Error("Session file path must not be empty");
   }
   const resolvedBase = path.resolve(sessionsDir);
-  const realBase = safeRealpathSync(resolvedBase) ?? resolvedBase;
-  // Normalize absolute paths that are within the sessions directory.
-  // Older versions stored absolute sessionFile paths in sessions.json;
-  // convert them to relative so the containment check passes.
-  const realTrimmed = path.isAbsolute(trimmed) ? (safeRealpathSync(trimmed) ?? trimmed) : trimmed;
+  const realBase = (yield { kind: "realpath", path: resolvedBase }) ?? resolvedBase;
+  const realTrimmed = path.isAbsolute(trimmed)
+    ? ((yield { kind: "realpath", path: trimmed }) ?? trimmed)
+    : trimmed;
   const normalized = path.isAbsolute(realTrimmed)
     ? path.relative(realBase, realTrimmed)
     : realTrimmed;
   if (normalized.startsWith("..") && path.isAbsolute(realTrimmed)) {
-    const tryAgentFallback = (agentId: string): string | undefined => {
+    const tryAgentFallback = function* (
+      agentId: string,
+    ): SessionPathResolution<string | undefined> {
       const normalizedAgentId = normalizeAgentId(agentId);
       const siblingSessionsDir = resolveSiblingAgentSessionsDir(realBase, normalizedAgentId);
       if (siblingSessionsDir) {
-        const siblingResolved = resolvePathFromAgentSessionsDir(siblingSessionsDir, realTrimmed);
+        const siblingResolved = yield* resolvePathFromAgentSessionsDir(
+          siblingSessionsDir,
+          realTrimmed,
+        );
         if (siblingResolved) {
           return siblingResolved;
         }
       }
-      return resolvePathFromAgentSessionsDir(
-        resolveAgentSessionsDir(normalizedAgentId),
+      return yield* resolvePathFromAgentSessionsDir(
+        resolveSessionTranscriptsDirForAgent(normalizedAgentId),
         realTrimmed,
       );
     };
 
     const explicitAgentId = opts?.agentId?.trim();
     if (explicitAgentId) {
-      const resolvedFromAgent = tryAgentFallback(explicitAgentId);
+      const resolvedFromAgent = yield* tryAgentFallback(explicitAgentId);
       if (resolvedFromAgent) {
         return resolvedFromAgent;
       }
     }
     const extractedAgentId = extractAgentIdFromAbsoluteSessionPath(realTrimmed);
     if (extractedAgentId) {
-      const resolvedFromPath = tryAgentFallback(extractedAgentId);
+      const resolvedFromPath = yield* tryAgentFallback(extractedAgentId);
       if (resolvedFromPath) {
         return resolvedFromPath;
       }
-      // Cross-root compatibility for older absolute paths:
-      // keep only canonical .../agents/<agentId>/sessions/<file> shapes.
       const structuralFallback = resolveStructuralSessionFallbackPath(
         realTrimmed,
         extractedAgentId,
@@ -241,93 +302,77 @@ function resolvePathWithinSessionsDir(
   return path.resolve(realBase, normalized);
 }
 
-export function resolveSessionTranscriptPathInDir(
+export function* resolveSessionFilePathCoreSteps(
   sessionId: string,
-  sessionsDir: string,
-  topicId?: string | number,
-): string {
-  const safeSessionId = validateSessionId(sessionId);
-  const safeTopicId =
-    typeof topicId === "string"
-      ? encodeURIComponent(topicId)
-      : typeof topicId === "number"
-        ? String(topicId)
-        : undefined;
-  const fileName =
-    safeTopicId !== undefined
-      ? `${safeSessionId}-topic-${safeTopicId}.jsonl`
-      : `${safeSessionId}.jsonl`;
-  return resolvePathWithinSessionsDir(sessionsDir, fileName);
-}
-
-export function resolveSessionTranscriptPath(
-  sessionId: string,
-  agentId?: string,
-  topicId?: string | number,
-): string {
-  return resolveSessionTranscriptPathInDir(sessionId, resolveAgentSessionsDir(agentId), topicId);
-}
-
-export function resolveExplicitSessionFilePath(
-  sessionFile: string,
+  entry?: object,
   opts?: SessionFilePathOptions,
-): string {
-  return resolvePathWithinSessionsDir(resolveSessionsDir(opts), sessionFile, {
-    agentId: opts?.agentId,
-  });
-}
-
-export function resolveSessionFilePath(
-  sessionId: string,
-  entry?: { sessionFile?: string },
-  opts?: SessionFilePathOptions,
-): string {
+): SessionPathResolution<string> {
   const sessionsDir = resolveSessionsDir(opts);
-  const candidate = entry?.sessionFile?.trim();
+  const candidate =
+    entry && "sessionFile" in entry && typeof entry.sessionFile === "string"
+      ? entry.sessionFile.trim()
+      : undefined;
   if (candidate) {
-    try {
-      return resolvePathWithinSessionsDir(sessionsDir, candidate, { agentId: opts?.agentId });
-    } catch {
-      // Keep handlers alive when persisted metadata is stale/corrupt.
+    if (candidate.startsWith(SQLITE_TRANSCRIPT_TARGET_PREFIX)) {
+      return candidate;
     }
+    try {
+      return yield* resolvePathWithinSessionsDir(sessionsDir, candidate, {
+        agentId: opts?.agentId,
+      });
+    } catch {}
   }
-  return resolveSessionTranscriptPathInDir(sessionId, sessionsDir);
+  return yield* resolvePathWithinSessionsDir(sessionsDir, `${validateSessionId(sessionId)}.jsonl`);
 }
 
-export function resolveStorePath(
+export function resolveSessionFilePathCore(
+  sessionId: string,
+  entry?: object,
+  opts?: SessionFilePathOptions,
+): string {
+  return resolveSessionPathSync(resolveSessionFilePathCoreSteps(sessionId, entry, opts));
+}
+
+export class SessionStoreAgentIdRequiredError extends Error {
+  constructor() {
+    super("Session store path requires an explicit agent id.");
+    this.name = "SessionStoreAgentIdRequiredError";
+  }
+}
+
+export function expandSessionStoreAgentId(store: string, agentId?: string): string {
+  if (!store.includes("{agentId}")) {
+    return store;
+  }
+  if (!agentId?.trim()) {
+    throw new SessionStoreAgentIdRequiredError();
+  }
+  return store.replaceAll("{agentId}", normalizeAgentId(agentId));
+}
+
+export function resolveSessionStorePathCore(
   store?: string,
   opts?: { agentId?: string; env?: NodeJS.ProcessEnv },
 ) {
-  const agentId = normalizeAgentId(opts?.agentId ?? DEFAULT_AGENT_ID);
   const env = opts?.env ?? process.env;
   const homedir = () => resolveRequiredHomeDir(env, os.homedir);
   if (!store) {
-    return path.join(resolveAgentSessionsDir(agentId, env, homedir), "sessions.json");
-  }
-  if (store.includes("{agentId}")) {
-    // Template expansion is the only supported way to share one config path across agent stores.
-    const expanded = store.replaceAll("{agentId}", agentId);
-    if (expanded.startsWith("~")) {
-      return path.resolve(
-        expandHomePrefix(expanded, {
-          home: resolveRequiredHomeDir(env, homedir),
-          env,
-          homedir,
-        }),
-      );
+    if (!opts?.agentId?.trim()) {
+      throw new SessionStoreAgentIdRequiredError();
     }
-    return path.resolve(expanded);
+    return `${resolveSessionTranscriptsDirForAgent(opts.agentId, env, homedir)}${path.sep}sessions.json`;
   }
-  if (store.startsWith("~")) {
-    return path.resolve(
-      expandHomePrefix(store, {
-        home: resolveRequiredHomeDir(env, homedir),
-        env,
-        homedir,
-      }),
-    );
+  let expandedStore = expandSessionStoreAgentId(store, opts?.agentId);
+  if (expandedStore.startsWith("~")) {
+    expandedStore = expandHomePrefix(expandedStore, {
+      home: resolveRequiredHomeDir(env, homedir),
+      env,
+      homedir,
+    });
   }
-  return path.resolve(store);
+  return path.isAbsolute(expandedStore)
+    ? path.resolve(expandedStore)
+    : path.resolve(resolveStateDir(env, homedir), expandedStore);
 }
 
 export function resolveAgentsDirFromSessionStorePath(storePath: string): string | undefined {

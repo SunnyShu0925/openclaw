@@ -5,10 +5,10 @@ scenario:
   surface: image-generation
   coverage:
     primary:
-      - media.image-generation
-      - media.image-generation-delivery
+      - media.generated-image-persistence-and-delivery
+      - media.image-tool-image-generation
     secondary:
-      - channels.qa-channel
+      - channels.qa-channel-outbound
   objective: Verify a generated image is saved as media, reattached on the next turn, and described correctly through the vision path.
   successCriteria:
     - image_generate produces a saved MEDIA artifact.
@@ -16,16 +16,16 @@ scenario:
     - The follow-up vision answer describes the generated scene rather than a generic attachment placeholder.
   docsRefs:
     - docs/tools/image-generation.md
-    - docs/help/testing.md
+    - contributing/help/testing.md
   codeRefs:
     - src/agents/tools/image-generate-tool.ts
     - src/gateway/chat-attachments.ts
-    - extensions/qa-lab/src/mock-openai-server.ts
+    - extensions/qa-lab/src/providers/mock-openai/server.ts
   execution:
     kind: flow
     summary: Verify a generated image is saved as media, reattached on the next turn, and described correctly through the vision path.
+    channel: qa-channel
     config:
-      requiredChannelDriver: qa-channel
       generatePrompt: "Image generation check: generate a QA lighthouse image and summarize it in one short sentence."
       generatePromptSnippet: "Image generation check"
       inspectPrompt: "Roundtrip image inspection check: describe the generated lighthouse attachment in one short sentence."
@@ -70,7 +70,11 @@ flow:
           saveAs: imageBuffer
           args:
             - ref: mediaPath
+        - set: inspectionStartIndex
+          value:
+            expr: "state.getSnapshot().messages.filter((candidate) => candidate.direction === 'outbound').length"
         - call: runAgentPrompt
+          saveAs: inspectionTurn
           args:
             - ref: env
             - sessionKey: agent:qa:image-roundtrip
@@ -84,12 +88,23 @@ flow:
                     expr: imageBuffer.toString('base64')
               timeoutMs:
                 expr: liveTurnTimeoutMs(env, 45000)
-        - call: waitForCondition
+        - assert:
+            expr: "inspectionTurn.waited.terminalReply?.disposition === 'visible'"
+            message: image inspection returned no visible answer
+        - call: waitForOutboundMessage
           saveAs: outbound
           args:
+            - ref: state
             - lambda:
-                expr: "state.getSnapshot().messages.filter((candidate) => candidate.direction === 'outbound' && candidate.conversation.id === 'qa-operator' && normalizeLowercaseStringOrEmpty(candidate.text).includes(normalizeLowercaseStringOrEmpty(config.expectedNeedle))).at(-1)"
+                params: [candidate]
+                expr: "candidate.conversation.id === 'qa-operator' && candidate.text.trim() === inspectionTurn.waited.terminalReply.text.trim()"
             - expr: liveTurnTimeoutMs(env, 45000)
+            - sinceIndex:
+                ref: inspectionStartIndex
+        - assert:
+            expr: "normalizeLowercaseStringOrEmpty(outbound.text).includes(normalizeLowercaseStringOrEmpty(config.expectedNeedle))"
+            message:
+              expr: "`expected image inspection answer to describe the generated scene, got: ${outbound.text}`"
         - assert:
             expr: "!env.mock || Boolean((await fetchJson(`${env.mock.baseUrl}/debug/requests`)).find((request) => request.plannedToolName === 'image_generate' && String(request.prompt ?? '').includes(config.generatePromptSnippet)))"
             message: expected image_generate call before roundtrip inspection

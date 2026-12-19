@@ -1,4 +1,3 @@
-// Discord plugin module implements retry behavior.
 import {
   collectErrorGraphCandidates,
   extractErrorCode,
@@ -7,11 +6,15 @@ import {
 } from "openclaw/plugin-sdk/error-runtime";
 import { parseStrictNonNegativeInteger } from "openclaw/plugin-sdk/number-runtime";
 import {
-  createRateLimitRetryRunner,
+  classifyTransientNetworkErrorCode,
+  createChannelApiRetryRunner,
+  resolveRetryConfig,
+  retryAsync,
   type RetryConfig,
-  type RetryRunner,
 } from "openclaw/plugin-sdk/retry-runtime";
+import { sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
 import { RateLimitError } from "./internal/discord.js";
+import { parseDiscordRetryAfterBodySeconds } from "./retry-after.js";
 
 const DISCORD_RETRY_DEFAULTS = {
   attempts: 3,
@@ -19,23 +22,23 @@ const DISCORD_RETRY_DEFAULTS = {
   maxDelayMs: 30_000,
   jitter: 0.1,
 } satisfies RetryConfig;
+const DISCORD_GATEWAY_RECONNECT_EXTRA_ATTEMPTS = 2;
 
-const DISCORD_RETRYABLE_STATUS_CODES = new Set([408, 429]);
-const DISCORD_RETRYABLE_ERROR_CODES = new Set([
-  "EAI_AGAIN",
-  "ECONNREFUSED",
-  "ECONNRESET",
-  "ENETUNREACH",
-  "ENOTFOUND",
-  "EPIPE",
-  "ETIMEDOUT",
-  "UND_ERR_BODY_TIMEOUT",
-  "UND_ERR_CONNECT_TIMEOUT",
-  "UND_ERR_HEADERS_TIMEOUT",
-  "UND_ERR_SOCKET",
-]);
 const DISCORD_TRANSIENT_MESSAGE_RE =
   /\b(?:bad gateway|fetch failed|network error|networkerror|service unavailable|socket hang up|temporarily unavailable|timed out|timeout)\b|connection (?:closed|reset|refused)/i;
+const ambiguousDiscordMessageCreates = new WeakSet<object>();
+type DiscordRetrySafety = "idempotent" | "nonce-protected-create" | "non-idempotent-create";
+type DiscordDeliveryFailure = "rejected" | "pre-connect" | "ambiguous" | "unknown";
+
+export type DiscordRetryRunner = <T>(
+  fn: () => Promise<T>,
+  label?: string,
+  options?: { safety?: DiscordRetrySafety; allowDmOpenThrottleRetry?: boolean },
+) => Promise<T>;
+
+function collectDiscordErrorCandidates(error: unknown) {
+  return collectErrorGraphCandidates(error, (current) => [current.cause, current.error]);
+}
 
 function readDiscordErrorStatus(err: unknown): number | undefined {
   if (!err || typeof err !== "object") {
@@ -50,45 +53,194 @@ function readDiscordErrorStatus(err: unknown): number | undefined {
   return parseStrictNonNegativeInteger(raw);
 }
 
-export function isRetryableDiscordTransientError(err: unknown): boolean {
-  if (err instanceof RateLimitError) {
-    return true;
-  }
-  for (const candidate of collectErrorGraphCandidates(err, (current) => [
-    current.cause,
-    current.error,
-  ])) {
+export function classifyDiscordDeliveryFailure(error: unknown): DiscordDeliveryFailure {
+  const candidates = collectDiscordErrorCandidates(error);
+
+  for (const candidate of candidates) {
     const status = readDiscordErrorStatus(candidate);
-    if (status !== undefined && (DISCORD_RETRYABLE_STATUS_CODES.has(status) || status >= 500)) {
-      return true;
-    }
-    const code = extractErrorCode(candidate);
-    if (code && DISCORD_RETRYABLE_ERROR_CODES.has(code.toUpperCase())) {
-      return true;
-    }
-    if (readErrorName(candidate) === "AbortError") {
-      return true;
-    }
-    if (
-      (candidate instanceof Error || (candidate !== null && typeof candidate === "object")) &&
-      DISCORD_TRANSIENT_MESSAGE_RE.test(formatErrorMessage(candidate))
-    ) {
-      return true;
+    if (status !== undefined) {
+      if (status === 408 || status >= 500) {
+        return "ambiguous";
+      }
+      if (status >= 400) {
+        return "rejected";
+      }
     }
   }
-  return false;
+
+  if (
+    candidates.some(
+      (candidate) =>
+        readErrorName(candidate) === "AbortError" ||
+        classifyTransientNetworkErrorCode(extractErrorCode(candidate)) === "ambiguous",
+    )
+  ) {
+    return "ambiguous";
+  }
+  if (
+    candidates.some(
+      (candidate) =>
+        classifyTransientNetworkErrorCode(extractErrorCode(candidate)) === "pre-connect",
+    )
+  ) {
+    return "pre-connect";
+  }
+  return candidates.some(
+    (candidate) =>
+      (candidate instanceof Error || (candidate !== null && typeof candidate === "object")) &&
+      DISCORD_TRANSIENT_MESSAGE_RE.test(formatErrorMessage(candidate)),
+  )
+    ? "ambiguous"
+    : "unknown";
+}
+
+export function recordDiscordMessageCreateAmbiguity(error: unknown): void {
+  if (error !== null && typeof error === "object") {
+    ambiguousDiscordMessageCreates.add(error);
+  }
+}
+
+export function hasDiscordMessageCreateAmbiguity(error: unknown): boolean {
+  return collectDiscordErrorCandidates(error).some(
+    (candidate) =>
+      candidate !== null &&
+      typeof candidate === "object" &&
+      ambiguousDiscordMessageCreates.has(candidate),
+  );
+}
+
+export function canFallbackDiscordWebhookSend(error: unknown): boolean {
+  if (hasDiscordMessageCreateAmbiguity(error)) {
+    return false;
+  }
+  const failure = classifyDiscordDeliveryFailure(error);
+  return failure === "rejected" || failure === "pre-connect";
+}
+
+const DISCORD_DM_OPEN_THROTTLE_CODE = 40003;
+
+function readDiscordErrorCode(err: unknown): number | undefined {
+  if (!err || typeof err !== "object" || !("discordCode" in err)) {
+    return undefined;
+  }
+  return parseStrictNonNegativeInteger(err.discordCode);
+}
+
+function hasDiscordDmOpenThrottleRejection(error: unknown): boolean {
+  return collectDiscordErrorCandidates(error).some(
+    (candidate) => readDiscordErrorCode(candidate) === DISCORD_DM_OPEN_THROTTLE_CODE,
+  );
+}
+
+function hasDiscordRateLimitRejection(error: unknown): boolean {
+  return (
+    error instanceof RateLimitError ||
+    collectDiscordErrorCandidates(error).some(
+      (candidate) => readDiscordErrorStatus(candidate) === 429,
+    )
+  );
+}
+
+function isRetryableDiscordError(
+  error: unknown,
+  safety: DiscordRetrySafety = "idempotent",
+  allowDmOpenThrottleRetry = false,
+): boolean {
+  const failure = classifyDiscordDeliveryFailure(error);
+  return (
+    failure === "pre-connect" ||
+    (allowDmOpenThrottleRetry && hasDiscordDmOpenThrottleRejection(error)) ||
+    (safety === "non-idempotent-create"
+      ? failure === "rejected" && hasDiscordRateLimitRejection(error)
+      : failure === "ambiguous" || hasDiscordRateLimitRejection(error))
+  );
 }
 
 export function createDiscordRetryRunner(params: {
   retry?: RetryConfig;
-  configRetry?: RetryConfig;
   verbose?: boolean;
-}): RetryRunner {
-  return createRateLimitRetryRunner({
-    ...params,
-    defaults: DISCORD_RETRY_DEFAULTS,
-    logLabel: "discord",
-    shouldRetry: isRetryableDiscordTransientError,
-    retryAfterMs: (err) => (err instanceof RateLimitError ? err.retryAfter * 1000 : undefined),
-  });
+  isGatewayDisconnected?: () => boolean;
+  signal?: AbortSignal;
+}): DiscordRetryRunner {
+  const retryConfig = resolveRetryConfig(DISCORD_RETRY_DEFAULTS, params.retry);
+  const attempts =
+    retryConfig.attempts > 1
+      ? retryConfig.attempts + DISCORD_GATEWAY_RECONNECT_EXTRA_ATTEMPTS
+      : retryConfig.attempts;
+
+  return <T>(
+    fn: () => Promise<T>,
+    label?: string,
+    options?: { safety?: DiscordRetrySafety; allowDmOpenThrottleRetry?: boolean },
+  ) => {
+    const safety = options?.safety ?? "idempotent";
+    const allowDmOpenThrottleRetry = options?.allowDmOpenThrottleRetry === true;
+    let observedGatewayDisconnect = false;
+    const runRequest = async () => {
+      if (params.signal?.aborted) {
+        throw params.signal.reason instanceof Error
+          ? params.signal.reason
+          : new Error("Discord request aborted");
+      }
+      observedGatewayDisconnect ||= params.isGatewayDisconnected?.() === true;
+      try {
+        return await fn();
+      } catch (err) {
+        observedGatewayDisconnect ||= params.isGatewayDisconnected?.() === true;
+        throw err;
+      }
+    };
+    const shouldRetry = (err: unknown, attempt: number) =>
+      isRetryableDiscordError(err, safety, allowDmOpenThrottleRetry) &&
+      (attempt < retryConfig.attempts ||
+        (observedGatewayDisconnect &&
+          !(err instanceof RateLimitError) &&
+          !collectDiscordErrorCandidates(err).some(
+            (candidate) => readDiscordErrorStatus(candidate) !== undefined,
+          )));
+    const retryAfterMs = (err: unknown) => {
+      if (err instanceof RateLimitError) {
+        return err.retryAfter * 1000;
+      }
+      if (!allowDmOpenThrottleRetry || !hasDiscordDmOpenThrottleRejection(err)) {
+        return undefined;
+      }
+      for (const candidate of collectDiscordErrorCandidates(err)) {
+        const seconds = parseDiscordRetryAfterBodySeconds(
+          candidate && typeof candidate === "object" && "retryAfterSeconds" in candidate
+            ? candidate.retryAfterSeconds
+            : undefined,
+        );
+        if (seconds !== undefined) {
+          return seconds * 1000;
+        }
+      }
+      return undefined;
+    };
+    const signal = params.signal;
+    if (signal) {
+      return retryAsync(runRequest, {
+        ...retryConfig,
+        attempts,
+        label,
+        shouldRetry,
+        retryAfterMs,
+        sleep: async (delayMs) => {
+          try {
+            await sleepWithAbort(delayMs, signal);
+          } catch (error) {
+            throw signal.aborted && signal.reason instanceof Error ? signal.reason : error;
+          }
+        },
+      });
+    }
+    const runWithRetry = createChannelApiRetryRunner({
+      retry: { ...retryConfig, attempts },
+      shouldRetry,
+      strictShouldRetry: true,
+      retryAfterMs,
+      verbose: params.verbose,
+    });
+    return runWithRetry(runRequest, label);
+  };
 }

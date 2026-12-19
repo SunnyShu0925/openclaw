@@ -1,38 +1,30 @@
 ---
 title: "Skills config"
 sidebarTitle: "Skills config"
-summary: "Full reference for the skills.* config schema, agent allowlists, workshop settings, and sandbox env var handling."
+summary: "Full reference for the skills.* config schema, install policy, agent allowlists, workshop settings, and sandbox env var handling."
 read_when:
   - Configuring skill loading, install, or gating behavior
   - Setting per-agent skill visibility
-  - Adjusting Skill Workshop limits or approval policy
+  - Adjusting Skill Workshop learning mode or size limits
 ---
 
 Most skills configuration lives under `skills` in
 `~/.openclaw/openclaw.json`. Agent-specific visibility lives under
-`agents.defaults.skills` and `agents.list[].skills`.
+`agents.defaults.skills` and `agents.entries.*.skills`.
 
 ```json5
 {
   skills: {
     allowBundled: ["gemini", "peekaboo"],
     load: {
-      extraDirs: ["~/Projects/agent-scripts/skills"],
-      allowSymlinkTargets: ["~/Projects/manager/skills"],
+      extraDirs: ["~/path/to/agent-scripts/skills"],
+      allowSymlinkTargets: ["~/path/to/skills"],
       watch: true,
-      watchDebounceMs: 250,
     },
     install: {
       preferBrew: true,
       nodeManager: "npm",
       allowUploadedArchives: false,
-    },
-    workshop: {
-      autonomous: { enabled: false },
-      allowSymlinkTargetWrites: false,
-      approvalPolicy: "pending",
-      maxPending: 50,
-      maxSkillBytes: 40000,
     },
     entries: {
       "image-lab": {
@@ -48,54 +40,32 @@ Most skills configuration lives under `skills` in
 ```
 
 <Note>
-  For built-in image generation, use `agents.defaults.imageGenerationModel`
+  For built-in image generation, use `agents.defaults.mediaModels.image`
   plus the core `image_generate` tool instead of `skills.entries`. Skill
   entries are for custom or third-party skill workflows only.
 </Note>
 
 ## Loading (`skills.load`)
 
-<ParamField path="skills.load.extraDirs" type="string[]">
-  Additional skill directories to scan, at the lowest precedence (below
-  bundled and plugin skills). Paths are expanded with `~` support.
-</ParamField>
-
-<ParamField path="skills.load.allowSymlinkTargets" type="string[]">
-  Trusted real target directories that symlinked skill folders may resolve
-  into, even when the symlink lives outside the configured root. Use this for
-  intentional sibling-repo layouts such as
-  `<workspace>/skills/manager -> ~/Projects/manager/skills`. Keep this list
-  narrow — do not point at broad roots like `~` or `~/Projects`.
-</ParamField>
-
-<ParamField path="skills.load.watch" type="boolean" default="true">
-  Watch skill folders and refresh the skills snapshot when `SKILL.md` files
-  change. Covers nested files under grouped skill roots.
-</ParamField>
-
-<ParamField path="skills.load.watchDebounceMs" type="number" default="250">
-  Debounce window for skill watcher events in milliseconds.
-</ParamField>
+| Key                               | Type       | Default | Description                                                                                                                                                                                 |
+| --------------------------------- | ---------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skills.load.extraDirs`           | `string[]` | —       | Extra skill directories, at the lowest precedence (below bundled and plugin skills). Supports `~`.                                                                                          |
+| `skills.load.allowSymlinkTargets` | `string[]` | —       | Trusted real directories that symlinked skill folders may resolve into. Keep it narrow; do not list `~` or a whole projects directory. See [Symlinked skill roots](#symlinked-skill-roots). |
+| `skills.load.watch`               | `boolean`  | `true`  | Discover skill changes from filesystem events, with a safety rescan every 30 minutes. See [Snapshots and refresh](/tools/skills#snapshots-and-refresh).                                     |
 
 ## Install (`skills.install`)
 
-<ParamField path="skills.install.preferBrew" type="boolean" default="true">
-  Prefer Homebrew installers when `brew` is available.
-</ParamField>
+| Key                                    | Type                                 | Default | Description                                                                                                                          |
+| -------------------------------------- | ------------------------------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `skills.install.preferBrew`            | `boolean`                            | `true`  | Prefer Homebrew installers when `brew` is available.                                                                                 |
+| `skills.install.nodeManager`           | `"npm" \| "pnpm" \| "yarn" \| "bun"` | `"npm"` | Package manager for skill installs only. It does not change the OpenClaw runtime.                                                    |
+| `skills.install.allowUploadedArchives` | `boolean`                            | `false` | Let trusted `operator.admin` Gateway clients install private zips staged through `skills.upload.*`. ClawHub installs do not need it. |
 
-<ParamField path="skills.install.nodeManager" type='"npm" | "pnpm" | "yarn" | "bun"' default='"npm"'>
-  Node package manager preference for skill installs. This only affects skill
-  installs — the Gateway runtime should still use Node (Bun is not
-  recommended for WhatsApp/Telegram). `openclaw setup --node-manager` and
-  `openclaw onboard --node-manager` accept `npm`, `pnpm`, or `bun`; set
-  `"yarn"` directly in config for Yarn-backed skill installs.
-</ParamField>
-
-<ParamField path="skills.install.allowUploadedArchives" type="boolean" default="false">
-  Allow trusted `operator.admin` Gateway clients to install private zip
-  archives staged through `skills.upload.*`. Normal ClawHub installs do not
-  need this setting.
-</ParamField>
+`openclaw setup --node-manager` and `openclaw onboard --node-manager` accept
+`npm`, `pnpm`, or `bun`; set `"yarn"` directly in config. Setup keeps the
+existing preference unless you pass `--node-manager`. Node is the recommended
+OpenClaw runtime; Bun 1.4.4+ with WAL-reset-safe `node:sqlite` is an explicit
+runtime opt-in.
 
 ## Operator Install Policy (`security.installPolicy`)
 
@@ -128,74 +98,65 @@ skills, skill dependency installers, and plugin install/update sources.
 }
 ```
 
-<ParamField path="security.installPolicy.enabled" type="boolean" default="false">
-  Enables operator-owned install policy. When enabled without a valid `exec`
-  command, installs fail closed.
-</ParamField>
+| Key                                             | Type                      | Default     | Description                                                                          |
+| ----------------------------------------------- | ------------------------- | ----------- | ------------------------------------------------------------------------------------ |
+| `security.installPolicy.enabled`                | `boolean`                 | `false`     | Enable the policy. Without a valid `exec` command, installs are blocked.             |
+| `security.installPolicy.targets`                | `("skill" \| "plugin")[]` | all targets | Target filter. Omit it so new install targets do not fail open.                      |
+| `security.installPolicy.exec.command`           | `string`                  | —           | Absolute path to the policy executable. Runs without a shell; the path is validated. |
+| `security.installPolicy.exec.args`              | `string[]`                | —           | Static arguments passed after `command`.                                             |
+| `security.installPolicy.exec.timeoutMs`         | `number`                  | `10000`     | Maximum runtime for one decision.                                                    |
+| `security.installPolicy.exec.noOutputTimeoutMs` | `number`                  | `timeoutMs` | Maximum time without stdout or stderr before the install is blocked.                 |
+| `security.installPolicy.exec.maxOutputBytes`    | `number`                  | `1048576`   | Maximum combined stdout and stderr bytes.                                            |
+| `security.installPolicy.exec.env`               | `Record<string, string>`  | —           | Literal environment variables for the policy process.                                |
+| `security.installPolicy.exec.passEnv`           | `string[]`                | —           | Variable names copied from the OpenClaw process. Only named variables pass.          |
+| `security.installPolicy.exec.trustedDirs`       | `string[]`                | —           | Directories that may contain the policy executable.                                  |
 
-<ParamField path="security.installPolicy.targets" type='("skill" | "plugin")[]'>
-  Optional target filter. When omitted, policy applies to every supported
-  target so new installs do not unexpectedly fail open.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.command" type="string">
-  Absolute path to the trusted policy executable. OpenClaw runs it without a
-  shell and validates the path before use.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.args" type="string[]">
-  Static arguments passed after `command`.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.timeoutMs" type="number" default="10000">
-  Maximum wall-clock runtime for one policy decision.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.noOutputTimeoutMs" type="number" default="timeoutMs">
-  Maximum time without stdout or stderr output before the policy fails
-  closed.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.maxOutputBytes" type="number" default="1048576">
-  Maximum combined stdout and stderr bytes accepted from the policy process.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.env" type="Record<string, string>">
-  Literal environment variables provided to the policy process.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.passEnv" type="string[]">
-  Environment variable names copied from the OpenClaw process into the
-  policy process. Only named variables are passed.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.trustedDirs" type="string[]">
-  Optional allowlist of directories that may contain the policy executable.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.allowInsecurePath" type="boolean" default="false">
-  Bypasses command path ownership and permission checks. Use only when the
-  path is protected by another mechanism.
-</ParamField>
-
-<ParamField path="security.installPolicy.exec.allowSymlinkCommand" type="boolean" default="false">
-  Allows the configured command path to be a symlink. The resolved target
-  must still satisfy the other path checks. Interpreter script arguments must
-  be direct regular files, not symlinks.
-</ParamField>
+The policy command and interpreter script arguments must be direct regular
+files with trusted ownership, restricted permissions, and verifiable parent
+directories. Symlinks and insecure paths are rejected.
 
 The policy receives one JSON object on stdin with `protocolVersion: 1`,
 `openclawVersion`, `targetType`, `targetName`, `sourcePath`, `sourcePathKind`,
 optional structured `source`, structured `origin`, and `request`. It must
-write one JSON object on stdout: `{ "protocolVersion": 1, "decision": "allow" }`
-or `{ "protocolVersion": 1, "decision": "block", "reason": "..." }`. Non-zero
-exit, timeout, malformed JSON, missing fields, or unsupported protocol
-versions fail closed.
+write one JSON object on stdout with an `allow`, `warn`, or `block` decision.
+`warn` and `block` require a non-empty `reason`; every decision may include a
+`findings` array. Each finding requires non-empty string `ruleId` and `message`
+fields plus a `severity` of `info`, `warn`, or `critical`. Optional `file` and
+`evidence` values must be non-empty strings; a finite numeric `line` is rounded
+down and clamped to the safe-integer range from 1 through `Number.MAX_SAFE_INTEGER`.
+Malformed finding entries are ignored, and
+invalid optional fields are omitted. A non-array `findings` value is treated as
+absent. Operator-facing reason and finding text are limited to 1,000 characters.
+OpenClaw retains at most 100 normalized findings for display. Only a `warn`
+response with more than 100 valid findings blocks installation and cannot be
+acknowledged; `allow` and `block` retain the first 100. A warning stops the
+install before commit. A `warn` review whose fully rendered notice, including
+its title, target, sanitized reason and findings, and recovery guidance, exceeds
+the 4,000-character aggregate display limit blocks installation without presenting a
+partial review. An over-budget `block` remains terminal with a
+bounded denial, while over-budget findings on `allow` are summarized in bounded
+diagnostic output. Interactive CLI
+plugin and skill commands ask the operator to type the target name using the
+same `install anyway` or `update anyway` copy as suspicious ClawHub releases,
+then run policy again before continuing. Declined and non-interactive commands
+on the direct CLI may use `--acknowledge-install-policy-warning` as explicit
+approval after review for every warning in that command invocation;
+every approved warning is re-evaluated before continuing.
+The Control UI can review and approve warnings for its plugin install request;
+that approval covers every warning in the invocation, and each warning is
+still re-evaluated. Other Gateway-backed and automatic installs remain blocked
+when they have no operator-confirmation flow. Use an equivalent direct plugin
+or skill command to review and approve the warning when one exists. Otherwise,
+change `security.installPolicy` to return `allow` for the reviewed request,
+then retry the managed flow. `--force` does not approve policy warnings. A `block`,
+non-zero exit, timeout, invalid JSON, non-object response, missing or invalid
+protocol version or decision, or missing or empty `warn`/`block` reason always
+blocks installation.
 
 OpenClaw does not execute install policy during normal Gateway startup.
-Installs and updates fail closed when policy is enabled but unavailable.
+Installs and updates are blocked when policy is enabled but unavailable.
 `openclaw doctor` performs static validation; `openclaw doctor --deep`
-executes a synthetic install probe against the configured command.
+executes a synthetic install check against the configured command.
 
 Bulk updates apply policy per target: a blocked skill or plugin update fails
 that target without disabling the policy or skipping later targets in the
@@ -262,11 +223,9 @@ process.stdin.on("end", () => {
 
 ## Bundled skill allowlist
 
-<ParamField path="skills.allowBundled" type="string[]">
-  Optional allowlist for **bundled** skills only. When set, only bundled
-  skills in the list are eligible. Managed, agent-level, and workspace
-  skills are unaffected.
-</ParamField>
+`skills.allowBundled` (`string[]`) limits eligible **bundled** skills to the
+listed names. An empty list disables all bundled skills. Managed, agent-level,
+and workspace skills are unaffected.
 
 ## Per-skill entries (`skills.entries`)
 
@@ -274,104 +233,107 @@ Keys under `entries` match the skill `name` by default. If a skill defines
 `metadata.openclaw.skillKey`, use that key instead. Quote hyphenated names
 (JSON5 allows quoted keys).
 
-<ParamField path="skills.entries.<key>.enabled" type="boolean">
-  `false` disables the skill even when bundled or installed. The
-  `coding-agent` bundled skill is opt-in — set it to `true` and ensure one of
-  `claude`, `codex`, `opencode`, or another supported CLI is installed and
-  authenticated.
-</ParamField>
-
-<ParamField path="skills.entries.<key>.apiKey" type='string | { source, provider, id }'>
-  Convenience field for skills that declare `metadata.openclaw.primaryEnv`.
-  Supports a plaintext string or a SecretRef: `{ source: "env", provider: "default", id: "VAR_NAME" }`.
-</ParamField>
-
-<ParamField path="skills.entries.<key>.env" type="Record<string, string>">
-  Environment variables injected for the agent run. Only injected when the
-  variable is not already set in the process.
-</ParamField>
-
-<ParamField path="skills.entries.<key>.config" type="object">
-  Optional bag for custom per-skill configuration fields.
-</ParamField>
-
-## Agent allowlists (`agents`)
-
-Use agent config when you want the same machine/workspace skill roots but a
-different visible skill set per agent.
-
 ```json5
 {
-  agents: {
-    defaults: {
-      skills: ["github", "weather"], // shared baseline
+  skills: {
+    entries: {
+      "image-lab": {
+        enabled: true,
+        apiKey: { source: "env", provider: "default", id: "GEMINI_API_KEY" },
+        config: { endpoint: "https://example.invalid", model: "nano-pro" },
+      },
     },
-    list: [
-      { id: "writer" }, // inherits github, weather
-      { id: "docs", skills: ["docs-search"] }, // replaces defaults entirely
-      { id: "locked-down", skills: [] }, // no skills
-    ],
   },
 }
 ```
 
-<ParamField path="agents.defaults.skills" type="string[]">
-  Shared baseline allowlist inherited by agents that omit
-  `agents.list[].skills`. Omit entirely to leave skills unrestricted by
-  default.
-</ParamField>
+| Key                            | Type                                 | Description                                                                                                                                                                           |
+| ------------------------------ | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skills.entries.<key>.enabled` | `boolean`                            | `false` disables the skill even when bundled or installed. `coding-agent` is opt-in: set `true` and install and authenticate `claude`, `codex`, `opencode`, or another supported CLI. |
+| `skills.entries.<key>.apiKey`  | `string \| { source, provider, id }` | For skills that declare `metadata.openclaw.primaryEnv`. Plaintext or a SecretRef such as `{ source: "env", provider: "default", id: "VAR_NAME" }`.                                    |
+| `skills.entries.<key>.env`     | `Record<string, string>`             | Environment variables for the agent run. Injected only when not already set in the process.                                                                                           |
+| `skills.entries.<key>.config`  | `object`                             | Custom per-skill configuration fields.                                                                                                                                                |
 
-<ParamField path="agents.list[].skills" type="string[]">
-  Explicit final skill set for that agent. Explicit lists **replace**
-  inherited defaults — they do not merge. Set to `[]` to expose no skills for
-  that agent.
-</ParamField>
+When a run starts, OpenClaw resolves the agent's eligible skills, applies `env`
+and `apiKey` to `process.env` for the host run, and restores the original
+environment when the run ends.
+
+## Agent allowlists (`agents`)
+
+Use agent config to give agents different visible skill sets from the same
+skill roots. See [allowlist rules](/tools/skills#agent-allowlists).
+
+```json5
+{
+  agents: {
+    ownership: "explicit",
+    defaults: {
+      skills: ["github", "weather"], // shared baseline
+      systemAgent: { agentId: "writer" },
+      authInheritance: { agentId: "writer" },
+    },
+    entries: {
+      writer: { workspace: "~/.openclaw/workspace" }, // inherits github, weather
+      docs: { skills: ["docs-search"] }, // replaces defaults entirely
+      "locked-down": { skills: [] }, // no skills
+    },
+  },
+  talk: { agentId: "writer" },
+}
+```
+
+| Key                       | Type       | Description                                                                                 |
+| ------------------------- | ---------- | ------------------------------------------------------------------------------------------- |
+| `agents.defaults.skills`  | `string[]` | Baseline for agents that omit `agents.entries.*.skills`. Omit to leave skills unrestricted. |
+| `agents.entries.*.skills` | `string[]` | Final skill set for that agent. Replaces defaults, does not merge. `[]` exposes no skills.  |
 
 <Warning>
-  Agent skill allowlists are a visibility and loading filter for OpenClaw
-  skill discovery, prompts, slash-command discovery, sandbox sync, and skill
-  snapshots. They are not a shell-time authorization boundary. If an agent
-  can run host `exec`, that shell can still run external clients or read
-  host files that are visible to the execution user, including MCP client
-  registries such as `~/.openclaw/skills/config/mcporter.json`. For
-  per-agent MCP isolation, combine skill allowlists with sandbox/OS-user
-  isolation, deny or tightly allowlist host exec, and prefer per-agent
-  credentials at the MCP server.
+  Agent skill allowlists filter skill discovery, prompts, slash commands,
+  sandbox sync, and snapshots. They are not a shell authorization boundary. An
+  agent with host `exec` can still run external clients or read host files,
+  including MCP client registries such as
+  `~/.openclaw/skills/config/mcporter.json`. For per-agent MCP isolation,
+  combine allowlists with sandbox/OS-user isolation, deny or tightly allowlist
+  host exec, and use per-agent credentials at the MCP server.
 </Warning>
 
-## Workshop (`skills.workshop`)
+<a id="workshop-skills-workshop" />
 
-<ParamField path="skills.workshop.autonomous.enabled" type="boolean" default="false">
-  When `true`, agents can create pending proposals from durable conversation
-  signals after successful turns. User-prompted skill creation always goes
-  through Skill Workshop regardless of this setting.
-</ParamField>
+## Workshop settings
 
-<ParamField path="skills.workshop.approvalPolicy" type='"pending" | "auto"' default='"pending"'>
-  `pending` requires operator approval before agent-initiated apply, reject,
-  or quarantine. `auto` allows those actions without approval.
-</ParamField>
+Skill Workshop is a bundled plugin; its settings live under
+`plugins.entries.skill-workshop.config`.
 
-<ParamField path="skills.workshop.allowSymlinkTargetWrites" type="boolean" default="false">
-  Allow Skill Workshop apply to write through workspace skill symlinks whose
-  real target is already trusted by `skills.load.allowSymlinkTargets`. Keep
-  this disabled unless generated proposal applies should mutate that shared
-  skill root.
-</ParamField>
+| Key                                                               | Type                           | Default  | Description                                                                                     |
+| ----------------------------------------------------------------- | ------------------------------ | -------- | ----------------------------------------------------------------------------------------------- |
+| `plugins.entries.skill-workshop.config.autonomous.mode`           | `"off" \| "propose" \| "auto"` | `"auto"` | Background learning mode. See below.                                                            |
+| `plugins.entries.skill-workshop.config.autonomous.channelNotices` | `boolean`                      | `false`  | Post background review notices to channel conversations (except Slack) with an **Undo** button. |
+| `plugins.entries.skill-workshop.config.maxSkillBytes`             | `number`                       | `40000`  | Maximum Workshop `SKILL.md` size in bytes (range 1024-200000).                                  |
 
-<ParamField path="skills.workshop.maxPending" type="number" default="50">
-  Maximum pending and quarantined proposals retained per workspace (allowed
-  range: 1-200).
-</ParamField>
+- `auto`: agents save and update Workshop skills. A background review runs
+  after substantial work, skills unused for 30 days are archived, and one
+  oversized learned skill a day is [dieted](/tools/skill-workshop#skill-diet).
+  Changes appear as a **Learned** row in the Control UI chat and can be undone.
+- `propose`: the background review saves changes as
+  [drafts](/tools/skill-workshop#drafts) to review with `/learn drafts`. No
+  archiving or diet.
+- `off`: no background review, unused-skill cleanup, or diet.
+- User-prompted skill creation, `/learn`, and manual learning sessions work in
+  every mode.
 
-<ParamField path="skills.workshop.maxSkillBytes" type="number" default="40000">
-  Maximum proposal body size in bytes (allowed range: 1024-200000). Proposal
-  descriptions are hard-capped at 160 bytes separately, because they appear
-  in discovery and listing output.
-</ParamField>
+With `channelNotices: false`, notices appear only as the **Learned** row; the
+Control UI shows channel notices as plain text. Saying "undo" works either way.
+Skill descriptions are capped at 1024 bytes; keep them near 160 bytes.
 
-See [Skill Workshop](/tools/skill-workshop) for the proposal lifecycle, CLI
-commands, agent tool parameters, and Gateway methods this config controls.
+`openclaw doctor --fix` (also run by `openclaw update`) moves legacy
+`skills.workshop` settings here. It maps
+`skills.workshop.autonomous.enabled: true` to `mode: "propose"` (`false` to
+`"off"`) and deletes
+`skills.workshop.approvalPolicy` and `skills.workshop.maxPending`.
+
+See [Skill Workshop](/tools/skill-workshop) for the skill lifecycle, CLI, and
+Gateway methods, and [Self-learning](/tools/self-learning) for eligibility,
+privacy, cost, and troubleshooting.
 
 ## Symlinked skill roots
 
@@ -385,34 +347,21 @@ To allow an intentional symlink layout, declare the trusted target:
 {
   skills: {
     load: {
-      extraDirs: ["~/Projects/manager/skills"],
-      allowSymlinkTargets: ["~/Projects/manager/skills"],
+      extraDirs: ["~/path/to/skills"],
+      allowSymlinkTargets: ["~/path/to/skills"],
     },
   },
 }
 ```
 
-With this config, `<workspace>/skills/manager -> ~/Projects/manager/skills`
+With this config, `<workspace>/skills/manager -> ~/path/to/skills`
 is accepted after realpath resolution. `extraDirs` scans the sibling repo
 directly; `allowSymlinkTargets` preserves the symlinked path for existing
 layouts.
 
-Skill Workshop apply does not write through those symlinks by default. To
-let Workshop apply mutate skills under already-trusted symlink targets, opt
-in separately:
-
-```json5
-{
-  skills: {
-    load: {
-      allowSymlinkTargets: ["~/Projects/manager/skills"],
-    },
-    workshop: {
-      allowSymlinkTargetWrites: true,
-    },
-  },
-}
-```
+Skill Workshop uses each agent's `<state-dir>/agents/<agentId>/agent/workshop-skills`
+containment boundary. It does not use `allowSymlinkTargets`, and it rejects
+symlinked skills that resolve outside that directory.
 
 Managed `~/.openclaw/skills` and personal `~/.agents/skills` directories
 already accept skill-directory symlinks unconditionally (per-skill
@@ -451,32 +400,17 @@ Pass secrets into a Docker sandbox with:
   another delivery path when that exposure is not acceptable.
 </Note>
 
-## Loading order reminder
-
-```text
-workspace/skills      (highest)
-workspace/.agents/skills
-~/.agents/skills
-~/.openclaw/skills
-bundled skills
-skills.load.extraDirs (lowest)
-```
-
-Changes to skills and config take effect on the next new session when the
-watcher is enabled, or on the next agent turn when the watcher detects a
-change.
-
 ## Related
 
 <CardGroup cols={2}>
   <Card title="Skills reference" href="/tools/skills" icon="puzzle-piece">
-    What skills are, loading order, gating, and SKILL.md format.
-  </Card>
-  <Card title="Creating skills" href="/tools/creating-skills" icon="hammer">
-    Authoring custom workspace skills.
+    Loading order, authoring, gating, and SKILL.md format.
   </Card>
   <Card title="Skill Workshop" href="/tools/skill-workshop" icon="flask">
-    Proposal queue for agent-drafted skills.
+    Agent-learned skills, change history, and undo.
+  </Card>
+  <Card title="Self-learning" href="/tools/self-learning" icon="brain">
+    Automatic, undoable skill learning from completed work.
   </Card>
   <Card title="Slash commands" href="/tools/slash-commands" icon="terminal">
     Native slash-command catalog and chat directives.

@@ -21,7 +21,9 @@
     "CONFIG_SHELL",
     "CONFIG_SITE",
     "CORECLR_PROFILER",
+    "CPP",
     "CXX",
+    "CXXCPP",
     "DOTNET_ADDITIONAL_DEPS",
     "DOTNET_STARTUP_HOOKS",
     "ELIXIR_ERL_OPTIONS",
@@ -84,6 +86,8 @@
     "PACKER_PLUGIN_PATH",
     "PERL5LIB",
     "PERL5OPT",
+    "PERL5SHELL",
+    "PERLLIB",
     "PS4",
     "PYTHONBREAKPOINT",
     "PYTHONHOME",
@@ -269,5 +273,5 @@
     "YARN_RC_FILENAME",
     "ZDOTDIR"
   ],
-  "expectedTotalReportedEntries": 264
+  "expectedTotalReportedEntries": 268
 }

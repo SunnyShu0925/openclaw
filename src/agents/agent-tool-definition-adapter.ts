@@ -1,530 +1,371 @@
-/**
- * Adapts runtime AgentTool objects into session ToolDefinition entries.
- * Owns hook execution, client-tool delegation, result coercion, and safe
- * logging for failed tool calls.
- */
-import { createHash } from "node:crypto";
+import {
+  extractErrorCode,
+  formatErrorMessage,
+  readErrorName,
+} from "@openclaw/normalization-core/error-coercion";
+import {
+  attachInternalToolExecutionPreparer,
+  copyInternalToolResultState,
+  getInternalToolExecutionPreparer,
+  copyInternalToolRepeatArguments,
+} from "../../packages/agent-core/src/internal-hooks.js";
+import { readOperatorRefusalToolText } from "../gateway/operator-refusal.js";
+import { isLocalStorageOutcomeError } from "../infra/sqlite-error-diagnostics.js";
 import { logDebug, logError } from "../logger.js";
-import { redactToolDetail } from "../logging/redact.js";
+import { getPluginToolMeta } from "../plugins/tool-metadata.js";
 import { isPlainObject } from "../utils.js";
+import { runAgentToolSourceExecutionGuard } from "./agent-tool-source-execution-guard.js";
 import type { HookContext } from "./agent-tools.before-tool-call.js";
 import {
   buildBlockedToolResult,
   isToolWrappedWithBeforeToolCallHook,
-  isBeforeToolCallBlockedError,
   recordAdjustedParamsForToolCall,
   recordStructuredReplayTrustForToolCall,
   runBeforeToolCallHook,
 } from "./agent-tools.before-tool-call.js";
 import {
+  finalizeBeforeToolCallExecutionParams,
+  prepareBeforeToolCallExecutionParams,
+} from "./agent-tools.before-tool-call.wrapper.js";
+import {
+  createInternalExecutionPreparer,
+  readInternalExecutionControl,
+} from "./agent-tools.execution-preparer.js";
+import {
+  copyCodeModeControlToolIdentity,
   getCodeModeExecBeforeHookMetadata,
   normalizeCodeModeExecBeforeHookParams,
-  reconcileCodeModeExecBeforeHookParams,
 } from "./code-mode-control-tools.js";
-import { sanitizeForConsole } from "./console-sanitize.js";
-import type { ClientToolDefinition } from "./embedded-agent-runner/run/params.js";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "./runtime/index.js";
+import type { ClientToolDefinition } from "./command/shared-types.js";
+import { readNodePermissionError } from "./node-permission-error.js";
+import { projectAgentToolDefinition } from "./prepared-tool-definition.js";
+import type { AgentTool as AnyAgentTool, AgentToolResult } from "./runtime/index.js";
 import type { ToolDefinition } from "./sessions/index.js";
-import { normalizeToolName } from "./tool-policy.js";
-import { jsonResult, payloadTextResult } from "./tools/common.js";
+import { isExecLikeToolName } from "./tool-error-summary.js";
+import { ToolInputError } from "./tool-input-error.js";
+import { copyToolPolicyNames } from "./tool-operation-identity.js";
+import { readToolOperatorHint } from "./tool-operator-hint.js";
+import { normalizeToolPolicyName } from "./tool-policy.js";
+import { copyAgentToolReplaySafety } from "./tool-replay-safety.js";
+import { jsonResult, payloadTextResult } from "./tools/tool-results.js";
 
-type AnyAgentTool = AgentTool;
-type BeforeToolCallPreparingTool = AnyAgentTool & {
-  prepareBeforeToolCallParams?: (
-    params: unknown,
-    ctx: { toolCallId?: string; hookContext?: HookContext; signal?: AbortSignal },
-  ) => unknown;
-  finalizeBeforeToolCallParams?: (params: unknown, preparedParams: unknown) => unknown;
-};
+type ToolExecuteArgs = Parameters<ToolDefinition["execute"]>;
+const toolDefinitionSources = new WeakMap<ToolDefinition, AnyAgentTool>();
 
-type ToolExecuteArgsCurrent = [
-  string,
-  unknown,
-  AbortSignal | undefined,
-  AgentToolUpdateCallback | undefined,
-  unknown,
-];
-type ToolExecuteArgsLegacy = [
-  string,
-  unknown,
-  AgentToolUpdateCallback | undefined,
-  unknown,
-  AbortSignal | undefined,
-];
-type ToolExecuteArgs = ToolDefinition["execute"] extends (...args: infer P) => unknown
-  ? P
-  : ToolExecuteArgsCurrent;
-type ToolExecuteArgsAny = ToolExecuteArgs | ToolExecuteArgsLegacy | ToolExecuteArgsCurrent;
-const TOOL_ERROR_PARAM_PREVIEW_MAX_CHARS = 600;
-const TOOL_ERROR_EXEC_COMMAND_HASH_CHARS = 16;
-const SENSITIVE_EXEC_ENV_VALUE = "[omitted exec env value]";
-const EXEC_COMMAND_PARAM_KEYS = new Set(["command", "cmd"]);
-
-type ClientToolCallRecorder =
-  | ((toolName: string, params: Record<string, unknown>) => void)
-  | {
-      reserve?: (toolCallId: string, toolName: string) => void;
-      complete: (toolCallId: string, toolName: string, params: Record<string, unknown>) => void;
-      discard?: (toolCallId: string, toolName: string) => void;
-    };
-
-function isAbortSignal(value: unknown): value is AbortSignal {
-  return typeof value === "object" && value !== null && "aborted" in value;
-}
-
-function isLegacyToolExecuteArgs(args: ToolExecuteArgsAny): args is ToolExecuteArgsLegacy {
-  const third = args[2];
-  const fifth = args[4];
-  if (typeof third === "function") {
-    return true;
-  }
-  return isAbortSignal(fifth);
+export function getToolDefinitionSource(definition: ToolDefinition): AnyAgentTool | undefined {
+  return toolDefinitionSources.get(definition);
 }
 
 function describeToolExecutionError(err: unknown): {
   message: string;
-  stack?: string;
+  operatorHint?: string;
 } {
+  const operatorHint = readToolOperatorHint(err);
   if (err instanceof Error) {
     const message = err.message?.trim() ? err.message : String(err);
-    return { message, stack: err.stack };
+    return { message, ...(operatorHint ? { operatorHint } : {}) };
   }
   return { message: String(err) };
-}
-
-function serializeToolParams(value: unknown): string {
-  if (value === undefined) {
-    return "<undefined>";
-  }
-  if (typeof value === "string") {
-    return value;
-  }
-  if (
-    value === null ||
-    typeof value === "number" ||
-    typeof value === "boolean" ||
-    typeof value === "bigint"
-  ) {
-    return String(value);
-  }
-  try {
-    const serialized = JSON.stringify(value);
-    if (typeof serialized === "string") {
-      return serialized;
-    }
-  } catch {
-    // Fall through to String(value).
-  }
-  if (typeof value === "function") {
-    return value.name ? `[Function ${value.name}]` : "[Function anonymous]";
-  }
-  if (typeof value === "symbol") {
-    return value.description ? `Symbol(${value.description})` : "Symbol()";
-  }
-  return Object.prototype.toString.call(value);
-}
-
-function formatToolParamPreview(label: string, value: unknown): string {
-  const serialized = serializeToolParams(value);
-  const redacted = redactToolDetail(serialized);
-  const preview = sanitizeForConsole(redacted, TOOL_ERROR_PARAM_PREVIEW_MAX_CHARS) ?? "<empty>";
-  return `${label}=${preview}`;
-}
-
-function kindForLog(value: unknown): string {
-  if (Array.isArray(value)) {
-    return "array";
-  }
-  if (value === null) {
-    return "null";
-  }
-  return typeof value;
-}
-
-function summarizeSensitiveValueForLog(params: {
-  value: unknown;
-  reason: string;
-}): Record<string, unknown> {
-  const serialized = serializeToolParams(params.value);
-  return {
-    omitted: true,
-    reason: params.reason,
-    type: kindForLog(params.value),
-    chars: serialized.length,
-    sha256: createHash("sha256")
-      .update(serialized)
-      .digest("hex")
-      .slice(0, TOOL_ERROR_EXEC_COMMAND_HASH_CHARS),
-  };
-}
-
-function summarizeExecCommandForLog(command: unknown): Record<string, unknown> {
-  return summarizeSensitiveValueForLog({
-    value: command,
-    reason: "exec command may contain credentials",
-  });
-}
-
-function sanitizeExecEnvForLog(value: unknown): unknown {
-  if (!isPlainObject(value)) {
-    return value === undefined ? undefined : "[omitted exec env]";
-  }
-  return Object.fromEntries(
-    Object.keys(value)
-      .toSorted()
-      .map((key) => [key, SENSITIVE_EXEC_ENV_VALUE]),
-  );
-}
-
-function sanitizeExecFailureParamsForLog(value: unknown): unknown {
-  if (typeof value === "string") {
-    try {
-      const parsed: unknown = JSON.parse(value);
-      if (isPlainObject(parsed)) {
-        return sanitizeExecFailureParamsForLog(parsed);
-      }
-    } catch {
-      // Non-JSON exec params can still be a raw model-supplied command payload.
-    }
-  }
-  if (!isPlainObject(value)) {
-    return summarizeSensitiveValueForLog({
-      value,
-      reason: "exec params may contain command credentials",
-    });
-  }
-  const sanitized: Record<string, unknown> = {};
-  for (const [key, field] of Object.entries(value)) {
-    if (EXEC_COMMAND_PARAM_KEYS.has(key)) {
-      sanitized[key] = summarizeExecCommandForLog(field);
-      continue;
-    }
-    if (key === "env") {
-      sanitized[key] = sanitizeExecEnvForLog(field);
-      continue;
-    }
-    sanitized[key] = field;
-  }
-  return sanitized;
-}
-
-function sanitizeToolFailureParamsForLog(toolName: string, value: unknown): unknown {
-  return toolName === "exec" ? sanitizeExecFailureParamsForLog(value) : value;
-}
-
-function describeToolFailureInputs(params: {
-  toolName: string;
-  rawParams: unknown;
-  effectiveParams: unknown;
-}): string {
-  const rawParams = sanitizeToolFailureParamsForLog(params.toolName, params.rawParams);
-  const effectiveParams = sanitizeToolFailureParamsForLog(params.toolName, params.effectiveParams);
-  const parts = [formatToolParamPreview("raw_params", rawParams)];
-  const rawSerialized = serializeToolParams(rawParams);
-  const effectiveSerialized = serializeToolParams(effectiveParams);
-  if (effectiveSerialized !== rawSerialized) {
-    parts.push(formatToolParamPreview("effective_params", effectiveParams));
-  }
-  return parts.join(" ");
-}
-
-function normalizeToolExecutionResult(params: {
-  toolName: string;
-  result: unknown;
-}): AgentToolResult<unknown> {
-  const { toolName, result } = params;
-  if (result && typeof result === "object") {
-    const record = result as Record<string, unknown>;
-    if (Array.isArray(record.content)) {
-      return result as AgentToolResult<unknown>;
-    }
-    logDebug(`tools: ${toolName} returned non-standard result (missing content[]); coercing`);
-    const details = "details" in record ? record.details : record;
-    const safeDetails = details ?? { status: "ok", tool: toolName };
-    return payloadTextResult(safeDetails);
-  }
-  const safeDetails = result ?? { status: "ok", tool: toolName };
-  return payloadTextResult(safeDetails);
 }
 
 function buildToolExecutionErrorResult(params: {
   toolName: string;
   message: string;
+  cause?: unknown;
 }): AgentToolResult<unknown> {
+  const permissionMissing = readNodePermissionError(params.cause);
+  const execDenied =
+    isExecLikeToolName(params.toolName) && extractErrorCode(params.cause) === "SYSTEM_RUN_DENIED";
   return jsonResult({
     status: "error",
     tool: params.toolName,
-    error: params.message,
+    error: readOperatorRefusalToolText(params.cause, params.toolName) ?? params.message,
+    ...(execDenied ? { code: "SYSTEM_RUN_DENIED" } : {}),
+    ...(permissionMissing ? { permissionMissing } : {}),
   });
 }
 
-function splitToolExecuteArgs(args: ToolExecuteArgsAny): {
-  toolCallId: string;
-  params: unknown;
-  onUpdate: AgentToolUpdateCallback | undefined;
+async function executeAdaptedToolOperation(params: {
+  normalizedToolName: string;
   signal: AbortSignal | undefined;
-} {
-  if (isLegacyToolExecuteArgs(args)) {
-    const [toolCallId, params, onUpdate, _ctx, signal] = args;
-    return {
-      toolCallId,
-      params,
-      onUpdate,
-      signal,
-    };
+  run: () => Promise<unknown>;
+}): Promise<AgentToolResult<unknown>> {
+  try {
+    const toolName = params.normalizedToolName;
+    const result = await params.run();
+    if (result && typeof result === "object") {
+      const record = result as Record<string, unknown>;
+      if (Array.isArray(record.content)) {
+        return result as AgentToolResult<unknown>;
+      }
+      logDebug(`tools: ${toolName} returned non-standard result (missing content[]); coercing`);
+      return payloadTextResult(
+        ("details" in record ? record.details : record) ?? { status: "ok", tool: toolName },
+      );
+    }
+    return payloadTextResult(result ?? { status: "ok", tool: toolName });
+  } catch (err) {
+    if (params.signal?.aborted || isLocalStorageOutcomeError(err)) {
+      throw err;
+    }
+    const described = describeToolExecutionError(err);
+    const operatorHint = described.operatorHint ? ` ${described.operatorHint}` : "";
+    const name = readErrorName(err);
+    const diagnostic = formatErrorMessage(err, { includeCode: true });
+    logError(
+      `[tools] ${params.normalizedToolName} failed: ${name ? `${name}: ` : ""}${diagnostic}${operatorHint}`,
+    );
+    const result = buildToolExecutionErrorResult({
+      toolName: params.normalizedToolName,
+      message: described.message,
+      cause: err,
+    });
+    return typeof err === "object" && err !== null
+      ? copyInternalToolResultState(err, result)
+      : result;
   }
-  const [toolCallId, params, signal, onUpdate] = args;
-  return {
-    toolCallId,
-    params,
-    onUpdate,
-    signal,
-  };
 }
 
-async function prepareToolParamsBeforeHook(params: {
-  tool: AnyAgentTool;
-  rawParams: unknown;
-  toolCallId?: string;
-  hookContext?: HookContext;
-  signal?: AbortSignal;
-}): Promise<unknown> {
-  const prepare = (params.tool as BeforeToolCallPreparingTool).prepareBeforeToolCallParams;
-  return prepare
-    ? await prepare(params.rawParams, {
-        ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
-        ...(params.hookContext ? { hookContext: params.hookContext } : {}),
-        ...(params.signal ? { signal: params.signal } : {}),
-      })
-    : params.rawParams;
+function attachAdapterExecutionPreparer<T extends ToolDefinition>(definition: T): T {
+  return attachInternalToolExecutionPreparer(
+    definition,
+    createInternalExecutionPreparer((params, control) =>
+      definition.execute(
+        params.toolCallId,
+        params.args,
+        params.signal,
+        params.onUpdate,
+        control as never,
+      ),
+    ),
+  );
 }
 
-function finalizeToolParamsBeforeExecute(params: {
-  tool: AnyAgentTool;
-  executeParams: unknown;
-  preparedParams: unknown;
-}): unknown {
-  const finalize = (params.tool as BeforeToolCallPreparingTool).finalizeBeforeToolCallParams;
-  return finalize ? finalize(params.executeParams, params.preparedParams) : params.executeParams;
-}
-
-const CLIENT_TOOL_NAME_CONFLICT_PREFIX = "client tool name conflict:";
-
-/** Find client-hosted tool names that collide with runtime or sibling tools. */
-export function findClientToolNameConflicts(params: {
-  tools: ClientToolDefinition[];
-  existingToolNames?: Iterable<string>;
-}): string[] {
-  const existingNormalized = new Set<string>();
-  for (const name of params.existingToolNames ?? []) {
-    const trimmed = name.trim();
-    if (trimmed) {
-      existingNormalized.add(normalizeToolName(trimmed));
-    }
-  }
-
-  const conflicts = new Set<string>();
-  const seenClientNames = new Map<string, string>();
-  for (const tool of params.tools) {
-    const rawName = (tool.function?.name ?? "").trim();
-    if (!rawName) {
-      continue;
-    }
-    const normalizedName = normalizeToolName(rawName);
-    if (existingNormalized.has(normalizedName)) {
-      conflicts.add(rawName);
-    }
-    const priorClientName = seenClientNames.get(normalizedName);
-    if (priorClientName) {
-      conflicts.add(priorClientName);
-      conflicts.add(rawName);
-      continue;
-    }
-    seenClientNames.set(normalizedName, rawName);
-  }
-  return Array.from(conflicts);
-}
-
-/** Build a recognizable error for rejecting conflicting client tool names. */
-export function createClientToolNameConflictError(conflicts: string[]): Error {
-  return new Error(`${CLIENT_TOOL_NAME_CONFLICT_PREFIX} ${conflicts.join(", ")}`);
-}
-
-/** Detect client tool conflict errors without depending on object identity. */
-export function isClientToolNameConflictError(err: unknown): err is Error {
-  return err instanceof Error && err.message.startsWith(CLIENT_TOOL_NAME_CONFLICT_PREFIX);
-}
-
-/** Convert executable agent tools into session definitions with hook handling. */
 export function toToolDefinitions(
   tools: AnyAgentTool[],
   hookContext?: HookContext,
+  abortSignal?: AbortSignal,
 ): ToolDefinition[] {
+  const resolveAbortSignal = (signal?: AbortSignal) =>
+    signal && abortSignal ? AbortSignal.any([signal, abortSignal]) : (signal ?? abortSignal);
   return tools.map((tool) => {
     const name = tool.name || "tool";
-    const normalizedName = normalizeToolName(name);
+    const toolOwnerPluginId = getPluginToolMeta(tool)?.pluginId;
+    const normalizedName = normalizeToolPolicyName(name);
     const beforeHookWrapped = isToolWrappedWithBeforeToolCallHook(tool);
-    return {
-      name,
-      label: tool.label ?? name,
-      ...(tool.hideFromChannelProgress === true ? { hideFromChannelProgress: true } : {}),
-      description: tool.description ?? "",
-      parameters: tool.parameters,
+    const sourcePreparer = getInternalToolExecutionPreparer(tool);
+    const definition = {
+      ...projectAgentToolDefinition(tool),
       prepareArguments: tool.prepareArguments,
-      executionMode: tool.executionMode,
+      interruptible: tool.interruptible,
       execute: async (...args: ToolExecuteArgs): Promise<AgentToolResult<unknown>> => {
-        const { toolCallId, params, onUpdate, signal } = splitToolExecuteArgs(args);
+        const [toolCallId, params, callSignal, onUpdate] = args;
+        const signal = resolveAbortSignal(callSignal);
+        signal?.throwIfAborted();
+        runAgentToolSourceExecutionGuard(tool);
+        const control = readInternalExecutionControl(args[4]);
         recordStructuredReplayTrustForToolCall(toolCallId, tool, hookContext?.runId);
         let executeParams = params;
-        try {
-          if (!beforeHookWrapped) {
-            const preparedParams = await prepareToolParamsBeforeHook({
-              tool,
-              rawParams: params,
-              ...(toolCallId ? { toolCallId } : {}),
-              ...(hookContext ? { hookContext } : {}),
-              ...(signal ? { signal } : {}),
-            });
-            const hookParams = normalizeCodeModeExecBeforeHookParams({
-              tool,
-              params: preparedParams,
-            });
-            const hookMetadata = getCodeModeExecBeforeHookMetadata({
-              tool,
-              params: preparedParams,
-            });
-            const hookOutcome = await runBeforeToolCallHook({
-              toolName: name,
-              params: hookParams,
-              ...hookMetadata,
-              toolCallId,
-              ctx: hookContext,
-            });
-            if (hookOutcome.blocked) {
-              if (hookOutcome.kind === "veto") {
-                return buildBlockedToolResult({
-                  reason: hookOutcome.reason,
-                  deniedReason: hookOutcome.deniedReason,
-                  toolCallId,
-                  runId: hookContext?.runId,
-                });
+        return await executeAdaptedToolOperation({
+          normalizedToolName: normalizedName,
+          signal,
+          run: async () => {
+            if (!beforeHookWrapped) {
+              const preparedParams = await prepareBeforeToolCallExecutionParams({
+                tool,
+                params,
+                ...(toolCallId ? { toolCallId } : {}),
+                ...(hookContext ? { ctx: hookContext } : {}),
+                ...(signal ? { signal } : {}),
+              });
+              const hookParams = normalizeCodeModeExecBeforeHookParams({
+                tool,
+                params: preparedParams,
+              });
+              const hookMetadata = getCodeModeExecBeforeHookMetadata({
+                tool,
+                params: preparedParams,
+              });
+              const hookOutcome = await runBeforeToolCallHook({
+                toolName: name,
+                params: hookParams,
+                ...hookMetadata,
+                toolCallId,
+                ctx: hookContext
+                  ? { ...hookContext, toolOwnerPluginId }
+                  : toolOwnerPluginId
+                    ? { toolOwnerPluginId }
+                    : undefined,
+                signal,
+              });
+              if (hookOutcome.blocked) {
+                if (hookOutcome.kind === "veto") {
+                  return buildBlockedToolResult({
+                    reason: hookOutcome.reason,
+                    deniedReason: hookOutcome.deniedReason,
+                    toolCallId,
+                    runId: hookContext?.runId,
+                  });
+                }
+                throw new Error(hookOutcome.reason);
               }
-              throw new Error(hookOutcome.reason);
+              executeParams = finalizeBeforeToolCallExecutionParams({
+                tool,
+                preparedParams,
+                hookParams,
+                adjustedParams: hookOutcome.params,
+                finalizerMode: "adapter",
+              });
+              const decision = control ? await control.pause(executeParams) : undefined;
+              if (decision && !decision.launch) {
+                return { content: [], details: { status: "skipped" } };
+              }
+              signal?.throwIfAborted();
+              decision?.start?.();
+              recordAdjustedParamsForToolCall(toolCallId, executeParams, hookContext?.runId);
             }
-            executeParams = reconcileCodeModeExecBeforeHookParams({
-              tool,
-              originalParams: preparedParams,
-              hookParams,
-              adjustedParams: hookOutcome.params,
-            });
-            executeParams = finalizeToolParamsBeforeExecute({
-              tool,
-              executeParams,
-              preparedParams,
-            });
-            recordAdjustedParamsForToolCall(toolCallId, executeParams, hookContext?.runId);
-          }
-          const rawResult = await tool.execute(toolCallId, executeParams, signal, onUpdate);
-          const result = normalizeToolExecutionResult({
-            toolName: normalizedName,
-            result: rawResult,
-          });
-          return result;
-        } catch (err) {
-          if (signal?.aborted) {
-            throw err;
-          }
-          if (isBeforeToolCallBlockedError(err)) {
-            logDebug(`tools: ${normalizedName} blocked by before_tool_call: ${err.reason}`);
-            return buildBlockedToolResult({
-              reason: err.reason,
-              toolCallId,
-              runId: hookContext?.runId,
-            });
-          }
-          const described = describeToolExecutionError(err);
-          if (described.stack && described.stack !== described.message) {
-            logDebug(`tools: ${normalizedName} failed stack:\n${described.stack}`);
-          }
-          const inputPreview = describeToolFailureInputs({
-            toolName: normalizedName,
-            rawParams: params,
-            effectiveParams: executeParams,
-          });
-          logError(`[tools] ${normalizedName} failed: ${described.message} ${inputPreview}`);
-
-          return buildToolExecutionErrorResult({
-            toolName: normalizedName,
-            message: described.message,
-          });
-        }
+            signal?.throwIfAborted();
+            return await tool.execute(toolCallId, executeParams, signal, onUpdate);
+          },
+        });
       },
     } satisfies ToolDefinition;
+    copyInternalToolRepeatArguments(tool, definition);
+    toolDefinitionSources.set(definition, tool);
+    copyToolPolicyNames(tool, definition);
+    copyCodeModeControlToolIdentity(tool, definition);
+    copyAgentToolReplaySafety(tool, definition);
+    if (!sourcePreparer) {
+      return beforeHookWrapped ? definition : attachAdapterExecutionPreparer(definition);
+    }
+    return attachInternalToolExecutionPreparer(definition, async (params) => {
+      const signal = resolveAbortSignal(params.signal);
+      signal?.throwIfAborted();
+      recordStructuredReplayTrustForToolCall(params.toolCallId, tool, hookContext?.runId);
+      const settle = (run: () => Promise<unknown>) =>
+        executeAdaptedToolOperation({
+          normalizedToolName: normalizedName,
+          signal,
+          run,
+        });
+      type ImmediateOutcome = Extract<
+        Awaited<ReturnType<typeof sourcePreparer>>,
+        { kind: "immediate" }
+      >["outcome"];
+      const settleImmediate = async (outcome: ImmediateOutcome, dispose: () => void) => {
+        let settled: ImmediateOutcome;
+        try {
+          const result = await settle(async () => {
+            if (outcome.kind === "error") {
+              throw outcome.error;
+            }
+            return outcome.result;
+          });
+          settled = {
+            kind: "result",
+            result,
+            isError: outcome.kind === "result" && outcome.isError,
+          };
+        } catch (error) {
+          settled = { kind: "error", error };
+        }
+        return { kind: "immediate" as const, outcome: settled, dispose };
+      };
+      let prepared: Awaited<ReturnType<typeof sourcePreparer>>;
+      try {
+        runAgentToolSourceExecutionGuard(tool);
+        prepared = await sourcePreparer({
+          toolCallId: params.toolCallId,
+          args: params.args,
+          ...(signal ? { signal } : {}),
+          ...(params.onUpdate ? { onUpdate: params.onUpdate } : {}),
+        });
+      } catch (error) {
+        return await settleImmediate({ kind: "error", error }, () => {});
+      }
+      if (prepared.kind === "immediate") {
+        return await settleImmediate(prepared.outcome, prepared.dispose);
+      }
+      const ready = prepared;
+      return {
+        kind: "ready",
+        args: ready.args,
+        execute: (onImplementationStart) =>
+          settle(() => {
+            signal?.throwIfAborted();
+            return ready.execute(onImplementationStart);
+          }),
+        dispose: ready.dispose,
+      };
+    });
   });
 }
 
-/**
- * Coerce tool-call params into a plain object.
- *
- * Some providers (e.g. Gemini) stream tool-call arguments as incremental
- * string deltas.  By the time the framework invokes the tool's `execute`
- * callback the accumulated value may still be a JSON **string** rather than
- * a parsed object.  `isPlainObject()` returns `false` for strings, which
- * caused the params to be silently replaced with `{}`.
- *
- * This helper tries `JSON.parse` when the value is a string and falls back
- * to an empty object only when parsing genuinely fails.
- */
-function coerceParamsRecord(value: unknown): Record<string, unknown> {
-  if (isPlainObject(value)) {
-    return value;
-  }
+function coerceParamsRecord(
+  value: unknown,
+  schema: ClientToolDefinition["function"]["parameters"],
+): Record<string, unknown> {
+  let parsed = value;
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (trimmed.length > 0) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (isPlainObject(parsed)) {
-          return parsed;
-        }
-      } catch {
-        // not valid JSON – fall through to empty object
-      }
+    try {
+      parsed = trimmed ? JSON.parse(trimmed) : undefined;
+    } catch {
+      throw new ToolInputError("Invalid client tool arguments: expected a JSON object");
     }
   }
-  return {};
+  const record = parsed ?? {};
+  if (!isPlainObject(record)) {
+    throw new ToolInputError("Invalid client tool arguments: expected a JSON object");
+  }
+
+  const required = Array.isArray(schema?.required)
+    ? schema.required.filter((key): key is string => typeof key === "string")
+    : [];
+  const missing = required.filter((key) => !Object.hasOwn(record, key));
+  if (missing.length > 0) {
+    throw new ToolInputError(
+      `Invalid client tool arguments: missing required ${missing.join(", ")}`,
+    );
+  }
+  return record;
 }
 
-/** Convert client-hosted tools into pending session definitions. */
 export function toClientToolDefinitions(
   tools: ClientToolDefinition[],
-  onClientToolCall?: ClientToolCallRecorder,
+  onClientToolCall?:
+    | ((toolName: string, params: Record<string, unknown>) => void)
+    | {
+        reserve?: (toolCallId: string, toolName: string) => void;
+        complete: (toolCallId: string, toolName: string, params: Record<string, unknown>) => void;
+        discard?: (toolCallId: string, toolName: string) => void;
+      },
   hookContext?: HookContext,
 ): ToolDefinition[] {
+  const recorder = typeof onClientToolCall === "object" ? onClientToolCall : undefined;
   return tools.map((tool) => {
     const func = tool.function;
-    return {
+    const definition = {
       name: func.name,
       label: func.name,
       description: func.description ?? "",
       parameters: func.parameters as ToolDefinition["parameters"],
       execute: async (...args: ToolExecuteArgs): Promise<AgentToolResult<unknown>> => {
-        const { toolCallId, params } = splitToolExecuteArgs(args);
-        if (onClientToolCall && typeof onClientToolCall !== "function") {
-          onClientToolCall.reserve?.(toolCallId, func.name);
-        }
-        const initialParamsRecord = coerceParamsRecord(params);
+        const [toolCallId, params, signal] = args;
+        signal?.throwIfAborted();
+        const control = readInternalExecutionControl(args[4]);
+        recorder?.reserve?.(toolCallId, func.name);
         try {
+          const initialParamsRecord = coerceParamsRecord(params, func.parameters);
           const outcome = await runBeforeToolCallHook({
             toolName: func.name,
             params: initialParamsRecord,
             toolCallId,
             ctx: hookContext,
+            signal,
           });
           if (outcome.blocked) {
-            if (onClientToolCall && typeof onClientToolCall !== "function") {
-              onClientToolCall.discard?.(toolCallId, func.name);
-            }
+            recorder?.discard?.(toolCallId, func.name);
             if (outcome.kind === "veto") {
               return buildBlockedToolResult({
                 reason: outcome.reason,
@@ -535,23 +376,32 @@ export function toClientToolDefinitions(
             }
             throw new Error(outcome.reason);
           }
-          const adjustedParams = outcome.params;
-          const paramsRecord = coerceParamsRecord(adjustedParams);
-          // Notify handler that a client tool was called.
-          if (onClientToolCall) {
-            if (typeof onClientToolCall === "function") {
-              onClientToolCall(func.name, paramsRecord);
-            } else {
-              onClientToolCall.complete(toolCallId, func.name, paramsRecord);
-            }
+          const paramsRecord = coerceParamsRecord(outcome.params, func.parameters);
+          const decision = control ? await control.pause(paramsRecord) : undefined;
+          if (decision && !decision.launch) {
+            recorder?.discard?.(toolCallId, func.name);
+            return { content: [], details: { status: "skipped" } };
+          }
+          signal?.throwIfAborted();
+          decision?.start?.();
+          if (typeof onClientToolCall === "function") {
+            onClientToolCall(func.name, paramsRecord);
+          } else {
+            recorder?.complete(toolCallId, func.name, paramsRecord);
           }
         } catch (err) {
-          if (onClientToolCall && typeof onClientToolCall !== "function") {
-            onClientToolCall.discard?.(toolCallId, func.name);
+          recorder?.discard?.(toolCallId, func.name);
+          if (signal?.aborted) {
+            throw err;
+          }
+          if (err instanceof ToolInputError) {
+            return buildToolExecutionErrorResult({
+              toolName: func.name,
+              message: err.message,
+            });
           }
           throw err;
         }
-        // Return a terminal pending result; the client will execute the tool.
         return {
           ...jsonResult({
             status: "pending",
@@ -562,5 +412,6 @@ export function toClientToolDefinitions(
         };
       },
     } satisfies ToolDefinition;
+    return attachAdapterExecutionPreparer(definition);
   });
 }

@@ -1,27 +1,41 @@
+import type { getCommandLaneDiagnostics } from "../../../src/process/command-lane-diagnostics.js";
 import type { GatewayBrowserClient } from "../api/gateway.ts";
-import type { HealthSnapshot, StatusSummary } from "../api/types.ts";
+import type { HealthSnapshot, ModelCatalogResult, StatusSummary } from "../api/types.ts";
 
-export type GatewayDiagnosticsSnapshot = {
-  status: StatusSummary;
-  health: HealthSnapshot;
-  models: unknown[];
-  heartbeat: unknown;
-};
+export type CommandLaneDiagnostics = ReturnType<typeof getCommandLaneDiagnostics>;
+
+export async function loadCommandLaneDiagnostics(
+  client: GatewayBrowserClient,
+  signal?: AbortSignal,
+): Promise<CommandLaneDiagnostics> {
+  return client.request<CommandLaneDiagnostics>("diagnostics.lanes", {}, { signal });
+}
 
 export async function loadGatewayDiagnostics(
   client: GatewayBrowserClient,
-): Promise<GatewayDiagnosticsSnapshot> {
-  const [status, health, models, heartbeat] = await Promise.all([
-    client.request("status", {}),
-    client.request("health", {}),
-    client.request("models.list", {}),
-    client.request("last-heartbeat", {}),
+  agentId: string | null,
+  signal?: AbortSignal,
+) {
+  const modelsRequest = agentId
+    ? client.request<ModelCatalogResult>(
+        "models.list",
+        { agentId: agentId.trim(), view: "default" },
+        { signal },
+      )
+    : Promise.resolve({ models: [] });
+  const lanesRequest = loadCommandLaneDiagnostics(client, signal);
+  const [status, health, models, heartbeat, laneDiagnostics] = await Promise.all([
+    client.request<StatusSummary>("status", {}, { signal }),
+    client.request<HealthSnapshot>("health", {}, { signal }),
+    modelsRequest,
+    client.request("last-heartbeat", {}, { signal }),
+    lanesRequest,
   ]);
-  const modelPayload = models as { models?: unknown[] } | undefined;
   return {
-    status: status as StatusSummary,
-    health: health as HealthSnapshot,
-    models: Array.isArray(modelPayload?.models) ? modelPayload.models : [],
+    status,
+    health,
+    models: models.models,
     heartbeat,
+    ...laneDiagnostics,
   };
 }

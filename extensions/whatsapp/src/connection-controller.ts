@@ -1,23 +1,32 @@
-// Whatsapp plugin module implements connection controller behavior.
 import type { GroupMetadata, WASocket, WAMessageKey, proto } from "baileys";
-import { info } from "openclaw/plugin-sdk/runtime-env";
+import { registerChannelRuntimeContext } from "openclaw/plugin-sdk/channel-runtime-context";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { getChildLogger, info } from "openclaw/plugin-sdk/runtime-env";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
+import { racePromiseWithAbortSignal, raceWithTimeout } from "openclaw/plugin-sdk/time-runtime";
 import {
-  registerWhatsAppConnectionController,
-  unregisterWhatsAppConnectionController,
-} from "./connection-controller-registry.js";
+  WHATSAPP_CONNECTION_CONTROLLER_CAPABILITY,
+  WHATSAPP_CONNECTION_OWNER_PENDING_CAPABILITY,
+} from "./connection-controller-runtime-context.js";
+import {
+  acquireWhatsAppGatewayConnectionOwner,
+  type WhatsAppConnectionOwnerLease,
+} from "./connection-owner.js";
 import { resolveComparableIdentity, type WhatsAppSelfIdentity } from "./identity.js";
 import type { ActiveWebListener, WebListenerCloseReason } from "./inbound/types.js";
 import { computeBackoff, sleepWithAbort, type ReconnectPolicy } from "./reconnect.js";
+import { getWhatsAppChannelRuntime } from "./runtime.js";
 import {
   createWaSocket,
   formatError,
   getStatusCode,
   logoutWeb,
   readWebAuthExistsForDecision,
+  waitForCredsSaveQueueWithTimeout,
   waitForWaConnection,
   WhatsAppAuthUnstableError,
 } from "./session.js";
+import { closeWhatsAppSocketAndWait } from "./socket-close.js";
 import {
   DEFAULT_WHATSAPP_SOCKET_TIMING,
   type WhatsAppSocketTimingOptions,
@@ -46,7 +55,6 @@ type TimerHandle = ReturnType<typeof setInterval>;
 type WaSocket = Awaited<ReturnType<typeof createWaSocket>>;
 
 export type ManagedWhatsAppListener = ActiveWebListener & {
-  close?: () => Promise<void>;
   onClose?: Promise<WebListenerCloseReason>;
   signalClose?: (reason?: WebListenerCloseReason) => void;
 };
@@ -67,6 +75,21 @@ type WhatsAppLiveConnection = {
   backgroundTasks: Set<Promise<unknown>>;
   closePromise: Promise<WebListenerCloseReason>;
   resolveClose: (reason: WebListenerCloseReason) => void;
+  socketClosed: boolean;
+};
+
+type WhatsAppSocketCleanup = Pick<WhatsAppLiveConnection, "sock" | "socketClosed">;
+
+type WhatsAppOpenConnectionParams = {
+  connectionId: string;
+  createListener: (context: {
+    sock: WASocket;
+    connection: WhatsAppLiveConnection;
+  }) => Promise<ManagedWhatsAppListener>;
+  onHeartbeat?: (snapshot: WhatsAppConnectionSnapshot) => void;
+  onWatchdogTimeout?: (snapshot: WhatsAppConnectionSnapshot) => void;
+  getMessage?: (key: WAMessageKey) => Promise<proto.IMessage | undefined>;
+  cachedGroupMetadata?: (jid: string) => Promise<GroupMetadata | undefined>;
 };
 
 type WhatsAppConnectionSnapshot = {
@@ -102,26 +125,8 @@ type WhatsAppReconnectAttemptDecision = {
   healthState: "stopped" | "reconnecting";
 };
 
-type LoginSocketRestartKind = "post-pairing" | "timeout";
-
 function createNeverResolvePromise<T>(): Promise<T> {
   return new Promise<T>(() => {});
-}
-
-function getLoginSocketRestartKind(statusCode: number | undefined): LoginSocketRestartKind | null {
-  if (statusCode === POST_PAIRING_RESTART_STATUS) {
-    return "post-pairing";
-  }
-  if (statusCode === TIMED_OUT_STATUS) {
-    return "timeout";
-  }
-  return null;
-}
-
-function getLoginSocketRestartMessage(kind: LoginSocketRestartKind): string {
-  return kind === "timeout"
-    ? WHATSAPP_LOGIN_TIMEOUT_RESTART_MESSAGE
-    : WHATSAPP_LOGIN_RESTART_MESSAGE;
 }
 
 type SocketActivityEmitter = {
@@ -130,47 +135,16 @@ type SocketActivityEmitter = {
   removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
 };
 
-function createLiveConnection(params: {
-  connectionId: string;
-  sock: WASocket;
-  listener: ManagedWhatsAppListener;
-  openedAfterRecentInbound: boolean;
-}): WhatsAppLiveConnection {
-  let closeResolved = false;
-  let resolveClosePromise = (_reason: WebListenerCloseReason) => {};
-  const closePromise = new Promise<WebListenerCloseReason>((resolve) => {
-    resolveClosePromise = (reason: WebListenerCloseReason) => {
-      if (closeResolved) {
-        return;
-      }
-      closeResolved = true;
-      resolve(reason);
-    };
-  });
-
-  return {
-    connectionId: params.connectionId,
-    startedAt: Date.now(),
-    sock: params.sock,
-    listener: params.listener,
-    heartbeat: null,
-    watchdogTimer: null,
-    lastInboundAt: null,
-    lastTransportActivityAt: Date.now(),
-    handledMessages: 0,
-    unregisterUnhandled: null,
-    unregisterTransportActivity: null,
-    openedAfterRecentInbound: params.openedAfterRecentInbound,
-    backgroundTasks: new Set<Promise<unknown>>(),
-    closePromise,
-    resolveClose: resolveClosePromise,
-  };
+async function closeWebSocketBestEffort(sock: { ws?: { close?: () => void | Promise<void> } }) {
+  try {
+    await sock.ws?.close?.();
+  } catch {}
 }
 
 export function closeWaSocket(
   sock:
     | {
-        end?: (error: Error | undefined) => void;
+        end?: (error: Error | undefined) => void | Promise<void>;
         ws?: { close?: () => void };
       }
     | null
@@ -178,28 +152,19 @@ export function closeWaSocket(
 ): void {
   try {
     if (typeof sock?.end === "function") {
-      sock.end(new Error("OpenClaw WhatsApp socket close"));
+      void Promise.resolve(sock.end(new Error("OpenClaw WhatsApp socket close"))).catch(
+        async () => await closeWebSocketBestEffort(sock),
+      );
       return;
     }
-    sock?.ws?.close?.();
-  } catch {
-    // ignore best-effort shutdown failures
+  } catch {}
+  if (sock) {
+    void closeWebSocketBestEffort(sock);
   }
 }
 
-export function closeWaSocketSoon(
-  sock:
-    | {
-        end?: (error: Error | undefined) => void;
-        ws?: { close?: () => void };
-      }
-    | null
-    | undefined,
-  delayMs = 500,
-): void {
-  setTimeout(() => {
-    closeWaSocket(sock);
-  }, delayMs);
+function stoppedControllerError(): Error {
+  return new Error("WhatsApp connection controller is shutting down");
 }
 
 type WhatsAppLoginWaitResult =
@@ -221,6 +186,37 @@ type WhatsAppLoginWaitResult =
       error: unknown;
     };
 
+type CredentialPersistenceFailure = { error: unknown };
+
+async function waitForLoginSocket(params: {
+  wait: () => Promise<void>;
+  credentialPersistenceFailure?: Promise<CredentialPersistenceFailure>;
+}): Promise<void> {
+  if (!params.credentialPersistenceFailure) {
+    await params.wait();
+    return;
+  }
+  const outcome = await Promise.race([
+    params.wait().then(() => ({ kind: "connected" }) as const),
+    params.credentialPersistenceFailure.then((failure) => ({
+      kind: "credential-persistence-failed" as const,
+      failure,
+    })),
+  ]);
+  if (outcome.kind === "credential-persistence-failed") {
+    throw outcome.failure.error;
+  }
+}
+
+function throwIfCredentialPersistenceFailed(
+  getFailure?: () => CredentialPersistenceFailure | null,
+): void {
+  const failure = getFailure?.();
+  if (failure) {
+    throw failure.error;
+  }
+}
+
 export async function waitForWhatsAppLoginResult(params: {
   sock: WaSocket;
   authDir: string;
@@ -228,29 +224,29 @@ export async function waitForWhatsAppLoginResult(params: {
   verbose: boolean;
   runtime: RuntimeEnv;
   waitForConnection?: typeof waitForWaConnection;
-  createSocket?: typeof createWaSocket;
   socketTiming?: WhatsAppSocketTimingOptions;
   onQr?: (qr: string) => void;
   onSocketReplaced?: (sock: WaSocket) => void;
+  beforeCredentialPersistence?: () => Promise<void>;
+  onCredentialPersistenceError?: (error: unknown) => void;
+  onCredentialPersistenceTask?: (task: Promise<unknown>) => void;
+  waitForCredentialPersistence?: () => Promise<void>;
+  credentialPersistenceFailure?: Promise<CredentialPersistenceFailure>;
+  getCredentialPersistenceFailure?: () => CredentialPersistenceFailure | null;
 }): Promise<WhatsAppLoginWaitResult> {
   const wait = params.waitForConnection ?? waitForWaConnection;
-  const createSocket = params.createSocket ?? createWaSocket;
   let currentSock = params.sock;
-  let postPairingRestarted = false;
-  let timeoutRestarted = false;
-  let loggedOutRestarted = false;
+  const restartedStatuses = new Set<number>();
 
-  const replaceLoginSocket = async (
-    opts: { closeCurrent?: boolean } = {},
-  ): Promise<WhatsAppLoginWaitResult | null> => {
-    if (opts.closeCurrent ?? true) {
-      closeWaSocket(currentSock);
-    }
+  const replaceLoginSocket = async (): Promise<WhatsAppLoginWaitResult | null> => {
     try {
-      currentSock = await createSocket(false, params.verbose, {
+      currentSock = await createWaSocket(false, params.verbose, {
         authDir: params.authDir,
         ...params.socketTiming,
         onQr: params.onQr,
+        beforeCredentialPersistence: params.beforeCredentialPersistence,
+        onCredentialPersistenceError: params.onCredentialPersistenceError,
+        onCredentialPersistenceTask: params.onCredentialPersistenceTask,
       });
       params.onSocketReplaced?.(currentSock);
       return null;
@@ -266,9 +262,14 @@ export async function waitForWhatsAppLoginResult(params: {
 
   while (true) {
     try {
-      await wait(currentSock, { timeout: "none" });
-      // Socket open only proves in-memory auth; require persisted creds before success.
+      await waitForLoginSocket({
+        wait: async () => await wait(currentSock, { timeout: "none" }),
+        credentialPersistenceFailure: params.credentialPersistenceFailure,
+      });
+      await params.waitForCredentialPersistence?.();
+      throwIfCredentialPersistenceFailed(params.getCredentialPersistenceFailure);
       const persistedAuth = await readWebAuthExistsForDecision(params.authDir);
+      throwIfCredentialPersistenceFailed(params.getCredentialPersistenceFailure);
       if (persistedAuth.outcome === "unstable") {
         return {
           outcome: "failed",
@@ -285,31 +286,26 @@ export async function waitForWhatsAppLoginResult(params: {
       }
       return {
         outcome: "connected",
-        restarted: postPairingRestarted || timeoutRestarted || loggedOutRestarted,
+        restarted: restartedStatuses.size > 0,
         sock: currentSock,
       };
     } catch (err) {
       const statusCode = getStatusCode(err);
-      const restartKind = getLoginSocketRestartKind(statusCode);
-      const canRestart =
-        (restartKind === "post-pairing" && !postPairingRestarted) ||
-        (restartKind === "timeout" && !timeoutRestarted);
-      if (restartKind && canRestart) {
-        if (restartKind === "post-pairing") {
-          postPairingRestarted = true;
-        } else {
-          timeoutRestarted = true;
-        }
-        params.runtime.log(info(getLoginSocketRestartMessage(restartKind)));
-        const replacementFailure = await replaceLoginSocket();
-        if (replacementFailure) {
-          return replacementFailure;
-        }
-        continue;
-      }
-
-      if (statusCode === LOGGED_OUT_STATUS) {
-        if (loggedOutRestarted) {
+      if (
+        (statusCode === POST_PAIRING_RESTART_STATUS || statusCode === TIMED_OUT_STATUS) &&
+        !restartedStatuses.has(statusCode)
+      ) {
+        restartedStatuses.add(statusCode);
+        params.runtime.log(
+          info(
+            statusCode === TIMED_OUT_STATUS
+              ? WHATSAPP_LOGIN_TIMEOUT_RESTART_MESSAGE
+              : WHATSAPP_LOGIN_RESTART_MESSAGE,
+          ),
+        );
+        closeWaSocket(currentSock);
+      } else if (statusCode === LOGGED_OUT_STATUS) {
+        if (restartedStatuses.has(LOGGED_OUT_STATUS)) {
           return {
             outcome: "logged-out",
             message: WHATSAPP_LOGGED_OUT_RELINK_MESSAGE,
@@ -322,6 +318,7 @@ export async function waitForWhatsAppLoginResult(params: {
           authDir: params.authDir,
           isLegacyAuthDir: params.isLegacyAuthDir,
           runtime: params.runtime,
+          beforeCredentialPersistence: params.beforeCredentialPersistence,
         });
         if (!cleared) {
           const existingAuth = await readWebAuthExistsForDecision(params.authDir);
@@ -340,20 +337,20 @@ export async function waitForWhatsAppLoginResult(params: {
             };
           }
         }
-        loggedOutRestarted = true;
-        const replacementFailure = await replaceLoginSocket({ closeCurrent: false });
-        if (replacementFailure) {
-          return replacementFailure;
-        }
-        continue;
+        restartedStatuses.add(LOGGED_OUT_STATUS);
+      } else {
+        return {
+          outcome: "failed",
+          message: formatError(err),
+          statusCode,
+          error: err,
+        };
       }
 
-      return {
-        outcome: "failed",
-        message: formatError(err),
-        statusCode,
-        error: err,
-      };
+      const replacementFailure = await replaceLoginSocket();
+      if (replacementFailure) {
+        return replacementFailure;
+      }
     }
   }
 }
@@ -363,15 +360,7 @@ export class WhatsAppConnectionController {
   readonly authDir: string;
   readonly socketRef: { current: WASocket | null };
 
-  private readonly reconnectPolicy: ReconnectPolicy;
-  private readonly heartbeatSeconds: number;
-  private readonly keepAlive: boolean;
-  private readonly transportTimeoutMs: number;
-  private readonly messageTimeoutMs: number;
   private readonly appSilenceTimeoutMs: number;
-  private readonly watchdogCheckMs: number;
-  private readonly verbose: boolean;
-  private readonly abortSignal?: AbortSignal;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly isNonRetryableStatus: (statusCode: unknown) => boolean;
   private readonly socketTiming: Required<WhatsAppSocketTimingOptions>;
@@ -379,53 +368,60 @@ export class WhatsAppConnectionController {
   private readonly disconnectRetryController = new AbortController();
 
   private current: WhatsAppLiveConnection | null = null;
+  private runtimeContextLease: { dispose: () => void } | null = null;
+  private pendingOwnerContextLease: { dispose: () => void } | null = null;
+  private connectionOwnerLease: WhatsAppConnectionOwnerLease | null = null;
+  private retainedOwnerReleaseLease: WhatsAppConnectionOwnerLease | null = null;
+  private connectionOwnerLeasePromise: Promise<void> | null = null;
+  private connectionSetupPromise: Promise<WhatsAppLiveConnection> | null = null;
+  private pendingSocketCleanup: WhatsAppSocketCleanup | null = null;
+  private shuttingDown = false;
+  private readonly ownerAcquireAbortController = new AbortController();
+  private readonly setupAbortController = new AbortController();
   private reconnectAttempts = 0;
   private lastHandledInboundAt: number | null = null;
 
-  constructor(params: {
-    accountId: string;
-    authDir: string;
-    verbose: boolean;
-    keepAlive: boolean;
-    heartbeatSeconds: number;
-    transportTimeoutMs: number;
-    messageTimeoutMs: number;
-    watchdogCheckMs: number;
-    reconnectPolicy: ReconnectPolicy;
-    abortSignal?: AbortSignal;
-    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-    isNonRetryableStatus?: (statusCode: unknown) => boolean;
-    socketTiming?: WhatsAppSocketTimingOptions;
-  }) {
+  constructor(
+    private readonly params: {
+      accountId: string;
+      authDir: string;
+      verbose: boolean;
+      keepAlive: boolean;
+      heartbeatSeconds: number;
+      transportTimeoutMs: number;
+      messageTimeoutMs: number;
+      watchdogCheckMs: number;
+      reconnectPolicy: ReconnectPolicy;
+      abortSignal?: AbortSignal;
+      sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+      isNonRetryableStatus?: (statusCode: unknown) => boolean;
+      socketTiming?: WhatsAppSocketTimingOptions;
+    },
+  ) {
     this.accountId = params.accountId;
     this.authDir = params.authDir;
-    this.verbose = params.verbose;
-    this.keepAlive = params.keepAlive;
-    this.heartbeatSeconds = params.heartbeatSeconds;
-    this.transportTimeoutMs = params.transportTimeoutMs;
-    this.messageTimeoutMs = params.messageTimeoutMs;
     this.appSilenceTimeoutMs = params.messageTimeoutMs * 4;
-    this.watchdogCheckMs = params.watchdogCheckMs;
-    this.reconnectPolicy = params.reconnectPolicy;
-    this.abortSignal = params.abortSignal;
-    this.sleep = params.sleep ?? ((ms: number, signal?: AbortSignal) => sleepWithAbort(ms, signal));
+    this.sleep = params.sleep ?? sleepWithAbort;
     this.isNonRetryableStatus = params.isNonRetryableStatus ?? (() => false);
     this.socketTiming = {
       ...DEFAULT_WHATSAPP_SOCKET_TIMING,
       ...params.socketTiming,
     };
     this.socketRef = { current: null };
-    this.abortPromise =
-      params.abortSignal &&
-      new Promise<"aborted">((resolve) => {
-        params.abortSignal?.addEventListener("abort", () => resolve("aborted"), { once: true });
-      });
-
-    if (params.abortSignal?.aborted) {
-      this.stopDisconnectRetries();
-    } else {
-      params.abortSignal?.addEventListener("abort", () => this.stopDisconnectRetries(), {
-        once: true,
+    const abortSignal = params.abortSignal;
+    if (abortSignal) {
+      this.abortPromise = new Promise<"aborted">((resolve) => {
+        const stop = () => {
+          resolve("aborted");
+          this.stopDisconnectRetries();
+          this.ownerAcquireAbortController.abort(abortSignal.reason);
+          this.setupAbortController.abort(abortSignal.reason);
+        };
+        if (abortSignal.aborted) {
+          stop();
+        } else {
+          abortSignal.addEventListener("abort", stop, { once: true });
+        }
       });
     }
   }
@@ -439,9 +435,7 @@ export class WhatsAppConnectionController {
   }
 
   getSelfIdentity(): WhatsAppSelfIdentity | null {
-    const user = this.socketRef.current?.user as
-      | { id?: string | null; lid?: string | null }
-      | undefined;
+    const user = this.socketRef.current?.user;
     if (!user) {
       return null;
     }
@@ -450,10 +444,6 @@ export class WhatsAppConnectionController {
     if (!jid && !lid) {
       return null;
     }
-    // Pre-resolve via the controller's authDir so e164 is populated from the
-    // auth-state PN<->LID mapping. That lets `identitiesOverlap()` recognize a
-    // successor logged into the same account even when the original socket
-    // exposes only the PN form and the successor exposes only the LID form.
     const resolved = resolveComparableIdentity({ jid, lid }, this.authDir);
     return { jid: resolved.jid, lid: resolved.lid, e164: resolved.e164 };
   }
@@ -463,12 +453,14 @@ export class WhatsAppConnectionController {
   }
 
   isStopRequested(): boolean {
-    return this.abortSignal?.aborted === true;
+    return this.params.abortSignal?.aborted === true;
   }
 
   shouldRetryDisconnect(): boolean {
     return (
-      this.keepAlive && !this.isStopRequested() && !this.disconnectRetryController.signal.aborted
+      this.params.keepAlive &&
+      !this.isStopRequested() &&
+      !this.disconnectRetryController.signal.aborted
     );
   }
 
@@ -520,59 +512,135 @@ export class WhatsAppConnectionController {
     this.current.unregisterUnhandled = unregister;
   }
 
-  async openConnection(params: {
-    connectionId: string;
-    createListener: (context: {
-      sock: WASocket;
-      connection: WhatsAppLiveConnection;
-    }) => Promise<ManagedWhatsAppListener>;
-    onHeartbeat?: (snapshot: WhatsAppConnectionSnapshot) => void;
-    onWatchdogTimeout?: (snapshot: WhatsAppConnectionSnapshot) => void;
-    getMessage?: (key: WAMessageKey) => Promise<proto.IMessage | undefined>;
-    cachedGroupMetadata?: (jid: string) => Promise<GroupMetadata | undefined>;
-  }): Promise<WhatsAppLiveConnection> {
+  async openConnection(params: WhatsAppOpenConnectionParams): Promise<WhatsAppLiveConnection> {
+    if (this.shuttingDown) {
+      throw stoppedControllerError();
+    }
+    if (this.connectionSetupPromise) {
+      throw new Error("WhatsApp connection setup is already in progress");
+    }
+    const setupPromise = this.openConnectionOwned(params);
+    this.connectionSetupPromise = setupPromise;
+    try {
+      return await setupPromise;
+    } finally {
+      this.connectionSetupPromise = null;
+    }
+  }
+
+  private async openConnectionOwned(
+    params: WhatsAppOpenConnectionParams,
+  ): Promise<WhatsAppLiveConnection> {
+    await this.ensureConnectionOwnership();
+    this.throwIfSetupStopped();
+    await this.finishPendingSocketCleanup();
+    this.throwIfSetupStopped();
     if (this.current) {
       await this.closeCurrentConnection();
     }
+    this.throwIfSetupStopped();
 
     let sock: WaSocket | null = null;
     let connection: WhatsAppLiveConnection | null = null;
     try {
-      sock = await createWaSocket(false, this.verbose, {
+      sock = await createWaSocket(false, this.params.verbose, {
         authDir: this.authDir,
         ...this.socketTiming,
         ...(params.getMessage ? { getMessage: params.getMessage } : {}),
         ...(params.cachedGroupMetadata ? { cachedGroupMetadata: params.cachedGroupMetadata } : {}),
       });
-      await waitForWaConnection(sock, { timeoutMs: this.socketTiming.connectTimeoutMs });
-
+      this.throwIfSetupStopped();
+      await this.waitForSetupStep(
+        waitForWaConnection(sock, { timeoutMs: this.socketTiming.connectTimeoutMs }),
+      );
+      this.throwIfSetupStopped();
       this.socketRef.current = sock;
       const placeholderListener = {} as ManagedWhatsAppListener;
-      connection = createLiveConnection({
+      const openedAfterRecentInbound =
+        this.reconnectAttempts > 0 &&
+        this.lastHandledInboundAt !== null &&
+        Date.now() - this.lastHandledInboundAt <= this.appSilenceTimeoutMs;
+      const close = createDeferred<WebListenerCloseReason>();
+      connection = {
         connectionId: params.connectionId,
+        startedAt: Date.now(),
         sock,
         listener: placeholderListener,
-        openedAfterRecentInbound: this.isOpeningAfterRecentInbound(),
-      });
-      const listener = await params.createListener({ sock, connection });
+        heartbeat: null,
+        watchdogTimer: null,
+        lastInboundAt: null,
+        lastTransportActivityAt: Date.now(),
+        handledMessages: 0,
+        unregisterUnhandled: null,
+        unregisterTransportActivity: null,
+        openedAfterRecentInbound,
+        backgroundTasks: new Set<Promise<unknown>>(),
+        closePromise: close.promise,
+        resolveClose: close.resolve,
+        socketClosed: false,
+      };
+      const listenerTask = params.createListener({ sock, connection });
+      let listener: ManagedWhatsAppListener;
+      try {
+        listener = await this.waitForSetupStep(listenerTask);
+      } catch (error) {
+        if (this.setupAbortController.signal.aborted) {
+          void listenerTask.then((lateListener) => lateListener.close?.()).catch(() => {});
+        }
+        throw error;
+      }
       connection.listener = listener;
+      this.throwIfSetupStopped();
       this.current = connection;
       connection.unregisterTransportActivity = this.attachTransportActivityListener(sock);
-      registerWhatsAppConnectionController(this.accountId, this);
+      const previousRuntimeContextLease = this.runtimeContextLease;
+      this.runtimeContextLease = registerChannelRuntimeContext({
+        channelRuntime: getWhatsAppChannelRuntime(),
+        channelId: "whatsapp",
+        accountId: this.accountId,
+        capability: WHATSAPP_CONNECTION_CONTROLLER_CAPABILITY,
+        context: this,
+        abortSignal: this.params.abortSignal,
+      });
+      previousRuntimeContextLease?.dispose();
+      this.pendingOwnerContextLease?.dispose();
+      this.pendingOwnerContextLease = null;
       this.startTimers(connection, {
         onHeartbeat: params.onHeartbeat,
         onWatchdogTimeout: params.onWatchdogTimeout,
       });
       return connection;
     } catch (err) {
-      if (this.socketRef.current === sock) {
-        this.socketRef.current = null;
+      try {
+        if (connection && this.current === connection) {
+          await this.closeCurrentConnection();
+        } else {
+          try {
+            await connection?.listener.close?.();
+          } catch {}
+          if (this.socketRef.current === sock) {
+            this.socketRef.current = null;
+          }
+          if (sock) {
+            const cleanup = connection ?? { sock, socketClosed: false };
+            await this.finishSocketCleanup(cleanup);
+          }
+          if (connection?.unregisterUnhandled) {
+            connection.unregisterUnhandled();
+          }
+          connection?.unregisterTransportActivity?.();
+        }
+      } catch (closeError) {
+        if (sock && (!connection || this.current !== connection)) {
+          this.pendingSocketCleanup = connection ?? { sock, socketClosed: false };
+        }
+        const aggregateError = new AggregateError(
+          [err, closeError],
+          "WhatsApp connection setup and close failed",
+          { cause: err },
+        );
+        throw aggregateError;
       }
-      closeWaSocket(sock);
-      if (connection?.unregisterUnhandled) {
-        connection.unregisterUnhandled();
-      }
-      connection?.unregisterTransportActivity?.();
       throw err;
     }
   }
@@ -597,18 +665,11 @@ export class WhatsAppConnectionController {
   }
 
   normalizeCloseReason(reason: WebListenerCloseReason): NormalizedConnectionCloseReason {
-    const statusCode =
-      (typeof reason === "object" && reason && "status" in reason
-        ? (reason as { status?: number }).status
-        : undefined) ?? undefined;
+    const statusCode = reason?.status ?? undefined;
     return {
       statusCode,
       statusLabel: typeof statusCode === "number" ? statusCode : "unknown",
-      isLoggedOut:
-        typeof reason === "object" &&
-        reason !== null &&
-        "isLoggedOut" in reason &&
-        (reason as { isLoggedOut?: boolean }).isLoggedOut === true,
+      isLoggedOut: reason.isLoggedOut,
       error: reason?.error,
       errorText: formatError(reason),
     };
@@ -622,7 +683,7 @@ export class WhatsAppConnectionController {
     }
 
     const current = this.current;
-    if (current && Date.now() - current.startedAt > this.heartbeatSeconds * 1000) {
+    if (current && Date.now() - current.startedAt > this.params.heartbeatSeconds * 1000) {
       this.reconnectAttempts = 0;
     }
 
@@ -645,23 +706,7 @@ export class WhatsAppConnectionController {
       };
     }
 
-    const retryDecision = this.consumeReconnectAttempt();
-    if (retryDecision.action === "stop") {
-      return {
-        action: "stop",
-        reconnectAttempts: retryDecision.reconnectAttempts,
-        healthState: retryDecision.healthState,
-        normalized,
-      };
-    }
-
-    return {
-      action: "retry",
-      delayMs: retryDecision.delayMs,
-      reconnectAttempts: retryDecision.reconnectAttempts,
-      healthState: retryDecision.healthState,
-      normalized,
-    };
+    return { ...this.consumeReconnectAttempt(), normalized };
   }
 
   resolveSetupErrorDecision(error: unknown): WhatsAppConnectionCloseDecision | "aborted" | null {
@@ -680,8 +725,8 @@ export class WhatsAppConnectionController {
   consumeReconnectAttempt(): WhatsAppReconnectAttemptDecision {
     this.reconnectAttempts += 1;
     if (
-      this.reconnectPolicy.maxAttempts > 0 &&
-      this.reconnectAttempts >= this.reconnectPolicy.maxAttempts
+      this.params.reconnectPolicy.maxAttempts > 0 &&
+      this.reconnectAttempts >= this.params.reconnectPolicy.maxAttempts
     ) {
       return {
         action: "stop",
@@ -692,7 +737,7 @@ export class WhatsAppConnectionController {
 
     return {
       action: "retry",
-      delayMs: computeBackoff(this.reconnectPolicy, this.reconnectAttempts),
+      delayMs: computeBackoff(this.params.reconnectPolicy, this.reconnectAttempts),
       reconnectAttempts: this.reconnectAttempts,
       healthState: "reconnecting",
     };
@@ -713,38 +758,148 @@ export class WhatsAppConnectionController {
       return;
     }
     this.current = null;
-
+    this.pendingSocketCleanup = connection;
     if (this.socketRef.current === connection.sock) {
       this.socketRef.current = null;
     }
     connection.unregisterUnhandled?.();
     connection.unregisterTransportActivity?.();
-    if (connection.heartbeat) {
-      clearInterval(connection.heartbeat);
-    }
-    if (connection.watchdogTimer) {
-      clearInterval(connection.watchdogTimer);
-    }
+    clearInterval(connection.heartbeat ?? undefined);
+    clearInterval(connection.watchdogTimer ?? undefined);
     if (connection.backgroundTasks.size > 0) {
-      await Promise.allSettled(connection.backgroundTasks);
+      await raceWithTimeout(Promise.allSettled(connection.backgroundTasks), 15_000, () => {
+        getChildLogger({ module: "whatsapp" }).warn(
+          "Last-route writes timed out; continuing teardown",
+        );
+      });
       connection.backgroundTasks.clear();
     }
     try {
       await connection.listener.close?.();
-    } catch {
-      // best-effort close
+    } catch {}
+    await this.finishSocketCleanup(connection);
+    if (this.pendingSocketCleanup === connection) {
+      this.pendingSocketCleanup = null;
     }
-    closeWaSocket(connection.sock);
   }
 
   async waitBeforeRetry(delayMs: number): Promise<void> {
-    await this.sleep(delayMs, this.abortSignal);
+    await this.sleep(delayMs, this.params.abortSignal);
   }
 
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    const stoppedError = stoppedControllerError();
+    this.ownerAcquireAbortController.abort(stoppedError);
+    this.setupAbortController.abort(stoppedError);
     this.stopDisconnectRetries();
+    await this.connectionSetupPromise?.catch(() => {});
+    await this.connectionOwnerLeasePromise?.catch(() => {});
     await this.closeCurrentConnection();
-    unregisterWhatsAppConnectionController(this.accountId, this);
+    await this.finishPendingSocketCleanup();
+    try {
+      this.runtimeContextLease?.dispose();
+    } finally {
+      this.runtimeContextLease = null;
+      try {
+        this.pendingOwnerContextLease?.dispose();
+      } finally {
+        this.pendingOwnerContextLease = null;
+        if (this.connectionOwnerLease) {
+          await this.connectionOwnerLease.release();
+          this.connectionOwnerLease = null;
+        }
+        if (this.retainedOwnerReleaseLease) {
+          await this.retainedOwnerReleaseLease.release();
+          this.retainedOwnerReleaseLease = null;
+        }
+      }
+    }
+  }
+
+  private async finishSocketCleanup(cleanup: WhatsAppSocketCleanup): Promise<void> {
+    if (!cleanup.socketClosed) {
+      await closeWhatsAppSocketAndWait(cleanup.sock, "OpenClaw WhatsApp socket close");
+      cleanup.socketClosed = true;
+    }
+    const queueResult = await waitForCredsSaveQueueWithTimeout(this.authDir);
+    if (queueResult === "timed_out") {
+      throw new Error("WhatsApp credential persistence did not drain before owner release");
+    }
+  }
+
+  private async finishPendingSocketCleanup(): Promise<void> {
+    const cleanup = this.pendingSocketCleanup;
+    if (!cleanup) {
+      return;
+    }
+    await this.finishSocketCleanup(cleanup);
+    if (this.pendingSocketCleanup === cleanup) {
+      this.pendingSocketCleanup = null;
+    }
+  }
+
+  private throwIfSetupStopped(): void {
+    if (this.shuttingDown || this.setupAbortController.signal.aborted) {
+      throw stoppedControllerError();
+    }
+  }
+
+  private async waitForSetupStep<T>(task: Promise<T>): Promise<T> {
+    this.throwIfSetupStopped();
+    return await racePromiseWithAbortSignal(
+      task,
+      this.setupAbortController.signal,
+      stoppedControllerError,
+    );
+  }
+
+  private async ensureConnectionOwnership(): Promise<void> {
+    if (this.retainedOwnerReleaseLease) {
+      await this.retainedOwnerReleaseLease.release();
+      this.retainedOwnerReleaseLease = null;
+    }
+    if (this.connectionOwnerLease) {
+      return;
+    }
+    if (!this.connectionOwnerLeasePromise) {
+      this.connectionOwnerLeasePromise = (async () => {
+        const ownerLease = await acquireWhatsAppGatewayConnectionOwner(
+          this.authDir,
+          this.ownerAcquireAbortController.signal,
+        );
+        try {
+          if (this.shuttingDown) {
+            throw stoppedControllerError();
+          }
+          this.pendingOwnerContextLease = registerChannelRuntimeContext({
+            channelRuntime: getWhatsAppChannelRuntime(),
+            channelId: "whatsapp",
+            accountId: this.accountId,
+            capability: WHATSAPP_CONNECTION_OWNER_PENDING_CAPABILITY,
+            context: true,
+            abortSignal: this.params.abortSignal,
+          });
+          this.connectionOwnerLease = ownerLease;
+        } catch (error) {
+          try {
+            await ownerLease.release();
+          } catch (releaseError) {
+            this.retainedOwnerReleaseLease = ownerLease;
+            const aggregateError = new AggregateError(
+              [error, releaseError],
+              "WhatsApp connection ownership setup and release failed",
+              { cause: error },
+            );
+            throw aggregateError;
+          }
+          throw error;
+        }
+      })().finally(() => {
+        this.connectionOwnerLeasePromise = null;
+      });
+    }
+    await this.connectionOwnerLeasePromise;
   }
 
   private startTimers(
@@ -754,7 +909,7 @@ export class WhatsAppConnectionController {
       onWatchdogTimeout?: (snapshot: WhatsAppConnectionSnapshot) => void;
     },
   ): void {
-    if (!this.keepAlive) {
+    if (!this.params.keepAlive) {
       return;
     }
 
@@ -764,7 +919,7 @@ export class WhatsAppConnectionController {
         return;
       }
       hooks.onHeartbeat?.(snapshot);
-    }, this.heartbeatSeconds * 1000);
+    }, this.params.heartbeatSeconds * 1000);
 
     connection.watchdogTimer = setInterval(() => {
       const now = Date.now();
@@ -772,9 +927,12 @@ export class WhatsAppConnectionController {
       const appBaselineAt = connection.lastInboundAt ?? connection.startedAt;
       const appSilentForMs = now - appBaselineAt;
       const appSilenceTimeoutMs = connection.openedAfterRecentInbound
-        ? this.messageTimeoutMs
+        ? this.params.messageTimeoutMs
         : this.appSilenceTimeoutMs;
-      if (transportStaleForMs <= this.transportTimeoutMs && appSilentForMs <= appSilenceTimeoutMs) {
+      if (
+        transportStaleForMs <= this.params.transportTimeoutMs &&
+        appSilentForMs <= appSilenceTimeoutMs
+      ) {
         return;
       }
       const snapshot = this.getCurrentSnapshot(connection);
@@ -787,7 +945,7 @@ export class WhatsAppConnectionController {
         isLoggedOut: false,
         error: WHATSAPP_WATCHDOG_TIMEOUT_ERROR,
       });
-    }, this.watchdogCheckMs);
+    }, this.params.watchdogCheckMs);
   }
 
   private attachTransportActivityListener(sock: WASocket): (() => void) | null {
@@ -806,13 +964,6 @@ export class WhatsAppConnectionController {
       }
       ws.removeListener?.("frame", noteActivity);
     };
-  }
-
-  private isOpeningAfterRecentInbound(): boolean {
-    if (this.reconnectAttempts <= 0 || this.lastHandledInboundAt === null) {
-      return false;
-    }
-    return Date.now() - this.lastHandledInboundAt <= this.appSilenceTimeoutMs;
   }
 
   private stopDisconnectRetries(): void {

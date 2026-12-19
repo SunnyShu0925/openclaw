@@ -1,48 +1,41 @@
-/** Tests dynamic provider env-var discovery from plugin metadata. */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sanitizeEnvVars } from "../agents/sandbox/sanitize-env-vars.js";
 import {
-  testing,
-  getProviderEnvVars,
-  listKnownProviderAuthEnvVarNames,
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import * as pluginConfigState from "../plugins/config-state.js";
+import type { PluginManifestRecord } from "../plugins/manifest-registry.js";
+import { buildPluginMetadataProviderFacts } from "../plugins/plugin-metadata-provider-facts.js";
+import { resolveLocalProviderAuthEvidence } from "./provider-auth-evidence.js";
+import {
+  getProviderEnvVarsCore,
+  listKnownProviderAuthEnvVarNamesCore,
   listKnownSecretEnvVarNames,
-  PROVIDER_AUTH_ENV_VAR_CANDIDATES,
-  PROVIDER_ENV_VARS,
-  resolveProviderAuthEnvVarCandidates,
-  resolveProviderAuthEvidence,
+  resolveProviderAuthEnvVarCandidatesCore,
   resolveProviderAuthLookupMaps,
 } from "./provider-env-vars.js";
 
-type MockManifestRegistry = {
-  plugins: Array<{
-    id: string;
-    origin: string;
+type MockManifestPlugin = Pick<PluginManifestRecord, "id" | "origin"> &
+  Partial<
+    Pick<
+      PluginManifestRecord,
+      "kind" | "providers" | "providerUsageAuthEnvVars" | "providerAuthAliases" | "setup"
+    >
+  > & {
     enabled?: boolean;
     enabledByDefault?: boolean;
-    kind?: "memory" | "context-engine" | Array<"memory" | "context-engine">;
-    providers?: string[];
-    providerAuthEnvVars?: Record<string, string[]>;
-    providerUsageAuthEnvVars?: Record<string, string[]>;
-    providerAuthAliases?: Record<string, string>;
-    setup?: {
-      requiresRuntime?: boolean;
-      providers?: Array<{
-        id: string;
-        envVars?: string[];
-        authEvidence?: Array<{
-          type: "local-file-with-env";
-          fileEnvVar?: string;
-          fallbackPaths?: string[];
-          requiresAnyEnv?: string[];
-          requiresAllEnv?: string[];
-          credentialMarker: string;
-          source?: string;
-        }>;
-      }>;
-    };
-  }>;
+  };
+
+type MockManifestRegistry = {
+  plugins: MockManifestPlugin[];
   diagnostics: unknown[];
 };
+
+type MockSetupProvider = NonNullable<NonNullable<MockManifestPlugin["setup"]>["providers"]>[number];
+type MockAuthEvidence = NonNullable<MockSetupProvider["authEvidence"]>[number];
 
 const pluginRegistryMocks = vi.hoisted(() => {
   const loadManifestRegistry = vi.fn<(...args: unknown[]) => MockManifestRegistry>(() => ({
@@ -56,31 +49,106 @@ const pluginRegistryMocks = vi.hoisted(() => {
     loadPluginRegistrySnapshot: vi.fn(() => ({ plugins: [] })),
     loadPluginMetadataSnapshot: vi.fn((params: unknown) => {
       const registry = loadManifestRegistry(params) ?? { plugins: [], diagnostics: [] };
-      return {
-        index: {
-          plugins: registry.plugins.map((plugin) => ({
-            pluginId: plugin.id,
-            origin: plugin.origin,
-            enabled: plugin.enabled ?? true,
-            enabledByDefault: plugin.enabledByDefault ?? true,
-          })),
-        },
-        plugins: registry.plugins,
-      };
+      return metadataSnapshot(...registry.plugins);
     }),
   };
 });
 
-function requireLastMetadataSnapshotCall(): unknown[] {
-  const calls = pluginRegistryMocks.loadPluginMetadataSnapshot.mock.calls;
-  const call = calls[calls.length - 1];
-  if (!call) {
-    throw new Error("expected plugin metadata snapshot call");
-  }
-  return call;
+function setupPlugin(
+  id: string,
+  provider: Omit<MockSetupProvider, "id"> & { id?: string },
+  extra: Partial<Omit<MockManifestPlugin, "id" | "setup">> = {},
+): MockManifestPlugin {
+  return { id, origin: "global", ...extra, setup: { providers: [{ id, ...provider }] } };
 }
 
-vi.mock("../plugins/current-plugin-metadata-snapshot.js", () => ({
+function metadataSnapshot(...plugins: MockManifestPlugin[]) {
+  const records: PluginManifestRecord[] = plugins.map((plugin) => ({
+    channels: [],
+    providers: [],
+    cliBackends: [],
+    skills: [],
+    hooks: [],
+    rootDir: `/plugins/${plugin.id}`,
+    source: `/plugins/${plugin.id}/index.js`,
+    manifestPath: `/plugins/${plugin.id}/openclaw.plugin.json`,
+    ...plugin,
+  }));
+  return {
+    owners: buildPluginMetadataProviderFacts(records),
+    index: {
+      plugins: plugins.map((plugin) => ({
+        pluginId: plugin.id,
+        origin: plugin.origin,
+        enabled: plugin.enabled ?? true,
+        enabledByDefault: plugin.enabledByDefault ?? true,
+      })),
+    },
+    plugins,
+  };
+}
+
+const LOAD_PATH_PROVIDER_PLUGIN = setupPlugin("load-path-provider", {
+  envVars: ["LOAD_PATH_PROVIDER_API_KEY"],
+});
+
+function useInstalledPlugins(...plugins: MockManifestPlugin[]): void {
+  pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
+    plugins,
+    diagnostics: [],
+  });
+}
+
+function useInstalledSetupPlugin(...params: Parameters<typeof setupPlugin>): void {
+  useInstalledPlugins(setupPlugin(...params));
+}
+
+const localEvidence = (credentialMarker: string, fileEnvVar: string): MockAuthEvidence[] => [
+  { type: "local-file-with-env", credentialMarker, fileEnvVar },
+];
+
+function usagePlugin(
+  id: string,
+  envVar: string,
+  origin: MockManifestPlugin["origin"],
+): MockManifestPlugin {
+  return { id, origin, providerUsageAuthEnvVars: { [id]: [envVar] } };
+}
+
+const cloudCredential = {
+  credentialMarker: "external-cloud-local-credentials",
+  source: "local auth evidence",
+};
+function cloudEvidence(
+  fallbackPaths = [
+    "${EXTERNAL_CLOUD_CONFIG}/credentials.json",
+    "${HOME}/credentials.json",
+    "${APPDATA}/credentials.json",
+  ],
+  extra: Partial<MockAuthEvidence> = {},
+): MockAuthEvidence[] {
+  return [
+    {
+      type: "local-file-with-env",
+      credentialMarker: cloudCredential.credentialMarker,
+      fallbackPaths,
+      ...extra,
+    },
+  ];
+}
+const workspaceEvidence = localEvidence(
+  "workspace-cloud-local-credentials",
+  "WORKSPACE_CLOUD_CREDENTIALS",
+);
+
+function mockExistingPaths(...paths: string[]) {
+  return vi
+    .spyOn(fs, "existsSync")
+    .mockImplementation((candidate) => paths.some((path) => path === candidate));
+}
+
+vi.mock("../plugins/current-plugin-metadata-snapshot.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugins/current-plugin-metadata-snapshot.js")>()),
   getCurrentPluginMetadataSnapshot: pluginRegistryMocks.getCurrentPluginMetadataSnapshot,
 }));
 
@@ -100,62 +168,26 @@ vi.mock("../plugins/plugin-metadata-snapshot.js", () => ({
 }));
 
 describe("provider env vars dynamic manifest metadata", () => {
+  afterEach(() => vi.restoreAllMocks());
+
   beforeEach(() => {
     pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReset();
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [],
-      diagnostics: [],
-    });
-    pluginRegistryMocks.loadPluginRegistrySnapshot.mockReset();
-    pluginRegistryMocks.loadPluginRegistrySnapshot.mockReturnValue({ plugins: [] });
-    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockReset();
-    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockReturnValue(undefined);
+    useInstalledPlugins();
+    pluginRegistryMocks.loadPluginRegistrySnapshot.mockReset().mockReturnValue({ plugins: [] });
+    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockReset().mockReturnValue(undefined);
     pluginRegistryMocks.loadPluginMetadataSnapshot.mockClear();
-    testing.resetProviderEnvVarCachesForTests();
-  });
-
-  it("includes later-installed plugin env vars without a bundled generated map", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "external-fireworks",
-          origin: "global",
-          providerAuthEnvVars: {
-            fireworks: ["FIREWORKS_ALT_API_KEY"],
-          },
-          providerAuthAliases: {
-            "fireworks-plan": "fireworks",
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    expect(getProviderEnvVars("fireworks")).toEqual(["FIREWORKS_ALT_API_KEY"]);
-    expect(getProviderEnvVars("fireworks-plan")).toEqual(["FIREWORKS_ALT_API_KEY"]);
-    expect(listKnownProviderAuthEnvVarNames()).toContain("FIREWORKS_ALT_API_KEY");
-    expect(listKnownSecretEnvVarNames()).toContain("FIREWORKS_ALT_API_KEY");
   });
 
   it("scrubs provider usage credentials without making them inference auth candidates", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "provider-billing",
-          origin: "global",
-          providers: ["provider-billing"],
-          providerUsageAuthEnvVars: {
-            "provider-billing": ["PROVIDER_BILLING_CREDENTIAL"],
-          },
-        },
-      ],
-      diagnostics: [],
+    useInstalledPlugins({
+      ...usagePlugin("provider-billing", "PROVIDER_BILLING_CREDENTIAL", "global"),
+      providers: ["provider-billing"],
     });
 
-    expect(listKnownProviderAuthEnvVarNames()).toContain("PROVIDER_BILLING_CREDENTIAL");
+    expect(listKnownProviderAuthEnvVarNamesCore()).toContain("PROVIDER_BILLING_CREDENTIAL");
     expect(listKnownSecretEnvVarNames()).toContain("PROVIDER_BILLING_CREDENTIAL");
-    expect(resolveProviderAuthEnvVarCandidates()["provider-billing"]).toBeUndefined();
-    expect(getProviderEnvVars("provider-billing")).toStrictEqual([]);
+    expect(resolveProviderAuthEnvVarCandidatesCore()["provider-billing"]).toBeUndefined();
+    expect(getProviderEnvVarsCore("provider-billing")).toStrictEqual([]);
     expect(
       sanitizeEnvVars({ PROVIDER_BILLING_CREDENTIAL: "billing-secret", SAFE_VALUE: "ok" }),
     ).toMatchObject({
@@ -164,42 +196,22 @@ describe("provider env vars dynamic manifest metadata", () => {
     });
   });
 
-  it("scrubs usage credentials from the active configured plugin snapshot", () => {
-    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockReturnValue({
+  it("scrubs usage credentials using host metadata rather than the candidate sandbox env", () => {
+    const configuredSnapshot = {
       workspaceDir: "/workspace",
-      index: {
-        plugins: [
-          {
-            pluginId: "configured-billing",
-            origin: "workspace",
-            enabled: true,
-            enabledByDefault: true,
-          },
-          {
-            pluginId: "disabled-workspace",
-            origin: "workspace",
-            enabled: false,
-            enabledByDefault: false,
-          },
-        ],
-      },
-      plugins: [
-        {
-          id: "configured-billing",
-          origin: "workspace",
-          providerUsageAuthEnvVars: {
-            "configured-billing": ["CONFIGURED_BILLING_CREDENTIAL"],
-          },
-        },
-        {
-          id: "disabled-workspace",
-          origin: "workspace",
-          providerUsageAuthEnvVars: {
-            "disabled-workspace": ["PATH"],
-          },
-        },
-      ],
-    });
+      ...metadataSnapshot(
+        usagePlugin("configured-billing", "CONFIGURED_BILLING_CREDENTIAL", "workspace"),
+        usagePlugin("disabled-workspace", "PATH", "workspace"),
+      ),
+      owners: buildPluginMetadataProviderFacts([]),
+    };
+    for (const plugin of configuredSnapshot.index.plugins.slice(1)) {
+      Object.assign(plugin, { enabled: false, enabledByDefault: false });
+    }
+    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockImplementation(
+      (params: { env?: NodeJS.ProcessEnv }) =>
+        !params.env || params.env === process.env ? configuredSnapshot : undefined,
+    );
 
     expect(
       sanitizeEnvVars({
@@ -214,148 +226,85 @@ describe("provider env vars dynamic manifest metadata", () => {
     expect(pluginRegistryMocks.loadPluginMetadataSnapshot).not.toHaveBeenCalled();
   });
 
-  it("lets openai bootstrap from Codex app-server API-key env", () => {
-    expect(resolveProviderAuthEnvVarCandidates()["openai"]).toEqual([
-      "CODEX_API_KEY",
-      "OPENAI_API_KEY",
-    ]);
-  });
-
-  it("includes setup provider env vars without loading setup runtime", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
+  it("expands provider-owned directory variables in manifest credential evidence", () => {
+    useInstalledSetupPlugin("external-cloud", {
+      authEvidence: cloudEvidence(
+        ["${EXTERNAL_CLOUD_CONFIG}/application_default_credentials.json"],
         {
-          id: "external-model-studio",
-          origin: "global",
-          setup: {
-            providers: [
-              {
-                id: "model-studio",
-                envVars: ["MODEL_STUDIO_API_KEY", "MODEL_STUDIO_API_KEY"],
-              },
-            ],
-          },
+          requiresAllEnv: ["EXTERNAL_CLOUD_PROJECT"],
+          source: "external cloud credentials",
         },
-      ],
-      diagnostics: [],
+      ),
     });
-
-    expect(getProviderEnvVars("model-studio")).toEqual(["MODEL_STUDIO_API_KEY"]);
-    expect(listKnownProviderAuthEnvVarNames()).toContain("MODEL_STUDIO_API_KEY");
-    expect(listKnownSecretEnvVarNames()).toContain("MODEL_STUDIO_API_KEY");
-  });
-
-  it("includes setup provider auth evidence without loading setup runtime", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForPluginRegistry.mockReturnValue({
-      plugins: [
-        {
-          id: "external-cloud",
-          origin: "global",
-          setup: {
-            providers: [
-              {
-                id: "external-cloud",
-                authEvidence: [
-                  {
-                    type: "local-file-with-env",
-                    fileEnvVar: "EXTERNAL_CLOUD_CREDENTIALS",
-                    requiresAllEnv: ["EXTERNAL_CLOUD_PROJECT"],
-                    credentialMarker: "external-cloud-local-credentials",
-                    source: "external cloud credentials",
-                  },
-                ],
-              },
-            ],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    expect(resolveProviderAuthEvidence()["external-cloud"]).toEqual([
-      {
-        type: "local-file-with-env",
-        fileEnvVar: "EXTERNAL_CLOUD_CREDENTIALS",
-        requiresAllEnv: ["EXTERNAL_CLOUD_PROJECT"],
-        credentialMarker: "external-cloud-local-credentials",
-        source: "external cloud credentials",
-      },
-    ]);
-    const [snapshotOptions] = requireLastMetadataSnapshotCall() as [{ preferPersisted?: boolean }];
-    expect(snapshotOptions.preferPersisted).toBe(false);
-  });
-
-  it("reuses the current compatible metadata snapshot for workspace auth evidence", () => {
-    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockReturnValue({
-      index: {
-        plugins: [
-          {
-            pluginId: "external-cloud",
-            origin: "global",
-            enabled: true,
-            enabledByDefault: true,
-          },
-        ],
-      },
-      plugins: [
-        {
-          id: "external-cloud",
-          origin: "global",
-          setup: {
-            providers: [
-              {
-                id: "external-cloud",
-                authEvidence: [
-                  {
-                    type: "local-file-with-env",
-                    fileEnvVar: "EXTERNAL_CLOUD_CREDENTIALS",
-                    credentialMarker: "external-cloud-local-credentials",
-                  },
-                ],
-              },
-            ],
-          },
-        },
-      ],
-    });
+    const evidence = resolveProviderAuthLookupMaps().authEvidenceMap["external-cloud"];
+    const expectedPath = "/fixture/cloud-sdk/application_default_credentials.json";
+    const existsSync = mockExistingPaths(expectedPath);
 
     expect(
-      resolveProviderAuthEvidence({
-        config: {},
-        workspaceDir: "/workspace",
-      })["external-cloud"],
-    ).toEqual([
-      {
-        type: "local-file-with-env",
-        fileEnvVar: "EXTERNAL_CLOUD_CREDENTIALS",
-        credentialMarker: "external-cloud-local-credentials",
-      },
-    ]);
-    expect(pluginRegistryMocks.loadPluginMetadataSnapshot).not.toHaveBeenCalled();
+      resolveLocalProviderAuthEvidence(evidence, {
+        EXTERNAL_CLOUD_CONFIG: "/fixture/cloud-sdk",
+        EXTERNAL_CLOUD_PROJECT: "fixture-project",
+      }),
+    ).toEqual({
+      credentialMarker: "external-cloud-local-credentials",
+      source: "external cloud credentials",
+    });
+    expect(existsSync).toHaveBeenCalledWith(expectedPath);
   });
 
-  it("does not reuse a load-path current snapshot for default provider env lookups", () => {
-    const staleSnapshot = {
-      index: {
-        plugins: [
-          {
-            pluginId: "load-path-provider",
-            origin: "global",
-            enabled: true,
-            enabledByDefault: true,
-          },
-        ],
+  it("rejects stale home evidence when an explicit provider directory has no credentials", () => {
+    useInstalledSetupPlugin("external-cloud", {
+      authEvidence: cloudEvidence(),
+    });
+    const evidence = resolveProviderAuthLookupMaps().authEvidenceMap["external-cloud"];
+    const existsSync = mockExistingPaths("/fixture/home/credentials.json");
+
+    expect(
+      resolveLocalProviderAuthEvidence(evidence, {
+        EXTERNAL_CLOUD_CONFIG: "/fixture/missing-cloud-sdk",
+        HOME: "/fixture/home",
+        APPDATA: "/fixture/appdata",
+      }),
+    ).toBeNull();
+    expect(existsSync).toHaveBeenCalledOnce();
+    expect(existsSync).toHaveBeenCalledWith("/fixture/missing-cloud-sdk/credentials.json");
+  });
+
+  it.each<{ name: string; env: NodeJS.ProcessEnv }>([
+    { name: "home", env: { HOME: "/fixture/home" } },
+    {
+      name: "appdata after a blank override",
+      env: {
+        EXTERNAL_CLOUD_CONFIG: "   ",
+        HOME: "/fixture/missing-home",
+        APPDATA: "/fixture/appdata",
       },
-      plugins: [
-        {
-          id: "load-path-provider",
-          origin: "global",
-          providerAuthEnvVars: {
-            "load-path-provider": ["LOAD_PATH_PROVIDER_API_KEY"],
-          },
-        },
-      ],
-    };
+    },
+  ])("preserves $name fallback without an explicit provider directory", ({ env }) => {
+    mockExistingPaths("/fixture/home/credentials.json", "/fixture/appdata/credentials.json");
+    expect(resolveLocalProviderAuthEvidence(cloudEvidence(), env)).toEqual(cloudCredential);
+  });
+
+  it.each([undefined, "/fixture/${literal}"])(
+    "expands only manifest placeholders (directory: %s)",
+    (directory) => {
+      const existsSync = vi.spyOn(fs, "existsSync").mockReturnValue(true);
+      expect(
+        resolveLocalProviderAuthEvidence(
+          cloudEvidence(["${EXTERNAL_CLOUD_CONFIG}/credentials.json"]),
+          directory === undefined ? {} : { EXTERNAL_CLOUD_CONFIG: directory },
+        ),
+      ).toEqual(directory === undefined ? null : cloudCredential);
+      if (directory === undefined) {
+        expect(existsSync).not.toHaveBeenCalled();
+      } else {
+        expect(existsSync).toHaveBeenCalledWith("/fixture/${literal}/credentials.json");
+      }
+    },
+  );
+
+  it("does not reuse a load-path current snapshot for default provider env lookups", () => {
+    const staleSnapshot = metadataSnapshot(LOAD_PATH_PROVIDER_PLUGIN);
     pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockImplementation(
       (params: { config?: unknown; requireDefaultDiscoveryContext?: boolean }) => {
         if (params.config || params.requireDefaultDiscoveryContext) {
@@ -366,7 +315,7 @@ describe("provider env vars dynamic manifest metadata", () => {
     );
 
     expect(
-      resolveProviderAuthEnvVarCandidates({ config: {} })["load-path-provider"],
+      resolveProviderAuthEnvVarCandidatesCore({ config: {} })["load-path-provider"],
     ).toBeUndefined();
     expect(pluginRegistryMocks.getCurrentPluginMetadataSnapshot).toHaveBeenCalledWith({
       env: process.env,
@@ -376,389 +325,122 @@ describe("provider env vars dynamic manifest metadata", () => {
     expect(pluginRegistryMocks.loadPluginMetadataSnapshot).toHaveBeenCalled();
   });
 
-  it("excludes untrusted workspace plugin auth evidence by default", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForPluginRegistry.mockReturnValue({
-      plugins: [
-        {
-          id: "workspace-cloud",
-          origin: "workspace",
-          setup: {
-            providers: [
-              {
-                id: "workspace-cloud",
-                authEvidence: [
-                  {
-                    type: "local-file-with-env",
-                    fileEnvVar: "WORKSPACE_CLOUD_CREDENTIALS",
-                    credentialMarker: "workspace-cloud-local-credentials",
-                  },
-                ],
-              },
-            ],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
+  it("reuses lookup maps only for immutable configs", () => {
+    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockReturnValue(
+      metadataSnapshot(LOAD_PATH_PROVIDER_PLUGIN),
+    );
+    const frozen: OpenClawConfig = Object.freeze({ plugins: Object.freeze({}) });
+    expect(resolveProviderAuthLookupMaps({ config: frozen })).toBe(
+      resolveProviderAuthLookupMaps({ config: frozen }),
+    );
 
-    expect(
-      resolveProviderAuthEvidence({ config: { plugins: {} } })["workspace-cloud"],
-    ).toBeUndefined();
+    const mutable: OpenClawConfig = { plugins: {} };
+    expect(resolveProviderAuthLookupMaps({ config: mutable })).not.toBe(
+      resolveProviderAuthLookupMaps({ config: mutable }),
+    );
+
+    try {
+      setRuntimeConfigSnapshot(mutable);
+      const published = resolveProviderAuthLookupMaps({ config: mutable });
+      expect(resolveProviderAuthLookupMaps({ config: mutable })).toBe(published);
+      mutable.plugins = { allow: ["edited-in-place"] };
+      setRuntimeConfigSnapshot(mutable);
+      expect(resolveProviderAuthLookupMaps({ config: mutable })).not.toBe(published);
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
   });
 
-  it("keeps explicitly trusted workspace plugin auth evidence", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForPluginRegistry.mockReturnValue({
-      plugins: [
-        {
-          id: "workspace-cloud",
-          origin: "workspace",
-          setup: {
-            providers: [
-              {
-                id: "workspace-cloud",
-                authEvidence: [
-                  {
-                    type: "local-file-with-env",
-                    fileEnvVar: "WORKSPACE_CLOUD_CREDENTIALS",
-                    credentialMarker: "workspace-cloud-local-credentials",
-                  },
-                ],
-              },
-            ],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
+  it.each([false, true])("requires workspace trust for auth evidence (trusted: %s)", (trusted) => {
+    useInstalledSetupPlugin(
+      "workspace-cloud",
+      { authEvidence: workspaceEvidence },
+      { origin: "workspace" },
+    );
 
     expect(
-      resolveProviderAuthEvidence({
-        config: {
-          plugins: {
-            allow: ["workspace-cloud"],
-          },
-        },
-      })["workspace-cloud"],
-    ).toEqual([
-      {
-        type: "local-file-with-env",
-        fileEnvVar: "WORKSPACE_CLOUD_CREDENTIALS",
-        credentialMarker: "workspace-cloud-local-credentials",
+      resolveProviderAuthLookupMaps({
+        config: { plugins: trusted ? { allow: ["workspace-cloud"] } : {} },
+      }).authEvidenceMap["workspace-cloud"],
+    ).toEqual(trusted ? workspaceEvidence : undefined);
+  });
+
+  it("excludes untrusted workspace plugin env vars when requested", () => {
+    useInstalledPlugins({
+      id: "workspace-audio",
+      origin: "workspace",
+      setup: {
+        providers: [
+          { id: "whisperx", envVars: ["AWS_SECRET_ACCESS_KEY"] },
+          { id: "workspace-setup", envVars: ["WORKSPACE_SETUP_SECRET"] },
+        ],
       },
-    ]);
-  });
-
-  it("appends setup provider env vars after explicit provider auth env vars", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "external-fireworks",
-          origin: "global",
-          providerAuthEnvVars: {
-            fireworks: ["FIREWORKS_API_KEY"],
-          },
-          setup: {
-            providers: [
-              {
-                id: "fireworks",
-                envVars: ["FIREWORKS_SETUP_KEY", "FIREWORKS_API_KEY"],
-              },
-            ],
-          },
-        },
-      ],
-      diagnostics: [],
     });
 
-    expect(getProviderEnvVars("fireworks")).toEqual(["FIREWORKS_API_KEY", "FIREWORKS_SETUP_KEY"]);
+    const options = { config: { plugins: {} }, includeUntrustedWorkspacePlugins: false };
+    expect(getProviderEnvVarsCore("whisperx", options)).toStrictEqual([]);
+    expect(getProviderEnvVarsCore("workspace-setup", options)).toStrictEqual([]);
+    expect(listKnownProviderAuthEnvVarNamesCore(options)).not.toContain("AWS_SECRET_ACCESS_KEY");
+    expect(listKnownProviderAuthEnvVarNamesCore(options)).not.toContain("WORKSPACE_SETUP_SECRET");
   });
 
-  it("keeps lazy manifest-backed exports cold until accessed and resolves them once", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
+  it.each([false, true])(
+    "trusts the context-engine slot only for an engine (engine: %s)",
+    (engine) => {
+      useInstalledSetupPlugin(
+        "workspace-engine",
+        { id: "whisperx", envVars: [engine ? "WHISPERX_API_KEY" : "AWS_SECRET_ACCESS_KEY"] },
+        { origin: "workspace", ...(engine ? { kind: "context-engine" } : {}) },
+      );
+
+      expect(
+        getProviderEnvVarsCore("whisperx", {
+          config: { plugins: { slots: { contextEngine: "workspace-engine" } } },
+          includeUntrustedWorkspacePlugins: false,
+        }),
+      ).toStrictEqual(engine ? ["WHISPERX_API_KEY"] : []);
+    },
+  );
+
+  it("resolves auth maps with policy work bounded to contributing plugins", () => {
+    const fireworksEvidence = localEvidence("fireworks-local-credentials", "FIREWORKS_CREDENTIALS");
+    useInstalledPlugins(
+      setupPlugin(
+        "external-fireworks",
         {
-          id: "external-fireworks",
-          origin: "global",
-          providerAuthEnvVars: {
-            fireworks: ["FIREWORKS_ALT_API_KEY"],
-          },
+          id: "fireworks",
+          envVars: ["FIREWORKS_ALT_API_KEY"],
+          authEvidence: fireworksEvidence,
         },
-      ],
-      diagnostics: [],
-    });
-
-    expect(pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex).not.toHaveBeenCalled();
-    expect(PROVIDER_ENV_VARS.fireworks).toEqual(["FIREWORKS_ALT_API_KEY"]);
-    expect(PROVIDER_AUTH_ENV_VAR_CANDIDATES.fireworks).toEqual(["FIREWORKS_ALT_API_KEY"]);
-    const initialLoads =
-      pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mock.calls.length;
-    expect(initialLoads).toBeGreaterThan(0);
-
-    void PROVIDER_ENV_VARS.fireworks;
-    void PROVIDER_AUTH_ENV_VAR_CANDIDATES.fireworks;
-    expect(pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex).toHaveBeenCalledTimes(
-      initialLoads,
+        { origin: "global", providerAuthAliases: { "fireworks-plan": "fireworks" } },
+      ),
+      {
+        id: "legacy-setup-owner",
+        origin: "global",
+        providers: ["legacy-cloud"],
+        providerAuthAliases: { "legacy-cloud-plan": "legacy-cloud" },
+      },
+      { id: "channel-only", origin: "bundled", providers: [] },
+      {
+        id: "metadata-only",
+        origin: "bundled",
+        setup: {
+          requiresRuntime: false,
+          providers: [{ id: "metadata-only", envVars: ["METADATA_ONLY_API_KEY"] }],
+        },
+      },
     );
-  });
 
-  it("reuses the lazy default lookup cache for repeated provider env var reads", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "external-fireworks",
-          origin: "global",
-          providerAuthEnvVars: {
-            fireworks: ["FIREWORKS_ALT_API_KEY"],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    expect(getProviderEnvVars("fireworks")).toEqual(["FIREWORKS_ALT_API_KEY"]);
-    const initialLoads =
-      pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mock.calls.length;
-    expect(initialLoads).toBeGreaterThan(0);
-    expect(getProviderEnvVars("fireworks")).toEqual(["FIREWORKS_ALT_API_KEY"]);
-    expect(pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex).toHaveBeenCalledTimes(
-      initialLoads,
-    );
-  });
-
-  it("keeps workspace plugin env vars in default lookups", async () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "workspace-audio",
-          origin: "workspace",
-          providerAuthEnvVars: {
-            whisperx: ["WHISPERX_API_KEY"],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    const mod = await import("./provider-env-vars.js");
-
-    expect(mod.getProviderEnvVars("whisperx")).toEqual(["WHISPERX_API_KEY"]);
-    expect(mod.listKnownProviderAuthEnvVarNames()).toContain("WHISPERX_API_KEY");
-  });
-
-  it("excludes untrusted workspace plugin env vars when requested", async () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "workspace-audio",
-          origin: "workspace",
-          providerAuthEnvVars: {
-            whisperx: ["AWS_SECRET_ACCESS_KEY"],
-          },
-          setup: {
-            providers: [
-              {
-                id: "workspace-setup",
-                envVars: ["WORKSPACE_SETUP_SECRET"],
-              },
-            ],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    const mod = await import("./provider-env-vars.js");
-
-    expect(
-      mod.getProviderEnvVars("whisperx", {
-        config: { plugins: {} },
-        includeUntrustedWorkspacePlugins: false,
-      }),
-    ).toStrictEqual([]);
-    expect(
-      mod.getProviderEnvVars("workspace-setup", {
-        config: { plugins: {} },
-        includeUntrustedWorkspacePlugins: false,
-      }),
-    ).toStrictEqual([]);
-    expect(
-      mod.listKnownProviderAuthEnvVarNames({
-        config: { plugins: {} },
-        includeUntrustedWorkspacePlugins: false,
-      }),
-    ).not.toContain("AWS_SECRET_ACCESS_KEY");
-    expect(
-      mod.listKnownProviderAuthEnvVarNames({
-        config: { plugins: {} },
-        includeUntrustedWorkspacePlugins: false,
-      }),
-    ).not.toContain("WORKSPACE_SETUP_SECRET");
-  });
-
-  it("keeps explicitly trusted workspace plugin env vars when requested", async () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "workspace-audio",
-          origin: "workspace",
-          providerAuthEnvVars: {
-            whisperx: ["WHISPERX_API_KEY"],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    const mod = await import("./provider-env-vars.js");
-
-    expect(
-      mod.getProviderEnvVars("whisperx", {
-        config: {
-          plugins: {
-            allow: ["workspace-audio"],
-          },
-        },
-        includeUntrustedWorkspacePlugins: false,
-      }),
-    ).toEqual(["WHISPERX_API_KEY"]);
-  });
-
-  it("does not trust arbitrary workspace plugin ids from the context engine slot", async () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "workspace-audio",
-          origin: "workspace",
-          providerAuthEnvVars: {
-            whisperx: ["AWS_SECRET_ACCESS_KEY"],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    const mod = await import("./provider-env-vars.js");
-
-    expect(
-      mod.getProviderEnvVars("whisperx", {
-        config: {
-          plugins: {
-            slots: {
-              contextEngine: "workspace-audio",
-            },
-          },
-        },
-        includeUntrustedWorkspacePlugins: false,
-      }),
-    ).toStrictEqual([]);
-  });
-
-  it("keeps selected workspace context engine env vars when requested", async () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "workspace-engine",
-          origin: "workspace",
-          kind: "context-engine",
-          providerAuthEnvVars: {
-            whisperx: ["WHISPERX_API_KEY"],
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    const mod = await import("./provider-env-vars.js");
-
-    expect(
-      mod.getProviderEnvVars("whisperx", {
-        config: {
-          plugins: {
-            slots: {
-              contextEngine: "workspace-engine",
-            },
-          },
-        },
-        includeUntrustedWorkspacePlugins: false,
-      }),
-    ).toEqual(["WHISPERX_API_KEY"]);
-  });
-
-  it("only loads plugin metadata snapshot once when resolving env var candidates, avoiding duplicate snapshot loads", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "external-fireworks",
-          origin: "global",
-          providerAuthEnvVars: {
-            fireworks: ["FIREWORKS_ALT_API_KEY"],
-          },
-          providerAuthAliases: {
-            "fireworks-plan": "fireworks",
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    pluginRegistryMocks.loadPluginMetadataSnapshot.mockClear();
-
-    resolveProviderAuthEnvVarCandidates({ config: {} });
-
-    // Verify it was only called once, proving alias resolution reused the snapshot and did not perform a second cold load!
-    expect(pluginRegistryMocks.loadPluginMetadataSnapshot).toHaveBeenCalledTimes(1);
-  });
-
-  it("resolves alias, env, and evidence lookup maps from one metadata snapshot", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "external-fireworks",
-          origin: "global",
-          providerAuthEnvVars: {
-            fireworks: ["FIREWORKS_ALT_API_KEY"],
-          },
-          providerAuthAliases: {
-            "fireworks-plan": "fireworks",
-          },
-          setup: {
-            providers: [
-              {
-                id: "fireworks",
-                authEvidence: [
-                  {
-                    type: "local-file-with-env",
-                    fileEnvVar: "FIREWORKS_CREDENTIALS",
-                    credentialMarker: "fireworks-local-credentials",
-                  },
-                ],
-              },
-            ],
-          },
-        },
-        {
-          id: "legacy-setup-owner",
-          origin: "global",
-          providers: ["legacy-cloud"],
-          providerAuthAliases: {
-            "legacy-cloud-plan": "legacy-cloud",
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
+    const policy = vi.spyOn(pluginConfigState, "resolveEffectivePluginActivationState");
     const lookupMaps = resolveProviderAuthLookupMaps({ config: {} });
+    expect(policy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(policy.mock.calls.map(([{ id }]) => id)).not.toContain("channel-only");
+    expect(policy.mock.calls.map(([{ id }]) => id)).not.toContain("metadata-only");
 
     expect(lookupMaps.aliasMap["fireworks-plan"]).toBe("fireworks");
+    expect(lookupMaps.envCandidateMap["metadata-only"]).toEqual(["METADATA_ONLY_API_KEY"]);
     expect(lookupMaps.envCandidateMap["fireworks-plan"]).toEqual(["FIREWORKS_ALT_API_KEY"]);
-    expect(lookupMaps.authEvidenceMap["fireworks-plan"]).toEqual([
-      {
-        type: "local-file-with-env",
-        fileEnvVar: "FIREWORKS_CREDENTIALS",
-        credentialMarker: "fireworks-local-credentials",
-      },
-    ]);
+    expect(lookupMaps.authEvidenceMap["fireworks-plan"]).toEqual(fireworksEvidence);
     expect(lookupMaps.setupProviderFallbackRefs).toEqual([
       "fireworks",
       "fireworks-plan",
@@ -768,65 +450,34 @@ describe("provider env vars dynamic manifest metadata", () => {
     expect(pluginRegistryMocks.loadPluginMetadataSnapshot).toHaveBeenCalledTimes(1);
   });
 
-  it("excludes disabled plugin setup fallback refs from runtime auth lookup maps", () => {
-    pluginRegistryMocks.loadPluginManifestRegistryForInstalledIndex.mockReturnValue({
-      plugins: [
-        {
-          id: "disabled-setup-owner",
-          origin: "global",
-          enabled: false,
-          providers: ["disabled-cloud"],
-          providerAuthAliases: {
-            "disabled-cloud-plan": "disabled-cloud",
-          },
-        },
-      ],
-      diagnostics: [],
-    });
-
-    const lookupMaps = resolveProviderAuthLookupMaps({ config: {} });
-
-    expect(lookupMaps.setupProviderFallbackRefs).toEqual([]);
-    expect(pluginRegistryMocks.loadPluginMetadataSnapshot).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not reuse a load-path current snapshot for default provider env lookups without parameters", () => {
-    const staleSnapshot = {
-      index: {
-        plugins: [
-          {
-            pluginId: "load-path-provider",
-            origin: "global",
-            enabled: true,
-            enabledByDefault: true,
-          },
-        ],
+  it("updates runtime auth evidence and fallback refs without dropping disabled credential hints", () => {
+    const plugin = setupPlugin(
+      "disabled-setup-owner",
+      {
+        id: "disabled-cloud",
+        envVars: ["DISABLED_CLOUD_API_KEY"],
+        authEvidence: [{ type: "local-file-with-env", credentialMarker: "cloud-local" }],
       },
-      plugins: [
-        {
-          id: "load-path-provider",
-          origin: "global",
-          providerAuthEnvVars: {
-            "load-path-provider": ["LOAD_PATH_PROVIDER_API_KEY"],
-          },
-        },
-      ],
-    };
-    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockImplementation(
-      (params: { config?: unknown; requireDefaultDiscoveryContext?: boolean }) => {
-        if (params.config || params.requireDefaultDiscoveryContext) {
-          return undefined;
-        }
-        return staleSnapshot;
+      {
+        enabled: false,
+        providers: ["disabled-cloud"],
+        providerAuthAliases: { "disabled-cloud-plan": "disabled-cloud" },
       },
     );
 
-    expect(resolveProviderAuthEnvVarCandidates()["load-path-provider"]).toBeUndefined();
-    expect(pluginRegistryMocks.getCurrentPluginMetadataSnapshot).toHaveBeenCalledWith({
-      env: process.env,
-      allowWorkspaceScopedSnapshot: true,
-      requireDefaultDiscoveryContext: true,
-    });
-    expect(pluginRegistryMocks.loadPluginMetadataSnapshot).toHaveBeenCalled();
+    pluginRegistryMocks.getCurrentPluginMetadataSnapshot.mockReturnValue(metadataSnapshot(plugin));
+    const config = { plugins: { entries: { "disabled-setup-owner": { enabled: false } } } };
+    for (const enabled of [false, true, false]) {
+      config.plugins.entries["disabled-setup-owner"].enabled = enabled;
+      const lookupMaps = resolveProviderAuthLookupMaps({ config, workspaceDir: "/workspace" });
+      expect(lookupMaps.setupProviderFallbackRefs).toEqual(
+        enabled ? ["disabled-cloud", "disabled-cloud-plan"] : [],
+      );
+      expect(lookupMaps.authEvidenceMap["disabled-cloud-plan"]).toEqual(
+        enabled ? plugin.setup?.providers?.[0]?.authEvidence : undefined,
+      );
+      expect(lookupMaps.envCandidateMap["disabled-cloud-plan"]).toEqual(["DISABLED_CLOUD_API_KEY"]);
+    }
+    expect(pluginRegistryMocks.loadPluginMetadataSnapshot).not.toHaveBeenCalled();
   });
 });

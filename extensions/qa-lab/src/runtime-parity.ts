@@ -1,9 +1,16 @@
-// Qa Lab plugin module implements runtime parity behavior.
-import fs from "node:fs/promises";
-import path from "node:path";
+import {
+  loadTranscriptEvents,
+  resolveStorePath,
+  type SessionEntry,
+} from "openclaw/plugin-sdk/session-store-runtime";
+import {
+  loadSqliteTrajectoryRuntimeEvents,
+  type SqliteTrajectoryRuntimeEventForTest,
+} from "openclaw/plugin-sdk/sqlite-runtime-testing";
 import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
 import {
   asFiniteNumber as readFiniteNumber,
+  asOptionalRecord,
   isRecord as isMessageRecord,
   normalizeOptionalString as readNonEmptyString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
@@ -12,76 +19,83 @@ import {
   scanGatewayLogSentinels,
   type GatewayLogSentinelFinding,
 } from "./gateway-log-sentinel.js";
-import { compareToolCallShape, stableHash } from "./parity-shared.js";
+import { readQaJsonResponse } from "./ignored-response-body.js";
+import { safeParseQaJson } from "./json.js";
+import * as parity from "./parity-shared.js";
+import type { QaRuntimeSelection, RuntimeId } from "./runtime-id.js";
+import { buildRuntimeParityCacheDiagnostics } from "./runtime-parity-cache-diagnostics.js";
+import type { RuntimeParityUsage } from "./runtime-parity-usage.js";
+import type {
+  RuntimeParityCell,
+  RuntimeParityResult,
+  RuntimeParityResultCell,
+  RuntimeParityScenarioExecution,
+  RuntimeParityStatus,
+  RuntimeParityToolCall,
+  RuntimeParityUsagePolicy,
+} from "./runtime-parity.types.js";
+import {
+  extractQaMessageText,
+  readQaMessageToolCalls,
+  readQaTranscriptMessages,
+} from "./runtime-transcript.js";
+import { readRawQaSessionStore } from "./suite-runtime-agent-session.js";
+import type { QaSuiteScenarioResult } from "./suite-types.js";
 
-export type RuntimeId = "openclaw" | "codex";
+const CANONICAL_RUNTIME_IDS = ["openclaw", "codex"] as const satisfies readonly RuntimeId[];
 
-export type RuntimeParityToolCall = {
-  tool: string;
-  argsHash: string;
-  resultHash: string;
-  errorClass?: string;
-};
-
-export type RuntimeParityUsage = {
-  inputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-  cacheRead?: number;
-  cacheWrite?: number;
-};
-
-export type RuntimeParityCell = {
-  runtime: RuntimeId;
-  transcriptBytes: string;
-  toolCalls: RuntimeParityToolCall[];
-  finalText: string;
-  usage: RuntimeParityUsage;
-  wallClockMs: number;
-  transportErrorClass?: string;
-  runtimeErrorClass?: string;
-  bootStateLines: string[];
-  sentinelFindings?: GatewayLogSentinelFinding[];
-};
-
-export type RuntimeParityDrift =
-  | "none"
-  | "text-only"
-  | "tool-call-shape"
-  | "tool-result-shape"
-  | "structural"
-  | "failure-mode";
-
-export type RuntimeParityResult = {
-  scenarioId: string;
-  cells: {
-    openclaw: RuntimeParityCell;
-    codex: RuntimeParityCell;
-  };
-  drift: RuntimeParityDrift;
-  driftDetails?: string;
-};
-
-export type RuntimeParityScenarioExecution = {
-  scenarioStatus: "pass" | "fail";
-  scenarioDetails?: string;
-  cell: RuntimeParityCell;
-};
-
-export function runtimeParityCellStatus(
-  cell: RuntimeParityCell | undefined,
-): "pass" | "fail" | "missing" {
-  if (!cell) {
-    return "missing";
+export function normalizeRuntimePair(
+  pair: [RuntimeId, RuntimeId] | null | undefined,
+): [RuntimeId, RuntimeId] {
+  if (pair?.[0] && pair?.[1]) {
+    return pair;
   }
-  return cell.runtimeErrorClass || cell.transportErrorClass ? "fail" : "pass";
+  return ["openclaw", "codex"];
+}
+
+const KNOWN_HARNESS_GAP_DETAILS_PREFIX = "known-harness-gap ";
+
+function isKnownHarnessGapSkip(
+  cell: Pick<RuntimeParityResultCell, "details" | "status"> | undefined,
+) {
+  return (
+    cell?.status === "skip" &&
+    cell.details?.trimStart().startsWith(KNOWN_HARNESS_GAP_DETAILS_PREFIX) === true
+  );
+}
+
+export function resolveRuntimeParityUsagePolicy(value: unknown): RuntimeParityUsagePolicy {
+  if (!value || typeof value !== "object") {
+    return { expectation: "assistant-message-required" };
+  }
+  const candidate = value as { expectation?: unknown; reason?: unknown };
+  if (
+    candidate.expectation === "not-applicable" &&
+    typeof candidate.reason === "string" &&
+    candidate.reason.trim()
+  ) {
+    return { expectation: "not-applicable", reason: candidate.reason.trim() };
+  }
+  return { expectation: "assistant-message-required" };
+}
+
+export function runtimeParityCellStatus(cell: RuntimeParityResultCell): RuntimeParityStatus {
+  return isRuntimeParityCellPassable(cell) ? cell.status : "fail";
 }
 
 export function isRuntimeParityResultPass(result: RuntimeParityResult) {
+  if (result.drift === "failure-mode") {
+    return false;
+  }
+  const cells = CANONICAL_RUNTIME_IDS.map((runtime) => result.cells[runtime]);
+  const knownHarnessGapSkips = cells.filter((cell) => isKnownHarnessGapSkip(cell));
   return (
-    result.drift !== "failure-mode" &&
-    isRuntimeParityCellPassable(result.cells.openclaw) &&
-    isRuntimeParityCellPassable(result.cells.codex)
+    knownHarnessGapSkips.length <= 1 &&
+    cells.every(
+      (cell) =>
+        isRuntimeParityCellPassable(cell) &&
+        (cell.status === "pass" || isKnownHarnessGapSkip(cell)),
+    )
   );
 }
 
@@ -90,28 +104,29 @@ type QaGatewayLike = {
   tempRoot: string;
 };
 
-type QaSuiteScenarioLike = {
+type QaSuiteScenarioLike = Pick<QaSuiteScenarioResult, "runtimeParitySessionKeys"> & {
   details?: string;
-  status: "pass" | "fail";
+  status: "pass" | "fail" | "skip";
+  steps?: Array<{ details?: string; status?: "pass" | "fail" | "skip" }>;
+  modelSwitchEvidence?: Record<string, unknown>;
 };
 
 type RuntimeParityCaptureParams = {
   runtime: RuntimeId;
+  runtimeSelection?: QaRuntimeSelection;
   gateway: QaGatewayLike;
   scenarioResult: QaSuiteScenarioLike;
   wallClockMs: number;
+  bootstrapWallClockMs?: number;
   agentId?: string;
   mockBaseUrl?: string;
+  pendingToolResultPoll?: () => Promise<void>;
+  pendingToolResultWaitMs?: number;
 };
 
-type RuntimeParitySessionEntry = {
-  sessionId?: string;
-  sessionFile?: string;
-  updatedAt?: number;
-  spawnedBy?: string;
-  parentSessionKey?: string;
-  spawnDepth?: number;
-  subagentRole?: string;
+type RuntimeParitySessionCandidate = {
+  entry: SessionEntry;
+  sessionKey: string;
 };
 
 type RuntimeParityTranscriptRecord = {
@@ -127,8 +142,21 @@ type RuntimeParityMockRequestSnapshot = {
   toolOutput?: string;
 };
 
-type RuntimeParityPendingToolCall = RuntimeParityToolCall & {
-  _resolved: boolean;
+type RuntimeParityObservedToolCall = RuntimeParityToolCall & {
+  callId?: string;
+  hasArguments?: boolean;
+  hasResult?: boolean;
+};
+
+type RuntimeParityCaptureSources = {
+  incompleteSelectedTranscript: boolean;
+  sessions: Array<{
+    sessionId: string;
+    events: unknown[];
+    transcriptBytes: string;
+    trajectoryToolCalls: RuntimeParityObservedToolCall[];
+  }>;
+  transcriptBytes: string;
 };
 
 const DEFAULT_AGENT_ID = "qa";
@@ -137,13 +165,12 @@ const HEARTBEAT_TRANSCRIPT_PROMPT = "[OpenClaw heartbeat poll]";
 const HEARTBEAT_TASK_PROMPT_PREFIX =
   "Run the following periodic tasks (only those due based on their intervals):";
 const TOOL_RESULT_MISSING_ERROR_CLASS = "tool-result-missing";
+const PENDING_TOOL_RESULT_POLL_MS = 25;
 const BOOT_STATE_LINE_RE =
-  /\b(?:FailoverError|No API key found|Codex app-server|auth profile|runtime policy|restart mode:|plugin|doctor)\b/i;
+  /\b(?:FailoverError|No API key found|Codex app-server|agent harness selected|auth profile|runtime policy|restart mode:|plugin|doctor)\b/i;
 const TOOL_RESULT_ERROR_RE = /\b(?:error|failed|failure|timeout|denied|enoent|not found)\b/i;
-
-function normalizeTextForParity(text: string) {
-  return text.replace(/\s+/gu, " ").trim();
-}
+const OPENCLAW_FALLBACK_SELECTION_RE =
+  /\bagent harness selected\b.*\brequested=codex\b.*\bselected=openclaw\b.*\breason=plugin_declared_fallback_openclaw\b/iu;
 
 function readUsageTotals(raw: unknown): RuntimeParityUsage {
   const usage = isMessageRecord(raw) ? raw : {};
@@ -157,9 +184,14 @@ function readUsageTotals(raw: unknown): RuntimeParityUsage {
     readFiniteNumber(usage.outputTokens) ??
     readFiniteNumber(usage.output_tokens) ??
     0;
-  const cacheRead = readFiniteNumber(usage.cacheRead) ?? readFiniteNumber(usage.cache_read_tokens);
-  const cacheWrite =
-    readFiniteNumber(usage.cacheWrite) ?? readFiniteNumber(usage.cache_write_tokens);
+  const cacheTelemetryUnavailable =
+    isMessageRecord(usage.cacheTelemetry) && usage.cacheTelemetry.state === "unavailable";
+  const cacheRead = cacheTelemetryUnavailable
+    ? undefined
+    : (readFiniteNumber(usage.cacheRead) ?? readFiniteNumber(usage.cache_read_tokens));
+  const cacheWrite = cacheTelemetryUnavailable
+    ? undefined
+    : (readFiniteNumber(usage.cacheWrite) ?? readFiniteNumber(usage.cache_write_tokens));
   const componentTotal = inputTokens + outputTokens + (cacheRead ?? 0) + (cacheWrite ?? 0);
   const totalTokens =
     readFiniteNumber(usage.total) ??
@@ -175,117 +207,29 @@ function readUsageTotals(raw: unknown): RuntimeParityUsage {
   };
 }
 
-function addUsage(target: RuntimeParityUsage, next: RuntimeParityUsage) {
-  target.inputTokens += next.inputTokens;
-  target.outputTokens += next.outputTokens;
-  target.totalTokens += next.totalTokens;
-  if (next.cacheRead !== undefined) {
-    target.cacheRead = (target.cacheRead ?? 0) + next.cacheRead;
+function readAssistantUsage(message: Record<string, unknown>): RuntimeParityUsage {
+  const usage = readUsageTotals(message.usage ?? null);
+  if (!isMessageRecord(message.usage) || isMessageRecord(message.usage.cacheTelemetry)) {
+    return usage;
   }
-  if (next.cacheWrite !== undefined) {
-    target.cacheWrite = (target.cacheWrite ?? 0) + next.cacheWrite;
+  const provider = readNonEmptyString(message.provider)?.toLowerCase();
+  const api = readNonEmptyString(message.api)?.toLowerCase();
+  if (
+    (provider === "ollama" || api === "ollama") &&
+    usage.cacheRead === 0 &&
+    usage.cacheWrite === 0
+  ) {
+    delete usage.cacheRead;
+    delete usage.cacheWrite;
   }
+  return usage;
 }
 
 function extractAssistantText(message: Record<string, unknown>) {
-  const rawContent = message.content;
-  if (typeof rawContent === "string") {
-    return rawContent.trim();
-  }
-  if (!Array.isArray(rawContent)) {
-    return "";
-  }
-  const parts: string[] = [];
-  for (const block of rawContent) {
-    if (typeof block === "string") {
-      if (block.trim()) {
-        parts.push(block.trim());
-      }
-      continue;
-    }
-    if (!isMessageRecord(block)) {
-      continue;
-    }
-    const text = readNonEmptyString(block.text);
-    if (text) {
-      parts.push(text);
-      continue;
-    }
-    const nestedText = readNonEmptyString(block.content);
-    if (
-      nestedText &&
-      (block.type === "output_text" || block.type === "text" || block.type === "message")
-    ) {
-      parts.push(nestedText);
-    }
-  }
-  return parts.join("\n").trim();
-}
-
-function normalizeToolCallId(value: unknown) {
-  return readNonEmptyString(value);
-}
-
-function parseJsonRecord(value: string): Record<string, unknown> | undefined {
-  if (!value.trim()) {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return isMessageRecord(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function extractToolCalls(message: Record<string, unknown>): Array<{
-  id?: string;
-  tool: string;
-  args: unknown;
-}> {
-  const calls: Array<{ id?: string; tool: string; args: unknown }> = [];
-  const rawContent = message.content;
-  if (Array.isArray(rawContent)) {
-    for (const block of rawContent) {
-      if (!isMessageRecord(block)) {
-        continue;
-      }
-      const type = readNonEmptyString(block.type)?.toLowerCase();
-      if (type !== "tool_use" && type !== "toolcall" && type !== "tool_call") {
-        continue;
-      }
-      const tool = readNonEmptyString(block.name) ?? "unknown";
-      calls.push({
-        id:
-          normalizeToolCallId(block.id) ??
-          normalizeToolCallId(block.toolCallId) ??
-          normalizeToolCallId(block.toolUseId),
-        tool,
-        args: block.input ?? block.arguments ?? block.args ?? block.payload ?? null,
-      });
-    }
-  }
-  const rawToolCalls =
-    message.tool_calls ?? message.toolCalls ?? message.function_call ?? message.functionCall;
-  const toolCalls = Array.isArray(rawToolCalls) ? rawToolCalls : rawToolCalls ? [rawToolCalls] : [];
-  for (const call of toolCalls) {
-    if (!isMessageRecord(call)) {
-      continue;
-    }
-    const functionRecord = isMessageRecord(call.function) ? call.function : undefined;
-    const tool =
-      readNonEmptyString(call.name) ?? readNonEmptyString(functionRecord?.name) ?? "unknown";
-    calls.push({
-      id:
-        normalizeToolCallId(call.id) ??
-        normalizeToolCallId(call.toolCallId) ??
-        normalizeToolCallId(call.toolUseId),
-      tool,
-      args:
-        call.arguments ?? functionRecord?.arguments ?? call.input ?? functionRecord?.input ?? null,
-    });
-  }
-  return calls;
+  return extractQaMessageText(
+    message,
+    (type) => type === "output_text" || type === "text" || type === "message",
+  );
 }
 
 function extractToolResults(message: Record<string, unknown>): Array<{
@@ -301,11 +245,11 @@ function extractToolResults(message: Record<string, unknown>): Array<{
     readNonEmptyString(message.name) ??
     readNonEmptyString(message.tool);
   if ((message.role === "tool" || message.role === "toolResult") && message.content !== undefined) {
-    const contentText = extractAssistantText(message);
     results.push({
       tool: toolName,
       result: message.content,
-      ...(message.isError === true || TOOL_RESULT_ERROR_RE.test(contentText)
+      ...(message.isError === true ||
+      (message.isError !== false && TOOL_RESULT_ERROR_RE.test(extractAssistantText(message)))
         ? { errorClass: "tool-result-error" }
         : {}),
     });
@@ -323,23 +267,18 @@ function extractToolResults(message: Record<string, unknown>): Array<{
       continue;
     }
     const content = block.content ?? block.result ?? block.output ?? block.text ?? null;
-    const contentText =
-      typeof content === "string"
-        ? content
-        : Array.isArray(content)
-          ? JSON.stringify(content)
-          : JSON.stringify(content ?? "");
+    const contentText = typeof content === "string" ? content : JSON.stringify(content ?? "");
     results.push({
       id:
-        normalizeToolCallId(block.tool_use_id) ??
-        normalizeToolCallId(block.toolUseId) ??
-        normalizeToolCallId(block.tool_call_id) ??
-        normalizeToolCallId(block.toolCallId),
+        readNonEmptyString(block.tool_use_id) ??
+        readNonEmptyString(block.toolUseId) ??
+        readNonEmptyString(block.tool_call_id) ??
+        readNonEmptyString(block.toolCallId),
       tool: toolName,
       result: content,
       ...(block.is_error === true ||
       type === "tool_result_error" ||
-      TOOL_RESULT_ERROR_RE.test(contentText)
+      (block.is_error !== false && TOOL_RESULT_ERROR_RE.test(contentText))
         ? { errorClass: "tool-result-error" }
         : {}),
     });
@@ -375,174 +314,303 @@ function classifyToolResultError(params: {
   return undefined;
 }
 
-function finalizeToolCallOrder(ordered: RuntimeParityPendingToolCall[]): RuntimeParityToolCall[] {
-  return ordered.map(({ _resolved, ...toolCall }) =>
-    _resolved
-      ? toolCall
-      : {
-          ...toolCall,
-          errorClass: toolCall.errorClass ?? TOOL_RESULT_MISSING_ERROR_CLASS,
-        },
-  );
+function createToolCallCapture() {
+  const ordered: RuntimeParityObservedToolCall[] = [];
+  return {
+    ordered,
+    pending(tool?: string) {
+      const index = ordered.findIndex((call) => !call.hasResult && (!tool || call.tool === tool));
+      return index < 0 ? undefined : index;
+    },
+    call(tool: string, args: unknown, callId?: string) {
+      return (
+        ordered.push({
+          tool,
+          argsHash: parity.stableHash(args),
+          resultHash: parity.stableHash(null),
+          callId,
+          hasArguments: true,
+          hasResult: false,
+        }) - 1
+      );
+    },
+    result(
+      index: number | undefined,
+      result: {
+        tool?: string;
+        value: unknown;
+        callId?: string;
+        errorClass?: string;
+      },
+    ) {
+      const pending = index === undefined ? undefined : ordered[index];
+      const resolved: RuntimeParityObservedToolCall = {
+        tool: result.tool ?? pending?.tool ?? "unknown",
+        argsHash: pending?.argsHash ?? parity.stableHash(null),
+        resultHash: parity.stableHash(result.value),
+        callId: result.callId,
+        hasArguments: pending?.hasArguments === true,
+        hasResult: true,
+        ...(result.errorClass ? { errorClass: result.errorClass } : {}),
+      };
+      if (index === undefined || !pending) {
+        ordered.push(resolved);
+      } else {
+        ordered[index] = resolved;
+      }
+    },
+    finish(): RuntimeParityObservedToolCall[] {
+      for (const toolCall of ordered) {
+        if (!toolCall.hasResult) {
+          toolCall.errorClass ??= TOOL_RESULT_MISSING_ERROR_CLASS;
+        }
+      }
+      return ordered;
+    },
+  };
 }
 
-function resolveToolCallOrder(records: RuntimeParityTranscriptRecord[]): RuntimeParityToolCall[] {
-  const ordered: RuntimeParityPendingToolCall[] = [];
+function resolveToolCallOrder(
+  records: RuntimeParityTranscriptRecord[],
+): RuntimeParityObservedToolCall[] {
+  const capture = createToolCallCapture();
+  const { ordered } = capture;
   const byId = new Map<string, number>();
-  const unresolvedByTool = new Map<string, number[]>();
-  const unresolvedOrder: number[] = [];
-
-  const enqueueUnresolved = (tool: string, index: number) => {
-    const indices = unresolvedByTool.get(tool) ?? [];
-    indices.push(index);
-    unresolvedByTool.set(tool, indices);
-    unresolvedOrder.push(index);
-  };
-
-  const markResolved = (index: number) => {
-    ordered[index] = { ...ordered[index], _resolved: true };
-    const unresolvedIndex = unresolvedOrder.indexOf(index);
-    if (unresolvedIndex >= 0) {
-      unresolvedOrder.splice(unresolvedIndex, 1);
-    }
-    const toolIndices = unresolvedByTool.get(ordered[index].tool);
-    if (!toolIndices) {
-      return;
-    }
-    const nextIndices = toolIndices.filter((candidate) => candidate !== index);
-    if (nextIndices.length > 0) {
-      unresolvedByTool.set(ordered[index].tool, nextIndices);
-      return;
-    }
-    unresolvedByTool.delete(ordered[index].tool);
-  };
-
-  const matchPendingIndex = (result: { id?: string; tool?: string }) => {
-    if (result.id && byId.has(result.id)) {
-      return byId.get(result.id);
-    }
-    if (result.tool) {
-      const toolIndices = unresolvedByTool.get(result.tool);
-      if (toolIndices && toolIndices.length > 0) {
-        return toolIndices[0];
-      }
-    }
-    return unresolvedOrder[0];
-  };
 
   for (const record of records) {
     if (record.role === "assistant") {
-      for (const call of extractToolCalls(record.message)) {
-        const index =
-          ordered.push({
-            tool: call.tool,
-            argsHash: stableHash(call.args),
-            resultHash: stableHash(null),
-            _resolved: false,
-          }) - 1;
+      for (const call of readQaMessageToolCalls(record.message)) {
+        const index = capture.call(call.tool ?? "unknown", call.args, call.id);
         if (call.id) {
           byId.set(call.id, index);
         }
-        enqueueUnresolved(call.tool, index);
       }
     }
     if (record.role === "user" || record.role === "tool" || record.role === "toolResult") {
       for (const result of extractToolResults(record.message)) {
-        const pendingIndex = matchPendingIndex(result);
-        const nextValue: RuntimeParityToolCall = {
-          tool:
-            result.tool ??
-            (pendingIndex !== undefined ? ordered[pendingIndex]?.tool : undefined) ??
-            "unknown",
-          argsHash:
-            pendingIndex !== undefined
-              ? (ordered[pendingIndex]?.argsHash ?? stableHash(null))
-              : stableHash(null),
-          resultHash: stableHash(result.result),
-          ...(result.errorClass ? { errorClass: result.errorClass } : {}),
-        };
-        if (pendingIndex === undefined || !ordered[pendingIndex]) {
-          ordered.push({ ...nextValue, _resolved: true });
-          continue;
-        }
-        ordered[pendingIndex] = {
-          ...nextValue,
-          _resolved: true,
-        };
-        markResolved(pendingIndex);
+        const pendingIndex =
+          (result.id ? byId.get(result.id) : undefined) ??
+          capture.pending(result.tool) ??
+          capture.pending();
+        const pendingCall = pendingIndex === undefined ? undefined : ordered[pendingIndex];
+        capture.result(pendingIndex, {
+          tool: result.tool,
+          value: result.result,
+          callId: pendingIndex !== undefined ? pendingCall?.callId : result.id,
+          errorClass: result.errorClass,
+        });
       }
     }
   }
 
-  return finalizeToolCallOrder(ordered);
+  return capture.finish();
 }
 
 function resolveToolCallOrderFromMockRequests(
   requests: RuntimeParityMockRequestSnapshot[],
 ): RuntimeParityToolCall[] {
-  const ordered: RuntimeParityPendingToolCall[] = [];
+  const capture = createToolCallCapture();
   const unresolvedOrder: number[] = [];
 
-  const enqueueUnresolved = (index: number) => {
-    unresolvedOrder.push(index);
-  };
-
-  const markResolved = (index: number) => {
-    ordered[index] = { ...ordered[index], _resolved: true };
-    const unresolvedIndex = unresolvedOrder.indexOf(index);
-    if (unresolvedIndex >= 0) {
-      unresolvedOrder.splice(unresolvedIndex, 1);
-    }
-  };
-
   for (const request of requests) {
-    const rawToolOutput = readNonEmptyString(request.toolOutput) ?? "";
+    const rawToolOutput = request.toolOutput ?? "";
     if (rawToolOutput) {
-      const pendingIndex = unresolvedOrder[0];
-      const parsedOutput = parseJsonRecord(rawToolOutput);
-      const resolvedCall: RuntimeParityToolCall = {
-        tool: pendingIndex !== undefined ? (ordered[pendingIndex]?.tool ?? "unknown") : "unknown",
-        argsHash:
-          pendingIndex !== undefined
-            ? (ordered[pendingIndex]?.argsHash ?? stableHash(null))
-            : stableHash(null),
-        resultHash: stableHash(parsedOutput ?? rawToolOutput),
-        ...(classifyToolResultError({
-          rawOutput: rawToolOutput,
-          parsedOutput,
-        })
-          ? { errorClass: "tool-result-error" }
-          : {}),
-      };
-      if (pendingIndex === undefined || !ordered[pendingIndex]) {
-        ordered.push({ ...resolvedCall, _resolved: true });
-      } else {
-        ordered[pendingIndex] = {
-          ...resolvedCall,
-          _resolved: true,
-        };
-        markResolved(pendingIndex);
-      }
+      const pendingIndex = unresolvedOrder.shift();
+      const parsedOutput = asOptionalRecord(safeParseQaJson(rawToolOutput));
+      capture.result(pendingIndex, {
+        value: parsedOutput ?? rawToolOutput,
+        errorClass: classifyToolResultError({ rawOutput: rawToolOutput, parsedOutput }),
+      });
     }
 
-    const plannedToolName = readNonEmptyString(request.plannedToolName);
+    const plannedToolName = request.plannedToolName;
     if (!plannedToolName) {
       continue;
     }
-    ordered.push({
-      tool: plannedToolName,
-      argsHash: stableHash(request.plannedToolArgs ?? null),
-      resultHash: stableHash(null),
-      _resolved: false,
-    });
-    enqueueUnresolved(ordered.length - 1);
+    unresolvedOrder.push(capture.call(plannedToolName, request.plannedToolArgs ?? null));
   }
 
-  return finalizeToolCallOrder(ordered);
+  return removeRuntimeParityToolCallIdentity(capture.finish());
+}
+
+function trajectoryToolCallId(data: Record<string, unknown>) {
+  return (
+    readNonEmptyString(data.toolCallId) ??
+    readNonEmptyString(data.itemId) ??
+    readNonEmptyString(data.id)
+  );
+}
+
+function trajectoryToolResultValue(data: Record<string, unknown>) {
+  if (Object.hasOwn(data, "result")) {
+    return data.result;
+  }
+  if (Object.hasOwn(data, "output")) {
+    return data.output;
+  }
+  if (Object.hasOwn(data, "contentItems")) {
+    return data.contentItems;
+  }
+  return {
+    ...(Object.hasOwn(data, "status") ? { status: data.status } : {}),
+    ...(Object.hasOwn(data, "success") ? { success: data.success } : {}),
+  };
+}
+
+function isTrajectoryToolResultError(data: Record<string, unknown>) {
+  if (data.isError === true || data.success === false) {
+    return true;
+  }
+  const status = readNonEmptyString(data.status)?.toLowerCase();
+  return (
+    status === "blocked" ||
+    status === "cancelled" ||
+    status === "declined" ||
+    status === "error" ||
+    status === "failed"
+  );
+}
+
+function resolveTrajectoryToolCallOrder(
+  events: readonly SqliteTrajectoryRuntimeEventForTest[],
+): RuntimeParityObservedToolCall[] {
+  const capture = createToolCallCapture();
+  const { ordered } = capture;
+
+  const matchPendingIndex = (data: Record<string, unknown>, tool?: string) => {
+    const id = trajectoryToolCallId(data);
+    if (id) {
+      const idMatch = ordered.findIndex((pending) => pending.callId === id);
+      if (idMatch >= 0) {
+        return idMatch;
+      }
+      return undefined;
+    }
+    return capture.pending(tool);
+  };
+
+  for (const event of events) {
+    const data = event.data ?? {};
+    if (event.type === "tool.call") {
+      const tool = readNonEmptyString(data.name) ?? "unknown";
+      capture.call(tool, data.arguments ?? null, trajectoryToolCallId(data));
+      continue;
+    }
+    if (event.type !== "tool.result") {
+      continue;
+    }
+    const tool = readNonEmptyString(data.name);
+    const pendingIndex = matchPendingIndex(data, tool);
+    const pendingCall = pendingIndex !== undefined ? ordered[pendingIndex] : undefined;
+    capture.result(pendingIndex, {
+      tool,
+      value: trajectoryToolResultValue(data),
+      callId: trajectoryToolCallId(data) ?? pendingCall?.callId,
+      errorClass: isTrajectoryToolResultError(data) ? "tool-result-error" : undefined,
+    });
+  }
+
+  return capture.finish();
+}
+
+function mergeRuntimeParityToolCalls(params: {
+  transcriptToolCalls: RuntimeParityObservedToolCall[];
+  trajectoryToolCalls: RuntimeParityObservedToolCall[];
+}): RuntimeParityObservedToolCall[] {
+  if (params.trajectoryToolCalls.length === 0) {
+    return params.transcriptToolCalls;
+  }
+  if (params.transcriptToolCalls.length === 0) {
+    return params.trajectoryToolCalls;
+  }
+
+  const transcript = params.transcriptToolCalls;
+  const trajectory = params.trajectoryToolCalls;
+  const callsMatch = (
+    transcriptCall: RuntimeParityObservedToolCall,
+    trajectoryCall: RuntimeParityObservedToolCall,
+  ) => {
+    if (transcriptCall.callId && trajectoryCall.callId) {
+      return transcriptCall.callId === trajectoryCall.callId;
+    }
+    if (transcriptCall.callId || trajectoryCall.callId) {
+      return false;
+    }
+    return (
+      transcriptCall.tool === trajectoryCall.tool &&
+      transcriptCall.argsHash === trajectoryCall.argsHash
+    );
+  };
+  const mergeMatchingCalls = (
+    transcriptCall: RuntimeParityObservedToolCall,
+    trajectoryCall: RuntimeParityObservedToolCall,
+  ): RuntimeParityObservedToolCall => {
+    const invocation = transcriptCall.hasArguments ? transcriptCall : trajectoryCall;
+    const completion = transcriptCall.hasResult ? transcriptCall : trajectoryCall;
+    return {
+      tool: invocation.tool,
+      argsHash: invocation.argsHash,
+      resultHash: completion.resultHash,
+      callId: transcriptCall.callId ?? trajectoryCall.callId,
+      hasArguments: invocation.hasArguments,
+      hasResult: completion.hasResult,
+      ...(completion.errorClass ? { errorClass: completion.errorClass } : {}),
+    };
+  };
+  const sharedSuffixLengths = Array.from({ length: transcript.length + 1 }, () =>
+    Array<number>(trajectory.length + 1).fill(0),
+  );
+  for (let transcriptIndex = transcript.length - 1; transcriptIndex >= 0; transcriptIndex -= 1) {
+    for (let trajectoryIndex = trajectory.length - 1; trajectoryIndex >= 0; trajectoryIndex -= 1) {
+      sharedSuffixLengths[transcriptIndex]![trajectoryIndex] = callsMatch(
+        transcript[transcriptIndex]!,
+        trajectory[trajectoryIndex]!,
+      )
+        ? 1 + sharedSuffixLengths[transcriptIndex + 1]![trajectoryIndex + 1]!
+        : Math.max(
+            sharedSuffixLengths[transcriptIndex + 1]![trajectoryIndex]!,
+            sharedSuffixLengths[transcriptIndex]![trajectoryIndex + 1]!,
+          );
+    }
+  }
+
+  const merged: RuntimeParityObservedToolCall[] = [];
+  let transcriptIndex = 0;
+  let trajectoryIndex = 0;
+  while (transcriptIndex < transcript.length && trajectoryIndex < trajectory.length) {
+    const transcriptCall = transcript[transcriptIndex]!;
+    const trajectoryCall = trajectory[trajectoryIndex]!;
+    if (callsMatch(transcriptCall, trajectoryCall)) {
+      merged.push(mergeMatchingCalls(transcriptCall, trajectoryCall));
+      transcriptIndex += 1;
+      trajectoryIndex += 1;
+      continue;
+    }
+    if (
+      sharedSuffixLengths[transcriptIndex + 1]![trajectoryIndex]! >=
+      sharedSuffixLengths[transcriptIndex]![trajectoryIndex + 1]!
+    ) {
+      merged.push(transcriptCall);
+      transcriptIndex += 1;
+      continue;
+    }
+    merged.push(trajectoryCall);
+    trajectoryIndex += 1;
+  }
+  return [...merged, ...transcript.slice(transcriptIndex), ...trajectory.slice(trajectoryIndex)];
+}
+
+function removeRuntimeParityToolCallIdentity(
+  toolCalls: RuntimeParityObservedToolCall[],
+): RuntimeParityToolCall[] {
+  return toolCalls.map(
+    ({ callId: _callId, hasArguments: _hasArguments, hasResult: _hasResult, ...toolCall }) =>
+      toolCall,
+  );
 }
 
 function classifyScenarioError(details: string | undefined): string | undefined {
-  const normalized = normalizeTextForParity(details ?? "").toLowerCase();
+  const normalized = parity.normalizeTextForParity(details ?? "").toLowerCase();
   if (!normalized) {
     return undefined;
   }
@@ -584,27 +652,10 @@ function extractBootStateLines(logs: string | undefined): string[] {
 
 function buildTranscriptRecords(transcriptBytes: string): RuntimeParityTranscriptRecord[] {
   const records: RuntimeParityTranscriptRecord[] = [];
-  for (const line of transcriptBytes.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
-    }
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      const message = isMessageRecord(parsed.message) ? parsed.message : undefined;
-      const role = readNonEmptyString(message?.role);
-      if (
-        !message ||
-        (role !== "user" && role !== "assistant" && role !== "tool" && role !== "toolResult")
-      ) {
-        continue;
-      }
-      records.push({
-        message,
-        role,
-      });
-    } catch {
-      // Ignore malformed QA transcript rows and keep the classifier deterministic.
+  for (const message of readQaTranscriptMessages(transcriptBytes)) {
+    const role = readNonEmptyString(message.role);
+    if (role === "user" || role === "assistant" || role === "tool" || role === "toolResult") {
+      records.push({ message, role });
     }
   }
   return records;
@@ -639,25 +690,12 @@ function isToolResultLikeMessage(message: Record<string, unknown>) {
 }
 
 function isHeartbeatRuntimeUserText(text: string) {
-  const normalized = normalizeTextForParity(text).toLowerCase();
-  if (!normalized) {
-    return false;
-  }
-  if (normalized === HEARTBEAT_TRANSCRIPT_PROMPT.toLowerCase()) {
-    return true;
-  }
-  if (normalized.startsWith("read heartbeat.md") && normalized.includes("heartbeat_ok")) {
-    return true;
-  }
-  if (
-    normalized.startsWith("read heartbeat.md") &&
-    normalized.includes(HEARTBEAT_RESPONSE_TOOL_NAME)
-  ) {
-    return true;
-  }
+  const normalized = parity.normalizeTextForParity(text).toLowerCase();
   return (
-    normalized.startsWith(HEARTBEAT_TASK_PROMPT_PREFIX.toLowerCase()) &&
-    (normalized.includes("heartbeat_ok") || normalized.includes(HEARTBEAT_RESPONSE_TOOL_NAME))
+    normalized === HEARTBEAT_TRANSCRIPT_PROMPT.toLowerCase() ||
+    ((normalized.startsWith("read heartbeat.md") ||
+      normalized.startsWith(HEARTBEAT_TASK_PROMPT_PREFIX.toLowerCase())) &&
+      (normalized.includes("heartbeat_ok") || normalized.includes(HEARTBEAT_RESPONSE_TOOL_NAME)))
   );
 }
 
@@ -672,10 +710,11 @@ function extractFinalAssistantText(records: RuntimeParityTranscriptRecord[]) {
       lastAssistantText = text;
     }
   }
-  return normalizeTextForParity(lastAssistantText);
+  return parity.normalizeTextForParity(lastAssistantText);
 }
 
-function aggregateUsage(records: RuntimeParityTranscriptRecord[]): RuntimeParityUsage {
+function aggregateUsage(records: RuntimeParityTranscriptRecord[]) {
+  const usageRuntimes = new Set<RuntimeId>();
   const totals: RuntimeParityUsage = {
     inputTokens: 0,
     outputTokens: 0,
@@ -685,37 +724,50 @@ function aggregateUsage(records: RuntimeParityTranscriptRecord[]): RuntimeParity
     if (record.role !== "assistant") {
       continue;
     }
-    const usage = readUsageTotals(record.message.usage ?? null);
-    addUsage(totals, usage);
+    const usage = readAssistantUsage(record.message);
+    if (usage.totalTokens > 0) {
+      const metadata = asOptionalRecord(record.message["__openclaw"]);
+      usageRuntimes.add(metadata?.mirrorOrigin === "codex-app-server" ? "codex" : "openclaw");
+    }
+    totals.inputTokens += usage.inputTokens;
+    totals.outputTokens += usage.outputTokens;
+    totals.totalTokens += usage.totalTokens;
+    if (usage.cacheRead !== undefined) {
+      totals.cacheRead = (totals.cacheRead ?? 0) + usage.cacheRead;
+    }
+    if (usage.cacheWrite !== undefined) {
+      totals.cacheWrite = (totals.cacheWrite ?? 0) + usage.cacheWrite;
+    }
   }
-  return totals;
+  return { usage: totals, usageRuntimes: [...usageRuntimes] };
 }
 
-function compareToolResultShape(
-  left: RuntimeParityToolCall[],
-  right: RuntimeParityToolCall[],
-): string | undefined {
-  const total = Math.min(left.length, right.length);
-  for (let index = 0; index < total; index += 1) {
-    const leftCall = left[index];
-    const rightCall = right[index];
-    if (!leftCall || !rightCall) {
+export function hasCompleteCodexYieldUsage(cell: RuntimeParityCell): boolean {
+  const yieldCount = cell.toolCalls.filter((call) => call.tool === "sessions_yield").length;
+  if (!yieldCount) {
+    return true;
+  }
+  const billedTurns = new Set<string>();
+  const yieldedTurns: string[] = [];
+  for (const message of readQaTranscriptMessages(cell.transcriptBytes ?? "")) {
+    const metadata = asOptionalRecord(message["__openclaw"]);
+    if (message.role !== "assistant" || metadata?.mirrorOrigin !== "codex-app-server") {
       continue;
     }
-    if (
-      leftCall.errorClass === "tool-result-error" &&
-      rightCall.errorClass === "tool-result-error"
-    ) {
+    const turnId = readNonEmptyString(metadata.mirrorIdentity)?.split(":", 1)[0];
+    if (!turnId) {
       continue;
     }
-    if (
-      leftCall.resultHash !== rightCall.resultHash ||
-      (leftCall.errorClass ?? "") !== (rightCall.errorClass ?? "")
-    ) {
-      return `tool result ${index + 1} differs (${leftCall.tool})`;
+    if (readAssistantUsage(message).totalTokens > 0) {
+      billedTurns.add(turnId);
+    }
+    for (const call of readQaMessageToolCalls(message)) {
+      if (call.tool === "sessions_yield") {
+        yieldedTurns.push(turnId);
+      }
     }
   }
-  return undefined;
+  return yieldedTurns.length === yieldCount && yieldedTurns.every((id) => billedTurns.has(id));
 }
 
 function isHardFailureRuntimeError(errorClass: string | undefined) {
@@ -729,8 +781,8 @@ function isHardFailureRuntimeError(errorClass: string | undefined) {
   );
 }
 
-export function isRuntimeParityCellPassable(cell: RuntimeParityCell | undefined) {
-  if (!cell || cell.transportErrorClass || isHardFailureRuntimeError(cell.runtimeErrorClass)) {
+function isRuntimeParityCellPassable(cell: RuntimeParityCell | undefined) {
+  if (!cell || cell.transportErrorClass) {
     return false;
   }
   return !cell.runtimeErrorClass || cell.runtimeErrorClass === "tool-error";
@@ -740,40 +792,60 @@ function hasMissingToolResult(toolCalls: readonly RuntimeParityToolCall[]) {
   return toolCalls.some((toolCall) => toolCall.errorClass === TOOL_RESULT_MISSING_ERROR_CLASS);
 }
 
+function hasProvenTerminalImageResult(scenarioResult: QaSuiteScenarioLike) {
+  return (
+    scenarioResult.status === "pass" &&
+    (scenarioResult.steps ?? []).some(
+      (step) =>
+        step.status === "pass" &&
+        /(?:^|\n)image_generate=true\r?\nMEDIA:\S+/u.test(step.details ?? ""),
+    )
+  );
+}
+
+const PROVEN_TERMINAL_IMAGE_RESULT_HASH = parity.stableHash({ kind: "media", status: "success" });
+
 function resolveRuntimeParityToolCalls(params: {
-  mockToolCalls: RuntimeParityToolCall[] | null;
   transcriptToolCalls: RuntimeParityToolCall[];
+  terminalImageResultProven?: boolean;
 }): RuntimeParityToolCall[] {
-  if (!params.mockToolCalls) {
-    return params.transcriptToolCalls;
+  const selected = params.transcriptToolCalls;
+  const imageCalls = selected.filter((toolCall) => toolCall.tool === "image_generate");
+  if (params.terminalImageResultProven && imageCalls.length === 1) {
+    return selected.map((toolCall) => {
+      if (
+        toolCall.tool !== "image_generate" ||
+        (toolCall.errorClass !== undefined &&
+          toolCall.errorClass !== TOOL_RESULT_MISSING_ERROR_CLASS)
+      ) {
+        return toolCall;
+      }
+      return {
+        ...toolCall,
+        resultHash: PROVEN_TERMINAL_IMAGE_RESULT_HASH,
+        errorClass: undefined,
+      };
+    });
   }
-  if (
-    hasMissingToolResult(params.mockToolCalls) &&
-    !hasMissingToolResult(params.transcriptToolCalls) &&
-    compareToolCallShape(params.mockToolCalls, params.transcriptToolCalls) === undefined
-  ) {
-    return params.transcriptToolCalls;
-  }
-  return params.mockToolCalls;
+  return selected;
 }
 
 function filterMockRequestsForParentPrompt(
   requests: RuntimeParityMockRequestSnapshot[],
-  parentPrompt: string,
-  parentPrompts: readonly string[] = [parentPrompt],
+  parentPrompts: readonly string[],
 ) {
   const normalizedParentPrompts = parentPrompts
-    .map(normalizeTextForParity)
+    .map(parity.normalizeTextForParity)
     .filter((prompt) => prompt.length > 0);
   if (normalizedParentPrompts.length === 0) {
     return requests;
   }
   const matching = requests.filter((request) => {
-    const normalizedPrompt = normalizeTextForParity(request.prompt ?? "");
+    const normalizedPrompt = parity.normalizeTextForParity(request.prompt ?? "");
     if (normalizedPrompt) {
       return normalizedParentPrompts.some((prompt) => normalizedPrompt.includes(prompt));
     }
-    const normalizedHistory = normalizeTextForParity(request.allInputText ?? "");
+    const normalizedHistory = parity.normalizeTextForParity(request.allInputText ?? "");
     return normalizedParentPrompts.some((prompt) => normalizedHistory.includes(prompt));
   });
   return matching.length > 0 ? matching : requests;
@@ -789,11 +861,27 @@ function summarizeSentinelErrorClass(findings: readonly GatewayLogSentinelFindin
     .join(",")}`;
 }
 
+function hasForcedCodexOpenClawResponsesRecord(records: readonly RuntimeParityTranscriptRecord[]) {
+  return records.some((record) => {
+    if (
+      record.role !== "assistant" ||
+      readNonEmptyString(record.message.api)?.toLowerCase() !== "openai-responses"
+    ) {
+      return false;
+    }
+    const openClawMetadata = record.message["__openclaw"];
+    const metadata = isMessageRecord(openClawMetadata) ? openClawMetadata : undefined;
+    return readNonEmptyString(metadata?.mirrorOrigin) !== "codex-app-server";
+  });
+}
+
 function classifyRuntimeParityCells(params: {
   openclaw: RuntimeParityCell;
   codex: RuntimeParityCell;
-  openclawScenarioStatus: "pass" | "fail";
-  codexScenarioStatus: "pass" | "fail";
+  openclawStatus: RuntimeParityStatus;
+  codexStatus: RuntimeParityStatus;
+  openclawDetails?: string;
+  codexDetails?: string;
 }): Pick<RuntimeParityResult, "drift" | "driftDetails"> {
   if (
     isHardFailureRuntimeError(params.openclaw.runtimeErrorClass) ||
@@ -820,81 +908,54 @@ function classifyRuntimeParityCells(params: {
     };
   }
 
+  const openclawKnownHarnessGap = isKnownHarnessGapSkip({
+    status: params.openclawStatus,
+    details: params.openclawDetails,
+  });
+  const codexKnownHarnessGap = isKnownHarnessGapSkip({
+    status: params.codexStatus,
+    details: params.codexDetails,
+  });
   if (
-    params.openclawScenarioStatus === "fail" ||
-    params.codexScenarioStatus === "fail" ||
+    openclawKnownHarnessGap !== codexKnownHarnessGap &&
+    (openclawKnownHarnessGap ? params.codexStatus : params.openclawStatus) === "pass" &&
+    isRuntimeParityCellPassable(params.openclaw) &&
+    isRuntimeParityCellPassable(params.codex)
+  ) {
+    const skippedRuntime = openclawKnownHarnessGap ? "openclaw" : "codex";
+    return {
+      drift: "structural",
+      driftDetails: `known harness gap in ${skippedRuntime} runtime; paired runtime passed`,
+    };
+  }
+
+  if (
+    params.openclawStatus !== "pass" ||
+    params.codexStatus !== "pass" ||
     !isRuntimeParityCellPassable(params.openclaw) ||
     !isRuntimeParityCellPassable(params.codex)
   ) {
     return {
       drift: "failure-mode",
       driftDetails:
-        params.openclawScenarioStatus === params.codexScenarioStatus
-          ? "at least one runtime failed"
-          : `scenario status differs (${params.openclawScenarioStatus} vs ${params.codexScenarioStatus})`,
+        params.openclawStatus === params.codexStatus
+          ? params.openclawStatus === "skip"
+            ? "both canonical runtime-pair cells skipped"
+            : params.openclawStatus === "fail"
+              ? "both canonical runtime-pair cells failed"
+              : "at least one runtime failed"
+          : `runtime-pair cell status differs (${params.openclawStatus} vs ${params.codexStatus})`,
     };
   }
 
-  const toolCallShapeDetails = compareToolCallShape(
-    params.openclaw.toolCalls,
-    params.codex.toolCalls,
-  );
-  if (toolCallShapeDetails) {
-    return { drift: "tool-call-shape", driftDetails: toolCallShapeDetails };
-  }
-
-  const toolResultShapeDetails = compareToolResultShape(
-    params.openclaw.toolCalls,
-    params.codex.toolCalls,
-  );
-  if (toolResultShapeDetails) {
-    return { drift: "tool-result-shape", driftDetails: toolResultShapeDetails };
-  }
-
-  const openclawTranscriptLines = params.openclaw.transcriptBytes.trim().length
-    ? params.openclaw.transcriptBytes.trim().split(/\r?\n/u).length
-    : 0;
-  const codexTranscriptLines = params.codex.transcriptBytes.trim().length
-    ? params.codex.transcriptBytes.trim().split(/\r?\n/u).length
-    : 0;
-  if (
-    openclawTranscriptLines !== codexTranscriptLines ||
-    (!params.openclaw.finalText && Boolean(params.codex.finalText)) ||
-    (Boolean(params.openclaw.finalText) && !params.codex.finalText)
-  ) {
-    return {
-      drift: "structural",
-      driftDetails: `transcript/final-text structure differs (${openclawTranscriptLines} lines vs ${codexTranscriptLines})`,
-    };
-  }
-
-  if (
-    normalizeTextForParity(params.openclaw.finalText) ===
-    normalizeTextForParity(params.codex.finalText)
-  ) {
-    return { drift: "none" };
-  }
-
-  return { drift: "text-only", driftDetails: "final text differs after whitespace normalization" };
+  return parity.compareParityBehavior({
+    left: params.openclaw,
+    right: params.codex,
+    allowedSharedErrorClass: "tool-result-error",
+  });
 }
 
-function resolveSessionTranscriptFile(params: {
-  sessionsDir: string;
-  sessionId: string;
-  sessionEntry?: RuntimeParitySessionEntry;
-}): string | undefined {
-  const explicitSessionFile = readNonEmptyString(params.sessionEntry?.sessionFile);
-  if (explicitSessionFile) {
-    const candidate = path.isAbsolute(explicitSessionFile)
-      ? explicitSessionFile
-      : path.join(params.sessionsDir, explicitSessionFile);
-    return candidate;
-  }
-  const baseName = `${params.sessionId}.jsonl`;
-  return path.join(params.sessionsDir, baseName);
-}
-
-function isRuntimeParityRootSession(entry: RuntimeParitySessionEntry) {
+function isRuntimeParityRootSession(entry: SessionEntry) {
   if (readNonEmptyString(entry.spawnedBy) || readNonEmptyString(entry.parentSessionKey)) {
     return false;
   }
@@ -908,74 +969,144 @@ function isRuntimeParityRootSession(entry: RuntimeParitySessionEntry) {
 }
 
 async function readRuntimeParitySessionEntries(params: {
-  stateDir: string;
-  agentId: string;
-}): Promise<Array<RuntimeParitySessionEntry>> {
-  const storePath = path.join(
-    params.stateDir,
-    "agents",
-    params.agentId,
-    "sessions",
-    "sessions.json",
-  );
-  try {
-    const raw = await fs.readFile(storePath, "utf8");
-    const parsed = JSON.parse(raw) as Record<string, RuntimeParitySessionEntry>;
-    const entries = Object.values(parsed).filter((entry) => readNonEmptyString(entry?.sessionId));
-    const rootEntries = entries.filter(isRuntimeParityRootSession);
-    const candidates = rootEntries.length > 0 ? rootEntries : entries;
-    return candidates.toSorted((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
-  } catch {
-    return [];
-  }
-}
-
-async function loadRuntimeParityTranscripts(params: {
   gateway: QaGatewayLike;
   agentId: string;
-}): Promise<string> {
-  const sessionsDir = path.join(
-    params.gateway.tempRoot,
-    "state",
-    "agents",
-    params.agentId,
-    "sessions",
+  preferredSessionKeys?: ReadonlySet<string>;
+}): Promise<{
+  sessionEntries: RuntimeParitySessionCandidate[];
+  incompleteSelectedTranscript: boolean;
+}> {
+  const store = await readRawQaSessionStore(
+    { gateway: params.gateway },
+    { agentId: params.agentId },
   );
-  const sessionEntries = await readRuntimeParitySessionEntries({
-    stateDir: path.join(params.gateway.tempRoot, "state"),
-    agentId: params.agentId,
+  const entries = Object.entries(store)
+    .filter(([, entry]) => readNonEmptyString(entry.sessionId))
+    .map(([sessionKey, entry]) => ({
+      entry,
+      sessionKey,
+    }))
+    .filter(({ entry }) => !readNonEmptyString(entry.heartbeatIsolatedBaseSessionKey));
+  const selectedEntries = params.preferredSessionKeys
+    ? entries.filter(({ sessionKey }) => params.preferredSessionKeys?.has(sessionKey))
+    : entries;
+  const rootEntries = selectedEntries.filter(({ entry }) => isRuntimeParityRootSession(entry));
+  const candidates = rootEntries.length > 0 ? rootEntries : selectedEntries;
+  const incompleteSelectedTranscript = [...(params.preferredSessionKeys ?? [])].some((key) => {
+    const entry = store[key];
+    return (
+      !entry ||
+      (!readNonEmptyString(entry.sessionId) &&
+        (rootEntries.length === 0 || isRuntimeParityRootSession(entry)) &&
+        !readNonEmptyString(entry.heartbeatIsolatedBaseSessionKey))
+    );
   });
-  const transcripts: string[] = [];
-  for (const sessionEntry of sessionEntries) {
-    const sessionId = readNonEmptyString(sessionEntry.sessionId);
+  return {
+    incompleteSelectedTranscript,
+    sessionEntries: candidates.toSorted((left, right) => {
+      const leftCreatedAt = left.entry.createdAt ?? left.entry.updatedAt ?? 0;
+      const rightCreatedAt = right.entry.createdAt ?? right.entry.updatedAt ?? 0;
+      return leftCreatedAt - rightCreatedAt || left.sessionKey.localeCompare(right.sessionKey);
+    }),
+  };
+}
+
+async function loadRuntimeParityCaptureSources(params: {
+  gateway: QaGatewayLike;
+  agentId: string;
+  preferredSessionKeys?: readonly string[];
+}): Promise<RuntimeParityCaptureSources> {
+  const env = { ...process.env, OPENCLAW_STATE_DIR: `${params.gateway.tempRoot}/state` };
+  const storePath = resolveStorePath(undefined, { agentId: params.agentId, env });
+  const { sessionEntries, incompleteSelectedTranscript: unresolvedSelectedTranscript } =
+    await readRuntimeParitySessionEntries({
+      gateway: params.gateway,
+      agentId: params.agentId,
+      ...(params.preferredSessionKeys?.length
+        ? { preferredSessionKeys: new Set(params.preferredSessionKeys) }
+        : {}),
+    });
+  const sessions: RuntimeParityCaptureSources["sessions"] = [];
+  let incompleteSelectedTranscript = unresolvedSelectedTranscript;
+  for (const { entry, sessionKey } of sessionEntries) {
+    const sessionId = readNonEmptyString(entry.sessionId);
     if (!sessionId) {
       continue;
     }
-    const sessionFile = resolveSessionTranscriptFile({
-      sessionsDir,
-      sessionId,
-      sessionEntry,
-    });
-    if (!sessionFile) {
-      continue;
-    }
+    let transcriptBytes = "";
+    let events: unknown[] = [];
     try {
-      const transcript = await fs.readFile(sessionFile, "utf8");
-      if (transcript.trim().length > 0 && !isHeartbeatOnlyRuntimeTranscript(transcript)) {
-        transcripts.push(transcript.trimEnd());
-        break;
+      events = await loadTranscriptEvents({
+        agentId: params.agentId,
+        env,
+        sessionId,
+        sessionKey,
+      });
+      transcriptBytes = events
+        .map((event) => JSON.stringify(event))
+        .join("\n")
+        .trimEnd();
+      if (transcriptBytes && isHeartbeatOnlyRuntimeTranscript(transcriptBytes)) {
+        continue;
       }
-    } catch {
-      // Ignore missing transcript files so failed cells still render.
+    } catch {}
+    incompleteSelectedTranscript ||=
+      !transcriptBytes && params.preferredSessionKeys?.includes(sessionKey) === true;
+    let trajectoryToolCalls: RuntimeParityObservedToolCall[] = [];
+    try {
+      const trajectoryEvents = await loadSqliteTrajectoryRuntimeEvents({
+        agentId: params.agentId,
+        env,
+        sessionId,
+        storePath,
+      });
+      trajectoryToolCalls = resolveTrajectoryToolCallOrder(trajectoryEvents);
+    } catch {}
+    if (transcriptBytes || trajectoryToolCalls.length > 0) {
+      sessions.push({ sessionId, events, transcriptBytes, trajectoryToolCalls });
     }
   }
-  return transcripts.join("\n");
+  return {
+    incompleteSelectedTranscript,
+    sessions,
+    transcriptBytes: sessions
+      .map((session) => session.transcriptBytes)
+      .filter(Boolean)
+      .join("\n"),
+  };
+}
+
+function captureSourcesHavePendingToolResults(sources: RuntimeParityCaptureSources) {
+  return sources.sessions.some((session) =>
+    mergeRuntimeParityToolCalls({
+      transcriptToolCalls: resolveToolCallOrder(buildTranscriptRecords(session.transcriptBytes)),
+      trajectoryToolCalls: session.trajectoryToolCalls,
+    }).some((toolCall) => toolCall.hasArguments === true && toolCall.hasResult !== true),
+  );
+}
+
+async function loadSettledRuntimeParityCaptureSources(params: {
+  gateway: QaGatewayLike;
+  agentId: string;
+  preferredSessionKeys: readonly string[];
+  poll?: () => Promise<void>;
+  waitMs: number;
+}) {
+  const deadline = Date.now() + Math.max(0, params.waitMs);
+  let sources = await loadRuntimeParityCaptureSources(params);
+  while (captureSourcesHavePendingToolResults(sources) && Date.now() < deadline) {
+    await (params.poll?.() ??
+      new Promise((resolve) => {
+        setTimeout(resolve, PENDING_TOOL_RESULT_POLL_MS);
+      }));
+    sources = await loadRuntimeParityCaptureSources(params);
+  }
+  return sources;
 }
 
 async function loadRuntimeParityMockToolCalls(
   mockBaseUrl: string | undefined,
-  parentPrompt: string,
-  parentPrompts: readonly string[] = [parentPrompt],
+  parentPrompts: readonly string[],
 ): Promise<RuntimeParityToolCall[] | null> {
   const normalizedBaseUrl = mockBaseUrl?.trim().replace(/\/+$/u, "");
   if (!normalizedBaseUrl) {
@@ -987,29 +1118,21 @@ async function loadRuntimeParityMockToolCalls(
       policy: { allowPrivateNetwork: true },
       auditContext: "qa-lab-runtime-parity-mock-tool-calls",
     });
-    let payload: unknown;
-    try {
-      if (!response.ok) {
-        return null;
-      }
-      payload = await response.json();
-    } finally {
-      await release();
-    }
+    const payload = await readQaJsonResponse<unknown>(response, release, "QA runtime parity");
     if (!Array.isArray(payload)) {
       return null;
     }
-    const requests = payload.filter(isMessageRecord).map(
-      (entry): RuntimeParityMockRequestSnapshot => ({
+    const requests = payload
+      .filter(isMessageRecord)
+      .map((entry): RuntimeParityMockRequestSnapshot => ({
         prompt: readNonEmptyString(entry.prompt),
         allInputText: readNonEmptyString(entry.allInputText),
         plannedToolName: readNonEmptyString(entry.plannedToolName),
         plannedToolArgs: entry.plannedToolArgs ?? null,
         toolOutput: readNonEmptyString(entry.toolOutput) ?? "",
-      }),
-    );
+      }));
     return resolveToolCallOrderFromMockRequests(
-      filterMockRequestsForParentPrompt(requests, parentPrompt, parentPrompts),
+      filterMockRequestsForParentPrompt(requests, parentPrompts),
     );
   } catch {
     return null;
@@ -1020,72 +1143,232 @@ export async function captureRuntimeParityCell(
   params: RuntimeParityCaptureParams,
 ): Promise<RuntimeParityCell> {
   const agentId = params.agentId ?? DEFAULT_AGENT_ID;
-  const transcriptBytes = await loadRuntimeParityTranscripts({
-    gateway: params.gateway,
-    agentId,
-  });
+  const preferredSessionKeys = params.scenarioResult.runtimeParitySessionKeys ?? [];
+  const { sessions, transcriptBytes, incompleteSelectedTranscript } =
+    await loadSettledRuntimeParityCaptureSources({
+      gateway: params.gateway,
+      agentId,
+      poll: params.pendingToolResultPoll,
+      preferredSessionKeys,
+      waitMs: params.scenarioResult.status === "pass" ? (params.pendingToolResultWaitMs ?? 0) : 0,
+    });
   const transcriptRecords = buildTranscriptRecords(transcriptBytes);
-  const transcriptToolCalls = resolveToolCallOrder(transcriptRecords);
+  const runtimeToolCalls = removeRuntimeParityToolCallIdentity(
+    sessions.flatMap((session) =>
+      mergeRuntimeParityToolCalls({
+        transcriptToolCalls: resolveToolCallOrder(buildTranscriptRecords(session.transcriptBytes)),
+        trajectoryToolCalls: session.trajectoryToolCalls,
+      }),
+    ),
+  );
   const parentPrompts = transcriptRecords
     .filter((record) => record.role === "user")
     .map((record) => extractAssistantText(record.message))
     .filter((prompt) => prompt.length > 0);
-  const parentPrompt = parentPrompts[0] ?? "";
-  const mockToolCalls = await loadRuntimeParityMockToolCalls(
-    params.mockBaseUrl,
-    parentPrompt,
-    parentPrompts,
-  );
+  const mockToolCalls = await loadRuntimeParityMockToolCalls(params.mockBaseUrl, parentPrompts);
   const gatewayLogs = params.gateway.logs?.();
   const sentinelFindings = [
     ...scanGatewayLogSentinels(gatewayLogs),
     ...scanDirectReplyTranscriptSentinels(transcriptBytes),
   ];
-  const scenarioErrorClass = classifyScenarioError(params.scenarioResult.details);
+  const scenarioErrorClass =
+    params.scenarioResult.status === "fail"
+      ? classifyScenarioError(params.scenarioResult.details)
+      : undefined;
   const sentinelErrorClass = summarizeSentinelErrorClass(sentinelFindings);
+  const forcedCodexRuntimeLeak =
+    params.runtime === "codex" &&
+    params.mockBaseUrl !== undefined &&
+    (OPENCLAW_FALLBACK_SELECTION_RE.test(gatewayLogs ?? "") ||
+      hasForcedCodexOpenClawResponsesRecord(transcriptRecords));
+  const terminalImageResultProven = hasProvenTerminalImageResult(params.scenarioResult);
+  const usage = aggregateUsage(transcriptRecords);
+  let cacheEvidenceComplete = !incompleteSelectedTranscript && sessions.length > 0;
+  const cacheTurns = sessions.flatMap(({ sessionId, events }) => {
+    let compaction = 0;
+    let nativeCompactionTurnId: string | undefined;
+    return events.flatMap((event) => {
+      if (!isMessageRecord(event)) {
+        cacheEvidenceComplete = false;
+        return [];
+      }
+      const message = asOptionalRecord(event.message);
+      if (event.type === "compaction") {
+        if (
+          readNonEmptyString(event.id) &&
+          typeof event.summary === "string" &&
+          readNonEmptyString(event.firstKeptEntryId) &&
+          readFiniteNumber(event.tokensBefore) !== undefined
+        ) {
+          compaction += 1;
+          nativeCompactionTurnId = undefined;
+        } else {
+          cacheEvidenceComplete = false;
+        }
+      } else if (
+        message?.role === "custom" &&
+        message.customType === "openclaw.context-compaction"
+      ) {
+        const details = asOptionalRecord(message.details);
+        if (
+          details?.kind === "context_compaction" &&
+          details.backend === "codex-app-server" &&
+          readNonEmptyString(details.threadId) &&
+          readNonEmptyString(details.turnId) &&
+          readNonEmptyString(details.itemId)
+        ) {
+          compaction += 1;
+          nativeCompactionTurnId = readNonEmptyString(details.turnId);
+        } else {
+          cacheEvidenceComplete = false;
+        }
+      }
+      if (message?.role !== "assistant") {
+        return [];
+      }
+      const provider = readNonEmptyString(message.provider);
+      const model = readNonEmptyString(message.model);
+      if (!provider || !model) {
+        cacheEvidenceComplete = false;
+      }
+      const mirrorIdentity = readNonEmptyString(
+        asOptionalRecord(message["__openclaw"])?.mirrorIdentity,
+      );
+      if (nativeCompactionTurnId !== undefined && !mirrorIdentity) {
+        cacheEvidenceComplete = false;
+      }
+      const rawUsage = asOptionalRecord(message.usage);
+      if (
+        ![
+          rawUsage?.input,
+          rawUsage?.inputTokens,
+          rawUsage?.input_tokens,
+          rawUsage?.output,
+          rawUsage?.outputTokens,
+          rawUsage?.output_tokens,
+          rawUsage?.total,
+          rawUsage?.totalTokens,
+          rawUsage?.total_tokens,
+          rawUsage?.cacheRead,
+          rawUsage?.cache_read_tokens,
+          rawUsage?.cacheWrite,
+          rawUsage?.cache_write_tokens,
+        ].every(
+          (count) =>
+            count === undefined ||
+            (typeof count === "number" && Number.isSafeInteger(count) && count >= 0),
+        )
+      ) {
+        cacheEvidenceComplete = false;
+      }
+      const turnUsage = readAssistantUsage(message);
+      const measured =
+        [
+          rawUsage?.input ?? rawUsage?.inputTokens ?? rawUsage?.input_tokens,
+          rawUsage?.output ?? rawUsage?.outputTokens ?? rawUsage?.output_tokens,
+        ].every(
+          (count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0,
+        ) &&
+        Object.values(turnUsage).every(
+          (count) => count === undefined || (Number.isSafeInteger(count) && count >= 0),
+        );
+      const accounted =
+        turnUsage.inputTokens +
+        turnUsage.outputTokens +
+        (turnUsage.cacheRead ?? 0) +
+        (turnUsage.cacheWrite ?? 0);
+      if (
+        !measured ||
+        asOptionalRecord(rawUsage?.usageReport)?.state === "unavailable" ||
+        accounted > turnUsage.totalTokens ||
+        (turnUsage.cacheRead !== undefined &&
+          turnUsage.cacheWrite !== undefined &&
+          accounted !== turnUsage.totalTokens)
+      ) {
+        cacheEvidenceComplete = false;
+      }
+      return [
+        {
+          ...turnUsage,
+          cacheScope: JSON.stringify([sessionId, provider, model, compaction]),
+          cacheWarmthEligible:
+            nativeCompactionTurnId === undefined ||
+            (mirrorIdentity !== undefined &&
+              !mirrorIdentity.startsWith(`${nativeCompactionTurnId}:`)),
+        },
+      ];
+    });
+  });
   return {
     runtime: params.runtime,
     transcriptBytes,
-    toolCalls: resolveRuntimeParityToolCalls({ mockToolCalls, transcriptToolCalls }),
+    toolCalls: resolveRuntimeParityToolCalls({
+      transcriptToolCalls: runtimeToolCalls,
+      terminalImageResultProven,
+    }),
+    ...(mockToolCalls ? { providerPlanToolCalls: mockToolCalls } : {}),
     finalText: extractFinalAssistantText(transcriptRecords),
-    usage: aggregateUsage(transcriptRecords),
+    runtimeSelection: params.runtimeSelection ?? "forced",
+    ...usage,
+    cacheDiagnostics: {
+      ...buildRuntimeParityCacheDiagnostics(cacheTurns),
+      evidenceComplete: cacheEvidenceComplete,
+    },
     wallClockMs: params.wallClockMs,
-    ...(scenarioErrorClass || sentinelErrorClass
-      ? { runtimeErrorClass: scenarioErrorClass ?? sentinelErrorClass }
+    ...(params.bootstrapWallClockMs === undefined
+      ? {}
+      : { bootstrapWallClockMs: params.bootstrapWallClockMs }),
+    ...(scenarioErrorClass || sentinelErrorClass || forcedCodexRuntimeLeak
+      ? {
+          runtimeErrorClass:
+            scenarioErrorClass ?? sentinelErrorClass ?? "forced-codex-embedded-runtime",
+        }
       : {}),
     bootStateLines: extractBootStateLines(gatewayLogs),
     ...(sentinelFindings.length > 0 ? { sentinelFindings } : {}),
+    ...(params.scenarioResult.modelSwitchEvidence
+      ? { modelSwitchEvidence: params.scenarioResult.modelSwitchEvidence }
+      : {}),
   };
 }
 
 export async function runRuntimeParityScenario(params: {
   scenarioId: string;
+  runtimeParityUsage?: RuntimeParityUsagePolicy;
+  runtimePair?: readonly [RuntimeId, RuntimeId];
   runCell: (runtime: RuntimeId) => Promise<RuntimeParityScenarioExecution>;
 }): Promise<RuntimeParityResult> {
-  const openclaw = await params.runCell("openclaw");
-  const codex = await params.runCell("codex");
+  const [firstRuntime, secondRuntime] = params.runtimePair ?? CANONICAL_RUNTIME_IDS;
+  if (firstRuntime === secondRuntime) {
+    throw new Error("Runtime parity must compare two different runtimes.");
+  }
+  const first = await params.runCell(firstRuntime);
+  const second = await params.runCell(secondRuntime);
+  const [openclaw, codex] = firstRuntime === "openclaw" ? [first, second] : [second, first];
   const drift = classifyRuntimeParityCells({
     openclaw: openclaw.cell,
     codex: codex.cell,
-    openclawScenarioStatus: openclaw.scenarioStatus,
-    codexScenarioStatus: codex.scenarioStatus,
+    openclawStatus: openclaw.status,
+    codexStatus: codex.status,
+    openclawDetails: openclaw.details,
+    codexDetails: codex.details,
   });
   return {
     scenarioId: params.scenarioId,
+    runtimeParityUsage: resolveRuntimeParityUsagePolicy(params.runtimeParityUsage),
     cells: {
-      openclaw: openclaw.cell,
-      codex: codex.cell,
+      openclaw: {
+        ...openclaw.cell,
+        status: openclaw.status,
+        ...(openclaw.details ? { details: openclaw.details } : {}),
+      },
+      codex: {
+        ...codex.cell,
+        status: codex.status,
+        ...(codex.details ? { details: codex.details } : {}),
+      },
     },
     drift: drift.drift,
     ...(drift.driftDetails ? { driftDetails: drift.driftDetails } : {}),
   };
 }
-
-export const testing = {
-  classifyRuntimeParityCells,
-  filterMockRequestsForParentPrompt,
-  resolveRuntimeParityToolCalls,
-  resolveToolCallOrderFromMockRequests,
-};
-
-export { testing as __testing };

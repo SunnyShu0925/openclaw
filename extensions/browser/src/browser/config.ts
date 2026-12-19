@@ -1,27 +1,29 @@
-/**
- * Browser config resolution.
- *
- * Normalizes raw browser config into resolved runtime defaults, profile
- * records, SSRF policy, timeouts, headless mode, and managed Chrome settings.
- */
 import os from "node:os";
 import path from "node:path";
-import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
+import { parseBrowserHttpUrl, redactCdpUrl } from "openclaw/plugin-sdk/browser-cdp";
+import type {
+  ResolvedBrowserConfig as ResolvedBrowserConfigContract,
+  ResolvedBrowserTabCleanupConfig,
+} from "openclaw/plugin-sdk/browser-config";
+import type {
+  BrowserConfig,
+  BrowserProfileConfig,
+  OpenClawConfig,
+} from "openclaw/plugin-sdk/config-contracts";
+import { resolveGatewayPort } from "openclaw/plugin-sdk/gateway-config-runtime";
+import { mergeSsrFPolicies } from "openclaw/plugin-sdk/ssrf-policy";
+import { isLoopbackHost, type SsrFPolicy } from "openclaw/plugin-sdk/ssrf-runtime";
+import { resolveUserPath } from "openclaw/plugin-sdk/state-paths";
 import {
   normalizeOptionalString,
   normalizeOptionalTrimmedStringList,
+  parseBooleanValue,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
-import type { BrowserConfig, BrowserProfileConfig, OpenClawConfig } from "../config/config.js";
-import { resolveGatewayPort } from "../config/paths.js";
 import {
-  DEFAULT_BROWSER_CONTROL_PORT,
   deriveDefaultBrowserCdpPortRange,
   deriveDefaultBrowserControlPort,
 } from "../config/port-defaults.js";
-import type { SsrFPolicy } from "../infra/net/ssrf.js";
-import { resolveUserPath } from "../utils.js";
-import { parseBooleanValue } from "../utils/boolean.js";
-import { parseBrowserHttpUrl, redactCdpUrl, isLoopbackHost } from "./cdp.helpers.js";
+import { normalizeChromeMcpOptions } from "./chrome-mcp-options.js";
 import {
   DEFAULT_AI_SNAPSHOT_MAX_CHARS,
   DEFAULT_BROWSER_ACTION_TIMEOUT_MS,
@@ -36,8 +38,11 @@ import {
   DEFAULT_OPENCLAW_BROWSER_ENABLED,
   DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME,
 } from "./constants.js";
-import { resolveExtensionRelayToken } from "./extension-relay/relay-auth.js";
-import { DEFAULT_UPLOAD_DIR } from "./paths.js";
+import { resolveBrowserEngine } from "./engines/registry.js";
+import type { BrowserEngineId } from "./engines/types.js";
+import type { ManagedBrowserHeadlessSource, ResolvedBrowserProfile } from "./profile.types.js";
+export type { ResolvedBrowserProfile } from "./profile.types.js";
+export type { ResolvedBrowserTabCleanupConfig } from "openclaw/plugin-sdk/browser-config";
 
 export {
   DEFAULT_AI_SNAPSHOT_MAX_CHARS,
@@ -47,158 +52,57 @@ export {
   DEFAULT_OPENCLAW_BROWSER_COLOR,
   DEFAULT_OPENCLAW_BROWSER_ENABLED,
   DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME,
-  DEFAULT_UPLOAD_DIR,
   parseBrowserHttpUrl,
   redactCdpUrl,
 };
 export { parseBrowserHttpUrl as parseHttpUrl };
 
-type BrowserSsrFPolicyCompat = NonNullable<BrowserConfig["ssrfPolicy"]> & {
-  /**
-   * Legacy raw-config alias. Keep it out of the public BrowserConfig type while
-   * still accepting old user files until doctor rewrites them.
-   */
-  allowPrivateNetwork?: boolean;
-};
-
-/** Browser config after defaults, derived ports, and profile defaults are applied. */
-export type ResolvedBrowserConfig = {
-  enabled: boolean;
-  evaluateEnabled: boolean;
-  controlPort: number;
-  cdpPortRangeStart: number;
-  cdpPortRangeEnd: number;
-  cdpProtocol: "http" | "https";
-  cdpHost: string;
-  cdpIsLoopback: boolean;
-  remoteCdpTimeoutMs: number;
-  remoteCdpHandshakeTimeoutMs: number;
-  localLaunchTimeoutMs: number;
-  localCdpReadyTimeoutMs: number;
-  actionTimeoutMs: number;
-  color: string;
-  executablePath?: string;
-  headless: boolean;
+export type ResolvedBrowserConfig = Omit<ResolvedBrowserConfigContract, "profiles"> & {
   headlessSource?: "config" | "default";
-  noSandbox: boolean;
-  attachOnly: boolean;
-  defaultProfile: string;
   profiles: Record<string, BrowserProfileConfig>;
-  tabCleanup: ResolvedBrowserTabCleanupConfig;
-  ssrfPolicy?: SsrFPolicy;
-  extraArgs: string[];
-  /** Default loopback port for extension-driver relay servers. */
+  ssrfPolicyConfigured?: boolean;
   extensionRelayDefaultPort: number;
-  /** Assigned loopback relay port per extension-driver profile (no explicit cdpPort). */
   extensionRelayPorts: Record<string, number>;
-  /** Derived bearer token for extension relay auth (absent until gateway auth exists). */
+  extensionRelay: {
+    allowLegacyAuth: boolean;
+  };
+  extensionRelayInternalTokens: Record<string, string>;
   extensionRelayToken?: string;
 };
 
-/** Normalized tab-cleanup settings for session-owned browser tabs. */
-export type ResolvedBrowserTabCleanupConfig = {
-  enabled: boolean;
-  idleMinutes: number;
-  maxTabsPerSession: number;
-  sweepMinutes: number;
-};
+export function getOwnBrowserProfile<T>(
+  profiles: Record<string, T> | undefined,
+  name: string,
+): T | undefined {
+  return profiles && Object.hasOwn(profiles, name) ? profiles[name] : undefined;
+}
 
-/** Runtime browser profile settings resolved from global and profile config. */
-export type ResolvedBrowserProfile = {
-  name: string;
-  cdpPort: number;
-  cdpUrl: string;
-  cdpHost: string;
-  cdpIsLoopback: boolean;
-  userDataDir?: string;
-  mcpCommand?: string;
-  mcpArgs?: string[];
-  color: string;
-  driver: "openclaw" | "existing-session" | "extension";
-  executablePath?: string;
-  headless: boolean;
-  headlessSource?: "profile" | "config" | "default";
-  attachOnly: boolean;
-};
-
-const DEFAULT_BROWSER_CDP_PORT_RANGE_START = 18800;
-/**
- * Default extension relay port offset from the browser control port. Sits just
- * below the CDP allocation range (controlPort+9..) so profile port allocation
- * can never hand this port to a managed profile.
- */
+const DEFAULT_BROWSER_REMOTE_CDP_TIMEOUT_MS = 1_500;
+const DEFAULT_BROWSER_REMOTE_CDP_HANDSHAKE_TIMEOUT_MS = 3_000;
 const EXTENSION_RELAY_PORT_OFFSET = 8;
-/** Username half of the relay's Basic credential; the password is the derived token. */
-const EXTENSION_RELAY_CDP_USER = "openclaw";
-const MAX_BROWSER_STARTUP_TIMEOUT_MS = 120_000;
-/** Environment variable that overrides managed Chrome headless mode. */
-export const OPENCLAW_BROWSER_HEADLESS_ENV = "OPENCLAW_BROWSER_HEADLESS";
+const EXTENSION_RELAY_CDP_USER = "openclaw-internal";
 
-/** Source that determined managed Chrome headless mode. */
-export type ManagedBrowserHeadlessSource =
-  | "request"
-  | "env"
-  | "profile"
-  | "config"
-  | "linux-display-fallback"
-  | "default";
+export function isExtensionRelayCdpUrl(cdpUrl: string): boolean {
+  return URL.canParse(cdpUrl) && new URL(cdpUrl).username === EXTENSION_RELAY_CDP_USER;
+}
+
+const BROWSER_HEADLESS_ENV_KEY = "OPENCLAW_BROWSER_HEADLESS";
 
 type ManagedBrowserHeadlessMode = {
   headless: boolean;
   source: ManagedBrowserHeadlessSource;
 };
 
-/** Inputs used to resolve managed Chrome headless mode. */
+type ManagedBrowserMissingDisplayError = {
+  message: string;
+  headlessSource: ManagedBrowserHeadlessSource;
+};
+
 export type ManagedBrowserHeadlessOptions = {
   headlessOverride?: boolean;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
 };
-
-function normalizeHexColor(raw: string | undefined): string {
-  const value = (raw ?? "").trim();
-  if (!value) {
-    return DEFAULT_OPENCLAW_BROWSER_COLOR;
-  }
-  const normalized = value.startsWith("#") ? value : `#${value}`;
-  if (!/^#[0-9a-fA-F]{6}$/.test(normalized)) {
-    return DEFAULT_OPENCLAW_BROWSER_COLOR;
-  }
-  return normalized.toUpperCase();
-}
-
-function normalizeTimeoutMs(raw: number | undefined, fallback: number): number {
-  const value = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : fallback;
-  return value < 0 ? fallback : value;
-}
-
-function normalizeStartupTimeoutMs(raw: number | undefined, fallback: number): number {
-  const value = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : fallback;
-  if (value <= 0) {
-    return fallback;
-  }
-  return Math.min(value, MAX_BROWSER_STARTUP_TIMEOUT_MS);
-}
-
-function normalizeNonNegativeInteger(raw: number | undefined, fallback: number): number {
-  const value = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : fallback;
-  return value < 0 ? fallback : value;
-}
-
-function normalizePositiveInteger(raw: number | undefined, fallback: number): number {
-  const value = typeof raw === "number" && Number.isFinite(raw) ? Math.floor(raw) : fallback;
-  return value <= 0 ? fallback : value;
-}
-
-const MAX_BROWSER_TIMER_MINUTES = Math.floor(MAX_TIMER_TIMEOUT_MS / 60_000);
-
-function normalizeNonNegativeTimerMinutes(raw: number | undefined, fallback: number): number {
-  return Math.min(normalizeNonNegativeInteger(raw, fallback), MAX_BROWSER_TIMER_MINUTES);
-}
-
-function normalizePositiveTimerMinutes(raw: number | undefined, fallback: number): number {
-  return Math.min(normalizePositiveInteger(raw, fallback), MAX_BROWSER_TIMER_MINUTES);
-}
 
 function normalizeExecutablePath(raw: string | undefined): string | undefined {
   const value = normalizeOptionalString(raw);
@@ -208,7 +112,7 @@ function normalizeExecutablePath(raw: string | undefined): string | undefined {
   if (!/^~(?=$|[\\/])/.test(value)) {
     return value;
   }
-  return path.resolve(value.replace(/^~(?=$|[\\/])/, os.homedir()));
+  return path.resolve(value.replace(/^~(?=$|[\\/])/, () => os.homedir()));
 }
 
 function normalizeExistingSessionCdpUrl(
@@ -220,10 +124,8 @@ function normalizeExistingSessionCdpUrl(
     return undefined;
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
+  const parsed = URL.parse(value);
+  if (!parsed) {
     throw new Error(`browser.profiles.${profileName}.cdpUrl must be a valid URL.`);
   }
 
@@ -246,8 +148,13 @@ function hasLinuxDisplay(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.DISPLAY?.trim() || env.WAYLAND_DISPLAY?.trim());
 }
 
-function isLocalManagedProfile(profile: ResolvedBrowserProfile): boolean {
-  return profile.driver === "openclaw" && profile.cdpIsLoopback && !profile.attachOnly;
+export function isLocalManagedProfile(profile: ResolvedBrowserProfile): boolean {
+  return (
+    resolveBrowserEngine(profile.engine).descriptor.launchMode !== "attach-only" &&
+    profile.driver === "openclaw" &&
+    profile.cdpIsLoopback &&
+    !profile.attachOnly
+  );
 }
 
 function resolveBrowserTabCleanupConfig(
@@ -256,132 +163,26 @@ function resolveBrowserTabCleanupConfig(
   const raw = cfg?.tabCleanup;
   return {
     enabled: raw?.enabled ?? true,
-    idleMinutes: normalizeNonNegativeTimerMinutes(
-      raw?.idleMinutes,
-      DEFAULT_BROWSER_TAB_CLEANUP_IDLE_MINUTES,
-    ),
-    maxTabsPerSession: normalizeNonNegativeInteger(
-      raw?.maxTabsPerSession,
-      DEFAULT_BROWSER_TAB_CLEANUP_MAX_TABS_PER_SESSION,
-    ),
-    sweepMinutes: normalizePositiveTimerMinutes(
-      raw?.sweepMinutes,
-      DEFAULT_BROWSER_TAB_CLEANUP_SWEEP_MINUTES,
-    ),
+    idleMinutes: DEFAULT_BROWSER_TAB_CLEANUP_IDLE_MINUTES,
+    maxTabsPerSession: DEFAULT_BROWSER_TAB_CLEANUP_MAX_TABS_PER_SESSION,
+    sweepMinutes: DEFAULT_BROWSER_TAB_CLEANUP_SWEEP_MINUTES,
   };
 }
-
-function resolveCdpPortRangeStart(
-  rawStart: number | undefined,
-  fallbackStart: number,
-  rangeSpan: number,
-): number {
-  const start =
-    typeof rawStart === "number" && Number.isFinite(rawStart)
-      ? Math.floor(rawStart)
-      : fallbackStart;
-  if (start < 1 || start > 65535) {
-    throw new Error(`browser.cdpPortRangeStart must be between 1 and 65535, got: ${start}`);
-  }
-  const maxStart = 65535 - rangeSpan;
-  if (start > maxStart) {
-    throw new Error(
-      `browser.cdpPortRangeStart (${start}) is too high for a ${rangeSpan + 1}-port range; max is ${maxStart}.`,
-    );
-  }
-  return start;
-}
-
-const normalizeStringList = normalizeOptionalTrimmedStringList;
 
 function resolveBrowserSsrFPolicy(cfg: BrowserConfig | undefined): SsrFPolicy | undefined {
-  const rawPolicy = cfg?.ssrfPolicy as BrowserSsrFPolicyCompat | undefined;
-  const allowPrivateNetwork = rawPolicy?.allowPrivateNetwork;
+  const rawPolicy = cfg?.ssrfPolicy;
   const dangerouslyAllowPrivateNetwork = rawPolicy?.dangerouslyAllowPrivateNetwork;
-  const allowedHostnames = normalizeStringList(rawPolicy?.allowedHostnames);
-  const hostnameAllowlist = normalizeStringList(rawPolicy?.hostnameAllowlist);
-  const hasExplicitPrivateSetting =
-    allowPrivateNetwork !== undefined || dangerouslyAllowPrivateNetwork !== undefined;
-  const resolvedAllowPrivateNetwork =
-    dangerouslyAllowPrivateNetwork === true || allowPrivateNetwork === true;
-
-  if (
-    !resolvedAllowPrivateNetwork &&
-    !hasExplicitPrivateSetting &&
-    !allowedHostnames &&
-    !hostnameAllowlist
-  ) {
-    // Keep the default policy object present so CDP guards still enforce
-    // fail-closed private-network checks on unconfigured installs.
-    return {};
+  const resolved = mergeSsrFPolicies({
+    ...rawPolicy,
+    allowPrivateNetwork: false,
+    allowedHostnames: normalizeOptionalTrimmedStringList(rawPolicy?.allowedHostnames),
+  });
+  if (dangerouslyAllowPrivateNetwork !== undefined) {
+    return { ...resolved, dangerouslyAllowPrivateNetwork };
   }
-
-  return {
-    ...(resolvedAllowPrivateNetwork ||
-    dangerouslyAllowPrivateNetwork === false ||
-    allowPrivateNetwork === false
-      ? { dangerouslyAllowPrivateNetwork: resolvedAllowPrivateNetwork }
-      : {}),
-    ...(allowedHostnames ? { allowedHostnames } : {}),
-    ...(hostnameAllowlist ? { hostnameAllowlist } : {}),
-  };
+  return resolved ?? {};
 }
 
-function ensureDefaultProfile(
-  profiles: Record<string, BrowserProfileConfig> | undefined,
-  defaultColor: string,
-  legacyCdpPort?: number,
-  derivedDefaultCdpPort?: number,
-  legacyCdpUrl?: string,
-): Record<string, BrowserProfileConfig> {
-  const result = { ...profiles };
-  if (!result[DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME]) {
-    result[DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME] = {
-      cdpPort: legacyCdpPort ?? derivedDefaultCdpPort ?? DEFAULT_BROWSER_CDP_PORT_RANGE_START,
-      color: defaultColor,
-      ...(legacyCdpUrl ? { cdpUrl: legacyCdpUrl } : {}),
-    };
-  }
-  return result;
-}
-
-function ensureDefaultUserBrowserProfile(
-  profiles: Record<string, BrowserProfileConfig>,
-): Record<string, BrowserProfileConfig> {
-  const result = { ...profiles };
-  if (result.user) {
-    return result;
-  }
-  result.user = {
-    driver: "existing-session",
-    attachOnly: true,
-    color: "#00AA00",
-  };
-  return result;
-}
-
-/** Built-in profile for the Chrome extension relay (user's signed-in browser). */
-function ensureDefaultChromeExtensionProfile(
-  profiles: Record<string, BrowserProfileConfig>,
-): Record<string, BrowserProfileConfig> {
-  const result = { ...profiles };
-  if (result.chrome) {
-    return result;
-  }
-  result.chrome = {
-    driver: "extension",
-    color: DEFAULT_OPENCLAW_BROWSER_COLOR,
-  };
-  return result;
-}
-
-/**
- * Assign a distinct loopback relay port to each extension-driver profile that
- * does not pin its own cdpPort. Ports count down from the default (controlPort+8)
- * — below the managed CDP allocation band (controlPort+9..) — so extension
- * relays and managed Chrome never contend, and two extension profiles never
- * share one port. Deterministic (sorted names) so restarts keep the same URLs.
- */
 function resolveExtensionRelayPorts(
   profiles: Record<string, BrowserProfileConfig>,
   defaultPort: number,
@@ -390,138 +191,93 @@ function resolveExtensionRelayPorts(
     .filter(([, profile]) => profile.driver === "extension" && profile.cdpPort == null)
     .map(([name]) => name)
     .toSorted();
+  const reservedPorts = new Set(
+    Object.values(profiles)
+      .flatMap((profile) => [profile.cdpPort, Number(URL.parse(profile.cdpUrl ?? "")?.port)])
+      .filter((port): port is number => typeof port === "number" && port > 0),
+  );
   const ports: Record<string, number> = {};
-  names.forEach((name, index) => {
-    ports[name] = defaultPort - index;
-  });
+  const minimumPort = defaultPort - EXTENSION_RELAY_PORT_OFFSET;
+  let nextPort = defaultPort;
+  for (const name of names) {
+    while (nextPort > minimumPort && reservedPorts.has(nextPort)) {
+      nextPort -= 1;
+    }
+    if (nextPort <= minimumPort) {
+      throw new Error(
+        "No available extension relay ports in the reserved browser relay port range",
+      );
+    }
+    ports[name] = nextPort;
+    reservedPorts.add(nextPort);
+    nextPort -= 1;
+  }
   return ports;
 }
 
-function applyLegacyCdpUrlToExistingSessionDefaultProfile(
-  profiles: Record<string, BrowserProfileConfig>,
-  defaultProfile: string,
-  legacyCdpUrl: string | undefined,
-): Record<string, BrowserProfileConfig> {
-  if (!legacyCdpUrl) {
-    return profiles;
+function assertDedicatedEngineEndpoints(profiles: Record<string, BrowserProfileConfig>): void {
+  const endpoints = new Map<string, { name: string; engine?: BrowserEngineId }>();
+  for (const [name, profile] of Object.entries(profiles)) {
+    const endpoint = profile.cdpUrl ? URL.parse(profile.cdpUrl) : null;
+    if (!endpoint) {
+      continue;
+    }
+    const key = endpoint.toString().replace(/\/$/, "");
+    const previous = endpoints.get(key);
+    const adapter = resolveBrowserEngine(profile.engine);
+    const dedicated = adapter.requiresDedicatedEndpoint
+      ? adapter
+      : previous && resolveBrowserEngine(previous.engine);
+    if (previous && dedicated?.requiresDedicatedEndpoint) {
+      throw new Error(
+        `${dedicated.descriptor.label} requires a dedicated CDP endpoint; profiles "${previous.name}" and "${name}" share one.`,
+      );
+    }
+    endpoints.set(key, { name, engine: profile.engine });
   }
-  const profile = profiles[defaultProfile];
-  if (
-    !profile ||
-    profile.driver !== "existing-session" ||
-    normalizeOptionalString(profile.cdpUrl)
-  ) {
-    return profiles;
-  }
-  return {
-    ...profiles,
-    [defaultProfile]: {
-      ...profile,
-      cdpUrl: legacyCdpUrl,
-    },
-  };
 }
 
-/** Resolve raw browser config into runtime browser defaults. */
 export function resolveBrowserConfig(
   cfg: BrowserConfig | undefined,
   rootConfig?: OpenClawConfig,
 ): ResolvedBrowserConfig {
-  const enabled = cfg?.enabled ?? DEFAULT_OPENCLAW_BROWSER_ENABLED;
-  const evaluateEnabled = cfg?.evaluateEnabled ?? DEFAULT_BROWSER_EVALUATE_ENABLED;
   const gatewayPort = resolveGatewayPort(rootConfig);
-  const controlPort = deriveDefaultBrowserControlPort(gatewayPort ?? DEFAULT_BROWSER_CONTROL_PORT);
-  const defaultColor = normalizeHexColor(cfg?.color);
-  const remoteCdpTimeoutMs = normalizeTimeoutMs(cfg?.remoteCdpTimeoutMs, 1500);
-  const remoteCdpHandshakeTimeoutMs = normalizeTimeoutMs(
-    cfg?.remoteCdpHandshakeTimeoutMs,
-    Math.max(2000, remoteCdpTimeoutMs * 2),
-  );
-  const localLaunchTimeoutMs = normalizeStartupTimeoutMs(
-    cfg?.localLaunchTimeoutMs,
-    DEFAULT_BROWSER_LOCAL_LAUNCH_TIMEOUT_MS,
-  );
-  const localCdpReadyTimeoutMs = normalizeStartupTimeoutMs(
-    cfg?.localCdpReadyTimeoutMs,
-    DEFAULT_BROWSER_LOCAL_CDP_READY_TIMEOUT_MS,
-  );
-  const actionTimeoutMs = normalizeTimeoutMs(
-    cfg?.actionTimeoutMs,
-    DEFAULT_BROWSER_ACTION_TIMEOUT_MS,
-  );
+  const controlPort = deriveDefaultBrowserControlPort(gatewayPort);
 
   const derivedCdpRange = deriveDefaultBrowserCdpPortRange(controlPort);
-  const cdpRangeSpan = derivedCdpRange.end - derivedCdpRange.start;
-  const cdpPortRangeStart = resolveCdpPortRangeStart(
-    cfg?.cdpPortRangeStart,
-    derivedCdpRange.start,
-    cdpRangeSpan,
-  );
-  const cdpPortRangeEnd = cdpPortRangeStart + cdpRangeSpan;
 
   const rawCdpUrl = (cfg?.cdpUrl ?? "").trim();
-  let cdpInfo:
-    | {
-        parsed: URL;
-        port: number;
-        normalized: string;
-      }
-    | undefined;
-  if (rawCdpUrl) {
-    cdpInfo = parseBrowserHttpUrl(rawCdpUrl, "browser.cdpUrl");
-  } else {
-    const derivedPort = controlPort + 1;
-    if (derivedPort > 65535) {
-      throw new Error(
-        `Derived CDP port (${derivedPort}) is too high; check gateway port configuration.`,
-      );
-    }
-    const derived = new URL(`http://127.0.0.1:${derivedPort}`);
-    cdpInfo = {
-      parsed: derived,
-      port: derivedPort,
-      normalized: derived.toString().replace(/\/$/, ""),
-    };
+  const derivedPort = controlPort + 1;
+  if (!rawCdpUrl && derivedPort > 65535) {
+    throw new Error(
+      `Derived CDP port (${derivedPort}) is too high; check gateway port configuration.`,
+    );
   }
+  const cdpInfo = parseBrowserHttpUrl(
+    rawCdpUrl || `http://127.0.0.1:${derivedPort}`,
+    "browser.cdpUrl",
+  );
 
-  const headless = cfg?.headless === true;
-  const headlessSource = typeof cfg?.headless === "boolean" ? "config" : "default";
-  // Host-local relay secret (created lazily by relay startup / pairing). Null
-  // here just means the extension driver has not been used on this host yet.
-  const extensionRelayToken = resolveExtensionRelayToken() ?? undefined;
-  const noSandbox = cfg?.noSandbox === true;
-  const attachOnly = cfg?.attachOnly === true;
   const executablePath = normalizeExecutablePath(cfg?.executablePath);
-  const defaultProfileFromConfig = normalizeOptionalString(cfg?.defaultProfile);
-
-  const legacyCdpPort = rawCdpUrl ? cdpInfo.port : undefined;
-  const isWsUrl = cdpInfo.parsed.protocol === "ws:" || cdpInfo.parsed.protocol === "wss:";
-  const legacyCdpUrl = rawCdpUrl && isWsUrl ? cdpInfo.normalized : undefined;
-  let profiles = ensureDefaultChromeExtensionProfile(
-    ensureDefaultUserBrowserProfile(
-      ensureDefaultProfile(
-        cfg?.profiles,
-        defaultColor,
-        legacyCdpPort,
-        cdpPortRangeStart,
-        legacyCdpUrl,
-      ),
-    ),
-  );
-  const cdpProtocol = cdpInfo.parsed.protocol === "https:" ? "https" : "http";
-
   const defaultProfile =
-    defaultProfileFromConfig ??
-    (profiles[DEFAULT_BROWSER_DEFAULT_PROFILE_NAME]
-      ? DEFAULT_BROWSER_DEFAULT_PROFILE_NAME
-      : profiles[DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME]
-        ? DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME
-        : "user");
-  profiles = applyLegacyCdpUrlToExistingSessionDefaultProfile(
-    profiles,
-    defaultProfile,
-    rawCdpUrl ? cdpInfo.normalized : undefined,
-  );
+    normalizeOptionalString(cfg?.defaultProfile) ?? DEFAULT_BROWSER_DEFAULT_PROFILE_NAME;
+
+  const isWsUrl = cdpInfo.parsed.protocol === "ws:" || cdpInfo.parsed.protocol === "wss:";
+  const profiles = { ...cfg?.profiles };
+  profiles[DEFAULT_OPENCLAW_BROWSER_PROFILE_NAME] ||= {
+    cdpPort: rawCdpUrl ? cdpInfo.port : derivedCdpRange.start,
+    ...(rawCdpUrl && isWsUrl ? { cdpUrl: cdpInfo.normalized } : {}),
+  };
+  profiles.user ||= { driver: "existing-session", attachOnly: true };
+  profiles.chrome ||= { driver: "extension" };
+  const selectedProfile = getOwnBrowserProfile(profiles, defaultProfile);
+  if (
+    rawCdpUrl &&
+    selectedProfile?.driver === "existing-session" &&
+    !normalizeOptionalString(selectedProfile.cdpUrl)
+  ) {
+    profiles[defaultProfile] = { ...selectedProfile, cdpUrl: cdpInfo.normalized };
+  }
 
   const extraArgs = Array.isArray(cfg?.extraArgs)
     ? cfg.extraArgs.filter(
@@ -529,55 +285,74 @@ export function resolveBrowserConfig(
       )
     : [];
 
+  assertDedicatedEngineEndpoints(profiles);
+
   return {
-    enabled,
-    evaluateEnabled,
+    enabled: cfg?.enabled ?? DEFAULT_OPENCLAW_BROWSER_ENABLED,
+    evaluateEnabled: cfg?.evaluateEnabled ?? DEFAULT_BROWSER_EVALUATE_ENABLED,
     controlPort,
-    cdpPortRangeStart,
-    cdpPortRangeEnd,
-    cdpProtocol,
+    cdpPortRangeStart: derivedCdpRange.start,
+    cdpPortRangeEnd: derivedCdpRange.end,
+    cdpProtocol: cdpInfo.parsed.protocol === "https:" ? "https" : "http",
     cdpHost: cdpInfo.parsed.hostname,
     cdpIsLoopback: isLoopbackHost(cdpInfo.parsed.hostname),
-    remoteCdpTimeoutMs,
-    remoteCdpHandshakeTimeoutMs,
-    localLaunchTimeoutMs,
-    localCdpReadyTimeoutMs,
-    actionTimeoutMs,
-    color: defaultColor,
+    remoteCdpTimeoutMs: DEFAULT_BROWSER_REMOTE_CDP_TIMEOUT_MS,
+    remoteCdpHandshakeTimeoutMs: DEFAULT_BROWSER_REMOTE_CDP_HANDSHAKE_TIMEOUT_MS,
+    localLaunchTimeoutMs: DEFAULT_BROWSER_LOCAL_LAUNCH_TIMEOUT_MS,
+    localCdpReadyTimeoutMs: DEFAULT_BROWSER_LOCAL_CDP_READY_TIMEOUT_MS,
+    actionTimeoutMs: DEFAULT_BROWSER_ACTION_TIMEOUT_MS,
+    color: DEFAULT_OPENCLAW_BROWSER_COLOR,
     executablePath,
-    headless,
-    headlessSource,
-    noSandbox,
-    attachOnly,
+    headless: cfg?.headless ?? true,
+    headlessSource: typeof cfg?.headless === "boolean" ? "config" : "default",
+    noSandbox: cfg?.noSandbox === true,
+    attachOnly: cfg?.attachOnly === true,
     defaultProfile,
     profiles,
     tabCleanup: resolveBrowserTabCleanupConfig(cfg),
     ssrfPolicy: resolveBrowserSsrFPolicy(cfg),
+    ssrfPolicyConfigured: cfg?.ssrfPolicy !== undefined,
     extraArgs,
     extensionRelayDefaultPort: controlPort + EXTENSION_RELAY_PORT_OFFSET,
     extensionRelayPorts: resolveExtensionRelayPorts(
       profiles,
       controlPort + EXTENSION_RELAY_PORT_OFFSET,
     ),
-    ...(extensionRelayToken ? { extensionRelayToken } : {}),
+    extensionRelay: {
+      allowLegacyAuth: cfg?.extensionRelay?.allowLegacyAuth ?? true,
+    },
+    extensionRelayInternalTokens: {},
   };
 }
 
-/** Resolve one configured browser profile by name. */
+export function resolveFirstExtensionProfileName(
+  resolved: Pick<ResolvedBrowserConfig, "profiles">,
+): string | undefined {
+  return Object.entries(resolved.profiles).find(
+    ([, profile]) => profile.driver === "extension",
+  )?.[0];
+}
+
 export function resolveProfile(
   resolved: ResolvedBrowserConfig,
   profileName: string,
 ): ResolvedBrowserProfile | null {
-  const profile = resolved.profiles[profileName];
+  const profile = getOwnBrowserProfile(resolved.profiles, profileName);
   if (!profile) {
     return null;
+  }
+
+  const adapter = resolveBrowserEngine(profile.engine);
+  const engine = adapter.descriptor.id;
+  if (adapter.resolveExternalProfile) {
+    return adapter.resolveExternalProfile(profileName, profile);
   }
 
   const rawProfileUrl = profile.cdpUrl?.trim() ?? "";
   let cdpHost = resolved.cdpHost;
   let cdpPort = profile.cdpPort ?? 0;
   let cdpUrl;
-  const driver =
+  const driver: ResolvedBrowserProfile["driver"] =
     profile.driver === "existing-session" || profile.driver === "extension"
       ? profile.driver
       : "openclaw";
@@ -585,31 +360,29 @@ export function resolveProfile(
   const headlessSource =
     typeof profile.headless === "boolean" ? "profile" : resolved.headlessSource;
   const executablePath = normalizeExecutablePath(profile.executablePath) ?? resolved.executablePath;
+  const common = {
+    name: profileName,
+    engine,
+    color: DEFAULT_OPENCLAW_BROWSER_COLOR,
+    driver,
+    executablePath,
+  };
 
   if (driver === "extension") {
-    // Each extension profile needs its own loopback relay port. Explicit
-    // profile.cdpPort wins; otherwise a distinct port is assigned per profile
-    // (see resolveExtensionRelayPorts) so multiple extension profiles never
-    // collide on the same port and silently fail to bind.
     const relayPort =
       profile.cdpPort ??
       resolved.extensionRelayPorts[profileName] ??
       resolved.extensionRelayDefaultPort;
-    const token = resolved.extensionRelayToken;
-    // Userinfo credentials flow through getHeadersWithAuth into /json/version
-    // and /cdp requests, so the relay is authenticated with zero extra plumbing.
+    const token = resolved.extensionRelayInternalTokens[profileName];
     const relayCdpUrl = token
       ? `http://${EXTENSION_RELAY_CDP_USER}:${encodeURIComponent(token)}@127.0.0.1:${relayPort}`
       : `http://127.0.0.1:${relayPort}`;
     return {
-      name: profileName,
+      ...common,
       cdpPort: relayPort,
       cdpUrl: relayCdpUrl,
       cdpHost: "127.0.0.1",
       cdpIsLoopback: true,
-      color: profile.color,
-      driver,
-      executablePath,
       headless: false,
       headlessSource: "default",
       attachOnly: true,
@@ -617,20 +390,21 @@ export function resolveProfile(
   }
 
   if (driver === "existing-session") {
-    const existingSessionCdp = normalizeExistingSessionCdpUrl(rawProfileUrl, profileName);
+    const mcpArgs = normalizeOptionalTrimmedStringList(profile.mcpArgs);
+    const existingSessionCdp = normalizeExistingSessionCdpUrl(
+      normalizeChromeMcpOptions({ ...profile, mcpArgs }).browserUrl,
+      profileName,
+    );
     return {
-      name: profileName,
+      ...common,
       cdpPort: 0,
       cdpUrl: existingSessionCdp?.cdpUrl ?? "",
       cdpHost: existingSessionCdp?.cdpHost ?? "",
       cdpIsLoopback: existingSessionCdp?.cdpIsLoopback ?? true,
       userDataDir: resolveUserPath(profile.userDataDir?.trim() || "") || undefined,
       mcpCommand: normalizeOptionalString(profile.mcpCommand),
-      mcpArgs: normalizeStringList(profile.mcpArgs) ?? undefined,
-      color: profile.color,
-      driver,
-      executablePath,
-      headless,
+      mcpArgs,
+      headless: headlessSource === "default" ? false : headless,
       headlessSource,
       attachOnly: true,
     };
@@ -649,13 +423,10 @@ export function resolveProfile(
   } else if (rawProfileUrl) {
     const parsed = parseBrowserHttpUrl(rawProfileUrl, `browser.profiles.${profileName}.cdpUrl`);
     cdpHost = parsed.parsed.hostname;
-    // Port precedence: explicit URL port > configured cdpPort > protocol default.
     if (parsed.hasExplicitPort) {
       cdpPort = parsed.port;
       cdpUrl = parsed.normalizedWithPort;
     } else if (cdpPort) {
-      // URL omitted the port but we have an explicit cdpPort — inject it while
-      // preserving the rest of the URL (path, query, credentials, etc.).
       const rebuilt = new URL(rawProfileUrl);
       rebuilt.port = String(cdpPort);
       cdpUrl = rebuilt.toString().replace(/\/$/, "");
@@ -670,21 +441,21 @@ export function resolveProfile(
   }
 
   return {
-    name: profileName,
+    ...common,
     cdpPort,
     cdpUrl,
     cdpHost,
     cdpIsLoopback: isLoopbackHost(cdpHost),
-    color: profile.color,
-    driver,
-    executablePath,
-    headless,
+    headless:
+      headlessSource === "default" &&
+      (!isLoopbackHost(cdpHost) || (profile.attachOnly ?? resolved.attachOnly))
+        ? false
+        : headless,
     headlessSource,
     attachOnly: profile.attachOnly ?? resolved.attachOnly,
   };
 }
 
-/** Resolve effective headless mode for a managed browser profile. */
 export function resolveManagedBrowserHeadlessMode(
   resolved: ResolvedBrowserConfig,
   profile: ResolvedBrowserProfile,
@@ -699,8 +470,7 @@ export function resolveManagedBrowserHeadlessMode(
   }
 
   const env = params.env ?? process.env;
-  const platform = params.platform ?? process.platform;
-  const envHeadless = parseBooleanValue(env[OPENCLAW_BROWSER_HEADLESS_ENV]);
+  const envHeadless = parseBooleanValue(env[BROWSER_HEADLESS_ENV_KEY]);
   if (envHeadless !== undefined) {
     return { headless: envHeadless, source: "env" };
   }
@@ -710,19 +480,14 @@ export function resolveManagedBrowserHeadlessMode(
     return { headless: profile.headless, source: profileHeadlessSource };
   }
 
-  if (platform === "linux" && !hasLinuxDisplay(env)) {
-    return { headless: true, source: "linux-display-fallback" };
-  }
-
   return { headless: resolved.headless, source: "default" };
 }
 
-/** Return a Linux display error for headed managed Chrome when no display exists. */
 export function getManagedBrowserMissingDisplayError(
   resolved: ResolvedBrowserConfig,
   profile: ResolvedBrowserProfile,
   params: ManagedBrowserHeadlessOptions = {},
-): string | null {
+): ManagedBrowserMissingDisplayError | null {
   if (!isLocalManagedProfile(profile)) {
     return null;
   }
@@ -732,7 +497,11 @@ export function getManagedBrowserMissingDisplayError(
     return null;
   }
 
-  const mode = resolveManagedBrowserHeadlessMode(resolved, profile, { env, platform });
+  const mode = resolveManagedBrowserHeadlessMode(resolved, profile, {
+    ...params,
+    env,
+    platform,
+  });
   if (mode.headless) {
     return null;
   }
@@ -741,13 +510,15 @@ export function getManagedBrowserMissingDisplayError(
     mode.source === "request"
       ? "request override"
       : mode.source === "env"
-        ? `${OPENCLAW_BROWSER_HEADLESS_ENV}=0`
+        ? `${BROWSER_HEADLESS_ENV_KEY}=0`
         : mode.source === "profile"
           ? `browser.profiles.${profile.name}.headless=false`
           : "browser.headless=false";
-  return (
-    `Headed browser start requested for profile "${profile.name}" via ${sourceHint}, ` +
-    "but no Linux display server was detected ($DISPLAY/$WAYLAND_DISPLAY unset). " +
-    `Set ${OPENCLAW_BROWSER_HEADLESS_ENV}=1, remove the headed override, or launch under Xvfb.`
-  );
+  return {
+    message:
+      `Headed browser start requested for profile "${profile.name}" via ${sourceHint}, ` +
+      "but no Linux display server was detected ($DISPLAY/$WAYLAND_DISPLAY unset). " +
+      `Set ${BROWSER_HEADLESS_ENV_KEY}=1, remove the headed override, or launch under Xvfb.`,
+    headlessSource: mode.source,
+  };
 }

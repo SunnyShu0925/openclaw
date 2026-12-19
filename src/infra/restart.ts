@@ -1,461 +1,293 @@
-// Coordinates gateway restart requests across supported supervisors.
-import { spawnSync } from "node:child_process";
-import os from "node:os";
-import path from "node:path";
-import { getRuntimeConfig } from "../config/config.js";
-import {
-  resolveGatewayLaunchAgentLabel,
-  resolveGatewaySystemdServiceName,
-} from "../daemon/constants.js";
+import { abortPendingChannelReloads } from "../gateway/server-reload-generation.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import { resolveTimerTimeoutMs } from "../shared/number-coercion.js";
-import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
 import {
-  openOpenClawStateDatabase,
-  runOpenClawStateWriteTransaction,
-} from "../state/openclaw-state-db.js";
+  beginGatewayRestartSignalAdmission,
+  getActiveGatewayRootWorkCount,
+  isGatewayRestartDraining,
+  rollbackGatewayRestartSignalFence,
+  runWithGatewayDetachedWorkAdmission,
+} from "../process/gateway-work-admission.js";
+import { formatErrorMessage } from "./errors.js";
+import { resolveGatewayRestartDeferralTimeoutMs } from "./restart-budget.js";
+import { type GatewayRestartIntent, normalizeRestartIntentReason } from "./restart-intent.js";
+import { pendingGatewayRestart } from "./restart-pending.js";
 import {
-  executeSqliteQuerySync,
-  executeSqliteQueryTakeFirstSync,
-  getNodeSqliteKysely,
-} from "./kysely-sync.js";
-import { cleanStaleGatewayProcessesSync, findGatewayPidsOnPortSync } from "./restart-stale-pids.js";
+  GatewayRestartRequest,
+  PendingGatewayRestart,
+  formatRestartAudit,
+  normalizeGatewayRestartDelayMs,
+  type RestartAuditInfo,
+  type RestartDeferralHandle,
+  type RestartDeferralHooks,
+  type RestartEmitHooks,
+  type GatewayRestartEmitResult,
+  type ScheduledRestart,
+} from "./restart-request.js";
+import { restartGatewayViaSupervisor } from "./restart-supervisor.js";
 import type { RestartAttempt } from "./restart.types.js";
-import { relaunchGatewayScheduledTask } from "./windows-task-restart.js";
 
-export type { RestartAttempt } from "./restart.types.js";
+export { normalizeSystemdUnit } from "./restart-supervisor.js";
+export {
+  normalizeGatewayRestartDelayMs,
+  type GatewayRestartEmitter,
+  type RestartDeferralHandle,
+  type ScheduledRestart,
+} from "./restart-request.js";
 
-const SPAWN_TIMEOUT_MS = 2000;
-const SIGUSR1_AUTH_GRACE_MS = 5000;
+const RESTART_AUTH_GRACE_MS = 5000;
 const DEFAULT_DEFERRAL_POLL_MS = 500;
 const DEFAULT_DEFERRAL_STILL_PENDING_WARN_MS = 30_000;
-export const DEFAULT_RESTART_DEFERRAL_TIMEOUT_MS = 300_000;
 const RESTART_COOLDOWN_MS = 30_000;
-const LAUNCHCTL_ALREADY_LOADED_EXIT_CODE = 37;
-const GATEWAY_RESTART_INTENT_KEY = "gateway-restart";
-const GATEWAY_RESTART_INTENT_TTL_MS = 60_000;
 
 const restartLog = createSubsystemLogger("restart");
-type GatewayRestartIntentDatabase = Pick<OpenClawStateKyselyDatabase, "gateway_restart_intent">;
 
-export { findGatewayPidsOnPortSync };
+const monotonicNow = () => performance.now();
 
-let sigusr1AuthorizedCount = 0;
-let sigusr1AuthorizedUntil = 0;
-let sigusr1ExternalAllowed = false;
+let restartAuthorizedCount = 0;
+let restartAuthorizedUntil = 0;
+let externalRestartAllowed = false;
 let preRestartCheck: (() => number) | null = null;
-let restartCycleToken = 0;
-let emittedRestartToken = 0;
-let consumedRestartToken = 0;
+let unhandledRestartSignal = false;
 let emittedRestartReason: string | undefined;
 let emittedRestartIntent: GatewayRestartIntent | undefined;
-let lastRestartEmittedAt = 0;
-let pendingRestartTimer: ReturnType<typeof setTimeout> | null = null;
+let lastRestartEmittedAt: number | null = null;
 let pendingRestartDueAt = 0;
 let pendingRestartReason: string | undefined;
-let pendingRestartEmitHooks: RestartEmitHooks | undefined;
-let pendingRestartSessionKey: string | undefined;
+let pendingRestartSuccessorOwner: GatewayRestartIntent["successorOwner"];
+let pendingRestartRequest: PendingGatewayRestart | undefined;
 let pendingRestartSkipDeferral = false;
 let pendingRestartPreparing = false;
-const activeDeferralPolls = new Set<ReturnType<typeof setInterval>>();
+let restartTransientGeneration = 0;
+
+// Longer update waits only delay abort-and-resume; markers already cover active work.
+const UPDATE_RESTART_DEFERRAL_TIMEOUT_MS = 60_000;
+const isUpdateRestart = (reason?: string) => reason === "update.run" || reason === "update.auto";
 
 function shouldPreferRestartReason(next?: string, current?: string): boolean {
-  const isUpdateRestart = (reason?: string) => reason === "update.run" || reason === "update.auto";
   return isUpdateRestart(next) && !isUpdateRestart(current);
 }
 
-function hasUnconsumedRestartSignal(): boolean {
-  return emittedRestartToken > consumedRestartToken;
+function coalesceUpdateRunId(
+  current: GatewayRestartIntent["updateRunId"],
+  incoming: GatewayRestartIntent["updateRunId"],
+): GatewayRestartIntent["updateRunId"] {
+  if (current === undefined) {
+    return incoming;
+  }
+  return incoming === undefined || incoming === current ? current : null;
 }
 
 function clearPendingScheduledRestart(): void {
-  if (pendingRestartTimer) {
-    clearTimeout(pendingRestartTimer);
-  }
-  pendingRestartTimer = null;
+  clearTimeout(pendingGatewayRestart.timer ?? undefined);
+  pendingGatewayRestart.timer = null;
   pendingRestartDueAt = 0;
   pendingRestartReason = undefined;
-  pendingRestartEmitHooks = undefined;
-  pendingRestartSessionKey = undefined;
+  pendingRestartSuccessorOwner = undefined;
+  pendingRestartRequest = undefined;
   pendingRestartSkipDeferral = false;
   pendingRestartPreparing = false;
 }
 
+export function rollbackGatewayRestartSignalAdmission(): boolean {
+  const lease = pendingGatewayRestart.signalAdmission;
+  pendingGatewayRestart.signalAdmission = null;
+  if (lease?.rollback()) {
+    return true;
+  }
+  return rollbackGatewayRestartSignalFence();
+}
+
 function armPendingRestartTimer(requestedDueAt: number, nowMs: number): void {
-  pendingRestartTimer = setTimeout(
+  pendingGatewayRestart.timer = setTimeout(
     () => {
       const scheduledReason = pendingRestartReason;
       const scheduledSkipDeferral = pendingRestartSkipDeferral;
-      pendingRestartTimer = null;
+      const request = pendingRestartRequest;
+      pendingGatewayRestart.timer = null;
       pendingRestartDueAt = 0;
       pendingRestartReason = undefined;
       pendingRestartSkipDeferral = false;
       pendingRestartPreparing = true;
       const pendingCheck = preRestartCheck;
       if (scheduledSkipDeferral || !pendingCheck) {
-        void emitPreparedGatewayRestart(undefined, scheduledReason);
+        void emitPreparedGatewayRestart(undefined, scheduledReason, undefined, {
+          scheduledRequest: request,
+        });
         return;
       }
-      const cfg = getRuntimeConfig();
-      const deferralTimeoutMs = resolveGatewayRestartDeferralTimeoutMs(
-        cfg.gateway?.reload?.deferralTimeoutMs,
+      const label = `gateway restart reason=${scheduledReason ?? "unspecified"}`;
+      let deferred = false;
+      deferGatewayRestartUntilIdle(
+        {
+          getPendingCount: () => {
+            const pending = pendingCheck();
+            if (pending > 0 && !deferred) {
+              deferred = true;
+              restartLog.info(`${label} deferring for active work pending=${pending}`);
+            }
+            return pending;
+          },
+          hooks: {
+            onStillPending: (pending, elapsedMs) =>
+              restartLog.warn(
+                `${label} still deferred after ${Math.round(elapsedMs)}ms pending=${pending}`,
+              ),
+            onTimeout: (pending, elapsedMs) =>
+              restartLog.warn(
+                `${label} timeout after ${Math.round(elapsedMs)}ms pending=${pending ?? "unknown"}; forcing restart`,
+              ),
+            onCheckError: (err) =>
+              restartLog.warn(`${label} deferral check failed (${formatErrorMessage(err)})`),
+            onReady: () => deferred && restartLog.info(`${label} active work drained`),
+          },
+          maxWaitMs: isUpdateRestart(scheduledReason)
+            ? UPDATE_RESTART_DEFERRAL_TIMEOUT_MS
+            : resolveGatewayRestartDeferralTimeoutMs(),
+          reason: scheduledReason,
+          timeoutIntent: { force: true, ...(scheduledReason ? { reason: scheduledReason } : {}) },
+        },
+        request,
       );
-      deferGatewayRestartUntilIdle({
-        getPendingCount: pendingCheck,
-        maxWaitMs: deferralTimeoutMs,
-        reason: scheduledReason,
-        timeoutIntent: { force: true, ...(scheduledReason ? { reason: scheduledReason } : {}) },
-      });
     },
     Math.max(0, requestedDueAt - nowMs),
   );
 }
 
 function clearActiveDeferralPolls(): void {
-  for (const poll of activeDeferralPolls) {
+  for (const poll of pendingGatewayRestart.deferralPolls) {
     clearInterval(poll);
   }
-  activeDeferralPolls.clear();
+  pendingGatewayRestart.deferralPolls.clear();
 }
 
 export function resetGatewayRestartStateForInProcessRestart(): void {
+  restartTransientGeneration += 1;
+  restartAuthorizedCount = 0;
+  restartAuthorizedUntil = 0;
+  unhandledRestartSignal = false;
+  emittedRestartReason = undefined;
+  emittedRestartIntent = undefined;
+  lastRestartEmittedAt = null;
   clearActiveDeferralPolls();
   clearPendingScheduledRestart();
-  // Cancel any in-progress deferred channel reload so it doesn't race with
-  // the restart to start the same channel (e.g. telegram double-spawn).
-  void import("../gateway/server-reload-handlers.js")
-    .then((mod) => {
-      mod.abortPendingChannelReloads();
-    })
-    .catch(() => {
-      // Best-effort: the module may not be loaded in minimal/test gateways.
-    });
+  rollbackGatewayRestartSignalAdmission();
+  abortPendingChannelReloads();
 }
 
-export type RestartAuditInfo = {
-  actor?: string;
-  deviceId?: string;
-  clientIp?: string;
-  changedPaths?: string[];
-};
-
-type GatewayRestartIntentPayload = {
-  kind: "gateway-restart";
-  pid: number;
-  createdAt: number;
-  reason?: string;
-  force?: boolean;
-  waitMs?: number;
-};
-
-export type GatewayRestartIntent = {
-  reason?: string;
-  force?: boolean;
-  waitMs?: number;
-};
-
-function normalizeRestartIntentPid(pid: number | undefined): number | null {
-  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? pid : null;
-}
-
-export function writeGatewayRestartIntentSync(opts: {
-  env?: NodeJS.ProcessEnv;
-  targetPid?: number;
-  intent?: GatewayRestartIntent;
-  reason?: string;
-}): boolean {
-  const targetPid = normalizeRestartIntentPid(opts.targetPid);
-  if (targetPid === null) {
-    return false;
-  }
-  const env = opts.env ?? process.env;
-  try {
-    const reason = normalizeRestartIntentReason(opts.reason ?? opts.intent?.reason);
-    const waitMs =
-      typeof opts.intent?.waitMs === "number" &&
-      Number.isFinite(opts.intent.waitMs) &&
-      opts.intent.waitMs >= 0
-        ? Math.floor(opts.intent.waitMs)
-        : null;
-    const createdAt = Date.now();
-    runOpenClawStateWriteTransaction(
-      ({ db }) => {
-        const stateDb = getNodeSqliteKysely<GatewayRestartIntentDatabase>(db);
-        executeSqliteQuerySync(
-          db,
-          stateDb
-            .insertInto("gateway_restart_intent")
-            .values({
-              intent_key: GATEWAY_RESTART_INTENT_KEY,
-              kind: "gateway-restart",
-              pid: targetPid,
-              created_at: createdAt,
-              reason: reason ?? null,
-              force: opts.intent?.force ? 1 : null,
-              wait_ms: waitMs,
-              updated_at_ms: createdAt,
-            })
-            .onConflict((conflict) =>
-              conflict.column("intent_key").doUpdateSet({
-                kind: (eb) => eb.ref("excluded.kind"),
-                pid: (eb) => eb.ref("excluded.pid"),
-                created_at: (eb) => eb.ref("excluded.created_at"),
-                reason: (eb) => eb.ref("excluded.reason"),
-                force: (eb) => eb.ref("excluded.force"),
-                wait_ms: (eb) => eb.ref("excluded.wait_ms"),
-                updated_at_ms: (eb) => eb.ref("excluded.updated_at_ms"),
-              }),
-            ),
-        );
-      },
-      { env },
-    );
-    return true;
-  } catch (err) {
-    restartLog.warn(`failed to write gateway restart intent: ${String(err)}`);
-    return false;
-  }
-}
-
-export function clearGatewayRestartIntentSync(env: NodeJS.ProcessEnv = process.env): void {
-  try {
-    runOpenClawStateWriteTransaction(
-      ({ db }) => {
-        const stateDb = getNodeSqliteKysely<GatewayRestartIntentDatabase>(db);
-        executeSqliteQuerySync(
-          db,
-          stateDb
-            .deleteFrom("gateway_restart_intent")
-            .where("intent_key", "=", GATEWAY_RESTART_INTENT_KEY),
-        );
-      },
-      { env },
-    );
-  } catch {}
-}
-
-function readGatewayRestartIntentPayloadSync(
-  env: NodeJS.ProcessEnv,
-): GatewayRestartIntentPayload | null {
-  try {
-    const { db } = openOpenClawStateDatabase({ env });
-    const stateDb = getNodeSqliteKysely<GatewayRestartIntentDatabase>(db);
-    const parsed = executeSqliteQueryTakeFirstSync(
-      db,
-      stateDb
-        .selectFrom("gateway_restart_intent")
-        .select(["kind", "pid", "created_at", "reason", "force", "wait_ms"])
-        .where("intent_key", "=", GATEWAY_RESTART_INTENT_KEY),
-    );
-    if (
-      parsed?.kind === "gateway-restart" &&
-      typeof parsed.pid === "number" &&
-      Number.isFinite(parsed.pid) &&
-      typeof parsed.created_at === "number" &&
-      Number.isFinite(parsed.created_at) &&
-      (parsed.reason === null || typeof parsed.reason === "string") &&
-      (parsed.force === null ||
-        (typeof parsed.force === "number" && Number.isFinite(parsed.force))) &&
-      (parsed.wait_ms === null ||
-        (typeof parsed.wait_ms === "number" &&
-          Number.isFinite(parsed.wait_ms) &&
-          parsed.wait_ms >= 0))
-    ) {
-      const reason = normalizeRestartIntentReason(parsed.reason ?? undefined);
-      return {
-        kind: "gateway-restart",
-        pid: parsed.pid,
-        createdAt: parsed.created_at,
-        ...(reason ? { reason } : {}),
-        ...(parsed.force ? { force: true } : {}),
-        ...(typeof parsed.wait_ms === "number" ? { waitMs: Math.floor(parsed.wait_ms) } : {}),
-      };
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function normalizeRestartIntentReason(reason: string | undefined): string | undefined {
-  const normalized = reason?.trim();
-  return normalized ? normalized.slice(0, 200) : undefined;
-}
-
-export function consumeGatewayRestartIntentPayloadSync(
-  env: NodeJS.ProcessEnv = process.env,
-  now = Date.now(),
-): GatewayRestartIntent | null {
-  const payload = readGatewayRestartIntentPayloadSync(env);
-  clearGatewayRestartIntentSync(env);
-  if (!payload) {
-    return null;
-  }
-  if (payload.pid !== process.pid) {
-    return null;
-  }
-  const ageMs = now - payload.createdAt;
-  if (ageMs < 0 || ageMs > GATEWAY_RESTART_INTENT_TTL_MS) {
-    return null;
-  }
-  return {
-    ...(payload.reason ? { reason: payload.reason } : {}),
-    ...(payload.force ? { force: true } : {}),
-    ...(typeof payload.waitMs === "number" ? { waitMs: payload.waitMs } : {}),
-  };
-}
-
-export function consumeGatewayRestartIntentSync(
-  env: NodeJS.ProcessEnv = process.env,
-  now = Date.now(),
-): boolean {
-  return consumeGatewayRestartIntentPayloadSync(env, now) !== null;
-}
-
-function summarizeChangedPaths(paths: string[] | undefined, maxPaths = 6): string | null {
-  if (!Array.isArray(paths) || paths.length === 0) {
-    return null;
-  }
-  if (paths.length <= maxPaths) {
-    return paths.join(",");
-  }
-  const head = paths.slice(0, maxPaths).join(",");
-  return `${head},+${paths.length - maxPaths} more`;
-}
-
-function formatRestartAudit(audit: RestartAuditInfo | undefined): string {
-  const actor = typeof audit?.actor === "string" && audit.actor.trim() ? audit.actor.trim() : null;
-  const deviceId =
-    typeof audit?.deviceId === "string" && audit.deviceId.trim() ? audit.deviceId.trim() : null;
-  const clientIp =
-    typeof audit?.clientIp === "string" && audit.clientIp.trim() ? audit.clientIp.trim() : null;
-  const changed = summarizeChangedPaths(audit?.changedPaths);
-  const fields = [];
-  if (actor) {
-    fields.push(`actor=${actor}`);
-  }
-  if (deviceId) {
-    fields.push(`device=${deviceId}`);
-  }
-  if (clientIp) {
-    fields.push(`ip=${clientIp}`);
-  }
-  if (changed) {
-    fields.push(`changedPaths=${changed}`);
-  }
-  return fields.length > 0 ? fields.join(" ") : "actor=<unknown>";
-}
-
-/**
- * Register a callback that scheduleGatewaySigusr1Restart checks before emitting SIGUSR1.
- * The callback should return the number of pending items (0 = safe to restart).
- */
 export function setPreRestartDeferralCheck(fn: () => number): void {
   preRestartCheck = fn;
 }
 
-/**
- * Emit an authorized SIGUSR1 gateway restart, guarded against duplicate emissions.
- * Returns true if SIGUSR1 was emitted, false if a restart was already emitted.
- * Both scheduleGatewaySigusr1Restart and the config watcher should use this
- * to ensure only one restart fires.
- */
-export function emitGatewayRestart(
-  reasonOverride?: string,
-  intent?: GatewayRestartIntent,
-): boolean {
-  if (hasUnconsumedRestartSignal()) {
+function emitGatewayRestart(reasonOverride?: string, intent?: GatewayRestartIntent): boolean {
+  if (unhandledRestartSignal) {
     clearActiveDeferralPolls();
     clearPendingScheduledRestart();
     return false;
   }
   clearActiveDeferralPolls();
   clearPendingScheduledRestart();
-  const cycleToken = ++restartCycleToken;
-  emittedRestartToken = cycleToken;
+  unhandledRestartSignal = true;
   emittedRestartReason = reasonOverride ?? intent?.reason ?? pendingRestartReason;
   emittedRestartIntent = intent;
-  authorizeGatewaySigusr1Restart();
+  authorizeGatewayRestart();
   try {
-    if (process.listenerCount("SIGUSR1") > 0) {
-      // Signal path: let the run-loop's SIGUSR1 handler drive restart.
-      // Works on all platforms including Windows when a listener is registered.
-      process.emit("SIGUSR1");
+    if (process.listenerCount("SIGUSR2") > 0) {
+      process.emit("SIGUSR2");
     } else if (process.platform === "win32") {
-      // On Windows with no SIGUSR1 listener, fall back to task-scheduler handoff.
-      // triggerOpenClawRestart() uses schtasks to restart the gateway.
       const result = triggerOpenClawRestart();
       if (!result.ok) {
-        // Roll back the cycle marker so future restart requests can still proceed.
-        rollBackGatewayRestartEmission();
         restartLog.warn("Windows scheduled task restart failed, token rolled back");
-        return false;
+        return rollBackGatewayRestartEmission();
       }
-      consumeGatewaySigusr1RestartAuthorization();
-      markGatewaySigusr1RestartHandled();
+      consumeGatewayRestartAuthorization();
+      markGatewayRestartHandled();
     } else {
-      // Unix without listener: send signal directly.
-      process.kill(process.pid, "SIGUSR1");
+      restartLog.warn("Gateway restart unavailable: no restart handler; restart through the host.");
+      return rollBackGatewayRestartEmission();
     }
   } catch {
-    // Roll back the cycle marker so future restart requests can still proceed.
-    rollBackGatewayRestartEmission();
-    return false;
+    return rollBackGatewayRestartEmission();
   }
-  lastRestartEmittedAt = Date.now();
+  lastRestartEmittedAt = monotonicNow();
   return true;
 }
 
-function resetSigusr1AuthorizationIfExpired(now = Date.now()) {
-  if (sigusr1AuthorizedCount <= 0) {
+function emitGatewayRestartWithSignalAdmission(
+  reasonOverride?: string,
+  intent?: GatewayRestartIntent,
+): boolean {
+  let signalAdmission = pendingGatewayRestart.signalAdmission;
+  if (!signalAdmission) {
+    if (!unhandledRestartSignal) {
+      rollbackGatewayRestartSignalFence();
+    }
+    signalAdmission = beginGatewayRestartSignalAdmission();
+    if (!signalAdmission) {
+      return false;
+    }
+    pendingGatewayRestart.signalAdmission = signalAdmission;
+  }
+  const hadUnconsumedRestartSignal = unhandledRestartSignal;
+  const emitted = emitGatewayRestart(reasonOverride, intent);
+  if (!emitted && !hadUnconsumedRestartSignal) {
+    rollbackGatewayRestartSignalAdmission();
+  }
+  return emitted;
+}
+
+export function requestGatewayRestartWithSignalAdmission(
+  reasonOverride?: string,
+  intent?: GatewayRestartIntent,
+): GatewayRestartEmitResult {
+  const hadUnconsumedRestartSignal = unhandledRestartSignal;
+  if (emitGatewayRestartWithSignalAdmission(reasonOverride, intent)) {
+    return { status: "emitted" };
+  }
+  return { status: hadUnconsumedRestartSignal ? "coalesced" : "failed" };
+}
+
+function resetRestartAuthorizationIfExpired(now = monotonicNow()) {
+  if (restartAuthorizedCount <= 0 || now <= restartAuthorizedUntil) {
     return;
   }
-  if (now <= sigusr1AuthorizedUntil) {
-    return;
-  }
-  sigusr1AuthorizedCount = 0;
-  sigusr1AuthorizedUntil = 0;
+  restartAuthorizedCount = 0;
+  restartAuthorizedUntil = 0;
 }
 
-export function setGatewaySigusr1RestartPolicy(opts?: { allowExternal?: boolean }) {
-  sigusr1ExternalAllowed = opts?.allowExternal === true;
+export function setGatewayRestartPolicy(opts?: { allowExternal?: boolean }) {
+  externalRestartAllowed = opts?.allowExternal === true;
 }
 
-export function isGatewaySigusr1RestartExternallyAllowed() {
-  return sigusr1ExternalAllowed;
+export function isGatewayRestartExternallyAllowed() {
+  return externalRestartAllowed;
 }
 
-function authorizeGatewaySigusr1Restart(delayMs = 0) {
-  const delay = Math.max(0, Math.floor(delayMs));
-  const expiresAt = Date.now() + delay + SIGUSR1_AUTH_GRACE_MS;
-  sigusr1AuthorizedCount += 1;
-  if (expiresAt > sigusr1AuthorizedUntil) {
-    sigusr1AuthorizedUntil = expiresAt;
+function authorizeGatewayRestart() {
+  const expiresAt = monotonicNow() + RESTART_AUTH_GRACE_MS;
+  restartAuthorizedCount += 1;
+  if (expiresAt > restartAuthorizedUntil) {
+    restartAuthorizedUntil = expiresAt;
   }
 }
 
-export function consumeGatewaySigusr1RestartAuthorization(): boolean {
-  resetSigusr1AuthorizationIfExpired();
-  if (sigusr1AuthorizedCount <= 0) {
+export function consumeGatewayRestartAuthorization(): boolean {
+  resetRestartAuthorizationIfExpired();
+  if (restartAuthorizedCount <= 0) {
     return false;
   }
-  sigusr1AuthorizedCount -= 1;
-  if (sigusr1AuthorizedCount <= 0) {
-    sigusr1AuthorizedUntil = 0;
+  restartAuthorizedCount -= 1;
+  if (restartAuthorizedCount <= 0) {
+    restartAuthorizedUntil = 0;
   }
   return true;
 }
 
-export function peekGatewaySigusr1RestartReason(): string | undefined {
-  return hasUnconsumedRestartSignal() ? emittedRestartReason : undefined;
+export function peekGatewayRestartReason(): string | undefined {
+  return unhandledRestartSignal ? emittedRestartReason : undefined;
 }
 
-/**
- * Reads and clears only the in-memory intent for the current emitted SIGUSR1 cycle.
- * The restart reason and cycle token are advanced by markGatewaySigusr1RestartHandled().
- */
-export function consumeGatewaySigusr1RestartIntent(): GatewayRestartIntent | null {
-  if (!hasUnconsumedRestartSignal()) {
+export function consumeGatewayRestartIntent(): GatewayRestartIntent | null {
+  if (!unhandledRestartSignal) {
     return null;
   }
   const intent = emittedRestartIntent ?? null;
@@ -463,371 +295,510 @@ export function consumeGatewaySigusr1RestartIntent(): GatewayRestartIntent | nul
   return intent;
 }
 
-/**
- * Mark the currently emitted SIGUSR1 restart cycle as consumed by the run loop.
- * This explicitly advances the cycle state instead of resetting emit guards inside
- * consumeGatewaySigusr1RestartAuthorization().
- */
-export function markGatewaySigusr1RestartHandled(): void {
-  if (hasUnconsumedRestartSignal()) {
-    consumedRestartToken = emittedRestartToken;
+export function markGatewayRestartHandled(): void {
+  if (unhandledRestartSignal) {
+    unhandledRestartSignal = false;
     emittedRestartReason = undefined;
     emittedRestartIntent = undefined;
   }
+  rollbackGatewayRestartSignalAdmission();
 }
 
-function rollBackGatewayRestartEmission(): void {
-  emittedRestartToken = consumedRestartToken;
+function rollBackGatewayRestartEmission(): false {
+  unhandledRestartSignal = false;
   emittedRestartReason = undefined;
   emittedRestartIntent = undefined;
-  consumeGatewaySigusr1RestartAuthorization();
-}
-
-export type RestartDeferralHooks = {
-  onDeferring?: (pending: number) => void;
-  onStillPending?: (pending: number, elapsedMs: number) => void;
-  onReady?: () => void;
-  onTimeout?: (pending: number, elapsedMs: number) => void;
-  onCheckError?: (err: unknown) => void;
-};
-
-export type RestartEmitHooks = {
-  beforeEmit?: () => Promise<void>;
-  afterEmitRejected?: () => Promise<void>;
-};
-
-export function resolveGatewayRestartDeferralTimeoutMs(timeoutMs: unknown): number | undefined {
-  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs)) {
-    return DEFAULT_RESTART_DEFERRAL_TIMEOUT_MS;
-  }
-  if (timeoutMs <= 0) {
-    return undefined;
-  }
-  return Math.floor(timeoutMs);
+  consumeGatewayRestartAuthorization();
+  return false;
 }
 
 function canReplacePendingRestartEmitHooks(
   hooks: RestartEmitHooks | undefined,
   sessionKey: string | undefined,
 ): boolean {
-  if (!hooks) {
-    return true;
-  }
-  return pendingRestartSessionKey === undefined || pendingRestartSessionKey === sessionKey;
+  return (
+    !hooks ||
+    pendingRestartRequest?.sessionKey === undefined ||
+    pendingRestartRequest.sessionKey === sessionKey
+  );
 }
 
-// Returns true when the new hooks took ownership of the pending restart slot.
-// Coalesced callers from a different sessionKey are rejected to prevent the
-// cross-session continuation overwrite documented in #86742 (CWE-200).
-function updatePendingRestartEmitHooks(
-  hooks: RestartEmitHooks | undefined,
-  sessionKey: string | undefined,
-): boolean {
-  if (!canReplacePendingRestartEmitHooks(hooks, sessionKey)) {
-    return false;
+async function rejectPreparedRestartHook(hooks: RestartEmitHooks | undefined): Promise<void> {
+  try {
+    await hooks?.afterEmitRejected?.();
+  } catch (err) {
+    warnRestartEmitHookFailure("afterEmitRejected", err);
   }
-  if (!hooks) {
-    return false;
+}
+
+async function rejectPreparedRestartHooks(hooksList: readonly RestartEmitHooks[]): Promise<void> {
+  for (const hooks of hooksList) {
+    await rejectPreparedRestartHook(hooks);
   }
-  pendingRestartEmitHooks = hooks;
-  if (sessionKey !== undefined) {
-    pendingRestartSessionKey = sessionKey;
+}
+
+function warnRestartEmitHookFailure(
+  hook: "afterEmitRejected" | "afterEmitFailed",
+  err: unknown,
+): void {
+  let error = "Unknown error";
+  try {
+    error = formatErrorMessage(err);
+  } catch {}
+  try {
+    restartLog.warn("restart hook callback failed; restart will continue", {
+      hook,
+      error,
+    });
+  } catch {}
+}
+
+async function emitPreparedGatewayRestartUnderAdmission(
+  caller: GatewayRestartRequest | undefined,
+  reasonOverride?: string,
+  intent?: GatewayRestartIntent,
+  transientGeneration = restartTransientGeneration,
+  canEmit: () => boolean = () => true,
+  scheduledRequest?: PendingGatewayRestart,
+): Promise<GatewayRestartEmitResult | null> {
+  const hooks = caller?.hooks;
+  const isCurrent = () => transientGeneration === restartTransientGeneration && canEmit();
+  if (!isCurrent()) {
+    return null;
   }
-  return true;
+
+  let callerPrepared = false;
+  if (hooks && caller?.isCurrent()) {
+    try {
+      await hooks.beforeEmit?.();
+      callerPrepared = true;
+    } catch (err) {
+      restartLog.warn(`restart preparation failed: ${String(err)}`);
+    }
+    if (!isCurrent()) {
+      if (callerPrepared) {
+        await rejectPreparedRestartHook(hooks);
+      }
+      return null;
+    }
+    if (callerPrepared && !caller.isCurrent()) {
+      await rejectPreparedRestartHook(hooks);
+      callerPrepared = false;
+    }
+  }
+
+  let nextParked = pendingRestartRequest?.takeEmitHooks();
+  let preparedParked: GatewayRestartRequest | undefined;
+  const rejectCallerOnBail = async () => {
+    if (hooks && callerPrepared) {
+      await rejectPreparedRestartHook(hooks);
+    }
+  };
+  for (;;) {
+    if (!isCurrent()) {
+      await rejectPreparedRestartHook(preparedParked?.hooks);
+      await rejectCallerOnBail();
+      return null;
+    }
+    if (nextParked) {
+      if (preparedParked) {
+        await rejectPreparedRestartHook(preparedParked.hooks);
+        preparedParked = undefined;
+        if (!isCurrent()) {
+          await rejectCallerOnBail();
+          return null;
+        }
+      }
+      if (nextParked.isCurrent()) {
+        try {
+          await nextParked.hooks?.beforeEmit?.();
+          preparedParked = nextParked;
+        } catch (err) {
+          restartLog.warn(`restart preparation failed: ${String(err)}`);
+        }
+      }
+      nextParked = pendingRestartRequest?.takeEmitHooks();
+      continue;
+    }
+    if (preparedParked && !preparedParked.isCurrent()) {
+      await rejectPreparedRestartHook(preparedParked.hooks);
+      preparedParked = undefined;
+    } else if (caller && callerPrepared && !caller.isCurrent()) {
+      await rejectPreparedRestartHook(hooks);
+      callerPrepared = false;
+    } else {
+      break;
+    }
+    nextParked = pendingRestartRequest?.takeEmitHooks();
+  }
+
+  const preparedHooksList = [preparedParked?.hooks, callerPrepared ? hooks : undefined].filter(
+    (prepared): prepared is RestartEmitHooks => prepared !== undefined,
+  );
+  const emitOwner =
+    hooks && callerPrepared
+      ? hooks
+      : (hooks && caller?.isCurrent()) ||
+          (pendingRestartSuccessorOwner && pendingRestartRequest?.sessionKey === undefined)
+        ? undefined
+        : preparedParked?.hooks;
+
+  if (pendingRestartRequest) {
+    pendingRestartRequest.sessionKey = undefined;
+  }
+
+  if (!isCurrent()) {
+    await rejectPreparedRestartHooks(preparedHooksList);
+    return null;
+  }
+  if (
+    !caller?.isCurrent() &&
+    !scheduledRequest?.isCurrent() &&
+    !pendingRestartRequest?.isCurrent()
+  ) {
+    restartLog.warn("scheduled restart cancelled: the requester may no longer restart the Gateway");
+    clearPendingScheduledRestart();
+    await rejectPreparedRestartHooks(preparedHooksList);
+    return { status: "failed" };
+  }
+
+  const preferredReason = shouldPreferRestartReason(pendingRestartReason, reasonOverride)
+    ? pendingRestartReason
+    : undefined;
+  const resolvedReason = preferredReason ?? reasonOverride;
+  const successorOwner = pendingRestartSuccessorOwner ?? intent?.successorOwner;
+  const updateRunId = coalesceUpdateRunId(pendingRestartRequest?.updateRunId, intent?.updateRunId);
+  const resolvedIntent =
+    preferredReason || successorOwner || updateRunId !== undefined
+      ? {
+          ...intent,
+          ...(resolvedReason ? { reason: resolvedReason } : {}),
+          ...(successorOwner ? { successorOwner } : {}),
+          ...(updateRunId !== undefined ? { updateRunId } : {}),
+        }
+      : intent;
+  const emitResult = emitOwner?.emitRestart
+    ? emitOwner.emitRestart(resolvedReason, resolvedIntent)
+    : requestGatewayRestartWithSignalAdmission(resolvedReason, resolvedIntent);
+  if (emitResult.status !== "emitted") {
+    await rejectPreparedRestartHooks(preparedHooksList);
+  }
+  if (emitResult.status === "failed") {
+    for (const prepared of preparedHooksList) {
+      try {
+        await prepared.afterEmitFailed?.();
+      } catch (err) {
+        warnRestartEmitHookFailure("afterEmitFailed", err);
+      }
+    }
+  }
+  return emitResult;
 }
 
 async function emitPreparedGatewayRestart(
   hooks?: RestartEmitHooks,
   reasonOverride?: string,
   intent?: GatewayRestartIntent,
-): Promise<void> {
-  let nextHooks = hooks ?? pendingRestartEmitHooks;
-  // Keep pendingRestartSessionKey alive across the await beforeEmit() window:
-  // a different-session caller that coalesces while preparation runs would
-  // otherwise slip past the updatePendingRestartEmitHooks session guard and
-  // chain its own hooks (#86742, the CWE-200 in-flight preparation race).
-  if (!hooks) {
-    pendingRestartEmitHooks = undefined;
-  }
-  let preparedHooks: RestartEmitHooks | undefined;
-  while (nextHooks) {
-    if (preparedHooks) {
-      await preparedHooks.afterEmitRejected?.().catch(() => undefined);
-      preparedHooks = undefined;
+  options: {
+    finalIdleCheck?: () => boolean;
+    setFenceRollback?: (rollback: (() => void) | null) => void;
+    signal?: AbortSignal;
+    scheduledRequest?: PendingGatewayRestart;
+  } = {},
+): Promise<boolean> {
+  const { finalIdleCheck, setFenceRollback, signal, scheduledRequest } = options;
+  const transientGeneration = restartTransientGeneration;
+  const caller = scheduledRequest ? undefined : new GatewayRestartRequest(hooks);
+  try {
+    return await runWithGatewayDetachedWorkAdmission(
+      async () => {
+        if (signal?.aborted || transientGeneration !== restartTransientGeneration) {
+          return false;
+        }
+        if (unhandledRestartSignal) {
+          return false;
+        }
+        let signalAdmission = pendingGatewayRestart.signalAdmission;
+        let ownsFenceLease = false;
+        if (!signalAdmission) {
+          rollbackGatewayRestartSignalFence();
+          signalAdmission = beginGatewayRestartSignalAdmission();
+          if (!signalAdmission) {
+            return false;
+          }
+          pendingGatewayRestart.signalAdmission = signalAdmission;
+          ownsFenceLease = true;
+        }
+        let fenceActive = true;
+        let keepFenceForRunLoop = false;
+        const rollbackFence = () => {
+          if (keepFenceForRunLoop || unhandledRestartSignal) {
+            return;
+          }
+          if (!ownsFenceLease) {
+            fenceActive = false;
+            return;
+          }
+          fenceActive = false;
+          signalAdmission.rollback();
+          if (pendingGatewayRestart.signalAdmission === signalAdmission) {
+            pendingGatewayRestart.signalAdmission = null;
+          }
+        };
+        setFenceRollback?.(rollbackFence);
+        try {
+          const isIdle = finalIdleCheck
+            ? finalIdleCheck() && getActiveGatewayRootWorkCount({ excludeCurrent: true }) === 0
+            : true;
+          if (!isIdle) {
+            return false;
+          }
+          const emitResult = await emitPreparedGatewayRestartUnderAdmission(
+            caller,
+            reasonOverride,
+            intent,
+            transientGeneration,
+            () => fenceActive && !signal?.aborted,
+            scheduledRequest,
+          );
+          if (
+            emitResult &&
+            (emitResult.status === "emitted" ||
+              (emitResult.status === "coalesced" && unhandledRestartSignal))
+          ) {
+            keepFenceForRunLoop = true;
+            return true;
+          }
+          return emitResult !== null;
+        } finally {
+          if (!keepFenceForRunLoop) {
+            rollbackFence();
+          }
+          setFenceRollback?.(null);
+        }
+      },
+      "restart:delayed",
+      signal,
+    );
+  } catch (err) {
+    if (signal?.aborted) {
+      return false;
     }
-    try {
-      await nextHooks.beforeEmit?.();
-      preparedHooks = nextHooks;
-    } catch (err) {
-      restartLog.warn(
-        `restart preparation failed; restart will continue without it: ${String(err)}`,
-      );
+    if (!isGatewayRestartDraining()) {
+      throw err;
     }
-    if (hooks) {
-      break;
-    }
-    nextHooks = pendingRestartEmitHooks;
-    pendingRestartEmitHooks = undefined;
-  }
-  if (!hooks) {
-    pendingRestartSessionKey = undefined;
-  }
-
-  // A managed update can coalesce while beforeEmit awaits. Promote that reason
-  // at the last possible moment so the run loop performs a process exit.
-  const preferredReason = shouldPreferRestartReason(pendingRestartReason, reasonOverride)
-    ? pendingRestartReason
-    : undefined;
-  const emitted = emitGatewayRestart(
-    preferredReason ?? reasonOverride,
-    preferredReason && intent ? { ...intent, reason: preferredReason } : intent,
-  );
-  if (!emitted) {
-    await preparedHooks?.afterEmitRejected?.().catch(() => undefined);
+    return true;
   }
 }
 
-/**
- * Poll pending work until it drains, then emit one restart signal.
- * A positive maxWaitMs keeps the old capped behavior for explicit configs.
- * Shared by both the direct RPC restart path and the config watcher path.
- */
-export function deferGatewayRestartUntilIdle(opts: {
-  getPendingCount: () => number;
-  hooks?: RestartDeferralHooks;
-  emitHooks?: RestartEmitHooks;
-  pollMs?: number;
-  maxWaitMs?: number;
-  reason?: string;
-  timeoutIntent?: GatewayRestartIntent;
-}): void {
-  const pollMs = resolveTimerTimeoutMs(opts.pollMs, DEFAULT_DEFERRAL_POLL_MS, 10);
+export function deferGatewayRestartUntilIdle(
+  opts: {
+    getPendingCount: () => number;
+    hooks?: RestartDeferralHooks;
+    emitHooks?: RestartEmitHooks;
+    maxWaitMs?: number;
+    reason?: string;
+    timeoutIntent?: GatewayRestartIntent;
+    prepareEmission?: () => Promise<void>;
+  },
+  scheduledRequest?: PendingGatewayRestart,
+): RestartDeferralHandle {
   const maxWaitMs =
     typeof opts.maxWaitMs === "number" && Number.isFinite(opts.maxWaitMs) && opts.maxWaitMs > 0
-      ? Math.max(pollMs, Math.floor(opts.maxWaitMs))
+      ? Math.max(DEFAULT_DEFERRAL_POLL_MS, Math.floor(opts.maxWaitMs))
       : undefined;
+  const timeoutIntent = { waitMs: resolveGatewayRestartDeferralTimeoutMs(), ...opts.timeoutIntent };
 
-  let pending: number;
-  try {
-    pending = opts.getPendingCount();
-  } catch (err) {
-    opts.hooks?.onCheckError?.(err);
-    void emitPreparedGatewayRestart(opts.emitHooks, opts.reason);
-    return;
-  }
-  if (pending <= 0) {
-    opts.hooks?.onReady?.();
-    void emitPreparedGatewayRestart(opts.emitHooks, opts.reason);
-    return;
-  }
-
-  opts.hooks?.onDeferring?.(pending);
-  const startedAt = Date.now();
-  let nextStillPendingAt = startedAt + DEFAULT_DEFERRAL_STILL_PENDING_WARN_MS;
-  const poll = setInterval(() => {
-    let current: number;
-    try {
-      current = opts.getPendingCount();
-    } catch (err) {
-      clearInterval(poll);
-      activeDeferralPolls.delete(poll);
-      opts.hooks?.onCheckError?.(err);
-      void emitPreparedGatewayRestart(opts.emitHooks, opts.reason);
-      return;
-    }
-    if (current <= 0) {
-      clearInterval(poll);
-      activeDeferralPolls.delete(poll);
-      opts.hooks?.onReady?.();
-      void emitPreparedGatewayRestart(opts.emitHooks, opts.reason);
-      return;
-    }
-    const elapsedMs = Date.now() - startedAt;
-    if (Date.now() >= nextStillPendingAt) {
-      opts.hooks?.onStillPending?.(current, elapsedMs);
-      nextStillPendingAt = Date.now() + DEFAULT_DEFERRAL_STILL_PENDING_WARN_MS;
-    }
-    if (maxWaitMs !== undefined && elapsedMs >= maxWaitMs) {
-      clearInterval(poll);
-      activeDeferralPolls.delete(poll);
-      opts.hooks?.onTimeout?.(current, elapsedMs);
-      void emitPreparedGatewayRestart(opts.emitHooks, opts.reason, opts.timeoutIntent);
-    }
-  }, pollMs);
-  activeDeferralPolls.add(poll);
-}
-
-function formatSpawnDetail(result: {
-  error?: unknown;
-  status?: number | null;
-  stdout?: string | Buffer | null;
-  stderr?: string | Buffer | null;
-}): string {
-  const clean = (value: string | Buffer | null | undefined) => {
-    const text = typeof value === "string" ? value : value ? value.toString() : "";
-    return text.replace(/\s+/g, " ").trim();
+  type EmissionAttempt = {
+    controller: AbortController;
+    startedAt: number;
+    rollbackFence: (() => void) | null;
   };
-  if (result.error) {
-    if (result.error instanceof Error) {
-      return result.error.message;
+  let cancelled = false;
+  let activeAttempt: EmissionAttempt | null = null;
+  let preparation: { controller: AbortController; startedAt: number } | null = null;
+  let prepared = false;
+  let poll: ReturnType<typeof setInterval> | null = null;
+  const stopPoll = () => {
+    if (poll) {
+      clearInterval(poll);
+      pendingGatewayRestart.deferralPolls.delete(poll);
+      poll = null;
     }
-    if (typeof result.error === "string") {
-      return result.error;
-    }
+  };
+  const cancelAttempt = () => {
+    preparation?.controller.abort();
+    preparation = null;
+    prepared = false;
+    const attempt = activeAttempt;
+    activeAttempt = null;
+    attempt?.controller.abort();
+    attempt?.rollbackFence?.();
+  };
+  const startedAt = monotonicNow();
+  let nextStillPendingAt = startedAt + DEFAULT_DEFERRAL_STILL_PENDING_WARN_MS;
+  let timeoutNotified = false;
+  let lastKnownPending: number | undefined;
+  const readPendingCount = (): number | undefined => {
     try {
-      return JSON.stringify(result.error);
-    } catch {
-      return "unknown error";
+      lastKnownPending = opts.getPendingCount();
+      return lastKnownPending;
+    } catch (err) {
+      opts.hooks?.onCheckError?.(err);
+      return undefined;
     }
+  };
+  const isIdleOutsideCaller = () => {
+    const current = readPendingCount();
+    return (
+      current !== undefined &&
+      current <= 0 &&
+      getActiveGatewayRootWorkCount({ excludeCurrent: true }) === 0
+    );
+  };
+  const attemptEmission = (timedOut: boolean) => {
+    if (cancelled || activeAttempt || preparation) {
+      return;
+    }
+    if (opts.prepareEmission && !prepared) {
+      const prepareEmission = opts.prepareEmission;
+      const controller = new AbortController();
+      const current = { controller, startedAt: monotonicNow() };
+      preparation = current;
+      void runWithGatewayDetachedWorkAdmission(
+        async () => {
+          if (!timedOut && !isIdleOutsideCaller()) {
+            return false;
+          }
+          await prepareEmission();
+          return true;
+        },
+        "restart:prepare",
+        controller.signal,
+      ).then(
+        (ready) => {
+          if (preparation !== current) {
+            return;
+          }
+          preparation = null;
+          prepared = ready;
+          if (ready) {
+            inspectPending();
+          }
+        },
+        (err: unknown) => {
+          if (preparation !== current) {
+            return;
+          }
+          preparation = null;
+          opts.hooks?.onCheckError?.(err);
+        },
+      );
+      return;
+    }
+    prepared = false;
+    const attempt: EmissionAttempt = {
+      controller: new AbortController(),
+      startedAt: monotonicNow(),
+      rollbackFence: null,
+    };
+    activeAttempt = attempt;
+    void emitPreparedGatewayRestart(
+      opts.emitHooks,
+      opts.reason,
+      timedOut ? timeoutIntent : undefined,
+      {
+        finalIdleCheck: timedOut
+          ? undefined
+          : () => {
+              const current = readPendingCount();
+              return current !== undefined && current <= 0;
+            },
+        setFenceRollback: (rollback) => {
+          if (activeAttempt === attempt) {
+            attempt.rollbackFence = rollback;
+          } else {
+            rollback?.();
+          }
+        },
+        signal: attempt.controller.signal,
+        scheduledRequest,
+      },
+    )
+      .then((attempted) => {
+        if (activeAttempt !== attempt) {
+          return;
+        }
+        activeAttempt = null;
+        if (!attempted) {
+          return;
+        }
+        stopPoll();
+        if (!timedOut) {
+          opts.hooks?.onReady?.();
+        }
+      })
+      .catch((err: unknown) => {
+        if (activeAttempt !== attempt) {
+          return;
+        }
+        cancelAttempt();
+        opts.hooks?.onCheckError?.(err);
+      });
+  };
+  const inspectPending = () => {
+    if (cancelled) {
+      return;
+    }
+    const current = readPendingCount();
+    const now = monotonicNow();
+    const elapsedMs = now - startedAt;
+    const timedOut = maxWaitMs !== undefined && elapsedMs >= maxWaitMs;
+    if (timedOut) {
+      if (!timeoutNotified) {
+        timeoutNotified = true;
+        opts.hooks?.onTimeout?.(lastKnownPending, elapsedMs);
+      }
+      const startedWork = activeAttempt ?? preparation;
+      if (startedWork && now - startedWork.startedAt >= maxWaitMs) {
+        cancelAttempt();
+      }
+      attemptEmission(true);
+    } else if (current !== undefined && current <= 0 && !preparation) {
+      attemptEmission(false);
+      return;
+    } else if (current !== undefined && current > 0) {
+      prepared = false;
+    }
+    const waiting = preparation !== null || (!timedOut && current !== undefined && current > 0);
+    if (waiting && current !== undefined && now >= nextStillPendingAt) {
+      opts.hooks?.onStillPending?.(current, elapsedMs);
+      nextStillPendingAt = now + DEFAULT_DEFERRAL_STILL_PENDING_WARN_MS;
+    }
+  };
+  const pending = readPendingCount();
+  poll = setInterval(inspectPending, DEFAULT_DEFERRAL_POLL_MS);
+  pendingGatewayRestart.deferralPolls.add(poll);
+  if (pending !== undefined && pending <= 0) {
+    attemptEmission(false);
   }
-  const stderr = clean(result.stderr);
-  if (stderr) {
-    return stderr;
-  }
-  const stdout = clean(result.stdout);
-  if (stdout) {
-    return stdout;
-  }
-  if (typeof result.status === "number") {
-    return `exit ${result.status}`;
-  }
-  return "unknown error";
-}
-
-function normalizeSystemdUnit(raw?: string, profile?: string): string {
-  const unit = raw?.trim();
-  if (!unit) {
-    return `${resolveGatewaySystemdServiceName(profile)}.service`;
-  }
-  return unit.endsWith(".service") ? unit : `${unit}.service`;
+  return {
+    cancel: () => {
+      cancelled = true;
+      cancelAttempt();
+      stopPoll();
+    },
+  };
 }
 
 export function triggerOpenClawRestart(): RestartAttempt {
   if (process.env.VITEST || process.env.NODE_ENV === "test") {
     return { ok: true, method: "supervisor", detail: "test mode" };
   }
-
-  cleanStaleGatewayProcessesSync();
-
-  const tried: string[] = [];
-  if (process.platform === "linux") {
-    const unit = normalizeSystemdUnit(
-      process.env.OPENCLAW_SYSTEMD_UNIT,
-      process.env.OPENCLAW_PROFILE,
-    );
-    const userArgs = ["--user", "restart", unit];
-    tried.push(`systemctl ${userArgs.join(" ")}`);
-    const userRestart = spawnSync("systemctl", userArgs, {
-      encoding: "utf8",
-      timeout: SPAWN_TIMEOUT_MS,
-    });
-    if (!userRestart.error && userRestart.status === 0) {
-      return { ok: true, method: "systemd", tried };
-    }
-    const systemArgs = ["restart", unit];
-    tried.push(`systemctl ${systemArgs.join(" ")}`);
-    const systemRestart = spawnSync("systemctl", systemArgs, {
-      encoding: "utf8",
-      timeout: SPAWN_TIMEOUT_MS,
-    });
-    if (!systemRestart.error && systemRestart.status === 0) {
-      return { ok: true, method: "systemd", tried };
-    }
-    const detail = [
-      `user: ${formatSpawnDetail(userRestart)}`,
-      `system: ${formatSpawnDetail(systemRestart)}`,
-    ].join("; ");
-    return { ok: false, method: "systemd", detail, tried };
-  }
-
-  if (process.platform === "win32") {
-    return relaunchGatewayScheduledTask(process.env);
-  }
-
-  if (process.platform !== "darwin") {
-    return {
-      ok: false,
-      method: "supervisor",
-      detail: "unsupported platform restart",
-    };
-  }
-
-  const label =
-    process.env.OPENCLAW_LAUNCHD_LABEL ||
-    resolveGatewayLaunchAgentLabel(process.env.OPENCLAW_PROFILE);
-  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-  const domain = uid !== undefined ? `gui/${uid}` : "gui/501";
-  const target = `${domain}/${label}`;
-  const args = ["kickstart", "-k", target];
-  tried.push(`launchctl ${args.join(" ")}`);
-  const res = spawnSync("launchctl", args, {
-    encoding: "utf8",
-    timeout: SPAWN_TIMEOUT_MS,
-  });
-  if (!res.error && res.status === 0) {
-    return { ok: true, method: "launchctl", tried };
-  }
-
-  // kickstart fails when the service was previously booted out (deregistered from launchd).
-  // Fall back to bootstrap, which loads RunAtLoad agents without a follow-up kickstart.
-  // Use env HOME to match how launchd.ts resolves the plist install path.
-  const home = process.env.HOME?.trim() || os.homedir();
-  const plistPath = path.join(home, "Library", "LaunchAgents", `${label}.plist`);
-  const bootstrapArgs = ["bootstrap", domain, plistPath];
-  tried.push(`launchctl ${bootstrapArgs.join(" ")}`);
-  const boot = spawnSync("launchctl", bootstrapArgs, {
-    encoding: "utf8",
-    timeout: SPAWN_TIMEOUT_MS,
-  });
-  if (
-    boot.error ||
-    (boot.status !== 0 &&
-      boot.status !== LAUNCHCTL_ALREADY_LOADED_EXIT_CODE &&
-      boot.status !== null)
-  ) {
-    return {
-      ok: false,
-      method: "launchctl",
-      detail: formatSpawnDetail(boot),
-      tried,
-    };
-  }
-  if (boot.status === 0) {
-    return { ok: true, method: "launchctl", tried };
-  }
-  const retryArgs = ["kickstart", target];
-  tried.push(`launchctl ${retryArgs.join(" ")}`);
-  const retry = spawnSync("launchctl", retryArgs, {
-    encoding: "utf8",
-    timeout: SPAWN_TIMEOUT_MS,
-  });
-  if (!retry.error && retry.status === 0) {
-    return { ok: true, method: "launchctl", tried };
-  }
-  return {
-    ok: false,
-    method: "launchctl",
-    detail: formatSpawnDetail(retry),
-    tried,
-  };
+  return restartGatewayViaSupervisor();
 }
 
-export type ScheduledRestart = {
-  ok: boolean;
-  pid: number;
-  signal: "SIGUSR1";
-  delayMs: number;
-  reason?: string;
-  mode: "emit" | "signal" | "supervisor";
-  coalesced: boolean;
-  cooldownMsApplied: number;
-  // True iff the caller's emitHooks own the pending restart slot. Coalesced
-  // requests from a different sessionKey are rejected to protect the existing
-  // session's continuation (#86742).
-  emitHooksQueued: boolean;
-};
-
-export function scheduleGatewaySigusr1Restart(opts?: {
+export function scheduleGatewayRestart(opts?: {
   delayMs?: number;
   reason?: string;
   audit?: RestartAuditInfo;
@@ -835,192 +806,163 @@ export function scheduleGatewaySigusr1Restart(opts?: {
   preservePendingEmitHooksOnDeferralBypass?: boolean;
   sessionKey?: string;
   skipDeferral?: boolean;
-  skipCooldown?: boolean;
+  successorOwner?: GatewayRestartIntent["successorOwner"];
+  updateRunId?: string;
 }): ScheduledRestart {
-  const delayMsRaw =
-    typeof opts?.delayMs === "number" && Number.isFinite(opts.delayMs)
-      ? Math.floor(opts.delayMs)
-      : 2000;
-  const delayMs = Math.min(Math.max(delayMsRaw, 0), 60_000);
-  const reason =
-    typeof opts?.reason === "string" && opts.reason.trim()
-      ? opts.reason.trim().slice(0, 200)
-      : undefined;
-  const hasSigusr1Listener = process.listenerCount("SIGUSR1") > 0;
-  const mode = hasSigusr1Listener ? "emit" : process.platform === "win32" ? "supervisor" : "signal";
-  const nowMs = Date.now();
-  const skipCooldown = opts?.skipCooldown === true;
-  const cooldownMsApplied = skipCooldown
-    ? 0
-    : Math.max(0, lastRestartEmittedAt + RESTART_COOLDOWN_MS - nowMs);
-  const requestedDueAt = nowMs + delayMs + cooldownMsApplied;
+  const requestedDelayMs = normalizeGatewayRestartDelayMs(opts?.delayMs);
+  const reason = normalizeRestartIntentReason(opts?.reason);
+  const mode: ScheduledRestart["mode"] =
+    process.listenerCount("SIGUSR2") > 0
+      ? "emit"
+      : process.platform === "win32"
+        ? "supervisor"
+        : "signal";
+  const nowMs = monotonicNow();
+  const cooldownMsApplied =
+    lastRestartEmittedAt === null
+      ? 0
+      : Math.max(0, lastRestartEmittedAt + RESTART_COOLDOWN_MS - nowMs);
+  const restartResultBase = {
+    ok: true,
+    pid: process.pid,
+    signal: "SIGUSR2" as const,
+    reason,
+    mode,
+    cooldownMsApplied,
+  };
+  const result = (
+    delayMs: number,
+    coalesced: boolean,
+    emitHooksQueued: boolean,
+  ): ScheduledRestart => ({ ...restartResultBase, delayMs, coalesced, emitHooksQueued });
+  const requestedDueAt = nowMs + requestedDelayMs + cooldownMsApplied;
   const skipDeferral = opts?.skipDeferral === true;
-  let nextPendingEmitHooks = opts?.emitHooks;
   let nextPendingSessionKey = opts?.sessionKey;
+  let nextPendingReason = reason;
+  let nextPendingSuccessorOwner = opts?.successorOwner;
 
-  if (hasUnconsumedRestartSignal()) {
+  if (unhandledRestartSignal) {
     if (shouldPreferRestartReason(reason, emittedRestartReason)) {
       emittedRestartReason = reason;
       if (emittedRestartIntent) {
-        // Preserve the already-authorized force bit; only the display/recovery reason is upgraded.
         emittedRestartIntent = { ...emittedRestartIntent, reason };
       }
+    }
+    if (opts?.successorOwner || opts?.updateRunId !== undefined) {
+      emittedRestartIntent = {
+        ...emittedRestartIntent,
+        ...(emittedRestartReason ? { reason: emittedRestartReason } : {}),
+        ...(opts.successorOwner ? { successorOwner: opts.successorOwner } : {}),
+        ...(opts.updateRunId !== undefined
+          ? {
+              updateRunId: coalesceUpdateRunId(emittedRestartIntent?.updateRunId, opts.updateRunId),
+            }
+          : {}),
+      };
     }
     restartLog.warn(
       `restart request coalesced (already in-flight) reason=${reason ?? "unspecified"} ${formatRestartAudit(opts?.audit)}`,
     );
-    return {
-      ok: true,
-      pid: process.pid,
-      signal: "SIGUSR1",
-      delayMs: 0,
-      reason,
-      mode,
-      coalesced: true,
-      cooldownMsApplied,
-      // SIGUSR1 already emitted; the new caller's hooks cannot run for this cycle.
-      emitHooksQueued: false,
-    };
+    return result(0, true, false);
   }
 
-  if (pendingRestartTimer || pendingRestartPreparing) {
+  const requestOwner = (pendingRestartRequest ??= new PendingGatewayRestart());
+  const requester = requestOwner.admit(opts?.emitHooks);
+  requestOwner.updateRunId = coalesceUpdateRunId(requestOwner.updateRunId, opts?.updateRunId);
+  let nextPendingEmitHooks = opts?.emitHooks ? requester : undefined;
+
+  if (pendingGatewayRestart.timer || pendingRestartPreparing) {
     const remainingMs = pendingRestartPreparing ? 0 : Math.max(0, pendingRestartDueAt - nowMs);
-    if (pendingRestartPreparing && skipDeferral && activeDeferralPolls.size > 0) {
+    const preservePendingHooks =
+      opts?.preservePendingEmitHooksOnDeferralBypass === true &&
+      opts?.emitHooks === undefined &&
+      requestOwner.sessionKey !== undefined;
+    if (pendingRestartPreparing && skipDeferral && pendingGatewayRestart.deferralPolls.size > 0) {
       restartLog.warn(
         `restart request bypassed active deferral reason=${reason ?? "unspecified"} pendingReason=${pendingRestartReason ?? "unspecified"} ${formatRestartAudit(opts?.audit)}`,
       );
       clearActiveDeferralPolls();
       pendingRestartReason = reason;
-      // Hookless forced restarts that own no sentinel may preserve an accepted
-      // pending hook; update/handoff callers rely on the default clear path.
-      const preservePendingHooks =
-        opts?.preservePendingEmitHooksOnDeferralBypass === true &&
-        opts?.emitHooks === undefined &&
-        pendingRestartSessionKey !== undefined;
+      pendingRestartSuccessorOwner = opts?.successorOwner ?? pendingRestartSuccessorOwner;
       if (!preservePendingHooks) {
-        pendingRestartEmitHooks = opts?.emitHooks;
-        pendingRestartSessionKey = opts?.sessionKey;
+        requestOwner.emitHooks = nextPendingEmitHooks;
+        requestOwner.sessionKey = opts?.sessionKey;
       }
-      void emitPreparedGatewayRestart(undefined, reason);
-      return {
-        ok: true,
-        pid: process.pid,
-        signal: "SIGUSR1",
-        delayMs: 0,
-        reason,
-        mode,
-        coalesced: false,
-        cooldownMsApplied,
-        emitHooksQueued: opts?.emitHooks !== undefined,
-      };
+      void emitPreparedGatewayRestart(undefined, reason, undefined, {
+        scheduledRequest: requestOwner,
+      });
+      return result(0, false, opts?.emitHooks !== undefined);
     }
-    const shouldUpgradeToSkipDeferral = skipDeferral && !pendingRestartSkipDeferral;
     const shouldPullEarlier =
       !pendingRestartPreparing &&
-      (requestedDueAt < pendingRestartDueAt || shouldUpgradeToSkipDeferral);
+      (requestedDueAt < pendingRestartDueAt || (skipDeferral && !pendingRestartSkipDeferral));
     if (shouldPullEarlier) {
-      const preservePendingHooks =
-        opts?.preservePendingEmitHooksOnDeferralBypass === true &&
-        opts?.emitHooks === undefined &&
-        pendingRestartSessionKey !== undefined;
+      if (shouldPreferRestartReason(pendingRestartReason, reason)) {
+        nextPendingReason = pendingRestartReason;
+      }
+      nextPendingSuccessorOwner ??= pendingRestartSuccessorOwner;
       if (
         !preservePendingHooks &&
         !canReplacePendingRestartEmitHooks(opts?.emitHooks, opts?.sessionKey)
       ) {
         restartLog.warn(
-          `restart continuation dropped: another session owns the pending restart (callerSessionKey=${opts?.sessionKey ?? "unspecified"} pendingSessionKey=${pendingRestartSessionKey ?? "unspecified"})`,
+          `restart continuation dropped: another session owns the pending restart (callerSessionKey=${opts?.sessionKey ?? "unspecified"} pendingSessionKey=${requestOwner.sessionKey ?? "unspecified"})`,
         );
-        if (pendingRestartTimer) {
-          clearTimeout(pendingRestartTimer);
-        }
-        pendingRestartTimer = null;
+        clearTimeout(pendingGatewayRestart.timer ?? undefined);
+        pendingGatewayRestart.timer = null;
         pendingRestartDueAt = requestedDueAt;
-        pendingRestartReason = reason;
+        pendingRestartReason = nextPendingReason;
+        pendingRestartSuccessorOwner = nextPendingSuccessorOwner;
         pendingRestartSkipDeferral = pendingRestartSkipDeferral || skipDeferral;
         armPendingRestartTimer(requestedDueAt, nowMs);
-        return {
-          ok: true,
-          pid: process.pid,
-          signal: "SIGUSR1",
-          delayMs: Math.max(0, requestedDueAt - nowMs),
-          reason,
-          mode,
-          coalesced: true,
-          cooldownMsApplied,
-          emitHooksQueued: false,
-        };
+        return result(Math.max(0, requestedDueAt - nowMs), true, false);
       }
-      const preservedEmitHooks = preservePendingHooks ? pendingRestartEmitHooks : undefined;
-      const preservedSessionKey = preservePendingHooks ? pendingRestartSessionKey : undefined;
+      if (preservePendingHooks) {
+        nextPendingEmitHooks = requestOwner.emitHooks;
+        nextPendingSessionKey = requestOwner.sessionKey;
+      }
       restartLog.warn(
         `restart request rescheduled earlier reason=${reason ?? "unspecified"} pendingReason=${pendingRestartReason ?? "unspecified"} oldDelayMs=${remainingMs} newDelayMs=${Math.max(0, requestedDueAt - nowMs)} ${formatRestartAudit(opts?.audit)}`,
       );
       clearPendingScheduledRestart();
-      if (preservePendingHooks) {
-        nextPendingEmitHooks = preservedEmitHooks;
-        nextPendingSessionKey = preservedSessionKey;
-      }
     } else {
-      if (shouldPreferRestartReason(reason, pendingRestartReason)) {
+      const restartReasonPromoted = shouldPreferRestartReason(reason, pendingRestartReason);
+      if (restartReasonPromoted) {
         pendingRestartReason = reason;
       }
+      pendingRestartSuccessorOwner = opts?.successorOwner ?? pendingRestartSuccessorOwner;
       pendingRestartSkipDeferral = pendingRestartSkipDeferral || skipDeferral;
       restartLog.warn(
         `restart request coalesced (already scheduled) reason=${reason ?? "unspecified"} pendingReason=${pendingRestartReason ?? "unspecified"} delayMs=${remainingMs} ${formatRestartAudit(opts?.audit)}`,
       );
-      const emitHooksQueued = updatePendingRestartEmitHooks(opts?.emitHooks, opts?.sessionKey);
+      const emitHooksQueued =
+        opts?.emitHooks !== undefined &&
+        canReplacePendingRestartEmitHooks(opts.emitHooks, opts.sessionKey);
+      if (
+        emitHooksQueued ||
+        (!preservePendingHooks &&
+          opts?.emitHooks === undefined &&
+          (restartReasonPromoted || opts?.successorOwner !== undefined))
+      ) {
+        requestOwner.emitHooks = nextPendingEmitHooks;
+        requestOwner.sessionKey = opts?.emitHooks ? opts.sessionKey : undefined;
+      }
       if (opts?.emitHooks && !emitHooksQueued) {
         restartLog.warn(
-          `restart continuation dropped: another session owns the pending restart (callerSessionKey=${opts.sessionKey ?? "unspecified"} pendingSessionKey=${pendingRestartSessionKey ?? "unspecified"})`,
+          `restart continuation dropped: another session owns the pending restart (callerSessionKey=${opts.sessionKey ?? "unspecified"} pendingSessionKey=${requestOwner.sessionKey ?? "unspecified"})`,
         );
       }
-      return {
-        ok: true,
-        pid: process.pid,
-        signal: "SIGUSR1",
-        delayMs: remainingMs,
-        reason,
-        mode,
-        coalesced: true,
-        cooldownMsApplied,
-        emitHooksQueued,
-      };
+      return result(remainingMs, true, emitHooksQueued);
     }
   }
 
   pendingRestartDueAt = requestedDueAt;
-  pendingRestartReason = reason;
-  pendingRestartEmitHooks = nextPendingEmitHooks;
-  pendingRestartSessionKey = nextPendingSessionKey;
+  pendingRestartReason = nextPendingReason;
+  pendingRestartSuccessorOwner = nextPendingSuccessorOwner;
+  pendingRestartRequest = requestOwner;
+  requestOwner.emitHooks = nextPendingEmitHooks;
+  requestOwner.sessionKey = nextPendingSessionKey;
   pendingRestartSkipDeferral = skipDeferral;
   armPendingRestartTimer(requestedDueAt, nowMs);
-  return {
-    ok: true,
-    pid: process.pid,
-    signal: "SIGUSR1",
-    delayMs: Math.max(0, requestedDueAt - nowMs),
-    reason,
-    mode,
-    coalesced: false,
-    cooldownMsApplied,
-    emitHooksQueued: opts?.emitHooks !== undefined,
-  };
+  return result(Math.max(0, requestedDueAt - nowMs), false, opts?.emitHooks !== undefined);
 }
-
-export const testing = {
-  resetSigusr1State() {
-    sigusr1AuthorizedCount = 0;
-    sigusr1AuthorizedUntil = 0;
-    sigusr1ExternalAllowed = false;
-    preRestartCheck = null;
-    restartCycleToken = 0;
-    emittedRestartToken = 0;
-    consumedRestartToken = 0;
-    emittedRestartReason = undefined;
-    emittedRestartIntent = undefined;
-    lastRestartEmittedAt = 0;
-    clearActiveDeferralPolls();
-    clearPendingScheduledRestart();
-  },
-};
-export { testing as __testing };

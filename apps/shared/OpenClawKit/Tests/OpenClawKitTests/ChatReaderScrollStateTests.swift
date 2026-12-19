@@ -4,6 +4,16 @@ import Testing
 @testable import OpenClawChatUI
 
 struct ChatReaderScrollStateTests {
+    #if os(iOS)
+    @Test func `iOS initially restores to the live edge`() {
+        #expect(chatReaderInitialRestorePolicy() == .liveEdge)
+    }
+    #elseif os(macOS)
+    @Test func `macOS initially restores to the latest turn`() {
+        #expect(chatReaderInitialRestorePolicy() == .latestTurn)
+    }
+    #endif
+
     @Test func `optimistic turn removal keeps the older user as the baseline`() {
         let olderUserID = UUID()
         let optimisticUserID = UUID()
@@ -61,14 +71,47 @@ struct ChatReaderScrollStateTests {
             hasTransientContent: true))
     }
 
-    @Test func `drags and system animated scrolls release the follow target`() {
+    @Test func `reader system navigation releases follow but keyboard animation does not`() {
         #expect(chatReaderScrollReleasesFollow(.interacting))
         #expect(chatReaderScrollReleasesFollow(.animating))
+        #expect(!chatReaderScrollReleasesFollow(.animating, keyboardTransition: true))
+        #expect(chatReaderScrollReleasesFollow(.interacting, keyboardTransition: true))
     }
 
     @Test func `idle, touch-down, and deceleration phases keep the follow target`() {
         #expect(!chatReaderScrollReleasesFollow(.idle))
         #expect(!chatReaderScrollReleasesFollow(.tracking))
         #expect(!chatReaderScrollReleasesFollow(.decelerating))
+    }
+
+    @Test func `streaming at the live edge never offers a latest jump`() {
+        // The first Writing tick of a turn makes structural "newer content" true
+        // while the reader is still at the bottom; the geometry gate must win.
+        #expect(!chatReaderShowsJumpToLatest(
+            hasNewerContentBelow: true,
+            isAtLiveEdge: true,
+            hasVisibleContent: true,
+            isLoading: false))
+    }
+
+    @Test func `newer content below the viewport offers a latest jump`() {
+        #expect(chatReaderShowsJumpToLatest(
+            hasNewerContentBelow: true,
+            isAtLiveEdge: false,
+            hasVisibleContent: true,
+            isLoading: false))
+    }
+
+    @Test func `loading and empty transcripts suppress the latest jump`() {
+        #expect(!chatReaderShowsJumpToLatest(
+            hasNewerContentBelow: true,
+            isAtLiveEdge: false,
+            hasVisibleContent: true,
+            isLoading: true))
+        #expect(!chatReaderShowsJumpToLatest(
+            hasNewerContentBelow: true,
+            isAtLiveEdge: false,
+            hasVisibleContent: false,
+            isLoading: false))
     }
 }

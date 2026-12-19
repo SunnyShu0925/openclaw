@@ -1,46 +1,63 @@
-/** Agent identity fields returned by gateway session listing APIs. */
-export type GatewayAgentIdentity = {
-  name?: string;
-  theme?: string;
-  emoji?: string;
-  avatar?: string;
-  avatarUrl?: string;
+import type {
+  AgentSummary,
+  ModelChoice,
+  SessionCreatedActor,
+  SessionPerson,
+  SessionOwnerSessionCount,
+  SessionsAssignOwnerParams,
+} from "../../packages/gateway-protocol/src/index.js";
+
+export type GatewayAgentRuntime = NonNullable<AgentSummary["agentRuntime"]>;
+
+export type GatewayThinkingLevelOption = NonNullable<AgentSummary["thinkingLevels"]>[number];
+
+export type GatewayContextWindowOption = NonNullable<ModelChoice["contextWindows"]>[number];
+
+export type GatewayAgentKind = NonNullable<AgentSummary["kind"]>;
+
+export type SessionOwnerFacetIdentity = SessionsAssignOwnerParams["owner"] &
+  Pick<SessionCreatedActor, "label" | "avatarUrl" | "identity">;
+
+export type SessionBoardFace = "chat" | "dashboard";
+
+export type GatewayAgentRow = Pick<
+  AgentSummary,
+  | "id"
+  | "status"
+  | "admissionRefusal"
+  | "kind"
+  | "name"
+  | "description"
+  | "recommendedPrompts"
+  | "identity"
+  | "workspace"
+  | "workspaceGit"
+  | "model"
+  | "utilityModel"
+  | "agentRuntime"
+  | "thinkingLevels"
+  | "thinkingOptions"
+  | "thinkingDefault"
+  | "defaultPermissionMode"
+  | "newSessionPermissionMode"
+>;
+
+export type SessionActivityPulse = {
+  since: number;
+  until: number;
+  buckets: number[];
+  sessions: number;
+  started?: number;
+  running: number;
+  people?: number;
 };
 
-/** Model summary returned for an agent/session row. */
-export type GatewayAgentModel = {
-  primary?: string;
-  fallbacks?: string[];
+export type SessionAgentActivity = {
+  agentId: string;
+  reply?: { key: string; text: string; timestamp: number };
+  activeKeys?: string[];
 };
 
-/** Runtime selection metadata for an agent row. */
-export type GatewayAgentRuntime = {
-  id: string;
-  fallback?: "openclaw" | "none";
-  source: "env" | "agent" | "defaults" | "model" | "provider" | "implicit" | "session-key";
-};
-
-/** Thinking-level option exposed to UI clients. */
-export type GatewayThinkingLevelOption = {
-  id: string;
-  label: string;
-};
-
-/** Common agent row shape used by session list responses. */
-export type GatewayAgentRow = {
-  id: string;
-  name?: string;
-  identity?: GatewayAgentIdentity;
-  workspace?: string;
-  workspaceGit?: boolean;
-  model?: GatewayAgentModel;
-  agentRuntime?: GatewayAgentRuntime;
-  thinkingLevels?: GatewayThinkingLevelOption[];
-  thinkingOptions?: string[];
-  thinkingDefault?: string;
-};
-
-/** Generic base for paged session-list responses. */
 export type SessionsListResultBase<TDefaults, TRow> = {
   ts: number;
   path: string;
@@ -50,11 +67,24 @@ export type SessionsListResultBase<TDefaults, TRow> = {
   offset?: number;
   nextOffset?: number | null;
   hasMore?: boolean;
+  owners?: SessionOwnerFacetIdentity[];
+  ownerSessionCounts?: SessionOwnerSessionCount[];
+  unreadAgentIds?: string[];
+  agentActivity?: SessionAgentActivity[];
+  people?: SessionPerson[];
+  peopleIncomplete?: boolean;
+  peopleSessionCount?: number;
+  activityExpiresAt?: number;
+  activityPulse?: SessionActivityPulse;
+  involvingProfileId?: string;
   defaults: TDefaults;
+  sharedFacts?: Partial<TRow>[];
+  rowsRevision?: string;
+  rowsUnchanged?: true;
+  rowsDelta?: { baseRevision: string; order: number[] };
   sessions: TRow[];
 };
 
-/** Generic base for successful session patch responses. */
 export type SessionsPatchResultBase<TEntry> = {
   ok: true;
   path: string;

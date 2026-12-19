@@ -1,327 +1,399 @@
 ---
-summary: "Create and update workspace skills through Skill Workshop review"
+summary: "Skills your agent learns on its own: how they are saved, undo, unused-skill cleanup, skill diet, /learn, config, storage, and operator surfaces"
 read_when:
-  - You want the agent to create or update a skill from chat
-  - You need to review, apply, reject, or quarantine a generated skill draft
-  - You are configuring Skill Workshop approval, autonomy, storage, or limits
+  - You want to know how your agent saves and updates its own skills
+  - You want to undo, archive, or restore a learned skill
+  - You are turning Skill Workshop learning on or off
+  - You want to review learned changes before they apply
 title: "Skill Workshop"
 sidebarTitle: "Skill Workshop"
 ---
 
-Skill Workshop is OpenClaw's governed path for creating and updating workspace
-skills. Agents and operators never write `SKILL.md` directly through this
-path — they create a **proposal** (pending draft with content, target
-binding, scanner state, hashes, and rollback metadata) that becomes a live
-skill only when applied.
+Skill Workshop holds the skills an agent writes for itself, called **learned
+skills**. The agent saves a lesson after hard multi-step work and fixes a
+learned skill that misled it; skills nobody uses for 30 days are archived. Every
+change applies immediately, saves the previous version first, and can be undone.
 
-Skill Workshop writes workspace skills only. It never touches bundled,
-plugin, ClawHub, extra-root, managed, personal-agent, or system skills.
+Learned skills help the agent decide how to handle a recurring task. A decision
+rule can be enough, even without a sequence of steps. Facts about the
+user or the world belong in [memory](/concepts/memory). Knowledge about one
+codebase, such as its conventions, build commands, or architecture, belongs in
+that repository's docs or `AGENTS.md`, where every agent working there reads it,
+so the agent does not save it as a learned skill.
 
-## How it works
+Learned skills belong to one agent and are always visible to it: they bypass
+`agents.defaults.skills` and `agents.entries.<id>.skills` allowlists. To hide
+one, archive it.
 
-- **Proposal first:** generated content is stored as `PROPOSAL.md`, not
-  `SKILL.md`.
-- **Apply is the only live write:** create, update, and revise never change
-  active skills.
-- **Workspace scoped:** creates target the workspace `skills/` root; updates
-  are allowed only for writable workspace skills.
-- **No clobber:** create fails if the target skill already exists.
-- **Hash bound:** update proposals bind to the current target hash and go
-  `stale` if the live skill changes before apply.
-- **Scanner gated:** apply reruns the security scanner before writing.
-- **Recoverable:** apply writes rollback metadata before touching live files.
-- **Consistent surfaces:** chat, CLI, and Gateway all call the same service.
+Skill Workshop ships as the bundled `skill-workshop` plugin, enabled by default.
+Disabling it (`plugins.entries.skill-workshop.enabled: false`, `plugins.enabled: false`,
+or a `plugins.allow` list without `skill-workshop`) stops loading learned skills into the
+agent's prompt. While it is off, the Control UI's Skill workshop page offers
+admins **Turn on Skill Workshop**, which enables the plugin (adding it to
+`plugins.allow` when needed).
 
-## Lifecycle
+Skills you write yourself (workspace, project, managed, ClawHub, plugin, and
+bundled skills) are not Workshop skills. Edit them at their source; see
+[Creating skills](/tools/skills#create-a-skill). For profile-owned skills on a shared
+Gateway, see [Personal library authoring](/tools/skill-workshop/personal-library).
+
+In a [read-only session](/gateway/permission-modes), the agent can list, read,
+and use skills, but cannot save or discard drafts or change skills; it can
+suggest a change in its reply instead. A read-only background review's
+suggestion appears only in the session's Control UI chat history, never in
+channels, and nothing is saved.
+
+## How the agent learns
+
+- **During a turn:** when a learned skill the agent used turns out wrong or
+  incomplete, it views the skill and patches the misleading step. After hard
+  multi-step work you are likely to repeat, it saves useful lessons,
+  patching the skill that covers that kind of task or creating one when none does.
+- **Background review:** after 10 accumulated model iterations in a conversation,
+  a background run reviews it and saves anything worth keeping. In `propose`
+  mode it saves a [draft](#drafts) for you to review instead.
+  See [Self-learning](/tools/self-learning).
+- **`/learn [request]`:** asks the agent to learn now, from the current
+  conversation or from sources you name. Task guidance goes to skills; facts and
+  general preferences go to memory when the memory plugin supports it. See [`/learn`](#learn).
+- **Learn from history:** the Control UI button opens a normal chat
+  in which the agent reviews earlier conversations and saves what it finds.
+- **Unused-skill cleanup:** learned skills nobody used for 30 days are archived.
+  See [Unused-skill cleanup](#unused-skill-cleanup).
+- **Skill diet:** once a day, one oversized learned skill is shrunk without
+  changing its rules. See [Skill diet](#skill-diet).
+
+When you edit a Workshop skill, the current turn keeps the skill catalog in its
+prompt; the next turn uses the updated catalog.
+
+<a id="changes-and-recovery" />
+
+## Undo
+
+When a background run changes a skill, the Control UI chat shows a compact
+**Learned** row; each skill name opens that skill in the Workshop.
+
+Channel messages are off by default. Set `plugins.entries.skill-workshop.config.autonomous.channelNotices:
+true` to post the notice to the conversation that triggered the review
+instead; that session's Control UI chat then shows it as plain text:
 
 ```text
-create/update -> pending
-revise        -> pending
-apply         -> applied
-reject        -> rejected
-quarantine    -> quarantined
-target change -> stale
+💾 Learned: updated `deploy-staging` (tightened the rollback step). Say "undo" to revert this skill change.
 ```
 
-Only a `pending` proposal can be revised, applied, rejected, or quarantined.
+Say "undo" in the conversation and the agent restores the previous version
+with `skill_workshop`, whether channel notices are on or off. Nothing appears
+when the review changed nothing. Slack never gets a channel message; its
+sessions still get the Control UI row.
 
-## Chat
+To revert everything one review changed without asking the agent:
 
-Ask the agent for the skill you want; it calls `skill_workshop` and returns a
-proposal id.
+- Press **Undo** on the notice. Channels with buttons render it under the
+  line; plain-text channels show the command to copy instead.
+- Press **Undo** on the Control UI **Learned** row.
+- Send `/learn undo <id>`, where `<id>` is the review id in the channel
+  notice's command.
 
-### Learn from recent work
+Each restores the version saved before the review changed a skill and archives
+skills the review created. The chat command needs the owner, plus
+`operator.admin` from Gateway clients.
 
-Use `/learn` to turn the current conversation or named sources into one
-standards-guided skill proposal:
+You can also undo one skill from its **History** tab in the Control UI or from
+the CLI:
+
+```bash
+openclaw skills workshop restore deploy-staging
+openclaw skills workshop restore deploy-staging --version <version-id>
+```
+
+Restore saves the current copy before replacing it, so an undo can itself be
+undone. A skill that was just created has no earlier version; archive it instead.
+
+## Drafts
+
+Set `plugins.entries.skill-workshop.config.autonomous.mode` to `"propose"` to review background
+learning before it applies. Background reviews then change no skills. A review
+that finds a lesson saves a draft: the complete proposed `SKILL.md` for the skill
+it would create or replace, with its reason. Drafts are not announced and never
+load as skills.
+
+Review drafts in either place:
+
+- **Control UI:** the **Drafts** list on **Plugins → Skill workshop** shows each
+  draft with its reason. A draft for a live skill opens as a diff against it; a
+  new skill opens as its instructions. **Apply** saves the draft through the
+  normal versioned write, so the previous version is kept and **Undo** works.
+  **Discard** deletes the draft and changes no skill.
+- **Chat:** `/learn drafts` has the agent read every waiting draft and the live
+  skills they would change, and judge them together. It proposes which changes
+  to keep, merging related drafts, and asks before saving anything. It saves
+  only what you approve, discards what you approve or reject, and leaves the
+  rest for later. `/learn drafts <skill>` reviews only the drafts for that skill.
+  Text after the command is your focus, for example
+  `/learn drafts deploy-staging keep only the rollback step`.
+
+Up to 50 drafts wait per agent. While 50 are waiting, reviews save nothing new.
+Unused-skill cleanup and the skill diet run only in `auto` mode.
+
+<a id="collection-review" />
+<a id="weekly-curator" />
+
+## Unused-skill cleanup
+
+When learning is on, OpenClaw archives a learned skill with no activity for 30
+days, with the reason `unused for 30 days` and actor `curator` in the change
+feed. Activity is the latest of: a recorded read of its `SKILL.md`, a
+foreground `skill_workshop` `view`, and its last change (create, patch,
+restore). A skill younger than 30 days is never archived. The check runs at
+most once a day per agent, after a finished turn. Restore an archived skill any
+time.
+
+Cleanup runs only for agents on the embedded OpenClaw harness. Codex app-server
+agents read skills through their native shell, which OpenClaw cannot track, so
+cleanup is off for them.
+
+## Skill diet
+
+Learned skills grow as lessons are added, and every run that uses a skill reads
+its whole `SKILL.md`. In `auto` mode, the daily pass that runs unused-skill
+cleanup also diets one oversized learned skill per agent:
+
+1. **Pick.** A skill qualifies when its `SKILL.md` body is over 12 KB and it
+   has not changed for a day. Qualifying skills are taken in turn by name, one
+   per day.
+2. **Rewrite.** The agent's primary model moves whole `##` sections that only
+   some runs need into new files under `references/` and ends `SKILL.md`
+   with a `## Look up the case` index. It tightens the remaining text and adds
+   no rules.
+3. **Check.** Moved sections are copied verbatim. Every link and anchor must
+   resolve, every new reference must be linked from `SKILL.md`, `SKILL.md` must
+   shrink by at least 20%, and every file must pass Workshop validation. Skills
+   that use titled or reference-style Markdown links are not split.
+4. **Review.** A separate model call compares the original with the rewrite rule
+   by rule, flagging dropped, weakened, misplaced, or added rules. Findings get
+   one repair; if any remain, the skill is left unchanged.
+5. **Publish.** The result is one versioned change by actor `curator`, with a
+   summary such as `diet: SKILL.md 20.1 → 7.8 KB; moved 8 section(s) to …`. If
+   the skill changed while the diet ran, nothing is written.
+
+To undo a diet, restore the previous version from the skill's history in the
+Control UI or with `openclaw skills workshop restore <name>`. Restoring also
+removes the reference files the diet added. A skill that cannot be dieted, for
+example one long procedure section or a Markdown file outside `assets/`,
+`examples/`, `references/`, `scripts/`, and `templates/`, is left unchanged and
+tried again when its turn comes around. A diet makes two to four tool-free model calls on the
+agent's primary model and sends the skill's text to that provider.
+
+<a id="learn" />
+
+## `/learn`
 
 ```text
 /learn
-/learn docs/runbook.md and https://example.com/guide; focus on recovery
+/learn docs/runbook.md; focus on recovery
+/learn drafts
+/learn drafts deploy-staging keep only the rollback step
 ```
 
-With no request, `/learn` asks the agent to distill the reusable workflow from
-the current conversation. With a request, the agent treats paths, URLs, pasted
-notes, and conversation references as sources while honoring focus, scope, and
-naming requirements. It gathers the sources with its existing tools, then calls
-`skill_workshop` with `action: "create"`.
+`/learn` is a normal foreground turn. With no request, the agent saves the
+reusable lessons from the current conversation. With a request, it gathers the
+named paths, URLs, notes, or conversation references with its normal tools and
+honors any focus, scope, or naming you give. It views related skills first,
+patches the one that covers the task, and creates a new skill only when none
+does. It leaves overlapping skills separate unless it can preserve their guidance
+and dependencies. It tells you which skill changed. If there is nothing durable
+to learn, it changes nothing. `/learn drafts [skill] [focus]` reviews
+the waiting [drafts](#drafts) and asks before saving.
 
-The resulting proposal stays `pending`; `/learn` never applies it. Review and
-apply it through the normal approval flow or with `openclaw skills workshop`.
+When the selected memory plugin supports learning (see
+[provider-neutral memory runtime](/plugins/sdk-overview/memory-and-context#provider-neutral-memory-runtime)),
+`/learn` routes each lesson to one place. Guidance for recurring tasks goes
+to learned skills. Facts, general preferences,
+decisions, and knowledge about one codebase or person go to memory, following
+the memory plugin's guidance. With `skill_workshop` hidden, `/learn` learns into
+memory alone.
 
-Create:
+`/learn` works in every learning mode. It replies with an explanation instead
+when neither `skill_workshop` nor the memory plugin's learning tools are
+available, for example in a sandboxed session or when tool policy hides them.
 
-```text
-Make a skill called morning-catchup that runs my Monday inbox routine.
-```
-
-Update an existing workspace skill:
-
-```text
-Update trip-planning to also check seat maps before booking.
-```
-
-Iterate on a pending proposal:
-
-```text
-Show me the morning-catchup proposal.
-Revise it to also flag anything marked urgent.
-Apply the morning-catchup proposal.
-```
-
-Agent-initiated `apply`, `reject`, and `quarantine` show an approval prompt by
-default. Set `skills.workshop.approvalPolicy` to `"auto"` to skip it in
-trusted environments.
-
-The prompt identifies the proposal id and target skill, and shows the proposal
-description, support-file count, and body size. Approval requests are bounded
-to finish before the agent tool watchdog. If no decision arrives before the
-prompt expires, the lifecycle action does not run: the proposal stays pending
-and unchanged. Decide later in the Skill Workshop UI or run
-`openclaw skills workshop apply|reject|quarantine <proposal-id>`. Agents should
-not retry an expired lifecycle action in a loop.
-
-## CLI
-
-```bash
-# Create
-openclaw skills workshop propose-create \
-  --name morning-catchup \
-  --description "Daily inbox catch-up: triage, archive, surface, draft, plan" \
-  --proposal ./PROPOSAL.md
-
-# Update an existing workspace skill
-openclaw skills workshop propose-update trip-planning --proposal ./PROPOSAL.md
-
-# List and inspect
-openclaw skills workshop list
-openclaw skills workshop inspect <proposal-id>
-
-# Revise before approval
-openclaw skills workshop revise <proposal-id> --proposal ./PROPOSAL.md
-
-# Close out
-openclaw skills workshop apply <proposal-id>
-openclaw skills workshop reject <proposal-id> --reason "Duplicate"
-openclaw skills workshop quarantine <proposal-id> --reason "Needs security review"
-```
-
-Every subcommand takes `--agent <id>` (target workspace; defaults to
-cwd-inferred, then the default agent) and `--json` (structured output).
-`propose-create`, `propose-update`, and `revise` also take `--goal <text>` and
-`--evidence <text>` to record proposal context alongside `--proposal`.
-
-## Proposal content
-
-While pending, the proposal is stored as `PROPOSAL.md` with proposal-only
-frontmatter:
-
-```markdown
----
-name: "morning-catchup"
-description: "Daily inbox catch-up: triage, archive, surface, draft, plan"
-status: proposal
-version: "v1"
-date: "2026-05-30T00:00:00.000Z"
----
-```
-
-On apply, Skill Workshop writes the active `SKILL.md` and removes the
-proposal-only fields: `status`, proposal `version`, and proposal `date`.
-
-## Support files
-
-Use `--proposal-dir` when the proposed skill needs files beside
-`PROPOSAL.md`:
-
-```bash
-openclaw skills workshop propose-create \
-  --name weekly-update \
-  --description "Friday wrap-up: stats, highlights, next week's top three" \
-  --proposal-dir ./weekly-update-proposal
-```
-
-The directory must contain `PROPOSAL.md`. Support files must live under
-`assets/`, `examples/`, `references/`, `scripts/`, or `templates/`. Skill
-Workshop scans, hashes, and stores them with the proposal, then writes them
-beside the live `SKILL.md` only on apply.
-
-Rejected support-file paths: absolute paths, hidden path segments, path
-traversal, overlapping paths, executable files, non-UTF-8 text, null bytes,
-and paths outside the standard support folders.
+`/learn undo <id>` is the one exception: with a review id, it reverts that
+background review without a model turn. See [Undo](#undo). Any other text after
+`/learn` is a request.
 
 ## Agent tool
 
-The model uses `skill_workshop` with one required `action`:
-`create | update | revise | list | inspect | apply | reject | quarantine`.
-Other parameters apply depending on the action:
+The built-in `skill_workshop` tool is how every learned-skill change is made.
+It is part of `tools.profile: "coding"`; with a stricter policy, add it to
+`tools.allow` or `tools.alsoAllow`.
 
-| Parameter                  | Used by                                              | Notes                                                                |
-| -------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------- |
-| `name`                     | `create`, `inspect`, `revise`                        | Required for `create`; resolves a pending proposal by name otherwise |
-| `description`              | `create`, `update`, `revise`                         | Max 160 bytes                                                        |
-| `skill_name`               | `update`                                             | Existing skill name or key                                           |
-| `proposal_content`         | `create`, `update`, `revise`                         | Stored as `PROPOSAL.md`; capped by `skills.workshop.maxSkillBytes`   |
-| `support_files`            | `create`, `update`, `revise`                         | Array of `{ path, content }`                                         |
-| `goal`, `evidence`         | `create`, `update`, `revise`                         | Free-text context                                                    |
-| `proposal_id`              | `inspect`, `revise`, `apply`, `reject`, `quarantine` | Target proposal                                                      |
-| `reason`                   | `apply`, `reject`, `quarantine`                      | Optional                                                             |
-| `query`, `status`, `limit` | `list`                                               | Filter/paginate; `limit` max 50, default 20                          |
+| Action        | Parameters                                           | Effect                                                                   |
+| ------------- | ---------------------------------------------------- | ------------------------------------------------------------------------ |
+| `list`        | —                                                    | Lists live skills, archived skills, and waiting drafts                   |
+| `view`        | `name`, optional `file_path`, `version`              | Reads a file, current or from a saved version                            |
+| `create`      | `name`, `content` (full `SKILL.md`)                  | Creates a new skill                                                      |
+| `patch`       | `name`, `old_text`, `new_text`, optional `file_path` | Replaces one exact, unique span                                          |
+| `write_file`  | `name`, `file_path`, `content`                       | Writes a support file, or rewrites `SKILL.md`                            |
+| `remove_file` | `name`, `file_path`                                  | Deletes one support file; `SKILL.md` goes only through `archive`         |
+| `archive`     | `name`, optional `absorbed_into`, `reason`           | Hides the skill; `absorbed_into` names the live skill that now covers it |
+| `restore`     | `name`, optional `version`                           | Restores the newest saved version, or the one named                      |
+| `draft`       | `name`, `content` (full `SKILL.md`)                  | Saves a [draft](#drafts) for review; changes no skill                    |
+| `view`        | `draft`, optional `file_path`                        | Reads a waiting draft                                                    |
+| `discard`     | `draft`                                              | Deletes a reviewed draft; background reviews cannot discard              |
 
-Agents must use `skill_workshop` for generated skill work. They must not
-create or change proposal files through `write`, `edit`, `exec`, shell
-commands, or direct filesystem operations.
+Every mutating action accepts `reason`, one short line that appears in the
+change feed and the chat notice. Every change saves the previous version first.
 
-<Note>
-`skill_workshop` is a built-in agent tool and is included in
-`tools.profile: "coding"`. If a stricter policy hides it, add
-`skill_workshop` to the active `tools.allow` list, or use
-`tools.alsoAllow: ["skill_workshop"]` when the scope uses a profile without an
-explicit `tools.allow`. Sandboxed runs do not construct the host-side
-Skill Workshop tool, so run proposal review actions from a normal host-side
-agent session or the CLI.
-</Note>
+Writes are validated before they land:
 
-## Suggested skills
+- New names use 1-63 lowercase letters, digits, or hyphens and start with a letter
+  or digit. Longer names saved by earlier releases stay listed and manageable.
+- `SKILL.md` needs frontmatter whose `name` matches the skill directory and a
+  `description` of 1-1024 bytes (aim for about 160). It must fit within `plugins.entries.skill-workshop.config.maxSkillBytes`.
+- Support files go under `references/`, `templates/`, `scripts/`, or `assets/`,
+  up to 256 KiB each. Absolute paths, traversal, and symlinks are refused.
+- A critical security-scanner finding, including a literal secret, refuses the
+  write and names the file, line, and rule.
 
-OpenClaw detects durable instructions such as “next time,” “remember to,” and reactive corrections
-when an interactive turn ends, including failed turns. On the next turn, the agent offers to save
-the most recent detected workflow through `skill_workshop`; the user decides whether to create a
-proposal. This built-in suggestion does not create or change a skill by itself. Enable
-`skills.workshop.autonomous.enabled` to create pending proposals directly instead.
+The background review must `view` an existing skill before it can `patch`,
+`write_file`, `remove_file`, or `archive` it, and its archives need
+`absorbed_into` or `reason`. In `propose` mode it can only `list`, `view`, and
+`draft`. A foreground `view` counts as using the skill.
 
-## Approval and autonomy
+A successful `create`, `patch`, or `write_file` of `SKILL.md` may end with up to
+three `Advisory (not blocking)` lines: authoring issues the write introduced (a
+description over 160 bytes or opening with "This skill", a body over 250 lines
+or 12 KB, emphasis words, three or more Never/Don't steps, update notes or
+dates). The write has already landed. A `create` also lists the agent's other
+learned skills, so the agent itself decides whether the new skill duplicates
+one and should be merged.
+
+## Configuration
 
 ```json5
 {
-  skills: {
-    workshop: {
-      autonomous: {
-        enabled: false,
+  plugins: {
+    entries: {
+      "skill-workshop": {
+        config: {
+          autonomous: { mode: "auto" },
+          maxSkillBytes: 40000,
+        },
       },
-      allowSymlinkTargetWrites: false,
-      approvalPolicy: "pending",
-      maxPending: 50,
-      maxSkillBytes: 40000,
     },
   },
 }
 ```
 
-| Setting                    | Default     | Effect                                                                                                                                                                 |
-| -------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `autonomous.enabled`       | `false`     | Creates pending proposals directly instead of offering the most recent detected workflow on the next turn.                                                             |
-| `allowSymlinkTargetWrites` | `false`     | Lets apply write through workspace skill symlinks whose real target is listed in `skills.load.allowSymlinkTargets`.                                                    |
-| `approvalPolicy`           | `"pending"` | `"pending"` requires an approval prompt before agent-initiated `apply`, `reject`, or `quarantine`. `"auto"` skips the prompt (the agent still has to call the action). |
-| `maxPending`               | `50`        | Caps pending and quarantined proposals per workspace (1-200).                                                                                                          |
-| `maxSkillBytes`            | `40000`     | Caps proposal body size in bytes (1024-200000).                                                                                                                        |
+| Setting                                                           | Default  | Effect                                                                                                                                                                            |
+| ----------------------------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plugins.entries.skill-workshop.config.autonomous.mode`           | `"auto"` | `"auto"` enables the background review, unused-skill cleanup, and the [skill diet](#skill-diet). `"propose"` makes the review save [drafts](#drafts). `"off"` disables all three. |
+| `plugins.entries.skill-workshop.config.autonomous.channelNotices` | `false`  | Also post background review notices to channel conversations, except Slack.                                                                                                       |
+| `plugins.entries.skill-workshop.config.maxSkillBytes`             | `40000`  | Maximum `SKILL.md` size in bytes (1024-200000).                                                                                                                                   |
 
-Autonomous capture recognizes prospective rules (for example, “from now on”) and reactive
-corrections (for example, “that’s not what I asked”). It groups new instructions by topic into up
-to three proposals per turn, routes vocabulary matches to existing writable workspace skills, and
-revises its own pending proposal when another correction targets the same skill.
-
-Proposal descriptions are always capped at 160 bytes, independent of
-`maxSkillBytes`.
-
-## Gateway methods
-
-| Method                             | Scope            |
-| ---------------------------------- | ---------------- |
-| `skills.proposals.list`            | `operator.read`  |
-| `skills.proposals.inspect`         | `operator.read`  |
-| `skills.proposals.create`          | `operator.admin` |
-| `skills.proposals.update`          | `operator.admin` |
-| `skills.proposals.revise`          | `operator.admin` |
-| `skills.proposals.requestRevision` | `operator.admin` |
-| `skills.proposals.apply`           | `operator.admin` |
-| `skills.proposals.reject`          | `operator.admin` |
-| `skills.proposals.quarantine`      | `operator.admin` |
-
-`requestRevision` is Gateway-only (no CLI or agent-tool equivalent): it
-forwards free-text revision instructions to the owning agent's chat session
-instead of replacing `PROPOSAL.md` directly, for UIs that ask the agent to
-revise rather than submit literal new content.
-
-## Storage
-
-```text
-<OPENCLAW_STATE_DIR>/skill-workshop/
-  proposals.json
-  proposals/<proposal-id>/
-    proposal.json
-    PROPOSAL.md
-    rollback.json
-    assets/
-    examples/
-    references/
-    scripts/
-    templates/
+```bash
+openclaw config set plugins.entries.skill-workshop.config.autonomous.mode off
+openclaw config set plugins.entries.skill-workshop.config.autonomous.mode propose
+openclaw config set plugins.entries.skill-workshop.config.autonomous.mode auto
 ```
 
-Default state directory: `~/.openclaw`.
+With `off` or `propose`, the agent can still create and update learned skills when you ask,
+through `/learn`, or in a **Learn from past conversations** session. See
+[Skills config](/tools/skills-config#workshop-settings) for the schema.
 
-- `proposal.json`: canonical proposal record.
-- `proposals.json`: fast listing index, rebuildable from proposal folders.
-- `PROPOSAL.md`: pending skill proposal.
-- `rollback.json`: recovery metadata written before apply changes live files.
+## Where files live
 
-## Limits
+```text
+<agentDir>/workshop-skills/
+  <name>/
+    SKILL.md
+    references/  templates/  scripts/  assets/
+  .archive/
+    <name>/<versionId>/     # full copy of the skill before each change
+  .drafts/
+    <draftId>/SKILL.md      # proposed skill waiting for /learn drafts
+```
 
-| Limit                           | Value                                                                |
-| ------------------------------- | -------------------------------------------------------------------- |
-| Description                     | 160 bytes                                                            |
-| Proposal body                   | `skills.workshop.maxSkillBytes` (default 40,000; hard ceiling 1 MiB) |
-| Support files                   | 64 per proposal                                                      |
-| Support file size               | 256 KiB each, 2 MiB total                                            |
-| Pending + quarantined proposals | `skills.workshop.maxPending` per workspace (default 50)              |
+`<agentDir>` defaults to `<state-dir>/agents/<agentId>/agent`, or
+`agents.entries.<id>.agentDir` when set. `<state-dir>` is `~/.openclaw` unless
+`OPENCLAW_STATE_DIR` overrides it.
+
+A version is saved before every change, including archive and restore. The
+newest 10 versions per skill are kept. An archived skill has no live directory;
+its newest version restores it. The change feed (who changed which skill, when,
+and why) lives in the state database and keeps the newest 500 entries per agent.
+
+## Operator surfaces
+
+- **Control UI:** open **Plugins → Skill workshop**. Learned skills are listed
+  most used first (or by recent activity or name). Skills idle for two weeks are
+  flagged, since [unused-skill cleanup](#unused-skill-cleanup) may archive them
+  at 30 days.
+  Selecting a skill shows its instructions, support files, and history. A
+  skill's **History** tab lets you compare versions, restore an earlier version,
+  or undo a change. **Archive** and **Restore** move a skill between lists. The
+  **Drafts** list appears in `propose` mode or while drafts wait; see
+  [Drafts](#drafts). The page header holds the learning mode switch and
+  **Learn from history**.
+- **CLI:** `openclaw skills workshop list | changes | show | archive | restore`.
+  See [Skills CLI](/cli/skills#skill-workshop).
+- **Plugins:** the [`skill_changed`](/plugins/hooks/reference#skill-lifecycle)
+  hook observes each committed Workshop change.
+
+Gateway methods take an optional `agentId` (default agent when omitted):
+
+| Method                         | Scope            | Params                                     | Returns                                                                                                                                                         |
+| ------------------------------ | ---------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skills.workshop.list`         | `operator.read`  | —                                          | `agentId`, `mode`, `root`, live `skills` (with `useCount`, `lastUsedAtMs`), `archived` versions, waiting `drafts` (`id`, `skillName`, `summary`, `createdAtMs`) |
+| `skills.workshop.changes`      | `operator.read`  | `limit` (up to 500), `beforeMs`            | `changes`, newest first                                                                                                                                         |
+| `skills.workshop.read`         | `operator.read`  | `name`, `filePath`, `versionId`, `draftId` | `name`, `filePath`, `content`, `files`                                                                                                                          |
+| `skills.workshop.archive`      | `operator.admin` | `name`, `reason`                           | `change`                                                                                                                                                        |
+| `skills.workshop.restore`      | `operator.admin` | `name`, `versionId`                        | `change`                                                                                                                                                        |
+| `skills.workshop.undo`         | `operator.admin` | `runId` (a review's run id)                | `status` (`undone` or `already-undone`), `changes` made by this call                                                                                            |
+| `skills.workshop.applyDraft`   | `operator.admin` | `name`, `draftId`                          | `changes` made by saving the draft; the draft is deleted                                                                                                        |
+| `skills.workshop.discardDraft` | `operator.admin` | `name`, `draftId`                          | `changes` (always empty); the draft is deleted                                                                                                                  |
+
+Archive, restore, undo, and applied drafts from the CLI, Control UI, chat, or Gateway are
+recorded as `user` changes.
+
+<a id="when-an-older-backup-cannot-be-restored-automatically" />
+
+## Upgrading from earlier releases
+
+Earlier releases staged learned skills as proposals for review. `openclaw doctor
+--fix` exports any pending proposals to the [drafts](#drafts) directory and
+removes the old settings; see [State migrations](/cli/doctor/state-migrations)
+and [Skills config](/tools/skills-config#workshop-settings). Review them
+with `/learn drafts`. Proposals that an earlier Doctor exported to
+`.archive/.retired-proposals/` move to `.drafts/` on the next Doctor run.
+
+The `skills.proposals.*` and `skills.curator.*` Gateway methods return an error
+that points to the methods above. For removed plugin hooks, see
+[Removed surfaces](/plugins/sdk-migration/removed-surfaces#skill-workshop-proposal-hooks).
+OpenClaw does not read or restore backups under
+`<agentDir>/skill-workshop/collection-backups/`; copy any files you need by hand.
 
 ## Troubleshooting
 
-| Problem                                        | Resolution                                                                                                                                                                                                  |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Skill proposal description is too large`      | Shorten `description` to 160 bytes or less.                                                                                                                                                                 |
-| `Skill proposal content is too large`          | Shorten the proposal body or raise `skills.workshop.maxSkillBytes`.                                                                                                                                         |
-| `Target skill changed after proposal creation` | Revise the proposal against the current target, or create a new proposal.                                                                                                                                   |
-| `Proposal scan failed`                         | Inspect scanner findings, then revise or quarantine the proposal.                                                                                                                                           |
-| `untrusted symlink target`                     | Configure `skills.load.allowSymlinkTargets` and enable `skills.workshop.allowSymlinkTargetWrites` only for intentional shared skill roots.                                                                  |
-| `Support file paths must be under one of...`   | Move support files under `assets/`, `examples/`, `references/`, `scripts/`, or `templates/`.                                                                                                                |
-| Proposal does not show in list                 | Check the selected `--agent` workspace and `OPENCLAW_STATE_DIR`.                                                                                                                                            |
-| Agent cannot call `skill_workshop`             | Check the active tool policy and run mode. `coding` includes the tool; restrictive `tools.allow` policies must list it explicitly, and sandboxed runs must use a normal host-side agent session or the CLI. |
+| Problem                            | Check                                                                                                                                                                                                                                           |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Nothing is ever learned            | `plugins.entries.skill-workshop.config.autonomous.mode` is `auto` (or `propose`, then check `/learn drafts`), the conversation is eligible, and tool policy allows `skill_workshop`. See [Self-learning](/tools/self-learning#troubleshooting). |
+| Agent cannot call `skill_workshop` | Sandboxed runs do not get the tool. Use a non-sandboxed session or the CLI. Otherwise add the tool to `tools.allow` or `tools.alsoAllow`.                                                                                                       |
+| A write is refused                 | The error names the fix: rename the skill, correct the frontmatter, shorten the description or `SKILL.md`, or remove the flagged line.                                                                                                          |
+| An unwanted change was made        | Press **Undo** on the notice, say "undo", send `/learn undo <id>`, or run `openclaw skills workshop restore <name>`.                                                                                                                            |
+| A skill was archived unexpectedly  | Unused-skill cleanup archives skills with no activity for 30 days. Run `openclaw skills workshop restore <name>`.                                                                                                                               |
+| A skill was split into references  | The daily [skill diet](#skill-diet) shrank it. Run `openclaw skills workshop restore <name>` to undo.                                                                                                                                           |
 
-### Tool-policy diagnostic
-
-When autonomous capture is enabled, `openclaw doctor` runs the
-`core/doctor/skill-workshop-tool-policy` check for the default agent. If policy
-hides `skill_workshop`, the warning names the first excluding config layer and
-the exact `allow` or `alsoAllow` change to make. Older runbooks may still use
-`openclaw plugins inspect skill-workshop`; that command now explains that Skill
-Workshop is built in and prints the same policy hint when applicable.
+In `auto` and `propose` modes, `openclaw doctor` runs the `skill-workshop/tool-policy`
+check for each agent and warns if a tool profile or allowlist blocks the review.
+A sandbox default alone is informational (run
+`openclaw doctor --lint --severity-min info` to see it). An explicit deny opts
+the agent out. Allowing the tool does not make it available inside the sandbox.
 
 ## Related
 
-- [Skills](/tools/skills) for load order, precedence, and visibility
-- [Creating skills](/tools/creating-skills) for hand-written `SKILL.md`
-  basics
-- [Skills config](/tools/skills-config) for the full `skills.workshop` schema
-- [Skills CLI](/cli/skills) for `openclaw skills` commands
+- [Self-learning](/tools/self-learning) for the background review
+- [Skills](/tools/skills) for load order and visibility
+- [Creating skills](/tools/skills#create-a-skill) for hand-written `SKILL.md`
+- [Skills config](/tools/skills-config#workshop-settings) for the Workshop settings schema
+- [Skills CLI](/cli/skills#skill-workshop) for `openclaw skills workshop`

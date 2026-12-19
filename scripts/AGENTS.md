@@ -1,34 +1,40 @@
 # Scripts Guide
 
-This directory owns local tooling, script wrappers, and generated-artifact helper rules.
+## Ownership Map
+
+- Tests: `run-vitest.mjs`; follow [testing skill](../.agents/skills/openclaw-testing/SKILL.md) + [test-authoring skill](../.agents/skills/test-audit/SKILL.md).
+- Package scripts and CI use `run-oxlint.mjs` and `run-tsgo.mjs`. `check-changed.mjs` runs checks. Only `changed-lanes.mjs` classifies paths.
+- Knip for commands and dynamic children: [Before You PR](../CONTRIBUTING.md#before-you-pr). Pair generators and verification with `*:gen` / `*:check` scripts.
+- Before changing `pr` / `pr-lib`, read the relevant contracts: [preparation and gate bindings](../contributing/reference/scripts/pr-preparation.md), [supervision, locks and dependencies](../contributing/reference/scripts/pr-tooling.md) and [GitHub/Octopool transport](../contributing/reference/scripts/github-transport.md).
+- `pr-lib` owns merge policy and outcomes. Read [admission](../contributing/reference/scripts/merge-admission.md), [recovery](../contributing/reference/scripts/merge-recovery.md) or [prior-CI admin admission](../contributing/reference/scripts/prior-ci.md) for your operation.
+- Read [remote gates](../contributing/reference/scripts/remote-gates.md) before changing `crabbox-wrapper.mjs` capsules or `.github/actions/prepare-testbox-shell` shell/cwd. Operate via [Crabbox](https://github.com/openclaw/agent-skills/blob/main/skills/crabbox/SKILL.md).
 
 ## Wrapper Rules
 
-- Prefer existing wrappers over raw tool entrypoints when the repo already has a curated seam.
-- For tests, prefer `scripts/run-vitest.mjs` or the root `pnpm test ...` entrypoints over raw `vitest run` calls.
-- Never use bare `vitest ...` in automation; it starts local watch mode unless `run` or `--run` is explicit.
-- For lint/typecheck flows, prefer `scripts/run-oxlint.mjs` and `scripts/run-tsgo.mjs` when adding or editing package scripts or CI steps that should honor repo-local runtime behavior.
-- For changed-file verification, prefer `scripts/check-changed.mjs` and keep lane classification in `scripts/changed-lanes.mjs`. Use `node scripts/check-changed.mjs --dry-run [--staged|-- <files...>]` to inspect the plan before running anything expensive. Do not copy path-scope rules into new hooks or ad hoc CI snippets.
-- For one/few lint files, prefer direct `node scripts/run-oxlint.mjs --tsconfig <matching config> <files...>` over sharded `pnpm lint`; `check-changed.mjs` owns this targeting for core, extension, and script diffs.
+- Follow the [source-comment rule](../AGENTS.md#design) in wrapper code. Preserve executable shebangs and directives consumed by tools such as ShellCheck.
+- macOS only: use `#!/bin/bash`, Bash 3.2 syntax and direct or `/bin/bash` invocation, including fixtures. Register in `nativeScripts` in `test/scripts/build-and-run-mac.test.ts`.
+- Portable scripts and sourced helpers: copy that test's Darwin Bash 5.3+ re-exec guard before heredocs/here-strings. Register in `portableScripts`. If stdin/sourced installers can't replay, request `/bin/bash`.
+- Use `scripts/run-vitest.mjs` or `pnpm test ...`. Bare `vitest ...` watches without `run` or `--run`.
+- `scripts/lib/` planner changes: run affected tests and `node scripts/run-tsgo.mjs -p test/tsconfig/tsconfig.test.root.tooling.json --incremental`. `pnpm tsgo:scripts` misses test callers.
+- macOS CI: run `test/scripts/ci-workflow*.test.ts` including failure collection, `ci-swift-cache-lifetime.test.ts`, `macos-native-test-launch.test.ts` and `scripts/check-workflows.mts`.
+- Small lint runs: `node scripts/run-oxlint.mjs --tsconfig <matching config> <files...>`, not `pnpm lint`.
 
-## Local Heavy-Check Lock
+## TypeScript Syntax
 
-- Respect the local heavy-check lock behavior in `scripts/lib/local-heavy-check-runtime.mjs`.
-- Do not bypass that lock for real heavy commands just to make a local loop look faster.
-- Metadata-only or explicitly narrow commands may skip the lock when the existing helper logic says that is safe.
-- If you change the lock heuristics, add or update the narrow tests under `test/scripts/`.
+- Keep `scripts/**` TypeScript Node-erasable (`pnpm check:script-erasability`). Opt into native execution only when Node resolves the entire import tree. Keep `tsx` for source runtimes, frozen checkouts, aliases and tsconfig paths.
 
-## PR Prepare Gates
+## PR Safety
 
-- `scripts/pr prepare-gates` holds the heavy-check lock for its whole local gate block (`scripts/pr-gates-lock.mjs`), so concurrent gate runs across `.worktrees` queue as units instead of dying on child lock timeouts or vitest no-output watchdog kills.
-- `OPENCLAW_PR_GATES_REMOTE=testbox` runs the full-suite `pnpm test` gate on a Blacksmith Testbox through `scripts/crabbox-wrapper.mjs` (same delegation as `check:changed`); `pnpm build`/`pnpm check` stay local. The `tbx_` lease id and Actions run URL land in `.local/gates.env` (`REMOTE_GATES_*`) and `.local/prep.md`. Use it for reviewed trusted code when a loaded host makes the local 88-shard run stall-kill; contributor/fork code stays on secretless CI or sanitized AWS unless a maintainer explicitly approves credentialed execution.
+- Follow [maintainer workflow](../.agents/skills/openclaw-pr-maintainer/SKILL.md) and [landing gates](../.agents/skills/openclaw-pr-maintainer/references/landing.md). Default: `merge-run --auto-merge`. Pending admission proves neither checks nor merge.
+- Land only through canonical/origin-main wrappers. Preserve trust, operation locks, exact-head review/gate bindings, live authority and Octopool rewrite protection. Never substitute raw `gh`.
+- Join mutating children before return. Drained failures unlock automatically. For interrupted or uncertain locks verify no children remain before the reported exact-OID `scripts/pr lock-recover`. Never delete lock refs.
+- Never edit `lifetime.sqlite` or delete cache entries. Release holds only via reviewed `scripts/pr dependency-hold-release`.
+- Preserve journals, preparation evidence, receipts and captures. Never push or clear `refs/openclaw/pr-merge-outcomes/<PR>`. Failure, elapsed time, process absence or an open PR never prove non-execution.
+- Investigate accepted, pending or uncertain writes through [native recovery](../contributing/reference/scripts/merge-recovery.md). Authority covers investigated same-scope recovery only. Never bypass gates, change methods or blindly retry.
+- Confirm merge receipt before comments or ownership-checked cleanup. Attempt completion comments once, reconcile by marker. Keep unresolved worktrees and captures. Never delete recreated branches by name.
 
-## Generated Outputs
+## Execution Gotchas
 
-- If a script writes generated artifacts, keep the source-of-truth generator, the package script, and the matching verification/check command aligned.
-- Prefer additive generator/check pairs like `*:gen` and `*:check` over one-off undocumented scripts.
-
-## Scope
-
-- Keep script-runner behavior, wrapper expectations, and generated-artifact guidance here.
-- Leave repo-global verification policy in the root `AGENTS.md`.
+- Use registry dependencies by default. Keep [on-demand fs-safe vendoring](vendor-fs-safe.md) local. Missing dependencies in a trusted normal checkout: `pnpm install --frozen-lockfile`, then retry once.
+- `pnpm format` uses pinned Bun locally with oxfmt fallback. Force `OPENCLAW_FORMAT_TOOL=oxfmt` for oxfmt. Preserve CI parity and generated-artifact oxfmt gates ([callers](README.md#formatting-and-lint-selection)).
+- Scope tests and repository `tsgo` lanes with `pnpm changed:lanes --json`. With ready dependencies use `node scripts/run-vitest.mjs` to avoid reconciliation.

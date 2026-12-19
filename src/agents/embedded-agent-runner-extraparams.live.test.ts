@@ -1,11 +1,10 @@
-// Live verification for extra-params behavior against provider APIs.
 import type { Model } from "openclaw/plugin-sdk/llm";
 import { streamSimple } from "openclaw/plugin-sdk/llm";
 import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
-import { applyExtraParamsToAgent } from "./embedded-agent-runner.js";
+import { applyExtraParamsToAgent } from "./embedded-agent-runner/extra-params.js";
 import { isLiveTestEnabled } from "./live-test-helpers.js";
-import { isLiveAuthDrift, isLiveBillingDrift } from "./live-test-provider-drift.js";
+import type { StreamFn } from "./runtime/index.js";
 
 const OPENAI_KEY = process.env.OPENAI_API_KEY ?? "";
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY ?? "";
@@ -17,8 +16,6 @@ const describeAnthropicLive = ANTHROPIC_LIVE && ANTHROPIC_KEY ? describe : descr
 
 describeLive("embedded agent extra params (live)", () => {
   it("applies config max_completion_tokens alias to openai streamFn", async () => {
-    // This is live because token-limit alias behavior is enforced by OpenAI's
-    // API, not just by local payload mutation.
     const model: Model<"openai-responses"> = {
       id: "gpt-5.4",
       name: "GPT-5.4",
@@ -37,7 +34,6 @@ describeLive("embedded agent extra params (live)", () => {
         defaults: {
           models: {
             "openai/gpt-5.4": {
-              // OpenAI Responses enforces a minimum max_output_tokens of 16.
               params: {
                 max_completion_tokens: 16,
               },
@@ -47,11 +43,11 @@ describeLive("embedded agent extra params (live)", () => {
       },
     };
 
-    const agent = { streamFn: streamSimple };
+    const agent: { streamFn: StreamFn } = { streamFn: streamSimple };
 
     applyExtraParamsToAgent(agent, cfg, "openai", model.id);
 
-    const stream = agent.streamFn(
+    const stream = await agent.streamFn(
       model,
       {
         messages: [
@@ -76,13 +72,10 @@ describeLive("embedded agent extra params (live)", () => {
 
     expect(stopReason).toBeTypeOf("string");
     expect(outputTokens).toBeTypeOf("number");
-    // Should respect max_completion_tokens from config (16) — allow a small buffer for provider rounding.
     expect(outputTokens ?? 0).toBeLessThanOrEqual(20);
   }, 30_000);
 
   it("verifies OpenAI fast-mode service_tier semantics against the live API", async () => {
-    // service_tier is provider-defined response metadata; mocked wrappers cannot
-    // prove that the live API accepts both values.
     const headers = {
       "content-type": "application/json",
       authorization: `Bearer ${OPENAI_KEY}`,
@@ -119,56 +112,69 @@ describeLive("embedded agent extra params (live)", () => {
 });
 
 describeAnthropicLive("embedded agent extra params (anthropic live)", () => {
-  it("verifies Anthropic fast-mode service_tier semantics against the live API", async () => {
+  it("verifies Claude Opus 5 default fallback against the live API", async () => {
     const headers = {
       "content-type": "application/json",
       "x-api-key": ANTHROPIC_KEY,
       "anthropic-version": "2023-06-01",
+      "anthropic-beta": "server-side-fallback-2026-07-01",
     };
 
-    const runProbe = async (serviceTier: "auto" | "standard_only") => {
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model: "claude-sonnet-4-6",
-          max_tokens: 32,
-          service_tier: serviceTier,
-          messages: [{ role: "user", content: "Reply with OK." }],
-        }),
-      });
-      const json = (await res.json()) as {
-        error?: { message?: string };
-        stop_reason?: string;
-        usage?: { service_tier?: string };
-      };
-      const errorMessage = json.error?.message ?? `HTTP ${res.status}`;
-      if (!res.ok) {
-        if (isLiveBillingDrift(errorMessage)) {
-          console.warn(`[anthropic:live] skip service_tier ${serviceTier}: billing drift`);
-          return null;
-        }
-        if (isLiveAuthDrift(errorMessage)) {
-          console.warn(`[anthropic:live] skip service_tier ${serviceTier}: auth drift`);
-          return null;
-        }
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: "claude-opus-5",
+        max_tokens: 128,
+        fallbacks: "default",
+        messages: [{ role: "user", content: "Reply with OK." }],
+      }),
+    });
+    const json = (await res.json()) as {
+      error?: { message?: string };
+      model?: string;
+      stop_reason?: string;
+    };
+
+    expect(res.ok, json.error?.message ?? `HTTP ${res.status}`).toBe(true);
+    expect(json.model).toBe("claude-opus-5");
+    expect(json.stop_reason).toBe("end_turn");
+  }, 45_000);
+
+  it("verifies Claude Opus 5 native fast-mode contract against the live API", async () => {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": ANTHROPIC_KEY,
+        "anthropic-version": "2023-06-01",
+        "anthropic-beta": "fast-mode-2026-02-01",
+      },
+      body: JSON.stringify({
+        model: "claude-opus-5",
+        max_tokens: 32,
+        speed: "fast",
+        messages: [{ role: "user", content: "Reply with OK." }],
+      }),
+    });
+    const json = (await res.json()) as {
+      error?: { message?: string; type?: string };
+      stop_reason?: string;
+      usage?: { speed?: string };
+    };
+
+    if (!res.ok) {
+      if (res.status === 429) {
+        expect(json.error?.type).toBe("rate_limit_error");
+        expect(json.error?.message).toContain("fast mode");
+        return;
       }
-      expect(res.ok, errorMessage).toBe(true);
-      return json;
-    };
-
-    const standard = await runProbe("standard_only");
-    if (!standard) {
+      expect(res.status).toBe(529);
+      expect(json.error?.type).toBe("overloaded_error");
       return;
     }
-    expect(standard.usage?.service_tier).toBe("standard");
-    expect(standard.stop_reason).toBe("end_turn");
 
-    const fast = await runProbe("auto");
-    if (!fast) {
-      return;
-    }
-    expect(["standard", "priority"]).toContain(fast.usage?.service_tier);
-    expect(fast.stop_reason).toBe("end_turn");
+    expect(json.usage?.speed).toBe("fast");
+    expect(json.stop_reason).toBe("end_turn");
   }, 45_000);
 });

@@ -1,57 +1,136 @@
-// Control UI bootstrap contract served by the gateway and consumed by the
-// browser app before it knows runtime branding, media roots, or embed policy.
-/** HTTP path for the Control UI bootstrap config payload. */
-export const CONTROL_UI_BOOTSTRAP_CONFIG_PATH = "/control-ui-config.json";
+export * from "./control-ui-bootstrap-contract.js";
+export * from "./control-ui-plugin-frame-contract.js";
+export * from "./control-ui-resource-routes.js";
+export * from "./control-ui-root-assets.js";
+export * from "./control-ui-user-avatar-route.js";
 
-/** Marks whether the served document CSP permits the terminal WASM runtime. */
-export const CONTROL_UI_TERMINAL_ENABLED_ATTRIBUTE = "data-openclaw-terminal-enabled";
+export const CONTROL_UI_SESSION_PULL_REQUESTS_CHANGED_EVENT =
+  "controlUi.sessionPullRequests.changed";
 
-/** Sandbox policy for assistant-provided embed surfaces inside Control UI. */
-export type ControlUiEmbedSandboxMode = "strict" | "scripts" | "trusted";
+export const CONTROL_UI_SESSION_PULL_REQUESTS_MAX_KEYS = 200;
 
-/** Public GitHub metadata rendered by Control UI link hover cards. */
-export type ControlUiGitHubPreview = {
-  additions?: number;
-  avatarDataUrl?: string;
-  changedFiles?: number;
-  closedAt?: string;
-  comments?: number;
-  createdAt: string;
-  deletions?: number;
-  draft?: boolean;
-  kind: "issue" | "pull";
-  login: string;
-  mergedAt?: string;
-  number: number;
-  owner: string;
-  repo: string;
-  state: string;
-  stateReason?: string;
-  title: string;
-  updatedAt: string;
+export const SESSION_PULL_REQUESTS_SUBSCRIBE_METHOD = "controlUi.sessionPullRequests.subscribe";
+
+export type ControlUiLinkPreview = {
+  title?: string;
+  description?: string;
+  imageDataUrl?: string;
+  faviconDataUrl?: string;
 };
 
-/** Runtime config consumed by the browser Control UI during bootstrap. */
-export type ControlUiBootstrapConfig = {
-  basePath: string;
-  assistantName: string;
-  assistantAvatar: string;
-  assistantAvatarSource?: string | null;
-  assistantAvatarStatus?: "none" | "local" | "remote" | "data" | null;
-  assistantAvatarReason?: string | null;
-  assistantAgentId: string;
-  serverVersion?: string;
-  localMediaPreviewRoots?: string[];
-  embedSandbox?: ControlUiEmbedSandboxMode;
-  allowExternalEmbedUrls?: boolean;
-  chatMessageMaxWidth?: string;
-  seamColor?: string;
-  /** Resolved `agents.defaults.timeFormat`; "auto" keeps the browser locale default. */
-  timeFormat?: "auto" | "12" | "24";
-  /**
-   * Whether the operator terminal surface is enabled (`gateway.terminal.enabled`).
-   * The Control UI hides the terminal entirely when false so a disabled kill
-   * switch removes the surface rather than showing a button that errors on open.
-   */
-  terminalEnabled?: boolean;
+export type ControlUiSessionPreview =
+  | {
+      status: "ok";
+      sessionKey: string;
+      title?: string;
+      derivedTitle?: string;
+      agentId: string;
+      kind?: string;
+      channel?: string;
+      updatedAt?: number;
+      lastMessagePreview?: string;
+      archived?: boolean;
+    }
+  | { status: "unavailable" };
+
+type ControlUiSessionPullRequestChecks = {
+  state: "pending" | "passing" | "failing";
+  passed: number;
+  failed: number;
+  skipped: number;
+  running: number;
+};
+
+export type ControlUiSessionPullRequestCheckStep = {
+  number: number;
+  name: string;
+  status: string;
+  conclusion?: string;
+  startedAt?: string;
+  completedAt?: string;
+};
+
+export type ControlUiSessionPullRequestCheck = {
+  id: number;
+  name: string;
+  state: "failed" | "running" | "passed" | "skipped";
+  status: string;
+  conclusion?: string;
+  startedAt?: string;
+  completedAt?: string;
+  detailsUrl?: string;
+  source: "actions" | "check";
+  steps?: ControlUiSessionPullRequestCheckStep[];
+};
+
+export type ControlUiSessionPullRequestCheckDetails = {
+  owner: string;
+  repo: string;
+  number: number;
+  headSha: string;
+  checks: ControlUiSessionPullRequestCheck[];
+  status: "ready" | "stale" | "unavailable";
+  rateLimited: boolean;
+  error?: string;
+  retryAfterMs?: number;
+};
+
+export type ControlUiSessionPullRequest = {
+  number: number;
+  author?: { login: string };
+  owner: string;
+  repo: string;
+  branch: string;
+  title: string;
+  url: string;
+  state: "open" | "draft" | "merged" | "closed";
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  checks?: ControlUiSessionPullRequestChecks;
+  checksUrl?: string;
+  headSha?: string;
+};
+
+export type ControlUiSessionBranch = {
+  owner: string;
+  repo: string;
+  branch: string;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  createUrl?: string;
+};
+
+export type ControlUiSessionTaskPullRequest = {
+  url: string;
+  owner: string;
+  repo: string;
+  number: number;
+  branch: string;
+  title?: string;
+  sourceSessionKey: string;
+  sourceAgentId: string;
+  pullRequest?: ControlUiSessionPullRequest;
+};
+
+export type ControlUiSessionPullRequests = {
+  discardPrevious?: true;
+  branchRead?: false;
+  taskPullRequests?: ControlUiSessionTaskPullRequest[];
+  taskPullRequestCount?: number;
+  pullRequestCount?: number;
+  pullRequests: ControlUiSessionPullRequest[];
+  repository?: { owner: string; repo: string };
+  branch?: ControlUiSessionBranch;
+  rateLimited: boolean;
+  status?: "ready" | "rate-limited" | "unavailable";
+};
+
+export type ControlUiSessionPullRequestSnapshot = ControlUiSessionPullRequests & {
+  status: NonNullable<ControlUiSessionPullRequests["status"]>;
+};
+
+export type ControlUiSessionPullRequestsChanged = {
+  sessions: Record<string, ControlUiSessionPullRequestSnapshot>;
 };

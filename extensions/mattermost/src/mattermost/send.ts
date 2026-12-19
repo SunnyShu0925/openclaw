@@ -1,31 +1,33 @@
-// Mattermost plugin module implements send behavior.
+import { resolveChannelMediaMaxBytes } from "openclaw/plugin-sdk/account-helpers";
+import type { ChannelOutboundContext } from "openclaw/plugin-sdk/channel-contract";
+import { createChannelPartialDeliveryError } from "openclaw/plugin-sdk/channel-inbound";
 import {
   createMessageReceiptFromOutboundResults,
+  listMessageReceiptPlatformIds,
   type MessageReceipt,
-  type MessageReceiptPartKind,
 } from "openclaw/plugin-sdk/channel-outbound";
+import { pruneMapToMaxSize } from "openclaw/plugin-sdk/collection-runtime";
 import { resolveMarkdownTableMode } from "openclaw/plugin-sdk/markdown-table-runtime";
+import { extensionForMime } from "openclaw/plugin-sdk/media-mime";
 import { requireRuntimeConfig } from "openclaw/plugin-sdk/plugin-config-runtime";
-import { isPrivateNetworkOptInEnabled } from "openclaw/plugin-sdk/ssrf-runtime";
+import { resolveTextChunksWithFallback } from "openclaw/plugin-sdk/reply-payload";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { convertMarkdownTables } from "openclaw/plugin-sdk/text-chunking";
-import { getMattermostRuntime } from "../runtime.js";
-import { resolveMattermostAccount } from "./accounts.js";
+import { getMattermostRuntime, getOptionalMattermostRuntime } from "../runtime.js";
+import { createMattermostAccountClient, resolveMattermostAccount } from "./accounts.js";
 import {
-  createMattermostClient,
   createMattermostDirectChannelWithRetry,
   createMattermostPost,
   fetchMattermostChannelByName,
   fetchMattermostMe,
   fetchMattermostUserByUsername,
   fetchMattermostUserTeams,
-  normalizeMattermostBaseUrl,
+  parseMattermostApiStatus,
   uploadMattermostFile,
   type MattermostUser,
-  type CreateDmChannelRetryOptions,
 } from "./client.js";
 import {
   buildButtonProps,
@@ -33,9 +35,12 @@ import {
   setInteractionSecret,
 } from "./interactions.js";
 import { loadOutboundMediaFromUrl, type OpenClawConfig } from "./runtime-api.js";
-import { isMattermostId, resolveMattermostOpaqueTarget } from "./target-resolution.js";
+import { parseMattermostTarget, resolveMattermostOpaqueTarget } from "./target-resolution.js";
 
-export type MattermostSendOpts = {
+type MattermostSendOpts = Pick<
+  ChannelOutboundContext,
+  "assertDirectAdapterHandoff" | "onPlatformSendDispatch" | "mediaAccess"
+> & {
   cfg: OpenClawConfig;
   botToken?: string;
   baseUrl?: string;
@@ -44,390 +49,37 @@ export type MattermostSendOpts = {
   mediaLocalRoots?: readonly string[];
   mediaReadFile?: (filePath: string) => Promise<Buffer>;
   workspaceDir?: string;
-  /** Fail the send if media cannot be loaded/uploaded instead of posting text-only. */
   requireMediaUpload?: boolean;
+  singlePost?: boolean;
   replyToId?: string;
   props?: Record<string, unknown>;
   buttons?: Array<unknown>;
   attachmentText?: string;
-  /** Retry options for DM channel creation */
-  dmRetryOptions?: CreateDmChannelRetryOptions;
-  /** Observe the bounded cache-miss DM channel resolution lifecycle. */
-  onDmChannelResolution?: (resolution: PromiseLike<unknown>) => void;
+  onDeliveryResult?: (result: MattermostSendResult) => Promise<void> | void;
 };
 
 export type MattermostSendResult = {
   messageId: string;
   channelId: string;
   receipt: MessageReceipt;
+  content: string;
 };
 
-type MattermostTarget =
-  | { kind: "channel"; id: string }
-  | { kind: "channel-name"; name: string }
-  | { kind: "user"; id?: string; username?: string };
-
+const MATTERMOST_BOT_USER_CACHE_MAX_ENTRIES = 64;
+const MATTERMOST_TARGET_CACHE_MAX_ENTRIES = 1024;
 const botUserCache = new Map<string, MattermostUser>();
 const userByNameCache = new Map<string, MattermostUser>();
 const channelByNameCache = new Map<string, string>();
 const dmChannelCache = new Map<string, string>();
 
-const getCore = () => getMattermostRuntime();
-
-function createMattermostSendReceipt(params: {
-  messageId: string;
-  channelId: string;
-  kind: MessageReceiptPartKind;
-  replyToId?: string;
-}): MessageReceipt {
-  const messageIds =
-    params.messageId.trim() && params.messageId !== "unknown" ? [params.messageId] : [];
-  return createMessageReceiptFromOutboundResults({
-    kind: params.kind,
-    ...(params.replyToId ? { replyToId: params.replyToId } : {}),
-    results: messageIds.map((messageId) => ({
-      channel: "mattermost",
-      messageId,
-      channelId: params.channelId,
-    })),
-  });
-}
-
-function resolveMattermostReceiptKind(params: {
-  fileIds?: readonly string[];
-  buttons?: readonly unknown[];
-  props?: Record<string, unknown>;
-}): MessageReceiptPartKind {
-  if (params.fileIds?.length) {
-    return "media";
-  }
-  if (params.buttons?.length || params.props) {
-    return "card";
-  }
-  return "text";
-}
-
-function recordMattermostOutboundActivity(accountId: string): void {
-  try {
-    getCore().channel.activity.record({
-      channel: "mattermost",
-      accountId,
-      direction: "outbound",
-    });
-  } catch (error) {
-    if (!(error instanceof Error) || error.message !== "Mattermost runtime not initialized") {
-      throw error;
-    }
-  }
+function cacheOutboundEntry<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  cache.delete(key);
+  cache.set(key, value);
+  pruneMapToMaxSize(cache, maxEntries);
 }
 
 function cacheKey(baseUrl: string, token: string): string {
   return `${baseUrl}::${token}`;
-}
-
-function normalizeMessage(text: string, mediaUrl?: string): string {
-  const trimmed = normalizeOptionalString(text) ?? "";
-  const media = normalizeOptionalString(mediaUrl);
-  return [trimmed, media].filter(Boolean).join("\n");
-}
-
-function isHttpUrl(value: string): boolean {
-  return /^https?:\/\//i.test(value);
-}
-export function parseMattermostTarget(raw: string): MattermostTarget {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error("Recipient is required for Mattermost sends");
-  }
-  const lower = normalizeLowercaseStringOrEmpty(trimmed);
-  if (lower.startsWith("channel:")) {
-    const id = trimmed.slice("channel:".length).trim();
-    if (!id) {
-      throw new Error("Channel id is required for Mattermost sends");
-    }
-    if (id.startsWith("#")) {
-      const name = id.slice(1).trim();
-      if (!name) {
-        throw new Error("Channel name is required for Mattermost sends");
-      }
-      return { kind: "channel-name", name };
-    }
-    if (!isMattermostId(id)) {
-      return { kind: "channel-name", name: id };
-    }
-    return { kind: "channel", id };
-  }
-  if (lower.startsWith("user:")) {
-    const id = trimmed.slice("user:".length).trim();
-    if (!id) {
-      throw new Error("User id is required for Mattermost sends");
-    }
-    return { kind: "user", id };
-  }
-  if (lower.startsWith("mattermost:")) {
-    const id = trimmed.slice("mattermost:".length).trim();
-    if (!id) {
-      throw new Error("User id is required for Mattermost sends");
-    }
-    return { kind: "user", id };
-  }
-  if (trimmed.startsWith("@")) {
-    const username = trimmed.slice(1).trim();
-    if (!username) {
-      throw new Error("Username is required for Mattermost sends");
-    }
-    return { kind: "user", username };
-  }
-  if (trimmed.startsWith("#")) {
-    const name = trimmed.slice(1).trim();
-    if (!name) {
-      throw new Error("Channel name is required for Mattermost sends");
-    }
-    return { kind: "channel-name", name };
-  }
-  if (!isMattermostId(trimmed)) {
-    return { kind: "channel-name", name: trimmed };
-  }
-  return { kind: "channel", id: trimmed };
-}
-
-async function resolveBotUser(
-  baseUrl: string,
-  token: string,
-  allowPrivateNetwork?: boolean,
-): Promise<MattermostUser> {
-  const key = cacheKey(baseUrl, token);
-  const cached = botUserCache.get(key);
-  if (cached) {
-    return cached;
-  }
-  const client = createMattermostClient({ baseUrl, botToken: token, allowPrivateNetwork });
-  const user = await fetchMattermostMe(client);
-  botUserCache.set(key, user);
-  return user;
-}
-
-async function resolveUserIdByUsername(params: {
-  baseUrl: string;
-  token: string;
-  username: string;
-  allowPrivateNetwork?: boolean;
-}): Promise<string> {
-  const { baseUrl, token, username } = params;
-  const key = `${cacheKey(baseUrl, token)}::${normalizeLowercaseStringOrEmpty(username)}`;
-  const cached = userByNameCache.get(key);
-  if (cached?.id) {
-    return cached.id;
-  }
-  const client = createMattermostClient({
-    baseUrl,
-    botToken: token,
-    allowPrivateNetwork: params.allowPrivateNetwork,
-  });
-  const user = await fetchMattermostUserByUsername(client, username);
-  userByNameCache.set(key, user);
-  return user.id;
-}
-
-async function resolveChannelIdByName(params: {
-  baseUrl: string;
-  token: string;
-  name: string;
-  allowPrivateNetwork?: boolean;
-}): Promise<string> {
-  const { baseUrl, token, name } = params;
-  const key = `${cacheKey(baseUrl, token)}::channel::${normalizeLowercaseStringOrEmpty(name)}`;
-  const cached = channelByNameCache.get(key);
-  if (cached) {
-    return cached;
-  }
-  const client = createMattermostClient({
-    baseUrl,
-    botToken: token,
-    allowPrivateNetwork: params.allowPrivateNetwork,
-  });
-  const me = await fetchMattermostMe(client);
-  const teams = await fetchMattermostUserTeams(client, me.id);
-  for (const team of teams) {
-    try {
-      const channel = await fetchMattermostChannelByName(client, team.id, name);
-      if (channel?.id) {
-        channelByNameCache.set(key, channel.id);
-        return channel.id;
-      }
-    } catch {
-      // Channel not found in this team, try next
-    }
-  }
-  throw new Error(`Mattermost channel "#${name}" not found in any team the bot belongs to`);
-}
-
-type ResolveTargetChannelIdParams = {
-  target: MattermostTarget;
-  baseUrl: string;
-  token: string;
-  allowPrivateNetwork?: boolean;
-  dmRetryOptions?: CreateDmChannelRetryOptions;
-  onDmChannelResolution?: (resolution: PromiseLike<unknown>) => void;
-  logger?: { debug?: (msg: string) => void; warn?: (msg: string) => void };
-};
-
-function mergeDmRetryOptions(
-  base?: CreateDmChannelRetryOptions,
-  override?: CreateDmChannelRetryOptions,
-): CreateDmChannelRetryOptions | undefined {
-  const merged: CreateDmChannelRetryOptions = {
-    maxRetries: override?.maxRetries ?? base?.maxRetries,
-    initialDelayMs: override?.initialDelayMs ?? base?.initialDelayMs,
-    maxDelayMs: override?.maxDelayMs ?? base?.maxDelayMs,
-    timeoutMs: override?.timeoutMs ?? base?.timeoutMs,
-    onRetry: override?.onRetry,
-  };
-
-  if (
-    merged.maxRetries === undefined &&
-    merged.initialDelayMs === undefined &&
-    merged.maxDelayMs === undefined &&
-    merged.timeoutMs === undefined &&
-    merged.onRetry === undefined
-  ) {
-    return undefined;
-  }
-
-  return merged;
-}
-
-async function resolveTargetChannelId(params: ResolveTargetChannelIdParams): Promise<string> {
-  if (params.target.kind === "channel") {
-    return params.target.id;
-  }
-  if (params.target.kind === "channel-name") {
-    return await resolveChannelIdByName({
-      baseUrl: params.baseUrl,
-      token: params.token,
-      name: params.target.name,
-      allowPrivateNetwork: params.allowPrivateNetwork,
-    });
-  }
-  const userId = params.target.id
-    ? params.target.id
-    : await resolveUserIdByUsername({
-        baseUrl: params.baseUrl,
-        token: params.token,
-        username: params.target.username ?? "",
-        allowPrivateNetwork: params.allowPrivateNetwork,
-      });
-  const dmKey = `${cacheKey(params.baseUrl, params.token)}::dm::${userId}`;
-  const cachedDm = dmChannelCache.get(dmKey);
-  if (cachedDm) {
-    return cachedDm;
-  }
-  const botUser = await resolveBotUser(params.baseUrl, params.token, params.allowPrivateNetwork);
-  const client = createMattermostClient({
-    baseUrl: params.baseUrl,
-    botToken: params.token,
-    allowPrivateNetwork: params.allowPrivateNetwork,
-  });
-
-  const resolution = createMattermostDirectChannelWithRetry(client, [botUser.id, userId], {
-    ...params.dmRetryOptions,
-    onRetry: (attempt, delayMs, error) => {
-      // Call user's onRetry if provided
-      params.dmRetryOptions?.onRetry?.(attempt, delayMs, error);
-      // Log if verbose mode is enabled
-      if (params.logger) {
-        params.logger.warn?.(
-          `DM channel creation retry ${attempt} after ${delayMs}ms: ${error.message}`,
-        );
-      }
-    },
-  });
-  params.onDmChannelResolution?.(resolution);
-  const channel = await resolution;
-  dmChannelCache.set(dmKey, channel.id);
-  return channel.id;
-}
-
-type MattermostSendContext = {
-  cfg: OpenClawConfig;
-  accountId: string;
-  token: string;
-  baseUrl: string;
-  channelId: string;
-  allowPrivateNetwork?: boolean;
-};
-
-async function resolveMattermostSendContext(
-  to: string,
-  opts: MattermostSendOpts,
-): Promise<MattermostSendContext> {
-  const core = getCore();
-  const logger = core.logging.getChildLogger({ module: "mattermost" });
-  if (!opts?.cfg) {
-    throw new Error(
-      "Mattermost send requires a resolved runtime config. Load and resolve config at the command or gateway boundary, then pass cfg through the runtime path.",
-    );
-  }
-  const cfg = requireRuntimeConfig(opts.cfg, "Mattermost send");
-  const account = resolveMattermostAccount({
-    cfg,
-    accountId: opts.accountId,
-  });
-  const token = normalizeOptionalString(opts.botToken) ?? normalizeOptionalString(account.botToken);
-  if (!token) {
-    throw new Error(
-      `Mattermost bot token missing for account "${account.accountId}" (set channels.mattermost.accounts.${account.accountId}.botToken or MATTERMOST_BOT_TOKEN for default).`,
-    );
-  }
-  const baseUrl = normalizeMattermostBaseUrl(opts.baseUrl ?? account.baseUrl);
-  if (!baseUrl) {
-    throw new Error(
-      `Mattermost baseUrl missing for account "${account.accountId}" (set channels.mattermost.accounts.${account.accountId}.baseUrl or MATTERMOST_URL for default).`,
-    );
-  }
-
-  const trimmedTo = normalizeOptionalString(to) ?? "";
-  const opaqueTarget = await resolveMattermostOpaqueTarget({
-    input: trimmedTo,
-    token,
-    baseUrl,
-  });
-  const target =
-    opaqueTarget?.kind === "user"
-      ? { kind: "user" as const, id: opaqueTarget.id }
-      : opaqueTarget?.kind === "channel"
-        ? { kind: "channel" as const, id: opaqueTarget.id }
-        : parseMattermostTarget(trimmedTo);
-  // Build retry options from account config, allowing opts to override
-  const accountRetryConfig: CreateDmChannelRetryOptions | undefined = account.config.dmChannelRetry
-    ? {
-        maxRetries: account.config.dmChannelRetry.maxRetries,
-        initialDelayMs: account.config.dmChannelRetry.initialDelayMs,
-        maxDelayMs: account.config.dmChannelRetry.maxDelayMs,
-        timeoutMs: account.config.dmChannelRetry.timeoutMs,
-      }
-    : undefined;
-  const dmRetryOptions = mergeDmRetryOptions(accountRetryConfig, opts.dmRetryOptions);
-
-  const allowPrivateNetwork = isPrivateNetworkOptInEnabled(account.config);
-  const channelId = await resolveTargetChannelId({
-    target,
-    baseUrl,
-    token,
-    allowPrivateNetwork,
-    dmRetryOptions,
-    onDmChannelResolution: opts.onDmChannelResolution,
-    logger: core.logging.shouldLogVerbose() ? logger : undefined,
-  });
-
-  return {
-    cfg,
-    accountId: account.accountId,
-    token,
-    baseUrl,
-    channelId,
-    allowPrivateNetwork,
-  };
 }
 
 export async function sendMessageMattermost(
@@ -435,22 +87,114 @@ export async function sendMessageMattermost(
   text: string,
   opts: MattermostSendOpts,
 ): Promise<MattermostSendResult> {
-  const core = getCore();
+  const core = getMattermostRuntime();
   const logger = core.logging.getChildLogger({ module: "mattermost" });
-  const { cfg, accountId, token, baseUrl, channelId, allowPrivateNetwork } =
-    await resolveMattermostSendContext(to, opts);
+  const cfg = requireRuntimeConfig(opts?.cfg, "Mattermost send");
+  const account = resolveMattermostAccount({
+    cfg,
+    accountId: opts.accountId,
+  });
 
-  const client = createMattermostClient({ baseUrl, botToken: token, allowPrivateNetwork });
+  const { client } = createMattermostAccountClient(account, opts, opts.assertDirectAdapterHandoff);
+  const dmRetryOptions = account.config.dmChannelRetry;
+
+  let channelId: string;
+  try {
+    const trimmedTo = normalizeOptionalString(to) ?? "";
+    const opaqueTarget = await resolveMattermostOpaqueTarget({
+      input: trimmedTo,
+      client,
+    });
+    const target = parseMattermostTarget(opaqueTarget?.to ?? trimmedTo);
+    const targetLogger = core.logging.shouldLogVerbose() ? logger : undefined;
+    channelId = await (async (): Promise<string> => {
+      if (target.kind === "channel") {
+        return target.id;
+      }
+      if (target.kind === "channel-name") {
+        const name = target.name;
+        const key = `${cacheKey(client.baseUrl, client.token)}::channel::${normalizeLowercaseStringOrEmpty(name)}`;
+        const cached = channelByNameCache.get(key);
+        if (cached) {
+          return cached;
+        }
+        const me = await fetchMattermostMe(client);
+        const teams = await fetchMattermostUserTeams(client, me.id);
+        for (const team of teams) {
+          try {
+            const channel = await fetchMattermostChannelByName(client, team.id, name);
+            if (channel?.id) {
+              cacheOutboundEntry(
+                channelByNameCache,
+                key,
+                channel.id,
+                MATTERMOST_TARGET_CACHE_MAX_ENTRIES,
+              );
+              return channel.id;
+            }
+          } catch (error) {
+            if (parseMattermostApiStatus(error) !== 404) {
+              throw error;
+            }
+          }
+        }
+        throw new Error(`Mattermost channel "#${name}" not found in any team the bot belongs to`);
+      }
+      let userId = target.id;
+      if (!userId) {
+        const username = target.username ?? "";
+        const key = `${cacheKey(client.baseUrl, client.token)}::${normalizeLowercaseStringOrEmpty(username)}`;
+        const cached = userByNameCache.get(key);
+        if (cached?.id) {
+          userId = cached.id;
+        } else {
+          const user = await fetchMattermostUserByUsername(client, username);
+          cacheOutboundEntry(userByNameCache, key, user, MATTERMOST_TARGET_CACHE_MAX_ENTRIES);
+          userId = user.id;
+        }
+      }
+      const dmKey = `${cacheKey(client.baseUrl, client.token)}::dm::${userId}`;
+      const cachedDm = dmChannelCache.get(dmKey);
+      if (cachedDm) {
+        return cachedDm;
+      }
+      const botKey = cacheKey(client.baseUrl, client.token);
+      let botUser = botUserCache.get(botKey);
+      if (!botUser) {
+        botUser = await fetchMattermostMe(client);
+        cacheOutboundEntry(botUserCache, botKey, botUser, MATTERMOST_BOT_USER_CACHE_MAX_ENTRIES);
+      }
+      const channel = await createMattermostDirectChannelWithRetry(client, [botUser.id, userId], {
+        ...dmRetryOptions,
+        onRetry: (attempt, delayMs, error) => {
+          targetLogger?.warn?.(
+            `DM channel creation retry ${attempt} after ${delayMs}ms: ${error.message}`,
+          );
+        },
+      });
+      cacheOutboundEntry(dmChannelCache, dmKey, channel.id, MATTERMOST_TARGET_CACHE_MAX_ENTRIES);
+      return channel.id;
+    })();
+  } catch (error) {
+    client.assertRequestCurrent?.();
+    throw error;
+  }
+
+  const accountId = account.accountId;
+  const mediaMaxBytes = resolveChannelMediaMaxBytes({
+    cfg,
+    accountId: account.accountId,
+    resolveChannelLimitMb: () => account.config.mediaMaxMb,
+  });
+  client.assertRequestCurrent?.();
+
   let props = opts.props;
-  if (!props && Array.isArray(opts.buttons) && opts.buttons.length > 0) {
-    setInteractionSecret(accountId, token);
+  if (!props && opts.buttons?.length) {
+    setInteractionSecret(accountId, client.token);
     props = buildButtonProps({
       callbackUrl: resolveInteractionCallbackUrl(accountId, {
         gateway: cfg.gateway,
-        interactions: resolveMattermostAccount({
-          cfg,
-          accountId,
-        }).config?.interactions,
+        interactions: account.config.interactions,
       }),
       accountId,
       channelId,
@@ -465,6 +209,8 @@ export async function sendMessageMattermost(
   if (mediaUrl) {
     try {
       const media = await loadOutboundMediaFromUrl(mediaUrl, {
+        maxBytes: mediaMaxBytes,
+        mediaAccess: opts.mediaAccess,
         mediaLocalRoots: opts.mediaLocalRoots,
         mediaReadFile: opts.mediaReadFile,
         workspaceDir: opts.workspaceDir,
@@ -472,13 +218,14 @@ export async function sendMessageMattermost(
       const fileInfo = await uploadMattermostFile(client, {
         channelId,
         buffer: media.buffer,
-        fileName: media.fileName ?? "upload",
-        contentType: media.contentType ?? undefined,
+        fileName: media.fileName ?? `upload${extensionForMime(media.contentType) ?? ""}`,
+        contentType: media.contentType,
       });
       fileIds = [fileInfo.id];
     } catch (err) {
+      client.assertRequestCurrent?.();
       uploadError = err instanceof Error ? err : new Error(String(err));
-      if (opts.requireMediaUpload) {
+      if (opts.requireMediaUpload || mediaMaxBytes !== undefined) {
         throw new Error(`Mattermost media upload failed: ${uploadError.message}`, {
           cause: err,
         });
@@ -488,7 +235,9 @@ export async function sendMessageMattermost(
           `mattermost send: media upload failed, falling back to URL text: ${String(err)}`,
         );
       }
-      message = normalizeMessage(message, isHttpUrl(mediaUrl) ? mediaUrl : "");
+      message = [message, /^https?:\/\//i.test(mediaUrl) ? mediaUrl : ""]
+        .filter(Boolean)
+        .join("\n");
     }
   }
 
@@ -510,29 +259,68 @@ export async function sendMessageMattermost(
     throw new Error("Mattermost message is empty");
   }
 
-  const post = await createMattermostPost(client, {
+  const messageParts =
+    message && !opts.singlePost
+      ? resolveTextChunksWithFallback(
+          message,
+          core.channel.text.chunkMarkdownTextWithMode(
+            message,
+            core.channel.text.resolveTextChunkLimit(cfg, "mattermost", accountId, {
+              fallbackLimit: account.textChunkLimit ?? 4000,
+            }),
+            core.channel.text.resolveChunkMode(cfg, "mattermost", accountId),
+          ),
+        )
+      : [message];
+  const kind = fileIds?.length ? "media" : opts.buttons?.length || props ? "card" : "text";
+  type SentPost = { messageId: string; content: string; sentAt: number };
+  const posts: SentPost[] = [];
+  const createResult = (sent: readonly SentPost[]): MattermostSendResult => ({
+    messageId: sent[0]!.messageId,
     channelId,
-    message,
-    rootId: opts.replyToId,
-    fileIds,
-    props,
+    receipt: createMessageReceiptFromOutboundResults({
+      results: sent.map(({ messageId }) => ({ channel: "mattermost", messageId, channelId })),
+      kind,
+      sentAt: sent[0]!.sentAt,
+      ...(opts.replyToId ? { replyToId: opts.replyToId } : {}),
+    }),
+    content: sent.map((post) => post.content).join("\n"),
   });
 
-  recordMattermostOutboundActivity(accountId);
-  const messageId = post.id ?? "unknown";
-
-  return {
-    messageId,
-    channelId,
-    receipt: createMattermostSendReceipt({
-      messageId,
-      channelId,
-      kind: resolveMattermostReceiptKind({
-        fileIds,
-        buttons: opts.buttons,
-        props,
-      }),
-      replyToId: opts.replyToId,
-    }),
-  };
+  client.assertRequestCurrent?.();
+  try {
+    await opts.onPlatformSendDispatch?.();
+  } catch (error) {
+    client.assertRequestCurrent?.();
+    throw error;
+  }
+  try {
+    for (const [index, part] of messageParts.entries()) {
+      const post = await createMattermostPost(client, {
+        channelId,
+        message: part,
+        rootId: opts.replyToId,
+        ...(index === 0 ? { fileIds, props } : {}),
+      });
+      posts.push({ messageId: post.id, content: post.message ?? part, sentAt: Date.now() });
+      await opts.onDeliveryResult?.(createResult(posts.slice(-1)));
+    }
+    getOptionalMattermostRuntime()?.channel.activity.record({
+      channel: "mattermost",
+      accountId,
+      direction: "outbound",
+    });
+  } catch (error: unknown) {
+    if (posts.length === 0) {
+      throw error;
+    }
+    const sent = createResult(posts);
+    throw createChannelPartialDeliveryError(error, {
+      messageIds: listMessageReceiptPlatformIds(sent.receipt),
+      receipt: sent.receipt,
+      visibleReplySent: true,
+      content: sent.content,
+    });
+  }
+  return createResult(posts);
 }

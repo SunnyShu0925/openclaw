@@ -1,5 +1,3 @@
-// Whatsapp plugin module implements accounts behavior.
-import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -17,7 +15,7 @@ import {
   resolveDefaultWhatsAppAccountId,
 } from "./account-ids.js";
 import type { WhatsAppAccountConfig } from "./account-types.js";
-import { hasWebCredsRegularFileSync, hasWebCredsSync } from "./creds-files.js";
+import { collectWhatsAppAuthDirs, hasWebCredsSync } from "./creds-files.js";
 
 export { listWhatsAppAccountIds, resolveDefaultWhatsAppAccountId } from "./account-ids.js";
 
@@ -38,14 +36,12 @@ export type ResolvedWhatsAppAccount = {
   dmPolicy?: DmPolicy;
   historyLimit?: number;
   textChunkLimit?: number;
-  chunkMode?: "length" | "newline";
+  streaming?: WhatsAppAccountConfig["streaming"];
   mediaMaxMb?: number;
-  blockStreaming?: boolean;
   ackReaction?: WhatsAppAccountConfig["ackReaction"];
   reactionLevel?: WhatsAppAccountConfig["reactionLevel"];
   groups?: WhatsAppAccountConfig["groups"];
   direct?: WhatsAppAccountConfig["direct"];
-  debounceMs?: number;
   replyToMode?: ReplyToMode;
 };
 
@@ -54,46 +50,29 @@ export const DEFAULT_WHATSAPP_MEDIA_MAX_MB = 50;
 export function listWhatsAppAuthDirs(cfg: OpenClawConfig): string[] {
   const oauthDir = resolveOAuthDir();
   const whatsappDir = path.join(oauthDir, "whatsapp");
-  const authDirs = new Set<string>([oauthDir, path.join(whatsappDir, DEFAULT_ACCOUNT_ID)]);
+  const authDirs = new Set<string>([path.join(whatsappDir, DEFAULT_ACCOUNT_ID)]);
 
   const accountIds = listConfiguredAccountIds(cfg);
   for (const accountId of accountIds) {
     authDirs.add(resolveWhatsAppAuthDir({ cfg, accountId }).authDir);
   }
 
-  try {
-    const entries = fs.readdirSync(whatsappDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      authDirs.add(path.join(whatsappDir, entry.name));
-    }
-  } catch {
-    // ignore missing dirs
-  }
-
-  return Array.from(authDirs);
+  return collectWhatsAppAuthDirs(whatsappDir, authDirs);
 }
 
 export function hasAnyWhatsAppAuth(cfg: OpenClawConfig): boolean {
   return listWhatsAppAuthDirs(cfg).some((authDir) => hasWebCredsSync(authDir));
 }
 
-function resolveDefaultAuthDir(accountId: string): string {
-  return path.join(resolveOAuthDir(), "whatsapp", normalizeAccountId(accountId));
+function resolveDefaultAuthDir(accountId: string, env?: NodeJS.ProcessEnv): string {
+  return path.join(resolveOAuthDir(env), "whatsapp", normalizeAccountId(accountId));
 }
 
-function resolveLegacyAuthDir(): string {
-  // Legacy Baileys creds lived in the same directory as OAuth tokens.
-  return resolveOAuthDir();
-}
-
-function legacyAuthExists(authDir: string): boolean {
-  return hasWebCredsRegularFileSync(authDir);
-}
-
-export function resolveWhatsAppAuthDir(params: { cfg: OpenClawConfig; accountId: string }): {
+export function resolveWhatsAppAuthDir(params: {
+  cfg: OpenClawConfig;
+  accountId: string;
+  env?: NodeJS.ProcessEnv;
+}): {
   authDir: string;
   isLegacy: boolean;
 } {
@@ -101,18 +80,10 @@ export function resolveWhatsAppAuthDir(params: { cfg: OpenClawConfig; accountId:
   const account = resolveMergedWhatsAppAccountConfig({ cfg: params.cfg, accountId });
   const configured = account?.authDir?.trim();
   if (configured) {
-    return { authDir: resolveUserPath(configured), isLegacy: false };
+    return { authDir: resolveUserPath(configured, params.env), isLegacy: false };
   }
 
-  const defaultDir = resolveDefaultAuthDir(accountId);
-  if (accountId === DEFAULT_ACCOUNT_ID) {
-    const legacyDir = resolveLegacyAuthDir();
-    if (legacyAuthExists(legacyDir) && !legacyAuthExists(defaultDir)) {
-      return { authDir: legacyDir, isLegacy: true };
-    }
-  }
-
-  return { authDir: defaultDir, isLegacy: false };
+  return { authDir: resolveDefaultAuthDir(accountId, params.env), isLegacy: false };
 }
 
 export function resolveWhatsAppAccount(params: {
@@ -134,7 +105,7 @@ export function resolveWhatsAppAccount(params: {
     name: normalizeOptionalString(merged.name),
     enabled,
     sendReadReceipts: merged.sendReadReceipts ?? true,
-    messagePrefix: merged.messagePrefix ?? params.cfg.messages?.messagePrefix,
+    messagePrefix: merged.responsePrefix,
     defaultTo: merged.defaultTo,
     authDir,
     isLegacyAuthDir: isLegacy,
@@ -146,14 +117,12 @@ export function resolveWhatsAppAccount(params: {
     mentionPatterns: merged.mentionPatterns,
     historyLimit: merged.historyLimit,
     textChunkLimit: merged.textChunkLimit,
-    chunkMode: merged.chunkMode,
+    streaming: merged.streaming,
     mediaMaxMb: merged.mediaMaxMb,
-    blockStreaming: merged.blockStreaming,
     ackReaction: merged.ackReaction,
     reactionLevel: merged.reactionLevel,
     groups: merged.groups,
     direct: merged.direct,
-    debounceMs: merged.debounceMs,
     replyToMode: merged.replyToMode,
   };
 }
@@ -162,7 +131,7 @@ export function resolveWhatsAppMediaMaxBytes(
   account: Pick<ResolvedWhatsAppAccount, "mediaMaxMb">,
 ): number {
   const mediaMaxMb =
-    typeof account.mediaMaxMb === "number" && account.mediaMaxMb > 0
+    account.mediaMaxMb !== undefined && account.mediaMaxMb > 0
       ? account.mediaMaxMb
       : DEFAULT_WHATSAPP_MEDIA_MAX_MB;
   return Math.floor(mediaMaxMb * 1024 * 1024);

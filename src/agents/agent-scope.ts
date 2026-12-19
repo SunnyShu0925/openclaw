@@ -1,51 +1,65 @@
-/** Higher-level agent scope helpers for model selection, fallbacks, skills, and workspaces. */
-import fs from "node:fs";
-import path from "node:path";
-import { resolveAgentModelFallbackValues } from "../config/model-input.js";
-import { hasSessionAutoModelFallbackProvenance } from "../config/sessions/model-override-provenance.js";
-export { hasSessionAutoModelFallbackProvenance } from "../config/sessions/model-override-provenance.js";
 import {
-  lowercasePreservingWhitespace,
-  normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
   resolvePrimaryStringValue,
 } from "@openclaw/normalization-core/string-coerce";
+import { resolveSelectedModelFallbacksOverride } from "../config/model-input.js";
+import {
+  resolveCollapsedSessionAuthPinSource,
+  resolveSessionAuthProfileOverrideSource,
+} from "../config/sessions/auth-profile-override-provenance.js";
+import { hasSessionAutoModelFallbackProvenance } from "../config/sessions/model-override-provenance.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import type { AgentDefaultsConfig } from "../config/types.agent-defaults.js";
 import type { AgentModelConfig } from "../config/types.agents-shared.js";
 import type { AgentConfig } from "../config/types.agents.js";
 import type { OpenClawConfig } from "../config/types.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
 import { isPathInside } from "../infra/path-guards.js";
+import { normalizeAgentId } from "../routing/session-key.js";
 import {
-  isSubagentSessionKey,
-  normalizeAgentId,
-  parseAgentSessionKey,
-  resolveAgentIdFromSessionKey,
-} from "../routing/session-key.js";
-import { resolveEffectiveAgentSkillFilter } from "../skills/discovery/agent-filter.js";
-import { resolveUserPath } from "../utils.js";
-import {
+  hasAgentRosterProperty,
   listAgentIds,
+  resolveMutableAgentEntry,
   resolveAgentConfig,
+  resolveAgentModelConfigForRuntime,
   resolveAgentWorkspaceDir,
-  resolveDefaultAgentId,
+  resolveSessionAgentIds,
+  withAgentRosterFactsBatch,
 } from "./agent-scope-config.js";
+import { resolveCanonicalWorkspacePath } from "./workspace-state-identity.js";
+export { hasSessionAutoModelFallbackProvenance } from "../config/sessions/model-override-provenance.js";
+export { resolveEffectiveAgentSkillFilter as resolveAgentSkillsFilter } from "../skills/discovery/agent-filter.js";
 export {
   listAgentEntries,
+  listAgentEntriesWithSource,
   listAgentIds,
+  resolveConfiguredAgentId,
+  resolveMutableAgentEntry,
+  toAgentEntriesRecord,
   resolveAgentConfig,
   resolveAgentContextLimits,
+  resolveAgentVerboseDefault,
+  resolveAgentNativeModelPrimary,
+  resolveNativeModelPrimary,
   resolveAgentDir,
   resolveDefaultAgentDir,
+  resolveAgentRunCwd,
   resolveAgentWorkspaceDir,
+  resolveAgentWorkspaceProvisioning,
+  tryResolveConfiguredAgentWorkspaceDir,
   resolveDefaultAgentId,
-  type ResolvedAgentConfig,
+  resolveAmbientOwnerAgentId,
+  resolveSoleAgentId,
+  tryResolveAmbientOwnerAgentId,
+  tryResolveLegacyCompatibilityAgentId,
+  tryResolveSoleAgentId,
+  tryResolveDefaultAgentId,
+  AgentSelectionRequiredError,
+  resolveSessionAgentId,
+  resolveSessionAgentIdStrict,
+  resolveSessionAgentIds,
+  resolveSessionAgentIdsStrict,
 } from "./agent-scope-config.js";
-
-/** Strip null bytes from paths to prevent ENOTDIR errors. */
-function stripNullBytes(s: string): string {
-  return s.split("\0").join("");
-}
 
 const AUTO_FALLBACK_PRIMARY_PROBE_INTERVAL_MS = 5 * 60 * 1000;
 const AUTO_FALLBACK_PRIMARY_PROBE_MAX_KEYS = 4096;
@@ -62,34 +76,16 @@ function autoFallbackPrimaryProbeStateKey(params: {
   ].join("\0");
 }
 
-function pruneAutoFallbackPrimaryProbeState(params: {
-  state: Map<string, number>;
-  now: number;
-  minIntervalMs: number;
-  maxKeys?: number;
-}): void {
-  const maxKeys = Math.max(1, Math.trunc(params.maxKeys ?? AUTO_FALLBACK_PRIMARY_PROBE_MAX_KEYS));
-  const staleBefore = params.now - params.minIntervalMs;
-  for (const [key, lastProbeAt] of params.state) {
-    if (!Number.isFinite(lastProbeAt) || lastProbeAt < staleBefore) {
-      params.state.delete(key);
+function pruneAutoFallbackPrimaryProbeState(state: Map<string, number>, now: number): void {
+  const staleBefore = now - AUTO_FALLBACK_PRIMARY_PROBE_INTERVAL_MS;
+  for (const [key, lastProbeAt] of state) {
+    if (lastProbeAt < staleBefore) {
+      state.delete(key);
     }
   }
-  if (params.state.size <= maxKeys) {
-    return;
-  }
-  const removeCount = params.state.size - maxKeys;
-  let removed = 0;
-  for (const key of params.state.keys()) {
-    params.state.delete(key);
-    removed += 1;
-    if (removed >= removeCount) {
-      break;
-    }
-  }
+  pruneMapToMaxSize(state, AUTO_FALLBACK_PRIMARY_PROBE_MAX_KEYS);
 }
 
-/** Primary model probe metadata used to validate auto-fallback recovery. */
 export type AutoFallbackPrimaryProbe = {
   provider: string;
   model: string;
@@ -99,11 +95,19 @@ export type AutoFallbackPrimaryProbe = {
   fallbackAuthProfileIdSource?: "auto" | "user";
 };
 
-/** Detects old auto-fallback session entries that lack primary-origin metadata. */
+type AutoFallbackSessionEntry = Pick<
+  SessionEntry,
+  | "providerOverride"
+  | "modelOverride"
+  | "modelOverrideSource"
+  | "modelOverrideFallbackOriginProvider"
+  | "modelOverrideFallbackOriginModel"
+>;
+
 export function hasLegacyAutoFallbackWithoutOrigin(
   entry:
     | Pick<
-        SessionEntry,
+        AutoFallbackSessionEntry,
         | "modelOverrideSource"
         | "modelOverrideFallbackOriginProvider"
         | "modelOverrideFallbackOriginModel"
@@ -120,25 +124,16 @@ export function hasLegacyAutoFallbackWithoutOrigin(
 
 export function resolveAutoFallbackPrimaryProbe(params: {
   entry:
-    | Pick<
-        SessionEntry,
-        | "providerOverride"
-        | "modelOverride"
-        | "modelOverrideSource"
-        | "modelOverrideFallbackOriginProvider"
-        | "modelOverrideFallbackOriginModel"
-        | "authProfileOverride"
-        | "authProfileOverrideSource"
-        | "authProfileOverrideCompactionCount"
-      >
+    | (AutoFallbackSessionEntry &
+        Pick<
+          SessionEntry,
+          "authProfileOverride" | "authProfileOverrideSource" | "authProfileOverrideCompactionCount"
+        >)
     | null
     | undefined;
   sessionKey?: string | null;
   primaryProvider: string;
-  primaryModel: string;
-  now?: number;
-  minIntervalMs?: number;
-  maxTrackedProbeKeys?: number;
+  primaryModel: string | undefined;
   probeState?: Map<string, number>;
 }): AutoFallbackPrimaryProbe | undefined {
   const entry = params.entry;
@@ -170,32 +165,20 @@ export function resolveAutoFallbackPrimaryProbe(params: {
     return undefined;
   }
 
-  const now = params.now ?? Date.now();
-  const minIntervalMs = params.minIntervalMs ?? AUTO_FALLBACK_PRIMARY_PROBE_INTERVAL_MS;
+  const now = Date.now();
   const state = params.probeState ?? autoFallbackPrimaryProbeState;
-  pruneAutoFallbackPrimaryProbeState({
-    state,
-    now,
-    minIntervalMs,
-    maxKeys: params.maxTrackedProbeKeys,
-  });
+  pruneAutoFallbackPrimaryProbeState(state, now);
   const key = autoFallbackPrimaryProbeStateKey({
     sessionKey: params.sessionKey,
     primaryProvider: originProvider,
     primaryModel: originModel,
   });
   const lastProbeAt = state.get(key);
-  if (
-    typeof lastProbeAt === "number" &&
-    Number.isFinite(lastProbeAt) &&
-    now - lastProbeAt < minIntervalMs
-  ) {
+  if (lastProbeAt !== undefined && now - lastProbeAt < AUTO_FALLBACK_PRIMARY_PROBE_INTERVAL_MS) {
     return undefined;
   }
   const fallbackAuthProfileId = normalizeOptionalString(entry.authProfileOverride);
-  const fallbackAuthProfileIdSource =
-    entry.authProfileOverrideSource ??
-    (entry.authProfileOverrideCompactionCount !== undefined ? "auto" : undefined);
+  const fallbackAuthProfileIdSource = resolveCollapsedSessionAuthPinSource(entry);
   return {
     provider: originProvider,
     model: originModel,
@@ -213,46 +196,19 @@ export function resolveAutoFallbackPrimaryProbe(params: {
 export function markAutoFallbackPrimaryProbe(params: {
   probe: AutoFallbackPrimaryProbe;
   sessionKey?: string | null;
-  now?: number;
-  minIntervalMs?: number;
-  maxTrackedProbeKeys?: number;
-  probeState?: Map<string, number>;
 }): void {
-  const now = params.now ?? Date.now();
-  const minIntervalMs = params.minIntervalMs ?? AUTO_FALLBACK_PRIMARY_PROBE_INTERVAL_MS;
-  const state = params.probeState ?? autoFallbackPrimaryProbeState;
-  pruneAutoFallbackPrimaryProbeState({
-    state,
-    now,
-    minIntervalMs,
-    maxKeys: params.maxTrackedProbeKeys,
-  });
+  const now = Date.now();
   const key = autoFallbackPrimaryProbeStateKey({
     sessionKey: params.sessionKey,
     primaryProvider: params.probe.provider,
     primaryModel: params.probe.model,
   });
-  state.set(key, now);
-  pruneAutoFallbackPrimaryProbeState({
-    state,
-    now,
-    minIntervalMs,
-    maxKeys: params.maxTrackedProbeKeys,
-  });
+  autoFallbackPrimaryProbeState.set(key, now);
+  pruneAutoFallbackPrimaryProbeState(autoFallbackPrimaryProbeState, now);
 }
 
 export function entryMatchesAutoFallbackPrimaryProbe(
-  entry:
-    | Pick<
-        SessionEntry,
-        | "providerOverride"
-        | "modelOverride"
-        | "modelOverrideSource"
-        | "modelOverrideFallbackOriginProvider"
-        | "modelOverrideFallbackOriginModel"
-      >
-    | null
-    | undefined,
+  entry: AutoFallbackSessionEntry | null | undefined,
   probe: AutoFallbackPrimaryProbe,
 ): boolean {
   if (!entry) {
@@ -271,62 +227,20 @@ export function entryMatchesAutoFallbackPrimaryProbe(
   );
 }
 
-export function clearAutoFallbackPrimaryProbeSelection(
-  entry: SessionEntry,
-  now = Date.now(),
-): void {
+export function clearAutoFallbackPrimaryProbeSelection(entry: SessionEntry): void {
   delete entry.providerOverride;
   delete entry.modelOverride;
   delete entry.modelOverrideSource;
+  delete entry.modelOverrideRouteResolution;
   delete entry.modelOverrideFallbackOriginProvider;
   delete entry.modelOverrideFallbackOriginModel;
-  if (
-    entry.authProfileOverrideSource === "auto" ||
-    (entry.authProfileOverrideSource === undefined &&
-      entry.authProfileOverrideCompactionCount !== undefined)
-  ) {
+  if (resolveSessionAuthProfileOverrideSource(entry) === "auto") {
     delete entry.authProfileOverride;
     delete entry.authProfileOverrideSource;
     delete entry.authProfileOverrideCompactionCount;
   }
-  delete entry.fallbackNoticeSelectedModel;
-  delete entry.fallbackNoticeActiveModel;
-  delete entry.fallbackNoticeReason;
-  entry.updatedAt = now;
-}
-
-export { resolveAgentIdFromSessionKey };
-
-export function resolveSessionAgentIds(params: {
-  sessionKey?: string;
-  config?: OpenClawConfig;
-  agentId?: string;
-  fallbackAgentId?: string;
-}): {
-  defaultAgentId: string;
-  sessionAgentId: string;
-} {
-  const defaultAgentId = resolveDefaultAgentId(params.config ?? {});
-  const explicitAgentIdRaw = normalizeLowercaseStringOrEmpty(params.agentId);
-  const explicitAgentId = explicitAgentIdRaw ? normalizeAgentId(explicitAgentIdRaw) : null;
-  const fallbackAgentIdRaw = normalizeLowercaseStringOrEmpty(params.fallbackAgentId);
-  const fallbackAgentId = fallbackAgentIdRaw ? normalizeAgentId(fallbackAgentIdRaw) : null;
-  const sessionKey = params.sessionKey?.trim();
-  const normalizedSessionKey = sessionKey ? normalizeLowercaseStringOrEmpty(sessionKey) : undefined;
-  const parsed = normalizedSessionKey ? parseAgentSessionKey(normalizedSessionKey) : null;
-  const sessionAgentId =
-    explicitAgentId ??
-    (parsed?.agentId ? normalizeAgentId(parsed.agentId) : (fallbackAgentId ?? defaultAgentId));
-  return { defaultAgentId, sessionAgentId };
-}
-
-export function resolveSessionAgentId(params: {
-  sessionKey?: string;
-  config?: OpenClawConfig;
-  agentId?: string;
-  fallbackAgentId?: string;
-}): string {
-  return resolveSessionAgentIds(params).sessionAgentId;
+  delete entry.fallbackNotice;
+  entry.updatedAt = Date.now();
 }
 
 export function resolveAgentExecutionContract(
@@ -342,11 +256,10 @@ export function resolveAgentExecutionContract(
   return agentContract ?? defaultContract;
 }
 
-export function resolveAgentSkillsFilter(
-  cfg: OpenClawConfig,
-  agentId: string,
-): string[] | undefined {
-  return resolveEffectiveAgentSkillFilter(cfg, agentId);
+export function isAgentToolRepeatGuardEnabled(cfg: OpenClawConfig | undefined, agentId?: string) {
+  const agentSetting =
+    cfg && agentId ? resolveAgentConfig(cfg, agentId)?.tools?.loopDetection?.enabled : undefined;
+  return (agentSetting ?? cfg?.tools?.loopDetection?.enabled) !== false;
 }
 
 export function resolveAgentExplicitModelPrimary(
@@ -367,11 +280,6 @@ export function resolveAgentEffectiveModelPrimary(
   );
 }
 
-function findMutableAgentEntry(cfg: OpenClawConfig, agentId: string): AgentConfig | undefined {
-  const id = normalizeAgentId(agentId);
-  return cfg.agents?.list?.find((entry) => normalizeAgentId(entry?.id) === id);
-}
-
 function updateAgentModelPrimary(
   existing: AgentModelConfig | undefined,
   primary: string,
@@ -388,13 +296,23 @@ export function setAgentEffectiveModelPrimary(
   cfg: OpenClawConfig,
   agentId: string,
   primary: string,
+  options: { target?: AgentModelPrimaryWriteTarget; forceAgent?: boolean } = {},
 ): AgentModelPrimaryWriteTarget {
   const id = normalizeAgentId(agentId);
-  if (resolveAgentExplicitModelPrimary(cfg, id)) {
-    const entry = findMutableAgentEntry(cfg, id);
+  const target = options.target ?? (options.forceAgent ? "agent" : undefined);
+  if (target !== "defaults" && (target === "agent" || resolveAgentExplicitModelPrimary(cfg, id))) {
+    const entry = resolveMutableAgentEntry(cfg, id);
     if (entry) {
       entry.model = updateAgentModelPrimary(entry.model, primary);
       return "agent";
+    }
+    if (target === "agent") {
+      if (!hasAgentRosterProperty(cfg) && listAgentIds(cfg).includes(id)) {
+        cfg.agents ??= {};
+        cfg.agents.entries = { [id]: { model: updateAgentModelPrimary(undefined, primary) } };
+        return "agent";
+      }
+      throw new Error(`Could not resolve configured agent "${id}".`);
     }
   }
   cfg.agents ??= {};
@@ -403,32 +321,13 @@ export function setAgentEffectiveModelPrimary(
   return "defaults";
 }
 
-/** @deprecated Prefer explicit/effective helpers at new call sites. */
-export function resolveAgentModelPrimary(cfg: OpenClawConfig, agentId: string): string | undefined {
-  return resolveAgentExplicitModelPrimary(cfg, agentId);
-}
-
 export function resolveAgentModelFallbacksOverride(
   cfg: OpenClawConfig,
   agentId: string,
 ): string[] | undefined {
-  return resolveSelectedModelFallbacksOverride(resolveAgentConfig(cfg, agentId)?.model);
-}
-
-function resolveSelectedModelFallbacksOverride(
-  raw: AgentModelConfig | undefined,
-): string[] | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  if (typeof raw === "string") {
-    return resolvePrimaryStringValue(raw) ? [] : undefined;
-  }
-  // Important: treat an explicitly provided empty array as an override to disable global fallbacks.
-  if (!Object.hasOwn(raw, "fallbacks")) {
-    return Object.hasOwn(raw, "primary") && resolvePrimaryStringValue(raw) ? [] : undefined;
-  }
-  return Array.isArray(raw.fallbacks) ? raw.fallbacks : undefined;
+  return resolveSelectedModelFallbacksOverride(
+    resolveAgentModelConfigForRuntime(resolveAgentConfig(cfg, agentId)),
+  );
 }
 
 function resolveFirstModelFallbacksOverride(
@@ -443,7 +342,7 @@ function resolveFirstModelFallbacksOverride(
   return undefined;
 }
 
-export type SubagentModelConfigSelectionSource = "subagent" | "agent" | "default-subagent";
+type SubagentModelConfigSelectionSource = "subagent" | "agent" | "default-subagent";
 
 export type SubagentModelConfigSelectionResult = {
   raw: AgentModelConfig;
@@ -453,34 +352,23 @@ export type SubagentModelConfigSelectionResult = {
 export function resolveSubagentModelConfigSelectionResult(params: {
   cfg: OpenClawConfig;
   agentId?: string;
-  agentConfigOverride?: Pick<AgentConfig, "model" | "subagents">;
+  agentConfigOverride?: Pick<AgentConfig, "model" | "subagents" | "runtime">;
 }): SubagentModelConfigSelectionResult | undefined {
   const agentConfig =
     params.agentConfigOverride ??
     (params.agentId ? resolveAgentConfig(params.cfg, params.agentId) : undefined);
-  const candidates: SubagentModelConfigSelectionResult[] = [
-    ...(agentConfig?.subagents?.model
-      ? [{ raw: agentConfig.subagents.model, source: "subagent" as const }]
-      : []),
-    ...(agentConfig?.model ? [{ raw: agentConfig.model, source: "agent" as const }] : []),
-    ...(params.cfg.agents?.defaults?.subagents?.model
-      ? [
-          {
-            raw: params.cfg.agents.defaults.subagents.model,
-            source: "default-subagent" as const,
-          },
-        ]
-      : []),
-  ];
-  return candidates.find((candidate) => resolvePrimaryStringValue(candidate.raw));
-}
-
-export function resolveSubagentModelConfigSelection(params: {
-  cfg: OpenClawConfig;
-  agentId?: string;
-  agentConfigOverride?: Pick<AgentConfig, "model" | "subagents">;
-}): AgentModelConfig | undefined {
-  return resolveSubagentModelConfigSelectionResult(params)?.raw;
+  const agentModel = resolveAgentModelConfigForRuntime(agentConfig);
+  const candidates = [
+    [agentConfig?.subagents?.model, "subagent"],
+    [params.cfg.agents?.defaults?.subagents?.model, "default-subagent"],
+    [agentModel, "agent"],
+  ] as const;
+  for (const [raw, source] of candidates) {
+    if (raw && resolvePrimaryStringValue(raw)) {
+      return { raw, source };
+    }
+  }
+  return undefined;
 }
 
 export function resolveSubagentModelFallbacksOverride(
@@ -493,16 +381,13 @@ export function resolveSubagentModelFallbacksOverride(
     return subagentFallbacks;
   }
   const selection = resolveSubagentModelConfigSelectionResult({ cfg, agentId });
-  if (selection?.source === "agent") {
-    return resolveSelectedModelFallbacksOverride(agentConfig?.model);
-  }
-  if (selection?.source === "default-subagent") {
-    return resolveSelectedModelFallbacksOverride(cfg.agents?.defaults?.subagents?.model);
+  if (selection?.source === "agent" || selection?.source === "default-subagent") {
+    return resolveSelectedModelFallbacksOverride(selection.raw);
   }
   return undefined;
 }
 
-function resolveSubagentSpawnModelFallbacksOverride(
+export function resolveSubagentSpawnModelFallbacksOverride(
   cfg: OpenClawConfig,
   agentId: string,
 ): string[] | undefined {
@@ -510,19 +395,8 @@ function resolveSubagentSpawnModelFallbacksOverride(
   return resolveFirstModelFallbacksOverride([
     agentConfig?.subagents?.model,
     cfg.agents?.defaults?.subagents?.model,
-    agentConfig?.model,
+    resolveAgentModelConfigForRuntime(agentConfig),
   ]);
-}
-
-export function resolveFallbackAgentId(params: {
-  agentId?: string | null;
-  sessionKey?: string | null;
-}): string {
-  const explicitAgentId = normalizeOptionalString(params.agentId) ?? "";
-  if (explicitAgentId) {
-    return normalizeAgentId(explicitAgentId);
-  }
-  return resolveAgentIdFromSessionKey(params.sessionKey);
 }
 
 export function resolveRunModelFallbacksOverride(params: {
@@ -533,97 +407,37 @@ export function resolveRunModelFallbacksOverride(params: {
   if (!params.cfg) {
     return undefined;
   }
-  return resolveAgentModelFallbacksOverride(
-    params.cfg,
-    resolveFallbackAgentId({ agentId: params.agentId, sessionKey: params.sessionKey }),
-  );
-}
-
-export function hasConfiguredModelFallbacks(params: {
-  cfg: OpenClawConfig | undefined;
-  agentId?: string | null;
-  sessionKey?: string | null;
-}): boolean {
-  const fallbacksOverride = resolveRunModelFallbacksOverride(params);
-  const defaultFallbacks = resolveAgentModelFallbackValues(params.cfg?.agents?.defaults?.model);
-  return (fallbacksOverride ?? defaultFallbacks).length > 0;
-}
-
-export function resolveEffectiveModelFallbacks(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  sessionKey?: string | null;
-  hasSessionModelOverride: boolean;
-  modelOverrideSource?: "auto" | "user";
-  hasAutoFallbackProvenance?: boolean;
-}): string[] | undefined {
-  const agentFallbacksOverride = resolveAgentModelFallbacksOverride(params.cfg, params.agentId);
-  if (!params.hasSessionModelOverride) {
-    return agentFallbacksOverride;
-  }
-  const canUseConfiguredFallbacks =
-    params.modelOverrideSource === "auto" ||
-    (params.modelOverrideSource === undefined && params.hasAutoFallbackProvenance === true);
-  if (!canUseConfiguredFallbacks) {
-    return [];
-  }
-  const subagentFallbacksOverride = isSubagentSessionKey(params.sessionKey)
-    ? resolveSubagentSpawnModelFallbacksOverride(params.cfg, params.agentId)
-    : undefined;
-  if (subagentFallbacksOverride !== undefined) {
-    return subagentFallbacksOverride;
-  }
-  const defaultFallbacks = resolveAgentModelFallbackValues(params.cfg.agents?.defaults?.model);
-  return agentFallbacksOverride ?? defaultFallbacks;
-}
-
-function normalizePathForComparison(input: string): string {
-  const resolved = path.resolve(stripNullBytes(resolveUserPath(input)));
-  let normalized = resolved;
-  // Prefer realpath when available to normalize aliases/symlinks (for example /tmp -> /private/tmp)
-  // and canonical path case without forcing case-folding on case-sensitive macOS volumes.
-  try {
-    normalized = fs.realpathSync.native(resolved);
-  } catch {
-    // Keep lexical path for non-existent directories.
-  }
-  if (process.platform === "win32") {
-    return lowercasePreservingWhitespace(normalized);
-  }
-  return normalized;
-}
-
-export function resolveAgentIdsByWorkspacePath(
-  cfg: OpenClawConfig,
-  workspacePath: string,
-): string[] {
-  const normalizedWorkspacePath = normalizePathForComparison(workspacePath);
-  const ids = listAgentIds(cfg);
-  const matches: Array<{ id: string; workspaceDir: string; order: number }> = [];
-
-  for (let index = 0; index < ids.length; index += 1) {
-    const id = ids[index];
-    const workspaceDir = normalizePathForComparison(resolveAgentWorkspaceDir(cfg, id));
-    if (!isPathInside(workspaceDir, normalizedWorkspacePath)) {
-      continue;
-    }
-    matches.push({ id, workspaceDir, order: index });
-  }
-
-  matches.sort((left, right) => {
-    const workspaceLengthDelta = right.workspaceDir.length - left.workspaceDir.length;
-    if (workspaceLengthDelta !== 0) {
-      return workspaceLengthDelta;
-    }
-    return left.order - right.order;
-  });
-
-  return matches.map((entry) => entry.id);
+  const explicitAgentId = normalizeOptionalString(params.agentId);
+  const agentId = explicitAgentId
+    ? normalizeAgentId(explicitAgentId)
+    : listAgentIds(params.cfg).length > 0
+      ? resolveSessionAgentIds({
+          config: params.cfg,
+          sessionKey: params.sessionKey ?? undefined,
+        }).sessionAgentId
+      : undefined;
+  return agentId ? resolveAgentModelFallbacksOverride(params.cfg, agentId) : undefined;
 }
 
 export function resolveAgentIdByWorkspacePath(
   cfg: OpenClawConfig,
   workspacePath: string,
 ): string | undefined {
-  return resolveAgentIdsByWorkspacePath(cfg, workspacePath)[0];
+  const normalizedWorkspacePath = resolveCanonicalWorkspacePath(workspacePath.replaceAll("\0", ""));
+  return withAgentRosterFactsBatch(cfg, () => {
+    let matchedAgentId: string | undefined;
+    let matchedWorkspaceLength = -1;
+
+    for (const id of listAgentIds(cfg)) {
+      const workspaceDir = resolveCanonicalWorkspacePath(resolveAgentWorkspaceDir(cfg, id));
+      if (!isPathInside(workspaceDir, normalizedWorkspacePath)) {
+        continue;
+      }
+      if (workspaceDir.length > matchedWorkspaceLength) {
+        matchedAgentId = id;
+        matchedWorkspaceLength = workspaceDir.length;
+      }
+    }
+    return matchedAgentId;
+  });
 }

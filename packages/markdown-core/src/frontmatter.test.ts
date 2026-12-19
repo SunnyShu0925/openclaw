@@ -1,135 +1,128 @@
-// Markdown Core tests cover frontmatter behavior.
-import JSON5 from "json5";
-import { describe, expect, it } from "vitest";
-import { parseFrontmatterBlock } from "./frontmatter.js";
+import { expect, it } from "vitest";
+import {
+  parseFrontmatterBlock,
+  parseFrontmatterBlockResult,
+  stripFrontmatterBlock,
+} from "./frontmatter.js";
 
-describe("parseFrontmatterBlock", () => {
-  it("parses YAML block scalars", () => {
-    const content = `---
-name: yaml-hook
-description: |
-  line one
-  line two
----
-`;
-    const result = parseFrontmatterBlock(content);
-    expect(result.name).toBe("yaml-hook");
-    expect(result.description).toBe("line one\nline two");
-  });
+const block = (body: string) => `---\n${body}\n---\n`;
+const parse = (body: string) => parseFrontmatterBlock(block(body));
+const parseResult = (body: string) => parseFrontmatterBlockResult(block(body));
+const task = "signals: user announcing a conversion task";
+const colonText = "Use anime style IMPORTANT: Must be kawaii";
 
-  it("handles JSON5-style multi-line metadata", () => {
-    const content = `---
-name: session-memory
-metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "disk",
-        "events": ["command:new"],
-      },
+it.each<[string, Record<string, string>]>([
+  [
+    'metadata:\n  {\n    "openclaw":\n      {\n        "emoji": "disk",\n        "events": ["command:new"],\n      },\n  }',
+    { metadata: '{"openclaw":{"emoji":"disk","events":["command:new"]}}' },
+  ],
+  [
+    "  metadata: {openclaw: {emoji: lobster}} # display metadata",
+    { metadata: '{"openclaw":{"emoji":"lobster"}}' },
+  ],
+  [
+    "metadata: {openclaw: {emoji: lobster}} # display metadata",
+    { metadata: '{"openclaw":{"emoji":"lobster"}}' },
+  ],
+  ["metadata: {openclaw:{emoji:'lobster'}}", { metadata: "{openclaw:{emoji:'lobster'}}" }],
+  ["metadata: {a: 1,\n  b: 2}", { metadata: '{"a":1,"b":2}' }],
+  [
+    "enabled: true\nretries: 3\ntags:\n  - alpha\n  - beta\nmetadata:\n  openclaw:\n    events:\n      - command:new",
+    {
+      enabled: "true",
+      retries: "3",
+      tags: '["alpha","beta"]',
+      metadata: '{"openclaw":{"events":["command:new"]}}',
+    },
+  ],
+  ["description: " + colonText, { description: colonText }],
+  [
+    "read_when: " + task + "\nsummary: handles formats: pdf and docx",
+    { read_when: task, summary: "handles formats: pdf and docx" },
+  ],
+  [
+    'description: "line\\n: detail" # note\nread_when: ' +
+      task +
+      "\nmetadata:\n  openclaw:\n    emoji: beaker",
+    { description: "line\n: detail", read_when: task, metadata: '{"openclaw":{"emoji":"beaker"}}' },
+  ],
+  ["description: text # note\nread_when: " + task, { description: "text", read_when: task }],
+  ['"description": ' + task, { description: task }],
+  ["'read_when': " + task, { read_when: task }],
+  ["description: | # note\n  line one\n  line two", { description: "line one\nline two" }],
+  [
+    "description: # Add a description here\nsummary: #1 pick for audits\ncolor: #ff8800",
+    { summary: "#1 pick for audits", color: "#ff8800" },
+  ],
+  ["description: |-\n  {json-like text}", { description: "{json-like text}" }],
+])("parses frontmatter: %s", (body, frontmatter) => {
+  expect(parseResult(body)).toEqual({ frontmatter, issues: [] });
+});
+
+it.each(["", " # display metadata", " #"])("preserves inline JSON before %j", (comment) => {
+  expect(parse('metadata: {"openclaw": {"events": ["test#tag"]}}' + comment).metadata).toBe(
+    '{"openclaw": {"events": ["test#tag"]}}',
+  );
+});
+
+it.each([
+  ["read_when: " + task + "\nmetadata: owner: value", "BLOCK_AS_IMPLICIT_KEY"],
+  ["name: [broken\ndescription: Broken skill", "BAD_INDENT"],
+  ["name: first\ndescription: Working skill\nname: second", "DUPLICATE_KEY"],
+  ["name: sample-skill\nmetadata: *missing", "YAML_EXCEPTION"],
+  ['name: sample-skill\ndescription: Working skill\n"metadata": *missing', "YAML_EXCEPTION"],
+])("retains parser error: %s", (body, code) => {
+  const result = parseResult(body);
+  expect(result.issues[0]).toMatchObject({ code });
+  if (code === "BAD_INDENT") {
+    expect(result.frontmatter.name).toBe("[broken");
   }
----
-`;
-    const result = parseFrontmatterBlock(content);
-    expect(result.metadata).toBe('{"openclaw":{"emoji":"disk","events":["command:new"]}}');
+});
 
-    const parsed = JSON5.parse(result.metadata);
-    expect(parsed.openclaw?.emoji).toBe("disk");
+it.each(["*legacy", colonText])("recovery of %s does not mask structured aliases", (text) => {
+  expect(parseResult("description: " + text + "\nmetadata: *missing").issues).toEqual([
+    expect.objectContaining({ code: "YAML_EXCEPTION" }),
+  ]);
+});
+
+it("reports an unterminated frontmatter block", () => {
+  expect(parseFrontmatterBlockResult("---\nname: broken\n")).toEqual({
+    frontmatter: {},
+    issues: [expect.objectContaining({ code: "UNTERMINATED_FRONTMATTER" })],
   });
+});
 
-  it("preserves inline JSON values", () => {
-    const content = `---
-name: inline-json
-metadata: {"openclaw": {"events": ["test"]}}
----
-`;
-    const result = parseFrontmatterBlock(content);
-    expect(result.metadata).toBe('{"openclaw": {"events": ["test"]}}');
-  });
+it.each([
+  "# No frontmatter",
+  "---not\nname: nope\n---\nBody text",
+  "----\nname: nope\n---\nBody text",
+  "--- name\nname: nope\n---\nBody text",
+  "---\nname: nope\n---not\nBody text",
+  "---\nname: nope\n---\u2028Body text\nBody text",
+  "---not\nname: nope\n---not\nBody text",
+])("preserves content without valid delimiters: %j", (content) => {
+  expect(parseFrontmatterBlock(content)).toStrictEqual({});
+  expect(stripFrontmatterBlock(content)).toBe(content);
+});
 
-  it("stringifies YAML objects and arrays", () => {
-    const content = `---
-name: yaml-objects
-enabled: true
-retries: 3
-tags:
-  - alpha
-  - beta
-metadata:
-  openclaw:
-    events:
-      - command:new
----
-`;
-    const result = parseFrontmatterBlock(content);
-    expect(result.enabled).toBe("true");
-    expect(result.retries).toBe("3");
-    expect(JSON.parse(result.tags ?? "[]")).toEqual(["alpha", "beta"]);
-    const parsed = JSON5.parse(result.metadata ?? "");
-    expect(parsed.openclaw?.events).toEqual(["command:new"]);
-  });
+it("accepts delimiter lines with trailing whitespace", () => {
+  const content = "---   \nname: sample\n---\t\nBody text";
+  expect(parseFrontmatterBlock(content)).toStrictEqual({ name: "sample" });
+  expect(stripFrontmatterBlock(content)).toBe("Body text");
+});
 
-  it("preserves inline description values containing colons", () => {
-    const content = `---
-name: sample-skill
-description: Use anime style IMPORTANT: Must be kawaii
----`;
-    const result = parseFrontmatterBlock(content);
-    expect(result.description).toBe("Use anime style IMPORTANT: Must be kawaii");
-  });
+it("preserves prototype-named keys when YAML value is null", () => {
+  const keys = ["toString", "constructor", "valueOf", "hasOwnProperty"];
+  const result = parse("title: Hello\n" + keys.map((key) => key + ": null").join("\n"));
+  for (const key of keys) {
+    expect(Object.hasOwn(result, key)).toBe(true);
+    expect(result[key]).toBe("null");
+  }
+  expect(result.title).toBe("Hello");
+});
 
-  it("does not replace YAML block scalars with block indicators", () => {
-    const content = `---
-name: sample-skill
-description: |-
-  {json-like text}
----`;
-    const result = parseFrontmatterBlock(content);
-    expect(result.description).toBe("{json-like text}");
-  });
-
-  it("keeps nested YAML mappings as structured JSON", () => {
-    const content = `---
-name: sample-skill
-metadata:
-  openclaw: true
----`;
-    const result = parseFrontmatterBlock(content);
-    expect(result.metadata).toBe('{"openclaw":true}');
-  });
-
-  it("returns empty when frontmatter is missing", () => {
-    const content = "# No frontmatter";
-    expect(parseFrontmatterBlock(content)).toStrictEqual({});
-  });
-
-  it("preserves prototype-named keys when YAML value is null", () => {
-    const content = `---
-title: Hello
-toString: null
-constructor: null
-valueOf: null
-hasOwnProperty: null
----
-Body text`;
-    const result = parseFrontmatterBlock(content);
-    expect(Object.hasOwn(result, "toString")).toBe(true);
-    expect(result["toString"]).toBe("null");
-    expect(Object.hasOwn(result, "constructor")).toBe(true);
-    expect(result["constructor"]).toBe("null");
-    expect(Object.hasOwn(result, "valueOf")).toBe(true);
-    expect(result["valueOf"]).toBe("null");
-    expect(Object.hasOwn(result, "hasOwnProperty")).toBe(true);
-    expect(result["hasOwnProperty"]).toBe("null");
-    // normal key unaffected
-    expect(result.title).toBe("Hello");
-  });
-
-  it("parses frontmatter after a leading UTF-8 BOM", () => {
-    const content = "\uFEFF---\nname: windows-skill\ndescription: Written by PowerShell\n---\n";
-    const result = parseFrontmatterBlock(content);
-
-    expect(result.name).toBe("windows-skill");
-    expect(result.description).toBe("Written by PowerShell");
+it("parses frontmatter after a leading UTF-8 BOM", () => {
+  expect(parseFrontmatterBlock("\uFEFF" + block("name: windows-skill"))).toEqual({
+    name: "windows-skill",
   });
 });

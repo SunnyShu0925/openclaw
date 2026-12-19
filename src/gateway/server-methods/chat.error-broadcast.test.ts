@@ -1,137 +1,222 @@
-// Chat error broadcast tests ensure chat.send failures still respond and emit
-// error-state broadcasts for connected UI clients.
-import { describe, expect, it, vi } from "vitest";
-import { chatHandlers } from "./chat.js";
-import type { GatewayRequestContext } from "./types.js";
+import { expectDefined } from "@openclaw/normalization-core";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import { loadOrCreateProcessDeviceIdentityAsync } from "../../infra/device-identity-async.js";
+import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+import { createDirectChatContext } from "../server-chat.agent-events.test-helpers.js";
+import { gatewayConnect } from "../server/client-fixtures.test-support.js";
+import { recordClientPresenceActivity } from "../server/client-presence.js";
+import { GatewayClientRegistry } from "../server/client-registry.js";
+import type { GatewayWsClient } from "../server/ws-types.js";
+import { handleDirectExternalChatSend } from "./chat-send-external-entry.js";
+import { handleChatSend } from "./chat-send-handler.js";
+import type { GatewayClient, GatewayRequestContext } from "./types.js";
+
+vi.mock("./chat-send-agent-dispatch.js", () => ({
+  startChatDispatch: () => {
+    throw new Error("dispatch failed after admission ACK");
+  },
+}));
 
 function createMockContext() {
   const broadcast = vi.fn();
   const nodeSendToSession = vi.fn();
-  const chatAbortControllers = new Map();
-  const chatAbortedRuns = new Map();
-  const agentRunSeq = new Map<string, number>();
-  const dedupe = new Map();
 
   return {
+    ...createDirectChatContext(),
     broadcast,
     nodeSendToSession,
-    chatAbortControllers,
-    chatAbortedRuns,
-    agentRunSeq,
-    dedupe,
-    getRuntimeConfig: () => ({ agents: { list: [{ id: "main", default: true }] } }),
+    getRuntimeConfig: () => ({ agents: { entries: { main: {} } } }),
     logGateway: { warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
     addChatRun: vi.fn(),
     removeChatRun: vi.fn(),
+    recordClientActivity: vi.fn<(client: GatewayClient | null) => void>(),
   };
 }
 
+function sendExternal(
+  ctx: ReturnType<typeof createMockContext>,
+  params: Parameters<typeof handleDirectExternalChatSend>[0]["params"],
+) {
+  const respond = vi.fn();
+  return handleDirectExternalChatSend({
+    params,
+    respond: respond as never,
+    context: ctx as unknown as GatewayRequestContext,
+    req: {} as never,
+    client: null as never,
+    isWebchatConnect: () => false,
+  }).then(() => respond);
+}
+
 describe("chat.send error broadcast", () => {
-  it("should broadcast error when addChatRun throws", async () => {
-    const ctx = createMockContext();
-    const respond = vi.fn();
-
-    // Make addChatRun throw synchronously (inside the try block at line 2470)
-    ctx.addChatRun.mockImplementation(() => {
-      throw Object.assign(new Error("LLM timeout"), { code: "TIMEOUT" });
-    });
-
-    await chatHandlers["chat.send"]({
-      params: {
+  it("rejects a claimed leaf for a session that has not materialized", async () => {
+    await withOpenClawTestState({ scenario: "minimal" }, async () => {
+      await loadOrCreateProcessDeviceIdentityAsync();
+      const ctx = createMockContext();
+      const respond = await sendExternal(ctx, {
         sessionKey: "main",
         message: "hello",
-        idempotencyKey: "test-run-1",
-      },
-      respond: respond as never,
-      context: ctx as unknown as GatewayRequestContext,
-      req: {} as never,
-      client: null as never,
-      isWebchatConnect: () => false,
+        expectedLeafEntryId: "stale-leaf",
+        idempotencyKey: "test-fresh-stale-leaf",
+      });
+
+      expect(respond).toHaveBeenCalledWith(
+        false,
+        undefined,
+        expect.objectContaining({
+          code: "INVALID_REQUEST",
+          details: { reason: "active-leaf-changed" },
+        }),
+      );
+      expect(ctx.addChatRun).not.toHaveBeenCalled();
+      expect(ctx.broadcast).not.toHaveBeenCalled();
+      expect(ctx.recordClientActivity).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([false, true])(
+    "records new admission activity only if the socket remains live (closed=%s)",
+    async (closedDuringAdmission) => {
+      await withOpenClawTestState({ scenario: "minimal" }, async () => {
+        await loadOrCreateProcessDeviceIdentityAsync();
+        const ctx = createMockContext();
+        const client: GatewayWsClient = {
+          connId: "activity-send",
+          presenceKey: "activity-send",
+          usesSharedGatewayAuth: false,
+          socket: { readyState: 1 } as GatewayWsClient["socket"],
+          connect: gatewayConnect(["operator.admin"], { id: "openclaw-tui", mode: "cli" }),
+          authenticatedUserId: "send@activity.test",
+          personPresence: { onlineSince: Date.now() - 1_000 },
+        };
+        const clients = new GatewayClientRegistry([client]);
+        ctx.recordClientActivity.mockImplementation((requestClient) => {
+          recordClientPresenceActivity(clients, requestClient);
+        });
+        const entered = createDeferred();
+        const release = createDeferred();
+        onTestFinished(() => release.resolve());
+        const respond = vi.fn();
+        const options = {
+          params: {
+            sessionKey: "main",
+            message: "accepted activity",
+            idempotencyKey: "activity-send",
+          },
+          client,
+          context: ctx as unknown as GatewayRequestContext,
+          req: { type: "req" as const, id: "activity-send", method: "chat.send" },
+          isWebchatConnect: () => false,
+          respond,
+        };
+        const sending = handleChatSend(options, async () => {
+          entered.resolve();
+          await release.promise;
+          return true;
+        });
+        await Promise.race([
+          entered.promise,
+          sending.then(() => {
+            throw new Error("send finished before reaching admission");
+          }),
+        ]);
+        expect(client.personPresence?.lastActivityAt).toBeUndefined();
+        const duplicateResponse = vi.fn();
+        await handleChatSend({ ...options, respond: duplicateResponse });
+        expect(duplicateResponse).toHaveBeenCalledWith(
+          false,
+          undefined,
+          expect.objectContaining({ code: "UNAVAILABLE", retryable: true }),
+          { sessionKey: "agent:main:main" },
+        );
+        expect(ctx.recordClientActivity).not.toHaveBeenCalled();
+        if (closedDuringAdmission) {
+          clients.delete(client);
+        }
+        const admittedAt = Date.now() + 1_000;
+        const clock = vi.spyOn(Date, "now").mockReturnValue(admittedAt);
+        onTestFinished(() => clock.mockRestore());
+        release.resolve();
+        await sending;
+        expect(respond).toHaveBeenCalledWith(
+          true,
+          expect.objectContaining({ runId: "activity-send", status: "started" }),
+          undefined,
+          { runId: "activity-send" },
+        );
+        expect(client.personPresence?.lastActivityAt).toBe(
+          closedDuringAdmission ? undefined : admittedAt,
+        );
+        const cachedResponse = vi.fn();
+        await handleChatSend({
+          ...options,
+          params: { ...options.params, expectedSessionRoutingContract: "global|main|main" },
+          respond: cachedResponse,
+        });
+        expect(cachedResponse.mock.calls[0]?.[3]).toMatchObject({ cached: true });
+        expect(ctx.recordClientActivity).toHaveBeenCalledExactlyOnceWith(client);
+      });
+    },
+  );
+
+  it("rejects a stale routing contract before a stop side effect", async () => {
+    const ctx = createMockContext();
+    const respond = await sendExternal(ctx, {
+      sessionKey: "main",
+      message: "/stop",
+      expectedSessionRoutingContract: "global|main|main",
+      idempotencyKey: "test-stale-stop-routing",
     });
 
-    // Verify respond was called with error
     expect(respond).toHaveBeenCalledWith(
       false,
-      expect.objectContaining({ runId: "test-run-1", status: "error" }),
-      expect.any(Object),
-      expect.any(Object),
+      undefined,
+      expect.objectContaining({ details: { reason: "session-routing-changed" } }),
     );
-
-    // Verify broadcastChatError was called (via context.broadcast)
-    expect(ctx.broadcast).toHaveBeenCalledWith(
-      "chat",
-      expect.objectContaining({
-        runId: "test-run-1",
-        state: "error",
-        errorMessage: expect.stringContaining("LLM timeout"),
-        message: expect.objectContaining({
-          role: "assistant",
-          content: [
-            expect.objectContaining({
-              type: "text",
-              text: expect.stringContaining("LLM timeout"),
-            }),
-          ],
-        }),
-      }),
-    );
+    expect(ctx.addChatRun).not.toHaveBeenCalled();
   });
 
   it("scopes selected-agent global errors to the linked agent", async () => {
-    const ctx = createMockContext();
-    const respond = vi.fn();
+    await withOpenClawTestState({ scenario: "minimal" }, async () => {
+      await loadOrCreateProcessDeviceIdentityAsync();
+      const ctx = createMockContext();
+      ctx.addChatRun.mockImplementation(() => {
+        throw Object.assign(new Error("LLM timeout"), { code: "TIMEOUT" });
+      });
 
-    ctx.addChatRun.mockImplementation(() => {
-      throw Object.assign(new Error("LLM timeout"), { code: "TIMEOUT" });
-    });
-
-    await chatHandlers["chat.send"]({
-      params: {
+      const respond = await sendExternal(ctx, {
         sessionKey: "global",
         agentId: "main",
         message: "hello",
         idempotencyKey: "test-run-global",
-      },
-      respond: respond as never,
-      context: ctx as unknown as GatewayRequestContext,
-      req: {} as never,
-      client: null as never,
-      isWebchatConnect: () => false,
-    });
+      });
 
-    expect(ctx.broadcast).toHaveBeenCalledWith(
-      "chat",
-      expect.objectContaining({
-        runId: "test-run-global",
-        sessionKey: "global",
-        agentId: "main",
-        state: "error",
-      }),
-    );
-    expect(ctx.nodeSendToSession).toHaveBeenCalledWith(
-      "agent:main:global",
-      "chat",
-      expect.objectContaining({
-        agentId: "main",
-        state: "error",
-      }),
-    );
-    expect(ctx.nodeSendToSession).toHaveBeenCalledWith(
-      "global",
-      "chat",
-      expect.objectContaining({
-        agentId: "main",
-        state: "error",
-        message: expect.objectContaining({
-          role: "assistant",
-          content: [
-            expect.objectContaining({
-              type: "text",
-              text: expect.stringContaining("LLM timeout"),
-            }),
-          ],
+      expect(respond).toHaveBeenCalledWith(
+        false,
+        expect.objectContaining({ runId: "test-run-global", status: "error" }),
+        expect.any(Object),
+        expect.any(Object),
+      );
+
+      expect(ctx.broadcast).toHaveBeenCalledWith(
+        "chat",
+        expect.objectContaining({
+          runId: "test-run-global",
+          sessionKey: "agent:main:main",
+          state: "error",
         }),
-      }),
-    );
+        { sessionKeys: ["agent:main:main"] },
+      );
+      const canonicalPayload = expectDefined(
+        ctx.nodeSendToSession.mock.calls.find(([sessionKey]) => sessionKey === "agent:main:main"),
+        "canonical node error payload",
+      )[2] as Record<string, unknown>;
+      expect(canonicalPayload).toMatchObject({
+        state: "error",
+        errorMessage: expect.stringContaining("LLM timeout"),
+      });
+      expect(canonicalPayload).not.toHaveProperty("message");
+    });
   });
 });

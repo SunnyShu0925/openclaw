@@ -1,28 +1,109 @@
-// Minimax tests cover oauth plugin behavior.
 import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
+import { withTimeout } from "openclaw/plugin-sdk/text-utility-runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loginMiniMaxPortalOAuth, normalizeOAuthExpires } from "./oauth.js";
+import { startHangingLoopbackServer } from "../test-support/hanging-loopback-server.js";
+import { cancelTrackedTextResponse } from "../test-support/streaming-error-response.js";
+import { loginMiniMaxPortalOAuth } from "./oauth.js";
 
-function cancelTrackedResponse(
-  text: string,
-  init: ResponseInit,
-): {
-  response: Response;
-  wasCanceled: () => boolean;
-} {
-  let canceled = false;
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(new TextEncoder().encode(text));
-    },
-    cancel() {
-      canceled = true;
-    },
-  });
+const fetchTimeoutMs = 30_000;
+
+function captureMiniMaxOAuthFetchTimeout() {
+  const originalSetTimeout = globalThis.setTimeout;
+  let fireTimeout: (() => void) | undefined;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    timeout?: number,
+    ...args: unknown[]
+  ) => {
+    const timer = originalSetTimeout(() => callback(...args), timeout);
+    if (timeout === fetchTimeoutMs) {
+      fireTimeout = () => {
+        clearTimeout(timer);
+        callback(...args);
+      };
+    }
+    return timer;
+  }) as typeof setTimeout);
   return {
-    response: new Response(stream, init),
-    wasCanceled: () => canceled,
+    fire() {
+      if (!fireTimeout) {
+        throw new Error("expected MiniMax OAuth fetch timeout to be scheduled");
+      }
+      fireTimeout();
+    },
   };
+}
+
+async function expectFetchWithoutDeadlineToStayPending(params: {
+  url: string;
+  init?: RequestInit;
+  waitForRequest: () => Promise<void>;
+}) {
+  const controller = new AbortController();
+  const request = fetch(params.url, { ...params.init, signal: controller.signal });
+  request.catch(() => undefined);
+  await params.waitForRequest();
+
+  const result = await Promise.race([
+    request.then(
+      () => "settled" as const,
+      () => "settled" as const,
+    ),
+    new Promise<"pending">((resolve) => {
+      setTimeout(() => resolve("pending"), 30);
+    }),
+  ]);
+
+  controller.abort();
+  await request.catch(() => undefined);
+  expect(result).toBe("pending");
+}
+
+type FetchResponder =
+  | Response
+  | ((input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response>);
+
+function authResponse(init?: RequestInit, overrides: Record<string, unknown> = {}): Response {
+  const body = typeof init?.body === "string" ? init.body : "";
+  return Response.json({
+    user_code: "CODE",
+    verification_uri: "https://example.com/device",
+    expired_in: Date.now() + 10_000,
+    state: new URLSearchParams(body).get("state"),
+    ...overrides,
+  });
+}
+
+function tokenResponse(overrides: Record<string, unknown> = {}): Response {
+  return Response.json({
+    status: "success",
+    access_token: "access",
+    refresh_token: "refresh",
+    expired_in: 3600,
+    ...overrides,
+  });
+}
+
+function stubOAuthFetch(...responders: FetchResponder[]) {
+  let responseIndex = 0;
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const responder = responders[responseIndex++];
+    if (!responder) {
+      throw new Error(`unexpected MiniMax OAuth fetch #${responseIndex}`);
+    }
+    return typeof responder === "function" ? await responder(input, init) : responder;
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+function loginMiniMax(overrides: Partial<Parameters<typeof loginMiniMaxPortalOAuth>[0]> = {}) {
+  return loginMiniMaxPortalOAuth({
+    openUrl: vi.fn(async () => undefined),
+    note: vi.fn(async () => undefined),
+    progress: { update: vi.fn(), stop: vi.fn() },
+    ...overrides,
+  });
 }
 
 afterEach(() => {
@@ -31,372 +112,165 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("normalizeOAuthExpires", () => {
-  it("converts relative expiry seconds into an absolute millisecond timestamp", () => {
-    expect(normalizeOAuthExpires(86_400, 1_700_000_000_000)).toBe(1_700_086_400_000);
-  });
-
-  it("converts Unix second timestamps into milliseconds", () => {
-    expect(normalizeOAuthExpires(1_700_000_000)).toBe(1_700_000_000_000);
-  });
-
-  it("preserves absolute millisecond timestamps", () => {
-    expect(normalizeOAuthExpires(1_700_000_000_000)).toBe(1_700_000_000_000);
-  });
-
-  it("rejects unsafe and malformed expiry values", () => {
-    expect(normalizeOAuthExpires(Number.POSITIVE_INFINITY)).toBeUndefined();
-    expect(normalizeOAuthExpires(Number.MAX_SAFE_INTEGER + 1)).toBeUndefined();
-    expect(normalizeOAuthExpires("3600s")).toBeUndefined();
-  });
-});
-
 describe("loginMiniMaxPortalOAuth", () => {
-  it("bounds authorization error bodies without using response.text()", async () => {
-    const tracked = cancelTrackedResponse(
-      `${"minimax authorization unavailable ".repeat(1024)}tail`,
-      {
-        status: 503,
-        headers: { "Content-Type": "text/plain" },
+  it("delivers the pairing code before polling for credentials", async () => {
+    const deviceCode = vi.fn(async () => {});
+    stubOAuthFetch(
+      (_input, init) => authResponse(init),
+      () => {
+        expect(deviceCode).toHaveBeenCalledExactlyOnceWith({
+          title: "MiniMax OAuth",
+          code: "CODE",
+          expiresInMinutes: 1,
+          message: "Enter this one-time code to approve access.",
+        });
+        return tokenResponse();
       },
     );
+    await loginMiniMax({ deviceCode });
+  });
+
+  it("rejects malformed token expiry through the OAuth flow", async () => {
+    stubOAuthFetch((_input, init) => authResponse(init), tokenResponse({ expired_in: "3600s" }));
+
+    await expect(loginMiniMax()).rejects.toThrow("invalid token expiry");
+  });
+
+  it.each([
+    ["authorization code", "/device-code", "response_type=code", 0],
+    ["token polling", "/token", "grant_type=user_code", 1],
+  ] as const)(
+    "times out %s HTTP requests against a hanging loopback server",
+    async (_phase, path, controlBody, fetchIndex) => {
+      const realFetch = fetch;
+      const server = await startHangingLoopbackServer();
+      const oauthTimeout = captureMiniMaxOAuthFetchTimeout();
+      let loginPromise: Promise<unknown> | undefined;
+
+      try {
+        await expectFetchWithoutDeadlineToStayPending({
+          url: `${server.origin}/control`,
+          init: { method: "POST", body: controlBody },
+          waitForRequest: () => server.waitForRequestCount(1),
+        });
+
+        const hangingResponse: FetchResponder = async (_input, init) =>
+          await realFetch(`${server.origin}${path}`, init);
+        const fetchMock =
+          fetchIndex === 0
+            ? stubOAuthFetch(hangingResponse)
+            : stubOAuthFetch((_input, init) => authResponse(init), hangingResponse);
+
+        loginPromise = loginMiniMax();
+        loginPromise.catch(() => undefined);
+
+        await server.waitForRequestCount(2);
+        oauthTimeout.fire();
+        await expect(
+          withTimeout(loginPromise, 2_000, {
+            message: "MiniMax OAuth did not settle within the test deadline",
+          }),
+        ).rejects.toHaveProperty("name", expect.stringMatching(/^(AbortError|TimeoutError)$/));
+        expect(server.requests).toContain(path);
+        expect(fetchMock.mock.calls[fetchIndex]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+      } finally {
+        await server.close();
+        await loginPromise?.catch(() => undefined);
+      }
+    },
+  );
+
+  it.each([
+    ["authorization", false, 503],
+    ["token", true, 503],
+    ["HTTP 200 token", true, 200],
+  ] as const)("bounds %s bodies without using response.text()", async (name, token, status) => {
+    const malformed = status === 200;
+    const chunk = malformed ? '{"status":"error","detail":"' : `minimax ${name} unavailable `;
+    const message = malformed
+      ? "MiniMax OAuth failed to parse response."
+      : "The provider is temporarily unavailable.";
+    const tracked = cancelTrackedTextResponse(`${chunk.repeat(malformed ? 512 : 1024)}tail`, {
+      status,
+      headers: { "Content-Type": status === 200 ? "application/json" : "text/plain" },
+    });
     const textSpy = vi.spyOn(tracked.response, "text").mockRejectedValue(new Error("unbounded"));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => tracked.response),
-    );
-
-    const error = await loginMiniMaxPortalOAuth({
-      openUrl: vi.fn(async () => undefined),
-      note: vi.fn(async () => undefined),
-      progress: { update: vi.fn(), stop: vi.fn() },
-    }).catch((cause: unknown) => cause);
-
+    if (token) {
+      stubOAuthFetch((_input, init) => authResponse(init), tracked.response);
+    } else {
+      stubOAuthFetch(tracked.response);
+    }
+    const error = await loginMiniMax().catch((cause: unknown) => cause);
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toMatch(
-      /MiniMax OAuth authorization failed: minimax authorization unavailable/,
-    );
+    expect((error as Error).message).toEqual(message);
     expect((error as Error).message).not.toContain("tail");
     expect(tracked.wasCanceled()).toBe(true);
     expect(textSpy).not.toHaveBeenCalled();
   });
 
-  it("bounds token error bodies without using response.text()", async () => {
-    const tracked = cancelTrackedResponse(`${"minimax token unavailable ".repeat(1024)}tail`, {
-      status: 503,
-      headers: { "Content-Type": "text/plain" },
-    });
-    const textSpy = vi.spyOn(tracked.response, "text").mockRejectedValue(new Error("unbounded"));
-    let callCount = 0;
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      callCount += 1;
-      const body =
-        init?.body instanceof URLSearchParams
-          ? init.body
-          : new URLSearchParams(typeof init?.body === "string" ? init.body : "");
-      if (callCount === 1) {
-        return new Response(
-          JSON.stringify({
-            user_code: "CODE",
-            verification_uri: "https://example.com/device",
-            expired_in: Date.now() + 10_000,
-            state: body.get("state"),
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return tracked.response;
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const error = await loginMiniMaxPortalOAuth({
-      openUrl: vi.fn(async () => undefined),
-      note: vi.fn(async () => undefined),
-      progress: { update: vi.fn(), stop: vi.fn() },
-    }).catch((cause: unknown) => cause);
-
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain("minimax token unavailable");
-    expect((error as Error).message).not.toContain("tail");
-    expect(tracked.wasCanceled()).toBe(true);
-    expect(textSpy).not.toHaveBeenCalled();
+  it.each([
+    ["refused", () => Response.json({ status: "error" }), "device_code_denied"],
+    ["rate-limited", () => new Response("slow down", { status: 429 }), "rate_limited"],
+  ] as const)("rejects a %s token poll with a typed failure", async (_name, response, reason) => {
+    stubOAuthFetch((_input, init) => authResponse(init), response());
+    await expect(loginMiniMax()).rejects.toMatchObject({ name: "ProviderAuthFailure", reason });
   });
 
-  it("bounds HTTP 200 token bodies before app-level parsing", async () => {
-    const tracked = cancelTrackedResponse(`${'{"status":"error","detail":"'.repeat(512)}tail`, {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    });
-    const textSpy = vi.spyOn(tracked.response, "text").mockRejectedValue(new Error("unbounded"));
-    let callCount = 0;
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      callCount += 1;
-      const body =
-        init?.body instanceof URLSearchParams
-          ? init.body
-          : new URLSearchParams(typeof init?.body === "string" ? init.body : "");
-      if (callCount === 1) {
-        return new Response(
-          JSON.stringify({
-            user_code: "CODE",
-            verification_uri: "https://example.com/device",
-            expired_in: Date.now() + 10_000,
-            state: body.get("state"),
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return tracked.response;
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const error = await loginMiniMaxPortalOAuth({
-      openUrl: vi.fn(async () => undefined),
-      note: vi.fn(async () => undefined),
-      progress: { update: vi.fn(), stop: vi.fn() },
-    }).catch((cause: unknown) => cause);
-
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe("MiniMax OAuth failed to parse response.");
-    expect(tracked.wasCanceled()).toBe(true);
-    expect(textSpy).not.toHaveBeenCalled();
-  });
-
-  it("uses MiniMax account OAuth endpoints directly for global and CN login", async () => {
-    for (const [region, expectedHosts] of [
-      [
-        "global",
-        [
-          "https://account.minimax.io/oauth2/device/code",
-          "https://account.minimax.io/oauth2/token",
-        ],
-      ],
-      [
-        "cn",
-        [
-          "https://account.minimaxi.com/oauth2/device/code",
-          "https://account.minimaxi.com/oauth2/token",
-        ],
-      ],
+  it("records the issuing account endpoint for Global and CN credentials", async () => {
+    for (const [region, host] of [
+      ["global", "https://account.minimax.io"],
+      ["cn", "https://account.minimaxi.com"],
     ] as const) {
-      const requestedUrls: string[] = [];
-      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        requestedUrls.push(input instanceof Request ? input.url : String(input));
-        const body =
-          init?.body instanceof URLSearchParams
-            ? init.body
-            : new URLSearchParams(typeof init?.body === "string" ? init.body : "");
-        if (requestedUrls.length === 1) {
-          return new Response(
-            JSON.stringify({
-              user_code: "CODE",
-              verification_uri: "https://example.com/device",
-              expired_in: Date.now() + 10_000,
-              state: body.get("state"),
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            status: "success",
-            access_token: "access",
-            refresh_token: "refresh",
-            expired_in: 3600,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      });
-      vi.stubGlobal("fetch", fetchMock);
+      const fetchMock = stubOAuthFetch((_input, init) => authResponse(init), tokenResponse());
 
-      await expect(
-        loginMiniMaxPortalOAuth({
-          region,
-          openUrl: vi.fn(async () => undefined),
-          note: vi.fn(async () => undefined),
-          progress: { update: vi.fn(), stop: vi.fn() },
-        }),
-      ).resolves.toMatchObject({ access: "access", refresh: "refresh" });
-      expect(requestedUrls).toEqual(expectedHosts);
+      const expectedHosts = [`${host}/oauth2/device/code`, `${host}/oauth2/token`];
+      await expect(loginMiniMax({ region })).resolves.toMatchObject({
+        tokenEndpoint: expectedHosts[1],
+      });
+      expect(
+        fetchMock.mock.calls.map(([input]) =>
+          input instanceof Request ? input.url : String(input),
+        ),
+      ).toEqual(expectedHosts);
 
       vi.unstubAllGlobals();
     }
   });
 
   it("rejects Date-invalid authorization expiries before formatting instructions", async () => {
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const body =
-        init?.body instanceof URLSearchParams
-          ? init.body
-          : new URLSearchParams(typeof init?.body === "string" ? init.body : "");
-      return new Response(
-        JSON.stringify({
-          user_code: "CODE",
-          verification_uri: "https://example.com/device",
-          expired_in: 8_700_000_000_000_000,
-          state: body.get("state"),
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    });
-    vi.stubGlobal("fetch", fetchMock);
+    stubOAuthFetch((_input, init) => authResponse(init, { expired_in: 8_700_000_000_000_000 }));
     const note = vi.fn(async () => undefined);
 
-    await expect(
-      loginMiniMaxPortalOAuth({
-        openUrl: vi.fn(async () => undefined),
-        note,
-        progress: { update: vi.fn(), stop: vi.fn() },
-      }),
-    ).rejects.toThrow("invalid expired_in");
+    await expect(loginMiniMax({ note })).rejects.toThrow("invalid expired_in");
     expect(note).not.toHaveBeenCalled();
   });
 
-  it("caps oversized authorization poll intervals before scheduling", async () => {
+  it.each([
+    ["caps oversized poll intervals", MAX_TIMER_TIMEOUT_MS + 10_000, MAX_TIMER_TIMEOUT_MS, true],
+    ["does not sleep past authorization expiry", 10_000, 10_000, false],
+  ] as const)("%s before scheduling", async (_name, expiresIn, delay, succeeds) => {
     vi.useFakeTimers();
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-    let callCount = 0;
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      callCount += 1;
-      const body =
-        init?.body instanceof URLSearchParams
-          ? init.body
-          : new URLSearchParams(typeof init?.body === "string" ? init.body : "");
-      if (callCount === 1) {
-        return new Response(
-          JSON.stringify({
-            user_code: "CODE",
-            verification_uri: "https://example.com/device",
-            expired_in: Date.now() + MAX_TIMER_TIMEOUT_MS + 10_000,
-            interval: Number.MAX_SAFE_INTEGER,
-            state: body.get("state"),
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response(
-        JSON.stringify(
-          callCount === 2
-            ? { status: "pending" }
-            : {
-                status: "success",
-                access_token: "access",
-                refresh_token: "refresh",
-                expired_in: 3600,
-              },
-        ),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    });
-    vi.stubGlobal("fetch", fetchMock);
+    stubOAuthFetch(
+      (_input, init) =>
+        authResponse(init, {
+          expired_in: Date.now() + expiresIn,
+          interval: Number.MAX_SAFE_INTEGER,
+        }),
+      Response.json({ status: "pending" }),
+      ...(succeeds ? [tokenResponse()] : []),
+    );
 
-    const result = loginMiniMaxPortalOAuth({
-      openUrl: vi.fn(async () => undefined),
-      note: vi.fn(async () => undefined),
-      progress: { update: vi.fn(), stop: vi.fn() },
-    });
+    const result = loginMiniMax();
 
     await vi.waitFor(() => {
-      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), MAX_TIMER_TIMEOUT_MS);
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), delay);
     });
 
-    await vi.advanceTimersByTimeAsync(MAX_TIMER_TIMEOUT_MS);
-    await expect(result).resolves.toMatchObject({ access: "access", refresh: "refresh" });
-  });
-
-  it("does not sleep past the authorization expiry deadline", async () => {
-    vi.useFakeTimers();
-    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-    let callCount = 0;
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      callCount += 1;
-      const body =
-        init?.body instanceof URLSearchParams
-          ? init.body
-          : new URLSearchParams(typeof init?.body === "string" ? init.body : "");
-      if (callCount === 1) {
-        return new Response(
-          JSON.stringify({
-            user_code: "CODE",
-            verification_uri: "https://example.com/device",
-            expired_in: Date.now() + 10_000,
-            interval: Number.MAX_SAFE_INTEGER,
-            state: body.get("state"),
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ status: "pending" }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const result = loginMiniMaxPortalOAuth({
-      openUrl: vi.fn(async () => undefined),
-      note: vi.fn(async () => undefined),
-      progress: { update: vi.fn(), stop: vi.fn() },
-    });
-
-    await vi.waitFor(() => {
-      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 10_000);
-    });
-
-    const rejection = expect(result).rejects.toThrow("timed out");
-    await vi.advanceTimersByTimeAsync(10_000);
-    await rejection;
-  });
-
-  it("keeps the default poll delay for zero authorization intervals", async () => {
-    vi.useFakeTimers();
-    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-    let callCount = 0;
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      callCount += 1;
-      const body =
-        init?.body instanceof URLSearchParams
-          ? init.body
-          : new URLSearchParams(typeof init?.body === "string" ? init.body : "");
-      if (callCount === 1) {
-        return new Response(
-          JSON.stringify({
-            user_code: "CODE",
-            verification_uri: "https://example.com/device",
-            expired_in: Date.now() + 10_000,
-            interval: 0,
-            state: body.get("state"),
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response(
-        JSON.stringify(
-          callCount === 2
-            ? { status: "pending" }
-            : {
-                status: "success",
-                access_token: "access",
-                refresh_token: "refresh",
-                expired_in: 3600,
-              },
-        ),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const result = loginMiniMaxPortalOAuth({
-      openUrl: vi.fn(async () => undefined),
-      note: vi.fn(async () => undefined),
-      progress: { update: vi.fn(), stop: vi.fn() },
-    });
-
-    await vi.waitFor(() => {
-      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 2_000);
-    });
-
-    await vi.advanceTimersByTimeAsync(2_000);
-    await expect(result).resolves.toMatchObject({ access: "access", refresh: "refresh" });
+    const outcome = succeeds
+      ? expect(result).resolves.toMatchObject({ access: "access", refresh: "refresh" })
+      : expect(result).rejects.toMatchObject({ reason: "device_code_expired" });
+    await vi.advanceTimersByTimeAsync(delay);
+    await outcome;
   });
 });

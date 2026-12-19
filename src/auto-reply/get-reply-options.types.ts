@@ -1,131 +1,273 @@
 import type { FastMode } from "@openclaw/normalization-core/string-coerce";
-/** Public option types for reply generation callbacks, streaming, and delivery policy. */
+import type { AgentRunTerminalOutcome } from "../agents/agent-run-terminal-outcome.js";
+import type { ExecutionIdentityAdmissionToken } from "../audit/execution-identity-admission.js";
+import type { OutboundReplyFacts } from "../channels/message/types.js";
+import type { ProgressContinuationCapability } from "../channels/progress-continuation.js";
+import type { AgentPlanStep } from "../channels/streaming.js";
+import type { AgentRunTerminalOutcome as RecordedAgentRunTerminalOutcome } from "../channels/turn/agent-run-terminal-outcome.js";
+import type {
+  AsyncSessionSourceCheck,
+  SessionSourceCheck,
+} from "../config/sessions/session-source-authority.js";
+import type { TranscriptEntryAnchor } from "../config/sessions/transcript-entry-anchor.js";
+import type { AgentCommandOutputEventFields } from "../infra/agent-activity-events.js";
+import type { AgentApprovalEventData } from "../infra/agent-events.types.js";
+import type { RestartResumeNotice } from "../infra/agent-run-registry.types.js";
+import type { OutboundPayloadPlan } from "../infra/outbound/reply-payload-parts.js";
 import type { ImageContent } from "../llm/types.js";
+import type { MediaFact } from "../media/media-facts.js";
 import type { PromptImageOrderEntry } from "../media/prompt-image-order.js";
 import type { UserTurnTranscriptRecorder } from "../sessions/user-turn-transcript.types.js";
 import type { ReplyPayload } from "./reply-payload.js";
+import type { HistoryEntry } from "./reply/history.types.js";
+import type { ReplyMessageInjectionOutcome } from "./reply/message-injection-authority.js";
+import type { FollowupQueueDisposition } from "./reply/queue-policy.js";
 import type { TypingController } from "./reply/typing.js";
+import type { SourceReplyDeliveryMode } from "./source-reply-delivery-mode.types.js";
+
+export type { SourceReplyDeliveryMode } from "./source-reply-delivery-mode.types.js";
+export type { FollowupQueueDisposition } from "./reply/queue-policy.js";
+
+export type VisibleWorkSession = {
+  sessionKey: string;
+  url: string;
+  label?: string;
+  publicRead?: boolean;
+};
+
+export type ReplyDispatchAssistantTranscript = Pick<
+  TranscriptEntryAnchor,
+  "agentId" | "sessionId" | "sessionKey" | "storePath"
+> & {
+  messageId: string;
+  anchor?: TranscriptEntryAnchor;
+  idempotencyKey: string;
+};
+
+export type ReplyDispatchRun = {
+  completionSource: "reply-dispatch";
+  getResult: () => {
+    assistantTranscript?: ReplyDispatchAssistantTranscript;
+    terminalOutcome?: AgentRunTerminalOutcome;
+  };
+};
+
+export type PreparedReplyTranscriptStart = {
+  agentId: string;
+  sessionId: string;
+  sessionKey: string;
+  storePath: string;
+  generation: string | null;
+  maxSeq: number | null;
+};
+
+export type PreparedAgentRunStart = {
+  runId: string;
+  executionIdentityToken?: ExecutionIdentityAdmissionToken;
+  options?: ReplyDispatchRun;
+  transcriptStart: PreparedReplyTranscriptStart | null;
+};
 
 export type BlockReplyContext = {
   abortSignal?: AbortSignal;
   timeoutMs?: number;
-  /** Source assistant message index from the upstream stream, when available. */
   assistantMessageIndex?: number;
+  /** @internal Stable durable outbound intent owned by the producing runtime. */
+  deliveryIntentId?: string;
 };
 
-/** Context passed to onModelSelected callback with actual model used. */
-export type ModelSelectedContext = {
-  provider: string;
-  model: string;
-  thinkLevel: string | undefined;
-};
+export type TypingPolicy = "auto" | "user_message" | "system_event" | "internal_webchat";
 
-/** Typing indicator class for channel-owned UX policy. */
-export type TypingPolicy =
-  | "auto"
-  | "user_message"
-  | "system_event"
-  | "internal_webchat"
-  | "heartbeat";
-
-/** Per-turn policy for source-message reply threading. */
 export type ReplyThreadingPolicy = {
-  /** Override implicit reply-to-current behavior for the current turn. */
   implicitCurrentMessage?: "default" | "allow" | "deny";
 };
 
-export type SourceReplyDeliveryMode = "automatic" | "message_tool_only";
+export type TaskSuggestionDeliveryMode = "gateway";
 
-/** Correlates queued reply ownership transfer with later delivery drains. */
 export type QueuedReplyDeliveryCorrelation = {
-  begin: () => (() => void) | void;
+  shouldSuppressReply?: (payload: ReplyPayload) => boolean;
+  onReplyDelivered?: (payload: ReplyPayload) => void;
+  begin: () =>
+    | ((settlement?: {
+        visibleReplySent: boolean;
+        failed: boolean;
+        completed?: boolean;
+        transportPending?: boolean;
+      }) => void)
+    | void;
 };
 
-/** Lifecycle hooks for queued follow-up replies. */
-export type QueuedReplyLifecycle = {
-  /** Stable cancellation owner used to keep collect-mode batches authorization-safe. */
-  ownerKey?: string;
-  /** Return false when the external owner rejects this queue identity. */
-  onEnqueued?: () => boolean | void;
-  /** Retires this source's cancellation ownership while retaining its live identity. */
+export type QueuedFollowupReplyBatch = {
+  kind: "queued-followup";
+  runId: string;
+  originatingChannel: string | undefined;
+  payloads: ReplyPayload[];
+  completion:
+    | { kind: "progress"; toolResult?: true }
+    | { kind: "completed"; stopReason?: string; allowCanvasOnly?: true }
+    | {
+        kind: "failed";
+        error: string;
+        notice?: string;
+        stopReason?: string;
+        errorKind?: "timeout";
+      }
+    | { kind: "aborted"; stopReason?: string };
+};
+
+export type QueuedFollowupReplyDelivery = ((
+  batch: QueuedFollowupReplyBatch,
+) => Promise<void> | void) & {
+  ownsCompletion?: (originatingChannel: string | undefined) => boolean;
+  onYielded?: (runId: string) => void;
+  createSourceRetry?: () => QueuedFollowupReplyDelivery;
+};
+
+type TurnAdoptionAdmission = "exclusive" | "cancel-only";
+
+export type TurnAdoptionLifecycle = {
+  admission?: TurnAdoptionAdmission;
+  queuedMessage?: {
+    original: string;
+    read: (signal: AbortSignal) => Promise<string | undefined>;
+  };
+  originatingLeafEntryId?: string | null;
+  onAdopted: () => void | Promise<void>;
+  onDeferred?: () => boolean | void;
+  onDeferredHeartbeat?: () => void;
+  deferredHeartbeatIntervalMs?: number;
+  onAbandoned?: () => void | Promise<void>;
+  onDropped?: (reason: FollowupQueueDisposition) => void | Promise<void>;
+  onSettled?: () => void | Promise<void>;
   onCancellationRetired?: () => void;
-  /** Called after the queued turn owns the reply lane, before model/tool execution. */
-  onAdmitted?: () => void;
-  onComplete?: () => void;
+  ownerKey?: string;
+  abortSignal?: AbortSignal;
+  cronCreatorAuthorityUnavailable?: "queued-local-operator";
 };
 
-/** Partial assistant payload emitted during streaming or replacement updates. */
-export type PartialReplyPayload = Pick<ReplyPayload, "text" | "mediaUrls"> & {
+export type PartialReplyPayload = {
+  text?: ReplyPayload["text"];
+  mediaUrls?: ReplyPayload["mediaUrls"];
   delta?: string;
   replace?: true;
 };
 
-type ReasoningStreamPayload = Pick<
+export type ReasoningStreamPayload = Pick<
   ReplyPayload,
   "text" | "mediaUrls" | "isReasoning" | "isReasoningSnapshot"
 > & {
   requiresReasoningProgressOptIn?: boolean;
 };
 
-type ReasoningProgressPayload = {
-  progressTokens: number;
+type ProgressCallbackResult = boolean | void;
+
+type GroupHistoryPart = Pick<HistoryEntry, "body" | "structuredContext" | "timestamp"> & {
+  id?: string;
+  omission?: "marked" | "hidden";
 };
 
-/** Reply generation options shared by auto-reply, webchat, channels, and tests. */
+export type GroupHistorySnapshot = {
+  entries: readonly {
+    senderIds: readonly string[];
+    sender: string;
+    timestamp?: number;
+    mediaType?: string;
+    parts: GroupHistoryPart[];
+  }[];
+  truncated?: true;
+  replyTarget?: { messageId: string; senderIds: readonly string[]; body: string | null };
+};
+
 export type GetReplyOptions = {
-  /** Override run id for agent events (defaults to random UUID). */
+  pendingGroupHistory?: {
+    owner: symbol;
+    key: string;
+    limit: number;
+    rowCount: number;
+    replyTarget?: {
+      entry: HistoryEntry;
+      retainedEntry?: HistoryEntry;
+      snapshot?: () => GroupHistorySnapshot["replyTarget"];
+      readNewerCaption: () => { body: string; historyWithoutCaption: string } | undefined;
+    };
+    retainQueuedRows?: (
+      pending: () => readonly HistoryEntry[],
+      until: AbortSignal,
+      onEdit?: () => void | Promise<void>,
+    ) => (entry: HistoryEntry) => string;
+    senders: WeakMap<HistoryEntry, readonly string[]>;
+    includesSender: (senderIds: readonly string[]) => boolean;
+    capture?: (snapshot: GroupHistorySnapshot) => Promise<void>;
+    parts?: (entry: HistoryEntry) => readonly GroupHistoryPart[] | undefined;
+    truncated?: boolean;
+  };
+  providerReviewAcknowledgment?: import("../sessions/provider-review.js").ProviderReviewAcknowledgment;
+  groupThreadReplyFormatter?: (
+    text: string,
+    participant: { agentId: string; name: string },
+  ) => string;
   runId?: string;
-  /** Stable provider prompt-cache affinity key; distinct from run id/idempotency. */
   promptCacheKey?: string;
-  /** Abort signal for the underlying agent run. */
   abortSignal?: AbortSignal;
-  /** Optional inbound images (used for webchat attachments). */
+  isCommandTargetCurrent?: (SessionSourceCheck | AsyncSessionSourceCheck) & {
+    onTargetStopped?: () => void;
+  };
   images?: ImageContent[];
-  /** Original inline/offloaded attachment order for inbound images. */
   imageOrder?: PromptImageOrderEntry[];
-  /** Notifies when an agent run actually starts (useful for webchat command handling). */
-  onAgentRunStart?: (runId: string) => void;
-  /** Shared lifecycle owner for the current user-turn transcript append. */
+  media?: MediaFact[];
+  onPreparedAgentRunStart?: (start: PreparedAgentRunStart) => unknown;
+  onRestartResumeSaved?: RestartResumeNotice;
+  /**
+   * @deprecated Use onPreparedAgentRunStart with a prepared transcript boundary. Supported through 2026-12-31. Removal in the first January 2027 stable release.
+   * Notifies when an agent run starts. Return "reply-dispatch" synchronously to accept
+   * completion ownership offered in options; all other legacy callback results are ignored.
+   */
+  onAgentRunStart?: (
+    runId: string,
+    executionIdentityToken?: ExecutionIdentityAdmissionToken,
+    options?: ReplyDispatchRun,
+    transcriptStart?: PreparedReplyTranscriptStart | null,
+  ) => unknown;
+  onAgentRunTerminalOutcome?: (outcome: RecordedAgentRunTerminalOutcome) => void;
+  onQueuedFollowupReplyBatch?: QueuedFollowupReplyDelivery;
+  queuedOriginReply?: Extract<OutboundReplyFacts, { source: "implicit" }>;
+  prepareQueuedOriginReply?: (payload: ReplyPayload) => ReplyPayload;
+  onFollowupQueueDisposition?: (disposition: FollowupQueueDisposition) => void;
+  onVisibleWorkSessions?: (
+    sessions: readonly VisibleWorkSession[],
+    creation?: { createdSessionKey: string },
+  ) => void | Promise<void>;
+  turnAdoptionLifecycle?: TurnAdoptionLifecycle;
   userTurnTranscriptRecorder?: UserTurnTranscriptRecorder;
+  messageInjectionDisposition?:
+    | "none"
+    | "accepted"
+    | "rejected"
+    | "collaborative-steering-disabled";
+  messageInjectionRejection?: Extract<ReplyMessageInjectionOutcome, { status: "rejected" }>;
+  suppressNextUserMessagePersistence?: boolean;
   onReplyStart?: () => Promise<void> | void;
-  /** Called when the typing controller cleans up (e.g., run ended with NO_REPLY). */
   onTypingCleanup?: () => void;
   onTypingController?: (typing: TypingController) => void;
-  /** If false, send only the initial typing signal without periodic keepalive refreshes. */
   typingKeepalive?: boolean;
-  isHeartbeat?: boolean;
-  /** Policy-level typing control for run classes (user/system/internal/heartbeat). */
   typingPolicy?: TypingPolicy;
-  /** Force-disable typing indicators for this run (system/internal/cross-channel routes). */
   suppressTyping?: boolean;
-  /** Resolved heartbeat model override (provider/model string from merged per-agent config). */
-  heartbeatModelOverride?: string;
-  /** One-shot thinking level override for this run; does not persist to the session. */
   thinkingLevelOverride?: string;
-  /** One-shot fast-mode override for this run; does not persist to the session. */
   fastModeOverride?: FastMode;
-  /** One-shot auto fast-mode cutoff override in seconds; does not persist to the session. */
   fastModeAutoOnSecondsOverride?: number;
-  /** Controls bootstrap workspace context injection (default: full). */
   bootstrapContextMode?: "full" | "lightweight";
-  /** If true, suppress tool error warning payloads for this run. */
-  suppressToolErrorWarnings?: boolean;
-  /** Dynamic form used when verbose progress visibility can change mid-run. */
-  shouldSuppressToolErrorWarnings?: () => boolean | undefined;
-  /** If true, run the model without OpenClaw tools for this turn. */
   disableTools?: boolean;
-  /** Runtime tool allow-list for this turn. Empty means no tools. */
   toolsAllow?: string[];
-  /** If true, include the heartbeat response tool for structured heartbeat outcomes. */
-  enableHeartbeatTool?: boolean;
-  /** If true, keep the heartbeat response tool available even under narrow tool profiles. */
-  forceHeartbeatTool?: boolean;
+  deferWorkspaceBootstrap?: true;
   /**
-   * If true, dispatch skips default tool/progress text messages and expects the
-   * channel to surface progress via its own streaming/edit UX.
+   * @deprecated Ignored. The tool-failure warning is delivered whenever a run ends
+   * without a reply and cannot be suppressed. Kept only so plugin-sdk callers that
+   * still pass it keep compiling; removed in the first stable release after 2026.10.
    */
+  suppressToolErrorWarnings?: boolean;
   suppressDefaultToolProgressMessages?: boolean;
-  /** Allow channel-owned tool lifecycle feedback while text progress remains hidden. */
+  progressRequiresReply?: boolean;
+  suppressToolProgressMessages?: boolean;
   allowToolLifecycleWhenProgressHidden?: boolean;
   /**
    * Called before dispatch with a live getter for whether verbose standalone
@@ -133,23 +275,35 @@ export type GetReplyOptions = {
    * commentary progress inside an ephemeral streaming draft should yield those
    * draft lines while the getter returns true, so progress is not rendered in
    * both lanes at once.
+   * @deprecated Use onVerboseProgressVisibilityAsync. Supported through 2026-12-31. Removal in the first January 2027 stable release.
    */
   onVerboseProgressVisibility?: (isActive: () => boolean) => void;
-  onPartialReply?: (payload: PartialReplyPayload) => Promise<void> | void;
-  onReasoningStream?: (payload: ReasoningStreamPayload) => Promise<void> | void;
-  onReasoningProgress?: (payload: ReasoningProgressPayload) => Promise<void> | void;
+  onVerboseProgressVisibilityAsync?: (isActive: () => Promise<boolean>) => Promise<void> | void;
+  preserveProgressCallbackStartOrder?: boolean;
+  onPartialReply?: (
+    payload: PartialReplyPayload,
+  ) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onReasoningStream?: (
+    payload: ReasoningStreamPayload,
+  ) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onReasoningProgress?: (payload: { progressTokens: number }) => Promise<void> | void;
   streamReasoningInNonStreamModes?: boolean;
-  /** Called when a thinking/reasoning block ends. */
-  onReasoningEnd?: () => Promise<void> | void;
-  /** Called when a new assistant message starts (e.g., after tool call or thinking block). */
-  onAssistantMessageStart?: () => Promise<void> | void;
-  /** Called synchronously when a block reply is logically emitted, before async
-   * delivery drains. Useful for channels that need to rotate preview state at
-   * block boundaries without waiting for transport acks. */
-  onBlockReplyQueued?: (payload: ReplyPayload, context?: BlockReplyContext) => Promise<void> | void;
+  onReasoningEnd?: () => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onAssistantMessageStart?: (
+    assistantMessageIndex?: number,
+  ) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onBlockReplyQueued?: (
+    payload: ReplyPayload,
+    context?: BlockReplyContext,
+  ) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
   onBlockReply?: (payload: ReplyPayload, context?: BlockReplyContext) => Promise<void> | void;
-  onToolResult?: (payload: ReplyPayload) => Promise<void> | void;
-  /** Called when a tool phase starts/updates, before summary payloads are emitted. */
+  onPreparedBlockReply?: (
+    plan: OutboundPayloadPlan,
+    context?: BlockReplyContext,
+  ) => Promise<void> | void;
+  onToolResult?: (
+    payload: ReplyPayload,
+  ) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
   onToolStart?: (payload: {
     itemId?: string;
     toolCallId?: string;
@@ -157,8 +311,7 @@ export type GetReplyOptions = {
     phase?: string;
     args?: Record<string, unknown>;
     detailMode?: "explain" | "raw";
-  }) => Promise<void> | void;
-  /** Called when a concrete work item starts, updates, or completes. */
+  }) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
   onItemEvent?: (payload: {
     itemId?: string;
     toolCallId?: string;
@@ -170,53 +323,46 @@ export type GetReplyOptions = {
     summary?: string;
     progressText?: string;
     meta?: string;
+    commandBearing?: boolean;
     approvalId?: string;
     approvalSlug?: string;
-  }) => Promise<void> | void;
-  /** In progress mode, classify Claude pre-tool text; true also renders it as commentary. */
+    suppressDurableProgress?: true;
+    hideFromChannelProgress?: boolean;
+    suppressChannelProgress?: boolean;
+  }) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onNarrationUpdate?: (payload: { text: string }) => Promise<void> | void;
+  onProgressNarratorLifecycle?: (lifecycle: {
+    beginTurn: () => void;
+    stopTurn: () => void;
+  }) => void;
+  isProgressDraftVisible?: () => boolean;
+  narrationHideCommandText?: boolean;
   commentaryProgressEnabled?: boolean;
-  /** Deliver durable reasoning payloads to channels that own a separate reasoning lane. */
+  progressPreambleEnabled?: boolean;
   reasoningPayloadsEnabled?: boolean;
-  /** Deliver durable commentary (💬) payloads to channels that own a separate commentary lane. */
   commentaryPayloadsEnabled?: boolean;
-  /** Called when the agent emits a structured plan update. */
+  shouldDeliverCommentaryPayloads?: () => boolean;
   onPlanUpdate?: (payload: {
     phase?: string;
     title?: string;
     explanation?: string;
-    steps?: string[];
+    explanationFormat?: "plain";
+    steps?: AgentPlanStep[];
     source?: string;
-  }) => Promise<void> | void;
-  /** Called when an approval becomes pending or resolves. */
-  onApprovalEvent?: (payload: {
-    phase?: string;
-    kind?: string;
-    status?: string;
-    title?: string;
-    itemId?: string;
-    toolCallId?: string;
-    approvalId?: string;
-    approvalSlug?: string;
-    command?: string;
-    host?: string;
-    reason?: string;
-    scope?: "turn" | "session";
-    message?: string;
-  }) => Promise<void> | void;
-  /** Called when command output streams or completes. */
-  onCommandOutput?: (payload: {
-    itemId?: string;
-    phase?: string;
-    title?: string;
-    toolCallId?: string;
-    name?: string;
-    output?: string;
-    status?: string;
-    exitCode?: number | null;
-    durationMs?: number;
-    cwd?: string;
-  }) => Promise<void> | void;
-  /** Called when a patch completes with a file summary. */
+  }) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onApprovalEvent?: (
+    payload: Partial<Omit<AgentApprovalEventData, "phase" | "kind" | "status">> & {
+      phase?: string;
+      kind?: string;
+      status?: string;
+    },
+  ) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onCommandOutput?: (
+    payload: Partial<Omit<AgentCommandOutputEventFields, "phase" | "status">> & {
+      phase?: string;
+      status?: string;
+    },
+  ) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
   onPatchSummary?: (payload: {
     itemId?: string;
     phase?: string;
@@ -227,38 +373,38 @@ export type GetReplyOptions = {
     modified?: string[];
     deleted?: string[];
     summary?: string;
-  }) => Promise<void> | void;
-  /** Called when context auto-compaction starts (allows UX feedback during the pause). */
-  onCompactionStart?: () => Promise<void> | void;
-  /** Called when context auto-compaction completes. */
-  onCompactionEnd?: () => Promise<void> | void;
-  /** Called when the actual model is selected (including after fallback).
-   * Use this to get model/provider/thinkLevel for responsePrefix template interpolation. */
-  onModelSelected?: (ctx: ModelSelectedContext) => void;
-  /**
-   * Controls whether normal assistant replies are automatically delivered to
-   * the source conversation. `message_tool_only` prefers message-tool visible
-   * delivery and keeps normal final text, block output, and preview output
-   * private unless dispatch explicitly marks a source reply as deliverable.
-   */
+  }) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onCompactionStart?: () => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onCompactionEnd?: (payload?: {
+    completed: boolean;
+  }) => Promise<ProgressCallbackResult> | ProgressCallbackResult;
+  onModelSelected?: (ctx: {
+    provider: string;
+    model: string;
+    thinkLevel: string | undefined;
+    agentRuntime?: string;
+    cliExecution?: boolean;
+  }) => void;
   sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
-  /** Starts delivery tracking when this turn later drains as a queued followup. */
+  taskSuggestionDeliveryMode?: TaskSuggestionDeliveryMode;
   queuedDeliveryCorrelations?: QueuedReplyDeliveryCorrelation[];
-  /** Tracks ownership transfer when this turn later drains as a queued followup. */
-  queuedFollowupLifecycle?: QueuedReplyLifecycle;
-  /** Allow channel-owned progress UI while final/source reply delivery remains message-tool-only. */
+  onReplyPending?: () => void;
+  onQueuedFollowupAdmitted?: () => Promise<void> | void;
+  onQueuedFollowupSettled?: (
+    outcome?: RecordedAgentRunTerminalOutcome,
+    delivered?: boolean,
+  ) => Promise<void> | void;
+  adoptQueuedFollowupProgressDraft?: (
+    payload: ReplyPayload,
+    adopt: ProgressContinuationCapability["adopt"],
+  ) => Promise<boolean> | boolean;
   allowProgressCallbacksWhenSourceDeliverySuppressed?: boolean;
-  /** Called when a suppressed source reply mode observes visible delivery through another path. */
   onObservedReplyDelivery?: () => Promise<void> | void;
-  /** Emit tool result summaries for channel-owned progress UI even when verbose is off. */
   forceToolResultProgress?: boolean;
   disableBlockStreaming?: boolean;
-  /** Timeout for block reply delivery (ms). */
   blockReplyTimeoutMs?: number;
-  /** If provided, only load these skills for this session (empty = no skills). */
   skillFilter?: string[];
-  /** Mutable ref to track if a reply was sent (for Slack "first" threading mode). */
   hasRepliedRef?: { value: boolean };
-  /** Override agent timeout in seconds (0 = no timeout). Threads through to resolveAgentTimeoutMs. */
   timeoutOverrideSeconds?: number;
+  timeoutOverrideMs?: number;
 };

@@ -1,350 +1,245 @@
-// Openrouter OAuth tests cover PKCE exchange and auth profile output.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import type { ProviderAuthContext } from "openclaw/plugin-sdk/plugin-entry";
-import { describe, expect, it, vi } from "vitest";
-import {
-  buildOpenRouterOAuthAuthorizeUrl,
-  buildOpenRouterOAuthRedirectUri,
-  exchangeOpenRouterOAuthCode,
-  loginOpenRouterOAuth,
-  OPENROUTER_OAUTH_CALLBACK_PATH,
-  OPENROUTER_OAUTH_CALLBACK_PORT,
-  OPENROUTER_OAUTH_CHOICE_ID,
-  OPENROUTER_OAUTH_CODE_CHALLENGE_METHOD,
-  OPENROUTER_OAUTH_REDIRECT_URI,
-  OPENROUTER_OAUTH_TOKEN_URL,
-  parseOpenRouterOAuthCallbackInput,
-  waitForOpenRouterOAuthCallback,
-} from "./oauth.js";
+import * as providerAuth from "openclaw/plugin-sdk/provider-auth";
+import * as oauth from "openclaw/plugin-sdk/provider-auth-runtime";
+import * as oauthRuntime from "openclaw/plugin-sdk/provider-oauth-runtime";
+import * as ssrf from "openclaw/plugin-sdk/ssrf-runtime";
+import { oversizedJsonResponse } from "openclaw/plugin-sdk/test-fixtures";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createOpenRouterOAuthAuthMethod } from "./oauth.js";
 
-function jsonResponse(value: unknown, init?: ResponseInit): Response {
-  return new Response(JSON.stringify(value), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-    ...init,
+const REDIRECT = "http://localhost:3000/openrouter-oauth/callback";
+const AUTH = "https://openrouter.ai/auth";
+const DENIED = "Sign-in was not allowed. Go back to the sign-in page and allow access.";
+const WRONG_ATTEMPT = "This address belongs to a different sign-in attempt.";
+const realPkce = providerAuth.generatePkceVerifierChallenge;
+const fetchImpl = vi.fn<typeof fetch>();
+const wait = vi.fn<typeof oauth.waitForLocalOAuthCallback>();
+const release = vi.fn(async () => undefined);
+const redirect = (query = "state=state-1&code=AUTHCODE") => `${REDIRECT}?${query}`;
+const login = (ctx: ProviderAuthContext) => createOpenRouterOAuthAuthMethod().run(ctx);
+
+beforeEach(() => {
+  fetchImpl.mockReset().mockImplementation(async () => Response.json({ key: "fixture-key" }));
+  wait.mockReset().mockImplementation(async (params) => {
+    const result = await oauth.waitForOAuthRedirect({
+      server: {
+        waitForCallback: () => Promise.withResolvers<never>().promise,
+      },
+      paste: params.paste,
+      expectedState: params.expectedState,
+    });
+    if (result.type !== "authorization_code") {
+      throw new Error("Expected authorization code");
+    }
+    return { code: result.code, state: result.state };
   });
-}
-
-function boundedTextErrorResponse(
-  body: string,
-  status = 502,
-): {
-  response: Response;
-  cancel: ReturnType<typeof vi.fn>;
-  releaseLock: ReturnType<typeof vi.fn>;
-  text: ReturnType<typeof vi.fn>;
-} {
-  const encoded = new TextEncoder().encode(body);
-  let read = false;
-  const cancel = vi.fn(async () => undefined);
-  const releaseLock = vi.fn();
-  const text = vi.fn(async () => {
-    throw new Error("response.text() should not be called");
+  vi.spyOn(providerAuth, "generatePkceVerifierChallenge").mockReturnValue({
+    verifier: "verifier-1",
+    challenge: "challenge-1",
   });
-  const response = {
-    ok: false,
-    status,
-    headers: new Headers(),
-    body: {
-      getReader: () => ({
-        read: async () => {
-          if (read) {
-            return { done: true, value: undefined };
-          }
-          read = true;
-          return { done: false, value: encoded };
-        },
-        cancel,
-        releaseLock,
-      }),
-    },
-    text,
-  } as unknown as Response;
+  vi.spyOn(oauthRuntime, "generateOAuthState").mockReturnValue("state-1");
+  vi.spyOn(oauth, "waitForLocalOAuthCallback").mockImplementation(wait);
+  vi.spyOn(ssrf, "fetchWithSsrFGuard").mockImplementation(async ({ url, init, beforeRequest }) => {
+    beforeRequest?.();
+    return { response: await fetchImpl(url, init), finalUrl: url, release };
+  });
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  release.mockClear();
+});
 
-  return { response, cancel, releaseLock, text };
-}
-
-function oversizedJsonResponse(): { response: Response; wasCanceled: () => boolean } {
-  let canceled = false;
-  const body = new TextEncoder().encode(`{"key":"${"x".repeat(16 * 1024 * 1024)}"}`);
-  return {
-    response: new Response(
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(body);
-        },
-        cancel() {
-          canceled = true;
-        },
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } },
-    ),
-    wasCanceled: () => canceled,
-  };
-}
-
-function requestUrl(input: RequestInfo | URL): string {
-  if (typeof input === "string") {
-    return input;
-  }
-  if (input instanceof URL) {
-    return input.href;
-  }
-  return input.url;
-}
-
-function requestJsonBody(init: RequestInit | undefined): Record<string, unknown> {
-  if (typeof init?.body !== "string") {
-    throw new Error("expected JSON request body");
-  }
-  return JSON.parse(init.body) as Record<string, unknown>;
-}
-
-function createOpenRouterOAuthContext(params: {
-  isRemote: boolean;
-  redirectInput?: string;
-  openUrl?: (url: string) => Promise<void>;
-}) {
-  const progress = {
-    update: vi.fn(),
-    stop: vi.fn(),
-  };
-  const note = vi.fn<(message: string, title?: string) => Promise<void>>(async () => undefined);
-  const text = vi.fn<(prompt: { message: string; placeholder?: string }) => Promise<string>>(
-    async () =>
-      params.redirectInput ?? `${OPENROUTER_OAUTH_REDIRECT_URI}?state=state-1&code=AUTHCODE`,
-  );
+function context(isRemote = true, input = redirect()) {
+  const progress = { update: vi.fn(), stop: vi.fn() };
+  const text = vi.fn<ProviderAuthContext["prompter"]["text"]>(async () => input);
+  const note = vi.fn(async () => undefined);
   const log = vi.fn<(message: string) => void>();
-  const openUrl = params.openUrl ?? vi.fn<(url: string) => Promise<void>>(async () => undefined);
-
+  const openUrl = vi.fn(async (_url: string) => undefined);
   const ctx = {
     config: {},
-    isRemote: params.isRemote,
+    isRemote,
     openUrl,
-    prompter: {
-      note,
-      text,
-      progress: vi.fn(() => progress),
-    },
-    runtime: {
-      log,
-      error: vi.fn(),
-      exit: vi.fn(),
-    },
-    oauth: {
-      createVpsAwareHandlers: vi.fn(),
-    },
+    prompter: { text, note, progress: () => progress },
+    runtime: { log, error: vi.fn(), exit: vi.fn() },
+    oauth: { createVpsAwareHandlers: vi.fn() },
   } as unknown as ProviderAuthContext;
-
-  return { ctx, progress, note, text, log, openUrl };
+  return { ctx, progress, text, note, log, openUrl };
+}
+function local(callback: typeof oauth.waitForLocalOAuthCallback) {
+  const fixture = context(false);
+  wait.mockImplementation(callback);
+  return { ...fixture, run: () => login(fixture.ctx) };
+}
+function requestBody() {
+  const body = fetchImpl.mock.calls[0]?.[1]?.body;
+  assert(typeof body === "string", "Expected JSON request body");
+  return JSON.parse(body) as Record<string, unknown>;
+}
+function authUrl(value: string, target = REDIRECT) {
+  const url = new URL(value);
+  const callback = new URL(url.searchParams.get("callback_url") ?? "");
+  expect(url.origin + url.pathname).toBe(AUTH);
+  expect(callback.origin + callback.pathname).toBe(target);
+  expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+  return { url, callback };
+}
+function exchange(response: Response) {
+  fetchImpl.mockResolvedValueOnce(response);
+  return login(context().ctx);
 }
 
-describe("OpenRouter OAuth", () => {
-  it("builds the documented PKCE authorize URL", () => {
-    const url = new URL(
-      buildOpenRouterOAuthAuthorizeUrl({ codeChallenge: "challenge-1", state: "state-1" }),
+it("uses hosted authorization with real PKCE and no manual prompt or loopback", async () => {
+  vi.mocked(providerAuth.generatePkceVerifierChallenge).mockImplementation(realPkce);
+  fetchImpl.mockResolvedValueOnce(Response.json({ key: "fixture-key", user_id: "user-1" }));
+  const { ctx, text, note, log, openUrl } = context();
+  let challenge: string | null = null;
+  ctx.oauth.authorize = async ({ state, timeoutMs, buildAuthorizationUrl }) => {
+    expect(state).not.toBe("");
+    expect(timeoutMs).toBe(5 * 60 * 1000);
+    const { url, callback } = authUrl(
+      buildAuthorizationUrl("https://gateway.example.com/auth/callback?flow=hosted-1"),
+      "https://gateway.example.com/auth/callback",
     );
-    const callbackUrl = new URL(url.searchParams.get("callback_url") ?? "");
-
-    expect(url.origin + url.pathname).toBe("https://openrouter.ai/auth");
-    expect(callbackUrl.origin + callbackUrl.pathname).toBe(OPENROUTER_OAUTH_REDIRECT_URI);
-    expect(callbackUrl.searchParams.get("state")).toBe("state-1");
-    expect(url.searchParams.get("code_challenge")).toBe("challenge-1");
-    expect(url.searchParams.get("code_challenge_method")).toBe(
-      OPENROUTER_OAUTH_CODE_CHALLENGE_METHOD,
-    );
-    expect(OPENROUTER_OAUTH_REDIRECT_URI).toContain(`:${OPENROUTER_OAUTH_CALLBACK_PORT}/`);
-    expect(OPENROUTER_OAUTH_REDIRECT_URI).toContain(OPENROUTER_OAUTH_CALLBACK_PATH);
-  });
-
-  it("parses state-bound OpenRouter redirect URLs and query strings", () => {
-    expect(
-      parseOpenRouterOAuthCallbackInput(
-        `${OPENROUTER_OAUTH_REDIRECT_URI}?state=state-1&code=AUTHCODE`,
-        "state-1",
-      ),
-    ).toEqual({ code: "AUTHCODE", state: "state-1" });
-    expect(parseOpenRouterOAuthCallbackInput("state=state-1&code=AUTHCODE", "state-1")).toEqual({
-      code: "AUTHCODE",
-      state: "state-1",
-    });
-    expect(buildOpenRouterOAuthRedirectUri({ state: "state-1" })).toBe(
-      `${OPENROUTER_OAUTH_REDIRECT_URI}?state=state-1`,
-    );
-    expect(() =>
-      parseOpenRouterOAuthCallbackInput(
-        `${OPENROUTER_OAUTH_REDIRECT_URI}?code=AUTHCODE`,
-        "state-1",
-      ),
-    ).toThrow("Missing OpenRouter OAuth state");
-    expect(() =>
-      parseOpenRouterOAuthCallbackInput(
-        `${OPENROUTER_OAUTH_REDIRECT_URI}?state=wrong&code=AUTHCODE`,
-        "state-1",
-      ),
-    ).toThrow("OpenRouter OAuth state mismatch");
-    expect(() => parseOpenRouterOAuthCallbackInput("AUTHCODE", "state-1")).toThrow(
-      "Paste the full OpenRouter redirect URL",
-    );
-  });
-
-  it("exchanges an authorization code for the issued OpenRouter API key", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
-      expect(requestUrl(url)).toBe(OPENROUTER_OAUTH_TOKEN_URL);
-      expect(init?.method).toBe("POST");
-      expect(new Headers(init?.headers).get("content-type")).toBe("application/json");
-      expect(requestJsonBody(init)).toEqual({
-        code: "AUTHCODE",
-        code_verifier: "verifier-1",
-        code_challenge_method: OPENROUTER_OAUTH_CODE_CHALLENGE_METHOD,
-      });
-      return jsonResponse({ key: "sk-or-v1-test", user_id: "user-1" });
-    });
-
-    await expect(
-      exchangeOpenRouterOAuthCode({
-        code: "AUTHCODE",
-        codeVerifier: "verifier-1",
-        fetchImpl,
-      }),
-    ).resolves.toEqual({
-      key: "sk-or-v1-test",
-      userId: "user-1",
-    });
-  });
-
-  it("bounds successful OpenRouter OAuth responses", async () => {
-    const oversized = oversizedJsonResponse();
-
-    await expect(
-      exchangeOpenRouterOAuthCode({
-        code: "AUTHCODE",
-        codeVerifier: "verifier-1",
-        fetchImpl: vi.fn(async () => oversized.response),
-      }),
-    ).rejects.toThrow("OpenRouter OAuth key exchange: JSON response exceeds 16777216 bytes");
-    expect(oversized.wasCanceled()).toBe(true);
-  });
-
-  it("surfaces OpenRouter OAuth exchange errors without credential material", async () => {
-    const fetchImpl = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        jsonResponse({ error: "Invalid code or code_verifier" }, { status: 403 }),
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({ error: { message: "Invalid code", code: 400 } }, { status: 400 }),
-      );
-
-    await expect(
-      exchangeOpenRouterOAuthCode({
-        code: "bad-code",
-        codeVerifier: "bad-verifier",
-        fetchImpl,
-      }),
-    ).rejects.toThrow("OpenRouter OAuth key exchange failed (403): Invalid code or code_verifier");
-    await expect(
-      exchangeOpenRouterOAuthCode({
-        code: "bad-code",
-        codeVerifier: "bad-verifier",
-        fetchImpl,
-      }),
-    ).rejects.toThrow("OpenRouter OAuth key exchange failed (400): Invalid code");
-  });
-
-  it("bounds OpenRouter OAuth exchange error bodies without requiring response.text()", async () => {
-    const errorResponse = boundedTextErrorResponse(
-      `${"openrouter denied ".repeat(1024)}tail-marker`,
-      502,
-    );
-    const fetchImpl = vi.fn<typeof fetch>(async () => errorResponse.response);
-
-    let error: unknown;
-    try {
-      await exchangeOpenRouterOAuthCode({
-        code: "bad-code",
-        codeVerifier: "bad-verifier",
-        fetchImpl,
-      });
-    } catch (caught) {
-      error = caught;
-    }
-
-    expect(error).toBeInstanceOf(Error);
-    const message = (error as Error).message;
-    expect(message).toContain("OpenRouter OAuth key exchange failed (502): openrouter denied");
-    expect(message).not.toContain("tail-marker");
-    expect(errorResponse.text).not.toHaveBeenCalled();
-    expect(errorResponse.cancel).toHaveBeenCalledTimes(1);
-    expect(errorResponse.releaseLock).toHaveBeenCalledTimes(1);
-  });
-
-  it("stores a browser OAuth result as the default OpenRouter API-key profile", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () =>
-      jsonResponse({ key: "sk-or-v1-test", user_id: "user-1" }),
-    );
-    const { ctx, progress, text, log, openUrl } = createOpenRouterOAuthContext({
-      isRemote: true,
-    });
-
-    const result = await loginOpenRouterOAuth(ctx, {
-      createPkce: () => ({ verifier: "verifier-1", challenge: "challenge-1" }),
-      createState: () => "state-1",
-      fetchImpl,
-    });
-
-    expect(openUrl).not.toHaveBeenCalled();
-    expect(log.mock.calls[0]?.[0]).toContain("https://openrouter.ai/auth?");
-    expect(text).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: "Paste the OpenRouter redirect URL",
-      }),
-    );
-    expect(result.defaultModel).toBe("openrouter/auto");
-    expect(result.profiles).toEqual([
-      {
-        profileId: "openrouter:default",
-        credential: {
-          type: "api_key",
-          provider: "openrouter",
-          key: "sk-or-v1-test",
-          displayName: "OpenRouter user-1",
-          metadata: {
-            authFlow: "oauth-pkce",
-            userId: "user-1",
-          },
-        },
+    expect(Object.fromEntries(callback.searchParams)).toEqual({ flow: "hosted-1", state });
+    challenge = url.searchParams.get("code_challenge");
+    return { code: "HOSTEDCODE", state };
+  };
+  expect((await login(ctx)).profiles).toMatchObject([
+    {
+      profileId: "openrouter:default",
+      credential: {
+        type: "api_key",
+        provider: "openrouter",
+        key: "fixture-key",
+        displayName: "OpenRouter user-1",
+        metadata: { authFlow: "oauth-pkce", userId: "user-1" },
       },
-    ]);
-    expect(progress.stop).toHaveBeenCalledWith("OpenRouter OAuth complete");
+    },
+  ]);
+  for (const unused of [wait, text, note, log, openUrl]) {
+    expect(unused).not.toHaveBeenCalled();
+  }
+  expect(fetchImpl.mock.calls[0]?.[0]).toBe("https://openrouter.ai/api/v1/auth/keys");
+  expect(fetchImpl.mock.calls[0]?.[1]?.method).toBe("POST");
+  expect(new Headers(fetchImpl.mock.calls[0]?.[1]?.headers).get("content-type")).toBe(
+    "application/json",
+  );
+  expect(ssrf.fetchWithSsrFGuard).toHaveBeenCalledWith(
+    expect.objectContaining({ mode: "trusted_env_proxy" }),
+  );
+  const body = requestBody();
+  expect(body).toEqual({
+    code: "HOSTEDCODE",
+    code_verifier: expect.any(String),
+    code_challenge_method: "S256",
   });
+  const verifier = body.code_verifier;
+  assert(typeof verifier === "string");
+  expect(verifier).toMatch(/^[A-Za-z0-9_-]{43,128}$/);
+  expect(challenge).toBe(createHash("sha256").update(verifier).digest("base64url"));
+  expect(release).toHaveBeenCalledOnce();
+});
 
-  it("uses the local callback path before opening the browser locally", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () => jsonResponse({ key: "sk-or-v1-test" }));
-    const waitForCallback = vi.fn<typeof waitForOpenRouterOAuthCallback>(async () => ({
-      code: "AUTHCODE",
-      state: "state-1",
-    }));
-    const { ctx, openUrl, text } = createOpenRouterOAuthContext({ isRemote: false });
-
-    await loginOpenRouterOAuth(ctx, {
-      createPkce: () => ({ verifier: "verifier-1", challenge: "challenge-1" }),
-      createState: () => "state-1",
-      fetchImpl,
-      waitForCallback,
-    });
-
-    expect(waitForCallback).toHaveBeenCalledWith(
-      expect.objectContaining({ expectedState: "state-1" }),
-    );
-
-    expect(waitForCallback.mock.invocationCallOrder[0]).toBeLessThan(
-      (openUrl as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0] ?? Number.MAX_SAFE_INTEGER,
-    );
-    expect(openUrl).toHaveBeenCalledWith(expect.stringContaining("https://openrouter.ai/auth?"));
-    expect(text).not.toHaveBeenCalled();
+it("keeps malformed manual input correctable before exchanging a credential", async () => {
+  const { ctx, text } = context();
+  text.mockImplementationOnce(async ({ validate }) => {
+    for (const value of [
+      "chrome-error://chromewebdata/",
+      "state=other&code=AUTHCODE",
+      `${AUTH}?callback_url=${encodeURIComponent(REDIRECT)}`,
+      redirect("state=state-1&error=access_denied"),
+    ]) {
+      expect(validate?.(value)).toEqual(expect.any(String));
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+    expect(validate?.(redirect())).toBeUndefined();
+    return redirect();
   });
+  expect((await login(ctx)).profiles).toMatchObject([{ credential: { key: "fixture-key" } }]);
+});
 
-  it("exposes stable auth choice metadata", () => {
-    expect(OPENROUTER_OAUTH_CHOICE_ID).toBe("openrouter-oauth");
+it.each([
+  [redirect(), undefined],
+  ["AUTHCODE", undefined],
+  [redirect("state=wrong&code=AUTHCODE"), WRONG_ATTEMPT],
+  [redirect("error=access_denied&error_description=Denied"), DENIED],
+])("checks the pasted redirect %s against the state inside callback_url", async (input, error) => {
+  const result = login(context(true, input).ctx);
+  if (error) {
+    await expect(result).rejects.toThrow(error);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  } else {
+    await expect(result).resolves.toMatchObject({ defaultModel: "openrouter/auto" });
+  }
+});
+
+it("bounds successful OAuth response bodies and releases transport", async () => {
+  const oversized = oversizedJsonResponse({ chunkCount: 2, chunkSize: 16 * 1024 * 1024 + 10 });
+  await expect(exchange(oversized.response)).rejects.toThrow(
+    "JSON response exceeds 16777216 bytes",
+  );
+  expect(oversized.wasCanceled()).toBe(true);
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it.each([
+  [403, "Invalid code or code_verifier", "Invalid code or code_verifier"],
+  [400, { message: "Invalid code", code: 400 }, "Invalid code"],
+] as const)("surfaces HTTP %s exchange errors", async (status, error, message) => {
+  await expect(exchange(Response.json({ error }, { status }))).rejects.toThrow(
+    `OpenRouter OAuth key exchange failed (${status}): ${message}`,
+  );
+});
+
+it("bounds plain-text OAuth error bodies without response.text()", async () => {
+  const response = new Response(`${"openrouter denied ".repeat(1024)}tail-marker`, { status: 502 });
+  const reader = response.body!.getReader();
+  const cancel = vi.spyOn(reader, "cancel");
+  const releaseLock = vi.spyOn(reader, "releaseLock");
+  vi.spyOn(response.body!, "getReader").mockReturnValue(reader);
+  const text = vi.spyOn(response, "text");
+  const error: unknown = await exchange(response).catch((caught: unknown) => caught);
+  assert(error instanceof Error);
+  expect(error.message).toContain("OpenRouter OAuth key exchange failed (502): openrouter denied");
+  expect(error.message).not.toContain("tail-marker");
+  expect(text).not.toHaveBeenCalled();
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(releaseLock).toHaveBeenCalledOnce();
+});
+
+it("exchanges the local callback code and keeps listening after a refusal", async () => {
+  const { run, openUrl, text, progress } = local(async (params) => {
+    params.onProgress?.(DENIED, "consent_denied");
+    return { code: "AUTHCODE", state: "state-1" };
   });
+  await run();
+  expect(wait).toHaveBeenCalledWith(
+    expect.objectContaining({
+      expectedState: "state-1",
+      port: 3000,
+      callbackPath: "/openrouter-oauth/callback",
+      redirectUri: REDIRECT,
+      onProgress: expect.any(Function),
+    }),
+  );
+  expect(progress.update).toHaveBeenCalledWith(DENIED, "consent_denied");
+  const { url, callback } = authUrl(openUrl.mock.calls[0]![0]);
+  expect(callback.searchParams.get("state")).toBe("state-1");
+  expect(url.searchParams.get("code_challenge")).toBe("challenge-1");
+  expect(text).not.toHaveBeenCalled();
+  expect(requestBody()).toEqual({
+    code: "AUTHCODE",
+    code_verifier: "verifier-1",
+    code_challenge_method: "S256",
+  });
+});
+
+it("completes local sign-in from paste when the loopback receives no request", async () => {
+  const { ctx, text, openUrl } = context(false);
+  await expect(login(ctx)).resolves.toMatchObject({ defaultModel: "openrouter/auto" });
+  expect(text).toHaveBeenCalledOnce();
+  expect(openUrl).toHaveBeenCalledOnce();
+  expect(requestBody().code).toBe("AUTHCODE");
 });

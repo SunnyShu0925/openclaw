@@ -1,27 +1,60 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   cleanSchemaForGemini,
+  cleanSchemaForLlamacppGbnf,
+  findLlamacppGbnfSchemaViolations,
+  findOpenAIStrictSchemaViolations,
   GEMINI_UNSUPPORTED_SCHEMA_KEYWORDS,
+  extractToolSchemaModelCompat,
+  resolveGeminiUnsupportedSchemaKeywords,
+  getPublishedRuntimeToolInputSchema,
+  normalizeOpenAIStrictCompatSchema,
+  inheritToolSchemaTruncation,
+  SCHEMA_MAP_KEYS,
+  SCHEMA_NESTED_KEYS,
   stripUnsupportedSchemaKeywords,
-} from "@openclaw/ai/internal/openai";
-// Provider tool helpers expose shared tool-call payload contracts for provider plugins.
+  truncateToolSchemaDepth,
+  reportToolSchemaTruncation,
+  wasToolSchemaTruncated,
+} from "@openclaw/ai/internal/tool-schema";
+import { isRecord as isSchemaRecord } from "@openclaw/normalization-core/record-coerce";
 import type { TSchema } from "typebox";
+import { memoizeFrozenPlainDataProjection } from "../shared/immutable-data.js";
+import {
+  mergeLiteralSchemas,
+  readLiteralSchemaValues,
+  schemaAnnotationsOnly,
+} from "../shared/json-schema-literals.js";
+import { mapArrayIfChanged } from "../shared/map-array-if-changed.js";
 import type {
   AnyAgentTool,
   ProviderNormalizeToolSchemasContext,
   ProviderToolSchemaDiagnostic,
 } from "./plugin-entry.js";
 
-export { cleanSchemaForGemini, GEMINI_UNSUPPORTED_SCHEMA_KEYWORDS, stripUnsupportedSchemaKeywords };
+export {
+  normalizeOpenAIStrictCompatSchema,
+  cleanSchemaForGemini,
+  cleanSchemaForLlamacppGbnf,
+  findLlamacppGbnfSchemaViolations,
+  findOpenAIStrictSchemaViolations,
+  GEMINI_UNSUPPORTED_SCHEMA_KEYWORDS,
+  SCHEMA_MAP_KEYS,
+  SCHEMA_NESTED_KEYS,
+  stripUnsupportedSchemaKeywords,
+};
 
-/**
- * Finds unsupported JSON-schema keywords and reports their nested schema paths.
- */
 export function findUnsupportedSchemaKeywords(
-  /** JSON schema node to inspect recursively. */
   schema: unknown,
-  /** Dot/bracket path prefix used in returned diagnostics. */
   path: string,
-  /** Schema keywords unsupported by the target provider family. */
+  unsupportedKeywords: ReadonlySet<string>,
+): string[] {
+  return inspectSchemaKeywords(truncateToolSchemaDepth(schema), path, unsupportedKeywords);
+}
+
+function inspectSchemaKeywords(
+  schema: unknown,
+  path: string,
   unsupportedKeywords: ReadonlySet<string>,
 ): string[] {
   if (!schema || typeof schema !== "object") {
@@ -29,19 +62,15 @@ export function findUnsupportedSchemaKeywords(
   }
   if (Array.isArray(schema)) {
     return schema.flatMap((item, index) =>
-      findUnsupportedSchemaKeywords(item, `${path}[${index}]`, unsupportedKeywords),
+      inspectSchemaKeywords(item, `${path}[${index}]`, unsupportedKeywords),
     );
   }
   const record = schema as Record<string, unknown>;
   const violations: string[] = [];
-  const properties =
-    record.properties && typeof record.properties === "object" && !Array.isArray(record.properties)
-      ? (record.properties as Record<string, unknown>)
-      : undefined;
-  if (properties) {
-    for (const [key, value] of Object.entries(properties)) {
+  if (isSchemaRecord(record.properties)) {
+    for (const [key, value] of Object.entries(record.properties)) {
       violations.push(
-        ...findUnsupportedSchemaKeywords(value, `${path}.properties.${key}`, unsupportedKeywords),
+        ...inspectSchemaKeywords(value, `${path}.properties.${key}`, unsupportedKeywords),
       );
     }
   }
@@ -52,84 +81,106 @@ export function findUnsupportedSchemaKeywords(
     if (unsupportedKeywords.has(key)) {
       violations.push(`${path}.${key}`);
     }
-    if (value && typeof value === "object") {
-      violations.push(
-        ...findUnsupportedSchemaKeywords(value, `${path}.${key}`, unsupportedKeywords),
-      );
+    if (SCHEMA_MAP_KEYS.has(key) && isSchemaRecord(value)) {
+      for (const [name, child] of Object.entries(value)) {
+        violations.push(
+          ...inspectSchemaKeywords(child, `${path}.${key}.${name}`, unsupportedKeywords),
+        );
+      }
+    } else if (SCHEMA_NESTED_KEYS.has(key)) {
+      violations.push(...inspectSchemaKeywords(value, `${path}.${key}`, unsupportedKeywords));
     }
   }
   return violations;
 }
 
-/**
- * Rewrites tool schemas into Gemini-compatible JSON schema before provider dispatch.
- */
-export function normalizeGeminiToolSchemas(
-  /** Provider tool-schema normalization context containing the active tool list. */
+function normalizeToolSchemasIfChanged(
   ctx: ProviderNormalizeToolSchemasContext,
+  normalizeSchema: (schema: unknown, toolName?: string) => unknown,
 ): AnyAgentTool[] {
   return ctx.tools.map((tool) => {
     if (!tool.parameters || typeof tool.parameters !== "object") {
       return tool;
     }
-    return {
-      ...tool,
-      parameters: cleanSchemaForGemini(tool.parameters),
-    };
+    const bounded = truncateToolSchemaDepth(tool.parameters, tool.name);
+    const parameters = inheritToolSchemaTruncation(bounded, normalizeSchema(bounded, tool.name));
+    return parameters === tool.parameters
+      ? tool
+      : {
+          ...tool,
+          parameters: parameters as TSchema,
+        };
   });
 }
 
-/**
- * Reports Gemini-incompatible schema keywords without mutating tool definitions.
- */
-export function inspectGeminiToolSchemas(
-  /** Provider tool-schema inspection context containing the active tool list. */
+function inspectToolSchemas(
   ctx: ProviderNormalizeToolSchemasContext,
+  inspect: (schema: unknown, path: string) => string[],
 ): ProviderToolSchemaDiagnostic[] {
   return ctx.tools.flatMap((tool, toolIndex) => {
-    const violations = findUnsupportedSchemaKeywords(
-      tool.parameters,
+    const violations = inspect(
+      truncateToolSchemaDepth(tool.parameters, tool.name),
       `${tool.name}.parameters`,
-      GEMINI_UNSUPPORTED_SCHEMA_KEYWORDS,
     );
-    if (violations.length === 0) {
-      return [];
-    }
-    return [{ toolName: tool.name, toolIndex, violations }];
+    return violations.length > 0 ? [{ toolName: tool.name, toolIndex, violations }] : [];
   });
 }
 
-/**
- * Rewrites OpenAI-native tool schemas to satisfy strict object-schema requirements.
- */
+export function normalizeGeminiToolSchemas(
+  ctx: ProviderNormalizeToolSchemasContext,
+): AnyAgentTool[] {
+  const policy = extractToolSchemaModelCompat(ctx.model)?.geminiToolSchema;
+  return normalizeToolSchemasIfChanged(ctx, (schema, name) =>
+    cleanSchemaForGemini(schema, name, policy),
+  );
+}
+
+export function inspectGeminiToolSchemas(
+  ctx: ProviderNormalizeToolSchemasContext,
+): ProviderToolSchemaDiagnostic[] {
+  const unsupported = resolveGeminiUnsupportedSchemaKeywords(
+    extractToolSchemaModelCompat(ctx.model)?.geminiToolSchema,
+  );
+  return inspectToolSchemas(ctx, (schema, path) =>
+    inspectSchemaKeywords(schema, path, unsupported),
+  );
+}
+
+export function normalizeLlamacppGbnfToolSchemas(
+  ctx: ProviderNormalizeToolSchemasContext,
+): AnyAgentTool[] {
+  return normalizeToolSchemasIfChanged(ctx, cleanSchemaForLlamacppGbnf);
+}
+
+export function inspectLlamacppGbnfToolSchemas(
+  ctx: ProviderNormalizeToolSchemasContext,
+): ProviderToolSchemaDiagnostic[] {
+  return inspectToolSchemas(ctx, findLlamacppGbnfSchemaViolations);
+}
+
+const normalizeOpenAIParameters = memoizeFrozenPlainDataProjection((schema: object) =>
+  normalizeOpenAIStrictCompatSchema(schema),
+);
+
 export function normalizeOpenAIToolSchemas(
-  /** Provider tool-schema normalization context used to detect native OpenAI strict routes. */
   ctx: ProviderNormalizeToolSchemasContext,
 ): AnyAgentTool[] {
   if (!shouldApplyOpenAIToolCompat(ctx)) {
     return ctx.tools;
   }
-  return ctx.tools.map((tool) => {
-    if (tool.parameters == null) {
-      return {
-        ...tool,
-        parameters: normalizeOpenAIStrictCompatSchema({}),
-      };
-    }
-    if (typeof tool.parameters !== "object") {
+  return mapArrayIfChanged(ctx.tools, (tool) => {
+    if (tool.parameters != null && typeof tool.parameters !== "object") {
       return tool;
     }
-    return {
-      ...tool,
-      parameters: normalizeOpenAIStrictCompatSchema(tool.parameters),
-    };
+    const source = tool.parameters ?? {};
+    const parameters = getPublishedRuntimeToolInputSchema(source)
+      ? normalizeOpenAIStrictCompatSchema(source, tool.name)
+      : normalizeOpenAIParameters(source);
+    if (wasToolSchemaTruncated(parameters)) {
+      reportToolSchemaTruncation(parameters, tool.name);
+    }
+    return parameters === tool.parameters ? tool : { ...tool, parameters };
   });
-}
-
-function normalizeOpenAIStrictCompatSchema(schema: unknown): TSchema {
-  return normalizeOpenAIStrictCompatSchemaRecursive(schema, {
-    promoteEmptyObject: true,
-  }) as TSchema;
 }
 
 function shouldApplyOpenAIToolCompat(ctx: ProviderNormalizeToolSchemasContext): boolean {
@@ -139,18 +190,8 @@ function shouldApplyOpenAIToolCompat(ctx: ProviderNormalizeToolSchemasContext): 
 
   if (provider === "openai") {
     if (api === "openai-responses") {
-      // Strict-schema normalization is only safe for the native OpenAI endpoint;
-      // OpenAI-compatible proxies may accept broader schemas or define their own rules.
       return !baseUrl || isOpenAIResponsesBaseUrl(baseUrl);
     }
-    return (
-      api === "openai-chatgpt-responses" &&
-      // Codex/ChatGPT Responses uses the same strict object-schema contract as native
-      // OpenAI Responses, but only on the known first-party backend URLs.
-      (!baseUrl || isOpenAIResponsesBaseUrl(baseUrl) || isOpenAICodexBaseUrl(baseUrl))
-    );
-  }
-  if (provider === "openai") {
     return (
       api === "openai-chatgpt-responses" &&
       (!baseUrl || isOpenAIResponsesBaseUrl(baseUrl) || isOpenAICodexBaseUrl(baseUrl))
@@ -167,261 +208,32 @@ function isOpenAICodexBaseUrl(baseUrl: string): boolean {
   return /^https:\/\/chatgpt\.com\/backend-api(?:\/|$)/i.test(baseUrl);
 }
 
-type NormalizeOpenAIStrictCompatOptions = {
-  promoteEmptyObject: boolean;
-};
-
-const OPENAI_STRICT_COMPAT_SCHEMA_MAP_KEYS = new Set([
-  "$defs",
-  "definitions",
-  "dependentSchemas",
-  "patternProperties",
-  "properties",
-]);
-
-const OPENAI_STRICT_COMPAT_SCHEMA_NESTED_KEYS = new Set([
-  "additionalProperties",
-  "allOf",
-  "anyOf",
-  "contains",
-  "else",
-  "if",
-  "items",
-  "not",
-  "oneOf",
-  "prefixItems",
-  "propertyNames",
-  "then",
-  "unevaluatedItems",
-  "unevaluatedProperties",
-]);
-
-function normalizeOpenAIStrictCompatSchemaMap(schema: unknown): unknown {
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
-    return schema;
-  }
-
-  let changed = false;
-  const normalized: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
-    const next = normalizeOpenAIStrictCompatSchemaRecursive(value, {
-      promoteEmptyObject: false,
-    });
-    normalized[key] = next;
-    changed ||= next !== value;
-  }
-  return changed ? normalized : schema;
-}
-
-function normalizeOpenAIStrictCompatSchemaRecursive(
-  schema: unknown,
-  options: NormalizeOpenAIStrictCompatOptions,
-): unknown {
-  if (Array.isArray(schema)) {
-    let changed = false;
-    const normalized = schema.map((entry) => {
-      const next = normalizeOpenAIStrictCompatSchemaRecursive(entry, {
-        promoteEmptyObject: false,
-      });
-      changed ||= next !== entry;
-      return next;
-    });
-    return changed ? normalized : schema;
-  }
-  if (!schema || typeof schema !== "object") {
-    return schema;
-  }
-
-  const record = schema as Record<string, unknown>;
-  let changed = false;
-  const normalized: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    const next = OPENAI_STRICT_COMPAT_SCHEMA_MAP_KEYS.has(key)
-      ? normalizeOpenAIStrictCompatSchemaMap(value)
-      : OPENAI_STRICT_COMPAT_SCHEMA_NESTED_KEYS.has(key)
-        ? normalizeOpenAIStrictCompatSchemaRecursive(value, {
-            promoteEmptyObject: false,
-          })
-        : value;
-    normalized[key] = next;
-    changed ||= next !== value;
-  }
-
-  if (Object.keys(normalized).length === 0) {
-    if (!options.promoteEmptyObject) {
-      return schema;
-    }
-    return {
-      type: "object",
-      properties: {},
-      required: [],
-      additionalProperties: false,
-    };
-  }
-
-  const hasObjectShapeHints =
-    !("type" in normalized) &&
-    ((normalized.properties &&
-      typeof normalized.properties === "object" &&
-      !Array.isArray(normalized.properties)) ||
-      Array.isArray(normalized.required));
-  if (hasObjectShapeHints) {
-    normalized.type = "object";
-    changed = true;
-  }
-  if (normalized.type === "object" && !("properties" in normalized)) {
-    normalized.properties = {};
-    changed = true;
-  }
-
-  const hasEmptyProperties =
-    normalized.properties &&
-    typeof normalized.properties === "object" &&
-    !Array.isArray(normalized.properties) &&
-    Object.keys(normalized.properties as Record<string, unknown>).length === 0;
-
-  if (normalized.type === "object" && !Array.isArray(normalized.required) && hasEmptyProperties) {
-    normalized.required = [];
-    changed = true;
-  }
-
-  if (
-    normalized.type === "object" &&
-    hasEmptyProperties &&
-    !("additionalProperties" in normalized)
-  ) {
-    normalized.additionalProperties = false;
-    changed = true;
-  }
-
-  return changed ? normalized : schema;
-}
-
-/**
- * Finds schema paths that violate OpenAI strict tool-schema requirements.
- */
-export function findOpenAIStrictSchemaViolations(
-  /** JSON schema node to inspect recursively. */
-  schema: unknown,
-  /** Dot/bracket path prefix used in returned diagnostics. */
-  path: string,
-  /** Strictness controls for the current schema position. */
-  options?: { requireObjectRoot?: boolean },
-): string[] {
-  if (Array.isArray(schema)) {
-    if (options?.requireObjectRoot) {
-      return [`${path}.type`];
-    }
-    return schema.flatMap((item, index) =>
-      findOpenAIStrictSchemaViolations(item, `${path}[${index}]`),
-    );
-  }
-  if (!schema || typeof schema !== "object") {
-    if (options?.requireObjectRoot) {
-      return [`${path}.type`];
-    }
-    return [];
-  }
-
-  const record = schema as Record<string, unknown>;
-  const violations: string[] = [];
-  for (const key of ["anyOf", "oneOf", "allOf"] as const) {
-    if (Array.isArray(record[key])) {
-      violations.push(`${path}.${key}`);
-    }
-  }
-  if (Array.isArray(record.type)) {
-    violations.push(`${path}.type`);
-  }
-
-  const properties =
-    record.properties && typeof record.properties === "object" && !Array.isArray(record.properties)
-      ? (record.properties as Record<string, unknown>)
-      : undefined;
-
-  if (record.type === "object") {
-    if (record.additionalProperties !== false) {
-      violations.push(`${path}.additionalProperties`);
-    }
-    const required = Array.isArray(record.required)
-      ? record.required.filter((entry): entry is string => typeof entry === "string")
-      : undefined;
-    if (!required) {
-      violations.push(`${path}.required`);
-    } else if (properties) {
-      const requiredSet = new Set(required);
-      for (const key of Object.keys(properties)) {
-        if (!requiredSet.has(key)) {
-          violations.push(`${path}.required.${key}`);
-        }
-      }
-    }
-  }
-
-  if (properties) {
-    for (const [key, value] of Object.entries(properties)) {
-      violations.push(...findOpenAIStrictSchemaViolations(value, `${path}.properties.${key}`));
-    }
-  }
-
-  for (const [key, value] of Object.entries(record)) {
-    if (key === "properties") {
-      continue;
-    }
-    if (value && typeof value === "object") {
-      violations.push(...findOpenAIStrictSchemaViolations(value, `${path}.${key}`));
-    }
-  }
-
-  return violations;
-}
-
-/**
- * Reports OpenAI strict-schema diagnostics for transports that enforce them before dispatch.
- */
 export function inspectOpenAIToolSchemas(
-  /** Provider tool-schema inspection context used to detect native OpenAI strict routes. */
   ctx: ProviderNormalizeToolSchemasContext,
 ): ProviderToolSchemaDiagnostic[] {
   if (!shouldApplyOpenAIToolCompat(ctx)) {
     return [];
   }
-  // Native OpenAI transports fall back to `strict: false` when any tool schema is not
-  // strict-compatible, so these findings are expected for optional-heavy tool schemas.
   return [];
 }
 
-/**
- * DeepSeek rejects union keywords in tool schemas.
- */
 export const DEEPSEEK_UNSUPPORTED_SCHEMA_KEYWORDS = new Set(["anyOf", "oneOf"]);
 
 function isNullSchemaVariant(schema: unknown): boolean {
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+  if (!isSchemaRecord(schema)) {
     return false;
   }
-  const record = schema as Record<string, unknown>;
-  if (record.type === "null") {
-    return true;
-  }
-  if (Array.isArray(record.type) && record.type.length === 1 && record.type[0] === "null") {
-    return true;
-  }
-  if ("const" in record && record.const === null) {
-    return true;
-  }
-  return Array.isArray(record.enum) && record.enum.length === 1 && record.enum[0] === null;
+  return (
+    schema.type === "null" ||
+    (Array.isArray(schema.type) && schema.type.length === 1 && schema.type[0] === "null") ||
+    schema.const === null ||
+    (Array.isArray(schema.enum) && schema.enum.length === 1 && schema.enum[0] === null)
+  );
 }
 
 function normalizeDeepSeekSchema(schema: unknown): unknown {
   if (Array.isArray(schema)) {
-    let changed = false;
-    const normalized = schema.map((entry) => {
-      const next = normalizeDeepSeekSchema(entry);
-      changed ||= next !== entry;
-      return next;
-    });
-    return changed ? normalized : schema;
+    return mapArrayIfChanged(schema, normalizeDeepSeekSchema);
   }
   if (!schema || typeof schema !== "object") {
     return schema;
@@ -434,19 +246,26 @@ function normalizeDeepSeekSchema(schema: unknown): unknown {
       ? "oneOf"
       : undefined;
 
-  let changed = false;
-  const normalized: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    if (key === "anyOf" || key === "oneOf") {
-      if (key === unionKey) {
-        changed = true;
-        continue;
-      }
-    }
-    const next = normalizeDeepSeekSchema(value);
-    normalized[key] = next;
-    changed ||= next !== value;
-  }
+  let changed = unionKey !== undefined;
+  const normalized = Object.fromEntries(
+    Object.entries(record)
+      .filter(([key]) => key !== unionKey)
+      .map(([key, value]) => {
+        let next = value;
+        if (SCHEMA_MAP_KEYS.has(key) && isSchemaRecord(value)) {
+          const entries = Object.entries(value).map(
+            ([name, child]) => [name, normalizeDeepSeekSchema(child)] as const,
+          );
+          if (entries.some(([name, child]) => child !== value[name])) {
+            next = Object.fromEntries(entries);
+          }
+        } else if (SCHEMA_NESTED_KEYS.has(key)) {
+          next = normalizeDeepSeekSchema(value);
+        }
+        changed ||= next !== value;
+        return [key, next];
+      }),
+  );
 
   if (!unionKey) {
     return changed ? normalized : schema;
@@ -455,104 +274,159 @@ function normalizeDeepSeekSchema(schema: unknown): unknown {
   const variants = record[unionKey] as unknown[];
   const normalizedVariants = variants.map((entry) => normalizeDeepSeekSchema(entry));
   const nonNullVariants = normalizedVariants.filter((entry) => !isNullSchemaVariant(entry));
-  const hasNullVariant = nonNullVariants.length < normalizedVariants.length;
+  const hasNullVariant =
+    nonNullVariants.length < normalizedVariants.length ||
+    nonNullVariants.some((entry) => {
+      if (
+        !isObjectSchemaVariant(entry) ||
+        !Array.isArray(entry.type) ||
+        !entry.type.includes("null")
+      ) {
+        return false;
+      }
+      const literals = readLiteralSchemaValues(entry);
+      return literals === undefined || literals.includes(null);
+    });
 
-  // Preserve string-const unions as a flat string enum so DeepSeek tool
-  // callers still see every allowed literal. Without this, a Typebox
-  // `Type.Union([Type.Literal("a"), Type.Literal("b"), ...])` collapses to
-  // only the first const and the model can never pick any other value.
-  if (nonNullVariants.length > 1 && nonNullVariants.every((entry) => isStringConstVariant(entry))) {
-    const enumValues = nonNullVariants.map((entry) => (entry as { const: string }).const);
-    const merged: Record<string, unknown> = {
+  if (nonNullVariants.length > 1 && nonNullVariants.every(isStringConstVariant)) {
+    return {
       ...normalized,
       type: "string",
-      enum: enumValues,
+      enum: nonNullVariants.map((entry) => entry.const),
+      ...(hasNullVariant ? { nullable: true } : {}),
     };
-    if (hasNullVariant) {
-      merged.nullable = true;
-    }
-    return merged;
   }
 
-  const selected = nonNullVariants[0] ?? normalizedVariants[0];
-  if (!selected || typeof selected !== "object" || Array.isArray(selected)) {
+  const selected =
+    nonNullVariants.length > 1 && nonNullVariants.every(isObjectSchemaVariant)
+      ? (flattenObjectVariants(nonNullVariants) ?? nonNullVariants[0])
+      : (nonNullVariants[0] ?? normalizedVariants[0]);
+  if (!isSchemaRecord(selected)) {
     return normalized;
   }
 
+  const nullableObject =
+    hasNullVariant && nonNullVariants.length > 0 && nonNullVariants.every(isObjectSchemaVariant);
+  let selectedSchema = selected;
+  if (nullableObject) {
+    selectedSchema = { ...selected, type: ["object", "null"] };
+    const literals = readLiteralSchemaValues(selected);
+    if (literals) {
+      selectedSchema.enum = literals.includes(null) ? literals : [...literals, null];
+      delete selectedSchema.const;
+    }
+  }
   const merged = {
-    ...(selected as Record<string, unknown>),
+    ...selectedSchema,
     ...normalized,
   };
-  if (hasNullVariant) {
+  if (hasNullVariant && !nullableObject) {
     merged.nullable = true;
   }
   return merged;
 }
 
 function isStringConstVariant(entry: unknown): entry is { const: string } {
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+  return isSchemaRecord(entry) && typeof entry.const === "string";
+}
+
+function isObjectSchemaVariant(entry: unknown): entry is Record<string, unknown> {
+  return (
+    isSchemaRecord(entry) &&
+    (entry.type === "object" ||
+      (Array.isArray(entry.type) &&
+        entry.type.includes("object") &&
+        entry.type.every((type) => type === "object" || type === "null")))
+  );
+}
+
+function flattenObjectVariants(
+  variants: Record<string, unknown>[],
+): Record<string, unknown> | undefined {
+  // SAFETY: Object.create(null) is typed as any; every key written below is a schema keyword string.
+  const properties: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  let required: string[] | undefined;
+  for (const variant of variants) {
+    const variantProperties = variant.properties;
+    if (!isSchemaRecord(variantProperties)) {
+      return undefined;
+    }
+    for (const [key, value] of Object.entries(variantProperties)) {
+      if (!Object.hasOwn(properties, key)) {
+        properties[key] = value;
+        continue;
+      }
+      const existing = properties[key];
+      if (isDeepStrictEqual(existing, value)) {
+        continue;
+      }
+      const pooled =
+        isSchemaRecord(existing) && isSchemaRecord(value)
+          ? mergeLiteralSchemas(existing, value)
+          : undefined;
+      if (pooled) {
+        properties[key] = pooled;
+      }
+    }
+    const variantRequired = Array.isArray(variant.required)
+      ? variant.required.filter((key): key is string => typeof key === "string")
+      : [];
+    required =
+      required === undefined
+        ? variantRequired
+        : required.filter((key) => variantRequired.includes(key));
+  }
+  for (const key of Object.keys(properties)) {
+    if (variants.some((variant) => acceptsUndeclaredKey(variant, key))) {
+      properties[key] = schemaAnnotationsOnly(properties[key]);
+    }
+  }
+  const flattened: Record<string, unknown> = { type: "object", properties };
+  if (required && required.length > 0) {
+    flattened.required = required;
+  }
+  return flattened;
+}
+
+function acceptsUndeclaredKey(variant: Record<string, unknown>, key: string): boolean {
+  const declared = variant.properties;
+  if (isSchemaRecord(declared) && Object.hasOwn(declared, key)) {
     return false;
   }
-  const record = entry as Record<string, unknown>;
-  return typeof record.const === "string";
+  if (variant.additionalProperties !== false) {
+    return true;
+  }
+  const patternProperties = variant.patternProperties;
+  if (!isSchemaRecord(patternProperties)) {
+    return false;
+  }
+  return Object.keys(patternProperties).some((pattern) => {
+    try {
+      return new RegExp(pattern).test(key);
+    } catch {
+      return false;
+    }
+  });
 }
 
-/**
- * Rewrites DeepSeek-incompatible union schemas into the closest accepted shape.
- */
 export function normalizeDeepSeekToolSchemas(
-  /** Provider tool-schema normalization context containing the active tool list. */
   ctx: ProviderNormalizeToolSchemasContext,
 ): AnyAgentTool[] {
-  return ctx.tools.map((tool) => {
-    if (!tool.parameters || typeof tool.parameters !== "object") {
-      return tool;
-    }
-    const parameters = normalizeDeepSeekSchema(tool.parameters);
-    return parameters === tool.parameters
-      ? tool
-      : {
-          ...tool,
-          parameters: parameters as TSchema,
-        };
-  });
+  return normalizeToolSchemasIfChanged(ctx, normalizeDeepSeekSchema);
 }
 
-/**
- * Reports DeepSeek-incompatible union schema paths without mutating tool definitions.
- */
 export function inspectDeepSeekToolSchemas(
-  /** Provider tool-schema inspection context containing the active tool list. */
   ctx: ProviderNormalizeToolSchemasContext,
 ): ProviderToolSchemaDiagnostic[] {
-  return ctx.tools.flatMap((tool, toolIndex) => {
-    const violations = findUnsupportedSchemaKeywords(
-      tool.parameters,
-      `${tool.name}.parameters`,
-      DEEPSEEK_UNSUPPORTED_SCHEMA_KEYWORDS,
-    );
-    if (violations.length === 0) {
-      return [];
-    }
-    return [{ toolName: tool.name, toolIndex, violations }];
-  });
+  return inspectToolSchemas(ctx, (schema, path) =>
+    inspectSchemaKeywords(schema, path, DEEPSEEK_UNSUPPORTED_SCHEMA_KEYWORDS),
+  );
 }
 
-/**
- * Supported provider tool-schema compatibility families.
- */
-export type ProviderToolCompatFamily = "deepseek" | "gemini" | "openai";
+export type ProviderToolCompatFamily = "deepseek" | "gemini" | "llamacpp-gbnf" | "openai";
 
-/**
- * Returns the normalizer and inspector pair for a provider tool-schema compatibility family.
- */
-export function buildProviderToolCompatFamilyHooks(
-  /** Provider tool-schema compatibility family to route to normalizer/inspector hooks. */
-  family: ProviderToolCompatFamily,
-): {
-  /** Mutating-compatible hook that returns tool definitions accepted by the provider family. */
+export function buildProviderToolCompatFamilyHooks(family: ProviderToolCompatFamily): {
   normalizeToolSchemas: (ctx: ProviderNormalizeToolSchemasContext) => AnyAgentTool[];
-  /** Non-mutating hook that reports provider-family schema incompatibilities. */
   inspectToolSchemas: (ctx: ProviderNormalizeToolSchemasContext) => ProviderToolSchemaDiagnostic[];
 } {
   switch (family) {
@@ -565,6 +439,11 @@ export function buildProviderToolCompatFamilyHooks(
       return {
         normalizeToolSchemas: normalizeGeminiToolSchemas,
         inspectToolSchemas: inspectGeminiToolSchemas,
+      };
+    case "llamacpp-gbnf":
+      return {
+        normalizeToolSchemas: normalizeLlamacppGbnfToolSchemas,
+        inspectToolSchemas: inspectLlamacppGbnfToolSchemas,
       };
     case "openai":
       return {

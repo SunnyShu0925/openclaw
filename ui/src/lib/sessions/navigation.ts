@@ -1,38 +1,59 @@
-import type { GatewayHelloOk } from "../../api/gateway.ts";
-import type { GatewaySessionRow, SessionsListResult } from "../../api/types.ts";
-import { isCronSessionKey } from "../session-display.ts";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
-} from "../string-coerce.ts";
+} from "@openclaw/normalization-core/string-coerce";
+import { sessionActivityTimestamp } from "../../../../src/shared/session-activity-timestamp.js";
 import {
-  areUiSessionKeysEquivalent,
+  isCronSessionDisplayKey,
+  isSubagentSessionRow,
+  isSystemCreatedSessionRow,
+} from "../../../../src/shared/session-list-visibility.ts";
+import type { GatewayHelloOk } from "../../api/gateway.ts";
+import type { GatewaySessionRow, SessionsListResult } from "../../api/types.ts";
+import { parseCatalogSessionKey } from "./catalog-key.ts";
+import {
   isUiGlobalSessionKey,
+  isDashboardSessionKey,
   isSessionKeyTiedToAgent,
   isSubagentSessionKey,
   normalizeAgentId,
   parseAgentSessionKey,
+  readSessionDefaults,
   resolveUiDefaultAgentId,
-  resolveUiGlobalAliasAgentId,
+  resolveUiConversationIdentity,
   resolveUiKnownSelectedGlobalAgentId,
   resolveUiSelectedGlobalAgentId,
+  uiConversationMatches,
+  storedUiConversationMatches,
   uiSessionRowMatchesSelectedChat,
+  type UiSessionDefaultsHost,
 } from "./session-key.ts";
-export type SessionNavigationInput = {
+export type SessionArchivedFilter = "active" | "snoozed" | "archived" | "all";
+
+export function rosterReply(row: GatewaySessionRow) {
+  return row.lastAssistantMessage &&
+    !isSubagentSessionRow(row.key, row) &&
+    !isSystemCreatedSessionRow(row)
+    ? row.lastAssistantMessage
+    : undefined;
+}
+
+type SessionNavigationInput = {
   result: SessionsListResult | null;
+  activeSession?: GatewaySessionRow | null;
   resultAgentId?: string | null;
   sessionKey: string;
   assistantAgentId?: string | null;
   hello?: GatewayHelloOk | null;
-};
-
-export type SessionNavigation = {
-  currentSessionKey: string;
-  selectedAgentId: string;
-  defaultAgentId: string;
-  selectedSession?: GatewaySessionRow;
-  recentSessions: GatewaySessionRow[];
+  showCron?: boolean;
+  showSystem?: boolean;
+  archivedFilter?: SessionArchivedFilter;
+  compareSessions?: (a: GatewaySessionRow, b: GatewaySessionRow) => number;
+  projectRows?: (
+    rows: readonly GatewaySessionRow[],
+    options: VisibleSessionRowOptions,
+  ) => GatewaySessionRow[];
 };
 
 export type SessionScopeHost = {
@@ -40,6 +61,7 @@ export type SessionScopeHost = {
   agentsList?: {
     defaultId?: string | null;
     mainKey?: string | null;
+    scope?: string | null;
     agents?: Array<{ id: string }>;
   } | null;
   hello: GatewayHelloOk | null;
@@ -49,24 +71,9 @@ export type SessionScopeHostWithKey = SessionScopeHost & {
   sessionKey: string;
 };
 
+export type SessionSelectionHost = UiSessionDefaultsHost & { sessionKey: string };
+
 export type SessionRefreshTarget = { sessionKey: string; agentId?: string };
-
-type SessionDefaults = {
-  defaultAgentId?: string | null;
-  mainKey?: string | null;
-  mainSessionKey?: string | null;
-};
-
-function readSessionDefaults(
-  host: Pick<SessionNavigationInput, "hello">,
-): SessionDefaults | undefined {
-  const snapshot = host.hello?.snapshot;
-  if (!snapshot || typeof snapshot !== "object" || !("sessionDefaults" in snapshot)) {
-    return undefined;
-  }
-  const defaults = snapshot.sessionDefaults;
-  return defaults && typeof defaults === "object" ? (defaults as SessionDefaults) : undefined;
-}
 
 export function resolveSessionKey(
   sessionKey: string | undefined | null,
@@ -91,30 +98,20 @@ export function resolveSessionKey(
   return isAlias ? mainSessionKey : raw;
 }
 
-function readHelloDefaultAgentId(host: Pick<SessionScopeHost, "hello">): string | undefined {
-  const snapshot = host.hello?.snapshot as
-    | { sessionDefaults?: { defaultAgentId?: string } }
-    | undefined;
-  return snapshot?.sessionDefaults?.defaultAgentId?.trim() || undefined;
-}
-
 export function scopedAgentIdForSession(
   host: SessionScopeHost,
   sessionKey: string | undefined | null,
 ): string | undefined {
-  return isUiGlobalSessionKey(sessionKey)
-    ? resolveUiKnownSelectedGlobalAgentId(host)
-    : (resolveUiGlobalAliasAgentId(host, sessionKey) ?? undefined);
+  const identity = resolveUiConversationIdentity(host, normalizeOptionalString(sessionKey) ?? "");
+  return identity.sessionKey === "global" ? identity.agentId : undefined;
 }
 
 export function scopedAgentParamsForSession(
   host: SessionScopeHost,
   sessionKey: string,
 ): { agentId?: string } {
-  const agentId = isUiGlobalSessionKey(sessionKey)
-    ? resolveUiKnownSelectedGlobalAgentId(host)
-    : resolveUiGlobalAliasAgentId(host, sessionKey);
-  return agentId ? { agentId: normalizeAgentId(agentId) } : {};
+  const agentId = scopedAgentIdForSession(host, sessionKey);
+  return agentId ? { agentId } : {};
 }
 
 export function scopedAgentListParamsForSession(
@@ -144,40 +141,50 @@ export function scopedAgentListParamsForRefreshTarget(
 }
 
 export function visibleSessionMatches(
-  host: SessionScopeHostWithKey,
+  host: SessionSelectionHost,
   sessionKey: string,
   agentId: string | undefined,
 ): boolean {
-  if (host.sessionKey !== sessionKey) {
-    const hostAliasAgentId = resolveUiGlobalAliasAgentId(host, host.sessionKey);
-    if (!hostAliasAgentId || !isUiGlobalSessionKey(sessionKey)) {
-      return false;
-    }
-    const expectedAgentId = agentId ?? host.agentsList?.defaultId ?? readHelloDefaultAgentId(host);
-    return expectedAgentId
-      ? normalizeAgentId(hostAliasAgentId) === normalizeAgentId(expectedAgentId)
-      : normalizeAgentId(hostAliasAgentId) === resolveUiDefaultAgentId(host);
-  }
-  if (!isUiGlobalSessionKey(sessionKey)) {
-    return true;
-  }
-  const selectedAgentId = resolveUiKnownSelectedGlobalAgentId(host);
-  const expectedAgentId = agentId
-    ? normalizeAgentId(agentId)
-    : host.agentsList?.defaultId
-      ? normalizeAgentId(host.agentsList.defaultId)
-      : readHelloDefaultAgentId(host);
-  return expectedAgentId
-    ? normalizeAgentId(selectedAgentId ?? "") === normalizeAgentId(expectedAgentId)
-    : selectedAgentId === undefined;
+  return uiConversationMatches(host, host.sessionKey, sessionKey, agentId);
+}
+
+export function visibleStoredSessionMatches(
+  host: SessionSelectionHost,
+  sessionKey: string,
+  agentId: string | undefined,
+): boolean {
+  return storedUiConversationMatches(host, host.sessionKey, sessionKey, agentId);
+}
+
+// A legacy stored address may match several live routes; a captured UI hint
+// fences presentation only and never supplies a new wire destination.
+export function visibleDeliverySessionMatches(
+  host: SessionSelectionHost,
+  scope: SessionRefreshTarget,
+  routingSessionKey?: string,
+  requestingSessionKey?: string,
+): boolean {
+  const matches =
+    routingSessionKey === undefined ? visibleStoredSessionMatches : visibleSessionMatches;
+  return (
+    matches(host, routingSessionKey ?? scope.sessionKey, scope.agentId) &&
+    (requestingSessionKey === undefined ||
+      visibleSessionMatches(host, requestingSessionKey, scope.agentId))
+  );
 }
 
 export function filterSessionRows(
   result: SessionsListResult,
-  options: { showArchived: boolean },
+  options: {
+    archivedFilter: SessionArchivedFilter;
+    isHidden?: (row: GatewaySessionRow) => boolean;
+  },
 ): SessionsListResult {
   const sessions = result.sessions.filter(
-    (row) => row.key && (row.archived === true) === options.showArchived,
+    (row) =>
+      row.key &&
+      sessionMatchesArchivedFilter(row, options.archivedFilter) &&
+      !options.isHidden?.(row),
   );
   return {
     ...result,
@@ -186,31 +193,66 @@ export function filterSessionRows(
   };
 }
 
-export function getVisibleSessionRows(
-  result: SessionsListResult | null,
-  options: {
-    currentSessionKey?: string;
-    agentId: string;
-    defaultAgentId: string;
-    filterByAgent?: boolean;
-    hideCron?: boolean;
-  },
+type VisibleSessionRowOptions = {
+  currentSessionKey?: string;
+  agentId: string;
+  defaultAgentId: string;
+  filterByAgent?: boolean;
+  showCron?: boolean;
+  showSystem?: boolean;
+  archivedFilter?: SessionArchivedFilter;
+};
+
+export function sessionMatchesArchivedFilter(
+  row: GatewaySessionRow,
+  archivedFilter: SessionArchivedFilter = "active",
+): boolean {
+  if (archivedFilter === "all") {
+    return true;
+  }
+  return (row.archived === true) === (archivedFilter === "archived");
+}
+
+export function sessionMatchesVisibleSessionScope(
+  row: GatewaySessionRow,
+  options: VisibleSessionRowOptions,
+): boolean {
+  return (
+    sessionMatchesArchivedFilter(row, options.archivedFilter) &&
+    row.kind !== "global" &&
+    row.kind !== "unknown" &&
+    row.isDock !== true &&
+    (options.showCron === true || !isCronSessionDisplayKey(row.key)) &&
+    (options.showSystem === true || !isSystemCreatedSessionRow(row)) &&
+    (!options.filterByAgent ||
+      isSessionKeyTiedToAgent(row.key, options.agentId, options.defaultAgentId))
+  );
+}
+
+export function filterVisibleSessionRows(
+  rows: readonly GatewaySessionRow[],
+  options: VisibleSessionRowOptions,
 ): GatewaySessionRow[] {
-  return (result?.sessions ?? []).filter((row) => {
-    if (row.key === options.currentSessionKey) {
+  return rows.filter((row) => {
+    if (
+      row.key === options.currentSessionKey &&
+      row.isDock !== true &&
+      ((options.archivedFilter ?? "active") === "active" ||
+        sessionMatchesArchivedFilter(row, options.archivedFilter))
+    ) {
       return true;
     }
-    return (
-      !row.archived &&
-      row.kind !== "global" &&
-      row.kind !== "unknown" &&
-      (options.hideCron === false || (row.kind !== "cron" && !isCronSessionKey(row.key))) &&
-      !isSubagentSessionKey(row.key) &&
-      !row.spawnedBy &&
-      (!options.filterByAgent ||
-        isSessionKeyTiedToAgent(row.key, options.agentId, options.defaultAgentId))
-    );
+    return !isSubagentSessionKey(row.key) && sessionMatchesVisibleSessionScope(row, options);
   });
+}
+
+function compareSessionRowsByTimestamp(
+  a: GatewaySessionRow,
+  b: GatewaySessionRow,
+  timestamp: (row: GatewaySessionRow) => number,
+): number {
+  const timeDiff = timestamp(b) - timestamp(a);
+  return timeDiff !== 0 ? timeDiff : a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
 export function compareSessionRowsByUpdatedAt(a: GatewaySessionRow, b: GatewaySessionRow): number {
@@ -219,10 +261,17 @@ export function compareSessionRowsByUpdatedAt(a: GatewaySessionRow, b: GatewaySe
     return pinnedStateDiff;
   }
   const pinnedDiff = (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0);
-  return pinnedDiff !== 0 ? pinnedDiff : (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+  if (pinnedDiff !== 0) {
+    return pinnedDiff;
+  }
+  return compareSessionRowsByTimestamp(a, b, (row) => row.updatedAt ?? 0);
 }
 
-export function resolveSessionNavigation(input: SessionNavigationInput): SessionNavigation {
+export function compareSessionRowsByActivity(a: GatewaySessionRow, b: GatewaySessionRow): number {
+  return compareSessionRowsByTimestamp(a, b, sessionActivityTimestamp);
+}
+
+export function resolveSessionNavigation(input: SessionNavigationInput) {
   const currentSessionKey = resolveSessionKey(input.sessionKey, input.hello);
   const defaultAgentId = resolveUiSelectedGlobalAgentId({
     assistantAgentId: input.assistantAgentId,
@@ -230,41 +279,69 @@ export function resolveSessionNavigation(input: SessionNavigationInput): Session
   });
   const selectedAgentId = parseAgentSessionKey(currentSessionKey)?.agentId ?? defaultAgentId;
   const shouldFilterByAgent = currentSessionKey.toLowerCase() !== "unknown";
-  const resultScopeMatches =
-    normalizeOptionalString(input.resultAgentId) !== undefined &&
-    normalizeAgentId(input.resultAgentId) === normalizeAgentId(selectedAgentId);
   const matchesCurrentSession = (row: GatewaySessionRow) =>
-    areUiSessionKeysEquivalent(row.key, currentSessionKey) ||
-    (resultScopeMatches && uiSessionRowMatchesSelectedChat(input, row.key, currentSessionKey));
-  const selectedSession = input.result?.sessions.find(matchesCurrentSession);
+    uiSessionRowMatchesSelectedChat(
+      input,
+      row.key,
+      currentSessionKey,
+      row.agentId ?? (isUiGlobalSessionKey(row.key) ? input.resultAgentId : undefined),
+    );
+  const selectedSession =
+    input.result?.sessions.find(matchesCurrentSession) ??
+    (input.activeSession && matchesCurrentSession(input.activeSession)
+      ? input.activeSession
+      : undefined);
   const activeSession =
-    currentSessionKey && currentSessionKey.toLowerCase() !== "unknown"
-      ? { ...(selectedSession ?? { kind: "direct", updatedAt: null }), key: currentSessionKey }
+    currentSessionKey &&
+    currentSessionKey.toLowerCase() !== "unknown" &&
+    !parseCatalogSessionKey(currentSessionKey)
+      ? {
+          ...(selectedSession ?? {
+            kind: "direct",
+            updatedAt: null,
+            titlePending: isDashboardSessionKey(currentSessionKey),
+          }),
+          key: currentSessionKey,
+        }
       : undefined;
-  const sortedSessions = getVisibleSessionRows(input.result, {
+  const visibilityOptions: VisibleSessionRowOptions = {
     currentSessionKey: currentSessionKey || undefined,
     agentId: selectedAgentId,
     defaultAgentId,
     filterByAgent: shouldFilterByAgent,
-  })
-    .filter((row) => !matchesCurrentSession(row))
-    .toSorted(compareSessionRowsByUpdatedAt);
-  // Pinned chats are explicit user choices, so the recent-chat cap only
-  // trims unpinned rows. Otherwise a tenth pin silently vanishes.
-  const pinnedSessions = sortedSessions.filter((row) => row.pinned === true);
-  const recentSessions = [
-    ...pinnedSessions,
-    ...sortedSessions.filter((row) => row.pinned !== true).slice(0, 9),
-  ];
+    showCron: input.showCron,
+    showSystem: input.showSystem,
+    archivedFilter: input.archivedFilter,
+  };
+  if (
+    selectedSession?.key === currentSessionKey &&
+    !isSubagentSessionKey(currentSessionKey) &&
+    sessionMatchesVisibleSessionScope(selectedSession, visibilityOptions)
+  ) {
+    visibilityOptions.currentSessionKey = undefined;
+  }
+  const sortedSessions = (input.projectRows ?? filterVisibleSessionRows)(
+    input.result?.sessions ?? [],
+    visibilityOptions,
+  ).toSorted(input.compareSessions ?? compareSessionRowsByUpdatedAt);
+  let visibleSessions = sortedSessions;
+  let activeRow = visibleSessions.find(matchesCurrentSession);
+  if (
+    !activeRow &&
+    activeSession &&
+    activeSession.isDock !== true &&
+    input.archivedFilter !== "archived"
+  ) {
+    activeRow = activeSession;
+    visibleSessions = [activeRow, ...visibleSessions];
+  }
   return {
     currentSessionKey,
     selectedAgentId,
     defaultAgentId,
     selectedSession: activeSession,
-    recentSessions: activeSession ? [activeSession, ...recentSessions] : recentSessions,
+    routeOnlyRow: selectedSession ? undefined : activeSession,
+    visibleSessions,
+    activeRowKey: activeRow?.key ?? null,
   };
-}
-
-export function searchForSession(sessionKey: string): string {
-  return `?session=${encodeURIComponent(sessionKey)}`;
 }

@@ -1,186 +1,177 @@
-// Tests current-turn native image hydration from inbound media paths.
+import "../../test-utils/prepare-compiled-subprocesses.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { withTempDir } from "../../test-helpers/temp-dir.js";
-import { deleteTestEnvValue, setTestEnvValue } from "../../test-utils/env.js";
+import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import { captureEnv, setTestEnvValue } from "../../test-utils/env.js";
 import type { MsgContext } from "../templating.js";
+import { resolveAgentTurnAttachments } from "./agent-turn-attachments.js";
 import { resolveCurrentTurnImages } from "./current-turn-images.js";
 
-const originalStateDirEnv = process.env.OPENCLAW_STATE_DIR;
+vi.mock("./agent-turn-attachments.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./agent-turn-attachments.js")>();
+  return {
+    ...actual,
+    resolveAgentTurnAttachments: vi.fn(actual.resolveAgentTurnAttachments),
+  };
+});
 
-function restoreProcessState() {
-  if (originalStateDirEnv === undefined) {
-    deleteTestEnvValue("OPENCLAW_STATE_DIR");
-  } else {
-    setTestEnvValue("OPENCLAW_STATE_DIR", originalStateDirEnv);
-  }
+const stateDirEnv = captureEnv(["OPENCLAW_STATE_DIR"]);
+const PDF_BYTES = Buffer.from("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+
+const image = (data: string, mimeType = "image/png") => ({
+  type: "image" as const,
+  data: Buffer.from(data).toString("base64"),
+  mimeType,
+});
+const media = (base: string, name: string, contentType = "image/png") => ({
+  path: path.join(base, name),
+  workspaceDir: base,
+  contentType,
+});
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+async function writeMedia(
+  name: string,
+  bytes = name,
+  base = tempDirs.make("current-turn-images-"),
+) {
+  const attachment = media(base, name);
+  await fs.mkdir(path.dirname(attachment.path), { recursive: true });
+  await fs.writeFile(attachment.path, bytes);
+  return attachment;
+}
+function resolve(
+  input: MsgContext & Omit<Parameters<typeof resolveCurrentTurnImages>[0], "ctx" | "cfg">,
+) {
+  const { images, imageOrder, extractedFileImages, ...ctx } = input;
+  return resolveCurrentTurnImages({ ctx, cfg: {}, images, imageOrder, extractedFileImages });
 }
 
 describe("resolveCurrentTurnImages", () => {
   afterEach(() => {
-    restoreProcessState();
+    stateDirEnv.restore();
     vi.restoreAllMocks();
   });
 
   it("hydrates Telegram-style state-relative media into native prompt images", async () => {
-    await withTempDir({ prefix: "openclaw-current-turn-images-" }, async (base) => {
-      const stateDir = path.join(base, "state");
-      const cwd = path.join(base, "cwd");
-      const relativePath = "media/inbound/telegram.jpg";
-      const attachmentPath = path.join(stateDir, relativePath);
-      const imageBytes = Buffer.from("telegram-image");
-      await fs.mkdir(path.dirname(attachmentPath), { recursive: true });
-      await fs.mkdir(cwd, { recursive: true });
-      await fs.writeFile(attachmentPath, imageBytes);
-      setTestEnvValue("OPENCLAW_STATE_DIR", stateDir);
-      vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    const base = tempDirs.make("openclaw-current-turn-images-");
+    const stateDir = path.join(base, "state");
+    const cwd = path.join(base, "cwd");
+    const relativePath = "media/inbound/telegram.jpg";
+    await writeMedia(relativePath, "telegram-image", stateDir);
+    await fs.mkdir(cwd, { recursive: true });
+    setTestEnvValue("OPENCLAW_STATE_DIR", stateDir);
+    vi.spyOn(process, "cwd").mockReturnValue(cwd);
 
-      const result = await resolveCurrentTurnImages({
-        ctx: {
-          Body: "caption",
-          MediaPath: relativePath,
-          MediaPaths: [relativePath],
-          MediaType: "image/jpeg",
-          MediaTypes: ["image/jpeg"],
-        } satisfies MsgContext,
-        cfg: {} as OpenClawConfig,
-      });
+    const result = await resolve({ media: [{ path: relativePath, contentType: "image/jpeg" }] });
 
-      expect(result).toStrictEqual({
-        images: [
-          {
-            type: "image",
-            data: imageBytes.toString("base64"),
-            mimeType: "image/jpeg",
-          },
-        ],
-        imageOrder: ["inline"],
-      });
+    expect(result).toStrictEqual({
+      images: [image("telegram-image", "image/jpeg")],
+      imageOrder: ["inline"],
     });
   });
 
-  it("preserves the full order when only inline image payloads are present", async () => {
-    const inlineImage = {
-      type: "image" as const,
-      data: Buffer.from("inline").toString("base64"),
-      mimeType: "image/png",
-    };
+  it("rejects PDF bytes despite a spoofed image kind, MIME, and filename", async () => {
+    const attachment = await writeMedia("spoofed.png", PDF_BYTES.toString());
+    const result = await resolve({ media: [{ ...attachment, kind: "image" }] });
+    expect(result.images).toBeUndefined();
+  });
 
-    const result = await resolveCurrentTurnImages({
-      ctx: { Body: "compare these" } satisfies MsgContext,
-      cfg: {} as OpenClawConfig,
+  it("does not duplicate a prepared host-staged image during runner hydration", async () => {
+    const base = tempDirs.make("openclaw-current-turn-images-");
+    const stagingRoot = path.join(base, "media", "inbound", "staged");
+    const attachment = await writeMedia("photo.png", "host-staged-image", stagingRoot);
+    const prepared = await resolve({ media: [attachment] });
+    const runner = await resolve({
+      media: [{ path: attachment.path, contentType: attachment.contentType }],
+      images: prepared.images,
+      imageOrder: prepared.imageOrder,
+    });
+
+    expect(prepared.images).toEqual([image("host-staged-image")]);
+    expect(runner.images).toEqual(prepared.images);
+  });
+
+  it("does not let a staging root expose sibling workspace images", async () => {
+    const base = tempDirs.make("openclaw-current-turn-images-");
+    const stagingRoot = path.join(base, "media", "inbound", "staged");
+    const attachment = await writeMedia("private.png", "private-workspace-image", base);
+    await fs.mkdir(stagingRoot, { recursive: true });
+    const result = await resolve({
+      media: [{ ...attachment, workspaceDir: stagingRoot }],
+    });
+
+    expect(result.images).toBeUndefined();
+  });
+
+  it.each([
+    { images: [], imageOrder: ["offloaded", "offloaded"] },
+    { images: [image("first"), image("second")], imageOrder: ["inline", "offloaded", "inline"] },
+  ] satisfies Parameters<typeof resolve>[0][])(
+    "preserves provided image slots: $imageOrder",
+    async (input) => {
+      expect(await resolve(input)).toEqual({
+        ...(input.images.length ? { images: input.images } : {}),
+        imageOrder: input.imageOrder,
+      });
+    },
+  );
+
+  it("does not rehydrate a managed copy of an already-provided inline image", async () => {
+    vi.mocked(resolveAgentTurnAttachments).mockClear();
+    const inlineImage = image("inline");
+    const suppressed = { ...media("/state/media/inbound", "photo.png"), hydrationSuppressed: true };
+    const result = await resolve({
+      media: [suppressed],
       images: [inlineImage],
-      imageOrder: ["offloaded", "inline", "offloaded"],
+      imageOrder: ["inline"],
     });
 
-    expect(result).toEqual({
-      images: [inlineImage],
-      imageOrder: ["offloaded", "inline", "offloaded"],
-    });
-  });
-
-  it("preserves all-offloaded image order without inline payloads", async () => {
-    const result = await resolveCurrentTurnImages({
-      ctx: { Body: "compare these" } satisfies MsgContext,
-      cfg: {} as OpenClawConfig,
-      images: [],
-      imageOrder: ["offloaded", "offloaded"],
-    });
-
-    expect(result).toEqual({
-      imageOrder: ["offloaded", "offloaded"],
-    });
-  });
-
-  it("preserves interleaved offloaded slots around inline image payloads", async () => {
-    const inlineImages = ["first", "second"].map((data) => ({
-      type: "image" as const,
-      data: Buffer.from(data).toString("base64"),
-      mimeType: "image/png",
-    }));
-
-    const result = await resolveCurrentTurnImages({
-      ctx: { Body: "compare these" } satisfies MsgContext,
-      cfg: {} as OpenClawConfig,
-      images: inlineImages,
-      imageOrder: ["inline", "offloaded", "inline"],
-    });
-
-    expect(result).toEqual({
-      images: inlineImages,
-      imageOrder: ["inline", "offloaded", "inline"],
-    });
-  });
-
-  it("appends extracted PDF page images without dropping current image attachments", async () => {
-    await withTempDir({ prefix: "openclaw-current-turn-pdf-images-" }, async (base) => {
-      const imagePath = path.join(base, "photo.png");
-      const imageBytes = Buffer.from("current-photo");
-      await fs.writeFile(imagePath, imageBytes);
-
-      const pdfPage = {
-        type: "image" as const,
-        data: Buffer.from("pdf-page").toString("base64"),
-        mimeType: "image/png",
-        attachmentIndex: 1,
-      };
-
-      const result = await resolveCurrentTurnImages({
-        ctx: {
-          Body: "caption",
-          MediaPaths: [imagePath, path.join(base, "scan.pdf")],
-          MediaTypes: ["image/png", "application/pdf"],
-          MediaWorkspaceDir: base,
-        } satisfies MsgContext,
-        cfg: {} as OpenClawConfig,
-        extractedFileImages: [pdfPage],
-      });
-
-      expect(result.images).toEqual([
-        {
-          type: "image",
-          data: imageBytes.toString("base64"),
-          mimeType: "image/png",
-        },
-        {
-          type: "image",
-          data: pdfPage.data,
-          mimeType: "image/png",
-        },
-      ]);
-      expect(result.imageOrder).toEqual(["inline", "inline"]);
-    });
+    expect(result).toEqual({ images: [inlineImage], imageOrder: ["inline"] });
+    expect(resolveAgentTurnAttachments).not.toHaveBeenCalled();
   });
 
   it("orders extracted PDF page images before later current image attachments", async () => {
-    await withTempDir({ prefix: "openclaw-current-turn-pdf-order-" }, async (base) => {
-      const imagePath = path.join(base, "photo.png");
-      await fs.writeFile(imagePath, "current-photo");
-      const pdfPage = {
-        type: "image" as const,
-        data: Buffer.from("pdf-page").toString("base64"),
-        mimeType: "image/png",
-        attachmentIndex: 0,
-      };
-
-      const result = await resolveCurrentTurnImages({
-        ctx: {
-          Body: "caption",
-          MediaPaths: [path.join(base, "scan.pdf"), imagePath],
-          MediaTypes: ["application/pdf", "image/png"],
-          MediaWorkspaceDir: base,
-        } satisfies MsgContext,
-        cfg: {} as OpenClawConfig,
-        extractedFileImages: [pdfPage],
-      });
-
-      expect(result.images?.map((image) => Buffer.from(image.data, "base64").toString())).toEqual([
-        "pdf-page",
-        "current-photo",
-      ]);
-      expect(result.imageOrder).toEqual(["inline", "inline"]);
+    const attachment = await writeMedia("photo.png", "current-photo");
+    const result = await resolve({
+      media: [media(attachment.workspaceDir, "scan.pdf", "application/pdf"), attachment],
+      extractedFileImages: [{ ...image("pdf-page"), attachmentIndex: 0 }],
     });
+
+    expect(result).toMatchObject({
+      images: [image("pdf-page"), image("current-photo")],
+      imageOrder: ["inline", "inline"],
+    });
+  });
+
+  it("retains undescribed native images when a described sibling and missing sibling coexist", async () => {
+    const { workspaceDir: base } = await writeMedia("present.png", "present-image");
+    const result = await resolve({
+      media: ["described.png", "present.png", "missing.png"].map((name) => media(base, name)),
+      MediaUnderstanding: [
+        {
+          kind: "image.description",
+          attachmentIndex: 0,
+          provider: "imageModel",
+          text: "an already described image",
+        },
+      ],
+    });
+
+    expect(result).toMatchObject({
+      images: [image("present-image")],
+      imageOrder: ["inline"],
+      imageSourceIndexes: [1],
+      unresolvedSourceIndexes: [2],
+    });
+  });
+
+  it("proceeds without native images when current media resolution throws", async () => {
+    vi.mocked(resolveAgentTurnAttachments).mockRejectedValueOnce(new Error("boom"));
+    const result = await resolve({ media: [media("/unused", "present.png")] });
+    expect(result.images).toBeUndefined();
+    expect(result.imageOrder).toBeUndefined();
+    expect(result.imageSourceIndexes).toBeUndefined();
+    expect(result.unresolvedSourceIndexes).toEqual([0]);
   });
 });

@@ -1,59 +1,67 @@
-/** Doctor repair for broken session transcript branches and legacy OpenAI Codex metadata. */
-import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { walkDirectory } from "@openclaw/fs-safe/walk";
 import { note } from "../../packages/terminal-core/src/note.js";
-import {
-  hasInternalRuntimeContext,
-  stripInternalRuntimeContext,
-} from "../agents/internal-runtime-context.js";
+import { repairAcpSessionMetaKeysForDoctor } from "../acp/runtime/session-meta-doctor.js";
 import { resolveAgentSessionDirs } from "../agents/session-dirs.js";
+import { formatCliCommand } from "../cli/command-format.js";
 import { resolveStateDir } from "../config/paths.js";
 import {
-  isSessionTranscriptLeafControl,
-  mergeSessionTranscriptTreePaths,
-  mergeSessionTranscriptVisiblePathWithOpaqueAppendPath,
-  scanSessionTranscriptTree,
-  selectSessionTranscriptTreePathNodes,
-} from "../config/sessions/transcript-tree.js";
+  normalizeLegacyOpenAICodexTranscriptMetadata,
+  selectActivePath,
+  hasBrokenPromptRewriteBranch,
+  type TranscriptEntry,
+} from "../config/sessions/legacy-transcript-repair.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { HealthFinding, HealthRepairEffect } from "../flows/health-checks.js";
-import { shortenHomePath } from "../utils.js";
+import { formatErrorMessage } from "../infra/errors.js";
+import { isHistoricalSessionSqliteMigrationIssue } from "../infra/session-sqlite-migration-issues.js";
+import { listExistingAgentDatabaseTargets } from "../infra/session-sqlite-migration-readers.js";
+import { createLegacyStateMigrationStepReceipt } from "../infra/state-migrations.messages.js";
+import { runPostSessionPluginDoctorStateRepairs } from "../infra/state-migrations.plugin-doctor.js";
+import type {
+  LegacyStateMigrationInvocationPurpose,
+  LegacyStateMigrationStepReceipt,
+  MigrationMessages,
+  PreparedPostSessionPluginMigration,
+} from "../infra/state-migrations.types.js";
+import { repairCanonicalSessionKeys } from "./doctor-session-canonical-keys.js";
+import { repairLegacyDashboardChatTypes } from "./doctor-session-dashboard-chat-type.js";
+import {
+  repairCanonicalSessionDeliveryStates,
+  repairLegacySessionEntryStates,
+  repairCanonicalSessionResolvedSkills,
+} from "./doctor-session-delivery-state.js";
+import { repairLegacySessionExecPolicy } from "./doctor-session-exec-policy.js";
+import { repairReservedIncognitoSessionKeys } from "./doctor-session-incognito-key-repair.js";
+import {
+  isInformationalMissingSessionIndex,
+  type DoctorSessionSqliteReport,
+} from "./doctor-session-sqlite-types.js";
+import {
+  collectSessionSqliteMigrationFindings,
+  formatSessionSqliteMigrationWarnings,
+} from "./doctor-session-sqlite-warnings.js";
+import { repairStaleInvalidEntryWindows } from "./doctor-session-stale-windows.js";
+import { repairLegacySessionTitles } from "./doctor-session-title-repair.js";
+import { repairLegacySessionWorktreeWorkspaces } from "./doctor-session-worktree-workspace.js";
+import {
+  DoctorSqliteMaintenanceLockUnavailableError,
+  withDoctorSqliteMaintenanceLock,
+  type DoctorSqliteMaintenanceAuthority,
+} from "./doctor-sqlite-maintenance-lock.js";
 
 const SESSION_TRANSCRIPTS_CHECK_ID = "core/doctor/session-transcripts";
 
-type TranscriptEntry = Record<string, unknown> & {
-  id?: unknown;
-  parentId?: unknown;
-  type?: unknown;
-  message?: unknown;
-};
-
-type TranscriptRepairResult = {
+type SessionTranscriptHealthIssue = {
   filePath: string;
   broken: boolean;
-  repaired: boolean;
   originalEntries: number;
   activeEntries: number;
   legacyOpenAICodexEntries: number;
-  backupPath?: string;
   reason?: string;
+  deferred?: boolean;
 };
-
-export type SessionTranscriptHealthIssue = TranscriptRepairResult & {
-  broken: true;
-};
-
-type ActiveTranscriptPath = {
-  entries: TranscriptEntry[];
-  entriesToPersist: TranscriptEntry[];
-  terminalLeafControl: TranscriptEntry | null;
-  appendParentId: string | null;
-};
-
-const LEGACY_OPENAI_CODEX_PROVIDER_ID = "openai-codex";
-const OPENAI_PROVIDER_ID = "openai";
-const LEGACY_OPENAI_CODEX_RESPONSES_API = "openai-codex-responses";
-const OPENAI_CHATGPT_RESPONSES_API = "openai-chatgpt-responses";
 
 function parseTranscriptEntries(raw: string): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
@@ -73,318 +81,56 @@ function parseTranscriptEntries(raw: string): TranscriptEntry[] {
   return entries;
 }
 
-function getEntryId(entry: TranscriptEntry): string | null {
-  return typeof entry.id === "string" && entry.id.trim() ? entry.id : null;
-}
-
-function getParentId(entry: TranscriptEntry): string | null {
-  return typeof entry.parentId === "string" && entry.parentId.trim() ? entry.parentId : null;
-}
-
-function getMessage(entry: TranscriptEntry): Record<string, unknown> | null {
-  return entry.message && typeof entry.message === "object" && !Array.isArray(entry.message)
-    ? (entry.message as Record<string, unknown>)
-    : null;
-}
-
-function withSelectedParent(entry: TranscriptEntry, parentId: string | null): TranscriptEntry {
-  return entry.parentId === parentId ? entry : { ...entry, parentId };
-}
-
-function normalizeLegacyOpenAICodexTranscriptMetadata(entries: TranscriptEntry[]): number {
-  let changed = 0;
-  for (const entry of entries) {
-    const message = getMessage(entry);
-    if (!message) {
-      continue;
-    }
-    let touched = false;
-    if (message.provider === LEGACY_OPENAI_CODEX_PROVIDER_ID) {
-      message.provider = OPENAI_PROVIDER_ID;
-      touched = true;
-    }
-    if (message.api === LEGACY_OPENAI_CODEX_RESPONSES_API) {
-      message.api = OPENAI_CHATGPT_RESPONSES_API;
-      touched = true;
-    }
-    if (touched) {
-      changed += 1;
-    }
-  }
-  return changed;
-}
-
-function textFromContent(content: unknown): string | null {
-  if (typeof content === "string") {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return null;
-  }
-  const text = content
-    .map((part) =>
-      part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
-        ? (part as { text: string }).text
-        : "",
-    )
-    .join("");
-  return text || null;
-}
-
-function selectActivePath(entries: TranscriptEntry[]): ActiveTranscriptPath | null {
-  const sessionEntries = entries.filter((entry) => entry.type !== "session");
-  const tree = scanSessionTranscriptTree(sessionEntries);
-  if (!tree.hasExplicitLeafUpdate) {
-    const byId = new Map<string, TranscriptEntry>();
-    for (const entry of sessionEntries) {
-      const id = getEntryId(entry);
-      if (id) {
-        byId.set(id, entry);
-      }
-    }
-    const active: TranscriptEntry[] = [];
-    const seen = new Set<string>();
-    let current = sessionEntries.at(-1);
-    while (current) {
-      const id = getEntryId(current);
-      if (!id || seen.has(id)) {
-        return null;
-      }
-      seen.add(id);
-      active.unshift(current);
-      const parentId = getParentId(current);
-      current = parentId ? byId.get(parentId) : undefined;
-    }
-    return active.length > 0
-      ? {
-          entries: active,
-          entriesToPersist: active,
-          terminalLeafControl: null,
-          appendParentId: getEntryId(active.at(-1) ?? {}),
-        }
-      : null;
-  }
-  if (!tree.hasLeafUpdate) {
-    return null;
-  }
-  const visiblePath = selectSessionTranscriptTreePathNodes(tree, tree.leafId);
-  const appendPath = selectSessionTranscriptTreePathNodes(tree, tree.appendParentId);
-  const visibleEntries = mergeSessionTranscriptTreePaths([visiblePath]).map((node) =>
-    withSelectedParent(node.entry, node.selectedParentId),
-  );
-  const persistedPath = mergeSessionTranscriptVisiblePathWithOpaqueAppendPath({
-    visiblePath,
-    appendPath,
-    appendParentId: tree.appendParentId,
-  });
-  const entriesToPersist = persistedPath.nodes.map((node) =>
-    withSelectedParent(node.entry, node.selectedParentId),
-  );
-  const lastLeafUpdateEntry = tree.nodes.findLast((node) => node.leafId !== undefined)?.entry;
-  const terminalLeafControl = isSessionTranscriptLeafControl(lastLeafUpdateEntry)
-    ? lastLeafUpdateEntry
-    : null;
-  return {
-    entries: visibleEntries,
-    entriesToPersist,
-    terminalLeafControl,
-    appendParentId: persistedPath.appendParentId,
+async function inspectSessionTranscriptFile(
+  filePath: string,
+): Promise<SessionTranscriptHealthIssue> {
+  const result: SessionTranscriptHealthIssue = {
+    filePath,
+    broken: false,
+    originalEntries: 0,
+    activeEntries: 0,
+    legacyOpenAICodexEntries: 0,
   };
-}
-
-function hasBrokenPromptRewriteBranch(entries: TranscriptEntry[], activePath: TranscriptEntry[]) {
-  const activeIds = new Set(activePath.map(getEntryId).filter((id): id is string => Boolean(id)));
-  const activeUserByParentAndText = new Set<string>();
-
-  for (const entry of activePath) {
-    const id = getEntryId(entry);
-    const message = getMessage(entry);
-    if (!id || message?.role !== "user") {
-      continue;
-    }
-    const text = textFromContent(message.content);
-    if (text !== null) {
-      activeUserByParentAndText.add(`${getParentId(entry) ?? ""}\0${text.trim()}`);
-    }
-  }
-
-  for (const entry of entries) {
-    const id = getEntryId(entry);
-    if (!id || activeIds.has(id)) {
-      continue;
-    }
-    const message = getMessage(entry);
-    if (message?.role !== "user") {
-      continue;
-    }
-    const text = textFromContent(message.content);
-    if (!text || !hasInternalRuntimeContext(text)) {
-      continue;
-    }
-    const visibleText = stripInternalRuntimeContext(text).trim();
-    if (
-      visibleText &&
-      activeUserByParentAndText.has(`${getParentId(entry) ?? ""}\0${visibleText}`)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function writeActiveTranscript(params: {
-  filePath: string;
-  entries: TranscriptEntry[];
-  activePath: ActiveTranscriptPath;
-}): Promise<string> {
-  const header = params.entries.find((entry) => entry.type === "session");
-  if (!header) {
-    throw new Error("missing session header");
-  }
-  const backupPath = `${params.filePath}.pre-doctor-branch-repair-${new Date()
-    .toISOString()
-    .replace(/[:.]/g, "-")}.bak`;
-  await fs.copyFile(params.filePath, backupPath);
-  const lastPersistedId = getEntryId(params.activePath.entriesToPersist.at(-1) ?? {});
-  const terminalLeafControl = params.activePath.terminalLeafControl
-    ? {
-        ...params.activePath.terminalLeafControl,
-        parentId: lastPersistedId,
-        appendParentId: params.activePath.appendParentId,
-      }
-    : null;
-  const next = [
-    header,
-    ...params.activePath.entriesToPersist,
-    ...(terminalLeafControl ? [terminalLeafControl] : []),
-  ]
-    .map((entry) => JSON.stringify(entry))
-    .join("\n");
-  await fs.writeFile(params.filePath, `${next}\n`, "utf-8");
-  return backupPath;
-}
-
-async function writeTranscriptEntries(params: {
-  filePath: string;
-  entries: TranscriptEntry[];
-}): Promise<string> {
-  const backupPath = `${params.filePath}.pre-doctor-openai-codex-repair-${new Date()
-    .toISOString()
-    .replace(/[:.]/g, "-")}.bak`;
-  await fs.copyFile(params.filePath, backupPath);
-  const next = params.entries.map((entry) => JSON.stringify(entry)).join("\n");
-  await fs.writeFile(params.filePath, `${next}\n`, "utf-8");
-  return backupPath;
-}
-
-/** Repairs one transcript file by keeping the active branch and backing up the original file. */
-export async function repairBrokenSessionTranscriptFile(params: {
-  filePath: string;
-  shouldRepair: boolean;
-}): Promise<TranscriptRepairResult> {
   try {
-    const raw = await fs.readFile(params.filePath, "utf-8");
+    if ((await fs.stat(filePath)).size > 1024 * 1024) {
+      result.deferred = true;
+      result.reason = "Detailed branch/provider classification deferred to offline staged import.";
+      return result;
+    }
+    const raw = await fs.readFile(filePath, "utf-8");
     const entries = parseTranscriptEntries(raw);
-    const legacyOpenAICodexEntries = normalizeLegacyOpenAICodexTranscriptMetadata(entries);
+    result.originalEntries = entries.length;
+    result.legacyOpenAICodexEntries = normalizeLegacyOpenAICodexTranscriptMetadata(entries);
     const activePath = selectActivePath(entries);
-    if (!activePath) {
-      if (legacyOpenAICodexEntries > 0 && params.shouldRepair) {
-        const backupPath = await writeTranscriptEntries({ filePath: params.filePath, entries });
-        return {
-          filePath: params.filePath,
-          broken: true,
-          repaired: true,
-          originalEntries: entries.length,
-          activeEntries: 0,
-          legacyOpenAICodexEntries,
-          backupPath,
-          reason: "no active branch",
-        };
-      }
-      return {
-        filePath: params.filePath,
-        broken: legacyOpenAICodexEntries > 0,
-        repaired: false,
-        originalEntries: entries.length,
-        activeEntries: 0,
-        legacyOpenAICodexEntries,
-        reason: "no active branch",
-      };
-    }
-    const broken = hasBrokenPromptRewriteBranch(entries, activePath.entries);
-    if (!broken && legacyOpenAICodexEntries === 0) {
-      return {
-        filePath: params.filePath,
-        broken: false,
-        repaired: false,
-        originalEntries: entries.length,
-        activeEntries: activePath.entries.length,
-        legacyOpenAICodexEntries,
-      };
-    }
-    if (!params.shouldRepair) {
-      return {
-        filePath: params.filePath,
-        broken: true,
-        repaired: false,
-        originalEntries: entries.length,
-        activeEntries: activePath.entries.length,
-        legacyOpenAICodexEntries,
-      };
-    }
-    const backupPath = broken
-      ? await writeActiveTranscript({
-          filePath: params.filePath,
-          entries,
-          activePath,
-        })
-      : await writeTranscriptEntries({ filePath: params.filePath, entries });
-    return {
-      filePath: params.filePath,
-      broken: true,
-      repaired: true,
-      originalEntries: entries.length,
-      activeEntries: activePath.entries.length,
-      legacyOpenAICodexEntries,
-      backupPath,
-    };
-  } catch (err) {
-    return {
-      filePath: params.filePath,
-      broken: false,
-      repaired: false,
-      originalEntries: 0,
-      activeEntries: 0,
-      legacyOpenAICodexEntries: 0,
-      reason: String(err),
-    };
-  }
+    result.activeEntries = activePath?.entries.length ?? 0;
+    const brokenBranch = activePath
+      ? hasBrokenPromptRewriteBranch(entries, activePath.entries)
+      : false;
+    result.broken = brokenBranch || result.legacyOpenAICodexEntries > 0;
+  } catch {}
+  return result;
 }
 
 async function listSessionTranscriptFiles(sessionDirs: string[]): Promise<string[]> {
   const files: string[] = [];
   for (const sessionsDir of sessionDirs) {
-    let entries: Dirent[];
-    try {
-      entries = await fs.readdir(sessionsDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+    const { entries } = await walkDirectory(sessionsDir, {
+      maxDepth: 1,
+      include: (entry) => entry.kind === "file" && entry.name.endsWith(".jsonl"),
+    });
     for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        files.push(path.join(sessionsDir, entry.name));
-      }
+      files.push(path.join(sessionsDir, entry.name));
     }
   }
   return files.toSorted((a, b) => a.localeCompare(b));
 }
 
-export async function detectSessionTranscriptHealthIssues(params?: {
-  sessionDirs?: string[];
-}): Promise<SessionTranscriptHealthIssue[]> {
-  let sessionDirs = params?.sessionDirs;
+export async function detectSessionTranscriptHealthIssues(): Promise<
+  SessionTranscriptHealthIssue[]
+> {
+  let sessionDirs: string[];
   try {
-    sessionDirs ??= await resolveAgentSessionDirs(resolveStateDir(process.env));
+    sessionDirs = await resolveAgentSessionDirs(resolveStateDir(process.env));
   } catch {
     return [];
   }
@@ -392,9 +138,9 @@ export async function detectSessionTranscriptHealthIssues(params?: {
   const files = await listSessionTranscriptFiles(sessionDirs);
   const issues: SessionTranscriptHealthIssue[] = [];
   for (const filePath of files) {
-    const result = await repairBrokenSessionTranscriptFile({ filePath, shouldRepair: false });
-    if (result.broken) {
-      issues.push(result as SessionTranscriptHealthIssue);
+    const result = await inspectSessionTranscriptFile(filePath);
+    if (result.broken || result.deferred) {
+      issues.push(result);
     }
   }
   return issues;
@@ -412,10 +158,12 @@ export function sessionTranscriptIssueToHealthFinding(
   return {
     checkId: SESSION_TRANSCRIPTS_CHECK_ID,
     severity: "info",
-    message: `Session transcript has legacy branch or provider metadata that can be cleaned up.${metadata}`,
+    message: issue.deferred
+      ? issue.reason!
+      : `Session transcript has legacy branch or provider metadata that can be cleaned up.${metadata}`,
     path: issue.filePath,
     fixHint:
-      "To clean up the advisory artifact, run `openclaw doctor --fix` to rewrite affected transcripts to their active branch.",
+      "Run `openclaw doctor --fix` to repair legacy transcripts during their staged import into SQLite.",
   };
 }
 
@@ -430,55 +178,440 @@ export function sessionTranscriptIssueToRepairEffect(
   };
 }
 
-/** Scans session transcript files and reports or repairs legacy/broken transcript state. */
-export async function noteSessionTranscriptHealth(params?: {
+export async function noteSessionTranscriptHealth(options?: {
+  cfg?: OpenClawConfig;
+  env?: NodeJS.ProcessEnv;
   shouldRepair?: boolean;
-  sessionDirs?: string[];
-}) {
-  const shouldRepair = params?.shouldRepair === true;
-  let sessionDirs = params?.sessionDirs;
-  try {
-    sessionDirs ??= await resolveAgentSessionDirs(resolveStateDir(process.env));
-  } catch (err) {
-    note(`- Failed to inspect session transcripts: ${String(err)}`, "Session transcripts");
-    return;
-  }
-
-  const results: TranscriptRepairResult[] = [];
-  if (shouldRepair) {
-    const files = await listSessionTranscriptFiles(sessionDirs);
-    for (const filePath of files) {
-      results.push(await repairBrokenSessionTranscriptFile({ filePath, shouldRepair }));
+  invocationPurpose?: LegacyStateMigrationInvocationPurpose;
+  integrityCheck?: "quick" | "full";
+  retainedRecoveryIntegrityCheck?: "quick";
+  postSessionPluginMigration?: PreparedPostSessionPluginMigration;
+  postSessionPluginMigrationPlanBound?: boolean;
+  onStepReceipt?: (receipt: LegacyStateMigrationStepReceipt) => void;
+  onWarnings?: (warnings: readonly string[]) => void;
+  onFindings?: (findings: readonly import("../flows/health-checks.js").HealthFinding[]) => void;
+}): Promise<LegacyStateMigrationStepReceipt | undefined> {
+  const params = {
+    ...options,
+    env: options?.env ?? process.env,
+    shouldRepair: options?.shouldRepair === true,
+  };
+  const { hasRetainedDoctorSessionSources, runDoctorSessionSqlite } =
+    await import("./doctor-session-sqlite.js");
+  let postSessionPluginReceipt: LegacyStateMigrationStepReceipt | undefined;
+  const recordPostSessionRefusal = (refusal: { code: string; message: string }) => {
+    if (!params.postSessionPluginMigration || postSessionPluginReceipt) {
+      return postSessionPluginReceipt;
     }
-  } else {
-    results.push(...(await detectSessionTranscriptHealthIssues({ sessionDirs })));
+    postSessionPluginReceipt = createLegacyStateMigrationStepReceipt(
+      { ...params.postSessionPluginMigration.step, refusal },
+      { changes: [], warnings: [refusal.message] },
+    );
+    params.onStepReceipt?.(postSessionPluginReceipt);
+    return postSessionPluginReceipt;
+  };
+  const repairSessionRows = async (
+    previewTargets: ReturnType<typeof listExistingAgentDatabaseTargets> | undefined,
+    maintenanceAuthority?: DoctorSqliteMaintenanceAuthority,
+  ) => {
+    const { migrateLegacyMainSessionKeys } =
+      await import("../config/sessions/legacy-main-session-migration.js");
+    const legacyMainSessionResult = await migrateLegacyMainSessionKeys({
+      cfg: params.cfg ?? {},
+      env: params.env,
+      mode: params.shouldRepair ? "doctor-fix" : "detect",
+    });
+    const repairParams = {
+      apply: params.shouldRepair,
+      cfg: params.cfg ?? {},
+      env: params.env,
+      integrityCheck: params.integrityCheck,
+    };
+    const canonicalKeyReport = await repairCanonicalSessionKeys(repairParams);
+    const rowRepairParams = {
+      ...repairParams,
+      targets: previewTargets ?? listExistingAgentDatabaseTargets(repairParams.cfg, params.env),
+    };
+    const resolvedSkillsReport = await repairCanonicalSessionResolvedSkills(rowRepairParams);
+    const reservedKeyReport = await repairReservedIncognitoSessionKeys(rowRepairParams);
+    const deliveryReport = await repairCanonicalSessionDeliveryStates(rowRepairParams);
+    await repairLegacySessionExecPolicy(rowRepairParams);
+    await repairLegacyDashboardChatTypes(rowRepairParams);
+    await repairStaleInvalidEntryWindows(rowRepairParams);
+    const acpKeyReport = await repairAcpSessionMetaKeysForDoctor({
+      ...rowRepairParams,
+      authority: maintenanceAuthority,
+      integrityCheck: params.integrityCheck,
+    });
+    const titleReport = await repairLegacySessionTitles({
+      ...rowRepairParams,
+      authority: maintenanceAuthority,
+    });
+    const worktreeWorkspaceReport = await repairLegacySessionWorktreeWorkspaces({
+      ...rowRepairParams,
+      apply:
+        params.shouldRepair && (!legacyMainSessionResult.armed || legacyMainSessionResult.complete),
+    });
+    return {
+      legacyMainSessionResult,
+      canonicalKeyReport,
+      resolvedSkillsReport,
+      reservedKeyReport,
+      deliveryReport,
+      acpKeyReport,
+      titleReport,
+      worktreeWorkspaceReport,
+    };
+  };
+  const settlePlugins = async (
+    reports: readonly DoctorSessionSqliteReport[],
+    maintenanceAuthority?: DoctorSqliteMaintenanceAuthority,
+  ) => {
+    if (params.postSessionPluginMigrationPlanBound && !params.postSessionPluginMigration) {
+      return;
+    }
+    if (params.postSessionPluginMigration?.step.requiredness === "not-required") {
+      postSessionPluginReceipt = createLegacyStateMigrationStepReceipt(
+        params.postSessionPluginMigration.step,
+        { changes: [], warnings: [] },
+      );
+      params.onStepReceipt?.(postSessionPluginReceipt);
+      return;
+    }
+    if (!params.shouldRepair && params.postSessionPluginMigration) {
+      recordPostSessionRefusal({
+        code: "repair-not-authorized",
+        message: "Post-session plugin repair was planned but Doctor repair was not authorized.",
+      });
+      return;
+    }
+    let pluginRepair: MigrationMessages;
+    let receiptStep = params.postSessionPluginMigration?.step;
+    try {
+      pluginRepair = await runPostSessionPluginDoctorStateRepairs({
+        config: params.cfg ?? {},
+        env: params.env,
+        maintenanceAuthority,
+        ...(maintenanceAuthority &&
+        reports.some((report) => hasRetainedDoctorSessionSources(report))
+          ? {
+              beforeCompletion: async (
+                completedPluginIds: readonly string[],
+                assertCurrent: () => void,
+              ) => {
+                const { settleRetainedDoctorSessionSources } =
+                  await import("./doctor-session-sqlite.js");
+                for (const report of reports) {
+                  await settleRetainedDoctorSessionSources(
+                    report,
+                    completedPluginIds,
+                    maintenanceAuthority,
+                    assertCurrent,
+                  );
+                }
+              },
+            }
+          : {}),
+        ...(params.postSessionPluginMigration
+          ? {
+              plannedActions: params.postSessionPluginMigration.plannedActions,
+              inventory: params.postSessionPluginMigration.inventory,
+            }
+          : {}),
+      });
+    } catch (error) {
+      const message = `Plugin session repair failed before the planned step completed: ${String(error)}`;
+      pluginRepair = { changes: [], warnings: [message] };
+      if (receiptStep) {
+        receiptStep = { ...receiptStep, refusal: { code: "step-threw", message } };
+      }
+    }
+    if (receiptStep) {
+      postSessionPluginReceipt = createLegacyStateMigrationStepReceipt(receiptStep, pluginRepair);
+      params.onStepReceipt?.(postSessionPluginReceipt);
+    }
+    const pluginMessages = [...pluginRepair.changes, ...pluginRepair.warnings];
+    if (pluginMessages.length > 0) {
+      note(pluginMessages.join("\n"), "Plugin session repair");
+    }
+  };
+  const runSessionSqlite = async (maintenanceAuthority?: DoctorSqliteMaintenanceAuthority) => {
+    const previewTargets = params.shouldRepair
+      ? undefined
+      : listExistingAgentDatabaseTargets(params.cfg ?? {}, params.env);
+    if (!params.shouldRepair) {
+      const entryStateReport = await repairLegacySessionEntryStates({
+        apply: false,
+        cfg: params.cfg ?? {},
+        env: params.env,
+        targets: previewTargets,
+      });
+      if (entryStateReport.found > 0) {
+        return { entryStateReport };
+      }
+    }
+    const report = await runDoctorSessionSqlite(
+      {
+        allAgents: true,
+        ...(params.cfg ? { cfg: params.cfg } : {}),
+        env: params.env,
+        mode: params.shouldRepair ? "import" : "dry-run",
+        ...(params.invocationPurpose ? { invocationPurpose: params.invocationPurpose } : {}),
+        integrityCheck: params.integrityCheck,
+        retainedRecoveryIntegrityCheck: params.retainedRecoveryIntegrityCheck,
+      },
+      maintenanceAuthority,
+    );
+    const repairs =
+      params.invocationPurpose === "startup"
+        ? undefined
+        : await repairSessionRows(previewTargets, maintenanceAuthority);
+    await settlePlugins([report], maintenanceAuthority);
+    return { entryStateReport: undefined, report, repairs };
+  };
+  let result: Awaited<ReturnType<typeof runSessionSqlite>>;
+  try {
+    result = params.shouldRepair
+      ? await withDoctorSqliteMaintenanceLock({
+          env: params.env,
+          operation: "session SQLite import",
+          run: runSessionSqlite,
+        })
+      : await runSessionSqlite();
+  } catch (error) {
+    if (!(error instanceof DoctorSqliteMaintenanceLockUnavailableError)) {
+      recordPostSessionRefusal({
+        code: "blocked-by-session-repair-failure",
+        message: formatErrorMessage(error),
+      });
+      throw error;
+    }
+    const failure = formatErrorMessage(error);
+    note(
+      `- Skipped: ${failure} Then run "${formatCliCommand("openclaw doctor --fix", params.env)}" for session-store maintenance.`,
+      "Session SQLite",
+    );
+    recordPostSessionRefusal({
+      code: "sqlite-maintenance-unavailable",
+      message: failure,
+    });
+    return postSessionPluginReceipt;
   }
-  const broken = results.filter((result) => result.broken);
-  if (broken.length === 0) {
+  if (result.entryStateReport) {
+    note(
+      `- Found ${result.entryStateReport.found} durable session row(s) with legacy pending-delivery, fallback, or memory-flush state. Run "openclaw doctor --fix" before further session inspection.`,
+      "Session SQLite",
+    );
+    return postSessionPluginReceipt;
+  }
+  if (!result.repairs) {
+    noteSessionSqliteReport(result.report, params);
+    return postSessionPluginReceipt;
+  }
+  const orphanStores = result.report.targets.filter((target) => target.sqliteEntries > 0);
+  if (orphanStores.length > 0) {
+    const { reconcileSubagentArchivePage } =
+      await import("../config/sessions/session-subagent-archive.js");
+    let unresolved = 0;
+    let incomplete = 0;
+    const failureExamples: string[] = [];
+    const examples: string[] = [];
+    for (const { agentId, sqlitePath } of orphanStores) {
+      let afterSessionKey: string | undefined;
+      try {
+        do {
+          const page = await reconcileSubagentArchivePage({
+            cfg: params.cfg ?? {},
+            store: { agentId, storePath: sqlitePath },
+            env: params.env,
+            afterSessionKey,
+            reportOnly: true,
+          });
+          afterSessionKey = page.nextSessionKey;
+          unresolved += page.unresolved;
+          examples.push(...page.samples.slice(0, 5 - examples.length));
+        } while (afterSessionKey !== undefined);
+      } catch (error) {
+        incomplete += 1;
+        if (failureExamples.length < 5) {
+          failureExamples.push(`- ${agentId}: ${formatErrorMessage(error)}`);
+        }
+      }
+    }
+    if (unresolved > 0 || incomplete > 0) {
+      const warnings = [
+        ...(unresolved > 0
+          ? [
+              "Found " +
+                unresolved +
+                " active subagent session(s) without a stored parent. Doctor did not change them.",
+              ...examples.map((key) => "- " + key),
+            ]
+          : []),
+        ...(incomplete > 0
+          ? [
+              `Could not complete the subagent parent check for ${incomplete} store(s). Doctor did not change unchecked sessions.`,
+              ...failureExamples,
+              `Check that the affected session stores are accessible, then rerun "${formatCliCommand("openclaw doctor", params.env)}". If the check still fails, include the error above when reporting it.`,
+            ]
+          : []),
+      ];
+      params.onWarnings?.(warnings);
+      note(warnings.join("\n"), "Subagent sessions");
+    }
+  }
+  const {
+    worktreeWorkspaceReport,
+    acpKeyReport,
+    titleReport,
+    reservedKeyReport,
+    canonicalKeyReport,
+    deliveryReport,
+    resolvedSkillsReport,
+    legacyMainSessionResult,
+  } = result.repairs;
+  const noteRepair = (found: number, title: string, message: () => string): void => {
+    if (found > 0) {
+      note(message(), title);
+    }
+  };
+
+  noteRepair(worktreeWorkspaceReport.found, "Session worktrees", () =>
+    params.shouldRepair
+      ? `- Repaired saved workspace metadata for ${worktreeWorkspaceReport.repaired} of ${worktreeWorkspaceReport.found} managed-worktree session(s). Check project/worktree ownership for any remaining entries.`
+      : `- Found ${worktreeWorkspaceReport.found} managed-worktree session(s) missing saved workspace metadata. Run "openclaw doctor --fix" to repair them.`,
+  );
+  if (acpKeyReport.found > 0 || acpKeyReport.warnings.length > 0) {
+    params.onWarnings?.(acpKeyReport.warnings);
+    note(
+      [
+        params.shouldRepair
+          ? `- Repaired ${acpKeyReport.repaired} of ${acpKeyReport.found} legacy ACP metadata record(s).`
+          : `- Found ${acpKeyReport.found} legacy ACP metadata record(s). Run "openclaw doctor --fix" to repair them.`,
+        ...(acpKeyReport.backups ?? []).map((backup) => `- Saved ACP metadata backup: ${backup}`),
+        ...acpKeyReport.warnings,
+      ].join("\n"),
+      "ACP session keys",
+    );
+  }
+  if (titleReport.found > 0 || titleReport.warnings.length > 0) {
+    note(
+      [
+        params.shouldRepair
+          ? `- Repaired ${titleReport.repaired} of ${titleReport.found} missing session title(s) without changing activity.`
+          : `- Found ${titleReport.found} missing session title(s). Run "openclaw doctor --fix" to repair them.`,
+        ...titleReport.warnings,
+      ].join("\n"),
+      "Session titles",
+    );
+  }
+  noteRepair(reservedKeyReport.found, "Session SQLite", () =>
+    params.shouldRepair
+      ? `- Renamed ${reservedKeyReport.repaired} durable session key(s) that collided with the reserved incognito namespace.`
+      : `- Found ${reservedKeyReport.found} durable session key(s) that collide with the reserved incognito namespace. Run "openclaw doctor --fix" to rename them.`,
+  );
+  noteRepair(canonicalKeyReport.localPlacementKeys, "Session SQLite", () =>
+    params.shouldRepair
+      ? `- Updated the local placement for ${canonicalKeyReport.localPlacementKeys} Matrix thread session(s) to use the original thread key.`
+      : `- Found ${canonicalKeyReport.localPlacementKeys} Matrix thread session(s) with an outdated local placement key. Run "openclaw doctor --fix" to repair them.`,
+  );
+  noteRepair(canonicalKeyReport.foundGroups, "Session SQLite", () =>
+    params.shouldRepair
+      ? `- Canonicalized ${canonicalKeyReport.repairedGroups} session-key group(s) in ${canonicalKeyReport.repairBatches} transaction batch(es), removed ${canonicalKeyReport.removedRows} duplicate or alias row(s), and preserved cross-store history in ${canonicalKeyReport.archivedTranscriptDirectories.length} archive director${canonicalKeyReport.archivedTranscriptDirectories.length === 1 ? "y" : "ies"}.`
+      : `- Found ${canonicalKeyReport.foundGroups} outdated or duplicate session-key group(s). Run "openclaw doctor --fix" to preserve their history and update the rows to use the current keys.`,
+  );
+  noteRepair(deliveryReport.found, "Session SQLite", () =>
+    params.shouldRepair
+      ? `- Canonicalized delivery state for ${deliveryReport.repaired} durable session row(s).`
+      : `- Found ${deliveryReport.found} durable session row(s) with legacy delivery fields. Run "openclaw doctor --fix" to canonicalize them.`,
+  );
+  noteRepair(resolvedSkillsReport.found, "Session SQLite", () =>
+    params.shouldRepair
+      ? `- Stripped the runtime-only skills catalog from ${resolvedSkillsReport.repaired} durable session row(s). Logical SQLite pages are freed; shrinking the on-disk database requires "openclaw doctor --session-sqlite compact --session-sqlite-all-agents".`
+      : `- Found ${resolvedSkillsReport.found} durable session row(s) carrying a runtime-only skills catalog. Run "openclaw doctor --fix" to strip it.`,
+  );
+  if (legacyMainSessionResult.changes.length > 0 || legacyMainSessionResult.warnings.length > 0) {
+    note(
+      [
+        ...legacyMainSessionResult.changes.map((change) => `- ${change}`),
+        ...legacyMainSessionResult.warnings.map((warning) => `- ${warning}`),
+      ].join("\n"),
+      "Legacy main sessions",
+    );
+  }
+  noteSessionSqliteReport(result.report, params);
+  return postSessionPluginReceipt;
+}
+
+function noteSessionSqliteReport(
+  report: DoctorSessionSqliteReport,
+  params: {
+    env: NodeJS.ProcessEnv;
+    shouldRepair: boolean;
+    onFindings?: (findings: readonly HealthFinding[]) => void;
+    onWarnings?: (warnings: readonly string[]) => void;
+  },
+): void {
+  if (
+    report.totals.legacyEntries === 0 &&
+    report.totals.unreferencedJsonlFiles === 0 &&
+    report.totals.issues === 0
+  ) {
     return;
   }
-
-  const repairedCount = broken.filter((result) => result.repaired).length;
+  const informationalIndexes = report.targets.filter(isInformationalMissingSessionIndex);
+  const actionableTargets = report.targets.filter(
+    (target) => !isInformationalMissingSessionIndex(target),
+  );
+  const actionableIssues = actionableTargets.reduce(
+    (count, target) =>
+      count +
+      target.issues.filter((issue) => !isHistoricalSessionSqliteMigrationIssue(issue)).length,
+    0,
+  );
   const lines = [
-    `- Found ${broken.length} transcript file${broken.length === 1 ? "" : "s"} with legacy state.`,
-    ...broken.slice(0, 20).map((result) => {
-      const backup = result.backupPath ? ` backup=${shortenHomePath(result.backupPath)}` : "";
-      const status = result.repaired ? "repaired" : "needs repair";
-      const metadata =
-        result.legacyOpenAICodexEntries > 0
-          ? ` openai-codex=${result.legacyOpenAICodexEntries}`
-          : "";
-      return `- ${shortenHomePath(result.filePath)} ${status} entries=${result.originalEntries}->${result.activeEntries + 1}${metadata}${backup}`;
-    }),
+    `- Legacy entries: ${report.totals.legacyEntries}; SQLite entries: ${report.totals.sqliteEntries}.`,
+    `- Transcript events: imported=${report.totals.importedTranscriptEvents}; validated=${report.totals.validatedTranscriptEvents}.`,
   ];
-  if (broken.length > 20) {
-    lines.push(`- ...and ${broken.length - 20} more.`);
+  for (const target of informationalIndexes) {
+    for (const issue of target.issues) {
+      lines.push(`- ${issue.message}`);
+    }
   }
-  if (!shouldRepair) {
-    lines.push('- Run "openclaw doctor --fix" to rewrite affected files to their active branch.');
-  } else if (repairedCount > 0) {
-    lines.push(`- Repaired ${repairedCount} transcript file${repairedCount === 1 ? "" : "s"}.`);
+  if (report.totals.archivedTranscriptFiles > 0) {
+    lines.push(
+      `- Archived ${report.totals.archivedTranscriptFiles} legacy transcript artifact(s).`,
+    );
   }
-
-  note(lines.join("\n"), "Session transcripts");
+  if (report.totals.archivedUnreferencedJsonlFiles > 0) {
+    lines.push(
+      `- Archived ${report.totals.archivedUnreferencedJsonlFiles} unreferenced JSONL artifact(s).`,
+    );
+  }
+  const warnings = formatSessionSqliteMigrationWarnings(actionableTargets, params.env);
+  params.onWarnings?.(warnings);
+  const findings = collectSessionSqliteMigrationFindings(actionableTargets, params.env);
+  if (params.onFindings) {
+    params.onFindings(findings);
+  } else {
+    for (const warning of warnings) {
+      lines.push(`- ${warning}`);
+    }
+  }
+  if (actionableIssues > 0) {
+    lines.push(
+      `- Found ${actionableIssues} session SQLite issue(s). Inspect with "${formatCliCommand("openclaw doctor --session-sqlite dry-run --session-sqlite-all-agents", params.env)}".`,
+    );
+  }
+  if (!params.shouldRepair && actionableTargets.some((target) => target.legacyEntries > 0)) {
+    lines.push(
+      '- Run "openclaw doctor --fix" to migrate legacy session metadata/transcripts to SQLite.',
+    );
+  }
+  if (params.shouldRepair && report.migrationRun && report.totals.archivedTranscriptFiles > 0) {
+    lines.push(
+      `- After verifying the upgrade, preview rollback retirement with "${formatCliCommand("openclaw update cleanup --dry-run", params.env)}" for state ${resolveStateDir(params.env)}. Keep the same OPENCLAW_STATE_DIR and OPENCLAW_CONFIG_PATH overrides.`,
+    );
+  }
+  note(lines.join("\n"), "Session SQLite");
 }

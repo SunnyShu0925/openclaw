@@ -1,16 +1,16 @@
-// Gateway Protocol tests cover channels.schema behavior.
 import { Compile } from "typebox/compile";
 import { describe, expect, it } from "vitest";
-import { ChannelsStatusResultSchema, WebLoginWaitParamsSchema } from "./schema/channels.js";
-
-/**
- * Channel schema regressions for browser login and status diagnostics.
- * These payloads are consumed by dashboard/operator UI, so QR payload bounds
- * and event-loop diagnostic shape are part of the public gateway contract.
- */
+import {
+  ChannelsStatusResultSchema,
+  TalkDictationRecoveryResultSchema,
+  WebLoginWaitParamsSchema,
+} from "./schema/channels.js";
+import {
+  validateTalkDictationRecoveryParams,
+  validateTalkSessionCreateParams,
+} from "./validator-registry.js";
 
 describe("WebLoginWaitParamsSchema", () => {
-  /** Compiled validator reused across QR bounds cases. */
   const validate = Compile(WebLoginWaitParamsSchema);
 
   it("bounds caller-provided QR data URLs", () => {
@@ -33,42 +33,48 @@ describe("WebLoginWaitParamsSchema", () => {
   });
 });
 
-describe("ChannelsStatusResultSchema", () => {
-  /** Compiled status validator for channel docking diagnostics. */
-  const validate = Compile(ChannelsStatusResultSchema);
-
-  it("accepts gateway event-loop diagnostics emitted by channels.status", () => {
+it("keeps channel sampling intervals integral while accepting fractional metrics", () => {
+  const eventLoop = Compile(ChannelsStatusResultSchema.properties.eventLoop);
+  for (const intervalMs of [0, 1, 0.5, -1]) {
     expect(
-      validate.Check({
-        ts: Date.now(),
-        channelOrder: ["discord"],
-        channelLabels: { discord: "Discord" },
-        channels: { discord: { configured: true } },
-        channelAccounts: {
-          discord: [
-            {
-              accountId: "default",
-              enabled: true,
-              configured: true,
-              running: true,
-              connected: false,
-              healthState: "stale-socket",
-            },
-          ],
-        },
-        channelDefaultAccountId: { discord: "default" },
-        partial: true,
-        warnings: ["discord:default probe timed out after 1000ms"],
-        eventLoop: {
-          degraded: true,
-          reasons: ["event_loop_delay", "cpu"],
-          intervalMs: 62_000,
-          delayP99Ms: 1_250.5,
-          delayMaxMs: 62_000,
-          utilization: 0.98,
-          cpuCoreRatio: 1.2,
-        },
+      eventLoop.Check({
+        degraded: false,
+        reasons: [],
+        intervalMs,
+        delayP99Ms: 1.25,
+        delayMaxMs: 2.5,
+        utilization: 0.2,
+        cpuCoreRatio: 1.5,
       }),
-    ).toBe(true);
-  });
+      `intervalMs=${intervalMs}`,
+    ).toBe(intervalMs === 0 || intervalMs === 1);
+  }
+});
+
+it("validates dictation recovery opt-in and exact lookup", () => {
+  const sessionKey = "agent:main:dictation";
+  expect(
+    validateTalkSessionCreateParams({ mode: "transcription", sessionKey, recoverDraft: true }),
+  ).toBe(true);
+  expect(
+    validateTalkSessionCreateParams({ mode: "transcription", sessionKey, recoverDraft: false }),
+  ).toBe(false);
+  const lookup = { sessionKey, recordingId: "recording-1" };
+  expect(validateTalkDictationRecoveryParams(lookup)).toBe(true);
+  for (const invalid of [
+    { sessionKey },
+    { ...lookup, recordingId: "" },
+    { ...lookup, recordingId: " " },
+    { ...lookup, recordingId: "x".repeat(129) },
+    { ...lookup, acknowledge: [lookup.recordingId] },
+    { ...lookup, recoveryScope: "foreign-owner" },
+  ]) {
+    expect(validateTalkDictationRecoveryParams(invalid)).toBe(false);
+  }
+  const recovery = Compile(TalkDictationRecoveryResultSchema);
+  expect(recovery.Check({ status: "pending" })).toBe(true);
+  expect(recovery.Check({ status: "ready", text: "final" })).toBe(true);
+  expect(recovery.Check({ status: "unavailable" })).toBe(true);
+  expect(recovery.Check({ status: "pending", text: "partial" })).toBe(false);
+  expect(recovery.Check({ status: "ready" })).toBe(false);
 });

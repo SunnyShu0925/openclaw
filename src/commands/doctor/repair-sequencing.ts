@@ -1,25 +1,39 @@
-// Doctor repair sequence coordinator for config, auth, plugin, and warning repairs.
 import { sanitizeForLog } from "../../../packages/terminal-core/src/ansi.js";
+import { resolveAgentWorkspaceDir, tryResolveSoleAgentId } from "../../agents/agent-scope.js";
 import {
-  applyPluginAutoEnable,
+  applyPluginAutoEnableAsync,
   materializePluginAutoEnableCandidates,
 } from "../../config/plugin-auto-enable.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { HealthFinding } from "../../flows/health-checks.js";
+import {
+  DEFERRED_UPDATE_MODEL_RETIREMENT_WARNING,
+  hasDeferredUpdateModelRetirement,
+  recordUpdateModelRetirement,
+} from "../../infra/update-deferred-model-retirement.js";
+import type { PluginCapabilityConsentHandler } from "../../plugins/capability-consent.js";
+import type { PluginMetadataSnapshotScopeRunner } from "../../plugins/current-plugin-metadata-snapshot.js";
+import { loadInstalledPluginIndex } from "../../plugins/installed-plugin-index.js";
+import { VERSION_BOUND_RUNTIME_PLUGIN_POLICY_IDS_BY_SURFACE } from "../../plugins/official-runtime-plugins.js";
+import {
+  loadPluginMetadataSnapshot,
+  type PluginMetadataSnapshot,
+} from "../../plugins/plugin-metadata-snapshot.js";
+import { prepareProviderModelPolicySurfaces } from "../../plugins/provider-model-routes.js";
+import { repairMergedGatewayOwnerProfile } from "../../state/user-profiles-owner-migration.js";
+import { migrateLegacyTailscaleProfileIdentities } from "../../state/user-profiles-tailscale-migration.js";
 import {
   collectOpenAICodexAuthProfileStoreIdMap,
-  maybeMigrateAuthProfileJsonStoresToSqlite,
-  maybeRepairOpenAICodexAuthConfig,
-  maybeRepairOpenAICodexAuthProfileStores,
+  maybeRepairLegacyAuthProfileStores,
 } from "../doctor-auth-flat-profiles.js";
-import { maybeRepairLegacyOAuthSidecarProfiles } from "../doctor-auth-oauth-sidecar.js";
-import {
-  maybeRepairManagedNpmOpenClawPeerLinks,
-  maybeRepairStaleManagedNpmBundledPlugins,
-} from "../doctor-plugin-registry.js";
-import { collectActiveToolSchemaProjectionWarnings } from "./shared/active-tool-schema-warnings.js";
+import { maybeRepairPluginOpenClawHostLinks } from "../doctor-plugin-host-links.js";
+import { maybeRepairStaleManagedNpmBundledPlugins } from "../doctor-plugin-registry.js";
+import { repairAuthProfileMigration } from "./auth-profile-repair.js";
 import { maybeRepairGroupAllowFromFallback } from "./shared/allowfrom-fallback-migration.js";
 import { maybeRepairAllowlistPolicyAllowFrom } from "./shared/allowlist-policy-repair.js";
 import { maybeRepairBundledPluginLoadPaths } from "./shared/bundled-plugin-load-paths.js";
 import {
+  collectChannelDoctorCompatibilityMutations,
   createChannelDoctorEmptyAllowlistPolicyHooks,
   collectChannelDoctorRepairMutations,
 } from "./shared/channel-doctor.js";
@@ -29,34 +43,105 @@ import {
   type DoctorConfigMutationState,
 } from "./shared/config-mutation-state.js";
 import { maybeRepairContextEngineHostCompatibility } from "./shared/context-engine-host-compat.js";
+import { maybeRepairContextEnginePluginIdSelector } from "./shared/context-engine-plugin-id-selector.js";
 import { scanEmptyAllowlistPolicyWarnings } from "./shared/empty-allowlist-scan.js";
 import { maybeRepairExecSafeBinProfiles } from "./shared/exec-safe-bins.js";
+import { preserveImplicitOpenAIPrimary } from "./shared/implicit-openai-primary.js";
+import {
+  assertInstalledPluginIdRecoveryCurrent,
+  recoverInstalledPluginConfigIds,
+  type InstalledPluginIdRecovery,
+} from "./shared/installed-plugin-id-recovery.js";
 import { maybeRepairInvalidPluginConfig } from "./shared/invalid-plugin-config.js";
-import { maybeRepairLegacyToolsBySenderKeys } from "./shared/legacy-tools-by-sender.js";
+import type { BlockedLegacyOpenAICodexProviderPlan } from "./shared/legacy-config-migrations.runtime.models.js";
 import { repairMissingConfiguredPluginInstalls } from "./shared/missing-configured-plugin-install.js";
+import { prepareExplicitModelReplacement } from "./shared/model-replacement-preparation.js";
 import { maybeRepairOpenPolicyAllowFrom } from "./shared/open-policy-allowfrom.js";
-import { cleanupLegacyPluginDependencyState } from "./shared/plugin-dependency-cleanup.js";
+import {
+  resolveConfigWideDoctorPluginMetadataSnapshot,
+  type DoctorPluginMetadataSnapshotState,
+} from "./shared/plugin-metadata-snapshot-scope.js";
+import { removeStalePluginRuntimeSymlinks } from "./shared/plugin-runtime-symlinks.js";
+import { repairStaleAgentModelRefs } from "./shared/stale-agent-model-ref-repair.js";
+import { maybeRepairStaleConfiguredAuthOrders } from "./shared/stale-auth-order.js";
 import { repairStaleOAuthProfileShadows } from "./shared/stale-oauth-profile-shadows.js";
 import { maybeRepairStalePluginConfig } from "./shared/stale-plugin-config.js";
 import { maybeRepairStaleSubagentAllowlists } from "./shared/stale-subagent-allowlist.js";
 import { isUpdatePackageSwapInProgress } from "./shared/update-phase.js";
 
-/** Run doctor auto-repairs in dependency order and collect sanitized user notes. */
 export async function runDoctorRepairSequence(params: {
   state: DoctorConfigMutationState;
   doctorFixCommand: string;
+  requestText?: (message: string) => Promise<string | undefined>;
+  modelReplacements?: readonly import("./shared/model-replacement.js").DoctorModelReplacement[];
+  installedPluginIdRecovery?: InstalledPluginIdRecovery;
   env?: NodeJS.ProcessEnv;
+  blockedCodexProviderPlan?: BlockedLegacyOpenAICodexProviderPlan;
+  pluginMetadataSnapshotState?: DoctorPluginMetadataSnapshotState;
+  runWithPluginMetadataSnapshot?: PluginMetadataSnapshotScopeRunner;
+  onCapabilityConsent?: PluginCapabilityConsentHandler;
+  reportFindings?: (findings: readonly HealthFinding[], warnings?: readonly string[]) => void;
 }): Promise<{
   state: DoctorConfigMutationState;
   changeNotes: string[];
+  configChangeNotes: string[];
   warningNotes: string[];
+  repairWarningNotes: string[];
+  advisoryNotes: string[];
+  displayWarningNotes: string[];
+  findings: readonly HealthFinding[];
   authProfilesRepaired: boolean;
+  modelRetirementRepairRan: boolean;
+  modelRetirementBlockers: string[];
+  openAICodexAuthProfileIdMap?: ReadonlyMap<string, string>;
+  retiredModelRefConfig?: Pick<OpenClawConfig, "agents" | "models">;
+  pluginMetadataSnapshot?: PluginMetadataSnapshot;
+  installedPluginIdRecovery: InstalledPluginIdRecovery;
 }> {
   let state = params.state;
+  const pluginMetadataSnapshotState = params.pluginMetadataSnapshotState ?? {};
   const changeNotes: string[] = [];
+  const configChangeNotes: string[] = [];
   const warningNotes: string[] = [];
+  const advisoryNotes: string[] = [];
   const env = params.env ?? process.env;
+  await assertInstalledPluginIdRecoveryCurrent(
+    state.candidate,
+    params.installedPluginIdRecovery,
+    env,
+  );
+  let modelRetirementRepairRan = false;
+  const modelRetirementBlockers: string[] = [];
+  let retiredModelRefConfig: Pick<OpenClawConfig, "agents" | "models"> | undefined;
+  const resolveCurrentPluginMetadataScope = () => {
+    const config = state.candidate;
+    const soleAgentId = tryResolveSoleAgentId(config);
+    return {
+      config,
+      workspaceDir: soleAgentId ? resolveAgentWorkspaceDir(config, soleAgentId, env) : undefined,
+    };
+  };
   const sanitizeLines = (lines: string[]) => lines.map((line) => sanitizeForLog(line)).join("\n");
+  const appendNotes = (notes: string[], lines: string[] | undefined): void => {
+    if (lines && lines.length > 0) {
+      notes.push(sanitizeLines(lines));
+    }
+  };
+  const appendRepairNotes = (repair: {
+    changes: string[];
+    warnings?: string[];
+    notices?: string[];
+  }): void => {
+    appendNotes(changeNotes, repair.changes);
+    appendNotes(warningNotes, repair.warnings);
+    appendNotes(warningNotes, repair.notices);
+  };
+  const runWithCurrentPluginMetadata = <T>(run: () => T): T => {
+    if (!params.runWithPluginMetadataSnapshot) {
+      return run();
+    }
+    return params.runWithPluginMetadataSnapshot(resolveCurrentPluginMetadataScope(), run);
+  };
 
   const applyMutation = (mutation: {
     config: DoctorConfigMutationState["candidate"];
@@ -64,188 +149,363 @@ export async function runDoctorRepairSequence(params: {
     warnings?: string[];
   }) => {
     if (mutation.changes.length > 0) {
-      changeNotes.push(sanitizeLines(mutation.changes));
+      appendNotes(configChangeNotes, mutation.changes);
       state = applyDoctorConfigMutation({
         state,
         mutation,
         shouldRepair: true,
       });
     }
-    if (mutation.warnings && mutation.warnings.length > 0) {
-      warningNotes.push(sanitizeLines(mutation.warnings));
+    appendNotes(warningNotes, mutation.warnings);
+  };
+  type RepairMutation = Parameters<typeof applyMutation>[0];
+  type RepairStage = (
+    config: DoctorConfigMutationState["candidate"],
+  ) => RepairMutation | Promise<RepairMutation>;
+  const applyRepairStages = async (stages: readonly RepairStage[]): Promise<void> => {
+    for (const repair of stages) {
+      applyMutation(await runWithCurrentPluginMetadata(() => repair(state.candidate)));
     }
   };
 
-  for (const mutation of await collectChannelDoctorRepairMutations({
-    cfg: state.candidate,
-    doctorFixCommand: params.doctorFixCommand,
-    env,
-  })) {
+  const collectCurrentChannelRepairs = () =>
+    runWithCurrentPluginMetadata(() =>
+      collectChannelDoctorRepairMutations({
+        ...(params.requestText && { requestText: params.requestText }),
+        cfg: state.candidate,
+        doctorFixCommand: params.doctorFixCommand,
+        env,
+      }),
+    );
+  await runWithCurrentPluginMetadata(() => prepareProviderModelPolicySurfaces());
+  for (const mutation of await collectCurrentChannelRepairs()) {
     applyMutation(mutation);
   }
   applyMutation(maybeRepairBundledPluginLoadPaths(state.candidate, env));
-  maybeRepairStaleManagedNpmBundledPlugins({
+  const staleManagedNpmBundledPluginRepair = maybeRepairStaleManagedNpmBundledPlugins({
     config: state.candidate,
     env,
     prompter: { shouldRepair: true },
   });
-  await maybeRepairManagedNpmOpenClawPeerLinks({
-    config: state.candidate,
+  const repairedPluginOpenClawHostLinks = await maybeRepairPluginOpenClawHostLinks({
     env,
     prompter: { shouldRepair: true },
   });
-  const codexRouteRepair = maybeRepairCodexRoutes({
+  const authFieldRepair = await maybeRepairLegacyAuthProfileStores({
     cfg: state.candidate,
     env,
-    shouldRepair: true,
+    profileIdMap: new Map(),
   });
+  const authFieldWarningsStart = warningNotes.length;
+  appendRepairNotes(authFieldRepair);
+  const authFieldWarningsEnd = warningNotes.length;
+  const codexRouteRepair = runWithCurrentPluginMetadata(() =>
+    maybeRepairCodexRoutes({
+      cfg: state.candidate,
+      env,
+      blockedProviderPlan: params.blockedCodexProviderPlan,
+    }),
+  );
   applyMutation({
     config: codexRouteRepair.cfg,
     changes: codexRouteRepair.changes,
     warnings: codexRouteRepair.warnings,
   });
+  appendNotes(advisoryNotes, codexRouteRepair.advisories);
+  let openAICodexAuthProfileIdMap: ReadonlyMap<string, string> =
+    collectOpenAICodexAuthProfileStoreIdMap({
+      cfg: state.candidate,
+      env,
+    });
   applyMutation(
-    maybeRepairOpenAICodexAuthConfig(state.candidate, {
-      profileIdMap: collectOpenAICodexAuthProfileStoreIdMap({
+    runWithCurrentPluginMetadata(() =>
+      maybeRepairContextEnginePluginIdSelector(state.candidate, env),
+    ),
+  );
+  applyMutation(
+    await runWithCurrentPluginMetadata(() =>
+      maybeRepairContextEngineHostCompatibility({
         cfg: state.candidate,
+        doctorFixCommand: params.doctorFixCommand,
         env,
       }),
-    }),
+    ),
   );
-  applyMutation(
-    await maybeRepairContextEngineHostCompatibility({
+  const missingConfiguredPluginInstallRepair = await runWithCurrentPluginMetadata(() =>
+    repairMissingConfiguredPluginInstalls({
       cfg: state.candidate,
-      doctorFixCommand: params.doctorFixCommand,
       env,
+      repairVersionDrift: true,
+      ...(params.onCapabilityConsent ? { onCapabilityConsent: params.onCapabilityConsent } : {}),
+      ...(staleManagedNpmBundledPluginRepair
+        ? { baselineRecords: staleManagedNpmBundledPluginRepair.installRecords }
+        : {}),
     }),
   );
-  const missingConfiguredPluginInstallRepair = await repairMissingConfiguredPluginInstalls({
-    cfg: state.candidate,
-    env,
+  const repairedPluginIds = missingConfiguredPluginInstallRepair.repairedPluginIds ?? [];
+  if (
+    staleManagedNpmBundledPluginRepair ||
+    repairedPluginOpenClawHostLinks ||
+    missingConfiguredPluginInstallRepair.pluginInventoryChanged
+  ) {
+    pluginMetadataSnapshotState.inventoryChanged = true;
+    const currentScope = { ...resolveCurrentPluginMetadataScope(), env };
+    pluginMetadataSnapshotState.current = runWithCurrentPluginMetadata(() =>
+      resolveConfigWideDoctorPluginMetadataSnapshot({
+        snapshot: loadPluginMetadataSnapshot({
+          ...currentScope,
+          index: loadInstalledPluginIndex({
+            ...currentScope,
+            installRecords: missingConfiguredPluginInstallRepair.records,
+          }),
+        }),
+        config: currentScope.config,
+        env,
+      }),
+    );
+  }
+  const installedPluginRecovery = await recoverInstalledPluginConfigIds(state.candidate, env, {
+    previousRecovery: params.installedPluginIdRecovery,
+    repairedPluginIds,
+    records: missingConfiguredPluginInstallRepair.records,
   });
+  applyMutation(installedPluginRecovery);
+  await runWithCurrentPluginMetadata(() => prepareProviderModelPolicySurfaces());
+  appendNotes(warningNotes, installedPluginRecovery.notices);
+  const applyConfiguredPluginActivation = () =>
+    runWithCurrentPluginMetadata(() =>
+      applyPluginAutoEnableAsync({
+        config: state.candidate,
+        env,
+        manifestRegistry: pluginMetadataSnapshotState.current?.manifestRegistry,
+      }),
+    );
   if (missingConfiguredPluginInstallRepair.changes.length > 0) {
-    changeNotes.push(sanitizeLines(missingConfiguredPluginInstallRepair.changes));
-    applyMutation(applyPluginAutoEnable({ config: state.candidate, env }));
-    const repairedPluginIds = missingConfiguredPluginInstallRepair.repairedPluginIds ?? [];
+    appendNotes(changeNotes, missingConfiguredPluginInstallRepair.changes);
+    applyMutation(await applyConfiguredPluginActivation());
     if (repairedPluginIds.length > 0) {
       applyMutation(
         materializePluginAutoEnableCandidates({
           config: state.candidate,
           env,
+          manifestRegistry: pluginMetadataSnapshotState.current?.manifestRegistry,
           candidates: repairedPluginIds.map((pluginId) => ({
             pluginId,
             kind: "configured-plugin-repaired" as const,
           })),
         }),
       );
+      const channelCompatibilityMutations = await runWithCurrentPluginMetadata(() =>
+        collectChannelDoctorCompatibilityMutations(state.candidate, {
+          env,
+        }),
+      );
+      for (const mutation of channelCompatibilityMutations) {
+        applyMutation(mutation);
+      }
+      for (const mutation of await collectCurrentChannelRepairs()) {
+        applyMutation(mutation);
+      }
     }
   }
-  if (missingConfiguredPluginInstallRepair.warnings.length > 0) {
-    warningNotes.push(sanitizeLines(missingConfiguredPluginInstallRepair.warnings));
-  }
-  const missingConfiguredPluginInstallNotices = missingConfiguredPluginInstallRepair.notices ?? [];
-  if (missingConfiguredPluginInstallNotices.length > 0) {
-    warningNotes.push(sanitizeLines(missingConfiguredPluginInstallNotices));
-  }
+  appendNotes(warningNotes, missingConfiguredPluginInstallRepair.warnings);
+  appendNotes(warningNotes, missingConfiguredPluginInstallRepair.notices);
   const failedPluginIds = missingConfiguredPluginInstallRepair.failedPluginIds ?? [];
   const hasUnscopedInstallRepairWarnings =
     missingConfiguredPluginInstallRepair.warnings.length > 0 && failedPluginIds.length === 0;
-  if (!isUpdatePackageSwapInProgress(env) && !hasUnscopedInstallRepairWarnings) {
-    applyMutation(
-      maybeRepairStalePluginConfig(state.candidate, env, {
-        preservePluginIds: failedPluginIds,
+  const packageSwapInProgress = isUpdatePackageSwapInProgress(env);
+  const pluginInstallRepairConverged =
+    !packageSwapInProgress && failedPluginIds.length === 0 && !hasUnscopedInstallRepairWarnings;
+  const repairStalePluginConfig = (candidate: OpenClawConfig) =>
+    runWithCurrentPluginMetadata(() =>
+      maybeRepairStalePluginConfig(candidate, env, {
+        preservePluginIds: [...failedPluginIds, ...installedPluginRecovery.preservePluginIds],
+        surfacePreservePluginIds: VERSION_BOUND_RUNTIME_PLUGIN_POLICY_IDS_BY_SURFACE,
       }),
     );
+  if (!packageSwapInProgress && !hasUnscopedInstallRepairWarnings) {
+    applyMutation(repairStalePluginConfig(state.candidate));
   }
-  applyMutation(maybeRepairInvalidPluginConfig(state.candidate));
-  applyMutation(await maybeRepairAllowlistPolicyAllowFrom(state.candidate));
-  applyMutation(maybeRepairOpenPolicyAllowFrom(state.candidate));
-  applyMutation(maybeRepairGroupAllowFromFallback(state.candidate));
-  applyMutation(maybeRepairStaleSubagentAllowlists(state.candidate));
+  await applyRepairStages([
+    maybeRepairInvalidPluginConfig,
+    maybeRepairAllowlistPolicyAllowFrom,
+    maybeRepairOpenPolicyAllowFrom,
+    maybeRepairGroupAllowFromFallback,
+    maybeRepairStaleSubagentAllowlists,
+  ]);
 
-  const emptyAllowlistWarnings = scanEmptyAllowlistPolicyWarnings(state.candidate, {
-    doctorFixCommand: params.doctorFixCommand,
-    ...createChannelDoctorEmptyAllowlistPolicyHooks({ cfg: state.candidate, env }),
-  });
-  if (emptyAllowlistWarnings.length > 0) {
-    warningNotes.push(sanitizeLines(emptyAllowlistWarnings));
-  }
+  const emptyAllowlistWarnings = await runWithCurrentPluginMetadata(async () =>
+    scanEmptyAllowlistPolicyWarnings(state.candidate, {
+      doctorFixCommand: params.doctorFixCommand,
+      ...(await createChannelDoctorEmptyAllowlistPolicyHooks({ cfg: state.candidate, env })),
+    }),
+  );
+  appendNotes(warningNotes, emptyAllowlistWarnings);
 
-  applyMutation(maybeRepairLegacyToolsBySenderKeys(state.candidate));
-  applyMutation(maybeRepairExecSafeBinProfiles(state.candidate));
-  const pluginDependencyCleanup = await cleanupLegacyPluginDependencyState({ env });
-  if (pluginDependencyCleanup.changes.length > 0) {
-    changeNotes.push(sanitizeLines(pluginDependencyCleanup.changes));
-  }
-  if (pluginDependencyCleanup.warnings.length > 0) {
-    warningNotes.push(sanitizeLines(pluginDependencyCleanup.warnings));
-  }
-  const legacyOAuthSidecarRepair = await maybeRepairLegacyOAuthSidecarProfiles({
-    cfg: state.candidate,
-    prompter: { confirmAutoFix: async () => true },
-    emitNotes: false,
-    env,
-  });
-  if (legacyOAuthSidecarRepair.changes.length > 0) {
-    changeNotes.push(sanitizeLines(legacyOAuthSidecarRepair.changes));
-  }
-  if (legacyOAuthSidecarRepair.warnings.length > 0) {
-    warningNotes.push(sanitizeLines(legacyOAuthSidecarRepair.warnings));
-  }
-  const openAIAuthProviderRepair = await maybeRepairOpenAICodexAuthProfileStores({
-    cfg: state.candidate,
-    env,
-  });
-  if (openAIAuthProviderRepair.changes.length > 0) {
-    changeNotes.push(sanitizeLines(openAIAuthProviderRepair.changes));
-  }
-  if (openAIAuthProviderRepair.warnings.length > 0) {
-    warningNotes.push(sanitizeLines(openAIAuthProviderRepair.warnings));
-  }
+  await applyRepairStages([maybeRepairExecSafeBinProfiles]);
+  appendRepairNotes(migrateLegacyTailscaleProfileIdentities({ env }));
+  appendRepairNotes(repairMergedGatewayOwnerProfile({ env, shouldRepair: true }));
+  appendRepairNotes(await removeStalePluginRuntimeSymlinks());
   const staleOAuthShadowRepair = await repairStaleOAuthProfileShadows({
     cfg: state.candidate,
     env,
   });
-  if (staleOAuthShadowRepair.changes.length > 0) {
-    changeNotes.push(sanitizeLines(staleOAuthShadowRepair.changes));
-  }
-  if (staleOAuthShadowRepair.warnings.length > 0) {
-    warningNotes.push(sanitizeLines(staleOAuthShadowRepair.warnings));
-  }
-  const authProfileSqliteMigration = await maybeMigrateAuthProfileJsonStoresToSqlite({
+  appendRepairNotes(staleOAuthShadowRepair);
+  const authRepair = await repairAuthProfileMigration({
     cfg: state.candidate,
-    prompter: { confirmAutoFix: async () => true },
+    env,
+    prompter: { shouldRepair: true, confirmAutoFix: async () => true },
+    profileIdMap: openAICodexAuthProfileIdMap,
+  });
+  appendNotes(changeNotes, authRepair.storeChanges);
+  openAICodexAuthProfileIdMap = authRepair.profileIdMap;
+  params.reportFindings?.(authRepair.findings, [
+    ...new Set([...authFieldRepair.warnings, ...authRepair.warnings]),
+  ]);
+  const authWarningsStart = warningNotes.length;
+  applyMutation(authRepair);
+  const authWarningsEnd = warningNotes.length;
+  const staleAuthOrderRepair = await maybeRepairStaleConfiguredAuthOrders({
+    cfg: state.candidate,
     env,
   });
-  if (authProfileSqliteMigration.configChanged) {
-    state = applyDoctorConfigMutation({
-      state,
-      mutation: {
-        config: state.candidate,
-        changes: ["Auth profile SQLite migration updated auth.profiles."],
-      },
-      shouldRepair: true,
-    });
+  applyMutation(staleAuthOrderRepair);
+  if (pluginInstallRepairConverged) {
+    if (params.modelReplacements?.length) {
+      appendRepairNotes(
+        await prepareExplicitModelReplacement({
+          cfg: state.candidate,
+          env,
+          choices: params.modelReplacements,
+        }),
+      );
+    }
+    modelRetirementBlockers.push(
+      ...[
+        state.pendingChanges && "model-retirement.pending-changes",
+        changeNotes.length > 0 && "model-retirement.change-notes",
+        warningNotes.length > 0 && "model-retirement.warning-notes",
+        codexRouteRepair.warnings.length > 0 && "model-retirement.warning-notes.codex-routes",
+        authRepair.findings.length > 0 && "model-retirement.auth-findings",
+        Boolean(params.modelReplacements?.length) && "model-retirement.model-replacements",
+      ].filter((blocker): blocker is string => Boolean(blocker)),
+    );
+    const primaryRepair = await preserveImplicitOpenAIPrimary(state.candidate, { env });
+    applyMutation(primaryRepair);
+    const modelRepair = runWithCurrentPluginMetadata(() =>
+      repairStaleAgentModelRefs(state.candidate, {
+        modelReplacements: params.modelReplacements,
+        env,
+        pluginMetadataSnapshot: pluginMetadataSnapshotState.current,
+      }),
+    );
+    retiredModelRefConfig = modelRepair.retiredModelRefConfig;
+    applyMutation(modelRepair);
+    if (primaryRepair.changes.length > 0) {
+      applyMutation(await applyConfiguredPluginActivation());
+    }
+    modelRetirementRepairRan =
+      modelRepair.warnings.length === 0 && hasDeferredUpdateModelRetirement(env);
+    if (modelRepair.warnings.length > 0) {
+      modelRetirementBlockers.push("model-retirement.model-repair-warnings");
+    }
+  } else if (
+    packageSwapInProgress &&
+    (await hasRepairsAwaitingPluginConvergence({
+      candidate: state.candidate,
+      blocked:
+        failedPluginIds.length > 0 ||
+        hasUnscopedInstallRepairWarnings ||
+        Boolean(params.modelReplacements?.length),
+      installRepair: missingConfiguredPluginInstallRepair,
+      repairStalePluginConfig,
+      runWithCurrentPluginMetadata,
+      env,
+      pluginMetadataSnapshot: pluginMetadataSnapshotState.current,
+    }))
+  ) {
+    recordUpdateModelRetirement("deferred", env);
+    warningNotes.push(DEFERRED_UPDATE_MODEL_RETIREMENT_WARNING);
   }
-  if (authProfileSqliteMigration.changes.length > 0) {
-    changeNotes.push(sanitizeLines(authProfileSqliteMigration.changes));
-  }
-  if (authProfileSqliteMigration.warnings.length > 0) {
-    warningNotes.push(sanitizeLines(authProfileSqliteMigration.warnings));
+  if (!modelRetirementRepairRan && modelRetirementBlockers.length === 0) {
+    modelRetirementBlockers.push("model-retirement");
   }
   const authProfilesRepaired =
-    legacyOAuthSidecarRepair.changes.length > 0 ||
-    openAIAuthProviderRepair.changes.length > 0 ||
+    authFieldRepair.changes.length > 0 ||
     staleOAuthShadowRepair.changes.length > 0 ||
-    authProfileSqliteMigration.changes.length > 0;
+    authRepair.storeChanges.length > 0;
 
-  const activeToolSchemaWarnings = collectActiveToolSchemaProjectionWarnings({
-    cfg: state.candidate,
-    env,
-  });
-  if (activeToolSchemaWarnings.length > 0) {
-    warningNotes.push(sanitizeLines(activeToolSchemaWarnings));
+  return {
+    state,
+    changeNotes,
+    configChangeNotes,
+    warningNotes: [...warningNotes, ...advisoryNotes],
+    repairWarningNotes: warningNotes,
+    advisoryNotes,
+    displayWarningNotes: [
+      ...warningNotes.slice(0, authFieldWarningsStart),
+      ...warningNotes.slice(authFieldWarningsEnd, authWarningsStart),
+      ...warningNotes.slice(authWarningsEnd),
+      ...advisoryNotes,
+    ],
+    findings: authRepair.findings,
+    authProfilesRepaired,
+    modelRetirementRepairRan,
+    modelRetirementBlockers,
+    installedPluginIdRecovery: installedPluginRecovery.recovery,
+    ...(retiredModelRefConfig ? { retiredModelRefConfig } : {}),
+    openAICodexAuthProfileIdMap,
+    ...(pluginMetadataSnapshotState.current
+      ? { pluginMetadataSnapshot: pluginMetadataSnapshotState.current }
+      : {}),
+  };
+}
+
+async function hasRepairsAwaitingPluginConvergence(params: {
+  candidate: OpenClawConfig;
+  blocked: boolean;
+  installRepair: Pick<
+    Awaited<ReturnType<typeof repairMissingConfiguredPluginInstalls>>,
+    "changes" | "warnings" | "notices" | "records"
+  >;
+  repairStalePluginConfig: (candidate: OpenClawConfig) => {
+    config: OpenClawConfig;
+    changes: string[];
+    warnings?: string[];
+  };
+  runWithCurrentPluginMetadata: <T>(run: () => T) => T;
+  env: NodeJS.ProcessEnv;
+  pluginMetadataSnapshot?: PluginMetadataSnapshot;
+}): Promise<boolean> {
+  const { installRepair } = params;
+  if (
+    params.blocked ||
+    installRepair.changes.length > 0 ||
+    installRepair.warnings.length > 0 ||
+    (installRepair.notices?.length ?? 0) > 0 ||
+    Object.keys(installRepair.records ?? {}).length > 0
+  ) {
+    return true;
   }
-
-  return { state, changeNotes, warningNotes, authProfilesRepaired };
+  const steps = [
+    (cfg: OpenClawConfig) => params.repairStalePluginConfig(cfg),
+    (cfg: OpenClawConfig) => preserveImplicitOpenAIPrimary(cfg, { env: params.env }),
+    (cfg: OpenClawConfig) =>
+      params.runWithCurrentPluginMetadata(() =>
+        repairStaleAgentModelRefs(cfg, {
+          env: params.env,
+          pluginMetadataSnapshot: params.pluginMetadataSnapshot,
+        }),
+      ),
+  ];
+  let candidate = structuredClone(params.candidate);
+  for (const step of steps) {
+    const result: { config: OpenClawConfig; changes: string[]; warnings?: string[] } =
+      await step(candidate);
+    if (result.changes.length > 0 || (result.warnings?.length ?? 0) > 0) {
+      return true;
+    }
+    candidate = result.config;
+  }
+  return false;
 }

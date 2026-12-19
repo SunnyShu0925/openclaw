@@ -1,625 +1,375 @@
-// Gateway restart sentinel recovery.
-// Resumes pending restart continuations and outbound delivery after process restart.
-import { resolveSessionAgentId } from "../agents/agent-scope.js";
-import { REPLY_RUN_STILL_SHUTTING_DOWN_TEXT } from "../auto-reply/reply/get-reply-run-queue.js";
-import { finalizeInboundContext } from "../auto-reply/reply/inbound-context.js";
-import { dispatchReplyWithBufferedBlockDispatcher } from "../auto-reply/reply/provider-dispatcher.js";
-import type { ChatType } from "../channels/chat-type.js";
-import { sendDurableMessageBatch } from "../channels/message/runtime.js";
-import { getChannelPlugin, normalizeChannelId } from "../channels/plugins/index.js";
-import { recordInboundSession } from "../channels/session.js";
-import { dispatchAssembledChannelTurn } from "../channels/turn/kernel.js";
-import type { CliDeps } from "../cli/deps.types.js";
-import { resolveMainSessionKeyFromConfig } from "../config/sessions.js";
-import { parseSessionThreadInfo } from "../config/sessions/thread-info.js";
-import { formatErrorMessage, toErrorObject } from "../infra/errors.js";
-import { requestHeartbeat } from "../infra/heartbeat-wake.js";
-import { ackDelivery, enqueueDelivery, failDelivery } from "../infra/outbound/delivery-queue.js";
-import { buildOutboundSessionContext } from "../infra/outbound/session-context.js";
-import { resolveOutboundTarget } from "../infra/outbound/targets.js";
 import {
-  clearRestartSentinel,
-  finalizeUpdateRestartSentinelRunningVersion,
+  resolveCorrelatedSubagentDelivery,
+  settleCorrelatedSubagentDelivery,
+} from "../agents/subagents/completion/subagent-completion-delivery.js";
+import type { CliDeps } from "../cli/deps.types.js";
+import { getRuntimeConfig } from "../config/io.js";
+import { resolveSystemMainSessionTarget } from "../config/sessions.js";
+import { appendAssistantMessageToSessionTranscript } from "../config/sessions/transcript.js";
+import { removeCronRunContinuationSessionIfIdle } from "../cron/run-continuation-cleanup.js";
+import {
+  captureDeliveryQueueStateContext,
+  type DeliveryQueueStateContext,
+} from "../infra/delivery-queue-state-context.js";
+import { formatErrorMessage } from "../infra/errors.js";
+import type { GatewayScheduler } from "../infra/gateway-scheduler.js";
+import {
+  clearRestartSentinelIfRevision,
   formatRestartSentinelMessage,
-  readRestartSentinel,
-  type RestartSentinelContinuation,
-  type RestartSentinelPayload,
   summarizeRestartSentinel,
 } from "../infra/restart-sentinel.js";
 import {
-  drainPendingSessionDeliveries,
-  enqueueSessionDelivery,
-  loadPendingSessionDelivery,
   recoverPendingSessionDeliveries,
-  type QueuedSessionDelivery,
-  type QueuedSessionDeliveryPayload,
   type SessionDeliveryRecoveryLogger,
-  type SessionDeliveryRoute,
-} from "../infra/session-delivery-queue.js";
-import { enqueueSystemEvent } from "../infra/system-events.js";
+  type SettleSessionDeliveryFn,
+} from "../infra/session-delivery-queue-recovery.js";
+import type { QueuedSessionDelivery } from "../infra/session-delivery-queue.records.js";
 import { isPendingControlPlaneUpdateRestartSentinel } from "../infra/update-control-plane-sentinel.js";
+import { renderUpdateRunNotice } from "../infra/update-run-conversation-notice.js";
+import { recordUpdateRunVerificationAsync as recordUpdateRunVerification } from "../infra/update-run-write.async.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import { stringifyRouteThreadId } from "../plugin-sdk/channel-route.js";
-import type { OutboundReplyPayload } from "../plugin-sdk/reply-payload.js";
+import { runWithGatewayIndependentRootWorkAdmission } from "../process/gateway-work-admission.js";
+import type { OpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.types.js";
+import { deliverQueuedGeneratedMediaCompletion } from "./server-restart-sentinel-agent-delivery.js";
 import {
-  deliveryContextFromSession,
-  mergeDeliveryContext,
-} from "../utils/delivery-context.shared.js";
-import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel.js";
-import { loadSessionEntry } from "./session-utils.js";
+  deliverRestartSentinelNotice,
+  enqueueRestartSentinelNotice,
+} from "./server-restart-sentinel-notice.js";
+import {
+  readRestartSentinelStartupSnapshot,
+  type PendingUpdateSentinelIdentity,
+} from "./server-restart-sentinel-snapshot.js";
+import { finalizeRestartUpdateRun } from "./server-restart-update-run.js";
+import { recordLatestUpdateRestartSentinel } from "./server-update-sentinel.js";
+import { findCanonicalStoreMatch } from "./session-utils-store-selection.js";
+import { resolveGatewaySessionStoreTargetInWorker } from "./session-utils-store-worker.js";
 import { runStartupTasks, type StartupTask } from "./startup-tasks.js";
+import { resolveUpdateNoticeDetails } from "./update-run-notice-links.js";
+import {
+  hasUpdateChatOrigin,
+  recordUpdateRunNoticeSkipped,
+  resolveUpdateRunNoticeTarget,
+} from "./update-run-notice-target.js";
+import {
+  appendUpdateRunFinishedNotice,
+  createUpdateRunNotifier,
+} from "./update-run-notice.runtime.js";
 
 const log = createSubsystemLogger("gateway/restart-sentinel");
-const OUTBOUND_RETRY_DELAY_MS = 1_000;
-const OUTBOUND_MAX_ATTEMPTS = 45;
-const RESTART_CONTINUATION_BUSY_RETRY_DELAY_MS = process.env.VITEST ? 1 : 6_000;
-const RESTART_CONTINUATION_BUSY_MAX_ATTEMPTS = 20;
-const CONTROL_PLANE_UPDATE_PENDING_RETRY_DELAY_MS = process.env.VITEST ? 1 : 2_000;
+const CONTROL_PLANE_UPDATE_PENDING_RETRY_DELAY_MS = 2_000;
 const CONTROL_PLANE_UPDATE_PENDING_MAX_ATTEMPTS = 900;
-const RESTART_CONTINUATION_BUSY_RETRY_ERROR =
-  "restart continuation deferred because previous run is still shutting down";
-let latestUpdateRestartSentinel: RestartSentinelPayload | null = null;
 
-type QueuedAgentTurnSessionDelivery = Extract<QueuedSessionDelivery, { kind: "agentTurn" }>;
+export const settleQueuedSessionDelivery: SettleSessionDeliveryFn = async (
+  entry,
+  outcome,
+  queueContext,
+) => {
+  await settleCorrelatedSubagentDelivery(entry, outcome, queueContext);
+  await removeCronRunContinuationSessionIfIdle(entry.sessionKey, entry.id, queueContext);
+};
 
-function cloneRestartSentinelPayload(
-  payload: RestartSentinelPayload | null,
-): RestartSentinelPayload | null {
-  if (!payload) {
-    return null;
-  }
-  return structuredClone(payload);
-}
-
-function hasRoutableDeliveryContext(context?: {
-  channel?: string;
-  to?: string;
-}): context is { channel: string; to: string } {
-  return Boolean(context?.channel && context?.to);
-}
-
-function enqueueRestartSentinelWake(
-  message: string,
-  sessionKey: string,
-  deliveryContext?: {
-    channel?: string;
-    to?: string;
-    accountId?: string;
-    threadId?: string | number;
-  },
-) {
-  enqueueSystemEvent(message, {
-    sessionKey,
-    ...(deliveryContext ? { deliveryContext } : {}),
-  });
-  requestHeartbeat({ source: "restart-sentinel", intent: "immediate", reason: "wake", sessionKey });
-}
-
-async function waitForOutboundRetry(delayMs: number) {
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, delayMs);
-    timer.unref?.();
-  });
-}
-
-async function deliverRestartSentinelNotice(params: {
-  deps: CliDeps;
-  cfg: ReturnType<typeof loadSessionEntry>["cfg"];
-  sessionKey: string;
-  summary: string;
-  message: string;
-  channel: string;
-  to: string;
-  accountId?: string;
-  replyToId?: string;
-  threadId?: string;
-  session: ReturnType<typeof buildOutboundSessionContext>;
-}) {
-  const payloads = [{ text: params.message }];
-  const queueId = await enqueueDelivery({
-    channel: params.channel,
-    to: params.to,
-    accountId: params.accountId,
-    replyToId: params.replyToId,
-    threadId: params.threadId,
-    payloads,
-    bestEffort: false,
-  }).catch(() => null);
-  for (let attempt = 1; attempt <= OUTBOUND_MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const send = await sendDurableMessageBatch({
-        cfg: params.cfg,
-        channel: params.channel,
-        to: params.to,
-        accountId: params.accountId,
-        replyToId: params.replyToId,
-        threadId: params.threadId,
-        payloads,
-        session: params.session,
-        deps: params.deps,
-        bestEffort: false,
-        skipQueue: true,
-      });
-      if (send.status === "failed" || send.status === "partial_failed") {
-        throw send.error;
-      }
-      const results = send.status === "sent" ? send.results : [];
-      if (results.length > 0) {
-        if (queueId) {
-          await ackDelivery(queueId).catch(() => {});
-        }
-        return;
-      }
-      throw new Error("outbound delivery returned no results");
-    } catch (err) {
-      const retrying = attempt < OUTBOUND_MAX_ATTEMPTS;
-      const suffix = retrying ? `; retrying in ${OUTBOUND_RETRY_DELAY_MS}ms` : "";
-      log.warn(`${params.summary}: outbound delivery failed${suffix}: ${String(err)}`, {
-        channel: params.channel,
-        to: params.to,
-        sessionKey: params.sessionKey,
-        attempt,
-        maxAttempts: OUTBOUND_MAX_ATTEMPTS,
-      });
-      if (!retrying) {
-        if (queueId) {
-          await failDelivery(queueId, formatErrorMessage(err)).catch(() => undefined);
-        }
-        return;
-      }
-      await waitForOutboundRetry(OUTBOUND_RETRY_DELAY_MS);
-    }
-  }
-}
-
-function buildRestartContinuationMessageId(params: {
-  sessionKey: string;
-  kind: RestartSentinelContinuation["kind"];
-  ts: number;
-}) {
-  return `restart-sentinel:${params.sessionKey}:${params.kind}:${params.ts}`;
-}
-
-function resolveRestartContinuationRoute(params: {
-  channel?: string;
-  to?: string;
-  accountId?: string;
-  replyToId?: string;
-  threadId?: string;
-  chatType: ChatType;
-}): SessionDeliveryRoute | undefined {
-  if (!params.channel || !params.to) {
-    return undefined;
-  }
-  return {
-    channel: params.channel,
-    to: params.to,
-    ...(params.accountId ? { accountId: params.accountId } : {}),
-    ...(params.replyToId ? { replyToId: params.replyToId } : {}),
-    ...(params.threadId ? { threadId: params.threadId } : {}),
-    chatType: params.chatType,
-  };
-}
-
-function isRestartContinuationBusyPayload(payload: OutboundReplyPayload): boolean {
-  return (
-    typeof payload.text === "string" && payload.text.trim() === REPLY_RUN_STILL_SHUTTING_DOWN_TEXT
-  );
-}
-
-function isRestartContinuationBusyRetry(entry: QueuedSessionDelivery | null): boolean {
-  return entry?.lastError === RESTART_CONTINUATION_BUSY_RETRY_ERROR;
-}
-
-function resolveQueuedRestartContinuationMessageId(entry: QueuedAgentTurnSessionDelivery): string {
-  if (isRestartContinuationBusyRetry(entry) && entry.retryCount > 0) {
-    return `${entry.messageId}:retry:${entry.retryCount}`;
-  }
-  return entry.messageId;
-}
-
-function resolveQueuedSessionDeliveryContext(entry: QueuedSessionDelivery):
-  | {
-      channel?: string;
-      to?: string;
-      accountId?: string;
-      threadId?: string | number;
-    }
-  | undefined {
-  if (entry.kind === "agentTurn" && entry.route) {
-    return {
-      channel: entry.route.channel,
-      to: entry.route.to,
-      ...(entry.route.accountId ? { accountId: entry.route.accountId } : {}),
-      ...(entry.route.threadId ? { threadId: entry.route.threadId } : {}),
-    };
-  }
-  return entry.deliveryContext;
-}
-
-async function deliverQueuedSessionDelivery(params: {
+export async function deliverQueuedSessionDelivery(params: {
   deps: CliDeps;
   entry: QueuedSessionDelivery;
+  queueContext: OpenClawStateWorkerContext;
+  resolveGatewayContext?: import("./server-methods/types.js").GatewayContextResolver;
 }) {
-  const { cfg, entry, storePath, canonicalKey } = loadSessionEntry(params.entry.sessionKey);
-  const queuedDeliveryContext = resolveQueuedSessionDeliveryContext(params.entry);
-
-  if (params.entry.kind === "systemEvent") {
-    enqueueRestartSentinelWake(params.entry.text, canonicalKey, queuedDeliveryContext);
+  params.queueContext.admission.assertCurrent();
+  if (params.entry.kind !== "agentTurn" || !params.entry.expectedMediaUrls?.length) {
     return;
   }
-
-  if (
-    params.entry.expectedSessionId &&
-    (!entry?.sessionId || entry.sessionId !== params.entry.expectedSessionId)
-  ) {
-    log.warn("restart continuation skipped: session changed", {
-      sessionKey: canonicalKey,
-      queueId: params.entry.id,
-      expectedSessionId: params.entry.expectedSessionId,
-      actualSessionId: entry?.sessionId ?? null,
+  const queuedEntry = resolveCorrelatedSubagentDelivery(params.entry);
+  if (queuedEntry.kind !== "agentTurn") {
+    return;
+  }
+  if (queuedEntry.requesterBinding) {
+    await deliverQueuedGeneratedMediaCompletion({
+      ...params,
+      ...queuedEntry.requesterBinding,
+      entry: queuedEntry,
+      canonicalKey: queuedEntry.requesterBinding.sessionKey,
     });
-    enqueueRestartSentinelWake(params.entry.message, canonicalKey, queuedDeliveryContext);
     return;
   }
-
-  if (!params.entry.route) {
-    enqueueRestartSentinelWake(params.entry.message, canonicalKey, queuedDeliveryContext);
-    return;
-  }
-
-  const route = params.entry.route;
-  const messageId = resolveQueuedRestartContinuationMessageId(params.entry);
-  const userMessage = params.entry.message.trim();
-  const agentId = resolveSessionAgentId({
-    sessionKey: canonicalKey,
-    config: cfg,
-  });
-  let dispatchError: unknown;
-  const ctxPayload = finalizeInboundContext(
-    {
-      // The per-message timestamp prefix is applied at the single LLM boundary
-      // (normalizeMessagesForLlmBoundary) from each message's own timestamp, so
-      // the current turn and historical turns carry identical bytes on the wire.
-      // See: https://github.com/openclaw/openclaw/issues/3658
-      Body: userMessage,
-      BodyForAgent: userMessage,
-      BodyForCommands: "",
-      RawBody: userMessage,
-      CommandBody: "",
-      SessionKey: canonicalKey,
-      AccountId: route.accountId,
-      MessageSid: messageId,
-      Timestamp: Date.now(),
-      InputProvenance: {
-        kind: "internal_system",
-        sourceChannel: route.channel,
-        sourceTool: "restart-sentinel",
-      },
-      Provider: INTERNAL_MESSAGE_CHANNEL,
-      Surface: INTERNAL_MESSAGE_CHANNEL,
-      ChatType: route.chatType,
-      CommandAuthorized: true,
-      GatewayClientScopes: ["operator.admin"],
-      ReplyToId: route.replyToId,
-      OriginatingChannel: route.channel,
-      OriginatingTo: route.to,
-      ExplicitDeliverRoute: false,
-      MessageThreadId: route.threadId,
-    },
-    {
-      forceBodyForCommands: true,
-      forceChatType: true,
-    },
-  );
-  await dispatchAssembledChannelTurn({
-    cfg,
-    channel: route.channel,
-    accountId: route.accountId,
+  const cfg = getRuntimeConfig();
+  const { agentId, store, storeKeys, storePath, canonicalKey } =
+    await resolveGatewaySessionStoreTargetInWorker({
+      cfg,
+      key: queuedEntry.sessionKey,
+      env: params.queueContext.environment,
+      assertActive: () => params.queueContext.admission.assertCurrent(),
+    });
+  params.queueContext.admission.assertCurrent();
+  await deliverQueuedGeneratedMediaCompletion({
+    ...params,
+    entry: queuedEntry,
+    canonicalKey,
     agentId,
-    routeSessionKey: canonicalKey,
     storePath,
-    ctxPayload,
-    recordInboundSession,
-    dispatchReplyWithBufferedBlockDispatcher,
-    replyOptions: {
-      sourceReplyDeliveryMode: "message_tool_only",
-    },
-    delivery: {
-      preparePayload: (payload) => {
-        if (isRestartContinuationBusyPayload(payload)) {
-          throw new Error(RESTART_CONTINUATION_BUSY_RETRY_ERROR);
-        }
-        return payload;
-      },
-      durable: false,
-      // Restart continuations are internal lifecycle turns. Visible follow-up
-      // must go through the message tool; automatic final delivery stays off.
-      deliver: async () => ({ visibleReplySent: false }),
-      onError: (err, info) => {
-        dispatchError ??= err;
-        log.warn(`restart continuation dispatch failed during ${info.kind}: ${String(err)}`, {
-          sessionKey: canonicalKey,
-        });
-      },
-    },
-    record: {
-      onRecordError: (err) => {
-        log.warn(`restart continuation failed to record inbound session metadata: ${String(err)}`, {
-          sessionKey: canonicalKey,
-        });
-      },
-    },
+    sessionEntry: findCanonicalStoreMatch(store, storeKeys)?.entry,
   });
-  if (dispatchError) {
-    throw toErrorObject(dispatchError, "Non-Error thrown");
-  }
 }
 
-function buildQueuedRestartContinuation(params: {
-  sessionKey: string;
-  continuation: RestartSentinelContinuation;
-  route?: SessionDeliveryRoute;
-  expectedSessionId?: string | undefined;
-  ts: number;
-  deliveryContext?: {
-    channel?: string;
-    to?: string;
-    accountId?: string;
-    threadId?: string | number;
-  };
-}): QueuedSessionDeliveryPayload {
-  const idempotencyKey = buildRestartContinuationMessageId({
-    sessionKey: params.sessionKey,
-    kind: params.continuation.kind,
-    ts: params.ts,
-  });
-  if (params.continuation.kind === "systemEvent") {
-    return {
-      kind: "systemEvent",
-      sessionKey: params.sessionKey,
-      text: params.continuation.text,
-      ...(params.deliveryContext ? { deliveryContext: params.deliveryContext } : {}),
-      idempotencyKey,
-      maxRetries: RESTART_CONTINUATION_BUSY_MAX_ATTEMPTS,
-    };
-  }
-  return {
-    kind: "agentTurn",
-    sessionKey: params.sessionKey,
-    message: params.continuation.message,
-    messageId: idempotencyKey,
-    ...(params.expectedSessionId ? { expectedSessionId: params.expectedSessionId } : {}),
-    maxRetries: RESTART_CONTINUATION_BUSY_MAX_ATTEMPTS,
-    ...(params.route ? { route: params.route } : {}),
-    ...(params.deliveryContext ? { deliveryContext: params.deliveryContext } : {}),
-    idempotencyKey,
-  };
-}
-
-async function drainRestartContinuationQueue(params: {
+export async function recoverPendingProducedSessionDeliveries(params: {
   deps: CliDeps;
-  entryId: string;
-  log: SessionDeliveryRecoveryLogger;
-}) {
-  for (let attempt = 1; attempt <= RESTART_CONTINUATION_BUSY_MAX_ATTEMPTS; attempt += 1) {
-    await drainPendingSessionDeliveries({
-      drainKey: `restart-continuation:${params.entryId}`,
-      logLabel: "restart continuation",
-      log: params.log,
-      deliver: (entry) => deliverQueuedSessionDelivery({ deps: params.deps, entry }),
-      selectEntry: (entry) => ({
-        match: entry.id === params.entryId,
-        bypassBackoff: true,
-      }),
-    });
-
-    const queued = await loadPendingSessionDelivery(params.entryId);
-    if (!isRestartContinuationBusyRetry(queued)) {
-      return;
-    }
-    if (attempt >= RESTART_CONTINUATION_BUSY_MAX_ATTEMPTS) {
-      return;
-    }
-    params.log.info(
-      `restart continuation: entry ${params.entryId} still waiting for the previous run to clear; retrying in ${RESTART_CONTINUATION_BUSY_RETRY_DELAY_MS}ms`,
-    );
-    await waitForOutboundRetry(RESTART_CONTINUATION_BUSY_RETRY_DELAY_MS);
-  }
-}
-
-export async function recoverPendingRestartContinuationDeliveries(params: {
-  deps: CliDeps;
+  queueContext: OpenClawStateWorkerContext;
   log?: SessionDeliveryRecoveryLogger;
   maxEnqueuedAt?: number;
+  resolveGatewayContext?: import("./server-methods/types.js").GatewayContextResolver;
 }) {
   await recoverPendingSessionDeliveries({
-    deliver: (entry) => deliverQueuedSessionDelivery({ deps: params.deps, entry }),
+    queueContext: params.queueContext,
+    deliver: (entry, { queueContext }) =>
+      deliverQueuedSessionDelivery({ ...params, entry, queueContext }),
     log: params.log ?? log,
     maxEnqueuedAt: params.maxEnqueuedAt,
+    onSettled: settleQueuedSessionDelivery,
   });
 }
 
 async function loadRestartSentinelStartupTask(params: {
+  scheduler: GatewayScheduler;
+  signal: AbortSignal;
   deps: CliDeps;
   attempt?: number;
+  context: DeliveryQueueStateContext;
+  shouldRun?: () => boolean;
+  pendingUpdate?: PendingUpdateSentinelIdentity;
+  trackWork?: (work: Promise<unknown>) => void;
 }): Promise<StartupTask | null> {
-  const sentinel = await readRestartSentinel();
-  if (!sentinel) {
+  const noticeContext = params.context;
+  const queueContext = noticeContext.workerContext;
+  const env = queueContext.environment;
+  const snapshot = await readRestartSentinelStartupSnapshot(params);
+  if (!snapshot) {
     return null;
   }
+  const { sentinel, pendingUpdate, pendingSnapshotSuperseded } = snapshot;
+  let { updateRun } = snapshot;
   const payload = sentinel.payload;
+  const sentinelRevision = sentinel.revision;
   if (payload.kind === "update") {
     recordLatestUpdateRestartSentinel(payload);
   }
-  const sessionKey = payload.sessionKey?.trim();
+  const sessionKey = updateRun?.origin.sessionKey ?? payload.sessionKey?.trim();
   const message = formatRestartSentinelMessage(payload);
+  const updateRunId = updateRun?.runId;
   const summary = summarizeRestartSentinel(payload);
-  const wakeDeliveryContext = mergeDeliveryContext(
-    payload.threadId != null
-      ? { ...payload.deliveryContext, threadId: payload.threadId }
-      : payload.deliveryContext,
-    undefined,
-  );
 
   const run = async () => {
-    if (isPendingControlPlaneUpdateRestartSentinel(payload)) {
+    if (params.signal.aborted || params.shouldRun?.() === false) {
+      return { status: "skipped" as const, reason: "gateway-stopped" };
+    }
+    let routedSessionKey = sessionKey;
+    let wakeAgentId: string | undefined;
+    if (isPendingControlPlaneUpdateRestartSentinel(payload) && !pendingSnapshotSuperseded) {
       const attempt = params.attempt ?? 0;
       if (attempt < CONTROL_PLANE_UPDATE_PENDING_MAX_ATTEMPTS) {
-        const timer = setTimeout(() => {
-          void scheduleRestartSentinelWakeAttempt({
-            deps: params.deps,
-            attempt: attempt + 1,
-          }).catch((err: unknown) => {
-            log.warn(`restart sentinel pending update retry failed: ${formatErrorMessage(err)}`);
-          });
-        }, CONTROL_PLANE_UPDATE_PENDING_RETRY_DELAY_MS);
-        timer.unref?.();
+        const cancel = () => retry.cancel();
+        const retry = params.scheduler.schedule({
+          id: "restart-sentinel:pending-update",
+          delayMs: CONTROL_PLANE_UPDATE_PENDING_RETRY_DELAY_MS,
+          run: () => {
+            params.signal.removeEventListener("abort", cancel);
+            if (params.signal.aborted || params.shouldRun?.() === false) {
+              return undefined;
+            }
+            const work = runWithGatewayIndependentRootWorkAdmission(
+              () =>
+                scheduleRestartSentinelWake({
+                  ...params,
+                  attempt: attempt + 1,
+                  ...(pendingUpdate ? { pendingUpdate } : {}),
+                }),
+              "restart-sentinel:wake",
+              params.signal,
+            ).catch((err: unknown) => {
+              if (!params.signal.aborted) {
+                log.warn(
+                  `restart sentinel pending update retry failed: ${formatErrorMessage(err)}`,
+                );
+              }
+            });
+            params.trackWork?.(work);
+            return work;
+          },
+        });
+        params.signal.addEventListener("abort", cancel, { once: true });
         return { status: "skipped" as const, reason: "update-restart-pending" };
       }
       log.warn(`${summary}: update restart sentinel remained pending after retry window`, {
         sessionKey,
         reason: payload.stats?.reason ?? null,
       });
+      if (updateRunId) {
+        updateRun = await finalizeRestartUpdateRun(payload, true, noticeContext);
+      }
     }
 
-    if (!sessionKey) {
-      const mainSessionKey = resolveMainSessionKeyFromConfig();
-      enqueueSystemEvent(message, { sessionKey: mainSessionKey });
-      if (payload.continuation) {
-        log.warn(`${summary}: continuation skipped: restart sentinel sessionKey unavailable`, {
-          sessionKey: mainSessionKey,
-          continuationKind: payload.continuation.kind,
-        });
+    if (updateRun?.status === "running") {
+      return { status: "skipped" as const, reason: "update-restart-pending" };
+    }
+
+    if (
+      payload.kind === "update" &&
+      (!updateRun || !hasUpdateChatOrigin(updateRun) || !sessionKey)
+    ) {
+      if (updateRun && updateRun.verification.noticeDelivered === undefined) {
+        await recordUpdateRunNoticeSkipped(updateRun.runId, "no delivery target", env);
       }
-      await clearRestartSentinel();
+      await clearRestartSentinelIfRevision(sentinelRevision, env);
+      return { status: "ran" as const };
+    }
+    if (
+      updateRun?.steps.some((step) => step.step === "notice:ack" && step.status === "completed")
+    ) {
+      const notify = await createUpdateRunNotifier(
+        updateRun,
+        getRuntimeConfig,
+        params.deps,
+        undefined,
+        noticeContext,
+      );
+      const result = await notify(updateRun, "finished");
+      if (!result.owned) {
+        return { status: "skipped" as const, reason: "update-notice-unowned" };
+      }
+      await clearRestartSentinelIfRevision(sentinelRevision, env);
       return { status: "ran" as const };
     }
 
-    const { baseSessionKey, threadId: sessionThreadId } = parseSessionThreadInfo(sessionKey);
-
-    const { cfg, entry, canonicalKey } = loadSessionEntry(sessionKey);
-
-    const sentinelContext = payload.deliveryContext;
-    let sessionDeliveryContext = deliveryContextFromSession(entry);
-    let chatType = entry?.origin?.chatType ?? "direct";
-    if (
-      !hasRoutableDeliveryContext(sessionDeliveryContext) &&
-      baseSessionKey &&
-      baseSessionKey !== sessionKey
-    ) {
-      const { entry: baseEntry } = loadSessionEntry(baseSessionKey);
-      chatType = entry?.origin?.chatType ?? baseEntry?.origin?.chatType ?? "direct";
-      sessionDeliveryContext = mergeDeliveryContext(
-        sessionDeliveryContext,
-        deliveryContextFromSession(baseEntry),
-      );
+    if (!routedSessionKey) {
+      const controlPlaneOnlyAcknowledgement =
+        (payload.kind === "config-patch" || payload.kind === "config-apply") &&
+        (typeof payload.message !== "string" || payload.message.trim().length === 0) &&
+        !payload.deliveryContext &&
+        payload.threadId == null;
+      if (controlPlaneOnlyAcknowledgement) {
+        const consumed = await clearRestartSentinelIfRevision(sentinelRevision, env);
+        if (!consumed) {
+          log.info(`${summary}: newer restart sentinel preserved while consuming acknowledgement`);
+        }
+        return { status: "ran" as const };
+      }
+      const systemTarget = resolveSystemMainSessionTarget(getRuntimeConfig());
+      routedSessionKey = systemTarget.sessionKey;
+      wakeAgentId = systemTarget.agentId;
     }
 
-    const origin = mergeDeliveryContext(sentinelContext, sessionDeliveryContext);
+    const cfg = getRuntimeConfig();
+    const sessionTarget = await resolveGatewaySessionStoreTargetInWorker({
+      cfg,
+      key: routedSessionKey,
+      agentId: wakeAgentId,
+      env,
+      assertActive: () => queueContext.admission.assertCurrent(),
+    });
+    queueContext.admission.assertCurrent();
+    const { canonicalKey } = sessionTarget;
+    const match = findCanonicalStoreMatch(sessionTarget.store, sessionTarget.storeKeys);
+    const entry = match?.entry;
+    const session = {
+      cfg,
+      ...sessionTarget,
+      entry,
+      legacyKey: match?.key !== canonicalKey ? match?.key : undefined,
+    };
+    const target = await resolveUpdateRunNoticeTarget({
+      cfg,
+      sessionKey,
+      session,
+      env,
+      explicitDeliveryContext: sessionKey ? payload.deliveryContext : undefined,
+      threadId: sessionKey ? payload.threadId : undefined,
+    });
+    queueContext.admission.assertCurrent();
+    if (target.kind === "none") {
+      await recordUpdateRunNoticeSkipped(updateRunId, target.reason, env);
+      await clearRestartSentinelIfRevision(sentinelRevision, env);
+      return { status: "ran" as const };
+    }
+    const noticeMessage = updateRun
+      ? (renderUpdateRunNotice(
+          updateRun,
+          "finished",
+          resolveUpdateNoticeDetails(cfg, target.kind === "internal" ? "internal" : "channel"),
+        ) ?? message)
+      : message;
+    const route = target.kind === "route" ? target.route : undefined;
+    let noticeQueueId: string | undefined;
+    let noticeQueueCreated = false;
 
-    const channelRaw = origin?.channel;
-    const channel = channelRaw ? normalizeChannelId(channelRaw) : null;
-    const to = origin?.to;
-    const threadId =
-      payload.threadId ??
-      sessionThreadId ??
-      (origin?.threadId != null ? stringifyRouteThreadId(origin.threadId) : undefined);
-    let resolvedTo: string | undefined;
-    let replyToId: string | undefined;
-    let resolvedThreadId = threadId;
-    let continuationQueueId: string | undefined;
-    let continuationRoute: SessionDeliveryRoute | undefined;
-
-    if (channel && to) {
-      const resolved = resolveOutboundTarget({
-        channel,
-        to,
-        cfg,
-        accountId: origin?.accountId,
-        mode: "implicit",
-      });
-      if (resolved.ok) {
-        resolvedTo = resolved.to;
-        const replyTransport =
-          getChannelPlugin(channel)?.threading?.resolveReplyTransport?.({
-            cfg,
-            accountId: origin?.accountId,
-            threadId,
-          }) ?? null;
-        replyToId = replyTransport?.replyToId ?? undefined;
-        resolvedThreadId =
-          replyTransport && Object.hasOwn(replyTransport, "threadId")
-            ? replyTransport.threadId != null
-              ? stringifyRouteThreadId(replyTransport.threadId)
-              : undefined
-            : threadId;
+    if (!updateRun?.verification.noticeDelivered && target.kind === "internal") {
+      const { agentId, entry: internalEntry, storePath } = target.session;
+      const append = updateRunId
+        ? appendUpdateRunFinishedNotice
+        : appendAssistantMessageToSessionTranscript;
+      const notice = await append({
+        agentId,
+        sessionKey: canonicalKey,
+        expectedSessionId: internalEntry.sessionId,
+        expectedLifecycleRevision: internalEntry.lifecycleRevision ?? null,
+        storePath,
+        text: noticeMessage,
+        idempotencyKey: updateRunId
+          ? `update-run-finished:${updateRunId}`
+          : `restart-sentinel-notice:${canonicalKey}:${sentinelRevision}`,
+      }).catch((error: unknown) => ({ ok: false as const, reason: formatErrorMessage(error) }));
+      if (notice.ok && updateRunId) {
+        await recordUpdateRunVerification(updateRunId, { noticeDelivered: true }, { env });
+      }
+      if (!notice.ok) {
+        log.warn(`${summary}: internal restart notice append failed: ${notice.reason}`, {
+          sessionKey: canonicalKey,
+        });
+        throw new Error(`Restart notice could not be persisted: ${notice.reason}`);
       }
     }
 
-    if (payload.continuation) {
-      continuationRoute = resolveRestartContinuationRoute({
-        channel: channel ?? undefined,
-        to: resolvedTo,
-        accountId: origin?.accountId,
-        replyToId,
-        threadId: resolvedThreadId,
-        chatType,
-      });
-      continuationQueueId = await enqueueSessionDelivery(
-        buildQueuedRestartContinuation({
+    if (route && !updateRun?.verification.noticeDelivered) {
+      const queuedNotice = await enqueueRestartSentinelNotice(
+        {
+          cfg,
+          ...route,
+          message: noticeMessage,
           sessionKey: canonicalKey,
-          continuation: payload.continuation,
-          ts: payload.ts,
-          route: continuationRoute,
-          expectedSessionId: entry?.sessionId,
-          deliveryContext:
-            resolvedTo && channel
-              ? {
-                  channel,
-                  to: resolvedTo,
-                  ...(origin?.accountId ? { accountId: origin.accountId } : {}),
-                  ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
-                }
-              : wakeDeliveryContext,
-        }),
+          revision: sentinelRevision,
+          ...(updateRunId ? { deliveryIntentId: `update-run-finished:${updateRunId}` } : {}),
+        },
+        noticeContext,
       );
+      noticeQueueId = queuedNotice.id;
+      noticeQueueCreated = queuedNotice.created;
     }
 
-    await clearRestartSentinel();
-    const routedAgentTurnContinuation =
-      payload.continuation?.kind === "agentTurn" && continuationRoute !== undefined;
-    if (!routedAgentTurnContinuation) {
-      enqueueRestartSentinelWake(message, sessionKey, wakeDeliveryContext);
+    const consumed = await clearRestartSentinelIfRevision(sentinelRevision, env);
+    if (params.signal.aborted || params.shouldRun?.() === false) {
+      return { status: "skipped" as const, reason: "gateway-stopped" };
     }
-
-    if (resolvedTo && channel) {
-      const outboundSession = buildOutboundSessionContext({
-        cfg,
+    if (!consumed) {
+      log.info(`${summary}: newer restart sentinel preserved while draining durable work`, {
         sessionKey: canonicalKey,
       });
-
-      await deliverRestartSentinelNotice({
-        deps: params.deps,
-        cfg,
-        sessionKey: canonicalKey,
-        summary,
-        message,
-        channel,
-        to: resolvedTo,
-        accountId: origin?.accountId,
-        replyToId,
-        threadId: resolvedThreadId,
-        session: outboundSession,
-      });
     }
 
-    if (continuationQueueId) {
-      await drainRestartContinuationQueue({
-        deps: params.deps,
-        entryId: continuationQueueId,
-        log,
-      });
+    if (route && noticeQueueId && noticeQueueCreated) {
+      const delivered = await deliverRestartSentinelNotice(
+        {
+          deps: params.deps,
+          cfg,
+          sessionKey: canonicalKey,
+          summary,
+          message: noticeMessage,
+          ...route,
+          queueId: noticeQueueId,
+        },
+        noticeContext,
+      );
+      if (delivered && updateRunId) {
+        await recordUpdateRunVerification(updateRunId, { noticeDelivered: true }, { env });
+      }
+    } else if (noticeQueueId && !noticeQueueCreated) {
+      log.info(`${summary}: durable restart notice already owned`, { sessionKey: canonicalKey });
     }
 
     return { status: "ran" as const };
@@ -632,39 +382,25 @@ async function loadRestartSentinelStartupTask(params: {
   };
 }
 
-async function scheduleRestartSentinelWakeAttempt(params: { deps: CliDeps; attempt: number }) {
-  const task = await loadRestartSentinelStartupTask(params);
+export async function scheduleRestartSentinelWake(params: {
+  scheduler: GatewayScheduler;
+  signal: AbortSignal;
+  deps: CliDeps;
+  attempt?: number;
+  context?: DeliveryQueueStateContext;
+  shouldRun?: () => boolean;
+  pendingUpdate?: PendingUpdateSentinelIdentity;
+  trackWork?: (work: Promise<unknown>) => void;
+}) {
+  if (params.signal.aborted || params.shouldRun?.() === false) {
+    return;
+  }
+  const task = await loadRestartSentinelStartupTask({
+    ...params,
+    context: params.context ?? captureDeliveryQueueStateContext(),
+  });
   if (!task) {
     return;
   }
   await runStartupTasks({ tasks: [task], log });
-}
-
-export async function scheduleRestartSentinelWake(params: { deps: CliDeps }) {
-  await scheduleRestartSentinelWakeAttempt({ ...params, attempt: 0 });
-}
-
-export async function refreshLatestUpdateRestartSentinel(): Promise<RestartSentinelPayload | null> {
-  const current = await readRestartSentinel();
-  if (
-    current?.payload.kind === "update" &&
-    isPendingControlPlaneUpdateRestartSentinel(current.payload)
-  ) {
-    latestUpdateRestartSentinel = cloneRestartSentinelPayload(current.payload);
-    return cloneRestartSentinelPayload(latestUpdateRestartSentinel);
-  }
-  const finalized = await finalizeUpdateRestartSentinelRunningVersion();
-  const sentinel = finalized ?? current;
-  if (sentinel?.payload.kind === "update") {
-    latestUpdateRestartSentinel = cloneRestartSentinelPayload(sentinel.payload);
-  }
-  return cloneRestartSentinelPayload(latestUpdateRestartSentinel);
-}
-
-export function getLatestUpdateRestartSentinel(): RestartSentinelPayload | null {
-  return cloneRestartSentinelPayload(latestUpdateRestartSentinel);
-}
-
-export function recordLatestUpdateRestartSentinel(payload: RestartSentinelPayload): void {
-  latestUpdateRestartSentinel = cloneRestartSentinelPayload(payload);
 }

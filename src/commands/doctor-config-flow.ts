@@ -1,341 +1,559 @@
-/** Main doctor config flow: preflight, migrations, previews, repairs, and final write decision. */
-import path from "node:path";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { note } from "../../packages/terminal-core/src/note.js";
+import { listAgentEntries, tryResolveSoleAgentId } from "../agents/agent-scope-config.js";
+import { resolveAgentWorkspaceDir } from "../agents/agent-scope.js";
 import { formatCliCommand } from "../cli/command-format.js";
-import { CONFIG_PATH } from "../config/paths.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { callGateway } from "../gateway/call.js";
-import type { RuntimeEnv } from "../runtime.js";
+import { configIncludeOwnsAgentRoster } from "../config/agent-roster-provenance.js";
 import {
-  noteImplicitFallbackClobberWarnings,
-  noteOpencodeProviderOverrides,
-} from "./doctor-config-analysis.js";
+  retainLegacyDefaultAgentId,
+  tryGetLegacyDefaultAgentId,
+} from "../config/legacy.default-agent-owner.js";
+import { resolveLegacyAgentRosterOwner } from "../config/legacy.roster.js";
+import { findLegacyConfigRuleIssues } from "../config/legacy.shared.js";
+import { CONFIG_PATH } from "../config/paths.js";
+import { setAppliedRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { withDoctorProgress } from "../flows/doctor-health-startup.js";
+import { formatDoctorProgressPhase } from "../infra/doctor-progress.js";
+import type { PreparedAgentDatabaseMigrationDiscovery } from "../infra/state-migrations.media-persistence-targets.js";
+import type { LegacyStateMigrationStepReceipt } from "../infra/state-migrations.types.js";
+import { readPluginDoctorContracts } from "../plugins/doctor-contract-registry.js";
+import type { RuntimeEnv } from "../runtime.js";
+import { createPluginCapabilityConsentPrompter } from "../wizard/plugin-capability-consent.js";
+import type { AutomaticHeartbeatRepairAdmission } from "./doctor-automatic-heartbeat-repair.js";
+import { noteConfigAdvisories, noteDoctorHookConfigWarnings } from "./doctor-config-analysis.js";
 import { runDoctorConfigPreflight } from "./doctor-config-preflight.js";
-import { normalizeCompatibilityConfigValues } from "./doctor/shared/legacy-config-core-migrate.js";
 import type { DoctorOptions, DoctorPrompter } from "./doctor-prompter.js";
-import { emitDoctorNotes, sanitizeDoctorNote } from "./doctor/emit-notes.js";
-import { finalizeDoctorConfigFlow } from "./doctor/finalize-config-flow.js";
+import { resolveDoctorRepairMode } from "./doctor-repair-mode.js";
+import { createWorkspaceAliasMigrationRepair } from "./doctor-workspace-alias.js";
+import { createDoctorChangesPanelSink } from "./doctor/changes-panel-sink.js";
+import { cronCodexRuntimePolicyTargetKey } from "./doctor/cron/store-migration.js";
+import * as notes from "./doctor/emit-notes.js";
+import { doctorConfigRevision, finalizeDoctorConfigFlow } from "./doctor/finalize-config-flow.js";
 import {
   applyLegacyCompatibilityStep,
-  applyUnknownConfigKeyStep,
+  applyRetiredConfigStep,
+  collectAdditionalPluginIssueLines,
+  prepareDoctorConfigReferenceSource,
 } from "./doctor/shared/config-flow-steps.js";
-import { applyDoctorConfigMutation } from "./doctor/shared/config-mutation-state.js";
 import {
-  collectMissingDefaultAccountBindingWarnings,
-  collectMissingExplicitDefaultAccountWarnings,
-} from "./doctor/shared/default-account-warnings.js";
+  prepareDoctorConfigMigrationResult,
+  retainHeartbeatMigrationInput,
+} from "./doctor/shared/config-migration-result.js";
+import {
+  applyDoctorConfigMutation,
+  type DoctorConfigMutationResult,
+  type DoctorConfigMutationState,
+} from "./doctor/shared/config-mutation-state.js";
+import { listDoctorConfiguredChannelIds } from "./doctor/shared/configured-channel-ids.js";
+import { normalizeCompatibilityConfigValues } from "./doctor/shared/legacy-config-core-migrate.js";
+import { LEGACY_AGENT_ROSTER_RULES } from "./doctor/shared/legacy-config-migrations.runtime.entries.js";
+import type { DoctorPluginMetadataSnapshotState } from "./doctor/shared/plugin-metadata-snapshot-scope.js";
+import { planProviderRenames } from "./doctor/shared/provider-rename.js";
+import { canWriteDoctorInclude } from "./doctor/shared/roster-include-write.js";
 
-function hasLegacyInternalHookHandlers(raw: unknown): boolean {
-  const handlers = (raw as { hooks?: { internal?: { handlers?: unknown } } })?.hooks?.internal
-    ?.handlers;
-  return Array.isArray(handlers) && handlers.length > 0;
-}
-
-function collectInvalidHookTransformsDirWarnings(
-  cfg: OpenClawConfig,
-  configPath: string,
-): string[] {
-  const transformsDir = cfg.hooks?.transformsDir?.trim();
-  if (!transformsDir) {
-    return [];
-  }
-  const configDir = path.dirname(configPath);
-  const transformsRoot = path.join(configDir, "hooks", "transforms");
-  const resolved = path.isAbsolute(transformsDir)
-    ? path.resolve(transformsDir)
-    : path.resolve(transformsRoot, transformsDir);
-  const relative = path.relative(transformsRoot, resolved);
-  const escapesRoot =
-    relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
-  if (!escapesRoot) {
-    return [];
-  }
-  return [
-    `- hooks.transformsDir: ${transformsDir} is outside ${transformsRoot}. Hook transform modules must live under ${transformsRoot}; move custom transforms there or remove hooks.transformsDir.`,
-  ];
-}
-
-function collectUnsupportedInternalHookEntryWarnings(cfg: OpenClawConfig): string[] {
-  const entries = cfg.hooks?.internal?.entries;
-  if (!entries) {
-    return [];
-  }
-  const unsupportedKeysByEntry = Object.entries(entries)
-    .filter(([, entry]) => entry && typeof entry === "object" && !Array.isArray(entry))
-    .map(([hookKey, entry]) => {
-      const unsupportedKeys = ["handler", "module", "extraDirs", "installs"].filter((key) =>
-        Object.hasOwn(entry, key),
-      );
-      return { hookKey, unsupportedKeys };
-    })
-    .filter(({ unsupportedKeys }) => unsupportedKeys.length > 0);
-
-  if (unsupportedKeysByEntry.length === 0) {
-    return [];
-  }
-
-  return unsupportedKeysByEntry.map(
-    ({ hookKey, unsupportedKeys }) =>
-      `- hooks.internal.entries.${hookKey}: unsupported loader key${unsupportedKeys.length === 1 ? "" : "s"} ${unsupportedKeys.join(", ")} will not load hook modules. Use bootstrap-extra-files for session bootstrap content, or create a managed/workspace hook directory with HOOK.md + handler.js. Doctor cannot rewrite this automatically because per-hook entry keys are open-ended hook configuration.`,
-  );
-}
-
-function collectConfiguredChannelIds(cfg: OpenClawConfig): string[] {
-  const channels =
-    cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels)
-      ? cfg.channels
-      : null;
-  if (!channels) {
-    return [];
-  }
-  return Object.keys(channels).filter((channelId) => channelId !== "defaults");
-}
-
-// Past-tense "Removed X" lines must not appear under a "Doctor changes" panel
-// when the run did not write to disk; retitle to signal the preview state.
-function emitDoctorChangesPanel(
-  changeLines: ReadonlyArray<string>,
-  shouldRepair: boolean,
-  options: { sanitize?: boolean } = {},
-): void {
-  if (changeLines.length === 0) {
-    return;
-  }
-  const body = changeLines.join("\n");
-  const message = options.sanitize ? sanitizeDoctorNote(body) : body;
-  const title = shouldRepair ? "Doctor changes" : "Doctor changes preview";
-  note(message, title);
-}
-
-async function refreshGatewayAuthStateAfterAuthProfileRepair(): Promise<void> {
-  try {
-    await callGateway({
-      method: "secrets.reload",
-      params: {},
-      timeoutMs: 3000,
-    });
-  } catch {
-    // Best-effort only: doctor --fix must still succeed when no gateway is running
-    // or the live gateway cannot reload unrelated secret-backed channels.
-  }
-  try {
-    await callGateway({
-      method: "models.authStatus",
-      params: { refresh: true },
-      timeoutMs: 3000,
-    });
-  } catch {
-    // Best-effort only: doctor --fix must still succeed when no gateway is running.
-  }
-}
-
-/**
- * Loads config, runs doctor migrations/repairs, and returns the config write plan.
- *
- * This is the config-side orchestration boundary for doctor; it keeps preview notes, repair
- * mutations, gateway auth refreshes, and final write confirmation in one ordered flow.
- */
 export async function loadAndMaybeMigrateDoctorConfig(params: {
   options: DoctorOptions;
+  retiredStateAdmitted?: boolean;
+  stateSchemaPreparation?: LegacyStateMigrationStepReceipt;
+  agentDatabaseMigrationDiscovery?: PreparedAgentDatabaseMigrationDiscovery;
+  automaticHeartbeatRepair?: AutomaticHeartbeatRepairAdmission;
   confirm: (p: { message: string; initialValue: boolean }) => Promise<boolean>;
   runtime?: RuntimeEnv;
   prompter?: DoctorPrompter;
+  reportFindings?: notes.DoctorFindingReporter;
 }) {
-  const shouldRepair = params.options.repair === true || params.options.yes === true;
+  await using preparingResources = new AsyncDisposableStack();
+  const mode = resolveDoctorRepairMode(params.options);
+  const { shouldRepair, nonInteractive } = mode;
+  const interactive = mode.canPrompt && !mode.updateInProgress;
   const preflight = await runDoctorConfigPreflight({
+    retiredStateAdmitted: params.retiredStateAdmitted,
+    stateSchemaPreparation: params.stateSchemaPreparation,
+    integrityCheck: params.options.integrityCheck,
+    observe: false,
+    invocationPurpose: "doctor",
     repairPrefixedConfig: shouldRepair,
-    recoverCorruptTargetStore: shouldRepair,
+    doctorOnlyStateMigrations: shouldRepair,
+    deferPluginPackageRepair: nonInteractive && !shouldRepair,
+    preparePluginMetadataSnapshot: true,
+    ...(params.automaticHeartbeatRepair
+      ? { automaticHeartbeatRepair: params.automaticHeartbeatRepair }
+      : {}),
+    agentDatabaseMigrationDiscovery: params.agentDatabaseMigrationDiscovery,
+    beforeWorkspaceStateMigration: createWorkspaceAliasMigrationRepair(params.prompter),
+    cronStoreSelection: { options: params.options, prompter: params.prompter },
+    measure: (name, run) =>
+      withDoctorProgress(
+        name.slice(name.lastIndexOf(".") + 1).replaceAll("-", " "),
+        run,
+        params.options.json !== true,
+      ),
   });
-  const snapshot = preflight.snapshot;
-  const baseCfg = preflight.baseConfig;
-  let cfg: OpenClawConfig = baseCfg;
-  let candidate = structuredClone(baseCfg);
-  let pendingChanges = false;
-  let fixHints: string[] = [];
-  const doctorFixCommand = formatCliCommand("openclaw doctor --fix");
-  const sourceMeta = (snapshot.sourceConfig as { meta?: { lastTouchedVersion?: unknown } })?.meta;
-  const sourceLastTouchedVersion =
-    typeof sourceMeta?.lastTouchedVersion === "string" ? sourceMeta.lastTouchedVersion : undefined;
-
-  const legacyStep = applyLegacyCompatibilityStep({
-    snapshot,
-    state: { cfg, candidate, pendingChanges, fixHints },
-    shouldRepair,
-    doctorFixCommand,
-  });
-  cfg = legacyStep.state.cfg;
-  candidate = legacyStep.state.candidate;
-  pendingChanges = pendingChanges || legacyStep.state.pendingChanges;
-  fixHints = legacyStep.state.fixHints;
-  const legacyMigrationPartiallyValid = legacyStep.partiallyValid === true;
-  const pluginLegacyIssues = await (async () => {
-    if (snapshot.parsed === snapshot.sourceConfig) {
-      return [];
-    }
-    const { findDoctorLegacyConfigIssues } =
-      await import("./doctor/shared/legacy-config-issues.js");
-    return findDoctorLegacyConfigIssues(snapshot.parsed, snapshot.parsed);
-  })();
-  const seenLegacyIssues = new Set(
-    snapshot.legacyIssues.map((issue) => `${issue.path}:${issue.message}`),
+  const { snapshot, baseConfig: baseCfg, heartbeatMigrationDeferred: deferHeartbeat } = preflight;
+  if (!shouldRepair && !params.options.json) {
+    const { collectRecoveryDiskUsage, formatRecoveryDiskUsage } =
+      await import("./recovery-disk-usage.js");
+    note(
+      formatRecoveryDiskUsage(await collectRecoveryDiskUsage({ cfg: baseCfg, env: process.env })),
+      "Recovery copies (read-only)",
+    );
+  }
+  preparingResources.use(preflight.pluginCache);
+  await import("../templates/tool-policy-runtime.js");
+  if (!snapshot.exists || snapshot.valid) {
+    await setAppliedRuntimeConfigSnapshot(snapshot.runtimeConfig, snapshot.sourceConfig);
+  }
+  const referenceSource = prepareDoctorConfigReferenceSource(snapshot);
+  const pluginMetadataSnapshotState: DoctorPluginMetadataSnapshotState = {
+    current: preflight.pluginMetadataSnapshot,
+  };
+  const { createDoctorPluginMetadataSnapshotScope } =
+    await import("./doctor/shared/plugin-metadata-snapshot-scope.js");
+  const pluginMetadataSnapshotScope = preparingResources.use(
+    createDoctorPluginMetadataSnapshotScope({
+      getBaseSnapshot: () => pluginMetadataSnapshotState.current,
+      env: process.env,
+      getDeferredPluginIds: () =>
+        preflight.deferredPluginMigrations?.map((pending) => pending.pluginId) ?? [],
+    }),
   );
-  const pluginIssueLines = pluginLegacyIssues
-    .filter((issue) => {
-      const key = `${issue.path}:${issue.message}`;
-      if (seenLegacyIssues.has(key)) {
-        return false;
-      }
-      seenLegacyIssues.add(key);
-      return true;
-    })
-    .map((issue) => `- ${issue.path}: ${issue.message}`);
+  const runWithCurrentPluginMetadata = <T>(config: OpenClawConfig, run: () => T): T => {
+    const soleAgentId = tryResolveSoleAgentId(config);
+    return pluginMetadataSnapshotScope.run(
+      {
+        config,
+        workspaceDir: soleAgentId ? resolveAgentWorkspaceDir(config, soleAgentId) : undefined,
+      },
+      run,
+    );
+  };
+  let state: DoctorConfigMutationState = {
+    cfg: baseCfg,
+    candidate: await retainHeartbeatMigrationInput(baseCfg, preflight.heartbeatMigrationSource),
+    pendingChanges: false,
+    fixHints: [],
+  };
+  const explicitSetPaths: string[][] = [];
+  let shouldRepairCronCodexModelRefsAfterConfigWrite = false;
+  let openAICodexAuthProfileIdMap: ReadonlyMap<string, string> | undefined;
+  let modelRetirementRepairRan = false;
+  let modelRetirementBlockers = ["model-retirement"];
+  let channelWorkObserved = false;
+  const configAdvisories: string[] = [];
+  let retiredModelRefConfig: Pick<OpenClawConfig, "agents" | "models"> | undefined;
+  const doctorFixCommand = formatCliCommand("openclaw doctor --fix");
+  const changesPanelSink = createDoctorChangesPanelSink(shouldRepair);
+  const configRepairWarnings: string[] = [...(preflight.warnings ?? [])];
+  const applyConfigMutation = (
+    mutation: DoctorConfigMutationResult & { warnings?: string[] },
+    fixHint: string,
+    options: { sanitize?: boolean; emitWarnings?: boolean } = {},
+  ): void => {
+    changesPanelSink.emit(mutation.changes, options.sanitize ? { sanitize: true } : {});
+    if (options.emitWarnings !== false && mutation.warnings?.length) {
+      notes.emitDoctorNotes({ note, warningNotes: mutation.warnings });
+      configRepairWarnings.push(...mutation.warnings);
+    }
+    state = applyDoctorConfigMutation({
+      state,
+      mutation,
+      shouldRepair,
+      fixHint,
+    });
+  };
+  const finalizeMigrationResult = prepareDoctorConfigMigrationResult(preflight, snapshot);
+  const contracts = await runWithCurrentPluginMetadata(state.candidate, () =>
+    readPluginDoctorContracts({ config: state.candidate, surface: "configRepair" }),
+  );
+  const plannedProviderRenames = planProviderRenames(
+    snapshot.sourceConfigBeforeMigrations ?? snapshot.sourceConfig,
+    contracts.providerRenames,
+  );
+
+  const sourceRosterConfig = snapshot.sourceConfigBeforeMigrations ?? snapshot.sourceConfig;
+  const rosterMigrationNeeded =
+    findLegacyConfigRuleIssues(sourceRosterConfig, LEGACY_AGENT_ROSTER_RULES).length > 0 ||
+    listAgentEntries(sourceRosterConfig).length === 0 ||
+    (baseCfg.agents?.ownership === undefined && listAgentEntries(baseCfg).length > 1);
+  const legacyStep = runWithCurrentPluginMetadata(state.candidate, () =>
+    applyLegacyCompatibilityStep({
+      contracts,
+      snapshot,
+      state,
+      shouldRepair,
+      doctorFixCommand,
+    }),
+  );
+  state = legacyStep.state;
+  const legacyDefaultAgentId =
+    preflight.rosterMigrationOwnerId ??
+    tryGetLegacyDefaultAgentId(state.candidate) ??
+    resolveLegacyAgentRosterOwner(preflight.rosterMigrationSource ?? sourceRosterConfig);
+  if (legacyDefaultAgentId) {
+    retainLegacyDefaultAgentId(state.cfg, legacyDefaultAgentId);
+    retainLegacyDefaultAgentId(state.candidate, legacyDefaultAgentId);
+  }
+  const persistCanonicalAgentRoster =
+    snapshot.exists && rosterMigrationNeeded && !configIncludeOwnsAgentRoster(snapshot);
+  if (persistCanonicalAgentRoster) {
+    applyConfigMutation(
+      {
+        config: state.candidate,
+        changes: ["Prepared the agent roster for persistence."],
+      },
+      `Run "${doctorFixCommand}" to persist the explicit agent roster.`,
+      { emitWarnings: false },
+    );
+    if (state.candidate.agents?.ownership === "explicit") {
+      explicitSetPaths.push(["agents", "ownership"]);
+    }
+  }
+  if (snapshot.valid && state.candidate.models?.providers) {
+    const { offerOllamaCloudOutputCapRepair } = await import("./doctor-ollama-output-caps.js");
+    applyConfigMutation(
+      await offerOllamaCloudOutputCapRepair({
+        config: state.candidate,
+        authored: snapshot.authoredConfig ?? snapshot.sourceConfig,
+        cloudCatalog:
+          preflight.pluginMetadataSnapshot?.byPluginId.get("ollama")?.modelCatalog?.providers?.[
+            "ollama-cloud"
+          ],
+        prompter: params.prompter,
+      }),
+      `Run "${doctorFixCommand}" interactively to review the saved Ollama Cloud output cap.`,
+    );
+  }
+  const { prepareSessionStoreOwnerRecovery } = await import("./doctor-session-store-owner.js");
+  const sessionStoreOwnerRecovery = await prepareSessionStoreOwnerRecovery({
+    config: state.candidate,
+    snapshot,
+    prompter: params.prompter,
+  });
+  applyConfigMutation(
+    sessionStoreOwnerRecovery,
+    `Run "${doctorFixCommand}" to review session-store ownership recovery.`,
+    { sanitize: true },
+  );
+
+  const { collectBlockedLegacyOpenAICodexProviderPlan } =
+    await import("./doctor/shared/legacy-config-migrations.runtime.models.js");
+  const blockedCodexProviderPlan = collectBlockedLegacyOpenAICodexProviderPlan(state.candidate);
+  const blockedCodexModelIdentities = new Set(blockedCodexProviderPlan.blockedModelIdentities);
+  if (preflight.cronCodexRuntimePolicyTargets?.length) {
+    const { repairCronCodexRuntimePolicies } =
+      await import("./doctor/cron/runtime-policy-migration.js");
+    const cronRuntimeRepair = repairCronCodexRuntimePolicies({
+      cfg: state.candidate,
+      targets: preflight.cronCodexRuntimePolicyTargets,
+      blockedModelIdentities: blockedCodexModelIdentities,
+    });
+    applyConfigMutation(
+      cronRuntimeRepair,
+      `Run "${doctorFixCommand}" to preserve migrated cron runtime policy.`,
+    );
+    const blockedTargets = new Set(
+      cronRuntimeRepair.blockedTargets.map(cronCodexRuntimePolicyTargetKey),
+    );
+    shouldRepairCronCodexModelRefsAfterConfigWrite = preflight.cronCodexRuntimePolicyTargets.some(
+      (target) => !blockedTargets.has(cronCodexRuntimePolicyTargetKey(target)),
+    );
+  }
+  const pluginIssueLines =
+    snapshot.parsed === snapshot.sourceConfig
+      ? []
+      : await runWithCurrentPluginMetadata(state.candidate, () =>
+          collectAdditionalPluginIssueLines(snapshot),
+        );
   const legacyIssueLines = [...legacyStep.issueLines, ...pluginIssueLines];
   if (
     pluginIssueLines.length > 0 &&
     !shouldRepair &&
-    !fixHints.includes(`Run "${doctorFixCommand}" to migrate legacy config keys.`)
+    !state.fixHints.includes(`Run "${doctorFixCommand}" to migrate legacy config keys.`)
   ) {
-    fixHints.push(`Run "${doctorFixCommand}" to migrate legacy config keys.`);
+    state.fixHints.push(`Run "${doctorFixCommand}" to migrate legacy config keys.`);
   }
   if (legacyIssueLines.length > 0) {
     note(legacyIssueLines.join("\n"), "Legacy config keys detected");
   }
-  emitDoctorChangesPanel(legacyStep.changeLines, shouldRepair);
-  if (hasLegacyInternalHookHandlers(snapshot.parsed)) {
-    note(
-      [
-        "- hooks.internal.handlers: legacy inline hook modules are no longer part of the public config surface.",
-        "- Migrate each entry to a managed or workspace hook directory with HOOK.md + handler.js, then enable it through hooks.internal.entries.<hookKey> as needed.",
-        "- openclaw doctor --fix does not rewrite this shape automatically.",
-      ].join("\n"),
-      "Legacy config keys detected",
-    );
-  }
-  const hookTransformsDirWarnings = collectInvalidHookTransformsDirWarnings(cfg, snapshot.path);
-  if (hookTransformsDirWarnings.length > 0) {
-    note(sanitizeDoctorNote(hookTransformsDirWarnings.join("\n")), "Doctor warnings");
-  }
-  const unsupportedInternalHookEntryWarnings = collectUnsupportedInternalHookEntryWarnings(cfg);
-  if (unsupportedInternalHookEntryWarnings.length > 0) {
-    note(sanitizeDoctorNote(unsupportedInternalHookEntryWarnings.join("\n")), "Doctor warnings");
-  }
+  changesPanelSink.emit(legacyStep.changeLines);
 
-  const normalized = normalizeCompatibilityConfigValues(candidate);
-  if (normalized.changes.length > 0) {
-    emitDoctorChangesPanel(normalized.changes, shouldRepair);
-    ({ cfg, candidate, pendingChanges, fixHints } = applyDoctorConfigMutation({
-      state: { cfg, candidate, pendingChanges, fixHints },
-      mutation: normalized,
-      shouldRepair,
-      fixHint: `Run "${doctorFixCommand}" to apply these changes.`,
-    }));
-  }
+  const { repairSnapshotModelMetadata } =
+    await import("./doctor/shared/model-metadata-corruption-repair.js");
+  const modelMetadataRepair = runWithCurrentPluginMetadata(state.candidate, () =>
+    repairSnapshotModelMetadata(state.candidate, snapshot),
+  );
+  applyConfigMutation(
+    modelMetadataRepair,
+    `Run "${doctorFixCommand}" to remove audit-proven generated model metadata.`,
+  );
 
-  const pluginActivationSourceConfig = candidate;
-  const { applyPluginAutoEnable } = await import("../config/plugin-auto-enable.js");
-  const autoEnable = applyPluginAutoEnable({ config: candidate, env: process.env });
-  if (autoEnable.changes.length > 0) {
-    emitDoctorChangesPanel(autoEnable.changes, shouldRepair);
-    ({ cfg, candidate, pendingChanges, fixHints } = applyDoctorConfigMutation({
-      state: { cfg, candidate, pendingChanges, fixHints },
-      mutation: autoEnable,
-      shouldRepair,
-      fixHint: `Run "${doctorFixCommand}" to apply these changes.`,
-    }));
-  }
+  noteDoctorHookConfigWarnings(state.cfg, snapshot.path);
 
-  const { collectPluginToolAllowlistWarnings } =
-    await import("./doctor/shared/plugin-tool-allowlist-warnings.js");
-  const pluginToolAllowlistWarnings = collectPluginToolAllowlistWarnings({
-    cfg: candidate,
+  const normalized = await runWithCurrentPluginMetadata(state.candidate, () =>
+    normalizeCompatibilityConfigValues(state.candidate, {
+      blockedModelIdentities: blockedCodexModelIdentities,
+      sourceRaw: snapshot.parsed,
+    }),
+  );
+  applyConfigMutation(normalized, `Run "${doctorFixCommand}" to apply these changes.`);
+
+  const { recoverCommandOwnerTargetKinds } = await import("./doctor-command-owner-recovery.js");
+  applyConfigMutation(
+    runWithCurrentPluginMetadata(state.candidate, () =>
+      recoverCommandOwnerTargetKinds({ config: state.candidate, snapshot }),
+    ),
+    `Run "${doctorFixCommand}" to restore recorded command-owner target kinds.`,
+    { sanitize: true },
+  );
+
+  const { repairUnownedChannelAccountBindings } =
+    await import("./doctor/shared/legacy-config-binding-repair.js");
+  applyConfigMutation(
+    runWithCurrentPluginMetadata(state.candidate, () =>
+      repairUnownedChannelAccountBindings({
+        config: state.candidate,
+        sourceConfigBeforeMigrations: snapshot.sourceConfigBeforeMigrations,
+      }),
+    ),
+    `Run "${doctorFixCommand}" to preserve channel account ownership.`,
+  );
+
+  const { collectTailscaleConfigWarnings } = await import("./doctor-tailscale.js");
+  const tailscaleWarnings = await collectTailscaleConfigWarnings({
+    cfg: state.candidate,
     env: process.env,
   });
-  if (pluginToolAllowlistWarnings.length > 0) {
-    note(sanitizeDoctorNote(pluginToolAllowlistWarnings.join("\n")), "Doctor warnings");
+  notes.emitDoctorNotes({ note, warningNotes: tailscaleWarnings });
+  configRepairWarnings.push(...tailscaleWarnings);
+
+  const { prepareRetiredPhoneControlCleanup } = await import("./doctor-retired-phone-control.js");
+  const retiredPhoneControlCleanup = await prepareRetiredPhoneControlCleanup({
+    cfg: state.candidate,
+    env: process.env,
+  });
+  applyConfigMutation(
+    {
+      config: retiredPhoneControlCleanup.config,
+      changes: retiredPhoneControlCleanup.configChanges,
+      warnings: retiredPhoneControlCleanup.warnings,
+    },
+    `Run "${doctorFixCommand}" to retire Phone Control lease configuration.`,
+  );
+  if (retiredPhoneControlCleanup.cleanupPending && !shouldRepair) {
+    note(
+      `Retired Phone Control lease state remains. Run "${doctorFixCommand}" to archive it.`,
+      "Legacy state detected",
+    );
   }
 
-  const hasConfiguredChannels = collectConfiguredChannelIds(candidate).length > 0;
+  const { recoverInstalledPluginConfigIds } =
+    await import("./doctor/shared/installed-plugin-id-recovery.js");
+  const installedPluginRecovery = await recoverInstalledPluginConfigIds(
+    state.candidate,
+    process.env,
+  );
+  applyConfigMutation(
+    { ...installedPluginRecovery, warnings: installedPluginRecovery.notices },
+    `Run "${doctorFixCommand}" to apply these changes.`,
+  );
+  if (referenceSource) {
+    referenceSource.installedPluginIdRecovery = installedPluginRecovery.recovery;
+  }
+  const pluginActivationSourceConfig = state.candidate;
+  const { collectCodexPluginActivationWarnings } =
+    await import("./doctor/shared/codex-plugin-activation-warning.js");
+  notes.emitDoctorNotes({
+    note,
+    warningNotes: collectCodexPluginActivationWarnings(pluginActivationSourceConfig),
+  });
+  const { applyPluginAutoEnableAsync } = await import("../config/plugin-auto-enable.js");
+  applyConfigMutation(
+    await runWithCurrentPluginMetadata(state.candidate, () =>
+      applyPluginAutoEnableAsync({
+        config: state.candidate,
+        env: process.env,
+      }),
+    ),
+    `Run "${doctorFixCommand}" to apply these changes.`,
+    { emitWarnings: false },
+  );
+
+  if (!shouldRepair) {
+    const { repairStaleAgentModelRefs } =
+      await import("./doctor/shared/stale-agent-model-ref-repair.js");
+    const staleAgentModelRepair = runWithCurrentPluginMetadata(state.candidate, () =>
+      repairStaleAgentModelRefs(state.candidate, { env: process.env }),
+    );
+    retiredModelRefConfig = staleAgentModelRepair.retiredModelRefConfig;
+    applyConfigMutation(
+      staleAgentModelRepair,
+      `Run "${doctorFixCommand}" to remove stale agent model references.`,
+      { sanitize: true },
+    );
+  }
+
+  const [
+    { collectPluginToolAllowlistWarnings },
+    { collectGitHubUpgradeWarnings },
+    { normalizePluginsConfig },
+  ] = await Promise.all([
+    import("./doctor/shared/plugin-tool-allowlist-warnings.js"),
+    import("./doctor/shared/github-preview-upgrade.js"),
+    import("../plugins/config-state.js"),
+  ]);
+  const pluginToolAllowlistWarnings = runWithCurrentPluginMetadata(state.candidate, () =>
+    collectPluginToolAllowlistWarnings({
+      cfg: state.candidate,
+      env: process.env,
+    }),
+  );
+  const pluginWarnings = [
+    ...pluginToolAllowlistWarnings,
+    ...collectGitHubUpgradeWarnings(normalizePluginsConfig(state.candidate.plugins)),
+  ];
+  if (pluginWarnings.length > 0) {
+    note(notes.sanitizeDoctorNote(pluginWarnings.join("\n")), "Doctor warnings");
+  }
+
+  const hasConfiguredChannels =
+    listDoctorConfiguredChannelIds(state.candidate, { configEntryPolicy: "raw" }).length > 0;
   let collectMutableAllowlistWarnings:
     | typeof import("./doctor/shared/channel-doctor.js").collectChannelDoctorMutableAllowlistWarnings
     | undefined;
   if (hasConfiguredChannels) {
     const channelDoctor = await import("./doctor/shared/channel-doctor.js");
     collectMutableAllowlistWarnings = channelDoctor.collectChannelDoctorMutableAllowlistWarnings;
-    const channelDoctorSequence = await channelDoctor.runChannelDoctorConfigSequences({
-      cfg: candidate,
-      env: process.env,
-      shouldRepair,
-    });
-    emitDoctorNotes({
+    const channelDoctorSequence = await runWithCurrentPluginMetadata(state.candidate, () =>
+      channelDoctor.runChannelDoctorConfigSequences({
+        cfg: state.candidate,
+        env: process.env,
+        shouldRepair,
+      }),
+    );
+    notes.emitDoctorNotes({
       note,
       changeNotes: channelDoctorSequence.changeNotes,
+      infoNotes: channelDoctorSequence.infoNotes,
       warningNotes: channelDoctorSequence.warningNotes,
     });
+    channelWorkObserved =
+      channelDoctorSequence.changeNotes.length > 0 || channelDoctorSequence.warningNotes.length > 0;
 
-    for (const staleCleanup of await channelDoctor.collectChannelDoctorStaleConfigMutations(
-      candidate,
-      { env: process.env },
-    )) {
-      if (staleCleanup.changes.length === 0) {
-        continue;
-      }
-      emitDoctorChangesPanel(staleCleanup.changes, shouldRepair, { sanitize: true });
-      ({ cfg, candidate, pendingChanges, fixHints } = applyDoctorConfigMutation({
-        state: { cfg, candidate, pendingChanges, fixHints },
-        mutation: staleCleanup,
-        shouldRepair,
-        fixHint: `Run "${doctorFixCommand}" to remove stale channel plugin references.`,
-      }));
+    const staleChannelCleanups = await runWithCurrentPluginMetadata(state.candidate, () =>
+      channelDoctor.collectChannelDoctorStaleConfigMutations(state.candidate, {
+        env: process.env,
+      }),
+    );
+    for (const staleCleanup of staleChannelCleanups) {
+      applyConfigMutation(
+        staleCleanup,
+        `Run "${doctorFixCommand}" to remove stale channel plugin references.`,
+        { sanitize: true },
+      );
     }
-  }
-
-  const missingDefaultAccountBindingWarnings =
-    collectMissingDefaultAccountBindingWarnings(candidate);
-  if (missingDefaultAccountBindingWarnings.length > 0) {
-    note(missingDefaultAccountBindingWarnings.join("\n"), "Doctor warnings");
-  }
-  const missingExplicitDefaultWarnings = collectMissingExplicitDefaultAccountWarnings(candidate);
-  if (missingExplicitDefaultWarnings.length > 0) {
-    note(missingExplicitDefaultWarnings.join("\n"), "Doctor warnings");
   }
 
   const { repairHooksTokenReuseGatewayAuth } =
     await import("./doctor/shared/hooks-token-reuse-repair.js");
-  const hooksTokenReuseRepair = await repairHooksTokenReuseGatewayAuth(candidate, process.env);
-  emitDoctorChangesPanel(hooksTokenReuseRepair.changes, shouldRepair);
-  ({ cfg, candidate, pendingChanges, fixHints } = applyDoctorConfigMutation({
-    state: { cfg, candidate, pendingChanges, fixHints },
-    mutation: hooksTokenReuseRepair,
-    shouldRepair,
-    fixHint: `Run "${doctorFixCommand}" to rotate hooks.token away from Gateway auth.`,
-  }));
+  applyConfigMutation(
+    await repairHooksTokenReuseGatewayAuth(state.candidate, process.env),
+    `Run "${doctorFixCommand}" to rotate hooks.token away from Gateway auth.`,
+    { emitWarnings: false },
+  );
+
+  const { repairSystemAgentWorkspacePin } =
+    await import("./doctor/shared/system-agent-workspace-repair.js");
+  const parsedAgents = isRecord(snapshot.parsed) ? snapshot.parsed.agents : undefined;
+  const parsedDefaults = isRecord(parsedAgents) ? parsedAgents.defaults : undefined;
+  const authoredDefaultWorkspace =
+    snapshot.authoredConfig?.agents?.defaults?.workspace ??
+    (isRecord(parsedDefaults) ? parsedDefaults.workspace : undefined);
+  const systemAgentWorkspaceOptions = {
+    includeOwnsRoster: configIncludeOwnsAgentRoster(snapshot),
+    authoredDefaultWorkspace:
+      typeof authoredDefaultWorkspace === "string" ? authoredDefaultWorkspace : undefined,
+  };
+  const systemAgentWorkspace = await repairSystemAgentWorkspacePin(state.candidate, process.env, {
+    ...systemAgentWorkspaceOptions,
+    applyFiles: shouldRepair,
+  });
+  explicitSetPaths.push(...(systemAgentWorkspace.explicitSetPaths ?? []));
+  applyConfigMutation(
+    systemAgentWorkspace,
+    `Run "${doctorFixCommand}" to pin the system agent's workspace.`,
+  );
 
   if (shouldRepair) {
     const { runDoctorRepairSequence } = await import("./doctor/repair-sequencing.js");
-    const repairSequence = await runDoctorRepairSequence({
-      state: { cfg, candidate, pendingChanges, fixHints },
-      doctorFixCommand,
-      env: process.env,
-    });
-    ({ cfg, candidate, pendingChanges, fixHints } = repairSequence.state);
+    const prompter = params.prompter;
+    const repairSequence = await withDoctorProgress(
+      formatDoctorProgressPhase("Config repairs"),
+      () =>
+        runDoctorRepairSequence({
+          state,
+          installedPluginIdRecovery: installedPluginRecovery.recovery,
+          doctorFixCommand,
+          requestText: interactive ? prompter?.requestRepairText : undefined,
+          modelReplacements: params.options.modelReplacements,
+          reportFindings: params.reportFindings,
+          env: process.env,
+          blockedCodexProviderPlan,
+          pluginMetadataSnapshotState,
+          runWithPluginMetadataSnapshot: pluginMetadataSnapshotScope.run,
+          ...(prompter
+            ? {
+                onCapabilityConsent: createPluginCapabilityConsentPrompter({
+                  note: async (message, title) => note(message, title),
+                  confirm: (confirmation) =>
+                    prompter.confirmRuntimeRepair({
+                      ...confirmation,
+                      requiresInteractiveConfirmation: true,
+                    }),
+                }),
+              }
+            : {}),
+        }),
+      params.options.json !== true,
+    );
+    state = repairSequence.state;
+    configRepairWarnings.push(...repairSequence.repairWarningNotes);
+    configAdvisories.push(...repairSequence.advisoryNotes);
+    if (referenceSource) {
+      referenceSource.installedPluginIdRecovery = new Map([
+        ...installedPluginRecovery.recovery,
+        ...repairSequence.installedPluginIdRecovery,
+      ]);
+    }
+    pluginMetadataSnapshotState.current = repairSequence.pluginMetadataSnapshot;
+    openAICodexAuthProfileIdMap = repairSequence.openAICodexAuthProfileIdMap;
+    retiredModelRefConfig = repairSequence.retiredModelRefConfig;
+    modelRetirementRepairRan = repairSequence.modelRetirementRepairRan;
+    modelRetirementBlockers = repairSequence.modelRetirementBlockers;
     if (repairSequence.authProfilesRepaired) {
+      const { refreshGatewayAuthStateAfterAuthProfileRepair } =
+        await import("./doctor/auth-profile-repair.js");
       await refreshGatewayAuthStateAfterAuthProfileRepair();
     }
-    emitDoctorNotes({
+    notes.emitDoctorRepairSequenceNotes({
       note,
-      changeNotes: repairSequence.changeNotes,
-      warningNotes: repairSequence.warningNotes,
+      repairSequence,
+      structuredWarnings: Boolean(params.reportFindings),
+      emitConfigChange: (change) => changesPanelSink.emit([change]),
     });
   } else {
     const { collectDoctorPreviewNotes } = await import("./doctor/shared/preview-warnings.js");
-    const previewNotes = await collectDoctorPreviewNotes({
-      cfg: candidate,
-      activationSourceConfig: pluginActivationSourceConfig,
-      doctorFixCommand,
-      env: process.env,
-      allowExec: params.options.allowExec === true,
-    });
-    emitDoctorNotes({
+    const previewNotes = await runWithCurrentPluginMetadata(state.candidate, () =>
+      collectDoctorPreviewNotes({
+        cfg: state.candidate,
+        activationSourceConfig: pluginActivationSourceConfig,
+        doctorFixCommand,
+        env: process.env,
+        allowExec: params.options.allowExec === true,
+        blockedCodexProviderPlan,
+      }),
+    );
+    notes.emitDoctorNotes({
       note,
       infoNotes: previewNotes.infoNotes,
       warningNotes: previewNotes.warningNotes,
@@ -343,53 +561,151 @@ export async function loadAndMaybeMigrateDoctorConfig(params: {
   }
 
   const mutableAllowlistWarnings = collectMutableAllowlistWarnings
-    ? await collectMutableAllowlistWarnings({
-        cfg: candidate,
-        env: process.env,
-      })
+    ? await runWithCurrentPluginMetadata(state.candidate, () =>
+        collectMutableAllowlistWarnings({
+          cfg: state.candidate,
+          env: process.env,
+        }),
+      )
     : [];
   if (mutableAllowlistWarnings.length > 0) {
-    note(sanitizeDoctorNote(mutableAllowlistWarnings.join("\n")), "Doctor warnings");
+    note(notes.sanitizeDoctorNote(mutableAllowlistWarnings.join("\n")), "Doctor warnings");
   }
 
-  const unknownStep = applyUnknownConfigKeyStep({
-    state: { cfg, candidate, pendingChanges, fixHints },
+  const preRetiredConfigState = state;
+  state = await applyRetiredConfigStep({
+    state,
     shouldRepair,
     doctorFixCommand,
+    sourceConfig: snapshot.sourceConfig,
+    emitChanges: changesPanelSink.emit,
+    preflight,
   });
-  ({ cfg, candidate, pendingChanges, fixHints } = unknownStep.state);
-  if (unknownStep.removed.length > 0 || unknownStep.repairs.length > 0) {
-    const lines = [
-      ...unknownStep.removed.map((pathLocal) => `- ${pathLocal}`),
-      ...unknownStep.repairs.map((change) => `- ${change}`),
-    ].join("\n");
-    note(lines, shouldRepair ? "Doctor changes" : "Unknown config keys");
-  }
-  if (unknownStep.warnings.length > 0) {
-    note(unknownStep.warnings.join("\n"), "Doctor warnings");
-  }
 
   const finalized = await finalizeDoctorConfigFlow({
-    cfg,
-    candidate,
-    pendingChanges,
+    ...state,
+    snapshot,
     shouldRepair,
-    fixHints,
     confirm: params.confirm,
     note,
   });
-  cfg = finalized.cfg;
+  const shouldWriteConfig =
+    finalized.shouldWriteConfig && !legacyStep.blocksWrite && !deferHeartbeat;
+  const confirmedWorkspace =
+    !shouldRepair && shouldWriteConfig && systemAgentWorkspace.restorePending
+      ? await repairSystemAgentWorkspacePin(finalized.cfg, process.env, {
+          ...systemAgentWorkspaceOptions,
+          applyFiles: true,
+        })
+      : undefined;
+  if (confirmedWorkspace) {
+    explicitSetPaths.push(...(confirmedWorkspace.explicitSetPaths ?? []));
+    if (confirmedWorkspace.warnings?.length) {
+      notes.emitDoctorNotes({ note, warningNotes: confirmedWorkspace.warnings });
+      configRepairWarnings.push(...confirmedWorkspace.warnings);
+    }
+  }
+  const cfg = confirmedWorkspace?.config ?? finalized.cfg;
+  const includeBoundaryWrite =
+    shouldWriteConfig &&
+    canWriteDoctorInclude(
+      snapshot,
+      cfg,
+      { persistCanonicalAgentRoster, explicitSetPaths },
+      referenceSource?.installedPluginIdRecovery,
+    );
 
-  noteOpencodeProviderOverrides(cfg);
-  noteImplicitFallbackClobberWarnings(cfg);
+  await noteConfigAdvisories(cfg, runWithCurrentPluginMetadata);
 
-  return {
+  const migrationResult = await finalizeMigrationResult({
     cfg,
-    path: snapshot.path ?? CONFIG_PATH,
-    shouldWriteConfig: finalized.shouldWriteConfig,
-    sourceConfigValid: snapshot.valid,
-    preservedLegacyRootKeys: ["defaultModel"],
-    ...(sourceLastTouchedVersion ? { sourceLastTouchedVersion } : {}),
-    ...(legacyMigrationPartiallyValid ? { skipPluginValidationOnWrite: true } : {}),
+    modelBillingRouteConfig: preRetiredConfigState.candidate,
+    shouldWriteConfig,
+    pluginInventoryChanged: pluginMetadataSnapshotState.inventoryChanged,
+    metadataSnapshot: pluginMetadataSnapshotState.current,
+    runWithCurrentPluginMetadata,
+  });
+  const invalidatePluginMetadataSnapshot = () => {
+    delete configResult.preflightLegacyStateConfig;
+    pluginMetadataSnapshotState.current = undefined;
+    pluginMetadataSnapshotScope.invalidate();
   };
+
+  const pendingChangePanels = changesPanelSink.drain(confirmedWorkspace?.changes);
+  const providerRenames = legacyStep.blocksWrite ? [] : plannedProviderRenames;
+  await setAppliedRuntimeConfigSnapshot(cfg, cfg);
+  const resources = preparingResources.move();
+
+  const retirementOnlyBlockers = [
+    ...modelRetirementBlockers,
+    state !== preRetiredConfigState && "config-repair",
+    !snapshot.exists && "config-missing",
+    !snapshot.valid && "config-invalid",
+    legacyStep.blocksWrite && "legacy-write-blocked",
+    deferHeartbeat && "heartbeat-deferred",
+    !preflight.preflightLegacyStateConfig && "preflight-unsettled",
+    preflight.configChanged && "preflight-config-changed",
+    preflight.stateMigrationUnsettled && "state-migration-unsettled",
+    preflight.cronStoreSelectionUnresolved && "cron-selection-unresolved",
+    Boolean(preflight.heartbeatMigrationSource) && "heartbeat-migration",
+    Boolean(preflight.modelBillingRouteMigrationSource) && "billing-migration",
+    configRepairWarnings.length > 0 && "repair-warning",
+    mutableAllowlistWarnings.length > 0 && "mutable-allowlist-warning",
+    pluginWarnings.length > 0 && "plugin-warning",
+    Boolean(migrationResult.modelBillingRouteWarnings?.length) && "billing-warning",
+    pluginMetadataSnapshotState.inventoryChanged && "plugin-inventory-changed",
+    channelWorkObserved && "channel-work",
+    providerRenames.length > 0 && "provider-renames",
+    blockedCodexModelIdentities.size > 0 && "blocked-models",
+    retiredPhoneControlCleanup.cleanupPending && "phone-cleanup",
+    migrationResult.postSessionPluginMigrationPlanBound !== true && "session-plan-unbound",
+    Boolean(migrationResult.postSessionPluginMigration?.step.refusal) && "session-plan-refused",
+  ].filter((blocker): blocker is string => Boolean(blocker));
+
+  const configResult = {
+    [Symbol.asyncDispose]: () => resources.disposeAsync(),
+    ...finalized,
+    cfg,
+    heartbeatMigrationSource: preRetiredConfigState.candidate,
+    confirmedConfigSource:
+      shouldWriteConfig && sessionStoreOwnerRecovery.changes.length > 0
+        ? doctorConfigRevision(snapshot)
+        : finalized.confirmedConfigSource,
+    ...(referenceSource ? { referenceSource } : {}),
+    path: snapshot.path ?? CONFIG_PATH,
+    shouldWriteConfig,
+    ...(configRepairWarnings.length || configAdvisories.length
+      ? { warnings: [...new Set([...configRepairWarnings, ...configAdvisories])] }
+      : {}),
+    ...(shouldWriteConfig && pendingChangePanels.length > 0 ? { pendingChangePanels } : {}),
+    sourceConfigValid: snapshot.valid,
+    ...(legacyStep.partiallyValid === true ? { skipPluginValidationOnWrite: true } : {}),
+    ...(shouldWriteConfig && explicitSetPaths.length > 0 ? { explicitSetPaths } : {}),
+    ...(shouldWriteConfig && persistCanonicalAgentRoster
+      ? { persistCanonicalAgentRoster: true }
+      : {}),
+    ...(includeBoundaryWrite ? { skipWizardMetadataForIncludeWrite: true } : {}),
+    ...(shouldRepairCronCodexModelRefsAfterConfigWrite
+      ? { shouldRepairCronCodexModelRefsAfterConfigWrite: true }
+      : {}),
+    ...(shouldRepair &&
+    retiredPhoneControlCleanup.cleanupPending &&
+    retiredPhoneControlCleanup.cleanupSafe
+      ? { retiredPhoneControlStateCleanupPending: true }
+      : {}),
+    ...(blockedCodexProviderPlan.blockedModelIdentities.length > 0
+      ? { blockedCodexModelIdentities: blockedCodexProviderPlan.blockedModelIdentities }
+      : {}),
+    ...(openAICodexAuthProfileIdMap ? { openAICodexAuthProfileIdMap } : {}),
+    ...(retiredModelRefConfig ? { retiredModelRefConfig } : {}),
+    ...(providerRenames.length > 0 ? { providerRenames } : {}),
+    modelRetirementRepairRan:
+      modelRetirementRepairRan && !legacyStep.blocksWrite && (shouldWriteConfig || snapshot.valid),
+    retirementOnly: retirementOnlyBlockers.length === 0,
+    retirementOnlyBlockers,
+    ...migrationResult,
+    runWithPluginMetadataSnapshot: pluginMetadataSnapshotScope.run,
+    invalidatePluginMetadataSnapshot,
+  };
+  return configResult;
 }

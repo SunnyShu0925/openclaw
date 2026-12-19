@@ -1,12 +1,26 @@
-import { resolveModelBoundThinkingReplayMode } from "@openclaw/ai/internal/anthropic";
-/**
- * Normalizes transcript messages before provider transport replay. It drops
- * unsafe failed turns, maps tool-call ids across model boundaries, and fills
- * strict provider tool-result gaps when supported.
- */
-import type { Api, Context, Model } from "../llm/types.js";
-import { isReasoningOnlyLengthAssistantTurn } from "./replay-turn-classification.js";
-import { repairToolUseResultPairing } from "./session-transcript-repair.js";
+import { getAiTransportHost, type AiTransformTransportMessages } from "@openclaw/ai";
+import {
+  prepareModelBoundThinkingReplay,
+  withoutAnthropicProgressUpdateSignature,
+} from "@openclaw/ai/internal/anthropic";
+import { OPENAI_RESPONSES_APIS } from "@openclaw/ai/internal/openai-responses-payload-policy";
+import {
+  boundToolCallArgumentsForReplay,
+  FAILED_ASSISTANT_REPLAY_TEXT,
+  isReasoningOnlyLengthAssistantTurn,
+  projectLegacyRuntimeContextMessage,
+  resolveFailedAssistantReplay,
+} from "@openclaw/ai/internal/shared";
+import { DEFAULT_MISSING_TOOL_RESULT_TEXT } from "@openclaw/llm-core/types";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  isSyntheticMissingToolResult,
+  isToolUseResultPairingCanonical,
+  isStoppedRunToolResultText,
+  SYNTHETIC_MISSING_TOOL_RESULT_DETAIL_KEY,
+} from "../../packages/agent-core/src/harness/session/tool-result-pairing.js";
+import type { Context } from "../llm/types.js";
+import { sanitizeToolUseResultPairing } from "./session-transcript-repair.js";
 
 const SYNTHETIC_TOOL_RESULT_APIS = new Set<string>([
   "anthropic-messages",
@@ -14,85 +28,56 @@ const SYNTHETIC_TOOL_RESULT_APIS = new Set<string>([
   "bedrock-converse-stream",
   "google-generative-ai",
   "openclaw-google-generative-ai-transport",
-  "openai-responses",
-  "openai-chatgpt-responses",
-  "azure-openai-responses",
-  "openclaw-openai-responses-transport",
-  "openclaw-azure-openai-responses-transport",
+  ...OPENAI_RESPONSES_APIS,
 ]);
 
-// "aborted" is an OpenAI Responses-family convention from upstream Codex
-// history normalization. Gemini/Anthropic transports use their own text while
-// still needing synthetic results to satisfy provider turn-shape contracts;
-// tool-replay-repair.live.test.ts exercises both paths against real models.
-const CODEX_STYLE_ABORTED_OUTPUT_APIS = new Set<string>([
-  "openai-responses",
-  "openai-chatgpt-responses",
-  "azure-openai-responses",
-  "openclaw-openai-responses-transport",
-  "openclaw-azure-openai-responses-transport",
-]);
-
-function defaultAllowSyntheticToolResults(modelApi: Api): boolean {
-  return SYNTHETIC_TOOL_RESULT_APIS.has(modelApi);
-}
-
-function isFailedAssistantTurn(message: Context["messages"][number]): boolean {
-  if (message.role !== "assistant") {
-    return false;
-  }
-  return (
-    message.stopReason === "error" ||
-    message.stopReason === "aborted" ||
-    isReasoningOnlyLengthAssistantTurn(message)
-  );
-}
-
-/** Transforms transcript messages into a provider-safe replay context. */
 export function transformTransportMessages(
-  messages: Context["messages"],
-  model: Model,
-  normalizeToolCallId?: (
-    id: string,
-    targetModel: Model,
-    source: { provider: string; api: Api; model: string },
-  ) => string,
-  options?: {
-    normalizeSameModelToolCallIds?: boolean;
-    preserveCrossModelToolCallThoughtSignature?: boolean;
-  },
+  messages: Parameters<AiTransformTransportMessages>[0],
+  model: Parameters<AiTransformTransportMessages>[1],
+  normalizeToolCallId?: Parameters<AiTransformTransportMessages>[2],
+  options?: Parameters<AiTransformTransportMessages>[3],
 ): Context["messages"] {
-  const allowSyntheticToolResults = defaultAllowSyntheticToolResults(model.api);
-  const syntheticToolResultText = CODEX_STYLE_ABORTED_OUTPUT_APIS.has(model.api)
+  const syntheticToolResultText = OPENAI_RESPONSES_APIS.has(model.api)
     ? "aborted"
-    : "No result provided";
+    : DEFAULT_MISSING_TOOL_RESULT_TEXT;
   const toolCallIdMap = new Map<string, string>();
+  const thinkingReplay = prepareModelBoundThinkingReplay(model);
+  const immutable = getAiTransportHost().immutableData;
+  let hasCrossModelAsyncCalls = false;
   const transformed = messages.map((msg) => {
-    if (msg.role === "user") {
-      return msg;
-    }
     if (msg.role === "toolResult") {
+      const normalizeRepairText =
+        isSyntheticMissingToolResult(msg) &&
+        (msg.content.length !== 1 ||
+          msg.content[0]?.type !== "text" ||
+          (msg.content[0].text !== syntheticToolResultText &&
+            !isStoppedRunToolResultText(msg.content[0].text)));
+      const result = normalizeRepairText
+        ? {
+            ...msg,
+            content: [{ type: "text" as const, text: syntheticToolResultText }],
+            details: {
+              ...(isRecord(msg.details) ? msg.details : {}),
+              [SYNTHETIC_MISSING_TOOL_RESULT_DETAIL_KEY]: true,
+            },
+          }
+        : msg;
       const normalizedId = toolCallIdMap.get(msg.toolCallId);
       return normalizedId && normalizedId !== msg.toolCallId
-        ? { ...msg, toolCallId: normalizedId }
-        : msg;
+        ? { ...result, toolCallId: normalizedId }
+        : result;
+    }
+    if (msg.role === "user") {
+      return projectLegacyRuntimeContextMessage(msg, immutable);
     }
     if (msg.role !== "assistant") {
       return msg;
     }
-    const modelBoundThinkingReplayMode = resolveModelBoundThinkingReplayMode({
-      source: {
-        provider: msg.provider,
-        api: msg.api,
-        modelId: msg.model,
-        responseModelId: msg.responseModel,
-      },
-      target: {
-        provider: model.provider,
-        api: model.api,
-        modelId: model.id,
-        modelParams: model.params,
-      },
+    const modelBoundThinkingReplayMode = thinkingReplay({
+      provider: msg.provider,
+      api: msg.api,
+      modelId: msg.model,
+      responseModelId: msg.responseModel,
     });
     const isSameModel =
       modelBoundThinkingReplayMode === "preserve" ||
@@ -108,31 +93,38 @@ export function transformTransportMessages(
         if (modelBoundThinkingReplayMode === "drop") {
           continue;
         }
-        if (block.redacted) {
-          if (isSameModel) {
-            content.push(block);
-          }
-          continue;
+        if (
+          block.redacted
+            ? isSameModel
+            : (isSameModel && block.thinkingSignature) || block.thinking.trim()
+        ) {
+          content.push(isSameModel ? block : { type: "text", text: block.thinking });
         }
-        if (isSameModel && block.thinkingSignature) {
-          content.push(block);
-          continue;
-        }
-        if (!block.thinking.trim()) {
-          continue;
-        }
-        content.push(isSameModel ? block : { type: "text", text: block.thinking });
         continue;
       }
       if (block.type === "text") {
-        content.push(isSameModel ? block : { type: "text", text: block.text });
+        if (isSameModel) {
+          content.push(
+            modelBoundThinkingReplayMode === "drop"
+              ? withoutAnthropicProgressUpdateSignature(block)
+              : block,
+          );
+        } else {
+          content.push({ type: "text", text: block.text });
+        }
         continue;
       }
       if (block.type !== "toolCall") {
         content.push(block);
         continue;
       }
-      let normalizedToolCall = block;
+      let normalizedToolCall =
+        options?.toolArgumentReplay === "raw" ? block : boundToolCallArgumentsForReplay(block);
+      if (!isSameModel && block.async) {
+        hasCrossModelAsyncCalls = true;
+        normalizedToolCall = { ...normalizedToolCall };
+        delete normalizedToolCall.async;
+      }
       if (
         !isSameModel &&
         block.thoughtSignature &&
@@ -140,6 +132,7 @@ export function transformTransportMessages(
       ) {
         normalizedToolCall = { ...normalizedToolCall };
         delete normalizedToolCall.thoughtSignature;
+        delete normalizedToolCall.thoughtSignatureFormat;
       }
       if (
         (!isSameModel || options?.normalizeSameModelToolCallIds === true) &&
@@ -153,26 +146,40 @@ export function transformTransportMessages(
       }
       content.push(normalizedToolCall);
     }
-    return { ...msg, content };
+    return Array.isArray(msg.content) &&
+      Object.isFrozen(msg) &&
+      Object.isFrozen(msg.content) &&
+      content.length === msg.content.length &&
+      content.every((block, index) => block === msg.content[index])
+      ? msg
+      : { ...msg, content };
   });
-  // Preserve the old transport replay filter: failed streamed turns can contain
-  // partial text, partial tool calls, or both, and strict providers can treat
-  // them as valid assistant context on retry unless we drop the whole turn.
-  const replayable = transformed.filter((_, index) => {
+  const requiresPairing = SYNTHETIC_TOOL_RESULT_APIS.has(model.api) || hasCrossModelAsyncCalls;
+  let replayLength = 0;
+  transformed.forEach((msg, index) => {
     const original = messages[index];
-    return original ? !isFailedAssistantTurn(original) : true;
+    if (original && isReasoningOnlyLengthAssistantTurn(original)) {
+      return;
+    }
+    const replay = original
+      ? resolveFailedAssistantReplay(original, { pairingAware: requiresPairing })
+      : "keep";
+    if (replay !== "drop") {
+      transformed[replayLength++] =
+        replay === "marker"
+          ? { ...msg, content: [{ type: "text", text: FAILED_ASSISTANT_REPLAY_TEXT }] }
+          : msg;
+    }
   });
+  transformed.length = replayLength;
 
-  if (!allowSyntheticToolResults) {
-    return replayable;
+  if (!requiresPairing || isToolUseResultPairingCanonical(transformed)) {
+    return transformed;
   }
 
-  // The local transport transform can synthesize missing results, but it does not move
-  // displaced real results back before an intervening user turn. Shared repair
-  // handles both, while preserving the previous transport behavior of dropping
-  // aborted/error assistant tool-call turns before replaying strict providers.
-  return repairToolUseResultPairing(replayable, {
+  return sanitizeToolUseResultPairing(transformed, {
     erroredAssistantResultPolicy: "drop",
     missingToolResultText: syntheticToolResultText,
-  }).messages as Context["messages"];
+    preserveUnframedToolResults: options?.preserveUnframedToolResults,
+  }) as Context["messages"];
 }

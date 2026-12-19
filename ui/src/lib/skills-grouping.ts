@@ -1,5 +1,8 @@
-// Shared pure skill grouping helper.
 import type { SkillStatusEntry } from "../api/types.ts";
+import { t } from "../i18n/index.ts";
+import { registerSkillLibraryEnglish } from "../i18n/locales/en-skill-library.ts";
+
+registerSkillLibraryEnglish();
 
 export type SkillGroup = {
   id: string;
@@ -7,35 +10,23 @@ export type SkillGroup = {
   skills: SkillStatusEntry[];
 };
 
-const SKILL_SOURCE_GROUPS: Array<{ id: string; label: string; sources: string[] }> = [
-  { id: "workspace", label: "Workspace Skills", sources: ["openclaw-workspace"] },
-  { id: "built-in", label: "Built-in Skills", sources: ["openclaw-bundled"] },
-  { id: "installed", label: "Installed Skills", sources: ["openclaw-managed"] },
-  { id: "extra", label: "Extra Skills", sources: ["openclaw-extra"] },
+const SKILL_SOURCE_GROUPS: Array<{ id: string; labelKey: string; sources: string[] }> = [
+  { id: "workspace", labelKey: "skillGroups.workspace", sources: ["openclaw-workspace"] },
+  { id: "learned", labelKey: "skillGroups.learned", sources: ["openclaw-workshop"] },
+  { id: "built-in", labelKey: "skillGroups.builtIn", sources: ["openclaw-bundled"] },
+  { id: "installed", labelKey: "skillGroups.installed", sources: ["openclaw-managed"] },
+  { id: "extra", labelKey: "skillGroups.extra", sources: ["openclaw-extra"] },
 ];
 
 export function groupSkills(skills: SkillStatusEntry[]): SkillGroup[] {
-  const groups = new Map<string, SkillGroup>();
-  for (const def of SKILL_SOURCE_GROUPS) {
-    groups.set(def.id, { id: def.id, label: def.label, skills: [] });
-  }
-  const builtInGroup = SKILL_SOURCE_GROUPS.find((group) => group.id === "built-in");
-  const other: SkillGroup = { id: "other", label: "Other Skills", skills: [] };
-  for (const skill of skills) {
-    const match = skill.bundled
-      ? builtInGroup
-      : SKILL_SOURCE_GROUPS.find((group) => group.sources.includes(skill.source));
-    if (match) {
-      groups.get(match.id)?.skills.push(skill);
-    } else {
-      other.skills.push(skill);
-    }
-  }
-  const ordered = SKILL_SOURCE_GROUPS.map((group) => groups.get(group.id)).filter(
-    (group): group is SkillGroup => Boolean(group && group.skills.length > 0),
+  const groups = SKILL_SOURCE_GROUPS.map(({ id, labelKey }) => ({ id, label: t(labelKey) }));
+  const other = { id: "other", label: t("skillGroups.other") };
+  const grouped = Map.groupBy(skills, (skill) =>
+    skill.bundled
+      ? "built-in"
+      : (SKILL_SOURCE_GROUPS.find(({ sources }) => sources.includes(skill.source))?.id ?? "other"),
   );
-  if (other.skills.length > 0) {
-    ordered.push(other);
-  }
-  return ordered;
+  return [...groups, other]
+    .map(({ id, label }) => ({ id, label, skills: grouped.get(id) ?? [] }))
+    .filter((group) => group.skills.length > 0);
 }

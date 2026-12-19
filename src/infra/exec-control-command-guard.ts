@@ -1,31 +1,37 @@
+import { expectDefined } from "@openclaw/normalization-core";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
-import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import {
+  normalizeStringEntries,
+  uniqueStrings,
+} from "@openclaw/normalization-core/string-normalization";
 import { splitShellArgs } from "../utils/shell-argv.js";
-import { buildCommandPayloadCandidates } from "./command-analysis/risks.js";
-import { explainShellCommand } from "./command-explainer/extract.js";
+import { buildCommandPayloadArgvCandidates } from "./command-analysis/risks.js";
+import {
+  CommandExplanationWorkLimitError,
+  explainShellCommand,
+} from "./command-explainer/extract.js";
+import {
+  CommandExplanationParseTimeoutError,
+  CommandExplanationSourceSizeLimitError,
+  CommandExplanationUnsupportedControlCharacterError,
+} from "./command-explainer/tree-sitter-runtime.js";
+import type { CommandExplanation } from "./command-explainer/types.js";
 
-type ParsedExecApprovalCommand = {
-  approvalId: string;
-  decision: "allow-once" | "allow-always" | "deny";
+type UnsafeExecControlShellCommandKind =
+  | "approve"
+  | "channel-login"
+  | "incomplete-analysis"
+  | "parser-failure"
+  | "unsupported-control-character";
+
+type ExecControlShellCommandContext = {
+  platform?: string | null;
 };
 
-export type UnsafeExecControlShellCommandKind = "approve" | "channel-login";
-
-export function parseExecApprovalShellCommand(raw: string): ParsedExecApprovalCommand | null {
-  const normalized = raw.trimStart();
-  const match = normalized.match(
-    /^\/approve(?:@[^\s]+)?\s+([A-Za-z0-9][A-Za-z0-9._:-]*)\s+(allow-once|allow-always|always|deny)\b/i,
+function isExecApprovalShellCommand(raw: string): boolean {
+  return /^\/approve(?:@[^\s]+)?\s+([A-Za-z0-9][A-Za-z0-9._:-]*)\s+(allow-once|allow-always|always|deny)\b/i.test(
+    raw.trimStart(),
   );
-  if (!match) {
-    return null;
-  }
-  return {
-    approvalId: match[1],
-    decision:
-      normalizeLowercaseStringOrEmpty(match[2]) === "always"
-        ? "allow-always"
-        : (normalizeLowercaseStringOrEmpty(match[2]) as ParsedExecApprovalCommand["decision"]),
-  };
 }
 
 function normalizeCommandBaseName(token: string | undefined): string {
@@ -57,7 +63,7 @@ function stripOpenClawPackageRunner(argv: string[]): string[] {
   if (commandName === "npx" || commandName === "bunx") {
     let idx = 1;
     while (idx < argv.length) {
-      const token = argv[idx];
+      const token = expectDefined(argv[idx], "argv entry at idx");
       if (token === "--") {
         idx += 1;
         break;
@@ -77,7 +83,7 @@ function stripOpenClawPackageRunner(argv: string[]): string[] {
   return argv;
 }
 
-export function parseOpenClawChannelsLoginShellCommand(raw: string): boolean {
+function parseOpenClawChannelsLoginShellCommand(raw: string): boolean {
   const argv = splitShellArgs(raw);
   if (!argv) {
     return false;
@@ -90,27 +96,58 @@ export function parseOpenClawChannelsLoginShellCommand(raw: string): boolean {
   );
 }
 
+function isShellBoundaryWhitespace(charCode: number): boolean {
+  return charCode === 0x20 || charCode === 0x09 || charCode === 0x0a;
+}
+
+function trimShellBoundaryWhitespace(command: string): string {
+  let start = 0;
+  let end = command.length;
+  while (start < end && isShellBoundaryWhitespace(command.charCodeAt(start))) {
+    start += 1;
+  }
+  while (end > start && isShellBoundaryWhitespace(command.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return command.slice(start, end);
+}
+
 export async function detectUnsafeExecControlShellCommand(
   command: string,
+  context: ExecControlShellCommandContext = {},
 ): Promise<UnsafeExecControlShellCommandKind | null> {
-  const rawCommand = command.trim();
-  const candidates = await (async () => {
-    try {
-      const explanation = await explainShellCommand(rawCommand);
-      if (explanation.ok) {
-        const commands = [...explanation.topLevelCommands, ...explanation.nestedCommands];
-        return commands.flatMap((step) => buildCommandPayloadCandidates(step.argv));
-      }
-    } catch {
-      // Fall back to line-local shell splitting below.
+  const windows = normalizeLowercaseStringOrEmpty(context.platform).startsWith("win");
+  const inspectionCommand = windows ? command.replaceAll("\r\n", "\n") : command;
+  const rawCommand = trimShellBoundaryWhitespace(inspectionCommand);
+  let explanation: CommandExplanation;
+  try {
+    explanation = await explainShellCommand(rawCommand, { allowLiteralControlArguments: !windows });
+  } catch (error) {
+    if (
+      error instanceof CommandExplanationWorkLimitError ||
+      error instanceof CommandExplanationParseTimeoutError ||
+      error instanceof CommandExplanationSourceSizeLimitError
+    ) {
+      return "incomplete-analysis";
     }
-    return normalizeStringEntries(rawCommand.split(/\r?\n/)).flatMap((line) => {
-      const argv = splitShellArgs(line);
-      return argv ? buildCommandPayloadCandidates(argv) : [line];
-    });
-  })();
-  for (const candidate of candidates) {
-    if (parseExecApprovalShellCommand(candidate)) {
+    if (error instanceof CommandExplanationUnsupportedControlCharacterError) {
+      return "unsupported-control-character";
+    }
+    return "parser-failure";
+  }
+  const commands = [...explanation.topLevelCommands, ...explanation.nestedCommands];
+  const argvCandidates = commands.flatMap((step) => buildCommandPayloadArgvCandidates(step.argv));
+  if (!explanation.ok) {
+    argvCandidates.push(
+      ...normalizeStringEntries(rawCommand.split(/\r?\n/)).flatMap((line) => {
+        const argv = splitShellArgs(line);
+        return argv ? buildCommandPayloadArgvCandidates(argv) : [[line]];
+      }),
+    );
+  }
+  const controlCandidates = uniqueStrings(argvCandidates.map((argv) => argv.join(" ")));
+  for (const candidate of controlCandidates) {
+    if (isExecApprovalShellCommand(candidate)) {
       return "approve";
     }
     if (parseOpenClawChannelsLoginShellCommand(candidate)) {
@@ -120,8 +157,39 @@ export async function detectUnsafeExecControlShellCommand(
   return null;
 }
 
-export async function rejectUnsafeExecControlShellCommand(command: string): Promise<void> {
-  const unsafeKind = await detectUnsafeExecControlShellCommand(command);
+function rejectIncompleteCommandAnalysis(
+  unsafeKind: UnsafeExecControlShellCommandKind | null,
+): void {
+  if (unsafeKind === "incomplete-analysis") {
+    throw new Error(
+      "exec cannot run a shell command that exceeds the command explanation work limit: it is longer than 131,072 characters, nests more than two shell wrappers such as bash -c, or is too complex to inspect. Split or simplify the command, or write large content with a file tool or script file.",
+    );
+  }
+  if (unsafeKind === "unsupported-control-character") {
+    throw new Error(
+      "exec cannot run a shell command containing unsupported control characters: a raw carriage return, vertical tab, or form feed that the command inspector cannot verify as literal argument data. Remove them, convert CRLF line endings to LF (Windows hosts accept CRLF), or write the bytes as escape sequences such as printf '\\r'.",
+    );
+  }
+  if (unsafeKind === "parser-failure") {
+    throw new Error(
+      "exec cannot inspect this shell command because the Bash command parser failed to load or to parse it, and exec does not run commands it cannot inspect. The next exec call retries loading the parser. If only this command fails, simplify it. If every command fails, restart OpenClaw, then reinstall or update it if that does not help.",
+    );
+  }
+}
+
+export async function rejectUnsafeExecControlShellCommand(
+  command: string,
+  host: "gateway" | "node" | "sandbox" | ExecControlShellCommandContext = "sandbox",
+): Promise<void> {
+  if (host === "node") {
+    return;
+  }
+  const unsafeKind = await detectUnsafeExecControlShellCommand(command, {
+    ...(typeof host === "object"
+      ? host
+      : { platform: host === "gateway" ? process.platform : null }),
+  });
+  rejectIncompleteCommandAnalysis(unsafeKind);
   if (unsafeKind === "approve") {
     throw new Error(
       [

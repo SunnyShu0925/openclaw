@@ -1,148 +1,211 @@
-// Converts streaming reply directives into payload delivery decisions.
-import { hasOutboundReplyContent } from "openclaw/plugin-sdk/reply-payload";
-import { parseInlineDirectives } from "../../utils/directive-tags.js";
 import {
-  isSilentReplyPrefixText,
-  isSilentReplyText,
-  SILENT_REPLY_TOKEN,
-  startsWithSilentToken,
-  stripLeadingSilentToken,
-} from "../tokens.js";
+  createReasoningTagTextPartitioner,
+  type ReasoningTagTextPartitioner,
+} from "../../../packages/markdown-core/src/reasoning-tags.js";
+import { hasReplyPayloadContent } from "../../interactive/payload.js";
+import {
+  parseInlineDirectives,
+  stripInlineDirectiveTagsForDelivery,
+} from "../../utils/directive-tags.js";
+import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../tokens.js";
+import { stripMixedSilentReplyTokens } from "./mixed-silent-reply-tokens.js";
 import type { ReplyDirectiveParseResult } from "./reply-directives.js";
-
-type PendingReplyState = {
-  explicitId?: string;
-  sawCurrent: boolean;
-  hasTag: boolean;
-};
-
-type ParsedChunk = ReplyDirectiveParseResult & {
-  replyToExplicitId?: string;
-};
+import { findReplyEnvelopeStart } from "./tagged-reply-control.js";
 
 type ConsumeOptions = {
   final?: boolean;
-  silentToken?: string;
 };
 
-type SplitTrailingDirectiveOptions = {
-  final?: boolean;
+export type StreamingDirectiveAccumulator = {
+  readonly sourceText: string;
+  readonly sourceAppend: string | undefined;
+  consume(raw: string, options?: ConsumeOptions): ReplyDirectiveParseResult | null;
+  reset(): void;
 };
 
-// Holds back incomplete inline directive tails so parseChunk only ever sees
-// complete reply/audio tags.
 export const splitTrailingDirective = (
   text: string,
-  options: SplitTrailingDirectiveOptions = {},
+  options?: { preserveTrailingWhitespace?: boolean },
 ): { text: string; tail: string } => {
   let bufferStart = text.length;
   let trimTextBeforeTail = false;
 
-  // 1. Unclosed `[[…` reply/audio directive tail.
   const openIndex = text.lastIndexOf("[[");
   if (openIndex >= 0 && !text.includes("]]", openIndex + 2)) {
-    if (openIndex < bufferStart) {
-      bufferStart = openIndex;
-      trimTextBeforeTail = true;
-    }
+    bufferStart = openIndex;
+    trimTextBeforeTail = true;
   }
   if (text.endsWith("[") && text.length - 1 < bufferStart) {
     bufferStart = text.length - 1;
     trimTextBeforeTail = true;
   }
 
-  if (options.final) {
-    if (bufferStart >= text.length) {
-      return { text, tail: "" };
-    }
-
-    return {
-      text: text.slice(0, bufferStart),
-      tail: text.slice(bufferStart),
-    };
-  }
-
-  // Keep a possible final-reply MEDIA directive out of partial streaming
-  // payloads. The final message parser still owns legacy MEDIA delivery.
-  const lastNewline = text.lastIndexOf("\n");
-  const lastLine = lastNewline < 0 ? text : text.slice(lastNewline + 1);
-  if (/^\s*MEDIA:/i.test(lastLine)) {
-    const mediaLineStart = lastNewline < 0 ? 0 : lastNewline + 1;
-    if (mediaLineStart < bufferStart) {
-      bufferStart = mediaLineStart;
-    }
-  }
-
-  const prefixMatch = text.match(/(?:^|\n)(MEDIA|MEDI|MED|ME|M)$/i);
-  if (prefixMatch) {
-    const prefixStart = text.length - prefixMatch[1].length;
-    if (prefixStart < bufferStart) {
-      bufferStart = prefixStart;
-    }
+  const mediaLineStart = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r")) + 1;
+  const lastLine = text.slice(mediaLineStart);
+  if (/^\s*MEDIA:/i.test(lastLine) || /^[\t ]*(MEDIA|MEDI|MED|ME|M)$/i.test(lastLine)) {
+    bufferStart = Math.min(bufferStart, mediaLineStart);
   }
 
   if (bufferStart >= text.length) {
     return { text, tail: "" };
   }
 
+  const head = text.slice(0, bufferStart);
   return {
-    text: trimTextBeforeTail ? text.slice(0, bufferStart).trimEnd() : text.slice(0, bufferStart),
+    text: trimTextBeforeTail && !options?.preserveTrailingWhitespace ? head.trimEnd() : head,
     tail: text.slice(bufferStart),
   };
 };
 
-const parseChunk = (raw: string, options?: { silentToken?: string }): ParsedChunk => {
-  let text = raw ?? "";
+export function createStreamingDirectiveAccumulator(): StreamingDirectiveAccumulator {
+  return createStreamingDirectiveSnapshotAccumulator();
+}
 
-  const replyParsed = parseInlineDirectives(text, {
-    stripAudioTag: true,
-    stripReplyTags: true,
-  });
-
-  if (replyParsed.hasReplyTag || replyParsed.hasAudioTag) {
-    text = replyParsed.text;
-  }
-
-  const silentToken = options?.silentToken ?? SILENT_REPLY_TOKEN;
-  const isSilent =
-    isSilentReplyText(text, silentToken) || isSilentReplyPrefixText(text, silentToken);
-  if (isSilent) {
-    text = "";
-  } else if (startsWithSilentToken(text, silentToken)) {
-    text = stripLeadingSilentToken(text, silentToken);
-  }
-
-  return {
-    text,
-    replyToId: replyParsed.replyToId,
-    replyToExplicitId: replyParsed.replyToExplicitId,
-    replyToCurrent: replyParsed.replyToCurrent,
-    replyToTag: replyParsed.hasReplyTag,
-    audioAsVoice: replyParsed.audioAsVoice,
-    isSilent,
-  };
-};
-
-const hasRenderableContent = (parsed: ReplyDirectiveParseResult): boolean =>
-  hasOutboundReplyContent(parsed) || Boolean(parsed.audioAsVoice);
-
-export function createStreamingDirectiveAccumulator() {
+export function createStreamingDirectiveSnapshotAccumulator(): StreamingDirectiveAccumulator & {
+  readonly sourceSettled: boolean;
+  consumeSnapshot(raw: string, options: ConsumeOptions & { append?: string }): string | null;
+} {
   let pendingTail = "";
-  let pendingReply: PendingReplyState = { sawCurrent: false, hasTag: false };
-  let activeReply: PendingReplyState = { sawCurrent: false, hasTag: false };
+  let pendingSeparator = "";
+  let replyToId: string | undefined;
+  let replyToCurrent = false;
+  let replyToTag = false;
+  let hasReturnedText = false;
+  let pendingProtocol = "";
+  let protocolResolved = false;
+  let probeEnvelope = true;
+  let envelopeParser: ReasoningTagTextPartitioner | undefined;
+  let envelopeSource = "";
+  let visibleHead = "";
+  let probeTail = "";
+  let insideFinalEnvelope = false;
+  let sourceText = "";
+  let sourceAppend: string | undefined;
+  let snapshot: { raw: string; identity: boolean; appendable: boolean; dirty: boolean } | undefined;
 
   const reset = () => {
     pendingTail = "";
-    pendingReply = { sawCurrent: false, hasTag: false };
-    activeReply = { sawCurrent: false, hasTag: false };
+    pendingSeparator = "";
+    replyToId = undefined;
+    replyToCurrent = false;
+    replyToTag = false;
+    hasReturnedText = false;
+    pendingProtocol = "";
+    protocolResolved = false;
+    probeEnvelope = true;
+    envelopeParser = undefined;
+    envelopeSource = "";
+    visibleHead = "";
+    probeTail = "";
+    insideFinalEnvelope = false;
+    sourceText = "";
+    sourceAppend = undefined;
+    snapshot = undefined;
   };
 
-  const consume = (raw: string, options: ConsumeOptions = {}): ReplyDirectiveParseResult | null => {
-    let combined = `${pendingTail}${raw ?? ""}`;
+  const consume = (raw: string, options?: ConsumeOptions): ReplyDirectiveParseResult | null => {
+    sourceAppend = "";
+    let prepared = raw ?? "";
+    if (probeEnvelope && (envelopeParser || prepared.trimStart())) {
+      if (!envelopeParser && !prepared.trimStart().startsWith("<")) {
+        probeEnvelope = false;
+      } else {
+        envelopeParser ??= createReasoningTagTextPartitioner();
+        const deltas = envelopeParser.pushVisible(prepared);
+        if (options?.final) {
+          deltas.push(...envelopeParser.flush({ recoverUnclosed: false }));
+        }
+        for (const delta of deltas) {
+          if (delta.kind === "text" && visibleHead.length < "<final>".length) {
+            const text = visibleHead ? delta.text : delta.text.trimStart();
+            visibleHead += text.slice(0, "<final>".length - visibleHead.length).toLowerCase();
+          }
+        }
+        if (!options?.final && visibleHead !== "<final>" && "<final>".startsWith(visibleHead)) {
+          const probe = probeTail + prepared;
+          probeTail = probe.slice(-6);
+          if (envelopeSource || /<final>/i.test(probe)) {
+            envelopeSource += prepared;
+            return null;
+          }
+        } else {
+          prepared = envelopeSource + prepared;
+          if (visibleHead === "<final>") {
+            const source = sourceText + pendingProtocol + prepared;
+            const start = findReplyEnvelopeStart(source);
+            if (start !== undefined) {
+              sourceAppend = undefined;
+              sourceText = source.slice(0, start);
+              prepared = source.slice(start);
+              pendingProtocol = "";
+              protocolResolved = false;
+              insideFinalEnvelope = true;
+            }
+          }
+          probeEnvelope = false;
+          envelopeParser = undefined;
+          envelopeSource = "";
+        }
+      }
+    }
+    if (!protocolResolved) {
+      pendingProtocol += prepared;
+      const close = insideFinalEnvelope ? pendingProtocol.indexOf("<") : -1;
+      const closingTail = close < 0 ? "" : pendingProtocol.slice(close).trimEnd().toLowerCase();
+      const candidateText =
+        close >= 0 &&
+        "</final>".startsWith(closingTail) &&
+        (!options?.final || closingTail === "</final>")
+          ? pendingProtocol.slice(0, close)
+          : pendingProtocol;
+      const stripped = stripMixedSilentReplyTokens(pendingProtocol);
+      if (stripped !== null) {
+        prepared = stripped;
+        protocolResolved = true;
+      } else if (options?.final) {
+        if (
+          isSilentReplyText(candidateText) &&
+          (!insideFinalEnvelope || closingTail === "</final>")
+        ) {
+          if (close >= 0) {
+            sourceAppend = undefined;
+            sourceText += pendingProtocol.slice(close);
+          }
+          pendingProtocol = "";
+          protocolResolved = true;
+          return null;
+        }
+        prepared = pendingProtocol;
+        protocolResolved = true;
+      } else {
+        const candidate = candidateText.trimStart().toUpperCase();
+        if (
+          !candidate ||
+          SILENT_REPLY_TOKEN.startsWith(candidate) ||
+          isSilentReplyText(candidate)
+        ) {
+          return null;
+        }
+        prepared = pendingProtocol;
+        protocolResolved = true;
+      }
+      pendingProtocol = "";
+    }
+    sourceAppend = sourceAppend === "" && prepared === raw ? raw : undefined;
+    sourceText += prepared;
+    const hadPendingTail = pendingTail.length > 0;
+    const heldSeparator = pendingSeparator;
+    let combined = `${pendingTail}${prepared}`;
     pendingTail = "";
+    pendingSeparator = "";
 
-    if (!options.final) {
+    if (!options?.final) {
       const split = splitTrailingDirective(combined);
+      if (split.tail) {
+        const tailStart = combined.length - split.tail.length;
+        const separator = combined.slice(split.text.length, tailStart);
+        pendingSeparator = split.text ? separator : `${heldSeparator}${separator}`;
+      }
       combined = split.text;
       pendingTail = split.tail;
     }
@@ -151,44 +214,92 @@ export function createStreamingDirectiveAccumulator() {
       return null;
     }
 
-    const parsed = parseChunk(combined, { silentToken: options.silentToken });
-    const hasTag = activeReply.hasTag || pendingReply.hasTag || parsed.replyToTag;
-    const sawCurrent =
-      activeReply.sawCurrent || pendingReply.sawCurrent || parsed.replyToCurrent === true;
-    const explicitId =
-      parsed.replyToExplicitId ?? pendingReply.explicitId ?? activeReply.explicitId;
+    const parsed = combined.includes("[[") ? parseInlineDirectives(combined) : undefined;
+    let text = parsed && (parsed.hasReplyTag || parsed.hasAudioTag) ? parsed.text : combined;
+    if (hadPendingTail && heldSeparator && text.startsWith("[")) {
+      text = heldSeparator + text;
+    }
+    if (options?.final && !hasReturnedText) {
+      text = stripInlineDirectiveTagsForDelivery(text).text;
+    }
+    replyToId = parsed?.replyToExplicitId ?? replyToId;
+    replyToCurrent ||= parsed?.replyToCurrent === true;
+    replyToTag ||= parsed?.hasReplyTag === true;
 
-    const combinedResult: ReplyDirectiveParseResult = {
-      ...parsed,
-      replyToId: explicitId,
-      replyToCurrent: sawCurrent,
-      replyToTag: hasTag,
+    const combinedResult = {
+      text,
+      replyToId,
+      replyToExplicitId: parsed?.replyToExplicitId,
+      replyToCurrent,
+      replyToTag,
+      audioAsVoice: parsed?.audioAsVoice ?? false,
     };
 
-    if (!hasRenderableContent(combinedResult)) {
-      if (hasTag) {
-        pendingReply = {
-          explicitId,
-          sawCurrent,
-          hasTag,
-        };
-      }
+    const streamedWhitespace = hasReturnedText && text.length > 0;
+    if (
+      !streamedWhitespace &&
+      !hasReplyPayloadContent(combinedResult) &&
+      !combinedResult.audioAsVoice
+    ) {
       return null;
     }
 
-    // Keep reply context sticky for the full assistant message so split/newline chunks
-    // stay on the same native reply target until reset() is called for the next message.
-    activeReply = {
-      explicitId,
-      sawCurrent,
-      hasTag,
-    };
-    pendingReply = { sawCurrent: false, hasTag: false };
+    hasReturnedText ||= Boolean(combinedResult.text);
     return combinedResult;
   };
 
   return {
-    consume,
+    get sourceText() {
+      return sourceText;
+    },
+    get sourceAppend() {
+      return sourceAppend;
+    },
+    get sourceSettled() {
+      return protocolResolved && !probeEnvelope;
+    },
+    consumeSnapshot(raw, { final, append }) {
+      if (!final && snapshot?.appendable) {
+        const delta =
+          append !== undefined && raw.length === snapshot.raw.length + append.length
+            ? append
+            : raw.startsWith(snapshot.raw)
+              ? raw.slice(snapshot.raw.length)
+              : null;
+        if (delta !== null) {
+          sourceText = snapshot.identity ? raw : sourceText + delta;
+          sourceAppend = undefined;
+          snapshot.raw = raw;
+          snapshot.dirty ||= Boolean(delta);
+          return delta;
+        }
+      }
+      reset();
+      consume(raw, { final });
+      sourceAppend = undefined;
+      snapshot = {
+        raw,
+        identity: sourceText === raw,
+        appendable:
+          !final && protocolResolved && !probeEnvelope && !raw.trimStart().startsWith("<"),
+        dirty: false,
+      };
+      return null;
+    },
+    consume(raw, options) {
+      const replayed = snapshot?.dirty === true;
+      if (snapshot?.dirty) {
+        const previous = snapshot.raw;
+        reset();
+        consume(previous);
+      }
+      snapshot = undefined;
+      const result = consume(raw, options);
+      if (replayed) {
+        sourceAppend = undefined;
+      }
+      return result;
+    },
     reset,
   };
 }

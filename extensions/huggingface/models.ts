@@ -1,16 +1,29 @@
-// Huggingface plugin module implements models behavior.
+import { withTrustedEnvProxyGuardedFetchMode } from "openclaw/plugin-sdk/fetch-runtime";
 import { resolveTimerTimeoutMs } from "openclaw/plugin-sdk/number-runtime";
+import {
+  buildLiveModelProviderConfig,
+  buildOpenAICompatibleLiveModels,
+  readEligibleOpenAICompatibleLiveModelId,
+  readLiveModelCatalogPositiveSafeIntegerField,
+  readLiveModelCatalogStringField,
+  resolveOpenAICompatibleModelDefaults,
+} from "openclaw/plugin-sdk/provider-catalog-live-runtime";
+import {
+  buildManifestModelProviderConfig,
+  normalizeOpenRouterModelReasoning,
+} from "openclaw/plugin-sdk/provider-catalog-shared";
+import { resolveDefaultModelMaxTokens } from "openclaw/plugin-sdk/provider-model-shared";
 import type { ModelDefinitionConfig } from "openclaw/plugin-sdk/provider-model-types";
+import { resolveEffortThinkingProfile } from "openclaw/plugin-sdk/provider-thinking-runtime";
 import {
   fetchWithSsrFGuard,
   ssrfPolicyFromHttpBaseUrlAllowedHostname,
 } from "openclaw/plugin-sdk/ssrf-runtime";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { isHuggingfaceModelDiscoveryTestEnvironment } from "./model-discovery-env.js";
+import manifest from "./openclaw.plugin.json" with { type: "json" };
 
-export const HUGGINGFACE_BASE_URL = "https://router.huggingface.co/v1";
-export const HUGGINGFACE_POLICY_SUFFIXES = ["cheapest", "fastest"] as const;
-export const HUGGINGFACE_DISCOVERY_TIMEOUT_MS = 30_000;
+const HUGGINGFACE_MANIFEST_CATALOG = manifest.modelCatalog.providers.huggingface;
+export const HUGGINGFACE_BASE_URL = HUGGINGFACE_MANIFEST_CATALOG.baseUrl;
+const HUGGINGFACE_DISCOVERY_TIMEOUT_MS = 30_000;
 
 const HUGGINGFACE_DEFAULT_COST = {
   input: 0,
@@ -20,10 +33,10 @@ const HUGGINGFACE_DEFAULT_COST = {
 };
 
 const HUGGINGFACE_DEFAULT_CONTEXT_WINDOW = 131072;
-const HUGGINGFACE_DEFAULT_MAX_TOKENS = 8192;
 
 type HFModelEntry = {
   id: string;
+  parameterCount?: unknown;
   owned_by?: string;
   name?: string;
   title?: string;
@@ -31,192 +44,192 @@ type HFModelEntry = {
   architecture?: {
     input_modalities?: string[];
   };
+  reasoning?: unknown;
   providers?: Array<{
+    status?: string;
     context_length?: number;
+    max_completion_tokens?: number;
+    supports_tools?: boolean;
+    supported_parameters?: string[];
   }>;
 };
 
-type OpenAIListModelsResponse = {
-  data?: HFModelEntry[];
-};
+export const HUGGINGFACE_MODEL_CATALOG: ModelDefinitionConfig[] = buildManifestModelProviderConfig({
+  providerId: "huggingface",
+  catalog: HUGGINGFACE_MANIFEST_CATALOG,
+}).models;
 
-export const HUGGINGFACE_MODEL_CATALOG: ModelDefinitionConfig[] = [
-  {
-    id: "deepseek-ai/DeepSeek-R1",
-    name: "DeepSeek R1",
-    reasoning: true,
-    input: ["text"],
-    contextWindow: 131072,
-    maxTokens: 8192,
-    cost: { input: 3, output: 7, cacheRead: 3, cacheWrite: 3 },
-  },
-  {
-    id: "deepseek-ai/DeepSeek-V3.1",
-    name: "DeepSeek V3.1",
-    reasoning: false,
-    input: ["text"],
-    contextWindow: 131072,
-    maxTokens: 8192,
-    cost: { input: 0.6, output: 1.25, cacheRead: 0.6, cacheWrite: 0.6 },
-  },
-  {
-    id: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-    name: "Llama 3.3 70B Instruct Turbo",
-    reasoning: false,
-    input: ["text"],
-    contextWindow: 131072,
-    maxTokens: 8192,
-    cost: { input: 0.88, output: 0.88, cacheRead: 0.88, cacheWrite: 0.88 },
-  },
-  {
-    id: "openai/gpt-oss-120b",
-    name: "GPT-OSS 120B",
-    reasoning: false,
-    input: ["text"],
-    contextWindow: 131072,
-    maxTokens: 8192,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  },
-];
-
-export function isHuggingfacePolicyLocked(modelRef: string): boolean {
-  const ref = modelRef.trim();
-  return HUGGINGFACE_POLICY_SUFFIXES.some((suffix) => ref.endsWith(`:${suffix}`) || ref === suffix);
+// The router can choose any available provider. A larger limit on a
+// different route must not raise the budget for this model.
+function routeLimit(routes: readonly unknown[], key: "context_length" | "max_completion_tokens") {
+  let limit: number | undefined;
+  for (const route of routes) {
+    const value = readLiveModelCatalogPositiveSafeIntegerField(route, key);
+    if (value !== undefined && (limit === undefined || value < limit)) {
+      limit = value;
+    }
+  }
+  return limit;
 }
 
-export function buildHuggingfaceModelDefinition(
-  model: (typeof HUGGINGFACE_MODEL_CATALOG)[number],
-): ModelDefinitionConfig {
+function listedThinking(
+  entry: HFModelEntry,
+  defaults: NonNullable<ReturnType<typeof resolveOpenAICompatibleModelDefaults>>,
+) {
+  const profile = normalizeOpenRouterModelReasoning(entry.reasoning);
+  const efforts = profile?.compat?.supportedReasoningEfforts;
+  if (!profile || !efforts) {
+    return { compat: defaults.compat, thinkingLevelMap: defaults.thinkingLevelMap };
+  }
+  const accepted = resolveEffortThinkingProfile(efforts);
+  const levels = accepted?.levels
+    .map(({ id }) => id)
+    .filter((id) => id !== "off" || profile.thinkingLevelMap?.off !== null);
+  const preferred = readLiveModelCatalogStringField(entry.reasoning, "default_effort");
   return {
-    id: model.id,
-    name: model.name,
-    reasoning: model.reasoning,
-    input: model.input,
-    cost: model.cost,
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
+    thinkingLevelMap: profile.thinkingLevelMap,
+    compat: {
+      ...defaults.compat,
+      ...profile.compat,
+      thinkingLevels: levels,
+      defaultThinkingLevel:
+        levels?.find((level) => level === preferred) ?? accepted?.defaultLevel ?? undefined,
+    },
   };
 }
 
-function isReasoningModelHeuristic(modelId: string): boolean {
-  const lower = normalizeLowercaseStringOrEmpty(modelId);
-  return (
-    lower.includes("r1") ||
-    lower.includes("reason") ||
-    lower.includes("thinking") ||
-    lower.includes("reasoner") ||
-    lower.includes("grok") ||
-    lower.includes("qwq")
-  );
-}
-
-function inferredMetaFromModelId(id: string): { name: string; reasoning: boolean } {
-  const base = id.split("/").pop() ?? id;
-  const reasoning = isReasoningModelHeuristic(id);
-  const name = base.replace(/-/g, " ").replace(/\b(\w)/g, (c) => c.toUpperCase());
-  return { name, reasoning };
-}
-
-function displayNameFromApiEntry(entry: HFModelEntry, inferredName: string): string {
-  const fromApi =
-    (typeof entry.name === "string" && entry.name.trim()) ||
-    (typeof entry.title === "string" && entry.title.trim()) ||
-    (typeof entry.display_name === "string" && entry.display_name.trim());
+function displayNameFromApiEntry(entry: HFModelEntry): string {
+  const fromApi = readLiveModelCatalogStringField(entry, ["name", "title", "display_name"]);
   if (fromApi) {
     return fromApi;
   }
-  if (typeof entry.owned_by === "string" && entry.owned_by.trim()) {
-    const base = entry.id.split("/").pop() ?? entry.id;
-    return `${entry.owned_by.trim()}/${base}`;
+  const base = entry.id.split("/").pop() ?? entry.id;
+  const owner = readLiveModelCatalogStringField(entry, "owned_by");
+  if (owner) {
+    return `${owner}/${base}`;
   }
-  return inferredName;
+  return base.replace(/-/g, " ").replace(/\b(\w)/g, (c) => c.toUpperCase());
 }
 
 export async function discoverHuggingfaceModels(
   apiKey: string,
   timeoutMs = HUGGINGFACE_DISCOVERY_TIMEOUT_MS,
+  options: { discoveryMode?: "strict" } = {},
 ): Promise<ModelDefinitionConfig[]> {
-  if (isHuggingfaceModelDiscoveryTestEnvironment()) {
-    return HUGGINGFACE_MODEL_CATALOG.map(buildHuggingfaceModelDefinition);
-  }
-
   const trimmedKey = apiKey?.trim();
   if (!trimmedKey) {
-    return HUGGINGFACE_MODEL_CATALOG.map(buildHuggingfaceModelDefinition);
+    return HUGGINGFACE_MODEL_CATALOG;
   }
 
-  try {
-    const requestTimeoutMs = resolveTimerTimeoutMs(timeoutMs, HUGGINGFACE_DISCOVERY_TIMEOUT_MS);
-    const { response, release } = await fetchWithSsrFGuard({
-      url: `${HUGGINGFACE_BASE_URL}/models`,
-      init: {
-        signal: AbortSignal.timeout(requestTimeoutMs),
-        headers: {
-          Authorization: `Bearer ${trimmedKey}`,
-          "Content-Type": "application/json",
-        },
-      },
-      timeoutMs: requestTimeoutMs,
-      policy: ssrfPolicyFromHttpBaseUrlAllowedHostname(HUGGINGFACE_BASE_URL),
-      auditContext: "huggingface-model-discovery",
-    });
-    try {
-      if (!response.ok) {
-        return HUGGINGFACE_MODEL_CATALOG.map(buildHuggingfaceModelDefinition);
+  const requestTimeoutMs = resolveTimerTimeoutMs(timeoutMs, HUGGINGFACE_DISCOVERY_TIMEOUT_MS);
+  const providerConfig = await buildLiveModelProviderConfig({
+    ...options,
+    providerId: "huggingface",
+    endpoint: `${HUGGINGFACE_BASE_URL}/models`,
+    providerConfig: { baseUrl: HUGGINGFACE_BASE_URL, api: "openai-completions" },
+    models: HUGGINGFACE_MODEL_CATALOG,
+    discoveryApiKey: trimmedKey,
+    timeoutMs: requestTimeoutMs,
+    ttlMs: 0,
+    readRows(body): readonly unknown[] {
+      const data = (body as { data?: unknown } | undefined)?.data;
+      if (!Array.isArray(data)) {
+        throw new Error("Hugging Face model discovery response must contain a data array");
       }
-
-      const body = (await response.json()) as OpenAIListModelsResponse;
-      const data = body?.data;
-      if (!Array.isArray(data) || data.length === 0) {
-        return HUGGINGFACE_MODEL_CATALOG.map(buildHuggingfaceModelDefinition);
-      }
-
+      return data;
+    },
+    buildRequestHeaders: () => ({
+      Authorization: `Bearer ${trimmedKey}`,
+      "Content-Type": "application/json",
+    }),
+    policy: ssrfPolicyFromHttpBaseUrlAllowedHostname(HUGGINGFACE_BASE_URL),
+    auditContext: "huggingface-model-discovery",
+    fetchGuard: (params) => fetchWithSsrFGuard(withTrustedEnvProxyGuardedFetchMode(params)),
+    projectRows(rows, fallback): ModelDefinitionConfig[] {
       const catalogById = new Map(
         HUGGINGFACE_MODEL_CATALOG.map((model) => [model.id, model] as const),
       );
-      const seen = new Set<string>();
+      const selected = new Map<string, HFModelEntry>();
+      for (const row of rows) {
+        const entry = row as HFModelEntry | undefined;
+        if (!entry || !readLiveModelCatalogStringField(entry, "id")) {
+          continue;
+        }
+        const id = readEligibleOpenAICompatibleLiveModelId(entry);
+        if (!id) {
+          continue;
+        }
+        const first = selected.get(id);
+        if (!first) {
+          selected.set(id, entry);
+        } else if (
+          readLiveModelCatalogPositiveSafeIntegerField(first, "parameterCount") !==
+          readLiveModelCatalogPositiveSafeIntegerField(entry, "parameterCount")
+        ) {
+          // Keep the router's first metadata, but never choose a size class by row order.
+          selected.set(id, { ...first, parameterCount: undefined });
+        }
+      }
+      // Only bundled IDs have trusted defaults. Classify the selected listing
+      // together so a named chat type is evidence for its siblings.
+      const classified = buildOpenAICompatibleLiveModels([...selected.values()], fallback);
+      const byId = new Map(classified.map((model) => [model.id, model]));
       const models: ModelDefinitionConfig[] = [];
-
-      for (const entry of data) {
-        const id = typeof entry?.id === "string" ? entry.id.trim() : "";
-        if (!id || seen.has(id)) {
+      for (const [id, entry] of selected) {
+        const evidence = byId.get(id);
+        if (!evidence) {
           continue;
         }
-        seen.add(id);
-
-        const catalogEntry = catalogById.get(id);
-        if (catalogEntry) {
-          models.push(buildHuggingfaceModelDefinition(catalogEntry));
-          continue;
-        }
-
-        const inferred = inferredMetaFromModelId(id);
-        const name = displayNameFromApiEntry(entry, inferred.name);
-        const modalities = entry.architecture?.input_modalities;
-        const input: Array<"text" | "image"> =
-          Array.isArray(modalities) && modalities.includes("image") ? ["text", "image"] : ["text"];
-        const providers = Array.isArray(entry.providers) ? entry.providers : [];
-        const providerWithContext = providers.find(
-          (provider) => typeof provider?.context_length === "number" && provider.context_length > 0,
-        );
-        models.push({
+        const modalities = entry?.architecture?.input_modalities;
+        const providers = Array.isArray(entry?.providers)
+          ? entry.providers.filter((provider) => provider?.status !== "error")
+          : [];
+        const servedContextWindow = routeLimit(providers, "context_length");
+        const maxCompletionTokens = routeLimit(providers, "max_completion_tokens");
+        const defaults =
+          evidence.inference?.chat === false ? undefined : resolveOpenAICompatibleModelDefaults(id);
+        const reasoning = defaults
+          ? evidence.reasoning &&
+            entry.reasoning !== null &&
+            !providers.some(
+              (provider) =>
+                Array.isArray(provider?.supported_parameters) &&
+                !provider.supported_parameters.includes("reasoning_effort"),
+            )
+          : entry.reasoning !== undefined && entry.reasoning !== null;
+        const model: ModelDefinitionConfig = catalogById.get(id) ?? {
           id,
-          name,
-          reasoning: inferred.reasoning,
-          input,
+          name: displayNameFromApiEntry(entry),
+          reasoning,
+          ...(reasoning && defaults ? listedThinking(entry, defaults) : {}),
+          input: defaults
+            ? evidence.input
+            : Array.isArray(modalities) && modalities.includes("image")
+              ? ["text", "image"]
+              : ["text"],
           cost: HUGGINGFACE_DEFAULT_COST,
-          contextWindow: providerWithContext?.context_length ?? HUGGINGFACE_DEFAULT_CONTEXT_WINDOW,
-          maxTokens: HUGGINGFACE_DEFAULT_MAX_TOKENS,
+          contextWindow: HUGGINGFACE_DEFAULT_CONTEXT_WINDOW,
+          maxTokens: resolveDefaultModelMaxTokens(
+            servedContextWindow ?? HUGGINGFACE_DEFAULT_CONTEXT_WINDOW,
+          ),
+        };
+        const contextWindow =
+          servedContextWindow ?? model.contextWindow ?? HUGGINGFACE_DEFAULT_CONTEXT_WINDOW;
+        models.push({
+          ...model,
+          ...(evidence.inference ? { inference: evidence.inference } : {}),
+          ...(evidence.parameterCount !== undefined
+            ? { parameterCount: evidence.parameterCount }
+            : {}),
+          contextWindow,
+          maxTokens: Math.min(model.maxTokens, contextWindow, maxCompletionTokens ?? contextWindow),
+          ...(providers.some((provider) => provider?.supports_tools === false)
+            ? { compat: { ...model.compat, supportsTools: false } }
+            : {}),
         });
       }
-
-      return models.length > 0
-        ? models
-        : HUGGINGFACE_MODEL_CATALOG.map(buildHuggingfaceModelDefinition);
-    } finally {
-      await release();
-    }
-  } catch {
-    return HUGGINGFACE_MODEL_CATALOG.map(buildHuggingfaceModelDefinition);
-  }
+      return models;
+    },
+  });
+  return providerConfig.models;
 }

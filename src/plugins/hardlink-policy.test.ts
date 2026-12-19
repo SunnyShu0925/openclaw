@@ -1,6 +1,8 @@
-// Verifies plugin hardlink policy decisions.
 import { describe, expect, it } from "vitest";
-import { isNixStorePluginRoot, shouldRejectHardlinkedPluginFiles } from "./hardlink-policy.js";
+import {
+  isTrustedNixStorePluginRoot,
+  shouldRejectHardlinkedPluginFiles,
+} from "./hardlink-policy.js";
 
 const nixEnv: NodeJS.ProcessEnv = { OPENCLAW_NIX_MODE: "1" };
 
@@ -35,18 +37,20 @@ describe("plugin hardlink policy", () => {
     ).toBe(true);
   });
 
-  it.runIf(process.platform !== "win32")(
-    "does not reject hardlinked external plugin files when Nix mode loads from the Nix store",
-    () => {
-      expect(isNixStorePluginRoot("/nix/store/abc-openclaw-plugin")).toBe(true);
-      expect(isNixStorePluginRoot("/tmp/nix/store/abc-openclaw-plugin")).toBe(false);
-      expect(
-        shouldRejectHardlinkedPluginFiles({
-          origin: "config",
-          rootDir: "/nix/store/abc-openclaw-plugin",
-          env: nixEnv,
-        }),
-      ).toBe(false);
-    },
-  );
+  it("allows hardlinked immutable Nix-store plugin files in Nix mode", () => {
+    expect(
+      shouldRejectHardlinkedPluginFiles({
+        origin: "config",
+        rootDir: "/nix/store/openclaw-plugin",
+        env: nixEnv,
+      }),
+    ).toBe(false);
+  });
+
+  it("trusts only Nix-store roots in Nix mode for ownership checks", () => {
+    const rootDir = "/nix/store/openclaw-plugin";
+    expect(isTrustedNixStorePluginRoot({ rootDir, env: nixEnv })).toBe(true);
+    expect(isTrustedNixStorePluginRoot({ rootDir, env: {} })).toBe(false);
+    expect(isTrustedNixStorePluginRoot({ rootDir: "/nix/storefront", env: nixEnv })).toBe(false);
+  });
 });

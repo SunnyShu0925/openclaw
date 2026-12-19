@@ -1,108 +1,143 @@
-// Feishu tests cover reply dispatcher plugin behavior.
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import os from "node:os";
+import path from "node:path";
+import { projectAgentToolActivity } from "openclaw/plugin-sdk/agent-harness-runtime";
+import {
+  createChannelPartialDeliveryError,
+  isChannelPartialDeliveryError,
+} from "openclaw/plugin-sdk/channel-inbound";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { createReplyDispatcher } from "openclaw/plugin-sdk/reply-runtime";
+import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { afterAll, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 
 type StreamingSessionStub = {
   active: boolean;
+  credentials: unknown;
   start: ReturnType<typeof vi.fn>;
   update: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
-  discard: ReturnType<typeof vi.fn>;
+  closeWithResult: Mock<FeishuStreamingSession["closeWithResult"]>;
+  discard: Mock<FeishuStreamingSession["discard"]>;
   isActive: ReturnType<typeof vi.fn>;
 };
-
 const resolveFeishuAccountMock = vi.hoisted(() => vi.fn());
 const getFeishuRuntimeMock = vi.hoisted(() => vi.fn());
+const getGlobalHookRunnerMock = vi.hoisted(() => vi.fn());
 const sendMessageFeishuMock = vi.hoisted(() => vi.fn());
-const sendMarkdownCardFeishuMock = vi.hoisted(() => vi.fn());
 const sendStructuredCardFeishuMock = vi.hoisted(() => vi.fn());
+const sendCardFeishuMock = vi.hoisted(() => vi.fn());
 const sendMediaFeishuMock = vi.hoisted(() => vi.fn());
 const createFeishuClientMock = vi.hoisted(() => vi.fn());
 const resolveReceiveIdTypeMock = vi.hoisted(() => vi.fn());
-const createReplyDispatcherWithTypingMock = vi.hoisted(() => vi.fn());
 const addTypingIndicatorMock = vi.hoisted(() => vi.fn(async () => ({ messageId: "om_msg" })));
 const removeTypingIndicatorMock = vi.hoisted(() => vi.fn(async () => {}));
 const streamingInstances = vi.hoisted((): StreamingSessionStub[] => []);
-const shouldSuppressFeishuTextForVoiceMediaMock = vi.hoisted(
-  () => (params: { mediaUrl?: string; audioAsVoice?: boolean }) =>
-    params.audioAsVoice === true || /\.(?:ogg|opus)(?:[?#]|$)/i.test(params.mediaUrl ?? ""),
-);
-
-function mergeStreamingText(
-  previousText: string | undefined,
-  nextText: string | undefined,
-): string {
-  const previous = typeof previousText === "string" ? previousText : "";
-  const next = typeof nextText === "string" ? nextText : "";
-  if (!next) {
-    return previous;
-  }
-  if (!previous || next === previous) {
-    return next;
-  }
-  if (next.startsWith(previous) || next.includes(previous)) {
-    return next;
-  }
-  if (previous.startsWith(next) || previous.includes(next)) {
-    return previous;
-  }
-  const maxOverlap = Math.min(previous.length, next.length);
-  for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
-    if (previous.slice(-overlap) === next.slice(0, overlap)) {
-      return `${previous}${next.slice(overlap)}`;
+const resolvePinnedHostnameWithPolicyMock = vi.hoisted(() =>
+  vi.fn(async (hostname: string) => {
+    if (hostname === "files.example.test") {
+      throw new Error("Blocked: resolves to private/internal/special-use IP address");
     }
-  }
-  return `${previous}${next}`;
-}
-
+    return { hostname, addresses: ["93.184.216.34"], lookup: vi.fn() };
+  }),
+);
 vi.mock("./accounts.js", () => ({
   resolveFeishuAccount: resolveFeishuAccountMock,
   resolveFeishuRuntimeAccount: resolveFeishuAccountMock,
 }));
 vi.mock("./runtime.js", () => ({ getFeishuRuntime: getFeishuRuntimeMock }));
-vi.mock("./send.js", () => ({
+vi.mock("openclaw/plugin-sdk/plugin-runtime", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, getGlobalHookRunner: getGlobalHookRunnerMock };
+});
+vi.mock("./send.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./send.js")>()),
   sendMessageFeishu: sendMessageFeishuMock,
-  sendMarkdownCardFeishu: sendMarkdownCardFeishuMock,
   sendStructuredCardFeishu: sendStructuredCardFeishuMock,
+  sendCardFeishu: sendCardFeishuMock,
 }));
-vi.mock("./media.js", () => ({
-  sendMediaFeishu: sendMediaFeishuMock,
-  shouldSuppressFeishuTextForVoiceMedia: shouldSuppressFeishuTextForVoiceMediaMock,
-}));
+vi.mock("./media.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./media.js")>();
+  return { ...actual, sendMediaFeishu: sendMediaFeishuMock };
+});
+vi.mock("openclaw/plugin-sdk/ssrf-runtime", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, resolvePinnedHostnameWithPolicy: resolvePinnedHostnameWithPolicyMock };
+});
 vi.mock("./client.js", () => ({ createFeishuClient: createFeishuClientMock }));
-vi.mock("./targets.js", () => ({ resolveReceiveIdType: resolveReceiveIdTypeMock }));
+vi.mock("./targets.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./targets.js")>()),
+  resolveReceiveIdType: resolveReceiveIdTypeMock,
+}));
 vi.mock("./typing.js", () => ({
   addTypingIndicator: addTypingIndicatorMock,
   removeTypingIndicator: removeTypingIndicatorMock,
 }));
-vi.mock("./streaming-card.js", () => {
+vi.mock("./streaming-card.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./streaming-card.js")>();
   return {
-    mergeStreamingText,
+    ...actual,
     FeishuStreamingSession: class {
       active = false;
+      credentials: unknown;
       start = vi.fn(async () => {
         this.active = true;
       });
       update = vi.fn(async () => {});
-      close = vi.fn(async (text?: string) => {
+      closeWithResult = vi.fn<FeishuStreamingSession["closeWithResult"]>(async (text, _options) => {
         this.active = false;
-        return Boolean(text?.trim());
+        return streamingCloseResult({
+          visibleReplySent: Boolean(text?.trim()),
+          ...(text?.trim() ? { content: text } : {}),
+          messageId: "om_stream",
+        });
       });
-      discard = vi.fn(async () => {
+      discard = vi.fn<FeishuStreamingSession["discard"]>(async () => {
         this.active = false;
+        return { visibleReplySent: false };
       });
       isActive = vi.fn(() => this.active);
-
-      constructor() {
+      constructor(_client: unknown, credentials: unknown) {
+        this.credentials = credentials;
         streamingInstances.push(this);
       }
     },
   };
 });
-
+import { buildFeishuPostMessageContent } from "./markdown.js";
 import {
-  clearFeishuStreamingStartBackoffForTests,
-  createFeishuReplyDispatcher,
-} from "./reply-dispatcher.js";
+  createFeishuPartialReplyDeliveryError,
+  createFeishuReplyDeliveryResult,
+} from "./reply-delivery-result.js";
+import { streamingStartBackoffUntilByAccount } from "./reply-dispatcher-state.js";
+import { createFeishuReplyDispatcher } from "./reply-dispatcher.js";
+import { createReplyAccount } from "./reply-dispatcher.test-support.js";
+import type { FeishuStreamingSession } from "./streaming-card.js";
+type StreamingCloseResult = Awaited<ReturnType<FeishuStreamingSession["closeWithResult"]>>;
+const imageUrl = "https://example.com/image.png";
+
+function streamingCloseResult(source: {
+  visibleReplySent: boolean;
+  content?: string;
+  messageId?: string;
+  finalTextAccepted?: boolean;
+}): StreamingCloseResult {
+  return {
+    ...createFeishuReplyDeliveryResult({
+      results: [source],
+      visibleReplySent: source.visibleReplySent,
+      content: source.content,
+      kind: "card",
+    }),
+    ...(source.finalTextAccepted === false ? { finalTextAccepted: false } : {}),
+  };
+}
+
+function streamingFailure(cause: Error, source: Parameters<typeof streamingCloseResult>[0]): Error {
+  return createFeishuPartialReplyDeliveryError(cause, streamingCloseResult(source));
+}
+
+function visibleClose(content: string, messageId: string): StreamingCloseResult {
+  return streamingCloseResult({ visibleReplySent: true, content, messageId });
+}
 
 afterAll(() => {
   vi.doUnmock("./accounts.js");
@@ -113,54 +148,35 @@ afterAll(() => {
   vi.doUnmock("./targets.js");
   vi.doUnmock("./typing.js");
   vi.doUnmock("./streaming-card.js");
+  vi.doUnmock("openclaw/plugin-sdk/ssrf-runtime");
+  vi.doUnmock("openclaw/plugin-sdk/plugin-runtime");
   vi.resetModules();
 });
-
 describe("createFeishuReplyDispatcher streaming behavior", () => {
   type ReplyDispatcherArgs = Parameters<typeof createFeishuReplyDispatcher>[0];
-  type TypingDispatcherOptions = {
-    onReplyStart?: () => Promise<void> | void;
-    onIdle?: () => Promise<void> | void;
-    deliver: (
-      payload: {
-        text?: string;
-        mediaUrl?: string;
-        mediaUrls?: string[];
-        audioAsVoice?: boolean;
-        isError?: boolean;
-      },
-      meta: { kind: string },
-    ) => Promise<void> | void;
-  };
+
+  type ReplyDispatcherPlan = ReturnType<typeof createFeishuReplyDispatcher>;
+
+  type DeliveryPayload = Parameters<ReplyDispatcherPlan["delivery"]["deliver"]>[0];
+  type TypingDispatcherOptions = ReplyDispatcherPlan["dispatcherOptions"] &
+    ReplyDispatcherPlan["delivery"] & {
+      final: (payload: DeliveryPayload) => ReturnType<ReplyDispatcherPlan["delivery"]["deliver"]>;
+      block: (payload: DeliveryPayload) => ReturnType<ReplyDispatcherPlan["delivery"]["deliver"]>;
+    };
 
   beforeEach(() => {
     vi.clearAllMocks();
-    clearFeishuStreamingStartBackoffForTests();
+    streamingStartBackoffUntilByAccount.clear();
     streamingInstances.length = 0;
-    sendMediaFeishuMock.mockResolvedValue(undefined);
-    sendStructuredCardFeishuMock.mockResolvedValue(undefined);
-
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "auto",
-        streaming: true,
-      },
-    });
-
+    sendMediaFeishuMock.mockReset().mockResolvedValue(undefined);
+    sendStructuredCardFeishuMock.mockReset().mockResolvedValue(undefined);
+    sendCardFeishuMock.mockReset().mockResolvedValue({ messageId: "om_card" });
+    getGlobalHookRunnerMock.mockReturnValue(null);
+    resolveFeishuAccountMock.mockReturnValue(
+      createReplyAccount("auto", "partial", "feishu", { httpTimeoutMs: 45_000 }),
+    );
     resolveReceiveIdTypeMock.mockReturnValue("chat_id");
     createFeishuClientMock.mockReturnValue({});
-
-    createReplyDispatcherWithTypingMock.mockImplementation((opts) => ({
-      dispatcher: {},
-      replyOptions: {},
-      markDispatchIdle: vi.fn(),
-      _opts: opts,
-    }));
-
     getFeishuRuntimeMock.mockReturnValue({
       channel: {
         text: {
@@ -171,53 +187,139 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
           chunkTextWithMode: vi.fn((text) => [text]),
           chunkMarkdownTextWithMode: vi.fn((text) => [text]),
         },
-        reply: {
-          createReplyDispatcherWithTyping: createReplyDispatcherWithTypingMock,
-          resolveHumanDelayConfig: vi.fn(() => undefined),
-        },
+        reply: { resolveHumanDelayConfig: vi.fn(() => undefined) },
       },
     });
   });
 
   function useNonStreamingAutoAccount() {
-    resolveFeishuAccountMock.mockReturnValue({
+    resolveFeishuAccountMock.mockReturnValue(createReplyAccount("auto", "off", "feishu"));
+  }
+
+  it("honors the account response prefix over channel and global defaults", async () => {
+    useNonStreamingAutoAccount();
+    const { result } = createDispatcherHarness({
       accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "auto",
-        streaming: false,
+      cfg: {
+        messages: { responsePrefix: "[global]" },
+        channels: {
+          feishu: { responsePrefix: "[root]", accounts: { main: { responsePrefix: "[account]" } } },
+        },
       },
     });
-  }
+    const dispatcher = createReplyDispatcher(toTypingDispatcherOptions(result));
+    dispatcher.sendFinalReply({ text: "reply" });
+    dispatcher.markComplete();
+    await dispatcher.waitForIdle();
+    expect(sendMessageFeishuMock).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "[account] reply" }),
+    );
+  });
+
+  it("keeps card attribution on the selected-model prefix context", async () => {
+    const { result, options } = createDispatcherHarness();
+    expect(result.replyOptions.onReasoningStream).toBeUndefined();
+    expect(result.replyOptions.onReasoningEnd).toBeUndefined();
+    result.replyOptions.onModelSelected?.({
+      provider: "openai",
+      model: "gpt-5.6-luna",
+      thinkLevel: "off",
+    });
+    const delivery = await options.final({ text: "reply" });
+    await options.onIdle?.();
+    await delivery?.finalization;
+    expect(stream(0).credentials).toMatchObject({ httpTimeoutMs: 45_000 });
+    expect(stream(0).closeWithResult).toHaveBeenCalledWith("reply", {
+      note: "Agent: agent | Model: gpt-5.6-luna | Provider: openai",
+    });
+  });
+
+  it.each(["reply_payload_sending", "message_sending"])(
+    "suppresses all pre-hook CardKit previews when %s is registered",
+    async (hookName) => {
+      getGlobalHookRunnerMock.mockReturnValue({
+        hasHooks: vi.fn((name: string) => name === hookName),
+      });
+      resolveFeishuAccountMock.mockReturnValue(createReplyAccount("card", "partial", "lark"));
+      const { result, options } = createDispatcherHarness();
+      await options.onReplyStart?.();
+      expect(result.replyOptions.onPartialReply).toBeUndefined();
+      expect(result.replyOptions.onReasoningStream).toBeUndefined();
+      expect(result.replyOptions.onItemEvent).toBeUndefined();
+      expect(result.replyOptions.onCompactionStart).toBeUndefined();
+      expect(streamingInstances).toHaveLength(0);
+      const delivery = await options.final({ text: "accepted final" });
+      expect(streamingInstances).toHaveLength(1);
+      expect(stream(0).start).toHaveBeenCalledTimes(1);
+      await options.onIdle?.();
+      await delivery?.finalization;
+      expectClosed("accepted final");
+    },
+  );
 
   function useNonStreamingBlockAccount() {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "auto",
-        streaming: false,
-        blockStreaming: true,
-      },
-    });
+    resolveFeishuAccountMock.mockReturnValue(
+      createReplyAccount("auto", "off", "feishu", {
+        streaming: { mode: "off", block: { enabled: true } },
+      }),
+    );
   }
 
-  function setupNonStreamingAutoDispatcher() {
-    useNonStreamingAutoAccount();
+  function useStreamingBlockAccount() {
+    resolveFeishuAccountMock.mockReturnValue(
+      createReplyAccount("auto", "partial", "feishu", {
+        streaming: { mode: "partial", block: { enabled: true } },
+      }),
+    );
+  }
 
-    createFeishuReplyDispatcher({
-      cfg: {} as never,
-      agentId: "agent",
-      runtime: { log: vi.fn(), error: vi.fn() } as never,
-      chatId: "oc_chat",
-      sendTarget: "oc_chat",
-    });
+  function makeTableText(count: number): string {
+    return Array.from({ length: count }, (_, i) => `| a${i} | b${i} |\n| - | - |\n| 1 | 2 |`).join(
+      "\n\n",
+    );
+  }
 
-    return firstMockArg(createReplyDispatcherWithTypingMock, "reply dispatcher options");
+  function expectSend(
+    mock: ReturnType<typeof vi.fn>,
+    expected: Record<string, unknown>,
+    callIndex = 0,
+  ) {
+    expect(mock.mock.calls[callIndex]?.[0]).toEqual(expect.objectContaining(expected));
+  }
+
+  function expectStreamingStartOptions(index: number, expected: Record<string, unknown>) {
+    expect(stream(index).start.mock.calls[0]).toEqual([
+      "oc_chat",
+      "chat_id",
+      expect.objectContaining(expected),
+    ]);
+  }
+
+  function gate<T>() {
+    const entered = createDeferred<void>();
+    const { promise, resolve, reject } = createDeferred<T>();
+    const wait = () => {
+      entered.resolve();
+      return promise;
+    };
+    return { started: entered.promise, resolve, reject, wait };
+  }
+
+  function expectNoStaticReply() {
+    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+  }
+
+  function expectClosed(text: string, index = 0) {
+    expect(stream(index).closeWithResult).toHaveBeenCalledWith(text, { note: "Agent: agent" });
+  }
+
+  function accepted(content: string, messageIds: string[]) {
+    return { visibleReplySent: true, content, messageIds };
+  }
+
+  function partialDelivery(content: string, messageIds: string[]) {
+    return { code: "CHANNEL_PARTIAL_DELIVERY", deliveryResult: accepted(content, messageIds) };
   }
 
   function createRuntimeLogger() {
@@ -228,20 +330,52 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
     const result = createFeishuReplyDispatcher({
       cfg: {} as never,
       agentId: "agent",
-      runtime: {} as never,
+      runtime: createRuntimeLogger(),
       chatId: "oc_chat",
       sendTarget: "oc_chat",
       ...overrides,
     });
-
-    return {
-      result,
-      options: createReplyDispatcherWithTypingMock.mock.calls.at(-1)?.[0],
-    };
+    return { result, options: toTypingDispatcherOptions(result) };
   }
 
-  function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
+  async function holdMediaFinal(text: string) {
+    const media = gate<{ messageId: string }>();
+    sendMediaFeishuMock.mockImplementationOnce(media.wait);
+    const { options } = createDispatcherHarness();
+    const pending = options.final({ text, mediaUrl: imageUrl });
+    await media.started;
+    return { options, media, pending };
+  }
+
+  async function holdMediaPair(firstText: string, secondText = firstText) {
+    const firstMedia = gate<{ messageId: string }>();
+    const secondMedia = gate<{ messageId: string }>();
+    sendMediaFeishuMock
+      .mockImplementationOnce(firstMedia.wait)
+      .mockImplementationOnce(secondMedia.wait);
+    const { options } = createDispatcherHarness();
+    const firstPending = options.final({
+      text: firstText,
+      mediaUrl: "https://example.com/first.png",
+    });
+    await firstMedia.started;
+    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
+    const secondPending = options.final({
+      text: secondText,
+      mediaUrl: "https://example.com/second.png",
+    });
+    await secondMedia.started;
+    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(2);
+    return { options, firstMedia, secondMedia, firstPending, secondPending };
+  }
+
+  function toTypingDispatcherOptions(result: ReplyDispatcherPlan): TypingDispatcherOptions {
+    return {
+      ...result.dispatcherOptions,
+      ...result.delivery,
+      final: (payload) => result.delivery.deliver(payload, { kind: "final" }),
+      block: (payload) => result.delivery.deliver(payload, { kind: "block" }),
+    };
   }
 
   function requireRecord(value: unknown, label: string): Record<string, unknown> {
@@ -249,470 +383,595 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
     return value as Record<string, unknown>;
   }
 
-  function expectRecordFields(
-    value: unknown,
-    label: string,
-    expected: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const record = requireRecord(value, label);
-    for (const [key, expectedValue] of Object.entries(expected)) {
-      expect(record[key], `${label}.${key}`).toEqual(expectedValue);
-    }
-    return record;
-  }
-
-  function expectMockArgFields(
-    mock: ReturnType<typeof vi.fn>,
-    label: string,
-    expected: Record<string, unknown>,
-    callIndex = 0,
-    argIndex = 0,
-  ): Record<string, unknown> {
-    return expectRecordFields(mockArg(mock, callIndex, argIndex, label), label, expected);
-  }
-
-  function mockArg(
-    mock: ReturnType<typeof vi.fn>,
-    callIndex: number,
-    argIndex: number,
-    label: string,
-  ) {
-    const call = mock.mock.calls[callIndex];
+  function firstMockArg(mock: ReturnType<typeof vi.fn>, label: string, argIndex = 0) {
+    const call = mock.mock.calls[0];
     if (!call) {
-      throw new Error(`missing ${label} call ${callIndex + 1}`);
+      throw new Error(`missing ${label} call`);
     }
     return call[argIndex];
   }
 
-  function firstMockArg(mock: ReturnType<typeof vi.fn>, label: string, argIndex = 0) {
-    return mockArg(mock, 0, argIndex, label);
-  }
-
-  function firstTypingDispatcherOptions(): TypingDispatcherOptions {
-    return firstMockArg(
-      createReplyDispatcherWithTypingMock,
-      "reply dispatcher options",
-    ) as TypingDispatcherOptions;
+  function stream(instanceIndex: number): StreamingSessionStub {
+    const instance = streamingInstances[instanceIndex];
+    if (!instance) {
+      throw new Error(`Expected streaming instance ${instanceIndex}`);
+    }
+    return instance;
   }
 
   function firstStreamingCloseText(instanceIndex = 0): string {
-    const close = streamingInstances[instanceIndex]?.close;
-    if (!close) {
-      throw new Error(`Expected streaming instance ${instanceIndex}`);
-    }
+    const close = stream(instanceIndex).closeWithResult;
     return String(firstMockArg(close, "streaming close"));
   }
 
-  function expectLastMockArgFields(
-    mock: ReturnType<typeof vi.fn>,
-    label: string,
-    expected: Record<string, unknown>,
-    argIndex = 0,
-  ): Record<string, unknown> {
-    const callIndex = mock.mock.calls.length - 1;
-    return expectMockArgFields(mock, label, expected, callIndex, argIndex);
-  }
-
-  function expectStreamingStartOptions(
-    instanceIndex: number,
-    expected: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const start = streamingInstances[instanceIndex]?.start;
-    if (!start) {
-      throw new Error(`Expected streaming instance ${instanceIndex}`);
-    }
-    expect(firstMockArg(start, "streaming start")).toBe("oc_chat");
-    expect(firstMockArg(start, "streaming start", 1)).toBe("chat_id");
-    return expectRecordFields(
-      firstMockArg(start, "streaming start", 2),
-      "streaming start options",
-      expected,
-    );
-  }
-
   function streamingUpdateTexts(instanceIndex = 0): string[] {
-    return streamingInstances[instanceIndex].update.mock.calls.map((call: unknown[]) =>
+    return stream(instanceIndex).update.mock.calls.map((call: unknown[]) =>
       typeof call[0] === "string" ? call[0] : "",
     );
   }
 
-  it("skips typing indicator when account typingIndicator is disabled", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "auto",
-        streaming: true,
-        typingIndicator: false,
-      },
-    });
-
-    createFeishuReplyDispatcher({
-      cfg: {} as never,
-      agentId: "agent",
-      runtime: {} as never,
-      chatId: "oc_chat",
-      sendTarget: "oc_chat",
-      replyToMessageId: "om_parent",
-    });
-
-    const options = firstTypingDispatcherOptions();
-    await options.onReplyStart?.();
-
-    expect(addTypingIndicatorMock).not.toHaveBeenCalled();
-  });
-
-  it("skips typing indicator for stale replayed messages", async () => {
-    createFeishuReplyDispatcher({
-      cfg: {} as never,
-      agentId: "agent",
-      runtime: {} as never,
-      chatId: "oc_chat",
-      sendTarget: "oc_chat",
-      replyToMessageId: "om_parent",
-      messageCreateTimeMs: Date.now() - 3 * 60_000,
-    });
-
-    const options = firstTypingDispatcherOptions();
-    await options.onReplyStart?.();
-
-    expect(addTypingIndicatorMock).not.toHaveBeenCalled();
-  });
-
-  it("treats second-based timestamps as stale for typing suppression", async () => {
-    createFeishuReplyDispatcher({
-      cfg: {} as never,
-      agentId: "agent",
-      runtime: {} as never,
-      chatId: "oc_chat",
-      sendTarget: "oc_chat",
-      replyToMessageId: "om_parent",
-      messageCreateTimeMs: Math.floor((Date.now() - 3 * 60_000) / 1000),
-    });
-
-    const options = firstTypingDispatcherOptions();
-    await options.onReplyStart?.();
-
-    expect(addTypingIndicatorMock).not.toHaveBeenCalled();
-  });
-
-  it("keeps typing indicator for fresh messages", async () => {
-    createFeishuReplyDispatcher({
-      cfg: {} as never,
-      agentId: "agent",
-      runtime: {} as never,
-      chatId: "oc_chat",
-      sendTarget: "oc_chat",
-      replyToMessageId: "om_parent",
-      messageCreateTimeMs: Date.now() - 30_000,
-    });
-
-    const options = firstTypingDispatcherOptions();
-    await options.onReplyStart?.();
-
-    expect(addTypingIndicatorMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(addTypingIndicatorMock, "typing indicator params", {
-      messageId: "om_parent",
-    });
-  });
-
-  it("targets typing at the inbound message while replies stay on the thread root", async () => {
-    useNonStreamingAutoAccount();
+  it.each(["disabled", "stale seconds"])("suppresses typing for %s messages", async (reason) => {
+    if (reason === "disabled") {
+      resolveFeishuAccountMock.mockReturnValue(
+        createReplyAccount("auto", "partial", "feishu", { typingIndicator: false }),
+      );
+    }
     const { options } = createDispatcherHarness({
-      replyToMessageId: "om_topic_root",
-      typingTargetMessageId: "om_topic_child",
-      replyInThread: true,
-      messageCreateTimeMs: Date.now() - 30_000,
+      replyToMessageId: "om_parent",
+      messageCreateTimeMs:
+        reason === "stale seconds" ? Math.floor((Date.now() - 3 * 60_000) / 1000) : undefined,
     });
-
     await options.onReplyStart?.();
-    await options.deliver({ text: "plain text" }, { kind: "final" });
+    expect(addTypingIndicatorMock).not.toHaveBeenCalled();
+  });
 
-    expectMockArgFields(addTypingIndicatorMock, "typing indicator params", {
-      messageId: "om_topic_child",
-    });
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
+  it.each([
+    {
+      name: "topic root",
       replyToMessageId: "om_topic_root",
-      replyInThread: true,
-    });
-  });
+      rootId: "om_topic_root",
+      fallback: false,
+    },
+    {
+      name: "quoted reply",
+      replyToMessageId: "om_quote_reply",
+      rootId: "om_original_msg",
+      fallback: true,
+    },
+  ])(
+    "routes $name replies and inbound typing independently",
+    async ({ replyToMessageId, rootId, fallback }) => {
+      useNonStreamingAutoAccount();
+      const { options } = createDispatcherHarness({
+        replyToMessageId,
+        rootId,
+        typingTargetMessageId: "om_topic_child",
+        threadReply: true,
+        replyInThread: true,
+        messageCreateTimeMs: Date.now() - 30_000,
+      });
+      await options.onReplyStart?.();
+      await options.final({ text: "plain text", mediaUrl: "https://example.com/reply.png" });
+      expectSend(addTypingIndicatorMock, { messageId: "om_topic_child" });
+      for (const sender of [sendMessageFeishuMock, sendMediaFeishuMock]) {
+        expectSend(sender, {
+          replyToMessageId,
+          replyInThread: true,
+          allowTopLevelReplyFallback: fallback,
+        });
+      }
+    },
+  );
 
-  it("routes visible sends to sendTarget while keeping chatId separate", async () => {
-    useNonStreamingAutoAccount();
-    const { options } = createDispatcherHarness({
-      chatId: "oc_p2p_chat",
-      sendTarget: "user:ou_sender",
-      replyToMessageId: "om_direct",
-      skipReplyToInMessages: true,
-    });
-
-    await options.deliver({ text: "plain text" }, { kind: "final" });
-
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
-      to: "user:ou_sender",
-      replyToMessageId: undefined,
-    });
-  });
-
-  it("streams auto mode plain final text when streaming is enabled", async () => {
+  it.each([
+    { name: "serialized byte envelope", renderMode: "auto", oversized: true },
+    { name: "six-table card fallback", renderMode: "card", oversized: false },
+  ] as const)("sends posts for $name", async ({ renderMode, oversized }) => {
+    resolveFeishuAccountMock.mockReturnValue(createReplyAccount(renderMode, "off", "feishu"));
+    if (oversized) {
+      getFeishuRuntimeMock().channel.text.resolveTextChunkLimit.mockReturnValue(25_000);
+    }
+    const text = oversized ? Array.from({ length: 6_150 }, () => "a").join("\n") : makeTableText(6);
     const { options } = createDispatcherHarness();
-    await options.deliver({ text: "plain text" }, { kind: "final" });
+    await options.final({ text });
     await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("plain text", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("keeps oversized auto mode plain final text on the chunked message path", async () => {
-    const runtime = getFeishuRuntimeMock();
-    runtime.channel.text.resolveTextChunkLimit.mockReturnValue(10);
-    runtime.channel.text.chunkTextWithMode.mockReturnValue(["0123456789", "abcdefghij"]);
-
-    const { options } = createDispatcherHarness();
-    await options.deliver({ text: "0123456789abcdefghij" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(0);
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(2);
-    expectMockArgFields(sendMessageFeishuMock, "first message send params", {
-      text: "0123456789",
-    });
-    expectMockArgFields(
-      sendMessageFeishuMock,
-      "second message send params",
-      {
-        text: "abcdefghij",
-      },
-      1,
-    );
+    expect(sendMessageFeishuMock).toHaveBeenCalled();
     expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+    if (oversized) {
+      expect(sendMessageFeishuMock.mock.calls.length).toBeGreaterThan(1);
+      for (const [params] of sendMessageFeishuMock.mock.calls) {
+        const content = buildFeishuPostMessageContent({ messageText: params.text });
+        expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(30 * 1024);
+      }
+    }
   });
 
-  it("keeps oversized auto mode markdown final text on the chunked card path", async () => {
-    const runtime = getFeishuRuntimeMock();
-    runtime.channel.text.resolveTextChunkLimit.mockReturnValue(10);
-    runtime.channel.text.chunkMarkdownTextWithMode.mockReturnValue(["```ts\nx\n```", "tail"]);
-
-    const { options } = createDispatcherHarness({ runtime: createRuntimeLogger() });
-    await options.deliver({ text: "```ts\nconst x = 1\n```\ntail" }, { kind: "final" });
+  it("budgets full metadata on every static card chunk", async () => {
+    const account = resolveFeishuAccountMock();
+    resolveFeishuAccountMock.mockReturnValue({
+      ...account,
+      configured: true,
+      config: { ...account.config, renderMode: "card", streaming: { mode: "off" } },
+    });
+    getFeishuRuntimeMock().channel.text.resolveTextChunkLimit.mockReturnValue(40_000);
+    const create = vi.fn(async (_request: { data: { content: string } }) => ({
+      code: 0,
+      data: { message_id: `om_envelope_${create.mock.calls.length}` },
+    }));
+    createFeishuClientMock.mockReturnValue({ im: { message: { create } } });
+    const actualSend = await vi.importActual<typeof import("./send.js")>("./send.js");
+    sendStructuredCardFeishuMock.mockImplementation(actualSend.sendStructuredCardFeishu);
+    const name = "界".repeat(1_100);
+    const body = "x".repeat(24_576);
+    const { options } = createDispatcherHarness({
+      identity: { name },
+      requiredMentionTargets: [{ openId: "ou_peer_bot", name: "Peer Bot", key: "" }],
+    });
+    const delivery = await options.final({ text: `\`\`\`text\n${body}\n\`\`\`` });
     await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(0);
-    expect(runtime.channel.text.chunkMarkdownTextWithMode).toHaveBeenCalledTimes(1);
-    expect(runtime.channel.text.chunkTextWithMode).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).toHaveBeenCalledTimes(2);
-    expectMockArgFields(sendStructuredCardFeishuMock, "first card send params", {
-      text: "```ts\nx\n```",
-    });
-    expectMockArgFields(
-      sendStructuredCardFeishuMock,
-      "second card send params",
-      {
-        text: "tail",
-      },
-      1,
-    );
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("discards partial streaming preview before oversized final text fallback", async () => {
-    const runtime = getFeishuRuntimeMock();
-    runtime.channel.text.resolveTextChunkLimit.mockReturnValue(10);
-    runtime.channel.text.chunkTextWithMode.mockReturnValue(["final text", " overflow"]);
-
-    const { result, options } = createDispatcherHarness({ runtime: createRuntimeLogger() });
-    result.replyOptions.onPartialReply?.({ text: "partial" });
-    await options.deliver({ text: "final text overflow" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].discard).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).not.toHaveBeenCalled();
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(2);
-    expectMockArgFields(sendMessageFeishuMock, "first message send params", {
-      text: "final text",
-    });
-    expectMockArgFields(
-      sendMessageFeishuMock,
-      "second message send params",
-      {
-        text: " overflow",
-      },
-      1,
-    );
-  });
-
-  it("keeps auto mode plain tool text on the message path when streaming is enabled", async () => {
-    const { options } = createDispatcherHarness();
-    await options.deliver({ text: "tool summary" }, { kind: "tool" });
-
-    expect(streamingInstances).toHaveLength(0);
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
-      text: "tool summary",
-    });
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("keeps active auto mode streaming sessions from swallowing tool text", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    await options.onReplyStart?.();
-    result.replyOptions.onAssistantMessageStart?.();
-    await options.deliver({ text: "tool summary" }, { kind: "tool" });
-    await options.deliver({ text: "plain final answer" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].start).toHaveBeenCalledTimes(1);
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
-      text: "tool summary",
-    });
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("plain final answer", {
-      note: "Agent: agent",
-    });
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("keeps auto mode plain text on the message path when streaming is disabled", async () => {
-    const options = setupNonStreamingAutoDispatcher();
-    await options.deliver({ text: "plain text" }, { kind: "final" });
-
-    expect(streamingInstances).toHaveLength(0);
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
+    await delivery?.finalization;
+    expect(create.mock.calls.length).toBeGreaterThan(1);
+    const bodies: string[] = [];
+    for (const [request] of create.mock.calls) {
+      const content = request.data.content;
+      expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(30720);
+      const card = JSON.parse(content);
+      expect(card.header.title.content).toBe(name);
+      expect(card.body.elements[2].content).toBe(`<font color='grey'>Agent: ${name}</font>`);
+      const markdown = card.body.elements[0].content as string;
+      const prefix = "<at id=ou_peer_bot></at> ```text\n";
+      expect(markdown.startsWith(prefix)).toBe(true);
+      expect(markdown.endsWith("\n```")).toBe(true);
+      bodies.push(markdown.slice(prefix.length, -4));
+    }
+    expect(bodies.join("")).toBe(body);
   });
 
   it("passes mention-forward targets to non-streaming plain text replies without rewriting body text", async () => {
     useNonStreamingAutoAccount();
-
     const { options } = createDispatcherHarness({
       replyToMessageId: "om_msg",
       mentionTargets: [{ openId: "ou_target", name: "Target User", key: "@_user_1" }],
     });
-    await options.deliver(
-      { text: 'plain text <at user_id="ou_body">Body User</at>' },
-      { kind: "final" },
-    );
-
+    await options.final({ text: 'plain text <at user_id="ou_body">Body User</at>' });
     expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
+    expectSend(sendMessageFeishuMock, {
       text: 'plain text <at user_id="ou_body">Body User</at>',
       mentions: [{ openId: "ou_target", name: "Target User", key: "@_user_1" }],
     });
   });
 
-  it("does not attach automatic mentions to card replies", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: false,
+  it("puts required bot mentions on every chunk and disables streaming cards", async () => {
+    const runtime = getFeishuRuntimeMock();
+    runtime.channel.text.resolveTextChunkLimit.mockReturnValue(10);
+    runtime.channel.text.chunkMarkdownTextWithMode.mockImplementation((text: string) =>
+      text === "First paragraph." ? ["First ", "paragraph."] : [text],
+    );
+    const requiredMentionTargets = [{ openId: "ou_peer_bot", name: "Peer Bot", key: "" }];
+    const { options } = createDispatcherHarness({ requiredMentionTargets });
+    await options.final({ text: "First paragraph." });
+    expect(streamingInstances).toHaveLength(0);
+    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(2);
+    expectSend(sendMessageFeishuMock, { text: "First ", mentions: requiredMentionTargets });
+    expectSend(sendMessageFeishuMock, { text: "paragraph.", mentions: requiredMentionTargets }, 1);
+  });
+
+  const approvalPresentationText = [
+    "Plugin bind approval required",
+    "Allow Codex to bind this conversation?",
+    "- Allow once: `/plugin allow`\n- Deny: `/plugin deny`",
+  ].join("\n\n");
+
+  const approvalPresentation = {
+    title: "Plugin bind approval required",
+    blocks: [
+      { type: "text" as const, text: "Allow Codex to bind this conversation?" },
+      {
+        type: "buttons" as const,
+        buttons: [
+          { label: "Allow once", action: { type: "command" as const, command: "/plugin allow" } },
+          { label: "Deny", action: { type: "command" as const, command: "/plugin deny" } },
+        ],
+      },
+    ],
+  };
+
+  function presentationCardBodies() {
+    return sendCardFeishuMock.mock.calls.map(
+      (call) => requireRecord(call[0], "native card send").card,
+    );
+  }
+
+  it("delivers changed legacy controls even without prose", async () => {
+    useNonStreamingAutoAccount();
+    const { options } = createDispatcherHarness();
+    for (const value of ["choice-a", "choice-b"]) {
+      const buttons = [{ label: "Continue", value }];
+      const delivery = await options.final({
+        interactive: { blocks: [{ type: "buttons", buttons }] },
+      });
+      expect(delivery?.visibleReplySent).toBe(true);
+    }
+    expect(presentationCardBodies().map((card) => JSON.stringify(card))).toEqual([
+      expect.stringContaining("choice-a"),
+      expect.stringContaining("choice-b"),
+    ]);
+  });
+
+  it("keeps a status-style fallback reply as its authored text", async () => {
+    useNonStreamingAutoAccount();
+    const { options } = createDispatcherHarness();
+    await options.final({
+      text: "Status: uptime 3h",
+      presentationTextMode: "fallback",
+      presentation: {
+        title: "Status",
+        blocks: [
+          {
+            type: "table",
+            caption: "Runtime",
+            headers: ["Fact", "Value"],
+            rows: [["Uptime", "3h"]],
+          },
+        ],
       },
     });
-
-    const { options } = createDispatcherHarness({
-      replyToMessageId: "om_msg",
-    });
-    await options.deliver({ text: "card text" }, { kind: "final" });
-
-    expect(sendStructuredCardFeishuMock).toHaveBeenCalledTimes(1);
-    expect(firstMockArg(sendStructuredCardFeishuMock, "structured card params")).not.toHaveProperty(
-      "mentions",
+    expect(sendCardFeishuMock).not.toHaveBeenCalled();
+    expect(sendMessageFeishuMock).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "Status: uptime 3h" }),
     );
   });
 
-  it("suppresses internal block payload delivery", async () => {
-    const { options } = createDispatcherHarness();
-    await options.deliver({ text: "internal reasoning chunk" }, { kind: "block" });
+  it.each([false, true])(
+    "retains media and accepted=%s controls after card failure",
+    async (acceptedCard) => {
+      useNonStreamingAutoAccount();
+      sendMediaFeishuMock.mockResolvedValueOnce({ messageId: "om_accepted_media" });
+      sendCardFeishuMock.mockRejectedValueOnce(
+        acceptedCard
+          ? createChannelPartialDeliveryError(
+              new Error("Feishu card send failed: no message_id returned"),
+              { visibleReplySent: true, messageIds: [] },
+            )
+          : new Error("final card rejected"),
+      );
+      const { options } = createDispatcherHarness();
+      await expect(
+        options.final({
+          text: "Choose an option",
+          presentation: approvalPresentation,
+          mediaUrl: "https://example.com/accepted.png",
+        }),
+      ).rejects.toMatchObject(
+        partialDelivery(acceptedCard ? `Choose an option\n\n${approvalPresentationText}` : "", [
+          "om_accepted_media",
+        ]),
+      );
+      expect(sendCardFeishuMock).toHaveBeenCalledOnce();
+      expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
-    expect(streamingInstances).toHaveLength(0);
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendMediaFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("disables block streaming by default to prevent silent reply drops", () => {
-    const result = createFeishuReplyDispatcher({
-      cfg: {} as never,
-      agentId: "agent",
-      runtime: {} as never,
-      chatId: "oc_chat",
-      sendTarget: "oc_chat",
+  it("includes the required peer-bot mention after sanitizing presentation content", async () => {
+    useNonStreamingAutoAccount();
+    const { options } = createDispatcherHarness({
+      mentionTargets: [{ openId: "ou_context_user", name: "Context user", key: "" }],
+      requiredMentionTargets: [{ openId: "ou_peer_bot", name: "Peer bot", key: "" }],
     });
-
-    expect(result.replyOptions).toHaveProperty("disableBlockStreaming", true);
+    const delivered = await options.final({
+      text: "Choose <at id=ou_other></at>",
+      presentation: approvalPresentation,
+    });
+    const card = JSON.stringify(presentationCardBodies()[0]);
+    expect(card).toContain("<at id=ou_peer_bot></at>");
+    expect(card).not.toContain("<at id=ou_context_user></at>");
+    expect(card).not.toContain("<at id=ou_other></at>");
+    expect(card).toContain("&lt;at id=ou_other&gt;&lt;/at&gt;");
+    expect(delivered).toMatchObject({ visibleReplySent: true });
   });
 
-  it("enables core block streaming when Feishu blockStreaming is explicitly true", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "auto",
-        streaming: true,
-        blockStreaming: true,
+  it("does not repeat fallback prose inside its native controls card", async () => {
+    useNonStreamingAutoAccount();
+    const { options } = createDispatcherHarness();
+    await options.final({
+      text: approvalPresentationText,
+      presentationTextMode: "fallback",
+      presentation: approvalPresentation,
+    });
+    const card = JSON.stringify(presentationCardBodies()[0]);
+    expect(card.split("Allow Codex to bind this conversation?")).toHaveLength(2);
+    expect(card.split('"Allow once"')).toHaveLength(2);
+    expect(card.split('"Deny"')).toHaveLength(2);
+    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps oversized block controls visible alongside voice media before the streaming final", async () => {
+    useStreamingBlockAccount();
+    sendMediaFeishuMock.mockResolvedValueOnce({ messageId: "om_voice" });
+    const { dispatcher, deliveries } = createRecordedFeishuDispatcher();
+    const lines = Array.from({ length: 250 }, (_, index) => `line ${index}`);
+    const label = "Open the complete retained workflow run details";
+    const payload = {
+      text: "Pick a run",
+      mediaUrl: "https://example.com/answer.ogg",
+      audioAsVoice: true,
+      presentation: {
+        blocks: [
+          ...lines.map((text) => ({ type: "text" as const, text })),
+          {
+            type: "buttons" as const,
+            buttons: [{ label, action: { type: "command" as const, command: "/open-run" } }],
+          },
+        ],
+      },
+    };
+    const fallbackText = ["Pick a run", ...lines, `- ${label}: \`/open-run\``].join("\n\n");
+    const finalText = "The run is ready.";
+    expect(dispatcher.sendBlockReply(payload)).toBe(true);
+    expect(dispatcher.sendFinalReply({ text: finalText })).toBe(true);
+    dispatcher.markComplete();
+    await dispatcher.waitForIdle();
+    expect(deliveries.map((entry) => entry.kind)).toEqual(["block", "final"]);
+    expect(sendCardFeishuMock).not.toHaveBeenCalled();
+    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+    expect(sendMediaFeishuMock).toHaveBeenCalledOnce();
+    const finalStream = stream(streamingInstances.length - 1);
+    expect(finalStream.closeWithResult).toHaveBeenCalledWith(finalText, { note: "Agent: agent" });
+    expect(finalStream.discard).not.toHaveBeenCalled();
+    const postTexts = sendMessageFeishuMock.mock.calls.map(
+      ([params]) => requireRecord(params, "post send").text,
+    );
+    expect(postTexts).toEqual([fallbackText]);
+    const firstDelivery = deliveries[0]?.delivery;
+    const settled = (await firstDelivery?.finalization) ?? firstDelivery;
+    expect(settled).toMatchObject({ visibleReplySent: true, content: fallbackText });
+    expect(settled?.messageIds).toContain("om_voice");
+    expect(settled?.messageIds ?? []).not.toContain("om_stream");
+  });
+
+  type RecordedFeishuDelivery = {
+    kind: "tool" | "block" | "final";
+    delivery: Awaited<ReturnType<TypingDispatcherOptions["deliver"]>>;
+  };
+
+  function createRecordedFeishuDispatcher(onDelivered?: (kind: string) => void) {
+    const { result, options } = createDispatcherHarness();
+    const deliveries: RecordedFeishuDelivery[] = [];
+    const entered = vi.fn();
+    const dispatcher = createReplyDispatcher({
+      ...options,
+      deliver: async (payload, info) => {
+        entered(info.kind);
+        const delivery = await options.deliver(payload, info);
+        if (delivery?.finalization) {
+          void delivery.finalization.catch(() => undefined);
+        }
+        deliveries.push({ kind: info.kind, delivery });
+        onDelivered?.(info.kind);
+        return delivery;
       },
     });
+    return { result, options, dispatcher, deliveries, entered };
+  }
 
-    const { result, options } = createDispatcherHarness();
-    expect(result.replyOptions).toHaveProperty("disableBlockStreaming", false);
+  it.each([
+    {
+      error: false,
+      text: "The earlier answer paragraph.",
+      controlsText: "Choose the next action.",
+      kinds: ["block", "tool"],
+    },
+    {
+      error: true,
+      text: "The file is ready.",
+      controlsText: "⚠️ Exec failed",
+      kinds: ["final", "final"],
+    },
+  ])(
+    "preserves committed text before controls with error=$error",
+    async ({ error, text, controlsText, kinds }) => {
+      if (error) {
+        getFeishuRuntimeMock().channel.text.resolveTextChunkLimit.mockReturnValue(40);
+      } else {
+        useStreamingBlockAccount();
+      }
+      const { dispatcher, deliveries } = createRecordedFeishuDispatcher();
+      expect(
+        error ? dispatcher.sendFinalReply({ text }) : dispatcher.sendBlockReply({ text }),
+      ).toBe(true);
+      const controls = {
+        text: controlsText,
+        presentation: approvalPresentation,
+        ...(error ? { isError: true } : {}),
+      };
+      expect(
+        error ? dispatcher.sendFinalReply(controls) : dispatcher.sendToolResult(controls),
+      ).toBe(true);
+      dispatcher.markComplete();
+      await dispatcher.waitForIdle();
+      expect(deliveries.map((entry) => entry.kind)).toEqual(kinds);
+      await expect(deliveries[0]?.delivery?.finalization).resolves.toMatchObject(
+        accepted(text, ["om_stream"]),
+      );
+      expect(deliveries[1]?.delivery).toMatchObject(
+        accepted(`${controlsText}\n\n${approvalPresentationText}`, ["om_card"]),
+      );
+      expect(stream(0).discard).not.toHaveBeenCalled();
+      expectClosed(text);
+      expect(sendCardFeishuMock).toHaveBeenCalledOnce();
+      expect(JSON.stringify(presentationCardBodies()[0])).not.toContain(text);
+      expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+    },
+  );
 
-    await options.deliver({ text: "plain block" }, { kind: "block" });
-    await options.onIdle?.();
+  it.each([false, true])(
+    "retains accepted block media when preview cleanup fails=%s",
+    async (cleanupFails) => {
+      const text = "```text\nobsolete streaming paragraph\n```";
+      sendMediaFeishuMock.mockResolvedValue({ messageId: "om-block-media" });
+      const { result, dispatcher, deliveries } = createRecordedFeishuDispatcher((kind) => {
+        if (cleanupFails && kind === "block") {
+          const instance = stream(0);
+          instance.discard.mockImplementationOnce(async () => {
+            instance.active = false;
+            throw streamingFailure(new Error("preview clear rejected"), {
+              visibleReplySent: true,
+              content: text,
+              messageId: "om-original-preview",
+            });
+          });
+        }
+      });
+      const controls = { text: "Choose the next action.", presentation: approvalPresentation };
+      expect(dispatcher.sendBlockReply({ text, mediaUrl: imageUrl })).toBe(true);
+      expect(dispatcher.sendFinalReply(controls)).toBe(true);
+      dispatcher.markComplete();
+      await dispatcher.waitForIdle();
 
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("plain block", {
-      note: "Agent: agent",
-    });
+      expect(deliveries.map((entry) => entry.kind)).toEqual(
+        cleanupFails ? ["block"] : ["block", "final"],
+      );
+      const settlement = deliveries[0]?.delivery?.finalization;
+      if (cleanupFails) {
+        await expect(settlement).rejects.toMatchObject(
+          partialDelivery(text, ["om-original-preview", "om-block-media"]),
+        );
+        await expect(result.ensureNoVisibleReplyFallback("failed-cleanup")).resolves.toBe(false);
+        expect(sendCardFeishuMock).not.toHaveBeenCalled();
+      } else {
+        await expect(settlement).resolves.toMatchObject(accepted("", ["om-block-media"]));
+        expect(deliveries[1]?.delivery).toMatchObject({
+          visibleReplySent: true,
+          messageIds: ["om_card"],
+        });
+        expect(sendCardFeishuMock).toHaveBeenCalledOnce();
+      }
+      expect(stream(0).discard).toHaveBeenCalledOnce();
+      expect(sendMediaFeishuMock).toHaveBeenCalledOnce();
+      expectNoStaticReply();
+    },
+  );
+
+  it.each(["controls", "media"] as const)(
+    "retains an idle-owned receipt when a later %s delivery overlaps close",
+    async (kind) => {
+      const isMedia = kind === "media";
+      const text = "```text\naccepted block\n```";
+      const close = gate<StreamingCloseResult>();
+      const next = gate<{ messageId: string }>();
+      const nextReceipt = { messageId: isMedia ? "om-late-media" : "om-later-controls" };
+      const closed = visibleClose(text, "om-idle-closed");
+      if (isMedia) {
+        sendMediaFeishuMock.mockImplementation(next.wait);
+      } else {
+        sendCardFeishuMock.mockImplementationOnce(next.wait);
+      }
+      const { dispatcher, options, deliveries, entered } = createRecordedFeishuDispatcher(
+        (deliveredKind) => {
+          if (deliveredKind === "block") {
+            const instance = stream(0);
+            instance.closeWithResult.mockImplementationOnce(() => {
+              instance.active = false;
+              return close.wait();
+            });
+          }
+        },
+      );
+      try {
+        expect(dispatcher.sendBlockReply({ text })).toBe(true);
+        await close.started;
+        expect(stream(0).closeWithResult).toHaveBeenCalledOnce();
+        expect(
+          dispatcher.sendFinalReply(
+            isMedia
+              ? { text, mediaUrl: "https://example.com/late.png" }
+              : { text: "Choose the next action.", presentation: approvalPresentation },
+          ),
+        ).toBe(true);
+        await next.started;
+        if (isMedia) {
+          expect(sendMediaFeishuMock).toHaveBeenCalledOnce();
+          close.resolve(closed);
+          const block = deliveries.find((entry) => entry.kind === "block")?.delivery;
+          expect(block?.finalization).toBeDefined();
+          await block?.finalization;
+          expect(deliveries.filter((entry) => entry.kind === "final")).toHaveLength(0);
+          next.resolve(nextReceipt);
+        } else {
+          expect(entered).toHaveBeenCalledWith("final");
+          next.resolve(nextReceipt);
+          close.resolve(closed);
+        }
+        dispatcher.markComplete();
+        await dispatcher.waitForIdle();
+        const block = deliveries.find((entry) => entry.kind === "block")?.delivery;
+        const final = deliveries.find((entry) => entry.kind === "final")?.delivery;
+        if (isMedia) {
+          expect(final?.finalization).toBeDefined();
+          await expect(final?.finalization).resolves.toMatchObject(
+            accepted(text, ["om-idle-closed", "om-late-media"]),
+          );
+          expect(sendMediaFeishuMock).toHaveBeenCalledOnce();
+          expect(sendCardFeishuMock).not.toHaveBeenCalled();
+        } else {
+          expect(block?.finalization).toBeDefined();
+          await expect(block?.finalization).resolves.toMatchObject(
+            accepted(text, ["om-idle-closed"]),
+          );
+          expect(final).toMatchObject({
+            visibleReplySent: true,
+            messageIds: ["om-later-controls"],
+          });
+          expect(sendCardFeishuMock).toHaveBeenCalledOnce();
+        }
+        expect(stream(0).discard).not.toHaveBeenCalled();
+        expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+      } finally {
+        if (isMedia) {
+          close.resolve(closed);
+        }
+        next.resolve(nextReceipt);
+        close.resolve(closed);
+        dispatcher.markComplete();
+        await options.onIdle?.();
+        await dispatcher.waitForIdle();
+      }
+    },
+  );
+
+  it("suppresses internal block payload delivery", async () => {
+    const { options } = createDispatcherHarness();
+    await options.block({ text: "internal reasoning chunk" });
+    expect(streamingInstances).toHaveLength(0);
+    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+    expect(sendMediaFeishuMock).not.toHaveBeenCalled();
   });
 
   it("sends complete chunked blocks to the DM target", async () => {
     useNonStreamingBlockAccount();
     const runtime = getFeishuRuntimeMock();
     runtime.channel.text.resolveTextChunkLimit.mockReturnValue(10);
-    runtime.channel.text.chunkTextWithMode.mockImplementation((text: string) =>
+    runtime.channel.text.chunkMarkdownTextWithMode.mockImplementation((text: string) =>
       text === "First paragraph." ? ["First ", "paragraph."] : [text],
     );
     const mentions = [{ openId: "ou_target", name: "Target User", key: "@_user_1" }];
     const { options } = createDispatcherHarness({
       chatId: "oc_p2p_chat",
       sendTarget: "user:ou_sender",
+      replyToMessageId: "om_direct",
+      skipReplyToInMessages: true,
       mentionTargets: mentions,
     });
-
-    await options.deliver({ text: "First paragraph." }, { kind: "block" });
-    await options.deliver(
-      { text: "Second paragraph.", mediaUrl: "https://example.com/block.png" },
-      { kind: "block" },
-    );
+    await options.block({ text: "First paragraph." });
+    await options.block({ text: "Second paragraph.", mediaUrl: "https://example.com/block.png" });
     await options.onIdle?.();
-
     expect(sendMessageFeishuMock).toHaveBeenCalledTimes(3);
-    expectMockArgFields(sendMessageFeishuMock, "first block chunk", {
-      to: "user:ou_sender",
-      text: "First ",
-      mentions,
-    });
-    expectMockArgFields(sendMessageFeishuMock, "second block chunk", { text: "paragraph." }, 1);
-    expectMockArgFields(sendMessageFeishuMock, "second block", { text: "Second paragraph." }, 2);
+    expectSend(sendMessageFeishuMock, { to: "user:ou_sender", text: "First ", mentions });
+    expectSend(sendMessageFeishuMock, { text: "paragraph." }, 1);
+    expectSend(sendMessageFeishuMock, { text: "Second paragraph." }, 2);
     expect(sendMessageFeishuMock.mock.calls[1]?.[0]).not.toHaveProperty("mentions");
     expect(sendMessageFeishuMock.mock.calls[2]?.[0]).not.toHaveProperty("mentions");
-    expectMockArgFields(sendMediaFeishuMock, "block media", {
+    expectSend(sendMediaFeishuMock, {
       to: "user:ou_sender",
       mediaUrl: "https://example.com/block.png",
     });
@@ -720,989 +979,637 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
     expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
   });
 
-  it("delivers a final message when it differs from independently sent blocks", async () => {
-    useNonStreamingBlockAccount();
-    const { options } = createDispatcherHarness();
-
-    await options.deliver({ text: "partial block" }, { kind: "block" });
-    await options.deliver({ text: "final answer" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(2);
-    expectMockArgFields(sendMessageFeishuMock, "block message", { text: "partial block" });
-    expectMockArgFields(sendMessageFeishuMock, "final message", { text: "final answer" }, 1);
-  });
-
-  it("does not prepend automatic mentions to streaming card closes", async () => {
-    const overrides = {
-      runtime: createRuntimeLogger(),
-      mentionTargets: [{ openId: "ou-target", name: "Target User", key: "@_user_1" }],
-    } as Partial<ReplyDispatcherArgs>;
-    const { options } = createDispatcherHarness(overrides);
-    await options.deliver({ text: "```md\nanswer\n```" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("```md\nanswer\n```", {
-      note: "Agent: agent",
-    });
-  });
-
-  it("keeps core block streaming disabled when Feishu blockStreaming is explicitly false", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "auto",
-        streaming: true,
-        blockStreaming: false,
-      },
-    });
-
-    const result = createFeishuReplyDispatcher({
-      cfg: {} as never,
+  it.each([
+    {
       agentId: "agent",
-      runtime: {} as never,
-      chatId: "oc_chat",
-      sendTarget: "oc_chat",
-    });
-
-    expect(result.replyOptions).toHaveProperty("disableBlockStreaming", true);
-  });
-
-  it("uses streaming session for auto mode markdown payloads", async () => {
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      rootId: "om_root_topic",
-    });
-    await options.deliver({ text: "```ts\nconst x = 1\n```" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].start).toHaveBeenCalledTimes(1);
-    expectStreamingStartOptions(0, {
-      replyToMessageId: undefined,
-      replyInThread: undefined,
-      rootId: "om_root_topic",
-      header: { title: "agent", template: "blue" },
-      note: "Agent: agent",
-    });
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("strips prose from identity emoji in streaming and static card headers", async () => {
-    const identity = {
-      name: "Agent",
-      emoji: "根据心情/语气自由切换 😊🇺🇸👍🏽👨‍👩‍👧‍👦",
-      theme: "green" as const,
-    };
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      identity,
-    });
-    await options.deliver({ text: "```ts\nconst x = 1\n```" }, { kind: "final" });
-
-    expectStreamingStartOptions(0, {
+      identity: { name: "Agent", emoji: "根据心情/语气自由切换 😊🇺🇸👍🏽👨‍👩‍👧‍👦", theme: "green" as const },
       header: { title: "😊🇺🇸👍🏽👨‍👩‍👧‍👦 Agent", template: "green" },
-    });
+    },
+    { agentId: "main", identity: undefined, header: undefined },
+  ])(
+    "renders streaming and static identity headers for $agentId",
+    async ({ agentId, identity, header }) => {
+      resolveFeishuAccountMock.mockReturnValue(createReplyAccount("card", "partial", "feishu"));
+      const { options } = createDispatcherHarness({ agentId, identity });
+      await options.final({ text: "```ts\nconst x = 1\n```" });
+      await options.onIdle?.();
+      expectStreamingStartOptions(0, { header });
+      resolveFeishuAccountMock.mockReturnValue(createReplyAccount("card", "off", "feishu"));
+      const { options: staticOptions } = createDispatcherHarness({ agentId, identity });
+      await staticOptions.final({ text: "| a | b |\n| - | - |" });
+      expectSend(
+        sendStructuredCardFeishuMock,
+        { header },
+        sendStructuredCardFeishuMock.mock.calls.length - 1,
+      );
+    },
+  );
 
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: false,
-      },
-    });
-    const { options: staticOptions } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      identity,
-    });
-    await staticOptions.deliver({ text: "| a | b |\n| - | - |" }, { kind: "final" });
+  it.each(["⚠️ Exec failed", "The file is ready.\n\n⚠️ Exec failed"])(
+    "retains the answer exactly once before error final %s",
+    async (text) => {
+      const { options } = createDispatcherHarness();
+      await options.final({ text: "The file is ready." });
+      await options.final({ text, isError: true });
+      await options.onIdle?.();
+      expect(streamingInstances).toHaveLength(1);
+      expect(stream(0).closeWithResult).toHaveBeenCalledTimes(1);
+      expectClosed("The file is ready.\n\n⚠️ Exec failed");
+      expectNoStaticReply();
+    },
+  );
 
-    expectLastMockArgFields(sendStructuredCardFeishuMock, "structured card params", {
-      header: { title: "😊🇺🇸👍🏽👨‍👩‍👧‍👦 Agent", template: "green" },
-    });
-  });
+  it.each(["auto", "card"] as const)(
+    "settles an empty %s reply without static content",
+    async (mode) => {
+      resolveFeishuAccountMock.mockReturnValue(createReplyAccount(mode, "partial", "feishu"));
+      const { result, options } = createDispatcherHarness();
+      await options.onReplyStart?.();
+      if (mode === "auto") {
+        result.replyOptions.onAssistantMessageStart?.();
+      }
+      await options.onIdle?.();
+      expectNoStaticReply();
+      expect(streamingInstances).toHaveLength(mode === "card" ? 1 : 0);
+      if (mode === "card") {
+        expectClosed("");
+        await expect(result.ensureNoVisibleReplyFallback("zero-final-count")).resolves.toBe(true);
+        expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
 
-  it("closes streaming with block text when final reply is missing", async () => {
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.deliver({ text: "```md\npartial answer\n```" }, { kind: "block" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].start).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("```md\npartial answer\n```", {
-      note: "Agent: agent",
-    });
-  });
-
-  it("coalesces cumulative final payloads into one streaming card until idle", async () => {
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.deliver({ text: "```md\n完整回复第一段\n```" }, { kind: "final" });
-    await options.deliver({ text: "```md\n完整回复第一段 + 第二段\n```" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith(
-      "```md\n完整回复第一段 + 第二段\n```",
-      {
-        note: "Agent: agent",
-      },
-    );
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("appends an independent error final without replacing the assistant answer", async () => {
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.deliver({ text: "The file is ready." }, { kind: "final" });
-    await options.deliver({ text: "⚠️ Exec failed", isError: true }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith(
-      "The file is ready.\n\n⚠️ Exec failed",
-      { note: "Agent: agent" },
-    );
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("does not duplicate the answer from a cumulative error final", async () => {
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.deliver({ text: "The file is ready." }, { kind: "final" });
-    await options.deliver(
-      { text: "The file is ready.\n\n⚠️ Exec failed", isError: true },
-      { kind: "final" },
-    );
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith(
-      "The file is ready.\n\n⚠️ Exec failed",
-      { note: "Agent: agent" },
-    );
-  });
-
-  it("replaces a partial preview when the first final is an error", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    result.replyOptions.onPartialReply?.({ text: "Working on it..." });
-    await options.deliver({ text: "⚠️ Exec failed", isError: true }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("⚠️ Exec failed", {
-      note: "Agent: agent",
-    });
-  });
-
-  it("falls back to chunked text when an appended error exceeds the streaming limit", async () => {
-    const runtime = getFeishuRuntimeMock();
-    runtime.channel.text.resolveTextChunkLimit.mockReturnValue(20);
-
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.deliver({ text: "123456789012345678" }, { kind: "final" });
-    await options.deliver({ text: "⚠️ Exec failed", isError: true }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].discard).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).not.toHaveBeenCalled();
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expectLastMockArgFields(sendMessageFeishuMock, "message send params", {
-      text: "123456789012345678\n\n⚠️ Exec failed",
-    });
-  });
-
-  it("skips exact duplicate final text after streaming close", async () => {
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.deliver({ text: "```md\n同一条回复\n```" }, { kind: "final" });
-    await options.onIdle?.();
-    await options.deliver({ text: "```md\n同一条回复\n```" }, { kind: "final" });
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("```md\n同一条回复\n```", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("skips final text already closed by idle streaming", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
+  it.each([
+    ["delta blocks", ["hello"], ["lo world"], "hellolo world"],
+    ["covered tail", ["First.\n\nLast."], ["First.", "\n\nLast."], "First.\n\nLast."],
+    ["sentence gap", ["First. Last."], ["First.", "Last."], "First. Last."],
+    ["repeated blocks", ["ha ha"], ["ha", " ha", "ha"], "ha haha"],
+    ["block-only repeats", [], ["ha", "ha"], "haha"],
+    [
+      "corrected snapshots",
+      ["Old draft answer.", "Corrected answer.", "Old draft"],
+      [],
+      "Old draft",
+    ],
+    ["private reasoning", ["<thinking>private</thinking>\nvisible answer"], [], "visible answer"],
+  ] as const)("streams %s", async (_name, partials, blocks, expected) => {
+    useStreamingBlockAccount();
+    const { result, options } = createDispatcherHarness();
     await options.onReplyStart?.();
-    result.replyOptions.onPartialReply?.({ text: "```md\nidle streamed reply\n```" });
+    for (const text of partials) {
+      result.replyOptions.onPartialReply?.({ text });
+    }
+    for (const text of blocks) {
+      await options.block({ text });
+    }
     await options.onIdle?.();
-    await options.deliver({ text: "```md\nidle streamed reply\n```" }, { kind: "final" });
-
     expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("```md\nidle streamed reply\n```", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+    expect(stream(0).closeWithResult).toHaveBeenCalledTimes(1);
+    expectClosed(expected);
   });
 
-  it("waits for deliverable text before starting a card after assistant message start", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
+  it("keeps an over-limit block in its active streaming card", async () => {
+    useStreamingBlockAccount();
+    const text = makeTableText(6);
+    const { result, options } = createDispatcherHarness();
     await options.onReplyStart?.();
-    result.replyOptions.onAssistantMessageStart?.();
-    await options.deliver({ text: "plain final answer" }, { kind: "final" });
+    result.replyOptions.onPartialReply?.({ text });
+    const delivery = await options.block({ text });
     await options.onIdle?.();
-
+    const finalized = await delivery?.finalization;
     expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].start).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("plain final answer", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+    expect(stream(0).start).toHaveBeenCalledTimes(1);
+    expect(stream(0).closeWithResult).toHaveBeenCalledOnce();
+    expectClosed(text);
+    expectNoStaticReply();
+    expect(finalized).toMatchObject(accepted(text, ["om_stream"]));
   });
 
-  it("does not create an empty card when assistant message start has no deliverable final", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    await options.onReplyStart?.();
-    result.replyOptions.onAssistantMessageStart?.();
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(0);
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("starts a streaming card from partial snapshots in auto mode", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    result.replyOptions.onPartialReply?.({ text: "plain" });
-    result.replyOptions.onPartialReply?.({ text: "plain streamed answer" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("plain streamed answer", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("skips distinct late final text after streaming card close", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    await options.deliver({ text: "First complete answer" }, { kind: "final" });
-    await options.onIdle?.();
-    await options.deliver(
-      { text: "Late tool-result final", mediaUrl: "https://example.com/a.png" },
-      { kind: "final" },
-    );
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("First complete answer", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/a.png",
-    });
-  });
-
-  it("skips oversized late final text after streaming card close", async () => {
-    const runtime = getFeishuRuntimeMock();
-    runtime.channel.text.resolveTextChunkLimit.mockReturnValue(10);
-    runtime.channel.text.chunkTextWithMode.mockReturnValue(["oversized ", "late final"]);
-
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    await options.deliver({ text: "First" }, { kind: "final" });
-    await options.onIdle?.();
-    await options.deliver(
-      { text: "oversized late final", mediaUrl: "https://example.com/a.png" },
-      { kind: "final" },
-    );
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/a.png",
-    });
-  });
-
-  it("suppresses duplicate final text while still sending media", async () => {
-    const options = setupNonStreamingAutoDispatcher();
-    await options.deliver({ text: "plain final" }, { kind: "final" });
-    await options.deliver(
-      { text: "plain final", mediaUrl: "https://example.com/a.png" },
-      { kind: "final" },
-    );
-
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expectLastMockArgFields(sendMessageFeishuMock, "message send params", {
-      text: "plain final",
-    });
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/a.png",
-    });
-  });
-
-  it("keeps distinct non-streaming final payloads", async () => {
-    const options = setupNonStreamingAutoDispatcher();
-    await options.deliver({ text: "notice header" }, { kind: "final" });
-    await options.deliver({ text: "actual answer body" }, { kind: "final" });
-
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(2);
-    expectMockArgFields(sendMessageFeishuMock, "first message send params", {
-      text: "notice header",
-    });
-    expectMockArgFields(
-      sendMessageFeishuMock,
-      "second message send params",
-      {
-        text: "actual answer body",
-      },
-      1,
-    );
-  });
-
-  it("treats block updates as delta chunks", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.onReplyStart?.();
-    result.replyOptions.onPartialReply?.({ text: "hello" });
-    await options.deliver({ text: "lo world" }, { kind: "block" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("hellolo world", {
-      note: "Agent: agent",
-    });
-  });
-
-  it("skips block payloads that exactly repeat the latest partial snapshot", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.onReplyStart?.();
-    result.replyOptions.onPartialReply?.({ text: "```md\npartial\n```" });
-    await options.deliver({ text: "```md\npartial\n```" }, { kind: "block" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("```md\npartial\n```", {
-      note: "Agent: agent",
-    });
-  });
-
-  it("preserves previous generation blocks when partial snapshots reset after tools", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.onReplyStart?.();
-    result.replyOptions.onPartialReply?.({
-      text: "Preparing the lookup plan with enough text to count as one block.",
-    });
-    result.replyOptions.onPartialReply?.({ text: "Found" });
-    result.replyOptions.onPartialReply?.({ text: "Found the answer." });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith(
-      "Preparing the lookup plan with enough text to count as one block.Found the answer.",
-      {
-        note: "Agent: agent",
-      },
-    );
-  });
-
-  it("strips reasoning tags from streamed partial snapshots", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.onReplyStart?.();
-    result.replyOptions.onPartialReply?.({
-      text: "<thinking>private chain of thought</thinking>\nvisible answer",
-    });
-    await options.onIdle?.();
-
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("visible answer", {
-      note: "Agent: agent",
-    });
-  });
-
-  it("sends media-only payloads as attachments", async () => {
-    const { options } = createDispatcherHarness();
-    await options.deliver({ mediaUrl: "https://example.com/a.png" }, { kind: "final" });
-
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      to: "oc_chat",
-      mediaUrl: "https://example.com/a.png",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendMarkdownCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("passes audioAsVoice to media attachments", async () => {
-    const { options } = createDispatcherHarness();
-    await options.deliver(
-      { mediaUrl: "https://example.com/reply.mp3", audioAsVoice: true },
-      { kind: "final" },
-    );
-
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/reply.mp3",
-      audioAsVoice: true,
-    });
-  });
-
-  it("suppresses duplicate text when final replies send voice media", async () => {
-    const { options } = createDispatcherHarness();
-    await options.deliver(
-      {
-        text: "spoken reply",
-        mediaUrl: "https://example.com/reply.mp3",
+  it.each([false, true])(
+    "keeps TTS caption visibility when already delivered=%s",
+    async (visible) => {
+      if (visible) {
+        useStreamingBlockAccount();
+      } else {
+        useNonStreamingAutoAccount();
+      }
+      const { options } = createDispatcherHarness();
+      if (visible) {
+        await options.block({ text: "Readable answer" });
+      }
+      await options.final({
+        ...(visible ? {} : { text: "Readable answer" }),
+        mediaUrl: "https://example.com/reply.ogg",
         audioAsVoice: true,
-      },
-      { kind: "final" },
-    );
-
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/reply.mp3",
-      audioAsVoice: true,
-    });
-  });
+        ttsSupplement: {
+          spokenText: "Readable answer",
+          ...(visible ? { visibleTextAlreadyDelivered: true } : {}),
+        },
+      });
+      await options.onIdle?.();
+      expectSend(sendMediaFeishuMock, {
+        mediaUrl: "https://example.com/reply.ogg",
+        audioAsVoice: true,
+      });
+      expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
+      if (visible) {
+        expect(streamingInstances).toHaveLength(1);
+        expect(stream(0).discard).not.toHaveBeenCalled();
+        expectClosed("Readable answer");
+        expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+      } else {
+        expectSend(sendMessageFeishuMock, { text: "Readable answer" });
+        expect(sendMessageFeishuMock.mock.invocationCallOrder[0]).toBeLessThan(
+          sendMediaFeishuMock.mock.invocationCallOrder[0] ?? 0,
+        );
+      }
+    },
+  );
 
   it("discards partial streaming text when final replies send voice media", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
+    const { result, options } = createDispatcherHarness();
     result.replyOptions.onPartialReply?.({ text: "spoken reply" });
-    await options.deliver(
-      {
-        text: "spoken reply",
-        mediaUrl: "https://example.com/reply.mp3",
-        audioAsVoice: true,
-      },
-      { kind: "final" },
-    );
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].discard).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).not.toHaveBeenCalled();
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/reply.mp3",
-      audioAsVoice: true,
-    });
-  });
-
-  it("keeps partial streaming text when final replies send regular media only", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    result.replyOptions.onPartialReply?.({ text: "caption from stream" });
-    await options.deliver(
-      {
-        mediaUrl: "https://example.com/image.png",
-      },
-      { kind: "final" },
-    );
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].discard).not.toHaveBeenCalled();
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("caption from stream", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/image.png",
-    });
-  });
-
-  it("sends skipped voice text when final voice media degrades to a file attachment", async () => {
-    sendMediaFeishuMock.mockResolvedValueOnce({
-      messageId: "file_msg",
-      voiceIntentDegradedToFile: true,
-    });
-
-    const { options } = createDispatcherHarness();
-    await options.deliver(
-      {
-        text: "spoken reply",
-        mediaUrl: "https://example.com/reply.mp3",
-        audioAsVoice: true,
-      },
-      { kind: "final" },
-    );
-
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/reply.mp3",
-      audioAsVoice: true,
-    });
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
+    await options.final({
       text: "spoken reply",
+      mediaUrl: "https://example.com/reply.mp3",
+      audioAsVoice: true,
     });
-  });
-
-  it("suppresses duplicate text for native voice media without audioAsVoice", async () => {
-    const { options } = createDispatcherHarness();
-    await options.deliver(
-      {
-        text: "spoken reply",
-        mediaUrl: "https://example.com/reply.opus?download=1",
-      },
-      { kind: "final" },
-    );
-
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+    await options.onIdle?.();
+    expect(streamingInstances).toHaveLength(1);
+    expect(stream(0).discard).toHaveBeenCalledTimes(1);
+    expect(stream(0).closeWithResult).not.toHaveBeenCalled();
+    expectNoStaticReply();
     expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/reply.opus?download=1",
+    expectSend(sendMediaFeishuMock, {
+      mediaUrl: "https://example.com/reply.mp3",
+      audioAsVoice: true,
     });
   });
 
-  it("preserves captions for regular audio attachments", async () => {
+  it("preserves the no-provider-dispatch marker for media preparation failures", async () => {
     useNonStreamingAutoAccount();
-    const { options } = createDispatcherHarness();
-    await options.deliver(
-      {
-        text: "caption text",
-        mediaUrl: "https://example.com/song.mp3",
-      },
-      { kind: "final" },
+    const marker = Object.assign(
+      new Error("media load failed", { cause: new Error("blocked local load") }),
+      { code: "OPENCLAW_PLATFORM_MESSAGE_NOT_DISPATCHED", retryable: true },
     );
-
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
-      text: "caption text",
-    });
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/song.mp3",
-    });
+    sendMediaFeishuMock.mockRejectedValueOnce(marker);
+    const { options } = createDispatcherHarness();
+    const error = await options
+      .final({ mediaUrl: "https://files.example.test/image.png" })
+      .catch((caught: unknown) => caught);
+    expect(error).toBe(marker);
   });
 
-  it("keeps skipped voice text in the upload failure fallback", async () => {
-    sendMediaFeishuMock.mockRejectedValueOnce(new Error("media failed"));
-
-    const { options } = createDispatcherHarness();
-    await options.deliver(
-      {
-        text: "spoken reply",
+  it("never sends media fallback text after an accepted attachment loses its receipt", async () => {
+    useNonStreamingAutoAccount();
+    const acceptedError = createChannelPartialDeliveryError(
+      new Error("Feishu image send failed: no message_id returned"),
+      { messageIds: [], visibleReplySent: true },
+    );
+    sendMediaFeishuMock.mockRejectedValueOnce(acceptedError);
+    const { result, options } = createDispatcherHarness();
+    const error = await options
+      .final({
+        text: "caption that must not be duplicated",
         mediaUrl: "https://example.com/reply.mp3",
         audioAsVoice: true,
-      },
-      { kind: "final" },
-    );
-
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
-      text: "spoken reply\n\n📎 https://example.com/reply.mp3",
-    });
+      })
+      .catch((caught: unknown) => caught);
+    expect(isChannelPartialDeliveryError(error)).toBe(true);
+    expect(sendMediaFeishuMock).toHaveBeenCalledOnce();
+    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+    await expect(result.ensureNoVisibleReplyFallback("accepted-no-id")).resolves.toBe(false);
+    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
   });
 
-  it("falls back to legacy mediaUrl when mediaUrls is an empty array", async () => {
+  it("retains accepted chunk content when a later receipt is lost", async () => {
     useNonStreamingAutoAccount();
+    const runtime = getFeishuRuntimeMock();
+    runtime.channel.text.resolveTextChunkLimit.mockReturnValue(6);
+    runtime.channel.text.chunkMarkdownTextWithMode.mockReturnValue(["first", "second", "third"]);
+    sendMessageFeishuMock.mockResolvedValueOnce({ messageId: "om-first" });
+    sendMessageFeishuMock.mockRejectedValueOnce(
+      createChannelPartialDeliveryError(new Error("Feishu reply failed: no message_id returned"), {
+        messageIds: [],
+        visibleReplySent: true,
+      }),
+    );
     const { options } = createDispatcherHarness();
-    await options.deliver(
-      { text: "caption", mediaUrl: "https://example.com/a.png", mediaUrls: [] },
-      { kind: "final" },
-    );
+    const text = "firstsecondthird";
+    const error = await options.final({ text }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject(partialDelivery("firstsecond", ["om-first"]));
+    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(2);
+  });
 
+  it.each(["media failure", "idle"])(
+    "retains an accepted fallback prefix after %s",
+    async (trigger) => {
+      getFeishuRuntimeMock().channel.text.chunkMarkdownTextWithMode.mockReturnValue([
+        "first",
+        "second",
+      ]);
+      const media = gate<{ messageId: string }>();
+      if (trigger === "media failure") {
+        sendMediaFeishuMock.mockImplementationOnce(media.wait);
+      }
+      sendStructuredCardFeishuMock
+        .mockResolvedValueOnce({ messageId: "om-first-static" })
+        .mockRejectedValueOnce(new Error("second fallback failed"));
+      const { options } = createDispatcherHarness();
+      const delivery = options.final({
+        text: "firstsecond",
+        ...(trigger === "media failure" ? { mediaUrl: imageUrl } : {}),
+      });
+      if (trigger === "media failure") {
+        const error = delivery.catch((caught: unknown) => caught);
+        await media.started;
+        expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
+        stream(0).closeWithResult.mockResolvedValueOnce({
+          visibleReplySent: false,
+        });
+        media.reject(new Error("media failed"));
+        await expect(error).resolves.toMatchObject(partialDelivery("first", ["om-first-static"]));
+      } else {
+        const delivered = await delivery;
+        stream(0).closeWithResult.mockResolvedValueOnce({
+          visibleReplySent: false,
+        });
+        await options.onIdle?.();
+        await expect(delivered?.finalization).rejects.toMatchObject(
+          partialDelivery("first", ["om-first-static"]),
+        );
+      }
+      expect(sendStructuredCardFeishuMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("does not retry degraded-voice fallback as a failed media send", async () => {
+    useNonStreamingAutoAccount();
+    sendMediaFeishuMock.mockResolvedValueOnce({
+      messageId: "om-media",
+      voiceIntentDegradedToFile: true,
+      receipt: {
+        primaryPlatformMessageId: "om-media",
+        platformMessageIds: ["om-media"],
+        parts: [],
+        sentAt: 1,
+      },
+    });
+    sendMessageFeishuMock.mockRejectedValueOnce(new Error("fallback text failed"));
+    const { options } = createDispatcherHarness();
+    const error = await options
+      .final({ text: "voice caption", mediaUrl: "voice.mp3", audioAsVoice: true })
+      .catch((caught: unknown) => caught);
+    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
     expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/a.png",
+    expect(error).toMatchObject({
+      code: "CHANNEL_PARTIAL_DELIVERY",
+      deliveryResult: { messageIds: ["om-media"], visibleReplySent: true },
     });
   });
 
-  it("sends attachments after streaming final markdown replies", async () => {
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.deliver(
-      { text: "```ts\nconst x = 1\n```", mediaUrls: ["https://example.com/a.png"] },
-      { kind: "final" },
+  it("allows recovery after a final rewrite leaves only an earlier preview visible", async () => {
+    const { result, options } = createDispatcherHarness();
+    result.replyOptions.onPartialReply?.({ text: "accepted preview" });
+    const rejectedDelivery = await options.final({ text: "final answer" });
+    stream(0).closeWithResult.mockRejectedValueOnce(
+      streamingFailure(new Error("final update failed"), {
+        visibleReplySent: true,
+        content: "accepted preview",
+        messageId: "om-preview",
+      }),
     );
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].start).toHaveBeenCalledTimes(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      mediaUrl: "https://example.com/a.png",
+    await expect(options.onIdle?.()).rejects.toThrow("final update failed");
+    await expect(rejectedDelivery?.finalization).rejects.toMatchObject({
+      deliveryResult: accepted("accepted preview", ["om-preview"]),
     });
+    const recoveryDelivery = await options.final({ text: "final answer" });
+    await expect(recoveryDelivery?.finalization).resolves.toMatchObject({
+      content: "final answer",
+      visibleReplySent: true,
+    });
+    expect(streamingInstances).toHaveLength(2);
+    expectClosed("final answer", 1);
   });
 
-  it("passes replyInThread to sendMessageFeishu for plain text", async () => {
-    useNonStreamingAutoAccount();
-    const { options } = createDispatcherHarness({
-      replyToMessageId: "om_msg",
-      replyInThread: true,
-    });
-    await options.deliver({ text: "plain text" }, { kind: "final" });
-
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
-      replyToMessageId: "om_msg",
-      replyInThread: true,
-    });
-  });
-
-  it("allows top-level fallback for normal group quoted replies", async () => {
-    useNonStreamingAutoAccount();
-    const { options } = createDispatcherHarness({
-      replyToMessageId: "om_quote_reply",
-      replyInThread: true,
-      threadReply: true,
-      rootId: "om_original_msg",
-    });
-    await options.deliver({ text: "plain text" }, { kind: "final" });
-
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
-      replyToMessageId: "om_quote_reply",
-      replyInThread: true,
-      allowTopLevelReplyFallback: true,
-    });
-  });
-
-  it("keeps native topic replies opted out of top-level fallback", async () => {
-    useNonStreamingAutoAccount();
-    const { options } = createDispatcherHarness({
-      replyToMessageId: "om_topic_root",
-      replyInThread: true,
-      threadReply: true,
-      rootId: "om_topic_root",
-    });
-    await options.deliver({ text: "plain text" }, { kind: "final" });
-
-    expectMockArgFields(sendMessageFeishuMock, "message send params", {
-      replyToMessageId: "om_topic_root",
-      replyInThread: true,
-      allowTopLevelReplyFallback: false,
-    });
-  });
-
-  it("passes replyInThread to sendStructuredCardFeishu for card text", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: false,
-      },
-    });
-
-    const { options } = createDispatcherHarness({
-      replyToMessageId: "om_msg",
-      replyInThread: true,
-    });
-    await options.deliver({ text: "card text" }, { kind: "final" });
-
-    expectMockArgFields(sendStructuredCardFeishuMock, "structured card params", {
-      replyToMessageId: "om_msg",
-      replyInThread: true,
-    });
-  });
-
-  it("streams reasoning content as blockquote before answer", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      allowReasoningPreview: true,
-    });
-
-    await options.onReplyStart?.();
-    result.replyOptions.onReasoningStream?.({ text: "thinking step 1" });
-    result.replyOptions.onReasoningStream?.({
-      text: "thinking step 1\nstep 2",
-    });
-    result.replyOptions.onPartialReply?.({ text: "answer part" });
-    result.replyOptions.onReasoningEnd?.();
-    await options.deliver({ text: "answer part final" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    const updateCalls = streamingInstances[0].update.mock.calls.map((c: unknown[]) =>
-      typeof c[0] === "string" ? c[0] : "",
-    );
-    const reasoningUpdate = updateCalls.find((c) => c.includes("Thinking"));
-    expect(reasoningUpdate).toContain("> 💭 **Thinking**");
-    // formatReasoningPrefix strips "Reasoning:" prefix and italic markers
-    expect(reasoningUpdate).toContain("> thinking step");
-    expect(reasoningUpdate).not.toContain("Reasoning:");
-    expect(reasoningUpdate).not.toMatch(/> _.*_/);
-
-    const combinedUpdate = updateCalls.find((c) => c.includes("Thinking") && c.includes("---"));
-    if (!combinedUpdate) {
-      throw new Error("expected combined reasoning and final-answer streaming update");
+  it.each([
+    { name: "rejected final after visible preview", mode: "card", visible: true, rejected: true },
+    { name: "accepted final before close failure", mode: "card", visible: true, rejected: false },
+    { name: "empty card recovery", mode: "card", visible: false, rejected: false },
+    { name: "empty post recovery", mode: "post", visible: false, rejected: false },
+  ] as const)("settles streaming close failure with $name", async ({ mode, visible, rejected }) => {
+    const text = mode === "card" ? "accepted final" : makeTableText(6);
+    const send = mode === "card" ? sendStructuredCardFeishuMock : sendMessageFeishuMock;
+    const recover = !visible || rejected;
+    const messageId = recover ? (mode === "card" ? "om-static" : "om-post") : "om-stream";
+    const error = rejected
+      ? "Update card content failed: streaming mode is closed (code=300309)"
+      : visible
+        ? "close failed"
+        : "final update failed";
+    if (recover) {
+      send.mockResolvedValueOnce({ messageId });
     }
-
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    const closeArg = firstStreamingCloseText();
-    expect(closeArg).toContain("> 💭 **Thinking**");
-    expect(closeArg).toContain("---");
-    expect(closeArg).toContain("answer part final");
+    const { options } = createDispatcherHarness();
+    const delivery = await options.final({ text });
+    const duplicate = rejected ? await options.final({ text }) : undefined;
+    stream(0).closeWithResult.mockRejectedValueOnce(
+      streamingFailure(new Error(error), {
+        visibleReplySent: visible,
+        messageId: visible ? "om-stream" : "om-empty-stream",
+        ...(visible ? { content: rejected ? "stale preview" : text } : {}),
+        ...(rejected ? { finalTextAccepted: false } : {}),
+      }),
+    );
+    await expect(options.onIdle?.()).rejects.toThrow(error);
+    await expect(delivery?.finalization).rejects.toMatchObject(partialDelivery(text, [messageId]));
+    if (rejected) {
+      await expect(duplicate?.finalization).rejects.toMatchObject(
+        partialDelivery(text, [messageId]),
+      );
+    }
+    if (recover) {
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ text }));
+      await options.final({ text });
+      await options.onIdle?.();
+      expect(send).toHaveBeenCalledTimes(1);
+    } else {
+      expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+      expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+    }
+    if (mode === "post") {
+      expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+    }
   });
 
-  it("provides onReasoningStream and onReasoningEnd when reasoning previews are allowed", () => {
-    const { result } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      allowReasoningPreview: true,
-    });
-
-    expect(result.replyOptions.onReasoningStream).toBeTypeOf("function");
-    expect(result.replyOptions.onReasoningEnd).toBeTypeOf("function");
+  it("retains a failed visible close for media-delayed finalization registration", async () => {
+    const { options, media, pending } = await holdMediaFinal("accepted card");
+    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
+    const instance = stream(0);
+    instance.closeWithResult.mockRejectedValueOnce(
+      streamingFailure(new Error("close failed"), {
+        visibleReplySent: true,
+        content: "accepted card",
+        messageId: "om-stream",
+      }),
+    );
+    await expect(options.onIdle?.()).rejects.toThrow("close failed");
+    media.resolve({ messageId: "om-media" });
+    const delivery = await pending;
+    await expect(delivery?.finalization).rejects.toMatchObject(
+      partialDelivery("accepted card", ["om-stream", "om-media"]),
+    );
+    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
   });
 
-  it("omits reasoning callbacks unless reasoning previews are allowed", () => {
-    const { result } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    expect(result.replyOptions.onReasoningStream).toBeUndefined();
-    expect(result.replyOptions.onReasoningEnd).toBeUndefined();
+  it("waits for an in-flight close before recovering from companion media failure", async () => {
+    const { options, media, pending } = await holdMediaFinal("accepted card");
+    const deliveryErrorPromise = pending.catch((error: unknown) => error);
+    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
+    const instance = stream(0);
+    const close = gate<StreamingCloseResult>();
+    instance.closeWithResult.mockImplementationOnce(close.wait);
+    const idle = Promise.resolve(options.onIdle?.());
+    await close.started;
+    expect(instance.closeWithResult).toHaveBeenCalledTimes(1);
+    media.reject(new Error("media failed"));
+    await Promise.resolve();
+    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
+    instance.active = false;
+    close.resolve(visibleClose("accepted card", "om-card"));
+    await idle;
+    await expect(deliveryErrorPromise).resolves.toMatchObject(
+      partialDelivery("accepted card", ["om-card"]),
+    );
+    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
   });
 
-  it("omits reasoning callbacks when streaming is disabled", () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "auto",
-        streaming: false,
-      },
-    });
+  it.each([true, false])(
+    "retains the native close error and its cause after media failure with visible=%s",
+    async (visible) => {
+      sendStructuredCardFeishuMock.mockResolvedValueOnce({ messageId: "om-static" });
+      const mediaError = new Error("media failed");
+      const transportCause = new Error("socket closed");
+      const closeError = new TypeError("fetch failed", { cause: transportCause });
+      const { media, pending } = await holdMediaFinal("accepted answer");
+      const rejected = pending.catch((error: unknown) => error);
+      stream(0).closeWithResult.mockRejectedValueOnce(
+        streamingFailure(closeError, {
+          visibleReplySent: visible,
+          ...(visible ? { content: "accepted answer", messageId: "om-stream" } : {}),
+        }),
+      );
+      media.reject(mediaError);
+      const error = await rejected;
+      expect(error).toMatchObject(
+        partialDelivery("accepted answer", [visible ? "om-stream" : "om-static"]),
+      );
+      expect(error).toMatchObject({
+        cause: expect.objectContaining({
+          message: "Feishu reply delivery and streaming finalization failed",
+          errors: [
+            mediaError,
+            expect.objectContaining({ message: "fetch failed", cause: transportCause }),
+          ],
+        }),
+      });
+      expect(sendStructuredCardFeishuMock).toHaveBeenCalledTimes(visible ? 0 : 1);
+    },
+  );
 
-    const { result } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
+  it("preserves fallback-only nested-error precedence after media failure", async () => {
+    const transportCause = new Error("socket closed");
+    sendStructuredCardFeishuMock.mockRejectedValueOnce(
+      new TypeError("fetch failed", { cause: transportCause }),
+    );
+    const mediaError = new Error("media failed");
+    const { media, pending } = await holdMediaFinal("final answer");
+    const rejected = pending.catch((error: unknown) => error);
+    stream(0).closeWithResult.mockResolvedValueOnce({ visibleReplySent: false });
+    media.reject(mediaError);
+    await expect(rejected).resolves.toMatchObject({
+      message: "Feishu reply delivery and streaming finalization failed",
+      errors: [mediaError, transportCause],
     });
-
-    expect(result.replyOptions.onReasoningStream).toBeUndefined();
-    expect(result.replyOptions.onReasoningEnd).toBeUndefined();
+    expect(sendStructuredCardFeishuMock).toHaveBeenCalledOnce();
   });
 
-  it("renders reasoning-only card when no answer text arrives", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      allowReasoningPreview: true,
-    });
-
+  it("assigns an idle-closed card to its later matching final before media", async () => {
+    const { result, options } = createDispatcherHarness();
     await options.onReplyStart?.();
-    result.replyOptions.onReasoningStream?.({ text: "deep thought" });
-    result.replyOptions.onReasoningEnd?.();
+    result.replyOptions.onPartialReply?.({ text: "accepted answer" });
     await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    const closeArg = firstStreamingCloseText();
-    expect(closeArg).toContain("> 💭 **Thinking**");
-    expect(closeArg).toContain("> deep thought");
-    expect(closeArg).not.toContain("Reasoning:");
-    expect(closeArg).not.toContain("---");
+    sendMediaFeishuMock.mockResolvedValueOnce({ messageId: "om-media" });
+    const delivery = await options.final({ text: "accepted answer", mediaUrl: imageUrl });
+    expect(delivery).toMatchObject(accepted("accepted answer", ["om_stream", "om-media"]));
+    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
   });
 
-  it("ignores empty reasoning payloads", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      allowReasoningPreview: true,
-    });
-
-    await options.onReplyStart?.();
-    result.replyOptions.onReasoningStream?.({ text: "" });
-    result.replyOptions.onPartialReply?.({ text: "```ts\ncode\n```" });
-    await options.deliver({ text: "```ts\ncode\n```" }, { kind: "final" });
+  it("shares one closed streaming settlement with every delayed payload owner", async () => {
+    const { options, firstMedia, secondMedia, firstPending, secondPending } = await holdMediaPair(
+      "first",
+      "second",
+    );
+    stream(0).closeWithResult.mockResolvedValueOnce(visibleClose("second", "om-shared"));
     await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    const closeArg = firstStreamingCloseText();
-    expect(closeArg).not.toContain("Thinking");
-    expect(closeArg).toBe("```ts\ncode\n```");
+    firstMedia.resolve({ messageId: "om-media-first" });
+    const firstDelivery = await firstPending;
+    await expect(firstDelivery?.finalization).resolves.toMatchObject(
+      accepted("first", ["om-shared", "om-media-first"]),
+    );
+    secondMedia.resolve({ messageId: "om-media-second" });
+    const secondDelivery = await secondPending;
+    await expect(secondDelivery?.finalization).resolves.toMatchObject(
+      accepted("second", ["om-shared", "om-media-second"]),
+    );
+    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
   });
 
-  it("deduplicates final text by raw answer payload, not combined card text", async () => {
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      allowReasoningPreview: true,
-    });
-
-    await options.onReplyStart?.();
-    result.replyOptions.onReasoningStream?.({ text: "thought" });
-    result.replyOptions.onReasoningEnd?.();
-    await options.deliver({ text: "```ts\nfinal answer\n```" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-
-    // Deliver the same raw answer text again — should be deduped
-    await options.deliver({ text: "```ts\nfinal answer\n```" }, { kind: "final" });
-
-    // No second streaming session since the raw answer text matches
-    expect(streamingInstances).toHaveLength(1);
+  it("shares rejected-final recovery with media-delayed owners", async () => {
+    sendStructuredCardFeishuMock.mockResolvedValueOnce({ messageId: "om-recovery" });
+    const { options, firstMedia, secondMedia, firstPending, secondPending } =
+      await holdMediaPair("complete answer");
+    stream(0).closeWithResult.mockRejectedValueOnce(
+      streamingFailure(new Error("final update rejected"), {
+        visibleReplySent: true,
+        content: "preview",
+        messageId: "om-preview",
+        finalTextAccepted: false,
+      }),
+    );
+    await expect(options.onIdle?.()).rejects.toThrow("final update rejected");
+    firstMedia.resolve({ messageId: "om-first-media" });
+    const first = await firstPending;
+    await expect(first?.finalization).rejects.toMatchObject(
+      partialDelivery("complete answer", ["om-recovery", "om-first-media"]),
+    );
+    secondMedia.resolve({ messageId: "om-second-media" });
+    const second = await secondPending;
+    await expect(second?.finalization).resolves.toMatchObject(
+      accepted("complete answer", ["om-recovery", "om-second-media"]),
+    );
+    expect(sendStructuredCardFeishuMock).toHaveBeenCalledTimes(1);
   });
 
-  it("passes replyToMessageId and replyInThread to streaming.start()", async () => {
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-      replyToMessageId: "om_msg",
-      replyInThread: true,
-    });
-    await options.deliver({ text: "```ts\nconst x = 1\n```" }, { kind: "final" });
-
-    expect(streamingInstances).toHaveLength(1);
-    expectStreamingStartOptions(0, {
-      replyToMessageId: "om_msg",
-      replyInThread: true,
-      header: { title: "agent", template: "blue" },
-      note: "Agent: agent",
-    });
+  it("retains every accepted voice upload fallback when a later fallback fails", async () => {
+    sendMediaFeishuMock
+      .mockRejectedValueOnce(new Error("first upload failed"))
+      .mockRejectedValueOnce(new Error("second upload failed"))
+      .mockRejectedValueOnce(new Error("third upload failed"));
+    sendMessageFeishuMock
+      .mockResolvedValueOnce({ messageId: "om-first-fallback" })
+      .mockResolvedValueOnce({ messageId: "om-second-fallback" })
+      .mockRejectedValueOnce(new Error("third fallback failed"));
+    const { options } = createDispatcherHarness();
+    const error = await options
+      .final({
+        text: "spoken reply",
+        mediaUrls: [
+          "https://example.com/first.mp3",
+          "https://example.com/second.mp3",
+          "https://example.com/third.mp3",
+        ],
+        audioAsVoice: true,
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toMatchObject(
+      partialDelivery(
+        "spoken reply\n\n📎 https://example.com/first.mp3\n\n📎 https://example.com/second.mp3",
+        ["om-first-fallback", "om-second-fallback"],
+      ),
+    );
+    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(3);
   });
+
+  it("does not leak local media paths in the upload failure fallback", async () => {
+    const mediaPath = path.join(os.tmpdir(), "openclaw-feishu-reply-local-voice.mp3");
+    sendMediaFeishuMock.mockRejectedValueOnce(new Error("media failed"));
+    const { options } = createDispatcherHarness();
+    await options.final({ text: "spoken reply", mediaUrl: mediaPath, audioAsVoice: true });
+    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
+    const fallbackText = String(firstMockArg(sendMessageFeishuMock, "message send params").text);
+    expect(fallbackText).toBe("spoken reply\n\nMedia upload failed. Please try again.");
+  });
+
+  it.each([
+    {
+      name: "reasoning and answer",
+      reasoning: ["thinking step 1", "thinking step 1\nstep 2"],
+      partial: "answer part",
+      final: "answer part final",
+      expected: "> thinking step",
+      duplicate: true,
+    },
+    {
+      name: "reasoning only",
+      reasoning: ["deep thought"],
+      partial: undefined,
+      final: undefined,
+      expected: "> deep thought",
+      duplicate: false,
+    },
+    {
+      name: "empty reasoning",
+      reasoning: [""],
+      partial: "```ts\ncode\n```",
+      final: "```ts\ncode\n```",
+      expected: "",
+      duplicate: false,
+    },
+  ])(
+    "renders $name in the reasoning-enabled stream",
+    async ({ reasoning, partial, final, expected, duplicate }) => {
+      const { result, options } = createDispatcherHarness({ allowReasoningPreview: true });
+      await options.onReplyStart?.();
+      for (const text of reasoning) {
+        result.replyOptions.onReasoningStream?.({ text });
+      }
+      if (partial) {
+        result.replyOptions.onPartialReply?.({ text: partial });
+      }
+      result.replyOptions.onReasoningEnd?.();
+      if (final) {
+        await options.final({ text: final });
+      }
+      await options.onIdle?.();
+      if (duplicate) {
+        await options.final({ text: final });
+      }
+      expect(streamingInstances).toHaveLength(1);
+      expect(stream(0).closeWithResult).toHaveBeenCalledTimes(1);
+      const closed = firstStreamingCloseText();
+      if (!expected) {
+        expect(closed).not.toContain("Thinking");
+        expect(closed).toBe(final);
+        return;
+      }
+      expect(closed).toContain("> 💭 **Thinking**");
+      expect(closed).toContain(expected);
+      expect(closed).not.toContain("Reasoning:");
+      if (!final) {
+        expect(closed).not.toContain("---");
+        return;
+      }
+      const updates = streamingUpdateTexts();
+      const thinking = updates.find((text) => text.includes("Thinking"));
+      expect(thinking).toContain("> 💭 **Thinking**");
+      expect(thinking).toContain(expected);
+      expect(thinking).not.toContain("Reasoning:");
+      expect(thinking).not.toMatch(/> _.*_/);
+      expect(updates.some((text) => text.includes("Thinking") && text.includes("---"))).toBe(true);
+      expect(closed).toContain("---");
+      expect(closed).toContain(final);
+    },
+  );
 
   it("uses streaming cards for thread replies and keeps topic metadata", async () => {
     const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
       replyToMessageId: "om_msg",
       replyInThread: false,
       threadReply: true,
       rootId: "om_root_topic",
     });
-    await options.deliver({ text: "```ts\nconst x = 1\n```" }, { kind: "final" });
-
+    await options.final({ text: "```ts\nconst x = 1\n```" });
     expect(streamingInstances).toHaveLength(1);
     expectStreamingStartOptions(0, {
       replyToMessageId: "om_msg",
@@ -1712,526 +1619,221 @@ describe("createFeishuReplyDispatcher streaming behavior", () => {
     expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
   });
 
-  it("omits the generic main header from streaming and static cards", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
+  it.each([
+    {
+      name: "web_search",
+      toolCallId: "search-1",
+      phase: "start",
+      visible: true,
+      label: "Web Search",
+    },
+    {
+      name: "process",
+      toolCallId: "poll-1",
+      phase: "result",
+      isError: false,
+      args: { action: "poll" },
+      visible: false,
+      label: "Process",
+    },
+  ] as const)(
+    "keeps $name progress transient with visibility=$visible",
+    async ({ visible, label, ...event }) => {
+      resolveFeishuAccountMock.mockReturnValue(createReplyAccount("card", "partial", "feishu"));
+      const { result, options } = createDispatcherHarness();
+      await options.onReplyStart?.();
+      await result.replyOptions.onItemEvent?.(projectAgentToolActivity(event));
+      result.replyOptions.onPartialReply?.({ text: "final answer" });
+      await options.onIdle?.();
+      const updates = streamingUpdateTexts().join("\n");
+      if (visible) {
+        expect(updates).toContain(label);
+      } else {
+        expect(updates).not.toContain(label);
+      }
+      expectClosed("final answer");
+    },
+  );
 
-    const { options } = createDispatcherHarness({
-      agentId: "main",
-      runtime: createRuntimeLogger(),
-    });
-    await options.deliver({ text: "streamed card" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expectStreamingStartOptions(0, {
-      header: undefined,
-    });
-
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: false,
-      },
-    });
-
-    const { options: staticOptions } = createDispatcherHarness({
-      agentId: "main",
-      runtime: createRuntimeLogger(),
-    });
-    await staticOptions.deliver({ text: "static card" }, { kind: "final" });
-
-    expectLastMockArgFields(sendStructuredCardFeishuMock, "structured card params", {
-      header: undefined,
-    });
-  });
-
-  it("shows shared transient tool status on streaming cards but omits it from the final close", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.onReplyStart?.();
-    result.replyOptions.onToolStart?.({ name: "web_search" });
-    result.replyOptions.onPartialReply?.({ text: "final answer" });
-    await options.onIdle?.();
-
-    const updateTexts = streamingUpdateTexts();
-    expect(updateTexts.join("\n")).toContain("🔎 Web Search");
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("final answer", {
-      note: "Agent: agent",
-    });
-  });
-
-  it("shows raw command detail in streaming card tool status", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.onReplyStart?.();
-    result.replyOptions.onToolStart?.({
-      name: "exec",
-      args: { command: "pnpm test -- --watch=false" },
-      detailMode: "raw",
-    });
-    result.replyOptions.onPartialReply?.({ text: "final answer" });
-    await options.onIdle?.();
-
-    const updateTexts = streamingUpdateTexts();
-    expect(updateTexts.join("\n")).toContain("🛠️ run tests, `pnpm test -- --watch=false`");
-  });
-
-  it("omits message-like tools from streaming card status", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { result, options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-    await options.onReplyStart?.();
-    result.replyOptions.onToolStart?.({ name: "message" });
-    result.replyOptions.onPartialReply?.({ text: "final answer" });
-    await options.onIdle?.();
-
-    const updateTexts = streamingUpdateTexts();
-    expect(updateTexts.join("\n")).not.toContain("Message");
-  });
-
-  it("does not suppress a later final after error closeout", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-    sendMediaFeishuMock.mockRejectedValueOnce(new Error("media failed"));
-
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    await expect(
-      options.deliver(
-        { text: "First answer", mediaUrl: "https://example.com/a.png" },
-        { kind: "final" },
-      ),
-    ).rejects.toThrow("media failed");
-    await Promise.all([
-      options.onError?.(new Error("media failed"), { kind: "final" }),
-      options.onIdle?.(),
-    ]);
-    await options.deliver({ text: "Second answer" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(2);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("First answer", {
-      note: "Agent: agent",
-    });
-    expect(streamingInstances[1].close).toHaveBeenCalledWith("Second answer", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("does not suppress a recovery final after late media failure", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-
-    const { options } = createDispatcherHarness({
-      runtime: createRuntimeLogger(),
-    });
-
-    await options.deliver({ text: "First answer" }, { kind: "final" });
-    await options.onIdle?.();
-    sendMediaFeishuMock.mockRejectedValueOnce(new Error("media failed"));
-    await expect(
-      options.deliver(
-        { text: "Late attachment", mediaUrl: "https://example.com/a.png" },
-        { kind: "final" },
-      ),
-    ).rejects.toThrow("media failed");
-    await options.onError?.(new Error("media failed"), { kind: "final" });
-    await options.deliver({ text: "Recovered answer" }, { kind: "final" });
-    await options.onIdle?.();
-
-    expect(streamingInstances).toHaveLength(2);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("First answer", {
-      note: "Agent: agent",
-    });
-    expect(streamingInstances[1].close).toHaveBeenCalledWith("Recovered answer", {
-      note: "Agent: agent",
-    });
-    expect(sendStructuredCardFeishuMock).not.toHaveBeenCalled();
-  });
-
-  it("sends a no-visible-reply fallback when no visible output was delivered", async () => {
-    const runtime = createRuntimeLogger();
-    const { result } = createDispatcherHarness({ runtime });
-
-    await expect(result.ensureNoVisibleReplyFallback("empty-complete")).resolves.toBe(true);
-
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expect(String(firstMockArg(sendMessageFeishuMock, "send message params").text)).toContain(
-      "without visible content",
-    );
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: true,
-      skippedFinalReason: null,
-    });
-  });
-
-  it("does not send no-visible-reply fallback after an intentional silent final", async () => {
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime, sessionKey: "main" });
-
-    options.onSkip?.({ text: "NO_REPLY" }, { kind: "final", reason: "silent" });
-    await expect(result.ensureNoVisibleReplyFallback("empty-complete")).resolves.toBe(false);
-
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: false,
-      skippedFinalReason: "silent",
-    });
-  });
-
-  it("sends no-visible-reply fallback when a final fails after an earlier silent skip", async () => {
+  it.each([
+    { reason: "cancelled_by_reply_payload_sending_hook", recover: false },
+    { reason: "channel_transform", recover: false },
+    { reason: "adapter_returned_no_identity", recover: true },
+  ] as const)("allows recovery=$recover for final outcome $reason", async ({ reason, recover }) => {
     useNonStreamingAutoAccount();
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime, sessionKey: "main" });
-
-    options.onSkip?.({ text: "NO_REPLY" }, { kind: "final", reason: "silent" });
-    sendMessageFeishuMock.mockRejectedValueOnce(new Error("send failed"));
-
-    await expect(
-      options.deliver({ text: "Later visible final" }, { kind: "final" }),
-    ).rejects.toThrow("send failed");
-    await expect(result.ensureNoVisibleReplyFallback("failed-final")).resolves.toBe(true);
-
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(2);
-    expect(String(firstMockArg(sendMessageFeishuMock, "send message params").text)).toBe(
-      "Later visible final",
+    const { result, options } = createDispatcherHarness();
+    const payload = { text: "Intentionally suppressed answer" };
+    if (!recover) {
+      await options.beforeDeliver?.(payload, { kind: "final" });
+    }
+    await result.delivery.onDelivered?.(
+      payload,
+      { kind: "final" },
+      { visibleReplySent: false, suppression: { reason } },
     );
-    expect(String(sendMessageFeishuMock.mock.calls[1]?.[0]?.text)).toContain(
-      "without visible content",
-    );
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: true,
-      skippedFinalReason: null,
-    });
+    await expect(result.ensureNoVisibleReplyFallback("dispatch-complete")).resolves.toBe(recover);
+    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(recover ? 1 : 0);
   });
 
-  it("does not send no-visible-reply fallback after visible streaming close", async () => {
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime });
+  it.each([
+    { failureKind: "final", recover: true },
+    { failureKind: "block", recover: false },
+  ] as const)(
+    "preserves recovery=$recover for $failureKind failure after cancellation",
+    async ({ failureKind, recover }) => {
+      useNonStreamingAutoAccount();
+      const { result, options } = createDispatcherHarness();
+      const cancelFinal = async () => {
+        const payload = { text: "Cancelled final" };
+        await options.beforeDeliver?.(payload, { kind: "final" });
+        await result.delivery.onDelivered?.(
+          payload,
+          { kind: "final" },
+          { visibleReplySent: false, suppression: { reason: "cancelled_by_message_sending_hook" } },
+        );
+      };
+      const failDelivery = async () => {
+        await options.beforeDeliver?.({ text: "Failed answer" }, { kind: failureKind });
+        await Promise.resolve(options.onError?.(new Error("send rejected"), { kind: failureKind }));
+      };
+      await failDelivery();
+      await cancelFinal();
+      await expect(result.ensureNoVisibleReplyFallback("dispatch-complete")).resolves.toBe(recover);
+      expect(sendMessageFeishuMock).toHaveBeenCalledTimes(recover ? 1 : 0);
+    },
+  );
 
-    await options.deliver({ text: "```md\nvisible answer\n```" }, { kind: "final" });
-    await options.onIdle?.();
-    await expect(result.ensureNoVisibleReplyFallback("zero-final-count")).resolves.toBe(false);
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledTimes(1);
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: true,
-      skippedFinalReason: null,
-    });
-  });
-
-  it("sends no-visible-reply fallback when streaming close accepts no content", async () => {
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime });
-
-    await options.deliver({ text: "```md\nvisible answer\n```" }, { kind: "final" });
-    streamingInstances[0].close = vi.fn(async () => {
-      streamingInstances[0].active = false;
-      return false;
-    });
-
-    await options.onIdle?.();
-    await expect(result.ensureNoVisibleReplyFallback("zero-final-count")).resolves.toBe(true);
-
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("```md\nvisible answer\n```", {
-      note: "Agent: agent",
-    });
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expect(String(firstMockArg(sendMessageFeishuMock, "send message params").text)).toContain(
-      "without visible content",
-    );
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: true,
-      skippedFinalReason: null,
-    });
-  });
+  it.each([
+    { name: "newer silence", skippedIndex: 2, deliveryIndex: 1, rewritten: false, recover: false },
+    {
+      name: "unindexed failure",
+      skippedIndex: undefined,
+      deliveryIndex: undefined,
+      rewritten: false,
+      recover: true,
+    },
+    {
+      name: "rewritten later block",
+      skippedIndex: 1,
+      deliveryIndex: 2,
+      rewritten: true,
+      recover: true,
+    },
+  ])(
+    "preserves fallback ordering after $name",
+    async ({ skippedIndex, deliveryIndex, rewritten, recover }) => {
+      useNonStreamingBlockAccount();
+      const { result, options } = createDispatcherHarness({ sessionKey: "main" });
+      options.onSkip?.(
+        { text: "NO_REPLY" },
+        { kind: "block", reason: "silent", assistantMessageIndex: skippedIndex },
+      );
+      const payload = { text: rewritten ? "Later visible block" : "Earlier visible block" };
+      await options.beforeDeliver?.(payload, {
+        kind: "block",
+        assistantMessageIndex: deliveryIndex,
+      });
+      sendMessageFeishuMock.mockRejectedValueOnce(new Error("send failed"));
+      await expect(
+        options.deliver(rewritten ? { ...payload, text: "Rewritten visible block" } : payload, {
+          kind: "block",
+        }),
+      ).rejects.toThrow("send failed");
+      await expect(result.ensureNoVisibleReplyFallback("failed-block")).resolves.toBe(recover);
+      expect(sendMessageFeishuMock).toHaveBeenCalledTimes(recover ? 2 : 1);
+      if (rewritten) {
+        expect(String(firstMockArg(sendMessageFeishuMock, "send message params").text)).toBe(
+          "Rewritten visible block",
+        );
+      }
+      if (recover) {
+        expect(String(sendMessageFeishuMock.mock.calls[1]?.[0]?.text)).toContain(
+          "without visible content",
+        );
+      }
+    },
+  );
 
   it("waits for pending streaming close before no-visible-reply fallback", async () => {
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime });
-
-    await options.deliver({ text: "```md\nvisible answer\n```" }, { kind: "final" });
-
-    const streamingSession = streamingInstances[0];
-    let releaseClose: () => void = () => {};
-    const closeMock = vi.fn(async () => {
-      await new Promise<void>((resolve) => {
-        releaseClose = resolve;
-      });
-      streamingSession.active = false;
-      return true;
-    });
-    streamingSession.close = closeMock;
-
-    const idlePromise = options.onIdle?.();
-    const fallbackPromise = result.ensureNoVisibleReplyFallback("zero-final-count");
-
-    for (let attempt = 0; attempt < 20 && closeMock.mock.calls.length === 0; attempt += 1) {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 0);
-      });
-    }
-    expect(closeMock).toHaveBeenCalledTimes(1);
+    const { result, options } = createDispatcherHarness();
+    const text = "```md\nvisible answer\n```";
+    await options.final({ text });
+    const session = stream(0);
+    const close = gate<StreamingCloseResult>();
+    session.closeWithResult.mockImplementationOnce(close.wait);
+    const idle = options.onIdle?.();
+    const fallback = result.ensureNoVisibleReplyFallback("zero-final-count");
+    await close.started;
+    expect(session.closeWithResult).toHaveBeenCalledTimes(1);
     expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-
-    releaseClose();
-    await idlePromise;
-    await expect(fallbackPromise).resolves.toBe(false);
-
-    expect(closeMock).toHaveBeenCalledWith("```md\nvisible answer\n```", {
-      note: "Agent: agent",
-    });
+    session.active = false;
+    close.resolve(visibleClose(text, "om_stream"));
+    await idle;
+    await expect(fallback).resolves.toBe(false);
+    expect(session.closeWithResult).toHaveBeenCalledWith(text, { note: "Agent: agent" });
     expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: true,
-      skippedFinalReason: null,
-    });
-  });
-
-  it("does not send no-visible-reply fallback after media-only output", async () => {
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime });
-
-    await options.deliver({ mediaUrl: "https://example.com/a.png" }, { kind: "block" });
-    await expect(result.ensureNoVisibleReplyFallback("zero-final-count")).resolves.toBe(false);
-
-    expect(sendMediaFeishuMock).toHaveBeenCalledTimes(1);
-    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: true,
-      skippedFinalReason: null,
-    });
-  });
-
-  it("sends no-visible-reply fallback after an empty card streaming close", async () => {
-    resolveFeishuAccountMock.mockReturnValue({
-      accountId: "main",
-      appId: "app_id",
-      appSecret: "app_secret",
-      domain: "feishu",
-      config: {
-        renderMode: "card",
-        streaming: true,
-      },
-    });
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime });
-
-    await options.onReplyStart?.();
-    await options.onIdle?.();
-    await expect(result.ensureNoVisibleReplyFallback("zero-final-count")).resolves.toBe(true);
-
-    expect(streamingInstances).toHaveLength(1);
-    expect(streamingInstances[0].close).toHaveBeenCalledWith("", { note: "Agent: agent" });
-    expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: true,
-      skippedFinalReason: null,
-    });
-  });
-
-  it("resets no-visible-reply state on the first reply start", async () => {
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime });
-
-    options.onSkip?.({ text: "NO_REPLY" }, { kind: "final", reason: "silent" });
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: false,
-      skippedFinalReason: "silent",
-    });
-
-    await options.onReplyStart?.();
-
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: false,
-      skippedFinalReason: null,
-    });
   });
 
   it("keeps visible reply state across repeated reply-start keepalives", async () => {
-    const runtime = createRuntimeLogger();
-    const { result, options } = createDispatcherHarness({ runtime });
-
+    const { result, options } = createDispatcherHarness();
     await options.onReplyStart?.();
-    await options.deliver({ mediaUrl: "https://example.com/a.png" }, { kind: "block" });
+    await options.block({ mediaUrl: "https://example.com/a.png" });
     await options.onReplyStart?.();
-
     await expect(result.ensureNoVisibleReplyFallback("zero-final-count")).resolves.toBe(false);
     expect(sendMessageFeishuMock).not.toHaveBeenCalled();
-    expect(result.getVisibleReplyState()).toEqual({
-      visibleReplySent: true,
-      skippedFinalReason: null,
-    });
   });
 
   it("cleans streaming state even when close throws", async () => {
-    const origPush = streamingInstances.push.bind(streamingInstances);
-    streamingInstances.push = (...args: StreamingSessionStub[]) => {
-      if (args.length > 0 && streamingInstances.length === 0) {
-        args[0].close = vi.fn(async () => {
-          args[0].active = false;
-          throw new Error("close failed");
-        });
-      }
-      return origPush(...args);
-    };
-
-    try {
-      const { options } = createDispatcherHarness({
-        runtime: createRuntimeLogger(),
-      });
-      await options.deliver({ text: "```md\nfirst\n```" }, { kind: "final" });
-      await expect(options.onIdle?.()).rejects.toThrow("close failed");
-      await options.deliver({ text: "```md\nsecond\n```" }, { kind: "final" });
-      await options.onIdle?.();
-
-      expect(streamingInstances).toHaveLength(2);
-      expect(streamingInstances[1].close).toHaveBeenCalledWith("```md\nsecond\n```", {
-        note: "Agent: agent",
-      });
-    } finally {
-      streamingInstances.push = origPush;
-    }
-  });
-
-  it("passes replyInThread to media attachments", async () => {
-    const { options } = createDispatcherHarness({
-      replyToMessageId: "om_msg",
-      replyInThread: true,
+    const { options } = createDispatcherHarness();
+    const firstDelivery = await options.final({ text: "```md\nfirst\n```" });
+    const first = stream(0);
+    first.closeWithResult.mockImplementationOnce(async () => {
+      first.active = false;
+      throw new Error("close failed");
     });
-    await options.deliver({ mediaUrl: "https://example.com/a.png" }, { kind: "final" });
-
-    expectMockArgFields(sendMediaFeishuMock, "media send params", {
-      replyToMessageId: "om_msg",
-      replyInThread: true,
-    });
+    const finalization = expect(firstDelivery?.finalization).rejects.toThrow("close failed");
+    await expect(options.onIdle?.()).rejects.toThrow("close failed");
+    await finalization;
+    await options.final({ text: "```md\nsecond\n```" });
+    await options.onIdle?.();
+    expect(streamingInstances).toHaveLength(2);
+    expectClosed("```md\nsecond\n```", 1);
   });
 
   it("backs off streaming retries after start() throws (HTTP 400)", async () => {
     const errorMock = vi.fn();
     let shouldFailStart = true;
-    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000);
-
-    // Intercept streaming instance creation to make first start() reject
+    const nowSpy = vi.spyOn(performance, "now").mockReturnValue(1_000);
     const origPush = streamingInstances.push.bind(streamingInstances);
     streamingInstances.push = (...args: StreamingSessionStub[]) => {
-      if (shouldFailStart) {
-        args[0].start = vi
+      const firstInstance = args[0];
+      if (shouldFailStart && firstInstance) {
+        firstInstance.start = vi
           .fn()
           .mockRejectedValue(new Error("Create card request failed with HTTP 400"));
         shouldFailStart = false;
       }
       return origPush(...args);
     };
-
     try {
-      createFeishuReplyDispatcher({
-        cfg: {} as never,
-        agentId: "agent",
+      const { options } = createDispatcherHarness({
         runtime: { log: vi.fn(), error: errorMock } as never,
-        chatId: "oc_chat",
-        sendTarget: "oc_chat",
       });
-
-      const options = firstTypingDispatcherOptions();
-
-      // First deliver with markdown triggers startStreaming - which will fail
-      await options.deliver({ text: "```ts\nconst x = 1\n```" }, { kind: "final" });
-
-      // Wait for the async error to propagate
-      await vi.waitFor(() => {
-        expect(errorMock.mock.calls.map(([message]) => String(message)).join("\n")).toContain(
-          "streaming start failed",
-        );
-      });
+      await options.final({ text: "```ts\nconst x = 1\n```" });
+      expect(errorMock.mock.calls.map(([message]) => String(message)).join("\n")).toContain(
+        "streaming start failed",
+      );
       expect(streamingInstances).toHaveLength(1);
       expect(sendStructuredCardFeishuMock).toHaveBeenCalledTimes(1);
-
-      // Immediate next markdown reply should skip a new streaming start and
-      // fall back directly to a normal card instead of paying the 400 latency.
-      await options.deliver({ text: "```ts\nconst y = 2\n```" }, { kind: "final" });
-
+      await options.final({ text: "```ts\nconst y = 2\n```" });
       expect(streamingInstances).toHaveLength(1);
       expect(sendStructuredCardFeishuMock).toHaveBeenCalledTimes(2);
-
-      // After the short backoff expires, retry streaming so fixed permissions
-      // or transient Feishu failures recover without a process restart.
       nowSpy.mockReturnValue(62_000);
-      await options.deliver({ text: "```ts\nconst z = 3\n```" }, { kind: "final" });
+      await options.final({ text: "```ts\nconst z = 3\n```" });
       await options.onIdle?.();
-
       expect(streamingInstances).toHaveLength(2);
-      expect(streamingInstances[1].start).toHaveBeenCalled();
-      expect(streamingInstances[1].close).toHaveBeenCalled();
+      expect(stream(1).start).toHaveBeenCalled();
+      expect(stream(1).closeWithResult).toHaveBeenCalled();
     } finally {
       streamingInstances.push = origPush;
       nowSpy.mockRestore();
